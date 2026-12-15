@@ -1625,6 +1625,9 @@
       ssrHandoffRefs: [],
       delegationsById: Object.create(null),
       inboxMetaSeq: 0,
+      deskJSONETag: '',
+      lastDeskJSONRaw: '',
+      sectionStore: Object.create(null),
       pendingOverflowReconcile: false,
       ackedIds: Object.create(null),
       liveAckedIds: Object.create(null),
@@ -2348,18 +2351,30 @@
       }
     };
 
-    const bindRowExpandToggle = (card, btn, details, section, bead) => {
+    const bindRowExpandToggle = (card, btn, details, section, bead, onFirstExpand) => {
       if (!btn || !details) return;
       const key = expandKeyFor(section, bead);
       const isOpen = Boolean(key && state.expandedRows.has(key));
+      let populated = false;
+      const ensurePopulated = () => {
+        if (!populated && typeof onFirstExpand === 'function') {
+          populated = true;
+          onFirstExpand();
+        }
+      };
+      if (isOpen) ensurePopulated();
       setRowExpandedVisual(card, btn, details, isOpen);
       if (btn.getAttribute('data-expand-bound') === '1') return;
       btn.setAttribute('data-expand-bound', '1');
       btn.addEventListener('click', () => {
         if (!key) return;
         const next = !state.expandedRows.has(key);
-        if (next) state.expandedRows.add(key);
-        else state.expandedRows.delete(key);
+        if (next) {
+          ensurePopulated();
+          state.expandedRows.add(key);
+        } else {
+          state.expandedRows.delete(key);
+        }
         persistExpandedRows();
         setRowExpandedVisual(card, btn, details, next);
       });
@@ -2543,11 +2558,104 @@
       }
     };
 
-    const buildRowDetailsEl = (domId, item) => {
-      const details = el('div', 'row-details hidden');
-      details.id = domId;
-      details.setAttribute('data-row-details', '1');
+    const LIST_WINDOW_STEP = 40;
+
+    const makeFragment = () =>
+      typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+
+    const clearDeskJSONCache = () => {
+      state.deskJSONETag = '';
+      state.lastDeskJSONRaw = '';
+    };
+
+    const buildWindowMoreFooter = (section, shown, total, onExpand) => {
+      const remaining = Math.max(0, total - shown);
+      const wrap = el('div', 'list-window-more');
+      wrap.setAttribute('data-window-more', section);
+      wrap.setAttribute('data-window-shown', String(shown));
+      wrap.setAttribute('data-window-total', String(total));
+      wrap.appendChild(el('span', 'list-window-status', `Showing ${shown} of ${total}`));
+      const btn = el('button', 'btn btn-sm list-window-btn', `Show more (${remaining} remaining)`);
+      btn.type = 'button';
+      btn.setAttribute('data-window-expand', section);
+      btn.addEventListener('click', () => {
+        if (typeof onExpand === 'function') onExpand();
+      });
+      wrap.appendChild(btn);
+      return wrap;
+    };
+
+    const appendNextWindow = (section, store, onAfterAppend) => {
+      if (!store || !store.listEl) return;
+      const prev = typeof store.renderedCount === 'number' ? store.renderedCount : 0;
+      store.limit += LIST_WINDOW_STEP;
+      const total = store.items.length;
+      const next = Math.min(total, store.limit);
+      const last = store.listEl.lastChild;
+      if (
+        last &&
+        typeof last.getAttribute === 'function' &&
+        last.getAttribute('data-window-more') === section
+      ) {
+        store.listEl.removeChild(last);
+      }
+      const frag = makeFragment();
+      const target = frag || store.listEl;
+      for (let j = prev; j < next; j += 1) {
+        target.appendChild(store.buildCard(store.items[j], j));
+      }
+      store.renderedCount = next;
+      if (next < total) {
+        target.appendChild(
+          buildWindowMoreFooter(section, next, total, () =>
+            appendNextWindow(section, store, onAfterAppend),
+          ),
+        );
+      }
+      if (frag) store.listEl.appendChild(frag);
+      if (next >= total) {
+        store.renderedMode = 'all';
+        store.cardNodes = null;
+      }
+      if (typeof onAfterAppend === 'function') onAfterAppend();
+    };
+
+    const renderSectionStoreFallback = (section, onAfterRender) => {
+      const store = state.sectionStore[section];
+      if (!store || !store.listEl) return;
+      const total = store.items.length;
+      clearChildren(store.listEl);
+      if (total === 0) {
+        store.listEl.appendChild(el('div', 'sec-empty', store.emptyText));
+        store.renderedCount = 0;
+        store.renderedMode = 'empty';
+        if (typeof onAfterRender === 'function') onAfterRender();
+        return;
+      }
+      const cap = Math.min(total, store.limit);
+      const frag = makeFragment();
+      const target = frag || store.listEl;
+      for (let i = 0; i < cap; i += 1) {
+        target.appendChild(store.buildCard(store.items[i], i));
+      }
+      store.renderedCount = cap;
+      if (cap < total) {
+        target.appendChild(
+          buildWindowMoreFooter(section, cap, total, () =>
+            appendNextWindow(section, store, onAfterRender),
+          ),
+        );
+        store.renderedMode = 'window';
+      } else {
+        store.renderedMode = 'all';
+      }
+      if (frag) store.listEl.appendChild(frag);
+      if (typeof onAfterRender === 'function') onAfterRender();
+    };
+
+    const populateRowDetailsEl = (details, item) => {
       let hasAny = false;
+      const target = makeFragment() || details;
 
       const workerSummary =
         firstText(item.worker_summary) ||
@@ -2574,7 +2682,7 @@
           }
           blk.appendChild(metaRow);
         }
-        details.appendChild(blk);
+        target.appendChild(blk);
       }
 
       const prChecks = item.pr_checks && typeof item.pr_checks === 'object' ? item.pr_checks : null;
@@ -2596,7 +2704,7 @@
         }
         if (checksText) prRow.appendChild(el('span', 'row-detail-text', checksText));
         blk.appendChild(prRow);
-        details.appendChild(blk);
+        target.appendChild(blk);
       }
 
       if (Array.isArray(item.milestones) && item.milestones.length > 0) {
@@ -2618,7 +2726,7 @@
           const blk = el('div', 'row-detail-block');
           blk.appendChild(el('div', 'row-detail-label', 'Recent Milestones'));
           blk.appendChild(ul);
-          details.appendChild(blk);
+          target.appendChild(blk);
         }
       }
 
@@ -2634,12 +2742,12 @@
           const blk = el('div', 'row-detail-block');
           blk.appendChild(el('div', 'row-detail-label', 'Recent Notes'));
           blk.appendChild(ul);
-          details.appendChild(blk);
+          target.appendChild(blk);
         }
       }
 
       if (!hasAny) {
-        details.appendChild(
+        target.appendChild(
           el(
             'div',
             'row-detail-empty',
@@ -2647,6 +2755,13 @@
           ),
         );
       }
+      if (target !== details) details.appendChild(target);
+    };
+
+    const createRowDetailsShell = (domId) => {
+      const details = el('div', 'row-details hidden');
+      details.id = domId;
+      details.setAttribute('data-row-details', '1');
       return details;
     };
 
@@ -2657,9 +2772,9 @@
       delegations: 'Delegations',
     });
 
-    const applySectionFilter = (section) => {
+    const applySectionFilter = (section, opts) => {
       const ctrl = state.filterControllers[section];
-      if (ctrl) ctrl.apply();
+      if (ctrl) ctrl.apply(opts);
     };
 
     const setupSectionFilterBar = (section) => {
@@ -2731,6 +2846,8 @@
       hostEl.appendChild(bar);
 
       let lastRepoSig = '';
+      let lastRepoItemsRef = null;
+      let lastRepoActiveKey = '';
 
       const syncStageButtons = () => {
         for (const [chipId, btn] of stageButtons.entries()) {
@@ -2740,8 +2857,14 @@
         }
       };
 
-      const syncRepoButtons = (items) => {
+      const syncRepoButtons = (items, useRefCache) => {
+        const activeKey = filterState.repos.join(',');
+        if (useRefCache && items === lastRepoItemsRef && activeKey === lastRepoActiveKey) {
+          return;
+        }
         const chips = filtersApi.deriveRepoChips(items, section, filterState.repos);
+        lastRepoItemsRef = useRefCache ? items : null;
+        lastRepoActiveKey = activeKey;
         const sig = chips
           .map((c) => `${c.id}|${c.label}|${filterState.repos.includes(c.id) ? 1 : 0}`)
           .join('\n');
@@ -2768,17 +2891,136 @@
         }
       };
 
-      const apply = () => {
+      const apply = (opts) => {
+        const forceRender = Boolean(opts && opts.forceRender);
+        const prepared =
+          typeof filtersApi.prepareFilterState === 'function'
+            ? filtersApi.prepareFilterState(filterState)
+            : null;
+        const active = prepared ? prepared.active : filtersApi.hasActiveFilter(filterState);
+        const store = state.sectionStore[section];
+
+        if (store && store.listEl && typeof store.buildCard === 'function') {
+          const normItems = store.normItems;
+          const total = store.items.length;
+
+          syncStageButtons();
+          syncRepoButtons(normItems, true);
+
+          if (total === 0) {
+            if (forceRender || store.renderedMode !== 'empty') {
+              clearChildren(store.listEl);
+              store.listEl.appendChild(el('div', 'sec-empty', store.emptyText));
+              store.cardNodes = [];
+              store.renderedMode = 'empty';
+            }
+            bar.classList.toggle('hidden', !active);
+            meta.classList.toggle('hidden', !active);
+            countEl.textContent = active ? 'Showing 0 of 0' : '';
+            emptyNotice.classList.add('hidden');
+            emptyNotice.textContent = '';
+            return;
+          }
+
+          let shown = 0;
+          if (total <= store.limit) {
+            if (forceRender || store.renderedMode !== 'all' || !store.cardNodes) {
+              clearChildren(store.listEl);
+              const frag = makeFragment();
+              const target = frag || store.listEl;
+              const nodes = new Array(total);
+              for (let i = 0; i < total; i += 1) {
+                const card = store.buildCard(store.items[i], i);
+                nodes[i] = card;
+                target.appendChild(card);
+              }
+              if (frag) store.listEl.appendChild(frag);
+              store.cardNodes = nodes;
+              store.renderedMode = 'all';
+            }
+            for (let i = 0; i < total; i += 1) {
+              const match =
+                !active ||
+                (prepared
+                  ? filtersApi.matchesPreparedFilter(normItems[i], prepared, section)
+                  : filtersApi.matchesFilter(normItems[i], filterState, section));
+              store.cardNodes[i].classList.toggle('hidden', !match);
+              if (match) shown += 1;
+            }
+          } else if (!active) {
+            if (forceRender || store.renderedMode !== 'window') {
+              clearChildren(store.listEl);
+              const cap = Math.min(total, store.limit);
+              const frag = makeFragment();
+              const target = frag || store.listEl;
+              for (let i = 0; i < cap; i += 1) {
+                target.appendChild(store.buildCard(store.items[i], i));
+              }
+              store.renderedCount = cap;
+              if (cap < total) {
+                target.appendChild(
+                  buildWindowMoreFooter(section, cap, total, () =>
+                    appendNextWindow(section, store, null),
+                  ),
+                );
+              }
+              if (frag) store.listEl.appendChild(frag);
+              store.cardNodes = null;
+              store.renderedMode = 'window';
+            }
+            shown = total;
+          } else {
+            const matchedIdx = [];
+            for (let i = 0; i < total; i += 1) {
+              const match = prepared
+                ? filtersApi.matchesPreparedFilter(normItems[i], prepared, section)
+                : filtersApi.matchesFilter(normItems[i], filterState, section);
+              if (match) matchedIdx.push(i);
+            }
+            shown = matchedIdx.length;
+            clearChildren(store.listEl);
+            const cap = Math.min(shown, store.filterLimit);
+            const frag = makeFragment();
+            const target = frag || store.listEl;
+            for (let k = 0; k < cap; k += 1) {
+              const origIdx = matchedIdx[k];
+              target.appendChild(store.buildCard(store.items[origIdx], origIdx));
+            }
+            if (cap < shown) {
+              target.appendChild(
+                buildWindowMoreFooter(section, cap, shown, () => {
+                  store.filterLimit += LIST_WINDOW_STEP;
+                  apply({ forceRender: true });
+                }),
+              );
+            }
+            if (frag) store.listEl.appendChild(frag);
+            store.cardNodes = null;
+            store.renderedMode = 'filtered';
+          }
+
+          bar.classList.toggle('hidden', total === 0 && !active);
+          meta.classList.toggle('hidden', !active);
+          countEl.textContent = active ? `Showing ${shown} of ${total}` : '';
+          const noMatch = active && total > 0 && shown === 0;
+          emptyNotice.classList.toggle('hidden', !noMatch);
+          emptyNotice.textContent = noMatch ? `No matching items (0 of ${total}).` : '';
+          return;
+        }
+
         const cards = findDescendantsByAttr(sectionEl, 'data-filter-item');
         const items = cards.map((card) => filtersApi.readFilterItemFromElement(card, section));
-        const active = filtersApi.hasActiveFilter(filterState);
 
         syncStageButtons();
-        syncRepoButtons(items);
+        syncRepoButtons(items, false);
 
         let shown = 0;
         for (let i = 0; i < cards.length; i += 1) {
-          const match = !active || filtersApi.matchesFilter(items[i], filterState, section);
+          const match =
+            !active ||
+            (prepared
+              ? filtersApi.matchesPreparedFilter(items[i], prepared, section)
+              : filtersApi.matchesFilter(items[i], filterState, section));
           cards[i].classList.toggle('hidden', !match);
           if (match) shown += 1;
         }
@@ -2873,123 +3115,240 @@
       }
     };
 
+    const buildInProgressCard = (item, idx) => {
+      const bead = firstText(item.bead);
+      const card = el('article', 'fleet-row vis-card');
+      if (bead) {
+        card.setAttribute('data-vis-bead', bead);
+        card.setAttribute('data-expand-section', 'in-progress');
+        card.setAttribute('data-expand-bead', bead);
+      }
+      applyFilterAttrs(card, {
+        id: bead,
+        bead,
+        title: firstText(item.title),
+        repo: firstText(item.repo),
+        stage: firstText(item.stage),
+        status: firstText(item.status) || 'in_progress',
+        group: firstText(item.group),
+        'agent-kind': firstText(item.agent_kind),
+        'agent-status': firstText(item.agent_status),
+        'pr-number': Number(item.pr_number) > 0 ? Number(item.pr_number) : '',
+        'pr-url': safeExternalURL(item.pr_url),
+        checks: firstText(item.checks),
+        'review-state': firstText(item.review_state),
+        level: firstText(item.level),
+      });
+
+      const domId = `row-details-in-progress-${idx}`;
+
+      const head = el('div', 'fleet-row-head');
+      if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
+      const prio = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 0;
+      head.appendChild(el('span', 'tag prio-tag', `P${prio}`));
+      const prog = item.child_progress;
+      if (prog && Number(prog.total) > 0) {
+        const lbl = firstText(prog.label) || `${Number(prog.done) || 0}/${Number(prog.total)}`;
+        head.appendChild(el('span', 'tag med mono', lbl));
+      } else if (firstText(item.stage)) {
+        const stage = firstText(item.stage);
+        const tone = stageBadgeTone(stage);
+        head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', stage));
+      }
+      if (firstText(item.age)) {
+        const ageEl = el('span', 'tag age-tag', firstText(item.age));
+        const openAge = firstText(item.open_age);
+        if (openAge && openAge !== firstText(item.age)) {
+          ageEl.setAttribute('title', `Waiting ${firstText(item.age)} · open ${openAge}`);
+        }
+        head.appendChild(ageEl);
+      }
+      if (firstText(item.agent_kind)) {
+        head.appendChild(
+          el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
+        );
+      }
+      appendWorkerRuntimeBadges(head, item);
+
+      let expandBtn = null;
+      if (bead) {
+        const rowActions = el('span', 'row-head-actions');
+        rowActions.appendChild(buildAskButton(bead));
+        const nudgeBtn = triageActions?.buildNudgeButton?.(bead, {
+          quotaWaitLabel: firstText(item.quota_wait?.label),
+        });
+        if (nudgeBtn) rowActions.appendChild(nudgeBtn);
+        expandBtn = el('button', 'btn btn-xs row-expand-btn', 'Details ▾');
+        expandBtn.type = 'button';
+        expandBtn.setAttribute('data-expand-section', 'in-progress');
+        expandBtn.setAttribute('data-expand-bead', bead);
+        expandBtn.setAttribute('aria-expanded', 'false');
+        expandBtn.setAttribute('aria-controls', domId);
+        expandBtn.setAttribute('aria-label', `Toggle details for ${bead}`);
+        rowActions.appendChild(expandBtn);
+        head.appendChild(rowActions);
+      }
+      card.appendChild(head);
+
+      if (firstText(item.title)) {
+        card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
+      }
+      const barEl = buildProgressBarEl(prog);
+      if (barEl) card.appendChild(barEl);
+
+      const sub = el('div', 'fleet-row-sub');
+      const ipAutoBtn = autonomyMenu?.buildBadgeButton('in-progress', bead, item.level, item.autonomy);
+      if (ipAutoBtn) {
+        sub.appendChild(ipAutoBtn);
+      } else if (firstText(item.level)) {
+        sub.appendChild(el('span', '', firstText(item.level)));
+      }
+      appendPRLink(sub, item.pr_number, item.pr_url);
+      if (firstText(item.checks)) sub.appendChild(el('span', '', firstText(item.checks)));
+      if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
+      if (sub.childNodes.length > 0) card.appendChild(sub);
+
+      const details = createRowDetailsShell(domId);
+      card.appendChild(details);
+      if (bead && expandBtn) {
+        bindRowExpandToggle(card, expandBtn, details, 'in-progress', bead, () =>
+          populateRowDetailsEl(details, item),
+        );
+      }
+      return card;
+    };
+
     const renderInProgressSection = (items) => {
       if (!dom.inProgressList) return;
       const list = Array.isArray(items) ? items : [];
       if (dom.inProgressCount) dom.inProgressCount.textContent = String(list.length);
       if (dom.inProgressHeadCount) dom.inProgressHeadCount.textContent = String(list.length);
       if (dom.inProgressPill) dom.inProgressPill.classList.toggle('has', list.length > 0);
-      clearChildren(dom.inProgressList);
-      if (list.length === 0) {
-        dom.inProgressList.appendChild(el('div', 'sec-empty', 'No beads currently in progress.'));
-        applySectionFilter('in-progress');
-        return;
+      const valid = list.filter((item) => item && typeof item === 'object');
+      const normItems = filtersApi
+        ? valid.map((item) => filtersApi.normalizeFilterItem(item, 'in-progress'))
+        : [];
+      const prev = state.sectionStore['in-progress'];
+      state.sectionStore['in-progress'] = {
+        listEl: dom.inProgressList,
+        items: valid,
+        normItems,
+        emptyText: 'No beads currently in progress.',
+        limit: prev ? prev.limit : LIST_WINDOW_STEP,
+        filterLimit: prev ? prev.filterLimit : LIST_WINDOW_STEP,
+        renderedCount: 0,
+        buildCard: buildInProgressCard,
+        cardNodes: null,
+        renderedMode: '',
+      };
+      if (state.filterControllers['in-progress']) {
+        applySectionFilter('in-progress', { forceRender: true });
+      } else {
+        renderSectionStoreFallback('in-progress', null);
       }
-      let idx = 0;
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
-        const bead = firstText(item.bead);
-        const card = el('article', 'fleet-row vis-card');
-        if (bead) {
-          card.setAttribute('data-vis-bead', bead);
-          card.setAttribute('data-expand-section', 'in-progress');
-          card.setAttribute('data-expand-bead', bead);
-        }
-        applyFilterAttrs(card, {
-          id: bead,
-          bead,
-          title: firstText(item.title),
-          repo: firstText(item.repo),
-          stage: firstText(item.stage),
-          status: firstText(item.status) || 'in_progress',
-          group: firstText(item.group),
-          'agent-kind': firstText(item.agent_kind),
-          'agent-status': firstText(item.agent_status),
-          'pr-number': Number(item.pr_number) > 0 ? Number(item.pr_number) : '',
-          'pr-url': safeExternalURL(item.pr_url),
-          checks: firstText(item.checks),
-          'review-state': firstText(item.review_state),
-          level: firstText(item.level),
+    };
+
+    const buildFleetCard = (item, idx) => {
+      const bead = firstText(item.bead);
+      const card = el('article', 'fleet-row');
+      if (bead) {
+        card.setAttribute('data-fleet-bead', bead);
+        card.setAttribute('data-expand-section', 'fleet');
+        card.setAttribute('data-expand-bead', bead);
+      }
+      applyFilterAttrs(card, {
+        id: bead,
+        bead,
+        title: firstText(item.title),
+        repo: firstText(item.repo),
+        stage: firstText(item.stage),
+        status: firstText(item.status),
+        group: firstText(item.group),
+        'state-kind': firstText(item.state_kind),
+        waiting: firstText(item.waiting),
+        gate: firstText(item.gate),
+        'agent-kind': firstText(item.agent_kind),
+        'agent-status': firstText(item.agent_status),
+        'pr-number': Number(item.pr_number) > 0 ? Number(item.pr_number) : '',
+        'pr-url': safeExternalURL(item.pr_url),
+        checks: firstText(item.checks),
+        'review-state': firstText(item.review_state),
+        level: firstText(item.level),
+      });
+
+      const domId = `row-details-fleet-${idx}`;
+
+      const head = el('div', 'fleet-row-head');
+      if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
+      const grp = firstText(item.group);
+      if (grp) {
+        const gTone = fleetGroupBadgeTone(grp);
+        head.appendChild(el('span', gTone ? `tag ${gTone}` : 'tag', grp));
+      }
+      const prog = item.child_progress;
+      if (prog && Number(prog.total) > 0) {
+        const lbl = firstText(prog.label) || `${Number(prog.done) || 0}/${Number(prog.total)}`;
+        head.appendChild(el('span', 'tag med mono', lbl));
+      } else if (firstText(item.stage)) {
+        const stage = firstText(item.stage);
+        const sTone = stageBadgeTone(stage);
+        head.appendChild(el('span', sTone ? `tag ${sTone}` : 'tag', stage));
+      }
+      if (firstText(item.age)) head.appendChild(el('span', 'tag age-tag', firstText(item.age)));
+      if (firstText(item.agent_kind)) {
+        head.appendChild(
+          el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
+        );
+      }
+      appendWorkerRuntimeBadges(head, item);
+      if (item.stale) head.appendChild(el('span', 'tag warn', 'stale'));
+
+      let expandBtn = null;
+      if (bead) {
+        const rowActions = el('span', 'row-head-actions');
+        rowActions.appendChild(buildAskButton(bead));
+        const nudgeBtn = triageActions?.buildNudgeButton?.(bead, {
+          quotaWaitLabel: firstText(item.quota_wait?.label),
         });
-
-        const domId = `row-details-in-progress-${idx}`;
-        idx += 1;
-
-        const head = el('div', 'fleet-row-head');
-        if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
-        const prio = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 0;
-        head.appendChild(el('span', 'tag prio-tag', `P${prio}`));
-        const prog = item.child_progress;
-        if (prog && Number(prog.total) > 0) {
-          const lbl = firstText(prog.label) || `${Number(prog.done) || 0}/${Number(prog.total)}`;
-          head.appendChild(el('span', 'tag med mono', lbl));
-        } else if (firstText(item.stage)) {
-          const stage = firstText(item.stage);
-          const tone = stageBadgeTone(stage);
-          head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', stage));
-        }
-        if (firstText(item.age)) {
-          const ageEl = el('span', 'tag age-tag', firstText(item.age));
-          const openAge = firstText(item.open_age);
-          if (openAge && openAge !== firstText(item.age)) {
-            ageEl.setAttribute('title', `Waiting ${firstText(item.age)} · open ${openAge}`);
-          }
-          head.appendChild(ageEl);
-        }
-        if (firstText(item.agent_kind)) {
-          head.appendChild(
-            el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
-          );
-        }
-        appendWorkerRuntimeBadges(head, item);
-
-        let expandBtn = null;
-        if (bead) {
-          const rowActions = el('span', 'row-head-actions');
-          rowActions.appendChild(buildAskButton(bead));
-          const nudgeBtn = triageActions?.buildNudgeButton?.(bead, {
-            quotaWaitLabel: firstText(item.quota_wait?.label),
-          });
-          if (nudgeBtn) rowActions.appendChild(nudgeBtn);
-          expandBtn = el('button', 'btn btn-xs row-expand-btn', 'Details ▾');
-          expandBtn.type = 'button';
-          expandBtn.setAttribute('data-expand-section', 'in-progress');
-          expandBtn.setAttribute('data-expand-bead', bead);
-          expandBtn.setAttribute('aria-expanded', 'false');
-          expandBtn.setAttribute('aria-controls', domId);
-          expandBtn.setAttribute('aria-label', `Toggle details for ${bead}`);
-          rowActions.appendChild(expandBtn);
-          head.appendChild(rowActions);
-        }
-        card.appendChild(head);
-
-        if (firstText(item.title)) {
-          card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
-        }
-        const barEl = buildProgressBarEl(prog);
-        if (barEl) card.appendChild(barEl);
-
-        const sub = el('div', 'fleet-row-sub');
-        const ipAutoBtn = autonomyMenu?.buildBadgeButton('in-progress', bead, item.level, item.autonomy);
-        if (ipAutoBtn) {
-          sub.appendChild(ipAutoBtn);
-        } else if (firstText(item.level)) {
-          sub.appendChild(el('span', '', firstText(item.level)));
-        }
-        appendPRLink(sub, item.pr_number, item.pr_url);
-        if (firstText(item.checks)) sub.appendChild(el('span', '', firstText(item.checks)));
-        if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
-        if (sub.childNodes.length > 0) card.appendChild(sub);
-
-        const details = buildRowDetailsEl(domId, item);
-        card.appendChild(details);
-        if (bead && expandBtn) {
-          bindRowExpandToggle(card, expandBtn, details, 'in-progress', bead);
-        }
-
-        dom.inProgressList.appendChild(card);
+        if (nudgeBtn) rowActions.appendChild(nudgeBtn);
+        expandBtn = el('button', 'btn btn-xs row-expand-btn', 'Details ▾');
+        expandBtn.type = 'button';
+        expandBtn.setAttribute('data-expand-section', 'fleet');
+        expandBtn.setAttribute('data-expand-bead', bead);
+        expandBtn.setAttribute('aria-expanded', 'false');
+        expandBtn.setAttribute('aria-controls', domId);
+        expandBtn.setAttribute('aria-label', `Toggle details for ${bead}`);
+        rowActions.appendChild(expandBtn);
+        head.appendChild(rowActions);
       }
-      applySectionFilter('in-progress');
+      card.appendChild(head);
+
+      if (firstText(item.title)) {
+        card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
+      }
+      const barEl = buildProgressBarEl(prog);
+      if (barEl) card.appendChild(barEl);
+
+      const sub = el('div', 'fleet-row-sub');
+      const fleetAutoBtn = autonomyMenu?.buildBadgeButton('fleet', bead, item.level, item.autonomy);
+      if (fleetAutoBtn) {
+        sub.appendChild(fleetAutoBtn);
+      } else if (firstText(item.level)) {
+        sub.appendChild(el('span', '', firstText(item.level)));
+      }
+      appendPRLink(sub, item.pr_number, item.pr_url);
+      if (firstText(item.checks)) sub.appendChild(el('span', '', firstText(item.checks)));
+      if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
+      if (sub.childNodes.length > 0) card.appendChild(sub);
+
+      const details = createRowDetailsShell(domId);
+      card.appendChild(details);
+      if (bead && expandBtn) {
+        bindRowExpandToggle(card, expandBtn, details, 'fleet', bead, () =>
+          populateRowDetailsEl(details, item),
+        );
+      }
+      return card;
     };
 
     const renderFleetSection = (items, counts) => {
@@ -3025,118 +3384,101 @@
         dom.fleetSummary.classList.toggle('hidden', !anyBadge);
       }
 
-      clearChildren(dom.fleetList);
-      if (list.length === 0) {
-        dom.fleetList.appendChild(el('div', 'sec-empty', 'No active fleet threads.'));
-        applySectionFilter('fleet');
-        return;
+      const valid = list.filter((item) => item && typeof item === 'object');
+      const normItems = filtersApi
+        ? valid.map((item) => filtersApi.normalizeFilterItem(item, 'fleet'))
+        : [];
+      const prev = state.sectionStore.fleet;
+      state.sectionStore.fleet = {
+        listEl: dom.fleetList,
+        items: valid,
+        normItems,
+        emptyText: 'No active fleet threads.',
+        limit: prev ? prev.limit : LIST_WINDOW_STEP,
+        filterLimit: prev ? prev.filterLimit : LIST_WINDOW_STEP,
+        renderedCount: 0,
+        buildCard: buildFleetCard,
+        cardNodes: null,
+        renderedMode: '',
+      };
+      if (state.filterControllers.fleet) {
+        applySectionFilter('fleet', { forceRender: true });
+      } else {
+        renderSectionStoreFallback('fleet', null);
       }
+    };
 
-      let idx = 0;
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
-        const bead = firstText(item.bead);
-        const card = el('article', 'fleet-row');
-        if (bead) {
-          card.setAttribute('data-fleet-bead', bead);
-          card.setAttribute('data-expand-section', 'fleet');
-          card.setAttribute('data-expand-bead', bead);
-        }
-        applyFilterAttrs(card, {
-          id: bead,
-          bead,
-          title: firstText(item.title),
-          repo: firstText(item.repo),
-          stage: firstText(item.stage),
-          status: firstText(item.status),
-          group: firstText(item.group),
-          'state-kind': firstText(item.state_kind),
-          waiting: firstText(item.waiting),
-          gate: firstText(item.gate),
-          'agent-kind': firstText(item.agent_kind),
-          'agent-status': firstText(item.agent_status),
-          'pr-number': Number(item.pr_number) > 0 ? Number(item.pr_number) : '',
-          'pr-url': safeExternalURL(item.pr_url),
-          checks: firstText(item.checks),
-          'review-state': firstText(item.review_state),
-          level: firstText(item.level),
-        });
+    const buildDelegationCard = (d) => {
+      const id = firstText(d.id);
+      const bead = firstText(d.bead);
+      const beads = Array.isArray(d.beads) ? d.beads.map((b) => firstText(b)).filter(Boolean) : [];
+      const askBead = bead || beads[0] || '';
+      const st = d.canceled ? 'canceled' : firstText(d.state);
+      const needsAck = Boolean(d.needs_ack) && !state.ackedIds[id] && !state.liveAckedIds[id];
 
-        const domId = `row-details-fleet-${idx}`;
-        idx += 1;
+      const card = el('article', 'fleet-row');
+      if (id) card.setAttribute('data-delegation-id', id);
+      if (st) card.setAttribute('data-delegation-state', st);
+      if (bead) card.setAttribute('data-delegation-bead', bead);
+      if (needsAck) card.setAttribute('data-delegation-needs-ack', '1');
+      applyFilterAttrs(card, {
+        id,
+        bead,
+        beads: beads.join(','),
+        title: firstText(d.goal),
+        subtitle: firstText(d.summary, d.error),
+        repo: firstText(d.repo),
+        'pr-number': Number(d.pr_number) > 0 ? Number(d.pr_number) : '',
+        'pr-url': safeExternalURL(d.pr_url),
+        status: st,
+        'needs-ack': needsAck ? '1' : '',
+        canceled: d.canceled ? '1' : '',
+      });
 
-        const head = el('div', 'fleet-row-head');
-        if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
-        const grp = firstText(item.group);
-        if (grp) {
-          const gTone = fleetGroupBadgeTone(grp);
-          head.appendChild(el('span', gTone ? `tag ${gTone}` : 'tag', grp));
-        }
-        const prog = item.child_progress;
-        if (prog && Number(prog.total) > 0) {
-          const lbl = firstText(prog.label) || `${Number(prog.done) || 0}/${Number(prog.total)}`;
-          head.appendChild(el('span', 'tag med mono', lbl));
-        } else if (firstText(item.stage)) {
-          const stage = firstText(item.stage);
-          const sTone = stageBadgeTone(stage);
-          head.appendChild(el('span', sTone ? `tag ${sTone}` : 'tag', stage));
-        }
-        if (firstText(item.age)) head.appendChild(el('span', 'tag age-tag', firstText(item.age)));
-        if (firstText(item.agent_kind)) {
-          head.appendChild(
-            el('span', 'tag', `${firstText(item.agent_kind)} ${firstText(item.agent_status)}`.trim()),
-          );
-        }
-        appendWorkerRuntimeBadges(head, item);
-        if (item.stale) head.appendChild(el('span', 'tag warn', 'stale'));
-
-        let expandBtn = null;
-        if (bead) {
-          const rowActions = el('span', 'row-head-actions');
-          rowActions.appendChild(buildAskButton(bead));
-          const nudgeBtn = triageActions?.buildNudgeButton?.(bead, {
-            quotaWaitLabel: firstText(item.quota_wait?.label),
-          });
-          if (nudgeBtn) rowActions.appendChild(nudgeBtn);
-          expandBtn = el('button', 'btn btn-xs row-expand-btn', 'Details ▾');
-          expandBtn.type = 'button';
-          expandBtn.setAttribute('data-expand-section', 'fleet');
-          expandBtn.setAttribute('data-expand-bead', bead);
-          expandBtn.setAttribute('aria-expanded', 'false');
-          expandBtn.setAttribute('aria-controls', domId);
-          expandBtn.setAttribute('aria-label', `Toggle details for ${bead}`);
-          rowActions.appendChild(expandBtn);
-          head.appendChild(rowActions);
-        }
-        card.appendChild(head);
-
-        if (firstText(item.title)) {
-          card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
-        }
-        const barEl = buildProgressBarEl(prog);
-        if (barEl) card.appendChild(barEl);
-
-        const sub = el('div', 'fleet-row-sub');
-        const fleetAutoBtn = autonomyMenu?.buildBadgeButton('fleet', bead, item.level, item.autonomy);
-        if (fleetAutoBtn) {
-          sub.appendChild(fleetAutoBtn);
-        } else if (firstText(item.level)) {
-          sub.appendChild(el('span', '', firstText(item.level)));
-        }
-        appendPRLink(sub, item.pr_number, item.pr_url);
-        if (firstText(item.checks)) sub.appendChild(el('span', '', firstText(item.checks)));
-        if (firstText(item.review_state)) sub.appendChild(el('span', '', firstText(item.review_state)));
-        if (sub.childNodes.length > 0) card.appendChild(sub);
-
-        const details = buildRowDetailsEl(domId, item);
-        card.appendChild(details);
-        if (bead && expandBtn) {
-          bindRowExpandToggle(card, expandBtn, details, 'fleet', bead);
-        }
-
-        dom.fleetList.appendChild(card);
+      const head = el('div', 'fleet-row-head');
+      if (id) head.appendChild(el('span', 'bead', id));
+      if (st) {
+        const tone = delegationStateTone(d.state, d.canceled);
+        head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', st));
       }
-      applySectionFilter('fleet');
+      if (bead) head.appendChild(buildTaskBadgeNode(bead, 'tag mono'));
+      if (needsAck) head.appendChild(el('span', 'tag warn', 'unacked'));
+      if (askBead) {
+        const rowActions = el('span', 'row-head-actions');
+        rowActions.appendChild(buildAskButton(askBead));
+        head.appendChild(rowActions);
+      }
+      card.appendChild(head);
+
+      if (firstText(d.goal)) card.appendChild(el('div', 'dlg-goal', firstText(d.goal)));
+      if (firstText(d.summary)) card.appendChild(el('div', 'dlg-summary', firstText(d.summary)));
+      if (firstText(d.error)) card.appendChild(el('div', 'dlg-summary dlg-error', firstText(d.error)));
+
+      const sub = el('div', 'fleet-row-sub');
+      const updated = formatShortTime(d.updated_at);
+      if (updated) sub.appendChild(el('span', '', `Updated ${updated}`));
+      if (beads.length > 0) {
+        const beadsSpan = el('span', '', '');
+        beadsSpan.appendChild(document.createTextNode('Beads: '));
+        for (let bi = 0; bi < beads.length; bi += 1) {
+          if (bi > 0) beadsSpan.appendChild(document.createTextNode(', '));
+          beadsSpan.appendChild(buildTaskBadgeNode(beads[bi], 'mono'));
+        }
+        sub.appendChild(beadsSpan);
+      }
+      if (sub.childNodes.length > 0) card.appendChild(sub);
+
+      if (needsAck && id) {
+        const actions = el('div', 'actions');
+        const ackBtn = el('button', 'btn btn-sm', 'Ack result');
+        ackBtn.type = 'button';
+        ackBtn.setAttribute('data-desk-ack', id);
+        ackBtn.disabled = !state.alive || state.revoked;
+        ackBtn.addEventListener('click', () => ackResultIds([id], ackBtn));
+        actions.appendChild(ackBtn);
+        card.appendChild(actions);
+      }
+      return card;
     };
 
     const renderDelegationsSection = (items, counts) => {
@@ -3162,90 +3504,88 @@
         }
       }
 
-      clearChildren(dom.delegationsList);
-      if (list.length === 0) {
-        dom.delegationsList.appendChild(
-          el('div', 'sec-empty', 'No active, parked, or recent delegations.'),
-        );
-        applySectionFilter('delegations');
-        return;
+      const valid = list.filter((d) => d && typeof d === 'object');
+      const normItems = filtersApi
+        ? valid.map((d) => {
+            const id = firstText(d.id);
+            const needsAck = Boolean(d.needs_ack) && !state.ackedIds[id] && !state.liveAckedIds[id];
+            return filtersApi.normalizeFilterItem(
+              {
+                ...d,
+                state: d.canceled ? 'canceled' : firstText(d.state),
+                needs_ack: needsAck,
+              },
+              'delegations',
+            );
+          })
+        : [];
+      const prev = state.sectionStore.delegations;
+      state.sectionStore.delegations = {
+        listEl: dom.delegationsList,
+        items: valid,
+        normItems,
+        emptyText: 'No active, parked, or recent delegations.',
+        limit: prev ? prev.limit : LIST_WINDOW_STEP,
+        filterLimit: prev ? prev.filterLimit : LIST_WINDOW_STEP,
+        renderedCount: 0,
+        buildCard: buildDelegationCard,
+        cardNodes: null,
+        renderedMode: '',
+      };
+      if (state.filterControllers.delegations) {
+        applySectionFilter('delegations', { forceRender: true });
+      } else {
+        renderSectionStoreFallback('delegations', null);
       }
+    };
 
-      for (const d of list) {
-        if (!d || typeof d !== 'object') continue;
-        const id = firstText(d.id);
-        const bead = firstText(d.bead);
-        const beads = Array.isArray(d.beads) ? d.beads.map((b) => firstText(b)).filter(Boolean) : [];
-        const askBead = bead || beads[0] || '';
-        const st = d.canceled ? 'canceled' : firstText(d.state);
-        const needsAck = Boolean(d.needs_ack) && !state.ackedIds[id] && !state.liveAckedIds[id];
+    const buildStaleTriageCard = (item) => {
+      const bead = firstText(item.bead);
+      const signal = firstText(item.signal) || 'prioritize';
+      const reason = firstText(item.reason);
+      const card = el('article', 'fleet-row vis-card triage-card');
+      if (bead) card.setAttribute('data-triage-bead', bead);
+      card.setAttribute('data-triage-signal', signal);
+      if (reason) card.setAttribute('data-triage-reason', reason);
 
-        const card = el('article', 'fleet-row');
-        if (id) card.setAttribute('data-delegation-id', id);
-        if (st) card.setAttribute('data-delegation-state', st);
-        if (bead) card.setAttribute('data-delegation-bead', bead);
-        if (needsAck) card.setAttribute('data-delegation-needs-ack', '1');
-        applyFilterAttrs(card, {
-          id,
-          bead,
-          beads: beads.join(','),
-          title: firstText(d.goal),
-          subtitle: firstText(d.summary, d.error),
-          repo: firstText(d.repo),
-          'pr-number': Number(d.pr_number) > 0 ? Number(d.pr_number) : '',
-          'pr-url': safeExternalURL(d.pr_url),
-          status: st,
-          'needs-ack': needsAck ? '1' : '',
-          canceled: d.canceled ? '1' : '',
-        });
-
-        const head = el('div', 'fleet-row-head');
-        if (id) head.appendChild(el('span', 'bead', id));
-        if (st) {
-          const tone = delegationStateTone(d.state, d.canceled);
-          head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', st));
+      const head = el('div', 'fleet-row-head');
+      if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
+      const prio = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 0;
+      head.appendChild(el('span', 'tag prio-tag', `P${prio}`));
+      const tone = triageSignalTone(signal);
+      head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', signal));
+      if (firstText(item.age)) {
+        const ageEl = el('span', 'tag age-tag', firstText(item.age));
+        const openAge = firstText(item.open_age);
+        if (openAge && openAge !== firstText(item.age)) {
+          ageEl.setAttribute('title', `Waiting ${firstText(item.age)} · open ${openAge}`);
         }
-        if (bead) head.appendChild(buildTaskBadgeNode(bead, 'tag mono'));
-        if (needsAck) head.appendChild(el('span', 'tag warn', 'unacked'));
-        if (askBead) {
+        head.appendChild(ageEl);
+      }
+      if (firstText(item.group)) {
+        head.appendChild(el('span', 'tag', firstText(item.group)));
+      }
+      if (bead) {
+        const closeBtn = triageActions?.buildCloseButton?.('stale-triage', bead, {
+          signal,
+          reason,
+        });
+        if (closeBtn) {
           const rowActions = el('span', 'row-head-actions');
-          rowActions.appendChild(buildAskButton(askBead));
+          rowActions.appendChild(closeBtn);
           head.appendChild(rowActions);
         }
-        card.appendChild(head);
-
-        if (firstText(d.goal)) card.appendChild(el('div', 'dlg-goal', firstText(d.goal)));
-        if (firstText(d.summary)) card.appendChild(el('div', 'dlg-summary', firstText(d.summary)));
-        if (firstText(d.error)) card.appendChild(el('div', 'dlg-summary dlg-error', firstText(d.error)));
-
-        const sub = el('div', 'fleet-row-sub');
-        const updated = formatShortTime(d.updated_at);
-        if (updated) sub.appendChild(el('span', '', `Updated ${updated}`));
-        if (beads.length > 0) {
-          const beadsSpan = el('span', '', '');
-          beadsSpan.appendChild(document.createTextNode('Beads: '));
-          for (let bi = 0; bi < beads.length; bi += 1) {
-            if (bi > 0) beadsSpan.appendChild(document.createTextNode(', '));
-            beadsSpan.appendChild(buildTaskBadgeNode(beads[bi], 'mono'));
-          }
-          sub.appendChild(beadsSpan);
-        }
-        if (sub.childNodes.length > 0) card.appendChild(sub);
-
-        if (needsAck && id) {
-          const actions = el('div', 'actions');
-          const ackBtn = el('button', 'btn btn-sm', 'Ack result');
-          ackBtn.type = 'button';
-          ackBtn.setAttribute('data-desk-ack', id);
-          ackBtn.disabled = !state.alive || state.revoked;
-          ackBtn.addEventListener('click', () => ackResultIds([id], ackBtn));
-          actions.appendChild(ackBtn);
-          card.appendChild(actions);
-        }
-
-        dom.delegationsList.appendChild(card);
       }
-      applySectionFilter('delegations');
+      card.appendChild(head);
+
+      if (firstText(item.title)) {
+        card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
+      }
+      const sub = el('div', 'fleet-row-sub');
+      if (reason) sub.appendChild(el('span', '', reason));
+      appendPRLink(sub, item.pr_number, item.pr_url);
+      if (sub.childNodes.length > 0) card.appendChild(sub);
+      return card;
     };
 
     const renderStaleTriageSection = (items) => {
@@ -3255,81 +3595,65 @@
       if (dom.staleCount) dom.staleCount.textContent = String(list.length);
       if (dom.staleHeadCount) dom.staleHeadCount.textContent = String(list.length);
       if (dom.stalePill) dom.stalePill.classList.toggle('has-warn', list.length > 0);
-      clearChildren(dom.staleList);
-      if (list.length === 0) {
-        dom.staleList.appendChild(
-          el('div', 'sec-empty', 'No items open or waiting longer than 7 days.'),
-        );
+      const valid = list.filter((item) => item && typeof item === 'object');
+      const prev = state.sectionStore['stale-triage'];
+      let limit = prev ? prev.limit : LIST_WINDOW_STEP;
+      if (triageActions?.hasOpenClose?.() && valid.length > limit) {
+        for (let i = limit; i < valid.length; i += 1) {
+          const b = firstText(valid[i]?.bead);
+          if (b && triageActions.getOpenDraft?.('stale-triage', b)?.open) {
+            limit = i + 1;
+          }
+        }
+      }
+      state.sectionStore['stale-triage'] = {
+        listEl: dom.staleList,
+        items: valid,
+        normItems: [],
+        emptyText: 'No items open or waiting longer than 7 days.',
+        limit,
+        filterLimit: LIST_WINDOW_STEP,
+        renderedCount: 0,
+        buildCard: buildStaleTriageCard,
+        cardNodes: null,
+        renderedMode: '',
+      };
+      renderSectionStoreFallback('stale-triage', () => {
         triageActions?.reconcileSection?.('stale-triage', dom.staleList);
-        return;
-      }
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
-        const bead = firstText(item.bead);
-        const signal = firstText(item.signal) || 'prioritize';
-        const reason = firstText(item.reason);
-        const card = el('article', 'fleet-row vis-card triage-card');
-        if (bead) card.setAttribute('data-triage-bead', bead);
-        card.setAttribute('data-triage-signal', signal);
-        if (reason) card.setAttribute('data-triage-reason', reason);
-
-        const head = el('div', 'fleet-row-head');
-        if (bead) head.appendChild(buildTaskBadgeNode(bead, 'bead'));
-        const prio = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : 0;
-        head.appendChild(el('span', 'tag prio-tag', `P${prio}`));
-        const tone = triageSignalTone(signal);
-        head.appendChild(el('span', tone ? `tag ${tone}` : 'tag', signal));
-        if (firstText(item.age)) {
-          const ageEl = el('span', 'tag age-tag', firstText(item.age));
-          const openAge = firstText(item.open_age);
-          if (openAge && openAge !== firstText(item.age)) {
-            ageEl.setAttribute('title', `Waiting ${firstText(item.age)} · open ${openAge}`);
-          }
-          head.appendChild(ageEl);
-        }
-        if (firstText(item.group)) {
-          head.appendChild(el('span', 'tag', firstText(item.group)));
-        }
-        if (bead) {
-          const closeBtn = triageActions?.buildCloseButton?.('stale-triage', bead, {
-            signal,
-            reason,
-          });
-          if (closeBtn) {
-            const rowActions = el('span', 'row-head-actions');
-            rowActions.appendChild(closeBtn);
-            head.appendChild(rowActions);
-          }
-        }
-        card.appendChild(head);
-
-        if (firstText(item.title)) {
-          card.appendChild(el('div', 'fleet-row-title', firstText(item.title)));
-        }
-        const sub = el('div', 'fleet-row-sub');
-        if (reason) sub.appendChild(el('span', '', reason));
-        appendPRLink(sub, item.pr_number, item.pr_url);
-        if (sub.childNodes.length > 0) card.appendChild(sub);
-
-        dom.staleList.appendChild(card);
-      }
-      triageActions?.reconcileSection?.('stale-triage', dom.staleList);
+      });
     };
 
     const removeClosedBeadCardsFromDOM = (closedBead) => {
       const bead = firstText(closedBead);
       if (!bead) return;
+      clearDeskJSONCache();
 
       if (dom.staleList) {
+        const staleStore = state.sectionStore['stale-triage'];
         let removedStale = false;
-        const staleCards = findDescendantsByAttr(dom.staleList, 'data-triage-bead');
         let remainingStale = 0;
-        for (const card of staleCards) {
-          if (firstText(card.getAttribute('data-triage-bead')) === bead) {
-            card.parentNode?.removeChild?.(card);
+        if (staleStore && Array.isArray(staleStore.items)) {
+          const beforeLen = staleStore.items.length;
+          staleStore.items = staleStore.items.filter((item) => firstText(item?.bead) !== bead);
+          remainingStale = staleStore.items.length;
+          if (remainingStale < beforeLen) {
             removedStale = true;
-          } else {
-            remainingStale += 1;
+            for (const card of findDescendantsByAttr(dom.staleList, 'data-triage-bead')) {
+              if (firstText(card.getAttribute('data-triage-bead')) === bead) {
+                card.parentNode?.removeChild?.(card);
+                if (staleStore.renderedCount > 0) staleStore.renderedCount -= 1;
+              }
+            }
+          }
+        } else {
+          const staleCards = findDescendantsByAttr(dom.staleList, 'data-triage-bead');
+          for (const card of staleCards) {
+            if (firstText(card.getAttribute('data-triage-bead')) === bead) {
+              card.parentNode?.removeChild?.(card);
+              removedStale = true;
+            } else {
+              remainingStale += 1;
+            }
           }
         }
         if (removedStale) {
@@ -3341,6 +3665,29 @@
             dom.staleList.appendChild(
               el('div', 'sec-empty', 'No items open or waiting longer than 7 days.'),
             );
+            if (staleStore) staleStore.renderedCount = 0;
+          } else if (staleStore) {
+            const last = dom.staleList.lastChild;
+            if (
+              last &&
+              typeof last.getAttribute === 'function' &&
+              last.getAttribute('data-window-more') === 'stale-triage'
+            ) {
+              dom.staleList.removeChild(last);
+            }
+            if (staleStore.renderedCount === 0) {
+              renderSectionStoreFallback('stale-triage', () => {
+                triageActions?.reconcileSection?.('stale-triage', dom.staleList);
+              });
+            } else if (staleStore.renderedCount < remainingStale) {
+              dom.staleList.appendChild(
+                buildWindowMoreFooter('stale-triage', staleStore.renderedCount, remainingStale, () =>
+                  appendNextWindow('stale-triage', staleStore, () => {
+                    triageActions?.reconcileSection?.('stale-triage', dom.staleList);
+                  }),
+                ),
+              );
+            }
           }
         }
       }
@@ -3488,54 +3835,80 @@
       if (reconcileOverflow) state.pendingOverflowReconcile = true;
       const reqSeq = ++state.inboxMetaSeq;
       try {
+        const headers = { Accept: 'application/json' };
+        if (state.deskJSONETag && !state.pendingOverflowReconcile) {
+          headers['If-None-Match'] = state.deskJSONETag;
+        }
         const resp = await fetch('/desk.json', {
           method: 'GET',
           credentials: 'same-origin',
-          headers: { Accept: 'application/json' },
+          headers,
           cache: 'no-store',
         });
-        const res = await parseJSONResponse(resp);
-        if (res.status === 403 || res.status === 401) {
+        if (resp.status === 403 || resp.status === 401) {
           state.revoked = true;
           state.connection = 'revoked';
           cancelStream();
           renderAll();
           return;
         }
-        if (state.revoked || reqSeq !== state.inboxMetaSeq || !res.ok || !res.body) {
+        const respETag =
+          typeof resp.headers?.get === 'function'
+            ? firstText(resp.headers.get('etag') || resp.headers.get('ETag'))
+            : '';
+        if (resp.status === 304) {
+          if (state.revoked || reqSeq !== state.inboxMetaSeq) return;
+          if (respETag) state.deskJSONETag = respETag;
+          return;
+        }
+        const raw = await resp.text();
+        if (state.revoked || reqSeq !== state.inboxMetaSeq || !resp.ok) {
           return;
         }
         const shouldReconcile = state.pendingOverflowReconcile;
+        if (!shouldReconcile && raw && raw === state.lastDeskJSONRaw) {
+          if (respETag) state.deskJSONETag = respETag;
+          return;
+        }
+        let body = null;
+        try {
+          body = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (!body) return;
+        state.lastDeskJSONRaw = raw;
+        if (respETag) state.deskJSONETag = respETag;
         state.pendingOverflowReconcile = false;
-        const liveResults = collectInboxResultsFromPayload(res.body);
+        const liveResults = collectInboxResultsFromPayload(body);
         if (
-          Object.prototype.hasOwnProperty.call(res.body, 'in_progress') ||
-          res.body.fleet_counts
+          Object.prototype.hasOwnProperty.call(body, 'in_progress') ||
+          body.fleet_counts
         ) {
-          renderInProgressSection(res.body.in_progress);
+          renderInProgressSection(body.in_progress);
         }
         if (
-          Object.prototype.hasOwnProperty.call(res.body, 'stale_triage') ||
-          res.body.fleet_counts
+          Object.prototype.hasOwnProperty.call(body, 'stale_triage') ||
+          body.fleet_counts
         ) {
-          renderStaleTriageSection(res.body.stale_triage);
+          renderStaleTriageSection(body.stale_triage);
         }
         if (
           dom.fleetList &&
-          (Object.prototype.hasOwnProperty.call(res.body, 'fleet') || res.body.fleet_counts)
+          (Object.prototype.hasOwnProperty.call(body, 'fleet') || body.fleet_counts)
         ) {
-          renderFleetSection(res.body.fleet, res.body.fleet_counts);
+          renderFleetSection(body.fleet, body.fleet_counts);
         }
         if (
           dom.delegationsList &&
-          (Object.prototype.hasOwnProperty.call(res.body, 'delegations') || res.body.fleet_counts)
+          (Object.prototype.hasOwnProperty.call(body, 'delegations') || body.fleet_counts)
         ) {
-          renderDelegationsSection(res.body.delegations, res.body.fleet_counts);
+          renderDelegationsSection(body.delegations, body.fleet_counts);
         }
         applySectionFilter('questions');
-        autonomyMenu?.updateFromSnapshot?.(res.body);
-        triageActions?.updateFromSnapshot?.(res.body);
-        taskLinkResolver?.seedFromSnapshot?.(res.body);
+        autonomyMenu?.updateFromSnapshot?.(body);
+        triageActions?.updateFromSnapshot?.(body);
+        taskLinkResolver?.seedFromSnapshot?.(body);
         if (shouldReconcile) {
           const merged = [];
           const seen = Object.create(null);
@@ -4597,6 +4970,7 @@
           state.ackedIds[id] = true;
           state.liveAckedIds[id] = true;
         }
+        clearDeskJSONCache();
         state.handoffRefs = state.handoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
         state.ssrHandoffRefs = state.ssrHandoffRefs.filter((ref) => !state.liveAckedIds[ref.id]);
         syncControls();
@@ -4613,6 +4987,7 @@
         document,
         window,
         onApplied: () => {
+          clearDeskJSONCache();
           refreshDelegationMetadata(false);
         },
         onUnauthorized: () => {

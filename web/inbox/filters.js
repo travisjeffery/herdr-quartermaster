@@ -144,32 +144,28 @@
     return trimmed;
   };
 
-  const extractRepoFromPRURL = (rawUrl) => {
+  const extractPRPartsFromURL = (rawUrl) => {
     const parsed = parseSafeHTTPURL(rawUrl);
-    if (!parsed) return '';
+    if (!parsed) return { repo: '', number: 0 };
     const segs = parsed.pathname.split('/').filter(Boolean);
     for (let i = 1; i < segs.length; i += 1) {
       const seg = segs[i].toLowerCase();
       if (seg === 'pull' || seg === 'pulls' || seg === 'merge_requests') {
-        return stripGitSuffix(segs[i - 1]);
+        const repo = stripGitSuffix(segs[i - 1]);
+        let number = 0;
+        if (i + 1 < segs.length) {
+          const n = Number(segs[i + 1]);
+          if (Number.isInteger(n) && n > 0) number = n;
+        }
+        return { repo, number };
       }
     }
-    return '';
+    return { repo: '', number: 0 };
   };
 
-  const extractPRNumberFromURL = (rawUrl) => {
-    const parsed = parseSafeHTTPURL(rawUrl);
-    if (!parsed) return 0;
-    const segs = parsed.pathname.split('/').filter(Boolean);
-    for (let i = 1; i + 1 < segs.length; i += 1) {
-      const seg = segs[i].toLowerCase();
-      if (seg === 'pull' || seg === 'pulls' || seg === 'merge_requests') {
-        const n = Number(segs[i + 1]);
-        if (Number.isInteger(n) && n > 0) return n;
-      }
-    }
-    return 0;
-  };
+  const extractRepoFromPRURL = (rawUrl) => extractPRPartsFromURL(rawUrl).repo;
+
+  const extractPRNumberFromURL = (rawUrl) => extractPRPartsFromURL(rawUrl).number;
 
   const extractBeadPrefix = (rawId) => {
     const s = cleanText(rawId);
@@ -197,40 +193,30 @@
     return extractBeadPrefix(cleanText(item.id));
   };
 
-  const normalizePRNumber = (rawNum, prUrl) => {
-    const n = Number(rawNum);
-    if (Number.isInteger(n) && n > 0) return n;
-    return extractPRNumberFromURL(prUrl);
-  };
-
   const normalizeFilterItem = (raw, section) => {
     const src = raw && typeof raw === 'object' ? raw : {};
     const prUrl = cleanText(src.prUrl || src.pr_url || src.evidence?.pr_url);
-    const prNumber = normalizePRNumber(src.prNumber ?? src.pr_number, prUrl);
+    const prParts = prUrl ? extractPRPartsFromURL(prUrl) : { repo: '', number: 0 };
+    const rawNum = Number(src.prNumber ?? src.pr_number);
+    const prNumber = Number.isInteger(rawNum) && rawNum > 0 ? rawNum : prParts.number;
     const bead = cleanText(src.bead);
     let beads = [];
     if (Array.isArray(src.beads)) {
-      beads = src.beads.map(cleanText).filter(Boolean);
-    } else if (typeof src.beads === 'string') {
+      if (src.beads.length > 0) beads = src.beads.map(cleanText).filter(Boolean);
+    } else if (typeof src.beads === 'string' && src.beads) {
       beads = src.beads.split(',').map(cleanText).filter(Boolean);
     }
     const id = cleanText(src.id) || bead;
-    const repo = deriveItemRepo({
-      id,
-      bead,
-      beads,
-      repo: src.repo,
-      prUrl,
-    });
-    const prefix =
-      extractBeadPrefix(bead) ||
-      (beads.length > 0 ? extractBeadPrefix(beads[0]) : '') ||
-      extractBeadPrefix(id);
-    const prRepo = extractRepoFromPRURL(prUrl);
-    const status = lowerText(src.status || src.state);
+    const explicitRepo = cleanText(src.repo);
+    const prRepo = prParts.repo;
+    const primaryBead = bead || (beads.length > 0 ? beads[0] : '');
+    const prefix = extractBeadPrefix(primaryBead) || extractBeadPrefix(id);
+    const repo = explicitRepo ? stripGitSuffix(explicitRepo) : prRepo || prefix;
+    const sec = cleanText(section);
+    const status = lowerText(src.status || src.state) || (sec === 'in-progress' ? 'in_progress' : '');
     const canceled = Boolean(src.canceled) || status === 'canceled';
     return {
-      section: cleanText(section),
+      section: sec,
       id,
       bead,
       beads,
@@ -246,6 +232,7 @@
       stage: lowerText(src.stage),
       status,
       group: lowerText(src.group),
+      signal: lowerText(src.signal),
       stateKind: lowerText(src.stateKind || src.state_kind),
       waiting: lowerText(src.waiting),
       gate: lowerText(src.gate),
@@ -258,6 +245,7 @@
       needsAck: Boolean(src.needsAck ?? src.needs_ack),
       canceled,
       parked: Boolean(src.parked),
+      _searchText: null,
     };
   };
 
@@ -360,35 +348,104 @@
   };
 
   const buildSearchHaystack = (item) => {
-    const parts = [
-      item.id,
-      item.bead,
-      ...item.beads,
-      item.title,
-      item.subtitle,
-      item.repo,
-      item.prefix,
-      item.prRepo,
-      item.stage,
-      item.status,
-      item.group,
-      item.stateKind,
-      item.waiting,
-      item.gate,
-      item.agentKind,
-      item.agentStatus,
-      item.checks,
-      item.reviewState,
-      item.level,
-      item.kind,
-    ];
-    if (item.prNumber > 0) {
-      parts.push(`#${item.prNumber}`, `pr #${item.prNumber}`, `pr${item.prNumber}`, String(item.prNumber));
+    let out = '';
+    const add = (v) => {
+      if (v) out = out ? `${out} ${v}` : v;
+    };
+    add(item.id);
+    if (item.bead && item.bead !== item.id) add(item.bead);
+    if (item.beads && item.beads.length > 0) {
+      for (let i = 0; i < item.beads.length; i += 1) add(item.beads[i]);
     }
-    if (item.needsAck) parts.push('unacked', 'needs_ack');
-    if (item.canceled) parts.push('canceled');
-    if (item.parked) parts.push('parked');
-    return parts.filter(Boolean).join(' ').toLowerCase();
+    add(item.title);
+    add(item.subtitle);
+    add(item.repo);
+    add(item.prefix);
+    add(item.prRepo);
+    add(item.stage);
+    add(item.status);
+    add(item.group);
+    add(item.signal);
+    add(item.stateKind);
+    add(item.waiting);
+    add(item.gate);
+    add(item.agentKind);
+    add(item.agentStatus);
+    add(item.checks);
+    add(item.reviewState);
+    add(item.level);
+    add(item.kind);
+    if (item.prNumber > 0) {
+      const n = String(item.prNumber);
+      add(`#${n} pr #${n} pr${n} ${n}`);
+    }
+    if (item.needsAck) add('unacked needs_ack');
+    if (item.canceled) add('canceled');
+    if (item.parked) add('parked');
+    return out.toLowerCase();
+  };
+
+  const getSearchHaystack = (item) => {
+    if (item._searchText !== null && item._searchText !== undefined) {
+      return item._searchText;
+    }
+    const text = buildSearchHaystack(item);
+    item._searchText = text;
+    return text;
+  };
+
+  const prepareFilterState = (rawState) => {
+    const st = normalizeFilterState(rawState);
+    const q = lowerText(st.query);
+    const queryTokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const wantHasPR = st.stages.includes('has_pr');
+    const stageGroup = wantHasPR ? st.stages.filter((s) => s !== 'has_pr') : st.stages;
+    const repoSet = st.repos.length > 0 ? new Set(st.repos) : null;
+    const active = Boolean(queryTokens.length > 0 || st.stages.length > 0 || st.repos.length > 0);
+    return {
+      state: st,
+      active,
+      queryTokens,
+      wantHasPR,
+      stageGroup,
+      repoSet,
+    };
+  };
+
+  const matchesPreparedFilter = (rawItem, prepared, section) => {
+    if (!prepared || !prepared.active) return true;
+    const item =
+      rawItem && typeof rawItem === 'object' && Object.prototype.hasOwnProperty.call(rawItem, 'repoLower')
+        ? rawItem
+        : normalizeFilterItem(rawItem, section);
+    const sec = cleanText(section || item.section);
+
+    if (prepared.repoSet) {
+      if (!item.repoLower || !prepared.repoSet.has(item.repoLower)) return false;
+    }
+
+    if (prepared.wantHasPR && !itemMatchesStageChip(item, 'has_pr', sec)) {
+      return false;
+    }
+    if (prepared.stageGroup.length > 0) {
+      let stageHit = false;
+      for (let i = 0; i < prepared.stageGroup.length; i += 1) {
+        if (itemMatchesStageChip(item, prepared.stageGroup[i], sec)) {
+          stageHit = true;
+          break;
+        }
+      }
+      if (!stageHit) return false;
+    }
+
+    if (prepared.queryTokens.length > 0) {
+      const haystack = getSearchHaystack(item);
+      for (let i = 0; i < prepared.queryTokens.length; i += 1) {
+        if (!haystack.includes(prepared.queryTokens[i])) return false;
+      }
+    }
+
+    return true;
   };
 
   const itemMatchesQuery = (rawItem, rawQuery, section) => {
@@ -398,63 +455,43 @@
       rawItem && typeof rawItem === 'object' && Object.prototype.hasOwnProperty.call(rawItem, 'repoLower')
         ? rawItem
         : normalizeFilterItem(rawItem, section);
-    const haystack = buildSearchHaystack(item);
+    const haystack = getSearchHaystack(item);
     const tokens = q.split(/\s+/).filter(Boolean);
-    for (const tok of tokens) {
-      if (!haystack.includes(tok)) return false;
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (!haystack.includes(tokens[i])) return false;
     }
     return true;
   };
 
   const matchesFilter = (rawItem, rawState, section) => {
-    const st = normalizeFilterState(rawState);
-    if (!hasActiveFilter(st)) return true;
-    const item =
-      rawItem && typeof rawItem === 'object' && Object.prototype.hasOwnProperty.call(rawItem, 'repoLower')
-        ? rawItem
-        : normalizeFilterItem(rawItem, section);
-    const sec = cleanText(section || item.section);
-
-    if (st.query.trim() && !itemMatchesQuery(item, st.query, sec)) {
-      return false;
-    }
-
-    if (st.stages.length > 0) {
-      const wantHasPR = st.stages.includes('has_pr');
-      const stageGroup = st.stages.filter((s) => s !== 'has_pr');
-      if (wantHasPR && !itemMatchesStageChip(item, 'has_pr', sec)) {
-        return false;
-      }
-      if (
-        stageGroup.length > 0 &&
-        !stageGroup.some((chip) => itemMatchesStageChip(item, chip, sec))
-      ) {
-        return false;
-      }
-    }
-
-    if (st.repos.length > 0) {
-      if (!item.repoLower || !st.repos.includes(item.repoLower)) return false;
-    }
-
-    return true;
+    const prepared = prepareFilterState(rawState);
+    if (!prepared.active) return true;
+    return matchesPreparedFilter(rawItem, prepared, section);
   };
 
   const filterItems = (rawItems, rawState, section) => {
     const list = Array.isArray(rawItems) ? rawItems : [];
-    const st = normalizeFilterState(rawState);
-    const active = hasActiveFilter(st);
+    const prepared = prepareFilterState(rawState);
+    const active = prepared.active;
+    if (!active) {
+      return {
+        matched: list.slice(),
+        total: list.length,
+        shown: list.length,
+        active: false,
+      };
+    }
     const matched = [];
-    for (const raw of list) {
-      if (!active || matchesFilter(raw, st, section)) {
-        matched.push(raw);
+    for (let i = 0; i < list.length; i += 1) {
+      if (matchesPreparedFilter(list[i], prepared, section)) {
+        matched.push(list[i]);
       }
     }
     return {
       matched,
       total: list.length,
       shown: matched.length,
-      active,
+      active: true,
     };
   };
 
@@ -612,6 +649,8 @@
     readFilterItemFromElement,
     itemMatchesStageChip,
     itemMatchesQuery,
+    prepareFilterState,
+    matchesPreparedFilter,
     matchesFilter,
     filterItems,
     deriveRepoChips,
