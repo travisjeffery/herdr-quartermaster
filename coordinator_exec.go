@@ -302,6 +302,9 @@ type coordinatorExecReply struct {
 type coordinatorExecOptions struct {
 	ExpectedGeneration string // explicit offline restart, checked under the lease
 	Headroom           int    // reserved tokens for prompt framing, tools and the next output
+	// CompactAt is the context size, in tokens, past which the supervisor
+	// asks pi to compact between turns; 0 leaves compaction to pi.
+	CompactAt int
 	// Command is the argv prefix that runs pi; default {"pi"}.
 	Command []string
 	// Args are pi's arguments; --mode and the session flags are the
@@ -369,6 +372,7 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 	}
 	return coordinatorExecOptions{
 		Headroom:             cfg.DelegatedConfig.ContextHeadroom,
+		CompactAt:            piCompactBudget(cfg.DelegatedConfig.CompactAtTokens),
 		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
 		Env:                  coordinatorExecEnv(cfg),
 		Dir:                  coordinatorHome(),
@@ -438,6 +442,9 @@ type coordinatorExec struct {
 	overflow    bool
 	activeTools map[string]bool
 	compacting  bool
+	// compactor asks pi to compact once the context passes the configured
+	// budget (pi_compact.go).
+	compactor piCompactor
 	// prefsInContext is the short hash of the operator preferences block pi
 	// last received in full, "" once a new child starts or pi compacts. While
 	// the current preferences match it, wakes carry a one-line marker instead
@@ -629,6 +636,7 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 	s := &coordinatorExec{
 		opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1),
 		sawConfig: initPrefs.HasConfig, inboxPending: prev.InboxPending, lastSample: -1,
+		compactor: piCompactor{budget: opts.CompactAt},
 	}
 	defer func() { _ = s.transcript.Close() }()
 	s.meta = coordinatorExecMeta{

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"sync"
 	"time"
 )
@@ -42,15 +43,83 @@ func readRPCLog(r io.Reader, consume func([]byte) error) error {
 	return readRPCLimit(r, rpcLogMaxRecord, consume)
 }
 func readRPCLimit(r io.Reader, limit int, consume func([]byte) error) error {
+	return readRPCFrames(r, limit, nil, consume)
+}
+
+// rpcOversizedPrefix is how much of an oversized record is kept to identify it.
+const rpcOversizedPrefix = 64 << 10
+
+var (
+	rpcStubType = regexp.MustCompile(`^\{"type":"([a-z_]+)"`)
+	rpcStubKeys = map[string]*regexp.Regexp{
+		"id":         regexp.MustCompile(`"id":"([^"\\]{1,200})"`),
+		"command":    regexp.MustCompile(`"command":"([a-z_]{1,64})"`),
+		"toolCallId": regexp.MustCompile(`"toolCallId":"([^"\\]{1,400})"`),
+	}
+)
+
+// rpcOversizedStub stands in for a live pi record larger than the limit (a
+// run's agent_end carrying every message, a tool result holding a huge file).
+// It keeps the record's type and the identifiers the supervisors track
+// (request id and command, tool call id), read from the record's start, where
+// pi writes them before any payload. A response becomes a failure, so its
+// caller sees an error rather than waiting. Without a recognizable type the
+// record is an error, as before.
+func rpcOversizedStub(prefix []byte, size int) ([]byte, error) {
+	m := rpcStubType.FindSubmatch(prefix)
+	if m == nil {
+		return nil, fmt.Errorf("pi RPC record exceeds %d bytes", size)
+	}
+	stub := map[string]any{"type": string(m[1]), "quartermaster_oversized": size}
+	for k, re := range rpcStubKeys {
+		head := prefix[:min(len(prefix), 4096)]
+		if k == "toolCallId" {
+			head = prefix
+		}
+		if v := re.FindSubmatch(head); v != nil {
+			stub[k] = string(v[1])
+		}
+	}
+	if stub["type"] == "response" {
+		stub["success"] = false
+		stub["error"] = fmt.Sprintf("pi response of %d bytes exceeds the RPC record limit", size)
+	}
+	return json.Marshal(stub)
+}
+
+// readRPCFrames reads LF-framed records. A record over limit is an error,
+// unless oversized is set: then the rest of the line is discarded and
+// oversized turns the record's first bytes into the record consumed instead.
+func readRPCFrames(r io.Reader, limit int, oversized func(prefix []byte, size int) ([]byte, error), consume func([]byte) error) error {
 	br := bufio.NewReaderSize(r, 64<<10)
 	var line []byte
 	for {
 		part, err := br.ReadSlice('\n')
 		if len(line)+len(part) > limit {
-			if limit == rpcMaxRecord {
-				return errors.New("pi RPC record exceeds 16 MiB")
+			if oversized == nil {
+				if limit == rpcMaxRecord {
+					return errors.New("pi RPC record exceeds 16 MiB")
+				}
+				return fmt.Errorf("pi RPC record exceeds %d bytes", limit)
 			}
-			return fmt.Errorf("pi RPC record exceeds %d bytes", limit)
+			prefix := append(line, part...)[:min(len(line)+len(part), rpcOversizedPrefix)]
+			size := len(line) + len(part)
+			for errors.Is(err, bufio.ErrBufferFull) {
+				part, err = br.ReadSlice('\n')
+				size += len(part)
+			}
+			if err != nil {
+				return fmt.Errorf("partial pi RPC record at EOF: %w", io.ErrUnexpectedEOF)
+			}
+			stub, serr := oversized(prefix, size)
+			if serr != nil {
+				return serr
+			}
+			if err := consume(stub); err != nil {
+				return err
+			}
+			line = nil
+			continue
 		}
 		line = append(line, part...)
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -143,7 +212,7 @@ func startRPC(cmd *exec.Cmd, lease *os.File, stderr io.Writer, observe func([]by
 	}
 	go func() {
 		defer close(p.drained)
-		err := readRPCLimit(outR, maxRecord, func(raw []byte) error {
+		err := readRPCFrames(outR, maxRecord, rpcOversizedStub, func(raw []byte) error {
 			var rec rpcRecord
 			if err := json.Unmarshal(raw, &rec); err != nil {
 				return err

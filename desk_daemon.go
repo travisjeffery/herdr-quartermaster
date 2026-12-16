@@ -198,6 +198,9 @@ type deskDaemonOptions struct {
 	StartTimeout       time.Duration
 	HeartbeatPeriod    time.Duration
 	ListenDeskInbox    bool
+	// CompactAt is the context size, in tokens, past which the daemon asks
+	// pi to compact between turns; 0 leaves compaction to pi.
+	CompactAt int
 }
 
 func (o deskDaemonOptions) withDefaults() deskDaemonOptions {
@@ -259,6 +262,7 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 		Env:             deskDaemonEnv(cfg),
 		Dir:             dir,
 		ListenDeskInbox: cfg.Desk.InboxSocket,
+		CompactAt:       piCompactBudget(cfg.Desk.CompactAtTokens),
 	}, nil
 }
 
@@ -374,6 +378,8 @@ type deskDaemon struct {
 	settledAtSend   int64
 	activeTools     map[string]bool
 	compacting      bool
+	compactor       piCompactor
+	compactSample   int64 // the settled turn whose context was last sampled
 	dialogs         int
 	activity        uint64
 	wakePending     string
@@ -554,6 +560,7 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 
 	s := &deskDaemon{
 		opts:           opts,
+		compactor:      piCompactor{budget: opts.CompactAt},
 		stream:         stream,
 		stderr:         stderr,
 		transcript:     transcript,
@@ -1301,7 +1308,7 @@ func (s *deskDaemon) pumpStep() bool {
 
 	now := time.Now()
 	s.mu.Lock()
-	if s.stopping || s.rotating || s.busy || s.inflightInputID != "" || s.activeInputID != "" || s.meta.Phase != deskDaemonPhaseIdle {
+	if s.stopping || s.rotating || s.busy || s.compacting || s.inflightInputID != "" || s.activeInputID != "" || s.meta.Phase != deskDaemonPhaseIdle {
 		s.mu.Unlock()
 		return false
 	}
@@ -1324,6 +1331,10 @@ func (s *deskDaemon) pumpStep() bool {
 		}
 		s.mu.Unlock()
 		return s.drainWake(ackStr, pending, gen, sid)
+	}
+	if s.compactDueLocked(now) {
+		s.mu.Unlock()
+		return false
 	}
 	if len(s.inputQueue) == 0 {
 		s.mu.Unlock()
@@ -2130,4 +2141,40 @@ func (s *deskDaemon) writeTranscriptLocked(raw []byte, now time.Time) error {
 	_ = s.transcript.Close()
 	s.transcript = f
 	return nil
+}
+
+// compactDueLocked samples the context once per settled turn and, past the
+// budget, asks pi to compact before the next input. It reports whether a
+// compaction started; compaction_end or the call's return signals the pump.
+// It drops s.mu while asking pi for the context size.
+func (s *deskDaemon) compactDueLocked(now time.Time) bool {
+	if s.compactor.budget <= 0 || s.proc == nil || s.compactSample == s.settled || s.settled == 0 {
+		return false
+	}
+	s.compactSample = s.settled
+	p, epoch, sid, file := s.proc, s.settled, s.meta.SessionID, s.meta.SessionFile
+	s.mu.Unlock()
+	u, ok := piContextTokens(p, sid, file)
+	s.mu.Lock()
+	if !ok || s.proc != p || s.settled != epoch || s.busy || s.compacting || s.inflightInputID != "" || s.activeInputID != "" || s.meta.Phase != deskDaemonPhaseIdle {
+		return false
+	}
+	if !s.compactor.due(*u.Tokens, now) {
+		return false
+	}
+	s.compacting = true
+	s.compactor.lastAt = now
+	go func() {
+		after, err := requestPiCompact(p, piCompactTimeout)
+		s.mu.Lock()
+		if err == nil {
+			s.compactor.lastAfter = after
+		}
+		if s.proc == p {
+			s.compacting = false
+		}
+		s.mu.Unlock()
+		s.signal()
+	}()
+	return true
 }

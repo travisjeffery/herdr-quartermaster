@@ -201,6 +201,10 @@ func runFakeCoordinatorPi() int {
 				sampleID = id
 			}
 			respond(id, typ, map[string]any{"sessionId": sampleID, "sessionFile": session, "contextUsage": usage})
+		case "compact":
+			emit(map[string]any{"type": "compaction_start", "reason": "manual"})
+			respond(id, typ, map[string]any{"summary": "fixture summary", "tokensBefore": 60000, "estimatedTokensAfter": 20000})
+			emit(map[string]any{"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false})
 		case "get_state":
 			if strings.HasPrefix(id, "exec-state-") {
 				if _, err := os.Stat(os.Getenv("QM_FAKE_PI_START_FAIL")); err == nil {
