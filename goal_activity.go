@@ -13,7 +13,10 @@ import (
 type goalMark struct {
 	Kind, ID, Label, Context string
 	At                       time.Time
+	Review                   *goalDecisionReview // non-secret, only for an explicitly matched review instance
 }
+
+type goalDecisionReview struct{ Kind, Revision string }
 
 type goalTask struct {
 	ID, Title, State, Blocker string
@@ -65,14 +68,14 @@ func projectGoalTask(b Bead, history []goalMark, dependencyBlocker string, worke
 	}
 	t.Marks = slices.Clone(history)
 	if !b.CreatedAt.IsZero() {
-		t.Marks = append(t.Marks, goalMark{"created", id, "Created", "Task creation recorded.", b.CreatedAt})
+		t.Marks = append(t.Marks, goalMark{"created", id, "Created", "Task creation recorded.", b.CreatedAt, nil})
 	}
 	if b.Status == StatusClosed && !b.ClosedAt.IsZero() {
 		msg := goalSnippet(b.CloseReason)
 		if msg == "" {
 			msg = "Task closure recorded."
 		}
-		t.Marks = append(t.Marks, goalMark{"closed", id, "Closed", msg, b.ClosedAt})
+		t.Marks = append(t.Marks, goalMark{"closed", id, "Closed", msg, b.ClosedAt, nil})
 	}
 	slices.SortStableFunc(t.Marks, func(a, b goalMark) int {
 		if n := goalCompare(a.At, b.At, "", "", true); n != 0 {
@@ -258,6 +261,6 @@ func goalPromptMarks(events []qmpEvent, visible map[string]bool, history map[str
 			continue
 		}
 		seen[key] = true
-		history[key[0]] = append(history[key[0]], goalMark{"prompt", key[1], "Prompt", "Operator message delivered to this task’s worker · " + key[1], e.At})
+		history[key[0]] = append(history[key[0]], goalMark{"prompt", key[1], "Prompt", "Operator message delivered to this task’s worker · " + key[1], e.At, nil})
 	}
 }

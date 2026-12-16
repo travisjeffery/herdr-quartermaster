@@ -27,7 +27,12 @@
   };
   route();
   window.addEventListener('hashchange', route);
-  for (const [i, trail] of Array.from(document.querySelectorAll('.trail')).entries()) {
+  let trailSeq = 0;
+  const bindTrails = root => {
+  for (const trail of root.querySelectorAll('.trail')) {
+    if (trail.dataset.goalTrailBound) continue;
+    trail.dataset.goalTrailBound = '1';
+    const i = trailSeq++;
     const marks = Array.from(trail.querySelectorAll('.marker'));
     const detail = trail.nextElementSibling;
     detail.id = `goal-context-${i}`;
@@ -39,6 +44,11 @@
       detail.hidden = true;
     };
     for (const mark of marks) {
+      if (mark.dataset.kind === 'decision' && document.getElementById('ga-decision-panel')) {
+        mark.setAttribute('aria-haspopup', 'dialog');
+        mark.setAttribute('aria-controls', 'ga-decision-panel');
+        continue;
+      }
       mark.setAttribute('aria-controls', detail.id);
       mark.addEventListener('click', () => {
         const close = selected === mark;
@@ -69,4 +79,7 @@
     expand(false);
     more.addEventListener('click', () => expand(more.getAttribute('aria-expanded') === 'false'));
   }
+  };
+  window.qmGoalBindTrails = bindTrails;
+  bindTrails(activity);
 })();

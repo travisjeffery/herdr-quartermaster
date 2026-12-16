@@ -6169,7 +6169,8 @@
                 shellControls.sidebar.isOpen?.(),
             );
             const hasPendingAttachments = Boolean(attachmentsCtrl?.hasPending?.());
-            if (!state.busy && !state.sending && !typing && !autonomyOpen && !closeOpen && !sidebarOverlayOpen && !hasPendingAttachments) {
+            const reviewingDecision = document.getElementById('ga-decision-panel')?.open === true;
+            if (!state.busy && !state.sending && !typing && !autonomyOpen && !closeOpen && !sidebarOverlayOpen && !hasPendingAttachments && !reviewingDecision) {
               window.location.reload();
             }
           }, 30000);

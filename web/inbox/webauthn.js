@@ -257,16 +257,19 @@
 
   // A network round trip for exact-choice options can outlive Safari's user
   // activation. Start credentials.get directly inside a fresh button click.
-  const verifyCardChoice = (form, publicKey, label) => new Promise((resolve, reject) => {
+  const verifyCardChoice = (form, publicKey, label, signal) => new Promise((resolve, reject) => {
     const verify = document.createElement('button');
     const back = document.createElement('button');
     verify.type = back.type = 'button';
     verify.textContent = 'Verify with passkey: ' + label;
     back.textContent = 'Change answer';
-    const dismiss = () => { verify.remove(); back.remove(); };
+    const dismiss = () => { verify.remove(); back.remove(); signal?.removeEventListener('abort', cancel); };
+    const cancel = () => { dismiss(); resolve(null); };
+    if (signal?.aborted) { cancel(); return; }
+    signal?.addEventListener('abort', cancel, {once:true});
     verify.addEventListener('click', () => {
       dismiss();
-      try { resolve(navigator.credentials.get({ publicKey })); } catch (err) { reject(err); }
+      try { resolve(navigator.credentials.get(signal ? { publicKey, signal } : { publicKey })); } catch (err) { reject(err); }
     }, { once: true });
     back.addEventListener('click', () => { dismiss(); resolve(null); }, { once: true });
     form.appendChild(verify);
@@ -274,10 +277,9 @@
     verify.focus();
   });
 
-  const initApprovalForms = () => {
-    const forms = document.querySelectorAll('form[data-webauthn-approval]');
-    for (const form of forms) {
-      const statusEl = document.getElementById('webauthn-status');
+  // Both the standalone page and the marked-card panel run this same ceremony.
+  // The panel can cancel its presentation or render the canonical POST result.
+  const bindApprovalForm = (form, statusEl, panel) => {
       const card = form.hasAttribute('data-passkey-card');
       const text = form.querySelector('textarea[name="text"]');
       let busy = false;
@@ -293,6 +295,7 @@
 
         if (busy) return;
         busy = true;
+        panel?.setBusy(true);
         const submitter = ev.submitter || lastSubmitter;
         lastSubmitter = null;
         if (card && text) text.readOnly = true;
@@ -321,6 +324,7 @@
 
         const unlockButtons = () => {
           busy = false;
+          panel?.setBusy(false);
           if (card && text) text.readOnly = false;
           for (const b of buttons) b.disabled = false;
         };
@@ -328,7 +332,9 @@
         setStatus(statusEl, 'Requesting target-bound passkey challenge…', false);
         try {
           const optRes = await postJSON('/desk/auth/assertion/options', payload);
+          if (panel?.signal.aborted) return;
           if (!optRes.ok || !optRes.body || !optRes.body.publicKey) {
+            if (panel) { panel.refuse(); return; }
             setStatus(statusEl, (optRes.body && optRes.body.error) || 'Could not request approval challenge.', true);
             unlockButtons();
             return;
@@ -336,8 +342,9 @@
           setStatus(statusEl, 'Verify with your passkey to approve this exact action…', false);
           const publicKey = prepareRequestOptions(optRes.body.publicKey);
           const cred = card
-            ? await verifyCardChoice(form, publicKey, submitter?.textContent.trim() || ('Answer ' + payload.choice))
+            ? await verifyCardChoice(form, publicKey, submitter?.textContent.trim() || ('Answer ' + payload.choice), panel?.signal)
             : await navigator.credentials.get({ publicKey });
+          if (panel?.signal.aborted) return;
           if (!cred) {
             setStatus(statusEl, 'Passkey verification cancelled (nothing was approved).', true);
             unlockButtons();
@@ -376,17 +383,26 @@
           }
 
           setStatus(statusEl, 'Submitting passkey-signed approval…', false);
-          HTMLFormElement.prototype.submit.call(form);
+          if (panel) await panel.submit(form);
+          else HTMLFormElement.prototype.submit.call(form);
         } catch (err) {
+          if (panel?.signal.aborted) return;
           setStatus(statusEl, (err && err.message) || 'Passkey verification failed or cancelled (nothing was approved).', true);
           unlockButtons();
         }
       });
-    }
+  };
+
+  window.qmBindMarkedConfirmation = (form, statusEl, panel) => {
+    if (!form.hasAttribute('data-passkey-card') || form.getAttribute('data-webauthn-approval') !== 'tap') return false;
+    bindApprovalForm(form, statusEl, panel);
+    return true;
   };
 
   initUnlock();
   initEnroll();
   initLockButton();
-  initApprovalForms();
+  for (const form of document.querySelectorAll('form[data-webauthn-approval]')) {
+    bindApprovalForm(form, document.getElementById('webauthn-status'));
+  }
 })();

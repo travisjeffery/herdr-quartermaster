@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"time"
 )
 
 //go:embed web/inbox/goal_activity.html
@@ -19,12 +18,10 @@ var goalCSS string
 //go:embed web/inbox/goal_activity.js
 var goalJS string
 
-var goalTemplate = template.Must(template.Must(tapInboxBodyTmpl.Clone()).Funcs(template.FuncMap{"taskPath": deskTaskPath, "stamp": func(t time.Time) string {
-	if t.IsZero() {
-		return "Time not recorded"
-	}
-	return t.UTC().Format("02 Jan 2006 · 15:04:05 UTC")
-}}).Parse(goalHTML))
+//go:embed web/inbox/goal_decision.js
+var goalDecisionJS string
+
+var goalTemplate = template.Must(template.Must(tapInboxBodyTmpl.Clone()).Funcs(template.FuncMap{"taskPath": deskTaskPath, "stamp": goalStamp}).Parse(goalHTML))
 
 type goalRequest struct {
 	Scope, Order string

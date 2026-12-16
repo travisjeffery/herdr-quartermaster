@@ -1027,7 +1027,7 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if claims.Kind == tapKindQuestion {
-			s.confirmQuestion(w, token, claims, ident)
+			s.confirmQuestion(w, token, claims, ident, r.Header.Get("Accept") == goalFormMedia)
 		} else {
 			s.confirm(w, token, claims, ident)
 		}
@@ -1093,7 +1093,7 @@ func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, id
 // options. Like a prompt's confirm page, a GET spends nothing, and a stale
 // link — the bead answered, the question changed, the worker working again —
 // is refused here first.
-func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity) {
+func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity, panel bool) {
 	b, q, err := beadQuestion(s.env, c.Bead)
 	if err != nil {
 		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
@@ -1148,6 +1148,14 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		CSPNonce:      nonce,
 		MetaCSP:       tapConfirmMetaCSP(nonce),
 		WebAuthnJS:    webAuthnJS,
+	}
+	if panel {
+		if !passkeyCard || !data.FreeTextLink || !s.tlsEnabled || s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+			s.refuseJSON(w, http.StatusConflict, c.Bead, "No exact marked-card confirmation is available here.")
+			return
+		}
+		writeGoalForm(w, c.Bead, q)
+		return
 	}
 	if !data.FreeTextLink {
 		o, err := q.choose(c.Choice)
@@ -1266,6 +1274,11 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	}
 	s.invalidateInboxCache()
 	s.logf("tap: %s", msg)
+	if r.Header.Get("Accept") == goalResultMedia && c.Kind == tapKindQuestion && strings.HasPrefix(c.Hash, tapPasskeyHashPrefix) {
+		w.Header().Set("X-Quartermaster-Tap-Outcome", "answered")
+		writeGoalJSON(w, goalResultMedia, map[string]string{"outcome": "answered", "message": msg})
+		return
+	}
 	tapPage(w, http.StatusOK, "Answered", msg+".")
 }
 
