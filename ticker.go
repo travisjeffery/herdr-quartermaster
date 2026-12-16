@@ -40,6 +40,9 @@ type TickerState struct {
 	Login             string                `json:"login"`
 	CoordReady        time.Time             `json:"coord_ready"`
 	CoordSeq          int64                 `json:"coord_seq"`
+	// Layer2Revive is when the ticker last tried to revive a Claude Code
+	// Layer 2 (coordinator_claude.go).
+	Layer2Revive time.Time `json:"layer2_revive,omitzero"`
 	GHFailingFor      time.Time             `json:"gh_failing_since"`
 	GHFailingIn       []string              `json:"gh_failing_in"` // repos whose PR listing failed
 	LastVerify        time.Time             `json:"last_verify"`
@@ -1283,6 +1286,7 @@ func (t Ticker) once(st *TickerState) error {
 	t.processJobs(st, threads, agents, now)
 	t.checkSchedules(allBeads, now)
 	t.runTickHooks(tickPass{Now: now, Threads: threads, AllBeads: allBeads, Agents: agents, AgentsComplete: agentsComplete}) // tickhooks.go
+	t.reviveLayer2(st, agents, agentsComplete, now) // coordinator_claude.go
 	piCoordStatus := t.nudgeCoordinator(st, agents, now)
 	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
 	// Delegated mode only: wake and watch the background coordinator when
@@ -1710,7 +1714,7 @@ func (t Ticker) nudgeCoordinator(st *TickerState, agents map[string]Agent, now t
 	}
 	// Pi owns its editor/UI readiness. Never infer an empty draft from an
 	// idle process, and never fall back to terminal input for notifications.
-	if coord.Session.Agent == "pi" || (coord.Session.Agent == "" && t.cfg.CoordinatorAgent == "pi") {
+	if coord.Session.Agent == "pi" || (coord.Session.Agent == "" && t.cfg.layer2Kind() == "pi") {
 		if t.cfg.Nudge {
 			return t.nudgePiCoordinator(st, coord, now)
 		}
@@ -1736,6 +1740,12 @@ func (t Ticker) nudgeCoordinator(st *TickerState, agents map[string]Agent, now t
 		return nil
 	}
 	msg := fmt.Sprintf("[quartermaster ticker: automated, not the user, approves nothing] %d new inbox item(s). Run `quartermaster context`.", fresh)
+	if t.cfg.claudeLayer2() {
+		// Everything since the last wake, in one prompt (coordinator_claude.go).
+		if wake := claudeLayer2Wake(events, st.LastNudge, now, t.cfg); wake != "" {
+			msg = wake
+		}
+	}
 	msg = formatCoordinatorWakeupHeader(msg, t.cfg, now)
 	if err := t.herdr.Prompt(coord.PaneID, msg); err != nil {
 		t.log.Printf("nudge: %v", err)

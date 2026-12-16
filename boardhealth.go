@@ -629,7 +629,7 @@ func computeBoardHealth(cfg Config, now time.Time, agents map[string]Agent) boar
 		agents:        agents,
 		model:         layer2ConfiguredModel(cfg),
 		router:        cfg.routerConfig(),
-		routerApplies: cfg.execBackend() == rpcBackend || cfg.CoordinatorAgent == "pi",
+		routerApplies: cfg.execBackend() == rpcBackend || cfg.layer2Kind() == "pi",
 	}
 	if cfg.execBackend() == rpcBackend {
 		in.exec = probeCoordinatorExec()
@@ -718,6 +718,12 @@ func (m *board) healthAsk() []cmd {
 // layer2ConfiguredModel is the model Layer 2's coordinator args name,
 // or the virtual coordinator model pi-rpc starts it with by default.
 func layer2ConfiguredModel(cfg Config) string {
+	if cfg.claudeLayer2() {
+		if m := piModel(cfg.coordinatorArgs("claude")); m != "" {
+			return m
+		}
+		return "claude"
+	}
 	if m := piModel(cfg.coordinatorArgs("pi")); m != "" {
 		return m
 	}

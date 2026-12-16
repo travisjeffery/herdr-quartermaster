@@ -577,7 +577,7 @@ func writeDeskFleet(b *strings.Builder, f deskFleetView) {
 // show it: quartermaster-exec's supervisor status, or the herdr agent.
 func layer2LayerStatus(cfg Config, byName map[string]Agent, execStatus func() (coordinatorExecStatus, error)) *coordinatorLayerStatus {
 	if cfg.execBackend() != rpcBackend {
-		return herdrLayerStatus(layerExec, cfg.CoordinatorName, cfg.CoordinatorAgent, coordinatorHome(), byName)
+		return herdrLayerStatus(layerExec, cfg.CoordinatorName, cfg.layer2Kind(), coordinatorHome(), byName)
 	}
 	x := &coordinatorLayerStatus{Layer: layerExec, Name: coordinatorExecActor, Kind: "pi", Backend: rpcBackend, Dir: coordinatorHome()}
 	st, err := execStatus()

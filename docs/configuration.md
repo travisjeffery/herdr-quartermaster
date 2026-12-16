@@ -22,6 +22,8 @@ operator = "human"        # human operator name for audit notes and --by checks 
 branch_prefix = "alice/"  # worker branches are <prefix><bead>-<slug>; defaults to <os-user>/ (fallback "qm/")
 worker_agent = "claude"   # "codex", "muse", "pi", "agy", or "auto": Claude or Codex, whichever has more quota left
 coordinator_agent = "claude"
+coordinator_harness = "claude"  # delegated mode: Layer 2 is a Claude Code session in a herdr pane (docs/coordinator-claude.md);
+                                # "pi" keeps coordinator_agent / exec_backend (the pi-rpc supervisor for pi)
 forge = "github"          # "github" (default), "auto" (GitHub per repo by origin URL), or "none" (non-GitHub/local)
 tick_seconds = 15         # how often the ticker checks threads
 gh_seconds = 60           # how often it checks PRs (0 disables periodic gh polling)

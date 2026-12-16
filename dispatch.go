@@ -1157,7 +1157,7 @@ func ensureLayer2(cfg Config, h Herdr, byName map[string]Agent) (layer2State, er
 // work.
 func startHerdrLayer2(cfg Config, h Herdr, kind string, focus bool) (string, error) {
 	if kind == "" {
-		kind = cfg.CoordinatorAgent
+		kind = cfg.layer2Kind()
 	}
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown coordinator_agent %q (%s)", kind, kindList())
@@ -1173,6 +1173,11 @@ func startHerdrLayer2(cfg Config, h Herdr, kind string, focus bool) (string, err
 		if err := os.WriteFile(filepath.Join(home, f), []byte(coordinatorGuide(cfg)), 0o644); err != nil {
 			return "", err
 		}
+	}
+	if kind == "claude" && cfg.claudeLayer2() {
+		// A Claude Code session in the workers workspace that resumes its
+		// recorded session (coordinator_claude.go).
+		return startClaudeLayer2(cfg, h, focus)
 	}
 	args := cfg.coordinatorArgs(kind)
 	if kind == "pi" {
@@ -1353,6 +1358,8 @@ type coordinatorCLIEnv struct {
 	startLayer2 func(kind string, focus bool) (string, error)
 	startTicker func() error
 	focus       func(string) error
+	// closePane closes a herdr pane (a Claude Layer 2 restart).
+	closePane func(string) error
 	tail        func(int) ([]string, error)
 	wakeDesk    func([]Agent, time.Time) bool
 	getenv      func(string) string
@@ -1372,6 +1379,7 @@ func liveCoordinatorCLIEnv(cfg Config, h Herdr) coordinatorCLIEnv {
 		startLayer2: func(kind string, focus bool) (string, error) { return startHerdrLayer2(cfg, h, kind, focus) },
 		startTicker: func() error { return tickerStart(cfg) },
 		focus:       h.Focus,
+		closePane:   h.PaneClose,
 		tail:        tailCoordinatorExec,
 		wakeDesk:    func(agents []Agent, at time.Time) bool { return wakeDeskSession(cfg, agents, at) },
 		getenv:      os.Getenv,
@@ -1392,6 +1400,9 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 	case "reply":
 		return coordinatorReplyCmd(cfg, env, args[1:], out)
 	case "restart":
+		if cfg.claudeLayer2() {
+			return restartClaudeLayer2Cmd(cfg, env, args[1:], out)
+		}
 		return restartCoordinatorCmd(cfg, args[1:], out)
 	case "metrics":
 		return coordinatorMetricsCmd(args[1:], env.now(), out)

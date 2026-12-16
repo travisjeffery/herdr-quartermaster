@@ -923,8 +923,8 @@ func TestLoadConfigCoordinatorModeValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("delegated with pi defaults to pi-rpc", func(t *testing.T) {
-		writeCfg(t, "repo = \"/tmp/repo\"\ncoordinator_agent = \"pi\"\ncoordinator_mode = \"delegated\"\n")
+	t.Run("delegated with the pi harness and pi defaults to pi-rpc", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\ncoordinator_agent = \"pi\"\ncoordinator_mode = \"delegated\"\ncoordinator_harness = \"pi\"\n")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatalf("loadConfig failed: %v", err)
