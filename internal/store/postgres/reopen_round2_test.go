@@ -371,10 +371,20 @@ func TestReopenPhysicalRecoveryInheritsSourceFence(t *testing.T) {
 	dst := *src
 	dst.pgData, dst.socketDir, dst.logFile = copyDir, sock, copyLog
 	dstAdmin := dst.openAdmin(t)
+	// pg_ctl -w returns once the copy accepts connections, which a hot
+	// standby does while still in recovery: promotion at the end of WAL
+	// comes after. Wait for it.
 	var limit int32
 	var inRecovery bool
-	if err := dstAdmin.Pool().QueryRow(ctx, `SELECT datconnlimit, pg_is_in_recovery() FROM pg_database WHERE datname = current_database()`).Scan(&limit, &inRecovery); err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if err := dstAdmin.Pool().QueryRow(ctx, `SELECT datconnlimit, pg_is_in_recovery() FROM pg_database WHERE datname = current_database()`).Scan(&limit, &inRecovery); err != nil {
+			t.Fatal(err)
+		}
+		if !inRecovery || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	if limit != 0 || inRecovery {
 		t.Fatalf("recovered copy: datconnlimit=%d in_recovery=%v", limit, inRecovery)
