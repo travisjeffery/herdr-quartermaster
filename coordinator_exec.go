@@ -291,6 +291,8 @@ type coordinatorExecRequest struct {
 	Bead         string `json:"bead,omitempty"`
 	Through      string `json:"through,omitempty"`
 	Lines        int    `json:"lines,omitempty"`
+
+	Action *delegationAction `json:"action,omitempty"`
 }
 
 type coordinatorExecReply struct {
@@ -337,8 +339,8 @@ type coordinatorExecOptions struct {
 	ReadInbox func() ([]InboxItem, error)
 	// StartTimeout bounds pi's first get_state; default 30s.
 	StartTimeout time.Duration
-	// OnTerminal runs when the supervisor itself finishes a delegation,
-	// which it does only when pi has refused its prompt too many times.
+	Reviews      reviewAuthority // nil fails closed; no production adapter
+	// OnTerminal runs when the supervisor itself finishes a delegation.
 	OnTerminal func(Delegation) error
 	// OnDecision runs when pi raises a dialog the operator has not answered:
 	// it puts the decision to them (raiseLayer2Decision). It must be
@@ -491,8 +493,9 @@ type coordinatorExec struct {
 	inflight      string   // RPC id of the prompt awaiting pi's response
 	settled       int64    // agent_settled events seen
 	settledAtSend int64
-	finalized     []string // answered receipts awaiting apply
-	inboxPending  string   // newest inbox cursor not yet delivered
+	actions       map[string]bool // scoped requests in preflight or committed
+	finalized     []string        // answered receipts awaiting apply
+	inboxPending  string          // newest inbox cursor not yet delivered
 	// steer is the inbox update steered into the running turn and not yet
 	// seen delivered (coordinator_steer.go).
 	steer execSteer
@@ -829,6 +832,9 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		if err != nil {
 			return nil, err
 		}
+		if d.CreatedBy == actionCreator {
+			continue // never recover as a model prompt
+		}
 		switch r.State {
 		case execReceiptPending:
 			queue = append(queue, queued{id, d.CreatedAt, d.Bead})
@@ -867,6 +873,17 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		return nil, err
 	}
 	for _, d := range active {
+		if d.CreatedBy == actionCreator {
+			summary := uncertainReview
+			if d.State == DelegationQueued {
+				summary = "scoped admission interrupted; not replayed"
+			}
+			err := s.finishAction(d.ID, DelegationBlocked, summary)
+			if err != nil && !errors.Is(err, errDelegationTerminal) {
+				return nil, err
+			}
+			continue
+		}
 		if seen[d.ID] || d.State != DelegationQueued {
 			continue
 		}
@@ -1085,7 +1102,7 @@ func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecRepl
 		}
 		st := s.status()
 		return coordinatorExecReply{OK: true, Status: &st}
-	case "enqueue_delegation":
+	case "enqueue_delegation", "enqueue_action":
 		return s.enqueue(req)
 	case "inbox":
 		if !execInboxCursorRE.MatchString(req.Through) {
@@ -1134,7 +1151,7 @@ func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecRepl
 		}
 		return coordinatorExecReply{OK: true}
 	}
-	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, inbox, answers, tail, restart or stop)", req.Op))
+	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, enqueue_action, inbox, answers, tail, restart or stop)", req.Op))
 }
 
 func (s *coordinatorExec) status() coordinatorExecStatus {
@@ -1161,6 +1178,9 @@ func (s *coordinatorExec) enqueue(req coordinatorExecRequest) coordinatorExecRep
 	d, err := GetDelegation(id)
 	if err != nil {
 		return fail(err)
+	}
+	if d.CreatedBy == actionCreator || req.Action != nil || req.Op == "enqueue_action" {
+		return s.enqueueAction(req, d)
 	}
 	if g := strings.TrimSpace(req.Goal); g != "" && g != d.Goal {
 		return fail(fmt.Errorf("%w: goal does not match stored delegation %s", errDelegation, id))
@@ -1813,16 +1833,35 @@ func (s *coordinatorExec) deliver(id string, prefs OperatorPrefs) bool {
 	}
 	r.SessionFile = s.meta.SessionFile
 	r.State, r.Hash, r.SentAt, r.Generation = execReceiptIntent, sha256Hex([]byte(text)), time.Now().UTC(), s.meta.Generation
-	if err := saveCoordinatorExecReceipt(r); err != nil {
+	if err := publishDelegationIntent(&r); err != nil {
 		s.mu.Unlock()
 		s.noteError(reqID+": record intent", err)
 		return false
+	}
+	if r.State == execReceiptSkipped {
+		s.mu.Unlock()
+		return true
 	}
 	s.inflight, s.settledAtSend = reqID, s.settled
 	s.notePromptSentLocked(text)
 	s.mu.Unlock()
 	s.send(reqID, text)
 	return true
+}
+
+// Serialize the last check after rotation/lane startup with work cancel.
+// Intent, not pi's later acknowledgement, ends the cancellation window.
+func publishDelegationIntent(r *coordinatorExecReceipt) error {
+	return withDelegationLock(r.DelegationID, func() error {
+		d, err := GetDelegation(r.DelegationID)
+		if err != nil {
+			return err
+		}
+		if d.State != DelegationQueued || d.CreatedBy == actionCreator {
+			r.State, r.Error = execReceiptSkipped, "not queued for model delivery"
+		}
+		return saveCoordinatorExecReceipt(*r)
+	})
 }
 
 func (s *coordinatorExec) noteError(what string, err error) {

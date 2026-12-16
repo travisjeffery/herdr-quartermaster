@@ -355,9 +355,15 @@ func (s *coordinatorExec) startLane(l *execLane) bool {
 	}
 	r.SessionFile, r.Lane = session, l.task
 	r.State, r.Hash, r.SentAt, r.Generation = execReceiptIntent, sha256Hex([]byte(text)), time.Now().UTC(), generation
-	if err := saveCoordinatorExecReceipt(r); err != nil {
+	if err := publishDelegationIntent(&r); err != nil {
 		s.mu.Unlock()
 		return abandon(l.reqID+": record intent", err)
+	}
+	if r.State == execReceiptSkipped {
+		s.mu.Unlock()
+		abandon("", nil)
+		s.dropLane(l)
+		return true
 	}
 	l.proc, l.sessionFile, l.started = p, session, now
 	s.lanesWG.Add(1)

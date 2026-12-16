@@ -643,7 +643,7 @@ func TestDeskOpenArgsCheck(t *testing.T) {
 		{nil, ""},
 		{[]string{"--agent", "claude"}, ""},
 		{[]string{"--agent", "claude", "status"}, "put flags after the subcommand: quartermaster desk status"},
-		{[]string{"open"}, `unknown desk command "open" (status, ask or ack)`},
+		{[]string{"open"}, `unknown desk command "open" (status, ask, action or ack)`},
 		{[]string{"--exec"}, "desk takes only --agent, not --exec (`quartermaster coordinator` takes --direct, --exec and --handoff;"},
 		{[]string{"--direct", "--handoff"}, "not --direct, --handoff ("},
 		{[]string{"--json", "--agent", "pi", "--by", "tj"}, "not --by, --json ("},

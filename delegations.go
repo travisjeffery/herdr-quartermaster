@@ -152,6 +152,8 @@ type DelegationReply struct {
 	// State empty), and its summary, beads and error replace the fields
 	// above. ReplyDelegation checks its schema, never the floors.
 	Result *RunResult
+	// Only the supervisor may report scoped actions. Never derive from By.
+	actionResult bool
 }
 
 // Delegation is the state of a delegation folded from spec.json and
@@ -992,6 +994,9 @@ func transitionDelegation(id, from, state, summary, by string, now time.Time) (D
 		if cur.Terminal {
 			return fmt.Errorf("%w: %s is %s", errDelegationTerminal, id, cur.State)
 		}
+		if cur.CreatedBy == actionCreator && (from != DelegationQueued || state != DelegationRunning) {
+			return fmt.Errorf("%w: supervisor-only action", errDelegation)
+		}
 		if cur.State == state && (summary == "" || summary == cur.Summary) {
 			return nil
 		}
@@ -1041,6 +1046,9 @@ func CancelDelegation(id, reason, by string, now time.Time) (Delegation, error) 
 				return nil
 			}
 			return fmt.Errorf("%w: %s is %s", errDelegationTerminal, id, cur.State)
+		}
+		if cur.CreatedBy == actionCreator && cur.State != DelegationQueued {
+			return fmt.Errorf("%w: %s is %s", errDelegationNotQueued, id, cur.State)
 		}
 		ev := DelegationEvent{At: now.UTC(), State: DelegationBlocked, Canceled: true, Summary: reason, By: oneLine(by)}
 		if err := appendDelegationEvent(id, ev); err != nil {
@@ -1092,6 +1100,16 @@ func cancelDelegationIfQueued(id, reason, by string, now time.Time) (Delegation,
 		}
 		if cur.State != DelegationQueued {
 			return fmt.Errorf("%w: %s is %s", errDelegationNotQueued, id, cur.State)
+		}
+		// A model prompt can be in flight even though its acknowledgement
+		// has not yet moved the delegation to running. Fail closed on an
+		// unreadable or ambiguous receipt (see publishDelegationIntent).
+		if r, err := loadCoordinatorExecReceipt(id); err == nil {
+			if r.DelegationID != id || (r.State != execReceiptPending && r.State != execReceiptRejected) {
+				return fmt.Errorf("%w: %s delivery may have started", errDelegationNotQueued, id)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 		ev := DelegationEvent{At: now, State: DelegationBlocked, Canceled: true, Summary: reason, By: oneLine(by)}
 		if aerr := appendDelegationEvent(id, ev); aerr != nil {
@@ -1177,6 +1195,9 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 		cur, err := GetDelegation(id)
 		if err != nil {
 			return err
+		}
+		if (cur.CreatedBy == actionCreator) != r.actionResult {
+			return fmt.Errorf("%w: supervisor-only action result", errDelegation)
 		}
 		if cur.Terminal {
 			if cur.State != r.State || cur.Canceled {
@@ -1267,6 +1288,8 @@ func AmendDelegation(id string, a DelegationAmend, now time.Time) (d Delegation,
 		}
 		d = cur
 		switch {
+		case cur.CreatedBy == actionCreator:
+			return fmt.Errorf("%w: supervisor-only action result", errDelegation)
 		case !cur.Terminal:
 			return qmpErr(qmpInvalidRequest, map[string]any{"run": id, "state": cur.State},
 				"%s is %s: an amend corrects a finished delegation's result; finish it with a reply first", id, cur.State)
