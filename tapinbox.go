@@ -3265,7 +3265,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{else}}<span class="tag">read-only</span>{{end}}
       <span class="row-head-actions">
         <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
-        {{if canCloseBead .Bead}}<button type="button" class="btn btn-xs row-close-btn" data-close-bead="{{.Bead}}" data-close-section="questions" aria-expanded="false" aria-label="Close {{.Bead}}">Close</button>{{end}}
+        {{if and (taskPath .Bead) (canCloseBead .Bead)}}<button type="button" class="btn btn-xs row-close-btn" data-close-bead="{{.Bead}}" data-close-section="questions" aria-expanded="false" aria-label="Close {{.Bead}}">Close</button>{{end}}
       </span>
     </div>
     {{if .Title}}<div class="card-title">{{.Title}}</div>{{end}}
@@ -3568,7 +3568,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
           <span class="tag {{triageTone .Signal}}">{{.Signal}}</span>
           {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
           {{if .Group}}<span class="tag">{{.Group}}</span>{{end}}
-          {{if canCloseBead .Bead}}
+          {{if and (ne .Status "closed") (taskPath .Bead) (canCloseBead .Bead)}}
           <span class="row-head-actions">
             <button type="button" class="btn btn-xs row-close-btn" data-close-bead="{{.Bead}}" data-close-section="stale-triage" data-close-signal="{{.Signal}}"{{if .Reason}} data-close-reason="{{.Reason}}"{{end}} aria-expanded="false" aria-label="Close {{.Bead}}">Close</button>
           </span>

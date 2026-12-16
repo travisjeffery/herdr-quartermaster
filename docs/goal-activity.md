@@ -26,6 +26,14 @@ Filter URLs are bookmarkable GETs, e.g. `/desk?scope=attention#activity`. `/inbo
 
 Rows are paged after sorting. Within a displayed row, **+N** opens every omitted marker, in order. Tab to a marker and use Enter or Space for its timestamp and context; use the task title for full detail.
 
+## Closing a task
+
+Use **Close** beside an eligible task’s status in Activity or in the task detail action bar. No question or worker is required. Enter a reason, then use **Confirm Close**. Enter in the reason field only moves focus to confirmation. **Cancel** or Escape in the field discards the draft without a write. The existing server checks and any required passkey verification still apply.
+
+While editing on task detail, **Refresh** checks status and notes in place. Drafts stay in memory, not across a browser reload. A rejected close leaves the reason editable. A successful close retires matching actions on the page without navigating away; reload for the latest timeline and ordering.
+
+To test Close against intercepted synthetic requests, run `GOAL_CLOSE_BROWSER=1 go test -count=1 -run '^TestGoalCloseCards$' .` with the browser tools below.
+
 ## Synthetic evidence
 
 [Desktop](images/goal-activity/desktop.png) · [Mobile](images/goal-activity/mobile.png) · [Desktop attention](images/goal-activity/desktop-attention.png) · [Mobile attention](images/goal-activity/mobile-attention.png). These are fictional fixtures rendered by the same templates as Desk, not a live session or a Muse screenshot.

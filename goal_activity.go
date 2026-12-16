@@ -20,6 +20,7 @@ type goalDecisionReview struct{ Kind, Revision string }
 
 type goalTask struct {
 	ID, Title, State, Blocker string
+	Closed                    bool
 	Created, Updated          time.Time
 	Marks                     []goalMark
 	Milestone                 goalMark
@@ -62,7 +63,7 @@ func goalCompare(a, b time.Time, aid, bid string, oldest bool) int {
 
 func projectGoalTask(b Bead, history []goalMark, dependencyBlocker string, worker *inboxFleetThread) *goalTask {
 	id := b.ID
-	t := &goalTask{ID: id, Title: goalSnippet(b.Title), State: strings.ReplaceAll(b.Status, "_", " "), Created: b.CreatedAt, Worker: worker}
+	t := &goalTask{ID: id, Title: goalSnippet(b.Title), State: strings.ReplaceAll(b.Status, "_", " "), Created: b.CreatedAt, Worker: worker, Closed: b.Status == StatusClosed}
 	if t.Title == "" {
 		t.Title = id
 	}
