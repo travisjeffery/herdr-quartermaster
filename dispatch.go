@@ -1138,6 +1138,12 @@ func ensureLayer2(cfg Config, h Herdr, byName map[string]Agent) (layer2State, er
 	}
 	if a, ok := byName[cfg.CoordinatorName]; ok {
 		s.Alive, s.Pane = true, a.PaneID
+		if cfg.claudeLayer2() {
+			// Never a pi-rpc supervisor beside a Claude Layer 2.
+			if err := retirePiSupervisor(false); err != nil {
+				return s, err
+			}
+		}
 		return s, nil
 	}
 	pane, err := startHerdrLayer2(cfg, h, "", false)
@@ -1157,7 +1163,7 @@ func ensureLayer2(cfg Config, h Herdr, byName map[string]Agent) (layer2State, er
 // work.
 func startHerdrLayer2(cfg Config, h Herdr, kind string, focus bool) (string, error) {
 	if kind == "" {
-		kind = cfg.CoordinatorAgent
+		kind = cfg.layer2Kind()
 	}
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown coordinator_agent %q (%s)", kind, kindList())
@@ -1173,6 +1179,11 @@ func startHerdrLayer2(cfg Config, h Herdr, kind string, focus bool) (string, err
 		if err := os.WriteFile(filepath.Join(home, f), []byte(coordinatorGuide(cfg)), 0o644); err != nil {
 			return "", err
 		}
+	}
+	if kind == "claude" && cfg.claudeLayer2() {
+		// A Claude Code session in the workers workspace that resumes its
+		// recorded session (coordinator_claude.go).
+		return startClaudeLayer2(cfg, h, focus)
 	}
 	args := cfg.coordinatorArgs(kind)
 	if kind == "pi" {
@@ -1353,6 +1364,8 @@ type coordinatorCLIEnv struct {
 	startLayer2 func(kind string, focus bool) (string, error)
 	startTicker func() error
 	focus       func(string) error
+	// closePane closes a herdr pane (a Claude Layer 2 restart).
+	closePane func(string) error
 	tail        func(int) ([]string, error)
 	wakeDesk    func([]Agent, time.Time) bool
 	getenv      func(string) string
@@ -1372,6 +1385,7 @@ func liveCoordinatorCLIEnv(cfg Config, h Herdr) coordinatorCLIEnv {
 		startLayer2: func(kind string, focus bool) (string, error) { return startHerdrLayer2(cfg, h, kind, focus) },
 		startTicker: func() error { return tickerStart(cfg) },
 		focus:       h.Focus,
+		closePane:   h.PaneClose,
 		tail:        tailCoordinatorExec,
 		wakeDesk:    func(agents []Agent, at time.Time) bool { return wakeDeskSession(cfg, agents, at) },
 		getenv:      os.Getenv,
@@ -1392,6 +1406,9 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 	case "reply":
 		return coordinatorReplyCmd(cfg, env, args[1:], out)
 	case "restart":
+		if cfg.claudeLayer2() {
+			return restartClaudeLayer2Cmd(cfg, env, args[1:], out)
+		}
 		return restartCoordinatorCmd(cfg, args[1:], out)
 	case "metrics":
 		return coordinatorMetricsCmd(args[1:], env.now(), out)
@@ -1605,6 +1622,9 @@ type coordinatorLayerStatus struct {
 	// doesn't report a directory or the layer isn't running.
 	CwdOK *bool  `json:"cwd_ok"`
 	Error string `json:"error,omitempty"`
+	// Harness is "claude" for a Claude Code Layer 2, whose status line is
+	// claudeLayer2StatusLine's.
+	Harness string `json:"harness,omitempty"`
 	// TaskCoordinators are the pi-rpc supervisor's running task
 	// coordinators, one per task (coordinator_lanes.go).
 	TaskCoordinators []execLaneStatus `json:"task_coordinators,omitempty"`
@@ -1858,6 +1878,9 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 }
 
 func (s coordinatorLayerStatus) line() string {
+	if s.Harness == coordinatorHarnessClaude {
+		return claudeLayer2StatusLine(s)
+	}
 	kind := ""
 	if s.Kind != "" {
 		kind = " (" + s.Kind + ", " + s.Backend + ")"
@@ -1948,6 +1971,12 @@ func startLayer2Live(cfg Config, env coordinatorCLIEnv, byName map[string]Agent,
 	}
 	if a, ok := byName[cfg.CoordinatorName]; ok {
 		s.Alive, s.Pane = true, a.PaneID
+		if cfg.claudeLayer2() {
+			// Never a pi-rpc supervisor beside a Claude Layer 2.
+			if err := retirePiSupervisor(false); err != nil {
+				return s, err
+			}
+		}
 		return s, nil
 	}
 	pane, err := env.startLayer2(kind, focus)

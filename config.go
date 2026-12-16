@@ -40,6 +40,14 @@ type Config struct {
 	WorkerBackend    string `toml:"worker_backend"` // empty/herdr (default), or pi-rpc; local workers only
 	CoordinatorAgent string `toml:"coordinator_agent"`
 	CoordinatorName  string `toml:"coordinator_name"`
+	// CoordinatorHarness picks what runs the delegated background
+	// coordinator (Layer 2): "claude", a Claude Code session in a herdr pane
+	// whatever coordinator_agent is (coordinator_claude.go), or "pi", which
+	// leaves it to coordinator_agent and [delegated] exec_backend as before
+	// (the pi-rpc supervisor when coordinator_agent is pi). A loaded config
+	// that sets neither gets "claude" only when coordinator_agent is claude
+	// (defaultCoordinatorHarness).
+	CoordinatorHarness string `toml:"coordinator_harness"`
 	// CoordinatorMode selects the coordinator topology. "" or "direct" (the
 	// default) runs one interactive coordinator that reads the whole inbox.
 	// "delegated" puts a desk session in front of a background coordinator:
@@ -698,6 +706,9 @@ func (c Config) execBackend() string {
 	if c.DelegatedConfig.ExecBackend != "" {
 		return c.DelegatedConfig.ExecBackend
 	}
+	if c.claudeLayer2() {
+		return execBackendHerdr
+	}
 	if c.CoordinatorAgent == "pi" {
 		return rpcBackend
 	}
@@ -761,6 +772,14 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	}
 	if _, _, err := validateThinkingPair("[delegated]", c.deskAgent(), "desk_thinking", d.DeskThinking, "desk_effort", d.DeskEffort); err != nil {
 		return err
+	}
+	switch c.CoordinatorHarness {
+	case "", coordinatorHarnessClaude, coordinatorHarnessPi:
+	default:
+		return fmt.Errorf("unknown coordinator_harness %q (%s or %s)", c.CoordinatorHarness, coordinatorHarnessClaude, coordinatorHarnessPi)
+	}
+	if c.CoordinatorHarness == coordinatorHarnessClaude && d.ExecBackend == rpcBackend {
+		return fmt.Errorf("[delegated] exec_backend %q runs pi; coordinator_harness is %q (set coordinator_harness = %q to keep the pi-rpc supervisor)", rpcBackend, coordinatorHarnessClaude, coordinatorHarnessPi)
 	}
 	switch d.ExecBackend {
 	case "", execBackendHerdr:
@@ -3096,6 +3115,13 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
+	if cfg.CoordinatorHarness == "" {
+		// A loaded config whose coordinator_agent is claude runs Layer 2 as
+		// a Claude Code session; any other keeps the coordinator_agent /
+		// exec_backend resolution (coordinator_claude.go). A Config built in
+		// code is left alone.
+		cfg.CoordinatorHarness = defaultCoordinatorHarness(cfg)
+	}
 	if cfg.HerdrWorkers.Workers == "" {
 		// A loaded config runs local Claude workers headless unless it says
 		// otherwise; a Config built in code keeps panes.

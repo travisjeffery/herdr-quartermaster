@@ -555,6 +555,7 @@ func activityEmitOnce(ctx context.Context, env activityEmitEnv, args []string) e
 	// The task's session record learns the session ID before the event is
 	// stored, so a failed store write never loses the resume handle.
 	noteWorkerSessionEvent(ev)
+	noteLayer2SessionEvent(getenv, ev.SessionID, ev.At) // coordinator_claude.go
 	_, err = record(ctx, ev)
 	return err
 }

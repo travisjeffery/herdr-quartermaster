@@ -770,7 +770,7 @@ func recordCoordinatorHandoff(cfg Config, env coordinatorHandoffEnv, notes, reas
 		skip[b.ID] = true
 	}
 	obs := env.observe(now)
-	kind := cfg.CoordinatorAgent
+	kind := cfg.layer2Kind()
 	if a, ok := obs.Agents[cfg.CoordinatorName]; ok && a.Kind != "" {
 		kind = a.Kind
 	}
