@@ -333,6 +333,16 @@ type coordinatorExecOptions struct {
 	// one per task (coordinator_lanes.go); 0 sends every delegation to the
 	// main pi.
 	TaskCoordinators int
+	// TaskResources reads a task's resources for the resource graph
+	// (coordinator_lane_resources.go); default taskResources.
+	TaskResources func(task string) ([]string, error)
+	// UntaskedLanes runs a delegation that names no task in a task
+	// coordinator of its own too, keyed by the delegation, so the main pi
+	// only routes (coordinator_lanes.go).
+	UntaskedLanes bool
+	// ResumeParked starts a task coordinator for a parked delegation when
+	// inbox items arrive about its task (coordinator_lanes.go).
+	ResumeParked bool
 	// ReadInbox lists the pending inbox for an inbox wake; default readInbox.
 	ReadInbox func() ([]InboxItem, error)
 	// StartTimeout bounds pi's first get_state; default 30s.
@@ -390,6 +400,8 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 		CompactAt:            piCompactBudget(cfg.DelegatedConfig.CompactAtTokens),
 		SteerInbox:           !cfg.DelegatedConfig.QueueInbox,
 		TaskCoordinators:     cfg.DelegatedConfig.TaskCoordinators,
+		ResumeParked:         !cfg.DelegatedConfig.ParkedOnMain,
+		UntaskedLanes:        cfg.DelegatedConfig.UntaskedLanes,
 		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
 		Env:                  coordinatorExecEnv(cfg),
 		Dir:                  coordinatorHome(),
@@ -535,6 +547,10 @@ type coordinatorExec struct {
 	returned      []InboxItem
 	returning     []InboxItem
 	returnSends   int
+	// laneEnded is when each task's last lane closed, for resumeCooldown.
+	laneEnded map[string]time.Time
+	// laneRes caches tasks' resources (coordinator_lane_resources.go).
+	laneRes map[string]laneResources
 	// laneHold pauses starting lanes after a failed start, with backoff;
 	// laneTimer wakes the deliverer when a pause holding back a lane ends.
 	laneHold     time.Time
@@ -682,7 +698,7 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 		opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1),
 		sawConfig: initPrefs.HasConfig, inboxPending: prev.InboxPending, lastSample: -1,
 		compactor: piCompactor{budget: opts.CompactAt}, stderr: stderr,
-		lanes: map[string]*execLane{}, queueTask: map[string]string{}, routedAway: map[string]string{},
+		lanes: map[string]*execLane{}, queueTask: map[string]string{}, routedAway: map[string]string{}, laneEnded: map[string]time.Time{}, laneRes: map[string]laneResources{},
 	}
 	defer func() { _ = s.transcript.Close() }()
 	s.meta = coordinatorExecMeta{
@@ -874,7 +890,7 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		if err := saveCoordinatorExecReceipt(r); err != nil {
 			return nil, err
 		}
-		queue = append(queue, queued{d.ID, d.CreatedAt, d.Bead})
+		queue = append(queue, queued{d.ID, d.CreatedAt, s.laneKey(d)})
 	}
 	sort.SliceStable(queue, func(i, j int) bool { return queue[i].at.Before(queue[j].at) })
 	s.mu.Lock()
@@ -1189,7 +1205,7 @@ func (s *coordinatorExec) enqueue(req coordinatorExecRequest) coordinatorExecRep
 		return fail(err)
 	}
 	s.queue = append(s.queue, id)
-	s.queueTask[id] = d.Bead
+	s.queueTask[id] = s.laneKey(d)
 	s.signal()
 	return coordinatorExecReply{OK: true, Receipt: &r, Queued: s.busy || s.inflight != "" || len(s.queue) > 1}
 }

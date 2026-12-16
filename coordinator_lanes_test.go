@@ -459,3 +459,222 @@ func TestExecTaskCoordinatorUnusedSteerSurvivesStop(t *testing.T) {
 		return false
 	})
 }
+
+func TestExecTaskCoordinatorResumesParkedDelegation(t *testing.T) {
+	prev := resumeCooldown
+	resumeCooldown = 0
+	t.Cleanup(func() { resumeCooldown = prev })
+	h := laneHarness(t, 1)
+	h.opts.ResumeParked = true
+	inbox := &laneInboxFixture{}
+	h.opts.ReadInbox = inbox.read
+	h.start()
+	mainPID := execStatus(t).ChildPID
+	mainInbox := func() []string {
+		var out []string
+		for _, p := range h.messagesTo(mainPID, "prompt") {
+			if strings.HasPrefix(p, coordinatorExecInboxTag) {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "merge task a HOLD-a", Bead: "t-a"})
+	mustEnqueue(t, d)
+	execEventually(t, "the task coordinator runs", func() bool { l, ok := laneFor(t, "t-a"); return ok && l.Busy })
+	first := h.deliveredBy(d.ID)[0]
+	parkDelegation(t, d.ID)
+	h.releaseHold("a")
+	execEventually(t, "the task coordinator ends with the delegation parked", func() bool { return len(lanesNow(t)) == 0 })
+
+	// An update about the parked task resumes it in a new task coordinator,
+	// with the checkpoint and the item; the other task's item goes to the
+	// main pi, which is told who owns t-a.
+	at0, cur0 := inboxAt(0)
+	inbox.add(InboxItem{Event: Event{Bead: "t-a", Kind: EventFinished, Summary: "worker on a finished", At: at0}, File: "fa.json"})
+	inbox.add(InboxItem{Event: Event{Bead: "t-other", Kind: EventNeedsYou, Summary: "unrelated question", At: at0}, File: "fo.json"})
+	if _, _, err := notifyCoordinatorExecInbox(cur0); err != nil {
+		t.Fatal(err)
+	}
+	var resumed []string
+	execEventually(t, "a task coordinator resumes t-a", func() bool {
+		for _, r := range h.records() {
+			m, _ := r["message"].(string)
+			if pid, _ := r["pid"].(float64); r["type"] == "prompt" && strings.HasPrefix(m, coordinatorExecResumeTag) {
+				if int(pid) == mainPID || int(pid) == first {
+					t.Fatalf("resume prompt went to pid %d (main %d, first lane %d)", int(pid), mainPID, first)
+				}
+				resumed = append(resumed, m)
+			}
+		}
+		return len(resumed) == 1
+	})
+	p := resumed[0]
+	for _, want := range []string{`"delegation_id":"` + d.ID + `"`, "task coordinator for t-a", "merge task a", "Checkpoint when it parked", "checkpoint: waiting on a worker", "file: fa.json", "leave it parked: no reply"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("resume prompt lacks %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "fo.json") {
+		t.Fatalf("resume prompt carries another task's item:\n%s", p)
+	}
+	execEventually(t, "the main pi gets only the other item", func() bool {
+		w := mainInbox()
+		return len(w) == 1 && strings.Contains(w[0], "file: fo.json") && !strings.Contains(w[0], "fa.json") && execStatus(t).InboxThrough == cur0
+	})
+	execEventually(t, "the resumed task coordinator ends", func() bool { return len(lanesNow(t)) == 0 && !execStatus(t).Busy })
+	if n := len(h.deliveredBy(d.ID)); n != 1 {
+		t.Fatalf("delegation delivered %d times; a resume is not a delivery", n)
+	}
+	if n := recoveryNotices(h, mainPID); len(n) != 0 {
+		t.Fatalf("a delegation left parked was handed back: %q", n)
+	}
+	runs, err := readTaskCoordinatorRuns(time.Time{})
+	if err != nil || len(runs) != 2 || runs[0].Resumed || !runs[1].Resumed || runs[1].WaitingSince != at0 {
+		t.Fatalf("recorded runs = %+v, %v; want the delivery, then the resume", runs, err)
+	}
+	for _, r := range runs {
+		if r.Task != "t-a" || r.DelegationID != d.ID || r.Outcome != DelegationParked || r.HandedBack || r.StartedAt.IsZero() || r.EndedAt.Before(r.StartedAt) {
+			t.Fatalf("run = %+v", r)
+		}
+	}
+
+	// Within the cooldown after a lane closes, items go to the main pi.
+	resumeCooldown = time.Hour
+	at1, cur1 := inboxAt(1)
+	inbox.add(InboxItem{Event: Event{Bead: "t-a", Kind: EventMerged, Summary: "a merged", At: at1}, File: "fa2.json"})
+	if _, _, err := notifyCoordinatorExecInbox(cur1); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "the main pi gets the item in the cooldown", func() bool {
+		w := mainInbox()
+		return len(w) == 2 && strings.Contains(w[1], "file: fa2.json") && execStatus(t).InboxThrough == cur1
+	})
+	if len(resumed) != 1 || len(lanesNow(t)) != 0 {
+		t.Fatalf("resumed again within the cooldown: lanes %+v", lanesNow(t))
+	}
+}
+
+func TestExecTaskCoordinatorResumeOffLeavesParkedToMain(t *testing.T) {
+	h := laneHarness(t, 1)
+	inbox := &laneInboxFixture{}
+	h.opts.ReadInbox = inbox.read
+	h.start()
+	mainPID := execStatus(t).ChildPID
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "merge task a HOLD-a", Bead: "t-a"})
+	mustEnqueue(t, d)
+	execEventually(t, "the task coordinator runs", func() bool { l, ok := laneFor(t, "t-a"); return ok && l.Busy })
+	parkDelegation(t, d.ID)
+	h.releaseHold("a")
+	execEventually(t, "the task coordinator ends", func() bool { return len(lanesNow(t)) == 0 })
+	at0, cur0 := inboxAt(0)
+	inbox.add(InboxItem{Event: Event{Bead: "t-a", Kind: EventFinished, Summary: "worker on a finished", At: at0}, File: "fa.json"})
+	if _, _, err := notifyCoordinatorExecInbox(cur0); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "the main pi gets the item", func() bool {
+		for _, p := range h.messagesTo(mainPID, "prompt") {
+			if strings.HasPrefix(p, coordinatorExecInboxTag) && strings.Contains(p, "file: fa.json") {
+				return true
+			}
+		}
+		return false
+	})
+	if len(lanesNow(t)) != 0 {
+		t.Fatalf("resumed with resume off: %+v", lanesNow(t))
+	}
+}
+
+func TestExecTaskCoordinatorsSerializeOnSharedResources(t *testing.T) {
+	h := laneHarness(t, 3)
+	res := map[string][]string{"t-a": {"lock:deploy-api"}, "t-b": {"lock:deploy-api", "rollout-target:prod"}, "t-c": {"rollout-target:staging"}}
+	h.opts.TaskResources = func(task string) ([]string, error) { return res[task], nil }
+	h.start()
+	a := mustCreateDelegation(t, DelegationRequest{Goal: "deploy a HOLD-a", Bead: "t-a"})
+	b := mustCreateDelegation(t, DelegationRequest{Goal: "deploy b HOLD-b", Bead: "t-b"})
+	c := mustCreateDelegation(t, DelegationRequest{Goal: "deploy c HOLD-c", Bead: "t-c"})
+	for _, d := range []Delegation{a, b, c} {
+		mustEnqueue(t, d)
+	}
+	// a and c share nothing and run at once; b shares a's lock and waits,
+	// though the cap has room.
+	execEventually(t, "a and c run", func() bool {
+		la, okA := laneFor(t, "t-a")
+		lc, okC := laneFor(t, "t-c")
+		return okA && okC && la.Busy && lc.Busy
+	})
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := laneFor(t, "t-b"); ok || len(h.deliveredBy(b.ID)) != 0 || execStatus(t).Pending != 1 {
+		t.Fatalf("b started beside a, which holds the same lock: %+v", lanesNow(t))
+	}
+	if la, _ := laneFor(t, "t-a"); !slices.Equal(la.Resources, []string{"lock:deploy-api"}) {
+		t.Fatalf("t-a status resources = %q", la.Resources)
+	}
+	// c ending does not free b; a ending does.
+	parkDelegation(t, c.ID)
+	h.releaseHold("c")
+	execEventually(t, "c ends", func() bool { _, ok := laneFor(t, "t-c"); return !ok })
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := laneFor(t, "t-b"); ok {
+		t.Fatal("b started while a still holds the lock")
+	}
+	parkDelegation(t, a.ID)
+	h.releaseHold("a")
+	execEventually(t, "b runs once a ends", func() bool { l, ok := laneFor(t, "t-b"); return ok && l.Busy && len(h.deliveredBy(b.ID)) == 1 })
+	parkDelegation(t, b.ID)
+	h.releaseHold("b")
+	execEventually(t, "every task coordinator ends", func() bool { return len(lanesNow(t)) == 0 })
+}
+
+func TestTaskResourcesFromLabels(t *testing.T) {
+	if got := (func() []string {
+		var out []string
+		for name := range validBeadResourceLocks(Bead{ID: "x", Labels: []string{"lock:Deploy-API", "lock:", "rollout-target:prod", "other"}}) {
+			out = append(out, name)
+		}
+		return out
+	})(); len(got) != 1 || got[0] != "deploy-api" {
+		t.Fatalf("lock names = %q", got)
+	}
+}
+
+func TestExecUntaskedLanesKeepTheMainSessionARouter(t *testing.T) {
+	h := laneHarness(t, 2)
+	h.opts.UntaskedLanes = true
+	h.start()
+	mainPID := execStatus(t).ChildPID
+	u := mustCreateDelegation(t, DelegationRequest{Goal: "a question with no task HOLD-u"})
+	a := mustCreateDelegation(t, DelegationRequest{Goal: "ship a HOLD-a", Bead: "t-a"})
+	mustEnqueue(t, u)
+	mustEnqueue(t, a)
+	key := untaskedLanePrefix + u.ID
+	execEventually(t, "both run in task coordinators", func() bool {
+		lu, okU := laneFor(t, key)
+		la, okA := laneFor(t, "t-a")
+		return okU && okA && lu.Busy && la.Busy
+	})
+	pu := h.deliveredBy(u.ID)
+	if len(pu) != 1 || pu[0] == mainPID {
+		t.Fatalf("untasked delegation went to %v, main pi %d: want its own task coordinator", pu, mainPID)
+	}
+	p := h.messagesTo(pu[0], "prompt")[0]
+	if !strings.Contains(p, "short session for delegation "+u.ID+" only") || !strings.Contains(p, "It names no task") || strings.Contains(p, "Focus bead") {
+		t.Fatalf("untasked lane prompt:\n%s", p)
+	}
+	if r, _ := loadCoordinatorExecReceipt(u.ID); r.Lane != key {
+		t.Fatalf("receipt lane = %q, want %q", r.Lane, key)
+	}
+	// It ends unreported: the main pi hears of it by reference, as recovery.
+	h.releaseHold("u")
+	execEventually(t, "the open untasked delegation goes to the main pi", func() bool {
+		n := recoveryNotices(h, mainPID)
+		return len(n) == 1 && strings.Contains(n[0], u.ID)
+	})
+	if got := h.deliveredBy(u.ID); len(got) != 1 {
+		t.Fatalf("untasked delegation delivered to %v", got)
+	}
+	parkDelegation(t, a.ID)
+	h.releaseHold("a")
+	execEventually(t, "every task coordinator ends", func() bool { return len(lanesNow(t)) == 0 })
+}
