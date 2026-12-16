@@ -314,10 +314,111 @@ async function exercise(browser, mobile) {
   await page.close();
 }
 
+// Activity search (#304) renders one flat hit per task with its own Close.
+async function exerciseSearch(browser, mobile) {
+  const page = await browser.newPage({
+    viewport: mobile ? {width: 390, height: 844} : {width: 1280, height: 960},
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block'
+  });
+  page.setDefaultTimeout(5000);
+  const errors = [], writes = [];
+  page.on('pageerror', err => errors.push(err.message));
+  page.on('console', msg => { if (/content security policy/i.test(msg.text())) errors.push('CSP'); });
+  await page.addInitScript(() => localStorage.setItem('qm_inbox_layout_v1', 'inbox'));
+  let reject = false;
+  await page.route('**/*', async route => {
+    const req = route.request(), url = new URL(req.url());
+    if (url.origin !== origin) return route.abort();
+    if (req.method() === 'POST' && url.pathname === '/desk/close') {
+      const data = req.postDataJSON();
+      writes.push(data);
+      if (req.headers()['x-quartermaster-desk'] !== '1') errors.push('missing CSRF header');
+      if (reject) return route.fulfill({status: 409, json: {error: 'Task changed; review it first'}});
+      return route.fulfill({json: {...data, ok: true, status: 'closed'}});
+    }
+    if (req.method() !== 'GET') {
+      errors.push('unexpected write');
+      return route.abort();
+    }
+    const html = url.pathname === '/desk' && url.searchParams.get('find') === '1' && pages[`find:${url.searchParams.get('q')}`];
+    if (html) return route.fulfill({contentType: 'text/html', body: html});
+    if (url.pathname.endsWith('.json')) return route.abort();
+    return route.fulfill({json: {alive: false, ok: true, tasks: {}, events: []}});
+  });
+  const press = async button => {
+    if (mobile) {
+      const box = await button.boundingBox();
+      assert.ok(box && box.height >= 44 && box.x >= 0 && box.x + box.width <= 390);
+      await button.tap();
+    } else {
+      await button.focus();
+      await page.keyboard.press('Space');
+    }
+  };
+  const choice = 'sample-choice', blocked = 'sample-block';
+  const hit = id => page.locator(`[data-find-task="${id}"]`);
+
+  await page.goto(`${origin}/desk?find=1&q=${choice}#activity`);
+  const before = page.url();
+  const trigger = hit(choice).getByRole('button', {name: `Close ${choice}`, exact: true});
+  assert.equal(await trigger.count(), 2); // the hit's own, and the unchanged question card's
+  const own = hit(choice).locator('.taskhead').getByRole('button', {name: `Close ${choice}`});
+  const input = hit(choice).locator(':scope > [data-inline-close-panel] input');
+  const confirm = hit(choice).locator(':scope > [data-inline-close-panel]').getByRole('button', {name: 'Confirm Close'});
+  const cancel = hit(choice).locator(':scope > [data-inline-close-panel]').getByRole('button', {name: 'Cancel'});
+  await press(own);
+  assert.ok(await input.evaluate(el => el === document.activeElement));
+  assert.ok(await confirm.isDisabled());
+  await input.fill('Drafted in search');
+  if (mobile) await press(cancel);
+  else await input.press('Escape');
+  assert.equal(await input.count(), 0);
+  assert.ok(await own.evaluate(el => el === document.activeElement));
+  assert.deepEqual(writes, []);
+
+  await press(own);
+  assert.equal(await input.inputValue(), '');
+  await input.fill('Search reason');
+  await input.press('Enter');
+  assert.ok(await confirm.evaluate(el => el === document.activeElement));
+  reject = true;
+  await press(confirm);
+  await hit(choice).getByText('Task changed; review it first').waitFor();
+  assert.ok(await input.isEditable());
+  assert.equal(await input.inputValue(), 'Search reason');
+  assert.ok(await page.locator('a[href^="/tap/"]').count() > 0);
+  await input.fill('Search reason, retried');
+  reject = false;
+  await press(confirm);
+  await hit(choice).locator('.state').getByText('closed', {exact: true}).waitFor();
+  assert.equal(await hit(choice).locator('button, input, .ga-find-card').count(), 0);
+  assert.equal(await page.locator('a[href^="/tap/"], a[href="/desk/plan/sample"]').count(), 0);
+  assert.equal(await hit(choice).locator('h3 a').count(), 1);
+  if (!mobile) assert.ok(await hit(choice).locator('h3 a').evaluate(el => el === document.activeElement));
+  assert.equal(page.url(), before);
+  assert.deepEqual(writes, [{bead: choice, reason: 'Search reason'}, {bead: choice, reason: 'Search reason, retried'}]);
+
+  // A blocked task with no question still offers Close in search.
+  await page.goto(`${origin}/desk?find=1&q=illustrations#activity`);
+  assert.equal(await page.locator('[data-question-bead]').count(), 0);
+  const blockedClose = hit(blocked).getByRole('button', {name: `Close ${blocked}`, exact: true});
+  await press(blockedClose);
+  const reason = hit(blocked).getByLabel('Close reason (required)');
+  await reason.fill('No longer needed');
+  await press(hit(blocked).getByRole('button', {name: 'Confirm Close'}));
+  await hit(blocked).locator('.state').getByText('closed', {exact: true}).waitFor();
+  assert.equal(await blockedClose.count(), 0);
+  assert.deepEqual(writes[2], {bead: blocked, reason: 'No longer needed'});
+  assert.equal(writes.length, 3);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 (async () => {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM || undefined,
     args: ['--host-resolver-rules=MAP * ~NOTFOUND']});
   try {
+    for (const mobile of [false, true]) await exerciseSearch(browser, mobile);
     for (const mobile of [false, true]) await exercise(browser, mobile);
   } finally {
     await browser.close();

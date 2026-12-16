@@ -10,6 +10,7 @@ import (
 type findResult struct {
 	ID, Title, State, Goals, Path, Match, Decision string
 	Cards                                          []findCard
+	Closed                                         bool
 	rank                                           int
 	key                                            string
 	at                                             time.Time
@@ -138,6 +139,7 @@ func (e *cachedInboxBase) findPage(r goalRequest) findPage {
 		}
 		h.ID, h.Title, h.Goals = d.id, d.title, d.goalText
 		h.State = strings.ReplaceAll(d.state, "_", " ")
+		h.Closed = d.state == StatusClosed
 		h.key, h.at = d.key, d.updated
 		if strings.HasPrefix(r.Order, "created-") {
 			h.at = d.created

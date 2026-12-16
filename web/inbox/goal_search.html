@@ -45,10 +45,11 @@
   {{if .Hidden}}<p class="ga-find-hidden">{{.Hidden}} visible {{if eq .Hidden 1}}match hidden{{else}}matches hidden{{end}} by filters ({{.HiddenState}} state, {{.HiddenGoal}} goal, {{.HiddenAttention}} attention). <a href="{{.Clear}}">Show matches without filters</a>.</p>{{end}}
   {{if and (not .Total) (not .Hidden)}}<p class="empty">{{if .MissingReference}}Task reference unavailable in this visible snapshot.{{else}}No matching task IDs, titles or decision labels in this visible snapshot.{{end}} Other stores and private history were not checked.</p>{{end}}
   {{range .Results}}
-  <article class="task ga-find-hit">
+  <article class="task ga-find-hit"{{if .Path}} data-find-task="{{.ID}}"{{end}}>
     <div class="taskhead">
       <h3>{{if .Path}}<a href="{{.Path}}">{{.Title}}</a>{{else}}{{.Title}}{{end}}</h3>
-      {{if .State}}<span class="state">{{.State}}</span>{{end}}
+      <div class="ga-task-actions">{{if .State}}<span class="state">{{.State}}</span>{{end}}
+      {{if and .Path (not .Closed) (canCloseBead .ID)}}<button type="button" class="btn btn-sm row-close-btn" data-close-bead="{{.ID}}" data-close-section="activity-find" aria-expanded="false" aria-label="Close {{.ID}}">Close</button>{{end}}</div>
     </div>
     <p class="sub">{{if .ID}}<code>{{.ID}}</code> · {{end}}{{.Goals}}</p>
     {{if and .Match (ne .Match "ID suffix")}}<p class="ga-find-match">{{.Match}}</p>{{end}}

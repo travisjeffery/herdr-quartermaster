@@ -65,6 +65,17 @@
       summary.replaceChildren(head, sub);
       row.replaceChildren(summary);
     }
+    // Search shows one hit per task. Its embedded cards were issued for the
+    // open task, so retire them with Close; keep the title and detail link.
+    for (const hit of activity.querySelectorAll('[data-find-task]')) {
+      if (hit.dataset.findTask !== id) continue;
+      const head = hit.querySelector('.taskhead');
+      head.querySelector('.row-close-btn')?.remove();
+      const state = head.querySelector('.state');
+      if (state) state.textContent = 'closed';
+      for (const card of hit.querySelectorAll('.ga-find-card')) card.remove();
+      if (document.activeElement === document.body) head.querySelector('h3 a')?.focus();
+    }
     for (const group of activity.querySelectorAll('[data-goal-group]')) {
       if (group.dataset.goalGroup !== id) continue;
       const label = group.querySelector('.grouphead .sub');

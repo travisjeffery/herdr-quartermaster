@@ -315,10 +315,12 @@
           findDirectInlinePanel(mounted)) return mounted;
       // Each goal can present the same task. Never remount on a sibling
       // goal or a question with the same ID after a failed confirmation.
+      // Search hits are one presentation per task, outside any goal row.
       if (section.startsWith('activity-')) {
         const activity = container || doc.getElementById('activity');
-        return findDescendantsByAttr(activity, 'data-goal-row').find((row) =>
-          row.getAttribute('data-goal-row') === bead && findCloseButtonOnCard(row, section, bead));
+        const attr = section === 'activity-find' ? 'data-find-task' : 'data-goal-row';
+        return findDescendantsByAttr(activity, attr).find((row) =>
+          row.getAttribute(attr) === bead && findCloseButtonOnCard(row, section, bead));
       }
       const scope =
         container ||

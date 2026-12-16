@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -50,6 +51,36 @@ func TestGoalCloseFilteredRowStatus(t *testing.T) {
 		if fresh.Row != nil || fresh.Closed != (status == StatusClosed) {
 			t.Errorf("filtered %s: %+v", status, fresh)
 		}
+	}
+}
+
+// Search lists one hit per task. Offer Close on the hit only where Activity
+// would: a nonclosed task with a valid detail link that may be closed.
+func TestGoalCloseSearchHits(t *testing.T) {
+	b := searchFixture()
+	b.activity.beads = append(b.activity.beads,
+		Bead{ID: "bad/ash7", Title: "Invalid", Status: StatusBlocked},
+		Bead{ID: layer2Target, Title: "Coordinator ash7", Status: StatusBlocked})
+	body := searchHTML(t, b, findRequest("ash7"))
+	for _, id := range []string{"guide-ash7", "proof-ash7"} {
+		button := `data-close-bead="` + id + `" data-close-section="activity-find"`
+		if strings.Count(body, button) != 1 || !strings.Contains(body, `data-find-task="`+id+`"`) {
+			t.Errorf("expected one search-hit Close for %s", id)
+		}
+	}
+	for _, id := range []string{"atlas-ash7", "bad/ash7", layer2Target} {
+		if strings.Contains(body, `data-close-bead="`+id+`" data-close-section="activity-find"`) {
+			t.Errorf("unexpected search-hit Close for %s", id)
+		}
+	}
+	if !strings.Contains(body, `data-find-task="atlas-ash7"`) {
+		t.Error("a closed hit should still be a task presentation")
+	}
+	// The existing question card keeps its own Close; search adds one per hit.
+	body = searchHTML(t, b, findRequest("guide-ash7"))
+	if strings.Count(body, `data-close-section="activity-find"`) != 1 ||
+		!strings.Contains(body, `data-close-bead="guide-ash7" data-close-section="questions"`) {
+		t.Error("expected the hit Close beside the unchanged question Close")
 	}
 }
 
@@ -117,6 +148,22 @@ func TestGoalCloseCards(t *testing.T) {
 			t.Fatal(err)
 		}
 		pages[scope] = string(bytes.Join([][]byte{buildDeskHeadPrefix(&base, nonce, tapInboxMetaCSP(nonce)), tapInboxCSSRaw,
+			header, body, buildDeskFooterAndScriptOpen(&base, tapIdentity{}, nonce), tapInboxJSTailRaw}, nil))
+	}
+	// Search results (#304) are flat: one hit per task, plus its cards.
+	for _, query := range []string{"illustrations", q.Bead} {
+		body, err := base.renderActivity(goalRequestFrom(url.Values{"find": {"1"}, "q": {query}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(body, []byte(`data-close-section="activity-find"`)) {
+			t.Errorf("search %q: expected a hit Close", query)
+		}
+		header, err := base.getOrBuildHTMLHeader(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages["find:"+query] = string(bytes.Join([][]byte{buildDeskHeadPrefix(&base, nonce, tapInboxMetaCSP(nonce)), tapInboxCSSRaw,
 			header, body, buildDeskFooterAndScriptOpen(&base, tapIdentity{}, nonce), tapInboxJSTailRaw}, nil))
 	}
 	if os.Getenv("GOAL_CLOSE_BROWSER") != "1" {

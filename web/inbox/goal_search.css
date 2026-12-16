@@ -31,7 +31,7 @@
 .ga-find-count {font-weight: 650; margin: .85rem 0 .55rem}
 .ga-find-count span {font-weight: 400; font-size: .88rem; color: var(--muted)}
 .ga-find-hidden {padding: .65rem; background: var(--warn-bg); border-radius: .4rem; font-size: .87rem}
-.ga-find-hit h3 {font-size: 1rem; margin: 0}
+.ga-find-hit h3 {font-size: 1rem; margin: 0; min-width: 0; overflow-wrap: anywhere}
 .ga-find-card summary {cursor: pointer; font-size: .85rem; font-weight: 550; color: var(--accent); padding: .45rem 0}
 .ga-find-card + .ga-find-card {border-top: 1px solid var(--border)}
 @media(max-width: 640px) {
