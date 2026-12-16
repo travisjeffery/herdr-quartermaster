@@ -668,6 +668,9 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 		Evidence:       ev,
 	}
 	if in.RequirePasskey {
+		if cfg.isAuthoritativeV2() {
+			return QuestionCard{}, "", errors.New("passkey-required question cards are supported only in local-store mode")
+		}
 		// Even reissuing identical wording is a new approval request.
 		revision, err := randomHexID(16)
 		if err != nil {
@@ -946,7 +949,7 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 	recommendFlag := fs.Int("recommend", 0, "recommended option number (1-based)")
 	rationaleFlag := fs.String("rationale", "", "rationale for recommendation")
 	criticalFlag := fs.Bool("critical", false, "mark question critical")
-	passkeyFlag := fs.Bool("require-passkey", false, "require a fresh verified passkey for browser answers to this card")
+	passkeyFlag := fs.Bool("require-passkey", false, "require a fresh verified passkey to answer this card")
 	prURLFlag := fs.String("pr-url", "", "PR URL evidence")
 	planDigestFlag := fs.String("plan-digest", "", "execution plan digest evidence")
 	var runURLFlags stringSliceFlag

@@ -588,10 +588,12 @@ tls = true
 
 In local-store mode, create a structured question with `card ask --require-passkey`
 (or `"require_passkey": true` in its input JSON) to require a fresh passkey for
-**all browser answers to that revision**, including text-only replies. Ordinary
-questions still show **Device-only confirmation** on an allowed phone. This is
-not a new login, enrollment route, permission to answer via chat, or a change
-to CLI/automation policy. It does not enable HTML answers in authoritative_v2.
+**every supported answer to that revision**, including text-only replies. The
+CLI, Board, automated responders and queued answer jobs cannot supply that
+proof; they leave the marked question unanswered. Ordinary questions retain
+their existing answer paths and show **Device-only confirmation** on an allowed
+phone. This does not add a login, remote enrollment or chat permission.
+Creating a marked card and HTML answering are unsupported in authoritative_v2.
 
 **Prerequisites:** Use the reviewed version for both card creation and the
 serving ticker, HTTPS on the configured tap hostname, an already authorized
@@ -626,8 +628,12 @@ revision, actual choice, normalized text and authenticated device; verification
 checks the exact HTTPS origin, RP, UP and UV before spending the link. The
 final submit rereads the live question. Losing a cached structured card or
 omitting a form field cannot turn a required question into a device-only one.
-Do not serve outstanding required cards with an older binary that predates
-this policy.
+This is an answer policy, not an OS or database privilege boundary. Local-store
+notes and status are separate writes, not a transactional decision ledger.
+It cannot attest arbitrary edits or status changes by a principal who can
+administer the task store, or authorize separate prompts, plans or workflows
+on the same task. Keep existing administrative controls; do not serve
+outstanding required cards with an older binary that predates the policy.
 
 ## Opt-in self-host W3C WebAuthn passkey gate (`self_host_webauthn = true`)
 

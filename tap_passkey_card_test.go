@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -35,6 +37,53 @@ func TestPasskeyCardPolicyIsPerRevision(t *testing.T) {
 		if _, err := target.bindApprovalCaller(peer); err == nil {
 			t.Fatalf("unexpected remote assertion purpose for %s", target.Kind)
 		}
+	}
+}
+
+func TestPasskeyCardNonAttestingAnswers(t *testing.T) {
+	h := newJobTestHarness(t, 5)
+	in, err := parseQuestionCardInput([]byte(`{"question":"Which sample?","options":[{"label":"Red"},{"label":"Blue"}],"class":0,"require_passkey":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, note, err := buildQuestionCard(h.cfg, "task-test", in, "", "", "", h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Bead{ID: card.Bead, Status: StatusNeedsMe, Notes: note}
+	h.beads[b.ID] = b
+	env := h.env().Prompt
+	for _, by := range []string{h.cfg.operatorName(), "inbox-runner"} {
+		if _, err := answerNeedsMeBy(env, b.ID, "1", "", card.Hash, by, "cli", "test", 0); !errors.Is(err, errCardPasskeyRequired) {
+			t.Fatalf("%s: expected passkey requirement, got %v", by, err)
+		}
+	}
+	if _, err := answerNeedsMeText(env, b.ID, tapChoiceFreeText, "Blue", card.Hash, "board", boardQuestionNotes); !errors.Is(err, errCardPasskeyRequired) {
+		t.Fatalf("Board: expected passkey requirement, got %v", err)
+	}
+	if gate, why, _ := evaluateNeedsMeGate(h.cfg, b, 5); gate != nil || why != needsMeGatePasskey {
+		t.Fatal("marked question eligible for unattended answer")
+	}
+	j, err := submitJob(JobRequest{Verb: JobVerbAnswer, Target: b.ID, Choice: "1", By: h.cfg.operatorName(), Class: -1}, "test-choice", h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	processPendingJobs(context.Background(), h.env())
+	spec, events, err := loadJob(j.Job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := reconstructJob(spec, events, h.now)
+	if view.State != JobStateBlocked || view.Why != errCardPasskeyRequired.Error() || view.Attempts != 0 {
+		t.Fatal("non-attesting job did not stop before intent")
+	}
+	if h.beads[b.ID].Notes != note || h.beads[b.ID].Status != StatusNeedsMe || h.noteCalls != 0 || h.tellCalls != 0 {
+		t.Fatal("non-attesting path changed the marked question")
+	}
+	unsupported := h.cfg
+	unsupported.Authority.Mode = WorkAuthorityV2
+	if _, _, err := buildQuestionCard(unsupported, b.ID, in, "", "", "", h.now); err == nil {
+		t.Fatal("marked card should be unavailable in authoritative mode")
 	}
 }
 

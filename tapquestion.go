@@ -53,6 +53,24 @@ type NeedsMeQuestion struct {
 const tapPasskeyRevisionLine = "Tap passkey revision:"
 const tapPasskeyHashPrefix = "pk1-"
 
+var errCardPasskeyRequired = errors.New("this card requires a fresh passkey for this answer; confirm the choice on its HTTPS tap page")
+
+// Apply at the live answer boundary, regardless of transport or actor. The
+// proof is process-local and comes only from a verified single-use challenge.
+func (q NeedsMeQuestion) checkAnswerProof(id, choice, text string, proof *verifiedTapApproval) error {
+	if !strings.HasPrefix(q.Hash, tapPasskeyHashPrefix) {
+		return nil
+	}
+	if proof == nil || proof.signer.ID == "" {
+		return errCardPasskeyRequired
+	}
+	t := proof.target
+	if !t.passkeyCard() || t.Task != id || t.Ref != q.Hash || t.Action != choice || t.TextHash != sha256HexIfNonEmpty(text) {
+		return errCardPasskeyRequired
+	}
+	return nil
+}
+
 func (q NeedsMeQuestion) tapHash() string {
 	for _, line := range q.Lines {
 		if strings.HasPrefix(line, tapPasskeyRevisionLine) {
@@ -498,6 +516,10 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 }
 
 func answerNeedsMeText(env promptEnv, id, choice, text, expect, via string, project func(string) string) (string, error) {
+	return recordNeedsMeAnswer(env, id, choice, text, expect, via, project, nil)
+}
+
+func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, project func(string) string, proof *verifiedTapApproval) (string, error) {
 	if env.cfg.isAuthoritativeV2() {
 		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
 	}
@@ -524,6 +546,9 @@ func answerNeedsMeText(env promptEnv, id, choice, text, expect, via string, proj
 			return "", fmt.Errorf("the question changed: %s now asks [%s] %s (%s), not [%s]", id, q.Hash, q.Summary(), q.Choices(), expect)
 		}
 		return "", fmt.Errorf("the question changed: %s now asks [%s] %s, not [%s]", id, q.Hash, q.Summary(), expect)
+	}
+	if err := q.checkAnswerProof(id, choice, text, proof); err != nil {
+		return "", err
 	}
 	var o PromptOption
 	if !freeTextOnly {
@@ -619,6 +644,9 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	}
 	if q.Hash != expect {
 		return "", fmt.Errorf("the question changed: %s now asks [%s] %s (%s), not [%s]", id, q.Hash, q.Summary(), q.Choices(), expect)
+	}
+	if err := q.checkAnswerProof(id, choice, text, nil); err != nil {
+		return "", err
 	}
 	if q.isCritical() {
 		return "", fmt.Errorf("refusing to auto-answer %s: CRITICAL question requires the user", id)

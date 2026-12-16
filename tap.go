@@ -1231,13 +1231,14 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
 		return
 	}
-	var approvedBy *tapPasskey
+	var proof *verifiedTapApproval
+	via := formatTapVia(ident, nil)
 	if ident.SelfHost || target.passkeyCard() {
-		pk, ok := s.verifyTapApprovalAssertion(w, r, ident, c.Bead, target)
-		if !ok {
+		proof = s.verifyTapApprovalAssertion(w, r, ident, c.Bead, target)
+		if proof == nil {
 			return
 		}
-		approvedBy = &pk
+		via = formatTapVia(ident, &proof.signer)
 	}
 
 	replay, err := s.consume(c.Nonce, c.Exp, s.now())
@@ -1249,10 +1250,9 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 		s.refuse(w, http.StatusConflict, c.Bead, "this tap link was already used")
 		return
 	}
-	via := formatTapVia(ident, approvedBy)
 	var msg string
 	if c.Kind == tapKindQuestion {
-		msg, err = answerNeedsMeTextVia(s.env, c.Bead, choice, text, c.Hash, via)
+		msg, err = recordNeedsMeAnswer(s.env, c.Bead, choice, text, c.Hash, via, nil, proof)
 		if err != nil {
 			s.refuse(w, http.StatusConflict, c.Bead, "the tap was recorded but the question was not answered: "+err.Error())
 			return

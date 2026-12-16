@@ -2712,6 +2712,12 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
+	if err := q.checkAnswerProof(beadID, req.Choice, req.FreeText, nil); err != nil {
+		if rerr := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: q.ClassN, Level: -1, TargetKind: "needs_me", TargetHash: q.Hash, Why: err.Error()}); rerr != nil {
+			return v, rerr
+		}
+		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+	}
 	qHash := q.Hash
 	qSummary := q.Summary()
 	qClass := q.ClassN
@@ -2818,6 +2824,16 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	}
 
 	via := "job " + short(spec.ID)
+	// Intent persistence and worker checks can outlive the original read.
+	// Never apply that intent to a replacement card.
+	_, liveQ, err := beadQuestion(pEnv, beadID)
+	if err != nil || liveQ.Hash != qHash {
+		const why = "question changed before the answer could be recorded"
+		if rerr := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, Class: effClass, Level: -1, Why: why}); rerr != nil {
+			return v, rerr
+		}
+		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
+	}
 	note := formatJobNeedsMeAnswerNote(chosenOpt, req.FreeText, req.Why, qSummary, qHash, effectiveBy, via, autoPrefix)
 	if env.Note != nil {
 		if err := env.Note(beadID, note); err != nil {

@@ -1099,58 +1099,69 @@ func (s *tapServer) verifySelfHostApprovalAssertion(w http.ResponseWriter, r *ht
 		s.refuse(w, http.StatusForbidden, bead, "self-host approval requires a self-host session")
 		return tapPasskey{}, false
 	}
-	return s.verifyTapApprovalAssertion(w, r, ident, bead, target)
+	proof := s.verifyTapApprovalAssertion(w, r, ident, bead, target)
+	if proof == nil {
+		return tapPasskey{}, false
+	}
+	return proof.signer, true
 }
 
-func (s *tapServer) verifyTapApprovalAssertion(w http.ResponseWriter, r *http.Request, ident tapIdentity, bead string, target webAuthnApprovalTarget) (tapPasskey, bool) {
+// Internal result of consuming and verifying a challenge. Never decoded
+// from an answer request or inferred from an actor or transport label.
+type verifiedTapApproval struct {
+	target webAuthnApprovalTarget
+	signer tapPasskey
+}
+
+func (s *tapServer) verifyTapApprovalAssertion(w http.ResponseWriter, r *http.Request, ident tapIdentity, bead string, target webAuthnApprovalTarget) *verifiedTapApproval {
 	purpose, err := target.bindApprovalCaller(ident)
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error())
-		return tapPasskey{}, false
+		return nil
 	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || (ident.SelfHost && !tapCfg.SelfHostWebAuthn) || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
 		s.refuse(w, http.StatusForbidden, bead, "HTTPS passkey verification is not active (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	challengeID := strings.TrimSpace(r.PostFormValue("webauthn_challenge_id"))
 	rawAssertion := strings.TrimSpace(r.PostFormValue("webauthn_assertion"))
 	if challengeID == "" || rawAssertion == "" {
 		s.refuse(w, http.StatusForbidden, bead, "a fresh WebAuthn passkey assertion is required for this approval (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	var payload webAuthnAssertionPayload
 	if err := json.Unmarshal([]byte(rawAssertion), &payload); err != nil {
 		s.refuse(w, http.StatusForbidden, bead, "malformed WebAuthn approval assertion (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	now := s.now()
 	ch, err := s.consumeWebAuthnChallenge(challengeID, purpose, ident.SessionID, "", &target, now)
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error()+" (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	origin, err := s.webAuthnOrigin()
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error()+" (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	rpID, err := s.webAuthnRPID(tapCfg)
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error()+" (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	activePasskeys, _, err := loadActiveTapPasskeys()
 	if err != nil || len(activePasskeys) == 0 {
 		s.refuse(w, http.StatusForbidden, bead, "no active operator passkeys enrolled (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	pk, err := verifyWebAuthnAssertion(payload, activePasskeys, ch.Challenge, rpID, origin, target.passkeyCard() || tapCfg.SelfHostWebAuthnRequireUV, now)
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error()+" (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
-	return pk, true
+	return &verifiedTapApproval{target: ch.Target, signer: pk}
 }
 
 func formatTapVia(ident tapIdentity, approvedBy *tapPasskey) string {
