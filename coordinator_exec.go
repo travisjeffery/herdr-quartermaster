@@ -2449,7 +2449,12 @@ func stopCoordinatorExec(wait time.Duration) error {
 	deadline := time.Now().Add(wait)
 	for {
 		if m, err := loadCoordinatorExecMeta(); err == nil && coordinatorExecGone(before, m) {
-			return nil
+			// The supervisor records stopped before it lets go of its lease,
+			// on its way out: until then, a new one refuses to start. Wait
+			// for the lease too, unless another supervisor has since taken it.
+			if m.Generation != before.Generation || !coordinatorExecLeaseHeld() {
+				return nil
+			}
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("quartermaster-exec is still stopping after %s (pi finishes its running turn first)", wait)
