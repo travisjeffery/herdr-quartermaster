@@ -104,7 +104,7 @@ func TestQueryCmdFlagValidationAndInputs(t *testing.T) {
 		for _, args := range [][]string{
 			{"--dsn", "postgres://admin@localhost/quartermaster", "SELECT 1"},
 			{"--conn", "postgres://admin@localhost/quartermaster", "SELECT 1"},
-			{"--user", "qm_authority", "SELECT 1"},
+			{"--user", "qm_owner", "SELECT 1"},
 			{"--role", "qm_app", "SELECT 1"},
 			{"--host", "127.0.0.1", "SELECT 1"},
 			{"--password", "secret", "SELECT 1"},
@@ -448,23 +448,10 @@ func TestQueryCmdLivePostgres(t *testing.T) {
 	}
 	defer appDB.Close()
 
-	authDB, err := postgres.Open(ctx, postgres.Config{
-		SocketDir:              paths.SocketDir,
-		Port:                   paths.Port,
-		Database:               paths.Database,
-		Role:                   postgres.RoleAuthority,
-		ExpectedInstallationID: initRes.InstallationID,
-	})
-	if err != nil {
-		t.Fatalf("open authority db: %v", err)
-	}
-	defer authDB.Close()
-
 	const (
 		noteSecret    = "ghp_liveclitest1234567890"
 		eventSecret   = "live_event_secret_999"
 		tapNonce      = "live_tap_nonce_999"
-		challengeSec  = "live_challenge_nonce_999"
 		ephemTitleSec = "live_ephemeral_hidden_999"
 	)
 
@@ -500,24 +487,6 @@ func TestQueryCmdLivePostgres(t *testing.T) {
 	`, tapNonce); err != nil {
 		t.Fatalf("seed tap_used_nonces: %v", err)
 	}
-	if _, err := authDB.Pool().Exec(ctx, `
-		INSERT INTO qm_auth.installations (installation_id, history_lineage, epoch, mode, fence_term, commit_pos, state_root)
-		VALUES ($1, 'lin-query-e2e', 1, 'local_store', 1, 1, 'root-1')
-	`, initRes.InstallationID); err != nil {
-		t.Fatalf("seed installation: %v", err)
-	}
-	if _, err := authDB.Pool().Exec(ctx, `
-		INSERT INTO qm_auth.commits (installation_id, commit_pos, fence_term, prev_state_root, new_state_root, operation, committed_at)
-		VALUES ($1, 1, 1, 'root-0', 'root-1', 'init', now())
-	`, initRes.InstallationID); err != nil {
-		t.Fatalf("seed commit: %v", err)
-	}
-	if _, err := authDB.Pool().Exec(ctx, `
-		INSERT INTO qm_auth.challenges (challenge_id, scope, nonce, channel_mechanism, operator_channel_id, issued_at, expires_at, installation_id, history_lineage, task_id, task_incarnation)
-		VALUES ('ch-1', 'human_choice', $2, 'tap', 'chan', now(), now() + interval '10m', $1, 'lin-query-e2e', 'qm-cli-1', 1)
-	`, initRes.InstallationID, challengeSec); err != nil {
-		t.Fatalf("seed challenges: %v", err)
-	}
 
 	runCLI := func(args ...string) (string, string, error) {
 		var stdout, stderr bytes.Buffer
@@ -530,7 +499,7 @@ func TestQueryCmdLivePostgres(t *testing.T) {
 		return stdout.String(), stderr.String(), err
 	}
 
-	// 1. --views --json lists all 14 curated views.
+	// 1. --views --json lists all 13 curated views.
 	out, _, err := runCLI("--views", "--json")
 	if err != nil {
 		t.Fatalf("query --views --json: %v", err)
@@ -568,13 +537,12 @@ func TestQueryCmdLivePostgres(t *testing.T) {
 		`SELECT * FROM tasks_v`,
 		`SELECT * FROM task_notes_v`,
 		`SELECT * FROM events_v`,
-		`SELECT * FROM authority_summary_v`,
 	} {
 		qOut, _, qErr := runCLI(sql, "--format", "json")
 		if qErr != nil {
 			t.Fatalf("query %q failed: %v", sql, qErr)
 		}
-		for _, secret := range []string{noteSecret, eventSecret, tapNonce, challengeSec, ephemTitleSec, "sig=abc"} {
+		for _, secret := range []string{noteSecret, eventSecret, tapNonce, ephemTitleSec, "sig=abc"} {
 			if strings.Contains(qOut, secret) {
 				t.Fatalf("query %q leaked secret %q:\n%s", sql, secret, qOut)
 			}
@@ -610,7 +578,6 @@ func TestQueryCmdLivePostgres(t *testing.T) {
 		args []string
 	}{
 		{"base core table", []string{"SELECT * FROM qm_core.tasks"}},
-		{"base auth table", []string{"SELECT * FROM qm_auth.challenges"}},
 		{"tap nonces table", []string{"SELECT * FROM qm_core.tap_used_nonces"}},
 		{"delete view", []string{"DELETE FROM tasks_v"}},
 		{"multi statement", []string{"SELECT 1; SELECT 2"}},
@@ -649,12 +616,12 @@ func TestQueryCmdLivePostgres(t *testing.T) {
 	}
 	foundViewsCheck := false
 	for _, c := range rvRes.Checks {
-		if c.Name == "qm_views_readonly" && c.OK && strings.Contains(c.Detail, "14 view(s)") {
+		if c.Name == "qm_views_readonly" && c.OK && strings.Contains(c.Detail, "13 view(s)") {
 			foundViewsCheck = true
 		}
 	}
 	if !foundViewsCheck {
-		t.Fatalf("storeRestoreVerify missing passing 14-view qm_views_readonly check: %+v", rvRes.Checks)
+		t.Fatalf("storeRestoreVerify missing passing 13-view qm_views_readonly check: %+v", rvRes.Checks)
 	}
 }
 

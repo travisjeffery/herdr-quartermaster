@@ -272,7 +272,6 @@ backend = "postgres"      # PostgreSQL is the sole persistence backend (retired 
 # socket_dir = ""         # optional Unix socket directory override (must satisfy sun_path length)
 # database = "quartermaster"  # optional database name override
 # port = 5432             # optional Unix-socket port number (1-65535)
-# authority_witness_dir = ""  # optional absolute/~/ directory on another device for the authority witness (overridden by QUARTERMASTER_AUTHORITY_WITNESS_DIR)
 
 [worktrees]               # local copy-on-write (CoW) worktrees via git-coworktree + safe ignored-path reflinks
 cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fall back to herdr), "always" (fail closed), or "off"
@@ -305,12 +304,12 @@ cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fa
 
 Quartermaster persists all task, operational, and governance state in a local managed PostgreSQL cluster configured with `[store] backend = "postgres"` (the sole supported backend; `quartermaster configure` writes it by default):
 
-- **`"postgres"`:** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, distillation, friction, tap replay nonces, and single-authority `ApplyWait` governance through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed.
+- **`"postgres"`:** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, distillation, friction, and tap replay nonces through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed.
 - **Retired legacy Dolt/MySQL backends:** Setting `[store] backend` or `QUARTERMASTER_STORE` to `"legacy"`, `"dolt"`, `"mysql"`, or `"beads"` fails closed with an explicit retirement error. `quartermaster task`, `quartermaster memory`, `quartermaster bd-compat`, and `quartermaster bd-proxy` always operate against PostgreSQL.
 
-Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`, `authority_witness_dir`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default) and configure the rollback-independent authority witness directory (overridden by `QUARTERMASTER_AUTHORITY_WITNESS_DIR`, and on `store witness` by `--witness-dir`; see [docs/store-authority-witness.md](store-authority-witness.md)). Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`; lifecycle subcommands (`store init|doctor|backup|restore|restore-verify|import|divergence|reopen|witness`) resolve cluster paths from the standard XDG paths unless passed explicit `--data-dir` / `--pgdata` / `--socket-dir` / `--database` / `--port` flags, while `store reopen` and `store witness` inherit `[store] authority_witness_dir` when no environment or flag override is set. Retired `store export-legacy` and `store rollback-check` subcommands fail closed. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
+Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default). `authority_witness_dir` is deprecated and ignored; it is still accepted so older configs load. Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`; lifecycle subcommands (`store init|doctor|backup|restore|restore-verify|migrate`) resolve cluster paths from the standard XDG paths unless passed explicit `--data-dir` / `--pgdata` / `--socket-dir` / `--database` / `--port` flags. Retired `store import`, `store export-legacy` and `store rollback-check` subcommands fail closed. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
 
-All safety and authority gates are enforced on PostgreSQL: the 0–9 autonomy dial, `gate plan`, `answer --expect`, `CRITICAL:`/`RUN:`/`AUTO:` markers, `waitauthority` invariants, completion-time read-only verifier, autoresearch SHA-256 manifests, and database-enforced guarded closes (`quartermaster close` commits a `qm_auth.close_proofs` row as `qm_authority`, while `quartermaster task update --status closed` and `bd close` through `shims/bd` fail closed).
+The store is plain tables: the operational roles (`qm_app` locally, `qm_worker` for remote hosts) read and write `qm_core`, and there is no row-level security or close guard. Gates live in Quartermaster itself: the 0–9 autonomy dial, `gate plan`, `answer --expect`, `CRITICAL:`/`RUN:`/`AUTO:` markers, the completion-time verifier (strict gate mode) and autoresearch SHA-256 manifests. `quartermaster close` runs them and closes the task; `quartermaster task update --status closed` and `bd close` stay refused so a close always goes through it.
 
 ### Short task ID prefixes (`[repo_prefixes]`)
 
@@ -332,25 +331,24 @@ infra = "inf"
 - **Routing invariance:** Repository routing always uses the explicit `repo:<key>` label, never by parsing the task ID prefix back into a repo key.
 - **No aliases or renames:** Imported legacy task IDs remain verbatim and unchanged forever; there is no separate display key, alias table, or task ID rename operation.
 
-### Initializing, importing, and recovering the PostgreSQL store
+### Initializing, migrating, and recovering the PostgreSQL store
 
 1. **Initialize and verify the managed Postgres cluster:**
    ```bash
    quartermaster store init
    quartermaster store doctor
    ```
-2. **Optional one-time import from an existing legacy `.beads/` workspace and state directory** (non-destructive; reads via the legacy `bd` CLI without modifying `.beads/`):
+2. **Apply migrations from a newer build** (take a tagged backup first):
    ```bash
-   quartermaster store import --dry-run
-   quartermaster store import
-   quartermaster store import --verify-only
+   quartermaster store backup --tag pre-migrate
+   quartermaster store migrate
    ```
 3. **Take and verify a backup restore point:**
    ```bash
    quartermaster store backup --tag baseline
    quartermaster store restore-verify --file <archive-path-from-backup>
    ```
-   `store backup` writes `<archive>.dump`, `<archive>.dump.sha256`, and a backup-time row-parity manifest (`<archive>.dump.parity.json`) from the exact same `REPEATABLE READ READ ONLY` MVCC snapshot (`pg_export_snapshot()` + `pg_dump --snapshot=...`). `store restore-verify` restores that archive into an isolated throwaway cluster and proves SHA-256 integrity, schema head, FK/CHECK constraints, `qm_auth.commits` hash chain, `qm_views.*` read-only execution, and exact per-table row counts and canonical content digests across all `qm_core` and `qm_auth` tables.
+   `store backup` writes `<archive>.dump`, `<archive>.dump.sha256`, and a backup-time row-parity manifest (`<archive>.dump.parity.json`) from the exact same `REPEATABLE READ READ ONLY` MVCC snapshot (`pg_export_snapshot()` + `pg_dump --snapshot=...`). `store restore-verify` restores that archive into an isolated throwaway cluster and proves SHA-256 integrity, schema head, FK/CHECK constraints, `qm_views.*` read-only execution, and exact per-table row counts and canonical content digests across all `qm_core` tables.
 4. **Ensure `[store] backend = "postgres"` is set in `~/.config/quartermaster/config.toml` and smoke-check:**
    ```bash
    quartermaster ticker start

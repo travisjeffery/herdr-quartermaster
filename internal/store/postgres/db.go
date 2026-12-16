@@ -30,12 +30,11 @@ const (
 	// IdentityCommentPrefix prefixes the database COMMENT ownership marker set by `store init`.
 	IdentityCommentPrefix = "quartermaster-store:v1:"
 
-	RoleOwner     = "qm_owner"
-	RoleAuthority = "qm_authority"
-	RoleApp       = "qm_app"
-	RoleWorker    = "qm_worker"
-	RoleBackup    = "qm_backup"
-	RoleReadOnly  = "qm_readonly"
+	RoleOwner    = "qm_owner"
+	RoleApp      = "qm_app"
+	RoleWorker   = "qm_worker"
+	RoleBackup   = "qm_backup"
+	RoleReadOnly = "qm_readonly"
 
 	defaultMaxConns          int32 = 16
 	defaultMinConns          int32 = 0
@@ -46,10 +45,9 @@ const (
 	defaultApplicationName         = "quartermaster"
 )
 
-// ManagedRoles lists the six canonical PostgreSQL roles provisioned by role bootstrap.
+// ManagedRoles lists the PostgreSQL roles provisioned by role bootstrap.
 var ManagedRoles = []string{
 	RoleOwner,
-	RoleAuthority,
 	RoleApp,
 	RoleWorker,
 	RoleBackup,
@@ -164,17 +162,10 @@ type DB struct {
 	pool     *pgxpool.Pool
 	mu       sync.RWMutex
 	snapshot DurabilitySnapshot
-	// gated is set for writer roles held behind the restore/reopen barrier.
-	gated bool
 }
 
 // Open dials PostgreSQL, enforces the fail-closed durability and ownership
 // preflight before returning, and closes the pool immediately on any failure.
-//
-// For the writer roles (qm_app, qm_worker, qm_authority) Open also runs the
-// restore/reopen barrier gate after the preflight, and every connection the
-// pool opens later runs it again before use, so a writer whose server was
-// restored underneath it cannot reconnect until the barrier is released.
 func Open(ctx context.Context, cfg Config) (*DB, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -182,21 +173,6 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 	poolCfg, err := buildPoolConfig(cfg)
 	if err != nil {
 		return nil, err
-	}
-	gated := IsReopenGatedRole(poolCfg.ConnConfig.User)
-	if gated {
-		// Check every physical writer session, including initial pool fill and
-		// transparent reconnects. Never arm a pool after handing out a conn.
-		poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-			snap, err := queryDurability(ctx, conn)
-			if err != nil {
-				return err
-			}
-			if err := EvaluateDurability(snap, cfg); err != nil {
-				return err
-			}
-			return checkReopenGate(ctx, conn)
-		}
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
@@ -220,7 +196,6 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 		poolCfg:  poolCfg.Copy(),
 		pool:     pool,
 		snapshot: snap,
-		gated:    gated,
 	}
 
 	return db, nil
@@ -269,11 +244,6 @@ func (db *DB) HealthCheck(ctx context.Context) error {
 	if err := EvaluateDurability(snap, db.cfg); err != nil {
 		return err
 	}
-	if db.gated {
-		if err := db.CheckReopenGate(ctx); err != nil {
-			return err
-		}
-	}
 	db.mu.Lock()
 	db.snapshot = snap
 	db.mu.Unlock()
@@ -300,12 +270,6 @@ func (db *DB) DialDedicated(ctx context.Context) (*pgx.Conn, error) {
 	if err := EvaluateDurability(snap, db.cfg); err != nil {
 		_ = conn.Close(context.Background())
 		return nil, err
-	}
-	if db.gated {
-		if err := checkReopenGate(ctx, conn); err != nil {
-			_ = conn.Close(context.Background())
-			return nil, err
-		}
 	}
 	return conn, nil
 }
@@ -395,10 +359,6 @@ type queryRower interface {
 func queryDurabilityPool(ctx context.Context, pool *pgxpool.Pool) (DurabilitySnapshot, error) {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
-		var rb *RestoreBarrierError
-		if errors.As(err, &rb) {
-			return DurabilitySnapshot{}, rb
-		}
 		return DurabilitySnapshot{}, fmt.Errorf("%w: acquire connection for durability preflight: %v", store.ErrUnavailable, err)
 	}
 	defer conn.Release()

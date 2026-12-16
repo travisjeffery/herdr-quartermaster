@@ -227,6 +227,11 @@ func (f *fakeTaskStore) SetStatus(ctx context.Context, id, status string) error 
 	return err
 }
 
+func (f *fakeTaskStore) Close(_ context.Context, id, _, _ string) error {
+	f.call("close " + id)
+	return nil
+}
+
 func (f *fakeTaskStore) Reopen(_ context.Context, id, _, _ string) error {
 	f.call("reopen " + id)
 	return store.ErrUnauthorized

@@ -340,11 +340,11 @@ Details for A:
 
 Under `[store] backend = "postgres"` (docs/design/postgres-store-rfc.md),
 tasks live in the desktop's dedicated PostgreSQL cluster, and PostgreSQL's
-own roles and row-level security enforce what a worker may do: `qm_worker`
-can create and update open tasks, notes, labels, dependencies and memories,
-and cannot close a task, write `qm_auth`, take another role or touch the
-close-guard trigger. That makes a direct connection safe to offer a remote
-host (RFC §2.4, decision D4), so each host picks how it reaches tasks:
+own roles bound what a worker may do: `qm_worker` reads and writes tasks,
+notes, labels, dependencies and memories, and cannot take another role or
+change the schema. Since the plain-store migration (11) there is no row-level
+security or close guard, so a remote worker can close tasks like a local one.
+Each host picks how it reaches tasks:
 
 ```toml
 [hosts.server]

@@ -80,7 +80,6 @@ var (
 	storeSHA256HexRE    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	storeManagedRoles   = []string{
 		"qm_owner",
-		"qm_authority",
 		"qm_app",
 		"qm_worker",
 		"qm_backup",
@@ -91,7 +90,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|basebackup|recover|restore|restore-verify|wal|import|divergence|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|basebackup|recover|restore|restore-verify|wal|migrate|install|uninstall|serve|tls ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -113,16 +112,10 @@ const storeUsage = `usage:
   quartermaster store restore [options] --file PATH [--into DIR] [--json]
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
   quartermaster store migrate [options] [--user ROLE] [--json]
-  quartermaster store import [options] [--from-beads DIR] [--from-state DIR] [--from-snapshot] [--dry-run|--verify-only] [--json]
-  quartermaster store divergence [options] [--from-beads DIR] [--from-state DIR]
-                                 [--from-snapshot] [--allow-domain DOMAIN,...]
-                                 [--no-default-allowlist] [--user ROLE] [--json]
   quartermaster store install [options] [--no-start] [--json]
   quartermaster store uninstall [options] [--json]
   quartermaster store serve [options] [--postgres-bin PATH]
   quartermaster store tls enable|issue|revoke|refresh-crl|disable|status|check ...
-  quartermaster store reopen status|fence|record-frontier|verify|release ...
-  quartermaster store witness init|status|verify|release ...
 
 Operate Quartermaster's dedicated fsync=on PostgreSQL store.
 store tls adds optional remote worker hosts over Tailnet TLS 1.3 with
@@ -976,7 +969,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "restore-verify":
 		return storeRestoreVerifyCmd(e, rest)
 	case "import":
-		return storeImportCmd(e, rest)
+		return fmt.Errorf("%w: store import has been retired along with the legacy Dolt/MySQL Beads backend", store.ErrInvalidInput)
 	case "migrate":
 		return storeMigrateCmd(e, rest)
 	case "export-legacy":
@@ -992,7 +985,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, restore, wal, restore-verify, import, divergence, install, uninstall, serve, tls, reopen, witness, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, restore, wal, restore-verify, migrate, install, uninstall, serve, tls, help)", sub)
 	}
 }
 

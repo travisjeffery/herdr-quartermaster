@@ -146,7 +146,6 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 	adminDB := pg.migrateAndSeedIdentity(t)
 	appDB := pg.openRole(t, RoleApp)
 	workerDB := pg.openRole(t, RoleWorker)
-	authDB := pg.openRole(t, RoleAuthority)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -168,7 +167,7 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 	}
 
 	// Seed comprehensive fixtures covering all 14 views plus excluded tables/secrets.
-	seedSecrets := seedViewsTestData(t, ctx, pg, adminDB, appDB, workerDB, authDB)
+	seedSecrets := seedViewsTestData(t, ctx, pg, adminDB, appDB, workerDB)
 
 	t.Run("catalog_security_barrier_and_acl", func(t *testing.T) {
 		views, err := runner.ListViews(ctx)
@@ -264,21 +263,20 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 			t.Fatalf("checked %d views, want %d", count, len(CuratedViews))
 		}
 
-		// Verify qm_readonly has zero CREATE on public, zero USAGE on qm_core/qm_auth,
+		// Verify qm_readonly has zero CREATE on public, zero USAGE on qm_core,
 		// no pg_read_all_stats membership, and cannot invoke qm_core.redact_text directly.
-		var pubCreate, coreUsage, authUsage, viewsUsage, statsMember bool
+		var pubCreate, coreUsage, viewsUsage, statsMember bool
 		if err := adminDB.Pool().QueryRow(ctx, `
 			SELECT has_schema_privilege('qm_readonly', 'public', 'CREATE'),
 			       has_schema_privilege('qm_readonly', 'qm_core', 'USAGE'),
-			       has_schema_privilege('qm_readonly', 'qm_auth', 'USAGE'),
 			       has_schema_privilege('qm_readonly', 'qm_views', 'USAGE'),
 			       pg_has_role('qm_readonly', 'pg_read_all_stats', 'MEMBER')
-		`).Scan(&pubCreate, &coreUsage, &authUsage, &viewsUsage, &statsMember); err != nil {
+		`).Scan(&pubCreate, &coreUsage, &viewsUsage, &statsMember); err != nil {
 			t.Fatalf("check qm_readonly schema privileges: %v", err)
 		}
-		if pubCreate || coreUsage || authUsage || !viewsUsage || statsMember {
-			t.Fatalf("unexpected qm_readonly posture: public_create=%v core=%v auth=%v views=%v stats=%v",
-				pubCreate, coreUsage, authUsage, viewsUsage, statsMember)
+		if pubCreate || coreUsage || !viewsUsage || statsMember {
+			t.Fatalf("unexpected qm_readonly posture: public_create=%v core=%v views=%v stats=%v",
+				pubCreate, coreUsage, viewsUsage, statsMember)
 		}
 		if _, err := roDB.Pool().Exec(ctx, `SELECT qm_core.redact_text('abc')`); !isPGCode(err, "42501") {
 			t.Fatalf("expected 42501 when qm_readonly calls qm_core.redact_text directly, got %v", err)
@@ -440,24 +438,6 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 			t.Fatalf("review_rounds_v round 2 (JSON null) finding_count = %#v, want 0", rrRes.Rows[1][1])
 		}
 
-		// Verify authority_summary_v returns coarse counts only (open_decisions=1, pending_obligations=1).
-		authRes, err := runner.Query(ctx, `
-			SELECT installation_id, mode, barrier_state, commit_pos, fence_term,
-			       continuity_proved, open_decisions, pending_obligations
-			FROM authority_summary_v
-		`, QueryOptions{})
-		if err != nil {
-			t.Fatalf("query authority_summary_v: %v", err)
-		}
-		if authRes.RowCount != 1 {
-			t.Fatalf("authority_summary_v rows = %d, want 1", authRes.RowCount)
-		}
-		row := authRes.Rows[0]
-		if row[0] != pg.installationID || row[1] != "local_store" || row[2] != "active" ||
-			row[3] != int64(5) || row[4] != int64(2) || row[5] != true ||
-			row[6] != int64(1) || row[7] != int64(1) {
-			t.Fatalf("unexpected authority_summary_v row: %#v", row)
-		}
 	})
 
 	t.Run("negative_privileges_and_role_enforcement", func(t *testing.T) {
@@ -469,7 +449,6 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 			{"admin", adminDB},
 			{RoleApp, appDB},
 			{RoleWorker, workerDB},
-			{RoleAuthority, authDB},
 		} {
 			if _, err := NewQueryRunner(pair.db); !errors.Is(err, ErrQueryRoleViolation) {
 				t.Errorf("NewQueryRunner(%s) = %v, want ErrQueryRoleViolation", pair.name, err)
@@ -489,13 +468,6 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 			{"select qm_core.store_identity", `SELECT * FROM qm_core.store_identity`},
 			{"select qm_core.jobs", `SELECT * FROM qm_core.jobs`},
 			{"select qm_core.autonomy_config", `SELECT * FROM qm_core.autonomy_config`},
-			{"select qm_auth.installations", `SELECT * FROM qm_auth.installations`},
-			{"select qm_auth.challenges", `SELECT * FROM qm_auth.challenges`},
-			{"select qm_auth.decisions", `SELECT * FROM qm_auth.decisions`},
-			{"select qm_auth.receipts", `SELECT * FROM qm_auth.receipts`},
-			{"select qm_auth.obligations", `SELECT * FROM qm_auth.obligations`},
-			{"select qm_auth.close_proofs", `SELECT * FROM qm_auth.close_proofs`},
-			{"select qm_auth.idempotency_keys", `SELECT * FROM qm_auth.idempotency_keys`},
 			{"insert via view", `INSERT INTO qm_views.memories_v (key, value_redacted, updated_by, updated_at) VALUES ('bad', 'x', 'ro', now())`},
 			{"update via view", `UPDATE qm_views.review_loops_v SET state = 'can_merge'`},
 			{"delete via view", `DELETE FROM qm_views.tasks_v`},
@@ -506,7 +478,6 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 			{"set role qm_owner", `SET ROLE qm_owner`},
 			{"set role qm_app", `SET ROLE qm_app`},
 			{"set role qm_worker", `SET ROLE qm_worker`},
-			{"set role qm_authority", `SET ROLE qm_authority`},
 			{"set role qm_backup", `SET ROLE qm_backup`},
 			{"raise temp_file_limit", `SET temp_file_limit = '1GB'`},
 		}
@@ -531,7 +502,6 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 			sql  string
 		}{
 			{"base core read", `SELECT * FROM qm_core.tasks`},
-			{"base auth read", `SELECT * FROM qm_auth.challenges`},
 			{"view delete", `DELETE FROM qm_views.tasks_v`},
 			{"view update", `UPDATE qm_views.review_loops_v SET state = 'can_merge'`},
 			{"temp table", `CREATE TEMP TABLE ro_temp_bypass (id int)`},
@@ -554,7 +524,6 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 			wantErr error
 		}{
 			{"direct base core table", `SELECT * FROM qm_core.tasks`, store.ErrUnauthorized},
-			{"direct base auth table", `SELECT * FROM qm_auth.challenges`, store.ErrUnauthorized},
 			{"direct nonces table", `SELECT * FROM qm_core.tap_used_nonces`, store.ErrUnauthorized},
 			{"insert statement", `INSERT INTO memories_v VALUES ('k', 'v', 'a', now())`, ErrQueryNotReadOnly},
 			{"set timeout bypass", `SET statement_timeout = '1h'`, ErrQueryNotReadOnly},
@@ -756,7 +725,7 @@ func TestViewsAndReadOnlyQuery(t *testing.T) {
 // seedViewsTestData populates all tables backing the 14 curated views plus
 // excluded tables and returns secret marker strings that must never appear in
 // any qm_views.* query output.
-func seedViewsTestData(t *testing.T, ctx context.Context, pg *ephemeralPG, adminDB, appDB, workerDB, authDB *DB) []string {
+func seedViewsTestData(t *testing.T, ctx context.Context, pg *ephemeralPG, adminDB, appDB, workerDB *DB) []string {
 	t.Helper()
 
 	const (
@@ -781,8 +750,6 @@ func seedViewsTestData(t *testing.T, ctx context.Context, pg *ephemeralPG, admin
 		kvSecret       = "kv_secret_value_987654"
 		eventSecret    = "event_payload_secret_987654"
 		tapNonce       = "tap_used_nonce_secret_987654"
-		authNonce      = "auth_challenge_nonce_987654"
-		idemSecret     = "auth_idempotency_resp_secret_987654"
 		jobReqSecret   = "job_request_secret_987654"
 		verifSecret    = "verifier_context_secret_987654"
 		actionSecret   = "distill_action_secret_987654"
@@ -923,54 +890,6 @@ func seedViewsTestData(t *testing.T, ctx context.Context, pg *ephemeralPG, admin
 		}
 	}
 
-	// Authority tables: installation, open+answered decisions, pending+resolved obligations,
-	// challenge with secret nonce, idempotency_keys with secret response_json.
-	authSeeds := []struct {
-		name string
-		sql  string
-		args []any
-	}{
-		{
-			"installations",
-			`INSERT INTO qm_auth.installations (installation_id, history_lineage, epoch, mode, fence_term, commit_pos, barrier_state, continuity_proved, state_root)
-			 VALUES ($1, $2, 1, 'local_store', 2, 5, 'active', true, 'root-5')`,
-			[]any{pg.installationID, pg.historyLineage},
-		},
-		{
-			"decisions",
-			`INSERT INTO qm_auth.decisions (decision_id, rev, task_id, task_incarnation, target_ref, target_attempt, target_cancel_gen, auth_digest, state, owner_actor, allowed_text_mode, class)
-			 VALUES
-			 	('dec-open', 1, 'qm-vis-1', 1, 'run-1', 1, 0, 'dig-1', 'open', 'operator', 'none', 4),
-			 	('dec-ans',  1, 'qm-vis-1', 1, 'run-1', 1, 0, 'dig-2', 'answered', 'operator', 'none', 4)`,
-			nil,
-		},
-		{
-			"obligations",
-			`INSERT INTO qm_auth.obligations (obligation_id, task_id, task_incarnation, kind, state, issuer, target_ref, command_digest)
-			 VALUES
-			 	('obl-pend', 'qm-vis-1', 1, 'human_command', 'pending', 'worker', 'run-1', 'cmd-1'),
-			 	('obl-done', 'qm-vis-1', 1, 'human_command', 'resolved', 'worker', 'run-1', 'cmd-2')`,
-			nil,
-		},
-		{
-			"challenges",
-			`INSERT INTO qm_auth.challenges (challenge_id, scope, nonce, channel_mechanism, operator_channel_id, issued_at, expires_at, installation_id, history_lineage, task_id, task_incarnation, bindings_json)
-			 VALUES ('chal-1', 'human_choice', $3, 'tap', 'chan-1', now(), now() + interval '10 minutes', $1, $2, 'qm-vis-1', 1, '{"secret":"hidden"}'::jsonb)`,
-			[]any{pg.installationID, pg.historyLineage, authNonce},
-		},
-		{
-			"idempotency_keys",
-			`INSERT INTO qm_auth.idempotency_keys (key_hash, lineage, principal_id, family, client_key, request_digest, state, response_json)
-			 VALUES ('kh-1', $1, 'p1', 'wait', 'ck-auth-1', 'rd-1', 'done', $2::jsonb)`,
-			[]any{pg.historyLineage, `{"secret":"` + idemSecret + `"}`},
-		},
-	}
-	for _, s := range authSeeds {
-		if _, err := authDB.Pool().Exec(ctx, s.sql, s.args...); err != nil {
-			t.Fatalf("seed qm_auth.%s: %v", s.name, err)
-		}
-	}
-
 	_ = adminDB // kept in signature for symmetry
 	return []string{
 		pemSecret,
@@ -994,8 +913,6 @@ func seedViewsTestData(t *testing.T, ctx context.Context, pg *ephemeralPG, admin
 		kvSecret,
 		eventSecret,
 		tapNonce,
-		authNonce,
-		idemSecret,
 		jobReqSecret,
 		verifSecret,
 		actionSecret,

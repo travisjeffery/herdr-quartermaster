@@ -338,6 +338,8 @@ type TaskStore interface {
 	Claim(ctx context.Context, id, actor string) error
 	Unclaim(ctx context.Context, id string) error
 	SetStatus(ctx context.Context, id, status string) error
+	// Close closes a task, recording reason as a note when it is not blank.
+	Close(ctx context.Context, id, actor, reason string) error
 	Reopen(ctx context.Context, id, actor, reason string) error
 	AddNote(ctx context.Context, taskID, actor, body string) (TaskNote, error)
 	SetLabel(ctx context.Context, taskID, label string, on bool) error

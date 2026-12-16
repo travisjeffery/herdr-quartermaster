@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -530,30 +529,24 @@ func TestMigrationsIdempotentOwnershipAndChecks(t *testing.T) {
 		"qm_core.inbox_runner_state",
 		"qm_core.digest_state",
 		"qm_core.layer2_decisions",
-		"qm_auth.installations",
-		"qm_auth.commits",
-		"qm_auth.task_authority",
-		"qm_auth.decisions",
-		"qm_auth.receipts",
-		"qm_auth.targets",
-		"qm_auth.effect_slots",
-		"qm_auth.used_child_instances",
-		"qm_auth.obligations",
-		"qm_auth.challenges",
-		"qm_auth.submissions",
-		"qm_auth.deliveries",
-		"qm_auth.cancellations",
-		"qm_auth.idempotency_keys",
-		"qm_auth.close_proofs",
-		"qm_auth.verifier_verdicts",
-		"qm_auth.audit_log",
-		"qm_auth.outbox",
 	}
 	for _, rel := range requiredRelations {
 		var reg *string
 		if err := db.Pool().QueryRow(ctx, `SELECT to_regclass($1)::text`, rel).Scan(&reg); err != nil || reg == nil {
 			t.Errorf("missing expected relation %s (err=%v)", rel, err)
 		}
+	}
+	// The plain store has no custody schema, no authority role and no
+	// row-level security on tasks.
+	var authSchema, authRole, rls bool
+	if err := db.Pool().QueryRow(ctx, `SELECT
+			EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'qm_auth'),
+			EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qm_authority'),
+			(SELECT relrowsecurity OR relforcerowsecurity FROM pg_class WHERE oid = 'qm_core.tasks'::regclass)`).Scan(&authSchema, &authRole, &rls); err != nil {
+		t.Fatalf("query plain-store posture: %v", err)
+	}
+	if authSchema || authRole || rls {
+		t.Fatalf("plain store posture: qm_auth schema=%v qm_authority role=%v tasks RLS=%v; want all false", authSchema, authRole, rls)
 	}
 
 	// 6. Verify RequireIdentityTable fails closed before EnsureIdentity, then
@@ -665,12 +658,11 @@ func TestRoleBootstrapAttributesAndConvergence(t *testing.T) {
 		bypassrls bool
 	}
 	want := map[string]roleRow{
-		RoleOwner:     {name: RoleOwner, canlogin: false, bypassrls: false},
-		RoleAuthority: {name: RoleAuthority, canlogin: true, bypassrls: false},
-		RoleApp:       {name: RoleApp, canlogin: true, bypassrls: false},
-		RoleWorker:    {name: RoleWorker, canlogin: true, bypassrls: false},
-		RoleBackup:    {name: RoleBackup, canlogin: true, bypassrls: true},
-		RoleReadOnly:  {name: RoleReadOnly, canlogin: true, bypassrls: false},
+		RoleOwner:    {name: RoleOwner, canlogin: false, bypassrls: false},
+		RoleApp:      {name: RoleApp, canlogin: true, bypassrls: false},
+		RoleWorker:   {name: RoleWorker, canlogin: true, bypassrls: false},
+		RoleBackup:   {name: RoleBackup, canlogin: true, bypassrls: true},
+		RoleReadOnly: {name: RoleReadOnly, canlogin: true, bypassrls: false},
 	}
 
 	rows, err := db.Pool().Query(ctx, `
@@ -846,535 +838,6 @@ func TestOption1TaskIDsNotesAndReadyTasks(t *testing.T) {
 	wantReady := []string{"app-7e4b2", "legacy_proj-2025.42", "qm-a3f8k", "t-9c2d1"}
 	if !slices.Equal(readyIDs, wantReady) {
 		t.Fatalf("ready_tasks = %v, want %v", readyIDs, wantReady)
-	}
-}
-
-func TestCloseGuardAndRolePrivilegeNegativeSecurity(t *testing.T) {
-	t.Parallel()
-	pg := startEphemeralPG(t, pgClusterOpts{})
-	adminDB := pg.migrateAndSeedIdentity(t)
-
-	workerDB := pg.openRole(t, RoleWorker)
-	appDB := pg.openRole(t, RoleApp)
-	authDB := pg.openRole(t, RoleAuthority)
-	roDB := pg.openRole(t, RoleReadOnly)
-	backupDB := pg.openRole(t, RoleBackup)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Seed one task in each of the 5 active statuses via qm_worker.
-	activeStatuses := []string{"open", "in_progress", "blocked", "needs_me", "paused"}
-	for _, st := range activeStatuses {
-		id := "qm-st-" + st
-		if _, err := workerDB.Pool().Exec(ctx, `
-			INSERT INTO qm_core.tasks (id, title, status) VALUES ($1, $2, $3)
-		`, id, "Task "+st, st); err != nil {
-			t.Fatalf("worker insert active task %s failed: %v", id, err)
-		}
-
-		// Neither qm_worker nor qm_app may close a task in any active status.
-		for _, pair := range []struct {
-			name string
-			db   *DB
-		}{
-			{RoleWorker, workerDB},
-			{RoleApp, appDB},
-		} {
-			if _, err := pair.db.Pool().Exec(ctx, `
-				UPDATE qm_core.tasks SET status = 'closed' WHERE id = $1
-			`, id); err == nil {
-				t.Fatalf("%s closed active task %s (status=%s) without authority!", pair.name, id, st)
-			}
-		}
-	}
-
-	// qm_worker negative security matrix.
-	workerForbidden := []struct {
-		name string
-		sql  string
-	}{
-		{"insert closed task", `INSERT INTO qm_core.tasks (id, title, status) VALUES ('qm-bad-1', 'x', 'closed')`},
-		{"upsert close bypass", `INSERT INTO qm_core.tasks (id, title, status) VALUES ('qm-st-open', 'x', 'open') ON CONFLICT (id) DO UPDATE SET status = 'closed'`},
-		{"insert helper bead_kind", `INSERT INTO qm_core.tasks (id, title, bead_kind) VALUES ('qm-bad-2', 'x', 'internal_review_helper')`},
-		{"update id rename", `UPDATE qm_core.tasks SET id = 'qm-renamed' WHERE id = 'qm-st-open'`},
-		{"update close_admissions", `UPDATE qm_core.tasks SET close_admissions = 1 WHERE id = 'qm-st-open'`},
-		{"update closed_at", `UPDATE qm_core.tasks SET closed_at = now() WHERE id = 'qm-st-open'`},
-		{"update close_reason", `UPDATE qm_core.tasks SET close_reason = 'spoof' WHERE id = 'qm-st-open'`},
-		{"update incarnation", `UPDATE qm_core.tasks SET incarnation = 2 WHERE id = 'qm-st-open'`},
-		{"delete task", `DELETE FROM qm_core.tasks WHERE id = 'qm-st-open'`},
-		{"truncate tasks", `TRUNCATE qm_core.tasks`},
-		{"drop close-guard trigger", `DROP TRIGGER trg_tasks_guard_lifecycle ON qm_core.tasks`},
-		{"disable rls", `ALTER TABLE qm_core.tasks DISABLE ROW LEVEL SECURITY`},
-		{"no force rls", `ALTER TABLE qm_core.tasks NO FORCE ROW LEVEL SECURITY`},
-		{"drop rls policy", `DROP POLICY tasks_worker_update ON qm_core.tasks`},
-		{"replace trigger function", `CREATE OR REPLACE FUNCTION qm_core.guard_task_lifecycle() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$`},
-		{"escalate to qm_owner", `SET ROLE qm_owner`},
-		{"escalate to qm_authority", `SET ROLE qm_authority`},
-		{"select qm_auth.close_proofs", `SELECT * FROM qm_auth.close_proofs`},
-		{"insert qm_auth.close_proofs", `INSERT INTO qm_auth.close_proofs (task_id, task_incarnation, close_mode, eval_state, commit_pos, fence_term, proof_json) VALUES ('qm-st-open', 1, 'direct_local_operator', 'verifier_passed', 1, 1, '{}'::jsonb)`},
-		{"select qm_auth.challenges", `SELECT * FROM qm_auth.challenges`},
-		{"select qm_core.events", `SELECT * FROM qm_core.events`},
-		{"select qm_core.tap_used_nonces", `SELECT * FROM qm_core.tap_used_nonces`},
-		{"update qm_core.autonomy_config", `INSERT INTO qm_core.autonomy_config (id, level) VALUES (1, 9)`},
-		{"update qm_core.store_identity", `UPDATE qm_core.store_identity SET installation_id = 'hijacked'`},
-		{"insert qm_core.schema_migrations", `INSERT INTO qm_core.schema_migrations (version, name, checksum_sha256) VALUES (999, 'evil', repeat('a', 64))`},
-	}
-	for _, tc := range workerForbidden {
-		if _, err := workerDB.Pool().Exec(ctx, tc.sql); err == nil {
-			t.Errorf("qm_worker unexpectedly succeeded: %s", tc.name)
-		}
-	}
-
-	// qm_worker allowed operational writes (labels, memories, friction, signals, leases, milestones, cards).
-	workerAllowed := []string{
-		`UPDATE qm_core.tasks SET status = 'in_progress', assignee = 'w1', issue_type = 'feature', updated_at = now() WHERE id = 'qm-st-open'`,
-		`INSERT INTO qm_core.task_labels (task_id, label) VALUES ('qm-st-open', 'next')`,
-		`DELETE FROM qm_core.task_labels WHERE task_id = 'qm-st-open' AND label = 'next'`,
-		`INSERT INTO qm_core.memories (key, value, updated_by) VALUES ('k1', 'v1', 'w1') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-		`INSERT INTO qm_core.friction_reports (category, summary, task_id, role, fingerprint) VALUES ('tooling', 'slow build', 'qm-st-open', 'worker', 'fr-000000000001')`,
-		`INSERT INTO qm_core.signals (task_id, name, seq, value, source) VALUES ('qm-st-open', 'ci', 1, 'green', 'worker')`,
-		`INSERT INTO qm_core.resource_leases (resource, lease_id, holder_task_id, fencing, state) VALUES ('lock:a', 'ls-1', 'qm-st-open', 1, 'held')`,
-		`INSERT INTO qm_core.resource_lease_events (resource, event, lease_id, holder_task_id, fencing) VALUES ('lock:a', 'acquired', 'ls-1', 'qm-st-open', 1)`,
-		`INSERT INTO qm_core.task_milestones (task_id, phase, status, summary) VALUES ('qm-st-open', 'verified', 'ok', 'tests green')`,
-		`INSERT INTO qm_core.question_cards (task_id, hash, question, class, card_json) VALUES ('qm-st-open', 'h1', 'ship?', 2, '{}'::jsonb)`,
-	}
-	for _, sql := range workerAllowed {
-		if _, err := workerDB.Pool().Exec(ctx, sql); err != nil {
-			t.Fatalf("qm_worker allowed statement failed (%s): %v", sql, err)
-		}
-	}
-
-	// qm_app negative security matrix (zero access to qm_auth, no close, no task delete, no trigger drop).
-	appForbidden := []struct {
-		name string
-		sql  string
-	}{
-		{"insert closed task", `INSERT INTO qm_core.tasks (id, title, status) VALUES ('qm-app-closed', 'x', 'closed')`},
-		{"delete task", `DELETE FROM qm_core.tasks WHERE id = 'qm-st-open'`},
-		{"select qm_auth.installations", `SELECT * FROM qm_auth.installations`},
-		{"drop close-guard trigger", `DROP TRIGGER trg_tasks_guard_lifecycle ON qm_core.tasks`},
-		{"update store_identity", `UPDATE qm_core.store_identity SET schema_epoch = 99`},
-	}
-	for _, tc := range appForbidden {
-		if _, err := appDB.Pool().Exec(ctx, tc.sql); err == nil {
-			t.Errorf("qm_app unexpectedly succeeded: %s", tc.name)
-		}
-	}
-
-	// qm_app CAN insert operational rows (including helper tasks and operational idempotency_keys).
-	if _, err := appDB.Pool().Exec(ctx, `
-		INSERT INTO qm_core.tasks (id, title, bead_kind) VALUES ('qm-helper-1', 'Review helper', 'internal_review_helper')
-	`); err != nil {
-		t.Fatalf("qm_app insert internal_review_helper failed: %v", err)
-	}
-	if _, err := appDB.Pool().Exec(ctx, `
-		INSERT INTO qm_core.idempotency_keys (family, client_key, request_digest, state)
-		VALUES ('delegations', 'k-1', 'digest-1', 'pending')
-	`); err != nil {
-		t.Fatalf("qm_app insert qm_core.idempotency_keys failed: %v", err)
-	}
-
-	// Even superuser cannot raw-UPDATE tasks to closed without running as qm_authority + proof.
-	if _, err := adminDB.Pool().Exec(ctx, `
-		UPDATE qm_core.tasks SET status = 'closed', close_admissions = 1, closed_at = now() WHERE id = 'qm-st-open'
-	`); err == nil {
-		t.Fatalf("expected raw superuser close without qm_authority role to fail")
-	}
-
-	// qm_authority CANNOT close without a close_proof row or without incrementing close_admissions.
-	if _, err := authDB.Pool().Exec(ctx, `
-		UPDATE qm_core.tasks SET status = 'closed', close_admissions = 1, closed_at = now() WHERE id = 'qm-st-open'
-	`); !isPGCode(err, "42501") {
-		t.Fatalf("expected SQLSTATE 42501 when closing without close_proof, got %v", err)
-	}
-
-	// qm_authority inserts a valid close_proof for incarnation=1 and closes cleanly in one tx.
-	tx, err := authDB.Pool().Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin authority close tx: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO qm_auth.close_proofs (
-			task_id, task_incarnation, close_mode, eval_state, commit_pos, fence_term,
-			verifier_status, proof_json
-		) VALUES (
-			'qm-st-open', 1, 'direct_local_operator', 'verifier_passed', 1, 1,
-			'pass', '{"verified":true}'::jsonb
-		)
-	`); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("insert close_proof failed: %v", err)
-	}
-	// Closing without incrementing close_admissions must still fail!
-	if _, err := tx.Exec(ctx, `
-		SAVEPOINT sp_no_adm;
-	`); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("savepoint: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE qm_core.tasks SET status = 'closed', closed_at = now() WHERE id = 'qm-st-open'
-	`); !isPGCode(err, "42501") {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("expected SQLSTATE 42501 when closing without close_admissions increment, got %v", err)
-	}
-	if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_no_adm`); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("rollback to savepoint: %v", err)
-	}
-	// Authorized close succeeds.
-	if _, err := tx.Exec(ctx, `
-		UPDATE qm_core.tasks
-		SET status = 'closed', close_admissions = close_admissions + 1, closed_at = now(),
-		    close_reason = 'shipped', last_close_eval_state = 'verifier_passed'
-		WHERE id = 'qm-st-open'
-	`); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("authorized close failed: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit authorized close: %v", err)
-	}
-
-	// Once closed, qm_worker and qm_app cannot modify or reopen the closed task
-	// (including via INSERT ... ON CONFLICT DO UPDATE).
-	tag, err := workerDB.Pool().Exec(ctx, `UPDATE qm_core.tasks SET title = 'tamper' WHERE id = 'qm-st-open'`)
-	if err == nil && tag.RowsAffected() != 0 {
-		t.Fatalf("qm_worker modified closed task! rows=%d", tag.RowsAffected())
-	}
-	if _, err := workerDB.Pool().Exec(ctx, `
-		INSERT INTO qm_core.tasks (id, title, status) VALUES ('qm-st-open', 'upsert tamper', 'open')
-		ON CONFLICT (id) DO UPDATE SET title = 'upsert tamper'
-	`); err == nil {
-		t.Fatalf("qm_worker modified closed task via ON CONFLICT DO UPDATE!")
-	}
-	tag, err = appDB.Pool().Exec(ctx, `UPDATE qm_core.tasks SET status = 'open' WHERE id = 'qm-st-open'`)
-	if err == nil && tag.RowsAffected() != 0 {
-		t.Fatalf("qm_app reopened closed task! rows=%d", tag.RowsAffected())
-	}
-	// Task IDs are immutable even for qm_authority.
-	if _, err := authDB.Pool().Exec(ctx, `UPDATE qm_core.tasks SET id = 'qm-renamed' WHERE id = 'qm-st-open'`); !isPGCode(err, "42501") {
-		t.Fatalf("expected SQLSTATE 42501 refusing task ID rename by qm_authority, got %v", err)
-	}
-
-	// qm_authority reopens closed task: trigger auto-bumps incarnation 1 -> 2 and clears close fields.
-	if _, err := authDB.Pool().Exec(ctx, `UPDATE qm_core.tasks SET status = 'open' WHERE id = 'qm-st-open'`); err != nil {
-		t.Fatalf("authority reopen failed: %v", err)
-	}
-	var inc, closeAdm int
-	var closeReason, lastEval string
-	var closedAt *time.Time
-	if err := authDB.Pool().QueryRow(ctx, `
-		SELECT incarnation, close_admissions, close_reason, last_close_eval_state, closed_at
-		FROM qm_core.tasks WHERE id = 'qm-st-open'
-	`).Scan(&inc, &closeAdm, &closeReason, &lastEval, &closedAt); err != nil {
-		t.Fatalf("query reopened task: %v", err)
-	}
-	if inc != 2 || closeAdm != 1 || closeReason != "" || lastEval != "" || closedAt != nil {
-		t.Fatalf("unexpected reopened state: inc=%d closeAdm=%d reason=%q eval=%q closedAt=%v", inc, closeAdm, closeReason, lastEval, closedAt)
-	}
-
-	// Reopened task (incarnation=2, close_admissions=1) MUST remain updatable by qm_worker!
-	tag, err = workerDB.Pool().Exec(ctx, `UPDATE qm_core.tasks SET status = 'in_progress', assignee = 'w2' WHERE id = 'qm-st-open'`)
-	if err != nil || tag.RowsAffected() != 1 {
-		t.Fatalf("qm_worker failed to claim reopened task: err=%v rows=%d", err, tag.RowsAffected())
-	}
-
-	// Stale incarnation=1 close_proof MUST NOT authorize closing incarnation=2!
-	if _, err := authDB.Pool().Exec(ctx, `
-		UPDATE qm_core.tasks
-		SET status = 'closed', close_admissions = close_admissions + 1, closed_at = now()
-		WHERE id = 'qm-st-open'
-	`); !isPGCode(err, "42501") {
-		t.Fatalf("expected SQLSTATE 42501 refusing stale incarnation=1 close proof on incarnation=2, got %v", err)
-	}
-
-	// qm_authority CAN atomically insert a pre-closed task (e.g. import_legacy_closed) using deferred FK.
-	txImp, err := authDB.Pool().Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin import closed tx: %v", err)
-	}
-	if _, err := txImp.Exec(ctx, `SET CONSTRAINTS ALL DEFERRED`); err != nil {
-		_ = txImp.Rollback(ctx)
-		t.Fatalf("set constraints deferred: %v", err)
-	}
-	if _, err := txImp.Exec(ctx, `
-		INSERT INTO qm_auth.close_proofs (
-			task_id, task_incarnation, close_mode, eval_state, commit_pos, fence_term, proof_json
-		) VALUES (
-			'legacy-closed-1', 1, 'import_legacy_closed', 'not_applicable', 0, 0, '{"imported":true}'::jsonb
-		)
-	`); err != nil {
-		_ = txImp.Rollback(ctx)
-		t.Fatalf("insert deferred close_proof: %v", err)
-	}
-	if _, err := txImp.Exec(ctx, `
-		INSERT INTO qm_core.tasks (id, title, status, close_admissions, closed_at, close_reason)
-		VALUES ('legacy-closed-1', 'Historical closed', 'closed', 1, now(), 'legacy import')
-	`); err != nil {
-		_ = txImp.Rollback(ctx)
-		t.Fatalf("insert pre-closed task: %v", err)
-	}
-	if err := txImp.Commit(ctx); err != nil {
-		t.Fatalf("commit pre-closed import tx: %v", err)
-	}
-
-	// qm_readonly negative tests (even after attempting to disable read_only mode) + qm_views access.
-	for _, q := range []string{
-		`SELECT * FROM qm_core.tasks`,
-		`SELECT * FROM qm_core.store_identity`,
-		`SELECT * FROM qm_auth.installations`,
-		`SELECT * FROM qm_auth.close_proofs`,
-		`CREATE TABLE public.should_fail (id int)`,
-		`CREATE TEMP TABLE should_fail_temp (id int)`,
-	} {
-		if _, err := roDB.Pool().Exec(ctx, q); err == nil {
-			t.Errorf("qm_readonly unexpectedly succeeded: %s", q)
-		}
-	}
-	roConn, err := roDB.Pool().Acquire(ctx)
-	if err != nil {
-		t.Fatalf("acquire qm_readonly conn: %v", err)
-	}
-	// Even if a session explicitly toggles default_transaction_read_only off,
-	// privilege revocations still block temp tables, public writes, and base schema reads.
-	if _, err := roConn.Exec(ctx, `SET default_transaction_read_only = off`); err != nil {
-		roConn.Release()
-		t.Fatalf("SET default_transaction_read_only = off: %v", err)
-	}
-	for _, q := range []string{
-		`CREATE TEMP TABLE ro_temp_bypass (id int)`,
-		`CREATE TABLE public.ro_pub_bypass (id int)`,
-		`SELECT * FROM qm_core.tasks`,
-		`SELECT * FROM qm_auth.challenges`,
-	} {
-		if _, err := roConn.Exec(ctx, q); err == nil {
-			t.Errorf("qm_readonly bypassed privileges after SET default_transaction_read_only=off: %s", q)
-		}
-	}
-	if _, err := roConn.Exec(ctx, `RESET default_transaction_read_only`); err != nil {
-		_ = roConn.Conn().Close(ctx)
-	}
-	roConn.Release()
-
-	// Create a qm_owner-owned security_barrier view in qm_views and confirm
-	// qm_readonly can SELECT rows from it (verifying ALTER DEFAULT PRIVILEGES
-	// AND tasks_owner_select under FORCE ROW LEVEL SECURITY).
-	txView, err := adminDB.Pool().Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin view test tx: %v", err)
-	}
-	if _, err := txView.Exec(ctx, `
-		SET LOCAL ROLE qm_owner;
-		CREATE OR REPLACE VIEW qm_views.probe_tasks_v WITH (security_barrier = true) AS
-		SELECT id, status FROM qm_core.tasks;
-	`); err != nil {
-		_ = txView.Rollback(ctx)
-		t.Fatalf("create probe view as qm_owner: %v", err)
-	}
-	if err := txView.Commit(ctx); err != nil {
-		t.Fatalf("commit probe view: %v", err)
-	}
-	var viewCount int
-	if err := roDB.Pool().QueryRow(ctx, `SELECT count(*) FROM probe_tasks_v`).Scan(&viewCount); err != nil {
-		t.Fatalf("qm_readonly SELECT from qm_views.probe_tasks_v failed: %v", err)
-	}
-	if viewCount < 6 {
-		t.Fatalf("qm_readonly saw %d tasks via security_barrier view under FORCE RLS, expected >= 6", viewCount)
-	}
-
-	// qm_backup is strictly read-only even though it has BYPASSRLS.
-	if _, err := backupDB.Pool().Exec(ctx, `INSERT INTO qm_core.memories (key, value) VALUES ('bad', 'x')`); err == nil {
-		t.Fatalf("qm_backup unexpectedly allowed to write to qm_core.memories")
-	}
-	var backupTaskCount int
-	if err := backupDB.Pool().QueryRow(ctx, `SELECT count(*) FROM qm_core.tasks`).Scan(&backupTaskCount); err != nil {
-		t.Fatalf("qm_backup SELECT qm_core.tasks failed: %v", err)
-	}
-	if backupTaskCount < 6 {
-		t.Fatalf("qm_backup saw %d tasks, expected >= 6", backupTaskCount)
-	}
-}
-
-func TestBackupRolePGDumpAndRestoreWithRLSEnabled(t *testing.T) {
-	t.Parallel()
-	pg := startEphemeralPG(t, pgClusterOpts{})
-	if pg.bins.PGDump == "" || pg.bins.PGRestore == "" {
-		t.Skip("pg_dump / pg_restore not installed")
-	}
-	adminDB := pg.migrateAndSeedIdentity(t)
-
-	workerDB := pg.openRole(t, RoleWorker)
-	authDB := pg.openRole(t, RoleAuthority)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	// Populate open task, closed task with close_proof, notes, and auth commit chain.
-	if _, err := workerDB.Pool().Exec(ctx, `
-		INSERT INTO qm_core.tasks (id, title, status) VALUES
-			('qm-open-1', 'Open task', 'open'),
-			('qm-close-1', 'Task to close', 'in_progress');
-		INSERT INTO qm_core.task_notes (task_id, seq, actor, body) VALUES
-			('qm-open-1', 1, 'w1', 'note 1'),
-			('qm-close-1', 1, 'w1', 'ready to close');
-	`); err != nil {
-		t.Fatalf("seed tasks/notes: %v", err)
-	}
-
-	tx, err := authDB.Pool().Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin authority seed tx: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO qm_auth.installations (installation_id, history_lineage, epoch, mode, commit_pos, state_root)
-		VALUES ($1, $2, 1, 'local_store', 1, 'root-1')
-	`, pg.installationID, pg.historyLineage); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("seed installation: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO qm_auth.commits (installation_id, commit_pos, fence_term, prev_state_root, new_state_root, operation, committed_at)
-		VALUES ($1, 1, 1, 'root-0', 'root-1', 'close', now())
-	`, pg.installationID); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("seed commit: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO qm_auth.close_proofs (task_id, task_incarnation, close_mode, eval_state, commit_pos, fence_term, verifier_status, proof_json)
-		VALUES ('qm-close-1', 1, 'direct_local_operator', 'verifier_passed', 1, 1, 'pass', '{}'::jsonb)
-	`); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("seed close_proof: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE qm_core.tasks
-		SET status = 'closed', close_admissions = 1, closed_at = now(), close_reason = 'verified'
-		WHERE id = 'qm-close-1'
-	`); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("seed authority close: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit authority seed: %v", err)
-	}
-
-	// Prove pg_dump -U qm_backup fails closed without BYPASSRLS when FORCE RLS is enabled,
-	// and succeeds once BootstrapRoles restores BYPASSRLS.
-	if _, err := adminDB.Pool().Exec(ctx, `ALTER ROLE qm_backup NOBYPASSRLS`); err != nil {
-		t.Fatalf("strip BYPASSRLS from qm_backup: %v", err)
-	}
-	badDumpPath := filepath.Join(t.TempDir(), "should-fail.dump")
-	if _, _, err := runScrubbedCmd(t, pg.bins.PGDump,
-		"-h", pg.socketDir,
-		"-p", strconv.Itoa(pg.port),
-		"-U", RoleBackup,
-		"--format=custom",
-		"--lock-wait-timeout=15000",
-		"--file="+badDumpPath,
-		pg.database,
-	); err == nil {
-		t.Fatalf("expected pg_dump -U qm_backup without BYPASSRLS to fail under FORCE RLS")
-	}
-	if err := adminDB.BootstrapRoles(ctx); err != nil {
-		t.Fatalf("BootstrapRoles to restore qm_backup BYPASSRLS: %v", err)
-	}
-
-	// Verify pg_dump -U qm_backup succeeds with ENABLE + FORCE ROW LEVEL SECURITY active.
-	dumpPath := filepath.Join(t.TempDir(), "quartermaster.dump")
-	if _, stderr, err := runScrubbedCmd(t, pg.bins.PGDump,
-		"-h", pg.socketDir,
-		"-p", strconv.Itoa(pg.port),
-		"-U", RoleBackup,
-		"--format=custom",
-		"--lock-wait-timeout=15000",
-		"--file="+dumpPath,
-		pg.database,
-	); err != nil {
-		t.Fatalf("pg_dump -U qm_backup with FORCE RLS failed: %v\nstderr:\n%s", err, stderr)
-	}
-
-	// Snapshot the source under a server-side fence after the qm_backup dump.
-	reopener := newTestReopener(t, adminDB, newReopenJournal(t, pg))
-	if _, err := reopener.Fence(ctx, "backup before restore"); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := reopener.RecordFrontier(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	// Restore dump into a brand-new throwaway PostgreSQL cluster and verify data,
-	// migrations, RLS, and close-guard triggers all survive intact.
-	targetPG := startEphemeralPG(t, pgClusterOpts{
-		InstallationID: pg.installationID,
-		HistoryLineage: pg.historyLineage,
-	})
-	targetAdmin := targetPG.openAdmin(t)
-	if err := targetAdmin.BootstrapRoles(ctx); err != nil {
-		t.Fatalf("bootstrap roles on restore target: %v", err)
-	}
-	// Drop pre-created empty schemas so pg_restore creates them cleanly from the archive.
-	if _, err := targetAdmin.Pool().Exec(ctx, `DROP SCHEMA IF EXISTS qm_views, qm_auth, qm_core CASCADE`); err != nil {
-		t.Fatalf("drop empty schemas before restore: %v", err)
-	}
-
-	if _, stderr, err := runScrubbedCmd(t, pg.bins.PGRestore,
-		"-h", targetPG.socketDir,
-		"-p", strconv.Itoa(targetPG.port),
-		"-U", targetPG.osUser,
-		"-d", targetPG.database,
-		"--exit-on-error",
-		"--single-transaction",
-		dumpPath,
-	); err != nil {
-		t.Fatalf("pg_restore failed: %v\nstderr:\n%s", err, stderr)
-	}
-
-	var restoredTasks, restoredNotes, restoredProofs, maxVer int
-	var rlsEnabled, rlsForced bool
-	if err := targetAdmin.Pool().QueryRow(ctx, `
-		SELECT (SELECT count(*) FROM qm_core.tasks),
-		       (SELECT count(*) FROM qm_core.task_notes),
-		       (SELECT count(*) FROM qm_auth.close_proofs),
-		       (SELECT COALESCE(MAX(version), 0) FROM qm_core.schema_migrations),
-		       c.relrowsecurity,
-		       c.relforcerowsecurity
-		FROM pg_class c
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = 'qm_core' AND c.relname = 'tasks'
-	`).Scan(&restoredTasks, &restoredNotes, &restoredProofs, &maxVer, &rlsEnabled, &rlsForced); err != nil {
-		t.Fatalf("verify restored state: %v", err)
-	}
-	migsAll, err := LoadMigrations()
-	if err != nil {
-		t.Fatalf("LoadMigrations: %v", err)
-	}
-	wantHead := migsAll[len(migsAll)-1].Version
-	if restoredTasks != 2 || restoredNotes != 2 || restoredProofs != 1 || maxVer != wantHead || !rlsEnabled || !rlsForced {
-		t.Fatalf("unexpected restored state: tasks=%d notes=%d proofs=%d maxVer=%d (want %d) rls=%v/%v",
-			restoredTasks, restoredNotes, restoredProofs, maxVer, wantHead, rlsEnabled, rlsForced)
-	}
-
-	// Writers stay fenced on the restored copy until it is verified and released.
-	if _, err := openRoleErr(ctx, targetPG, RoleWorker); !errors.Is(err, ErrRestoreBarrier) {
-		t.Fatalf("qm_worker must be fenced on the restored database, got %v", err)
-	}
-	targetReopener := newTestReopener(t, targetAdmin, reopener.opts.Journal)
-	barrier, err := targetReopener.Fence(ctx, "private restore target")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := targetReopener.Verify(ctx); err != nil {
-		t.Fatalf("verify restored database: %v", err)
-	}
-	if _, err := targetReopener.Release(ctx, barrier.ID); err != nil {
-		t.Fatalf("release restored database: %v", err)
-	}
-
-	// Verify restored close-guard still rejects qm_worker close attempts.
-	restoredWorker := targetPG.openRole(t, RoleWorker)
-	if _, err := restoredWorker.Pool().Exec(ctx, `UPDATE qm_core.tasks SET status = 'closed' WHERE id = 'qm-open-1'`); err == nil {
-		t.Fatalf("qm_worker closed task on restored database!")
 	}
 }
 
@@ -1555,7 +1018,7 @@ func TestMigration0008JournalEntriesDropTaskFKAndReviewSchemaConstraints(t *test
 		t.Fatalf("idx_journal_entries_task missing after 0008 (err=%v)", err)
 	}
 
-	// Post-0008: qm_app and qm_authority can insert non-task subjects while qm_worker remains denied.
+	// Post-0008: qm_app can insert non-task subjects while qm_worker remains denied.
 	if _, err := appDB.Pool().Exec(ctx, `
 		INSERT INTO qm_core.journal_entries (kind, task_id, class, text) VALUES
 			('prompt', 'quartermaster-exec', -1, 'layer2 answer'),
@@ -1563,12 +1026,11 @@ func TestMigration0008JournalEntriesDropTaskFKAndReviewSchemaConstraints(t *test
 	`); err != nil {
 		t.Fatalf("post-0008 qm_app non-task journal_entries insert: %v", err)
 	}
-	authDB := pg.openRole(t, RoleAuthority)
-	if _, err := authDB.Pool().Exec(ctx, `
+	if _, err := appDB.Pool().Exec(ctx, `
 		INSERT INTO qm_core.journal_entries (kind, task_id, class, text)
 		VALUES ('tap', 'deleted-task-refusal', -1, 'TAP REFUSED: expired')
 	`); err != nil {
-		t.Fatalf("post-0008 qm_authority non-task journal_entries insert: %v", err)
+		t.Fatalf("post-0008 qm_app deleted-task journal_entries insert: %v", err)
 	}
 	workerDB := pg.openRole(t, RoleWorker)
 	if _, err := workerDB.Pool().Exec(ctx, `

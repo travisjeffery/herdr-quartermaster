@@ -39,6 +39,22 @@ var (
 // BackupParitySnapshot holds per-table row counts and canonical content digests
 // captured across all base tables in qm_core and qm_auth within one
 // REPEATABLE READ READ ONLY snapshot.
+// digestSessionSQL pins every setting that changes a row's text form so two
+// clusters render identical rows identically.
+var digestSessionSQL = []string{
+	`SET LOCAL TimeZone = 'UTC'`,
+	`SET LOCAL DateStyle = 'ISO, YMD'`,
+	`SET LOCAL IntervalStyle = 'postgres'`,
+	`SET LOCAL extra_float_digits = 1`,
+	`SET LOCAL bytea_output = 'hex'`,
+}
+
+// TableDigest is one table's row count and order-independent content digest.
+type TableDigest struct {
+	Rows   int64  `json:"rows"`
+	SHA256 string `json:"sha256"`
+}
+
 type BackupParitySnapshot struct {
 	InstallationID         string                 `json:"installation_id,omitempty"`
 	DatabaseInstallationID string                 `json:"database_installation_id,omitempty"`

@@ -1034,16 +1034,50 @@ func (s *TaskStore) SetStatus(ctx context.Context, id, status string) error {
 	return err
 }
 
-// Reopen returns a closed task to open. Storage permits it only for the
-// authority role, whose guard trigger bumps the incarnation; under qm_worker
-// or qm_app it fails with ErrUnauthorized.
+// Close closes a task: status closed, closed_at now, close_reason and one
+// more close admission, plus a "Closed: <reason>" note when reason is not
+// blank. Closing an already closed task fails with ErrInvalidTransition.
+func (s *TaskStore) Close(ctx context.Context, id, actor, reason string) error {
+	id, err := requireID(id, "task id")
+	if err != nil {
+		return err
+	}
+	reason = strings.TrimSpace(reason)
+	return s.withTx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE qm_core.tasks
+			SET status = 'closed', closed_at = now(), close_reason = $2,
+			    close_admissions = close_admissions + 1, updated_at = now()
+			WHERE id = $1 AND status <> 'closed'`, id, reason)
+		if err != nil {
+			return mapPGError(err, "close task")
+		}
+		if tag.RowsAffected() == 0 {
+			status, err := s.taskStatus(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: task %s is already %s", store.ErrInvalidTransition, id, status)
+		}
+		if reason != "" {
+			if _, err := s.addNoteTx(ctx, tx, id, s.actorOr(actor), "Closed: "+reason); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Reopen returns a closed task to open, clearing its close fields and starting
+// a new incarnation.
 func (s *TaskStore) Reopen(ctx context.Context, id, actor, reason string) error {
 	id, err := requireID(id, "task id")
 	if err != nil {
 		return err
 	}
 	return s.withTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE qm_core.tasks SET status = 'open', updated_at = now()
+		tag, err := tx.Exec(ctx, `UPDATE qm_core.tasks
+			SET status = 'open', closed_at = NULL, close_reason = '', last_close_eval_state = '',
+			    incarnation = incarnation + 1, updated_at = now()
 			WHERE id = $1 AND status = 'closed'`, id)
 		if err != nil {
 			return mapPGError(err, "reopen task")
@@ -1053,10 +1087,7 @@ func (s *TaskStore) Reopen(ctx context.Context, id, actor, reason string) error 
 			if err != nil {
 				return err
 			}
-			if status != store.StatusClosed {
-				return fmt.Errorf("%w: task %s is %s, not closed", store.ErrInvalidTransition, id, status)
-			}
-			return fmt.Errorf("%w: reopening closed task %s requires the authority role", store.ErrUnauthorized, id)
+			return fmt.Errorf("%w: task %s is %s, not closed", store.ErrInvalidTransition, id, status)
 		}
 		if r := strings.TrimSpace(reason); r != "" {
 			if _, err := s.addNoteTx(ctx, tx, id, s.actorOr(actor), "Reopened: "+r); err != nil {

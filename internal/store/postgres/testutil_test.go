@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -271,7 +272,7 @@ logging_collector = off
 	var ident strings.Builder
 	sysTok := pgAuthIdent(u.Username)
 	fmt.Fprintf(&ident, "qm_local %s %s\n", sysTok, sysTok)
-	for _, role := range ManagedRoles {
+	for _, role := range append(slices.Clone(ManagedRoles), "qm_authority") {
 		fmt.Fprintf(&ident, "qm_local %s %s\n", sysTok, role)
 	}
 	if err := os.WriteFile(filepath.Join(pgData, "pg_ident.conf"), []byte(ident.String()), 0o600); err != nil {

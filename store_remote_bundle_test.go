@@ -238,9 +238,9 @@ func TestRemoteWorkerBundleConfigPinsPGEnvAndFailsClosed(t *testing.T) {
 	}
 
 	badRoleDir, _ := writeTestBundle(t, "edge", "100.64.9.9")
-	editBundleMeta(t, badRoleDir, func(b *storeTLSBundle) { b.Role = postgres.RoleAuthority })
+	editBundleMeta(t, badRoleDir, func(b *storeTLSBundle) { b.Role = postgres.RoleApp })
 	if _, _, err := openTaskStore(ctx, Config{}, envWith(badRoleDir), storeBackendPG, "claude"); err == nil || !strings.Contains(err.Error(), "only as qm_worker") {
-		t.Fatalf("qm_authority bundle = %v, want only as qm_worker", err)
+		t.Fatalf("qm_app bundle = %v, want only as qm_worker", err)
 	}
 
 	looseKeyDir, _ := writeTestBundle(t, "edge", "100.64.9.9")
@@ -562,9 +562,6 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 	}
 	if rtUser != postgres.RoleWorker || !rtSSL || rtTLS != "TLSv1.3" {
 		t.Fatalf("rt.appDB session = (user=%q ssl=%v tls=%q), want qm_worker TLSv1.3", rtUser, rtSSL, rtTLS)
-	}
-	if _, err := rt.authorityDB(ctx); !errors.Is(err, store.ErrUnauthorized) {
-		t.Fatalf("rt.authorityDB on remote bundle = %v, want ErrUnauthorized", err)
 	}
 	if _, err := rt.tickerListener(); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("rt.tickerListener on remote bundle = %v, want ErrUnauthorized", err)
