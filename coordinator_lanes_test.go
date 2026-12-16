@@ -530,6 +530,15 @@ func TestExecTaskCoordinatorResumesParkedDelegation(t *testing.T) {
 	if n := recoveryNotices(h, mainPID); len(n) != 0 {
 		t.Fatalf("a delegation left parked was handed back: %q", n)
 	}
+	runs, err := readTaskCoordinatorRuns(time.Time{})
+	if err != nil || len(runs) != 2 || runs[0].Resumed || !runs[1].Resumed || runs[1].WaitingSince != at0 {
+		t.Fatalf("recorded runs = %+v, %v; want the delivery, then the resume", runs, err)
+	}
+	for _, r := range runs {
+		if r.Task != "t-a" || r.DelegationID != d.ID || r.Outcome != DelegationParked || r.HandedBack || r.StartedAt.IsZero() || r.EndedAt.Before(r.StartedAt) {
+			t.Fatalf("run = %+v", r)
+		}
+	}
 
 	// Within the cooldown after a lane closes, items go to the main pi.
 	resumeCooldown = time.Hour
