@@ -170,3 +170,58 @@ func (s *tapServer) handleActivitySessionsStream(w http.ResponseWriter, r *http.
 		}
 	}
 }
+
+// activityOpenMaxBytes bounds an open request body.
+const activityOpenMaxBytes = 1 << 10
+
+type activityOpenRequest struct {
+	Task string `json:"task"`
+}
+
+// handleActivitySessionOpen opens a task's worker session in a herdr pane on
+// this host (POST /desk/activity/sessions/open {"task": ...}): it focuses a
+// live pane, resumes a stopped session, or asks for a pane once a running
+// headless one stops. It never dispatches a new worker.
+func (s *tapServer) handleActivitySessionOpen(w http.ResponseWriter, r *http.Request) {
+	ident, ok := s.requireDeskAuth(w, r, true)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "opening a session requires POST")
+		return
+	}
+	if !s.requireSameOriginPost(w, r, "") {
+		return
+	}
+	if !s.requireDeskMutationHeaders(w, r, "") {
+		return
+	}
+	var req activityOpenRequest
+	if err := decodeStrictJSONBody(w, r, activityOpenMaxBytes, &req); err != nil {
+		s.refuseJSON(w, http.StatusBadRequest, "", "invalid open payload: "+err.Error())
+		return
+	}
+	if !isValidDeskAutonomyBeadID(req.Task) {
+		s.refuseJSON(w, http.StatusBadRequest, "", "invalid task id")
+		return
+	}
+	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
+		s.refuseJSON(w, http.StatusForbidden, req.Task, reason)
+		return
+	}
+	open := s.workerOpen
+	if open == nil {
+		open = func(task string) (string, error) { return openWorkerFromDesk(s.fullCfg, newHerdr(), task) }
+	}
+	msg, err := open(req.Task)
+	if err != nil {
+		s.refuseJSON(w, http.StatusConflict, req.Task, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{"task": req.Task, "message": msg})
+}

@@ -1269,6 +1269,7 @@ func (t Ticker) once(st *TickerState) error {
 		t.leftActive(st, id, prev, agents, now)
 	}
 	t.reapPanesWithAll(st, threads, allBeads, true, agents, agentsComplete, promptedThisTick, now)
+	t.workerPanes(allBeads, agents, agentsComplete, now) // workers.go
 	if verifyDue(t.cfg, *st, now) {
 		t.verifyWithHealth(st, now)
 	}

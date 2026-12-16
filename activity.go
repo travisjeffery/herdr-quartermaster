@@ -532,7 +532,11 @@ func activityEmitOnce(ctx context.Context, env activityEmitEnv, args []string) e
 		return err
 	}
 	ev.Task = strings.TrimSpace(getenv("QUARTERMASTER_BEAD"))
-	ev.Pane = strings.TrimSpace(getenv("HERDR_PANE_ID"))
+	// Only a session in a herdr pane has one; a headless worker never claims
+	// the pane of whoever dispatched it (workers.go).
+	if getenv(workerModeEnv) != "headless" {
+		ev.Pane = strings.TrimSpace(getenv("HERDR_PANE_ID"))
+	}
 	if ev.SessionID == "" {
 		ev.SessionID = "unknown"
 		if ev.Pane != "" {
@@ -548,6 +552,9 @@ func activityEmitOnce(ctx context.Context, env activityEmitEnv, args []string) e
 	if record == nil {
 		record = recordActivity
 	}
+	// The task's session record learns the session ID before the event is
+	// stored, so a failed store write never loses the resume handle.
+	noteWorkerSessionEvent(ev)
 	_, err = record(ctx, ev)
 	return err
 }

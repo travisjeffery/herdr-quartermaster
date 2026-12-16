@@ -198,6 +198,10 @@ type Config struct {
 	// worker panes and cleanup of stale agy ACP sidecars (panereap.go).
 	Reaper ReaperConfig `toml:"reaper"`
 
+	// HerdrWorkers configures how workers use herdr panes: headless Claude
+	// sessions by default, with panes opened on demand (workers.go).
+	HerdrWorkers HerdrConfig `toml:"herdr"`
+
 	// InboxRunner configures the opt-in headless inbox runner that drives
 	// autonomous coordinator turns for allowlisted inbox events while the
 	// interactive coordinator is idle or closed (inboxrunner.go, docs/inbox-runner.md).
@@ -1292,6 +1296,82 @@ func (c Config) validateReaper(md *toml.MetaData) error {
 	}
 	if _, err := parseReaperDuration(c.Reaper.SidecarInterval, defaultReaperSidecarInterval); err != nil {
 		return fmt.Errorf("[reaper] sidecar_interval %q: want a non-negative duration such as 5m (0s to disable)", c.Reaper.SidecarInterval)
+	}
+	return nil
+}
+
+// HerdrConfig is the [herdr] section: whether local Claude workers run
+// headless or in a pane, and how many worker panes stay open.
+type HerdrConfig struct {
+	// Workers is "headless" (claude -p, a pane only on demand; the default
+	// in a loaded config) or "pane" (an interactive pane per worker). Other
+	// agent kinds and remote hosts always get a pane.
+	Workers string `toml:"workers"`
+	// MaxPanes caps open worker panes; opening one more closes the least
+	// recently used idle one first (default 6; 0 means no cap).
+	MaxPanes *int `toml:"max_panes"`
+	// Workspace labels the herdr workspace worker panes open in, one tab per
+	// worker (default "quartermaster workers").
+	Workspace string `toml:"workspace"`
+	// IdleClose is how long a worker pane stays open after its session
+	// stopped with nothing pending before the ticker closes it (default
+	// "10m"; "0s" disables idle closing).
+	IdleClose string `toml:"idle_close"`
+}
+
+const (
+	herdrWorkersHeadless  = "headless"
+	herdrWorkersPane      = "pane"
+	defaultHerdrMaxPanes  = 6
+	defaultHerdrWorkspace = "quartermaster workers"
+	defaultHerdrIdleClose = 10 * time.Minute
+)
+
+// headless reports whether local Claude workers run headless. An empty value
+// (a Config built in code rather than loaded) keeps panes.
+func (c HerdrConfig) headless() bool { return c.Workers == herdrWorkersHeadless }
+
+func (c HerdrConfig) maxPanes() int {
+	if c.MaxPanes == nil {
+		return defaultHerdrMaxPanes
+	}
+	return max(*c.MaxPanes, 0)
+}
+
+func (c HerdrConfig) workspace() string {
+	if w := strings.TrimSpace(c.Workspace); w != "" {
+		return w
+	}
+	return defaultHerdrWorkspace
+}
+
+func (c HerdrConfig) idleClose() time.Duration {
+	d, err := parseReaperDuration(c.IdleClose, defaultHerdrIdleClose)
+	if err != nil {
+		return defaultHerdrIdleClose
+	}
+	return d
+}
+
+func (c Config) validateHerdr(md *toml.MetaData) error {
+	if md != nil {
+		for _, k := range md.Undecoded() {
+			if len(k) > 1 && k[0] == "herdr" {
+				return fmt.Errorf("[herdr] unknown setting %q", strings.Join(k[1:], "."))
+			}
+		}
+	}
+	h := c.HerdrWorkers
+	switch h.Workers {
+	case "", herdrWorkersHeadless, herdrWorkersPane:
+	default:
+		return fmt.Errorf("[herdr] workers %q: want %q or %q", h.Workers, herdrWorkersHeadless, herdrWorkersPane)
+	}
+	if h.MaxPanes != nil && *h.MaxPanes < 0 {
+		return fmt.Errorf("[herdr] max_panes %d is negative; use 0 for no cap", *h.MaxPanes)
+	}
+	if _, err := parseReaperDuration(h.IdleClose, defaultHerdrIdleClose); err != nil {
+		return fmt.Errorf("[herdr] idle_close %q: want a non-negative duration such as 10m (0s to disable)", h.IdleClose)
 	}
 	return nil
 }
@@ -3016,6 +3096,11 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
+	if cfg.HerdrWorkers.Workers == "" {
+		// A loaded config runs local Claude workers headless unless it says
+		// otherwise; a Config built in code keeps panes.
+		cfg.HerdrWorkers.Workers = herdrWorkersHeadless
+	}
 	if cfg.GHSeconds < 0 {
 		return cfg, fmt.Errorf("gh_seconds %d is negative; use 0 to disable periodic gh polling", cfg.GHSeconds)
 	}
@@ -3130,6 +3215,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateReaper(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateHerdr(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateInboxRunner(); err != nil {
