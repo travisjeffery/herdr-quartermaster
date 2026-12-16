@@ -72,6 +72,98 @@ Esc to cancel`)
 	}
 }
 
+func markedSearchQuestion(t *testing.T, id, revision string) (Bead, inboxQuestion) {
+	t.Helper()
+	task := Bead{ID: id, Status: StatusNeedsMe, Title: "Check sample layout", Notes: formatQuestionCardNote(QuestionCard{
+		Question: "Which finish?", PasskeyRevision: strings.Repeat(revision, 32),
+		Options: []CardOption{{Number: 1, Label: "Matte"}, {Number: 2, Label: "Gloss"}},
+	})}
+	s := &tapServer{secret: []byte(strings.Repeat("x", 32))}
+	q := s.buildQuestionItemWithCards(Thread{Bead: task}, nil, time.Unix(1700000000, 0), &inboxCardReader{}, nil)
+	if q.ReviewRevision == "" || len(q.Options) != 2 || q.FreeText == nil || !q.Tappable {
+		t.Fatal("fixture did not build a live marked question")
+	}
+	return task, q
+}
+
+func TestGoalSearchMarkedQuestionDestinations(t *testing.T) {
+	task, live := markedSearchQuestion(t, "sample-print", "1")
+	plan := sampleSearchPlan(task.ID, strings.Repeat("b", 64), "Inspect margins")
+	for _, tc := range []struct {
+		name  string
+		plans []inboxPlan
+	}{
+		{"question alone", nil},
+		{"question and plan", []inboxPlan{plan}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &cachedInboxBase{
+				snap:     inboxSnapshot{Questions: []inboxQuestion{live}, Plans: tc.plans},
+				activity: goalSources{beads: []Bead{task}},
+			}
+			b.activity.once.Do(func() {
+				tasks := map[string]Bead{task.ID: task}
+				var notices []DeskEventItem
+				if len(tc.plans) > 0 {
+					notices = []DeskEventItem{{File: "sample-notice", DeskEvent: DeskEvent{
+						Kind: DeskDecisionNeeded, Bead: task.ID, ExpectHash: live.ReviewRevision, Question: "transcript-canary",
+						Clears: &InboxCondition{Kind: "needs_me", Bead: task.ID, Key: asked(task)},
+					}}}
+				}
+				b.activity.history = map[string][]goalMark{}
+				goalDecisionMarks(tasks, b.snap, notices, &inboxCardReader{}, b.activity.history)
+				marks := b.activity.history[task.ID]
+				if len(marks) != 1 || marks[0].Review == nil || marks[0].Review.Revision != live.ReviewRevision {
+					t.Fatal("expected a marker for the live question")
+				}
+				if len(notices) > 0 && marks[0].Context != "transcript-canary" {
+					t.Fatal("expected the notice context to exercise the privacy boundary")
+				}
+				goalPlanMarks(tasks, tc.plans, b.activity.history)
+			})
+			r := findRequest("Decision")
+			p := b.findPage(r)
+			if p.Total != 1 || len(p.Results[0].Cards) != 1+len(tc.plans) {
+				t.Error("expected the marked question and every matching plan on one task")
+			}
+			body := searchHTML(t, b, r)
+			for _, path := range []string{live.Options[0].Path, live.Options[1].Path, live.FreeText.Path} {
+				if path == "" || strings.Count(body, `href="`+path+`"`) != 1 {
+					t.Error("missing or duplicated original question destination")
+				}
+			}
+			if strings.Count(body, `href="`+plan.ApprovePath+`"`) != len(tc.plans) {
+				t.Error("wrong plan destination")
+			}
+			if strings.Contains(body, "transcript-canary") || b.findPage(findRequest("transcript-canary")).Total != 0 {
+				t.Error("indexed or rendered marker context")
+			}
+		})
+	}
+}
+
+func TestGoalSearchMarkedQuestionDoesNotRetarget(t *testing.T) {
+	task, old := markedSearchQuestion(t, "sample-print", "1")
+	_, reissued := markedSearchQuestion(t, task.ID, "2")
+	other, reused := markedSearchQuestion(t, "sample-cover", "1")
+	if reissued.ReviewRevision == old.ReviewRevision || reused.ReviewRevision != old.ReviewRevision {
+		t.Fatal("expected a new issuance and a shared revision on a different task")
+	}
+	b := &cachedInboxBase{snap: inboxSnapshot{Questions: []inboxQuestion{old}}, activity: goalSources{beads: []Bead{task, other}}}
+	b.activity.once.Do(func() {
+		b.activity.history = map[string][]goalMark{}
+		goalDecisionMarks(map[string]Bead{task.ID: task}, b.snap, nil, &inboxCardReader{}, b.activity.history)
+	})
+	// A retained marker cannot lend its label to another task, an identical
+	// reissue, or even its own card after that card leaves active questions.
+	old.Parked = true
+	b.snap.ParkedQuestions = []inboxQuestion{old}
+	b.snap.Questions = []inboxQuestion{reissued, reused}
+	if strings.Contains(searchHTML(t, b, findRequest("Decision")), `href="/tap/`) {
+		t.Fatal("stale marker acquired an answer destination")
+	}
+}
+
 func sampleSearchPlan(owner, digest, why string) inboxPlan {
 	return inboxPlan{Bead: owner, Digest: digest, ShortDigest: short(digest), Why: why, ApprovePath: "/desk/plan/" + digest}
 }

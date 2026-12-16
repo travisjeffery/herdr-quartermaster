@@ -84,11 +84,28 @@ func TestGoalSearchDesk(t *testing.T) {
 			Options: []inboxPromptOption{{Number: 1, Label: "Continue with sample", Path: "/tap/synthetic-continue"}},
 		}}
 		decisions.snap.Counts.Plans, decisions.snap.Counts.Prompts = 2, 1
-		tasks := map[string]Bead{"shared": records["shared"].Bead}
+		// Both tasks have the same marked question. Only one has plans.
+		// Replace every generated destination with a task-specific stub.
+		tasks := map[string]Bead{}
+		decisions.snap.Questions = nil
+		for i, b := range decisions.activity.beads {
+			if b.ID != "guide-ash7" && b.ID != "shared" {
+				continue
+			}
+			task, q := markedSearchQuestion(t, b.ID, "1")
+			b.Status, b.Notes = task.Status, task.Notes
+			tasks[b.ID], decisions.activity.beads[i] = b, b
+			prefix := "/tap/synthetic-" + b.ID
+			q.Options[0].Path, q.Options[0].URL = prefix+"-first", ""
+			q.Options[1].Path, q.Options[1].URL = prefix+"-second", ""
+			q.FreeText.Path, q.FreeText.URL = prefix+"-text", ""
+			decisions.snap.Questions = append(decisions.snap.Questions, q)
+		}
+		decisions.snap.Counts.Questions = len(decisions.snap.Questions)
 		goalPlanMarks(tasks, decisions.snap.Plans, decisions.activity.history)
-		goalDecisionMarks(tasks, decisions.snap, nil, nil, decisions.activity.history)
+		goalDecisionMarks(tasks, decisions.snap, nil, &inboxCardReader{}, decisions.activity.history)
 		useFixture(decisions)
-		for _, q := range []string{"Plan decision", short(decisions.snap.Plans[1].Digest), "Continue with sample", "transcript-canary", "command-canary"} {
+		for _, q := range []string{"Decision", "Plan decision", short(decisions.snap.Plans[1].Digest), "Continue with sample", "transcript-canary", "command-canary"} {
 			path := "/desk?find=1&q=" + url.QueryEscape(q)
 			pages[path] = get(path)
 		}

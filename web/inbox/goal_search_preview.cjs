@@ -87,7 +87,24 @@ const {chromium} = require('playwright');
       const plans = hits.locator('a[href^="/desk/plan/"]');
       const paths = () => plans.evaluateAll(links => links.map(a => a.getAttribute('href')));
       const first = '/desk/plan/' + 'a'.repeat(64), second = '/desk/plan/' + 'b'.repeat(64);
+      await search('Decision');
+      assert.equal(await hits.count(), 2);
+      for (const id of ['guide-ash7', 'shared']) {
+        const hit = hits.filter({has: page.locator(`[data-question-bead="${id}"]`)});
+        assert.equal(await hit.locator('.sub code').first().textContent(), id);
+        const summary = hit.locator('summary').filter({hasText: /^Question$/});
+        if (mobile) await summary.tap();
+        else await summary.press('Enter');
+        const links = hit.locator('a[href^="/tap/"]');
+        assert.equal(await links.last().isVisible(), true);
+        assert.deepEqual(await links.evaluateAll(as => as.map(a => a.getAttribute('href'))),
+          ['first', 'second', 'text'].map(suffix => `/tap/synthetic-${id}-${suffix}`));
+        assert.equal(await hit.locator('a[href^="/desk/plan/"]').count(), id === 'shared' ? 2 : 0);
+      }
+      assert.deepEqual(await paths(), [first, second]);
+      assert.doesNotMatch((await hits.allTextContents()).join(' '), /transcript-canary|command-canary/);
       await search('Plan decision');
+      assert.equal(await hits.locator('a[href^="/tap/"]').count(), 0);
       assert.deepEqual(await paths(), [first, second]);
       await search('b'.repeat(12));
       assert.deepEqual(await paths(), [second]);

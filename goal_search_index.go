@@ -18,6 +18,10 @@ type goalFindIndex struct {
 
 type findOption struct{ Value, Label string }
 
+// A marker names a card only within its task, kind and exact issuance.
+// These keys are used for the snapshot join, never as searchable words.
+type findMarkerKey struct{ task, kind, revision string }
+
 type findDoc struct {
 	id, key, title, titleWords, state, goalText string
 	goals, decisions                            []string
@@ -81,19 +85,19 @@ func (e *cachedInboxBase) buildFindDocs() ([]findDoc, []findOption) {
 	blockers := src.dependencyBlockers()
 	byID := make(map[string]int, len(src.beads))
 	docs := make([]findDoc, 0, len(src.beads))
-	planLabels := make(map[[2]string]string)
+	markers := make(map[findMarkerKey]string)
 	for _, b := range src.beads {
 		if _, seen := byID[b.ID]; seen || b.ID == "" {
 			continue
 		}
 		t := projectGoalTask(b, src.history[b.ID], blockers[b.ID], workers[b.ID])
 		byID[b.ID] = len(docs)
-		docs = append(docs, findTask(b, t, parents[b.ID], titles, planLabels))
+		docs = append(docs, findTask(b, t, parents[b.ID], titles, markers))
 	}
-	return e.addFindCards(docs, byID, planLabels), goals
+	return e.addFindCards(docs, byID, markers), goals
 }
 
-func findTask(b Bead, t *goalTask, parent bool, labels map[string]string, planLabels map[[2]string]string) findDoc {
+func findTask(b Bead, t *goalTask, parent bool, labels map[string]string, markers map[findMarkerKey]string) findDoc {
 	d := findDoc{
 		id: b.ID, key: "task:" + b.ID, state: b.Status,
 		title: t.Title, titleWords: findWords(b.Title), attention: t.Blocker != "",
@@ -116,11 +120,17 @@ func findTask(b Bead, t *goalTask, parent bool, labels map[string]string, planLa
 		if m.Kind != "decision" {
 			continue
 		}
-		// Only a typed plan marker has a known plan-only context. Bind
-		// it to its card by task and full digest, never the display prefix.
-		if m.Review != nil && m.Review.Kind == "plan" && m.Review.Revision != "" {
-			planLabels[[2]string{b.ID, m.Review.Revision}] = m.Label + " · " + m.Context
-			continue
+		if ref := m.Review; ref != nil && ref.Revision != "" {
+			key := findMarkerKey{b.ID, ref.Kind, ref.Revision}
+			switch ref.Kind {
+			case "plan":
+				// Only a typed plan has a plan-only context.
+				markers[key] = m.Label + " · " + m.Context
+				continue
+			case "marked-question":
+				// Retain the inert label below if the live card is absent.
+				markers[key] = m.Label
+			}
 		}
 		// A prompt summary or Desk notice can echo an entire pane header,
 		// including earlier conversation or a command. Only index the label.
@@ -131,7 +141,7 @@ func findTask(b Bead, t *goalTask, parent bool, labels map[string]string, planLa
 
 // Explicit allowlist of rendered labels. No notes, delivery history, command
 // or step bodies, evidence, delegation transcripts, links or action fields.
-func (e *cachedInboxBase) addFindCards(docs []findDoc, byID map[string]int, planLabels map[[2]string]string) []findDoc {
+func (e *cachedInboxBase) addFindCards(docs []findDoc, byID map[string]int, markers map[findMarkerKey]string) []findDoc {
 	add := func(kind string, index int, owner, label string, active bool, at time.Time, fields ...string) {
 		c := findCard{Kind: kind, Index: index, Label: label, active: active,
 			words: findWords(label + " " + strings.Join(fields, " "))}
@@ -177,6 +187,9 @@ func (e *cachedInboxBase) addFindCards(docs []findDoc, byID map[string]int, plan
 			name := label
 			if q.Kind == "run" {
 				name = "RUN instruction"
+			} else if active && !q.Parked && q.ReviewRevision != "" {
+				// Only the live card that supplied the marker may match it.
+				fields = append(fields, markers[findMarkerKey{q.Bead, "marked-question", q.ReviewRevision}])
 			}
 			add(kind, i, q.Bead, name, active, q.UpdatedAt, fields...)
 		}
@@ -184,7 +197,7 @@ func (e *cachedInboxBase) addFindCards(docs []findDoc, byID map[string]int, plan
 	questions(e.snap.Questions, "question", "Question", true)
 	questions(e.snap.ParkedQuestions, "parked", "Parked question", false)
 	for i, p := range e.snap.Plans {
-		marker := planLabels[[2]string{p.Bead, p.Digest}]
+		marker := markers[findMarkerKey{p.Bead, "plan", p.Digest}]
 		add("plan", i, p.Bead, "Checked plan", true, p.UpdatedAt, p.Title, p.Why, p.Status, p.ShortDigest, marker)
 	}
 	for i, p := range e.snap.Proposals {
