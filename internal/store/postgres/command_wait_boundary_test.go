@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,14 +15,10 @@ import (
 func TestCommandWaitBoundary(t *testing.T) {
 	// As in TestAuthorityWitnessMaintenanceFrontier, this is a second fixture
 	// filesystem, not evidence of any particular installation's durability.
-	d, err := os.MkdirTemp("/dev/shm", "qmw")
-	if err != nil {
-		t.Skip("second fixture filesystem unavailable")
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(d) })
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	c := newAuthTestCluster(t)
+	d := independentFixtureDir(t, c.pg.pgData, "qmw")
 	const task = "sample-a"
 	env := c.newEnv(t, now, authTestBead(task, waitauthority.BeadStatusNeedsMe), authTestBead("sample-b", waitauthority.BeadStatusOpen))
 	w, err := waitauthority.InitFileWitness(waitauthority.FileWitnessOptions{Dir: filepath.Join(d, "w"), ProtectedPaths: []string{c.pg.pgData}}, env.seed, now)
