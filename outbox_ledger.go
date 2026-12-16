@@ -999,7 +999,7 @@ func isHumanGateTarget(t PreSurfaceTarget) bool {
 	return slices.Contains([]string{
 		string(EventBreaker), string(EventLeaseExpired), string(EventUnsafeAutoMerge),
 		needsMeGateNotStructured, needsMeGateAboveLevel, needsMeGateAboveMaxClass,
-		needsMeGateNoRecommendation, needsMeGateNoClass,
+		needsMeGateNoRecommendation, needsMeGateNoClass, needsMeGatePasskey,
 	}, t.Reason)
 }
 

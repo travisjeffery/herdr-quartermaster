@@ -12,6 +12,7 @@ const (
 	needsMeGateRunCommand       = "run_command"
 	needsMeGateNotStructured    = "not_structured"
 	needsMeGateCritical         = "critical"
+	needsMeGatePasskey          = "passkey_required"
 	needsMeGateNoRecommendation = "no_recommendation"
 	needsMeGateNoClass          = "no_class"
 	needsMeGateAboveMaxClass    = "above_max_class"
@@ -40,6 +41,9 @@ func evaluateNeedsMeGate(cfg Config, b Bead, maxClass int) (*needsMeGate, string
 	q, ok := parseNeedsMeQuestion(b.Notes)
 	if !ok {
 		return nil, needsMeGateNotStructured, ""
+	}
+	if q.requiresPasskey() {
+		return nil, needsMeGatePasskey, errCardPasskeyRequired.Error()
 	}
 	if q.isCritical() {
 		return nil, needsMeGateCritical, ""

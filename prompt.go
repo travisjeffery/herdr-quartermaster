@@ -389,7 +389,8 @@ type promptEnv struct {
 	keys  func(host, pane string, keys ...string) error
 	note  func(id, text string) error
 	// setStatus returns an answered needs_me bead to in_progress (tapquestion.go).
-	setStatus func(id, status string) error
+	setStatus    func(id, status string) error
+	commitAnswer func(expected Bead, note string) error
 	// runBD reads revision-bearing snapshots and performs guarded Board writes.
 	runBD boardRunBD
 	// tell delivers text to a worker at rest, over its control socket when
@@ -417,8 +418,9 @@ func livePromptEnv(cfg Config, h Herdr) promptEnv {
 		keys: func(host, pane string, keys ...string) error {
 			return cfg.herdrOn(h, host).SendKeys(pane, keys...)
 		},
-		note:      bd.Note,
-		setStatus: bd.SetStatus,
+		note:         bd.Note,
+		setStatus:    bd.SetStatus,
+		commitAnswer: bd.commitNeedsMeAnswer,
 		tell: func(host string, a *Agent, text string) error {
 			_, err := promptPiAgent(cfg.herdrOn(h, host), *a, text)
 			return err

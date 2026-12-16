@@ -1065,6 +1065,7 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 		sleep: func(time.Duration) {},
 		level: func(string) (int, string) { return 4, "" },
 	}
+	penv.commitAnswer = fixtureAnswerWriter(penv)
 	ienv := &tapInboxEnv{
 		active: func() ([]Bead, error) {
 			return []Bead{*byID["task-free"], *byID["task-opts"], *byID["task-empty"], *byID["task-run"]}, nil

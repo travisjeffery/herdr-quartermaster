@@ -67,6 +67,7 @@ const (
 	tapPasskeyMaxLabelRunes    = 64
 	webAuthnPurposeLogin       = "login"
 	webAuthnPurposeApproval    = "approval"
+	webAuthnPurposeRemoteCard  = "remote-card"
 	webAuthnPurposeEnroll      = "enroll"
 	webAuthnMaxCredCount       = 32
 )
@@ -552,11 +553,30 @@ type tapWebAuthnSession struct {
 // exact target tuple being approved so a signed assertion cannot be replayed
 // across beads, options, free-text edits, plan digests, or distill proposals.
 type webAuthnApprovalTarget struct {
-	Kind     string `json:"kind"`                // "prompt" | "question" | "plan" | "distill"
-	Task     string `json:"task"`                // bead ID or distill proposal ID
-	Ref      string `json:"ref"`                 // expect hash, plan digest, or distill action hash
-	Action   string `json:"action"`              // choice ("1", "text") or "approve" | "dismiss"
-	TextHash string `json:"text_hash,omitempty"` // SHA-256 hex of normalized free text or dismiss reason
+	RequestNonce string `json:"request_nonce,omitempty"` // binds the reviewed one-time link
+	DeviceHash   string `json:"device_hash,omitempty"`   // remote-card purpose only
+	Kind         string `json:"kind"`                    // "prompt" | "question" | "plan" | "distill"
+	Task         string `json:"task"`                    // bead ID or distill proposal ID
+	Ref          string `json:"ref"`                     // expect hash, plan digest, or distill action hash
+	Action       string `json:"action"`                  // choice ("1", "text") or "approve" | "dismiss"
+	TextHash     string `json:"text_hash,omitempty"`     // SHA-256 hex of normalized free text or dismiss reason
+}
+
+func (t webAuthnApprovalTarget) passkeyCard() bool {
+	return t.Kind == "question" && strings.HasPrefix(t.Ref, tapPasskeyHashPrefix)
+}
+
+// Bind an independently authenticated phone, never a fabricated self-host
+// session. Other approval targets cannot use the remote-card purpose.
+func (t *webAuthnApprovalTarget) bindApprovalCaller(ident tapIdentity) (string, error) {
+	if ident.SelfHost && ident.SessionID != "" {
+		return webAuthnPurposeApproval, nil
+	}
+	if ident.SelfHost || !t.passkeyCard() || t.RequestNonce == "" || ident.NodeID == "" || ident.Device == "" {
+		return "", errors.New("remote assertions require a passkey-required question and an authorized device with stable identity")
+	}
+	t.DeviceHash = sha256HexString(ident.NodeID + "\x00" + ident.Device)
+	return webAuthnPurposeRemoteCard, nil
 }
 
 type tapWebAuthnChallenge struct {
@@ -646,7 +666,7 @@ func (s *tapServer) mintWebAuthnChallenge(purpose, sessionID, ceremonyID string,
 	exp := now.UTC().Add(tapWebAuthnChallengeTTL)
 	challengeBytes := nonce
 	var tgt webAuthnApprovalTarget
-	if purpose == webAuthnPurposeApproval {
+	if purpose == webAuthnPurposeApproval || purpose == webAuthnPurposeRemoteCard {
 		if target == nil || target.Kind == "" || target.Task == "" || target.Ref == "" || target.Action == "" {
 			return nil, errors.New("approval challenge requires a complete target tuple")
 		}
@@ -716,8 +736,8 @@ func (s *tapServer) consumeWebAuthnChallenge(id, purpose, sessionID, ceremonyID 
 	if ch.Purpose != purpose {
 		return nil, errors.New("WebAuthn challenge purpose does not match this action")
 	}
-	if purpose == webAuthnPurposeApproval {
-		if ch.SessionID == "" || ch.SessionID != sessionID {
+	if purpose == webAuthnPurposeApproval || purpose == webAuthnPurposeRemoteCard {
+		if purpose == webAuthnPurposeApproval && (ch.SessionID == "" || ch.SessionID != sessionID) {
 			return nil, errors.New("WebAuthn challenge does not belong to this session")
 		}
 		if expectedTarget == nil || ch.Target != *expectedTarget {
@@ -1076,55 +1096,79 @@ func (s *tapServer) requireSelfHostWebAuthnContext(w http.ResponseWriter, r *htt
 // mutation is executed.
 func (s *tapServer) verifySelfHostApprovalAssertion(w http.ResponseWriter, r *http.Request, ident tapIdentity, bead string, target webAuthnApprovalTarget) (tapPasskey, bool) {
 	if !ident.SelfHost {
-		return tapPasskey{}, true
+		s.refuse(w, http.StatusForbidden, bead, "self-host approval requires a self-host session")
+		return tapPasskey{}, false
+	}
+	proof := s.verifyTapApprovalAssertion(w, r, ident, bead, target)
+	if proof == nil {
+		return tapPasskey{}, false
+	}
+	return proof.signer, true
+}
+
+// Internal result of consuming and verifying a challenge. Never decoded
+// from an answer request or inferred from an actor or transport label.
+type verifiedTapApproval struct {
+	target webAuthnApprovalTarget
+	signer tapPasskey
+}
+
+func (s *tapServer) verifyTapApprovalAssertion(w http.ResponseWriter, r *http.Request, ident tapIdentity, bead string, target webAuthnApprovalTarget) *verifiedTapApproval {
+	purpose, err := target.bindApprovalCaller(ident)
+	if err != nil {
+		s.refuse(w, http.StatusForbidden, bead, err.Error())
+		return nil
 	}
 	tapCfg, err := s.currentTapConfig()
-	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
-		s.refuse(w, http.StatusForbidden, bead, "self-host WebAuthn passkey mode is not active (nothing was spent)")
-		return tapPasskey{}, false
+	if err != nil || (ident.SelfHost && !tapCfg.SelfHostWebAuthn) || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
+		s.refuse(w, http.StatusForbidden, bead, "HTTPS passkey verification is not active (nothing was spent)")
+		return nil
 	}
 	challengeID := strings.TrimSpace(r.PostFormValue("webauthn_challenge_id"))
 	rawAssertion := strings.TrimSpace(r.PostFormValue("webauthn_assertion"))
 	if challengeID == "" || rawAssertion == "" {
-		s.refuse(w, http.StatusForbidden, bead, "a fresh WebAuthn passkey assertion is required for self-host approvals (nothing was spent)")
-		return tapPasskey{}, false
+		s.refuse(w, http.StatusForbidden, bead, "a fresh WebAuthn passkey assertion is required for this approval (nothing was spent)")
+		return nil
 	}
 	var payload webAuthnAssertionPayload
 	if err := json.Unmarshal([]byte(rawAssertion), &payload); err != nil {
 		s.refuse(w, http.StatusForbidden, bead, "malformed WebAuthn approval assertion (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	now := s.now()
-	ch, err := s.consumeWebAuthnChallenge(challengeID, webAuthnPurposeApproval, ident.SessionID, "", &target, now)
+	ch, err := s.consumeWebAuthnChallenge(challengeID, purpose, ident.SessionID, "", &target, now)
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error()+" (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	origin, err := s.webAuthnOrigin()
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error()+" (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	rpID, err := s.webAuthnRPID(tapCfg)
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error()+" (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
 	activePasskeys, _, err := loadActiveTapPasskeys()
 	if err != nil || len(activePasskeys) == 0 {
 		s.refuse(w, http.StatusForbidden, bead, "no active operator passkeys enrolled (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
-	pk, err := verifyWebAuthnAssertion(payload, activePasskeys, ch.Challenge, rpID, origin, tapCfg.SelfHostWebAuthnRequireUV, now)
+	pk, err := verifyWebAuthnAssertion(payload, activePasskeys, ch.Challenge, rpID, origin, target.passkeyCard() || tapCfg.SelfHostWebAuthnRequireUV, now)
 	if err != nil {
 		s.refuse(w, http.StatusForbidden, bead, err.Error()+" (nothing was spent)")
-		return tapPasskey{}, false
+		return nil
 	}
-	return pk, true
+	return &verifiedTapApproval{target: ch.Target, signer: pk}
 }
 
 func formatTapVia(ident tapIdentity, approvedBy *tapPasskey) string {
 	if !ident.SelfHost {
+		if approvedBy != nil {
+			return fmt.Sprintf("tap (device %s, verified passkey sha256:%s)", ident.Device, sha256HexString(approvedBy.ID)[:24])
+		}
 		return "tap (device " + ident.Device + ")"
 	}
 	label := ident.PasskeyLabel
@@ -1344,10 +1388,6 @@ func (s *tapServer) handleWebAuthnAssertionOptions(w http.ResponseWriter, r *htt
 	if !ok {
 		return
 	}
-	if !ident.SelfHost {
-		s.refuseJSON(w, http.StatusForbidden, "", "per-approval WebAuthn assertions are only used for self-host sessions")
-		return
-	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "assertion options requires POST")
@@ -1370,9 +1410,13 @@ func (s *tapServer) handleWebAuthnAssertionOptions(w http.ResponseWriter, r *htt
 		s.refuseJSON(w, http.StatusBadRequest, "", "invalid assertion options request")
 		return
 	}
+	if !ident.SelfHost && (req.Kind != "tap" || s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil) {
+		s.refuseJSON(w, http.StatusForbidden, "", "remote passkey confirmation is only available for tap question cards in legacy mode")
+		return
+	}
 	tapCfg, err := s.currentTapConfig()
-	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
-		s.refuseJSON(w, http.StatusForbidden, "", "self-host WebAuthn mode is not active")
+	if err != nil || (ident.SelfHost && !tapCfg.SelfHostWebAuthn) || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
+		s.refuseJSON(w, http.StatusForbidden, "", "HTTPS passkey verification is not active")
 		return
 	}
 	secret, err := s.currentTapSecret()
@@ -1396,7 +1440,12 @@ func (s *tapServer) handleWebAuthnAssertionOptions(w http.ResponseWriter, r *htt
 		s.refuseJSON(w, http.StatusInternalServerError, "", err.Error())
 		return
 	}
-	ch, err := s.mintWebAuthnChallenge(webAuthnPurposeApproval, ident.SessionID, "", &target, now)
+	purpose, err := target.bindApprovalCaller(ident)
+	if err != nil {
+		s.refuseJSON(w, http.StatusForbidden, "", err.Error())
+		return
+	}
+	ch, err := s.mintWebAuthnChallenge(purpose, ident.SessionID, "", &target, now)
 	if err != nil {
 		s.refuseJSON(w, http.StatusInternalServerError, "", "could not mint approval challenge")
 		return
@@ -1407,7 +1456,7 @@ func (s *tapServer) handleWebAuthnAssertionOptions(w http.ResponseWriter, r *htt
 			"challenge":        base64.RawURLEncoding.EncodeToString(ch.Challenge),
 			"rpId":             rpID,
 			"timeout":          int(tapWebAuthnChallengeTTL.Milliseconds()),
-			"userVerification": webAuthnUserVerification(tapCfg.SelfHostWebAuthnRequireUV),
+			"userVerification": webAuthnUserVerification(target.passkeyCard() || tapCfg.SelfHostWebAuthnRequireUV),
 			"allowCredentials": webAuthnAllowCredentials(activePasskeys),
 		},
 	})
@@ -1428,7 +1477,14 @@ func (s *tapServer) resolveApprovalTargetForOptions(kind, token, rawChoice, rawT
 		if errMsg != "" {
 			return webAuthnApprovalTarget{}, http.StatusBadRequest, errMsg
 		}
-		return buildTapApprovalTarget(claims, choice, text), 0, ""
+		target := buildTapApprovalTarget(claims, choice, text)
+		if !ident.SelfHost && !target.passkeyCard() {
+			return webAuthnApprovalTarget{}, http.StatusForbidden, "this is not a passkey-required question"
+		}
+		if err := s.checkLivePasskeyCard(target); err != nil {
+			return webAuthnApprovalTarget{}, http.StatusConflict, err.Error()
+		}
+		return target, 0, ""
 
 	case "plan":
 		claims, err := parsePlanTapToken(secret, strings.TrimSpace(token), now)
@@ -1495,6 +1551,24 @@ func (s *tapServer) resolveApprovalTargetForOptions(kind, token, rawChoice, rawT
 	}
 }
 
+// Recheck at options and again at submit before spending the signed link.
+func (s *tapServer) checkLivePasskeyCard(target webAuthnApprovalTarget) error {
+	if !target.passkeyCard() {
+		return nil
+	}
+	b, q, err := beadQuestion(s.env, target.Task)
+	if err != nil || q.Hash != target.Ref {
+		return errors.New("this question revision is no longer live")
+	}
+	if _, a := questionWorker(s.env, b); a != nil && a.Status == "working" {
+		return errWorkerWorking
+	}
+	if target.Action != tapChoiceFreeText {
+		_, err = q.choose(target.Action)
+	}
+	return err
+}
+
 func validateTapAnswerInput(c tapClaims, rawChoice, rawText string) (choice, text, errMsg string) {
 	text = normalizeTapFreeText(rawText)
 	formChoice := strings.TrimSpace(rawChoice)
@@ -1549,11 +1623,12 @@ func buildTapApprovalTarget(c tapClaims, choice, text string) webAuthnApprovalTa
 		textHash = sha256HexIfNonEmpty(text)
 	}
 	return webAuthnApprovalTarget{
-		Kind:     kind,
-		Task:     c.Bead,
-		Ref:      c.Hash,
-		Action:   choice,
-		TextHash: textHash,
+		RequestNonce: c.Nonce,
+		Kind:         kind,
+		Task:         c.Bead,
+		Ref:          c.Hash,
+		Action:       choice,
+		TextHash:     textHash,
 	}
 }
 

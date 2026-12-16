@@ -768,7 +768,7 @@ func (f *webAuthnTapFixture) lastNote() string {
 }
 
 func (f *webAuthnTapFixture) env() promptEnv {
-	return promptEnv{
+	e := promptEnv{
 		show: func(id string) (Bead, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -812,6 +812,8 @@ func (f *webAuthnTapFixture) env() promptEnv {
 		sleep: func(time.Duration) {},
 		level: func(string) (int, string) { return 5, "" },
 	}
+	e.commitAnswer = fixtureAnswerWriter(e)
+	return e
 }
 
 func TestWebAuthnFreshPerApprovalHardWallAllAlgorithmsAndTargets(t *testing.T) {

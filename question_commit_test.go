@@ -1,0 +1,62 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+// Small in-memory prompt fixtures supply their own note/status callbacks.
+// Interleaving tests below use the repository's revision-aware fake bd.
+func fixtureAnswerWriter(env promptEnv) func(Bead, string) error {
+	return func(expected Bead, note string) error {
+		b, err := env.show(expected.ID)
+		if err != nil || b.Status != StatusNeedsMe || b.Notes != expected.Notes {
+			return errQuestionChanged
+		}
+		if err := env.note(b.ID, note); err != nil {
+			return err
+		}
+		return env.setStatus(b.ID, StatusInProgress)
+	}
+}
+
+func TestQuestionGuardedCommitConflict(t *testing.T) {
+	for _, phase := range []string{"before append", "before resume", "success"} {
+		t.Run(phase, func(t *testing.T) {
+			f, _, env := sampleRunBoard(exampleChoice)
+			db := runDBFor(f)
+			f.beads[0].answerRevision = "9007199254740993"
+			env.commitAnswer = func(b Bead, note string) error { return commitBDQuestion(db.run, b, note) }
+			const replacement = "QUESTION: New sample?\nTap passkey revision: 0123456789abcdef0123456789abcdef\nOPTIONS:\n1. One\n2. Two\nCLASS: 0"
+			db.beforeUpdate = func(field string) {
+				if (phase == "before append" && field == "--append-notes") || (phase == "before resume" && field == "--status") {
+					db.task.Notes += "\n" + replacement
+					db.revision++
+				}
+			}
+			q, ok := parseNeedsMeQuestion(exampleChoice)
+			if !ok {
+				t.Fatal("invalid fixture")
+			}
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			_, err := answerNeedsMeVia(env, "sample", "1", q.Hash, "board")
+			if phase == "success" {
+				if err != nil || db.task.Status != StatusInProgress {
+					t.Fatalf("expected guarded answer: %v", err)
+				}
+				return
+			}
+			if err == nil || db.task.Status != StatusNeedsMe || !strings.HasSuffix(db.task.Notes, replacement) {
+				t.Fatal("conflict did not preserve replacement wait")
+			}
+			for _, call := range f.calls {
+				if call == "wake" {
+					t.Fatal("worker notified after conflict")
+				}
+			}
+			if phase == "before append" && strings.Contains(db.task.Notes, "NEEDS_ME ANSWERED:") {
+				t.Fatal("answer note after revision conflict")
+			}
+		})
+	}
+}

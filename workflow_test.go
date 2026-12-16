@@ -478,6 +478,7 @@ func TestWorkflowApprovalViaStructuredQuestionCardTap(t *testing.T) {
 			note:      f.store.env().note,
 			setStatus: f.store.env().setStatus,
 		}
+		pEnv.commitAnswer = fixtureAnswerWriter(pEnv)
 		if _, err := answerNeedsMeVia(pEnv, "b-tap", "1", cardHash, "tap (device phone)"); err != nil {
 			t.Fatalf("answerNeedsMeVia: %v", err)
 		}
@@ -519,6 +520,7 @@ func TestWorkflowApprovalViaStructuredQuestionCardTap(t *testing.T) {
 			note:      f.store.env().note,
 			setStatus: f.store.env().setStatus,
 		}
+		pEnv.commitAnswer = fixtureAnswerWriter(pEnv)
 		if _, err := answerNeedsMeVia(pEnv, "b-tap2", "2", st.Steps[1].CardHash, "tap (device phone)"); err != nil {
 			t.Fatal(err)
 		}

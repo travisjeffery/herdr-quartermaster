@@ -47,6 +47,48 @@ type NeedsMeQuestion struct {
 	Hash   string
 }
 
+// The requirement is mirrored into the live question, not inferred from an
+// optional card file or browser field. Its distinct hash namespace prevents
+// any legacy, device-only token from matching this revision on final reread.
+const tapPasskeyRevisionLine = "Tap passkey revision:"
+const tapPasskeyHashPrefix = "pk1-"
+
+var errCardPasskeyRequired = errors.New("this card requires a fresh passkey for this answer; confirm the choice on its HTTPS tap page")
+
+// Apply at the live answer boundary, regardless of transport or actor. The
+// proof is process-local and comes only from a verified single-use challenge.
+func (q NeedsMeQuestion) checkAnswerProof(id, choice, text string, proof *verifiedTapApproval) error {
+	if !q.requiresPasskey() {
+		return nil
+	}
+	if proof == nil || proof.signer.ID == "" {
+		return errCardPasskeyRequired
+	}
+	t := proof.target
+	if !t.passkeyCard() || t.Task != id || t.Ref != q.Hash || t.Action != choice || t.TextHash != sha256HexIfNonEmpty(text) {
+		return errCardPasskeyRequired
+	}
+	return nil
+}
+
+// Only the dedicated line immediately AFTER QUESTION: can mark a card.
+var tapPasskeyRevisionRE = regexp.MustCompile("^" + regexp.QuoteMeta(tapPasskeyRevisionLine) + " [0-9a-f]{32}$")
+
+func (q NeedsMeQuestion) requiresPasskey() bool {
+	return strings.HasPrefix(q.Hash, tapPasskeyHashPrefix)
+}
+
+func (q NeedsMeQuestion) tapHash(rawLines []string, questionIndex int) string {
+	if questionIndex >= 0 && questionIndex+1 < len(rawLines) && tapPasskeyRevisionRE.MatchString(rawLines[questionIndex+1]) {
+		return tapPasskeyHashPrefix + sha256HexString(q.String())
+	}
+	hashLines := q.Lines
+	if q.Class != "" {
+		hashLines = append(append([]string{}, q.Lines...), "CLASS: "+q.Class)
+	}
+	return promptHash(ApprovalPrompt{Lines: hashLines, Options: q.Options})
+}
+
 var (
 	questionOptionRe         = regexp.MustCompile(`^(\d+)\.\s+(.*)$`)
 	questionClassRe          = regexp.MustCompile(`^CLASS:\s*(\d)\b`)
@@ -177,11 +219,7 @@ func parseFreeTextNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	if len(q.Lines) == 0 {
 		return NeedsMeQuestion{}, false
 	}
-	hashLines := q.Lines
-	if q.Class != "" {
-		hashLines = append(append([]string{}, q.Lines...), "CLASS: "+q.Class)
-	}
-	q.Hash = promptHash(ApprovalPrompt{Lines: hashLines, Options: q.Options})
+	q.Hash = q.tapHash(after, qIdx)
 	return q, true
 }
 
@@ -286,11 +324,7 @@ func parseNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	if len(q.Lines) == 0 {
 		return NeedsMeQuestion{}, false
 	}
-	hashLines := q.Lines
-	if q.Class != "" {
-		hashLines = append(append([]string{}, q.Lines...), "CLASS: "+q.Class)
-	}
-	q.Hash = promptHash(ApprovalPrompt{Lines: hashLines, Options: q.Options})
+	q.Hash = q.tapHash(lines[:at], start)
 	return q, true
 }
 
@@ -487,6 +521,10 @@ func answerNeedsMeTextVia(env promptEnv, id, choice, text, expect, via string) (
 }
 
 func answerNeedsMeText(env promptEnv, id, choice, text, expect, via string, project func(string) string) (string, error) {
+	return recordNeedsMeAnswer(env, id, choice, text, expect, via, project, nil)
+}
+
+func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, project func(string) string, proof *verifiedTapApproval) (string, error) {
 	if env.cfg.isAuthoritativeV2() {
 		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
 	}
@@ -513,6 +551,9 @@ func answerNeedsMeText(env promptEnv, id, choice, text, expect, via string, proj
 			return "", fmt.Errorf("the question changed: %s now asks [%s] %s (%s), not [%s]", id, q.Hash, q.Summary(), q.Choices(), expect)
 		}
 		return "", fmt.Errorf("the question changed: %s now asks [%s] %s, not [%s]", id, q.Hash, q.Summary(), expect)
+	}
+	if err := q.checkAnswerProof(id, choice, text, proof); err != nil {
+		return "", err
 	}
 	var o PromptOption
 	if !freeTextOnly {
@@ -541,14 +582,8 @@ func answerNeedsMeText(env promptEnv, id, choice, text, expect, via string, proj
 		msg = fmt.Sprintf("answered %s: %d %s; the bead is in_progress", id, o.Number, o.Label)
 		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.Number, o.Label, q.Summary())
 	}
-	if err := env.note(id, note); err != nil {
-		return "", fmt.Errorf("noting the answer on %s failed: %w", id, err)
-	}
-	if env.setStatus == nil {
-		return "", errors.New("the answer is noted but this process cannot set bead status")
-	}
-	if err := env.setStatus(id, StatusInProgress); err != nil {
-		return "", fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", id, err)
+	if err := env.recordQuestion(b, note); err != nil {
+		return "", err
 	}
 	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalNeedsMe, Bead: id, Class: -1, Text: note}); err != nil {
 		return "", fmt.Errorf("answered, but journaling it failed: %w", err)
@@ -609,6 +644,9 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	if q.Hash != expect {
 		return "", fmt.Errorf("the question changed: %s now asks [%s] %s (%s), not [%s]", id, q.Hash, q.Summary(), q.Choices(), expect)
 	}
+	if err := q.checkAnswerProof(id, choice, text, nil); err != nil {
+		return "", err
+	}
 	if q.isCritical() {
 		return "", fmt.Errorf("refusing to auto-answer %s: CRITICAL question requires the user", id)
 	}
@@ -643,14 +681,8 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	noteLine1 := fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, by, via)
 	noteLine2 := fmt.Sprintf("%s answered %q: %d. %s — %s", prefix, shortTitle(q.Summary(), 80), o.Number, shortTitle(o.Label, 60), reasonText)
 	note := noteLine1 + "\n" + noteLine2
-	if err := env.note(id, note); err != nil {
-		return "", fmt.Errorf("noting the answer on %s failed: %w", id, err)
-	}
-	if env.setStatus == nil {
-		return "", errors.New("the answer is noted but this process cannot set bead status")
-	}
-	if err := env.setStatus(id, StatusInProgress); err != nil {
-		return "", fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", id, err)
+	if err := env.recordQuestion(b, note); err != nil {
+		return "", err
 	}
 	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalNeedsMe, Bead: id, Class: effectiveClass, Text: noteLine1}); err != nil {
 		return "", fmt.Errorf("answered, but journaling it failed: %w", err)

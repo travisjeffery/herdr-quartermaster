@@ -20,9 +20,11 @@ import (
 )
 
 type Bead struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Notes string `json:"notes"`
+	// Opaque legacy store CAS token captured on Show, never exposed in projections.
+	answerRevision string
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Notes          string `json:"notes"`
 	// Description is only in bd show; bd list leaves it out.
 	Description string    `json:"description"`
 	CreatedAt   time.Time `json:"created_at"`
@@ -391,14 +393,20 @@ func (b Beads) Show(id string) (Bead, error) {
 		}
 		return Bead{}, fmt.Errorf("bd show: %v: %s", err, strings.TrimSpace(string(stderr)))
 	}
-	var beads []Bead
-	if err := json.Unmarshal(out, &beads); err != nil {
+	var rows []struct {
+		Bead
+		Revision json.RawMessage `json:"revision"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
 		return Bead{}, err
 	}
-	if len(beads) == 0 {
+	if len(rows) == 0 {
 		return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
 	}
-	return beads[0], nil
+	row := rows[0]
+	// Older readers may omit revision; reads still work, guarded writes don't.
+	_ = json.Unmarshal(row.Revision, &row.Bead.answerRevision)
+	return row.Bead, nil
 }
 
 func isBeadNotFound(stdout, stderr []byte) bool {

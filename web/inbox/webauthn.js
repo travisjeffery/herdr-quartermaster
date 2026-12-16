@@ -255,10 +255,32 @@
     });
   };
 
+  // A network round trip for exact-choice options can outlive Safari's user
+  // activation. Start credentials.get directly inside a fresh button click.
+  const verifyCardChoice = (form, publicKey, label) => new Promise((resolve, reject) => {
+    const verify = document.createElement('button');
+    const back = document.createElement('button');
+    verify.type = back.type = 'button';
+    verify.textContent = 'Verify with passkey: ' + label;
+    back.textContent = 'Change answer';
+    const dismiss = () => { verify.remove(); back.remove(); };
+    verify.addEventListener('click', () => {
+      dismiss();
+      try { resolve(navigator.credentials.get({ publicKey })); } catch (err) { reject(err); }
+    }, { once: true });
+    back.addEventListener('click', () => { dismiss(); resolve(null); }, { once: true });
+    form.appendChild(verify);
+    form.appendChild(back);
+    verify.focus();
+  });
+
   const initApprovalForms = () => {
     const forms = document.querySelectorAll('form[data-webauthn-approval]');
     for (const form of forms) {
       const statusEl = document.getElementById('webauthn-status');
+      const card = form.hasAttribute('data-passkey-card');
+      const text = form.querySelector('textarea[name="text"]');
+      let busy = false;
       let lastSubmitter = null;
       for (const b of form.querySelectorAll('button[type="submit"], input[type="submit"]')) {
         b.addEventListener('click', () => {
@@ -269,7 +291,11 @@
         ev.preventDefault();
         if (!requireWebAuthnAPI(statusEl)) return;
 
+        if (busy) return;
+        busy = true;
         const submitter = ev.submitter || lastSubmitter;
+        lastSubmitter = null;
+        if (card && text) text.readOnly = true;
         const buttons = form.querySelectorAll('button[type="submit"]');
         for (const b of buttons) b.disabled = true;
 
@@ -279,8 +305,7 @@
           payload.token = form.getAttribute('data-webauthn-token') || '';
           const choiceAttr = submitter && submitter.getAttribute('name') === 'choice' ? submitter.value : '';
           payload.choice = choiceAttr || form.getAttribute('data-webauthn-choice') || '';
-          const ta = form.querySelector('textarea[name="text"]');
-          if (ta) payload.text = ta.value;
+          if (text) payload.text = text.value;
         } else if (kind === 'plan') {
           payload.digest = form.getAttribute('data-webauthn-digest') || '';
           const tokInput = form.querySelector('input[name="token"]');
@@ -295,6 +320,8 @@
         }
 
         const unlockButtons = () => {
+          busy = false;
+          if (card && text) text.readOnly = false;
           for (const b of buttons) b.disabled = false;
         };
 
@@ -307,9 +334,10 @@
             return;
           }
           setStatus(statusEl, 'Verify with your passkey to approve this exact action…', false);
-          const cred = await navigator.credentials.get({
-            publicKey: prepareRequestOptions(optRes.body.publicKey),
-          });
+          const publicKey = prepareRequestOptions(optRes.body.publicKey);
+          const cred = card
+            ? await verifyCardChoice(form, publicKey, submitter?.textContent.trim() || ('Answer ' + payload.choice))
+            : await navigator.credentials.get({ publicKey });
           if (!cred) {
             setStatus(statusEl, 'Passkey verification cancelled (nothing was approved).', true);
             unlockButtons();
