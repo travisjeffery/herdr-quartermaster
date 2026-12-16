@@ -157,28 +157,31 @@ func (e *DeskDaemonError) HTTPStatus() int {
 // Unsent drafts stay strictly on the client; the daemon persists only
 // explicitly submitted inputs.
 type DeskInputRecord struct {
-	InputID           string              `json:"input_id"`
-	ClientID          string              `json:"client_id,omitempty"`
-	Text              string              `json:"text"`
-	Attachments       []DeskAttachmentRef `json:"attachments,omitempty"`
-	PayloadSHA256     string              `json:"payload_sha256"`
-	State             string              `json:"state"`
-	Generation        string              `json:"generation,omitempty"`
-	SessionID         string              `json:"session_id,omitempty"`
-	SessionFile       string              `json:"session_file,omitempty"`
-	RPCRequestID      string              `json:"rpc_request_id,omitempty"`
-	TurnID            string              `json:"turn_id,omitempty"`
-	SessionConfirmed  bool                `json:"session_confirmed,omitempty"`
-	Error             string              `json:"error,omitempty"`
-	ReconcileDecision string              `json:"reconcile_decision,omitempty"`
-	ReconcileNote     string              `json:"reconcile_note,omitempty"`
-	AdmittedAt        time.Time           `json:"admitted_at"`
-	SentAt            time.Time           `json:"sent_at,omitzero"`
-	AcceptedAt        time.Time           `json:"accepted_at,omitzero"`
-	CompletedAt       time.Time           `json:"completed_at,omitzero"`
-	UncertainAt       time.Time           `json:"uncertain_at,omitzero"`
-	ReconciledAt      time.Time           `json:"reconciled_at,omitzero"`
-	UpdatedAt         time.Time           `json:"updated_at"`
+	InputID       string              `json:"input_id"`
+	ClientID      string              `json:"client_id,omitempty"`
+	Text          string              `json:"text"`
+	Attachments   []DeskAttachmentRef `json:"attachments,omitempty"`
+	PayloadSHA256 string              `json:"payload_sha256"`
+	// Mode "queue" held the input until the running turn settled; empty
+	// lets it be steered into a running turn.
+	Mode              string    `json:"mode,omitempty"`
+	State             string    `json:"state"`
+	Generation        string    `json:"generation,omitempty"`
+	SessionID         string    `json:"session_id,omitempty"`
+	SessionFile       string    `json:"session_file,omitempty"`
+	RPCRequestID      string    `json:"rpc_request_id,omitempty"`
+	TurnID            string    `json:"turn_id,omitempty"`
+	SessionConfirmed  bool      `json:"session_confirmed,omitempty"`
+	Error             string    `json:"error,omitempty"`
+	ReconcileDecision string    `json:"reconcile_decision,omitempty"`
+	ReconcileNote     string    `json:"reconcile_note,omitempty"`
+	AdmittedAt        time.Time `json:"admitted_at"`
+	SentAt            time.Time `json:"sent_at,omitzero"`
+	AcceptedAt        time.Time `json:"accepted_at,omitzero"`
+	CompletedAt       time.Time `json:"completed_at,omitzero"`
+	UncertainAt       time.Time `json:"uncertain_at,omitzero"`
+	ReconciledAt      time.Time `json:"reconciled_at,omitzero"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // DeskUIEvent is one strictly render-only record in ui-events.jsonl.

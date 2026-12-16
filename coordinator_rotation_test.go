@@ -306,3 +306,47 @@ func TestExecRotationHandoffBound(t *testing.T) {
 		t.Fatalf("unbounded or unreferenced handoff (%d bytes)", len(msg))
 	}
 }
+
+func TestExecCompactsPastBudgetBeforeDelivery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage")
+	if err := os.WriteFile(path, []byte(`{"tokens":60000,"contextWindow":872000}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newExecHarness(t, "QM_FAKE_PI_USAGE="+path)
+	h.opts.CompactAt = 50000
+	h.start()
+	before := execStatus(t)
+	compacts := func() int {
+		b, _ := os.ReadFile(h.log)
+		return strings.Count(string(b), `"type":"compact"`)
+	}
+	first := mustCreateDelegation(t, DelegationRequest{Goal: "first job"})
+	mustEnqueue(t, first)
+	execEventually(t, "delivery after compaction", func() bool {
+		return delegationState(t, first.ID) == DelegationRunning && !execStatus(t).Busy
+	})
+	if n := compacts(); n != 1 {
+		t.Fatalf("compactions = %d, want 1", n)
+	}
+	if b, _ := os.ReadFile(h.log); !strings.Contains(string(b), `"customInstructions":"Keep the summary short`) {
+		t.Fatal("compaction did not ask for a short summary")
+	}
+	// Still past the budget, but inside the cooldown: no second compaction.
+	second := mustCreateDelegation(t, DelegationRequest{Goal: "second job"})
+	mustEnqueue(t, second)
+	execEventually(t, "second delivery", func() bool {
+		return delegationState(t, second.ID) == DelegationRunning && !execStatus(t).Busy
+	})
+	if n := compacts(); n != 1 {
+		t.Fatalf("compactions = %d after cooldown, want 1", n)
+	}
+	after := execStatus(t)
+	if after.Generation != before.Generation || after.SessionID != before.SessionID || after.RotationHold != "" {
+		t.Fatalf("compaction rotated the session: %+v", after)
+	}
+	for _, d := range []Delegation{first, second} {
+		if n := h.deliveries(d.ID); n != 1 {
+			t.Fatalf("%s sent %d times", d.ID, n)
+		}
+	}
+}

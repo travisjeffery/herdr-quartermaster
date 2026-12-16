@@ -1025,15 +1025,12 @@ func (r taskRun) dep(a cliArgs) error {
 	return r.ok("Removed dependency: %s no longer depends on %s", a.pos[1], a.pos[2])
 }
 
-// primeMemoryBudget bounds the bytes of memory text prime inlines. Prime is
-// re-injected after every pi compaction, so an unbounded memory dump refills
-// the context the compaction just freed and the session compacts again within
-// a turn or two.
-const primeMemoryBudget = 8 << 10
-
-// prime renders the session-start task workflow and the most recently updated
-// memories that fit primeMemoryBudget, then says how to read the rest.
-func (r taskRun) prime(cmd string) error {
+// prime renders the session-start task workflow and says how to search the
+// stored memories. It inlines no memory bodies; for a worker on task bead it
+// names the keys of the few that match that task (see memory_search.go).
+// Prime is re-injected after every pi compaction, so everything here is paid
+// for again on each one.
+func (r taskRun) prime(cmd, bead string) error {
 	mems, err := r.ts.ListMemories(r.ctx)
 	if err != nil {
 		return err
@@ -1044,24 +1041,38 @@ func (r taskRun) prime(cmd string) error {
 	fmt.Fprintf(&b, "- Write: `%s create \"<title>\"`, `%s update <id> --claim`, `%s note <id> \"<text>\"`, `%s label add <id> <label>`, `%s dep add <id> <blocker>`.\n", cmd, cmd, cmd, cmd, cmd)
 	b.WriteString("- Close only through the guarded gate: `quartermaster close <id> --by <you> --reason \"<what shipped>\"`.\n")
 	if len(mems) > 0 {
-		slices.SortStableFunc(mems, func(x, y store.Memory) int { return y.UpdatedAt.Compare(x.UpdatedAt) })
-		b.WriteString("\n## Memories\n")
-		shown, used := 0, 0
-		for _, m := range mems {
-			entry := fmt.Sprintf("\n### %s\n%s\n", m.Key, m.Value)
-			if used+len(entry) > primeMemoryBudget {
-				continue
-			}
-			b.WriteString(entry)
-			used += len(entry)
-			shown++
-		}
-		if rest := len(mems) - shown; rest > 0 {
-			fmt.Fprintf(&b, "\n%d more memories not shown; the newest are above. Read one with `quartermaster memory get <key>` or list all with `quartermaster memory list`.\n", rest)
-		}
+		fmt.Fprintf(&b, "- Memories: %d stored lessons. Before working on a system, tool or service, search them: `quartermaster memory search <words>`; read one with `quartermaster memory get <key>`.\n", len(mems))
+		r.primeTaskMemories(&b, mems, bead)
 	}
 	_, err = io.WriteString(r.out, b.String())
 	return err
+}
+
+// primeTaskMemories names the keys of the memories that best match task
+// bead's title and contain at least two of its terms. Keys, not bodies: keys
+// describe their lesson, so the worker can fetch the ones that apply, and a
+// match that doesn't apply costs a few words rather than a paragraph. Only the
+// title is used, since a description's common words match unrelated lessons.
+// It writes nothing when there is no bead or the task can't be read: prime
+// must still work.
+func (r taskRun) primeTaskMemories(b *strings.Builder, mems []store.Memory, bead string) {
+	bead = strings.TrimSpace(bead)
+	if bead == "" {
+		return
+	}
+	t, err := r.ts.Get(r.ctx, bead)
+	if err != nil {
+		return
+	}
+	var keys []string
+	for _, h := range searchMemories(mems, t.Title, primeTaskMemoryLimit) {
+		if h.matched >= 2 {
+			keys = append(keys, "`"+h.mem.Key+"`")
+		}
+	}
+	if len(keys) > 0 {
+		fmt.Fprintf(b, "- Memories that may apply to %s: %s.\n", bead, strings.Join(keys, ", "))
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,7 +1198,7 @@ func taskCmd(e taskEnv, args []string) error {
 	case "dep":
 		return r.dep(a)
 	case "prime":
-		return r.prime("quartermaster task")
+		return r.prime("quartermaster task", e.Getenv("QUARTERMASTER_BEAD"))
 	}
 	return nil
 }
@@ -1196,7 +1207,7 @@ func taskCmd(e taskEnv, args []string) error {
 // quartermaster memory get|set|list|delete
 // ---------------------------------------------------------------------------
 
-const memoryUsage = "usage: quartermaster memory get <key> | set <key> <value> | list | delete <key> [--json]"
+const memoryUsage = "usage: quartermaster memory get <key> | search <words...> | set <key> <value> | list | delete <key> [--json]"
 
 // memoryCLI is `quartermaster memory`. It reads and writes qm_core.memories in
 // the PostgreSQL store as qm_worker.
@@ -1227,6 +1238,11 @@ func memoryCLI(cfg Config, e taskEnv, pos []string, asJSON bool) error {
 			return errors.New(memoryUsage)
 		}
 		return r.remember(pos[1], strings.Join(pos[2:], " "))
+	case "search":
+		if len(pos) < 2 {
+			return errors.New(memoryUsage)
+		}
+		return r.memorySearch(strings.Join(pos[1:], " "))
 	case "list":
 		if len(pos) != 1 {
 			return errors.New(memoryUsage)
@@ -1252,6 +1268,38 @@ func (r taskRun) remember(key, value string) error {
 		return r.writeJSON(memoryOutput{Key: strings.TrimSpace(key), Value: strings.TrimSpace(value)})
 	}
 	_, err := fmt.Fprintf(r.out, "✓ Remembered %s\n", strings.TrimSpace(key))
+	return err
+}
+
+// memorySearch prints the defaultMemorySearchLimit memories that best match
+// query, and how many more matched, so an agent narrows its words rather than
+// reading every match.
+func (r taskRun) memorySearch(query string) error {
+	mems, err := r.ts.ListMemories(r.ctx)
+	if err != nil {
+		return err
+	}
+	all := searchMemories(mems, query, len(mems))
+	hits := all[:min(len(all), defaultMemorySearchLimit)]
+	if r.json {
+		out := make([]memoryOutput, 0, len(hits))
+		for _, h := range hits {
+			out = append(out, memoryOutput{Key: h.mem.Key, Value: h.mem.Value})
+		}
+		return r.writeJSON(out)
+	}
+	if len(hits) == 0 {
+		_, err := fmt.Fprintf(r.out, "No memories match %q.\n", query)
+		return err
+	}
+	var b strings.Builder
+	for _, h := range hits {
+		fmt.Fprintf(&b, "### %s\n%s\n\n", h.mem.Key, h.mem.Value)
+	}
+	if rest := len(all) - len(hits); rest > 0 {
+		fmt.Fprintf(&b, "%d more memories match; add words to narrow the search.\n", rest)
+	}
+	_, err = io.WriteString(r.out, b.String())
 	return err
 }
 

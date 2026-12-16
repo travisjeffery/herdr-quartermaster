@@ -357,7 +357,7 @@ func TestQueryCmdFormatsViewsAndByteCap(t *testing.T) {
 // and storeRestoreVerify on a single shared ephemeral PostgreSQL cluster.
 func TestQueryCmdLivePostgres(t *testing.T) {
 	bins := requireLocalPostgres(t)
-	root, err := mkShortTempDir("qmq", storeDefaultPort)
+	root, err := trackedShortTempDir("qmq", storeDefaultPort)
 	if err != nil {
 		t.Fatalf("mkShortTempDir: %v", err)
 	}
