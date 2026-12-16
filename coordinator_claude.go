@@ -4,11 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -17,15 +17,18 @@ import (
 // Layer 2 runs as an interactive Claude Code session, the herdr agent named
 // coordinator_name, in a tab labelled "coordinator" in the workers
 // workspace ([herdr] workspace). It is the herdr Layer 2 path
-// (startHerdrLayer2) with four additions:
+// (startHerdrLayer2) with these additions:
 //
 //   - its hooks report to the activity feed, and the session ID they carry
 //     is kept in <coordinator home>/claude-session.json;
-//   - a restart resumes that session (`claude --resume <id>`), and starts a
+//   - a start resumes that session (`claude --resume <id>`), and starts a
 //     fresh one only when the resume fails;
-//   - the ticker revives it when its pane is gone (reviveClaudeLayer2),
-//     stopping a pi-rpc supervisor left over from coordinator_harness = "pi"
-//     first, so two coordinators never work one inbox;
+//   - every start runs under one lock and re-lists herdr's agents first, so
+//     the ticker, the desk and a restart never open two coordinator tabs;
+//   - a pi-rpc supervisor left over from coordinator_harness = "pi" is
+//     stopped, and gone, before Claude Code starts, so two coordinators never
+//     work one inbox;
+//   - the ticker revives Layer 2 when its pane is gone (reviveClaudeLayer2);
 //   - its inbox wakes list the new items (claudeLayer2Wake), as the pi-rpc
 //     supervisor's do, coalesced into one prompt while it works.
 //
@@ -42,8 +45,10 @@ const (
 	// layer2TabTitle labels the Layer 2 tab in the workers workspace.
 	layer2TabTitle = "coordinator"
 	// layer2ReviveBackoff spaces the ticker's attempts to revive a missing
-	// Claude Layer 2.
-	layer2ReviveBackoff = 2 * time.Minute
+	// Claude Layer 2; each failure in a row doubles it, up to
+	// layer2ReviveMaxBackoff.
+	layer2ReviveBackoff    = 2 * time.Minute
+	layer2ReviveMaxBackoff = 30 * time.Minute
 )
 
 // layer2ResumePrompt is what a resumed Layer 2 hears first: the session
@@ -56,7 +61,8 @@ func (c Config) claudeLayer2() bool {
 }
 
 // layer2Kind is the agent kind Layer 2 runs as: claude under the Claude
-// harness, else coordinator_agent (also the direct-mode coordinator's kind).
+// harness, which wins over coordinator_agent for Layer 2 only, else
+// coordinator_agent (also the desk's default and the direct coordinator's).
 func (c Config) layer2Kind() string {
 	if c.claudeLayer2() {
 		return "claude"
@@ -64,9 +70,22 @@ func (c Config) layer2Kind() string {
 	return c.CoordinatorAgent
 }
 
-// layer2Session is claude-session.json.
+// defaultCoordinatorHarness is the harness a loaded config gets when it
+// names none: claude when coordinator_agent is claude (or unset, which is
+// claude) and no pi-rpc exec_backend is set, else none, which resolves Layer
+// 2 from coordinator_agent and exec_backend exactly as before the switch.
+func defaultCoordinatorHarness(c Config) string {
+	if c.CoordinatorAgent == "claude" && c.DelegatedConfig.ExecBackend != rpcBackend {
+		return coordinatorHarnessClaude
+	}
+	return ""
+}
+
+// layer2Session is claude-session.json. Forgotten is the session a
+// `restart --fresh` dropped: a late hook from it never records it again.
 type layer2Session struct {
 	SessionID string    `json:"session_id"`
+	Forgotten string    `json:"forgotten,omitempty"`
 	Updated   time.Time `json:"updated"`
 }
 
@@ -78,21 +97,57 @@ func loadLayer2Session() layer2Session {
 	return s
 }
 
+// withFileLock runs fn holding an exclusive flock on path, waiting for it.
+func withFileLock(path string, fn func() error) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
 // noteLayer2SessionEvent records a Claude Layer 2's session ID from one of
-// its hook events. It runs inside a 5s hook, so it writes only on a change.
+// its hook events. It runs inside a 5s hook, so it writes only on a change,
+// and under the session file's lock, so it never undoes a `restart --fresh`.
 func noteLayer2SessionEvent(getenv func(string) string, sessionID string, now time.Time) {
 	path := strings.TrimSpace(getenv(coordinatorSessionEnv))
 	if path == "" || !realSessionID(sessionID) {
 		return
 	}
-	var cur layer2Session
-	_ = rpcLoad(path, &cur)
-	if cur.SessionID == sessionID {
-		return
-	}
-	if err := rpcSave(path, layer2Session{SessionID: sessionID, Updated: now.UTC()}); err != nil {
+	err := withFileLock(path+".lock", func() error {
+		var cur layer2Session
+		_ = rpcLoad(path, &cur)
+		if cur.SessionID == sessionID || cur.Forgotten == sessionID {
+			return nil
+		}
+		return rpcSave(path, layer2Session{SessionID: sessionID, Updated: now.UTC()})
+	})
+	if err != nil {
 		activityEmitLog("", "record coordinator session: "+err.Error())
 	}
+}
+
+// forgetLayer2Session drops the recorded session for `restart --fresh`,
+// keeping its ID as Forgotten so a late hook from it cannot bring it back.
+func forgetLayer2Session(now time.Time) error {
+	path := layer2SessionPath()
+	return withFileLock(path+".lock", func() error {
+		var cur layer2Session
+		_ = rpcLoad(path, &cur)
+		forgotten := cur.SessionID
+		if forgotten == "" {
+			forgotten = cur.Forgotten
+		}
+		return rpcSave(path, layer2Session{Forgotten: forgotten, Updated: now.UTC()})
+	})
 }
 
 // realSessionID reports whether id is a harness session ID, not a
@@ -121,23 +176,114 @@ func layer2ResumeID() string {
 	return s.SessionID
 }
 
+// layer2PiSupervisor is how the Claude harness sees and stops a pi-rpc
+// supervisor (quartermaster-exec) left over from coordinator_harness = "pi".
+// Tests replace it.
+var layer2PiSupervisor = struct {
+	live func() bool
+	stop func() error
+	// wait is how long a start waits for a stopped supervisor to exit, and
+	// poll how often it looks.
+	wait, poll time.Duration
+}{
+	live: func() bool {
+		st, err := coordinatorExecStatusNow()
+		return err == nil && st.Alive
+	},
+	stop: func() error {
+		r, err := coordinatorExecCall(coordinatorExecRequest{Op: "stop"})
+		if err == nil && !r.OK {
+			err = errors.New(r.Error)
+		}
+		return err
+	},
+	wait: 30 * time.Second,
+	poll: 500 * time.Millisecond,
+}
+
+var errPiSupervisorStopping = errors.New("the pi-rpc supervisor is still finishing its turn; Layer 2 starts once it has stopped")
+
+// retirePiSupervisor asks a live pi-rpc supervisor to stop. With wait it
+// returns only once the supervisor is gone, or errPiSupervisorStopping
+// when it outlives layer2PiSupervisor.wait (it finishes its running turn
+// first); without, it only asks.
+func retirePiSupervisor(wait bool) error {
+	sup := layer2PiSupervisor
+	if !sup.live() {
+		return nil
+	}
+	if err := sup.stop(); err != nil && !errors.Is(err, errCoordinatorExecDown) {
+		return fmt.Errorf("stop the pi-rpc supervisor: %w", err)
+	}
+	if !wait {
+		return nil
+	}
+	deadline := time.Now().Add(sup.wait)
+	for sup.live() {
+		if time.Now().After(deadline) {
+			return errPiSupervisorStopping
+		}
+		time.Sleep(sup.poll)
+	}
+	return nil
+}
+
+func layer2StartLockPath() string { return filepath.Join(coordinatorHome(), "layer2-start.lock") }
+
 // startClaudeLayer2 starts Layer 2 as a Claude Code session in a
 // "coordinator" tab of the workers workspace, resuming the recorded session
-// when there is one. It reuses the agent's pane when herdr still lists it
-// (ensureLayer2 only calls it when it does not).
-func startClaudeLayer2(cfg Config, h Herdr, focus bool) (string, error) {
+// when there is one. Every caller (the desk, a delegation, the ticker's
+// revive, a restart) goes through the start lock and re-lists herdr's
+// agents under it: a Layer 2 another caller started meanwhile is returned,
+// not started twice. A pi-rpc supervisor still running is stopped and gone
+// before anything starts. A failed start closes the tab it opened.
+func startClaudeLayer2(cfg Config, h Herdr, focus bool) (pane string, err error) {
+	err = withFileLock(layer2StartLockPath(), func() error {
+		agents, lerr := h.Agents()
+		if lerr != nil {
+			return fmt.Errorf("list herdr agents before starting Layer 2: %w", lerr)
+		}
+		byName := firstByName(agents)
+		if a, ok := byName[cfg.CoordinatorName]; ok {
+			pane = a.PaneID
+			return nil
+		}
+		if err := checkLayer2Identity(cfg, byName); err != nil {
+			return err
+		}
+		if err := retirePiSupervisor(true); err != nil {
+			return err
+		}
+		pane, lerr = startClaudeLayer2Locked(cfg, h, focus)
+		return lerr
+	})
+	return pane, err
+}
+
+func startClaudeLayer2Locked(cfg Config, h Herdr, focus bool) (pane string, err error) {
 	home := coordinatorHome()
 	installWorkerActivityHooks(home)
-	pane, _, err := newWorkerTab(cfg, h, home, layer2TabTitle, focus)
+	pane, _, err = newWorkerTab(cfg, h, home, layer2TabTitle, focus)
 	if err != nil {
 		return "", err
 	}
+	defer func() {
+		if err != nil {
+			// Never leave the failed start's tab behind.
+			if cerr := h.PaneClose(pane); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("close %s: %w", pane, cerr))
+			}
+			pane = ""
+		}
+	}()
 	env := layerEnvCommand(cfg, "claude", layerExec) + " " + coordinatorSessionEnv + "=" + shellQuote(layer2SessionPath())
-	_ = h.Run(pane, env)
+	if err := h.Run(pane, env); err != nil {
+		return pane, fmt.Errorf("set Layer 2's environment in %s: %w", pane, err)
+	}
 	args := cfg.coordinatorArgs("claude")
 	notReady := func(first string) (string, error) {
 		if err := queueBrief(cfg.CoordinatorName, first); err != nil {
-			return "", err
+			return pane, err
 		}
 		h.Notify("quartermaster: Layer 2 is waiting for you", "Answer the background coordinator's startup prompt (folder trust?); its first prompt follows.")
 		return pane, nil
@@ -157,7 +303,7 @@ func startClaudeLayer2(cfg Config, h Herdr, focus bool) (string, error) {
 	first := withCoordinatorHandoff(cfg, layer2FirstPrompt)
 	if err := h.AgentStart(cfg.CoordinatorName, "claude", pane, args...); err != nil {
 		if !strings.Contains(err.Error(), "agent_not_ready") {
-			return "", err
+			return pane, err
 		}
 		return notReady(first)
 	}
@@ -167,48 +313,57 @@ func startClaudeLayer2(cfg Config, h Herdr, focus bool) (string, error) {
 // claudeLayer2ReviveEnv is what reviveClaudeLayer2 acts through; tests
 // replace its parts.
 type claudeLayer2ReviveEnv struct {
-	start    func() (string, error)
-	execLive func() bool
-	execStop func() error
-	logf     func(string, ...any)
+	start  func() (string, error)
+	retire func() error // asks a live pi-rpc supervisor to stop, without waiting
+	logf   func(string, ...any)
+}
+
+// layer2ReviveWait is how long the ticker waits after failures failed
+// revives in a row: layer2ReviveBackoff, doubled per failure, capped.
+func layer2ReviveWait(failures int) time.Duration {
+	d := layer2ReviveBackoff
+	for range failures {
+		d *= 2
+		if d >= layer2ReviveMaxBackoff {
+			return layer2ReviveMaxBackoff
+		}
+	}
+	return d
 }
 
 // reviveClaudeLayer2 starts a Claude Layer 2 whose agent herdr no longer
-// lists, at most once per layer2ReviveBackoff. A complete listing is
-// required: a partial one cannot tell a gone pane from a missing row. A
-// pi-rpc supervisor still running from coordinator_harness = "pi" is
-// stopped first (it finishes its turn), since two coordinators would work
-// one inbox.
+// lists, backing off after each failed attempt. A complete listing is
+// required: a partial one cannot tell a gone pane from a missing row. With
+// Layer 2 listed, it only makes sure no pi-rpc supervisor runs beside it.
 func reviveClaudeLayer2(cfg Config, st *TickerState, agents map[string]Agent, complete bool, now time.Time, env claudeLayer2ReviveEnv) {
 	if !cfg.claudeLayer2() || !complete {
 		return
 	}
 	if _, ok := agents[cfg.CoordinatorName]; ok {
-		st.Layer2Revive = time.Time{}
+		st.Layer2Revive, st.Layer2ReviveFailures = time.Time{}, 0
+		if err := env.retire(); err != nil {
+			env.logf("layer 2: %v", err)
+		}
 		return
 	}
-	if !st.Layer2Revive.IsZero() && now.Sub(st.Layer2Revive) < layer2ReviveBackoff {
+	if !st.Layer2Revive.IsZero() && now.Sub(st.Layer2Revive) < layer2ReviveWait(st.Layer2ReviveFailures) {
 		return
 	}
 	st.Layer2Revive = now
-	if err := checkLayer2Identity(cfg, agents); err != nil {
-		env.logf("layer 2: not reviving: %v", err)
-		return
-	}
-	if env.execLive != nil && env.execLive() {
-		env.logf("layer 2: coordinator_harness is %s; stopping the pi-rpc supervisor before starting Claude Code", coordinatorHarnessClaude)
-		if err := env.execStop(); err != nil {
-			env.logf("layer 2: stop pi-rpc supervisor: %v", err)
-		}
-		// It finishes its turn first; the next attempt starts Claude Code.
-		return
-	}
 	pane, err := env.start()
 	if err != nil {
-		env.logf("layer 2: start Claude Code coordinator: %v", err)
+		if errors.Is(err, errPiSupervisorStopping) {
+			// Not a failure: the next tick finds it gone.
+			st.Layer2Revive = time.Time{}
+			env.logf("layer 2: %v", err)
+			return
+		}
+		st.Layer2ReviveFailures++
+		env.logf("layer 2: start Claude Code coordinator (attempt %d; next in %s): %v", st.Layer2ReviveFailures, layer2ReviveWait(st.Layer2ReviveFailures), err)
 		return
 	}
-	env.logf("layer 2: started Claude Code coordinator in %s", pane)
+	st.Layer2ReviveFailures = 0
+	env.logf("layer 2: Claude Code coordinator in %s", pane)
 }
 
 // reviveLayer2 is reviveClaudeLayer2 with the ticker's live parts.
@@ -224,18 +379,8 @@ func (t Ticker) reviveLayer2(st *TickerState, agents map[string]Agent, complete 
 			}
 			return startHerdrLayer2(t.cfg, t.herdr, "", false)
 		},
-		execLive: func() bool {
-			st, err := coordinatorExecStatusNow()
-			return err == nil && st.Alive
-		},
-		execStop: func() error {
-			r, err := coordinatorExecCall(coordinatorExecRequest{Op: "stop"})
-			if err == nil && !r.OK {
-				err = errors.New(r.Error)
-			}
-			return err
-		},
-		logf: logf,
+		retire: func() error { return retirePiSupervisor(false) },
+		logf:   logf,
 	})
 }
 
@@ -255,9 +400,15 @@ func claudeLayer2Wake(events []InboxItem, since, now time.Time, cfg Config) stri
 	return coordinatorExecInboxDeltaPrompt(through, items, omitted)
 }
 
+// layer2GoneWait bounds how long a restart waits for herdr to stop listing
+// the Layer 2 it closed, polling every layer2GonePoll.
+var layer2GoneWait, layer2GonePoll = 15 * time.Second, 250 * time.Millisecond
+
 // restartClaudeLayer2Cmd is `quartermaster coordinator restart [--fresh]`
 // under the Claude harness: close Layer 2's pane (a running turn ends with
-// it) and start it again, resuming its session, or a new one with --fresh.
+// it), wait until herdr no longer lists it, and start it again, resuming
+// its session, or a new one with --fresh. After installing a new build it
+// is what moves Layer 2 onto it.
 func restartClaudeLayer2Cmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer) error {
 	fresh := len(args) == 1 && args[0] == "--fresh"
 	if len(args) > 0 && !fresh {
@@ -281,9 +432,23 @@ func restartClaudeLayer2Cmd(cfg Config, env coordinatorCLIEnv, args []string, ou
 		if err := env.closePane(a.PaneID); err != nil {
 			return fmt.Errorf("close Layer 2 (%s) in %s: %w", a.Name, a.PaneID, err)
 		}
+		deadline := time.Now().Add(layer2GoneWait)
+		for {
+			agents, err := env.agents()
+			if err != nil {
+				return fmt.Errorf("list herdr agents after closing Layer 2: %w", err)
+			}
+			if _, still := firstByName(agents)[cfg.CoordinatorName]; !still {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("herdr still lists Layer 2 (%s) %s after closing %s; nothing was started", a.Name, layer2GoneWait, a.PaneID)
+			}
+			time.Sleep(layer2GonePoll)
+		}
 	}
 	if fresh {
-		if err := os.Remove(layer2SessionPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := forgetLayer2Session(time.Now()); err != nil {
 			return err
 		}
 	}
@@ -301,4 +466,27 @@ func restartClaudeLayer2Cmd(cfg Config, env coordinatorCLIEnv, args []string, ou
 	}
 	_, err = fmt.Fprintf(out, "restarted Layer 2 (%s) in %s, %s\n", cfg.CoordinatorName, pane, how)
 	return err
+}
+
+// claudeLayer2StatusLine is `coordinator status`'s Layer 2 line under the
+// Claude harness, stable for scripts:
+//
+//	claude <pane>, idle|working|blocked|<herdr status>, session <id>|none
+//	claude down, session <id>|none
+func claudeLayer2StatusLine(s coordinatorLayerStatus) string {
+	session := s.SessionID
+	if session == "" {
+		session = "none"
+	}
+	if !s.Alive {
+		return "claude down, session " + session
+	}
+	state := s.Status
+	switch state {
+	case "done", "idle":
+		state = "idle"
+	case "":
+		state = "unknown"
+	}
+	return fmt.Sprintf("claude %s, %s, session %s", s.Pane, state, session)
 }

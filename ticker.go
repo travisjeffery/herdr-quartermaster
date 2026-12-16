@@ -43,6 +43,9 @@ type TickerState struct {
 	// Layer2Revive is when the ticker last tried to revive a Claude Code
 	// Layer 2 (coordinator_claude.go).
 	Layer2Revive time.Time `json:"layer2_revive,omitzero"`
+	// Layer2ReviveFailures counts failed revives in a row; each doubles the
+	// wait before the next.
+	Layer2ReviveFailures int `json:"layer2_revive_failures,omitempty"`
 	GHFailingFor      time.Time             `json:"gh_failing_since"`
 	GHFailingIn       []string              `json:"gh_failing_in"` // repos whose PR listing failed
 	LastVerify        time.Time             `json:"last_verify"`

@@ -1138,6 +1138,12 @@ func ensureLayer2(cfg Config, h Herdr, byName map[string]Agent) (layer2State, er
 	}
 	if a, ok := byName[cfg.CoordinatorName]; ok {
 		s.Alive, s.Pane = true, a.PaneID
+		if cfg.claudeLayer2() {
+			// Never a pi-rpc supervisor beside a Claude Layer 2.
+			if err := retirePiSupervisor(false); err != nil {
+				return s, err
+			}
+		}
 		return s, nil
 	}
 	pane, err := startHerdrLayer2(cfg, h, "", false)
@@ -1616,6 +1622,9 @@ type coordinatorLayerStatus struct {
 	// doesn't report a directory or the layer isn't running.
 	CwdOK *bool  `json:"cwd_ok"`
 	Error string `json:"error,omitempty"`
+	// Harness is "claude" for a Claude Code Layer 2, whose status line is
+	// claudeLayer2StatusLine's.
+	Harness string `json:"harness,omitempty"`
 	// TaskCoordinators are the pi-rpc supervisor's running task
 	// coordinators, one per task (coordinator_lanes.go).
 	TaskCoordinators []execLaneStatus `json:"task_coordinators,omitempty"`
@@ -1869,6 +1878,9 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 }
 
 func (s coordinatorLayerStatus) line() string {
+	if s.Harness == coordinatorHarnessClaude {
+		return claudeLayer2StatusLine(s)
+	}
 	kind := ""
 	if s.Kind != "" {
 		kind = " (" + s.Kind + ", " + s.Backend + ")"
@@ -1959,6 +1971,12 @@ func startLayer2Live(cfg Config, env coordinatorCLIEnv, byName map[string]Agent,
 	}
 	if a, ok := byName[cfg.CoordinatorName]; ok {
 		s.Alive, s.Pane = true, a.PaneID
+		if cfg.claudeLayer2() {
+			// Never a pi-rpc supervisor beside a Claude Layer 2.
+			if err := retirePiSupervisor(false); err != nil {
+				return s, err
+			}
+		}
 		return s, nil
 	}
 	pane, err := env.startLayer2(kind, focus)

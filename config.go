@@ -42,9 +42,11 @@ type Config struct {
 	CoordinatorName  string `toml:"coordinator_name"`
 	// CoordinatorHarness picks what runs the delegated background
 	// coordinator (Layer 2): "claude", a Claude Code session in a herdr pane
-	// (coordinator_claude.go; the default for a loaded config), or "pi",
-	// which leaves it to coordinator_agent and [delegated] exec_backend as
-	// before (the pi-rpc supervisor when coordinator_agent is pi).
+	// whatever coordinator_agent is (coordinator_claude.go), or "pi", which
+	// leaves it to coordinator_agent and [delegated] exec_backend as before
+	// (the pi-rpc supervisor when coordinator_agent is pi). A loaded config
+	// that sets neither gets "claude" only when coordinator_agent is claude
+	// (defaultCoordinatorHarness).
 	CoordinatorHarness string `toml:"coordinator_harness"`
 	// CoordinatorMode selects the coordinator topology. "" or "direct" (the
 	// default) runs one interactive coordinator that reads the whole inbox.
@@ -3114,14 +3116,11 @@ func loadConfig() (Config, error) {
 	}
 	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
 	if cfg.CoordinatorHarness == "" {
-		// A loaded config runs the background coordinator as a Claude Code
-		// session unless it says otherwise; a Config built in code keeps the
-		// coordinator_agent / exec_backend choice.
-		cfg.CoordinatorHarness = coordinatorHarnessClaude
-		if cfg.DelegatedConfig.ExecBackend == rpcBackend {
-			// An explicit pi-rpc exec_backend predates the switch: keep it.
-			cfg.CoordinatorHarness = coordinatorHarnessPi
-		}
+		// A loaded config whose coordinator_agent is claude runs Layer 2 as
+		// a Claude Code session; any other keeps the coordinator_agent /
+		// exec_backend resolution (coordinator_claude.go). A Config built in
+		// code is left alone.
+		cfg.CoordinatorHarness = defaultCoordinatorHarness(cfg)
 	}
 	if cfg.HerdrWorkers.Workers == "" {
 		// A loaded config runs local Claude workers headless unless it says

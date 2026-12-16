@@ -16,10 +16,13 @@ import (
 )
 
 // claudeLayer2Harness is a state dir and a fake herdr that logs its calls.
-// FAKE_WORKSPACES is what `workspace list` returns, and an `agent start`
-// carrying --resume fails while FAKE_RESUME_FAILS is set.
+// FAKE_WORKSPACES is what `workspace list` returns. `agent list` shows Layer
+// 2 once an `agent start` succeeded (until `pane close`). An `agent start`
+// carrying --resume fails while FAKE_RESUME_FAILS is set, and every one
+// fails while FAKE_START_FAILS is. No pi-rpc supervisor runs.
 func claudeLayer2Harness(t *testing.T) (bin, calls string) {
 	t.Helper()
+	stubPiSupervisor(t, func() bool { return false }, nil)
 	dir := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", filepath.Join(dir, "state"))
 	t.Setenv("QUARTERMASTER_ACTIVITY_HOOKS", "0")
@@ -28,15 +31,19 @@ func claudeLayer2Harness(t *testing.T) (bin, calls string) {
 	}
 	calls = filepath.Join(dir, "calls")
 	bin = filepath.Join(dir, "herdr")
+	started := filepath.Join(dir, "started")
 	script := `#!/bin/sh
 echo "$*" >> ` + calls + `
 case "$1 $2" in
-"agent list") echo '{"result":{"agents":[]}}' ;;
+"agent list") if [ -f ` + started + ` ]; then echo "{\"result\":{\"agents\":[{\"name\":\"quartermaster\",\"pane_id\":\"$(cat ` + started + `)\",\"cwd\":\"` + coordinatorHome() + `\"}]}}"; else echo '{"result":{"agents":[]}}'; fi ;;
+"pane close") rm -f ` + started + `; echo '{"result":{}}' ;;
 "workspace list") echo "{\"result\":{\"workspaces\":${FAKE_WORKSPACES:-[]}}}" ;;
 "workspace create") echo '{"result":{"workspace":{"workspace_id":"w5"},"root_pane":{"pane_id":"w5:p1"}}}' ;;
 "tab create") echo '{"result":{"tab":{"tab_id":"w5:t2"},"root_pane":{"pane_id":"w5:p2"}}}' ;;
 "agent start")
+  if [ -n "$FAKE_START_FAILS" ]; then echo '{"error":{"code":"agent_exited","message":"claude exited"}}' >&2; exit 1; fi
   case "$*" in *--resume*) if [ -n "$FAKE_RESUME_FAILS" ]; then echo '{"error":{"code":"agent_exited","message":"claude exited"}}' >&2; exit 1; fi ;; esac
+  echo "$7" > ` + started + `
   echo '{"result":{}}' ;;
 *) echo '{"result":{}}' ;;
 esac
@@ -52,6 +59,20 @@ func claudeLayer2Config() Config {
 	cfg.CoordinatorHarness = coordinatorHarnessClaude
 	cfg.Agents = map[string]AgentConfig{"claude": {CoordinatorArgs: []string{"--model", "fable"}}}
 	return cfg
+}
+
+// stubPiSupervisor replaces the pi-rpc supervisor the Claude harness
+// retires; stop nil counts nothing.
+func stubPiSupervisor(t *testing.T, live func() bool, stop func() error) {
+	t.Helper()
+	old := layer2PiSupervisor
+	t.Cleanup(func() { layer2PiSupervisor = old })
+	layer2PiSupervisor.live = live
+	layer2PiSupervisor.stop = stop
+	if stop == nil {
+		layer2PiSupervisor.stop = func() error { return nil }
+	}
+	layer2PiSupervisor.wait, layer2PiSupervisor.poll = 200*time.Millisecond, 5*time.Millisecond
 }
 
 func stubTranscripts(t *testing.T, exists bool) {
@@ -71,14 +92,29 @@ func TestCoordinatorHarnessConfig(t *testing.T) {
 		}
 		return loadConfig()
 	}
-	cfg, err := load(t, "coordinator_agent = \"pi\"\ncoordinator_mode = \"delegated\"\n")
+	// Unset (claude) coordinator_agent defaults to the Claude harness.
+	cfg, err := load(t, "coordinator_mode = \"delegated\"\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.CoordinatorHarness != coordinatorHarnessClaude || !cfg.claudeLayer2() || cfg.execBackend() != execBackendHerdr || cfg.layer2Kind() != "claude" {
 		t.Fatalf("default: harness %q, backend %q, kind %q", cfg.CoordinatorHarness, cfg.execBackend(), cfg.layer2Kind())
 	}
-	// coordinator_agent still picks the direct-mode coordinator and desk.
+	// Any other coordinator_agent keeps the old resolution exactly.
+	cfg, err = load(t, "coordinator_agent = \"pi\"\ncoordinator_mode = \"delegated\"\n")
+	if err != nil || cfg.CoordinatorHarness != "" || cfg.claudeLayer2() || cfg.execBackend() != rpcBackend || cfg.layer2Kind() != "pi" {
+		t.Fatalf("coordinator_agent pi: %v, harness %q, backend %q", err, cfg.CoordinatorHarness, cfg.execBackend())
+	}
+	cfg, err = load(t, "coordinator_agent = \"codex\"\ncoordinator_mode = \"delegated\"\n")
+	if err != nil || cfg.claudeLayer2() || cfg.execBackend() != execBackendHerdr || cfg.layer2Kind() != "codex" {
+		t.Fatalf("coordinator_agent codex: %v, backend %q, kind %q", err, cfg.execBackend(), cfg.layer2Kind())
+	}
+	// An explicit Claude harness wins over coordinator_agent for Layer 2
+	// only: the desk and the direct coordinator keep coordinator_agent.
+	cfg, err = load(t, "coordinator_agent = \"pi\"\ncoordinator_mode = \"delegated\"\ncoordinator_harness = \"claude\"\n")
+	if err != nil || !cfg.claudeLayer2() || cfg.execBackend() != execBackendHerdr || cfg.layer2Kind() != "claude" {
+		t.Fatalf("explicit claude: %v, backend %q, kind %q", err, cfg.execBackend(), cfg.layer2Kind())
+	}
 	if cfg.CoordinatorAgent != "pi" || cfg.deskAgent() != "pi" {
 		t.Fatalf("coordinator_agent %q, desk %q", cfg.CoordinatorAgent, cfg.deskAgent())
 	}
@@ -90,7 +126,7 @@ func TestCoordinatorHarnessConfig(t *testing.T) {
 
 	// An explicit pi-rpc exec_backend keeps the pi-rpc supervisor.
 	cfg, err = load(t, "coordinator_agent = \"pi\"\ncoordinator_mode = \"delegated\"\n[delegated]\nexec_backend = \"pi-rpc\"\n")
-	if err != nil || cfg.CoordinatorHarness != coordinatorHarnessPi || cfg.execBackend() != rpcBackend {
+	if err != nil || cfg.claudeLayer2() || cfg.execBackend() != rpcBackend {
 		t.Fatalf("explicit pi-rpc: %v, harness %q, backend %q", err, cfg.CoordinatorHarness, cfg.execBackend())
 	}
 
@@ -255,51 +291,65 @@ func TestActivityEmitRecordsLayer2Session(t *testing.T) {
 func TestReviveClaudeLayer2(t *testing.T) {
 	cfg := claudeLayer2Config()
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	type rec struct{ starts, stops int }
-	run := func(cfg Config, st *TickerState, agents map[string]Agent, complete, live bool, at time.Time) rec {
+	type rec struct{ starts, retires int }
+	run := func(cfg Config, st *TickerState, agents map[string]Agent, complete bool, startErr error, at time.Time) rec {
 		var r rec
 		reviveClaudeLayer2(cfg, st, agents, complete, at, claudeLayer2ReviveEnv{
-			start:    func() (string, error) { r.starts++; return "w5:p1", nil },
-			execLive: func() bool { return live },
-			execStop: func() error { r.stops++; return nil },
-			logf:     func(string, ...any) {},
+			start:  func() (string, error) { r.starts++; return "w5:p1", startErr },
+			retire: func() error { r.retires++; return nil },
+			logf:   func(string, ...any) {},
 		})
 		return r
 	}
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	live := map[string]Agent{"quartermaster": {Name: "quartermaster", PaneID: "w5:p1", Cwd: coordinatorHome()}}
 
-	st := &TickerState{Layer2Revive: now.Add(-time.Hour)}
-	if r := run(cfg, st, live, true, false, now); r.starts != 0 || !st.Layer2Revive.IsZero() {
-		t.Fatalf("live agent: %+v, revive %v", r, st.Layer2Revive)
+	// Listed: nothing starts, but a pi-rpc supervisor beside it is retired.
+	st := &TickerState{Layer2Revive: now.Add(-time.Hour), Layer2ReviveFailures: 3}
+	if r := run(cfg, st, live, true, nil, now); r.starts != 0 || r.retires != 1 || !st.Layer2Revive.IsZero() || st.Layer2ReviveFailures != 0 {
+		t.Fatalf("live agent: %+v, state %+v", r, st)
 	}
-	if r := run(cfg, st, map[string]Agent{}, false, false, now); r.starts != 0 {
+	if r := run(cfg, st, map[string]Agent{}, false, nil, now); r.starts != 0 {
 		t.Fatal("revived on a partial listing")
 	}
-	if r := run(cfg, st, map[string]Agent{}, true, false, now); r.starts != 1 {
+	if r := run(cfg, st, map[string]Agent{}, true, nil, now); r.starts != 1 {
 		t.Fatalf("missing agent: %+v", r)
 	}
-	if r := run(cfg, st, map[string]Agent{}, true, false, now.Add(time.Minute)); r.starts != 0 {
+	if r := run(cfg, st, map[string]Agent{}, true, nil, now.Add(time.Minute)); r.starts != 0 {
 		t.Fatal("revived inside the backoff")
 	}
-	if r := run(cfg, st, map[string]Agent{}, true, false, now.Add(layer2ReviveBackoff)); r.starts != 1 {
-		t.Fatal("not revived after the backoff")
+
+	// Failures back off exponentially: 4m after one, 8m after two, capped.
+	st = &TickerState{}
+	boom := errors.New("boom")
+	at := now
+	if r := run(cfg, st, map[string]Agent{}, true, boom, at); r.starts != 1 || st.Layer2ReviveFailures != 1 {
+		t.Fatalf("first failure: %+v, %+v", r, st)
+	}
+	if r := run(cfg, st, map[string]Agent{}, true, boom, at.Add(3*time.Minute)); r.starts != 0 {
+		t.Fatal("retried inside the doubled backoff")
+	}
+	at = at.Add(4 * time.Minute)
+	if r := run(cfg, st, map[string]Agent{}, true, boom, at); r.starts != 1 || st.Layer2ReviveFailures != 2 {
+		t.Fatalf("second failure: %+v, %+v", r, st)
+	}
+	if r := run(cfg, st, map[string]Agent{}, true, nil, at.Add(7*time.Minute)); r.starts != 0 {
+		t.Fatal("retried inside 8m")
+	}
+	if r := run(cfg, st, map[string]Agent{}, true, nil, at.Add(8*time.Minute)); r.starts != 1 || st.Layer2ReviveFailures != 0 {
+		t.Fatalf("success after failures: %+v, %+v", r, st)
+	}
+	if got := layer2ReviveWait(10); got != layer2ReviveMaxBackoff {
+		t.Fatalf("cap = %v", got)
 	}
 
-	// A pi-rpc supervisor left running is stopped first, and Claude Code
-	// starts on a later attempt.
+	// A pi-rpc supervisor still finishing its turn is no failure.
 	st = &TickerState{}
-	if r := run(cfg, st, map[string]Agent{}, true, true, now); r.stops != 1 || r.starts != 0 {
-		t.Fatalf("live pi-rpc supervisor: %+v", r)
+	if run(cfg, st, map[string]Agent{}, true, errPiSupervisorStopping, now); st.Layer2ReviveFailures != 0 || !st.Layer2Revive.IsZero() {
+		t.Fatalf("stopping supervisor counted as failure: %+v", st)
 	}
-	// An agent holding Layer 2's name elsewhere is left alone.
-	st = &TickerState{}
-	other := map[string]Agent{"kelpie": {Name: "kelpie", PaneID: "w1:p1", Cwd: coordinatorHome()}}
-	if r := run(cfg, st, other, true, false, now); r.starts != 0 {
-		t.Fatal("revived beside a legacy coordinator")
-	}
-	// The pi harness is never revived here.
-	if r := run(delegatedTestConfig("pi"), &TickerState{}, map[string]Agent{}, true, false, now); r.starts != 0 || r.stops != 0 {
+	// The pi harness is never revived or retired here.
+	if r := run(delegatedTestConfig("pi"), &TickerState{}, map[string]Agent{}, true, nil, now); r.starts != 0 || r.retires != 0 {
 		t.Fatalf("pi harness: %+v", r)
 	}
 }
@@ -338,13 +388,16 @@ func TestRestartClaudeLayer2Cmd(t *testing.T) {
 		t.Fatal(err)
 	}
 	var closed []string
-	starts := 0
+	starts, running := 0, true
 	env := coordinatorCLIEnv{
 		agents: func() ([]Agent, error) {
+			if !running {
+				return nil, nil
+			}
 			return []Agent{{Name: "quartermaster", PaneID: "w5:p3", Cwd: coordinatorHome()}}, nil
 		},
-		closePane:   func(p string) error { closed = append(closed, p); return nil },
-		startLayer2: func(string, bool) (string, error) { starts++; return "w5:p4", nil },
+		closePane:   func(p string) error { closed = append(closed, p); running = false; return nil },
+		startLayer2: func(string, bool) (string, error) { starts++; running = true; return "w5:p4", nil },
 		getenv:      func(string) string { return "" },
 	}
 	if err := rpcSave(layer2SessionPath(), layer2Session{SessionID: "sess-r"}); err != nil {
@@ -361,8 +414,8 @@ func TestRestartClaudeLayer2Cmd(t *testing.T) {
 	if err := coordinatorSubCmd(cfg, env, []string{"restart", "--fresh"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(layer2SessionPath()); !errors.Is(err, os.ErrNotExist) || !strings.Contains(out.String(), "a fresh session") {
-		t.Fatalf("--fresh: session file %v, out %q", err, out.String())
+	if s := loadLayer2Session(); s.SessionID != "" || s.Forgotten != "sess-r" || !strings.Contains(out.String(), "a fresh session") {
+		t.Fatalf("--fresh: session %+v, out %q", s, out.String())
 	}
 	env.getenv = func(k string) string {
 		if k == layerEnv {

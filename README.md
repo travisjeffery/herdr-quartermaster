@@ -168,7 +168,7 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 
 ### Agent backends
 - [Headless workers and on-demand panes](docs/workers.md) — Claude workers run as `claude -p`; panes open on focus, Desk click, or `needs_me`, capped by `[herdr] max_panes`.
-- [Claude Code background coordinator](docs/coordinator-claude.md) — in delegated mode Layer 2 is a Claude Code session in a herdr pane that resumes its session after a restart; `coordinator_harness = "pi"` keeps the pi-rpc supervisor.
+- [Claude Code background coordinator](docs/coordinator-claude.md) — with `coordinator_harness = "claude"` (the default when `coordinator_agent` is claude), Layer 2 is a Claude Code session in a herdr pane that resumes its session after a restart; `coordinator restart` replaces the pid swap after an install.
 - [pi workers & quota router](docs/pi.md) — Setup, control socket, ask-gate, and virtual-model failover routing.
 - [Native pi RPC backend](docs/pi-rpc.md) — Headless local RPC worker backend, board viewer, steering, and retention.
 - [Headless pi coordinator](docs/pi-headless.md) — Opt-in headless post-merge coordinator for enrolled native workers.
