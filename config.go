@@ -527,6 +527,10 @@ type DelegatedConfig struct {
 	// pane (the default for every other agent kind).
 	ExecBackend     string `toml:"exec_backend"`
 	ContextHeadroom int    `toml:"context_headroom_tokens"` // 0: min(8192, 20% of the effective window)
+	// CompactAtTokens is the context size past which the background
+	// coordinator's supervisor asks pi to compact between turns (default
+	// 150000; negative leaves compaction to pi's own threshold).
+	CompactAtTokens int `toml:"compact_at_tokens"`
 	// DeskDir is the desk session's working directory (default
 	// <state>/desk): an absolute path or one starting with ~/.
 	DeskDir string `toml:"desk_dir"`
@@ -561,6 +565,10 @@ type DeskConfig struct {
 	// ContextHeadroom optionally reserves tokens for desk daemon context
 	// accounting (0 uses the default reserve).
 	ContextHeadroom int `toml:"context_headroom_tokens"`
+	// CompactAtTokens is the context size past which the desk daemon asks
+	// pi to compact between turns (default 150000; negative leaves
+	// compaction to pi's own threshold).
+	CompactAtTokens int `toml:"compact_at_tokens"`
 	// InboxSocket optionally lets the supervised desk daemon serve the
 	// desk-inbox.sock wakeup channel when no in-process Pi desk TUI owns it
 	// (default false).
@@ -606,6 +614,9 @@ func (c Config) validateDesk(md *toml.MetaData) error {
 	}
 	if c.Desk.ContextHeadroom < 0 || c.Desk.ContextHeadroom > 1<<24 {
 		return errors.New("[desk] context_headroom_tokens must be between 0 and 16777216")
+	}
+	if err := validateCompactAt("[desk]", c.Desk.CompactAtTokens); err != nil {
+		return err
 	}
 	switch c.Desk.Keybinds {
 	case "", deskKeybindsDefault, deskKeybindsEmacs, deskKeybindsVim:
@@ -705,6 +716,9 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	d := c.DelegatedConfig
 	if d.ContextHeadroom < 0 || d.ContextHeadroom > 1<<24 {
 		return errors.New("[delegated] context_headroom_tokens must be between 0 and 16777216")
+	}
+	if err := validateCompactAt("[delegated]", d.CompactAtTokens); err != nil {
+		return err
 	}
 	if d.DeskAgent != "" && (strings.TrimSpace(d.DeskAgent) != d.DeskAgent || strings.ContainsAny(d.DeskAgent, " \t\r\n/\\\x00")) {
 		return fmt.Errorf("[delegated] desk_agent %q must be an agent kind such as pi or claude", d.DeskAgent)
@@ -3393,4 +3407,13 @@ func readInstructions() string {
 		return ""
 	}
 	return string(b)
+}
+
+// validateCompactAt checks a compact_at_tokens setting: 0 (the default),
+// negative (off), or a budget between minPiCompactAtTokens and 16Mi tokens.
+func validateCompactAt(section string, v int) error {
+	if v > 0 && (v < minPiCompactAtTokens || v > 1<<24) {
+		return fmt.Errorf("%s compact_at_tokens must be 0 (default %d), negative (off), or between %d and 16777216", section, defaultPiCompactAtTokens, minPiCompactAtTokens)
+	}
+	return nil
 }

@@ -8,6 +8,10 @@ In delegated `pi-rpc` mode the supervisor can replace its Pi child without resta
 
 A manual request can be refused while delivery, a tool, compaction or another transition is in progress. No abort or force-stop is sent. The owner checks `get_state` under serialized delivery admission, journals the source and mode before stdin EOF, waits for child exit and stdout drain, and keeps the lease across startup. An old supervisor without restart support is left alone. With no recorded session, use the normal coordinator start command instead.
 
+## Compaction budget
+
+Pi compacts on its own only near the routed model's window, less its `reserveTokens`. On a large-window model that is hundreds of thousands of tokens, and every turn re-reads the whole context. So once a settled turn's `contextUsage` passes `[delegated] compact_at_tokens` (default 150,000), the supervisor sends pi `compact` before the next prompt, and sends nothing until compaction ends. The desk daemon does the same after a settled turn, with `[desk] compact_at_tokens`. Compactions are at least ten minutes apart, and if one leaves more than half the budget, the next waits for twice what it left. A negative value leaves compaction to pi. Durable state (tasks, notes, memories, delegations) lives outside the conversation, so the summary loses little a coordinator cannot look up again.
+
 ## Automatic fresh recovery
 
 At a settled turn or before delivering an actual prompt, the supervisor asks Pi for `get_session_stats.contextUsage`. This is a control-plane read, **not** an idle model prompt. It uses the effective routed context window reported by Pi, not lifetime token totals or a hard-coded model limit. A missing, null or mismatched sample is unknown. On a new route the next sample uses the new limit; the supervisor cannot predict a provider failover mid-turn.

@@ -216,6 +216,16 @@ func runFakeDeskDaemonPi() int {
 		id, _ := req["id"].(string)
 		msg, _ := req["message"].(string)
 		switch typ {
+		case "get_session_stats":
+			var tokens any
+			if v := os.Getenv("QM_DESK_FAKE_PI_TOKENS"); v != "" {
+				tokens = json.Number(v)
+			}
+			respond(id, typ, map[string]any{"sessionId": sessionID, "sessionFile": session, "contextUsage": map[string]any{"tokens": tokens, "contextWindow": 872000}})
+		case "compact":
+			emit(map[string]any{"type": "compaction_start", "reason": "manual"})
+			respond(id, typ, map[string]any{"summary": "fixture summary", "estimatedTokensAfter": 20000})
+			emit(map[string]any{"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false})
 		case "get_state":
 			mu.Lock()
 			busy := streaming
@@ -1236,5 +1246,42 @@ func TestDeskDaemonSplitTokenDeltaRedaction(t *testing.T) {
 	p2, _ := deskDaemonSafeDeltaWithCarry(&carry, "world!")
 	if p1 != "Hello " || p2 != "world!" {
 		t.Fatalf("normal prose altered: p1=%q p2=%q", p1, p2)
+	}
+}
+
+func TestDeskDaemonCompactsPastBudgetBetweenTurns(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	opts := env.options("QM_DESK_FAKE_PI_TOKENS=60000")
+	opts.CompactAt = 50000
+	client, _ := startTestDeskDaemon(t, opts)
+	compacts := func() int {
+		n := 0
+		for _, rec := range env.readLog(t) {
+			if rec["type"] == "compact" {
+				n++
+			}
+		}
+		return n
+	}
+	submit := func(id string) {
+		t.Helper()
+		if _, _, err := client.Submit(context.Background(), DeskSubmitInput{InputID: id, ClientID: "tui-1", Text: "status " + id}); err != nil {
+			t.Fatal(err)
+		}
+		waitDeskCondition(t, id+" completed", func() bool {
+			ins, err := client.Inputs(context.Background(), id)
+			return err == nil && len(ins) == 1 && ins[0].State == DeskInputCompleted
+		})
+	}
+	submit("inp-compact-1")
+	waitDeskCondition(t, "compaction after the turn", func() bool { return compacts() == 1 })
+	submit("inp-compact-2")
+	// Inside the cooldown: the second settled turn does not compact again.
+	time.Sleep(300 * time.Millisecond)
+	if n := compacts(); n != 1 {
+		t.Fatalf("compactions = %d, want 1", n)
+	}
+	if prompts := env.promptMessages(t); len(prompts) != 2 {
+		t.Fatalf("prompts = %q, want 2", prompts)
 	}
 }

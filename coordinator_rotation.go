@@ -260,6 +260,11 @@ func (s *coordinatorExec) rotationBoundary(prompt string) bool {
 	if s.deferredReason != "" {
 		reason, u = s.deferredReason, s.deferredUsage
 	}
+	if reason == "" && u.Tokens != nil && s.compactor.due(*u.Tokens, time.Now()) {
+		s.startCompactLocked(time.Now())
+		s.mu.Unlock()
+		return true
+	}
 	if reason == "" {
 		if low && healthy && !s.meta.AutoSince.IsZero() && time.Since(s.meta.AutoSince) >= execRotationCooldown {
 			s.meta.AutoSince = time.Time{}
@@ -294,16 +299,29 @@ func (s *coordinatorExec) rotationBoundary(prompt string) bool {
 // get_session_stats.contextUsage uses Pi's effective routed model window. The
 // lifetime totals in the same response measure spend, not available context.
 func (s *coordinatorExec) contextUsage(id, file string) execUsage {
-	rec, err := s.proc.call("context-"+rpcID(), "get_session_stats", nil, time.Second)
-	var st struct {
-		SessionID   string    `json:"sessionId"`
-		SessionFile string    `json:"sessionFile"`
-		Usage       execUsage `json:"contextUsage"`
-	}
-	if err != nil || json.Unmarshal(rec.Data, &st) != nil || st.SessionID != id || st.SessionFile != file {
-		return execUsage{}
-	}
-	return st.Usage
+	u, _ := piContextTokens(s.proc, id, file)
+	return u
+}
+
+// startCompactLocked asks pi to compact in the background. It marks the
+// session compacting first, so nothing is sent until pi finishes; the
+// compaction_end event (or the call's return) releases it.
+func (s *coordinatorExec) startCompactLocked(now time.Time) {
+	s.compacting = true
+	s.compactor.lastAt = now
+	p := s.proc
+	go func() {
+		after, err := requestPiCompact(p, piCompactTimeout)
+		s.mu.Lock()
+		if err == nil {
+			s.compactor.lastAfter = after
+		}
+		if s.proc == p {
+			s.compacting = false
+		}
+		s.mu.Unlock()
+		s.signal()
+	}()
 }
 
 func (u execUsage) pressure(promptBytes, reserve int) (high, low bool) {
