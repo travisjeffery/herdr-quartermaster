@@ -460,6 +460,43 @@ test('inline Close requires reason + explicit Confirm Close on #stale-triage & #
   assert.match(notices[0].m, /Closed q-2: No longer needed \(archived 1 inbox item\)/);
 });
 
+test('failed Close stays with the retained draft, not a new question for the same task', async () => {
+  const doc = new MockDoc();
+  const section = doc.createElement('section');
+  section.id = 'questions';
+  doc.body.appendChild(section);
+  const card = doc.createElement('article');
+  card.setAttribute('data-question-bead', 'sample');
+  section.appendChild(card);
+  const ctrl = loadTriageModule().createTriageActionsController({
+    document: doc,
+    fetch: async () => ({ status: 503, ok: false, text: async () => '' }),
+  });
+  ctrl.toggleInlineClose('questions', 'sample');
+  const [input] = doc.querySelectorAll('[data-close-reason-input]');
+  const [confirm] = doc.querySelectorAll('[data-close-confirm]');
+  input.value = 'Separate draft';
+  input.dispatch('input');
+
+  // Activity retired the old issuance, retaining only the independent panel.
+  card.removeAttribute('data-question-bead');
+  card.setAttribute('data-close-draft-only', '1');
+  const replacement = doc.createElement('article');
+  replacement.setAttribute('data-question-bead', 'sample');
+  section.appendChild(replacement);
+  confirm.click();
+  await flushMicrotasks();
+  assert.equal(input.disabled, false);
+  assert.equal(confirm.disabled, false);
+  assert.match(card.textContent, /HTTP 503/);
+  assert.equal(ctrl.getOpenDraft('questions', 'sample').reason, 'Separate draft');
+  assert.equal(replacement.childNodes.length, 0);
+  ctrl.cancelInlineClose('questions', 'sample', false);
+  assert.equal(ctrl.hasOpenClose(), false);
+  assert.equal(card.parentNode, null);
+  assert.equal(replacement.parentNode, section);
+});
+
 test('self-host WebAuthn inline Close requests target-bound assertion options and posts signed assertion', async () => {
   const api = loadTriageModule();
   const doc = new MockDoc();

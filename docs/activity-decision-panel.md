@@ -4,6 +4,8 @@ Click a gold Decision marker, tap or hold it, or focus it and press Enter or Spa
 
 **Only an explicitly passkey-marked question with a matching issuance can be answered here.** The panel shows the full live question and context, recommendation when present, options and free-text field. No answer is preselected. Choose an answer, press Confirm, then explicitly verify the choice with a fresh passkey. A canceled verification submits nothing. After the canonical tap handler confirms the answer, the panel shows its result and refreshes the affected task summaries in place; the filter, page and scroll position stay put. If a marker disappeared, focus returns to the updated row or Activity. In Attention, only the active question card with that task and issuance is retired; the active and navigation counts reconcile with the fresh snapshot. Unrelated cards and drafts aren't replaced.
 
+A **Close** draft on the answered card is separate from the answer. Its reason stays editable without bringing back the question or its answer links. If Close fails, edit the reason and explicitly confirm again, or cancel. Enter in the reason field only focuses Confirm Close. Escape in the field or Cancel dismisses the draft and returns focus to the questions heading.
+
 | Marker | Behavior |
 | --- | --- |
 | Active marked question | Recheck the exact task and `pk1-` revision against the current authenticated Desk snapshot. Fetch the original free-text confirmation link, which must still reread that same marked issuance. Only that form can start the existing target-bound WebAuthn flow. |
@@ -29,3 +31,5 @@ go test -race -count=1 -run '^TestGoalDecision|^TestGoalActivity|^TestRemotePass
 ```
 
 `CHROMIUM` can point to an installed browser and `NODE_PATH` to its existing Playwright package. The opt-in browser test uses real DOM interaction and a virtual user-verifying authenticator. Intercepted requests are passed over an anonymous pipe to Go's isolated `httptest` handler; no listener is opened. Synthetic issuance material stays in memory. The harness checks refusal of ordinary, stale and denied cases, simultaneous plan/question markers, keyboard, tap and long-press cancellation, one confirmed marked answer, and row/focus/scroll retention.
+
+Both Attention layouts open two Close drafts before answering. The test intercepts the answered card's Close requests with synthetic 503 responses. It checks editing, explicit retry and cancellation by keyboard and touch, including counts, retired links, and the untouched second draft. The optional artifact directory receives cropped `close-recovery-desktop.png` and `close-recovery-mobile.png` panels. Set `GOAL_DECISION_POSTCOMMIT_TEST=warning` to repeat with a confirmed answer and failed follow-up reread.
