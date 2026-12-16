@@ -1120,14 +1120,16 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		Options       []PromptOption
 		Token         string
 		DefaultChoice string
-		SelfHost      bool
+		Passkey       bool
+		PasskeyCard   bool
 		CSPNonce      string
 		MetaCSP       string
 		WebAuthnJS    template.JS
 	}
 	nonce := newTapCSPNonce()
 	var webAuthnJS template.JS
-	if ident.SelfHost {
+	passkeyCard := strings.HasPrefix(q.Hash, tapPasskeyHashPrefix)
+	if ident.SelfHost || passkeyCard {
 		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
 	}
 	data := questionConfirmData{
@@ -1141,7 +1143,8 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		Options:       q.Options,
 		Token:         token,
 		DefaultChoice: c.Choice,
-		SelfHost:      ident.SelfHost,
+		Passkey:       ident.SelfHost || passkeyCard,
+		PasskeyCard:   passkeyCard,
 		CSPNonce:      nonce,
 		MetaCSP:       tapConfirmMetaCSP(nonce),
 		WebAuthnJS:    webAuthnJS,
@@ -1207,6 +1210,12 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 		return
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.now().After(c.Exp) {
+		s.refuse(w, http.StatusGone, c.Bead, errTapExpired.Error())
+		return
+	}
 	// Re-apply live revocation at the side-effect boundary: a device,
 	// policy, secret, or passkey revoked since this request authenticated
 	// spends nothing.
@@ -1215,20 +1224,22 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 		return
 	}
 
-	// Hard wall: every self-host approval POST requires a fresh target-bound
-	// WebAuthn assertion before spending any nonce or writing any state.
+	// Signed claims determine assurance, never optional form fields. The
+	// final live-question reread must match this same revision.
+	target := buildTapApprovalTarget(c, choice, text)
+	if err := s.checkLivePasskeyCard(target); err != nil {
+		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
+		return
+	}
 	var approvedBy *tapPasskey
-	if ident.SelfHost {
-		target := buildTapApprovalTarget(c, choice, text)
-		pk, ok := s.verifySelfHostApprovalAssertion(w, r, ident, c.Bead, target)
+	if ident.SelfHost || target.passkeyCard() {
+		pk, ok := s.verifyTapApprovalAssertion(w, r, ident, c.Bead, target)
 		if !ok {
 			return
 		}
 		approvedBy = &pk
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	replay, err := s.consume(c.Nonce, c.Exp, s.now())
 	if err != nil {
 		s.refuse(w, http.StatusInternalServerError, c.Bead, "the tap could not be recorded: "+err.Error())
@@ -1309,8 +1320,8 @@ button.primary{background:#0969da;border-color:#0969da;color:#fff}
 </head><body>
 <h1>{{.Bead}}: {{.Summary}}</h1>
 <pre>{{.Text}}</pre>
-<form method="post"{{if .SelfHost}} data-webauthn-approval="tap" data-webauthn-token="{{.Token}}" data-webauthn-choice="{{.DefaultChoice}}"{{end}}>
-  {{if .SelfHost}}<input type="hidden" name="webauthn_challenge_id"><input type="hidden" name="webauthn_assertion">{{end}}
+<form method="post"{{if .PasskeyCard}} data-passkey-card{{end}}{{if .Passkey}} data-webauthn-approval="tap" data-webauthn-token="{{.Token}}" data-webauthn-choice="{{.DefaultChoice}}"{{end}}>
+  {{if .Passkey}}<input type="hidden" name="webauthn_challenge_id"><input type="hidden" name="webauthn_assertion">{{end}}
   {{if .FreeTextLink}}
     {{if gt (len .Options) 0}}
     <label for="tap-text">Free-text answer or note (optional when picking an option)</label>
@@ -1340,11 +1351,11 @@ button.primary{background:#0969da;border-color:#0969da;color:#fff}
     </div>
   {{end}}
 </form>
-{{if .SelfHost}}<p class="wa-note">Self-host passkey gate: submitting requires a fresh passkey verification bound to this exact question, choice, and text.</p><div id="webauthn-status" class="wa-status" role="status" aria-live="polite"></div>{{end}}
+{{if .Passkey}}<p class="wa-note">Per-choice passkey: verify the exact question, choice, and text before submitting.</p><div id="webauthn-status" class="wa-status" role="status" aria-live="polite"></div>{{else}}<p class="wa-note">Device-only confirmation: no passkey required for this question.</p>{{end}}
 <p>You are answering as {{.Operator}} from {{.Device}}. Anything else: close this page.</p>
 <p class="nav"><a href="/desk">Back to Desk</a></p>
 <script nonce="{{.CSPNonce}}">(function(){var ta=document.getElementById('tap-text'),c=document.getElementById('tap-count');if(ta&&c){var max={{.MaxChars}};function u(){var n=Array.from(ta.value.replace(/\r\n/g,'\n')).length;c.textContent=n+' / '+max;}ta.addEventListener('input',u);u();}})();</script>
-{{if .SelfHost}}<script nonce="{{.CSPNonce}}">{{.WebAuthnJS}}</script>{{end}}
+{{if .Passkey}}<script nonce="{{.CSPNonce}}">{{.WebAuthnJS}}</script>{{end}}
 </body></html>`))
 
 var tapPageTmpl = template.Must(template.New("page").Parse(`<!DOCTYPE html>

@@ -47,6 +47,25 @@ type NeedsMeQuestion struct {
 	Hash   string
 }
 
+// The requirement is mirrored into the live question, not inferred from an
+// optional card file or browser field. Its distinct hash namespace prevents
+// any legacy, device-only token from matching this revision on final reread.
+const tapPasskeyRevisionLine = "Tap passkey revision:"
+const tapPasskeyHashPrefix = "pk1-"
+
+func (q NeedsMeQuestion) tapHash() string {
+	for _, line := range q.Lines {
+		if strings.HasPrefix(line, tapPasskeyRevisionLine) {
+			return tapPasskeyHashPrefix + sha256HexString(q.String())
+		}
+	}
+	hashLines := q.Lines
+	if q.Class != "" {
+		hashLines = append(append([]string{}, q.Lines...), "CLASS: "+q.Class)
+	}
+	return promptHash(ApprovalPrompt{Lines: hashLines, Options: q.Options})
+}
+
 var (
 	questionOptionRe         = regexp.MustCompile(`^(\d+)\.\s+(.*)$`)
 	questionClassRe          = regexp.MustCompile(`^CLASS:\s*(\d)\b`)
@@ -177,11 +196,7 @@ func parseFreeTextNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	if len(q.Lines) == 0 {
 		return NeedsMeQuestion{}, false
 	}
-	hashLines := q.Lines
-	if q.Class != "" {
-		hashLines = append(append([]string{}, q.Lines...), "CLASS: "+q.Class)
-	}
-	q.Hash = promptHash(ApprovalPrompt{Lines: hashLines, Options: q.Options})
+	q.Hash = q.tapHash()
 	return q, true
 }
 
@@ -286,11 +301,7 @@ func parseNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	if len(q.Lines) == 0 {
 		return NeedsMeQuestion{}, false
 	}
-	hashLines := q.Lines
-	if q.Class != "" {
-		hashLines = append(append([]string{}, q.Lines...), "CLASS: "+q.Class)
-	}
-	q.Hash = promptHash(ApprovalPrompt{Lines: hashLines, Options: q.Options})
+	q.Hash = q.tapHash()
 	return q, true
 }
 

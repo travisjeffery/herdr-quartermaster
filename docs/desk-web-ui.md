@@ -88,7 +88,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `GET`/`HEAD /desk/icon.svg` | Embedded vector app icon. |
 | `POST /desk/auth/login/options`, `POST /desk/auth/login/verify` | Opt-in self-host HTTPS W3C WebAuthn unlock challenge and assertion verification; sets ephemeral in-memory `__Host-qm_desk_session` cookie. |
 | `POST /desk/auth/logout` | Immediately invalidates the current self-host WebAuthn session and clears `__Host-qm_desk_session` (**Lock** button in `/desk`). |
-| `POST /desk/auth/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host approval POST (`/tap/<token>`, `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`). |
+| `POST /desk/auth/assertion/options` | Mints a fresh, single-use, device/choice-bound challenge for an authorized phone answering a passkey-required card, or a session-bound, target-bound WebAuthn challenge for a self-host approval POST (`/tap/<token>`, `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`). |
 | `GET /desk/auth/enroll`, `POST /desk/auth/enroll/options`, `POST /desk/auth/enroll/verify` | One-time self-host HTTPS passkey enrollment ceremony initiated by interactive `quartermaster tap passkey enroll`. |
 
 **Backwards-compatible `/inbox` aliases:** To avoid breaking existing scripts,
@@ -427,8 +427,10 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   (`POST /desk/autonomy`), inline task close (`POST /desk/close`), or task note
   (`POST /desk/tasks/<id>/note`) from the host machine transparently requests a
   fresh target-bound passkey assertion before posting. Remote allowlisted
-  non-agent `[tap] devices` continue working over HTTPS without passkey
-  prompts.
+  non-agent `[tap] devices` continue authenticating independently. On a question
+  created with `card ask --require-passkey`, the phone confirm page requires
+  a fresh verified passkey for the chosen option/text, not a Desk unlock.
+  See [phone setup and acceptance](approval-taps.md#per-choice-passkeys-on-authorized-phones).
 
 ## Always-on desk daemon setup
 

@@ -433,18 +433,19 @@ type CardEvidence struct {
 }
 
 type QuestionCard struct {
-	Version        int                 `json:"version"`
-	Bead           string              `json:"bead"`
-	CreatedAt      time.Time           `json:"created_at"`
-	Hash           string              `json:"hash"`
-	Question       string              `json:"question"`
-	Details        string              `json:"details,omitempty"`
-	Critical       bool                `json:"critical"`
-	Class          int                 `json:"class"`
-	ClassReason    string              `json:"class_reason,omitempty"`
-	Recommendation *CardRecommendation `json:"recommendation,omitempty"`
-	Options        []CardOption        `json:"options"`
-	Evidence       *CardEvidence       `json:"evidence,omitempty"`
+	PasskeyRevision string              `json:"passkey_revision,omitempty"`
+	Version         int                 `json:"version"`
+	Bead            string              `json:"bead"`
+	CreatedAt       time.Time           `json:"created_at"`
+	Hash            string              `json:"hash"`
+	Question        string              `json:"question"`
+	Details         string              `json:"details,omitempty"`
+	Critical        bool                `json:"critical"`
+	Class           int                 `json:"class"`
+	ClassReason     string              `json:"class_reason,omitempty"`
+	Recommendation  *CardRecommendation `json:"recommendation,omitempty"`
+	Options         []CardOption        `json:"options"`
+	Evidence        *CardEvidence       `json:"evidence,omitempty"`
 }
 
 type MilestoneEvidence struct {

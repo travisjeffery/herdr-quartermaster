@@ -30,18 +30,19 @@ import (
 const cardSchemaVersion = 1
 
 type QuestionCard struct {
-	Version        int                 `json:"version"`
-	Bead           string              `json:"bead"`
-	CreatedAt      time.Time           `json:"created_at"`
-	Hash           string              `json:"hash"`
-	Question       string              `json:"question"`
-	Details        string              `json:"details,omitempty"`
-	Critical       bool                `json:"critical"`
-	Class          int                 `json:"class"`
-	ClassReason    string              `json:"class_reason,omitempty"`
-	Recommendation *CardRecommendation `json:"recommendation,omitempty"`
-	Options        []CardOption        `json:"options"`
-	Evidence       *CardEvidence       `json:"evidence,omitempty"`
+	Version         int                 `json:"version"`
+	Bead            string              `json:"bead"`
+	CreatedAt       time.Time           `json:"created_at"`
+	Hash            string              `json:"hash"`
+	Question        string              `json:"question"`
+	Details         string              `json:"details,omitempty"`
+	Critical        bool                `json:"critical"`
+	PasskeyRevision string              `json:"passkey_revision,omitempty"`
+	Class           int                 `json:"class"`
+	ClassReason     string              `json:"class_reason,omitempty"`
+	Recommendation  *CardRecommendation `json:"recommendation,omitempty"`
+	Options         []CardOption        `json:"options"`
+	Evidence        *CardEvidence       `json:"evidence,omitempty"`
 }
 
 type CardRecommendation struct {
@@ -425,6 +426,20 @@ func formatQuestionCardNote(card QuestionCard) string {
 		}
 	}
 	fmt.Fprintf(&b, "QUESTION: %s\n", qLine)
+	if card.PasskeyRevision != "" {
+		fmt.Fprintln(&b, tapPasskeyRevisionLine, card.PasskeyRevision)
+		// Include option-specific context in the live text the phone reviews
+		// and signs, even when the separate display card is unavailable.
+		for _, o := range card.Options {
+			detail := oneLine(o.Description)
+			if o.Class != nil {
+				detail = strings.TrimSpace(fmt.Sprintf("C%d %s", *o.Class, detail))
+			}
+			if detail != "" {
+				fmt.Fprintf(&b, "Option %d context: %s\n", o.Number, detail)
+			}
+		}
+	}
 	if d := oneLine(card.Details); d != "" {
 		fmt.Fprintf(&b, "Details: %s\n", d)
 	}
@@ -486,6 +501,7 @@ type questionCardInput struct {
 	Question       string              `json:"question"`
 	Details        string              `json:"details,omitempty"`
 	Critical       bool                `json:"critical,omitempty"`
+	RequirePasskey bool                `json:"require_passkey,omitempty"`
 	Class          *int                `json:"class,omitempty"`
 	ClassReason    string              `json:"class_reason,omitempty"`
 	Recommendation *CardRecommendation `json:"recommendation,omitempty"`
@@ -650,6 +666,14 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 		Recommendation: rec,
 		Options:        opts,
 		Evidence:       ev,
+	}
+	if in.RequirePasskey {
+		// Even reissuing identical wording is a new approval request.
+		revision, err := randomHexID(16)
+		if err != nil {
+			return QuestionCard{}, "", err
+		}
+		card.PasskeyRevision = revision
 	}
 	note := formatQuestionCardNote(card)
 	parsed, ok := parseNeedsMeQuestion(note)
@@ -922,6 +946,7 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 	recommendFlag := fs.Int("recommend", 0, "recommended option number (1-based)")
 	rationaleFlag := fs.String("rationale", "", "rationale for recommendation")
 	criticalFlag := fs.Bool("critical", false, "mark question critical")
+	passkeyFlag := fs.Bool("require-passkey", false, "require a fresh verified passkey for browser answers to this card")
 	prURLFlag := fs.String("pr-url", "", "PR URL evidence")
 	planDigestFlag := fs.String("plan-digest", "", "execution plan digest evidence")
 	var runURLFlags stringSliceFlag
@@ -977,6 +1002,9 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 		in.Recommendation = &CardRecommendation{Option: *recommendFlag, Rationale: *rationaleFlag}
 	} else if *rationaleFlag != "" && in.Recommendation != nil {
 		in.Recommendation.Rationale = *rationaleFlag
+	}
+	if *passkeyFlag {
+		in.RequirePasskey = true
 	}
 	if *criticalFlag {
 		in.Critical = true

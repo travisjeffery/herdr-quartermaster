@@ -1,0 +1,181 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPasskeyCardPolicyIsPerRevision(t *testing.T) {
+	in, err := parseQuestionCardInput([]byte(`{"question":"Choose a color","options":[{"label":"Red"},{"label":"Blue","description":"Sky sample","class":0}],"class":0,"require_passkey":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, note, err := buildQuestionCard(Config{}, "task-test", in, "", "", "", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, ok := parseTappableNeedsMeQuestion(note)
+	if !ok || !strings.HasPrefix(q.Hash, tapPasskeyHashPrefix) || q.Hash != card.Hash || !strings.Contains(q.String(), "Option 2 context: C0 Sky sample") {
+		t.Fatal("required revision missing from live question")
+	}
+	in.RequirePasskey = false
+	legacy, _, err := buildQuestionCard(Config{}, "task-test", in, "", "", "", time.Now())
+	if err != nil || len(legacy.Hash) != 8 || legacy.PasskeyRevision != "" {
+		t.Fatal("ordinary card did not retain legacy revision")
+	}
+	peer := tapIdentity{Device: "phone", NodeID: "test-node"}
+	for _, target := range []webAuthnApprovalTarget{{Kind: "question", Ref: legacy.Hash}, {Kind: "plan", Ref: card.Hash}, {Kind: "distill", Ref: card.Hash}} {
+		target.RequestNonce = "test-request"
+		if _, err := target.bindApprovalCaller(peer); err == nil {
+			t.Fatalf("unexpected remote assertion purpose for %s", target.Kind)
+		}
+	}
+}
+
+// The server, whois identities, card, clock, and enrolled authenticator are
+// isolated fixtures. No tailnet, browser session or physical key is used.
+func TestRemotePasskeyCard(t *testing.T) {
+	const phone = "100.64.0.2:55555"
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"accepted", 200}, {"no assertion", 403}, {"different choice", 403},
+		{"different text", 403}, {"another link", 403}, {"another device", 403},
+		{"expired challenge", 403}, {"reissued card", 409}, {"revoked key", 403},
+		{"removed device", 403}, {"no UV", 403}, {"no TLS", 403}, {"authoritative mode", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWebAuthnTapFixture(t)
+			s, clock := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true}, f.env(), nil)
+			peer, err := s.whois("100.64.0.2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.cfg.Devices = []string{peer.Device}
+			va := newVirtualAuthenticator(t, coseAlgES256)
+			key := enrollPasskeyViaHTTP(t, s, va, "test passkey")
+			// Remote confirmation doesn't enable or borrow a local unlock.
+			s.cfg.SelfHostWebAuthn = false
+			issue := func() QuestionCard {
+				t.Helper()
+				err := cardAskCmd(s.fullCfg, cardEnv{show: s.env.show, note: s.env.note, setStatus: s.env.setStatus, now: s.now}, []string{f.bead.ID, "--question", "Which test color?", "--option", "Red", "--option", "Blue", "--class", "0", "--require-passkey"}, nil, io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+				card, err := readQuestionCard(f.bead.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return card
+			}
+			card := issue()
+			link := func() string {
+				t.Helper()
+				token, _, err := mintTapTokenKind(s.secret, tapKindQuestion, card.Bead, card.Hash, tapChoiceFreeText, s.now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return token
+			}
+			token := link()
+			confirm := doWebAuthnReq(s, "GET", testWebAuthnOrigin+"/tap/"+token, nil, nil, phone)
+			if confirm.Code != 200 || !strings.Contains(confirm.Body.String(), "Per-choice passkey") || !strings.Contains(confirm.Body.String(), `data-passkey-card`) || !strings.Contains(confirm.Body.String(), "Answer 2. Blue") {
+				t.Fatal("missing exact-choice passkey form")
+			}
+			assertStrictHTMLNonceCSP(t, "phone confirmation", confirm)
+			raw, _ := json.Marshal(map[string]string{"kind": "tap", "token": token, "choice": "2", "text": "line one\nline two\n"})
+			rec := doWebAuthnReq(s, "POST", testWebAuthnOrigin+"/desk/auth/assertion/options", bytes.NewReader(raw), selfHostSameOriginHeaders(), phone)
+			var options struct {
+				ID        string                                             `json:"challenge_id"`
+				PublicKey struct{ Challenge, RPID, UserVerification string } `json:"publicKey"`
+			}
+			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &options) != nil || options.ID == "" || options.PublicKey.UserVerification != "required" || len(rec.Result().Cookies()) != 0 {
+				t.Fatalf("invalid phone options: HTTP %d", rec.Code)
+			}
+			flags := byte(webAuthnFlagUP | webAuthnFlagUV)
+			if tc.name == "no UV" {
+				flags = webAuthnFlagUP
+			}
+			assertion, err := json.Marshal(va.makeAssertion(t, options.PublicKey.Challenge, testAssertOpts{rpID: options.PublicKey.RPID, origin: testWebAuthnOrigin, flags: flags}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			origin, addr := testWebAuthnOrigin, phone
+			form := url.Values{"choice": {"2"}, "text": {"line one\r\nline two\r\n"}, "webauthn_challenge_id": {options.ID}, "webauthn_assertion": {string(assertion)}}
+			switch tc.name {
+			case "no assertion":
+				// The optional display cache is not the assurance policy.
+				if err := clearQuestionCard(card.Bead); err != nil {
+					t.Fatal(err)
+				}
+				form = url.Values{"choice": {"2"}}
+			case "different choice":
+				form.Set("choice", "1")
+			case "different text":
+				form.Set("text", "new text")
+			case "another link":
+				token = link()
+			case "another device":
+				other, _ := s.whois("100.64.0.3")
+				s.cfg.Devices = append(s.cfg.Devices, other.Device)
+				addr = "100.64.0.3:55555"
+			case "expired challenge":
+				clock.Add(int64(tapWebAuthnChallengeTTL/time.Second) + 1)
+			case "reissued card":
+				if next := issue(); next.Hash == card.Hash {
+					t.Fatal("reissue retained old revision")
+				}
+			case "revoked key":
+				if _, err := revokeTapPasskey(key, s.now()); err != nil {
+					t.Fatal(err)
+				}
+			case "removed device":
+				s.cfg.Devices = nil
+			case "no TLS":
+				origin = strings.Replace(origin, "https:", "http:", 1)
+			case "authoritative mode":
+				s.fullCfg.Authority.Mode = WorkAuthorityV2
+			}
+			headers := http.Header{"Origin": {origin}, "Content-Type": {"application/x-www-form-urlencoded"}, "Sec-Fetch-Site": {"same-origin"}}
+			post := func() int {
+				return doWebAuthnReq(s, "POST", origin+"/tap/"+token, strings.NewReader(form.Encode()), headers, addr).Code
+			}
+			spends := 0
+			consume := s.consume
+			s.consume = func(n string, exp, now time.Time) (bool, error) { spends++; return consume(n, exp, now) }
+			if got := post(); got != tc.want {
+				t.Fatalf("submit = %d, want %d", got, tc.want)
+			}
+			if tc.want != 200 {
+				if spends != 0 || f.bead.Status != StatusNeedsMe || strings.Contains(f.bead.Notes, "NEEDS_ME ANSWERED:") {
+					t.Fatal("unverified submission spent link or recorded answer")
+				}
+				if tc.name == "different text" {
+					form.Set("text", "line one\r\nline two\r\n")
+					if post() != http.StatusForbidden || spends != 0 {
+						t.Fatal("already consumed challenge accepted on still-live card")
+					}
+				}
+				return
+			}
+			for _, part := range []string{"NEEDS_ME ANSWERED: 2 Blue", "[" + card.Hash + "]", peer.Device, "verified passkey sha256:" + sha256HexString(key)[:24], "line one\nline two"} {
+				if !strings.Contains(f.bead.Notes, part) {
+					t.Errorf("missing accepted answer evidence %q", part)
+				}
+			}
+			if strings.Contains(f.bead.Notes, key) || strings.Contains(f.bead.Notes, token) || strings.Contains(f.bead.Notes, string(assertion)) {
+				t.Fatal("audit contains credential or bearer material")
+			}
+			if post() < 400 || spends != 1 || strings.Count(f.bead.Notes, "NEEDS_ME ANSWERED:") != 1 {
+				t.Fatal("duplicate submission not refused")
+			}
+		})
+	}
+}

@@ -584,6 +584,51 @@ tls = true
   the same host and port. Plaintext HTTP responses and `tls = false` never emit
   HSTS.
 
+## Per-choice passkeys on authorized phones
+
+In local-store mode, create a structured question with `card ask --require-passkey`
+(or `"require_passkey": true` in its input JSON) to require a fresh passkey for
+**all browser answers to that revision**, including text-only replies. Ordinary
+questions still show **Device-only confirmation** on an allowed phone. This is
+not a new login, enrollment route, permission to answer via chat, or a change
+to CLI/automation policy. It does not enable HTML answers in authoritative_v2.
+
+**Prerequisites:** Use the reviewed version for both card creation and the
+serving ticker, HTTPS on the configured tap hostname, an already authorized
+human-only device, and an active operator credential for that RP available to
+Safari (for example an operator-enrolled synced passkey). Enrollment remains
+the interactive self-host ceremony [below](#enrolling-listing-and-revoking-passkeys);
+there is no enrollment or unlock step on the phone. An unlock cookie is not
+proof for a choice. If verification is unavailable, do not switch to HTTP or
+reissue the decision without the requirement.
+
+**Real-device acceptance, after a separately reviewed install:** Use a new,
+harmless test task, not an outstanding operator request:
+
+```sh
+quartermaster card ask <new-test-task> --require-passkey --class 0 \
+  --question 'Which sample color?' --option Red --option Blue
+```
+
+1. In iPhone Safari, open Desk over HTTPS and open that question. Check the
+   live wording and **Per-choice passkey** notice. Choose Blue and optionally
+   add a test note. Preparing the choice does not answer it.
+2. Tap **Verify with passkey: Answer 2. Blue** and complete user verification.
+   **Change answer** or canceling the passkey sheet does not submit.
+3. Confirm the test task has exactly one answer for option 2, with the expected
+   text, revision, phone name, and verified credential fingerprint. Do not
+   export the note, link, or credential data. The repository tests exercise
+   the browser flow and a virtual authenticator offline, not physical Safari.
+
+The required revision is part of the signed question hash, including a new
+issuance ID even on identical wording. The one-use challenge binds the link,
+revision, actual choice, normalized text and authenticated device; verification
+checks the exact HTTPS origin, RP, UP and UV before spending the link. The
+final submit rereads the live question. Losing a cached structured card or
+omitting a form field cannot turn a required question into a device-only one.
+Do not serve outstanding required cards with an older binary that predates
+this policy.
+
 ## Opt-in self-host W3C WebAuthn passkey gate (`self_host_webauthn = true`)
 
 By default, requests originating from the host machine itself are strictly
@@ -610,9 +655,9 @@ self_host_webauthn = true
   `tls = true`. Self-host requests fail closed (`403`) whenever
   `self_host_webauthn` is false, `tls` is off, the request did not arrive over
   TLS, or zero active passkeys are enrolled.
-- **Remote devices unchanged:** Listed remote human-only `[tap] devices`
+- **Remote device authentication:** Listed remote human-only `[tap] devices`
   continue authenticating over HTTPS via `tailscale whois` without needing a
-  passkey. When `self_host_webauthn = true`, `devices` may also be left empty
+  passkey for viewing; passkey-required question cards add verification when answering. When `self_host_webauthn = true`, `devices` may also be left empty
   if only local passkey access is desired.
 - **Headless routes stay non-self-host:** `/v1/*`, `/tap-links/*`, and
   `/events` never accept self-host requests, even when `self_host_webauthn` is
