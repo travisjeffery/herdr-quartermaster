@@ -112,6 +112,7 @@ const storeUsage = `usage:
   quartermaster store wal push --archive-dir DIR PATH NAME   (the managed archive_command)
   quartermaster store restore [options] --file PATH [--into DIR] [--json]
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
+  quartermaster store migrate [options] [--user ROLE] [--json]
   quartermaster store import [options] [--from-beads DIR] [--from-state DIR] [--from-snapshot] [--dry-run|--verify-only] [--json]
   quartermaster store divergence [options] [--from-beads DIR] [--from-state DIR]
                                  [--from-snapshot] [--allow-domain DOMAIN,...]
@@ -976,6 +977,8 @@ func storeCmd(e storeOpsEnv, args []string) error {
 		return storeRestoreVerifyCmd(e, rest)
 	case "import":
 		return storeImportCmd(e, rest)
+	case "migrate":
+		return storeMigrateCmd(e, rest)
 	case "export-legacy":
 		return fmt.Errorf("%w: store export-legacy has been retired along with the legacy Dolt/MySQL Beads backend; use PostgreSQL backups (`quartermaster store backup` / `quartermaster store restore`)", store.ErrInvalidInput)
 	case "rollback-check":
