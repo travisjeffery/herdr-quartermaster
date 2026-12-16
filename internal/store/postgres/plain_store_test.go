@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -124,6 +125,23 @@ func TestMigrationPlainStoreUpgradesFromTen(t *testing.T) {
 	}
 	authDB.Close()
 
+	// An open restore barrier (with the connection limit its fence lowers)
+	// refuses the migration; once released, it applies and the limit resets.
+	if _, err := adminDB.Pool().Exec(ctx, `INSERT INTO qm_core.restore_barriers (id, state, reason, observed_incarnation, original_conn_limit)
+		VALUES ('rb-0123456789abcdef', 'fenced', 'operator_fence', '{}'::jsonb, -1)`); err != nil {
+		t.Fatalf("seed barrier: %v", err)
+	}
+	if _, err := adminDB.Pool().Exec(ctx, `ALTER DATABASE `+pgQuoteIdent(pg.database)+` CONNECTION LIMIT 7`); err != nil {
+		t.Fatalf("lower connection limit: %v", err)
+	}
+	if _, err := adminDB.Migrate(ctx); err == nil || !strings.Contains(err.Error(), "unreleased barrier") {
+		t.Fatalf("Migrate with an open barrier = %v, want the unreleased-barrier refusal", err)
+	}
+	if _, err := adminDB.Pool().Exec(ctx, `UPDATE qm_core.restore_barriers
+		SET state = 'released', released_at = now(), frontier_sha256 = repeat('a', 64), release_report = '{}'::jsonb`); err != nil {
+		t.Fatalf("release barrier: %v", err)
+	}
+
 	res, err := adminDB.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("upgrade Migrate: %v", err)
@@ -141,6 +159,10 @@ func TestMigrationPlainStoreUpgradesFromTen(t *testing.T) {
 	}
 	if authSchema || authRole || rls {
 		t.Fatalf("after upgrade: qm_auth=%v qm_authority=%v rls=%v; want all false", authSchema, authRole, rls)
+	}
+	var connLimit int
+	if err := adminDB.Pool().QueryRow(ctx, `SELECT datconnlimit FROM pg_database WHERE datname = current_database()`).Scan(&connLimit); err != nil || connLimit != -1 {
+		t.Fatalf("connection limit after upgrade = %d (%v), want -1", connLimit, err)
 	}
 
 	var tasks, notes, labels int

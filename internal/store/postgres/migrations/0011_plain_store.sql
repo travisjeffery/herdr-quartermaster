@@ -8,6 +8,22 @@
 --
 -- Every statement is idempotent so a cluster at any earlier migration can
 -- apply it, and data in qm_core is untouched.
+--
+-- An unreleased restore barrier means a restore is still being verified, so
+-- the migration refuses rather than drop it. The database connection limit a
+-- barrier fence lowers is reset to -1 by Migrate once this has applied (the
+-- database belongs to the bootstrap role, not qm_owner).
+
+-- 0. Refuse while a restore barrier is open.
+DO $$
+BEGIN
+    IF to_regclass('qm_core.restore_barriers') IS NOT NULL
+       AND EXISTS (SELECT 1 FROM qm_core.restore_barriers WHERE state <> 'released') THEN
+        RAISE EXCEPTION 'plain store migration refused: qm_core.restore_barriers has an unreleased barrier; release it with the previous build (store reopen release) first'
+            USING ERRCODE = '55000';
+    END IF;
+END
+$$;
 
 -- 1. Task lifecycle guard and row-level security.
 DROP TRIGGER IF EXISTS trg_tasks_guard_lifecycle ON qm_core.tasks;

@@ -259,14 +259,14 @@ type Config struct {
 // created by `quartermaster store init`. Legacy Dolt/MySQL Beads backends
 // ("legacy", "dolt", "mysql", "beads") are retired and rejected fail-closed.
 type StoreConfig struct {
-	Backend             string `toml:"backend"`
-	DataDir             string `toml:"data_dir"`
-	PGData              string `toml:"pgdata"`
-	ConfigDir           string `toml:"config_dir"`
-	BackupDir           string `toml:"backup_dir"`
-	SocketDir           string `toml:"socket_dir"`
-	Database            string `toml:"database"`
-	Port                int    `toml:"port"`
+	Backend   string `toml:"backend"`
+	DataDir   string `toml:"data_dir"`
+	PGData    string `toml:"pgdata"`
+	ConfigDir string `toml:"config_dir"`
+	BackupDir string `toml:"backup_dir"`
+	SocketDir string `toml:"socket_dir"`
+	Database  string `toml:"database"`
+	Port      int    `toml:"port"`
 	// AuthorityWitnessDir is deprecated and ignored: the store no longer has
 	// an authority witness. It is still accepted so older configs load.
 	AuthorityWitnessDir string `toml:"authority_witness_dir"`

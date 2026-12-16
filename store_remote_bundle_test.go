@@ -438,14 +438,15 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 		t.Fatalf("task show mismatch: %+v", gotTask)
 	}
 
-	// Task close is refused by CLI and by PostgreSQL qm_worker RLS/close-guard.
+	// Task close goes through the close checks of `quartermaster close`, which
+	// a level-0 task stops before any write.
 	for _, closeArgs := range [][]string{
 		{"close", createdTask.ID},
 		{"update", createdTask.ID, "--status", "closed"},
 		{"status", createdTask.ID, "closed"},
 	} {
-		if _, err := runTask(closeArgs...); !errors.Is(err, store.ErrCloseRequiresAuthority) {
-			t.Fatalf("task %v = %v, want ErrCloseRequiresAuthority", closeArgs, err)
+		if _, err := runTask(closeArgs...); err == nil || !strings.Contains(err.Error(), "not autonomous") {
+			t.Fatalf("task %v = %v, want the autonomy refusal", closeArgs, err)
 		}
 	}
 	ts, release, err := openTaskStore(ctx, Config{}, os.Getenv, storeBackendPG, "remote-claude")
@@ -497,11 +498,10 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 	if recallOut, err := runBDCompat("recall", "remote-mem", "--json"); err != nil || !strings.Contains(recallOut, `"learned over tls"`) {
 		t.Fatalf("bd-compat recall = %q, err=%v", recallOut, err)
 	}
-	if _, err := runBDCompat("close", bdTask.ID, "--reason", "nope"); !errors.Is(err, store.ErrCloseRequiresAuthority) {
-		t.Fatalf("bd-compat close = %v, want ErrCloseRequiresAuthority", err)
-	}
-	if _, err := runBDCompat("update", bdTask.ID, "--status", "closed"); !errors.Is(err, store.ErrCloseRequiresAuthority) {
-		t.Fatalf("bd-compat update --status closed = %v, want ErrCloseRequiresAuthority", err)
+	for _, closeArgs := range [][]string{{"close", bdTask.ID, "--reason", "nope"}, {"update", bdTask.ID, "--status", "closed"}} {
+		if _, err := runBDCompat(closeArgs...); err == nil || !strings.Contains(err.Error(), "not autonomous") {
+			t.Fatalf("bd-compat %v = %v, want the autonomy refusal", closeArgs, err)
+		}
 	}
 	if _, err := runBDCompat("sql", "SELECT 1"); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("bd-compat sql = %v, want ErrUnauthorized", err)

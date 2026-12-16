@@ -421,6 +421,13 @@ func (db *DB) migrateWith(ctx context.Context, migrations []Migration) (MigrateR
 			res.CurrentVersion = m.Version
 		}
 	}
+	if slices.Contains(res.Applied, 11) {
+		// Migration 11 dropped the restore barrier, so nothing will restore a
+		// connection limit a barrier fence lowered.
+		if _, err := conn.Exec(ctx, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT -1', current_database()); END $$`); err != nil {
+			return res, fmt.Errorf("reset database connection limit: %w", err)
+		}
+	}
 	if res.CurrentVersion >= 11 {
 		if _, err := conn.Exec(ctx, retireAuthoritySQL); err != nil {
 			return res, fmt.Errorf("retire qm_authority role: %w", err)

@@ -343,7 +343,10 @@ tasks live in the desktop's dedicated PostgreSQL cluster, and PostgreSQL's
 own roles bound what a worker may do: `qm_worker` reads and writes tasks,
 notes, labels, dependencies and memories, and cannot take another role or
 change the schema. Since the plain-store migration (11) there is no row-level
-security or close guard, so a remote worker can close tasks like a local one.
+security or close guard, and `qm_worker` deliberately has table-wide
+`INSERT`/`UPDATE` on `qm_core.tasks`, so a remote worker with a store bundle
+can close tasks like a local one (through `task close` and its checks). The
+SSH bd-proxy still refuses closes.
 Each host picks how it reaches tasks:
 
 ```toml

@@ -111,7 +111,7 @@ const storeUsage = `usage:
   quartermaster store wal push --archive-dir DIR PATH NAME   (the managed archive_command)
   quartermaster store restore [options] --file PATH [--into DIR] [--json]
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
-  quartermaster store migrate [options] [--user ROLE] [--json]
+  quartermaster store migrate [options] [--user ROLE] [--i-have-a-backup] [--json]
   quartermaster store install [options] [--no-start] [--json]
   quartermaster store uninstall [options] [--json]
   quartermaster store serve [options] [--postgres-bin PATH]
@@ -389,6 +389,9 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 	if port == 0 {
 		port = storeDefaultPort
 	}
+	if socketDir, port, err = storeEndpointFromMeta(p, cfgDir, f, socketDir, port); err != nil {
+		return storePaths{}, err
+	}
 
 	paths := storePaths{
 		DataDir:   dataDir,
@@ -407,6 +410,43 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 		return storePaths{}, err
 	}
 	return paths, nil
+}
+
+// storeEndpointFromMeta fills the socket directory and port that flags left
+// unset from the ones cluster.json in cfgDir records. A cluster.json outside
+// the default config directory that records neither must not reach the
+// default socket and port, which belong to the default (live) store: that is
+// an error rather than a silent fallback.
+func storeEndpointFromMeta(p platformEnv, cfgDir string, f storePathFlags, socketDir string, port int) (string, int, error) {
+	socketSet := strings.TrimSpace(f.socketDir) != ""
+	portSet := f.port != 0
+	if socketSet && portSet {
+		return socketDir, port, nil
+	}
+	meta, ok, err := loadStoreClusterMeta(filepath.Join(cfgDir, "cluster.json"))
+	if err != nil || !ok {
+		return socketDir, port, nil
+	}
+	defaulted := false
+	if !socketSet {
+		if d := strings.TrimSpace(meta.SocketDir); d != "" {
+			socketDir = d
+		} else {
+			defaulted = true
+		}
+	}
+	if !portSet {
+		if meta.Port != 0 {
+			port = meta.Port
+		} else {
+			defaulted = true
+		}
+	}
+	if defaulted && !storeSameCanonicalPath(cfgDir, filepath.Join(p.configBaseDir(), toolName, "pg")) {
+		return "", 0, fmt.Errorf("%w: the store config in %s records no socket directory or port; set [store] socket_dir and port (or --socket-dir and --port) for that cluster, or re-run `quartermaster store init` with them, rather than falling back to the default store at %s",
+			store.ErrInvalidInput, cfgDir, filepath.Join(socketDir, fmt.Sprintf(".s.PGSQL.%d", port)))
+	}
+	return socketDir, port, nil
 }
 
 // resolveStoreWALPaths fills the archiving fields from --archive-dir and the
@@ -877,6 +917,10 @@ type storeClusterMeta struct {
 	Database       string    `json:"database"`
 	OwnerUser      string    `json:"owner_user"`
 	CreatedAt      time.Time `json:"created_at"`
+	// SocketDir and Port are where the cluster listens, so a client that
+	// finds this file reaches this cluster and not the default one.
+	SocketDir string `json:"socket_dir,omitempty"`
+	Port      int    `json:"port,omitempty"`
 	// WALArchive is the continuous archiving set up by store init
 	// --archive-dir; absent when archiving is not configured.
 	WALArchive *storeWALArchiveConfig `json:"wal_archive,omitempty"`
@@ -1162,7 +1206,8 @@ func storeInitWith(e storeOpsEnv, pf storePathFlags, opts storeInitOptions) (sto
 		return storeInitResult{}, err
 	}
 
-	if !hasMeta || forceConfig || meta.PGData != paths.PGData || meta.Database != paths.Database || meta.PGMajor != bins.Major || !walCfg.equal(meta.WALArchive) {
+	if !hasMeta || forceConfig || meta.PGData != paths.PGData || meta.Database != paths.Database || meta.PGMajor != bins.Major || !walCfg.equal(meta.WALArchive) ||
+		meta.SocketDir != paths.SocketDir || meta.Port != paths.Port {
 		createdAt := meta.CreatedAt
 		if createdAt.IsZero() {
 			createdAt = e.Now().UTC()
@@ -1175,6 +1220,8 @@ func storeInitWith(e storeOpsEnv, pf storePathFlags, opts storeInitOptions) (sto
 			Database:       paths.Database,
 			OwnerUser:      osUser,
 			CreatedAt:      createdAt,
+			SocketDir:      paths.SocketDir,
+			Port:           paths.Port,
 			WALArchive:     walCfg,
 		}
 		raw, err := json.MarshalIndent(newMeta, "", "  ")

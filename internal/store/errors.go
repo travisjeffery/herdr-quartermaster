@@ -23,7 +23,7 @@ var (
 	ErrTerminal               = errors.New("already in terminal state")
 	ErrAlreadyAdmitted        = errors.New("already admitted")
 	ErrBusy                   = errors.New("resource busy")
-	ErrCloseRequiresAuthority = errors.New("closing a task requires the authority close gate")
+	ErrCloseRequiresAuthority = errors.New("a task closes through close (quartermaster close), not a status update")
 	ErrUnsupportedAuthority   = errors.New("unsupported authority backend")
 	ErrUnauthorized           = errors.New("not authorized")
 	ErrCursorInvalid          = errors.New("cursor invalid")
