@@ -139,6 +139,24 @@ func TestTaskUpdatesPrivateQueueOwnership(t *testing.T) {
 	if len(ss.PendingItems) != 1 || ss.PendingItems[0].Key != "ordinary" {
 		t.Fatal("reused sink inherited a private notice")
 	}
+
+	// The private sink keeps only notices for the episode that is still active.
+	detected := time.Now().UTC().Truncate(time.Second)
+	episodes := map[string]notifyEpisode{
+		"current":    {Active: true, Reason: "blocked", Detected: detected},
+		"superseded": {Active: true, Reason: "blocked", Detected: detected.Add(time.Minute)},
+		"reason":     {Active: true, Reason: "needs_me", Detected: detected},
+		"resolved":   {Active: false, Reason: "blocked", Detected: detected},
+	}
+	ss = notifySinkState{PendingRunner: []notifyPendingRunner{{Title: "runner"}}}
+	for _, bead := range []string{"current", "superseded", "reason", "resolved", "missing"} {
+		ss.PendingItems = append(ss.PendingItems, notifyPendingItem{Key: privatePendingPrefix + "episode:" + bead + ":blocked", Bead: bead, Reason: "blocked", At: detected})
+	}
+	ss.PendingItems = append(ss.PendingItems, notifyPendingItem{Key: "episode:current:blocked", Bead: "current", Reason: "blocked", At: detected})
+	filterPrivatePending(&ss, privateDesktopSink(), episodes)
+	if len(ss.PendingRunner) != 0 || len(ss.PendingItems) != 1 || ss.PendingItems[0].Bead != "current" || ss.PendingItems[0].Key != privatePendingPrefix+"episode:current:blocked" {
+		t.Fatalf("private queue: %+v", ss)
+	}
 }
 
 func TestTaskUpdatesSaveFailureReleasesCapacity(t *testing.T) {
@@ -160,23 +178,25 @@ func TestTaskUpdatesSaveFailureReleasesCapacity(t *testing.T) {
 func TestTaskUpdatesMilestoneOutcomes(t *testing.T) {
 	now := time.Now().UTC()
 	for _, tc := range []struct {
-		outcome, status, agent, want string
-		urgent, laterOK              bool
+		outcome, status, agent, want, later string
+		urgent                              bool
 	}{
-		{"blocked", StatusInProgress, "", "Apply: blocker reported; current block not confirmed", false, false},
-		{"blocked", StatusBlocked, "", "Apply: blocker reported; task or worker currently blocked", true, false},
-		{"blocked", StatusInProgress, "blocked", "Apply: blocker reported; task or worker currently blocked", true, false},
-		{"blocked", StatusBlocked, "", "Apply: earlier blocker reported", false, true},
-		{"blocked", StatusClosed, "", "Apply: earlier blocker reported", false, false},
-		{"warn", StatusInProgress, "", "Apply: warning reported", false, false},
-		{"info", StatusInProgress, "", "Apply: update reported", false, false},
-		{"ok", StatusInProgress, "", "Change applied", false, false},
+		{"blocked", StatusInProgress, "", "Apply: blocker reported; current block not confirmed", "", false},
+		{"blocked", StatusBlocked, "", "Apply: blocker reported; task or worker currently blocked", "", true},
+		{"blocked", StatusInProgress, "blocked", "Apply: blocker reported; task or worker currently blocked", "", true},
+		{"blocked", StatusBlocked, "", "Apply: earlier blocker reported", "ok", false},
+		// A repeated blocker supersedes the earlier report; only one is current.
+		{"blocked", StatusBlocked, "", "Apply: earlier blocker reported", "blocked", false},
+		{"blocked", StatusClosed, "", "Apply: earlier blocker reported", "", false},
+		{"warn", StatusInProgress, "", "Apply: warning reported", "", false},
+		{"info", StatusInProgress, "", "Apply: update reported", "", false},
+		{"ok", StatusInProgress, "", "Change applied", "", false},
 	} {
 		b := &cachedInboxBase{}
 		b.activity.beads = []Bead{{ID: "demo", Status: tc.status}}
 		ms := []inboxRowMilestone{{At: now.Add(-time.Minute).Format(time.RFC3339Nano), Phase: "applied", Status: tc.outcome}}
-		if tc.laterOK {
-			ms = append(ms, inboxRowMilestone{At: now.Format(time.RFC3339Nano), Phase: "applied", Status: "ok"})
+		if tc.later != "" {
+			ms = append(ms, inboxRowMilestone{At: now.Format(time.RFC3339Nano), Phase: "applied", Status: tc.later})
 		}
 		b.snap.Fleet = []inboxFleetThread{{Bead: "demo", AgentStatus: tc.agent, Milestones: ms}}
 		v := projectTaskUpdates(b, notifyFeedFile{}, now)

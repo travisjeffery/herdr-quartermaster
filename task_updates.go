@@ -55,12 +55,20 @@ var taskUpdatePhases = map[string]struct{ subject, success string }{
 
 // Phase names describe an activity, not its outcome. A blocked report is
 // historical evidence, actionable only when there is also a current blocker
-// and no later successful report for that phase. Never copy milestone prose.
+// and no later successful or blocked report for that phase. Never copy
+// milestone prose.
 func addTaskMilestones(row inboxFleetThread, status string, now time.Time, add func(taskUpdate)) {
-	lastOK := map[string]time.Time{}
+	lastOK, lastBlocked := map[string]time.Time{}, map[string]time.Time{}
 	for _, m := range row.Milestones {
-		if at, err := time.Parse(time.RFC3339Nano, m.At); err == nil && m.Status == "ok" && !at.After(now) && at.After(lastOK[m.Phase]) {
+		at, err := time.Parse(time.RFC3339Nano, m.At)
+		if err != nil || at.After(now) {
+			continue
+		}
+		if m.Status == "ok" && at.After(lastOK[m.Phase]) {
 			lastOK[m.Phase] = at
+		}
+		if m.Status == "blocked" && at.After(lastBlocked[m.Phase]) {
+			lastBlocked[m.Phase] = at
 		}
 	}
 	for _, m := range row.Milestones {
@@ -77,7 +85,7 @@ func addTaskMilestones(row inboxFleetThread, status string, now time.Time, add f
 			label = phase.subject + ": warning reported"
 		case "blocked":
 			switch {
-			case status == StatusClosed || lastOK[m.Phase].After(at):
+			case status == StatusClosed || lastOK[m.Phase].After(at) || lastBlocked[m.Phase].After(at):
 				label = phase.subject + ": earlier blocker reported"
 			case status == StatusBlocked || row.AgentStatus == "blocked":
 				label, urgent = phase.subject+": blocker reported; task or worker currently blocked", true
