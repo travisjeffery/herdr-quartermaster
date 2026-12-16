@@ -75,7 +75,7 @@ Optional `[desk]` settings in `config.toml` (defaults shown):
 [desk]
 daemon = false
 context_headroom_tokens = 0
-compact_at_tokens = 0  # 0: compact between turns past 150000 context tokens; negative: leave it to pi
+compact_at_tokens = 0  # 0: compact between turns past 100000 context tokens; negative: leave it to pi
 inbox_socket = false
 keybinds = "emacs"     # "emacs" (default), "vim", or "default"
 responses_only = true  # true (default): hide thinking & tool activity on startup; false: opt in to full activity

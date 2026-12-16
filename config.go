@@ -529,7 +529,7 @@ type DelegatedConfig struct {
 	ContextHeadroom int    `toml:"context_headroom_tokens"` // 0: min(8192, 20% of the effective window)
 	// CompactAtTokens is the context size past which the background
 	// coordinator's supervisor asks pi to compact between turns (default
-	// 150000; negative leaves compaction to pi's own threshold).
+	// 100000; negative leaves compaction to pi's own threshold).
 	CompactAtTokens int `toml:"compact_at_tokens"`
 	// DeskDir is the desk session's working directory (default
 	// <state>/desk): an absolute path or one starting with ~/.
@@ -566,7 +566,7 @@ type DeskConfig struct {
 	// accounting (0 uses the default reserve).
 	ContextHeadroom int `toml:"context_headroom_tokens"`
 	// CompactAtTokens is the context size past which the desk daemon asks
-	// pi to compact between turns (default 150000; negative leaves
+	// pi to compact between turns (default 100000; negative leaves
 	// compaction to pi's own threshold).
 	CompactAtTokens int `toml:"compact_at_tokens"`
 	// InboxSocket optionally lets the supervised desk daemon serve the

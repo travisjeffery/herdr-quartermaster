@@ -2165,7 +2165,7 @@ func (s *deskDaemon) compactDueLocked(now time.Time) bool {
 	s.compacting = true
 	s.compactor.lastAt = now
 	go func() {
-		after, err := requestPiCompact(p, piCompactTimeout)
+		after, err := requestPiCompact(p, piCompactTimeout, deskCompactInstructions)
 		s.mu.Lock()
 		if err == nil {
 			s.compactor.lastAfter = after

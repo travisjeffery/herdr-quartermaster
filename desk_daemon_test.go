@@ -1275,6 +1275,11 @@ func TestDeskDaemonCompactsPastBudgetBetweenTurns(t *testing.T) {
 	}
 	submit("inp-compact-1")
 	waitDeskCondition(t, "compaction after the turn", func() bool { return compacts() == 1 })
+	for _, rec := range env.readLog(t) {
+		if rec["type"] == "compact" && rec["customInstructions"] != deskCompactInstructions {
+			t.Fatalf("desk compaction instructions = %v", rec["customInstructions"])
+		}
+	}
 	submit("inp-compact-2")
 	// Inside the cooldown: the second settled turn does not compact again.
 	time.Sleep(300 * time.Millisecond)

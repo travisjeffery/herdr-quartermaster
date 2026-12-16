@@ -311,7 +311,7 @@ func (s *coordinatorExec) startCompactLocked(now time.Time) {
 	s.compactor.lastAt = now
 	p := s.proc
 	go func() {
-		after, err := requestPiCompact(p, piCompactTimeout)
+		after, err := requestPiCompact(p, piCompactTimeout, coordinatorCompactInstructions)
 		s.mu.Lock()
 		if err == nil {
 			s.compactor.lastAfter = after
