@@ -1316,6 +1316,12 @@ func (e *Engine) CommitCommandReport(ctx context.Context, req CommitCommandRepor
 			outErr = redactForTier(tier, NewError(CodeNotFound, nil, "obligation %s@%d not found", req.ObligationID, req.ObligationVersion), "not_found")
 			return outErr
 		}
+		// A Board-armed obligation version is reportable only through the
+		// board-report/1 profile, never through a generic digest-only challenge.
+		if boardArmedObligation(tx, obl.ObligationID, obl.Version) {
+			outErr = redactForTier(tier, boardProfileRequiredError(), "board_report_profile_required")
+			return outErr
+		}
 
 		// Wrong capability scope diagnostic for Tier (c) entitled authenticated operator (G8b Block 2)!
 		if req.OperatorProof != nil && req.OperatorProof.ClaimedScope != "" && req.OperatorProof.ClaimedScope != ScopeHumanCommandReport {

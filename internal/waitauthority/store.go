@@ -32,6 +32,11 @@ type StateSnapshot struct {
 	// DirectCloseKey). omitempty keeps state roots of installations without
 	// direct closes byte-identical to earlier releases.
 	DirectCloses map[string]*DirectCloseRecord `json:"direct_closes,omitempty"`
+	// Board command report state (profile board-report/1). omitempty keeps
+	// state roots of installations that never armed a Board wait unchanged.
+	BoardWaits      map[string]*BoardWaitRecord      `json:"board_waits,omitempty"`             // keyed by BoardWaitKey
+	BoardChallenges map[string]*BoardReportChallenge `json:"board_report_challenges,omitempty"` // keyed by challenge_id
+	BoardReports    map[string]*BoardReportRecord    `json:"board_reports,omitempty"`           // keyed by BoardWaitKey
 }
 
 func NewStateSnapshot(meta InstallationMeta) *StateSnapshot {
@@ -82,6 +87,15 @@ func (s *StateSnapshot) ensureMaps() {
 	}
 	if s.DirectCloses == nil {
 		s.DirectCloses = make(map[string]*DirectCloseRecord)
+	}
+	if s.BoardWaits == nil {
+		s.BoardWaits = make(map[string]*BoardWaitRecord)
+	}
+	if s.BoardChallenges == nil {
+		s.BoardChallenges = make(map[string]*BoardReportChallenge)
+	}
+	if s.BoardReports == nil {
+		s.BoardReports = make(map[string]*BoardReportRecord)
 	}
 }
 
@@ -188,6 +202,17 @@ type StoreTx interface {
 
 	GetDirectClose(key string) (*DirectCloseRecord, bool)
 	PutDirectClose(rec *DirectCloseRecord)
+
+	// Board command report state. Getters return copies.
+	GetBoardWait(key string) (*BoardWaitRecord, bool)
+	PutBoardWait(rec *BoardWaitRecord)
+	ListBoardWaits() []*BoardWaitRecord
+	GetBoardChallenge(challengeID string) (*BoardReportChallenge, bool)
+	PutBoardChallenge(rec *BoardReportChallenge)
+	ListBoardChallenges() []*BoardReportChallenge
+	GetBoardReport(key string) (*BoardReportRecord, bool)
+	PutBoardReport(rec *BoardReportRecord)
+	ListBoardReports() []*BoardReportRecord
 
 	// RecordProtectedLookup increments protected_lookups explicitly when needed.
 	RecordProtectedLookup()
@@ -546,4 +571,85 @@ func (t *MemTx) GetDirectClose(key string) (*DirectCloseRecord, bool) {
 
 func (t *MemTx) PutDirectClose(rec *DirectCloseRecord) {
 	t.state.DirectCloses[DirectCloseKey(rec.TaskID, rec.Incarnation)] = rec
+}
+
+func (t *MemTx) GetBoardWait(key string) (*BoardWaitRecord, bool) {
+	t.lookups++
+	rec, ok := t.state.BoardWaits[key]
+	if !ok {
+		return nil, false
+	}
+	cp := *rec
+	return &cp, true
+}
+
+func (t *MemTx) PutBoardWait(rec *BoardWaitRecord) {
+	cp := *rec
+	t.state.BoardWaits[rec.Key()] = &cp
+}
+
+func (t *MemTx) ListBoardWaits() []*BoardWaitRecord {
+	out := make([]*BoardWaitRecord, 0, len(t.state.BoardWaits))
+	for _, k := range sortedMapKeys(t.state.BoardWaits) {
+		cp := *t.state.BoardWaits[k]
+		out = append(out, &cp)
+	}
+	return out
+}
+
+func (t *MemTx) GetBoardChallenge(challengeID string) (*BoardReportChallenge, bool) {
+	t.lookups++
+	rec, ok := t.state.BoardChallenges[challengeID]
+	if !ok {
+		return nil, false
+	}
+	cp := *rec
+	return &cp, true
+}
+
+func (t *MemTx) PutBoardChallenge(rec *BoardReportChallenge) {
+	cp := *rec
+	t.state.BoardChallenges[rec.ChallengeID] = &cp
+}
+
+func (t *MemTx) ListBoardChallenges() []*BoardReportChallenge {
+	out := make([]*BoardReportChallenge, 0, len(t.state.BoardChallenges))
+	for _, k := range sortedMapKeys(t.state.BoardChallenges) {
+		cp := *t.state.BoardChallenges[k]
+		out = append(out, &cp)
+	}
+	return out
+}
+
+func (t *MemTx) GetBoardReport(key string) (*BoardReportRecord, bool) {
+	t.lookups++
+	rec, ok := t.state.BoardReports[key]
+	if !ok {
+		return nil, false
+	}
+	cp := *rec
+	return &cp, true
+}
+
+func (t *MemTx) PutBoardReport(rec *BoardReportRecord) {
+	cp := *rec
+	t.state.BoardReports[rec.WaitKey] = &cp
+}
+
+func (t *MemTx) ListBoardReports() []*BoardReportRecord {
+	out := make([]*BoardReportRecord, 0, len(t.state.BoardReports))
+	for _, k := range sortedMapKeys(t.state.BoardReports) {
+		cp := *t.state.BoardReports[k]
+		out = append(out, &cp)
+	}
+	return out
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }

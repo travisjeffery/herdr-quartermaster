@@ -195,6 +195,10 @@ func (s *AuthorityStore) RunTx(ctx context.Context, fn func(tx waitauthority.Sto
 }
 
 func (s *AuthorityStore) runTx(ctx context.Context, fn func(waitauthority.StoreTx) error, commit func(pgx.Tx, context.Context) error) error {
+	return s.runTxWith(ctx, func(stx waitauthority.StoreTx, _ pgx.Tx) error { return fn(stx) }, commit)
+}
+
+func (s *AuthorityStore) runTxWith(ctx context.Context, fn func(waitauthority.StoreTx, pgx.Tx) error, commit func(pgx.Tx, context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -231,7 +235,7 @@ func (s *AuthorityStore) runTx(ctx context.Context, fn func(waitauthority.StoreT
 		stagedSnap = snap
 		return nil
 	})
-	fnErr := fn(mtx)
+	fnErr := fn(mtx, tx)
 	s.totalProtectedLookups.Add(mtx.ProtectedLookups())
 	if fnErr != nil {
 		return fnErr
@@ -373,6 +377,7 @@ func authClearForFaultInjection(ctx context.Context, q authQuerier, installation
 		return fmt.Errorf("fault injection: disable triggers: %w", err)
 	}
 	for _, tbl := range []string{
+		"board_reports", "board_report_challenges", "board_wait_heads",
 		"audit_log", "outbox", "idempotency_keys", "cancellations", "deliveries",
 		"submissions", "challenges", "obligations", "used_child_instances",
 		"effect_slots", "receipts", "decisions", "targets", "close_proofs", "verifier_verdicts",
@@ -791,6 +796,7 @@ func authWriteEntities(ctx context.Context, q authQuerier, before, after *waitau
 		authWriteUsedChildren,
 		authWriteObligations,
 		authWriteChallenges,
+		authWriteBoard,
 		authWriteSubmissions,
 		authWriteDeliveries,
 		authWriteCancellations,
@@ -1523,7 +1529,7 @@ func authLoadSnapshot(ctx context.Context, q authQuerier, installationID string,
 		authLoadBeads, authLoadDecisions, authLoadReceipts, authLoadSubmissions, authLoadTargets,
 		authLoadDeliveries, authLoadEffectSlots, authLoadObligations, authLoadChallenges,
 		authLoadIdempotency, authLoadCancellations, authLoadAudit, authLoadOutbox, authLoadUsedChildren,
-		authLoadDirectCloses,
+		authLoadDirectCloses, authLoadBoard,
 	}
 	for _, load := range loaders {
 		if err := load(ctx, q, snap, lock); err != nil {
@@ -2072,6 +2078,8 @@ func authDescribeDiff(want, got *waitauthority.StateSnapshot) string {
 		{"cancellations", want.Cancellations, got.Cancellations}, {"audit", want.Audit, got.Audit},
 		{"outbox", want.Outbox, got.Outbox}, {"used_child_instances", want.UsedChildInstances, got.UsedChildInstances},
 		{"direct_closes", want.DirectCloses, got.DirectCloses},
+		{"board_waits", want.BoardWaits, got.BoardWaits}, {"board_report_challenges", want.BoardChallenges, got.BoardChallenges},
+		{"board_reports", want.BoardReports, got.BoardReports},
 	}
 	var diffs []string
 	for _, s := range sections {

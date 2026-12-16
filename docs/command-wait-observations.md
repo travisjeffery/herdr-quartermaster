@@ -15,3 +15,5 @@ The returned in-process sample is not an authorization token. Its `RecheckPresen
 **Availability and rollback:** there is no operator opt-in, flag, command or Board integration. No schema, grant, data or configuration changes; reverting the source change needs no migration. The reader never issues a challenge, records a result, answers a choice or sends a worker message.
 
 **Test:** `go test -count=1 ./internal/store/postgres -run '^TestObserveCommandWait$'` uses the package's disposable local PostgreSQL cluster (server binaries required). `TestCommandWaitBoundary` additionally uses an enrolled file witness on a separate test filesystem to distinguish a stale card, a same-value revert and an authority rollback. These are not checks against an installed store.
+
+The witnessed Board wait head that these observations lack is described in [Board command reports](board-command-reports.md).

@@ -108,6 +108,9 @@ type EngineConfig struct {
 	VerifyCalls *atomic.Int64
 	// IDGenerator optionally overrides random 12-hex ID minting in tests.
 	IDGenerator func(prefix string) string
+	// BoardReportPolicy supplies the storage owner's board-report/1 policy.
+	// Nil (the default) disables Board command reports.
+	BoardReportPolicy BoardReportPolicySource
 }
 
 // Engine is the transactional single-authority implementation of ApplyWait.
@@ -120,6 +123,7 @@ type Engine struct {
 	idGen             func(prefix string) string
 	forcedStopped     atomic.Bool
 	requireEnrollment bool
+	boardPolicySource BoardReportPolicySource
 }
 
 // NewEngine validates custody configuration and returns a new ApplyWait Engine.
@@ -141,6 +145,7 @@ func NewEngine(cfg EngineConfig, store StorageBackend, witness Witness, clock Cl
 		verifyCalls:       cfg.VerifyCalls,
 		idGen:             cfg.IDGenerator,
 		requireEnrollment: cfg.RequireWitnessEnrollment,
+		boardPolicySource: cfg.BoardReportPolicy,
 	}, nil
 }
 
@@ -715,6 +720,10 @@ func (e *Engine) IssueChallenge(ctx context.Context, req IssueChallengeRequest) 
 			}
 			if obl.Version != req.ObligationVersion {
 				outErr = redactForTier(tier, NewError(CodeInvalidTransition, nil, "obligation version mismatch"), "obligation_version_mismatch")
+				return outErr
+			}
+			if boardArmedObligation(tx, obl.ObligationID, obl.Version) {
+				outErr = redactForTier(tier, boardProfileRequiredError(), "board_report_profile_required")
 				return outErr
 			}
 			chg.BeadID = obl.BeadID

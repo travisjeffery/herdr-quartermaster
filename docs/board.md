@@ -149,7 +149,9 @@ tap server still refuses requests from this machine, including loopback.
   the worker. Reopen the question separately. The form is tied to the notes
   shown; changed notes, multiple or repeated commands in the current wait,
   and unclear sibling waits are not safe to report. No default result or
-  automatic retry is supplied.
+  automatic retry is supplied. On the PostgreSQL store the Board offers no
+  report action; the disabled-by-default authority path for structured waits
+  is described in [Board command reports](board-command-reports.md).
 - **Snooze (`z`):** available from the main board, Decision Queue, and Answer
   view (`1 2h · 2 4h · 3 1d · 4 3d · 5 1w · 0 clear · t custom`).
 

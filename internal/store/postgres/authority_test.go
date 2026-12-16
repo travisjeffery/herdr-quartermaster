@@ -119,6 +119,7 @@ func (c *authTestCluster) reset(t *testing.T) {
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	for _, stmt := range []string{
 		`SET LOCAL session_replication_role = replica`,
+		`DELETE FROM qm_auth.board_reports`, `DELETE FROM qm_auth.board_report_challenges`, `DELETE FROM qm_auth.board_wait_heads`,
 		`DELETE FROM qm_auth.audit_log`, `DELETE FROM qm_auth.outbox`, `DELETE FROM qm_auth.idempotency_keys`,
 		`DELETE FROM qm_auth.cancellations`, `DELETE FROM qm_auth.deliveries`, `DELETE FROM qm_auth.submissions`,
 		`DELETE FROM qm_auth.challenges`, `DELETE FROM qm_auth.obligations`, `DELETE FROM qm_auth.used_child_instances`,
