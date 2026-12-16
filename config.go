@@ -541,6 +541,11 @@ type DelegatedConfig struct {
 	// (docs/design/coordinator-per-task.md). Default 0: off, and every
 	// delegation goes to the one coordinator session as before.
 	TaskCoordinators int `toml:"task_coordinators"`
+	// ParkedOnMain leaves inbox items about a task with a parked delegation
+	// to the main coordinator session, as before, instead of resuming a
+	// task coordinator for that delegation (default false: resume). Only
+	// matters with task_coordinators above 0.
+	ParkedOnMain bool `toml:"parked_on_main"`
 	// DeskDir is the desk session's working directory (default
 	// <state>/desk): an absolute path or one starting with ~/.
 	DeskDir string `toml:"desk_dir"`

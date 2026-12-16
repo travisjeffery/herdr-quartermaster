@@ -182,27 +182,51 @@ It does not:
   can still act on a task a task coordinator owns. The main session is
   only told.
 - Follow up on parked work. Inbox items about a parked delegation go to
-  the main session, as today.
+  the main session, as today. (Phase 2 changes this.)
 - Look past task identity for conflicts.
 - Change the desk. Untasked delegations stay on the main session.
 
+## Phase 2: resume on demand (shipped)
+
+On by default with task coordinators; `[delegated] parked_on_main = true`
+turns it off.
+
+When inbox items arrive about a task that has no running task coordinator
+but has a parked delegation, the supervisor starts a task coordinator for
+that delegation instead of waking the main session. Its prompt
+(`[quartermaster.task-resume]`) carries the goal, the checkpoint the
+delegation parked with, and the new items. It replies done, blocked or
+needs_tj if the work is over, or leaves the delegation parked.
+
+- A resume is not a delivery. The delegation's receipt is already
+  accepted and does not move, so a resume can never deliver it twice.
+- It counts against `task_coordinators`. With no room, or while a pause
+  holds lanes back, the items go to the main session as before.
+- A queued delegation for the same task takes precedence; the items go to
+  the main session meanwhile.
+- If the resumed lane can't start, or pi refuses its prompt, the items go
+  to the main session in a notice of their own.
+- A task is not resumed within a minute of its last task coordinator
+  closing, so one whose own last actions raise inbox items can't restart
+  itself in a loop. Items in that minute go to the main session.
+- A resumed task coordinator that leaves the delegation running, not
+  parked or finished, hands it to the main session as a recovery notice,
+  like any other task coordinator.
+- `quartermaster coordinator status --json` marks it `"resumed": true`.
+
 ## Later phases
 
-1. **Resume on demand.** When inbox items arrive about a task with a
-   parked delegation, start a task coordinator with a brief from the
-   store: the delegation, its last checkpoint and the new items. This
-   moves most inbox work off the main session too.
-2. **Enforced ownership.** Move leases into Postgres (a task lease table
+1. **Enforced ownership.** Move leases into Postgres (a task lease table
    with holder, delegation and expiry). Check them in `dispatch`, `tell`,
    task close and `coordinator reply`, so only the owner acts on a task.
-3. **A resource graph.** Decide independence from more than task
+2. **A resource graph.** Decide independence from more than task
    identity: the repositories a task touches, its `## Boundaries`
    section, rollout targets and `lock:*` labels. Two delegations conflict
    when their resources overlap; conflicting ones serialize.
-4. **A router-only main session.** The desk gives every delegation a task,
+3. **A router-only main session.** The desk gives every delegation a task,
    so the main session only routes, and its context stays near the fixed
    prompt.
-5. **Metrics.** Record queue wait, turn time and tokens per task
+4. **Metrics.** Record queue wait, turn time and tokens per task
    coordinator in the report, to tune the cap.
 
 ## Turning it on
