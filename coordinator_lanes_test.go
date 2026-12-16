@@ -638,3 +638,43 @@ func TestTaskResourcesFromLabels(t *testing.T) {
 		t.Fatalf("lock names = %q", got)
 	}
 }
+
+func TestExecUntaskedLanesKeepTheMainSessionARouter(t *testing.T) {
+	h := laneHarness(t, 2)
+	h.opts.UntaskedLanes = true
+	h.start()
+	mainPID := execStatus(t).ChildPID
+	u := mustCreateDelegation(t, DelegationRequest{Goal: "a question with no task HOLD-u"})
+	a := mustCreateDelegation(t, DelegationRequest{Goal: "ship a HOLD-a", Bead: "t-a"})
+	mustEnqueue(t, u)
+	mustEnqueue(t, a)
+	key := untaskedLanePrefix + u.ID
+	execEventually(t, "both run in task coordinators", func() bool {
+		lu, okU := laneFor(t, key)
+		la, okA := laneFor(t, "t-a")
+		return okU && okA && lu.Busy && la.Busy
+	})
+	pu := h.deliveredBy(u.ID)
+	if len(pu) != 1 || pu[0] == mainPID {
+		t.Fatalf("untasked delegation went to %v, main pi %d: want its own task coordinator", pu, mainPID)
+	}
+	p := h.messagesTo(pu[0], "prompt")[0]
+	if !strings.Contains(p, "short session for delegation "+u.ID+" only") || !strings.Contains(p, "It names no task") || strings.Contains(p, "Focus bead") {
+		t.Fatalf("untasked lane prompt:\n%s", p)
+	}
+	if r, _ := loadCoordinatorExecReceipt(u.ID); r.Lane != key {
+		t.Fatalf("receipt lane = %q, want %q", r.Lane, key)
+	}
+	// It ends unreported: the main pi hears of it by reference, as recovery.
+	h.releaseHold("u")
+	execEventually(t, "the open untasked delegation goes to the main pi", func() bool {
+		n := recoveryNotices(h, mainPID)
+		return len(n) == 1 && strings.Contains(n[0], u.ID)
+	})
+	if got := h.deliveredBy(u.ID); len(got) != 1 {
+		t.Fatalf("untasked delegation delivered to %v", got)
+	}
+	parkDelegation(t, a.ID)
+	h.releaseHold("a")
+	execEventually(t, "every task coordinator ends", func() bool { return len(lanesNow(t)) == 0 })
+}
