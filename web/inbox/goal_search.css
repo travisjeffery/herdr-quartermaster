@@ -1,0 +1,44 @@
+.ga-find {
+  margin: .85rem 0;
+  padding: .85rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: .6rem;
+}
+.ga-find label {display: block; font-size: .85rem; font-weight: 600; min-width: 0}
+.ga-find-line, .ga-find-actions {display: flex; align-items: center; gap: .5rem; margin-top: .35rem}
+.ga-find input[type=search], .ga-find select {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: .5rem .6rem;
+  font: inherit;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: .4rem;
+  background: var(--surface);
+}
+.ga-find-line input {flex: 1}
+.ga-find-actions {gap: .8rem; flex-wrap: wrap; font-size: .8rem}
+.ga-find-help, .ga-find-match {font-size: .8rem; color: var(--muted); margin: .35rem 0 0}
+.ga-find-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+  gap: .6rem;
+  margin: .8rem 0;
+}
+.ga-find-fields select {display: block; width: 100%; margin-top: .2rem}
+.ga-find-fields .ga-find-check {display: flex; align-items: center; align-self: end; gap: .25rem; min-height: 2.4rem}
+.ga-find-count {font-weight: 650; margin: .85rem 0 .55rem}
+.ga-find-count span {font-weight: 400; font-size: .88rem; color: var(--muted)}
+.ga-find-hidden {padding: .65rem; background: var(--warn-bg); border-radius: .4rem; font-size: .87rem}
+.ga-find-hit h3 {font-size: 1rem; margin: 0}
+.ga-find-card summary {cursor: pointer; font-size: .85rem; font-weight: 550; color: var(--accent); padding: .45rem 0}
+.ga-find-card + .ga-find-card {border-top: 1px solid var(--border)}
+@media(max-width: 640px) {
+  .ga[data-scope=find] {scroll-margin-top: 7rem}
+  .ga-find {padding: .7rem}
+  .ga-find-line input, .ga-find-line button, .ga-find select, .ga-find-fields .ga-find-check {min-height: 2.75rem}
+  .ga-find-fields {grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem; margin: .6rem 0}
+  .ga-find-actions {gap: .6rem}
+  .ga-find-card summary {padding: .8rem 0}
+}

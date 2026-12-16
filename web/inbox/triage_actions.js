@@ -294,6 +294,18 @@
       return { status: resp.status, ok: resp.ok, body, raw };
     };
 
+    const isDraftOnly = (card) => card?.getAttribute?.('data-close-draft-only') === '1';
+
+    const questionsHeading = () => {
+      let found = null;
+      walkElements(doc?.getElementById?.('questions'), (node) => {
+        if (!found && node.tagName === 'H2' && node.parentNode?.classList?.contains?.('sec-head')) {
+          found = node;
+        }
+      });
+      return found;
+    };
+
     const findCardFor = (section, bead, container) => {
       // An answered question or filtered row may retain only its editor.
       // Keep that exact panel, even if the active list has been cleared.
@@ -315,6 +327,12 @@
           : doc?.getElementById?.('questions')) ||
         doc?.body;
       if (!scope) return null;
+      // Activity can retire a question without retiring its independent Close
+      // draft. Prefer that exact mounted panel, even over a newer question.
+      const retained = closeDrafts.get(draftKey(section, bead))?.card;
+      if (isDraftOnly(retained) && isDescendant(retained, scope) && findDirectInlinePanel(retained)) {
+        return retained;
+      }
       const attr = section === 'stale-triage' ? 'data-triage-bead' : 'data-question-bead';
       for (const node of findDescendantsByAttr(scope, attr)) {
         if (cleanText(node.getAttribute(attr)) === bead) {
@@ -355,6 +373,10 @@
       const existing = findDirectInlinePanel(card);
       if (existing && card && typeof card.removeChild === 'function') {
         card.removeChild(existing);
+      }
+      if (isDraftOnly(card)) {
+        card.parentNode?.removeChild(card);
+        return;
       }
       setTriggerExpanded(card, section, bead, false);
     };
@@ -399,6 +421,11 @@
       if (liveCard) {
         if (entry.card === liveCard && typeof entry.syncPanel === 'function') {
           entry.syncPanel();
+          // Disabling Confirm can drop keyboard focus onto the body. Don't
+          // steal it if the operator has already moved to another draft.
+          if (!unauthorized && isDraftOnly(liveCard) && doc.activeElement === doc.body) {
+            findDescendantsByAttr(liveCard, 'data-close-reason-input')[0]?.focus?.();
+          }
         } else {
           mountInlinePanel(liveCard, entry, false);
         }
@@ -421,20 +448,25 @@
       const key = draftKey(section, bead);
       const entry = closeDrafts.get(key);
       if (entry?.submitting) return;
-      const prevCard = entry?.card || null;
+      const card = findCardFor(section, bead) || entry?.card;
       if (entry) {
         entry.open = false;
         entry.card = null;
         entry.syncPanel = null;
       }
       closeDrafts.delete(key);
-      const card = findCardFor(section, bead) || prevCard;
-      if (card) {
-        removePanelFromCard(card, section, bead);
-        if (restoreFocus) {
-          const btn = findCloseButtonOnCard(card, section, bead);
-          btn?.focus?.();
-        }
+      if (!card) return;
+      removePanelFromCard(card, section, bead);
+      if (!restoreFocus) return;
+      if (!isDraftOnly(card)) {
+        findCloseButtonOnCard(card, section, bead)?.focus?.();
+        return;
+      }
+      // The original Close trigger left with the answered question.
+      const heading = questionsHeading();
+      if (heading) {
+        heading.tabIndex = -1;
+        heading.focus?.();
       }
     };
 

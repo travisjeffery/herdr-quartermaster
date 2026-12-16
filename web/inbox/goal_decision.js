@@ -88,6 +88,7 @@
         card.removeAttribute('data-question-bead');
         card.removeAttribute('data-question-revision');
         card.removeAttribute('data-filter-item');
+        card.dataset.closeDraftOnly = '1';
         card.replaceChildren(
             el('p', 'Question answered. Your separate close draft is unchanged.'), draft);
       } else

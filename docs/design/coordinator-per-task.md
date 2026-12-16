@@ -180,30 +180,121 @@ It does not:
 
 - Enforce the lease outside the supervisor. The main session or a worker
   can still act on a task a task coordinator owns. The main session is
-  only told.
+  only told. (Enforced ownership changes this for Layer 2.)
 - Follow up on parked work. Inbox items about a parked delegation go to
-  the main session, as today.
+  the main session, as today. (Phase 2 changes this.)
 - Look past task identity for conflicts.
 - Change the desk. Untasked delegations stay on the main session.
 
+## Phase 2: resume on demand (shipped)
+
+On by default with task coordinators; `[delegated] parked_on_main = true`
+turns it off.
+
+When inbox items arrive about a task that has no running task coordinator
+but has a parked delegation, the supervisor starts a task coordinator for
+that delegation instead of waking the main session. Its prompt
+(`[quartermaster.task-resume]`) carries the goal, the checkpoint the
+delegation parked with, and the new items. It replies done, blocked or
+needs_tj if the work is over, or leaves the delegation parked.
+
+- A resume is not a delivery. The delegation's receipt is already
+  accepted and does not move, so a resume can never deliver it twice.
+- It counts against `task_coordinators`. With no room, or while a pause
+  holds lanes back, the items go to the main session as before.
+- A queued delegation for the same task takes precedence; the items go to
+  the main session meanwhile.
+- If the resumed lane can't start, or pi refuses its prompt, the items go
+  to the main session in a notice of their own.
+- A task is not resumed within a minute of its last task coordinator
+  closing, so one whose own last actions raise inbox items can't restart
+  itself in a loop. Items in that minute go to the main session.
+- A resumed task coordinator that leaves the delegation running, not
+  parked or finished, hands it to the main session as a recovery notice,
+  like any other task coordinator.
+- `quartermaster coordinator status --json` marks it `"resumed": true`.
+
+## Metrics (shipped)
+
+Each task coordinator that closes appends a record to
+`<exec>/tasks/runs.jsonl`:
+- its task and delegation, and whether it was a resume
+- how long the work waited before it started: since the delegation was
+  queued, or since the first inbox item that resumed it
+- its turn time
+- the model calls, context and output tokens and cost in its session
+- the delegation's state at close, and whether it went back to the main
+  session
+
+`quartermaster coordinator metrics [--since 24h] [--json]` summarizes
+them: runs delivered and resumed, peak concurrency, and percentiles of
+wait, turn time, calls and tokens. A wait near zero with a peak well
+under the cap means the cap is not what holds work back.
+
+## Enforced ownership (shipped)
+
+While a task coordinator runs, a Layer 2 caller that is not that task
+coordinator is refused when it acts on the task:
+- `quartermaster dispatch`, `tell` and `close` on the task
+- `quartermaster coordinator reply` on the delegation it holds
+
+This covers the main coordinator session and the other task
+coordinators. The refusal names the owner and says the task's inbox
+updates go there. A task coordinator is told apart by
+`QUARTERMASTER_COORDINATOR_TASK`, which the supervisor sets on its pi.
+Workers, the desk and the operator are not fenced.
+
+The check reads the lane's existing lease file. A lease counts only while
+its pi is the process that took it, or for two minutes after it was taken
+if no pid was recorded yet, so a crashed task coordinator owns nothing.
+The lease stays a local file rather than moving to Postgres: the
+supervisor and every coordinator command run on one machine, so the file
+is authoritative. A Postgres lease table is worth it once coordinators
+run on more than one host.
+
+Not fenced yet: the MCP tools and `work` commands, and beads created
+under the task, which the main session has no reason to touch.
+
+## A resource graph (shipped)
+
+Task identity alone decided independence in phase 1. Now two task
+coordinators also conflict when their tasks share a resource: a
+`lock:<name>` label, or the same `rollout-target:<target>`. A queued
+delegation, or a resume, whose task shares a resource with a running
+task coordinator waits until it ends, even with room under the cap.
+`exec.task_coordinators[].resources` in `coordinator status --json`
+lists each running one's resources.
+
+- Resources are read from the task and reused for a minute.
+- A task that can't be read has no resources. Dispatch still enforces
+  `lock:*` for its workers, and failing closed here would leave the task
+  waiting for good.
+- Repositories are not resources. Workers use their own worktrees, and
+  most tasks share a repository, so serializing on one would undo the
+  parallelism. `## Boundaries` is prose; a task that must not overlap
+  another says so with a `lock:*` label.
+
+## A router-only main session (shipped, opt-in)
+
+With `[delegated] untasked_lanes = true`, a delegation that names no task
+runs in a task coordinator of its own too, keyed `delegation:<id>`, so the
+main session only routes: inbox wakes for tasks no task coordinator
+holds, recovery notices and dialog answers. Its context stays near the
+fixed prompt.
+
+The design first had the desk give every delegation a task. Keying the
+lane by the delegation does the same without a task for every quick
+question. If the work turns into a task, the task coordinator creates or
+finds it and dispatches there.
+
+It is off by default: a quick question loses the main session's
+accumulated context and pays a fresh session's fixed prompt. Compare
+`coordinator metrics` with the main session's per-wake cost to decide.
+
 ## Later phases
 
-1. **Resume on demand.** When inbox items arrive about a task with a
-   parked delegation, start a task coordinator with a brief from the
-   store: the delegation, its last checkpoint and the new items. This
-   moves most inbox work off the main session too.
-2. **Enforced ownership.** Move leases into Postgres (a task lease table
-   with holder, delegation and expiry). Check them in `dispatch`, `tell`,
-   task close and `coordinator reply`, so only the owner acts on a task.
-3. **A resource graph.** Decide independence from more than task
-   identity: the repositories a task touches, its `## Boundaries`
-   section, rollout targets and `lock:*` labels. Two delegations conflict
-   when their resources overlap; conflicting ones serialize.
-4. **A router-only main session.** The desk gives every delegation a task,
-   so the main session only routes, and its context stays near the fixed
-   prompt.
-5. **Metrics.** Record queue wait, turn time and tokens per task
-   coordinator in the report, to tune the cap.
+None planned. Candidates: a Postgres task lease once coordinators span
+hosts; fencing the MCP and `work` paths.
 
 ## Turning it on
 

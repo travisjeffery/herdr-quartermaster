@@ -833,7 +833,7 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 		return
 	}
-	activity := goalRequestFrom(r.URL.Query())
+	activity := goalRequestFrom(r.URL.Query(), s.tapBrowserOrigins()...)
 	if r.Method == http.MethodGet && r.Header.Get("Accept") == goalRowMedia {
 		base.writeGoalRow(w, activity, r.URL.Query().Get("activity_row"))
 		return
@@ -3206,7 +3206,9 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   {{if eq (len .Prompts) 0}}
     <div class="sec-empty">No workers blocked at a parsed approval prompt.</div>
   {{end}}
-  {{range .Prompts}}
+  {{range .Prompts}}{{template "promptCard" .}}{{end}}
+</section>
+{{end}}{{define "promptCard"}}
   <article class="card{{if .Countdown}} crit{{end}}">
     <div class="card-meta">
       {{template "taskBadgeLink" .Bead}}
@@ -3228,8 +3230,6 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
     </div>
     <div class="hint">Tapping opens a live re-read confirm page before answering (one-time links expire {{fmtTime .Expires}}).</div>
   </article>
-  {{end}}
-</section>
 {{end}}{{define "body_questions"}}
 <section id="questions">
   <div class="sec-head"><h2>Needs-Me Questions &amp; Cards{{if gt .Counts.ParkedQuestions 0}} — Active{{end}} ({{.Counts.Questions}})</h2></div>
@@ -3395,7 +3395,9 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   {{if eq (len .Plans) 0}}
     <div class="sec-empty">No checked execution plans awaiting {{.Viewer.As}} approval.</div>
   {{end}}
-  {{range .Plans}}
+  {{range .Plans}}{{template "planCard" .}}{{end}}
+</section>
+{{end}}{{define "planCard"}}
   {{$tone := planClassTone .Class}}
   <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}">
     <div class="card-meta">
@@ -3433,15 +3435,14 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       <a class="btn btn-primary" href="{{.ApprovePath}}">Review &amp; Approve Plan →</a>
     </div>
   </article>
-  {{end}}
-</section>
-
 {{end}}{{define "activity_proposals"}}<section id="proposals">
   <div class="sec-head"><h2>Distill Proposals ({{.Counts.Proposals}})</h2></div>
   {{if eq (len .Proposals) 0}}
     <div class="sec-empty">No pending post-mortem distillation proposals.</div>
   {{end}}
-  {{range .Proposals}}
+  {{range .Proposals}}{{template "proposalCard" .}}{{end}}
+</section>
+{{end}}{{define "proposalCard"}}
   {{$tone := planClassTone .Class}}
   <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}">
     <div class="card-meta">
@@ -3467,15 +3468,14 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       <a class="btn" href="{{.DismissPath}}">Dismiss</a>
     </div>
   </article>
-  {{end}}
-</section>
-
 {{end}}{{define "activity_ready"}}<section id="ready">
   <div class="sec-head"><h2>Ready-to-Merge PRs ({{.Counts.ReadyToMerge}})</h2></div>
   {{if eq (len .ReadyToMerge) 0}}
     <div class="sec-empty">No PRs currently in ready-to-merge state.</div>
   {{end}}
-  {{range .ReadyToMerge}}
+  {{range .ReadyToMerge}}{{template "readyCard" .}}{{end}}
+</section>
+{{end}}{{define "readyCard"}}
   <article class="card" data-ready-bead="{{.Bead}}">
     <div class="card-meta">
       {{template "taskBadgeLink" .Bead}}
@@ -3496,8 +3496,6 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{if .PRURL}}<a class="btn" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub ↗</a>{{end}}
     </div>
   </article>
-  {{end}}
-</section>
 {{end}}{{define "activity_pending_results"}}<div id="delegations-pending" class="delegations-pending{{if eq (len .HandoffResults) 0}} hidden{{end}}" role="region" aria-label="Pending delegation results">{{if gt (len .HandoffResults) 0}}<div class="delegations-pending-head"><div class="delegations-pending-title"><span>Pending delegation results</span><span id="delegations-pending-count" class="tag warn delegations-pending-badge" data-pending-count="{{len .HandoffResults}}">{{len .HandoffResults}}</span></div><button type="button" class="btn btn-xs delegations-ack-all-btn" data-desk-ack-all="1" aria-label="Acknowledge all {{len .HandoffResults}} pending delegation results"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack all</button></div><div class="handoff-list delegations-pending-list">{{range $i, $r := .HandoffResults}}<div class="handoff-row" data-handoff-id="{{$r.ID}}" data-handoff-kind="{{$r.Kind}}" data-handoff-state="{{$r.State}}"{{if $r.Bead}} data-handoff-bead="{{$r.Bead}}"{{end}}><div class="handoff-body"><div class="handoff-meta"><span class="tag{{if $r.Tone}} {{$r.Tone}}{{end}}">{{$r.State}}</span>{{if $r.Bead}}{{if taskPath $r.Bead}}<a class="tag mono task-id-link" href="{{taskPath $r.Bead}}" data-task-link="{{$r.Bead}}">{{$r.Bead}}</a>{{else}}<span class="tag mono">{{$r.Bead}}</span>{{end}}{{end}}<span class="handoff-id mono">{{$r.ID}}</span></div>{{if $r.Title}}<div class="handoff-title">{{$r.Title}}</div>{{end}}{{if or $r.Summary $r.Error}}<div class="handoff-summary-wrap"><div id="delegations-pending-summary-{{$i}}" class="handoff-summary-body">{{if $r.Summary}}<div class="handoff-summary handoff-summary-clamped">{{$r.Summary}}</div>{{end}}{{if $r.Error}}<div class="handoff-summary handoff-error err handoff-summary-clamped">{{$r.Error}}</div>{{end}}</div><button type="button" class="handoff-expand-btn" data-handoff-expand="{{$r.ID}}" aria-expanded="false" aria-controls="delegations-pending-summary-{{$i}}" aria-label="Expand summary for {{$r.ID}}">Show more</button></div>{{end}}</div><button type="button" class="btn btn-sm handoff-ack-btn" data-desk-ack="{{$r.ID}}" aria-label="Acknowledge {{$r.ID}}"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack</button></div>{{end}}</div>{{end}}</div>{{end}}{{define "body_delegations"}}    <section id="delegations">
       <div class="sec-head">
         <h2>Delegations (<span id="delegations-head-count">{{totalDelegations .FleetCounts}}</span>)</h2>

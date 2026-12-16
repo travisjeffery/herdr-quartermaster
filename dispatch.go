@@ -1279,7 +1279,7 @@ const (
 
 // coordinatorSubcommands are what `quartermaster coordinator <sub>` takes.
 // serve-exec is hidden: it is how startCoordinatorExec runs the supervisor.
-var coordinatorSubcommands = map[string]bool{"status": true, "ask": true, "reply": true, "restart": true, "serve-exec": true}
+var coordinatorSubcommands = map[string]bool{"status": true, "ask": true, "reply": true, "restart": true, "metrics": true, "serve-exec": true}
 
 // deskSubcommands are what `quartermaster desk <sub>` takes: the desk
 // session's side of the delegated CLI, coordinator status and ask under the
@@ -1339,13 +1339,15 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 		return coordinatorReplyCmd(cfg, env, args[1:], out)
 	case "restart":
 		return restartCoordinatorCmd(cfg, args[1:], out)
+	case "metrics":
+		return coordinatorMetricsCmd(args[1:], env.now(), out)
 	case "serve-exec":
 		if len(args) != 1 && !(len(args) == 3 && (args[1] == "resume" || args[1] == "fresh") && args[2] != "") {
 			return errors.New("usage: quartermaster coordinator serve-exec")
 		}
 		return serveCoordinatorExecCmd(cfg, args[1:])
 	}
-	return fmt.Errorf("unknown coordinator command %q (want status, ask, reply or restart)", args[0])
+	return fmt.Errorf("unknown coordinator command %q (want status, ask, reply, restart or metrics)", args[0])
 }
 
 // deskSubCmd runs `quartermaster desk status|ask|ack`: coordinator status
@@ -2093,6 +2095,13 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 		return errors.New(coordinatorReplyUsage)
 	}
 	id := strings.TrimSpace(pos[0])
+	getenv := env.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if err := delegationOwnershipFence(getenv, "coordinator reply", id); err != nil {
+		return err
+	}
 	now := env.now()
 	if set["result"] || *amend {
 		a := replyResultArgs{status: *status, result: *resultArg, by: *by, amend: *amend, set: set, now: now}
