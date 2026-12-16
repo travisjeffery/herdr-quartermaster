@@ -58,7 +58,7 @@ var errCardPasskeyRequired = errors.New("this card requires a fresh passkey for 
 // Apply at the live answer boundary, regardless of transport or actor. The
 // proof is process-local and comes only from a verified single-use challenge.
 func (q NeedsMeQuestion) checkAnswerProof(id, choice, text string, proof *verifiedTapApproval) error {
-	if !strings.HasPrefix(q.Hash, tapPasskeyHashPrefix) {
+	if !q.requiresPasskey() {
 		return nil
 	}
 	if proof == nil || proof.signer.ID == "" {
@@ -71,11 +71,16 @@ func (q NeedsMeQuestion) checkAnswerProof(id, choice, text string, proof *verifi
 	return nil
 }
 
-func (q NeedsMeQuestion) tapHash() string {
-	for _, line := range q.Lines {
-		if strings.HasPrefix(line, tapPasskeyRevisionLine) {
-			return tapPasskeyHashPrefix + sha256HexString(q.String())
-		}
+// Only the dedicated line immediately AFTER QUESTION: can mark a card.
+var tapPasskeyRevisionRE = regexp.MustCompile("^" + regexp.QuoteMeta(tapPasskeyRevisionLine) + " [0-9a-f]{32}$")
+
+func (q NeedsMeQuestion) requiresPasskey() bool {
+	return strings.HasPrefix(q.Hash, tapPasskeyHashPrefix)
+}
+
+func (q NeedsMeQuestion) tapHash(rawLines []string, questionIndex int) string {
+	if questionIndex >= 0 && questionIndex+1 < len(rawLines) && tapPasskeyRevisionRE.MatchString(rawLines[questionIndex+1]) {
+		return tapPasskeyHashPrefix + sha256HexString(q.String())
 	}
 	hashLines := q.Lines
 	if q.Class != "" {
@@ -214,7 +219,7 @@ func parseFreeTextNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	if len(q.Lines) == 0 {
 		return NeedsMeQuestion{}, false
 	}
-	q.Hash = q.tapHash()
+	q.Hash = q.tapHash(after, qIdx)
 	return q, true
 }
 
@@ -319,7 +324,7 @@ func parseNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	if len(q.Lines) == 0 {
 		return NeedsMeQuestion{}, false
 	}
-	q.Hash = q.tapHash()
+	q.Hash = q.tapHash(lines[:at], start)
 	return q, true
 }
 
@@ -577,14 +582,8 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 		msg = fmt.Sprintf("answered %s: %d %s; the bead is in_progress", id, o.Number, o.Label)
 		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.Number, o.Label, q.Summary())
 	}
-	if err := env.note(id, note); err != nil {
-		return "", fmt.Errorf("noting the answer on %s failed: %w", id, err)
-	}
-	if env.setStatus == nil {
-		return "", errors.New("the answer is noted but this process cannot set bead status")
-	}
-	if err := env.setStatus(id, StatusInProgress); err != nil {
-		return "", fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", id, err)
+	if err := env.recordQuestion(b, note); err != nil {
+		return "", err
 	}
 	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalNeedsMe, Bead: id, Class: -1, Text: note}); err != nil {
 		return "", fmt.Errorf("answered, but journaling it failed: %w", err)
@@ -682,14 +681,8 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	noteLine1 := fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, by, via)
 	noteLine2 := fmt.Sprintf("%s answered %q: %d. %s — %s", prefix, shortTitle(q.Summary(), 80), o.Number, shortTitle(o.Label, 60), reasonText)
 	note := noteLine1 + "\n" + noteLine2
-	if err := env.note(id, note); err != nil {
-		return "", fmt.Errorf("noting the answer on %s failed: %w", id, err)
-	}
-	if env.setStatus == nil {
-		return "", errors.New("the answer is noted but this process cannot set bead status")
-	}
-	if err := env.setStatus(id, StatusInProgress); err != nil {
-		return "", fmt.Errorf("the answer is noted on %s but returning it to in_progress failed: %w", id, err)
+	if err := env.recordQuestion(b, note); err != nil {
+		return "", err
 	}
 	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalNeedsMe, Bead: id, Class: effectiveClass, Text: noteLine1}); err != nil {
 		return "", fmt.Errorf("answered, but journaling it failed: %w", err)

@@ -993,6 +993,37 @@ func (s *TaskStore) Unclaim(ctx context.Context, id string) error {
 	})
 }
 
+// CommitQuestionAnswer records an answer and resumes exactly the needs_me
+// task snapshot reviewed by the caller. Keep AddNote's advisory-lock order;
+// status changes contend on the task row and note appends on the advisory lock.
+func (s *TaskStore) CommitQuestionAnswer(ctx context.Context, id string, updatedAt time.Time, expectedNotes, actor, note string) error {
+	if updatedAt.IsZero() || note == "" {
+		return store.ErrInvalidInput
+	}
+	return s.withTx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('qm_task_notes:' || $1, 0))`, id); err != nil {
+			return mapPGError(err, "lock question notes")
+		}
+		tag, err := tx.Exec(ctx, `UPDATE qm_core.tasks SET status = 'in_progress', updated_at = now()
+			WHERE id = $1 AND status = 'needs_me' AND updated_at = $2`, id, updatedAt)
+		if err != nil {
+			return mapPGError(err, "guard question transition")
+		}
+		if tag.RowsAffected() != 1 {
+			return store.ErrConflict
+		}
+		notes, err := s.queryNotes(ctx, tx, "WHERE task_id = $1", id)
+		if err != nil {
+			return err
+		}
+		if store.FormatTaskNotes(notes) != expectedNotes {
+			return store.ErrConflict
+		}
+		_, err = s.addNoteTx(ctx, tx, id, s.actorOr(actor), note)
+		return err
+	})
+}
+
 // SetStatus moves a non-closed task to a non-closed status.
 func (s *TaskStore) SetStatus(ctx context.Context, id, status string) error {
 	status = strings.TrimSpace(status)

@@ -138,7 +138,7 @@ func newFakeQuestion(agentStatus string) *fakeQuestion {
 }
 
 func (f *fakeQuestion) env() promptEnv {
-	return promptEnv{
+	e := promptEnv{
 		show:  func(string) (Bead, error) { return f.bead, nil },
 		agent: func(string, string) (*Agent, error) { return f.agent, nil },
 		read:  func(string, string) (string, error) { return "nothing on screen", nil },
@@ -153,6 +153,8 @@ func (f *fakeQuestion) env() promptEnv {
 		sleep:     func(time.Duration) {},
 		level:     func(string) (int, string) { return 0, "" },
 	}
+	e.commitAnswer = fixtureAnswerWriter(e)
+	return e
 }
 
 func testQuestionTapServer(t *testing.T, f *fakeQuestion, device string) *tapServer {
@@ -887,6 +889,7 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 				return lvl, why
 			},
 		}
+		env.commitAnswer = fixtureAnswerWriter(env)
 		return env, &notes, &told
 	}
 

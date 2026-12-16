@@ -628,9 +628,13 @@ revision, actual choice, normalized text and authenticated device; verification
 checks the exact HTTPS origin, RP, UP and UV before spending the link. The
 final submit rereads the live question. Losing a cached structured card or
 omitting a form field cannot turn a required question into a device-only one.
-This is an answer policy, not an OS or database privilege boundary. Local-store
-notes and status are separate writes, not a transactional decision ledger.
-It cannot attest arbitrary edits or status changes by a principal who can
+Answers commit against the stored `needs_me` revision. PostgreSQL appends the
+answer and changes status in one transaction; legacy bd requires revision-guarded
+updates. If its guarded append succeeds but the subsequent guarded status change
+conflicts, the saved note stays on its original revision and no worker is prompted.
+A store that cannot confirm the revision must not report a successful answer.
+This is an answer policy, not an OS or database privilege boundary. It cannot
+attest arbitrary edits or status changes by a principal who can
 administer the task store, or authorize separate prompts, plans or workflows
 on the same task. Keep existing administrative controls; do not serve
 outstanding required cards with an older binary that predates the policy.

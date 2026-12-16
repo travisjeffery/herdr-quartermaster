@@ -192,6 +192,9 @@ func evaluateNeedsMeGateWithSnap(cfg Config, b Bead, maxClass int, auto autonomy
 		_, cn := extractNoteClass(b.Notes)
 		return nil, needsMeGateNotStructured, cn
 	}
+	if q.requiresPasskey() {
+		return nil, needsMeGatePasskey, q.ClassN
+	}
 	if q.isCritical() || extractNoteCritical(b.Notes) {
 		return nil, needsMeGateCritical, q.ClassN
 	}
@@ -709,6 +712,8 @@ func refuseReasonForIneligibleResume(reason string) string {
 	switch reason {
 	case needsMeGateRunCommand:
 		return "cannot resume coordinator for a RUN: command — human execution is required"
+	case needsMeGatePasskey:
+		return errCardPasskeyRequired.Error()
 	case needsMeGateCritical:
 		return "cannot resume coordinator for a CRITICAL card — explicit human confirmation is required"
 	case deskReasonLayer2Dialog:

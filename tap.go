@@ -1128,7 +1128,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 	}
 	nonce := newTapCSPNonce()
 	var webAuthnJS template.JS
-	passkeyCard := strings.HasPrefix(q.Hash, tapPasskeyHashPrefix)
+	passkeyCard := q.requiresPasskey()
 	if ident.SelfHost || passkeyCard {
 		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
 	}

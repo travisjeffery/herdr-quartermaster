@@ -2835,19 +2835,10 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	note := formatJobNeedsMeAnswerNote(chosenOpt, req.FreeText, req.Why, qSummary, qHash, effectiveBy, via, autoPrefix)
-	if env.Note != nil {
-		if err := env.Note(beadID, note); err != nil {
-			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, Class: effClass, Level: -1, Result: resultFailed, Why: err.Error()})
-			_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: -1, Why: "noting answer failed: " + err.Error()})
-			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
-		}
-	}
-	if env.SetStatus != nil {
-		if err := env.SetStatus(beadID, StatusInProgress); err != nil {
-			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, Class: effClass, Level: -1, Result: resultFailed, Why: err.Error()})
-			_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: -1, AuditNote: note, Why: "returning bead to in_progress failed: " + err.Error()})
-			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
-		}
+	if err := pEnv.recordQuestion(b, note); err != nil {
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, Class: effClass, Level: -1, Result: resultFailed, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: -1, Why: err.Error()})
+		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	_ = appendJournal(journalRecord{At: env.clock().UTC(), Kind: journalNeedsMe, Bead: beadID, Class: effClass, Text: note})
 

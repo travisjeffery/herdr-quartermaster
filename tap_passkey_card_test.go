@@ -40,9 +40,27 @@ func TestPasskeyCardPolicyIsPerRevision(t *testing.T) {
 	}
 }
 
+func TestPasskeyCardMetadataNotQuestionProse(t *testing.T) {
+	const marker = "Tap passkey revision: 0123456789abcdef0123456789abcdef"
+	for _, title := range []string{marker, "Tap passkey revision: explain the change"} {
+		for _, suffix := range []string{"", "\nOPTIONS:\n1. Red\n2. Blue\nCLASS: 0"} {
+			q, ok := parseTappableNeedsMeQuestion("QUESTION: " + title + suffix)
+			if !ok || q.requiresPasskey() || len(q.Hash) != 8 {
+				t.Fatal("ordinary title forced passkey policy")
+			}
+		}
+	}
+	for _, line := range []string{"Tap passkey revision: prose", "Details: " + marker, marker + " extra"} {
+		q, ok := parseNeedsMeQuestion("QUESTION: Sample\n" + line + "\nOPTIONS:\n1. Red\n2. Blue")
+		if !ok || q.requiresPasskey() {
+			t.Fatal("ordinary context forced passkey policy")
+		}
+	}
+}
+
 func TestPasskeyCardNonAttestingAnswers(t *testing.T) {
 	h := newJobTestHarness(t, 5)
-	in, err := parseQuestionCardInput([]byte(`{"question":"Which sample?","options":[{"label":"Red"},{"label":"Blue"}],"class":0,"require_passkey":true}`))
+	in, err := parseQuestionCardInput([]byte(`{"question":"Which sample?","options":[{"label":"Red"},{"label":"Blue"}],"class":6,"recommendation":{"option":1},"require_passkey":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +81,14 @@ func TestPasskeyCardNonAttestingAnswers(t *testing.T) {
 	}
 	if gate, why, _ := evaluateNeedsMeGate(h.cfg, b, 5); gate != nil || why != needsMeGatePasskey {
 		t.Fatal("marked question eligible for unattended answer")
+	}
+	snap := autonomySnapshot{}
+	if wait := evaluateTaskAutonomyWait(h.cfg, b, snap, false); wait.CanResume || wait.Reason != needsMeGatePasskey {
+		t.Fatal("Desk projection offered a resume for a marked wait")
+	}
+	server := &tapServer{fullCfg: h.cfg}
+	if _, why, code := server.verifyResumeEligibilityLocked(autonomyEnv{}, b, snap, validatedDeskAutonomy{}, h.now); code != http.StatusConflict || why != errCardPasskeyRequired.Error() {
+		t.Fatalf("marked wait resume validation: %d %s", code, why)
 	}
 	j, err := submitJob(JobRequest{Verb: JobVerbAnswer, Target: b.ID, Choice: "1", By: h.cfg.operatorName(), Class: -1}, "test-choice", h.now)
 	if err != nil {
@@ -97,7 +123,7 @@ func TestRemotePasskeyCard(t *testing.T) {
 	}{
 		{"accepted", 200}, {"no assertion", 403}, {"different choice", 403},
 		{"different text", 403}, {"another link", 403}, {"another device", 403},
-		{"expired challenge", 403}, {"reissued card", 409}, {"revoked key", 403},
+		{"expired challenge", 403}, {"reissued card", 409}, {"commit conflict", 409}, {"revoked key", 403},
 		{"removed device", 403}, {"no UV", 403}, {"no TLS", 403}, {"authoritative mode", 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -125,6 +151,14 @@ func TestRemotePasskeyCard(t *testing.T) {
 				return card
 			}
 			card := issue()
+			// Exercise the same conditional writer the real bd-backed tap uses,
+			// including a storage revision conflict after verification.
+			f.bead.answerRevision = "1"
+			db := &fakeRunBD{task: &f.bead, revision: 1, note: s.env.note}
+			if tc.name == "commit conflict" {
+				db.beforeUpdate = func(string) { db.revision++ }
+			}
+			s.env.commitAnswer = func(b Bead, note string) error { return commitBDQuestion(db.run, b, note) }
 			link := func() string {
 				t.Helper()
 				token, _, err := mintTapTokenKind(s.secret, tapKindQuestion, card.Bead, card.Hash, tapChoiceFreeText, s.now())
@@ -203,7 +237,11 @@ func TestRemotePasskeyCard(t *testing.T) {
 				t.Fatalf("submit = %d, want %d", got, tc.want)
 			}
 			if tc.want != 200 {
-				if spends != 0 || f.bead.Status != StatusNeedsMe || strings.Contains(f.bead.Notes, "NEEDS_ME ANSWERED:") {
+				wantSpends := 0
+				if tc.name == "commit conflict" {
+					wantSpends = 1
+				} // valid assertion, but no answer committed
+				if spends != wantSpends || f.bead.Status != StatusNeedsMe || strings.Contains(f.bead.Notes, "NEEDS_ME ANSWERED:") {
 					t.Fatal("unverified submission spent link or recorded answer")
 				}
 				if tc.name == "different text" {

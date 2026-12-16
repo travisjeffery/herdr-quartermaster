@@ -208,6 +208,7 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 		},
 	}
 
+	pEnv.commitAnswer = fixtureAnswerWriter(pEnv)
 	f := testFleet()
 	f.beads[0] = beadState
 	env := f.env()

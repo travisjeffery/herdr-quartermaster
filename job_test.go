@@ -125,6 +125,7 @@ func (h *jobTestHarness) env() JobEnv {
 		},
 	}
 
+	pEnv.commitAnswer = fixtureAnswerWriter(pEnv)
 	return JobEnv{
 		Cfg:       h.cfg,
 		Show:      h.show,

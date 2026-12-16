@@ -42,8 +42,8 @@ func evaluateNeedsMeGate(cfg Config, b Bead, maxClass int) (*needsMeGate, string
 	if !ok {
 		return nil, needsMeGateNotStructured, ""
 	}
-	if err := q.checkAnswerProof(b.ID, "", "", nil); err != nil {
-		return nil, needsMeGatePasskey, err.Error()
+	if q.requiresPasskey() {
+		return nil, needsMeGatePasskey, errCardPasskeyRequired.Error()
 	}
 	if q.isCritical() {
 		return nil, needsMeGateCritical, ""
