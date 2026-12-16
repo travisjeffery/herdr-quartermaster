@@ -54,7 +54,7 @@ func newJobTestHarness(t *testing.T, globalLevel int) *jobTestHarness {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", t.TempDir())
-	cfg := defaultConfig()
+	cfg := strictGateConfig() // the dial as written, no fast gate floor
 	cfg.Autonomy.Level = globalLevel
 	cfg.Autonomy.Max = 7
 	return &jobTestHarness{

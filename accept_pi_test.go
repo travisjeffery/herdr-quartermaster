@@ -186,7 +186,7 @@ func TestValidatePiVerdict(t *testing.T) {
 }
 
 func TestPiVerifierCloseRoundsAndCache(t *testing.T) {
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Verifier.Backend = "pi"
 	f := &fakeClose{bead: noPRBead(), outs: []string{passOut}}
 	// A legacy pass cannot bypass the pi backend. Nor can a worker's note.
@@ -325,7 +325,7 @@ func TestPiVerifierTimeoutKillsHelpers(t *testing.T) {
 
 func TestOversizeVerifierSummaryCannotPoisonJournal(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Verifier.Backend = "pi"
 	out := `VERDICT {"verdict":"pass","criteria":[{"criterion":"run green","pass":true,"evidence":"` + strings.Repeat("<", verifierSummaryLimit) + `"}]}`
 	f := &fakeClose{bead: noPRBead(), outs: []string{out}}
@@ -359,7 +359,7 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 		"bad_evidence_digest": `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"e1","evidence_digest":"bad"},{"criterion":"lint clean","pass":true,"evidence":"e2"}]}`,
 	}
 
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Verifier.Backend = "pi"
 	for name, raw := range defects {
 		res, err := parseVerdict(raw)
@@ -997,7 +997,7 @@ func TestPiVerifierFallbackOnModelNotFoundAtStartup(t *testing.T) {
 }
 
 func TestPiVerifierFallbackAuditInCloseNoteAndJournal(t *testing.T) {
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Verifier = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}
 	audit := piAttemptAuditPrefix + "family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh class=quota duration=1ms result=infra_failure\n" +
 		piAttemptAuditPrefix + "family=astra model=openai-codex/gpt-6.3-astra effort=xhigh duration=2ms result=verdict\n"
@@ -1033,7 +1033,7 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 	dir := stubPiSequence(t)
 	writePiListing(t, dir, piFamilyListing)
 
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Repo = dir
 	cfg.Verifier = VerifierConfig{
 		Backend:       "pi",
@@ -1133,7 +1133,7 @@ func TestPiVerifierAuthoritativeContextDigestBindsModelFamilies(t *testing.T) {
 	deliverableDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte("deliverable-pi-families"))
 	bundleDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte("bundle-pi-families"))
 
-	cfgExpected := defaultConfig()
+	cfgExpected := strictGateConfig()
 	cfgExpected.Verifier = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}
 	expectedCtx := authoritativeVerifierContextDigest("pi", cfgExpected.Verifier, verifierPrompt(cfgExpected, bead))
 
@@ -1150,7 +1150,7 @@ func TestPiVerifierAuthoritativeContextDigestBindsModelFamilies(t *testing.T) {
 	} {
 		t.Run("mismatch_"+name, func(t *testing.T) {
 			eng, store, clock, _, ingress := newV2AuthCTestEngine(t, base, seed)
-			cfg := defaultConfig()
+			cfg := strictGateConfig()
 			cfg.Verifier = verifierCfg
 			f := &fakeClose{bead: bead, outs: []string{goodPass}}
 			env := f.env()

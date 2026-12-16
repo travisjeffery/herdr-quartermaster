@@ -20,6 +20,9 @@ const (
 
 	DirectCloseEvalOperator = "operator_eval"
 	DirectCloseEvalVerified = "verified_pass"
+	// DirectCloseEvalSkipped is a non-operator close that the CLI's fast gate
+	// mode admitted without running the verifier.
+	DirectCloseEvalSkipped = "verifier_skipped"
 )
 
 // DirectCloseRecord is one task close admitted outside the wait protocol (the
@@ -58,8 +61,12 @@ type DirectCloseRequest struct {
 	// Operator selects direct_local_operator/operator_eval/not_run; otherwise
 	// standalone_verifier_cli/verified_pass/pass.
 	Operator bool
-	Actor    string
-	Reason   string
+	// VerifierSkipped (non-operator only) selects
+	// standalone_verifier_cli/verifier_skipped/not_run: fast gate mode closed
+	// the task without running the verifier.
+	VerifierSkipped bool
+	Actor           string
+	Reason          string
 }
 
 func validDirectCloseTaskID(id string) bool {
@@ -91,8 +98,11 @@ func (e *Engine) CommitDirectClose(ctx context.Context, req DirectCloseRequest) 
 		return nil, perr
 	}
 	mode, eval, verifier := DirectCloseModeVerifier, DirectCloseEvalVerified, string(VerifierPass)
-	if req.Operator {
+	switch {
+	case req.Operator:
 		mode, eval, verifier = DirectCloseModeOperator, DirectCloseEvalOperator, string(VerifierNotRun)
+	case req.VerifierSkipped:
+		eval, verifier = DirectCloseEvalSkipped, string(VerifierNotRun)
 	}
 	var (
 		out           *DirectCloseRecord

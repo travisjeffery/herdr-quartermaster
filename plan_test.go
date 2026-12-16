@@ -196,7 +196,7 @@ type planCLI struct {
 
 func newPlanCLI(t *testing.T, labels ...string) *planCLI {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	return &planCLI{t: t, cfg: defaultConfig(), bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: labels}}
+	return &planCLI{t: t, cfg: strictGateConfig(), bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: labels}}
 }
 
 func (c *planCLI) run(by string, ttl time.Duration, args ...string) (string, error) {

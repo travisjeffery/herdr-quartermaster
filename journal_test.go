@@ -81,6 +81,7 @@ func TestBudgetSpent(t *testing.T) {
 func TestCheckBudgetAndBreaker(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
+	cfg.Gates.Mode = gateModeStrict
 	cfg.Autonomy.Budget = BudgetConfig{Applies: 1}
 	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:7"}}}
 	check := func(o autonomyOpts) error {

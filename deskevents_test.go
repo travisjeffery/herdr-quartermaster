@@ -199,6 +199,7 @@ func deskByKey(t *testing.T) map[string]DeskEventItem {
 func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
+	cfg.Gates.Mode = gateModeStrict
 	start := t0
 	promptAfter := cfg.promptDebounce() + cfg.escalatePromptAfter()
 	working := needsMeThread("working-1", "RUN: make deploy")
@@ -526,6 +527,7 @@ func keysOf[V any](m map[string]V) []string {
 func TestReconcileDeskEventsClearsResolvedDecisions(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
+	cfg.Gates.Mode = gateModeStrict
 	question := needsMeThread("q-1", structuredQuestion(6, true, false))
 	prompt := promptThread("p-1", "h-1", "")
 	run := needsMeThread("r-1", "RUN: make deploy")

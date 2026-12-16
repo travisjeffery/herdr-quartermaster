@@ -2393,7 +2393,9 @@ type closeEnv struct {
 	// closeWithBy optionally overrides close with caller actor metadata so
 	// guarded Postgres closes record direct_local_operator vs
 	// standalone_verifier_cli close proofs under qm_authority.
-	closeWithBy func(id, reason, by string) error
+	// verifierSkipped marks a non-operator close that fast gate mode let
+	// through without the verifier, so its close proof says so.
+	closeWithBy func(id, reason, by string, verifierSkipped bool) error
 
 	// preflightClose optionally runs a strictly read-only authority and witness
 	// readiness check before closeBead writes VERIFY notes, invokes the
@@ -2435,7 +2437,7 @@ func liveCloseEnv(cfg Config) closeEnv {
 	return closeEnv{
 		show:  bd.Show,
 		close: legacyClose,
-		closeWithBy: func(id, reason, by string) error {
+		closeWithBy: func(id, reason, by string, verifierSkipped bool) error {
 			rt, pg, err := openRuntimePG(context.Background())
 			if err != nil {
 				return err
@@ -2443,7 +2445,7 @@ func liveCloseEnv(cfg Config) closeEnv {
 			if !pg {
 				return legacyClose(id, reason)
 			}
-			return rt.closeTaskAsAuthority(context.Background(), id, reason, by, cfg.isOperator(by))
+			return rt.closeTaskAsAuthorityMode(context.Background(), id, reason, by, cfg.isOperator(by), verifierSkipped)
 		},
 		preflightClose: func(b Bead, by string) error {
 			rt, pg, err := openRuntimePG(context.Background())
@@ -2881,8 +2883,10 @@ func verifyRounds(recs []journalRecord, id string, since time.Time) (fails int, 
 // closeBead is `quartermaster close <bead> --reason R [--by WHO]`, the close
 // path that keeps a worker from certifying its own bead. Under V2-Auth there
 // is zero PR-note exemption (verifierScope/verifierScopeFor deleted): every
-// non-operator close requires a fresh bound independent read-only verifier
-// passing universal 1:1 per-criterion coverage across every backend.
+// non-operator close of a strict-gated bead (Config.gateStrict) requires a
+// fresh bound independent read-only verifier passing universal 1:1
+// per-criterion coverage across every backend. In fast gate mode the
+// verifier is skipped and the close notes and seals that it was not run.
 func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) error {
 	if strings.TrimSpace(reason) == "" {
 		return errors.New("close needs --reason \"<what shipped and how it was verified>\"")
@@ -2922,9 +2926,15 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 			fmt.Fprintf(w, "note %s: %v\n", id, err)
 		}
 	}
-	if cfg.isOperator(by) {
+	verifierSkipped := false
+	switch {
+	case cfg.isOperator(by):
 		note(fmt.Sprintf("VERIFY: skipped [%s] %s closed it as the evaluator (%s)", by, by, why))
-	} else {
+	case !cfg.gateStrict(b):
+		// Fast gate mode: the close goes ahead on the worker's reason alone.
+		verifierSkipped = true
+		note(fmt.Sprintf("VERIFY: skipped [%s] fast gate mode (%s not run; label %s or set [gates] mode = %q to require it)", by, why, LabelGateStrict, gateModeStrict))
+	default:
 		if err := verify(cfg, env, b, reason, why, note, w); err != nil {
 			return err
 		}
@@ -2946,7 +2956,7 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 	}
 	var closeErr error
 	if env.closeWithBy != nil {
-		closeErr = env.closeWithBy(id, reason, by)
+		closeErr = env.closeWithBy(id, reason, by, verifierSkipped)
 	} else {
 		closeErr = env.close(id, reason)
 	}

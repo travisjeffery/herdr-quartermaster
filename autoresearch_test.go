@@ -157,6 +157,8 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 	}
 
 	cfg := hostsConfig()
+
+	cfg.Gates.Mode = gateModeStrict
 	cfg.Autonomy.Level = 5
 	cfg.Autonomy.Max = 7
 	cfg.Autoresearch = AutoresearchConfig{
@@ -336,7 +338,7 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 
 func TestAutoresearchReviewLoopSuppressionAndResumption(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	headSHA := strings.Repeat("a", 40)
 
@@ -715,6 +717,7 @@ func TestAutoresearchCLIAndInboxRunnerSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := defaultConfig()
+	cfg.Gates.Mode = gateModeStrict
 
 	// prepare -> status -> verify passes; tampering a frozen file causes verify to fail closed.
 	var buf bytes.Buffer

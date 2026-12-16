@@ -253,6 +253,7 @@ func testCouncilConfig() Config {
 func TestCouncilStartFanOutAutonomyAndDuplicateRefusal(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := testCouncilConfig()
+	cfg.Gates.Mode = gateModeStrict
 	target := Bead{
 		ID:          "task-100",
 		Title:       "Design distributed rate limiter",
@@ -277,6 +278,7 @@ func TestCouncilStartFanOutAutonomyAndDuplicateRefusal(t *testing.T) {
 	t.Run("enforces class 3 for next bead and class 5 for unselected bead", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		c4 := testCouncilConfig()
+		c4.Gates.Mode = gateModeStrict
 		c4.Autonomy.Level = 4
 
 		unsel := Bead{ID: "task-unsel", Title: "Unselected plan", Status: StatusOpen, Priority: 2}

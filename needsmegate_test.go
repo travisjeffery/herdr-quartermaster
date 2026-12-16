@@ -13,6 +13,7 @@ import (
 func TestNeedsMeGateSharedByInboxRunnerAndDesk(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig() // standing level 4
+	cfg.Gates.Mode = gateModeStrict
 	// The desk keeps for the operator what no one else may answer at the
 	// standing maximum; give the inbox runner the same ceiling.
 	maxClass := maxStanding

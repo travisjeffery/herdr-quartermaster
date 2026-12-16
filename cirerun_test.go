@@ -623,7 +623,7 @@ func TestCIRerunAutonomyGating(t *testing.T) {
 	}
 
 	// Case 1: bead with autonomy:2 below default min_level=3 -> must NOT rerun or suppress.
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	beadLow := Bead{ID: "task-low", Title: "Low autonomy", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
 	prev := snapshot(ciThread(beadLow, prPending), Snapshot{}, now)
 	thLow := ciThread(beadLow, prFail)
@@ -648,7 +648,7 @@ func TestCIRerunAutonomyGating(t *testing.T) {
 	}
 
 	// Case 3: custom min_level=5 blocks an L4 bead.
-	cfgStrict := defaultConfig()
+	cfgStrict := strictGateConfig()
 	cfgStrict.CIRerun.MinLevel = intPtr(5)
 	beadL4 := Bead{ID: "task-l4", Title: "L4 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:4"}}
 	prevL4 := snapshot(ciThread(beadL4, prPending), Snapshot{}, now)
@@ -879,6 +879,7 @@ exit 0
 
 	now := time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC)
 	cfg := defaultConfig()
+	cfg.Gates.Mode = gateModeStrict
 	cfg.Repo = t.TempDir()
 	cfg.GHSeconds = 30
 	cfg.IdleSeconds = 0

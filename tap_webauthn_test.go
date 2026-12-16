@@ -2085,7 +2085,7 @@ func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 					cp.Labels = slices.Clone(b.Labels)
 					return cp, nil
 				},
-				closeWithBy: func(id, reason, by string) error {
+				closeWithBy: func(id, reason, by string, _ bool) error {
 					beadMu.Lock()
 					defer beadMu.Unlock()
 					beads[id].Status = StatusClosed

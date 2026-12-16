@@ -714,7 +714,7 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 		{
 			name: "forge none",
 			cfg: func() Config {
-				c := defaultConfig()
+				c := strictGateConfig()
 				c.Repo = gitlabRepo
 				c.Forge = forgeNone
 				return c
@@ -723,7 +723,7 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 		{
 			name: "forge auto non-GitHub repo",
 			cfg: func() Config {
-				c := defaultConfig()
+				c := strictGateConfig()
 				c.Repo = gitlabRepo
 				c.Forge = forgeAuto
 				return c

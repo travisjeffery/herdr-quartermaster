@@ -4,6 +4,11 @@
 beads that have post-merge rollout steps (`rolling-out` or Actions runs noted)
 or no authored PR.
 
+The verifier runs only for strict-gated tasks: with the default `[gates] mode
+= "fast"`, a close skips it unless the task is labelled `gate:strict` or
+`[gates] mode = "strict"` is set (see
+[Gate mode](configuration.md#gate-mode)).
+
 By default, the verifier runs in **strict** mode (`mode = "strict"`): it checks
 local repository files, `git`, `gh`, read-only `bd` (`BD_READONLY=1`, routed
 through `quartermaster bd-compat` under the PostgreSQL store), and `kubectl

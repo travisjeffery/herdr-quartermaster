@@ -53,7 +53,7 @@ func TestClosePRNoteNoExemption(t *testing.T) {
 	b := noPRBead()
 	b.Notes = "PR: https://github.com/o/r/pull/71"
 	f := &fakeClose{bead: b, outs: []string{passOut}}
-	if err := closeBead(defaultConfig(), f.env(), b.ID, "merged", "worker", io.Discard); err != nil {
+	if err := closeBead(strictGateConfig(), f.env(), b.ID, "merged", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.prompts) != 1 || f.closed != "merged" || !hasNote(f.notes, "VERIFY: pass [verifier]") {
@@ -429,7 +429,7 @@ func hasNote(notes []string, prefix string) bool {
 
 func TestClosePass(t *testing.T) {
 	f := &fakeClose{bead: noPRBead(), outs: []string{passOut}}
-	if err := closeBead(defaultConfig(), f.env(), "backend-ab12", "audited", "worker", io.Discard); err != nil {
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "audited", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if f.closed != "audited" || !hasNote(f.notes, "VERIFY: pass [verifier]") || !hasNote(f.notes, "AUTO: [worker L4 C3] close") {
@@ -448,14 +448,14 @@ func TestClosePass(t *testing.T) {
 func TestCloseFailReturnsToWorkerThenEscalates(t *testing.T) {
 	f := &fakeClose{bead: noPRBead(), outs: []string{failOut, failOut}}
 	var out strings.Builder
-	err := closeBead(defaultConfig(), f.env(), "backend-ab12", "audited", "worker", &out)
+	err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "audited", "worker", &out)
 	if !errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != "" {
 		t.Fatalf("round 1: err=%v closed=%q status=%q", err, f.closed, f.status)
 	}
 	if !strings.Contains(out.String(), "run green — run 123 failed") || !hasNote(f.notes, "VERIFY: fail [verifier] round 1/2") {
 		t.Fatalf("round 1 should hand back the failing criteria: %s %q", out.String(), f.notes)
 	}
-	err = closeBead(defaultConfig(), f.env(), "backend-ab12", "audited", "worker", io.Discard)
+	err = closeBead(strictGateConfig(), f.env(), "backend-ab12", "audited", "worker", io.Discard)
 	if !errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != StatusNeedsMe {
 		t.Fatalf("round 2: err=%v closed=%q status=%q", err, f.closed, f.status)
 	}
@@ -467,8 +467,8 @@ func TestCloseFailReturnsToWorkerThenEscalates(t *testing.T) {
 
 func TestCloseFailThenPassResetsRounds(t *testing.T) {
 	f := &fakeClose{bead: noPRBead(), outs: []string{failOut, passOut}}
-	_ = closeBead(defaultConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard)
-	if err := closeBead(defaultConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err != nil || f.closed != "r" {
+	_ = closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard)
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err != nil || f.closed != "r" {
 		t.Fatalf("err=%v closed=%q", err, f.closed)
 	}
 	if fails, _ := verifyRounds(f.journal, "backend-ab12", time.Time{}); fails != 0 {
@@ -477,7 +477,7 @@ func TestCloseFailThenPassResetsRounds(t *testing.T) {
 }
 
 func TestCloseRetryBoundConfigurable(t *testing.T) {
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Verifier.MaxRounds = 1
 	f := &fakeClose{bead: noPRBead(), outs: []string{failOut}}
 	if err := closeBead(cfg, f.env(), "backend-ab12", "r", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.status != StatusNeedsMe {
@@ -489,7 +489,7 @@ func TestClosePRNotedBeadStillRunsVerifier(t *testing.T) {
 	b := noPRBead()
 	b.Notes = "PR: https://github.com/o/r/pull/7"
 	f := &fakeClose{bead: b, outs: []string{passOut}}
-	if err := closeBead(defaultConfig(), f.env(), b.ID, "merged", "worker", io.Discard); err != nil {
+	if err := closeBead(strictGateConfig(), f.env(), b.ID, "merged", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if f.closed != "merged" || len(f.prompts) != 1 || len(f.journal) != 1 || !hasNote(f.notes, "VERIFY: pass") {
@@ -502,7 +502,7 @@ func TestCloseWithoutAcceptanceSection(t *testing.T) {
 	b.Description = "Investigate why the thing is slow and write it up."
 	out := `VERDICT {"verdict":"pass","derived":true,"criteria":[{"criterion":"write-up exists","pass":true,"evidence":"docs/x.md"},{"criterion":"root cause identified","pass":true,"evidence":"trace in docs/x.md"}]}`
 	f := &fakeClose{bead: b, outs: []string{out}}
-	if err := closeBead(defaultConfig(), f.env(), b.ID, "written up", "worker", io.Discard); err != nil {
+	if err := closeBead(strictGateConfig(), f.env(), b.ID, "written up", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(f.prompts[0], "Derive 2-4 checkable criteria") {
@@ -520,7 +520,7 @@ func TestCloseRollingOutRemovesLabel(t *testing.T) {
 	b.Labels = []string{LabelRollingOut}
 	b.Notes = "PR: https://github.com/o/r/pull/7"
 	f := &fakeClose{bead: b, outs: []string{passOut}}
-	if err := closeBead(defaultConfig(), f.env(), b.ID, "rolled out", "worker", io.Discard); err != nil {
+	if err := closeBead(strictGateConfig(), f.env(), b.ID, "rolled out", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.prompts) != 1 || f.labels[LabelRollingOut] || f.closed == "" {
@@ -533,7 +533,7 @@ func TestCloseRollingOutRemovesLabel(t *testing.T) {
 
 func TestCloseByTJSkipsVerifier(t *testing.T) {
 	f := &fakeClose{bead: noPRBead()}
-	if err := closeBead(defaultConfig(), f.env(), "backend-ab12", "TJ checked", "TJ", io.Discard); err != nil {
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "TJ checked", "TJ", io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if f.closed == "" || len(f.prompts) != 0 || !hasNote(f.notes, "VERIFY: skipped [TJ]") {
@@ -543,22 +543,22 @@ func TestCloseByTJSkipsVerifier(t *testing.T) {
 
 func TestCloseRefusals(t *testing.T) {
 	f := &fakeClose{bead: noPRBead(), denied: true}
-	if err := closeBead(defaultConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); !errors.Is(err, errNotAutonomous) || len(f.prompts) != 0 {
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); !errors.Is(err, errNotAutonomous) || len(f.prompts) != 0 {
 		t.Fatalf("below the dial: err=%v", err)
 	}
-	if err := closeBead(defaultConfig(), (&fakeClose{bead: noPRBead()}).env(), "backend-ab12", " ", "worker", io.Discard); err == nil {
+	if err := closeBead(strictGateConfig(), (&fakeClose{bead: noPRBead()}).env(), "backend-ab12", " ", "worker", io.Discard); err == nil {
 		t.Fatal("want an error without a reason")
 	}
 	// A verifier that fails to run spends no round and closes nothing.
 	f = &fakeClose{bead: noPRBead(), runErr: errors.New("claude: not found")}
-	if err := closeBead(defaultConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err == nil || f.closed != "" || len(f.journal) != 0 {
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err == nil || f.closed != "" || len(f.journal) != 0 {
 		t.Fatalf("err=%v closed=%q journal=%v", err, f.closed, f.journal)
 	}
 	// Exit-0 verifier output failure carrying stderr spends a round and surfaces
 	// the diagnostic in both stdout and the VERIFY: fail note.
 	f = &fakeClose{bead: noPRBead(), runErr: errors.Join(errVerifierOutput, errors.New(`verifier gave no VERDICT line (empty output) (stderr: tool required "command" permission)`))}
 	var diagOut strings.Builder
-	if err := closeBead(defaultConfig(), f.env(), "backend-ab12", "r", "worker", &diagOut); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != 1 {
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", &diagOut); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != 1 {
 		t.Fatalf("err=%v closed=%q journal=%v", err, f.closed, f.journal)
 	}
 	if !strings.Contains(diagOut.String(), `tool required "command" permission`) || !strings.Contains(f.notes[0], `tool required "command" permission`) {
@@ -581,7 +581,7 @@ func TestClosePreflightRefusalLeavesZeroNotesAndLabels(t *testing.T) {
 			return origEnforce(b, by)
 		}
 		env.preflightClose = func(Bead, string) error { return preflightErr }
-		err := closeBead(defaultConfig(), env, b.ID, "verified", "human", io.Discard)
+		err := closeBead(strictGateConfig(), env, b.ID, "verified", "human", io.Discard)
 		if !errors.Is(err, errAuthorityStopped) {
 			t.Fatalf("err = %v, want errAuthorityStopped", err)
 		}
@@ -600,7 +600,7 @@ func TestClosePreflightRefusalLeavesZeroNotesAndLabels(t *testing.T) {
 			return origEnforce(b, by)
 		}
 		env.preflightClose = func(Bead, string) error { return preflightErr }
-		err := closeBead(defaultConfig(), env, b.ID, "verified", "worker", io.Discard)
+		err := closeBead(strictGateConfig(), env, b.ID, "verified", "worker", io.Discard)
 		if !errors.Is(err, errAuthorityStopped) {
 			t.Fatalf("err = %v, want errAuthorityStopped", err)
 		}
@@ -621,7 +621,7 @@ func TestClosePreflightRefusalLeavesZeroNotesAndLabels(t *testing.T) {
 			}
 			return preflightErr
 		}
-		err := closeBead(defaultConfig(), env, b.ID, "verified", "worker", io.Discard)
+		err := closeBead(strictGateConfig(), env, b.ID, "verified", "worker", io.Discard)
 		if !errors.Is(err, errAuthorityStopped) {
 			t.Fatalf("err = %v, want errAuthorityStopped", err)
 		}
@@ -635,13 +635,13 @@ func TestCloseReusesFreshPass(t *testing.T) {
 	f := &fakeClose{bead: noPRBead()}
 	now := f.env().now()
 	f.journal = []journalRecord{{At: now.Add(-10 * time.Minute), Kind: journalVerify, Bead: "backend-ab12", Pass: true}}
-	if err := closeBead(defaultConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err != nil || len(f.prompts) != 0 {
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err != nil || len(f.prompts) != 0 {
 		t.Fatalf("a fresh pass needs no rerun: err=%v prompts=%d", err, len(f.prompts))
 	}
 	// An old one does.
 	f = &fakeClose{bead: noPRBead(), outs: []string{passOut}}
 	f.journal = []journalRecord{{At: now.Add(-2 * time.Hour), Kind: journalVerify, Bead: "backend-ab12", Pass: true}}
-	if err := closeBead(defaultConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
 		t.Fatalf("a stale pass reruns: err=%v prompts=%d", err, len(f.prompts))
 	}
 }
@@ -650,7 +650,7 @@ func TestBriefsDescribeAcceptanceAndVerifier(t *testing.T) {
 	b := Bead{ID: "backend-ab12", Title: "t"}
 	for name, text := range map[string]string{
 		"brief": brief(b, "tj/x", "/w", "", ""),
-		"guide": coordinatorGuide(defaultConfig()),
+		"guide": coordinatorGuide(strictGateConfig()),
 	} {
 		for _, want := range []string{"## Acceptance", "quartermaster close", "read-only verifier", "needs_me", "rolling-out"} {
 			if !strings.Contains(text, want) {
@@ -1849,7 +1849,7 @@ func TestVerifierPromptLiveReadOnlyAndStrict(t *testing.T) {
 		Title:       "Verify live service rollout",
 		Description: "Roll out API.\n\n## Acceptance\n- Live health endpoint returns 200\n",
 	}
-	liveCfg := defaultConfig()
+	liveCfg := strictGateConfig()
 	liveCfg.Verifier = VerifierConfig{
 		Backend:       "agy",
 		Mode:          "live-readonly",
@@ -1882,7 +1882,7 @@ func TestVerifierPromptLiveReadOnlyAndStrict(t *testing.T) {
 		}
 	}
 
-	claudeLiveCfg := defaultConfig()
+	claudeLiveCfg := strictGateConfig()
 	claudeLiveCfg.Verifier = VerifierConfig{
 		Backend:       "claude",
 		Mode:          "live-readonly",
@@ -1904,7 +1904,7 @@ func TestVerifierPromptLiveReadOnlyAndStrict(t *testing.T) {
 		}
 	}
 
-	agyStrictCfg := defaultConfig()
+	agyStrictCfg := strictGateConfig()
 	agyStrictCfg.Verifier = VerifierConfig{Backend: "agy"}
 	agyStrictPrompt := verifierPrompt(agyStrictCfg, b)
 	for _, want := range []string{
@@ -1918,7 +1918,7 @@ func TestVerifierPromptLiveReadOnlyAndStrict(t *testing.T) {
 		}
 	}
 
-	strictPrompt := verifierPrompt(defaultConfig(), b)
+	strictPrompt := verifierPrompt(strictGateConfig(), b)
 	if strings.Contains(strictPrompt, `mode = "live-readonly"`) {
 		t.Error("strict prompt should not advertise live-readonly mode")
 	}
@@ -1992,7 +1992,7 @@ func TestVerifierPolicyVsEvidenceDiagnostics(t *testing.T) {
 	t.Run("pure policy-blocked round 1 and escalation", func(t *testing.T) {
 		f := &fakeClose{bead: noPRBead(), outs: []string{policyJSON, policyJSON}}
 		var out1, out2 strings.Builder
-		err := closeBead(defaultConfig(), f.env(), f.bead.ID, "done", "worker", &out1)
+		err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "done", "worker", &out1)
 		if !errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != "" {
 			t.Fatalf("round 1: err=%v closed=%q status=%q", err, f.closed, f.status)
 		}
@@ -2002,7 +2002,7 @@ func TestVerifierPolicyVsEvidenceDiagnostics(t *testing.T) {
 		if !strings.Contains(f.notes[0], "VERIFY: fail [verifier] round 1/2 (policy-blocked):") || !strings.Contains(f.notes[0], "[policy-blocked: command(cf zones get)]") {
 			t.Fatalf("round 1 note unclear: %s", f.notes[0])
 		}
-		err = closeBead(defaultConfig(), f.env(), f.bead.ID, "done", "worker", &out2)
+		err = closeBead(strictGateConfig(), f.env(), f.bead.ID, "done", "worker", &out2)
 		if !errors.Is(err, errVerifyFailed) || f.status != StatusNeedsMe {
 			t.Fatalf("round 2: err=%v status=%q", err, f.status)
 		}
@@ -2019,7 +2019,7 @@ func TestVerifierPolicyVsEvidenceDiagnostics(t *testing.T) {
 			`]}`
 		f := &fakeClose{bead: noPRBead(), outs: []string{mixedOut}}
 		var out strings.Builder
-		err := closeBead(defaultConfig(), f.env(), f.bead.ID, "done", "worker", &out)
+		err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "done", "worker", &out)
 		if !errors.Is(err, errVerifyFailed) {
 			t.Fatalf("err=%v", err)
 		}
@@ -2036,7 +2036,7 @@ func TestVerifierPolicyVsEvidenceDiagnostics(t *testing.T) {
 }
 
 func TestVerifierLiveReadOnlyCacheBinding(t *testing.T) {
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Verifier = VerifierConfig{
 		Backend:       "agy",
 		Mode:          "live-readonly",
@@ -2110,7 +2110,7 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 		{
 			name: "claude",
 			cfg: func() Config {
-				c := defaultConfig()
+				c := strictGateConfig()
 				c.Verifier.Backend = "claude"
 				return c
 			},
@@ -2118,7 +2118,7 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 		{
 			name: "agy",
 			cfg: func() Config {
-				c := defaultConfig()
+				c := strictGateConfig()
 				c.Verifier.Backend = "agy"
 				return c
 			},
@@ -2126,7 +2126,7 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 		{
 			name: "pi",
 			cfg: func() Config {
-				c := defaultConfig()
+				c := strictGateConfig()
 				c.Verifier.Backend = "pi"
 				return c
 			},
@@ -2134,7 +2134,7 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 		{
 			name: "custom",
 			cfg: func() Config {
-				c := defaultConfig()
+				c := strictGateConfig()
 				c.Verifier.Backend = ""
 				c.Verifier.Command = []string{"custom-verifier", "--strict"}
 				return c
@@ -2302,7 +2302,7 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 
 	// 2. Repair linkage + strictly changed evidence bundle digest -> complete 2-of-2 PASS closes cleanly.
 	t.Run("repair_linkage_and_changed_bundle_closes_cleanly", func(t *testing.T) {
-		cfg := defaultConfig()
+		cfg := strictGateConfig()
 		cfg.Verifier.Backend = "agy"
 		eng, store, clock, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
 			s.Beads["work-0142"].EvidenceBundleDigest = priorBundle
@@ -2446,7 +2446,7 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 			}
 		}
 
-		cfg := defaultConfig()
+		cfg := strictGateConfig()
 		cfg.Verifier.Backend = "agy"
 
 		// At freshness_until - 1s: reuse succeeds!
@@ -2498,7 +2498,7 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 
 	// 4. Path 1 (--by human) under ApplyWait with unprovisioned single-UID custody refuses 503 fail-closed.
 	t.Run("path1_unprovisioned_custody_refused_503", func(t *testing.T) {
-		cfg := defaultConfig()
+		cfg := strictGateConfig()
 		eng, store, clock, _, ingress := newV2AuthCTestEngine(t, base)
 		f := &fakeClose{bead: prBead}
 		env := f.env()
@@ -2525,7 +2525,7 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 	// 5. Path 2 pre-close guards run BEFORE spawning env.verify (so guard failures are
 	// never masked as 503 verifier_unavailable) AND CriteriaRev > 1 binds dynamically.
 	t.Run("path2_preclose_guards_before_verify_and_criteria_rev_gt_1", func(t *testing.T) {
-		cfg := defaultConfig()
+		cfg := strictGateConfig()
 		cfg.Verifier.Backend = "agy"
 
 		assertPrecheckBlocksWithoutVerify := func(t *testing.T, name string, wantCode waitauthority.Code, seed func(*waitauthority.StateSnapshot), optsMod func(*closeAuthorityOpts)) {

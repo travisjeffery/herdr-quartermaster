@@ -2432,7 +2432,7 @@ func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
 				}
 				return *b, nil
 			},
-			closeWithBy: func(id, reason, by string) error {
+			closeWithBy: func(id, reason, by string, _ bool) error {
 				closeCalls.Add(1)
 				return nil
 			},

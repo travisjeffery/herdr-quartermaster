@@ -43,6 +43,11 @@ with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
   leases. Routine steps proceed with `AUTO:` audit trails; anything above the
   dial pauses cleanly at `needs_me` and can be answered in the coordinator, the
   board's Decision Queue (`Q`), or from your phone over Tailscale.
+- **Fast gate mode by default.** `[gates] mode = "fast"` skips the close
+  verifier, `review:required` auto-review, and dial checks below class 7, so
+  routine work isn't held; production, deletes, secrets, force pushes and
+  other class 7–9 steps stay gated. Label a task `gate:strict`, or set
+  `mode = "strict"`, for the full gates ([details](docs/configuration.md#gate-mode)).
 - **The task store is the only state; external tools stay optional.** Statuses, notes,
   questions, and memories live in Quartermaster's PostgreSQL task store
   (`quartermaster task` and `quartermaster memory`, with `quartermaster bd-compat`

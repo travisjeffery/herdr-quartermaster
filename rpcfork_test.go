@@ -40,7 +40,7 @@ func newForkFixture(t *testing.T) forkFixture {
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	f := forkFixture{source: Bead{ID: "source", Status: StatusInProgress}, dest: Bead{ID: "child", Title: "Independent task", Description: "Inspect the new task only", Status: StatusOpen}}
 	repo := t.TempDir()
-	f.cfg = Config{Repo: repo, BranchPrefix: "test/"}
+	f.cfg = Config{Repo: repo, BranchPrefix: "test/", Gates: GatesConfig{Mode: gateModeStrict}}
 	lease, err := rpcLease(f.source.ID)
 	if err != nil {
 		t.Fatal(err)

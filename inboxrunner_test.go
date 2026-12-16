@@ -34,7 +34,7 @@ func setupInboxRunnerTestEnv(t *testing.T) (Config, string) {
 	}
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
 	t.Setenv("QUARTERMASTER_STATE_DIR", stDir)
-	cfg := defaultConfig()
+	cfg := strictGateConfig() // the dial as written, no fast gate floor
 	cfg.Repo = repoDir
 	cfg.BeadsDir = filepath.Join(repoDir, ".beads")
 	cfg.CoordinatorAgent = "pi"

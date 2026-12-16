@@ -2072,6 +2072,13 @@ func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []str
 	return lines
 }
 
+// reviewRequiredGated reports whether b's review:required label holds it for
+// an independent review: only when b is strict-gated (Config.gateStrict). In
+// fast gate mode the label starts no reviewer and raises no review_needed.
+func reviewRequiredGated(cfg Config, b Bead) bool {
+	return b.HasLabel(reviewRequiredLabel) && cfg.gateStrict(b)
+}
+
 func reviewLoopEligibleRole(name string) bool {
 	return name == roleImplementer || name == roleAutoresearch
 }
@@ -2115,7 +2122,7 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		case exists && st.State == reviewStateChanges && !reviewRoundCapReached(st.CurrentRound, st.MaxRounds):
 			inChangesRequested = true
 			needsCheck = true
-		case b.HasLabel(reviewRequiredLabel):
+		case reviewRequiredGated(cfg, b):
 			if !exists || (st.State != reviewStatePending && st.State != reviewStateEscalated && !reviewRoundCapReached(st.CurrentRound, st.MaxRounds)) {
 				needsCheck = true
 			}
@@ -2218,7 +2225,7 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		unlock()
 
 		var autoSkip string
-		if cfg.Review.autoTriggerEnabled() && b.HasLabel(reviewRequiredLabel) && env.autoRequest != nil {
+		if cfg.Review.autoTriggerEnabled() && reviewRequiredGated(cfg, b) && env.autoRequest != nil {
 			switch {
 			case env.held != nil && env.held(b.ID):
 				autoSkip = "bead is on hold"

@@ -34,7 +34,7 @@ func newWFFixture(t *testing.T, bead Bead) *wfFixture {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Date(2026, 11, 24, 14, 0, 0, 0, time.UTC)
-	cfg := defaultConfig()
+	cfg := strictGateConfig() // the dial as written, no fast gate floor
 	cfg.Autonomy.Prod = []string{"*prod*"}
 	cfg.Autonomy.Widespread = 5
 	store := newFakeCardStore(bead)
