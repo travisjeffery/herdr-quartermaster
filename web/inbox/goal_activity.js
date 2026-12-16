@@ -32,6 +32,17 @@
   // place even if the subsequent metadata read fails. Keep the detail link.
   document.addEventListener('qm-task-closed', ({detail: id}) => {
     if (!id) return;
+    // Desk clears the active list when the last question closes. Keep
+    // independent editors from answered questions in the same section.
+    const list = activity.querySelector('#questions-list');
+    if (list && !Array.from(list.querySelectorAll('[data-question-bead]')).some(
+        card => card.dataset.questionBead !== id)) {
+      const focused = document.activeElement;
+      for (const card of list.querySelectorAll('[data-activity-close-draft]')) {
+        list.before(card);
+        if (card.contains(focused)) focused.focus({preventScroll: true});
+      }
+    }
     for (const row of activity.querySelectorAll('[data-goal-row]')) {
       if (row.dataset.goalRow !== id) continue;
       // A decision may have opened while Close was in flight. Request

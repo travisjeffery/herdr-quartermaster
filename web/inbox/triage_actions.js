@@ -295,12 +295,16 @@
     };
 
     const findCardFor = (section, bead, container) => {
+      // An answered question or filtered row may retain only its editor.
+      // Keep that exact panel, even if the active list has been cleared.
+      const mounted = closeDrafts.get(draftKey(section, bead))?.card;
+      if (mounted?.dataset?.activityCloseDraft === bead &&
+          isDescendant(mounted, container || doc.getElementById('activity')) &&
+          findDirectInlinePanel(mounted)) return mounted;
       // Each goal can present the same task. Never remount on a sibling
       // goal or a question with the same ID after a failed confirmation.
       if (section.startsWith('activity-')) {
         const activity = container || doc.getElementById('activity');
-        const mounted = closeDrafts.get(draftKey(section, bead))?.card;
-        if (isDescendant(mounted, activity) && findDirectInlinePanel(mounted)) return mounted;
         return findDescendantsByAttr(activity, 'data-goal-row').find((row) =>
           row.getAttribute('data-goal-row') === bead && findCloseButtonOnCard(row, section, bead));
       }

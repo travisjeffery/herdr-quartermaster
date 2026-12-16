@@ -33,7 +33,7 @@ async function exercise(browser, mobile) {
     }
     if (fresh && url.pathname === '/desk' && url.searchParams.get('activity_row') === marked) {
       return route.fulfill({contentType: 'application/vnd.quartermaster.activity-row+json',
-        json: {task: marked, active_questions: 1, ...fresh}});
+        json: {task: marked, active_questions: 1, ...await fresh}});
     }
     if (req.method() === 'POST' && url.pathname === '/desk/close') {
       const data = req.postDataJSON();
@@ -181,7 +181,7 @@ async function exercise(browser, mobile) {
     });
     await Promise.all([page.waitForEvent('load'), page.clock.fastForward(30001)]);
   };
-  const answerWithDraft = async (scope, result) => {
+  const prepareAnswer = async (scope, result, card = row(marked)) => {
     fresh = result;
     const url = `${origin}/desk?scope=${scope}&order=created-asc&page=1#activity`;
     if (page.url() === url) await page.reload();
@@ -195,15 +195,22 @@ async function exercise(browser, mobile) {
         return true;
       };
     });
-    const draft = await open(row(marked), marked);
-    await draft.input.fill('Independent row reason');
+    return open(card, marked);
+  };
+  const dialog = page.getByRole('dialog');
+  const dismiss = dialog.getByRole('button', {name: 'Close', exact: true});
+  const submitAnswer = async () => {
     await press(row(marked).getByRole('button', {name: 'Decision'}));
-    const dialog = page.getByRole('dialog');
     await dialog.getByRole('radio').check();
     await dialog.locator('textarea').fill('Sample answer');
     await dialog.getByRole('button', {name: /Confirm:/}).click();
     await dialog.getByRole('heading', {name: 'Answer recorded'}).waitFor();
-    await dialog.getByRole('button', {name: 'Close', exact: true}).click();
+  };
+  const answerWithDraft = async (scope, result) => {
+    const draft = await prepareAnswer(scope, result);
+    await draft.input.fill('Independent row reason');
+    await submitAnswer();
+    await dismiss.click();
   };
   await answerWithDraft('all', {groups: [''], row: {state: 'closed', title: 'Font', marks: []}});
   assert.equal(await row(marked).locator('.state').innerText(), 'closed');
@@ -235,6 +242,74 @@ async function exercise(browser, mobile) {
     {bead: marked, reason: 'Corrected reason'}]);
   assert.ok(await page.locator('[data-question-bead="sample-choice"]').isVisible());
   await checkRefreshResumes();
+
+  // The Questions editor is independent of the answered issuance. Closing
+  // the last other question clears the active list, not this editor.
+  const beforeLast = writes.length;
+  const questionDraft = await prepareAnswer('attention', {groups: [], row: null},
+    page.locator('[data-question-bead="sample-other"]'));
+  await questionDraft.input.fill('Separate question reason');
+  // Filter out the question before answering from its Activity marker.
+  const filter = page.locator('[data-filter-search="questions"]');
+  await filter.fill(choice);
+  assert.ok(await questionDraft.input.isHidden());
+  await submitAnswer();
+  await dismiss.click();
+  const retained = page.locator('#questions [data-inline-close-panel][data-close-bead="sample-other"]');
+  const retainedInput = retained.locator('input');
+  assert.ok(await retainedInput.isVisible());
+  assert.equal(await retainedInput.inputValue(), 'Separate question reason');
+  const closeLast = await open(row(choice).last(), choice);
+  await closeLast.input.fill('Last question');
+  pending = new Promise(resolve => { release = resolve; });
+  reject = false;
+  await press(closeLast.confirm);
+  await retainedInput.focus();
+  release();
+  await question.waitFor({state: 'detached'});
+  assert.equal(await page.locator('#questions-list [data-inline-close-panel]').count(), 0);
+  assert.equal(await retained.count(), 1);
+  assert.equal(await filter.inputValue(), choice);
+  assert.ok(await retainedInput.evaluate(el => el === document.activeElement));
+  assert.equal(await retainedInput.inputValue(), 'Separate question reason');
+  reject = true;
+  await press(retained.getByRole('button', {name: 'Confirm Close'}));
+  await retained.getByText('Try again later').waitFor();
+  await retainedInput.fill('Edited question reason');
+  await press(retained.getByRole('button', {name: 'Cancel'}));
+  assert.equal(await retained.count(), 0);
+  assert.equal(await page.getByText(/Your separate close draft/).count(), 0);
+  assert.deepEqual(writes.slice(beforeLast), [{bead: choice, reason: 'Last question'},
+    {bead: marked, reason: 'Separate question reason'}]);
+  await checkRefreshResumes();
+
+  // A confirmed answer starts a read before the same task's Close returns.
+  // Deliver that old snapshot last, while the dialog is still posting.
+  const beforeRace = writes.length;
+  let releaseRow;
+  const heldRow = new Promise(resolve => { releaseRow = resolve; });
+  const racing = await prepareAnswer('all', heldRow);
+  await racing.input.fill('Finished concurrently');
+  pending = new Promise(resolve => { release = resolve; });
+  reject = false;
+  await press(racing.confirm);
+  assert.ok(await row(marked).locator('[data-close-confirm]').isDisabled());
+  const reading = page.waitForRequest(req => new URL(req.url()).searchParams.get('activity_row') === marked);
+  await submitAnswer();
+  await reading;
+  release();
+  await row(marked).getByText('closed', {exact: true}).waitFor();
+  const count = page.locator('#qm-questions-count');
+  const afterClose = await count.textContent();
+  releaseRow({groups: [''], active_questions: 99, row: {state: 'in progress', title: 'Font',
+    marks: [{kind: 'decision', label: 'Decision', time: 'today', context: 'Old decision'}]}});
+  await dialog.getByRole('button', {name: 'Close', exact: true, disabled: false}).waitFor();
+  assert.ok(await dialog.getByRole('heading', {name: 'Answer recorded'}).isVisible());
+  await dismiss.click();
+  assert.equal(await row(marked).locator('.state').innerText(), 'closed');
+  assert.equal(await row(marked).locator('button, input').count(), 0);
+  assert.equal(await count.textContent(), afterClose);
+  assert.deepEqual(writes.slice(beforeRace), [{bead: marked, reason: 'Finished concurrently'}]);
   assert.deepEqual(errors, []);
   await page.close();
 }

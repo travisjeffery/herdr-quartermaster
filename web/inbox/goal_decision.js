@@ -83,6 +83,8 @@
       if (draft) {
         // This separate Close operation isn't the answered question. Keep
         // its original nodes/listeners, but retire the card and all tap links.
+        card.dataset.activityCloseDraft = s.task;
+        card.classList.remove('hidden');  // no longer subject to the active question filter
         card.removeAttribute('data-question-bead');
         card.removeAttribute('data-question-revision');
         card.removeAttribute('data-filter-item');
@@ -125,11 +127,17 @@
     if (removed)
       activity.querySelector('[data-filter-search="questions"]')?.dispatchEvent(new Event('input'));
   };
+  // A posting dialog cannot be dismissed by Close. Keep its answer outcome,
+  // but don't let a racing row read restore the task or stale counts.
+  document.addEventListener('qm-task-closed', ({detail: id}) => {
+    if (current?.posting && current.task === id) current.taskClosed = true;
+  });
   const refresh = async s => {
+    if (s.taskClosed) return;
     const url = new URL(location.href);
     url.searchParams.set('activity_row', s.task);
     const fresh = await (await get(url.pathname + url.search, rowMedia, s)).json();
-    if (!active(s) || fresh.task !== s.task) return;
+    if (!active(s) || s.taskClosed || fresh.task !== s.task) return;
     const {scrollX, scrollY} = window;
     reconcileCard(s, fresh);
     const next = fresh.row;
