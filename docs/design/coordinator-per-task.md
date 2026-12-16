@@ -214,6 +214,23 @@ needs_tj if the work is over, or leaves the delegation parked.
   like any other task coordinator.
 - `quartermaster coordinator status --json` marks it `"resumed": true`.
 
+## Metrics (shipped)
+
+Each task coordinator that closes appends a record to
+`<exec>/tasks/runs.jsonl`:
+- its task and delegation, and whether it was a resume
+- how long the work waited before it started: since the delegation was
+  queued, or since the first inbox item that resumed it
+- its turn time
+- the model calls, context and output tokens and cost in its session
+- the delegation's state at close, and whether it went back to the main
+  session
+
+`quartermaster coordinator metrics [--since 24h] [--json]` summarizes
+them: runs delivered and resumed, peak concurrency, and percentiles of
+wait, turn time, calls and tokens. A wait near zero with a peak well
+under the cap means the cap is not what holds work back.
+
 ## Later phases
 
 1. **Enforced ownership.** Move leases into Postgres (a task lease table
@@ -226,8 +243,6 @@ needs_tj if the work is over, or leaves the delegation parked.
 3. **A router-only main session.** The desk gives every delegation a task,
    so the main session only routes, and its context stays near the fixed
    prompt.
-4. **Metrics.** Record queue wait, turn time and tokens per task
-   coordinator in the report, to tune the cap.
 
 ## Turning it on
 

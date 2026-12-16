@@ -132,8 +132,10 @@ type execLane struct {
 	// delivers a queued delegation.
 	resume      *Delegation
 	resumeItems []InboxItem
-	ended       chan struct{}
-	endOnce     bool
+	// waitingSince is when the lane's work was ready, for its metrics.
+	waitingSince time.Time
+	ended        chan struct{}
+	endOnce      bool
 }
 
 // endLocked tells the lane's runner the lane is done.
@@ -362,6 +364,7 @@ func (s *coordinatorExec) startLane(l *execLane) bool {
 		return abandon("", nil)
 	}
 	r.SessionFile, r.Lane = session, l.task
+	l.waitingSince = r.QueuedAt
 	r.State, r.Hash, r.SentAt, r.Generation = execReceiptIntent, sha256Hex([]byte(text)), time.Now().UTC(), generation
 	if err := saveCoordinatorExecReceipt(r); err != nil {
 		s.mu.Unlock()
@@ -500,11 +503,20 @@ func (s *coordinatorExec) closeLane(l *execLane) {
 		}
 	}
 	_ = removeTaskLease(l.task)
+	ended := time.Now()
+	run := newTaskCoordinatorRun(l, ended)
+	run.HandedBack = handBack != nil
+	if d, err := GetDelegation(id); err == nil {
+		run.Outcome = d.State
+	}
+	if err := appendTaskCoordinatorRun(run); err != nil {
+		s.noteError("task coordinator for "+l.task+": record metrics", err)
+	}
 	s.mu.Lock()
 	if s.lanes[l.task] == l {
 		delete(s.lanes, l.task)
 	}
-	s.laneEnded[l.task] = time.Now()
+	s.laneEnded[l.task] = ended
 	if finalize {
 		s.finalized = append(s.finalized, id)
 	}
@@ -683,7 +695,7 @@ func (s *coordinatorExec) routeInbox() {
 			if !ok || !s.canResumeLocked(it.Bead, now) {
 				continue
 			}
-			l = &execLane{task: it.Bead, delegation: d.ID, reqID: "resume-" + d.ID + "-" + rpcID(), resume: &d, ended: make(chan struct{})}
+			l = &execLane{task: it.Bead, delegation: d.ID, reqID: "resume-" + d.ID + "-" + rpcID(), resume: &d, waitingSince: it.At, ended: make(chan struct{})}
 			s.lanes[l.task] = l
 			resumes = append(resumes, l)
 			l.resumeItems = append(l.resumeItems, it)
