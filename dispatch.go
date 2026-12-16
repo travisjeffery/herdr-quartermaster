@@ -560,7 +560,14 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	rec := workerSession{Task: id, Name: name, Harness: "claude", Kind: kind, Role: role.Name, Cwd: workdir, Branch: branch, Args: args}
 	if headless {
-		if _, err := launchHeadlessWorker(rec, env, text, ""); err != nil {
+		// A worker that stopped in this worktree picks its session back up
+		// instead of starting over.
+		prompt, resume := text, ""
+		if prev, ok := loadWorkerSession(name); ok && prev.SessionID != "" && !prev.running() && prev.Cwd == workdir {
+			resume = prev.SessionID
+			prompt = "quartermaster dispatched " + id + " to you again; continue where you left off. The current brief follows.\n\n" + text
+		}
+		if _, err := launchHeadlessWorker(rec, env, prompt, resume); err != nil {
 			return "", err
 		}
 		where := "headless, log " + workerLogPath(name)
@@ -606,11 +613,12 @@ func recordPaneWorker(rec workerSession, kind, host string, opened Opened) {
 	if kind != "claude" || host != localHost {
 		return
 	}
+	now := time.Now().UTC()
 	_, _ = updateWorkerSession(rec.Name, true, func(w *workerSession) {
-		started := w.Started
-		*w = rec
-		w.Started = started
-		w.Mode, w.Pane, w.Workspace = herdrWorkersPane, opened.PaneID, opened.WorkspaceID
+		// What hooks recorded (session, last events) stays.
+		w.Task, w.Harness, w.Kind, w.Role, w.Cwd, w.Branch, w.Args = rec.Task, rec.Harness, rec.Kind, rec.Role, rec.Cwd, rec.Branch, rec.Args
+		w.Mode, w.Pane, w.Workspace, w.PID, w.PIDStart = herdrWorkersPane, opened.PaneID, opened.WorkspaceID, 0, ""
+		w.PaneOpenedAt, w.ShownAt = now, now
 	})
 }
 
@@ -641,8 +649,11 @@ func resolve(cfg Config, h Herdr, id string, force bool) (_ string, err error) {
 		if !force {
 			return "", fmt.Errorf("%s's headless worker (pid %d) is still running", id, rec.PID)
 		}
-		// Its process group: claude and whatever it started.
-		_ = syscall.Kill(-rec.PID, syscall.SIGTERM)
+		// Its process group (claude and whatever it started) has to be gone
+		// before its worktree goes.
+		if err := stopWorkerProcess(rec.PID, rec.PIDStart); err != nil {
+			return "", err
+		}
 	}
 	defer func() {
 		if err == nil {

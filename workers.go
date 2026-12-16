@@ -58,10 +58,23 @@ type workerSession struct {
 	LastKind       string    `json:"last_kind,omitempty"`
 	LastEventAt    time.Time `json:"last_event_at,omitzero"`
 	LastStop       time.Time `json:"last_stop,omitzero"`
-	// AutoOpenedAt is when the ticker last opened a pane on its own, so a
-	// session it already showed isn't reopened until it stops again.
-	AutoOpenedAt time.Time `json:"auto_opened_at,omitzero"`
+	// ShownAt is when a pane for this session last opened or closed, by
+	// anyone. The ticker reopens a needs_me session on its own only after a
+	// Stop newer than that, so a pane someone closed stays closed.
+	ShownAt time.Time `json:"shown_at,omitzero"`
+	// PaneOpenedAt is when quartermaster last opened a pane for it; a pane
+	// that herdr doesn't list yet within paneRegisterGrace is still starting.
+	PaneOpenedAt time.Time `json:"pane_opened_at,omitzero"`
 }
+
+const (
+	// paneRegisterGrace is how long a newly opened pane may be missing from
+	// herdr's agent list (startup prompts) before it counts as closed.
+	paneRegisterGrace = 30 * time.Second
+	// paneEvictFloor is how long a stopped pane must sit unused before the
+	// cap may close it, so a pane someone just opened or is reading stays.
+	paneEvictFloor = 2 * time.Minute
+)
 
 // running reports whether the headless claude -p process is alive.
 func (w workerSession) running() bool {
@@ -72,10 +85,18 @@ func (w workerSession) running() bool {
 // when the record last changed. It orders least-recently-used eviction and
 // times idle closing; Updated alone would move on bookkeeping writes.
 func (w workerSession) lastUsed() time.Time {
-	if !w.LastEventAt.IsZero() {
-		return w.LastEventAt
+	if w.LastEventAt.IsZero() && w.PaneOpenedAt.IsZero() {
+		return w.Updated
 	}
-	return w.Updated
+	if w.PaneOpenedAt.After(w.LastEventAt) {
+		return w.PaneOpenedAt
+	}
+	return w.LastEventAt
+}
+
+// stopped reports whether the session's last hook event ended a turn.
+func (w workerSession) stopped() bool {
+	return w.LastKind == store.ActivityStop || w.LastKind == store.ActivitySessionEnd
 }
 
 var workerNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,127}$`)
@@ -229,6 +250,7 @@ var startHeadlessProcess = func(l headlessLaunch) (int, error) {
 	script := l.Env + ` && exec claude "$@"`
 	cmd := exec.Command("sh", append([]string{"-c", script, "claude"}, l.Args...)...)
 	cmd.Dir = l.Cwd
+	cmd.Env = headlessEnv(os.Environ())
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, logf, logf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -240,6 +262,65 @@ var startHeadlessProcess = func(l headlessLaunch) (int, error) {
 	go func() { _ = cmd.Wait() }()
 	return pid, nil
 }
+
+// workerModeEnv marks a headless worker's environment, so its hooks never
+// claim a pane.
+const workerModeEnv = "QUARTERMASTER_WORKER_MODE"
+
+// headlessEnv is the environment a headless worker starts with: the
+// dispatcher's, minus what describes the dispatcher's own terminal and
+// session. HERDR_* would point the worker's hooks and herdr commands at the
+// dispatcher's pane; QUARTERMASTER_* other than the state and config dirs
+// belongs to the dispatcher (the env line sets the worker's own); the
+// Claude Code variables mark the dispatcher's session, not the worker's.
+func headlessEnv(environ []string) []string {
+	keep := map[string]bool{"QUARTERMASTER_STATE_DIR": true, "QUARTERMASTER_CONFIG_DIR": true}
+	drop := map[string]bool{"CLAUDECODE": true, "CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CODE_SSE_PORT": true}
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		k, _, _ := strings.Cut(kv, "=")
+		switch {
+		case strings.HasPrefix(k, "HERDR_"), drop[k]:
+			continue
+		case strings.HasPrefix(k, "QUARTERMASTER_") && !keep[k]:
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, workerModeEnv+"=headless")
+}
+
+// stopWorkerProcess ends a headless worker's process group: SIGTERM, then
+// SIGKILL if it outlives workerStopWait. It signals only while pid is still
+// the recorded process, and returns an error if it is still running.
+func stopWorkerProcess(pid int, start string) error {
+	if !sameProcess(pid, start) {
+		return nil
+	}
+	for _, step := range []struct {
+		sig  syscall.Signal
+		wait time.Duration
+	}{{syscall.SIGTERM, workerStopWait}, {syscall.SIGKILL, workerKillWait}} {
+		if !sameProcess(pid, start) {
+			return nil
+		}
+		_ = syscall.Kill(-pid, step.sig)
+		for deadline := time.Now().Add(step.wait); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if !sameProcess(pid, start) {
+				return nil
+			}
+		}
+	}
+	if sameProcess(pid, start) {
+		return fmt.Errorf("headless worker pid %d is still running after SIGKILL", pid)
+	}
+	return nil
+}
+
+var (
+	workerStopWait = 5 * time.Second
+	workerKillWait = 2 * time.Second
+)
 
 // headlessArgs are the claude -p arguments for a worker: its configured
 // args, any resume, and stream-json output for the log.
@@ -255,7 +336,16 @@ func headlessArgs(args []string, resume string) []string {
 // launchHeadlessWorker starts (or, with a session ID, resumes) rec's session
 // headless with prompt and records the process.
 func launchHeadlessWorker(rec workerSession, env, prompt, resume string) (workerSession, error) {
-	if err := os.MkdirAll(workersDir(), 0o700); err != nil {
+	// The record exists before the process does, so its first hooks
+	// (SessionStart) land on it. Only what dispatch decides is written here;
+	// what hooks recorded stays.
+	if _, err := updateWorkerSession(rec.Name, true, func(w *workerSession) {
+		w.Task, w.Harness, w.Kind, w.Role, w.Cwd, w.Branch, w.Args = rec.Task, rec.Harness, rec.Kind, rec.Role, rec.Cwd, rec.Branch, rec.Args
+		w.Mode, w.PID, w.PIDStart, w.Pane, w.Workspace = herdrWorkersHeadless, 0, "", "", ""
+		if resume != "" {
+			w.SessionID = resume
+		}
+	}); err != nil {
 		return rec, err
 	}
 	pid, err := startHeadlessProcess(headlessLaunch{
@@ -269,19 +359,8 @@ func launchHeadlessWorker(rec workerSession, env, prompt, resume string) (worker
 	if err != nil {
 		return rec, fmt.Errorf("start claude -p in %s: %w", rec.Cwd, err)
 	}
-	return updateWorkerSession(rec.Name, true, func(w *workerSession) {
-		started := w.Started
-		*w = rec
-		if !started.IsZero() {
-			w.Started = started
-		}
-		w.Mode = herdrWorkersHeadless
-		w.PID = pid
-		w.PIDStart = processStartTime(pid)
-		w.Pane, w.Workspace = "", ""
-		if resume != "" {
-			w.SessionID = resume
-		}
+	return updateWorkerSession(rec.Name, false, func(w *workerSession) {
+		w.PID, w.PIDStart = pid, processStartTime(pid)
 	})
 }
 
@@ -343,59 +422,60 @@ func ensureLocalWorktree(cfg Config, repo, branch string) (string, error) {
 // ---------------------------------------------------------------------------
 // Panes on demand.
 
-// workerPane is an open worker pane and when it was last used.
+// workerPane is an open worker pane with its session record and task status.
 type workerPane struct {
-	Agent    Agent
-	LastUsed time.Time
+	Agent  Agent
+	Rec    workerSession
+	Status string
 }
 
-func (p workerPane) idle() bool {
-	return !p.Agent.Focused && (p.Agent.Status == "idle" || p.Agent.Status == "done")
+// evictable reports whether the cap may close the pane: nobody is looking
+// at it, its agent is at rest after a Stop that is older than paneEvictFloor,
+// and its task isn't waiting on the operator.
+func (p workerPane) evictable(now time.Time) bool {
+	return !p.Agent.Focused && (p.Agent.Status == "idle" || p.Agent.Status == "done") &&
+		p.Rec.stopped() && now.Sub(p.Rec.lastUsed()) >= paneEvictFloor && p.Status != StatusNeedsMe
 }
 
-// managedWorkerPanes are the open panes quartermaster manages: those in the
-// workers workspace and those hosting a recorded session in pane mode.
-func managedWorkerPanes(cfg Config, h Herdr, agents []Agent) []workerPane {
-	wsID := ""
-	if wss, err := h.Workspaces(); err == nil {
-		for _, ws := range wss {
-			if ws.Label == cfg.HerdrWorkers.workspace() {
-				wsID = ws.ID
-				break
-			}
-		}
-	}
+// managedWorkerPanes are the open panes quartermaster opened: a live agent
+// whose session record is in pane mode on that same pane. Anything else in
+// herdr, including a pane someone opened by hand in the workers workspace,
+// is never counted or closed.
+func managedWorkerPanes(agents []Agent, status func(string) string) []workerPane {
 	var out []workerPane
 	for _, a := range agents {
 		if a.PaneID == "" || a.Backend != "" || (a.Host != "" && a.Host != localHost) {
 			continue
 		}
-		rec, hasRec := loadWorkerSession(a.Name)
-		if !(wsID != "" && a.WorkspaceID == wsID) && !(hasRec && rec.Mode == herdrWorkersPane) {
+		rec, ok := loadWorkerSession(a.Name)
+		if !ok || rec.Mode != herdrWorkersPane || rec.Pane != a.PaneID {
 			continue
 		}
-		p := workerPane{Agent: a}
-		if hasRec {
-			p.LastUsed = rec.lastUsed()
-		}
-		out = append(out, p)
+		out = append(out, workerPane{Agent: a, Rec: rec, Status: status(rec.Task)})
 	}
 	return out
 }
 
-// pickEvictions chooses up to n idle panes, least recently used first.
-func pickEvictions(panes []workerPane, n int) []workerPane {
+// pickEvictions chooses up to n evictable panes, least recently used first.
+func pickEvictions(panes []workerPane, n int, now time.Time) []workerPane {
 	if n <= 0 {
 		return nil
 	}
 	var idle []workerPane
 	for _, p := range panes {
-		if p.idle() {
+		if p.evictable(now) {
 			idle = append(idle, p)
 		}
 	}
-	slices.SortStableFunc(idle, func(a, b workerPane) int { return a.LastUsed.Compare(b.LastUsed) })
+	slices.SortStableFunc(idle, func(a, b workerPane) int { return a.Rec.lastUsed().Compare(b.Rec.lastUsed()) })
 	return idle[:min(n, len(idle))]
+}
+
+// paneClosedRecord marks a record's pane gone. Closing it counts as seeing
+// the session, so the ticker doesn't reopen it until it stops again.
+func paneClosedRecord(w *workerSession) {
+	w.Mode, w.Pane, w.Workspace, w.PID, w.PIDStart = herdrWorkersHeadless, "", "", 0, ""
+	w.ShownAt = time.Now().UTC()
 }
 
 // closeWorkerPane closes a worker pane and marks its record stopped; the
@@ -404,20 +484,18 @@ func closeWorkerPane(h Herdr, a Agent) error {
 	if err := h.PaneClose(a.PaneID); err != nil {
 		return err
 	}
-	_, _ = updateWorkerSession(a.Name, false, func(w *workerSession) {
-		w.Mode, w.Pane, w.Workspace, w.PID, w.PIDStart = herdrWorkersHeadless, "", "", 0, ""
-	})
+	_, _ = updateWorkerSession(a.Name, false, paneClosedRecord)
 	return nil
 }
 
-// makeRoomForPane closes least recently used idle panes until one more fits
-// under max_panes. It reports whether there is room.
-func makeRoomForPane(cfg Config, h Herdr, agents []Agent, evict bool) (bool, []string) {
+// makeRoomForPane closes least recently used evictable panes until one more
+// fits under max_panes. It reports whether there is room.
+func makeRoomForPane(cfg Config, h Herdr, agents []Agent, status func(string) string, evict bool, now time.Time) (bool, []string) {
 	limit := cfg.HerdrWorkers.maxPanes()
 	if limit <= 0 {
 		return true, nil
 	}
-	panes := managedWorkerPanes(cfg, h, agents)
+	panes := managedWorkerPanes(agents, status)
 	over := len(panes) - limit + 1
 	if over <= 0 {
 		return true, nil
@@ -426,12 +504,21 @@ func makeRoomForPane(cfg Config, h Herdr, agents []Agent, evict bool) (bool, []s
 		return false, nil
 	}
 	var closed []string
-	for _, p := range pickEvictions(panes, over) {
+	for _, p := range pickEvictions(panes, over, now) {
 		if closeWorkerPane(h, p.Agent) == nil {
 			closed = append(closed, p.Agent.Name)
 		}
 	}
 	return len(closed) >= over, closed
+}
+
+// beadStatus is a task's status, "" when it can't be read.
+func beadStatus(id string) string {
+	b, err := (Beads{}).Show(id)
+	if err != nil {
+		return ""
+	}
+	return b.Status
 }
 
 // newWorkerTab opens a tab for a worker in the workers workspace, creating
@@ -463,22 +550,31 @@ var errPaneCap = errors.New("worker pane cap reached")
 // openWorkerPane resumes rec's session in a new worker tab. evict lets it
 // close idle panes to stay under max_panes; without it, a full cap returns
 // errPaneCap. A user-requested open passes evict and still opens when no pane
-// is idle, with a warning in the message.
-func openWorkerPane(cfg Config, h Herdr, rec workerSession, focus, evict, force bool) (string, error) {
+// is idle, with a warning in the message. status reads a task's status.
+func openWorkerPane(cfg Config, h Herdr, rec workerSession, status func(string) string, focus, evict, force bool) (string, error) {
 	if rec.SessionID == "" {
 		return "", fmt.Errorf("%s has no recorded session to resume", rec.Task)
 	}
 	if _, err := os.Stat(rec.Cwd); err != nil {
 		return "", fmt.Errorf("%s's worktree %s is gone: %w", rec.Task, rec.Cwd, err)
 	}
+	now := time.Now().UTC()
 	agents, _ := h.Agents()
-	room, closed := makeRoomForPane(cfg, h, agents, evict)
+	room, closed := makeRoomForPane(cfg, h, agents, status, evict, now)
 	warn := ""
 	if !room {
 		if !force {
 			return "", errPaneCap
 		}
-		warn = fmt.Sprintf("; %d worker panes are open and none is idle, so this one goes over max_panes", cfg.HerdrWorkers.maxPanes())
+		warn = fmt.Sprintf("; %d worker panes are open and none can close, so this one goes over max_panes", cfg.HerdrWorkers.maxPanes())
+	}
+	// Pane mode before the pane exists: a tick that runs while the tab opens
+	// sees a pane starting up (paneRegisterGrace), not a session to reopen.
+	if _, err := updateWorkerSession(rec.Name, true, func(w *workerSession) {
+		w.Mode, w.Pane, w.Workspace, w.PID, w.PIDStart, w.WatchRequested = herdrWorkersPane, "", "", 0, "", false
+		w.PaneOpenedAt, w.ShownAt = now, now
+	}); err != nil {
+		return "", err
 	}
 	title := rec.Task
 	if b, err := (Beads{}).Show(rec.Task); err == nil && b.Title != "" {
@@ -488,6 +584,7 @@ func openWorkerPane(cfg Config, h Herdr, rec workerSession, focus, evict, force 
 	if err != nil {
 		return "", fmt.Errorf("open a worker tab for %s: %w", rec.Task, err)
 	}
+	_, _ = updateWorkerSession(rec.Name, false, func(w *workerSession) { w.Pane, w.Workspace = pane, ws })
 	env := "cd " + shellQuote(rec.Cwd) + " && " + workerEnvLine(cfg, localHost, rec.Kind, rec.Task, rec.Role)
 	_ = h.Run(pane, env)
 	kind := rec.Kind
@@ -498,9 +595,6 @@ func openWorkerPane(cfg Config, h Herdr, rec workerSession, focus, evict, force 
 	if err := h.AgentStart(rec.Name, kind, pane, args...); err != nil && !strings.Contains(err.Error(), "agent_not_ready") {
 		return "", fmt.Errorf("resume %s in %s: %w", rec.Task, pane, err)
 	}
-	_, _ = updateWorkerSession(rec.Name, true, func(w *workerSession) {
-		w.Mode, w.Pane, w.Workspace, w.PID, w.PIDStart, w.WatchRequested = herdrWorkersPane, pane, ws, 0, "", false
-	})
 	if focus {
 		_ = h.Focus(rec.Name)
 	}
@@ -533,7 +627,7 @@ func focusWorkerSession(cfg Config, h Herdr, id string) (string, bool, error) {
 	if rec.SessionID == "" {
 		return "", false, nil
 	}
-	msg, err := openWorkerPane(cfg, h, rec, true, true, true)
+	msg, err := openWorkerPane(cfg, h, rec, beadStatus, true, true, true)
 	return msg, true, err
 }
 
@@ -602,7 +696,9 @@ func noteWorkerSessionEvent(ev store.ActivityEvent) {
 		}
 		w.LastKind = ev.Kind
 		w.LastEventAt = ev.At.UTC()
-		if ev.Kind == store.ActivityStop || ev.Kind == store.ActivitySessionEnd {
+		// Only a Stop is a turn ending. SessionEnd also fires when a pane is
+		// closed under the session, which must not look like news.
+		if ev.Kind == store.ActivityStop {
 			w.LastStop = ev.At.UTC()
 		}
 	})
@@ -643,13 +739,14 @@ func workerPanesPass(env workerPaneEnv, agents []Agent, complete bool, now time.
 		a, hasPane := live[rec.Name]
 		switch {
 		case rec.Mode == herdrWorkersPane && !hasPane:
-			// Closed by the reaper or by hand; the session stays resumable.
-			_, _ = updateWorkerSession(rec.Name, false, func(w *workerSession) {
-				w.Mode, w.Pane, w.Workspace = herdrWorkersHeadless, "", ""
-			})
+			if now.Sub(rec.PaneOpenedAt) < paneRegisterGrace {
+				continue // still starting (a folder-trust prompt, say)
+			}
+			// Closed by the reaper or by hand; the session stays resumable,
+			// and the close counts as having seen it.
+			_, _ = updateWorkerSession(rec.Name, false, paneClosedRecord)
 		case rec.Mode == herdrWorkersPane && hasPane:
-			stopped := rec.LastKind == store.ActivityStop || rec.LastKind == store.ActivitySessionEnd
-			if idleClose > 0 && stopped && !a.Focused && (a.Status == "idle" || a.Status == "done") &&
+			if idleClose > 0 && rec.stopped() && !a.Focused && (a.Status == "idle" || a.Status == "done") &&
 				now.Sub(rec.lastUsed()) >= idleClose && status != StatusNeedsMe {
 				if err := closeWorkerPane(env.h, a); err != nil {
 					env.logf("worker panes: close idle %s: %v", rec.Name, err)
@@ -659,11 +756,11 @@ func workerPanesPass(env workerPaneEnv, agents []Agent, complete bool, now time.
 			}
 		case rec.Mode == herdrWorkersHeadless && !rec.running() && rec.SessionID != "" && status != StatusClosed && status != "":
 			waiting := status == StatusNeedsMe
-			fresh := rec.LastStop.After(rec.AutoOpenedAt)
+			fresh := rec.LastStop.After(rec.ShownAt)
 			if !rec.WatchRequested && !(waiting && fresh) {
 				continue
 			}
-			msg, err := openWorkerPane(env.cfg, env.h, rec, false, rec.WatchRequested, rec.WatchRequested)
+			msg, err := openWorkerPane(env.cfg, env.h, rec, env.status, false, rec.WatchRequested, rec.WatchRequested)
 			if errors.Is(err, errPaneCap) {
 				continue
 			}
@@ -671,7 +768,6 @@ func workerPanesPass(env workerPaneEnv, agents []Agent, complete bool, now time.
 				env.logf("worker panes: open %s: %v", rec.Name, err)
 				continue
 			}
-			_, _ = updateWorkerSession(rec.Name, false, func(w *workerSession) { w.AutoOpenedAt = now.UTC() })
 			env.logf("worker panes: %s", msg)
 			if env.notify != nil {
 				why := "its session stopped and it needs you"
@@ -688,8 +784,8 @@ func workerPanesPass(env workerPaneEnv, agents []Agent, complete bool, now time.
 		if err != nil {
 			return
 		}
-		panes := managedWorkerPanes(env.cfg, env.h, cur)
-		for _, p := range pickEvictions(panes, len(panes)-limit) {
+		panes := managedWorkerPanes(cur, env.status)
+		for _, p := range pickEvictions(panes, len(panes)-limit, now) {
 			if err := closeWorkerPane(env.h, p.Agent); err == nil {
 				env.logf("worker panes: closed %s to stay under max_panes %d", p.Agent.Name, limit)
 			}
