@@ -26,6 +26,7 @@
   const backgrounds = {
     off: 'Private desktop: off. No background notices from this feature.',
     configured: 'Private desktop: configured on the ticker host; delivery not confirmed.',
+    queued: 'Private desktop: waiting for dispatch. No submission yet for the queued notice.',
     submitted: 'Private desktop: last submission accepted. Display and readback are unknown.',
     unconfirmed: 'Private desktop: last delivery unconfirmed. Check ticker session and notify status.',
   };
@@ -64,7 +65,7 @@
         groups.get(u.task).push(u);
       }
       if (!groups.size) continue;
-      content.push(node('h3', lane ? 'Attention requested' : 'Routine summary · no action requested'));
+      content.push(node('h3', lane ? 'Attention requested' : 'Routine summary'));
       const list = node('ul');
       for (const [task, items] of groups) {
         const li = node('li'); const link = node('a', task); link.href = '/desk/tasks/' + encodeURIComponent(task);
