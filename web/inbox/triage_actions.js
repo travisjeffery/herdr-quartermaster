@@ -284,7 +284,17 @@
       return { status: resp.status, ok: resp.ok, body, raw };
     };
 
-    const isDraftOnly = (card) => card?.getAttribute('data-close-draft-only') === '1';
+    const isDraftOnly = (card) => card?.getAttribute?.('data-close-draft-only') === '1';
+
+    const questionsHeading = () => {
+      let found = null;
+      walkElements(doc?.getElementById?.('questions'), (node) => {
+        if (!found && node.tagName === 'H2' && node.parentNode?.classList?.contains?.('sec-head')) {
+          found = node;
+        }
+      });
+      return found;
+    };
 
     const findCardFor = (section, bead, container) => {
       const scope =
@@ -358,7 +368,7 @@
           // Disabling Confirm can drop keyboard focus onto the body. Don't
           // steal it if the operator has already moved to another draft.
           if (!unauthorized && isDraftOnly(liveCard) && doc.activeElement === doc.body) {
-            liveCard.querySelector('[data-close-reason-input]')?.focus();
+            findDescendantsByAttr(liveCard, 'data-close-reason-input')[0]?.focus?.();
           }
         } else {
           mountInlinePanel(liveCard, entry, false);
@@ -394,10 +404,10 @@
         return;
       }
       // The original Close trigger left with the answered question.
-      const heading = doc.querySelector('#questions .sec-head h2');
+      const heading = questionsHeading();
       if (heading) {
         heading.tabIndex = -1;
-        heading.focus();
+        heading.focus?.();
       }
     };
 
