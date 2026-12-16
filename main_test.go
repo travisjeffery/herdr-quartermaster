@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -938,10 +939,47 @@ func TestDeskAck(t *testing.T) {
 
 // trackedShortTempDir is mkShortTempDir for a test, with the dir tracked so a
 // killed run still stops the postgres cluster in it and removes it.
+//
+// The dir goes under pgFixtureBaseDir when it gives a short enough socket path,
+// otherwise wherever mkShortTempDir puts it.
 func trackedShortTempDir(prefix string, port int) (string, error) {
+	if base := pgFixtureBaseDir(); base != "" {
+		if dir, err := os.MkdirTemp(base, prefix); err == nil {
+			sock := filepath.Join(dir, "s", fmt.Sprintf(".s.PGSQL.%d", port))
+			if len(sock) <= maxSocketPath && os.Chmod(dir, 0o700) == nil {
+				testleak.Track(dir)
+				return dir, nil
+			}
+			_ = os.RemoveAll(dir)
+		}
+	}
 	dir, err := mkShortTempDir(prefix, port)
 	if err == nil {
 		testleak.Track(dir)
 	}
 	return dir, err
 }
+
+// pgFixtureBaseDir is where store test clusters live: QM_PG_TEST_DIR if set,
+// else a writable tmpfs (/dev/shm, then /tmp) with room for a few clusters,
+// else "" for os.TempDir(). The store requires fsync=on, and on a disk-backed
+// TMPDIR (QM_TEST_KEEP_TMPDIR=1) each cluster's initdb and commits wait on the
+// disk; on tmpfs fsync costs nothing. Only the cluster dirs move; other
+// scratch still honors QM_TEST_KEEP_TMPDIR.
+var pgFixtureBaseDir = sync.OnceValue(func() string {
+	if d := os.Getenv("QM_PG_TEST_DIR"); d != "" {
+		return d
+	}
+	for _, cand := range []string{"/dev/shm", "/tmp"} {
+		if !isExecTmpfsWithSpace(cand, 2<<30) {
+			continue
+		}
+		if f, err := os.CreateTemp(cand, "qmpg-probe-*"); err == nil {
+			name := f.Name()
+			_ = f.Close()
+			_ = os.Remove(name)
+			return cand
+		}
+	}
+	return ""
+})

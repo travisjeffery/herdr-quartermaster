@@ -23,7 +23,9 @@ func independentFixtureDir(t *testing.T, pgData, prefix string) string {
 	if err := syscall.Stat(pgData, &dataSt); err != nil {
 		t.Fatalf("stat pgdata %s: %v", pgData, err)
 	}
-	for _, base := range []string{"/dev/shm", "/var/tmp"} {
+	// Test clusters may already live on /dev/shm (pgTestBaseDir); /tmp is
+	// often a separate tmpfs mount.
+	for _, base := range []string{"/dev/shm", "/tmp", "/var/tmp"} {
 		var st syscall.Stat_t
 		if err := syscall.Stat(base, &st); err != nil || st.Dev == dataSt.Dev {
 			continue
