@@ -351,6 +351,8 @@ func fakeCoordinatorExecOptions(env []string) coordinatorExecOptions {
 		Args:         []string{"--model", "fake/model"},
 		Env:          append(base, env...),
 		StartTimeout: 20 * time.Second,
+		// Tasks here are not beads; read none, rather than run bd.
+		TaskResources: func(string) ([]string, error) { return nil, nil },
 	}
 }
 

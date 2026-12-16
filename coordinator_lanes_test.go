@@ -585,3 +585,56 @@ func TestExecTaskCoordinatorResumeOffLeavesParkedToMain(t *testing.T) {
 		t.Fatalf("resumed with resume off: %+v", lanesNow(t))
 	}
 }
+
+func TestExecTaskCoordinatorsSerializeOnSharedResources(t *testing.T) {
+	h := laneHarness(t, 3)
+	res := map[string][]string{"t-a": {"lock:deploy-api"}, "t-b": {"lock:deploy-api", "rollout-target:prod"}, "t-c": {"rollout-target:staging"}}
+	h.opts.TaskResources = func(task string) ([]string, error) { return res[task], nil }
+	h.start()
+	a := mustCreateDelegation(t, DelegationRequest{Goal: "deploy a HOLD-a", Bead: "t-a"})
+	b := mustCreateDelegation(t, DelegationRequest{Goal: "deploy b HOLD-b", Bead: "t-b"})
+	c := mustCreateDelegation(t, DelegationRequest{Goal: "deploy c HOLD-c", Bead: "t-c"})
+	for _, d := range []Delegation{a, b, c} {
+		mustEnqueue(t, d)
+	}
+	// a and c share nothing and run at once; b shares a's lock and waits,
+	// though the cap has room.
+	execEventually(t, "a and c run", func() bool {
+		la, okA := laneFor(t, "t-a")
+		lc, okC := laneFor(t, "t-c")
+		return okA && okC && la.Busy && lc.Busy
+	})
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := laneFor(t, "t-b"); ok || len(h.deliveredBy(b.ID)) != 0 || execStatus(t).Pending != 1 {
+		t.Fatalf("b started beside a, which holds the same lock: %+v", lanesNow(t))
+	}
+	if la, _ := laneFor(t, "t-a"); !slices.Equal(la.Resources, []string{"lock:deploy-api"}) {
+		t.Fatalf("t-a status resources = %q", la.Resources)
+	}
+	// c ending does not free b; a ending does.
+	parkDelegation(t, c.ID)
+	h.releaseHold("c")
+	execEventually(t, "c ends", func() bool { _, ok := laneFor(t, "t-c"); return !ok })
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := laneFor(t, "t-b"); ok {
+		t.Fatal("b started while a still holds the lock")
+	}
+	parkDelegation(t, a.ID)
+	h.releaseHold("a")
+	execEventually(t, "b runs once a ends", func() bool { l, ok := laneFor(t, "t-b"); return ok && l.Busy && len(h.deliveredBy(b.ID)) == 1 })
+	parkDelegation(t, b.ID)
+	h.releaseHold("b")
+	execEventually(t, "every task coordinator ends", func() bool { return len(lanesNow(t)) == 0 })
+}
+
+func TestTaskResourcesFromLabels(t *testing.T) {
+	if got := (func() []string {
+		var out []string
+		for name := range validBeadResourceLocks(Bead{ID: "x", Labels: []string{"lock:Deploy-API", "lock:", "rollout-target:prod", "other"}}) {
+			out = append(out, name)
+		}
+		return out
+	})(); len(got) != 1 || got[0] != "deploy-api" {
+		t.Fatalf("lock names = %q", got)
+	}
+}

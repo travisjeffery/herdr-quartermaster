@@ -255,13 +255,28 @@ run on more than one host.
 Not fenced yet: the MCP tools and `work` commands, and beads created
 under the task, which the main session has no reason to touch.
 
+## A resource graph (shipped)
+
+Task identity alone decided independence in phase 1. Now two task
+coordinators also conflict when their tasks share a resource: a
+`lock:<name>` label, or the same `rollout-target:<target>`. A queued
+delegation, or a resume, whose task shares a resource with a running
+task coordinator waits until it ends, even with room under the cap.
+`exec.task_coordinators[].resources` in `coordinator status --json`
+lists each running one's resources.
+
+- Resources are read from the task and reused for a minute.
+- A task that can't be read has no resources. Dispatch still enforces
+  `lock:*` for its workers, and failing closed here would leave the task
+  waiting for good.
+- Repositories are not resources. Workers use their own worktrees, and
+  most tasks share a repository, so serializing on one would undo the
+  parallelism. `## Boundaries` is prose; a task that must not overlap
+  another says so with a `lock:*` label.
+
 ## Later phases
 
-1. **A resource graph.** Decide independence from more than task
-   identity: the repositories a task touches, its `## Boundaries`
-   section, rollout targets and `lock:*` labels. Two delegations conflict
-   when their resources overlap; conflicting ones serialize.
-2. **A router-only main session.** The desk gives every delegation a task,
+1. **A router-only main session.** The desk gives every delegation a task,
    so the main session only routes, and its context stays near the fixed
    prompt.
 

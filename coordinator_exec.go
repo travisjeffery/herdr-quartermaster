@@ -333,6 +333,9 @@ type coordinatorExecOptions struct {
 	// one per task (coordinator_lanes.go); 0 sends every delegation to the
 	// main pi.
 	TaskCoordinators int
+	// TaskResources reads a task's resources for the resource graph
+	// (coordinator_lane_resources.go); default taskResources.
+	TaskResources func(task string) ([]string, error)
 	// ResumeParked starts a task coordinator for a parked delegation when
 	// inbox items arrive about its task (coordinator_lanes.go).
 	ResumeParked bool
@@ -541,6 +544,8 @@ type coordinatorExec struct {
 	returnSends   int
 	// laneEnded is when each task's last lane closed, for resumeCooldown.
 	laneEnded map[string]time.Time
+	// laneRes caches tasks' resources (coordinator_lane_resources.go).
+	laneRes map[string]laneResources
 	// laneHold pauses starting lanes after a failed start, with backoff;
 	// laneTimer wakes the deliverer when a pause holding back a lane ends.
 	laneHold     time.Time
@@ -688,7 +693,7 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 		opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1),
 		sawConfig: initPrefs.HasConfig, inboxPending: prev.InboxPending, lastSample: -1,
 		compactor: piCompactor{budget: opts.CompactAt}, stderr: stderr,
-		lanes: map[string]*execLane{}, queueTask: map[string]string{}, routedAway: map[string]string{}, laneEnded: map[string]time.Time{},
+		lanes: map[string]*execLane{}, queueTask: map[string]string{}, routedAway: map[string]string{}, laneEnded: map[string]time.Time{}, laneRes: map[string]laneResources{},
 	}
 	defer func() { _ = s.transcript.Close() }()
 	s.meta = coordinatorExecMeta{
