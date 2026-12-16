@@ -26,11 +26,12 @@ var goalTemplate = template.Must(template.Must(tapInboxBodyTmpl.Clone()).Funcs(t
 type goalRequest struct {
 	Scope, Order string
 	Page         int
+	Find         goalFind
 }
 
 var goalScopes = map[string]string{"all": "", "attention": "Attention needed", "prompts": "Approval prompts", "questions": "Questions and commands", "parked": "Parked decisions", "plans": "Checked plans", "proposals": "Proposals", "ready": "Ready to merge", "delegations": "Delegations", "in-progress": "In progress", "stale-triage": "Stale or waiting", "fleet": "Active tasks"}
 
-func goalRequestFrom(q url.Values) goalRequest {
+func goalRequestFrom(q url.Values, origins ...string) goalRequest {
 	scope := q.Get("scope")
 	if scope == "" {
 		legacy := q.Get("view")
@@ -54,14 +55,27 @@ func goalRequestFrom(q url.Values) goalRequest {
 		order = "updated-desc"
 	}
 	page, _ := strconv.Atoi(q.Get("page"))
-	return goalRequest{scope, order, max(1, page)}
+	find := parseGoalFind(q, origins)
+	if find.Enabled {
+		if scope == "attention" {
+			find.Attention = true
+		}
+		scope = "all"
+	}
+	return goalRequest{Scope: scope, Order: order, Page: max(1, page), Find: find}
 }
-func (r goalRequest) isDefault() bool { return r == (goalRequest{"all", "updated-desc", 1}) }
+
+func (r goalRequest) isDefault() bool {
+	return r == (goalRequest{Scope: "all", Order: "updated-desc", Page: 1})
+}
 
 type goalOrder struct {
 	Value, Label string
 	Selected     bool
 }
+
+const goalPageSize = 32
+
 type goalPage struct {
 	goalRequest
 	FilterLabel       string
@@ -77,7 +91,7 @@ func makeGoalPage(r goalRequest, groups []goalGroup) goalPage {
 	for i := range p.Orders {
 		p.Orders[i].Selected = p.Orders[i].Value == r.Order
 	}
-	const size = 32
+	const size = goalPageSize
 	n := 0
 	for _, g := range groups {
 		n += len(g.Tasks)
@@ -132,6 +146,12 @@ func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
 	if err := render("body_chat", s); err != nil {
 		return nil, err
 	}
+	if r.Find.Enabled {
+		if err := e.renderFind(&buf, r); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
 	tasks := r.Scope == "all" || r.Scope == "attention" || r.Scope == "in-progress" || r.Scope == "fleet"
 	var groups []goalGroup
 	if tasks {
@@ -144,6 +164,9 @@ func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
 		p.Warnings = slices.Concat(p.Warnings, src.warnings)
 	}
 	if err := goalTemplate.ExecuteTemplate(&buf, "head", p); err != nil {
+		return nil, err
+	}
+	if err := goalSearchTemplate.ExecuteTemplate(&buf, "quick", r); err != nil {
 		return nil, err
 	}
 	attention := r.Scope == "attention"

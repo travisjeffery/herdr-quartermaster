@@ -11,6 +11,11 @@
     const scope = legacy.get(hash) || (hash.startsWith('run-') ? 'questions' : undefined);
     const exact = hash.startsWith('run-') || hash === 'parked' || hash === 'delegations-pending';
     if (scope && (activity.dataset.scope !== scope || !exact)) {
+      // Legacy section fragments leave search. In particular, keeping the
+      // find flag on an exact #parked or #run- link would redirect forever.
+      if (activity.dataset.scope === 'find') {
+        for (const key of ['find', 'q', 'attention', 'goal', 'state']) url.searchParams.delete(key);
+      }
       url.searchParams.set('scope', scope);
       url.searchParams.delete('page');
       if (!exact) url.hash = 'activity';

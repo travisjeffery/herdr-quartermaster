@@ -231,6 +231,7 @@ type cachedInboxBase struct {
 	stateStamp     deskLocalStateStamp
 	snap           inboxSnapshot
 	activity       goalSources
+	find           goalFindIndex
 	autonomyRemote *inboxAutonomyCatalog
 	autonomySelf   *inboxAutonomyCatalog
 

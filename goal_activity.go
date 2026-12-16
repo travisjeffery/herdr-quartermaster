@@ -178,6 +178,18 @@ func goalDependencyBlockers(beads []Bead) map[string]string {
 func goalGroupTasks(beads []Bead, history map[string][]goalMark, order string) []goalGroup {
 	return filteredGoalGroups(beads, history, order, goalDependencyBlockers(beads), nil, nil)
 }
+
+// Shared by the grouped timeline and the flat, deduplicated lookup results.
+func goalGroupIDs(b Bead, isParent bool) []string {
+	if keys := b.parentIDs(); len(keys) > 0 {
+		return keys
+	}
+	if isParent {
+		return []string{b.ID}
+	}
+	return []string{""}
+}
+
 func filteredGoalGroups(beads []Bead, history map[string][]goalMark, order string, blockers map[string]string, workers map[string]*inboxFleetThread, keep func(*goalTask) bool) []goalGroup {
 	byID := map[string]Bead{}
 	parents := map[string]bool{}
@@ -198,14 +210,7 @@ func filteredGoalGroups(beads []Bead, history map[string][]goalMark, order strin
 		if keep != nil && !keep(t) {
 			continue
 		}
-		keys := b.parentIDs()
-		if len(keys) == 0 && parents[id] {
-			keys = []string{id}
-		}
-		if len(keys) == 0 {
-			keys = []string{""}
-		}
-		for _, key := range keys {
+		for _, key := range goalGroupIDs(b, parents[id]) {
 			g := groups[key]
 			if g == nil {
 				title := goalSnippet(byID[key].Title)
