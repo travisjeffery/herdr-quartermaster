@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -92,7 +93,7 @@ func goalMilestone(id, key, phase, summary string, at time.Time) goalMark {
 	} else {
 		label = "Milestone"
 	}
-	return goalMark{"milestone", id + ":" + key, label, msg, at}
+	return goalMark{"milestone", id + ":" + key, label, msg, at, nil}
 }
 
 func readGoalMilestones(ctx context.Context, cards *inboxCardReader, ids []string, h map[string][]goalMark) error {
@@ -140,7 +141,7 @@ func goalDelegationMarks(visible map[string]bool, shown []inboxDelegation, h map
 		}
 		seen[d.ID] = true
 		if msg := goalSnippet(d.Goal); msg != "" {
-			h[d.Bead] = append(h[d.Bead], goalMark{"prompt", d.ID, "Prompt", "Delegated goal · " + msg, d.CreatedAt})
+			h[d.Bead] = append(h[d.Bead], goalMark{"prompt", d.ID, "Prompt", "Delegated goal · " + msg, d.CreatedAt, nil})
 		}
 		if !d.Terminal || d.Canceled || d.FinishedAt == nil {
 			continue
@@ -150,7 +151,7 @@ func goalDelegationMarks(visible map[string]bool, shown []inboxDelegation, h map
 		if d.UpdatedAt.Equal(*d.FinishedAt) && d.Summary != "" {
 			msg += " · " + goalSnippet(d.Summary)
 		}
-		h[d.Bead] = append(h[d.Bead], goalMark{"reply", d.ID, "Reply", msg, *d.FinishedAt})
+		h[d.Bead] = append(h[d.Bead], goalMark{"reply", d.ID, "Reply", msg, *d.FinishedAt, nil})
 	}
 }
 
@@ -177,11 +178,16 @@ func goalDecisionMarks(tasks map[string]Bead, snap inboxSnapshot, notices []Desk
 		if !ok || b.Status == StatusClosed || e.Kind != DeskDecisionNeeded || e.Clears == nil || e.Clears.Bead != b.ID || e.File == "" {
 			continue
 		}
+		var review *goalDecisionReview
 		switch e.Clears.Kind {
 		case "needs_me":
 			if _, active := questions[b.ID]; !active || b.Status != StatusNeedsMe || e.Clears.Key != asked(b) {
 				continue
 			}
+			if rev := questions[b.ID].ReviewRevision; rev != "" && rev != e.ExpectHash {
+				continue
+			}
+			review = goalQuestionReview(b, questions[b.ID])
 			hasQuestion[b.ID] = true
 		case "prompt":
 			if p, active := prompts[b.ID]; !active || e.ExpectHash == "" || p.Hash != e.ExpectHash {
@@ -204,7 +210,7 @@ func goalDecisionMarks(tasks map[string]Bead, snap inboxSnapshot, notices []Desk
 		if msg == "" {
 			msg = "See Attention needed for this pending Desk notice."
 		}
-		h[b.ID] = append(h[b.ID], goalMark{"decision", e.File, "Decision", msg, e.At})
+		h[b.ID] = append(h[b.ID], goalMark{"decision", e.File, "Decision", msg, e.At, review})
 	}
 	for id, q := range questions {
 		b, ok := tasks[id]
@@ -222,7 +228,7 @@ func goalDecisionMarks(tasks map[string]Bead, snap inboxSnapshot, notices []Desk
 		if msg == "" {
 			msg = "Approval prompt waiting for an operator."
 		}
-		h[id] = append(h[id], goalMark{"decision", "prompt:" + p.Hash, "Decision", msg, time.Time{}})
+		h[id] = append(h[id], goalMark{"decision", "prompt:" + p.Hash, "Decision", msg, time.Time{}, nil})
 	}
 }
 
@@ -246,8 +252,26 @@ func goalPlanMarks(tasks map[string]Bead, plans []inboxPlan, h map[string][]goal
 		if p.Why != "" {
 			context += " · " + p.Why
 		}
-		h[p.Bead] = append(h[p.Bead], goalMark{"decision", "plan:" + p.Digest, "Plan decision", goalSnippet(context), p.UpdatedAt})
+		review := &goalDecisionReview{Kind: "plan"}
+		if storeSHA256HexRE.MatchString(p.Digest) {
+			review.Revision = p.Digest
+		}
+		h[p.Bead] = append(h[p.Bead], goalMark{"decision", "plan:" + p.Digest, "Plan decision", goalSnippet(context), p.UpdatedAt, review})
 	}
+}
+
+func goalQuestionReview(b Bead, q inboxQuestion) *goalDecisionReview {
+	if q.Kind == "run" {
+		return &goalDecisionReview{Kind: "run"}
+	}
+	if q.Parked || !q.Tappable || q.FreeText == nil || q.Bead == layer2Target || !isValidDeskTaskID(q.Bead) || !strings.HasPrefix(q.ReviewRevision, tapPasskeyHashPrefix) || !storeSHA256HexRE.MatchString(strings.TrimPrefix(q.ReviewRevision, tapPasskeyHashPrefix)) {
+		return nil
+	}
+	canonical, ok := parseTappableNeedsMeQuestion(b.Notes)
+	if !ok || b.ID != q.Bead || b.Status != StatusNeedsMe || canonical.Hash != q.ReviewRevision {
+		return nil
+	}
+	return &goalDecisionReview{"marked-question", q.ReviewRevision}
 }
 
 func goalQuestionMark(b Bead, live inboxQuestion, cards *inboxCardReader) goalMark {
@@ -265,5 +289,5 @@ func goalQuestionMark(b Bead, live inboxQuestion, cards *inboxCardReader) goalMa
 	if msg == "" {
 		msg = "Waiting for an operator decision"
 	}
-	return goalMark{"decision", "question:" + asked(b), "Decision", goalSnippet(msg), at}
+	return goalMark{"decision", "question:" + asked(b), "Decision", goalSnippet(msg), at, goalQuestionReview(b, live)}
 }

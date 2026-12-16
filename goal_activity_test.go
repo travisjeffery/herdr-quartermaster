@@ -20,7 +20,7 @@ func goalFixture() ([]Bead, map[string][]goalMark) {
 	t0 := time.Date(2026, 4, 7, 9, 0, 0, 0, time.UTC)
 	at := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Minute) }
 	beads := []Bead{{ID: "demo", Title: "Prepare the demo", Status: StatusOpen, CreatedAt: at(0)}, {ID: "demo-examples", Parent: "demo", Title: "Verify the examples", Status: StatusNeedsMe, CreatedAt: at(4)}, {ID: "demo-fixture", Parent: "demo", Title: "Build the sample dataset", Status: StatusClosed, CreatedAt: at(1), ClosedAt: at(22)}, {ID: "follow-up", Title: "Collect accessibility notes", Status: StatusOpen}}
-	h := map[string][]goalMark{"demo-examples": {goalMilestone("demo-examples", "1", "fixture", "Preview fixture ready", at(40)), {"decision", "q1", "Decision", "Choose the example to feature.", at(54)}}, "demo-fixture": {goalMilestone("demo-fixture", "2", "verified", "Sample rows validated", at(20))}}
+	h := map[string][]goalMark{"demo-examples": {goalMilestone("demo-examples", "1", "fixture", "Preview fixture ready", at(40)), {"decision", "q1", "Decision", "Choose the example to feature.", at(54), nil}}, "demo-fixture": {goalMilestone("demo-fixture", "2", "verified", "Sample rows validated", at(20))}}
 	var prompts []qmpEvent
 	for i, id := range []string{"msg-000000000001", "msg-000000000002", "msg-000000000003", "msg-000000000004"} {
 		prompts = append(prompts, qmpEvent{Kind: qmpEventMessageDelivered, At: at(6 + i*6), Subject: qmpSubject{Bead: "demo-examples", Message: id}, Audience: []string{qmpKindOperator}})

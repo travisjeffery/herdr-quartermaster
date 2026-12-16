@@ -26,3 +26,18 @@
 .ga .trail button[data-kind=milestone]{background:var(--ok-bg);color:var(--ok)}.ga .trail button[data-kind=decision]{background:var(--warn-bg);color:var(--warn)}
 .ga .inspector{padding:.65rem .85rem;border-radius:.4rem;background:var(--surface-alt);font-size:.86rem}.ga .inspector strong{display:block}
 .ga .coverage{margin-top:1.25rem;border-top:1px solid var(--border);padding-top:.85rem}.ga :focus-visible{outline:3px solid var(--accent);outline-offset:2px}.ga [hidden]{display:none!important}
+/* Native dialog supplies a modal focus scope on both layouts. CSS anchors
+   keep placement under nonce-only CSP; older engines use a centered dialog. */
+.ga-decision-anchor{anchor-name:--goal-decision}
+.ga-decision{box-sizing:border-box;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:1.1rem;width:min(29rem,calc(100vw - 2rem));max-height:75dvh;overflow:auto;box-shadow:0 12px 40px #0003}
+.ga-decision{overscroll-behavior:contain}.ga-decision::backdrop{background:#17232c52}
+.ga-decision-head{display:flex;gap:1rem;align-items:center;justify-content:space-between}
+.ga-decision h2{margin:0;font-size:1.25rem}.ga-decision-sub,.ga-decision-status{font-size:.82rem;color:var(--muted)}
+.ga-decision pre,.ga-decision p{white-space:pre-wrap;overflow-wrap:anywhere}
+.ga-decision pre{font:inherit;margin:.5rem 0;padding:.55rem .65rem}.ga-decision fieldset{margin:.5rem 0;padding:.35rem .65rem;border:1px solid var(--border);border-radius:.5rem}.ga-decision legend{font-weight:600}.ga-decision fieldset label{display:flex;align-items:center;gap:.4rem;font-weight:400;margin:.2rem 0}.ga-decision .hint{font-size:.8rem;color:var(--muted)}.ga-decision .hint span+span{margin-left:.35rem}.ga-decision label{display:block;font-weight:600;margin:.65rem 0 .25rem}
+.ga-decision textarea,.ga-decision select,.ga-decision button{font:inherit;color:inherit}
+.ga-decision textarea,.ga-decision select{box-sizing:border-box;width:100%;padding:.5rem;border:1px solid var(--border);border-radius:.45rem;background:var(--surface)}
+.ga-decision form button{display:block;min-height:2.75rem;width:100%;margin:.5rem 0;padding:.55rem;background:var(--accent-bg);border:1px solid var(--accent);border-radius:.5rem;cursor:pointer}
+.ga-decision [hidden]{display:none!important}
+@supports(position-area:bottom){@media(min-width:960px){.ga-decision{position:fixed;position-anchor:--goal-decision;inset:auto;position-area:span-all right;position-try-fallbacks:flip-inline;position-try-order:most-width;align-self:safe center;width:min(29rem,calc(100% - 1rem));margin:.4rem;max-height:calc(100dvh - 2rem)}}}
+@media(max-width:640px){.ga-decision{position:fixed;inset:auto 0 0;margin:0;width:100%;max-width:none;max-height:86dvh;border-radius:1rem 1rem 0 0;padding:1rem 1rem calc(1rem + env(safe-area-inset-bottom))}.ga-decision-head button,.ga-decision fieldset label{min-height:2.75rem}}
