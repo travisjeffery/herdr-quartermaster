@@ -5,6 +5,8 @@ package main
 import (
 	"os"
 	"syscall"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/testleak"
 )
 
 const (
@@ -41,6 +43,7 @@ func initFastTestTmpDir() func() {
 			_ = os.RemoveAll(dir)
 			continue
 		}
+		testleak.Track(dir)
 		return func() { _ = os.RemoveAll(dir) }
 	}
 	return func() {}

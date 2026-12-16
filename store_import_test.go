@@ -260,7 +260,7 @@ func TestStoreImportEndToEndCLI(t *testing.T) {
 
 func TestStoreImportRefusesUnmarkedForeignClusterBeforeMigrate(t *testing.T) {
 	bins := requireLocalPostgres(t)
-	root, err := mkShortTempDir("qmf", storeDefaultPort)
+	root, err := trackedShortTempDir("qmf", storeDefaultPort)
 	if err != nil {
 		t.Fatalf("mkShortTempDir: %v", err)
 	}
