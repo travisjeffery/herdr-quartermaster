@@ -43,6 +43,8 @@ import (
 const (
 	maxTaskCoordinators    = 100
 	coordinatorExecTaskTag = "[quartermaster.task-coordinator]"
+	// coordinatorExecResumeTag opens a resumed lane's prompt.
+	coordinatorExecResumeTag = "[quartermaster.task-resume]"
 )
 
 func coordinatorExecTasksDir() string { return filepath.Join(coordinatorExecDir(), "tasks") }
@@ -125,8 +127,13 @@ type execLane struct {
 	steering  []InboxItem
 	steerKey  string
 	steerSeen bool
-	ended     chan struct{}
-	endOnce   bool
+	// resume is the parked delegation a resumed lane picks up, and
+	// resumeItems the inbox items its prompt carries; nil for a lane that
+	// delivers a queued delegation.
+	resume      *Delegation
+	resumeItems []InboxItem
+	ended       chan struct{}
+	endOnce     bool
 }
 
 // endLocked tells the lane's runner the lane is done.
@@ -145,12 +152,13 @@ type execLaneStatus struct {
 	SessionFile  string    `json:"session_file,omitempty"`
 	StartedAt    time.Time `json:"started_at,omitzero"`
 	Busy         bool      `json:"busy"`
+	Resumed      bool      `json:"resumed,omitempty"`
 }
 
 func (s *coordinatorExec) laneStatusLocked() []execLaneStatus {
 	var out []execLaneStatus
 	for _, l := range s.lanes {
-		st := execLaneStatus{Task: l.task, DelegationID: l.delegation, SessionFile: l.sessionFile, StartedAt: l.started, Busy: l.busy}
+		st := execLaneStatus{Task: l.task, DelegationID: l.delegation, SessionFile: l.sessionFile, StartedAt: l.started, Busy: l.busy, Resumed: l.resume != nil}
 		if l.proc != nil && l.proc.cmd.Process != nil {
 			st.PID = l.proc.cmd.Process.Pid
 		}
@@ -455,7 +463,11 @@ func (s *coordinatorExec) closeLane(l *execLane) {
 	l.endLocked()
 	key, steering := l.steerKey, l.steering
 	returned := l.pending
-	l.pending, l.steering, l.steerKey = nil, nil, ""
+	if l.resume != nil && !l.answered {
+		// pi never took the resume prompt, so the items in it go back too.
+		returned = append(returned, l.resumeItems...)
+	}
+	l.pending, l.steering, l.steerKey, l.resumeItems = nil, nil, "", nil
 	s.mu.Unlock()
 	if key != "" {
 		var cleared struct {
@@ -492,6 +504,7 @@ func (s *coordinatorExec) closeLane(l *execLane) {
 	if s.lanes[l.task] == l {
 		delete(s.lanes, l.task)
 	}
+	s.laneEnded[l.task] = time.Now()
 	if finalize {
 		s.finalized = append(s.finalized, id)
 	}
@@ -541,6 +554,20 @@ func (s *coordinatorExec) laneObserver(l *execLane) func([]byte, rpcRecord) erro
 				Disposition string `json:"disposition"`
 			}
 			_ = json.Unmarshal(rec.Data, &disp)
+			if l.resume != nil {
+				// Not a delivery: the delegation was delivered before it
+				// parked. A refused prompt hands its items to the main pi.
+				if !rec.Success {
+					s.returned = append(s.returned, l.resumeItems...)
+				}
+				l.resumeItems = nil
+				l.answered = true
+				if !rec.Success || disp.Disposition == "handled" || l.settled {
+					l.endLocked()
+				}
+				s.signal()
+				return nil
+			}
 			err := s.delegationAnswerLocked(l.delegation, rec, disp.Disposition, now)
 			l.answered = true
 			if !rec.Success || disp.Disposition == "handled" || l.settled {
@@ -602,13 +629,16 @@ func inboxItemKey(it InboxItem) string {
 }
 
 // routeInbox hands each running lane the new inbox items about its task
-// and marks them routed, so the main pi's wake leaves them out. Items the
-// inbox can't be read for stay with the main pi.
+// and marks them routed, so the main pi's wake leaves them out. With
+// ResumeParked, items about a task that has no lane but has a parked
+// delegation start a lane that resumes it, carrying them in its prompt.
+// Items the inbox can't be read for stay with the main pi.
 func (s *coordinatorExec) routeInbox() {
 	s.mu.Lock()
 	from := max(s.routedThrough, s.meta.InboxThrough)
 	through := s.inboxPending
-	if len(s.lanes) == 0 || through <= from {
+	resume := s.lanesOn() && s.opts.ResumeParked
+	if (len(s.lanes) == 0 && !resume) || through <= from {
 		s.mu.Unlock()
 		return
 	}
@@ -626,21 +656,44 @@ func (s *coordinatorExec) routeInbox() {
 		return
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].At.Before(items[j].At) })
+	routable := func(it InboxItem) (string, bool) {
+		at := fmt.Sprintf("%019d", it.At.UnixNano())
+		return at, at > from && at <= through && it.Bead != "" && it.Kind != EventCoordinatorExecDown && !cfg.suppressInteractiveNudgeFor(it)
+	}
+	var parked map[string]Delegation
+	if resume {
+		parked = s.parkedFor(items, routable)
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if through <= s.routedThrough {
+		s.mu.Unlock()
 		return
 	}
+	now := time.Now()
+	var resumes []*execLane
 	for _, it := range items {
-		at := fmt.Sprintf("%019d", it.At.UnixNano())
-		if at <= from || at > through || it.Bead == "" || it.Kind == EventCoordinatorExecDown || cfg.suppressInteractiveNudgeFor(it) {
+		at, ok := routable(it)
+		if !ok {
 			continue
 		}
 		l := s.lanes[it.Bead]
-		if l == nil || l.proc == nil || l.endOnce {
+		switch {
+		case l == nil:
+			d, ok := parked[it.Bead]
+			if !ok || !s.canResumeLocked(it.Bead, now) {
+				continue
+			}
+			l = &execLane{task: it.Bead, delegation: d.ID, reqID: "resume-" + d.ID + "-" + rpcID(), resume: &d, ended: make(chan struct{})}
+			s.lanes[l.task] = l
+			resumes = append(resumes, l)
+			l.resumeItems = append(l.resumeItems, it)
+		case slices.Contains(resumes, l):
+			l.resumeItems = append(l.resumeItems, it)
+		case l.proc == nil || l.endOnce:
 			continue
+		default:
+			l.pending = append(l.pending, it)
 		}
-		l.pending = append(l.pending, it)
 		s.routedAway[inboxItemKey(it)] = at
 	}
 	s.routedThrough = through
@@ -649,6 +702,141 @@ func (s *coordinatorExec) routeInbox() {
 			delete(s.routedAway, k)
 		}
 	}
+	s.mu.Unlock()
+	for _, l := range resumes {
+		s.startResumeLane(l)
+	}
+}
+
+// resumeCooldown is how long after a task's lane closes before inbox items
+// about it may resume it, so a lane whose own last actions raise items
+// cannot restart itself in a loop. Items in that window go to the main pi.
+// A variable for tests.
+var resumeCooldown = time.Minute
+
+// canResumeLocked reports whether a lane may start now to resume a parked
+// delegation on task: there is room under the cap, no pause holds lanes
+// back, the task's last lane closed long enough ago, and no queued
+// delegation is waiting for the task (it takes the next lane itself).
+func (s *coordinatorExec) canResumeLocked(task string, now time.Time) bool {
+	if s.stopping || len(s.lanes) >= s.opts.TaskCoordinators {
+		return false
+	}
+	if now.Before(laterOf(s.queueHold, s.prefsHold, s.laneHold)) {
+		return false
+	}
+	if ended, ok := s.laneEnded[task]; ok && now.Sub(ended) < resumeCooldown {
+		return false
+	}
+	return !slices.ContainsFunc(s.queue, func(id string) bool { return s.queueTask[id] == task })
+}
+
+// parkedFor finds, for each task among the routable items that has no lane,
+// its parked delegation, the most recently updated if there are several. It
+// reads the delegations only when some item needs one.
+func (s *coordinatorExec) parkedFor(items []InboxItem, routable func(InboxItem) (string, bool)) map[string]Delegation {
+	want := map[string]bool{}
+	s.mu.Lock()
+	for _, it := range items {
+		if _, ok := routable(it); ok && s.lanes[it.Bead] == nil {
+			want[it.Bead] = true
+		}
+	}
+	s.mu.Unlock()
+	if len(want) == 0 {
+		return nil
+	}
+	ds, err := ActiveDelegations()
+	if err != nil {
+		s.noteError("resume parked delegations: list delegations", err)
+		return nil
+	}
+	out := map[string]Delegation{}
+	for _, d := range ds {
+		if d.State != DelegationParked || !want[d.Bead] {
+			continue
+		}
+		if cur, ok := out[d.Bead]; !ok || d.UpdatedAt.After(cur.UpdatedAt) {
+			out[d.Bead] = d
+		}
+	}
+	return out
+}
+
+// startResumeLane starts a task coordinator for l's parked delegation and
+// prompts it with the delegation, its last checkpoint and the new items.
+// The delegation was delivered before it parked, so there is no receipt to
+// move. If the lane can't start, its items go to the main pi.
+func (s *coordinatorExec) startResumeLane(l *execLane) {
+	fail := func(what string, err error) {
+		if err != nil {
+			s.noteError(what, err)
+		}
+		s.mu.Lock()
+		if s.lanes[l.task] == l {
+			delete(s.lanes, l.task)
+		}
+		s.returned = append(s.returned, l.resumeItems...)
+		l.resumeItems = nil
+		if err != nil {
+			s.laneFailures++
+			s.laneHold = time.Now().Add(coordinatorExecBackoff(s.laneFailures))
+			s.laneAlarmLocked(s.laneHold)
+		}
+		s.mu.Unlock()
+		s.signal()
+	}
+	// An earlier resume in the same pass may have failed and set a pause.
+	s.mu.Lock()
+	held := time.Now().Before(s.laneHold)
+	s.mu.Unlock()
+	if held {
+		fail("", nil)
+		return
+	}
+	prefs, ok := s.lanePrefs()
+	if !ok {
+		fail("", nil)
+		return
+	}
+	s.mu.Lock()
+	generation := s.meta.Generation
+	s.mu.Unlock()
+	now := time.Now().UTC()
+	lease := execTaskLease{Task: l.task, DelegationID: l.delegation, Generation: generation, StartedAt: now}
+	if err := saveTaskLease(lease); err != nil {
+		fail("task coordinator for "+l.task+": record lease", err)
+		return
+	}
+	p, session, err := s.spawnLane(l)
+	if err != nil {
+		_ = removeTaskLease(l.task)
+		fail("task coordinator for "+l.task+": start pi", err)
+		return
+	}
+	lease.PID = p.cmd.Process.Pid
+	lease.PIDStart = processStartTime(lease.PID)
+	lease.SessionFile = session
+	if err := saveTaskLease(lease); err != nil {
+		stopRPCAndWait(p)
+		_ = removeTaskLease(l.task)
+		fail("task coordinator for "+l.task+": record lease", err)
+		return
+	}
+	s.mu.Lock()
+	if s.stopping {
+		s.mu.Unlock()
+		stopRPCAndWait(p)
+		_ = removeTaskLease(l.task)
+		fail("", nil)
+		return
+	}
+	text := coordinatorExecWakeupPrompt(coordinatorExecResumePrompt(*l.resume, l.resumeItems), prefs, time.Now())
+	l.proc, l.sessionFile, l.started = p, session, now
+	s.laneFailures = 0
+	s.lanesWG.Add(1)
+	s.mu.Unlock()
+	go s.runLane(l, text)
 }
 
 // steerLanes steers each lane's routed items into its running turn, one
@@ -756,6 +944,39 @@ func coordinatorExecLanePrompt(d Delegation) string {
 	b.WriteString("- Act only on this task, its PRs and its workers. Leave every other task to the main coordinator.\n")
 	b.WriteString("- Hand implementation, investigation and review to workers (`quartermaster dispatch`, `quartermaster tell`). Keep your own work to deciding, checking and reporting.\n")
 	b.WriteString("- This session ends when this turn ends. Reply before then: done, blocked or needs_tj, or `--status parked` with a checkpoint when work goes on without you. The main coordinator follows parked work.\n")
+	b.WriteString("- Inbox updates about this task are steered into this turn.\n")
+	return b.String()
+}
+
+// coordinatorExecResumePrompt is a resumed lane's prompt: the parked
+// delegation, its last checkpoint, the inbox items that woke it, and the
+// task coordinator brief.
+func coordinatorExecResumePrompt(d Delegation, items []InboxItem) string {
+	var checkpoint DelegationEvent
+	for _, e := range d.Events {
+		if e.State == DelegationParked {
+			checkpoint = e
+		}
+	}
+	head, _ := json.Marshal(struct {
+		DelegationID string    `json:"delegation_id"`
+		Bead         string    `json:"bead"`
+		ParkedAt     time.Time `json:"parked_at,omitzero"`
+	}{d.ID, d.Bead, checkpoint.At})
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s\n", coordinatorExecResumeTag, head)
+	fmt.Fprintf(&b, "You are the task coordinator for %s, resumed because inbox items arrived about it: a short session for this task only, running beside the main background coordinator and other task coordinators. Its delegation %s is parked.\n\nGoal:\n%s\n\n", d.Bead, d.ID, d.Goal)
+	if checkpoint.Summary != "" {
+		fmt.Fprintf(&b, "Checkpoint when it parked (%s): %s\n\n", checkpoint.At.UTC().Format(time.RFC3339), checkpoint.Summary)
+	}
+	if len(items) > 0 {
+		through := fmt.Sprintf("%019d", items[len(items)-1].At.UnixNano())
+		b.WriteString(coordinatorExecInboxDeltaPrompt(through, items, 0))
+		b.WriteString("\n")
+	}
+	b.WriteString("- Act only on this task, its PRs and its workers. Leave every other task to the main coordinator.\n")
+	b.WriteString("- Hand implementation, investigation and review to workers (`quartermaster dispatch`, `quartermaster tell`). Keep your own work to deciding, checking and reporting.\n")
+	fmt.Fprintf(&b, "- This session ends when this turn ends. If the work is over, reply once: `quartermaster coordinator reply %s --status done|blocked|needs_tj --summary \"...\"`. If it still waits, leave it parked: no reply.\n", d.ID)
 	b.WriteString("- Inbox updates about this task are steered into this turn.\n")
 	return b.String()
 }

@@ -333,6 +333,9 @@ type coordinatorExecOptions struct {
 	// one per task (coordinator_lanes.go); 0 sends every delegation to the
 	// main pi.
 	TaskCoordinators int
+	// ResumeParked starts a task coordinator for a parked delegation when
+	// inbox items arrive about its task (coordinator_lanes.go).
+	ResumeParked bool
 	// ReadInbox lists the pending inbox for an inbox wake; default readInbox.
 	ReadInbox func() ([]InboxItem, error)
 	// StartTimeout bounds pi's first get_state; default 30s.
@@ -390,6 +393,7 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 		CompactAt:            piCompactBudget(cfg.DelegatedConfig.CompactAtTokens),
 		SteerInbox:           !cfg.DelegatedConfig.QueueInbox,
 		TaskCoordinators:     cfg.DelegatedConfig.TaskCoordinators,
+		ResumeParked:         !cfg.DelegatedConfig.ParkedOnMain,
 		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
 		Env:                  coordinatorExecEnv(cfg),
 		Dir:                  coordinatorHome(),
@@ -535,6 +539,8 @@ type coordinatorExec struct {
 	returned      []InboxItem
 	returning     []InboxItem
 	returnSends   int
+	// laneEnded is when each task's last lane closed, for resumeCooldown.
+	laneEnded map[string]time.Time
 	// laneHold pauses starting lanes after a failed start, with backoff;
 	// laneTimer wakes the deliverer when a pause holding back a lane ends.
 	laneHold     time.Time
@@ -682,7 +688,7 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 		opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1),
 		sawConfig: initPrefs.HasConfig, inboxPending: prev.InboxPending, lastSample: -1,
 		compactor: piCompactor{budget: opts.CompactAt}, stderr: stderr,
-		lanes: map[string]*execLane{}, queueTask: map[string]string{}, routedAway: map[string]string{},
+		lanes: map[string]*execLane{}, queueTask: map[string]string{}, routedAway: map[string]string{}, laneEnded: map[string]time.Time{},
 	}
 	defer func() { _ = s.transcript.Close() }()
 	s.meta = coordinatorExecMeta{
