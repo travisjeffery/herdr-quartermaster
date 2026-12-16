@@ -166,6 +166,7 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 - [Headless inbox runner](docs/inbox-runner.md) — Opt-in single-flight headless coordinator turns for routine inbox events.
 
 ### Agent backends
+- [Headless workers and on-demand panes](docs/workers.md) — Claude workers run as `claude -p`; panes open on focus, Desk click, or `needs_me`, capped by `[herdr] max_panes`.
 - [pi workers & quota router](docs/pi.md) — Setup, control socket, ask-gate, and virtual-model failover routing.
 - [Native pi RPC backend](docs/pi-rpc.md) — Headless local RPC worker backend, board viewer, steering, and retention.
 - [Headless pi coordinator](docs/pi-headless.md) — Opt-in headless post-merge coordinator for enrolled native workers.

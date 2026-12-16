@@ -1,8 +1,9 @@
 // Sessions panel on the Activity view: each harness session's state, task,
 // pane, current tool and age, from GET /desk/activity/sessions and kept live
 // by the /desk/activity/sessions/stream Server-Sent Events stream (polling
-// the JSON when the stream is unavailable). Read-only: it renders text
-// nodes only and never posts.
+// the JSON when the stream is unavailable). It renders text nodes only; its
+// one action is a row's Open button, which asks this host to show that
+// task's session in a herdr pane (POST /desk/activity/sessions/open).
 (() => {
   const STATES = {
     waiting_on_user: 'Waiting on you',
@@ -12,6 +13,28 @@
     ended: 'Ended',
   };
   const POLL_MS = 15000;
+  const DESK_CSRF_HEADER = 'X-Quartermaster-Desk';
+  const DESK_CSRF_VALUE = '1';
+
+  // openSession asks the desk host to open task's session in a pane and
+  // resolves to the message to show.
+  const openSession = async (fetchFn, url, task) => {
+    try {
+      const res = await fetchFn(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {'Content-Type': 'application/json', Accept: 'application/json', [DESK_CSRF_HEADER]: DESK_CSRF_VALUE},
+        body: JSON.stringify({task}),
+      });
+      let body = {};
+      try { body = await res.json(); } catch { /* an empty body keeps the status text */ }
+      if (!res.ok) return {ok: false, message: body.reason || body.error || `Could not open (${res.status})`};
+      return {ok: true, message: body.message || 'Opened'};
+    } catch {
+      return {ok: false, message: 'Could not reach the desk'};
+    }
+  };
   const MAX_STREAM_FAILURES = 3;
 
   const formatAge = secs => {
@@ -34,7 +57,7 @@
     return node;
   };
 
-  const rowFor = (doc, s, receivedAt, now) => {
+  const rowFor = (doc, s, receivedAt, now, root) => {
     const li = el(doc, 'li', 'ga-session');
     li.dataset.state = s.state || 'working';
     li.dataset.session = s.session_id || '';
@@ -44,6 +67,14 @@
       el(doc, 'span', 'ga-session-task', s.task || 'No task'),
       el(doc, 'span', 'ga-session-age', formatAge(ageOf(s, receivedAt, now))),
     );
+    if (s.task && typeof root?.qmOpen === 'function') {
+      const open = el(doc, 'button', 'ga-session-open', 'Open');
+      open.type = 'button';
+      open.dataset.task = s.task;
+      open.title = 'Show this session in a herdr pane';
+      open.onclick = () => root.qmOpen(s.task, open);
+      head.append(open);
+    }
     const meta = [s.harness, s.pane].filter(Boolean).join(' · ');
     const tool = s.tool ? `Running ${s.tool}` : (s.last_tool ? `Last ${s.last_tool}` : '');
     const detail = [tool, s.summary].filter(Boolean).join(' — ');
@@ -58,7 +89,7 @@
     const list = root.querySelector('.ga-sessions-list');
     const empty = root.querySelector('.empty');
     const sessions = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
-    list.replaceChildren(...sessions.map(s => rowFor(doc, s, receivedAt, now)));
+    list.replaceChildren(...sessions.map(s => rowFor(doc, s, receivedAt, now, root)));
     if (empty.dataset.text === undefined) empty.dataset.text = empty.textContent;
     empty.textContent = snapshot?.error || empty.dataset.text;
     empty.hidden = sessions.length > 0 && !snapshot?.error;
@@ -91,6 +122,16 @@
     const stopEvery = deps.clearInterval || globalThis.clearInterval;
     const now = deps.now || Date.now;
     const state = {snapshot: null, receivedAt: 0, source: null, poll: null, tick: null, failures: 0};
+    if (root.dataset.open) {
+      root.qmOpen = async (task, button) => {
+        button.disabled = true;
+        const result = await openSession(fetchFn, root.dataset.open, task);
+        button.disabled = false;
+        button.dataset.result = result.ok ? 'ok' : 'error';
+        button.title = result.message;
+        return result;
+      };
+    }
 
     const apply = snapshot => {
       state.snapshot = snapshot;
@@ -151,7 +192,7 @@
     };
   };
 
-  const api = {formatAge, ageOf, render, updateAges, start, STATES};
+  const api = {formatAge, ageOf, render, updateAges, start, openSession, STATES};
   if (typeof window !== 'undefined') window.qmActivitySessions = api;
   const root = typeof document !== 'undefined' && document.getElementById ? document.getElementById('ga-sessions') : null;
   if (root) start(root);

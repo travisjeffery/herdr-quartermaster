@@ -189,7 +189,7 @@ func (h Herdr) Agents() ([]Agent, error) {
 func (h Herdr) observedAgents() ([]Agent, bool, error) {
 	var native []Agent
 	if h.hostName() == localHost {
-		native = rpcAgents()
+		native = append(rpcAgents(), headlessWorkerAgents()...)
 	}
 	return h.agentsWithNative(native)
 }
@@ -380,6 +380,26 @@ func (h Herdr) WorkspaceRename(workspace, label string) error {
 	return err
 }
 
+// TabCreate opens a tab in workspace and returns its root pane.
+func (h Herdr) TabCreate(workspace, cwd, label string, focus bool) (string, error) {
+	res, err := h.call(callTimeout, "tab", "create", "--workspace", workspace, "--cwd", cwd, "--label", label, focusFlag(focus))
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		RootPane struct {
+			ID string `json:"pane_id"`
+		} `json:"root_pane"`
+	}
+	if err := json.Unmarshal(res, &r); err != nil {
+		return "", err
+	}
+	if r.RootPane.ID == "" {
+		return "", fmt.Errorf("herdr tab create returned no root pane")
+	}
+	return r.RootPane.ID, nil
+}
+
 func (h Herdr) TabRename(tab, label string) error {
 	_, err := h.callRPC(callTimeout, "tab.rename", map[string]any{"tab_id": tab, "label": label}, "tab", "rename", tab, label)
 	return err
@@ -464,6 +484,12 @@ func (h Herdr) Prompt(target, text string) error {
 	if id, ok := rpcAgentID(target); ok {
 		_, err := rpcTell(id, text)
 		return err
+	}
+	if h.hostName() == localHost {
+		// A worker without a pane (workers.go).
+		if handled, err := promptHeadlessWorker(target, text); handled {
+			return err
+		}
 	}
 	_, err := h.callRPC(callTimeout, "agent.prompt", map[string]any{"target": target, "text": text}, "agent", "prompt", target, text)
 	return err

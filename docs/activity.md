@@ -137,8 +137,10 @@ raw events.
 
 ## Desk
 
-The Activity view on the Desk has a read-only Sessions panel with the same
-states. It loads `GET /desk/activity/sessions` (JSON) and then follows
+The Activity view on the Desk has a Sessions panel with the same states. A row
+that belongs to a task has an **Open** button, which shows that task's session
+in a herdr pane on the desk's host (`POST /desk/activity/sessions/open`; see
+[workers.md](workers.md)). Apart from that button, the panel is read-only. It loads `GET /desk/activity/sessions` (JSON) and then follows
 `GET /desk/activity/sessions/stream`, a Server-Sent Events stream that sends a
 new snapshot whenever the feed changes. Under Postgres, the stream wakes on the
 `qm_activity` notification. Without it, the stream checks every 3 seconds. If

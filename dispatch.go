@@ -234,6 +234,11 @@ func focusBead(cfg Config, h Herdr, id, kind, role string) (string, error) {
 	if rpcExists(id) {
 		return "", fmt.Errorf("%s belongs to pi-rpc and has no pane; use quartermaster rpc view %s or quartermaster rpc status %s", id, id, id)
 	}
+	// A headless worker, or one whose pane closed: watch it or resume its
+	// session in a pane (workers.go).
+	if msg, handled, err := focusWorkerSession(cfg, h, id); handled {
+		return msg, err
+	}
 	if cfg.WorkerBackend == rpcBackend {
 		name := agentName(id)
 		listed, _ := agentsOnHosts(cfg, h)
@@ -302,6 +307,9 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	for _, host := range cfg.hostNames() {
 		for _, a := range listed[host] {
 			if a.Name == name {
+				if a.Backend == headlessBackend {
+					return id + " already has a headless worker; log " + workerLogPath(name), nil
+				}
 				if o.Focus {
 					return "focused the agent already on " + id + onHost(host), cfg.herdrOn(h, host).Focus(name)
 				}
@@ -419,6 +427,9 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		}
 	}
 	hh := cfg.herdrOn(h, host)
+	// A local Claude worker runs headless unless someone asked to watch it
+	// (workers.go); everything else gets a pane.
+	headless := cfg.HerdrWorkers.headless() && kind == "claude" && host == localHost && !o.Focus
 	var (
 		opened  Opened
 		branch  string
@@ -434,19 +445,28 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			}
 		}
 		branch = branchFor(cfg.BranchPrefix, b)
-		opened, err = openOrCreateWorktree(cfg, hh, host, repo, branch, name, o.Focus)
-		if err != nil {
-			return "", err
+		if headless {
+			workdir, err = ensureLocalWorktree(cfg, repo, branch)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			opened, err = openOrCreateWorktree(cfg, hh, host, repo, branch, name, o.Focus)
+			if err != nil {
+				return "", err
+			}
+			workdir = opened.Path
 		}
-		workdir = opened.Path
 	} else {
 		workdir, err = ensureRoleDir(id)
 		if err != nil {
 			return "", fmt.Errorf("role dir for %s: %w", id, err)
 		}
-		opened, err = hh.WorkspaceCreate(workdir, name, o.Focus)
-		if err != nil {
-			return "", fmt.Errorf("workspace for %s (%s): %w", id, workdir, err)
+		if !headless {
+			opened, err = hh.WorkspaceCreate(workdir, name, o.Focus)
+			if err != nil {
+				return "", fmt.Errorf("workspace for %s (%s): %w", id, workdir, err)
+			}
 		}
 		if rn, ok := cfg.repoName(b); ok {
 			if rn != "" {
@@ -495,8 +515,10 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			}
 		}
 	}
-	tab := opened.PaneID[:strings.LastIndex(opened.PaneID, ":")] + ":t1"
-	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
+	if !headless {
+		tab := opened.PaneID[:strings.LastIndex(opened.PaneID, ":")] + ":t1"
+		_ = hh.TabRename(tab, shortTitle(b.Title, 34))
+	}
 	// The brief says how to check the level, so an older notice is moot.
 	clearAutonomyNotice(host, name)
 	text := briefForRoleWithForge(b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
@@ -513,26 +535,41 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		}
 		_ = bd.Note(id, fmt.Sprintf("%s dispatched %s%s%s — quartermaster dispatch", auto, kind, roleSuffix, onHost(host)))
 	}
-	env := cfg.agentEnvOn(host, kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
-	if role.Name != roleImplementer {
-		env += " QUARTERMASTER_ROLE=" + shellQuote(role.Name)
-	}
+	env := workerEnvLine(cfg, host, kind, id, role.Name)
 	if arManifestPath != "" {
 		env += " QUARTERMASTER_AUTORESEARCH_MANIFEST=" + shellQuote(arManifestPath)
 	}
-	if host == localHost {
-		// The bead's own socket to the executor and the shims, if one is
-		// running (S1: advisory routing).
-		if ex := execEnv(id); ex != "" && !strings.Contains(env, ex) {
-			env += ex
+	chain := func(summary string) (string, error) {
+		if o.RolloutTarget == "" {
+			return summary, nil
 		}
+		ch, cerr := chainRolloutBead(cfg, liveRolloutChainEnv(cfg), id, RolloutChainOpts{
+			Target:      o.RolloutTarget,
+			By:          o.By,
+			SkipEnforce: true,
+		})
+		if cerr != nil {
+			return summary, fmt.Errorf("started worker, but chaining rollout bead failed: %w", cerr)
+		}
+		return summary + "; " + ch.Message, nil
 	}
-	_ = hh.Run(opened.PaneID, env)
 	if kind == "claude" && host == localHost {
 		// Its hooks report what it is doing (activity_hooks.go); a remote
 		// host's worktree isn't reachable from here.
 		installWorkerActivityHooks(workdir)
 	}
+	rec := workerSession{Task: id, Name: name, Harness: "claude", Kind: kind, Role: role.Name, Cwd: workdir, Branch: branch, Args: args}
+	if headless {
+		if _, err := launchHeadlessWorker(rec, env, text, ""); err != nil {
+			return "", err
+		}
+		where := "headless, log " + workerLogPath(name)
+		if !role.Worktree || role.Name != roleImplementer {
+			return chain(fmt.Sprintf("started %s on %s (%s, role %s, dir %s)", kind, id, where, role.Name, workdir))
+		}
+		return chain(fmt.Sprintf("started %s on %s (%s, branch %s)", kind, id, where, branch))
+	}
+	_ = hh.Run(opened.PaneID, env)
 	where := opened.PaneID + onHost(host)
 	startedSummary := func() string {
 		if !role.Worktree {
@@ -553,36 +590,28 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			return "", err
 		}
 		h.Notify("quartermaster: "+id+" is waiting for you", "Answer its startup prompt (folder trust?) in "+where+"; the brief follows.")
-		summary := startedSummary() + "; it is at a startup prompt, the brief is queued"
-		if o.RolloutTarget != "" {
-			ch, cerr := chainRolloutBead(cfg, liveRolloutChainEnv(cfg), id, RolloutChainOpts{
-				Target:      o.RolloutTarget,
-				By:          o.By,
-				SkipEnforce: true,
-			})
-			if cerr != nil {
-				return summary, fmt.Errorf("started worker, but chaining rollout bead failed: %w", cerr)
-			}
-			summary += "; " + ch.Message
-		}
-		return summary, nil
+		recordPaneWorker(rec, kind, host, opened)
+		return chain(startedSummary() + "; it is at a startup prompt, the brief is queued")
 	}
+	recordPaneWorker(rec, kind, host, opened)
 	if err := hh.Prompt(name, text); err != nil {
 		return "", fmt.Errorf("brief %s: %w", name, err)
 	}
-	summary := startedSummary()
-	if o.RolloutTarget != "" {
-		ch, cerr := chainRolloutBead(cfg, liveRolloutChainEnv(cfg), id, RolloutChainOpts{
-			Target:      o.RolloutTarget,
-			By:          o.By,
-			SkipEnforce: true,
-		})
-		if cerr != nil {
-			return summary, fmt.Errorf("started worker, but chaining rollout bead failed: %w", cerr)
-		}
-		summary += "; " + ch.Message
+	return chain(startedSummary())
+}
+
+// recordPaneWorker keeps a session record for a local Claude worker in a
+// pane, so its pane can close when idle and reopen on its session later.
+func recordPaneWorker(rec workerSession, kind, host string, opened Opened) {
+	if kind != "claude" || host != localHost {
+		return
 	}
-	return summary, nil
+	_, _ = updateWorkerSession(rec.Name, true, func(w *workerSession) {
+		started := w.Started
+		*w = rec
+		w.Started = started
+		w.Mode, w.Pane, w.Workspace = herdrWorkersPane, opened.PaneID, opened.WorkspaceID
+	})
 }
 
 // resolve removes a finished bead's linked worktree and, once its PR merged,
@@ -590,7 +619,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 // bead's branch, never the main checkout or a workspace other agents share.
 // force resolves an open bead or a working agent's, and removes a worktree
 // with modified or untracked files; without it, a dirty worktree is kept.
-func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
+func resolve(cfg Config, h Herdr, id string, force bool) (_ string, err error) {
 	if rpcExists(id) {
 		return "", fmt.Errorf("native RPC worktree retained for session recovery; stop with quartermaster rpc stop %s before explicit cleanup (docs/pi-rpc.md)", id)
 	}
@@ -608,6 +637,18 @@ func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
 			}
 		}
 	}
+	if rec, ok := loadWorkerSession(agentName(id)); ok && rec.running() {
+		if !force {
+			return "", fmt.Errorf("%s's headless worker (pid %d) is still running", id, rec.PID)
+		}
+		// Its process group: claude and whatever it started.
+		_ = syscall.Kill(-rec.PID, syscall.SIGTERM)
+	}
+	defer func() {
+		if err == nil {
+			removeWorkerSession(agentName(id))
+		}
+	}()
 	role, roleErr := cfg.resolveRoleForBead(b, "")
 	_, hasDir := hasRoleDir(id)
 	if hasDir || (roleErr == nil && !role.Worktree) {

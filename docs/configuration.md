@@ -213,6 +213,12 @@ reap_on_close = true      # immediately reap eligible unfocused idle/done panes 
 sidecar_ttl = "6h"        # idle age before SIGTERMing stale worker `agy acp --gemini-dir` sidecars and clearing stale keyring sentinels ("0s" disables)
 sidecar_interval = "5m"   # periodic sweep interval for untracked closed panes and stale agy ACP sidecars ("0s" disables periodic sweeps)
 
+[herdr]                   # headless Claude workers and on-demand panes (docs/workers.md)
+workers = "headless"      # "pane" gives every worker an interactive pane, as before
+max_panes = 6             # cap on open worker panes; the least recently used idle one closes first (0 = no cap)
+workspace = "quartermaster workers"  # herdr workspace worker panes open in, one tab per worker
+idle_close = "10m"        # close a worker pane this long after its session stopped with nothing pending ("0s" disables)
+
 [inbox_runner]            # opt-in headless coordinator turns for allowlisted inbox events (docs/inbox-runner.md)
 enabled = false           # opt-in; set false and restart ticker to roll back
 idle_seconds = 120        # min eligible item age and interactive coordinator idle window

@@ -229,3 +229,43 @@ test('start polls without EventSource and survives a failed fetch', async () => 
   assert.ok(t.timers.some(x => x.ms === 15000));
   ctl.stop();
 });
+
+test('rows with a task get an Open button that posts to the open endpoint', async () => {
+  const { root, list } = makeRoot();
+  root.dataset.open = '/desk/activity/sessions/open';
+  const calls = [];
+  const fetch = async (url, opts) => {
+    calls.push({ url, opts });
+    if (opts?.method === 'POST') return { ok: true, status: 200, json: async () => ({ task: 'task-1', message: 'resumed task-1' }) };
+    return { ok: true, json: async () => snapshot };
+  };
+  const t = fakeTimers();
+  const ctl = api.start(root, { fetch, EventSource: null, ...t, now: () => 0 });
+  await ctl.ready;
+  const buttons = root.querySelectorAll('.ga-session-open');
+  assert.equal(buttons.length, 1, 'only the row with a task gets a button');
+  assert.equal(buttons[0].dataset.task, 'task-1');
+  const result = await buttons[0].onclick();
+  assert.deepEqual(result, { ok: true, message: 'resumed task-1' });
+  const post = calls.find(c => c.opts?.method === 'POST');
+  assert.equal(post.url, '/desk/activity/sessions/open');
+  assert.equal(post.opts.headers['X-Quartermaster-Desk'], '1');
+  assert.equal(post.opts.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(post.opts.body), { task: 'task-1' });
+  assert.equal(buttons[0].dataset.result, 'ok');
+  assert.equal(list.children.length, 2);
+  ctl.stop();
+});
+
+test('openSession reports refusals and network failures', async () => {
+  const refused = await api.openSession(async () => ({ ok: false, status: 409, json: async () => ({ error: 'task-9 has no session to open on this host' }) }), '/o', 'task-9');
+  assert.deepEqual(refused, { ok: false, message: 'task-9 has no session to open on this host' });
+  const down = await api.openSession(async () => { throw new Error('offline'); }, '/o', 'task-9');
+  assert.deepEqual(down, { ok: false, message: 'Could not reach the desk' });
+});
+
+test('without data-open, rows have no buttons', () => {
+  const { root } = makeRoot();
+  api.render(root, snapshot, 0, 0);
+  assert.equal(root.querySelectorAll('.ga-session-open').length, 0);
+});

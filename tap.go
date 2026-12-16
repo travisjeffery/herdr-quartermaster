@@ -661,7 +661,8 @@ type tapServer struct {
 	deskClose          *tapCloseEnv
 	deskTasks          *tapTaskEnv
 	deskDial           func() (*DeskDaemonClient, bool)
-	base               string // "http(s)://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
+	workerOpen         func(task string) (string, error) // nil opens through herdr (workers.go)
+	base               string                            // "http(s)://<magicdns-name-or-tailnet-ip>:<port>" when known from listener bind
 	boundIP            net.IP
 	tlsEnabled         bool
 	tlsDomain          string
@@ -786,6 +787,7 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/close/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskCloseAssertionOptions)))
 	mux.HandleFunc("/desk/activity/sessions", tapDenyFraming(tapDeskSecurityHeaders(s.handleActivitySessions)))
 	mux.HandleFunc("/desk/activity/sessions/stream", tapDenyFraming(tapDeskSecurityHeaders(s.handleActivitySessionsStream)))
+	mux.HandleFunc("/desk/activity/sessions/open", tapDenyFraming(tapDeskSecurityHeaders(s.handleActivitySessionOpen)))
 	mux.HandleFunc("/desk/tasks", tapDenyFraming(s.handleDeskTasks))
 	mux.HandleFunc("/desk/tasks/resolve", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskTasksResolve)))
 	mux.HandleFunc("/desk/tasks/", tapDenyFraming(s.handleDeskTasks))

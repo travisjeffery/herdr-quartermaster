@@ -14,3 +14,6 @@
 .ga-session[data-state=ended],.ga-session[data-state=idle]{opacity:.75}
 .ga-session .ga-session-meta{margin:.15rem 0 0}
 .ga-session-detail{margin:.15rem 0 0;color:var(--text);overflow-wrap:anywhere}
+.ga-session-open{margin-left:auto;font:inherit;font-size:.85em;padding:.1rem .6rem;border:1px solid var(--muted);border-radius:999px;background:transparent;color:var(--text);cursor:pointer}
+.ga-session-open[disabled]{opacity:.5;cursor:progress}
+.ga-session-open[data-result=error]{border-color:var(--warn);color:var(--warn)}
