@@ -1335,6 +1335,7 @@
     };
     const hashToTab = {
       '#desk': 'desk',
+      '#activity': 'inbox',
       '#prompts': 'inbox',
       '#questions': 'inbox',
       '#parked': 'inbox',
@@ -1384,8 +1385,27 @@
     setLayout(storageGet(window.localStorage, LAYOUT_KEY) || 'split');
     const initialHashTab = hashToTab[window.location.hash];
     const savedTab = storageGet(window.sessionStorage, TAB_KEY);
-    const defaultTab = shell.getAttribute('data-default-tab') || 'inbox';
-    setTab(initialHashTab || savedTab || defaultTab);
+    const activity = document.getElementById('activity');
+    const defaultTab = activity ? 'inbox' : shell.getAttribute('data-default-tab') || 'inbox';
+    const syncActivityNavigation = () => {
+      const hash = window.location.hash;
+      if (!activity || (hash !== '#activity' && !hash.startsWith('#run-') && hash !== '#parked' && hash !== '#delegations-pending' && (hash || activity.dataset.scope === 'all'))) return false;
+      setTab('inbox');
+      if (getLayout() === 'chat') setLayout('inbox');
+      return true;
+    };
+    if (!syncActivityNavigation()) setTab(initialHashTab || (activity && savedTab === 'fleet' ? 'inbox' : savedTab) || defaultTab);
+    if (activity) {
+      window.addEventListener('hashchange', syncActivityNavigation);
+      // Selecting Desk doesn't change the URL. A second tap on the current
+      // Activity shortcut must show its pane even without a hashchange.
+      for (const link of document.querySelectorAll('a[href$="#activity"]')) {
+        link.addEventListener('click', event => {
+          if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          if (link.href === window.location.href) syncActivityNavigation();
+        });
+      }
+    }
 
     const sidebarApi = window.qmDeskSidebar;
     const sidebar =
@@ -2032,7 +2052,7 @@
           el(
             'div',
             'desk-banner-body',
-            'Needs You decision cards and Delegations & Fleet remain fully active. ' +
+            'Activity and its decision cards remain available. ' +
               'Start the opt-in daemon with `quartermaster desk daemon start` to enable live streaming chat. ' +
               'Any unsent draft stays saved locally in this browser.',
           ),
@@ -6168,7 +6188,15 @@
       }
     });
 
-    window.addEventListener('beforeunload', () => {
+    window.addEventListener('beforeunload', event => {
+      // Images are deliberately memory-only. Let the operator stay on this
+      // document rather than silently losing staged files on a scope change.
+      if (!attachmentsCtrl?.hasPending?.()) return;
+      event.preventDefault();
+      event.returnValue = true;
+    });
+    window.addEventListener('pagehide', event => {
+      if (event.persisted) return; // A restored page still owns its draft.
       cancelStream();
       attachmentsCtrl?.destroy?.();
       taskLinkResolver?.destroy?.();

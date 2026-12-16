@@ -779,7 +779,7 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
-	html := htmlRec.Body.String()
+	html := htmlRec.Body.String() + activityTestHTML(t, s, "delegations")
 	for _, want := range []string{
 		`viewport-fit=cover`,
 		`rel="manifest" href="/desk/manifest.webmanifest"`,
@@ -791,7 +791,7 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 		`apple-mobile-web-app-capable`,
 		`data-tab-target="desk"`,
 		`data-tab-target="inbox"`,
-		`data-tab-target="fleet"`,
+		`href="/desk?scope=attention#activity"`,
 		`data-layout-mode="split"`,
 		`id="desk-panel"`,
 		`id="desk-format-md-btn"`,
@@ -2172,7 +2172,7 @@ func TestTapDeskHandoffStripSSRAndDaemonPromptIntact(t *testing.T) {
 		t.Fatalf("expected 0 HandoffResults with only decision_needed events, got %+v", onlyDecSnap.HandoffResults)
 	}
 
-	onlyDecHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	onlyDecHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=delegations", nil, nil, tapPhoneAddr)
 	if onlyDecHTMLRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", onlyDecHTMLRec.Code)
 	}
@@ -2279,7 +2279,7 @@ func TestTapDeskHandoffStripSSRAndDaemonPromptIntact(t *testing.T) {
 		t.Fatalf("unexpected second HandoffResult: %+v", mixedSnap.HandoffResults[1])
 	}
 
-	mixedHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	mixedHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=delegations", nil, nil, tapPhoneAddr)
 	mixedHTML := mixedHTMLRec.Body.String()
 	mixedPanel := parseHTMLSectionByMarker(t, mixedHTML, `<div id="desk-panel"`)
 	if len(mixedPanel.findByClass("handoff-row")) != 0 {
@@ -2366,7 +2366,7 @@ func TestTapDeskHandoffStripSSRAndDaemonPromptIntact(t *testing.T) {
 	if rec, reply := postDeskJSON(t, s, "/inbox/desk/ack", map[string]any{"ids": []string{dDone.ID, dFail.ID}}); rec.Code != http.StatusOK || !reply.OK {
 		t.Fatalf("POST /inbox/desk/ack = %d %+v", rec.Code, reply)
 	}
-	afterAckHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	afterAckHTMLRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=delegations", nil, nil, tapPhoneAddr)
 	afterAckPending := parseDelegationsPendingNode(t, afterAckHTMLRec.Body.String())
 	if !afterAckPending.hasClass("hidden") || len(afterAckPending.findByClass("handoff-row")) != 0 {
 		t.Fatalf("expected #delegations-pending hidden with 0 rows after acking all results, classes=%v rows=%d",
@@ -3098,7 +3098,7 @@ func TestTapDeskVisibilitySSRAndJSON(t *testing.T) {
 	}
 
 	// 2. Verify /desk SSR HTML structurally with zero inline style/on* attributes.
-	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=questions", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
@@ -3121,19 +3121,17 @@ func TestTapDeskVisibilitySSRAndJSON(t *testing.T) {
 		t.Errorf("SSR #questions missing age badges: %q", qText)
 	}
 
-	ipSec := parseHTMLSectionByMarker(t, body, `<section id="in-progress"`)
+	ipSec := activityTestSection(t, s, "in-progress")
 	ipText := ipSec.fullText()
 	for _, want := range []string{"2/4 done", "coding", "CI", "review", "rollout", "30m"} {
 		if !strings.Contains(ipText, want) {
 			t.Errorf("SSR #in-progress missing %q in %q", want, ipText)
 		}
 	}
-	fills := ipSec.findByClass("vis-bar-fill")
-	if len(fills) != 1 || !fills[0].hasClass("w-50") {
-		t.Fatalf("SSR #in-progress progress bar fills = %+v, want 1 fill with w-50", fills)
+	if !strings.Contains(ipText, "Worker details") {
+		t.Error("missing opt-in worker context")
 	}
-
-	staleSec := parseHTMLSectionByMarker(t, body, `<section id="stale-triage"`)
+	staleSec := parseHTMLSectionByMarker(t, activityTestHTML(t, s, "stale-triage"), `<section id="stale-triage"`)
 	staleCards := staleSec.findByClass("triage-card")
 	if len(staleCards) != 4 {
 		t.Fatalf("SSR #stale-triage card count = %d, want 4", len(staleCards))
@@ -3608,7 +3606,7 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 	}
 
 	// 1. GET & HEAD /desk serve SSR HTML cleanly (HEAD omits body); GET & HEAD /inbox, /inbox/, /desk/, / redirect 302 -> /desk.
-	deskGet := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	deskGet := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=attention", nil, nil, tapPhoneAddr)
 	if deskGet.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %q", deskGet.Code, deskGet.Body.String())
 	}
@@ -3632,11 +3630,11 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 		t.Fatalf("HEAD /desk = %d body_len=%d, want 200 empty body", deskHead.Code, deskHead.Body.Len())
 	}
 
-	for _, p := range []string{"/", "/inbox", "/inbox/", "/desk/"} {
+	for p, want := range map[string]string{"/": "/desk", "/desk/": "/desk", "/inbox": "/desk?scope=attention", "/inbox/": "/desk?scope=attention"} {
 		for _, m := range []string{http.MethodGet, http.MethodHead} {
 			rec := doDeskReq(s, m, tapGuardName+p, nil, nil, tapPhoneAddr)
-			if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/desk" {
-				t.Fatalf("%s %s = %d Location=%q, want 302 /desk", m, p, rec.Code, rec.Header().Get("Location"))
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != want {
+				t.Fatalf("%s %s = %d Location=%q, want 302 %s", m, p, rec.Code, rec.Header().Get("Location"), want)
 			}
 			if rec.Header().Get("Cache-Control") != "no-store" {
 				t.Errorf("%s %s Cache-Control = %q, want no-store", m, p, rec.Header().Get("Cache-Control"))
@@ -3960,9 +3958,9 @@ func TestTapDeskFiltersExpandAndAskSSRAndJSON(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
-	body := htmlRec.Body.String()
+	body := activityTestHTML(t, s, "attention") + activityTestHTML(t, s, "delegations")
 
-	for _, secID := range []string{"in-progress", "fleet", "questions", "delegations"} {
+	for _, secID := range []string{"questions", "delegations"} {
 		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
 		hosts := sec.findByClass("sec-filter-host")
 		if len(hosts) != 1 || hosts[0].Attrs["data-filter-section"] != secID {
@@ -3970,28 +3968,17 @@ func TestTapDeskFiltersExpandAndAskSSRAndJSON(t *testing.T) {
 		}
 	}
 
-	// Expandable rows in #in-progress and #fleet have accessible aria-expanded="false" toggle + hidden .row-details.
-	for _, secID := range []string{"in-progress", "fleet"} {
-		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
-		btns := sec.findByClass("row-expand-btn")
-		details := sec.findByClass("row-details")
-		if len(btns) == 0 || len(btns) != len(details) {
-			t.Fatalf("#%s expand buttons=%d details=%d", secID, len(btns), len(details))
+	// Worker context is a native opt-in disclosure in both filtered timelines.
+	for _, scope := range []string{"in-progress", "fleet"} {
+		sec := activityTestSection(t, s, scope)
+		if len(sec.findByClass("ga-worker")) == 0 || len(sec.findByClass("row-ask-btn")) == 0 {
+			t.Fatalf("%s missing opt-in worker actions", scope)
 		}
-		for i, btn := range btns {
-			if btn.Attrs["aria-expanded"] != "false" || btn.Attrs["aria-controls"] != details[i].Attrs["id"] {
-				t.Errorf("#%s expand btn %d attrs = %+v, detail id=%q", secID, i, btn.Attrs, details[i].Attrs["id"])
+		txt := sec.fullText()
+		for _, want := range []string{"pi working (rpc)", "Completed milestone 6", "Note 3 kept"} {
+			if !strings.Contains(txt, want) {
+				t.Errorf("%s missing %q", scope, want)
 			}
-			if !details[i].hasClass("hidden") {
-				t.Errorf("#%s row details %d should start hidden", secID, i)
-			}
-		}
-		if txt := sec.fullText(); !strings.Contains(txt, "pi working (rpc)") || !strings.Contains(txt, "Completed milestone 6") || !strings.Contains(txt, "Note 3 kept") {
-			t.Errorf("#%s SSR details missing enriched content: %q", secID, txt)
-		}
-		askBtns := sec.findByClass("row-ask-btn")
-		if len(askBtns) != len(btns) {
-			t.Errorf("#%s ask buttons=%d want %d", secID, len(askBtns), len(btns))
 		}
 	}
 
@@ -4307,14 +4294,14 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 		t.Fatal("SSR HTML missing data-autonomy-catalog attribute on #qm-shell")
 	}
 	for _, secID := range []string{"questions", "ready", "in-progress", "fleet"} {
-		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		sec := activityTestSection(t, s, secID)
 		btns := sec.findByClass("autonomy-badge-btn")
 		if len(btns) == 0 {
 			t.Fatalf("#%s missing clickable .autonomy-badge-btn", secID)
 		}
 		for _, btn := range btns {
 			if btn.Tag != "button" || btn.Attrs["type"] != "button" ||
-				btn.Attrs["data-autonomy-section"] != secID ||
+				btn.Attrs["data-autonomy-section"] != map[string]string{"in-progress": "fleet", "fleet": "fleet", "questions": "questions", "ready": "ready"}[secID] ||
 				btn.Attrs["data-autonomy-bead"] == "" ||
 				btn.Attrs["aria-haspopup"] != "dialog" ||
 				btn.Attrs["aria-expanded"] != "false" {
@@ -5136,7 +5123,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %s", htmlRec.Code, htmlRec.Body.String())
 	}
-	html := htmlRec.Body.String()
+	html := htmlRec.Body.String() + activityTestHTML(t, s, "attention") + activityTestHTML(t, s, "stale-triage")
 	for _, want := range []string{
 		`data-close-bead="stale-1" data-close-section="stale-triage"`,
 		`data-close-bead="q-close" data-close-section="questions"`,
@@ -5303,7 +5290,7 @@ func TestTapDeskCollapsibleSidebarSSR(t *testing.T) {
 		t.Fatalf("GET /desk missing <header class=\"app-header\">")
 	}
 	headerHTML := html[hdrStart:hdrEnd]
-	for _, forbidden := range []string{`<nav class="badges"`, `class="badges"`, `id="qm-desk-pill"`, `id="qm-in-progress-pill"`, `href="#questions"`} {
+	for _, forbidden := range []string{`<nav class="badges"`, `class="badges"`, `id="qm-desk-pill"`, `id="qm-in-progress-pill"`, `href="/desk?scope=questions#activity"`} {
 		if strings.Contains(headerHTML, forbidden) {
 			t.Errorf("header still contains removed pill row fragment %q", forbidden)
 		}
@@ -5336,33 +5323,33 @@ func TestTapDeskCollapsibleSidebarSSR(t *testing.T) {
 		`href="#desk"`,
 		`id="qm-prompts-pill"`,
 		`id="qm-prompts-count"`,
-		`href="#prompts"`,
+		`href="/desk?scope=prompts#activity"`,
 		`id="qm-questions-pill"`,
 		`id="qm-questions-count"`,
-		`href="#questions"`,
-		`id="qm-parked-pill" class="pill qm-nav-item" href="#parked"`,
+		`href="/desk?scope=questions#activity"`,
+		`id="qm-parked-pill" class="pill qm-nav-item" href="/desk?scope=parked#activity"`,
 		`id="qm-parked-count" class="n">1</span>`,
 		`id="qm-plans-pill"`,
 		`id="qm-plans-count"`,
-		`href="#plans"`,
+		`href="/desk?scope=plans#activity"`,
 		`id="qm-proposals-pill"`,
 		`id="qm-proposals-count"`,
-		`href="#proposals"`,
+		`href="/desk?scope=proposals#activity"`,
 		`id="qm-ready-pill"`,
 		`id="qm-ready-count"`,
-		`href="#ready"`,
+		`href="/desk?scope=ready#activity"`,
 		`id="qm-in-progress-pill"`,
 		`id="qm-in-progress-count" class="n">1</span>`,
-		`href="#in-progress"`,
+		`href="/desk?scope=in-progress#activity"`,
 		`id="qm-stale-pill"`,
 		`id="qm-stale-count" class="n">1</span>`,
-		`href="#stale-triage"`,
+		`href="/desk?scope=stale-triage#activity"`,
 		`id="qm-delegations-pill"`,
 		`id="qm-delegations-count" class="n">1</span>`,
-		`href="#delegations"`,
+		`href="/desk?scope=delegations#activity"`,
 		`id="qm-fleet-pill"`,
 		`id="qm-fleet-count"`,
-		`href="#fleet"`,
+		`href="/desk?scope=fleet#activity"`,
 	} {
 		if !strings.Contains(sidebarHTML, wantSide) {
 			t.Errorf("sidebar HTML missing %q", wantSide)
@@ -5391,7 +5378,7 @@ func TestTapDeskCollapsibleSidebarSSR(t *testing.T) {
 		t.Fatalf("GET /desk (no parked) = %d", rec2.Code)
 	}
 	html2 := rec2.Body.String()
-	if !strings.Contains(html2, `id="qm-parked-pill" class="pill qm-nav-item hidden" href="#parked"`) {
+	if !strings.Contains(html2, `id="qm-parked-pill" class="pill qm-nav-item hidden" href="/desk?scope=parked#activity"`) {
 		t.Errorf("expected #qm-parked-pill to be hidden when parked count is 0")
 	}
 	if !strings.Contains(html2, `data-needs-you-count="2"`) {

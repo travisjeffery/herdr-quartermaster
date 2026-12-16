@@ -245,13 +245,13 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 		}
 	})
 
-	t.Run("root and /inbox redirect to /desk only when authenticated and reject POST", func(t *testing.T) {
+	t.Run("root and legacy inbox have fixed authenticated destinations and reject POST", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{}, "iphone181")
-		for _, p := range []string{"/", "/inbox", "/inbox/", "/desk/"} {
+		for p, want := range map[string]string{"/": "/desk", "/desk/": "/desk", "/inbox": "/desk?scope=attention", "/inbox/": "/desk?scope=attention"} {
 			rec := inboxRequest(s, http.MethodGet, p, "", tapPhoneAddr)
-			if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/desk" {
-				t.Fatalf("GET %s = %d Location=%q, want 302 /desk", p, rec.Code, rec.Header().Get("Location"))
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != want {
+				t.Fatalf("GET %s = %d Location=%q, want 302 %s", p, rec.Code, rec.Header().Get("Location"), want)
 			}
 		}
 		for _, p := range []string{"/", "/desk", "/desk/", "/desk.json", "/inbox", "/inbox/", "/inbox.json"} {
@@ -622,10 +622,10 @@ CLASS: 8 — one prod delete`
 
 	// 2. Test GET /desk HTML rendering (and GET /inbox redirect to /desk).
 	redirRec := inboxRequest(s, http.MethodGet, "/inbox", "", tapPhoneAddr)
-	if redirRec.Code != http.StatusFound || redirRec.Header().Get("Location") != "/desk" {
-		t.Fatalf("GET /inbox = %d Location=%q, want 302 /desk", redirRec.Code, redirRec.Header().Get("Location"))
+	if redirRec.Code != http.StatusFound || redirRec.Header().Get("Location") != "/desk?scope=attention" {
+		t.Fatalf("GET /inbox = %d Location=%q, want Attention", redirRec.Code, redirRec.Header().Get("Location"))
 	}
-	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk?scope=attention", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}
@@ -1330,7 +1330,7 @@ func renderSingleQuestionInbox(t *testing.T, b Bead, card *tapQuestionCard) (inb
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("decode /inbox.json: %v", err)
 	}
-	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk?scope=questions", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}

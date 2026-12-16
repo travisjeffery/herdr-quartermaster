@@ -1,0 +1,41 @@
+# Activity in Web Desk
+
+Desk has two views: **Chat** and **Activity**. Use **All tasks** to browse by goal or **Attention needed** to act. Attention is reachable from the header, sidebar and phone navigation, including while a timeline is collapsed. Prompts, questions (including RUN commands), plans, proposals, ready PRs, pending delegation results, safety alerts and blocked tasks do not depend on a marker being expanded. A plan or coordinator decision without a task stays standalone. A coordinator outage appears once per inbox source; when the Desk decision is available, it includes the recorded recovery instruction. Parked questions have their own filter.
+
+| Previous entry | Activity destination |
+| --- | --- |
+| `#fleet`, `#in-progress` | Active tasks or in-progress tasks, with the same grouped trails as All tasks |
+| `#inbox`, `#needs-you` | Attention needed |
+| `#prompts`, `#questions`, `#parked`, `#plans`, `#proposals`, `#ready` | The corresponding decision filter; parked disclosures open |
+| `#run-<task>` | Questions, retaining the exact RUN fragment |
+| `#delegations`, `#delegations-pending`, `#stale-triage` | Delegations, pending results, or stale triage |
+| `/desk/tasks/<id>`, `/desk?ask=<id>[&action=nudge]`, `#desk` | Full task detail, existing Chat draft shortcut, Desk Chat |
+
+Filter URLs are bookmarkable GETs, e.g. `/desk?scope=attention#activity`. `/inbox` and `/inbox/` redirect to Attention needed after authentication, retaining more-specific legacy fragments; `/desk.json` and `/inbox.json` retain their existing contracts. Signed `/tap/<token>` options, `/desk/plan/<digest>`, and `/desk/distill/<id>/<action>` still open their original confirmation pages. Selecting a timeline marker only reveals context. It does not acknowledge, approve, send a message or change a task. Reload to re-read the timeline. If a navigation would unload staged Chat images, the browser asks whether to leave. Staying keeps the images in the current composer; they are never saved to draft storage.
+
+## What is and is not mapped
+
+* **Groups** are explicit task parent fields and `parent-child` edges. A parent with no parent of its own appears with its children. A task with multiple recorded parents appears in each applicable group. Ungrouped means no recorded parent; no title, dotted ID, chat mention or result text is parsed for relationships.
+* **Dependency blockers** use the same `blocks` edges as the board. An open task waiting on a visible, non-closed prerequisite appears in Attention without changing the task's recorded status or last activity time. Closed prerequisites and non-blocking relations do not create waits.
+* **Created / Closed** use the task record's `created_at` / `closed_at`. A missing creation date produces no creation marker. Ordering uses the latest *dated marker*, or the creation date for the Created sort. Groups use their earliest member creation and latest member activity, filtered before sorting. Missing dates sort last in both directions, then stable IDs break ties. Worker presence, housekeeping, `updated_at`, checks polling and SSE ticks never advance these clocks.
+* **Prompt deliveries** join `message.delivered.subject.bead` and `subject.message`, or the durable delivered message's `to.bead` and ID. `messages.go` puts the **sender's kind** in the protocol event audience; only operator-originated deliveries qualify. A delivery marks transport acceptance, not an assistant reply. Context exposes the message reference, not the body. PostgreSQL selects only matching headers, IDs and clocks; the legacy adapter reads retained protocol segments and decodes typed message headers. All retained mapped IDs participate in ordering. Two different IDs are distinct even when their text is identical. Redelivery of one ID is not a new turn.
+* **Delegations** use the immutable request's `bead`, ID and `created_at`; a terminal response uses the same delegation ID and `finished_at` with a distinct marker kind. Result bead references are not recipients. Notifications aren't replies, cancellation isn't a reply, and later amended text is not backdated. Older records outside the current Desk delegation list have metadata-only context.
+* **Milestones** come from task-addressed milestone rows (PostgreSQL primary key) or append-ordered legacy cards (record position). Their own `at` supplies the clock. Separate records are not merged by text. Evidence blobs and capability URLs are not copied into a marker.
+* **Decisions** use active Web Desk questions/prompts, or a persisted unreadable-prompt notice when its worker is still blocked without a readable prompt. Parked and already-answered questions are not current waits. Recorded notices supply their own clock, with a matching structured card timestamp when available. Note-only questions have no invented time. Exact options and protected actions live in the existing cards, not the trail.
+* Global Desk inputs and assistant chat turns do **not** persist a task foreign key. Unflagged worker tells need not create a typed message. No transcript is opened, and no missing chat turn is synthesized. Trimmed, unavailable or incomplete history may leave a partial timeline, not a conclusion about progress.
+
+Rows are paged after sorting. Within a displayed row, **+N** opens every omitted marker, in order. Tab to a marker and use Enter or Space for its timestamp and context; use the task title for full detail.
+
+## Synthetic evidence
+
+[Desktop](images/goal-activity/desktop.png) · [Mobile](images/goal-activity/mobile.png) · [Desktop attention](images/goal-activity/desktop-attention.png) · [Mobile attention](images/goal-activity/mobile-attention.png). These are fictional fixtures rendered by the same templates as Desk, not a live session or a Muse screenshot.
+
+To reproduce with Go, Node, Playwright and Chromium already available:
+
+```sh
+out=$(mktemp -d)
+GOAL_PREVIEW_DIR="$out" go test -count=1 -run '^TestGoalActivity' .
+node web/inbox/goal_activity_preview.cjs "$out"
+```
+
+`NODE_PATH` may point at an existing Playwright installation; `CHROMIUM` may point at the installed browser. The harness intercepts requests inside an isolated browser and serves only synthetic pages. It never connects to a running Desk.

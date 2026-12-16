@@ -749,14 +749,14 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 	}
 
 	// 2. /desk HTML renders active section first, collapsed <details id="parked"> with summary count, and no handoff noise.
-	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk?scope=questions", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}
 	html := htmlRec.Body.String()
 	for _, want := range []string{
 		"Needs-Me Questions &amp; Cards — Active (2)",
-		`id="qm-parked-pill" class="pill qm-nav-item" href="#parked"`,
+		`id="qm-parked-pill" class="pill qm-nav-item" href="/desk?scope=parked#activity"`,
 		`<span id="qm-parked-count" class="n">2</span>`,
 		`<details id="parked" class="parked-box">`,
 		"Parked / Dormant (2: 1 snoozed, 1 dormant)",

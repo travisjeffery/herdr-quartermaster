@@ -2,56 +2,11 @@
 
 The Tailnet Desk Web UI (`/desk`) is a responsive desktop, laptop, and mobile
 Web UI / PWA embedded directly inside the `quartermaster` binary with zero
-external CDN, font, script, or stylesheet dependencies. It unifies three live
-operator surfaces behind Quartermaster's existing Tailscale-bound tap server
-(`quartermaster tap url` prints `http://<magicdns-or-ip>:<port>/desk`, or
-`https://<tls_domain>:<port>/desk` when `[tap] tls = true`):
-
-1. **Streaming Desk Chat** backed by the opt-in supervised background desk
-   daemon (`docs/desk-daemon.md`),
-2. **Needs You decision cards** (live approval prompts, active and parked
-   `needs_me` questions, pending checked execution plans, distill proposals,
-   and ready-to-merge PRs),
-3. **Delegations & Fleet visibility** (active, parked, and recent delegations
-   plus live fleet thread status).
+external CDN, font, script, or stylesheet dependencies. It serves **Desk Chat** and **[Activity](goal-activity.md)** behind the existing Tailscale-bound tap server. `quartermaster tap url` prints its authenticated URL.
 
 ## Responsive layout & PWA support
 
-- **Wide desktop (`>= 1360px`):** three-column split workspace showing
-  Streaming Desk Chat on the left, Needs You decision cards in the center, and
-  the Delegations & Fleet column on the right, paired with a collapsible docked
-  left navigation sidebar (`#qm-sidebar`, `212px` wide, sticky below the
-  single-row header) and the header layout switcher (`Split`, `Chat`, `Inbox`).
-  The docked sidebar state persists in browser `localStorage`
-  (`qm_desk_sidebar_v1`, expanding by default and falling back safely when
-  storage is unavailable).
-- **Laptop (`960px`–`1359px`):** two-column split workspace with a sticky
-  Desk Chat pane alongside Needs You and Delegations & Fleet. The left
-  navigation sidebar starts collapsed by default and opens as a slide-over
-  overlay drawer with backdrop so the two-column layout is never squeezed
-  horizontally.
-- **Phone / Mobile PWA (`< 960px`):** single-column touch-friendly layout with
-  a sticky bottom tab bar (`Desk`, `Needs You`, `Fleet`), slide-over section
-  navigation drawer from the top-left **Sections** toggle button,
-  `viewport-fit=cover` safe-area padding (`env(safe-area-inset-*)`), light/dark
-  `prefers-color-scheme` support, and Add-to-Home-Screen PWA metadata
-  (`/desk/manifest.webmanifest` and `/desk/icon.svg`, both embedded in the
-  binary and served behind the same Tailnet authentication).
-- **Collapsible section navigation sidebar (`web/inbox/sidebar.js`):** All 11
-  workspace sections (**Desk**, **Prompts**, **Questions**, **Parked**,
-  **Plans**, **Proposals**, **Ready to Merge**, **In Progress**,
-  **Stale / Triage**, **Delegations**, and **Fleet**) live in a vertical
-  `<nav>` landmark inside `#qm-sidebar` with live-updated count badges and
-  status tones, freeing the header's second row of vertical space. The top-left
-  **Sections** toggle button (`#qm-sidebar-toggle`, `aria-expanded`,
-  `aria-controls`) displays a compact live Needs-You count badge while
-  collapsed, and pressing `[` (outside editable inputs and modals, with zero
-  collision with `web/inbox/keybinds.js`) toggles the sidebar. Clicking any
-  section link smoothly jumps to that anchor, opens `#parked` details when
-  targeted, automatically switches the active mobile tab or desktop layout mode
-  if the target pane is currently hidden, and closes the overlay drawer on
-  `< 1360px` (which also closes on `Escape`, close button, or backdrop click
-  with keyboard focus management).
+Desktop has Split, Chat and Activity layouts and a collapsible navigation sidebar (docked at 1360px, a drawer below). On phones, the bottom navigation offers Desk, Activity and an Attention needed shortcut. Activity replaces the separate Fleet and Needs You views. Its filters preserve the existing decision cards, confirmation paths, delegation results and stale triage actions. Task titles open full detail. The [Activity guide](goal-activity.md) describes bookmark compatibility, event coverage and sorting, with synthetic desktop/mobile previews.
 
 ## Desk Web UI, API, and backwards-compatible `/inbox` routes
 
@@ -67,7 +22,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `POST /desk/tasks/resolve` | Bounded live-store batch task-ID existence check (`{"ids": [...]}`; up to 64 canonical IDs per request) returning only existing tasks (`id`, `title`, `status`, `path`) so `/desk` chat and task pages link real historical or closed tasks without false positives. Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, and `Content-Type: application/json`. |
 | `POST /desk/tasks/<id>/note` | Human-gated operator note addition (`{"text": "..."}`; up to 2000 characters, collapsed to single-line `NOTE [<operator>] via <via>: <text>` audit provenance). Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion. |
 | `POST /desk/tasks/<id>/note/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/tasks/<id>/note` call (cryptographically bound to exact task `id` and normalized note text SHA-256). |
-| `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found` redirect to exact `/desk` (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
+| `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found`: `/inbox` and `/inbox/` go to `/desk?scope=attention`; `/` and `/desk/` go to `/desk`. No fragment is supplied, preserving specific bookmarks (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
 | `GET /desk/status` | Live desk daemon status (or read-only offline status when the daemon is not running). |
 | `GET /desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
 | `GET /desk/events` | Strictly render-only Server-Sent Events (`text/event-stream`) supporting `Last-Event-ID` / `?cursor=<stream_id>:<seq>` resume. Stale or mismatched cursors return HTTP `410 Gone` (`reset_required`) or mid-stream `event: reset_required`, prompting the UI to reload `/desk/snapshot` automatically. |
@@ -224,8 +179,7 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
       composer navigation without editing conflicts.
   - **Standard (opt-in):** Native browser textarea editing; `Enter` inserts a
     newline and `Cmd/Ctrl+Enter` sends.
-- **Reusable section filter bars (`#in-progress`, `#fleet`, `#questions`, and
-  `#delegations`):** Each section renders a compact filter bar powered by the
+- **Reusable section filter bars (`#questions` and `#delegations`):** Each section renders a compact filter bar powered by the
   zero-dependency embedded module `web/inbox/filters.js`:
   - *Live search:* Filters cards and rows in real time by task/delegation ID,
     title/goal, PR number (`#123` or `123`), repo/ID prefix, stage, and status
@@ -241,14 +195,7 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     graceful in-memory fallback when storage is unavailable, and live SSE /
     `/desk.json` refreshes re-apply active filters without replacing or
     clobbering an active search input's focus or cursor selection.
-- **Expandable `#in-progress` and `#fleet` rows:** Every row in In Progress and
-  Fleet Threads includes an accessible **Details ▾ / Hide ▴** toggle
-  (`aria-expanded`, `aria-controls`) that reveals inline, bounded,
-  secret-redacted details populated in both `/desk.json` and initial SSR HTML:
-  worker status/summary, PR check summary, recent milestones (up to 4), and
-  recent notes (up to 4). Expanded row state is tracked per section and
-  preserved across live `/desk.json` refreshes (`qm_desk_expanded_v1` in
-  `sessionStorage` with in-memory fallback).
+- **Worker details:** In the Activity task trail, a native disclosure shows available worker status, model, recent notes, PR and child progress. The task link opens full detail. `#in-progress` and `#fleet` now select subsets of this same list.
 - **1-click `Ask` shortcut:** Every card/row in `#in-progress`, `#fleet`,
   `#questions`, `#delegations` (when a task ID is present), and `#ready`
   includes a compact **Ask** button. Clicking **Ask** reveals Desk Chat if
@@ -409,7 +356,7 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     per-viewer `ETag` and honors `If-None-Match` (`304 Not Modified`) while
     keeping `Cache-Control: no-store` and framing/CSP headers intact.
   - *Bounded initial list rendering with full-list filtering:* Large lists
-    (`#delegations`, `#in-progress`, `#stale-triage`, `#fleet`) render an
+    (`#delegations` and `#stale-triage`) render an
     initial 40-item window with incremental **Show more** controls while keeping
     exact full counts in header pills/headings, complete canonical arrays in
     `/desk.json`, lazy row-detail rendering on expand, and instant client search

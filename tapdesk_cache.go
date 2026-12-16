@@ -230,6 +230,7 @@ type cachedInboxBase struct {
 	stateRoot      string
 	stateStamp     deskLocalStateStamp
 	snap           inboxSnapshot
+	activity       goalSources
 	autonomyRemote *inboxAutonomyCatalog
 	autonomySelf   *inboxAutonomyCatalog
 
@@ -769,70 +770,25 @@ func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool) ([]byte, error) {
 	return raw, nil
 }
 
-var tapInboxBodySections = [7]string{
-	"body_top",
-	"body_questions",
-	"body_mid",
-	"body_delegations",
-	"body_in_progress",
-	"body_stale_triage",
-	"body_fleet",
-}
-
+// The default Activity page shares Desk's existing HTML cache. Alternate filters
+// are request-local and never overwrite the default or another viewer's page.
 func (e *cachedInboxBase) getOrBuildHTMLBody() ([]byte, error) {
 	e.wireMu.Lock()
-	if e.htmlBodyRaw != nil {
-		out := e.htmlBodyRaw
-		e.wireMu.Unlock()
-		return out, nil
-	}
+	raw := e.htmlBodyRaw
 	e.wireMu.Unlock()
-
-	var (
-		rawParts [len(tapInboxBodySections)][]byte
-		errs     [len(tapInboxBodySections)]error
-		wg       sync.WaitGroup
-	)
-	renderSection := func(idx int) {
-		var buf bytes.Buffer
-		buf.Grow(16 * 1024)
-		if err := tapInboxBodyTmpl.ExecuteTemplate(&buf, tapInboxBodySections[idx], e.snap); err != nil {
-			errs[idx] = err
-			return
-		}
-		rawParts[idx] = buf.Bytes()
+	if raw != nil {
+		return raw, nil
 	}
-	for i := 1; i < len(tapInboxBodySections); i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			renderSection(idx)
-		}(i)
+	raw, err := e.renderActivity(goalRequestFrom(nil))
+	if err != nil {
+		return nil, err
 	}
-	renderSection(0)
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-	totalRaw := 0
-	for _, p := range rawParts {
-		totalRaw += len(p)
-	}
-	raw := make([]byte, 0, totalRaw)
-	for _, p := range rawParts {
-		raw = append(raw, p...)
-	}
-
 	e.wireMu.Lock()
 	if e.htmlBodyRaw == nil {
 		e.htmlBodyRaw = raw
-	} else {
-		raw = e.htmlBodyRaw
 	}
+	raw = e.htmlBodyRaw
 	e.wireMu.Unlock()
-
 	return raw, nil
 }
 
@@ -906,14 +862,14 @@ func buildDeskFooterAndScriptOpen(base *cachedInboxBase, ident tapIdentity, nonc
 	buf.WriteString(` · <a href="/desk.json">JSON</a></span>
 </footer>
 
-<nav class="mobile-tabs" role="tablist" aria-label="Primary views">
+<nav class="mobile-tabs" aria-label="Mobile navigation">
+  <div class="ga-mobile-views" role="tablist" aria-label="Primary views">
   <button type="button" class="mobile-tab" role="tab" data-tab-target="desk" aria-selected="false">Desk</button>
-  <button type="button" class="mobile-tab active" role="tab" data-tab-target="inbox" aria-selected="true">Needs You <span class="tab-badge">`)
+  <button type="button" class="mobile-tab active" role="tab" data-tab-target="inbox" aria-selected="true">Activity <span class="tab-badge">`)
 	buf.WriteString(strconv.Itoa(base.snap.Counts.Total()))
 	buf.WriteString(`</span></button>
-  <button type="button" class="mobile-tab" role="tab" data-tab-target="fleet" aria-selected="false">Fleet <span id="qm-mobile-fleet-badge" class="tab-badge">`)
-	buf.WriteString(strconv.Itoa(base.snap.FleetCounts.TotalThreads))
-	buf.WriteString(`</span></button>
+  </div>
+  <a class="mobile-tab" href="/desk?scope=attention#activity">Attention needed</a>
 </nav>
 
 <script nonce="`)

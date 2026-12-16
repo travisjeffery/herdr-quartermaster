@@ -636,7 +636,7 @@ const bootDesk = async (opts = {}) => {
       currentSnapshot = nextSnap;
     },
     close() {
-      win.dispatch('beforeunload');
+      win.dispatch('pagehide');
       for (const s of streams) s.close();
     },
   };

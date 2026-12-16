@@ -1031,7 +1031,7 @@ func TestTapDeskSecurityHandoffStripXSSAndNoInlineAttributes(t *testing.T) {
 	})
 	s.inbox.listDelegations = ListDelegations
 
-	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=delegations", nil, nil, tapPhoneAddr)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", rec.Code)
 	}
@@ -1241,14 +1241,9 @@ func TestTapDeskSecurityVisibilityXSSAndNonceCSP(t *testing.T) {
 		}
 	}
 
-	for _, marker := range []string{
-		`<section id="desk"`,
-		`<section id="questions"`,
-		`<section id="in-progress"`,
-		`<section id="stale-triage"`,
-		`<section id="fleet"`,
-	} {
-		sec := parseHTMLSectionByMarker(t, body, marker)
+	for _, scope := range []string{"all", "questions", "in-progress", "stale-triage", "fleet"} {
+		marker := scope
+		sec := activityTestSection(t, s, scope)
 		sec.walkAll(func(n *parsedHTMLNode) {
 			for attr, val := range n.Attrs {
 				if attr == "style" || strings.HasPrefix(attr, "on") {
@@ -1503,7 +1498,7 @@ func TestTapDeskSecurityInboxRedirectNoAuthBypassOrOpenRedirect(t *testing.T) {
 		}
 	})
 
-	t.Run("authenticated redirects always target exact /desk regardless of query or host headers", func(t *testing.T) {
+	t.Run("authenticated redirects use fixed local destinations regardless of query or host headers", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) { return nil, false })
 
@@ -1527,8 +1522,12 @@ func TestTapDeskSecurityInboxRedirectNoAuthBypassOrOpenRedirect(t *testing.T) {
 				if rec.Code != http.StatusFound {
 					t.Errorf("%s %s = %d, want 302", method, target, rec.Code)
 				}
-				if loc := rec.Header().Get("Location"); loc != "/desk" {
-					t.Errorf("%s %s Location = %q, want exact /desk", method, target, loc)
+				want := "/desk"
+				if strings.HasPrefix(target, "http://evil.example/inbox") {
+					want = "/desk?scope=attention"
+				}
+				if loc := rec.Header().Get("Location"); loc != want {
+					t.Errorf("%s %s Location = %q, want exactly %q", method, target, loc, want)
 				}
 				if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 					t.Errorf("%s %s Cache-Control = %q, want no-store", method, target, got)
@@ -1764,7 +1763,7 @@ func TestTapDeskSecurityFiltersExpandAskXSSAndRedaction(t *testing.T) {
 		}
 	}
 	for _, secID := range []string{"questions", "ready", "delegations", "in-progress", "fleet"} {
-		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		sec := activityTestSection(t, s, secID)
 		sec.walkAll(func(n *parsedHTMLNode) {
 			for attr, val := range n.Attrs {
 				if attr == "style" || strings.HasPrefix(attr, "on") {
@@ -2171,7 +2170,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 		}
 	}
 	for _, secID := range []string{"questions", "in-progress", "fleet"} {
-		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		sec := activityTestSection(t, s, secID)
 		sec.walkAll(func(n *parsedHTMLNode) {
 			for attr, val := range n.Attrs {
 				if attr == "style" || strings.HasPrefix(attr, "on") {
