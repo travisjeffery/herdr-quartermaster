@@ -17,19 +17,28 @@ func questionNoteAppended(before, after, note string) bool {
 
 // recordQuestion is shared by the browser, Board, CLI and queued writers.
 // Never fall back to separate unconditional note/status calls on contention or
-// unsupported storage. Notifications and journal success follow a confirmed commit.
-func (env promptEnv) recordQuestion(expected Bead, note string) error {
+// unsupported storage. An error means the guarded commit wasn't confirmed.
+// After confirmation, journal exactly the accepted decision, not a projection
+// of a later read. A warning then suppresses follow-up without inviting replay.
+func (env promptEnv) recordQuestion(expected Bead, note string, audit journalRecord) (warning string, err error) {
 	if env.commitAnswer == nil || expected.Status != StatusNeedsMe {
-		return errors.New("revision-guarded question recording unavailable")
+		return "", errors.New("revision-guarded question recording unavailable")
 	}
 	if err := env.commitAnswer(expected, note); err != nil {
-		return fmt.Errorf("recording the answer on %s: %w", expected.ID, err)
+		return "", fmt.Errorf("recording the answer on %s: %w", expected.ID, err)
+	}
+	audit.Kind, audit.Bead = journalNeedsMe, expected.ID
+	if err := appendJournal(audit); err != nil {
+		return "answer saved on the task, but journal write not confirmed; worker not prompted", nil
 	}
 	live, err := env.show(expected.ID)
-	if err != nil || live.ID != expected.ID || live.Status != StatusInProgress || !questionNoteAppended(expected.Notes, live.Notes, note) {
-		return errQuestionChanged
+	if err != nil {
+		return "answer journaled, but task could not be reread; worker not prompted", nil
 	}
-	return nil
+	if live.ID != expected.ID || live.Status != StatusInProgress || !questionNoteAppended(expected.Notes, live.Notes, note) {
+		return "answer journaled, but task changed after commit; worker not prompted", nil
+	}
+	return "", nil
 }
 
 func (b Beads) commitNeedsMeAnswer(expected Bead, note string) error {

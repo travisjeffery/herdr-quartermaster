@@ -637,6 +637,43 @@ func TestJobAnswerNeedsMeAtMostOnceAndFreeText(t *testing.T) {
 	}
 }
 
+func TestJobAnswerCommittedBeforeNotificationCheck(t *testing.T) {
+	h := newJobTestHarness(t, 4)
+	const id = "task-sample"
+	h.beads[id] = Bead{ID: id, Status: StatusNeedsMe, Notes: exampleChoice}
+	h.workers[id] = &Agent{Name: id, Status: "idle", PaneID: "p-1"}
+	q, ok := parseNeedsMeQuestion(exampleChoice)
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	env := h.env()
+	commit := env.Prompt.commitAnswer
+	env.Prompt.commitAnswer = func(expected Bead, note string) error {
+		if err := commit(expected, note); err != nil {
+			return err
+		}
+		return h.note(id, "A later observation")
+	}
+	job, err := submitJob(JobRequest{Verb: JobVerbAnswer, Target: id, Choice: "2", By: h.cfg.operatorName(), Class: -1}, "test-commit-notify", h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	processPendingJobs(context.Background(), env)
+	processPendingJobs(context.Background(), env)
+	spec, events, err := loadJob(job.Job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := reconstructJob(spec, events, h.now)
+	if v.State != JobStateDone || v.Attempts != 1 || !strings.Contains(v.Summary, "worker not prompted") || !strings.Contains(v.Summary, q.Hash) || h.tellCalls != 0 {
+		t.Fatalf("unexpected committed job outcome: %+v", v)
+	}
+	choice, _, _, audit, ok := tapAnswerForCard(h.cfg, id, q.Hash)
+	if !ok || choice != 2 || v.AuditNote != audit || strings.Count(h.beads[id].Notes, "NEEDS_ME ANSWERED:") != 1 {
+		t.Fatal("exact committed job answer missing or duplicated")
+	}
+}
+
 func TestJobConcurrentAnswerRaceAppliesAtMostOnce(t *testing.T) {
 	h := newJobTestHarness(t, 4)
 	h.beads["task-race"] = Bead{
