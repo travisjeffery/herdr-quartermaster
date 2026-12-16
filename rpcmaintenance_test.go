@@ -107,7 +107,7 @@ func maintenanceFixture(t *testing.T) rpcMaintenanceFixture {
 	maintenanceWrite(t, filepath.Join(rpcDir(w.Bead), "supervisor.log"), "supervisor diagnostics\n")
 	maintenanceWrite(t, rpcParkPath(w.Bead), "parked evidence")
 	maintenanceWrite(t, filepath.Join(stateDir(), "inbox", "archive", "receipt.md"), "archived inbox evidence")
-	cfg := Config{Repo: repo, BaseBranch: "main", RPCRetention: RPCRetentionConfig{EventBytes: 2048}}
+	cfg := Config{Repo: repo, BaseBranch: "main", RPCRetention: RPCRetentionConfig{EventBytes: 2048}, Gates: GatesConfig{Mode: gateModeStrict}}
 	return rpcMaintenanceFixture{cfg, Bead{ID: w.Bead, Status: StatusClosed}, w, rpcCleanupEnv{git: gitRun, merged: rpcCleanupMerged}, session}
 }
 

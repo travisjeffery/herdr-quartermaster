@@ -1703,7 +1703,7 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 				return m.pickNeedsMeOption(id, q, n, false)
 			}
 		}
-		lvl, _ := m.cfg.beadLevel(r.bead, autonomyStopped())
+		lvl, _ := m.cfg.dialLevel(r.bead, autonomyStopped()) // the level the keys set, before fast gate mode
 		n, _ := strconv.Atoi(k)
 		if k == "U" {
 			// The usual stops: supervised, the default, autonomous, then round.

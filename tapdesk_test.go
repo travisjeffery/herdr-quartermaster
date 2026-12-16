@@ -4021,7 +4021,7 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Operator = "human"
 	cfg.Autonomy.Level = 4
 	cfg.Autonomy.Max = 7
@@ -4462,7 +4462,7 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 		}
 	}
 
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Operator = "human"
 	cfg.Autonomy.Level = 4
 	cfg.Autonomy.Max = 5 // lower than maxStanding (7) to exercise minUnblockLevel
@@ -5008,7 +5008,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 				cp.Labels = slices.Clone(b.Labels)
 				return cp, nil
 			},
-			closeWithBy: func(id, reason, by string) error {
+			closeWithBy: func(id, reason, by string, _ bool) error {
 				mu.Lock()
 				defer mu.Unlock()
 				b := beads[id]

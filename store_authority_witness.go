@@ -549,6 +549,13 @@ func (rt *pgRuntime) preflightCloseTaskAsAuthority(ctx context.Context, taskID s
 // autoresearch, and verifier gates first. A missing, unenrolled, mismatched,
 // or STOPPED witness refuses the close.
 func (rt *pgRuntime) closeTaskAsAuthority(ctx context.Context, taskID, reason, by string, isOperator bool) error {
+	return rt.closeTaskAsAuthorityMode(ctx, taskID, reason, by, isOperator, false)
+}
+
+// closeTaskAsAuthorityMode is closeTaskAsAuthority for a close that fast gate
+// mode let through without the verifier when verifierSkipped is set: its
+// close proof records the verifier as not run.
+func (rt *pgRuntime) closeTaskAsAuthorityMode(ctx context.Context, taskID, reason, by string, isOperator, verifierSkipped bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -587,6 +594,7 @@ func (rt *pgRuntime) closeTaskAsAuthority(ctx context.Context, taskID, reason, b
 		TaskCreatedAt:   created,
 		PriorAdmissions: admissions,
 		Operator:        isOperator,
+		VerifierSkipped: verifierSkipped && !isOperator,
 		Actor:           by,
 		Reason:          reason,
 	}); perr != nil {

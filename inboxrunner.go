@@ -1068,7 +1068,7 @@ func evaluateReviewItemEligibility(cfg Config, env inboxRunnerEnv, it InboxItem)
 			if b.HasLabel(autoresearchRunningLabel) {
 				return nil, "autoresearch_running"
 			}
-			if cfg.Review.autoTriggerEnabled() && b.HasLabel(reviewRequiredLabel) {
+			if cfg.Review.autoTriggerEnabled() && reviewRequiredGated(cfg, b) {
 				if role, rerr := cfg.resolveRoleForBead(b, ""); rerr == nil && reviewLoopEligibleRole(role.Name) {
 					lvl, _ := cfg.beadLevel(b, autonomyStopped())
 					if lvl < classHousekeeping {

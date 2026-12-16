@@ -158,6 +158,10 @@ type Config struct {
 	// auto_resolve did: the ticker closes and resolves at level 3 and above.
 	Autonomy AutonomyConfig `toml:"autonomy"`
 
+	// Gates selects fast (default) or strict verification and approval
+	// gating; see gates.go.
+	Gates GatesConfig `toml:"gates"`
+
 	// Verifier checks in-scope beads before `quartermaster close` closes
 	// them; see accept.go.
 	Verifier VerifierConfig `toml:"verifier"`
@@ -3093,6 +3097,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateRepoPrefixes(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.Gates.validate(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateDesktop(); err != nil {

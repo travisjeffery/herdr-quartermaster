@@ -149,7 +149,7 @@ func (f *fakeVerify) env() verifyEnv {
 // vcfg is the default config, with the global level just below the one that
 // auto-closes unless autoClose.
 func vcfg(autoClose bool) Config {
-	c := defaultConfig()
+	c := strictGateConfig() // the level decides close vs flag, as written
 	c.Tracker = trackerLinear
 	c.Autonomy.Level = classHousekeeping
 	if !autoClose {

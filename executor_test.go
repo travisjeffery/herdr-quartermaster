@@ -81,7 +81,7 @@ func newExecFixture(t *testing.T) *execFixture {
 		t.Fatal(err)
 	}
 	f.x = &executor{
-		cfg: defaultConfig(),
+		cfg: strictGateConfig(),
 		show: func(id string) (Bead, error) {
 			if id != f.bead.ID {
 				return Bead{}, errors.New("no bead " + id)

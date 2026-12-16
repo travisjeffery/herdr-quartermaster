@@ -458,7 +458,7 @@ func simulateEffectiveLevelAfterSet(cfg Config, s autonomyState, b Bead, stopped
 	}
 	bCopy := b
 	bCopy.Labels = withLevel(b.Labels, targetLevel)
-	return cfg.Autonomy.level(sim, bCopy, stopped, now)
+	return cfg.effectiveLevel(sim, bCopy, stopped, now)
 }
 
 func collectLayer2BlockedBeads(deskEvs []DeskEventItem) map[string]bool {

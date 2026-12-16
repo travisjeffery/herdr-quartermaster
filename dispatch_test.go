@@ -17,6 +17,7 @@ import (
 func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 	dir := fakeRoleTools(t)
 	cfg := hostsConfig()
+	cfg.Gates.Mode = gateModeStrict
 	cfg.Autonomy.Prod = []string{"*prod*"}
 	cfg.Autonomy.Dev = []string{"dev*", "latest"}
 	cfg.Autonomy.Max = 7
@@ -140,6 +141,7 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 func TestDispatchAutonomyClassForSelectedVsUnselectedBeads(t *testing.T) {
 	dir := fakeRoleTools(t)
 	cfg := hostsConfig()
+	cfg.Gates.Mode = gateModeStrict
 	cfg.Autonomy.Max = 7
 
 	cases := []struct {
@@ -321,6 +323,7 @@ esac
 func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
+	cfg.Gates.Mode = gateModeStrict
 	cfg.Autonomy.Level = 5
 	cfg.Autonomy.Prod = []string{"*prod*"}
 	cfg.Autonomy.Dev = []string{"dev*", "latest"}

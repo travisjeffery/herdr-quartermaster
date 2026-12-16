@@ -466,7 +466,7 @@ func TestTargetClassDevPrecedence(t *testing.T) {
 }
 
 func TestAutonomyCheckDevTargets(t *testing.T) {
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	cfg.Autonomy.Prod = []string{"*prod*", "*-production"}
 	cfg.Autonomy.Dev = []string{"dev", "*-dev", "dev-*"}
 	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress}}
@@ -606,7 +606,7 @@ func TestSpendCheck(t *testing.T) {
 
 func TestAutonomyCheck(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := defaultConfig()
+	cfg := strictGateConfig()
 	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress}}
 	check := func(o autonomyOpts) error {
 		var out strings.Builder
@@ -686,7 +686,7 @@ func TestAutonomyCheckDispatchClass(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := defaultConfig()
+			cfg := strictGateConfig()
 			cfg.Autonomy.Level = tc.level
 			f := &fakeAutonomy{bead: Bead{ID: "b-disp", Status: StatusOpen, Labels: tc.labels}}
 			var out strings.Builder
@@ -1038,7 +1038,7 @@ func TestEnforce(t *testing.T) {
 
 func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 	newCfg := func() Config {
-		cfg := defaultConfig()
+		cfg := strictGateConfig()
 		cfg.Autonomy.Level = 5
 		cfg.Autonomy.Max = 7
 		cfg.Autonomy.Prod = []string{"*prod*"}
@@ -1387,6 +1387,7 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 
 func TestEnforceScheduleAllowActions(t *testing.T) {
 	cfg := defaultConfig()
+	cfg.Gates.Mode = gateModeStrict
 	cfg.Autonomy.Level = 2
 	cfg.Autonomy.Max = 7
 	cfg.Schedules = map[string]ScheduleConfig{

@@ -120,6 +120,11 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # security_role = "security-review"  # default; falls back to "reviewer" if the role is not configured
 # security_paths = ["**/auth/**", "**/iam/**", "**/.github/workflows/**", "**/migrations/**"]
 
+[gates]                   # verification and approval gating ("Gate mode" below)
+mode = "fast"             # default: no verifier on close, review:required starts no reviewer, and the dial
+                          # passes every class 0-6 step; classes 7-9 keep their checks. "strict" gates every
+                          # task as before; a task labelled gate:strict is strict in either mode.
+
 [autonomy]                # the 0-9 dial (docs/design/autonomy-dial.md; these are the defaults)
 level = 4                 # the global level for beads without an autonomy:N label; 3+ also auto-closes
                           # and auto-resolves (was auto_close/auto_resolve)
@@ -406,6 +411,18 @@ Setting the level:
 - On the board, `U` cycles the selected bead through 2, 4 and 7, and a digit sets that level (8 and 9 ask how long).
 
 A raise counts only as far as the worker's checks pass; a lower level counts at once. A worker that is working or at an approval prompt is never interrupted: the notice waits in the outbox until it is idle. While the bead is at `needs_me`, a notice below 7 also waits, so it can't read as your answer; one at 7 or above goes through, and the worker takes its recommendation if the question isn't `CRITICAL:` and its check now passes. The ticker never raises a level. `[autonomy.budget]` and the circuit breaker (see [docs/commands.md](commands.md#cli-commands)) cap how much runs without you. See [docs/design/autonomy-dial.md](design/autonomy-dial.md).
+
+### Gate mode
+
+`[gates] mode` decides how much of quartermaster's own verification and approval gating a task goes through. The default, `"fast"`, is for a single operator who would rather review results than approve each routine step. For every task without the `gate:strict` label it turns off:
+
+- **The close verifier.** `quartermaster close` by a worker or the coordinator closes on its `--reason` without running `[verifier]`. The close notes `VERIFY: skipped [<by>] fast gate mode`, and under the PostgreSQL store its sealed close proof records the verifier as `not_run` (`eval_state = verifier_skipped`), never as a pass.
+- **`review:required` as a hold.** The ticker and the inbox runner don't start a reviewer or raise `review_needed` for the label. A review you request with `quartermaster review request` still runs, and a `changes_requested` round still follows up.
+- **The dial below class 7.** The task's effective level is raised to 6, so `quartermaster autonomy check`, quartermaster's own enforced steps (dispatch, close, resume, merge, the ticker's auto-close) and the `needs_me` gate the coordinator and inbox runner use all pass every step of class 6 or lower, whatever the task's own level. Its `AUTO:` notes read `L6`.
+
+What stays gated in fast mode: every class 7–9 step (production applies and deploys, spending over the limit or unestimated, deletes and replaces, force pushes, unreviewed merges, secrets, messages outside the team, approving a PR, settings and classifier answers), and a repo's `merge_class` above 6. So do `quartermaster autonomy off` and `[autonomy] enabled = false` (fast mode never raises a level while autonomy is off), a task's circuit breaker, `[autonomy.budget]`, GitHub's required reviews and checks, the operator-only command fence, passkeys on the web desk, CSRF, task ownership, and `lock:*` resource locks.
+
+To gate one task as before, label it: `quartermaster task label add <task> gate:strict`. To gate every task as before, set `mode = "strict"`. Every gate fast mode skips asks one function, `gateStrict` in `gates.go`.
 
 ### Live time and resource clocks
 

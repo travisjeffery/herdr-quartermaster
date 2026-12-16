@@ -86,6 +86,7 @@ func newDeskCacheTestServer(t *testing.T, devices []string, inbox *tapInboxEnv, 
 	cfg := Config{
 		Operator: "operator",
 		Autonomy: AutonomyConfig{Level: 2, Max: 7},
+		Gates:    GatesConfig{Mode: gateModeStrict},
 		Tap: TapConfig{
 			Enabled: true,
 			Devices: devices,

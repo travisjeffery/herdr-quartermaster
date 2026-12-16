@@ -111,6 +111,8 @@ func authValidDirectClose(r *waitauthority.DirectCloseRecord) error {
 		r.VerifierStatus == string(waitauthority.VerifierNotRun):
 	case r.CloseMode == waitauthority.DirectCloseModeVerifier && r.EvalState == waitauthority.DirectCloseEvalVerified &&
 		r.VerifierStatus == string(waitauthority.VerifierPass):
+	case r.CloseMode == waitauthority.DirectCloseModeVerifier && r.EvalState == waitauthority.DirectCloseEvalSkipped &&
+		r.VerifierStatus == string(waitauthority.VerifierNotRun):
 	default:
 		return fmt.Errorf("%w: direct close %s#%d has unrecognized mode %q/%q/%q",
 			ErrAuthorityUnsupported, r.TaskID, r.Incarnation, r.CloseMode, r.EvalState, r.VerifierStatus)

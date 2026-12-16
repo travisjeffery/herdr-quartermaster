@@ -458,7 +458,25 @@ func (c Config) beadLevel(b Bead, stopped bool) (int, string) {
 	if err != nil {
 		return 0, err.Error()
 	}
+	return c.effectiveLevel(s, b, stopped, time.Now())
+}
+
+// dialLevel is b's level as the dial sets it, without fast gate mode: what
+// the board's level keys step from. Gates read beadLevel.
+func (c Config) dialLevel(b Bead, stopped bool) (int, string) {
+	s, err := loadAutonomy()
+	if err != nil {
+		return 0, err.Error()
+	}
 	return c.Autonomy.level(s, b, stopped, time.Now())
+}
+
+// effectiveLevel is b's level under the dial (AutonomyConfig.level) with fast
+// gate mode applied (fastGateLevel). Every gate that compares a step's class
+// against a bead's level reads it through here.
+func (c Config) effectiveLevel(s autonomyState, b Bead, stopped bool, now time.Time) (int, string) {
+	lvl, why := c.Autonomy.level(s, b, stopped, now)
+	return c.fastGateLevel(b, lvl, why, s, stopped)
 }
 
 // beadAutonomy resolves b's effective level together with the autonomy state
@@ -470,7 +488,7 @@ func (c Config) beadAutonomy(b Bead, now time.Time) (int, string, autonomyState,
 	if err != nil {
 		return 0, err.Error(), autonomyState{}, stopped, err
 	}
-	lvl, why := c.Autonomy.level(s, b, stopped, now)
+	lvl, why := c.effectiveLevel(s, b, stopped, now)
 	return lvl, why, s, stopped, nil
 }
 
@@ -520,7 +538,7 @@ func (snap autonomySnapshot) beadLevel(c Config, b Bead) (int, string) {
 	if snap.err != nil {
 		return 0, snap.err.Error()
 	}
-	return c.Autonomy.level(snap.state, b, snap.stopped, snap.now)
+	return c.effectiveLevel(snap.state, b, snap.stopped, snap.now)
 }
 
 func (snap autonomySnapshot) beadMark(c Config, b Bead) string {
