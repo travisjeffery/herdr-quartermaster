@@ -546,7 +546,8 @@ func TestSpendClass(t *testing.T) {
 // limit: up to $500 (one charge or per month) is class 4, more or not
 // estimated is 7.
 func TestSpendCheck(t *testing.T) {
-	cfg := defaultConfig()
+	// The spend thresholds are the strict ladder; fast mode is at the end.
+	cfg := strictGateConfig()
 	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress}}
 	spend := func(level int, amount string) error {
 		// A fresh state dir each time, so failed checks don't trip the breaker.
@@ -600,6 +601,19 @@ func TestSpendCheck(t *testing.T) {
 	for _, o := range []autonomyOpts{{Class: -1, Action: "spend", Amount: "~$40"}, {Class: -1, Action: "merge", Amount: "40"}, {Class: 4, Amount: "40"}} {
 		if err := autonomyCmd(cfg, f.env(), []string{"check", "b-1"}, o, &out); err == nil || errors.Is(err, errNotAutonomous) {
 			t.Errorf("%+v: %v, want a usage error", o, err)
+		}
+	}
+
+	// Fast mode (the default) passes a spend within the limit at level 3,
+	// which strict refuses above. Over the limit or unestimated is class 7
+	// and still stops.
+	cfg = defaultConfig()
+	if err := spend(3, "1"); err != nil {
+		t.Errorf("fast: spend 1 at level 3: %v", err)
+	}
+	for _, amount := range []string{"501", ""} {
+		if err := spend(3, amount); !errors.Is(err, errNotAutonomous) {
+			t.Errorf("fast: spend %q at level 3: %v, want not autonomous", amount, err)
 		}
 	}
 }
@@ -1000,7 +1014,8 @@ func TestBriefNamesMidFlightLevel(t *testing.T) {
 // level, with the AUTO: prefix to note it by.
 func TestEnforce(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := defaultConfig()
+	// The level ladder below is strict mode; fast mode is checked at the end.
+	cfg := strictGateConfig()
 	b := Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{LabelNext}}
 	if auto, err := cfg.enforce(b, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L4 C3]" {
 		t.Errorf("next dispatch at 4: %q, %v", auto, err)
@@ -1033,6 +1048,20 @@ func TestEnforce(t *testing.T) {
 	}
 	if _, err := cfg.enforce(b, "resume", "coordinator"); err == nil || !strings.Contains(err.Error(), "autonomy is off") {
 		t.Errorf("resume while off: %v", err)
+	}
+	if err := os.Remove(autonomyStopPath()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fast mode (the default) passes class 5 at level 4, unless the task is
+	// labelled gate:strict.
+	fast := defaultConfig()
+	if auto, err := fast.enforce(unselected, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L6 C5]" {
+		t.Errorf("fast unselected dispatch: %q, %v", auto, err)
+	}
+	strictTask := Bead{ID: "b-unsel-strict", Status: StatusOpen, Labels: []string{LabelGateStrict}}
+	if _, err := fast.enforce(strictTask, "dispatch", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
+		t.Errorf("fast gate:strict dispatch: %v, want class 5 not autonomous", err)
 	}
 }
 
