@@ -121,7 +121,8 @@ func TestRemotePasskeyCard(t *testing.T) {
 		name string
 		want int
 	}{
-		{"accepted", 200}, {"no assertion", 403}, {"different choice", 403},
+		{"accepted", 200}, {"unavailable after commit", 200}, {"new note after commit", 200},
+		{"no assertion", 403}, {"different choice", 403},
 		{"different text", 403}, {"another link", 403}, {"another device", 403},
 		{"expired challenge", 403}, {"reissued card", 409}, {"commit conflict", 409}, {"revoked key", 403},
 		{"removed device", 403}, {"no UV", 403}, {"no TLS", 403}, {"authoritative mode", 403},
@@ -158,7 +159,27 @@ func TestRemotePasskeyCard(t *testing.T) {
 			if tc.name == "commit conflict" {
 				db.beforeUpdate = func(string) { db.revision++ }
 			}
-			s.env.commitAnswer = func(b Bead, note string) error { return commitBDQuestion(db.run, b, note) }
+			notifications := 0
+			committed := false
+			show := s.env.show
+			s.env.show = func(id string) (Bead, error) {
+				if committed && tc.name == "unavailable after commit" {
+					return Bead{}, errors.New("fixture unavailable")
+				}
+				return show(id)
+			}
+			s.env.commitAnswer = func(b Bead, note string) error {
+				if err := commitBDQuestion(db.run, b, note); err != nil {
+					return err
+				}
+				committed = true
+				if tc.name == "new note after commit" {
+					return s.env.note(b.ID, "New observation")
+				}
+				return nil
+			}
+			s.env.agent = func(string, string) (*Agent, error) { return &Agent{Status: "idle"}, nil }
+			s.env.tell = func(string, *Agent, string) error { notifications++; return nil }
 			link := func() string {
 				t.Helper()
 				token, _, err := mintTapTokenKind(s.secret, tapKindQuestion, card.Bead, card.Hash, tapChoiceFreeText, s.now())
@@ -227,8 +248,11 @@ func TestRemotePasskeyCard(t *testing.T) {
 				s.fullCfg.Authority.Mode = WorkAuthorityV2
 			}
 			headers := http.Header{"Origin": {origin}, "Content-Type": {"application/x-www-form-urlencoded"}, "Sec-Fetch-Site": {"same-origin"}}
+			var page string
 			post := func() int {
-				return doWebAuthnReq(s, "POST", origin+"/tap/"+token, strings.NewReader(form.Encode()), headers, addr).Code
+				rec := doWebAuthnReq(s, "POST", origin+"/tap/"+token, strings.NewReader(form.Encode()), headers, addr)
+				page = rec.Body.String()
+				return rec.Code
 			}
 			spends := 0
 			consume := s.consume
@@ -252,6 +276,18 @@ func TestRemotePasskeyCard(t *testing.T) {
 				}
 				return
 			}
+			wantNotifies := 1
+			if tc.name != "accepted" {
+				wantNotifies = 0
+				for _, want := range []string{"Answered", "2 Blue", card.Hash, "answer journaled", "worker not prompted"} {
+					if !strings.Contains(page, want) {
+						t.Errorf("committed response missing %q", want)
+					}
+				}
+				if strings.Contains(page, "bead is in_progress") {
+					t.Error("claimed current task state after failed recheck")
+				}
+			}
 			for _, part := range []string{"NEEDS_ME ANSWERED: 2 Blue", "[" + card.Hash + "]", peer.Device, "verified passkey sha256:" + sha256HexString(key)[:24], "line one\nline two"} {
 				if !strings.Contains(f.bead.Notes, part) {
 					t.Errorf("missing accepted answer evidence %q", part)
@@ -262,6 +298,22 @@ func TestRemotePasskeyCard(t *testing.T) {
 			}
 			if post() < 400 || spends != 1 || strings.Count(f.bead.Notes, "NEEDS_ME ANSWERED:") != 1 {
 				t.Fatal("duplicate submission not refused")
+			}
+			recs, err := readJournal(time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			answers := 0
+			for _, rec := range recs {
+				if rec.Kind == journalNeedsMe && rec.Bead == card.Bead {
+					answers++
+					if !strings.HasPrefix(rec.Text, "NEEDS_ME ANSWERED: 2 Blue") || !strings.Contains(rec.Text, card.Hash) || !strings.Contains(rec.Text, "verified passkey sha256:"+sha256HexString(key)[:24]) || !strings.HasSuffix(rec.Text, "line one\nline two") || !strings.Contains(f.bead.Notes, rec.Text) {
+						t.Fatal("journal does not identify the exact committed choice")
+					}
+				}
+			}
+			if answers != 1 || notifications != wantNotifies {
+				t.Fatalf("answer records=%d notifications=%d; want 1, %d", answers, notifications, wantNotifies)
 			}
 		})
 	}

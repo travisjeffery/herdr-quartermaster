@@ -1,8 +1,10 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Small in-memory prompt fixtures supply their own note/status callbacks.
@@ -17,6 +19,29 @@ func fixtureAnswerWriter(env promptEnv) func(Bead, string) error {
 			return err
 		}
 		return env.setStatus(b.ID, StatusInProgress)
+	}
+}
+
+func TestQuestionCommittedWithJournalUnavailable(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	if err := os.Mkdir(journalPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeQuestion("idle")
+	env := f.env()
+	q, ok := parseNeedsMeQuestion(f.bead.Notes)
+	if !ok {
+		t.Fatal("invalid test question")
+	}
+	msg, err := answerNeedsMeVia(env, f.bead.ID, "1", q.Hash, "board")
+	if err != nil || !strings.Contains(msg, "answered "+f.bead.ID) || !strings.Contains(msg, q.Hash) || !strings.Contains(msg, "journal write not confirmed; worker not prompted") {
+		t.Fatalf("unexpected committed result: %q, %v", msg, err)
+	}
+	if _, err := answerNeedsMeVia(env, f.bead.ID, "1", q.Hash, "board"); err == nil {
+		t.Fatal("answered the same question twice")
+	}
+	if len(f.notes) != 1 || len(f.told) != 0 || f.bead.Status != StatusInProgress {
+		t.Fatal("unexpected answer or notification count")
 	}
 }
 
@@ -48,6 +73,15 @@ func TestQuestionGuardedCommitConflict(t *testing.T) {
 			}
 			if err == nil || db.task.Status != StatusNeedsMe || !strings.HasSuffix(db.task.Notes, replacement) {
 				t.Fatal("conflict did not preserve replacement wait")
+			}
+			recs, err := readJournal(time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, rec := range recs {
+				if rec.Kind == journalNeedsMe {
+					t.Fatal("journaled an unconfirmed answer")
+				}
 			}
 			for _, call := range f.calls {
 				if call == "wake" {
