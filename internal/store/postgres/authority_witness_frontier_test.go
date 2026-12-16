@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -13,12 +12,8 @@ import (
 
 func TestAuthorityWitnessMaintenanceFrontier(t *testing.T) {
 	// Separate test mounts exercise topology checks, not physical durability.
-	d, err := os.MkdirTemp("/dev/shm", "qmw")
-	if err != nil {
-		t.Skip("second fixture filesystem unavailable")
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(d) })
 	c := newAuthTestCluster(t)
+	d := independentFixtureDir(t, c.pg.pgData, "qmw")
 	ctx := context.Background()
 	env := c.newEnv(t, time.Now().UTC().Truncate(time.Microsecond))
 	w, err := waitauthority.InitFileWitness(waitauthority.FileWitnessOptions{Dir: filepath.Join(d, "w"), ProtectedPaths: []string{c.pg.pgData}}, env.seed, time.Now())

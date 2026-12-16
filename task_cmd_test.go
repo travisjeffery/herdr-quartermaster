@@ -714,9 +714,22 @@ func TestParseCLIArgs(t *testing.T) {
 }
 
 func TestOpenTaskStorePostgresNeedsInitializedCluster(t *testing.T) {
-	cfgDir, home := t.TempDir(), t.TempDir()
-	env := map[string]string{"QUARTERMASTER_CONFIG_DIR": cfgDir, "HOME": home, "XDG_RUNTIME_DIR": t.TempDir()}
-	_, _, err := openTaskStore(context.Background(), Config{}, func(k string) string { return env[k] }, storeBackendPG, "w")
+	// A short root, so the derived socket path stays under the Unix limit
+	// whatever TMPDIR is.
+	root, err := trackedShortTempDir("qmo", storeDefaultPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	dirs := map[string]string{}
+	for _, d := range []string{"c", "h", "r"} {
+		dirs[d] = filepath.Join(root, d)
+		if err := os.Mkdir(dirs[d], 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := map[string]string{"QUARTERMASTER_CONFIG_DIR": dirs["c"], "HOME": dirs["h"], "XDG_RUNTIME_DIR": dirs["r"]}
+	_, _, err = openTaskStore(context.Background(), Config{}, func(k string) string { return env[k] }, storeBackendPG, "w")
 	if !errors.Is(err, store.ErrUnavailable) || !strings.Contains(err.Error(), "quartermaster store init") {
 		t.Fatalf("openTaskStore without a cluster = %v", err)
 	}

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -74,6 +75,76 @@ type pgClusterOpts struct {
 	HistoryLineage      string
 	Database            string
 	Port                int
+	// FreshInitDB runs initdb for this cluster instead of copying the
+	// package's template, so it gets its own system identifier.
+	FreshInitDB bool
+}
+
+// pgTemplate is one initdb'd data directory per checksum setting, made once per
+// package run. initdb dominates cluster startup, and a copied data directory
+// is an independent cluster; only its system identifier is shared.
+type pgTemplate struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+var (
+	pgTemplates   = map[bool]*pgTemplate{true: {}, false: {}}
+	pgTemplateDir string
+)
+
+// pgTestBaseDir is where test clusters live: QM_PG_TEST_DIR if set, else
+// /dev/shm when writable, else os.TempDir(). Open requires fsync=on, and on a
+// disk-backed filesystem every commit's fsync dominates the store tests; on
+// tmpfs it costs nothing. The path stays short for the Unix socket limit.
+func pgTestBaseDir() string {
+	if d := os.Getenv("QM_PG_TEST_DIR"); d != "" {
+		return d
+	}
+	if st, err := os.Stat("/dev/shm"); err == nil && st.IsDir() {
+		if f, err := os.CreateTemp("/dev/shm", "qmpg-probe-*"); err == nil {
+			name := f.Name()
+			_ = f.Close()
+			_ = os.Remove(name)
+			return "/dev/shm"
+		}
+	}
+	return os.TempDir()
+}
+
+func runInitDB(bins pgBins, pgData string, checksums bool) error {
+	initArgs := []string{"-D", pgData, "--encoding=UTF8", "--locale=C", "--auth=peer", "--no-sync"}
+	if checksums {
+		initArgs = append(initArgs, "--data-checksums")
+	} else {
+		initArgs = append(initArgs, "--no-data-checksums")
+	}
+	if _, stderr, err := runScrubbedCmdNoFatal(bins.InitDB, initArgs...); err != nil {
+		return fmt.Errorf("initdb failed: %v\nstderr:\n%s", err, stderr)
+	}
+	return nil
+}
+
+// initPGData fills pgData with a fresh cluster, copying the template unless
+// fresh is set or QM_PG_TEST_FRESH_INITDB=1.
+func initPGData(bins pgBins, pgData string, checksums, fresh bool) error {
+	if fresh || os.Getenv("QM_PG_TEST_FRESH_INITDB") == "1" || pgTemplateDir == "" {
+		return runInitDB(bins, pgData, checksums)
+	}
+	tpl := pgTemplates[checksums]
+	tpl.once.Do(func() {
+		dir := filepath.Join(pgTemplateDir, fmt.Sprintf("data-checksums-%t", checksums))
+		tpl.err = runInitDB(bins, dir, checksums)
+		tpl.dir = dir
+	})
+	if tpl.err != nil {
+		return tpl.err
+	}
+	if out, err := exec.Command("cp", "-Rp", tpl.dir, pgData).CombinedOutput(); err != nil {
+		return fmt.Errorf("copy template cluster: %v\n%s", err, out)
+	}
+	return nil
 }
 
 type ephemeralPG struct {
@@ -126,7 +197,7 @@ func startEphemeralPG(t *testing.T, opts pgClusterOpts) *ephemeralPG {
 
 	// Use a short root path under os.TempDir() so Unix socket paths stay well
 	// below the 103-byte sun_path limit regardless of test name length.
-	rootDir, err := os.MkdirTemp("", "qmpg-*")
+	rootDir, err := os.MkdirTemp(pgTestBaseDir(), "qmpg-*")
 	if err != nil {
 		release()
 		t.Fatalf("mktemp for ephemeral postgres: %v", err)
@@ -160,16 +231,10 @@ func startEphemeralPG(t *testing.T, opts pgClusterOpts) *ephemeralPG {
 		historyLineage: opts.HistoryLineage,
 	}
 
-	initArgs := []string{"-D", pgData, "--encoding=UTF8", "--locale=C", "--auth=peer"}
-	if !opts.DisableChecksums {
-		initArgs = append(initArgs, "--data-checksums")
-	} else {
-		initArgs = append(initArgs, "--no-data-checksums")
-	}
-	if _, stderr, err := runScrubbedCmd(t, bins.InitDB, initArgs...); err != nil {
+	if err := initPGData(bins, pgData, !opts.DisableChecksums, opts.FreshInitDB); err != nil {
 		_ = os.RemoveAll(rootDir)
 		release()
-		t.Fatalf("initdb failed: %v\nstderr:\n%s", err, stderr)
+		t.Fatalf("%v", err)
 	}
 
 	conf := fmt.Sprintf(`

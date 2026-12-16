@@ -145,6 +145,7 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 ### Configuration & CLI reference
 - [Configuration & autonomy dial](docs/configuration.md) — Complete `config.toml` reference, 0–9 impact-class dial, budgets, and remote worker hosts.
 - [CLI commands, board keys & setup](docs/commands.md) — Full CLI reference, board keybindings & tidy view, Herdr sidebar/keys, hourly digest, install from source, and legacy upgrades.
+- [Running the tests](docs/testing.md) — Postgres test clusters on tmpfs, the initdb template, and filters for the root package.
 - [Agents & worker setup](docs/agents.md) — Requirements and setup notes for `claude`, `codex`, `pi`, `muse`, `agy`, `pi-rpc`, and worker roles.
 
 ### Autonomy, verification & delivery

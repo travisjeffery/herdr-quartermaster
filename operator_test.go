@@ -183,6 +183,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
+		cfg.Gates.Mode = gateModeStrict
 		b := Bead{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
 
 		if _, err := cfg.enforce(b, "dispatch", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "ask alice, and on their go rerun with --by alice") {
@@ -233,6 +234,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("accept closeBead skips verifier for every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
+		cfg.Gates.Mode = gateModeStrict
 		for _, by := range operators {
 			b := noPRBead()
 			b.ID = "task-close"
@@ -265,6 +267,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("plan approve, executor recheck, and mergePlanPolicy accept every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
+		cfg.Gates.Mode = gateModeStrict
 		cfg.BranchPrefix = "alice/"
 		now := time.Now().UTC().Truncate(time.Second)
 
@@ -322,6 +325,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
+		cfg.Gates.Mode = gateModeStrict
 		now := time.Now().UTC()
 		b := Bead{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
 
@@ -346,6 +350,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("workflow approve and tapAnswerForCard accept every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
+		cfg.Gates.Mode = gateModeStrict
 		for _, by := range operators {
 			f := newWFFixture(t, Bead{ID: "task-wf", Status: StatusInProgress, Labels: []string{"autonomy:2"}})
 			f.cfg = cfg
@@ -397,6 +402,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("prompt answer and needs_me answer accept every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
+		cfg.Gates.Mode = gateModeStrict
 		bash := screen(t, "claude-bash-4.txt")
 		p, _ := parsePrompt(bash)
 
