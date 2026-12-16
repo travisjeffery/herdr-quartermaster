@@ -571,23 +571,25 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 	switch {
 	case freeTextOnly:
 		note = fmt.Sprintf("NEEDS_ME ANSWERED: free text to %s [%s] by %s via %s: %s", shortTitle(q.Summary(), 80), q.Hash, op, via, text)
-		msg = fmt.Sprintf("answered %s: free text (%s); the bead is in_progress", id, shortTitle(text, 80))
+		msg = fmt.Sprintf("answered %s: free text (%s)", id, shortTitle(text, 80))
 		prompt = fmt.Sprintf("%s answered your needs_me question (via %s) with free text:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, text, q.Summary())
 	case text != "":
 		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s: %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via, text)
-		msg = fmt.Sprintf("answered %s: %d %s (%s); the bead is in_progress", id, o.Number, o.Label, shortTitle(text, 80))
+		msg = fmt.Sprintf("answered %s: %d %s (%s)", id, o.Number, o.Label, shortTitle(text, 80))
 		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nNote from %s:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, o.Number, o.Label, op, text, q.Summary())
 	default:
 		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via)
-		msg = fmt.Sprintf("answered %s: %d %s; the bead is in_progress", id, o.Number, o.Label)
+		msg = fmt.Sprintf("answered %s: %d %s", id, o.Number, o.Label)
 		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.Number, o.Label, q.Summary())
 	}
-	if err := env.recordQuestion(b, note); err != nil {
+	warning, err := env.recordQuestion(b, note, journalRecord{At: time.Now(), Class: -1, Text: note})
+	if err != nil {
 		return "", err
 	}
-	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalNeedsMe, Bead: id, Class: -1, Text: note}); err != nil {
-		return "", fmt.Errorf("answered, but journaling it failed: %w", err)
+	if warning != "" {
+		return msg + " [" + q.Hash + "]; " + warning, nil
 	}
+	msg += "; the bead is in_progress"
 	switch {
 	case a == nil:
 		return msg + notPrompted(env, id, "no worker is running"), nil
@@ -681,13 +683,15 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	noteLine1 := fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, by, via)
 	noteLine2 := fmt.Sprintf("%s answered %q: %d. %s — %s", prefix, shortTitle(q.Summary(), 80), o.Number, shortTitle(o.Label, 60), reasonText)
 	note := noteLine1 + "\n" + noteLine2
-	if err := env.recordQuestion(b, note); err != nil {
+	warning, err := env.recordQuestion(b, note, journalRecord{At: time.Now(), Class: effectiveClass, Text: noteLine1})
+	if err != nil {
 		return "", err
 	}
-	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalNeedsMe, Bead: id, Class: effectiveClass, Text: noteLine1}); err != nil {
-		return "", fmt.Errorf("answered, but journaling it failed: %w", err)
+	msg := fmt.Sprintf("answered %s autonomously (%s L%d C%d): %d %s", id, by, lvl, effectiveClass, o.Number, o.Label)
+	if warning != "" {
+		return msg + " [" + q.Hash + "]; " + warning, nil
 	}
-	msg := fmt.Sprintf("answered %s autonomously (%s L%d C%d): %d %s; the bead is in_progress", id, by, lvl, effectiveClass, o.Number, o.Label)
+	msg += "; the bead is in_progress"
 	prompt := fmt.Sprintf("%s answered your needs_me question within autonomy level %d (class %d, via %s): %d. %s\nReason: %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED / AUTO. Carry on with that choice.", by, lvl, effectiveClass, via, o.Number, o.Label, reasonText, q.Summary())
 	switch {
 	case a == nil:

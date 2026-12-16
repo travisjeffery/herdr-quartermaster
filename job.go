@@ -2835,16 +2835,18 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	note := formatJobNeedsMeAnswerNote(chosenOpt, req.FreeText, req.Why, qSummary, qHash, effectiveBy, via, autoPrefix)
-	if err := pEnv.recordQuestion(b, note); err != nil {
+	warning, err := pEnv.recordQuestion(b, note, journalRecord{At: env.clock().UTC(), Class: effClass, Text: note})
+	if err != nil {
 		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, Class: effClass, Level: -1, Result: resultFailed, Why: err.Error()})
 		_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	_ = appendJournal(journalRecord{At: env.clock().UTC(), Kind: journalNeedsMe, Bead: beadID, Class: effClass, Text: note})
 
 	// Prompt idle worker unless this question belongs to a parked job on the ticker.
 	summary := fmt.Sprintf("answered %s [%s]; bead is in_progress", beadID, qHash)
-	if hasParkedJobForHash(beadID, qHash) {
+	if warning != "" {
+		summary = fmt.Sprintf("answered %s [%s]; %s", beadID, qHash, warning)
+	} else if hasParkedJobForHash(beadID, qHash) {
 		summary += "; parked job will resume"
 	} else if worker != nil && agentReady(worker) && pEnv.tell != nil {
 		promptText := formatJobNeedsMeWorkerPrompt(chosenOpt, req.FreeText, qSummary, effectiveBy, via)
