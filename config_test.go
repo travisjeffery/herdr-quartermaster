@@ -1009,8 +1009,8 @@ task_coordinators = 3
 		"whitespace desk dir":        {"[delegated]\ndesk_dir = \" /tmp/desk \"\n", "surrounding whitespace"},
 		"negative escalation":        {"[delegated]\nescalate_prompt_seconds = -1\n", "negative"},
 		"negative needs_me deadline": {"[delegated]\nescalate_needs_me_seconds = -1\n", "escalate_needs_me_seconds -1 is negative"},
-		"negative task coordinators": {"[delegated]\ntask_coordinators = -1\n", "task_coordinators must be between 0 (off) and 8"},
-		"too many task coordinators": {"[delegated]\ntask_coordinators = 9\n", "task_coordinators must be between 0 (off) and 8"},
+		"negative task coordinators": {"[delegated]\ntask_coordinators = -1\n", "task_coordinators must be between 0 (off) and 100"},
+		"too many task coordinators": {"[delegated]\ntask_coordinators = 101\n", "task_coordinators must be between 0 (off) and 100"},
 		"unknown delegated key":      {"[delegated]\nexec_backed = \"herdr\"\n", "unknown setting \"exec_backed\""},
 	}
 	for name, tc := range invalid {

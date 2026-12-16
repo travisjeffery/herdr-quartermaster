@@ -41,7 +41,7 @@ import (
 // the main pi in a notice of its own once the lane ends.
 
 const (
-	maxTaskCoordinators    = 8
+	maxTaskCoordinators    = 100
 	coordinatorExecTaskTag = "[quartermaster.task-coordinator]"
 )
 
