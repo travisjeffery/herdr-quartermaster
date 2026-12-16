@@ -4837,6 +4837,12 @@
 
     const applyInputStateEvent = (ev, fromSnapshot) => {
       const entry = ensureInputEntry(ev);
+      // A prompt queued during a busy turn is accepted into that turn, and
+      // the daemon then reports it as the active input.
+      const steeredTurn = ev.turn_id ? state.turnsById[ev.turn_id] : null;
+      if (steeredTurn && ev.input_id && ev.input_state === 'accepted') {
+        (steeredTurn.steeredInputIds ||= new Set()).add(ev.input_id);
+      }
       if (fromSnapshot) return;
 
       if (ev.input_state === 'inflight' || ev.input_state === 'accepted') {
@@ -5045,7 +5051,11 @@
         for (let i = state.items.length - 1; i >= 0; i -= 1) {
           const item = state.items[i];
           if (item.type !== 'assistant' || !item.streaming) continue;
-          if (!activeTurnInput || item.inputId === activeTurnInput) {
+          if (
+            !activeTurnInput ||
+            item.inputId === activeTurnInput ||
+            item.steeredInputIds?.has(activeTurnInput)
+          ) {
             keepTurn = item;
             break;
           }
@@ -5447,8 +5457,11 @@
             Boolean(existingTurn) &&
             Boolean(state.renderedTurnIds[turnKey]) &&
             (!parsed.model || parsed.model === existingTurn.model);
+          const lastItem = state.items.at(-1);
           applyEvent(parsed, false);
-          if (skipTimelineRebuild) {
+          // Hidden activity can still start a new display block below a
+          // queued prompt, which moves the turn and closes its earlier block.
+          if (skipTimelineRebuild && state.items.at(-1) === lastItem) {
             if (state.sessionId !== prevSessionId) syncControls();
           } else {
             renderAll();

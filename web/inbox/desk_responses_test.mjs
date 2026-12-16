@@ -1023,6 +1023,81 @@ for (const mode of ['responses', 'all']) {
       env.close();
     }
   });
+
+  test(`mid-turn reload keeps interleaving and tied timestamps in stream order (${mode})`, async () => {
+    const inputs = promptTimes.map((admitted_at, i) => ({
+      input_id: `sample-${i}`, text: ['First', 'Second', 'Third'][i], admitted_at, state: 'accepted',
+    }));
+    const turn = { stream_id: 'sample', turn_id: 'busy' };
+    const events = [
+      { kind: 'turn_start', at: atMinute('08'), input_id: 'sample-0' },
+      { kind: 'assistant_thinking_delta', at: atMinute('09'), delta: 'Planning' },
+      ...inputs.flatMap(({ input_id, text, admitted_at: at }, i) => [
+        // Each reply shares its timestamp with the next admission.
+        ...(i === 1 ? [{ kind: 'assistant_message', at, text: 'Progress' }] : []),
+        { kind: 'input_admitted', at, input_id, text, turn_id: undefined },
+        { kind: 'input_state', at, input_id, input_state: 'accepted' },
+      ]),
+      { kind: 'assistant_text_delta', at: promptTimes[2], delta: 'An' },
+    ].map((event, i) => ({ ...turn, seq: i + 1, ...event }));
+    const env = await bootDesk({
+      localStorage: new MockStorage({ qm_desk_activity_mode_v1: mode }),
+      snapshot: {
+        stream_id: 'sample', last_seq: events.length, events, inputs,
+        // The daemon reports the last prompt accepted into the turn as active.
+        status: { alive: true, busy: true, phase: 'busy', active_input: 'sample-2' },
+      },
+    });
+    try {
+      checkTranscript(env, ['First', 'Progress', 'Second', 'Third', 'An'], 'running', mode);
+      // Only the block after the last prompt is still live.
+      const streaming = findByClass(env.timeline, 'msg-assistant').filter((n) => dumpText(n).includes('streaming'));
+      assert.equal(streaming.length, 1);
+      assert.equal(streaming[0], env.timeline.children.at(-1));
+      assert.equal(findByTag(env.timeline, 'details').length, mode === 'all' ? 1 : 0);
+      env.liveStream.push(sseFrame({ ...turn, seq: events.length + 1, kind: 'assistant_message', at: atMinute('16'), text: 'Answer' }));
+      await flush();
+      checkTranscript(env, ['First', 'Progress', 'Second', 'Third', 'Answer'], 'running', mode);
+    } finally {
+      env.close();
+    }
+  });
+
+  test(`hidden activity after a queued prompt moves the live block below it (${mode})`, async () => {
+    const env = await bootDesk({
+      localStorage: new MockStorage({ qm_desk_activity_mode_v1: mode }),
+      snapshot: { stream_id: 'sample', last_seq: 0, status: { alive: true }, events: [], inputs: [] },
+    });
+    let seq = 0;
+    const emit = (kind, fields = {}) =>
+      env.liveStream.push(sseFrame({ kind, at: promptTimes[0], stream_id: 'sample', seq: ++seq, turn_id: 'busy', ...fields }));
+    const rows = () => env.timeline.children.map((node) =>
+      node.classList.contains('msg-user') ? `user:${findByClass(node, 'msg-bubble')[0].textContent}` : node.className);
+    try {
+      emit('turn_start');
+      emit('assistant_text_delta', { delta: 'Working' });
+      emit('input_admitted', { turn_id: undefined, input_id: 'sample-next', text: 'Next' });
+      await flush();
+      // Thinking and tool events are hidden in Responses. They still start
+      // the turn's next block, so the earlier block must stop streaming.
+      emit('assistant_thinking_delta', { delta: 'Planning' });
+      emit('tool_start', { tool_call_id: 'call-1', tool_name: 'Read' });
+      await flush();
+      assert.deepEqual(rows(), ['msg msg-assistant', 'user:Next', 'msg msg-assistant']);
+      const [earlier, , live] = env.timeline.children;
+      assert.equal(findByClass(earlier, 'msg-bubble')[0].textContent, 'Working');
+      assert.equal(dumpText(earlier).includes('streaming'), false);
+      assert.equal(dumpText(live).includes('streaming'), true);
+      if (mode === 'responses') {
+        assert.equal(findByAttr(live, 'data-desk-working', 'true').length, 1);
+      } else {
+        assert.equal(findByTag(live, 'details').length, 1);
+        assert.equal(findByClass(live, 'tool-chip').length, 1);
+      }
+    } finally {
+      env.close();
+    }
+  });
 }
 
 test('handles mid-turn snapshot reload and interleaved text -> tool -> text streaming in Responses-only', async () => {
