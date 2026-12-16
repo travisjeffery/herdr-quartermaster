@@ -1,13 +1,25 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestInboxReadyAfterTickerResumesAnsweredWorker(t *testing.T) {
-	tk, st, _ := inboxTickerFixture(t)
+// A worker that wakes at needs_me (a readiness check typed into its pane
+// looks the same as an answer) is held by a full ticker pass: the ticker
+// writes no status, keeps the question, and withholds the ready notice. Once
+// the worker sets in_progress itself, as its brief says to on an answer, the
+// ready notice the hold withheld arrives.
+func TestInboxReadyAfterWorkerResumesFromAHeldWake(t *testing.T) {
+	tk, st, dir := inboxTickerFixture(t)
+	bdLog := filepath.Join(t.TempDir(), "bd.log")
+	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\necho \"$*\" >> "+shellQuote(bdLog)+"\ncase \"$1\" in list) printf '%s\\n' \"${FIXTURE_ACTIVE:-[]}\" ;; show) printf '%s\\n' \"$FAKE_BEAD\" ;; esac\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now()
 	pr := readyPR()
 	pr.URL = "https://github.com/example/app/pull/7"
@@ -22,17 +34,30 @@ func TestInboxReadyAfterTickerResumesAnsweredWorker(t *testing.T) {
 	if err := tk.once(st); err != nil {
 		t.Fatal(err)
 	}
-	if snap := st.Threads[th.Bead.ID]; snap.NeedsMe || snap.ReadyKey != "" {
-		t.Fatalf("ticker resume prematurely baselined ready notice: %+v", snap)
+	if snap := st.Threads[th.Bead.ID]; !snap.NeedsMe || !snap.HeldWake || snap.Group != GroupNeedsYou || snap.ReadyKey != "" {
+		t.Fatalf("a wake at needs_me was not held: %+v", snap)
 	}
-	// The first pass persisted in_progress; the next observation returns it.
+	raw, _ := os.ReadFile(bdLog)
+	for _, call := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if verb, _, _ := strings.Cut(call, " "); verb != "list" && verb != "show" {
+			t.Fatalf("the ticker wrote to the held bead: %q in\n%s", call, raw)
+		}
+	}
+	items, _ := readInbox()
+	if slices.ContainsFunc(items, func(it InboxItem) bool { return it.Kind == EventReady }) {
+		t.Fatalf("a held needs_me bead announced ready: %+v", items)
+	}
+	// The worker, answered in its pane, sets in_progress itself.
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"in_progress","notes":"PR: https://github.com/example/app/pull/7"}]`)
 	if err := tk.once(st); err != nil {
 		t.Fatal(err)
 	}
-	items, _ := readInbox()
+	if snap := st.Threads[th.Bead.ID]; snap.NeedsMe || snap.HeldWake {
+		t.Fatalf("a resumed worker is still held: %+v", snap)
+	}
+	items, _ = readInbox()
 	if !slices.ContainsFunc(items, func(it InboxItem) bool { return it.Kind == EventReady }) {
-		t.Fatalf("ticker-resumed worker lost ready notice: %+v", items)
+		t.Fatalf("resumed worker lost ready notice: %+v", items)
 	}
 }
 

@@ -99,33 +99,44 @@ func TestNeedsMeWhileWorkingIsWorking(t *testing.T) {
 	}
 }
 
-func TestAnsweredInThePaneResumes(t *testing.T) {
+// A worker that goes back to work after its needs_me question settled, from
+// rest or from an approval prompt, is held: the wake is no answer by itself.
+func TestWorkingAgainAfterNeedsMeIsHeld(t *testing.T) {
 	for _, from := range []string{"idle", "done", "blocked"} {
 		prev := Snapshot{Group: GroupNeedsYou, AgentStatus: from, AgentSeq: 5, NeedsMe: true}
-		o := transition(thread(bead(StatusNeedsMe), agent("working", 6), nil), prev, false, t0)
-		if !o.Resume || len(o.Events) != 1 || o.Events[0].Kind != EventResumed {
-			t.Errorf("from %s: want a resume, got %+v", from, o)
+		th := holdNeedsMeWake(thread(bead(StatusNeedsMe), agent("working", 6), nil), prev)
+		if !th.HeldWake {
+			t.Errorf("from %s: the wake was not held", from)
+		}
+		if g := classify(th); g != GroupNeedsYou {
+			t.Errorf("from %s: a held wake should still need you, got %s", from, g)
+		}
+		if o := transition(th, prev, false, t0); o.Notify || len(o.Events) != 0 {
+			t.Errorf("from %s: a held wake notified: %+v", from, o)
 		}
 	}
 }
 
-func TestTheTurnThatAsksDoesNotResume(t *testing.T) {
+func TestTheTurnThatAsksIsNotHeld(t *testing.T) {
 	// The worker sets needs_me mid-turn: the ticker first sees it working.
 	prev := Snapshot{Group: GroupWorking, AgentStatus: "working", AgentSeq: 5}
-	th := thread(bead(StatusNeedsMe), agent("working", 5), nil)
-	if o := transition(th, prev, false, t0); o.Resume || o.Notify {
-		t.Fatalf("the asking turn resumed or notified: %+v", o)
+	th := holdNeedsMeWake(thread(bead(StatusNeedsMe), agent("working", 5), nil), prev)
+	if th.HeldWake {
+		t.Fatal("the asking turn was held as a wake")
+	}
+	if o := transition(th, prev, false, t0); o.Notify {
+		t.Fatalf("the asking turn notified: %+v", o)
 	}
 	// It stops: now it needs the user.
 	prev = snapshot(th, prev, t0)
 	idle := thread(bead(StatusNeedsMe), agent("idle", 6), nil)
-	if o := transition(idle, prev, false, t0); o.Resume || !o.Notify {
+	if o := transition(idle, prev, false, t0); !o.Notify {
 		t.Fatalf("want a needs-you notify on stopping, got %+v", o)
 	}
-	// An approval prompt then needs_me in the same turn is not an answer either.
+	// An approval prompt then needs_me in the same turn is not a wake either.
 	prev = Snapshot{Group: GroupNeedsYou, AgentStatus: "blocked", AgentSeq: 5}
-	if o := transition(th, prev, false, t0); o.Resume {
-		t.Fatalf("needs_me set after the last look resumed: %+v", o)
+	if holdNeedsMeWake(th, prev).HeldWake {
+		t.Fatal("needs_me set after the last look was held as a wake")
 	}
 }
 

@@ -70,10 +70,13 @@ type Thread struct {
 	// Prompt is the approval prompt a blocked agent is showing, when the
 	// ticker could read it.
 	Prompt *ApprovalPrompt
-	// Unprompted marks a needs_me thread whose agent went back to work with
-	// no prompt since it settled, by its transcript: it compacted or a
-	// background task finished, and nobody answered it.
-	Unprompted bool
+	// HeldWake marks a needs_me thread whose agent went back to work after
+	// it settled with the question asked: a prompt typed into its pane (a
+	// readiness or diagnostic check as much as an answer), a compaction or a
+	// finished background task. Activity alone is no answer, so the thread
+	// keeps waiting on the user until an answer is recorded on the bead or
+	// the worker sets it back to in_progress itself (holdNeedsMeWake).
+	HeldWake bool
 	// Turn is how a pi worker's last turn ended, read from its session file;
 	// nil for other kinds.
 	Turn *PiTurn
@@ -83,11 +86,11 @@ func agentReady(a *Agent) bool {
 	return a != nil && (a.Status == "idle" || a.Status == "done")
 }
 
-// answered reports a needs_me bead whose agent is working again: the user
-// answered it in its pane, or it is still in the turn that asked. Either way
-// nobody is waiting on the user yet.
+// answered reports a needs_me bead whose agent is still working in the turn
+// that asked: nobody is waiting on the user yet. A wake after the question
+// settled is held (HeldWake) and does not count.
 func answered(t Thread) bool {
-	return t.Bead.Status == StatusNeedsMe && t.Agent != nil && t.Agent.Status == "working" && !t.Unprompted
+	return t.Bead.Status == StatusNeedsMe && t.Agent != nil && t.Agent.Status == "working" && !t.HeldWake
 }
 
 // classify is the sidebar/board adapter, not another precedence table.
@@ -189,8 +192,10 @@ type Snapshot struct {
 	Pending      []string          `json:"pending_prompts"`
 	// NeedsMe is the bead's needs_me status at this snapshot.
 	NeedsMe bool `json:"needs_me"`
-	// Unprompted retains background-wake evidence for read-only views.
-	Unprompted bool `json:"unprompted,omitempty"`
+	// HeldWake retains held-wake evidence (see Thread.HeldWake) across
+	// passes and read-only views. The JSON name predates the hold covering
+	// prompted wakes too.
+	HeldWake bool `json:"unprompted,omitempty"`
 	// ReadyKey is the PR and head commit last seen ready to merge (readyKey),
 	// so ready_to_merge fires once per push and again for a replacement PR.
 	ReadyKey string `json:"ready_key,omitempty"`
@@ -315,15 +320,30 @@ type Outcome struct {
 	// Prompts go to the thread's agent once it has been ready long enough.
 	Prompts []string
 	Notify  bool
-	// Resume sets a needs_me bead back to in_progress: its agent went back to
-	// work after the question was asked, so the user answered it in the pane.
-	Resume bool
 }
 
 // wokeAfterNeedsMe reports a needs_me thread whose agent is working again
-// after the ticker saw it settled at rest: an answer, unless it woke on its own.
+// after the ticker saw it settled at rest, or at a prompt, with the question
+// asked. The turn that asked is still working when the ticker first sees it,
+// so it never counts.
 func wokeAfterNeedsMe(t Thread, prev Snapshot) bool {
 	return answered(t) && prev.NeedsMe && (agentReady(&Agent{Status: prev.AgentStatus}) || prev.AgentStatus == "blocked")
+}
+
+// holdNeedsMeWake keeps a needs_me thread waiting on the user when its agent
+// wakes after the question settled. Neither the pane nor the transcript can
+// tell an answer from a readiness check, a diagnostic prompt that forbids
+// resuming, a compaction or a finished background task, so a wake is never
+// itself a resume. Only explicit evidence moves the bead on: an answer path
+// (tap, board, `quartermaster answer`) records NEEDS_ME ANSWERED and sets it
+// to in_progress, and a worker answered in its pane sets in_progress itself,
+// as its brief tells it to. Until then the bead stays needs_me and its
+// question stays live, without being announced again.
+func holdNeedsMeWake(t Thread, prev Snapshot) Thread {
+	if wokeAfterNeedsMe(t, prev) {
+		t.HeldWake = true
+	}
+	return t
 }
 
 // asked fingerprints a needs_me bead's active question rather than the full
@@ -465,8 +485,9 @@ func activeQuestionText(notes string) string {
 	return latestNonBookkeeping
 }
 
-// resumeNote is the note left on a bead the ticker resumed; the question
-// stays in the notes above it.
+// resumeNote is the note earlier tickers left on a bead they resumed when its
+// agent woke after needs_me. Nothing writes it now, but existing notes still
+// carry it as an answer boundary.
 const resumeNote = "auto: agent resumed after needs_me"
 
 // promptUnparsedKey is the identity of a blocked agent's prompt that
@@ -577,7 +598,7 @@ func snapshotDebounced(t Thread, prev Snapshot, now time.Time, debounce, flap ti
 func snapshotWith(t Thread, prev Snapshot, now time.Time, opts transitionOpts, first bool) Snapshot {
 	debounce, flap := opts.debounce, opts.flap
 	s := Snapshot{
-		Unprompted:          t.Unprompted,
+		HeldWake:            t.HeldWake,
 		Group:               classify(t),
 		Reviews:             t.Reviews,
 		BotReviews:          len(t.BotReviews),
@@ -641,7 +662,7 @@ func snapshotWith(t Thread, prev Snapshot, now time.Time, opts transitionOpts, f
 	// The question counts as asked once the thread has sat in needs you, and
 	// stays asked while the bead is needs_me, through any wake or prompt.
 	switch {
-	case s.Group == GroupNeedsYou && !t.Unprompted && t.Prompt == nil && (t.Agent == nil || t.Agent.Status != "blocked"):
+	case s.Group == GroupNeedsYou && !t.HeldWake && t.Prompt == nil && (t.Agent == nil || t.Agent.Status != "blocked"):
 		s.Asked = asked(t.Bead)
 	case s.NeedsMe:
 		s.Asked = prev.Asked
@@ -737,19 +758,13 @@ func transitionWith(t Thread, prev Snapshot, first bool, now time.Time, opts tra
 		ev(EventUnsafeAutoMerge, "PR #%d has unsafe native auto-merge enabled", t.PR.Number)
 		o.Prompts = append(o.Prompts, fmt.Sprintf(unsafeAutoPrompt+"%s: the base branch requires no approving review and the current head is not authorized and ready. Disable it with `gh pr merge %s --disable-auto`. This warning grants no merge permission.", k, t.PR.URL))
 	}
-	// Only a needs_me that was already settled, with the agent at rest, counts:
-	// the turn that asked the question is itself still working.
-	if wokeAfterNeedsMe(t, prev) && !t.Unprompted {
-		o.Resume = true
-		ev(EventResumed, "%s went back to work after needs_me; set it to in_progress", id)
-	}
 	// A blocked agent can move from one prompt to the next between ticks.
 	newPrompt := t.Prompt != nil && t.Prompt.Hash != prev.PromptHash
 	promptResolved := prev.AgentStatus == "blocked" && (t.Agent == nil || t.Agent.Status != "blocked")
 	// A new question on a waiting bead (or an unannounced question revealed
 	// when a prompt clears) surfaces once the worker is not at a prompt or in
-	// an unprompted background wake. asked() ignores unrelated/AUTO notes.
-	newQuestion := t.Bead.Status == StatusNeedsMe && !t.Unprompted && (t.Agent == nil || t.Agent.Status != "blocked") &&
+	// a held wake. asked() ignores unrelated/AUTO notes.
+	newQuestion := t.Bead.Status == StatusNeedsMe && !t.HeldWake && (t.Agent == nil || t.Agent.Status != "blocked") &&
 		(promptResolved || (prev.Asked != "" && prev.Asked != asked(t.Bead)))
 	// A worker prompt under the debounce surfaces only when its window
 	// expires with it still showing; a prompt pending when its bead is set

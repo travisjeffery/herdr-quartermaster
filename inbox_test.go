@@ -98,7 +98,7 @@ func TestInboxConditionLifecycle(t *testing.T) {
 		obsolete      bool
 	}{
 		{"question answered", EventNeedsYou, func(th *Thread) { th.Bead.Status = StatusNeedsMe }, func(th *Thread) { th.Bead.Status = StatusInProgress }, true},
-		{"same question waking", EventNeedsYou, func(th *Thread) { th.Bead.Status = StatusNeedsMe }, func(th *Thread) { th.Agent.Status = "working"; th.Unprompted = true }, false},
+		{"same question waking", EventNeedsYou, func(th *Thread) { th.Bead.Status = StatusNeedsMe }, func(th *Thread) { th.Agent.Status = "working"; th.HeldWake = true }, false},
 		{"question replaced", EventNeedsYou, func(th *Thread) { th.Bead.Status = StatusNeedsMe; th.Bead.Notes = "first" }, func(th *Thread) { th.Bead.Notes = "second" }, true},
 		{"prompt replaced", EventNeedsYou, func(th *Thread) { th.Agent.Status = "blocked"; th.Prompt = &ApprovalPrompt{Hash: "first"} }, func(th *Thread) { th.Prompt = &ApprovalPrompt{Hash: "second"} }, true},
 		{"prompt unreadable", EventNeedsYou, func(th *Thread) { th.Agent.Status = "blocked"; th.Prompt = &ApprovalPrompt{Hash: "first"} }, func(th *Thread) { th.Prompt = nil }, false},
