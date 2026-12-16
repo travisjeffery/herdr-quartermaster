@@ -535,6 +535,12 @@ type DelegatedConfig struct {
 	// turn settles, as before, instead of steering them into the running
 	// turn (default false: steer).
 	QueueInbox bool `toml:"queue_inbox"`
+	// TaskCoordinators is how many task coordinators the pi-rpc background
+	// coordinator may run at once: short pi sessions that each work one
+	// delegation on one task, beside the main coordinator
+	// (docs/design/coordinator-per-task.md). Default 0: off, and every
+	// delegation goes to the one coordinator session as before.
+	TaskCoordinators int `toml:"task_coordinators"`
 	// DeskDir is the desk session's working directory (default
 	// <state>/desk): an absolute path or one starting with ~/.
 	DeskDir string `toml:"desk_dir"`
@@ -727,6 +733,9 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	}
 	if err := validateCompactAt("[delegated]", d.CompactAtTokens); err != nil {
 		return err
+	}
+	if d.TaskCoordinators < 0 || d.TaskCoordinators > maxTaskCoordinators {
+		return fmt.Errorf("[delegated] task_coordinators must be between 0 (off) and %d", maxTaskCoordinators)
 	}
 	if d.DeskAgent != "" && (strings.TrimSpace(d.DeskAgent) != d.DeskAgent || strings.ContainsAny(d.DeskAgent, " \t\r\n/\\\x00")) {
 		return fmt.Errorf("[delegated] desk_agent %q must be an agent kind such as pi or claude", d.DeskAgent)

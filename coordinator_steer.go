@@ -50,8 +50,17 @@ func (s *coordinatorExec) steerInbox() {
 	through, from, prefs, p := s.inboxPending, s.meta.InboxThrough, s.lastPrefs, s.proc
 	s.mu.Unlock()
 
-	text := s.inboxWakePrompt(from, through, prefs)
+	text, routedOnly := s.inboxWake(from, through, prefs)
 	s.mu.Lock()
+	if routedOnly {
+		// Every new item went to a task coordinator: nothing to steer.
+		if s.steerReadyLocked(time.Now()) && s.proc == p {
+			s.inboxAnswerLocked(through, true, time.Now())
+			_ = s.saveLocked()
+		}
+		s.mu.Unlock()
+		return
+	}
 	if text == coordinatorExecInboxPrompt(through) {
 		// Nothing to list: a bare "the inbox changed" is not worth
 		// interrupting a turn for. The settled wake carries it.
