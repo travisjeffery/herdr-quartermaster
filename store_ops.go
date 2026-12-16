@@ -80,7 +80,6 @@ var (
 	storeSHA256HexRE    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	storeManagedRoles   = []string{
 		"qm_owner",
-		"qm_authority",
 		"qm_app",
 		"qm_worker",
 		"qm_backup",
@@ -91,7 +90,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|basebackup|recover|restore|restore-verify|wal|import|divergence|install|uninstall|serve|tls|reopen|witness ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|basebackup|recover|restore|restore-verify|wal|migrate|install|uninstall|serve|tls ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -112,17 +111,11 @@ const storeUsage = `usage:
   quartermaster store wal push --archive-dir DIR PATH NAME   (the managed archive_command)
   quartermaster store restore [options] --file PATH [--into DIR] [--json]
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
-  quartermaster store migrate [options] [--user ROLE] [--json]
-  quartermaster store import [options] [--from-beads DIR] [--from-state DIR] [--from-snapshot] [--dry-run|--verify-only] [--json]
-  quartermaster store divergence [options] [--from-beads DIR] [--from-state DIR]
-                                 [--from-snapshot] [--allow-domain DOMAIN,...]
-                                 [--no-default-allowlist] [--user ROLE] [--json]
+  quartermaster store migrate [options] [--user ROLE] [--i-have-a-backup] [--json]
   quartermaster store install [options] [--no-start] [--json]
   quartermaster store uninstall [options] [--json]
   quartermaster store serve [options] [--postgres-bin PATH]
   quartermaster store tls enable|issue|revoke|refresh-crl|disable|status|check ...
-  quartermaster store reopen status|fence|record-frontier|verify|release ...
-  quartermaster store witness init|status|verify|release ...
 
 Operate Quartermaster's dedicated fsync=on PostgreSQL store.
 store tls adds optional remote worker hosts over Tailnet TLS 1.3 with
@@ -396,6 +389,9 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 	if port == 0 {
 		port = storeDefaultPort
 	}
+	if socketDir, port, err = storeEndpointFromMeta(p, cfgDir, f, socketDir, port); err != nil {
+		return storePaths{}, err
+	}
 
 	paths := storePaths{
 		DataDir:   dataDir,
@@ -414,6 +410,43 @@ func resolveStorePathsOn(p platformEnv, f storePathFlags, pgMajor int) (storePat
 		return storePaths{}, err
 	}
 	return paths, nil
+}
+
+// storeEndpointFromMeta fills the socket directory and port that flags left
+// unset from the ones cluster.json in cfgDir records. A cluster.json outside
+// the default config directory that records neither must not reach the
+// default socket and port, which belong to the default (live) store: that is
+// an error rather than a silent fallback.
+func storeEndpointFromMeta(p platformEnv, cfgDir string, f storePathFlags, socketDir string, port int) (string, int, error) {
+	socketSet := strings.TrimSpace(f.socketDir) != ""
+	portSet := f.port != 0
+	if socketSet && portSet {
+		return socketDir, port, nil
+	}
+	meta, ok, err := loadStoreClusterMeta(filepath.Join(cfgDir, "cluster.json"))
+	if err != nil || !ok {
+		return socketDir, port, nil
+	}
+	defaulted := false
+	if !socketSet {
+		if d := strings.TrimSpace(meta.SocketDir); d != "" {
+			socketDir = d
+		} else {
+			defaulted = true
+		}
+	}
+	if !portSet {
+		if meta.Port != 0 {
+			port = meta.Port
+		} else {
+			defaulted = true
+		}
+	}
+	if defaulted && !storeSameCanonicalPath(cfgDir, filepath.Join(p.configBaseDir(), toolName, "pg")) {
+		return "", 0, fmt.Errorf("%w: the store config in %s records no socket directory or port; set [store] socket_dir and port (or --socket-dir and --port) for that cluster, or re-run `quartermaster store init` with them, rather than falling back to the default store at %s",
+			store.ErrInvalidInput, cfgDir, filepath.Join(socketDir, fmt.Sprintf(".s.PGSQL.%d", port)))
+	}
+	return socketDir, port, nil
 }
 
 // resolveStoreWALPaths fills the archiving fields from --archive-dir and the
@@ -884,6 +917,10 @@ type storeClusterMeta struct {
 	Database       string    `json:"database"`
 	OwnerUser      string    `json:"owner_user"`
 	CreatedAt      time.Time `json:"created_at"`
+	// SocketDir and Port are where the cluster listens, so a client that
+	// finds this file reaches this cluster and not the default one.
+	SocketDir string `json:"socket_dir,omitempty"`
+	Port      int    `json:"port,omitempty"`
 	// WALArchive is the continuous archiving set up by store init
 	// --archive-dir; absent when archiving is not configured.
 	WALArchive *storeWALArchiveConfig `json:"wal_archive,omitempty"`
@@ -976,7 +1013,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "restore-verify":
 		return storeRestoreVerifyCmd(e, rest)
 	case "import":
-		return storeImportCmd(e, rest)
+		return fmt.Errorf("%w: store import has been retired along with the legacy Dolt/MySQL Beads backend", store.ErrInvalidInput)
 	case "migrate":
 		return storeMigrateCmd(e, rest)
 	case "export-legacy":
@@ -992,7 +1029,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, restore, wal, restore-verify, import, divergence, install, uninstall, serve, tls, reopen, witness, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, restore, wal, restore-verify, migrate, install, uninstall, serve, tls, help)", sub)
 	}
 }
 
@@ -1169,7 +1206,8 @@ func storeInitWith(e storeOpsEnv, pf storePathFlags, opts storeInitOptions) (sto
 		return storeInitResult{}, err
 	}
 
-	if !hasMeta || forceConfig || meta.PGData != paths.PGData || meta.Database != paths.Database || meta.PGMajor != bins.Major || !walCfg.equal(meta.WALArchive) {
+	if !hasMeta || forceConfig || meta.PGData != paths.PGData || meta.Database != paths.Database || meta.PGMajor != bins.Major || !walCfg.equal(meta.WALArchive) ||
+		meta.SocketDir != paths.SocketDir || meta.Port != paths.Port {
 		createdAt := meta.CreatedAt
 		if createdAt.IsZero() {
 			createdAt = e.Now().UTC()
@@ -1182,6 +1220,8 @@ func storeInitWith(e storeOpsEnv, pf storePathFlags, opts storeInitOptions) (sto
 			Database:       paths.Database,
 			OwnerUser:      osUser,
 			CreatedAt:      createdAt,
+			SocketDir:      paths.SocketDir,
+			Port:           paths.Port,
 			WALArchive:     walCfg,
 		}
 		raw, err := json.MarshalIndent(newMeta, "", "  ")

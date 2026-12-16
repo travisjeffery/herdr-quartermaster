@@ -47,7 +47,7 @@ import (
 // issue`); revoking one host adds its certificates to the CRL, drops its
 // mapping, reloads the server and ends its live sessions without touching any
 // other host (`store tls revoke`). Remote hosts can never connect as
-// qm_authority, qm_app, qm_owner or a superuser.
+// qm_app, qm_owner or a superuser.
 //
 // The forced-command SSH bd-proxy stays the default for hosts that do not set
 // [hosts.<name>] store_access = "tailnet-mtls" (docs/design/worker-hosts.md).
@@ -754,7 +754,7 @@ const storeTLSUsage = `usage:
 Optional remote worker hosts on the dedicated store: Tailnet listen
 addresses, TLS 1.3, and one client certificate per host (CN qm-host-<name>)
 that pg_ident.conf maps to qm_worker. Every other TCP connection is
-rejected; remote hosts can never connect as qm_authority, qm_app or a
+rejected; remote hosts can never connect as qm_app, qm_owner or a
 superuser. Off until enable.
 
   enable       create the worker CA and an empty CRL if missing, issue the

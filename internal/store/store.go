@@ -3,8 +3,6 @@ package store
 import (
 	"context"
 	"time"
-
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // BackendKind identifies the physical persistence implementation selected by
@@ -26,7 +24,7 @@ type StoreIdentity struct {
 }
 
 // Store is the domain-partitioned persistence contract decoupling Quartermaster
-// callers from physical storage (legacy Dolt + state-dir files or Postgres).
+// callers from physical storage.
 type Store interface {
 	Tasks() TaskStore
 	Events() EventStore
@@ -36,7 +34,6 @@ type Store interface {
 	Distill() DistillStore   // distillation proposals & scan state
 	Friction() FrictionStore // secret-scrubbed friction reports
 	Ops() OpsStore           // ticker snapshots, inbox, desk, outbox, autonomy, journal, leases, signals, messages, watches, timers, schedules, snoozes, source health, cards, plans, workflows, councils, tap nonces, notify, desktop, inbox runner, digest, layer2 decisions
-	Authority() waitauthority.StorageBackend
 	HealthCheck(ctx context.Context) error
 	Close() error
 }

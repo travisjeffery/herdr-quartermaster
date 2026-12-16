@@ -37,10 +37,10 @@ func liveBDCompatEnv(env commandEnv) bdCompatEnv {
 }
 
 // bdRefused are bd subcommands bd-compat never serves under the Postgres
-// store: closing bypasses the guarded gate, and the rest reach raw SQL, the
-// Dolt database, or bulk administration.
+// store: they reach raw SQL, the Dolt database, or bulk administration (and
+// delete has no store path at all).
 var bdRefused = map[string]bool{
-	"close": true, "delete": true, "sql": true, "dolt": true, "sync": true, "init": true,
+	"delete": true, "sql": true, "dolt": true, "sync": true, "init": true,
 	"gc": true, "compact": true, "migrate": true, "admin": true, "import": true,
 	"export": true, "rename-prefix": true, "repair": true, "reset": true, "restore": true,
 }
@@ -66,7 +66,7 @@ func bdSpecFor(verb string) *flagSpec {
 		s = createSpec()
 	case "update":
 		s = updateSpec()
-	case "reopen":
+	case "reopen", "close":
 		s = newFlagSpec().flag("reason", true, "--reason", "-r")
 	case "dep":
 		s = newFlagSpec().flag("type", true, "--type", "-t")
@@ -114,14 +114,12 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 	switch {
 	case verb == "":
 		return errors.New("bd-compat: a bd subcommand is required (show, list, ready, search, create, update, note, label, dep, remember, recall, memories, forget, prime, ...)")
-	case verb == "close":
-		return closeRefusal("bd close")
 	case bdRefused[verb]:
 		return fmt.Errorf("%w: bd %s is refused under the Postgres store (administration and raw SQL go through `quartermaster store`)", store.ErrUnauthorized, verb)
 	}
 	switch verb {
 	case "show", "list", "ready", "search", "children", "blocked", "count", "create", "update",
-		"assign", "unclaim", "reopen", "note", "label", "dep", "remember", "recall", "memories",
+		"assign", "unclaim", "reopen", "close", "note", "label", "dep", "remember", "recall", "memories",
 		"forget", "prime":
 	default:
 		return fmt.Errorf("bd %s is not supported by quartermaster bd-compat under the Postgres store", verb)
@@ -141,7 +139,7 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 	if a.bools["quiet"] && !a.bools["json"] {
 		out = io.Discard
 	}
-	r := taskRun{ctx: e.Ctx, ts: ts, out: out, json: a.bools["json"], bd: true, actor: actor, cfg: e.Cfg, readonly: a.bools["readonly"]}
+	r := taskRun{ctx: e.Ctx, ts: ts, out: out, json: a.bools["json"], bd: true, actor: actor, cfg: e.Cfg, readonly: a.bools["readonly"], closeTask: e.CloseTask}
 	switch verb {
 	case "show":
 		return r.show(a)
@@ -172,6 +170,8 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 		return r.unclaim(a)
 	case "reopen":
 		return r.reopen(a)
+	case "close":
+		return r.closeCmd(a, "bd close")
 	case "note":
 		return r.note(a)
 	case "label":

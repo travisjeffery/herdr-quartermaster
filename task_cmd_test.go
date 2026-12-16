@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -227,6 +228,11 @@ func (f *fakeTaskStore) SetStatus(ctx context.Context, id, status string) error 
 	return err
 }
 
+func (f *fakeTaskStore) Close(_ context.Context, id, _, _ string) error {
+	f.call("close " + id)
+	return nil
+}
+
 func (f *fakeTaskStore) Reopen(_ context.Context, id, _, _ string) error {
 	f.call("reopen " + id)
 	return store.ErrUnauthorized
@@ -330,6 +336,8 @@ type taskHarness struct {
 	out     *bytes.Buffer
 	opened  []string
 	backend string
+	// closes records CloseTask calls as "id|reason|by".
+	closes []string
 }
 
 func newTaskHarness(backend string) *taskHarness {
@@ -350,6 +358,10 @@ func (h *taskHarness) env(cfg Config, extraEnv map[string]string) taskEnv {
 			return h.fs, func() {}, nil
 		},
 		User: func() (string, error) { return "osuser", nil },
+		CloseTask: func(id, reason, by string, _ io.Writer) error {
+			h.closes = append(h.closes, id+"|"+reason+"|"+by)
+			return nil
+		},
 	}
 }
 
@@ -500,15 +512,23 @@ func TestTaskCmdVerbsAndCloseRefusal(t *testing.T) {
 		t.Fatalf("search = %q, %v", out, err)
 	}
 
-	// Close is never served here, through any verb.
+	// Every close verb goes through the close checks of `quartermaster close`
+	// (CloseTask), never a raw status write.
 	for _, args := range [][]string{
-		{"close", taskID},
+		{"close", taskID, "--reason", "shipped"},
 		{"update", taskID, "--status", "closed"},
 		{"status", taskID, "closed"},
 	} {
-		if _, err := h.run(t, cfg, nil, args...); !errors.Is(err, store.ErrCloseRequiresAuthority) || !strings.Contains(err.Error(), "quartermaster close") {
+		before := len(h.closes)
+		if _, err := h.run(t, cfg, nil, args...); err != nil {
 			t.Fatalf("%v error = %v", args, err)
 		}
+		if len(h.closes) != before+1 || !strings.HasPrefix(h.closes[len(h.closes)-1], taskID+"|") {
+			t.Fatalf("%v did not close through CloseTask: %v", args, h.closes)
+		}
+	}
+	if !strings.HasPrefix(h.closes[0], taskID+"|shipped|") || !strings.Contains(h.closes[1], "task update --status closed") {
+		t.Fatalf("close reasons = %v", h.closes)
 	}
 	if got.Status == store.StatusClosed {
 		t.Fatalf("task was closed")
@@ -744,7 +764,6 @@ func TestTaskCmdUpdateClaimValidatesBeforeMutating(t *testing.T) {
 		args    []string
 		wantErr error
 	}{
-		{"claim with status closed", []string{"update", "t-1", "--claim", "--status", "closed"}, store.ErrCloseRequiresAuthority},
 		{"claim with invalid status", []string{"update", "t-1", "--claim", "--status", "bogus"}, store.ErrInvalidInput},
 		{"claim with invalid priority", []string{"update", "t-1", "--claim", "--priority", "9"}, store.ErrInvalidInput},
 		{"claim with invalid defer", []string{"update", "t-1", "--claim", "--defer", "not-a-date"}, store.ErrInvalidInput},
@@ -888,8 +907,8 @@ func TestRunTaskStoreCommandsWithoutRepo(t *testing.T) {
 	if err := run([]string{"memory", "set", "k", "v"}); !errors.Is(err, store.ErrUnavailable) {
 		t.Fatalf("run(memory set) without repo under postgres = %v, want store.ErrUnavailable", err)
 	}
-	if err := run([]string{"bd-compat", "close", "t-1"}); !errors.Is(err, store.ErrCloseRequiresAuthority) {
-		t.Fatalf("run(bd-compat close) without repo under postgres = %v, want ErrCloseRequiresAuthority", err)
+	if err := run([]string{"bd-compat", "close", "t-1"}); !errors.Is(err, store.ErrUnavailable) {
+		t.Fatalf("run(bd-compat close) without repo under postgres = %v, want store.ErrUnavailable", err)
 	}
 
 	// Retired QUARTERMASTER_STORE values fail closed with ErrInvalidInput without returning errNoRepo.

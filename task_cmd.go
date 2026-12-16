@@ -19,8 +19,8 @@ import (
 
 // `quartermaster task` and `quartermaster memory` read and write tasks and
 // memories through store.TaskStore against the PostgreSQL store (connecting as
-// the least-privilege qm_worker role). Neither surface can close a task:
-// closing stays on the guarded `quartermaster close` gate.
+// the qm_worker role). Closing a task runs the same checks as
+// `quartermaster close`.
 
 const (
 	storeBackendEnv    = "QUARTERMASTER_STORE"
@@ -57,6 +57,9 @@ type taskEnv struct {
 	Open func(ctx context.Context, backend, actor string) (store.TaskStore, func(), error)
 	// User is the OS user name, the last actor fallback.
 	User func() (string, error)
+	// CloseTask closes a task through the same checks as `quartermaster
+	// close` (gates, verifier in strict mode, notes).
+	CloseTask func(id, reason, by string, out io.Writer) error
 }
 
 func liveTaskEnv(env commandEnv) taskEnv {
@@ -82,6 +85,12 @@ func liveTaskEnv(env commandEnv) taskEnv {
 func (e taskEnv) withDefaults() taskEnv {
 	if e.Ctx == nil {
 		e.Ctx = context.Background()
+	}
+	if e.CloseTask == nil {
+		cfg := e.Cfg
+		e.CloseTask = func(id, reason, by string, out io.Writer) error {
+			return closeBead(cfg, liveCloseEnv(cfg), id, reason, by, out)
+		}
 	}
 	if e.Getenv == nil {
 		e.Getenv = os.Getenv
@@ -347,6 +356,8 @@ type taskRun struct {
 	actor    string
 	cfg      Config
 	readonly bool
+	// closeTask is taskEnv.CloseTask.
+	closeTask func(id, reason, by string, out io.Writer) error
 }
 
 func taskToBead(t store.Task) Bead {
@@ -438,9 +449,36 @@ func (r taskRun) writable() error {
 	return nil
 }
 
-// closeRefusal is the error for every close attempt outside the guarded gate.
+// closeRefusal is the error for a close that can't go through the close
+// checks (no close path wired, as in read-only helpers).
 func closeRefusal(via string) error {
 	return fmt.Errorf("%w: %s refused; close tasks through `quartermaster close <id> --by <you> --reason \"<what shipped and how verified>\"`", store.ErrCloseRequiresAuthority, via)
+}
+
+// closeThroughGates closes id through the same checks as `quartermaster
+// close`, with the run's actor as the closer.
+func (r taskRun) closeThroughGates(id, reason, via string) error {
+	if err := r.writable(); err != nil {
+		return err
+	}
+	if r.closeTask == nil {
+		return closeRefusal(via)
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "closed via " + via
+	}
+	if err := r.closeTask(id, reason, r.actor, r.out); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r taskRun) closeCmd(a cliArgs, via string) error {
+	if len(a.pos) != 1 {
+		return errors.New("usage: close <id> [--reason R]")
+	}
+	reason, _ := a.str("reason")
+	return r.closeThroughGates(a.pos[0], reason, via)
 }
 
 func explainClose(err error) error {
@@ -777,15 +815,18 @@ func (r taskRun) update(a cliArgs) error {
 	in.Status, in.Title, in.Description = str("status"), str("title"), str("description")
 	in.Design, in.AcceptanceCriteria, in.Type = str("design"), str("acceptance"), str("type")
 	in.Assignee, in.Parent = str("assignee"), str("parent")
+	closing := false
 	if in.Status != nil {
 		st := strings.TrimSpace(*in.Status)
-		if st == store.StatusClosed {
-			return closeRefusal("update --status closed")
-		}
-		if !store.IsValidTaskStatus(st) {
+		switch {
+		case st == store.StatusClosed:
+			// Apply any other edits, then close through the close checks.
+			in.Status, closing = nil, true
+		case !store.IsValidTaskStatus(st):
 			return fmt.Errorf("%w: invalid task status %q", store.ErrInvalidInput, st)
+		default:
+			in.Status = &st
 		}
-		in.Status = &st
 	}
 	if in.Title != nil && strings.TrimSpace(*in.Title) == "" {
 		return fmt.Errorf("%w: task title cannot be empty", store.ErrInvalidInput)
@@ -842,7 +883,13 @@ func (r taskRun) update(a cliArgs) error {
 			return err
 		}
 	}
-	t, err := r.ts.Update(r.ctx, id, in)
+	var t store.Task
+	var err error
+	if closing && in == (store.TaskUpdateInput{}) {
+		t, err = r.ts.Get(r.ctx, id)
+	} else {
+		t, err = r.ts.Update(r.ctx, id, in)
+	}
 	if err != nil {
 		return explainClose(err)
 	}
@@ -861,7 +908,12 @@ func (r taskRun) update(a cliArgs) error {
 			return err
 		}
 	}
-	if len(addLabels) > 0 || len(removeLabels) > 0 || hasNote {
+	if closing {
+		if err := r.closeThroughGates(id, "", "task update --status closed"); err != nil {
+			return err
+		}
+	}
+	if len(addLabels) > 0 || len(removeLabels) > 0 || hasNote || closing {
 		if t, err = r.ts.Get(r.ctx, id); err != nil {
 			return err
 		}
@@ -915,10 +967,10 @@ func (r taskRun) setStatus(a cliArgs) error {
 		return err
 	}
 	if len(a.pos) != 2 {
-		return errors.New("usage: status <id> <open|in_progress|blocked|needs_me|paused>")
+		return errors.New("usage: status <id> <open|in_progress|blocked|needs_me|paused|closed>")
 	}
 	if strings.TrimSpace(a.pos[1]) == store.StatusClosed {
-		return closeRefusal("status closed")
+		return r.closeThroughGates(a.pos[0], "", "task status closed")
 	}
 	if err := r.ts.SetStatus(r.ctx, a.pos[0], a.pos[1]); err != nil {
 		return explainClose(err)
@@ -1039,7 +1091,7 @@ func (r taskRun) prime(cmd, bead string) error {
 	b.WriteString("# Task workflow\n\n")
 	fmt.Fprintf(&b, "- Read: `%s show <id>`, `%s ready`, `%s list`, `%s search <text>`.\n", cmd, cmd, cmd, cmd)
 	fmt.Fprintf(&b, "- Write: `%s create \"<title>\"`, `%s update <id> --claim`, `%s note <id> \"<text>\"`, `%s label add <id> <label>`, `%s dep add <id> <blocker>`.\n", cmd, cmd, cmd, cmd, cmd)
-	b.WriteString("- Close only through the guarded gate: `quartermaster close <id> --by <you> --reason \"<what shipped>\"`.\n")
+	b.WriteString("- Close: `quartermaster close <id> --by <you> --reason \"<what shipped>\"` (task close and bd close run the same checks).\n")
 	if len(mems) > 0 {
 		fmt.Fprintf(&b, "- Memories: %d stored lessons. Before working on a system, tool or service, search them: `quartermaster memory search <words>`; read one with `quartermaster memory get <key>`.\n", len(mems))
 		r.primeTaskMemories(&b, mems, bead)
@@ -1092,7 +1144,8 @@ const taskUsage = `usage:
   quartermaster task update <id> [--claim] [--status S] [--title T] [-d T] [-p N] [-t TYPE]
                             [--assignee A] [--parent ID] [--defer T] [--add-label L] [--remove-label L] [--json]
   quartermaster task claim|unclaim <id>
-  quartermaster task status <id> <open|in_progress|blocked|needs_me|paused>
+  quartermaster task status <id> <open|in_progress|blocked|needs_me|paused|closed>
+  quartermaster task close <id> [--reason R]
   quartermaster task reopen <id> [--reason R]
   quartermaster task note <id> <text>
   quartermaster task label add|remove|list <id> [<label>...]
@@ -1103,8 +1156,9 @@ The store is the local PostgreSQL cluster from ` + "`quartermaster store init`" 
 or a remote host's Tailnet mTLS bundle in QUARTERMASTER_STORE_BUNDLE, reached
 as qm_worker. New task IDs are <prefix>-<short-id>, the prefix taken from
 --prefix, [repo_prefixes], the --repo / repo:<key> label, the primary repo's
-[repos] key, or "t"; same-repo children are <parent>.<N>. Tasks never close
-here: use ` + "`quartermaster close <id> --by <you> --reason ...`" + `.
+[repos] key, or "t"; same-repo children are <parent>.<N>. Closing (task close,
+status closed, update --status closed) runs the same checks as
+` + "`quartermaster close`" + `, with --actor as the closer.
 `
 
 func taskSpecFor(verb string) *flagSpec {
@@ -1118,7 +1172,7 @@ func taskSpecFor(verb string) *flagSpec {
 		s = createSpec()
 	case "update":
 		s = updateSpec()
-	case "reopen":
+	case "reopen", "close":
 		s = newFlagSpec().flag("reason", true, "--reason", "-r")
 	case "dep":
 		s = newFlagSpec().flag("type", true, "--type", "-t")
@@ -1136,10 +1190,8 @@ func taskCmd(e taskEnv, args []string) error {
 	}
 	verb := args[0]
 	switch verb {
-	case "close":
-		return closeRefusal("quartermaster task close")
 	case "list", "ready", "search", "show", "children", "blocked", "count", "create", "update",
-		"claim", "unclaim", "status", "reopen", "note", "label", "dep", "prime":
+		"claim", "unclaim", "status", "reopen", "close", "note", "label", "dep", "prime":
 	default:
 		return fmt.Errorf("unknown task command %q\n%s", verb, taskUsage)
 	}
@@ -1158,7 +1210,7 @@ func taskCmd(e taskEnv, args []string) error {
 		return err
 	}
 	defer release()
-	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: a.bools["json"], actor: actor, cfg: e.Cfg}
+	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: a.bools["json"], actor: actor, cfg: e.Cfg, closeTask: e.CloseTask}
 	switch verb {
 	case "list":
 		return r.list(a, "")
@@ -1191,6 +1243,8 @@ func taskCmd(e taskEnv, args []string) error {
 		return r.setStatus(a)
 	case "reopen":
 		return r.reopen(a)
+	case "close":
+		return r.closeCmd(a, "quartermaster task close")
 	case "note":
 		return r.note(a)
 	case "label":

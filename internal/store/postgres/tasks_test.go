@@ -48,37 +48,11 @@ func newTaskStoreAs(t *testing.T, pg *ephemeralPG, role, actor string, opts ...f
 	return ts
 }
 
-// closeAsAuthority closes id through qm_authority with a matching close proof,
-// the only storage path the guard trigger admits.
-func closeAsAuthority(t *testing.T, ctx context.Context, authDB *DB, id string) {
-	t.Helper()
-	tx, err := authDB.Pool().Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin authority close: %v", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO qm_auth.close_proofs (task_id, task_incarnation, close_mode, eval_state, commit_pos, fence_term, verifier_status, proof_json)
-		SELECT id, incarnation, 'direct_local_operator', 'verifier_passed', 1, 1, 'pass', '{}'::jsonb
-		FROM qm_core.tasks WHERE id = $1`, id); err != nil {
-		t.Fatalf("insert close proof: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE qm_core.tasks
-		SET status = 'closed', close_admissions = close_admissions + 1, closed_at = now(), close_reason = 'done'
-		WHERE id = $1`, id); err != nil {
-		t.Fatalf("authority close: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit authority close: %v", err)
-	}
-}
-
 var shortIDSuffix = `-[0-9a-z]{5}$`
 
 func resetTaskTables(t *testing.T, ctx context.Context, adminDB *DB) {
 	t.Helper()
-	if _, err := adminDB.Pool().Exec(ctx, `TRUNCATE qm_auth.close_proofs, qm_core.task_dependencies, qm_core.task_labels, qm_core.task_notes, qm_core.tasks, qm_core.memories CASCADE`); err != nil {
+	if _, err := adminDB.Pool().Exec(ctx, `TRUNCATE qm_core.task_dependencies, qm_core.task_labels, qm_core.task_notes, qm_core.tasks, qm_core.memories CASCADE`); err != nil {
 		t.Fatalf("truncate task tables: %v", err)
 	}
 }
@@ -109,9 +83,9 @@ func TestPostgresTaskStore(t *testing.T) {
 		reset(t)
 		testPostgresTaskStoreRoundTripNotesLabelsDepsMemories(t, pg)
 	})
-	t.Run("WorkerCloseGuard", func(t *testing.T) {
+	t.Run("WorkerCloseReopen", func(t *testing.T) {
 		reset(t)
-		testPostgresTaskStoreWorkerCloseGuard(t, pg)
+		testPostgresTaskStoreWorkerCloseReopen(t, pg)
 	})
 }
 
@@ -547,11 +521,12 @@ func testPostgresTaskStoreRoundTripNotesLabelsDepsMemories(t *testing.T, pg *eph
 	if _, err := ts.Get(ctx, "missing-1"); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("Get missing error = %v", err)
 	}
+	// The plain store gives qm_worker the same task access as qm_app.
 	pinned := true
-	if _, err := ts.Update(ctx, other.ID, store.TaskUpdateInput{Pinned: &pinned}); !errors.Is(err, store.ErrUnauthorized) {
+	if _, err := ts.Update(ctx, other.ID, store.TaskUpdateInput{Pinned: &pinned}); err != nil {
 		t.Fatalf("qm_worker pinned update error = %v", err)
 	}
-	if _, err := ts.Create(ctx, store.TaskCreateInput{Title: "helper", TaskKind: store.TaskKindReviewHelper}); !errors.Is(err, store.ErrUnauthorized) {
+	if _, err := ts.Create(ctx, store.TaskCreateInput{Title: "helper", TaskKind: store.TaskKindReviewHelper}); err != nil {
 		t.Fatalf("qm_worker helper create error = %v", err)
 	}
 	if _, err := ts.Create(ctx, store.TaskCreateInput{Title: "orphan", Parent: "missing-1"}); !errors.Is(err, store.ErrTaskNotFound) {
@@ -586,13 +561,8 @@ func testPostgresTaskStoreRoundTripNotesLabelsDepsMemories(t *testing.T, pg *eph
 	}
 }
 
-func testPostgresTaskStoreWorkerCloseGuard(t *testing.T, pg *ephemeralPG) {
+func testPostgresTaskStoreWorkerCloseReopen(t *testing.T, pg *ephemeralPG) {
 	ts := newTaskStoreAs(t, pg, RoleWorker, "worker-a")
-	authDB := pg.openRole(t, RoleAuthority)
-	authTS, err := NewTaskStore(authDB, TaskStoreOptions{Actor: "authority"})
-	if err != nil {
-		t.Fatalf("NewTaskStore authority: %v", err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -605,41 +575,22 @@ func testPostgresTaskStoreWorkerCloseGuard(t *testing.T, pg *ephemeralPG) {
 		t.Fatalf("Create child: %v", err)
 	}
 
-	// qm_worker cannot close, spoof close columns, or drop the guard, even with raw SQL.
-	for _, sql := range []string{
-		`UPDATE qm_core.tasks SET status = 'closed' WHERE id = $1`,
-		`UPDATE qm_core.tasks SET status = 'closed', closed_at = now() WHERE id = $1`,
-		`UPDATE qm_core.tasks SET close_reason = 'spoof' WHERE id = $1`,
-		`DELETE FROM qm_core.tasks WHERE id = $1`,
-	} {
-		if _, err := ts.db.Pool().Exec(ctx, sql, child.ID); err == nil {
-			t.Fatalf("qm_worker raw statement succeeded: %s", sql)
-		}
+	// Closing goes through Close; SetStatus still refuses closed so a status
+	// edit can't skip the close fields.
+	if err := ts.SetStatus(ctx, child.ID, store.StatusClosed); !errors.Is(err, store.ErrCloseRequiresAuthority) {
+		t.Fatalf("SetStatus closed error = %v", err)
 	}
-	for _, sql := range []string{
-		`DROP TRIGGER trg_tasks_guard_lifecycle ON qm_core.tasks`,
-		`ALTER TABLE qm_core.tasks DISABLE ROW LEVEL SECURITY`,
-		`INSERT INTO qm_core.tasks (id, title, status) VALUES ('t-raw01', 'x', 'closed')`,
-	} {
-		if _, err := ts.db.Pool().Exec(ctx, sql); err == nil {
-			t.Fatalf("qm_worker raw statement succeeded: %s", sql)
-		}
-	}
-	if got, _ := ts.Get(ctx, child.ID); got.Status != store.StatusOpen {
-		t.Fatalf("child status after refused closes = %q", got.Status)
-	}
-
-	// mapPGError turns the guard's refusal into ErrCloseRequiresAuthority.
-	_, rawErr := authDB.Pool().Exec(ctx, `UPDATE qm_core.tasks SET status = 'closed', close_admissions = 1, closed_at = now() WHERE id = $1`, child.ID)
-	if !errors.Is(mapPGError(rawErr, "close"), store.ErrCloseRequiresAuthority) {
-		t.Fatalf("authority close without proof mapped to %v", mapPGError(rawErr, "close"))
-	}
-
 	before := time.Now().Add(-time.Minute)
-	closeAsAuthority(t, ctx, authDB, child.ID)
+	if err := ts.Close(ctx, child.ID, "", "done"); err != nil {
+		t.Fatalf("worker close: %v", err)
+	}
+	if err := ts.Close(ctx, child.ID, "", "again"); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("close closed task error = %v", err)
+	}
 
 	got, err := ts.Get(ctx, child.ID)
-	if err != nil || got.Status != store.StatusClosed || got.ClosedAt.IsZero() || got.CloseReason != "done" || got.CloseAdmissions != 1 {
+	if err != nil || got.Status != store.StatusClosed || got.ClosedAt.IsZero() || got.CloseReason != "done" || got.CloseAdmissions != 1 ||
+		!strings.HasSuffix(got.Notes, "Closed: done") {
 		t.Fatalf("closed child = %+v, %v", got, err)
 	}
 	title := "edit closed"
@@ -648,9 +599,6 @@ func testPostgresTaskStoreWorkerCloseGuard(t *testing.T, pg *ephemeralPG) {
 	}
 	if err := ts.Claim(ctx, child.ID, ""); !errors.Is(err, store.ErrInvalidTransition) {
 		t.Fatalf("claim closed error = %v", err)
-	}
-	if err := ts.Reopen(ctx, child.ID, "", "again"); !errors.Is(err, store.ErrUnauthorized) {
-		t.Fatalf("worker reopen error = %v", err)
 	}
 	if err := ts.Reopen(ctx, parent.ID, "", ""); !errors.Is(err, store.ErrInvalidTransition) {
 		t.Fatalf("reopen open task error = %v", err)
@@ -663,7 +611,7 @@ func testPostgresTaskStoreWorkerCloseGuard(t *testing.T, pg *ephemeralPG) {
 		t.Fatalf("label on closed task: %v", err)
 	}
 	got, _ = ts.Get(ctx, child.ID)
-	if got.Status != store.StatusClosed || got.Notes != "post-close note" || !got.HasLabel("rolling-out") {
+	if got.Status != store.StatusClosed || !strings.HasSuffix(got.Notes, "post-close note") || !got.HasLabel("rolling-out") {
 		t.Fatalf("closed child after note/label = %+v", got)
 	}
 
@@ -693,9 +641,9 @@ func testPostgresTaskStoreWorkerCloseGuard(t *testing.T, pg *ephemeralPG) {
 		t.Fatalf("ClosedAfter list = %+v, %v", recent, err)
 	}
 
-	// The authority role may reopen; the guard bumps the incarnation.
-	if err := authTS.Reopen(ctx, child.ID, "", "needs more work"); err != nil {
-		t.Fatalf("authority reopen: %v", err)
+	// Reopen starts a new incarnation and clears the close fields.
+	if err := ts.Reopen(ctx, child.ID, "", "needs more work"); err != nil {
+		t.Fatalf("worker reopen: %v", err)
 	}
 	got, _ = ts.Get(ctx, child.ID)
 	if got.Status != store.StatusOpen || got.Incarnation != 2 || !got.ClosedAt.IsZero() || got.CloseReason != "" ||

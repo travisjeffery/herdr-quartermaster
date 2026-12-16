@@ -20,7 +20,7 @@ func TestTaskUpdatesBusyDispatch(t *testing.T) {
 			cfg, _, _ := setupNotifyTestEnv(t)
 			id := "demo-review"
 			if tc.postgres {
-				e := newAuthorityWitnessTestEnv(t)
+				e := newStorePGTestEnv(t)
 				cfg = e.cfg
 				id = e.create(t, "Synthetic blocker")
 			}

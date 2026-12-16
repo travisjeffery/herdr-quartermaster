@@ -303,7 +303,8 @@ func NormalizeTaskIDPrefix(raw string) string {
 }
 
 // TaskUpdateInput carries partial updates for an existing non-closed task.
-// Transitioning Status to StatusClosed is rejected with ErrCloseRequiresAuthority.
+// Transitioning Status to StatusClosed is rejected with ErrCloseRequiresAuthority;
+// a task closes through TaskStore.Close.
 type TaskUpdateInput struct {
 	Title              *string
 	Description        *string
@@ -320,8 +321,8 @@ type TaskUpdateInput struct {
 }
 
 // TaskStore persists tasks, normalized notes, labels, dependencies, and
-// durable memories. TaskStore never provides an unguarded close or delete path;
-// closing a task must proceed exclusively through the authority close gate.
+// durable memories. It never deletes tasks, and closes them only through
+// Close, which callers reach through the close checks of `quartermaster close`.
 type TaskStore interface {
 	Get(ctx context.Context, id string) (Task, error)
 	List(ctx context.Context, filter TaskFilter) ([]Task, error)
@@ -338,6 +339,8 @@ type TaskStore interface {
 	Claim(ctx context.Context, id, actor string) error
 	Unclaim(ctx context.Context, id string) error
 	SetStatus(ctx context.Context, id, status string) error
+	// Close closes a task, recording reason as a note when it is not blank.
+	Close(ctx context.Context, id, actor, reason string) error
 	Reopen(ctx context.Context, id, actor, reason string) error
 	AddNote(ctx context.Context, taskID, actor, body string) (TaskNote, error)
 	SetLabel(ctx context.Context, taskID, label string, on bool) error

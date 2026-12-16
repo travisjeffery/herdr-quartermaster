@@ -1474,30 +1474,6 @@ port = %d
 		if !strings.Contains(rows, "intent:digest/slack 2") {
 			t.Fatalf("expected staged day_count=2 row in Postgres:\n%s", rows)
 		}
-		// Restore-floor reader sees staged day_count=2 intents with identical
-		// EffectIDs, and standalone OutboxReceipts omits absent IDs (never false).
-		roDB, err := postgres.Open(ctx, postgres.Config{
-			SocketDir: fx.paths.SocketDir, Port: fx.paths.Port, Database: fx.paths.Database,
-			ExpectedInstallationID: initRes.InstallationID, ExpectedPGData: fx.paths.PGData,
-		})
-		if err != nil {
-			t.Fatalf("open roDB: %v", err)
-		}
-		tx, err := roDB.Pool().Begin(ctx)
-		if err != nil {
-			roDB.Close()
-			t.Fatal(err)
-		}
-		pgRecs, err := postgres.ReadOutboxDeliveryRecords(ctx, tx)
-		_ = tx.Rollback(ctx)
-		roDB.Close()
-		if err != nil || len(pgRecs) != 2 {
-			t.Fatalf("ReadOutboxDeliveryRecords = %+v (err=%v), want 2 held records", pgRecs, err)
-		}
-		standaloneGot, err := fake.client(fakeSlackChannel).OutboxReceipts([]string{pgRecs[0].EffectID, pgRecs[1].EffectID})
-		if err != nil || len(standaloneGot) != 0 {
-			t.Fatalf("standalone OutboxReceipts on unsent staged rows = %+v (err=%v), want empty (omitted, never false)", standaloneGot, err)
-		}
 		// Unavailable receiver keeps staged rows held.
 		fake.mu.Lock()
 		fake.historyUnavailable = true

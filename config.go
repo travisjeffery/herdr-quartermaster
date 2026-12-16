@@ -259,14 +259,16 @@ type Config struct {
 // created by `quartermaster store init`. Legacy Dolt/MySQL Beads backends
 // ("legacy", "dolt", "mysql", "beads") are retired and rejected fail-closed.
 type StoreConfig struct {
-	Backend             string `toml:"backend"`
-	DataDir             string `toml:"data_dir"`
-	PGData              string `toml:"pgdata"`
-	ConfigDir           string `toml:"config_dir"`
-	BackupDir           string `toml:"backup_dir"`
-	SocketDir           string `toml:"socket_dir"`
-	Database            string `toml:"database"`
-	Port                int    `toml:"port"`
+	Backend   string `toml:"backend"`
+	DataDir   string `toml:"data_dir"`
+	PGData    string `toml:"pgdata"`
+	ConfigDir string `toml:"config_dir"`
+	BackupDir string `toml:"backup_dir"`
+	SocketDir string `toml:"socket_dir"`
+	Database  string `toml:"database"`
+	Port      int    `toml:"port"`
+	// AuthorityWitnessDir is deprecated and ignored: the store no longer has
+	// an authority witness. It is still accepted so older configs load.
 	AuthorityWitnessDir string `toml:"authority_witness_dir"`
 }
 
@@ -395,9 +397,6 @@ func (c *Config) validateStore(md *toml.MetaData) error {
 		return err
 	}
 	if c.Store.SocketDir, err = validateStoreConfigPath("socket_dir", c.Store.SocketDir); err != nil {
-		return err
-	}
-	if c.Store.AuthorityWitnessDir, err = validateStoreConfigPath("authority_witness_dir", c.Store.AuthorityWitnessDir); err != nil {
 		return err
 	}
 	if c.Store.Database != "" {

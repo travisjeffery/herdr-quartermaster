@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"io"
 	"os"
@@ -262,16 +261,10 @@ func strictGateConfig() Config {
 	return c
 }
 
-// A fast-mode worker close through the real PostgreSQL authority seals a
-// proof that records the verifier as not run, the authority reloads and
-// verifies it after a restart, and a gate:strict task still runs the
-// verifier.
-func TestFastGateWorkerCloseSealsSkippedVerifier(t *testing.T) {
-	env := newAuthorityWitnessTestEnv(t)
-	ctx := context.Background()
-	if _, err := env.runtime(t).enrollAuthorityWitness(ctx, env.witnessDir, "alice"); err != nil {
-		t.Fatalf("enrollAuthorityWitness: %v", err)
-	}
+// A fast-mode worker close on the real PostgreSQL store closes the task
+// without running the verifier, and a gate:strict task still runs it.
+func TestFastGateWorkerCloseSkipsVerifier(t *testing.T) {
+	env := newStorePGTestEnv(t)
 	verifyCalls := 0
 	workerClose := func(id string) error {
 		cenv := liveCloseEnv(env.cfg)
@@ -286,17 +279,12 @@ func TestFastGateWorkerCloseSealsSkippedVerifier(t *testing.T) {
 	if verifyCalls != 0 {
 		t.Fatalf("fast close ran the verifier %d times", verifyCalls)
 	}
-	row := env.sql(t, "SELECT close_mode || '/' || eval_state || '/' || verifier_status FROM qm_auth.close_proofs WHERE task_id = '"+fastTask+"';")
-	if want := "standalone_verifier_cli/verifier_skipped/not_run"; row != want {
-		t.Fatalf("fast close proof = %q, want %q", row, want)
+	if got := env.sql(t, "SELECT status || '/' || close_reason FROM qm_core.tasks WHERE id = '"+fastTask+"';"); got != "closed/worker close" {
+		t.Fatalf("fast close row = %q, want closed/worker close", got)
 	}
 
-	// A new process reloads the sealed proof and its continuity verifies.
 	env.restart()
 	strictTask := env.create(t, "strict worker close")
-	if err := env.runtime(t).preflightCloseTaskAsAuthority(ctx, strictTask); err != nil {
-		t.Fatalf("preflight after reloading the skipped-verifier proof: %v", err)
-	}
 	if err := (Beads{}).SetLabel(strictTask, LabelGateStrict, true); err != nil {
 		t.Fatal(err)
 	}

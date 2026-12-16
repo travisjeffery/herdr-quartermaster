@@ -90,14 +90,6 @@ type pgRuntime struct {
 	ops      *postgres.OpsStore
 	activity *postgres.ActivityStore
 
-	authMu sync.Mutex
-	authDB *postgres.DB
-
-	// authEngMu guards authEng, the process's witness-sealed authority engine
-	// (set only after its startup continuity gate verified).
-	authEngMu sync.Mutex
-	authEng   *pgAuthority
-
 	tickerListenMu sync.Mutex
 	tickerLn       *postgres.Listener
 
@@ -394,12 +386,6 @@ func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
 		activity: postgres.NewActivityStore(appDB, opOpts),
 	}
 	rt.setRepoCfg(repoCfg)
-	// Initialize the authority gate before publishing the runtime. An authority
-	// refusal does not select legacy or grant authority to app connections;
-	// authority() rechecks a failed gate before every authority use.
-	if authorityWitnessDir(os.Getenv) != "" {
-		_, _ = rt.authority(openCtx)
-	}
 
 	pgRuntimeMu.Lock()
 	if existing, ok := pgRuntimeCache[key]; ok {
@@ -415,7 +401,7 @@ func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
 
 // openRemoteRuntimePG opens a pooled Postgres runtime handle from a remote
 // worker's Tailnet mTLS bundle (QUARTERMASTER_STORE_BUNDLE). It connects only
-// as qm_worker over TLS 1.3 and never opens qm_authority or local sockets.
+// as qm_worker over TLS 1.3 and never opens local sockets.
 func openRemoteRuntimePG(ctx context.Context, bundleDir string, repoCfg Config) (*pgRuntime, bool, error) {
 	openCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -556,13 +542,6 @@ func (rt *pgRuntime) close() {
 	if rt.events != nil {
 		rt.events.Close()
 	}
-	rt.dropAuthority()
-	rt.authMu.Lock()
-	if rt.authDB != nil {
-		rt.authDB.Close()
-		rt.authDB = nil
-	}
-	rt.authMu.Unlock()
 	if rt.appDB != nil {
 		rt.appDB.Close()
 	}
@@ -627,54 +606,6 @@ func closeRuntimeStores() {
 	runtimeCfgCacheMu.Lock()
 	clear(runtimeCfgCache)
 	runtimeCfgCacheMu.Unlock()
-}
-
-// authorityDB lazily opens a qm_authority pool for guarded task closes,
-// reopens, and single-authority wait governance.
-func (rt *pgRuntime) authorityDB(ctx context.Context) (*postgres.DB, error) {
-	if rt == nil {
-		return nil, fmt.Errorf("%w: postgres runtime is nil", store.ErrUnavailable)
-	}
-	if rt.remote {
-		return nil, fmt.Errorf("%w: remote worker store bundle connects only as %s, not %s", store.ErrUnauthorized, postgres.RoleWorker, postgres.RoleAuthority)
-	}
-	rt.authMu.Lock()
-	if rt.authDB != nil {
-		db := rt.authDB
-		rt.authMu.Unlock()
-		return db, nil
-	}
-	rt.authMu.Unlock()
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	openCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	db, err := postgres.Open(openCtx, postgres.Config{
-		SocketDir:              rt.paths.SocketDir,
-		Port:                   rt.paths.Port,
-		Database:               rt.paths.Database,
-		Role:                   postgres.RoleAuthority,
-		ExpectedInstallationID: rt.meta.InstallationID,
-		ExpectedPGData:         rt.meta.PGData,
-		ApplicationName:        "quartermaster-authority",
-		MaxConns:               4,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	rt.authMu.Lock()
-	if rt.authDB != nil {
-		existing := rt.authDB
-		rt.authMu.Unlock()
-		db.Close()
-		return existing, nil
-	}
-	rt.authDB = db
-	rt.authMu.Unlock()
-	return db, nil
 }
 
 // storeConvert round-trips JSON-aligned wire DTOs between package main and

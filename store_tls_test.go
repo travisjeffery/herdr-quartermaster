@@ -23,8 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
-
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
@@ -723,33 +721,28 @@ func TestStoreTLSIntegrationMutualTLS(t *testing.T) {
 	if _, err := tasks.AddNote(ctx, task.ID, "alpha", "note from a remote host"); err != nil {
 		t.Fatalf("note over mTLS: %v", err)
 	}
-	// ... and qm_worker cannot close it, by any route.
-	if err := tasks.SetStatus(ctx, task.ID, store.StatusClosed); err == nil {
-		t.Fatal("qm_worker closed a task through the task store")
-	}
-	_, err = alphaDB.Pool().Exec(ctx, `UPDATE qm_core.tasks SET status = 'closed' WHERE id = $1`, task.ID)
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
-		t.Fatalf("raw close as qm_worker: %v, want SQLSTATE 42501", err)
+	// ... and close it through the task store, but not switch roles or alter
+	// the schema.
+	if err := tasks.Close(ctx, task.ID, "alpha", "done remotely"); err != nil {
+		t.Fatalf("close over mTLS: %v", err)
 	}
 	for _, sql := range []string{
-		`SET ROLE qm_authority`,
 		`SET ROLE qm_app`,
-		`INSERT INTO qm_auth.close_proofs (task_id) VALUES ('x')`,
-		`ALTER TABLE qm_core.tasks DISABLE TRIGGER trg_tasks_guard_lifecycle`,
+		`SET ROLE qm_owner`,
+		`ALTER TABLE qm_core.tasks ADD COLUMN evil int`,
 	} {
 		if _, err := alphaDB.Pool().Exec(ctx, sql); err == nil {
 			t.Fatalf("qm_worker ran %q", sql)
 		}
 	}
 	var status string
-	if err := adminDB.Pool().QueryRow(ctx, `SELECT status FROM qm_core.tasks WHERE id = $1`, task.ID).Scan(&status); err != nil || status == "closed" {
-		t.Fatalf("task status %q, %v", status, err)
+	if err := adminDB.Pool().QueryRow(ctx, `SELECT status FROM qm_core.tasks WHERE id = $1`, task.ID).Scan(&status); err != nil || status != "closed" {
+		t.Fatalf("task status %q, %v; want closed", status, err)
 	}
 
 	// The same certificate cannot become any other role, and nothing gets in
 	// without a certificate or over plaintext.
-	for _, role := range []string{"qm_authority", "qm_app", "qm_owner", "qm_readonly", fx.flags.database, "postgres"} {
+	for _, role := range []string{"qm_app", "qm_owner", "qm_readonly", fx.flags.database, "postgres"} {
 		requireRefused(ctx, t, "role "+role, bundles["alpha"], func(c *postgres.Config) {
 			c.ConnString = strings.Replace(c.ConnString, "user='qm_worker'", "user="+pgConnQuote(role), 1)
 		}, "pg_hba.conf rejects connection")

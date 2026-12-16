@@ -56,7 +56,6 @@ var (
 
 // CuratedViews lists the canonical secret-safe views exposed in schema qm_views.
 var CuratedViews = []string{
-	"authority_summary_v",
 	"distill_proposals_v",
 	"events_v",
 	"friction_v",

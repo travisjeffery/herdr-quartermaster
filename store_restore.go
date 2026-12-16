@@ -24,7 +24,7 @@ const storeRestoreUsage = `usage:
 
 Restore a verified logical ` + "`store backup`" + ` custom-format archive into a fresh,
 previously absent PGDATA directory without starting PostgreSQL or touching
-outside-PGDATA keys, configuration, reopen journal, or authority witness.
+outside-PGDATA keys or configuration.
 
 Safety invariants:
   - Requires an explicit --file PATH (never guesses an archive).
@@ -32,15 +32,15 @@ Safety invariants:
     before touching disk, and refuses cross-installation archives.
   - Refuses an existing destination (--into or default --pgdata), any live
     PostgreSQL postmaster on the target socket, or any destination overlapping
-    config, state keys, backups, WAL archive, or authority witness directories.
+    config, state keys, backups, or WAL archive directories.
   - Stages initdb (--data-checksums), role bootstrap, pg_restore
-    (--exit-on-error --single-transaction), FK/CHECK validation, qm_auth hash
-    chain check, qm_views read-only check, full qm_core/qm_auth row-parity
-    check, and clean fast shutdown in a private sibling directory before
-    atomically renaming into the destination.
-  - Does not start PostgreSQL or reopen writers. Start the restored cluster in
-    maintenance-only isolation and complete ` + "`store reopen`" + ` / ` + "`store witness`" + `
-    before restarting services (see docs/store-live-restore.md).
+    (--exit-on-error --single-transaction), FK/CHECK validation, qm_views
+    read-only check, full qm_core row-parity check, and clean fast shutdown in
+    a private sibling directory before atomically renaming into the
+    destination.
+  - Does not start PostgreSQL. Start the restored cluster in maintenance-only
+    isolation and run ` + "`store doctor`" + ` before restarting services (see
+    docs/store-live-restore.md).
 
 Options are the common store options of quartermaster store help, plus:
   --file PATH   logical .dump archive to restore (required)
@@ -266,10 +266,6 @@ func storeRestore(e storeOpsEnv, pf storePathFlags, o storeRestoreOptions) (stor
 	if serr != nil {
 		return fail("outside_pgdata", serr)
 	}
-	witnessDir, werr := resolveAuthorityWitnessDir("", e.Cfg.Store, e.Platform.getenv)
-	if werr != nil && !errors.Is(werr, errAuthorityWitnessNotConfigured) {
-		return fail("outside_pgdata", fmt.Errorf("invalid authority witness configuration: %w", werr))
-	}
 	protected := []struct {
 		label string
 		path  string
@@ -285,12 +281,6 @@ func storeRestore(e storeOpsEnv, pf storePathFlags, o storeRestoreOptions) (stor
 			path  string
 		}{"wal_archive_dir", paths.ArchiveDir})
 	}
-	if witnessDir != "" {
-		protected = append(protected, struct {
-			label string
-			path  string
-		}{"authority_witness_dir", witnessDir})
-	}
 	for _, p := range protected {
 		if p.path == "" {
 			continue
@@ -299,9 +289,9 @@ func storeRestore(e storeOpsEnv, pf storePathFlags, o storeRestoreOptions) (stor
 			return fail("outside_pgdata", fmt.Errorf("restore destination %s overlaps protected outside-PGDATA %s (%s)", into, p.label, p.path))
 		}
 	}
-	preserved := collectPreservedOutsidePGDATA(paths, stateRoot, witnessDir)
+	preserved := collectPreservedOutsidePGDATA(paths, stateRoot)
 	res.PreservedOutsidePGDATA = preserved
-	add("outside_pgdata", true, fmt.Sprintf("destination isolated from keys/config/witness (%d outside-PGDATA path(s) preserved untouched)", len(preserved)))
+	add("outside_pgdata", true, fmt.Sprintf("destination isolated from keys/config (%d outside-PGDATA path(s) preserved untouched)", len(preserved)))
 
 	// Stage into a private sibling directory on the target parent filesystem
 	// so the final os.Rename into `into` is atomic.
@@ -495,7 +485,7 @@ func storeRestore(e storeOpsEnv, pf storePathFlags, o storeRestoreOptions) (stor
 		"logical dump restore covers exact MVCC snapshot at %s (%d table(s), %d row(s)); writes committed after that snapshot are not in this dump (use physical WAL/PITR via 'store recover' to replay archived WAL)",
 		res.SnapshotCapturedAt.Format(time.RFC3339), res.ParityTablesChecked, res.ParityRowsChecked,
 	)
-	res.NextSteps = storeRestoreNextSteps(res, intoIsStore, paths.ArchiveDir, paths.BackupDir, witnessDir != "")
+	res.NextSteps = storeRestoreNextSteps(res, intoIsStore, paths.ArchiveDir, paths.BackupDir)
 	res.OK = true
 	return res, nil
 }
@@ -507,16 +497,12 @@ func storeSameCanonicalPath(a, b string) bool {
 	return storePathWithin(a, b) && storePathWithin(b, a)
 }
 
-func collectPreservedOutsidePGDATA(paths storePaths, stateRoot, witnessDir string) []string {
+func collectPreservedOutsidePGDATA(paths storePaths, stateRoot string) []string {
 	candidates := []string{
 		paths.ConfigDir,
 		paths.ClusterMetaPath(),
-		filepath.Join(paths.ConfigDir, storeReopenJournalName),
 		filepath.Join(stateRoot, "tap", "secret"),
 		filepath.Join(stateRoot, "events", "cursor.key"),
-	}
-	if witnessDir != "" {
-		candidates = append(candidates, witnessDir)
 	}
 	var present []string
 	for _, p := range candidates {
@@ -527,7 +513,7 @@ func collectPreservedOutsidePGDATA(paths storePaths, stateRoot, witnessDir strin
 	return present
 }
 
-func storeRestoreNextSteps(res storeRestoreResult, intoIsStore bool, archiveDir, backupDir string, hasWitness bool) []string {
+func storeRestoreNextSteps(res storeRestoreResult, intoIsStore bool, archiveDir, backupDir string) []string {
 	var steps []string
 	if intoIsStore {
 		steps = append(steps,
@@ -538,21 +524,6 @@ func storeRestoreNextSteps(res storeRestoreResult, intoIsStore bool, archiveDir,
 	} else {
 		steps = append(steps,
 			fmt.Sprintf("start PostgreSQL on %s with a private local maintenance-only socket (listen_addresses='', archive_mode=off, admin-only peer HBA)", res.Into),
-		)
-	}
-	if res.RestoredSchemaVersion != nil && *res.RestoredSchemaVersion > 0 {
-		steps = append(steps,
-			"fence the restored target before exposing any client: `quartermaster store reopen fence --reason \"live restore target\"`",
-			"inspect state: `quartermaster store reopen status`"+condSuffix(hasWitness, " and `quartermaster store witness status`"),
-		)
-		if hasWitness {
-			steps = append(steps,
-				"if the logical dump is behind the independent authority witness and only sealed authority commits are missing, run `quartermaster store reopen replay-witness`",
-				"verify authority continuity while still fenced (over the admin maintenance connection): `quartermaster store witness verify --by <operator>`",
-			)
-		}
-		steps = append(steps,
-			"verify and release the restore barrier: `quartermaster store reopen verify`, then `quartermaster store reopen release --barrier <id>`",
 		)
 	}
 	if intoIsStore {
@@ -567,11 +538,6 @@ func storeRestoreNextSteps(res storeRestoreResult, intoIsStore bool, archiveDir,
 		steps = append(steps,
 			"start `"+storePostgresService+"` with managed hba_file/ident_file (keeping Quartermaster services stopped)",
 		)
-		if hasWitness && res.RestoredSchemaVersion != nil && *res.RestoredSchemaVersion > 0 {
-			steps = append(steps,
-				"if authority remains STOPPED with continuity_proved=true, run `quartermaster store witness release --confirm-isolation --confirm-clock-config --confirm-indeterminate-owned --by <operator>` before starting Quartermaster services",
-			)
-		}
 		steps = append(steps,
 			"run `quartermaster store doctor --require-identity` (enforces durability, identity, and WAL archiving)",
 			"review autonomy stop flag, breakers, and expired leases, restart services (`quartermaster ticker start`), and take a fresh `quartermaster store backup --tag post-restore` + `store restore-verify`"+condSuffix(archiveDir != "", " + `quartermaster store basebackup` on the new WAL archive"),

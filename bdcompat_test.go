@@ -68,22 +68,20 @@ func TestBDCompatRefusesRetiredLegacyBackends(t *testing.T) {
 func TestBDCompatRefusesCloseSQLAndAdmin(t *testing.T) {
 	h := newBDHarness(storeBackendPG)
 	h.fs.tasks["t-1"] = &store.Task{ID: "t-1", Title: "x", Status: store.StatusOpen}
-	if _, err := h.run(t, nil, "close", "t-1", "--reason", "done"); !errors.Is(err, store.ErrCloseRequiresAuthority) || !strings.Contains(err.Error(), "quartermaster close") {
-		t.Fatalf("bd close error = %v", err)
+	// bd close runs the close checks of `quartermaster close` (CloseTask).
+	if _, err := h.run(t, nil, "close", "t-1", "--reason", "done"); err != nil || len(h.closes) != 1 || !strings.HasPrefix(h.closes[0], "t-1|done|") {
+		t.Fatalf("bd close = %v, closes %v", err, h.closes)
 	}
-	if _, err := h.run(t, nil, "--json", "close", "t-1"); !errors.Is(err, store.ErrCloseRequiresAuthority) {
-		t.Fatalf("bd --json close error = %v", err)
+	if _, err := h.run(t, nil, "--readonly", "close", "t-1"); !errors.Is(err, store.ErrReadOnly) || len(h.closes) != 1 {
+		t.Fatalf("bd --readonly close = %v, closes %v", err, h.closes)
 	}
 	for _, verb := range []string{"sql", "dolt", "delete", "sync", "init", "gc", "admin", "export"} {
 		if _, err := h.run(t, nil, verb, "anything"); !errors.Is(err, store.ErrUnauthorized) {
 			t.Errorf("bd %s error = %v", verb, err)
 		}
 	}
-	if _, err := h.run(t, nil, "update", "t-1", "--status", "closed"); !errors.Is(err, store.ErrCloseRequiresAuthority) {
-		t.Fatalf("bd update --status closed error = %v", err)
-	}
-	if _, err := h.run(t, nil, "update", "t-1", "--claim", "--status", "closed"); !errors.Is(err, store.ErrCloseRequiresAuthority) {
-		t.Fatalf("bd update --claim --status closed error = %v", err)
+	if _, err := h.run(t, nil, "update", "t-1", "--status", "closed"); err != nil || len(h.closes) != 2 {
+		t.Fatalf("bd update --status closed = %v, closes %v", err, h.closes)
 	}
 	if _, err := h.run(t, nil, "update", "t-1", "--claim", "--priority", "9"); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("bd update --claim --priority 9 error = %v", err)

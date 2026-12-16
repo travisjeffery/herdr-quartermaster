@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -69,12 +68,6 @@ func setupMigratedStoreForParityTest(t *testing.T) (*ephemeralPGFixture, string,
 	if _, err := tx.Exec(ctx, `INSERT INTO qm_core.memories (key, value) VALUES ('baseline', 'v1')`); err != nil {
 		t.Fatalf("seed memory: %v", err)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO qm_auth.installations (installation_id, history_lineage, epoch, mode, commit_pos, state_root) VALUES ($1, 'lin-restore-parity', 1, 'local_store', 1, 'root-1')`, initRes.InstallationID); err != nil {
-		t.Fatalf("seed auth installation: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO qm_auth.commits (installation_id, commit_pos, fence_term, prev_state_root, new_state_root, operation, committed_at) VALUES ($1, 1, 1, '', 'root-1', 'seed', now())`, initRes.InstallationID); err != nil {
-		t.Fatalf("seed auth commit: %v", err)
-	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit seed tx: %v", err)
 	}
@@ -106,7 +99,7 @@ func TestStoreBackupParityAndRestoreVerifyEndToEnd(t *testing.T) {
 	fx, installID, wantTables := setupMigratedStoreForParityTest(t)
 
 	// Run `store backup --tag pre-cutover --json` via CLI dispatch and verify
-	// companion .sha256 and .parity.json files and full qm_core/qm_auth coverage.
+	// companion .sha256 and .parity.json files and full qm_core coverage.
 	var bakBuf bytes.Buffer
 	bakEnv := storeOpsEnv{Stdout: &bakBuf, Stderr: &bytes.Buffer{}}
 	if err := storeCmd(bakEnv, []string{
@@ -139,8 +132,8 @@ func TestStoreBackupParityAndRestoreVerifyEndToEnd(t *testing.T) {
 	if manifest.InstallationID != installID || manifest.HistoryLineage != "lin-restore-parity" {
 		t.Fatalf("manifest identity = %s/%s, want %s/lin-restore-parity", manifest.InstallationID, manifest.HistoryLineage, installID)
 	}
-	if manifest.Tables["qm_core.tasks"].Rows != 2 || manifest.Tables["qm_auth.commits"].Rows != 1 {
-		t.Fatalf("unexpected manifest counts: tasks=%+v commits=%+v", manifest.Tables["qm_core.tasks"], manifest.Tables["qm_auth.commits"])
+	if manifest.Tables["qm_core.tasks"].Rows != 2 {
+		t.Fatalf("unexpected manifest counts: tasks=%+v", manifest.Tables["qm_core.tasks"])
 	}
 
 	// Commit writes AFTER backup T (proving restore-verify verifies exact parity
@@ -362,12 +355,11 @@ func TestStoreRestoreVerifyParityFailClosed(t *testing.T) {
 func TestStoreLiveRestoreProcedureEndToEnd(t *testing.T) {
 	fx, installID, wantTables := setupMigratedStoreForParityTest(t)
 
-	// Seed outside-PGDATA cryptographic keys and a configured witness dir to
-	// prove `store restore` never modifies or overlaps them.
+	// Seed outside-PGDATA cryptographic keys to prove `store restore` never
+	// modifies or overlaps them.
 	tapSecretPath := filepath.Join(fx.stateDir, "tap", "secret")
 	cursorKeyPath := filepath.Join(fx.stateDir, "events", "cursor.key")
-	witnessDir := filepath.Join(fx.root, "wit")
-	for _, d := range []string{filepath.Dir(tapSecretPath), filepath.Dir(cursorKeyPath), witnessDir} {
+	for _, d := range []string{filepath.Dir(tapSecretPath), filepath.Dir(cursorKeyPath)} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -378,7 +370,6 @@ func TestStoreLiveRestoreProcedureEndToEnd(t *testing.T) {
 	if err := writeStorePrivateFile(cursorKeyPath, []byte("cursor-key-outside-pgdata-0123456789")); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(envNames(authorityWitnessDirSuffix)[0], witnessDir)
 
 	tapBefore := mustSHA256FileHex(t, tapSecretPath)
 	cursorBefore := mustSHA256FileHex(t, cursorKeyPath)
@@ -408,10 +399,9 @@ func TestStoreLiveRestoreProcedureEndToEnd(t *testing.T) {
 	}
 	// 3. Destination overlapping outside-PGDATA protected dirs is refused.
 	for name, badInto := range map[string]string{
-		"config_dir":  filepath.Join(fx.paths.ConfigDir, "nested-pgdata"),
-		"backup_dir":  filepath.Join(fx.paths.BackupDir, "nested-pgdata"),
-		"state_dir":   filepath.Join(fx.stateDir, "nested-pgdata"),
-		"witness_dir": filepath.Join(witnessDir, "nested-pgdata"),
+		"config_dir": filepath.Join(fx.paths.ConfigDir, "nested-pgdata"),
+		"backup_dir": filepath.Join(fx.paths.BackupDir, "nested-pgdata"),
+		"state_dir":  filepath.Join(fx.stateDir, "nested-pgdata"),
 	} {
 		if _, rerr := storeRestore(env, fx.flags, storeRestoreOptions{File: bak.Archive, Into: badInto}); rerr == nil || !strings.Contains(rerr.Error(), "overlaps protected outside-PGDATA") {
 			t.Fatalf("overlap %s (%s) must be refused, got %v", name, badInto, rerr)
@@ -560,73 +550,20 @@ func TestStoreLiveRestoreProcedureEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected restored tasks: %q", gotTasks)
 	}
 
-	// Ordinary writer role (qm_app) MUST be automatically refused by the
-	// incarnation gate because the freshly restored PGDATA changed system_identifier / anchor_oid.
+	// The restored store opens for an ordinary writer right away.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if db, oerr := postgres.Open(ctx, postgres.Config{
+	db, oerr := postgres.Open(ctx, postgres.Config{
 		SocketDir:              fx.paths.SocketDir,
 		Port:                   fx.paths.Port,
 		Database:               fx.paths.Database,
 		Role:                   postgres.RoleApp,
 		ExpectedInstallationID: installID,
-	}); oerr == nil {
-		db.Close()
-		t.Fatalf("expected writer role qm_app to be fenced on restored PGDATA incarnation")
-	} else if !errors.Is(oerr, postgres.ErrRestoreBarrier) {
-		t.Fatalf("expected ErrRestoreBarrier for qm_app on restored PGDATA, got %v", oerr)
+	})
+	if oerr != nil {
+		t.Fatalf("open qm_app on restored PGDATA: %v", oerr)
 	}
-
-	// Verify `store reopen status` sees the changed incarnation (writers fenced),
-	// and `store reopen fence` succeeds cleanly on the restored PGDATA
-	// (confirming datconnlimit=-1 was preserved for the barrier state machine).
-	var statusBuf bytes.Buffer
-	statusEnv := storeOpsEnv{Stdout: &statusBuf, Stderr: &bytes.Buffer{}}
-	if err := storeCmd(statusEnv, []string{
-		"reopen", "status", "--json",
-		"--data-dir", fx.flags.dataDir,
-		"--config-dir", fx.flags.configDir,
-		"--backup-dir", fx.flags.backupDir,
-		"--socket-dir", fx.flags.socketDir,
-		"--database", fx.flags.database,
-		"--port", strconv.Itoa(fx.flags.port),
-	}); err != nil {
-		t.Fatalf("store reopen status on restored PGDATA failed: %v\nout=%s", err, statusBuf.String())
-	}
-	var statusWrap struct {
-		OK     bool                  `json:"ok"`
-		Result postgres.ReopenStatus `json:"result"`
-	}
-	if err := json.Unmarshal(statusBuf.Bytes(), &statusWrap); err != nil {
-		t.Fatalf("unmarshal reopen status: %v\n%s", err, statusBuf.String())
-	}
-	if !statusWrap.OK || statusWrap.Result.WritersAllowed || statusWrap.Result.IncarnationMatches {
-		t.Fatalf("expected fenced changed-incarnation status on restored PGDATA, got %+v", statusWrap)
-	}
-
-	var fenceBuf bytes.Buffer
-	fenceEnv := storeOpsEnv{Stdout: &fenceBuf, Stderr: &bytes.Buffer{}}
-	if err := storeCmd(fenceEnv, []string{
-		"reopen", "fence", "--reason", "live restore target", "--json",
-		"--data-dir", fx.flags.dataDir,
-		"--config-dir", fx.flags.configDir,
-		"--backup-dir", fx.flags.backupDir,
-		"--socket-dir", fx.flags.socketDir,
-		"--database", fx.flags.database,
-		"--port", strconv.Itoa(fx.flags.port),
-	}); err != nil {
-		t.Fatalf("store reopen fence on restored PGDATA failed: %v\nout=%s", err, fenceBuf.String())
-	}
-	var fenceWrap struct {
-		OK     bool             `json:"ok"`
-		Result postgres.Barrier `json:"result"`
-	}
-	if err := json.Unmarshal(fenceBuf.Bytes(), &fenceWrap); err != nil {
-		t.Fatalf("unmarshal barrier: %v\n%s", err, fenceBuf.String())
-	}
-	if !fenceWrap.OK || fenceWrap.Result.State != postgres.BarrierFenced || fenceWrap.Result.OriginalConnLimit != -1 {
-		t.Fatalf("unexpected barrier after fencing restored PGDATA: %+v", fenceWrap)
-	}
+	db.Close()
 }
 
 func TestStoreRestoreHelp(t *testing.T) {
@@ -748,12 +685,12 @@ func TestStoreRestoreSymlinkAncestorQuiescenceAndPreMigrationBinding(t *testing.
 
 func TestStoreRestoreNextStepsOrdering(t *testing.T) {
 	t.Parallel()
-	ver := 9
+	ver := 11
 	res := storeRestoreResult{
 		Into:                  "/var/lib/qm/pg18",
 		RestoredSchemaVersion: &ver,
 	}
-	steps := storeRestoreNextSteps(res, true, "/mnt/backup/qm/wal", "/mnt/backup/qm/backups", true)
+	steps := storeRestoreNextSteps(res, true, "/mnt/backup/qm/wal", "/mnt/backup/qm/backups")
 	indexOf := func(sub string) int {
 		for i, s := range steps {
 			if strings.Contains(s, sub) {
@@ -763,45 +700,31 @@ func TestStoreRestoreNextStepsOrdering(t *testing.T) {
 		return -1
 	}
 
-	idxFence := indexOf("store reopen fence")
-	idxWitnessVerify := indexOf("store witness verify")
-	idxReopenRelease := indexOf("store reopen release")
 	idxMaintStop := indexOf("pg_ctl -m fast stop")
 	idxNewArchive := indexOf("store init --archive-dir <NEW_ARCHIVE_DIR>")
 	idxStartPG := indexOf("start `" + storePostgresService + "`")
-	idxWitnessRelease := indexOf("store witness release")
 	idxDoctor := indexOf("store doctor --require-identity")
 	idxTickerStart := indexOf("quartermaster ticker start")
 	idxBaseBackup := indexOf("quartermaster store basebackup")
 
 	for name, idx := range map[string]int{
-		"fence":           idxFence,
-		"witness_verify":  idxWitnessVerify,
-		"reopen_release":  idxReopenRelease,
-		"maint_stop":      idxMaintStop,
-		"new_archive":     idxNewArchive,
-		"start_pg":        idxStartPG,
-		"witness_release": idxWitnessRelease,
-		"doctor":          idxDoctor,
-		"ticker_start":    idxTickerStart,
-		"basebackup":      idxBaseBackup,
+		"maint_stop":   idxMaintStop,
+		"new_archive":  idxNewArchive,
+		"start_pg":     idxStartPG,
+		"doctor":       idxDoctor,
+		"ticker_start": idxTickerStart,
+		"basebackup":   idxBaseBackup,
 	} {
 		if idx < 0 {
 			t.Fatalf("missing expected next step %s in:\n%s", name, strings.Join(steps, "\n"))
 		}
 	}
-
-	if !(idxFence < idxWitnessVerify && idxWitnessVerify < idxReopenRelease) {
-		t.Fatalf("store witness verify must run after fence and BEFORE reopen release: fence=%d verify=%d release=%d",
-			idxFence, idxWitnessVerify, idxReopenRelease)
+	if indexOf("store reopen") >= 0 || indexOf("store witness") >= 0 {
+		t.Fatalf("next steps still mention the removed reopen/witness commands:\n%s", strings.Join(steps, "\n"))
 	}
-	if !(idxReopenRelease < idxMaintStop && idxMaintStop < idxNewArchive && idxNewArchive < idxStartPG) {
-		t.Fatalf("new WAL archive dir must be configured after stopping maintenance PG and BEFORE starting %s: release=%d stop=%d archive=%d start=%d",
-			storePostgresService, idxReopenRelease, idxMaintStop, idxNewArchive, idxStartPG)
-	}
-	if !(idxStartPG < idxWitnessRelease && idxWitnessRelease < idxTickerStart) {
-		t.Fatalf("store witness release must run AFTER starting %s (managed HBA/ident) and BEFORE starting services: start=%d witness_release=%d ticker=%d",
-			storePostgresService, idxStartPG, idxWitnessRelease, idxTickerStart)
+	if !(idxMaintStop < idxNewArchive && idxNewArchive < idxStartPG) {
+		t.Fatalf("new WAL archive dir must be configured after stopping maintenance PG and BEFORE starting %s: stop=%d archive=%d start=%d",
+			storePostgresService, idxMaintStop, idxNewArchive, idxStartPG)
 	}
 	if idxDoctor >= idxTickerStart {
 		t.Fatalf("store doctor should run before restarting services: doctor=%d ticker=%d", idxDoctor, idxTickerStart)

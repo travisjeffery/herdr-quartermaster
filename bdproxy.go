@@ -30,8 +30,9 @@ import (
 // name comes from the key line, never the request.
 
 // bdProxyCommands are the bd subcommands a worker may run: reading and
-// updating issues, notes, labels, dependencies and memories. "close" is
-// unconditionally excluded so beads close only through the guarded close gate.
+// updating issues, notes, labels, dependencies and memories. A remote host
+// never closes through the proxy: "close" is excluded here, and the compat
+// env refuses update --status closed and status closed.
 // Everything else (close, dolt, sync, init, config, flatten, gc, sql, delete,
 // edit, ...) is refused.
 var bdProxyCommands = []string{
@@ -317,6 +318,9 @@ func bdProxyCompatEnv(host string, cfg Config, rt bdProxyRuntime, actor string) 
 	})
 	env.Backend = func() (string, error) { return storeBackendPG, nil }
 	env.User = func() (string, error) { return host, nil }
+	env.CloseTask = func(string, string, string, io.Writer) error {
+		return closeRefusal("closing through bd-proxy")
+	}
 	if rt.openTask != nil {
 		env.Open = func(ctx context.Context, backend, openActor string) (store.TaskStore, func(), error) {
 			return rt.openTask(ctx, pgCfg, getenv, backend, openActor)

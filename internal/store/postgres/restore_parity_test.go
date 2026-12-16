@@ -244,7 +244,7 @@ func TestBackupParityExportedSnapshotConcurrencyAndRestore(t *testing.T) {
 
 	admin := src.migrateAndSeedIdentity(t)
 
-	// Seed rows across both qm_core and qm_auth.
+	// Seed rows in qm_core.
 	seedTx, err := admin.Pool().Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin seed tx: %v", err)
@@ -255,12 +255,6 @@ func TestBackupParityExportedSnapshotConcurrencyAndRestore(t *testing.T) {
 	}
 	if _, err := seedTx.Exec(ctx, `INSERT INTO qm_core.task_notes (task_id, seq, body) VALUES ('par-00001', 1, 'initial note')`); err != nil {
 		t.Fatalf("seed notes: %v", err)
-	}
-	if _, err := seedTx.Exec(ctx, `INSERT INTO qm_auth.installations (installation_id, history_lineage, epoch, mode, commit_pos, state_root) VALUES ($1, $2, 1, 'local_store', 1, 'root-1')`, src.installationID, src.historyLineage); err != nil {
-		t.Fatalf("seed installation: %v", err)
-	}
-	if _, err := seedTx.Exec(ctx, `INSERT INTO qm_auth.commits (installation_id, commit_pos, fence_term, prev_state_root, new_state_root, operation, committed_at) VALUES ($1, 1, 1, '', 'root-1', 'seed', now())`, src.installationID); err != nil {
-		t.Fatalf("seed commit: %v", err)
 	}
 	if err := seedTx.Commit(ctx); err != nil {
 		t.Fatalf("commit seed tx: %v", err)
@@ -320,9 +314,6 @@ func TestBackupParityExportedSnapshotConcurrencyAndRestore(t *testing.T) {
 	}
 	if snap.Tables["qm_core.memories"].Rows != 0 {
 		t.Fatalf("snapshot saw %d memories, want 0", snap.Tables["qm_core.memories"].Rows)
-	}
-	if snap.Tables["qm_auth.commits"].Rows != 1 {
-		t.Fatalf("snapshot saw %d auth commits, want 1", snap.Tables["qm_auth.commits"].Rows)
 	}
 	if snap.InstallationID != src.installationID || snap.HistoryLineage != src.historyLineage {
 		t.Fatalf("snapshot identity = %s/%s, want %s/%s", snap.InstallationID, snap.HistoryLineage, src.installationID, src.historyLineage)

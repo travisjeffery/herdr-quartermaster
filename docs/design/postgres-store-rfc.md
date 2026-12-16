@@ -1,5 +1,12 @@
 # Dedicated Postgres Store: Unifying Tasks and Quartermaster State
 
+> **Superseded in part (2026-12-16):** migration 11 removed the wait-authority
+> layer this RFC describes: the `qm_authority` role, the `qm_auth` schema,
+> row-level security, the task close guard, the restore/reopen barrier and the
+> authority witness. The store is now plain `qm_core` tables; see
+> [docs/configuration.md](../configuration.md) and
+> [docs/store-live-restore.md](../store-live-restore.md).
+
 Status: **accepted** (2026-12-09), not yet implemented. All decisions
 ([D1–D9](#61-decisions-accepted-2026-12-09)) are **Accepted (2026-12-09)** with
 Option 1 recommended defaults. This document changes no code, dependencies,

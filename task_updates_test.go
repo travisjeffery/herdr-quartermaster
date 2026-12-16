@@ -137,7 +137,7 @@ func TestTaskUpdatesPrivateDelivery(t *testing.T) {
 }
 
 func TestTaskUpdatesPostgresFeed(t *testing.T) {
-	env := newAuthorityWitnessTestEnv(t)
+	env := newStorePGTestEnv(t)
 	id := env.create(t, "Synthetic task")
 	now := time.Now().UTC()
 	if err := appendNotifyFeedEvents([]NotifyEnvelope{{Event: "pr_green", At: now.Format(time.RFC3339Nano), Title: "private title", Items: []NotifyItem{{Bead: id, Reason: "pr_green", Summary: "private prompt"}, {Bead: "invisible", Reason: "blocked"}}}}); err != nil {

@@ -116,9 +116,14 @@ func loadMigrationsFromFS(fsys fs.FS, dir string) ([]Migration, error) {
 	return out, nil
 }
 
-// roleBootstrapSQL idempotently creates and converges all six least-privilege
-// roles, session GUCs, database grants, public-schema lockdowns, and the three
-// qm_owner-owned schemas (qm_core, qm_auth, qm_views).
+// roleBootstrapSQL idempotently creates and converges the store's roles,
+// session GUCs, database grants, public-schema lockdowns, and the qm_owner-owned
+// schemas (qm_core, qm_views).
+//
+// A cluster that has not yet applied migration 11 (the plain store) also gets
+// the retired qm_authority role and qm_auth schema, which migrations 2 to 10
+// still reference; migration 11 drops the schema and retireAuthoritySQL then
+// drops the role.
 //
 // qm_backup explicitly holds BYPASSRLS so `pg_dump -U qm_backup` succeeds when
 // qm_core.tasks has ENABLE/FORCE ROW LEVEL SECURITY, while remaining strictly
@@ -129,18 +134,28 @@ DECLARE
     db_name TEXT := current_database();
     r_parent TEXT;
     r_member TEXT;
-    managed TEXT[] := ARRAY['qm_owner','qm_authority','qm_app','qm_worker','qm_backup','qm_readonly'];
+    managed TEXT[] := ARRAY['qm_owner','qm_app','qm_worker','qm_backup','qm_readonly'];
+    plain BOOLEAN := false;
 BEGIN
+    IF to_regclass('qm_core.schema_migrations') IS NOT NULL THEN
+        EXECUTE 'SELECT EXISTS (SELECT 1 FROM qm_core.schema_migrations WHERE version >= 11)' INTO plain;
+    END IF;
+
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'qm_owner') THEN
         CREATE ROLE qm_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
     ELSE
         ALTER ROLE qm_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
     END IF;
 
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'qm_authority') THEN
-        CREATE ROLE qm_authority LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
-    ELSE
-        ALTER ROLE qm_authority LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
+    IF NOT plain THEN
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'qm_authority') THEN
+            CREATE ROLE qm_authority LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
+        ELSE
+            ALTER ROLE qm_authority LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT NOBYPASSRLS;
+        END IF;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'qm_authority') THEN
+        managed := managed || 'qm_authority'::TEXT;
     END IF;
 
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'qm_app') THEN
@@ -200,20 +215,44 @@ BEGIN
     REVOKE ALL ON SCHEMA public FROM qm_readonly;
 
     EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', db_name);
-    EXECUTE format('REVOKE ALL ON DATABASE %I FROM qm_owner, qm_authority, qm_app, qm_worker, qm_backup, qm_readonly', db_name);
-    EXECUTE format('GRANT CONNECT, TEMP ON DATABASE %I TO qm_authority, qm_app, qm_worker', db_name);
+    EXECUTE format('REVOKE ALL ON DATABASE %I FROM %s', db_name, array_to_string(managed, ', '));
+    EXECUTE format('GRANT CONNECT, TEMP ON DATABASE %I TO qm_app, qm_worker', db_name);
+    IF NOT plain THEN
+        EXECUTE format('GRANT CONNECT, TEMP ON DATABASE %I TO qm_authority', db_name);
+    END IF;
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO qm_backup, qm_readonly', db_name);
 
-    -- Create and lock down the three canonical schemas owned by qm_owner.
+    -- Create and lock down the canonical schemas owned by qm_owner.
     CREATE SCHEMA IF NOT EXISTS qm_core AUTHORIZATION qm_owner;
-    CREATE SCHEMA IF NOT EXISTS qm_auth AUTHORIZATION qm_owner;
     CREATE SCHEMA IF NOT EXISTS qm_views AUTHORIZATION qm_owner;
-
     ALTER SCHEMA qm_core OWNER TO qm_owner;
-    ALTER SCHEMA qm_auth OWNER TO qm_owner;
     ALTER SCHEMA qm_views OWNER TO qm_owner;
+    REVOKE ALL ON SCHEMA qm_core, qm_views FROM PUBLIC;
+    IF NOT plain THEN
+        CREATE SCHEMA IF NOT EXISTS qm_auth AUTHORIZATION qm_owner;
+        ALTER SCHEMA qm_auth OWNER TO qm_owner;
+        REVOKE ALL ON SCHEMA qm_auth FROM PUBLIC;
+    END IF;
+END
+$$;
+`
 
-    REVOKE ALL ON SCHEMA qm_core, qm_auth, qm_views FROM PUBLIC;
+// retireAuthoritySQL drops the qm_authority role once migration 11 has
+// removed everything that used it. Anything it still owns moves to qm_owner
+// first, and its remaining privileges in this database are dropped. An empty
+// qm_auth schema left by a role bootstrap that ran before a restore goes too.
+const retireAuthoritySQL = `
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM qm_core.schema_migrations WHERE version >= 11) THEN
+        DROP SCHEMA IF EXISTS qm_auth CASCADE;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'qm_authority')
+       AND EXISTS (SELECT 1 FROM qm_core.schema_migrations WHERE version >= 11) THEN
+        REASSIGN OWNED BY qm_authority TO qm_owner;
+        DROP OWNED BY qm_authority;
+        DROP ROLE qm_authority;
+    END IF;
 END
 $$;
 `
@@ -380,6 +419,18 @@ func (db *DB) migrateWith(ctx context.Context, migrations []Migration) (MigrateR
 		res.Applied = append(res.Applied, m.Version)
 		if m.Version > res.CurrentVersion {
 			res.CurrentVersion = m.Version
+		}
+	}
+	if slices.Contains(res.Applied, 11) {
+		// Migration 11 dropped the restore barrier, so nothing will restore a
+		// connection limit a barrier fence lowered.
+		if _, err := conn.Exec(ctx, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT -1', current_database()); END $$`); err != nil {
+			return res, fmt.Errorf("reset database connection limit: %w", err)
+		}
+	}
+	if res.CurrentVersion >= 11 {
+		if _, err := conn.Exec(ctx, retireAuthoritySQL); err != nil {
+			return res, fmt.Errorf("retire qm_authority role: %w", err)
 		}
 	}
 	return res, nil
