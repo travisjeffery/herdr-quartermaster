@@ -13,6 +13,14 @@ Desk has two views: **Chat** and **Activity**. Use **All tasks** to browse by go
 
 Filter URLs are bookmarkable GETs, e.g. `/desk?scope=attention#activity`. `/inbox` and `/inbox/` redirect to Attention needed after authentication, retaining more-specific legacy fragments; `/desk.json` and `/inbox.json` retain their existing contracts. Signed `/tap/<token>` options, `/desk/plan/<digest>`, and `/desk/distill/<id>/<action>` still open their original confirmation pages. Opening a timeline marker only reveals context. A Decision marker opens the [decision review panel](activity-decision-panel.md); answering a matching marked issuance requires explicit confirmation and a fresh passkey. Opening alone never acknowledges, approves, sends a message or changes a task. Reload to re-read the timeline. If a navigation would unload staged Chat images, the browser asks whether to leave. Staying keeps the images in the current composer; they are never saved to draft storage.
 
+## Find a task or decision
+
+Use **Find a task or decision** at the top of Activity, or **Browse with filters**. The GET form searches all pages of the current authorized snapshot, not just the 32 visible rows. Enter a full ID, an ID suffix, the task title, a visible question or option label, or a local Desk task link. Task URLs must use the local listener's origin or the root-relative task path. They match one ID; the link is never fetched and its query and fragment aren't reused.
+
+Exact IDs come first, then suffixes, titles and decision labels. All candidates stay available. Within each tier the selected Activity clock orders results, with missing dates last and stable ID ties. A task appears once even with multiple parents. Expand a matching card to use its existing confirmation links. Search doesn't approve anything or look through worker notes, chat, evidence, plan steps or action URLs.
+
+Filter by **Task state** (including closed), **Goal** (including ungrouped and standalone cards) and **Attention only**. The Attention and In progress shortcuts carry their filter into a search. Parked decisions do not count as active. A hidden match reports which filters excluded it; counts can overlap. **Clear filters** keeps the query and order. Page links and **Back to Activity** on a task restore the search. Missing references mean unavailable in this snapshot, not that the task does or doesn't exist elsewhere. Unroutable task IDs remain searchable as text. Search terms are part of the page URL; don't enter secrets.
+
 ## What is and is not mapped
 
 * **Groups** are explicit task parent fields and `parent-child` edges. A parent with no parent of its own appears with its children. A task with multiple recorded parents appears in each applicable group. A stored task ID without a detail route is shown as text and still participates in grouping and history. Ungrouped means no recorded parent; no title, dotted ID, chat mention or result text is parsed for relationships.
@@ -28,14 +36,15 @@ Rows are paged after sorting. Within a displayed row, **+N** opens every omitted
 
 ## Synthetic evidence
 
-[Desktop](images/goal-activity/desktop.png) · [Mobile](images/goal-activity/mobile.png) · [Desktop attention](images/goal-activity/desktop-attention.png) · [Mobile attention](images/goal-activity/mobile-attention.png). These are fictional fixtures rendered by the same templates as Desk, not a live session or a Muse screenshot.
+[Search desktop](images/goal-activity/search-desktop.png) · [Search mobile](images/goal-activity/search-mobile.png) · [Desktop](images/goal-activity/desktop.png) · [Mobile](images/goal-activity/mobile.png) · [Desktop attention](images/goal-activity/desktop-attention.png) · [Mobile attention](images/goal-activity/mobile-attention.png). These are fictional fixtures rendered by the same templates as Desk, not a live session or a Muse screenshot.
 
 To reproduce with Go, Node, Playwright and Chromium already available:
 
 ```sh
 out=$(mktemp -d)
-GOAL_PREVIEW_DIR="$out" go test -count=1 -run '^TestGoalActivity' .
+GOAL_PREVIEW_DIR="$out" go test -count=1 -run '^TestGoalActivity|^TestGoalSearch' .
 node web/inbox/goal_activity_preview.cjs "$out"
+node web/inbox/goal_search_preview.cjs "$out"
 ```
 
 `NODE_PATH` may point at an existing Playwright installation; `CHROMIUM` may point at the installed browser. The harness intercepts requests inside an isolated browser and serves only synthetic pages. It never connects to a running Desk.
