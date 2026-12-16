@@ -791,7 +791,12 @@ func TestCoordinatorExecRefusedDeliveryRetriesThenBlocks(t *testing.T) {
 	h.start()
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "pi will REJECT this"})
 	mustEnqueue(t, d)
-	execEventually(t, "the refused delegation ends blocked", func() bool { return delegationState(t, d.ID) == DelegationBlocked })
+	// Notified is its own event, appended once the terminal hook has told
+	// the desk, after the delegation turns blocked: wait for both.
+	execEventually(t, "the refused delegation ends blocked and notified", func() bool {
+		got, err := GetDelegation(d.ID)
+		return err == nil && got.State == DelegationBlocked && got.Notified
+	})
 	got, _ := GetDelegation(d.ID)
 	if got.Error != "fixture refusal" || !got.Notified || got.Canceled || got.Summary != fmt.Sprintf("pi refused the delegation %d times", coordinatorExecMaxRefusals) {
 		t.Fatalf("blocked delegation = %+v", got)
