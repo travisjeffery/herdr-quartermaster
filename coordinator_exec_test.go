@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -25,7 +26,8 @@ import (
 // followUp prompts behind a running turn, writes user messages to its
 // session file and logs every command it reads to QM_FAKE_PI_LOG. Markers in
 // a prompt drive the failure paths: HOLD keeps the turn running until
-// QM_FAKE_PI_HOLD_FILE exists; REJECT refuses the prompt every time and
+// QM_FAKE_PI_HOLD_FILE exists, and HOLD-<token> until that file with
+// ".<token>" appended does; REJECT refuses the prompt every time and
 // FLAKY the first two times; CRASH-BEFORE dies before the prompt reaches
 // the session and CRASH-AFTER right after, each once per
 // QM_FAKE_PI_CRASH_FILE. QM_FAKE_PI_DIALOG=1 opens an extension dialog on
@@ -139,11 +141,14 @@ func runFakeCoordinatorPi() int {
 		return true
 	}
 	hold := func(msg string) {
-		if !strings.Contains(msg, "HOLD") {
+		file := os.Getenv("QM_FAKE_PI_HOLD_FILE")
+		if m := fakePiHoldTokenRE.FindStringSubmatch(msg); m != nil {
+			file += "." + m[1]
+		} else if !strings.Contains(msg, "HOLD") {
 			return
 		}
 		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			if _, err := os.Stat(os.Getenv("QM_FAKE_PI_HOLD_FILE")); err == nil {
+			if _, err := os.Stat(file); err == nil {
 				return
 			}
 		}
@@ -206,6 +211,7 @@ func runFakeCoordinatorPi() int {
 		if json.Unmarshal(sc.Bytes(), &req) != nil {
 			continue
 		}
+		req["pid"] = os.Getpid()
 		logRec(req)
 		typ, _ := req["type"].(string)
 		id, _ := req["id"].(string)
@@ -323,6 +329,9 @@ func runFakeCoordinatorPi() int {
 	runs.Wait()
 	return 0
 }
+
+// fakePiHoldTokenRE is the HOLD-<token> marker: a hold released on its own.
+var fakePiHoldTokenRE = regexp.MustCompile(`HOLD-([a-z0-9]+)`)
 
 // fakeGuardAskTitle is the guard's ask the fake pi raises for DIALOG, as
 // pi/quartermaster.ts words it.
@@ -1104,7 +1113,8 @@ func TestCoordinatorExecRestartAfterPiCrash(t *testing.T) {
 	execEventually(t, "the saved prompt counts as delivered and the model hears about open work", func() bool {
 		r, _ := loadCoordinatorExecReceipt(persisted.ID)
 		return r.State == execReceiptAccepted && r.Disposition == "recovered" && r.Applied &&
-			delegationState(t, persisted.ID) == DelegationRunning && !execStatus(t).Busy
+			delegationState(t, persisted.ID) == DelegationRunning && !execStatus(t).Busy &&
+			slices.ContainsFunc(h.prompts(), func(p string) bool { return strings.HasPrefix(p, coordinatorExecRecoveryTag) })
 	})
 	if n := h.deliveries(persisted.ID); n != 1 {
 		t.Fatalf("saved prompt sent %d times, want never again", n)

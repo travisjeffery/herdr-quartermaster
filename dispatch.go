@@ -1550,6 +1550,9 @@ type coordinatorLayerStatus struct {
 	// doesn't report a directory or the layer isn't running.
 	CwdOK *bool  `json:"cwd_ok"`
 	Error string `json:"error,omitempty"`
+	// TaskCoordinators are the pi-rpc supervisor's running task
+	// coordinators, one per task (coordinator_lanes.go).
+	TaskCoordinators []execLaneStatus `json:"task_coordinators,omitempty"`
 }
 
 // coordinatorSelfStatus is the calling session's QUARTERMASTER_LAYER against
@@ -1826,6 +1829,13 @@ func (s coordinatorLayerStatus) line() string {
 	}
 	if s.Backend == rpcBackend {
 		parts = append(parts, fmt.Sprintf("%d pending", s.Pending))
+	}
+	if n := len(s.TaskCoordinators); n > 0 {
+		tasks := make([]string, n)
+		for i, l := range s.TaskCoordinators {
+			tasks[i] = l.Task
+		}
+		parts = append(parts, fmt.Sprintf("%d task coordinators (%s)", n, strings.Join(tasks, ", ")))
 	}
 	switch {
 	case s.CwdOK == nil:
