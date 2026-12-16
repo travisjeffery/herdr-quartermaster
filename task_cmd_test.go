@@ -529,6 +529,27 @@ func TestTaskCmdVerbsAndCloseRefusal(t *testing.T) {
 	if out, err := h.run(t, cfg, nil, "prime"); err != nil || !strings.Contains(out, "quartermaster close <id>") || !strings.Contains(out, "### lesson\nremember this") {
 		t.Fatalf("prime = %q, %v", out, err)
 	}
+
+	// Many memories: prime stays within its budget, keeps the newest, and
+	// points at the rest instead of inlining them.
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 2000 {
+		k := fmt.Sprintf("bulk-%04d", i)
+		h.fs.memories[k] = store.Memory{Key: k, Value: strings.Repeat("x", 400), UpdatedAt: base.Add(time.Duration(i) * time.Minute)}
+	}
+	out, err = h.run(t, cfg, nil, "prime")
+	if err != nil {
+		t.Fatalf("prime with many memories: %v", err)
+	}
+	if len(out) > primeMemoryBudget+2048 {
+		t.Fatalf("prime = %d bytes, want <= %d", len(out), primeMemoryBudget+2048)
+	}
+	if !strings.Contains(out, "quartermaster close <id>") || !strings.Contains(out, "### bulk-1999\n") || strings.Contains(out, "### bulk-0000\n") {
+		t.Fatalf("prime kept the wrong memories:\n%s", out)
+	}
+	if !strings.Contains(out, "more memories not shown") || !strings.Contains(out, "quartermaster memory get <key>") {
+		t.Fatalf("prime lacks the pointer to the rest:\n%s", out)
+	}
 }
 
 func TestMemoryCLIBackends(t *testing.T) {

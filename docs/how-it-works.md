@@ -89,7 +89,7 @@ Two closes stay outside it: the ticker's own auto-close of stale beads (`verify`
 
 Workers save what the next worker should know with `quartermaster memory set <key> "<lesson>"` and move their Linear issues as they go (when `tracker = "linear"`), and the coordinator marks inbox items handled. If you close a bead by hand, without the coordinator, do these yourself:
 
-- save anything the next worker should know with `quartermaster memory set <key> "…"`; every new session loads it at start-up via `quartermaster task prime`;
+- save anything the next worker should know with `quartermaster memory set <key> "…"`; every new session sees it at start-up via `quartermaster task prime`, which inlines the newest memories up to about 8 KB and lists how many more `quartermaster memory list` holds;
 - mark its inbox items handled (`quartermaster inbox done <bead>`);
 - if Linear tracking is enabled, move its Linear issue to Done (`quartermaster context` lists the moves due).
 
