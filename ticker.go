@@ -1149,11 +1149,8 @@ func (t Ticker) once(st *TickerState) error {
 		if th.Agent != nil && th.Agent.Session.Agent == "pi" && (th.Agent.Backend != rpcBackend || th.Agent.Status == "idle") {
 			th.Turn = piLastTurn(th.Agent)
 		}
-		if seen && wokeAfterNeedsMe(th, prev) {
-			if prompted, known := promptedSince(th.Agent, prev.ReadySince); known && !prompted {
-				th.Unprompted = true
-				t.log.Printf("%s woke at needs_me with no prompt since %s; not a resume", id, prev.ReadySince.Format(time.RFC3339))
-			}
+		if seen {
+			th = t.holdWake(th, prev)
 		}
 		th = th.derive()
 		opts := transitionOpts{
@@ -1162,27 +1159,8 @@ func (t Ticker) once(st *TickerState) error {
 			reviewBump: t.cfg.reviewBumpAfter(),
 		}
 		out := transitionWith(th, prev, !seen, now, opts)
-		if out.Resume {
-			if err := t.resume(id); err != nil {
-				t.log.Printf("resume %s: %v", id, err)
-			} else {
-				t.log.Printf("resumed %s: its agent went back to work after needs_me", id)
-				th.Bead.Status = StatusInProgress
-				th = th.derive()
-			}
-		}
 		threads[i] = th
 		snap := snapshotWith(th, prev, now, opts, !seen)
-		if out.Resume {
-			// transition saw needs_me and withheld ready events. A
-			// successful resume must not baseline them away before next pass.
-			snap.ReadyKey = ""
-			snap.ReviewReadyKey = prev.ReviewReadyKey
-			snap.ReviewReadyAt = prev.ReviewReadyAt
-			snap.ReviewReadyReviews = prev.ReviewReadyReviews
-			snap.ReviewReadyReviewed = prev.ReviewReadyReviewed
-			snap.ReviewBumpKey = prev.ReviewBumpKey
-		}
 		t.journalAuto(th, prev, seen, &snap, now)
 		ciRes := t.handleCIRerun(th, prev, !seen, ghRefreshed, hasEventKind(out.Events, EventFailing), &snap, now)
 		for _, p := range out.Prompts {
@@ -1232,8 +1210,8 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		pendingDelivered := false
 		if th.Agent != nil {
-			// A needs_me thread waits on the user; typing into it would look like
-			// an answer and resume it. Its prompts wait until it is answered.
+			// A needs_me thread waits on the user; typing into it would land
+			// in the middle of that wait. Its prompts wait until it is answered.
 			// A worker due a relaunch gets nothing else first (D8).
 			if len(snap.Pending) > 0 && !headlessOwned(id) && th.Bead.Status != StatusNeedsMe && !relaunch[agentName(id)] && deliverable(snap, now, t.cfg.idle()) {
 				text := strings.Join(snap.Pending, "\n\n")
@@ -1543,13 +1521,26 @@ func (t Ticker) readPrompt(a *Agent) *ApprovalPrompt {
 	return nil
 }
 
-// resume sets a needs_me bead the user answered in its pane back to
-// in_progress, noting why so the question stays in its history.
-func (t Ticker) resume(id string) error {
-	if err := t.beads.SetStatus(id, StatusInProgress); err != nil {
-		return err
+// holdWake holds a needs_me thread whose agent woke after its question
+// settled (holdNeedsMeWake) and logs what the transcript says woke it. The
+// bead's status is left alone either way: a prompt in the pane may be an
+// answer or only a readiness check, and only the worker or an answer path
+// can say which.
+func (t Ticker) holdWake(th Thread, prev Snapshot) Thread {
+	held := holdNeedsMeWake(th, prev)
+	if !held.HeldWake || th.HeldWake {
+		return held
 	}
-	return t.beads.Note(id, resumeNote)
+	id, since := th.Bead.ID, prev.ReadySince.Format(time.RFC3339)
+	switch prompted, known := promptedSince(th.Agent, prev.ReadySince); {
+	case known && !prompted:
+		t.log.Printf("%s woke at needs_me with no prompt since %s; holding needs_me", id, since)
+	case known:
+		t.log.Printf("%s was prompted at needs_me since %s; holding needs_me until an answer is recorded or the worker sets in_progress", id, since)
+	default:
+		t.log.Printf("%s woke at needs_me; holding needs_me until an answer is recorded or the worker sets in_progress", id)
+	}
+	return held
 }
 
 // leftActive handles a bead that is no longer in_progress/needs_me/blocked:

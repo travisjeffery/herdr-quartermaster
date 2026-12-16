@@ -70,7 +70,7 @@ const (
 // Advisory checks matched by ignore_checks are excluded from t.Checks.Failing
 // and t.Checks.Pending before derivation (retained in t.Checks.Ignored* for
 // non-blocking display), so they do not classify an open PR as failing.
-// Background compaction is not an answer to needs_me. Missing evidence retains
+// A held wake (HeldWake) is not an answer to needs_me. Missing evidence retains
 // the existing active-turn behavior; this function never resumes a bead.
 func deriveThreadState(t Thread) ThreadState {
 	s := ThreadState{PR: t.PR, Checks: t.Checks, RollingOut: t.Bead.HasLabel(LabelRollingOut),
@@ -185,10 +185,10 @@ func (s ThreadState) stale(now time.Time) bool {
 	return now.Sub(s.UpdatedAt) > after
 }
 
-// restoreThreadEvidence carries a known background wake across views and
+// restoreThreadEvidence carries a held needs_me wake across views and
 // ticker passes, only for the exact same question and agent observation.
 func restoreThreadEvidence(t Thread, prev Snapshot) Thread {
-	t.Unprompted = prev.Unprompted && t.Bead.Status == StatusNeedsMe &&
+	t.HeldWake = prev.HeldWake && t.Bead.Status == StatusNeedsMe &&
 		t.Agent != nil && t.Agent.Status == "working" &&
 		t.Agent.Status == prev.AgentStatus && t.Agent.Seq == prev.AgentSeq && asked(t.Bead) == prev.Asked
 	return t

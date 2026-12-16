@@ -238,7 +238,7 @@ func TestInboxQuestionsExcludesRunAnsweredFreeTextAndUnparseable(t *testing.T) {
 				{ID: "task-moved-on", Status: StatusNeedsMe, Notes: questionNotes + "\nnever mind, resolved in pane"},
 				// Already answered: worker is actively working again.
 				{ID: "task-working", Status: StatusNeedsMe, Notes: questionNotes},
-				// Unprompted wake on needs_me is NOT answered: must still appear.
+				// HeldWake wake on needs_me is NOT answered: must still appear.
 				unpromptedBead,
 				// Superseded earlier question followed by a new OPTIONS block: appears once with new question.
 				{ID: "task-superseded", Status: StatusNeedsMe, Notes: "QUESTION: First?\nOPTIONS:\n1. A\n2. B\nNEEDS_ME ANSWERED: 1 A [11111111] by TJ via tap\nQUESTION: Second? Recommendation: option 2 — better\nOPTIONS:\n1. C\n2. D\nCLASS: 0 — read-only"},
@@ -289,7 +289,7 @@ func TestInboxQuestionsExcludesRunAnsweredFreeTextAndUnparseable(t *testing.T) {
 				Threads: map[string]Snapshot{
 					"task-unprompted": {
 						NeedsMe:     true,
-						Unprompted:  true,
+						HeldWake:    true,
 						AgentStatus: "working",
 						AgentSeq:    7,
 						Asked:       asked(unpromptedBead),

@@ -96,7 +96,7 @@ func TestThreadStateMatrixAndViews(t *testing.T) {
 						}
 					}
 					th := thread(b, a, p)
-					th.Unprompted = row.agent == "background" && b.Status == StatusNeedsMe
+					th.HeldWake = row.agent == "background" && b.Status == StatusNeedsMe
 					th = th.derive()
 					want := types[code]
 					if code == "M" && rolling {
@@ -122,7 +122,7 @@ func assertThreadViews(t *testing.T, cfg Config, th Thread, group Group, section
 	st := TickerState{PRs: map[string]PR{}, Threads: map[string]Snapshot{}}
 	var agents []Agent
 	byName := map[string]Agent{}
-	snap := Snapshot{Unprompted: th.Unprompted, Asked: asked(b)}
+	snap := Snapshot{HeldWake: th.HeldWake, Asked: asked(b)}
 	if th.Agent != nil {
 		agents = append(agents, *th.Agent)
 		byName[th.Agent.Name] = *th.Agent
@@ -180,11 +180,11 @@ func TestThreadWaitingReasonsAndDisplayAge(t *testing.T) {
 	if s.Waiting != WaitCommand || s.Command != "login" || s.stale(t0) || !s.stale(t0.Add(time.Second)) {
 		t.Fatalf("command/age = %+v", s)
 	}
-	th.Unprompted, th.Agent.Status = true, "working"
+	th.HeldWake, th.Agent.Status = true, "working"
 	if stateLine(th) != "needs you · run command" {
 		t.Fatalf("background work hid question: %s", stateLine(th))
 	}
-	th.Unprompted = false
+	th.HeldWake = false
 	if th.derived().Waiting != "" || runCommand(th) != "" {
 		t.Fatal("answered command is still offered")
 	}
@@ -203,7 +203,7 @@ func TestBackgroundWakeSurvivesViewsUntilObservationChanges(t *testing.T) {
 	b := bead(StatusNeedsMe)
 	b.Notes = "Question: proceed?"
 	th := thread(b, agent("working", 3), nil)
-	th.Unprompted = true
+	th.HeldWake = true
 	prev := snapshot(th, Snapshot{Asked: asked(b)}, t0)
 	st := TickerState{Threads: map[string]Snapshot{b.ID: prev}}
 	for _, tc := range []struct {
@@ -220,8 +220,8 @@ func TestBackgroundWakeSurvivesViewsUntilObservationChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := threadFor(Config{}, st, tc.bead, map[string]Agent{agentName(b.ID): tc.agent})
-			if got.Unprompted != tc.want {
-				t.Fatalf("Unprompted=%v, want %v", got.Unprompted, tc.want)
+			if got.HeldWake != tc.want {
+				t.Fatalf("HeldWake=%v, want %v", got.HeldWake, tc.want)
 			}
 		})
 	}
