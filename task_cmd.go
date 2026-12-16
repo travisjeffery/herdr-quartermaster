@@ -1025,7 +1025,14 @@ func (r taskRun) dep(a cliArgs) error {
 	return r.ok("Removed dependency: %s no longer depends on %s", a.pos[1], a.pos[2])
 }
 
-// prime renders the session-start task workflow and every memory.
+// primeMemoryBudget bounds the bytes of memory text prime inlines. Prime is
+// re-injected after every pi compaction, so an unbounded memory dump refills
+// the context the compaction just freed and the session compacts again within
+// a turn or two.
+const primeMemoryBudget = 8 << 10
+
+// prime renders the session-start task workflow and the most recently updated
+// memories that fit primeMemoryBudget, then says how to read the rest.
 func (r taskRun) prime(cmd string) error {
 	mems, err := r.ts.ListMemories(r.ctx)
 	if err != nil {
@@ -1037,9 +1044,20 @@ func (r taskRun) prime(cmd string) error {
 	fmt.Fprintf(&b, "- Write: `%s create \"<title>\"`, `%s update <id> --claim`, `%s note <id> \"<text>\"`, `%s label add <id> <label>`, `%s dep add <id> <blocker>`.\n", cmd, cmd, cmd, cmd, cmd)
 	b.WriteString("- Close only through the guarded gate: `quartermaster close <id> --by <you> --reason \"<what shipped>\"`.\n")
 	if len(mems) > 0 {
+		slices.SortStableFunc(mems, func(x, y store.Memory) int { return y.UpdatedAt.Compare(x.UpdatedAt) })
 		b.WriteString("\n## Memories\n")
+		shown, used := 0, 0
 		for _, m := range mems {
-			fmt.Fprintf(&b, "\n### %s\n%s\n", m.Key, m.Value)
+			entry := fmt.Sprintf("\n### %s\n%s\n", m.Key, m.Value)
+			if used+len(entry) > primeMemoryBudget {
+				continue
+			}
+			b.WriteString(entry)
+			used += len(entry)
+			shown++
+		}
+		if rest := len(mems) - shown; rest > 0 {
+			fmt.Fprintf(&b, "\n%d more memories not shown; the newest are above. Read one with `quartermaster memory get <key>` or list all with `quartermaster memory list`.\n", rest)
 		}
 	}
 	_, err = io.WriteString(r.out, b.String())
