@@ -2013,3 +2013,50 @@ func TestCoordinatorExecWakeSendsUnchangedPrefsOnce(t *testing.T) {
 		t.Fatalf("empty prefs produced a block:\n%s", text)
 	}
 }
+
+func TestCoordinatorExecInboxWakeListsDelta(t *testing.T) {
+	at := func(m int) time.Time { return time.Date(2026, 12, 16, 14, m, 0, 0, time.UTC) }
+	cur := func(m int) string { return fmt.Sprintf("%019d", at(m).UnixNano()) }
+	items := []InboxItem{
+		{Event: Event{Bead: "b-old", Kind: EventNeedsYou, Summary: "already woken for", At: at(1)}, File: "f1.json"},
+		{Event: Event{Bead: "b-2", Kind: EventReady, Summary: "PR #12 ready\nto merge", At: at(3)}, File: "f3.json"},
+		{Event: Event{Kind: EventCoordinatorExecDown, Summary: "exec down", At: at(4)}, File: "f4.json"},
+		{Event: Event{Bead: "b-1", Kind: EventNeedsYou, Summary: "which option?", At: at(2)}, File: "f2.json"},
+		{Event: Event{Bead: "b-late", Kind: EventNeedsYou, Summary: "after the cursor", At: at(9)}, File: "f9.json"},
+	}
+	got, omitted := coordinatorExecInboxDelta(items, cur(1), cur(5), defaultConfig())
+	if omitted != 0 || len(got) != 2 || got[0].File != "f2.json" || got[1].File != "f3.json" {
+		t.Fatalf("delta = %+v (+%d)", got, omitted)
+	}
+	text := coordinatorExecInboxDeltaPrompt(cur(5), got, omitted)
+	for _, want := range []string{coordinatorExecInboxTag + ` {"through":"` + cur(5) + `"}`, "approves nothing", "b-1 [needs_you] which option?", "file: f2.json", "PR #12 ready to merge", "file: f3.json"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("wake lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "b-old") || strings.Contains(text, "exec down") || strings.Contains(text, "b-late") {
+		t.Fatalf("wake lists items outside the delta:\n%s", text)
+	}
+
+	var many []InboxItem
+	for i := range coordinatorExecInboxLimit + 3 {
+		many = append(many, InboxItem{Event: Event{Bead: fmt.Sprintf("b-%02d", i), Kind: EventNeedsYou, At: at(10).Add(time.Duration(i) * time.Second)}, File: fmt.Sprintf("m%02d.json", i)})
+	}
+	got, omitted = coordinatorExecInboxDelta(many, "", cur(30), defaultConfig())
+	if omitted != 3 || len(got) != coordinatorExecInboxLimit || got[0].Bead != "b-03" {
+		t.Fatalf("capped delta = %d items, first %s, +%d", len(got), got[0].Bead, omitted)
+	}
+	if text := coordinatorExecInboxDeltaPrompt(cur(30), got, omitted); !strings.Contains(text, "3 older new items are not listed") {
+		t.Fatalf("capped wake:\n%s", text)
+	}
+
+	// No readable items: the wake falls back to pointing at context.
+	s := &coordinatorExec{opts: coordinatorExecOptions{ReadInbox: func() ([]InboxItem, error) { return nil, errors.New("store down") }}}
+	if text := s.inboxWakePrompt(cur(1), cur(5), OperatorPrefs{}); text != coordinatorExecInboxPrompt(cur(5)) {
+		t.Fatalf("fallback wake = %q", text)
+	}
+	s.opts.ReadInbox = func() ([]InboxItem, error) { return items, nil }
+	if text := s.inboxWakePrompt(cur(1), cur(5), OperatorPrefs{}); !strings.Contains(text, "file: f2.json") {
+		t.Fatalf("live wake = %q", text)
+	}
+}

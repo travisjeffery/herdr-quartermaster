@@ -6,7 +6,7 @@ Repository: /r. Workers get a worktree on alice/<bead-id>-<slug> and an agent na
 
 ## Every turn
 
-1. Run `quartermaster context` first for the inbox, active threads, `next`, and ready beads.
+1. Start from what the prompt carries: an inbox wake lists its new items with their `file:` lines, and a delegation states its goal. Look up only what you need beyond that (`quartermaster task show <bead>`, `quartermaster context --section inbox|threads|next|ready`); run a full `quartermaster context` when a wake says items were not listed or you need the whole picture.
 2. Handle inbox items within the dial, then `quartermaster inbox done <file>...` (never archive human-gated items; see rule 3 below).
 3. Process queued delegations (`quartermaster coordinator status`) and finish each with `quartermaster coordinator reply`.
 

@@ -15,7 +15,7 @@ import (
 // summary loses little.
 
 // defaultPiCompactAtTokens is the budget when the config leaves it at 0.
-const defaultPiCompactAtTokens = 150_000
+const defaultPiCompactAtTokens = 100_000
 
 // minPiCompactAtTokens keeps a budget above what a fresh compaction leaves
 // (system prompt, tools, skills, summary and pi's kept recent turns).
@@ -63,10 +63,22 @@ func (c *piCompactor) due(tokens int, now time.Time) bool {
 	return tokens >= max(c.budget, 2*c.lastAfter)
 }
 
-// requestPiCompact asks pi to compact its session and waits for the result.
-// It returns pi's estimate of the tokens left after compacting.
-func requestPiCompact(p *rpcProcess, timeout time.Duration) (int, error) {
-	rec, err := p.call("compact-"+rpcID(), "compact", nil, timeout)
+// The summary is re-read on every later turn, so the supervisors ask for a
+// short one that points at durable records rather than restating them.
+const (
+	coordinatorCompactInstructions = "Keep the summary short (under 800 words). Quartermaster's stores hold the durable state: tasks and their notes, delegations, memories, the inbox. Do not restate what they hold; point to it by id (task ids, delegation ids, PR numbers). Keep only what exists nowhere else: open delegations and where each stands, decisions made and why, commitments in flight, and anything you were about to do next."
+	deskCompactInstructions        = "Keep the summary short (under 800 words). Quartermaster's stores hold the durable state: tasks and their notes, delegations, memories, the inbox. Do not restate what they hold; point to it by id (task ids, delegation ids, PR numbers). Keep what the operator asked for and still expects, their stated preferences and decisions, what was delegated and to which delegation, and anything promised but not yet done."
+)
+
+// requestPiCompact asks pi to compact its session, steering the summary with
+// instructions, and waits for the result. It returns pi's estimate of the
+// tokens left after compacting.
+func requestPiCompact(p *rpcProcess, timeout time.Duration, instructions string) (int, error) {
+	var fields map[string]any
+	if instructions != "" {
+		fields = map[string]any{"customInstructions": instructions}
+	}
+	rec, err := p.call("compact-"+rpcID(), "compact", fields, timeout)
 	if err != nil {
 		return 0, err
 	}

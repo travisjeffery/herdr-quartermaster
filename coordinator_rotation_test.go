@@ -328,6 +328,9 @@ func TestExecCompactsPastBudgetBeforeDelivery(t *testing.T) {
 	if n := compacts(); n != 1 {
 		t.Fatalf("compactions = %d, want 1", n)
 	}
+	if b, _ := os.ReadFile(h.log); !strings.Contains(string(b), `"customInstructions":"Keep the summary short`) {
+		t.Fatal("compaction did not ask for a short summary")
+	}
 	// Still past the budget, but inside the cooldown: no second compaction.
 	second := mustCreateDelegation(t, DelegationRequest{Goal: "second job"})
 	mustEnqueue(t, second)

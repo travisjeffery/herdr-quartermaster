@@ -320,6 +320,8 @@ type coordinatorExecOptions struct {
 	// RequireOperatorPrefs fails closed if config.toml is missing on disk.
 	// Unreadable or malformed preference files always fail closed regardless.
 	RequireOperatorPrefs bool
+	// ReadInbox lists the pending inbox for an inbox wake; default readInbox.
+	ReadInbox func() ([]InboxItem, error)
 	// StartTimeout bounds pi's first get_state; default 30s.
 	StartTimeout time.Duration
 	// OnTerminal runs when the supervisor itself finishes a delegation,
@@ -1491,10 +1493,10 @@ func (s *coordinatorExec) pump() {
 		}
 		inbox = s.inboxPending > s.meta.InboxThrough
 		if inbox && !now.Before(s.inboxHold) {
-			through := s.inboxPending
+			through, from := s.inboxPending, s.meta.InboxThrough
 			reqID := "inbox-" + through
 			s.mu.Unlock()
-			if !s.sendNotice(reqID, s.wakeupPrompt(coordinatorExecInboxPrompt(through), prefs, now)) {
+			if !s.sendNotice(reqID, s.wakeupPrompt(s.inboxWakePrompt(from, through, prefs), prefs, now)) {
 				return
 			}
 			continue
@@ -2055,6 +2057,71 @@ func coordinatorExecRecoveryPrompt(ds []Delegation) string {
 	}
 	fmt.Fprintf(&b, "Showing %d of %d; use `quartermaster coordinator status` for the full list and `quartermaster coordinator status <id>` for durable details.\n", len(ds), count)
 	b.WriteString("Re-check each one's real state (`quartermaster task show`, `gh`) before acting, then continue it or report it with `quartermaster coordinator reply <id> --status done|blocked|needs_tj --summary \"...\"`.\n")
+	return b.String()
+}
+
+// coordinatorExecInboxLimit caps the inbox items one wake lists.
+const coordinatorExecInboxLimit = 12
+
+// inboxWakePrompt is the inbox wake for the items after from through
+// through, listed in the wake itself: a wake that only says the inbox changed
+// costs pi a model call to look, and every call re-reads the whole session.
+// Without readable items it falls back to pointing at quartermaster context.
+func (s *coordinatorExec) inboxWakePrompt(from, through string, prefs OperatorPrefs) string {
+	read := s.opts.ReadInbox
+	if read == nil {
+		read = readInbox
+	}
+	items, err := read()
+	if err != nil {
+		return coordinatorExecInboxPrompt(through)
+	}
+	cfg := defaultConfig()
+	if prefs.HasConfig {
+		cfg = prefs.Config
+	}
+	wake, omitted := coordinatorExecInboxDelta(items, from, through, cfg)
+	if len(wake) == 0 {
+		return coordinatorExecInboxPrompt(through)
+	}
+	return coordinatorExecInboxDeltaPrompt(through, wake, omitted)
+}
+
+// coordinatorExecInboxDelta picks the pending items a wake covers: those
+// after from, at or before through, that wake the coordinator. It keeps the
+// newest coordinatorExecInboxLimit, oldest first, and counts the rest.
+func coordinatorExecInboxDelta(items []InboxItem, from, through string, cfg Config) ([]InboxItem, int) {
+	var out []InboxItem
+	for _, it := range items {
+		at := fmt.Sprintf("%019d", it.At.UnixNano())
+		if at <= from || at > through || it.Kind == EventCoordinatorExecDown || cfg.suppressInteractiveNudgeFor(it) {
+			continue
+		}
+		out = append(out, it)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+	omitted := max(0, len(out)-coordinatorExecInboxLimit)
+	return out[omitted:], omitted
+}
+
+func coordinatorExecInboxDeltaPrompt(through string, items []InboxItem, omitted int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s {\"through\":%q}\n", coordinatorExecInboxTag, through)
+	b.WriteString("[quartermaster ticker: automated, not the user, approves nothing] New inbox items (`quartermaster inbox done <file>` when handled):\n")
+	for _, it := range items {
+		bead := it.Bead
+		if bead == "" {
+			bead = "-"
+		}
+		fmt.Fprintf(&b, "- %s %s [%s] %s\n", it.At.UTC().Format("15:04Z"), bead, it.Kind, shortTitle(oneLine(it.Summary), 300))
+		if it.File != "" {
+			fmt.Fprintf(&b, "  file: %s\n", it.File)
+		}
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "%d older new items are not listed: `quartermaster context --section inbox`.\n", omitted)
+	}
+	b.WriteString("Handle these within the dial. Run `quartermaster context` only for state this wake does not carry.\n")
 	return b.String()
 }
 
