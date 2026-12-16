@@ -180,7 +180,7 @@ It does not:
 
 - Enforce the lease outside the supervisor. The main session or a worker
   can still act on a task a task coordinator owns. The main session is
-  only told.
+  only told. (Enforced ownership changes this for Layer 2.)
 - Follow up on parked work. Inbox items about a parked delegation go to
   the main session, as today. (Phase 2 changes this.)
 - Look past task identity for conflicts.
@@ -231,16 +231,37 @@ them: runs delivered and resumed, peak concurrency, and percentiles of
 wait, turn time, calls and tokens. A wait near zero with a peak well
 under the cap means the cap is not what holds work back.
 
+## Enforced ownership (shipped)
+
+While a task coordinator runs, a Layer 2 caller that is not that task
+coordinator is refused when it acts on the task:
+- `quartermaster dispatch`, `tell` and `close` on the task
+- `quartermaster coordinator reply` on the delegation it holds
+
+This covers the main coordinator session and the other task
+coordinators. The refusal names the owner and says the task's inbox
+updates go there. A task coordinator is told apart by
+`QUARTERMASTER_COORDINATOR_TASK`, which the supervisor sets on its pi.
+Workers, the desk and the operator are not fenced.
+
+The check reads the lane's existing lease file. A lease counts only while
+its pi is the process that took it, or for two minutes after it was taken
+if no pid was recorded yet, so a crashed task coordinator owns nothing.
+The lease stays a local file rather than moving to Postgres: the
+supervisor and every coordinator command run on one machine, so the file
+is authoritative. A Postgres lease table is worth it once coordinators
+run on more than one host.
+
+Not fenced yet: the MCP tools and `work` commands, and beads created
+under the task, which the main session has no reason to touch.
+
 ## Later phases
 
-1. **Enforced ownership.** Move leases into Postgres (a task lease table
-   with holder, delegation and expiry). Check them in `dispatch`, `tell`,
-   task close and `coordinator reply`, so only the owner acts on a task.
-2. **A resource graph.** Decide independence from more than task
+1. **A resource graph.** Decide independence from more than task
    identity: the repositories a task touches, its `## Boundaries`
    section, rollout targets and `lock:*` labels. Two delegations conflict
    when their resources overlap; conflicting ones serialize.
-3. **A router-only main session.** The desk gives every delegation a task,
+2. **A router-only main session.** The desk gives every delegation a task,
    so the main session only routes, and its context stays near the fixed
    prompt.
 

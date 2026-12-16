@@ -2095,6 +2095,13 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 		return errors.New(coordinatorReplyUsage)
 	}
 	id := strings.TrimSpace(pos[0])
+	getenv := env.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if err := delegationOwnershipFence(getenv, "coordinator reply", id); err != nil {
+		return err
+	}
 	now := env.now()
 	if set["result"] || *amend {
 		a := replyResultArgs{status: *status, result: *resultArg, by: *by, amend: *amend, set: set, now: now}
