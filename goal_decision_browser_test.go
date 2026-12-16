@@ -25,7 +25,7 @@ func TestGoalDecisionBrowser(t *testing.T) {
 	if os.Getenv("GOAL_DECISION_BROWSER") != "1" {
 		t.Skip("set GOAL_DECISION_BROWSER=1 with Chromium and Playwright available")
 	}
-	for _, size := range []string{"desktop", "mobile", "attention"} {
+	for _, size := range []string{"desktop", "mobile", "attention", "attention-mobile"} {
 		t.Run(size, func(t *testing.T) { runGoalDecisionBrowser(t, size) })
 	}
 }
@@ -143,7 +143,7 @@ func runGoalDecisionBrowser(t *testing.T, size string) {
 			denied = false
 		case "state":
 			want := "NEEDS_ME ANSWERED: 2 Alpine"
-			if size == "mobile" {
+			if strings.HasSuffix(size, "mobile") {
 				want = "NEEDS_ME ANSWERED: free text to"
 			}
 			result = map[string]any{"spends": spends, "recorded": strings.Contains(f.bead.Notes, want) && strings.Contains(f.bead.Notes, "Use the captioned sample."), "status": f.bead.Status}

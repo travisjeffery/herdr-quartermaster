@@ -20,7 +20,8 @@ lines.once('line', async seedLine => {
     pending.delete(m.id);
   });
   try {
-    const mobile = process.argv[2] === 'mobile';
+    const mobile = process.argv[2].endsWith('mobile');
+    const attention = process.argv[2].startsWith('attention');
     browser = await chromium.launch({
       executablePath: process.env.CHROMIUM || undefined,
       args: ['--host-resolver-rules=MAP * ~NOTFOUND']
@@ -61,11 +62,19 @@ lines.once('line', async seedLine => {
       }
     });
     let answers = 0, challenges = 0;
+    const closeAttempts = [];
     const safePost = new Set(['/desk/tasks/resolve', '/desk/auth/assertion/options']);
     await page.route('**/*', async route => {
       const req = route.request(), url = new URL(req.url());
       if (url.origin !== seed.origin) return route.abort();
       if (req.method() === 'POST') {
+        // No Close request ever reaches a writer. Only the marked answer
+        // goes through the canonical handler on the disposable fixture.
+        if (attention && url.pathname === '/desk/close') {
+          const {bead, reason} = req.postDataJSON();
+          closeAttempts.push({bead, reason});
+          return route.fulfill({status: 503, json: {error: 'Sample close unavailable'}});
+        }
         if (url.pathname.startsWith('/tap/'))
           answers++;
         else if (!safePost.has(url.pathname)) {
@@ -85,7 +94,6 @@ lines.once('line', async seedLine => {
       await route.fulfill(res);
     });
     phase = 'initial activity';
-    const attention = process.argv[2] === 'attention';
     const route = `/desk?scope=${attention ? 'attention' : 'all'}&order=created-asc#activity`;
     await page.goto(seed.origin + route);
     const row = page.locator('[data-goal-row="sample-choice"]');
@@ -155,11 +163,20 @@ lines.once('line', async seedLine => {
     const targetCard = cards.locator('[data-question-bead="sample-choice"]');
     const otherCard = cards.locator('[data-question-bead="sample-legacy"]');
     const draft = otherCard.locator('[data-close-reason-input]');
-    let oldRevision;
+    const panel = cards.locator('[data-inline-close-panel][data-close-bead="sample-choice"]');
+    const reason = panel.locator('[data-close-reason-input]');
+    const submit = panel.locator('[data-close-confirm]');
+    const cancel = panel.locator('[data-close-cancel]');
+    const failure = panel.getByText('Sample close unavailable', {exact: true});
+    let oldLinks;
     if (attention) {
-      oldRevision = await marked.getAttribute('data-review-revision');
+      const oldRevision = await marked.getAttribute('data-review-revision');
       assert.equal(await targetCard.getAttribute('data-question-revision'), oldRevision);
-      assert.ok(await targetCard.locator('a[href^="/tap/"]').count() > 0);
+      oldLinks = await targetCard.evaluateHandle(
+          card => new Set([...card.querySelectorAll('a[href^="/tap/"]')].map(a => a.href)));
+      assert.ok(await oldLinks.evaluate(links => links.size > 0));
+      await targetCard.locator('button[data-close-bead]').click();
+      await reason.fill('Keep this separate draft.');
       await otherCard.locator('[data-close-bead]').click();
       await draft.fill('Keep this unrelated draft.');
       assert.match(await page.locator('#questions .sec-head h2').innerText(), /\(3\)/);
@@ -244,8 +261,13 @@ lines.once('line', async seedLine => {
     if (process.env.GOAL_DECISION_POSTCOMMIT_TEST === 'warning')
       await dialog.getByText(/task could not be reread; worker not prompted/).waitFor();
     await dialog.getByRole('button', {name: 'Close'}).click();
-    if (attention) {
+    const checkAttention = async () => {
       assert.equal(await targetCard.count(), 0);
+      assert.equal(
+          await cards.evaluate(
+              (list, links) => [...list.querySelectorAll('a')].some(a => links.has(a.href)),
+              oldLinks),
+          false);
       assert.equal(await draft.inputValue(), 'Keep this unrelated draft.');
       assert.equal(await cards.locator('[data-question-bead]').count(), 2);
       assert.match(await page.locator('#questions .sec-head h2').innerText(), /\(2\)/);
@@ -255,7 +277,8 @@ lines.once('line', async seedLine => {
           '3');  // two questions plus the plan
       assert.equal(await page.locator('[data-tab-target="inbox"] .tab-badge').textContent(), '3');
       assert.equal(await row.locator('[data-review-kind="plan"]').count(), 1);
-    }
+    };
+    if (attention) await checkAttention();
     phase = 'updated row';
     await marked.waitFor({state: 'detached'});
     phase = 'updated task status';
@@ -270,6 +293,71 @@ lines.once('line', async seedLine => {
         () => ({y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight}));
     assert.ok(Math.abs(y - Math.min(before, maxY)) < 3);
     assert.equal(answers, 1);
+    if (attention) {
+      phase = 'same-card close after answer';
+      assert.equal(await reason.inputValue(), 'Keep this separate draft.');
+      assert.equal(closeAttempts.length, 0);
+      if (mobile) {
+        await submit.tap();
+      } else {
+        await reason.focus();
+        await page.keyboard.press('Enter');
+        assert.ok(await submit.evaluate(btn => btn === document.activeElement));
+        assert.equal(closeAttempts.length, 0);
+        await page.keyboard.press('Space');
+      }
+      phase = 'same-card close 503 recovery';
+      await failure.waitFor();
+      assert.ok(await reason.isEditable());
+      assert.equal(await reason.inputValue(), 'Keep this separate draft.');
+      assert.equal(await submit.innerText(), 'Confirm Close');
+      assert.ok(await submit.isEnabled());
+      assert.ok(await cancel.isEnabled());
+      await checkAttention();
+      if (process.env.GOAL_DECISION_ARTIFACT_DIR) {
+        await panel.screenshot({
+          path: path.join(
+              process.env.GOAL_DECISION_ARTIFACT_DIR,
+              mobile ? 'close-recovery-mobile.png' : 'close-recovery-desktop.png'),
+          animations: 'disabled'
+        });
+      }
+      phase = 'same-card edit and explicit retry';
+      if (mobile) {
+        await reason.fill('Edited sample reason.');
+      } else {
+        assert.ok(await reason.evaluate(input => input === document.activeElement));
+        await page.keyboard.press('Control+a');
+        await page.keyboard.type('Edited sample reason.');
+      }
+      assert.equal(await failure.count(), 0);
+      assert.equal(closeAttempts.length, 1);
+      if (mobile) {
+        await submit.tap();
+      } else {
+        await page.keyboard.press('Enter');
+        await page.keyboard.press('Enter');
+      }
+      await failure.waitFor();
+      assert.deepEqual(closeAttempts, [
+        {bead: 'sample-choice', reason: 'Keep this separate draft.'},
+        {bead: 'sample-choice', reason: 'Edited sample reason.'}
+      ]);
+      phase = 'same-card cancel after retry';
+      if (mobile) {
+        await cancel.tap();
+      } else {
+        assert.ok(await reason.evaluate(input => input === document.activeElement));
+        await page.keyboard.press('Escape');
+      }
+      assert.ok(
+          await page.locator('#questions .sec-head h2').evaluate(h => h === document.activeElement));
+      assert.equal(await panel.count(), 0);
+      assert.equal(await cards.getByText(/Your separate close draft/).count(), 0);
+      assert.equal(closeAttempts.length, 2);
+      assert.equal(answers, 1);
+      await checkAttention();
+    }
     phase = 'outcome counters';
     assert.equal(challenges, 2);
     assert.equal((await rpc({control: 'state'})).recorded, true);

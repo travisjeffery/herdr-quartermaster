@@ -460,6 +460,67 @@ test('inline Close requires reason + explicit Confirm Close on #stale-triage & #
   assert.match(notices[0].m, /Closed q-2: No longer needed \(archived 1 inbox item\)/);
 });
 
+test('failed Close stays with the retained draft, not a new question for the same task', async () => {
+  const doc = new MockDoc();
+  const section = doc.createElement('section');
+  section.id = 'questions';
+  doc.body.appendChild(section);
+  const head = doc.createElement('div');
+  head.className = 'sec-head';
+  const heading = doc.createElement('h2');
+  heading.textContent = 'Needs-Me Questions & Cards (2)';
+  head.appendChild(heading);
+  section.appendChild(head);
+  const card = doc.createElement('article');
+  card.setAttribute('data-question-bead', 'sample');
+  section.appendChild(card);
+  const elsewhere = doc.createElement('input');
+  doc.body.appendChild(elsewhere);
+  const ctrl = loadTriageModule().createTriageActionsController({
+    document: doc,
+    fetch: async () => ({ status: 503, ok: false, text: async () => '' }),
+  });
+  ctrl.toggleInlineClose('questions', 'sample');
+  const [input] = doc.querySelectorAll('[data-close-reason-input]');
+  const [confirm] = doc.querySelectorAll('[data-close-confirm]');
+  input.value = 'Separate draft';
+  input.dispatch('input');
+
+  // Activity retired the old issuance, retaining only the independent panel.
+  card.removeAttribute('data-question-bead');
+  card.setAttribute('data-close-draft-only', '1');
+  const replacement = doc.createElement('article');
+  replacement.setAttribute('data-question-bead', 'sample');
+  section.appendChild(replacement);
+  confirm.click();
+  // A browser drops focus to the body when the focused Confirm is disabled.
+  doc.activeElement = doc.body;
+  await flushMicrotasks();
+  assert.equal(input.disabled, false);
+  assert.equal(confirm.disabled, false);
+  assert.match(card.textContent, /HTTP 503/);
+  assert.equal(ctrl.getOpenDraft('questions', 'sample').reason, 'Separate draft');
+  assert.equal(replacement.childNodes.length, 0);
+  assert.equal(doc.activeElement, input, 'recoverable error returns focus to the reason');
+
+  // A second failure must not take focus from wherever the operator went.
+  confirm.click();
+  elsewhere.focus();
+  await flushMicrotasks();
+  assert.match(card.textContent, /HTTP 503/);
+  assert.equal(doc.activeElement, elsewhere);
+
+  // Escape dismisses the draft-only shell. Its Close trigger left with the
+  // answered question, so focus lands on the questions heading.
+  input.dispatch('keydown', { key: 'Escape' });
+  assert.equal(ctrl.hasOpenClose(), false);
+  assert.equal(card.parentNode, null);
+  assert.equal(replacement.parentNode, section);
+  assert.equal(replacement.childNodes.length, 0);
+  assert.equal(doc.activeElement, heading);
+  assert.equal(heading.tabIndex, -1);
+});
+
 test('self-host WebAuthn inline Close requests target-bound assertion options and posts signed assertion', async () => {
   const api = loadTriageModule();
   const doc = new MockDoc();
