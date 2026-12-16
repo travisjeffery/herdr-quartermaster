@@ -132,16 +132,30 @@
     if (!active(s) || fresh.task !== s.task) return;
     const {scrollX, scrollY} = window;
     reconcileCard(s, fresh);
-    for (const row of rows(document).filter(r => r.dataset.goalRow === s.task)) {
-      const next = fresh.row;
+    const next = fresh.row;
+    const closed = fresh.closed === true || next?.state === 'closed';
+    const matching = rows(document).filter(r => r.dataset.goalRow === s.task);
+    const origin = s.marker.closest('[data-goal-row]');
+    if (closed) document.dispatchEvent(new CustomEvent('qm-task-closed', {detail: s.task}));
+    for (const row of matching) {
       if (!next || !fresh.groups?.includes(group(row))) {
         const parent = row.closest('[data-goal-group]');
-        row.remove();
+        const draft = row.querySelector('[data-inline-close-panel]');
+        if (!closed && draft) {
+          // This task left the filter or page. Keep its independent editor
+          // mounted, not the stale row, worker controls or answered marker.
+          row.removeAttribute('data-goal-row');
+          row.dataset.activityCloseDraft = s.task;
+          row.replaceChildren(el('p', 'Task left this view. Your close draft is unchanged.'), draft);
+          parent.before(row);
+          if (row === origin) s.focus = draft.querySelector('input');
+        } else row.remove();
         if (parent && !parent.querySelector('[data-goal-row]')) parent.remove();
         continue;
       }
       const summary = row.querySelector('.ga-row-summary');
-      if (row.contains(s.marker)) s.focus = summary;
+      if (row === origin) s.focus = summary;
+      if (closed) continue;
       const head = summary.querySelector('.taskhead');
       (head.querySelector('h4 a') || head.querySelector('h4')).textContent = next.title;
       head.querySelector('.state').textContent = next.state;

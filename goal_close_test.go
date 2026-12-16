@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
@@ -31,6 +32,27 @@ func TestGoalCloseExistingLists(t *testing.T) {
 	}
 }
 
+func TestGoalCloseFilteredRowStatus(t *testing.T) {
+	for _, status := range []string{StatusInProgress, StatusClosed} {
+		base := cachedInboxBase{activity: goalSources{beads: []Bead{
+			{ID: "sample", Status: status}, {ID: "other", Status: StatusClosed},
+		}}}
+		base.activity.once.Do(func() {})
+		rec := httptest.NewRecorder()
+		base.writeGoalRow(rec, goalRequestFromScope("attention"), "sample")
+		var fresh struct {
+			Row    *goalRowUpdate
+			Closed bool
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &fresh); err != nil {
+			t.Fatal(err)
+		}
+		if fresh.Row != nil || fresh.Closed != (status == StatusClosed) {
+			t.Errorf("filtered %s: %+v", status, fresh)
+		}
+	}
+}
+
 // Exercise the embedded templates and scripts with a snapshot that never
 // reads a store. The optional browser receives only these pages over stdin.
 func TestGoalCloseCards(t *testing.T) {
@@ -50,7 +72,8 @@ func TestGoalCloseCards(t *testing.T) {
 		Options:  []inboxQuestionOption{{Number: 1, Label: "First", Path: "/tap/sample-first"}},
 		FreeText: &inboxFreeTextLink{Path: "/tap/sample-text"}}
 	other := inboxQuestion{Bead: "sample-other", Question: "Choose a font", Tappable: true, Kind: "free_text",
-		FreeText: &inboxFreeTextLink{Path: "/tap/sample-other"}}
+		ReviewRevision: "pk1-" + strings.Repeat("a", 64),
+		FreeText:       &inboxFreeTextLink{Path: "/tap/sample-other"}}
 	p := inboxPrompt{Bead: q.Bead, Options: []inboxPromptOption{{Number: 1, Label: "Inspect", Path: "/tap/sample-prompt"}}}
 	plans := []inboxPlan{{Bead: q.Bead, ApprovePath: "/desk/plan/sample"}}
 	base := cachedInboxBase{activity: goalSources{beads: beads}, snap: inboxSnapshot{
@@ -60,8 +83,9 @@ func TestGoalCloseCards(t *testing.T) {
 	}}
 	base.activity.once.Do(func() {
 		base.activity.history = map[string][]goalMark{
-			q.Bead:     {{Kind: "decision", Label: "Decision", Context: q.Question}},
-			other.Bead: {{Kind: "decision", Label: "Decision", Context: other.Question}},
+			q.Bead: {{Kind: "decision", Label: "Decision", Context: q.Question}},
+			other.Bead: {{Kind: "decision", Label: "Decision", Context: other.Question,
+				Review: &goalDecisionReview{Kind: "marked-question", Revision: other.ReviewRevision}}},
 		}
 	})
 	ensureTapStaticAssets()

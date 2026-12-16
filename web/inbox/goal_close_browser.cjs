@@ -15,10 +15,26 @@ async function exercise(browser, mobile) {
   page.on('pageerror', err => errors.push(err.message));
   page.on('console', msg => { if (/content security policy/i.test(msg.text())) errors.push('CSP'); });
   await page.addInitScript(() => localStorage.setItem('qm_inbox_layout_v1', 'inbox'));
-  let reject = false, pending, snapshot;
+  let reject = false, pending, snapshot, fresh;
+  const marked = 'sample-other', revision = 'pk1-' + 'a'.repeat(64), path = '/tap/sample.answer';
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
+    if (fresh && url.pathname === '/desk.json') {
+      return route.fulfill({json: {questions: [{bead: marked, review_revision: revision,
+        tappable: true, free_text: {path}}]}});
+    }
+    if (fresh && url.pathname === path) {
+      if (req.method() === 'POST') return route.fulfill({
+        headers: {'X-Quartermaster-Tap-Outcome': 'answered'}, json: {outcome: 'answered'}
+      });
+      return route.fulfill({contentType: 'application/vnd.quartermaster.marked-form+json',
+        json: {task: marked, revision, text: 'Choose a font', options: [], max_chars: 100}});
+    }
+    if (fresh && url.pathname === '/desk' && url.searchParams.get('activity_row') === marked) {
+      return route.fulfill({contentType: 'application/vnd.quartermaster.activity-row+json',
+        json: {task: marked, active_questions: 1, ...fresh}});
+    }
     if (req.method() === 'POST' && url.pathname === '/desk/close') {
       const data = req.postDataJSON();
       writes.push(data);
@@ -152,6 +168,73 @@ async function exercise(browser, mobile) {
   assert.ok(await last.trigger.isHidden());
   assert.equal(await page.locator('a[href^="/tap/"], #task-nudge-link, #task-plans-section').count(), 0);
   assert.equal(writes.length, 5);
+
+  // Exercise the actual answer-driven row refresh with a synthetic
+  // confirmation callback. Never use a credential or send a live answer.
+  await page.clock.install();
+  const checkRefreshResumes = async () => {
+    // The DOM can look correct while a detached draft still holds the
+    // controller's auto-refresh guard. Exercise the actual timer.
+    await page.locator('#qm-autorefresh').evaluate(box => {
+      box.checked = true;
+      box.dispatchEvent(new Event('change'));
+    });
+    await Promise.all([page.waitForEvent('load'), page.clock.fastForward(30001)]);
+  };
+  const answerWithDraft = async (scope, result) => {
+    fresh = result;
+    const url = `${origin}/desk?scope=${scope}&order=created-asc&page=1#activity`;
+    if (page.url() === url) await page.reload();
+    else await page.goto(url);
+    await page.evaluate(() => {
+      window.qmBindMarkedConfirmation = (form, status, panel) => {
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          panel.submit(form);
+        });
+        return true;
+      };
+    });
+    const draft = await open(row(marked), marked);
+    await draft.input.fill('Independent row reason');
+    await press(row(marked).getByRole('button', {name: 'Decision'}));
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('radio').check();
+    await dialog.locator('textarea').fill('Sample answer');
+    await dialog.getByRole('button', {name: /Confirm:/}).click();
+    await dialog.getByRole('heading', {name: 'Answer recorded'}).waitFor();
+    await dialog.getByRole('button', {name: 'Close', exact: true}).click();
+  };
+  await answerWithDraft('all', {groups: [''], row: {state: 'closed', title: 'Font', marks: []}});
+  assert.equal(await row(marked).locator('.state').innerText(), 'closed');
+  assert.equal(await row(marked).locator('[data-close-bead], [data-close-confirm]').count(), 0);
+  await checkRefreshResumes();
+  await answerWithDraft('attention', {groups: [], row: null, closed: true});
+  assert.equal(await page.locator('[data-close-bead="sample-other"]').count(), 0);
+  assert.equal(writes.length, 5);
+
+  await answerWithDraft('attention', {groups: [], row: null});
+  assert.equal(await row(marked).count(), 0);
+  assert.equal(await page.locator('[data-question-bead="sample-other"]').count(), 0);
+  const kept = page.locator('[data-inline-close-panel][data-close-bead="sample-other"]');
+  const reason = kept.locator('input');
+  assert.ok(await reason.evaluate(el => el === document.activeElement));
+  assert.equal(await reason.inputValue(), 'Independent row reason');
+  reject = true;
+  await press(kept.getByRole('button', {name: 'Confirm Close'}));
+  await kept.getByText('Try again later').waitFor();
+  assert.ok(await reason.isEditable());
+  assert.equal(await reason.inputValue(), 'Independent row reason');
+  await reason.fill('Corrected reason');
+  await press(kept.getByRole('button', {name: 'Confirm Close'}));
+  await kept.getByText('Try again later').waitFor();
+  await press(kept.getByRole('button', {name: 'Cancel'}));
+  assert.equal(await kept.count(), 0);
+  assert.equal(await page.locator('[data-activity-close-draft]').count(), 0);
+  assert.deepEqual(writes.slice(5), [{bead: marked, reason: 'Independent row reason'},
+    {bead: marked, reason: 'Corrected reason'}]);
+  assert.ok(await page.locator('[data-question-bead="sample-choice"]').isVisible());
+  await checkRefreshResumes();
   assert.deepEqual(errors, []);
   await page.close();
 }

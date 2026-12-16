@@ -90,8 +90,17 @@ type goalRowUpdate struct {
 func (e *cachedInboxBase) writeGoalRow(w http.ResponseWriter, r goalRequest, id string) {
 	var row *goalRowUpdate
 	var groups []string
+	var closed bool
 	switch r.Scope {
 	case "all", "attention", "in-progress", "fleet":
+		// A task can leave the current filter/page without closing. Report
+		// closure independently so a retained Close draft can't outlive it.
+		for _, b := range e.activity.beads {
+			if b.ID == id {
+				closed = b.Status == StatusClosed
+				break
+			}
+		}
 		page := makeGoalPage(r, e.activity.groupsFor(e.snap, r))
 		for _, g := range page.Groups {
 			for _, t := range g.Tasks {
@@ -118,7 +127,8 @@ func (e *cachedInboxBase) writeGoalRow(w http.ResponseWriter, r goalRequest, id 
 		Task            string         `json:"task"`
 		Groups          []string       `json:"groups"`
 		Row             *goalRowUpdate `json:"row"`
+		Closed          bool           `json:"closed,omitempty"`
 		ActiveQuestions int            `json:"active_questions"`
 		AttentionTotal  int            `json:"attention_total"`
-	}{id, groups, row, e.snap.Counts.Questions, e.snap.Counts.Total()})
+	}{id, groups, row, closed, e.snap.Counts.Questions, e.snap.Counts.Total()})
 }

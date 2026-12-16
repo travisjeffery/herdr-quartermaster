@@ -299,6 +299,8 @@
       // goal or a question with the same ID after a failed confirmation.
       if (section.startsWith('activity-')) {
         const activity = container || doc.getElementById('activity');
+        const mounted = closeDrafts.get(draftKey(section, bead))?.card;
+        if (isDescendant(mounted, activity) && findDirectInlinePanel(mounted)) return mounted;
         return findDescendantsByAttr(activity, 'data-goal-row').find((row) =>
           row.getAttribute('data-goal-row') === bead && findCloseButtonOnCard(row, section, bead));
       }
@@ -340,6 +342,12 @@
     };
 
     const removePanelFromCard = (card, section, bead) => {
+      if (card.dataset?.activityCloseDraft === bead) {
+        const focused = card.contains(doc.activeElement);
+        card.remove();
+        if (focused) doc.getElementById('activity')?.focus({ preventScroll: true });
+        return;
+      }
       const existing = findDirectInlinePanel(card);
       if (existing && card && typeof card.removeChild === 'function') {
         card.removeChild(existing);
@@ -358,6 +366,15 @@
         closeDrafts.delete(key);
       }
     };
+
+    // A row reread can observe another actor's Close. Clear the controller
+    // as well as the DOM so no ghost draft can suppress automatic refresh.
+    const markClosed = (bead) => {
+      if (!bead || closed.has(bead)) return;
+      closed.add(bead);
+      retireCloseDrafts(bead);
+    };
+    doc?.addEventListener?.('qm-task-closed', (event) => markClosed(event.detail), true);
 
     const syncEntry = (entry) => {
       if (entry && typeof entry.syncPanel === 'function') {
@@ -583,8 +600,7 @@
             return;
           }
 
-          closed.add(entry.bead);
-          retireCloseDrafts(entry.bead);
+          markClosed(entry.bead);
           if (win?.CustomEvent) {
             doc.dispatchEvent?.(new win.CustomEvent('qm-task-closed', { detail: entry.bead }));
           }
