@@ -528,6 +528,11 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		}
 	}
 	_ = hh.Run(opened.PaneID, env)
+	if kind == "claude" && host == localHost {
+		// Its hooks report what it is doing (activity_hooks.go); a remote
+		// host's worktree isn't reachable from here.
+		installWorkerActivityHooks(workdir)
+	}
 	where := opened.PaneID + onHost(host)
 	startedSummary := func() string {
 		if !role.Worktree {
