@@ -940,6 +940,10 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 		s.refuseJSON(w, http.StatusInternalServerError, "", "could not build snapshot JSON")
 		return
 	}
+	if r.URL.Path == "/desk.json" && r.URL.Query().Get("view") == "task-updates" {
+		s.writeTaskUpdates(w, r, ident, base)
+		return
+	}
 	wantGzip := acceptsGzip(r)
 	etag, payload, err := base.getOrBuildJSONWire(s, ident, wantGzip)
 	if err != nil {

@@ -343,6 +343,9 @@ func saveNotifyStatus(st notifyStatusFile) error {
 
 func configuredNotifySinks(cfg Config) []notifySink {
 	out := make([]notifySink, 0, len(cfg.Notify.Webhooks)+len(cfg.Notify.Commands))
+	if cfg.Notify.PrivateDesktop {
+		out = append(out, privateDesktopSink())
+	}
 	for i := range cfg.Notify.Webhooks {
 		w := cfg.Notify.Webhooks[i]
 		out = append(out, notifySink{
@@ -412,6 +415,9 @@ func commandTargetDisplay(c NotifyCommandConfig) string {
 }
 
 func (s notifySink) redactedTarget() string {
+	if s.Type == privateDesktopType {
+		return "local desktop (generic notice)"
+	}
 	if s.Webhook != nil {
 		return webhookTargetDisplay(*s.Webhook)
 	}
@@ -786,6 +792,9 @@ func deliverCommand(ctx context.Context, c NotifyCommandConfig, ev NotifyEnvelop
 }
 
 func deliverNotifySink(ctx context.Context, sink notifySink, ev NotifyEnvelope, env notifyEnv) notifyDeliveryResult {
+	if sink.Type == privateDesktopType {
+		return deliverPrivateDesktop(ctx, sink.Timeout, ev.Event == "test")
+	}
 	if sink.Webhook != nil {
 		return deliverWebhook(ctx, *sink.Webhook, ev, env)
 	}
@@ -1081,6 +1090,11 @@ func runNotifyJobsWithInboxURL(ctx context.Context, cfg Config, env notifyEnv, j
 				}(job)
 			default:
 				env.log("notify sink %s: skipped dispatch (concurrency limit reached)", job.Sink.Name)
+				if job.Sink.Type == privateDesktopType {
+					if err := recordNotifyOutcome(job.Sink.Name, job.AttemptAt, env.clock(), notifyDeliveryResult{State: "skipped_busy", Err: "dispatch capacity reached"}); err != nil {
+						env.log("notify status save (%s): %v", job.Sink.Name, err)
+					}
+				}
 			}
 		}
 		return
@@ -1471,6 +1485,9 @@ type notifyTestSinkResult struct {
 }
 
 func runNotifyTest(ctx context.Context, cfg Config, env notifyEnv, sinkFilter string, out io.Writer, asJSON bool) error {
+	if cfg.Notify.PrivateDesktop && !cfg.Notify.enabled() && (sinkFilter == "" || sinkFilter == privateDesktopSinkName) {
+		return errors.New("private desktop is paused; no test notice sent")
+	}
 	sinks := configuredNotifySinks(cfg)
 	if len(sinks) == 0 {
 		return errors.New("no notification sinks configured; add [[notify.webhooks]] or [[notify.commands]] to config.toml")
