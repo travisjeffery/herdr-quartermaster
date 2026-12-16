@@ -307,7 +307,7 @@ func TestFailedRunDistinctProbesVsRepeatedStepAndProbeFlag(t *testing.T) {
 	}
 
 	// --probe checks fail closed at level 5 without journaling or tripping the breaker.
-	cfg := defaultConfig()
+	cfg := strictGateConfig() // fast mode would report level 6
 	cfg.Autonomy.Level = 5
 	f := &fakeAutonomy{bead: Bead{ID: "b-probe", Status: StatusInProgress}}
 	for range 5 {
