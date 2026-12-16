@@ -57,9 +57,9 @@ func goalCompare(a, b time.Time, aid, bid string, oldest bool) int {
 	return cmp.Compare(aid, bid)
 }
 
-func projectGoalTask(b Bead, history []goalMark, dependencyBlocker string) *goalTask {
+func projectGoalTask(b Bead, history []goalMark, dependencyBlocker string, worker *inboxFleetThread) *goalTask {
 	id := b.ID
-	t := &goalTask{ID: id, Title: goalSnippet(b.Title), State: strings.ReplaceAll(b.Status, "_", " "), Created: b.CreatedAt}
+	t := &goalTask{ID: id, Title: goalSnippet(b.Title), State: strings.ReplaceAll(b.Status, "_", " "), Created: b.CreatedAt, Worker: worker}
 	if t.Title == "" {
 		t.Title = id
 	}
@@ -113,10 +113,40 @@ func projectGoalTask(b Bead, history []goalMark, dependencyBlocker string) *goal
 			t.Blocker += " · "
 		}
 		t.Blocker += dependencyBlocker
-	} else if t.Blocker == "" && b.Status == StatusBlocked {
-		t.Blocker = "Blocker not recorded"
+	}
+	if t.Blocker == "" && b.Status != StatusClosed {
+		t.Blocker = goalWorkerBlocker(worker)
+		if t.Blocker == "" && b.Status == StatusBlocked {
+			t.Blocker = "Blocker not recorded"
+		}
 	}
 	return t
+}
+
+// Prefer a specific observed wait over a generic worker/status fallback.
+func goalWorkerBlocker(w *inboxFleetThread) string {
+	if w == nil {
+		return ""
+	}
+	if q := w.QuotaWait; q != nil {
+		if label := goalSnippet(q.Label); label != "" {
+			return label
+		}
+		if reason := goalSnippet(q.Reason); reason != "" {
+			return reason
+		}
+		return "Waiting on quota"
+	}
+	if w.Group == sectionName(GroupBlocked) || w.AgentStatus == "blocked" {
+		if waiting := goalSnippet(w.Waiting); waiting != "" {
+			return waiting
+		}
+		if w.AgentStatus == "blocked" {
+			return "Worker blocked"
+		}
+		return "Blocker not recorded"
+	}
+	return ""
 }
 
 // Use the board's explicit "blocks" join. Dependency state is independent of
@@ -124,7 +154,7 @@ func projectGoalTask(b Bead, history []goalMark, dependencyBlocker string) *goal
 func goalDependencyBlockers(beads []Bead) map[string]string {
 	live := make(map[string]bool, len(beads))
 	for _, b := range beads {
-		if isValidDeskTaskID(b.ID) && b.Status != StatusClosed {
+		if b.ID != "" && b.Status != StatusClosed {
 			live[b.ID] = true
 		}
 	}
@@ -143,28 +173,29 @@ func goalDependencyBlockers(beads []Bead) map[string]string {
 }
 
 func goalGroupTasks(beads []Bead, history map[string][]goalMark, order string) []goalGroup {
-	return filteredGoalGroups(beads, history, order, goalDependencyBlockers(beads), nil)
+	return filteredGoalGroups(beads, history, order, goalDependencyBlockers(beads), nil, nil)
 }
-func filteredGoalGroups(beads []Bead, history map[string][]goalMark, order string, blockers map[string]string, keep func(*goalTask) bool) []goalGroup {
+func filteredGoalGroups(beads []Bead, history map[string][]goalMark, order string, blockers map[string]string, workers map[string]*inboxFleetThread, keep func(*goalTask) bool) []goalGroup {
 	byID := map[string]Bead{}
 	parents := map[string]bool{}
+	// Membership comes from the visible task snapshot, not the set of IDs
+	// that happen to be addressable as /desk/tasks/<id> URLs.
 	for _, b := range beads {
-		if isValidDeskTaskID(b.ID) {
-			byID[b.ID] = b
-			for _, p := range b.parentIDs() {
-				if isValidDeskTaskID(p) {
-					parents[p] = true
-				}
-			}
+		if b.ID == "" {
+			continue
+		}
+		byID[b.ID] = b
+		for _, p := range b.parentIDs() {
+			parents[p] = true
 		}
 	}
 	groups := map[string]*goalGroup{}
 	for id, b := range byID {
-		t := projectGoalTask(b, history[id], blockers[id])
+		t := projectGoalTask(b, history[id], blockers[id], workers[id])
 		if keep != nil && !keep(t) {
 			continue
 		}
-		keys := slices.DeleteFunc(b.parentIDs(), func(s string) bool { return !isValidDeskTaskID(s) })
+		keys := b.parentIDs()
 		if len(keys) == 0 && parents[id] {
 			keys = []string{id}
 		}

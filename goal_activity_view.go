@@ -113,16 +113,7 @@ func (src *goalSources) groupsFor(s inboxSnapshot, r goalRequest) []goalGroup {
 	for i := range s.Fleet {
 		workers[s.Fleet[i].Bead] = &s.Fleet[i]
 	}
-	return filteredGoalGroups(src.beads, src.history, r.Order, src.dependencyBlockers(), func(t *goalTask) bool {
-		t.Worker = workers[t.ID]
-		if w := t.Worker; w != nil && t.Blocker == "" && (w.Group == sectionName(GroupBlocked) || w.AgentStatus == "blocked" || w.QuotaWait != nil) {
-			t.Blocker = "Worker blocked"
-			if w.QuotaWait != nil {
-				t.Blocker = goalSnippet(w.QuotaWait.Label)
-			} else if w.Waiting != "" {
-				t.Blocker = goalSnippet(w.Waiting)
-			}
-		}
+	return filteredGoalGroups(src.beads, src.history, r.Order, src.dependencyBlockers(), workers, func(t *goalTask) bool {
 		switch r.Scope {
 		case "attention":
 			return t.Blocker != ""
