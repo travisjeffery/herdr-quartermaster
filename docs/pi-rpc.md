@@ -671,9 +671,12 @@ not copied into worker.json.
 Records are limited to 16 MiB, prompt text to 1 MiB, simultaneous local client
 handlers to 16, and pipe writes/command responses to 15 seconds each. Writes
 honor backpressure; write errors stop the transport because a partial record
-cannot safely be followed by another command. Malformed/oversized stdout,
-partial EOF, disk-write failures and child exit stop the worker, never trigger
-a fallback launch. Clients never participate in the stdout drain. Event and
+cannot safely be followed by another command. A stdout record over 16 MiB
+that starts with its type (a run's `agent_end`, a huge tool result) is
+replaced by a small stand-in carrying its type, request and tool call ids and
+`quartermaster_oversized` (its size); an oversized response fails its request.
+Malformed stdout, an oversized record without a type, partial EOF, disk-write
+failures and child exit stop the worker, never trigger a fallback launch. Clients never participate in the stdout drain. Event and
 session logs grow on disk; [explicit offline event retention](pi-rpc-maintenance.md)
 never expires saved sessions or receipts. `output` is a legacy raw snapshot of
 completed assistant text. Use `view`/`history`/`feed` for the bounded, normalized

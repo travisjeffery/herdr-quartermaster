@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/testleak"
 )
 
 // TestMain points every directory this tool could touch at a scratch home, so
@@ -22,6 +24,9 @@ import (
 // configBase prefers XDG_CONFIG_HOME, and an unisolated migration test
 // once moved a live config dir. Tests that need other dirs set their own.
 func TestMain(m *testing.M) {
+	// First, so a killed run's supervisors and postgres clusters do not
+	// outlive it; see internal/testleak.
+	stopLeakWatch := testleak.Start()
 	// Protocol fixtures are already isolated by their parent test. Avoid
 	// replacing their private supervisor state, or writing Go's PASS to RPC.
 	if os.Getenv("QM_FORK_SUPERVISOR") == "1" && os.Getenv("QM_RPC_CHILD") != "1" {
@@ -40,6 +45,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	testleak.Track(home)
 	os.Setenv("HOME", home)
 	os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	os.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
@@ -67,6 +73,7 @@ func TestMain(m *testing.M) {
 	closeRuntimeStores()
 	os.RemoveAll(home)
 	cleanupTmp()
+	stopLeakWatch()
 	os.Exit(code)
 }
 
@@ -927,4 +934,14 @@ func TestDeskAck(t *testing.T) {
 	if after := snapshotTree(t, inboxDir()); !maps.Equal(after, inbox) {
 		t.Fatalf("inbox changed: %v, was %v", after, inbox)
 	}
+}
+
+// trackedShortTempDir is mkShortTempDir for a test, with the dir tracked so a
+// killed run still stops the postgres cluster in it and removes it.
+func trackedShortTempDir(prefix string, port int) (string, error) {
+	dir, err := mkShortTempDir(prefix, port)
+	if err == nil {
+		testleak.Track(dir)
+	}
+	return dir, err
 }

@@ -47,6 +47,12 @@ Layer 2 callers (`QUARTERMASTER_LAYER=exec`) are refused all `quartermaster desk
   - Conflicting payload for an existing `input_id` is rejected with `conflict` (`409 Conflict`).
   - Process crash or Pi exit while an input is `inflight` or `accepted` transitions it to `uncertain` (recording read-only `session_confirmed` provenance) and holds it for explicit reconciliation (`inputs` / `reconcile`) without ever automatically re-sending it to the model.
 
+## Steering a running turn
+
+A message sent while the desk is in a turn is steered into that turn: pi delivers it after the current tool calls, before the next model call, so it reaches the model in seconds and is answered in that turn's reply. A message starting with `/` waits for the turn instead, since pi would expand it. `/queue <text>` in attach also waits for the turn to end, and `/stop` stops the current turn (never the daemon).
+
+The daemon counts a steer as delivered when pi's `queue_update` shows it has left the steering queue, and completes the input with the turn. If the turn ends first, the daemon takes the steer back with `clear_queue` and sends it as a new prompt. A steer whose fate is unknown is held as uncertain, never resent. `[desk] queue_input = true` turns steering off.
+
 ## CLI commands and opt-in config
 
 All commands require operator authority (refused under `QUARTERMASTER_LAYER=exec`):
@@ -75,6 +81,8 @@ Optional `[desk]` settings in `config.toml` (defaults shown):
 [desk]
 daemon = false
 context_headroom_tokens = 0
+compact_at_tokens = 0  # 0: compact between turns past 100000 context tokens; negative: leave it to pi
+queue_input = false    # true: hold messages sent during a turn until it ends (no steering)
 inbox_socket = false
 keybinds = "emacs"     # "emacs" (default), "vim", or "default"
 responses_only = true  # true (default): hide thinking & tool activity on startup; false: opt in to full activity

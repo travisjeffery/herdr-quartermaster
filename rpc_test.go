@@ -465,3 +465,39 @@ func TestRPCUnknownReceiptAndDialogFailClosed(t *testing.T) {
 		t.Fatalf("dialog response: %s", events)
 	}
 }
+
+func TestRPCOversizedRecordsBecomeStubs(t *testing.T) {
+	t.Parallel()
+	big := strings.Repeat("y", 300<<10)
+	input := `{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","result":"` + big + `"}` + "\n" +
+		`{"type":"response","id":"req-7","command":"get_messages","success":true,"data":"` + big + `"}` + "\n" +
+		`{"type":"agent_settled"}` + "\n"
+	var got []map[string]any
+	err := readRPCFrames(strings.NewReader(input), 256<<10, rpcOversizedStub, func(b []byte) error {
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			return err
+		}
+		got = append(got, m)
+		return nil
+	})
+	if !errors.Is(err, io.EOF) || len(got) != 3 {
+		t.Fatalf("records = %v, err = %v", got, err)
+	}
+	if got[0]["type"] != "tool_execution_end" || got[0]["toolCallId"] != "call-1" || got[0]["quartermaster_oversized"] == nil {
+		t.Fatalf("tool stub = %v", got[0])
+	}
+	if got[1]["type"] != "response" || got[1]["id"] != "req-7" || got[1]["command"] != "get_messages" || got[1]["success"] != false {
+		t.Fatalf("response stub = %v", got[1])
+	}
+	if got[2]["type"] != "agent_settled" {
+		t.Fatalf("record after stubs = %v", got[2])
+	}
+	// No recognizable type: still an error, and so is the default reader.
+	if err := readRPCFrames(strings.NewReader(strings.Repeat("x", 300<<10)+"\n"), 256<<10, rpcOversizedStub, func([]byte) error { return nil }); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("untyped oversized record accepted: %v", err)
+	}
+	if err := readRPCFrames(strings.NewReader(input), 256<<10, nil, func([]byte) error { return nil }); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("default reader accepted an oversized record: %v", err)
+	}
+}

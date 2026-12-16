@@ -198,6 +198,12 @@ type deskDaemonOptions struct {
 	StartTimeout       time.Duration
 	HeartbeatPeriod    time.Duration
 	ListenDeskInbox    bool
+	// CompactAt is the context size, in tokens, past which the daemon asks
+	// pi to compact between turns; 0 leaves compaction to pi.
+	CompactAt int
+	// SteerInput steers a message sent during a turn into that turn
+	// (desk_steer.go) instead of holding it until the turn settles.
+	SteerInput bool
 }
 
 func (o deskDaemonOptions) withDefaults() deskDaemonOptions {
@@ -259,6 +265,8 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 		Env:             deskDaemonEnv(cfg),
 		Dir:             dir,
 		ListenDeskInbox: cfg.Desk.InboxSocket,
+		CompactAt:       piCompactBudget(cfg.Desk.CompactAtTokens),
+		SteerInput:      !cfg.Desk.QueueInput,
 	}, nil
 }
 
@@ -374,6 +382,11 @@ type deskDaemon struct {
 	settledAtSend   int64
 	activeTools     map[string]bool
 	compacting      bool
+	compactor       piCompactor
+	compactSample   int64 // the settled turn whose context was last sampled
+	steer           deskSteer
+	steered         []string          // inputs delivered into the running turn
+	inputModes      map[string]string // queued input id -> mode ("queue")
 	dialogs         int
 	activity        uint64
 	wakePending     string
@@ -554,6 +567,8 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 
 	s := &deskDaemon{
 		opts:           opts,
+		compactor:      piCompactor{budget: opts.CompactAt},
+		inputModes:     map[string]string{},
 		stream:         stream,
 		stderr:         stderr,
 		transcript:     transcript,
@@ -1010,6 +1025,11 @@ func (s *deskDaemon) reconcileInputsOnStartup() error {
 	}
 	s.mu.Lock()
 	s.inputQueue = append(s.inputQueue, queue...)
+	for _, rec := range records {
+		if rec.State == DeskInputAdmitted && rec.Mode != "" {
+			s.inputModes[rec.InputID] = rec.Mode
+		}
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -1075,6 +1095,15 @@ func (s *deskDaemon) admitInput(inputID, clientID, text string) (DeskInputRecord
 }
 
 func (s *deskDaemon) admitInputWithAttachments(inputID, clientID, text string, attachmentIDs []string) (DeskInputRecord, bool, error) {
+	return s.admitInputWithMode(inputID, clientID, text, attachmentIDs, "")
+}
+
+// admitInputWithMode admits an input; mode "queue" holds it until the
+// running turn settles instead of steering it in.
+func (s *deskDaemon) admitInputWithMode(inputID, clientID, text string, attachmentIDs []string, mode string) (DeskInputRecord, bool, error) {
+	if mode != "" && mode != deskInputModeQueue {
+		return DeskInputRecord{}, false, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: fmt.Sprintf("unknown input mode %q (want queue or none)", mode)}
+	}
 	inputID = strings.TrimSpace(inputID)
 	clientID = strings.TrimSpace(clientID)
 	if err := validDeskInputID(inputID); err != nil {
@@ -1134,6 +1163,7 @@ func (s *deskDaemon) admitInputWithAttachments(inputID, clientID, text string, a
 		State:         DeskInputAdmitted,
 		Generation:    gen,
 		SessionID:     sid,
+		Mode:          mode,
 		AdmittedAt:    now,
 		UpdatedAt:     now,
 	}
@@ -1166,6 +1196,9 @@ func (s *deskDaemon) admitInputWithAttachments(inputID, clientID, text string, a
 		return rec, false, nil
 	}
 	s.inputQueue = append(s.inputQueue, rec.InputID)
+	if mode != "" {
+		s.inputModes[rec.InputID] = mode
+	}
 	s.signal()
 	s.mu.Unlock()
 	return rec, false, nil
@@ -1301,9 +1334,19 @@ func (s *deskDaemon) pumpStep() bool {
 
 	now := time.Now()
 	s.mu.Lock()
-	if s.stopping || s.rotating || s.busy || s.inflightInputID != "" || s.activeInputID != "" || s.meta.Phase != deskDaemonPhaseIdle {
+	if s.stopping || s.rotating || s.busy || s.compacting || s.inflightInputID != "" || s.activeInputID != "" || s.meta.Phase != deskDaemonPhaseIdle {
+		id := s.steerCandidateLocked()
 		s.mu.Unlock()
+		if id != "" {
+			return s.steerInput(id)
+		}
 		return false
+	}
+	if s.steer.inputID != "" {
+		// The turn settled with a steer not seen delivered.
+		s.mu.Unlock()
+		s.reconcileSteer()
+		return true
 	}
 	// Model-free wakeups drain between turns without prompting Pi, respecting
 	// exponential backoff after transient errors so inputs are never starved.
@@ -1324,6 +1367,10 @@ func (s *deskDaemon) pumpStep() bool {
 		}
 		s.mu.Unlock()
 		return s.drainWake(ackStr, pending, gen, sid)
+	}
+	if s.compactDueLocked(now) {
+		s.mu.Unlock()
+		return false
 	}
 	if len(s.inputQueue) == 0 {
 		s.mu.Unlock()
@@ -1583,7 +1630,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 
 	// Acquire inputMu before mu for lifecycle records that mutate input state
 	// to uphold the global lock order (admission -> inputMu -> mu -> stream.mu).
-	needsInputLock := rec.Type == "agent_settled" || (rec.Type == "response" && rec.Command == "prompt")
+	needsInputLock := rec.Type == "agent_settled" || rec.Type == "queue_update" || (rec.Type == "response" && rec.Command == "prompt")
 	if needsInputLock {
 		s.inputMu.Lock()
 		defer s.inputMu.Unlock()
@@ -1800,6 +1847,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 
 	case "queue_update":
 		s.activity++
+		s.observeSteerQueueLocked(raw, now)
 
 	case "agent_settled":
 		s.activity++
@@ -1817,6 +1865,10 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 			s.completeInputLocked(s.activeInputID, turnID, now)
 			s.activeInputID = ""
 		}
+		for _, id := range s.steered {
+			s.completeInputLocked(id, turnID, now)
+		}
+		s.steered = nil
 		s.phaseLocked()
 		s.signal()
 		if err := s.saveLocked(); err != nil {
@@ -2130,4 +2182,40 @@ func (s *deskDaemon) writeTranscriptLocked(raw []byte, now time.Time) error {
 	_ = s.transcript.Close()
 	s.transcript = f
 	return nil
+}
+
+// compactDueLocked samples the context once per settled turn and, past the
+// budget, asks pi to compact before the next input. It reports whether a
+// compaction started; compaction_end or the call's return signals the pump.
+// It drops s.mu while asking pi for the context size.
+func (s *deskDaemon) compactDueLocked(now time.Time) bool {
+	if s.compactor.budget <= 0 || s.proc == nil || s.compactSample == s.settled || s.settled == 0 {
+		return false
+	}
+	s.compactSample = s.settled
+	p, epoch, sid, file := s.proc, s.settled, s.meta.SessionID, s.meta.SessionFile
+	s.mu.Unlock()
+	u, ok := piContextTokens(p, sid, file)
+	s.mu.Lock()
+	if !ok || s.proc != p || s.settled != epoch || s.busy || s.compacting || s.inflightInputID != "" || s.activeInputID != "" || s.meta.Phase != deskDaemonPhaseIdle {
+		return false
+	}
+	if !s.compactor.due(*u.Tokens, now) {
+		return false
+	}
+	s.compacting = true
+	s.compactor.lastAt = now
+	go func() {
+		after, err := requestPiCompact(p, piCompactTimeout, deskCompactInstructions)
+		s.mu.Lock()
+		if err == nil {
+			s.compactor.lastAfter = after
+		}
+		if s.proc == p {
+			s.compacting = false
+		}
+		s.mu.Unlock()
+		s.signal()
+	}()
+	return true
 }

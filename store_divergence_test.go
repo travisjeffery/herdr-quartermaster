@@ -326,7 +326,7 @@ func TestStoreDivergenceEndToEndCLI(t *testing.T) {
 
 func TestStoreDivergenceRefusesUnmarkedForeignCluster(t *testing.T) {
 	bins := requireLocalPostgres(t)
-	root, err := mkShortTempDir("qmfdiv", storeDefaultPort)
+	root, err := trackedShortTempDir("qmfdiv", storeDefaultPort)
 	if err != nil {
 		t.Fatalf("mkShortTempDir: %v", err)
 	}

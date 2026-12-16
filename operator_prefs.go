@@ -644,11 +644,50 @@ func formatOperatorPrefsForTurn(prefs OperatorPrefs) string {
 	return b.String()
 }
 
+// formatOperatorPrefsUnchanged is the one-line stand-in for the preferences
+// block when pi already holds this exact block in context: the full block is
+// about 4k characters, and re-sending it on every wake kept one copy per wake
+// in context until the next compaction. "" when no preference files exist.
+func formatOperatorPrefsUnchanged(prefs OperatorPrefs) string {
+	if !prefs.HasAnyFile() {
+		return ""
+	}
+	head, _ := json.Marshal(struct {
+		Hash      string `json:"hash"`
+		ReadOnly  bool   `json:"read_only"`
+		Unchanged bool   `json:"unchanged"`
+	}{prefs.ShortHash(), true, true})
+	return fmt.Sprintf("%s %s\nOperator preferences unchanged: the latest full copy with this hash still applies.\n", coordinatorExecOperatorPrefsTag, head)
+}
+
+// fullOperatorPrefsHash is the short hash of the full preferences block a
+// prompt carries, or "" if it carries none or only the unchanged marker.
+func fullOperatorPrefsHash(text string) string {
+	for line := range strings.Lines(text) {
+		raw, ok := strings.CutPrefix(line, coordinatorExecOperatorPrefsTag+" ")
+		if !ok {
+			continue
+		}
+		var head struct {
+			Hash      string `json:"hash"`
+			Unchanged bool   `json:"unchanged"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &head) != nil || head.Unchanged {
+			return ""
+		}
+		return head.Hash
+	}
+	return ""
+}
+
 // appendOperatorPrefsPrompt appends the freshly reloaded read-only operator
 // preferences block to a coordinator prompt while keeping the prompt's opening
 // structured tag line intact.
 func appendOperatorPrefsPrompt(base string, prefs OperatorPrefs) string {
-	block := formatOperatorPrefsForTurn(prefs)
+	return appendOperatorPrefsBlock(base, formatOperatorPrefsForTurn(prefs))
+}
+
+func appendOperatorPrefsBlock(base, block string) string {
 	if block == "" {
 		return base
 	}
