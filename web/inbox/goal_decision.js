@@ -83,6 +83,8 @@
       if (draft) {
         // This separate Close operation isn't the answered question. Keep
         // its original nodes/listeners, but retire the card and all tap links.
+        card.dataset.activityCloseDraft = s.task;
+        card.classList.remove('hidden');  // no longer subject to the active question filter
         card.removeAttribute('data-question-bead');
         card.removeAttribute('data-question-revision');
         card.removeAttribute('data-filter-item');
@@ -126,23 +128,43 @@
     if (removed)
       activity.querySelector('[data-filter-search="questions"]')?.dispatchEvent(new Event('input'));
   };
+  // A posting dialog cannot be dismissed by Close. Keep its answer outcome,
+  // but don't let a racing row read restore the task or stale counts.
+  document.addEventListener('qm-task-closed', ({detail: id}) => {
+    if (current?.posting && current.task === id) current.taskClosed = true;
+  });
   const refresh = async s => {
+    if (s.taskClosed) return;
     const url = new URL(location.href);
     url.searchParams.set('activity_row', s.task);
     const fresh = await (await get(url.pathname + url.search, rowMedia, s)).json();
-    if (!active(s) || fresh.task !== s.task) return;
+    if (!active(s) || s.taskClosed || fresh.task !== s.task) return;
     const {scrollX, scrollY} = window;
     reconcileCard(s, fresh);
-    for (const row of rows(document).filter(r => r.dataset.goalRow === s.task)) {
-      const next = fresh.row;
+    const next = fresh.row;
+    const closed = fresh.closed === true || next?.state === 'closed';
+    const matching = rows(document).filter(r => r.dataset.goalRow === s.task);
+    const origin = s.marker.closest('[data-goal-row]');
+    if (closed) document.dispatchEvent(new CustomEvent('qm-task-closed', {detail: s.task}));
+    for (const row of matching) {
       if (!next || !fresh.groups?.includes(group(row))) {
         const parent = row.closest('[data-goal-group]');
-        row.remove();
+        const draft = row.querySelector('[data-inline-close-panel]');
+        if (!closed && draft) {
+          // This task left the filter or page. Keep its independent editor
+          // mounted, not the stale row, worker controls or answered marker.
+          row.removeAttribute('data-goal-row');
+          row.dataset.activityCloseDraft = s.task;
+          row.replaceChildren(el('p', 'Task left this view. Your close draft is unchanged.'), draft);
+          parent.before(row);
+          if (row === origin) s.focus = draft.querySelector('input');
+        } else row.remove();
         if (parent && !parent.querySelector('[data-goal-row]')) parent.remove();
         continue;
       }
       const summary = row.querySelector('.ga-row-summary');
-      if (row.contains(s.marker)) s.focus = summary;
+      if (row === origin) s.focus = summary;
+      if (closed) continue;
       const head = summary.querySelector('.taskhead');
       (head.querySelector('h4 a') || head.querySelector('h4')).textContent = next.title;
       head.querySelector('.state').textContent = next.state;

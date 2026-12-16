@@ -5,7 +5,8 @@
   const DESK_CSRF_HEADER = 'X-Quartermaster-Desk';
   const DESK_CSRF_VALUE = '1';
   const NOTE_MAX_CHARS = 2000;
-  const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+  // Reject ASCII controls except tab, line feed and carriage return.
+  const CONTROL_CHAR_RE = /[^\t\n\r\x20-\x7e\u0080-\uffff]/;
 
   const cleanText = (v) => (typeof v === 'string' ? v.trim() : '');
 
@@ -166,8 +167,8 @@
   };
 
   const createTaskDetailController = (options = {}) => {
-    const doc = options.document || (typeof document !== 'undefined' ? document : null);
-    const win = options.window || (typeof window !== 'undefined' ? window : root);
+    const doc = options.document || (typeof document === 'undefined' ? null : document);
+    const win = options.window || (typeof window === 'undefined' ? root : window);
     const shell = doc?.getElementById?.('qm-shell');
     const taskId = cleanText(options.taskId || shell?.getAttribute?.('data-task-id'));
     if (!doc || !shell || !taskId) return null;
@@ -355,6 +356,7 @@
       }
     };
 
+    let closed = false;
     const applySnapshotUpdate = (snap) => {
       if (!snap || typeof snap !== 'object') return;
       taskLinkResolver?.seedFromSnapshot?.(snap);
@@ -384,9 +386,17 @@
             dom.closeReasonText = span;
           }
         }
-        if (dom.closeBtn && (!snap.can_close || cleanText(t.status) === 'closed')) {
-          dom.closeBtn.classList?.add?.('hidden');
-          dom.closeBtn.disabled = true;
+        closed = cleanText(t.status) === 'closed';
+        if (dom.closeBtn) {
+          const disabled = closed || snap.can_close !== true;
+          dom.closeBtn.classList.toggle('hidden', disabled);
+          dom.closeBtn.disabled = disabled;
+          if (disabled) triageActions?.retireCloseDrafts(taskId);
+        }
+        if (closed) {
+          for (const id of ['task-question-section', 'task-prompt-section', 'task-plans-section', 'task-nudge-link']) {
+            doc.getElementById(id)?.remove();
+          }
         }
       }
       if (Array.isArray(snap.notes)) {
@@ -400,7 +410,7 @@
       }
     };
 
-    const refreshTaskSnapshot = async () => {
+    const refreshTaskSnapshot = async (manual = false) => {
       if (!fetchFn) return null;
       try {
         const resp = await fetchFn(`/desk/tasks/${encodeURIComponent(taskId)}.json`, {
@@ -413,12 +423,22 @@
           showNotice('Session locked (401) — reload to unlock with passkey.', 'err');
           return null;
         }
-        if (!resp.ok) return null;
+        if (!resp.ok) throw new Error('Task refresh failed');
         const raw = await resp.text();
         const body = JSON.parse(raw);
+        // A late read must never undo a confirmed Close. A failed or partial
+        // refresh is not evidence that an open draft lost eligibility.
+        if (body?.task?.id !== taskId || !cleanText(body.task.status) ||
+            typeof body.can_close !== 'boolean') throw new Error('Incomplete task snapshot');
+        if (closed && body.task.status !== 'closed') return null;
         applySnapshotUpdate(body);
+        if (manual) {
+          if (closed) showNotice('Task is closed.');
+          else showNotice(body.can_close ? 'Task status and notes refreshed.' : 'Close unavailable.');
+        }
         return body;
       } catch {
+        if (manual && !closed) showNotice('Could not refresh. Your close draft is unchanged.', 'err');
         return null;
       }
     };
@@ -447,20 +467,10 @@
           window: win,
           fetch: fetchFn,
           onClosed: (body) => {
-            if (dom.statusBadge) {
-              dom.statusBadge.textContent = 'closed';
-              dom.statusBadge.className = 'tag ok';
-            }
-            if (dom.closeBtn) {
-              dom.closeBtn.classList?.add?.('hidden');
-              dom.closeBtn.disabled = true;
-            }
-            if (body?.reason) {
-              applySnapshotUpdate({
-                can_close: false,
-                task: { status: 'closed', close_reason: body.reason },
-              });
-            }
+            applySnapshotUpdate({
+              can_close: false,
+              task: { status: 'closed', close_reason: body.reason },
+            });
             refreshTaskSnapshot();
           },
           onUnauthorized: () => {
@@ -472,6 +482,15 @@
         })
       : null;
     triageActions?.hydrateFromDOM?.();
+
+    // During an inline Close, refresh in place rather than navigating away
+    // from the operator's reason. Never persist drafts in browser storage.
+    doc.getElementById('task-refresh')?.addEventListener('click', (ev) => {
+      if (!triageActions?.hasOpenClose() || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+      ev.preventDefault();
+      showNotice('Refreshing task status and notes…');
+      refreshTaskSnapshot(true);
+    });
 
     const requestSelfHostNoteAssertion = async (normalizedText) => {
       const nav = win?.navigator || globalThis.navigator;

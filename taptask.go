@@ -1758,7 +1758,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
           <button type="button" id="task-format-md-btn" class="desk-seg-btn active" data-task-format="markdown" aria-pressed="true" title="Render description and notes as Markdown">Markdown</button>
           <button type="button" id="task-format-raw-btn" class="desk-seg-btn" data-task-format="raw" aria-pressed="false" title="Show raw plain-text description and notes">Raw</button>
         </div>
-        <a class="btn btn-sm" href="/desk/tasks/{{.Task.ID}}">Refresh</a>
+        <a class="btn btn-sm" id="task-refresh" href="/desk/tasks/{{.Task.ID}}">Refresh</a>
         <a class="btn btn-sm" href="/desk/tasks/{{.Task.ID}}.json">JSON</a>
         {{if .Viewer.SelfHost}}<button type="button" id="qm-lock-btn" class="btn btn-sm" title="Lock this passkey session immediately">Lock</button>{{end}}
       </div>

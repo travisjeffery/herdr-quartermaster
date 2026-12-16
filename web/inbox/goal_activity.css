@@ -16,6 +16,8 @@
 .ga .ga-worker{font-size:.83rem;color:var(--muted);margin-top:.4rem}
 .ga .ga-filter-label{font-size:1.1rem;margin:1rem 0 .5rem}.ga-order label{font-size:.78rem;font-weight:600}
 .ga .group{margin-top:1.25rem}.ga .grouphead,.ga .taskhead{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.ga .ga-task-actions{display:flex;align-items:center;justify-content:flex-end;gap:.5rem;flex-wrap:wrap}
+.ga .taskhead h4{min-width:0}
 .ga .group h3{font-size:1.22rem;line-height:1.25;letter-spacing:-.015em;margin:.15rem 0}
 .ga .task{background:var(--surface);border:1px solid var(--border);border-radius:.65rem;padding:.8rem;margin:.5rem 0}
 .ga .task h4,.ga-notice h3{font-size:1rem;margin:0}.ga .task h4 a{color:inherit}.ga .state{font-size:.72rem;padding:.16rem .55rem;background:var(--surface-alt);border-radius:1rem;white-space:nowrap}

@@ -947,7 +947,7 @@ pre{margin:8px 0;padding:10px 12px;background:var(--surface-alt);border:1px soli
 .btn-danger:hover:not(:disabled){filter:brightness(1.06)}
 .btn-danger:disabled{opacity:.5;cursor:not-allowed}
 .inline-close-panel{
-  margin-top:9px;padding:9px 10px;border-radius:8px;
+  overflow-wrap:anywhere;margin-top:9px;padding:9px 10px;border-radius:8px;
   border:1px solid var(--crit);background:var(--surface-alt);
   display:flex;flex-direction:column;gap:6px;
 }
@@ -965,6 +965,10 @@ pre{margin:8px 0;padding:10px 12px;background:var(--surface-alt);border:1px soli
 .inline-close-status:empty{display:none}
 .inline-close-status.err{color:var(--crit);font-weight:600}
 .inline-close-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+@media (max-width:959px){
+  .row-close-btn,.inline-close-actions .btn,.inline-close-input{min-height:44px}
+  .inline-close-input{font-size:1rem}
+}
 
 /* Footer */
 .app-footer{

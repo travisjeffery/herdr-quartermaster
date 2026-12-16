@@ -6,7 +6,8 @@
   const CLOSE_MAX_REASON_CHARS = 500;
   const DESK_CSRF_HEADER = 'X-Quartermaster-Desk';
   const DESK_CSRF_VALUE = '1';
-  const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+  // Reject ASCII controls except tab, line feed and carriage return.
+  const CONTROL_CHAR_RE = /[^\t\n\r\x20-\x7e\u0080-\uffff]/;
 
   const cleanText = (v) => (typeof v === 'string' ? v.trim() : '');
 
@@ -250,8 +251,8 @@
   const draftKey = (section, bead) => `${cleanText(section)}:${cleanText(bead)}`;
 
   const createTriageActionsController = (options = {}) => {
-    const doc = options.document || (typeof document !== 'undefined' ? document : null);
-    const win = options.window || (typeof window !== 'undefined' ? window : root);
+    const doc = options.document || (typeof document === 'undefined' ? null : document);
+    const win = options.window || (typeof window === 'undefined' ? root : window);
     const fetchFn =
       options.fetch ||
       (typeof win?.fetch === 'function' ? win.fetch.bind(win) : globalThis.fetch);
@@ -262,6 +263,15 @@
 
     let selfHost = doc ? parseSelfHostFromDOM(doc) : false;
     const closeDrafts = new Map();
+    const closed = new Set();
+    // Drafts belong to presentations; a confirmation is exclusive to the task.
+    const isSubmitting = (bead) =>
+      [...closeDrafts.values()].some((d) => d.bead === bead && d.submitting);
+    const syncOtherDrafts = (entry) => {
+      for (const draft of closeDrafts.values()) {
+        if (draft !== entry && draft.bead === entry.bead) draft.syncPanel?.();
+      }
+    };
 
     const postJSON = async (path, payload) => {
       const resp = await fetchFn(path, {
@@ -297,6 +307,21 @@
     };
 
     const findCardFor = (section, bead, container) => {
+      // An answered question or filtered row may retain only its editor.
+      // Keep that exact panel, even if the active list has been cleared.
+      const mounted = closeDrafts.get(draftKey(section, bead))?.card;
+      if (mounted?.dataset?.activityCloseDraft === bead &&
+          isDescendant(mounted, container || doc.getElementById('activity')) &&
+          findDirectInlinePanel(mounted)) return mounted;
+      // Each goal can present the same task. Never remount on a sibling
+      // goal or a question with the same ID after a failed confirmation.
+      // Search hits are one presentation per task, outside any goal row.
+      if (section.startsWith('activity-')) {
+        const activity = container || doc.getElementById('activity');
+        const attr = section === 'activity-find' ? 'data-find-task' : 'data-goal-row';
+        return findDescendantsByAttr(activity, attr).find((row) =>
+          row.getAttribute(attr) === bead && findCloseButtonOnCard(row, section, bead));
+      }
       const scope =
         container ||
         (section === 'stale-triage'
@@ -323,6 +348,7 @@
       if (!card) return null;
       for (const btn of findDescendantsByAttr(card, 'data-close-bead')) {
         if (
+          btn.tagName === 'BUTTON' &&
           cleanText(btn.getAttribute('data-close-bead')) === bead &&
           cleanText(btn.getAttribute('data-close-section')) === section
         ) {
@@ -340,6 +366,12 @@
     };
 
     const removePanelFromCard = (card, section, bead) => {
+      if (card.dataset?.activityCloseDraft === bead) {
+        const focused = card.contains(doc.activeElement);
+        card.remove();
+        if (focused) doc.getElementById('activity')?.focus({ preventScroll: true });
+        return;
+      }
       const existing = findDirectInlinePanel(card);
       if (existing && card && typeof card.removeChild === 'function') {
         card.removeChild(existing);
@@ -351,6 +383,27 @@
       setTriggerExpanded(card, section, bead, false);
     };
 
+    const retireCloseDrafts = (bead) => {
+      for (const [key, draft] of closeDrafts) {
+        if (draft.bead !== bead) continue;
+        const card = findCardFor(draft.section, bead) || draft.card;
+        if (card) removePanelFromCard(card, draft.section, bead);
+        draft.open = false;
+        draft.card = null;
+        draft.syncPanel = null;
+        closeDrafts.delete(key);
+      }
+    };
+
+    // A row reread can observe another actor's Close. Clear the controller
+    // as well as the DOM so no ghost draft can suppress automatic refresh.
+    const markClosed = (bead) => {
+      if (!bead || closed.has(bead)) return;
+      closed.add(bead);
+      retireCloseDrafts(bead);
+    };
+    doc?.addEventListener?.('qm-task-closed', (event) => markClosed(event.detail), true);
+
     const syncEntry = (entry) => {
       if (entry && typeof entry.syncPanel === 'function') {
         entry.syncPanel();
@@ -358,7 +411,12 @@
     };
 
     const finishSubmitFailure = (entry, message, { unauthorized = false } = {}) => {
+      if (!entry.open) {
+        if (unauthorized) onUnauthorized();
+        return;
+      }
       entry.submitting = false;
+      syncOtherDrafts(entry);
       entry.statusMsg = message;
       entry.statusTone = 'err';
       const liveCard = findCardFor(entry.section, entry.bead);
@@ -382,6 +440,9 @@
       }
       if (unauthorized) {
         onUnauthorized();
+      } else if (doc.activeElement === doc.body &&
+                 (entry.section.startsWith('activity-') || entry.section === 'task-detail')) {
+        liveCard?.querySelector?.('[data-close-reason-input]')?.focus();
       }
     };
 
@@ -517,7 +578,7 @@
       const syncPanel = () => {
         const check = normalizeCloseReason(entry.reason);
         input.disabled = Boolean(entry.submitting);
-        confirmBtn.disabled = Boolean(entry.submitting) || !check.ok;
+        confirmBtn.disabled = isSubmitting(entry.bead) || !check.ok;
         confirmBtn.textContent = entry.submitting ? 'Closing…' : 'Confirm Close';
         cancelBtn.disabled = Boolean(entry.submitting);
         status.textContent = entry.statusMsg || '';
@@ -530,7 +591,7 @@
       entry.syncPanel = syncPanel;
 
       const submitClose = async () => {
-        if (entry.submitting) return;
+        if (!entry.open || entry.card !== card || isSubmitting(entry.bead)) return;
         const check = normalizeCloseReason(entry.reason);
         if (!check.ok) {
           entry.statusMsg = check.error;
@@ -543,6 +604,7 @@
         entry.statusMsg = `Closing ${entry.bead}…`;
         entry.statusTone = '';
         syncEntry(entry);
+        syncOtherDrafts(entry);
 
         try {
           let challengeId = '';
@@ -552,6 +614,7 @@
             challengeId = auth.challengeId;
             assertion = auth.assertion;
           }
+          if (!entry.open) return;
           const payload = buildCloseRequestPayload({
             bead: entry.bead,
             reason: check.reason,
@@ -575,16 +638,9 @@
             return;
           }
 
-          // Clear drafts for this bead across all sections once closed.
-          for (const [k, d] of Array.from(closeDrafts.entries())) {
-            if (d.bead === entry.bead) {
-              const liveCard = findCardFor(d.section, d.bead) || d.card;
-              if (liveCard) removePanelFromCard(liveCard, d.section, d.bead);
-              d.open = false;
-              d.card = null;
-              d.syncPanel = null;
-              closeDrafts.delete(k);
-            }
+          markClosed(entry.bead);
+          if (win?.CustomEvent) {
+            doc.dispatchEvent?.(new win.CustomEvent('qm-task-closed', { detail: entry.bead }));
           }
           const archivedSuffix =
             Number(res.body.archived_inbox) > 0
@@ -676,7 +732,7 @@
     const toggleInlineClose = (section, bead, opts = {}) => {
       const sec = cleanText(section);
       const id = cleanText(bead);
-      if (!sec || !id) return;
+      if (!sec || !id || closed.has(id)) return;
       const key = draftKey(sec, id);
       const existing = closeDrafts.get(key);
       if (existing && existing.open) {
@@ -786,7 +842,7 @@
       if (!doc) return null;
       const id = cleanText(bead);
       const sec = cleanText(section);
-      if (!id || !sec) return null;
+      if (!id || !sec || closed.has(id) || win?.qmDeskTaskLinks?.isValidTaskId?.(bead) === false) return null;
       const btn = el(doc, 'button', 'btn btn-xs row-close-btn', 'Close');
       btn.type = 'button';
       btn.setAttribute('data-close-bead', id);
@@ -900,6 +956,7 @@
       reconcileSection,
       toggleInlineClose,
       cancelInlineClose,
+      retireCloseDrafts,
       bindCloseButton,
       buildCloseButton,
       bindNudgeButton,
