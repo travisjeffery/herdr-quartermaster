@@ -83,6 +83,21 @@ const {chromium} = require('playwright');
       assert.equal(await hits.getByText(/Cedar grove/).isVisible(), true);
       assert.equal(await hits.locator('a.opt-btn').last().getAttribute('href'), '/tap/synthetic-second');
       assert.equal(await hits.locator('a[href^="/desk/plan/"]').count(), 0);
+      // Check the actual destinations without opening a confirmation.
+      const plans = hits.locator('a[href^="/desk/plan/"]');
+      const paths = () => plans.evaluateAll(links => links.map(a => a.getAttribute('href')));
+      const first = '/desk/plan/' + 'a'.repeat(64), second = '/desk/plan/' + 'b'.repeat(64);
+      await search('Plan decision');
+      assert.deepEqual(await paths(), [first, second]);
+      await search('b'.repeat(12));
+      assert.deepEqual(await paths(), [second]);
+      for (const term of ['transcript-canary', 'command-canary']) {
+        await search(term);
+        assert.equal(await hits.count(), 0);
+      }
+      await search('Continue with sample');
+      assert.equal(await hits.locator('a.opt-btn').getAttribute('href'), '/tap/synthetic-continue');
+      assert.doesNotMatch(await hits.textContent(), /transcript-canary|command-canary/);
       await page.locator('select[name=state]').selectOption('blocked');
       await page.locator('select[name=goal]').selectOption('id:guide');
       await page.locator('select[name=order]').selectOption('created-asc');

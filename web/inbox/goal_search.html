@@ -57,7 +57,7 @@
     <details class="ga-find-card" {{if eq $.Total 1}}open{{end}}><summary>{{.Label}}</summary>
       {{if eq .Kind "question"}}{{template "questionCard" (index $.Snapshot.Questions .Index)}}
       {{else if eq .Kind "parked"}}{{template "questionCard" (index $.Snapshot.ParkedQuestions .Index)}}
-      {{else if eq .Kind "prompt"}}{{template "promptCard" (index $.Snapshot.Prompts .Index)}}
+      {{else if eq .Kind "prompt"}}{{template "promptCard" ($.Prompt .Index)}}
       {{else if eq .Kind "plan"}}{{template "planCard" (index $.Snapshot.Plans .Index)}}
       {{else if eq .Kind "proposal"}}{{template "proposalCard" (index $.Snapshot.Proposals .Index)}}
       {{else if eq .Kind "ready"}}{{template "readyCard" (index $.Snapshot.ReadyToMerge .Index)}}

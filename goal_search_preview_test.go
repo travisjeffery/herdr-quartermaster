@@ -21,9 +21,12 @@ func TestGoalSearchDesk(t *testing.T) {
 	s, _, _ := newTestDeskTasksServer(t, records, nil)
 	const origin = "https://desk.example.test"
 	s.base = origin
-	b.gen, b.builtAt = s.inboxCache.gen, s.now()
-	b.stateRoot, b.stateStamp = s.inboxCache.localStateStamp()
-	s.inboxCache.entry = b
+	useFixture := func(b *cachedInboxBase) {
+		b.gen, b.builtAt = s.inboxCache.gen, s.now()
+		b.stateRoot, b.stateStamp = s.inboxCache.localStateStamp()
+		s.inboxCache.entry = b
+	}
+	useFixture(b)
 	get := func(path string) string {
 		t.Helper()
 		resp := doDeskReq(s, http.MethodGet, origin+path, nil, nil, tapPhoneAddr)
@@ -68,6 +71,27 @@ func TestGoalSearchDesk(t *testing.T) {
 			}
 		}
 		pages["/desk?order=created-asc&scope=parked"] = get("/desk?order=created-asc&scope=parked")
+		// A second snapshot exercises simultaneous decisions without putting
+		// any minted links or pane captures into the preview files.
+		decisions := searchFixture()
+		decisions.snap.Plans = []inboxPlan{
+			sampleSearchPlan("shared", strings.Repeat("a", 64), "Inspect margins"),
+			sampleSearchPlan("shared", strings.Repeat("b", 64), "Check pagination"),
+		}
+		decisions.snap.Prompts = []inboxPrompt{{
+			Bead: "shared", Lines: []string{"User: transcript-canary", "echo command-canary"},
+			Summary: "User: transcript-canary: echo command-canary",
+			Options: []inboxPromptOption{{Number: 1, Label: "Continue with sample", Path: "/tap/synthetic-continue"}},
+		}}
+		decisions.snap.Counts.Plans, decisions.snap.Counts.Prompts = 2, 1
+		tasks := map[string]Bead{"shared": records["shared"].Bead}
+		goalPlanMarks(tasks, decisions.snap.Plans, decisions.activity.history)
+		goalDecisionMarks(tasks, decisions.snap, nil, nil, decisions.activity.history)
+		useFixture(decisions)
+		for _, q := range []string{"Plan decision", short(decisions.snap.Plans[1].Digest), "Continue with sample", "transcript-canary", "command-canary"} {
+			path := "/desk?find=1&q=" + url.QueryEscape(q)
+			pages[path] = get(path)
+		}
 		raw, err := json.Marshal(pages)
 		if err != nil {
 			t.Fatal(err)

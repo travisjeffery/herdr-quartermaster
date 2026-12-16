@@ -81,18 +81,19 @@ func (e *cachedInboxBase) buildFindDocs() ([]findDoc, []findOption) {
 	blockers := src.dependencyBlockers()
 	byID := make(map[string]int, len(src.beads))
 	docs := make([]findDoc, 0, len(src.beads))
+	planLabels := make(map[[2]string]string)
 	for _, b := range src.beads {
 		if _, seen := byID[b.ID]; seen || b.ID == "" {
 			continue
 		}
 		t := projectGoalTask(b, src.history[b.ID], blockers[b.ID], workers[b.ID])
 		byID[b.ID] = len(docs)
-		docs = append(docs, findTask(b, t, parents[b.ID], titles))
+		docs = append(docs, findTask(b, t, parents[b.ID], titles, planLabels))
 	}
-	return e.addFindCards(docs, byID), goals
+	return e.addFindCards(docs, byID, planLabels), goals
 }
 
-func findTask(b Bead, t *goalTask, parent bool, labels map[string]string) findDoc {
+func findTask(b Bead, t *goalTask, parent bool, labels map[string]string, planLabels map[[2]string]string) findDoc {
 	d := findDoc{
 		id: b.ID, key: "task:" + b.ID, state: b.Status,
 		title: t.Title, titleWords: findWords(b.Title), attention: t.Blocker != "",
@@ -112,16 +113,25 @@ func findTask(b Bead, t *goalTask, parent bool, labels map[string]string) findDo
 	}
 	d.goalText = strings.Join(names, ", ")
 	for _, m := range t.Marks {
-		if m.Kind == "decision" {
-			d.decisions = append(d.decisions, m.Label+" · "+m.Context)
+		if m.Kind != "decision" {
+			continue
 		}
+		// Only a typed plan marker has a known plan-only context. Bind
+		// it to its card by task and full digest, never the display prefix.
+		if m.Review != nil && m.Review.Kind == "plan" && m.Review.Revision != "" {
+			planLabels[[2]string{b.ID, m.Review.Revision}] = m.Label + " · " + m.Context
+			continue
+		}
+		// A prompt summary or Desk notice can echo an entire pane header,
+		// including earlier conversation or a command. Only index the label.
+		d.decisions = append(d.decisions, m.Label)
 	}
 	return d
 }
 
 // Explicit allowlist of rendered labels. No notes, delivery history, command
 // or step bodies, evidence, delegation transcripts, links or action fields.
-func (e *cachedInboxBase) addFindCards(docs []findDoc, byID map[string]int) []findDoc {
+func (e *cachedInboxBase) addFindCards(docs []findDoc, byID map[string]int, planLabels map[[2]string]string) []findDoc {
 	add := func(kind string, index int, owner, label string, active bool, at time.Time, fields ...string) {
 		c := findCard{Kind: kind, Index: index, Label: label, active: active,
 			words: findWords(label + " " + strings.Join(fields, " "))}
@@ -147,7 +157,9 @@ func (e *cachedInboxBase) addFindCards(docs []findDoc, byID map[string]int) []fi
 		})
 	}
 	for i, p := range e.snap.Prompts {
-		fields := append([]string{p.Title}, p.Lines...)
+		// Lines and Summary use pane text, not an identified label.
+		// Title comes from the task; option labels come from the menu.
+		fields := []string{p.Title}
 		for _, o := range p.Options {
 			fields = append(fields, o.Label)
 		}
@@ -172,7 +184,8 @@ func (e *cachedInboxBase) addFindCards(docs []findDoc, byID map[string]int) []fi
 	questions(e.snap.Questions, "question", "Question", true)
 	questions(e.snap.ParkedQuestions, "parked", "Parked question", false)
 	for i, p := range e.snap.Plans {
-		add("plan", i, p.Bead, "Checked plan", true, p.UpdatedAt, p.Title, p.Why, p.Status)
+		marker := planLabels[[2]string{p.Bead, p.Digest}]
+		add("plan", i, p.Bead, "Checked plan", true, p.UpdatedAt, p.Title, p.Why, p.Status, p.ShortDigest, marker)
 	}
 	for i, p := range e.snap.Proposals {
 		add("proposal", i, "", "Distill proposal", true, time.Time{}, p.Summary, p.Kind, p.Signal)

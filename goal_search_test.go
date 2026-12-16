@@ -39,7 +39,7 @@ func searchFixture() *cachedInboxBase {
 	}
 	base.activity.once.Do(func() {
 		base.activity.history = map[string][]goalMark{
-			"guide-ash7": {{Kind: "decision", Label: "Decision", Context: "Illustration request", At: at}, {Kind: "reply", Context: "hidden-transcript"}},
+			"guide-ash7": {{Kind: "decision", Label: "Illustration request", Context: "hidden-marker-context", At: at}, {Kind: "reply", Context: "hidden-transcript"}},
 			"outside":    {{Kind: "decision", Label: "outside-only"}},
 		}
 	})
@@ -149,7 +149,7 @@ func TestGoalSearchVisibleLabelsOnly(t *testing.T) {
 	b.snap.Proposals = []inboxDistillProposal{{Summary: "Improve contrast", ApprovePath: "/desk/distill/synthetic/accept", SourceBeads: []string{"shared"}}}
 	b.snap.ReadyToMerge = []inboxReadyPR{{Bead: "shared", PRTitle: "Finish appendix"}}
 	b.activity.operator = []goalNotice{{Label: "Coordinator decision", Text: "Choose page size", Links: []goalReviewLink{{Label: "Use compact format", Path: "/tap/synthetic-format"}}}}
-	for _, q := range []string{"hidden-notes", "hidden-transcript", "hidden-step", "hidden-summary", "outside-only", "synthetic-first", "synthetic-proof", "synthetic-format"} {
+	for _, q := range []string{"hidden-notes", "hidden-transcript", "hidden-marker-context", "hidden-step", "hidden-summary", "outside-only", "synthetic-first", "synthetic-proof", "synthetic-format"} {
 		if p := b.findPage(findRequest(q)); p.Total != 0 || p.Hidden != 0 {
 			t.Errorf("matched non-label %q", q)
 		}
