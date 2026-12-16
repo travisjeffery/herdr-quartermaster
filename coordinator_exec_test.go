@@ -151,7 +151,13 @@ func runFakeCoordinatorPi() int {
 
 	var mu sync.Mutex
 	streaming := false
-	var followUps []string
+	var followUps, steering []string
+	queueUpdate := func() {
+		mu.Lock()
+		q := append([]string{}, steering...)
+		mu.Unlock()
+		emit(map[string]any{"type": "queue_update", "steering": q, "followUp": []string{}})
+	}
 	var runs sync.WaitGroup
 	var turn func(string)
 	turn = func(msg string) {
@@ -159,6 +165,22 @@ func runFakeCoordinatorPi() int {
 		hold(msg)
 		first, _, _ := strings.Cut(msg, "\n")
 		emit(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "content": []map[string]string{{"type": "text", "text": "ack " + first}}}})
+		// Like pi, deliver queued steers before the next model call, unless
+		// the fixture leaves them stranded for the supervisor to take back.
+		for os.Getenv("QM_FAKE_PI_STRAND_STEER") != "1" {
+			mu.Lock()
+			if len(steering) == 0 {
+				mu.Unlock()
+				break
+			}
+			next := steering[0]
+			steering = steering[1:]
+			mu.Unlock()
+			persist(next)
+			queueUpdate()
+			head, _, _ := strings.Cut(next, "\n")
+			emit(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "content": []map[string]string{{"type": "text", "text": "ack steer " + head}}}})
+		}
 		if strings.Contains(msg, "FIXTURE-OVERFLOW") {
 			emit(map[string]any{"type": "compaction_end", "reason": "overflow", "errorMessage": "compaction provider unavailable", "willRetry": false, "aborted": false})
 		}
@@ -201,6 +223,21 @@ func runFakeCoordinatorPi() int {
 				sampleID = id
 			}
 			respond(id, typ, map[string]any{"sessionId": sampleID, "sessionFile": session, "contextUsage": usage})
+		case "steer":
+			// pi queues a steer whether or not a run is going; it never
+			// starts one.
+			mu.Lock()
+			steering = append(steering, msg)
+			mu.Unlock()
+			queueUpdate()
+			respond(id, typ, map[string]any{"disposition": "queued"})
+		case "clear_queue":
+			mu.Lock()
+			cleared := steering
+			steering = nil
+			mu.Unlock()
+			queueUpdate()
+			respond(id, typ, map[string]any{"steering": cleared, "followUp": []string{}})
 		case "compact":
 			emit(map[string]any{"type": "compaction_start", "reason": "manual"})
 			respond(id, typ, map[string]any{"summary": "fixture summary", "tokensBefore": 60000, "estimatedTokensAfter": 20000})
@@ -2058,5 +2095,80 @@ func TestCoordinatorExecInboxWakeListsDelta(t *testing.T) {
 	s.opts.ReadInbox = func() ([]InboxItem, error) { return items, nil }
 	if text := s.inboxWakePrompt(cur(1), cur(5), OperatorPrefs{}); !strings.Contains(text, "file: f2.json") {
 		t.Fatalf("live wake = %q", text)
+	}
+}
+
+func steerHarness(t *testing.T, env ...string) (*execHarness, func() (steers, clears, inboxPrompts int)) {
+	t.Helper()
+	h := newExecHarness(t, env...)
+	h.opts.SteerInbox = true
+	at := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	h.opts.ReadInbox = func() ([]InboxItem, error) {
+		return []InboxItem{{Event: Event{Bead: "b-9", Kind: EventNeedsYou, Summary: "which option?", At: at}, File: "f9.json"}}, nil
+	}
+	counts := func() (steers, clears, inboxPrompts int) {
+		for _, r := range h.records() {
+			switch r["type"] {
+			case "steer":
+				steers++
+			case "clear_queue":
+				clears++
+			case "prompt":
+				if m, _ := r["message"].(string); strings.HasPrefix(m, coordinatorExecInboxTag) {
+					inboxPrompts++
+				}
+			}
+		}
+		return
+	}
+	return h, counts
+}
+
+func TestExecSteersInboxIntoRunningTurn(t *testing.T) {
+	h, counts := steerHarness(t)
+	h.start()
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "long work HOLD"})
+	mustEnqueue(t, d)
+	execEventually(t, "turn running", func() bool { return execStatus(t).Busy })
+	cursor := fmt.Sprintf("%019d", time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC).UnixNano())
+	if _, _, err := notifyCoordinatorExecInbox(cursor); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "steered", func() bool { s, _, _ := counts(); return s == 1 })
+	h.release()
+	execEventually(t, "delivered in the turn", func() bool {
+		st := execStatus(t)
+		return st.InboxThrough == cursor && !st.Busy
+	})
+	steers, clears, prompts := counts()
+	if steers != 1 || clears != 0 || prompts != 0 {
+		t.Fatalf("steers=%d clears=%d inbox prompts=%d, want 1 0 0", steers, clears, prompts)
+	}
+	for _, r := range h.records() {
+		if m, _ := r["message"].(string); r["type"] == "steer" && !strings.Contains(m, "file: f9.json") {
+			t.Fatalf("steer lacks the inbox item:\n%s", m)
+		}
+	}
+}
+
+func TestExecStrandedSteerBecomesInboxWake(t *testing.T) {
+	h, counts := steerHarness(t, "QM_FAKE_PI_STRAND_STEER=1")
+	h.start()
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "long work HOLD"})
+	mustEnqueue(t, d)
+	execEventually(t, "turn running", func() bool { return execStatus(t).Busy })
+	cursor := fmt.Sprintf("%019d", time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC).UnixNano())
+	if _, _, err := notifyCoordinatorExecInbox(cursor); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "steered", func() bool { s, _, _ := counts(); return s == 1 })
+	h.release()
+	execEventually(t, "delivered as a wake", func() bool {
+		st := execStatus(t)
+		_, _, prompts := counts()
+		return st.InboxThrough == cursor && !st.Busy && prompts == 1
+	})
+	if steers, clears, prompts := counts(); steers != 1 || clears != 1 || prompts != 1 {
+		t.Fatalf("steers=%d clears=%d inbox prompts=%d, want 1 1 1", steers, clears, prompts)
 	}
 }

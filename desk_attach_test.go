@@ -409,7 +409,22 @@ func TestDeskAttachSlashCommandsAndAuthorityWall(t *testing.T) {
 		t.Fatalf("/status action = %+v", act)
 	}
 
-	// Hard authority wall: decision/approval commands and /stop are strictly refused.
+	// /stop stops the running turn (never the daemon); /queue sends after it.
+	attachTypeKeys(m, "/stop")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionAbort {
+		t.Fatalf("/stop action = %+v", act)
+	}
+	attachTypeKeys(m, "/queue then check staging")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionSubmit || act.Mode != deskInputModeQueue || act.Text != "then check staging" {
+		t.Fatalf("/queue action = %+v", act)
+	}
+	m.draft = deskAttachDraft{}
+	attachTypeKeys(m, "/queue")
+	if act := m.HandleKey("\r"); act.Kind != deskAttachActionNone {
+		t.Fatalf("empty /queue action = %+v", act)
+	}
+
+	// Hard authority wall: decision/approval commands are strictly refused.
 	for _, forbidden := range []string{
 		"/answer b-1 1",
 		"/approve plan-1",
@@ -417,7 +432,6 @@ func TestDeskAttachSlashCommandsAndAuthorityWall(t *testing.T) {
 		"/confirm yes",
 		"/deny b-1",
 		"/reject b-1",
-		"/stop",
 		"/unknowncmd foo",
 	} {
 		attachTypeKeys(m, forbidden)
@@ -519,6 +533,10 @@ func (f *fakeDeskAttachClient) Rotate(context.Context, string, bool, string) (De
 }
 func (f *fakeDeskAttachClient) Ack(context.Context, []string) ([]deskAck, error) {
 	return nil, nil
+}
+
+func (f *fakeDeskAttachClient) Abort(ctx context.Context) (DeskDaemonStatus, error) {
+	return f.Status(ctx)
 }
 
 func TestDeskAttachCursorResumeResetRequiredAndReconnect(t *testing.T) {

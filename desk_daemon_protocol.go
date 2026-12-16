@@ -56,6 +56,9 @@ type DeskDaemonRequest struct {
 	IDs           []string `json:"ids,omitempty"`
 	Decision      string   `json:"decision,omitempty"`
 	Note          string   `json:"note,omitempty"`
+	// Mode is a submitted input's mode: "queue" or empty (steer into a
+	// running turn).
+	Mode string `json:"mode,omitempty"`
 }
 
 // DeskDaemonReply is one JSON line returned for non-streaming ops.
@@ -127,6 +130,9 @@ type DeskSubmitInput struct {
 	ClientID      string   `json:"client_id,omitempty"`
 	Text          string   `json:"text"`
 	AttachmentIDs []string `json:"attachment_ids,omitempty"`
+	// Mode "queue" waits for the running turn to settle; empty steers the
+	// input into a running turn.
+	Mode string `json:"mode,omitempty"`
 }
 
 func (s *deskDaemon) listen() error {
@@ -456,6 +462,13 @@ func (s *deskDaemon) handle(req DeskDaemonRequest) DeskDaemonReply {
 		st := s.status()
 		return DeskDaemonReply{OK: true, Status: &st}
 
+	case "abort":
+		if err := s.abortTurn(); err != nil {
+			return deskDaemonErrorReply(err)
+		}
+		st := s.status()
+		return DeskDaemonReply{OK: true, Status: &st}
+
 	case "snapshot":
 		snap, err := s.buildSnapshot(req.Limit)
 		if err != nil {
@@ -499,7 +512,7 @@ func (s *deskDaemon) handle(req DeskDaemonRequest) DeskDaemonReply {
 		if (req.Op == deskSubmitWithAttachmentsOp) != (len(req.AttachmentIDs) > 0) {
 			return deskDaemonErrorReply(&DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "use submit for text only or submit_with_attachments with one or more attachment_ids"})
 		}
-		rec, deduped, err := s.admitInputWithAttachments(req.InputID, req.ClientID, req.Text, req.AttachmentIDs)
+		rec, deduped, err := s.admitInputWithMode(req.InputID, req.ClientID, req.Text, req.AttachmentIDs, req.Mode)
 		if err != nil {
 			return deskDaemonErrorReply(err)
 		}
@@ -879,6 +892,7 @@ func (c *DeskDaemonClient) Submit(ctx context.Context, in DeskSubmitInput) (Desk
 		ClientID:      in.ClientID,
 		Text:          in.Text,
 		AttachmentIDs: in.AttachmentIDs,
+		Mode:          in.Mode,
 	})
 	if err != nil {
 		return DeskInputRecord{}, false, err
@@ -1660,4 +1674,16 @@ func (h *DeskDaemonHTTPProjection) ServeAck(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeDeskHTTPJSON(w, http.StatusOK, DeskDaemonReply{OK: true, Acks: acks})
+}
+
+// Abort stops the desk's running turn; pi answers once the session is idle.
+func (c *DeskDaemonClient) Abort(ctx context.Context) (DeskDaemonStatus, error) {
+	r, err := c.call(ctx, DeskDaemonRequest{Op: "abort"})
+	if err != nil {
+		return DeskDaemonStatus{}, err
+	}
+	if r.Status == nil {
+		return DeskDaemonStatus{}, errors.New("desk daemon returned empty status")
+	}
+	return *r.Status, nil
 }

@@ -531,6 +531,10 @@ type DelegatedConfig struct {
 	// coordinator's supervisor asks pi to compact between turns (default
 	// 100000; negative leaves compaction to pi's own threshold).
 	CompactAtTokens int `toml:"compact_at_tokens"`
+	// QueueInbox holds inbox updates until the background coordinator's
+	// turn settles, as before, instead of steering them into the running
+	// turn (default false: steer).
+	QueueInbox bool `toml:"queue_inbox"`
 	// DeskDir is the desk session's working directory (default
 	// <state>/desk): an absolute path or one starting with ~/.
 	DeskDir string `toml:"desk_dir"`
@@ -569,6 +573,10 @@ type DeskConfig struct {
 	// pi to compact between turns (default 100000; negative leaves
 	// compaction to pi's own threshold).
 	CompactAtTokens int `toml:"compact_at_tokens"`
+	// QueueInput holds a message sent during a desk turn until the turn
+	// settles, as before, instead of steering it into the running turn
+	// (default false: steer).
+	QueueInput bool `toml:"queue_input"`
 	// InboxSocket optionally lets the supervised desk daemon serve the
 	// desk-inbox.sock wakeup channel when no in-process Pi desk TUI owns it
 	// (default false).

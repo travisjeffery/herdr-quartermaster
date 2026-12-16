@@ -110,7 +110,14 @@ func runFakeDeskDaemonPi() int {
 	}
 
 	var mu sync.Mutex
-	streaming := false
+	streaming, aborted := false, false
+	var steering []string
+	queueUpdate := func() {
+		mu.Lock()
+		q := append([]string{}, steering...)
+		mu.Unlock()
+		emit(map[string]any{"type": "queue_update", "steering": q, "followUp": []string{}})
+	}
 	dialogCh := make(chan map[string]any, 4)
 	var runs sync.WaitGroup
 
@@ -131,6 +138,12 @@ func runFakeDeskDaemonPi() int {
 		if strings.Contains(msg, "HOLD") {
 			holdFile := os.Getenv("QM_DESK_FAKE_PI_HOLD")
 			for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+				mu.Lock()
+				stop := aborted
+				mu.Unlock()
+				if stop {
+					break
+				}
 				if holdFile != "" {
 					if _, err := os.Stat(holdFile); err == nil {
 						break
@@ -179,6 +192,21 @@ func runFakeDeskDaemonPi() int {
 			},
 		})
 
+		// Like pi, deliver queued steers before the next model call, unless
+		// the fixture strands them for the daemon to take back.
+		for os.Getenv("QM_DESK_FAKE_PI_STRAND_STEER") != "1" {
+			mu.Lock()
+			if len(steering) == 0 {
+				mu.Unlock()
+				break
+			}
+			next := steering[0]
+			steering = steering[1:]
+			mu.Unlock()
+			persist(next)
+			queueUpdate()
+			msg += "\n+ " + next
+		}
 		reply := "reply: " + strings.TrimSpace(msg)
 		if strings.Contains(msg, "SECRET") {
 			reply = "token Bearer topsecretvalue123456"
@@ -216,6 +244,35 @@ func runFakeDeskDaemonPi() int {
 		id, _ := req["id"].(string)
 		msg, _ := req["message"].(string)
 		switch typ {
+		case "steer":
+			mu.Lock()
+			steering = append(steering, msg)
+			mu.Unlock()
+			queueUpdate()
+			respond(id, typ, map[string]any{"disposition": "queued"})
+		case "clear_queue":
+			mu.Lock()
+			cleared := steering
+			steering = nil
+			mu.Unlock()
+			queueUpdate()
+			respond(id, typ, map[string]any{"steering": cleared, "followUp": []string{}})
+		case "abort":
+			mu.Lock()
+			aborted = true
+			mu.Unlock()
+			for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+				mu.Lock()
+				idle := !streaming
+				mu.Unlock()
+				if idle {
+					break
+				}
+			}
+			mu.Lock()
+			aborted = false
+			mu.Unlock()
+			respond(id, typ, nil)
 		case "get_session_stats":
 			var tokens any
 			if v := os.Getenv("QM_DESK_FAKE_PI_TOKENS"); v != "" {
@@ -1288,5 +1345,125 @@ func TestDeskDaemonCompactsPastBudgetBetweenTurns(t *testing.T) {
 	}
 	if prompts := env.promptMessages(t); len(prompts) != 2 {
 		t.Fatalf("prompts = %q, want 2", prompts)
+	}
+}
+
+func deskSteerFixture(t *testing.T, extraEnv ...string) (fakeDeskDaemonEnv, *DeskDaemonClient, func(string) int) {
+	t.Helper()
+	env := newFakeDeskDaemonEnv(t)
+	opts := env.options(extraEnv...)
+	opts.SteerInput = true
+	client, _ := startTestDeskDaemon(t, opts)
+	count := func(typ string) int {
+		n := 0
+		for _, rec := range env.readLog(t) {
+			if rec["type"] == typ {
+				n++
+			}
+		}
+		return n
+	}
+	return env, client, count
+}
+
+func waitDeskInputState(t *testing.T, client *DeskDaemonClient, id, state string) DeskInputRecord {
+	t.Helper()
+	var got DeskInputRecord
+	waitDeskCondition(t, id+" "+state, func() bool {
+		ins, err := client.Inputs(context.Background(), id)
+		if err != nil || len(ins) != 1 {
+			return false
+		}
+		got = ins[0]
+		return got.State == state
+	})
+	return got
+}
+
+func TestDeskDaemonSteersInputIntoRunningTurn(t *testing.T) {
+	env, client, count := deskSteerFixture(t)
+	ctx := context.Background()
+	if _, _, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-hold", ClientID: "tui-1", Text: "HOLD long work"}); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "turn running", func() bool { _, err := os.Stat(env.inTurnPath); return err == nil })
+	if _, _, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-steer", ClientID: "tui-1", Text: "also check staging"}); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "steered", func() bool { return count("steer") == 1 })
+	if err := os.WriteFile(env.holdPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := waitDeskInputState(t, client, "inp-hold", DeskInputCompleted)
+	second := waitDeskInputState(t, client, "inp-steer", DeskInputCompleted)
+	if second.TurnID == "" || second.TurnID != first.TurnID {
+		t.Fatalf("steered input turn %q, want the running turn %q", second.TurnID, first.TurnID)
+	}
+	if n := len(env.promptMessages(t)); n != 1 || count("clear_queue") != 0 {
+		t.Fatalf("prompts = %d, clear_queue = %d; want 1 prompt and no take-back", n, count("clear_queue"))
+	}
+}
+
+func TestDeskDaemonQueueModeWaitsForTurn(t *testing.T) {
+	env, client, count := deskSteerFixture(t)
+	ctx := context.Background()
+	if _, _, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-hold", ClientID: "tui-1", Text: "HOLD long work"}); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "turn running", func() bool { _, err := os.Stat(env.inTurnPath); return err == nil })
+	rec, _, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-later", ClientID: "tui-1", Text: "after that, summarize", Mode: deskInputModeQueue})
+	if err != nil || rec.Mode != deskInputModeQueue {
+		t.Fatalf("queued submit = %+v, %v", rec, err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if count("steer") != 0 {
+		t.Fatal("a queued input was steered")
+	}
+	if err := os.WriteFile(env.holdPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskInputState(t, client, "inp-later", DeskInputCompleted)
+	if n := len(env.promptMessages(t)); n != 2 {
+		t.Fatalf("prompts = %d, want 2", n)
+	}
+	if _, _, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-bad", Text: "x", Mode: "later"}); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+}
+
+func TestDeskDaemonStrandedSteerBecomesPrompt(t *testing.T) {
+	env, client, count := deskSteerFixture(t, "QM_DESK_FAKE_PI_STRAND_STEER=1")
+	ctx := context.Background()
+	if _, _, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-hold", ClientID: "tui-1", Text: "HOLD long work"}); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "turn running", func() bool { _, err := os.Stat(env.inTurnPath); return err == nil })
+	if _, _, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-steer", ClientID: "tui-1", Text: "also check staging"}); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "steered", func() bool { return count("steer") == 1 })
+	if err := os.WriteFile(env.holdPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskInputState(t, client, "inp-steer", DeskInputCompleted)
+	prompts := env.promptMessages(t)
+	if count("clear_queue") != 1 || len(prompts) != 2 || !strings.Contains(prompts[1], "also check staging") {
+		t.Fatalf("clear_queue = %d, prompts = %q; want the stranded steer sent as the second prompt", count("clear_queue"), prompts)
+	}
+}
+
+func TestDeskDaemonAbortStopsTurn(t *testing.T) {
+	env, client, count := deskSteerFixture(t)
+	ctx := context.Background()
+	if _, _, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-hold", ClientID: "tui-1", Text: "HOLD long work"}); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskCondition(t, "turn running", func() bool { _, err := os.Stat(env.inTurnPath); return err == nil })
+	if _, err := client.Abort(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitDeskInputState(t, client, "inp-hold", DeskInputCompleted)
+	if count("abort") != 1 {
+		t.Fatalf("abort sent %d times", count("abort"))
 	}
 }

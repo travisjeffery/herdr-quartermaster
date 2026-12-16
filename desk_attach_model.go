@@ -117,6 +117,7 @@ const (
 	deskAttachActionListUncertain deskAttachActionKind = "list_uncertain"
 	deskAttachActionAck           deskAttachActionKind = "ack"
 	deskAttachActionStatus        deskAttachActionKind = "status"
+	deskAttachActionAbort         deskAttachActionKind = "abort"
 	deskAttachActionResync        deskAttachActionKind = "resync"
 	deskAttachActionPasteImage    deskAttachActionKind = "paste_image"
 	deskAttachActionAttachPaths   deskAttachActionKind = "attach_paths"
@@ -127,6 +128,7 @@ const (
 // operator prompt/approval decision card.
 type deskAttachAction struct {
 	Kind         deskAttachActionKind
+	Mode         string // submit: "queue" waits for the running turn
 	InputID      string
 	Text         string
 	Attachments  []deskStagedAttachment
@@ -1571,6 +1573,18 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 	if cmd == "/reconcile" && len(args) > 0 && (args[0] == "copy" || args[0] == "copy-text") {
 		return m.copyUncertainText(args)
 	}
+	if cmd == "/queue" {
+		// Send the rest of the line after the running turn settles, rather
+		// than steering it into that turn.
+		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.draft.Text), fields[0]))
+		if text == "" && len(m.draft.Attachments) == 0 {
+			m.setStatus("Usage: /queue <message> sends it after the current turn ends.", "warn")
+			return deskAttachAction{}
+		}
+		act := m.beginPromptSubmit(text)
+		act.Mode = deskInputModeQueue
+		return act
+	}
 	// Consume the command, not the draft's images. Only explicit removal,
 	// successful submission, or detaching should discard them.
 	m.draft.ClearTextOnly(m.newID)
@@ -1694,10 +1708,9 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		return deskAttachAction{}
 
 	case "/stop":
-		msg := "Attach never stops the daemon. Use `/detach` to leave it running, or `quartermaster desk daemon stop` outside attach."
-		m.appendLocalNotice(msg, true)
-		m.setStatus(msg, "err")
-		return deskAttachAction{}
+		// Stops the desk's current turn, never the daemon.
+		m.setStatus("Stopping the current turn…", "")
+		return deskAttachAction{Kind: deskAttachActionAbort}
 
 	default:
 		m.setStatus(fmt.Sprintf("Unknown command %q. Type /help for commands (prefix with '//' to send literal '/').", cmd), "warn")
@@ -1880,6 +1893,8 @@ const deskAttachHelpText = `Client commands (chat client only — decisions stay
   /attach [<path>|paste|rm N|clear] attach local/clipboard image or manage pending images (max 4, 5 MiB)
   /unattach [N|all]                 remove last, Nth, or all pending image attachments (Ctrl-X)
   /status                           fetch live daemon status
+  /queue <text>                     send after the current turn ends (Enter adds a message to a running turn)
+  /stop                             stop the current turn (the daemon keeps running)
   /responses [on|off|all]           toggle or set responses-only mode (default on; hides thinking & tools, Ctrl-O)
   /activity [on|off]                toggle or set full thinking & tool activity visibility (Ctrl-O)
   /thinking                         expand thinking deltas (reveals activity if hidden) or collapse to muted (Ctrl-T)
@@ -1942,4 +1957,14 @@ func parseReconcileSlashArgs(args []string) (inputID, decision, note string, err
 // keypress to detach cleanly without disrupting an active turn or unsent draft.
 func (m *deskAttachModel) isIdleForEsc() bool {
 	return !m.draft.HasContent() && !m.draft.Sending && !m.busy && !m.rotating
+}
+
+// ApplyAbortResult reports a /stop.
+func (m *deskAttachModel) ApplyAbortResult(st DeskDaemonStatus, err error) {
+	if err != nil {
+		m.setStatus("Stop failed: "+err.Error(), "err")
+		return
+	}
+	m.busy = st.Busy
+	m.setStatus("Stopped the current turn.", "ok")
 }
