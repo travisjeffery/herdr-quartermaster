@@ -1281,11 +1281,8 @@ const (
 // serve-exec is hidden: it is how startCoordinatorExec runs the supervisor.
 var coordinatorSubcommands = map[string]bool{"status": true, "ask": true, "reply": true, "restart": true, "metrics": true, "serve-exec": true}
 
-// deskSubcommands are what `quartermaster desk <sub>` takes: the desk
-// session's side of the delegated CLI, coordinator status and ask under the
-// desk's name, and ack, the desk inbox's acknowledgement. reply stays
-// Layer 2's.
-var deskSubcommands = map[string]bool{"status": true, "ask": true, "ack": true}
+// deskSubcommands are the desk side of the delegated CLI. reply stays Layer 2's.
+var deskSubcommands = map[string]bool{"status": true, "ask": true, "action": true, "ack": true}
 
 // coordinatorCLIEnv is what the coordinator subcommands reach beyond the
 // state directory; tests replace it.
@@ -1350,15 +1347,15 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 	return fmt.Errorf("unknown coordinator command %q (want status, ask, reply, restart or metrics)", args[0])
 }
 
-// deskSubCmd runs `quartermaster desk status|ask|ack`: coordinator status
-// and ask, which the desk session runs under its own command's name, and
-// the desk inbox's acknowledgement.
+// deskSubCmd runs `quartermaster desk status|ask|action|ack`.
 func deskSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writer) error {
 	switch args[0] {
 	case "status":
 		return coordinatorStatusCmd(cfg, env, deskCLI, args[1:], out)
 	case "ask":
 		return coordinatorAskCmd(cfg, env, deskCLI, args[1:], out)
+	case "action":
+		return deskActionCmd(cfg, env, args[1:], out)
 	case "ack":
 		return deskAckCmd(env, args[1:], out)
 	}
@@ -1522,13 +1519,12 @@ func deskDaemonOpenArgsCheck(pos []string, flags *flag.FlagSet, direct, noStart 
 	return nil
 }
 
-// errUnknownDeskCommand refuses a desk subcommand other than status, ask
-// or ack.
+// errUnknownDeskCommand directs coordinator-only subcommands to Layer 2.
 func errUnknownDeskCommand(sub string) error {
 	if coordinatorSubcommands[sub] {
-		return fmt.Errorf("unknown desk command %q (status, ask or ack): %s is Layer 2's, `quartermaster coordinator %s`", sub, sub, sub)
+		return fmt.Errorf("unknown desk command %q (status, ask, action or ack): %s is Layer 2's, `quartermaster coordinator %s`", sub, sub, sub)
 	}
-	return fmt.Errorf("unknown desk command %q (status, ask or ack)", sub)
+	return fmt.Errorf("unknown desk command %q (status, ask, action or ack)", sub)
 }
 
 // coordinatorLayerStatus is one layer in `coordinator status`.
