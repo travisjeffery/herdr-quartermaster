@@ -527,6 +527,31 @@ type DelegatedConfig struct {
 	// pane (the default for every other agent kind).
 	ExecBackend     string `toml:"exec_backend"`
 	ContextHeadroom int    `toml:"context_headroom_tokens"` // 0: min(8192, 20% of the effective window)
+	// CompactAtTokens is the context size past which the background
+	// coordinator's supervisor asks pi to compact between turns (default
+	// 100000; negative leaves compaction to pi's own threshold).
+	CompactAtTokens int `toml:"compact_at_tokens"`
+	// QueueInbox holds inbox updates until the background coordinator's
+	// turn settles, as before, instead of steering them into the running
+	// turn (default false: steer).
+	QueueInbox bool `toml:"queue_inbox"`
+	// TaskCoordinators is how many task coordinators the pi-rpc background
+	// coordinator may run at once: short pi sessions that each work one
+	// delegation on one task, beside the main coordinator
+	// (docs/design/coordinator-per-task.md). Default 0: off, and every
+	// delegation goes to the one coordinator session as before.
+	TaskCoordinators int `toml:"task_coordinators"`
+	// ParkedOnMain leaves inbox items about a task with a parked delegation
+	// to the main coordinator session, as before, instead of resuming a
+	// task coordinator for that delegation (default false: resume). Only
+	// matters with task_coordinators above 0.
+	ParkedOnMain bool `toml:"parked_on_main"`
+	// UntaskedLanes runs a delegation that names no task in a task
+	// coordinator of its own as well, so the main coordinator session only
+	// routes: inbox wakes, recovery and answers (default false: the main
+	// session works untasked delegations). Only matters with
+	// task_coordinators above 0.
+	UntaskedLanes bool `toml:"untasked_lanes"`
 	// DeskDir is the desk session's working directory (default
 	// <state>/desk): an absolute path or one starting with ~/.
 	DeskDir string `toml:"desk_dir"`
@@ -561,6 +586,14 @@ type DeskConfig struct {
 	// ContextHeadroom optionally reserves tokens for desk daemon context
 	// accounting (0 uses the default reserve).
 	ContextHeadroom int `toml:"context_headroom_tokens"`
+	// CompactAtTokens is the context size past which the desk daemon asks
+	// pi to compact between turns (default 100000; negative leaves
+	// compaction to pi's own threshold).
+	CompactAtTokens int `toml:"compact_at_tokens"`
+	// QueueInput holds a message sent during a desk turn until the turn
+	// settles, as before, instead of steering it into the running turn
+	// (default false: steer).
+	QueueInput bool `toml:"queue_input"`
 	// InboxSocket optionally lets the supervised desk daemon serve the
 	// desk-inbox.sock wakeup channel when no in-process Pi desk TUI owns it
 	// (default false).
@@ -606,6 +639,9 @@ func (c Config) validateDesk(md *toml.MetaData) error {
 	}
 	if c.Desk.ContextHeadroom < 0 || c.Desk.ContextHeadroom > 1<<24 {
 		return errors.New("[desk] context_headroom_tokens must be between 0 and 16777216")
+	}
+	if err := validateCompactAt("[desk]", c.Desk.CompactAtTokens); err != nil {
+		return err
 	}
 	switch c.Desk.Keybinds {
 	case "", deskKeybindsDefault, deskKeybindsEmacs, deskKeybindsVim:
@@ -705,6 +741,12 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	d := c.DelegatedConfig
 	if d.ContextHeadroom < 0 || d.ContextHeadroom > 1<<24 {
 		return errors.New("[delegated] context_headroom_tokens must be between 0 and 16777216")
+	}
+	if err := validateCompactAt("[delegated]", d.CompactAtTokens); err != nil {
+		return err
+	}
+	if d.TaskCoordinators < 0 || d.TaskCoordinators > maxTaskCoordinators {
+		return fmt.Errorf("[delegated] task_coordinators must be between 0 (off) and %d", maxTaskCoordinators)
 	}
 	if d.DeskAgent != "" && (strings.TrimSpace(d.DeskAgent) != d.DeskAgent || strings.ContainsAny(d.DeskAgent, " \t\r\n/\\\x00")) {
 		return fmt.Errorf("[delegated] desk_agent %q must be an agent kind such as pi or claude", d.DeskAgent)
@@ -3393,4 +3435,13 @@ func readInstructions() string {
 		return ""
 	}
 	return string(b)
+}
+
+// validateCompactAt checks a compact_at_tokens setting: 0 (the default),
+// negative (off), or a budget between minPiCompactAtTokens and 16Mi tokens.
+func validateCompactAt(section string, v int) error {
+	if v > 0 && (v < minPiCompactAtTokens || v > 1<<24) {
+		return fmt.Errorf("%s compact_at_tokens must be 0 (default %d), negative (off), or between %d and 16777216", section, defaultPiCompactAtTokens, minPiCompactAtTokens)
+	}
+	return nil
 }

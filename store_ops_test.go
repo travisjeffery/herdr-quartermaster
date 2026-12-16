@@ -148,7 +148,7 @@ func TestStorePathsResolution(t *testing.T) {
 	})
 
 	t.Run("resolves relative path flags to absolute paths", func(t *testing.T) {
-		tmp, err := mkShortTempDir("qmp", 5432)
+		tmp, err := trackedShortTempDir("qmp", 5432)
 		if err != nil {
 			t.Fatalf("mkShortTempDir: %v", err)
 		}
@@ -1164,7 +1164,7 @@ type ephemeralPGFixture struct {
 func newEphemeralStoreFixture(t *testing.T) *ephemeralPGFixture {
 	t.Helper()
 	bins := requireLocalPostgres(t)
-	root, err := mkShortTempDir("qmt", storeDefaultPort)
+	root, err := trackedShortTempDir("qmt", storeDefaultPort)
 	if err != nil {
 		t.Fatalf("mkShortTempDir: %v", err)
 	}
@@ -2103,7 +2103,7 @@ func parseINIFile(s string) map[string]map[string]string {
 
 func TestStoreDoctorFailsClosedOnRetiredBackend(t *testing.T) {
 	requireLocalPostgres(t)
-	root, err := mkShortTempDir("qmdoc", storeDefaultPort)
+	root, err := trackedShortTempDir("qmdoc", storeDefaultPort)
 	if err != nil {
 		t.Fatalf("mkShortTempDir: %v", err)
 	}

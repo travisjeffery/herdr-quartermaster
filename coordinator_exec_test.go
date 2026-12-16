@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -25,7 +26,8 @@ import (
 // followUp prompts behind a running turn, writes user messages to its
 // session file and logs every command it reads to QM_FAKE_PI_LOG. Markers in
 // a prompt drive the failure paths: HOLD keeps the turn running until
-// QM_FAKE_PI_HOLD_FILE exists; REJECT refuses the prompt every time and
+// QM_FAKE_PI_HOLD_FILE exists, and HOLD-<token> until that file with
+// ".<token>" appended does; REJECT refuses the prompt every time and
 // FLAKY the first two times; CRASH-BEFORE dies before the prompt reaches
 // the session and CRASH-AFTER right after, each once per
 // QM_FAKE_PI_CRASH_FILE. QM_FAKE_PI_DIALOG=1 opens an extension dialog on
@@ -139,11 +141,14 @@ func runFakeCoordinatorPi() int {
 		return true
 	}
 	hold := func(msg string) {
-		if !strings.Contains(msg, "HOLD") {
+		file := os.Getenv("QM_FAKE_PI_HOLD_FILE")
+		if m := fakePiHoldTokenRE.FindStringSubmatch(msg); m != nil {
+			file += "." + m[1]
+		} else if !strings.Contains(msg, "HOLD") {
 			return
 		}
 		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			if _, err := os.Stat(os.Getenv("QM_FAKE_PI_HOLD_FILE")); err == nil {
+			if _, err := os.Stat(file); err == nil {
 				return
 			}
 		}
@@ -151,7 +156,13 @@ func runFakeCoordinatorPi() int {
 
 	var mu sync.Mutex
 	streaming := false
-	var followUps []string
+	var followUps, steering []string
+	queueUpdate := func() {
+		mu.Lock()
+		q := append([]string{}, steering...)
+		mu.Unlock()
+		emit(map[string]any{"type": "queue_update", "steering": q, "followUp": []string{}})
+	}
 	var runs sync.WaitGroup
 	var turn func(string)
 	turn = func(msg string) {
@@ -159,6 +170,22 @@ func runFakeCoordinatorPi() int {
 		hold(msg)
 		first, _, _ := strings.Cut(msg, "\n")
 		emit(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "content": []map[string]string{{"type": "text", "text": "ack " + first}}}})
+		// Like pi, deliver queued steers before the next model call, unless
+		// the fixture leaves them stranded for the supervisor to take back.
+		for os.Getenv("QM_FAKE_PI_STRAND_STEER") != "1" {
+			mu.Lock()
+			if len(steering) == 0 {
+				mu.Unlock()
+				break
+			}
+			next := steering[0]
+			steering = steering[1:]
+			mu.Unlock()
+			persist(next)
+			queueUpdate()
+			head, _, _ := strings.Cut(next, "\n")
+			emit(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "content": []map[string]string{{"type": "text", "text": "ack steer " + head}}}})
+		}
 		if strings.Contains(msg, "FIXTURE-OVERFLOW") {
 			emit(map[string]any{"type": "compaction_end", "reason": "overflow", "errorMessage": "compaction provider unavailable", "willRetry": false, "aborted": false})
 		}
@@ -184,6 +211,7 @@ func runFakeCoordinatorPi() int {
 		if json.Unmarshal(sc.Bytes(), &req) != nil {
 			continue
 		}
+		req["pid"] = os.Getpid()
 		logRec(req)
 		typ, _ := req["type"].(string)
 		id, _ := req["id"].(string)
@@ -201,6 +229,25 @@ func runFakeCoordinatorPi() int {
 				sampleID = id
 			}
 			respond(id, typ, map[string]any{"sessionId": sampleID, "sessionFile": session, "contextUsage": usage})
+		case "steer":
+			// pi queues a steer whether or not a run is going; it never
+			// starts one.
+			mu.Lock()
+			steering = append(steering, msg)
+			mu.Unlock()
+			queueUpdate()
+			respond(id, typ, map[string]any{"disposition": "queued"})
+		case "clear_queue":
+			mu.Lock()
+			cleared := steering
+			steering = nil
+			mu.Unlock()
+			queueUpdate()
+			respond(id, typ, map[string]any{"steering": cleared, "followUp": []string{}})
+		case "compact":
+			emit(map[string]any{"type": "compaction_start", "reason": "manual"})
+			respond(id, typ, map[string]any{"summary": "fixture summary", "tokensBefore": 60000, "estimatedTokensAfter": 20000})
+			emit(map[string]any{"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false})
 		case "get_state":
 			if strings.HasPrefix(id, "exec-state-") {
 				if _, err := os.Stat(os.Getenv("QM_FAKE_PI_START_FAIL")); err == nil {
@@ -283,6 +330,9 @@ func runFakeCoordinatorPi() int {
 	return 0
 }
 
+// fakePiHoldTokenRE is the HOLD-<token> marker: a hold released on its own.
+var fakePiHoldTokenRE = regexp.MustCompile(`HOLD-([a-z0-9]+)`)
+
 // fakeGuardAskTitle is the guard's ask the fake pi raises for DIALOG, as
 // pi/quartermaster.ts words it.
 const fakeGuardAskTitle = layer2GuardAskTitle + "\nkubectl delete ns scratch\nthis needs a human"
@@ -301,6 +351,8 @@ func fakeCoordinatorExecOptions(env []string) coordinatorExecOptions {
 		Args:         []string{"--model", "fake/model"},
 		Env:          append(base, env...),
 		StartTimeout: 20 * time.Second,
+		// Tasks here are not beads; read none, rather than run bd.
+		TaskResources: func(string) ([]string, error) { return nil, nil },
 	}
 }
 
@@ -1063,7 +1115,8 @@ func TestCoordinatorExecRestartAfterPiCrash(t *testing.T) {
 	execEventually(t, "the saved prompt counts as delivered and the model hears about open work", func() bool {
 		r, _ := loadCoordinatorExecReceipt(persisted.ID)
 		return r.State == execReceiptAccepted && r.Disposition == "recovered" && r.Applied &&
-			delegationState(t, persisted.ID) == DelegationRunning && !execStatus(t).Busy
+			delegationState(t, persisted.ID) == DelegationRunning && !execStatus(t).Busy &&
+			slices.ContainsFunc(h.prompts(), func(p string) bool { return strings.HasPrefix(p, coordinatorExecRecoveryTag) })
 	})
 	if n := h.deliveries(persisted.ID); n != 1 {
 		t.Fatalf("saved prompt sent %d times, want never again", n)
@@ -1944,5 +1997,190 @@ func TestCoordinatorExecWakeupHeaderClocks(t *testing.T) {
 		if !strings.Contains(out, coordinatorExecOperatorPrefsTag) || !strings.Contains(out, "Keep headers intact.") {
 			t.Errorf("operator prefs block lost:\n%s", out)
 		}
+	}
+}
+
+// TestCoordinatorExecWakeSendsUnchangedPrefsOnce: the full operator
+// preferences block goes to pi once; later wakes carry a one-line marker
+// until the preferences change, pi compacts, or a new child starts.
+func TestCoordinatorExecWakeSendsUnchangedPrefsOnce(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	prefs := OperatorPrefs{HasConfig: true, Config: defaultConfig(), CoordinatorRules: []string{"Keep headers intact."}, Hash: "abcdef1234567890aa"}
+	s := &coordinatorExec{}
+	wake := func(p OperatorPrefs) string {
+		t.Helper()
+		text := s.wakeupPrompt(coordinatorExecInboxPrompt("1"), p, now)
+		if !strings.HasPrefix(text, coordinatorExecInboxTag+" ") {
+			t.Fatalf("wake lost its tag line:\n%s", text)
+		}
+		s.mu.Lock()
+		s.notePromptSentLocked(text)
+		s.mu.Unlock()
+		return text
+	}
+	full := func(text string) bool { return strings.Contains(text, "Keep headers intact.") }
+
+	if text := wake(prefs); !full(text) {
+		t.Fatalf("first wake lacks the full block:\n%s", text)
+	}
+	text := wake(prefs)
+	if full(text) || !strings.Contains(text, `"unchanged":true`) || fullOperatorPrefsHash(text) != "" {
+		t.Fatalf("repeat wake re-sent the block or lost the marker:\n%s", text)
+	}
+	if len(text) > 600 {
+		t.Fatalf("repeat wake = %d chars", len(text))
+	}
+
+	changed := prefs
+	changed.Hash, changed.CoordinatorRules = "1234567890abcdefbb", []string{"New rule."}
+	if text := wake(changed); !strings.Contains(text, "New rule.") {
+		t.Fatalf("changed prefs not sent in full:\n%s", text)
+	}
+	if text := wake(changed); strings.Contains(text, "New rule.") {
+		t.Fatalf("changed prefs re-sent:\n%s", text)
+	}
+
+	s.mu.Lock()
+	s.observeRotationLocked([]byte(`{"type":"compaction_end","reason":"threshold"}`), rpcRecord{Type: "compaction_end"})
+	s.mu.Unlock()
+	if text := wake(changed); !strings.Contains(text, "New rule.") {
+		t.Fatalf("prefs not re-sent after compaction:\n%s", text)
+	}
+
+	// A wake built but never sent (held for rotation, unsettled) must not
+	// count as delivered.
+	s.prefsInContext = ""
+	if text := s.wakeupPrompt(coordinatorExecInboxPrompt("2"), changed, now); !strings.Contains(text, "New rule.") {
+		t.Fatalf("unsent wake: %s", text)
+	}
+	if text := s.wakeupPrompt(coordinatorExecInboxPrompt("3"), changed, now); !strings.Contains(text, "New rule.") {
+		t.Fatalf("block marked delivered without a send:\n%s", text)
+	}
+
+	// No preference files: no block and no marker.
+	if text := wake(OperatorPrefs{}); strings.Contains(text, coordinatorExecOperatorPrefsTag) {
+		t.Fatalf("empty prefs produced a block:\n%s", text)
+	}
+}
+
+func TestCoordinatorExecInboxWakeListsDelta(t *testing.T) {
+	at := func(m int) time.Time { return time.Date(2026, 12, 16, 14, m, 0, 0, time.UTC) }
+	cur := func(m int) string { return fmt.Sprintf("%019d", at(m).UnixNano()) }
+	items := []InboxItem{
+		{Event: Event{Bead: "b-old", Kind: EventNeedsYou, Summary: "already woken for", At: at(1)}, File: "f1.json"},
+		{Event: Event{Bead: "b-2", Kind: EventReady, Summary: "PR #12 ready\nto merge", At: at(3)}, File: "f3.json"},
+		{Event: Event{Kind: EventCoordinatorExecDown, Summary: "exec down", At: at(4)}, File: "f4.json"},
+		{Event: Event{Bead: "b-1", Kind: EventNeedsYou, Summary: "which option?", At: at(2)}, File: "f2.json"},
+		{Event: Event{Bead: "b-late", Kind: EventNeedsYou, Summary: "after the cursor", At: at(9)}, File: "f9.json"},
+	}
+	got, omitted := coordinatorExecInboxDelta(items, cur(1), cur(5), defaultConfig())
+	if omitted != 0 || len(got) != 2 || got[0].File != "f2.json" || got[1].File != "f3.json" {
+		t.Fatalf("delta = %+v (+%d)", got, omitted)
+	}
+	text := coordinatorExecInboxDeltaPrompt(cur(5), got, omitted)
+	for _, want := range []string{coordinatorExecInboxTag + ` {"through":"` + cur(5) + `"}`, "approves nothing", "b-1 [needs_you] which option?", "file: f2.json", "PR #12 ready to merge", "file: f3.json"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("wake lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "b-old") || strings.Contains(text, "exec down") || strings.Contains(text, "b-late") {
+		t.Fatalf("wake lists items outside the delta:\n%s", text)
+	}
+
+	var many []InboxItem
+	for i := range coordinatorExecInboxLimit + 3 {
+		many = append(many, InboxItem{Event: Event{Bead: fmt.Sprintf("b-%02d", i), Kind: EventNeedsYou, At: at(10).Add(time.Duration(i) * time.Second)}, File: fmt.Sprintf("m%02d.json", i)})
+	}
+	got, omitted = coordinatorExecInboxDelta(many, "", cur(30), defaultConfig())
+	if omitted != 3 || len(got) != coordinatorExecInboxLimit || got[0].Bead != "b-03" {
+		t.Fatalf("capped delta = %d items, first %s, +%d", len(got), got[0].Bead, omitted)
+	}
+	if text := coordinatorExecInboxDeltaPrompt(cur(30), got, omitted); !strings.Contains(text, "3 older new items are not listed") {
+		t.Fatalf("capped wake:\n%s", text)
+	}
+
+	// No readable items: the wake falls back to pointing at context.
+	s := &coordinatorExec{opts: coordinatorExecOptions{ReadInbox: func() ([]InboxItem, error) { return nil, errors.New("store down") }}}
+	if text := s.inboxWakePrompt(cur(1), cur(5), OperatorPrefs{}); text != coordinatorExecInboxPrompt(cur(5)) {
+		t.Fatalf("fallback wake = %q", text)
+	}
+	s.opts.ReadInbox = func() ([]InboxItem, error) { return items, nil }
+	if text := s.inboxWakePrompt(cur(1), cur(5), OperatorPrefs{}); !strings.Contains(text, "file: f2.json") {
+		t.Fatalf("live wake = %q", text)
+	}
+}
+
+func steerHarness(t *testing.T, env ...string) (*execHarness, func() (steers, clears, inboxPrompts int)) {
+	t.Helper()
+	h := newExecHarness(t, env...)
+	h.opts.SteerInbox = true
+	at := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	h.opts.ReadInbox = func() ([]InboxItem, error) {
+		return []InboxItem{{Event: Event{Bead: "b-9", Kind: EventNeedsYou, Summary: "which option?", At: at}, File: "f9.json"}}, nil
+	}
+	counts := func() (steers, clears, inboxPrompts int) {
+		for _, r := range h.records() {
+			switch r["type"] {
+			case "steer":
+				steers++
+			case "clear_queue":
+				clears++
+			case "prompt":
+				if m, _ := r["message"].(string); strings.HasPrefix(m, coordinatorExecInboxTag) {
+					inboxPrompts++
+				}
+			}
+		}
+		return
+	}
+	return h, counts
+}
+
+func TestExecSteersInboxIntoRunningTurn(t *testing.T) {
+	h, counts := steerHarness(t)
+	h.start()
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "long work HOLD"})
+	mustEnqueue(t, d)
+	execEventually(t, "turn running", func() bool { return execStatus(t).Busy })
+	cursor := fmt.Sprintf("%019d", time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC).UnixNano())
+	if _, _, err := notifyCoordinatorExecInbox(cursor); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "steered", func() bool { s, _, _ := counts(); return s == 1 })
+	h.release()
+	execEventually(t, "delivered in the turn", func() bool {
+		st := execStatus(t)
+		return st.InboxThrough == cursor && !st.Busy
+	})
+	steers, clears, prompts := counts()
+	if steers != 1 || clears != 0 || prompts != 0 {
+		t.Fatalf("steers=%d clears=%d inbox prompts=%d, want 1 0 0", steers, clears, prompts)
+	}
+	for _, r := range h.records() {
+		if m, _ := r["message"].(string); r["type"] == "steer" && !strings.Contains(m, "file: f9.json") {
+			t.Fatalf("steer lacks the inbox item:\n%s", m)
+		}
+	}
+}
+
+func TestExecStrandedSteerBecomesInboxWake(t *testing.T) {
+	h, counts := steerHarness(t, "QM_FAKE_PI_STRAND_STEER=1")
+	h.start()
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "long work HOLD"})
+	mustEnqueue(t, d)
+	execEventually(t, "turn running", func() bool { return execStatus(t).Busy })
+	cursor := fmt.Sprintf("%019d", time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC).UnixNano())
+	if _, _, err := notifyCoordinatorExecInbox(cursor); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "steered", func() bool { s, _, _ := counts(); return s == 1 })
+	h.release()
+	execEventually(t, "delivered as a wake", func() bool {
+		st := execStatus(t)
+		_, _, prompts := counts()
+		return st.InboxThrough == cursor && !st.Busy && prompts == 1
+	})
+	if steers, clears, prompts := counts(); steers != 1 || clears != 1 || prompts != 1 {
+		t.Fatalf("steers=%d clears=%d inbox prompts=%d, want 1 1 1", steers, clears, prompts)
 	}
 }

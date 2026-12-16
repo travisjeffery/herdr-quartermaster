@@ -248,7 +248,7 @@ func TestBDCompatMemories(t *testing.T) {
 			t.Fatalf("bd recall missing --json payload = %q, %v", out, err)
 		}
 	}
-	if out, err := h.run(t, nil, "prime"); err != nil || !strings.Contains(out, "### k1\nvalue one") || !strings.Contains(out, "`bd show <id>`") {
+	if out, err := h.run(t, nil, "prime"); err != nil || strings.Contains(out, "value one") || !strings.Contains(out, "quartermaster memory search <words>") || !strings.Contains(out, "`bd show <id>`") {
 		t.Fatalf("bd prime = %q, %v", out, err)
 	}
 	if _, err := h.run(t, nil, "forget", "k1"); err != nil {

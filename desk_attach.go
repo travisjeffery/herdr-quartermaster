@@ -70,6 +70,7 @@ type deskAttachClient interface {
 	Reconcile(ctx context.Context, inputID, decision, note string) (DeskInputRecord, error)
 	Rotate(ctx context.Context, generation string, fresh bool, reason string) (DeskDaemonStatus, error)
 	Ack(ctx context.Context, ids []string) ([]deskAck, error)
+	Abort(ctx context.Context) (DeskDaemonStatus, error)
 }
 
 var _ deskAttachClient = (*DeskDaemonClient)(nil)
@@ -806,6 +807,7 @@ func (s *deskAttachSession) Dispatch(act deskAttachAction) {
 				ClientID:      clientID,
 				Text:          act.Text,
 				AttachmentIDs: attIDs,
+				Mode:          act.Mode,
 			})
 		case deskAttachActionRotate:
 			msg.status, msg.err = c.Rotate(callCtx, act.Generation, act.Fresh, act.Reason)
@@ -817,6 +819,8 @@ func (s *deskAttachSession) Dispatch(act deskAttachAction) {
 			msg.acks, msg.err = c.Ack(callCtx, act.IDs)
 		case deskAttachActionStatus:
 			msg.status, msg.err = c.Status(callCtx)
+		case deskAttachActionAbort:
+			msg.status, msg.err = c.Abort(callCtx)
 		}
 		s.emit(msg)
 	}()
@@ -857,6 +861,8 @@ func (s *deskAttachSession) ApplyMsg(msg deskAttachMsg) {
 			s.model.ApplyAckResult(msg.acks, msg.err)
 		case deskAttachActionStatus:
 			s.model.ApplyStatusResult(msg.status, msg.err)
+		case deskAttachActionAbort:
+			s.model.ApplyAbortResult(msg.status, msg.err)
 		}
 	}
 }

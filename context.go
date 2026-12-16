@@ -63,7 +63,6 @@ func coordinatorGuide(cfg Config) string {
 
 ## Every turn
 
-1. Run `+"`quartermaster context`"+` first for the inbox, active threads, `+"`next`"+`, and ready beads.
 %[8]s
 
 %[6]s%[3]s
@@ -116,7 +115,8 @@ func coordinatorGuideVoice(cfg Config) coordinatorVoice {
 	if !cfg.Delegated() {
 		return coordinatorVoice{
 			intro: `You coordinate the operator's agent threads. Plan, split, dispatch, follow up, and report; never do implementation work yourself so you stay free to answer. Quartermaster's task store (` + "`quartermaster task`" + `) is the only task record.`,
-			everyTurn: `2. Deal with inbox items, then ` + "`quartermaster inbox done <file>...`" + ` (each item's ` + "`file:`" + ` line, or ` + "`<bead>...`" + ` for bulk).
+			everyTurn: `1. Run ` + "`quartermaster context`" + ` first for the inbox, active threads, ` + "`next`" + `, and ready beads.
+2. Deal with inbox items, then ` + "`quartermaster inbox done <file>...`" + ` (each item's ` + "`file:`" + ` line, or ` + "`<bead>...`" + ` for bulk).
 3. Answer the operator.`,
 			app:            coordinatorAppGuide,
 			dialFails:      "propose it to the operator and wait",
@@ -133,7 +133,8 @@ func coordinatorGuideVoice(cfg Config) coordinatorVoice {
 	}
 	return coordinatorVoice{
 		intro: `You are the background coordinator (Layer 2) in delegated mode. No human is here; the operator talks to the desk session. Plan, split, dispatch, follow up, and report; never do implementation work yourself. Quartermaster's task store (` + "`quartermaster task`" + `) is the only task record.`,
-		everyTurn: `2. Handle inbox items within the dial, then ` + "`quartermaster inbox done <file>...`" + ` (never archive human-gated items; see rule 3 below).
+		everyTurn: `1. Start from what the prompt carries: an inbox wake lists its new items with their ` + "`file:`" + ` lines, and a delegation states its goal. Look up only what you need beyond that (` + "`quartermaster task show <bead>`" + `, ` + "`quartermaster context --section inbox|threads|next|ready`" + `); run a full ` + "`quartermaster context`" + ` when a wake says items were not listed or you need the whole picture.
+2. Handle inbox items within the dial, then ` + "`quartermaster inbox done <file>...`" + ` (never archive human-gated items; see rule 3 below).
 3. Process queued delegations (` + "`quartermaster coordinator status`" + `) and finish each with ` + "`quartermaster coordinator reply`" + `.`,
 		dialFails:      `leave it for the operator (rule 3) and continue other work`,
 		byOperator:     `Never pass ` + "`--by " + op + "`" + ` (refused from Layer 2); all commands run under the bead's level.`,

@@ -212,7 +212,7 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 		}
 		return r.forget(a.pos[0])
 	case "prime":
-		return r.prime("bd")
+		return r.prime("bd", e.Getenv("QUARTERMASTER_BEAD"))
 	}
 	return nil
 }

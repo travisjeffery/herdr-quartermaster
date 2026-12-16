@@ -528,7 +528,7 @@ func newTLSStoreFixture(t *testing.T) *ephemeralPGFixture {
 	t.Helper()
 	bins := requireLocalPostgres(t)
 	port := freeLoopbackPort(t)
-	root, err := mkShortTempDir("qmtls", port)
+	root, err := trackedShortTempDir("qmtls", port)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1110,7 +1110,7 @@ func TestStoreTLSFileProblemsOnlyWhileEnabled(t *testing.T) {
 // paths without launching a server.
 func newFakeStoreTLSEnv(t *testing.T, cfg Config) (storeOpsEnv, storePathFlags, storePaths) {
 	t.Helper()
-	root, err := mkShortTempDir("qmf", storeDefaultPort)
+	root, err := trackedShortTempDir("qmf", storeDefaultPort)
 	if err != nil {
 		t.Fatal(err)
 	}
