@@ -336,6 +336,10 @@ type coordinatorExecOptions struct {
 	// TaskResources reads a task's resources for the resource graph
 	// (coordinator_lane_resources.go); default taskResources.
 	TaskResources func(task string) ([]string, error)
+	// UntaskedLanes runs a delegation that names no task in a task
+	// coordinator of its own too, keyed by the delegation, so the main pi
+	// only routes (coordinator_lanes.go).
+	UntaskedLanes bool
 	// ResumeParked starts a task coordinator for a parked delegation when
 	// inbox items arrive about its task (coordinator_lanes.go).
 	ResumeParked bool
@@ -397,6 +401,7 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 		SteerInbox:           !cfg.DelegatedConfig.QueueInbox,
 		TaskCoordinators:     cfg.DelegatedConfig.TaskCoordinators,
 		ResumeParked:         !cfg.DelegatedConfig.ParkedOnMain,
+		UntaskedLanes:        cfg.DelegatedConfig.UntaskedLanes,
 		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
 		Env:                  coordinatorExecEnv(cfg),
 		Dir:                  coordinatorHome(),
@@ -885,7 +890,7 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		if err := saveCoordinatorExecReceipt(r); err != nil {
 			return nil, err
 		}
-		queue = append(queue, queued{d.ID, d.CreatedAt, d.Bead})
+		queue = append(queue, queued{d.ID, d.CreatedAt, s.laneKey(d)})
 	}
 	sort.SliceStable(queue, func(i, j int) bool { return queue[i].at.Before(queue[j].at) })
 	s.mu.Lock()
@@ -1200,7 +1205,7 @@ func (s *coordinatorExec) enqueue(req coordinatorExecRequest) coordinatorExecRep
 		return fail(err)
 	}
 	s.queue = append(s.queue, id)
-	s.queueTask[id] = d.Bead
+	s.queueTask[id] = s.laneKey(d)
 	s.signal()
 	return coordinatorExecReply{OK: true, Receipt: &r, Queued: s.busy || s.inflight != "" || len(s.queue) > 1}
 }

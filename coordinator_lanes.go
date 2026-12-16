@@ -177,6 +177,18 @@ func (s *coordinatorExec) laneStatusLocked() []execLaneStatus {
 // lanesOn reports whether task coordinators are enabled.
 func (s *coordinatorExec) lanesOn() bool { return s.opts.TaskCoordinators > 0 }
 
+// untaskedLanePrefix keys the lane of a delegation that names no task.
+const untaskedLanePrefix = "delegation:"
+
+// laneKey is the lane a queued delegation waits for: its task, or, with
+// UntaskedLanes, one of its own. "" sends it to the main pi.
+func (s *coordinatorExec) laneKey(d Delegation) string {
+	if d.Bead == "" && s.lanesOn() && s.opts.UntaskedLanes {
+		return untaskedLanePrefix + d.ID
+	}
+	return d.Bead
+}
+
 // mainQueueIndexLocked is the index of the first queued delegation the main
 // pi takes, or -1. With lanes on, a delegation that names a task waits for
 // a lane instead.
@@ -367,6 +379,9 @@ func (s *coordinatorExec) startLane(l *execLane) bool {
 		return abandon("task coordinator for "+l.task+": record lease", err)
 	}
 	text := coordinatorExecWakeupPrompt(coordinatorExecLanePrompt(d), prefs, time.Now())
+	if d.Bead == "" {
+		text = coordinatorExecWakeupPrompt(coordinatorExecUntaskedLanePrompt(d), prefs, time.Now())
+	}
 	s.mu.Lock()
 	if s.stopping {
 		s.mu.Unlock()
@@ -1006,5 +1021,17 @@ func coordinatorExecResumePrompt(d Delegation, items []InboxItem) string {
 	b.WriteString("- Hand implementation, investigation and review to workers (`quartermaster dispatch`, `quartermaster tell`). Keep your own work to deciding, checking and reporting.\n")
 	fmt.Fprintf(&b, "- This session ends when this turn ends. If the work is over, reply once: `quartermaster coordinator reply %s --status done|blocked|needs_tj --summary \"...\"`. If it still waits, leave it parked: no reply.\n", d.ID)
 	b.WriteString("- Inbox updates about this task are steered into this turn.\n")
+	return b.String()
+}
+
+// coordinatorExecUntaskedLanePrompt is the prompt of a lane for a
+// delegation that names no task.
+func coordinatorExecUntaskedLanePrompt(d Delegation) string {
+	var b strings.Builder
+	b.WriteString(coordinatorExecDelegationPrompt(d))
+	fmt.Fprintf(&b, "\n%s You are a short session for delegation %s only, running beside the main background coordinator and the task coordinators. It names no task.\n", coordinatorExecTaskTag, d.ID)
+	b.WriteString("- Do what it asks and no more. If it turns into work on a task, create or find the task and dispatch to it; leave tasks other coordinators own to them.\n")
+	b.WriteString("- Hand implementation, investigation and review to workers (`quartermaster dispatch`, `quartermaster tell`). Keep your own work to deciding, checking and reporting.\n")
+	b.WriteString("- This session ends when this turn ends. Reply before then: done, blocked or needs_tj, or `--status parked` with a checkpoint when work goes on without you. The main coordinator follows parked work.\n")
 	return b.String()
 }

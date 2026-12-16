@@ -75,6 +75,7 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # queue_inbox = false     # true: hold inbox updates until the coordinator's turn ends instead of steering them into it
 # task_coordinators = 0   # pi-rpc: run up to this many task coordinators at once, one per task (0: off; at most 100; docs/design/coordinator-per-task.md)
 # parked_on_main = false  # true: inbox items about a task with a parked delegation go to the main coordinator instead of resuming a task coordinator for it
+# untasked_lanes = false  # true: a delegation with no task runs in a task coordinator of its own too, so the main coordinator only routes
 
 # [desk]                  # optional supervised background desk daemon & attach client settings (docs/desk-daemon.md)
 # daemon = false          # true: bare `quartermaster desk` attaches to the background desk daemon

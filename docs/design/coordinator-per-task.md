@@ -274,11 +274,27 @@ lists each running one's resources.
   parallelism. `## Boundaries` is prose; a task that must not overlap
   another says so with a `lock:*` label.
 
+## A router-only main session (shipped, opt-in)
+
+With `[delegated] untasked_lanes = true`, a delegation that names no task
+runs in a task coordinator of its own too, keyed `delegation:<id>`, so the
+main session only routes: inbox wakes for tasks no task coordinator
+holds, recovery notices and dialog answers. Its context stays near the
+fixed prompt.
+
+The design first had the desk give every delegation a task. Keying the
+lane by the delegation does the same without a task for every quick
+question. If the work turns into a task, the task coordinator creates or
+finds it and dispatches there.
+
+It is off by default: a quick question loses the main session's
+accumulated context and pays a fresh session's fixed prompt. Compare
+`coordinator metrics` with the main session's per-wake cost to decide.
+
 ## Later phases
 
-1. **A router-only main session.** The desk gives every delegation a task,
-   so the main session only routes, and its context stays near the fixed
-   prompt.
+None planned. Candidates: a Postgres task lease once coordinators span
+hosts; fencing the MCP and `work` paths.
 
 ## Turning it on
 

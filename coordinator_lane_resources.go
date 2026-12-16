@@ -53,6 +53,9 @@ func (s *coordinatorExec) resourcesFor(tasks []string) map[string][]string {
 	var stale []string
 	s.mu.Lock()
 	for _, t := range tasks {
+		if strings.HasPrefix(t, untaskedLanePrefix) {
+			continue // no task, no resources
+		}
 		if c, ok := s.laneRes[t]; ok && now.Sub(c.at) < laneResourceTTL {
 			out[t] = c.names
 		} else if !slices.Contains(stale, t) {
