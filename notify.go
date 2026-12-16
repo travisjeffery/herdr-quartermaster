@@ -80,7 +80,7 @@ type notifyStatusFile struct {
 type notifySinkState struct {
 	LastAttemptAt time.Time             `json:"last_attempt_at,omitempty"`
 	LastSuccessAt time.Time             `json:"last_success_at,omitempty"`
-	LastState     string                `json:"last_state,omitempty"` // submitted, failed, timeout, skipped_cooldown
+	LastState     string                `json:"last_state,omitempty"` // attempting, submitted, failed, timeout, unknown, skipped_cooldown
 	LastError     string                `json:"last_error,omitempty"`
 	TotalSent     int                   `json:"total_sent"`
 	TotalFailed   int                   `json:"total_failed"`
@@ -1047,15 +1047,8 @@ func recordNotifyOutcome(name string, attemptAt, finishedAt time.Time, res notif
 	})
 }
 
-func runNotifyJobs(ctx context.Context, cfg Config, env notifyEnv, jobs []notifyJob, wg *sync.WaitGroup) {
-	if len(jobs) == 0 {
-		return
-	}
-	runNotifyJobsWithInboxURL(ctx, cfg, env, jobs, resolveSafeTapInboxURL(cfg, env), wg)
-}
-
-func runNotifyJobsWithInboxURL(ctx context.Context, cfg Config, env notifyEnv, jobs []notifyJob, inboxURL string, wg *sync.WaitGroup) {
-	_ = cfg
+// Async jobs already own a slot and durable attempt intent from stageDueNotifyJobs.
+func runStagedNotifyJobs(ctx context.Context, env notifyEnv, jobs []notifyJob, inboxURL string, wg *sync.WaitGroup) {
 	if len(jobs) == 0 {
 		return
 	}
@@ -1078,43 +1071,36 @@ func runNotifyJobsWithInboxURL(ctx context.Context, cfg Config, env notifyEnv, j
 		}
 	}
 
-	if wg != nil {
-		for _, job := range jobs {
-			select {
-			case notifySem <- struct{}{}:
-				wg.Add(1)
-				go func(j notifyJob) {
-					defer wg.Done()
-					defer func() { <-notifySem }()
-					execOne(j)
-				}(job)
-			default:
-				env.log("notify sink %s: skipped dispatch (concurrency limit reached)", job.Sink.Name)
-				if job.Sink.Type == privateDesktopType {
-					if err := recordNotifyOutcome(job.Sink.Name, job.AttemptAt, env.clock(), notifyDeliveryResult{State: "skipped_busy", Err: "dispatch capacity reached"}); err != nil {
-						env.log("notify status save (%s): %v", job.Sink.Name, err)
-					}
-				}
-			}
-		}
-		return
+	async := wg != nil
+	if !async {
+		wg = &sync.WaitGroup{}
 	}
-
-	var localWG sync.WaitGroup
 	for _, job := range jobs {
-		localWG.Add(1)
-		go func(j notifyJob) {
-			defer localWG.Done()
-			execOne(j)
-		}(job)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if async {
+				defer func() { <-notifySem }()
+			}
+			execOne(job)
+		}()
 	}
-	localWG.Wait()
+	if !async {
+		wg.Wait()
+	}
 }
 
-func collectDueNotifyJobs(st *notifyStatusFile, sinks []notifySink, now time.Time) []notifyJob {
+// Under the notify lock, atomically save pending items or an attempt intent.
+// Reserve capacity before consuming the queue: a full dispatcher hasn't tried
+// delivery and the next pass (even after restart) must still see those items.
+func stageDueNotifyJobs(st *notifyStatusFile, sinks []notifySink, now time.Time, async bool) ([]notifyJob, error) {
 	var jobs []notifyJob
 	for _, sink := range sinks {
 		ss := st.Sinks[sink.Name]
+		if sink.Name == privateDesktopSinkName {
+			filterPrivatePending(&ss, sink, st.Episodes)
+			st.Sinks[sink.Name] = ss
+		}
 		if len(ss.PendingItems) == 0 && len(ss.PendingRunner) == 0 {
 			continue
 		}
@@ -1122,6 +1108,16 @@ func collectDueNotifyJobs(st *notifyStatusFile, sinks []notifySink, now time.Tim
 			ss.LastState = "skipped_cooldown"
 			st.Sinks[sink.Name] = ss
 			continue
+		}
+		if async {
+			select {
+			case notifySem <- struct{}{}:
+			default:
+				continue // keep pending; no attempt and no failure receipt
+			}
+		}
+		if sink.Type == privateDesktopType {
+			ss.LastState, ss.LastError = "attempting", ""
 		}
 		ev := buildNotifyEnvelopeForSink(ss.PendingItems, ss.PendingRunner, now)
 		ss.PendingItems = nil
@@ -1134,7 +1130,15 @@ func collectDueNotifyJobs(st *notifyStatusFile, sinks []notifySink, now time.Tim
 			AttemptAt: now,
 		})
 	}
-	return jobs
+	if err := saveNotifyStatus(*st); err != nil {
+		if async {
+			for range jobs {
+				<-notifySem
+			}
+		}
+		return nil, err
+	}
+	return jobs, nil
 }
 
 // reconcileNotifyWith updates durable episode deduplication in
@@ -1278,13 +1282,19 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 						continue
 					}
 					ss := st.Sinks[sink.Name]
-					ss.PendingItems = appendPendingNotifyItem(ss.PendingItems, it)
+					pending := it
+					if sink.Type == privateDesktopType {
+						// A deferred generic notice needs only the episode identity.
+						pending.Key = privatePendingPrefix + it.Key
+						pending.Summary, pending.PR, pending.Class = "", "", nil
+					}
+					ss.PendingItems = appendPendingNotifyItem(ss.PendingItems, pending)
 					st.Sinks[sink.Name] = ss
 				}
 			}
-			jobs = collectDueNotifyJobs(&st, sinks, now)
 		}
-		return saveNotifyStatus(st)
+		jobs, err = stageDueNotifyJobs(&st, sinks, now, wg != nil)
+		return err
 	})
 	if err != nil {
 		return err
@@ -1305,7 +1315,7 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 		}
 		feedErr = appendNotifyFeedEvents(feedEnvelopes)
 	}
-	runNotifyJobsWithInboxURL(ctx, cfg, env, jobs, inboxURL, wg)
+	runStagedNotifyJobs(ctx, env, jobs, inboxURL, wg)
 	return feedErr
 }
 
@@ -1329,7 +1339,9 @@ func dispatchNotifyInboxRunner(ctx context.Context, cfg Config, env notifyEnv, t
 	if !cfg.Notify.enabled() {
 		return feedErr
 	}
-	sinks := configuredNotifySinks(cfg)
+	// Only the ticker has a fresh view of private attention episodes and
+	// owns their local desktop session. A runner must not drain its queue.
+	sinks := slices.DeleteFunc(configuredNotifySinks(cfg), func(s notifySink) bool { return s.Type == privateDesktopType })
 	if len(sinks) == 0 {
 		return feedErr
 	}
@@ -1354,13 +1366,13 @@ func dispatchNotifyInboxRunner(ctx context.Context, cfg Config, env notifyEnv, t
 			ss.PendingRunner = appendPendingNotifyRunner(ss.PendingRunner, entry)
 			st.Sinks[sink.Name] = ss
 		}
-		jobs = collectDueNotifyJobs(&st, sinks, now)
-		return saveNotifyStatus(st)
+		jobs, err = stageDueNotifyJobs(&st, sinks, now, false)
+		return err
 	})
 	if err != nil {
 		return err
 	}
-	runNotifyJobsWithInboxURL(ctx, cfg, env, jobs, inboxURL, nil)
+	runStagedNotifyJobs(ctx, env, jobs, inboxURL, nil)
 	return feedErr
 }
 
@@ -1466,7 +1478,7 @@ func writeNotifyStatus(w io.Writer, rep NotifyStatusReport, asJSON bool, now tim
 		}
 		fmt.Fprintf(w, "  delivery: %s\n", delivery)
 		if s.Pending > 0 {
-			fmt.Fprintf(w, "  pending:  %d queued (waiting for cooldown)\n", s.Pending)
+			fmt.Fprintf(w, "  pending:  %d queued (waiting for dispatch)\n", s.Pending)
 		}
 		if s.LastError != "" {
 			fmt.Fprintf(w, "  error:    %s\n", s.LastError)
@@ -1520,6 +1532,11 @@ func runNotifyTest(ctx context.Context, cfg Config, env notifyEnv, sinkFilter st
 	results := make([]notifyTestSinkResult, len(targets))
 	failed := 0
 	for i, sink := range targets {
+		if sink.Type == privateDesktopType {
+			if err := stagePrivateDesktopTest(now); err != nil {
+				return err // never submit without a durable attempt intent
+			}
+		}
 		res := deliverNotifySink(ctx, sink, ev, env)
 		finishedAt := env.clock()
 		if finishedAt.Before(now) {

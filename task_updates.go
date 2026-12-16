@@ -46,9 +46,47 @@ var taskUpdateFeedLabels = map[string]string{
 	"needs_me": "Decision requested", "blocked": "Task blocked", "worker_blocked": "Worker waiting for approval",
 	"pr_green": "Checks passed", "pr_ready": "PR ready to merge", "pr_merged": "PR merged",
 }
-var taskUpdatePhases = map[string]string{
-	"pr_opened": "PR opened", "merged": "Merge reported", "applied": "Change applied", "verified": "Verification reported",
-	"implemented": "Implementation reported", "tested": "Testing reported", "deployed": "Deployment reported", "progress": "Progress reported",
+var taskUpdatePhases = map[string]struct{ subject, success string }{
+	"pr_opened": {"PR opening", "PR opened"}, "merged": {"Merge", "Merge reported"},
+	"applied": {"Apply", "Change applied"}, "verified": {"Verification", "Verification reported"},
+	"implemented": {"Implementation", "Implementation reported"}, "tested": {"Testing", "Testing reported"},
+	"deployed": {"Deployment", "Deployment reported"}, "progress": {"Progress", "Progress reported"},
+}
+
+// Phase names describe an activity, not its outcome. A blocked report is
+// historical evidence, actionable only when there is also a current blocker
+// and no later successful report for that phase. Never copy milestone prose.
+func addTaskMilestones(row inboxFleetThread, status string, now time.Time, add func(taskUpdate)) {
+	lastOK := map[string]time.Time{}
+	for _, m := range row.Milestones {
+		if at, err := time.Parse(time.RFC3339Nano, m.At); err == nil && m.Status == "ok" && !at.After(now) && at.After(lastOK[m.Phase]) {
+			lastOK[m.Phase] = at
+		}
+	}
+	for _, m := range row.Milestones {
+		phase, known := taskUpdatePhases[m.Phase]
+		at, err := time.Parse(time.RFC3339Nano, m.At)
+		if !known || err != nil {
+			continue
+		}
+		label, urgent := phase.subject+": update reported", false
+		switch m.Status {
+		case "ok":
+			label = phase.success
+		case "warn":
+			label = phase.subject + ": warning reported"
+		case "blocked":
+			switch {
+			case status == StatusClosed || lastOK[m.Phase].After(at):
+				label = phase.subject + ": earlier blocker reported"
+			case status == StatusBlocked || row.AgentStatus == "blocked":
+				label, urgent = phase.subject+": blocker reported; task or worker currently blocked", true
+			default:
+				label = phase.subject + ": blocker reported; current block not confirmed"
+			}
+		}
+		add(taskUpdate{ID: updateFingerprint("milestone", row.Bead, m.At, m.Phase, m.Status, m.Summary), Task: row.Bead, Change: label, At: at, Urgent: urgent})
+	}
 }
 
 func updateFingerprint(parts ...string) string {
@@ -87,20 +125,7 @@ func projectTaskUpdates(base *cachedInboxBase, feed notifyFeedFile, now time.Tim
 			continue
 		}
 		workerBlocked[row.Bead] = row.AgentStatus == "blocked"
-		for _, m := range row.Milestones {
-			label := taskUpdatePhases[m.Phase]
-			if label == "" {
-				continue
-			}
-			at, err := time.Parse(time.RFC3339Nano, m.At)
-			if err != nil {
-				continue
-			}
-			if m.Status == "warn" || m.Status == "blocked" {
-				label += " (" + m.Status + ")"
-			}
-			add(taskUpdate{ID: updateFingerprint("milestone", row.Bead, m.At, m.Phase, m.Status, m.Summary), Task: row.Bead, Change: label, At: at})
-		}
+		addTaskMilestones(row, visible[row.Bead], now, add)
 	}
 	// Only the most recent still-current urgent episode per task belongs in the
 	// attention bucket. Re-observations and answered/closed tasks aren't to-dos.
