@@ -927,6 +927,179 @@ test('preserves draft, retryable input_id, keybind mode, scroll position, jump-t
   }
 });
 
+const atMinute = (minute) => `2030-01-01T12:${minute}:00Z`;
+const promptTimes = ['10', '12', '14'].map(atMinute);
+const shortTime = (at) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+const checkTranscript = (env, bubbles, status, mode) => {
+  assert.equal(env.timeline.getAttribute('data-activity-mode'), mode);
+  const prompts = findByClass(env.timeline, 'msg-user');
+  assert.deepEqual(prompts.map((row) => {
+    const meta = findByClass(row, 'msg-meta')[0];
+    return [meta.firstChild.textContent, meta.children.at(-1).textContent];
+  }), promptTimes.map((at) => [status, shortTime(at)]));
+  assert.deepEqual(findByClass(env.timeline, 'msg-bubble').map((node) => node.textContent), bubbles);
+};
+
+for (const mode of ['responses', 'all']) {
+  test(`busy turn keeps prompt times and interleaved bubbles across settlement and reconnect (${mode})`, async () => {
+    const snapshot = { stream_id: 'sample', last_seq: 0, status: { alive: true }, events: [], inputs: [] };
+    const env = await bootDesk({
+      snapshot,
+      localStorage: new MockStorage({ qm_desk_activity_mode_v1: mode }),
+      onPostMessage({ input_id, text }) {
+        const input = { input_id, text, state: 'admitted', admitted_at: promptTimes[snapshot.inputs.length] };
+        snapshot.inputs.push(input);
+        return { status: 202, ok: true, async text() { return JSON.stringify({ ok: true, input }); } };
+      },
+    });
+    const emit = (kind, at, fields = {}) => {
+      const event = { kind, at, stream_id: 'sample', seq: ++snapshot.last_seq, ...fields };
+      snapshot.events.push(event);
+      env.liveStream.push(sseFrame(event));
+    };
+    const turn = { turn_id: 'busy' };
+    try {
+      emit('turn_start', atMinute('08'), turn);
+      emit('assistant_thinking_delta', atMinute('09'), { ...turn, delta: 'Planning' });
+      await flush();
+      for (const text of ['First', 'Second', 'Third']) {
+        env.input.value = text;
+        env.doc.getElementById('desk-composer').dispatch('submit');
+        await flush();
+        const { input_id, admitted_at } = snapshot.inputs.at(-1);
+        assert.equal(findByClass(env.timeline, 'msg-user').length, snapshot.inputs.length);
+        // The POST echo can beat earlier SSE frames. Sequence, not role, breaks ties.
+        if (text === 'Second') emit('assistant_message', admitted_at, { ...turn, text: 'Progress' });
+        // The stream append can also be later than the durable admission.
+        const at = text === 'First' ? atMinute('11') : admitted_at;
+        emit('input_admitted', at, { input_id, text });
+        emit('input_state', at, { input_id, input_state: 'accepted' });
+        await flush();
+      }
+      emit('assistant_text_delta', promptTimes[2], { ...turn, delta: 'An' });
+      emit('assistant_message', atMinute('16'), { ...turn, text: 'Answer' });
+      await flush();
+      const expected = ['First', 'Progress', 'Second', 'Third', 'Answer'];
+      checkTranscript(env, expected, 'running', mode);
+      for (const input of snapshot.inputs) {
+        input.state = 'completed';
+        emit('input_state', atMinute('16'), { ...turn, input_id: input.input_id, input_state: 'completed' });
+      }
+      emit('turn_end', atMinute('16'), turn);
+      await flush();
+      checkTranscript(env, expected, 'done', mode);
+      env.reconnectBtn.dispatch('click');
+      await flush();
+      assert.equal(env.fetchCalls.filter(({ url }) => url.startsWith('/desk/snapshot')).length, 2);
+      assert.equal(env.fetchCalls.filter(({ url }) => url === '/desk/messages').length, 3);
+      checkTranscript(env, expected, 'done', mode);
+      assert.equal(findByTag(env.timeline, 'details').length, mode === 'all' ? 1 : 0);
+    } finally {
+      env.close();
+    }
+  });
+
+  test(`reload recovers clipped admissions, not the common completion time (${mode})`, async () => {
+    const inputs = promptTimes.map((admitted_at, i) => ({
+      input_id: `sample-${i}`, text: `Prompt ${i}`, admitted_at, state: 'completed',
+    }));
+    const at = atMinute('16');
+    const events = [
+      { kind: 'assistant_message', text: 'Answer' },
+      ...inputs.map(({ input_id }) => ({ kind: 'input_state', input_id, input_state: 'completed' })),
+      { kind: 'turn_end' },
+    ].map((event, i) => ({ ...event, stream_id: 'sample', seq: 20 + i, turn_id: 'busy', at }));
+    const env = await bootDesk({
+      localStorage: new MockStorage({ qm_desk_activity_mode_v1: mode }),
+      snapshot: {
+        stream_id: 'sample', last_seq: 24, status: { alive: true }, has_more_before: true, events,
+        inputs: [{ input_id: 'older', state: 'completed', text: 'Outside window' }, ...inputs],
+      },
+    });
+    try {
+      checkTranscript(env, ['Prompt 0', 'Prompt 1', 'Prompt 2', 'Answer'], 'done', mode);
+    } finally {
+      env.close();
+    }
+  });
+
+  test(`mid-turn reload keeps interleaving and tied timestamps in stream order (${mode})`, async () => {
+    const inputs = promptTimes.map((admitted_at, i) => ({
+      input_id: `sample-${i}`, text: ['First', 'Second', 'Third'][i], admitted_at, state: 'accepted',
+    }));
+    const turn = { stream_id: 'sample', turn_id: 'busy' };
+    const events = [
+      { kind: 'turn_start', at: atMinute('08'), input_id: 'sample-0' },
+      { kind: 'assistant_thinking_delta', at: atMinute('09'), delta: 'Planning' },
+      ...inputs.flatMap(({ input_id, text, admitted_at: at }, i) => [
+        // Each reply shares its timestamp with the next admission.
+        ...(i === 1 ? [{ kind: 'assistant_message', at, text: 'Progress' }] : []),
+        { kind: 'input_admitted', at, input_id, text, turn_id: undefined },
+        { kind: 'input_state', at, input_id, input_state: 'accepted' },
+      ]),
+      { kind: 'assistant_text_delta', at: promptTimes[2], delta: 'An' },
+    ].map((event, i) => ({ ...turn, seq: i + 1, ...event }));
+    const env = await bootDesk({
+      localStorage: new MockStorage({ qm_desk_activity_mode_v1: mode }),
+      snapshot: {
+        stream_id: 'sample', last_seq: events.length, events, inputs,
+        // The daemon reports the last prompt accepted into the turn as active.
+        status: { alive: true, busy: true, phase: 'busy', active_input: 'sample-2' },
+      },
+    });
+    try {
+      checkTranscript(env, ['First', 'Progress', 'Second', 'Third', 'An'], 'running', mode);
+      // Only the block after the last prompt is still live.
+      const streaming = findByClass(env.timeline, 'msg-assistant').filter((n) => dumpText(n).includes('streaming'));
+      assert.equal(streaming.length, 1);
+      assert.equal(streaming[0], env.timeline.children.at(-1));
+      assert.equal(findByTag(env.timeline, 'details').length, mode === 'all' ? 1 : 0);
+      env.liveStream.push(sseFrame({ ...turn, seq: events.length + 1, kind: 'assistant_message', at: atMinute('16'), text: 'Answer' }));
+      await flush();
+      checkTranscript(env, ['First', 'Progress', 'Second', 'Third', 'Answer'], 'running', mode);
+    } finally {
+      env.close();
+    }
+  });
+
+  test(`hidden activity after a queued prompt moves the live block below it (${mode})`, async () => {
+    const env = await bootDesk({
+      localStorage: new MockStorage({ qm_desk_activity_mode_v1: mode }),
+      snapshot: { stream_id: 'sample', last_seq: 0, status: { alive: true }, events: [], inputs: [] },
+    });
+    let seq = 0;
+    const emit = (kind, fields = {}) =>
+      env.liveStream.push(sseFrame({ kind, at: promptTimes[0], stream_id: 'sample', seq: ++seq, turn_id: 'busy', ...fields }));
+    const rows = () => env.timeline.children.map((node) =>
+      node.classList.contains('msg-user') ? `user:${findByClass(node, 'msg-bubble')[0].textContent}` : node.className);
+    try {
+      emit('turn_start');
+      emit('assistant_text_delta', { delta: 'Working' });
+      emit('input_admitted', { turn_id: undefined, input_id: 'sample-next', text: 'Next' });
+      await flush();
+      // Thinking and tool events are hidden in Responses. They still start
+      // the turn's next block, so the earlier block must stop streaming.
+      emit('assistant_thinking_delta', { delta: 'Planning' });
+      emit('tool_start', { tool_call_id: 'call-1', tool_name: 'Read' });
+      await flush();
+      assert.deepEqual(rows(), ['msg msg-assistant', 'user:Next', 'msg msg-assistant']);
+      const [earlier, , live] = env.timeline.children;
+      assert.equal(findByClass(earlier, 'msg-bubble')[0].textContent, 'Working');
+      assert.equal(dumpText(earlier).includes('streaming'), false);
+      assert.equal(dumpText(live).includes('streaming'), true);
+      if (mode === 'responses') {
+        assert.equal(findByAttr(live, 'data-desk-working', 'true').length, 1);
+      } else {
+        assert.equal(findByTag(live, 'details').length, 1);
+        assert.equal(findByClass(live, 'tool-chip').length, 1);
+      }
+    } finally {
+      env.close();
+    }
+  });
+}
+
 test('handles mid-turn snapshot reload and interleaved text -> tool -> text streaming in Responses-only', async () => {
   const midTurnSnapshot = {
     stream_id: 'dstream-resp-6',

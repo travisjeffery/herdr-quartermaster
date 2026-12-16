@@ -1679,6 +1679,7 @@
       activeInputId: '',
       items: [],
       inputsById: Object.create(null),
+      pendingEchoes: new Set(),
       turnsById: Object.create(null),
       uncertain: [],
       handoffRefs: [],
@@ -4667,18 +4668,30 @@
       return section ? Boolean(state.sectionStore[section]) : !hasAnyTruncatedSSRSection();
     };
 
-    const ensureInputEntry = (inputId, text, at, stateStr, errMsg, forceState, attachments) => {
+    const ensureInputEntry = (input, source = input.kind) => {
+      const { input_id: inputId, text, attachments } = input;
+      const record = source === 'snapshot' || source === 'post';
+      // A state event dates the transition, never the prompt.
+      const at = input.admitted_at || (source === 'input_admitted' && input.at);
+      const stateStr = record ? input.state : input.input_state;
+      const errMsg = record ? input.error : input.error && input.notice;
       const existing = state.inputsById[inputId];
       if (existing) {
         if (text && !existing.text) existing.text = text;
         if (Array.isArray(attachments) && attachments.length > 0) {
           existing.attachments = attachments;
         }
-        if (stateStr && (forceState || inputStateRank(stateStr) >= inputStateRank(existing.state))) {
+        if (
+          stateStr &&
+          (source === 'snapshot' || inputStateRank(stateStr) >= inputStateRank(existing.state))
+        ) {
           existing.state = stateStr;
         }
         if (errMsg) existing.error = errMsg;
-        if (at && !existing.at) existing.at = at;
+        if (at && (record || !existing.at)) existing.at = at;
+        if (source === 'input_admitted' && state.pendingEchoes.delete(existing)) {
+          state.items.push(existing);
+        }
         return existing;
       }
       const entry = {
@@ -4691,7 +4704,10 @@
         at: at || '',
       };
       state.inputsById[inputId] = entry;
-      state.items.push(entry);
+      // A POST may beat earlier stream events. Show it immediately, but let
+      // input_admitted place the same bubble at its actual sequence position.
+      if (source === 'post') state.pendingEchoes.add(entry);
+      else state.items.push(entry);
       return entry;
     };
 
@@ -4712,6 +4728,7 @@
         model: ev.model || '',
         streaming: true,
         segments: [],
+        blockStart: 0,
         toolsById: Object.create(null),
         at: ev.at || '',
       };
@@ -4732,14 +4749,34 @@
       }
     };
 
-    const appendThinkingDelta = (turn, delta) => {
+    const appendTurnSegment = (turn, ev, segment) => {
+      // A busy turn can span several prompts. Leave earlier content in place
+      // and start a new display block at the first event of the next segment.
+      // The live turn still owns all segments for tool updates and settlement.
+      if (state.items.at(-1) !== turn) {
+        const index = state.items.indexOf(turn);
+        const segments = turn.segments.slice(turn.blockStart);
+        if (segments.length) {
+          state.items[index] = { ...turn, segments, blockStart: 0, streaming: false };
+        } else {
+          state.items.splice(index, 1); // Empty turn_start placeholder.
+        }
+        turn.blockStart = turn.segments.length;
+        turn.at = ev.at || '';
+        state.items.push(turn);
+      }
+      turn.segments.push(segment);
+    };
+
+    const appendThinkingDelta = (turn, ev) => {
+      const delta = ev.delta;
       if (!delta) return;
       const last = turn.segments[turn.segments.length - 1];
       if (last && last.kind === 'thinking' && last.streaming) {
         last.text += delta;
         return;
       }
-      turn.segments.push({
+      appendTurnSegment(turn, ev, {
         kind: 'thinking',
         id: `${turn.turnId}:seg-${turn.segments.length}`,
         text: delta,
@@ -4747,14 +4784,15 @@
       });
     };
 
-    const appendTextDelta = (turn, delta) => {
+    const appendTextDelta = (turn, ev) => {
+      const delta = ev.delta;
       if (!delta) return;
       const last = turn.segments[turn.segments.length - 1];
       if (last && last.kind === 'text' && last.streaming) {
         last.text += delta;
         return;
       }
-      turn.segments.push({
+      appendTurnSegment(turn, ev, {
         kind: 'text',
         text: delta,
         streaming: true,
@@ -4778,7 +4816,7 @@
         openText.streaming = false;
         openText.error = Boolean(ev.error);
       } else if (msgText) {
-        turn.segments.push({
+        appendTurnSegment(turn, ev, {
           kind: 'text',
           text: msgText,
           streaming: false,
@@ -4798,14 +4836,13 @@
     };
 
     const applyInputStateEvent = (ev, fromSnapshot) => {
-      const entry = ensureInputEntry(
-        ev.input_id,
-        ev.text,
-        ev.at,
-        ev.input_state,
-        ev.error ? ev.notice : '',
-        false,
-      );
+      const entry = ensureInputEntry(ev);
+      // A prompt queued during a busy turn is accepted into that turn, and
+      // the daemon then reports it as the active input.
+      const steeredTurn = ev.turn_id ? state.turnsById[ev.turn_id] : null;
+      if (steeredTurn && ev.input_id && ev.input_state === 'accepted') {
+        (steeredTurn.steeredInputIds ||= new Set()).add(ev.input_id);
+      }
       if (fromSnapshot) return;
 
       if (ev.input_state === 'inflight' || ev.input_state === 'accepted') {
@@ -4857,7 +4894,7 @@
           error: false,
         };
         tTool.toolsById[callId] = tool;
-        tTool.segments.push({ kind: 'tool', tool });
+        appendTurnSegment(tTool, ev, { kind: 'tool', tool });
       }
       if (ev.tool_name) tool.name = ev.tool_name;
       if (ev.tool_summary) tool.summary = ev.tool_summary;
@@ -4883,15 +4920,7 @@
 
       switch (ev.kind) {
         case 'input_admitted':
-          ensureInputEntry(
-            ev.input_id,
-            ev.text,
-            ev.at,
-            ev.input_state || 'admitted',
-            '',
-            false,
-            ev.attachments,
-          );
+          ensureInputEntry(ev);
           break;
         case 'input_state':
           applyInputStateEvent(ev, fromSnapshot);
@@ -4908,12 +4937,12 @@
         }
         case 'assistant_thinking_delta': {
           const turn = ensureTurnEntry(ev.turn_id, ev);
-          appendThinkingDelta(turn, ev.delta || '');
+          appendThinkingDelta(turn, ev);
           break;
         }
         case 'assistant_text_delta': {
           const turn = ensureTurnEntry(ev.turn_id, ev);
-          appendTextDelta(turn, ev.delta || '');
+          appendTextDelta(turn, ev);
           break;
         }
         case 'assistant_message': {
@@ -5022,7 +5051,11 @@
         for (let i = state.items.length - 1; i >= 0; i -= 1) {
           const item = state.items[i];
           if (item.type !== 'assistant' || !item.streaming) continue;
-          if (!activeTurnInput || item.inputId === activeTurnInput) {
+          if (
+            !activeTurnInput ||
+            item.inputId === activeTurnInput ||
+            item.steeredInputIds?.has(activeTurnInput)
+          ) {
             keepTurn = item;
             break;
           }
@@ -5039,29 +5072,36 @@
       if (!snap || typeof snap !== 'object') return;
       state.items = [];
       state.inputsById = Object.create(null);
+      state.pendingEchoes.clear();
       state.turnsById = Object.create(null);
       state.ackedIds = Object.create(null);
       state.liveAckedIds = Object.create(null);
 
-      // Replay historical timeline events first (timeline projection only).
-      if (Array.isArray(snap.events)) {
-        for (const ev of snap.events) applyEvent(ev, true);
+      // Events are a contiguous tail. A transition without its admission
+      // belongs before that tail, in the daemon's original admission order.
+      // Keep unrelated, older completed inputs outside the history window.
+      const events = Array.isArray(snap.events) ? snap.events : [];
+      const inputs = Array.isArray(snap.inputs) ? snap.inputs : [];
+      const admitted = new Set();
+      const updated = new Set();
+      for (const ev of events) {
+        if (ev?.kind === 'input_admitted') admitted.add(ev.input_id);
+        if (ev?.kind === 'input_state') updated.add(ev.input_id);
       }
+      const isPending = (rec) => ['admitted', 'inflight', 'accepted', 'uncertain'].includes(rec.state);
+      const tailStart = Date.parse(events[0]?.at);
+      for (const rec of inputs) {
+        if (!rec?.input_id || admitted.has(rec.input_id)) continue;
+        if (updated.has(rec.input_id) || (isPending(rec) && Date.parse(rec.admitted_at) <= tailStart)) {
+          ensureInputEntry(rec, 'snapshot');
+        }
+      }
+      for (const ev of events) applyEvent(ev, true);
 
-      // Overlay authoritative durable input records from snapshot.inputs.
-      if (Array.isArray(snap.inputs)) {
-        for (const rec of snap.inputs) {
-          if (!rec?.input_id) continue;
-          if (state.inputsById[rec.input_id]) {
-            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, true, rec.attachments);
-          } else if (
-            rec.state === 'admitted' ||
-            rec.state === 'inflight' ||
-            rec.state === 'accepted' ||
-            rec.state === 'uncertain'
-          ) {
-            ensureInputEntry(rec.input_id, rec.text, rec.admitted_at, rec.state, rec.error, true, rec.attachments);
-          }
+      // Overlay authoritative durable state without changing stream order.
+      for (const rec of inputs) {
+        if (rec?.input_id && (state.inputsById[rec.input_id] || isPending(rec))) {
+          ensureInputEntry(rec, 'snapshot');
         }
       }
 
@@ -5158,7 +5198,8 @@
       const wrap = el('div', 'msg msg-assistant');
       if (item.turnId) wrap.setAttribute('data-turn-id', item.turnId);
       let renderedContent = false;
-      for (const seg of item.segments) {
+      for (let i = item.blockStart; i < item.segments.length; i += 1) {
+        const seg = item.segments[i];
         if (seg.kind === 'thinking') {
           if (responsesOnly) continue;
           renderedContent = true;
@@ -5279,7 +5320,8 @@
         state.renderedTurnIds = Object.create(null);
         clearChildren(dom.timeline);
 
-        if (state.items.length === 0) {
+        const items = state.pendingEchoes.size ? [...state.items, ...state.pendingEchoes] : state.items;
+        if (items.length === 0) {
           const emptyMsg = state.alive
             ? 'Connected to the supervised desk daemon. Send a message below to start a turn.'
             : 'No desk chat history yet.';
@@ -5288,7 +5330,7 @@
         }
 
         let renderedCount = 0;
-        for (const item of state.items) {
+        for (const item of items) {
           const node = renderTimelineItem(item);
           if (node) {
             dom.timeline.appendChild(node);
@@ -5415,8 +5457,11 @@
             Boolean(existingTurn) &&
             Boolean(state.renderedTurnIds[turnKey]) &&
             (!parsed.model || parsed.model === existingTurn.model);
+          const lastItem = state.items.at(-1);
           applyEvent(parsed, false);
-          if (skipTimelineRebuild) {
+          // Hidden activity can still start a new display block below a
+          // queued prompt, which moves the turn and closes its earlier block.
+          if (skipTimelineRebuild && state.items.at(-1) === lastItem) {
             if (state.sessionId !== prevSessionId) syncControls();
           } else {
             renderAll();
@@ -5665,16 +5710,7 @@
         saveDraftState(draft);
 
         if (res.body?.input) {
-          const rec = res.body.input;
-          ensureInputEntry(
-            rec.input_id,
-            rec.text,
-            rec.admitted_at,
-            rec.state,
-            rec.error,
-            false,
-            rec.attachments,
-          );
+          ensureInputEntry(res.body.input, 'post');
         }
         setComposerNotice(res.body?.deduped ? 'Already admitted (deduped).' : '', '');
         renderAll();
