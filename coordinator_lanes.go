@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -134,8 +135,10 @@ type execLane struct {
 	resumeItems []InboxItem
 	// waitingSince is when the lane's work was ready, for its metrics.
 	waitingSince time.Time
-	ended        chan struct{}
-	endOnce      bool
+	// resources are its task's, for the resource graph.
+	resources []string
+	ended     chan struct{}
+	endOnce   bool
 }
 
 // endLocked tells the lane's runner the lane is done.
@@ -155,12 +158,13 @@ type execLaneStatus struct {
 	StartedAt    time.Time `json:"started_at,omitzero"`
 	Busy         bool      `json:"busy"`
 	Resumed      bool      `json:"resumed,omitempty"`
+	Resources    []string  `json:"resources,omitempty"`
 }
 
 func (s *coordinatorExec) laneStatusLocked() []execLaneStatus {
 	var out []execLaneStatus
 	for _, l := range s.lanes {
-		st := execLaneStatus{Task: l.task, DelegationID: l.delegation, SessionFile: l.sessionFile, StartedAt: l.started, Busy: l.busy, Resumed: l.resume != nil}
+		st := execLaneStatus{Task: l.task, DelegationID: l.delegation, SessionFile: l.sessionFile, StartedAt: l.started, Busy: l.busy, Resumed: l.resume != nil, Resources: l.resources}
 		if l.proc != nil && l.proc.cmd.Process != nil {
 			st.PID = l.proc.cmd.Process.Pid
 		}
@@ -192,6 +196,7 @@ func (s *coordinatorExec) startLanes() {
 		return
 	}
 	for {
+		res := s.resourcesFor(s.waitingTasks())
 		s.mu.Lock()
 		now := time.Now()
 		if s.stopping || len(s.lanes) >= s.opts.TaskCoordinators {
@@ -207,14 +212,18 @@ func (s *coordinatorExec) startLanes() {
 		}
 		idx := slices.IndexFunc(s.queue, func(id string) bool {
 			task := s.queueTask[id]
-			return task != "" && s.lanes[task] == nil
+			if task == "" || s.lanes[task] != nil {
+				return false
+			}
+			owner, _ := s.resourceConflictLocked(task, res[task])
+			return owner == ""
 		})
 		if idx < 0 {
 			s.mu.Unlock()
 			return
 		}
 		id := s.queue[idx]
-		l := &execLane{task: s.queueTask[id], delegation: id, reqID: "delegation-" + id, ended: make(chan struct{})}
+		l := &execLane{task: s.queueTask[id], delegation: id, reqID: "delegation-" + id, resources: res[s.queueTask[id]], ended: make(chan struct{})}
 		s.queue = slices.Delete(slices.Clone(s.queue), idx, idx+1)
 		s.lanes[l.task] = l
 		s.mu.Unlock()
@@ -673,8 +682,12 @@ func (s *coordinatorExec) routeInbox() {
 		return at, at > from && at <= through && it.Bead != "" && it.Kind != EventCoordinatorExecDown && !cfg.suppressInteractiveNudgeFor(it)
 	}
 	var parked map[string]Delegation
+	var res map[string][]string
 	if resume {
 		parked = s.parkedFor(items, routable)
+		if len(parked) > 0 {
+			res = s.resourcesFor(slices.Collect(maps.Keys(parked)))
+		}
 	}
 	s.mu.Lock()
 	if through <= s.routedThrough {
@@ -695,7 +708,10 @@ func (s *coordinatorExec) routeInbox() {
 			if !ok || !s.canResumeLocked(it.Bead, now) {
 				continue
 			}
-			l = &execLane{task: it.Bead, delegation: d.ID, reqID: "resume-" + d.ID + "-" + rpcID(), resume: &d, waitingSince: it.At, ended: make(chan struct{})}
+			if owner, _ := s.resourceConflictLocked(it.Bead, res[it.Bead]); owner != "" {
+				continue
+			}
+			l = &execLane{task: it.Bead, delegation: d.ID, reqID: "resume-" + d.ID + "-" + rpcID(), resume: &d, waitingSince: it.At, resources: res[it.Bead], ended: make(chan struct{})}
 			s.lanes[l.task] = l
 			resumes = append(resumes, l)
 			l.resumeItems = append(l.resumeItems, it)
