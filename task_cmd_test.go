@@ -526,29 +526,107 @@ func TestTaskCmdVerbsAndCloseRefusal(t *testing.T) {
 		t.Fatalf("help = %q, %v", out, err)
 	}
 	h.fs.memories["lesson"] = store.Memory{Key: "lesson", Value: "remember this"}
-	if out, err := h.run(t, cfg, nil, "prime"); err != nil || !strings.Contains(out, "quartermaster close <id>") || !strings.Contains(out, "### lesson\nremember this") {
+	if out, err := h.run(t, cfg, nil, "prime"); err != nil || !strings.Contains(out, "quartermaster close <id>") || !strings.Contains(out, "quartermaster memory search <words>") || strings.Contains(out, "remember this") {
 		t.Fatalf("prime = %q, %v", out, err)
 	}
+}
 
-	// Many memories: prime stays within its budget, keeps the newest, and
-	// points at the rest instead of inlining them.
-	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+// TestTaskPrimeMemories: prime inlines no memory bodies, names only the keys
+// of the few matching a worker's task, and stays small however many memories
+// are stored.
+func TestTaskPrimeMemories(t *testing.T) {
+	h := newTaskHarness(storeBackendPG)
+	cfg := Config{}
 	for i := range 2000 {
 		k := fmt.Sprintf("bulk-%04d", i)
-		h.fs.memories[k] = store.Memory{Key: k, Value: strings.Repeat("x", 400), UpdatedAt: base.Add(time.Duration(i) * time.Minute)}
+		h.fs.memories[k] = store.Memory{Key: k, Value: "unrelated lesson about widgets " + strings.Repeat("x", 400)}
 	}
-	out, err = h.run(t, cfg, nil, "prime")
+	h.fs.memories["release-apply-gate"] = store.Memory{Key: "release-apply-gate", Value: "Release apply needs a passing gate plan preview first."}
+	h.fs.memories["review-rerun"] = store.Memory{Key: "review-rerun", Value: "Rerun the review after pushing a fix."}
+
+	out, err := h.run(t, cfg, nil, "prime")
 	if err != nil {
-		t.Fatalf("prime with many memories: %v", err)
+		t.Fatalf("prime: %v", err)
 	}
-	if len(out) > primeMemoryBudget+2048 {
-		t.Fatalf("prime = %d bytes, want <= %d", len(out), primeMemoryBudget+2048)
+	if len(out) > 1024 || strings.Contains(out, "###") || !strings.Contains(out, "2002 stored lessons") {
+		t.Fatalf("prime without a task = %d bytes:\n%s", len(out), out)
 	}
-	if !strings.Contains(out, "quartermaster close <id>") || !strings.Contains(out, "### bulk-1999\n") || strings.Contains(out, "### bulk-0000\n") {
-		t.Fatalf("prime kept the wrong memories:\n%s", out)
+
+	created, err := h.run(t, cfg, nil, "create", "Roll out the release apply gate change", "-d", "Preview the gate plan before applying.", "--json")
+	if err != nil {
+		t.Fatalf("create: %v", err)
 	}
-	if !strings.Contains(out, "more memories not shown") || !strings.Contains(out, "quartermaster memory get <key>") {
-		t.Fatalf("prime lacks the pointer to the rest:\n%s", out)
+	var task struct{ ID string }
+	if err := json.Unmarshal([]byte(created), &task); err != nil || task.ID == "" {
+		t.Fatalf("create --json = %q, %v", created, err)
+	}
+	out, err = h.run(t, cfg, map[string]string{"QUARTERMASTER_BEAD": task.ID}, "prime")
+	if err != nil {
+		t.Fatalf("prime for task: %v", err)
+	}
+	if !strings.Contains(out, "Memories that may apply to "+task.ID+": `release-apply-gate`.") || strings.Contains(out, "gate plan preview first") || strings.Contains(out, "bulk-") || strings.Contains(out, "review-rerun") {
+		t.Fatalf("prime for task named the wrong memories:\n%s", out)
+	}
+	if len(out) > 1024 {
+		t.Fatalf("prime for task = %d bytes", len(out))
+	}
+
+	// A task that shares at most one term with any memory inlines none.
+	created, err = h.run(t, cfg, nil, "create", "Tidy widgets", "--json")
+	if err != nil || json.Unmarshal([]byte(created), &task) != nil {
+		t.Fatalf("create: %q, %v", created, err)
+	}
+	if out, err = h.run(t, cfg, map[string]string{"QUARTERMASTER_BEAD": task.ID}, "prime"); err != nil || strings.Contains(out, "may apply") {
+		t.Fatalf("prime for an unmatched task = %q, %v", out, err)
+	}
+	// An unknown task still primes.
+	if out, err = h.run(t, cfg, map[string]string{"QUARTERMASTER_BEAD": "t-missing"}, "prime"); err != nil || !strings.Contains(out, "quartermaster close <id>") {
+		t.Fatalf("prime for a missing task = %q, %v", out, err)
+	}
+}
+
+func TestMemorySearch(t *testing.T) {
+	h := newTaskHarness(storeBackendPG)
+	env := h.env(Config{}, nil)
+	for i := range 8 {
+		k := fmt.Sprintf("deploy-note-%d", i)
+		h.fs.memories[k] = store.Memory{Key: k, Value: "a deploy lesson"}
+	}
+	h.fs.memories["cdn-ratelimit-override"] = store.Memory{Key: "cdn-ratelimit-override", Value: "Set the rate-limit rule to log-only, then deploy."}
+
+	if err := memoryCLI(Config{}, env, []string{"search", "cdn", "deploy"}, false); err != nil {
+		t.Fatalf("memory search: %v", err)
+	}
+	out := h.out.String()
+	if !strings.HasPrefix(out, "### cdn-ratelimit-override\n") {
+		t.Fatalf("best match not first:\n%s", out)
+	}
+	if strings.Count(out, "### ") != defaultMemorySearchLimit || !strings.Contains(out, "4 more memories match") {
+		t.Fatalf("search not limited to %d with a count of the rest:\n%s", defaultMemorySearchLimit, out)
+	}
+
+	h.out.Reset()
+	if err := memoryCLI(Config{}, env, []string{"search", "kubernetes"}, false); err != nil || !strings.Contains(h.out.String(), "No memories match") {
+		t.Fatalf("no-match search = %q, %v", h.out.String(), err)
+	}
+	h.out.Reset()
+	if err := memoryCLI(Config{}, env, []string{"search", "ratelimit"}, true); err != nil {
+		t.Fatalf("memory search --json: %v", err)
+	}
+	var got []memoryOutput
+	if err := json.Unmarshal(h.out.Bytes(), &got); err != nil || len(got) != 1 || got[0].Key != "cdn-ratelimit-override" {
+		t.Fatalf("memory search --json = %s, %v", h.out.String(), err)
+	}
+	if err := memoryCLI(Config{}, env, []string{"search"}, false); err == nil {
+		t.Fatalf("memory search without words accepted")
+	}
+}
+
+func TestMemoryTerms(t *testing.T) {
+	got := memoryTerms("Fix the Builder apply-gate for ABC-3710 and the builder")
+	want := []string{"builder", "apply", "gate", "abc", "3710"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("memoryTerms = %q, want %q", got, want)
 	}
 }
 
