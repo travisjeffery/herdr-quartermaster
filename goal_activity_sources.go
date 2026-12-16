@@ -38,7 +38,7 @@ func (src *goalSources) prepare(snap inboxSnapshot) {
 		byID := map[string]Bead{}
 		var ids []string
 		for _, b := range src.beads {
-			if isValidDeskTaskID(b.ID) && !visible[b.ID] {
+			if b.ID != "" && !visible[b.ID] {
 				visible[b.ID] = true
 				byID[b.ID] = b
 				ids = append(ids, b.ID)
@@ -66,6 +66,7 @@ func (src *goalSources) prepare(snap inboxSnapshot) {
 			src.warnings = append(src.warnings, "Pending Desk notices unavailable.")
 		}
 		goalDecisionMarks(byID, snap, src.notices, cards, h)
+		goalPlanMarks(byID, snap.Plans, h)
 		shown := slices.Clone(snap.Delegations)
 		known := map[string]bool{}
 		for _, d := range shown {
@@ -222,6 +223,30 @@ func goalDecisionMarks(tasks map[string]Bead, snap inboxSnapshot, notices []Desk
 			msg = "Approval prompt waiting for an operator."
 		}
 		h[id] = append(h[id], goalMark{"decision", "prompt:" + p.Hash, "Decision", msg, time.Time{}})
+	}
+}
+
+// The snapshot already selects pending checked plans. Use their explicit
+// task and full digest, never a short display digest, step text or URL. A
+// repeated observation of the same plan keeps its latest recorded event.
+func goalPlanMarks(tasks map[string]Bead, plans []inboxPlan, h map[string][]goalMark) {
+	pending := map[[2]string]inboxPlan{}
+	for _, p := range plans {
+		b, visible := tasks[p.Bead]
+		if !visible || b.Status == StatusClosed || p.Bead == "" || p.Digest == "" {
+			continue
+		}
+		key := [2]string{p.Bead, p.Digest}
+		if prev, ok := pending[key]; !ok || p.UpdatedAt.After(prev.UpdatedAt) {
+			pending[key] = p
+		}
+	}
+	for _, p := range pending {
+		context := "Pending checked plan " + short(p.Digest)
+		if p.Why != "" {
+			context += " · " + p.Why
+		}
+		h[p.Bead] = append(h[p.Bead], goalMark{"decision", "plan:" + p.Digest, "Plan decision", goalSnippet(context), p.UpdatedAt})
 	}
 }
 
