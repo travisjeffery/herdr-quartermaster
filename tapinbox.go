@@ -759,7 +759,12 @@ func (s *tapServer) redirectToDesk(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
-	http.Redirect(w, r, "/desk", http.StatusFound)
+	target := "/desk"
+	if r.URL.Path == "/inbox" || r.URL.Path == "/inbox/" {
+		// No fragment: the browser inherits a specific legacy bookmark, if any.
+		target = "/desk?scope=attention"
+	}
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 func (s *tapServer) handleRoot(w http.ResponseWriter, r *http.Request) {

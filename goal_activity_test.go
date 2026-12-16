@@ -206,22 +206,66 @@ func TestGoalActivityLegacyMilestonesAndPending(t *testing.T) {
 	}
 	b := Bead{ID: id, Status: StatusNeedsMe, Notes: "QUESTION: Select an example?\nOPTIONS:\n1. One\n2. Two\nCLASS: 1"}
 	tasks := map[string]Bead{id: b}
+	snap := inboxSnapshot{Questions: []inboxQuestion{{Bead: id}}}
 	decision := DeskEventItem{File: "notice-id", DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Bead: id, Question: "Select an example?", At: time.Unix(321, 0), Clears: &InboxCondition{Kind: "needs_me", Bead: id, Key: asked(b)}}}
-	goalDecisionMarks(tasks, []DeskEventItem{decision, decision}, cards, h)
+	goalDecisionMarks(tasks, snap, []DeskEventItem{decision, decision}, cards, h)
 	if len(h[id]) != 3 || h[id][2].Kind != "decision" || !h[id][2].At.Equal(decision.At) {
 		t.Fatalf("pending notice/card duplicated or misdated: %+v", h[id])
 	}
 	h = map[string][]goalMark{}
-	goalDecisionMarks(tasks, nil, cards, h)
+	goalDecisionMarks(tasks, snap, nil, cards, h)
 	if len(h[id]) != 1 || !h[id][0].At.IsZero() {
 		t.Fatalf("invented note timestamp: %+v", h[id])
 	}
 	b.Status = StatusClosed
 	tasks[id] = b
 	h = map[string][]goalMark{}
-	goalDecisionMarks(tasks, []DeskEventItem{decision}, cards, h)
+	goalDecisionMarks(tasks, snap, []DeskEventItem{decision}, cards, h)
 	if len(h) != 0 {
 		t.Fatal("closed task retained decision")
+	}
+}
+
+func TestGoalActivityAttentionUsesCurrentWaits(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	at := time.Unix(321, 0)
+	src := goalSources{cards: &inboxCardReader{}}
+	for _, id := range []string{"snoozed", "answered", "active", "unreadable", "resolved", "readable", "quota", "external"} {
+		status := StatusNeedsMe
+		if id == "unreadable" || id == "resolved" || id == "readable" {
+			status = StatusInProgress
+		}
+		if id == "external" {
+			status = StatusBlocked
+		}
+		src.beads = append(src.beads, Bead{ID: id, Status: status, Notes: "QUESTION: Which sample?"})
+	}
+	for _, id := range []string{"unreadable", "resolved", "readable"} {
+		src.notices = append(src.notices, DeskEventItem{File: "notice-" + id, DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Bead: id, Question: "Inspect the worker pane", At: at, Clears: &InboxCondition{Kind: "agent_blocked", Bead: id}}})
+	}
+	snap := inboxSnapshot{Questions: []inboxQuestion{{Bead: "active", Question: "Which sample?"}}, ParkedQuestions: []inboxQuestion{{Bead: "snoozed"}, {Bead: "quota"}}, Prompts: []inboxPrompt{{Bead: "readable", Hash: "current", Summary: "Current approval"}}, Fleet: []inboxFleetThread{{Bead: "answered", AgentStatus: "working"}, {Bead: "unreadable", AgentStatus: "blocked"}, {Bead: "resolved", AgentStatus: "working"}, {Bead: "readable", AgentStatus: "blocked"}, {Bead: "quota", QuotaWait: &inboxWorkerQuotaWait{Label: "Waiting on quota"}}}}
+	rows := map[string]*goalTask{}
+	for _, g := range src.groupsFor(snap, goalRequest{Scope: "attention"}) {
+		for _, row := range g.Tasks {
+			rows[row.ID] = row
+		}
+	}
+	for _, id := range []string{"snoozed", "answered", "resolved"} {
+		if rows[id] != nil || len(src.history[id]) != 0 {
+			t.Errorf("%s has a stale wait: row=%v history=%v", id, rows[id], src.history[id])
+		}
+	}
+	for _, id := range []string{"active", "unreadable", "readable", "quota", "external"} {
+		if rows[id] == nil {
+			t.Fatalf("missing current blocker %s", id)
+		}
+	}
+	unreadable := rows["unreadable"]
+	if len(unreadable.Marks) != 1 || unreadable.Marks[0].Kind != "decision" || unreadable.Blocker != "Inspect the worker pane" || !unreadable.Updated.Equal(at) {
+		t.Errorf("unreadable prompt lost notice: %+v", unreadable)
+	}
+	if p := rows["readable"]; len(p.Marks) != 1 || p.Blocker != "Current approval" || !p.Updated.IsZero() {
+		t.Errorf("stale notice superseded readable approval: %+v", p)
 	}
 }
 

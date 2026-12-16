@@ -182,7 +182,7 @@ func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
 		scope, name    string
 		attentionCount int
 	}{
-		{"prompts", "activity_prompts", len(s.Prompts)}, {"questions", "body_questions", len(s.Questions)}, {"plans", "activity_plans", len(s.Plans)}, {"proposals", "activity_proposals", len(s.Proposals)}, {"ready", "activity_ready", len(s.ReadyToMerge)}, {"delegations", "body_delegations", 0}, {"", "activity_pending_results", len(s.HandoffResults)}, {"stale-triage", "body_stale_triage", 0},
+		{"prompts", "activity_prompts", len(s.Prompts)}, {"questions", "body_questions", len(s.Questions)}, {"plans", "activity_plans", len(s.Plans)}, {"proposals", "activity_proposals", len(s.Proposals)}, {"ready", "activity_ready", len(s.ReadyToMerge)}, {"delegations", "body_delegations", 0}, {"attention", "activity_pending_results", 0}, {"stale-triage", "body_stale_triage", 0},
 	} {
 		if scope == panel.scope || attention && panel.attentionCount > 0 {
 			if err := render(panel.name, s); err != nil {

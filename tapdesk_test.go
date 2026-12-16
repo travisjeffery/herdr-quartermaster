@@ -3630,11 +3630,11 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 		t.Fatalf("HEAD /desk = %d body_len=%d, want 200 empty body", deskHead.Code, deskHead.Body.Len())
 	}
 
-	for _, p := range []string{"/", "/inbox", "/inbox/", "/desk/"} {
+	for p, want := range map[string]string{"/": "/desk", "/desk/": "/desk", "/inbox": "/desk?scope=attention", "/inbox/": "/desk?scope=attention"} {
 		for _, m := range []string{http.MethodGet, http.MethodHead} {
 			rec := doDeskReq(s, m, tapGuardName+p, nil, nil, tapPhoneAddr)
-			if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/desk" {
-				t.Fatalf("%s %s = %d Location=%q, want 302 /desk", m, p, rec.Code, rec.Header().Get("Location"))
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != want {
+				t.Fatalf("%s %s = %d Location=%q, want 302 %s", m, p, rec.Code, rec.Header().Get("Location"), want)
 			}
 			if rec.Header().Get("Cache-Control") != "no-store" {
 				t.Errorf("%s %s Cache-Control = %q, want no-store", m, p, rec.Header().Get("Cache-Control"))

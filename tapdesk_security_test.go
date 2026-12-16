@@ -1498,7 +1498,7 @@ func TestTapDeskSecurityInboxRedirectNoAuthBypassOrOpenRedirect(t *testing.T) {
 		}
 	})
 
-	t.Run("authenticated redirects always target exact /desk regardless of query or host headers", func(t *testing.T) {
+	t.Run("authenticated redirects use fixed local destinations regardless of query or host headers", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		s := newTestDeskTapServer(t, defaultConfig(), "iphone181", func() (*DeskDaemonClient, bool) { return nil, false })
 
@@ -1522,8 +1522,12 @@ func TestTapDeskSecurityInboxRedirectNoAuthBypassOrOpenRedirect(t *testing.T) {
 				if rec.Code != http.StatusFound {
 					t.Errorf("%s %s = %d, want 302", method, target, rec.Code)
 				}
-				if loc := rec.Header().Get("Location"); loc != "/desk" {
-					t.Errorf("%s %s Location = %q, want exact /desk", method, target, loc)
+				want := "/desk"
+				if strings.HasPrefix(target, "http://evil.example/inbox") {
+					want = "/desk?scope=attention"
+				}
+				if loc := rec.Header().Get("Location"); loc != want {
+					t.Errorf("%s %s Location = %q, want exactly %q", method, target, loc, want)
 				}
 				if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 					t.Errorf("%s %s Cache-Control = %q, want no-store", method, target, got)

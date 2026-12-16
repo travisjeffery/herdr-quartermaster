@@ -1395,7 +1395,17 @@
       return true;
     };
     if (!syncActivityNavigation()) setTab(initialHashTab || (activity && savedTab === 'fleet' ? 'inbox' : savedTab) || defaultTab);
-    if (activity) window.addEventListener('hashchange', syncActivityNavigation);
+    if (activity) {
+      window.addEventListener('hashchange', syncActivityNavigation);
+      // Selecting Desk doesn't change the URL. A second tap on the current
+      // Activity shortcut must show its pane even without a hashchange.
+      for (const link of document.querySelectorAll('a[href$="#activity"]')) {
+        link.addEventListener('click', event => {
+          if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          if (link.href === window.location.href) syncActivityNavigation();
+        });
+      }
+    }
 
     const sidebarApi = window.qmDeskSidebar;
     const sidebar =
@@ -6178,7 +6188,15 @@
       }
     });
 
-    window.addEventListener('beforeunload', () => {
+    window.addEventListener('beforeunload', event => {
+      // Images are deliberately memory-only. Let the operator stay on this
+      // document rather than silently losing staged files on a scope change.
+      if (!attachmentsCtrl?.hasPending?.()) return;
+      event.preventDefault();
+      event.returnValue = true;
+    });
+    window.addEventListener('pagehide', event => {
+      if (event.persisted) return; // A restored page still owns its draft.
       cancelStream();
       attachmentsCtrl?.destroy?.();
       taskLinkResolver?.destroy?.();

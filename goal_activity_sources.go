@@ -57,30 +57,7 @@ func (src *goalSources) prepare(snap inboxSnapshot) {
 		if src.noticeError {
 			src.warnings = append(src.warnings, "Pending Desk notices unavailable.")
 		}
-		// An archived, superseded or answered notice must not revive a question.
-		current := map[string]Bead{}
-		for _, q := range slices.Concat(snap.Questions, snap.ParkedQuestions) {
-			if b, ok := byID[q.Bead]; ok {
-				current[b.ID] = b
-			}
-		}
-		prompts := map[string]string{}
-		for _, p := range snap.Prompts {
-			prompts[p.Bead] = p.Hash
-		}
-		var notices []DeskEventItem
-		for _, n := range src.notices {
-			if n.Clears != nil && n.Clears.Kind == "prompt" {
-				if n.ExpectHash == "" || prompts[n.Bead] != n.ExpectHash {
-					continue
-				}
-				if b, ok := byID[n.Bead]; ok {
-					current[b.ID] = b
-				}
-			}
-			notices = append(notices, n)
-		}
-		goalDecisionMarks(current, notices, cards, h)
+		goalDecisionMarks(byID, snap, src.notices, cards, h)
 		shown := slices.Clone(snap.Delegations)
 		known := map[string]bool{}
 		for _, d := range shown {
@@ -168,9 +145,24 @@ func goalDelegationMarks(visible map[string]bool, shown []inboxDelegation, h map
 	}
 }
 
-func goalDecisionMarks(tasks map[string]Bead, notices []DeskEventItem, cards *inboxCardReader, h map[string][]goalMark) {
+// Match operator waits to active cards, or to a still-blocked worker for an
+// unreadable prompt. Neither needs_me nor a retained notice alone proves a wait.
+func goalDecisionMarks(tasks map[string]Bead, snap inboxSnapshot, notices []DeskEventItem, cards *inboxCardReader, h map[string][]goalMark) {
+	questions := map[string]inboxQuestion{}
+	for _, q := range snap.Questions {
+		questions[q.Bead] = q
+	}
+	prompts := map[string]inboxPrompt{}
+	for _, p := range snap.Prompts {
+		prompts[p.Bead] = p
+	}
+	blocked := map[string]bool{}
+	for _, w := range snap.Fleet {
+		blocked[w.Bead] = w.AgentStatus == "blocked"
+	}
 	seen := map[[2]string]bool{}
 	hasQuestion := map[string]bool{}
+	hasPrompt := map[string]bool{}
 	for _, e := range notices {
 		b, ok := tasks[e.Bead]
 		if !ok || b.Status == StatusClosed || e.Kind != DeskDecisionNeeded || e.Clears == nil || e.Clears.Bead != b.ID || e.File == "" {
@@ -178,11 +170,19 @@ func goalDecisionMarks(tasks map[string]Bead, notices []DeskEventItem, cards *in
 		}
 		switch e.Clears.Kind {
 		case "needs_me":
-			if b.Status != StatusNeedsMe || e.Clears.Key != asked(b) {
+			if _, active := questions[b.ID]; !active || b.Status != StatusNeedsMe || e.Clears.Key != asked(b) {
 				continue
 			}
 			hasQuestion[b.ID] = true
-		case "prompt", "agent_blocked": // The active Desk notice, not a transcript or a capability.
+		case "prompt":
+			if p, active := prompts[b.ID]; !active || e.ExpectHash == "" || p.Hash != e.ExpectHash {
+				continue
+			}
+			hasPrompt[b.ID] = true
+		case "agent_blocked":
+			if _, readable := prompts[b.ID]; !blocked[b.ID] || readable {
+				continue
+			}
 		default:
 			continue
 		}
@@ -197,27 +197,40 @@ func goalDecisionMarks(tasks map[string]Bead, notices []DeskEventItem, cards *in
 		}
 		h[b.ID] = append(h[b.ID], goalMark{"decision", e.File, "Decision", msg, e.At})
 	}
-	for _, b := range tasks {
-		if b.Status != StatusNeedsMe || hasQuestion[b.ID] {
+	for id, q := range questions {
+		b, ok := tasks[id]
+		if !ok || b.Status != StatusNeedsMe || hasQuestion[id] {
 			continue
 		}
-		msg := activeQuestionText(b.Notes)
-		if msg == "" {
-			continue
-		}
-		key := asked(b)
-		var at time.Time
-		q, structured := parseNeedsMeQuestion(b.Notes)
-		if pendingCommand(b.Notes) != "" {
-			msg = "Operator command requested. See Attention needed for details."
-		} else if structured {
-			msg = q.Summary()
-			// A card from a previous instance is not the clock for this one.
-			if c, ok := cards.loadQuestionCard(b.ID); ok && c.Hash != "" && c.Hash == q.Hash {
-				at, _ = time.Parse(time.RFC3339Nano, c.CreatedAt)
-				msg = c.Question
-			}
-		}
-		h[b.ID] = append(h[b.ID], goalMark{"decision", "question:" + key, "Decision", goalSnippet(msg), at})
+		h[id] = append(h[id], goalQuestionMark(b, q, cards))
 	}
+	for id, p := range prompts {
+		b, ok := tasks[id]
+		if !ok || b.Status == StatusClosed || hasPrompt[id] {
+			continue
+		}
+		msg := goalSnippet(p.Summary)
+		if msg == "" {
+			msg = "Approval prompt waiting for an operator."
+		}
+		h[id] = append(h[id], goalMark{"decision", "prompt:" + p.Hash, "Decision", msg, time.Time{}})
+	}
+}
+
+func goalQuestionMark(b Bead, live inboxQuestion, cards *inboxCardReader) goalMark {
+	msg := live.Question
+	var at time.Time
+	if live.Kind == "run" || pendingCommand(b.Notes) != "" {
+		msg = "Operator command requested. See Attention needed for details."
+	} else if q, structured := parseNeedsMeQuestion(b.Notes); structured {
+		msg = q.Summary()
+		if c, ok := cards.loadQuestionCard(b.ID); ok && c.Hash != "" && c.Hash == q.Hash {
+			at, _ = time.Parse(time.RFC3339Nano, c.CreatedAt)
+			msg = c.Question
+		}
+	}
+	if msg == "" {
+		msg = "Waiting for an operator decision"
+	}
+	return goalMark{"decision", "question:" + asked(b), "Decision", goalSnippet(msg), at}
 }

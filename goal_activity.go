@@ -116,8 +116,6 @@ func projectGoalTask(b Bead, history []goalMark, byID map[string]Bead) *goalTask
 
 func goalBlocker(b Bead, byID map[string]Bead) string {
 	switch b.Status {
-	case StatusNeedsMe:
-		return "Waiting for an operator decision"
 	case StatusBlocked:
 		var deps []string
 		for _, d := range b.Dependencies {
