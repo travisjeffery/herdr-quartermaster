@@ -1528,9 +1528,11 @@ var notifyKnownEvents = map[string]bool{
 type NotifyConfig struct {
 	// Enabled turns configured outbound notification sinks on or off
 	// (default true when at least one sink is configured).
-	Enabled  *bool                 `toml:"enabled"`
-	Webhooks []NotifyWebhookConfig `toml:"webhooks"`
-	Commands []NotifyCommandConfig `toml:"commands"`
+	Enabled *bool `toml:"enabled"`
+	// PrivateDesktop submits generic attention notices only to the local OS.
+	PrivateDesktop bool                  `toml:"private_desktop"`
+	Webhooks       []NotifyWebhookConfig `toml:"webhooks"`
+	Commands       []NotifyCommandConfig `toml:"commands"`
 }
 
 // NotifyWebhookConfig is one [[notify.webhooks]] sink.
@@ -1555,8 +1557,10 @@ type NotifyCommandConfig struct {
 	CooldownSeconds *int     `toml:"cooldown_seconds"`
 }
 
-func (c NotifyConfig) hasSinks() bool { return len(c.Webhooks) > 0 || len(c.Commands) > 0 }
-func (c NotifyConfig) enabled() bool  { return c.hasSinks() && desktopBool(c.Enabled, true) }
+func (c NotifyConfig) hasSinks() bool {
+	return c.PrivateDesktop || len(c.Webhooks) > 0 || len(c.Commands) > 0
+}
+func (c NotifyConfig) enabled() bool { return c.hasSinks() && desktopBool(c.Enabled, true) }
 
 func notifyTimeout(p *int) time.Duration {
 	if p == nil || *p <= 0 {
@@ -1662,6 +1666,12 @@ func validateNotifySinkCommon(kind, name string, events []string, timeoutSec, co
 
 func (c Config) validateNotify() error {
 	seen := make(map[string]bool, len(c.Notify.Webhooks)+len(c.Notify.Commands))
+	if c.Notify.PrivateDesktop {
+		if c.Desktop.enabled() {
+			return errors.New("[notify] private_desktop requires [desktop] enabled = false to prevent duplicate or detailed desktop alerts")
+		}
+		seen[privateDesktopSinkName] = true
+	}
 	for _, w := range c.Notify.Webhooks {
 		if err := validateNotifySinkCommon("webhooks", w.Name, w.Events, w.TimeoutSeconds, w.CooldownSeconds, seen); err != nil {
 			return err

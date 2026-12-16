@@ -14,6 +14,8 @@ event feed and outbound sinks run **independently of `[desktop]`**, allowing
 headless servers to set `[desktop] enabled = false` while keeping the feed,
 `GET /events`, webhooks, and commands active.
 
+For opt-in **local-only** generic attention notices and the bounded, auto-updating authenticated Desk summary, see [Task updates on Desk](task-updates.md). This mode needs no webhook, external destination or browser push permission.
+
 ## Supported events
 
 | Event | Source | When it fires |
