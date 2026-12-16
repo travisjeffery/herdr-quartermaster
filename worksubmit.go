@@ -1688,6 +1688,18 @@ func validateCancelTargetKind(kind string) error {
 // terminal runs fail with 409 invalid_transition; unseen or out-of-scope runs
 // fail with uniform 404 not_found without creating any state files.
 func CancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionEnvelope, error) {
+	env, err := cancelWorkRun(req, opts)
+	if err == nil {
+		// A queued delegation leaves Layer 2's queue now, even while its turn
+		// or task coordinators are busy.
+		if ref, perr := ParseLocalRunID(strings.TrimSpace(req.TargetID)); perr == nil && ref.Store == WorkRunStoreDelegations {
+			notifyCoordinatorWithdrawn(ref.NativeID)
+		}
+	}
+	return env, err
+}
+
+func cancelWorkRun(req WorkCancelRequest, opts WorkWriteOptions) (WorkAdmissionEnvelope, error) {
 	now := workWriteNow(opts)
 
 	// 1. Live caller authorization & revocation check BEFORE touching any key or store.

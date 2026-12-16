@@ -34,6 +34,8 @@ Usage:
                                                        or focus a running Layer 2 (quartermaster-exec: status +
                                                        transcript tail) without starting it
   quartermaster coordinator restart [--fresh]          restart a settled delegated pi-rpc session; --fresh hands off open work
+  quartermaster coordinator metrics [--since 24h]      task coordinators' waits, turn times, model calls and tokens
+                [--json]
   quartermaster coordinator status [--json]            both layers' liveness and directories, active delegations,
                                                        decisions waiting on the operator, the caller's layer
   quartermaster coordinator ask "<goal>" [--bead B]    delegated mode: hand Layer 2 a goal (starting it if down);
@@ -516,6 +518,9 @@ func run(args []string) error {
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
 		}
+		if err := taskOwnershipFence(os.Getenv, "dispatch", pos[0]); err != nil {
+			return err
+		}
 		msg, err := dispatch(cfg, h, pos[0], DispatchOpts{
 			Kind:          *kind,
 			Role:          *roleFlag,
@@ -699,6 +704,9 @@ func run(args []string) error {
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
 		}
+		if err := taskOwnershipFence(os.Getenv, "close", pos[0]); err != nil {
+			return err
+		}
 		// Under authoritative_v2, only Path 1 human close (empty or operator --by)
 		// fails closed here; Path 2 standalone local verifier close (--by worker|coordinator)
 		// continues into closeBead.
@@ -760,6 +768,9 @@ func run(args []string) error {
 	case "tell":
 		if len(pos) != 2 {
 			return fmt.Errorf("usage: quartermaster tell <bead> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
+		}
+		if err := taskOwnershipFence(os.Getenv, "tell", pos[0]); err != nil {
+			return err
 		}
 		if o := (messageSendOpts{Bead: pos[0], Text: pos[1], NotAfter: *notAfterFlag, FactsValidUntil: *factsFlag, Urgency: *urgencyFlag, Key: *keyFlag, By: *by}); tellMessageFlagged(o) {
 			return tellMessageCmd(liveMessageEnv(cfg, h.on(cfg.coordSocket())), o, *jsonFlag, os.Stdout) // messages.go

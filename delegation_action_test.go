@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -319,4 +321,130 @@ func TestDelegationActionPromptIntentFence(t *testing.T) {
 			t.Fatal("canceled after intent, before ACK")
 		}
 	}
+}
+
+// A queued delegation waiting for a task coordinator lane, tasked or (with
+// untasked lanes) not, leaves the queue as soon as it is canceled, while the
+// lanes are full and busy, and is never started.
+func TestDelegationCancelWhileWaitingForLane(t *testing.T) {
+	h := laneHarness(t, 1)
+	h.opts.UntaskedLanes = true
+	h.start()
+	busy := mustCreateDelegation(t, DelegationRequest{Goal: "long task HOLD-a", Bead: "t-a"})
+	tasked := mustCreateDelegation(t, DelegationRequest{Goal: "waits for a lane", Bead: "t-b"})
+	untasked := mustCreateDelegation(t, DelegationRequest{Goal: "untasked, waits for a lane"})
+	for _, d := range []Delegation{busy, tasked, untasked} {
+		mustEnqueue(t, d)
+	}
+	execEventually(t, "the only lane is busy", func() bool {
+		l, ok := laneFor(t, "t-a")
+		return ok && l.Busy && execStatus(t).Pending == 2
+	})
+	for i, d := range []Delegation{tasked, untasked} {
+		at := time.Now()
+		if err := withdrawQueued(d.ID); err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(at)
+		st := execStatus(t)
+		if l, ok := laneFor(t, "t-a"); !ok || !l.Busy || st.Pending != 1-i {
+			t.Fatalf("after canceling %s: %+v", d.ID, st)
+		}
+		if r, err := loadCoordinatorExecReceipt(d.ID); err != nil || r.State != execReceiptSkipped {
+			t.Fatalf("receipt %+v, %v", r, err)
+		}
+		t.Logf("%s left the queue in %v while the lane was busy", d.Goal, elapsed)
+	}
+	parkDelegation(t, busy.ID)
+	h.releaseHold("a")
+	execEventually(t, "every lane ends", func() bool { return len(lanesNow(t)) == 0 && execStatus(t).Pending == 0 })
+	time.Sleep(100 * time.Millisecond)
+	for _, d := range []Delegation{tasked, untasked} {
+		got, err := GetDelegation(d.ID)
+		if err != nil || !got.Canceled || len(h.deliveredBy(d.ID)) != 0 {
+			t.Fatalf("%s: %+v, %v, delivered to %v", d.ID, got, err, h.deliveredBy(d.ID))
+		}
+	}
+}
+
+// Cancellation that lands while a lane is starting the delegation (its pi
+// spawned, the prompt not yet committed) wins: the lane stands down without
+// prompting it. One that lands after the intent is refused.
+func TestDelegationCancelRacesLaneStart(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "gate")
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := laneHarness(t, 1, "QM_FAKE_PI_LANE_GATE="+gate)
+	h.start()
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "starting when canceled", Bead: "t-a"})
+	mustEnqueue(t, d)
+	execEventually(t, "the lane is starting", func() bool {
+		_, err := os.Stat(coordinatorExecTaskLeasePath("t-a"))
+		_, ok := laneFor(t, "t-a")
+		return err == nil && ok
+	})
+	if err := withdrawQueued(d.ID); err != nil {
+		t.Fatalf("cancel during lane start: %v", err)
+	}
+	if err := os.Remove(gate); err != nil {
+		t.Fatal(err)
+	}
+	execEventually(t, "the lane stands down", func() bool {
+		_, err := os.Stat(coordinatorExecTaskLeasePath("t-a"))
+		return len(lanesNow(t)) == 0 && errors.Is(err, os.ErrNotExist)
+	})
+	r, err := loadCoordinatorExecReceipt(d.ID)
+	if err != nil || r.State != execReceiptSkipped || len(h.deliveredBy(d.ID)) != 0 {
+		t.Fatalf("receipt %+v, %v; delivered to %v", r, err, h.deliveredBy(d.ID))
+	}
+
+	// A second delegation on the task now gets a lane and is prompted;
+	// canceling it then is refused.
+	next := mustCreateDelegation(t, DelegationRequest{Goal: "runs HOLD-n", Bead: "t-a"})
+	mustEnqueue(t, next)
+	execEventually(t, "the next delegation is delivered", func() bool { return len(h.deliveredBy(next.ID)) == 1 })
+	if err := withdrawQueued(next.ID); err == nil {
+		t.Fatal("canceled a delegation a lane already prompted")
+	}
+	parkDelegation(t, next.ID)
+	h.releaseHold("n")
+	execEventually(t, "lanes end", func() bool { return len(lanesNow(t)) == 0 })
+}
+
+// Concurrent cancellation and delivery intent: exactly one wins, every time.
+func TestDelegationCancelIntentFenceConcurrent(t *testing.T) {
+	setupWorkWriteTestState(t)
+	canceled, delivered := 0, 0
+	for i := range 40 {
+		d := mustCreateDelegation(t, DelegationRequest{Goal: "contended queued work", Bead: "t-x"})
+		writeExecReceipt(t, coordinatorExecReceipt{DelegationID: d.ID, State: execReceiptPending})
+		r := coordinatorExecReceipt{DelegationID: d.ID, State: execReceiptIntent}
+		var cancelErr, intentErr error
+		var wg sync.WaitGroup
+		wg.Go(func() { cancelErr = withdrawQueued(d.ID) })
+		wg.Go(func() {
+			// Spread the intent across the cancellation's own work so both
+			// orders occur.
+			time.Sleep(time.Duration(i%10) * 150 * time.Microsecond)
+			intentErr = publishDelegationIntent(&r)
+		})
+		wg.Wait()
+		if intentErr != nil {
+			t.Fatal(intentErr)
+		}
+		got, err := GetDelegation(d.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case cancelErr == nil && got.Canceled && r.State == execReceiptSkipped:
+			canceled++
+		case cancelErr != nil && !got.Canceled && r.State == execReceiptIntent:
+			delivered++
+		default:
+			t.Fatalf("both or neither won: cancel=%v canceled=%v receipt=%s", cancelErr, got.Canceled, r.State)
+		}
+	}
+	t.Logf("cancellation won %d, delivery %d", canceled, delivered)
 }

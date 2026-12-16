@@ -22,6 +22,8 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/legacy"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/testleak"
 )
 
 // sharedCluster runs ONE ephemeral fsync=on, data-checksums=on PostgreSQL
@@ -42,6 +44,7 @@ type sharedCluster struct {
 var testCluster *sharedCluster
 
 func TestMain(m *testing.M) {
+	stopLeakWatch := testleak.Start()
 	pgCtl, err1 := exec.LookPath("pg_ctl")
 	initdb, err2 := exec.LookPath("initdb")
 	psql, err3 := exec.LookPath("psql")
@@ -58,6 +61,7 @@ func TestMain(m *testing.M) {
 	testCluster = c
 	code := m.Run()
 	c.stop()
+	stopLeakWatch()
 	os.Exit(code)
 }
 
@@ -66,6 +70,7 @@ func startSharedCluster(initdb, pgCtl, psql string) (*sharedCluster, error) {
 	if err != nil {
 		return nil, err
 	}
+	testleak.Track(root)
 	_ = os.Chmod(root, 0o700)
 	pgData := filepath.Join(root, "pg")
 	sockDir := filepath.Join(root, "s")

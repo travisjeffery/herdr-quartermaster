@@ -254,6 +254,15 @@ func runFakeCoordinatorPi() int {
 					return 7
 				}
 			}
+			// A task coordinator's start can be held while the file
+			// QM_FAKE_PI_LANE_GATE exists.
+			if path := os.Getenv("QM_FAKE_PI_LANE_GATE"); path != "" && strings.HasPrefix(id, "lane-state-") {
+				for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+					if _, err := os.Stat(path); err != nil {
+						break
+					}
+				}
+			}
 			mu.Lock()
 			busy := streaming
 			mu.Unlock()
@@ -351,6 +360,8 @@ func fakeCoordinatorExecOptions(env []string) coordinatorExecOptions {
 		Args:         []string{"--model", "fake/model"},
 		Env:          append(base, env...),
 		StartTimeout: 20 * time.Second,
+		// Tasks here are not beads; read none, rather than run bd.
+		TaskResources: func(string) ([]string, error) { return nil, nil },
 	}
 }
 

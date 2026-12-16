@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/testleak"
 )
 
 type pgBins struct {
@@ -129,6 +131,7 @@ func startEphemeralPG(t *testing.T, opts pgClusterOpts) *ephemeralPG {
 		release()
 		t.Fatalf("mktemp for ephemeral postgres: %v", err)
 	}
+	testleak.Track(rootDir)
 	if err := os.Chmod(rootDir, 0o700); err != nil {
 		_ = os.RemoveAll(rootDir)
 		release()
