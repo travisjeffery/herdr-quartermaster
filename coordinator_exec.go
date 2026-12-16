@@ -320,6 +320,9 @@ type coordinatorExecOptions struct {
 	// RequireOperatorPrefs fails closed if config.toml is missing on disk.
 	// Unreadable or malformed preference files always fail closed regardless.
 	RequireOperatorPrefs bool
+	// SteerInbox steers inbox updates into a running turn instead of
+	// holding them until it settles (coordinator_steer.go).
+	SteerInbox bool
 	// ReadInbox lists the pending inbox for an inbox wake; default readInbox.
 	ReadInbox func() ([]InboxItem, error)
 	// StartTimeout bounds pi's first get_state; default 30s.
@@ -375,6 +378,7 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 	return coordinatorExecOptions{
 		Headroom:             cfg.DelegatedConfig.ContextHeadroom,
 		CompactAt:            piCompactBudget(cfg.DelegatedConfig.CompactAtTokens),
+		SteerInbox:           !cfg.DelegatedConfig.QueueInbox,
 		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
 		Env:                  coordinatorExecEnv(cfg),
 		Dir:                  coordinatorHome(),
@@ -478,6 +482,12 @@ type coordinatorExec struct {
 	settledAtSend int64
 	finalized     []string // answered receipts awaiting apply
 	inboxPending  string   // newest inbox cursor not yet delivered
+	// steer is the inbox update steered into the running turn and not yet
+	// seen delivered (coordinator_steer.go).
+	steer execSteer
+	// lastPrefs is the operator preferences the last wake was built with,
+	// for filtering the inbox items a steer lists.
+	lastPrefs OperatorPrefs
 	// recovery is the delegations the recovery notice names, as reconcile
 	// found them, until pi accepts it. Its text is rebuilt at each send.
 	recovery      []Delegation
@@ -1170,6 +1180,8 @@ func (s *coordinatorExec) observe(raw []byte, rec rpcRecord) error {
 		s.busy = true
 		s.phaseLocked()
 		return s.saveLocked()
+	case "queue_update":
+		s.observeSteerQueueLocked(raw, now)
 	case "agent_settled":
 		s.busy = false
 		s.settled++
@@ -1435,8 +1447,19 @@ func (s *coordinatorExec) pump() {
 		s.applyFinalized()
 		s.mu.Lock()
 		if !s.settledLocked() || s.meta.RotationHold != "" {
+			steer := s.steerReadyLocked(time.Now())
 			s.mu.Unlock()
+			if steer {
+				s.steerInbox()
+			}
 			return
+		}
+		if s.steer.through != "" {
+			// The turn settled with a steer not seen delivered: take it back
+			// from pi's queue, or confirm pi already used it.
+			s.mu.Unlock()
+			s.reconcileSteer()
+			continue
 		}
 		now := time.Now()
 		inbox := s.inboxPending > s.meta.InboxThrough
@@ -1451,6 +1474,7 @@ func (s *coordinatorExec) pump() {
 			s.mu.Unlock()
 			return
 		}
+		s.lastPrefs = prefs
 		now = time.Now()
 		reqID, text, held := s.takeRecoveryLocked(now)
 		if held {
