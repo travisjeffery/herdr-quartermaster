@@ -365,7 +365,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 
 	body := htmlRec1.Body.String()
 	for _, want := range []string{
-		`href="/desk">← Back to Desk</a>`,
+		`href="/desk#activity">← Back to Activity</a>`,
 		`data-copy="demo-k9m2.1"`,
 		`href="/desk?ask=demo-k9m2.1"`,
 		`href="/desk?ask=demo-k9m2.1&amp;action=nudge"`,
@@ -906,7 +906,8 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 		{`<section id="stale-triage">`, "stale-99ab"},
 		{`<section id="fleet">`, "task-ab12"},
 	} {
-		sec := parseHTMLSectionByMarker(t, body, tc.marker)
+		scope := strings.Split(tc.marker, `"`)[1]
+		sec := activityTestSection(t, s, scope)
 		foundLink := false
 		sec.walkAll(func(n *parsedHTMLNode) {
 			if n.Tag == "a" && n.Attrs["href"] == "/desk/tasks/"+tc.wantID {

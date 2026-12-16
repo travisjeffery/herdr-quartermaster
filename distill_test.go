@@ -1110,7 +1110,7 @@ func TestTapInboxDistillApproveDismissAndGuards(t *testing.T) {
 		t.Fatalf("inbox proposals = %d (count=%d), want 3", len(snap.Proposals), snap.Counts.Proposals)
 	}
 
-	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk?scope=proposals", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK || !strings.Contains(htmlRec.Body.String(), allowProp.ID) || !strings.Contains(htmlRec.Body.String(), "operator-only") {
 		t.Fatalf("GET /desk missing proposal rendering (code=%d)", htmlRec.Code)
 	}

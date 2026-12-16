@@ -1335,6 +1335,7 @@
     };
     const hashToTab = {
       '#desk': 'desk',
+      '#activity': 'inbox',
       '#prompts': 'inbox',
       '#questions': 'inbox',
       '#parked': 'inbox',
@@ -1384,8 +1385,17 @@
     setLayout(storageGet(window.localStorage, LAYOUT_KEY) || 'split');
     const initialHashTab = hashToTab[window.location.hash];
     const savedTab = storageGet(window.sessionStorage, TAB_KEY);
-    const defaultTab = shell.getAttribute('data-default-tab') || 'inbox';
-    setTab(initialHashTab || savedTab || defaultTab);
+    const activity = document.getElementById('activity');
+    const defaultTab = activity ? 'inbox' : shell.getAttribute('data-default-tab') || 'inbox';
+    const syncActivityNavigation = () => {
+      const hash = window.location.hash;
+      if (!activity || (hash !== '#activity' && !hash.startsWith('#run-') && hash !== '#parked' && hash !== '#delegations-pending' && (hash || activity.dataset.scope === 'all'))) return false;
+      setTab('inbox');
+      if (getLayout() === 'chat') setLayout('inbox');
+      return true;
+    };
+    if (!syncActivityNavigation()) setTab(initialHashTab || (activity && savedTab === 'fleet' ? 'inbox' : savedTab) || defaultTab);
+    if (activity) window.addEventListener('hashchange', syncActivityNavigation);
 
     const sidebarApi = window.qmDeskSidebar;
     const sidebar =
@@ -2032,7 +2042,7 @@
           el(
             'div',
             'desk-banner-body',
-            'Needs You decision cards and Delegations & Fleet remain fully active. ' +
+            'Activity and its decision cards remain available. ' +
               'Start the opt-in daemon with `quartermaster desk daemon start` to enable live streaming chat. ' +
               'Any unsent draft stays saved locally in this browser.',
           ),

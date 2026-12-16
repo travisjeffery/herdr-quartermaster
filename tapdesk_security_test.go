@@ -1031,7 +1031,7 @@ func TestTapDeskSecurityHandoffStripXSSAndNoInlineAttributes(t *testing.T) {
 	})
 	s.inbox.listDelegations = ListDelegations
 
-	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=delegations", nil, nil, tapPhoneAddr)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", rec.Code)
 	}
@@ -1241,14 +1241,9 @@ func TestTapDeskSecurityVisibilityXSSAndNonceCSP(t *testing.T) {
 		}
 	}
 
-	for _, marker := range []string{
-		`<section id="desk"`,
-		`<section id="questions"`,
-		`<section id="in-progress"`,
-		`<section id="stale-triage"`,
-		`<section id="fleet"`,
-	} {
-		sec := parseHTMLSectionByMarker(t, body, marker)
+	for _, scope := range []string{"all", "questions", "in-progress", "stale-triage", "fleet"} {
+		marker := scope
+		sec := activityTestSection(t, s, scope)
 		sec.walkAll(func(n *parsedHTMLNode) {
 			for attr, val := range n.Attrs {
 				if attr == "style" || strings.HasPrefix(attr, "on") {
@@ -1764,7 +1759,7 @@ func TestTapDeskSecurityFiltersExpandAskXSSAndRedaction(t *testing.T) {
 		}
 	}
 	for _, secID := range []string{"questions", "ready", "delegations", "in-progress", "fleet"} {
-		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		sec := activityTestSection(t, s, secID)
 		sec.walkAll(func(n *parsedHTMLNode) {
 			for attr, val := range n.Attrs {
 				if attr == "style" || strings.HasPrefix(attr, "on") {
@@ -2171,7 +2166,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 		}
 	}
 	for _, secID := range []string{"questions", "in-progress", "fleet"} {
-		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)
+		sec := activityTestSection(t, s, secID)
 		sec.walkAll(func(n *parsedHTMLNode) {
 			for attr, val := range n.Attrs {
 				if attr == "style" || strings.HasPrefix(attr, "on") {

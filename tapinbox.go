@@ -826,10 +826,11 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 		return
 	}
+	activity := goalRequestFrom(r.URL.Query())
 	wantGzip := acceptsGzip(r)
 
 	hdrBytes, bodyBytes, hit := base.getCachedHTMLParts(ident.SelfHost)
-	if !hit {
+	if !hit || !activity.isDefault() {
 		var (
 			hdrErr error
 			err    error
@@ -840,7 +841,11 @@ func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
 			defer hdrWG.Done()
 			hdrBytes, hdrErr = base.getOrBuildHTMLHeader(ident.SelfHost)
 		}()
-		bodyBytes, err = base.getOrBuildHTMLBody()
+		if activity.isDefault() {
+			bodyBytes, err = base.getOrBuildHTMLBody()
+		} else {
+			bodyBytes, err = base.renderActivity(activity)
+		}
 		hdrWG.Wait()
 		if hdrErr != nil {
 			s.logf("tap: render desk header: %v", hdrErr)
@@ -1991,6 +1996,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		builtAt:        now,
 		stateRoot:      stateRoot,
 		stateStamp:     stateStamp,
+		activity:       goalSources{beads: dedupeBeads(staleSource, closedBeads), cards: cardReader, delegations: rawDlgs, notices: deskEvs, operator: goalOperatorNotices(deskEvs, inboxItems, s.secret, now), noticeError: deskEvsErr != nil},
 		snap:           snap,
 		autonomyRemote: autonomyRemote,
 		autonomySelf:   autonomySelf,
@@ -3084,8 +3090,9 @@ var tapInboxHeaderTmpl = template.Must(template.New("inbox-header").Funcs(tapInb
         <div class="layout-seg" role="group" aria-label="Workspace layout">
           <button type="button" class="layout-btn active" data-layout-mode="split" aria-pressed="true">Split</button>
           <button type="button" class="layout-btn" data-layout-mode="chat" aria-pressed="false">Chat</button>
-          <button type="button" class="layout-btn" data-layout-mode="inbox" aria-pressed="false">Inbox</button>
+          <button type="button" class="layout-btn" data-layout-mode="inbox" aria-pressed="false">Activity</button>
         </div>
+        <a class="btn" href="/desk?scope=attention#activity">Attention needed</a>
         <a class="btn" href="/desk">Refresh</a>
         {{if .Viewer.SelfHost}}<button type="button" id="qm-lock-btn" class="btn" title="Lock this passkey session immediately">Lock</button>{{end}}
         <label class="toggle"><input type="checkbox" id="qm-autorefresh"> Auto (30s)</label>
@@ -3106,25 +3113,27 @@ var tapInboxSidebarTmpl = template.Must(template.New("inbox-sidebar").Funcs(tapI
       <a id="qm-desk-pill" class="pill desk-pill qm-nav-item{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}} warn{{else}} live{{end}}{{end}}" href="#desk" data-nav-section="desk"><span class="qm-nav-label">Desk</span><span id="qm-desk-pill-state" class="n">{{if and .Desk .Desk.Alive}}{{if gt .Desk.UncertainInputs 0}}Uncertain{{else if .Desk.Busy}}Streaming{{else}}Live{{end}}{{else}}Offline{{end}}</span></a>
     </div>
     <div class="qm-sidebar-group">
-      <div class="qm-sidebar-group-label">Needs You</div>
-      <a id="qm-prompts-pill" class="pill qm-nav-item{{if gt .Counts.Prompts 0}} has{{end}}" href="#prompts" data-nav-section="prompts"><span class="qm-nav-label">Prompts</span><span id="qm-prompts-count" class="n">{{.Counts.Prompts}}</span></a>
-      <a id="qm-questions-pill" class="pill qm-nav-item{{if gt .Counts.Questions 0}} has{{end}}" href="#questions" data-nav-section="questions"><span class="qm-nav-label">Questions</span><span id="qm-questions-count" class="n">{{.Counts.Questions}}</span></a>
-      <a id="qm-parked-pill" class="pill qm-nav-item{{if eq .Counts.ParkedQuestions 0}} hidden{{end}}" href="#parked" data-nav-section="parked"><span class="qm-nav-label">Parked</span><span id="qm-parked-count" class="n">{{.Counts.ParkedQuestions}}</span></a>
-      <a id="qm-plans-pill" class="pill qm-nav-item{{if gt .Counts.Plans 0}} has{{end}}" href="#plans" data-nav-section="plans"><span class="qm-nav-label">Plans</span><span id="qm-plans-count" class="n">{{.Counts.Plans}}</span></a>
-      <a id="qm-proposals-pill" class="pill qm-nav-item{{if gt .Counts.Proposals 0}} has{{end}}" href="#proposals" data-nav-section="proposals"><span class="qm-nav-label">Proposals</span><span id="qm-proposals-count" class="n">{{.Counts.Proposals}}</span></a>
-      <a id="qm-ready-pill" class="pill qm-nav-item{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="#ready" data-nav-section="ready"><span class="qm-nav-label">Ready to Merge</span><span id="qm-ready-count" class="n">{{.Counts.ReadyToMerge}}</span></a>
+      <div class="qm-sidebar-group-label">Activity</div>
+      <a class="pill qm-nav-item" href="/desk#activity">All tasks</a>
+      <a class="pill qm-nav-item" href="/desk?scope=attention#activity">Attention needed</a>
+      <a id="qm-prompts-pill" class="pill qm-nav-item{{if gt .Counts.Prompts 0}} has{{end}}" href="/desk?scope=prompts#activity" data-nav-section="prompts"><span class="qm-nav-label">Prompts</span><span id="qm-prompts-count" class="n">{{.Counts.Prompts}}</span></a>
+      <a id="qm-questions-pill" class="pill qm-nav-item{{if gt .Counts.Questions 0}} has{{end}}" href="/desk?scope=questions#activity" data-nav-section="questions"><span class="qm-nav-label">Questions</span><span id="qm-questions-count" class="n">{{.Counts.Questions}}</span></a>
+      <a id="qm-parked-pill" class="pill qm-nav-item{{if eq .Counts.ParkedQuestions 0}} hidden{{end}}" href="/desk?scope=parked#activity" data-nav-section="parked"><span class="qm-nav-label">Parked</span><span id="qm-parked-count" class="n">{{.Counts.ParkedQuestions}}</span></a>
+      <a id="qm-plans-pill" class="pill qm-nav-item{{if gt .Counts.Plans 0}} has{{end}}" href="/desk?scope=plans#activity" data-nav-section="plans"><span class="qm-nav-label">Plans</span><span id="qm-plans-count" class="n">{{.Counts.Plans}}</span></a>
+      <a id="qm-proposals-pill" class="pill qm-nav-item{{if gt .Counts.Proposals 0}} has{{end}}" href="/desk?scope=proposals#activity" data-nav-section="proposals"><span class="qm-nav-label">Proposals</span><span id="qm-proposals-count" class="n">{{.Counts.Proposals}}</span></a>
+      <a id="qm-ready-pill" class="pill qm-nav-item{{if gt .Counts.ReadyToMerge 0}} has{{end}}" href="/desk?scope=ready#activity" data-nav-section="ready"><span class="qm-nav-label">Ready to Merge</span><span id="qm-ready-count" class="n">{{.Counts.ReadyToMerge}}</span></a>
     </div>
     <div class="qm-sidebar-group">
-      <div class="qm-sidebar-group-label">Fleet &amp; Work</div>
-      <a id="qm-in-progress-pill" class="pill qm-nav-item{{if gt .FleetCounts.InProgress 0}} has{{end}}" href="#in-progress" data-nav-section="in-progress"><span class="qm-nav-label">In Progress</span><span id="qm-in-progress-count" class="n">{{.FleetCounts.InProgress}}</span></a>
-      <a id="qm-stale-pill" class="pill qm-nav-item{{if gt .FleetCounts.StaleTriage 0}} has-warn{{end}}" href="#stale-triage" data-nav-section="stale-triage"><span class="qm-nav-label">Stale / Triage</span><span id="qm-stale-count" class="n">{{.FleetCounts.StaleTriage}}</span></a>
-      <a id="qm-delegations-pill" class="pill qm-nav-item{{if or (gt .FleetCounts.ActiveDelegations 0) (gt (len .HandoffResults) 0)}} has{{end}}" href="#delegations" data-nav-section="delegations"><span class="qm-nav-label">Delegations</span><span id="qm-delegations-count" class="n">{{totalDelegations .FleetCounts}}</span></a>
-      <a id="qm-fleet-pill" class="pill qm-nav-item{{if gt .FleetCounts.Working 0}} has{{end}}" href="#fleet" data-nav-section="fleet"><span class="qm-nav-label">Fleet</span><span id="qm-fleet-count" class="n">{{.FleetCounts.TotalThreads}}</span></a>
+      <div class="qm-sidebar-group-label">Activity filters</div>
+      <a id="qm-in-progress-pill" class="pill qm-nav-item{{if gt .FleetCounts.InProgress 0}} has{{end}}" href="/desk?scope=in-progress#activity" data-nav-section="in-progress"><span class="qm-nav-label">In Progress</span><span id="qm-in-progress-count" class="n">{{.FleetCounts.InProgress}}</span></a>
+      <a id="qm-stale-pill" class="pill qm-nav-item{{if gt .FleetCounts.StaleTriage 0}} has-warn{{end}}" href="/desk?scope=stale-triage#activity" data-nav-section="stale-triage"><span class="qm-nav-label">Stale / Triage</span><span id="qm-stale-count" class="n">{{.FleetCounts.StaleTriage}}</span></a>
+      <a id="qm-delegations-pill" class="pill qm-nav-item{{if or (gt .FleetCounts.ActiveDelegations 0) (gt (len .HandoffResults) 0)}} has{{end}}" href="/desk?scope=delegations#activity" data-nav-section="delegations"><span class="qm-nav-label">Delegations</span><span id="qm-delegations-count" class="n">{{totalDelegations .FleetCounts}}</span></a>
+      <a id="qm-fleet-pill" class="pill qm-nav-item{{if gt .FleetCounts.Working 0}} has{{end}}" href="/desk?scope=fleet#activity" data-nav-section="fleet"><span class="qm-nav-label">Active tasks</span><span id="qm-fleet-count" class="n">{{.FleetCounts.TotalThreads}}</span></a>
     </div>
   </nav>
 </aside>`))
 
-var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFuncs).Parse(`{{template "body_top" .}}{{template "body_questions" .}}{{template "body_mid" .}}{{template "body_delegations" .}}{{template "body_in_progress" .}}{{template "body_stale_triage" .}}{{template "body_fleet" .}}{{define "body_top"}}  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
+var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFuncs).Parse(`{{define "body_chat"}}  <section id="desk" class="pane pane-desk" aria-label="Streaming desk chat">
     <div id="desk-panel" class="desk-panel">
       <div class="desk-head">
         <div class="desk-head-left">
@@ -3149,7 +3158,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       <div class="desk-wall-note">
         <span>Render-only stream &amp; chat input · Decision cards require explicit card confirmation</span>
       </div>
-      <div id="desk-banners" class="desk-banners">{{if or (not .Desk) (not .Desk.Alive)}}<div class="desk-banner offline"><div class="desk-banner-title"><span>Background desk daemon is offline (opt-in)</span></div><div class="desk-banner-body">Needs You decision cards and Delegations &amp; Fleet remain fully active. Start the opt-in daemon with <code>quartermaster desk daemon start</code> to enable live streaming chat. Any unsent draft stays saved locally in this browser.</div></div>{{end}}</div>
+      <div id="desk-banners" class="desk-banners">{{if or (not .Desk) (not .Desk.Alive)}}<div class="desk-banner offline"><div class="desk-banner-title"><span>Background desk daemon is offline (opt-in)</span></div><div class="desk-banner-body">Activity and its decision cards remain available. Start the opt-in daemon with <code>quartermaster desk daemon start</code> to enable live streaming chat. Any unsent draft stays saved locally in this browser.</div></div>{{end}}</div>
       <div class="desk-timeline-wrap">
         <div id="desk-timeline" class="desk-timeline" role="log" aria-live="polite" aria-relevant="additions text">
           <div class="desk-empty">{{if and .Desk .Desk.Alive}}Connecting to desk stream…{{else}}No desk chat history yet.{{end}}</div>
@@ -3172,14 +3181,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
     </div>
   </section>
 
-  <div class="pane pane-inbox">
-{{range .Warnings}}
-<div class="warn-banner">{{.}}</div>
-{{end}}
-
-{{if eq .Counts.Total 0}}
-<div class="empty-all">All caught up — no active approval prompts, questions, pending plans, distill proposals, or ready-to-merge PRs right now.{{if gt .Counts.ParkedQuestions 0}} ({{.Counts.ParkedQuestions}} parked / dormant below.){{end}}</div>
-{{end}}
+{{end}}{{define "activity_prompts"}}
 
 <section id="prompts">
   <div class="sec-head"><h2>Approval Prompts ({{.Counts.Prompts}})</h2></div>
@@ -3368,7 +3370,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
     </div>
     {{end}}
   </article>
-{{end}}{{define "body_mid"}}
+{{end}}{{define "activity_plans"}}
 
 <section id="plans">
   <div class="sec-head"><h2>Pending Checked Plans ({{.Counts.Plans}})</h2></div>
@@ -3416,7 +3418,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   {{end}}
 </section>
 
-<section id="proposals">
+{{end}}{{define "activity_proposals"}}<section id="proposals">
   <div class="sec-head"><h2>Distill Proposals ({{.Counts.Proposals}})</h2></div>
   {{if eq (len .Proposals) 0}}
     <div class="sec-empty">No pending post-mortem distillation proposals.</div>
@@ -3450,7 +3452,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   {{end}}
 </section>
 
-<section id="ready">
+{{end}}{{define "activity_ready"}}<section id="ready">
   <div class="sec-head"><h2>Ready-to-Merge PRs ({{.Counts.ReadyToMerge}})</h2></div>
   {{if eq (len .ReadyToMerge) 0}}
     <div class="sec-empty">No PRs currently in ready-to-merge state.</div>
@@ -3478,10 +3480,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   </article>
   {{end}}
 </section>
-  </div>
-
-  <aside class="pane pane-fleet" aria-label="Delegations and fleet status">
-{{end}}{{define "body_delegations"}}    <section id="delegations">
+{{end}}{{define "activity_pending_results"}}<div id="delegations-pending" class="delegations-pending{{if eq (len .HandoffResults) 0}} hidden{{end}}" role="region" aria-label="Pending delegation results">{{if gt (len .HandoffResults) 0}}<div class="delegations-pending-head"><div class="delegations-pending-title"><span>Pending delegation results</span><span id="delegations-pending-count" class="tag warn delegations-pending-badge" data-pending-count="{{len .HandoffResults}}">{{len .HandoffResults}}</span></div><button type="button" class="btn btn-xs delegations-ack-all-btn" data-desk-ack-all="1" aria-label="Acknowledge all {{len .HandoffResults}} pending delegation results"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack all</button></div><div class="handoff-list delegations-pending-list">{{range $i, $r := .HandoffResults}}<div class="handoff-row" data-handoff-id="{{$r.ID}}" data-handoff-kind="{{$r.Kind}}" data-handoff-state="{{$r.State}}"{{if $r.Bead}} data-handoff-bead="{{$r.Bead}}"{{end}}><div class="handoff-body"><div class="handoff-meta"><span class="tag{{if $r.Tone}} {{$r.Tone}}{{end}}">{{$r.State}}</span>{{if $r.Bead}}{{if taskPath $r.Bead}}<a class="tag mono task-id-link" href="{{taskPath $r.Bead}}" data-task-link="{{$r.Bead}}">{{$r.Bead}}</a>{{else}}<span class="tag mono">{{$r.Bead}}</span>{{end}}{{end}}<span class="handoff-id mono">{{$r.ID}}</span></div>{{if $r.Title}}<div class="handoff-title">{{$r.Title}}</div>{{end}}{{if or $r.Summary $r.Error}}<div class="handoff-summary-wrap"><div id="delegations-pending-summary-{{$i}}" class="handoff-summary-body">{{if $r.Summary}}<div class="handoff-summary handoff-summary-clamped">{{$r.Summary}}</div>{{end}}{{if $r.Error}}<div class="handoff-summary handoff-error err handoff-summary-clamped">{{$r.Error}}</div>{{end}}</div><button type="button" class="handoff-expand-btn" data-handoff-expand="{{$r.ID}}" aria-expanded="false" aria-controls="delegations-pending-summary-{{$i}}" aria-label="Expand summary for {{$r.ID}}">Show more</button></div>{{end}}</div><button type="button" class="btn btn-sm handoff-ack-btn" data-desk-ack="{{$r.ID}}" aria-label="Acknowledge {{$r.ID}}"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack</button></div>{{end}}</div>{{end}}</div>{{end}}{{define "body_delegations"}}    <section id="delegations">
       <div class="sec-head">
         <h2>Delegations (<span id="delegations-head-count">{{totalDelegations .FleetCounts}}</span>)</h2>
       </div>
@@ -3492,7 +3491,7 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
         <span class="tag">Recent {{.FleetCounts.RecentDelegations}}</span>
         {{end}}
       </div>
-      <div id="delegations-pending" class="delegations-pending{{if eq (len .HandoffResults) 0}} hidden{{end}}" role="region" aria-label="Pending delegation results">{{if gt (len .HandoffResults) 0}}<div class="delegations-pending-head"><div class="delegations-pending-title"><span>Pending delegation results</span><span id="delegations-pending-count" class="tag warn delegations-pending-badge" data-pending-count="{{len .HandoffResults}}">{{len .HandoffResults}}</span></div><button type="button" class="btn btn-xs delegations-ack-all-btn" data-desk-ack-all="1" aria-label="Acknowledge all {{len .HandoffResults}} pending delegation results"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack all</button></div><div class="handoff-list delegations-pending-list">{{range $i, $r := .HandoffResults}}<div class="handoff-row" data-handoff-id="{{$r.ID}}" data-handoff-kind="{{$r.Kind}}" data-handoff-state="{{$r.State}}"{{if $r.Bead}} data-handoff-bead="{{$r.Bead}}"{{end}}><div class="handoff-body"><div class="handoff-meta"><span class="tag{{if $r.Tone}} {{$r.Tone}}{{end}}">{{$r.State}}</span>{{if $r.Bead}}{{if taskPath $r.Bead}}<a class="tag mono task-id-link" href="{{taskPath $r.Bead}}" data-task-link="{{$r.Bead}}">{{$r.Bead}}</a>{{else}}<span class="tag mono">{{$r.Bead}}</span>{{end}}{{end}}<span class="handoff-id mono">{{$r.ID}}</span></div>{{if $r.Title}}<div class="handoff-title">{{$r.Title}}</div>{{end}}{{if or $r.Summary $r.Error}}<div class="handoff-summary-wrap"><div id="delegations-pending-summary-{{$i}}" class="handoff-summary-body">{{if $r.Summary}}<div class="handoff-summary handoff-summary-clamped">{{$r.Summary}}</div>{{end}}{{if $r.Error}}<div class="handoff-summary handoff-error err handoff-summary-clamped">{{$r.Error}}</div>{{end}}</div><button type="button" class="handoff-expand-btn" data-handoff-expand="{{$r.ID}}" aria-expanded="false" aria-controls="delegations-pending-summary-{{$i}}" aria-label="Expand summary for {{$r.ID}}">Show more</button></div>{{end}}</div><button type="button" class="btn btn-sm handoff-ack-btn" data-desk-ack="{{$r.ID}}" aria-label="Acknowledge {{$r.ID}}"{{if or (not $.Desk) (not $.Desk.Alive)}} disabled{{end}}>Ack</button></div>{{end}}</div>{{end}}</div>
+{{template "activity_pending_results" .}}
       <div id="delegations-filter" class="sec-filter-host" data-filter-section="delegations"></div>
       <div id="delegations-list" data-total-count="{{len .Delegations}}">
       {{if eq (len .Delegations) 0}}
@@ -3530,61 +3529,6 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       <div class="list-window-more" data-window-more="delegations" data-window-shown="{{ssrShown (len .Delegations)}}" data-window-total="{{len .Delegations}}">
         <span class="list-window-status">Showing {{ssrShown (len .Delegations)}} of {{len .Delegations}}</span>
         <button type="button" class="btn btn-sm list-window-btn" data-window-expand="delegations">Show more ({{$remDlg}} remaining)</button>
-      </div>
-      {{end}}
-      </div>
-    </section>
-{{end}}{{define "body_in_progress"}}
-    <section id="in-progress">
-      <div class="sec-head">
-        <h2>In Progress (<span id="in-progress-head-count">{{.FleetCounts.InProgress}}</span>)</h2>
-      </div>
-      <div id="in-progress-filter" class="sec-filter-host" data-filter-section="in-progress"></div>
-      <div id="in-progress-list" data-total-count="{{len .InProgress}}">
-      {{if eq (len .InProgress) 0}}
-        <div class="sec-empty">No beads currently in progress.</div>
-      {{end}}
-      {{range $i, $it := ssrInProgress .InProgress}}
-      {{$det := rowDetailsFor "in-progress" $i .}}
-      <article class="fleet-row vis-card" data-vis-bead="{{.Bead}}" data-expand-section="in-progress" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
-        <div class="fleet-row-head">
-          {{template "taskBadgeLink" .Bead}}
-          <span class="tag prio-tag">P{{.Priority}}</span>
-          {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
-          {{if .Age}}<span class="tag age-tag"{{if ageTitle .Age .OpenAge}} title="{{ageTitle .Age .OpenAge}}"{{end}}>{{.Age}}</span>{{end}}
-          {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
-          {{$modelLbl := workerModelLabel .WorkerProvider .WorkerModel}}{{if $modelLbl}}<span class="tag mono worker-model-tag" title="Active worker model">{{$modelLbl}}</span>{{end}}
-          {{if .QuotaWait}}<span class="tag {{quotaWaitTone .QuotaWait}} worker-quota-tag"{{if .QuotaWait.Reason}} title="{{.QuotaWait.Reason}}"{{end}}>{{.QuotaWait.Label}}</span>{{end}}
-          <span class="row-head-actions">
-            <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
-            <button type="button" class="btn btn-xs row-nudge-btn" data-nudge-bead="{{.Bead}}"{{if .QuotaWait}} data-nudge-wait="{{.QuotaWait.Label}}"{{end}} aria-label="Nudge worker for {{.Bead}} via Desk">Nudge</button>
-            <button type="button" class="btn btn-xs row-expand-btn" data-expand-section="in-progress" data-expand-bead="{{.Bead}}" aria-expanded="false" aria-controls="{{$det.DomID}}" aria-label="Toggle details for {{.Bead}}">Details ▾</button>
-          </span>
-        </div>
-        {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
-        {{if .ChildProgress}}
-        <div class="vis-prog">
-          <span class="vis-prog-label mono">{{.ChildProgress.Label}} done</span>
-          <span class="vis-bar" role="progressbar" aria-valuenow="{{.ChildProgress.Done}}" aria-valuemin="0" aria-valuemax="{{.ChildProgress.Total}}" aria-label="Child task progress {{.ChildProgress.Label}}">
-            <span class="vis-bar-fill w-{{.ChildProgress.WidthBucket}}"></span>
-          </span>
-        </div>
-        {{end}}
-        <div class="fleet-row-sub">
-          {{template "autonomyBadge" (autonomyBadgeFor "in-progress" .Bead .Level .Autonomy)}}
-          {{if gt .PRNumber 0}}
-            {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.PRNumber}} ↗</a>{{else}}<span>PR #{{.PRNumber}}</span>{{end}}
-          {{end}}
-          {{if .Checks}}<span>{{.Checks}}</span>{{end}}
-          {{if .ReviewState}}<span>{{.ReviewState}}</span>{{end}}
-        </div>
-        {{template "rowDetails" $det}}
-      </article>
-      {{end}}
-      {{$remIP := ssrRemaining (len .InProgress)}}{{if gt $remIP 0}}
-      <div class="list-window-more" data-window-more="in-progress" data-window-shown="{{ssrShown (len .InProgress)}}" data-window-total="{{len .InProgress}}">
-        <span class="list-window-status">Showing {{ssrShown (len .InProgress)}} of {{len .InProgress}}</span>
-        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="in-progress">Show more ({{$remIP}} remaining)</button>
       </div>
       {{end}}
       </div>
@@ -3629,76 +3573,6 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
       {{end}}
       </div>
     </section>
-{{end}}{{define "body_fleet"}}
-    <section id="fleet">
-      <div class="sec-head">
-        <h2>Fleet Threads (<span id="fleet-head-count">{{.FleetCounts.TotalThreads}}</span>)</h2>
-      </div>
-      <div id="fleet-summary" class="fleet-summary{{if eq .FleetCounts.TotalThreads 0}} hidden{{end}}">
-        {{if gt .FleetCounts.TotalThreads 0}}
-        {{if gt .FleetCounts.Waiting 0}}<span class="tag high">Waiting {{.FleetCounts.Waiting}}</span>{{end}}
-        {{if gt .FleetCounts.Working 0}}<span class="tag med">Working {{.FleetCounts.Working}}</span>{{end}}
-        {{if gt .FleetCounts.Ready 0}}<span class="tag ok">Ready {{.FleetCounts.Ready}}</span>{{end}}
-        {{if gt .FleetCounts.Failing 0}}<span class="tag crit">Failing {{.FleetCounts.Failing}}</span>{{end}}
-        {{if gt .FleetCounts.Review 0}}<span class="tag med">Review {{.FleetCounts.Review}}</span>{{end}}
-        {{if gt .FleetCounts.Blocked 0}}<span class="tag crit">Blocked {{.FleetCounts.Blocked}}</span>{{end}}
-        {{if gt .FleetCounts.Queued 0}}<span class="tag">Queued {{.FleetCounts.Queued}}</span>{{end}}
-        {{end}}
-      </div>
-      <div id="fleet-filter" class="sec-filter-host" data-filter-section="fleet"></div>
-      <div id="fleet-list" data-total-count="{{len .Fleet}}">
-      {{if eq (len .Fleet) 0}}
-        <div class="sec-empty">No active fleet threads.</div>
-      {{end}}
-      {{range $i, $it := ssrFleet .Fleet}}
-      {{$det := rowDetailsFor "fleet" $i .}}
-      <article class="fleet-row" data-fleet-bead="{{.Bead}}" data-expand-section="fleet" data-expand-bead="{{.Bead}}" data-filter-item="1" data-filter-id="{{.Bead}}" data-filter-bead="{{.Bead}}" data-filter-title="{{.Title}}"{{if .Repo}} data-filter-repo="{{.Repo}}"{{end}}{{if .Stage}} data-filter-stage="{{.Stage}}"{{end}} data-filter-status="{{.Status}}"{{if .Group}} data-filter-group="{{.Group}}"{{end}}{{if .StateKind}} data-filter-state-kind="{{.StateKind}}"{{end}}{{if .Waiting}} data-filter-waiting="{{.Waiting}}"{{end}}{{if .Gate}} data-filter-gate="{{.Gate}}"{{end}}{{if .AgentKind}} data-filter-agent-kind="{{.AgentKind}}"{{end}}{{if .AgentStatus}} data-filter-agent-status="{{.AgentStatus}}"{{end}}{{if gt .PRNumber 0}} data-filter-pr-number="{{.PRNumber}}"{{end}}{{if .PRURL}} data-filter-pr-url="{{.PRURL}}"{{end}}{{if .Checks}} data-filter-checks="{{.Checks}}"{{end}}{{if .ReviewState}} data-filter-review-state="{{.ReviewState}}"{{end}}{{if .Level}} data-filter-level="{{.Level}}"{{end}}>
-        <div class="fleet-row-head">
-          {{template "taskBadgeLink" .Bead}}
-          <span class="tag {{fleetGroupTone .Group}}">{{.Group}}</span>
-          {{if .ChildProgress}}<span class="tag med mono">{{.ChildProgress.Label}}</span>{{else if .Stage}}<span class="tag {{stageTone .Stage}}">{{.Stage}}</span>{{end}}
-          {{if .Age}}<span class="tag age-tag">{{.Age}}</span>{{end}}
-          {{if .AgentKind}}<span class="tag">{{.AgentKind}} {{.AgentStatus}}</span>{{end}}
-          {{$modelLbl := workerModelLabel .WorkerProvider .WorkerModel}}{{if $modelLbl}}<span class="tag mono worker-model-tag" title="Active worker model">{{$modelLbl}}</span>{{end}}
-          {{if .QuotaWait}}<span class="tag {{quotaWaitTone .QuotaWait}} worker-quota-tag"{{if .QuotaWait.Reason}} title="{{.QuotaWait.Reason}}"{{end}}>{{.QuotaWait.Label}}</span>{{end}}
-          {{if .Stale}}<span class="tag warn">stale</span>{{end}}
-          <span class="row-head-actions">
-            <button type="button" class="btn btn-xs row-ask-btn" data-ask-bead="{{.Bead}}" aria-label="Ask desk about {{.Bead}}">Ask</button>
-            <button type="button" class="btn btn-xs row-nudge-btn" data-nudge-bead="{{.Bead}}"{{if .QuotaWait}} data-nudge-wait="{{.QuotaWait.Label}}"{{end}} aria-label="Nudge worker for {{.Bead}} via Desk">Nudge</button>
-            <button type="button" class="btn btn-xs row-expand-btn" data-expand-section="fleet" data-expand-bead="{{.Bead}}" aria-expanded="false" aria-controls="{{$det.DomID}}" aria-label="Toggle details for {{.Bead}}">Details ▾</button>
-          </span>
-        </div>
-        {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
-        {{if .ChildProgress}}
-        <div class="vis-prog">
-          <span class="vis-prog-label mono">{{.ChildProgress.Label}} done</span>
-          <span class="vis-bar" role="progressbar" aria-valuenow="{{.ChildProgress.Done}}" aria-valuemin="0" aria-valuemax="{{.ChildProgress.Total}}" aria-label="Child task progress {{.ChildProgress.Label}}">
-            <span class="vis-bar-fill w-{{.ChildProgress.WidthBucket}}"></span>
-          </span>
-        </div>
-        {{end}}
-        <div class="fleet-row-sub">
-          {{template "autonomyBadge" (autonomyBadgeFor "fleet" .Bead .Level .Autonomy)}}
-          {{if gt .PRNumber 0}}
-            {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.PRNumber}} ↗</a>{{else}}<span>PR #{{.PRNumber}}</span>{{end}}
-          {{end}}
-          {{if .Checks}}<span>{{.Checks}}</span>{{end}}
-          {{if .ReviewState}}<span>{{.ReviewState}}</span>{{end}}
-        </div>
-        {{template "rowDetails" $det}}
-      </article>
-      {{end}}
-      {{$remFleet := ssrRemaining (len .Fleet)}}{{if gt $remFleet 0}}
-      <div class="list-window-more" data-window-more="fleet" data-window-shown="{{ssrShown (len .Fleet)}}" data-window-total="{{len .Fleet}}">
-        <span class="list-window-status">Showing {{ssrShown (len .Fleet)}} of {{len .Fleet}}</span>
-        <button type="button" class="btn btn-sm list-window-btn" data-window-expand="fleet">Show more ({{$remFleet}} remaining)</button>
-      </div>
-      {{end}}
-      </div>
-    </section>
-  </aside>
-</main>
-
 {{end}}{{define "taskBadgeLink"}}
 {{- if taskPath .}}<a class="bead task-id-link" href="{{taskPath .}}" data-task-link="{{.}}" title="Open task {{.}}">{{.}}</a>{{else}}<span class="bead">{{.}}</span>{{end -}}
 {{end}}

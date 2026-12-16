@@ -1,0 +1,28 @@
+/* Activity owns the second pane in split view and the whole tracking layout.
+   Chat, decision cards, confirmation pages and their controls keep Desk styles. */
+@media (min-width: 960px) {
+  .qm-workspace .qm-shell:has(.ga),.qm-workspace:not([data-sidebar-open="false"]) .qm-shell:has(.ga){grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .qm-workspace .qm-shell[data-layout="inbox"]:has(.ga),.qm-workspace .qm-shell[data-layout="chat"]:has(.ga){grid-template-columns:minmax(0,64rem);justify-content:center}
+}
+.ga-mobile-views{grid-column:span 2;display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.ga{min-width:0;overflow-wrap:anywhere;padding:clamp(.75rem,2vw,1.5rem);scroll-margin-top:5rem}
+.ga-head h2{font-size:clamp(1.65rem,3vw,2.4rem);line-height:1.1;letter-spacing:-.04em;margin:.2rem 0}
+.ga-head p,.ga .sub,.ga .empty,.ga .last,.ga .groupnote,.ga .coverage{font-size:.85rem;color:var(--muted);margin:.35rem 0}
+.ga .ga-eyebrow{font-size:.67rem;font-weight:700;letter-spacing:.12em;color:var(--muted);margin:0}
+.ga-shortcuts,.ga-order,.ga .pages{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin:.8rem 0}
+.ga-shortcuts a,.ga .trail button,.ga-order button,.ga-order select{font:inherit;font-size:.82rem;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:.45rem;padding:.45rem .7rem}
+.ga-shortcuts a[aria-current],.ga .trail button[aria-expanded=true]{border-color:var(--accent);color:var(--accent)}
+.ga-shortcuts a.attention-pending{background:var(--warn-bg);color:var(--warn)}
+.ga .ga-worker{font-size:.83rem;color:var(--muted);margin-top:.4rem}
+.ga .ga-filter-label{font-size:1.1rem;margin:1rem 0 .5rem}.ga-order label{font-size:.78rem;font-weight:600}
+.ga .group{margin-top:1.25rem}.ga .grouphead,.ga .taskhead{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.ga .group h3{font-size:1.22rem;line-height:1.25;letter-spacing:-.015em;margin:.15rem 0}
+.ga .task{background:var(--surface);border:1px solid var(--border);border-radius:.65rem;padding:.8rem;margin:.5rem 0}
+.ga .task h4,.ga-notice h3{font-size:1rem;margin:0}.ga .task h4 a{color:inherit}.ga .state{font-size:.72rem;padding:.16rem .55rem;background:var(--surface-alt);border-radius:1rem;white-space:nowrap}
+.ga .sub{font-size:.78rem}.ga .sub strong{color:var(--warn)}.ga .groupnote strong{color:var(--text);font-weight:550}
+.ga .trail{display:flex;align-items:center;overflow-x:auto;max-width:100%;padding:.4rem .25rem;scroll-padding:.4rem}
+.ga .trail button{flex:none;position:relative;min-height:2.75rem;margin-right:.7rem;max-width:13rem;overflow-wrap:anywhere;font-weight:550;border-radius:1.2rem;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.ga .trail button:not(:last-child):after{content:'';position:absolute;left:100%;top:50%;width:.76rem;border-top:1px solid var(--border)}
+.ga .trail button[data-kind=milestone]{background:var(--ok-bg);color:var(--ok)}.ga .trail button[data-kind=decision]{background:var(--warn-bg);color:var(--warn)}
+.ga .inspector{padding:.65rem .85rem;border-radius:.4rem;background:var(--surface-alt);font-size:.86rem}.ga .inspector strong{display:block}
+.ga .coverage{margin-top:1.25rem;border-top:1px solid var(--border);padding-top:.85rem}.ga :focus-visible{outline:3px solid var(--accent);outline-offset:2px}.ga [hidden]{display:none!important}

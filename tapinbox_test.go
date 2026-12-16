@@ -625,7 +625,7 @@ CLASS: 8 — one prod delete`
 	if redirRec.Code != http.StatusFound || redirRec.Header().Get("Location") != "/desk" {
 		t.Fatalf("GET /inbox = %d Location=%q, want 302 /desk", redirRec.Code, redirRec.Header().Get("Location"))
 	}
-	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk?scope=attention", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}
@@ -1330,7 +1330,7 @@ func renderSingleQuestionInbox(t *testing.T, b Bead, card *tapQuestionCard) (inb
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("decode /inbox.json: %v", err)
 	}
-	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
+	htmlRec := inboxRequest(s, http.MethodGet, "/desk?scope=questions", "", tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}

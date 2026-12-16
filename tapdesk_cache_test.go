@@ -584,10 +584,10 @@ func TestTapDeskSingleMemberGzipCompatibility(t *testing.T) {
 			`<main id="qm-shell"`,
 			`id="desk"`,
 			"work-1001",
-			"dlg-100000000001",
+			`href="/desk?scope=delegations#activity"`,
 			"work-1002",
 			"work-1003",
-			`id="fleet"`,
+			`id="activity"`,
 			"</main>",
 			`<footer class="app-footer">`,
 			"from phone",
@@ -1317,29 +1317,14 @@ func TestTapDeskSSRBoundedWindowPreservesCountsAndJSON(t *testing.T) {
 		t.Fatalf("GET /desk = %d", recHTML.Code)
 	}
 	htmlStr := string(gunzipBody(t, recHTML.Body.Bytes()))
-	for _, want := range []string{
-		`id="in-progress-head-count">55<`,
-		`id="stale-triage-head-count">55<`,
-		`id="delegations-head-count">55<`,
-		`id="fleet-head-count">55<`,
-		`data-window-more="in-progress" data-window-shown="40" data-window-total="55"`,
-		`data-window-more="stale-triage" data-window-shown="40" data-window-total="55"`,
-		`data-window-more="delegations" data-window-shown="40" data-window-total="55"`,
-		`data-window-more="fleet" data-window-shown="40" data-window-total="55"`,
-		`Show more (15 remaining)`,
-	} {
-		if !strings.Contains(htmlStr, want) {
-			t.Errorf("SSR HTML missing %q", want)
+	if got := strings.Count(htmlStr, `class="taskhead"`); got != 32 || !strings.Contains(htmlStr, "Page 1 of 4") {
+		t.Fatalf("expected bounded Activity page with 32 task rows, got %d", got)
+	}
+	for _, scope := range []string{"stale-triage", "delegations"} {
+		rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope="+scope, nil, nil, "100.64.7.10:50001")
+		if !strings.Contains(rec.Body.String(), `data-window-more="`+scope+`" data-window-shown="40" data-window-total="55"`) {
+			t.Errorf("missing bounded %s detail window", scope)
 		}
-	}
-	if got := strings.Count(htmlStr, `data-vis-bead="`); got != inboxSSRInitialWindow {
-		t.Errorf("SSR rendered %d in-progress cards, want %d", got, inboxSSRInitialWindow)
-	}
-	if got := strings.Count(htmlStr, `data-triage-bead="`); got != inboxSSRInitialWindow {
-		t.Errorf("SSR rendered %d stale-triage cards, want %d", got, inboxSSRInitialWindow)
-	}
-	if got := strings.Count(htmlStr, `data-fleet-bead="`); got != inboxSSRInitialWindow {
-		t.Errorf("SSR rendered %d fleet cards, want %d", got, inboxSSRInitialWindow)
 	}
 
 	recJSON := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.7.10:50001")
@@ -2004,7 +1989,7 @@ func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
 		if code0 != http.StatusOK || len(snap0.HandoffResults) != 3 {
 			t.Fatalf("baseline code=%d handoff_results=%d, want 3", code0, len(snap0.HandoffResults))
 		}
-		html0 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+		html0 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=delegations", nil, nil, tapPhoneAddr)
 		if html0.Code != http.StatusOK {
 			t.Fatalf("baseline GET /desk = %d", html0.Code)
 		}
@@ -2031,7 +2016,7 @@ func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
 		if code1 != http.StatusOK || etag1 == etag0 || len(snap1.HandoffResults) != 2 {
 			t.Fatalf("after single ack: code=%d etagChanged=%v results=%d, want 200 changed 2", code1, etag1 != etag0, len(snap1.HandoffResults))
 		}
-		html1 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+		html1 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=delegations", nil, nil, tapPhoneAddr)
 		p1 := parseDelegationsPendingNode(t, html1.Body.String())
 		if p1.hasClass("hidden") || len(p1.findByClass("handoff-row")) != 2 {
 			t.Fatalf("after single ack: #delegations-pending hidden=%v rows=%d, want visible 2", p1.hasClass("hidden"), len(p1.findByClass("handoff-row")))
@@ -2045,7 +2030,7 @@ func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
 		if code2 != http.StatusOK || etag2 == etag1 || len(snap2.HandoffResults) != 0 {
 			t.Fatalf("after batch ack: code=%d etagChanged=%v results=%d, want 200 changed 0", code2, etag2 != etag1, len(snap2.HandoffResults))
 		}
-		html2 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+		html2 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=delegations", nil, nil, tapPhoneAddr)
 		p2 := parseDelegationsPendingNode(t, html2.Body.String())
 		if !p2.hasClass("hidden") || len(p2.findByClass("handoff-row")) != 0 {
 			t.Fatalf("after batch ack: #delegations-pending hidden=%v rows=%d, want hidden 0", p2.hasClass("hidden"), len(p2.findByClass("handoff-row")))

@@ -289,7 +289,7 @@
       const found = [];
       const seen = new Set();
       if (nav && typeof nav.querySelectorAll === 'function') {
-        for (const link of nav.querySelectorAll('a[href^="#"]')) {
+        for (const link of nav.querySelectorAll('a[href]')) {
           if (link && !seen.has(link)) {
             seen.add(link);
             found.push(link);

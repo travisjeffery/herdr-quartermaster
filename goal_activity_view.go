@@ -1,0 +1,200 @@
+package main
+
+import (
+	"bytes"
+	_ "embed"
+	"html/template"
+	"net/url"
+	"slices"
+	"strconv"
+	"time"
+)
+
+//go:embed web/inbox/goal_activity.html
+var goalHTML string
+
+//go:embed web/inbox/goal_activity.css
+var goalCSS string
+
+//go:embed web/inbox/goal_activity.js
+var goalJS string
+
+var goalTemplate = template.Must(template.Must(tapInboxBodyTmpl.Clone()).Funcs(template.FuncMap{"taskPath": deskTaskPath, "stamp": func(t time.Time) string {
+	if t.IsZero() {
+		return "Time not recorded"
+	}
+	return t.UTC().Format("02 Jan 2006 · 15:04:05 UTC")
+}}).Parse(goalHTML))
+
+type goalRequest struct {
+	Scope, Order string
+	Page         int
+}
+
+var goalScopes = map[string]string{"all": "", "attention": "Attention needed", "prompts": "Approval prompts", "questions": "Questions and commands", "parked": "Parked decisions", "plans": "Checked plans", "proposals": "Proposals", "ready": "Ready to merge", "delegations": "Delegations", "in-progress": "In progress", "stale-triage": "Stale or waiting", "fleet": "Active tasks"}
+
+func goalRequestFrom(q url.Values) goalRequest {
+	scope := q.Get("scope")
+	if scope == "" {
+		legacy := q.Get("view")
+		if legacy == "" {
+			legacy = q.Get("tab")
+		}
+		switch legacy {
+		case "fleet":
+			scope = "fleet"
+		case "inbox", "needs-you":
+			scope = "attention"
+		}
+	}
+	if _, ok := goalScopes[scope]; !ok {
+		scope = "all"
+	}
+	order := q.Get("order")
+	switch order {
+	case "created-desc", "created-asc", "updated-asc":
+	default:
+		order = "updated-desc"
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	return goalRequest{scope, order, max(1, page)}
+}
+func (r goalRequest) isDefault() bool { return r == (goalRequest{"all", "updated-desc", 1}) }
+
+type goalOrder struct {
+	Value, Label string
+	Selected     bool
+}
+type goalPage struct {
+	goalRequest
+	FilterLabel       string
+	Warnings          []string
+	HasAttention      bool
+	Groups            []goalGroup
+	Orders            []goalOrder
+	Pages, Next, Prev int
+}
+
+func makeGoalPage(r goalRequest, groups []goalGroup) goalPage {
+	p := goalPage{goalRequest: r, FilterLabel: goalScopes[r.Scope], Orders: []goalOrder{{"updated-desc", "Last updated · newest first", false}, {"updated-asc", "Last updated · oldest first", false}, {"created-desc", "Created · newest first", false}, {"created-asc", "Created · oldest first", false}}}
+	for i := range p.Orders {
+		p.Orders[i].Selected = p.Orders[i].Value == r.Order
+	}
+	const size = 32
+	n := 0
+	for _, g := range groups {
+		n += len(g.Tasks)
+	}
+	p.Pages = max(1, (n+size-1)/size)
+	p.Page = min(p.Page, p.Pages)
+	start, end := (p.Page-1)*size, p.Page*size
+	offset := 0
+	for _, g := range groups {
+		next := offset + len(g.Tasks)
+		if next > start && offset < end {
+			g.Tasks = g.Tasks[max(0, start-offset):min(len(g.Tasks), end-offset)]
+			p.Groups = append(p.Groups, g)
+		}
+		offset = next
+		if offset >= end {
+			break
+		}
+	}
+	p.Prev = p.Page - 1
+	if p.Page < p.Pages {
+		p.Next = p.Page + 1
+	}
+	return p
+}
+
+func (src *goalSources) groupsFor(s inboxSnapshot, r goalRequest) []goalGroup {
+	src.prepare(s)
+	workers := map[string]*inboxFleetThread{}
+	for i := range s.Fleet {
+		workers[s.Fleet[i].Bead] = &s.Fleet[i]
+	}
+	return filteredGoalGroups(src.beads, src.history, r.Order, func(t *goalTask) bool {
+		t.Worker = workers[t.ID]
+		if w := t.Worker; w != nil && t.Blocker == "" && (w.Group == sectionName(GroupBlocked) || w.AgentStatus == "blocked" || w.QuotaWait != nil) {
+			t.Blocker = "Worker blocked"
+			if w.QuotaWait != nil {
+				t.Blocker = goalSnippet(w.QuotaWait.Label)
+			} else if w.Waiting != "" {
+				t.Blocker = goalSnippet(w.Waiting)
+			}
+		}
+		switch r.Scope {
+		case "attention":
+			return t.Blocker != ""
+		case "in-progress":
+			return t.State == "in progress"
+		case "fleet":
+			return t.Worker != nil
+		default:
+			return true
+		}
+	})
+}
+
+func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
+	s := e.snap
+	src := &e.activity
+	var buf bytes.Buffer
+	render := func(name string, snap inboxSnapshot) error { return tapInboxBodyTmpl.ExecuteTemplate(&buf, name, snap) }
+	if err := render("body_chat", s); err != nil {
+		return nil, err
+	}
+	tasks := r.Scope == "all" || r.Scope == "attention" || r.Scope == "in-progress" || r.Scope == "fleet"
+	var groups []goalGroup
+	if tasks {
+		groups = src.groupsFor(s, r)
+	}
+	p := makeGoalPage(r, groups)
+	p.HasAttention = s.Counts.Total() > 0 || len(src.operator) > 0 || len(s.HandoffResults) > 0 || s.FleetCounts.Blocked > 0
+	p.Warnings = s.Warnings
+	if tasks {
+		p.Warnings = slices.Concat(p.Warnings, src.warnings)
+	}
+	if err := goalTemplate.ExecuteTemplate(&buf, "head", p); err != nil {
+		return nil, err
+	}
+	attention := r.Scope == "attention"
+	if attention {
+		if err := goalTemplate.ExecuteTemplate(&buf, "notices", src.operator); err != nil {
+			return nil, err
+		}
+	}
+	// Use the existing source cards, signed URLs, confirmation pages and live
+	// event handlers verbatim. A timeline marker never performs a decision.
+	if r.Scope == "parked" {
+		s.Questions = nil
+		s.Counts.Questions = 0
+	}
+	if attention {
+		s.ParkedQuestions = nil
+		s.Counts.ParkedQuestions = 0
+	}
+	scope := r.Scope
+	if scope == "parked" {
+		scope = "questions"
+	}
+	for _, panel := range []struct {
+		scope, name    string
+		attentionCount int
+	}{
+		{"prompts", "activity_prompts", len(s.Prompts)}, {"questions", "body_questions", len(s.Questions)}, {"plans", "activity_plans", len(s.Plans)}, {"proposals", "activity_proposals", len(s.Proposals)}, {"ready", "activity_ready", len(s.ReadyToMerge)}, {"delegations", "body_delegations", 0}, {"", "activity_pending_results", len(s.HandoffResults)}, {"stale-triage", "body_stale_triage", 0},
+	} {
+		if scope == panel.scope || attention && panel.attentionCount > 0 {
+			if err := render(panel.name, s); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if tasks {
+		if err := goalTemplate.ExecuteTemplate(&buf, "tasks", p); err != nil {
+			return nil, err
+		}
+	}
+	buf.WriteString("</div></main>")
+	return buf.Bytes(), nil
+}

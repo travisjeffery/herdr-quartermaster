@@ -1745,7 +1745,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
   <div class="header-inner">
     <div class="top">
       <div class="brand">
-        <a class="btn btn-sm task-back-link" href="/desk">← Back to Desk</a>
+        <a class="btn btn-sm task-back-link" href="/desk#activity">← Back to Activity</a>
         <h1 class="task-header-id mono">{{.Task.ID}}</h1>
       </div>
       <div class="controls">
