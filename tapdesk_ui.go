@@ -89,9 +89,9 @@ var (
 )
 
 func init() {
-	tapInboxInlineCSSOnce = template.CSS(tapInboxEmbeddedCSS + "\n" + goalCSS + "\n" + goalSearchCSS + "\n" + taskUpdatesCSS)
+	tapInboxInlineCSSOnce = template.CSS(tapInboxEmbeddedCSS + "\n" + goalCSS + "\n" + activitySessionsCSS + "\n" + goalSearchCSS + "\n" + taskUpdatesCSS)
 	tapInboxInlineJSOnce = template.JS(
-		goalDecisionJS + "\n" + goalJS + "\n" + goalSearchJS + "\n" + tapInboxEmbeddedMarkdownJS + "\n" +
+		goalDecisionJS + "\n" + goalJS + "\n" + activitySessionsJS + "\n" + goalSearchJS + "\n" + tapInboxEmbeddedMarkdownJS + "\n" +
 			tapInboxEmbeddedTaskLinksJS + "\n" +
 			tapInboxEmbeddedKeybindsJS + "\n" +
 			tapInboxEmbeddedFiltersJS + "\n" +

@@ -344,6 +344,17 @@ func run(args []string) error {
 	if isReadOnlyWorkBypass(args) {
 		return runReadOnlyWorkBypass(args)
 	}
+	// The activity feed needs no repo, config or directory migration, and
+	// emit runs inside harness hooks: it always exits 0 within its timeout
+	// and leaves its store handles to process exit (activity.go).
+	if isActivityInvocation(args) {
+		if len(args) > 1 && args[1] == "emit" {
+			activityEmit(activityEmitEnv{Stdin: os.Stdin, Getenv: os.Getenv}, args[2:])
+			return nil
+		}
+		defer closeRuntimeStores()
+		return activityCmd(os.Stdin, os.Stdout, os.Getenv, args[1:])
+	}
 	defer closeRuntimeStores()
 	for _, msg := range migrateDirs() {
 		fmt.Fprintln(os.Stderr, "quartermaster:", msg)

@@ -88,6 +88,7 @@ type pgRuntime struct {
 	distill  *postgres.DistillStore
 	friction *postgres.FrictionStore
 	ops      *postgres.OpsStore
+	activity *postgres.ActivityStore
 
 	authMu sync.Mutex
 	authDB *postgres.DB
@@ -99,6 +100,9 @@ type pgRuntime struct {
 
 	tickerListenMu sync.Mutex
 	tickerLn       *postgres.Listener
+
+	activityListenMu sync.Mutex
+	activityLn       *postgres.Listener
 }
 
 // configDirWith resolves quartermaster's config directory strictly from getenv.
@@ -387,6 +391,7 @@ func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
 		distill:  postgres.NewDistillStore(appDB, opOpts),
 		friction: postgres.NewFrictionStore(appDB, opOpts),
 		ops:      postgres.NewOpsStore(appDB, opOpts),
+		activity: postgres.NewActivityStore(appDB, opOpts),
 	}
 	rt.setRepoCfg(repoCfg)
 	// Initialize the authority gate before publishing the runtime. An authority
@@ -488,6 +493,7 @@ func openRemoteRuntimePG(ctx context.Context, bundleDir string, repoCfg Config) 
 		distill:  postgres.NewDistillStore(workerDB, opOpts),
 		friction: postgres.NewFrictionStore(workerDB, opOpts),
 		ops:      postgres.NewOpsStore(workerDB, opOpts),
+		activity: postgres.NewActivityStore(workerDB, opOpts),
 	}
 	rt.setRepoCfg(repoCfg)
 
@@ -541,6 +547,12 @@ func (rt *pgRuntime) close() {
 		rt.tickerLn = nil
 	}
 	rt.tickerListenMu.Unlock()
+	rt.activityListenMu.Lock()
+	if rt.activityLn != nil {
+		rt.activityLn.Close()
+		rt.activityLn = nil
+	}
+	rt.activityListenMu.Unlock()
 	if rt.events != nil {
 		rt.events.Close()
 	}
@@ -573,6 +585,28 @@ func (rt *pgRuntime) tickerListener() (*postgres.Listener, error) {
 		return nil, err
 	}
 	rt.tickerLn = ln
+	return ln, nil
+}
+
+// activityListener is the shared LISTEN session on the activity feed's
+// wakeup channel (local runtimes only).
+func (rt *pgRuntime) activityListener() (*postgres.Listener, error) {
+	if rt == nil || rt.appDB == nil {
+		return nil, fmt.Errorf("%w: postgres runtime is nil", store.ErrUnavailable)
+	}
+	if rt.remote {
+		return nil, fmt.Errorf("%w: remote worker store bundle does not support activity LISTEN", store.ErrUnauthorized)
+	}
+	rt.activityListenMu.Lock()
+	defer rt.activityListenMu.Unlock()
+	if rt.activityLn != nil {
+		return rt.activityLn, nil
+	}
+	ln, err := postgres.NewListener(rt.appDB, postgres.ChannelActivity)
+	if err != nil {
+		return nil, err
+	}
+	rt.activityLn = ln
 	return ln, nil
 }
 

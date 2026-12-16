@@ -784,6 +784,8 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/autonomy/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAutonomyAssertionOptions)))
 	mux.HandleFunc("/desk/close", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskClose)))
 	mux.HandleFunc("/desk/close/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskCloseAssertionOptions)))
+	mux.HandleFunc("/desk/activity/sessions", tapDenyFraming(tapDeskSecurityHeaders(s.handleActivitySessions)))
+	mux.HandleFunc("/desk/activity/sessions/stream", tapDenyFraming(tapDeskSecurityHeaders(s.handleActivitySessionsStream)))
 	mux.HandleFunc("/desk/tasks", tapDenyFraming(s.handleDeskTasks))
 	mux.HandleFunc("/desk/tasks/resolve", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskTasksResolve)))
 	mux.HandleFunc("/desk/tasks/", tapDenyFraming(s.handleDeskTasks))
