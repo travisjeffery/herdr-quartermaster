@@ -1946,3 +1946,66 @@ func TestCoordinatorExecWakeupHeaderClocks(t *testing.T) {
 		}
 	}
 }
+
+// TestCoordinatorExecWakeSendsUnchangedPrefsOnce: the full operator
+// preferences block goes to pi once; later wakes carry a one-line marker
+// until the preferences change, pi compacts, or a new child starts.
+func TestCoordinatorExecWakeSendsUnchangedPrefsOnce(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	prefs := OperatorPrefs{HasConfig: true, Config: defaultConfig(), CoordinatorRules: []string{"Keep headers intact."}, Hash: "abcdef1234567890aa"}
+	s := &coordinatorExec{}
+	wake := func(p OperatorPrefs) string {
+		t.Helper()
+		text := s.wakeupPrompt(coordinatorExecInboxPrompt("1"), p, now)
+		if !strings.HasPrefix(text, coordinatorExecInboxTag+" ") {
+			t.Fatalf("wake lost its tag line:\n%s", text)
+		}
+		s.mu.Lock()
+		s.notePromptSentLocked(text)
+		s.mu.Unlock()
+		return text
+	}
+	full := func(text string) bool { return strings.Contains(text, "Keep headers intact.") }
+
+	if text := wake(prefs); !full(text) {
+		t.Fatalf("first wake lacks the full block:\n%s", text)
+	}
+	text := wake(prefs)
+	if full(text) || !strings.Contains(text, `"unchanged":true`) || fullOperatorPrefsHash(text) != "" {
+		t.Fatalf("repeat wake re-sent the block or lost the marker:\n%s", text)
+	}
+	if len(text) > 600 {
+		t.Fatalf("repeat wake = %d chars", len(text))
+	}
+
+	changed := prefs
+	changed.Hash, changed.CoordinatorRules = "1234567890abcdefbb", []string{"New rule."}
+	if text := wake(changed); !strings.Contains(text, "New rule.") {
+		t.Fatalf("changed prefs not sent in full:\n%s", text)
+	}
+	if text := wake(changed); strings.Contains(text, "New rule.") {
+		t.Fatalf("changed prefs re-sent:\n%s", text)
+	}
+
+	s.mu.Lock()
+	s.observeRotationLocked([]byte(`{"type":"compaction_end","reason":"threshold"}`), rpcRecord{Type: "compaction_end"})
+	s.mu.Unlock()
+	if text := wake(changed); !strings.Contains(text, "New rule.") {
+		t.Fatalf("prefs not re-sent after compaction:\n%s", text)
+	}
+
+	// A wake built but never sent (held for rotation, unsettled) must not
+	// count as delivered.
+	s.prefsInContext = ""
+	if text := s.wakeupPrompt(coordinatorExecInboxPrompt("2"), changed, now); !strings.Contains(text, "New rule.") {
+		t.Fatalf("unsent wake: %s", text)
+	}
+	if text := s.wakeupPrompt(coordinatorExecInboxPrompt("3"), changed, now); !strings.Contains(text, "New rule.") {
+		t.Fatalf("block marked delivered without a send:\n%s", text)
+	}
+
+	// No preference files: no block and no marker.
+	if text := wake(OperatorPrefs{}); strings.Contains(text, coordinatorExecOperatorPrefsTag) {
+		t.Fatalf("empty prefs produced a block:\n%s", text)
+	}
+}

@@ -433,11 +433,16 @@ func coordinatorExecEnv(cfg Config) []string {
 
 // coordinatorExec is the running supervisor.
 type coordinatorExec struct {
-	admission      sync.Mutex // serializes a delivery pass with restart preflight/commit
-	lastSample     int64
-	overflow       bool
-	activeTools    map[string]bool
-	compacting     bool
+	admission   sync.Mutex // serializes a delivery pass with restart preflight/commit
+	lastSample  int64
+	overflow    bool
+	activeTools map[string]bool
+	compacting  bool
+	// prefsInContext is the short hash of the operator preferences block pi
+	// last received in full, "" once a new child starts or pi compacts. While
+	// the current preferences match it, wakes carry a one-line marker instead
+	// of the block again.
+	prefsInContext string
 	activity       uint64 // increments on Pi lifecycle changes during live preflight
 	deferredReason string
 	deferredUsage  execUsage
@@ -662,6 +667,7 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 		return err
 	}
 	s.proc = p
+	s.prefsInContext = ""
 	s.meta.ChildPID = p.cmd.Process.Pid
 	s.meta.ChildStart = processStartTime(s.meta.ChildPID)
 	err = s.saveLocked()
@@ -1443,7 +1449,7 @@ func (s *coordinatorExec) pump() {
 		}
 		if reqID != "" {
 			s.mu.Unlock()
-			if !s.sendNotice(reqID, coordinatorExecWakeupPrompt(text, prefs, now)) {
+			if !s.sendNotice(reqID, s.wakeupPrompt(text, prefs, now)) {
 				return
 			}
 			continue
@@ -1470,7 +1476,7 @@ func (s *coordinatorExec) pump() {
 		}
 		if reqID != "" {
 			s.mu.Unlock()
-			if !s.sendNotice(reqID, coordinatorExecWakeupPrompt(text, prefs, now)) {
+			if !s.sendNotice(reqID, s.wakeupPrompt(text, prefs, now)) {
 				return
 			}
 			continue
@@ -1480,7 +1486,7 @@ func (s *coordinatorExec) pump() {
 			through := s.inboxPending
 			reqID := "inbox-" + through
 			s.mu.Unlock()
-			if !s.sendNotice(reqID, coordinatorExecWakeupPrompt(coordinatorExecInboxPrompt(through), prefs, now)) {
+			if !s.sendNotice(reqID, s.wakeupPrompt(coordinatorExecInboxPrompt(through), prefs, now)) {
 				return
 			}
 			continue
@@ -1506,6 +1512,7 @@ func (s *coordinatorExec) sendNotice(id, text string) bool {
 		return false
 	}
 	s.inflight, s.settledAtSend = id, s.settled
+	s.notePromptSentLocked(text)
 	s.mu.Unlock()
 	s.send(id, text)
 	return true
@@ -1675,7 +1682,7 @@ func (s *coordinatorExec) deliver(id string, prefs OperatorPrefs) bool {
 		s.noteError("delegation-"+id+": read delegation", err)
 		return false
 	}
-	text := coordinatorExecWakeupPrompt(coordinatorExecDelegationPrompt(d), prefs, time.Now())
+	text := s.wakeupPrompt(coordinatorExecDelegationPrompt(d), prefs, time.Now())
 	reqID := "delegation-" + id
 	if s.rotationBoundary(text) {
 		return false
@@ -1693,6 +1700,7 @@ func (s *coordinatorExec) deliver(id string, prefs OperatorPrefs) bool {
 		return false
 	}
 	s.inflight, s.settledAtSend = reqID, s.settled
+	s.notePromptSentLocked(text)
 	s.mu.Unlock()
 	s.send(reqID, text)
 	return true
@@ -2050,11 +2058,36 @@ func coordinatorExecInboxPrompt(through string) string {
 // line right after line 1 and appends freshly reloaded read-only operator
 // preferences, preserving every structured opening tag line verbatim.
 func coordinatorExecWakeupPrompt(base string, prefs OperatorPrefs, now time.Time) string {
+	return coordinatorExecWakeupPromptWith(base, prefs, now, formatOperatorPrefsForTurn(prefs))
+}
+
+func coordinatorExecWakeupPromptWith(base string, prefs OperatorPrefs, now time.Time, block string) string {
 	cfg := defaultConfig()
 	if prefs.HasConfig {
 		cfg = prefs.Config
 	}
-	return appendOperatorPrefsPrompt(formatCoordinatorWakeupHeader(base, cfg, now), prefs)
+	return appendOperatorPrefsBlock(formatCoordinatorWakeupHeader(base, cfg, now), block)
+}
+
+// wakeupPrompt is coordinatorExecWakeupPrompt, except that while pi already
+// holds these exact preferences in full (see prefsInContext) it carries the
+// one-line unchanged marker instead of the block.
+func (s *coordinatorExec) wakeupPrompt(base string, prefs OperatorPrefs, now time.Time) string {
+	s.mu.Lock()
+	held := s.prefsInContext != "" && s.prefsInContext == prefs.ShortHash()
+	s.mu.Unlock()
+	if held {
+		return coordinatorExecWakeupPromptWith(base, prefs, now, formatOperatorPrefsUnchanged(prefs))
+	}
+	return coordinatorExecWakeupPrompt(base, prefs, now)
+}
+
+// notePromptSentLocked records the preferences block text carries in full, if
+// any, as now in pi's context. Call it only when text is actually sent.
+func (s *coordinatorExec) notePromptSentLocked(text string) {
+	if h := fullOperatorPrefsHash(text); h != "" {
+		s.prefsInContext = h
+	}
 }
 
 // coordinatorExecClient talks to a live supervisor's control socket.

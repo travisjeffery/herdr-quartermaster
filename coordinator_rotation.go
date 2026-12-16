@@ -212,6 +212,9 @@ func (s *coordinatorExec) observeRotationLocked(raw []byte, rec rpcRecord) {
 		s.activity++
 		s.compacting = false
 		s.lastSample = -1
+		// The summary may not keep the preferences block: send it in full
+		// on the next wake.
+		s.prefsInContext = ""
 		s.signal()
 		var e struct {
 			Reason, ErrorMessage string
