@@ -25,7 +25,7 @@ func TestGoalDecisionBrowser(t *testing.T) {
 	if os.Getenv("GOAL_DECISION_BROWSER") != "1" {
 		t.Skip("set GOAL_DECISION_BROWSER=1 with Chromium and Playwright available")
 	}
-	for _, size := range []string{"desktop", "mobile"} {
+	for _, size := range []string{"desktop", "mobile", "attention"} {
 		t.Run(size, func(t *testing.T) { runGoalDecisionBrowser(t, size) })
 	}
 }

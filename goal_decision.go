@@ -115,8 +115,10 @@ func (e *cachedInboxBase) writeGoalRow(w http.ResponseWriter, r goalRequest, id 
 		}
 	}
 	writeGoalJSON(w, goalRowMedia, struct {
-		Task   string         `json:"task"`
-		Groups []string       `json:"groups"`
-		Row    *goalRowUpdate `json:"row"`
-	}{id, groups, row})
+		Task            string         `json:"task"`
+		Groups          []string       `json:"groups"`
+		Row             *goalRowUpdate `json:"row"`
+		ActiveQuestions int            `json:"active_questions"`
+		AttentionTotal  int            `json:"attention_total"`
+	}{id, groups, row, e.snap.Counts.Questions, e.snap.Counts.Total()})
 }

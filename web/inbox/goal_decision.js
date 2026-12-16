@@ -37,6 +37,7 @@
     dialog.close();
     body.replaceChildren();  // release the on-demand canonical form
     (s.focus?.isConnected ? s.focus : activity).focus({preventScroll: true});
+    if (s.restoreScroll) window.scrollTo(s.restoreScroll.x, s.restoreScroll.y);
   };
   dismiss.addEventListener('click', close);
   dialog.addEventListener('cancel', event => {
@@ -68,12 +69,69 @@
   };
   const rows = doc => Array.from(doc.querySelectorAll('#activity [data-goal-row]'));
   const group = row => row.closest('[data-goal-group]')?.dataset.goalGroup;
+  // Retire only the card whose marked issuance actually committed. Never
+  // remove by task alone: a replacement may already be on screen. This is
+  // independent of the optional network refresh and preserves other forms.
+  const reconcileCard = (s, fresh) => {
+    const list = activity.querySelector('#questions-list');
+    let removed = false;
+    for (const card of list?.querySelectorAll('[data-question-bead][data-question-revision]') ||
+         []) {
+      if (card.dataset.questionBead !== s.task || card.dataset.questionRevision !== s.revision)
+        continue;
+      const draft = card.querySelector('[data-inline-close-panel]');
+      if (draft) {
+        // This separate Close operation isn't the answered question. Keep
+        // its original nodes/listeners, but retire the card and all tap links.
+        card.removeAttribute('data-question-bead');
+        card.removeAttribute('data-question-revision');
+        card.removeAttribute('data-filter-item');
+        card.replaceChildren(
+            el('p', 'Question answered. Your separate close draft is unchanged.'), draft);
+      } else
+        card.remove();
+      removed = true;
+    }
+    const shown = list?.querySelectorAll('[data-question-bead]').length;
+    const count = fresh?.active_questions ?? shown;
+    if (list && (removed || fresh)) {
+      const heading = activity.querySelector('#questions .sec-head h2');
+      if (heading) heading.textContent = `Needs-Me Questions & Cards (${count})`;
+      if (shown === 0) {
+        const empty = list.querySelector('.sec-empty') || el('div', null, 'sec-empty');
+        empty.textContent =
+            count === 0 ? 'No active questions.' : 'Reload Activity to see new questions.';
+        if (!empty.isConnected) list.append(empty);
+      }
+    }
+    if ((!removed && !fresh) || !Number.isInteger(count) || count < 0) return;
+    const counter = document.getElementById('qm-questions-count');
+    const previous = counter ? Number(counter.textContent) : NaN;
+    if (counter) counter.textContent = String(count);
+    document.getElementById('qm-questions-pill')?.classList.toggle('has', count > 0);
+    const badge = document.getElementById('qm-sidebar-toggle-badge');
+    const total = fresh?.attention_total ?? (Number(badge?.textContent) + count - previous);
+    if (Number.isInteger(total) && total >= 0) {
+      if (badge) {
+        badge.textContent = String(total);
+        badge.dataset.needsYouCount = String(total);
+        badge.setAttribute(
+            'aria-label', `${total} ${total === 1 ? 'item' : 'items'} needing attention`);
+        badge.classList.toggle('hidden', total === 0);
+      }
+      const mobile = document.querySelector('[data-tab-target="inbox"] .tab-badge');
+      if (mobile) mobile.textContent = String(total);
+    }
+    if (removed)
+      activity.querySelector('[data-filter-search="questions"]')?.dispatchEvent(new Event('input'));
+  };
   const refresh = async s => {
     const url = new URL(location.href);
     url.searchParams.set('activity_row', s.task);
     const fresh = await (await get(url.pathname + url.search, rowMedia, s)).json();
     if (!active(s) || fresh.task !== s.task) return;
     const {scrollX, scrollY} = window;
+    reconcileCard(s, fresh);
     for (const row of rows(document).filter(r => r.dataset.goalRow === s.task)) {
       const next = fresh.row;
       if (!next || !fresh.groups?.includes(group(row))) {
@@ -121,6 +179,7 @@
   const send = async (s, form) => {
     if (!active(s) || s.posting) return;
     s.posting = true;
+    s.restoreScroll = {x: window.scrollX, y: window.scrollY};
     dismiss.disabled = true;
     const data = new URLSearchParams(new FormData(form));
     const path = form.action;
@@ -142,6 +201,11 @@
       // or refresh failures must never turn it back into an uncommitted result.
       title.textContent = 'Answer recorded';
       status.textContent = 'Your answer was recorded.';
+      // A stale answer link must not survive even if the optional reads fail.
+      try {
+        reconcileCard(s);
+      } catch { /* the write is already confirmed */
+      }
       try {
         const result = await res.json();
         if (result.outcome === 'answered') body.append(el('p', result.message));

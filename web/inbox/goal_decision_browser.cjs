@@ -85,7 +85,8 @@ lines.once('line', async seedLine => {
       await route.fulfill(res);
     });
     phase = 'initial activity';
-    const route = '/desk?scope=all&order=created-asc#activity';
+    const attention = process.argv[2] === 'attention';
+    const route = `/desk?scope=${attention ? 'attention' : 'all'}&order=created-asc#activity`;
     await page.goto(seed.origin + route);
     const row = page.locator('[data-goal-row="sample-choice"]');
     const marked = row.locator('.marker[data-review-kind="marked-question"]');
@@ -150,6 +151,19 @@ lines.once('line', async seedLine => {
     assert.equal(await dialog.locator('form').count(), 0);
     await close.click();
     await page.reload();
+    const cards = page.locator('#questions-list');
+    const targetCard = cards.locator('[data-question-bead="sample-choice"]');
+    const otherCard = cards.locator('[data-question-bead="sample-legacy"]');
+    const draft = otherCard.locator('[data-close-reason-input]');
+    let oldRevision;
+    if (attention) {
+      oldRevision = await marked.getAttribute('data-review-revision');
+      assert.equal(await targetCard.getAttribute('data-question-revision'), oldRevision);
+      assert.ok(await targetCard.locator('a[href^="/tap/"]').count() > 0);
+      await otherCard.locator('[data-close-bead]').click();
+      await draft.fill('Keep this unrelated draft.');
+      assert.match(await page.locator('#questions .sec-head h2').innerText(), /\(3\)/);
+    }
     phase = 'open exact current form';
     if (mobile) {
       await marked.scrollIntoViewIfNeeded();
@@ -193,7 +207,7 @@ lines.once('line', async seedLine => {
               Math.abs(box.x - anchor.x - anchor.width), Math.abs(anchor.x - box.x - box.width)) <
           16);
     }
-    if (process.env.GOAL_DECISION_ARTIFACT_DIR) {
+    if (!attention && process.env.GOAL_DECISION_ARTIFACT_DIR) {
       await page.screenshot({
         path: path.join(
             process.env.GOAL_DECISION_ARTIFACT_DIR,
@@ -210,13 +224,17 @@ lines.once('line', async seedLine => {
     phase = 'canonical per-choice passkey';
     const before = await page.evaluate(() => scrollY);
     if (mobile) {
-      await dialog.getByRole('radio', {name:'Send free-text answer'}).check();
-      await dialog.getByRole('button', {name:'Confirm: Send free-text answer'}).click();
-    } else await confirm.click();
+      await dialog.getByRole('radio', {name: 'Send free-text answer'}).check();
+      await dialog.getByRole('button', {name: 'Confirm: Send free-text answer'}).click();
+    } else
+      await confirm.click();
     await dialog.getByRole('button', {name: /Verify with passkey:/}).click();
     if (process.env.GOAL_DECISION_POSTCOMMIT_TEST === 'unknown') {
       await dialog.getByText(/No confirmed outcome received/).waitFor();
       assert.equal(await dialog.locator('form').count(), 0);
+      if (attention)
+        assert.equal(
+            await targetCard.count(), 1);  // unconfirmed: do not infer which card to retire
       assert.equal((await rpc({control: 'state'})).recorded, true);
       assert.equal(answers, 1);
       assert.deepEqual(errors, []);
@@ -226,15 +244,33 @@ lines.once('line', async seedLine => {
     if (process.env.GOAL_DECISION_POSTCOMMIT_TEST === 'warning')
       await dialog.getByText(/task could not be reread; worker not prompted/).waitFor();
     await dialog.getByRole('button', {name: 'Close'}).click();
+    if (attention) {
+      assert.equal(await targetCard.count(), 0);
+      assert.equal(await draft.inputValue(), 'Keep this unrelated draft.');
+      assert.equal(await cards.locator('[data-question-bead]').count(), 2);
+      assert.match(await page.locator('#questions .sec-head h2').innerText(), /\(2\)/);
+      assert.equal(await page.locator('#qm-questions-count').textContent(), '2');
+      assert.equal(
+          await page.locator('#qm-sidebar-toggle-badge').textContent(),
+          '3');  // two questions plus the plan
+      assert.equal(await page.locator('[data-tab-target="inbox"] .tab-badge').textContent(), '3');
+      assert.equal(await row.locator('[data-review-kind="plan"]').count(), 1);
+    }
     phase = 'updated row';
     await marked.waitFor({state: 'detached'});
+    phase = 'updated task status';
     assert.equal(await row.locator('.state').innerText(), 'in progress');
     assert.equal(
         await page.evaluate(() => location.pathname + location.search + location.hash), route);
+    phase = 'restored row focus';
     assert.equal(
         await row.locator('.ga-row-summary').evaluate(e => e === document.activeElement), true);
-    assert.ok(Math.abs((await page.evaluate(() => scrollY)) - before) < 3);
+    phase = 'preserved scroll';
+    const {y, maxY} = await page.evaluate(
+        () => ({y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight}));
+    assert.ok(Math.abs(y - Math.min(before, maxY)) < 3);
     assert.equal(answers, 1);
+    phase = 'outcome counters';
     assert.equal(challenges, 2);
     assert.equal((await rpc({control: 'state'})).recorded, true);
     assert.deepEqual(errors, []);
