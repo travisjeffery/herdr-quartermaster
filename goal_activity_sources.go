@@ -17,9 +17,17 @@ type goalSources struct {
 	notices     []DeskEventItem
 	operator    []goalNotice
 	noticeError bool
+	blockerOnce sync.Once
+	blockers    map[string]string
 	once        sync.Once
 	history     map[string][]goalMark
 	warnings    []string
+}
+
+// Other Activity filters need the Attention indicator without loading history.
+func (src *goalSources) dependencyBlockers() map[string]string {
+	src.blockerOnce.Do(func() { src.blockers = goalDependencyBlockers(src.beads) })
+	return src.blockers
 }
 
 func (src *goalSources) prepare(snap inboxSnapshot) {

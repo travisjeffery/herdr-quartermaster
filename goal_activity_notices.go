@@ -9,7 +9,7 @@ import (
 )
 
 type goalNotice struct {
-	Label, Text, Task, Target string
+	Label, Text, Task, Detail string
 	At                        time.Time
 	Links                     []goalReviewLink
 }
@@ -36,29 +36,69 @@ func goalConfirmLinks(n DeskEventItem, secret []byte, now time.Time) []goalRevie
 func goalOperatorNotices(notices []DeskEventItem, inbox []InboxItem, secret []byte, now time.Time) []goalNotice {
 	var out []goalNotice
 	seen := map[string]bool{}
+	// A Desk decision and its inbox source are two views of one notice. Prefer
+	// the decision: its question can contain recovery instructions not present
+	// in the inbox summary. Never deduplicate by prose or an empty source ID.
+	add := func(v goalNotice, source string) {
+		if source != "" {
+			if seen[source] {
+				return
+			}
+			seen[source] = true
+		}
+		out = append(out, v)
+	}
 	for _, n := range notices {
 		if n.Kind != DeskDecisionNeeded {
 			continue
 		}
+		v := goalNotice{Text: goalSnippet(n.Question), Task: n.Bead, At: n.At}
+		var source string
+		if n.Source != nil {
+			source = n.Source.File
+			if !n.Source.At.IsZero() {
+				v.At = n.Source.At
+			}
+		}
 		switch {
 		case n.Source != nil && slices.Contains(deskAlertKinds, n.Source.Kind):
-			seen[n.Source.File] = true
-			out = append(out, goalNotice{Label: "Safety alert", Text: goalSnippet(n.Question), Task: n.Bead, At: n.Source.At})
+			v.Label = "Safety alert"
 		case n.Target == layer2Target && n.Bead == "":
-			v := goalNotice{Label: "Coordinator decision", Text: goalSnippet(n.Question), At: n.At}
+			v.Label = "Coordinator decision"
 			if layer2HashRE.MatchString(n.ExpectHash) {
-				v.Target = "Decision " + n.ExpectHash + " · inspect current options with quartermaster tap links " + layer2Target
+				v.Detail = "Decision " + n.ExpectHash + " · inspect current options with quartermaster tap links " + layer2Target
 				v.Links = goalConfirmLinks(n, secret, now)
 			}
-			out = append(out, v)
-		case n.Bead == "" && n.Source == nil:
-			out = append(out, goalNotice{Label: "Operator notice", Text: goalSnippet(n.Question), At: n.At})
+		case n.Bead == "":
+			v.Label = "Operator notice"
+			if n.Source != nil {
+				if n.Source.Kind == EventCoordinatorExecDown {
+					v.Label = "Coordinator outage"
+				}
+				if summary := goalSnippet(n.Summary); summary != "" {
+					v.Text = summary
+				}
+				question := redactDeskFullText(rpcViewSafe(n.Question))
+				if question != v.Text {
+					v.Detail = question
+				}
+			}
+		default:
+			continue
 		}
+		add(v, source)
 	}
 	for _, n := range inbox {
-		if !seen[n.File] && slices.Contains(deskAlertKinds, n.Kind) {
-			out = append(out, goalNotice{Label: "Safety alert", Text: goalSnippet(n.Summary), Task: n.Bead, At: n.At})
+		var label string
+		switch {
+		case slices.Contains(deskAlertKinds, n.Kind):
+			label = "Safety alert"
+		case n.Kind == EventCoordinatorExecDown && n.Bead == "":
+			label = "Coordinator outage"
+		default:
+			continue
 		}
+		add(goalNotice{Label: label, Text: goalSnippet(n.Summary), Task: n.Bead, At: n.At}, n.File)
 	}
 	return out
 }

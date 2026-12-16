@@ -57,7 +57,7 @@ func goalCompare(a, b time.Time, aid, bid string, oldest bool) int {
 	return cmp.Compare(aid, bid)
 }
 
-func projectGoalTask(b Bead, history []goalMark, byID map[string]Bead) *goalTask {
+func projectGoalTask(b Bead, history []goalMark, dependencyBlocker string) *goalTask {
 	id := b.ID
 	t := &goalTask{ID: id, Title: goalSnippet(b.Title), State: strings.ReplaceAll(b.Status, "_", " "), Created: b.CreatedAt}
 	if t.Title == "" {
@@ -108,34 +108,44 @@ func projectGoalTask(b Bead, history []goalMark, byID map[string]Bead) *goalTask
 			}
 		}
 	}
-	if t.Blocker == "" {
-		t.Blocker = goalBlocker(b, byID)
+	if dependencyBlocker != "" {
+		if t.Blocker != "" {
+			t.Blocker += " · "
+		}
+		t.Blocker += dependencyBlocker
+	} else if t.Blocker == "" && b.Status == StatusBlocked {
+		t.Blocker = "Blocker not recorded"
 	}
 	return t
 }
 
-func goalBlocker(b Bead, byID map[string]Bead) string {
-	switch b.Status {
-	case StatusBlocked:
-		var deps []string
-		for _, d := range b.Dependencies {
-			if other, ok := byID[d.DependsOn]; ok && other.Status != StatusClosed && d.Type == "blocks" {
-				deps = append(deps, other.ID)
-			}
+// Use the board's explicit "blocks" join. Dependency state is independent of
+// the task's recorded status; it supplies context, not a new timeline event.
+func goalDependencyBlockers(beads []Bead) map[string]string {
+	live := make(map[string]bool, len(beads))
+	for _, b := range beads {
+		if isValidDeskTaskID(b.ID) && b.Status != StatusClosed {
+			live[b.ID] = true
 		}
-		if len(deps) == 0 {
-			return "Blocker not recorded"
-		}
-		slices.Sort(deps)
-		return "Blocked by " + strings.Join(slices.Compact(deps), ", ")
 	}
-	return ""
+	blockers := map[string]string{}
+	for _, b := range beads {
+		if !live[b.ID] {
+			continue
+		}
+		deps := waitsOn(b, live)
+		if len(deps) > 0 {
+			slices.Sort(deps)
+			blockers[b.ID] = "Blocked by " + strings.Join(slices.Compact(deps), ", ")
+		}
+	}
+	return blockers
 }
 
 func goalGroupTasks(beads []Bead, history map[string][]goalMark, order string) []goalGroup {
-	return filteredGoalGroups(beads, history, order, nil)
+	return filteredGoalGroups(beads, history, order, goalDependencyBlockers(beads), nil)
 }
-func filteredGoalGroups(beads []Bead, history map[string][]goalMark, order string, keep func(*goalTask) bool) []goalGroup {
+func filteredGoalGroups(beads []Bead, history map[string][]goalMark, order string, blockers map[string]string, keep func(*goalTask) bool) []goalGroup {
 	byID := map[string]Bead{}
 	parents := map[string]bool{}
 	for _, b := range beads {
@@ -150,7 +160,7 @@ func filteredGoalGroups(beads []Bead, history map[string][]goalMark, order strin
 	}
 	groups := map[string]*goalGroup{}
 	for id, b := range byID {
-		t := projectGoalTask(b, history[id], byID)
+		t := projectGoalTask(b, history[id], blockers[id])
 		if keep != nil && !keep(t) {
 			continue
 		}

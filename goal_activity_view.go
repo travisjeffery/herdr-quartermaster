@@ -113,7 +113,7 @@ func (src *goalSources) groupsFor(s inboxSnapshot, r goalRequest) []goalGroup {
 	for i := range s.Fleet {
 		workers[s.Fleet[i].Bead] = &s.Fleet[i]
 	}
-	return filteredGoalGroups(src.beads, src.history, r.Order, func(t *goalTask) bool {
+	return filteredGoalGroups(src.beads, src.history, r.Order, src.dependencyBlockers(), func(t *goalTask) bool {
 		t.Worker = workers[t.ID]
 		if w := t.Worker; w != nil && t.Blocker == "" && (w.Group == sectionName(GroupBlocked) || w.AgentStatus == "blocked" || w.QuotaWait != nil) {
 			t.Blocker = "Worker blocked"
@@ -150,7 +150,7 @@ func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
 		groups = src.groupsFor(s, r)
 	}
 	p := makeGoalPage(r, groups)
-	p.HasAttention = s.Counts.Total() > 0 || len(src.operator) > 0 || len(s.HandoffResults) > 0 || s.FleetCounts.Blocked > 0
+	p.HasAttention = s.Counts.Total() > 0 || len(src.operator) > 0 || len(s.HandoffResults) > 0 || s.FleetCounts.Blocked > 0 || len(src.dependencyBlockers()) > 0
 	p.Warnings = s.Warnings
 	if tasks {
 		p.Warnings = slices.Concat(p.Warnings, src.warnings)
