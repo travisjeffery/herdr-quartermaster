@@ -604,16 +604,12 @@ func TestSpendCheck(t *testing.T) {
 		}
 	}
 
-	// Fast mode (the default) passes a spend within the limit at level 3,
-	// which strict refuses above. Over the limit or unestimated is class 7
-	// and still stops.
+	// Fast mode (the default) passes spends through class 7 at level 3,
+	// including over the limit and unestimated; only class 8-9 park.
 	cfg = defaultConfig()
-	if err := spend(3, "1"); err != nil {
-		t.Errorf("fast: spend 1 at level 3: %v", err)
-	}
-	for _, amount := range []string{"501", ""} {
-		if err := spend(3, amount); !errors.Is(err, errNotAutonomous) {
-			t.Errorf("fast: spend %q at level 3: %v, want not autonomous", amount, err)
+	for _, amount := range []string{"1", "501", ""} {
+		if err := spend(3, amount); err != nil {
+			t.Errorf("fast: spend %q at level 3: %v", amount, err)
 		}
 	}
 }
@@ -1056,7 +1052,7 @@ func TestEnforce(t *testing.T) {
 	// Fast mode (the default) passes class 5 at level 4, unless the task is
 	// labelled gate:strict.
 	fast := defaultConfig()
-	if auto, err := fast.enforce(unselected, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L6 C5]" {
+	if auto, err := fast.enforce(unselected, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L7 C5]" {
 		t.Errorf("fast unselected dispatch: %q, %v", auto, err)
 	}
 	strictTask := Bead{ID: "b-unsel-strict", Status: StatusOpen, Labels: []string{LabelGateStrict}}

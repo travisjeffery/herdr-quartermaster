@@ -946,7 +946,7 @@ func roleDialBrief(id, briefKind string, useGitHub bool) string {
 		}
 	}
 	s.WriteString("- Before class 3+ steps or decisions, run " + check("--action A [--target T]") + " or " + check("--class N") + " (`--probe` to inspect). On pass, take your recommendation, record `quartermaster task note " + id + " \"AUTO: [worker L<level> C<class>] <what> — <evidence>\"`, and continue (class 6+: note expected change + rollback before, result after). On fail or missing `quartermaster`, stop at `needs_me`.\n")
-	s.WriteString("- Stop at `needs_me` only above your level, for human-only input (`RUN:`, taste/voice, external people, conflicting/missing evidence), or for `CRITICAL:` (class 8–9 or unsure); include your recommendation, evidence, and `CLASS: <n> — <step>`.\n")
+	s.WriteString("- Stop at `needs_me` only above your level, for human-only input, a product call no run can settle, a dead end, or `CRITICAL:` (8–9); give pick, evidence, `CLASS: <n> — <step>`. A runnable fork: run it, take your pick, note it, continue.\n")
 	if briefKind == roleRollout {
 		s.WriteString("- Provisions/deploys (" + check("--action apply --target <stack>") + "): preview JSON (`pulumi preview --json > plan.json` or `tofu show -json <planfile> > plan.json`), run `quartermaster gate plan plan.json --expect create=N,update=N --target <stack>`, and set `" + expectEnv + "=create=N,update=N` for shimmed `pulumi`/`tofu`; if a shim stops for approval with a digest, stop at `needs_me` with it and never bypass.\n")
 	}
