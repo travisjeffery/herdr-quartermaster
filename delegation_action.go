@@ -144,7 +144,7 @@ type reviewAuthority interface {
 const missingReviewAuthority = "no authenticated single-use review grant verifier and conditional review runner; no action taken"
 const uncertainReview = "review outcome unknown; inspect the exact review before proceeding; do not retry"
 
-// A dedicated supervisor path: no main turn, task lane, model prompt or
+// A dedicated supervisor path: no main turn, model prompt or
 // restart replay. The connection handler already belongs to s.wg.
 func (s *coordinatorExec) enqueueAction(req coordinatorExecRequest, d Delegation) coordinatorExecReply {
 	if req.Op != "enqueue_action" || req.Action == nil || !req.Action.matches(d) || req.Goal != "" || req.Bead != "" {

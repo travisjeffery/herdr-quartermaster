@@ -550,23 +550,12 @@ type DelegatedConfig struct {
 	// turn settles, as before, instead of steering them into the running
 	// turn (default false: steer).
 	QueueInbox bool `toml:"queue_inbox"`
-	// TaskCoordinators is how many task coordinators the pi-rpc background
-	// coordinator may run at once: short pi sessions that each work one
-	// delegation on one task, beside the main coordinator
-	// (docs/design/coordinator-per-task.md). Default 0: off, and every
-	// delegation goes to the one coordinator session as before.
-	TaskCoordinators int `toml:"task_coordinators"`
-	// ParkedOnMain leaves inbox items about a task with a parked delegation
-	// to the main coordinator session, as before, instead of resuming a
-	// task coordinator for that delegation (default false: resume). Only
-	// matters with task_coordinators above 0.
-	ParkedOnMain bool `toml:"parked_on_main"`
-	// UntaskedLanes runs a delegation that names no task in a task
-	// coordinator of its own as well, so the main coordinator session only
-	// routes: inbox wakes, recovery and answers (default false: the main
-	// session works untasked delegations). Only matters with
-	// task_coordinators above 0.
-	UntaskedLanes bool `toml:"untasked_lanes"`
+	// TaskCoordinators, ParkedOnMain and UntaskedLanes are deprecated and
+	// ignored: they configured pi-rpc task coordinator lanes, which are
+	// gone. They are still accepted so older configs load.
+	TaskCoordinators int  `toml:"task_coordinators"`
+	ParkedOnMain     bool `toml:"parked_on_main"`
+	UntaskedLanes    bool `toml:"untasked_lanes"`
 	// DeskDir is the desk session's working directory (default
 	// <state>/desk): an absolute path or one starting with ~/.
 	DeskDir string `toml:"desk_dir"`
@@ -762,9 +751,6 @@ func (c Config) validateCoordinatorMode(md *toml.MetaData) error {
 	}
 	if err := validateCompactAt("[delegated]", d.CompactAtTokens); err != nil {
 		return err
-	}
-	if d.TaskCoordinators < 0 || d.TaskCoordinators > maxTaskCoordinators {
-		return fmt.Errorf("[delegated] task_coordinators must be between 0 (off) and %d", maxTaskCoordinators)
 	}
 	if d.DeskAgent != "" && (strings.TrimSpace(d.DeskAgent) != d.DeskAgent || strings.ContainsAny(d.DeskAgent, " \t\r\n/\\\x00")) {
 		return fmt.Errorf("[delegated] desk_agent %q must be an agent kind such as pi or claude", d.DeskAgent)

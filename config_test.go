@@ -952,7 +952,6 @@ exec_backend = "herdr"
 desk_dir = "~/qm-desk"
 escalate_prompt_seconds = 0
 escalate_needs_me_seconds = 120
-task_coordinators = 3
 `)
 		cfg, err := loadConfig()
 		if err != nil {
@@ -970,8 +969,15 @@ task_coordinators = 3
 		if cfg.escalateNeedsMeAfter() != 2*time.Minute {
 			t.Fatalf("escalateNeedsMeAfter() = %v, want 2m", cfg.escalateNeedsMeAfter())
 		}
-		if cfg.DelegatedConfig.TaskCoordinators != 3 {
-			t.Fatalf("task_coordinators = %d, want 3", cfg.DelegatedConfig.TaskCoordinators)
+	})
+
+	// task_coordinators, parked_on_main and untasked_lanes configured the
+	// retired pi-rpc task coordinator lanes: an older config that sets them,
+	// even to a value once out of range, still loads.
+	t.Run("retired task coordinator keys still load", func(t *testing.T) {
+		writeCfg(t, "repo = \"/tmp/repo\"\n[delegated]\ntask_coordinators = 101\nparked_on_main = true\nuntasked_lanes = true\n")
+		if _, err := loadConfig(); err != nil {
+			t.Fatalf("loadConfig() rejected retired task coordinator keys: %v", err)
 		}
 	})
 
@@ -1009,8 +1015,6 @@ task_coordinators = 3
 		"whitespace desk dir":        {"[delegated]\ndesk_dir = \" /tmp/desk \"\n", "surrounding whitespace"},
 		"negative escalation":        {"[delegated]\nescalate_prompt_seconds = -1\n", "negative"},
 		"negative needs_me deadline": {"[delegated]\nescalate_needs_me_seconds = -1\n", "escalate_needs_me_seconds -1 is negative"},
-		"negative task coordinators": {"[delegated]\ntask_coordinators = -1\n", "task_coordinators must be between 0 (off) and 100"},
-		"too many task coordinators": {"[delegated]\ntask_coordinators = 101\n", "task_coordinators must be between 0 (off) and 100"},
 		"unknown delegated key":      {"[delegated]\nexec_backed = \"herdr\"\n", "unknown setting \"exec_backed\""},
 	}
 	for name, tc := range invalid {

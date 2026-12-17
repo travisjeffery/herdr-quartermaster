@@ -91,10 +91,9 @@ harness never works the inbox beside a Claude Layer 2:
 - With a Claude Layer 2 already running, the ticker and the desk ask any
   supervisor that appears to stop.
 
-Task coordinators (`[delegated] task_coordinators`) and steering inbox
-updates into a running turn are pi-rpc features. Under the Claude harness
-every delegation goes to the one Layer 2 session, and inbox updates wait for
-its turn to end.
+Steering inbox updates into a running turn is a pi-rpc feature. Under the
+Claude harness every delegation goes to the one Layer 2 session, and inbox
+updates wait for its turn to end.
 
 ## Switching back to pi
 

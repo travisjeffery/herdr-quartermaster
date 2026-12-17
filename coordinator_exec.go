@@ -58,9 +58,6 @@ import (
 // refusals; a refused inbox notice waits out its own pause the same way.
 // A restart delivers pending receipts, never replays an ambiguous intent,
 // and hands off open work by reference, not by copying the old session.
-// With [delegated] task_coordinators set, a delegation that names a task
-// goes instead to a short pi session of its own, beside this one
-// (coordinator_lanes.go), through the same receipts.
 //
 // Nobody is at pi to answer an extension dialog. The supervisor declines
 // each at once, never halting, so pi carries on and delegations keep
@@ -217,8 +214,6 @@ type coordinatorExecStatus struct {
 	OperatorPrefsHash string        `json:"operator_prefs_hash,omitempty"`
 	Recovered         bool          `json:"recovered,omitempty"`
 	Error             string        `json:"error,omitempty"`
-	// TaskCoordinators are the lanes running now (coordinator_lanes.go).
-	TaskCoordinators []execLaneStatus `json:"task_coordinators,omitempty"`
 }
 
 func (m coordinatorExecMeta) status() coordinatorExecStatus {
@@ -256,7 +251,6 @@ type coordinatorExecReceipt struct {
 	Requeued     int       `json:"requeued,omitempty"`
 	Refusals     int       `json:"refusals,omitempty"`
 	Generation   string    `json:"generation,omitempty"`
-	Lane         string    `json:"lane,omitempty"` // the task whose task coordinator got it; "" for the main pi
 	QueuedAt     time.Time `json:"queued_at"`
 	SentAt       time.Time `json:"sent_at,omitzero"`
 	AnsweredAt   time.Time `json:"answered_at,omitzero"`
@@ -331,20 +325,6 @@ type coordinatorExecOptions struct {
 	// SteerInbox steers inbox updates into a running turn instead of
 	// holding them until it settles (coordinator_steer.go).
 	SteerInbox bool
-	// TaskCoordinators caps the task coordinators run beside the main pi,
-	// one per task (coordinator_lanes.go); 0 sends every delegation to the
-	// main pi.
-	TaskCoordinators int
-	// TaskResources reads a task's resources for the resource graph
-	// (coordinator_lane_resources.go); default taskResources.
-	TaskResources func(task string) ([]string, error)
-	// UntaskedLanes runs a delegation that names no task in a task
-	// coordinator of its own too, keyed by the delegation, so the main pi
-	// only routes (coordinator_lanes.go).
-	UntaskedLanes bool
-	// ResumeParked starts a task coordinator for a parked delegation when
-	// inbox items arrive about its task (coordinator_lanes.go).
-	ResumeParked bool
 	// ReadInbox lists the pending inbox for an inbox wake; default readInbox.
 	ReadInbox func() ([]InboxItem, error)
 	// StartTimeout bounds pi's first get_state; default 30s.
@@ -401,9 +381,6 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 		Headroom:             cfg.DelegatedConfig.ContextHeadroom,
 		CompactAt:            piCompactBudget(cfg.DelegatedConfig.CompactAtTokens),
 		SteerInbox:           !cfg.DelegatedConfig.QueueInbox,
-		TaskCoordinators:     cfg.DelegatedConfig.TaskCoordinators,
-		ResumeParked:         !cfg.DelegatedConfig.ParkedOnMain,
-		UntaskedLanes:        cfg.DelegatedConfig.UntaskedLanes,
 		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
 		Env:                  coordinatorExecEnv(cfg),
 		Dir:                  coordinatorHome(),
@@ -538,27 +515,6 @@ type coordinatorExec struct {
 	prefsRefusals int
 	timer         *time.Timer
 	stderr        *os.File
-
-	// Task coordinators (coordinator_lanes.go): the running lanes by task,
-	// the task each queued delegation names, and the inbox items routed to
-	// lanes or handed back from them.
-	lanes         map[string]*execLane
-	lanesWG       sync.WaitGroup
-	queueTask     map[string]string
-	routedThrough string
-	routedAway    map[string]string // item key -> its inbox cursor
-	returned      []InboxItem
-	returning     []InboxItem
-	returnSends   int
-	// laneEnded is when each task's last lane closed, for resumeCooldown.
-	laneEnded map[string]time.Time
-	// laneRes caches tasks' resources (coordinator_lane_resources.go).
-	laneRes map[string]laneResources
-	// laneHold pauses starting lanes after a failed start, with backoff;
-	// laneTimer wakes the deliverer when a pause holding back a lane ends.
-	laneHold     time.Time
-	laneFailures int
-	laneTimer    *time.Timer
 }
 
 func (s *coordinatorExec) saveLocked() error { return saveCoordinatorExecMeta(s.meta) }
@@ -613,7 +569,7 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 	if err := os.MkdirAll(coordinatorHome(), 0o755); err != nil {
 		return err
 	}
-	for _, d := range []string{coordinatorExecDir(), coordinatorExecRequestsDir(), filepath.Join(coordinatorExecDir(), "sessions"), coordinatorExecTasksDir(), coordinatorExecTaskSessionsDir(), piControlDir()} {
+	for _, d := range []string{coordinatorExecDir(), coordinatorExecRequestsDir(), filepath.Join(coordinatorExecDir(), "sessions"), piControlDir()} {
 		if err := rpcPrivateDir(d); err != nil {
 			return err
 		}
@@ -643,9 +599,6 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 	}
 	if hadPrev && sameProcess(prev.ChildPID, prev.ChildStart) {
 		return fmt.Errorf("%w: the previous pi (pid %d) may still own the coordinator session", errCoordinatorExecRunning, prev.ChildPID)
-	}
-	if err := clearTaskLeases(); err != nil {
-		return err
 	}
 	if err := prepareExecGeneration(&prev, &opts); err != nil {
 		return err
@@ -701,7 +654,6 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 		opts: opts, transcript: transcript, stop: make(chan struct{}), wake: make(chan struct{}, 1),
 		sawConfig: initPrefs.HasConfig, inboxPending: prev.InboxPending, lastSample: -1,
 		compactor: piCompactor{budget: opts.CompactAt}, stderr: stderr,
-		lanes: map[string]*execLane{}, queueTask: map[string]string{}, routedAway: map[string]string{}, laneEnded: map[string]time.Time{}, laneRes: map[string]laneResources{},
 	}
 	defer func() { _ = s.transcript.Close() }()
 	s.meta = coordinatorExecMeta{
@@ -819,9 +771,8 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		return nil, err
 	}
 	type queued struct {
-		id   string
-		at   time.Time
-		task string
+		id string
+		at time.Time
 	}
 	var queue []queued
 	var recover []Delegation
@@ -853,7 +804,7 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		}
 		switch r.State {
 		case execReceiptPending:
-			queue = append(queue, queued{id, d.CreatedAt, d.Bead})
+			queue = append(queue, queued{id, d.CreatedAt})
 		case execReceiptIntent, execReceiptAccepted:
 			if r.SessionFile == "" {
 				r.SessionFile = prevSession
@@ -907,13 +858,12 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		if err := saveCoordinatorExecReceipt(r); err != nil {
 			return nil, err
 		}
-		queue = append(queue, queued{d.ID, d.CreatedAt, s.laneKey(d)})
+		queue = append(queue, queued{d.ID, d.CreatedAt})
 	}
 	sort.SliceStable(queue, func(i, j int) bool { return queue[i].at.Before(queue[j].at) })
 	s.mu.Lock()
 	for _, q := range queue {
 		s.queue = append(s.queue, q.id)
-		s.queueTask[q.id] = q.task
 	}
 	s.finalized = append(s.finalized, finalized...)
 	s.mu.Unlock()
@@ -1182,7 +1132,6 @@ func (s *coordinatorExec) status() coordinatorExecStatus {
 	st.Pending = len(s.queue)
 	st.InFlight = s.inflight
 	st.ActiveDelegations = len(active)
-	st.TaskCoordinators = s.laneStatusLocked()
 	return st
 }
 
@@ -1227,7 +1176,6 @@ func (s *coordinatorExec) enqueue(req coordinatorExecRequest) coordinatorExecRep
 		return fail(err)
 	}
 	s.queue = append(s.queue, id)
-	s.queueTask[id] = s.laneKey(d)
 	s.signal()
 	return coordinatorExecReply{OK: true, Receipt: &r, Queued: s.busy || s.inflight != "" || len(s.queue) > 1}
 }
@@ -1340,9 +1288,6 @@ func (s *coordinatorExec) responseLocked(rec rpcRecord, now time.Time) error {
 	if strings.HasPrefix(rec.ID, "answer-") {
 		s.answerNoticeLocked(rec.Success, now)
 	}
-	if strings.HasPrefix(rec.ID, "returned-") {
-		s.returnedAnswerLocked(rec.Success, now)
-	}
 	switch {
 	case !rec.Success:
 		s.meta.Error = "pi refused " + rec.ID + ": " + rec.Error
@@ -1411,8 +1356,7 @@ func (s *coordinatorExec) inboxAnswerLocked(through string, ok bool, now time.Ti
 // inbox notice does, so open delegations are always re-announced.
 func (s *coordinatorExec) recoveryAnswerLocked(ok bool, now time.Time) {
 	if ok {
-		// Only what the notice named: a task coordinator may have handed
-		// back another delegation since it was built.
+		// Only what the notice named.
 		s.dropRecoverySentLocked()
 		s.recoverySent, s.recoveryRefusal = nil, 0
 		return
@@ -1467,9 +1411,9 @@ func (s *coordinatorExec) deliverer(recover []Delegation) {
 
 func (s *coordinatorExec) hasReadyWorkLocked(now time.Time, inbox bool) bool {
 	return (len(s.recovery) > 0 && !now.Before(s.recoveryHold)) ||
-		(s.mainQueueIndexLocked() >= 0 && !now.Before(s.queueHold)) ||
+		(len(s.queue) > 0 && !now.Before(s.queueHold)) ||
 		(s.answersPending && !now.Before(s.answerHold)) ||
-		((inbox || len(s.returned) > 0) && !now.Before(s.inboxHold))
+		(inbox && !now.Before(s.inboxHold))
 }
 
 // reloadOperatorPrefsLocked reloads read-only operator preferences fresh from
@@ -1528,10 +1472,6 @@ func (s *coordinatorExec) pump() {
 	defer s.admission.Unlock()
 	for {
 		s.applyFinalized()
-		// Task coordinators run whatever the main pi is doing.
-		s.startLanes()
-		s.routeInbox()
-		s.steerLanes()
 		s.mu.Lock()
 		if !s.settledLocked() || s.meta.RotationHold != "" {
 			steer := s.steerReadyLocked(time.Now())
@@ -1575,9 +1515,9 @@ func (s *coordinatorExec) pump() {
 			}
 			continue
 		}
-		if i := s.mainQueueIndexLocked(); i >= 0 && !now.Before(s.queueHold) {
-			id := s.queue[i]
-			s.queue = slices.Delete(slices.Clone(s.queue), i, i+1)
+		if len(s.queue) > 0 && !now.Before(s.queueHold) {
+			id := s.queue[0]
+			s.queue = slices.Clone(s.queue[1:])
 			s.mu.Unlock()
 			if !s.deliver(id, prefs) {
 				// A transient failure: put it back first in line and retry
@@ -1602,31 +1542,12 @@ func (s *coordinatorExec) pump() {
 			}
 			continue
 		}
-		if reqID, text := s.takeReturnedLocked(now); reqID != "" {
-			s.mu.Unlock()
-			if !s.sendNotice(reqID, s.wakeupPrompt(text, prefs, now)) {
-				s.mu.Lock()
-				s.returned = append(s.returning, s.returned...)
-				s.returning = nil
-				s.mu.Unlock()
-				return
-			}
-			continue
-		}
 		inbox = s.inboxPending > s.meta.InboxThrough
 		if inbox && !now.Before(s.inboxHold) {
 			through, from := s.inboxPending, s.meta.InboxThrough
 			reqID := "inbox-" + through
 			s.mu.Unlock()
-			text, routedOnly := s.inboxWake(from, through, prefs)
-			if routedOnly {
-				// Every new item went to a task coordinator.
-				s.mu.Lock()
-				s.inboxAnswerLocked(through, true, time.Now())
-				_ = s.saveLocked()
-				s.mu.Unlock()
-				continue
-			}
+			text := s.inboxWakePrompt(from, through, prefs)
 			if !s.sendNotice(reqID, s.wakeupPrompt(text, prefs, now)) {
 				return
 			}
@@ -1777,12 +1698,10 @@ func (s *coordinatorExec) armHoldLocked(inbox bool) {
 		return h
 	}
 	var holds []time.Time
-	// Delegations waiting only for a free task coordinator need no alarm:
-	// a lane ending wakes the deliverer.
-	if len(s.queue) > 0 && (s.mainQueueIndexLocked() >= 0 || time.Now().Before(effectiveHold(s.queueHold))) {
+	if len(s.queue) > 0 {
 		holds = append(holds, effectiveHold(s.queueHold))
 	}
-	if inbox || len(s.returned) > 0 {
+	if inbox {
 		holds = append(holds, effectiveHold(s.inboxHold))
 	}
 	if len(s.recovery) > 0 {
@@ -1867,9 +1786,8 @@ func (s *coordinatorExec) deliver(id string, prefs OperatorPrefs) bool {
 	return true
 }
 
-// withdraw drops a canceled delegation from the queue at once, whether it
-// waits for the main pi or a task coordinator lane, so it neither counts as
-// pending nor holds its task while a turn runs. It runs on the connection,
+// withdraw drops a canceled delegation from the queue at once, so it
+// neither counts as pending nor holds its place while a turn runs. It runs on the connection,
 // not the deliverer, and decides only from the durable record: a
 // delegation still open stays queued. It is an optimization; the fence in
 // publishDelegationIntent is what keeps a canceled delegation from a model.
@@ -1889,7 +1807,6 @@ func (s *coordinatorExec) withdraw(id string) coordinatorExecReply {
 	i := slices.Index(s.queue, id)
 	if i >= 0 {
 		s.queue = slices.Delete(slices.Clone(s.queue), i, i+1)
-		delete(s.queueTask, id)
 	}
 	s.mu.Unlock()
 	if i < 0 {
@@ -1912,7 +1829,7 @@ func notifyCoordinatorWithdrawn(id string) {
 	_, _ = coordinatorExecCall(coordinatorExecRequest{Op: "withdraw", DelegationID: id})
 }
 
-// Serialize the last check after rotation/lane startup with work cancel.
+// Serialize the last check after rotation startup with work cancel.
 // Intent, not pi's later acknowledgement, ends the cancellation window.
 func publishDelegationIntent(r *coordinatorExecReceipt) error {
 	return withDelegationLock(r.DelegationID, func() error {
@@ -2033,14 +1950,6 @@ func (s *coordinatorExec) finish(ctx context.Context, cause error) error {
 	_ = os.Remove(coordinatorExecSocket() + ".token")
 	_ = os.Remove(coordinatorExecSocket())
 	s.stopOnce.Do(func() { close(s.stop) })
-	// Lanes finish their turns, as the main pi does, then close.
-	s.mu.Lock()
-	for _, l := range s.lanes {
-		if l.proc != nil {
-			l.proc.stop()
-		}
-	}
-	s.mu.Unlock()
 	var exitErr error
 	if p != nil {
 		select {
@@ -2052,20 +1961,15 @@ func (s *coordinatorExec) finish(ctx context.Context, cause error) error {
 		<-p.exited
 		<-p.drained
 	}
-	s.lanesWG.Wait()
 	s.wg.Wait()
 	// The deliverer may have stopped with answers still to apply.
 	s.applyFinalized()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.rewindForReturnedLocked()
 	s.meta.ChildPID, s.meta.ChildStart = 0, ""
 	s.busy = false
 	if s.timer != nil {
 		s.timer.Stop()
-	}
-	if s.laneTimer != nil {
-		s.laneTimer.Stop()
 	}
 	switch {
 	case cause != nil:
@@ -2292,41 +2196,23 @@ const coordinatorExecInboxLimit = 12
 // costs pi a model call to look, and every call re-reads the whole session.
 // Without readable items it falls back to pointing at quartermaster context.
 func (s *coordinatorExec) inboxWakePrompt(from, through string, prefs OperatorPrefs) string {
-	text, _ := s.inboxWake(from, through, prefs)
-	if text == "" {
-		return coordinatorExecInboxPrompt(through)
-	}
-	return text
-}
-
-// inboxWake is inboxWakePrompt, less the items routed to task
-// coordinators; routedOnly reports that they were all of them, so the wake
-// has nothing to say and text is "".
-func (s *coordinatorExec) inboxWake(from, through string, prefs OperatorPrefs) (text string, routedOnly bool) {
 	read := s.opts.ReadInbox
 	if read == nil {
 		read = readInbox
 	}
 	items, err := read()
 	if err != nil {
-		return coordinatorExecInboxPrompt(through), false
+		return coordinatorExecInboxPrompt(through)
 	}
 	cfg := defaultConfig()
 	if prefs.HasConfig {
 		cfg = prefs.Config
 	}
 	wake, omitted := coordinatorExecInboxDelta(items, from, through, cfg)
-	s.mu.Lock()
-	wake, routed := s.filterRoutedLocked(wake)
-	owners := s.laneOwnersLocked()
-	s.mu.Unlock()
 	if len(wake) == 0 {
-		if routed > 0 && omitted == 0 {
-			return "", true
-		}
-		return coordinatorExecInboxPrompt(through), false
+		return coordinatorExecInboxPrompt(through)
 	}
-	return coordinatorExecInboxDeltaPrompt(through, wake, omitted) + owners, false
+	return coordinatorExecInboxDeltaPrompt(through, wake, omitted)
 }
 
 // coordinatorExecInboxDelta picks the pending items a wake covers: those
