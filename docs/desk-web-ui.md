@@ -16,7 +16,9 @@ Choosing an option — in the queue or on any signed decision link elsewhere on 
 
 **Decided without you** and **Changes** use a web-only cursor in `catchup-web-state.json`. Viewing them does not advance the cursor; **Mark caught up** does. Running work is grouped by who owns the next step, with only the count and first examples on the home view.
 
-**Attention needed** leads with the same queue, then the actionable source panels and blocked rows. Repeated safety alerts collapse to the latest per task with a count, under one collapsed Notices group, instead of repeating down the page.
+The queue holds every call waiting on you: prompts, questions, run commands, plans, proposals, ready-to-merge PRs (**Ask Desk to merge / roll out**) and unacknowledged delegation results (**Ack result**). An item with no in-page control links to its task. Each card shows the title, the one-line question, an evidence line and the choices; the worker's full Details block stays behind a collapsed **Full context** toggle, and the recommendation appears once, on its choice.
+
+**Attention needed** is the same queue plus **Also waiting**: blocked tasks the queue does not already ask about, and the collapsed Notices group (repeated safety alerts collapse to the latest per task with a count). It does not repeat the source panels; they remain under their own scopes.
 
 ## Desk Web UI, API, and backwards-compatible `/inbox` routes
 

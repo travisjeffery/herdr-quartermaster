@@ -3970,7 +3970,12 @@ func TestTapDeskFiltersExpandAndAskSSRAndJSON(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
-	body := activityTestHTML(t, s, "attention") + activityTestHTML(t, s, "delegations")
+	// Attention leads with the Catch-up queue and no longer repeats the
+	// source panels; each panel keeps its filter host under its own scope.
+	body := activityTestHTML(t, s, "questions") + activityTestHTML(t, s, "ready") + activityTestHTML(t, s, "delegations")
+	if att := activityTestHTML(t, s, "attention"); strings.Contains(att, `<section id="questions"`) {
+		t.Error("Attention repeats the Questions panel below the Catch-up queue")
+	}
 
 	for _, secID := range []string{"questions", "delegations"} {
 		sec := parseHTMLSectionByMarker(t, body, `<section id="`+secID+`"`)

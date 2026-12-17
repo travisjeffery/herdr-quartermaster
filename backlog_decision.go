@@ -324,6 +324,40 @@ func enrichCatchupBacklog(snap *inboxSnapshot) {
 		}
 		upsert(a)
 	}
+	// Ready PRs and delegation results are calls the operator makes too.
+	// They join the queue without displacing a task's decision: a task that
+	// already has one keeps it, and the PR stays under its own scope.
+	for _, r := range snap.ReadyToMerge {
+		if _, seen := byTask[r.Bead]; seen {
+			continue
+		}
+		a := CatchupAction{
+			Task: r.Bead, Title: firstNonEmpty(r.PRTitle, r.Title), Kind: "merge", Class: r.MergeClass,
+			Question: fmt.Sprintf("PR #%d is ready to merge.", r.PRNumber), PRNumber: r.PRNumber, PRURL: r.PRURL,
+		}
+		head := ""
+		if r.ShortSHA != "" {
+			head = "head " + r.ShortSHA
+		}
+		a.Evidence = strings.Join(nonEmpty(head, r.ChecksSummary, r.ReviewState), " · ")
+		upsert(a)
+	}
+	for _, r := range snap.HandoffResults {
+		c.Actions = append(c.Actions, CatchupAction{
+			Task: firstNonEmpty(r.Bead, r.ID), Title: firstNonEmpty(r.Title, "Delegation "+r.ID), Kind: "result", Class: -1,
+			Question: "Delegation " + r.State + ".", Details: strings.TrimSpace(strings.Join(nonEmpty(r.Summary, r.Error), "\n\n")), ResultID: r.ID,
+		})
+	}
 	sortCatchupActions(c.Actions)
 	c.Headline = catchupHeadline(*c)
+}
+
+func nonEmpty(values ...string) []string {
+	var out []string
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

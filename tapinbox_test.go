@@ -630,6 +630,20 @@ CLASS: 8 — one prod delete`
 		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
 	}
 	html := htmlRec.Body.String()
+	// Attention is the Catch-up queue plus what it does not already ask
+	// about; the full source panels render under their own scopes.
+	for _, panel := range []string{`<section id="questions"`, `<section id="plans"`, `<section id="ready"`} {
+		if strings.Contains(html, panel) {
+			t.Errorf("Attention repeats source panel %s", panel)
+		}
+	}
+	for _, scope := range []string{"questions", "plans", "ready"} {
+		rec := inboxRequest(s, http.MethodGet, "/desk?scope="+scope, "", tapPhoneAddr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /desk?scope=%s = %d", scope, rec.Code)
+		}
+		html += rec.Body.String()
+	}
 	for _, want := range []string{
 		"Quartermaster Desk",
 		"Viewing as human from iphone181",

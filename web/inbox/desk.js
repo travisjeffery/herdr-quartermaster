@@ -4743,6 +4743,14 @@
       return promise;
     };
     window.qmDeskRefreshCatchup = () => refreshDelegationMetadata(false);
+    // The Catch-up queue reuses the existing merge-draft and ack flows for
+    // its ready-PR and delegation-result items. Both resolve lazily, so the
+    // queue can render before the triage controller exists.
+    window.qmDeskQueueHooks = {
+      merge: (bead, pr) => { triageActions?.buildReadyMergeButton?.(bead, pr)?.click(); },
+      ack: (id, btn) => ackResultIds([id], btn),
+      acked: (id) => !!(state.ackedIds[id] || state.liveAckedIds[id]),
+    };
 
     const ensureSectionStoreHydrated = async (section) => {
       if (state.revoked) return false;

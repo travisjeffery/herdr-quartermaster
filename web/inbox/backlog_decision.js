@@ -30,7 +30,14 @@
     return el;
   };
   const actionID = (a) => [a?.kind, a?.task, a?.hash, a?.path || a?.free_text_path || a?.command].map(text).join('|');
-  const actionable = (a) => !!a && typeof a === 'object' && (a.path || a.free_text_path || a.command || (Array.isArray(a.choices) && a.choices.some((c) => c?.path)));
+  const hooks = () => window.qmDeskQueueHooks || {};
+  const decidable = (a) => !!(a.path || a.free_text_path || a.command || (Array.isArray(a.choices) && a.choices.some((c) => c?.path)));
+  // Every waiting item stays in the queue, since Attention no longer repeats
+  // the source panels below it. An item with no in-page control links to its
+  // task instead of disappearing.
+  const actionable = (a) => !!a && typeof a === 'object' && !!text(a.task)
+    && (a.kind !== 'result' || (!!a.result_id && !hooks().acked?.(a.result_id)));
+  const taskHref = (id) => window.qmDeskTaskLinks?.taskHref?.(text(id)) || '';
   const orderedActions = () => {
     const all = (Array.isArray(state.catchup?.actions) ? state.catchup.actions : []).filter(actionable);
     return [...all.filter((a) => !state.later.has(actionID(a))), ...all.filter((a) => state.later.has(actionID(a)))];
@@ -80,15 +87,17 @@
     heading.tabIndex = -1;
     card.append(heading);
     if (action.question) card.append(make('div', 'catchup-question', action.question));
-    if (action.details) card.append(make('div', 'details', action.details));
-    if (action.evidence) card.append(make('div', 'details', action.evidence));
-    if (Number(action.recommendation) > 0) {
-      card.append(make('div', 'rec', `Recommendation: ${action.recommendation}${action.recommendation_label ? ` — ${action.recommendation_label}` : ''}`));
-    }
+    if (action.evidence) card.append(make('div', 'catchup-evidence', action.evidence));
 
     const opts = make('div', 'opts');
     for (const choice of Array.isArray(action.choices) ? action.choices : []) {
       if (choice?.path) opts.append(choiceLink(choice, action));
+    }
+    // A recommended choice button already carries its own tag, so the
+    // separate recommendation line only appears when no choice shows it.
+    const tagged = (action.choices || []).some((c) => c?.path && c.recommended);
+    if (Number(action.recommendation) > 0 && !tagged) {
+      card.append(make('div', 'rec', `Recommendation: ${action.recommendation}${action.recommendation_label ? ` — ${action.recommendation_label}` : ''}`));
     }
     if (action.path && action.kind === 'plan') {
       const a = make('a', 'opt-btn', 'Review & approve plan');
@@ -102,6 +111,37 @@
       a.dataset.backlogPath = action.free_text_path;
       opts.append(a);
     }
+    if (action.kind === 'merge') {
+      const merge = make('button', 'btn btn-primary', 'Ask Desk to merge / roll out');
+      merge.type = 'button';
+      merge.addEventListener('click', () => hooks().merge?.(text(action.task), Number(action.pr_number)));
+      opts.append(merge);
+      if (/^https:\/\/github\.com\//.test(text(action.pr_url))) {
+        const gh = make('a', 'btn', 'Open on GitHub ↗');
+        gh.href = action.pr_url;
+        gh.target = '_blank';
+        gh.rel = 'noopener noreferrer';
+        opts.append(gh);
+      }
+    }
+    if (action.kind === 'result') {
+      const ack = make('button', 'btn btn-primary', 'Ack result');
+      ack.type = 'button';
+      ack.addEventListener('click', async () => {
+        try { await hooks().ack?.(action.result_id, ack); } catch { return; }
+        if (hooks().acked?.(action.result_id)) {
+          state.cleared++;
+          state.currentID = '';
+          renderQueue(root, catchup);
+        }
+      });
+      opts.append(ack);
+    }
+    if (!decidable(action) && action.kind !== 'merge' && action.kind !== 'result' && taskHref(action.task)) {
+      const open = make('a', 'opt-btn', 'Open task');
+      open.href = taskHref(action.task);
+      opts.append(open);
+    }
     if (opts.childNodes.length) card.append(opts);
     if (action.command) {
       const box = make('div', 'run-box');
@@ -113,6 +153,14 @@
       card.append(box);
     }
     if (!opts.childNodes.length && action.answer) card.append(make('div', 'details', action.answer));
+    // The worker's full Details block is written for agents and audits; the
+    // operator decides from the title, question, evidence and choices, and
+    // opens the rest only on demand.
+    if (action.details) {
+      const more = make('details', 'catchup-more');
+      more.append(make('summary', '', 'Full context'), make('div', 'details', action.details));
+      card.append(more);
+    }
 
     const nav = make('div', 'catchup-nav');
     if (state.index > 0) {
