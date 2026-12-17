@@ -102,14 +102,15 @@ type fakeCoordinatorEnv struct {
 	onEnqueue func(Delegation)
 	started   int
 	// startedAs records each herdr Layer 2 start as "<kind>,focus=<bool>".
-	startedAs  []string
-	tickers    int
-	focused    []string
-	woke       []time.Time
-	env        map[string]string
-	wd         string
-	tail       []string
-	execStatus coordinatorExecStatus
+	startedAs   []string
+	tickers     int
+	focused     []string
+	woke        []time.Time
+	env         map[string]string
+	wd          string
+	tail        []string
+	execStatus  coordinatorExecStatus
+	delegations []Delegation
 }
 
 func (f *fakeCoordinatorEnv) cli() coordinatorCLIEnv {
@@ -122,7 +123,8 @@ func (f *fakeCoordinatorEnv) cli() coordinatorCLIEnv {
 			}
 			return coordinatorExecStatus{Alive: f.execAlive, Phase: execPhaseIdle, PID: 4242}, nil
 		},
-		execStatus: func() (coordinatorExecStatus, error) { return f.execStatus, nil },
+		execStatus:  func() (coordinatorExecStatus, error) { return f.execStatus, nil },
+		delegations: func() ([]Delegation, error) { return f.delegations, nil },
 		enqueue: func(d Delegation) (coordinatorExecReply, error) {
 			f.enqueued = append(f.enqueued, d.ID)
 			if f.onEnqueue != nil {

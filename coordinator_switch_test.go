@@ -10,13 +10,14 @@ import (
 )
 
 type coordinatorSwitchFake struct {
-	old        Agent
-	gone       bool
-	pre        coordinatorExecStatus
-	events     []string
-	handoffs   []string
-	handoffErr error
-	layer      string
+	old         Agent
+	gone        bool
+	pre         coordinatorExecStatus
+	events      []string
+	handoffs    []string
+	handoffErr  error
+	delegations []Delegation
+	layer       string
 }
 
 func (f *coordinatorSwitchFake) env() coordinatorCLIEnv {
@@ -42,6 +43,7 @@ func (f *coordinatorSwitchFake) env() coordinatorCLIEnv {
 			}
 			return f.pre, nil
 		},
+		delegations: func() ([]Delegation, error) { return f.delegations, nil },
 		handoff: func(reason string) (CoordinatorHandoffResult, error) {
 			f.events = append(f.events, "handoff")
 			f.handoffs = append(f.handoffs, reason)
@@ -67,18 +69,25 @@ func coordinatorSwitchFixture(t *testing.T) *coordinatorSwitchFake {
 	oldWait, oldPoll := layer2GoneWait, layer2GonePoll
 	layer2GoneWait, layer2GonePoll = time.Second, time.Millisecond
 	t.Cleanup(func() { layer2GoneWait, layer2GonePoll = oldWait, oldPoll })
+	parked := make([]Delegation, 54)
+	for i := range parked {
+		parked[i].State = DelegationParked
+	}
 	return &coordinatorSwitchFake{
 		old: Agent{
 			Name: "quartermaster", Kind: "claude", Status: "idle",
 			PaneID: "w1:p1", Cwd: coordinatorHome(),
 		},
-		pre:   coordinatorExecStatus{Phase: execPhaseNone},
-		layer: layerDesk,
+		pre:         coordinatorExecStatus{Phase: execPhaseNone},
+		delegations: parked,
+		layer:       layerDesk,
 	}
 }
 
 func TestCoordinatorRestartSwitchesHerdrLayer2ToPiRPC(t *testing.T) {
 	f := coordinatorSwitchFixture(t)
+	// Parked delegations are reported and durable; they are not work in flight.
+	f.pre.ActiveDelegations = 54
 	var out bytes.Buffer
 	err := coordinatorSubCmd(rpcDelegatedConfig(), f.env(), []string{"restart"}, &out)
 	if err != nil {
@@ -107,7 +116,12 @@ func TestCoordinatorRestartSwitchRefusesUnsafeStates(t *testing.T) {
 		{name: "wrong home", mutate: func(f *coordinatorSwitchFake) { f.old.Cwd = "/tmp/not-the-coordinator" }, want: "not the coordinator home"},
 		{name: "no directory", mutate: func(f *coordinatorSwitchFake) { f.old.Cwd = "" }, want: "not the coordinator home"},
 		{name: "no pane", mutate: func(f *coordinatorSwitchFake) { f.old.PaneID = "" }, want: "no pane"},
-		{name: "active delegation", mutate: func(f *coordinatorSwitchFake) { f.pre.ActiveDelegations = 1 }, want: "active delegation"},
+		{name: "queued delegation", mutate: func(f *coordinatorSwitchFake) {
+			f.delegations = []Delegation{{State: DelegationQueued}}
+		}, want: "queued or running delegation"},
+		{name: "running delegation", mutate: func(f *coordinatorSwitchFake) {
+			f.delegations = []Delegation{{State: DelegationRunning}}
+		}, want: "queued or running delegation"},
 		{name: "pending supervisor work", mutate: func(f *coordinatorSwitchFake) {
 			f.pre.Alive = true
 			f.pre.Pending = 1
