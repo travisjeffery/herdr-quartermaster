@@ -1138,6 +1138,11 @@ func (t Ticker) once(st *TickerState) error {
 	if outboxReady {
 		for _, name := range deliverOutbox(t.cfg, t.herdr, agents, needsMe, relaunch) {
 			t.log.Printf("delivered queued brief to %s", name)
+			if name == t.cfg.CoordinatorName && t.cfg.Delegated() {
+				if err := stampDelegationsDelivered(time.Now()); err != nil {
+					t.log.Printf("delegation delivery stamps: %v", err)
+				}
+			}
 		}
 	}
 	var rows []sidebarRow

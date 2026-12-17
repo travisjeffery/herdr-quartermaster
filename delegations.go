@@ -1819,3 +1819,186 @@ func WaitDelegation(ctx context.Context, id string, pollInterval time.Duration) 
 		}
 	}
 }
+
+// Delegation lifecycle stamps. A delegation's record already holds most of
+// its hops: created_at, a pi-rpc Layer 2's delivery (the queued -> running
+// event quartermaster-exec writes as it hands the delegation over), and
+// Layer 2's replies (its parked and final events). Two hops have no stamp in
+// it: a herdr-backed Layer 2's delivery, which happens when the ticker hands
+// it a queued brief, and the desk session's acknowledgment of the result
+// (`desk ack`). Those two go to an append-only sidecar,
+// <state>/desk/delegation-stamps.jsonl, one {"id","mark","at"} line each,
+// beside the store rather than in it: a stamp then needs no store schema
+// change, and no build reading the store, older or newer, ever meets a
+// record it does not know. Only `quartermaster desk metrics` reads them, and
+// a stamp that fails to write costs a metric, never the delivery or the ack.
+
+const (
+	delegationStampDelivered = "delivered"
+	delegationStampAcked     = "acked"
+)
+
+// delegationStamp is one line of the stamps sidecar.
+type delegationStamp struct {
+	ID   string    `json:"id"`
+	Mark string    `json:"mark"`
+	At   time.Time `json:"at"`
+}
+
+// delegationStamps are one delegation's sidecar stamps, each the earliest
+// recorded.
+type delegationStamps struct {
+	Delivered time.Time
+	Acked     time.Time
+}
+
+func delegationStampsPath() string {
+	return filepath.Join(deskStateDir(), "delegation-stamps.jsonl")
+}
+
+// stampDelegations appends a mark stamp at at for each valid id, in one
+// write to the O_APPEND sidecar, so concurrent stampers never interleave
+// lines. Like appendDelegationEvent, it starts on a fresh line after a torn
+// one, so a crashed writer's partial line never fuses with the next stamp.
+func stampDelegations(ids []string, mark string, at time.Time) error {
+	var buf bytes.Buffer
+	for _, id := range ids {
+		if validDelegationID(id) != nil {
+			continue
+		}
+		b, err := json.Marshal(delegationStamp{ID: id, Mark: mark, At: at.UTC()})
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if buf.Len() == 0 {
+		return nil
+	}
+	if err := ensurePrivateDir(deskStateDir()); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(delegationStampsPath(), os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	out := buf.Bytes()
+	if fi, serr := f.Stat(); serr == nil && fi.Size() > 0 {
+		var last [1]byte
+		if _, rerr := f.ReadAt(last[:], fi.Size()-1); rerr == nil && last[0] != '\n' {
+			out = append([]byte{'\n'}, out...)
+		}
+	}
+	_, err = f.Write(out)
+	return errors.Join(err, f.Close())
+}
+
+// readDelegationStamps reads the sidecar into each delegation's earliest
+// stamps. A missing sidecar is no stamps; a line it can't read is skipped.
+func readDelegationStamps() (map[string]delegationStamps, error) {
+	out := map[string]delegationStamps{}
+	f, err := os.Open(delegationStampsPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	earliest := func(cur, at time.Time) time.Time {
+		if cur.IsZero() || at.Before(cur) {
+			return at
+		}
+		return cur
+	}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var s delegationStamp
+		if json.Unmarshal(bytes.TrimSpace(sc.Bytes()), &s) != nil || s.At.IsZero() || validDelegationID(s.ID) != nil {
+			continue
+		}
+		cur := out[s.ID]
+		switch s.Mark {
+		case delegationStampDelivered:
+			cur.Delivered = earliest(cur.Delivered, s.At)
+		case delegationStampAcked:
+			cur.Acked = earliest(cur.Acked, s.At)
+		default:
+			continue
+		}
+		out[s.ID] = cur
+	}
+	return out, sc.Err()
+}
+
+// stampDelegationsDelivered stamps delivered on each queued delegation not
+// stamped yet, now that a brief reached a herdr-backed Layer 2: its brief
+// sends it to `coordinator status`, which lists every queued delegation. A
+// herdr-backed Layer 2 moves a delegation out of queued only by replying, so
+// queued is exactly the ones it had not taken up. Action delegations are the
+// supervisor's, not Layer 2's.
+func stampDelegationsDelivered(now time.Time) error {
+	active, err := ActiveDelegations()
+	if err != nil {
+		return err
+	}
+	var queued []string
+	for _, d := range active {
+		if d.State == DelegationQueued && d.CreatedBy != actionCreator {
+			queued = append(queued, d.ID)
+		}
+	}
+	if len(queued) == 0 {
+		return nil
+	}
+	stamps, err := readDelegationStamps()
+	if err != nil {
+		return err
+	}
+	queued = slices.DeleteFunc(queued, func(id string) bool { return !stamps[id].Delivered.IsZero() })
+	return stampDelegations(queued, delegationStampDelivered, now)
+}
+
+// stampDeskAcks stamps acked on each delegation whose result is among the
+// pending desk items the desk session just archived (files).
+func stampDeskAcks(items []DeskEventItem, files []string, now time.Time) error {
+	var ids []string
+	for _, it := range items {
+		if deskDelegationResult(it.Kind) && it.DelegationID != "" && slices.Contains(files, it.File) && !slices.Contains(ids, it.DelegationID) {
+			ids = append(ids, it.DelegationID)
+		}
+	}
+	return stampDelegations(ids, delegationStampAcked, now)
+}
+
+// delegationLifecycle is when a delegation passed each hop between the
+// desk session and Layer 2; a zero time is a hop not (yet) recorded.
+type delegationLifecycle struct {
+	Created time.Time
+	// Delivered is when Layer 2 got it: the sidecar's stamp, or a pi-rpc
+	// Layer 2's queued -> running event, whichever is earlier.
+	Delivered time.Time
+	// Replied is Layer 2's first reply: its first parked or final event,
+	// leaving out the ticker parking a stalled delegation and a cancel.
+	Replied time.Time
+	// Acked is when the desk session acknowledged its result.
+	Acked time.Time
+}
+
+func delegationLifecycleOf(d Delegation, s delegationStamps) delegationLifecycle {
+	lc := delegationLifecycle{Created: d.CreatedAt, Delivered: s.Delivered, Acked: s.Acked}
+	for _, e := range d.Events {
+		switch {
+		case e.At.IsZero():
+		case e.State == DelegationRunning && e.By == coordinatorExecActor:
+			if lc.Delivered.IsZero() || e.At.Before(lc.Delivered) {
+				lc.Delivered = e.At
+			}
+		case lc.Replied.IsZero() && !e.Canceled && e.By != stallFlipBy &&
+			(e.State == DelegationParked || delegationTerminal(e.State)):
+			lc.Replied = e.At
+		}
+	}
+	return lc
+}

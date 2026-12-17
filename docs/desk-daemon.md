@@ -93,6 +93,21 @@ responses_only = true  # true (default): hide thinking & tool activity on startu
 - When `[desk] daemon = false` (the default), bare `quartermaster desk` opens or focuses the existing in-process desk session unchanged. You can still attach explicitly at any time with `quartermaster desk attach` (which connects if the daemon is running, starts it first if `--start` is passed, or prints offline guidance if stopped).
 - When `[desk] daemon = true`, bare `quartermaster desk` attaches to the supervised background desk daemon, starting it cleanly if stopped unless `--no-start` is passed. Pass `quartermaster desk --direct [--agent K]` to bypass the background daemon and open the in-process desk session instead.
 
+## Timing prompts (`quartermaster desk metrics`)
+
+`quartermaster desk metrics [--since 24h|Nd|YYYY-MM-DD] [--json]` reports where desk prompts spend their time, from records the daemon already keeps: each input's admitted, sent, accepted and completed times (`inputs/*.json`) and the stamped pi RPC transcript (`events.jsonl`, then the rotated `events.jsonl.1`). It is read-only, prints aggregates only (never a prompt's, message's or tool call's text), and is not refused under `QUARTERMASTER_LAYER=exec`, so Layer 2 can run it too.
+
+For the prompts submitted in the window it shows:
+
+- prompts by source (web or tty, from the client id) and state;
+- submit to accepted, split into prompts that came in while the desk was idle and those that queued behind a running turn, a compaction or another prompt;
+- accepted to completed (p50, p90, max), and model calls and tool calls per completed prompt. Each call counts toward one prompt: the latest-accepted prompt whose window holds it. Tool calls count every execution, a `codemode` call and each call inside it alike;
+- delegated prompts (their window holds a `quartermaster desk|coordinator ask`), prompts that only checked Layer 2 (`status` or `wait`), and prompts the desk answered alone, each with its accepted-to-completed time;
+- the desk's busy time, the union of the prompts' windows (a steered prompt's window lies inside the turn's and counts once), split into compaction, Layer 2 ask/status/wait calls, other tools, model calls (from the turn's start to the assistant message's end) and other. An instant in two parts counts toward the first in that order, so the parts add up to the busy time. Desk turns outside any prompt window (a turn a wakeup started) are reported apart;
+- compactions started in the window, by reason, with their durations and how many overlapped a prompt.
+
+For the delegations created in the window (not counting the supervisor's desk actions) it shows p50, p90 and max for each hop: created to delivered, delivered to Layer 2's first reply, that reply to the desk's ack, and created to ack. *Delivered* is when Layer 2 got the delegation: a pi-rpc Layer 2's `queued -> running` event, or for a herdr-backed Layer 2 the moment the ticker hands it a queued brief, which stamps every delegation still queued. *Replied* is Layer 2's first parked or final event, not counting the ticker parking a stalled delegation or a cancel. *Acked* is `quartermaster desk ack` (or the daemon's ack) archiving the delegation's result. The delivered and acked stamps go to an append-only `<state>/desk/delegation-stamps.jsonl` beside the store, so they need no store schema change; a delegation created before them has neither.
+
 ## Running as a background service
 
 To keep `quartermaster desk daemon serve-desk` online across crashes, logins, and reboots, install the managed user service (requires `coordinator_mode = "delegated"`, `pi` as the desk agent, and `~/.local/bin/quartermaster` from `quartermaster configure`):
