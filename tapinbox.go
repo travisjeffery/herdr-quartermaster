@@ -3168,6 +3168,7 @@ var tapInboxHeaderTmpl = template.Must(template.New("inbox-header").Funcs(tapInb
           <button type="button" class="layout-btn" data-layout-mode="inbox" aria-pressed="false">Activity</button>
         </div>
         <a class="btn" href="/desk?scope=attention#activity">Attention needed</a>
+        <a class="btn" href="/desk/hq" title="Decide, track work and catch up on one page">HQ</a>
         <a class="btn" href="/desk">Refresh</a>
         {{if .Viewer.SelfHost}}<button type="button" id="qm-lock-btn" class="btn" title="Lock this passkey session immediately">Lock</button>{{end}}
         <label class="toggle"><input type="checkbox" id="qm-autorefresh"> Auto (30s)</label>

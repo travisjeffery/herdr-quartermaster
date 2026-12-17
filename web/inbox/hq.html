@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
+<meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="/desk/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/desk/icon.svg">
+<title>Quartermaster</title>
+<style nonce="{{.CSPNonce}}">{{.InlineCSS}}</style>
+</head>
+<body class="hq" data-self-host="{{if .SelfHost}}1{{end}}">
+<header class="hq-top">
+  <div class="hq-brand"><span class="hq-dot" id="hq-dot" aria-hidden="true"></span><strong>Quartermaster</strong></div>
+  <nav class="hq-tabs" role="tablist" aria-label="Views">
+    <button type="button" role="tab" id="tab-decide" data-view="decide" aria-selected="true">Decide <span class="hq-count" id="count-decide">·</span></button>
+    <button type="button" role="tab" id="tab-work" data-view="work" aria-selected="false">Work <span class="hq-count" id="count-work">·</span></button>
+    <button type="button" role="tab" id="tab-updates" data-view="updates" aria-selected="false">Updates <span class="hq-count" id="count-updates">·</span></button>
+  </nav>
+  <div class="hq-auto" id="hq-auto" aria-live="polite"></div>
+  <a class="hq-link" href="/desk">Chat ↗</a>
+</header>
+<main class="hq-main">
+  <p class="hq-status" id="hq-status" role="status" aria-live="polite">Loading…</p>
+  <section id="view-decide" class="hq-view" role="tabpanel" aria-labelledby="tab-decide"></section>
+  <section id="view-work" class="hq-view" role="tabpanel" aria-labelledby="tab-work" hidden></section>
+  <section id="view-updates" class="hq-view" role="tabpanel" aria-labelledby="tab-updates" hidden></section>
+</main>
+<footer class="hq-foot"><span>Viewing from {{.Device}}{{if .SelfHost}} (passkey){{end}}</span> · <span>Keys: <kbd>D</kbd> <kbd>W</kbd> <kbd>U</kbd> views · <kbd>J</kbd>/<kbd>K</kbd> move · <kbd>Enter</kbd> take recommendation · <kbd>1</kbd>–<kbd>9</kbd> choose · <kbd>A</kbd> let it decide · <kbd>L</kbd> later · <kbd>F</kbd> full context · <kbd>O</kbd> open task</span></footer>
+<script nonce="{{.CSPNonce}}">{{.InlineJS}}</script>
+</body>
+</html>

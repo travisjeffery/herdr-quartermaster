@@ -1304,6 +1304,8 @@
     buildTaskBanner,
     explainLevelForTask,
     buildAutonomyRequestPayload,
+    prepareRequestOptions,
+    serializeAssertion,
     createAutonomyMenuController,
   };
 })();
