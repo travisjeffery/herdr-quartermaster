@@ -1328,6 +1328,44 @@ func TestDeskDaemonRestartsFreshWhenSavedSessionNeverUsed(t *testing.T) {
 	}
 }
 
+// A daemon started with --fresh and stopped before any prompt leaves a
+// rotation record that names an older session. The pi session filename's
+// own timestamp is then the evidence: the last settled turn predates it.
+func TestDeskDaemonRestartsFreshWhenLastTurnPredatesSavedSession(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	created := time.Now().UTC()
+	name := fmt.Sprintf("%s%03dZ_sess-fresh-stopped.jsonl", created.Format("2006-01-02T15-04-05-"), created.Nanosecond()/int(time.Millisecond))
+	if err := saveDeskDaemonMeta(deskDaemonMeta{
+		Backend:     rpcBackend,
+		Generation:  "gen-fresh-stopped",
+		SessionID:   "sess-fresh-stopped",
+		SessionFile: filepath.Join(deskDaemonSessionsDir(), name),
+		Phase:       deskDaemonPhaseStopped,
+		LastTurnAt:  created.Add(-time.Hour),
+		Rotation: &deskDaemonRotation{
+			ID:             "rot-older",
+			FromGeneration: "gen-old",
+			OldSessionID:   "sess-old",
+			NewSessionID:   "sess-older",
+			Reason:         "disposable",
+			Fresh:          true,
+			Result:         "ready",
+			At:             created.Add(-time.Hour),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	client, _ := startTestDeskDaemon(t, env.options())
+	st, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.SessionID == "" || st.SessionID == "sess-fresh-stopped" {
+		t.Fatalf("session = %q, want a fresh session", st.SessionID)
+	}
+}
+
 // The fresh fallback must stay narrow: a saved session that did take a turn
 // (or has an input record) still refuses to start without its file.
 func TestDeskDaemonRefusesMissingUsedSession(t *testing.T) {

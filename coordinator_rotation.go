@@ -41,8 +41,9 @@ func rotationIntent(m coordinatorExecMeta, fresh bool, reason string, u execUsag
 }
 
 // coordinatorSavedSessionUnused reports whether the recorded session
-// provably never took a turn: it came from a ready fresh rotation (or
-// predates any recorded turn) and no settled turn followed its creation.
+// provably never took a turn: no settled turn followed its creation, by
+// its ready fresh rotation record or by the timestamp pi encoded in its
+// filename (which covers a fresh start stopped before any turn).
 func coordinatorSavedSessionUnused(m coordinatorExecMeta) bool {
 	if m.SessionID == "" || m.SessionFile == "" {
 		return false
@@ -50,7 +51,11 @@ func coordinatorSavedSessionUnused(m coordinatorExecMeta) bool {
 	if r := m.Rotation; r != nil && r.NewID == m.SessionID {
 		return r.Fresh && r.Result == "ready" && !m.LastTurnAt.After(r.At)
 	}
-	return m.LastTurnAt.IsZero()
+	if m.LastTurnAt.IsZero() {
+		return true
+	}
+	created := piSessionFileCreated(m.SessionFile)
+	return !created.IsZero() && !m.LastTurnAt.After(created)
 }
 
 // Called only with the lease and after proving the old child no longer owns

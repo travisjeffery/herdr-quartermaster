@@ -528,8 +528,10 @@ func prepareDeskDaemonStart(m *deskDaemonMeta, opts *deskDaemonOptions) error {
 }
 
 // deskSavedSessionUnused reports whether the recorded session provably never
-// took a turn: it came from a ready fresh rotation (or predates any recorded
-// turn), no settled turn followed its creation, and no input record names it.
+// took a turn: no settled turn followed its creation (by its ready fresh
+// rotation record, or by the timestamp pi encoded in its filename, which
+// covers a fresh start that was stopped before any prompt), and no input
+// record names it.
 func deskSavedSessionUnused(prev deskDaemonMeta) bool {
 	if prev.SessionID == "" || prev.SessionFile == "" {
 		return false
@@ -539,7 +541,10 @@ func deskSavedSessionUnused(prev deskDaemonMeta) bool {
 			return false
 		}
 	} else if !prev.LastTurnAt.IsZero() {
-		return false
+		created := piSessionFileCreated(prev.SessionFile)
+		if created.IsZero() || prev.LastTurnAt.After(created) {
+			return false
+		}
 	}
 	inputs, err := listDeskInputs()
 	if err != nil {

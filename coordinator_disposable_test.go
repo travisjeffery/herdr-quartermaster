@@ -60,6 +60,26 @@ func TestExecDisposableMainRotatesAfterEachSettledTurn(t *testing.T) {
 	}
 }
 
+// Real pi does not create the new session's file until its first entry.
+// The rotation must still ready on get_state's word alone, not hold.
+func TestExecDisposableMainRotatesWhenNewSessionFileNotYetWritten(t *testing.T) {
+	h := disposableMainHarness(t, "QM_FAKE_PI_LAZY_SESSION_FILE=1")
+	h.start()
+	before := execStatus(t)
+
+	first := mustCreateDelegation(t, DelegationRequest{Goal: "lazy file turn HOLD-lazy"})
+	settledMainDelegation(t, h, first, "lazy")
+	execEventually(t, "disposable rotation readies without a session file", func() bool {
+		st := execStatus(t)
+		return st.Alive && !st.Busy && st.SessionID != before.SessionID &&
+			st.Rotation != nil && st.Rotation.Reason == "disposable" && st.Rotation.Result == "ready" &&
+			st.RotationHold == ""
+	})
+	if _, err := os.Stat(execStatus(t).SessionFile); !os.IsNotExist(err) {
+		t.Fatalf("rotated session file stat err = %v, want not-exist (lazy fixture)", err)
+	}
+}
+
 func TestExecDisposableMainDoesNotDisturbRunningLane(t *testing.T) {
 	inbox := &laneInboxFixture{}
 	h := disposableMainHarness(t)
