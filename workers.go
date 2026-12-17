@@ -1021,7 +1021,8 @@ func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claude
 
 // rotateHeadlessWorker starts a fresh headless session for rec with brief in
 // place of resuming rec's session. The record drops the old session ID, so
-// nothing resumes it, until the new session's first hook records its own.
+// nothing resumes it, until the new session's first hook records its own. If
+// the process does not start, the old session stays the one to resume.
 func rotateHeadlessWorker(rec workerSession, env, brief string) (workerSession, error) {
 	if _, err := updateWorkerSession(rec.Name, false, func(w *workerSession) {
 		w.Rotations++
@@ -1029,7 +1030,15 @@ func rotateHeadlessWorker(rec workerSession, env, brief string) (workerSession, 
 	}); err != nil {
 		return rec, err
 	}
-	return launchHeadlessWorker(rec, env, brief, "")
+	out, err := launchHeadlessWorker(rec, env, brief, "")
+	if err != nil {
+		_, _ = updateWorkerSession(rec.Name, false, func(w *workerSession) {
+			if w.SessionID == "" && !w.running() {
+				w.SessionID, w.Rotations = rec.SessionID, max(w.Rotations-1, 0)
+			}
+		})
+	}
+	return out, err
 }
 
 // noteWorkerSessionEvent records a hook event's session on its task's

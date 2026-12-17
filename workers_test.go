@@ -965,7 +965,9 @@ func TestPromptHeadlessWorkerRotatesPastBudget(t *testing.T) {
 	dir := fakeWorkersHerdr(t)
 	launches := stubHeadless(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
-	t.Setenv("FAKE_BEAD", `[{"id":"fc-1","title":"Long task","status":"in_progress","description":"Do it.\n\n## Acceptance\n- tests pass","notes":"PR: https://github.com/o/r/pull/7"}]`)
+	// \u000a, not \n: the fake bd echoes this through /bin/sh, and dash's
+	// echo turns \n into a raw newline, which is not valid JSON.
+	t.Setenv("FAKE_BEAD", `[{"id":"fc-1","title":"Long task","status":"in_progress","description":"Do it.\u000a\u000a## Acceptance\u000a- tests pass","notes":"PR: https://github.com/o/r/pull/7"}]`)
 	wt := t.TempDir()
 	writeCCTranscript(t, wt, "sess-big",
 		ccUser("brief"),
@@ -1082,5 +1084,20 @@ func TestDispatchHeadlessRotatesPastBudget(t *testing.T) {
 	}
 	if rec, _ := loadWorkerSession("rr-1"); rec.RotatedFrom != "sess-long" || rec.SessionID != "" {
 		t.Fatalf("record = %+v", rec)
+	}
+}
+
+func TestRotateHeadlessWorkerKeepsOldSessionWhenLaunchFails(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	prev := startHeadlessProcess
+	t.Cleanup(func() { startHeadlessProcess = prev })
+	startHeadlessProcess = func(headlessLaunch) (int, error) { return 0, os.ErrPermission }
+	rec := workerSession{Task: "rf-1", Name: "rf-1", Mode: herdrWorkersHeadless, Kind: "claude", Cwd: t.TempDir(), SessionID: "sess-old", LastKind: store.ActivityStop}
+	writeWorkerSession(t, rec)
+	if _, err := rotateHeadlessWorker(rec, "true", "brief"); err == nil {
+		t.Fatal("a failed launch reported success")
+	}
+	if got, _ := loadWorkerSession("rf-1"); got.SessionID != "sess-old" || got.Rotations != 0 || got.running() {
+		t.Fatalf("record after a failed rotation = %+v", got)
 	}
 }
