@@ -7,10 +7,7 @@ import vm from 'node:vm';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const markdownSource = fs.readFileSync(path.join(__dirname, 'markdown.js'), 'utf8');
-const keybindsSource = fs.readFileSync(path.join(__dirname, 'keybinds.js'), 'utf8');
-const filtersSource = fs.readFileSync(path.join(__dirname, 'filters.js'), 'utf8');
 const autonomyMenuSource = fs.readFileSync(path.join(__dirname, 'autonomy_menu.js'), 'utf8');
-const deskSource = fs.readFileSync(path.join(__dirname, 'desk.js'), 'utf8');
 
 const sampleCatalog = (overrides = {}) => ({
   global_level: 4,
@@ -807,133 +804,6 @@ test('autonomy popover renders untrusted task context strictly as text with zero
 
   assert.equal(findAll(ctrl.popover, (n) => n.tagName === 'SCRIPT' || n.tagName === 'IMG').length, 0);
   assert.ok(ctrl.popover.textContent.includes(xss), 'payload preserved safely as escaped text');
-});
-
-test('desk.js wires autonomy_menu.js into live /desk.json refreshes for #in-progress and #fleet', async () => {
-  const cat = sampleCatalog();
-  const { doc } = createMockDOM(cat);
-  const storage = createStorage();
-  const sessStorage = createStorage();
-  const win = {
-    document: doc,
-    localStorage: storage,
-    sessionStorage: sessStorage,
-    location: { hash: '', reload() {} },
-    innerWidth: 1400,
-    innerHeight: 900,
-    addEventListener() {},
-  };
-
-  const snapPayload = {
-    version: 1,
-    autonomy: cat,
-    in_progress: [
-      {
-        bead: 'api-10',
-        title: 'API work',
-        priority: 1,
-        status: 'in_progress',
-        level: 'L4',
-        autonomy: {
-          effective_level: 4,
-          global_level: 4,
-          mark: 'L4',
-          has_pr: true,
-          pr_number: 101,
-          merge_class: 6,
-          unblock_level: 6,
-        },
-      },
-    ],
-    fleet: [
-      {
-        bead: 'api-10',
-        title: 'API work',
-        priority: 1,
-        status: 'in_progress',
-        group: 'Working',
-        level: 'L4',
-        autonomy: {
-          effective_level: 4,
-          global_level: 4,
-          mark: 'L4',
-          has_pr: true,
-          pr_number: 101,
-          merge_class: 6,
-          unblock_level: 6,
-        },
-      },
-    ],
-    fleet_counts: { in_progress: 1, total_threads: 1, working: 1 },
-    handoff_results: [{ id: 'dlg-1', kind: 'delegation_done', state: 'done', bead: 'api-10', title: 'Done' }],
-  };
-
-  const sandbox = {
-    window: win,
-    document: doc,
-    URL,
-    console,
-    setTimeout: () => 1,
-    clearTimeout: () => {},
-    setInterval: () => 1,
-    clearInterval: () => {},
-    AbortController,
-    TextDecoder,
-    fetch: async (url) => {
-      if (String(url).startsWith('/desk/events')) {
-        return { ok: false, status: 503, async text() { return ''; } };
-      }
-      if (String(url).startsWith('/desk/snapshot')) {
-        return {
-          ok: true,
-          status: 200,
-          async text() {
-            return JSON.stringify({
-              snapshot: {
-                stream_id: 's-1',
-                last_seq: 1,
-                status: { alive: false, phase: 'none' },
-                events: [],
-                inputs: [],
-                handoff_refs: [{ id: 'dlg-1', kind: 'delegation_done', subject: 'api-10' }],
-              },
-            });
-          },
-        };
-      }
-      if (String(url) === '/desk.json') {
-        return {
-          ok: true,
-          status: 200,
-          async text() {
-            return JSON.stringify(snapPayload);
-          },
-        };
-      }
-      return { ok: true, status: 200, async text() { return '{}'; } };
-    },
-  };
-  win.window = win;
-  const ctx = vm.createContext(sandbox);
-  vm.runInContext(markdownSource, ctx, { filename: 'markdown.js' });
-  vm.runInContext(keybindsSource, ctx, { filename: 'keybinds.js' });
-  vm.runInContext(filtersSource, ctx, { filename: 'filters.js' });
-  vm.runInContext(autonomyMenuSource, ctx, { filename: 'autonomy_menu.js' });
-  vm.runInContext(deskSource, ctx, { filename: 'desk.js' });
-
-  await new Promise((r) => setTimeout(r, 40));
-
-  const ipBtns = findAll(doc.getElementById('in-progress-list'), (n) => n.getAttribute?.('data-autonomy-bead') === 'api-10');
-  const flBtns = findAll(doc.getElementById('fleet-list'), (n) => n.getAttribute?.('data-autonomy-bead') === 'api-10');
-  assert.equal(ipBtns.length, 1, 'live-rendered #in-progress row has clickable autonomy badge');
-  assert.equal(flBtns.length, 1, 'live-rendered #fleet row has clickable autonomy badge');
-  assert.equal(ipBtns[0].textContent, 'L4▾');
-
-  ipBtns[0].dispatch('click');
-  const pop = doc.getElementById('qm-autonomy-popover');
-  assert.ok(pop && !pop.classList.contains('hidden'), 'clicking live-rendered #in-progress badge opens popover');
-  assert.ok(pop.textContent.includes('PR #101'));
-  assert.ok(pop.textContent.includes('Unblocks C6'));
 });
 
 test('autonomy popover locks close controls while submitting and still triggers onUnauthorized on 401', async () => {

@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"html/template"
 	"net/http"
+	"strconv"
 )
 
 // Desk HQ is the operator's single page for the three jobs the desk serves:
@@ -22,16 +23,24 @@ var deskHQCSS string
 //go:embed web/inbox/hq.js
 var deskHQJS string
 
+//go:embed web/inbox/backlog_decision.js
+var backlogDecisionJS string
+
+//go:embed web/inbox/hq_chat.js
+var deskHQChatJS string
+
 var deskHQTmpl = template.Must(template.New("hq").Parse(deskHQHTML))
 
 func deskHQInlineJS() template.JS {
 	// Shared helpers first: task links, the autonomy passkey helpers, the
 	// decision sheet (which binds passkey forms through webauthn.js), then
 	// the page itself.
-	return template.JS(tapInboxEmbeddedTaskLinksJS + "\n" +
+	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" +
+		tapInboxEmbeddedTaskLinksJS + "\n" +
 		tapInboxEmbeddedAutonomyMenuJS + "\n" +
 		backlogDecisionJS + "\n" +
 		tapWebAuthnEmbeddedJS + "\n" +
+		deskHQChatJS + "\n" +
 		deskHQJS)
 }
 
@@ -47,19 +56,21 @@ func (s *tapServer) handleDeskHQ(w http.ResponseWriter, r *http.Request) {
 	}
 	nonce := newTapCSPNonce()
 	data := struct {
-		CSPNonce  string
-		MetaCSP   string
-		InlineCSS template.CSS
-		InlineJS  template.JS
-		Device    string
-		SelfHost  bool
+		CSPNonce     string
+		MetaCSP      string
+		InlineCSS    template.CSS
+		InlineJS     template.JS
+		Device       string
+		SelfHost     bool
+		PasskeyLabel string
 	}{
-		CSPNonce:  nonce,
-		MetaCSP:   tapInboxMetaCSP(nonce),
-		InlineCSS: template.CSS(string(tapInboxInlineCSS()) + "\n" + deskHQCSS),
-		InlineJS:  deskHQInlineJS(),
-		Device:    ident.Device,
-		SelfHost:  ident.SelfHost,
+		CSPNonce:     nonce,
+		MetaCSP:      tapInboxMetaCSP(nonce),
+		InlineCSS:    template.CSS(string(tapInboxInlineCSS()) + "\n" + deskHQCSS),
+		InlineJS:     deskHQInlineJS(),
+		Device:       ident.Device,
+		SelfHost:     ident.SelfHost,
+		PasskeyLabel: ident.PasskeyLabel,
 	}
 	var buf bytes.Buffer
 	if err := deskHQTmpl.Execute(&buf, data); err != nil {
@@ -67,12 +78,24 @@ func (s *tapServer) handleDeskHQ(w http.ResponseWriter, r *http.Request) {
 		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 		return
 	}
+	payload := buf.Bytes()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	w.Header().Set("Vary", "Accept-Encoding")
+	// The shell inlines every script and stylesheet; compress it for phones.
+	if acceptsGzip(r) {
+		if gz, err := gzipBytesFast(payload); err == nil {
+			payload = gz
+			w.Header().Set("Content-Encoding", "gzip")
+		} else {
+			s.logf("tap: gzip desk hq: %v", err)
+		}
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(buf.Bytes())
+		_, _ = w.Write(payload)
 	}
 }

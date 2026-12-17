@@ -10,7 +10,7 @@ import (
 // device notifications, in the same statement/snapshot. No event bodies,
 // prompts, summaries, evidence, or global sequence numbers go on the wire.
 func taskUpdatesFeed(ctx context.Context, base *cachedInboxBase) (notifyFeedFile, error) {
-	cards := base.activity.cards
+	cards := base.cards
 	if cards == nil || (!cards.pgEnabled && cards.pgErr == nil) {
 		return loadNotifyFeed()
 	}
@@ -21,8 +21,8 @@ func taskUpdatesFeed(ctx context.Context, base *cachedInboxBase) (notifyFeedFile
 	for kind := range notifyKnownEvents {
 		kinds = append(kinds, "notify."+kind)
 	}
-	ids := make([]string, 0, len(base.activity.beads))
-	for _, b := range base.activity.beads {
+	ids := make([]string, 0, len(base.beads))
+	for _, b := range base.beads {
 		if isValidDeskTaskID(b.ID) {
 			ids = append(ids, b.ID)
 		}

@@ -1,6 +1,6 @@
 # Desk HQ
 
-`/desk/hq` is one page for the operator's three jobs. It renders no task data on the server: it reads `/desk.json` (every 20 seconds, with an ETag) and the task-updates feed (every minute), and every answer goes through the same signed decision routes, passkey binder and autonomy endpoint as `/desk`. `/desk` stays available; the desk header links to HQ.
+`/desk` is one page for the operator's jobs: deciding what only you can decide, tracking work, catching up, and talking to the desk agent. It renders no task data on the server: it reads `/desk.json` (every 20 seconds, with an ETag) and the task-updates feed (every minute), and every answer goes through the signed decision routes, passkey binder and autonomy endpoint. `/desk/hq`, its interim address, redirects to `/desk`. Routes, caching and the security boundary are in the [Desk Web UI reference](desk-web-ui.md).
 
 ## Decide
 
@@ -16,6 +16,7 @@ Everything only you can do, one item at a time: prompts, questions, run commands
 | `F` | Show or hide the full context. |
 | `O` | Open the task page. |
 | `D` / `W` / `U` | Switch to Decide, Work or Updates. |
+| `C` | Focus the chat composer (on a narrow screen, open the **Desk** tab). |
 
 Nothing is answered without an explicit keypress or click, and passkey sessions confirm every answer and autonomy change with the passkey.
 
@@ -28,3 +29,16 @@ Every open task on one line, grouped by its derived state: **Agents working** (w
 One feed with one read cursor: the last 24 hours of task updates (urgent ones marked), the steps that **ran without you** (AUTO notes, with their class), and what **changed** since you last cleared. **Mark all read** moves the browser's read time and clears the web Catch-up cursor (`POST /desk/catchup/clear`); it never answers or changes a task.
 
 The header keeps the automation picture in view: the global autonomy level (or **Stopped**), how many steps ran without you, how many agents are working, and how many items need you.
+
+## Chat
+
+The desk chat sits beside the active tab on screens 1100px and wider, and behind the **Desk** tab on narrower ones. It talks to the always-on desk daemon (`quartermaster desk daemon install`); without it the chat reads **Offline** and retries every 10 seconds, and the rest of the page keeps working.
+
+- **What you see:** what you asked and what the desk answered. Thinking and tool calls collapse into one **Working: …** line on the turn in progress. Task IDs link to their task pages.
+- **Task context:** the chip above the composer names the task your next message is about, and sending prefixes the message with `<id>: ` (never the desk's own commands: `status`, `ack`, `answer`, `close`). It follows the item in view in Decide. **Ask** on a Work row, or **Ask Desk** / **Nudge / Resume** on a task page, pins it until you send or press **×**; on a narrow screen those links open the **Desk** tab. A nudge also drafts the request for you; nothing is sent until you press **Send** or `Enter`.
+- **While the desk is working:** **Send (joins current turn)** steers your message into the running turn.
+- **Images:** paste, drop, or use **Image** to attach up to 4 PNG, JPEG, WebP or GIF images per message.
+- **Uncertain messages:** if the desk may not have received a message (for example after a crash mid-turn), it is outlined with **Edit and resend** and **Dismiss**. Both clear it; **Edit and resend** puts the text and images back in the composer for you to check and send. Nothing is resent on its own.
+- **New context:** starts the desk on a fresh model session between turns; the conversation stays.
+
+The chat can only send messages to the desk. It cannot answer a decision, approve a plan or change autonomy; those stay in Decide, behind their confirmations.

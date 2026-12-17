@@ -18,7 +18,7 @@ import (
 func taskUpdatesFixture(now time.Time) (*cachedInboxBase, notifyFeedFile) {
 	at := now.Add(-time.Minute)
 	b := &cachedInboxBase{}
-	b.activity.beads = []Bead{{ID: "demo-check", Status: StatusInProgress}, {ID: "demo-choice", Status: StatusNeedsMe}, {ID: "demo-finish", Status: StatusClosed, ClosedAt: at}, {ID: "demo-noise", Status: StatusInProgress, UpdatedAt: now}, {ID: "demo-old", Status: StatusClosed, ClosedAt: now.Add(-25 * time.Hour)}, {ID: "../private", Status: StatusNeedsMe}}
+	b.beads = []Bead{{ID: "demo-check", Status: StatusInProgress}, {ID: "demo-choice", Status: StatusNeedsMe}, {ID: "demo-finish", Status: StatusClosed, ClosedAt: at}, {ID: "demo-noise", Status: StatusInProgress, UpdatedAt: now}, {ID: "demo-old", Status: StatusClosed, ClosedAt: now.Add(-25 * time.Hour)}, {ID: "../private", Status: StatusNeedsMe}}
 	b.snap.Fleet = []inboxFleetThread{{Bead: "demo-check", Milestones: []inboxRowMilestone{{Phase: "verified", At: at.Format(time.RFC3339Nano), Summary: "not for display"}, {Phase: "heartbeat", At: now.Format(time.RFC3339Nano)}}}}
 	f := notifyFeedFile{}
 	for _, it := range [][2]string{{"demo-finish", "needs_me"}, {"demo-check", "pr_green"}, {"demo-choice", "needs_me"}, {"hidden-task", "blocked"}, {"../private", "needs_me"}, {"demo-noise", "inbox_runner"}, {"demo-noise", "token"}, {"demo-noise", "wake"}, {"demo-choice", "needs_me"}} {
@@ -65,7 +65,7 @@ func TestTaskUpdatesProjectVisibleFactsOnly(t *testing.T) {
 	}
 	for i := range 60 {
 		id := fmt.Sprintf("sample-%d", i)
-		b.activity.beads = append(b.activity.beads, Bead{ID: id, Status: StatusClosed, ClosedAt: now})
+		b.beads = append(b.beads, Bead{ID: id, Status: StatusClosed, ClosedAt: now})
 	}
 	bounded := projectTaskUpdates(b, f, now)
 	if !bounded.Limited || len(bounded.Updates) != taskUpdateLaneLimit+1 {
@@ -143,7 +143,7 @@ func TestTaskUpdatesPostgresFeed(t *testing.T) {
 	if err := appendNotifyFeedEvents([]NotifyEnvelope{{Event: "pr_green", At: now.Format(time.RFC3339Nano), Title: "private title", Items: []NotifyItem{{Bead: id, Reason: "pr_green", Summary: "private prompt"}, {Bead: "invisible", Reason: "blocked"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	base := &cachedInboxBase{activity: goalSources{beads: []Bead{{ID: id, Status: StatusInProgress}}, cards: newInboxCardReader(context.Background())}}
+	base := &cachedInboxBase{beads: []Bead{{ID: id, Status: StatusInProgress}}, cards: newInboxCardReader(context.Background())}
 	f, err := taskUpdatesFeed(context.Background(), base)
 	if err != nil {
 		t.Fatal(err)

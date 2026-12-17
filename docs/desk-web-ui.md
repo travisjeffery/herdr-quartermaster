@@ -2,23 +2,29 @@
 
 The Tailnet Desk Web UI (`/desk`) is a responsive desktop, laptop, and mobile
 Web UI / PWA embedded directly inside the `quartermaster` binary with zero
-external CDN, font, script, or stylesheet dependencies. It serves **Desk Chat** and **[Activity](goal-activity.md)** behind the existing Tailscale-bound tap server. `quartermaster tap url` prints its authenticated URL.
+external CDN, font, script, or stylesheet dependencies. `/desk` serves
+**[Desk HQ](desk-hq.md)**: one page to decide what only you can decide, track
+work, catch up, and talk to the desk agent, behind the existing
+Tailscale-bound tap server. `quartermaster tap url` prints its authenticated
+URL.
 
 ## Responsive layout & PWA support
 
-Desktop has Split, Chat and Activity layouts and a collapsible navigation sidebar (docked at 1360px, a drawer below). On phones, the bottom navigation offers Desk, Activity and an Attention needed shortcut. Activity replaces the separate Fleet and Needs You views. Its filters preserve the existing decision cards, confirmation paths, delegation results and stale triage actions. Task titles open full detail. The [Activity guide](goal-activity.md) describes bookmark compatibility, event coverage and sorting, with synthetic desktop/mobile previews.
+The header holds the **Decide**, **Work** and **Updates** tabs and the
+automation summary (global level, steps that ran without you, agents working,
+items waiting on you). On screens 1100px and wider the desk chat is a
+right-hand panel beside the active tab; narrower screens add a **Desk** tab
+that gives the chat the full height below the header, with the composer kept
+on screen. The page is installable as a PWA (`/desk/manifest.webmanifest`).
+[Desk HQ](desk-hq.md) describes each tab, the keyboard shortcuts and the
+chat.
 
-## Catch-up backlog
-
-Activity's home is the Catch-up queue: one needs-you item at a time with its question, evidence, recommendation, class, and choices; **Later** moves it behind the rest of the queue for this browser session, **Previous** and the queue list jump within it. The goal list and each source panel (Prompts, Questions, Plans, Proposals, Ready to Merge, Delegations) live under their own Activity scopes and search instead of repeating queue items on the home view. Live Sessions render at the bottom of Activity.
-
-Choosing an option — in the queue or on any signed decision link elsewhere on `/desk` — opens a side sheet inside `/desk` (a bottom sheet on narrow screens). The sheet first re-reads that exact signed decision link, plan, or proposal, then posts through the same target-bound passkey and one-time-token checks as the standalone confirmation page. A confirmed result removes the item and offers the next decision without leaving `/desk`; an unconfirmed outcome closes the form instead of retrying. Direct confirmation-page links remain the fallback for notifications and no-JavaScript use.
-
-**Decided without you** and **Changes** use a web-only cursor in `catchup-web-state.json`. Viewing them does not advance the cursor; **Mark caught up** does. Running work is grouped by who owns the next step, with only the count and first examples on the home view.
-
-The queue holds every call waiting on you: prompts, questions, run commands, plans, proposals, ready-to-merge PRs (**Ask Desk to merge / roll out**) and unacknowledged delegation results (**Ack result**). An item with no in-page control links to its task. Each card shows the title, the one-line question, an evidence line and the choices; the worker's full Details block stays behind a collapsed **Full context** toggle, and the recommendation appears once, on its choice.
-
-**Attention needed** is the same queue plus **Also waiting**: blocked tasks the queue does not already ask about, and the collapsed Notices group (repeated safety alerts collapse to the latest per task with a count). It does not repeat the source panels; they remain under their own scopes.
+Choosing an option in Decide opens a side sheet inside `/desk` (a bottom
+sheet on narrow screens). The sheet first re-reads that exact signed decision
+link, plan, or proposal, then posts through the same target-bound passkey and
+one-time-token checks as the standalone confirmation page. Direct
+confirmation-page links remain the fallback for notifications and
+no-JavaScript use.
 
 ## Desk Web UI, API, and backwards-compatible `/inbox` routes
 
@@ -27,15 +33,15 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 
 | Method & Path | Behavior |
 | --- | --- |
-| `GET`/`HEAD /desk` | Responsive Desk Web UI & PWA HTML page with per-request nonce CSP. |
-| `GET`/`HEAD /desk/hq` | [Desk HQ](desk-hq.md): one page to decide, track work and catch up. A nonce-CSP shell with no task data; it reads `/desk.json` and the task-updates feed and answers through the existing decision, autonomy, ack and message routes. |
+| `GET`/`HEAD /desk` | [Desk HQ](desk-hq.md) with the desk chat: a per-request nonce-CSP shell with no task data (gzip when accepted). It reads `/desk.json` and the task-updates feed, streams the chat from `/desk/snapshot` and `/desk/events`, and answers through the existing decision, autonomy, ack and message routes. `?ask=<id>[&action=nudge]` pins the chat to that task. |
+| `GET`/`HEAD /desk/hq` | Authenticated `302 Found` to `/desk` (the interim Desk HQ address). |
 | `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, desk daemon summary, bounded `task_index` (`known_ids` and active prefixes for live task-ID linkification), and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. |
 | `GET`/`HEAD /desk/tasks/<id>` | Full task detail and management HTML page (`quartermaster show` parity) with per-request nonce CSP, secret-redacted Markdown/Raw rendering, clickable dependency/parent/child links, live worker/PR/delegation/decision-card state, Autonomy Level Menu, inline Close, **Ask Desk** / **Nudge** composer deep links, and human-gated **Add Note**. Returns a clean nonce-CSP `404 Not Found` for unknown or invalid IDs (after authentication). |
 | `GET`/`HEAD /desk/tasks/<id>.json` | Live secret-redacted JSON projection of the task detail page (`task`, `relations`, `worker`, `prs`, `delegations`, `plans`, `prompt`, `question`, `milestones`, `notes`, `autonomy`, `autonomy_catalog`, `task_index`). |
-| `POST /desk/tasks/resolve` | Bounded live-store batch task-ID existence check (`{"ids": [...]}`; up to 64 canonical IDs per request) returning only existing tasks (`id`, `title`, `status`, `path`) so `/desk` chat and task pages link real historical or closed tasks without false positives. Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, and `Content-Type: application/json`. |
+| `POST /desk/tasks/resolve` | Bounded live-store batch task-ID existence check (`{"ids": [...]}`; up to 64 canonical IDs per request) returning only existing tasks (`id`, `title`, `status`, `path`) so Desk HQ, its chat and task pages link real historical or closed tasks without false positives. Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, and `Content-Type: application/json`. |
 | `POST /desk/tasks/<id>/note` | Human-gated operator note addition (`{"text": "..."}`; up to 2000 characters, collapsed to single-line `NOTE [<operator>] via <via>: <text>` audit provenance). Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion. |
 | `POST /desk/tasks/<id>/note/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/tasks/<id>/note` call (cryptographically bound to exact task `id` and normalized note text SHA-256). |
-| `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found`: `/inbox` and `/inbox/` go to `/desk?scope=attention`; `/` and `/desk/` go to `/desk`. No fragment is supplied, preserving specific bookmarks (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
+| `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found`: `/inbox` and `/inbox/` go to `/desk?scope=attention` (Desk HQ ignores the old `scope` parameter); `/` and `/desk/` go to `/desk`. No fragment is supplied (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
 | `GET /desk/status` | Live desk daemon status (or read-only offline status when the daemon is not running). |
 | `GET /desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
 | `GET /desk/events` | Strictly render-only Server-Sent Events (`text/event-stream`) supporting `Last-Event-ID` / `?cursor=<stream_id>:<seq>` resume. Stale or mismatched cursors return HTTP `410 Gone` (`reset_required`) or mid-stream `event: reset_required`, prompting the UI to reload `/desk/snapshot` automatically. |
@@ -56,7 +62,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `GET`/`HEAD /desk/manifest.webmanifest` | Embedded PWA web app manifest (`start_url: "/desk"`, `scope: "/desk"`, `display: "standalone"`, icon `/desk/icon.svg`). |
 | `GET`/`HEAD /desk/icon.svg` | Embedded vector app icon. |
 | `POST /desk/auth/login/options`, `POST /desk/auth/login/verify` | Opt-in self-host HTTPS W3C WebAuthn unlock challenge and assertion verification; sets ephemeral in-memory `__Host-qm_desk_session` cookie. |
-| `POST /desk/auth/logout` | Immediately invalidates the current self-host WebAuthn session and clears `__Host-qm_desk_session` (**Lock** button in `/desk`). |
+| `POST /desk/auth/logout` | Immediately invalidates the current self-host WebAuthn session and clears `__Host-qm_desk_session` (**Lock** button in the Desk HQ header). |
 | `POST /desk/auth/assertion/options` | Mints a fresh, single-use, device/choice-bound challenge for an authorized phone answering a passkey-required card, or a session-bound, target-bound WebAuthn challenge for a self-host approval POST (`/tap/<token>`, `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`). |
 | `GET /desk/auth/enroll`, `POST /desk/auth/enroll/options`, `POST /desk/auth/enroll/verify` | One-time self-host HTTPS passkey enrollment ceremony initiated by interactive `quartermaster tap passkey enroll`. |
 
@@ -70,250 +76,52 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
 
 ## Client behavior & failure handling
 
-- **Client-owned unsent drafts & image attachments (`web/inbox/desk_attachments.js`):** Unsent text in the composer is persisted in
-  browser `localStorage` (`qm_desk_draft_v1`) across reloads, disconnects,
-  snapshot resets, and model-context rotations. SSE replay never overwrites
-  or clears the composer. Operators can attach up to 4 images (`PNG`, `JPEG`,
-  still WebP, `GIF`; up to 5 MiB each) by pasting screenshots directly into the
-  composer (`Cmd/Ctrl+V`), dragging and dropping onto `#desk-composer`, or
-  clicking the attach button / file picker (including mobile camera/photo
-  picker). Pending images render as removable thumbnail preview chips (backed
-  by `URL.createObjectURL` and revoked on remove/clear/unload), support
-  image-only sends with empty text, upload via `POST /desk/attachments` with
-  cached attachment IDs across retries, and render as clickable inline
-  thumbnails in user timeline bubbles served from `/desk/attachments/<id>`.
-- **Idempotent retries:** Before sending, the UI generates a stable `input_id`
-  and pairs it with the exact draft text and pending attachment signature. If a
-  network drop interrupts submission, retrying reuses both `input_id` and
-  already-uploaded attachment IDs so the daemon deduplicates without
-  double-sending or re-uploading. Editing the text or adding/removing images
-  allocates a fresh `input_id`.
-- **Input states & uncertain recovery:** Each submitted message surfaces its
-  durable state (`admitted`, `running`, `done`, `failed`, `uncertain`,
-  `reconciled`). Any `uncertain` inputs (for example after an unexpected crash
-  mid-turn) appear in a dedicated recovery banner showing read-only
-  `session_confirmed` evidence with explicit **Acknowledge & clear** and
-  **Copy text to draft** controls — never automatic resend. Copying text leaves
-  drafts with staged images untouched: send or remove those images first.
-  Original images are not copied; reattach them if needed before sending.
-- **Markdown / Raw toggle:** Assistant text replies render as safe,
-  DOM-constructed Markdown by default (headings, emphasis, inline code, fenced
-  code blocks including unclosed streaming fences, nested lists, blockquotes,
-  horizontal rules, basic tables, and safe `http:`/`https:` links). The desk
-  toolbar's **Markdown / Raw** toggle persists in browser `localStorage`
-  (`qm_desk_markdown_v1`) and switches all assistant text bubbles immediately
-  without losing unsent drafts, thinking-disclosure open state, scroll
-  position, or live streaming deltas.
-- **Responses / All activity toggle (`Responses` default; `All` opt-in):** Right
-  alongside **Markdown / Raw** in the Desk Chat header, the **Responses / All**
-  segmented toggle persists in browser `localStorage`
-  (`qm_desk_activity_mode_v1`, safely falling back to **Responses** when unset,
-  unrecognized, or when `localStorage` is unavailable).
-  - **Responses (default):** Hides thinking blocks and tool-call rows
-    (`codemode`, `bash`, `read`, and other tools) at render time while keeping
-    every segment in memory (`turn.segments` is never dropped), so switching to
-    **All** immediately restores all thinking blocks, disclosure open states,
-    and tool rows without reconnecting. While an active assistant turn is
-    streaming only thinking/tool activity before response text arrives, the
-    bubble shows a subtle pulsing **Working…** status indicator that is
-    replaced cleanly once assistant text streams in (respecting the active
-    **Markdown / Raw** mode). Settled assistant turns containing only
-    thinking/tool activity and zero response text are omitted instead of
-    rendering blank bubbles, while remaining retained in memory for **All**.
-  - **All (opt-in):** Renders thinking disclosures, tool-call activity chips,
-    and assistant responses in full chronological order.
-  - Switching modes preserves unsent drafts, retryable `input_id`s, active
-    keybind modes, scroll-follow / jump-to-latest behavior, and per-request
-    nonce CSP / XSS-safe DOM rendering.
-- **Default auto-follow scroll & `Follow` toggle (`ON` default):** Alongside
-  **Markdown / Raw** and **Responses / All** in the Desk Chat header, an
-  accessible **Follow** toggle button (`#desk-follow-btn`) controls automatic
-  bottom-pinning and persists in browser `localStorage`
-  (`qm_desk_follow_scroll_v1`, defaulting to **ON** when unset, unrecognized,
-  or when `localStorage` is unavailable).
-  - **Follow ON (default):** Automatically keeps the most recent message in
-    view on initial load, snapshot hydration/sync, streaming deltas, new
-    messages, **Markdown / Raw** and **Responses / All** toggles, viewport or
-    content resizes (via `ResizeObserver`, layout/tab switches, and thinking
-    disclosure toggles), and message sends. Programmatic scroll updates and
-    asynchronous DOM growth (`scrollHeight` expansion / subpixel rounding) do
-    not falsely unstick bottom-pinning. If you intentionally scroll up away
-    from the bottom (mouse wheel, touch swipe, scrollbar drag, timeline scroll
-    keys, or Vim `NORMAL` `Ctrl-U`/`K`), live-pinning pauses cleanly (without
-    changing the saved **Follow** preference) and shows **Jump to latest**
-    until you scroll back to the bottom, click **Jump to latest**, click
-    **Follow**, or send a new message.
-  - **Follow OFF (disabled):** Never auto-scrolls the timeline on incoming
-    deltas, new messages, snapshot refreshes, format/activity toggles, sends,
-    or resizes — even when already at or near the bottom. Clicking **Jump to
-    latest** jumps once on demand without re-enabling **Follow**. Toggling
-    **Follow** back ON immediately scrolls to the latest message and resumes
-    live following.
-- **Editor keybind modes (`Emacs` default; `Vim` / `Standard` opt-in):** The
-  desk toolbar provides a compact mode selector (`Emacs`, `Vim`, `Standard`)
-  persisted in browser `localStorage` (`qm_desk_keybind_mode_v1`). **Emacs** is
-  enabled by default when no preference is saved (or when `localStorage` is
-  unavailable), while **Vim** and **Standard** are explicitly opt-in via the
-  toolbar selector. All keybind handling runs in a zero-dependency module
-  (`web/inbox/keybinds.js`) embedded inside the page's per-request nonce CSP
-  script bundle without inline handlers or external assets. Switching modes,
-  cursor-only navigation, and timeline scrolling preserve unsent drafts and
-  retryable `input_id`s; only actual text mutations update the saved draft and
-  allocate a fresh `input_id`. IME composition (`isComposing` /
-  `compositionstart`/`compositionend`) and native paste (`Cmd/Ctrl+V`) are
-  never hijacked.
-  - **Emacs (default):** Composer bindings for `Ctrl-A`/`Ctrl-E` (line
-    start/end), `Ctrl-B`/`Ctrl-F` (char left/right), `Ctrl-P`/`Ctrl-N`
-    (prev/next line with preferred column), `Alt-B`/`Alt-F` (word
-    back/forward), `Ctrl-D` (delete forward), `Ctrl-H` (backspace), `Ctrl-K`
-    (kill to end of line), `Ctrl-U` (kill to start of line), `Ctrl-W` /
-    `Alt-Backspace` (kill previous word), `Alt-D` (kill next word), `Ctrl-Y`
-    (yank kill buffer), and `Ctrl-T` (transpose characters). `Cmd/Ctrl+Enter`
-    sends and `Enter` inserts a newline.
-  - **Vim (opt-in):** Modal composer editing with a live `INSERT` / `NORMAL`
-    status badge (including pending counts/operators such as `NORMAL · 2d`)
-    beside the composer status line. Starts in `INSERT` mode (and returns to
-    `INSERT` after a message sends and clears the composer); `Esc` or `Ctrl-[`
-    switches `INSERT` → `NORMAL` (or cancels pending operators/counts in
-    `NORMAL`) without blurring the textarea.
-    - *Send & `Enter` behavior:* `Cmd/Ctrl+Enter` always sends in both
-      `INSERT` and `NORMAL` modes. Plain `Enter` inserts a newline in `INSERT`
-      mode, and in `NORMAL` mode moves to the first non-blank character of the
-      next line without inserting text or accidentally sending.
-    - *`NORMAL` motions & counts:* `h`/`j`/`k`/`l`, `w`/`b`/`e`, `0`/`^`/`$`,
-      `gg`/`G` across multiline drafts, with numeric count prefixes (for
-      example `3w`, `2dd`, `2G`, `d2w`).
-    - *Insert entry:* `i`, `a`, `I`, `A`, `o`, `O`.
-    - *Operators & edits:* `x`/`X`, `dd`/`dw`/`d$`/`D`, `cc`/`cw`/`c$`/`C`,
-      `yy`/`p`/`P` (linewise and characterwise register), `r<c>`, and `u`
-      undo (including atomic undo of insert sessions and pastes).
-    - *Timeline scrolling in `NORMAL` mode:* `Ctrl-U` / `Ctrl-D` scroll the
-      chat timeline up/down by half a page, and `K` / `J` scroll up/down by
-      line steps (all count-aware), keeping `j`/`k` strictly for multiline
-      composer navigation without editing conflicts.
-  - **Standard (opt-in):** Native browser textarea editing; `Enter` inserts a
-    newline and `Cmd/Ctrl+Enter` sends.
-- **Reusable section filter bars (`#questions` and `#delegations`):** Each section renders a compact filter bar powered by the
-  zero-dependency embedded module `web/inbox/filters.js`:
-  - *Live search:* Filters cards and rows in real time by task/delegation ID,
-    title/goal, PR number (`#123` or `123`), repo/ID prefix, stage, and status
-    (multi-token `AND` matching; `Escape` clears a non-empty search box).
-  - *Quick filter chips:* Stage chips (**Working**, **Review**, **Blocked**,
-    **Needs You**, **Has PR**) combine with auto-derived repo/project chips
-    computed from each section's items (repo chips appear only when items span
-    multiple repos or a subset of items carry a repo, or when a persisted repo
-    chip is active).
-  - *Status & persistence:* When any filter is active, the bar displays
-    `Showing X of Y` alongside a **Clear** button. Filter state persists per
-    section in browser `localStorage` (`qm_desk_filter_v1_<section>`) with
-    graceful in-memory fallback when storage is unavailable, and live SSE /
-    `/desk.json` refreshes re-apply active filters without replacing or
-    clobbering an active search input's focus or cursor selection.
-- **Worker details:** In the Activity task trail, a native disclosure shows available worker status, model, recent notes, PR and child progress. The task link opens full detail. `#in-progress` and `#fleet` now select subsets of this same list.
-- **1-click `Ask` shortcut:** Every card/row in `#in-progress`, `#fleet`,
-  `#questions`, `#delegations` (when a task ID is present), and `#ready`
-  includes a compact **Ask** button. Clicking **Ask** reveals Desk Chat if
-  hidden (mobile tab or desktop `Inbox` layout), inserts `<id>: ` into the
-  composer without losing an existing user draft or duplicating an existing
-  `<id>: ` prefix, focuses the composer with the cursor at the end, scrolls it
-  into view, switches Vim mode to `INSERT` when active, and never auto-sends.
-- **Task-aware Autonomy Level Menu:** Every task card/row in `#questions`,
-  `#in-progress`, `#ready`, and `#fleet` renders its autonomy badge (`L4`,
-  `L8 · 3h left`, etc.) as an accessible clickable button powered by the
-  zero-dependency embedded module `web/inbox/autonomy_menu.js`. Clicking the
-  badge opens a persistent popover (or mobile bottom sheet on `< 960px`) built
-  from the single authoritative Levels 0–9 ladder in `autonomy.go`:
-  - *Task-aware context:* Displays current effective level, active lease
-    expiry/remaining time, inherited global level, and any active block or
-    elevated merge/rollout class (highlighting the minimum level that unblocks
-    a waiting `C7`/`C8` gate or repo `merge_class`, with per-task explanations
-    for each level).
-  - *Time-boxed L8/L9 leases:* Selecting **L8** or **L9** reveals an explicit
-    duration selector (`1h`, `4h`, `8h`; defaulting to `4h` for L8 and `1h`
-    for L9) with a clear notice that the elevation expires automatically back
-    to the prior level.
-  - *Reset to default:* Tasks with an explicit override or active task lease
-    offer **Reset to default** (`action: "reset"`), removing the task override
-    and lease so the task inherits the global level again without ever
-    touching global autonomy settings.
-  - *Safe opt-in coordinator resume:* An unchecked-by-default **Resume /
-    notify coordinator** checkbox appears **only** when the task is waiting on
-    an eligible structured, non-critical `above_level` gate and the chosen
-    level covers the blocked class. Both UI and server strictly refuse
-    coordinator resume for `RUN:` commands, `CRITICAL` cards, Layer 2 dialogs,
-    unstructured `needs_me` questions, waits exceeding standing max, or active
-    live approval prompts, and autonomy updates never directly prompt a
-    waiting `needs_me` worker.
-  - *Refresh survival:* Mounted once on `document.body`, the popover stays
-    open across SSE / `/desk.json` updates without losing the user's draft
-    selection, lease choice, resume toggle, or keyboard focus, and pauses the
-    optional 30s full-page reload while open.
-- **Inline Triage / Close on `#stale-triage` & `#questions` (`POST /desk/close`):**
-  Powered by the zero-dependency embedded module `web/inbox/triage_actions.js`,
-  every closable card in `#stale-triage` and `#questions` (including parked
-  questions) exposes a **Close** button with a mandatory two-step confirmation
-  flow:
-  - *Guided reason & explicit confirmation:* Clicking **Close** never closes on
-    the first click; it reveals an inline panel with a required reason input
-    (pre-populated with a guided suggestion such as `Stale triage: <reason>`
-    for `close?` triage cards, and blank on `prioritize` or `#questions` cards)
-    plus explicit **Confirm Close** and **Cancel** buttons. Pressing `Enter` in
-    the reason field moves focus to **Confirm Close** without auto-submitting;
-    `Escape` or **Cancel** dismisses the panel cleanly.
-  - *Refresh survival:* In-progress close drafts, focus, and cursor selection
-    survive live SSE / `/desk.json` refreshes and pause the optional 30s
-    full-page reload while open.
-  - *Human-gated close & cleanup:* Confirming posts to `POST /desk/close`
-    (preceded by a fresh target-bound WebAuthn passkey assertion via
-    `POST /desk/close/assertion/options` on self-host sessions), closes the
-    task via the human operator path with evaluator and device/passkey audit
-    notes, clears any active snooze on the task, and archives related obsolete
-    stale-triage inbox entries for that task only.
-- **Worker Model / Provider & Quota-Wait badges + 1-click `Nudge` (`#in-progress` & `#fleet`):**
-  - *Read-only runtime metadata:* Rows in `#in-progress` and `#fleet` (and
-    their expanded **Details** panels) display the active worker's model /
-    provider (`worker_provider`, `worker_model`) and any active quota, rate-limit,
-    cooldown, or retry-backoff wait indicator (`quota_wait`) sourced strictly
-    from live RPC status, Pi session metadata, and ticker backoff state —
-    omitted cleanly whenever unavailable and never fabricated.
-  - *1-click `Nudge` shortcut:* Every `#in-progress` and `#fleet` row includes
-    a compact **Nudge** button alongside **Ask** that drops a clear, safe nudge
-    prompt referencing the task ID (and any active quota/cooldown wait) into
-    the Desk Chat composer, reveals and focuses the composer (switching Vim
-    mode to `INSERT` when active), preserves any unrelated existing draft, and
-    never auto-sends or bypasses safety gates.
-- **Ready-to-Merge PR quick action (`#ready`):** Every `#ready` PR card
-  includes an **Ask Desk to merge / roll out** button alongside **Open on
-  GitHub ↗**. Clicking it reveals Desk Chat if hidden, pre-fills the composer
-  with `<id>: merge / roll out PR #<num>` (preserving any unrelated existing
-  draft), focuses the composer, and never auto-sends or silently merges on
-  click.
-- **Pending delegation results (`#delegations-pending` at the top of `#delegations`):**
-  Unacknowledged actionable delegation results (`delegation_done` /
-  `delegation_failed`) render in a dedicated block at the top of `#delegations`
-  (outside the Desk Chat panel so chat timeline height is never clipped or
-  squeezed), complete with a live count badge, an **Ack all** button, per-result
-  **Ack** buttons pinned top-right, compact 3-line clamped summaries with an
-  accessible **Show more / Show less** expand/collapse toggle, and clean
-  vertical scrolling when many results are pending. Live snapshot/SSE updates,
-  overflow recovery (when more than 16 `decision_needed` references exist),
-  optimistic hide with error rollback on **Ack** / **Ack all**, and `#delegations`
-  search/filter bars and bounded windowing all work together cleanly. Raw
-  `decision_needed` handoff references remain excluded from this block because
-  Needs You decision cards already present them with full questions,
-  recommendations, and signed one-time tap links; daemon prompt attachment on
-  `desk-daemon.sock` remains unchanged. The block stays hidden whenever zero
-  actionable unacknowledged delegation results remain, including immediately
-  after acknowledging the last one.
-- **Explicit context rotation:** Clicking **New context** calls
-  `POST /desk/rotate` between settled turns, appending a visual
-  `Model context rotated` divider while keeping all earlier chat messages
-  visible in the timeline.
-- **Graceful opt-in degraded mode:** When the supervised background desk
-  daemon is not running, the chat pane displays a calm offline/opt-in banner
-  (`quartermaster desk daemon start`), preserves any local draft, and renders
-  any historical timeline read-only while Needs You decision cards and
-  Delegations & Fleet continue operating normally.
+- **Desk chat (`web/inbox/hq_chat.js`):** The chat loads the recent timeline
+  from `/desk/snapshot`, then follows `/desk/events` from the snapshot's
+  cursor, deduplicating events by `seq`. A cursor the daemon no longer holds
+  (`410` or `event: reset_required`), or an event from a new `stream_id`,
+  reloads the snapshot. A dropped stream reconnects with backoff (1.5s,
+  doubling to 15s); while the daemon is offline the status reads **Offline**
+  and the chat polls every 10 seconds.
+- **What it shows:** Your messages and the desk's answers only. Thinking and
+  tool calls collapse into one live **Working: <tool>** line on the turn in
+  progress, and `[tool call: …]` lines are dropped from answers (outside code
+  fences). Answers render as safe DOM-constructed Markdown; task IDs in both
+  sides link to `/desk/tasks/<id>`.
+- **Task context:** A chip above the composer names the task the next message
+  is about, and sending prefixes the message with `<id>: ` (unless it already
+  starts that way, or is one of the desk's direct commands: `status`, `ack`,
+  `answer`, `close`). It follows the Decide item in view. **Ask** on a Work row,
+  or a task page's **Ask Desk** link (`/desk?ask=<id>`), pins it until the
+  message is sent or the chip's **×** is pressed, and opens the **Desk** tab on
+  narrow screens. **Nudge / Resume**
+  (`/desk?ask=<id>&action=nudge`) also drafts "check worker status and nudge
+  if idle or stalled." into an empty composer. Nothing is sent without
+  **Send** or `Enter`; the `ask`/`action` parameters are stripped from the URL
+  with `history.replaceState`.
+- **Drafts & idempotent sends:** The unsent draft persists in `localStorage`
+  (`qm_hq_chat_draft_v1`). Each send carries a fresh `input_id` and a stable
+  per-browser `client_id`; network failures retry the same `input_id`, so the
+  daemon deduplicates them. A message that could not be sent stays in the box
+  and shows **Not sent** with the reason until the next send. Text typed or
+  images attached while a message is in flight are kept. While a turn is running, **Send
+  (joins current turn)** admits the message into the same turn.
+- **Images:** Paste, drop onto the chat, or use **Image** to attach up to 4
+  PNG, JPEG, still WebP or GIF images (5 MiB each) per message, counting
+  uploads in flight. Each uploads as `multipart/form-data` through
+  `POST /desk/attachments` and is sent as `attachment_ids`; image-only
+  messages are allowed. Sent images render from `/desk/attachments/<id>`.
+- **Uncertain inputs:** A message the daemon cannot confirm it received (for
+  example after a crash mid-turn) is outlined with **Edit and resend** and
+  **Dismiss**. Both first reconcile the original input (`POST
+  /desk/reconcile`) and do nothing more if that fails. **Edit and resend**
+  then puts the timeline copy (which may be redacted or truncated) and its
+  images back into an empty composer for review. Nothing is resent
+  automatically.
+- **New context:** Calls `POST /desk/rotate` between settled turns. The model
+  session is replaced and a "New context started." line appears; the
+  conversation stays. A running turn refuses with "Wait for the current turn
+  to finish first."
 - **Task detail & management pages (`/desk/tasks/<id>`):** Powered by the
   zero-dependency embedded module `web/inbox/task_detail.js`, every task in the
   live store (including active, waiting, blocked, and historical closed tasks)
@@ -327,54 +135,37 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     auto-merge), delegations, pending checked plans, live approval prompts,
     active `Needs You` decision card (with `RUN:` copy, recommendation,
     options, free-text link, and evidence), full secret-redacted Markdown
-    description/design/acceptance criteria (sharing the `qm_desk_markdown_v1`
-    **Markdown / Raw** preference with `/desk`), milestones, and full
-    chronological notes.
-  - *Direct management actions:* Reuses the exact **Autonomy Level Menu**
-    (`POST /desk/autonomy`) and **Inline Close** (`POST /desk/close`) flows,
-    provides **Ask Desk about `<id>`** (`/desk?ask=<id>`) and **Nudge / Resume**
-    (`/desk?ask=<id>&action=nudge` when a worker is attached) composer deep
-    links, and includes a human-gated **Add Note** form
-    (`POST /desk/tasks/<id>/note`).
+    description/design/acceptance criteria, milestones, and full chronological
+    notes.
+  - *Direct management actions:* **Autonomy Level Menu** (`POST
+    /desk/autonomy`), **Inline Close** (`POST /desk/close`), **Ask Desk about
+    `<id>`** (`/desk?ask=<id>`) and **Nudge / Resume**
+    (`/desk?ask=<id>&action=nudge` when a worker is attached) chat links, and
+    a human-gated **Add Note** form (`POST /desk/tasks/<id>/note`).
 - **Safe, live-store-backed task-ID linkification (`web/inbox/task_links.js`):**
-  Every task ID rendered across dashboard sections (`#prompts`, `#questions`,
-  `#plans`, `#proposals`, `#ready`, `#delegations`, `#in-progress`,
-  `#stale-triage`, and `#fleet`) and mentioned in Desk Chat messages (user
-  bubbles, assistant Markdown inline text and inline code, and assistant Raw
-  mode) or task detail descriptions/notes links cleanly to `/desk/tasks/<id>`:
+  Task IDs in Desk HQ, chat messages (user text and assistant Markdown,
+  including inline code) and task detail descriptions/notes link to
+  `/desk/tasks/<id>`:
   - *Zero false positives:* Only IDs confirmed against the live store — seeded
     from `/desk.json` `task_index` and resolved on demand in debounced, bounded
     (`<= 64`) `POST /desk/tasks/resolve` batches with negative caching — become
     links. Lookalikes (`t-shirt`, `us-east-2`, `pi-rpc`, `dry-run`, `utf-8`,
     UUIDs, dates), fenced code blocks, existing Markdown links, URLs, emails,
     hostnames/paths, CLI flags, and HTML attributes are never linkified.
-  - *Clean navigation & composer deep links:* Clicking a task-ID link inside an
-    expandable dashboard row stops event propagation so row expand/collapse
-    controls never swallow navigation. Navigating to `/desk?ask=<id>` (or
-    `/desk?ask=<id>&action=nudge`) validates `<id>` strictly as a canonical
-    task ID, pre-fills the composer safely without ever auto-sending or
-    reflecting untrusted URL text, and strips `ask`/`action` from the URL via
-    `history.replaceState`.
-- **In-process snapshot caching, compression, conditional refresh, & bounded list
-  windowing:**
+- **In-process snapshot caching, compression & conditional refresh:**
   - *Short-TTL viewer-agnostic snapshot cache:* `serve-desk` caches the
-    viewer-agnostic dashboard base snapshot in process for a short bounded TTL
-    (3s) with singleflight coalescing, local state-directory mtime checks, and
-    immediate synchronous invalidation across every state-changing `/desk/*` and
-    `/tap/*` POST handler. Authentication (`requireDeskAuth`), per-viewer
-    identity overlay (`Viewer` and `Autonomy.SelfHost`), and brand-new
-    per-request CSP nonces always execute before any cache hit or conditional
-    response.
+    viewer-agnostic base snapshot behind `/desk.json` in process for a short
+    bounded TTL (3s) with singleflight coalescing, local state-directory mtime
+    checks, and immediate synchronous invalidation across every state-changing
+    `/desk/*` and `/tap/*` POST handler. Authentication (`requireDeskAuth`)
+    and the per-viewer identity overlay (`Viewer` and `Autonomy.SelfHost`)
+    always run before any cache hit or conditional response.
   - *Gzip & conditional `ETag`/`304`:* Both `/desk` and `/desk.json` negotiate
-    `Accept-Encoding: gzip` (`Vary: Accept-Encoding`), and `/desk.json` emits a
-    per-viewer `ETag` and honors `If-None-Match` (`304 Not Modified`) while
-    keeping `Cache-Control: no-store` and framing/CSP headers intact.
-  - *Bounded initial list rendering with full-list filtering:* Large lists
-    (`#delegations` and `#stale-triage`) render an
-    initial 40-item window with incremental **Show more** controls while keeping
-    exact full counts in header pills/headings, complete canonical arrays in
-    `/desk.json`, lazy row-detail rendering on expand, and instant client search
-    and chip filtering across the full backing list.
+    `Accept-Encoding: gzip` (`Vary: Accept-Encoding`). `/desk.json` emits a
+    per-viewer `ETag` and honors `If-None-Match` (`304 Not Modified`); Desk HQ
+    polls it every 20 seconds. Every response keeps `Cache-Control: no-store`
+    and its framing/CSP headers, and `/desk` mints a fresh CSP nonce per
+    request.
 - **Self-host passkey Unlock, Lock, and per-approval verification:** When
   `[tap] tls = true` and `[tap] self_host_webauthn = true` with at least one
   enrolled passkey (`quartermaster tap passkey enroll`), opening `/desk` from
@@ -494,3 +285,4 @@ security model as existing tap routes — with zero weakening:
    evaluation), validates external links strictly as `http:`/`https:` with
    `target="_blank" rel="noopener noreferrer"`, and constrains internal task
    links strictly to canonical `/desk/tasks/<id>` paths.
+

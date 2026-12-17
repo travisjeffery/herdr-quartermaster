@@ -1304,10 +1304,6 @@ func (s *tapServer) handleDeskTaskHTML(w http.ResponseWriter, r *http.Request, r
 	snap.MetaCSP = tapInboxMetaCSP(nonce)
 	snap.InlineCSS = tapInboxInlineCSS()
 	snap.InlineJS = tapTaskDetailInlineJS()
-	if r.URL.Query().Get("find") == "1" {
-		from := goalRequestFrom(r.URL.Query(), s.tapBrowserOrigins()...)
-		snap.ActivityBack = from.findURL(from.Page)
-	}
 
 	var buf bytes.Buffer
 	if err := tapTaskDetailTmpl.Execute(&buf, snap); err != nil {
@@ -1750,7 +1746,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
   <div class="header-inner">
     <div class="top">
       <div class="brand">
-        <a class="btn btn-sm task-back-link" href="{{if .ActivityBack}}{{.ActivityBack}}{{else}}/desk#activity{{end}}">← Back to Activity</a>
+        <a class="btn btn-sm task-back-link" href="{{if .ActivityBack}}{{.ActivityBack}}{{else}}/desk{{end}}">← Back to Desk</a>
         <h1 class="task-header-id mono">{{.Task.ID}}</h1>
       </div>
       <div class="controls">

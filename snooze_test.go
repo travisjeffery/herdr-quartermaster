@@ -748,33 +748,13 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 		t.Errorf("snoozed parked question = %+v", snap.ParkedQuestions[1])
 	}
 
-	// 2. /desk HTML renders active section first, collapsed <details id="parked"> with summary count, and no handoff noise.
-	htmlRec := inboxRequest(s, http.MethodGet, "/desk?scope=questions", "", tapPhoneAddr)
-	if htmlRec.Code != http.StatusOK {
-		t.Fatalf("GET /desk = %d %q", htmlRec.Code, htmlRec.Body.String())
-	}
-	html := htmlRec.Body.String()
-	for _, want := range []string{
-		"Needs-Me Questions &amp; Cards — Active (2)",
-		`id="qm-parked-pill" class="pill qm-nav-item" href="/desk?scope=parked#activity"`,
-		`<span id="qm-parked-count" class="n">2</span>`,
-		`<details id="parked" class="parked-box">`,
-		"Parked / Dormant (2: 1 snoozed, 1 dormant)",
-		"Ship canary now?",
-		"Refactor old tool?",
-	} {
-		if !strings.Contains(html, want) {
-			t.Errorf("/inbox HTML missing %q", want)
+	for _, q := range append(append([]inboxQuestion{}, snap.Questions...), snap.ParkedQuestions...) {
+		if strings.Contains(q.Question, "handoff ") {
+			t.Errorf("question %s leaked handoff housekeeping note: %q", q.Bead, q.Question)
 		}
 	}
-	if strings.Index(html, "task-active") >= strings.Index(html, `<details id="parked"`) {
-		t.Error("active question did not render before parked disclosure")
-	}
-	if strings.Contains(html, "handoff task-active") || strings.Contains(html, "handoff task-dormant") {
-		t.Error("/inbox HTML leaked handoff housekeeping note")
-	}
 
-	// 3. `quartermaster inbox --questions` excludes parked/snoozed beads and keeps active ones.
+	// 2. `quartermaster inbox --questions` excludes parked/snoozed beads and keeps active ones.
 	qs, err := inboxQuestions(inboxQuestionsEnv{
 		cfg:     cfg,
 		active:  func() ([]Bead, error) { return beads, nil },

@@ -570,7 +570,7 @@ func TestTapAndInboxUseConfiguredOperator(t *testing.T) {
 		t.Errorf("tapEventSuffix = %q", suf)
 	}
 
-	// /inbox.json and /inbox HTML render Viewing as alice, and plan approval records alice.
+	// /inbox.json reports Viewing as alice, and plan approval records alice.
 	b := Bead{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply change"}
 	plan := Plan{Bead: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo hi"}}}
 	digest := writeCheckedPlanFixture(t, cfg, b, plan, []planEvent{
@@ -588,10 +588,6 @@ func TestTapAndInboxUseConfiguredOperator(t *testing.T) {
 	}
 	if snap.Viewer.As != "alice" {
 		t.Errorf("Viewer.As = %q, want alice", snap.Viewer.As)
-	}
-	htmlRec := inboxRequest(s, http.MethodGet, "/desk", "", tapPhoneAddr)
-	if !strings.Contains(htmlRec.Body.String(), "Viewing as alice from iphone181") {
-		t.Errorf("/desk HTML missing configured operator alice")
 	}
 
 	getPlan := inboxRequest(s, http.MethodGet, "/inbox/plan/"+digest, "", tapPhoneAddr)

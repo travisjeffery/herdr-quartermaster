@@ -193,7 +193,7 @@ func TestTaskUpdatesMilestoneOutcomes(t *testing.T) {
 		{"ok", StatusInProgress, "", "Change applied", "", false},
 	} {
 		b := &cachedInboxBase{}
-		b.activity.beads = []Bead{{ID: "demo", Status: tc.status}}
+		b.beads = []Bead{{ID: "demo", Status: tc.status}}
 		ms := []inboxRowMilestone{{At: now.Add(-time.Minute).Format(time.RFC3339Nano), Phase: "applied", Status: tc.outcome}}
 		if tc.later != "" {
 			ms = append(ms, inboxRowMilestone{At: now.Format(time.RFC3339Nano), Phase: "applied", Status: tc.later})

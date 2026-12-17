@@ -15,12 +15,6 @@ import (
 	"time"
 )
 
-//go:embed web/inbox/task_updates.js
-var taskUpdatesJS string
-
-//go:embed web/inbox/task_updates.css
-var taskUpdatesCSS string
-
 const taskUpdateLaneLimit = 12
 
 type taskUpdate struct {
@@ -119,7 +113,7 @@ func projectTaskUpdates(base *cachedInboxBase, feed notifyFeedFile, now time.Tim
 		u.At = u.At.UTC()
 		v.Updates = append(v.Updates, u)
 	}
-	for _, b := range base.activity.beads {
+	for _, b := range base.beads {
 		if !isValidDeskTaskID(b.ID) || strings.HasSuffix(b.ID, ".json") {
 			continue
 		}
