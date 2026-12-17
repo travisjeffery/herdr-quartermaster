@@ -51,6 +51,29 @@ func piSessionFile(a *Agent) string {
 	return piSessionByID(a.Session.Value)
 }
 
+// piSessionFileCreated returns the creation time pi encoded in a session
+// file's name (<timestamp>_<id>.jsonl), or the zero time when the name does
+// not parse.
+func piSessionFileCreated(path string) time.Time {
+	stamp, _, ok := strings.Cut(filepath.Base(path), "_")
+	if !ok {
+		return time.Time{}
+	}
+	// Pi renders an ISO timestamp with ":" and "." replaced by "-":
+	// 2026-12-17T17-43-41-087Z. Restore the fractional separator (the last
+	// "-") so a standard layout parses it.
+	stamp = strings.TrimSuffix(stamp, "Z")
+	i := strings.LastIndex(stamp, "-")
+	if i < 0 {
+		return time.Time{}
+	}
+	t, err := time.Parse("2006-01-02T15-04-05.000", stamp[:i]+"."+stamp[i+1:])
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
 // piSessionByID finds the one session file named <timestamp>_<id>.jsonl.
 func piSessionByID(id string) string {
 	if id == "" || strings.ContainsAny(id, "/*?[") {

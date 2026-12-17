@@ -1373,6 +1373,34 @@ func TestCoordinatorExecRestartsFreshWhenSavedSessionNeverUsed(t *testing.T) {
 	}
 }
 
+// The rotation record can name an older session (a fresh start that was
+// stopped before any turn); the session filename's timestamp then proves
+// the last settled turn predates this session.
+func TestCoordinatorExecRestartsFreshWhenLastTurnPredatesSavedSession(t *testing.T) {
+	h := newExecHarness(t)
+	created := time.Now().UTC()
+	name := fmt.Sprintf("%s%03dZ_sess-fresh-stopped.jsonl", created.Format("2006-01-02T15-04-05-"), created.Nanosecond()/int(time.Millisecond))
+	if err := saveCoordinatorExecMeta(coordinatorExecMeta{
+		Backend:     rpcBackend,
+		Phase:       execPhaseStopped,
+		Generation:  "gen-fresh-stopped",
+		SessionID:   "sess-fresh-stopped",
+		SessionFile: filepath.Join(coordinatorExecDir(), "sessions", name),
+		LastTurnAt:  created.Add(-time.Hour),
+		Rotation: &execRotation{
+			ID: "rot-older", FromGeneration: "gen-old", OldID: "sess-old",
+			NewID: "sess-older", Reason: "disposable", Fresh: true,
+			Result: "ready", At: created.Add(-time.Hour),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	if st := execStatus(t); st.SessionID == "" || st.SessionID == "sess-fresh-stopped" {
+		t.Fatalf("session = %q, want a fresh session", st.SessionID)
+	}
+}
+
 func TestCoordinatorExecInboxNotices(t *testing.T) {
 	h := newExecHarness(t)
 	h.start()

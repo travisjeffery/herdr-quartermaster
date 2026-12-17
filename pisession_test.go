@@ -19,6 +19,19 @@ const piSession = `{"type":"session","version":3,"id":"b-1","timestamp":"2026-11
 
 var piT0 = time.Date(2026, 11, 16, 10, 0, 5, 0, time.UTC)
 
+func TestPiSessionFileCreated(t *testing.T) {
+	got := piSessionFileCreated("/state/desk/daemon/sessions/2026-12-17T17-43-41-087Z_01a2851a-451e-7487-bc5b-fcb9c0ec43f5.jsonl")
+	want := time.Date(2026, 12, 17, 17, 43, 41, 87*int(time.Millisecond), time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("created = %v, want %v", got, want)
+	}
+	for _, bad := range []string{"never-used.jsonl", "2026-13-40T99-99-99-999Z_id.jsonl", ""} {
+		if got := piSessionFileCreated(bad); !got.IsZero() {
+			t.Fatalf("created(%q) = %v, want zero", bad, got)
+		}
+	}
+}
+
 func TestPiPromptedSince(t *testing.T) {
 	at := func(d time.Duration) string { return piT0.Add(d).Format(time.RFC3339Nano) }
 	user := func(d time.Duration) string {
