@@ -241,7 +241,10 @@ func (s *coordinatorExec) maybeRotateDisposableMain() bool {
 		s.disposableHold(oldID, oldFile, errors.New("pi reported a partially changed session identity"))
 		return true
 	}
-	if _, err := os.Stat(next.SessionFile); err != nil {
+	// Pi writes a session file at its first entry, so the new session's
+	// file normally does not exist yet; get_state's changed identity is
+	// the proof. Only a different stat failure is unknown.
+	if _, err := os.Stat(next.SessionFile); err != nil && !os.IsNotExist(err) {
 		s.disposableHold(oldID, oldFile, fmt.Errorf("new session file unavailable: %w", err))
 		return true
 	}

@@ -272,8 +272,12 @@ func runFakeCoordinatorPi() int {
 			}
 			sessionID = fmt.Sprintf("fake-%d-%d", os.Getpid(), sessionSeq)
 			session = filepath.Join(dir, fmt.Sprintf("session-%d-%d.jsonl", os.Getpid(), sessionSeq))
-			h, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": sessionID})
-			_ = os.WriteFile(session, append(h, '\n'), 0o600)
+			// Real pi writes the session file at its first entry, not at
+			// new_session; QM_FAKE_PI_LAZY_SESSION_FILE reproduces that.
+			if os.Getenv("QM_FAKE_PI_LAZY_SESSION_FILE") != "1" {
+				h, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": sessionID})
+				_ = os.WriteFile(session, append(h, '\n'), 0o600)
+			}
 			emit(map[string]any{"type": "session_start", "reason": "new", "sessionId": sessionID, "sessionFile": session})
 			respond(id, typ, map[string]any{"cancelled": false})
 		case "get_state":
