@@ -220,6 +220,11 @@ func (s *deskDaemon) checkHandoffs(now time.Time) {
 	pending := slices.Clone(s.handoff.file.Pending)
 	s.mu.Unlock()
 	for _, h := range pending {
+		select {
+		case <-s.stop: // a live check can take seconds: don't hold up a stop
+			return
+		default:
+		}
 		d, err := GetDelegation(h.Delegation)
 		if errors.Is(err, errDelegationNotFound) {
 			s.settleHandoff(h, "", time.Time{}, true)

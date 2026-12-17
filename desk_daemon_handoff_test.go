@@ -103,10 +103,11 @@ func TestDeskDaemonEndsTurnAtHandoffAndResumesOnResult(t *testing.T) {
 	if !strings.Contains(prompts[0], "is now parked") || !strings.Contains(prompts[1], "is now done") {
 		t.Errorf("result turns do not name the state reached:\n%s", strings.Join(prompts, "\n---\n"))
 	}
-	f := readDeskHandoffFile(t)
-	if len(f.Pending) != 0 || len(f.Answered) != 2 {
-		t.Fatalf("after the result: pending %+v, answered %+v", f.Pending, f.Answered)
-	}
+	// The watcher records an admitted result just after admitting it.
+	waitDeskCondition(t, "hand-off settled", func() bool {
+		f := readDeskHandoffFile(t)
+		return len(f.Pending) == 0 && len(f.Answered) == 2
+	})
 
 	// Polls after the result bring nothing more.
 	time.Sleep(6 * handoffTestOptions(env).HandoffPoll)
@@ -171,9 +172,7 @@ func TestDeskDaemonHandoffSurvivesRestart(t *testing.T) {
 	if len(prompts) != 1 || !strings.Contains(prompts[0], "rotate the signing key") || !strings.Contains(prompts[0], "the vault is sealed") || !strings.Contains(prompts[0], "is now blocked") {
 		t.Fatalf("result turns after restart:\n%s", strings.Join(prompts, "\n---\n"))
 	}
-	if f := readDeskHandoffFile(t); len(f.Pending) != 0 {
-		t.Fatalf("pending after the result: %+v", f.Pending)
-	}
+	waitDeskCondition(t, "hand-off settled", func() bool { return len(readDeskHandoffFile(t).Pending) == 0 })
 }
 
 // The daemon reads hand-offs from what `desk ask` prints: the no-wait line
