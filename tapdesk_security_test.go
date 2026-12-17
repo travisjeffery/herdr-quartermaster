@@ -121,6 +121,7 @@ func TestTapDeskSecurityAuthBoundaries(t *testing.T) {
 		{http.MethodGet, "/desk/manifest.webmanifest", true},
 		{http.MethodGet, "/desk/icon.svg", true},
 		{http.MethodGet, "/desk", false},
+		{http.MethodGet, "/desk/hq", false},
 		{http.MethodGet, "/desk.json", false},
 		{http.MethodGet, "/inbox/desk/status", true},
 		{http.MethodGet, "/inbox/desk/snapshot", true},

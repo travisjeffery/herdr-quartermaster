@@ -1,0 +1,78 @@
+package main
+
+import (
+	"bytes"
+	_ "embed"
+	"html/template"
+	"net/http"
+)
+
+// Desk HQ is the operator's single page for the three jobs the desk serves:
+// deciding what only a human can decide, tracking work through tasks, and
+// catching up on what changed. It renders no data server-side: the page
+// shell loads /desk.json and the task-updates feed, and answers through the
+// same signed decision routes, passkey binder and autonomy endpoint as /desk.
+
+//go:embed web/inbox/hq.html
+var deskHQHTML string
+
+//go:embed web/inbox/hq.css
+var deskHQCSS string
+
+//go:embed web/inbox/hq.js
+var deskHQJS string
+
+var deskHQTmpl = template.Must(template.New("hq").Parse(deskHQHTML))
+
+func deskHQInlineJS() template.JS {
+	// Shared helpers first: task links, the autonomy passkey helpers, the
+	// decision sheet (which binds passkey forms through webauthn.js), then
+	// the page itself.
+	return template.JS(tapInboxEmbeddedTaskLinksJS + "\n" +
+		tapInboxEmbeddedAutonomyMenuJS + "\n" +
+		backlogDecisionJS + "\n" +
+		tapWebAuthnEmbeddedJS + "\n" +
+		deskHQJS)
+}
+
+func (s *tapServer) handleDeskHQ(w http.ResponseWriter, r *http.Request) {
+	ident, ok := s.requireDeskAuth(w, r, false)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		s.refuse(w, http.StatusMethodNotAllowed, "", "desk HQ is read-only (GET only)")
+		return
+	}
+	nonce := newTapCSPNonce()
+	data := struct {
+		CSPNonce  string
+		MetaCSP   string
+		InlineCSS template.CSS
+		InlineJS  template.JS
+		Device    string
+		SelfHost  bool
+	}{
+		CSPNonce:  nonce,
+		MetaCSP:   tapInboxMetaCSP(nonce),
+		InlineCSS: template.CSS(string(tapInboxInlineCSS()) + "\n" + deskHQCSS),
+		InlineJS:  deskHQInlineJS(),
+		Device:    ident.Device,
+		SelfHost:  ident.SelfHost,
+	}
+	var buf bytes.Buffer
+	if err := deskHQTmpl.Execute(&buf, data); err != nil {
+		s.logf("tap: render desk hq: %v", err)
+		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(buf.Bytes())
+	}
+}

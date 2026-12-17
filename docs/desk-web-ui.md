@@ -28,6 +28,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | Method & Path | Behavior |
 | --- | --- |
 | `GET`/`HEAD /desk` | Responsive Desk Web UI & PWA HTML page with per-request nonce CSP. |
+| `GET`/`HEAD /desk/hq` | [Desk HQ](desk-hq.md): one page to decide, track work and catch up. A nonce-CSP shell with no task data; it reads `/desk.json` and the task-updates feed and answers through the existing decision, autonomy, ack and message routes. |
 | `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, desk daemon summary, bounded `task_index` (`known_ids` and active prefixes for live task-ID linkification), and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. |
 | `GET`/`HEAD /desk/tasks/<id>` | Full task detail and management HTML page (`quartermaster show` parity) with per-request nonce CSP, secret-redacted Markdown/Raw rendering, clickable dependency/parent/child links, live worker/PR/delegation/decision-card state, Autonomy Level Menu, inline Close, **Ask Desk** / **Nudge** composer deep links, and human-gated **Add Note**. Returns a clean nonce-CSP `404 Not Found` for unknown or invalid IDs (after authentication). |
 | `GET`/`HEAD /desk/tasks/<id>.json` | Live secret-redacted JSON projection of the task detail page (`task`, `relations`, `worker`, `prs`, `delegations`, `plans`, `prompt`, `question`, `milestones`, `notes`, `autonomy`, `autonomy_catalog`, `task_index`). |

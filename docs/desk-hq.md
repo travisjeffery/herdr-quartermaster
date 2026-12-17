@@ -1,0 +1,30 @@
+# Desk HQ
+
+`/desk/hq` is one page for the operator's three jobs. It renders no task data on the server: it reads `/desk.json` (every 20 seconds, with an ETag) and the task-updates feed (every minute), and every answer goes through the same signed decision routes, passkey binder and autonomy endpoint as `/desk`. `/desk` stays available; the desk header links to HQ.
+
+## Decide
+
+Everything only you can do, one item at a time: prompts, questions, run commands, plans, proposals, ready-to-merge PRs and unacknowledged delegation results (the Catch-up queue). Each item shows its title, the one-line question, the evidence line, why it reached you (the task's blocked summary, e.g. a C7 step above its level), and the choices. The worker's full Details block is behind **Full context**.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Take the recommendation (opens the decision sheet preselected; confirm with `Enter` or your passkey). On a ready PR it asks the desk to merge; on a delegation result it acknowledges it. |
+| `1`–`9` | Pick that choice. |
+| `A` | **Let it decide**: raise the task to the lowest level that clears this wait and hand it to the coordinator (`POST /desk/autonomy` with `resume_coordinator`), which takes the recommendation. Offered only when the server marks the wait resumable (an above-level wait with a class and a recommendation; never a CRITICAL card, RUN command, ready PR or result). L8 and L9 carry the default lease. |
+| `L` | Later: move the item to the end of the queue for this tab. |
+| `J` / `K` | Next / previous item. |
+| `F` | Show or hide the full context. |
+| `O` | Open the task page. |
+| `D` / `W` / `U` | Switch to Decide, Work or Updates. |
+
+Nothing is answered without an explicit keypress or click, and passkey sessions confirm every answer and autonomy change with the passkey.
+
+## Work
+
+Every open task on one line, grouped by its derived state: **Agents working** (working, checks failing), **Shipping** (in review, rolling out, merged but not closed), **Waiting on another task** (blocked on a task, named), **Waiting outside**, **Idle** (no agent is moving it), and **Waiting on you** (ready to merge; these are in Decide). `/` focuses the filter.
+
+## Updates
+
+One feed with one read cursor: the last 24 hours of task updates (urgent ones marked), the steps that **ran without you** (AUTO notes, with their class), and what **changed** since you last cleared. **Mark all read** moves the browser's read time and clears the web Catch-up cursor (`POST /desk/catchup/clear`); it never answers or changes a task.
+
+The header keeps the automation picture in view: the global autonomy level (or **Stopped**), how many steps ran without you, how many agents are working, and how many items need you.

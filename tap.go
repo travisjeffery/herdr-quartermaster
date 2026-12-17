@@ -769,6 +769,7 @@ func (s *tapServer) handler() http.Handler {
 	// Primary Tailnet Web UI & PWA mount at /desk.
 	mux.HandleFunc("/desk", tapDenyFraming(s.handleDesk))
 	mux.HandleFunc("/desk.json", tapDenyFraming(s.handleInboxJSON))
+	mux.HandleFunc("/desk/hq", tapDenyFraming(s.handleDeskHQ))
 	mux.HandleFunc("/desk/manifest.webmanifest", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxManifest)))
 	mux.HandleFunc("/desk/icon.svg", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxIcon)))
 	mux.HandleFunc("/desk/status", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskStatus)))
