@@ -1315,17 +1315,20 @@ func openDesk(cfg Config, h Herdr, kind string, byName map[string]Agent) (string
 	return "started the desk session in " + opened.PaneID, nil
 }
 
-// Exit codes of `quartermaster coordinator ask --wait`, by how the
-// delegation ended. done exits 0, and an error that kept it from being
-// delegated or watched exits 1.
+// Exit codes of `quartermaster coordinator ask --wait`, `desk ask --wait`
+// and `desk wait`, by how the delegation stood when the wait ended. done
+// exits 0, and an error that kept it from being delegated or watched
+// exits 1.
 const (
 	delegationExitBlocked  = 3
 	delegationExitNeedsTJ  = 4
 	delegationExitCanceled = 5
 	delegationExitTimeout  = 6
+	delegationExitParked   = 7 // waiting on the operator
 )
 
-// delegationExitCode is the exit code for a finished delegation.
+// delegationExitCode is the exit code for a settled delegation: finished,
+// or parked.
 func delegationExitCode(d Delegation) int {
 	switch {
 	case d.Canceled:
@@ -1334,6 +1337,8 @@ func delegationExitCode(d Delegation) int {
 		return 0
 	case d.State == DelegationNeedsTJ:
 		return delegationExitNeedsTJ
+	case d.State == DelegationParked:
+		return delegationExitParked
 	}
 	return delegationExitBlocked
 }
@@ -2037,22 +2042,25 @@ func delegationOutcomeLine(d Delegation) string {
 
 // coordinatorAskUsage is ask's usage under cli, coordinatorCLI or deskCLI.
 func coordinatorAskUsage(cli string) string {
-	return fmt.Sprintf(`usage: quartermaster %s ask "<goal>" [--bead <id>] [--key <k>] [--wait [--timeout D]] [--json]`, cli)
+	return fmt.Sprintf(`usage: quartermaster %s ask "<goal>" [--bead <id>] [--key <k>] [--wait[=D]] [--json]`, cli)
 }
 
 // coordinatorAskCmd is `quartermaster coordinator ask`, and `desk ask` when
 // cli is deskCLI: make Layer 2 alive, durably record the delegation, hand it
-// to Layer 2, and with --wait block until it ends, exiting by how it ended
-// (delegationExitCode). cli only names the command in usage and hints.
+// to Layer 2, and with --wait block until it parks or finishes, or the wait
+// runs out, exiting by how it stood (finishDelegationWait). cli only names
+// the command in usage and hints.
 func coordinatorAskCmd(cfg Config, env coordinatorCLIEnv, cli string, args []string, out io.Writer) error {
+	start := time.Now()
 	fs := flag.NewFlagSet(cli+" ask", flag.ContinueOnError)
 	bead := fs.String("bead", "", "the bead the delegation is about")
 	key := fs.String("key", "", "idempotency key: asking again with it returns the same delegation")
-	wait := fs.Bool("wait", false, "block until the delegation ends; exit 0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 timeout")
-	timeout := fs.Duration("timeout", 10*time.Minute, "with --wait: how long to wait")
+	var wait waitFlag
+	fs.Var(&wait, "wait", fmt.Sprintf("block until the delegation parks or finishes, for D (default %s); exit 0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 timeout, 7 parked", delegationWaitDefault))
+	timeout := fs.Duration("timeout", delegationWaitDefault, "with --wait: how long to wait (as --wait=D)")
 	by := fs.String("by", "desk", "who delegated it")
 	jsonOut := fs.Bool("json", false, "emit JSON")
-	pos, err := interspersed(fs, args)
+	pos, err := interspersed(fs, joinWaitDuration(args))
 	if err != nil {
 		return err
 	}
@@ -2060,7 +2068,16 @@ func coordinatorAskCmd(cfg Config, env coordinatorCLIEnv, cli string, args []str
 	if goal == "" {
 		return errors.New(coordinatorAskUsage(cli))
 	}
-	if *wait && *timeout <= 0 {
+	waitFor := *timeout
+	if wait.d > 0 {
+		set := false
+		fs.Visit(func(f *flag.Flag) { set = set || f.Name == "timeout" })
+		if set {
+			return errors.New("give the wait's length once: --wait=D or --wait --timeout D")
+		}
+		waitFor = wait.d
+	}
+	if wait.set && waitFor <= 0 {
 		return errors.New("--timeout must be positive")
 	}
 	if !cfg.Delegated() {
@@ -2095,41 +2112,26 @@ func coordinatorAskCmd(cfg Config, env coordinatorCLIEnv, cli string, args []str
 			handed = "; it hears once idle"
 		}
 	}
-	if !*wait {
+	dedup := ""
+	if d.Deduped {
+		dedup = " (already delegated under this --key)"
+	}
+	if !wait.set {
 		if *jsonOut {
 			return writeJSONLine(out, map[string]any{"delegation": delegationView(d), "layer2": l2})
-		}
-		dedup := ""
-		if d.Deduped {
-			dedup = " (already delegated under this --key)"
 		}
 		_, err := fmt.Fprintf(out, "delegated %s to %s%s%s; follow it with `quartermaster %s status`\n", d.ID, l2.Name, dedup, handed, cli)
 		return err
 	}
 	if !*jsonOut {
-		fmt.Fprintf(out, "delegated %s to %s%s; waiting up to %s\n", d.ID, l2.Name, handed, *timeout)
+		fmt.Fprintf(out, "delegated %s to %s%s%s; waiting up to %s\n", d.ID, l2.Name, dedup, handed, waitFor)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	// The wait's length counts from the command's start, so starting
+	// Layer 2 doesn't carry the command past it.
+	ctx, cancel := context.WithDeadline(context.Background(), start.Add(waitFor))
 	defer cancel()
-	final, err := WaitDelegation(ctx, d.ID, env.poll)
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	if *jsonOut {
-		if werr := writeJSONLine(out, map[string]any{"delegation": delegationView(final), "layer2": l2, "timed_out": err != nil}); werr != nil {
-			return werr
-		}
-	}
-	if err != nil {
-		return &exitError{code: delegationExitTimeout, err: fmt.Errorf("%s is still %s after %s; it goes on, and `quartermaster %s status` follows it", d.ID, final.State, *timeout, cli)}
-	}
-	if !*jsonOut {
-		fmt.Fprintln(out, delegationOutcomeLine(final))
-	}
-	if code := delegationExitCode(final); code != 0 {
-		return &exitError{code: code}
-	}
-	return nil
+	final, err := awaitDelegation(ctx, d.ID, env.poll)
+	return finishDelegationWait(out, cli, final, err, waitFor, *jsonOut, map[string]any{"layer2": l2}, env.now())
 }
 
 func writeJSONLine(out io.Writer, v any) error {
