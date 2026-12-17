@@ -40,10 +40,12 @@ import (
 // every fence still applies: task ownership, authoritative_v2, a card's
 // passkey requirement (checkAnswerProof), closeBead's guards. ack goes
 // through the daemon's own ack op, as the Web UI's ack button does. Under
-// authoritative_v2 answer and close go to the model.
+// authoritative_v2 answer and close go to the model, and so does close
+// when [tap] self_host_webauthn makes the Web UI's close need a passkey.
 //
 // It routes only while the desk is idle: no turn, nothing in flight,
-// queued or being steered. While a routed command runs it holds the pump as
+// queued or being steered, and no rotation or pump step under way (the
+// admission lock is free). While a routed command runs it holds the pump as
 // an in-flight input, so the timeline keeps one turn at a time and later
 // inputs keep their order. The input is recorded in flight before anything
 // runs: a daemon that dies mid-command leaves it uncertain for explicit
@@ -93,6 +95,10 @@ type deskRouter struct {
 	// authoritative sends answer and close to the model: under
 	// authoritative_v2 neither has a direct path.
 	authoritative bool
+	// closePasskey sends close to the model: with [tap]
+	// self_host_webauthn the Web UI's close needs a fresh passkey, and a
+	// typed close is no reason to make one cheaper.
+	closePasskey bool
 	// run runs `quartermaster <args>` as the desk model's tool calls do and
 	// returns its combined output; a non-nil error is a failed command.
 	run func(ctx context.Context, args []string) (string, error)
@@ -110,6 +116,7 @@ func (o deskDaemonOptions) withRouter(cfg Config) deskDaemonOptions {
 	o.Router = &deskRouter{
 		operator:      cfg.operatorName(),
 		authoritative: cfg.isAuthoritativeV2(),
+		closePasskey:  cfg.Tap.SelfHostWebAuthn,
 		run: func(ctx context.Context, args []string) (string, error) {
 			return runDeskRouteCommand(ctx, env, dir, args)
 		},
@@ -233,7 +240,7 @@ func (r *deskRouter) resolve(rt deskRoute) (deskRoute, bool) {
 		}
 		return rt, true
 	case deskRouteClose:
-		if r.authoritative {
+		if r.authoritative || r.closePasskey {
 			return deskRoute{}, false
 		}
 		rt.Args = append(slices.Clone(rt.Args), "--by", r.operator)
@@ -294,10 +301,8 @@ func (r *deskRouter) answerArgs(e DeskEvent, n int) []string {
 }
 
 // routeIdleLocked reports a desk with no turn, nothing in flight, queued or
-// being steered: an input routed now is the only thing happening. (An input
-// the deliverer has taken off the queue but not yet sent waits on inputMu,
-// which admission holds; it finds the routed input in flight and goes back
-// to the head of the queue.) Caller holds mu.
+// being steered: an input routed now is the only thing happening. Caller
+// holds mu.
 func (s *deskDaemon) routeIdleLocked() bool {
 	return !s.stopping && !s.busy && !s.compacting &&
 		s.inflightInputID == "" && s.inflightRPC == "" && s.activeInputID == "" &&
@@ -328,6 +333,16 @@ func (s *deskDaemon) admitRouted(inputID, clientID, text, hash, mode string, att
 		return DeskInputRecord{}, false
 	}
 
+	// The deliverer holds admission from taking an input off the queue
+	// until that input is in flight, and a rotation holds it throughout,
+	// so with admission held an empty queue means nothing is on its way to
+	// the model. The caller already holds inputMu, which comes after
+	// admission, so only try, briefly: an idle pump step lets go at once,
+	// and one waiting on inputMu never will, so the input goes to the model.
+	if !s.tryAdmission() {
+		return DeskInputRecord{}, false
+	}
+	defer s.admission.Unlock()
 	s.mu.Lock()
 	if !s.routeIdleLocked() {
 		s.mu.Unlock()
@@ -389,6 +404,20 @@ func (s *deskDaemon) admitRouted(inputID, clientID, text, hash, mode string, att
 	})
 	go s.runRoute(rec, rt, turnID)
 	return rec, true
+}
+
+// tryAdmission takes the admission lock without blocking on it, trying a
+// few times over about 5 ms.
+func (s *deskDaemon) tryAdmission() bool {
+	for i := range 5 {
+		if s.admission.TryLock() {
+			return true
+		}
+		if i < 4 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return false
 }
 
 // runRoute runs a routed command, records its output as the turn's reply,

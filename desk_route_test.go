@@ -150,6 +150,21 @@ func TestDeskRouterResolve(t *testing.T) {
 		t.Error("ack of a pending delegation result not routed")
 	}
 
+	if _, ok := resolve("close task-q --reason done"); !ok {
+		t.Error("close not routed")
+	}
+	// With self-host passkeys a Web UI close needs a fresh passkey; a typed
+	// one goes to the model as before, while answers keep their own
+	// passkey check at the answer boundary.
+	r.closePasskey = true
+	if _, ok := resolve("close task-q --reason done"); ok {
+		t.Error("close routed under self_host_webauthn, want the model")
+	}
+	if _, ok := resolve("answer task-q 2"); !ok {
+		t.Error("answer not routed under self_host_webauthn")
+	}
+	r.closePasskey = false
+
 	r.authoritative = true
 	for _, text := range []string{"answer task-q 2", "close task-q --reason done"} {
 		if _, ok := resolve(text); ok {
@@ -177,8 +192,12 @@ func TestConfigDeskRouteInputs(t *testing.T) {
 	}
 	cfg := load(t, "")
 	on := deskDaemonOptions{Env: []string{"A=1"}, Dir: "/desk"}.withRouter(cfg)
-	if on.Router == nil || on.Router.operator != cfg.operatorName() || on.Router.run == nil {
+	if on.Router == nil || on.Router.operator != cfg.operatorName() || on.Router.run == nil || on.Router.closePasskey {
 		t.Fatalf("default router = %+v, want on, by the operator", on.Router)
+	}
+	cfg.Tap.SelfHostWebAuthn = true
+	if pk := (deskDaemonOptions{}).withRouter(cfg); pk.Router == nil || !pk.Router.closePasskey {
+		t.Fatalf("router under self_host_webauthn = %+v, want close sent to the model", pk.Router)
 	}
 	if off := (deskDaemonOptions{}).withRouter(load(t, "route_inputs = false\n")); off.Router != nil {
 		t.Fatal("route_inputs = false still routes")
