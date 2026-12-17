@@ -114,21 +114,35 @@ lines.once('line', async seedLine => {
       if (backlog && url.pathname === '/desk.json') lastRoute = 'desk fulfilled';
     });
     phase = 'initial activity';
-    const route = `/desk?scope=${attention ? 'attention' : 'all'}&order=created-asc#activity`;
+    const route = `/desk?scope=${attention ? 'attention' : backlog ? 'all' : 'goals'}&order=created-asc#activity`;
     await page.goto(seed.origin + route);
     const row = page.locator('[data-goal-row="sample-choice"]');
     const marked = row.locator('.marker[data-review-kind="marked-question"]');
     const dialog = page.getByRole('dialog');
     const close = dialog.getByRole('button', {name: 'Close', exact: true});
-    await marked.waitFor();
-    const markers = page.locator('.trail');
-    assert.equal(
-        await markers.evaluateAll(
-            nodes => nodes.some(
-                n => /\/tap\/|webauthn_(assertion|challenge)|data-webauthn-token/.test(
-                    n.outerHTML))),
-        false);
+    if (!backlog) {
+      await marked.waitFor();
+      const markers = page.locator('.trail');
+      assert.equal(
+          await markers.evaluateAll(
+              nodes => nodes.some(
+                  n => /\/tap\/|webauthn_(assertion|challenge)|data-webauthn-token/.test(
+                      n.outerHTML))),
+          false);
+    }
     if (backlog) {
+      phase = 'backlog questions scope sheet';
+      const questionsRoute = '/desk?scope=questions#activity';
+      await page.goto(seed.origin + questionsRoute);
+      await page.locator('#questions').getByRole('link', {name: /^2\. Alpine/}).first().click();
+      const scopeSheet = page.locator('dialog.qm-backlog-decision');
+      await scopeSheet.getByRole('button', {name: 'Submit 2', exact: true}).waitFor();
+      assert.equal(
+          await page.evaluate(() => location.pathname + location.search + location.hash), questionsRoute);
+      await scopeSheet.getByRole('button', {name: 'Close', exact: true}).click();
+      assert.equal(await scopeSheet.evaluate(e => e.open), false);
+      assert.equal(answers, 0);
+      await page.goto(seed.origin + route);
       phase = 'backlog queue progress';
       const queue = page.locator('#catchup-actions');
       const progress = queue.locator('.catchup-progress');

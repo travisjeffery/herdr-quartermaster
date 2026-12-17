@@ -34,7 +34,7 @@ func goalFixture() ([]Bead, map[string][]goalMark) {
 func TestGoalActivityPreview(t *testing.T) {
 	beads, h := goalFixture()
 	t0 := beads[0].CreatedAt
-	base := &cachedInboxBase{snap: inboxSnapshot{DefaultTab: "inbox", Viewer: inboxViewer{As: "Operator"}, Counts: inboxCounts{Plans: 1, Questions: 1}, Plans: []inboxPlan{{Digest: "synthetic-plan", ShortDigest: "fixture", Title: "Review sample plan", ApprovePath: "/desk/plan/synthetic-plan", Why: "Standalone review, not assigned to a task"}}, Questions: []inboxQuestion{{Bead: "demo-examples", Kind: "run", Title: "Verify the examples", Question: "Run the fixture check", RunCommand: "check-fixture --sample"}}, Desk: &inboxDeskSummary{}}, activity: goalSources{beads: beads, operator: goalOperatorNotices(nil, []InboxItem{{File: "synthetic-alert", Event: Event{Kind: EventBreaker, Summary: "Sample safety stop", At: t0}}}, nil, t0)}}
+	base := &cachedInboxBase{snap: inboxSnapshot{DefaultTab: "inbox", Viewer: inboxViewer{As: "Operator"}, Counts: inboxCounts{Plans: 1, Questions: 1}, Plans: []inboxPlan{{Digest: "synthetic-plan", ShortDigest: "fixture", Title: "Review sample plan", ApprovePath: "/desk/plan/synthetic-plan", Why: "Standalone review, not assigned to a task"}}, Questions: []inboxQuestion{{Bead: "demo-examples", Kind: "run", Title: "Verify the examples", Question: "Run the fixture check", RunCommand: "check-fixture --sample"}}, Catchup: &Catchup{Headline: "2 need you", Actions: []CatchupAction{{Task: "demo-examples", Title: "Verify the examples", Kind: "run", Class: -1, Command: "check-fixture --sample"}, {Task: "demo-examples", Title: "Review sample plan", Kind: "plan", Class: -1, Path: "/desk/plan/synthetic-plan"}}}, Desk: &inboxDeskSummary{}}, activity: goalSources{beads: beads, operator: goalOperatorNotices(nil, []InboxItem{{File: "synthetic-alert", Event: Event{Kind: EventBreaker, Summary: "Sample safety stop", At: t0}}}, nil, t0)}}
 	base.snap.Fleet = []inboxFleetThread{{Bead: "demo-examples", Status: StatusNeedsMe, WorkerSummary: "Reviewing the synthetic examples"}}
 	base.snap.FleetCounts.TotalThreads = 1
 	base.snap.Prompts = []inboxPrompt{{Bead: "demo-examples", Title: "Review example selection", Lines: []string{"Choose the demo sample."}, Options: []inboxPromptOption{{Number: 1, Label: "Use the first sample", Path: "/tap/fixture-choice"}}}}
@@ -44,7 +44,7 @@ func TestGoalActivityPreview(t *testing.T) {
 	base.activity.once.Do(func() { base.activity.history = h })
 	ensureTapStaticAssets()
 	nonce := "synthetic-fixture"
-	for _, scope := range []string{"all", "attention", "fleet", "prompts", "questions", "plans", "parked", "delegations", "in-progress", "stale-triage"} {
+	for _, scope := range []string{"all", "goals", "attention", "fleet", "prompts", "questions", "plans", "parked", "delegations", "in-progress", "stale-triage"} {
 		r := goalRequestFrom(nil)
 		r.Scope = scope
 		body, err := base.renderActivity(r)
@@ -60,6 +60,17 @@ func TestGoalActivityPreview(t *testing.T) {
 			buf.Write(part)
 		}
 		if scope == "all" {
+			// Home is the Catch-up queue; Sessions renders after it and the
+			// goal list no longer repeats queue items below.
+			ci, si := bytes.Index(body, []byte(`id="catchup-actions"`)), bytes.Index(body, []byte(`id="ga-sessions"`))
+			if ci < 0 || si < ci {
+				t.Errorf("home missing catch-up before sessions (catchup %d, sessions %d)", ci, si)
+			}
+			if bytes.Contains(body, []byte("Prepare the demo")) {
+				t.Error("home repeats the goal list")
+			}
+		}
+		if scope == "goals" {
 			for _, want := range []string{"Prepare the demo", "Prompt 4", "Preview fixture ready", "Ungrouped", "No dated activity", "Attention needed"} {
 				if !bytes.Contains(body, []byte(want)) {
 					t.Errorf("missing %q", want)
@@ -67,7 +78,7 @@ func TestGoalActivityPreview(t *testing.T) {
 			}
 		}
 		if scope == "attention" {
-			for _, want := range []string{"Sample safety stop", "Standalone operator item", "check-fixture --sample", "/desk/plan/synthetic-plan"} {
+			for _, want := range []string{"Sample safety stop", "Standalone operator item", "check-fixture --sample", "/desk/plan/synthetic-plan", `<details class="ga-notices">`, "Notices (1)"} {
 				if !bytes.Contains(body, []byte(want)) {
 					t.Errorf("missing attention %q", want)
 				}
@@ -341,7 +352,7 @@ func TestGoalActivityAuthenticatedReadOnlyPage(t *testing.T) {
 		reads++
 		return []Bead{{ID: "task-demo", Title: "<script>doNotExecute()</script>", Status: StatusOpen}}, nil
 	}
-	url := tapGuardName + "/desk"
+	url := tapGuardName + "/desk?scope=goals"
 	if rec := doDeskReq(s, "GET", url, nil, nil, "127.0.0.1:1234"); rec.Code != http.StatusForbidden || reads != 0 {
 		t.Fatal("read before authentication", rec.Code)
 	}

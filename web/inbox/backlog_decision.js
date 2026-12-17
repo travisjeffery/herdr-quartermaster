@@ -532,8 +532,11 @@
       return;
     }
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const a = event.target.closest?.('#activity a[href]');
-    if (!a) return;
+    // Any decision link on /desk opens the sheet, not only Activity links;
+    // decisionPath still limits this to signed decision paths. The sheet's
+    // own standalone-page fallback link must keep navigating.
+    const a = event.target.closest?.('a[href]');
+    if (!a || a.closest('.qm-backlog-decision')) return;
     const url = decisionPath(a.getAttribute('href'));
     if (!url) return;
     event.preventDefault();

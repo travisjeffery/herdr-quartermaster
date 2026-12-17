@@ -598,7 +598,7 @@ func TestTapDeskGracefulOfflineDegradation(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk while daemon offline = %d", htmlRec.Code)
 	}
-	html := htmlRec.Body.String()
+	html := htmlRec.Body.String() + activityTestHTML(t, s, "goals")
 	for _, want := range []string{
 		"Background desk daemon is offline (opt-in)",
 		"task-offline-q",
@@ -779,7 +779,7 @@ func TestTapDeskUnifiedUIResponsivePWADelegationsAndFleet(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
-	html := htmlRec.Body.String() + activityTestHTML(t, s, "delegations")
+	html := htmlRec.Body.String() + activityTestHTML(t, s, "goals") + activityTestHTML(t, s, "delegations")
 	for _, want := range []string{
 		`viewport-fit=cover`,
 		`rel="manifest" href="/desk/manifest.webmanifest"`,
@@ -5135,7 +5135,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %s", htmlRec.Code, htmlRec.Body.String())
 	}
-	html := htmlRec.Body.String() + activityTestHTML(t, s, "attention") + activityTestHTML(t, s, "stale-triage")
+	html := htmlRec.Body.String() + activityTestHTML(t, s, "attention") + activityTestHTML(t, s, "questions") + activityTestHTML(t, s, "fleet") + activityTestHTML(t, s, "stale-triage")
 	for _, want := range []string{
 		`data-close-bead="stale-1" data-close-section="stale-triage"`,
 		`data-close-bead="q-close" data-close-section="questions"`,
@@ -5227,7 +5227,7 @@ func TestTapDeskTaskLinksBootstrapAndDynamicPrefixes(t *testing.T) {
 			}, nil
 		},
 	})
-	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=goals", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}

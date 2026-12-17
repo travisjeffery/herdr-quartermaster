@@ -58,6 +58,28 @@ func TestGoalActivityCoordinatorOutageCoverage(t *testing.T) {
 	}
 }
 
+func TestGoalNoticesCollapseRepeatedSafetyAlerts(t *testing.T) {
+	at := time.Unix(123, 0).UTC()
+	alert := func(file string, at time.Time) InboxItem {
+		return InboxItem{File: file, Event: Event{Kind: EventBreaker, Bead: "task-a", Summary: "autonomy lease at 8 expired: task-a autonomy level 6", At: at}}
+	}
+	got := goalOperatorNotices(nil, []InboxItem{
+		alert("alert-1", at),
+		alert("alert-2", at.Add(time.Hour)),
+		alert("alert-3", at.Add(2*time.Hour)),
+		{File: "alert-other", Event: Event{Kind: EventBreaker, Bead: "task-b", Summary: "autonomy lease at 8 expired: task-a autonomy level 6", At: at}},
+	}, nil, at)
+	if len(got) != 2 {
+		t.Fatalf("notices = %+v, want one collapsed alert per task", got)
+	}
+	if got[0].Task != "task-a" || got[0].Count != 3 || !got[0].At.Equal(at.Add(2*time.Hour)) {
+		t.Fatalf("collapsed alert = %+v, want latest time and count 3", got[0])
+	}
+	if got[1].Task != "task-b" || got[1].Count != 1 {
+		t.Fatalf("other task alert merged or miscounted: %+v", got[1])
+	}
+}
+
 func goalRequestFromScope(scope string) goalRequest {
 	r := goalRequestFrom(nil)
 	r.Scope = scope
@@ -79,7 +101,7 @@ func TestGoalActivityOpenDependencyInBothViews(t *testing.T) {
 		{ID: "finished", Status: StatusClosed, Dependencies: deps},
 		{ID: "unblocked", Status: StatusOpen, Dependencies: []Dependency{{Type: "blocks", DependsOn: "completed"}}},
 	}}}
-	for _, scope := range []string{"all", "attention"} {
+	for _, scope := range []string{"goals", "attention"} {
 		t.Run(scope, func(t *testing.T) {
 			r := goalRequestFromScope(scope)
 			groups := base.activity.groupsFor(base.snap, r)

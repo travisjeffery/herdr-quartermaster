@@ -10,9 +10,13 @@ Desktop has Split, Chat and Activity layouts and a collapsible navigation sideba
 
 ## Catch-up backlog
 
-The Catch-up section is an ordered clearing queue rather than a second copy of every decision card. It shows one needs-you item at a time with its question, evidence, recommendation, class, and choices; **Later** moves it behind the rest of the queue for this browser session, and the queue list can jump to any item. Choosing an option opens a side sheet inside `/desk` (a bottom sheet on narrow screens). The sheet first re-reads that exact signed decision link, plan, or proposal, then posts through the same target-bound passkey and one-time-token checks as the standalone confirmation page. A confirmed result removes the item and offers the next decision without leaving `/desk`; an unconfirmed outcome closes the form instead of retrying. Direct confirmation-page links remain the fallback for notifications and no-JavaScript use.
+Activity's home is the Catch-up queue: one needs-you item at a time with its question, evidence, recommendation, class, and choices; **Later** moves it behind the rest of the queue for this browser session, **Previous** and the queue list jump within it. The goal list and each source panel (Prompts, Questions, Plans, Proposals, Ready to Merge, Delegations) live under their own Activity scopes and search instead of repeating queue items on the home view. Live Sessions render at the bottom of Activity.
 
-**Decided without you** and **Changes** use a web-only cursor in `catchup-web-state.json`. Viewing them does not advance the cursor; **Mark caught up** does. Running work is grouped by who owns the next step, with only the count and first examples in Catch-up; the detailed Activity sections below remain the full record.
+Choosing an option — in the queue or on any signed decision link elsewhere on `/desk` — opens a side sheet inside `/desk` (a bottom sheet on narrow screens). The sheet first re-reads that exact signed decision link, plan, or proposal, then posts through the same target-bound passkey and one-time-token checks as the standalone confirmation page. A confirmed result removes the item and offers the next decision without leaving `/desk`; an unconfirmed outcome closes the form instead of retrying. Direct confirmation-page links remain the fallback for notifications and no-JavaScript use.
+
+**Decided without you** and **Changes** use a web-only cursor in `catchup-web-state.json`. Viewing them does not advance the cursor; **Mark caught up** does. Running work is grouped by who owns the next step, with only the count and first examples on the home view.
+
+**Attention needed** leads with the same queue, then the actionable source panels and blocked rows. Repeated safety alerts collapse to the latest per task with a count, under one collapsed Notices group, instead of repeating down the page.
 
 ## Desk Web UI, API, and backwards-compatible `/inbox` routes
 

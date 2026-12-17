@@ -32,7 +32,7 @@ type goalRequest struct {
 	Find         goalFind
 }
 
-var goalScopes = map[string]string{"all": "", "attention": "Attention needed", "prompts": "Approval prompts", "questions": "Questions and commands", "parked": "Parked decisions", "plans": "Checked plans", "proposals": "Proposals", "ready": "Ready to merge", "delegations": "Delegations", "in-progress": "In progress", "stale-triage": "Stale or waiting", "fleet": "Active tasks"}
+var goalScopes = map[string]string{"all": "", "attention": "Attention needed", "goals": "All tasks", "prompts": "Approval prompts", "questions": "Questions and commands", "parked": "Parked decisions", "plans": "Checked plans", "proposals": "Proposals", "ready": "Ready to merge", "delegations": "Delegations", "in-progress": "In progress", "stale-triage": "Stale or waiting", "fleet": "Active tasks"}
 
 func goalRequestFrom(q url.Values, origins ...string) goalRequest {
 	scope := q.Get("scope")
@@ -155,7 +155,9 @@ func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	}
-	tasks := r.Scope == "all" || r.Scope == "attention" || r.Scope == "in-progress" || r.Scope == "fleet"
+	// The home scope is the Catch-up queue alone; the goal list lives under
+	// its own scopes so home never repeats queue items as rows.
+	tasks := r.Scope == "goals" || r.Scope == "attention" || r.Scope == "in-progress" || r.Scope == "fleet"
 	var groups []goalGroup
 	if tasks {
 		groups = src.groupsFor(s, r)
@@ -215,6 +217,9 @@ func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
 		if err := goalTemplate.ExecuteTemplate(&buf, "tasks", p); err != nil {
 			return nil, err
 		}
+	}
+	if err := goalTemplate.ExecuteTemplate(&buf, "sessions", p); err != nil {
+		return nil, err
 	}
 	buf.WriteString("</div></main>")
 	return buf.Bytes(), nil
