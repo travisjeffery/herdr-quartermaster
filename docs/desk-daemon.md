@@ -75,6 +75,27 @@ A message sent while the desk is in a turn is steered into that turn: pi deliver
 
 The daemon counts a steer as delivered when pi's `queue_update` shows it has left the steering queue, and completes the input with the turn. If the turn ends first, the daemon takes the steer back with `clear_queue` and sends it as a new prompt. A steer whose fate is unknown is held as uncertain, never resent. `[desk] queue_input = true` turns steering off.
 
+## Commands answered without a model call
+
+With `[desk] route_inputs = true` (the default), four exact commands typed into the desk are answered in code, without a model call:
+
+| Command | What runs |
+| --- | --- |
+| `status` (or `status?`) | `quartermaster context --view desk`, and its output is the reply |
+| `ack <id> [<id>...]` | the daemon's own ack, as the Web UI's ack button does (up to 16 ids, each one a pending delegation result or alert) |
+| `answer <task> <n>` | `quartermaster answer <task> <n> --expect <hash> ... --by <operator>`, the command the desk view's `then:` line shows, for the task's one live card that has option `n` (`answer quartermaster-exec <n>` answers Layer 2's own question) |
+| `close <task> --reason <text>` | `quartermaster close <task> --reason "<text>" --by <operator>`; the reason may be quoted |
+
+The grammar is exact. The message must be one line with no images, the verb first and nothing after the command. A message starting with `/` belongs to pi and is never routed, and neither is a delegation's automated result turn. Anything else goes to the model unchanged, and so does a command that does not resolve: an id with nothing pending, a task with no live card, two live cards, an option the card does not have, a `RUN:` command, or a free-text question. A bare `2` or `yes` always goes to the model, because it may answer the model's own question rather than a card.
+
+The router adds no authority. `answer`, `close` and `status` run the same `quartermaster` command the desk guide tells the model to run, with the desk model's environment and working directory, so every guard applies as it does to the model: the expected hash, task ownership, a card that needs a passkey (refused; confirm it on its tap page), and `close`'s checks. A refusal is the reply, marked as an error, and nothing retries it. Under `authoritative_v2`, `answer` and `close` go to the model. With `[tap] self_host_webauthn = true`, where closing from the Web UI needs a fresh passkey, `close` goes to the model too.
+
+A command is routed only while the desk is idle: no turn running, nothing in flight, queued or being steered, and no model-session rotation under way. Otherwise it goes to the model as usual. While a routed command runs, the daemon treats it as the input in flight, so a message sent meanwhile waits for it and turns stay in order. The input is recorded in flight before the command starts. If the daemon stops mid-command, or the command runs past two minutes, the input is held as `uncertain` for reconciliation and never run again.
+
+In the timeline a routed command is a turn like any other: the operator's message, a turn whose id starts with `code-`, and a reply from provider `quartermaster`, model `no model call`, with reason `handled_without_model` on its events. With disposable sessions the exchange is carried into the next fresh session like a model turn's. `quartermaster desk metrics` counts a routed input in its prompt totals (by source and state) but not in its timings, since it never reached the model.
+
+Rollback: set `[desk] route_inputs = false` and restart the desk daemon (`systemctl --user restart quartermaster-desk-daemon`, or `quartermaster desk daemon stop` then `start`). Every message then goes to the model, as before.
+
 ## CLI commands and opt-in config
 
 All commands require operator authority (refused under `QUARTERMASTER_LAYER=exec`):
@@ -108,6 +129,7 @@ disposable_sessions = true  # true (default): fresh model session after each set
 rotate_idle_seconds = 0     # wait this long after a settled turn before a disposable rotation
 queue_input = false    # true: hold messages sent during a turn until it ends (no steering)
 end_turn_at_handoff = true  # true (default): end the desk turn when it delegates and start a new one with the result; false: wait in `desk ask --wait`
+route_inputs = true    # true (default): answer status, ack, answer and close without a model call; false: every message goes to the model
 inbox_socket = false
 keybinds = "emacs"     # "emacs" (default), "vim", or "default"
 responses_only = true  # true (default): hide thinking & tool activity on startup; false: opt in to full activity
