@@ -124,3 +124,28 @@ body.hq{margin:0;background:var(--bg);color:var(--text);min-height:100vh;display
   body[data-view=chat] .hq-chat{display:flex}
   body[data-view=chat] .hq-main,body[data-view=chat] .hq-foot{display:none}
 }
+/* Decision sheet (backlog_decision.js): a short confirm on a picked answer, the chooser otherwise. */
+.qm-backlog-decision{box-sizing:border-box;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:.8rem;padding:1rem 1.1rem;width:min(30rem,calc(100vw - 2rem));max-height:min(80dvh,40rem);overflow:auto;overscroll-behavior:contain;box-shadow:0 12px 36px #0003}
+.qm-backlog-decision::backdrop{background:#17232c52}
+.qm-backlog-decision [hidden]{display:none!important}
+.qm-backlog-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:.6rem}
+.qm-backlog-head strong{font-size:1.05rem}
+.qm-backlog-effect{margin:0 0 .3rem;font-weight:650;overflow-wrap:anywhere}
+.qm-backlog-context{margin:0 0 .8rem;color:var(--muted);font-size:.88rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qm-backlog-actions{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-top:.4rem}
+.qm-backlog-yes{min-height:2.5rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qm-backlog-other{margin-left:auto;font-size:.85rem}
+.qm-backlog-details{margin-top:.8rem;font-size:.85rem}
+.qm-backlog-details>summary{cursor:pointer;color:var(--muted)}
+.qm-backlog-text{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;background:var(--surface-alt);border:1px solid var(--border);border-radius:.55rem;padding:.7rem;margin:.5rem 0 0}
+.qm-backlog-status{font-size:.85rem;color:var(--muted);min-height:1.2em;margin:.6rem 0 0}
+.qm-backlog-form fieldset{border:0;padding:0;margin:0;min-width:0}
+.qm-backlog-choice{display:flex;gap:.55rem;align-items:flex-start;min-height:2.5rem;padding:.35rem 0;font-weight:600}
+.qm-backlog-field{display:block;font-weight:650;margin:.6rem 0}
+.qm-backlog-field textarea{box-sizing:border-box;width:100%;margin-top:.35rem;padding:.6rem;border:1px solid var(--border);border-radius:.5rem;background:var(--bg);color:var(--text);font:inherit}
+.qm-backlog-submit{display:block;width:100%;min-height:2.5rem;margin:.35rem 0 .6rem}
+@media (max-width:640px){
+  .qm-backlog-decision{position:fixed;inset:auto 0 0;width:100%;max-width:none;max-height:85dvh;margin:0;border:0;border-top:1px solid var(--border);border-radius:1rem 1rem 0 0;padding:1rem 1rem calc(1rem + env(safe-area-inset-bottom));box-shadow:0 -12px 36px #0003}
+  .qm-backlog-actions .btn{flex:1}
+  .qm-backlog-other{flex-basis:100%;text-align:center}
+}

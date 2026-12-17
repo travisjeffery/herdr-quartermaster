@@ -177,3 +177,39 @@ test('backlog queue has an explicit caught-up state', () => {
   window.qmBacklogDecision.renderQueue(root, { actions: [] });
   assert.match(root.textContent, /Backlog clear — nothing needs you/);
 });
+
+test('a picked answer confirms with one line of what it does, not the whole decision again', () => {
+  const { qmBacklogDecision: b } = load();
+  const question = {
+    kind: 'question', task: 't-a', summary: 'Roll out the production index now?',
+    text: 'QUESTION: Roll out the production index now?\nOPTIONS:\n1. Roll out now\n2. Wait for the soak',
+    choice: 'text', choice_locked: false, free_text: true,
+    options: [{ number: '1', label: 'Roll out now' }, { number: '2', label: 'Wait for the soak' }],
+  };
+  const c = b.confirmSummary(question, '2');
+  assert.equal(c.title, 'Answer t-a?');
+  assert.equal(c.effect, '2. Wait for the soak');
+  assert.equal(c.context, 'Roll out the production index now?');
+  assert.equal(c.button, 'Yes, answer 2');
+  assert.equal(c.choice, '2');
+  // No picked answer (or free text): the full chooser.
+  assert.equal(b.confirmSummary(question, ''), null);
+  assert.equal(b.confirmSummary(question, 'text'), null);
+  assert.equal(b.confirmSummary(question, '9'), null);
+
+  const locked = { ...question, choice: '1', choice_locked: true, summary: '' };
+  assert.equal(b.confirmSummary(locked).effect, '1. Roll out now');
+  assert.equal(b.confirmSummary(locked).context, 'QUESTION: Roll out the production index now?');
+
+  const plan = { kind: 'plan', task: 't-b', target: '1fbe6b331209824457402f5d', summary: 'C8: deletes the old index', choice: 'approve', choice_locked: true, options: [{ number: 'approve', label: 'Approve plan 1fbe6b33 as human' }], text: 'Plan …\n1. pulumi up' };
+  assert.deepEqual({ ...b.confirmSummary(plan) }, { choice: 'approve', title: 'Approve this plan?', effect: 'Runs plan 1fbe6b331209 for t-b.', context: 'C8: deletes the old index', button: 'Approve' });
+
+  const dismiss = { kind: 'proposal', action: 'dismiss', choice: 'dismiss', choice_locked: true, summary: 'Allow cf zones get', options: [{ number: 'dismiss', label: 'Dismiss proposal' }] };
+  assert.equal(b.confirmSummary(dismiss).title, 'Dismiss this proposal?');
+  assert.equal(b.confirmSummary(dismiss).button, 'Dismiss');
+
+  const prompt = { kind: 'prompt', task: 't-c', choice: '1', choice_locked: true, text: 'Allow bash: rm build/\n1. Yes\n2. No', options: [{ number: '1', label: 'Yes' }, { number: '2', label: 'No' }] };
+  assert.equal(b.confirmSummary(prompt).effect, '1. Yes');
+  assert.equal(b.confirmSummary(prompt).button, 'Yes, reply 1');
+  assert.equal(b.confirmSummary(prompt).context, 'Allow bash: rm build/');
+});
