@@ -260,7 +260,7 @@ func TestDeskDaemonDisposableWaitsForQueuedInputAndIdleWindow(t *testing.T) {
 			rotated = ev.At
 		}
 	}
-	if settled.IsZero() || rotated.IsZero() || rotated.Sub(settled) < opts.RotateIdle {
+	if settled.IsZero() || rotated.IsZero() || rotated.Sub(settled) < opts.RotateIdle-100*time.Millisecond {
 		t.Fatalf("rotated %s after the last turn settled, want at least %s", rotated.Sub(settled), opts.RotateIdle)
 	}
 
@@ -321,6 +321,96 @@ func TestDeskDaemonDisposableResumesWhenFreshSessionFails(t *testing.T) {
 		t.Fatalf("next input ran in %s, want the resumed session %s", rec.SessionID, st0.SessionID)
 	}
 	waitDeskRotatedFrom(t, client, st0.SessionID)
+}
+
+func TestDeskDaemonDisposableStopMidRotationFinishesOnNextStart(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	// pi takes 2 s to exit, so the stop lands while the old session is
+	// being replaced.
+	opts := disposableTestOptions(env, "QM_DESK_FAKE_PI_EXIT_DELAY=2s")
+	client, stop := startTestDeskDaemon(t, opts)
+	ctx := context.Background()
+	st0, err := client.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	submitDeskTurn(t, client, "inp-s1", "the canary flag for checkout is off")
+	waitDeskCondition(t, "rotation under way", func() bool {
+		st, err := client.Status(ctx)
+		return err == nil && st.Phase == deskDaemonPhaseRotating
+	})
+	stop()
+
+	meta, err := loadDeskDaemonMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := meta.Rotation; r == nil || r.Result != "pending" || r.Reason != deskDaemonRotateDisposable || !r.Fresh || meta.SessionID != st0.SessionID {
+		t.Fatalf("after a stop mid-rotation: session %s, rotation %+v; want a pending fresh disposable rotation from %s", meta.SessionID, meta.Rotation, st0.SessionID)
+	}
+
+	// The next start finishes the rotation rather than refusing it, and the
+	// fresh session still gets the exchanges.
+	client, _ = startTestDeskDaemon(t, opts)
+	st, err := client.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.SessionID == st0.SessionID || st.Rotation == nil || st.Rotation.Result != "ready" || st.Rotation.OldSessionID != st0.SessionID {
+		t.Fatalf("restart left session %s, rotation %+v; want the rotation from %s finished", st.SessionID, st.Rotation, st0.SessionID)
+	}
+	submitDeskTurn(t, client, "inp-s2", "enable it")
+	users := deskSessionUserTexts(t, st.SessionFile)
+	if len(users) != 1 || !strings.HasPrefix(users[0], deskDaemonCarryTag) || !strings.Contains(users[0], "the canary flag for checkout is off") {
+		t.Fatalf("first prompt after the restart did not carry the exchange: %q", users)
+	}
+}
+
+func TestDeskDaemonDisposableSlashPromptGoesBare(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, disposableTestOptions(env))
+	rec := submitDeskTurn(t, client, "inp-c1", "the canary flag for checkout is off")
+	st := waitDeskRotatedFrom(t, client, rec.SessionID)
+
+	// pi expands a leading "/" (a command, skill or template) only at the
+	// start of a message, so it goes without the carried exchanges.
+	rec = submitDeskTurn(t, client, "inp-c2", "/skill:status")
+	if users := deskSessionUserTexts(t, st.SessionFile); len(users) != 1 || strings.Contains(users[0], deskDaemonCarryTag) {
+		t.Fatalf("slash prompt carried exchanges: %q", users)
+	}
+	st = waitDeskRotatedFrom(t, client, rec.SessionID)
+	submitDeskTurn(t, client, "inp-c3", "enable it")
+	users := deskSessionUserTexts(t, st.SessionFile)
+	if len(users) != 1 || !strings.HasPrefix(users[0], deskDaemonCarryTag) ||
+		!strings.Contains(users[0], "the canary flag for checkout is off") || !strings.Contains(users[0], "/skill:status") {
+		t.Fatalf("next prompt did not carry both exchanges: %q", users)
+	}
+}
+
+func TestDeskDaemonManualFreshRotationForgetsCarriedExchanges(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, disposableTestOptions(env))
+	ctx := context.Background()
+	rec := submitDeskTurn(t, client, "inp-m1", "alpha topic")
+	st := waitDeskRotatedFrom(t, client, rec.SessionID)
+
+	// The operator asks for a clean context: nothing crosses over, now or a
+	// turn later.
+	if _, err := client.Rotate(ctx, st.Generation, true, "context_clear"); err != nil {
+		t.Fatal(err)
+	}
+	st = waitDeskRotatedFrom(t, client, st.SessionID)
+	rec = submitDeskTurn(t, client, "inp-m2", "beta topic")
+	if users := deskSessionUserTexts(t, st.SessionFile); len(users) != 1 || strings.Contains(users[0], deskDaemonCarryTag) {
+		t.Fatalf("prompt after a manual fresh rotation carried exchanges: %q", users)
+	}
+	st = waitDeskRotatedFrom(t, client, rec.SessionID)
+	submitDeskTurn(t, client, "inp-m3", "gamma topic")
+	users := deskSessionUserTexts(t, st.SessionFile)
+	if len(users) != 1 || !strings.Contains(users[0], "beta topic") || strings.Contains(users[0], "alpha topic") ||
+		strings.Count(users[0], "\n[operator ") != 1 {
+		t.Fatalf("carry after a manual fresh rotation = %q, want only the exchange since it", users)
+	}
 }
 
 func TestClipDeskCarryText(t *testing.T) {

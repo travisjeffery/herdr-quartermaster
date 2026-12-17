@@ -183,28 +183,32 @@ func (s *deskDaemon) noteExchangeLocked(inputIDs []string, now time.Time) {
 	s.disposable.carry = c
 }
 
-// carryForPromptLocked returns the carried exchanges when the current
-// session is the fresh one a disposable rotation started and it has not yet
-// accepted a prompt carrying them; otherwise "". Caller holds mu.
-func (s *deskDaemon) carryForPromptLocked() string {
+// carryForPromptLocked returns the carried exchanges for a prompt of text
+// when the current session is the fresh one a disposable rotation started
+// and it has not yet accepted a prompt carrying them; otherwise "". A
+// message starting with "/" is one pi expands itself (a command, skill or
+// template) and only at the start, so it goes bare and the exchanges wait for
+// the next prompt. Caller holds mu.
+func (s *deskDaemon) carryForPromptLocked(text string) string {
 	c, r := s.disposable.carry, s.meta.Rotation
 	if !s.opts.Disposable || c.Rotation == "" || r == nil || r.ID != c.Rotation || r.Result != "ready" ||
-		r.NewSessionID == "" || r.NewSessionID == r.OldSessionID || r.NewSessionID != s.meta.SessionID {
+		r.NewSessionID == "" || r.NewSessionID == r.OldSessionID || r.NewSessionID != s.meta.SessionID ||
+		strings.HasPrefix(strings.TrimSpace(text), "/") {
 		return ""
 	}
 	return formatDeskCarry(c.Exchanges)
 }
 
 // carryAcceptedLocked records that the fresh session accepted the prompt
-// carrying the exchanges. A refused or unknown delivery leaves them for the
-// next prompt: repeating context is harmless, losing it is not. Caller
-// holds mu.
-func (s *deskDaemon) carryAcceptedLocked(rec rpcRecord) {
+// carrying the exchanges. A refused or unknown delivery, or one pi handled
+// without a model turn, leaves them for the next prompt: repeating context is
+// harmless, losing it is not. Caller holds mu.
+func (s *deskDaemon) carryAcceptedLocked(rec rpcRecord, disposition string) {
 	if rec.ID != s.disposable.carryRPC {
 		return
 	}
 	s.disposable.carryRPC = ""
-	if !rec.Success {
+	if !rec.Success || disposition == "handled" {
 		return
 	}
 	c := s.disposable.carry
@@ -214,6 +218,32 @@ func (s *deskDaemon) carryAcceptedLocked(rec rpcRecord) {
 		return
 	}
 	s.disposable.carry = c
+}
+
+// forgetCarryLocked drops the carried exchanges when the operator asks for a
+// clean context (a manual fresh rotation or `start --fresh`), so they do not
+// resurface a turn later. Caller holds mu.
+func (s *deskDaemon) forgetCarryLocked() {
+	if !s.opts.Disposable || (len(s.disposable.carry.Exchanges) == 0 && s.disposable.carry.Rotation == "") {
+		return
+	}
+	if err := saveDeskCarry(deskCarry{}); err != nil {
+		s.meta.Error = "save desk carry: " + err.Error()
+		return
+	}
+	s.disposable.carry = deskCarry{}
+}
+
+// leaveDisposablePendingLocked records a disposable rotation the daemon is
+// stopping in the middle of, after its old child has exited, as pending, so
+// the next start finishes it (fresh, or resuming the old session) instead of
+// refusing an interrupted one. Caller holds mu.
+func (s *deskDaemon) leaveDisposablePendingLocked(rot deskDaemonRotation, fresh bool) {
+	rot.Result = "pending"
+	rot.Fresh = fresh
+	s.meta.Rotation = &rot
+	s.meta.SessionID, s.meta.SessionFile = rot.OldSessionID, rot.OldSessionFile
+	s.meta.ChildPID, s.meta.ChildStart = 0, ""
 }
 
 // maybeRotateDisposable starts a fresh model session once a turn has settled
@@ -284,8 +314,8 @@ func (s *deskDaemon) retryDisposableLocked(wait time.Duration) {
 // resumeAfterFailedDisposable restarts pi on the session a disposable
 // rotation was leaving when the fresh session failed to start, so one failed
 // start costs that rotation, not the desk. It returns nil when the desk is
-// running again (or stopping, which finishes the rotation on the next
-// start); an error fails the rotation as before.
+// running again, or when it is stopping (the next start resumes the old
+// session); an error fails the rotation as before.
 func (s *deskDaemon) resumeAfterFailedDisposable(ctx context.Context, rot deskDaemonRotation, cause error) error {
 	s.mu.Lock()
 	p := s.proc
@@ -299,8 +329,13 @@ func (s *deskDaemon) resumeAfterFailedDisposable(ctx context.Context, rot deskDa
 	s.mu.Lock()
 	if s.stopping || ctx.Err() != nil {
 		s.rotating = false
+		s.leaveDisposablePendingLocked(rot, false)
+		_ = s.saveLocked()
 		s.mu.Unlock()
 		return nil
+	}
+	if strings.HasPrefix(s.meta.Error, "start desk pi: ") {
+		s.meta.Error = "" // the notice below reports it; the desk recovered
 	}
 	next := rot
 	next.Fresh = false

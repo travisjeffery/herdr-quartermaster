@@ -769,6 +769,9 @@ func (s *deskDaemon) readyGeneration(fromRotation bool) error {
 		next.NewSessionID = s.meta.SessionID
 		s.meta.Rotation = &next
 		rotated = &next
+		if next.Fresh && next.Reason != deskDaemonRotateDisposable {
+			s.forgetCarryLocked() // the operator asked for a clean context
+		}
 	}
 	gen := s.meta.Generation
 	sid := s.meta.SessionID
@@ -779,9 +782,11 @@ func (s *deskDaemon) readyGeneration(fromRotation bool) error {
 	s.mu.Unlock()
 
 	if rotated != nil && rotated.Reason == deskDaemonRotateDisposable && rotated.NewSessionID == rotated.OldSessionID {
-		// resumeAfterFailedDisposable reports this as a failure notice: the
-		// model context did not rotate.
-	} else if rotated != nil {
+		// A disposable rotation that resumed the old session did not rotate
+		// the model context; resumeAfterFailedDisposable posts its notice.
+		rotated = nil
+	}
+	if rotated != nil {
 		_, _ = s.stream.Append(DeskUIEvent{
 			Kind:         DeskUIEventSessionRotated,
 			Generation:   gen,
@@ -985,6 +990,9 @@ func (s *deskDaemon) executeRotation(ctx context.Context, rot deskDaemonRotation
 	s.meta.Generation = rpcID()
 	if s.stopping || ctx.Err() != nil {
 		s.rotating = false
+		if rot.Reason == deskDaemonRotateDisposable {
+			s.leaveDisposablePendingLocked(rot, rot.Fresh)
+		}
 		_ = s.saveLocked()
 		s.mu.Unlock()
 		return nil
@@ -1591,7 +1599,7 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	s.inflightRPC = rpcReqID
 	s.settledAtSend = s.settled
 	p := s.proc
-	carry := s.carryForPromptLocked()
+	carry := s.carryForPromptLocked(rec.Text)
 	if carry != "" {
 		s.disposable.carryRPC = rpcReqID
 	}
@@ -2067,7 +2075,7 @@ func (s *deskDaemon) handlePromptResponseLocked(rec rpcRecord, now time.Time) er
 		s.inflightInputID = ""
 		s.inflightRPC = ""
 	}
-	s.carryAcceptedLocked(rec)
+	s.carryAcceptedLocked(rec, disp.Disposition)
 	if !rec.Success {
 		s.meta.Error = "desk pi refused " + rec.ID + ": " + rec.Error
 	} else if strings.HasPrefix(s.meta.Error, "desk pi refused ") {

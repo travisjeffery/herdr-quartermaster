@@ -346,6 +346,9 @@ func runFakeDeskDaemonPi() int {
 		}
 	}
 	runs.Wait()
+	if d, err := time.ParseDuration(os.Getenv("QM_DESK_FAKE_PI_EXIT_DELAY")); err == nil {
+		time.Sleep(d) // a pi slow to exit after EOF keeps a rotation open
+	}
 	return 0
 }
 
