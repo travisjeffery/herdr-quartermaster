@@ -17,8 +17,9 @@ import "fmt"
 //     effective level is resolved), so routine steps don't stop for the
 //     operator.
 //
-// Classes above fastGateMaxClass (production, deletes, secrets, force pushes,
-// unreviewed merges, settings) keep the dial's checks. The autonomy kill
+// Classes above fastGateMaxClass (deletes and replaces, secrets, force
+// pushes, unreviewed merges, external messages, settings) keep the dial's
+// checks. The autonomy kill
 // switch, circuit breakers, budgets, the operator fence, passkeys, CSRF, task
 // ownership and lock:* resource locks are unchanged in both modes.
 
@@ -30,8 +31,11 @@ const (
 	LabelGateStrict = "gate:strict"
 
 	// fastGateMaxClass is the highest impact class fast mode passes without
-	// the dial: non-prod infrastructure (C6). C7 and up stay gated.
-	fastGateMaxClass = 6
+	// the dial: production additive/in-place steps (C7). Only C8 and C9 —
+	// deletes, secrets, external messages, and irreversible or unknown
+	// impact — park for the operator. Reversible work never blocks on the
+	// human by default.
+	fastGateMaxClass = 7
 )
 
 // GatesConfig is [gates].

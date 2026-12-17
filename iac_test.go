@@ -483,7 +483,9 @@ func TestExecutorIACApply(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	repo, rev := iacRepo(t)
 	tools := &fakeIACTools{t: t, planCode: 2}
-	bead := Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:6"}}
+	// gate:strict keeps this at its own level 6: fast mode now covers C7 by
+	// default, and this test covers the wait-for-approval path itself.
+	bead := Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:6", LabelGateStrict}}
 	cfg := defaultConfig()
 	cfg.Autonomy.Prod = []string{"prod"}
 	var asked []string

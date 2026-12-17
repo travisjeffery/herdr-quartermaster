@@ -438,6 +438,9 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("review reset, rollout dispatch, and council start/cancel accept every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
+		// Strict gates keep the C7 prod dispatch operator-only here; fast
+		// mode covers C7 for coordinators by default.
+		cfg.Gates.Mode = gateModeStrict
 		cfg.Autonomy.Prod = []string{"prod*"}
 
 		// Rollout dispatch at level 2 for class 7 prod target.

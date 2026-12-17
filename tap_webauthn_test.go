@@ -1583,7 +1583,10 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 				Status:   StatusNeedsMe,
 				Priority: 1,
 				Title:    "Additive prod migration",
-				Labels:   []string{"autonomy:5"},
+				// gate:strict keeps the C7 wait above this task's level:
+				// fast mode otherwise covers C7 by default, so there would
+				// be no above-level wait for the resume path to cover.
+				Labels: []string{"autonomy:5", LabelGateStrict},
 				Notes: strings.Join([]string{
 					"QUESTION: Apply prod migration? Recommendation: 1 — preview clean",
 					"OPTIONS:",

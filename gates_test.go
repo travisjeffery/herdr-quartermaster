@@ -179,23 +179,23 @@ func TestFastGateReviewRequiredSkipsAutoReview(t *testing.T) {
 	})
 }
 
-// Gate 3: the autonomy dial for routine steps; destructive steps stay gated.
+// Gate 3: the autonomy dial for steps through class 7; class 8-9 stay gated.
 func TestFastGateDialPassesRoutineRefusesDestructive(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
 	low := Bead{ID: "b-low", Status: StatusInProgress, Labels: []string{"autonomy:0"}}
-	for _, a := range []string{"close", "merge", "post", "dispatch"} {
-		if auto, err := cfg.enforce(low, a, "coordinator"); err != nil || !strings.HasPrefix(auto, "AUTO: [coordinator L6 ") {
+	for _, a := range []string{"close", "merge", "post", "dispatch", "apply", "deploy"} {
+		if auto, err := cfg.enforce(low, a, "coordinator"); err != nil || !strings.HasPrefix(auto, "AUTO: [coordinator L7 ") {
 			t.Errorf("fast %s at level 0: %q, %v", a, auto, err)
 		}
 	}
-	// Class 7+ is refused in fast mode at a low level.
-	for _, a := range []string{"apply", "deploy", "delete", "secret", "loosen-settings"} {
+	// Class 8+ is refused in fast mode at a low level.
+	for _, a := range []string{"delete", "secret", "loosen-settings"} {
 		if _, err := cfg.enforce(low, a, "coordinator"); !errors.Is(err, errNotAutonomous) {
 			t.Errorf("fast %s at level 0: %v, want not autonomous", a, err)
 		}
 	}
-	// A repo merge_class above 6 stays gated too.
+	// A repo merge_class above 7 stays gated too.
 	gatedMerge := cfg
 	gatedMerge.Repo = "/src/guarded"
 	gatedMerge.Autonomy.MergeClass = map[string]int{"guarded": 8}
@@ -203,7 +203,7 @@ func TestFastGateDialPassesRoutineRefusesDestructive(t *testing.T) {
 		t.Errorf("fast merge with merge_class 8: %v, want not autonomous", err)
 	}
 
-	// autonomy check: class 6 passes, class 7 fails.
+	// autonomy check: classes 6 and 7 pass, class 8 fails.
 	f := &fakeAutonomy{bead: low}
 	check := func(c Config, o autonomyOpts) error {
 		return autonomyCmd(c, f.env(), []string{"check", low.ID}, o, io.Discard)
@@ -211,8 +211,11 @@ func TestFastGateDialPassesRoutineRefusesDestructive(t *testing.T) {
 	if err := check(defaultConfig(), autonomyOpts{Class: 6}); err != nil {
 		t.Errorf("fast check class 6 at level 0: %v", err)
 	}
-	if err := check(defaultConfig(), autonomyOpts{Class: 7}); !errors.Is(err, errNotAutonomous) {
-		t.Errorf("fast check class 7 at level 0: %v, want not autonomous", err)
+	if err := check(defaultConfig(), autonomyOpts{Class: 7}); err != nil {
+		t.Errorf("fast check class 7 at level 0: %v", err)
+	}
+	if err := check(defaultConfig(), autonomyOpts{Class: 8}); !errors.Is(err, errNotAutonomous) {
+		t.Errorf("fast check class 8 at level 0: %v, want not autonomous", err)
 	}
 
 	// Strict (mode or label) keeps today's level.
