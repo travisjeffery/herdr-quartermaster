@@ -18,12 +18,6 @@ import (
 // otherwise. Both sit behind the same desk authentication as every other
 // /desk API, and the stream re-checks it on every wake.
 
-//go:embed web/inbox/activity_sessions.js
-var activitySessionsJS string
-
-//go:embed web/inbox/activity_sessions.css
-var activitySessionsCSS string
-
 // activitySessionsDoc is the JSON the panel reads.
 type activitySessionsDoc struct {
 	GeneratedAt time.Time         `json:"generated_at"`

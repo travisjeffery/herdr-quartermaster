@@ -3,13 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -256,26 +252,19 @@ func TestTapDeskAttachmentsSecurity(t *testing.T) {
 		t.Errorf("worker-host GET attachment = %d, want 403", rec.Code)
 	}
 
-	// 7. Verify /desk HTML embeds attachment controls + strict CSP with img-src 'self' data: blob:, and zero unsafe JS sinks.
+	// 7. Verify /desk HTML embeds the chat's image picker + strict CSP with img-src 'self' data: blob:.
 	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
 	body := htmlRec.Body.String()
 	for _, want := range []string{
-		`id="desk-attachments-preview"`,
-		`id="desk-attach-input"`,
-		`id="desk-attach-btn"`,
+		`id="hq-chat-file"`,
 		`accept="image/png,image/jpeg,image/webp,image/gif"`,
 		`img-src &#39;self&#39; data: blob:;`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /desk HTML missing %q", want)
-		}
-	}
-	for _, banned := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "DOMParser", "createContextualFragment", "srcdoc", "</script", "http://", "https://"} {
-		if strings.Contains(tapInboxEmbeddedAttachmentsJS, banned) {
-			t.Errorf("web/inbox/desk_attachments.js contains banned pattern %q", banned)
 		}
 	}
 }
@@ -360,21 +349,4 @@ func TestTapDeskAttachmentsWebAuthnGate(t *testing.T) {
 	if rec := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/attachments/"+reply.Attachment.ID, nil, nil, testWebAuthnSelfAddr, cookie3); rec.Code != http.StatusForbidden {
 		t.Fatalf("GET attachment after passkey revoked = %d, want 403", rec.Code)
 	}
-}
-
-func TestTapDeskAttachmentsJSTests(t *testing.T) {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping JS attachment tests")
-	}
-	testFile := filepath.Join("web", "inbox", "desk_attachments_test.mjs")
-	if _, err := os.Stat(testFile); err != nil {
-		t.Fatalf("missing %s: %v", testFile, err)
-	}
-	cmd := exec.Command(nodeBin, "--test", testFile)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("web/inbox/desk_attachments_test.mjs failed: %v\n%s", err, string(out))
-	}
-	_ = io.Discard
 }

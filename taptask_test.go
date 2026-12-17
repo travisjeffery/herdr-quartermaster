@@ -365,7 +365,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 
 	body := htmlRec1.Body.String()
 	for _, want := range []string{
-		`href="/desk#activity">← Back to Activity</a>`,
+		`href="/desk">← Back to Desk</a>`,
 		`data-copy="demo-k9m2.1"`,
 		`href="/desk?ask=demo-k9m2.1"`,
 		`href="/desk?ask=demo-k9m2.1&amp;action=nudge"`,
@@ -890,34 +890,7 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
-	body := htmlRec.Body.String()
-	if !strings.Contains(body, `data-task-index="`) {
-		t.Errorf("GET /desk missing data-task-index bootstrap attribute")
-	}
-
-	for _, tc := range []struct {
-		marker string
-		wantID string
-	}{
-		{`<section id="questions">`, "t-vwxyz"},
-		{`<section id="ready">`, "demo-k9m2.1"},
-		{`<section id="delegations">`, "task-ab12"},
-		{`<section id="in-progress">`, "task-ab12"},
-		{`<section id="stale-triage">`, "stale-99ab"},
-		{`<section id="fleet">`, "task-ab12"},
-	} {
-		scope := strings.Split(tc.marker, `"`)[1]
-		sec := activityTestSection(t, s, scope)
-		foundLink := false
-		sec.walkAll(func(n *parsedHTMLNode) {
-			if n.Tag == "a" && n.Attrs["href"] == "/desk/tasks/"+tc.wantID {
-				foundLink = true
-			}
-		})
-		if !foundLink {
-			t.Errorf("section %s missing clickable task link /desk/tasks/%s", tc.marker, tc.wantID)
-		}
-	}
+	// Desk HQ links task IDs client-side from /desk.json (task_links.js).
 }
 
 func TestTapDeskTaskLinksUnitSuite(t *testing.T) {

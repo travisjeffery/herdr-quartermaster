@@ -38,26 +38,11 @@ var tapInboxEmbeddedTaskLinksJS string
 //go:embed web/inbox/task_detail.js
 var tapInboxEmbeddedTaskDetailJS string
 
-//go:embed web/inbox/keybinds.js
-var tapInboxEmbeddedKeybindsJS string
-
-//go:embed web/inbox/filters.js
-var tapInboxEmbeddedFiltersJS string
-
 //go:embed web/inbox/autonomy_menu.js
 var tapInboxEmbeddedAutonomyMenuJS string
 
 //go:embed web/inbox/triage_actions.js
 var tapInboxEmbeddedTriageActionsJS string
-
-//go:embed web/inbox/sidebar.js
-var tapInboxEmbeddedSidebarJS string
-
-//go:embed web/inbox/desk_attachments.js
-var tapInboxEmbeddedAttachmentsJS string
-
-//go:embed web/inbox/desk.js
-var tapInboxEmbeddedJS string
 
 //go:embed web/inbox/manifest.webmanifest
 var tapInboxManifestBytes []byte
@@ -84,24 +69,11 @@ func tapInboxMetaCSP(nonce string) string {
 
 var (
 	tapInboxInlineCSSOnce    template.CSS
-	tapInboxInlineJSOnce     template.JS
 	tapTaskDetailInlineJSVal template.JS
 )
 
 func init() {
-	tapInboxInlineCSSOnce = template.CSS(tapInboxEmbeddedCSS + "\n" + goalCSS + "\n" + activitySessionsCSS + "\n" + goalSearchCSS + "\n" + taskUpdatesCSS)
-	tapInboxInlineJSOnce = template.JS(
-		goalDecisionJS + "\n" + backlogDecisionJS + "\n" + goalJS + "\n" + activitySessionsJS + "\n" + goalSearchJS + "\n" + tapInboxEmbeddedMarkdownJS + "\n" +
-			tapInboxEmbeddedTaskLinksJS + "\n" +
-			tapInboxEmbeddedKeybindsJS + "\n" +
-			tapInboxEmbeddedFiltersJS + "\n" +
-			tapInboxEmbeddedAutonomyMenuJS + "\n" +
-			tapInboxEmbeddedTriageActionsJS + "\n" +
-			tapInboxEmbeddedSidebarJS + "\n" +
-			tapInboxEmbeddedAttachmentsJS + "\n" +
-			tapInboxEmbeddedJS + "\n" + taskUpdatesJS + "\n" +
-			tapWebAuthnEmbeddedJS,
-	)
+	tapInboxInlineCSSOnce = template.CSS(tapInboxEmbeddedCSS)
 	tapTaskDetailInlineJSVal = template.JS(
 		tapInboxEmbeddedMarkdownJS + "\n" +
 			tapInboxEmbeddedTaskLinksJS + "\n" +
@@ -114,10 +86,6 @@ func init() {
 
 func tapInboxInlineCSS() template.CSS {
 	return tapInboxInlineCSSOnce
-}
-
-func tapInboxInlineJS() template.JS {
-	return tapInboxInlineJSOnce
 }
 
 func tapTaskDetailInlineJS() template.JS {
@@ -1450,18 +1418,6 @@ func buildInboxRowDetailsWithRuntimeAndMilestones(th Thread, rawRT inboxWorkerRu
 		Milestones:     buildRowMilestonesFromRaw(rawMilestones, inboxRowMaxMilestones),
 		PRChecks:       buildPRChecksSummary(th),
 	}
-}
-
-func delegationAskBead(d inboxDelegation) string {
-	if b := strings.TrimSpace(d.Bead); b != "" {
-		return b
-	}
-	for _, b := range d.Beads {
-		if trimmed := strings.TrimSpace(b); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
 }
 
 func questionRepoName(th Thread, ev *inboxEvidence) string {

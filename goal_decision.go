@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // Read-only presentation variants of existing authenticated routes. The
@@ -64,12 +63,6 @@ func writeGoalForm(w http.ResponseWriter, task string, q NeedsMeQuestion) {
 		Max      int      `json:"max_chars"`
 	}{task, q.Hash, goalMarkedQuestionText(q), options, tapMaxFreeTextRunes})
 }
-func goalStamp(t time.Time) string {
-	if t.IsZero() {
-		return "Time not recorded"
-	}
-	return t.UTC().Format("02 Jan 2006 · 15:04:05 UTC")
-}
 
 type goalRowMark struct {
 	Kind       string `json:"kind"`
@@ -85,50 +78,4 @@ type goalRowUpdate struct {
 	Blocker   string        `json:"blocker"`
 	Milestone string        `json:"milestone"`
 	Marks     []goalRowMark `json:"marks"`
-}
-
-func (e *cachedInboxBase) writeGoalRow(w http.ResponseWriter, r goalRequest, id string) {
-	var row *goalRowUpdate
-	var groups []string
-	var closed bool
-	switch r.Scope {
-	case "all", "goals", "attention", "in-progress", "fleet":
-		// A task can leave the current filter/page without closing. Report
-		// closure independently so a retained Close draft can't outlive it.
-		for _, b := range e.activity.beads {
-			if b.ID == id {
-				closed = b.Status == StatusClosed
-				break
-			}
-		}
-		page := makeGoalPage(r, e.activity.groupsFor(e.snap, r))
-		for _, g := range page.Groups {
-			for _, t := range g.Tasks {
-				if id != t.ID {
-					continue
-				}
-				groups = append(groups, g.ID)
-				if row != nil {
-					continue
-				}
-				row = &goalRowUpdate{Title: t.Title, State: t.State, Blocker: t.Blocker, Milestone: t.Milestone.Context, Marks: []goalRowMark{}}
-				for _, m := range t.Marks {
-					v := goalRowMark{Kind: m.Kind, Label: m.Label, Time: goalStamp(m.At), Context: m.Context}
-					if m.Review != nil {
-						v.ReviewKind = m.Review.Kind
-						v.Revision = m.Review.Revision
-					}
-					row.Marks = append(row.Marks, v)
-				}
-			}
-		}
-	}
-	writeGoalJSON(w, goalRowMedia, struct {
-		Task            string         `json:"task"`
-		Groups          []string       `json:"groups"`
-		Row             *goalRowUpdate `json:"row"`
-		Closed          bool           `json:"closed,omitempty"`
-		ActiveQuestions int            `json:"active_questions"`
-		AttentionTotal  int            `json:"attention_total"`
-	}{id, groups, row, closed, e.snap.Counts.Questions, e.snap.Counts.Total()})
 }

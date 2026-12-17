@@ -521,18 +521,6 @@ func stageBadgeTone(stage string) string {
 	}
 }
 
-// triageSignalTone maps a stale/triage signal to a Web UI CSS tone class.
-func triageSignalTone(signal string) string {
-	switch strings.TrimSpace(signal) {
-	case TriageSignalClose:
-		return "warn"
-	case TriageSignalPrioritize:
-		return "high"
-	default:
-		return ""
-	}
-}
-
 // needsYouSortKey orders Needs You items by criticality, priority (P0..P4),
 // freshness (newest active timestamp first), impact class (descending), and ID.
 type needsYouSortKey struct {

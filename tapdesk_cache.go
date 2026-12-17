@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"os"
@@ -225,14 +224,15 @@ type cachedJSONWire struct {
 }
 
 type cachedInboxBase struct {
-	gen            uint64
-	builtAt        time.Time
-	stateRoot      string
-	stateStamp     deskLocalStateStamp
-	snap           inboxSnapshot
-	catchupNext    digestState
-	activity       goalSources
-	find           goalFindIndex
+	gen         uint64
+	builtAt     time.Time
+	stateRoot   string
+	stateStamp  deskLocalStateStamp
+	snap        inboxSnapshot
+	catchupNext digestState
+	// The task-updates feed reads the visible task set and card store.
+	beads          []Bead
+	cards          *inboxCardReader
 	autonomyRemote *inboxAutonomyCatalog
 	autonomySelf   *inboxAutonomyCatalog
 
@@ -274,20 +274,7 @@ var (
 	}
 )
 
-func ensureTapStaticAssets() {
-	tapStaticAssetsOnce.Do(func() {
-		tapInboxCSSRaw = []byte(tapInboxInlineCSS())
-		tail := string(tapInboxInlineJS()) + "</script>\n</body>\n</html>"
-		tapInboxJSTailRaw = []byte(tail)
-	})
-}
-
 type byteCountWriter int
-
-func (w *byteCountWriter) Write(p []byte) (int, error) {
-	*w += byteCountWriter(len(p))
-	return len(p), nil
-}
 
 // writeGzipPartsFast compresses all parts into a single RFC 1952 gzip member
 // written to dst using a pooled BestSpeed gzip.Writer. On error or panic the
@@ -325,24 +312,6 @@ func writeGzipPartsFast(dst io.Writer, parts ...[]byte) error {
 	return nil
 }
 
-// prepareDeskHTMLResponse encodes the 6 HTML parts for GET/HEAD /desk,
-// compressing all parts into a single RFC 1952 gzip member when wantGzip is
-// true (or measuring the exact gzipped length without buffering on HEAD).
-func prepareDeskHTMLResponse(method string, wantGzip bool, rawParts [6][]byte) (gzBody []byte, totalLen int, err error) {
-	if !wantGzip {
-		for _, p := range rawParts {
-			totalLen += len(p)
-		}
-		return nil, totalLen, nil
-	}
-	if method == http.MethodHead {
-		totalLen, err = gzipPartsLenFast(rawParts[:]...)
-		return nil, totalLen, err
-	}
-	gzBody, err = gzipPartsFast(rawParts[:]...)
-	return gzBody, len(gzBody), err
-}
-
 // gzipPartsFast compresses all parts into a single RFC 1952 gzip member.
 func gzipPartsFast(parts ...[]byte) ([]byte, error) {
 	totalPlain := 0
@@ -355,16 +324,6 @@ func gzipPartsFast(parts ...[]byte) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-// gzipPartsLenFast returns the exact compressed byte length of a single RFC
-// 1952 gzip member covering all parts without allocating an output buffer.
-func gzipPartsLenFast(parts ...[]byte) (int, error) {
-	var n byteCountWriter
-	if err := writeGzipPartsFast(&n, parts...); err != nil {
-		return 0, err
-	}
-	return int(n), nil
 }
 
 func gzipBytesFast(plain []byte) ([]byte, error) {
@@ -710,176 +669,6 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 	return rawETag, raw, nil
 }
 
-func (e *cachedInboxBase) getOrBuildHTMLHeader(selfHost bool) ([]byte, error) {
-	idx := 0
-	if selfHost {
-		idx = 1
-	}
-	e.wireMu.Lock()
-	if e.htmlHeaderRaw[idx] != nil {
-		out := e.htmlHeaderRaw[idx]
-		e.wireMu.Unlock()
-		return out, nil
-	}
-	e.wireMu.Unlock()
-
-	hdrSnap := e.snap
-	hdrSnap.Viewer.SelfHost = selfHost
-	if selfHost {
-		hdrSnap.Autonomy = e.autonomySelf
-	} else {
-		hdrSnap.Autonomy = e.autonomyRemote
-	}
-	var buf bytes.Buffer
-	buf.Grow(4096)
-	buf.WriteString("</style>\n</head>\n<body>\n")
-	if err := tapInboxHeaderTmpl.Execute(&buf, hdrSnap); err != nil {
-		return nil, err
-	}
-	buf.WriteString("\n\n<div id=\"qm-workspace\" class=\"qm-workspace\">\n")
-	if err := tapInboxSidebarTmpl.Execute(&buf, hdrSnap); err != nil {
-		return nil, err
-	}
-	buf.WriteString("\n\n<main id=\"qm-shell\" class=\"qm-shell\" data-default-tab=\"")
-	buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
-	buf.WriteString("\" data-active-tab=\"")
-	buf.WriteString(html.EscapeString(hdrSnap.DefaultTab))
-	buf.WriteString("\" data-layout=\"split\"")
-	if selfHost {
-		buf.WriteString(" data-self-host=\"1\"")
-	}
-	if hdrSnap.Autonomy != nil {
-		buf.WriteString(" data-autonomy-catalog=\"")
-		buf.WriteString(html.EscapeString(encodeAutonomyJSONAttr(hdrSnap.Autonomy)))
-		buf.WriteByte('"')
-	}
-	if hdrSnap.TaskIndex != nil {
-		buf.WriteString(" data-task-index=\"")
-		buf.WriteString(html.EscapeString(encodeAutonomyJSONAttr(hdrSnap.TaskIndex)))
-		buf.WriteByte('"')
-	}
-	buf.WriteString(">\n")
-	raw := buf.Bytes()
-
-	e.wireMu.Lock()
-	if e.htmlHeaderRaw[idx] == nil {
-		e.htmlHeaderRaw[idx] = raw
-	} else {
-		raw = e.htmlHeaderRaw[idx]
-	}
-	e.wireMu.Unlock()
-
-	return raw, nil
-}
-
-// The default Activity page shares Desk's existing HTML cache. Alternate filters
-// are request-local and never overwrite the default or another viewer's page.
-func (e *cachedInboxBase) getOrBuildHTMLBody() ([]byte, error) {
-	e.wireMu.Lock()
-	raw := e.htmlBodyRaw
-	e.wireMu.Unlock()
-	if raw != nil {
-		return raw, nil
-	}
-	raw, err := e.renderActivity(goalRequestFrom(nil))
-	if err != nil {
-		return nil, err
-	}
-	e.wireMu.Lock()
-	if e.htmlBodyRaw == nil {
-		e.htmlBodyRaw = raw
-	}
-	raw = e.htmlBodyRaw
-	e.wireMu.Unlock()
-	return raw, nil
-}
-
-func (e *cachedInboxBase) getCachedHTMLParts(selfHost bool) (hdr, body []byte, ok bool) {
-	idx := 0
-	if selfHost {
-		idx = 1
-	}
-	e.wireMu.Lock()
-	hdr, body = e.htmlHeaderRaw[idx], e.htmlBodyRaw
-	e.wireMu.Unlock()
-	return hdr, body, hdr != nil && body != nil
-}
-
-func buildDeskHeadPrefix(base *cachedInboxBase, nonce, metaCSP string) []byte {
-	var buf bytes.Buffer
-	buf.Grow(800)
-	buf.WriteString(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="`)
-	buf.WriteString(html.EscapeString(metaCSP))
-	buf.WriteString(`">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Quartermaster">
-<meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
-<link rel="manifest" href="/desk/manifest.webmanifest">
-<link rel="icon" type="image/svg+xml" href="/desk/icon.svg">
-<link rel="apple-touch-icon" href="/desk/icon.svg">
-<title>Quartermaster Desk`)
-	if total := base.snap.Counts.Total(); total > 0 {
-		buf.WriteString(" (")
-		buf.WriteString(strconv.Itoa(total))
-		buf.WriteByte(')')
-	}
-	buf.WriteString(`</title>
-<style nonce="`)
-	buf.WriteString(nonce)
-	buf.WriteString(`">`)
-	return buf.Bytes()
-}
-
-func buildDeskFooterAndScriptOpen(base *cachedInboxBase, ident tapIdentity, nonce string) []byte {
-	var buf bytes.Buffer
-	buf.Grow(800)
-	buf.WriteString(`</div>
-
-<footer class="app-footer">
-  <span>Viewing as `)
-	buf.WriteString(html.EscapeString(base.snap.Viewer.As))
-	buf.WriteString(` from `)
-	buf.WriteString(html.EscapeString(ident.Device))
-	if ident.SelfHost {
-		buf.WriteString(` (passkey`)
-		if ident.PasskeyLabel != "" {
-			buf.WriteString(`: `)
-			buf.WriteString(html.EscapeString(ident.PasskeyLabel))
-		}
-		buf.WriteByte(')')
-	}
-	buf.WriteString(`</span>
-  <span>Updated `)
-	if !base.snap.GeneratedAt.IsZero() {
-		buf.WriteString(html.EscapeString(base.snap.GeneratedAt.Local().Format("2006-01-02 15:04:05 MST")))
-	}
-	buf.WriteString(` · <a href="/desk.json">JSON</a></span>
-</footer>
-
-<nav class="mobile-tabs" aria-label="Mobile navigation">
-  <div class="ga-mobile-views" role="tablist" aria-label="Primary views">
-  <button type="button" class="mobile-tab" role="tab" data-tab-target="desk" aria-selected="false">Desk</button>
-  <button type="button" class="mobile-tab active" role="tab" data-tab-target="inbox" aria-selected="true">Activity <span class="tab-badge">`)
-	buf.WriteString(strconv.Itoa(base.snap.Counts.Total()))
-	buf.WriteString(`</span></button>
-  </div>
-  <a class="mobile-tab" href="/desk?scope=attention#activity">Attention needed</a>
-</nav>
-
-<script nonce="`)
-	buf.WriteString(nonce)
-	buf.WriteString(`">`)
-	return buf.Bytes()
-}
-
 // invalidatingResponseWriter wraps an http.ResponseWriter so cache
 // invalidation runs synchronously before the response header or body is
 // flushed to the client.
@@ -903,11 +692,6 @@ func (w *invalidatingResponseWriter) trigger() {
 func (w *invalidatingResponseWriter) WriteHeader(code int) {
 	w.trigger()
 	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *invalidatingResponseWriter) Write(p []byte) (int, error) {
-	w.trigger()
-	return w.ResponseWriter.Write(p)
 }
 
 func (w *invalidatingResponseWriter) Flush() {

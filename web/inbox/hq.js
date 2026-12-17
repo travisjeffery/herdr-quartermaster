@@ -137,7 +137,9 @@
   // ---- page ----
 
   const state = {
-    view: ['decide', 'work', 'updates'].includes(storage.get(VIEW_KEY)) ? storage.get(VIEW_KEY) : 'decide',
+    // A task page's Ask Desk link opens the chat on narrow screens.
+    view: window.qmHQChat?.openOnLoad && window.matchMedia?.('(max-width: 1099px)').matches ? 'chat'
+      : ['decide', 'work', 'updates', 'chat'].includes(storage.get(VIEW_KEY)) ? storage.get(VIEW_KEY) : 'decide',
     snap: null,
     etag: '',
     updates: [],
@@ -208,6 +210,7 @@
       const live = new Set((state.snap?.catchup?.actions || []).map(actionID));
       for (const id of state.done) if (!live.has(id)) state.done.delete(id);
       $('hq-dot').className = 'hq-dot ok';
+      window.qmHQChat?.seed?.(state.snap);
     } catch (err) {
       $('hq-dot').className = 'hq-dot err';
       setNotice(`Could not refresh: ${err.message}`, 'err');
@@ -414,6 +417,11 @@
     return armOrRun(a, 'decide', `Press A again (or click) to raise ${a.task} to L${plan.level}${plan.lease ? ` for ${plan.lease}` : ''}. It applies to this task's later steps up to C${plan.level}${plan.lease ? ' until the lease ends' : ' until you lower it'}; the coordinator then takes the recommendation.`, () => letDecide(a));
   };
 
+  const askAbout = (task) => {
+    if (window.matchMedia?.('(max-width: 1099px)').matches) setView('chat');
+    window.qmHQChat?.focus?.(task);
+  };
+
   function deferCurrent() {
     const a = current();
     if (!a || queue().length < 2) return;
@@ -440,7 +448,8 @@
         const ul = h('ul', { class: 'hq-rows' });
         for (const r of g.rows) {
           ul.append(h('li', { class: 'hq-row' },
-            h('div', { class: 'hq-row-main' }, taskLink(r.id, r.title), h('span', { class: 'hq-id', text: r.id })),
+            h('div', { class: 'hq-row-main' }, taskLink(r.id, r.title), h('span', { class: 'hq-id', text: r.id }),
+              h('button', { type: 'button', class: 'linkish hq-ask', 'aria-label': `Ask the desk about ${r.id}`, onclick: () => askAbout(r.id) }, 'Ask')),
             h('div', { class: 'hq-row-sub' }, subline(r, g.key))));
         }
         det.append(ul);
@@ -506,6 +515,8 @@
     status.className = `hq-status${state.noticeTone ? ` ${state.noticeTone}` : ''}`;
     if (!state.snap) return;
     renderTop();
+    document.body.dataset.view = state.view;
+    window.qmHQChat?.setContext?.(state.view === 'decide' ? text(current()?.task) : '');
     for (const v of ['decide', 'work', 'updates']) {
       const root = $(`view-${v}`);
       root.hidden = v !== state.view;
@@ -545,6 +556,7 @@
     if (k === 'd') return setView('decide');
     if (k === 'w') return setView('work');
     if (k === 'u') return setView('updates');
+    if (k === 'c') { e.preventDefault(); askAbout(state.view === 'decide' ? text(current()?.task) : ''); return; }
     if (k === '/' && state.view === 'work') { e.preventDefault(); $('hq-filter')?.focus(); return; }
     if (state.view !== 'decide') return;
     const a = current();
