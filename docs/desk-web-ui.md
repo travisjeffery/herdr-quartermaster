@@ -19,10 +19,15 @@ on screen. The page is installable as a PWA (`/desk/manifest.webmanifest`).
 [Desk HQ](desk-hq.md) describes each tab, the keyboard shortcuts and the
 chat.
 
-Choosing an option in Decide opens a side sheet inside `/desk` (a bottom
-sheet on narrow screens). The sheet first re-reads that exact signed decision
-link, plan, or proposal, then posts through the same target-bound passkey and
-one-time-token checks as the standalone confirmation page. Direct
+Choosing an option in Decide opens a short confirmation inside `/desk` (a
+centered dialog, or a bottom sheet on narrow screens): the chosen answer or
+what the plan or proposal will do, one line of context, and **Yes** /
+**Cancel**. The full decision text stays behind **Full decision**, and
+**Other answers…** switches a question to the full chooser. **Answer…**
+(no choice yet) opens the chooser directly. The sheet first re-reads that
+exact signed decision link, plan, or proposal, then posts through the same
+target-bound passkey and one-time-token checks as the standalone
+confirmation page. Direct
 confirmation-page links remain the fallback for notifications and
 no-JavaScript use.
 

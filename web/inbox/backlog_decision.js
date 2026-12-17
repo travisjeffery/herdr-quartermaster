@@ -249,6 +249,7 @@
   };
   const setStatus = (value) => { if (statusEl) statusEl.textContent = text(value); };
   const showText = (title, body) => {
+    dismissEl.hidden = false;
     titleEl.textContent = title;
     bodyEl.replaceChildren();
     if (body) bodyEl.append(make('pre', 'qm-backlog-text', body));
@@ -387,18 +388,63 @@
     }
   }
 
-  const mountForm = (view, path, preselect = '') => {
+  // A decision whose answer is already chosen (a choice tapped on the card,
+  // or a link bound to one answer) confirms with one line of what it will
+  // do and Yes/Cancel; the full decision text stays behind a disclosure.
+  const firstLine = (v, max = 160) => {
+    const line = text(v).split('\n').map((l) => l.trim()).find(Boolean) || '';
+    return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+  };
+  const confirmSummary = (view, preselect = '') => {
+    const options = Array.isArray(view?.options) ? view.options : [];
+    const picked = text(preselect || (view?.choice_locked ? view.choice : ''));
+    const option = picked && picked !== 'text' ? options.find((o) => text(o.number) === picked) : null;
+    if (!option) return null;
+    const task = text(view.task);
+    const label = text(option.label) || picked;
+    const context = firstLine(view.summary) || firstLine(view.text);
+    switch (view.kind) {
+      case 'plan': {
+        const digest = text(view.target).slice(0, 12);
+        return { choice: picked, title: 'Approve this plan?', effect: `Runs plan ${digest}${task ? ` for ${task}` : ''}.`, context, button: 'Approve' };
+      }
+      case 'proposal': {
+        const dismiss = (view.action || picked) === 'dismiss';
+        return { choice: picked, title: dismiss ? 'Dismiss this proposal?' : 'Approve this proposal?', effect: dismiss ? 'Dismisses the proposal; nothing changes.' : 'Applies the proposed change.', context, button: dismiss ? 'Dismiss' : 'Approve' };
+      }
+      case 'prompt':
+        return { choice: picked, title: task ? `Reply for ${task}?` : 'Reply to this prompt?', effect: `${picked}. ${label}`, context, button: `Yes, reply ${picked}` };
+      default:
+        return { choice: picked, title: task ? `Answer ${task}?` : 'Send this answer?', effect: `${picked}. ${label}`, context, button: `Yes, answer ${picked}` };
+    }
+  };
+
+  const mountForm = (view, path, preselect = '', full = false) => {
     state.view = view;
     state.path = path;
-    titleEl.textContent = view.title || 'Decision';
+    const confirm = full ? null : confirmSummary(view, preselect);
+    titleEl.textContent = confirm?.title || view.title || 'Decision';
+    dismissEl.hidden = !!confirm; // Cancel sits beside the confirm button
     bodyEl.replaceChildren();
     setStatus('');
-    if (view.text) bodyEl.append(make('pre', 'qm-backlog-text', view.text));
+    if (confirm) {
+      bodyEl.append(make('p', 'qm-backlog-effect', confirm.effect));
+      if (confirm.context) bodyEl.append(make('p', 'qm-backlog-context', confirm.context));
+    } else if (view.summary) {
+      bodyEl.append(make('p', 'qm-backlog-context', firstLine(view.summary)));
+    }
+    let details = null;
+    if (view.text) {
+      details = make('details', 'qm-backlog-details');
+      details.append(make('summary', '', 'Full decision'), make('pre', 'qm-backlog-text', view.text));
+    }
     if (view.passkey && !window.PublicKeyCredential) {
       setStatus('This browser cannot complete the passkey check, so the decision is read-only here.');
       const a = make('a', 'btn', 'Open the standalone decision page');
       a.href = path;
       bodyEl.append(a);
+      if (details) bodyEl.append(details);
+      dismissEl.hidden = false;
       dismissEl.focus();
       return;
     }
@@ -423,6 +469,27 @@
     const options = Array.isArray(view.options) ? view.options : [];
     const submits = [];
     let textArea = null;
+    let confirmActions = null;
+    if (confirm) {
+      const actions = make('div', 'qm-backlog-actions');
+      // The confirm button carries the choice itself, as the passkey binder
+      // signs the submitter's choice.
+      const yes = make('button', 'btn btn-primary qm-backlog-yes', confirm.button);
+      yes.type = 'submit';
+      yes.name = 'choice';
+      yes.value = confirm.choice;
+      const no = make('button', 'btn', 'Cancel');
+      no.type = 'button';
+      no.addEventListener('click', () => closePanel());
+      actions.append(yes, no);
+      if (!view.choice_locked && (options.length > 1 || view.free_text)) {
+        const other = make('button', 'linkish qm-backlog-other', 'Other answers…');
+        other.type = 'button';
+        other.addEventListener('click', () => mountForm(view, path, '', true));
+        actions.append(other);
+      }
+      confirmActions = actions;
+    }
     const selectChoice = () => {
       const chosen = form.querySelector('input[name="choice"]:checked')?.value || '';
       submits.forEach(({ number, button }) => { button.hidden = number !== chosen; });
@@ -445,14 +512,16 @@
       fields.append(button);
       submits.push({ number: value, button });
     };
-    options.forEach((o) => addOption(o.number, o.label, view.kind === 'plan' || view.kind === 'proposal' ? o.label : `Submit ${o.number}`));
-    if (view.free_text && view.kind === 'question' && !view.choice_locked) addOption('text', 'Free text', 'Submit free text');
-    if (!options.length) {
-      const button = make('button', 'btn btn-primary', 'Submit');
-      button.type = 'submit';
-      fields.append(button);
+    if (!confirm) {
+      options.forEach((o) => addOption(o.number, o.label, view.kind === 'plan' || view.kind === 'proposal' ? o.label : `Submit ${o.number}`));
+      if (view.free_text && view.kind === 'question' && !view.choice_locked) addOption('text', 'Free text', 'Submit free text');
+      if (!options.length) {
+        const button = make('button', 'btn btn-primary', 'Submit');
+        button.type = 'submit';
+        fields.append(button);
+      }
     }
-    if (view.free_text) {
+    if (view.free_text && !confirm) {
       const label = make('label', 'qm-backlog-field', view.kind === 'question' ? 'Details or free-text answer' : 'Text');
       const area = make('textarea');
       textArea = area;
@@ -471,6 +540,7 @@
       label.append(area);
       fields.append(label);
     }
+    if (confirmActions) fields.append(confirmActions);
 
     const panel = panelAPI(form);
     let bound = false;
@@ -506,7 +576,8 @@
       });
     }
     bodyEl.append(form);
-    selectChoice();
+    if (details) bodyEl.append(details);
+    if (!confirm) selectChoice();
     (form.querySelector('button[type="submit"]:not([hidden])') || form.querySelector('input,textarea'))?.focus();
   };
 
@@ -601,7 +672,7 @@
     void openPath(path, a, action, a.dataset.backlogChoice || '');
   }, true);
 
-  window.qmBacklogDecision = { renderQueue, openAction, openPath };
+  window.qmBacklogDecision = { renderQueue, openAction, openPath, confirmSummary };
 })();
 
 
