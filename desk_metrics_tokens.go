@@ -460,7 +460,9 @@ func (u piTokenUsage) usage() tokenUsage {
 // summary as a side call. With spans it keeps each assistant message's
 // span, from its request (message.timestamp) for its durationMs, and each
 // tool result's, its durationMs up to its timestamp, with the Layer 2 call
-// the tool call's command or code makes.
+// the tool call's command or code makes. Nothing stamped before the
+// session's header counts: a fork (rpcforksession.go) copies its source's
+// entries, stamps and usage included, and they are the source's calls.
 func readPiSessionUsage(path string, from time.Time, spans bool) (piSessionUsage, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -473,11 +475,15 @@ func readPiSessionUsage(path string, from time.Time, spans bool) (piSessionUsage
 		switch {
 		case out.ID == "" && bytes.Contains(line, []byte(`"type":"session"`)):
 			var h struct {
-				Type string `json:"type"`
-				ID   string `json:"id"`
+				Type      string    `json:"type"`
+				ID        string    `json:"id"`
+				Timestamp time.Time `json:"timestamp"`
 			}
 			if json.Unmarshal(line, &h) == nil && h.Type == "session" {
 				out.ID = h.ID
+				if h.Timestamp.After(from) {
+					from = h.Timestamp
+				}
 			}
 			return true
 		case bytes.Contains(line, []byte(`"type":"compaction"`)),
@@ -587,18 +593,19 @@ func piToolCallsLayer2(line []byte) map[string]string {
 }
 
 // fmtTokenCount prints a token count to three significant figures or so:
-// 950, 12.3k, 568M, 1.20B.
+// 950, 12.3k, 568M, 1.20B. Each bound is where the shorter form would
+// round up to the next.
 func fmtTokenCount(n float64) string {
 	switch {
-	case n < 1e3:
+	case n < 999.5:
 		return fmt.Sprintf("%.0f", n)
-	case n < 1e5:
+	case n < 99950:
 		return fmt.Sprintf("%.1fk", n/1e3)
-	case n < 1e6:
+	case n < 999500:
 		return fmt.Sprintf("%.0fk", n/1e3)
-	case n < 1e8:
+	case n < 99.95e6:
 		return fmt.Sprintf("%.1fM", n/1e6)
-	case n < 1e9:
+	case n < 999.5e6:
 		return fmt.Sprintf("%.0fM", n/1e6)
 	}
 	return fmt.Sprintf("%.2fB", n/1e9)

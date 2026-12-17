@@ -351,3 +351,37 @@ func TestDeskMetricsTokensByRoleAndSession(t *testing.T) {
 		}
 	}
 }
+
+func TestReadPiSessionUsageSkipsAForksInheritedCalls(t *testing.T) {
+	p := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	at := func(s int) time.Time { return p.Add(time.Duration(s) * time.Second) }
+	header := piFixtureHeader("fork-1", at(0))
+	header["parentSession"] = "/srv/source.jsonl"
+	path := filepath.Join(t.TempDir(), "fork.jsonl")
+	writeTokenFixture(t, path,
+		tokenFixtureLine(t, header),
+		// Copied from the source, stamps and usage included.
+		tokenFixtureLine(t, piFixtureAssistant(at(-60), at(-61), time.Second, "opus-x", tokenUsage{Input: 9, CacheRead: 900})),
+		tokenFixtureLine(t, piFixtureToolResult(at(-50), 10*time.Second, "tc0", "bash")),
+		// The fork's own call.
+		tokenFixtureLine(t, piFixtureAssistant(at(30), at(29), time.Second, "opus-x", tokenUsage{Input: 1, CacheRead: 100, Output: 2})))
+	r, err := readPiSessionUsage(path, p.Add(-time.Hour), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.ID != "fork-1" || len(r.Calls) != 1 || r.Calls[0].Usage != (tokenUsage{Input: 1, CacheRead: 100, Output: 2}) || len(r.Spans) != 1 {
+		t.Fatalf("fork read = %+v", r)
+	}
+}
+
+func TestFmtTokenCount(t *testing.T) {
+	for n, want := range map[float64]string{
+		0: "0", 999: "999", 999.6: "1.0k", 1000: "1.0k", 21500: "21.5k", 99949: "99.9k", 99950: "100k",
+		597000: "597k", 999499: "999k", 999500: "1.0M", 999999: "1.0M", 12.34e6: "12.3M", 99.95e6: "100M",
+		568e6: "568M", 999.5e6: "1.00B", 1.2e9: "1.20B",
+	} {
+		if got := fmtTokenCount(n); got != want {
+			t.Errorf("fmtTokenCount(%v) = %q, want %q", n, got, want)
+		}
+	}
+}
