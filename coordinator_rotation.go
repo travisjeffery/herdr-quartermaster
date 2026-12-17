@@ -229,6 +229,9 @@ func (s *coordinatorExec) observeRotationLocked(raw []byte, rec rpcRecord) {
 // Query Pi only at delivery boundaries or a newly settled turn. Never sample
 // cumulative usage, reuse another session's sample, or wake the model to poll.
 func (s *coordinatorExec) rotationBoundary(prompt string) bool {
+	if s.maybeRotateDisposableMain() {
+		return true
+	}
 	s.mu.Lock()
 	if !s.settledLocked() || s.meta.RotationHold != "" {
 		s.mu.Unlock()
