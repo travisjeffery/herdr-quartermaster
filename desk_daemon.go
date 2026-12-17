@@ -218,6 +218,9 @@ type deskDaemonOptions struct {
 	EndTurnAtHandoff bool
 	HandoffPoll      time.Duration
 	HandoffResult    func(Delegation) string
+	// Router answers exact commands without a model call (desk_route.go);
+	// nil sends every input to the model.
+	Router *deskRouter
 }
 
 func (o deskDaemonOptions) withDefaults() deskDaemonOptions {
@@ -289,7 +292,7 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 		SteerInput:       !cfg.Desk.QueueInput,
 		EndTurnAtHandoff: cfg.Desk.endTurnAtHandoff(),
 		HandoffResult:    deskHandoffResultFor(cfg),
-	}.withDisposable(cfg.Desk), nil
+	}.withDisposable(cfg.Desk).withRouter(cfg), nil
 }
 
 // deskDaemonEnv builds the child environment for the desk daemon: strictly
@@ -1218,6 +1221,10 @@ func (s *deskDaemon) admitInputWithMode(inputID, clientID, text string, attachme
 	gen := s.meta.Generation
 	sid := s.meta.SessionID
 	s.mu.Unlock()
+
+	if rec, ok := s.admitRouted(inputID, clientID, text, hash, mode, attachments); ok {
+		return rec, false, nil
+	}
 
 	now := time.Now().UTC()
 	rec := DeskInputRecord{
