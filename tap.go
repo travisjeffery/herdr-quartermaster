@@ -778,6 +778,7 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/messages", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskMessages)))
 	mux.HandleFunc("/desk/attachments", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskAttachments)))
 	mux.HandleFunc("/desk/attachments/", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskAttachments)))
+	mux.HandleFunc("/desk/catchup/clear", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxCatchupClear)))
 	mux.HandleFunc("/desk/rotate", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskRotate)))
 	mux.HandleFunc("/desk/ack", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAck)))
 	mux.HandleFunc("/desk/reconcile", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskReconcile)))
@@ -817,6 +818,7 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/inbox/desk/messages", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskMessages)))
 	mux.HandleFunc("/inbox/desk/attachments", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskAttachments)))
 	mux.HandleFunc("/inbox/desk/attachments/", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskAttachments)))
+	mux.HandleFunc("/inbox/catchup/clear", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxCatchupClear)))
 	mux.HandleFunc("/inbox/desk/rotate", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskRotate)))
 	mux.HandleFunc("/inbox/desk/ack", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAck)))
 	mux.HandleFunc("/inbox/desk/reconcile", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskReconcile)))
@@ -1030,10 +1032,11 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
+		backlog := r.Header.Get("Accept") == backlogFormMedia
 		if claims.Kind == tapKindQuestion {
-			s.confirmQuestion(w, token, claims, ident, r.Header.Get("Accept") == goalFormMedia)
+			s.confirmQuestion(w, token, claims, ident, r.Header.Get("Accept") == goalFormMedia, backlog)
 		} else {
-			s.confirm(w, token, claims, ident)
+			s.confirm(w, token, claims, ident, backlog)
 		}
 	case http.MethodPost:
 		// Same-origin before the form is read or the nonce spent.
@@ -1050,7 +1053,7 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 // button that answers it. A GET never spends the nonce or presses a key, so
 // a link unfurled or prefetched by a chat client answers nothing, and a
 // stale link is refused here before the operator can confirm it.
-func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity) {
+func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity, backlog bool) {
 	p, _, _, err := promptFor(s.env, c.Bead, c.Hash)
 	if err != nil {
 		s.refuse(w, http.StatusConflict, c.Bead, "the prompt is gone: "+err.Error())
@@ -1063,6 +1066,15 @@ func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, id
 	o, err := p.choose(c.Choice)
 	if err != nil {
 		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
+		return
+	}
+	if backlog {
+		if s.refuseBacklogLegacy(w, c.Kind, ident) {
+			return
+		}
+		form := backlogPromptForm(c, p, ident)
+		form.Expires = &c.Exp
+		writeGoalJSON(w, backlogFormMedia, form)
 		return
 	}
 	nonce := newTapCSPNonce()
@@ -1097,7 +1109,7 @@ func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, id
 // options. Like a prompt's confirm page, a GET spends nothing, and a stale
 // link — the bead answered, the question changed, the worker working again —
 // is refused here first.
-func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity, panel bool) {
+func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity, panel bool, backlog bool) {
 	b, q, err := beadQuestion(s.env, c.Bead)
 	if err != nil {
 		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
@@ -1169,6 +1181,16 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		}
 		data.Number = o.Number
 		data.Option = o.Label
+	}
+	if backlog {
+		if s.refuseBacklogLegacy(w, c.Kind, ident) {
+			return
+		}
+		form := backlogQuestionForm(c, q, ident)
+		form.Passkey, form.PasskeyCard = data.Passkey, data.PasskeyCard
+		form.Expires = &c.Exp
+		writeGoalJSON(w, backlogFormMedia, form)
+		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1278,6 +1300,10 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	}
 	s.invalidateInboxCache()
 	s.logf("tap: %s", msg)
+	if r.Header.Get("Accept") == backlogResultMedia {
+		writeBacklogResult(w, "answered", msg)
+		return
+	}
 	if r.Header.Get("Accept") == goalResultMedia && c.Kind == tapKindQuestion && strings.HasPrefix(c.Hash, tapPasskeyHashPrefix) {
 		w.Header().Set("X-Quartermaster-Tap-Outcome", "answered")
 		writeGoalJSON(w, goalResultMedia, map[string]string{"outcome": "answered", "message": msg})

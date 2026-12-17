@@ -19,20 +19,34 @@ import (
 // sections and change lines come from the one derived task state every
 // other view uses.
 
+type CatchupChoice struct {
+	Number      string `json:"number"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Recommended bool   `json:"recommended,omitempty"`
+	Path        string `json:"path,omitempty"`
+}
+
 type CatchupAction struct {
-	Task                string    `json:"task"`
-	Title               string    `json:"title"`
-	Kind                string    `json:"kind"` // prompt, critical, decide, run, question
-	Question            string    `json:"question,omitempty"`
-	Options             []string  `json:"options,omitempty"`
-	Recommendation      int       `json:"recommendation,omitempty"`
-	RecommendationLabel string    `json:"recommendation_label,omitempty"`
-	Class               int       `json:"class"` // -1 when the task carries no CLASS line
-	Command             string    `json:"command,omitempty"`
-	Hash                string    `json:"hash,omitempty"`
-	Evidence            string    `json:"evidence,omitempty"`
-	Answer              string    `json:"answer,omitempty"`
-	UpdatedAt           time.Time `json:"updated_at,omitzero"`
+	Task                string          `json:"task"`
+	Title               string          `json:"title"`
+	Kind                string          `json:"kind"` // prompt, plan, critical, decide, proposal, run, question
+	Question            string          `json:"question,omitempty"`
+	Options             []string        `json:"options,omitempty"`
+	Choices             []CatchupChoice `json:"choices,omitempty"`
+	Recommendation      int             `json:"recommendation,omitempty"`
+	RecommendationLabel string          `json:"recommendation_label,omitempty"`
+	Class               int             `json:"class"` // -1 when the task carries no CLASS line
+	Command             string          `json:"command,omitempty"`
+	Hash                string          `json:"hash,omitempty"`
+	Evidence            string          `json:"evidence,omitempty"`
+	Details             string          `json:"details,omitempty"`
+	Answer              string          `json:"answer,omitempty"`
+	Path                string          `json:"path,omitempty"`
+	FreeTextPath        string          `json:"free_text_path,omitempty"`
+	FreeTextMax         int             `json:"free_text_max,omitempty"`
+	Expires             time.Time       `json:"expires,omitzero"`
+	UpdatedAt           time.Time       `json:"updated_at,omitzero"`
 }
 
 type CatchupLine struct {
@@ -43,20 +57,28 @@ type CatchupLine struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-type Catchup struct {
-	At          time.Time       `json:"at"`
-	Since       time.Time       `json:"since,omitzero"`
-	Headline    string          `json:"headline"`
-	Actions     []CatchupAction `json:"actions"`
-	Decided     []string        `json:"decided"`
-	Changes     []string        `json:"changes"`
-	Running     []CatchupLine   `json:"running"`
-	ParkedCount int             `json:"parked_count"`
-	Parked      []string        `json:"parked,omitempty"`
-	Warnings    []string        `json:"warnings,omitempty"`
+type CatchupRunningGroup struct {
+	Next  string        `json:"next"`
+	Count int           `json:"count"`
+	Tasks []CatchupLine `json:"tasks"`
 }
 
-var catchupKindRank = map[string]int{"prompt": 0, "critical": 1, "decide": 2, "run": 3, "question": 4}
+type Catchup struct {
+	At            time.Time             `json:"at"`
+	Since         time.Time             `json:"since,omitzero"`
+	Headline      string                `json:"headline"`
+	Actions       []CatchupAction       `json:"actions"`
+	Decided       []string              `json:"decided"`
+	Changes       []string              `json:"changes"`
+	Running       []CatchupLine         `json:"running"`
+	RunningGroups []CatchupRunningGroup `json:"running_groups,omitempty"`
+	ParkedCount   int                   `json:"parked_count"`
+	Parked        []string              `json:"parked,omitempty"`
+	ClearPath     string                `json:"clear_path,omitempty"`
+	Warnings      []string              `json:"warnings,omitempty"`
+}
+
+var catchupKindRank = map[string]int{"prompt": 0, "plan": 1, "critical": 2, "decide": 3, "proposal": 4, "run": 5, "question": 6}
 
 func buildCatchup(d Digest, since time.Time) Catchup {
 	c := Catchup{At: d.At, Since: since, Warnings: d.Warnings}
@@ -68,12 +90,7 @@ func buildCatchup(d Digest, since time.Time) Catchup {
 		}
 		c.Actions = append(c.Actions, catchupActionFor(it))
 	}
-	slices.SortStableFunc(c.Actions, func(a, b CatchupAction) int {
-		if r := catchupKindRank[a.Kind] - catchupKindRank[b.Kind]; r != 0 {
-			return r
-		}
-		return strings.Compare(a.Task, b.Task)
-	})
+	sortCatchupActions(c.Actions)
 	if !since.IsZero() {
 		c.Decided = catchupDecidedLines(d.Auto)
 		// Digest folds the same steps into Changes as grouped autoLines; drop
@@ -97,28 +114,126 @@ func buildCatchup(d Digest, since time.Time) Catchup {
 			c.Running = append(c.Running, catchupLineFor(it))
 		}
 	}
+	if c.Actions == nil {
+		c.Actions = []CatchupAction{}
+	}
+	if c.Decided == nil {
+		c.Decided = []string{}
+	}
+	if c.Changes == nil {
+		c.Changes = []string{}
+	}
+	if c.Running == nil {
+		c.Running = []CatchupLine{}
+	}
+	c.RunningGroups = catchupRunningGroups(c.Running)
 	c.Headline = catchupHeadline(c)
 	return c
 }
 
+func sortCatchupActions(actions []CatchupAction) {
+	rank := func(kind string) int {
+		if r, ok := catchupKindRank[kind]; ok {
+			return r
+		}
+		return len(catchupKindRank)
+	}
+	slices.SortStableFunc(actions, func(a, b CatchupAction) int {
+		if r := rank(a.Kind) - rank(b.Kind); r != 0 {
+			return r
+		}
+		if a.Class != b.Class {
+			return b.Class - a.Class
+		}
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			if a.UpdatedAt.Before(b.UpdatedAt) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Task, b.Task)
+	})
+}
+
+func catchupRunningGroups(lines []CatchupLine) []CatchupRunningGroup {
+	order := map[string]int{"you": 0, "checks": 1, "reviewer": 2, "worker": 3, "external": 4, "nobody": 5}
+	byNext := map[string]*CatchupRunningGroup{}
+	for _, line := range lines {
+		next := line.Next
+		if next == "" {
+			next = "nobody"
+		}
+		g := byNext[next]
+		if g == nil {
+			g = &CatchupRunningGroup{Next: next}
+			byNext[next] = g
+		}
+		g.Count++
+		if len(g.Tasks) < 3 {
+			g.Tasks = append(g.Tasks, line)
+		}
+	}
+	out := make([]CatchupRunningGroup, 0, len(byNext))
+	for _, g := range byNext {
+		out = append(out, *g)
+	}
+	slices.SortStableFunc(out, func(a, b CatchupRunningGroup) int {
+		ra, rb := order[a.Next], order[b.Next]
+		if _, ok := order[a.Next]; !ok {
+			ra = len(order)
+		}
+		if _, ok := order[b.Next]; !ok {
+			rb = len(order)
+		}
+		if ra != rb {
+			return ra - rb
+		}
+		return strings.Compare(a.Next, b.Next)
+	})
+	return out
+}
+
 // catchupFromThreads adapts live threads (the web desk snapshot's input)
 // into the same Digest shape buildCatchup consumes, so the web desk, the
-// board, and the CLI project the one derived task state the same way. It
-// has no since-last-check cursor, so Changes and Decided stay empty there.
+// board, and the CLI project the one derived task state the same way.
 func catchupFromThreads(cfg Config, threads []Thread, snoozes SnoozeState, now time.Time) Catchup {
+	c, _ := catchupFromThreadsAt(cfg, threads, nil, snoozes, digestState{}, now)
+	return c
+}
+
+// catchupFromThreadsAt is catchupFromThreads against the web desk's own
+// last-caught-up cursor. It returns the next cursor without saving it; only
+// the explicit mark-caught-up endpoint persists that state.
+func catchupFromThreadsAt(cfg Config, threads []Thread, closed []Bead, snoozes SnoozeState, prev digestState, now time.Time) (Catchup, digestState) {
 	d := Digest{At: now, Sections: map[Section][]DigestItem{}, Total: len(threads)}
+	next := digestState{At: now, Beads: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
+	byID := map[string]Bead{}
+	prOwner := map[string]string{}
+	var open []Bead
 	for _, th := range threads {
+		byID[th.Bead.ID] = th.Bead
 		if th.Bead.Status == StatusClosed {
 			continue
 		}
+		open = append(open, th.Bead)
 		state := th.derived()
 		sec := sectionFor(state)
+		next.Beads[th.Bead.ID] = sec
+		if n := len(autoNotes(th.Bead.Notes)); n > 0 {
+			next.Auto[th.Bead.ID] = n
+		}
 		it := DigestItem{State: state, Bead: th.Bead, Section: sec, Blockers: th.Blockers, Agent: state.Agent, Stale: state.stale(now)}
 		if th.PR != nil {
 			pr := digestObservationWith(*th.PR, cfg.IgnoreChecks)
 			it.PR = &pr
 			if pr.State == "OPEN" {
 				it.OpenPRs = 1
+			}
+			if pr.URL != "" {
+				next.PRs[pr.URL] = pr
+				if _, taken := prOwner[pr.URL]; !taken {
+					prOwner[pr.URL] = th.Bead.ID
+				}
 			}
 		}
 		if sec == SecNeedsYou {
@@ -130,7 +245,49 @@ func catchupFromThreads(cfg Config, threads []Thread, snoozes SnoozeState, now t
 		}
 		d.Sections[sec] = append(d.Sections[sec], it)
 	}
-	return buildCatchup(d, time.Time{})
+	var closedSince []Bead
+	for _, b := range closed {
+		byID[b.ID] = b
+		if !prev.At.IsZero() && !b.ClosedAt.Before(prev.At) {
+			closedSince = append(closedSince, b)
+			if n := len(autoNotes(b.Notes)); n > 0 {
+				next.Auto[b.ID] = n
+			}
+		}
+	}
+	if !prev.At.IsZero() {
+		d.Changes = digestChanges(prev, next, byID, prOwner, slices.Clone(closedSince))
+		d.Auto = autoChanges(prev, append(slices.Clone(open), closedSince...))
+		d.Changes = append(d.Changes, autoLines(d.Auto)...)
+	}
+	c := buildCatchup(d, prev.At)
+	c.ClearPath = "/desk/catchup/clear"
+	return c, next
+}
+
+func catchupWebStatePath() string { return filepath.Join(stateDir(), "catchup-web-state.json") }
+
+func loadCatchupWebState() (digestState, error) {
+	var s digestState
+	b, err := os.ReadFile(catchupWebStatePath())
+	if os.IsNotExist(err) {
+		return s, nil
+	}
+	if err != nil {
+		return s, err
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		return digestState{}, err
+	}
+	return s, nil
+}
+
+func saveCatchupWebState(s digestState) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(catchupWebStatePath(), b)
 }
 
 func catchupHeadline(c Catchup) string {
