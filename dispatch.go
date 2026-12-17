@@ -1383,12 +1383,15 @@ type coordinatorCLIEnv struct {
 	focus       func(string) error
 	// closePane closes a herdr pane (a Claude Layer 2 restart).
 	closePane func(string) error
-	tail        func(int) ([]string, error)
-	wakeDesk    func([]Agent, time.Time) bool
-	getenv      func(string) string
-	getwd       func() (string, error)
-	poll        time.Duration
-	now         func() time.Time
+	// handoff records a coordinator handoff for reason; used before a
+	// transport switch closes the Herdr Layer 2.
+	handoff  func(string) (CoordinatorHandoffResult, error)
+	tail     func(int) ([]string, error)
+	wakeDesk func([]Agent, time.Time) bool
+	getenv   func(string) string
+	getwd    func() (string, error)
+	poll     time.Duration
+	now      func() time.Time
 	// check reads a finished delegation's beads and PRs when the desk
 	// session's wait ends (delegation_check.go); nil checks nothing.
 	check func(Delegation) *delegationCheck
@@ -1406,14 +1409,17 @@ func liveCoordinatorCLIEnv(cfg Config, h Herdr) coordinatorCLIEnv {
 		startTicker: func() error { return tickerStart(cfg) },
 		focus:       h.Focus,
 		closePane:   h.PaneClose,
-		tail:        tailCoordinatorExec,
-		wakeDesk:    func(agents []Agent, at time.Time) bool { return wakeDeskSession(cfg, agents, at) },
-		getenv:      os.Getenv,
-		getwd:       os.Getwd,
-		poll:        delegationDefaultPoll,
-		now:         time.Now,
-		check:       liveDelegationCheck(cfg),
-		stdin:       os.Stdin,
+		handoff: func(reason string) (CoordinatorHandoffResult, error) {
+			return recordCoordinatorSwitchHandoff(cfg, h, reason)
+		},
+		tail:     tailCoordinatorExec,
+		wakeDesk: func(agents []Agent, at time.Time) bool { return wakeDeskSession(cfg, agents, at) },
+		getenv:   os.Getenv,
+		getwd:    os.Getwd,
+		poll:     delegationDefaultPoll,
+		now:      time.Now,
+		check:    liveDelegationCheck(cfg),
+		stdin:    os.Stdin,
 	}
 }
 
@@ -1429,6 +1435,9 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 	case "restart":
 		if cfg.claudeLayer2() {
 			return restartClaudeLayer2Cmd(cfg, env, args[1:], out)
+		}
+		if switched, err := switchCoordinatorToPiRPCCmd(cfg, env, args[1:], out); switched || err != nil {
+			return err
 		}
 		return restartCoordinatorCmd(cfg, args[1:], out)
 	case "metrics":
