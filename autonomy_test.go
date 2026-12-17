@@ -604,13 +604,19 @@ func TestSpendCheck(t *testing.T) {
 		}
 	}
 
-	// Fast mode (the default) passes spends through class 7 at level 3,
-	// including over the limit and unestimated; only class 8-9 park.
+	// With no explicit task level, the automated human line passes spends
+	// through class 7; an explicit level 3 keeps its tighter bound.
 	cfg = defaultConfig()
+	f.bead.Labels = nil
 	for _, amount := range []string{"1", "501", ""} {
-		if err := spend(3, amount); err != nil {
-			t.Errorf("fast: spend %q at level 3: %v", amount, err)
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		var plainOut strings.Builder
+		if err := autonomyCmd(cfg, f.env(), []string{"check", "b-1"}, autonomyOpts{Class: -1, Action: "spend", Amount: amount}, &plainOut); err != nil {
+			t.Errorf("automated: spend %q with no explicit level: %v", amount, err)
 		}
+	}
+	if err := spend(3, "501"); !errors.Is(err, errNotAutonomous) {
+		t.Errorf("explicit level 3: spend 501: %v, want not autonomous", err)
 	}
 }
 

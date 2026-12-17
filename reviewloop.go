@@ -2073,10 +2073,9 @@ func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []str
 }
 
 // reviewRequiredGated reports whether b's review:required label holds it for
-// an independent review: only when b is strict-gated (Config.gateStrict). In
-// fast gate mode the label starts no reviewer and raises no review_needed.
+// an independent review. The review is automated, so the label always holds.
 func reviewRequiredGated(cfg Config, b Bead) bool {
-	return b.HasLabel(reviewRequiredLabel) && cfg.gateStrict(b)
+	return b.HasLabel(reviewRequiredLabel)
 }
 
 func reviewLoopEligibleRole(name string) bool {

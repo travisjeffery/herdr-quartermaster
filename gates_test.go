@@ -9,26 +9,25 @@ import (
 	"time"
 )
 
-func TestGateStrictModeAndLabel(t *testing.T) {
+func TestExplicitHumanBound(t *testing.T) {
 	for _, tc := range []struct {
-		mode  string
-		label bool
-		want  bool
+		name   string
+		mode   string
+		labels []string
+		want   bool
 	}{
-		{"", false, false},
-		{"", true, true},
-		{gateModeFast, false, false},
-		{gateModeFast, true, true},
-		{gateModeStrict, false, true},
-		{gateModeStrict, true, true},
+		{"default", "", nil, false},
+		{"legacy fast", gateModeFast, nil, false},
+		{"legacy strict mode", gateModeStrict, nil, true},
+		{"legacy strict label", "", []string{LabelGateStrict}, true},
+		{"explicit task level", "", []string{"autonomy:2"}, true},
+		{"supervised", "", []string{LabelSupervised}, true},
+		{"autonomous", "", []string{LabelAutonomous}, true},
 	} {
 		cfg := Config{Gates: GatesConfig{Mode: tc.mode}}
-		b := Bead{ID: "b-1"}
-		if tc.label {
-			b.Labels = []string{LabelGateStrict}
-		}
-		if got := cfg.gateStrict(b); got != tc.want {
-			t.Errorf("mode %q label %v: gateStrict = %v, want %v", tc.mode, tc.label, got, tc.want)
+		b := Bead{ID: "b-1", Labels: tc.labels}
+		if got := cfg.explicitHumanBound(b); got != tc.want {
+			t.Errorf("%s: explicitHumanBound = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
@@ -58,8 +57,8 @@ func TestGatesConfigLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.gateStrict(Bead{ID: "b-1"}) {
-		t.Errorf("mode = strict did not load: %+v", cfg.Gates)
+	if !cfg.explicitHumanBound(Bead{ID: "b-1"}) {
+		t.Errorf("legacy mode = strict did not load as an explicit bound: %+v", cfg.Gates)
 	}
 	write("repo = \"" + dir + "\"\n[gates]\nmode = \"loose\"\n")
 	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "[gates] mode") {
@@ -67,11 +66,12 @@ func TestGatesConfigLoad(t *testing.T) {
 	}
 }
 
-func TestFastGateLevel(t *testing.T) {
-	fast := Config{}
+func TestAutomatedLevel(t *testing.T) {
+	plain := Config{}
 	strict := Config{Gates: GatesConfig{Mode: gateModeStrict}}
 	b := Bead{ID: "b-1"}
 	labelled := Bead{ID: "b-1", Labels: []string{LabelGateStrict}}
+	explicit := Bead{ID: "b-1", Labels: []string{"autonomy:2"}}
 	s := autonomyState{}
 	broken := autonomyState{Breakers: map[string]autonomyBreaker{"b-1": {Reason: "3 failed checks"}}}
 	off := false
@@ -83,39 +83,34 @@ func TestFastGateLevel(t *testing.T) {
 		s       autonomyState
 		stopped bool
 		lvl     int
+		why     string
 		want    int
 	}{
-		{"fast raises", fast, b, s, false, 2, fastGateMaxClass},
-		{"fast keeps higher", fast, b, s, false, 8, 8},
-		{"strict mode", strict, b, s, false, 2, 2},
-		{"gate:strict label", fast, labelled, s, false, 2, 2},
-		{"autonomy off", fast, b, s, true, 2, 2},
-		{"autonomy disabled", disabled, b, s, false, 2, 2},
-		{"breaker tripped", fast, b, broken, false, 2, 2},
+		{"default raises", plain, b, s, false, 2, "", humanApprovalFloorClass},
+		{"default keeps higher", plain, b, s, false, 8, "", 8},
+		{"legacy strict mode", strict, b, s, false, 2, "", 2},
+		{"legacy strict label", plain, labelled, s, false, 2, "", 2},
+		{"explicit task level", plain, explicit, s, false, 2, "", 2},
+		{"capped level", plain, b, s, false, 2, "[autonomy] max = 2", 2},
+		{"autonomy off", plain, b, s, true, 2, "", 2},
+		{"autonomy disabled", disabled, b, s, false, 2, "", 2},
+		{"breaker tripped", plain, b, broken, false, 2, "", 2},
 	} {
-		if got, _ := tc.cfg.fastGateLevel(tc.b, tc.lvl, "", tc.s, tc.stopped); got != tc.want {
+		if got, _ := tc.cfg.automatedLevel(tc.b, tc.lvl, tc.why, tc.s, tc.stopped); got != tc.want {
 			t.Errorf("%s: level %d, want %d", tc.name, got, tc.want)
 		}
 	}
 }
 
-// Gate 1: the close verifier.
-func TestFastGateCloseSkipsVerifier(t *testing.T) {
-	f := &fakeClose{bead: noPRBead()}
-	var skipped bool
-	env := f.env()
-	env.closeWithBy = func(_, reason, _ string, verifierSkipped bool) error {
-		f.closed, skipped = reason, verifierSkipped
-		return nil
+// Gate 1: the close verifier always runs for a non-operator close.
+func TestAutomatedGateCloseRunsVerifier(t *testing.T) {
+	f := &fakeClose{bead: noPRBead(), outs: []string{failOut}}
+	err := closeBead(defaultConfig(), f.env(), "backend-ab12", "audited", "worker", io.Discard)
+	if !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.prompts) != 1 {
+		t.Fatalf("automated close: err=%v closed=%q prompts=%d, want verifier failure before close", err, f.closed, len(f.prompts))
 	}
-	if err := closeBead(defaultConfig(), env, "backend-ab12", "audited", "worker", io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	if f.closed != "audited" || !skipped || len(f.prompts) != 0 || len(f.journal) != 0 {
-		t.Fatalf("fast close: closed=%q skipped=%v prompts=%d journal=%+v", f.closed, skipped, len(f.prompts), f.journal)
-	}
-	if !hasNote(f.notes, "VERIFY: skipped [worker] fast gate mode") || !hasNote(f.notes, "AUTO: [worker L4 C3] close") {
-		t.Fatalf("notes: %q", f.notes)
+	if hasNote(f.notes, "VERIFY: skipped") {
+		t.Fatalf("automated close recorded a verifier skip: %q", f.notes)
 	}
 }
 
@@ -142,8 +137,8 @@ func TestStrictGateCloseRunsVerifier(t *testing.T) {
 	}
 }
 
-// Gate 2: review:required auto review.
-func TestFastGateReviewRequiredSkipsAutoReview(t *testing.T) {
+// Gate 2: review:required always starts its automated review.
+func TestAutomatedGateReviewRequiredStartsAutoReview(t *testing.T) {
 	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
 	run := func(t *testing.T, cfg Config, labels []string) (calls int, events []Event) {
 		t.Helper()
@@ -160,9 +155,9 @@ func TestFastGateReviewRequiredSkipsAutoReview(t *testing.T) {
 		checkReviewLoopsPass(cfg, env, []Thread{{Bead: impl, Agent: &Agent{Name: "task-auto", Status: "idle"}}}, now)
 		return calls, events
 	}
-	t.Run("fast", func(t *testing.T) {
-		if calls, events := run(t, defaultConfig(), []string{reviewRequiredLabel}); calls != 0 || len(events) != 0 {
-			t.Fatalf("fast mode held review:required: calls=%d events=%+v", calls, events)
+	t.Run("default", func(t *testing.T) {
+		if calls, _ := run(t, defaultConfig(), []string{reviewRequiredLabel}); calls != 1 {
+			t.Fatalf("default review:required: auto review calls=%d, want 1", calls)
 		}
 	})
 	t.Run("gate:strict label", func(t *testing.T) {
@@ -179,94 +174,104 @@ func TestFastGateReviewRequiredSkipsAutoReview(t *testing.T) {
 	})
 }
 
-// Gate 3: the autonomy dial for steps through class 7; class 8-9 stay gated.
-func TestFastGateDialPassesRoutineRefusesDestructive(t *testing.T) {
+// Gate 3: no human approval through class 7 unless a task carries an
+// explicit lower bound; class 8-9 stay human-gated.
+func TestAutomatedGateDialPassesRoutineRefusesDestructive(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
-	low := Bead{ID: "b-low", Status: StatusInProgress, Labels: []string{"autonomy:0"}}
+	plain := Bead{ID: "b-plain", Status: StatusInProgress}
 	for _, a := range []string{"close", "merge", "post", "dispatch", "apply", "deploy"} {
-		if auto, err := cfg.enforce(low, a, "coordinator"); err != nil || !strings.HasPrefix(auto, "AUTO: [coordinator L7 ") {
-			t.Errorf("fast %s at level 0: %q, %v", a, auto, err)
+		if auto, err := cfg.enforce(plain, a, "coordinator"); err != nil || !strings.HasPrefix(auto, "AUTO: [coordinator L7 ") {
+			t.Errorf("automated %s with no explicit level: %q, %v", a, auto, err)
 		}
 	}
-	// Class 8+ is refused in fast mode at a low level.
+	// Class 8+ is refused without the level or a lease.
 	for _, a := range []string{"delete", "secret", "loosen-settings"} {
-		if _, err := cfg.enforce(low, a, "coordinator"); !errors.Is(err, errNotAutonomous) {
-			t.Errorf("fast %s at level 0: %v, want not autonomous", a, err)
+		if _, err := cfg.enforce(plain, a, "coordinator"); !errors.Is(err, errNotAutonomous) {
+			t.Errorf("automated %s: %v, want not autonomous", a, err)
 		}
 	}
 	// A repo merge_class above 7 stays gated too.
 	gatedMerge := cfg
 	gatedMerge.Repo = "/src/guarded"
 	gatedMerge.Autonomy.MergeClass = map[string]int{"guarded": 8}
-	if _, err := gatedMerge.enforce(low, "merge", "coordinator"); !errors.Is(err, errNotAutonomous) {
-		t.Errorf("fast merge with merge_class 8: %v, want not autonomous", err)
+	if _, err := gatedMerge.enforce(plain, "merge", "coordinator"); !errors.Is(err, errNotAutonomous) {
+		t.Errorf("merge with merge_class 8: %v, want not autonomous", err)
 	}
 
 	// autonomy check: classes 6 and 7 pass, class 8 fails.
-	f := &fakeAutonomy{bead: low}
+	f := &fakeAutonomy{bead: plain}
 	check := func(c Config, o autonomyOpts) error {
-		return autonomyCmd(c, f.env(), []string{"check", low.ID}, o, io.Discard)
+		return autonomyCmd(c, f.env(), []string{"check", plain.ID}, o, io.Discard)
 	}
 	if err := check(defaultConfig(), autonomyOpts{Class: 6}); err != nil {
-		t.Errorf("fast check class 6 at level 0: %v", err)
+		t.Errorf("automated check class 6: %v", err)
 	}
 	if err := check(defaultConfig(), autonomyOpts{Class: 7}); err != nil {
-		t.Errorf("fast check class 7 at level 0: %v", err)
+		t.Errorf("automated check class 7: %v", err)
 	}
 	if err := check(defaultConfig(), autonomyOpts{Class: 8}); !errors.Is(err, errNotAutonomous) {
-		t.Errorf("fast check class 8 at level 0: %v, want not autonomous", err)
+		t.Errorf("automated check class 8: %v, want not autonomous", err)
 	}
 
-	// Strict (mode or label) keeps today's level.
+	// An explicit task level and the legacy strict inputs keep their level.
+	explicit := Bead{ID: "b-low", Status: StatusInProgress, Labels: []string{"autonomy:0"}}
+	if _, err := cfg.enforce(explicit, "close", "coordinator"); !errors.Is(err, errNotAutonomous) {
+		t.Errorf("explicit level 0 close: %v, want not autonomous", err)
+	}
 	strict := defaultConfig()
 	strict.Gates.Mode = gateModeStrict
-	if _, err := strict.enforce(low, "close", "coordinator"); !errors.Is(err, errNotAutonomous) {
-		t.Errorf("strict close at level 0: %v, want not autonomous", err)
+	if _, err := strict.enforce(explicit, "close", "coordinator"); !errors.Is(err, errNotAutonomous) {
+		t.Errorf("legacy strict close at level 0: %v, want not autonomous", err)
 	}
 	labelled := Bead{ID: "b-lab", Status: StatusInProgress, Labels: []string{"autonomy:0", LabelGateStrict}}
 	if _, err := defaultConfig().enforce(labelled, "close", "coordinator"); !errors.Is(err, errNotAutonomous) {
-		t.Errorf("gate:strict close at level 0: %v, want not autonomous", err)
+		t.Errorf("legacy strict label close at level 0: %v, want not autonomous", err)
 	}
 	f.bead = labelled
 	if err := autonomyCmd(defaultConfig(), f.env(), []string{"check", labelled.ID}, autonomyOpts{Class: 3}, io.Discard); !errors.Is(err, errNotAutonomous) {
-		t.Errorf("gate:strict check class 3 at level 0: %v, want not autonomous", err)
+		t.Errorf("legacy strict label check class 3 at level 0: %v, want not autonomous", err)
 	}
 
-	// The kill switch still stops fast mode.
+	// The kill switch still stops automated steps.
 	if err := os.WriteFile(autonomyStopPath(), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.enforce(low, "close", "coordinator"); !errors.Is(err, errNotAutonomous) {
-		t.Errorf("fast close while autonomy is off: %v, want not autonomous", err)
+	if _, err := cfg.enforce(plain, "close", "coordinator"); !errors.Is(err, errNotAutonomous) {
+		t.Errorf("automated close while autonomy is off: %v, want not autonomous", err)
 	}
 }
 
 // Gate 3, desk side: a needs_me question within class 6 is answerable for a
-// fast task at a low level, and not for a strict one.
-func TestFastGateNeedsMeGate(t *testing.T) {
+// task with no explicit bound, and not above an explicit task level.
+func TestAutomatedGateNeedsMeGate(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	b := Bead{ID: "b-q", Status: StatusNeedsMe, Labels: []string{"autonomy:1"}, Notes: structuredQuestion(5, true, false)}
+	b := Bead{ID: "b-q", Status: StatusNeedsMe, Notes: structuredQuestion(5, true, false)}
 	if g, reason, detail := evaluateNeedsMeGate(defaultConfig(), b, 6); g == nil {
-		t.Fatalf("fast: refused %s %s", reason, detail)
+		t.Fatalf("automated: refused %s %s", reason, detail)
+	}
+	b.Labels = []string{"autonomy:1"}
+	if g, reason, _ := evaluateNeedsMeGate(defaultConfig(), b, 6); g != nil || reason != needsMeGateAboveLevel {
+		t.Fatalf("explicit level 1: gate=%v reason=%q, want %q", g, reason, needsMeGateAboveLevel)
 	}
 	b.Labels = append(b.Labels, LabelGateStrict)
 	if g, reason, _ := evaluateNeedsMeGate(defaultConfig(), b, 6); g != nil || reason != needsMeGateAboveLevel {
-		t.Fatalf("gate:strict: gate=%v reason=%q, want %q", g, reason, needsMeGateAboveLevel)
+		t.Fatalf("legacy strict label: gate=%v reason=%q, want %q", g, reason, needsMeGateAboveLevel)
 	}
 }
 
-// strictGateConfig is defaultConfig with [gates] mode = "strict", for tests
-// of the verification and approval gates that fast mode skips.
+// strictGateConfig is defaultConfig with the legacy strict gate input, for
+// tests that need the autonomy dial exactly as written with no automated
+// approval floor. Verification runs in every mode now.
 func strictGateConfig() Config {
 	c := defaultConfig()
 	c.Gates.Mode = gateModeStrict
 	return c
 }
 
-// A fast-mode worker close on the real PostgreSQL store closes the task
-// without running the verifier, and a gate:strict task still runs it.
-func TestFastGateWorkerCloseSkipsVerifier(t *testing.T) {
+// A worker close on the real PostgreSQL store runs the verifier in the one
+// automated model, for a plain task and a legacy strict-labelled one alike.
+func TestAutomatedGateWorkerCloseRunsVerifier(t *testing.T) {
 	env := newStorePGTestEnv(t)
 	verifyCalls := 0
 	workerClose := func(id string) error {
@@ -275,15 +280,12 @@ func TestFastGateWorkerCloseSkipsVerifier(t *testing.T) {
 		return closeBead(env.cfg, cenv, id, "worker close", "worker", io.Discard)
 	}
 
-	fastTask := env.create(t, "fast worker close")
-	if err := workerClose(fastTask); err != nil {
-		t.Fatalf("fast worker close: %v", err)
+	plainTask := env.create(t, "plain worker close")
+	if err := workerClose(plainTask); !errors.Is(err, errVerifyFailed) || verifyCalls != 1 {
+		t.Fatalf("plain worker close err = %v, verifier calls %d; want errVerifyFailed after 1 call", err, verifyCalls)
 	}
-	if verifyCalls != 0 {
-		t.Fatalf("fast close ran the verifier %d times", verifyCalls)
-	}
-	if got := env.sql(t, "SELECT status || '/' || close_reason FROM qm_core.tasks WHERE id = '"+fastTask+"';"); got != "closed/worker close" {
-		t.Fatalf("fast close row = %q, want closed/worker close", got)
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+plainTask+"';"); got == "closed" {
+		t.Fatal("plain task closed without a verifier pass")
 	}
 
 	env.restart()
@@ -291,10 +293,10 @@ func TestFastGateWorkerCloseSkipsVerifier(t *testing.T) {
 	if err := (Beads{}).SetLabel(strictTask, LabelGateStrict, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := workerClose(strictTask); !errors.Is(err, errVerifyFailed) || verifyCalls != 1 {
-		t.Fatalf("gate:strict worker close err = %v, verifier calls %d; want errVerifyFailed after 1 call", err, verifyCalls)
+	if err := workerClose(strictTask); !errors.Is(err, errVerifyFailed) || verifyCalls != 2 {
+		t.Fatalf("legacy strict worker close err = %v, verifier calls %d; want errVerifyFailed after 2 calls", err, verifyCalls)
 	}
 	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+strictTask+"';"); got == "closed" {
-		t.Fatal("gate:strict task closed without a verifier pass")
+		t.Fatal("legacy strict task closed without a verifier pass")
 	}
 }

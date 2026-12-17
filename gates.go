@@ -2,45 +2,42 @@ package main
 
 import "fmt"
 
-// Gate mode: how much of quartermaster's verification and approval gating a
-// task goes through. Every gate that fast mode skips asks gateStrict, the one
-// place the decision is made, so the behavior is easy to audit (grep
-// gateStrict) and to remove.
+// One automated gate model. Machine verification always runs: the close
+// verifier for every non-operator close, and the automated review loop for
+// review:required. Their failures return to the worker through the bounded
+// rounds that already existed; a human is reached when verification is
+// exhausted, the evidence cannot settle the call, or a step is class 8-9.
 //
-// In fast mode (the default), for a task without the gate:strict label:
-//   - a worker or coordinator close does not run the read-only verifier
-//     (closeBead);
-//   - review:required does not auto-start a reviewer or raise review_needed
-//     (checkReviewLoopsPass, evaluateReviewItemEligibility);
-//   - the autonomy dial passes every step of class fastGateMaxClass or lower
-//     whatever the task's level (fastGateLevel, applied wherever the
-//     effective level is resolved), so routine steps don't stop for the
-//     operator.
-//
-// Classes above fastGateMaxClass (deletes and replaces, secrets, force
-// pushes, unreviewed merges, external messages, settings) keep the dial's
-// checks. The autonomy kill
-// switch, circuit breakers, budgets, the operator fence, passkeys, CSRF, task
-// ownership and lock:* resource locks are unchanged in both modes.
+// The human-approval line is separate. A task with no explicit lower bound
+// is raised to humanApprovalFloorClass for approval checks, so routine
+// reversible work does not wait for the operator. A task's own autonomy
+// level (autonomy:N, supervised, autonomous), the legacy strict inputs
+// below, a capped level, a tripped circuit breaker, and autonomy off all
+// keep the level exactly as written. Per-step checks such as gate plan,
+// budgets, required checks, ownership, and resource locks are unchanged.
 
 const (
+	// Legacy [gates] mode values. The field is still parsed so existing
+	// configs load: "fast" now names the one automated model, and
+	// "strict" is read as an explicit human bound (the dial as written).
+	// Neither value changes whether verification runs.
 	gateModeFast   = "fast"
 	gateModeStrict = "strict"
 
-	// LabelGateStrict opts one task into strict gating in fast mode.
+	// LabelGateStrict is the legacy per-task strict label. It remains an
+	// explicit human bound for approval checks; prefer autonomy:N.
 	LabelGateStrict = "gate:strict"
 
-	// fastGateMaxClass is the highest impact class fast mode passes without
-	// the dial: production additive/in-place steps (C7). Only C8 and C9 —
-	// deletes, secrets, external messages, and irreversible or unknown
-	// impact — park for the operator. Reversible work never blocks on the
-	// human by default.
-	fastGateMaxClass = 7
+	// humanApprovalFloorClass is the highest impact class that proceeds
+	// without the operator for a task with no explicit lower bound:
+	// production additive/in-place steps (C7). Only C8 and C9 park.
+	humanApprovalFloorClass = 7
 )
 
-// GatesConfig is [gates].
+// GatesConfig is the deprecated [gates] section, kept so existing configs
+// keep loading. Verification no longer reads it.
 type GatesConfig struct {
-	// Mode is "fast" (the default) or "strict".
+	// Mode is "fast" or "strict"; see the legacy constants above.
 	Mode string `toml:"mode"`
 }
 
@@ -52,22 +49,27 @@ func (g GatesConfig) validate() error {
 	return fmt.Errorf("[gates] mode %q: want %q or %q", g.Mode, gateModeFast, gateModeStrict)
 }
 
-// gateStrict reports whether b goes through every verification and approval
-// gate: [gates] mode = "strict", or b is labelled gate:strict.
-func (c Config) gateStrict(b Bead) bool {
-	return c.Gates.Mode == gateModeStrict || b.HasLabel(LabelGateStrict)
+// explicitHumanBound reports whether b keeps its written autonomy level for
+// approval checks instead of the automated floor: it carries its own level,
+// or a legacy strict input says the dial is to be read as written.
+func (c Config) explicitHumanBound(b Bead) bool {
+	if c.Gates.Mode == gateModeStrict || b.HasLabel(LabelGateStrict) {
+		return true
+	}
+	_, own := ownLevel(b)
+	return own
 }
 
-// fastGateLevel is b's effective level lvl (capped by why) raised to
-// fastGateMaxClass when fast mode applies to b. It never raises a strict
-// task, a task whose circuit breaker has tripped, or any task while autonomy
-// is off.
-func (c Config) fastGateLevel(b Bead, lvl int, why string, s autonomyState, stopped bool) (int, string) {
-	if lvl >= fastGateMaxClass || c.gateStrict(b) || c.autonomyDisabled(stopped) {
+// automatedLevel is b's effective level lvl (capped by why) raised to the
+// human-approval floor unless an explicit bound applies. It never raises a
+// capped level, a task whose circuit breaker has tripped, or any task while
+// autonomy is off.
+func (c Config) automatedLevel(b Bead, lvl int, why string, s autonomyState, stopped bool) (int, string) {
+	if lvl >= humanApprovalFloorClass || why != "" || c.explicitHumanBound(b) || c.autonomyDisabled(stopped) {
 		return lvl, why
 	}
 	if _, tripped := s.Breakers[b.ID]; tripped {
 		return lvl, why
 	}
-	return fastGateMaxClass, ""
+	return humanApprovalFloorClass, ""
 }

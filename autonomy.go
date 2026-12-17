@@ -461,8 +461,9 @@ func (c Config) beadLevel(b Bead, stopped bool) (int, string) {
 	return c.effectiveLevel(s, b, stopped, time.Now())
 }
 
-// dialLevel is b's level as the dial sets it, without fast gate mode: what
-// the board's level keys step from. Gates read beadLevel.
+// dialLevel is b's level as the dial sets it, without the automated
+// human-approval floor: what the board's level keys step from. Gates
+// read beadLevel.
 func (c Config) dialLevel(b Bead, stopped bool) (int, string) {
 	s, err := loadAutonomy()
 	if err != nil {
@@ -471,12 +472,12 @@ func (c Config) dialLevel(b Bead, stopped bool) (int, string) {
 	return c.Autonomy.level(s, b, stopped, time.Now())
 }
 
-// effectiveLevel is b's level under the dial (AutonomyConfig.level) with fast
-// gate mode applied (fastGateLevel). Every gate that compares a step's class
-// against a bead's level reads it through here.
+// effectiveLevel is b's level under the dial (AutonomyConfig.level) with
+// the automated human-approval floor applied (automatedLevel). Every gate
+// that compares a step's class against a bead's level reads it through here.
 func (c Config) effectiveLevel(s autonomyState, b Bead, stopped bool, now time.Time) (int, string) {
 	lvl, why := c.Autonomy.level(s, b, stopped, now)
-	return c.fastGateLevel(b, lvl, why, s, stopped)
+	return c.automatedLevel(b, lvl, why, s, stopped)
 }
 
 // beadAutonomy resolves b's effective level together with the autonomy state
