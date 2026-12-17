@@ -12,6 +12,10 @@ go test -buildvcs=false -count=1 -run '<filter>' .
 The root package has more than 2,000 tests. Run it with a `-run` filter while
 you work.
 
+Every pull request and every push to main runs `go vet ./...` and
+`go test ./...` on `ubuntu-latest` (`.github/workflows/test.yml`), as the
+check named "go vet + go test".
+
 ## Where test clusters live
 
 The store requires `fsync=on`, so on a disk-backed filesystem every commit in a
