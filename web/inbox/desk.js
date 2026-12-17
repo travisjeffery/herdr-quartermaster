@@ -1696,6 +1696,7 @@
       inboxMetaSeq: 0,
       deskJSONETag: '',
       lastDeskJSONRaw: '',
+      catchupHydrated: false,
       lastLiveResults: null,
       inflightMetaPromise: null,
       sectionStore: Object.create(null),
@@ -3865,6 +3866,7 @@
 
     const renderCatchupSection = (catchup) => {
       if (!catchup || !dom.catchupHeadline) return;
+      if (dom.catchupActions) state.catchupHydrated = true;
       dom.catchupHeadline.textContent = String(catchup.headline || '');
       const line = (parent, text, cls) => {
         if (!text) return;
@@ -5235,6 +5237,12 @@
       );
       if (state.handoffOverflow > 0 || needsMeta) {
         refreshDelegationMetadata(state.handoffOverflow > 0);
+      } else if (dom.catchupActions && !state.catchupHydrated) {
+        // The server renders every backlog card as a no-JS fallback. Fetch
+        // the same snapshot once on startup so it becomes the interactive
+        // one-at-a-time queue instead of leaving its links to the panel's
+        // still-empty client state.
+        refreshDelegationMetadata(false);
       } else if (hasAnyTruncatedSSRSection()) {
         ensureSectionStoreHydrated();
       }
