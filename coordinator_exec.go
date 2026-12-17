@@ -342,6 +342,10 @@ type coordinatorExecOptions struct {
 	// coordinator of its own too, keyed by the delegation, so the main pi
 	// only routes (coordinator_lanes.go).
 	UntaskedLanes bool
+	// DisposableMain starts a fresh main model session after each settled
+	// main turn (coordinator_disposable.go). It is honored only with task
+	// coordinators enabled; lanes keep running across the main switch.
+	DisposableMain bool
 	// ResumeParked starts a task coordinator for a parked delegation when
 	// inbox items arrive about its task (coordinator_lanes.go).
 	ResumeParked bool
@@ -397,13 +401,19 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 	if err != nil {
 		return coordinatorExecOptions{}, err
 	}
+	disposableMain := cfg.DelegatedConfig.DisposableMainSessions && cfg.DelegatedConfig.TaskCoordinators > 0
+	compactAt := piCompactBudget(cfg.DelegatedConfig.CompactAtTokens)
+	if disposableMain {
+		compactAt = 0
+	}
 	return coordinatorExecOptions{
 		Headroom:             cfg.DelegatedConfig.ContextHeadroom,
-		CompactAt:            piCompactBudget(cfg.DelegatedConfig.CompactAtTokens),
+		CompactAt:            compactAt,
 		SteerInbox:           !cfg.DelegatedConfig.QueueInbox,
 		TaskCoordinators:     cfg.DelegatedConfig.TaskCoordinators,
 		ResumeParked:         !cfg.DelegatedConfig.ParkedOnMain,
 		UntaskedLanes:        cfg.DelegatedConfig.UntaskedLanes,
+		DisposableMain:       disposableMain,
 		Args:                 withoutPiArg(args, "--quartermaster-coordinator"),
 		Env:                  coordinatorExecEnv(cfg),
 		Dir:                  coordinatorHome(),
@@ -482,19 +492,26 @@ type coordinatorExec struct {
 	// of the block again.
 	prefsInContext string
 	activity       uint64 // increments on Pi lifecycle changes during live preflight
-	deferredReason string
-	deferredUsage  execUsage
-	healthyTurn    bool
-	dialogs        int
-	restart        bool
-	opts           coordinatorExecOptions
-	token          string
-	transcript     *os.File // guarded by mu
-	listener       net.Listener
-	wg             sync.WaitGroup
-	stop           chan struct{}
-	stopOnce       sync.Once
-	wake           chan struct{}
+	// Disposable-main rotation state (coordinator_disposable.go): the
+	// settled-turn count already rotated away, retry backoff, and whether
+	// an in-place fresh-session switch is in flight.
+	disposableTurns    int64
+	disposableRetries  int
+	disposableRetryAt  time.Time
+	disposableRotating bool
+	deferredReason     string
+	deferredUsage      execUsage
+	healthyTurn        bool
+	dialogs            int
+	restart            bool
+	opts               coordinatorExecOptions
+	token              string
+	transcript         *os.File // guarded by mu
+	listener           net.Listener
+	wg                 sync.WaitGroup
+	stop               chan struct{}
+	stopOnce           sync.Once
+	wake               chan struct{}
 
 	mu            sync.Mutex
 	meta          coordinatorExecMeta

@@ -204,6 +204,7 @@ func runFakeCoordinatorPi() int {
 	}
 	dialogSent := false
 	flakes, recoveryRefusals, guardAsks := 0, 0, 0
+	sessionSeq := 0
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64<<10), 32<<20)
 	for sc.Scan() {
@@ -248,6 +249,33 @@ func runFakeCoordinatorPi() int {
 			emit(map[string]any{"type": "compaction_start", "reason": "manual"})
 			respond(id, typ, map[string]any{"summary": "fixture summary", "tokensBefore": 60000, "estimatedTokensAfter": 20000})
 			emit(map[string]any{"type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false})
+		case "new_session":
+			if os.Getenv("QM_FAKE_PI_NEW_SESSION_CANCEL") == "1" {
+				respond(id, typ, map[string]any{"cancelled": true})
+				continue
+			}
+			if os.Getenv("QM_FAKE_PI_NEW_SESSION_FAIL") == "1" {
+				emit(map[string]any{"type": "response", "id": id, "command": typ, "success": false, "error": "fixture new_session failed"})
+				continue
+			}
+			mu.Lock()
+			busy := streaming
+			mu.Unlock()
+			if busy {
+				emit(map[string]any{"type": "response", "id": id, "command": typ, "success": false, "error": "agent is streaming"})
+				continue
+			}
+			sessionSeq++
+			dir := arg("--session-dir")
+			if dir == "" {
+				dir = filepath.Dir(session)
+			}
+			sessionID = fmt.Sprintf("fake-%d-%d", os.Getpid(), sessionSeq)
+			session = filepath.Join(dir, fmt.Sprintf("session-%d-%d.jsonl", os.Getpid(), sessionSeq))
+			h, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": sessionID})
+			_ = os.WriteFile(session, append(h, '\n'), 0o600)
+			emit(map[string]any{"type": "session_start", "reason": "new", "sessionId": sessionID, "sessionFile": session})
+			respond(id, typ, map[string]any{"cancelled": false})
 		case "get_state":
 			if strings.HasPrefix(id, "exec-state-") {
 				if _, err := os.Stat(os.Getenv("QM_FAKE_PI_START_FAIL")); err == nil {

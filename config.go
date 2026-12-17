@@ -551,6 +551,11 @@ type DelegatedConfig struct {
 	// coordinator's supervisor asks pi to compact between turns (default
 	// 100000; negative leaves compaction to pi's own threshold).
 	CompactAtTokens int `toml:"compact_at_tokens"`
+	// DisposableMainSessions starts a fresh main background-coordinator
+	// model session after each settled main turn. It only applies when
+	// TaskCoordinators is above 0, so delegation work itself stays in the
+	// short-lived task lanes. Off by default.
+	DisposableMainSessions bool `toml:"disposable_main_sessions"`
 	// QueueInbox holds inbox updates until the background coordinator's
 	// turn settles, as before, instead of steering them into the running
 	// turn (default false: steer).

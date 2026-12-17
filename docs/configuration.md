@@ -78,6 +78,7 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # compact_at_tokens = 0   # background coordinator: compact between turns past this many context tokens (0: 100000; negative: leave it to pi)
 # queue_inbox = false     # true: hold inbox updates until the coordinator's turn ends instead of steering them into it
 # task_coordinators = 0   # pi-rpc: run up to this many task coordinators at once, one per task (0: off; at most 100; docs/design/coordinator-per-task.md)
+# disposable_main_sessions = false # true: fresh main coordinator session after each settled main turn; requires task_coordinators > 0 and disables supervisor compaction for main
 # parked_on_main = false  # true: inbox items about a task with a parked delegation go to the main coordinator instead of resuming a task coordinator for it
 # untasked_lanes = false  # true: a delegation with no task runs in a task coordinator of its own too, so the main coordinator only routes
 
