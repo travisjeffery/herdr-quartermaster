@@ -527,6 +527,32 @@ func prepareDeskDaemonStart(m *deskDaemonMeta, opts *deskDaemonOptions) error {
 	return nil
 }
 
+// deskSavedSessionUnused reports whether the recorded session provably never
+// took a turn: it came from a ready fresh rotation (or predates any recorded
+// turn), no settled turn followed its creation, and no input record names it.
+func deskSavedSessionUnused(prev deskDaemonMeta) bool {
+	if prev.SessionID == "" || prev.SessionFile == "" {
+		return false
+	}
+	if r := prev.Rotation; r != nil && r.NewSessionID == prev.SessionID {
+		if !r.Fresh || r.Result != "ready" || prev.LastTurnAt.After(r.At) {
+			return false
+		}
+	} else if !prev.LastTurnAt.IsZero() {
+		return false
+	}
+	inputs, err := listDeskInputs()
+	if err != nil {
+		return false
+	}
+	for _, in := range inputs {
+		if in.SessionID == prev.SessionID {
+			return false
+		}
+	}
+	return true
+}
+
 // serveDeskDaemon runs the supervised background desk daemon until ctx ends,
 // a client sends stop, or Pi exits unexpectedly. It holds one exclusive lease
 // across settled model-session rotations and keeps the render-only UI stream
@@ -563,6 +589,13 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 	}
 	if !opts.FreshSession && prev.SessionID != "" && prev.SessionFile == "" {
 		return errors.New("recorded desk daemon session has no file; refusing implicit fresh start")
+	}
+	if !opts.FreshSession && prev.SessionFile != "" {
+		if _, err := os.Stat(prev.SessionFile); errors.Is(err, fs.ErrNotExist) && deskSavedSessionUnused(prev) {
+			// Pi creates the session file at its first entry, so an unused
+			// fresh session has nothing to resume; begin fresh.
+			opts.FreshSession = true
+		}
 	}
 
 	stream, err := openDeskUIStream(deskDaemonUIEventsPath(), prev.StreamID)

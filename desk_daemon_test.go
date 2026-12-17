@@ -1278,6 +1278,107 @@ func TestDeskDaemonRotationCrashFencingRefusesFreshBypass(t *testing.T) {
 	}
 }
 
+// Pi does not create a session file until its first entry, so a fresh
+// rotated session that never took a turn leaves a saved session_file that
+// does not exist. Restarting must begin fresh instead of refusing to start.
+func TestDeskDaemonRestartsFreshWhenSavedSessionNeverUsed(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	rotAt := time.Now().UTC()
+	missing := filepath.Join(deskDaemonSessionsDir(), "never-used.jsonl")
+	if err := saveDeskDaemonMeta(deskDaemonMeta{
+		Backend:     rpcBackend,
+		Generation:  "gen-unused",
+		SessionID:   "sess-unused",
+		SessionFile: missing,
+		Phase:       deskDaemonPhaseIdle,
+		LastTurnAt:  rotAt.Add(-time.Second),
+		Rotation: &deskDaemonRotation{
+			ID:             "rot-unused",
+			FromGeneration: "gen-old",
+			OldSessionID:   "sess-old",
+			NewSessionID:   "sess-unused",
+			Reason:         "disposable",
+			Fresh:          true,
+			Result:         "ready",
+			At:             rotAt,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	client, _ := startTestDeskDaemon(t, env.options())
+	st, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.SessionID == "" || st.SessionID == "sess-unused" {
+		t.Fatalf("session = %q, want a fresh session", st.SessionID)
+	}
+	for _, rec := range env.readLog(t) {
+		if rec["event"] != "start" {
+			continue
+		}
+		if argv, ok := rec["argv"].([]any); ok {
+			for _, a := range argv {
+				if a == "--session" {
+					t.Fatalf("fake pi started with --session, want fresh start: %v", argv)
+				}
+			}
+		}
+	}
+}
+
+// The fresh fallback must stay narrow: a saved session that did take a turn
+// (or has an input record) still refuses to start without its file.
+func TestDeskDaemonRefusesMissingUsedSession(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	rotAt := time.Now().UTC()
+	missing := filepath.Join(deskDaemonSessionsDir(), "used-missing.jsonl")
+	meta := deskDaemonMeta{
+		Backend:     rpcBackend,
+		Generation:  "gen-used",
+		SessionID:   "sess-used",
+		SessionFile: missing,
+		Phase:       deskDaemonPhaseIdle,
+		LastTurnAt:  rotAt.Add(time.Second),
+		Rotation: &deskDaemonRotation{
+			ID:             "rot-used",
+			FromGeneration: "gen-old",
+			OldSessionID:   "sess-old",
+			NewSessionID:   "sess-used",
+			Reason:         "disposable",
+			Fresh:          true,
+			Result:         "ready",
+			At:             rotAt,
+		},
+	}
+	if err := saveDeskDaemonMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	err := serveDeskDaemon(context.Background(), env.options())
+	if err == nil || !strings.Contains(err.Error(), "start with --fresh") {
+		t.Fatalf("err = %v, want missing-session refusal", err)
+	}
+
+	// Same refusal when the only evidence of use is an input record.
+	meta.LastTurnAt = rotAt.Add(-time.Second)
+	if err := saveDeskDaemonMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveDeskInput(DeskInputRecord{
+		InputID:   "inp-used-1",
+		Text:      "hello",
+		State:     DeskInputCompleted,
+		SessionID: "sess-used",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = serveDeskDaemon(context.Background(), env.options())
+	if err == nil || !strings.Contains(err.Error(), "start with --fresh") {
+		t.Fatalf("err = %v, want missing-session refusal for input-recorded session", err)
+	}
+}
+
 func TestDeskDaemonAdmitInputDoesNotStrandOnStreamAppendFailure(t *testing.T) {
 	_ = newFakeDeskDaemonEnv(t)
 	stream, err := openDeskUIStream(deskDaemonUIEventsPath(), "")
