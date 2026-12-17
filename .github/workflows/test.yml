@@ -29,13 +29,3 @@ jobs:
       # The runner image ships PostgreSQL under /usr/lib/postgresql/*/bin, so
       # the store tests run here rather than skip (docs/testing.md).
       - run: go vet ./... && go test ./...
-
-      # TEMPORARY (removed before merge): soak the TLS test and count how
-      # often a refusal reset before its alert was read and was retried.
-      - name: Soak TestStoreTLSIntegrationMutualTLS x20
-        run: |
-          set -o pipefail
-          go test -count=20 -v -run '^TestStoreTLSIntegrationMutualTLS$' . | tee soak.log | grep -E '^(--- |ok|FAIL|PASS)'
-          echo "passes: $(grep -c -- '--- PASS: TestStoreTLSIntegrationMutualTLS' soak.log)"
-          echo "reset-then-retried attempts: $(grep -c 'refused (attempt [0-9]*): .*\(connection reset by peer\|broken pipe\)' soak.log || true)"
-          grep -E 'refused \(attempt ([2-9]|10)\)' soak.log || true
