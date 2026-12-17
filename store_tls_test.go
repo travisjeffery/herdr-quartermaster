@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -573,20 +574,46 @@ func connectWorker(ctx context.Context, t *testing.T, bundle string, edit func(*
 	return postgres.Open(openCtx, cfg)
 }
 
+// requireRefused asserts that the store refuses a connection from bundle with
+// an error naming one of wants.
+//
+// A refusal the server decides while verifying the client's certificate (a
+// revoked or untrusted one) races the client. Under TLS 1.3 the client's
+// handshake ends once it has sent its certificate, so pgx writes the startup
+// message while the server is still checking it. The server then sends its
+// alert and closes with the client's handshake tail unread, which resets the
+// connection. When the reset beats the client's write, the write fails with
+// ECONNRESET or EPIPE and the alert naming the reason is never read. That is
+// still a refusal but says nothing about why, so retry it until the reason is
+// seen. A connection that succeeds, or any other error, fails at once.
 func requireRefused(ctx context.Context, t *testing.T, what, bundle string, edit func(*postgres.Config), wants ...string) {
 	t.Helper()
-	db, err := connectWorker(ctx, t, bundle, edit)
-	if err == nil {
-		db.Close()
-		t.Fatalf("%s: connected, want refused", what)
-	}
-	t.Logf("%s: refused: %v", what, err)
-	for _, w := range wants {
-		if strings.Contains(err.Error(), w) {
-			return
+	const attempts = 10
+	var err error
+	for n := 1; n <= attempts; n++ {
+		var db *postgres.DB
+		db, err = connectWorker(ctx, t, bundle, edit)
+		if err == nil {
+			db.Close()
+			t.Fatalf("%s: connected, want refused", what)
+		}
+		t.Logf("%s: refused (attempt %d): %v", what, n, err)
+		for _, w := range wants {
+			if strings.Contains(err.Error(), w) {
+				return
+			}
+		}
+		if !hungUpBeforeReason(err) {
+			t.Fatalf("%s: refused with %v, want one of %q", what, err, wants)
 		}
 	}
-	t.Fatalf("%s: refused with %v, want one of %q", what, err, wants)
+	t.Fatalf("%s: the server hung up before naming a reason on all %d attempts (last: %v), want one of %q", what, attempts, err, wants)
+}
+
+// hungUpBeforeReason reports whether a refused connection ended in a reset
+// before the client read the server's reason (see requireRefused).
+func hungUpBeforeReason(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 func TestStoreTLSIntegrationMutualTLS(t *testing.T) {
@@ -759,22 +786,14 @@ func TestStoreTLSIntegrationMutualTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	strangerCfg, _, err := remoteWorkerStoreConfig(ctx, strangerDir, os.Getuid(), loopbackStorePolicy, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	strangerCfg.TLSConfig.RootCAs = storeTLSPool(workerCA) // trust the real server
-	// Present the foreign certificate even though the server's CA list
-	// excludes it (crypto/tls would otherwise send none).
-	strangerCert := strangerCfg.TLSConfig.Certificates[0]
-	strangerCfg.TLSConfig.Certificates = nil
-	strangerCfg.TLSConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &strangerCert, nil }
-	if db, err := postgres.Open(ctx, strangerCfg); err == nil {
-		db.Close()
-		t.Fatal("a certificate from a foreign CA was accepted")
-	} else if !strings.Contains(err.Error(), "unknown certificate authority") {
-		t.Fatalf("foreign CA refused with %v, want unknown certificate authority", err)
-	}
+	requireRefused(ctx, t, "foreign CA", strangerDir, func(c *postgres.Config) {
+		c.TLSConfig.RootCAs = storeTLSPool(workerCA) // trust the real server
+		// Present the foreign certificate even though the server's CA list
+		// excludes it (crypto/tls would otherwise send none).
+		strangerCert := c.TLSConfig.Certificates[0]
+		c.TLSConfig.Certificates = nil
+		c.TLSConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &strangerCert, nil }
+	}, "unknown certificate authority")
 	// Client-side, a bundle whose certificate the bundled CA did not sign is refused.
 	if err := writeStorePrivateFile(filepath.Join(strangerDir, storeTLSBundleCAName), caRaw); err != nil {
 		t.Fatal(err)
