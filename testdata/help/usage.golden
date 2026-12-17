@@ -80,6 +80,8 @@ Usage:
   quartermaster memory get <key> [--json]              read one stored memory by key (read-only)
   quartermaster memory set <key> <value>|list|delete <key> [--json]
                                                        write, list, or delete memories in the Postgres store
+  quartermaster catchup [--peek] [--json]              what needs you (decidable in place), what was decided
+                                                       without you, what changed since your last check, what runs
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you
   quartermaster digest [--deliver T,...] [--always] [--json]    every open bead by state, what changed since the last run;
                                                        writes digest.md, notifies when something changed or needs you

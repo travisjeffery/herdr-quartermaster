@@ -542,6 +542,7 @@ type inboxSnapshot struct {
 	Desk            *inboxDeskSummary      `json:"desk,omitempty"`
 	Autonomy        *inboxAutonomyCatalog  `json:"autonomy,omitempty"`
 	TaskIndex       *inboxTaskLinkIndex    `json:"task_index,omitempty"`
+	Catchup         *Catchup               `json:"catchup,omitempty"`
 
 	ParkedSummary string       `json:"-"`
 	CSPNonce      string       `json:"-"`
@@ -1774,6 +1775,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		ip         inboxInProgressItem
 		fleet      inboxFleetThread
 		grp        Group
+		thread     Thread
 	}
 
 	results := make([]activeRowResult, len(active))
@@ -1802,6 +1804,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 			th.OpenChildren = n
 			th = th.derive()
 		}
+		res.thread = th
 		var prog *ChildProgress
 		if p, ok := progress[b.ID]; ok && p.Total > 0 {
 			cp := p
@@ -1985,6 +1988,16 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		snap.FleetCounts.ActiveDelegations = activeD
 		snap.FleetCounts.ParkedDelegations = parkedD
 		snap.FleetCounts.RecentDelegations = recentD
+	}
+	{
+		var threads []Thread
+		for i := range results {
+			if results[i].ok {
+				threads = append(threads, results[i].thread)
+			}
+		}
+		c := catchupFromThreads(s.fullCfg, threads, snoozes, now)
+		snap.Catchup = &c
 	}
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
@@ -3230,7 +3243,31 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
     </div>
     <div class="hint">Tapping opens a live re-read confirm page before answering (one-time links expire {{fmtTime .Expires}}).</div>
   </article>
-{{end}}{{define "body_questions"}}
+{{end}}{{define "body_catchup"}}{{if .Catchup}}
+<section id="catchup">
+  <div class="sec-head"><h2>Catch-up</h2></div>
+  <p id="catchup-headline">{{.Catchup.Headline}}</p>
+  <div id="catchup-actions">
+  {{range .Catchup.Actions}}
+    <article class="card" data-catchup-task="{{.Task}}">
+      <div class="card-meta">{{template "taskBadgeLink" .Task}}<span class="tag">{{.Kind}}</span>{{if ge .Class 0}}<span class="tag">C{{.Class}}</span>{{end}}</div>
+      <div class="fleet-row-title">{{.Title}}</div>
+      {{if .Question}}<div>{{.Question}}</div>{{end}}
+      {{if .Options}}<div>{{range $i, $o := .Options}}{{if $i}} · {{end}}{{$o}}{{end}}</div>{{end}}
+      {{if gt .Recommendation 0}}<div>pick: {{.Recommendation}}{{if .RecommendationLabel}} — {{.RecommendationLabel}}{{end}}</div>{{end}}
+      {{if .Command}}<div>run: <code>{{.Command}}</code></div>{{end}}
+      {{if .Evidence}}<div>{{.Evidence}}</div>{{end}}
+      {{if .Answer}}<div><code>{{.Answer}}</code></div>{{end}}
+    </article>
+  {{end}}
+  </div>
+  <div id="catchup-running">
+  {{range .Catchup.Running}}<div>{{.Task}} · {{.State}} · next: {{.Next}}{{if .Detail}} · {{.Detail}}{{end}}</div>
+  {{end}}
+  </div>
+  {{if gt .Catchup.ParkedCount 0}}<p>{{.Catchup.ParkedCount}} parked not shown.</p>{{end}}
+</section>
+{{end}}{{end}}{{define "body_questions"}}
 <section id="questions">
   <div class="sec-head"><h2>Needs-Me Questions &amp; Cards{{if gt .Counts.ParkedQuestions 0}} — Active{{end}} ({{.Counts.Questions}})</h2></div>
   <div id="questions-filter" class="sec-filter-host" data-filter-section="questions"></div>

@@ -32,6 +32,11 @@ func renderBoard(m *board, w, hgt int) string {
 			add(style, detail)
 		}
 	}
+	if m.view == viewList {
+		if line := catchupBoardLine(m.all, m.data.Snooze, m.now()); line != "" {
+			add(ansiCyan, line)
+		}
+	}
 	if line := filterLine(m.filter); line != "" && m.view != viewGC && m.view != viewEvents && m.view != viewAnswer && m.view != viewQueue {
 		add(ansiCyan, line)
 	}

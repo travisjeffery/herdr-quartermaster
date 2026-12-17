@@ -643,8 +643,8 @@ func TestRenderFitsEightyColumns(t *testing.T) {
 	if !strings.HasPrefix(lines[0], "quartermaster · 49 open · 1 need you · by priority") {
 		t.Errorf("title = %q", lines[0])
 	}
-	if !strings.HasPrefix(lines[1], "needs you (1)") || !strings.Contains(lines[2], "bk-ask") || !strings.Contains(lines[2], "P1 ○") {
-		t.Errorf("first rows:\n%s\n%s", lines[1], lines[2])
+	if !strings.HasPrefix(lines[1], "catch-up: 1 need you") || !strings.HasPrefix(lines[2], "needs you (1)") || !strings.Contains(lines[3], "bk-ask") || !strings.Contains(lines[3], "P1 ○") {
+		t.Errorf("first rows:\n%s\n%s\n%s", lines[1], lines[2], lines[3])
 	}
 }
 

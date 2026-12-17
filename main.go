@@ -100,6 +100,8 @@ Usage:
   quartermaster memory get <key> [--json]              read one stored memory by key (read-only)
   quartermaster memory set <key> <value>|list|delete <key> [--json]
                                                        write, list, or delete memories in the Postgres store
+  quartermaster catchup [--peek] [--json]              what needs you (decidable in place), what was decided
+                                                       without you, what changed since your last check, what runs
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you
   quartermaster digest [--deliver T,...] [--always] [--json]    every open bead by state, what changed since the last run;
                                                        writes digest.md, notifies when something changed or needs you
@@ -463,6 +465,7 @@ func run(args []string) error {
 	release := fs.Bool("release", false, "stale: set each stale claim back to open")
 	deliver := fs.String("deliver", defaultDeliver(), "digest: where to send it: desktop, slack, stdout, none (comma-separated)")
 	always := fs.Bool("always", false, "digest: notify even when nothing changed and nothing needs you")
+	peekFlag := fs.Bool("peek", false, "catchup: do not advance the since-last-check cursor")
 	compactFlag := fs.Bool("compact", false, "context: compact output under 4KB")
 	sectionFlag := &sectionList{}
 	fs.Var(sectionFlag, "section", "context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)")
@@ -667,6 +670,11 @@ func run(args []string) error {
 		return showCmd(cfg.readBeads().Show, pos, *jsonFlag, os.Stdout)
 	case "memory":
 		return memoryCLI(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *jsonFlag) // task_cmd.go
+	case "catchup":
+		if len(pos) > 0 {
+			return fmt.Errorf("usage: quartermaster catchup [--peek] [--json]")
+		}
+		return runCatchup(cfg, *jsonFlag, *peekFlag, os.Stdout)
 	case "report":
 		now := time.Now()
 		since, err := parseSince(*sinceFlag, now)
