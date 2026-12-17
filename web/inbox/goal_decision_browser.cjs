@@ -22,6 +22,7 @@ lines.once('line', async seedLine => {
   try {
     const mobile = process.argv[2].endsWith('mobile');
     const attention = process.argv[2].startsWith('attention');
+    const backlog = process.argv[2].startsWith('backlog');
     browser = await chromium.launch({
       executablePath: process.env.CHROMIUM || undefined,
       args: ['--host-resolver-rules=MAP * ~NOTFOUND']
@@ -61,12 +62,22 @@ lines.once('line', async seedLine => {
         signCount: 0
       }
     });
-    let answers = 0, challenges = 0;
+    let answers = 0, challenges = 0, clears = 0, lastRoute = 'none';
     const closeAttempts = [];
-    const safePost = new Set(['/desk/tasks/resolve', '/desk/auth/assertion/options']);
+    const safePost = new Set(['/desk/tasks/resolve', '/desk/auth/assertion/options', '/desk/catchup/clear']);
     await page.route('**/*', async route => {
       const req = route.request(), url = new URL(req.url());
       if (url.origin !== seed.origin) return route.abort();
+      if (url.pathname === '/desk/activity/sessions/stream') {
+        // The pipe harness is request/response only. A finite SSE greeting
+        // lets the panel fall back to polling instead of occupying the one
+        // synchronous fixture request loop for the stream's lifetime.
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/event-stream; charset=utf-8',
+          body: 'retry: 5000\n\n'
+        });
+      }
       if (req.method() === 'POST') {
         // No Close request ever reaches a writer. Only the marked answer
         // goes through the canonical handler on the disposable fixture.
@@ -82,16 +93,25 @@ lines.once('line', async seedLine => {
           return route.abort();
         }
         if (url.pathname === '/desk/auth/assertion/options') challenges++;
+        if (url.pathname === '/desk/catchup/clear') clears++;
       }
       const headers = await req.allHeaders();
       delete headers['accept-encoding'];
+      if (backlog && req.method() === 'POST' && url.pathname.startsWith('/tap/')) lastRoute = 'tap start';
+      if (backlog && url.pathname === '/desk.json') lastRoute = 'desk start';
       const res = await rpc({
         method: req.method(),
         path: url.pathname + url.search,
         headers,
         body: req.postData() || ''
       });
+      if (backlog && req.method() === 'POST' && url.pathname.startsWith('/tap/')) {
+        lastRoute = `tap ${res.status} ${res.headers?.['X-Quartermaster-Tap-Outcome'] || 'no outcome'}`;
+      }
+      if (backlog && url.pathname === '/desk.json') lastRoute = 'desk response';
       await route.fulfill(res);
+      if (backlog && req.method() === 'POST' && url.pathname.startsWith('/tap/')) lastRoute += ' fulfilled';
+      if (backlog && url.pathname === '/desk.json') lastRoute = 'desk fulfilled';
     });
     phase = 'initial activity';
     const route = `/desk?scope=${attention ? 'attention' : 'all'}&order=created-asc#activity`;
@@ -108,6 +128,127 @@ lines.once('line', async seedLine => {
                 n => /\/tap\/|webauthn_(assertion|challenge)|data-webauthn-token/.test(
                     n.outerHTML))),
         false);
+    if (backlog) {
+      phase = 'backlog queue progress';
+      const queue = page.locator('#catchup-actions');
+      const progress = queue.locator('.catchup-progress');
+      await queue.scrollIntoViewIfNeeded();
+      await progress.waitFor();
+      phase = 'backlog queue total';
+      const initialProgress = await progress.innerText();
+      const totalMatch = initialProgress.match(/of (\d+) in queue/);
+      assert.ok(totalMatch);
+      const initialTotal = Number(totalMatch[1]);
+      assert.ok(initialTotal >= 2);
+      const current = () => queue.locator('.catchup-current');
+      const selectSample = async () => {
+        phase = 'backlog queue read current';
+        const currentTask = await current().getAttribute('data-catchup-task');
+        if (currentTask === 'sample-choice') return;
+        phase = 'backlog queue open list';
+        const list = queue.locator('details.catchup-queue-list');
+        if (!(await list.evaluate(e => e.open))) await list.locator('summary').click();
+        phase = 'backlog queue choose sample';
+        await list.locator('button[data-catchup-task="sample-choice"]').click();
+        phase = 'backlog queue confirm sample';
+        assert.equal(await current().getAttribute('data-catchup-task'), 'sample-choice');
+      };
+      phase = 'backlog queue select sample';
+      await selectSample();
+      phase = 'backlog later navigation';
+      await current().getByRole('button', {name: 'Later', exact: true}).click();
+      assert.notEqual(await current().getAttribute('data-catchup-task'), 'sample-choice');
+      await selectSample();
+
+      phase = 'backlog side sheet';
+      await current().getByRole('link', {name: /^2\. Alpine/}).click();
+      const sheet = page.locator('dialog.qm-backlog-decision');
+      await sheet.waitFor();
+      const submit = sheet.getByRole('button', {name: 'Submit 2', exact: true});
+      await submit.waitFor();
+      phase = 'backlog side sheet route';
+      assert.equal(
+          await page.evaluate(() => location.pathname + location.search + location.hash), route);
+      phase = 'backlog side sheet choice';
+      assert.equal(await sheet.locator('input[name="choice"][value="2"]').isChecked(), true);
+      phase = 'backlog side sheet text';
+      assert.match(await sheet.locator('pre').innerText(), /Which cover should the sample use\?/);
+      phase = 'backlog side sheet geometry';
+      const sheetBox = await sheet.boundingBox(), viewport = page.viewportSize();
+      if (process.env.GOAL_DECISION_ARTIFACT_DIR) {
+        await page.screenshot({
+          path: path.join(
+              process.env.GOAL_DECISION_ARTIFACT_DIR,
+              mobile ? 'backlog-mobile.png' : 'backlog-desktop.png'),
+          animations: 'disabled'
+        });
+      }
+      if (mobile) {
+        assert.ok(Math.abs(sheetBox.y + sheetBox.height - viewport.height) < 2);
+        assert.ok(Math.abs(sheetBox.width - viewport.width) < 2);
+      } else {
+        assert.ok(Math.abs(sheetBox.x + sheetBox.width - viewport.width) < 2);
+        assert.ok(Math.abs(sheetBox.height - viewport.height) < 2);
+      }
+      await sheet.locator('textarea[name="text"]').fill('Use the captioned sample.');
+      phase = 'backlog cancel verification';
+      await submit.click();
+      await sheet.getByRole('button', {name: 'Change answer', exact: true}).click();
+      assert.equal(answers, 0);
+      assert.equal((await rpc({control: 'state'})).spends, 0);
+      phase = 'backlog passkey submit again';
+      await submit.click();
+      phase = 'backlog passkey verify prompt';
+      const verify = sheet.getByRole('button', {name: /Verify with passkey: Submit 2/});
+      await verify.waitFor();
+      phase = 'backlog passkey verify click';
+      await verify.click();
+      phase = 'backlog passkey recorded';
+      try {
+        await sheet.getByText('Decision recorded', {exact: true}).waitFor();
+      } catch (err) {
+        if (process.env.GOAL_DECISION_ARTIFACT_DIR) {
+          await page.screenshot({path: path.join(process.env.GOAL_DECISION_ARTIFACT_DIR, 'backlog-passkey-timeout.png'), animations: 'disabled'});
+        }
+        phase = `backlog recorded ${lastRoute}`;
+        throw err;
+      }
+      assert.equal(answers, 1);
+      assert.equal(challenges, 2);
+      assert.equal((await rpc({control: 'state'})).recorded, true);
+      await page.waitForFunction(total => {
+        const p = document.querySelector('#catchup-actions .catchup-progress');
+        return p && p.textContent.includes(`of ${total} in queue`) &&
+            p.textContent.includes('1 cleared this session');
+      }, initialTotal - 1);
+      assert.notEqual(await current().getAttribute('data-catchup-task'), 'sample-choice');
+      await sheet.getByRole('button', {name: 'Close', exact: true}).click();
+      assert.equal(await sheet.evaluate(e => e.open), false);
+
+      phase = 'backlog mark caught up click';
+      const clear = page.locator('#catchup-clear');
+      await clear.scrollIntoViewIfNeeded();
+      await clear.click();
+      phase = 'backlog mark caught up state';
+      let caughtUp = false;
+      for (let i = 0; i < 50 && !caughtUp; i++) {
+        caughtUp = (await rpc({control: 'state'})).caught_up === true;
+        if (!caughtUp) await page.waitForTimeout(100);
+      }
+      assert.equal(caughtUp, true);
+      phase = 'backlog mark caught up refresh';
+      await page.waitForFunction(() => {
+        const button = document.querySelector('#catchup-clear');
+        return button && !button.disabled &&
+            !(document.querySelector('#catchup-changes')?.textContent.trim()) &&
+            !(document.querySelector('#catchup-decided')?.textContent.trim());
+      });
+      assert.equal(clears, 1);
+      assert.equal(
+          await page.evaluate(() => location.pathname + location.search + location.hash), route);
+      assert.deepEqual(errors, []);
+      return;
+    }
     phase = 'ordinary refusal';
     const ordinary = page.locator('[data-goal-row="sample-legacy"] button[data-kind="decision"]');
     await ordinary.focus();

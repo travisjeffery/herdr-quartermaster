@@ -57,7 +57,7 @@
 .catchup-queue-item[aria-current="true"]{border-color:var(--accent);background:var(--accent-bg)}
 .catchup-history{margin:.65rem 0}.catchup-history summary{cursor:pointer;font-weight:650}.catchup-history div{font-size:.86rem;margin:.25rem 0}
 .catchup-running-group{margin:.55rem 0}.catchup-running-group strong{text-transform:capitalize}
-.qm-backlog-decision{box-sizing:border-box;color:var(--text);background:var(--surface);border:1px solid var(--border);padding:1rem;width:min(32rem,100vw);height:100dvh;max-height:none;margin:0 0 0 auto;border-radius:0;overflow:auto;overscroll-behavior:contain;box-shadow:-12px 0 36px #0003}
+.qm-backlog-decision{box-sizing:border-box;color:var(--text);background:var(--surface);border:1px solid var(--border);padding:1rem;width:min(32rem,100vw);max-width:none;height:100dvh;max-height:none;margin:0 0 0 auto;border-radius:0;overflow:auto;overscroll-behavior:contain;box-shadow:-12px 0 36px #0003}
 .qm-backlog-decision::backdrop{background:#17232c52}
 .qm-backlog-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;position:sticky;top:-1rem;background:var(--surface);padding:.25rem 0 .75rem;z-index:1}
 .qm-backlog-text{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;background:var(--surface-alt);border:1px solid var(--border);border-radius:.55rem;padding:.7rem}

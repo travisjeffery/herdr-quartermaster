@@ -88,6 +88,19 @@ test('backlog queue shows one decision, choices, progress, and later navigation'
   assert.match(root.textContent, /1 of 2 in queue/);
   assert.match(root.textContent, /Second decision/);
   assert.match(root.textContent, /Approve checked plan abc\?/);
+
+  const firstInQueue = findAll(root, (el) => el.tagName === 'BUTTON' && el.dataset.catchupTask === 't-first')[0];
+  assert.ok(firstInQueue);
+  firstInQueue.click();
+  assert.match(root.textContent, /2 of 2 in queue/);
+  assert.match(root.textContent, /First decision/);
+  assert.doesNotMatch(root.textContent, /Approve checked plan abc\?/);
+
+  const previous = findAll(root, (el) => el.tagName === 'BUTTON' && el.textContent === 'Previous')[0];
+  assert.ok(previous);
+  previous.click();
+  assert.match(root.textContent, /1 of 2 in queue/);
+  assert.match(root.textContent, /Second decision/);
 });
 
 test('backlog queue has an explicit caught-up state', () => {

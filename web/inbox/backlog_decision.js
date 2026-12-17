@@ -15,6 +15,7 @@
     anchor: null,
     abort: null,
     posting: false,
+    sending: false,
     view: null,
     path: '',
     action: null,
@@ -117,7 +118,7 @@
     if (state.index > 0) {
       const prev = make('button', 'btn btn-sm', 'Previous');
       prev.type = 'button';
-      prev.addEventListener('click', () => { state.index--; state.focusCurrent = true; renderQueue(root, catchup); });
+      prev.addEventListener('click', () => { state.index--; state.currentID = ''; state.focusCurrent = true; renderQueue(root, catchup); });
       nav.append(prev);
     }
     if (state.actions.length > 1) {
@@ -141,8 +142,10 @@
       state.actions.forEach((item, i) => {
         const b = make('button', 'catchup-queue-item', `${i + 1}. ${item.title || item.task}`);
         b.type = 'button';
+        b.dataset.catchupTask = text(item.task);
+        b.dataset.catchupKind = text(item.kind);
         b.setAttribute('aria-current', i === state.index ? 'true' : 'false');
-        b.addEventListener('click', () => { state.index = i; state.focusCurrent = true; renderQueue(root, catchup); });
+        b.addEventListener('click', () => { state.index = i; state.currentID = ''; state.focusCurrent = true; renderQueue(root, catchup); });
         details.append(b);
       });
       root.append(details);
@@ -176,6 +179,7 @@
       state.abort?.abort();
       state.abort = null;
       state.posting = false;
+      state.sending = false;
       state.anchor?.focus?.();
     });
     document.body.append(dialog);
@@ -273,20 +277,31 @@
   });
 
   async function sendForm(form, submitter) {
-    if (state.posting) return;
+    // The passkey binder marks the panel busy (posting) before it calls
+    // submit, so the POST itself needs its own in-flight guard.
+    if (state.sending) return;
     const view = state.view;
     const path = state.path;
     const ordered = orderedActions();
     const at = state.action ? ordered.findIndex((a) => actionID(a) === actionID(state.action)) : -1;
     const next = at >= 0 ? ordered.slice(at + 1).find(Boolean) || ordered.find((a) => actionID(a) !== actionID(state.action)) : null;
+    state.sending = true;
     state.posting = true;
     dismissEl.disabled = true;
     setStatus('Working…');
+    // A disabled fieldset keeps the passkey ceremony from being edited, but
+    // FormData omits disabled controls. Re-enable it only for the synchronous
+    // snapshot of the exact fields the assertion was bound to.
+    const fieldset = form.querySelector('fieldset');
+    const fieldsetDisabled = !!fieldset?.disabled;
+    if (fieldsetDisabled) fieldset.disabled = false;
+    const body = new URLSearchParams(new FormData(form, submitter));
+    if (fieldsetDisabled) fieldset.disabled = true;
     try {
       const response = await window.fetch(form.action, {
         method: 'POST',
         headers: { Accept: RESULT_MEDIA },
-        body: new URLSearchParams(new FormData(form, submitter)),
+        body,
         redirect: 'manual',
       });
       const outcome = response.headers.get('x-quartermaster-tap-outcome') || '';
@@ -297,6 +312,7 @@
       }
       if (!response.ok || !['answered', 'approved', 'dismissed'].includes(outcome)) throw new Error('unconfirmed');
       state.cleared++;
+      state.sending = false;
       state.posting = false;
       dismissEl.disabled = false;
       removeAnsweredCards(path, view);
@@ -312,6 +328,7 @@
         dismissEl.focus();
       }
     } catch {
+      state.sending = false;
       state.posting = false;
       dismissEl.disabled = false;
       showText('No confirmed outcome', view?.text || '');
@@ -500,6 +517,9 @@
       if (!response.ok || response.headers.get('x-quartermaster-tap-outcome') !== 'caught_up') throw new Error('clear failed');
       await window.qmDeskRefreshCatchup?.();
     } catch {
+      // The button below is re-enabled either way: on failure so the operator
+      // can retry, and on success so later changes can be marked caught up.
+    } finally {
       button.disabled = false;
     }
   };
