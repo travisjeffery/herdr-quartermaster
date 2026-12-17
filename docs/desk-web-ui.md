@@ -8,6 +8,12 @@ external CDN, font, script, or stylesheet dependencies. It serves **Desk Chat** 
 
 Desktop has Split, Chat and Activity layouts and a collapsible navigation sidebar (docked at 1360px, a drawer below). On phones, the bottom navigation offers Desk, Activity and an Attention needed shortcut. Activity replaces the separate Fleet and Needs You views. Its filters preserve the existing decision cards, confirmation paths, delegation results and stale triage actions. Task titles open full detail. The [Activity guide](goal-activity.md) describes bookmark compatibility, event coverage and sorting, with synthetic desktop/mobile previews.
 
+## Catch-up backlog
+
+The Catch-up section is an ordered clearing queue rather than a second copy of every decision card. It shows one needs-you item at a time with its question, evidence, recommendation, class, and choices; **Later** moves it behind the rest of the queue for this browser session, and the queue list can jump to any item. Choosing an option opens a side sheet inside `/desk` (a bottom sheet on narrow screens). The sheet first re-reads that exact signed decision link, plan, or proposal, then posts through the same target-bound passkey and one-time-token checks as the standalone confirmation page. A confirmed result removes the item and offers the next decision without leaving `/desk`; an unconfirmed outcome closes the form instead of retrying. Direct confirmation-page links remain the fallback for notifications and no-JavaScript use.
+
+**Decided without you** and **Changes** use a web-only cursor in `catchup-web-state.json`. Viewing them does not advance the cursor; **Mark caught up** does. Running work is grouped by who owns the next step, with only the count and first examples in Catch-up; the detailed Activity sections below remain the full record.
+
 ## Desk Web UI, API, and backwards-compatible `/inbox` routes
 
 The primary Web UI, PWA assets, confirmation pages, and streaming desk chat
@@ -37,8 +43,9 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `POST /desk/autonomy/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/autonomy` call (bound to exact `bead`, `action`, `level`, `lease_duration`, and `resume_coordinator`). |
 | `POST /desk/close` | Human-gated inline task close (`{"bead": "<id>", "reason": "<non-empty reason>"}`). Validates an existing non-closed task ID (refusing Layer 2 targets) and non-empty bounded reason (up to 500 characters), requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion, closes via the human operator path with audit provenance notes, and archives obsolete stale-triage inbox entries for that task. |
 | `POST /desk/close/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/close` call (cryptographically bound to exact `bead` and normalized `reason` SHA-256). |
-| `GET`/`POST /desk/plan/<digest>` | Read-only plan confirmation page and same-origin, nonce-protected approval POST. |
-| `GET`/`POST /desk/distill/<id>/<action>` | Read-only distill proposal review page and same-origin, nonce-protected approve/dismiss POST. |
+| `GET`/`POST /desk/plan/<digest>` | Read-only plan confirmation page and same-origin, nonce-protected approval POST. An in-page backlog panel can negotiate the same handler as JSON with `Accept: application/vnd.quartermaster.backlog-form+json` on GET and `application/vnd.quartermaster.backlog-result+json` on POST. |
+| `GET`/`POST /desk/distill/<id>/<action>` | Read-only distill proposal review page and same-origin, nonce-protected approve/dismiss POST. The same backlog panel media types return the live form/result as JSON. |
+| `POST /desk/catchup/clear` | Explicitly advances only the web Catch-up since-last-check cursor after rebuilding the current snapshot. It does not answer or change any task. |
 | `GET`/`HEAD /desk/manifest.webmanifest` | Embedded PWA web app manifest (`start_url: "/desk"`, `scope: "/desk"`, `display: "standalone"`, icon `/desk/icon.svg`). |
 | `GET`/`HEAD /desk/icon.svg` | Embedded vector app icon. |
 | `POST /desk/auth/login/options`, `POST /desk/auth/login/verify` | Opt-in self-host HTTPS W3C WebAuthn unlock challenge and assertion verification; sets ephemeral in-memory `__Host-qm_desk_session` cookie. |

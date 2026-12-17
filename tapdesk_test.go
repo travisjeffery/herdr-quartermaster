@@ -1514,6 +1514,18 @@ func TestTapDeskTriageActionsUnitSuite(t *testing.T) {
 	}
 }
 
+func TestTapDeskBacklogDecisionUnitSuite(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "backlog_decision_test.mjs"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web/inbox/backlog_decision_test.mjs failed: %v\n%s", err, string(out))
+	}
+}
+
 func TestTapDeskSidebarUnitSuite(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {

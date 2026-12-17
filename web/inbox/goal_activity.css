@@ -43,3 +43,29 @@
 .ga-decision [hidden]{display:none!important}
 @supports(position-area:bottom){@media(min-width:960px){.ga-decision{position:fixed;position-anchor:--goal-decision;inset:auto;position-area:span-all right;position-try-fallbacks:flip-inline;position-try-order:most-width;align-self:safe center;width:min(29rem,calc(100% - 1rem));margin:.4rem;max-height:calc(100dvh - 2rem)}}}
 @media(max-width:640px){.ga-decision{position:fixed;inset:auto 0 0;margin:0;width:100%;max-width:none;max-height:86dvh;border-radius:1rem 1rem 0 0;padding:1rem 1rem calc(1rem + env(safe-area-inset-bottom))}.ga-decision-head button,.ga-decision fieldset label{min-height:2.75rem}}
+/* Backlog queue and in-page decision sheet. The sheet stays on the right on
+   wide screens and becomes a bottom sheet on narrow screens. */
+.catchup-toolbar{display:flex;align-items:flex-start;justify-content:space-between;gap:.75rem;flex-wrap:wrap}
+.catchup-progress,.catchup-group-note{font-size:.82rem;color:var(--muted);margin:.45rem 0}
+.catchup-clear-state{padding:.8rem;border:1px solid var(--border);border-radius:.6rem;background:var(--ok-bg);color:var(--ok);font-weight:650}
+.catchup-current{border-color:var(--accent)}
+.catchup-question{white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0}
+.catchup-nav{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.7rem}
+.catchup-queue-list{margin-top:.6rem}
+.catchup-queue-list summary{cursor:pointer;font-weight:650;padding:.35rem 0}
+.catchup-queue-item{display:block;width:100%;text-align:left;margin:.25rem 0;padding:.5rem .65rem;border:1px solid var(--border);border-radius:.5rem;background:var(--surface);color:var(--text);cursor:pointer}
+.catchup-queue-item[aria-current="true"]{border-color:var(--accent);background:var(--accent-bg)}
+.catchup-history{margin:.65rem 0}.catchup-history summary{cursor:pointer;font-weight:650}.catchup-history div{font-size:.86rem;margin:.25rem 0}
+.catchup-running-group{margin:.55rem 0}.catchup-running-group strong{text-transform:capitalize}
+.qm-backlog-decision{box-sizing:border-box;color:var(--text);background:var(--surface);border:1px solid var(--border);padding:1rem;width:min(32rem,100vw);height:100dvh;max-height:none;margin:0 0 0 auto;border-radius:0;overflow:auto;overscroll-behavior:contain;box-shadow:-12px 0 36px #0003}
+.qm-backlog-decision::backdrop{background:#17232c52}
+.qm-backlog-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;position:sticky;top:-1rem;background:var(--surface);padding:.25rem 0 .75rem;z-index:1}
+.qm-backlog-text{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;background:var(--surface-alt);border:1px solid var(--border);border-radius:.55rem;padding:.7rem}
+.qm-backlog-status{font-size:.85rem;color:var(--muted);min-height:1.2em}
+.qm-backlog-form fieldset{border:0;padding:0;margin:0;min-width:0}
+.qm-backlog-choice{display:flex;gap:.55rem;align-items:flex-start;min-height:2.75rem;padding:.45rem 0;font-weight:600}
+.qm-backlog-field{display:block;font-weight:650;margin:.75rem 0}
+.qm-backlog-field textarea{box-sizing:border-box;width:100%;margin-top:.35rem;padding:.6rem;border:1px solid var(--border);border-radius:.5rem;background:var(--surface);color:var(--text);font:inherit}
+.qm-backlog-submit{display:block;width:100%;min-height:2.75rem;margin:.35rem 0 .7rem}
+.qm-backlog-decision [hidden]{display:none!important}
+@media(max-width:640px){.qm-backlog-decision{position:fixed;inset:auto 0 0;width:100%;height:auto;max-height:88dvh;margin:0;border-radius:1rem 1rem 0 0;padding:1rem 1rem calc(1rem + env(safe-area-inset-bottom));box-shadow:0 -12px 36px #0003}.qm-backlog-head{top:-1rem}}

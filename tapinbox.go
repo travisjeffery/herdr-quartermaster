@@ -996,7 +996,7 @@ func (s *tapServer) handleInboxPlan(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		s.confirmPlan(w, ref, ident)
+		s.confirmPlan(w, ref, ident, r.Header.Get("Accept") == backlogFormMedia)
 	case http.MethodPost:
 		// Same-origin before the form is read or the nonce spent.
 		if !s.requireSameOriginPost(w, r, "") {
@@ -1008,7 +1008,7 @@ func (s *tapServer) handleInboxPlan(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIdentity) {
+func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIdentity, backlog bool) {
 	now := s.now()
 	p, digest, err := loadPlan(ref)
 	if err != nil {
@@ -1031,9 +1031,18 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 		s.refuse(w, http.StatusConflict, p.Bead, fmt.Sprintf("plan %s is not awaiting approval (%s)", short(digest), reason))
 		return
 	}
+	if backlog && s.refuseBacklogLegacy(w, "plan", ident) {
+		return
+	}
 	tok, claims, err := mintPlanTapToken(s.secret, digest, p.Bead, ident.Device, now)
 	if err != nil {
 		s.refuse(w, http.StatusInternalServerError, p.Bead, "could not mint approval token: "+err.Error())
+		return
+	}
+	if backlog {
+		form := backlogPlanForm(item, tok, ident)
+		form.Expires = &claims.Exp
+		writeGoalJSON(w, backlogFormMedia, form)
 		return
 	}
 	nonce := newTapCSPNonce()
@@ -1180,6 +1189,10 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	}
 	s.invalidateInboxCache()
 	s.logf("tap: %s", strings.TrimSpace(msg))
+	if r.Header.Get("Accept") == backlogResultMedia {
+		writeBacklogResult(w, "approved", strings.TrimSpace(msg))
+		return
+	}
 	var buf bytes.Buffer
 	data := struct {
 		Digest   string
@@ -1238,7 +1251,7 @@ func (s *tapServer) handleInboxDistill(w http.ResponseWriter, r *http.Request) {
 	id, action := parts[0], parts[1]
 	switch r.Method {
 	case http.MethodGet:
-		s.confirmDistill(w, id, action, ident)
+		s.confirmDistill(w, id, action, ident, r.Header.Get("Accept") == backlogFormMedia)
 	case http.MethodPost:
 		// Same-origin before the form is read or the nonce spent.
 		if !s.requireSameOriginPost(w, r, "") {
@@ -1250,7 +1263,7 @@ func (s *tapServer) handleInboxDistill(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ident tapIdentity) {
+func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ident tapIdentity, backlog bool) {
 	now := s.now()
 	store, _, err := loadDistillStore()
 	if err != nil {
@@ -1273,9 +1286,22 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 		dEnv := s.distillEnvForTap()
 		canApplyCfg, applyNote = verifierAllowConfigEligible(dEnv.cfgPath())
 	}
-	tok, claims, err := mintDistillTapToken(s.secret, p.ID, action, distillTapBindingHash(p, canApplyCfg), ident.Device, now)
+	if backlog && s.refuseBacklogLegacy(w, "proposal", ident) {
+		return
+	}
+	bindingHash := distillTapBindingHash(p, canApplyCfg)
+	tok, claims, err := mintDistillTapToken(s.secret, p.ID, action, bindingHash, ident.Device, now)
 	if err != nil {
 		s.refuse(w, http.StatusInternalServerError, "", "could not mint proposal token: "+err.Error())
+		return
+	}
+	if backlog {
+		form := backlogDistillForm(s.buildDistillInboxItem(p), bindingHash, action, tok, ident)
+		if applyNote != "" {
+			form.Text += "\n\n" + applyNote
+		}
+		form.Expires = &claims.Exp
+		writeGoalJSON(w, backlogFormMedia, form)
 		return
 	}
 	nonce := newTapCSPNonce()
@@ -1456,6 +1482,14 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 	}
 	s.invalidateInboxCache()
 	s.logf("tap: %s", message)
+	if r.Header.Get("Accept") == backlogResultMedia {
+		outcome := "approved"
+		if action == "dismiss" {
+			outcome = "dismissed"
+		}
+		writeBacklogResult(w, outcome, message)
+		return
+	}
 	var buf bytes.Buffer
 	data := struct {
 		Title    string
@@ -1989,6 +2023,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		snap.FleetCounts.ParkedDelegations = parkedD
 		snap.FleetCounts.RecentDelegations = recentD
 	}
+	var catchupNext digestState
 	{
 		var threads []Thread
 		for i := range results {
@@ -1996,8 +2031,14 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 				threads = append(threads, results[i].thread)
 			}
 		}
-		c := catchupFromThreads(s.fullCfg, threads, snoozes, now)
+		prev, stateErr := loadCatchupWebState()
+		if stateErr != nil {
+			snap.Warnings = append(snap.Warnings, "catch-up cursor unavailable: "+stateErr.Error())
+		}
+		c, next := catchupFromThreadsAt(s.fullCfg, threads, closedBeads, snoozes, prev, now)
+		catchupNext = next
 		snap.Catchup = &c
+		enrichCatchupBacklog(&snap)
 	}
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
@@ -2026,6 +2067,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		stateStamp:     stateStamp,
 		activity:       goalSources{beads: dedupeBeads(staleSource, closedBeads), cards: cardReader, delegations: rawDlgs, notices: deskEvs, operator: goalOperatorNotices(deskEvs, inboxItems, s.secret, now), noticeError: deskEvsErr != nil},
 		snap:           snap,
+		catchupNext:    catchupNext,
 		autonomyRemote: autonomyRemote,
 		autonomySelf:   autonomySelf,
 	}
@@ -3245,15 +3287,25 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   </article>
 {{end}}{{define "body_catchup"}}{{if .Catchup}}
 <section id="catchup">
-  <div class="sec-head"><h2>Catch-up</h2></div>
-  <p id="catchup-headline">{{.Catchup.Headline}}</p>
+  <div class="sec-head"><h2>Catch-up backlog</h2></div>
+  <div class="catchup-toolbar">
+    <p id="catchup-headline">{{.Catchup.Headline}}</p>
+    {{if .Catchup.ClearPath}}<button type="button" id="catchup-clear" class="btn btn-sm" data-catchup-clear="{{.Catchup.ClearPath}}">Mark caught up</button>{{else}}<button type="button" id="catchup-clear" class="btn btn-sm" hidden>Mark caught up</button>{{end}}
+  </div>
+  <div id="catchup-decided">{{if .Catchup.Decided}}<details class="catchup-history"><summary>Decided without you ({{len .Catchup.Decided}})</summary>{{range .Catchup.Decided}}<div>{{.}}</div>{{end}}</details>{{end}}</div>
+  <div id="catchup-changes">{{if .Catchup.Changes}}<details class="catchup-history"><summary>Changes ({{len .Catchup.Changes}})</summary>{{range .Catchup.Changes}}<div>{{.}}</div>{{end}}</details>{{end}}</div>
   <div id="catchup-actions">
+  {{if eq (len .Catchup.Actions) 0}}<div class="catchup-clear-state">Backlog clear — nothing needs you.</div>{{end}}
   {{range .Catchup.Actions}}
     <article class="card" data-catchup-task="{{.Task}}">
       <div class="card-meta">{{template "taskBadgeLink" .Task}}<span class="tag">{{.Kind}}</span>{{if ge .Class 0}}<span class="tag">C{{.Class}}</span>{{end}}</div>
       <div class="fleet-row-title">{{.Title}}</div>
       {{if .Question}}<div>{{.Question}}</div>{{end}}
-      {{if .Options}}<div>{{range $i, $o := .Options}}{{if $i}} · {{end}}{{$o}}{{end}}</div>{{end}}
+      {{if .Details}}<div class="details">{{.Details}}</div>{{end}}
+      {{if .Choices}}<div class="opts">{{range .Choices}}{{if .Path}}<a class="opt-btn{{if .Recommended}} rec-opt{{end}}" href="{{.Path}}" data-backlog-choice="{{.Number}}"><span class="opt-top">{{.Number}}. {{.Label}}</span>{{if .Description}}<span class="opt-desc">{{.Description}}</span>{{end}}</a>{{end}}{{end}}</div>
+      {{else if .Options}}<div>{{range $i, $o := .Options}}{{if $i}} · {{end}}{{$o}}{{end}}</div>{{end}}
+      {{if .Path}}<div class="opts"><a class="opt-btn" href="{{.Path}}">Review decision</a></div>{{end}}
+      {{if .FreeTextPath}}<div class="opts"><a class="opt-btn" href="{{.FreeTextPath}}">Answer…</a></div>{{end}}
       {{if gt .Recommendation 0}}<div>pick: {{.Recommendation}}{{if .RecommendationLabel}} — {{.RecommendationLabel}}{{end}}</div>{{end}}
       {{if .Command}}<div>run: <code>{{.Command}}</code></div>{{end}}
       {{if .Evidence}}<div>{{.Evidence}}</div>{{end}}
@@ -3262,8 +3314,9 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
   {{end}}
   </div>
   <div id="catchup-running">
-  {{range .Catchup.Running}}<div>{{.Task}} · {{.State}} · next: {{.Next}}{{if .Detail}} · {{.Detail}}{{end}}</div>
-  {{end}}
+  {{range .Catchup.RunningGroups}}<div class="catchup-running-group"><strong>{{.Next}} · {{.Count}}</strong>{{range .Tasks}}<div>{{.Task}} · {{.State}}{{if .Detail}} · {{.Detail}}{{end}}</div>{{end}}</div>
+  {{else}}{{range .Catchup.Running}}<div>{{.Task}} · {{.State}} · next: {{.Next}}{{if .Detail}} · {{.Detail}}{{end}}</div>
+  {{end}}{{end}}
   </div>
   {{if gt .Catchup.ParkedCount 0}}<p>{{.Catchup.ParkedCount}} parked not shown.</p>{{end}}
 </section>

@@ -60,3 +60,43 @@ test('phone choice is reviewed, then verified directly on a second tap', async (
   assert.equal(hidden.choice.value, options.choice);
   assert.equal(hidden.webauthn_challenge_id.value, 'test');
 });
+
+test('ordinary panel forms use the generic approval binder and panel submit', async () => {
+  const hidden = {};
+  let submit, panelSubmitted = false, requested;
+  const choice = { name: 'choice', value: '1', type: 'submit', handlers: {}, addEventListener(key, fn) { this.handlers[key] = fn; }, getAttribute: () => null };
+  const form = {
+    hasAttribute: () => false,
+    getAttribute: (key) => ({ 'data-webauthn-approval': 'tap', 'data-webauthn-choice': '1', 'data-webauthn-token': 'ordinary' })[key],
+    querySelectorAll: () => [choice],
+    querySelector: (sel) => sel.startsWith('textarea') || sel.startsWith('select') ? null : hidden[sel.match(/name="([^"]+)"/)?.[1]],
+    appendChild: (el) => { hidden[el.name] = el; },
+    addEventListener: (_, fn) => { submit = fn; },
+  };
+  const document = {
+    getElementById: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({}),
+  };
+  const bytes = new Uint8Array([0]);
+  const window = { PublicKeyCredential: {} };
+  vm.runInNewContext(script, {
+    document, window, atob, btoa, Uint8Array,
+    navigator: { credentials: { get: () => ({ id: 'fixture', rawId: bytes, type: 'public-key', response: { authenticatorData: bytes, clientDataJSON: bytes, signature: bytes } }) } },
+    fetch: async (path, init) => {
+      requested = { path, body: JSON.parse(init.body) };
+      return { ok: true, text: async () => JSON.stringify({ challenge_id: 'ordinary-test', publicKey: { challenge: 'AA', userVerification: 'required' } }) };
+    },
+    HTMLFormElement: { prototype: { submit() { assert.fail('panel form must not navigate'); } } },
+  });
+  assert.equal(window.qmBindTapConfirmation(form, {}, {
+    signal: { aborted: false },
+    setBusy() {},
+    submit(f) { assert.equal(f, form); panelSubmitted = true; },
+    refuse() { assert.fail('ordinary form should not be refused'); },
+  }), true);
+  await submit({ preventDefault() {}, submitter: choice });
+  assert.deepEqual(requested.body, { kind: 'tap', token: 'ordinary', choice: '1' });
+  assert.equal(panelSubmitted, true);
+  assert.equal(hidden.webauthn_challenge_id.value, 'ordinary-test');
+});

@@ -1515,6 +1515,9 @@
       inProgressList: document.getElementById('in-progress-list'),
       catchupHeadline: document.getElementById('catchup-headline'),
       catchupActions: document.getElementById('catchup-actions'),
+      catchupDecided: document.getElementById('catchup-decided'),
+      catchupChanges: document.getElementById('catchup-changes'),
+      catchupClear: document.getElementById('catchup-clear'),
       catchupRunning: document.getElementById('catchup-running'),
       stalePill: document.getElementById('qm-stale-pill'),
       staleCount: document.getElementById('qm-stale-count'),
@@ -3870,7 +3873,28 @@
         el.textContent = text;
         parent.append(el);
       };
-      if (dom.catchupActions) {
+      const renderHistory = (root, lines, label) => {
+        if (!root) return;
+        root.replaceChildren();
+        const values = Array.isArray(lines) ? lines.filter(Boolean) : [];
+        if (!values.length) return;
+        const details = document.createElement('details');
+        details.className = 'catchup-history';
+        const summary = document.createElement('summary');
+        summary.textContent = `${label} (${values.length})`;
+        details.append(summary);
+        values.forEach((value) => line(details, value));
+        root.append(details);
+      };
+      renderHistory(dom.catchupDecided, catchup.decided, 'Decided without you');
+      renderHistory(dom.catchupChanges, catchup.changes, 'Changes');
+      if (dom.catchupClear) {
+        dom.catchupClear.hidden = !catchup.clear_path;
+        if (catchup.clear_path) dom.catchupClear.dataset.catchupClear = String(catchup.clear_path);
+      }
+      if (dom.catchupActions && window.qmBacklogDecision?.renderQueue) {
+        window.qmBacklogDecision.renderQueue(dom.catchupActions, catchup);
+      } else if (dom.catchupActions) {
         dom.catchupActions.replaceChildren();
         for (const a of Array.isArray(catchup.actions) ? catchup.actions : []) {
           if (!a || typeof a !== 'object') continue;
@@ -3894,9 +3918,28 @@
       }
       if (dom.catchupRunning) {
         dom.catchupRunning.replaceChildren();
-        for (const r of Array.isArray(catchup.running) ? catchup.running : []) {
-          if (!r || typeof r !== 'object') continue;
-          line(dom.catchupRunning, `${r.task || ''} · ${r.state || ''} · next: ${r.next || ''}${r.detail ? ` · ${r.detail}` : ''}`);
+        const groups = Array.isArray(catchup.running_groups) ? catchup.running_groups : [];
+        if (groups.length) {
+          for (const g of groups) {
+            if (!g || typeof g !== 'object') continue;
+            const group = document.createElement('div');
+            group.className = 'catchup-running-group';
+            const head = document.createElement('strong');
+            head.textContent = `${g.next || 'nobody'} · ${g.count || 0}`;
+            group.append(head);
+            for (const r of Array.isArray(g.tasks) ? g.tasks : []) {
+              line(group, `${r.task || ''} · ${r.state || ''}${r.detail ? ` · ${r.detail}` : ''}`);
+            }
+            if (Number(g.count) > (g.tasks || []).length) {
+              line(group, `+${Number(g.count) - (g.tasks || []).length} more below`, 'catchup-group-note');
+            }
+            dom.catchupRunning.append(group);
+          }
+        } else {
+          for (const r of Array.isArray(catchup.running) ? catchup.running : []) {
+            if (!r || typeof r !== 'object') continue;
+            line(dom.catchupRunning, `${r.task || ''} · ${r.state || ''} · next: ${r.next || ''}${r.detail ? ` · ${r.detail}` : ''}`);
+          }
         }
         if (Number(catchup.parked_count) > 0) {
           line(dom.catchupRunning, `${catchup.parked_count} parked not shown.`);
@@ -4697,6 +4740,7 @@
       state.inflightMetaPromise = promise;
       return promise;
     };
+    window.qmDeskRefreshCatchup = () => refreshDelegationMetadata(false);
 
     const ensureSectionStoreHydrated = async (section) => {
       if (state.revoked) return false;

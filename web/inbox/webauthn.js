@@ -398,6 +398,16 @@
     bindApprovalForm(form, statusEl, panel);
     return true;
   };
+  // The backlog side panel builds the same target-bound forms dynamically.
+  // Marked cards keep their stricter binder above; ordinary self-host tap,
+  // plan, and proposal forms use the shared approval binder without the
+  // marked-card preflight.
+  window.qmBindTapConfirmation = (form, statusEl, panel) => {
+    if (!form || form.hasAttribute('data-passkey-card')) return false;
+    if (!['tap', 'plan', 'distill'].includes(form.getAttribute('data-webauthn-approval'))) return false;
+    bindApprovalForm(form, statusEl, panel);
+    return true;
+  };
 
   initUnlock();
   initEnroll();

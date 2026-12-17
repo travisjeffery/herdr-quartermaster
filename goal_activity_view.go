@@ -21,6 +21,9 @@ var goalJS string
 //go:embed web/inbox/goal_decision.js
 var goalDecisionJS string
 
+//go:embed web/inbox/backlog_decision.js
+var backlogDecisionJS string
+
 var goalTemplate = template.Must(template.Must(tapInboxBodyTmpl.Clone()).Funcs(template.FuncMap{"taskPath": deskTaskPath, "stamp": goalStamp}).Parse(goalHTML))
 
 type goalRequest struct {
