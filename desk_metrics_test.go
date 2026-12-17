@@ -115,7 +115,9 @@ func newDeskMetricsFixture(t0 time.Time) deskMetricsFixture {
 	b.Reset()
 	line(100060, "agent_start", "")
 	line(100070, "turn_start", "")
-	line(100500, "message_start", asst)
+	// This request went out 30ms into the turn; its first event came 0.4s
+	// later.
+	line(100500, "message_start", fmt.Sprintf(`,"message":{"role":"assistant","content":[],"timestamp":%d}`, at(100100).UnixMilli()))
 	line(110000, "message_end", asstEnd)
 	line(110000, "tool_execution_start", bash("b3", "d=$(quartermaster desk status dlg-000000000001 --json); echo "+deskMetricsSecret))
 	line(125000, "tool_execution_end", toolEnd("b3"))
@@ -233,6 +235,46 @@ func TestDeskMetricsSplitsPromptTimeOverOverlappingPrompts(t *testing.T) {
 	deskMetricsNear(t, "shares' sum", shares, 1)
 	deskMetricsNear(t, "outside prompts", doc.Busy.OutsidePromptsSeconds, 40.5)
 
+	// The categories split the same busy time finer. The codemode call
+	// keeps only its time outside the Layer 2 ask it holds. Each model
+	// call splits at message_start; C's first also at its request, 30ms
+	// into the turn. What is left: 10ms before each prompt's turn started,
+	// 0.5s after C's and D's turns ended, and the stretches inside a turn
+	// with no step recorded (A's last 5s, 0.5s at the end of C's and D's
+	// turns, 10ms at the start of each).
+	wantCats := map[string]float64{
+		"compaction": 20, "layer2_ask": 29.9, "layer2_status": 15, "tool_codemode": 1.1, "tool_bash": 10,
+		"model_first_event": 0.93 + 0.5 + 1 + 0.4 + 0.2 + 0.41, "model_streaming": 9 + 8.5 + 14 + 9.5 + 3.8 + 8.5,
+		"turn_setup": 0.03, "before_turn": 0.03, "after_turn": 1, "in_turn_unrecorded": 6.03,
+	}
+	sum, shares = 0, 0
+	for _, c := range doc.Busy.Categories {
+		w, ok := wantCats[c.Name]
+		if !ok {
+			t.Errorf("unexpected category %+v", c)
+		}
+		deskMetricsNear(t, c.Name, c.Seconds, w)
+		sum += c.Seconds
+		shares += c.Share
+	}
+	if len(doc.Busy.Categories) != len(wantCats) {
+		t.Errorf("categories = %+v", doc.Busy.Categories)
+	}
+	deskMetricsNear(t, "categories' sum", sum, doc.Busy.Seconds)
+	deskMetricsNear(t, "categories' shares", shares, 1)
+	deskMetricsNear(t, "unattributed", doc.Busy.UnattributedSeconds, 6.03)
+	if doc.Busy.UnattributedShare >= 0.10 {
+		t.Errorf("unattributed share = %.3f, want under 10%%", doc.Busy.UnattributedShare)
+	}
+	// The log starts 60ms in, 10ms after A was accepted.
+	if !doc.Busy.EventsFrom.Equal(at(60)) {
+		t.Errorf("events from = %v, want %v", doc.Busy.EventsFrom, at(60))
+	}
+	deskMetricsNear(t, "before events", doc.Busy.BeforeEventsSeconds, 0.01)
+	if doc.Tokens != nil {
+		t.Errorf("tokens without session records = %+v", doc.Tokens)
+	}
+
 	c := doc.Compactions
 	if c.Count != 2 || c.ByReason["threshold"] != 1 || c.ByReason["manual"] != 1 || c.DuringPrompts != 1 {
 		t.Errorf("compactions = %+v", c)
@@ -268,9 +310,11 @@ func TestDeskMetricsSplitsPromptTimeOverOverlappingPrompts(t *testing.T) {
 		deskMetricsNear(t, hop+" total", g.Total, w.total)
 	}
 
-	out := renderDeskMetrics(doc)
+	out := renderDeskMetrics(doc, 0)
 	for _, wantLine := range []string{"Desk prompts since", "queued behind a running turn 2", "1 delegated (a Layer 2 ask)",
-		"Layer 2 ask/status/wait 32.1%", "Compactions: 2", "created -> delivered"} {
+		"Layer 2 ask/status/wait 32.1%", "By category: model streaming 53.3s (38.1%), Layer 2 ask 29.9s (21.4%)",
+		"model request to first event 3.4s", "Unattributed: 4.3% (in a turn, no step recorded 6s (4.3%))",
+		"10ms of it predates the event log", "Compactions: 2", "created -> delivered"} {
 		if !strings.Contains(out, wantLine) {
 			t.Errorf("report lacks %q:\n%s", wantLine, out)
 		}
@@ -286,7 +330,7 @@ func TestDeskMetricsWithoutRecords(t *testing.T) {
 	if doc.Prompts.Total != 0 || doc.Busy.Seconds != 0 || doc.Compactions.Count != 0 || !doc.Delegations.Unavailable {
 		t.Fatalf("empty doc = %+v", doc)
 	}
-	out := renderDeskMetrics(doc)
+	out := renderDeskMetrics(doc, 0)
 	for _, want := range []string{"No desk prompts since", "Compactions: none.", "Delegations: unavailable (store down)."} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report lacks %q:\n%s", want, out)
@@ -404,6 +448,8 @@ func TestAckDeskEventsStampsTheDelegation(t *testing.T) {
 
 func TestDeskMetricsCmdPrintsAggregatesOnly(t *testing.T) {
 	cmdRegistryConfig(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("HERDR_CONFIG_PATH", filepath.Join(t.TempDir(), "none.toml"))
 	t0 := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
 	f := newDeskMetricsFixture(t0)
 	for _, rec := range f.inputs {
@@ -429,10 +475,10 @@ func TestDeskMetricsCmdPrintsAggregatesOnly(t *testing.T) {
 	if !ok {
 		t.Fatal("desk metrics is not registered")
 	}
-	run := func(args ...string) string {
+	runWith := func(cfg Config, args ...string) string {
 		t.Helper()
 		var out bytes.Buffer
-		if err := c.Run(commandEnv{Stdout: &out}, args); err != nil {
+		if err := c.Run(commandEnv{Cfg: cfg, Stdout: &out}, args); err != nil {
 			t.Fatalf("desk metrics %q: %v", args, err)
 		}
 		if strings.Contains(out.String(), deskMetricsSecret) {
@@ -440,6 +486,7 @@ func TestDeskMetricsCmdPrintsAggregatesOnly(t *testing.T) {
 		}
 		return out.String()
 	}
+	run := func(args ...string) string { t.Helper(); return runWith(Config{}, args...) }
 	var doc deskMetricsDoc
 	if err := json.Unmarshal([]byte(run("--json")), &doc); err != nil {
 		t.Fatal(err)
@@ -450,13 +497,41 @@ func TestDeskMetricsCmdPrintsAggregatesOnly(t *testing.T) {
 		t.Fatalf("doc = %+v", doc)
 	}
 	deskMetricsNear(t, "busy", doc.Busy.Seconds, 139.83)
-	if text := run("--since", "2d"); !strings.Contains(text, "Desk prompts since") || !strings.Contains(text, "Delegations created since") {
-		t.Fatalf("text report:\n%s", text)
+	if !doc.Busy.EventsFrom.Equal(t0.Add(60 * time.Millisecond)) {
+		t.Errorf("events from = %v, want 60ms after %v", doc.Busy.EventsFrom, t0)
 	}
-	if err := c.Run(commandEnv{Stdout: &bytes.Buffer{}}, []string{"--since", "soon"}); err == nil {
-		t.Fatal("a bad --since passed")
+	// Session records are read by default; there are none here.
+	if doc.Tokens == nil || len(doc.Tokens.Roles) != 3 {
+		t.Fatalf("tokens = %+v", doc.Tokens)
 	}
-	if err := c.Run(commandEnv{Stdout: &bytes.Buffer{}}, []string{"extra"}); err == nil {
-		t.Fatal("a stray argument passed")
+	for _, r := range doc.Tokens.Roles {
+		if len(r.Sessions) != 0 || r.Totals.Calls != 0 {
+			t.Errorf("role %s = %+v, want none", r.Role, r)
+		}
+	}
+	text := run("--since", "2d")
+	for _, want := range []string{"Desk prompts since", "Delegations created since", "By category:", "Tokens since", "  worker: none."} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("text report lacks %q:\n%s", want, text)
+		}
+	}
+	// [desk] metrics_sessions = false reports as before: no tokens.
+	off := Config{}
+	off.Desk.MetricsSessions = boolPtr(false)
+	doc = deskMetricsDoc{}
+	if err := json.Unmarshal([]byte(runWith(off, "--json")), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Tokens != nil {
+		t.Errorf("tokens with metrics_sessions off = %+v", doc.Tokens)
+	}
+	deskMetricsNear(t, "busy with sessions off", doc.Busy.Seconds, 139.83)
+	if text := runWith(off, "--since", "2d"); strings.Contains(text, "Tokens since") {
+		t.Errorf("text report with metrics_sessions off lists tokens:\n%s", text)
+	}
+	for _, bad := range [][]string{{"--since", "soon"}, {"extra"}, {"--sessions", "-1"}} {
+		if err := c.Run(commandEnv{Stdout: &bytes.Buffer{}}, bad); err == nil {
+			t.Fatalf("desk metrics %q passed", bad)
+		}
 	}
 }

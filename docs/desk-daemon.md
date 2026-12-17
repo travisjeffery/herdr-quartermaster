@@ -109,7 +109,7 @@ responses_only = true  # true (default): hide thinking & tool activity on startu
 
 ## Timing prompts (`quartermaster desk metrics`)
 
-`quartermaster desk metrics [--since 24h|Nd|YYYY-MM-DD] [--json]` reports where desk prompts spend their time, from records the daemon already keeps: each input's admitted, sent, accepted and completed times (`inputs/*.json`) and the stamped pi RPC transcript (`events.jsonl`, then the rotated `events.jsonl.1`). It is read-only, prints aggregates only (never a prompt's, message's or tool call's text), and is not refused under `QUARTERMASTER_LAYER=exec`, so Layer 2 can run it too.
+`quartermaster desk metrics [--since 24h|Nd|YYYY-MM-DD] [--sessions N] [--json]` reports where desk prompts spend their time and how many tokens each agent role spends, from records already kept: each input's admitted, sent, accepted and completed times (`inputs/*.json`), the stamped pi RPC transcript (`events.jsonl`, then the rotated `events.jsonl.1`), and the agents' session records (below). It is read-only, prints aggregates only (never a prompt's, message's or tool call's text), and is not refused under `QUARTERMASTER_LAYER=exec`, so Layer 2 can run it too.
 
 For the prompts submitted in the window it shows:
 
@@ -117,10 +117,30 @@ For the prompts submitted in the window it shows:
 - submit to accepted, split into prompts that came in while the desk was idle and those that queued behind a running turn, a compaction or another prompt;
 - accepted to completed (p50, p90, max), and model calls and tool calls per completed prompt. Each call counts toward one prompt: the latest-accepted prompt whose window holds it. Tool calls count every execution, a `codemode` call and each call inside it alike;
 - delegated prompts (their window holds a `quartermaster desk|coordinator ask`), prompts that only checked Layer 2 (`status` or `wait`), and prompts the desk answered alone, each with its accepted-to-completed time;
-- the desk's busy time, the union of the prompts' windows (a steered prompt's window lies inside the turn's and counts once), split into compaction, Layer 2 ask/status/wait calls, other tools, model calls (from the turn's start to the assistant message's end) and other. An instant in two parts counts toward the first in that order, so the parts add up to the busy time. Desk turns outside any prompt window (a turn a wakeup started) are reported apart;
+- the desk's busy time, the union of the prompts' windows (a steered prompt's window lies inside the turn's and counts once), split into categories. An instant in two counts toward the first in this order, so the categories add up to the busy time:
+  - `compaction`;
+  - `layer2_ask`, `layer2_wait`, `layer2_status`: tool calls running `quartermaster desk|coordinator ask|wait|status`;
+  - `tool_<kind>`: other tool calls by kind (`codemode`, `bash`, `read`, `edit`, `write`, `grep`, `find`, `ls`, `web`, `mcp`, `other`). A codemode call's inner calls count before it, so `tool_codemode` is only its own time;
+  - `model_first_event` (the request going out, pi's `message.timestamp`, to `message_start`), `model_streaming` (`message_start` to `message_end`), and `turn_setup` (the turn's start to the request);
+  - `model_session`: a model call that only the desk's session record has, before the event log (not split);
+  - `before_turn` (the prompt accepted, its turn not yet started), `after_turn` (the turn ended, the prompt not yet completed), and `between_turns` (a prompt open with no turn running);
+  - unattributed: `in_turn_unrecorded` (a turn running with no step recorded) and `no_record` (no event and no session record covers it). The report gives their share.
+
+  The five coarse parts of earlier reports (compaction, Layer 2 ask/status/wait, other tools, model calls, other) are still printed and in the JSON's `busy.parts`, each a group of the categories. Desk turns outside any prompt window (a turn a wakeup started) are reported apart;
 - compactions started in the window, by reason, with their durations and how many overlapped a prompt.
 
 For the delegations created in the window (not counting the supervisor's desk actions) it shows p50, p90 and max for each hop: created to delivered, delivered to Layer 2's first reply, that reply to the desk's ack, and created to ack. *Delivered* is when Layer 2 got the delegation: a pi-rpc Layer 2's `queued -> running` event, or for a herdr-backed Layer 2 the moment the ticker hands it a queued brief, which stamps every delegation still queued. *Replied* is Layer 2's first parked or final event, not counting the ticker parking a stalled delegation or a cancel. *Acked* is `quartermaster desk ack` (or the daemon's ack) archiving the delegation's result. The delivered and acked stamps go to an append-only `<state>/desk/delegation-stamps.jsonl` beside the store, so they need no store schema change; a delegation created before them has neither.
+
+### Session records and tokens
+
+The event log rotates within about a day, so a longer window holds prompts it no longer covers. Unless `[desk] metrics_sessions = false`, the report also reads the agents' session records, which keep the whole session:
+
+- for the desk's busy time before the event log's oldest stamp, the desk's pi sessions (`<state>/desk/daemon/sessions`): each assistant message from its request for its `durationMs` (`model_session`), and each tool result for its `durationMs` up to its timestamp, by kind, with the Layer 2 call its command or code makes. Those calls count toward their prompts too, a codemode call once (its inner calls are not recorded there);
+- for tokens, every role's sessions with a call in the window: pi sessions of the desk, of the pi-rpc coordinator (`<state>/coordinator/exec/sessions`, and `exec/tasks/sessions` for its task lanes) and of each pi worker (`<state>/rpc/<task>/sessions`); and Claude Code transcripts (`~/.claude/projects`, or `$CLAUDE_CONFIG_DIR/projects`), whose role is the working directory they record: the coordinator's home, the desk's directory, or a worktree under the worktree root (a worker; its task comes from the worker record when one is left, else the worktree's name). Codex sessions are not read.
+
+For each role and each session (most tokens first; `--sessions N` lists N a role in the text report, 0 all, and `--json` always lists all) it gives the model calls, fresh input, cache read, cache write and output tokens, and context per call (the prompt a call sent: input plus cache read and write) at p50, p90 and max. A Claude Code message is written once per content block with the same usage, so it counts once. Side calls, a Claude Code session's subagents' and a pi session's compaction summaries, add to the token totals but not to the calls or the context per call.
+
+`[desk] metrics_sessions = false` rolls this back: the report reads only the inputs and the event log, as before, and leaves `tokens` out of `--json`.
 
 ## Round trips per prompt
 
