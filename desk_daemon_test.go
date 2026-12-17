@@ -188,13 +188,23 @@ func runFakeDeskDaemonPi() int {
 				"content": []map[string]string{{"type": "text", "text": "working"}},
 			},
 		})
+		toolOut := "ok"
+		last := msg
+		if i := strings.LastIndex(msg, "\n\n"); i >= 0 {
+			last = msg[i+2:] // the operator's message, after any header
+		}
+		if rest, ok := strings.CutPrefix(last, "DELEGATE "); ok {
+			// What `desk ask` prints without --wait (coordinatorAskCmd).
+			id, _, _ := strings.Cut(rest, " ")
+			toolOut = "delegated " + id + " to quartermaster-exec; follow it with `quartermaster desk status`"
+		}
 		emit(map[string]any{
 			"type":       "tool_execution_end",
 			"toolCallId": "call-1",
 			"toolName":   "bash",
 			"isError":    false,
 			"result": map[string]any{
-				"content": []map[string]string{{"type": "text", "text": "ok"}},
+				"content": []map[string]string{{"type": "text", "text": toolOut}},
 			},
 		})
 

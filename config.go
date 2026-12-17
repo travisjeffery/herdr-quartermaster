@@ -618,6 +618,11 @@ type DeskConfig struct {
 	// settles, as before, instead of steering it into the running turn
 	// (default false: steer).
 	QueueInput bool `toml:"queue_input"`
+	// EndTurnAtHandoff has the desk daemon's desk end its turn when it
+	// delegates, and starts a new turn with the operator's request and the
+	// result once the delegation parks or finishes (default true; false
+	// keeps the turn open in `desk ask --wait`).
+	EndTurnAtHandoff *bool `toml:"end_turn_at_handoff"`
 	// InboxSocket optionally lets the supervised desk daemon serve the
 	// desk-inbox.sock wakeup channel when no in-process Pi desk TUI owns it
 	// (default false).
@@ -644,6 +649,12 @@ func (d DeskConfig) metricsSessions() bool {
 
 func (d DeskConfig) disposableSessions() bool {
 	return d.DisposableSessions == nil || *d.DisposableSessions
+}
+
+// endTurnAtHandoff is whether the desk ends its turn at a delegation
+// hand-off. Only the daemon starts the result turn, so it needs daemon.
+func (d DeskConfig) endTurnAtHandoff() bool {
+	return d.Daemon && (d.EndTurnAtHandoff == nil || *d.EndTurnAtHandoff)
 }
 
 func (d DeskConfig) responsesOnly() bool {
