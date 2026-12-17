@@ -38,6 +38,16 @@ A disposable desk never asks pi to compact (`compact_at_tokens` is unused), and 
 
 Rollback: set `[desk] disposable_sessions = false` and restart the desk daemon (`systemctl --user restart quartermaster-desk-daemon`, or `quartermaster desk daemon stop` then `start`). The desk then keeps one session and compacts at `compact_at_tokens`, as before.
 
+## Ending the turn at a delegation hand-off
+
+With `[desk] end_turn_at_handoff = true` (the default whenever `daemon = true`), the desk guide has the desk delegate with `quartermaster desk ask "<goal>"` without `--wait`, tell the operator the work is delegated, and end its turn. A delegated prompt no longer holds the desk for as long as Layer 2 works, and prompts sent meanwhile are answered at once instead of queueing behind it.
+
+The daemon reads each hand-off from the line `desk ask` prints (`delegated <id> to ...; follow it with ...`) and, when the turn settles, records the delegation with the operator's request (the turn's messages, including steered ones, clipped to 4,000 bytes) in `<state>/desk/daemon/handoffs.json` (`0600`). When the delegation parks or finishes, the daemon admits an automated input (client `quartermaster-handoff`, id `handoff-<delegation>-<state>`) whose text starts with `[quartermaster.delegation-result]`, quotes the operator's request and carries the result as `desk wait` prints it: the status, and for a finished delegation the live `check:` lines and the `ack:` command. It runs as an ordinary turn, after any running one (it is never steered in), so the reply answers what was asked. Done, blocked, needs-you and canceled results each start one turn; each parked transition starts one, and a delegation that resumes and finishes starts another. A result turn that delegates again carries the original request forward.
+
+A finished delegation's desk wake makes the daemon look at once; a parked one has no desk event, so pending hand-offs are also read every 15 s. The input id makes a result admitted once, across restarts; hand-offs whose delegation never parks or finishes are dropped after 7 days, and at most 32 are followed. A turn interrupted before it settles records no hand-off, and a `desk ask --wait` (the output says `waiting up to`) is not a hand-off: its turn already answers with the result. Either way the result still reaches the desk view and the next prompt's handoff header.
+
+Rollback: set `[desk] end_turn_at_handoff = false` and restart the desk daemon (`systemctl --user restart quartermaster-desk-daemon`, or `quartermaster desk daemon stop` then `start`). The restart rewrites the desk guide back to `desk ask --wait`, and the daemon stops noting hand-offs; `handoffs.json` is left as it is and is read again if the setting is turned back on.
+
 ## Model-free wakeups and ack-filtered handoff
 
 - Wakeups (`op: "wake"` on `desk-daemon.sock`, or opt-in `desk-inbox.sock` compatibility when `[desk] inbox_socket = true` and no live in-process desk TUI owns that socket) advance only the daemon's durable wake watermark and drain between turns via `pendingDeskWake` and `renderDeskHandoff`.
@@ -97,6 +107,7 @@ compact_at_tokens = 0  # 0: compact between turns past 100000 context tokens; ne
 disposable_sessions = true  # true (default): fresh model session after each settled turn, carrying the last 3 exchanges; false: one long session
 rotate_idle_seconds = 0     # wait this long after a settled turn before a disposable rotation
 queue_input = false    # true: hold messages sent during a turn until it ends (no steering)
+end_turn_at_handoff = true  # true (default): end the desk turn when it delegates and start a new one with the result; false: wait in `desk ask --wait`
 inbox_socket = false
 keybinds = "emacs"     # "emacs" (default), "vim", or "default"
 responses_only = true  # true (default): hide thinking & tool activity on startup; false: opt in to full activity
@@ -146,7 +157,7 @@ For each role and each session (most tokens first; `--sessions N` lists N a role
 
 A desk model call costs about 5.5 s whatever it reads, plus about 3.5 s per 100k prompt tokens and 2 s per 1k output tokens (97% of its prompt tokens are cache reads). So the number of calls per prompt sets a prompt's latency more than the context's size. Over 58 web prompts before the blocking wait, 45% of the desk's model calls polled Layer 2 (`desk status`, `sleep`), 12% re-read the desk view (2.3 times per prompt), and verifying and acknowledging a result took several more calls (`task show`, `gh`, `desk ack`). To cut them:
 
-- The desk follows a delegation with one blocking call, `desk ask --wait` (then `desk wait <id>` after exit 6), never by polling.
+- With `[desk] end_turn_at_handoff = false`, the desk follows a delegation with one blocking call, `desk ask --wait` (then `desk wait <id>` after exit 6), never by polling. By default it ends its turn at the hand-off instead (see *Ending the turn at a delegation hand-off*).
 - When a wait ends on a finished delegation, `desk ask --wait` and `desk wait` also print `check:` lines, read live as the wait ends: each bead the delegation names (up to 6) with its status and title, and each pull request its typed result, its summary or those beads' latest notes name (up to 4, read side by side within 15 s) with its state, head, review decision and checks; then the `ack:` command while its result waits in the desk inbox. With `--json` they are under `check`. What can't be read is printed as unreadable, not left out. `coordinator ask --wait` prints no check.
 - The prompt's `[quartermaster.desk-handoff]` header lists what is pending; with no header nothing is, so the desk reads `quartermaster context --view desk` once, when the header lists something or the operator asks how things stand.
 - After a compaction, pi's quartermaster extension no longer puts the worker's `quartermaster task prime` into the desk session, whose guide is in its system prompt: while it did, the desk searched memories on most prompts.

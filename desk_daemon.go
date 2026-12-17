@@ -210,6 +210,14 @@ type deskDaemonOptions struct {
 	// queued, and carries the last few exchanges into the next prompt.
 	Disposable bool
 	RotateIdle time.Duration
+	// EndTurnAtHandoff notes each delegation a turn hands off and starts a
+	// new turn with the operator's request and the result once it parks or
+	// finishes (desk_daemon_handoff.go). HandoffPoll is how often a pending
+	// hand-off is looked at when no wake names it; HandoffResult renders a
+	// delegation as `desk wait` prints it.
+	EndTurnAtHandoff bool
+	HandoffPoll      time.Duration
+	HandoffResult    func(Delegation) string
 }
 
 func (o deskDaemonOptions) withDefaults() deskDaemonOptions {
@@ -224,6 +232,12 @@ func (o deskDaemonOptions) withDefaults() deskDaemonOptions {
 	}
 	if o.HeartbeatPeriod <= 0 {
 		o.HeartbeatPeriod = 15 * time.Second
+	}
+	if o.HandoffPoll <= 0 {
+		o.HandoffPoll = deskHandoffPoll
+	}
+	if o.HandoffResult == nil {
+		o.HandoffResult = deskHandoffResultWithout
 	}
 	return o
 }
@@ -267,12 +281,14 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 		return deskDaemonOptions{}, err
 	}
 	return deskDaemonOptions{
-		Args:            withoutPiArg(args, "--quartermaster-desk"),
-		Env:             deskDaemonEnv(cfg),
-		Dir:             dir,
-		ListenDeskInbox: cfg.Desk.InboxSocket,
-		CompactAt:       piCompactBudget(cfg.Desk.CompactAtTokens),
-		SteerInput:      !cfg.Desk.QueueInput,
+		Args:             withoutPiArg(args, "--quartermaster-desk"),
+		Env:              deskDaemonEnv(cfg),
+		Dir:              dir,
+		ListenDeskInbox:  cfg.Desk.InboxSocket,
+		CompactAt:        piCompactBudget(cfg.Desk.CompactAtTokens),
+		SteerInput:       !cfg.Desk.QueueInput,
+		EndTurnAtHandoff: cfg.Desk.endTurnAtHandoff(),
+		HandoffResult:    deskHandoffResultFor(cfg),
 	}.withDisposable(cfg.Desk), nil
 }
 
@@ -403,6 +419,7 @@ type deskDaemon struct {
 	textCarry       string
 	thinkingCarry   string
 	disposable      deskDisposable
+	handoff         deskHandoffs
 }
 
 func (s *deskDaemon) saveLocked() error { return saveDeskDaemonMeta(s.meta) }
@@ -590,6 +607,7 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 		heartbeatEvery: opts.HeartbeatPeriod,
 		activeTools:    map[string]bool{},
 		wakePending:    wakePending,
+		handoff:        deskHandoffs{kick: make(chan struct{}, 1)},
 	}
 	s.meta = deskDaemonMeta{
 		Backend:        rpcBackend,
@@ -631,6 +649,9 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 		s.disposable.carry = c
 		s.mu.Unlock()
 	}
+	if opts.EndTurnAtHandoff {
+		s.loadHandoffs()
+	}
 	if err := s.startChild(opts.FreshSession, prev.SessionID, prev.SessionFile); err != nil {
 		s.recordRotationFailure(err)
 		return s.finish(ctx, err)
@@ -651,6 +672,13 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 		defer close(s.delivererDone)
 		s.deliverer()
 	}()
+	if opts.EndTurnAtHandoff {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.watchHandoffs()
+		}()
+	}
 	s.signal()
 
 	for {
@@ -1344,6 +1372,7 @@ func (s *deskDaemon) enqueueWake(through string) (ack string, queued bool, err e
 			return "", false, err
 		}
 		s.signal()
+		s.kickHandoffs() // a wake may carry a handed-off delegation's result
 	}
 	return s.meta.WakeAck, s.wakePending > s.meta.WakeAck || s.wakeFlight != "", nil
 }
@@ -1702,6 +1731,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		s.activeTurnID = "turn-" + rpcID()[:12]
 		s.textCarry, s.thinkingCarry = "", ""
 		s.disposable.reply = ""
+		s.handoff.turn = nil // a turn that never settled hands nothing on
 		s.phaseLocked()
 		if err := s.saveLocked(); err != nil {
 			return err
@@ -1868,6 +1898,11 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		if e.ToolCallID != "" {
 			delete(s.activeTools, e.ToolCallID)
 		}
+		if s.opts.EndTurnAtHandoff {
+			// Only a delegation that was made prints the line, even when a
+			// later command in the same call failed.
+			s.noteHandoffOutputLocked(rpcViewContent(e.Result.Content))
+		}
 		bounded, trunc := rpcViewBound(rpcViewContent(e.Result.Content))
 		name, _ := rpcViewBound(e.ToolName)
 		callID, _ := rpcViewBound(e.ToolCallID)
@@ -1913,7 +1948,9 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		if doneInputID != "" {
 			turnInputs = append(turnInputs, doneInputID)
 		}
-		s.noteExchangeLocked(append(turnInputs, s.steered...), now)
+		turnInputs = append(turnInputs, s.steered...)
+		s.noteHandoffsLocked(turnInputs, now)
+		s.noteExchangeLocked(turnInputs, now)
 		s.activeTurnID = ""
 		if s.activeInputID != "" {
 			s.completeInputLocked(s.activeInputID, turnID, now)
