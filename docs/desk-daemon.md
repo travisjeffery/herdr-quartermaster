@@ -26,6 +26,18 @@ Layer 2 callers (`QUARTERMASTER_LAYER=exec`) are refused all `quartermaster desk
 - **PID and start-time fencing:** `daemon.json` records supervisor and child PIDs with OS start times (`sameProcess`), refusing startup if a previous Pi child is still alive or if ownership cannot be proven after an interrupted launch.
 - **Settled between-turn rotation (`rotate`):** Replaces only the Pi model session (fresh session by default to clear model context, or `--resume` to restart on the saved session) while keeping the exclusive lease, control socket, and UI event stream (`stream_id` and monotonic `seq`) continuous. Rotation refuses with `unsettled` (`409`) whenever a turn, admitted/in-flight input, active tool, compaction, extension dialog, pending wake, wake receipt in flight, or non-empty Pi `get_state` queue is active.
 
+## Disposable model sessions
+
+With `[desk] disposable_sessions = true` (the default), the desk does not keep one long model session. Once a turn settles, `rotate_idle_seconds` (default 0) pass, and nothing is queued, in flight, being steered, compacting, waiting on an extension dialog or pending as a wake, the daemon rotates to a fresh model session through the settled rotation above (reason `disposable`). Pi's own `get_state` must agree it is idle; if it does not, the daemon tries again up to three times, 2 s apart, and otherwise waits for the next turn. Inputs that arrive during the rotation are admitted and wait for the fresh session. Clients mark each rotation as a `session_rotated` divider.
+
+The fresh session's first prompt carries the last three exchanges verbatim (each operator message, including messages steered into its turn, and the desk's final reply, each clipped to 4,000 bytes keeping its start and end) under a `[quartermaster.desk-recent]` header, ahead of the usual `[quartermaster.desk-handoff]` header and the operator's new message. A follow-up such as "enable it" therefore still resolves. Everything else (tasks, delegations, memories, `quartermaster context --view desk`) comes from the stores, as before. Tool output and attachments do not cross over. The exchanges are kept in `<state>/desk/daemon/carry.json` (`0600`), so a daemon restart between a rotation and its first prompt keeps them. If that prompt is refused or its delivery is unknown, the next prompt carries them again.
+
+Every fresh session starts pi with the same arguments, environment, working directory and `AGENTS.md`, so the system prompt and tool definitions stay byte-identical across sessions and the carried exchanges come after them. Pi sends its session id as the provider's prompt-cache key, so a session's first call does not reuse the previous session's cache entry. Later calls in the same turn hit their own session's cache.
+
+A disposable desk never asks pi to compact (`compact_at_tokens` is unused), and no session lives long enough to reach pi's own threshold. If a fresh session fails to start, the daemon restarts pi on the session it was leaving, appends a `rotation_failed` notice and tries again after the next turn. It does not stop the desk. Each rotation leaves its pi session file in `<state>/desk/daemon/sessions/`.
+
+Rollback: set `[desk] disposable_sessions = false` and restart the desk daemon (`systemctl --user restart quartermaster-desk-daemon`, or `quartermaster desk daemon stop` then `start`). The desk then keeps one session and compacts at `compact_at_tokens`, as before.
+
 ## Model-free wakeups and ack-filtered handoff
 
 - Wakeups (`op: "wake"` on `desk-daemon.sock`, or opt-in `desk-inbox.sock` compatibility when `[desk] inbox_socket = true` and no live in-process desk TUI owns that socket) advance only the daemon's durable wake watermark and drain between turns via `pendingDeskWake` and `renderDeskHandoff`.
@@ -81,7 +93,9 @@ Optional `[desk]` settings in `config.toml` (defaults shown):
 [desk]
 daemon = false
 context_headroom_tokens = 0
-compact_at_tokens = 0  # 0: compact between turns past 100000 context tokens; negative: leave it to pi
+compact_at_tokens = 0  # 0: compact between turns past 100000 context tokens; negative: leave it to pi (only with disposable_sessions = false)
+disposable_sessions = true  # true (default): fresh model session after each settled turn, carrying the last 3 exchanges; false: one long session
+rotate_idle_seconds = 0     # wait this long after a settled turn before a disposable rotation
 queue_input = false    # true: hold messages sent during a turn until it ends (no steering)
 inbox_socket = false
 keybinds = "emacs"     # "emacs" (default), "vim", or "default"
@@ -117,7 +131,7 @@ A desk model call costs about 5.5 s whatever it reads, plus about 3.5 s per 100k
 - The prompt's `[quartermaster.desk-handoff]` header lists what is pending; with no header nothing is, so the desk reads `quartermaster context --view desk` once, when the header lists something or the operator asks how things stand.
 - After a compaction, pi's quartermaster extension no longer puts the worker's `quartermaster task prime` into the desk session, whose guide is in its system prompt: while it did, the desk searched memories on most prompts.
 
-`compact_at_tokens` stays at 100,000. The supervisor's compactions run between turns, take about 45 s and leave about 35k tokens, so the context runs from about 35k to a little past 100k. A 70k budget, the lowest a 35k floor allows, would save about 0.5 s per model call and compact twice as often. The 250 s compactions seen before the budget existed were pi's own threshold compactions, with no instructions: one session compacted 35 times back to back, each time from about 445k tokens, each summarizing about 220k tokens into a 12k-token summary.
+With disposable sessions (the default, see above) the desk does not compact at all; the rest of this paragraph applies with `disposable_sessions = false`. `compact_at_tokens` stays at 100,000. The supervisor's compactions run between turns, take about 45 s and leave about 35k tokens, so the context runs from about 35k to a little past 100k. A 70k budget, the lowest a 35k floor allows, would save about 0.5 s per model call and compact twice as often. The 250 s compactions seen before the budget existed were pi's own threshold compactions, with no instructions: one session compacted 35 times back to back, each time from about 445k tokens, each summarizing about 220k tokens into a 12k-token summary.
 
 ## Running as a background service
 

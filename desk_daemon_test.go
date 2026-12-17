@@ -62,7 +62,13 @@ func runFakeDeskDaemonPi() int {
 		"argv":  args,
 		"pid":   os.Getpid(),
 		"layer": os.Getenv(layerEnv),
+		"fixed": fakeDeskFixedPrompt(args),
 	})
+	if f := os.Getenv("QM_DESK_FAKE_PI_FAIL_FRESH"); f != "" && arg("--session") == "" {
+		if _, err := os.Stat(f); err == nil {
+			os.Exit(3) // a fresh session fails to start; resuming one works
+		}
+	}
 
 	session := arg("--session")
 	if session == "" {
@@ -207,9 +213,27 @@ func runFakeDeskDaemonPi() int {
 			queueUpdate()
 			msg += "\n+ " + next
 		}
-		reply := "reply: " + strings.TrimSpace(msg)
+		echo := msg
+		if strings.HasPrefix(msg, deskDaemonCarryTag) {
+			if i := strings.LastIndex(msg, "\n\n"); i >= 0 {
+				echo = msg[i+2:] // the operator's new message, not the carry
+			}
+		}
+		reply := "reply: " + strings.TrimSpace(echo)
 		if strings.Contains(msg, "SECRET") {
 			reply = "token Bearer topsecretvalue123456"
+		}
+		if strings.HasSuffix(msg, "\n\nenable it") {
+			// Each fake pi process knows only its own session, so the
+			// follow-up resolves only from exchanges carried into it.
+			reply = "cannot tell what to enable"
+			if i := strings.LastIndex(msg, "\n[operator "); i >= 0 {
+				rest := msg[i+1:]
+				if _, after, ok := strings.Cut(rest, "]\n"); ok {
+					subject, _, _ := strings.Cut(after, "\n")
+					reply = "enabling: " + subject
+				}
+			}
 		}
 		emit(map[string]any{
 			"type":                  "message_update",
@@ -323,6 +347,23 @@ func runFakeDeskDaemonPi() int {
 	}
 	runs.Wait()
 	return 0
+}
+
+// fakeDeskFixedPrompt is what a real pi builds its system prompt and tool
+// definitions from: its arguments other than the session selection, its
+// working directory, and the AGENTS.md there.
+func fakeDeskFixedPrompt(args []string) string {
+	var kept []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--session" || args[i] == "--session-dir" {
+			i++
+			continue
+		}
+		kept = append(kept, args[i])
+	}
+	cwd, _ := os.Getwd()
+	guide, _ := os.ReadFile(filepath.Join(cwd, "AGENTS.md"))
+	return strings.Join(kept, " ") + "\ncwd=" + cwd + "\n" + string(guide)
 }
 
 type fakeDeskDaemonEnv struct {
@@ -1345,6 +1386,25 @@ func TestDeskDaemonCompactsPastBudgetBetweenTurns(t *testing.T) {
 	}
 	if prompts := env.promptMessages(t); len(prompts) != 2 {
 		t.Fatalf("prompts = %q, want 2", prompts)
+	}
+	// With disposable sessions off (the zero options), the desk keeps one
+	// session and carries nothing, as before.
+	ins, err := client.Inputs(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range ins {
+		if in.SessionID != ins[0].SessionID {
+			t.Fatalf("inputs ran in sessions %s and %s, want one session", ins[0].SessionID, in.SessionID)
+		}
+	}
+	for _, p := range env.promptMessages(t) {
+		if strings.HasPrefix(p, deskDaemonCarryTag) {
+			t.Fatalf("prompt carried exchanges with disposable sessions off: %q", p)
+		}
+	}
+	if _, err := os.Stat(deskDaemonCarryPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("carry.json exists with disposable sessions off: %v", err)
 	}
 }
 

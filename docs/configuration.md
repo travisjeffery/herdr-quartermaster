@@ -84,7 +84,9 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # [desk]                  # optional supervised background desk daemon & attach client settings (docs/desk-daemon.md)
 # daemon = false          # true: bare `quartermaster desk` attaches to the background desk daemon
 # context_headroom_tokens = 0
-# compact_at_tokens = 0   # compact between turns past this many context tokens (0: 100000; negative: leave it to pi)
+# compact_at_tokens = 0   # compact between turns past this many context tokens (0: 100000; negative: leave it to pi); unused with disposable_sessions
+# disposable_sessions = true # fresh model session after each settled turn, carrying the last 3 exchanges (false: one long session)
+# rotate_idle_seconds = 0 # wait this long after a settled turn before a disposable rotation
 # queue_input = false     # true: hold messages sent during a turn until it ends instead of steering them into it
 # inbox_socket = false    # true: serve desk-inbox.sock when no in-process desk TUI owns it
 # keybinds = "emacs"      # desk attach composer keybind mode: "emacs" (default), "vim", or "default"
