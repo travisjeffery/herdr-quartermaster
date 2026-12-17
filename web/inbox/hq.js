@@ -28,7 +28,10 @@
 
   // ---- pure projections (exported for tests) ----
 
-  const actionID = (a) => [a?.kind, a?.task, a?.hash, a?.result_id, a?.path || a?.free_text_path || a?.command].map(text).join('|');
+  // Stable identity for a queue item. Never include a signed decision path:
+  // tap tokens carry a fresh random nonce on every snapshot rebuild, which
+  // would reset "later", "answered" and the current item on each poll.
+  const actionID = (a) => [a?.kind, a?.task, a?.hash, a?.result_id, a?.command, a?.pr_number].map(text).join('|');
 
   // The decision queue: the server's Catch-up actions (decisions, ready PRs,
   // delegation results), minus ones answered in this tab, with deferred
@@ -143,6 +146,7 @@
     later: new Set(),
     done: new Set(),
     pendingDone: '',
+    armed: null,
     full: false,
     filter: '',
     notice: '',
@@ -171,6 +175,17 @@
   const clock = (ms) => (ms ? new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
   const readAt = () => Number(storage.get(READ_KEY)) || 0;
   const setNotice = (msg, tone = '') => { state.notice = msg; state.noticeTone = tone; };
+  // Steps that act at once (a merge request, an ack, an autonomy raise) take
+  // two presses on the same item: the first says exactly what will happen.
+  const ARM_MS = 6000;
+  const armedFor = (a, act) => !!state.armed && state.armed.id === actionID(a) && state.armed.act === act && state.armed.until > Date.now();
+  const armOrRun = (a, act, warning, run) => {
+    if (armedFor(a, act)) { state.armed = null; return run(); }
+    state.armed = { id: actionID(a), act, until: Date.now() + ARM_MS };
+    setNotice(warning, 'warn');
+    render();
+    return undefined;
+  };
 
   const headers = (extra = {}) => ({ 'Content-Type': 'application/json', Accept: 'application/json', 'X-Quartermaster-Desk': '1', ...extra });
   const postJSON = async (path, body) => {
@@ -244,8 +259,8 @@
 
   async function takeRecommendation(action, anchor) {
     const rec = Number(action?.recommendation) > 0 ? text(action.recommendation) : '';
-    if (action.kind === 'merge') return askMerge(action);
-    if (action.kind === 'result') return ack(action);
+    if (action.kind === 'merge') return confirmMerge(action);
+    if (action.kind === 'result') return confirmAck(action);
     if (!rec && !(action.choices || []).length && !action.path) {
       const href = taskHref(action.task);
       if (href) window.location.href = href;
@@ -370,14 +385,14 @@
 
     const acts = h('div', { class: 'hq-actions' });
     const hasRec = Number(a.recommendation) > 0 && !(a.choices || []).some((c) => c?.path && c.recommended);
-    if (a.kind === 'merge') acts.append(h('button', { type: 'button', class: 'btn btn-primary', onclick: () => askMerge(a) }, 'Ask desk to merge ', h('kbd', { text: 'Enter' })));
-    if (a.kind === 'result') acts.append(h('button', { type: 'button', class: 'btn btn-primary', onclick: () => ack(a) }, 'Acknowledge ', h('kbd', { text: 'Enter' })));
+    if (a.kind === 'merge') acts.append(h('button', { type: 'button', class: 'btn btn-primary', onclick: () => confirmMerge(a) }, armedFor(a, 'merge') ? 'Confirm: send merge request ' : 'Ask desk to merge ', h('kbd', { text: 'Enter' })));
+    if (a.kind === 'result') acts.append(h('button', { type: 'button', class: 'btn btn-primary', onclick: () => confirmAck(a) }, armedFor(a, 'ack') ? 'Confirm: acknowledge ' : 'Acknowledge ', h('kbd', { text: 'Enter' })));
     if (hasRec) acts.append(h('button', { type: 'button', class: 'btn btn-primary', onclick: (e) => takeRecommendation(a, e.currentTarget) }, `Take recommendation ${a.recommendation} `, h('kbd', { text: 'Enter' })));
     if (a.kind === 'plan' || a.kind === 'proposal' || (a.free_text_path && !(a.choices || []).length)) {
       acts.append(h('button', { type: 'button', class: 'btn', onclick: (e) => answer(a, '', e.currentTarget) }, a.kind === 'plan' ? 'Review plan' : a.kind === 'proposal' ? 'Review proposal' : 'Answer…'));
     }
-    if (plan) acts.append(h('button', { type: 'button', class: 'btn', disabled: state.busy, title: 'Raise this task so the coordinator takes the recommendation; it re-checks the wait first', onclick: () => letDecide(a) },
-      `Let it decide → L${plan.level}${plan.lease ? ` for ${plan.lease}` : ''} `, h('kbd', { text: 'A' })));
+    if (plan) acts.append(h('button', { type: 'button', class: `btn${armedFor(a, 'decide') ? ' btn-primary' : ''}`, disabled: state.busy, title: `Raises this task to L${plan.level} for its remaining steps and hands this call to the coordinator, which re-checks the wait and takes the recommendation`, onclick: () => confirmLetDecide(a) },
+      `${armedFor(a, 'decide') ? 'Confirm: raise' : 'Let it decide →'} L${plan.level}${plan.lease ? ` for ${plan.lease}` : ''} `, h('kbd', { text: 'A' })));
     if (a.kind === 'merge' && /^https:\/\/github\.com\//.test(text(a.pr_url))) acts.append(h('a', { class: 'btn', href: a.pr_url, target: '_blank', rel: 'noopener noreferrer' }, 'PR ↗'));
     if (q.length > 1) acts.append(h('button', { type: 'button', class: 'btn', onclick: () => deferCurrent() }, 'Later ', h('kbd', { text: 'L' })));
     if (taskHref(a.task)) acts.append(h('a', { class: 'btn', href: taskHref(a.task) }, 'Open task ', h('kbd', { text: 'O' })));
@@ -390,6 +405,14 @@
     }
     root.append(h('div', { class: 'hq-decide' }, list, card));
   }
+
+  const confirmMerge = (a) => armOrRun(a, 'merge', `Press Enter again (or click) to ask the desk to merge${Number(a.pr_number) > 0 ? ` PR #${a.pr_number}` : ''} for ${a.task}.`, () => askMerge(a));
+  const confirmAck = (a) => armOrRun(a, 'ack', `Press Enter again (or click) to acknowledge delegation result ${a.result_id}.`, () => ack(a));
+  const confirmLetDecide = (a) => {
+    const plan = letItDecide(a, autonomyByTask(state.snap)[a.task], state.snap?.autonomy);
+    if (!plan) return undefined;
+    return armOrRun(a, 'decide', `Press A again (or click) to raise ${a.task} to L${plan.level}${plan.lease ? ` for ${plan.lease}` : ''}. It applies to this task's later steps up to C${plan.level}${plan.lease ? ' until the lease ends' : ' until you lower it'}; the coordinator then takes the recommendation.`, () => letDecide(a));
+  };
 
   function deferCurrent() {
     const a = current();
@@ -479,9 +502,9 @@
       status.className = 'hq-status err';
       return;
     }
-    if (!state.snap) return;
-    status.textContent = state.notice;
+    status.textContent = state.snap || state.notice ? state.notice : 'Loading…';
     status.className = `hq-status${state.noticeTone ? ` ${state.noticeTone}` : ''}`;
+    if (!state.snap) return;
     renderTop();
     for (const v of ['decide', 'work', 'updates']) {
       const root = $(`view-${v}`);
@@ -511,7 +534,7 @@
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
     if (document.querySelector('dialog[open]')) return;
     const tag = e.target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) {
@@ -531,8 +554,11 @@
     if (k === 'l') return deferCurrent();
     if (k === 'f') { state.full = !state.full; render(); return; }
     if (k === 'o') { const href = taskHref(a.task); if (href) window.location.href = href; return; }
-    if (k === 'a') { if (letItDecide(a, autonomyByTask(state.snap)[a.task], state.snap?.autonomy)) void letDecide(a); return; }
-    if (k === 'Enter' && !e.target?.closest?.('.hq-card a, .hq-card button, .hq-card summary, .hq-list button')) {
+    if (k === 'a') { void confirmLetDecide(a); return; }
+    // Enter on a focused control (a link, a tab, a button) keeps its own
+    // meaning; it takes the recommendation only from the page itself.
+    if (k === 'Enter' && e.target?.closest?.('a,button,summary,input,select,textarea,[role=tab],[tabindex]')) return;
+    if (k === 'Enter') {
       e.preventDefault();
       const recChoice = (a.choices || []).find((c) => c?.path && c.recommended);
       if (recChoice) answer(a, recChoice.number, document.activeElement);

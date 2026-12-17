@@ -96,3 +96,12 @@ test('work sublines drop repeated facts', () => {
   assert.equal(hq.subline({ state: 'rolling out', detail: 'no agent · rolling out · o/r#5 merged', next: 'worker' }, 'shipping'), 'rolling out · no agent · o/r#5 merged');
   assert.equal(hq.subline({ state: 'blocked', detail: '', next: 't-w' }, 'task'), 'blocked · after t-w');
 });
+
+test('item identity ignores freshly signed paths so later/answered/current survive a refresh', () => {
+  const hq = load();
+  const a = { kind: 'decide', task: 't-a', hash: 'h1', path: '/tap/AAAA', free_text_path: '/tap/AAAA' };
+  const b = { ...a, path: '/tap/BBBB', free_text_path: '/tap/BBBB' };
+  assert.equal(hq.actionID(a), hq.actionID(b));
+  assert.notEqual(hq.actionID(a), hq.actionID({ ...a, hash: 'h2' }));
+  assert.notEqual(hq.actionID({ kind: 'merge', task: 't', pr_number: 1 }), hq.actionID({ kind: 'merge', task: 't', pr_number: 2 }));
+});

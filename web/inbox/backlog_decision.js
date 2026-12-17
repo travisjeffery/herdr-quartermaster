@@ -29,7 +29,9 @@
     if (value != null) el.textContent = text(value);
     return el;
   };
-  const actionID = (a) => [a?.kind, a?.task, a?.hash, a?.path || a?.free_text_path || a?.command].map(text).join('|');
+  // Signed paths carry a fresh nonce on every snapshot, so they never belong
+  // in an item's identity: "Later" and the current item must survive a refresh.
+  const actionID = (a) => [a?.kind, a?.task, a?.hash, a?.result_id, a?.command, a?.pr_number].map(text).join('|');
   const hooks = () => window.qmDeskQueueHooks || {};
   const decidable = (a) => !!(a.path || a.free_text_path || a.command || (Array.isArray(a.choices) && a.choices.some((c) => c?.path)));
   // Every waiting item stays in the queue, since Attention no longer repeats
