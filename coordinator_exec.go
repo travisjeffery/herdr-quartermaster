@@ -688,6 +688,13 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 	_ = os.Remove(coordinatorExecSocket())
 	_ = os.Remove(coordinatorExecSocket() + ".token")
 
+	if hadPrev && !opts.FreshSession && prev.SessionFile != "" {
+		if _, err := os.Stat(prev.SessionFile); errors.Is(err, fs.ErrNotExist) && coordinatorSavedSessionUnused(prev) {
+			// Pi creates the session file at its first entry, so an unused
+			// fresh session has nothing to resume; begin fresh.
+			opts.FreshSession = true
+		}
+	}
 	args := append(slices.Clone(opts.Args), "--mode", "rpc")
 	resume := ""
 	if !opts.FreshSession && prev.SessionID != "" && prev.SessionFile == "" {
