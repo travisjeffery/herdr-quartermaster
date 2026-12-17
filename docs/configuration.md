@@ -228,6 +228,10 @@ max_panes = 6             # cap on open worker panes; the least recently used id
 workspace = "quartermaster workers"  # herdr workspace worker panes open in, one tab per worker
 idle_close = "10m"        # close a worker pane this long after its session stopped with nothing pending ("0s" disables)
 
+[workers]                 # worker context budget (docs/workers.md#fresh-context)
+fresh_context = true      # compact a running worker at the budget, start a fresh session in place of resuming one past it, compact pi-rpc workers between turns; false rolls back
+context_budget_tokens = 0 # 0: 200000; otherwise 100000..16777216
+
 [inbox_runner]            # opt-in headless coordinator turns for allowlisted inbox events (docs/inbox-runner.md)
 enabled = false           # opt-in; set false and restart ticker to roll back
 idle_seconds = 120        # min eligible item age and interactive coordinator idle window

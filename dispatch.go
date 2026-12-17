@@ -562,12 +562,24 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if headless {
 		// A worker that stopped in this worktree picks its session back up
 		// instead of starting over.
-		prompt, resume := text, ""
+		prompt, resume, fresh := text, "", false
+		env += claudeCompactWindowEnv(cfg)
 		if prev, ok := loadWorkerSession(name); ok && prev.SessionID != "" && !prev.running() && prev.Cwd == workdir {
-			resume = prev.SessionID
-			prompt = "quartermaster dispatched " + id + " to you again; continue where you left off. The current brief follows.\n\n" + text
+			// Past the context budget it starts fresh from a handoff
+			// instead ([workers] fresh_context, workers.go).
+			prompt, fresh = freshHeadlessBrief(cfg, prev, "quartermaster dispatched "+id+" to you again; continue where you left off.", func() (Bead, EffectiveRole, error) { return b, role, nil })
+			if !fresh {
+				resume = prev.SessionID
+				prompt = "quartermaster dispatched " + id + " to you again; continue where you left off. The current brief follows.\n\n" + text
+			}
 		}
-		if _, err := launchHeadlessWorker(rec, env, prompt, resume); err != nil {
+		launch := launchHeadlessWorker
+		if fresh {
+			launch = func(r workerSession, e, brief, _ string) (workerSession, error) {
+				return rotateHeadlessWorker(r, e, brief)
+			}
+		}
+		if _, err := launch(rec, env, prompt, resume); err != nil {
 			return "", err
 		}
 		where := "headless, log " + workerLogPath(name)

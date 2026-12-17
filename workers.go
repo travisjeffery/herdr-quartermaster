@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
@@ -65,6 +68,10 @@ type workerSession struct {
 	// PaneOpenedAt is when quartermaster last opened a pane for it; a pane
 	// that herdr doesn't list yet within paneRegisterGrace is still starting.
 	PaneOpenedAt time.Time `json:"pane_opened_at,omitzero"`
+	// Rotations counts fresh sessions started in place of resuming one past
+	// the context budget; RotatedFrom is the session the last one replaced.
+	Rotations   int    `json:"rotations,omitempty"`
+	RotatedFrom string `json:"rotated_from,omitempty"`
 }
 
 const (
@@ -217,6 +224,29 @@ func workerEnvLine(cfg Config, host, kind, id, role string) string {
 		}
 	}
 	return env
+}
+
+// claudeAutoCompactEnv is Claude Code's auto-compact window: it summarizes
+// the conversation, between model calls, as context approaches it.
+const claudeAutoCompactEnv = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+
+// claudeCompactWindowEnv sets a headless Claude Code worker's auto-compact
+// window to the [workers] context budget, so a long run compacts at the
+// budget rather than near the model's window. It goes on the env line of a
+// headless launch only: a pane worker is someone's interactive session. An
+// [agents.claude] env that sets the window itself wins, and so does
+// fresh_context = false.
+func claudeCompactWindowEnv(cfg Config) string {
+	budget := cfg.Workers.contextBudget()
+	if budget <= 0 {
+		return ""
+	}
+	for _, e := range cfg.Agents["claude"].Env {
+		if k, _, _ := strings.Cut(e, "="); k == claudeAutoCompactEnv {
+			return ""
+		}
+	}
+	return fmt.Sprintf(" %s=%d", claudeAutoCompactEnv, budget)
 }
 
 // headlessLaunch is one claude -p process to start.
@@ -666,8 +696,340 @@ func promptHeadlessWorker(target, text string) (bool, error) {
 	// The env line needs the store and agent settings; a config that fails a
 	// later check (no repo, say) still has them.
 	cfg, _ := loadConfig()
-	_, err := launchHeadlessWorker(rec, workerEnvLine(cfg, localHost, rec.Kind, rec.Task, rec.Role), text, rec.SessionID)
+	env := workerEnvLine(cfg, localHost, rec.Kind, rec.Task, rec.Role) + claudeCompactWindowEnv(cfg)
+	brief, fresh := freshHeadlessBrief(cfg, rec, text, func() (Bead, EffectiveRole, error) {
+		b, err := (Beads{}).Show(rec.Task)
+		if err != nil {
+			return Bead{}, EffectiveRole{}, err
+		}
+		role, err := cfg.resolveRoleForBead(b, rec.Role)
+		return b, role, err
+	})
+	if fresh {
+		_, err := rotateHeadlessWorker(rec, env, brief)
+		return true, err
+	}
+	_, err := launchHeadlessWorker(rec, env, text, rec.SessionID)
 	return true, err
+}
+
+// ---------------------------------------------------------------------------
+// Fresh context ([workers] fresh_context).
+//
+// A headless worker is one claude -p run per prompt, and every resume
+// re-reads the whole session. While it runs, Claude Code compacts at the
+// context budget (claudeCompactWindowEnv). Between runs, continuing a session
+// that stopped past the budget starts a fresh session instead, briefed with
+// the task, a shift handoff (shift.go) and the old session's last report as
+// its progress note, in the same worktree and branch.
+
+// claudeSessionTail is what a stopped Claude Code session's transcript says
+// about where it left off.
+type claudeSessionTail struct {
+	// Tokens is the context the next call would re-read: the last
+	// main-thread call's input (fresh, cached and cache-written) and output.
+	Tokens int
+	// Settled is true when the last main-thread message is an assistant
+	// message that ended its turn: no tool call pending and no prompt after it.
+	Settled bool
+	// Progress is the text of that last assistant message, the session's own
+	// report of where it stands, clipped to workerProgressMax.
+	Progress string
+}
+
+const (
+	// claudeTranscriptMaxLine skips a transcript line larger than this
+	// whole (a huge tool result) instead of ending the scan.
+	claudeTranscriptMaxLine = 32 << 20
+	// workerProgressMax bounds the progress note carried into a fresh session.
+	workerProgressMax = 6000
+)
+
+var claudeSessionIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,127}$`)
+
+// claudeTranscriptPath finds session's transcript: under the project
+// directory Claude Code names for cwd, else the one project directory that
+// holds the session (Claude Code shortens long directory names). "" when
+// none is found.
+func claudeTranscriptPath(cwd, session string) string {
+	if !claudeSessionIDRE.MatchString(session) {
+		return ""
+	}
+	projects := filepath.Join(claudeHome(), "projects")
+	if cwd != "" {
+		p := filepath.Join(projects, claudeProjectSlug(cwd), session+".jsonl")
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	paths, _ := filepath.Glob(filepath.Join(projects, "*", session+".jsonl"))
+	if len(paths) == 1 {
+		return paths[0]
+	}
+	return ""
+}
+
+// readClaudeSessionTail reads a Claude Code transcript's main thread.
+// Claude Code writes a line per content block, each carrying its message's
+// id, stop reason and usage. Subagent (sidechain) lines, meta lines and
+// synthetic messages are not the session's own calls.
+func readClaudeSessionTail(r io.Reader) claudeSessionTail {
+	var (
+		tail    claudeSessionTail
+		lastID  string
+		stop    string
+		text    []string
+		pending bool // a prompt or tool result came after the last assistant message
+		seen    bool
+	)
+	forEachLine(r, claudeTranscriptMaxLine, func(line []byte) bool {
+		if !bytes.Contains(line, []byte(`"type":"assistant"`)) && !bytes.Contains(line, []byte(`"type":"user"`)) {
+			return true
+		}
+		var e struct {
+			Type        string `json:"type"`
+			IsSidechain bool   `json:"isSidechain"`
+			IsMeta      bool   `json:"isMeta"`
+			Message     struct {
+				ID         string          `json:"id"`
+				Model      string          `json:"model"`
+				StopReason string          `json:"stop_reason"`
+				Content    json.RawMessage `json:"content"`
+				Usage      *struct {
+					Input      int `json:"input_tokens"`
+					CacheWrite int `json:"cache_creation_input_tokens"`
+					CacheRead  int `json:"cache_read_input_tokens"`
+					Output     int `json:"output_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &e) != nil || e.IsSidechain || e.IsMeta {
+			return true
+		}
+		switch e.Type {
+		case "user":
+			pending = true
+		case "assistant":
+			if e.Message.Model == "<synthetic>" {
+				return true
+			}
+			if e.Message.ID != lastID || !seen {
+				lastID, text, stop = e.Message.ID, nil, ""
+			}
+			seen, pending = true, false
+			if e.Message.StopReason != "" {
+				stop = e.Message.StopReason
+			}
+			if u := e.Message.Usage; u != nil {
+				if n := u.Input + u.CacheWrite + u.CacheRead + u.Output; n > 0 {
+					tail.Tokens = n
+				}
+			}
+			var blocks []struct{ Type, Text string }
+			if json.Unmarshal(e.Message.Content, &blocks) == nil {
+				for _, b := range blocks {
+					if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+						text = append(text, b.Text)
+					}
+				}
+			}
+		}
+		return true
+	})
+	tail.Settled = seen && !pending && stop != "" && stop != "tool_use"
+	tail.Progress = clipMiddle(strings.TrimSpace(strings.Join(text, "\n\n")), workerProgressMax)
+	return tail
+}
+
+// clipMiddle keeps s's first and last halves of limit bytes, on rune
+// boundaries, around a marker: a report's summary leads and its next steps
+// close it.
+func clipMiddle(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	head, tail := limit/2, len(s)-limit/2
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
+	}
+	return s[:head] + "\n\n[… middle of the report omitted …]\n\n" + s[tail:]
+}
+
+// headlessRotationDue reports whether continuing rec, a stopped headless
+// session, should start a fresh session instead, and returns what its
+// transcript says. Only a safe point qualifies: the process has exited, so
+// no tool call can be running; the record's last hook event ended a turn;
+// and the transcript shows that turn settled with nothing pending. It
+// rotates only at or past budget; anything it cannot read keeps the resume.
+func headlessRotationDue(rec workerSession, budget int) (claudeSessionTail, bool) {
+	if budget <= 0 || rec.Mode != herdrWorkersHeadless || rec.SessionID == "" || rec.running() || !rec.stopped() {
+		return claudeSessionTail{}, false
+	}
+	path := claudeTranscriptPath(rec.Cwd, rec.SessionID)
+	if path == "" {
+		return claudeSessionTail{}, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return claudeSessionTail{}, false
+	}
+	defer f.Close()
+	tail := readClaudeSessionTail(f)
+	return tail, tail.Settled && tail.Tokens >= budget
+}
+
+// freshHeadlessBrief decides whether rec continues in a fresh session and,
+// when it does, records the handoff and returns the fresh session's brief.
+// message is what would have resumed rec; task looks the task and its role
+// up, only once the transcript says the session is past the budget. A task
+// waiting on the operator (needs_me) keeps its session: a question is
+// waiting on an answer. Any failure keeps the resume.
+func freshHeadlessBrief(cfg Config, rec workerSession, message string, task func() (Bead, EffectiveRole, error)) (string, bool) {
+	budget := cfg.Workers.contextBudget()
+	tail, due := headlessRotationDue(rec, budget)
+	if !due {
+		return "", false
+	}
+	b, role, err := task()
+	if err != nil || b.Status == StatusNeedsMe || b.Status == StatusClosed {
+		return "", false
+	}
+	brief, err := writeFreshHandoff(cfg, freshContextEnv(cfg), rec, tail, b, role, budget, message)
+	if err != nil {
+		return "", false
+	}
+	return brief, true
+}
+
+// freshContextEnv is the slice of the shift environment a rotation uses:
+// the task's records and the worktree's git state, no panes.
+func freshContextEnv(cfg Config) shiftEnv {
+	bd := Beads{}
+	return shiftEnv{
+		note: bd.Note,
+		inspectGit: func(host, dir string) (shiftGitInfo, error) {
+			return liveInspectShiftGit(cfg, host, dir)
+		},
+		loadPR: func(id string) (PR, bool) {
+			pr, ok := loadState().PRs[id]
+			return pr, ok
+		},
+		loadReview:     loadReviewLoop,
+		loadMilestones: readMilestones,
+		journal:        appendJournal,
+		now:            time.Now,
+	}
+}
+
+// writeFreshHandoff saves the shift handoff for a fresh session replacing
+// prev, notes it on the task (no session text), and returns the brief: the
+// task's brief, the handoff with prev's progress note, and message.
+func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claudeSessionTail, b Bead, role EffectiveRole, budget int, message string) (string, error) {
+	unlock, err := lockShift(b.ID)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	last, hasLast, err := loadShiftHandoff(b.ID)
+	if err != nil {
+		return "", err
+	}
+	num, history := nextShiftNumber(last, hasLast)
+	// Git state is context, not a precondition: the fresh session checks
+	// the worktree itself.
+	var git shiftGitInfo
+	if role.Worktree && env.inspectGit != nil {
+		git, _ = env.inspectGit(localHost, prev.Cwd)
+	}
+	branch := prev.Branch
+	if git.Branch != "" {
+		branch = git.Branch
+	}
+	repoRef := ""
+	if !role.Worktree {
+		if rn, ok := cfg.repoName(b); ok {
+			repoRef = cfg.Repo
+			if rn != "" {
+				repoRef = cfg.Repos[rn]
+			}
+		}
+	}
+	useGitHub := cfg.repoUsesGitHub(cfg.repoFor(b))
+	var pr PR
+	hasPR := false
+	if useGitHub && env.loadPR != nil {
+		pr, hasPR = env.loadPR(b.ID)
+	}
+	h := ShiftHandoff{
+		Version:         shiftSchemaVersion,
+		Bead:            b.ID,
+		Title:           b.Title,
+		Role:            role.Name,
+		ShiftNumber:     num,
+		CreatedAt:       env.clock().UTC(),
+		By:              "quartermaster",
+		Reason:          fmt.Sprintf("context budget: the previous session reached %d tokens (budget %d)", tail.Tokens, budget),
+		Host:            localHost,
+		Worktree:        role.Worktree,
+		Workdir:         prev.Cwd,
+		RepoRef:         repoRef,
+		Branch:          branch,
+		HeadSHA:         git.HeadSHA,
+		Dirty:           git.Dirty,
+		DirtyCount:      git.DirtyCount,
+		DirtyFiles:      git.DirtyFiles,
+		RecentCommits:   git.RecentCommits,
+		PreviousAgent:   prev.Kind,
+		PreviousSession: prev.SessionID,
+		NextAgent:       prev.Kind,
+		Acceptance:      acceptanceCriteria(b.Description),
+		RecentNotes:     extractRecentShiftNotes(b.Notes, shiftMaxRecentNotes),
+		PriorHandoffs:   history,
+		Progress:        tail.Progress,
+	}
+	fillShiftContext(env, &h, b, useGitHub, pr, hasPR)
+	path, err := saveShiftHandoff(h)
+	if err != nil {
+		return "", err
+	}
+	if env.note != nil {
+		if err := env.note(b.ID, formatHandoffNote(h, path)); err != nil {
+			return "", err
+		}
+	}
+	roleInstr, err := loadRoleInstructions(role)
+	if err != nil {
+		return "", err
+	}
+	if env.journal != nil {
+		_ = env.journal(journalRecord{
+			At:     h.CreatedAt,
+			Kind:   journalShift,
+			Bead:   b.ID,
+			Class:  classHousekeeping,
+			Action: "fresh-context",
+			Pass:   true,
+			Text:   fmt.Sprintf("rotated %s to a fresh session (shift #%d, %d tokens, budget %d)", b.ID, num, tail.Tokens, budget),
+		})
+	}
+	brief := buildShiftBriefWithForge(b, role, h, path, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
+	return brief + "\n## The message this session starts with\n\nIt was sent to the previous session; act on it now.\n\n" + message + "\n", nil
+}
+
+// rotateHeadlessWorker starts a fresh headless session for rec with brief in
+// place of resuming rec's session. The record drops the old session ID, so
+// nothing resumes it, until the new session's first hook records its own.
+func rotateHeadlessWorker(rec workerSession, env, brief string) (workerSession, error) {
+	if _, err := updateWorkerSession(rec.Name, false, func(w *workerSession) {
+		w.Rotations++
+		w.RotatedFrom, w.SessionID = w.SessionID, ""
+	}); err != nil {
+		return rec, err
+	}
+	return launchHeadlessWorker(rec, env, brief, "")
 }
 
 // noteWorkerSessionEvent records a hook event's session on its task's

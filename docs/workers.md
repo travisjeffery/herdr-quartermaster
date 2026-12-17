@@ -35,7 +35,8 @@ For a Claude worker on the local host, dispatch does the following:
 
 If the task's last headless session stopped in the same worktree, dispatching
 it again resumes that session (`--resume`) with the current brief instead of
-starting over.
+starting over. A session past the context budget starts fresh instead (see
+[Fresh context](#fresh-context)).
 
 While the process runs, quartermaster lists the worker as the task's agent, so
 the ticker, the reaper, orphan finishing and a second dispatch all see that
@@ -67,6 +68,49 @@ with one tab per worker. A pane opens in any of these ways:
 A message sent to a stopped headless worker (for example, through
 `quartermaster message`) resumes the session headless, with the message as its
 prompt. A message sent to a running one is refused until the worker stops.
+
+## Fresh context
+
+Every resume of a headless worker re-reads its whole session, so a long task
+gets more expensive with every call. With `[workers] fresh_context` on (the
+default), a worker's context stays near `context_budget_tokens` (default
+200000):
+
+- **While it runs**, the worker's env line sets
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to the budget. Claude Code then compacts
+  the conversation between model calls as it approaches the budget, instead
+  of near the model's own window (a 1M-token model otherwise runs to hundreds
+  of thousands of tokens). An `[agents.claude] env` entry that sets the window
+  itself wins.
+- **When it is resumed**, by a message or by dispatching the task again, a
+  session that stopped past the budget is not resumed. A fresh session starts
+  in the same worktree and branch. Its brief is the task's brief, a
+  [shift handoff](shift-handoff.md) (git state, PR, review, milestones,
+  acceptance, recent notes) with the old session's last report as its
+  progress note, and then the message that resumed it.
+
+A rotation happens only at a safe point: the `claude -p` process has exited,
+so no tool call is running; its last hook event was `Stop` or `SessionEnd`,
+not a wait on the operator; its transcript ends with an assistant message
+that ended its turn, with no tool call or prompt after it; and the task is not
+`needs_me`, where a question is waiting on an answer. Anything quartermaster
+can't read (no transcript, say) keeps the resume.
+
+Each rotation writes the handoff to `<state>/handoffs/<task>.json` (0600) and
+notes `HANDOFF: shift #N (claude) | ... | reason: context budget: ...` on the
+task. The progress note is session text, so it stays in the handoff file and
+the brief, never in the note. The session record counts `rotations` and keeps
+the replaced session in `rotated_from`; its `session_id` is empty until the
+fresh session's first hook records the new one.
+
+Pane workers are left alone: someone may be typing in them, and
+`quartermaster shift` hands one off by hand. pi-rpc workers compact between
+turns instead ([pi-rpc.md](pi-rpc.md#fresh-context)).
+
+To roll back, set `fresh_context = false` under `[workers]`. Workers then
+resume as before and Claude Code compacts at its own window. The ticker,
+`quartermaster message` and dispatch read the setting on each call. A running
+`claude -p` process keeps the window it started with until it exits.
 
 ## Closing panes
 
@@ -104,6 +148,10 @@ workers = "headless"                # or "pane" for an interactive pane per work
 max_panes = 6                       # 0 means no cap
 workspace = "quartermaster workers" # label of the workspace worker panes open in
 idle_close = "10m"                  # "0s" turns off idle closing
+
+[workers]
+fresh_context = true                # compact or rotate worker sessions past the budget
+context_budget_tokens = 200000      # 0 means 200000; at least 100000
 ```
 
 Headless workers rely on the worker's agent arguments for permissions

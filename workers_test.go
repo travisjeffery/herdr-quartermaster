@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
@@ -741,5 +743,344 @@ func TestActivitySessionOpenEndpoint(t *testing.T) {
 	}
 	if len(opened) != 1 {
 		t.Fatalf("a refused request opened a session: %v", opened)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fresh context ([workers] fresh_context).
+
+func TestWorkersConfigContextBudget(t *testing.T) {
+	write := func(t *testing.T, body string) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("repo = \"/tmp/qm-repo\"\n"+body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, "")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Workers.freshContext() || cfg.Workers.contextBudget() != defaultWorkerContextBudget {
+		t.Fatalf("defaults = %+v, budget %d", cfg.Workers, cfg.Workers.contextBudget())
+	}
+	if (Config{}).Workers.contextBudget() != defaultWorkerContextBudget {
+		t.Fatal("a Config built in code has no budget; fresh_context is on by default")
+	}
+	write(t, "[workers]\nfresh_context = false\ncontext_budget_tokens = 300000\n")
+	if cfg, err = loadConfig(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Workers.freshContext() || cfg.Workers.contextBudget() != 0 {
+		t.Fatalf("off = %+v, budget %d", cfg.Workers, cfg.Workers.contextBudget())
+	}
+	write(t, "[workers]\ncontext_budget_tokens = 300000\n")
+	if cfg, err = loadConfig(); err != nil || cfg.Workers.contextBudget() != 300000 {
+		t.Fatalf("set = %+v, %v", cfg.Workers, err)
+	}
+	for body, want := range map[string]string{
+		"[workers]\ncontext_budget_tokens = 99999\n":  "[workers] context_budget_tokens",
+		"[workers]\ncontext_budget_tokens = -1\n":     "[workers] context_budget_tokens",
+		"[workers]\nfresh_contxt = true\n":            `[workers] unknown setting "fresh_contxt"`,
+		"[workers]\ncontext_budget_tokens = 100000\n": "",
+	} {
+		write(t, body)
+		_, err := loadConfig()
+		if want == "" {
+			if err != nil {
+				t.Errorf("%q: %v", body, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want %q", body, err, want)
+		}
+	}
+}
+
+func TestClaudeCompactWindowEnv(t *testing.T) {
+	cfg := hostsConfig()
+	if env := claudeCompactWindowEnv(cfg); env != " CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000" {
+		t.Fatalf("default = %q", env)
+	}
+	// Only headless launches get it: a pane worker's env line is unchanged.
+	if env := workerEnvLine(cfg, localHost, "claude", "ce-1", ""); strings.Contains(env, claudeAutoCompactEnv) {
+		t.Fatalf("pane env line = %q", env)
+	}
+	cfg.Workers.ContextBudgetTokens = 150000
+	if env := claudeCompactWindowEnv(cfg); env != " CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000" {
+		t.Fatalf("budget = %q", env)
+	}
+	off := false
+	cfg.Workers.FreshContext = &off
+	if env := claudeCompactWindowEnv(cfg); env != "" {
+		t.Fatalf("fresh_context = false still sets the window: %q", env)
+	}
+	// The operator's own window wins.
+	cfg.Workers.FreshContext = nil
+	cfg.Agents = map[string]AgentConfig{"claude": {Env: []string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000"}}}
+	if env := claudeCompactWindowEnv(cfg); env != "" {
+		t.Fatalf("agent env = %q", env)
+	}
+}
+
+// Claude Code transcript lines for the fresh-context tests.
+func ccAssistant(id, stop string, tokens int, blocks ...map[string]any) map[string]any {
+	return map[string]any{"type": "assistant", "message": map[string]any{
+		"id": id, "model": "claude-opus-5-5", "role": "assistant", "stop_reason": stop, "content": blocks,
+		"usage": map[string]any{"input_tokens": 10, "cache_read_input_tokens": tokens - 110, "cache_creation_input_tokens": 0, "output_tokens": 100},
+	}}
+}
+func ccUser(content any) map[string]any {
+	return map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": content}}
+}
+func ccText(s string) map[string]any { return map[string]any{"type": "text", "text": s} }
+func ccToolUse() map[string]any {
+	return map[string]any{"type": "tool_use", "id": "tu-1", "name": "Bash", "input": map[string]any{"command": "go test"}}
+}
+func ccToolResult() any {
+	return []map[string]any{{"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"}}
+}
+
+func ccTranscript(t *testing.T, lines ...map[string]any) string {
+	t.Helper()
+	var b strings.Builder
+	for _, l := range lines {
+		raw, err := json.Marshal(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// writeCCTranscript writes session's transcript where Claude Code keeps it
+// for a session working in cwd.
+func writeCCTranscript(t *testing.T, cwd, session string, lines ...map[string]any) {
+	t.Helper()
+	dir := filepath.Join(claudeHome(), "projects", claudeProjectSlug(cwd))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, session+".jsonl"), []byte(ccTranscript(t, lines...)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadClaudeSessionTail(t *testing.T) {
+	settled := []map[string]any{
+		{"type": "session-owner"},
+		ccUser("do the task"),
+		ccAssistant("m1", "tool_use", 1000, ccToolUse()),
+		ccUser(ccToolResult()),
+		// One message, one line per block, the same usage on each.
+		ccAssistant("m2", "end_turn", 250000, ccText("Shipped X.")),
+		ccAssistant("m2", "end_turn", 250000, ccText("## Next\n1. Wait for CI.")),
+	}
+	tail := readClaudeSessionTail(strings.NewReader(ccTranscript(t, settled...)))
+	if !tail.Settled || tail.Tokens != 250000 || tail.Progress != "Shipped X.\n\n## Next\n1. Wait for CI." {
+		t.Fatalf("settled tail = %+v", tail)
+	}
+
+	sidechain := ccAssistant("s1", "tool_use", 900000, ccToolUse())
+	sidechain["isSidechain"] = true
+	meta := ccUser("<local-command-caveat>")
+	meta["isMeta"] = true
+	synthetic := ccAssistant("syn", "end_turn", 0, ccText("No response requested."))
+	synthetic["message"].(map[string]any)["model"] = "<synthetic>"
+	tail = readClaudeSessionTail(strings.NewReader(ccTranscript(t, append(slices.Clone(settled), sidechain, meta, synthetic)...)))
+	if !tail.Settled || tail.Tokens != 250000 || !strings.HasPrefix(tail.Progress, "Shipped X.") {
+		t.Fatalf("subagent, meta and synthetic lines are not the session's: %+v", tail)
+	}
+
+	for name, lines := range map[string][]map[string]any{
+		"a tool call pending":   {ccUser("go"), ccAssistant("m1", "tool_use", 300000, ccText("Running the tests."), ccToolUse())},
+		"a tool result pending": {ccUser("go"), ccAssistant("m1", "tool_use", 300000, ccToolUse()), ccUser(ccToolResult())},
+		"a prompt unanswered":   append(slices.Clone(settled), ccUser("and one more thing")),
+		"empty":                 {{"type": "session-owner"}},
+	} {
+		if tail := readClaudeSessionTail(strings.NewReader(ccTranscript(t, lines...))); tail.Settled {
+			t.Errorf("%s: settled = true (%+v)", name, tail)
+		}
+	}
+}
+
+func TestClipMiddle(t *testing.T) {
+	if got := clipMiddle("short", 10); got != "short" {
+		t.Fatal(got)
+	}
+	s := strings.Repeat("é", 50) + strings.Repeat("x", 100) + strings.Repeat("ü", 50)
+	got := clipMiddle(s, 120)
+	if !utf8.ValidString(got) || !strings.HasPrefix(got, "éé") || !strings.HasSuffix(got, "üü") || !strings.Contains(got, "omitted") {
+		t.Fatalf("clipped = %q", got)
+	}
+	if len(got) > 120+len("\n\n[… middle of the report omitted …]\n\n")+2 {
+		t.Fatalf("clipped length %d", len(got))
+	}
+}
+
+func TestHeadlessRotationDueOnlyAtSafePoint(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	wt := t.TempDir()
+	writeCCTranscript(t, wt, "sess-big", ccUser("go"), ccAssistant("m1", "end_turn", 250000, ccText("Done so far.")))
+	writeCCTranscript(t, wt, "sess-mid-tool", ccUser("go"), ccAssistant("m1", "tool_use", 250000, ccToolUse()))
+	writeCCTranscript(t, wt, "sess-small", ccUser("go"), ccAssistant("m1", "end_turn", 120000, ccText("Small.")))
+	base := workerSession{Task: "rd-1", Name: "rd-1", Mode: herdrWorkersHeadless, Kind: "claude", Cwd: wt, SessionID: "sess-big", LastKind: store.ActivityStop}
+	if tail, due := headlessRotationDue(base, 200000); !due || tail.Tokens != 250000 || tail.Progress != "Done so far." {
+		t.Fatalf("past budget at a safe point: due %v, %+v", due, tail)
+	}
+	ended := base
+	ended.LastKind = store.ActivitySessionEnd
+	if _, due := headlessRotationDue(ended, 200000); !due {
+		t.Fatal("a session that ended after its Stop is at rest")
+	}
+	running := base
+	running.PID, running.PIDStart = os.Getpid(), processStartTime(os.Getpid())
+	for name, c := range map[string]struct {
+		rec    workerSession
+		budget int
+	}{
+		"flag off":           {base, 0},
+		"under budget":       {base, 300000},
+		"small session":      {func() workerSession { r := base; r.SessionID = "sess-small"; return r }(), 200000},
+		"tool call pending":  {func() workerSession { r := base; r.SessionID = "sess-mid-tool"; return r }(), 200000},
+		"waiting on a reply": {func() workerSession { r := base; r.LastKind = store.ActivityWaitingOnUser; return r }(), 200000},
+		"turn never ended":   {func() workerSession { r := base; r.LastKind = store.ActivityPrompt; return r }(), 200000},
+		"still running":      {running, 200000},
+		"no transcript":      {func() workerSession { r := base; r.SessionID = "sess-gone"; return r }(), 200000},
+		"pane session":       {func() workerSession { r := base; r.Mode = herdrWorkersPane; return r }(), 200000},
+	} {
+		if _, due := headlessRotationDue(c.rec, c.budget); due {
+			t.Errorf("%s: rotated", name)
+		}
+	}
+}
+
+func TestPromptHeadlessWorkerRotatesPastBudget(t *testing.T) {
+	dir := fakeWorkersHerdr(t)
+	launches := stubHeadless(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("FAKE_BEAD", `[{"id":"fc-1","title":"Long task","status":"in_progress","description":"Do it.\n\n## Acceptance\n- tests pass","notes":"PR: https://github.com/o/r/pull/7"}]`)
+	wt := t.TempDir()
+	writeCCTranscript(t, wt, "sess-big",
+		ccUser("brief"),
+		ccAssistant("m1", "tool_use", 180000, ccToolUse()),
+		ccUser(ccToolResult()),
+		ccAssistant("m2", "end_turn", 260000, ccText("PROGRESS-MARKER: pushed the fix; next: watch CI.")))
+	writeWorkerSession(t, workerSession{Task: "fc-1", Name: "fc-1", Mode: herdrWorkersHeadless, Kind: "claude", Cwd: wt, Branch: "tj/long-task", SessionID: "sess-big", LastKind: store.ActivityStop, Args: []string{"--model", "opus"}})
+
+	if err := newHerdr().Prompt("fc-1", "CI failed: go vet"); err != nil {
+		t.Fatal(err)
+	}
+	if len(*launches) != 1 {
+		t.Fatalf("launches = %d", len(*launches))
+	}
+	l := (*launches)[0]
+	if slices.Contains(l.Args, "--resume") || !slices.Equal(l.Args[:3], []string{"-p", "--model", "opus"}) {
+		t.Fatalf("a rotation resumed the old session: %q", l.Args)
+	}
+	if l.Cwd != wt || !strings.Contains(l.Env, "QUARTERMASTER_BEAD='fc-1'") || !strings.Contains(l.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000") {
+		t.Fatalf("launch cwd %q env %q", l.Cwd, l.Env)
+	}
+	for _, want := range []string{"fc-1", "Shift Handoff (Shift #1", "PROGRESS-MARKER: pushed the fix", "tj/long-task", "tests pass", "CI failed: go vet", "context budget: the previous session reached 260000 tokens (budget 200000)"} {
+		if !strings.Contains(l.Prompt, want) {
+			t.Errorf("fresh brief lacks %q", want)
+		}
+	}
+	rec, _ := loadWorkerSession("fc-1")
+	if rec.SessionID != "" || rec.RotatedFrom != "sess-big" || rec.Rotations != 1 || !rec.running() || rec.Cwd != wt || rec.Branch != "tj/long-task" {
+		t.Fatalf("record = %+v", rec)
+	}
+	h, ok, err := loadShiftHandoff("fc-1")
+	if err != nil || !ok || h.ShiftNumber != 1 || h.PreviousSession != "sess-big" || h.Workdir != wt || h.Branch != "tj/long-task" || !strings.Contains(h.Progress, "PROGRESS-MARKER") {
+		t.Fatalf("handoff = %+v, %v, %v", h, ok, err)
+	}
+	bd := strings.Join(logLines(t, dir, "bd"), "\n")
+	if !strings.Contains(bd, "note fc-1 HANDOFF: shift #1 (claude)") || !strings.Contains(bd, "reason: context budget") {
+		t.Fatalf("no HANDOFF note:\n%s", bd)
+	}
+	if strings.Contains(bd, "PROGRESS-MARKER") {
+		t.Fatal("session text reached the task's notes")
+	}
+
+	// The fresh session's first hook records its own session; it is not
+	// rotated again until it, too, passes the budget.
+	noteWorkerSessionEvent(store.ActivityEvent{Task: "fc-1", SessionID: "sess-fresh", Kind: store.ActivitySessionStart, At: time.Now()})
+	_, _ = updateWorkerSession("fc-1", false, func(w *workerSession) { w.PID, w.PIDStart, w.LastKind = 0, "", store.ActivityStop })
+	writeCCTranscript(t, wt, "sess-fresh", ccUser("handoff"), ccAssistant("f1", "end_turn", 40000, ccText("Watching CI.")))
+	if err := newHerdr().Prompt("fc-1", "CI passed"); err != nil {
+		t.Fatal(err)
+	}
+	if l := (*launches)[1]; l.Prompt != "CI passed" || !slices.Contains(l.Args, "--resume") || l.Args[slices.Index(l.Args, "--resume")+1] != "sess-fresh" {
+		t.Fatalf("under budget the fresh session resumes: %q / %q", l.Args, l.Prompt)
+	}
+}
+
+func TestPromptHeadlessWorkerKeepsSessionWhenWaitingOnAnswer(t *testing.T) {
+	fakeWorkersHerdr(t)
+	launches := stubHeadless(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("FAKE_BEAD", `[{"id":"fc-2","title":"Asked","status":"needs_me"}]`)
+	wt := t.TempDir()
+	writeCCTranscript(t, wt, "sess-q", ccUser("brief"), ccAssistant("m1", "end_turn", 300000, ccText("QUESTION: which option?")))
+	writeWorkerSession(t, workerSession{Task: "fc-2", Name: "fc-2", Mode: herdrWorkersHeadless, Kind: "claude", Cwd: wt, SessionID: "sess-q", LastKind: store.ActivityStop})
+	if err := newHerdr().Prompt("fc-2", "option 2"); err != nil {
+		t.Fatal(err)
+	}
+	if l := (*launches)[0]; l.Prompt != "option 2" || l.Args[slices.Index(l.Args, "--resume")+1] != "sess-q" {
+		t.Fatalf("a task waiting on an answer rotated: %q / %q", l.Args, l.Prompt)
+	}
+	if _, ok, _ := loadShiftHandoff("fc-2"); ok {
+		t.Fatal("wrote a handoff without rotating")
+	}
+}
+
+func TestDispatchHeadlessRotatesPastBudget(t *testing.T) {
+	fakeWorkersHerdr(t)
+	launches := stubHeadless(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	repo, _ := initRPCTestGitRepo(t, "main")
+	cfg := hostsConfig()
+	cfg.Repo = repo
+	cfg.BaseBranch = "main"
+	cfg.WorkerAgent = "claude"
+	cfg.Worktrees.Cow = worktreeCowOff
+	cfg.Worktrees.Directory = t.TempDir()
+	cfg.HerdrWorkers.Workers = herdrWorkersHeadless
+	t.Setenv("FAKE_BEAD", `[{"id":"rr-1","title":"Again","status":"in_progress","labels":["next"]}]`)
+	if _, err := dispatch(cfg, newHerdr(), "rr-1", DispatchOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	first := (*launches)[0]
+	if !strings.Contains(first.Env, " CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000") {
+		t.Fatalf("headless env = %q", first.Env)
+	}
+	_, _ = updateWorkerSession("rr-1", false, func(w *workerSession) {
+		w.PID, w.PIDStart, w.SessionID, w.LastKind = 0, "", "sess-long", store.ActivityStop
+	})
+	writeCCTranscript(t, first.Cwd, "sess-long", ccUser("brief"), ccAssistant("m1", "end_turn", 410000, ccText("PROGRESS-MARKER: halfway.")))
+	if _, err := dispatch(cfg, newHerdr(), "rr-1", DispatchOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	l := (*launches)[1]
+	if slices.Contains(l.Args, "--resume") || l.Cwd != first.Cwd {
+		t.Fatalf("redispatch past budget: args %q cwd %q (first %q)", l.Args, l.Cwd, first.Cwd)
+	}
+	for _, want := range []string{"Shift Handoff (Shift #1", "PROGRESS-MARKER: halfway.", "quartermaster dispatched rr-1 to you again"} {
+		if !strings.Contains(l.Prompt, want) {
+			t.Errorf("redispatch brief lacks %q", want)
+		}
+	}
+	h, ok, _ := loadShiftHandoff("rr-1")
+	if !ok || h.Workdir != first.Cwd || h.Branch == "" || h.HeadSHA == "" {
+		t.Fatalf("handoff = %+v", h)
+	}
+	if rec, _ := loadWorkerSession("rr-1"); rec.RotatedFrom != "sess-long" || rec.SessionID != "" {
+		t.Fatalf("record = %+v", rec)
 	}
 }

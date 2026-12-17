@@ -684,6 +684,40 @@ read-only viewer described above. Monitor disk usage and keep trials
 bounded. Socket paths must fit the platform's Unix socket path limit; use a
 short absolute `QUARTERMASTER_STATE_DIR` for deep scratch directories.
 
+## Fresh context
+
+With `[workers] fresh_context` on (the default), the supervisor keeps a
+worker's session near `context_budget_tokens` (default 200000). After a turn
+settles it reads the session's context size from pi
+(`get_session_stats`). Past the budget, it asks pi to compact, with
+instructions that turn the summary into a progress note: what is done and how
+it was verified, the exact next step, decisions, checks still to run and open
+questions, pointing at the task, branch, commits and PR rather than restating
+them. The worker keeps the same session, worktree and branch.
+
+It compacts only at a safe point, because pi's `compact` aborts a running
+turn first. The worker must be settled (phase `idle`, so no tool call is
+running), with no prompt admitted since the turn settled, no steer queued or
+in flight, no question or dialog open (not `blocked`), not parked or
+stopping, and its task not `needs_me`. Compactions are at least 10 minutes
+apart, and once one leaves more than half the budget, the next waits until
+the context reaches twice what it left.
+
+While it compacts, `status` shows `compacting: true` and phase `working`.
+pi rejects prompts mid-compaction, so the supervisor refuses them first,
+before writing a receipt. A message then reads as not sent, and the same
+request can be sent again. The task gets a note with the token counts:
+`CONTEXT: compacted the pi-rpc worker session at N tokens (budget B) to about
+M ...`, or the error if it failed. The [headless
+coordinator](pi-headless.md) sees a compacting worker as not idle, as it
+would a running turn.
+
+Rollback: `fresh_context = false` under `[workers]`. Supervisors read the
+budget when they start, so a running worker keeps compacting until it is next
+stopped and resumed through the [guarded lifecycle](#guarded-graceful-only-lifecycle)
+(`rpc stop-graceful`, then `rpc resume`). pi's own compaction near its window
+still applies either way.
+
 ## Rollout and rollback
 
 1. Build/test the branch and run the isolated trial above.

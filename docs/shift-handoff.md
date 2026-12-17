@@ -18,7 +18,9 @@ debugging) accumulate noisy transcripts and context bloat. `quartermaster
 resume` deliberately continues the old transcript (`--continue` /
 `--session-id <bead>`), whereas `quartermaster shift` hands the thread over to
 a **fresh-context session** carrying a structured summary of where things
-stand.
+stand. A headless Claude worker resumed past the `[workers]` context
+budget gets the same handoff automatically, with its last report as a
+progress note ([workers.md](workers.md#fresh-context)).
 
 ### Usage
 
