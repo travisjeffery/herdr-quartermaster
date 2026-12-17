@@ -631,6 +631,15 @@ type DeskConfig struct {
 	// underlying segments in memory. Defaults to true when omitted; set false
 	// to opt in to full activity by default.
 	ResponsesOnly *bool `toml:"responses_only"`
+	// MetricsSessions lets `quartermaster desk metrics` read the agents'
+	// session records: token totals by role and session, and the desk's
+	// busy time from before its event log. Defaults to true when omitted;
+	// false reports from the desk's inputs and event log alone.
+	MetricsSessions *bool `toml:"metrics_sessions"`
+}
+
+func (d DeskConfig) metricsSessions() bool {
+	return d.MetricsSessions == nil || *d.MetricsSessions
 }
 
 func (d DeskConfig) disposableSessions() bool {

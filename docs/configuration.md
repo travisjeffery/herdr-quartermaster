@@ -91,6 +91,7 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # inbox_socket = false    # true: serve desk-inbox.sock when no in-process desk TUI owns it
 # keybinds = "emacs"      # desk attach composer keybind mode: "emacs" (default), "vim", or "default"
 # responses_only = true   # true (default): hide thinking & tool activity on startup; false: opt in to full activity (toggle with Ctrl-O / /activity / /responses)
+# metrics_sessions = true # true (default): `desk metrics` reads the agents' session records for tokens by role and pre-event-log busy time; false: inputs and event log only
 
 # [roles.reviewer]        # configurable worker roles (docs/roles.md); built-in presets: implementer, reviewer, investigator, rollout, autoresearch
 # worktree = false        # default true for implementer/autoresearch/custom, false for built-in reviewer/investigator/rollout
