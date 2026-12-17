@@ -2038,9 +2038,11 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		c, next := catchupFromThreadsAt(s.fullCfg, threads, closedBeads, snoozes, prev, now)
 		catchupNext = next
 		snap.Catchup = &c
-		enrichCatchupBacklog(&snap)
 	}
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
+	// Enrich after the handoff results exist: unacknowledged results join
+	// the queue alongside decisions and ready PRs.
+	enrichCatchupBacklog(&snap)
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
 
 	snap.Desk = &deskSummary
@@ -3300,16 +3302,17 @@ var tapInboxBodyTmpl = template.Must(template.New("inbox-body").Funcs(tapInboxFu
     <article class="card" data-catchup-task="{{.Task}}">
       <div class="card-meta">{{template "taskBadgeLink" .Task}}<span class="tag">{{.Kind}}</span>{{if ge .Class 0}}<span class="tag">C{{.Class}}</span>{{end}}</div>
       <div class="fleet-row-title">{{.Title}}</div>
-      {{if .Question}}<div>{{.Question}}</div>{{end}}
-      {{if .Details}}<div class="details">{{.Details}}</div>{{end}}
+      {{if .Question}}<div class="catchup-question">{{.Question}}</div>{{end}}
+      {{if .Evidence}}<div class="catchup-evidence">{{.Evidence}}</div>{{end}}
       {{if .Choices}}<div class="opts">{{range .Choices}}{{if .Path}}<a class="opt-btn{{if .Recommended}} rec-opt{{end}}" href="{{.Path}}" data-backlog-choice="{{.Number}}"><span class="opt-top">{{.Number}}. {{.Label}}</span>{{if .Description}}<span class="opt-desc">{{.Description}}</span>{{end}}</a>{{end}}{{end}}</div>
       {{else if .Options}}<div>{{range $i, $o := .Options}}{{if $i}} · {{end}}{{$o}}{{end}}</div>{{end}}
       {{if .Path}}<div class="opts"><a class="opt-btn" href="{{.Path}}">Review decision</a></div>{{end}}
       {{if .FreeTextPath}}<div class="opts"><a class="opt-btn" href="{{.FreeTextPath}}">Answer…</a></div>{{end}}
-      {{if gt .Recommendation 0}}<div>pick: {{.Recommendation}}{{if .RecommendationLabel}} — {{.RecommendationLabel}}{{end}}</div>{{end}}
+      {{if eq .Kind "merge"}}<div class="opts"><button type="button" class="btn btn-primary ready-merge-btn" data-ready-merge-bead="{{.Task}}" data-ready-merge-pr="{{.PRNumber}}">Ask Desk to merge / roll out</button>{{if .PRURL}} <a class="btn" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub ↗</a>{{end}}</div>{{end}}
+      {{if and (gt .Recommendation 0) (not .Choices)}}<div>pick: {{.Recommendation}}{{if .RecommendationLabel}} — {{.RecommendationLabel}}{{end}}</div>{{end}}
       {{if .Command}}<div>run: <code>{{.Command}}</code></div>{{end}}
-      {{if .Evidence}}<div>{{.Evidence}}</div>{{end}}
-      {{if .Answer}}<div><code>{{.Answer}}</code></div>{{end}}
+      {{if and .Answer (not .Choices) (not .Path) (not .FreeTextPath)}}<div><code>{{.Answer}}</code></div>{{end}}
+      {{if .Details}}<details class="catchup-more"><summary>Full context</summary><div class="details">{{.Details}}</div></details>{{end}}
     </article>
   {{end}}
   </div>

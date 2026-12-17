@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -294,5 +295,38 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 	}
 	if !strings.Contains(snap.Catchup.Headline, "4 need you") {
 		t.Fatalf("headline = %q, want queue count including plan and proposal", snap.Catchup.Headline)
+	}
+}
+
+func TestEnrichCatchupBacklogAddsReadyPRsAndResultsWithoutDisplacingDecisions(t *testing.T) {
+	snap := inboxSnapshot{
+		Catchup: &Catchup{Actions: []CatchupAction{{Task: "t-decide", Kind: "decide", Class: 3, Question: "Ship?"}}},
+		ReadyToMerge: []inboxReadyPR{
+			{Bead: "t-ready", PRNumber: 42, PRTitle: "Add inbox", PRURL: "https://github.com/o/r/pull/42", ShortSHA: "abc1234", ChecksSummary: "checks green", ReviewState: "approved", MergeClass: 4},
+			{Bead: "t-decide", PRNumber: 7},
+		},
+		HandoffResults: []inboxHandoffResult{{ID: "dlg-1", State: "completed", Bead: "t-dlg", Title: "Port the tests", Summary: "All green"}},
+	}
+	enrichCatchupBacklog(&snap)
+	byKind := map[string]CatchupAction{}
+	for _, a := range snap.Catchup.Actions {
+		if _, dup := byKind[a.Kind]; dup {
+			t.Fatalf("duplicate %s action: %+v", a.Kind, snap.Catchup.Actions)
+		}
+		byKind[a.Kind] = a
+	}
+	if d := byKind["decide"]; d.Task != "t-decide" || d.Question != "Ship?" {
+		t.Errorf("decision displaced by its ready PR: %+v", d)
+	}
+	m := byKind["merge"]
+	if m.Task != "t-ready" || m.PRNumber != 42 || m.PRURL == "" || m.Class != 4 || m.Evidence != "head abc1234 · checks green · approved" {
+		t.Errorf("merge action = %+v", m)
+	}
+	r := byKind["result"]
+	if r.Task != "t-dlg" || r.ResultID != "dlg-1" || r.Details != "All green" || r.Title != "Port the tests" {
+		t.Errorf("result action = %+v", r)
+	}
+	if kinds := []string{snap.Catchup.Actions[0].Kind, snap.Catchup.Actions[1].Kind, snap.Catchup.Actions[2].Kind}; !slices.Equal(kinds, []string{"decide", "merge", "result"}) {
+		t.Errorf("order = %v, want decisions before merges before results", kinds)
 	}
 }

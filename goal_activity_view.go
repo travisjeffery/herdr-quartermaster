@@ -127,10 +127,18 @@ func (src *goalSources) groupsFor(s inboxSnapshot, r goalRequest) []goalGroup {
 	for i := range s.Fleet {
 		workers[s.Fleet[i].Bead] = &s.Fleet[i]
 	}
+	// Attention leads with the Catch-up queue, so its task list carries only
+	// the blocked tasks the queue does not already ask about.
+	queued := map[string]bool{}
+	if s.Catchup != nil {
+		for _, a := range s.Catchup.Actions {
+			queued[a.Task] = true
+		}
+	}
 	return filteredGoalGroups(src.beads, src.history, r.Order, src.dependencyBlockers(), workers, func(t *goalTask) bool {
 		switch r.Scope {
 		case "attention":
-			return t.Blocker != ""
+			return t.Blocker != "" && !queued[t.ID]
 		case "in-progress":
 			return t.State == "in progress"
 		case "fleet":
@@ -202,18 +210,22 @@ func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
 		scope = "questions"
 	}
 	for _, panel := range []struct {
-		scope, name    string
-		attentionCount int
+		scope, name string
 	}{
-		{"prompts", "activity_prompts", len(s.Prompts)}, {"questions", "body_questions", len(s.Questions)}, {"plans", "activity_plans", len(s.Plans)}, {"proposals", "activity_proposals", len(s.Proposals)}, {"ready", "activity_ready", len(s.ReadyToMerge)}, {"delegations", "body_delegations", 0}, {"attention", "activity_pending_results", 0}, {"stale-triage", "body_stale_triage", 0},
+		{"prompts", "activity_prompts"}, {"questions", "body_questions"}, {"plans", "activity_plans"}, {"proposals", "activity_proposals"}, {"ready", "activity_ready"}, {"delegations", "body_delegations"}, {"stale-triage", "body_stale_triage"},
 	} {
-		if scope == panel.scope || attention && panel.attentionCount > 0 {
+		// Attention no longer repeats these panels: their items, ready PRs
+		// and unacknowledged delegation results are all Catch-up queue items.
+		if scope == panel.scope {
 			if err := render(panel.name, s); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if tasks {
+		if attention {
+			buf.WriteString(`<h3 class="ga-also">Also waiting</h3>`)
+		}
 		if err := goalTemplate.ExecuteTemplate(&buf, "tasks", p); err != nil {
 			return nil, err
 		}

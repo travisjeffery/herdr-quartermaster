@@ -30,7 +30,7 @@ type CatchupChoice struct {
 type CatchupAction struct {
 	Task                string          `json:"task"`
 	Title               string          `json:"title"`
-	Kind                string          `json:"kind"` // prompt, plan, critical, decide, proposal, run, question
+	Kind                string          `json:"kind"` // prompt, plan, critical, decide, proposal, run, question; web only: merge, result
 	Question            string          `json:"question,omitempty"`
 	Options             []string        `json:"options,omitempty"`
 	Choices             []CatchupChoice `json:"choices,omitempty"`
@@ -47,6 +47,12 @@ type CatchupAction struct {
 	FreeTextMax         int             `json:"free_text_max,omitempty"`
 	Expires             time.Time       `json:"expires,omitzero"`
 	UpdatedAt           time.Time       `json:"updated_at,omitzero"`
+	// Web desk only: a ready-to-merge PR (merge) or an unacknowledged
+	// delegation result (result), so the queue is the one list of things
+	// waiting on the operator.
+	PRNumber int    `json:"pr_number,omitempty"`
+	PRURL    string `json:"pr_url,omitempty"`
+	ResultID string `json:"result_id,omitempty"`
 }
 
 type CatchupLine struct {
@@ -78,7 +84,7 @@ type Catchup struct {
 	Warnings      []string              `json:"warnings,omitempty"`
 }
 
-var catchupKindRank = map[string]int{"prompt": 0, "plan": 1, "critical": 2, "decide": 3, "proposal": 4, "run": 5, "question": 6}
+var catchupKindRank = map[string]int{"prompt": 0, "plan": 1, "critical": 2, "decide": 3, "proposal": 4, "run": 5, "question": 6, "merge": 7, "result": 8}
 
 func buildCatchup(d Digest, since time.Time) Catchup {
 	c := Catchup{At: d.At, Since: since, Warnings: d.Warnings}

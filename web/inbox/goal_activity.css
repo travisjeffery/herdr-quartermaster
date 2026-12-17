@@ -50,6 +50,11 @@
 .catchup-clear-state{padding:.8rem;border:1px solid var(--border);border-radius:.6rem;background:var(--ok-bg);color:var(--ok);font-weight:650}
 .catchup-current{border-color:var(--accent)}
 .catchup-question{white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0}
+.ga-also{margin:1.2rem 0 .2rem;font-size:.95rem}
+.catchup-evidence{font-size:.82rem;color:var(--muted);margin:.3rem 0}
+.catchup-more{margin-top:.6rem}
+.catchup-more summary{cursor:pointer;font-size:.82rem;color:var(--muted)}
+.catchup-more .details{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.4rem}
 .catchup-nav{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.7rem}
 .catchup-queue-list{margin-top:.6rem}
 .catchup-queue-list summary{cursor:pointer;font-weight:650;padding:.35rem 0}

@@ -103,6 +103,74 @@ test('backlog queue shows one decision, choices, progress, and later navigation'
   assert.match(root.textContent, /Second decision/);
 });
 
+test('backlog card keeps worker details behind Full context and shows the recommendation once', () => {
+  const window = load();
+  const root = new El('div');
+  window.qmBacklogDecision.renderQueue(root, {
+    actions: [{
+      task: 't-long', title: 'Cutover', kind: 'critical', class: 8,
+      question: 'Delegate Step C?', details: 'Before ANY protected write: long worker gates…', evidence: 'infra#500 · approved',
+      recommendation: 1, recommendation_label: 'Authorize',
+      choices: [{ number: '1', label: 'Authorize', path: '/tap/a', recommended: true }, { number: '2', label: 'Hold', path: '/tap/b' }],
+    }],
+  });
+  const card = findAll(root, (el) => el.className.includes('catchup-current'))[0];
+  const visible = card.children.filter((el) => el.tagName !== 'DETAILS').map((el) => el.textContent).join('\n');
+  assert.match(visible, /Delegate Step C\?/);
+  assert.match(visible, /infra#500 · approved/);
+  assert.doesNotMatch(visible, /long worker gates/);
+  assert.doesNotMatch(visible, /Recommendation:/);
+  const more = findAll(card, (el) => el.tagName === 'DETAILS' && el.className === 'catchup-more')[0];
+  assert.ok(more, 'details are reachable on demand');
+  assert.equal(more.attrs.open, undefined);
+  assert.match(more.textContent, /Full context.*long worker gates/s);
+});
+
+test('backlog card keeps the recommendation line when no choice button carries it', () => {
+  const window = load();
+  const root = new El('div');
+  window.qmBacklogDecision.renderQueue(root, {
+    actions: [{ task: 't-cmd', title: 'Run it', kind: 'run', class: -1, question: 'Run the check?', command: 'make check', recommendation: 1, recommendation_label: 'Run' }],
+  });
+  assert.match(root.textContent, /Recommendation: 1 — Run/);
+});
+
+test('backlog queue carries ready PRs, delegation results and link-only items', async () => {
+  const window = load();
+  const calls = [];
+  const acked = new Set();
+  window.qmDeskTaskLinks = { taskHref: (id) => `/desk/tasks/${id}` };
+  window.qmDeskQueueHooks = {
+    merge: (bead, pr) => calls.push(['merge', bead, pr]),
+    ack: async (id) => { calls.push(['ack', id]); acked.add(id); },
+    acked: (id) => acked.has(id),
+  };
+  const root = new El('div');
+  window.qmBacklogDecision.renderQueue(root, {
+    actions: [
+      { task: 't-ready', title: 'Add inbox', kind: 'merge', class: 4, question: 'PR #42 is ready to merge.', pr_number: 42, pr_url: 'https://github.com/o/r/pull/42' },
+      { task: 't-dlg', title: 'Port tests', kind: 'result', class: -1, question: 'Delegation completed.', result_id: 'dlg-1' },
+      { task: 't-legacy', title: 'Legacy ask', kind: 'question', class: -1, question: 'Which one?', answer: 'quartermaster board --queue' },
+    ],
+  });
+  assert.match(root.textContent, /1 of 3 in queue/);
+  const button = (label) => findAll(root, (el) => el.tagName === 'BUTTON' && el.textContent === label)[0];
+  button('Ask Desk to merge / roll out').click();
+  assert.deepEqual(calls, [['merge', 't-ready', 42]]);
+  assert.ok(findAll(root, (el) => el.tagName === 'A' && el.href === 'https://github.com/o/r/pull/42').length);
+
+  findAll(root, (el) => el.dataset.catchupTask === 't-dlg' && el.tagName === 'BUTTON')[0].click();
+  const ack = button('Ack result');
+  for (const fn of ack.listeners.click) await fn({});
+  assert.deepEqual(calls.at(-1), ['ack', 'dlg-1']);
+  assert.match(root.textContent, /of 2 in queue · 1 cleared this session/);
+
+  findAll(root, (el) => el.dataset.catchupTask === 't-legacy' && el.tagName === 'BUTTON')[0].click();
+  const open = findAll(root, (el) => el.tagName === 'A' && el.textContent === 'Open task')[0];
+  assert.equal(open?.href, '/desk/tasks/t-legacy');
+  assert.doesNotMatch(root.textContent, /quartermaster board --queue/);
+});
+
 test('backlog queue has an explicit caught-up state', () => {
   const window = load();
   const root = new El('div');
