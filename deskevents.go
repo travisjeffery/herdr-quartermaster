@@ -1164,6 +1164,9 @@ func ackDeskEvents(ids []string) ([]deskAck, error) {
 	if _, err := deskEventsDoneFiles(files); err != nil {
 		return nil, err
 	}
+	// Best effort: a lost stamp costs `desk metrics` one ack time, never
+	// the ack itself.
+	_ = stampDeskAcks(items, files, time.Now())
 	return acks, nil
 }
 
