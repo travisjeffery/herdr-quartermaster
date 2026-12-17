@@ -61,6 +61,11 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 		if s.stopping || s.status.Error != "" || s.status.Phase == "blocked" || rpcParked(s.worker.Bead) {
 			return errors.New("worker blocked/stopping; inspect status and bead before continuing")
 		}
+		if s.compacting {
+			// pi refuses prompts mid-compaction; nothing is recorded, so the
+			// same request may be sent again (pi_compact.go).
+			return errors.New("worker is compacting its context; nothing was sent, send it again shortly")
+		}
 		if req.Op == "steer" && (!s.status.Steering || s.status.Phase != "working") {
 			return errors.New("steering requires a capable running worker; use tell for idle work")
 		}

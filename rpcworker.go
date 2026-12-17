@@ -178,6 +178,9 @@ type rpcStatus struct {
 	Generation            string             `json:"generation,omitempty"`
 	GracefulStopRequested bool               `json:"graceful_stop_requested,omitempty"`
 	Suspended             *rpcSuspendSummary `json:"suspended,omitempty"`
+	// Compacting is set while the supervisor has pi compacting the session
+	// past the [workers] context budget (pi_compact.go).
+	Compacting bool `json:"compacting,omitempty"`
 }
 type rpcReceipt struct {
 	Operation     string    `json:"operation,omitempty"`
@@ -268,6 +271,13 @@ type rpcSupervisor struct {
 	steeringQueued    bool
 	steeringInFlight  bool
 	steeringQueueSeen bool
+	// compactor holds the [workers] context budget (0 off); compacting is
+	// set while a requested compaction runs (pi_compact.go). taskStatus and
+	// noteTask read and note the task (nil: bd).
+	compactor  piCompactor
+	compacting bool
+	taskStatus func(id string) (string, error)
+	noteTask   func(id, text string) error
 }
 
 func (s *rpcSupervisor) saveLocked() error {
@@ -306,6 +316,10 @@ func (s *rpcSupervisor) event(raw []byte, rec rpcRecord) error {
 			s.phaseLocked("idle")
 		}
 		s.status.Seq++
+		if s.compactReadyLocked(s.status.Seq) {
+			// pi is called off its own event reader.
+			go s.compactWorkerIfDue(s.status.Seq)
+		}
 	case "queue_update":
 		var queue struct {
 			Steering *[]json.RawMessage `json:"steering"`
@@ -621,6 +635,7 @@ func rpcServe(cfg Config, id string) error {
 	}
 	defer stderr.Close()
 	s := &rpcSupervisor{worker: w, status: rpcStatus{Steering: true, CoordinatorFence: true, GracefulStop: true, Generation: rpcID(), Bead: id, Phase: "starting", PID: os.Getpid(), Seq: prev.Seq + 1, SessionID: prev.SessionID, SessionFile: prev.SessionFile}, log: log, stop: make(chan struct{})}
+	s.compactor.budget = cfg.Workers.contextBudget()
 	s.status.RunStarted, s.status.RunEnded = prev.RunStarted, prev.RunEnded
 	s.status.Activity, s.status.ActivityAt = prev.Activity, prev.ActivityAt
 	s.status.Provider, s.status.Model = prev.Provider, prev.Model

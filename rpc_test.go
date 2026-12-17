@@ -130,6 +130,31 @@ func TestRPCChildProcess(t *testing.T) {
 				disposition = "handled"
 			}
 			response(id, typ, map[string]any{"disposition": disposition})
+		case "get_session_stats":
+			tokens := 0
+			_, _ = fmt.Sscan(os.Getenv("QM_RPC_CONTEXT_TOKENS"), &tokens)
+			response(id, typ, map[string]any{"sessionId": sessionID, "sessionFile": session, "contextUsage": map[string]any{"tokens": tokens, "contextWindow": 1000000}})
+		case "compact":
+			// Logs the request (its instructions), then answers once the
+			// release file exists, if one is named.
+			if f := os.Getenv("QM_RPC_COMPACT_LOG"); f != "" {
+				b, _ := json.Marshal(req)
+				if lf, err := os.OpenFile(f, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+					_, _ = lf.Write(append(b, '\n'))
+					_ = lf.Close()
+				}
+			}
+			go func() {
+				if release := os.Getenv("QM_RPC_COMPACT_RELEASE"); release != "" {
+					for until := time.Now().Add(10 * time.Second); time.Now().Before(until); time.Sleep(2 * time.Millisecond) {
+						if _, err := os.Stat(release); err == nil {
+							break
+						}
+					}
+				}
+				emit(map[string]any{"type": "compaction_end", "reason": "manual"})
+				response(id, typ, map[string]any{"estimatedTokensAfter": 30000})
+			}()
 		case "clear_queue":
 			response(id, typ, map[string]any{"steering": []string{}, "followUp": []string{}})
 		case "abort":

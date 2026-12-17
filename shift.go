@@ -133,6 +133,11 @@ type ShiftHandoff struct {
 	Acceptance      []string              `json:"acceptance,omitempty"`
 	RecentNotes     []string              `json:"recent_notes,omitempty"`
 	PriorHandoffs   []ShiftHistoryEntry   `json:"prior_handoffs,omitempty"`
+	// Progress is the previous session's own last report, carried into the
+	// fresh session's brief when a worker rotates past its context budget
+	// (workers.go). It is session text: it stays in this 0600 artifact and
+	// the brief, never in the HANDOFF note.
+	Progress string `json:"progress,omitempty"`
 }
 
 // ShiftResult is returned by shiftWorker and emitted by `quartermaster shift --json`.
@@ -653,7 +658,78 @@ func buildShiftBriefWithForge(b Bead, role EffectiveRole, h ShiftHandoff, artifa
 			fmt.Fprintf(&s, "- %s\n", shortTitle(n, 200))
 		}
 	}
+	if h.Progress != "" {
+		s.WriteString("\n### Progress note from the previous session\n\n")
+		s.WriteString("The previous session's last report, verbatim. It may be stale; the task, its notes and the worktree are authoritative.\n\n")
+		s.WriteString(h.Progress)
+		s.WriteString("\n")
+	}
 	return s.String()
+}
+
+// nextShiftNumber numbers the shift after prev (when hasPrev) and carries
+// prev into the bounded history.
+func nextShiftNumber(prev ShiftHandoff, hasPrev bool) (int, []ShiftHistoryEntry) {
+	if !hasPrev {
+		return 1, nil
+	}
+	history := append([]ShiftHistoryEntry(nil), prev.PriorHandoffs...)
+	history = append(history, ShiftHistoryEntry{
+		ShiftNumber:   prev.ShiftNumber,
+		CreatedAt:     prev.CreatedAt,
+		By:            prev.By,
+		Reason:        prev.Reason,
+		HeadSHA:       prev.HeadSHA,
+		PreviousAgent: prev.PreviousAgent,
+		NextAgent:     prev.NextAgent,
+	})
+	if len(history) > shiftMaxHistory {
+		history = history[len(history)-shiftMaxHistory:]
+	}
+	return prev.ShiftNumber + 1, history
+}
+
+// fillShiftContext adds what the task's records say about where it stands:
+// its pull request, review loop and recent milestones.
+func fillShiftContext(env shiftEnv, h *ShiftHandoff, b Bead, useGitHub bool, knownPR PR, hasPR bool) {
+	if useGitHub {
+		if hasPR && knownPR.URL != "" {
+			h.PR = &ShiftPRSummary{
+				Number:         knownPR.Number,
+				URL:            knownPR.URL,
+				State:          knownPR.State,
+				ReviewDecision: knownPR.ReviewDecision,
+				HeadSHA:        knownPR.HeadSHA,
+			}
+		} else if noted := deliveryNotedPRs(b.Notes); len(noted) > 0 {
+			h.PR = &ShiftPRSummary{URL: noted[len(noted)-1]}
+		}
+	}
+	if env.loadReview != nil {
+		if rloop, ok, rerr := env.loadReview(b.ID); rerr == nil && ok {
+			h.Review = summarizeShiftReview(rloop)
+		}
+	}
+	if env.loadMilestones != nil {
+		if ms, merr := env.loadMilestones(b.ID); merr == nil && len(ms) > 0 {
+			if len(ms) > shiftMaxMilestones {
+				ms = ms[len(ms)-shiftMaxMilestones:]
+			}
+			for _, m := range ms {
+				entry := ShiftMilestoneEntry{
+					At:      m.At,
+					Phase:   m.Phase,
+					Status:  m.Status,
+					Summary: m.Summary,
+				}
+				if m.Evidence != nil {
+					entry.PRURL = m.Evidence.PRURL
+					entry.SHA = m.Evidence.SHA
+				}
+				h.Milestones = append(h.Milestones, entry)
+			}
+		}
+	}
 }
 
 // shiftWorker performs a clean-context shift handoff on bead id: validates
@@ -849,24 +925,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 	if err != nil {
 		return ShiftResult{}, err
 	}
-	shiftNumber := 1
-	var history []ShiftHistoryEntry
-	if hasPrev {
-		shiftNumber = prevHandoff.ShiftNumber + 1
-		history = append(history, prevHandoff.PriorHandoffs...)
-		history = append(history, ShiftHistoryEntry{
-			ShiftNumber:   prevHandoff.ShiftNumber,
-			CreatedAt:     prevHandoff.CreatedAt,
-			By:            prevHandoff.By,
-			Reason:        prevHandoff.Reason,
-			HeadSHA:       prevHandoff.HeadSHA,
-			PreviousAgent: prevHandoff.PreviousAgent,
-			NextAgent:     prevHandoff.NextAgent,
-		})
-		if len(history) > shiftMaxHistory {
-			history = history[len(history)-shiftMaxHistory:]
-		}
-	}
+	shiftNumber, history := nextShiftNumber(prevHandoff, hasPrev)
 
 	// Build fresh-context worker args (deliberately omitting resumeArgs).
 	var arExt AutoresearchExtensionInfo
@@ -946,44 +1005,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		handoff.PreviousPaneID = curAgent.PaneID
 		handoff.PreviousSession = curAgent.Session.Value
 	}
-	if useGitHub {
-		if hasPR && knownPR.URL != "" {
-			handoff.PR = &ShiftPRSummary{
-				Number:         knownPR.Number,
-				URL:            knownPR.URL,
-				State:          knownPR.State,
-				ReviewDecision: knownPR.ReviewDecision,
-				HeadSHA:        knownPR.HeadSHA,
-			}
-		} else if noted := deliveryNotedPRs(b.Notes); len(noted) > 0 {
-			handoff.PR = &ShiftPRSummary{URL: noted[len(noted)-1]}
-		}
-	}
-	if env.loadReview != nil {
-		if rloop, ok, rerr := env.loadReview(id); rerr == nil && ok {
-			handoff.Review = summarizeShiftReview(rloop)
-		}
-	}
-	if env.loadMilestones != nil {
-		if ms, merr := env.loadMilestones(id); merr == nil && len(ms) > 0 {
-			if len(ms) > shiftMaxMilestones {
-				ms = ms[len(ms)-shiftMaxMilestones:]
-			}
-			for _, m := range ms {
-				entry := ShiftMilestoneEntry{
-					At:      m.At,
-					Phase:   m.Phase,
-					Status:  m.Status,
-					Summary: m.Summary,
-				}
-				if m.Evidence != nil {
-					entry.PRURL = m.Evidence.PRURL
-					entry.SHA = m.Evidence.SHA
-				}
-				handoff.Milestones = append(handoff.Milestones, entry)
-			}
-		}
-	}
+	fillShiftContext(env, &handoff, b, useGitHub, knownPR, hasPR)
 
 	artifactPath, err := saveShiftHandoff(handoff)
 	if err != nil {

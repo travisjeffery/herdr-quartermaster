@@ -210,6 +210,10 @@ type Config struct {
 	// sessions by default, with panes opened on demand (workers.go).
 	HerdrWorkers HerdrConfig `toml:"herdr"`
 
+	// Workers bounds how much context a worker session carries
+	// (workers.go, pi_compact.go).
+	Workers WorkersConfig `toml:"workers"`
+
 	// InboxRunner configures the opt-in headless inbox runner that drives
 	// autonomous coordinator turns for allowlisted inbox events while the
 	// interactive coordinator is idle or closed (inboxrunner.go, docs/inbox-runner.md).
@@ -1413,6 +1417,54 @@ func (c HerdrConfig) idleClose() time.Duration {
 		return defaultHerdrIdleClose
 	}
 	return d
+}
+
+// WorkersConfig is the [workers] section: the context budget for worker
+// sessions.
+type WorkersConfig struct {
+	// FreshContext keeps worker sessions near ContextBudgetTokens (default
+	// true). A headless Claude Code worker compacts at the budget while it
+	// runs and starts a fresh session, with a progress note, when it is
+	// resumed past it; a pi-rpc worker compacts between turns once past it.
+	// false leaves each harness to its own window.
+	FreshContext *bool `toml:"fresh_context"`
+	// ContextBudgetTokens is the context size a worker session may reach
+	// before it is compacted or rotated (default 200000; at least 100000,
+	// Claude Code's smallest auto-compact window).
+	ContextBudgetTokens int `toml:"context_budget_tokens"`
+}
+
+const (
+	defaultWorkerContextBudget = 200_000
+	minWorkerContextBudget     = 100_000
+)
+
+func (w WorkersConfig) freshContext() bool { return w.FreshContext == nil || *w.FreshContext }
+
+// contextBudget is the budget in tokens, or 0 when fresh_context is off.
+func (w WorkersConfig) contextBudget() int {
+	switch {
+	case !w.freshContext():
+		return 0
+	case w.ContextBudgetTokens <= 0:
+		return defaultWorkerContextBudget
+	default:
+		return w.ContextBudgetTokens
+	}
+}
+
+func (c Config) validateWorkers(md *toml.MetaData) error {
+	if md != nil {
+		for _, k := range md.Undecoded() {
+			if len(k) > 1 && k[0] == "workers" {
+				return fmt.Errorf("[workers] unknown setting %q", strings.Join(k[1:], "."))
+			}
+		}
+	}
+	if v := c.Workers.ContextBudgetTokens; v != 0 && (v < minWorkerContextBudget || v > 1<<24) {
+		return fmt.Errorf("[workers] context_budget_tokens must be 0 (default %d) or between %d and 16777216", defaultWorkerContextBudget, minWorkerContextBudget)
+	}
+	return nil
 }
 
 func (c Config) validateHerdr(md *toml.MetaData) error {
@@ -3287,6 +3339,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateHerdr(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateWorkers(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateInboxRunner(); err != nil {
