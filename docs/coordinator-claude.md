@@ -98,12 +98,21 @@ its turn to end.
 
 ## Switching back to pi
 
-Set the harness in `config.toml`:
+Set the harness in `config.toml` (and `[delegated] exec_backend = "pi-rpc"`
+if `coordinator_agent` is not `"pi"`):
 
 ```toml
 coordinator_harness = "pi"
 ```
 
-Then close the Claude Layer 2 pane and run `quartermaster coordinator`. With
-`coordinator_agent = "pi"` that starts the pi-rpc supervisor
-(`quartermaster-exec`, docs/pi-rpc.md) exactly as before.
+Restart the ticker first, so it loads the new coordinator settings and can
+no longer revive or feed the old Herdr Layer 2. Then run
+`quartermaster coordinator restart`. When a Herdr pane still holds Layer
+2's name, that restart is the guarded transport switch: it refuses unless
+the pane's directory proves it is the coordinator, that pane is at rest,
+and no delegation or supervisor work is active. It records a coordinator
+handoff, closes only that pane, waits until Herdr no longer lists it,
+starts the pi-rpc supervisor (`quartermaster-exec`, docs/pi-rpc.md), and
+verifies the pane stayed gone. Settle a fresh supervisor session as a
+second step with another `restart --fresh` if you want one; the switch
+itself does not mix the two transitions.
