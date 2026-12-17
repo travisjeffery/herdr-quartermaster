@@ -39,7 +39,8 @@ Usage:
   quartermaster coordinator status [--json]            both layers' liveness and directories, active delegations,
                                                        decisions waiting on the operator, the caller's layer
   quartermaster coordinator ask "<goal>" [--bead B]    delegated mode: hand Layer 2 a goal (starting it if down);
-                [--key K] [--wait [--timeout D]]       --wait exits 0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 timeout
+                [--key K] [--wait[=D]]                 --wait blocks until it parks or finishes (D: 100s): exit 0 done,
+                                                       3 blocked, 4 needs_tj, 5 canceled, 6 timeout, 7 parked
   quartermaster coordinator reply <dlg-id> --status S  Layer 2's report: S is parked, done, blocked, needs_tj or
                 --summary "..." [--beads B,...]        canceled; finishing one tells the desk session
   quartermaster desk [--agent K]                       delegated mode: check both layers, start the ticker and
@@ -47,7 +48,8 @@ Usage:
                                                        in direct mode (coordinator_mode = "delegated" needed)
   quartermaster desk status [--json]                   the desk session's coordinator status: the same report
   quartermaster desk ask "<goal>" [--bead B]           the desk session's coordinator ask: hand Layer 2 a goal,
-                [--key K] [--wait [--timeout D]]       with the same flags and exit codes
+                [--key K] [--wait[=D]]                 with the same flags and exit codes; after a timeout,
+                                                       quartermaster desk wait <dlg-id> waits again
   quartermaster desk action approve owner/repo#N SHA   delegate one exact review to live pi-rpc Layer 2; no wait,
                 --key K [--supersedes <dlg-id>]        no authority from text; withdraw via work cancel <dlg-id> --key K
   quartermaster desk ack <id>... [--json]              the desk session acknowledges what it relayed: a delegation's

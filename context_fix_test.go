@@ -204,7 +204,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 		{"coordinatorGuide(delegated)", delegatedGuide, 10800},
 		{"layer2Guide", l2Section, 2000},
 		{"coordinatorAppGuide", coordinatorAppGuide, 3400},
-		{"deskGuide", desk, 2500},
+		{"deskGuide", desk, 2600},
 		{"brief(github=true) body", strings.TrimSuffix(impGH, noLinearDial), 3500},
 		{"brief(github=false) body", strings.TrimSuffix(impNoGH, forgeAgnosticDialBrief(noLinearDial, b.ID)), 3200},
 		{"reviewerBrief", rev, 5000},

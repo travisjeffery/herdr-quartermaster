@@ -238,9 +238,10 @@ func TestCoordinatorAskWaitExitCodes(t *testing.T) {
 		}, delegationExitNeedsTJ},
 		"canceled": {func(d Delegation) { _, _ = CancelDelegation(d.ID, "never mind", "desk", time.Time{}) }, delegationExitCanceled},
 		"timeout":  {func(Delegation) {}, delegationExitTimeout},
-		"parked then timeout": {func(d Delegation) {
+		// Parked waits on the operator: the wait ends there.
+		"parked": {func(d Delegation) {
 			_, _ = TransitionDelegation(d.ID, DelegationParked, "waiting on the operator", "coordinator", time.Time{})
-		}, delegationExitTimeout},
+		}, delegationExitParked},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
@@ -609,10 +610,10 @@ func TestDeskSubCmdSharesCoordinatorPaths(t *testing.T) {
 	if err := deskSubCmd(cfg, f.cli(), []string{"ask"}, io.Discard); err == nil || !strings.HasPrefix(err.Error(), `usage: quartermaster desk ask "<goal>"`) {
 		t.Fatalf("desk ask usage: %v", err)
 	}
-	// --wait exits as coordinator ask --wait does, and its timeout names desk status.
+	// --wait exits as coordinator ask --wait does, and its timeout names desk wait.
 	err = deskSubCmd(cfg, f.cli(), []string{"ask", "slow", "--wait", "--timeout", "50ms"}, io.Discard)
 	var ee *exitError
-	if !errors.As(err, &ee) || ee.code != delegationExitTimeout || !strings.Contains(err.Error(), "`quartermaster desk status` follows it") {
+	if !errors.As(err, &ee) || ee.code != delegationExitTimeout || !strings.Contains(err.Error(), "waits again") || !strings.Contains(err.Error(), "`quartermaster desk wait dlg-") {
 		t.Fatalf("desk ask --wait: %v", err)
 	}
 	if err := deskSubCmd(Config{CoordinatorName: "quartermaster", CoordinatorAgent: "pi"}, f.cli(), []string{"ask", "x"}, io.Discard); err == nil || !strings.Contains(err.Error(), `desk ask needs coordinator_mode = "delegated"`) {
