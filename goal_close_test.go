@@ -122,7 +122,7 @@ func TestGoalCloseCards(t *testing.T) {
 	ensureTapStaticAssets()
 	const nonce = "synthetic-fixture"
 	pages := map[string]string{}
-	for _, scope := range []string{"all", "attention", "fleet", "in-progress"} {
+	for _, scope := range []string{"goals", "attention", "fleet", "in-progress"} {
 		r := goalRequestFromScope(scope)
 		r.Order = "created-asc"
 		body, err := base.renderActivity(r)
@@ -136,7 +136,7 @@ func TestGoalCloseCards(t *testing.T) {
 		if bytes.Count(body, []byte(`data-close-bead="`+id+`"`)) != 1 {
 			t.Errorf("%s: expected one Close for %s", scope, id)
 		}
-		if scope == "all" {
+		if scope == "goals" {
 			for _, id := range []string{"sample-done", "bad/id", "resolve", layer2Target} {
 				if !bytes.Contains(body, []byte(`data-goal-row="`+id+`"`)) || bytes.Contains(body, []byte(`data-close-bead="`+id+`"`)) {
 					t.Errorf("expected a visible row without Close for %s", id)

@@ -1313,7 +1313,7 @@ func TestTapDeskSSRBoundedWindowPreservesCountsAndJSON(t *testing.T) {
 	}
 	s, _ := newDeskCacheTestServer(t, []string{"phone"}, inbox, whois)
 
-	recHTML := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.7.10:50001")
+	recHTML := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=goals", nil, tapGuardHeaders("Accept-Encoding", "gzip"), "100.64.7.10:50001")
 	if recHTML.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", recHTML.Code)
 	}

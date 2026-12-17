@@ -11,6 +11,7 @@ import (
 type goalNotice struct {
 	Label, Text, Task, Detail string
 	At                        time.Time
+	Count                     int
 	Links                     []goalReviewLink
 }
 type goalReviewLink struct{ Label, Path string }
@@ -99,6 +100,36 @@ func goalOperatorNotices(notices []DeskEventItem, inbox []InboxItem, secret []by
 			continue
 		}
 		add(goalNotice{Label: label, Text: goalSnippet(n.Summary), Task: n.Bead, At: n.At}, n.File)
+	}
+	return dedupeGoalNotices(out)
+}
+
+// dedupeGoalNotices collapses repeats of the same safety alert (same task
+// and text — for example a lease-expiry alert re-raised every tick) to the
+// latest occurrence, counting how many it replaced. Decisions and outages
+// keep their source identity: identical prose from distinct sources stays
+// distinct. First-seen order stays.
+func dedupeGoalNotices(in []goalNotice) []goalNotice {
+	var out []goalNotice
+	byKey := map[string]int{}
+	for _, n := range in {
+		n.Count = 1
+		if n.Label != "Safety alert" {
+			out = append(out, n)
+			continue
+		}
+		key := n.Label + "\x00" + n.Task + "\x00" + n.Text
+		if i, ok := byKey[key]; ok {
+			out[i].Count++
+			if n.At.After(out[i].At) {
+				count := out[i].Count
+				out[i] = n
+				out[i].Count = count
+			}
+			continue
+		}
+		byKey[key] = len(out)
+		out = append(out, n)
 	}
 	return out
 }

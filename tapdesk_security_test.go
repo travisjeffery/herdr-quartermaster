@@ -868,11 +868,11 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
 	}
 
-	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk", nil, nil, tapPhoneAddr)
+	htmlRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=goals", nil, nil, tapPhoneAddr)
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
-	html := htmlRec.Body.String()
+	html := htmlRec.Body.String() + activityTestHTML(t, s, "delegations")
 	for _, forbidden := range []string{
 		"<script>alert(",
 		"<img src=x onerror=",

@@ -39,7 +39,7 @@ func TestGoalActivityUnroutableTaskRemainsVisible(t *testing.T) {
 			t.Errorf("task %q: parent %q, present %v; want %q", id, got, ok, parent)
 		}
 	}
-	body, err := base.renderActivity(goalRequestFromScope("all"))
+	body, err := base.renderActivity(goalRequestFromScope("goals"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestGoalActivityCheckedPlanDecisionTrails(t *testing.T) {
 			t.Errorf("improper plan join for %q", id)
 		}
 	}
-	body, err := base.renderActivity(goalRequestFromScope("all"))
+	body, err := base.renderActivity(goalRequestFromScope("goals"))
 	if err != nil {
 		t.Fatal(err)
 	}

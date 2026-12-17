@@ -92,7 +92,7 @@ func (e *cachedInboxBase) writeGoalRow(w http.ResponseWriter, r goalRequest, id 
 	var groups []string
 	var closed bool
 	switch r.Scope {
-	case "all", "attention", "in-progress", "fleet":
+	case "all", "goals", "attention", "in-progress", "fleet":
 		// A task can leave the current filter/page without closing. Report
 		// closure independently so a retained Close draft can't outlive it.
 		for _, b := range e.activity.beads {
