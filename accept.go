@@ -2392,8 +2392,8 @@ type closeEnv struct {
 
 	// closeWithBy optionally overrides close with caller actor metadata; on
 	// the Postgres store it closes the task with by as the actor.
-	// verifierSkipped marks a non-operator close that fast gate mode let
-	// through without the verifier.
+	// verifierSkipped is retained for sealing compatibility with closes
+	// admitted before the automated model; closeBead no longer sets it.
 	closeWithBy func(id, reason, by string, verifierSkipped bool) error
 
 	// preflightClose optionally runs a strictly read-only authority and witness
@@ -2873,10 +2873,9 @@ func verifyRounds(recs []journalRecord, id string, since time.Time) (fails int, 
 // closeBead is `quartermaster close <bead> --reason R [--by WHO]`, the close
 // path that keeps a worker from certifying its own bead. Under V2-Auth there
 // is zero PR-note exemption (verifierScope/verifierScopeFor deleted): every
-// non-operator close of a strict-gated bead (Config.gateStrict) requires a
-// fresh bound independent read-only verifier passing universal 1:1
-// per-criterion coverage across every backend. In fast gate mode the
-// verifier is skipped and the close notes and seals that it was not run.
+// non-operator close requires a fresh bound independent read-only verifier
+// passing universal 1:1 per-criterion coverage across every backend. The
+// verifier always runs; its failure returns here, not to the operator.
 func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) error {
 	if strings.TrimSpace(reason) == "" {
 		return errors.New("close needs --reason \"<what shipped and how it was verified>\"")
@@ -2920,10 +2919,6 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 	switch {
 	case cfg.isOperator(by):
 		note(fmt.Sprintf("VERIFY: skipped [%s] %s closed it as the evaluator (%s)", by, by, why))
-	case !cfg.gateStrict(b):
-		// Fast gate mode: the close goes ahead on the worker's reason alone.
-		verifierSkipped = true
-		note(fmt.Sprintf("VERIFY: skipped [%s] fast gate mode (%s not run; label %s or set [gates] mode = %q to require it)", by, why, LabelGateStrict, gateModeStrict))
 	default:
 		if err := verify(cfg, env, b, reason, why, note, w); err != nil {
 			return err

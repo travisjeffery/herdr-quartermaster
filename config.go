@@ -166,8 +166,9 @@ type Config struct {
 	// auto_resolve did: the ticker closes and resolves at level 3 and above.
 	Autonomy AutonomyConfig `toml:"autonomy"`
 
-	// Gates selects fast (default) or strict verification and approval
-	// gating; see gates.go.
+	// Gates is the deprecated gate-mode section. It stays parseable for
+	// existing configs; verification always runs, and a legacy strict value
+	// is read only as an explicit human bound. See gates.go.
 	Gates GatesConfig `toml:"gates"`
 
 	// Verifier checks in-scope beads before `quartermaster close` closes
