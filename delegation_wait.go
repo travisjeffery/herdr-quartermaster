@@ -165,21 +165,38 @@ func delegationIDForKey(key string) (string, error) {
 
 // finishDelegationWait prints how a wait ended and returns its exit status:
 // the delegation as `status <id>` shows it, or with --json the whole record
-// (and extra's fields) with timed_out; then delegationExitCode's status, or
+// (and extra's fields) with timed_out, and for the desk session a finished
+// delegation's check; then delegationExitCode's status, or
 // delegationExitTimeout with how to wait again when waitErr is ctx's.
-func finishDelegationWait(out io.Writer, cli string, d Delegation, waitErr error, waited time.Duration, jsonOut bool, extra map[string]any, now time.Time) error {
+func finishDelegationWait(out io.Writer, cli string, d Delegation, waitErr error, waited time.Duration, jsonOut bool, extra map[string]any, check func(Delegation) *delegationCheck, now time.Time) error {
 	timedOut := errors.Is(waitErr, context.DeadlineExceeded)
 	if waitErr != nil && !timedOut {
 		return waitErr
 	}
+	// The desk session's wait on a finished delegation also checks it
+	// (delegation_check.go).
+	var c *delegationCheck
+	if !timedOut && cli == deskCLI && check != nil && d.Terminal {
+		c = check(d)
+	}
 	if jsonOut {
 		doc := map[string]any{"delegation": delegationView(d), "timed_out": timedOut}
 		maps.Copy(doc, extra)
+		if c != nil {
+			doc["check"] = c
+		}
 		if err := writeJSONLine(out, doc); err != nil {
 			return err
 		}
-	} else if _, err := io.WriteString(out, renderDelegationStatus(delegationView(d), now)); err != nil {
-		return err
+	} else {
+		if _, err := io.WriteString(out, renderDelegationStatus(delegationView(d), now)); err != nil {
+			return err
+		}
+		if c != nil {
+			if err := writeDelegationCheck(out, c, now); err != nil {
+				return err
+			}
+		}
 	}
 	if timedOut {
 		again := fmt.Sprintf("`quartermaster desk wait %s` waits again", d.ID)
@@ -225,5 +242,5 @@ func deskWaitCmd(env coordinatorCLIEnv, args []string, out io.Writer) error {
 	ctx, cancel := context.WithDeadline(context.Background(), start.Add(*timeout))
 	defer cancel()
 	d, err := awaitDelegation(ctx, id, env.poll)
-	return finishDelegationWait(out, deskCLI, d, err, *timeout, *jsonOut, nil, env.now())
+	return finishDelegationWait(out, deskCLI, d, err, *timeout, *jsonOut, nil, env.check, env.now())
 }

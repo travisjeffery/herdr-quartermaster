@@ -238,7 +238,10 @@ passed with `-e`):
 - **Compaction.** For a task worker, `quartermaster task prime` goes back into context after
   a compaction, like a PreCompact hook — except when
   `QUARTERMASTER_ROLE=autoresearch`, which skips task-prime re-injection so
-  `pi-autoresearch`'s deterministic compaction stays compact.
+  `pi-autoresearch`'s deterministic compaction stays compact, and for the desk
+  session (`QUARTERMASTER_LAYER=desk`), which works no task: its guide is in
+  the system prompt, and the task workflow only set it searching memories and
+  reading tasks on every prompt.
 - **Autoresearch harness guard (`pi/autoresearch.ts`).** When
   `QUARTERMASTER_AUTORESEARCH_MANIFEST` or `QUARTERMASTER_ROLE=autoresearch` is
   set, `tool_call` blocks `edit`/`write` targeting pinned `.auto/` harness files,

@@ -37,7 +37,8 @@
 //      the thread as waiting on the user.
 //   5. After a compaction, puts `quartermaster task prime` back in context
 //      for a task worker or coordinator (QUARTERMASTER_BEAD or BEADS_ACTOR
-//      set), as a PreCompact hook does.
+//      set), as a PreCompact hook does; never for the desk session
+//      (QUARTERMASTER_LAYER=desk), which works no task.
 //   6. With --quartermaster-control <socket>, which quartermaster passes a
 //      worker, listens on that unix socket for quartermaster (picontrol.go):
 //      prompts, delivered as user messages that queue behind a running turn
@@ -101,8 +102,11 @@ const handOff =
 // The delegated background coordinator (Layer 2) has no bead of its own and
 // no human at it; quartermaster starts it with QUARTERMASTER_LAYER=exec.
 function isLayer2(): boolean {
-  const layer = (process.env.QUARTERMASTER_LAYER || process.env.QUARTERMASTER_COORDINATOR_LAYER || "").trim();
-  return layer === "exec";
+  return quartermasterLayer() === "exec";
+}
+
+function quartermasterLayer(): string {
+  return (process.env.QUARTERMASTER_LAYER || process.env.QUARTERMASTER_COORDINATOR_LAYER || "").trim();
 }
 
 const layer2HandOff =
@@ -756,6 +760,10 @@ export default function (pi) {
 
   pi.on("session_compact", () => {
     if (!process.env.QUARTERMASTER_BEAD && !process.env.BEADS_ACTOR) return;
+    // The desk session works no task: its guide (AGENTS.md, in the system
+    // prompt) outlives a compaction, and the task workflow would only set it
+    // claiming beads and searching memories on every prompt.
+    if (quartermasterLayer() === "desk") return;
     if (shouldSkipTaskPrimeOnCompact(process.env)) return;
     const r = spawnSync(quartermasterBinary(), ["task", "prime"], { encoding: "utf8", timeout: 30000 });
     if (r.status !== 0 || !r.stdout) return;
