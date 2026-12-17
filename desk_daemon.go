@@ -199,11 +199,17 @@ type deskDaemonOptions struct {
 	HeartbeatPeriod    time.Duration
 	ListenDeskInbox    bool
 	// CompactAt is the context size, in tokens, past which the daemon asks
-	// pi to compact between turns; 0 leaves compaction to pi.
+	// pi to compact between turns; 0 leaves compaction to pi. Disposable
+	// sessions never compact.
 	CompactAt int
 	// SteerInput steers a message sent during a turn into that turn
 	// (desk_steer.go) instead of holding it until the turn settles.
 	SteerInput bool
+	// Disposable rotates to a fresh model session after each settled turn
+	// (desk_daemon_disposable.go), once RotateIdle has passed with nothing
+	// queued, and carries the last few exchanges into the next prompt.
+	Disposable bool
+	RotateIdle time.Duration
 }
 
 func (o deskDaemonOptions) withDefaults() deskDaemonOptions {
@@ -267,7 +273,7 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 		ListenDeskInbox: cfg.Desk.InboxSocket,
 		CompactAt:       piCompactBudget(cfg.Desk.CompactAtTokens),
 		SteerInput:      !cfg.Desk.QueueInput,
-	}, nil
+	}.withDisposable(cfg.Desk), nil
 }
 
 // deskDaemonEnv builds the child environment for the desk daemon: strictly
@@ -396,6 +402,7 @@ type deskDaemon struct {
 	wakeTimer       *time.Timer
 	textCarry       string
 	thinkingCarry   string
+	disposable      deskDisposable
 }
 
 func (s *deskDaemon) saveLocked() error { return saveDeskDaemonMeta(s.meta) }
@@ -565,9 +572,13 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 		wakePending = prev.WakeFlight
 	}
 
+	compactAt := opts.CompactAt
+	if opts.Disposable {
+		compactAt = 0 // each turn starts a fresh session; nothing to compact
+	}
 	s := &deskDaemon{
 		opts:           opts,
-		compactor:      piCompactor{budget: opts.CompactAt},
+		compactor:      piCompactor{budget: compactAt},
 		inputModes:     map[string]string{},
 		stream:         stream,
 		stderr:         stderr,
@@ -608,6 +619,17 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 
 	if err := s.reconcileInputsOnStartup(); err != nil {
 		return s.finish(ctx, err)
+	}
+	if opts.Disposable {
+		// Losing the carried exchanges costs a follow-up its context, not
+		// the desk: start without them rather than refuse to start.
+		c, err := loadDeskCarry()
+		s.mu.Lock()
+		if err != nil {
+			s.meta.Error = "read desk carry: " + err.Error()
+		}
+		s.disposable.carry = c
+		s.mu.Unlock()
 	}
 	if err := s.startChild(opts.FreshSession, prev.SessionID, prev.SessionFile); err != nil {
 		s.recordRotationFailure(err)
@@ -737,6 +759,7 @@ func (s *deskDaemon) identifyChild(p *rpcProcess, fresh bool, resume, previousID
 func (s *deskDaemon) readyGeneration(fromRotation bool) error {
 	s.mu.Lock()
 	s.rotating = false
+	s.disposable.turns = s.settled // no turn has settled in this session yet
 	s.meta.Phase = deskDaemonPhaseIdle
 	s.phaseLocked()
 	var rotated *deskDaemonRotation
@@ -746,6 +769,9 @@ func (s *deskDaemon) readyGeneration(fromRotation bool) error {
 		next.NewSessionID = s.meta.SessionID
 		s.meta.Rotation = &next
 		rotated = &next
+		if next.Fresh && next.Reason != deskDaemonRotateDisposable {
+			s.forgetCarryLocked() // the operator asked for a clean context
+		}
 	}
 	gen := s.meta.Generation
 	sid := s.meta.SessionID
@@ -755,6 +781,11 @@ func (s *deskDaemon) readyGeneration(fromRotation bool) error {
 	}
 	s.mu.Unlock()
 
+	if rotated != nil && rotated.Reason == deskDaemonRotateDisposable && rotated.NewSessionID == rotated.OldSessionID {
+		// A disposable rotation that resumed the old session did not rotate
+		// the model context; resumeAfterFailedDisposable posts its notice.
+		rotated = nil
+	}
 	if rotated != nil {
 		_, _ = s.stream.Append(DeskUIEvent{
 			Kind:         DeskUIEventSessionRotated,
@@ -959,6 +990,9 @@ func (s *deskDaemon) executeRotation(ctx context.Context, rot deskDaemonRotation
 	s.meta.Generation = rpcID()
 	if s.stopping || ctx.Err() != nil {
 		s.rotating = false
+		if rot.Reason == deskDaemonRotateDisposable {
+			s.leaveDisposablePendingLocked(rot, rot.Fresh)
+		}
 		_ = s.saveLocked()
 		s.mu.Unlock()
 		return nil
@@ -971,10 +1005,14 @@ func (s *deskDaemon) executeRotation(ctx context.Context, rot deskDaemonRotation
 	s.mu.Unlock()
 
 	if err := s.startChild(rot.Fresh, rot.OldSessionID, rot.OldSessionFile); err != nil {
-		s.recordRotationFailure(err)
-		return err
-	}
-	if err := s.readyGeneration(true); err != nil {
+		if rot.Reason == deskDaemonRotateDisposable && rot.Fresh {
+			err = s.resumeAfterFailedDisposable(ctx, rot, err)
+		}
+		if err != nil {
+			s.recordRotationFailure(err)
+			return err
+		}
+	} else if err := s.readyGeneration(true); err != nil {
 		s.recordRotationFailure(err)
 		return err
 	}
@@ -1313,6 +1351,7 @@ func (s *deskDaemon) enqueueWake(through string) (ack string, queued bool, err e
 func (s *deskDaemon) deliverer() {
 	for {
 		s.pump()
+		s.maybeRotateDisposable()
 		select {
 		case <-s.wake:
 		case <-s.stop:
@@ -1560,6 +1599,10 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	s.inflightRPC = rpcReqID
 	s.settledAtSend = s.settled
 	p := s.proc
+	carry := s.carryForPromptLocked(rec.Text)
+	if carry != "" {
+		s.disposable.carryRPC = rpcReqID
+	}
 	s.mu.Unlock()
 
 	_, _ = s.stream.Append(DeskUIEvent{
@@ -1573,7 +1616,7 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	})
 	s.inputMu.Unlock()
 
-	promptText := buildDeskPromptWithHandoff(rec.Text)
+	promptText := withDeskCarry(carry, buildDeskPromptWithHandoff(rec.Text))
 	fields := map[string]any{
 		"message":           promptText,
 		"streamingBehavior": "followUp",
@@ -1658,6 +1701,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		s.busy = true
 		s.activeTurnID = "turn-" + rpcID()[:12]
 		s.textCarry, s.thinkingCarry = "", ""
+		s.disposable.reply = ""
 		s.phaseLocked()
 		if err := s.saveLocked(); err != nil {
 			return err
@@ -1714,6 +1758,11 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		s.textCarry, s.thinkingCarry = "", ""
 		var m rpcViewMessage
 		if json.Unmarshal(rec.Message, &m) == nil && m.Role == "assistant" {
+			if s.opts.Disposable {
+				if reply := strings.Join(messageTexts(m.Content), "\n"); strings.TrimSpace(reply) != "" {
+					s.disposable.reply = reply // the turn's final reply is its last text
+				}
+			}
 			text := rpcViewContent(m.Content)
 			if m.ErrorMessage != "" {
 				if text != "" {
@@ -1860,6 +1909,11 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		if doneInputID == "" {
 			doneInputID = s.inflightInputID
 		}
+		var turnInputs []string
+		if doneInputID != "" {
+			turnInputs = append(turnInputs, doneInputID)
+		}
+		s.noteExchangeLocked(append(turnInputs, s.steered...), now)
 		s.activeTurnID = ""
 		if s.activeInputID != "" {
 			s.completeInputLocked(s.activeInputID, turnID, now)
@@ -2021,6 +2075,7 @@ func (s *deskDaemon) handlePromptResponseLocked(rec rpcRecord, now time.Time) er
 		s.inflightInputID = ""
 		s.inflightRPC = ""
 	}
+	s.carryAcceptedLocked(rec, disp.Disposition)
 	if !rec.Success {
 		s.meta.Error = "desk pi refused " + rec.ID + ": " + rec.Error
 	} else if strings.HasPrefix(s.meta.Error, "desk pi refused ") {
@@ -2078,6 +2133,9 @@ func (s *deskDaemon) finish(ctx context.Context, cause error) error {
 	s.rotating = false
 	if s.wakeTimer != nil {
 		s.wakeTimer.Stop()
+	}
+	if s.disposable.timer != nil {
+		s.disposable.timer.Stop()
 	}
 	switch {
 	case cause != nil:

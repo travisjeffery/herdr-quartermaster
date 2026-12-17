@@ -392,7 +392,7 @@ func deskSessionHasInput(sessionFile, text string) bool {
 			return true
 		}
 		for _, mt := range messageTexts(e.Message.Content) {
-			if mt == text || (strings.HasPrefix(mt, deskDaemonHandoffTag) && strings.HasSuffix(mt, "\n\n"+text)) {
+			if mt == text || ((strings.HasPrefix(mt, deskDaemonHandoffTag) || strings.HasPrefix(mt, deskDaemonCarryTag)) && strings.HasSuffix(mt, "\n\n"+text)) {
 				found = true
 				return false
 			}

@@ -603,8 +603,17 @@ type DeskConfig struct {
 	ContextHeadroom int `toml:"context_headroom_tokens"`
 	// CompactAtTokens is the context size past which the desk daemon asks
 	// pi to compact between turns (default 100000; negative leaves
-	// compaction to pi's own threshold).
+	// compaction to pi's own threshold). Unused while DisposableSessions is
+	// on.
 	CompactAtTokens int `toml:"compact_at_tokens"`
+	// DisposableSessions rotates the desk daemon to a fresh model session
+	// after each settled turn and carries only the last few exchanges into
+	// the next prompt (default true; false keeps one long session that
+	// compacts at compact_at_tokens).
+	DisposableSessions *bool `toml:"disposable_sessions"`
+	// RotateIdleSeconds waits this long after a settled turn, with nothing
+	// queued, before a disposable rotation (default 0: at once).
+	RotateIdleSeconds int `toml:"rotate_idle_seconds"`
 	// QueueInput holds a message sent during a desk turn until the turn
 	// settles, as before, instead of steering it into the running turn
 	// (default false: steer).
@@ -622,6 +631,10 @@ type DeskConfig struct {
 	// underlying segments in memory. Defaults to true when omitted; set false
 	// to opt in to full activity by default.
 	ResponsesOnly *bool `toml:"responses_only"`
+}
+
+func (d DeskConfig) disposableSessions() bool {
+	return d.DisposableSessions == nil || *d.DisposableSessions
 }
 
 func (d DeskConfig) responsesOnly() bool {
@@ -657,6 +670,9 @@ func (c Config) validateDesk(md *toml.MetaData) error {
 	}
 	if err := validateCompactAt("[desk]", c.Desk.CompactAtTokens); err != nil {
 		return err
+	}
+	if c.Desk.RotateIdleSeconds < 0 || c.Desk.RotateIdleSeconds > 86400 {
+		return errors.New("[desk] rotate_idle_seconds must be between 0 and 86400")
 	}
 	switch c.Desk.Keybinds {
 	case "", deskKeybindsDefault, deskKeybindsEmacs, deskKeybindsVim:
