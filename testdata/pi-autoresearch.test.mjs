@@ -323,7 +323,7 @@ test("bash guard blocks manifest tampering and blocks gh pr create / git push un
   }
 });
 
-test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and uses quartermaster task prime for other roles", async () => {
+test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and the desk session, and uses quartermaster task prime for other roles", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "qm-ar-compact-"));
   const binDir = path.join(root, "bin");
   mkdirSync(binDir, { recursive: true });
@@ -355,6 +355,23 @@ test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and u
       },
     );
 
+    // The desk session (BEADS_ACTOR=pi, QUARTERMASTER_LAYER=desk) works no
+    // task: no task prime after its compactions.
+    await withEnv(
+      {
+        PATH: `${binDir}:${origPath}`,
+        QUARTERMASTER_BIN: "",
+        QUARTERMASTER_BEAD: undefined,
+        BEADS_ACTOR: "pi",
+        QUARTERMASTER_ROLE: undefined,
+        QUARTERMASTER_LAYER: "desk",
+      },
+      async () => {
+        for (const h of handlers.session_compact || []) await h({}, { cwd: root });
+        assert.equal(messages.length, 0, "the desk session must skip task prime compaction injection");
+      },
+    );
+
     // Non-autoresearch role injects quartermaster task prime even without BEADS_ACTOR.
     await withEnv(
       {
@@ -363,6 +380,8 @@ test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and u
         QUARTERMASTER_BEAD: "t-1",
         BEADS_ACTOR: "",
         QUARTERMASTER_ROLE: "implementer",
+        QUARTERMASTER_LAYER: undefined,
+        QUARTERMASTER_COORDINATOR_LAYER: undefined,
       },
       async () => {
         for (const h of handlers.session_compact || []) await h({}, { cwd: root });

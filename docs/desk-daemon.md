@@ -108,6 +108,17 @@ For the prompts submitted in the window it shows:
 
 For the delegations created in the window (not counting the supervisor's desk actions) it shows p50, p90 and max for each hop: created to delivered, delivered to Layer 2's first reply, that reply to the desk's ack, and created to ack. *Delivered* is when Layer 2 got the delegation: a pi-rpc Layer 2's `queued -> running` event, or for a herdr-backed Layer 2 the moment the ticker hands it a queued brief, which stamps every delegation still queued. *Replied* is Layer 2's first parked or final event, not counting the ticker parking a stalled delegation or a cancel. *Acked* is `quartermaster desk ack` (or the daemon's ack) archiving the delegation's result. The delivered and acked stamps go to an append-only `<state>/desk/delegation-stamps.jsonl` beside the store, so they need no store schema change; a delegation created before them has neither.
 
+## Round trips per prompt
+
+A desk model call costs about 5.5 s whatever it reads, plus about 3.5 s per 100k prompt tokens and 2 s per 1k output tokens (97% of its prompt tokens are cache reads). So the number of calls per prompt sets a prompt's latency more than the context's size. Over 58 web prompts before the blocking wait, 45% of the desk's model calls polled Layer 2 (`desk status`, `sleep`), 12% re-read the desk view (2.3 times per prompt), and verifying and acknowledging a result took several more calls (`task show`, `gh`, `desk ack`). To cut them:
+
+- The desk follows a delegation with one blocking call, `desk ask --wait` (then `desk wait <id>` after exit 6), never by polling.
+- When a wait ends on a finished delegation, `desk ask --wait` and `desk wait` also print `check:` lines, read live as the wait ends: each bead the delegation names (up to 6) with its status and title, and each pull request its typed result, its summary or those beads' latest notes name (up to 4, read side by side within 15 s) with its state, head, review decision and checks; then the `ack:` command while its result waits in the desk inbox. With `--json` they are under `check`. What can't be read is printed as unreadable, not left out. `coordinator ask --wait` prints no check.
+- The prompt's `[quartermaster.desk-handoff]` header lists what is pending; with no header nothing is, so the desk reads `quartermaster context --view desk` once, when the header lists something or the operator asks how things stand.
+- After a compaction, pi's quartermaster extension no longer puts the worker's `quartermaster task prime` into the desk session, whose guide is in its system prompt: while it did, the desk searched memories on most prompts.
+
+`compact_at_tokens` stays at 100,000. The supervisor's compactions run between turns, take about 45 s and leave about 35k tokens, so the context runs from about 35k to a little past 100k. A 70k budget, the lowest a 35k floor allows, would save about 0.5 s per model call and compact twice as often. The 250 s compactions seen before the budget existed were pi's own threshold compactions, with no instructions: one session compacted 35 times back to back, each time from about 445k tokens, each summarizing about 220k tokens into a 12k-token summary.
+
 ## Running as a background service
 
 To keep `quartermaster desk daemon serve-desk` online across crashes, logins, and reboots, install the managed user service (requires `coordinator_mode = "delegated"`, `pi` as the desk agent, and `~/.local/bin/quartermaster` from `quartermaster configure`):

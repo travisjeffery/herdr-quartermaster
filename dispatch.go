@@ -1377,6 +1377,9 @@ type coordinatorCLIEnv struct {
 	getwd       func() (string, error)
 	poll        time.Duration
 	now         func() time.Time
+	// check reads a finished delegation's beads and PRs when the desk
+	// session's wait ends (delegation_check.go); nil checks nothing.
+	check func(Delegation) *delegationCheck
 	// stdin is what `coordinator reply --result -` reads; os.Stdin when nil.
 	stdin io.Reader
 }
@@ -1397,6 +1400,7 @@ func liveCoordinatorCLIEnv(cfg Config, h Herdr) coordinatorCLIEnv {
 		getwd:       os.Getwd,
 		poll:        delegationDefaultPoll,
 		now:         time.Now,
+		check:       liveDelegationCheck(cfg),
 		stdin:       os.Stdin,
 	}
 }
@@ -2131,7 +2135,7 @@ func coordinatorAskCmd(cfg Config, env coordinatorCLIEnv, cli string, args []str
 	ctx, cancel := context.WithDeadline(context.Background(), start.Add(waitFor))
 	defer cancel()
 	final, err := awaitDelegation(ctx, d.ID, env.poll)
-	return finishDelegationWait(out, cli, final, err, waitFor, *jsonOut, map[string]any{"layer2": l2}, env.now())
+	return finishDelegationWait(out, cli, final, err, waitFor, *jsonOut, map[string]any{"layer2": l2}, env.check, env.now())
 }
 
 func writeJSONLine(out io.Writer, v any) error {
