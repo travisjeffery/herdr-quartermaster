@@ -110,7 +110,9 @@ no longer revive or feed the old Herdr Layer 2. Then run
 `quartermaster coordinator restart`. When a Herdr pane still holds Layer
 2's name, that restart is the guarded transport switch: it refuses unless
 the pane's directory proves it is the coordinator, that pane is at rest,
-and no delegation or supervisor work is active. It records a coordinator
+and no queued or running delegation or supervisor work is active. Parked
+delegations have already reported durable progress and may remain. It
+records a coordinator
 handoff, closes only that pane, waits until Herdr no longer lists it,
 starts the pi-rpc supervisor (`quartermaster-exec`, docs/pi-rpc.md), and
 verifies the pane stayed gone. Settle a fresh supervisor session as a

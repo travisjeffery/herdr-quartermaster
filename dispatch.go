@@ -1385,13 +1385,16 @@ type coordinatorCLIEnv struct {
 	closePane func(string) error
 	// handoff records a coordinator handoff for reason; used before a
 	// transport switch closes the Herdr Layer 2.
-	handoff  func(string) (CoordinatorHandoffResult, error)
-	tail     func(int) ([]string, error)
-	wakeDesk func([]Agent, time.Time) bool
-	getenv   func(string) string
-	getwd    func() (string, error)
-	poll     time.Duration
-	now      func() time.Time
+	handoff func(string) (CoordinatorHandoffResult, error)
+	// delegations lists non-terminal delegations; a transport switch
+	// distinguishes queued/running work from reported parked results.
+	delegations func() ([]Delegation, error)
+	tail        func(int) ([]string, error)
+	wakeDesk    func([]Agent, time.Time) bool
+	getenv      func(string) string
+	getwd       func() (string, error)
+	poll        time.Duration
+	now         func() time.Time
 	// check reads a finished delegation's beads and PRs when the desk
 	// session's wait ends (delegation_check.go); nil checks nothing.
 	check func(Delegation) *delegationCheck
@@ -1412,14 +1415,15 @@ func liveCoordinatorCLIEnv(cfg Config, h Herdr) coordinatorCLIEnv {
 		handoff: func(reason string) (CoordinatorHandoffResult, error) {
 			return recordCoordinatorSwitchHandoff(cfg, h, reason)
 		},
-		tail:     tailCoordinatorExec,
-		wakeDesk: func(agents []Agent, at time.Time) bool { return wakeDeskSession(cfg, agents, at) },
-		getenv:   os.Getenv,
-		getwd:    os.Getwd,
-		poll:     delegationDefaultPoll,
-		now:      time.Now,
-		check:    liveDelegationCheck(cfg),
-		stdin:    os.Stdin,
+		delegations: ActiveDelegations,
+		tail:        tailCoordinatorExec,
+		wakeDesk:    func(agents []Agent, at time.Time) bool { return wakeDeskSession(cfg, agents, at) },
+		getenv:      os.Getenv,
+		getwd:       os.Getwd,
+		poll:        delegationDefaultPoll,
+		now:         time.Now,
+		check:       liveDelegationCheck(cfg),
+		stdin:       os.Stdin,
 	}
 }
 

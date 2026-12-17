@@ -62,15 +62,28 @@ func switchCoordinatorToPiRPCCmd(cfg Config, env coordinatorCLIEnv, args []strin
 	case !agentReady(&old):
 		return true, fmt.Errorf("Layer 2 %q is not at rest (status %q); refusing to switch to pi-rpc", old.Name, old.Status)
 	}
-	if env.execStatus == nil || env.handoff == nil || env.closePane == nil || env.ensureExec == nil {
+	if env.execStatus == nil || env.handoff == nil || env.closePane == nil || env.ensureExec == nil || env.delegations == nil {
 		return true, fmt.Errorf("cannot verify and start the pi-rpc supervisor; refusing to switch Layer 2")
+	}
+	// Parked delegations have already reported durable progress, so they can
+	// remain for the new supervisor and desk to surface. Queued or running
+	// delegations may still belong to the outgoing Layer 2's turn.
+	delegations, err := env.delegations()
+	if err != nil {
+		return true, fmt.Errorf("read delegations before switching Layer 2: %w", err)
+	}
+	unsettled := 0
+	for _, d := range delegations {
+		if d.State == DelegationQueued || d.State == DelegationRunning {
+			unsettled++
+		}
+	}
+	if unsettled > 0 {
+		return true, fmt.Errorf("Layer 2 has %d queued or running delegation(s); refusing to switch to pi-rpc until they settle", unsettled)
 	}
 	pre, err := env.execStatus()
 	if err != nil {
 		return true, fmt.Errorf("read pi-rpc supervisor status before switching Layer 2: %w", err)
-	}
-	if pre.ActiveDelegations > 0 {
-		return true, fmt.Errorf("Layer 2 has %d active delegation(s); refusing to switch to pi-rpc until they settle", pre.ActiveDelegations)
 	}
 	if pre.Busy || pre.Pending > 0 || pre.InFlight != "" {
 		return true, fmt.Errorf("the pi-rpc supervisor is not idle (busy=%v pending=%d in_flight=%q); refusing to switch Layer 2", pre.Busy, pre.Pending, pre.InFlight)
