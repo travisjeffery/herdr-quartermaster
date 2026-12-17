@@ -40,6 +40,19 @@ func rotationIntent(m coordinatorExecMeta, fresh bool, reason string, u execUsag
 	return &execRotation{ID: rpcID(), FromGeneration: m.Generation, OldID: m.SessionID, OldFile: m.SessionFile, Fresh: fresh, Reason: reason, Usage: u, At: time.Now().UTC(), Result: "pending"}
 }
 
+// coordinatorSavedSessionUnused reports whether the recorded session
+// provably never took a turn: it came from a ready fresh rotation (or
+// predates any recorded turn) and no settled turn followed its creation.
+func coordinatorSavedSessionUnused(m coordinatorExecMeta) bool {
+	if m.SessionID == "" || m.SessionFile == "" {
+		return false
+	}
+	if r := m.Rotation; r != nil && r.NewID == m.SessionID {
+		return r.Fresh && r.Result == "ready" && !m.LastTurnAt.After(r.At)
+	}
+	return m.LastTurnAt.IsZero()
+}
+
 // Called only with the lease and after proving the old child no longer owns
 // the session. Interrupted transitions reuse their recorded source. A failed
 // launch consumes the attempt; only an explicit matching retry may reset it.

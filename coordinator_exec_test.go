@@ -1337,6 +1337,42 @@ func TestCoordinatorExecRefusesMissingSessionAndOwnedArgs(t *testing.T) {
 	}
 }
 
+// Pi writes a session file at its first entry, so a fresh rotated main
+// session that never took a turn has no file to resume. Restarting then
+// begins fresh; a session that did take a turn still refuses.
+func TestCoordinatorExecRestartsFreshWhenSavedSessionNeverUsed(t *testing.T) {
+	h := newExecHarness(t)
+	rotAt := time.Now().UTC()
+	meta := coordinatorExecMeta{
+		Backend:     rpcBackend,
+		Phase:       execPhaseStopped,
+		Generation:  "gen-unused",
+		SessionID:   "sess-unused",
+		SessionFile: filepath.Join(coordinatorExecDir(), "sessions", "never-used.jsonl"),
+		LastTurnAt:  rotAt.Add(time.Second),
+		Rotation: &execRotation{
+			ID: "rot-unused", FromGeneration: "gen-old", OldID: "sess-old",
+			NewID: "sess-unused", Reason: "disposable", Fresh: true,
+			Result: "ready", At: rotAt,
+		},
+	}
+	if err := saveCoordinatorExecMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := serveCoordinatorExec(context.Background(), h.opts); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("serve with a used missing session = %v, want unavailable refusal", err)
+	}
+
+	meta.LastTurnAt = rotAt.Add(-time.Second)
+	if err := saveCoordinatorExecMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	if st := execStatus(t); st.SessionID == "" || st.SessionID == "sess-unused" {
+		t.Fatalf("session = %q, want a fresh session", st.SessionID)
+	}
+}
+
 func TestCoordinatorExecInboxNotices(t *testing.T) {
 	h := newExecHarness(t)
 	h.start()
