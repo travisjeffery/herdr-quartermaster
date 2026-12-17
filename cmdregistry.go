@@ -53,7 +53,7 @@ const (
 // TestCmdRegistryBuiltinsMatchMain keeps this list equal to main.go's.
 var builtinCommands = []string{
 	"--help", "--version", "-V", "-h", "action", "answer", "autonomy", "autoresearch",
-	"bd-proxy", "board", "card", "close", "configure", "context", "coordinator",
+	"bd-proxy", "board", "card", "catchup", "close", "configure", "context", "coordinator",
 	"council", "desk", "digest", "dispatch", "distill", "executor", "focus", "gate",
 	"headless", "help", "host", "inbox", "inbox-runner", "job", "memory", "notify",
 	"plan", "prompt", "report", "resolve", "resume", "review", "roles", "rollout",

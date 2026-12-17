@@ -175,6 +175,13 @@ func (e *cachedInboxBase) renderActivity(r goalRequest) ([]byte, error) {
 			return nil, err
 		}
 	}
+	// Catch-up leads the re-entry scopes, above the per-source panels, so
+	// the calls waiting on the operator are decidable before anything else.
+	if r.Scope == "all" || attention {
+		if err := render("body_catchup", s); err != nil {
+			return nil, err
+		}
+	}
 	// Use the existing source cards, signed URLs, confirmation pages and live
 	// event handlers verbatim. A timeline marker never performs a decision.
 	if r.Scope == "parked" {

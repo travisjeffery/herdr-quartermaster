@@ -1513,6 +1513,9 @@
       inProgressCount: document.getElementById('qm-in-progress-count'),
       inProgressHeadCount: document.getElementById('in-progress-head-count'),
       inProgressList: document.getElementById('in-progress-list'),
+      catchupHeadline: document.getElementById('catchup-headline'),
+      catchupActions: document.getElementById('catchup-actions'),
+      catchupRunning: document.getElementById('catchup-running'),
       stalePill: document.getElementById('qm-stale-pill'),
       staleCount: document.getElementById('qm-stale-count'),
       staleHeadCount: document.getElementById('stale-triage-head-count'),
@@ -3857,6 +3860,50 @@
       return card;
     };
 
+    const renderCatchupSection = (catchup) => {
+      if (!catchup || !dom.catchupHeadline) return;
+      dom.catchupHeadline.textContent = String(catchup.headline || '');
+      const line = (parent, text, cls) => {
+        if (!text) return;
+        const el = document.createElement('div');
+        if (cls) el.className = cls;
+        el.textContent = text;
+        parent.append(el);
+      };
+      if (dom.catchupActions) {
+        dom.catchupActions.replaceChildren();
+        for (const a of Array.isArray(catchup.actions) ? catchup.actions : []) {
+          if (!a || typeof a !== 'object') continue;
+          const card = document.createElement('article');
+          card.className = 'card';
+          card.setAttribute('data-catchup-task', String(a.task || ''));
+          line(card, `${a.task || ''} · ${a.kind || ''}${typeof a.class === 'number' && a.class >= 0 ? ` · C${a.class}` : ''}`, 'card-meta');
+          line(card, a.title, 'fleet-row-title');
+          line(card, a.question);
+          if (Array.isArray(a.options) && a.options.length) {
+            line(card, a.options.map((o, i) => `${i + 1} ${o}`).join(' · '));
+          }
+          if (Number(a.recommendation) > 0) {
+            line(card, `pick: ${a.recommendation}${a.recommendation_label ? ` — ${a.recommendation_label}` : ''}`);
+          }
+          line(card, a.command ? `run: ${a.command}` : '');
+          line(card, a.evidence);
+          line(card, a.answer);
+          dom.catchupActions.append(card);
+        }
+      }
+      if (dom.catchupRunning) {
+        dom.catchupRunning.replaceChildren();
+        for (const r of Array.isArray(catchup.running) ? catchup.running : []) {
+          if (!r || typeof r !== 'object') continue;
+          line(dom.catchupRunning, `${r.task || ''} · ${r.state || ''} · next: ${r.next || ''}${r.detail ? ` · ${r.detail}` : ''}`);
+        }
+        if (Number(catchup.parked_count) > 0) {
+          line(dom.catchupRunning, `${catchup.parked_count} parked not shown.`);
+        }
+      }
+    };
+
     const renderInProgressSection = (items) => {
       if (!dom.inProgressList) return;
       const list = Array.isArray(items) ? items : [];
@@ -4600,6 +4647,9 @@
           state.pendingOverflowReconcile = false;
           const liveResults = collectInboxResultsFromPayload(body);
           state.lastLiveResults = liveResults;
+          if (body.catchup) {
+            renderCatchupSection(body.catchup);
+          }
           if (
             Object.prototype.hasOwnProperty.call(body, 'in_progress') ||
             body.fleet_counts
