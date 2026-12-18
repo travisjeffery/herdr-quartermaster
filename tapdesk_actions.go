@@ -446,9 +446,12 @@ func (s *tapServer) handleDeskActionPost(w http.ResponseWriter, r *http.Request)
 	now := s.now().UTC()
 
 	if _, isJob := map[string]bool{JobVerbMerge: true, JobVerbDispatch: true, JobVerbHold: true, JobVerbResume: true, JobVerbStop: true, JobVerbStatus: true}[parsed.Verb]; isJob {
-		why := "via " + via
+		// The request names the desk, not the device or passkey: the same
+		// action and key retried from another device is the same job. The
+		// device is in the log line and the journal.
+		why := "via desk"
 		if extra := parsed.Args["why"]; extra != "" {
-			why = extra + " (via " + via + ")"
+			why = extra + " (via desk)"
 		}
 		v, err := submitJob(JobRequest{Verb: parsed.Verb, Target: parsed.Target, Why: why, By: operator, Class: -1}, "desk-"+parsed.Key, now)
 		if err != nil {
@@ -462,6 +465,9 @@ func (s *tapServer) handleDeskActionPost(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		s.logf("tap: desk action %s %s queued as job %s by %s via %s", parsed.Verb, orDash(parsed.Target), short(v.Job), operator, via)
+		if !v.Deduped {
+			_ = appendJournal(journalRecord{At: now, Kind: journalJob, Bead: v.Bead, Class: -1, Action: strings.ToLower(parsed.Verb), Pass: true, Text: fmt.Sprintf("job %s submitted by %s via %s", short(v.Job), operator, via)})
+		}
 		writeWebAuthnJSON(w, http.StatusAccepted, deskActionFromJob(v))
 		return
 	}
@@ -469,8 +475,11 @@ func (s *tapServer) handleDeskActionPost(w http.ResponseWriter, r *http.Request)
 	// An immediate action: the same key is the same action.
 	s.deskActionMu.Lock()
 	defer s.deskActionMu.Unlock()
+	id := deskActionSyncIDPrefix + sha256HexString(parsed.Key + "\x00" + parsed.Digest)[:24]
 	if prev, ok := s.deskActions.forKey(parsed.Key); ok {
-		if prev.Verb != parsed.Verb {
+		// The digest covers the verb, the arguments and the key: anything
+		// else under this key is a different action.
+		if prev.ID != id {
 			s.refuseJSON(w, http.StatusConflict, "", "key already used for another action")
 			return
 		}
@@ -478,7 +487,7 @@ func (s *tapServer) handleDeskActionPost(w http.ResponseWriter, r *http.Request)
 		writeWebAuthnJSON(w, http.StatusOK, prev)
 		return
 	}
-	a := deskAction{ID: deskActionSyncIDPrefix + sha256HexString(parsed.Key + "\x00" + parsed.Digest)[:24], Verb: parsed.Verb, Key: parsed.Key, At: now, Done: true}
+	a := deskAction{ID: id, Verb: parsed.Verb, Key: parsed.Key, At: now, Done: true}
 	summary, task, err := s.runImmediateDeskAction(parsed, operator, via, now)
 	a.Task = task
 	if err != nil {

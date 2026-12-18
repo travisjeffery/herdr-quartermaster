@@ -372,7 +372,10 @@ test('an action reports its state, and a passkey refusal falls back to a draft',
   assert.deepEqual(m.describeAction({ state: 'blocked', why: 'PR is closed' }, 'Merge'), { text: 'Merge: blocked — PR is closed.', tone: 'err' });
   assert.deepEqual(m.describeAction({ state: 'done', summary: 'merged' }, 'Merge'), { text: 'Merge: done — merged.', tone: 'ok' });
   assert.equal(m.describeAction({ state: 'needs_tj', why: 'checks red' }, 'Merge').tone, 'warn');
-  assert.equal(m.needsPasskeyFallback(403, 'self-host WebAuthn passkey mode is not active'), true);
+  assert.equal(m.needsPasskeyFallback(403, 'self-host WebAuthn mode is not active'), true);
+  assert.equal(m.needsPasskeyFallback(403, 'per-action WebAuthn assertions are only used for self-host sessions'), true);
+  assert.equal(m.needsPasskeyFallback(undefined, 'passkey cancelled; nothing changed'), false);
+  assert.equal(m.needsPasskeyFallback(403, 'WebAuthn challenge is unknown, expired, or already used'), false);
   assert.equal(m.needsPasskeyFallback(undefined, 'this browser cannot complete the passkey check'), true);
   assert.equal(m.needsPasskeyFallback(403, 'level 8 is above [autonomy] max'), false);
   assert.equal(m.needsPasskeyFallback(409, 'passkey'), false);

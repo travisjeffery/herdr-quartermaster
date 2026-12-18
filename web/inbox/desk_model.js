@@ -254,10 +254,12 @@
 
   // A refusal the page answers with a chat draft instead: the session or
   // browser cannot give the passkey the action needs.
+  // A declined, expired or failed verification is an error, never a reason
+  // to route the action around the check.
   const needsPasskeyFallback = (status, message) => {
     const m = text(message);
-    if (/cannot complete the passkey check|passkey cancelled/i.test(m)) return true;
-    return Number(status) === 403 && /passkey|webauthn/i.test(m);
+    if (/this browser cannot complete the passkey check/i.test(m)) return true;
+    return Number(status) === 403 && /^(per-action WebAuthn assertions are only used for self-host sessions|self-host WebAuthn mode is not active)$/.test(m);
   };
 
   // "5" or "8 4h" as the global level action's arguments, or null.

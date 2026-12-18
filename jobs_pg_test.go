@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -268,5 +269,32 @@ func TestDeskActionCreatesATaskOnPostgres(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no run.finished event for the action")
+	}
+}
+
+// Through the endpoint: a merge posted from the desk runs on the ticker and
+// its outcome, a refusal with the gate's reason here, is read back by ID.
+func TestDeskMergeActionReportsTheGatesReasonOnPostgres(t *testing.T) {
+	f := newPGJobFixture(t)
+	task := f.store.create(t, "Ship the change")
+	f.pr = PR{URL: "https://github.com/acme/app/pull/60", Number: 60, State: "OPEN", HeadSHA: strings.Repeat("e", 40)}
+	runner := installFakeMergeRunner(t)
+	runner.preErr = errors.New("required review is missing")
+	s := newTestDeskTapServer(t, f.cfg, "iphone181", nil)
+	code, a, body := postDeskAction(t, s, `{"verb":"MERGE","target":"`+task+`","key":"merge-60"}`, deskMutationHeaders())
+	if code != http.StatusAccepted || a.State != JobStateQueued {
+		t.Fatalf("merge = %d %s", code, body)
+	}
+	f.tick(f.env())
+	rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/actions/"+a.ID, nil, nil, tapPhoneAddr)
+	var got deskAction
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil {
+		t.Fatalf("GET = %d %s", rec.Code, rec.Body.String())
+	}
+	if got.State != JobStateNeedsTJ || !got.Done || !strings.Contains(got.Why, "required review is missing") || got.Task != task {
+		t.Fatalf("merge action after the tick = %+v", got)
+	}
+	if line := got.Why; strings.Contains(line, "via desk tap") {
+		t.Fatalf("the device leaked into the job request: %q", line)
 	}
 }
