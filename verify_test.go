@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 var vNow = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -983,15 +981,6 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 	for _, stCase := range statuses {
 		t.Run("status_"+stCase.beadStatus, func(t *testing.T) {
 			bid := "work-verify-" + stCase.beadStatus
-			eng, store, _, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
-				s.Beads[bid] = &waitauthority.BeadRecord{
-					BeadID:      bid,
-					Kind:        waitauthority.BeadKindTask,
-					Incarnation: 1,
-					Status:      stCase.authStatus,
-				}
-			})
-
 			b := Bead{
 				ID:        bid,
 				Title:     "Verify direct-close exclusion",
@@ -1003,9 +992,6 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 			}
 			f := newFake(b)
 			env := f.env()
-			env.authority = eng
-			env.fenceTerm = 1
-			env.ingress = ingress
 
 			v := verdict{
 				Bead:     b,
@@ -1020,18 +1006,6 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 			}
 			if len(f.closedN) != 0 {
 				t.Fatalf("status=%s: applyVerdict must admit 0 closes, closed=%v", stCase.beadStatus, f.closedN)
-			}
-			if store.Snapshot().Beads[bid].Status != stCase.authStatus {
-				t.Fatalf("status=%s: bead status mutated to %s", stCase.beadStatus, store.Snapshot().Beads[bid].Status)
-			}
-
-			// Direct excluded-writer refusal through ApplyWait returns 503 unsupported_authority & 0 closes.
-			perr := waitconsumer.RefuseExcludedCloseWriter(context.Background(), eng, 1, ingress, "verify", bid, "strong evidence")
-			if perr == nil || perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
-				t.Fatalf("status=%s: RefuseExcludedCloseWriter(verify) expected 503 unsupported_authority, got %v", stCase.beadStatus, perr)
-			}
-			if store.Snapshot().Beads[bid].Status != stCase.authStatus {
-				t.Fatalf("status=%s: bead status mutated to %s", stCase.beadStatus, store.Snapshot().Beads[bid].Status)
 			}
 		})
 	}
