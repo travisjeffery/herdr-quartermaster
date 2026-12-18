@@ -1124,9 +1124,29 @@ func TestTapInboxDistillApproveDismissAndGuards(t *testing.T) {
 	}
 	// Listed, with their review links, but not in the decision queue unless
 	// [distill] decisions asks for that.
-	if snap.Catchup != nil && slices.ContainsFunc(snap.Catchup.Actions, func(a CatchupAction) bool { return a.Kind == "proposal" }) {
-		t.Fatalf("proposals are in the decision queue by default: %+v", snap.Catchup.Actions)
+	isProposal := func(a CatchupAction) bool { return a.Kind == "proposal" }
+	if snap.Catchup == nil || slices.ContainsFunc(snap.Catchup.Actions, isProposal) {
+		t.Fatalf("proposals are in the decision queue by default: %+v", snap.Catchup)
 	}
+	defaultQueue := len(snap.Catchup.Actions)
+	// [distill] decisions puts them back, through the same snapshot build.
+	s.fullCfg.Distill.Decisions = true
+	s.invalidateInboxCache()
+	var queued inboxSnapshot
+	if rec := inboxRequest(s, http.MethodGet, "/inbox.json", "", tapPhoneAddr); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &queued) != nil || queued.Catchup == nil {
+		t.Fatalf("GET /inbox.json with [distill] decisions = %d %q", rec.Code, rec.Body.String())
+	}
+	inQueue := 0
+	for _, a := range queued.Catchup.Actions {
+		if isProposal(a) {
+			inQueue++
+		}
+	}
+	if inQueue != 3 || len(queued.Catchup.Actions) != defaultQueue+3 || !strings.Contains(queued.Catchup.Headline, strconv.Itoa(defaultQueue+3)+" need you") {
+		t.Fatalf("queue with [distill] decisions: %d proposal(s) of %d action(s), headline %q", inQueue, len(queued.Catchup.Actions), queued.Catchup.Headline)
+	}
+	s.fullCfg.Distill.Decisions = false
+	s.invalidateInboxCache()
 	if !strings.Contains(rawJSON, allowProp.ID) {
 		t.Fatalf("/inbox.json missing proposal %s", allowProp.ID)
 	}
