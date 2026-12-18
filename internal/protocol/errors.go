@@ -1,4 +1,8 @@
-package waitauthority
+// Package protocol holds the wire protocol pieces that outlived the retired
+// authoritative_v2 authority: the error catalog and ProtocolError, identifier
+// and timestamp validators, digests, and the fixed close refusals that every
+// close path still returns.
+package protocol
 
 import (
 	"bytes"
@@ -92,17 +96,12 @@ var ErrorCatalog = map[Code]CodeSpec{
 	CodeUnsupportedAuthority: {HTTP: http.StatusServiceUnavailable, Exit: ExitUnavailable, Retryable: false},
 }
 
-// ProtocolError is a structured protocol error returned by ApplyWait.
+// ProtocolError is a structured protocol error with a catalog code.
 type ProtocolError struct {
 	Code      Code           `json:"code"`
 	Message   string         `json:"message"`
 	Retryable bool           `json:"retryable"`
 	Details   map[string]any `json:"details,omitempty"`
-
-	// InternalReason records private diagnostic context (e.g. "nonce_spent" when
-	// wire output is redacted to generic 403 not_authorized for a Tier (b) carrier).
-	// Never serialized to wire JSON.
-	InternalReason string `json:"-"`
 
 	// orderedDetails preserves deterministic key ordering when wire goldens
 	// specify a concrete field order for details.
@@ -119,7 +118,7 @@ type detailField struct {
 func NewError(code Code, details map[string]any, format string, args ...any) *ProtocolError {
 	spec, ok := ErrorCatalog[code]
 	if !ok {
-		panic(fmt.Sprintf("waitauthority: unknown error code %q", code))
+		panic(fmt.Sprintf("protocol: unknown error code %q", code))
 	}
 	return &ProtocolError{
 		Code:      code,
@@ -132,7 +131,7 @@ func NewError(code Code, details map[string]any, format string, args ...any) *Pr
 func newOrderedError(code Code, msg string, fields ...detailField) *ProtocolError {
 	spec, ok := ErrorCatalog[code]
 	if !ok {
-		panic(fmt.Sprintf("waitauthority: unknown error code %q", code))
+		panic(fmt.Sprintf("protocol: unknown error code %q", code))
 	}
 	var m map[string]any
 	if len(fields) > 0 {
@@ -147,17 +146,6 @@ func newOrderedError(code Code, msg string, fields ...detailField) *ProtocolErro
 		Retryable:      spec.Retryable,
 		Details:        m,
 		orderedDetails: fields,
-	}
-}
-
-// GenericNotAuthorizedError returns the exact sanitized zero-disclosure public
-// 403 not_authorized error (no details, no protected state disclosure).
-func GenericNotAuthorizedError(internalReason string) *ProtocolError {
-	return &ProtocolError{
-		Code:           CodeNotAuthorized,
-		Message:        "Not authorized.",
-		Retryable:      false,
-		InternalReason: internalReason,
 	}
 }
 
@@ -261,19 +249,4 @@ type ErrorEnvelope struct {
 // Envelope wraps e in its protocol wire envelope.
 func (e *ProtocolError) Envelope() ErrorEnvelope {
 	return ErrorEnvelope{V: ProtocolVersion, Error: e}
-}
-
-// MarshalWirePretty renders any wire object as 2-space-indented JSON with a
-// trailing newline and without HTML escaping.
-func MarshalWirePretty(v any) ([]byte, error) {
-	raw, err := marshalNoEscape(v)
-	if err != nil {
-		return nil, err
-	}
-	var out bytes.Buffer
-	if err := json.Indent(&out, raw, "", "  "); err != nil {
-		return nil, err
-	}
-	out.WriteByte('\n')
-	return out.Bytes(), nil
 }

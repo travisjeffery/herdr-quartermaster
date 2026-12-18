@@ -21,8 +21,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 // Acceptance and the verifier: the worker that does a bead
@@ -2656,7 +2655,7 @@ var (
 // PASS verdict. Rejected candidate PASS verdicts return a structured
 // 409 close_unproven ProtocolError with verifier="not_run" and
 // verdict_stored_as_pass=false (0 stored passes, 0 closes, 0 rounds spent).
-func validateUniversalCandidatePass(r verifierResult, criteria []string) *waitauthority.ProtocolError {
+func validateUniversalCandidatePass(r verifierResult, criteria []string) *protocol.ProtocolError {
 	return validateUniversalCandidatePassForBackend(r, criteria, "", "", "", "", time.Now().UTC())
 }
 
@@ -2668,7 +2667,7 @@ func validateUniversalCandidatePassForBackend(
 	evidenceBundleDigest string,
 	verifierCtxDigest string,
 	checkedAt time.Time,
-) *waitauthority.ProtocolError {
+) *protocol.ProtocolError {
 	if backend == "" {
 		backend = "verifier"
 	}
@@ -2681,7 +2680,7 @@ func validateUniversalCandidatePassForBackend(
 		checkedAt = checkedAt.UTC()
 	}
 
-	makeErr := func(unusableReason string, missingProof []string, msg string, reqIDs, evalIDs, missingIDs, dupIDs []string) *waitauthority.ProtocolError {
+	makeErr := func(unusableReason string, missingProof []string, msg string, reqIDs, evalIDs, missingIDs, dupIDs []string) *protocol.ProtocolError {
 		if reqIDs == nil {
 			reqIDs = []string{}
 		}
@@ -2694,18 +2693,18 @@ func validateUniversalCandidatePassForBackend(
 		if dupIDs == nil {
 			dupIDs = []string{}
 		}
-		_, critDigest := waitconsumer.CanonicalCriterionSpecs(criteria)
-		return waitauthority.NewError(waitauthority.CodeCloseUnproven, map[string]any{
+		critDigest := protocol.CriteriaDigest(criteria)
+		return protocol.NewError(protocol.CodeCloseUnproven, map[string]any{
 			"exempt_admissions":      0,
 			"close_admissions":       0,
 			"verdict_stored_as_pass": false,
 			"missing_proof":          missingProof,
 			"close_proof": map[string]any{
-				"own_completed_pr":            string(waitauthority.ProofUnproven),
-				"merged_at_bound_head":        string(waitauthority.ProofUnproven),
-				"remaining_work":              string(waitauthority.RemainingUnknown),
-				"clean_holds_and_obligations": string(waitauthority.ProofProven),
-				"verifier":                    string(waitauthority.VerifierNotRun),
+				"own_completed_pr":            protocol.ProofUnproven,
+				"merged_at_bound_head":        protocol.ProofUnproven,
+				"remaining_work":              protocol.RemainingUnknown,
+				"clean_holds_and_obligations": protocol.ProofProven,
+				"verifier":                    protocol.VerifierNotRun,
 				"missing_proof":               missingProof,
 				"criteria_digest":             critDigest,
 				"verifier_detail": map[string]any{
@@ -2755,7 +2754,7 @@ func validateUniversalCandidatePassForBackend(
 					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: derived criterion %d is not passing. Not stored as pass.", backend, i+1),
 					nil, nil, nil, nil)
 			}
-			if c.EvidenceDigest != "" && !waitauthority.ValidateSHA256Digest(c.EvidenceDigest) {
+			if c.EvidenceDigest != "" && !protocol.ValidateSHA256Digest(c.EvidenceDigest) {
 				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
 					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: invalid evidence_digest on derived criterion %d. Not stored as pass.", backend, i+1),
 					nil, nil, nil, nil)
@@ -2834,7 +2833,7 @@ func validateUniversalCandidatePassForBackend(
 					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s text substituted (%q != %q). Not stored as pass.", backend, expectedID, c.Criterion, expectedText),
 					reqIDs, evalIDs, nil, nil)
 			}
-			expectedDigest := waitconsumer.ComputeFrozenArtifactDigest([]byte(expectedText))
+			expectedDigest := protocol.SHA256Digest([]byte(expectedText))
 			if c.CriterionDigest != "" && c.CriterionDigest != expectedDigest {
 				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
 					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s digest mismatch. Not stored as pass.", backend, expectedID),
@@ -2850,7 +2849,7 @@ func validateUniversalCandidatePassForBackend(
 					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s has empty evidence. Not stored as pass.", backend, expectedID),
 					reqIDs, evalIDs, nil, nil)
 			}
-			if c.EvidenceDigest != "" && !waitauthority.ValidateSHA256Digest(c.EvidenceDigest) {
+			if c.EvidenceDigest != "" && !protocol.ValidateSHA256Digest(c.EvidenceDigest) {
 				return makeErr("mismatched_criterion_evidence", []string{"bound_criterion_evidence"},
 					fmt.Sprintf("Standalone verifier report from backend %s rejected at verdict boundary before store/reuse: criterion %s has invalid evidence_digest. Not stored as pass.", backend, expectedID),
 					reqIDs, evalIDs, nil, nil)
@@ -3187,7 +3186,7 @@ func (a verifierAttempt) reason() string {
 // attempt runs l on b and classifies how it ended. A candidate pass rejected
 // at the coverage boundary comes back as the protocol error instead: it is
 // stored nowhere and spends no round.
-func (l verifierLink) attempt(cfg Config, b Bead, verifierContext string, now time.Time) (verifierAttempt, *waitauthority.ProtocolError) {
+func (l verifierLink) attempt(cfg Config, b Bead, verifierContext string, now time.Time) (verifierAttempt, *protocol.ProtocolError) {
 	a := verifierAttempt{backend: l.cfg.backendName()}
 	out, runErr := l.run(expandHome(cfg.repoFor(b)), l.prompt)
 	res, err := parseVerdict(out)

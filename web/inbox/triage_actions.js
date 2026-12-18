@@ -474,10 +474,7 @@
 
     const requestSelfHostCloseAssertion = async (bead, reason, entry) => {
       const nav = win?.navigator || globalThis.navigator;
-      if (!win?.PublicKeyCredential || !nav?.credentials) {
-        throw new Error('WebAuthn passkeys are not available in this browser context (requires HTTPS).');
-      }
-      entry.statusMsg = 'Requesting passkey challenge for close…';
+      entry.statusMsg = 'Checking whether close needs a passkey…';
       entry.statusTone = '';
       syncEntry(entry);
 
@@ -486,6 +483,13 @@
         const err = new Error('Passkey session locked (401) — reload to unlock.');
         err.unauthorized = true;
         throw err;
+      }
+      // The server says when the unlocked session is enough: no challenge.
+      if (optRes.ok && optRes.body?.needs_passkey === false) {
+        return { challengeId: '', assertion: null };
+      }
+      if (!win?.PublicKeyCredential || !nav?.credentials) {
+        throw new Error('WebAuthn passkeys are not available in this browser context (requires HTTPS).');
       }
       if (!optRes.ok || !optRes.body?.publicKey || !optRes.body?.challenge_id) {
         throw new Error(optRes.body?.error || `Could not start passkey verification (HTTP ${optRes.status}).`);
@@ -529,7 +533,7 @@
           'span',
           'inline-close-hint',
           selfHost
-            ? 'Human close · passkey verification required on confirm'
+            ? 'Human close · passkey verification on confirm when required'
             : 'Human close · enter reason and click Confirm Close',
         ),
       );

@@ -18,8 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 const jobTestSHA = "0123456789abcdef0123456789abcdef01234567"
@@ -1331,54 +1330,6 @@ func TestJobCLIEndToEndNoDaemonOrConfig(t *testing.T) {
 	}
 }
 
-func newV2AuthCTestEngine(t *testing.T, baseNow time.Time, seed ...func(*waitauthority.StateSnapshot)) (*waitauthority.Engine, *waitauthority.MemoryStore, *waitauthority.FixedClock, *waitconsumer.Consumer, waitauthority.IngressContext) {
-	t.Helper()
-	snap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
-		InstallationID:   "inst-auth-0000000000000001",
-		HistoryLineage:   "inst-auth-0000000000000001",
-		Epoch:            1,
-		FenceTerm:        1,
-		Mode:             waitauthority.AuthorityGradeAuthoritativeV2,
-		MinVersion:       waitauthority.ProtocolVersion,
-		Barrier:          waitauthority.BarrierActive,
-		ContinuityProved: true,
-	})
-	specs, critDig := waitconsumer.CanonicalCriterionSpecs([]string{"tests pass", "lint clean"})
-	snap.Beads["work-0142"] = &waitauthority.BeadRecord{
-		BeadID:            "work-0142",
-		Kind:              waitauthority.BeadKindTask,
-		Incarnation:       1,
-		Status:            waitauthority.BeadStatusInProgress,
-		CriteriaRev:       1,
-		CriteriaDigest:    critDig,
-		RequestedCriteria: specs,
-		DeliverableDigest: waitconsumer.ComputeFrozenArtifactDigest([]byte("deliverable-v1")),
-	}
-	for _, fn := range seed {
-		if fn != nil {
-			fn(snap)
-		}
-	}
-	store := waitauthority.NewMemoryStore(snap)
-	witness, err := waitauthority.NewInMemoryWitness(snap)
-	if err != nil {
-		t.Fatalf("NewInMemoryWitness: %v", err)
-	}
-	clock := waitauthority.NewFixedClock(baseNow)
-	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, store, witness, clock)
-	if err != nil {
-		t.Fatalf("NewEngine: %v", err)
-	}
-	ingress := waitauthority.IngressContext{
-		Authenticated:              true,
-		PrincipalID:                "coordinator",
-		LookupEntitled:             true,
-		OperatorDiagnosticEntitled: true,
-		HasRichReadGrant:           true,
-	}
-	return eng, store, clock, waitconsumer.NewConsumer(eng, 1, clock), ingress
-}
-
 func TestV2AuthC_D1DelegatedCloseRefusalAnd5FrozenLegacyHistories(t *testing.T) {
 	base := time.Date(2026, 12, 6, 2, 22, 0, 0, time.UTC)
 
@@ -1588,14 +1539,14 @@ func TestV2AuthC_D1DelegatedCloseRefusalAnd5FrozenLegacyHistories(t *testing.T) 
 
 			for _, hx := range histories {
 				_, err := stepJob(context.Background(), env, hx.id)
-				var perr *waitauthority.ProtocolError
+				var perr *protocol.ProtocolError
 				if extStatus == StatusClosed {
-					if !errors.As(err, &perr) || perr.Code != waitauthority.CodeInvalidTransition || perr.HTTPStatus() != http.StatusConflict ||
+					if !errors.As(err, &perr) || perr.Code != protocol.CodeInvalidTransition || perr.HTTPStatus() != http.StatusConflict ||
 						perr.Details["reason"] != "already_closed_by_other_attempt" || perr.Details["effects_disposition"] != "disabled" {
 						t.Fatalf("%s (bead=closed) expected 409 invalid_transition already_closed_by_other_attempt, got %v", hx.name, err)
 					}
 				} else {
-					if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
+					if !errors.As(err, &perr) || perr.Code != protocol.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
 						t.Fatalf("%s (bead=%s) expected 503 unsupported_authority, got %v", hx.name, extStatus, err)
 					}
 				}
