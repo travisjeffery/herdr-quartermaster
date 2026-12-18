@@ -1978,7 +1978,7 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 	// D1 Option 2: unconditionally refuse ALL pre-existing JobVerbClose histories
 	// without mutating legacy job.json/events.jsonl or synthesizing succeeded.
 	if spec.Request.Verb == JobVerbClose {
-		return v, refuseDelegatedCloseJob(ctx, env, spec, v)
+		return v, refuseDelegatedCloseJob(env, spec, v)
 	}
 
 	if v.Terminal {
@@ -2059,7 +2059,7 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 // atomically (at most once) and applied.
 func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record func(jobEvent) error) (JobView, error) {
 	if spec.Request.Verb == JobVerbClose {
-		return v, refuseDelegatedCloseJob(ctx, env, spec, v)
+		return v, refuseDelegatedCloseJob(env, spec, v)
 	}
 	if v.Bead == "" || v.ParkHash == "" {
 		return v, nil
@@ -3159,7 +3159,7 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 }
 
-func refuseDelegatedCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView) *protocol.ProtocolError {
+func refuseDelegatedCloseJob(env JobEnv, spec JobSpec, v JobView) *protocol.ProtocolError {
 	taskState := protocol.BeadStatusOpen
 	beadID := v.Bead
 	if beadID == "" && beadName.MatchString(spec.Request.Target) {
@@ -3177,7 +3177,7 @@ func execCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, _ st
 	// D1 Option 2: delegated CLOSE is unconditionally disabled and the baseline
 	// "is already closed" synthetic no-op is deleted. Append ZERO mutations to
 	// legacy job.json/events.jsonl, admit 0 closes, and forge 0 evaluators.
-	return v, refuseDelegatedCloseJob(ctx, env, spec, v)
+	return v, refuseDelegatedCloseJob(env, spec, v)
 }
 
 func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effectiveBy string, record func(jobEvent) error) (JobView, error) {
@@ -3336,7 +3336,7 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 // that are not retry-safe (like ANSWER) stop in needs_tj rather than double-acting.
 func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record func(jobEvent) error) (JobView, error) {
 	if spec.Request.Verb == JobVerbClose {
-		return v, refuseDelegatedCloseJob(ctx, env, spec, v)
+		return v, refuseDelegatedCloseJob(env, spec, v)
 	}
 	happened, known, retrySafe, evText, prState, beadStatus, otherAnswered := probeJobEffect(ctx, env, spec, v)
 	if otherAnswered {
