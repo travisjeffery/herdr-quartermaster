@@ -82,7 +82,25 @@ Additional `verifier_allow` safeguards:
 enabled = true          # default true; set false to disable scan, digest surfacing, and /inbox proposals
 window_days = 7         # default lookback window in days when --since is omitted (1..365)
 min_occurrences = 2     # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
+decisions = false       # default false; true lists pending proposals in the desk's decision queue
 ```
+
+### Proposals and the decision queue
+
+A proposal is a suggestion: no worker is waiting on it and nothing is blocked
+until you answer. By default (`decisions = false`) pending proposals are
+therefore **not** in the desk's **Needs you** list or its count, which holds
+the calls that work is waiting on. They are still in the hourly digest,
+`quartermaster distill list` and `quartermaster distill show`, in the
+`proposals` array of `/desk.json` and `/inbox.json`, and on their own review
+pages (`/desk/distill/<id>/approve` and `/desk/distill/<id>/dismiss`), with
+the same approval checks.
+
+Set `decisions = true` to list them in the queue beside the other decisions,
+each with **Approve** and **Dismiss**. That was the behaviour before this key
+existed; the default changed because nearly every proposal raised that way
+was dismissed, and each one competed for attention with a call that did block
+work.
 
 ## Digest & Tailnet Web Inbox (`/inbox`) review
 

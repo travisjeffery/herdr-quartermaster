@@ -45,6 +45,19 @@ func TestDistillConfigValidation(t *testing.T) {
 		if !cfg.Distill.enabled() || cfg.Distill.effectiveWindowDays() != 7 || cfg.Distill.effectiveMinOccurrences() != 2 {
 			t.Fatalf("unexpected defaults: enabled=%v window=%d min=%d", cfg.Distill.enabled(), cfg.Distill.effectiveWindowDays(), cfg.Distill.effectiveMinOccurrences())
 		}
+		if cfg.Distill.Decisions {
+			t.Fatal("proposals are decisions by default")
+		}
+	})
+
+	t.Run("proposals as decisions is opt-in", func(t *testing.T) {
+		cfg, err := writeCfg("repo = " + strconv.Quote(repoDir) + "\n\n[distill]\ndecisions = true\n")
+		if err != nil || !cfg.Distill.Decisions || !cfg.Distill.enabled() {
+			t.Fatalf("[distill] decisions = true: %+v, %v", cfg.Distill, err)
+		}
+		if _, err := writeCfg("repo = " + strconv.Quote(repoDir) + "\n\n[distill]\ndecisions = \"yes\"\n"); err == nil {
+			t.Fatal("a non-boolean [distill] decisions loaded")
+		}
 	})
 
 	t.Run("valid explicit table", func(t *testing.T) {
@@ -1108,6 +1121,11 @@ func TestTapInboxDistillApproveDismissAndGuards(t *testing.T) {
 	}
 	if snap.Counts.Proposals != 3 || len(snap.Proposals) != 3 {
 		t.Fatalf("inbox proposals = %d (count=%d), want 3", len(snap.Proposals), snap.Counts.Proposals)
+	}
+	// Listed, with their review links, but not in the decision queue unless
+	// [distill] decisions asks for that.
+	if snap.Catchup != nil && slices.ContainsFunc(snap.Catchup.Actions, func(a CatchupAction) bool { return a.Kind == "proposal" }) {
+		t.Fatalf("proposals are in the decision queue by default: %+v", snap.Catchup.Actions)
 	}
 	if !strings.Contains(rawJSON, allowProp.ID) {
 		t.Fatalf("/inbox.json missing proposal %s", allowProp.ID)

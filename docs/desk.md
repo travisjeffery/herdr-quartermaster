@@ -15,6 +15,8 @@ It renders no task data on the server. It reads `/desk.json` (every 20 seconds, 
 
 One selection drives all three: the focus pane shows it and your next message is about it. On screens narrower than 1180px the focus pane and the chat share the right side; under 760px the page shows one zone at a time, with **Queue**, **Detail** and **Desk** tabs at the bottom.
 
+**Needs you** holds what work is waiting on: approval prompts, questions, plans to approve, pull requests ready to merge and delegation results to acknowledge. Distillation proposals are suggestions nothing waits on, so they are not in it unless `[distill] decisions = true` ([docs/distill.md](distill.md#proposals-and-the-decision-queue)).
+
 ## Clearing a decision
 
 Each decision shows its question, the evidence, why it reached you, and its answers. One action is highlighted, and the bar under the answers says exactly what `Enter` will do.
