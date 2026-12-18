@@ -160,6 +160,7 @@ devices = ["my-phone"]    # Tailscale node names allowed to tap; anything else i
 max_rounds = 2            # fails in a row before the bead goes to needs_me
 minutes = 15              # one run's time limit
 # backend = "claude"      # "claude" (default), "agy", or "pi" (filesystem-only)
+# fallback = []           # ordered other backends tried, at their strict defaults, when a run is unverifiable or fails on infrastructure
 # mode = "strict"         # "strict" (default) or opt-in "live-readonly" (claude/agy only)
 # model = "provider/model" # pi or agy only; omit to use the backend's default
 # allow_commands = []     # live-readonly only: validated read-only CLI prefixes/patterns
@@ -433,7 +434,7 @@ A raise counts only as far as the worker's checks pass; a lower level counts at 
 
 There is one gate model. Machine verification always runs, and approval by the operator is a separate, higher line:
 
-- **The close verifier always runs.** `quartermaster close` by a worker or the coordinator runs `[verifier]` against the task's acceptance criteria, and a failed verdict keeps the task open and returns the findings to the worker through the existing bounded rounds. The operator closing a task as the evaluator is the one skip, and it is noted as such.
+- **The close verifier always runs.** `quartermaster close` by a worker or the coordinator runs `[verifier]` against the task's acceptance criteria, and a failed verdict keeps the task open and returns the findings to the worker through the existing bounded rounds. A run that could not check the criteria, or could not run at all, never closes the task and spends no round (see [Run outcomes](verifier.md#run-outcomes)). The operator closing a task as the evaluator is the one skip, and it is noted as such.
 - **`review:required` always holds for automated review.** The ticker and the inbox runner start a reviewer and raise `review_needed`; findings and `changes_requested` rounds go back to the worker. The operator is reached only when the configured rounds are exhausted or the evidence cannot settle the call.
 - **Human approval starts at class 8.** For a task with no explicit lower bound, the effective level is raised to 7, so `quartermaster autonomy check`, quartermaster's own enforced steps (dispatch, close, resume, merge, the ticker's auto-close) and the `needs_me` gate the coordinator and inbox runner use pass every step of class 7 or lower, with `AUTO:` notes reading `L7`. Class 7 steps keep their own checks (a production apply still needs a passing `gate plan` preview). Workers record any assumed call on a reversible fork in that `AUTO:` note, and `quartermaster catchup` lists them for course-correction.
 

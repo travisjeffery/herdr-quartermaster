@@ -90,6 +90,7 @@ var inboxRunnerKnownKinds = map[string]bool{
 	string(EventWatchExpired):    true,
 	string(EventScheduleCreated): true,
 	string(EventScheduleDue):     true,
+	string(EventVerifierDown):    true,
 }
 
 // InboxRunnerConfig is [inbox_runner] in config.toml: opt-in headless

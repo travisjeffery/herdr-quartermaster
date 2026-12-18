@@ -121,10 +121,51 @@ model_families = ["neon", "astra", "fable", "muse-wonderful"]
 		}
 	})
 
+	t.Run("fallback chain loads", func(t *testing.T) {
+		writeCfg(t, `
+repo = "/tmp/repo"
+
+[verifier]
+backend = "pi"
+fallback = ["claude", "agy"]
+`)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if !slices.Equal(cfg.Verifier.Fallback, []string{"claude", "agy"}) {
+			t.Fatalf("unexpected fallback chain: %+v", cfg.Verifier)
+		}
+		writeCfg(t, "repo = \"/tmp/repo\"\n[verifier]\nfallback = []\n")
+		if cfg, err := loadConfig(); err != nil || len(cfg.Verifier.chain()) != 1 {
+			t.Fatalf("empty fallback should load as no fallback: %+v, %v", cfg.Verifier, err)
+		}
+	})
+
 	invalid := map[string]struct {
 		toml string
 		want string
 	}{
+		"fallback unknown backend rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nfallback = [\"codex\"]\n",
+			want: `fallback "codex": unknown backend`,
+		},
+		"fallback duplicate rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nfallback = [\"pi\", \"pi\"]\n",
+			want: "duplicate backend",
+		},
+		"fallback naming the primary rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"pi\"\nfallback = [\"pi\"]\n",
+			want: "already the primary backend",
+		},
+		"fallback naming the default primary rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\nfallback = [\"claude\"]\n",
+			want: "already the primary backend",
+		},
+		"fallback with custom command rejected at load": {
+			toml: "repo = \"/tmp/repo\"\n[verifier]\ncommand = [\"/bin/true\"]\nfallback = [\"pi\"]\n",
+			want: "fallback cannot be combined with command",
+		},
 		"pi unknown model family rejected at load": {
 			toml: "repo = \"/tmp/repo\"\n[verifier]\nbackend = \"pi\"\nmodel_families = [\"sonnet\"]\n",
 			want: "unknown family",

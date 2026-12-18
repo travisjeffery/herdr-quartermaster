@@ -921,9 +921,10 @@ func extractReviewLoopSignals(col *distillCollector, loops []ReviewLoopState, cl
 	}
 }
 
-// extractVerifySignals scans VERIFY: fail / policy-blocked bead notes (plus
-// fallback journalVerify fail records for beads without VERIFY: fail notes)
-// into verifier_allow (Class 9) or harness_bead (Class 3) candidates.
+// extractVerifySignals scans VERIFY: fail and VERIFY: unverifiable bead notes
+// (plus fallback journalVerify fail and journalVerifyUnverifiable records for
+// beads without those notes) into verifier_allow (Class 9) or harness_bead
+// (Class 3) candidates.
 func extractVerifySignals(col *distillCollector, cfg Config, beads []Bead, journalRecs []journalRecord, since time.Time, minOcc int) {
 	alreadyAllowed := make(map[string]bool, len(cfg.Verifier.AllowCommands))
 	for _, cmd := range cfg.Verifier.AllowCommands {
@@ -938,7 +939,7 @@ func extractVerifySignals(col *distillCollector, cfg Config, beads []Bead, journ
 		}
 		lines := noteLines(b.Notes)
 		for idx, line := range lines {
-			if !strings.HasPrefix(line, "VERIFY: fail") {
+			if !strings.HasPrefix(line, "VERIFY: fail") && !strings.HasPrefix(line, "VERIFY: unverifiable") {
 				continue
 			}
 			beadsWithVerifyNotes[b.ID] = true
@@ -946,7 +947,7 @@ func extractVerifySignals(col *distillCollector, cfg Config, beads []Bead, journ
 		}
 	}
 	for _, r := range journalRecs {
-		if r.Kind != journalVerify || r.Pass || r.At.Before(since) {
+		if (r.Kind != journalVerify && r.Kind != journalVerifyUnverifiable) || r.Pass || r.At.Before(since) {
 			continue
 		}
 		if r.Bead != "" && beadsWithVerifyNotes[r.Bead] {

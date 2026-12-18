@@ -81,6 +81,13 @@ type VerifierConfig struct {
 	MaxRounds int `toml:"max_rounds"`
 	// Minutes bounds one run; 0 means 15.
 	Minutes int `toml:"minutes"`
+	// Fallback is an ordered chain of other built-in backends ("claude",
+	// "agy", "pi") to try when a run ends without a verdict on the evidence:
+	// an infrastructure failure, or every non-passing criterion
+	// policy-blocked. Each runs with its own strict defaults; none of this
+	// backend's model, mode or allowlists carries over. Empty means no
+	// fallback.
+	Fallback []string `toml:"fallback"`
 
 	// Explicit opt-in live read-only controls (require mode = "live-readonly"
 	// on backend "claude" or "agy"):
@@ -1249,6 +1256,9 @@ func (v VerifierConfig) validate() error {
 	default:
 		return fmt.Errorf("unknown verifier backend %q", v.Backend)
 	}
+	if err := v.validateFallback(); err != nil {
+		return err
+	}
 	switch v.Mode {
 	case "", verifierModeStrict, verifierModeLiveReadOnly:
 	default:
@@ -1363,6 +1373,57 @@ func (v VerifierConfig) validate() error {
 		return errors.New("[verifier] allow_mcp with backend \"claude\" requires mcp_config (claude runs with --strict-mcp-config)")
 	}
 	return nil
+}
+
+// validateFallback checks the chain up front at config load: built-in
+// backend names only, no duplicates, never the primary backend, and no
+// custom command, whose boundary quartermaster does not know.
+func (v VerifierConfig) validateFallback() error {
+	if len(v.Fallback) == 0 {
+		return nil
+	}
+	if len(v.Command) > 0 {
+		return errors.New("[verifier] fallback cannot be combined with command (use backend \"claude\", \"agy\", or \"pi\")")
+	}
+	primary := v.backendName()
+	seen := map[string]bool{}
+	for _, name := range v.Fallback {
+		switch name {
+		case "claude", "agy", "pi":
+		default:
+			return fmt.Errorf("[verifier] fallback %q: unknown backend (want claude, agy, or pi)", name)
+		}
+		if name == primary {
+			return fmt.Errorf("[verifier] fallback %q: is already the primary backend", name)
+		}
+		if seen[name] {
+			return fmt.Errorf("[verifier] fallback %q: duplicate backend in the chain", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+// backendName names the backend a verdict came from: "custom" for the
+// legacy command override, "claude" when unset.
+func (v VerifierConfig) backendName() string {
+	switch {
+	case v.Backend != "":
+		return v.Backend
+	case len(v.Command) > 0:
+		return "custom"
+	}
+	return "claude"
+}
+
+// chain is the primary backend followed by each fallback with its strict
+// defaults; only the time limit carries over.
+func (v VerifierConfig) chain() []VerifierConfig {
+	out := []VerifierConfig{v}
+	for _, name := range v.Fallback {
+		out = append(out, VerifierConfig{Backend: name, Minutes: v.Minutes})
+	}
+	return out
 }
 
 func (v VerifierConfig) command() ([]string, error) {
@@ -1999,6 +2060,24 @@ func (r verifierResult) failureKind() string {
 	}
 }
 
+// policyBlocks is what blocked each policy-blocked criterion, without repeats.
+func (r verifierResult) policyBlocks() []string {
+	var out []string
+	for _, c := range r.Criteria {
+		status, blockedBy := c.effectiveStatus()
+		if status != criterionStatusPolicyBlocked {
+			continue
+		}
+		if blockedBy == "" {
+			blockedBy = "verifier policy"
+		}
+		if !slices.Contains(out, blockedBy) {
+			out = append(out, blockedBy)
+		}
+	}
+	return out
+}
+
 // failing is the criteria that failed, one line each.
 func (r verifierResult) failing() []string {
 	var out []string
@@ -2382,7 +2461,12 @@ type closeEnv struct {
 	// enforce is the dial's check for closing on someone's behalf.
 	enforce func(b Bead, by string) (string, error)
 	// verify runs the verifier on prompt in dir and returns its stdout.
-	verify  func(dir, prompt string) (string, error)
+	verify func(dir, prompt string) (string, error)
+	// verifyFallback runs one [verifier] fallback backend the same way; nil
+	// (legacy unit tests) leaves the chain at the primary backend.
+	verifyFallback func(v VerifierConfig, dir, prompt string) (string, error)
+	// event raises a coordinator inbox item; nil (legacy unit tests) skips it.
+	event   func(Event) error
 	journal func(since time.Time) ([]journalRecord, error)
 	record  func(journalRecord) error
 	now     func() time.Time
@@ -2452,6 +2536,8 @@ func liveCloseEnv(cfg Config) closeEnv {
 		setLabel:               bd.SetLabel,
 		enforce:                func(b Bead, by string) (string, error) { return cfg.enforce(b, "close", by) },
 		verify:                 func(dir, prompt string) (string, error) { return runVerifier(cfg.Verifier, dir, prompt) },
+		verifyFallback:         runVerifier,
+		event:                  writeEvent,
 		journal:                readJournal,
 		record:                 appendJournal,
 		now:                    time.Now,
@@ -2589,6 +2675,8 @@ const passFresh = time.Hour
 var (
 	errVerifyFailed           = errors.New("verifier failed the bead")
 	errVerifyCoverageRejected = errors.New("verifier candidate pass rejected at coverage/binding boundary")
+	errVerifyUnverifiable     = errors.New("verifier could not check the bead")
+	errVerifyUnavailable      = errors.New("verifier unavailable")
 )
 
 // validateUniversalCandidatePass enforces universal 1:1 per-criterion coverage
@@ -3367,45 +3455,101 @@ func precheckPath2CloseGuards(
 	return criteriaRev, nil
 }
 
-// verify runs the verifier on an in-scope bead unless a fresh pass is on
-// record, and records the verdict. It returns nil only on a pass.
-func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(string), w io.Writer) error {
-	now := env.now()
-	recs, err := env.journal(time.Time{})
-	if err != nil {
-		return err
-	}
-	if _, err := cfg.Verifier.command(); err != nil {
-		return err
-	}
-	prompt := verifierPrompt(cfg, b)
-	var verifierContext string
-	if cfg.Verifier.Backend == "pi" {
-		verifierContext = piVerifierContext(cfg.Verifier, prompt)
-	} else if cfg.Verifier.Backend == "agy" || cfg.Verifier.isLiveReadOnly() {
-		verifierContext = liveVerifierContext(cfg.Verifier, prompt)
-	}
-	fails, fresh := verifyRounds(recs, b.ID, now.Add(-passFresh))
-	if fresh && verifierContext != "" {
-		for i := len(recs) - 1; i >= 0; i-- {
-			if recs[i].Kind == journalVerify && recs[i].Bead == b.ID {
-				fresh = recs[i].VerifierContext == verifierContext
+// How one verifier run ends. Only verifierFail spends a round toward
+// [verifier] max_rounds, and only verifierPass closes anything.
+const (
+	verifierPass = "pass"
+	verifierFail = "fail"
+	// verifierUnverifiable is a verdict in which every non-passing criterion
+	// was policy-blocked: the verifier could not check the work, and found
+	// nothing wrong with it.
+	verifierUnverifiable = "unverifiable"
+	// verifierInfra is no verdict at all: the verifier could not be launched,
+	// its provider failed, or it timed out.
+	verifierInfra = "infra"
+)
+
+// verifyInfraAlert is how many infrastructure failures in a row, with no
+// verdict between them, raise a task's one verify_unavailable inbox item.
+const verifyInfraAlert = 3
+
+// verifierLink is one backend in a close's verifier chain: the primary, then
+// each [verifier] fallback.
+type verifierLink struct {
+	cfg    VerifierConfig
+	prompt string
+	run    func(dir, prompt string) (string, error)
+}
+
+// verifierChain is the backends a close of b may run, in order. Each gets its
+// own prompt, which describes that backend's tools.
+func verifierChain(cfg Config, env closeEnv, b Bead) []verifierLink {
+	var chain []verifierLink
+	for i, v := range cfg.Verifier.chain() {
+		run := env.verify
+		if i > 0 {
+			if env.verifyFallback == nil {
 				break
 			}
+			run = func(dir, prompt string) (string, error) { return env.verifyFallback(v, dir, prompt) }
 		}
+		linkCfg := cfg
+		linkCfg.Verifier = v
+		chain = append(chain, verifierLink{cfg: v, prompt: verifierPrompt(linkCfg, b), run: run})
 	}
-	if fresh {
-		fmt.Fprintf(w, "%s: verifier passed within the last %s\n", b.ID, passFresh)
-		return nil
+	return chain
+}
+
+// chainVerifierContext binds a journal record to the whole chain: every
+// backend's boundary and prompt, in order.
+func chainVerifierContext(chain []verifierLink) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("verifier-chain-v1\x00"))
+	for _, l := range chain {
+		var ctx string
+		if l.cfg.Backend == "pi" {
+			ctx = piVerifierContext(l.cfg, l.prompt)
+		} else {
+			ctx = liveVerifierContext(l.cfg, l.prompt)
+		}
+		_, _ = h.Write([]byte(l.cfg.backendName() + "\x00" + ctx + "\x00"))
 	}
-	fmt.Fprintf(w, "%s: running the verifier (%s)...\n", b.ID, why)
-	out, runErr := env.verify(expandHome(cfg.repoFor(b)), prompt)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// verifierAttempt is how one link of the chain ended.
+type verifierAttempt struct {
+	backend string
+	outcome string
+	res     verifierResult
+	// summary is the verdict for the journal record and VERIFY: note.
+	summary string
+	// err is the infrastructure failure behind verifierInfra.
+	err error
+}
+
+// reason is why the chain moved on from a, for the record of whatever
+// backend answers next.
+func (a verifierAttempt) reason() string {
+	if a.outcome == verifierInfra {
+		return fmt.Sprintf("%s infra (%s)", a.backend, verifierHeadExcerpt(a.err.Error(), verifierDiagnosticLimit))
+	}
+	return fmt.Sprintf("%s unverifiable (%s)", a.backend, verifierHeadExcerpt(strings.Join(a.res.policyBlocks(), ", "), verifierDiagnosticLimit))
+}
+
+// attempt runs l on b and classifies how it ended. A candidate pass rejected
+// at the coverage boundary comes back as the protocol error instead: it is
+// stored nowhere and spends no round.
+func (l verifierLink) attempt(cfg Config, b Bead, verifierContext string, now time.Time) (verifierAttempt, *waitauthority.ProtocolError) {
+	a := verifierAttempt{backend: l.cfg.backendName()}
+	out, runErr := l.run(expandHome(cfg.repoFor(b)), l.prompt)
 	res, err := parseVerdict(out)
 	if runErr != nil {
 		// A launch/provider failure spends no round; malformed verifier
 		// output does, just like a malformed VERDICT from the legacy backend.
 		if !errors.Is(runErr, errVerifierOutput) {
-			return fmt.Errorf("%s: %w", b.ID, runErr)
+			a.outcome, a.err = verifierInfra, runErr
+			return a, nil
 		}
 		err = runErr
 	}
@@ -3414,17 +3558,8 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 	// Rejected candidate PASS verdicts spend ZERO substantive failure rounds,
 	// store ZERO passes, admit ZERO closes, and emit verifier="not_run".
 	if err == nil && res.Verdict == "pass" {
-		backend := cfg.Verifier.Backend
-		if backend == "" {
-			if len(cfg.Verifier.Command) > 0 {
-				backend = "custom"
-			} else {
-				backend = "claude"
-			}
-		}
-		if covErr := validateUniversalCandidatePassForBackend(res, acceptanceCriteria(b.Description), backend, "live-readonly", "", verifierContext, now); covErr != nil {
-			fmt.Fprintf(w, "%s: %s\n", b.ID, covErr.Message)
-			return fmt.Errorf("%w: %w", errVerifyCoverageRejected, covErr)
+		if covErr := validateUniversalCandidatePassForBackend(res, acceptanceCriteria(b.Description), a.backend, "live-readonly", "", verifierContext, now); covErr != nil {
+			return a, covErr
 		}
 	}
 	// The journal reader caps each JSONL record at 1 MiB. Keep summaries
@@ -3441,13 +3576,212 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		}
 		res = verifierResult{Verdict: "fail", Criteria: []criterionResult{crit}}
 	}
-	pass := res.passed()
+	a.res = res
 	// A pi run that fell back across models prefixes its verdict with one
 	// audit line per attempt; carry them into the journal and VERIFY note.
-	summary := res.summary()
-	if cfg.Verifier.Backend == "pi" {
-		summary += piAttemptAuditSuffix(out)
+	a.summary = res.summary()
+	if l.cfg.Backend == "pi" {
+		a.summary += piAttemptAuditSuffix(out)
 	}
+	switch {
+	case res.passed():
+		a.outcome = verifierPass
+	case res.failureKind() == "policy":
+		a.outcome = verifierUnverifiable
+	default:
+		a.outcome = verifierFail
+	}
+	return a, nil
+}
+
+// chainOutcome is how the whole chain ended. A verdict on the evidence ends
+// it. With none, one infrastructure failure anywhere makes the run infra: a
+// backend that did not run might have checked what the others could not, so
+// a later close can still settle it. It is unverifiable only when every
+// backend ran and none could check.
+func chainOutcome(attempts []verifierAttempt) string {
+	last := attempts[len(attempts)-1].outcome
+	if last == verifierPass || last == verifierFail {
+		return last
+	}
+	if slices.ContainsFunc(attempts, func(a verifierAttempt) bool { return a.outcome == verifierInfra }) {
+		return verifierInfra
+	}
+	return verifierUnverifiable
+}
+
+// chainReasons is why each of attempts was passed over, in order.
+func chainReasons(attempts []verifierAttempt) string {
+	parts := make([]string, 0, len(attempts))
+	for _, a := range attempts {
+		parts = append(parts, a.reason())
+	}
+	return strings.Join(parts, "; ")
+}
+
+// fallbackAudit names the backend whose verdict is recorded and why each
+// backend before it was passed over; "" when the primary answered.
+func fallbackAudit(attempts []verifierAttempt) string {
+	n := len(attempts) - 1
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" [verifier backend %s after fallback: %s]", attempts[n].backend, chainReasons(attempts[:n]))
+}
+
+// unverifiableEscalated reports whether bead id's latest verdict is an
+// unverifiable escalation of this same chain and prompt. Running it again
+// could only end the same way, so the bead stays with the operator until the
+// chain, the criteria or the evidence pointers change.
+func unverifiableEscalated(recs []journalRecord, id, chainContext string) bool {
+	for _, r := range slices.Backward(recs) {
+		if r.Bead != id {
+			continue
+		}
+		switch r.Kind {
+		case journalVerifyUnverifiable:
+			return r.VerifierContext == chainContext
+		case journalVerify:
+			return false
+		}
+	}
+	return false
+}
+
+// verifyInfraRun is how many infrastructure failures bead id has journaled
+// since its last verdict of any kind.
+func verifyInfraRun(recs []journalRecord, id string) int {
+	n := 0
+	for _, r := range recs {
+		if r.Bead != id {
+			continue
+		}
+		switch r.Kind {
+		case journalVerifyInfra:
+			n++
+		case journalVerify, journalVerifyUnverifiable:
+			n = 0
+		}
+	}
+	return n
+}
+
+// escalateVerify hands a bead the verifier could not settle to the operator:
+// one note with the verifier's side, the worker's close reason, a
+// recommendation and the CLASS line of the close being asked for, then
+// needs_me.
+func escalateVerify(env closeEnv, id string, note func(string), head, reason, recommendation, step string) error {
+	note(fmt.Sprintf("%s\nWorker's close reason: %s\nRecommendation: %s\nCLASS: 3 — %s", head, reason, recommendation, step))
+	return env.setStatus(id, StatusNeedsMe)
+}
+
+// verify runs the verifier on an in-scope bead unless a fresh pass is on
+// record, and records how the run ended. It returns nil only on a pass.
+func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(string), w io.Writer) error {
+	now := env.now()
+	recs, err := env.journal(time.Time{})
+	if err != nil {
+		return err
+	}
+	if _, err := cfg.Verifier.command(); err != nil {
+		return err
+	}
+	chain := verifierChain(cfg, env, b)
+	prompt := chain[0].prompt
+	chainContext := chainVerifierContext(chain)
+	var verifierContext string
+	switch {
+	case len(chain) > 1:
+		// Any backend of the chain may produce the pass, so a pass binds to
+		// the chain rather than to the primary alone.
+		verifierContext = chainContext
+	case cfg.Verifier.Backend == "pi":
+		verifierContext = piVerifierContext(cfg.Verifier, prompt)
+	case cfg.Verifier.Backend == "agy" || cfg.Verifier.isLiveReadOnly():
+		verifierContext = liveVerifierContext(cfg.Verifier, prompt)
+	}
+	fails, fresh := verifyRounds(recs, b.ID, now.Add(-passFresh))
+	if fresh && verifierContext != "" {
+		for i := len(recs) - 1; i >= 0; i-- {
+			if recs[i].Kind == journalVerify && recs[i].Bead == b.ID {
+				fresh = recs[i].VerifierContext == verifierContext
+				break
+			}
+		}
+	}
+	if fresh {
+		fmt.Fprintf(w, "%s: verifier passed within the last %s\n", b.ID, passFresh)
+		return nil
+	}
+	op := cfg.operatorName()
+	closeCmd := fmt.Sprintf("`quartermaster close %s --by %s --reason \"...\"`", b.ID, op)
+	if unverifiableEscalated(recs, b.ID, chainContext) {
+		fmt.Fprintf(w, "%s: the verifier already reported it cannot check this bead, and it is with %s; it was not run again. %s closes it with %s.\n", b.ID, op, op, closeCmd)
+		return errVerifyUnverifiable
+	}
+	fmt.Fprintf(w, "%s: running the verifier (%s)...\n", b.ID, why)
+	var attempts []verifierAttempt
+	for i, l := range chain {
+		if i > 0 {
+			fmt.Fprintf(w, "%s: %s; running fallback verifier %s...\n", b.ID, attempts[i-1].reason(), l.cfg.backendName())
+		}
+		a, covErr := l.attempt(cfg, b, verifierContext, now)
+		if covErr != nil {
+			fmt.Fprintf(w, "%s: %s\n", b.ID, covErr.Message)
+			return fmt.Errorf("%w: %w", errVerifyCoverageRejected, covErr)
+		}
+		attempts = append(attempts, a)
+		if a.outcome == verifierPass || a.outcome == verifierFail {
+			break
+		}
+	}
+	last := attempts[len(attempts)-1]
+	summary := last.summary + fallbackAudit(attempts)
+	res := last.res
+	failing := strings.Join(res.failing(), "\n")
+	outcome := chainOutcome(attempts)
+	switch outcome {
+	case verifierInfra:
+		// Journaled so it can be seen and counted, under a kind of its own so
+		// it is never a failed round. Nothing else about the bead changes.
+		reasons := chainReasons(attempts)
+		recErr := env.record(journalRecord{At: now, Kind: journalVerifyInfra, Bead: b.ID, Class: -1, Action: "close", Text: reasons})
+		if recErr == nil && env.event != nil && verifyInfraRun(recs, b.ID)+1 == verifyInfraAlert {
+			alert := fmt.Sprintf("%s: the close verifier could not run %d times in a row; the bead stays open and no round was spent. Fix the verifier backend ([verifier] in config.toml), or %s closes it with %s. Last failure: %s",
+				b.ID, verifyInfraAlert, op, closeCmd, verifierHeadExcerpt(reasons, verifierDiagnosticLimit))
+			if err := env.event(Event{Bead: b.ID, Kind: EventVerifierDown, Summary: alert, At: now}); err != nil {
+				fmt.Fprintf(w, "inbox %s: %v\n", b.ID, err)
+			}
+		}
+		first := attempts[slices.IndexFunc(attempts, func(a verifierAttempt) bool { return a.outcome == verifierInfra })]
+		infraErr := fmt.Errorf("%s: %w: %w", b.ID, errVerifyUnavailable, first.err)
+		if len(attempts) > 1 {
+			infraErr = fmt.Errorf("%w (verifier chain: %s)", infraErr, reasons)
+		}
+		return errors.Join(infraErr, recErr)
+	case verifierUnverifiable:
+		if err := escalateVerify(env, b.ID, note,
+			fmt.Sprintf("VERIFY: unverifiable [verifier], escalated to %s. The verifier could not check these criteria (verifier policy blocked the checks; none failed on live evidence): %s", op, summary),
+			reason,
+			fmt.Sprintf("%s checks them and closes with %s, or gives the verifier a way to reach the evidence ([verifier] fallback, or mode = \"live-readonly\" allowlists) so a later close can check them.", op, closeCmd),
+			fmt.Sprintf("close %s on criteria the verifier could not check", b.ID)); err != nil {
+			return err
+		}
+		// Recorded after the escalation, so a bead is never refused above as
+		// already escalated when it is not. The record binds to the chain so
+		// a repeated close is refused instead of running every backend again
+		// to the same end. The escalation note can itself add PR or run URLs
+		// to the prompt, so the chain is taken from the bead as it now reads.
+		if noted, err := env.show(b.ID); err == nil {
+			chainContext = chainVerifierContext(verifierChain(cfg, env, noted))
+		}
+		if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Bead: b.ID, Class: -1, Action: "close", Text: summary, VerifierContext: chainContext}); err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "%s: the verifier could not check these criteria. None failed on live evidence and no round was spent; fixing the work will not change this, so do not retry. The bead is needs_me for %s, who closes it with %s:\n%s\n", b.ID, op, closeCmd, failing)
+		return errVerifyUnverifiable
+	}
+	pass := outcome == verifierPass
 	if err := env.record(journalRecord{At: now, Kind: journalVerify, Bead: b.ID, Class: -1, Action: "close", Pass: pass, Text: summary, VerifierContext: verifierContext}); err != nil {
 		return err
 	}
@@ -3458,42 +3792,28 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 	}
 	fails++
 	limit := cfg.Verifier.maxRounds()
-	failing := strings.Join(res.failing(), "\n")
-	kind := res.failureKind()
+	mixed := res.failureKind() == "mixed"
 	if fails < limit {
-		switch kind {
-		case "policy":
-			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (policy-blocked): %s", fails, limit, summary))
-			fmt.Fprintf(w, "%s: verifier blocked by policy (round %d of %d; no acceptance criteria failed on live evidence). Configure read-only live verification under [verifier] (mode = \"live-readonly\") or escalate for manual close:\n%s\n", b.ID, fails, limit, failing)
-		case "mixed":
+		if mixed {
 			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (evidence+policy-blocked): %s", fails, limit, summary))
 			fmt.Fprintf(w, "%s: verifier failed (round %d of %d; includes both evidence failures and verifier policy blocks). Fix evidence failures and address policy gaps:\n%s\n", b.ID, fails, limit, failing)
-		default:
+		} else {
 			note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d: %s", fails, limit, summary))
 			fmt.Fprintf(w, "%s: verifier failed (round %d of %d). The bead stays open; fix these and run close again:\n%s\n", b.ID, fails, limit, failing)
 		}
 		return errVerifyFailed
 	}
-	op := cfg.operatorName()
-	switch kind {
-	case "policy":
-		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (policy-blocked), escalated to %s. Verifier policy blocked live checks (not an evidence failure): %s\nWorker's close reason: %s\nRecommendation: Review whether to allowlist the blocked read-only command/tool under [verifier] (mode = \"live-readonly\") or close with `quartermaster close %s --by %s --reason \"...\"`.\nCLASS: 3 — close %s over the verifier's policy block", fails, limit, op, summary, reason, b.ID, op, b.ID))
-		if err := env.setStatus(b.ID, StatusNeedsMe); err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "%s: verifier blocked by policy %d rounds in a row; the bead is needs_me for %s:\n%s\n", b.ID, fails, op, failing)
-	case "mixed":
-		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (evidence+policy-blocked), escalated to %s. Verifier: %s\nWorker's close reason: %s\nRecommendation: %s reads both (noting both live evidence failures and verifier policy blocks) and either closes with `quartermaster close %s --by %s --reason \"...\"` or sends the worker back with what is missing.\nCLASS: 3 — close %s over the verifier's fail", fails, limit, op, summary, reason, op, b.ID, op, b.ID))
-		if err := env.setStatus(b.ID, StatusNeedsMe); err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "%s: verifier failed %d rounds in a row (evidence failures and policy blocks); the bead is needs_me for %s:\n%s\n", b.ID, fails, op, failing)
-	default:
-		note(fmt.Sprintf("VERIFY: fail [verifier] round %d/%d, escalated to %s. Verifier: %s\nWorker's close reason: %s\nRecommendation: %s reads both and either closes with `quartermaster close %s --by %s --reason \"...\"` or sends the worker back with what is missing.\nCLASS: 3 — close %s over the verifier's fail", fails, limit, op, summary, reason, op, b.ID, op, b.ID))
-		if err := env.setStatus(b.ID, StatusNeedsMe); err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "%s: verifier failed %d rounds in a row; the bead is needs_me for %s:\n%s\n", b.ID, fails, op, failing)
+	head := fmt.Sprintf("VERIFY: fail [verifier] round %d/%d, escalated to %s. Verifier: %s", fails, limit, op, summary)
+	reads, rows := "reads both", "rounds in a row"
+	if mixed {
+		head = fmt.Sprintf("VERIFY: fail [verifier] round %d/%d (evidence+policy-blocked), escalated to %s. Verifier: %s", fails, limit, op, summary)
+		reads, rows = "reads both (noting both live evidence failures and verifier policy blocks)", "rounds in a row (evidence failures and policy blocks)"
 	}
+	if err := escalateVerify(env, b.ID, note, head, reason,
+		fmt.Sprintf("%s %s and either closes with %s or sends the worker back with what is missing.", op, reads, closeCmd),
+		fmt.Sprintf("close %s over the verifier's fail", b.ID)); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "%s: verifier failed %d %s; the bead is needs_me for %s:\n%s\n", b.ID, fails, rows, op, failing)
 	return errVerifyFailed
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -373,6 +374,17 @@ type fakeClose struct {
 	runErr  error
 	prompts []string
 	denied  bool
+	events  []Event
+	// fallback answers each [verifier] fallback backend by name;
+	// fallbackRuns is the configs they were run with, in order.
+	fallback        map[string]fakeVerifierRun
+	fallbackRuns    []VerifierConfig
+	fallbackPrompts []string
+}
+
+type fakeVerifierRun struct {
+	out string
+	err error
 }
 
 func (f *fakeClose) env() closeEnv {
@@ -407,6 +419,16 @@ func (f *fakeClose) env() closeEnv {
 			f.outs = f.outs[1:]
 			return out, nil
 		},
+		verifyFallback: func(v VerifierConfig, _, prompt string) (string, error) {
+			f.fallbackRuns = append(f.fallbackRuns, v)
+			f.fallbackPrompts = append(f.fallbackPrompts, prompt)
+			run, ok := f.fallback[v.Backend]
+			if !ok {
+				return "", fmt.Errorf("%w: no fake for fallback backend %q", errVerifierOutput, v.Backend)
+			}
+			return run.out, run.err
+		},
+		event:   func(e Event) error { f.events = append(f.events, e); return nil },
 		journal: func(time.Time) ([]journalRecord, error) { return f.journal, nil },
 		record:  func(r journalRecord) error { f.journal = append(f.journal, r); return nil },
 		now:     func() time.Time { return now },
@@ -416,6 +438,9 @@ func (f *fakeClose) env() closeEnv {
 const (
 	passOut = `VERDICT {"verdict":"pass","criteria":[{"criterion":"run green","pass":true,"evidence":"run 123 succeeded"}]}`
 	failOut = `VERDICT {"verdict":"fail","criteria":[{"criterion":"run green","pass":false,"evidence":"run 123 failed"}]}`
+	// blockedOut is a verifier that could not check: its only non-passing
+	// criterion is policy-blocked.
+	blockedOut = `VERDICT {"verdict":"fail","criteria":[{"criterion":"run green","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked by verifier policy"}]}`
 )
 
 func noPRBead() Bead {
@@ -551,15 +576,31 @@ func TestCloseRefusals(t *testing.T) {
 	}
 	// A verifier that fails to run spends no round and closes nothing.
 	f = &fakeClose{bead: noPRBead(), runErr: errors.New("claude: not found")}
-	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err == nil || f.closed != "" || len(f.journal) != 0 {
-		t.Fatalf("err=%v closed=%q journal=%v", err, f.closed, f.journal)
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) || f.closed != "" || f.status != "" || len(f.notes) != 0 {
+		t.Fatalf("err=%v closed=%q status=%q notes=%q", err, f.closed, f.status, f.notes)
+	}
+	if fails, _ := verifyRounds(f.journal, "backend-ab12", time.Time{}); fails != 0 {
+		t.Fatalf("a verifier that fails to run spent a round: %+v", f.journal)
 	}
 	// Exit-0 verifier output failure carrying stderr spends a round and surfaces
 	// the diagnostic in both stdout and the VERIFY: fail note.
-	f = &fakeClose{bead: noPRBead(), runErr: errors.Join(errVerifierOutput, errors.New(`verifier gave no VERDICT line (empty output) (stderr: tool required "command" permission)`))}
+	f = &fakeClose{bead: noPRBead(), runErr: errors.Join(errVerifierOutput, errors.New(`verifier gave no VERDICT line (empty output) (stderr: segmentation fault)`))}
 	var diagOut strings.Builder
 	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", &diagOut); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != 1 {
 		t.Fatalf("err=%v closed=%q journal=%v", err, f.closed, f.journal)
+	}
+	if !strings.Contains(diagOut.String(), `segmentation fault`) || !strings.Contains(f.notes[0], `segmentation fault`) {
+		t.Fatalf("stderr diagnostic not surfaced: out=%q notes=%q", diagOut.String(), f.notes)
+	}
+	// The same failure, when the diagnostic is a verifier policy denial, is a
+	// verifier that could not check: no round, and the diagnostic still surfaces.
+	f = &fakeClose{bead: noPRBead(), runErr: errors.Join(errVerifierOutput, errors.New(`verifier gave no VERDICT line (empty output) (stderr: tool required "command" permission)`))}
+	diagOut.Reset()
+	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", &diagOut); !errors.Is(err, errVerifyUnverifiable) || f.closed != "" || f.status != StatusNeedsMe {
+		t.Fatalf("err=%v closed=%q status=%q", err, f.closed, f.status)
+	}
+	if fails, _ := verifyRounds(f.journal, "backend-ab12", time.Time{}); fails != 0 {
+		t.Fatalf("a policy-denied verifier spent a round: %+v", f.journal)
 	}
 	if !strings.Contains(diagOut.String(), `tool required "command" permission`) || !strings.Contains(f.notes[0], `tool required "command" permission`) {
 		t.Fatalf("stderr diagnostic not surfaced: out=%q notes=%q", diagOut.String(), f.notes)
@@ -643,6 +684,463 @@ func TestCloseReusesFreshPass(t *testing.T) {
 	f.journal = []journalRecord{{At: now.Add(-2 * time.Hour), Kind: journalVerify, Bead: "backend-ab12", Pass: true}}
 	if err := closeBead(strictGateConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
 		t.Fatalf("a stale pass reruns: err=%v prompts=%d", err, len(f.prompts))
+	}
+}
+
+func TestCloseUnverifiableEscalatesOnceWithoutARound(t *testing.T) {
+	cfg := strictGateConfig()
+	f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}}
+	var out strings.Builder
+	err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", &out)
+	if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != StatusNeedsMe {
+		t.Fatalf("err=%v closed=%q status=%q", err, f.closed, f.status)
+	}
+	if fails, fresh := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 0 || fresh {
+		t.Fatalf("unverifiable spent a round or counted as a pass: fails=%d fresh=%v journal=%+v", fails, fresh, f.journal)
+	}
+	if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyUnverifiable || f.journal[0].Pass || f.journal[0].VerifierContext == "" {
+		t.Fatalf("journal: %+v", f.journal)
+	}
+	if len(f.notes) != 1 {
+		t.Fatalf("want one escalation note, got %q", f.notes)
+	}
+	for _, want := range []string{
+		"VERIFY: unverifiable [verifier], escalated to human",
+		"could not check these criteria",
+		"none failed on live evidence",
+		"[policy-blocked: command(curl)] run green",
+		"Worker's close reason: audited",
+		"`quartermaster close backend-ab12 --by human --reason \"...\"`",
+		"CLASS: 3 — close backend-ab12",
+	} {
+		if !strings.Contains(f.notes[0], want) {
+			t.Errorf("escalation note lacks %q: %s", want, f.notes[0])
+		}
+	}
+	if strings.Contains(f.notes[0], "VERIFY: fail") || strings.Contains(out.String(), "verifier failed") {
+		t.Fatalf("unverifiable reported as a failure: note=%s out=%s", f.notes[0], out.String())
+	}
+	if !strings.Contains(out.String(), "could not check these criteria") || !strings.Contains(out.String(), "--by human") {
+		t.Fatalf("stdout unclear: %s", out.String())
+	}
+
+	// A repeated close neither runs the verifier again nor escalates again.
+	f.status = ""
+	out.Reset()
+	err = closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", &out)
+	if !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 1 || len(f.notes) != 1 || len(f.journal) != 1 || f.status != "" || f.closed != "" {
+		t.Fatalf("repeated close: err=%v prompts=%d notes=%d journal=%d status=%q closed=%q", err, len(f.prompts), len(f.notes), len(f.journal), f.status, f.closed)
+	}
+	if !strings.Contains(out.String(), "was not run again") || !strings.Contains(out.String(), "`quartermaster close backend-ab12 --by human --reason \"...\"`") {
+		t.Fatalf("repeated close stdout unclear: %s", out.String())
+	}
+
+	// Evidence the operator reports is a new pointer for the verifier, which
+	// runs again and, still unable to check, escalates again.
+	f.bead.Notes += "\nRAN: curl -sS https://example.com/healthz → 200"
+	f.outs = []string{blockedOut}
+	if err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 2 || len(f.notes) != 2 || f.status != StatusNeedsMe {
+		t.Fatalf("new evidence pointer: err=%v prompts=%d notes=%d status=%q", err, len(f.prompts), len(f.notes), f.status)
+	}
+
+	// Changed criteria are a different question: the verifier runs again.
+	f.bead.Description = "Audit it.\n\n## Acceptance\n- run green\n- docs updated\n"
+	f.outs = []string{`VERDICT {"verdict":"pass","criteria":[{"criterion":"run green","pass":true,"evidence":"run 123 succeeded"},{"criterion":"docs updated","pass":true,"evidence":"docs/x.md"}]}`}
+	if err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard); err != nil || len(f.prompts) != 3 || f.closed != "audited" {
+		t.Fatalf("changed criteria: err=%v prompts=%d closed=%q", err, len(f.prompts), f.closed)
+	}
+}
+
+// The escalation note quotes the verifier's evidence and the worker's close
+// reason, either of which can add a PR or run URL to the next prompt. That
+// must not make the next close look like a different question.
+func TestCloseUnverifiableEscalationNoteDoesNotReopenIt(t *testing.T) {
+	cfg := strictGateConfig()
+	out := `VERDICT {"verdict":"fail","criteria":[{"criterion":"run green","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"could not read https://github.com/o/r/actions/runs/42"}]}`
+	f := &fakeClose{bead: noPRBead(), outs: []string{out}}
+	env := f.env()
+	env.note = func(_, text string) error {
+		f.notes = append(f.notes, text)
+		f.bead.Notes += "\n" + text
+		return nil
+	}
+	reason := "merged in https://github.com/o/r/pull/7"
+	if err := closeBead(cfg, env, f.bead.ID, reason, "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatal(err)
+	}
+	if again := verifierPrompt(cfg, f.bead); again == f.prompts[0] || !strings.Contains(again, "https://github.com/o/r/pull/7") {
+		t.Fatalf("the escalation note should have changed the prompt for this test to mean anything")
+	}
+	if err := closeBead(cfg, env, f.bead.ID, reason, "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 1 || len(f.notes) != 1 {
+		t.Fatalf("repeated close reran the verifier: err=%v prompts=%d notes=%d", err, len(f.prompts), len(f.notes))
+	}
+}
+
+func TestCloseUnverifiableLeavesOperatorCloseAndRounds(t *testing.T) {
+	// The operator's own close is untouched by an unverifiable escalation.
+	f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}}
+	if err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatal(err)
+	}
+	if err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "checked by hand", "human", io.Discard); err != nil || f.closed != "checked by hand" || len(f.prompts) != 1 {
+		t.Fatalf("operator close: err=%v closed=%q prompts=%d", err, f.closed, len(f.prompts))
+	}
+
+	// A real failure beside a policy block is still a fail: it spends rounds
+	// and goes back to the worker, then to the operator at max_rounds.
+	mixedOut := `VERDICT {"verdict":"fail","criteria":[` +
+		`{"criterion":"run green","pass":false,"status":"fail","evidence":"run 123 failed"},` +
+		`{"criterion":"endpoint up","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked by verifier policy"}]}`
+	f = &fakeClose{bead: noPRBead(), outs: []string{mixedOut, mixedOut}}
+	f.bead.Description = "Audit it.\n\n## Acceptance\n- run green\n- endpoint up\n"
+	err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "audited", "worker", io.Discard)
+	if !errors.Is(err, errVerifyFailed) || errors.Is(err, errVerifyUnverifiable) || f.status != "" {
+		t.Fatalf("mixed round 1: err=%v status=%q", err, f.status)
+	}
+	if fails, _ := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 1 || f.journal[0].Kind != journalVerify || !hasNote(f.notes, "VERIFY: fail [verifier] round 1/2 (evidence+policy-blocked)") {
+		t.Fatalf("mixed round 1 not a fail round: journal=%+v notes=%q", f.journal, f.notes)
+	}
+	err = closeBead(strictGateConfig(), f.env(), f.bead.ID, "audited", "worker", io.Discard)
+	if !errors.Is(err, errVerifyFailed) || f.status != StatusNeedsMe || !hasNote(f.notes, "VERIFY: fail [verifier] round 2/2 (evidence+policy-blocked), escalated to human") {
+		t.Fatalf("mixed round 2: err=%v status=%q notes=%q", err, f.status, f.notes)
+	}
+}
+
+func TestCloseInfraIsJournaledAndAlertsOncePerEpisode(t *testing.T) {
+	cfg := strictGateConfig()
+	infra := errors.New("verifier claude: exit status 1: 429 too many requests")
+	f := &fakeClose{bead: noPRBead(), runErr: infra}
+	rounds := 0
+	closeInfra := func(n int) {
+		t.Helper()
+		err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard)
+		if !errors.Is(err, errVerifyUnavailable) || !errors.Is(err, infra) || errors.Is(err, errVerifyFailed) {
+			t.Fatalf("infra failure %d: err=%v", n, err)
+		}
+		if f.closed != "" || f.status != "" || len(f.notes) != 0 {
+			t.Fatalf("infra failure %d changed the bead: closed=%q status=%q notes=%q", n, f.closed, f.status, f.notes)
+		}
+		last := f.journal[len(f.journal)-1]
+		if last.Kind != journalVerifyInfra || last.Pass || last.Bead != f.bead.ID || !strings.Contains(last.Text, "claude infra (verifier claude: exit status 1: 429 too many requests)") {
+			t.Fatalf("infra failure %d not journaled: %+v", n, last)
+		}
+		if fails, fresh := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != rounds || fresh {
+			t.Fatalf("infra failure %d counted as a round: fails=%d fresh=%v", n, fails, fresh)
+		}
+	}
+	closeInfra(1)
+	closeInfra(2)
+	if len(f.events) != 0 {
+		t.Fatalf("inbox event before the third failure: %+v", f.events)
+	}
+	closeInfra(3)
+	if len(f.events) != 1 {
+		t.Fatalf("third failure in a row wrote %d inbox events, want 1", len(f.events))
+	}
+	ev := f.events[0]
+	if ev.Kind != EventVerifierDown || string(ev.Kind) != "verify_unavailable" || ev.Bead != f.bead.ID ||
+		!strings.Contains(ev.Summary, "3 times in a row") || !strings.Contains(ev.Summary, "429 too many requests") ||
+		!strings.Contains(ev.Summary, "`quartermaster close backend-ab12 --by human --reason \"...\"`") {
+		t.Fatalf("inbox event: %+v", ev)
+	}
+	if c := defaultInboxCondition(ev); c.Kind != "bead_closed" || c.Bead != f.bead.ID {
+		t.Fatalf("event should clear when the bead closes: %+v", c)
+	}
+	closeInfra(4)
+	closeInfra(5)
+	if len(f.events) != 1 || len(f.journal) != 5 {
+		t.Fatalf("later failures in the same episode wrote more events: events=%d journal=%d", len(f.events), len(f.journal))
+	}
+
+	// A verdict ends the episode. Its round count ignores the infra records,
+	// and three more failures after it alert once more.
+	f.runErr, f.outs = nil, []string{failOut}
+	if err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || !hasNote(f.notes, "VERIFY: fail [verifier] round 1/2:") {
+		t.Fatalf("fail after infra: err=%v notes=%q", err, f.notes)
+	}
+	f.runErr, f.notes, rounds = infra, nil, 1
+	closeInfra(1)
+	closeInfra(2)
+	if len(f.events) != 1 {
+		t.Fatalf("new episode alerted early: %d events", len(f.events))
+	}
+	closeInfra(3)
+	if len(f.events) != 2 {
+		t.Fatalf("new episode wrote %d events in total, want 2", len(f.events))
+	}
+}
+
+// The journal and inbox are the live ones here, on the file path.
+func TestCloseInfraJournalAndInboxOnDisk(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	f := &fakeClose{bead: noPRBead(), runErr: errors.New("verifier claude: signal: killed")}
+	env := f.env()
+	env.journal, env.record, env.event = readJournal, appendJournal, writeEvent
+	for range 4 {
+		if err := closeBead(strictGateConfig(), env, f.bead.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) {
+			t.Fatal(err)
+		}
+	}
+	recs, err := readJournal(time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	infra := 0
+	for _, r := range recs {
+		if r.Kind == journalVerifyInfra && r.Bead == f.bead.ID {
+			infra++
+		}
+	}
+	if fails, _ := verifyRounds(recs, f.bead.ID, time.Time{}); infra != 4 || fails != 0 {
+		t.Fatalf("journal on disk: %d infra records, %d rounds: %+v", infra, fails, recs)
+	}
+	items, err := readInbox()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].Kind != EventVerifierDown || items[0].Bead != f.bead.ID {
+		t.Fatalf("inbox on disk: %+v", items)
+	}
+}
+
+// The same outcomes on the real PostgreSQL store: its journal, inbox and
+// task status.
+func TestCloseOutcomesOnPostgresStore(t *testing.T) {
+	env := newStorePGTestEnv(t)
+	workerClose := func(id string, verify func(string, string) (string, error)) error {
+		cenv := liveCloseEnv(env.cfg)
+		cenv.verify = verify
+		// The reason's PR URL reaches the stored notes with the escalation.
+		return closeBead(env.cfg, cenv, id, "worker close, merged in https://github.com/o/r/pull/7", "worker", io.Discard)
+	}
+	count := func(table, id, kind string) string {
+		return env.sql(t, "SELECT count(*) FROM qm_core."+table+" WHERE task_id = '"+id+"' AND kind = '"+kind+"';")
+	}
+
+	down := env.create(t, "verifier down")
+	for i := range 4 {
+		err := workerClose(down, func(string, string) (string, error) {
+			return "", errors.New("verifier claude: exit status 1: 429 too many requests")
+		})
+		if !errors.Is(err, errVerifyUnavailable) {
+			t.Fatalf("infra failure %d: %v", i+1, err)
+		}
+		env.restart()
+	}
+	if infra, verdicts := count("journal_entries", down, journalVerifyInfra), count("journal_entries", down, journalVerify); infra != "4" || verdicts != "0" {
+		t.Fatalf("journal: %s infra records and %s verdicts, want 4 and 0", infra, verdicts)
+	}
+	if got := count("inbox_items", down, string(EventVerifierDown)); got != "1" {
+		t.Fatalf("%s verify_unavailable inbox items after four failures, want 1", got)
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+down+"';"); got != StatusOpen {
+		t.Fatalf("infra failures changed the task status to %q", got)
+	}
+
+	blocked := env.create(t, "verifier blocked")
+	runs := 0
+	cannotCheck := func(string, string) (string, error) { runs++; return blockedOut, nil }
+	if err := workerClose(blocked, cannotCheck); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatalf("unverifiable close: %v", err)
+	}
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+blocked+"';"); got != StatusNeedsMe {
+		t.Fatalf("unverifiable task status = %q, want needs_me", got)
+	}
+	if unverifiable, verdicts := count("journal_entries", blocked, journalVerifyUnverifiable), count("journal_entries", blocked, journalVerify); unverifiable != "1" || verdicts != "0" {
+		t.Fatalf("journal: %s unverifiable records and %s verdicts, want 1 and 0", unverifiable, verdicts)
+	}
+	env.restart()
+	if err := workerClose(blocked, cannotCheck); !errors.Is(err, errVerifyUnverifiable) || runs != 1 {
+		t.Fatalf("repeated close: err=%v, verifier runs %d; want it refused without a second run", err, runs)
+	}
+	if got := count("journal_entries", blocked, journalVerifyUnverifiable); got != "1" {
+		t.Fatalf("repeated close journaled again: %s records", got)
+	}
+}
+
+func TestCloseFallbackChain(t *testing.T) {
+	piWithClaude := func() Config {
+		cfg := strictGateConfig()
+		cfg.Verifier = VerifierConfig{Backend: "pi", Minutes: 7, Fallback: []string{"claude"}}
+		return cfg
+	}
+	infra := errors.New("verifier pi: exit status 1: 429 quota exhausted")
+
+	t.Run("infra falls back and the fallback's verdict is recorded", func(t *testing.T) {
+		cfg := piWithClaude()
+		f := &fakeClose{bead: noPRBead(), runErr: infra, fallback: map[string]fakeVerifierRun{"claude": {out: passOut}}}
+		if err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard); err != nil || f.closed != "audited" {
+			t.Fatalf("err=%v closed=%q", err, f.closed)
+		}
+		if len(f.journal) != 1 || f.journal[0].Kind != journalVerify || !f.journal[0].Pass {
+			t.Fatalf("journal: %+v", f.journal)
+		}
+		audit := "[verifier backend claude after fallback: pi infra (verifier pi: exit status 1: 429 quota exhausted)]"
+		if !strings.Contains(f.journal[0].Text, audit) || !slices.ContainsFunc(f.notes, func(n string) bool {
+			return strings.HasPrefix(n, "VERIFY: pass [verifier]") && strings.Contains(n, audit)
+		}) {
+			t.Fatalf("recorded verdict does not name the backend and why: journal=%q notes=%q", f.journal[0].Text, f.notes)
+		}
+		// The fallback runs as itself: strict defaults, and a prompt for its
+		// own tools rather than the primary's.
+		if len(f.fallbackRuns) != 1 || !reflect.DeepEqual(f.fallbackRuns[0], VerifierConfig{Backend: "claude", Minutes: 7}) {
+			t.Fatalf("fallback config: %+v", f.fallbackRuns)
+		}
+		if argv, err := f.fallbackRuns[0].command(); err != nil || !slices.Equal(argv, defaultVerifierCommand) {
+			t.Fatalf("fallback claude is not the strict default: %v, %v", argv, err)
+		}
+		if !strings.Contains(f.prompts[0], "You have only read, grep, find and ls") || strings.Contains(f.fallbackPrompts[0], "You have only read, grep, find and ls") {
+			t.Fatalf("fallback prompt is the primary's: %s", f.fallbackPrompts[0])
+		}
+		// A retried close reuses the fallback's fresh pass.
+		f.closed = ""
+		if err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard); err != nil || len(f.prompts) != 1 || len(f.fallbackRuns) != 1 {
+			t.Fatalf("fresh fallback pass not reused: err=%v prompts=%d fallbacks=%d", err, len(f.prompts), len(f.fallbackRuns))
+		}
+		// A different chain is a different boundary.
+		cfg.Verifier.Fallback = []string{"claude", "agy"}
+		if err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard); err != nil || len(f.fallbackRuns) != 2 {
+			t.Fatalf("changed chain reused the pass: err=%v fallbacks=%d", err, len(f.fallbackRuns))
+		}
+	})
+
+	t.Run("unverifiable falls back and a real fail goes to the worker", func(t *testing.T) {
+		f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {out: failOut}}}
+		var out strings.Builder
+		err := closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", &out)
+		if !errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != "" {
+			t.Fatalf("err=%v closed=%q status=%q", err, f.closed, f.status)
+		}
+		audit := "[verifier backend claude after fallback: pi unverifiable (command(curl))]"
+		if len(f.journal) != 1 || f.journal[0].Kind != journalVerify || f.journal[0].Pass || !strings.Contains(f.journal[0].Text, "✗ run green — run 123 failed "+audit) {
+			t.Fatalf("journal: %+v", f.journal)
+		}
+		if len(f.notes) != 1 || !strings.HasPrefix(f.notes[0], "VERIFY: fail [verifier] round 1/2:") || !strings.Contains(f.notes[0], audit) {
+			t.Fatalf("notes: %q", f.notes)
+		}
+		if !strings.Contains(out.String(), "pi unverifiable (command(curl)); running fallback verifier claude") {
+			t.Fatalf("stdout does not say why the fallback ran: %s", out.String())
+		}
+	})
+
+	t.Run("a verdict on the evidence never falls back", func(t *testing.T) {
+		for name, verdict := range map[string]string{"pass": passOut, "fail": failOut} {
+			f := &fakeClose{bead: noPRBead(), outs: []string{verdict}, fallback: map[string]fakeVerifierRun{"claude": {out: passOut}}}
+			_ = closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", io.Discard)
+			if len(f.fallbackRuns) != 0 || len(f.journal) != 1 || strings.Contains(f.journal[0].Text, "after fallback") {
+				t.Fatalf("%s: fallbacks=%d journal=%+v", name, len(f.fallbackRuns), f.journal)
+			}
+		}
+	})
+
+	t.Run("backends run in order until one answers", func(t *testing.T) {
+		cfg := strictGateConfig()
+		cfg.Verifier = VerifierConfig{Fallback: []string{"agy", "pi"}}
+		f := &fakeClose{bead: noPRBead(), runErr: errors.New("claude: not found"), fallback: map[string]fakeVerifierRun{
+			"agy": {out: blockedOut},
+			"pi":  {out: passOut},
+		}}
+		if err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard); err != nil || f.closed != "audited" {
+			t.Fatalf("err=%v closed=%q", err, f.closed)
+		}
+		if len(f.fallbackRuns) != 2 || f.fallbackRuns[0].Backend != "agy" || f.fallbackRuns[1].Backend != "pi" {
+			t.Fatalf("fallback order: %+v", f.fallbackRuns)
+		}
+		if want := "[verifier backend pi after fallback: claude infra (claude: not found); agy unverifiable (command(curl))]"; !strings.Contains(f.journal[0].Text, want) {
+			t.Fatalf("journal text %q lacks %q", f.journal[0].Text, want)
+		}
+	})
+
+	t.Run("a chain no backend could check escalates once", func(t *testing.T) {
+		f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {out: blockedOut}}}
+		err := closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", io.Discard)
+		if !errors.Is(err, errVerifyUnverifiable) || f.status != StatusNeedsMe || f.closed != "" {
+			t.Fatalf("err=%v status=%q closed=%q", err, f.status, f.closed)
+		}
+		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyUnverifiable || !strings.Contains(f.journal[0].Text, "[verifier backend claude after fallback: pi unverifiable (command(curl))]") {
+			t.Fatalf("journal: %+v", f.journal)
+		}
+		if fails, _ := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 0 || len(f.notes) != 1 || !strings.HasPrefix(f.notes[0], "VERIFY: unverifiable [verifier], escalated to human") {
+			t.Fatalf("fails=%d notes=%q", fails, f.notes)
+		}
+		// Neither backend runs again on a repeated close.
+		f.status = ""
+		if err := closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 1 || len(f.fallbackRuns) != 1 || len(f.notes) != 1 || f.status != "" {
+			t.Fatalf("repeated close reran the chain: err=%v prompts=%d fallbacks=%d notes=%d status=%q", err, len(f.prompts), len(f.fallbackRuns), len(f.notes), f.status)
+		}
+		// A backend added to the chain may reach the evidence: it runs again.
+		longer := piWithClaude()
+		longer.Verifier.Fallback = []string{"claude", "agy"}
+		f.outs = []string{blockedOut}
+		f.fallback["agy"] = fakeVerifierRun{out: passOut}
+		if err := closeBead(longer, f.env(), f.bead.ID, "audited", "worker", io.Discard); err != nil || f.closed != "audited" {
+			t.Fatalf("longer chain: err=%v closed=%q", err, f.closed)
+		}
+	})
+
+	t.Run("an infrastructure failure in the chain is never an escalation", func(t *testing.T) {
+		f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {err: errors.New("verifier claude: exit status 1: 503 service unavailable")}}}
+		err := closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", io.Discard)
+		if !errors.Is(err, errVerifyUnavailable) || errors.Is(err, errVerifyUnverifiable) || f.status != "" || f.closed != "" || len(f.notes) != 0 {
+			t.Fatalf("err=%v status=%q closed=%q notes=%q", err, f.status, f.closed, f.notes)
+		}
+		if !strings.Contains(err.Error(), "503 service unavailable") || !strings.Contains(err.Error(), "pi unverifiable (command(curl))") {
+			t.Fatalf("error does not carry the chain: %v", err)
+		}
+		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra ||
+			f.journal[0].Text != "pi unverifiable (command(curl)); claude infra (verifier claude: exit status 1: 503 service unavailable)" {
+			t.Fatalf("journal: %+v", f.journal)
+		}
+	})
+}
+
+func TestVerifierFallbackConfigValidation(t *testing.T) {
+	t.Parallel()
+	for name, cfg := range map[string]VerifierConfig{
+		"unset":              {},
+		"empty":              {Fallback: []string{}},
+		"claude then others": {Fallback: []string{"agy", "pi"}},
+		"pi then claude":     {Backend: "pi", ModelFamilies: []string{"neon"}, Fallback: []string{"claude"}},
+		"live agy to claude": {Backend: "agy", Mode: "live-readonly", AllowCommands: []string{"dig"}, Fallback: []string{"claude"}},
+	} {
+		if err := cfg.validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		cfg  VerifierConfig
+		want string
+	}{
+		"unknown backend":        {VerifierConfig{Fallback: []string{"codex"}}, `fallback "codex": unknown backend`},
+		"custom is not built in": {VerifierConfig{Fallback: []string{"custom"}}, `fallback "custom": unknown backend`},
+		"duplicate":              {VerifierConfig{Fallback: []string{"pi", "agy", "pi"}}, `fallback "pi": duplicate backend`},
+		"default primary":        {VerifierConfig{Fallback: []string{"claude"}}, `fallback "claude": is already the primary backend`},
+		"explicit primary":       {VerifierConfig{Backend: "pi", Fallback: []string{"claude", "pi"}}, `fallback "pi": is already the primary backend`},
+		"custom command":         {VerifierConfig{Command: []string{"true"}, Fallback: []string{"pi"}}, "fallback cannot be combined with command"},
+	} {
+		if err := tc.cfg.validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: validate() = %v, want substring %q", name, err, tc.want)
+		}
+		if _, err := tc.cfg.command(); err == nil {
+			t.Errorf("%s: command() ran an invalid chain", name)
+		}
+	}
+
+	// A fallback is the named backend's strict default and nothing more: the
+	// primary's mode, model and allowlists never carry over.
+	live := VerifierConfig{Backend: "agy", Mode: "live-readonly", Model: "example-model", Minutes: 9, MaxRounds: 3,
+		AllowCommands: []string{"dig"}, AllowHTTP: true, Fallback: []string{"claude", "pi"}}
+	chain := live.chain()
+	if len(chain) != 3 || !reflect.DeepEqual(chain[0], live) ||
+		!reflect.DeepEqual(chain[1], VerifierConfig{Backend: "claude", Minutes: 9}) ||
+		!reflect.DeepEqual(chain[2], VerifierConfig{Backend: "pi", Minutes: 9}) {
+		t.Fatalf("chain: %+v", chain)
+	}
+	if argv, err := chain[1].command(); err != nil || !slices.Equal(argv, defaultVerifierCommand) {
+		t.Fatalf("claude fallback: %v, %v", argv, err)
+	}
+	if argv, err := chain[2].command(); err != nil || !slices.Equal(argv, piVerifierCommand("")) {
+		t.Fatalf("pi fallback: %v, %v", argv, err)
 	}
 }
 
@@ -1989,26 +2487,20 @@ func TestVerifierPolicyVsEvidenceDiagnostics(t *testing.T) {
 	}
 
 	// 3. End-to-end closeBead diagnostics: pure policy-blocked vs mixed vs evidence failure.
-	t.Run("pure policy-blocked round 1 and escalation", func(t *testing.T) {
-		f := &fakeClose{bead: noPRBead(), outs: []string{policyJSON, policyJSON}}
-		var out1, out2 strings.Builder
-		err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "done", "worker", &out1)
-		if !errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != "" {
-			t.Fatalf("round 1: err=%v closed=%q status=%q", err, f.closed, f.status)
+	t.Run("pure policy-blocked escalates at once without a round", func(t *testing.T) {
+		f := &fakeClose{bead: noPRBead(), outs: []string{policyJSON}}
+		var out strings.Builder
+		err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "done", "worker", &out)
+		if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != StatusNeedsMe {
+			t.Fatalf("err=%v closed=%q status=%q", err, f.closed, f.status)
 		}
-		if !strings.Contains(out1.String(), "verifier blocked by policy") || !strings.Contains(out1.String(), "no acceptance criteria failed on live evidence") {
-			t.Fatalf("round 1 stdout unclear: %s", out1.String())
+		if !strings.Contains(out.String(), "could not check these criteria") || !strings.Contains(out.String(), "None failed on live evidence") {
+			t.Fatalf("stdout unclear: %s", out.String())
 		}
-		if !strings.Contains(f.notes[0], "VERIFY: fail [verifier] round 1/2 (policy-blocked):") || !strings.Contains(f.notes[0], "[policy-blocked: command(cf zones get)]") {
-			t.Fatalf("round 1 note unclear: %s", f.notes[0])
-		}
-		err = closeBead(strictGateConfig(), f.env(), f.bead.ID, "done", "worker", &out2)
-		if !errors.Is(err, errVerifyFailed) || f.status != StatusNeedsMe {
-			t.Fatalf("round 2: err=%v status=%q", err, f.status)
-		}
-		last := f.notes[len(f.notes)-1]
-		if !strings.Contains(last, "(policy-blocked), escalated to human") || !strings.Contains(last, "not an evidence failure") || !strings.Contains(last, "CLASS: 3") {
-			t.Fatalf("round 2 escalation note unclear: %s", last)
+		if len(f.notes) != 1 || !strings.Contains(f.notes[0], "VERIFY: unverifiable [verifier], escalated to human") ||
+			!strings.Contains(f.notes[0], "[policy-blocked: command(cf zones get)]") || !strings.Contains(f.notes[0], "none failed on live evidence") ||
+			!strings.Contains(f.notes[0], "CLASS: 3") || strings.Contains(f.notes[0], "VERIFY: fail") {
+			t.Fatalf("escalation note unclear: %q", f.notes)
 		}
 	})
 

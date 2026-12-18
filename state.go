@@ -304,6 +304,7 @@ const (
 	EventCouncilFailed   EventKind = "council_failed"
 	EventScheduleCreated EventKind = "schedule_created"
 	EventScheduleDue     EventKind = "schedule_due"
+	EventVerifierDown    EventKind = "verify_unavailable"
 )
 
 type Event struct {

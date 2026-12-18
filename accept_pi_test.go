@@ -208,14 +208,18 @@ func TestPiVerifierCloseRoundsAndCache(t *testing.T) {
 		t.Fatalf("different model reused pass: %v", err)
 	}
 	// Malformed output retains the existing two-round escalation; launch
-	// failure records nothing and never spends a failed-verdict round.
+	// failure is journaled as infrastructure and never spends a
+	// failed-verdict round.
 	f = &fakeClose{bead: noPRBead(), runErr: errors.New("pi launch failed")}
-	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err == nil || len(f.journal) != 0 {
-		t.Fatal("launch failure certified work or spent a round")
+	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) || f.closed != "" {
+		t.Fatalf("launch failure certified work: %v", err)
+	}
+	if fails, _ := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 0 || len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra {
+		t.Fatalf("launch failure spent a round or went unrecorded: %+v", f.journal)
 	}
 	f.runErr = errVerifierOutput
 	for round := 1; round <= 2; round++ {
-		if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != round {
+		if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != 1+round {
 			t.Fatalf("malformed round %d: %+v, %v", round, f, err)
 		}
 	}
@@ -1046,7 +1050,8 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 		return runVerifier(cfg.Verifier, repoDir, prompt)
 	}
 
-	// 1. All-families infra exhaustion spends 0 rounds, writes no journal or VERIFY note.
+	// 1. All-families infra exhaustion spends 0 rounds and writes no VERIFY
+	// note; its one journal record is infrastructure, never a failed round.
 	writePiAttempt(t, dir, 1, piErrorTranscript("429 quota exhausted on neon"))
 	writePiAttempt(t, dir, 2, piErrorTranscript("503 service unavailable on muse"))
 	err := closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard)
@@ -1056,8 +1061,11 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 	if !strings.Contains(err.Error(), "429 quota exhausted on neon") {
 		t.Fatalf("exhaustion error lost first failure: %v", err)
 	}
-	if len(f.journal) != 0 || len(f.notes) != 0 || f.status != "" || f.closed != "" {
-		t.Fatalf("infra exhaustion spent round or mutated bead: journal=%d notes=%v status=%q closed=%q", len(f.journal), f.notes, f.status, f.closed)
+	if fails, _ := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 0 || len(f.notes) != 0 || f.status != "" || f.closed != "" {
+		t.Fatalf("infra exhaustion spent round or mutated bead: journal=%+v notes=%v status=%q closed=%q", f.journal, f.notes, f.status, f.closed)
+	}
+	if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra || !strings.Contains(f.journal[0].Text, "429 quota exhausted on neon") {
+		t.Fatalf("infra exhaustion not journaled as infrastructure: %+v", f.journal)
 	}
 
 	// 2. Round 1: quota fallback to muse-wonderful (:high) followed by a fail verdict
@@ -1068,7 +1076,7 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 	if !errors.Is(err, errVerifyFailed) {
 		t.Fatalf("round 1 fail verdict = %v, want errVerifyFailed", err)
 	}
-	if len(f.journal) != 1 || f.journal[0].Pass || f.status != "" || f.closed != "" {
+	if len(f.journal) != 2 || f.journal[1].Kind != journalVerify || f.journal[1].Pass || f.status != "" || f.closed != "" {
 		t.Fatalf("round 1 state unexpected: journal=%+v status=%q closed=%q", f.journal, f.status, f.closed)
 	}
 	if len(f.notes) != 1 ||
@@ -1084,12 +1092,63 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 	if !errors.Is(err, errVerifyFailed) {
 		t.Fatalf("round 2 fail verdict = %v, want errVerifyFailed", err)
 	}
-	if len(f.journal) != 2 || f.status != StatusNeedsMe || f.closed != "" {
+	if len(f.journal) != 3 || f.status != StatusNeedsMe || f.closed != "" {
 		t.Fatalf("round 2 did not escalate: journal=%d status=%q closed=%q", len(f.journal), f.status, f.closed)
 	}
 	if len(f.notes) != 2 || !strings.HasPrefix(f.notes[1], "VERIFY: fail [verifier] round 2/2, escalated to") ||
 		!strings.Contains(f.notes[1], "[pi attempts: family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh") {
 		t.Fatalf("round 2 escalation note missing: %v", f.notes)
+	}
+}
+
+// Through the real process runner: pi's own model_families chain is exhausted
+// on infrastructure errors first, and only then does the [verifier] fallback
+// backend run, as the strict default claude invocation with its own prompt.
+func TestPiVerifierFamiliesExhaustedThenBackendFallback(t *testing.T) {
+	stubPiFallbackBackoff(t)
+	dir := stubPiSequence(t)
+	writePiListing(t, dir, piFamilyListing)
+	claude := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FIXTURE/claude_argv\"\ncat > \"$FIXTURE/claude_prompt\"\ncat \"$FIXTURE/claude_out\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(claude), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "claude_out"), []byte(passOut+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := strictGateConfig()
+	cfg.Repo = dir
+	cfg.Verifier = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "muse-wonderful"}, Fallback: []string{"claude"}}
+	f := &fakeClose{bead: noPRBead()}
+	env := f.env()
+	env.verify = func(repoDir, prompt string) (string, error) {
+		return runVerifier(cfg.Verifier, repoDir, prompt)
+	}
+	env.verifyFallback = runVerifier
+
+	writePiAttempt(t, dir, 1, piErrorTranscript("429 quota exhausted on neon"))
+	writePiAttempt(t, dir, 2, piErrorTranscript("503 service unavailable on muse"))
+	if err := closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard); err != nil || f.closed != "done" {
+		t.Fatalf("err=%v closed=%q", err, f.closed)
+	}
+	if models := piSequenceModels(t, dir); len(models) != 2 {
+		t.Fatalf("pi's own chain was not exhausted before the backend fallback: %v", models)
+	}
+	argv, err := os.ReadFile(filepath.Join(dir, "claude_argv"))
+	if err != nil {
+		t.Fatalf("fallback claude did not run: %v", err)
+	}
+	if want := strings.Join(defaultVerifierCommand[1:], "\n") + "\n"; string(argv) != want {
+		t.Fatalf("fallback claude argv is not the strict default:\n%s\nwant:\n%s", argv, want)
+	}
+	prompt, err := os.ReadFile(filepath.Join(dir, "claude_prompt"))
+	if err != nil || !strings.Contains(string(prompt), "1. run green") || strings.Contains(string(prompt), "You have only read, grep, find and ls") {
+		t.Fatalf("fallback claude prompt: %v\n%s", err, prompt)
+	}
+	if len(f.journal) != 1 || f.journal[0].Kind != journalVerify || !f.journal[0].Pass ||
+		!strings.Contains(f.journal[0].Text, "[verifier backend claude after fallback: pi infra (") ||
+		!strings.Contains(f.journal[0].Text, "429 quota exhausted on neon") {
+		t.Fatalf("journal: %+v", f.journal)
 	}
 }
 

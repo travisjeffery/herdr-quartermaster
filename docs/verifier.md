@@ -30,7 +30,81 @@ non-`GET`/`HEAD` HTTP methods, and credential/secret reads.
 | `claude` (default) | Local files, `git`, `gh`, `bd`, `kubectl get/describe`, `--permission-mode dontAsk`, `--strict-mcp-config` | Adds validated `--allowedTools`, `--disallowedTools` (writes, secrets, mutations), optional `--mcp-config` | Uses Claude Code tool allow/deny rules |
 | `agy` | Headless `agy --sandbox` with read-only OS namespace sandbox, `write_file(*)` / `mcp(*)` / `read_url(*)` / live CLIs denied | Same read-only OS sandbox plus word-by-word RE2 `command(regex:...)` rules, read-only `curl` GET/HEAD, explicit `read_url` domains, and explicit read-only `mcp(server/tool)` allowlist | Enforces `Deny > Ask > Allow` on top of Linux/macOS OS sandbox |
 | `pi` | Filesystem-only (`read`, `grep`, `find`, `ls`); no shell, network, or MCP; optional ordered `model_families` chain resolved per invocation, infrastructure failures only | **Rejected** at config load time | See [docs/pi-verifier.md](pi-verifier.md#model-families-model_families) |
-| Custom `command = [...]` | Runs arbitrary verifier command | **Rejected** when combined with `live-readonly` or policy fields | Use `backend = "claude"` or `backend = "agy"` so Quartermaster enforces the read-only boundary |
+| Custom `command = [...]` | Runs arbitrary verifier command | **Rejected** when combined with `live-readonly`, policy fields, or `fallback` | Use `backend = "claude"` or `backend = "agy"` so Quartermaster enforces the read-only boundary |
+
+---
+
+## Run outcomes
+
+A verifier run ends in one of four ways. Only a pass closes a task, and only a
+fail spends a round toward `max_rounds`.
+
+| Outcome | Meaning | What `quartermaster close` does |
+|---|---|---|
+| **pass** | Every criterion was confirmed from live evidence. | Records the pass and closes. A pass in the last hour is reused by a retried close. |
+| **fail** | At least one criterion failed on live evidence (or the output was malformed). A fail that also has policy-blocked criteria is still a fail. | Records a failed round and returns the findings to the worker; `max_rounds` fails in a row set `needs_me`. |
+| **unverifiable** | Every non-passing criterion is `policy_blocked`: the verifier could not check it, and nothing failed. | Spends no round. Tries the next `fallback` backend; with none left, escalates to the operator at once (below). |
+| **infra** | The verifier produced no verdict: it could not be launched, its provider failed (for example 429 or quota), or it timed out. | Spends no round. Tries the next `fallback` backend; with none left, journals the failure and leaves the task as it was (below). |
+
+### Fallback chain (`fallback`)
+
+```toml
+[verifier]
+backend = "pi"
+fallback = ["claude"]     # ordered; tried only after an infra or unverifiable run
+```
+
+`fallback` is an ordered list of other built-in backends (`claude`, `agy`,
+`pi`). When a run ends **infra** or **unverifiable**, the next backend in the
+chain runs; a pass or a fail from any backend ends the chain, and that verdict
+is the one recorded. For `backend = "pi"` with `model_families`, pi's own model
+chain is exhausted first and counts as one run.
+
+Each fallback runs as that backend's **strict default** with its own prompt:
+none of the primary's `mode`, `model`, `model_families` or `allow_*` /
+`deny_*` settings carries over, so a fallback never widens any backend's tool
+boundary. Only `minutes` is shared, and it bounds each backend's run
+separately.
+
+The recorded verdict names the backend that produced it and why each earlier
+backend was passed over, in both the journal record and the `VERIFY:` note:
+
+```
+VERIFY: pass [verifier] ✓ run green — run 123 succeeded [verifier backend claude after fallback: pi unverifiable (command(curl))]
+```
+
+A pass recorded with a chain configured is bound to the whole chain, so adding,
+removing or reordering `fallback` never reuses a pass from the earlier chain.
+
+Config load rejects an unknown backend name, a duplicate, the primary backend
+itself, and `fallback` combined with the legacy custom `command`. Unset or
+empty means no fallback.
+
+### When the chain is exhausted
+
+- **Unverifiable** (every backend ran and none could check): the task goes to
+  the operator at once, the same way an exhausted `max_rounds` does, as a
+  `VERIFY: unverifiable [verifier], escalated to <operator>` note with the
+  criteria the verifier could not check, the worker's close reason, a
+  recommendation naming `quartermaster close <task> --by <operator> --reason
+  "..."`, and a `CLASS: 3` line, and the task is set to `needs_me`. It is
+  recorded in the journal as `verify_unverifiable`, never as a failed round,
+  and the worker is told the work did not fail and not to retry. A repeated
+  close of the same task is refused without running the chain again while the
+  chain, the criteria and the evidence pointers (PR, Actions run and `RAN:`
+  notes) are unchanged. The operator closes it, or widens what the verifier
+  can reach (`fallback`, or `mode = "live-readonly"` allowlists) and has close
+  run again.
+- **Infra** (at least one backend could not run and none reached a verdict on
+  the evidence): the close fails with the first infrastructure error, the
+  failure is journaled as `verify_infra` with each backend's reason, and the
+  task's status and notes are unchanged, so a later close can retry. The third
+  such failure in a row for one task, with no verdict in between, writes one
+  `verify_unavailable` inbox item for the coordinator; later failures in the
+  same run of failures write none, and a verdict of any kind starts a new one.
+
+Both kinds are separate from `verify` in the journal, so they can be counted
+without ever being read as a failed round.
 
 ---
 
@@ -214,6 +288,9 @@ and verifier invocation time:
      and the authoritative `VerifierContextDigest` cover the configured ordered
      families, so editing or reordering the chain (or switching between
      single-model pi and `model_families`) never reuses an older pass.
+   - With `fallback` set, the local journal context covers every backend in
+     the chain and its prompt, so a pass from any of them is reused only by
+     the same chain.
 
 ---
 
@@ -245,8 +322,9 @@ and neither do malformed output or authentication failures. A family missing
 from the listing is skipped and audited (`skipped_missing`), not an error,
 unless no family resolves at all. All attempts share the run's `minutes`
 budget (listing and backoff included) and together spend at most one
-`max_rounds` round; infrastructure exhaustion spends none and fails the close
-with the first infrastructure error. Each family's name, resolved model,
+`max_rounds` round; infrastructure exhaustion spends none and ends the run as
+**infra** (see [Run outcomes](#run-outcomes)), surfacing the first
+infrastructure error. Each family's name, resolved model,
 effort, error class, and duration are recorded in the verdict, the journal,
 and the `VERIFY:` note. Full resolution rules and the per-family availability
 check under the exact verifier flags are in
@@ -308,18 +386,19 @@ VERDICT {"verdict":"fail","derived":false,"criteria":[{"criterion":"Live endpoin
 block), and contradictory verdicts (`pass: true` with `status: "policy_blocked"`
 or non-empty `blocked_by`) are rejected.
 
-Quartermaster surfaces the distinction clearly in stdout, `VERIFY: fail` bead
+Quartermaster surfaces the distinction clearly in stdout, `VERIFY:` bead
 notes, and `needs_me` escalations:
 
-- **Pure policy block:** tagged `(policy-blocked)` with
-  `[policy-blocked: <target>]` on each affected criterion and a note confirming
-  no acceptance criteria failed on live evidence.
-- **Mixed failure:** tagged `(evidence+policy-blocked)` so workers fix real
-  evidence failures while operators see which checks were policy-blocked.
+- **Pure policy block:** the run is **unverifiable**, not a fail (see
+  [Run outcomes](#run-outcomes)): `[policy-blocked: <target>]` on each affected
+  criterion, a `VERIFY: unverifiable` note confirming none failed on live
+  evidence, no round spent.
+- **Mixed failure:** a fail, tagged `(evidence+policy-blocked)` so workers fix
+  real evidence failures while operators see which checks were policy-blocked.
 - **Process-level headless permission auto-deny:** stderr permission denials
   from headless verifiers (for example, `tool required "command" permission`)
   are automatically classified as `[policy-blocked: ...]` instead of appearing
-  as an opaque malformed-output bug.
+  as an opaque malformed-output bug, so such a run is unverifiable too.
 - **Genuine evidence failure:** unchanged `✗ <criterion> — <evidence>` output;
   target-system errors such as an application HTTP 403 or IAM `AccessDenied`
   are never misclassified as verifier policy blocks.
