@@ -88,41 +88,88 @@ test('a snapshot settles turns the desk is no longer running and marks uncertain
   assert.equal(live.status.busy, true);
 });
 
-test('a reply carries its quote in the text and reads back the same', () => {
+test('a reply is sent as a reference, and the text as typed', () => {
   const c = load();
   const m = c.createModel();
   c.applyEvent(m, ev(1, 'input_admitted', { input_id: 'web-1', client_id: 'web-abc', text: 'what is left?' }));
   c.applyEvent(m, ev(2, 'assistant_message', { turn_id: 'turn-225fcd803b3a', text: 'Two things are left:\n\n1. rollout\n2. the verifier run' }));
   const target = c.replyTarget(m.byKey.get('turn:turn-225fcd803b3a'), { time: '14:32' });
-  assert.deepEqual(plain(target), { ref: 'turn-225fcd803b3a', who: 'desk', time: '14:32', quote: 'Two things are left:\n\n1. rollout\n2. the verifier run' });
-  const sent = c.encodeReply(target, 'do the rollout first');
-  assert.equal(sent, "[replying to the desk's message from 14:32 (turn-225fcd803b3a)]\n> Two things are left:\n>\n> 1. rollout\n> 2. the verifier run\n\ndo the rollout first");
-  assert.deepEqual(plain(c.decodeReply(sent)), { who: 'desk', time: '14:32', ref: 'turn-225fcd803b3a', quote: 'Two things are left:\n\n1. rollout\n2. the verifier run', body: 'do the rollout first' });
-  assert.equal(c.keyOfRef('turn-225fcd803b3a'), 'turn:turn-225fcd803b3a');
-  assert.equal(c.keyOfRef('code-1'), 'turn:code-1');
-  assert.equal(c.keyOfRef('web-1'), 'in:web-1');
+  assert.deepEqual(plain(target), { ref: 'turn-225fcd803b3a', who: 'desk', time: '14:32', quote: 'Two things are left:\n\n1. rollout\n2. the verifier run', selected: '' });
+  // A desk message is named by its turn; nothing of it goes into the text.
+  assert.deepEqual(plain(c.composeMessage({ body: ' do the rollout first ', reply: target })), { text: 'do the rollout first', reply_to: { turn_id: 'turn-225fcd803b3a' } });
+  // An input is named by its input id.
+  const mine = c.replyTarget(m.byKey.get('in:web-1'));
+  assert.deepEqual(plain(c.composeMessage({ body: 'and the rest', reply: mine })), { text: 'and the rest', reply_to: { input_id: 'web-1' } });
+  // No target, or a target with nothing to name: just the text.
+  assert.deepEqual(plain(c.composeMessage({ body: ' hi ' })), { text: 'hi' });
+  assert.deepEqual(plain(c.composeMessage({ body: 'hi', reply: { ref: '', who: 'desk' } })), { text: 'hi' });
 });
 
-test('replying to part of a message quotes just that part', () => {
+test('replying to part of a message sends that part for the desk to quote', () => {
   const c = load();
   const desk = { role: 'desk', turn: 'turn-1', parts: ['a long answer with many parts'] };
-  assert.equal(c.replyTarget(desk, { quote: 'many parts' }).quote, 'many parts');
-  // A bad time is dropped rather than sent.
+  const target = c.replyTarget(desk, { quote: ' many parts ' });
+  assert.equal(target.quote, 'many parts');
+  assert.deepEqual(plain(c.composeMessage({ body: 'which?', reply: target })), { text: 'which?', reply_to: { turn_id: 'turn-1', quote: 'many parts' } });
+  // A long selection is shown as an excerpt and sent bounded.
+  const long = c.replyTarget(desk, { quote: 'word '.repeat(2000) });
+  assert.ok(long.quote.length <= 602 && long.quote.endsWith(' …'));
+  assert.equal(long.selected.length, 4000);
+  // A bad time is dropped rather than shown.
   assert.equal(c.replyTarget(desk, { time: 'yesterday' }).time, '');
   // Nothing to quote, nothing to reply to.
   assert.equal(c.replyTarget({ role: 'desk', turn: 'turn-2', parts: [] }), null);
   assert.equal(c.replyTarget({ role: 'system', text: 'New context started.' }), null);
 });
 
+test('an admitted reply is drawn from the reference the desk resolved', () => {
+  const c = load();
+  const m = c.createModel();
+  c.applyEvent(m, ev(1, 'input_admitted', { input_id: 'web-2', text: 'do the rollout first', reply_to: { turn_id: 'turn-1', who: 'desk', at: '2026-01-01T14:32:00Z', quote: 'Two things are left:' } }));
+  const sent = m.byKey.get('in:web-2');
+  assert.deepEqual(plain(c.replyOf(sent)), { key: 'turn:turn-1', ref: 'turn-1', who: 'desk', at: '2026-01-01T14:32:00Z', time: '', quote: 'Two things are left:' });
+  assert.equal(c.entryText(sent), 'do the rollout first');
+  c.applyEvent(m, ev(2, 'input_admitted', { input_id: 'web-3', text: 'to add', reply_to: { input_id: 'web-2', who: 'you', quote: 'do the rollout first' } }));
+  assert.deepEqual(plain(c.replyOf(m.byKey.get('in:web-3'))), { key: 'in:web-2', ref: 'web-2', who: 'you', at: '', time: '', quote: 'do the rollout first' });
+  // With a reference, the text is never read for a header.
+  const typed = "[replying to the desk's message (turn-9)]\n> pasted\n\nsee above";
+  c.applyEvent(m, ev(3, 'input_admitted', { input_id: 'web-4', text: typed, reply_to: { turn_id: 'turn-1', who: 'desk', quote: 'Two things are left:' } }));
+  assert.equal(c.replyOf(m.byKey.get('in:web-4')).ref, 'turn-1');
+  assert.equal(c.entryText(m.byKey.get('in:web-4')), typed);
+  // No reference, no header: not a reply. A desk message never is one.
+  c.applyEvent(m, ev(4, 'input_admitted', { input_id: 'web-5', text: 'plain', reply_to: {} }));
+  assert.equal(c.replyOf(m.byKey.get('in:web-5')), null);
+  assert.equal(c.replyOf({ role: 'desk', turn: 'turn-1', parts: ['x'] }), null);
+});
+
+// Before replies had a field, the page wrote a header and a quote into the
+// text. Those messages are still in the timeline.
+const OLD_REPLY = "[replying to the desk's message from 14:32 (turn-225fcd803b3a)]\n> Two things are left:\n>\n> 1. rollout\n> 2. the verifier run\n\ndo the rollout first";
+
+test('a reply sent with its quote in the text still reads back', () => {
+  const c = load();
+  assert.deepEqual(plain(c.decodeReply(OLD_REPLY)), { who: 'desk', time: '14:32', ref: 'turn-225fcd803b3a', quote: 'Two things are left:\n\n1. rollout\n2. the verifier run', body: 'do the rollout first' });
+  const m = c.createModel();
+  c.applyEvent(m, ev(1, 'input_admitted', { input_id: 'web-1', client_id: 'web-abc', text: OLD_REPLY }));
+  const old = m.byKey.get('in:web-1');
+  assert.deepEqual(plain(c.replyOf(old)), { key: 'turn:turn-225fcd803b3a', ref: 'turn-225fcd803b3a', who: 'desk', at: '', time: '14:32', quote: 'Two things are left:\n\n1. rollout\n2. the verifier run' });
+  assert.equal(c.entryText(old), 'do the rollout first');
+  assert.equal(c.keyOfRef('turn-225fcd803b3a'), 'turn:turn-225fcd803b3a');
+  assert.equal(c.keyOfRef('code-1'), 'turn:code-1');
+  assert.equal(c.keyOfRef('web-1'), 'in:web-1');
+  assert.equal(c.decodeReply('[replying to my message (web-2)]\n> my point\n\nto add').who, 'you');
+  assert.equal(c.decodeReply('[replying to an automated update (handoff-dlg-1)]\n> Delegation finished.\n\nthanks').who, 'system');
+});
+
 test('replying to your own reply quotes what you wrote, not its header', () => {
   const c = load();
-  const mine = { role: 'user', origin: 'you', inputID: 'web-2', text: c.encodeReply({ ref: 'turn-1', who: 'desk', quote: 'old' }, 'my point') };
+  const mine = { role: 'user', origin: 'you', inputID: 'web-2', text: "[replying to the desk's message (turn-1)]\n> old\n\nmy point" };
   const target = c.replyTarget(mine);
-  assert.deepEqual(plain(target), { ref: 'web-2', who: 'you', time: '', quote: 'my point' });
-  assert.match(c.encodeReply(target, 'to add'), /^\[replying to my message \(web-2\)\]\n> my point\n\nto add$/);
+  assert.deepEqual(plain(target), { ref: 'web-2', who: 'you', time: '', quote: 'my point', selected: '' });
+  assert.deepEqual(plain(c.composeMessage({ body: 'to add', reply: target })), { text: 'to add', reply_to: { input_id: 'web-2' } });
   const auto = c.replyTarget({ role: 'user', origin: 'system', inputID: 'handoff-dlg-1', text: 'Delegation finished.' });
   assert.equal(auto.who, 'system');
-  assert.equal(c.decodeReply(c.encodeReply(auto, 'thanks')).who, 'system');
+  assert.deepEqual(plain(c.composeMessage({ body: 'thanks', reply: auto })), { text: 'thanks', reply_to: { input_id: 'handoff-dlg-1' } });
 });
 
 test('a long message is quoted as a bounded excerpt', () => {
@@ -142,22 +189,20 @@ test('ordinary text is never mistaken for a reply', () => {
   assert.equal(c.decodeReply('[replying to the desk] hello'), null);
   assert.equal(c.decodeReply("[replying to the desk's message (turn-1)]\nno quote"), null);
   assert.equal(c.bodyOf('plain'), 'plain');
-  // No target, or a target with nothing to quote: the body goes out as typed.
-  assert.equal(c.encodeReply(null, ' hi '), 'hi');
-  assert.equal(c.encodeReply({ ref: 'turn-1', quote: ' ' }, 'hi'), 'hi');
+  assert.equal(c.replyOf({ role: 'user', inputID: 'web-1', text: '> quoted\n\nplain' }), null);
 });
 
 test('a message is composed from its body, task context and reply target', () => {
   const c = load();
-  const reply = { ref: 'turn-1', who: 'desk', time: '', quote: 'which one?' };
-  assert.equal(c.composeMessage({ body: 'the second', context: 't-a', reply }), "[replying to the desk's message (turn-1)]\n> which one?\n\nt-a: the second");
-  assert.equal(c.composeMessage({ body: 'nudge it', context: 't-a' }), 't-a: nudge it');
-  assert.equal(c.composeMessage({ body: 't-a: already', context: 't-a' }), 't-a: already');
-  // The desk's direct commands go out exactly as typed.
+  const reply = { ref: 'turn-1', who: 'desk', time: '', quote: 'which one?', selected: '' };
+  assert.deepEqual(plain(c.composeMessage({ body: 'the second', context: 't-a', reply })), { text: 't-a: the second', reply_to: { turn_id: 'turn-1' } });
+  assert.deepEqual(plain(c.composeMessage({ body: 'nudge it', context: 't-a' })), { text: 't-a: nudge it' });
+  assert.deepEqual(plain(c.composeMessage({ body: 't-a: already', context: 't-a' })), { text: 't-a: already' });
+  // The desk's direct commands go out exactly as typed, replying to nothing.
   for (const cmd of ['status', 'status?', 'ack dlg-1', 'answer t-a 2', 'close t-a --reason done']) {
-    assert.equal(c.composeMessage({ body: cmd, context: 't-a', reply }), cmd);
+    assert.deepEqual(plain(c.composeMessage({ body: cmd, context: 't-a', reply })), { text: cmd });
   }
-  assert.equal(c.composeMessage({ body: 'statuses are odd', context: 't-a' }), 't-a: statuses are odd');
+  assert.deepEqual(plain(c.composeMessage({ body: 'statuses are odd', context: 't-a' })), { text: 't-a: statuses are odd' });
 });
 
 test('the message cursor moves over what the log shows', () => {

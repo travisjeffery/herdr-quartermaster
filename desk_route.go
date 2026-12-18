@@ -25,13 +25,13 @@ import (
 //	answer <task> <n>               answer the task's live card with option n
 //	close <task> --reason <text>    close the task through the guarded close
 //
-// The grammar is exact: one line, no attachments, a known verb and nothing
-// else. A message starting with "/" is pi's (a command or template) and is
-// never routed. A bare "2" or "yes" goes to the model, since it may answer
-// the model's own question. Before routing, each command is resolved
-// against live state: every ack id names a pending event, the task has
-// exactly one live card that option n answers, and the close is well formed.
-// A miss goes to the model, which can explain it.
+// The grammar is exact: one line, no attachments, no reply reference, a
+// known verb and nothing else. A message starting with "/" is pi's (a
+// command or template) and is never routed. A bare "2" or "yes" goes to the
+// model, since it may answer the model's own question. Before routing, each
+// command is resolved against live state: every ack id names a pending
+// event, the task has exactly one live card that option n answers, and the
+// close is well formed. A miss goes to the model, which can explain it.
 //
 // The router reuses the paths the desk model already takes; it adds no
 // authority of its own. answer, close and status run the very `quartermaster`
@@ -312,11 +312,13 @@ func (s *deskDaemon) routeIdleLocked() bool {
 // admitRouted is input admission's one call into the router. When text is
 // a command the router answers and the desk is idle, it records the input
 // in flight, starts the command and reports true; otherwise it changes
-// nothing and the input takes the ordinary path to the model. Caller holds
-// inputMu, has checked the input is new and the daemon is not stopping.
-func (s *deskDaemon) admitRouted(inputID, clientID, text, hash, mode string, attachments []DeskAttachmentRef) (DeskInputRecord, bool) {
+// nothing and the input takes the ordinary path to the model. A reply
+// (replying) is about the message it quotes, whatever its text, so it is
+// never a command. Caller holds inputMu, has checked the input is new and
+// the daemon is not stopping.
+func (s *deskDaemon) admitRouted(inputID, clientID, text, hash, mode string, attachments []DeskAttachmentRef, replying bool) (DeskInputRecord, bool) {
 	r := s.opts.Router
-	if r == nil || len(attachments) > 0 {
+	if r == nil || len(attachments) > 0 || replying {
 		return DeskInputRecord{}, false
 	}
 	rt, ok := parseDeskRoute(text)

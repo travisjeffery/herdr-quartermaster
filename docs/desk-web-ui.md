@@ -50,7 +50,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `GET /desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
 | `GET /desk/events` | Strictly render-only Server-Sent Events (`text/event-stream`) supporting `Last-Event-ID` / `?cursor=<stream_id>:<seq>` resume. Stale or mismatched cursors return HTTP `410 Gone` (`reset_required`) or mid-stream `event: reset_required`, prompting the UI to reload `/desk/snapshot` automatically. |
 | `GET /desk/inputs` | Read-only inspection of durable submitted inputs (optional `?input_id=` or `?uncertain=1`). |
-| `POST /desk/messages` | Idempotent prompt admission carrying client-generated `input_id`, `client_id`, optional `text`, and optional `attachment_ids` (up to 4 validated uploaded image IDs; image-only prompts with empty `text` are allowed; `202 Accepted` on first admission, `200 OK` with `deduped: true` on equal-payload retry, `409 Conflict` on mismatched payload). |
+| `POST /desk/messages` | Idempotent prompt admission carrying client-generated `input_id`, `client_id`, optional `text`, optional `attachment_ids` (up to 4 validated uploaded image IDs; image-only prompts with empty `text` are allowed), and optional `reply_to` naming the earlier message this one replies to: `{"turn_id": "<turn>"}` for a desk message or `{"input_id": "<input>"}` for an operator or automated input, plus an optional `quote` (up to 16 KiB) when only part of that message was selected. `202 Accepted` on first admission, `200 OK` with `deduped: true` on equal-payload retry, `409 Conflict` on mismatched payload (a different `reply_to` included), `400 Bad Request` when `reply_to` names a message the desk timeline does not hold or one with no text to quote. See [replies](desk-daemon.md#replies-to-an-earlier-message). |
 | `POST /desk/attachments` | Authenticated same-origin image upload (`multipart/form-data` field `file` or raw image bytes with optional `X-Attachment-Name`). Bounded to 5 MiB per image, magic-byte and structurally validated strictly to `image/png`, `image/jpeg`, `image/webp` (still images only), and `image/gif` (rejecting SVG, HTML, JS, polyglots, corrupt files, and dimension bombs), persisted under `<state>/desk/daemon/attachments/` (`0700`/`0600`), and returns `201 Created` with opaque metadata (`id`, `mime_type`, `bytes`, `width`, `height`, `sha256`, `name`). |
 | `GET`/`HEAD /desk/attachments/<id>` | Authenticated read-only image serving for opaque IDs (`^[a-zA-Z0-9_-]{16,64}$`) with strict headers (`Content-Type` from validated metadata, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, `Content-Disposition: inline`, framing denial, and strict CSP). Works offline after daemon stop for historical timeline replay. |
 | `POST /desk/rotate` | Settled between-turn model-session rotation (`{"fresh": true, "reason": "web_ui"}`). Replaces only the model session while preserving `stream_id`, monotonic `seq`, and the entire UI timeline; refuses with `409 Conflict` (`unsettled`) if a turn or input is active. |
@@ -82,8 +82,8 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
 
 - **Page modules:** `web/inbox/desk_model.js` and
   `web/inbox/desk_chat_model.js` are pure (the queue, the default action,
-  the navigator rows; the chat reducer and the reply codec) and are tested in
-  node. `web/inbox/desk_chat.js` and `web/inbox/desk_app.js` wire them to the
+  the navigator rows; the chat reducer and what a reply sends and shows) and
+  are tested in node. `web/inbox/desk_chat.js` and `web/inbox/desk_app.js` wire them to the
   DOM, the keyboard and the network.
 - **Desk chat:** The chat loads the recent timeline from `/desk/snapshot`,
   then follows `/desk/events` from the snapshot's cursor, deduplicating
@@ -108,15 +108,24 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   drafts "check worker status and nudge if idle or stalled." into an empty
   composer. Nothing is sent without **Send** or `Enter`; the `ask`/`action`
   parameters are stripped from the URL with `history.replaceState`.
-- **Replies:** Replying to a message sends
+- **Replies:** Replying to a message sends the text as typed and a
+  `reply_to` naming that message by the ID the timeline has for it (a desk
+  message's `turn_id`, an input's `input_id`), with the selected text as
+  `quote` when only part of it was selected. The desk daemon checks the
+  reference against its timeline and writes what the model reads: the header
   `[replying to the desk's message from HH:MM (<turn or input id>)]`, a
-  Markdown quote of that message (the selected part, or a bounded excerpt),
-  a blank line, and the operator's text. The quote is in the text because
+  Markdown quote of the message (the selected part, or a bounded excerpt), a
+  blank line, and the operator's text. The daemon quotes it because
   disposable desk sessions carry only the last few exchanges, so an ID alone
-  would point at something the model cannot see; it also needs no change to
-  `POST /desk/messages`, the durable timeline or the terminal desk. The page
-  reads the header back and shows a reference that jumps to the original.
-  The desk's direct commands are sent exactly as typed, with no header.
+  would point at something the model cannot see. The admitted message comes
+  back with the resolved `reply_to` (who, when, the quote), and the page
+  draws it as a reference that jumps to the original. Messages sent before
+  `reply_to` existed carry that header and quote in their text; the page
+  still reads it there, so the history keeps its references. The desk's
+  direct commands are sent exactly as typed, replying to nothing. A desk
+  daemon from an older build refuses a reply (**Not sent**, with the
+  reason) until it is restarted; a message without a reply still goes
+  through.
 - **Drafts & idempotent sends:** The unsent draft persists in `localStorage`
   (`qm_desk_draft_v1`). Each send carries a fresh `input_id` and a stable
   per-browser `client_id`; network failures retry the same `input_id`, so the

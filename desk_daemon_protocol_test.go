@@ -49,6 +49,12 @@ func TestDeskSubmitLegacySocket(t *testing.T) {
 	if !errors.As(err, &de) || de.Code != DeskDaemonCodeBadRequest || admitted.Load() != 0 {
 		t.Fatalf("legacy daemon must refuse without admitting caption: err=%v admissions=%d", err, admitted.Load())
 	}
+	// A reply is refused the same way: its text is never admitted without
+	// the message it replies to.
+	_, _, err = client.Submit(t.Context(), DeskSubmitInput{InputID: "with-reply", Text: "do the rollout first", ReplyTo: &DeskReplyTo{TurnID: "turn-0123456789ab"}})
+	if !errors.As(err, &de) || de.Code != DeskDaemonCodeBadRequest || !strings.Contains(de.Message, "older build") || admitted.Load() != 0 {
+		t.Fatalf("legacy daemon must refuse a reply without admitting its text: err=%v admissions=%d", err, admitted.Load())
+	}
 	in, _, err := client.Submit(t.Context(), DeskSubmitInput{InputID: "plain", Text: "plain text"})
 	if err != nil || in.Text != "plain text" || admitted.Load() != 1 {
 		t.Fatalf("legacy text submission: input=%+v err=%v admissions=%d", in, err, admitted.Load())

@@ -158,7 +158,9 @@ func (s *deskDaemon) noteExchangeLocked(inputIDs []string, now time.Time) {
 		if err != nil {
 			continue
 		}
-		if t := strings.TrimSpace(rec.Text); t != "" {
+		// A reply is carried with its quoted context: the next session
+		// cannot see what it replied to either.
+		if t := strings.TrimSpace(rec.modelText()); t != "" {
 			texts = append(texts, t)
 		}
 		images += len(rec.Attachments)
