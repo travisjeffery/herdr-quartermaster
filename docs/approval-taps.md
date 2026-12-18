@@ -746,7 +746,7 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   the live decision, never from the request, and the confirmation form or the
   assertion-options reply (`{"needs_passkey": false}`) tells the page when no
   ceremony is needed. An assertion that is sent anyway is always verified,
-  and a `passkey_per_decision` value other than `critical` (for example a
+  and a `passkey_per_decision` value other than `critical` or `session` (for example a
   typo picked up by a live config reload) reads as `all`.
   Nothing else changes: tailnet and device authentication, the unlocked
   session (a locked or expired one is refused), same-origin and CSRF headers,
@@ -754,6 +754,20 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   checks and the autonomy dial. Remote allowlisted devices are unchanged.
   **To restore the previous behaviour, set `passkey_per_decision = "all"`
   under `[tap]`**, which brings back the wall described next.
+- **One passkey per session (`"session"`):** The loosest setting, chosen
+  explicitly by the operator. The passkey that unlocks the session is the
+  only one asked for until the session ends: its TTL expires
+  (`[tap] self_host_webauthn_session_ttl`, default 8h) or you click
+  **Lock**. Every kind `"critical"` keeps behind a fresh assertion (CRITICAL
+  and class 8 or 9 decisions, standing or countdown prompt grants, level 8
+  or 9 and leases, MERGE, SET_LEVEL, AUTONOMY_OFF, AUTONOMY_ON and close)
+  goes through on the unlocked session alone. Two things do not change: a
+  card created with `--require-passkey` still needs its own assertion, and
+  an assertion that is sent anyway is still verified. A locked or expired
+  session is refused, and remote allowlisted devices are unchanged. To go
+  back, set `passkey_per_decision = "critical"` (or remove the key) or
+  `"all"`; the server reads `[tap]` on every request, so the change applies
+  without a restart.
 - **Fresh per-approval hard wall (`"all"`):** A session cookie **never**
   authorizes an approval on its own. Every self-host approval POST
   (`/tap/<token>`, `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`, and

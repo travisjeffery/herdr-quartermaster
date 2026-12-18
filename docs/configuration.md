@@ -162,6 +162,9 @@ devices = ["my-phone"]    # Tailscale node names allowed to tap; anything else i
                           # class 8/9, --require-passkey cards, level 8/9 or leases, merge, the global level,
                           # autonomy on/off and close; "all" asks one for every decision (the behaviour before
                           # this key existed). A deliberate loosening: set "all" to restore the old wall.
+                          # "session" is the loosest: the passkey that unlocked the session is the only one
+                          # asked for until it ends (self_host_webauthn_session_ttl, default 8h, or Lock);
+                          # --require-passkey cards still ask. Set "critical" or "all" to go back.
 
 [verifier]                # `quartermaster close`'s read-only check (docs/verifier.md)
 max_rounds = 2            # fails in a row before the bead goes to needs_me
