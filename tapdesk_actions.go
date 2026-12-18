@@ -366,10 +366,6 @@ func (s *tapServer) readDeskAction(w http.ResponseWriter, r *http.Request, ident
 		s.refuseJSON(w, http.StatusForbidden, "", reason)
 		return req, validatedDeskAction{}, false
 	}
-	if s.v1Authority != nil {
-		s.refuseJSON(w, http.StatusServiceUnavailable, "", "desk actions are disabled under authoritative_v2")
-		return req, validatedDeskAction{}, false
-	}
 	return req, parsed, true
 }
 

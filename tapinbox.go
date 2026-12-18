@@ -955,9 +955,6 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 		s.refuse(w, http.StatusConflict, p.Bead, fmt.Sprintf("plan %s is not awaiting approval (%s)", short(digest), reason))
 		return
 	}
-	if backlog && s.refuseBacklogLegacy(w, "plan", ident) {
-		return
-	}
 	tok, claims, err := mintPlanTapToken(s.secret, digest, p.Bead, ident.Device, now)
 	if err != nil {
 		s.refuse(w, http.StatusInternalServerError, p.Bead, "could not mint approval token: "+err.Error())
@@ -1003,22 +1000,6 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 }
 
 func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref string, ident tapIdentity) {
-	// Under authoritative_v2, legacy HTML POST /inbox/plan/<digest> must fail
-	// closed before spending any nonce or writing plan approvals directly to
-	// the local plan store outside ApplyWait.
-	if s.v1Authority != nil {
-		tapCfg, cerr := s.currentTapConfig()
-		if cerr != nil {
-			s.refuse(w, http.StatusServiceUnavailable, "", "tap policy unavailable")
-			return
-		}
-		if !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
-			s.refuse(w, http.StatusForbidden, "", "shared remote device requires separate-custody operator proof via authoritative ingress")
-			return
-		}
-		s.refuse(w, http.StatusServiceUnavailable, "", "legacy HTML plan approvals are disabled under authoritative_v2; use single-authority ApplyWait ingress")
-		return
-	}
 	now := s.now()
 	r.Body = http.MaxBytesReader(w, r.Body, planPostMaxBytes)
 	if err := r.ParseForm(); err != nil {
@@ -1211,9 +1192,6 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 		dEnv := s.distillEnvForTap()
 		canApplyCfg, applyNote = verifierAllowConfigEligible(dEnv.cfgPath())
 	}
-	if backlog && s.refuseBacklogLegacy(w, "proposal", ident) {
-		return
-	}
 	bindingHash := distillTapBindingHash(p, canApplyCfg)
 	tok, claims, err := mintDistillTapToken(s.secret, p.ID, action, bindingHash, ident.Device, now)
 	if err != nil {
@@ -1281,19 +1259,6 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 }
 
 func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, id, action string, ident tapIdentity) {
-	// Align legacy HTML distill/verifier_allow approvals with shared-device
-	// custody under authoritative_v2 before spending any nonce or mutating state.
-	if s.v1Authority != nil {
-		tapCfg, cerr := s.currentTapConfig()
-		if cerr != nil {
-			s.refuse(w, http.StatusServiceUnavailable, "", "tap policy unavailable")
-			return
-		}
-		if !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
-			s.refuse(w, http.StatusForbidden, "", "shared remote device requires separate-custody operator proof via authoritative ingress")
-			return
-		}
-	}
 	now := s.now()
 	r.Body = http.MaxBytesReader(w, r.Body, planPostMaxBytes)
 	if err := r.ParseForm(); err != nil {
@@ -2169,7 +2134,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 	card, hasCard := cards.loadQuestionCard(b.ID)
 
 	if hasLiveOpts {
-		if q.requiresPasskey() && s.v1Authority == nil {
+		if q.requiresPasskey() {
 			item.ReviewRevision = q.Hash
 		}
 		// Structured card applies when it matches the live question hash (or
