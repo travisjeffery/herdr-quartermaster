@@ -21,7 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 func TestAcceptanceCriteria(t *testing.T) {
@@ -2951,13 +2951,13 @@ func TestV2AuthC_UniversalCandidatePassCoverageAllBackendsAndFreshness(t *testin
 				if !errors.Is(err, errVerifyCoverageRejected) {
 					t.Fatalf("%s local %s: expected errVerifyCoverageRejected, got %v", bspec.name, name, err)
 				}
-				var perr *waitauthority.ProtocolError
-				if !errors.As(err, &perr) || perr.Code != waitauthority.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
+				var perr *protocol.ProtocolError
+				if !errors.As(err, &perr) || perr.Code != protocol.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
 					t.Fatalf("%s local %s: expected 409 close_unproven, got %v", bspec.name, name, err)
 				}
 				cp, _ := perr.Details["close_proof"].(map[string]any)
 				if perr.Details["verdict_stored_as_pass"] != false || perr.Details["exempt_admissions"] != 0 ||
-					cp["verifier"] != string(waitauthority.VerifierNotRun) {
+					cp["verifier"] != string(protocol.VerifierNotRun) {
 					t.Fatalf("%s local %s: unexpected details %+v", bspec.name, name, perr.Details)
 				}
 				if f.closed != "" || len(f.journal) != 0 || len(f.prompts) != 1 {
