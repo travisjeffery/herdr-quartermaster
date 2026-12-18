@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Replies in the desk chat.
@@ -184,19 +185,69 @@ func deskReplyLetters(s string) string {
 	}, s)
 }
 
+func deskReplyWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }
+
+// deskReplySourceSpan finds the part of message whose letters and digits are
+// those of sel, and returns it as message has it: the selection's words with
+// the source's own markup, punctuation and spacing, widened over the markup
+// that touches its first and last word. It is "" when sel has no letters or
+// digits or they do not occur in message in that order.
+func deskReplySourceSpan(message, sel string) string {
+	want := deskReplyLetters(sel)
+	if want == "" {
+		return ""
+	}
+	var (
+		letters      strings.Builder
+		starts, ends []int // byte offsets in message of each kept rune
+	)
+	for i, r := range message {
+		if !deskReplyWordRune(r) {
+			continue
+		}
+		letters.WriteRune(r)
+		starts = append(starts, i)
+		ends = append(ends, i+utf8.RuneLen(r))
+	}
+	at := strings.Index(letters.String(), want)
+	if at < 0 {
+		return ""
+	}
+	first := utf8.RuneCountInString(letters.String()[:at])
+	last := first + utf8.RuneCountInString(want) - 1
+	lo, hi := starts[first], ends[last]
+	for lo > 0 {
+		r, n := utf8.DecodeLastRuneInString(message[:lo])
+		if unicode.IsSpace(r) || deskReplyWordRune(r) {
+			break
+		}
+		lo -= n
+	}
+	for hi < len(message) {
+		r, n := utf8.DecodeRuneInString(message[hi:])
+		if unicode.IsSpace(r) || deskReplyWordRune(r) {
+			break
+		}
+		hi += n
+	}
+	return message[lo:hi]
+}
+
 // deskReplyQuote picks what a reply quotes from message: the part the
 // operator selected when it is part of the message, otherwise an excerpt of
 // the message. The operator selects from the rendered message, where the
 // Markdown markup is gone and the whitespace has moved, so a selection that
-// is not a literal part of the source is compared on letters and digits.
+// is not a literal part of the source is located by its letters and digits
+// and quoted as the source has it. What is quoted is always the message's
+// own text, never the client's.
 func deskReplyQuote(message, selected string) string {
 	message = deskReplyNormalize(message)
 	if sel := deskReplyNormalize(selected); sel != "" {
 		if strings.Contains(message, sel) {
 			return deskReplyExcerpt(sel)
 		}
-		if letters := deskReplyLetters(sel); letters != "" && strings.Contains(deskReplyLetters(message), letters) {
-			return deskReplyExcerpt(sel)
+		if span := deskReplySourceSpan(message, sel); span != "" {
+			return deskReplyExcerpt(span)
 		}
 	}
 	return deskReplyExcerpt(message)

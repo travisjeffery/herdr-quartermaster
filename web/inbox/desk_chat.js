@@ -273,7 +273,14 @@
       if (!(await reconcile(e.inputID))) { resend.disabled = false; dismiss.disabled = false; return; }
       if (!restore) return;
       // The timeline copy may be redacted or truncated: review it before sending.
-      if (!input.value.trim()) { input.value = C.entryText(e); storage.set(DRAFT_KEY, input.value); }
+      if (!input.value.trim()) {
+        input.value = C.entryText(e);
+        storage.set(DRAFT_KEY, input.value);
+        // A reply is restored as a reply to the same message while that
+        // message is still in the loaded history.
+        const to = e.reply ? model.byKey.get(e.reply.key) : null;
+        if (!reply && replyable(to)) setReply(to, e.reply.quote);
+      }
       for (const id of e.attachments || []) if (attachments.length < MAX_IMAGES && !attachments.some((a) => a.id === id)) attachments.push({ id, name: 'image' });
       autosize();
       renderStatus();

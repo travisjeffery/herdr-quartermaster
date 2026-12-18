@@ -68,8 +68,9 @@ func TestDeskReplyResolvesAgainstTimeline(t *testing.T) {
 		{"the selected part", DeskReplyTo{TurnID: "turn-aaaaaaaaaaaa", Quote: "  the verifier run\r\n"},
 			DeskReplyRef{TurnID: "turn-aaaaaaaaaaaa", Who: deskReplyWhoDesk, At: t0.Add(time.Second), Quote: "the verifier run"}},
 		// Selected from the rendered message: no markup, list numbers gone.
+		// The quote is the source's text for those words, not the client's.
 		{"a part selected from rendered Markdown", DeskReplyTo{TurnID: "turn-aaaaaaaaaaaa", Quote: "rollout of api"},
-			DeskReplyRef{TurnID: "turn-aaaaaaaaaaaa", Who: deskReplyWhoDesk, At: t0.Add(time.Second), Quote: "rollout of api"}},
+			DeskReplyRef{TurnID: "turn-aaaaaaaaaaaa", Who: deskReplyWhoDesk, At: t0.Add(time.Second), Quote: "**rollout** of `api`"}},
 		{"a part that is not in the message", DeskReplyTo{TurnID: "turn-aaaaaaaaaaaa", Quote: "ship it without review"},
 			DeskReplyRef{TurnID: "turn-aaaaaaaaaaaa", Who: deskReplyWhoDesk, At: t0.Add(time.Second), Quote: full}},
 		{"a part with no letters that is not in the message", DeskReplyTo{TurnID: "turn-aaaaaaaaaaaa", Quote: "!!!"},
@@ -125,6 +126,29 @@ func TestDeskReplyResolvesAgainstTimeline(t *testing.T) {
 	}
 	if got, err := validDeskReplyTo(nil); got != nil || err != nil {
 		t.Errorf("validDeskReplyTo(nil) = %+v, %v; want no reply", got, err)
+	}
+}
+
+// A selection made in the rendered message is found by its letters and
+// digits, and what is quoted is the stored message's own text: a client
+// cannot put words, punctuation or numbers of its own into the quote.
+func TestDeskReplyQuoteIsTheSourceText(t *testing.T) {
+	for _, tc := range []struct{ name, message, selected, want string }{
+		{"a literal part", "Merge is blocked.\nChecks failed.", "Checks failed.", "Checks failed."},
+		{"markup the rendering dropped", "Ship **only** the `api` change", "only the api", "**only** the `api`"},
+		{"punctuation the client changed", "Do not merge; wait for review.", "Do not merge, wait", "Do not merge; wait"},
+		{"a number the client rewrote", "It costs 1.5 hours", "costs 15 hours", "costs 1.5 hours"},
+		// The link's address sits between the selected words in the source,
+		// so the selection is not found and the whole message is quoted.
+		{"a selection across a link's hidden address", "See [the plan](https://example.test/p) first", "the plan first", "See [the plan](https://example.test/p) first"},
+		{"non-ASCII words", "Der *Überblick* ist fertig", "Überblick ist", "*Überblick* ist"},
+		{"words in another order", "wait for review", "review for wait", "wait for review"},
+		{"words that are not there", "wait for review", "merge now", "wait for review"},
+		{"no letters or digits", "wait for review", "…!?", "wait for review"},
+	} {
+		if got := deskReplyQuote(tc.message, tc.selected); got != tc.want {
+			t.Errorf("%s: deskReplyQuote(%q, %q) = %q, want %q", tc.name, tc.message, tc.selected, got, tc.want)
+		}
 	}
 }
 
