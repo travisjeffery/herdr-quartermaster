@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -237,5 +238,35 @@ func TestJobsReconcileACrashedMergeOnPostgres(t *testing.T) {
 	v := f.job(t, j.Job)
 	if v.State != JobStateDone || f.merges != 0 {
 		t.Fatalf("reconciled: state %s why %q merges %d", v.State, v.Why, f.merges)
+	}
+}
+
+func TestDeskActionCreatesATaskOnPostgres(t *testing.T) {
+	newStorePGTestEnv(t)
+	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", nil)
+	code, a, body := postDeskAction(t, s, `{"verb":"CREATE_TASK","args":{"title":"Write the runbook","description":"For the restore drill.","priority":"1"},"key":"new-1"}`, deskMutationHeaders())
+	if code != http.StatusOK || a.State != JobStateDone || a.Task == "" {
+		t.Fatalf("create = %d %s", code, body)
+	}
+	b, err := (Beads{}).Show(a.Task)
+	if err != nil || b.Title != "Write the runbook" || b.Priority != 1 || b.Description != "For the restore drill." || !strings.Contains(b.Notes, "CREATED [") || !strings.Contains(b.Notes, "via desk tap (device iphone181)") {
+		t.Fatalf("created task = %+v, %v", b, err)
+	}
+	// The same key does not create a second task.
+	if code, again, _ := postDeskAction(t, s, `{"verb":"CREATE_TASK","args":{"title":"Write the runbook","description":"For the restore drill.","priority":"1"},"key":"new-1"}`, deskMutationHeaders()); code != http.StatusOK || again.Task != a.Task || !again.Deduped {
+		t.Fatalf("resubmit = %d %+v", code, again)
+	}
+	// The outcome is on the log the desk stream tails.
+	rt, _, _ := openRuntimePG(context.Background())
+	evs, err := rt.readEventSnapshotMatching(context.Background(), 0, EventFilter{Kinds: deskStreamKinds}, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ev := range evs.Events {
+		found = found || (ev.Kind == qmpEventRunFinished && ev.Subject.Run == a.ID && ev.Subject.Bead == a.Task)
+	}
+	if !found {
+		t.Fatal("no run.finished event for the action")
 	}
 }

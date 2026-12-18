@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -277,7 +278,8 @@ func validateDeskAction(cfg Config, req deskActionRequest) (validatedDeskAction,
 		return validatedDeskAction{}, http.StatusBadRequest, "invalid action"
 	}
 	v.Digest = sha256HexString(string(canon))
-	v.AssertTarget = webAuthnApprovalTarget{Kind: deskActionAssertionKind, Task: v.Target, Action: v.Verb, Ref: v.Key, TextHash: v.Digest}
+	// A challenge needs a task; an action with no target is bound to "-".
+	v.AssertTarget = webAuthnApprovalTarget{Kind: deskActionAssertionKind, Task: cmp.Or(v.Target, "-"), Action: v.Verb, Ref: v.Key, TextHash: v.Digest}
 	return v, 0, ""
 }
 

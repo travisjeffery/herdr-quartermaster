@@ -365,3 +365,20 @@ test('a decision is known by its ID and answered without links in the snapshot',
   // A reminted snapshot does not change the item's identity.
   assert.equal(m.actionID({ ...question, choices: [] }), m.actionID(question));
 });
+
+test('an action reports its state, and a passkey refusal falls back to a draft', () => {
+  const m = load();
+  assert.deepEqual(m.describeAction({ state: 'queued' }, 'Merge PR #3'), { text: 'Merge PR #3: queued.', tone: '' });
+  assert.deepEqual(m.describeAction({ state: 'blocked', why: 'PR is closed' }, 'Merge'), { text: 'Merge: blocked — PR is closed.', tone: 'err' });
+  assert.deepEqual(m.describeAction({ state: 'done', summary: 'merged' }, 'Merge'), { text: 'Merge: done — merged.', tone: 'ok' });
+  assert.equal(m.describeAction({ state: 'needs_tj', why: 'checks red' }, 'Merge').tone, 'warn');
+  assert.equal(m.needsPasskeyFallback(403, 'self-host WebAuthn passkey mode is not active'), true);
+  assert.equal(m.needsPasskeyFallback(undefined, 'this browser cannot complete the passkey check'), true);
+  assert.equal(m.needsPasskeyFallback(403, 'level 8 is above [autonomy] max'), false);
+  assert.equal(m.needsPasskeyFallback(409, 'passkey'), false);
+  assert.deepEqual(m.parseGlobalLevel('5'), { level: '5' });
+  assert.deepEqual(m.parseGlobalLevel(' 8 4h '), { level: '8', lease: '4h' });
+  assert.equal(m.parseGlobalLevel('8'), null);
+  assert.equal(m.parseGlobalLevel('9 1h'), null);
+  assert.equal(m.parseGlobalLevel('4 1h'), null);
+});

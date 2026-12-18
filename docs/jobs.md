@@ -18,6 +18,8 @@ quartermaster job cancel 7f3a9c      # only before the effect runs (queued or pa
 
 All commands also support `--json` for structured output.
 
+The desk page submits `MERGE`, `DISPATCH`, `HOLD`, `RESUME`, `STOP` and `STATUS` through `POST /desk/actions` ([desk web UI](desk-web-ui.md)) with the operator as submitter and `desk-<key>` as the key. On the PostgreSQL store a new job wakes the ticker at once (the insert notifies `qm_ticker`). A `MERGE` runs through the executor service when one answers on its control socket and in process otherwise.
+
 ## Storage layout
 
 Jobs live in private (`0700` / `0600`) files under `<state dir>/jobs/`, following the executor's `planEvent` journal pattern:
