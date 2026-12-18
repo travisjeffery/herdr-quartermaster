@@ -2324,3 +2324,10 @@ func inboxRunnerCmd(cfg Config, env inboxRunnerEnv, args []string, out io.Writer
 		return fmt.Errorf("unknown inbox-runner command %q\n%s", sub, inboxRunnerUsage)
 	}
 }
+
+// `quartermaster inbox-runner`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "inbox-runner", documented: true, Run: func(env commandEnv, args []string) error {
+		return inboxRunnerCmd(env.Cfg, liveInboxRunnerEnv(env.Cfg, env.Herdr.on(env.Cfg.coordSocket()), nil), args, env.Stdout)
+	}})
+}

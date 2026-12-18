@@ -1273,3 +1273,10 @@ func cardContextLines(b Bead) string {
 	}
 	return fmt.Sprintf("  card: %s\n", strings.Join(parts, " · "))
 }
+
+// `quartermaster card`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "card", documented: true, Run: func(env commandEnv, args []string) error {
+		return cardCmd(env.Cfg, liveCardEnv(), args, env.Stdin, env.Stdout)
+	}})
+}

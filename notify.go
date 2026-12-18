@@ -1660,3 +1660,10 @@ func notifyCmd(cfg Config, env notifyEnv, args []string, out io.Writer) error {
 		return fmt.Errorf("unknown notify command %q\n%s", sub, notifyUsage)
 	}
 }
+
+// `quartermaster notify`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "notify", documented: true, Run: func(env commandEnv, args []string) error {
+		return notifyCmd(env.Cfg, liveNotifyEnv(env.Cfg, nil), args, env.Stdout)
+	}})
+}

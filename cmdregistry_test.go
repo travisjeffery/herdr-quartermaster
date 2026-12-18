@@ -462,3 +462,26 @@ func TestCmdRegistryRefusesBadRegistrations(t *testing.T) {
 		t.Fatal("found a subcommand with no arguments")
 	}
 }
+
+// The built-in commands that moved out of main.go are registered from the
+// files that implement them, stay out of the "More commands" list (main.go's
+// usage text documents them) and run as main.go ran them.
+func TestCmdRegistryMovedBuiltins(t *testing.T) {
+	for _, name := range []string{"card", "council", "distill", "inbox-runner", "notify", "review", "rollout", "schedule", "shift", "snooze", "watch", "workflow"} {
+		c, ok := lookupCommand(name)
+		if !ok || !c.documented || c.Operator {
+			t.Errorf("%s: registered=%v %+v", name, ok, c)
+		}
+		if slices.Contains(builtinCommands, name) || slices.Contains(mainCaseLiterals(t), name) {
+			t.Errorf("%s is still routed by main.go", name)
+		}
+		if !strings.Contains(usage, "quartermaster "+name) {
+			t.Errorf("%s is not in the usage text", name)
+		}
+		for _, line := range registeredCommands() {
+			if strings.HasPrefix(line, "quartermaster "+name+" ") || line == "quartermaster "+name {
+				t.Errorf("%s is listed again under More commands: %q", name, line)
+			}
+		}
+	}
+}
