@@ -418,6 +418,16 @@ func TestServiceManagerState(t *testing.T) {
 	if st := m.state(); st != (serviceState{Known: true, Active: "inactive"}) {
 		t.Errorf("launchd state of a job not loaded = %+v", st)
 	}
+	// bootout fails for a job that is not loaded, which is already stopped;
+	// a failed bootout of a loaded job is still a failure.
+	m.ctl = func(...string) error { return errors.New("Boot-out failed: 3: No such process") }
+	if err := m.stop(); err != nil {
+		t.Errorf("stopping a job launchd has not loaded: %v", err)
+	}
+	m.p = answer("state = running\npid = 77\n", nil)
+	if err := m.stop(); err == nil {
+		t.Error("a failed bootout of a loaded job was reported as stopped")
+	}
 }
 
 // install refuses unless the config hands the server to the service: with
@@ -493,6 +503,30 @@ func TestTapServeWithTapsOffUnderService(t *testing.T) {
 	t.Setenv(tapSupervisedEnv, "1")
 	if err := tapCmd(cfg, promptEnv{cfg: cfg}, []string{"serve"}); err != nil {
 		t.Fatalf("supervised tap serve with [tap] off = %v, want a clean exit", err)
+	}
+	// Without standalone the ticker serves the web server, so the service
+	// stops instead of fighting it for the listener.
+	cfg.Tap.Enabled = true
+	if err := tapCmd(cfg, promptEnv{cfg: cfg}, []string{"serve"}); err != nil {
+		t.Fatalf("supervised tap serve without standalone = %v, want a clean exit", err)
+	}
+	supervised := fakeEnv(map[string]string{tapSupervisedEnv: "1"})
+	for _, tc := range []struct {
+		enabled, standalone bool
+		getenv              func(string) string
+		want                string
+	}{
+		{false, false, supervised, "enabled is false"},
+		{false, true, supervised, "enabled is false"},
+		{true, false, supervised, "standalone is false"},
+		{true, true, supervised, ""},
+		{false, false, fakeEnv(nil), ""},
+		{true, false, fakeEnv(nil), ""},
+	} {
+		c := Config{Tap: TapConfig{Enabled: tc.enabled, Standalone: tc.standalone}}
+		if got := tapServiceIdleReason(c, tc.getenv); (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("tapServiceIdleReason(enabled=%v, standalone=%v) = %q, want %q", tc.enabled, tc.standalone, got, tc.want)
+		}
 	}
 }
 
@@ -755,6 +789,14 @@ func TestTickerStartStopThroughService(t *testing.T) {
 	if runningPID() != 0 || !slices.EqualFunc(*calls, [][]string{{"reset-failed", tickerServiceUnit}, {"start", tickerServiceUnit}}, slices.Equal) {
 		t.Errorf("a ticker runs (pid %d) after the service manager started none; calls %v", runningPID(), *calls)
 	}
+
+	// With no ticker running and a service manager that cannot be reached,
+	// the unit may still be waiting to restart one: the stop is not
+	// reported as done.
+	tickerUnit().ctl = func(...string) error { return errors.New("Failed to connect to bus") }
+	if err := tickerStop(); err == nil || !strings.Contains(err.Error(), "could not be stopped") || !strings.Contains(err.Error(), "Failed to connect to bus") {
+		t.Errorf("stop with an unreachable service manager and no ticker: %v", err)
+	}
 }
 
 // A ticker left running detached is stopped and started again under the
@@ -953,13 +995,13 @@ func TestSupervisedServiceCommandsRegistered(t *testing.T) {
 	if err := run([]string{"tap", "service", "bogus"}); err == nil || !strings.Contains(err.Error(), "usage: quartermaster tap service") {
 		t.Errorf("tap service bogus: %v", err)
 	}
-	if err := run([]string{"tap", "bogus"}); err == nil || err.Error() != `unknown tap command "bogus" (links, url, serve, or passkey)` {
+	if err := run([]string{"tap", "bogus"}); err == nil || err.Error() != `unknown tap command "bogus" (links, url, serve, passkey, or service)` {
 		t.Errorf("tap bogus: %v", err)
 	}
 	if err := run([]string{"ticker", "bogus"}); err == nil || err.Error() != `unknown ticker command "bogus"` {
 		t.Errorf("ticker bogus: %v", err)
 	}
-	if err := run([]string{"ticker"}); err == nil || err.Error() != "usage: quartermaster ticker run|start|stop|status|notifications" {
+	if err := run([]string{"ticker"}); err == nil || err.Error() != "usage: quartermaster ticker run|start|stop|status|notifications|service" {
 		t.Errorf("ticker: %v", err)
 	}
 }

@@ -181,7 +181,8 @@ Usage:
   quartermaster tap url                                bookmarkable Tailnet Web Inbox URL (/inbox) when [tap]
                                                        is enabled and Tailscale resolves (fails closed otherwise)
   quartermaster tap serve                              run the tap endpoint in the foreground (the ticker
-                                                       runs it too when [tap] is on)
+                                                       runs it too when [tap] is on, unless [tap] standalone
+                                                       hands it to tap service)
   quartermaster tap passkey enroll|list|revoke         enroll (interactive TTY), list, or revoke W3C WebAuthn
                                                        passkeys for opt-in Tailscale HTTPS self-host /desk access
   quartermaster gate plan <file|-> [--expect op=N,...] print a pulumi preview --json or tofu show -json
@@ -838,7 +839,7 @@ func run(args []string) error {
 		return h.OpenPane(pos[0])
 	case "ticker":
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster ticker run|start|stop|status|notifications")
+			return fmt.Errorf("usage: quartermaster ticker run|start|stop|status|notifications|service")
 		}
 		switch pos[0] {
 		case "run":

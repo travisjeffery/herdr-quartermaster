@@ -30,6 +30,23 @@ var supervisedUnits embed.FS
 // knows a non-zero exit will be restarted.
 const tapSupervisedEnv = "QUARTERMASTER_TAP_SUPERVISED"
 
+// tapServiceIdleReason is why a `tap serve` run by the tap service has
+// nothing to serve under cfg, or "" when it should serve (and always "" for
+// a `tap serve` run from a shell). [tap] off means no server at all, and
+// without standalone the ticker serves it, so a service that kept trying
+// would fight the ticker for the listener.
+func tapServiceIdleReason(cfg Config, getenv func(string) string) string {
+	switch {
+	case getenv(tapSupervisedEnv) == "":
+		return ""
+	case !cfg.Tap.Enabled:
+		return "[tap] enabled is false: nothing to serve"
+	case !cfg.Tap.Standalone:
+		return "[tap] standalone is false: the ticker serves the web server"
+	}
+	return ""
+}
+
 const (
 	tapServiceUnit     = "quartermaster-tap.service"
 	tickerServiceUnit  = "quartermaster-ticker.service"
@@ -136,7 +153,15 @@ func (m serviceManager) stop() error {
 	case "linux":
 		return m.ctl("stop", m.svc.unit)
 	case "darwin":
-		return m.ctl("bootout", m.target())
+		err := m.ctl("bootout", m.target())
+		if err != nil {
+			// bootout fails for a job launchd has not loaded, which is
+			// already stopped.
+			if st := m.state(); st.Known && st.Active == "inactive" {
+				return nil
+			}
+		}
+		return err
 	}
 	return fmt.Errorf("%s service: unsupported OS %q (supported: linux, darwin)", m.svc.cmd, m.p.goos)
 }
@@ -595,7 +620,7 @@ func tapServiceStatusOn(p platformEnv, cfg Config) tapServiceStatus {
 	case st.Installed && !st.Enabled:
 		st.Warnings = append(st.Warnings, "[tap] enabled is false: `tap serve` has nothing to serve and the service stops itself; set enabled = true and run `quartermaster tap service install` again, or run `quartermaster tap service uninstall`")
 	case st.Installed && !st.Standalone:
-		st.Warnings = append(st.Warnings, "[tap] standalone is false: a ticker started with this config serves the web server too, and the two fight for the listener; set standalone = true and restart the ticker, or run `quartermaster tap service uninstall`")
+		st.Warnings = append(st.Warnings, "[tap] standalone is false: a ticker started with this config serves the web server too, and the two fight for the listener until the service next restarts and stops itself; set standalone = true and restart the ticker, or run `quartermaster tap service uninstall`")
 	case !st.Installed && st.Enabled && st.Standalone:
 		st.Warnings = append(st.Warnings, "[tap] standalone is true but the service is not installed: the ticker leaves the listener alone and nothing serves the web server; run `quartermaster tap service install`")
 	}

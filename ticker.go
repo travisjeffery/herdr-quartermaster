@@ -2153,6 +2153,9 @@ func tickerStop() error {
 		// stopped too.
 		stopErr := unit.stop()
 		switch {
+		case pid == 0 && stopErr != nil:
+			// A unit waiting to restart a ticker would bring one back.
+			return fmt.Errorf("ticker not running, but %s could not be stopped and may start one: %w", unit.name(), stopErr)
 		case pid == 0:
 			fmt.Println("ticker not running")
 			return nil

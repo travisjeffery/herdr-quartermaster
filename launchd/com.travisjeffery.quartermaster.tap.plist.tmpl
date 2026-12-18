@@ -46,8 +46,8 @@
 {{- end}}
 		<key>PATH</key>
 		<string>{{xml .Path}}</string>
-		<!-- With [tap] enabled = false, `tap serve` exits 0 under this
-		     variable instead of failing every ThrottleInterval. -->
+		<!-- When [tap] has enabled or standalone false, `tap serve` exits 0
+		     under this variable instead of failing every ThrottleInterval. -->
 		<key>QUARTERMASTER_TAP_SUPERVISED</key>
 		<string>1</string>
 	</dict>

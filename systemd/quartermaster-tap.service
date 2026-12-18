@@ -12,9 +12,10 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/quartermaster tap serve
-# Not after a stop: `tap serve` exits 0 on SIGTERM. Nor with [tap] enabled =
-# false: under this variable `tap serve` then exits 0 rather than fail every
-# 5s for as long as the config says there is nothing to serve.
+# Not after a stop: `tap serve` exits 0 on SIGTERM. Nor when [tap] has
+# enabled = false or standalone = false: under this variable `tap serve` then
+# exits 0 rather than fail every 5s for as long as the config says the
+# service has nothing to serve.
 Restart=on-failure
 RestartSec=5s
 Environment=QUARTERMASTER_TAP_SUPERVISED=1
