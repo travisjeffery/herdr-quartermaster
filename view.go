@@ -210,3 +210,42 @@ func init() {
 		return h.OpenPane(pos[0])
 	}})
 }
+
+// `quartermaster startup`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it. It is herdr's plugin hook,
+// never in the usage text; documented keeps it out of "More commands" too.
+func init() {
+	registerCommand(registeredCommand{Name: "startup", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		_, _, _, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		// Herdr runs this when the plugin loads. Views don't survive a server
+		// restart, so the view is set again here.
+		if err := setView(socketRPC{herdrSocket()}); err != nil {
+			fmt.Fprintln(os.Stderr, "quartermaster: agent view:", err)
+		}
+		return tickerStart(cfg)
+	}})
+}
+
+// `quartermaster unconfigure`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "unconfigure", documented: true, Run: func(env commandEnv, args []string) error {
+		h := env.Herdr
+		_, _, _, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if err := tickerStop(); err != nil {
+			return err
+		}
+		if err := unconfigure(socketRPC{herdrSocket()}, h.Agents, h.ClearState); err != nil {
+			return err
+		}
+		fmt.Println("agent view and sidebar tokens removed")
+		return nil
+	}})
+}

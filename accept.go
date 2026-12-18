@@ -3542,3 +3542,28 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 	fmt.Fprintf(w, "%s: verifier failed %d %s; the bead is needs_me for %s:\n%s\n", b.ID, fails, rows, op, failing)
 	return errVerifyFailed
 }
+
+// `quartermaster close`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "close", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
+		}
+		if err := taskOwnershipFence(os.Getenv, "close", pos[0]); err != nil {
+			return err
+		}
+		if err := closeBead(cfg, liveCloseEnv(cfg), pos[0], *g.reasonFlag, *g.by, os.Stdout); err != nil {
+			return err
+		}
+		if cfg.Reaper.reapOnClose() {
+			reapClosedBeadPanes(cfg, h.on(cfg.coordSocket()), pos[0], os.Stderr)
+		}
+		return nil
+	}})
+}

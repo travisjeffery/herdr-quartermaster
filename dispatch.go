@@ -2820,3 +2820,91 @@ func deliverQueued(h Herdr, host string, agents map[string]Agent, needsMe, relau
 	}
 	return sent
 }
+
+// `quartermaster dispatch`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "dispatch", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
+		}
+		if err := taskOwnershipFence(os.Getenv, "dispatch", pos[0]); err != nil {
+			return err
+		}
+		msg, err := dispatch(cfg, h, pos[0], DispatchOpts{
+			Kind:          *g.kind,
+			Role:          *g.roleFlag,
+			RolloutTarget: *g.rolloutTargetFlag,
+			Backend:       *g.backend,
+			Focus:         *g.focus,
+			Host:          *g.hostFlag,
+			Force:         *g.force,
+			By:            *g.by,
+			MaxIterations: *g.maxIterFlag,
+			SpendUSD:      *g.spendFlag,
+			HarnessDir:    *g.harnessDirFlag,
+			FrozenPaths:   g.freezeFlags,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println(msg)
+		return nil
+	}})
+}
+
+// `quartermaster focus`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "focus", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		id := ""
+		if len(pos) > 0 {
+			id = pos[0]
+		} else if id, err = clipboardBead(); err != nil {
+			h.Notify("quartermaster: no bead", err.Error())
+			return err
+		}
+		msg, err := focusBead(cfg, h, id, *g.kind, *g.roleFlag) // focus is the operator's key, never the coordinator's
+		if err != nil {
+			h.Notify("quartermaster: "+id, err.Error())
+			return err
+		}
+		h.Notify("quartermaster: "+id, msg)
+		fmt.Println(msg)
+		return nil
+	}})
+}
+
+// `quartermaster resolve`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "resolve", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: quartermaster resolve <bead> [--force]")
+		}
+		msg, err := resolve(cfg, h, pos[0], *g.force)
+		if err != nil {
+			return err
+		}
+		fmt.Println(msg)
+		if cfg.Reaper.reapOnClose() {
+			reapClosedBeadPanes(cfg, h.on(cfg.coordSocket()), pos[0], os.Stderr)
+		}
+		return nil
+	}})
+}

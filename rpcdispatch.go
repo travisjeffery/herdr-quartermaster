@@ -1018,3 +1018,22 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 	}
 	return errors.New("unknown rpc command")
 }
+
+// `quartermaster rpc`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "rpc", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) > 0 && (pos[0] == "retain" || pos[0] == "cleanup") {
+			if *g.force {
+				return errors.New("RPC maintenance has no force override")
+			}
+			return rpcMaintenanceCmd(cfg, pos, *g.by, *g.yes, *g.maxBytes, os.Stdout)
+		}
+		return rpcCmd(cfg, pos, *g.by, os.Stdout)
+	}})
+}

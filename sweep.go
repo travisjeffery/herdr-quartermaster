@@ -346,3 +346,16 @@ func activeBeadFor(prefix, branch string, active []Bead, heads map[string]string
 	}
 	return ""
 }
+
+// `quartermaster sweep`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "sweep", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, _, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		return sweep(cfg, liveSweepEnv(h), *g.yes, os.Stdout)
+	}})
+}

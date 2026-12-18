@@ -468,11 +468,12 @@ func TestCmdRegistryRefusesBadRegistrations(t *testing.T) {
 var movedBuiltinCommands = []string{
 	"card", "council", "distill", "inbox-runner", "notify", "review", "rollout", "schedule", "shift", "snooze", "watch", "workflow",
 	"action", "autonomy", "board", "catchup", "context", "digest", "executor", "host", "inbox", "memory", "plan", "prompt", "report", "router", "show",
+	"answer", "close", "dispatch", "focus", "headless", "resolve", "resume", "rpc", "stale", "startup", "sweep", "tell", "tick", "unconfigure", "verify",
 }
 
 // unlistedBuiltinCommands are moved commands the usage text has never
 // listed: herdr's plugin hooks.
-var unlistedBuiltinCommands = []string{"action"}
+var unlistedBuiltinCommands = []string{"action", "startup"}
 
 // The built-in commands that moved out of main.go are registered from the
 // files that implement them, stay out of the "More commands" list (main.go's
