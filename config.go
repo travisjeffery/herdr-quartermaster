@@ -2053,8 +2053,9 @@ type TapConfig struct {
 	SelfHostWebAuthnSessionTTL string `toml:"self_host_webauthn_session_ttl"` // optional Go duration (default "8h", min "1m", max "24h")
 	SelfHostWebAuthnRequireUV  bool   `toml:"self_host_webauthn_require_uv"`  // require User Verification (UV) in addition to User Presence (UP)
 	// PasskeyPerDecision is when an unlocked self-host passkey session must
-	// also sign each decision: "all" (every one) or "critical" (default:
-	// only the high-impact ones, tap_passkey_policy.go).
+	// also sign each decision: "all" (every one), "critical" (default:
+	// only the high-impact ones) or "session" (none: unlocking the session
+	// is the one passkey; tap_passkey_policy.go).
 	PasskeyPerDecision string `toml:"passkey_per_decision"`
 }
 
@@ -2193,9 +2194,9 @@ func (c Config) validateTap() error {
 		return fmt.Errorf("[tap] port %d is out of range", t.Port)
 	}
 	switch t.PasskeyPerDecision {
-	case "", passkeyPerDecisionAll, passkeyPerDecisionCritical:
+	case "", passkeyPerDecisionAll, passkeyPerDecisionCritical, passkeyPerDecisionSession:
 	default:
-		return fmt.Errorf("[tap] passkey_per_decision %q must be %q or %q", t.PasskeyPerDecision, passkeyPerDecisionAll, passkeyPerDecisionCritical)
+		return fmt.Errorf("[tap] passkey_per_decision %q must be %q, %q or %q", t.PasskeyPerDecision, passkeyPerDecisionAll, passkeyPerDecisionCritical, passkeyPerDecisionSession)
 	}
 	if err := validateTapTLSAndWebAuthn(t); err != nil {
 		return err
