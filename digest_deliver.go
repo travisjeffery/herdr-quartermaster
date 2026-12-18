@@ -595,3 +595,35 @@ func installedBinary() error {
 func systemctlUser(args ...string) error {
 	return defaultPlatform.serviceControl(args...)
 }
+
+// `quartermaster digest`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "digest", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		sub := ""
+		if len(pos) > 0 {
+			sub = pos[0]
+		}
+		switch sub {
+		case "":
+			return runDigest(cfg, *g.deliver, *g.always, *g.jsonFlag, os.Stdout)
+		case "show":
+			return showDigest(cfg)
+		case "install":
+			lines, err := digestInstall(cfg, userUnitDir(), exec.LookPath, systemctlUser)
+			fmt.Print(strings.Join(append(lines, ""), "\n"))
+			return err
+		case "uninstall":
+			lines, err := digestUninstall(userUnitDir(), systemctlUser)
+			fmt.Print(strings.Join(append(lines, ""), "\n"))
+			return err
+		default:
+			return fmt.Errorf("usage: quartermaster digest [show|install|uninstall] [--deliver desktop,slack,stdout,none] [--always] [--json]")
+		}
+	}})
+}

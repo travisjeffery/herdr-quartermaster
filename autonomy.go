@@ -1650,3 +1650,17 @@ func tellWorker(env autonomyEnv, b Bead, notice string) (string, error) {
 func noticePath(host, agent string) string {
 	return filepath.Join(outboxDirOn(host), agent+".autonomy")
 }
+
+// `quartermaster autonomy`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "autonomy", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		o := autonomyOpts{Class: *g.classFlag, Action: *g.actionFlag, Target: *g.targetFlag, Amount: *g.amountFlag, For: *g.forFlag, Probe: *g.probeFlag}
+		return autonomyCmd(cfg, liveAutonomyEnv(cfg, h.on(cfg.coordSocket())), pos, o, os.Stdout)
+	}})
+}

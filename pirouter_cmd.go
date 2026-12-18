@@ -740,3 +740,16 @@ func scanTOMLValueEnd(src string, start int) int {
 	}
 	return len(src)
 }
+
+// `quartermaster router`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "router", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		_, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		return routerCmd(cfg, pos, os.Stdout)
+	}})
+}

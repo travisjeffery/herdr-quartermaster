@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"slices"
@@ -1394,4 +1396,95 @@ func renderBeadSectionText(heading, detail string, beads []contextBead, omitted 
 		fmt.Fprintf(&s, "- %s P%d %s: %s\n", b.ID, b.Priority, b.Type, b.Title)
 	}
 	return s.String()
+}
+
+// `quartermaster context`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "context", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) > 0 {
+			return fmt.Errorf("usage: quartermaster context [--view desk|exec|auto] [--compact] [--section %s] [--json]", strings.Join(contextSectionNames, ","))
+		}
+		view, err := resolveContextView(cfg, *g.viewFlag, os.Getenv, os.Getwd)
+		if err != nil {
+			return err
+		}
+		if view == contextViewDesk {
+			if g.sectionFlag.set {
+				return errors.New("context --section picks sections of the exec view; the desk view always has its three (Needs Your Decision, Delegations, Fleet Snapshot)")
+			}
+			return deskContextCmd(cfg, *g.jsonFlag, os.Stdout)
+		}
+		sections, err := parseContextSections(g.sectionFlag.values, g.sectionFlag.set)
+		if err != nil {
+			return err
+		}
+		var (
+			st           TickerState
+			threads      []Thread
+			allBeads     []Bead
+			haveAllBeads bool
+			next         []Bead
+			ready        []Bead
+			inbox        []InboxItem
+			wt           map[string]bool
+		)
+		if sections.has(ctxSummary) || sections.has(ctxThreads) || sections.has(ctxLinear) {
+			st = loadState()
+			t := newTicker(cfg, log.New(os.Stderr, "", 0))
+			now := time.Now()
+			// The ticker refreshes PRs; context reads its last pass unless it is down.
+			if runningPID() != 0 {
+				st.LastGH = now
+			}
+			threads, allBeads, _, _, _, _, _, err = t.gatherAll(&st, now)
+			if err != nil {
+				return err
+			}
+			haveAllBeads = true
+			if sections.has(ctxThreads) && !*g.compactFlag {
+				wt = worktreed(cfg, h, threads, st.PRs)
+			}
+		}
+		needNext := sections.has(ctxNext) || sections.has(ctxReady) || (sections.has(ctxSummary) && !*g.compactFlag)
+		needReady := sections.has(ctxReady) || (sections.has(ctxSummary) && !*g.compactFlag)
+		if needNext || needReady {
+			if !haveAllBeads {
+				if needReady {
+					if all, nerr := (Beads{}).NonClosed(); nerr == nil {
+						allBeads = all
+						haveAllBeads = true
+					}
+				} else {
+					next, _ = Beads{}.Next()
+				}
+			}
+			if haveAllBeads {
+				if needNext {
+					next = deriveNextBeads(allBeads)
+				}
+				if needReady {
+					ready = deriveReadyBeads(allBeads, 30)
+				}
+			}
+		}
+		if sections.has(ctxInbox) {
+			inbox, _ = readInbox()
+		}
+		out, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, time.Now(), ContextOptions{
+			Compact:  *g.compactFlag,
+			Sections: sections,
+			JSON:     *g.jsonFlag,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Print(out)
+		return nil
+	}})
 }

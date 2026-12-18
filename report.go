@@ -284,3 +284,26 @@ func renderReport(r Report, now time.Time) string {
 	}
 	return s.String()
 }
+
+// `quartermaster report`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "report", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, _, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		since, err := parseSince(*g.sinceFlag, now)
+		if err != nil {
+			return err
+		}
+		r, err := gatherReport(cfg, since)
+		if err != nil {
+			return err
+		}
+		fmt.Print(renderReport(r, now))
+		return nil
+	}})
+}

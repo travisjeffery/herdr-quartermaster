@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 )
@@ -181,4 +182,17 @@ func formatBeadShow(b Bead) string {
 		}
 	}
 	return s.String()
+}
+
+// `quartermaster show`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "show", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		return showCmd(cfg.readBeads().Show, pos, *g.jsonFlag, os.Stdout)
+	}})
 }

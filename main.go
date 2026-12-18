@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -493,11 +492,6 @@ func run(args []string) error {
 			return rpcMaintenanceCmd(cfg, pos, *g.by, *g.yes, *g.maxBytes, os.Stdout)
 		}
 		return rpcCmd(cfg, pos, *g.by, os.Stdout)
-	case "host":
-		if len(pos) != 1 || pos[0] != "list" {
-			return fmt.Errorf("usage: quartermaster host list")
-		}
-		fmt.Print(hostList(cfg))
 	case "focus":
 		id := ""
 		if len(pos) > 0 {
@@ -513,128 +507,6 @@ func run(args []string) error {
 		}
 		h.Notify("quartermaster: "+id, msg)
 		fmt.Println(msg)
-	case "context":
-		if len(pos) > 0 {
-			return fmt.Errorf("usage: quartermaster context [--view desk|exec|auto] [--compact] [--section %s] [--json]", strings.Join(contextSectionNames, ","))
-		}
-		view, err := resolveContextView(cfg, *g.viewFlag, os.Getenv, os.Getwd)
-		if err != nil {
-			return err
-		}
-		if view == contextViewDesk {
-			if g.sectionFlag.set {
-				return errors.New("context --section picks sections of the exec view; the desk view always has its three (Needs Your Decision, Delegations, Fleet Snapshot)")
-			}
-			return deskContextCmd(cfg, *g.jsonFlag, os.Stdout)
-		}
-		sections, err := parseContextSections(g.sectionFlag.values, g.sectionFlag.set)
-		if err != nil {
-			return err
-		}
-		var (
-			st           TickerState
-			threads      []Thread
-			allBeads     []Bead
-			haveAllBeads bool
-			next         []Bead
-			ready        []Bead
-			inbox        []InboxItem
-			wt           map[string]bool
-		)
-		if sections.has(ctxSummary) || sections.has(ctxThreads) || sections.has(ctxLinear) {
-			st = loadState()
-			t := newTicker(cfg, log.New(os.Stderr, "", 0))
-			now := time.Now()
-			// The ticker refreshes PRs; context reads its last pass unless it is down.
-			if runningPID() != 0 {
-				st.LastGH = now
-			}
-			threads, allBeads, _, _, _, _, _, err = t.gatherAll(&st, now)
-			if err != nil {
-				return err
-			}
-			haveAllBeads = true
-			if sections.has(ctxThreads) && !*g.compactFlag {
-				wt = worktreed(cfg, h, threads, st.PRs)
-			}
-		}
-		needNext := sections.has(ctxNext) || sections.has(ctxReady) || (sections.has(ctxSummary) && !*g.compactFlag)
-		needReady := sections.has(ctxReady) || (sections.has(ctxSummary) && !*g.compactFlag)
-		if needNext || needReady {
-			if !haveAllBeads {
-				if needReady {
-					if all, nerr := (Beads{}).NonClosed(); nerr == nil {
-						allBeads = all
-						haveAllBeads = true
-					}
-				} else {
-					next, _ = Beads{}.Next()
-				}
-			}
-			if haveAllBeads {
-				if needNext {
-					next = deriveNextBeads(allBeads)
-				}
-				if needReady {
-					ready = deriveReadyBeads(allBeads, 30)
-				}
-			}
-		}
-		if sections.has(ctxInbox) {
-			inbox, _ = readInbox()
-		}
-		out, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, time.Now(), ContextOptions{
-			Compact:  *g.compactFlag,
-			Sections: sections,
-			JSON:     *g.jsonFlag,
-		})
-		if err != nil {
-			return err
-		}
-		fmt.Print(out)
-	case "show":
-		return showCmd(cfg.readBeads().Show, pos, *g.jsonFlag, os.Stdout)
-	case "memory":
-		return memoryCLI(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *g.jsonFlag) // task_cmd.go
-	case "catchup":
-		if len(pos) > 0 {
-			return fmt.Errorf("usage: quartermaster catchup [--peek] [--json]")
-		}
-		return runCatchup(cfg, *g.jsonFlag, *g.peekFlag, os.Stdout)
-	case "report":
-		now := time.Now()
-		since, err := parseSince(*g.sinceFlag, now)
-		if err != nil {
-			return err
-		}
-		r, err := gatherReport(cfg, since)
-		if err != nil {
-			return err
-		}
-		fmt.Print(renderReport(r, now))
-	case "digest":
-		sub := ""
-		if len(pos) > 0 {
-			sub = pos[0]
-		}
-		switch sub {
-		case "":
-			return runDigest(cfg, *g.deliver, *g.always, *g.jsonFlag, os.Stdout)
-		case "show":
-			return showDigest(cfg)
-		case "install":
-			lines, err := digestInstall(cfg, userUnitDir(), exec.LookPath, systemctlUser)
-			fmt.Print(strings.Join(append(lines, ""), "\n"))
-			return err
-		case "uninstall":
-			lines, err := digestUninstall(userUnitDir(), systemctlUser)
-			fmt.Print(strings.Join(append(lines, ""), "\n"))
-			return err
-		default:
-			return fmt.Errorf("usage: quartermaster digest [show|install|uninstall] [--deliver desktop,slack,stdout,none] [--always] [--json]")
-		}
-	case "inbox":
-		return inboxCmd(cfg, h, pos, *g.questionsFlag, *g.jsonFlag, os.Stdout, os.Stderr)
 	case "resolve":
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster resolve <bead> [--force]")
@@ -687,25 +559,6 @@ func run(args []string) error {
 			}
 		}
 		return err
-	case "autonomy":
-		o := autonomyOpts{Class: *g.classFlag, Action: *g.actionFlag, Target: *g.targetFlag, Amount: *g.amountFlag, For: *g.forFlag, Probe: *g.probeFlag}
-		return autonomyCmd(cfg, liveAutonomyEnv(cfg, h.on(cfg.coordSocket())), pos, o, os.Stdout)
-	case "plan":
-		return planCmd(cfg, Beads{}.Show, pos, *g.by, *g.forFlag, os.Stdin, os.Stdout)
-	case "executor":
-		if len(pos) != 1 {
-			return errors.New("usage: quartermaster executor run|install|uninstall|status")
-		}
-		return executorCmd(cfg, pos[0], os.Stdout)
-	case "prompt":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster prompt <bead>")
-		}
-		out, err := showPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0])
-		if err != nil {
-			return err
-		}
-		fmt.Print(out)
 	case "tell":
 		if len(pos) != 2 {
 			return fmt.Errorf("usage: quartermaster tell <bead> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
@@ -738,14 +591,6 @@ func run(args []string) error {
 			fmt.Println(msg)
 		}
 		return err
-	case "board":
-		return runBoardWithOpts(cfg, boardRunOpts{Queue: *g.queueFlag, Decision: *g.decisionFlag})
-	case "action":
-		// Plugin actions: open one of this plugin's panes.
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster action board|digest")
-		}
-		return h.OpenPane(pos[0])
 	case "ticker":
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster ticker run|start|stop|status|notifications|service")
@@ -773,8 +618,6 @@ func run(args []string) error {
 		}
 		_, err := store.save(st)
 		return err
-	case "router":
-		return routerCmd(cfg, pos, os.Stdout)
 	case "startup":
 		// Herdr runs this when the plugin loads. Views don't survive a server
 		// restart, so the view is set again here.
