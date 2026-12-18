@@ -25,6 +25,12 @@ import (
 //     AUTONOMY_ON;
 //   - closing a task.
 //
+// With "session", the unlocked session is enough for everything above too:
+// the passkey that unlocked it is the only one asked for, until the session
+// expires ([tap] self_host_webauthn_session_ttl, default 8h) or is locked.
+// A question card created with --require-passkey still needs its own
+// assertion, and an assertion that is supplied is still verified.
+//
 // The server decides from the live decision, never from the request. Every
 // other check is unchanged: tailnet and device authentication, the unlocked
 // session, same-origin and CSRF headers, the one-time signed nonce and its
@@ -35,31 +41,49 @@ import (
 const (
 	passkeyPerDecisionAll      = "all"
 	passkeyPerDecisionCritical = "critical"
+	passkeyPerDecisionSession  = "session"
 	// passkeyHighClass is the lowest class that always needs an assertion.
 	passkeyHighClass = 8
 )
 
-// passkeyEveryDecision reports whether the live tap config asks for an
-// assertion on every self-host decision. An unreadable config reads as yes.
-func (s *tapServer) passkeyEveryDecision() bool {
+// passkeyMode is the live [tap] passkey_per_decision. An unreadable config,
+// or a value a live reload picked up without validating it, reads as "all".
+func (s *tapServer) passkeyMode() string {
 	cfg, err := s.currentTapConfig()
 	if err != nil {
-		return true
+		return passkeyPerDecisionAll
 	}
-	// Anything but the default or "critical" (a typo picked up by a live
-	// reload, which does not validate the key) reads as "all".
-	return cfg.PasskeyPerDecision != "" && cfg.PasskeyPerDecision != passkeyPerDecisionCritical
+	switch cfg.PasskeyPerDecision {
+	case "", passkeyPerDecisionCritical:
+		return passkeyPerDecisionCritical
+	case passkeyPerDecisionSession:
+		return passkeyPerDecisionSession
+	}
+	return passkeyPerDecisionAll
+}
+
+// passkeyEveryDecision reports whether the live tap config asks for an
+// assertion on every self-host decision.
+func (s *tapServer) passkeyEveryDecision() bool {
+	return s.passkeyMode() == passkeyPerDecisionAll
 }
 
 // selfHostNeedsAssertion reports whether a self-host session must sign this
-// request: high says the request is one of the kinds that always need it.
-// It is false for anyone but a self-host session (whose other checks are
-// their own).
+// request: high says the request is one of the kinds that always need it
+// unless the session alone is enough ("session"). It is false for anyone
+// but a self-host session (whose other checks are their own). A
+// --require-passkey card is checked by its callers, never here.
 func (s *tapServer) selfHostNeedsAssertion(ident tapIdentity, high bool) bool {
 	if !ident.SelfHost {
 		return false
 	}
-	return high || s.passkeyEveryDecision()
+	switch s.passkeyMode() {
+	case passkeyPerDecisionSession:
+		return false
+	case passkeyPerDecisionAll:
+		return true
+	}
+	return high
 }
 
 // selfHostMustVerify is selfHostNeedsAssertion for a request that may
@@ -71,7 +95,16 @@ func (s *tapServer) selfHostMustVerify(ident tapIdentity, high func() bool, supp
 	if !ident.SelfHost {
 		return false
 	}
-	return supplied || s.passkeyEveryDecision() || high()
+	if supplied {
+		return true
+	}
+	switch s.passkeyMode() {
+	case passkeyPerDecisionSession:
+		return false
+	case passkeyPerDecisionAll:
+		return true
+	}
+	return high()
 }
 
 // formAssertionSupplied reports whether a form post carries an assertion.

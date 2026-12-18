@@ -257,7 +257,7 @@ func TestSessionPasskeyAllPolicy(t *testing.T) {
 }
 
 func TestPasskeyPerDecisionConfigValidation(t *testing.T) {
-	for v, ok := range map[string]bool{"": true, "all": true, "critical": true, "none": false} {
+	for v, ok := range map[string]bool{"": true, "all": true, "critical": true, "session": true, "none": false, "Session": false} {
 		cfg := defaultConfig()
 		cfg.Tap.PasskeyPerDecision = v
 		if err := cfg.validateTap(); (err == nil) != ok {
@@ -310,12 +310,228 @@ func TestPasskeyPolicyClassifiesFromEverySignal(t *testing.T) {
 // looser default.
 func TestPasskeyPolicyUnknownValueReadsAsAll(t *testing.T) {
 	f := newWebAuthnTapFixture(t)
-	for v, every := range map[string]bool{"": false, "critical": false, "all": true, "All": true, "crtical": true} {
+	for v, every := range map[string]bool{"": false, "critical": false, "session": false, "all": true, "All": true, "crtical": true, "sesion": true} {
 		s, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true, Devices: []string{"iphone181"}}, f.env(), nil)
 		s.cfg.PasskeyPerDecision = v
 		s.fullCfg.Tap.PasskeyPerDecision = v
 		if got := s.passkeyEveryDecision(); got != every {
 			t.Errorf("%q: every = %v, want %v", v, got, every)
 		}
+	}
+}
+
+// Under "session", the unlocked session is the only passkey asked for: every
+// kind that "critical" keeps behind a fresh assertion goes through on the
+// session alone. A --require-passkey card still needs its own assertion, a
+// supplied assertion is still verified, and a locked session is refused.
+func TestSessionPasskeySessionPolicy(t *testing.T) {
+	f := newWebAuthnTapFixture(t)
+	s, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true, PasskeyPerDecision: "session", Devices: []string{"iphone181"}}, f.env(), nil)
+	if s.passkeyEveryDecision() || s.passkeyMode() != passkeyPerDecisionSession {
+		t.Fatalf("mode = %q", s.passkeyMode())
+	}
+	if s.selfHostNeedsAssertion(tapIdentity{SelfHost: true}, true) {
+		t.Fatal("session mode needs an assertion for a high decision")
+	}
+	if !s.selfHostMustVerify(tapIdentity{SelfHost: true}, func() bool { return false }, true) {
+		t.Fatal("session mode skips verifying a supplied assertion")
+	}
+	distillOn := true
+	s.fullCfg.Distill.Enabled = &distillOn
+	va := newVirtualAuthenticator(t, coseAlgES256)
+	enrollPasskeyViaHTTP(t, s, va, "Desk-Key")
+	cookie := loginPasskeyViaHTTP(t, s, va, 1)
+	form := http.Header{"Content-Type": {"application/x-www-form-urlencoded"}, "Origin": {testWebAuthnOrigin}, "Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Dest": {"document"}}
+	post := func(path string, v url.Values) int {
+		t.Helper()
+		return doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+path, strings.NewReader(v.Encode()), form, testWebAuthnSelfAddr, cookie).Code
+	}
+	setBead := func(b Bead) { f.mu.Lock(); f.bead = b; f.mu.Unlock() }
+
+	// 1. A standing prompt grant (class 9) goes through on the session.
+	tok2, _, _ := mintTapToken(s.secret, "task-1", f.prompt.Hash, "2", s.now())
+	conf := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/tap/"+tok2, nil, nil, testWebAuthnSelfAddr, cookie)
+	if strings.Contains(conf.Body.String(), `data-webauthn-approval="tap"`) {
+		t.Fatal("the standing grant's confirm page asks for a passkey under session")
+	}
+	if code := post("/tap/"+tok2, url.Values{}); code != http.StatusOK || !f.answered() {
+		t.Fatalf("standing grant with the session only = %d answered=%v", code, f.answered())
+	}
+
+	// 2. CRITICAL and class 8/9 questions go through; a bogus supplied
+	// assertion is still refused.
+	question := func(id, notes string) string {
+		setBead(Bead{ID: id, Status: StatusNeedsMe, Notes: notes})
+		q, ok := parseNeedsMeQuestion(notes)
+		if !ok {
+			t.Fatalf("%s does not parse", id)
+		}
+		tok, _, err := mintTapTokenKind(s.secret, tapKindQuestion, id, q.Hash, "1", s.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	tok := question("task-bogus", "QUESTION: CRITICAL: Drop it?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 9 — data")
+	if code := post("/tap/"+tok, url.Values{"webauthn_challenge_id": {"bogus"}, "webauthn_assertion": {"{}"}}); code != http.StatusForbidden {
+		t.Fatalf("bogus assertion under session = %d, want 403", code)
+	}
+	for name, notes := range map[string]string{
+		"critical": "QUESTION: CRITICAL: Drop the table?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 4 — data",
+		"class 8":  "QUESTION: Rotate the root key?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 8 — credentials",
+		"class 9":  "QUESTION: Change the policy?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 9 — settings",
+	} {
+		tok := question("task-"+strings.ReplaceAll(name, " ", ""), notes)
+		if code := post("/tap/"+tok, url.Values{}); code != http.StatusOK {
+			t.Errorf("%s question with the session only = %d, want 200", name, code)
+		}
+	}
+
+	// 3. A --require-passkey card still demands its own assertion.
+	in, err := parseQuestionCardInput([]byte(`{"question":"Which sample?","options":[{"label":"Red"},{"label":"Blue"}],"class":2,"require_passkey":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, note, err := buildQuestionCard(s.fullCfg, "task-card", in, "", "", "", s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	setBead(Bead{ID: "task-card", Status: StatusNeedsMe, Notes: note})
+	ctok, _, err := mintTapTokenKind(s.secret, tapKindQuestion, "task-card", card.Hash, "1", s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := post("/tap/"+ctok, url.Values{}); code != http.StatusForbidden {
+		t.Fatalf("require-passkey card without assertion under session = %d, want 403", code)
+	}
+
+	// 4. A class 9 plan and a class 9 distill proposal go through.
+	setBead(Bead{ID: "task-hp", Status: StatusNeedsMe})
+	plan := Plan{Bead: "task-hp", Steps: []Step{{Op: "github.pr.merge", Target: "github:acme/app#1", Pre: map[string]string{"head_sha": strings.Repeat("a", 40)}, Class: 9}}}
+	digest, err := plan.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storePlan(plan, digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendPlanEvent(digest, planEvent{Kind: planChecked, At: s.now(), Class: 9, Pass: false, Why: "exceeds level"}); err != nil {
+		t.Fatal(err)
+	}
+	page := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/plan/"+digest, nil, nil, testWebAuthnSelfAddr, cookie)
+	m := regexp.MustCompile(`name="token" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
+	if m == nil {
+		t.Fatalf("plan page: %d", page.Code)
+	}
+	if code := post("/desk/plan/"+digest, url.Values{"token": {m[1]}}); code != http.StatusOK {
+		t.Fatalf("class 9 plan with the session only = %d", code)
+	}
+	if err := saveDistillStore(DistillStore{Version: distillSchemaVersion, Proposals: []DistillProposal{
+		{ID: "dp-bbbbbbbbbbbb", Kind: distillKindMemory, Status: distillStatusPending, Class: 9, Summary: "high", Action: DistillAction{MemoryKey: "k2", MemoryValue: "v2"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	page = doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/distill/dp-bbbbbbbbbbbb/dismiss", nil, nil, testWebAuthnSelfAddr, cookie)
+	m = regexp.MustCompile(`name="token" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
+	if m == nil {
+		t.Fatalf("distill page: %d", page.Code)
+	}
+	if code := post("/desk/distill/dp-bbbbbbbbbbbb/dismiss", url.Values{"token": {m[1]}, "reason": {"no"}}); code != http.StatusOK {
+		t.Fatalf("class 9 proposal with the session only = %d", code)
+	}
+
+	// 5. JSON desk mutations: level 8 with a lease, the gated
+	// /desk/actions verbs and close.
+	jsonHeaders := func() http.Header {
+		h := selfHostSameOriginHeaders()
+		h.Set("Content-Type", "application/json")
+		h.Set(tapDeskCSRFHeader, tapDeskCSRFValue)
+		return h
+	}
+	postJSON := func(path string, body any) (int, string) {
+		raw, _ := json.Marshal(body)
+		rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+path, bytes.NewReader(raw), jsonHeaders(), testWebAuthnSelfAddr, cookie)
+		return rec.Code, rec.Body.String()
+	}
+	setBead(Bead{ID: "task-1", Status: StatusInProgress})
+	s.fullCfg.Autonomy.Max = 9
+	levelBead := &Bead{ID: "task-1", Status: StatusInProgress}
+	s.autonomy = &tapAutonomyEnv{
+		env: autonomyEnv{
+			cfg:  &s.fullCfg,
+			show: func(string) (Bead, error) { return *levelBead, nil },
+			setLabel: func(_, label string, add bool) error {
+				if add {
+					levelBead.Labels = append(levelBead.Labels, label)
+				}
+				return nil
+			},
+			note:  func(string, string) error { return nil },
+			agent: func(_, _ string) (*Agent, error) { return nil, nil },
+			now:   s.now,
+		},
+		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) { return true, "", nil },
+	}
+	if code, body := postJSON("/desk/autonomy/assertion/options", map[string]any{"bead": "task-1", "action": "set", "level": 8, "lease_duration": "1h"}); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {
+		t.Fatalf("autonomy L8 options under session = %d %s", code, body)
+	}
+	if code, body := postJSON("/desk/autonomy", map[string]any{"bead": "task-1", "action": "set", "level": 8, "lease_duration": "1h"}); code != http.StatusOK {
+		t.Fatalf("autonomy L8 lease with the session only = %d %s", code, body)
+	}
+	for _, req := range []map[string]any{
+		{"verb": "MERGE", "target": "task-1", "key": "k-merge"},
+		{"verb": "SET_LEVEL", "args": map[string]string{"level": "3"}, "key": "k-lvl"},
+		{"verb": "AUTONOMY_OFF", "key": "k-off"},
+		{"verb": "AUTONOMY_ON", "key": "k-on"},
+	} {
+		if code, body := postJSON("/desk/actions/assertion/options", req); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {
+			t.Errorf("%s options under session = %d %s", req["verb"], code, body)
+		}
+		want := http.StatusOK
+		if req["verb"] == "MERGE" {
+			want = http.StatusAccepted // queued as a job
+		}
+		if code, body := postJSON("/desk/actions", req); code != want {
+			t.Errorf("%s with the session only = %d %s, want %d", req["verb"], code, body, want)
+		}
+	}
+	closed := ""
+	s.deskClose = &tapCloseEnv{
+		env: closeEnv{
+			show: func(id string) (Bead, error) {
+				if id != "task-1" || closed != "" {
+					return Bead{ID: id, Status: StatusClosed}, nil
+				}
+				return Bead{ID: id, Status: StatusInProgress}, nil
+			},
+			closeWithBy: func(id, reason, by string, _ bool) error { closed = reason; return nil },
+			note:        func(string, string) error { return nil },
+		},
+		readInbox:    func() ([]InboxItem, error) { return nil, nil },
+		archiveInbox: func([]string) (int, error) { return 0, nil },
+		clearSnooze:  func(string) error { return nil },
+	}
+	if code, _ := postJSON("/desk/close", map[string]any{"bead": "task-1", "reason": "done", "webauthn_challenge_id": "bogus", "webauthn_assertion": map[string]any{}}); code != http.StatusForbidden && code != http.StatusBadRequest {
+		t.Fatalf("close with a bogus assertion under session = %d, want refused", code)
+	}
+	if code, body := postJSON("/desk/close/assertion/options", map[string]any{"bead": "task-1", "reason": "done"}); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {
+		t.Fatalf("close options under session = %d %s", code, body)
+	}
+	if code, body := postJSON("/desk/close", map[string]any{"bead": "task-1", "reason": "done"}); code != http.StatusOK || closed != "done" {
+		t.Fatalf("close with the session only = %d %s closed=%q", code, body, closed)
+	}
+
+	// 6. A locked session is refused.
+	logout := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/auth/logout", strings.NewReader("{}"), jsonHeaders(), testWebAuthnSelfAddr, cookie)
+	if logout.Code >= 300 {
+		t.Fatalf("logout = %d", logout.Code)
+	}
+	closed = ""
+	if code, _ := postJSON("/desk/close", map[string]any{"bead": "task-1", "reason": "again"}); (code != http.StatusUnauthorized && code != http.StatusForbidden) || closed != "" {
+		t.Fatalf("locked session close = %d closed=%q, want refused", code, closed)
+	}
+	tok = question("task-q2", "QUESTION: CRITICAL: Ship later?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 9 — main")
+	if code := post("/tap/"+tok, url.Values{}); code == http.StatusOK {
+		t.Fatalf("locked session answered a question: %d", code)
 	}
 }

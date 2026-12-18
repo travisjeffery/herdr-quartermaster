@@ -271,6 +271,10 @@ func (s *tapServer) handleInboxDeskCloseAssertionOptions(w http.ResponseWriter, 
 	if s.refuseIfCloseAuthoritativeV2(w, ident, parsed.Bead) {
 		return
 	}
+	if !s.selfHostNeedsAssertion(ident, true) {
+		writeNoAssertionNeeded(w)
+		return
+	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
 		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, "self-host WebAuthn mode is not active")
@@ -362,7 +366,8 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 	}
 
 	var approvedBy *tapPasskey
-	if ident.SelfHost {
+	supplied := req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil
+	if s.selfHostMustVerify(ident, func() bool { return true }, supplied) {
 		pk, assertOK := s.verifySelfHostCloseAssertion(w, r, ident, parsed.Bead, parsed.Target, req.WebAuthnChallengeID, req.WebAuthnAssertion)
 		if !assertOK {
 			return
