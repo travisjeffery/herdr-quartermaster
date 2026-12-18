@@ -750,10 +750,6 @@ type reviewLoopEnv struct {
 	event            func(Event) error
 	journal          func(journalRecord) error
 	now              func() time.Time
-	authority        waitauthority.ApplyWait
-	fenceTerm        uint64
-	ingress          waitauthority.IngressContext
-	artifactDigest   func(revID string, r ReviewRound) string
 }
 
 func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
@@ -1777,7 +1773,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 		closed := revBead.Status == StatusClosed
 		cleanupEnforced := false
 		if !closed {
-			if env.authority == nil && env.closeBead == nil {
+			if env.closeBead == nil {
 				continue
 			}
 			var prefix string
@@ -1790,21 +1786,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 				prefix = p
 				cleanupEnforced = true
 			}
-			var closeErr error
-			if env.authority != nil {
-				artDigest := ""
-				if env.artifactDigest != nil {
-					artDigest = env.artifactDigest(revID, r)
-				} else {
-					rawRound, _ := json.Marshal(r)
-					artDigest = waitconsumer.ComputeFrozenArtifactDigest(rawRound)
-				}
-				if _, perr := waitconsumer.CloseTypedHelper(context.Background(), env.authority, env.fenceTerm, env.ingress, "reviewloop", revID, closeReason, artDigest); perr != nil {
-					closeErr = perr
-				}
-			} else {
-				closeErr = env.closeBead(revID, closeReason)
-			}
+			closeErr := env.closeBead(revID, closeReason)
 			if closeErr != nil {
 				msgs = append(msgs, fmt.Sprintf("close reviewer %s failed: %v", revID, closeErr))
 				continue
