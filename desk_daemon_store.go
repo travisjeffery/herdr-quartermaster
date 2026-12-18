@@ -163,7 +163,8 @@ type DeskInputRecord struct {
 	Attachments   []DeskAttachmentRef `json:"attachments,omitempty"`
 	ReplyTo       *DeskReplyRef       `json:"reply_to,omitempty"`
 	PayloadSHA256 string              `json:"payload_sha256"`
-	// Mode "queue" held the input until the running turn settled; empty
+	// Mode "queue" held the input until the running turn settled;
+	// "parallel" ran it in a lane of its own (desk_daemon_lanes.go); empty
 	// lets it be steered into a running turn.
 	Mode              string    `json:"mode,omitempty"`
 	State             string    `json:"state"`
@@ -183,6 +184,8 @@ type DeskInputRecord struct {
 	UncertainAt       time.Time `json:"uncertain_at,omitzero"`
 	ReconciledAt      time.Time `json:"reconciled_at,omitzero"`
 	UpdatedAt         time.Time `json:"updated_at"`
+	// Lane names the parallel lane a "parallel" input runs in.
+	Lane string `json:"lane,omitempty"`
 }
 
 // DeskUIEvent is one strictly render-only record in ui-events.jsonl.
@@ -218,6 +221,9 @@ type DeskUIEvent struct {
 	Notice       string              `json:"notice,omitempty"`
 	Provider     string              `json:"provider,omitempty"`
 	Model        string              `json:"model,omitempty"`
+	// Lane names the parallel lane an event belongs to; empty is the main
+	// lane.
+	Lane string `json:"lane,omitempty"`
 }
 
 // FormatDeskUICursor encodes a (stream_id, seq) cursor for SSE Last-Event-ID
@@ -394,7 +400,7 @@ func deskSessionHasInput(sessionFile, text string) bool {
 			return true
 		}
 		for _, mt := range messageTexts(e.Message.Content) {
-			if mt == text || ((strings.HasPrefix(mt, deskDaemonHandoffTag) || strings.HasPrefix(mt, deskDaemonCarryTag)) && strings.HasSuffix(mt, "\n\n"+text)) {
+			if mt == text || ((strings.HasPrefix(mt, deskDaemonHandoffTag) || strings.HasPrefix(mt, deskDaemonCarryTag) || strings.HasPrefix(mt, deskDaemonLanesTag)) && strings.HasSuffix(mt, "\n\n"+text)) {
 				found = true
 				return false
 			}

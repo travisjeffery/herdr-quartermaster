@@ -145,6 +145,13 @@ func (s *deskDaemon) noteHandoffOutputLocked(output string) {
 func (s *deskDaemon) noteHandoffsLocked(inputIDs []string, now time.Time) {
 	ids := s.handoff.turn
 	s.handoff.turn = nil
+	s.recordHandoffsLocked(ids, inputIDs, now)
+}
+
+// recordHandoffsLocked records delegations ids a settled turn (the main
+// lane's, or a parallel lane's) handed off, each with the request of the
+// inputs it answered. Caller holds inputMu and mu.
+func (s *deskDaemon) recordHandoffsLocked(ids, inputIDs []string, now time.Time) {
 	if !s.opts.EndTurnAtHandoff || len(ids) == 0 {
 		return
 	}

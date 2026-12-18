@@ -88,6 +88,7 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # compact_at_tokens = 0   # compact between turns past this many context tokens (0: 100000; negative: leave it to pi); unused with disposable_sessions
 # disposable_sessions = true # fresh model session after each settled turn, carrying the last 3 exchanges (false: one long session)
 # rotate_idle_seconds = 0 # wait this long after a settled turn before a disposable rotation
+# parallel_lanes = 15     # run up to this many "parallel" desk messages at once, each in its own short-lived session beside the main conversation; more wait in a parallel queue (0: off; at most 64; docs/desk-daemon.md)
 # queue_input = false     # true: hold messages sent during a turn until it ends instead of steering them into it
 # end_turn_at_handoff = true # with daemon: the desk ends its turn when it delegates and answers in a new turn once the delegation parks or finishes (false: it waits in `desk ask --wait`)
 # route_inputs = true     # answer exact `status`, `ack`, `answer`, `close` commands without a model call (false: every message goes to the model)

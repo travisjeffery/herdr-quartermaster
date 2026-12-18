@@ -86,6 +86,17 @@ A message sent while the desk is in a turn is steered into that turn: pi deliver
 
 The daemon counts a steer as delivered when pi's `queue_update` shows it has left the steering queue, and completes the input with the turn. If the turn ends first, the daemon takes the steer back with `clear_queue` and sends it as a new prompt. A steer whose fate is unknown is held as uncertain, never resent. `[desk] queue_input = true` turns steering off.
 
+## Parallel lanes
+
+The main lane runs one model session and one turn at a time, so a message about one task waits behind a long turn about another. An input submitted with mode `parallel` (`--parallel` on `desk daemon submit`, `/parallel <text>` in attach, `/parallel `, `Alt+Enter` or **Run alongside** in the Web UI) runs at once in a lane of its own instead:
+
+- **Admission:** it is admitted and persisted like any other input (`inputs/<id>.json`, with `mode: "parallel"` and its `lane`), and its events in `ui-events.jsonl` and `events.jsonl` carry the lane, so clients show one timeline. It is never routed, steered or queued behind the main lane.
+- **The lane:** a short-lived pi started with the main child's arguments, environment, working directory and AGENTS.md (so its system prompt and tools are byte-identical and share the prompt cache), plus `QM_DESK_LANE=<lane>`. Its first prompt is a lane header, the main conversation's last exchanges (as a disposable session carries them), any lane results not yet folded back, and the message. The pi is stopped once its turn settles.
+- **Cap:** at most `[desk] parallel_lanes` (default 15; `0` refuses `parallel` inputs) run at once. More wait, oldest first, in a parallel queue and start as lanes free; they never fall into the main queue. `desk daemon status` reports `parallel_running`, `parallel_queued` and `parallel_cap`.
+- **Fold-back:** when a lane's turn completes, what it was asked and its final reply (each bounded like carried exchanges) are saved in `foldback.json` and put ahead of the main lane's next prompt under `[quartermaster.desk-lanes]`, so the desk neither contradicts nor redoes them. They are dropped once pi accepts that prompt into a turn, and survive a restart until then.
+- **Per-task locks:** the main child runs with `QM_DESK_LANE=main` while lanes are on. With `QM_DESK_LANE` set, the commands that change a task (`close`, `dispatch`, `answer`, `resolve`, `resume`, `autonomy level|grant|revoke`, and the changing verbs of `task` and the `bd` shim; notes are not locked) hold an exclusive lock on `<state>/desk/locks/<task>.lock` for their whole run. One that cannot take it within 30 seconds fails with `task <id> is being changed by another desk lane; retry after it finishes`. Without `QM_DESK_LANE` (workers, the operator, the ticker) nothing is locked.
+- **Rotation and shutdown:** lanes are not part of the main lane's settled check, so a main rotation neither waits for nor stops them. Stopping the daemon stops every lane's pi and marks a lane input that had not settled uncertain. On start, a parallel input never sent goes back to the parallel queue (or is rejected if lanes have since been turned off), and one in flight or accepted is held uncertain, never resent.
+
 ## Commands answered without a model call
 
 With `[desk] route_inputs = true` (the default), four exact commands typed into the desk are answered in code, without a model call:
@@ -122,7 +133,7 @@ quartermaster desk daemon uninstall [--json]
 quartermaster desk daemon rotate [--resume] [--reason R] [--wait 30s] [--json]
 quartermaster desk daemon snapshot [--limit N] [--json]
 quartermaster desk daemon events [--stream-id ID] [--after-seq N] [--limit N] [--follow] [--json]
-quartermaster desk daemon submit --id <input_id> [--client ID] [--attach <image> ...] [--json] [text]
+quartermaster desk daemon submit --id <input_id> [--client ID] [--attach <image> ...] [--parallel|--queue] [--json] [text]
 quartermaster desk daemon wake [--through <stamp>] [--json]
 quartermaster desk daemon ack <id>... [--json]
 quartermaster desk daemon inputs [--id <input_id>] [--uncertain] [--json]
@@ -138,6 +149,7 @@ context_headroom_tokens = 0
 compact_at_tokens = 0  # 0: compact between turns past 100000 context tokens; negative: leave it to pi (only with disposable_sessions = false)
 disposable_sessions = true  # true (default): fresh model session after each settled turn, carrying the last 3 exchanges; false: one long session
 rotate_idle_seconds = 0     # wait this long after a settled turn before a disposable rotation
+parallel_lanes = 15    # run up to this many parallel inputs at once, each in its own short-lived session; 0: off (at most 64)
 queue_input = false    # true: hold messages sent during a turn until it ends (no steering)
 end_turn_at_handoff = true  # true (default): end the desk turn when it delegates and start a new one with the result; false: wait in `desk ask --wait`
 route_inputs = true    # true (default): answer status, ack, answer and close without a model call; false: every message goes to the model

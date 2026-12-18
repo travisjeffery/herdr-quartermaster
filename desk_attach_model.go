@@ -941,7 +941,7 @@ func (m *deskAttachModel) applyEvent(ev DeskUIEvent, fromSnapshot bool) {
 		m.applyInputStateEvent(ev, fromSnapshot)
 
 	case DeskUIEventTurnStart:
-		if !fromSnapshot {
+		if !fromSnapshot && ev.Lane == "" { // a parallel lane runs beside the main turn
 			m.busy = true
 			m.phase = deskDaemonPhaseBusy
 			if ev.InputID != "" {
@@ -968,7 +968,7 @@ func (m *deskAttachModel) applyEvent(ev DeskUIEvent, fromSnapshot bool) {
 		applyTurnToolEvent(turn, ev)
 
 	case DeskUIEventTurnEnd:
-		if !fromSnapshot {
+		if !fromSnapshot && ev.Lane == "" {
 			m.busy = false
 			if m.alive && m.phase == deskDaemonPhaseBusy {
 				m.phase = deskDaemonPhaseIdle
@@ -1583,6 +1583,18 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 	if cmd == "/reconcile" && len(args) > 0 && (args[0] == "copy" || args[0] == "copy-text") {
 		return m.copyUncertainText(args)
 	}
+	if cmd == "/parallel" {
+		// Run the rest of the line at once in a parallel lane of its own,
+		// beside the main conversation.
+		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.draft.Text), fields[0]))
+		if text == "" && len(m.draft.Attachments) == 0 {
+			m.setStatus("Usage: /parallel <message> runs it now in a lane of its own, beside the main conversation.", "warn")
+			return deskAttachAction{}
+		}
+		act := m.beginPromptSubmit(text)
+		act.Mode = deskInputModeParallel
+		return act
+	}
 	if cmd == "/queue" {
 		// Send the rest of the line after the running turn settles, rather
 		// than steering it into that turn.
@@ -1904,6 +1916,7 @@ const deskAttachHelpText = `Client commands (chat client only — decisions stay
   /unattach [N|all]                 remove last, Nth, or all pending image attachments (Ctrl-X)
   /status                           fetch live daemon status
   /queue <text>                     send after the current turn ends (Enter adds a message to a running turn)
+  /parallel <text>                  run it now in a parallel lane of its own, beside the main conversation
   /stop                             stop the current turn (the daemon keeps running)
   /responses [on|off|all]           toggle or set responses-only mode (default on; hides thinking & tools, Ctrl-O)
   /activity [on|off]                toggle or set full thinking & tool activity visibility (Ctrl-O)

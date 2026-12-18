@@ -2136,7 +2136,7 @@ func tickerStart(cfg Config) error {
 	cmd := exec.Command(self, "ticker", "run")
 	// The ticker serves both delegated layers: whichever layer started it,
 	// it and what it launches are neither.
-	cmd.Env = withoutLayerEnv(os.Environ())
+	cmd.Env = slices.DeleteFunc(withoutLayerEnv(os.Environ()), func(kv string) bool { return strings.HasPrefix(kv, deskLaneEnv+"=") }) // nor is it a desk lane
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	if err := cmd.Start(); err != nil {

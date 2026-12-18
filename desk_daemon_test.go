@@ -62,6 +62,7 @@ func runFakeDeskDaemonPi() int {
 		"argv":  args,
 		"pid":   os.Getpid(),
 		"layer": os.Getenv(layerEnv),
+		"lane":  os.Getenv(deskLaneEnv),
 		"fixed": fakeDeskFixedPrompt(args),
 	})
 	if f := os.Getenv("QM_DESK_FAKE_PI_FAIL_FRESH"); f != "" && arg("--session") == "" {
@@ -224,7 +225,7 @@ func runFakeDeskDaemonPi() int {
 			msg += "\n+ " + next
 		}
 		echo := msg
-		if strings.HasPrefix(msg, deskDaemonCarryTag) {
+		if strings.HasPrefix(msg, deskDaemonCarryTag) || strings.HasPrefix(msg, deskDaemonLanesTag) {
 			if i := strings.LastIndex(msg, "\n\n"); i >= 0 {
 				echo = msg[i+2:] // the operator's new message, not the carry
 			}
@@ -354,6 +355,9 @@ func runFakeDeskDaemonPi() int {
 			default:
 			}
 		}
+	}
+	if os.Getenv("QM_DESK_FAKE_PI_EOF_EXIT") == "1" {
+		os.Exit(0) // a pi that exits at EOF without finishing its turn
 	}
 	runs.Wait()
 	if d, err := time.ParseDuration(os.Getenv("QM_DESK_FAKE_PI_EXIT_DELAY")); err == nil {

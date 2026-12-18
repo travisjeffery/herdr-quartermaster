@@ -16,6 +16,11 @@
   // its id; the admitted event carries the resolved reference back, and it
   // is drawn from that. Messages sent before this carried the header and
   // quote in their text, and those are still read for the history.
+  //
+  // Parallel lanes: a message sent with mode "parallel" runs at once in a
+  // lane of its own beside the main conversation. Its events carry `lane`;
+  // its turn is an entry like any other, badged with the lane, and only the
+  // main lane's turns make the desk "busy" (what a plain message joins).
 
   const text = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
   const list = (v) => (Array.isArray(v) ? v : []);
@@ -30,7 +35,12 @@
     }).join('\n').replace(/\n{3,}/g, '\n\n').trim();
   };
 
-  const createModel = () => ({ streamID: '', lastSeq: 0, entries: [], byKey: new Map(), status: { alive: false, busy: false, phase: '' } });
+  const createModel = () => ({ streamID: '', lastSeq: 0, entries: [], byKey: new Map(), status: { alive: false, busy: false, phase: '', parallelCap: 0 } });
+
+  // The main lane is busy while one of its turns streams; lane turns run beside it.
+  const mainBusy = (m) => m.entries.some((x) => x.role === 'desk' && x.streaming && !x.lane);
+  // How many lane turns are in progress.
+  const lanesRunning = (m) => m.entries.filter((x) => x.role === 'desk' && x.streaming && x.lane).length;
 
   const entryFor = (m, key, make) => {
     let e = m.byKey.get(key);
@@ -42,7 +52,7 @@
   // the timeline with the operator's messages but are not theirs.
   const originOf = (ev) => (/^quartermaster-/.test(text(ev.client_id)) || /^(handoff|wake)-/.test(text(ev.input_id)) ? 'system' : 'you');
 
-  const deskEntry = (ev, seq) => ({ role: 'desk', turn: text(ev.turn_id), inputID: text(ev.input_id), seq, at: ev.at, parts: [], live: '' });
+  const deskEntry = (ev, seq) => ({ role: 'desk', turn: text(ev.turn_id), inputID: text(ev.input_id), lane: text(ev.lane), seq, at: ev.at, parts: [], live: '' });
 
   // Returns false when the event belongs to another stream (reload needed).
   const applyEvent = (m, ev) => {
@@ -59,6 +69,7 @@
       e.reply = sentReply(ev.reply_to);
       e.origin = originOf(ev);
       e.attachments = list(ev.attachments).map((a) => text(a?.id ?? a)).filter(Boolean);
+      e.lane = text(ev.lane);
       e.state = 'admitted';
     } else if (kind === 'input_state') {
       const e = m.byKey.get(`in:${ev.input_id}`);
@@ -70,7 +81,7 @@
       const e = entryFor(m, `turn:${ev.turn_id}`, () => deskEntry(ev, seq));
       e.streaming = true;
       e.coded = text(ev.reason) === 'handled_without_model';
-      m.status.busy = true;
+      if (!e.lane) m.status.busy = true;
     } else if (kind === 'assistant_thinking_delta') {
       const e = m.byKey.get(`turn:${ev.turn_id}`);
       if (e && e.streaming) e.thinking = true;
@@ -82,7 +93,7 @@
         e.live = e.settledLive;
         e.settledLive = '';
         e.streaming = true;
-        m.status.busy = true;
+        if (!e.lane) m.status.busy = true;
       }
       e.thinking = false;
       e.live = text(e.live) + text(ev.delta);
@@ -109,7 +120,7 @@
         if (e.live && !e.parts.length) e.parts.push(stripToolLines(e.live));
         e.live = '';
       }
-      m.status.busy = m.entries.some((x) => x.role === 'desk' && x.streaming);
+      m.status.busy = mainBusy(m);
     } else if (kind === 'session_rotated') {
       // Disposable desks rotate after every turn; only a rotation someone
       // asked for is worth a line.
@@ -124,21 +135,23 @@
     const m = createModel();
     m.streamID = text(snap?.stream_id);
     const status = snap?.status || {};
-    m.status = { alive: !!status.alive, busy: !!status.busy || status.phase === 'busy', phase: text(status.phase) };
+    m.status = { alive: !!status.alive, busy: !!status.busy || status.phase === 'busy', phase: text(status.phase), parallelCap: Number(status.parallel_cap) || 0 };
     for (const ev of list(snap?.events)) applyEvent(m, { ...ev, stream_id: m.streamID });
     m.lastSeq = Math.max(m.lastSeq, Number(snap?.last_seq) || 0);
     // A replayed turn still marked streaming is settled unless the desk says
     // it is busy on that very input.
     const active = text(status.active_input || status.in_flight_input);
+    const lanes = new Set(list(status.parallel_inputs).map(text));
     for (const e of m.entries) {
-      if (e.role === 'desk' && e.streaming && !(m.status.busy && e.inputID && e.inputID === active)) {
+      const running = e.lane ? lanes.has(e.inputID) : m.status.busy && e.inputID && e.inputID === active;
+      if (e.role === 'desk' && e.streaming && !running) {
         e.streaming = false; e.tool = ''; e.thinking = false;
         // Keep the raw text: a later delta resumes it, a final message replaces it.
         if (e.live && !e.parts.length) { e.parts.push(stripToolLines(e.live)); e.settledLive = e.live; }
         e.live = '';
       }
     }
-    m.status.busy = m.status.busy && m.entries.some((e) => e.role === 'desk' && e.streaming);
+    m.status.busy = m.status.busy && mainBusy(m);
     for (const rec of list(snap?.uncertain_inputs)) {
       const e = m.byKey.get(`in:${rec.input_id}`);
       if (e) e.state = 'uncertain';
@@ -234,16 +247,45 @@
     return `${context}: ${body}`;
   };
 
-  // What POST /desk/messages is sent for a message: its text, and the
-  // message it replies to.
-  const composeMessage = ({ body = '', context = '', reply = null } = {}) => {
+  // `/parallel <message>` (or Alt+Enter) sends a message to a lane of its
+  // own; the prefix is not part of the message.
+  const PARALLEL = /^\/parallel(?=\s|$)\s*/i;
+  const parseParallel = (raw) => {
+    const t = text(raw).trim();
+    return PARALLEL.test(t) ? { body: t.replace(PARALLEL, ''), parallel: true } : { body: t, parallel: false };
+  };
+
+  // What POST /desk/messages is sent for a message: its text, the message
+  // it replies to, and mode "parallel" for a lane of its own.
+  const composeMessage = ({ body = '', context = '', reply = null, parallel = false } = {}) => {
     const b = text(body).trim();
-    if (DESK_ROUTE.test(b)) return { text: b };
-    const out = { text: withContext(b, context) };
-    const to = replyTo(reply);
-    if (to) out.reply_to = to;
+    const out = DESK_ROUTE.test(b) ? { text: b } : { text: withContext(b, context) };
+    if (!DESK_ROUTE.test(b)) {
+      const to = replyTo(reply);
+      if (to) out.reply_to = to;
+    }
+    if (parallel) out.mode = 'parallel';
     return out;
   };
+
+  // The task a message is about: the `<id>: ` prefix the task chip adds.
+  const TASK_PREFIX = /^([A-Za-z][A-Za-z0-9_-]*(?:\.[0-9]+)*):\s/;
+  const taskOf = (raw) => text(raw).match(TASK_PREFIX)?.[1] || '';
+
+  // The task of the main lane's running turn ('' when it names none or
+  // nothing runs).
+  const runningTask = (m) => {
+    const entries = list(m?.entries);
+    let turn = null;
+    for (let i = entries.length - 1; i >= 0 && !turn; i--) if (entries[i].role === 'desk' && entries[i].streaming && !entries[i].lane) turn = entries[i];
+    if (!turn) return '';
+    const sent = m.byKey.get(`in:${turn.inputID}`);
+    return sent ? taskOf(sent.text) : '';
+  };
+
+  // Whether to offer running a message about `context` alongside the main
+  // lane: the desk is busy on something else and lanes are on.
+  const offerAlongside = (m, context) => !!(m?.status?.busy && m.status.parallelCap > 0 && text(context) && runningTask(m) !== text(context));
 
   // The entries the log shows, in order; the message cursor moves over these.
   const visibleEntries = (m, limit = 160) => list(m?.entries)
@@ -260,5 +302,6 @@
   target.qmDeskChatModel = Object.freeze({
     createModel, applyEvent, applySnapshot, stripToolLines, withContext, composeMessage, excerpt, decodeReply, bodyOf,
     entryText, refOf, keyOfRef, replyOf, replyTarget, visibleEntries, lastDeskEntry,
+    parseParallel, taskOf, runningTask, offerAlongside, lanesRunning,
   });
 })(typeof globalThis === 'undefined' ? this : globalThis);

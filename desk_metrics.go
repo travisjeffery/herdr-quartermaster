@@ -412,11 +412,14 @@ func parseDeskTranscriptLine(line []byte, from time.Time) (deskTranscriptEvent, 
 	if !ok {
 		var h struct {
 			Q struct {
-				At time.Time `json:"at"`
+				At   time.Time `json:"at"`
+				Lane string    `json:"lane"`
 			} `json:"_quartermaster"`
 			Type string `json:"type"`
 		}
-		if json.Unmarshal(line, &h) != nil || h.Q.At.IsZero() {
+		// A parallel lane's records (desk_daemon_lanes.go) overlap the
+		// main lane's; the timings are the main lane's.
+		if json.Unmarshal(line, &h) != nil || h.Q.At.IsZero() || h.Q.Lane != "" {
 			return deskTranscriptEvent{}, false
 		}
 		at, typ = h.Q.At, h.Type

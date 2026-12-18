@@ -56,8 +56,8 @@ type DeskDaemonRequest struct {
 	IDs           []string `json:"ids,omitempty"`
 	Decision      string   `json:"decision,omitempty"`
 	Note          string   `json:"note,omitempty"`
-	// Mode is a submitted input's mode: "queue" or empty (steer into a
-	// running turn).
+	// Mode is a submitted input's mode: "queue", "parallel" (its own lane,
+	// desk_daemon_lanes.go) or empty (steer into a running turn).
 	Mode string `json:"mode,omitempty"`
 	// ReplyTo is a submitted input's reply reference, sent only under
 	// submit_reply.
@@ -135,8 +135,9 @@ type DeskSubmitInput struct {
 	AttachmentIDs []string `json:"attachment_ids,omitempty"`
 	// ReplyTo names the earlier timeline message this input replies to.
 	ReplyTo *DeskReplyTo `json:"reply_to,omitempty"`
-	// Mode "queue" waits for the running turn to settle; empty steers the
-	// input into a running turn.
+	// Mode "queue" waits for the running turn to settle; "parallel" runs it
+	// at once in a parallel lane of its own; empty steers the input into a
+	// running turn.
 	Mode string `json:"mode,omitempty"`
 }
 

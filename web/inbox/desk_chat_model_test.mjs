@@ -223,3 +223,73 @@ test('tool lines are stripped outside code fences only', () => {
   const c = load();
   assert.equal(c.stripToolLines('[tool call: bash]\nDone.\n```\n[tool call: kept]\n```'), 'Done.\n```\n[tool call: kept]\n```');
 });
+
+test('a parallel lane turn streams beside the main turn without making the desk busy', () => {
+  const c = load();
+  const m = c.createModel();
+  c.applyEvent(m, ev(1, 'input_admitted', { input_id: 'web-1', text: 't-a: deploy it' }));
+  c.applyEvent(m, ev(2, 'turn_start', { turn_id: 'turn-main', input_id: 'web-1' }));
+  c.applyEvent(m, ev(3, 'input_admitted', { input_id: 'web-2', lane: 'lane-abcd1234', text: 't-b: check it' }));
+  c.applyEvent(m, ev(4, 'turn_start', { turn_id: 'turn-lane', input_id: 'web-2', lane: 'lane-abcd1234' }));
+  c.applyEvent(m, ev(5, 'tool_start', { turn_id: 'turn-lane', lane: 'lane-abcd1234', tool_summary: 'quartermaster show t-b' }));
+  c.applyEvent(m, ev(6, 'tool_start', { turn_id: 'turn-main', tool_summary: 'quartermaster dispatch t-a' }));
+  // Each turn keeps its own working line.
+  assert.equal(m.byKey.get('turn:turn-lane').tool, 'quartermaster show t-b');
+  assert.equal(m.byKey.get('turn:turn-main').tool, 'quartermaster dispatch t-a');
+  assert.equal(m.byKey.get('turn:turn-lane').lane, 'lane-abcd1234');
+  assert.equal(m.byKey.get('in:web-2').lane, 'lane-abcd1234');
+  assert.equal(c.lanesRunning(m), 1);
+  c.applyEvent(m, ev(7, 'turn_end', { turn_id: 'turn-main' }));
+  assert.equal(m.status.busy, false, 'a running lane does not keep the main lane busy');
+  assert.equal(m.byKey.get('turn:turn-lane').streaming, true);
+  c.applyEvent(m, ev(8, 'turn_start', { turn_id: 'turn-lane2', input_id: 'web-3', lane: 'lane-ffff0000' }));
+  assert.equal(m.status.busy, false);
+  assert.equal(c.lanesRunning(m), 2);
+});
+
+test('a snapshot keeps running lane turns streaming and settles stale ones', () => {
+  const c = load();
+  const m = c.applySnapshot({
+    stream_id: 's1',
+    last_seq: 4,
+    status: { alive: true, busy: false, phase: 'idle', parallel_cap: 15, parallel_inputs: ['web-2'] },
+    events: [
+      ev(1, 'turn_start', { turn_id: 'turn-a', input_id: 'web-2', lane: 'lane-1' }),
+      ev(2, 'assistant_text_delta', { turn_id: 'turn-a', input_id: 'web-2', lane: 'lane-1', delta: 'looking' }),
+      ev(3, 'turn_start', { turn_id: 'turn-b', input_id: 'web-3', lane: 'lane-2' }),
+      ev(4, 'assistant_text_delta', { turn_id: 'turn-b', input_id: 'web-3', lane: 'lane-2', delta: 'done' }),
+    ],
+  });
+  assert.equal(m.byKey.get('turn:turn-a').streaming, true);
+  assert.equal(m.byKey.get('turn:turn-b').streaming, false);
+  assert.equal(m.status.busy, false);
+  assert.equal(m.status.parallelCap, 15);
+});
+
+test('/parallel and mode parallel compose a lane message', () => {
+  const c = load();
+  assert.deepEqual(plain(c.parseParallel('/parallel  check t-b')), { body: 'check t-b', parallel: true });
+  assert.deepEqual(plain(c.parseParallel('/PARALLEL')), { body: '', parallel: true });
+  assert.deepEqual(plain(c.parseParallel('/parallels are fun')), { body: '/parallels are fun', parallel: false });
+  assert.deepEqual(plain(c.composeMessage({ body: 'check it', context: 't-b', parallel: true })), { text: 't-b: check it', mode: 'parallel' });
+  assert.deepEqual(plain(c.composeMessage({ body: 'check it', context: 't-b' })), { text: 't-b: check it' });
+  assert.deepEqual(plain(c.composeMessage({ body: 'status', parallel: true })), { text: 'status', mode: 'parallel' });
+});
+
+test('run alongside is offered only while busy on another task', () => {
+  const c = load();
+  const m = c.createModel();
+  m.status.parallelCap = 15;
+  assert.equal(c.offerAlongside(m, 't-b'), false, 'idle');
+  c.applyEvent(m, ev(1, 'input_admitted', { input_id: 'web-1', text: 't-a: deploy it' }));
+  c.applyEvent(m, ev(2, 'turn_start', { turn_id: 'turn-main', input_id: 'web-1' }));
+  assert.equal(c.runningTask(m), 't-a');
+  assert.equal(c.offerAlongside(m, 't-b'), true);
+  assert.equal(c.offerAlongside(m, 't-a'), false, 'same task joins the turn');
+  assert.equal(c.offerAlongside(m, ''), false, 'no task');
+  m.status.parallelCap = 0;
+  assert.equal(c.offerAlongside(m, 't-b'), false, 'lanes off');
+  m.status.parallelCap = 15;
+  c.applyEvent(m, ev(3, 'turn_end', { turn_id: 'turn-main' }));
+  assert.equal(c.offerAlongside(m, 't-b'), false, 'idle again');
+});
