@@ -171,6 +171,12 @@ func isExcludedShimPath(bin string, excludedDirs []string) bool {
 // child can locate quartermaster, pi, node, mise shims, and core CLI tools
 // without baking quartermaster's own worker shim directories into PATH.
 func deskDaemonSearchPathOn(p platformEnv, qmBin string, lookPath func(string) (string, error), shims string) []string {
+	return serviceSearchPathOn(p, qmBin, lookPath, shims, nil)
+}
+
+// serviceSearchPathOn is deskDaemonSearchPathOn for a service that also runs
+// the extra tools: their directories join the PATH the same way.
+func serviceSearchPathOn(p platformEnv, qmBin string, lookPath func(string) (string, error), shims string, extra []string) []string {
 	p = p.withDefaults()
 	if lookPath == nil {
 		lookPath = p.lookPath
@@ -181,6 +187,7 @@ func deskDaemonSearchPathOn(p platformEnv, qmBin string, lookPath func(string) (
 		tools = []string{"pi", "node", "bd", "gh", "herdr", "osascript", "git"}
 		defaults = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
 	}
+	tools = append(tools, extra...)
 	excluded := deskDaemonExcludedShimDirs(p)
 
 	var dirs []string
@@ -221,13 +228,21 @@ func deskDaemonHasPi(lookPath func(string) (string, error), shims string) bool {
 }
 
 func deskDaemonDropIn(p platformEnv, cfg Config, qmBin string, searchPath []string) (string, error) {
+	return serviceDropIn(p, cfg, "desk daemon install", qmBin, "desk daemon serve-desk", searchPath)
+}
+
+// serviceDropIn is a supervised unit's machine-specific part, written by
+// `quartermaster <by>`: the store and directory environment the installing
+// shell resolved, a PATH, and an ExecStart running the installed binary with
+// args.
+func serviceDropIn(p platformEnv, cfg Config, by, qmBin, args string, searchPath []string) (string, error) {
 	p = p.withDefaults()
 	backend, err := cfg.resolvedStoreBackend(p.getenv)
 	if err != nil {
 		return "", err
 	}
 	var s strings.Builder
-	s.WriteString("# Written by `quartermaster desk daemon install`; run it again to refresh.\n")
+	fmt.Fprintf(&s, "# Written by `quartermaster %s`; run it again to refresh.\n", by)
 	s.WriteString("[Service]\n")
 
 	if backend != storeBackendPG {
@@ -271,11 +286,17 @@ func deskDaemonDropIn(p platformEnv, cfg Config, qmBin string, searchPath []stri
 		return "", err
 	}
 	s.WriteString("ExecStart=\n")
-	fmt.Fprintf(&s, "ExecStart=%s desk daemon serve-desk\n", execBin)
+	fmt.Fprintf(&s, "ExecStart=%s %s\n", execBin, args)
 	return s.String(), nil
 }
 
 func renderDeskDaemonLaunchAgentPlist(p platformEnv, cfg Config, qmBin string, searchPath []string, logPath string) ([]byte, error) {
+	return renderServiceLaunchAgentPlist(p, cfg, launchdDeskDaemonTmpl, launchdDeskDaemonLabel, qmBin, searchPath, logPath)
+}
+
+// renderServiceLaunchAgentPlist renders the LaunchAgent template tmplName for
+// label with the environment serviceDropIn gives a systemd unit.
+func renderServiceLaunchAgentPlist(p platformEnv, cfg Config, tmplName, label, qmBin string, searchPath []string, logPath string) ([]byte, error) {
 	p = p.withDefaults()
 	backend, err := cfg.resolvedStoreBackend(p.getenv)
 	if err != nil {
@@ -286,7 +307,7 @@ func renderDeskDaemonLaunchAgentPlist(p platformEnv, cfg Config, qmBin string, s
 		beadsDir = strings.TrimSpace(cfg.BeadsDir)
 	}
 	data := deskDaemonLaunchdPlistData{
-		Label:     launchdDeskDaemonLabel,
+		Label:     label,
 		Binary:    qmBin,
 		BeadsDir:  beadsDir,
 		ConfigEnv: strings.TrimSpace(p.getenv("QUARTERMASTER_CONFIG_DIR")),
@@ -308,11 +329,11 @@ func renderDeskDaemonLaunchAgentPlist(p platformEnv, cfg Config, qmBin string, s
 			return nil, err
 		}
 	}
-	raw, err := launchdTemplates.ReadFile("launchd/" + launchdDeskDaemonTmpl)
+	raw, err := launchdTemplates.ReadFile("launchd/" + tmplName)
 	if err != nil {
 		return nil, err
 	}
-	tmpl, err := template.New(launchdDeskDaemonTmpl).Funcs(template.FuncMap{"xml": xmlEscape}).Parse(string(raw))
+	tmpl, err := template.New(tmplName).Funcs(template.FuncMap{"xml": xmlEscape}).Parse(string(raw))
 	if err != nil {
 		return nil, err
 	}

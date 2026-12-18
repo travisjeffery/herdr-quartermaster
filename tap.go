@@ -1752,10 +1752,13 @@ func tapInboxURL(cfg Config) (string, error) {
 	return strings.TrimSuffix(u, "/desk") + "/inbox", nil
 }
 
+// tapSubcommands are what tapCmd takes.
+var tapSubcommands = map[string]bool{"links": true, "url": true, "serve": true, "passkey": true}
+
 // tapCmd is `quartermaster tap links|url|serve|passkey`.
 func tapCmd(cfg Config, env promptEnv, pos []string) error {
 	if len(pos) == 0 {
-		return errors.New("usage: quartermaster tap links <bead> | quartermaster tap url | quartermaster tap serve | quartermaster tap passkey <enroll|list|revoke>")
+		return errors.New("usage: quartermaster tap links <bead> | quartermaster tap url | quartermaster tap serve | quartermaster tap passkey <enroll|list|revoke> | quartermaster tap service <install|uninstall|status>")
 	}
 	switch pos[0] {
 	case "links":
@@ -1782,6 +1785,14 @@ func tapCmd(cfg Config, env promptEnv, pos []string) error {
 		if len(pos) != 1 {
 			return errors.New("usage: quartermaster tap serve")
 		}
+		if why := tapServiceIdleReason(cfg, os.Getenv); why != "" {
+			// Under the tap service a failed start is retried every few
+			// seconds for good, and while the config says the service has
+			// nothing to serve no retry can succeed. A clean exit leaves
+			// it stopped until it is started again (supervised_service.go).
+			fmt.Fprintf(os.Stderr, "quartermaster: %s, so the service stops; fix [tap] and run `%s tap service install` again\n", why, toolName)
+			return nil
+		}
 		ln, err := startTapServerWithConfig(cfg, env, liveTapInboxEnv(cfg, newHerdr().on(cfg.coordSocket())), func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, "quartermaster: "+format+"\n", args...)
 		})
@@ -1791,11 +1802,14 @@ func tapCmd(cfg Config, env promptEnv, pos []string) error {
 		defer ln.Close()
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-		<-sig // the ticker runs this itself when [tap] is on; serve is for a staged run
+		// The ticker runs this itself when [tap] is on. serve is for a staged
+		// run, and what the tap service runs once [tap] standalone takes the
+		// server out of the ticker (supervised_service.go).
+		<-sig
 		return nil
 	case "passkey":
 		return tapPasskeyCmd(cfg, pos[1:], os.Stdin, os.Stdout, os.Stderr)
 	default:
-		return fmt.Errorf("unknown tap command %q (links, url, serve, or passkey)", pos[0])
+		return fmt.Errorf("unknown tap command %q (links, url, serve, passkey, or service)", pos[0])
 	}
 }

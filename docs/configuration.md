@@ -155,6 +155,8 @@ dispatches = 5            # coordinator dispatches, all beads
 enabled = false
 devices = ["my-phone"]    # Tailscale node names allowed to tap; anything else is refused
 # port = 8642             # bound to this machine's Tailscale address only
+# standalone = false      # true: the ticker leaves the web server to its own service
+                          # (`quartermaster tap service install`); read when the ticker starts
 
 [verifier]                # `quartermaster close`'s read-only check (docs/verifier.md)
 max_rounds = 2            # fails in a row before the bead goes to needs_me

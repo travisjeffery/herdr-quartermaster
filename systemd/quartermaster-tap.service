@@ -1,0 +1,29 @@
+# Installed by `quartermaster tap service install`, which also writes a drop-in
+# (quartermaster-tap.service.d/quartermaster.conf) with the resolved binary
+# path, environment variables, and PATH.
+[Unit]
+Description=quartermaster: tap and desk web server
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/approval-taps.md#running-the-web-server-as-its-own-service
+After=quartermaster-postgres.service
+# `tap serve` exits when the tailnet address is not up yet or the ticker still
+# holds the port during a switch to standalone: keep retrying, never give up.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/quartermaster tap serve
+# Not after a stop: `tap serve` exits 0 on SIGTERM. Nor when [tap] has
+# enabled = false or standalone = false: under this variable `tap serve` then
+# exits 0 rather than fail every 5s for as long as the config says the
+# service has nothing to serve.
+Restart=on-failure
+RestartSec=5s
+Environment=QUARTERMASTER_TAP_SUPERVISED=1
+# An answer given on /desk to a stopped headless worker resumes it as a
+# detached child of this server. It lands in this unit's control group, and
+# the default KillMode=control-group would kill it whenever the web server
+# stops or restarts. Only the server itself is signalled.
+KillMode=process
+
+[Install]
+WantedBy=default.target

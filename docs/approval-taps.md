@@ -23,6 +23,8 @@ see "Devices must be human-only" below.
 
 With `[tap]` on, the ticker also serves a small HTTP endpoint bound to this
 machine's Tailscale IPv4 address (never `0.0.0.0`; no tailnet, no listener).
+With `standalone = true` the same server runs as its own supervised service
+instead; see "Running the web server as its own service" below.
 
 The links it hands out name this machine by its Tailscale MagicDNS name —
 `Self.DNSName` from `tailscale status`, trailing dot trimmed, for example
@@ -410,7 +412,10 @@ What static config cannot establish:
   any load has checked it. Add devices with the ticker stopped
   (`quartermaster ticker stop`, edit, `quartermaster ticker start`): every
   config load, the ticker's included, refuses a list that names a worker
-  host's node, so the tap never starts with it.
+  host's node, so the tap never starts with it. With `standalone = true` the
+  server is its own process, so stop that one instead (`systemctl --user stop
+  quartermaster-tap.service`, edit, `systemctl --user start
+  quartermaster-tap.service`).
 
 ## Transport decision
 
@@ -721,10 +726,101 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   in bead notes and `journal.jsonl`, for example:
   `PROMPT ANSWERED: 1 Yes ... by TJ via tap (device workstation, passkey Bitwarden [a1b2c3d4e5])`.
 
+## Running the web server as its own service
+
+By default the tap server lives inside the ticker, so restarting the web UI
+restarts the automation loop, and the reverse. `standalone = true` separates
+them: the ticker leaves the listener alone, and a supervised user service
+runs `quartermaster tap serve`.
+
+```toml
+[tap]
+enabled = true
+standalone = true
+```
+
+To switch a running machine over:
+
+```sh
+# 1. set `standalone = true` under [tap] in config.toml
+quartermaster tap service install    # refuses unless enabled and standalone are both true
+quartermaster ticker stop            # the running ticker read the old value and still holds the listener
+quartermaster ticker start
+quartermaster tap service status
+```
+
+The service retries every 5 seconds until the listener is free, so the order
+of the install and the ticker restart does not matter. From then on, restart
+the web server alone with `systemctl --user restart quartermaster-tap.service`
+(or by running `quartermaster tap service install` again, on either
+platform), for instance after installing a new build; the ticker and its
+workers are not touched. To switch back:
+
+```sh
+quartermaster tap service uninstall
+# set `standalone = false` (or delete the line), then
+quartermaster ticker stop
+quartermaster ticker start
+```
+
+`install` refuses unless `[tap]` has both `enabled = true` and
+`standalone = true`, so there are never two servers fighting for the
+listener. `status` reports whether the service is installed and active and
+whether the config agrees with it, and warns when it does not: the service
+installed with `standalone = false` (the ticker would start a second server),
+or `standalone = true` with no service (nothing serves `/desk`).
+
+- **Linux (`systemd --user`):** writes
+  `~/.config/systemd/user/quartermaster-tap.service` and a
+  `quartermaster-tap.service.d/quartermaster.conf` drop-in, then enables and
+  restarts the unit (`--no-start` only writes the files). The unit has
+  `Restart=on-failure` with `RestartSec=5s` and no start limit, so a tailnet
+  that comes up late, or a port still held, is retried until it works rather
+  than logged once and given up on. `tap serve` exits 0 on `SIGTERM`, so a
+  stop stays stopped. With `[tap] enabled = false` or `standalone = false`
+  the service's `tap serve` logs that it has nothing to serve and exits 0 as
+  well, so the unit stops instead of failing every 5 seconds or fighting the
+  ticker for the listener; after fixing `[tap]`, start it again with
+  `quartermaster tap service install`. Logs go to the journal
+  (`journalctl --user -u quartermaster-tap -f`), no longer to `ticker.log`.
+  Run `loginctl enable-linger "$USER"` to keep it up across logouts.
+- **macOS (`launchd`):** writes and loads
+  `~/Library/LaunchAgents/com.travisjeffery.quartermaster.tap.plist`
+  (`KeepAlive.SuccessfulExit = false`, `ThrottleInterval = 5`), logging to
+  `~/Library/Logs/quartermaster-tap.log`.
+- **Workers it resumes outlive it.** An answer given on `/desk` to a stopped
+  headless worker resumes that worker as a detached child of the server. The
+  unit therefore sets `KillMode=process` (the LaunchAgent,
+  `AbandonProcessGroup`), so restarting the web server never kills a worker.
+- **Environment.** The server, and a worker it resumes, runs with the
+  service's environment, not your shell's: the `PATH` and the `BEADS_DIR`,
+  `QUARTERMASTER_CONFIG_DIR`, `QUARTERMASTER_STATE_DIR` and
+  `QUARTERMASTER_STORE` values that `install` recorded, exactly as described
+  for the [ticker service](commands.md#running-the-ticker-as-a-service). Run
+  `quartermaster tap service install` again to refresh them.
+
+What does not change: it is the same server, with the same routes,
+authentication and headers. It still re-reads `[tap]` from `config.toml` each
+time it authenticates a request (a removed device or `enabled = false` takes
+effect at once, with no restart of anything), still checks the signing secret
+on disk every time, and the ticker still mints the links it puts in inbox
+events from that same secret. The two processes share nothing in memory: everything `/desk`
+shows comes from the task store and the state directory, at most as stale as
+its 3-second snapshot cache, as it already was. On the file store a `/v1`
+long-poll or event stream notices an event the ticker wrote on its next poll
+(15 ms, or the 2-second stream tick) instead of being woken in-process; on
+PostgreSQL both are woken by `LISTEN` as before. Settings outside the live
+`[tap]` policy (`port`, `tls`, and the rest of `config.toml`) are read when
+the server starts, as they were when the ticker started: restart
+`quartermaster-tap.service` after changing them, and after deleting the
+signing secret, wherever this page says to restart the ticker for the
+server's sake.
+
 ## Rollback and failure modes
 
 - **Off switch:** set `[tap] enabled = false` (or delete the section) and
-  restart the ticker. No listener, no `/inbox` or `/desk`, no links minted, and
+  restart the ticker (with `standalone = true`, run `quartermaster tap service
+  uninstall` instead). No listener, no `/inbox` or `/desk`, no links minted, and
   `quartermaster tap links` / `quartermaster tap url` refuse. Outstanding
   links die with the listener.
 - **Disable self-host WebAuthn or TLS independently:** set
@@ -740,7 +836,8 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   every outstanding link's signature stops verifying. A new key is made on
   next use.
 - **Ticker keeps ticking:** a tap bind failure (Tailscale down, port taken)
-  is logged once at ticker start and the ticker runs without taps.
+  is logged once at ticker start and the ticker runs without taps. With
+  `standalone = true` the service retries every 5 seconds instead.
 - **Phone off the tailnet** (VPN off, another tailnet): links simply do not
   connect. Nothing falls back to a public address.
 - **Phone not using Tailscale DNS:** the MagicDNS name does not resolve on
