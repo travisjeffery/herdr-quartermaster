@@ -8,50 +8,54 @@ import (
 	"strconv"
 )
 
-// Desk HQ is the operator's single page for the three jobs the desk serves:
-// deciding what only a human can decide, tracking work through tasks, and
-// catching up on what changed. It renders no data server-side: the page
-// shell loads /desk.json and the task-updates feed, and answers through the
-// same signed decision routes, passkey binder and autonomy endpoint as /desk.
+// The desk is the operator's one page: a navigator of what needs them and
+// every open task, a focus pane for the selected item with its actions, and
+// the conversation with the desk agent. It renders no data server-side: the
+// shell loads /desk.json, the task-updates feed, the live sessions stream
+// and /desk/tasks/<id>.json, and answers through the same signed decision
+// routes, passkey binder and autonomy endpoint as the standalone pages.
 
-//go:embed web/inbox/hq.html
-var deskHQHTML string
+//go:embed web/inbox/desk.html
+var deskAppHTML string
 
-//go:embed web/inbox/hq.css
-var deskHQCSS string
+//go:embed web/inbox/desk.css
+var deskAppCSS string
 
-//go:embed web/inbox/hq.js
-var deskHQJS string
+//go:embed web/inbox/desk_model.js
+var deskModelJS string
 
-//go:embed web/inbox/backlog_decision.js
-var backlogDecisionJS string
+//go:embed web/inbox/desk_chat_model.js
+var deskChatModelJS string
 
-//go:embed web/inbox/hq_chat.js
-var deskHQChatJS string
+//go:embed web/inbox/desk_chat.js
+var deskChatJS string
 
-var deskHQTmpl = template.Must(template.New("hq").Parse(deskHQHTML))
+//go:embed web/inbox/desk_app.js
+var deskAppJS string
 
-func deskHQInlineJS() template.JS {
-	// Shared helpers first: task links, the autonomy passkey helpers, the
-	// decision sheet (which binds passkey forms through webauthn.js), then
-	// the page itself.
+var deskAppTmpl = template.Must(template.New("desk").Parse(deskAppHTML))
+
+func deskAppInlineJS() template.JS {
+	// Shared helpers first (Markdown, task links, the autonomy and passkey
+	// helpers), then the pure models, the chat pane, and the page itself.
 	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" +
 		tapInboxEmbeddedTaskLinksJS + "\n" +
 		tapInboxEmbeddedAutonomyMenuJS + "\n" +
-		backlogDecisionJS + "\n" +
 		tapWebAuthnEmbeddedJS + "\n" +
-		deskHQChatJS + "\n" +
-		deskHQJS)
+		deskModelJS + "\n" +
+		deskChatModelJS + "\n" +
+		deskChatJS + "\n" +
+		deskAppJS)
 }
 
-func (s *tapServer) handleDeskHQ(w http.ResponseWriter, r *http.Request) {
+func (s *tapServer) handleDeskApp(w http.ResponseWriter, r *http.Request) {
 	ident, ok := s.requireDeskAuth(w, r, false)
 	if !ok {
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
-		s.refuse(w, http.StatusMethodNotAllowed, "", "desk HQ is read-only (GET only)")
+		s.refuse(w, http.StatusMethodNotAllowed, "", "the desk page is read-only (GET only)")
 		return
 	}
 	nonce := newTapCSPNonce()
@@ -66,15 +70,15 @@ func (s *tapServer) handleDeskHQ(w http.ResponseWriter, r *http.Request) {
 	}{
 		CSPNonce:     nonce,
 		MetaCSP:      tapInboxMetaCSP(nonce),
-		InlineCSS:    template.CSS(string(tapInboxInlineCSS()) + "\n" + deskHQCSS),
-		InlineJS:     deskHQInlineJS(),
+		InlineCSS:    template.CSS(deskAppCSS),
+		InlineJS:     deskAppInlineJS(),
 		Device:       ident.Device,
 		SelfHost:     ident.SelfHost,
 		PasskeyLabel: ident.PasskeyLabel,
 	}
 	var buf bytes.Buffer
-	if err := deskHQTmpl.Execute(&buf, data); err != nil {
-		s.logf("tap: render desk hq: %v", err)
+	if err := deskAppTmpl.Execute(&buf, data); err != nil {
+		s.logf("tap: render desk: %v", err)
 		tapPage(w, http.StatusInternalServerError, "Desk error", "Could not render the desk page.")
 		return
 	}
@@ -90,7 +94,7 @@ func (s *tapServer) handleDeskHQ(w http.ResponseWriter, r *http.Request) {
 			payload = gz
 			w.Header().Set("Content-Encoding", "gzip")
 		} else {
-			s.logf("tap: gzip desk hq: %v", err)
+			s.logf("tap: gzip desk: %v", err)
 		}
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))

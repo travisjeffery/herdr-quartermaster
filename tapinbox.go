@@ -806,13 +806,13 @@ func (s *tapServer) handleInboxSubpath(w http.ResponseWriter, r *http.Request) {
 	tapPage(w, http.StatusNotFound, "Nothing here", "No page exists at this path.")
 }
 
-// handleDesk serves Desk HQ, the operator's one page for deciding, tracking
-// work, catching up and talking to the desk agent.
+// handleDesk serves the desk: the operator's one page for clearing decisions,
+// tracking work by task and talking to the desk agent.
 func (s *tapServer) handleDesk(w http.ResponseWriter, r *http.Request) {
-	s.handleDeskHQ(w, r)
+	s.handleDeskApp(w, r)
 }
 
-// handleDeskHQRedirect keeps the interim /desk/hq address working.
+// handleDeskHQRedirect keeps the old /desk/hq address working.
 func (s *tapServer) handleDeskHQRedirect(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireDeskAuth(w, r, false); !ok {
 		return

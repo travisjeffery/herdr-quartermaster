@@ -1,0 +1,230 @@
+((root) => {
+  'use strict';
+
+  // Desk chat model: the pure reducer behind the conversation with the desk
+  // agent, and the codec for replying to one specific message.
+  //
+  // Protocol: /desk/snapshot for the tail, then SSE /desk/events from its
+  // cursor. Events are deduplicated by seq, and an assistant_message replaces
+  // the streamed deltas of the same turn.
+  //
+  // Replies are carried in the message text itself, as a short header and a
+  // Markdown quote. The desk runs disposable model sessions that only carry
+  // the last few exchanges, so a bare "reply to message N" would point at
+  // something the model can no longer see; the quote is the context. It also
+  // means every other client (the terminal desk, the durable timeline) shows
+  // a reply as readable text with no protocol change.
+
+  const text = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+  const list = (v) => (Array.isArray(v) ? v : []);
+
+  const TOOL_LINE = /^\s*\[tool call: [^\]]*\]\s*$/;
+  // Drop the daemon's "[tool call: …]" lines outside code fences.
+  const stripToolLines = (s) => {
+    let fence = false;
+    return text(s).split('\n').filter((line) => {
+      if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+      return fence || !TOOL_LINE.test(line);
+    }).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  };
+
+  const createModel = () => ({ streamID: '', lastSeq: 0, entries: [], byKey: new Map(), status: { alive: false, busy: false, phase: '' } });
+
+  const entryFor = (m, key, make) => {
+    let e = m.byKey.get(key);
+    if (!e) { e = make(); e.key = key; m.byKey.set(key, e); m.entries.push(e); }
+    return e;
+  };
+
+  // Inputs the system admits on its own (delegation results, wakeups) share
+  // the timeline with the operator's messages but are not theirs.
+  const originOf = (ev) => (/^quartermaster-/.test(text(ev.client_id)) || /^(handoff|wake)-/.test(text(ev.input_id)) ? 'system' : 'you');
+
+  const deskEntry = (ev, seq) => ({ role: 'desk', turn: text(ev.turn_id), inputID: text(ev.input_id), seq, at: ev.at, parts: [], live: '' });
+
+  // Returns false when the event belongs to another stream (reload needed).
+  const applyEvent = (m, ev) => {
+    if (!ev || typeof ev !== 'object') return true;
+    const seq = Number(ev.seq) || 0;
+    if (m.streamID && ev.stream_id && ev.stream_id !== m.streamID) return false;
+    if (seq && seq <= m.lastSeq) return true;
+    if (ev.stream_id) m.streamID = ev.stream_id;
+    if (seq) m.lastSeq = seq;
+    const kind = text(ev.kind);
+    if (kind === 'input_admitted') {
+      const e = entryFor(m, `in:${ev.input_id}`, () => ({ role: 'user', inputID: text(ev.input_id), seq, at: ev.at }));
+      e.text = text(ev.text);
+      e.origin = originOf(ev);
+      e.attachments = list(ev.attachments).map((a) => text(a?.id ?? a)).filter(Boolean);
+      e.state = 'admitted';
+    } else if (kind === 'input_state') {
+      const e = m.byKey.get(`in:${ev.input_id}`);
+      if (e) { e.state = text(ev.input_state); e.notice = text(ev.notice || ev.reason); }
+      if (ev.input_state === 'uncertain' || ev.input_state === 'rejected') {
+        for (const t of m.entries) if (t.role === 'desk' && t.inputID === ev.input_id) { t.streaming = false; t.tool = ''; t.thinking = false; }
+      }
+    } else if (kind === 'turn_start') {
+      const e = entryFor(m, `turn:${ev.turn_id}`, () => deskEntry(ev, seq));
+      e.streaming = true;
+      e.coded = text(ev.reason) === 'handled_without_model';
+      m.status.busy = true;
+    } else if (kind === 'assistant_thinking_delta') {
+      const e = m.byKey.get(`turn:${ev.turn_id}`);
+      if (e && e.streaming) e.thinking = true;
+    } else if (kind === 'assistant_text_delta') {
+      const e = entryFor(m, `turn:${ev.turn_id}`, () => ({ ...deskEntry(ev, seq), streaming: true }));
+      if (e.settledLive) {
+        // The snapshot settled this turn too early; it is still streaming.
+        e.parts.pop();
+        e.live = e.settledLive;
+        e.settledLive = '';
+        e.streaming = true;
+        m.status.busy = true;
+      }
+      e.thinking = false;
+      e.live = text(e.live) + text(ev.delta);
+    } else if (kind === 'assistant_message') {
+      const e = entryFor(m, `turn:${ev.turn_id}`, () => deskEntry(ev, seq));
+      // The final text replaces any streamed text the snapshot settled.
+      if (e.settledLive) { e.parts = []; e.settledLive = ''; }
+      const body = stripToolLines(ev.text);
+      if (body) e.parts.push(body);
+      e.live = '';
+      e.thinking = false;
+      if (ev.model) e.model = text(ev.model);
+      if (ev.error) e.error = true;
+    } else if (kind === 'tool_start' || kind === 'tool_update') {
+      const e = m.byKey.get(`turn:${ev.turn_id}`);
+      if (e) { e.tool = text(ev.tool_summary) || text(ev.tool_name); e.thinking = false; }
+    } else if (kind === 'tool_end') {
+      const e = m.byKey.get(`turn:${ev.turn_id}`);
+      if (e) e.tool = '';
+    } else if (kind === 'turn_end') {
+      const e = m.byKey.get(`turn:${ev.turn_id}`);
+      if (e) {
+        e.streaming = false; e.tool = ''; e.thinking = false;
+        if (e.live && !e.parts.length) e.parts.push(stripToolLines(e.live));
+        e.live = '';
+      }
+      m.status.busy = m.entries.some((x) => x.role === 'desk' && x.streaming);
+    } else if (kind === 'session_rotated') {
+      // Disposable desks rotate after every turn; only a rotation someone
+      // asked for is worth a line.
+      if (text(ev.reason) !== 'disposable') entryFor(m, `sys:${seq}`, () => ({ role: 'system', seq, at: ev.at, text: 'New context started.' }));
+    } else if (kind === 'daemon_notice' && ev.error) {
+      entryFor(m, `sys:${seq}`, () => ({ role: 'system', seq, at: ev.at, text: text(ev.notice) || 'Desk error.', error: true }));
+    }
+    return true;
+  };
+
+  const applySnapshot = (snap) => {
+    const m = createModel();
+    m.streamID = text(snap?.stream_id);
+    const status = snap?.status || {};
+    m.status = { alive: !!status.alive, busy: !!status.busy || status.phase === 'busy', phase: text(status.phase) };
+    for (const ev of list(snap?.events)) applyEvent(m, { ...ev, stream_id: m.streamID });
+    m.lastSeq = Math.max(m.lastSeq, Number(snap?.last_seq) || 0);
+    // A replayed turn still marked streaming is settled unless the desk says
+    // it is busy on that very input.
+    const active = text(status.active_input || status.in_flight_input);
+    for (const e of m.entries) {
+      if (e.role === 'desk' && e.streaming && !(m.status.busy && e.inputID && e.inputID === active)) {
+        e.streaming = false; e.tool = ''; e.thinking = false;
+        // Keep the raw text: a later delta resumes it, a final message replaces it.
+        if (e.live && !e.parts.length) { e.parts.push(stripToolLines(e.live)); e.settledLive = e.live; }
+        e.live = '';
+      }
+    }
+    m.status.busy = m.status.busy && m.entries.some((e) => e.role === 'desk' && e.streaming);
+    for (const rec of list(snap?.uncertain_inputs)) {
+      const e = m.byKey.get(`in:${rec.input_id}`);
+      if (e) e.state = 'uncertain';
+    }
+    return m;
+  };
+
+  // ---- replies ----
+
+  const REPLY = /^\[replying to (the desk's message|my message|an automated update)(?: from ([0-9]{1,2}:[0-9]{2}))? \(([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\)\]\n((?:>[^\n]*\n?)+)\n?([\s\S]*)$/;
+  const WHO = { desk: "the desk's message", you: 'my message', system: 'an automated update' };
+  const WHO_BACK = Object.fromEntries(Object.entries(WHO).map(([k, v]) => [v, k]));
+
+  // The part of a message worth quoting: enough to stand on its own for a
+  // model that has never seen the original, short enough to stay a reference.
+  const excerpt = (raw, { maxChars = 600, maxLines = 8 } = {}) => {
+    const lines = text(raw).replace(/\r\n?/g, '\n').trim().replace(/\n{3,}/g, '\n\n').split('\n');
+    let out = lines.slice(0, maxLines).join('\n');
+    let cut = lines.length > maxLines;
+    if (out.length > maxChars) { out = out.slice(0, maxChars).replace(/\s+\S*$/, ''); cut = true; }
+    return cut ? `${out.trimEnd()} …` : out;
+  };
+
+  const decodeReply = (raw) => {
+    const m = text(raw).match(REPLY);
+    if (!m) return null;
+    const quote = m[4].split('\n').filter((l) => l.startsWith('>')).map((l) => l.replace(/^> ?/, '')).join('\n').trim();
+    return { who: WHO_BACK[m[1]] || 'desk', time: m[2] || '', ref: m[3], quote, body: m[5].trim() };
+  };
+
+  // What the operator wrote, without any reply header it was sent under.
+  const bodyOf = (raw) => decodeReply(raw)?.body ?? text(raw);
+
+  const entryText = (e) => {
+    if (!e) return '';
+    if (e.role === 'desk') return [...list(e.parts), e.live ? stripToolLines(e.live) : ''].filter(Boolean).join('\n\n');
+    if (e.role === 'user') return bodyOf(e.text);
+    return text(e.text);
+  };
+
+  // A reply target is addressed by the ID the timeline already has for it.
+  const refOf = (e) => (e?.role === 'desk' ? text(e.turn) : e?.role === 'user' ? text(e.inputID) : '');
+  const keyOfRef = (ref) => (/^(turn|code)-/.test(text(ref)) ? `turn:${ref}` : `in:${ref}`);
+
+  const replyTarget = (e, { quote = '', time = '' } = {}) => {
+    const ref = refOf(e);
+    if (!ref) return null;
+    const who = e.role === 'desk' ? 'desk' : e.origin === 'system' ? 'system' : 'you';
+    const picked = excerpt(quote) || excerpt(entryText(e));
+    return picked ? { ref, who, time: /^[0-9]{1,2}:[0-9]{2}$/.test(time) ? time : '', quote: picked } : null;
+  };
+
+  const encodeReply = (target, body) => {
+    const b = text(body).trim();
+    if (!target || !text(target.ref) || !text(target.quote).trim()) return b;
+    const head = `[replying to ${WHO[target.who] || WHO.desk}${target.time ? ` from ${target.time}` : ''} (${target.ref})]`;
+    const quote = text(target.quote).trim().split('\n').map((l) => (l ? `> ${l}` : '>')).join('\n');
+    return `${head}\n${quote}\n\n${b}`;
+  };
+
+  // The desk's direct commands (desk_route.go) must reach it exactly as
+  // typed: no task prefix and no reply header.
+  const DESK_ROUTE = /^(status\??|ack|answer|close)(\s|$)/i;
+  const withContext = (raw, context) => {
+    const body = text(raw).trim();
+    if (!context || !body || DESK_ROUTE.test(body) || body.startsWith(`${context}:`)) return body;
+    return `${context}: ${body}`;
+  };
+
+  const composeMessage = ({ body = '', context = '', reply = null } = {}) => {
+    const b = text(body).trim();
+    if (DESK_ROUTE.test(b)) return b;
+    return encodeReply(reply, withContext(b, context));
+  };
+
+  // The entries the log shows, in order; the message cursor moves over these.
+  const visibleEntries = (m, limit = 160) => list(m?.entries)
+    .filter((e) => e.role !== 'desk' || e.streaming || entryText(e))
+    .slice(-limit);
+
+  const lastDeskEntry = (m) => {
+    const shown = visibleEntries(m);
+    for (let i = shown.length - 1; i >= 0; i--) if (shown[i].role === 'desk' && entryText(shown[i])) return shown[i];
+    return null;
+  };
+
+  const target = typeof window === 'undefined' ? root : window;
+  target.qmDeskChatModel = Object.freeze({
+    createModel, applyEvent, applySnapshot, stripToolLines, withContext, composeMessage, excerpt, encodeReply, decodeReply, bodyOf,
+    entryText, refOf, keyOfRef, replyTarget, visibleEntries, lastDeskEntry,
+  });
+})(typeof globalThis === 'undefined' ? this : globalThis);

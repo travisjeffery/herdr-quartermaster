@@ -1,0 +1,83 @@
+# The desk
+
+`/desk` is one page for an operator whose agents run without waiting. Agents proceed on their own up to the autonomy level; the page is where you clear the few calls only you can make, see what is being worked on, and tell the desk agent what you want. Nothing navigates away: task detail, answers, notes, closing a task and changing its autonomy all happen in place.
+
+It renders no task data on the server. It reads `/desk.json` (every 20 seconds, with an ETag, and again when a desk turn ends), the task-updates feed (every minute), the live sessions stream, and `/desk/tasks/<id>.json` for the task in view. Every answer goes through the signed decision routes, the passkey binder and the autonomy endpoint. Routes, caching and the security boundary are in the [Desk Web UI reference](desk-web-ui.md).
+
+## Layout
+
+| Zone | What it holds |
+| --- | --- |
+| Top bar | The automation picture: the global autonomy level (or **Stopped**), how many calls need you, tasks working, shipping, waiting and idle, and how many steps ran without you. Each count jumps to its rows. |
+| Navigator (left) | One list. **Needs you** first, then every open task grouped by whose move it is: **Working**, **Shipping** (review, merge, rollout), **Waiting** (another task, or outside), **Idle**. A working task shows what its agent is doing right now. `u` switches the list to **Updates**: what ran without you, what changed since you last cleared, and the last 24 hours. |
+| Focus (centre) | The selected item: its decision, then the task (state, worker, pull requests, related tasks, plans, description, acceptance, notes) with its actions. |
+| Desk (right) | The conversation with the desk agent. |
+
+One selection drives all three: the focus pane shows it and your next message is about it. On screens narrower than 1180px the focus pane and the chat share the right side; under 760px the page shows one zone at a time, with **Queue**, **Detail** and **Desk** tabs at the bottom.
+
+## Clearing a decision
+
+Each decision shows its question, the evidence, why it reached you, and its answers. One action is highlighted, and the bar under the answers says exactly what `Enter` will do.
+
+- Where the server allows the coordinator to take the call (an above-level wait with a class and a recommendation), the highlighted action is **Let the coordinator decide**: it raises the task to the lowest level that clears the wait and hands the call back (`POST /desk/autonomy` with `resume_coordinator`), so the task stops asking for that class. This default stays within `[autonomy] max`; an L8 or L9 lease is offered but never highlighted for you.
+- Otherwise the worker's recommendation is highlighted, as a one-off answer.
+- A CRITICAL card and a `RUN:` command have no default. Pick an answer, or run the command yourself.
+- A ready PR's default asks the desk to merge it; a delegation result's default acknowledges it.
+
+Picking an answer only highlights it. Only `Enter`, or **Confirm**, sends anything, and a passkey session then signs that exact answer. The page re-reads the live decision before posting, cannot abandon an answer once it is on its way, and never resends on an unconfirmed outcome. After an answer the next decision is selected. For a moment after the selection moves on its own (an answer advanced the queue, or a refresh removed the row), `Enter` confirms nothing, so a second press meant for the last item cannot answer the next one.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Confirm the highlighted action. |
+| `1`–`9` | Highlight that answer. |
+| `a` | Highlight **Let the coordinator decide**. |
+| `t` | Answer in your own words. |
+| `s` | Skip for now: move the item to the end of the queue for this tab. |
+| `f` | Show or hide the worker's full context. |
+| `Y` | Copy a `RUN:` command. |
+| `n` / `N` | Next / previous decision, from anywhere. |
+
+## Working with a task
+
+These act on the selected task, whether it is a decision or a row under Work. Each opens a one-line strip at the bottom of the focus pane; `Enter` submits and `Esc` cancels.
+
+| Key | Action |
+| --- | --- |
+| `e` | Add a note (`POST /desk/tasks/<id>/note`). |
+| `l` | Set the task's autonomy level: `0`–`9` picks, `r` inherits the global level, `[` and `]` change an L8/L9 lease, `Space` toggles handing a waiting call to the coordinator. |
+| `x` | Close the task with a reason (`POST /desk/close`). Closing drops the decisions that live on the task. |
+| `b` | Draft a nudge to the worker in the chat. |
+| `O` | Open the worker's session in a pane on the host (`POST /desk/activity/sessions/open`). |
+| `o` | Open the pull request in a new tab. |
+| `y` | Copy the task ID. |
+
+A task ID anywhere on the page opens that task here. A modified click opens its own page (`/desk/tasks/<id>`).
+
+## Moving around
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Next / previous row. |
+| `J` / `K` | Next / previous section. |
+| `g` / `G` | First / last row. |
+| `z` | Fold the section. |
+| `w` / `u` | Work / Updates. `U` marks Updates as read (`POST /desk/catchup/clear`); it never answers or changes a task. |
+| `/` | Filter the list. |
+| `Space` | Scroll the focus pane. |
+| `Esc` | Back out one step: cancel a strip, drop a pick, clear the filter, clear the selection. |
+| `Ctrl K` | Every command by name, plus **Go to** any task. Typing anything else offers to send it to the desk. |
+| `?` | The key list. |
+
+## Chat
+
+The chat talks to the always-on desk daemon (`quartermaster desk daemon install`); without it the chat reads **Offline** and retries every 10 seconds, and the rest of the page keeps working.
+
+- **What you see:** what you asked and what the desk answered. Thinking and tool calls collapse into one **Working: …** line on the turn in progress. Automated inputs to the desk (delegation results) show as one collapsed **auto** line. Task IDs open the task here.
+- **Task context:** `c` focuses the box. The chip above it names the selected task, and sending prefixes the message with `<id>: ` (never the desk's own commands: `status`, `ack`, `answer`, `close`). Press **×** to send without it.
+- **Replies:** `r` replies to the desk's last message. `m` moves a cursor through the messages (`j` / `k`); `r` or `Enter` replies to the one under it, and `y` copies it. From the box, `↑` when it is empty (or `Alt ↑` / `Alt ↓` any time) steps the reply target through the conversation. Select part of a message first to quote only that part. A reply is sent as a short header and a quote of the message, followed by what you wrote, so a desk session that no longer holds the original still has the context; in the timeline it shows as a reference you can click to jump back.
+- **While the desk is working:** **Send (joins this turn)** steers your message into the running turn.
+- **Images:** paste, drop, or use **Image** to attach up to 4 PNG, JPEG, WebP or GIF images per message.
+- **Uncertain messages:** if the desk may not have received a message, it is outlined with **Edit and resend** and **Dismiss**. Nothing is resent on its own.
+- **New context:** starts the desk on a fresh model session between turns; the conversation stays.
+
+The chat can only send messages to the desk. It cannot answer a decision, approve a plan or change autonomy. Work with no endpoint of its own (creating a task, changing the global autonomy level, stopping autonomy everywhere) is asked of the desk: the palette drafts the message and you send it.

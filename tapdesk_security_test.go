@@ -886,7 +886,7 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 			t.Errorf("GET /desk HTML contains unescaped/forbidden payload %q", forbidden)
 		}
 	}
-	// Desk HQ renders task data client-side with textContent only, so the
+	// The desk renders task data client-side with textContent only, so the
 	// hostile titles and summaries never reach the server-rendered HTML.
 	for _, payload := range []string{"alert(&#39;title&#39;)", "alert(&#39;goal&#39;)", "alert(&#39;summary&#39;)", "alert('title')"} {
 		if strings.Contains(html, payload) {
@@ -899,13 +899,15 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 		name string
 		src  string
 	}{
-		{"web/inbox/hq.js", deskHQJS},
-		{"web/inbox/backlog_decision.js", backlogDecisionJS},
+		{"web/inbox/desk_model.js", deskModelJS},
+		{"web/inbox/desk_chat_model.js", deskChatModelJS},
+		{"web/inbox/desk_chat.js", deskChatJS},
+		{"web/inbox/desk_app.js", deskAppJS},
 		{"web/inbox/markdown.js", tapInboxEmbeddedMarkdownJS},
 		{"web/inbox/task_links.js", tapInboxEmbeddedTaskLinksJS},
 		{"web/inbox/autonomy_menu.js", tapInboxEmbeddedAutonomyMenuJS},
 		{"web/inbox/webauthn.js", tapWebAuthnEmbeddedJS},
-		{"desk JS bundle", string(deskHQInlineJS())},
+		{"desk JS bundle", string(deskAppInlineJS())},
 	}
 	for _, bannedJS := range []string{
 		"innerHTML",
@@ -930,6 +932,12 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 	for _, bannedCSS := range []string{"http://", "https://", "@import"} {
 		if strings.Contains(tapInboxEmbeddedCSS, bannedCSS) {
 			t.Errorf("web/inbox/inbox.css contains external reference %q", bannedCSS)
+		}
+	}
+	// The desk page loads nothing from outside its own nonce-locked shell.
+	for _, bannedCSS := range []string{"http://", "https://", "@import", "url("} {
+		if strings.Contains(deskAppCSS, bannedCSS) {
+			t.Errorf("web/inbox/desk.css contains external reference %q", bannedCSS)
 		}
 	}
 

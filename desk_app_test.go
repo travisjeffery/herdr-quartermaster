@@ -2,12 +2,14 @@ package main
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 )
 
-func TestDeskHQServesNonceLockedShell(t *testing.T) {
+func TestDeskServesNonceLockedShell(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	s := newTestDeskTapServer(t, defaultConfig(), "iphone181", nil)
 
@@ -30,9 +32,26 @@ func TestDeskHQServesNonceLockedShell(t *testing.T) {
 	if n := strings.Count(body, `<script nonce="`+m[1]+`">`); n != 1 || strings.Count(body, "<script") != 1 {
 		t.Errorf("want exactly one inline script carrying the CSP nonce, got %d nonce scripts of %d", n, strings.Count(body, "<script"))
 	}
-	for _, want := range []string{"window.qmHQ", "qmHQChatModel", "window.qmBacklogDecision", "qmBindTapConfirmation", "prepareRequestOptions", `id="view-decide"`, `id="view-work"`, `id="view-updates"`, "Viewing from iphone181"} {
+	for _, want := range []string{
+		"qmDeskModel", "qmDeskChatModel", "window.qmDeskChat", "window.qmDeskApp", "qmBindTapConfirmation", "qmBindMarkedConfirmation", "prepareRequestOptions",
+		`id="nav-list"`, `id="focus"`, `id="strip"`, `id="chat-log"`, `id="chat-input"`, `id="palette"`, `id="help"`, "Viewing from iphone181",
+	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/desk missing %q", want)
+		}
+	}
+	// The page asks for nothing by inline style or handler: the CSP allows
+	// only its one nonce-carrying script and stylesheet.
+	for _, banned := range []string{` style="`, ` onclick="`, ` onload="`} {
+		if strings.Contains(body, banned) {
+			t.Errorf("/desk shell contains %q, which its CSP would block", banned)
+		}
+	}
+	// DESK_PREVIEW_DIR keeps the rendered shell for a browser check against
+	// synthetic data (docs/desk-web-ui.md, "Checking the page in a browser").
+	if dir := os.Getenv("DESK_PREVIEW_DIR"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, "desk.html"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
 	// The shell carries no task data: everything comes from /desk.json.
@@ -44,7 +63,7 @@ func TestDeskHQServesNonceLockedShell(t *testing.T) {
 		t.Errorf("POST /desk = %d, want 405", rec.Code)
 	}
 
-	// The interim /desk/hq address redirects to /desk.
+	// The old /desk/hq address redirects to /desk.
 	rec = doDeskReq(s, http.MethodGet, tapGuardName+"/desk/hq", nil, nil, tapPhoneAddr)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/desk" {
 		t.Errorf("GET /desk/hq = %d Location=%q, want 302 to /desk", rec.Code, rec.Header().Get("Location"))
