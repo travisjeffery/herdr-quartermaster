@@ -1063,7 +1063,7 @@ func storeWALStatusCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store wal status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	var o storeWALStatusOptions
 	fs.StringVar(&o.AckLSN, "ack-lsn", "", "acknowledged LSN the archive must cover")
 	fs.BoolVar(&o.AckCurrent, "ack-current", false, "require the archive to cover everything flushed so far")
