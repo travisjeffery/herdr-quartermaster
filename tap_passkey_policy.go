@@ -46,7 +46,9 @@ func (s *tapServer) passkeyEveryDecision() bool {
 	if err != nil {
 		return true
 	}
-	return cfg.PasskeyPerDecision == passkeyPerDecisionAll
+	// Anything but the default or "critical" (a typo picked up by a live
+	// reload, which does not validate the key) reads as "all".
+	return cfg.PasskeyPerDecision != "" && cfg.PasskeyPerDecision != passkeyPerDecisionCritical
 }
 
 // selfHostNeedsAssertion reports whether a self-host session must sign this
@@ -63,8 +65,13 @@ func (s *tapServer) selfHostNeedsAssertion(ident tapIdentity, high bool) bool {
 // selfHostMustVerify is selfHostNeedsAssertion for a request that may
 // carry an assertion anyway: one that is supplied is always verified, so a
 // bad, replayed or misbound assertion is refused whatever the policy.
-func (s *tapServer) selfHostMustVerify(ident tapIdentity, high, supplied bool) bool {
-	return ident.SelfHost && (supplied || s.selfHostNeedsAssertion(ident, high))
+// high is only evaluated for a self-host session, since reading the live
+// decision costs a pane or store read.
+func (s *tapServer) selfHostMustVerify(ident tapIdentity, high func() bool, supplied bool) bool {
+	if !ident.SelfHost {
+		return false
+	}
+	return supplied || s.passkeyEveryDecision() || high()
 }
 
 // formAssertionSupplied reports whether a form post carries an assertion.
@@ -73,19 +80,18 @@ func formAssertionSupplied(r *http.Request) bool {
 }
 
 // questionIsHigh reports whether a needs_me question always needs an
-// assertion: CRITICAL, or class 8 or 9 by its CLASS line, its note's active
-// class or its card.
+// assertion: CRITICAL, class 8 or 9 by its CLASS line, its note's active
+// class or its card, or no class at all (an answer of unknown impact counts
+// as class 9, as it does everywhere else).
 func questionIsHigh(b Bead, q NeedsMeQuestion) bool {
 	if q.isCritical() || extractNoteCritical(b.Notes) {
 		return true
 	}
-	if q.ClassN >= passkeyHighClass || extractActiveNoteClass(b.Notes) >= passkeyHighClass {
-		return true
+	class := max(q.ClassN, extractActiveNoteClass(b.Notes))
+	if card, ok := loadQuestionCard(b.ID); ok && card.Class != nil {
+		class = max(class, *card.Class)
 	}
-	if card, ok := loadQuestionCard(b.ID); ok && card.Class != nil && *card.Class >= passkeyHighClass {
-		return true
-	}
-	return false
+	return class < 0 || class >= passkeyHighClass
 }
 
 // promptChoiceIsHigh reports whether answering prompt p with choice is a

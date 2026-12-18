@@ -438,7 +438,7 @@ func (s *tapServer) handleDeskActionPost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var approvedBy *tapPasskey
-	if s.selfHostMustVerify(ident, deskActionIsHigh(parsed.Verb), req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
+	if s.selfHostMustVerify(ident, func() bool { return deskActionIsHigh(parsed.Verb) }, req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
 		pk, assertOK := s.verifySelfHostCloseAssertion(w, r, ident, "", parsed.AssertTarget, req.WebAuthnChallengeID, req.WebAuthnAssertion)
 		if !assertOK {
 			return

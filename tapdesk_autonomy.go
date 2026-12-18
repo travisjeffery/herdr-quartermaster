@@ -881,7 +881,7 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var approvedBy *tapPasskey
-	if s.selfHostMustVerify(ident, autonomyChangeIsHigh(parsed.TargetLevel, parsed.LeaseLabel), req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
+	if s.selfHostMustVerify(ident, func() bool { return autonomyChangeIsHigh(parsed.TargetLevel, parsed.LeaseLabel) }, req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
 		pk, assertOK := s.verifySelfHostAutonomyAssertion(w, r, ident, parsed.Bead, parsed.Target, req.WebAuthnChallengeID, req.WebAuthnAssertion)
 		if !assertOK {
 			return

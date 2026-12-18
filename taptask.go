@@ -1606,7 +1606,7 @@ func (s *tapServer) handleDeskTaskNote(w http.ResponseWriter, r *http.Request, r
 	}
 
 	var approvedBy *tapPasskey
-	if s.selfHostMustVerify(ident, false, req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
+	if s.selfHostMustVerify(ident, func() bool { return false }, req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
 		pk, assertOK := s.verifySelfHostNoteAssertion(w, r, ident, rawID, target, req.WebAuthnChallengeID, req.WebAuthnAssertion)
 		if !assertOK {
 			return

@@ -1062,7 +1062,7 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	// Hard wall: every self-host plan approval POST requires a fresh
 	// target-bound WebAuthn assertion before spending any nonce.
 	var approvedBy *tapPasskey
-	if s.selfHostMustVerify(ident, s.planIsHigh(p), formAssertionSupplied(r)) {
+	if s.selfHostMustVerify(ident, func() bool { return s.planIsHigh(p) }, formAssertionSupplied(r)) {
 		target := webAuthnApprovalTarget{
 			Kind:   tapKindPlan,
 			Task:   p.Bead,
@@ -1337,7 +1337,7 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 	// Hard wall: every self-host distill approve/dismiss POST requires a fresh
 	// target-bound WebAuthn assertion before spending any nonce.
 	var approvedBy *tapPasskey
-	if s.selfHostMustVerify(ident, s.distillProposalIsHigh(id), formAssertionSupplied(r)) {
+	if s.selfHostMustVerify(ident, func() bool { return s.distillProposalIsHigh(id) }, formAssertionSupplied(r)) {
 		textHash := ""
 		if action == "dismiss" {
 			textHash = sha256HexIfNonEmpty(reason)

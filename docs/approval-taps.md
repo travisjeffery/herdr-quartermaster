@@ -734,15 +734,17 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   needs_me answer, a plan or distill proposal below class 8, an
   acknowledgement, a note, an autonomy change below level 8 without a lease,
   and the `/desk/actions` verbs DISPATCH, HOLD, RESUME, STOP, STATUS and
-  CREATE_TASK. These still need a fresh assertion: a CRITICAL question or any
-  class 8 or 9 decision (a question's CLASS, a plan's or proposal's class, a
+  CREATE_TASK. These still need a fresh assertion: a CRITICAL question, a question with no class (unknown impact counts as
+  class 9), or any class 8 or 9 decision (a question's CLASS, a plan's or proposal's class, a
   standing or countdown prompt grant), a card created with
   `--require-passkey` (from every device, never relaxed), an autonomy change
   to level 8 or 9 or any lease, the `/desk/actions` verbs MERGE, SET_LEVEL,
   AUTONOMY_OFF and AUTONOMY_ON, and closing a task. The server decides from
   the live decision, never from the request, and the confirmation form or the
   assertion-options reply (`{"needs_passkey": false}`) tells the page when no
-  ceremony is needed. An assertion that is sent anyway is always verified.
+  ceremony is needed. An assertion that is sent anyway is always verified,
+  and a `passkey_per_decision` value other than `critical` (for example a
+  typo picked up by a live config reload) reads as `all`.
   Nothing else changes: tailnet and device authentication, the unlocked
   session (a locked or expired one is refused), same-origin and CSRF headers,
   the one-time signed nonce with its TTL and target binding, `--expect` hash

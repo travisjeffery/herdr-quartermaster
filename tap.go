@@ -1285,7 +1285,7 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	via := formatTapVia(ident, nil)
 	// A passkey card always signs; a self-host session signs what
 	// tap_passkey_policy.go says, read from the live decision.
-	if target.passkeyCard() || s.selfHostMustVerify(ident, s.tapDecisionIsHigh(c, choice), formAssertionSupplied(r)) {
+	if target.passkeyCard() || s.selfHostMustVerify(ident, func() bool { return s.tapDecisionIsHigh(c, choice) }, formAssertionSupplied(r)) {
 		proof = s.verifyTapApprovalAssertion(w, r, ident, c.Bead, target)
 		if proof == nil {
 			return

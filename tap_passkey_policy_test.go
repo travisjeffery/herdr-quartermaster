@@ -265,3 +265,57 @@ func TestPasskeyPerDecisionConfigValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPasskeyPolicyClassifiesFromEverySignal(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	parse := func(notes string) (Bead, NeedsMeQuestion) {
+		q, ok := parseNeedsMeQuestion(notes)
+		if !ok {
+			t.Fatalf("does not parse: %q", notes)
+		}
+		return Bead{ID: "task-c", Notes: notes}, q
+	}
+	for name, tc := range map[string]struct {
+		notes string
+		high  bool
+	}{
+		"ordinary":                {"QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 4 — main", false},
+		"no class at all":         {"QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No", true},
+		"class 8 line":            {"QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 8 — prod", true},
+		"critical in question":    {"QUESTION: CRITICAL: Ship?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 4 — main", true},
+		"active class note above": {"CLASS: 9 — settings\nQUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No", true},
+	} {
+		b, q := parse(tc.notes)
+		if got := questionIsHigh(b, q); got != tc.high {
+			t.Errorf("%s: high = %v, want %v", name, got, tc.high)
+		}
+	}
+	p := ApprovalPrompt{Hash: "h", Options: []PromptOption{{Number: 1, Label: "Yes"}, {Number: 2, Label: "No"}}}
+	if promptChoiceIsHigh(p, "1") {
+		t.Error("an ordinary prompt answer is high")
+	}
+	p.Countdown = "auto-approves in 30s"
+	if !promptChoiceIsHigh(p, "1") {
+		t.Error("a countdown prompt is not high")
+	}
+	if !promptChoiceIsHigh(ApprovalPrompt{Options: p.Options}, "x") {
+		t.Error("an unknown choice is not high")
+	}
+	if !autonomyChangeIsHigh(8, "1h") || !autonomyChangeIsHigh(3, "1h") || autonomyChangeIsHigh(7, "") {
+		t.Error("autonomy classification")
+	}
+}
+
+// A value a live reload did not validate reads as "all", never as the
+// looser default.
+func TestPasskeyPolicyUnknownValueReadsAsAll(t *testing.T) {
+	f := newWebAuthnTapFixture(t)
+	for v, every := range map[string]bool{"": false, "critical": false, "all": true, "All": true, "crtical": true} {
+		s, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true, Devices: []string{"iphone181"}}, f.env(), nil)
+		s.cfg.PasskeyPerDecision = v
+		s.fullCfg.Tap.PasskeyPerDecision = v
+		if got := s.passkeyEveryDecision(); got != every {
+			t.Errorf("%q: every = %v, want %v", v, got, every)
+		}
+	}
+}
