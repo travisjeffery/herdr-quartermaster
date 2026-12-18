@@ -522,6 +522,11 @@ func parseDistillTapToken(secret []byte, token string, now time.Time) (distillTa
 // View/JSON models for GET /desk, GET /desk.json, and legacy GET /inbox.json.
 
 type inboxSnapshot struct {
+	// decisionsPartial is set when a source of decisions could not be read
+	// (plans, desk events, a blocked worker's prompt), so what is missing
+	// from the snapshot is not known to be gone. The ticker's decision
+	// reconcile withdraws nothing from such a snapshot.
+	decisionsPartial bool `json:"-"`
 	Version         int                    `json:"version"`
 	GeneratedAt     time.Time              `json:"generated_at"`
 	Viewer          inboxViewer            `json:"viewer"`
@@ -1678,6 +1683,9 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	// Collect pending checked plans first so question cards referencing a
 	// pending plan digest can link straight to its confirm page.
 	plans := s.collectPendingPlansFromDigests(planDigests, planDigestErr, activeByID, now)
+	if planDigestErr != nil || deskEvsErr != nil {
+		snap.decisionsPartial = true
+	}
 	pendingPlans := make(map[string]string, len(plans)*2)
 	for _, pl := range plans {
 		pendingPlans[pl.Digest] = pl.ApprovePath
@@ -1717,6 +1725,9 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		repo       string
 		pr         *PR
 		hasPrompt  bool
+		// promptUnread: the worker is blocked but its prompt could not be
+		// read.
+		promptUnread bool
 		prompt     inboxPrompt
 		hasQ       bool
 		parkedQ    bool
@@ -1765,10 +1776,12 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 		taskAuto := buildInboxTaskAutonomyWithCards(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now, cardReader)
 		if th.Agent != nil && th.Agent.Status == "blocked" {
+			res.promptUnread = true
 			if p := s.readLivePrompt(b, th.Agent); p != nil {
 				if item, ok := s.buildPromptItem(th, *p, now); ok {
 					res.hasPrompt = true
 					res.prompt = item
+					res.promptUnread = false
 				}
 			}
 		}
@@ -1857,6 +1870,9 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		r := &results[i]
 		if !r.ok {
 			continue
+		}
+		if r.promptUnread {
+			snap.decisionsPartial = true
 		}
 		if r.hasPrompt {
 			snap.Prompts = append(snap.Prompts, r.prompt)

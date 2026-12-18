@@ -377,6 +377,11 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string, proposalsAreDecis
 			// with neither (a RUN: command on its own, a note with no
 			// question block) is identified by what it asks.
 			a.Subject = a.Hash
+			if a.Subject == "" && a.Kind == decisionKindPrompt {
+				// A prompt whose screen could not be read has no hash: it
+				// gets no ID rather than one that is not the prompt's.
+				break
+			}
 			if a.Subject == "" {
 				a.Subject = sha256Hex([]byte(a.Task + "\x00" + a.Kind + "\x00" + a.Command + "\x00" + a.Question))[:8]
 			}

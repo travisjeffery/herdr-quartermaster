@@ -67,24 +67,8 @@ func stripSignedAnswerLinks(snap *inboxSnapshot) {
 		}
 		snap.Prompts = prompts
 	}
-	if len(snap.Questions) > 0 {
-		questions := slices.Clone(snap.Questions)
-		for i := range questions {
-			q := &questions[i]
-			opts := slices.Clone(q.Options)
-			for j := range opts {
-				opts[j].Path, opts[j].URL = "", ""
-			}
-			q.Options = opts
-			if q.FreeText != nil {
-				ft := *q.FreeText
-				ft.Path, ft.URL = "", ""
-				q.FreeText = &ft
-			}
-			q.Expires = nil
-		}
-		snap.Questions = questions
-	}
+	snap.ParkedQuestions = stripQuestionLinks(snap.ParkedQuestions)
+	snap.Questions = stripQuestionLinks(snap.Questions)
 	if snap.Catchup != nil {
 		c := *snap.Catchup
 		c.Actions = slices.Clone(c.Actions)
@@ -252,4 +236,27 @@ func (s *tapServer) mintDecisionLink(r *http.Request, id, choice string) (string
 		return "", http.StatusBadRequest, errors.New("a proposal takes approve or dismiss")
 	}
 	return "", http.StatusBadRequest, errors.New("this decision is not answered with a link")
+}
+
+// stripQuestionLinks is questions, cloned, without signed links or expiries.
+func stripQuestionLinks(in []inboxQuestion) []inboxQuestion {
+	if len(in) == 0 {
+		return in
+	}
+	questions := slices.Clone(in)
+	for i := range questions {
+		q := &questions[i]
+		opts := slices.Clone(q.Options)
+		for j := range opts {
+			opts[j].Path, opts[j].URL = "", ""
+		}
+		q.Options = opts
+		if q.FreeText != nil {
+			ft := *q.FreeText
+			ft.Path, ft.URL = "", ""
+			q.FreeText = &ft
+		}
+		q.Expires = nil
+	}
+	return questions
 }
