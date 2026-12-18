@@ -7,8 +7,8 @@
   // The desk chat pane. The desk agent is the operator's delegate, so the
   // conversation shows what was asked and what it answered; thinking and tool
   // calls collapse into one live line on the turn in progress. Any message
-  // can be replied to: the reply quotes it (or the selected part of it) in
-  // the text that is sent, see desk_chat_model.js.
+  // can be replied to: the reply names it (and the selected part of it) and
+  // the desk daemon quotes it for the model, see desk_chat_model.js.
   //
   // The chat can only send messages. It never answers a decision, approves a
   // plan or changes autonomy; those go through their own signed routes.
@@ -32,7 +32,7 @@
   const button = (cls, label, onclick) => { const b = h('button', cls, label); b.type = 'button'; if (onclick) b.addEventListener('click', onclick); return b; };
   const dateOf = (at) => { const d = new Date(at); return Number.isNaN(d.getTime()) ? null : d; };
   const clock = (at) => dateOf(at)?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) || '';
-  // The reply header carries a plain 24-hour time, whatever the locale.
+  // A reply reference shows a plain 24-hour time, whatever the locale.
   const hhmm = (at) => { const d = dateOf(at); return d ? `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}` : ''; };
   const firstLine = (v) => text(v).split('\n').map((l) => l.trim()).find(Boolean) || '';
 
@@ -45,7 +45,7 @@
 
   let model = C.createModel();
   let hooks = {};
-  const pending = new Map(); // input_id -> {text, failed}
+  const pending = new Map(); // input_id -> {text, reply, failed}
   const attachments = []; // {id, name}
   let es = null;
   let backoff = 1500;
@@ -135,9 +135,10 @@
     return b;
   };
   const replyRef = (rep) => {
-    const b = button('msg-reply', null, (ev) => { ev.stopPropagation(); jumpTo(C.keyOfRef(rep.ref)); });
+    const b = button('msg-reply', null, (ev) => { ev.stopPropagation(); jumpTo(rep.key); });
     const who = rep.who === 'you' ? 'you' : rep.who === 'system' ? 'update' : 'desk';
-    b.append(h('b', '', `↩ ${who}${rep.time ? ` ${rep.time}` : ''}`), ` ${firstLine(rep.quote)}`);
+    const when = rep.time || hhmm(rep.at);
+    b.append(h('b', '', `↩ ${who}${when ? ` ${when}` : ''}`), ` ${firstLine(rep.quote)}`);
     b.title = rep.quote;
     return b;
   };
@@ -154,10 +155,10 @@
       return item;
     }
     const item = h('div', `msg user${e.state === 'uncertain' ? ' uncertain' : ''}`);
-    const rep = C.decodeReply(e.text);
+    const rep = C.replyOf(e);
     if (rep) item.append(replyRef(rep));
     const body = h('div', 'msg-body plain');
-    linkText(body, rep ? rep.body : e.text);
+    linkText(body, C.entryText(e));
     item.append(body);
     for (const id of e.attachments || []) { const img = h('img', 'msg-img'); img.alt = 'attachment'; img.src = `/desk/attachments/${encodeURIComponent(id)}`; item.append(img); }
     if (e.state === 'uncertain') item.append(uncertainControls(e));
@@ -179,9 +180,8 @@
 
   function buildPending(p) {
     const item = h('div', `msg user pending${p.failed ? ' failed' : ''}`);
-    const rep = C.decodeReply(p.text);
-    if (rep) item.append(replyRef(rep));
-    item.append(h('div', 'msg-body plain', rep ? rep.body : p.text), h('div', 'msg-meta', p.failed ? 'Not sent' : 'Sending…'));
+    if (p.reply) item.append(replyRef(p.reply));
+    item.append(h('div', 'msg-body plain', p.text), h('div', 'msg-meta', p.failed ? 'Not sent' : 'Sending…'));
     return item;
   }
 
@@ -202,7 +202,7 @@
     for (const e of C.visibleEntries(model)) {
       order.push(e.key);
       if (e.role === 'user') {
-        want.push(keep(e.key, JSON.stringify(['u', e.text, e.attachments, e.state, e.at, e.origin]), () => buildUser(e), used));
+        want.push(keep(e.key, JSON.stringify(['u', e.text, e.attachments, e.state, e.at, e.origin, e.reply]), () => buildUser(e), used));
       } else if (e.role === 'desk') {
         const body = C.entryText(e);
         want.push(keep(e.key, JSON.stringify(['d', body, !!e.streaming, e.tool || '', !!e.thinking, !!e.error, e.at]), () => buildDesk(e, body), used));
@@ -212,7 +212,7 @@
     }
     for (const [id, p] of pending) {
       if (model.byKey.has(`in:${id}`)) { pending.delete(id); continue; }
-      want.push(keep(`pending:${id}`, JSON.stringify(['p', p.text, !!p.failed]), () => buildPending(p), used));
+      want.push(keep(`pending:${id}`, JSON.stringify(['p', p.text, p.reply, !!p.failed]), () => buildPending(p), used));
     }
     if (!want.length) {
       want.push(keep('empty', locked ? 'locked' : 'empty', () => h('p', 'chat-empty', locked
@@ -273,7 +273,7 @@
       if (!(await reconcile(e.inputID))) { resend.disabled = false; dismiss.disabled = false; return; }
       if (!restore) return;
       // The timeline copy may be redacted or truncated: review it before sending.
-      if (!input.value.trim()) { input.value = C.bodyOf(e.text); storage.set(DRAFT_KEY, input.value); }
+      if (!input.value.trim()) { input.value = C.entryText(e); storage.set(DRAFT_KEY, input.value); }
       for (const id of e.attachments || []) if (attachments.length < MAX_IMAGES && !attachments.some((a) => a.id === id)) attachments.push({ id, name: 'image' });
       autosize();
       renderStatus();
@@ -310,14 +310,16 @@
     return id;
   };
 
-  async function submit(body, ids, inputID = newInputID()) {
+  // `message` is what composeMessage built: the text, and the reply_to it is
+  // sent under. `shown` is the reply reference to draw until it is admitted.
+  async function submit(message, ids, shown = null, inputID = newInputID()) {
     for (const [id, p] of pending) if (p.failed) pending.delete(id);
-    pending.set(inputID, { text: body, failed: false });
+    pending.set(inputID, { text: message.text, reply: shown, failed: false });
     render();
     log.scrollTop = log.scrollHeight;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const payload = { input_id: inputID, client_id: clientID(), text: body };
+        const payload = { input_id: inputID, client_id: clientID(), ...message };
         if (ids.length) payload.attachment_ids = ids;
         const res = await postJSON('/desk/messages', payload);
         if (res.ok) { setNote(''); render(); return true; }
@@ -351,7 +353,8 @@
     const replied = reply;
     sending = true;
     renderStatus();
-    const ok = await submit(C.composeMessage({ body: raw, context: activeContext(), reply: replied?.target }), sent.map((a) => a.id));
+    const message = C.composeMessage({ body: raw, context: activeContext(), reply: replied?.target });
+    const ok = await submit(message, sent.map((a) => a.id), message.reply_to ? { ...replied.target, key: replied.key } : null);
     sending = false;
     if (ok) {
       // Keep anything typed or attached while the message was in flight.
@@ -531,7 +534,7 @@
     // Send a message the page composed (a merge request, `status`) at once.
     async send(body) {
       if (!model.status.alive) { setNote('The desk is offline.', 'err'); return false; }
-      return submit(text(body), []);
+      return submit({ text: text(body) }, []);
     },
     replyLast() { const last = C.lastDeskEntry(model); if (!startReply(last)) input.focus(); },
     enterLog() { if (!cursor || !order.includes(cursor)) moveCursor(1, true); else paint(); log.focus({ preventScroll: true }); },

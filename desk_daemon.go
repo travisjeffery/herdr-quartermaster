@@ -1110,7 +1110,7 @@ func (s *deskDaemon) reconcileInputsOnStartup() error {
 			rec.State = DeskInputUncertain
 			rec.UncertainAt = now
 			rec.UpdatedAt = now
-			rec.SessionConfirmed = deskSessionHasInput(rec.SessionFile, rec.Text)
+			rec.SessionConfirmed = deskSessionHasInput(rec.SessionFile, rec.modelText())
 			if rec.Error == "" {
 				rec.Error = "desk daemon or pi stopped while input was in flight; held for explicit reconciliation"
 			}
@@ -1171,7 +1171,7 @@ func (s *deskDaemon) markActiveInputsUncertain(cause string) {
 		rec.State = DeskInputUncertain
 		rec.UncertainAt = now
 		rec.UpdatedAt = now
-		rec.SessionConfirmed = deskSessionHasInput(rec.SessionFile, rec.Text)
+		rec.SessionConfirmed = deskSessionHasInput(rec.SessionFile, rec.modelText())
 		if cause != "" {
 			rec.Error = cause
 		} else if rec.Error == "" {
@@ -1208,6 +1208,14 @@ func (s *deskDaemon) admitInputWithAttachments(inputID, clientID, text string, a
 // admitInputWithMode admits an input; mode "queue" holds it until the
 // running turn settles instead of steering it in.
 func (s *deskDaemon) admitInputWithMode(inputID, clientID, text string, attachmentIDs []string, mode string) (DeskInputRecord, bool, error) {
+	return s.admitInputReply(inputID, clientID, text, attachmentIDs, mode, nil)
+}
+
+// admitInputReply admits an input that may reply to an earlier message in
+// the timeline. The reference is part of the payload a retry must repeat. A
+// new input's reference is resolved against the timeline before anything is
+// stored, and an input whose reference does not resolve is not admitted.
+func (s *deskDaemon) admitInputReply(inputID, clientID, text string, attachmentIDs []string, mode string, reply *DeskReplyTo) (DeskInputRecord, bool, error) {
 	if mode != "" && mode != deskInputModeQueue {
 		return DeskInputRecord{}, false, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: fmt.Sprintf("unknown input mode %q (want queue or none)", mode)}
 	}
@@ -1219,11 +1227,15 @@ func (s *deskDaemon) admitInputWithMode(inputID, clientID, text string, attachme
 	if err := validateDeskSubmitInput(text, attachmentIDs); err != nil {
 		return DeskInputRecord{}, false, err
 	}
+	reply, err := validDeskReplyTo(reply)
+	if err != nil {
+		return DeskInputRecord{}, false, err
+	}
 	attachments, err := ResolveDeskAttachments(attachmentIDs)
 	if err != nil {
 		return DeskInputRecord{}, false, err
 	}
-	hash := deskInputPayloadHashWithAttachments(text, attachments)
+	hash := deskInputPayloadHashWithReply(text, attachments, reply)
 
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
@@ -1260,7 +1272,18 @@ func (s *deskDaemon) admitInputWithMode(inputID, clientID, text string, attachme
 	sid := s.meta.SessionID
 	s.mu.Unlock()
 
-	if rec, ok := s.admitRouted(inputID, clientID, text, hash, mode, attachments); ok {
+	var replyTo *DeskReplyRef
+	if reply != nil {
+		events, err := s.stream.All()
+		if err != nil {
+			return DeskInputRecord{}, false, err
+		}
+		if replyTo, err = resolveDeskReply(events, *reply); err != nil {
+			return DeskInputRecord{}, false, err
+		}
+	}
+
+	if rec, ok := s.admitRouted(inputID, clientID, text, hash, mode, attachments, replyTo != nil); ok {
 		return rec, false, nil
 	}
 
@@ -1270,6 +1293,7 @@ func (s *deskDaemon) admitInputWithMode(inputID, clientID, text string, attachme
 		ClientID:      clientID,
 		Text:          text,
 		Attachments:   attachments,
+		ReplyTo:       replyTo,
 		PayloadSHA256: hash,
 		State:         DeskInputAdmitted,
 		Generation:    gen,
@@ -1293,6 +1317,7 @@ func (s *deskDaemon) admitInputWithMode(inputID, clientID, text string, attachme
 		Role:        "user",
 		Text:        boundedText,
 		Attachments: attachments,
+		ReplyTo:     replyTo,
 		Truncated:   trunc,
 	}); err != nil {
 		// Roll back uncommitted admission file so retries don't observe a
@@ -1673,7 +1698,7 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	s.inflightRPC = rpcReqID
 	s.settledAtSend = s.settled
 	p := s.proc
-	carry := s.carryForPromptLocked(rec.Text)
+	carry := s.carryForPromptLocked(rec.modelText())
 	if carry != "" {
 		s.disposable.carryRPC = rpcReqID
 	}
@@ -1690,7 +1715,7 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	})
 	s.inputMu.Unlock()
 
-	promptText := withDeskCarry(carry, buildDeskPromptWithHandoff(rec.Text))
+	promptText := withDeskCarry(carry, buildDeskPromptWithHandoff(rec.modelText()))
 	fields := map[string]any{
 		"message":           promptText,
 		"streamingBehavior": "followUp",
@@ -1710,7 +1735,7 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 			cur.UncertainAt = tnow
 			cur.UpdatedAt = tnow
 			cur.Error = "prompt delivery unknown: " + err.Error()
-			cur.SessionConfirmed = deskSessionHasInput(cur.SessionFile, cur.Text)
+			cur.SessionConfirmed = deskSessionHasInput(cur.SessionFile, cur.modelText())
 			_ = saveDeskInput(cur)
 			_, _ = s.stream.Append(DeskUIEvent{
 				Kind:        DeskUIEventInputState,

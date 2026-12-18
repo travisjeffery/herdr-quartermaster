@@ -288,6 +288,27 @@ func deskAttachFormatTime(at time.Time) string {
 	return at.Local().Format("15:04:05")
 }
 
+// deskAttachReplyLine is the one line a reply sent from another client (the
+// Web UI) shows above its text: what it replies to, when that was said, and
+// how it starts.
+func deskAttachReplyLine(ref DeskReplyRef) string {
+	who := "the desk"
+	switch ref.Who {
+	case deskReplyWhoYou:
+		who = "you"
+	case deskReplyWhoSystem:
+		who = "an update"
+	}
+	line := "↪ replying to " + who
+	if !ref.At.IsZero() {
+		line += " " + ref.At.Local().Format("15:04")
+	}
+	if first, _, _ := strings.Cut(strings.TrimSpace(ref.Quote), "\n"); first != "" {
+		line += ": " + first
+	}
+	return line
+}
+
 func deskAttachCellWidth(s string) int {
 	w := 0
 	g := uniseg.NewGraphemes(s)
@@ -615,6 +636,9 @@ func (m *deskAttachModel) renderTimelineRows(w int) []string {
 				meta += "  via " + shortDisplayID(it.ClientID)
 			}
 			addRow(ansiBold+badgeStyle, rpcViewOneLine(meta))
+			if it.ReplyTo != nil {
+				addRow(ansiDim, "    "+rpcViewOneLine(deskAttachReplyLine(*it.ReplyTo)))
+			}
 			for i, att := range it.Attachments {
 				label := fmt.Sprintf("    [image #%d] %s", i+1, formatDeskAttachmentSummary(att))
 				addRow(ansiCyan, rpcViewOneLine(label))
