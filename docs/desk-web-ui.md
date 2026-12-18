@@ -23,7 +23,9 @@ Choosing an option in Decide opens a short confirmation inside `/desk` (a
 centered dialog, or a bottom sheet on narrow screens): the chosen answer or
 what the plan or proposal will do, one line of context, and **Yes** /
 **Cancel**. The full decision text stays behind **Full decision**, and
-**Other answers…** switches a question to the full chooser. **Answer…**
+**Other answers…** switches a question to the full chooser. **Close task**
+(`X`) closes the task behind a decision with a reason instead of answering
+it (`POST /desk/close`). **Answer…**
 (no choice yet) opens the chooser directly. The sheet first re-reads that
 exact signed decision link, plan, or proposal, then posts through the same
 target-bound passkey and one-time-token checks as the standalone

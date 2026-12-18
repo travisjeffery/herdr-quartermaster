@@ -105,3 +105,12 @@ test('item identity ignores freshly signed paths so later/answered/current survi
   assert.notEqual(hq.actionID(a), hq.actionID({ ...a, hash: 'h2' }));
   assert.notEqual(hq.actionID({ kind: 'merge', task: 't', pr_number: 1 }), hq.actionID({ kind: 'merge', task: 't', pr_number: 2 }));
 });
+
+test('close task is offered on decisions that close with their task', () => {
+  const qmHQ = load();
+  for (const kind of ['prompt', 'plan', 'critical', 'decide', 'run', 'question', 'merge']) assert.equal(qmHQ.closable({ kind, task: 't-a' }), true, kind);
+  // A delegation result or proposal outlives its task: no close there.
+  for (const kind of ['result', 'proposal']) assert.equal(qmHQ.closable({ kind, task: 't-a' }), false, kind);
+  assert.equal(qmHQ.closable({ kind: 'question', task: '' }), false);
+  assert.equal(qmHQ.closable(null), false);
+});

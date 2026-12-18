@@ -15,6 +15,7 @@ Everything only you can do, one item at a time: prompts, questions, run commands
 | `J` / `K` | Next / previous item. |
 | `F` | Show or hide the full context. |
 | `O` | Open the task page. |
+| `X` | **Close task**: close the task behind the decision with a reason (prefilled "Dropped from the desk"), which drops the decision without answering it (`POST /desk/close`; passkey sessions confirm with the passkey). Offered on every decision that lives on its task: prompts, questions, run commands, plans and ready PRs. Delegation results and proposals outlive their task and keep **Acknowledge** / **Dismiss**. |
 | `D` / `W` / `U` | Switch to Decide, Work or Updates. |
 | `C` | Focus the chat composer (on a narrow screen, open the **Desk** tab). |
 

@@ -149,3 +149,5 @@ body.hq{margin:0;background:var(--bg);color:var(--text);min-height:100vh;display
   .qm-backlog-actions .btn{flex:1}
   .qm-backlog-other{flex-basis:100%;text-align:center}
 }
+.hq-close-reason{box-sizing:border-box;width:100%;margin-top:.35rem;padding:.55rem .6rem;border:1px solid var(--border);border-radius:.5rem;background:var(--bg);color:var(--text);font:inherit;font-weight:400}
+.hq-close-dialog .qm-backlog-field{margin-top:0}
