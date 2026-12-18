@@ -509,7 +509,12 @@ Semantics the mechanism must hold, whichever store backs it:
   resolve to one effect and one `blocked` ("already answered").
 - **Human-in-the-loop waits are a state, not a timeout.** A job may sit
   `parked` on a `needs_me` answer for days. Nothing expires it silently;
-  `job list` shows its age.
+  `job list` shows its age. The one opt-in exception is
+  `[decisions] on_timeout = "recommend"` with a `deadline_hours`: it
+  reverses this rule for the needs_me questions it covers (those that pass
+  the coordinator's needs_me gate), answering them with the worker's
+  recommendation after the deadline ([desk](../desk.md), "Decision
+  deadlines"). With deadlines off, the default, the rule stands.
 - **The status vocabulary is shared.** Job states end in the status
   block's `state=` values; a coordinator reply to a job-backed request
   adds `job=<id>`. Tag-echo clients keep working unchanged.

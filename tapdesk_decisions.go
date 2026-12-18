@@ -105,6 +105,10 @@ func (s *tapServer) handleDeskDecisionLink(w http.ResponseWriter, r *http.Reques
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/desk/decisions/")
 	id, tail, _ := strings.Cut(rest, "/")
+	if tail == "deadline" && deskDecisionIDPattern.MatchString(id) {
+		s.handleDeskDecisionDeadline(w, r, ident, id)
+		return
+	}
 	if tail != "link" || !deskDecisionIDPattern.MatchString(id) {
 		s.refuseJSON(w, http.StatusNotFound, "", "unknown desk decision route")
 		return
@@ -259,4 +263,50 @@ func stripQuestionLinks(in []inboxQuestion) []inboxQuestion {
 		q.Expires = nil
 	}
 	return questions
+}
+
+type deskDecisionDeadlineRequest struct {
+	Action string `json:"action"`
+}
+
+// handleDeskDecisionDeadline is POST /desk/decisions/<id>/deadline
+// {"action": "cancel"}: the operator cancels one decision's deadline, so it
+// waits as it would with deadlines off. Canceling only ever makes a
+// decision wait longer, so it needs no passkey assertion.
+func (s *tapServer) handleDeskDecisionDeadline(w http.ResponseWriter, r *http.Request, ident tapIdentity, id string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		s.refuseJSON(w, http.StatusMethodNotAllowed, "", "a deadline is canceled with POST")
+		return
+	}
+	if !s.requireSameOriginPost(w, r, "") || !s.requireDeskMutationHeaders(w, r, "") {
+		return
+	}
+	var req deskDecisionDeadlineRequest
+	if err := decodeStrictJSONBody(w, r, deskDecisionLinkMaxBytes, &req); err != nil || req.Action != "cancel" {
+		s.refuseJSON(w, http.StatusBadRequest, "", `the only deadline action is {"action":"cancel"}`)
+		return
+	}
+	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
+		s.refuseJSON(w, http.StatusForbidden, "", reason)
+		return
+	}
+	rt, ok, err := openRuntimePG(r.Context())
+	if err != nil || !ok || rt.remote {
+		s.refuseJSON(w, http.StatusServiceUnavailable, "", "decision deadlines need the PostgreSQL store")
+		return
+	}
+	via := "desk " + formatTapVia(ident, nil)
+	changed, err := cancelDecisionDeadline(r.Context(), rt, id, s.fullCfg.operatorName()+" via "+via, s.now())
+	if err != nil {
+		s.refuseJSON(w, http.StatusInternalServerError, "", "could not cancel the deadline")
+		return
+	}
+	if !changed {
+		s.refuseJSON(w, http.StatusNotFound, "", "no open decision with a deadline to cancel")
+		return
+	}
+	s.invalidateInboxCache()
+	s.logf("tap: decision %s deadline canceled by %s via %s", id, s.fullCfg.operatorName(), via)
+	writeWebAuthnJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "deadline": "canceled"})
 }

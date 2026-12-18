@@ -234,6 +234,55 @@
     return parts.map((p) => text(p).trim()).filter((p) => p && !seen.has(p.toLowerCase()) && seen.add(p.toLowerCase())).join(' · ');
   };
 
+  // ---- operator actions ----
+
+  // What the page says about an action's state.
+  const describeAction = (a, label) => {
+    const what = text(label) || text(a?.verb) || 'Action';
+    const why = text(a?.why);
+    const summary = text(a?.summary);
+    switch (text(a?.state)) {
+      case 'queued': return { text: `${what}: queued.`, tone: '' };
+      case 'running': return { text: `${what}: running…`, tone: '' };
+      case 'parked': return { text: `${what}: waiting on your answer${why ? ` (${why})` : ''}.`, tone: 'warn' };
+      case 'done': return { text: `${what}: done${summary ? ` — ${summary}` : ''}.`, tone: 'ok' };
+      case 'needs_tj': return { text: `${what}: needs you${why ? ` — ${why}` : ''}.`, tone: 'warn' };
+      case 'blocked': return { text: `${what}: blocked${why ? ` — ${why}` : ''}.`, tone: 'err' };
+      default: return { text: `${what}: ${text(a?.state) || 'sent'}.`, tone: '' };
+    }
+  };
+
+  // A refusal the page answers with a chat draft instead: the session or
+  // browser cannot give the passkey the action needs.
+  // A declined, expired or failed verification is an error, never a reason
+  // to route the action around the check.
+  const needsPasskeyFallback = (status, message) => {
+    const m = text(message);
+    if (/this browser cannot complete the passkey check/i.test(m)) return true;
+    return Number(status) === 403 && /^(per-action WebAuthn assertions are only used for self-host sessions|self-host WebAuthn mode is not active)$/.test(m);
+  };
+
+  // "5" or "8 4h" as the global level action's arguments, or null.
+  const parseGlobalLevel = (raw) => {
+    const m = /^\s*([0-8])(?:\s+(1h|4h|8h))?\s*$/.exec(text(raw));
+    if (!m) return null;
+    if (m[1] === '8' && !m[2]) return null;
+    if (m[1] !== '8' && m[2]) return null;
+    return m[2] ? { level: m[1], lease: m[2] } : { level: m[1] };
+  };
+
+  // A decision's pending deadline, in a few words.
+  const describeDeadline = (d, clock = (t) => new Date(t).toISOString()) => {
+    const at = Date.parse(d?.at);
+    if (!at) return '';
+    const when = clock(at);
+    if (text(d.on_timeout) === 'recommend') {
+      const pick = Number(d.default) > 0 ? `takes ${d.default}${text(d.default_label) ? ` (${text(d.default_label)})` : ''}` : 'takes the recommendation';
+      return `${pick} at ${when}`;
+    }
+    return `parks at ${when}`;
+  };
+
   // ---- what happened without me ----
 
   // One decided or changed item as the server structures it.
@@ -457,7 +506,7 @@
 
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskModel = Object.freeze({
-    actionID, takesText, catchupEvent, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
+    actionID, takesText, catchupEvent, describeAction, describeDeadline, needsPasskeyFallback, parseGlobalLevel, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
     closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
     pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,

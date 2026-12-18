@@ -653,6 +653,10 @@ func tapBaseFor(ip string, port int) string {
 }
 
 type tapServer struct {
+	// deskActions remembers immediate desk actions by ID and key
+	// (tapdesk_actions.go); deskActionMu serializes them.
+	deskActions  deskActionLog
+	deskActionMu sync.Mutex
 	// noLinks builds snapshots without signed answer links: for a reader
 	// that only wants what is waiting (the ticker's decision reconcile),
 	// which then needs no tap secret.
@@ -790,6 +794,8 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/autonomy", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAutonomy)))
 	mux.HandleFunc("/desk/autonomy/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAutonomyAssertionOptions)))
 	mux.HandleFunc("/desk/close", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskClose)))
+	mux.HandleFunc("/desk/actions", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskActions)))
+	mux.HandleFunc("/desk/actions/", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskActions)))
 	mux.HandleFunc("/desk/decisions/", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskDecisionLink)))
 	mux.HandleFunc("/desk/close/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskCloseAssertionOptions)))
 	mux.HandleFunc("/desk/activity/sessions", tapDenyFraming(tapDeskSecurityHeaders(s.handleActivitySessions)))

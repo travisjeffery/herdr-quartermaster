@@ -59,6 +59,9 @@ type CatchupAction struct {
 	Path         string `json:"path,omitempty"`
 	FreeTextPath string `json:"free_text_path,omitempty"`
 	FreeTextMax  int    `json:"free_text_max,omitempty"`
+	// Deadline is the decision's pending deadline ([decisions]
+	// deadline_hours), when it has one.
+	Deadline *CatchupDeadline `json:"deadline,omitempty"`
 	// FreeText is set, in a snapshot without signed links, when the action
 	// takes a written answer (it had a FreeTextPath).
 	FreeText  bool      `json:"free_text,omitempty"`
