@@ -1622,7 +1622,6 @@ type JobEnv struct {
 	Now         func() time.Time
 	Logf        func(format string, args ...any)
 
-
 	// Crash-window test hooks (nil in production).
 	OnAfterIntent func(jobID string) error
 	OnAfterEffect func(jobID string) error
