@@ -314,9 +314,13 @@ creation, and zero confirmation nonce minting. Every response carries
   - `GET /v1/signals`, `GET /v1/leases`, `GET /v1/obligations`: read-only
     minimal projections with `cur1.*` pagination (`RUN:` obligations expose only
     `command_digest`, never executable command text).
-- **Held write routes (disabled):** `POST /v1/runs` returns `405`, and
-  `POST /v1/runs/{run_id}/cancel` and `POST /v1/decisions/{id}/answer` remain
-  unregistered (`404` after auth).
+- **No write routes:** `/v1` is read-only. `POST /v1/runs` returns `405`,
+  and `POST /v1/runs/{run_id}/cancel`, `POST /v1/decisions/{id}/confirm` and
+  `POST /v1/decisions/{id}/answer` are not registered (`404` after auth). The
+  held write routes needed the retired `authoritative_v2` authority and are
+  gone; `[tap] v1_decision_answer_enabled`, `v1_remote_runs_enabled`,
+  `v1_remote_run_allowed_verbs` and `v1_remote_run_policies` are retired and
+  fail config loading if set.
 - **Minimal default projection & confidential cursors:** `/v1/*` responses never
   emit `/tap/<token>` URLs, credential URLs, raw host filesystem paths,
   operator free text, or foreign/global sequence counts (non-secret `/inbox`

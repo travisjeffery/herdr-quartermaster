@@ -25,8 +25,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // Approval taps: the operator answers a worker's approval prompt — or its needs_me
@@ -691,13 +689,6 @@ type tapServer struct {
 	v1SSETick          time.Duration
 	v1RevocationGen    func(device string) string
 	v1AfterEventsWait  func() // test-only hook invoked right after waitEventLogScoped returns
-	v1Authority        *waitauthority.Engine
-	v1FenceTerm        uint64
-	v1T2bMu            sync.Mutex
-	v1AnswerCommitMu   sync.Mutex
-	v1Presentations    map[string]v1PresentationNonce
-	v1ChallengeMeta    map[string]v1ChallengePresentationBinding
-	v1AnswerIdem       map[string]v1T2bIdemRecord
 	policyMu           sync.RWMutex
 	webAuthnMu         sync.Mutex
 	webAuthnSessions   map[string]*tapWebAuthnSession
@@ -1082,9 +1073,6 @@ func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, id
 		return
 	}
 	if backlog {
-		if s.refuseBacklogLegacy(w, c.Kind, ident) {
-			return
-		}
 		form := backlogPromptForm(c, p, ident)
 		form.Passkey = s.selfHostNeedsAssertion(ident, promptChoiceIsHigh(p, c.Choice))
 		form.Expires = &c.Exp
@@ -1182,7 +1170,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		WebAuthnJS:    webAuthnJS,
 	}
 	if panel {
-		if !passkeyCard || !data.FreeTextLink || !s.tlsEnabled || s.v1Authority != nil {
+		if !passkeyCard || !data.FreeTextLink || !s.tlsEnabled {
 			s.refuseJSON(w, http.StatusConflict, c.Bead, "No exact marked-card confirmation is available here.")
 			return
 		}
@@ -1199,9 +1187,6 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		data.Option = o.Label
 	}
 	if backlog {
-		if s.refuseBacklogLegacy(w, c.Kind, ident) {
-			return
-		}
 		form := backlogQuestionForm(c, q, ident)
 		form.Passkey, form.PasskeyCard = data.Passkey, data.PasskeyCard
 		form.Expires = &c.Exp
@@ -1239,24 +1224,6 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	choice, text, errMsg := validateTapAnswerInput(c, r.PostFormValue("choice"), r.PostFormValue("text"))
 	if errMsg != "" {
 		s.refuse(w, http.StatusBadRequest, c.Bead, errMsg)
-		return
-	}
-
-	// Under authoritative_v2, legacy HTML POST /tap/<token> must fail closed
-	// before spending any nonce or writing directly to Beads/worker panes:
-	// shared remote devices fail 403 (shared_device_requires_operator_proof),
-	// and even exclusive devices fail 503 because writes must go through ApplyWait.
-	if s.v1Authority != nil {
-		tapCfg, cerr := s.currentTapConfig()
-		if cerr != nil {
-			s.refuse(w, http.StatusServiceUnavailable, c.Bead, "tap policy unavailable")
-			return
-		}
-		if !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
-			s.refuse(w, http.StatusForbidden, c.Bead, "shared remote device requires separate-custody operator proof via authoritative ingress")
-			return
-		}
-		s.refuse(w, http.StatusServiceUnavailable, c.Bead, "legacy HTML tap answers are disabled under authoritative_v2; use single-authority ApplyWait ingress")
 		return
 	}
 

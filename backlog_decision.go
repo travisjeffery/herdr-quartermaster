@@ -52,29 +52,6 @@ func writeBacklogResult(w http.ResponseWriter, outcome, message string) {
 	writeGoalJSON(w, backlogResultMedia, map[string]string{"outcome": outcome, "message": message})
 }
 
-func (s *tapServer) backlogLegacyDisabled(kind string, ident tapIdentity) (int, string, bool) {
-	if s.v1Authority == nil {
-		return 0, "", false
-	}
-	tapCfg, _, _ := s.liveTapGate()
-	if !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
-		return http.StatusForbidden, "This decision is read-only in the panel because its answer must go through the separate approval ingress.", true
-	}
-	if kind == "proposal" {
-		return 0, "", false
-	}
-	return http.StatusServiceUnavailable, "This decision is read-only in the panel because its answer must go through the separate approval ingress.", true
-}
-
-func (s *tapServer) refuseBacklogLegacy(w http.ResponseWriter, kind string, ident tapIdentity) bool {
-	status, msg, disabled := s.backlogLegacyDisabled(kind, ident)
-	if !disabled {
-		return false
-	}
-	s.refuseJSON(w, status, "", msg)
-	return true
-}
-
 func backlogPromptForm(c tapClaims, p ApprovalPrompt, ident tapIdentity) backlogDecisionForm {
 	form := backlogDecisionForm{
 		Kind: tapKindPrompt, Task: c.Bead, Revision: c.Hash, Title: "Approval prompt", Text: p.String(),
