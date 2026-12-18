@@ -110,8 +110,8 @@ class and duration. The audit lines prefix the returned verdict, and
 `quartermaster close` carries them into the journal record and the `VERIFY:`
 note as `[pi attempts: family=… model=… effort=… class=… duration=… result=…; …]`
 (skips record `family=… result=skipped_missing`). The cached-pass context binds
-the configured ordered families in both the local journal (`verify`) and
-authoritative close (`VerifierContextDigest`), so editing or reordering
+the configured ordered families in the local journal (`verify`), so editing
+or reordering
 `model_families` or switching between single-model pi and `model_families`
 never reuses a pass recorded for a different chain. With no `model_families`,
 the backend behaves exactly as the single-model adapter above.

@@ -120,9 +120,6 @@ type orphanFinishEnv struct {
 	held          func(id string) bool
 	headless      func(id string) bool
 	logf          func(format string, args ...any)
-	authority     waitauthority.ApplyWait
-	fenceTerm     uint64
-	ingress       waitauthority.IngressContext
 }
 
 func (t Ticker) liveOrphanFinishEnv() orphanFinishEnv {
@@ -662,12 +659,6 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 			}
 		}
 
-		// Orphan-finish admits 0 direct closes outside ApplyWait. When authority
-		// is attached, exercise the storage-owner exclusion explicitly (0 closes)
-		// before recording the advisory orphan_finish notification.
-		if env.authority != nil {
-			_ = waitconsumer.RefuseExcludedCloseWriter(context.Background(), env.authority, env.fenceTerm, env.ingress, "orphanfinish", id, "orphan finisher excluded from closing")
-		}
 
 		summary := orphanFinishSummary(c, "")
 		if env.event != nil {

@@ -605,66 +605,6 @@ func planCmd(cfg Config, show func(string) (Bead, error), pos []string, by strin
 	return errors.New(planUsage)
 }
 
-// validateDerivedPlanMaterialization enforces §4 materialization invariants:
-// a later-created plan instance may materialize only the exact authorized
-// slot(s) with identical parent (decision_id, receipt_id, target/attempt,
-// slot_id), unique child_instance_id, zero added steps or fan-out, and a
-// non-lengthened finite use_until strictly after now.
-func validateDerivedPlanMaterialization(
-	p Plan,
-	parentDecisionID string,
-	parentReceiptID string,
-	parentTargetID string,
-	parentAttempt int,
-	allowedSlots []string,
-	parentUseUntil time.Time,
-	now time.Time,
-) *waitauthority.ProtocolError {
-	if p.Authority == nil || p.Authority.Standalone {
-		return waitauthority.NewError(waitauthority.CodeNotAuthorized, map[string]any{
-			"reason": "missing_derived_plan_authority_binding",
-		}, "Derived plan materialization requires an explicit authoritative parent receipt binding.")
-	}
-	a := p.Authority
-	if strings.TrimSpace(a.ChildInstanceID) == "" {
-		return waitauthority.NewError(waitauthority.CodeInvalidRequest, map[string]any{
-			"reason": "missing_child_instance_id",
-		}, "Derived plan materialization requires a non-reusable child_instance_id.")
-	}
-	if a.DecisionID != parentDecisionID || a.ReceiptID != parentReceiptID || a.TargetID != parentTargetID || a.Attempt != parentAttempt {
-		return waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
-			"reason": "parent_lineage_mismatch",
-		}, "Derived plan parent lineage does not match committed receipt %s.", parentReceiptID)
-	}
-	planSlots := a.SlotIDs
-	if len(planSlots) == 0 && a.SlotID != "" {
-		planSlots = []string{a.SlotID}
-	}
-	if len(allowedSlots) == 0 || len(p.Steps) != len(allowedSlots) || !slices.Equal(planSlots, allowedSlots) {
-		return waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
-			"reason": "effect_slot_cardinality_or_order_mismatch",
-		}, "Derived plan must materialize only the exact authorized slots (%d), with zero added steps or fan-out.", len(allowedSlots))
-	}
-	if a.UseUntil.IsZero() || parentUseUntil.IsZero() {
-		return waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
-			"reason": "missing_finite_use_until",
-		}, "Derived plan requires a finite use_until bound.")
-	}
-	if a.UseUntil.After(parentUseUntil) {
-		return waitauthority.NewError(waitauthority.CodeInvalidTransition, map[string]any{
-			"reason": "child_use_until_exceeds_parent",
-		}, "Derived plan use_until %s cannot exceed parent receipt use_until %s.", a.UseUntil.UTC().Format(time.RFC3339), parentUseUntil.UTC().Format(time.RFC3339))
-	}
-	if !waitauthority.IsBeforeCutoff(now.UTC(), a.UseUntil.UTC()) {
-		return waitauthority.NewError(waitauthority.CodeDecisionExpired, map[string]any{
-			"reason":     "use_until_cutoff_reached",
-			"use_until":  a.UseUntil.UTC().Format(time.RFC3339),
-			"checked_at": now.UTC().Format(time.RFC3339),
-		}, "Derived plan use_until %s reached at %s (strict < required).", a.UseUntil.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
-	}
-	return nil
-}
-
 // approvePlan records the operator's approval of a checked execution plan under digest
 // (or a unique prefix of 8+), appending the approved event and journaling the
 // decision. via, when set (for example "tap (device iphone181)"), records the

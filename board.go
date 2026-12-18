@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -17,7 +16,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
@@ -169,92 +167,6 @@ func askBoardCoordinator(cfg Config, listAgents func() ([]Agent, error), send fu
 		return "", err
 	}
 	return "sent to coordinator (" + coord.Name + ")", nil
-}
-
-// boardAnswerNeedsMeAuthoritative wires TUI board needs_me choices (option,
-// option+comment verbatim, or free text) through ApplyWait human_choice.
-func boardAnswerNeedsMeAuthoritative(
-	ctx context.Context,
-	auth *AuthoritativeIngress,
-	mirrorEnv *promptEnv,
-	req AuthoritativeChoiceRequest,
-) (*waitauthority.CommitHumanChoiceResponse, error) {
-	if auth != nil && auth.Via == "" {
-		cp := *auth
-		cp.Via = "board"
-		auth = &cp
-	}
-	return answerNeedsMeAuthoritative(ctx, auth, mirrorEnv, req)
-}
-
-// boardSupersedeAuthoritative wires TUI board supersede dispositions through
-// ApplyWait human_choice.
-func boardSupersedeAuthoritative(
-	ctx context.Context,
-	auth *AuthoritativeIngress,
-	req AuthoritativeSupersedeRequest,
-) (*waitauthority.CommitHumanChoiceResponse, error) {
-	return supersedeDecisionAuthoritative(ctx, auth, req)
-}
-
-// boardWithdrawAuthoritative wires TUI board withdrawal dispositions through
-// ApplyWait human_choice.
-func boardWithdrawAuthoritative(
-	ctx context.Context,
-	auth *AuthoritativeIngress,
-	req AuthoritativeWithdrawRequest,
-) (*waitauthority.CommitHumanChoiceResponse, error) {
-	return withdrawDecisionAuthoritative(ctx, auth, req)
-}
-
-// boardCompleteRunAuthoritative wires TUI board RAN: reports through ApplyWait
-// human_command_report without blank-to-"ok" defaulting.
-func boardCompleteRunAuthoritative(
-	ctx context.Context,
-	auth *AuthoritativeIngress,
-	mirrorEnv *promptEnv,
-	req AuthoritativeCommandReportRequest,
-) (*waitauthority.CommitCommandReportResponse, error) {
-	return reportCommandAuthoritative(ctx, auth, mirrorEnv, req)
-}
-
-// boardBulkCloseItemResult captures the per-bead outcome of an authoritative
-// single, marked bulk, or GC board close.
-type boardBulkCloseItemResult struct {
-	BeadID   string
-	Response *waitauthority.CloseBeadResponse
-	Err      error
-}
-
-// boardBulkCloseAuthoritative closes one or more beads (single, marked bulk,
-// or GC board close) via ApplyWait human_eval. Every bead MUST supply its own
-// distinct per-bead (eval_challenge_id, eval_nonce) and separate-custody
-// capability proof; reusing bead 1's capability/nonce on bead 2 fails closed.
-func boardBulkCloseAuthoritative(
-	ctx context.Context,
-	auth *AuthoritativeIngress,
-	reqs []AuthoritativeCloseRequest,
-) ([]boardBulkCloseItemResult, error) {
-	results := make([]boardBulkCloseItemResult, 0, len(reqs))
-	var firstErr error
-	for _, req := range reqs {
-		if req.Mode == "" {
-			req.Mode = waitauthority.CloseModeDirectHumanEval
-		}
-		if req.WriterKind == "" {
-			req.WriterKind = "operator"
-		}
-		resp, err := closeBeadViaAuthority(ctx, auth, req)
-		results = append(results, boardBulkCloseItemResult{
-			BeadID:   req.BeadID,
-			Response: resp,
-			Err:      err,
-		})
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return results, firstErr
 }
 
 func liveBoardEnv(cfg Config, h Herdr) boardEnv {
