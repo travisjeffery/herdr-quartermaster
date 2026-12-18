@@ -652,9 +652,13 @@ func tapBaseFor(ip string, port int) string {
 
 type tapServer struct {
 	// deskActions remembers immediate desk actions by ID and key
-	// (tapdesk_actions.go); deskActionMu serializes them.
+	// (tapdesk_actions.go); deskActionMu serializes them. The key binding
+	// itself is durable (deskActionOnce).
 	deskActions  deskActionLog
 	deskActionMu sync.Mutex
+	// deskCreateTask creates CREATE_TASK's task; nil is Beads{}.Create
+	// (tests count calls with it).
+	deskCreateTask func(BeadCreateOpts) (Bead, error)
 	// noLinks builds snapshots without signed answer links: for a reader
 	// that only wants what is waiting (the ticker's decision reconcile),
 	// which then needs no tap secret.
