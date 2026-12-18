@@ -99,12 +99,22 @@ func TestDecisionLedgerReconcilesAndRecordsOutcomes(t *testing.T) {
 	if got := decisionStateOf(t, rt, q.ID); got != decisionAnswered {
 		t.Fatalf("answered question = %s", got)
 	}
-	// Closing a task answers what is open on it.
+	// Closing a task answers what is open on it, except a delegation
+	// result, which outlives its task and is still acknowledged.
+	res := openDecision{Kind: decisionKindResult, Task: other, Subject: "dlg-1", Class: -1, Question: "Delegation completed."}
+	res.ID = decisionID(lin, res.Kind, res.Task, res.Subject)
+	step("result opened", []openDecision{p, o, res}, false, 1, 0)
 	if err := recordTaskDecisionsAnswered(other, "closed", "tj", "close"); err != nil {
 		t.Fatal(err)
 	}
 	if got := decisionStateOf(t, rt, o.ID); got != decisionAnswered {
 		t.Fatalf("plan on a closed task = %s", got)
+	}
+	if got := decisionStateOf(t, rt, res.ID); got != decisionOpen {
+		t.Fatalf("delegation result on a closed task = %s", got)
+	}
+	if err := recordDecisionAnswered(decisionOutcome{Kind: res.Kind, Task: other, Subject: res.Subject, Answer: "acknowledged", By: "operator", Via: "desk"}); err != nil {
+		t.Fatal(err)
 	}
 
 	// Each state change is one event, in the transaction that made it.
@@ -115,14 +125,15 @@ func TestDecisionLedgerReconcilesAndRecordsOutcomes(t *testing.T) {
 	want := []string{
 		"decision.opened:" + task, "decision.opened:", "decision.opened:" + other,
 		"decision.withdrawn:", "decision.opened:",
-		"decision.answered:" + task, "decision.answered:", "decision.answered:" + other,
+		"decision.answered:" + task, "decision.answered:", "decision.opened:" + other,
+		"decision.answered:" + other, "decision.answered:" + other,
 	}
 	if !slices.Equal(kinds, want) {
 		t.Fatalf("decision events = %q\nwant %q", kinds, want)
 	}
 
 	answered, err := answeredDecisionsSince(ctx, rt, now.Add(-time.Minute), 10)
-	if err != nil || len(answered) != 3 {
+	if err != nil || len(answered) != 4 {
 		t.Fatalf("answered since = %+v, %v", answered, err)
 	}
 }
@@ -211,6 +222,16 @@ func TestDecisionReconcileFromTheDeskSnapshot(t *testing.T) {
 	if kind != decisionKindDecide || taskID != f.bead.ID || class != 7 || !strings.Contains(question, "Ship to all regions") {
 		t.Fatalf("opened row = kind %q task %q class %d question %q", kind, taskID, class, question)
 	}
+	// A blocked worker whose prompt cannot be read makes the snapshot
+	// partial: the question looks gone, but nothing is withdrawn.
+	f.bead.Status = StatusInProgress
+	f.bead.Notes = "carrying on"
+	f.agent.Status = "blocked"
+	opened, withdrawn, err = reconcileDecisionsFrom(ctx, rt, s, time.Now())
+	if err != nil || opened != 0 || withdrawn != 0 || decisionStateOf(t, rt, id) != decisionOpen {
+		t.Fatalf("partial reconcile: opened %d withdrawn %d err %v", opened, withdrawn, err)
+	}
+	f.agent.Status = "idle"
 	// The worker took the question back: the decision went away unanswered.
 	f.bead.Status = StatusInProgress
 	f.bead.Notes = "carrying on"

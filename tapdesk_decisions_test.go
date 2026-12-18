@@ -190,3 +190,32 @@ func TestDeskDecisionLinkMintsOneAnswerFromTheLiveDecision(t *testing.T) {
 		t.Fatalf("mint for an edited question = %d %v", code, out)
 	}
 }
+
+// Every list that can carry a signed link loses it in the viewer's copy,
+// parked questions included, and the shared snapshot keeps its own.
+func TestStripSignedAnswerLinksCoversEveryListWithoutWritingThrough(t *testing.T) {
+	exp := time.Now()
+	q := inboxQuestion{Bead: "t-a", Options: []inboxQuestionOption{{Number: 1, Path: "/tap/x1", URL: "https://h/tap/x1"}}, FreeText: &inboxFreeTextLink{Path: "/tap/xt", URL: "https://h/tap/xt"}, Expires: &exp}
+	base := inboxSnapshot{
+		Prompts:         []inboxPrompt{{Bead: "t-p", Expires: exp, Options: []inboxPromptOption{{Number: 1, Path: "/tap/p1", URL: "https://h/tap/p1"}}}},
+		Questions:       []inboxQuestion{q},
+		ParkedQuestions: []inboxQuestion{q},
+		Catchup: &Catchup{Actions: []CatchupAction{
+			{ID: "dec-aaaaaaaaaaaa", Task: "t-a", Kind: "decide", Path: "/tap/xt", FreeTextPath: "/tap/xt", Expires: exp, Choices: []CatchupChoice{{Number: "1", Path: "/tap/x1"}}},
+			{ID: "dec-bbbbbbbbbbbb", Task: "t-b", Kind: "plan", Path: "/desk/plan/abc"},
+		}},
+	}
+	before, _ := json.Marshal(base)
+	view := base
+	stripSignedAnswerLinks(&view)
+	raw, _ := json.Marshal(view)
+	if strings.Contains(string(raw), "/tap/") {
+		t.Fatalf("a signed link survived: %s", raw)
+	}
+	if !strings.Contains(string(raw), "/desk/plan/abc") {
+		t.Fatalf("an unsigned answer route was dropped: %s", raw)
+	}
+	if after, _ := json.Marshal(base); string(after) != string(before) {
+		t.Fatalf("stripping wrote through to the shared snapshot:\n%s\n%s", before, after)
+	}
+}

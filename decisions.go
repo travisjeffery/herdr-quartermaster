@@ -54,6 +54,11 @@ const (
 	decisionWithdrawn = "withdrawn"
 )
 
+// decisionRecordTimeout bounds how long an answer path waits on the ledger.
+// It runs before the worker is prompted, so a slow store must not hold the
+// prompt up for long; a missed record costs only the ledger row.
+const decisionRecordTimeout = time.Second
+
 // decisionQuestionMax bounds the question text kept on a decision row.
 const decisionQuestionMax = 500
 
@@ -285,7 +290,7 @@ type decisionOutcome struct {
 // withdrawn, because it looked between the answer and this call, becomes
 // answered. An answered one is left as first recorded.
 func recordDecisionAnswered(o decisionOutcome) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), decisionRecordTimeout)
 	defer cancel()
 	rt, ok, err := openRuntimePG(ctx)
 	if err != nil || !ok || rt.remote {
@@ -347,7 +352,7 @@ func recordTaskDecisionsAnswered(task, answer, by, via string) error {
 	_, err = rt.appDB.Pool().Exec(ctx, `
 		UPDATE qm_core.decisions
 		   SET state = 'answered', answer = $2, answered_by = $3, via = $4, resolved_at = now()
-		 WHERE task_id = $1 AND state = 'open'`,
+		 WHERE task_id = $1 AND state = 'open' AND kind NOT IN ('result', 'proposal')`,
 		task, decisionBounded(sanitizeDesktopLine(answer, 300), 2000),
 		decisionBounded(sanitizeDesktopLine(by, 100), 128), decisionBounded(sanitizeDesktopLine(via, 200), 256))
 	return err
@@ -507,6 +512,6 @@ func reconcileDecisionsFrom(ctx context.Context, rt *pgRuntime, s *tapServer, no
 	}
 	// A source that could not be read leaves its decisions out of the
 	// snapshot. They are not gone.
-	complete := len(base.snap.Warnings) == 0
+	complete := len(base.snap.Warnings) == 0 && !base.snap.decisionsPartial
 	return reconcileDecisions(ctx, rt, openDecisionsOf(base.snap.Catchup), complete, now)
 }
