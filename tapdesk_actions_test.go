@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newDeskActionServer(t *testing.T, cfg Config) *tapServer {
@@ -196,5 +198,66 @@ func TestDeskActionsNeedAPasskeyAssertionBoundToTheAction(t *testing.T) {
 	}
 	if code, _ := post("/desk/actions", signed); code != http.StatusForbidden {
 		t.Fatalf("replayed assertion = %d", code)
+	}
+}
+
+// An immediate action's key is durable: a retry with the same key after the
+// web server restarts returns the first outcome and does not act again; the
+// same key with other arguments is still a conflict, and an interrupted
+// first attempt is refused rather than repeated.
+func TestDeskActionKeysSurviveARestart(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Autonomy.Max = 6
+	s := newDeskActionServer(t, cfg)
+	created := 0
+	create := func(o BeadCreateOpts) (Bead, error) {
+		created++
+		return Bead{ID: fmt.Sprintf("t-new%d", created), Title: o.Title}, nil
+	}
+	s.deskCreateTask = create
+	body := `{"verb":"CREATE_TASK","args":{"title":"Write the runbook"},"key":"ct1"}`
+	code, first, raw := postDeskAction(t, s, body, deskMutationHeaders())
+	if code != http.StatusOK || first.Task != "t-new1" || created != 1 {
+		t.Fatalf("create = %d %s created=%d", code, raw, created)
+	}
+	code, off, raw := postDeskAction(t, s, `{"verb":"AUTONOMY_OFF","key":"off1"}`, deskMutationHeaders())
+	if code != http.StatusOK || !autonomyStopped() {
+		t.Fatalf("autonomy off = %d %s", code, raw)
+	}
+	if err := setAutonomyStopped(false, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new server on the same store: nothing in memory.
+	s2 := newTestDeskTapServer(t, cfg, "iphone181", nil)
+	s2.deskCreateTask = create
+	code, again, raw := postDeskAction(t, s2, body, deskMutationHeaders())
+	if code != http.StatusOK || !again.Deduped || again.ID != first.ID || again.Task != "t-new1" || created != 1 {
+		t.Fatalf("create retried after restart = %d %s created=%d", code, raw, created)
+	}
+	code, again, raw = postDeskAction(t, s2, `{"verb":"AUTONOMY_OFF","key":"off1"}`, deskMutationHeaders())
+	if code != http.StatusOK || !again.Deduped || again.ID != off.ID || autonomyStopped() {
+		t.Fatalf("autonomy off retried after restart = %d %s stopped=%v", code, raw, autonomyStopped())
+	}
+	if code, _, raw := postDeskAction(t, s2, `{"verb":"CREATE_TASK","args":{"title":"Something else"},"key":"ct1"}`, deskMutationHeaders()); code != http.StatusConflict || created != 1 {
+		t.Fatalf("key reused with other arguments after restart = %d %s", code, raw)
+	}
+	// After a restart the action is readable by ID again once retried.
+	if rec := doDeskReq(s2, http.MethodGet, tapGuardName+"/desk/actions/"+first.ID, nil, nil, tapPhoneAddr); rec.Code != http.StatusOK {
+		t.Fatalf("GET after the retry = %d", rec.Code)
+	}
+
+	// A first attempt that stopped between acting and recording its outcome
+	// leaves the key pending; a retry is refused, not repeated.
+	v, status, msg := validateDeskAction(cfg, deskActionRequest{Verb: "CREATE_TASK", Args: map[string]string{"title": "Half done"}, Key: "ct2"})
+	if status != 0 {
+		t.Fatal(msg)
+	}
+	id := deskActionSyncIDPrefix + sha256HexString(v.Key + "\x00" + v.Digest)[:24]
+	if err := writeQMPKey(qmpKeyRecord{V: qmpVersion, Family: deskActionKeyFamily, Key: "ct2", RequestDigest: v.Digest, ID: id, State: qmpKeyPending, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, raw := postDeskAction(t, s2, `{"verb":"CREATE_TASK","args":{"title":"Half done"},"key":"ct2"}`, deskMutationHeaders()); code != http.StatusConflict || created != 1 || !strings.Contains(raw, "interrupted") {
+		t.Fatalf("interrupted key retried = %d %s created=%d", code, raw, created)
 	}
 }

@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 func countRPCEvents(t *testing.T, id string) (prompts, starts, settled int) {
@@ -736,7 +736,7 @@ func TestRPCSuspendReviewRegressions(t *testing.T) {
 
 func rpcSum256(s string) [32]byte {
 	var out [32]byte
-	h := waitauthority.SHA256Digest([]byte(s))
+	h := protocol.SHA256Digest([]byte(s))
 	raw, _ := strings.CutPrefix(h, "sha256:")
 	for i := 0; i < 32 && 2*i+1 < len(raw); i++ {
 		var b byte

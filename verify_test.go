@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 var vNow = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -959,8 +959,8 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 	// 1. liveVerifyEnv.close unconditionally refuses with 503 unsupported_authority.
 	liveEnv := liveVerifyEnv(defaultConfig(), Herdr{})
 	errLive := liveEnv.close("work-0142", "merged")
-	var perrLive *waitauthority.ProtocolError
-	if !errors.As(errLive, &perrLive) || perrLive.Code != waitauthority.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
+	var perrLive *protocol.ProtocolError
+	if !errors.As(errLive, &perrLive) || perrLive.Code != protocol.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
 		t.Fatalf("liveVerifyEnv.close must refuse 503 unsupported_authority, got %v", errLive)
 	}
 
@@ -969,13 +969,13 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 	//    and ApplyWait via RefuseExcludedCloseWriter admit 0 closes.
 	statuses := []struct {
 		beadStatus string
-		authStatus waitauthority.BeadStatus
+		authStatus protocol.BeadStatus
 	}{
-		{StatusOpen, waitauthority.BeadStatusOpen},
-		{StatusInProgress, waitauthority.BeadStatusInProgress},
-		{StatusBlocked, waitauthority.BeadStatusBlocked},
-		{StatusNeedsMe, waitauthority.BeadStatusNeedsMe},
-		{"paused", waitauthority.BeadStatusPaused},
+		{StatusOpen, protocol.BeadStatusOpen},
+		{StatusInProgress, protocol.BeadStatusInProgress},
+		{StatusBlocked, protocol.BeadStatusBlocked},
+		{StatusNeedsMe, protocol.BeadStatusNeedsMe},
+		{"paused", protocol.BeadStatusPaused},
 	}
 
 	for _, stCase := range statuses {
@@ -1000,8 +1000,8 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 				Level:    5,
 			}
 			errApply := applyVerdict(env, v, base)
-			var perrApply *waitauthority.ProtocolError
-			if !errors.As(errApply, &perrApply) || perrApply.Code != waitauthority.CodeUnsupportedAuthority || perrApply.HTTPStatus() != http.StatusServiceUnavailable {
+			var perrApply *protocol.ProtocolError
+			if !errors.As(errApply, &perrApply) || perrApply.Code != protocol.CodeUnsupportedAuthority || perrApply.HTTPStatus() != http.StatusServiceUnavailable {
 				t.Fatalf("status=%s: applyVerdict(close) expected 503 unsupported_authority, got %v", stCase.beadStatus, errApply)
 			}
 			if len(f.closedN) != 0 {

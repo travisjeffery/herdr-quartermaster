@@ -162,6 +162,9 @@ devices = ["my-phone"]    # Tailscale node names allowed to tap; anything else i
                           # class 8/9, --require-passkey cards, level 8/9 or leases, merge, the global level,
                           # autonomy on/off and close; "all" asks one for every decision (the behaviour before
                           # this key existed). A deliberate loosening: set "all" to restore the old wall.
+                          # "session" is the loosest: the passkey that unlocked the session is the only one
+                          # asked for until it ends (self_host_webauthn_session_ttl, default 8h, or Lock);
+                          # --require-passkey cards still ask. Set "critical" or "all" to go back.
 
 [verifier]                # `quartermaster close`'s read-only check (docs/verifier.md)
 max_rounds = 2            # fails in a row before the bead goes to needs_me
@@ -323,7 +326,7 @@ cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fa
   - **Same-filesystem requirement:** Instant block-sharing CoW clones require the base repository and the worktree root directory to live on the **same** reflink-capable filesystem — **btrfs** or **XFS** (`reflink=1`) on Linux, or **APFS** on macOS. If the base repo and worktree root are on different filesystems or mounts (for example `/home` and `/data` on separate devices), `git-coworktree` and `cp` fall back safely to standard copies rather than sharing extents.
   - **`[worktrees.include]`:** Maps `"*"` or a repository directory basename (or `[repos]` key) to repository-relative gitignored paths or globs (e.g., `node_modules/`, `.venv/`, `packages/*/node_modules/`, `.env`). After creating a local worktree (via either `git-coworktree` or `herdr worktree create`), Quartermaster clones matching entries with OS-native reflinks (`cp --reflink=auto -a` on Linux, which falls back to a regular copy by itself; `cp -c -a` with `cp -a` fallback on macOS) without adding untracked `.worktreeinclude` files to the repository. Entries are cloned only if they exist in the base repo, are gitignored (`git check-ignore`), contain zero tracked files in either repo or worktree, stay strictly within repository/worktree boundaries (no `..`, `.git`, symlink escapes, or nested worktrees), and do not already exist in the new worktree.
 - **Global worker instructions:** `~/.config/quartermaster/instructions.md` is added to every worker's brief.
-- **`[authority] mode` (retired):** `mode = "authoritative_v2"` is retired and fails config loading. It never had a provisioned authority behind it: with it set, answers, operator closes and other operator writes only failed as unprovisioned. Leave `mode` unset (or `"local_store"`, the same thing).
+- **`[authority] mode` (retired):** `mode = "authoritative_v2"` is retired and fails config loading. It never had a provisioned authority behind it: with it set, answers, operator closes and other operator writes only failed as unprovisioned. Leave `mode` unset (or `"local_store"`, the same thing). The mode's custody keys (`installation_id`, `history_lineage`, `epoch`, `configured_operator_uid`, `worker_uids`, `operator_keys`, `operator_sockets`) are accepted and ignored so older configs still load.
 
 ## Storage backend (`[store]`) and task ID prefixes (`[repo_prefixes]`)
 
