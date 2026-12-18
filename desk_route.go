@@ -37,11 +37,10 @@ import (
 // authority of its own. answer, close and status run the very `quartermaster`
 // command the desk guide tells the model to run (deskAnswerHint's shape, by
 // the operator), in the desk model's environment and working directory, so
-// every fence still applies: task ownership, authoritative_v2, a card's
-// passkey requirement (checkAnswerProof), closeBead's guards. ack goes
-// through the daemon's own ack op, as the Web UI's ack button does. Under
-// authoritative_v2 answer and close go to the model, and so does close
-// when [tap] self_host_webauthn makes the Web UI's close need a passkey.
+// every fence still applies: task ownership, a card's passkey requirement
+// (checkAnswerProof), closeBead's guards. ack goes through the daemon's own
+// ack op, as the Web UI's ack button does. close goes to the model when
+// [tap] self_host_webauthn makes the Web UI's close need a passkey.
 //
 // It routes only while the desk is idle: no turn, nothing in flight,
 // queued or being steered, and no rotation or pump step under way (the
@@ -92,9 +91,6 @@ type deskRoute struct {
 // deskRouter holds what routing needs from the configuration.
 type deskRouter struct {
 	operator string
-	// authoritative sends answer and close to the model: under
-	// authoritative_v2 neither has a direct path.
-	authoritative bool
 	// closePasskey sends close to the model: with [tap]
 	// self_host_webauthn the Web UI's close needs a fresh passkey, and a
 	// typed close is no reason to make one cheaper.
@@ -114,9 +110,8 @@ func (o deskDaemonOptions) withRouter(cfg Config) deskDaemonOptions {
 	}
 	env, dir := slices.Clone(o.Env), o.Dir
 	o.Router = &deskRouter{
-		operator:      cfg.operatorName(),
-		authoritative: cfg.isAuthoritativeV2(),
-		closePasskey:  cfg.Tap.SelfHostWebAuthn,
+		operator:     cfg.operatorName(),
+		closePasskey: cfg.Tap.SelfHostWebAuthn,
 		run: func(ctx context.Context, args []string) (string, error) {
 			return runDeskRouteCommand(ctx, env, dir, args)
 		},
@@ -240,15 +235,12 @@ func (r *deskRouter) resolve(rt deskRoute) (deskRoute, bool) {
 		}
 		return rt, true
 	case deskRouteClose:
-		if r.authoritative || r.closePasskey {
+		if r.closePasskey {
 			return deskRoute{}, false
 		}
 		rt.Args = append(slices.Clone(rt.Args), "--by", r.operator)
 		return rt, true
 	case deskRouteAnswer:
-		if r.authoritative {
-			return deskRoute{}, false
-		}
 		items, err := r.readEvents()
 		if err != nil {
 			return deskRoute{}, false

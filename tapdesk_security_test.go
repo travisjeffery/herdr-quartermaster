@@ -1989,14 +1989,6 @@ func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
 		t.Errorf("remote /desk/close/assertion/options = %d %s, want 403", optRec.Code, optRec.Body.String())
 	}
 
-	// 7. Under authoritative_v2, POST /desk/close fails closed before mutating state.
-	s.fullCfg.Authority.Mode = "authoritative_v2"
-	v2Rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", strings.NewReader(`{"bead":"open-1","reason":"done"}`), validHeaders(), tapPhoneAddr)
-	if v2Rec.Code != http.StatusForbidden && v2Rec.Code != http.StatusServiceUnavailable {
-		t.Errorf("authoritative_v2 POST /desk/close = %d %s, want 403 or 503", v2Rec.Code, v2Rec.Body.String())
-	}
-	s.fullCfg.Authority.Mode = ""
-
 	if closeCalls.Load() != 0 || noteCalls.Load() != 0 || archiveCalls.Load() != 0 {
 		t.Fatalf("fail-closed checks leaked mutations: close=%d note=%d archive=%d", closeCalls.Load(), noteCalls.Load(), archiveCalls.Load())
 	}

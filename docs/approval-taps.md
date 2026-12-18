@@ -615,7 +615,6 @@ CLI, Board, automated responders and queued answer jobs cannot supply that
 proof; they leave the marked question unanswered. Ordinary questions retain
 their existing answer paths and show **Device-only confirmation** on an allowed
 phone. This does not add a login, remote enrollment or chat permission.
-Creating a marked card and HTML answering are unsupported in authoritative_v2.
 
 **Prerequisites:** Use the reviewed version for both card creation and the
 serving ticker, HTTPS on the configured tap hostname, an already authorized

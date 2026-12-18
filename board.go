@@ -318,15 +318,9 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return p, err
 		},
 		answerPrompt: func(id, choice, expect string) (string, error) {
-			if cfg.isAuthoritativeV2() {
-				return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
-			}
 			return answerPromptVia(pEnv, id, choice, expect, cfg.operatorName(), -1, "board")
 		},
 		answerNeedsMe: func(id, choice, text, expect string) (string, error) {
-			if cfg.isAuthoritativeV2() {
-				return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
-			}
 			return answerNeedsMeText(pEnv, id, choice, text, expect, "board", boardQuestionNotes)
 		},
 		completeRun: func(id string, run boardRunSelection, result string) (string, error) {
@@ -349,9 +343,6 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 		setLabel:    bd.SetLabel,
 		setPriority: bd.SetPriority,
 		close: func(id, reason string) error {
-			if cfg.isAuthoritativeV2() {
-				return authorityUnprovisionedErr(waitauthority.ScopeHumanEval)
-			}
 			return closeBead(cfg, liveCloseEnv(cfg), id, reason, cfg.operatorName(), io.Discard)
 		},
 		child: func(parent Bead, title string) (string, error) {

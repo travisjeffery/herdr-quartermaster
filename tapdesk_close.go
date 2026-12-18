@@ -209,7 +209,7 @@ func (s *tapServer) closeEnvForTap() (closeEnv, func() ([]InboxItem, error), fun
 }
 
 func (s *tapServer) refuseIfCloseAuthoritativeV2(w http.ResponseWriter, ident tapIdentity, bead string) bool {
-	if !(s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil) {
+	if s.v1Authority == nil {
 		return false
 	}
 	if s.deskClose != nil && s.deskClose.env.authority != nil {

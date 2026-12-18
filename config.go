@@ -2449,7 +2449,7 @@ func (c Config) validateTapHumanOnlyDevices() error {
 // WaitAuthorityConfig is [authority]: opt-in single-authority wait governance
 // and separate-custody operator provenance. Disabled by default.
 type WaitAuthorityConfig struct {
-	Mode                  string                 `toml:"mode"` // "" | "local_store" | "authoritative_v2"
+	Mode                  string                 `toml:"mode"` // "" | "local_store"; "authoritative_v2" is retired
 	InstallationID        string                 `toml:"installation_id"`
 	HistoryLineage        string                 `toml:"history_lineage"`
 	Epoch                 uint64                 `toml:"epoch"`
@@ -2477,10 +2477,6 @@ type OperatorSocketConfig struct {
 	SocketPath        string `toml:"socket_path"`
 	Mode              uint32 `toml:"mode"` // 0 defaults to 0600; any explicit non-0600 mode fails closed
 	OperatorName      string `toml:"operator_name"`
-}
-
-func (c Config) isAuthoritativeV2() bool {
-	return strings.TrimSpace(c.Authority.Mode) == WorkAuthorityV2
 }
 
 func parseAuthorityScope(raw string) (waitauthority.CapabilityScope, error) {
@@ -2598,10 +2594,21 @@ func (c Config) WaitAuthorityCustodyConfig() (waitauthority.CustodyConfig, error
 	return custody, nil
 }
 
+// retiredAuthorityModeErr refuses [authority] mode = "authoritative_v2". The
+// mode never had a provisioned authority behind it: with it set, answers,
+// operator closes and other operator writes only failed as unprovisioned. It is retired rather than
+// ignored so a config that asks for it does not silently run without it.
+func retiredAuthorityModeErr(raw string) error {
+	return fmt.Errorf("[authority] mode = %q has been retired (it had no provisioned authority and only refused answers, operator closes and other operator writes); remove it or set %q", raw, WorkAuthorityLocalStore)
+}
+
 func (c Config) validateAuthority() error {
 	mode := strings.TrimSpace(c.Authority.Mode)
-	if mode != "" && mode != WorkAuthorityLocalStore && mode != WorkAuthorityV2 {
-		return fmt.Errorf("[authority] unsupported mode %q (want %q or %q)", mode, WorkAuthorityLocalStore, WorkAuthorityV2)
+	if mode == WorkAuthorityV2 {
+		return retiredAuthorityModeErr(c.Authority.Mode)
+	}
+	if mode != "" && mode != WorkAuthorityLocalStore {
+		return fmt.Errorf("[authority] unsupported mode %q (want %q or unset)", mode, WorkAuthorityLocalStore)
 	}
 	if c.Authority.InstallationID != "" && !waitauthority.ValidateIdentifier(c.Authority.InstallationID) {
 		return fmt.Errorf("[authority] invalid installation_id %q", c.Authority.InstallationID)
@@ -2609,7 +2616,7 @@ func (c Config) validateAuthority() error {
 	if c.Authority.HistoryLineage != "" && !waitauthority.ValidateIdentifier(c.Authority.HistoryLineage) {
 		return fmt.Errorf("[authority] invalid history_lineage %q", c.Authority.HistoryLineage)
 	}
-	if len(c.Authority.OperatorKeys) > 0 || len(c.Authority.OperatorSockets) > 0 || c.Authority.ConfiguredOperatorUID != nil || mode == WorkAuthorityV2 {
+	if len(c.Authority.OperatorKeys) > 0 || len(c.Authority.OperatorSockets) > 0 || c.Authority.ConfiguredOperatorUID != nil {
 		if _, err := c.WaitAuthorityCustodyConfig(); err != nil {
 			return err
 		}

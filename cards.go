@@ -668,9 +668,6 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 		Evidence:       ev,
 	}
 	if in.RequirePasskey {
-		if cfg.isAuthoritativeV2() {
-			return QuestionCard{}, "", errors.New("passkey-required question cards are supported only in local-store mode")
-		}
 		// Even reissuing identical wording is a new approval request.
 		revision, err := randomHexID(16)
 		if err != nil {

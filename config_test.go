@@ -1078,7 +1078,7 @@ func TestV2AuthB_ConfigDefaultOffT2bAndCustodyValidation(t *testing.T) {
 	if def.Tap.Enabled || def.Tap.V1DecisionAnswerEnabled || len(def.Tap.ExclusiveNonAgentDevices) != 0 {
 		t.Fatalf("default Tap config must keep T2b off and exclusive devices empty: %+v", def.Tap)
 	}
-	if def.isAuthoritativeV2() || def.Authority.Mode != "" {
+	if def.Authority.Mode != "" {
 		t.Fatalf("default Authority config must be disabled: %+v", def.Authority)
 	}
 
@@ -1110,7 +1110,7 @@ func TestV2AuthB_ConfigDefaultOffT2bAndCustodyValidation(t *testing.T) {
 			ExclusiveNonAgentDevices: []string{"phone-1"},
 		},
 		Authority: WaitAuthorityConfig{
-			Mode:                  WorkAuthorityV2,
+			Mode:                  WorkAuthorityLocalStore,
 			InstallationID:        "inst-test-1",
 			HistoryLineage:        "inst-auth-0000000000000001",
 			Epoch:                 1,
@@ -1167,6 +1167,33 @@ func TestV2AuthB_ConfigDefaultOffT2bAndCustodyValidation(t *testing.T) {
 	}}
 	if err := cfgBadMode.validateAuthority(); err == nil || !strings.Contains(err.Error(), "0600") {
 		t.Fatalf("expected 0600 socket mode rejection, got %v", err)
+	}
+}
+
+func TestConfigRefusesRetiredAuthorityMode(t *testing.T) {
+	load := func(t *testing.T, body string) error {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("repo = \"/tmp/repo\"\n"+body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadConfig()
+		return err
+	}
+	for _, mode := range []string{"authoritative_v2", " authoritative_v2 "} {
+		err := load(t, "[authority]\nmode = \""+mode+"\"\n")
+		if err == nil || !strings.Contains(err.Error(), "retired") || !strings.Contains(err.Error(), "[authority] mode") {
+			t.Fatalf("mode %q: loadConfig err = %v, want the retirement error", mode, err)
+		}
+	}
+	for _, body := range []string{"", "[authority]\n", "[authority]\nmode = \"local_store\"\n", "[authority]\nmode = \"\"\n"} {
+		if err := load(t, body); err != nil {
+			t.Fatalf("loadConfig(%q): %v", body, err)
+		}
+	}
+	if err := load(t, "[authority]\nmode = \"bogus\"\n"); err == nil || !strings.Contains(err.Error(), "unsupported mode") {
+		t.Fatalf("unknown mode err = %v, want unsupported mode", err)
 	}
 }
 

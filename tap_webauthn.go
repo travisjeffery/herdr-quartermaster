@@ -1410,7 +1410,7 @@ func (s *tapServer) handleWebAuthnAssertionOptions(w http.ResponseWriter, r *htt
 		s.refuseJSON(w, http.StatusBadRequest, "", "invalid assertion options request")
 		return
 	}
-	if !ident.SelfHost && (req.Kind != "tap" || s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil) {
+	if !ident.SelfHost && (req.Kind != "tap" || s.v1Authority != nil) {
 		s.refuseJSON(w, http.StatusForbidden, "", "remote passkey confirmation is only available for tap question cards in legacy mode")
 		return
 	}
