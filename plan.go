@@ -19,8 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // Execution plans (docs/design/execution-plan.md): a plan is a list of typed
@@ -121,7 +121,7 @@ func parsePlan(data []byte) (Plan, error) {
 			return p, bad("no op")
 		}
 		if s.Op == "bead.close" || strings.EqualFold(s.Op, "close") {
-			return p, waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatusOpen)
+			return p, protocol.NewDelegatedCloseDisabledError(protocol.BeadStatusOpen)
 		}
 		if s.Class < 0 || s.Class > 9 {
 			return p, bad("class must be 0-9")
@@ -623,7 +623,7 @@ func approvePlan(cfg Config, show func(string) (Bead, error), ref, by string, tt
 		return "", err
 	}
 	if p.Authority != nil && (p.Authority.ReceiptID != "" || p.Authority.TargetID != "" || p.Authority.ChildInstanceID != "") {
-		return "", waitauthority.NewError(waitauthority.CodeNotAuthorized, map[string]any{
+		return "", protocol.NewError(protocol.CodeNotAuthorized, map[string]any{
 			"reason": "manual_digest_approve_forbidden_for_derived_plan",
 		}, "Manual digest-only plan approve is forbidden for authoritative derived plan %s; obtain fresh bound ApplyWait receipt authority.", short(digest))
 	}

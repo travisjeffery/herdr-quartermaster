@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 type fakeCouncilEnv struct {
@@ -1112,8 +1112,8 @@ func TestV2AuthC_CouncilHelperOnlyViaApplyWait(t *testing.T) {
 	// 1. liveCouncilEnv.closeBead refuses unconditionally without ApplyWait (503).
 	liveEnv := liveCouncilEnv(defaultConfig(), Herdr{}, nil)
 	errLive := liveEnv.closeBead("coun-helper-1", "done")
-	var perrLive *waitauthority.ProtocolError
-	if !errors.As(errLive, &perrLive) || perrLive.Code != waitauthority.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
+	var perrLive *protocol.ProtocolError
+	if !errors.As(errLive, &perrLive) || perrLive.Code != protocol.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
 		t.Fatalf("liveCouncilEnv.closeBead without ApplyWait must refuse 503, got %v", errLive)
 	}
 }

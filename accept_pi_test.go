@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 func piEvent(v any) string {
@@ -374,12 +374,12 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 		}
 		f := &fakeClose{bead: bead, outs: []string{raw}}
 		cerr := closeBead(cfg, f.env(), bead.ID, "done", "worker", io.Discard)
-		var perr *waitauthority.ProtocolError
-		if !errors.As(cerr, &perr) || perr.Code != waitauthority.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
+		var perr *protocol.ProtocolError
+		if !errors.As(cerr, &perr) || perr.Code != protocol.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
 			t.Fatalf("%s: closeBead(pi) expected 409 close_unproven, got %v", name, cerr)
 		}
 		cp, _ := perr.Details["close_proof"].(map[string]any)
-		if cp["verifier"] != string(waitauthority.VerifierNotRun) || perr.Details["verdict_stored_as_pass"] != false {
+		if cp["verifier"] != string(protocol.VerifierNotRun) || perr.Details["verdict_stored_as_pass"] != false {
 			t.Fatalf("%s: unexpected details %+v", name, perr.Details)
 		}
 		if f.closed != "" || len(f.journal) != 0 {

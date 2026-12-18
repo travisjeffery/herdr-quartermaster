@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,8 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 type fakeOrphanEnv struct {
@@ -980,8 +978,8 @@ func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) 
 	// 1. liveOrphanFinishEnv.closeBead unconditionally refuses with 403 not_authorized.
 	liveEnv := Ticker{cfg: defaultConfig(), log: log.New(io.Discard, "", 0)}.liveOrphanFinishEnv()
 	errLive := liveEnv.closeBead("work-0142", "merged")
-	var perrLive *waitauthority.ProtocolError
-	if !errors.As(errLive, &perrLive) || perrLive.Code != waitauthority.CodeNotAuthorized || perrLive.HTTPStatus() != http.StatusForbidden {
+	var perrLive *protocol.ProtocolError
+	if !errors.As(errLive, &perrLive) || perrLive.Code != protocol.CodeNotAuthorized || perrLive.HTTPStatus() != http.StatusForbidden {
 		t.Fatalf("liveOrphanFinishEnv.closeBead must refuse 403 not_authorized, got %v", errLive)
 	}
 
@@ -990,13 +988,13 @@ func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) 
 	//    and ApplyWait via RefuseExcludedCloseWriter refuses 503 unsupported_authority.
 	statuses := []struct {
 		beadStatus string
-		authStatus waitauthority.BeadStatus
+		authStatus protocol.BeadStatus
 	}{
-		{StatusOpen, waitauthority.BeadStatusOpen},
-		{StatusInProgress, waitauthority.BeadStatusInProgress},
-		{StatusBlocked, waitauthority.BeadStatusBlocked},
-		{StatusNeedsMe, waitauthority.BeadStatusNeedsMe},
-		{"paused", waitauthority.BeadStatusPaused},
+		{StatusOpen, protocol.BeadStatusOpen},
+		{StatusInProgress, protocol.BeadStatusInProgress},
+		{StatusBlocked, protocol.BeadStatusBlocked},
+		{StatusNeedsMe, protocol.BeadStatusNeedsMe},
+		{"paused", protocol.BeadStatusPaused},
 	}
 
 	cfg := defaultConfig()
@@ -1006,14 +1004,6 @@ func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) 
 	for _, stCase := range statuses {
 		t.Run("status_"+stCase.beadStatus, func(t *testing.T) {
 			bid := "work-orphan-" + stCase.beadStatus
-			eng, store, _, _, ingress := newV2AuthCTestEngine(t, base, func(s *waitauthority.StateSnapshot) {
-				s.Beads[bid] = &waitauthority.BeadRecord{
-					BeadID:      bid,
-					Kind:        waitauthority.BeadKindTask,
-					Incarnation: 1,
-					Status:      stCase.authStatus,
-				}
-			})
 
 			b := Bead{
 				ID:        bid,
@@ -1035,12 +1025,9 @@ func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) 
 				t.Fatalf("status=%s: orphanFinishPass must admit 0 closes, closed=%v", stCase.beadStatus, f.closed)
 			}
 
-			perr := waitconsumer.RefuseExcludedCloseWriter(context.Background(), eng, 1, ingress, "orphanfinish", bid, "PR merged")
-			if perr == nil || perr.Code != waitauthority.CodeNotAuthorized || perr.HTTPStatus() != http.StatusForbidden {
+			perr := protocol.RefuseExcludedCloseWriter("orphanfinish")
+			if perr == nil || perr.Code != protocol.CodeNotAuthorized || perr.HTTPStatus() != http.StatusForbidden {
 				t.Fatalf("status=%s: RefuseExcludedCloseWriter(orphanfinish) expected 403 not_authorized, got %v", stCase.beadStatus, perr)
-			}
-			if store.Snapshot().Beads[bid].Status != stCase.authStatus {
-				t.Fatalf("status=%s: bead status mutated to %s", stCase.beadStatus, store.Snapshot().Beads[bid].Status)
 			}
 		})
 	}

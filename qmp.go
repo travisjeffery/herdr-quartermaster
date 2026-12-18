@@ -20,8 +20,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // qmp/1 is the protocol core every noun shares:
@@ -172,16 +172,16 @@ func asQMPError(err error) (*qmpError, bool) {
 	if errors.As(err, &qe) && qe != nil {
 		return qe, true
 	}
-	var pe *waitauthority.ProtocolError
+	var pe *protocol.ProtocolError
 	if errors.As(err, &pe) && pe != nil {
 		return qmpErrFromAuthority(pe), true
 	}
 	return nil, false
 }
 
-// qmpErrFromAuthority translates an internal waitauthority.ProtocolError into
+// qmpErrFromAuthority translates an internal protocol.ProtocolError into
 // the matching unified qmpError without losing code, retryability, or details.
-func qmpErrFromAuthority(perr *waitauthority.ProtocolError) *qmpError {
+func qmpErrFromAuthority(perr *protocol.ProtocolError) *qmpError {
 	if perr == nil {
 		return nil
 	}
