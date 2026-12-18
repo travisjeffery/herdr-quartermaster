@@ -82,6 +82,8 @@
     collapsed: new Set(text(storage.get(FOLD_KEY)).split(',').filter(Boolean)),
     later: new Set(),
     done: new Set(),
+    // Actions sent to /desk/actions, by ID, as last read.
+    actions: new Map(),
     rows: [],
     sel: '',
     peek: '', // a task opened from a link that has no row in the list
@@ -145,8 +147,65 @@
     }
     const res = await postJSON(path, payload);
     if (res.status === 401) { state.locked = true; throw new Error('session locked'); }
-    if (!res.ok || res.body?.ok === false) throw new Error(res.body?.error || `HTTP ${res.status}`);
+    if (!res.ok || res.body?.ok === false) {
+      const err = new Error(res.body?.error || res.body?.why || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.body = res.body;
+      throw err;
+    }
     return res.body || {};
+  }
+
+  // ---- operator actions (POST /desk/actions) ----
+
+  // Run one action through the desk's action endpoint and follow it to its
+  // outcome: queued, running, done, or blocked with the reason. A refusal
+  // for want of a passkey session falls back to a chat draft for the desk,
+  // when one is given; nothing is sent to the desk without the operator
+  // pressing Enter on it.
+  const actionKey = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  async function runAction(verb, target, args, { label, fallback } = {}) {
+    const body = { verb, target: target || '', args: args || {}, key: actionKey() };
+    let res;
+    try {
+      res = await mutate('/desk/actions', body, '/desk/actions/assertion/options');
+    } catch (err) {
+      if (fallback && M.needsPasskeyFallback(err.status, err.message)) {
+        toast(`${label || verb} needs a passkey session here; drafted it for the desk instead.`, 'warn');
+        compose(fallback.task || '', fallback.draft, !fallback.task);
+        return null;
+      }
+      if (err.body?.state) { reportAction(err.body, label); return err.body; }
+      throw new Error(`${label || verb} refused: ${err.message}`);
+    }
+    reportAction(res, label);
+    if (!res.terminal) followAction(res.id, label);
+    else void load(true);
+    return res;
+  }
+
+  function reportAction(a, label) {
+    state.actions.set(text(a.id), a);
+    const line = M.describeAction(a, label || text(a.verb));
+    toast(line.text, line.tone);
+    render();
+  }
+
+  // Follow a queued action until it finishes: the ticker runs it, each
+  // step lands on /desk/stream, and this reads it by ID.
+  function followAction(id, label, tries = 0) {
+    if (!id || tries > 200) return;
+    window.setTimeout(async () => {
+      let a = null;
+      try {
+        const res = await window.fetch(`/desk/actions/${encodeURIComponent(id)}`, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+        if (res.ok) a = await res.json();
+      } catch { /* try again */ }
+      const before = state.actions.get(id);
+      if (a && (!before || before.state !== a.state)) reportAction(a, label);
+      if (a?.terminal) { void load(true); return; }
+      followAction(id, label, tries + 1);
+    }, tries < 10 ? 1500 : 5000);
   }
 
   function setOnline(ok) {
@@ -477,11 +536,10 @@
     void load(true);
   });
 
-  const runMerge = (action) => busyWhile('', async () => {
+  const runMerge = (action) => busyWhile(selfHost() ? 'Verify with your passkey to merge…' : '', async () => {
     const pr = Number(action.pr_number) > 0 ? ` PR #${Math.floor(Number(action.pr_number))}` : '';
-    if (!(await chat?.send?.(`${action.task}: merge / roll out${pr}`))) throw new Error('Merge request not sent: the desk is offline.');
-    markDone(action);
-    toast(`Asked the desk to merge${pr} for ${action.task}.`, 'ok');
+    const target = text(action.pr_url) || text(action.task);
+    await runAction('MERGE', target, {}, { label: `Merge${pr} for ${action.task}`, fallback: { task: action.task, draft: `${action.task}: merge / roll out${pr}` } });
   });
 
   const runAck = (action) => busyWhile('', async () => {
@@ -758,6 +816,34 @@
         closeStrip();
         toast(`Note added to ${task}.`, 'ok');
         wantDetail(task, true);
+      },
+    });
+  }
+
+  function promptCreateTask() {
+    promptLine({
+      kind: 'create', title: 'New task title', max: 200, placeholder: 'What should be built',
+      busyLabel: selfHost() ? 'Verify with your passkey to create the task…' : 'Creating…',
+      submit: async (title) => {
+        const res = await runAction('CREATE_TASK', '', { title }, { label: 'New task', fallback: { draft: `Create a task: ${title}` } });
+        state.prompt.busy = false;
+        // A null result drafted the request in the chat: leave focus there.
+        closeStrip(res !== null);
+        if (res?.task) openTask(res.task);
+      },
+    });
+  }
+
+  function promptGlobalLevel() {
+    promptLine({
+      kind: 'level', title: 'Global autonomy level: 0 up to [autonomy] max, or 8 with a lease ("8 4h")', max: 8,
+      busyLabel: selfHost() ? 'Verify with your passkey to set the level…' : 'Setting…',
+      submit: async (value) => {
+        const want = M.parseGlobalLevel(value);
+        if (!want) throw new Error('Give a level 0–8; level 8 takes a lease of 1h, 4h or 8h.');
+        const res = await runAction('SET_LEVEL', '', want, { label: `Global level ${want.level}`, fallback: { draft: `Set the global autonomy level to L${want.level}` } });
+        state.prompt.busy = false;
+        closeStrip(res !== null);
       },
     });
   }
@@ -1275,6 +1361,8 @@
       add(`Add a note to ${task}`, () => promptNote(task), 'e');
       add(`Set the autonomy level for ${task}`, () => promptLevel(task), 'l', 'dial');
       add(`Nudge ${task}`, () => compose(task, chat?.NUDGE_DRAFT), 'b', 'resume stalled');
+      add(`Stop the worker on ${task}`, () => void busyWhile(selfHost() ? 'Verify with your passkey…' : '', () => runAction('STOP', task, {}, { label: `Stop ${task}`, fallback: { task, draft: `${task}: stop the worker` } })), '', 'halt exit');
+      add(`Resume ${task}`, () => void busyWhile(selfHost() ? 'Verify with your passkey…' : '', () => runAction('RESUME', task, {}, { label: `Resume ${task}`, fallback: { task, draft: `${task}: resume` } })), '', 'restart worker');
       add(`Open the worker session for ${task}`, () => void openSession(task), 'O', 'pane herdr');
       if (prURLFor(task)) add(`Open the pull request for ${task}`, () => openPR(task), 'o', 'github');
       add(`Close ${task}`, () => promptClose(task), 'x');
@@ -1283,15 +1371,15 @@
     add('Go to the next decision', () => nextDecision(1), 'n', 'needs you queue');
     add('Reply to the desk\'s last message', () => { setZone('chat', { focus: false }); chat?.replyLast?.(); }, 'r');
     add('Browse messages', () => { setZone('chat', { focus: false }); chat?.enterLog?.(); }, 'm', 'chat history');
-    add('New task: tell the desk what to build', () => compose('', 'Create a task: ', true), '', 'create start work');
+    add('New task', () => promptCreateTask(), '', 'create start work');
     add('Desk status', () => void chat?.send?.('status'), '', 'overview');
     // Proposals are not in the queue unless [distill] decisions puts them
     // there; this is the page's way to them otherwise.
     const proposals = list(state.snap?.proposals).length;
     if (proposals && !M.buildQueue(state.snap).some((a) => text(a.kind) === 'proposal')) add(`Review distillation proposals (${proposals}, asks the desk)`, () => compose('', 'List the pending distill proposals (quartermaster distill list) and what each one would change.', true), '', 'distill suggestions');
-    add('Set the global autonomy level (asks the desk)', () => compose('', 'Set the global autonomy level to L', true), '', 'dial');
-    add('Stop autonomy everywhere (asks the desk)', () => compose('', 'Turn autonomy off everywhere (quartermaster autonomy off).', true), '', 'halt pause');
-    add('Turn autonomy back on (asks the desk)', () => compose('', 'Turn autonomy back on (quartermaster autonomy on).', true), '', 'resume');
+    add('Set the global autonomy level', () => promptGlobalLevel(), '', 'dial');
+    add('Stop autonomy everywhere', () => void busyWhile(selfHost() ? 'Verify with your passkey…' : '', () => runAction('AUTONOMY_OFF', '', {}, { label: 'Autonomy off', fallback: { draft: 'Turn autonomy off everywhere (quartermaster autonomy off).' } })), '', 'halt pause');
+    add('Turn autonomy back on', () => void busyWhile(selfHost() ? 'Verify with your passkey…' : '', () => runAction('AUTONOMY_ON', '', {}, { label: 'Autonomy on', fallback: { draft: 'Turn autonomy back on (quartermaster autonomy on).' } })), '', 'resume');
     add('Show work', () => setLens('work'), 'w');
     if (state.collapsed.size) add('Unfold every section', () => { state.collapsed.clear(); storage.set(FOLD_KEY, ''); render(); }, '', 'expand');
     add('Show updates', () => setLens('updates'), 'u', 'ran without you changes feed');
