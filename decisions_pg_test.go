@@ -168,3 +168,54 @@ func TestDecisionLedgerEventsAreNotResumeReceipts(t *testing.T) {
 		t.Fatalf("a ledger event resumed a suspended wait: %+v found=%v err=%v", cand, found, err)
 	}
 }
+
+// The ticker's reconcile reads the same snapshot the page does, built
+// without links, and opens and withdraws decisions from it.
+func TestDecisionReconcileFromTheDeskSnapshot(t *testing.T) {
+	storeEnv := newStorePGTestEnv(t)
+	ctx := context.Background()
+	rt, ok, err := openRuntimePG(ctx)
+	if err != nil || !ok {
+		t.Fatalf("openRuntimePG = %v, %v", ok, err)
+	}
+	f := newFakeQuestion("idle")
+	f.bead.ID = storeEnv.create(t, "Roll out the change")
+	f.bead.Title = "Roll out the change"
+	f.agent.Name = f.bead.ID
+	penv := f.env()
+	s := &tapServer{
+		env: penv,
+		inbox: &tapInboxEnv{
+			active:          func() ([]Bead, error) { return []Bead{f.bead}, nil },
+			agents:          func() ([]Agent, error) { return []Agent{*f.agent}, nil },
+			loadState:       func() TickerState { return TickerState{} },
+			loadSnooze:      func() SnoozeState { return SnoozeState{} },
+			listDelegations: func() ([]Delegation, error) { return nil, nil },
+		},
+		now:     time.Now,
+		logf:    func(string, ...any) {},
+		noLinks: true,
+	}
+	q, _ := parseNeedsMeQuestion(questionNotes)
+	id := decisionID(decisionLineage(), decisionKindDecide, f.bead.ID, q.Hash)
+
+	opened, withdrawn, err := reconcileDecisionsFrom(ctx, rt, s, time.Now())
+	if err != nil || opened != 1 || withdrawn != 0 {
+		t.Fatalf("first reconcile: opened %d withdrawn %d err %v", opened, withdrawn, err)
+	}
+	var kind, taskID, question string
+	var class int
+	if err := rt.appDB.Pool().QueryRow(ctx, `SELECT kind, COALESCE(task_id, ''), class, question FROM qm_core.decisions WHERE id = $1`, id).Scan(&kind, &taskID, &class, &question); err != nil {
+		t.Fatal(err)
+	}
+	if kind != decisionKindDecide || taskID != f.bead.ID || class != 7 || !strings.Contains(question, "Ship to all regions") {
+		t.Fatalf("opened row = kind %q task %q class %d question %q", kind, taskID, class, question)
+	}
+	// The worker took the question back: the decision went away unanswered.
+	f.bead.Status = StatusInProgress
+	f.bead.Notes = "carrying on"
+	opened, withdrawn, err = reconcileDecisionsFrom(ctx, rt, s, time.Now())
+	if err != nil || opened != 0 || withdrawn != 1 || decisionStateOf(t, rt, id) != decisionWithdrawn {
+		t.Fatalf("second reconcile: opened %d withdrawn %d err %v", opened, withdrawn, err)
+	}
+}

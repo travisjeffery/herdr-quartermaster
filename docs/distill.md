@@ -82,12 +82,37 @@ Additional `verifier_allow` safeguards:
 enabled = true          # default true; set false to disable scan, digest surfacing, and /inbox proposals
 window_days = 7         # default lookback window in days when --since is omitted (1..365)
 min_occurrences = 2     # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
+decisions = false       # default false; true lists pending proposals in the desk's decision queue
 ```
+
+### Proposals and the decision queue
+
+A proposal is a suggestion: no worker is waiting on it and nothing is blocked
+until you answer. By default (`decisions = false`) pending proposals are
+therefore **not** in the desk's **Needs you** list or its count, which holds
+the calls that work is waiting on. They are still in the hourly digest,
+`quartermaster distill list` and `quartermaster distill show`, in the
+`proposals` array of `/desk.json` and `/inbox.json`, and on their own review
+pages (`/desk/distill/<id>/approve` and `/desk/distill/<id>/dismiss`), with
+the same approval checks. The desk page has no list of them in this mode. Act
+on one with `quartermaster distill approve <id>` or `dismiss <id>`, by opening
+its review URL, or by asking the desk; when proposals are pending, the command
+palette (`Ctrl K`) offers **Review distillation proposals**, which drafts that
+request.
+
+`[distill]` is read when the web server starts, so restart it (the ticker,
+unless `[tap] standalone` is set) after changing this key.
+
+Set `decisions = true` to list them in the queue beside the other decisions,
+each with **Approve** and **Dismiss**. That was the behaviour before this key
+existed; the default changed because nearly every proposal raised that way
+was dismissed, and each one competed for attention with a call that did block
+work.
 
 ## Digest & Tailnet Web Inbox (`/inbox`) review
 
 - **Hourly digest (`quartermaster digest`):** When `[distill]` is enabled and pending proposals exist, `digest.md`, `digest --json`, and notification summaries include the pending count and top items (up to 5 in Markdown, with overflow count). When no pending proposals exist (or `[distill] enabled = false`), digest output is unchanged.
-- **1-tap Tailnet Web Inbox (`/inbox` and `/inbox.json`):** Pending proposals appear in the **Distill Proposals** section with **Review & Approve** (`/inbox/distill/<id>/approve`) and **Dismiss** (`/inbox/distill/<id>/dismiss`) links:
+- **Review pages (`/desk/distill/<id>/approve` and `/desk/distill/<id>/dismiss`; `/inbox/distill/...` are aliases):** Every pending proposal is in the `proposals` array of `/desk.json` and `/inbox.json` with its `approve_path` and `dismiss_path`. With `[distill] decisions = true` the desk's queue lists each one with **Approve** and **Dismiss**. By default nothing on the desk page links to them: open the review URL with an ID from `quartermaster distill list`, use the CLI, or ask the desk (the command palette's **Review distillation proposals** drafts the request). The review pages work the same either way:
   - Enforces the exact same fail-closed Tailnet boundary as `/inbox/plan/<digest>`: Tailnet source IP, `tailscale whois`, and explicit `[tap] devices` membership.
   - `GET` renders a read-only confirmation page (never mutates state or spends nonces) carrying an HMAC-SHA256 signed one-time token bound to the proposal ID, action, action payload hash (plus verifier config eligibility to prevent TOCTOU), authenticated device, expiry, and single-use nonce.
   - `POST` validates the token and device, atomically consumes the nonce, re-verifies proposal state, and executes with explicit operator identity (`--by <operator>`).

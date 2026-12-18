@@ -15,6 +15,8 @@ It renders no task data on the server. It reads `/desk.json` (with an ETag), the
 
 One selection drives all three: the focus pane shows it and your next message is about it. On screens narrower than 1180px the focus pane and the chat share the right side; under 760px the page shows one zone at a time, with **Queue**, **Detail** and **Desk** tabs at the bottom.
 
+**Needs you** holds what work is waiting on: approval prompts, questions, plans to approve, pull requests ready to merge and delegation results to acknowledge. Distillation proposals are suggestions nothing waits on, so they are not in it unless `[distill] decisions = true` ([docs/distill.md](distill.md#proposals-and-the-decision-queue)).
+
 ## Clearing a decision
 
 Each decision shows its question, the evidence, why it reached you, and its answers. One action is highlighted, and the bar under the answers says exactly what `Enter` will do.
@@ -24,7 +26,7 @@ Each decision shows its question, the evidence, why it reached you, and its answ
 - A CRITICAL card and a `RUN:` command have no default. Pick an answer, or run the command yourself.
 - A ready PR's default asks the desk to merge it; a delegation result's default acknowledges it.
 
-Picking an answer only highlights it. Only `Enter`, or **Confirm**, sends anything, and a passkey session then signs that exact answer. The page re-reads the live decision before posting, cannot abandon an answer once it is on its way, and never resends on an unconfirmed outcome. After an answer the next decision is selected. For a moment after the selection moves on its own (an answer advanced the queue, or a refresh removed the row), `Enter` confirms nothing, so a second press meant for the last item cannot answer the next one.
+Picking an answer only highlights it. Only `Enter`, or **Confirm**, sends anything, and a passkey session then signs that exact answer. The page's snapshot carries no answer links: on confirm it asks the server for the one link that answer needs, which the server mints only after re-reading the live decision. The page then re-reads the decision through that link before posting, cannot abandon an answer once it is on its way, and never resends on an unconfirmed outcome. After an answer the next decision is selected. For a moment after the selection moves on its own (an answer advanced the queue, or a refresh removed the row), `Enter` confirms nothing, so a second press meant for the last item cannot answer the next one.
 
 | Key | Action |
 | --- | --- |
@@ -36,6 +38,10 @@ Picking an answer only highlights it. Only `Enter`, or **Confirm**, sends anythi
 | `f` | Show or hide the worker's full context. |
 | `Y` | Copy a `RUN:` command. |
 | `n` / `N` | Next / previous decision, from anywhere. |
+
+### The decision ledger
+
+Every decision has a stable ID (`dec-<12hex>`), derived from the installation, its kind, its task and what it is about, so the same decision has the same ID on the page, in `/v1/decisions` and in `quartermaster board --decision`. On the PostgreSQL store each one is also a row in `qm_core.decisions` (migration 13): the ticker opens a row when a decision starts waiting and marks it withdrawn when it goes away unanswered, and every answer path (a tap or the page, the board, `quartermaster answer`, the coordinator's answer within its level, plan approval, distill approve and dismiss when proposals are decisions, acknowledging a delegation result, and the operator closing the task) records it answered, by whom and how. The ledger records outcomes; it never decides whether an answer is allowed. On the file store IDs are the same and nothing is recorded.
 
 ## Working with a task
 

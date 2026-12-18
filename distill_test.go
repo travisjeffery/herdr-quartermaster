@@ -45,6 +45,19 @@ func TestDistillConfigValidation(t *testing.T) {
 		if !cfg.Distill.enabled() || cfg.Distill.effectiveWindowDays() != 7 || cfg.Distill.effectiveMinOccurrences() != 2 {
 			t.Fatalf("unexpected defaults: enabled=%v window=%d min=%d", cfg.Distill.enabled(), cfg.Distill.effectiveWindowDays(), cfg.Distill.effectiveMinOccurrences())
 		}
+		if cfg.Distill.Decisions {
+			t.Fatal("proposals are decisions by default")
+		}
+	})
+
+	t.Run("proposals as decisions is opt-in", func(t *testing.T) {
+		cfg, err := writeCfg("repo = " + strconv.Quote(repoDir) + "\n\n[distill]\ndecisions = true\n")
+		if err != nil || !cfg.Distill.Decisions || !cfg.Distill.enabled() {
+			t.Fatalf("[distill] decisions = true: %+v, %v", cfg.Distill, err)
+		}
+		if _, err := writeCfg("repo = " + strconv.Quote(repoDir) + "\n\n[distill]\ndecisions = \"yes\"\n"); err == nil {
+			t.Fatal("a non-boolean [distill] decisions loaded")
+		}
 	})
 
 	t.Run("valid explicit table", func(t *testing.T) {
@@ -482,7 +495,9 @@ func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
 		t.Fatalf("deduplicated proposal = %+v", got)
 	}
 
-	// Dismiss permanently.
+	// Dismiss permanently. With [distill] decisions the proposal was in the
+	// queue, so dismissing it answers that decision.
+	env.cfg.Distill.Decisions = true
 	dismissed, err := distillDismiss(env, propID, "intentional strict boundary", "human", "cli")
 	if err != nil || dismissed.Status != distillStatusDismissed {
 		t.Fatalf("dismiss = %+v, err=%v", dismissed, err)
@@ -1111,6 +1126,31 @@ func TestTapInboxDistillApproveDismissAndGuards(t *testing.T) {
 	if snap.Counts.Proposals != 3 || len(snap.Proposals) != 3 {
 		t.Fatalf("inbox proposals = %d (count=%d), want 3", len(snap.Proposals), snap.Counts.Proposals)
 	}
+	// Listed, with their review links, but not in the decision queue unless
+	// [distill] decisions asks for that.
+	isProposal := func(a CatchupAction) bool { return a.Kind == "proposal" }
+	if snap.Catchup == nil || slices.ContainsFunc(snap.Catchup.Actions, isProposal) {
+		t.Fatalf("proposals are in the decision queue by default: %+v", snap.Catchup)
+	}
+	defaultQueue := len(snap.Catchup.Actions)
+	// [distill] decisions puts them back, through the same snapshot build.
+	s.fullCfg.Distill.Decisions = true
+	s.invalidateInboxCache()
+	var queued inboxSnapshot
+	if rec := inboxRequest(s, http.MethodGet, "/inbox.json", "", tapPhoneAddr); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &queued) != nil || queued.Catchup == nil {
+		t.Fatalf("GET /inbox.json with [distill] decisions = %d %q", rec.Code, rec.Body.String())
+	}
+	inQueue := 0
+	for _, a := range queued.Catchup.Actions {
+		if isProposal(a) {
+			inQueue++
+		}
+	}
+	if inQueue != 3 || len(queued.Catchup.Actions) != defaultQueue+3 || !strings.Contains(queued.Catchup.Headline, strconv.Itoa(defaultQueue+3)+" need you") {
+		t.Fatalf("queue with [distill] decisions: %d proposal(s) of %d action(s), headline %q", inQueue, len(queued.Catchup.Actions), queued.Catchup.Headline)
+	}
+	s.fullCfg.Distill.Decisions = false
+	s.invalidateInboxCache()
 	if !strings.Contains(rawJSON, allowProp.ID) {
 		t.Fatalf("/inbox.json missing proposal %s", allowProp.ID)
 	}
@@ -2380,15 +2420,23 @@ func TestDistillOperatorPrefProposeApproveAndApply(t *testing.T) {
 	}
 
 	// Operator applies instructions.md proposal and coordinator_rules removal proposal.
+	env.cfg.Distill.Decisions = true
 	if _, err := distillApprove(env, instrProp.ID, "alice", "cli", true); err != nil {
 		t.Fatalf("apply instructions proposal failed: %v", err)
 	}
 	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: decisionKindProposal, Subject: instrProp.ID, Answer: "approved", By: "alice", Via: "cli"})
+	// By default a proposal is not a decision, and approving it answers
+	// none.
+	env.cfg.Distill.Decisions = false
+	*answers = nil
 	if b, err := os.ReadFile(instrPath); err != nil || !strings.Contains(string(b), "Always include race detector verification.") {
 		t.Fatalf("instructions.md not updated: err=%v body=%q", err, b)
 	}
 	if _, err := distillApprove(env, removeProp.ID, "alice", "cli", true); err != nil {
 		t.Fatalf("apply remove rule proposal failed: %v", err)
+	}
+	if len(*answers) != 0 {
+		t.Fatalf("a proposal outside the queue recorded an answer: %+v", *answers)
 	}
 	reloaded2, err := loadOperatorPrefsFromDir(cfgDir, now, operatorPrefsLoadOpts{RequireConfig: true})
 	if err != nil || !slices.Equal(reloaded2.CoordinatorRules, []string{"Ask before touching staging clusters."}) {

@@ -200,7 +200,10 @@ func firstString(values []string) string {
 // enrichCatchupBacklog turns the read-only catch-up actions into the web
 // desk's actionable queue, and gives each one its identity as a decision. It
 // copies only the signed paths already present in this authenticated
-// snapshot; opening one still re-reads live state.
+// snapshot; opening one still re-reads live state. Distill proposals join
+// the queue only with proposalsAreDecisions ([distill] decisions): by
+// default nothing waits on one, so it is not a call the operator has to
+// make.
 //
 // It is the one producer of the set of open decisions: the page reads the
 // actions it leaves, and the ticker reconciles the decision ledger from the
@@ -210,7 +213,7 @@ func firstString(values []string) string {
 // A task holds one prompt or question at a time, so those merge with the
 // catch-up's own action for the task. A plan, a proposal and a delegation
 // result are each their own item, whatever else the task has.
-func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
+func enrichCatchupBacklog(snap *inboxSnapshot, lineage string, proposalsAreDecisions bool) {
 	if snap == nil || snap.Catchup == nil {
 		return
 	}
@@ -324,6 +327,9 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 		c.Actions = append(c.Actions, a)
 	}
 	for _, p := range snap.Proposals {
+		if !proposalsAreDecisions {
+			break
+		}
 		a := CatchupAction{
 			Title: "Distillation proposal", Kind: "proposal", Question: p.Summary,
 			Details: p.Signal, Class: p.Class, Subject: p.ID,

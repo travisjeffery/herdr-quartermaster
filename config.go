@@ -912,6 +912,12 @@ type DistillConfig struct {
 	// pattern-grouped operational friction signals (default 2; must be >= 1
 	// when explicitly set).
 	MinOccurrences int `toml:"min_occurrences"`
+	// Decisions puts pending proposals in the operator's decision queue
+	// (the desk's Needs you list and its count), beside the calls that
+	// block work. False (default) keeps them out: a proposal is a
+	// suggestion nothing waits on, and they stay in the digest,
+	// `quartermaster distill` and their own review pages.
+	Decisions bool `toml:"decisions"`
 }
 
 func (d DistillConfig) enabled() bool { return desktopBool(d.Enabled, true) }

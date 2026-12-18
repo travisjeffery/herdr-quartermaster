@@ -449,16 +449,7 @@ func decisionReconcileTickHook(t Ticker, p tickPass) error {
 	if decisionLineage() == "" {
 		return nil
 	}
-	s := decisionSnapshotSource(t)
-	root, stamp := s.inboxCache.localStateStamp()
-	base := s.buildInboxBase(ctx, p.Now, 0, root, stamp)
-	if base == nil || base.snap.Catchup == nil {
-		return nil
-	}
-	// A source that could not be read leaves its decisions out of the
-	// snapshot. They are not gone.
-	complete := len(base.snap.Warnings) == 0
-	opened, withdrawn, err := reconcileDecisions(ctx, rt, openDecisionsOf(base.snap.Catchup), complete, p.Now)
+	opened, withdrawn, err := reconcileDecisionsFrom(ctx, rt, decisionSnapshotSource(t), p.Now)
 	if err != nil {
 		return fmt.Errorf("reconcile decisions: %w", err)
 	}
@@ -504,4 +495,18 @@ func (s *tapServer) operatorAnswersSince(ctx context.Context, since time.Time) [
 		}
 	}
 	return out
+}
+
+// reconcileDecisionsFrom builds the snapshot s serves and reconciles the
+// ledger with the decisions it shows.
+func reconcileDecisionsFrom(ctx context.Context, rt *pgRuntime, s *tapServer, now time.Time) (opened, withdrawn int, err error) {
+	root, stamp := s.inboxCache.localStateStamp()
+	base := s.buildInboxBase(ctx, now, 0, root, stamp)
+	if base == nil || base.snap.Catchup == nil {
+		return 0, 0, nil
+	}
+	// A source that could not be read leaves its decisions out of the
+	// snapshot. They are not gone.
+	complete := len(base.snap.Warnings) == 0
+	return reconcileDecisions(ctx, rt, openDecisionsOf(base.snap.Catchup), complete, now)
 }

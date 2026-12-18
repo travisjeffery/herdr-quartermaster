@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -279,7 +280,7 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 			SourceBeads: []string{"t-work"},
 		}},
 	}
-	enrichCatchupBacklog(&snap, "lin-test")
+	enrichCatchupBacklog(&snap, "lin-test", true)
 	byTask := map[string]CatchupAction{}
 	for _, a := range snap.Catchup.Actions {
 		byTask[a.Task] = a
@@ -321,6 +322,57 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 	}
 }
 
+// A distill proposal is a suggestion nothing waits on. By default it is not
+// in the decision queue or its count; [distill] decisions puts it back.
+func TestEnrichCatchupBacklogLeavesProposalsOutByDefault(t *testing.T) {
+	build := func(proposalsAreDecisions bool) inboxSnapshot {
+		c := buildCatchup(catchupFixtureDigest(), t0.Add(-2*time.Hour))
+		snap := inboxSnapshot{
+			Catchup: &c,
+			Plans:   []inboxPlan{{Bead: "t-plan", Digest: "abc123", ShortDigest: "abc123", Title: "Apply prod change", ApprovePath: "/desk/plan/abc123", Class: 8}},
+			Proposals: []inboxDistillProposal{
+				{ID: "dp-1", Summary: "Remember the safe check", Class: 3, ApprovePath: "/desk/distill/dp-1/approve", DismissPath: "/desk/distill/dp-1/dismiss"},
+				{ID: "dp-2", Summary: "Allow a read-only command", Class: 9, ApprovePath: "/desk/distill/dp-2/approve", DismissPath: "/desk/distill/dp-2/dismiss"},
+			},
+		}
+		enrichCatchupBacklog(&snap, "lin-test", proposalsAreDecisions)
+		return snap
+	}
+	kinds := func(snap inboxSnapshot) map[string]int {
+		out := map[string]int{}
+		for _, a := range snap.Catchup.Actions {
+			out[a.Kind]++
+		}
+		return out
+	}
+	off, on := build(false), build(true)
+	if got := kinds(off); got["proposal"] != 0 || got["plan"] != 1 {
+		t.Fatalf("default queue kinds = %v, want the plan and no proposal", got)
+	}
+	if got := kinds(on); got["proposal"] != 2 || got["plan"] != 1 {
+		t.Fatalf("queue kinds with [distill] decisions = %v, want both proposals", got)
+	}
+	if len(on.Catchup.Actions) != len(off.Catchup.Actions)+2 {
+		t.Fatalf("queue lengths %d and %d differ by more than the proposals", len(on.Catchup.Actions), len(off.Catchup.Actions))
+	}
+	// The count the operator sees follows the queue.
+	if want := fmt.Sprintf("%d need you", len(off.Catchup.Actions)); !strings.Contains(off.Catchup.Headline, want) {
+		t.Fatalf("default headline = %q, want %q", off.Catchup.Headline, want)
+	}
+	if want := fmt.Sprintf("%d need you", len(on.Catchup.Actions)); !strings.Contains(on.Catchup.Headline, want) {
+		t.Fatalf("headline with [distill] decisions = %q, want %q", on.Catchup.Headline, want)
+	}
+	// The proposals themselves are still in the snapshot, for their review
+	// pages and for anything that lists them.
+	if len(off.Proposals) != 2 {
+		t.Fatalf("proposals in the default snapshot = %d, want 2", len(off.Proposals))
+	}
+	counts := inboxCounts{Questions: 1, Plans: 1, Proposals: 2}
+	if counts.decisions(false) != 2 || counts.decisions(true) != 4 || counts.Total() != 4 {
+		t.Fatalf("decision counts = %d by default, %d with proposals, total %d", counts.decisions(false), counts.decisions(true), counts.Total())
+	}
+}
+
 func TestEnrichCatchupBacklogAddsReadyPRsAndResultsWithoutDisplacingDecisions(t *testing.T) {
 	snap := inboxSnapshot{
 		Catchup: &Catchup{Actions: []CatchupAction{{Task: "t-decide", Kind: "decide", Class: 3, Question: "Ship?"}}},
@@ -330,7 +382,7 @@ func TestEnrichCatchupBacklogAddsReadyPRsAndResultsWithoutDisplacingDecisions(t 
 		},
 		HandoffResults: []inboxHandoffResult{{ID: "dlg-1", State: "completed", Bead: "t-dlg", Title: "Port the tests", Summary: "All green"}},
 	}
-	enrichCatchupBacklog(&snap, "lin-test")
+	enrichCatchupBacklog(&snap, "lin-test", true)
 	byKind := map[string]CatchupAction{}
 	for _, a := range snap.Catchup.Actions {
 		if _, dup := byKind[a.Kind]; dup {

@@ -1285,6 +1285,10 @@
     add('Browse messages', () => { setZone('chat', { focus: false }); chat?.enterLog?.(); }, 'm', 'chat history');
     add('New task: tell the desk what to build', () => compose('', 'Create a task: ', true), '', 'create start work');
     add('Desk status', () => void chat?.send?.('status'), '', 'overview');
+    // Proposals are not in the queue unless [distill] decisions puts them
+    // there; this is the page's way to them otherwise.
+    const proposals = list(state.snap?.proposals).length;
+    if (proposals && !M.buildQueue(state.snap).some((a) => text(a.kind) === 'proposal')) add(`Review distillation proposals (${proposals}, asks the desk)`, () => compose('', 'List the pending distill proposals (quartermaster distill list) and what each one would change.', true), '', 'distill suggestions');
     add('Set the global autonomy level (asks the desk)', () => compose('', 'Set the global autonomy level to L', true), '', 'dial');
     add('Stop autonomy everywhere (asks the desk)', () => compose('', 'Turn autonomy off everywhere (quartermaster autonomy off).', true), '', 'halt pause');
     add('Turn autonomy back on (asks the desk)', () => compose('', 'Turn autonomy back on (quartermaster autonomy on).', true), '', 'resume');
