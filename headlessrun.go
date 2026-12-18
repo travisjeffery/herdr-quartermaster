@@ -454,3 +454,16 @@ func headlessCmd(cfg Config, pos []string, by string, out io.Writer) error {
 	}
 	return errors.New("unknown headless command")
 }
+
+// `quartermaster headless`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "headless", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		return headlessCmd(cfg, pos, *g.by, os.Stdout)
+	}})
+}

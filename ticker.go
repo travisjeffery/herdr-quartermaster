@@ -46,13 +46,13 @@ type TickerState struct {
 	Layer2Revive time.Time `json:"layer2_revive,omitzero"`
 	// Layer2ReviveFailures counts failed revives in a row; each doubles the
 	// wait before the next.
-	Layer2ReviveFailures int `json:"layer2_revive_failures,omitempty"`
-	GHFailingFor      time.Time             `json:"gh_failing_since"`
-	GHFailingIn       []string              `json:"gh_failing_in"` // repos whose PR listing failed
-	LastVerify        time.Time             `json:"last_verify"`
-	Verified          map[string]VerifyMark `json:"verified,omitempty"`     // legacy; persisted in verify-state.json
-	VerifyRepos       map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
-	LastOrphanFinish  time.Time             `json:"last_orphan_finish,omitempty"`
+	Layer2ReviveFailures int                   `json:"layer2_revive_failures,omitempty"`
+	GHFailingFor         time.Time             `json:"gh_failing_since"`
+	GHFailingIn          []string              `json:"gh_failing_in"` // repos whose PR listing failed
+	LastVerify           time.Time             `json:"last_verify"`
+	Verified             map[string]VerifyMark `json:"verified,omitempty"`     // legacy; persisted in verify-state.json
+	VerifyRepos          map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
+	LastOrphanFinish     time.Time             `json:"last_orphan_finish,omitempty"`
 	// PaneReaps holds finished panes waiting out the reaper's grace
 	// period (panereap.go), by bead id.
 	PaneReaps map[string]paneReapMark `json:"pane_reaps,omitempty"`
@@ -1295,7 +1295,7 @@ func (t Ticker) once(st *TickerState) error {
 	t.processJobs(st, threads, agents, now)
 	t.checkSchedules(allBeads, now)
 	t.runTickHooks(tickPass{Now: now, Threads: threads, AllBeads: allBeads, Agents: agents, AgentsComplete: agentsComplete}) // tickhooks.go
-	t.reviveLayer2(st, agents, agentsComplete, now) // coordinator_claude.go
+	t.reviveLayer2(st, agents, agentsComplete, now)                                                                          // coordinator_claude.go
 	piCoordStatus := t.nudgeCoordinator(st, agents, now)
 	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
 	// Delegated mode only: wake and watch the background coordinator when
@@ -2371,4 +2371,23 @@ func (t Ticker) fixNames(st *TickerState) {
 	if relabelCoordinatorWorkspace(t.herdr, coordinator) {
 		t.log.Printf("relabelled the coordinator's workspace %s to %s", coordinator, toolName)
 	}
+}
+
+// `quartermaster tick`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "tick", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		if _, _, _, err := parseGenericFlags(env.Name, args); err != nil {
+			return err
+		}
+		var store tickerStateStore
+		st := store.load()
+		t := newTicker(cfg, log.New(os.Stderr, "", log.LstdFlags))
+		if err := t.once(&st); err != nil {
+			return err
+		}
+		_, err := store.save(st)
+		return err
+	}})
 }

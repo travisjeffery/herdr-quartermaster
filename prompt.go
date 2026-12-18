@@ -670,3 +670,31 @@ func init() {
 		return nil
 	}})
 }
+
+// `quartermaster answer`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "answer", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, perr := parseGenericFlags(env.Name, args)
+		if perr != nil {
+			return perr
+		}
+		if len(pos) != 2 {
+			return fmt.Errorf("usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
+		}
+		var (
+			msg string
+			err error
+		)
+		if *g.questionFlag && pos[0] != layer2Target {
+			msg, err = answerNeedsMeBy(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], "", *g.expect, *g.by, "cli", *g.reasonFlag, *g.classFlag)
+		} else {
+			msg, err = answerPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], *g.expect, *g.by, *g.classFlag)
+		}
+		if msg != "" {
+			fmt.Println(msg)
+		}
+		return err
+	}})
+}

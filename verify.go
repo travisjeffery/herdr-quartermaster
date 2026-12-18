@@ -1367,3 +1367,30 @@ func (t Ticker) verify(st *TickerState, now time.Time) {
 	st.Verified = nil
 	st.VerifyRepos = nil
 }
+
+// `quartermaster verify`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "verify", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		st := loadState()
+		loadVerifyStateInto(&st)
+		// The ticker's server: a worker running elsewhere isn't seen otherwise,
+		// and its bead would look unattended.
+		lines, err := verifyPass(cfg, liveVerifyEnv(cfg, h.on(cfg.coordSocket())), &st, pos, *g.yes, time.Now())
+		fmt.Print(strings.Join(append(lines, ""), "\n"))
+		if *g.yes && !errors.Is(err, errBudget) {
+			if serr := saveVerifyState(st); serr != nil {
+				return serr
+			}
+			if serr := saveCoreState(st); serr != nil {
+				return serr
+			}
+		}
+		return err
+	}})
+}

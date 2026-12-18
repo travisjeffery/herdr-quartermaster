@@ -59,10 +59,8 @@ const (
 // builtinCommands are the top-level commands main.go's run handles itself.
 // TestCmdRegistryBuiltinsMatchMain keeps this list equal to main.go's.
 var builtinCommands = []string{
-	"--help", "--version", "-V", "-h", "answer", "autoresearch", "bd-proxy", "close", "configure",
-	"coordinator", "desk", "dispatch", "focus", "gate", "headless", "help", "job", "resolve",
-	"resume", "roles", "rpc", "run", "stale", "startup", "sweep", "tap", "tell", "tick", "ticker",
-	"unconfigure", "verify", "version",
+	"--help", "--version", "-V", "-h", "autoresearch", "bd-proxy", "configure", "coordinator",
+	"desk", "gate", "help", "job", "roles", "run", "tap", "ticker", "version",
 }
 
 // commandNameRE is what a registered name may be: a lowercase word, with

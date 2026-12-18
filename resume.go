@@ -489,3 +489,33 @@ func stale(cfg Config, h Herdr, days int, release bool, by string) ([]string, er
 	}
 	return out, errors.Join(errs...)
 }
+
+// `quartermaster resume`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "resume", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		lines, err := resumeWithBackend(cfg, h, pos, *g.kind, *g.backend, *g.by)
+		fmt.Print(strings.Join(append(lines, ""), "\n"))
+		return err
+	}})
+}
+
+// `quartermaster stale`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "stale", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, _, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		lines, err := stale(cfg, h, *g.days, *g.release, *g.by)
+		fmt.Print(strings.Join(append(lines, ""), "\n"))
+		return err
+	}})
+}

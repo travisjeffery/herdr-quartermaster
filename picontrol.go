@@ -407,3 +407,30 @@ func tellCmd(cfg Config, h Herdr, show func(string) (Bead, error), id, text stri
 	}
 	return "typed into " + name + "'s pane" + onHost(host), nil
 }
+
+// `quartermaster tell`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "tell", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 2 {
+			return fmt.Errorf("usage: quartermaster tell <bead> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
+		}
+		if err := taskOwnershipFence(os.Getenv, "tell", pos[0]); err != nil {
+			return err
+		}
+		if o := (messageSendOpts{Bead: pos[0], Text: pos[1], NotAfter: *g.notAfterFlag, FactsValidUntil: *g.factsFlag, Urgency: *g.urgencyFlag, Key: *g.keyFlag, By: *g.by}); tellMessageFlagged(o) {
+			return tellMessageCmd(liveMessageEnv(cfg, h.on(cfg.coordSocket())), o, *g.jsonFlag, os.Stdout) // messages.go
+		}
+		msg, err := tellCmd(cfg, h.on(cfg.coordSocket()), Beads{}.Show, pos[0], pos[1])
+		if err != nil {
+			return err
+		}
+		fmt.Println(msg)
+		return nil
+	}})
+}

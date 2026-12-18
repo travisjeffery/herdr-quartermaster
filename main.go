@@ -4,7 +4,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -455,142 +454,8 @@ func run(args []string) error {
 		fmt.Println(msg)
 	case "desk":
 		return deskOpenCmd(cfg, h, *g.kind, *g.directFlag, *g.noStartFlag, pos, fs)
-	case "dispatch":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
-		}
-		if err := taskOwnershipFence(os.Getenv, "dispatch", pos[0]); err != nil {
-			return err
-		}
-		msg, err := dispatch(cfg, h, pos[0], DispatchOpts{
-			Kind:          *g.kind,
-			Role:          *g.roleFlag,
-			RolloutTarget: *g.rolloutTargetFlag,
-			Backend:       *g.backend,
-			Focus:         *g.focus,
-			Host:          *g.hostFlag,
-			Force:         *g.force,
-			By:            *g.by,
-			MaxIterations: *g.maxIterFlag,
-			SpendUSD:      *g.spendFlag,
-			HarnessDir:    *g.harnessDirFlag,
-			FrozenPaths:   g.freezeFlags,
-		})
-		if err != nil {
-			return err
-		}
-		fmt.Println(msg)
 	case "roles":
 		return rolesCmd(cfg, pos, *g.jsonFlag, os.Stdout)
-	case "headless":
-		return headlessCmd(cfg, pos, *g.by, os.Stdout)
-	case "rpc":
-		if len(pos) > 0 && (pos[0] == "retain" || pos[0] == "cleanup") {
-			if *g.force {
-				return errors.New("RPC maintenance has no force override")
-			}
-			return rpcMaintenanceCmd(cfg, pos, *g.by, *g.yes, *g.maxBytes, os.Stdout)
-		}
-		return rpcCmd(cfg, pos, *g.by, os.Stdout)
-	case "focus":
-		id := ""
-		if len(pos) > 0 {
-			id = pos[0]
-		} else if id, err = clipboardBead(); err != nil {
-			h.Notify("quartermaster: no bead", err.Error())
-			return err
-		}
-		msg, err := focusBead(cfg, h, id, *g.kind, *g.roleFlag) // focus is the operator's key, never the coordinator's
-		if err != nil {
-			h.Notify("quartermaster: "+id, err.Error())
-			return err
-		}
-		h.Notify("quartermaster: "+id, msg)
-		fmt.Println(msg)
-	case "resolve":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster resolve <bead> [--force]")
-		}
-		msg, err := resolve(cfg, h, pos[0], *g.force)
-		if err != nil {
-			return err
-		}
-		fmt.Println(msg)
-		if cfg.Reaper.reapOnClose() {
-			reapClosedBeadPanes(cfg, h.on(cfg.coordSocket()), pos[0], os.Stderr)
-		}
-	case "close":
-		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
-		}
-		if err := taskOwnershipFence(os.Getenv, "close", pos[0]); err != nil {
-			return err
-		}
-		if err := closeBead(cfg, liveCloseEnv(cfg), pos[0], *g.reasonFlag, *g.by, os.Stdout); err != nil {
-			return err
-		}
-		if cfg.Reaper.reapOnClose() {
-			reapClosedBeadPanes(cfg, h.on(cfg.coordSocket()), pos[0], os.Stderr)
-		}
-		return nil
-	case "sweep":
-		return sweep(cfg, liveSweepEnv(h), *g.yes, os.Stdout)
-	case "resume":
-		lines, err := resumeWithBackend(cfg, h, pos, *g.kind, *g.backend, *g.by)
-		fmt.Print(strings.Join(append(lines, ""), "\n"))
-		return err
-	case "stale":
-		lines, err := stale(cfg, h, *g.days, *g.release, *g.by)
-		fmt.Print(strings.Join(append(lines, ""), "\n"))
-		return err
-	case "verify":
-		st := loadState()
-		loadVerifyStateInto(&st)
-		// The ticker's server: a worker running elsewhere isn't seen otherwise,
-		// and its bead would look unattended.
-		lines, err := verifyPass(cfg, liveVerifyEnv(cfg, h.on(cfg.coordSocket())), &st, pos, *g.yes, time.Now())
-		fmt.Print(strings.Join(append(lines, ""), "\n"))
-		if *g.yes && !errors.Is(err, errBudget) {
-			if serr := saveVerifyState(st); serr != nil {
-				return serr
-			}
-			if serr := saveCoreState(st); serr != nil {
-				return serr
-			}
-		}
-		return err
-	case "tell":
-		if len(pos) != 2 {
-			return fmt.Errorf("usage: quartermaster tell <bead> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
-		}
-		if err := taskOwnershipFence(os.Getenv, "tell", pos[0]); err != nil {
-			return err
-		}
-		if o := (messageSendOpts{Bead: pos[0], Text: pos[1], NotAfter: *g.notAfterFlag, FactsValidUntil: *g.factsFlag, Urgency: *g.urgencyFlag, Key: *g.keyFlag, By: *g.by}); tellMessageFlagged(o) {
-			return tellMessageCmd(liveMessageEnv(cfg, h.on(cfg.coordSocket())), o, *g.jsonFlag, os.Stdout) // messages.go
-		}
-		msg, err := tellCmd(cfg, h.on(cfg.coordSocket()), Beads{}.Show, pos[0], pos[1])
-		if err != nil {
-			return err
-		}
-		fmt.Println(msg)
-	case "answer":
-		if len(pos) != 2 {
-			return fmt.Errorf("usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
-		}
-		var (
-			msg string
-			err error
-		)
-		if *g.questionFlag && pos[0] != layer2Target {
-			msg, err = answerNeedsMeBy(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], "", *g.expect, *g.by, "cli", *g.reasonFlag, *g.classFlag)
-		} else {
-			msg, err = answerPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], *g.expect, *g.by, *g.classFlag)
-		}
-		if msg != "" {
-			fmt.Println(msg)
-		}
-		return err
 	case "ticker":
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster ticker run|start|stop|status|notifications|service")
@@ -609,22 +474,6 @@ func run(args []string) error {
 		default:
 			return fmt.Errorf("unknown ticker command %q", pos[0])
 		}
-	case "tick":
-		var store tickerStateStore
-		st := store.load()
-		t := newTicker(cfg, log.New(os.Stderr, "", log.LstdFlags))
-		if err := t.once(&st); err != nil {
-			return err
-		}
-		_, err := store.save(st)
-		return err
-	case "startup":
-		// Herdr runs this when the plugin loads. Views don't survive a server
-		// restart, so the view is set again here.
-		if err := setView(socketRPC{herdrSocket()}); err != nil {
-			fmt.Fprintln(os.Stderr, "quartermaster: agent view:", err)
-		}
-		return tickerStart(cfg)
 	case "configure":
 		opts := configureOpts{
 			Repo:         *g.repoFlag,
@@ -645,14 +494,6 @@ func run(args []string) error {
 			}
 		}
 		return err
-	case "unconfigure":
-		if err := tickerStop(); err != nil {
-			return err
-		}
-		if err := unconfigure(socketRPC{herdrSocket()}, h.Agents, h.ClearState); err != nil {
-			return err
-		}
-		fmt.Println("agent view and sidebar tokens removed")
 	default:
 		return fmt.Errorf("unknown command %q\n\n%s", cmd, strings.TrimSpace(helpText()))
 	}
