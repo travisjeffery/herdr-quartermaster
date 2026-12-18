@@ -512,3 +512,10 @@ func needsMeSummaryNote(notes string, maxLen int) string {
 	}
 	return lastNote(notes, maxLen)
 }
+
+// `quartermaster snooze`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "snooze", documented: true, Run: func(env commandEnv, args []string) error {
+		return snoozeCmd(env.Cfg, liveSnoozeEnv(env.Cfg), args, env.Stdout)
+	}})
+}

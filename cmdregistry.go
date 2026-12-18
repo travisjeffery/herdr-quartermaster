@@ -42,6 +42,10 @@ type registeredCommand struct {
 	Operator bool
 	// Run gets the arguments after the command's name.
 	Run func(env commandEnv, args []string) error
+	// documented marks a command main.go's usage text already lists: it is
+	// not listed again under "More commands", and it runs as main.go's own
+	// cases do, its error returned as is.
+	documented bool
 }
 
 // Parents a subcommand may be registered under.
@@ -56,13 +60,10 @@ const (
 // TestCmdRegistryBuiltinsMatchMain keeps this list equal to main.go's.
 var builtinCommands = []string{
 	"--help", "--version", "-V", "-h", "action", "answer", "autonomy", "autoresearch",
-	"bd-proxy", "board", "card", "catchup", "close", "configure", "context", "coordinator",
-	"council", "desk", "digest", "dispatch", "distill", "executor", "focus", "gate",
-	"headless", "help", "host", "inbox", "inbox-runner", "job", "memory", "notify",
-	"plan", "prompt", "report", "resolve", "resume", "review", "roles", "rollout",
-	"router", "rpc", "run", "schedule", "shift", "show", "snooze", "stale", "startup",
+	"bd-proxy", "board", "catchup", "close", "configure", "context", "coordinator",
+	"desk", "digest", "dispatch", "executor", "focus", "gate",
+	"headless", "help", "host", "inbox", "job", "memory", "plan", "prompt", "report", "resolve", "resume", "roles", "router", "rpc", "run", "show", "stale", "startup",
 	"sweep", "tap", "tell", "tick", "ticker", "unconfigure", "verify", "version",
-	"watch", "workflow",
 }
 
 // commandNameRE is what a registered name may be: a lowercase word, with
@@ -162,6 +163,9 @@ func registeredCommands() []string {
 	defer cmdRegistryMu.RUnlock()
 	var out []string
 	for _, c := range cmdRegistry {
+		if c.documented {
+			continue
+		}
 		out = append(out, strings.TrimSpace("quartermaster "+c.Name+" "+c.Usage))
 	}
 	for parent, m := range subcmdRegistry {
@@ -199,6 +203,9 @@ func runRegisteredCommand(cfg Config, h Herdr, name string, c registeredCommand,
 		return fmt.Errorf("%w: `quartermaster %s` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the bead's autonomy level decides, and leave a step above it on its bead as needs_me for %s", errLayer2Operator, name, op, layerEnv, layerExec, op)
 	}
 	env := commandEnv{Cfg: cfg, Herdr: h, Name: name, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}
+	if c.documented {
+		return c.Run(env, args)
+	}
 	err := c.Run(env, args)
 	var ee *exitError
 	if errors.As(err, &ee) {

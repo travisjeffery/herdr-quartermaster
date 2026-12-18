@@ -384,37 +384,12 @@ func run(args []string) error {
 		return err
 	}
 	h := newHerdr()
-	if args[0] == "watch" {
-		return watchCmd(cfg, liveWatchEnv(cfg, h.on(cfg.coordSocket())), args[1:], os.Stdout)
-	}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
-	case "card":
-		return cardCmd(cfg, liveCardEnv(), rest, os.Stdin, os.Stdout)
-	case "workflow":
-		return workflowCmd(cfg, liveWorkflowEnv(cfg), rest, os.Stdin, os.Stdout)
 	case "job":
 		return jobCmd(cfg, liveJobEnv(cfg, h.on(cfg.coordSocket()), nil, nil, time.Time{}, nil), rest, os.Stdout)
-	case "snooze":
-		return snoozeCmd(cfg, liveSnoozeEnv(cfg), rest, os.Stdout)
-	case "inbox-runner":
-		return inboxRunnerCmd(cfg, liveInboxRunnerEnv(cfg, h.on(cfg.coordSocket()), nil), rest, os.Stdout)
-	case "notify":
-		return notifyCmd(cfg, liveNotifyEnv(cfg, nil), rest, os.Stdout)
-	case "review":
-		return reviewCmd(cfg, liveReviewLoopEnv(cfg, h), rest, os.Stdin, os.Stdout)
-	case "council":
-		return councilCmd(cfg, liveCouncilEnv(cfg, h, nil), rest, os.Stdin, os.Stdout)
-	case "rollout":
-		return rolloutCmd(cfg, liveRolloutChainEnv(cfg), rest, os.Stdout)
-	case "shift":
-		return shiftCmd(cfg, liveShiftEnv(cfg, h), rest, os.Stdout)
 	case "autoresearch":
 		return autoresearchCmd(cfg, rest, os.Stdout)
-	case "schedule":
-		return scheduleCmd(cfg, liveScheduleEnv(cfg, h.on(cfg.coordSocket())), rest, os.Stdout)
-	case "distill":
-		return distillCmd(cfg, liveDistillEnv(cfg), rest, os.Stdout)
 	case "tap":
 		if c, ok := lookupSubcommand(cmd, rest); ok { // cmdregistry.go
 			return runRegisteredCommand(cfg, h, cmd+" "+rest[0], c, rest[1:])

@@ -2215,3 +2215,10 @@ func watchCheckCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error
 	}
 	return nil
 }
+
+// `quartermaster watch`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "watch", documented: true, Run: func(env commandEnv, args []string) error {
+		return watchCmd(env.Cfg, liveWatchEnv(env.Cfg, env.Herdr.on(env.Cfg.coordSocket())), args, env.Stdout)
+	}})
+}

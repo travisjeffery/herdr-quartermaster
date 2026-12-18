@@ -1303,3 +1303,10 @@ func shiftCmd(cfg Config, env shiftEnv, args []string, out io.Writer) error {
 	_, err = fmt.Fprintln(out, res.Message)
 	return err
 }
+
+// `quartermaster shift`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "shift", documented: true, Run: func(env commandEnv, args []string) error {
+		return shiftCmd(env.Cfg, liveShiftEnv(env.Cfg, env.Herdr), args, env.Stdout)
+	}})
+}

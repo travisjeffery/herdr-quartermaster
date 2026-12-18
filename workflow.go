@@ -2922,3 +2922,10 @@ func writeWorkflowList(states []workflowState, asJSON bool, w io.Writer) error {
 	}
 	return nil
 }
+
+// `quartermaster workflow`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "workflow", documented: true, Run: func(env commandEnv, args []string) error {
+		return workflowCmd(env.Cfg, liveWorkflowEnv(env.Cfg), args, env.Stdin, env.Stdout)
+	}})
+}

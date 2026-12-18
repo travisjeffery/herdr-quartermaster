@@ -1688,3 +1688,10 @@ func formatScheduleRunResult(r ScheduleRunResult) string {
 		return fmt.Sprintf("%s%s  %s  %s", prefix, r.Name, strings.ToUpper(r.Outcome), r.Reason)
 	}
 }
+
+// `quartermaster schedule`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "schedule", documented: true, Run: func(env commandEnv, args []string) error {
+		return scheduleCmd(env.Cfg, liveScheduleEnv(env.Cfg, env.Herdr.on(env.Cfg.coordSocket())), args, env.Stdout)
+	}})
+}

@@ -2127,3 +2127,10 @@ func writeCouncilStatusText(w io.Writer, st CouncilState, now time.Time) {
 		_, _ = fmt.Fprintf(w, "cleanup:   pending resolve (%s)\n", strings.Join(st.PendingResolveBeads, ", "))
 	}
 }
+
+// `quartermaster council`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "council", documented: true, Run: func(env commandEnv, args []string) error {
+		return councilCmd(env.Cfg, liveCouncilEnv(env.Cfg, env.Herdr, nil), args, env.Stdin, env.Stdout)
+	}})
+}

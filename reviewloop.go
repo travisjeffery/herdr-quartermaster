@@ -2603,3 +2603,10 @@ func writePrettyJSON(w io.Writer, v any) error {
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
 }
+
+// `quartermaster review`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "review", documented: true, Run: func(env commandEnv, args []string) error {
+		return reviewCmd(env.Cfg, liveReviewLoopEnv(env.Cfg, env.Herdr), args, env.Stdin, env.Stdout)
+	}})
+}

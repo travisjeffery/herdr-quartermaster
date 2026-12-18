@@ -485,3 +485,10 @@ func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) e
 		return fmt.Errorf("unknown rollout command %q\n%s", sub, rolloutUsage)
 	}
 }
+
+// `quartermaster rollout`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "rollout", documented: true, Run: func(env commandEnv, args []string) error {
+		return rolloutCmd(env.Cfg, liveRolloutChainEnv(env.Cfg), args, env.Stdout)
+	}})
+}

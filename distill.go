@@ -3164,3 +3164,10 @@ func writeDistillJSON(out io.Writer, v any) error {
 	_, err = out.Write(append(b, '\n'))
 	return err
 }
+
+// `quartermaster distill`, documented in main.go's usage text.
+func init() {
+	registerCommand(registeredCommand{Name: "distill", documented: true, Run: func(env commandEnv, args []string) error {
+		return distillCmd(env.Cfg, liveDistillEnv(env.Cfg), args, env.Stdout)
+	}})
+}
