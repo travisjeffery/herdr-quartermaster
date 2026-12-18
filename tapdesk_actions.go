@@ -29,7 +29,10 @@ import (
 // on /desk/stream as run.* events and readable here by ID. CREATE_TASK,
 // SET_LEVEL, AUTONOMY_OFF and AUTONOMY_ON take effect in the request; their
 // outcome is in the response, is announced on the stream as a run.finished
-// event, and is readable by ID for as long as this server runs.
+// event, and is readable by ID for as long as this server runs. Their key
+// is durable: it is bound to the request in the idempotency store
+// (qm_core.idempotency_keys on Postgres, <state>/keys otherwise), so a retry
+// after a restart returns the first outcome instead of acting again.
 //
 // The guards are the other operator mutations' (/desk/close): desk
 // authentication, the same-origin POST guard, the desk mutation headers, a
@@ -51,7 +54,60 @@ const (
 	deskActionVerbSetLevel   = "SET_LEVEL"
 	deskActionVerbAutoOff    = "AUTONOMY_OFF"
 	deskActionVerbAutoOn     = "AUTONOMY_ON"
+	// deskActionKeyFamily is the idempotency family immediate actions'
+	// keys are bound in.
+	deskActionKeyFamily = "desk.action"
 )
+
+// errDeskActionInterrupted is a key whose first request stopped between
+// acting and recording the outcome: whether it took effect is unknown.
+var errDeskActionInterrupted = errors.New("an earlier request with this key was interrupted before its outcome was recorded; check whether it took effect, then send a new key")
+
+// errDeskActionKeyConflict is a key already bound to another action.
+var errDeskActionKeyConflict = errors.New("key already used for another action")
+
+// deskActionOnce runs do at most once per key, durably: the binding of key
+// to digest survives a restart of this server. The same key and digest
+// return the stored outcome (deduped); the same key with another digest is
+// errDeskActionKeyConflict. The key is bound as pending before do runs, so
+// a crash between do's effect and the stored outcome leaves it pending, and
+// a retry is refused (errDeskActionInterrupted) rather than acting twice:
+// CREATE_TASK is not idempotent. do reports a failure in the action's state,
+// which is recorded like a success.
+func deskActionOnce(key, digest, id string, now time.Time, do func() deskAction) (a deskAction, deduped bool, err error) {
+	err = withQMPKeyLock(deskActionKeyFamily, key, func() error {
+		rec, err := readQMPKey(deskActionKeyFamily, key)
+		if err != nil {
+			return err
+		}
+		if rec != nil {
+			if rec.RequestDigest != digest || rec.ID != id {
+				return errDeskActionKeyConflict
+			}
+			if rec.State != qmpKeyDone {
+				return errDeskActionInterrupted
+			}
+			if err := json.Unmarshal(rec.Result, &a); err != nil {
+				return fmt.Errorf("desk action record for key %q: %w", key, err)
+			}
+			deduped = true
+			return nil
+		}
+		rec = &qmpKeyRecord{V: qmpVersion, Family: deskActionKeyFamily, Key: key, RequestDigest: digest, ID: id, State: qmpKeyPending, CreatedAt: now}
+		if err := writeQMPKey(*rec); err != nil {
+			return err
+		}
+		a = do()
+		b, err := json.Marshal(a)
+		if err != nil {
+			return err
+		}
+		done := now
+		rec.State, rec.Result, rec.DoneAt = qmpKeyDone, b, &done
+		return writeQMPKey(*rec)
+	})
+	return a, deduped, err
+}
 
 var (
 	deskActionSyncIDRE = regexp.MustCompile(`^act-[0-9a-f]{24}$`)
@@ -472,29 +528,44 @@ func (s *tapServer) handleDeskActionPost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// An immediate action: the same key is the same action.
+	// An immediate action: the same key is the same action, durably. The
+	// digest covers the verb, the arguments and the key: anything else
+	// under this key is a different action.
 	s.deskActionMu.Lock()
 	defer s.deskActionMu.Unlock()
 	id := deskActionSyncIDPrefix + sha256HexString(parsed.Key + "\x00" + parsed.Digest)[:24]
-	if prev, ok := s.deskActions.forKey(parsed.Key); ok {
-		// The digest covers the verb, the arguments and the key: anything
-		// else under this key is a different action.
-		if prev.ID != id {
-			s.refuseJSON(w, http.StatusConflict, "", "key already used for another action")
-			return
+	var runErr error
+	a, deduped, err := deskActionOnce(parsed.Key, parsed.Digest, id, now, func() deskAction {
+		a := deskAction{ID: id, Verb: parsed.Verb, Key: parsed.Key, At: now, Done: true}
+		summary, task, err := s.runImmediateDeskAction(parsed, operator, via, now)
+		a.Task = task
+		if err != nil {
+			runErr = err
+			a.State, a.Why = JobStateBlocked, err.Error()
+		} else {
+			a.State, a.Summary = JobStateDone, summary
 		}
-		prev.Deduped = true
-		writeWebAuthnJSON(w, http.StatusOK, prev)
+		return a
+	})
+	switch {
+	case errors.Is(err, errDeskActionKeyConflict), errors.Is(err, errDeskActionInterrupted):
+		s.refuseJSON(w, http.StatusConflict, "", err.Error())
+		return
+	case err != nil && a.ID == "":
+		s.refuseJSON(w, http.StatusInternalServerError, "", "action not run: "+err.Error())
+		return
+	case err != nil:
+		// It ran, but its outcome was not recorded: a retry with this key
+		// is refused as interrupted rather than acting again.
+		s.logf("tap: desk action %s ran but its key %q was not recorded: %v", a.Verb, parsed.Key, err)
+	}
+	if deduped {
+		s.deskActions.put(a)
+		a.Deduped = true
+		writeWebAuthnJSON(w, http.StatusOK, a)
 		return
 	}
-	a := deskAction{ID: id, Verb: parsed.Verb, Key: parsed.Key, At: now, Done: true}
-	summary, task, err := s.runImmediateDeskAction(parsed, operator, via, now)
-	a.Task = task
-	if err != nil {
-		a.State, a.Why = JobStateBlocked, err.Error()
-	} else {
-		a.State, a.Summary = JobStateDone, summary
-	}
+	err = runErr
 	s.deskActions.put(a)
 	s.invalidateInboxCache()
 	s.announceDeskAction(a)
@@ -514,7 +585,11 @@ func (s *tapServer) runImmediateDeskAction(v validatedDeskAction, operator, via 
 		if repo := v.Args["repo"]; repo != "" {
 			labels = append(labels, repoLabel+repo)
 		}
-		b, err := Beads{}.Create(BeadCreateOpts{Title: v.Args["title"], Type: "task", Priority: v.Priority, Description: v.Args["description"], Labels: labels})
+		create := s.deskCreateTask
+		if create == nil {
+			create = Beads{}.Create
+		}
+		b, err := create(BeadCreateOpts{Title: v.Args["title"], Type: "task", Priority: v.Priority, Description: v.Args["description"], Labels: labels})
 		if err != nil {
 			return "", "", err
 		}
