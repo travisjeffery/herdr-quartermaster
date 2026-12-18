@@ -64,7 +64,16 @@ Each fallback runs as that backend's **strict default** with its own prompt:
 none of the primary's `mode`, `model`, `model_families` or `allow_*` /
 `deny_*` settings carries over, so a fallback never widens any backend's tool
 boundary. Only `minutes` is shared, and it bounds each backend's run
-separately.
+separately, so a close can take up to `minutes` times the length of the
+chain.
+
+A fallback whose program is not installed where the close runs is passed
+over, and the record says so (`[fallback not run: claude not installed where
+this close ran (...)]`). Closes run inside worker and coordinator processes,
+whose `PATH` can differ from your shell's, so check the backend resolves
+there. The run then ends as it would without that fallback: it is never
+counted as an infrastructure failure on its own. A fallback that starts and
+then fails (provider quota, a timeout) is an infrastructure failure as usual.
 
 The recorded verdict names the backend that produced it and why each earlier
 backend was passed over, in both the journal record and the `VERIFY:` note:

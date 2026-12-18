@@ -69,8 +69,7 @@ A PR gets an independent check before it counts: review and required checks. Two
 
 | Bead | What close does |
 |---|---|
-| Its notes link a PR, and nothing follows the merge | Closes it directly. No verifier. |
-| Labelled `rolling-out`, or Actions runs noted, or no PR noted | Runs the verifier first; closes only on a pass, removing `rolling-out`. |
+| Closed `--by worker` or `--by coordinator`, whatever its notes say (a merged PR, `rolling-out`, Actions runs, or no PR at all) | Runs the verifier first; closes only on a pass, removing `rolling-out`. A noted PR is evidence for the verifier, not a way past it. |
 | Closed `--by <operator>` (for example `--by human`, or from the board) | Closes it: you are the evaluator. An in-scope bead gets a `VERIFY: skipped [<operator>]` note. |
 
 **The verifier** is a separate headless agent quartermaster starts in the bead's repository, with a fresh context: the bead's title, description and criteria, and pointers to evidence (its PR and Actions run URLs, `RAN:` results you reported). It never sees the worker's notes or close reason, which are the claim it is checking. It is read-only by construction: the default `[verifier] command` is `claude -p` with no settings files or MCP servers, a read-only tool set (`Read`, `Grep`, `Glob`, `WebFetch` and an allowlist of read-only commands such as `gh pr view`, `gh run view`, `git log`, read-only task inspection, `kubectl get`) and `--permission-mode dontAsk`, which denies anything else instead of stopping at a prompt nobody is watching. It checks each criterion and ends with a verdict; quartermaster notes it on the bead (`VERIFY: pass|fail [verifier] ✓/✗ <criterion> — <evidence>; ...`) and appends it to `journal.jsonl`. Close trusts the journal, not the note, since a note is one `quartermaster task note` away for the worker being checked; a pass in the last hour lets a retried close skip a second run.

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -1078,6 +1080,69 @@ func TestCloseFallbackChain(t *testing.T) {
 		}
 	})
 
+	// A fallback that is not installed where the close runs (closes run in
+	// worker and coordinator processes, whose PATH differs) is passed over:
+	// the run ends as it would without that fallback, and says so.
+	notInstalled := fmt.Errorf("verifier claude: %w", &exec.Error{Name: "claude", Err: exec.ErrNotFound})
+	absent := `claude not installed where this close ran (verifier claude: exec: "claude": executable file not found in $PATH)`
+
+	t.Run("an absent fallback leaves the primary's unverifiable outcome", func(t *testing.T) {
+		f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {err: notInstalled}}}
+		var out strings.Builder
+		err := closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", &out)
+		if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyUnavailable) || f.status != StatusNeedsMe || f.closed != "" {
+			t.Fatalf("err=%v status=%q closed=%q", err, f.status, f.closed)
+		}
+		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyUnverifiable || !strings.Contains(f.journal[0].Text, "[fallback not run: "+absent+"]") || strings.Contains(f.journal[0].Text, "after fallback") {
+			t.Fatalf("journal: %+v", f.journal)
+		}
+		if fails, _ := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 0 || len(f.notes) != 1 ||
+			!strings.HasPrefix(f.notes[0], "VERIFY: unverifiable [verifier], escalated to human") || !strings.Contains(f.notes[0], "command(curl)") || !strings.Contains(f.notes[0], absent) {
+			t.Fatalf("fails=%d notes=%q", fails, f.notes)
+		}
+		// What the primary alone would do next: nothing runs again.
+		f.status = ""
+		if err := closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 1 || len(f.fallbackRuns) != 1 || len(f.notes) != 1 {
+			t.Fatalf("repeated close reran the chain: err=%v prompts=%d fallbacks=%d notes=%d", err, len(f.prompts), len(f.fallbackRuns), len(f.notes))
+		}
+		// The same close without the fallback ends the same way.
+		alone := piWithClaude()
+		alone.Verifier.Fallback = nil
+		g := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}}
+		if err := closeBead(alone, g.env(), g.bead.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || g.status != StatusNeedsMe || len(g.journal) != 1 || g.journal[0].Kind != f.journal[0].Kind {
+			t.Fatalf("primary alone: err=%v status=%q journal=%+v", err, g.status, g.journal)
+		}
+	})
+
+	t.Run("an absent fallback leaves the primary's infrastructure failure", func(t *testing.T) {
+		f := &fakeClose{bead: noPRBead(), runErr: infra, fallback: map[string]fakeVerifierRun{"claude": {err: notInstalled}}}
+		err := closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", io.Discard)
+		if !errors.Is(err, errVerifyUnavailable) || f.status != "" || f.closed != "" || len(f.notes) != 0 {
+			t.Fatalf("err=%v status=%q closed=%q notes=%q", err, f.status, f.closed, f.notes)
+		}
+		if !strings.Contains(err.Error(), "429 quota exhausted") {
+			t.Fatalf("error is not the primary's: %v", err)
+		}
+		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra || f.journal[0].Text != "pi infra (verifier pi: exit status 1: 429 quota exhausted); "+absent {
+			t.Fatalf("journal: %+v", f.journal)
+		}
+	})
+
+	t.Run("an absent fallback in the middle is passed over", func(t *testing.T) {
+		cfg := strictGateConfig()
+		cfg.Verifier = VerifierConfig{Backend: "pi", Fallback: []string{"claude", "agy"}}
+		f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{
+			"claude": {err: notInstalled},
+			"agy":    {out: passOut},
+		}}
+		if err := closeBead(cfg, f.env(), f.bead.ID, "audited", "worker", io.Discard); err != nil || f.closed != "audited" {
+			t.Fatalf("err=%v closed=%q", err, f.closed)
+		}
+		if want := "[verifier backend agy after fallback: pi unverifiable (command(curl)); " + absent + "]"; len(f.journal) != 1 || !f.journal[0].Pass || !strings.Contains(f.journal[0].Text, want) {
+			t.Fatalf("journal %+v lacks %q", f.journal, want)
+		}
+	})
+
 	t.Run("an infrastructure failure in the chain is never an escalation", func(t *testing.T) {
 		f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {err: errors.New("verifier claude: exit status 1: 503 service unavailable")}}}
 		err := closeBead(piWithClaude(), f.env(), f.bead.ID, "audited", "worker", io.Discard)
@@ -1092,6 +1157,32 @@ func TestCloseFallbackChain(t *testing.T) {
 			t.Fatalf("journal: %+v", f.journal)
 		}
 	})
+}
+
+// Only a program that could not be found or executed at all counts as not
+// installed. One that started and then failed is an infrastructure failure,
+// which a later close may get past.
+func TestVerifierNotInstalled(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	_, missing := runVerifier(VerifierConfig{Backend: "claude"}, t.TempDir(), "prompt")
+	if missing == nil || !verifierNotInstalled(missing) {
+		t.Fatalf("a backend missing from PATH: %v", missing)
+	}
+	absolute := fmt.Errorf("verifier x: %w", exec.Command(filepath.Join(t.TempDir(), "no-such-verifier")).Run())
+	if !verifierNotInstalled(absolute) {
+		t.Fatalf("a missing absolute program: %v", absolute)
+	}
+	for name, err := range map[string]error{
+		"a run that started and failed": fmt.Errorf("verifier sh: %w", exec.Command("/bin/sh", "-c", "exit 3").Run()),
+		"a timeout":                     fmt.Errorf("verifier pi: %w", context.DeadlineExceeded),
+		"a missing file it read":        fmt.Errorf("verifier pi: %w", &fs.PathError{Op: "open", Path: "/x", Err: fs.ErrNotExist}),
+		"a provider failure":            errors.New("verifier pi: exit status 1: 429 quota exhausted"),
+		"malformed output":              fmt.Errorf("%w: no VERDICT line", errVerifierOutput),
+	} {
+		if verifierNotInstalled(err) {
+			t.Errorf("%s (%v) was taken for a backend that is not installed", name, err)
+		}
+	}
 }
 
 func TestVerifierFallbackConfigValidation(t *testing.T) {

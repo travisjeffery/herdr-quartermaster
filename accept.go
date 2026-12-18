@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3467,7 +3468,26 @@ const (
 	// verifierInfra is no verdict at all: the verifier could not be launched,
 	// its provider failed, or it timed out.
 	verifierInfra = "infra"
+	// verifierAbsent is a fallback backend whose program is not installed
+	// where this close runs. Closes run inside worker and coordinator
+	// processes, whose PATH differs, so a backend one of them has may be
+	// missing for another. An absent fallback is passed over as if it were
+	// not in the chain: the run ends the way the backends that could start
+	// ended, never worse than it would without the fallback.
+	verifierAbsent = "absent"
 )
+
+// verifierNotInstalled reports whether a verifier run failed because its
+// program could not be found or executed at all, as opposed to starting and
+// then failing.
+func verifierNotInstalled(err error) bool {
+	var lookup *exec.Error
+	if errors.As(err, &lookup) {
+		return true
+	}
+	var pe *fs.PathError
+	return errors.As(err, &pe) && pe.Op == "fork/exec" && errors.Is(pe.Err, fs.ErrNotExist)
+}
 
 // verifyInfraAlert is how many infrastructure failures in a row, with no
 // verdict between them, raise a task's one verify_unavailable inbox item.
@@ -3531,8 +3551,11 @@ type verifierAttempt struct {
 // reason is why the chain moved on from a, for the record of whatever
 // backend answers next.
 func (a verifierAttempt) reason() string {
-	if a.outcome == verifierInfra {
+	switch a.outcome {
+	case verifierInfra:
 		return fmt.Sprintf("%s infra (%s)", a.backend, verifierHeadExcerpt(a.err.Error(), verifierDiagnosticLimit))
+	case verifierAbsent:
+		return fmt.Sprintf("%s not installed where this close ran (%s)", a.backend, verifierHeadExcerpt(a.err.Error(), verifierDiagnosticLimit))
 	}
 	return fmt.Sprintf("%s unverifiable (%s)", a.backend, verifierHeadExcerpt(strings.Join(a.res.policyBlocks(), ", "), verifierDiagnosticLimit))
 }
@@ -3598,7 +3621,8 @@ func (l verifierLink) attempt(cfg Config, b Bead, verifierContext string, now ti
 // it. With none, one infrastructure failure anywhere makes the run infra: a
 // backend that did not run might have checked what the others could not, so
 // a later close can still settle it. It is unverifiable only when every
-// backend ran and none could check.
+// backend that is installed here ran and none could check; an absent
+// fallback changes nothing.
 func chainOutcome(attempts []verifierAttempt) string {
 	last := attempts[len(attempts)-1].outcome
 	if last == verifierPass || last == verifierFail {
@@ -3619,14 +3643,29 @@ func chainReasons(attempts []verifierAttempt) string {
 	return strings.Join(parts, "; ")
 }
 
-// fallbackAudit names the backend whose verdict is recorded and why each
-// backend before it was passed over; "" when the primary answered.
-func fallbackAudit(attempts []verifierAttempt) string {
+// verdictAttempt is the index of the attempt whose verdict the run records:
+// the last one that is not an absent fallback. The primary is never absent.
+func verdictAttempt(attempts []verifierAttempt) int {
 	n := len(attempts) - 1
-	if n == 0 {
-		return ""
+	for n > 0 && attempts[n].outcome == verifierAbsent {
+		n--
 	}
-	return fmt.Sprintf(" [verifier backend %s after fallback: %s]", attempts[n].backend, chainReasons(attempts[:n]))
+	return n
+}
+
+// fallbackAudit names the backend whose verdict is recorded, why each
+// backend before it was passed over, and each fallback after it that is not
+// installed here; "" when the primary answered and nothing else was tried.
+func fallbackAudit(attempts []verifierAttempt) string {
+	n := verdictAttempt(attempts)
+	var audit string
+	if n > 0 {
+		audit = fmt.Sprintf(" [verifier backend %s after fallback: %s]", attempts[n].backend, chainReasons(attempts[:n]))
+	}
+	if n < len(attempts)-1 {
+		audit += fmt.Sprintf(" [fallback not run: %s]", chainReasons(attempts[n+1:]))
+	}
+	return audit
 }
 
 // unverifiableEscalated reports whether bead id's latest verdict is an
@@ -3730,12 +3769,15 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 			fmt.Fprintf(w, "%s: %s\n", b.ID, covErr.Message)
 			return fmt.Errorf("%w: %w", errVerifyCoverageRejected, covErr)
 		}
+		if i > 0 && a.outcome == verifierInfra && verifierNotInstalled(a.err) {
+			a.outcome = verifierAbsent
+		}
 		attempts = append(attempts, a)
 		if a.outcome == verifierPass || a.outcome == verifierFail {
 			break
 		}
 	}
-	last := attempts[len(attempts)-1]
+	last := attempts[verdictAttempt(attempts)]
 	summary := last.summary + fallbackAudit(attempts)
 	res := last.res
 	failing := strings.Join(res.failing(), "\n")
