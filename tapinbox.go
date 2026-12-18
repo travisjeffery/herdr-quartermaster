@@ -653,6 +653,10 @@ type inboxQuestion struct {
 
 	parkedKind  string    `json:"-"`
 	effectiveAt time.Time `json:"-"`
+	// decisionHash is the hash the question's decision ID is derived from:
+	// the live question's, or the structured card's when only a card exists
+	// (as projectV1QuestionDecision chooses it).
+	decisionHash string `json:"-"`
 }
 
 type inboxFreeTextLink struct {
@@ -1942,7 +1946,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
 	// Enrich after the handoff results exist: unacknowledged results join
 	// the queue alongside decisions and ready PRs.
-	enrichCatchupBacklog(&snap)
+	enrichCatchupBacklog(&snap, decisionLineage())
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
 
 	snap.Desk = &deskSummary
@@ -1992,8 +1996,20 @@ func (s *tapServer) readLivePrompt(b Bead, a *Agent) *ApprovalPrompt {
 }
 
 func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) (inboxPrompt, bool) {
-	links, err := mintTapLinks(s.secret, "", th.Bead.ID, p, now)
-	if err != nil || len(links) == 0 {
+	var links []tapLink
+	if s.noLinks {
+		// The same options, with nothing to tap.
+		for _, o := range p.Options {
+			links = append(links, tapLink{Option: o})
+		}
+	} else {
+		var err error
+		links, err = mintTapLinks(s.secret, "", th.Bead.ID, p, now)
+		if err != nil {
+			return inboxPrompt{}, false
+		}
+	}
+	if len(links) == 0 {
 		return inboxPrompt{}, false
 	}
 	opts := make([]inboxPromptOption, 0, len(links))
@@ -2003,7 +2019,7 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 			Label:    l.Option.Label,
 			Selected: l.Option.Selected,
 			Path:     l.URL,
-			URL:      s.linkURL(l.URL),
+			URL:      s.promptLinkURL(l.URL),
 		})
 	}
 	ages := computeBeadAges(th.Bead, now)
@@ -2028,6 +2044,24 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 		item.AgentStatus = th.Agent.Status
 	}
 	return item, true
+}
+
+// errTapLinksOff is why a snapshot built without answer links has none.
+var errTapLinksOff = errors.New("answer links are not minted for this snapshot")
+
+func (s *tapServer) mintFreeTextLink(bead string, q NeedsMeQuestion, now time.Time) (tapLink, error) {
+	if s.noLinks {
+		return tapLink{}, errTapLinksOff
+	}
+	return mintQuestionFreeTextTapLink(s.secret, "", bead, q, now)
+}
+
+// promptLinkURL is linkURL for a link that may not have been minted.
+func (s *tapServer) promptLinkURL(path string) string {
+	if path == "" {
+		return ""
+	}
+	return s.linkURL(path)
 }
 
 func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string, now time.Time) (item inboxQuestion) {
@@ -2103,13 +2137,18 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		// Structured card applies when it matches the live question hash (or
 		// carries no hash and matches the option count).
 		cardMatches := hasCard && (card.Hash == "" || card.Hash == q.Hash)
-		links, err := mintQuestionTapLinks(s.secret, "", b.ID, q, now)
+		item.decisionHash = q.Hash
+		var links []tapLink
+		err := errTapLinksOff
+		if !s.noLinks {
+			links, err = mintQuestionTapLinks(s.secret, "", b.ID, q, now)
+		}
 		if err == nil && len(links) == len(q.Options) {
 			exp := links[0].Exp
 			item.Expires = &exp
 			item.Tappable = true
 		}
-		if ft, err := mintQuestionFreeTextTapLink(s.secret, "", b.ID, q, now); err == nil {
+		if ft, err := s.mintFreeTextLink(b.ID, q, now); err == nil {
 			item.FreeText = &inboxFreeTextLink{
 				Path:     ft.URL,
 				URL:      s.linkURL(ft.URL),
@@ -2212,6 +2251,10 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 	// beadQuestion's live-note check).
 	if hasCard && (card.Hash == "" || !questionCardAnswered(b.Notes, card.Hash)) {
 		item.Kind = "structured"
+		item.decisionHash = card.Hash
+		if item.decisionHash == "" {
+			item.decisionHash = sha256Hex([]byte(b.ID + "\x00" + card.Question))[:8]
+		}
 		item.Question = card.Question
 		item.Details = card.Details
 		item.Critical = card.Critical || extractNoteCritical(b.Notes)
@@ -2245,7 +2288,8 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 	// live question is present; read-only fallback when the bead has no note text.
 	item.Kind = "free_text"
 	if fq, ok := parseFreeTextNeedsMeQuestion(b.Notes); ok {
-		if ft, err := mintQuestionFreeTextTapLink(s.secret, "", b.ID, fq, now); err == nil {
+		item.decisionHash = fq.Hash
+		if ft, err := s.mintFreeTextLink(b.ID, fq, now); err == nil {
 			exp := ft.Exp
 			item.Expires = &exp
 			item.Tappable = true

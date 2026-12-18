@@ -100,6 +100,8 @@ type Digest struct {
 	// Auto is the AUTO: steps taken since the last digest; Changes lists them
 	// grouped by class.
 	Auto []autoStep
+	// ChangeItems is Changes as data, without the automatic steps' lines.
+	ChangeItems []digestChange
 	// DistillPending holds pending closed-loop distillation proposals when
 	// [distill] is enabled and pending items exist.
 	DistillPending []DistillProposal
@@ -545,11 +547,41 @@ func autoChanges(prev digestState, beads []Bead) []autoStep {
 
 // digestChanges is what moved since the last digest. The first digest has
 // nothing to compare with, so it reports nothing.
+// digestChange is one state change since the last check: what a line of
+// Changes says, before it is prose.
+type digestChange struct {
+	// Kind is needs_you, blocked, merged, checks_green, approved or closed.
+	Kind string
+	// Task is the task the change is about (a PR's owner for PR changes).
+	Task string
+	// Line is the prose line; Text is the line without its leading label.
+	Line string
+	Text string
+}
+
+func digestChangeLines(items []digestChange) []string {
+	if items == nil {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.Line)
+	}
+	return out
+}
+
 func digestChanges(prev, next digestState, byID map[string]Bead, prOwner map[string]string, closed []Bead) []string {
+	return digestChangeLines(digestChangeItems(prev, next, byID, prOwner, closed))
+}
+
+func digestChangeItems(prev, next digestState, byID map[string]Bead, prOwner map[string]string, closed []Bead) []digestChange {
 	if prev.At.IsZero() {
 		return nil
 	}
-	var out []string
+	var out []digestChange
+	add := func(kind, task, label, text string) {
+		out = append(out, digestChange{Kind: kind, Task: task, Line: label + ": " + text, Text: text})
+	}
 	label := func(id string) string { return fmt.Sprintf("%s %s", id, shortTitle(byID[id].Title, 60)) }
 	ids := slices.Sorted(func(yield func(string) bool) {
 		for id := range next.Beads {
@@ -563,9 +595,9 @@ func digestChanges(prev, next digestState, byID map[string]Bead, prOwner map[str
 		_, seen := prev.Beads[id]
 		switch {
 		case s == SecNeedsYou && (!seen || was != SecNeedsYou):
-			out = append(out, "needs you: "+label(id))
+			add("needs_you", id, "needs you", label(id))
 		case s == SecBlocked && (!seen || was != SecBlocked):
-			out = append(out, "blocked: "+label(id))
+			add("blocked", id, "blocked", label(id))
 		}
 	}
 	urls := slices.Sorted(func(yield func(string) bool) {
@@ -584,23 +616,23 @@ func digestChanges(prev, next digestState, byID map[string]Bead, prOwner map[str
 		ref := pr.name() + " (" + prOwner[u] + ")"
 		switch {
 		case pr.State == "MERGED" && old.State != "MERGED":
-			out = append(out, "merged: "+ref)
+			add("merged", prOwner[u], "merged", ref)
 		case pr.State == "OPEN":
 			if pr.Checks == "SUCCESS" && old.Checks != "SUCCESS" {
-				out = append(out, "checks green: "+ref)
+				add("checks_green", prOwner[u], "checks green", ref)
 			}
 			if pr.ReviewDecision == "APPROVED" && old.ReviewDecision != "APPROVED" {
-				out = append(out, "approved: "+ref)
+				add("approved", prOwner[u], "approved", ref)
 			}
 		}
 	}
 	sort.SliceStable(closed, func(i, j int) bool { return closed[i].ClosedAt.Before(closed[j].ClosedAt) })
 	for _, b := range closed {
-		line := fmt.Sprintf("closed: %s %s", b.ID, shortTitle(b.Title, 60))
+		text := fmt.Sprintf("%s %s", b.ID, shortTitle(b.Title, 60))
 		if r := oneLine(b.CloseReason); r != "" {
-			line += " — " + shortTitle(r, 80)
+			text += " — " + shortTitle(r, 80)
 		}
-		out = append(out, line)
+		add("closed", b.ID, "closed", text)
 	}
 	return out
 }

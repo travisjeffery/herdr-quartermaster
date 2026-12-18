@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -278,7 +279,7 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 			SourceBeads: []string{"t-work"},
 		}},
 	}
-	enrichCatchupBacklog(&snap)
+	enrichCatchupBacklog(&snap, "lin-test")
 	byTask := map[string]CatchupAction{}
 	for _, a := range snap.Catchup.Actions {
 		byTask[a.Task] = a
@@ -287,11 +288,33 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 	if decide.Path != "/tap/free" || decide.FreeTextPath != "/tap/free" || decide.FreeTextMax != tapMaxFreeTextRunes || len(decide.Choices) != 2 || decide.Choices[1].Path != "/tap/two" || !decide.Choices[1].Recommended || decide.Details != "checks are green" {
 		t.Fatalf("decide action = %+v", decide)
 	}
-	if plan := byTask["t-plan"]; plan.Kind != "plan" || plan.Path != "/desk/plan/abc123" || plan.Hash != "abc123" {
+	// The task is the task, the hash a prompt or question hash, and what
+	// else identifies the decision is its subject.
+	if plan := byTask["t-plan"]; plan.Kind != "plan" || plan.Path != "/desk/plan/abc123" || plan.Subject != "abc123" || plan.Hash != "" {
 		t.Fatalf("plan action = %+v", plan)
 	}
-	if prop := byTask["dp-1"]; prop.Kind != "proposal" || len(prop.Choices) != 2 || prop.Choices[0].Path != "/desk/distill/dp-1/approve" || prop.Choices[1].Path != "/desk/distill/dp-1/dismiss" {
+	var prop CatchupAction
+	for _, a := range snap.Catchup.Actions {
+		if a.Kind == "proposal" {
+			prop = a
+		}
+	}
+	if prop.Task != "" || prop.Subject != "dp-1" || prop.Hash != "" || len(prop.Choices) != 2 || prop.Choices[0].Path != "/desk/distill/dp-1/approve" || prop.Choices[1].Path != "/desk/distill/dp-1/dismiss" {
 		t.Fatalf("proposal action = %+v", prop)
+	}
+	// Every item has an ID, and no two share one.
+	ids := map[string]string{}
+	for _, a := range snap.Catchup.Actions {
+		if !regexp.MustCompile(`^dec-[0-9a-f]{12}$`).MatchString(a.ID) {
+			t.Fatalf("%s action for %q has ID %q", a.Kind, a.Task, a.ID)
+		}
+		if other, dup := ids[a.ID]; dup {
+			t.Fatalf("%s and %s share ID %s", other, a.Kind, a.ID)
+		}
+		ids[a.ID] = a.Kind
+	}
+	if decide.ID != legacyDecisionID("lin-test", "question", "t-decide", decide.Hash) || decide.Subject != decide.Hash || decide.Hash == "" {
+		t.Fatalf("a question's ID is not the one /v1/decisions and the board derive: %+v", decide)
 	}
 	if !strings.Contains(snap.Catchup.Headline, "4 need you") {
 		t.Fatalf("headline = %q, want queue count including plan and proposal", snap.Catchup.Headline)
@@ -307,7 +330,7 @@ func TestEnrichCatchupBacklogAddsReadyPRsAndResultsWithoutDisplacingDecisions(t 
 		},
 		HandoffResults: []inboxHandoffResult{{ID: "dlg-1", State: "completed", Bead: "t-dlg", Title: "Port the tests", Summary: "All green"}},
 	}
-	enrichCatchupBacklog(&snap)
+	enrichCatchupBacklog(&snap, "lin-test")
 	byKind := map[string]CatchupAction{}
 	for _, a := range snap.Catchup.Actions {
 		if _, dup := byKind[a.Kind]; dup {

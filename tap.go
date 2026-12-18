@@ -653,6 +653,10 @@ func tapBaseFor(ip string, port int) string {
 }
 
 type tapServer struct {
+	// noLinks builds snapshots without signed answer links: for a reader
+	// that only wants what is waiting (the ticker's decision reconcile),
+	// which then needs no tap secret.
+	noLinks            bool
 	cfg                TapConfig
 	fullCfg            Config
 	env                promptEnv
