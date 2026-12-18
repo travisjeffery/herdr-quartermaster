@@ -86,7 +86,7 @@ func storeRestoreCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store restore", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	var o storeRestoreOptions
 	fs.StringVar(&o.File, "file", "", "logical .dump archive to restore (required)")
 	fs.StringVar(&o.Into, "into", "", "absent PGDATA directory to create (default: --pgdata)")

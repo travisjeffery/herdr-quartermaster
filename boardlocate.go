@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"golang.org/x/term"
 )
 
@@ -112,7 +112,7 @@ func liveDecisionBoard(cfg Config, h Herdr, locator string) (*board, error) {
 // Decision Queue with the cursor on the located question, or an error and no
 // board.
 func openDecisionBoard(cfg Config, env boardEnv, locator string, interactive bool, lineage func() (string, error), now func() time.Time) (*board, error) {
-	if !waitauthority.ValidateDecisionID(locator) {
+	if !protocol.ValidateDecisionID(locator) {
 		return nil, fmt.Errorf("board --decision wants an opaque dec-<12 hex> id, not %q; nothing opened", locator)
 	}
 	if !interactive {
