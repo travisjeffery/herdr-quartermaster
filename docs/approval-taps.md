@@ -301,7 +301,12 @@ creation, and zero confirmation nonce minting. Every response carries
     are a 30-day window, pruned hourly by the ticker; the task tables remain
     the record. Narrow a poll with `kinds=` or `audience=` to leave them out.
     Worker event streams (`qm_events_poll` under a worker profile) never
-    carry them.
+    carry them. The decision ledger (`qm_core.decisions`, migration 13)
+    writes `decision.opened`, `decision.answered` and `decision.withdrawn`
+    the same way, in the transaction that changes the row, with the
+    decision's ID, kind, class, state and who answered: never the question
+    or the answer text. They carry no answer receipt, so a suspended worker
+    never resumes on one.
   - `GET /v1/decisions` (`?bead=&state=&limit=&cursor=`) and
     `GET /v1/decisions/{id}` (`dec-<12hex>` only): strictly read-only
     `legacy_note_unverified` projection with `answerable_via_v1: false` and

@@ -522,6 +522,11 @@ func parseDistillTapToken(secret []byte, token string, now time.Time) (distillTa
 // View/JSON models for GET /desk, GET /desk.json, and legacy GET /inbox.json.
 
 type inboxSnapshot struct {
+	// decisionsPartial is set when a source of decisions could not be read
+	// (plans, desk events, a blocked worker's prompt), so what is missing
+	// from the snapshot is not known to be gone. The ticker's decision
+	// reconcile withdraws nothing from such a snapshot.
+	decisionsPartial bool `json:"-"`
 	Version         int                    `json:"version"`
 	GeneratedAt     time.Time              `json:"generated_at"`
 	Viewer          inboxViewer            `json:"viewer"`
@@ -663,6 +668,10 @@ type inboxQuestion struct {
 
 	parkedKind  string    `json:"-"`
 	effectiveAt time.Time `json:"-"`
+	// decisionHash is the hash the question's decision ID is derived from:
+	// the live question's, or the structured card's when only a card exists
+	// (as projectV1QuestionDecision chooses it).
+	decisionHash string `json:"-"`
 }
 
 type inboxFreeTextLink struct {
@@ -862,7 +871,12 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wantGzip := acceptsGzip(r)
-	etag, payload, err := base.getOrBuildJSONWire(s, ident, wantGzip)
+	// The desk page asks for the snapshot without signed answer links and
+	// mints the one it needs when the operator confirms
+	// (POST /desk/decisions/<id>/link), so the snapshot, and its ETag, stay
+	// the same while nothing changes.
+	noLinks := r.URL.Path == "/desk.json" && r.URL.Query().Get("links") == "0"
+	etag, payload, err := base.getOrBuildJSONWire(s, ident, wantGzip, noLinks)
 	if err != nil {
 		s.logf("tap: encode desk.json: %v", err)
 		s.refuseJSON(w, http.StatusInternalServerError, "", "could not encode snapshot JSON")
@@ -1669,6 +1683,9 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	// Collect pending checked plans first so question cards referencing a
 	// pending plan digest can link straight to its confirm page.
 	plans := s.collectPendingPlansFromDigests(planDigests, planDigestErr, activeByID, now)
+	if planDigestErr != nil || deskEvsErr != nil {
+		snap.decisionsPartial = true
+	}
 	pendingPlans := make(map[string]string, len(plans)*2)
 	for _, pl := range plans {
 		pendingPlans[pl.Digest] = pl.ApprovePath
@@ -1708,6 +1725,9 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		repo       string
 		pr         *PR
 		hasPrompt  bool
+		// promptUnread: the worker is blocked but its prompt could not be
+		// read.
+		promptUnread bool
 		prompt     inboxPrompt
 		hasQ       bool
 		parkedQ    bool
@@ -1756,10 +1776,12 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 		taskAuto := buildInboxTaskAutonomyWithCards(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now, cardReader)
 		if th.Agent != nil && th.Agent.Status == "blocked" {
+			res.promptUnread = true
 			if p := s.readLivePrompt(b, th.Agent); p != nil {
 				if item, ok := s.buildPromptItem(th, *p, now); ok {
 					res.hasPrompt = true
 					res.prompt = item
+					res.promptUnread = false
 				}
 			}
 		}
@@ -1848,6 +1870,9 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		r := &results[i]
 		if !r.ok {
 			continue
+		}
+		if r.promptUnread {
+			snap.decisionsPartial = true
 		}
 		if r.hasPrompt {
 			snap.Prompts = append(snap.Prompts, r.prompt)
@@ -1947,12 +1972,15 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 		c, next := catchupFromThreadsAt(s.fullCfg, threads, closedBeads, snoozes, prev, now)
 		catchupNext = next
+		if !c.Since.IsZero() {
+			c.DecidedItems = append(c.DecidedItems, s.operatorAnswersSince(ctx, c.Since)...)
+		}
 		snap.Catchup = &c
 	}
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
 	// Enrich after the handoff results exist: unacknowledged results join
 	// the queue alongside decisions and ready PRs.
-	enrichCatchupBacklog(&snap, s.fullCfg.Distill.Decisions)
+	enrichCatchupBacklog(&snap, decisionLineage(), s.fullCfg.Distill.Decisions)
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
 
 	snap.Desk = &deskSummary
@@ -2002,8 +2030,20 @@ func (s *tapServer) readLivePrompt(b Bead, a *Agent) *ApprovalPrompt {
 }
 
 func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) (inboxPrompt, bool) {
-	links, err := mintTapLinks(s.secret, "", th.Bead.ID, p, now)
-	if err != nil || len(links) == 0 {
+	var links []tapLink
+	if s.noLinks {
+		// The same options, with nothing to tap.
+		for _, o := range p.Options {
+			links = append(links, tapLink{Option: o})
+		}
+	} else {
+		var err error
+		links, err = mintTapLinks(s.secret, "", th.Bead.ID, p, now)
+		if err != nil {
+			return inboxPrompt{}, false
+		}
+	}
+	if len(links) == 0 {
 		return inboxPrompt{}, false
 	}
 	opts := make([]inboxPromptOption, 0, len(links))
@@ -2013,7 +2053,7 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 			Label:    l.Option.Label,
 			Selected: l.Option.Selected,
 			Path:     l.URL,
-			URL:      s.linkURL(l.URL),
+			URL:      s.promptLinkURL(l.URL),
 		})
 	}
 	ages := computeBeadAges(th.Bead, now)
@@ -2038,6 +2078,24 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 		item.AgentStatus = th.Agent.Status
 	}
 	return item, true
+}
+
+// errTapLinksOff is why a snapshot built without answer links has none.
+var errTapLinksOff = errors.New("answer links are not minted for this snapshot")
+
+func (s *tapServer) mintFreeTextLink(bead string, q NeedsMeQuestion, now time.Time) (tapLink, error) {
+	if s.noLinks {
+		return tapLink{}, errTapLinksOff
+	}
+	return mintQuestionFreeTextTapLink(s.secret, "", bead, q, now)
+}
+
+// promptLinkURL is linkURL for a link that may not have been minted.
+func (s *tapServer) promptLinkURL(path string) string {
+	if path == "" {
+		return ""
+	}
+	return s.linkURL(path)
 }
 
 func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string, now time.Time) (item inboxQuestion) {
@@ -2113,13 +2171,18 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		// Structured card applies when it matches the live question hash (or
 		// carries no hash and matches the option count).
 		cardMatches := hasCard && (card.Hash == "" || card.Hash == q.Hash)
-		links, err := mintQuestionTapLinks(s.secret, "", b.ID, q, now)
+		item.decisionHash = q.Hash
+		var links []tapLink
+		err := errTapLinksOff
+		if !s.noLinks {
+			links, err = mintQuestionTapLinks(s.secret, "", b.ID, q, now)
+		}
 		if err == nil && len(links) == len(q.Options) {
 			exp := links[0].Exp
 			item.Expires = &exp
 			item.Tappable = true
 		}
-		if ft, err := mintQuestionFreeTextTapLink(s.secret, "", b.ID, q, now); err == nil {
+		if ft, err := s.mintFreeTextLink(b.ID, q, now); err == nil {
 			item.FreeText = &inboxFreeTextLink{
 				Path:     ft.URL,
 				URL:      s.linkURL(ft.URL),
@@ -2222,6 +2285,10 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 	// beadQuestion's live-note check).
 	if hasCard && (card.Hash == "" || !questionCardAnswered(b.Notes, card.Hash)) {
 		item.Kind = "structured"
+		item.decisionHash = card.Hash
+		if item.decisionHash == "" {
+			item.decisionHash = sha256Hex([]byte(b.ID + "\x00" + card.Question))[:8]
+		}
 		item.Question = card.Question
 		item.Details = card.Details
 		item.Critical = card.Critical || extractNoteCritical(b.Notes)
@@ -2255,7 +2322,8 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 	// live question is present; read-only fallback when the bead has no note text.
 	item.Kind = "free_text"
 	if fq, ok := parseFreeTextNeedsMeQuestion(b.Notes); ok {
-		if ft, err := mintQuestionFreeTextTapLink(s.secret, "", b.ID, fq, now); err == nil {
+		item.decisionHash = fq.Hash
+		if ft, err := s.mintFreeTextLink(b.ID, fq, now); err == nil {
 			exp := ft.Exp
 			item.Expires = &exp
 			item.Tappable = true

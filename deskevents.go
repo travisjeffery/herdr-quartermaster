@@ -1136,6 +1136,12 @@ type deskAck struct {
 // whole call. Acknowledging again what is already archived is a no-op. It
 // reads and writes only the desk inbox, never <state>/inbox.
 func ackDeskEvents(ids []string) ([]deskAck, error) {
+	return ackDeskEventsBy(ids, "desk", "desk ack")
+}
+
+// ackDeskEventsBy is ackDeskEvents, recording who acknowledged a delegation
+// result (by) and how (via) in the decision ledger.
+func ackDeskEventsBy(ids []string, by, via string) ([]deskAck, error) {
 	items, err := readDeskEvents()
 	if err != nil {
 		return nil, err
@@ -1167,6 +1173,13 @@ func ackDeskEvents(ids []string) ([]deskAck, error) {
 	// Best effort: a lost stamp costs `desk metrics` one ack time, never
 	// the ack itself.
 	_ = stampDeskAcks(items, files, time.Now())
+	acked := map[string]bool{}
+	for _, it := range items {
+		if deskDelegationResult(it.Kind) && it.DelegationID != "" && slices.Contains(files, it.File) && !acked[it.DelegationID] {
+			acked[it.DelegationID] = true
+			noteDecisionAnswered(decisionOutcome{Kind: decisionKindResult, Subject: it.DelegationID, Answer: "acknowledged", By: by, Via: via})
+		}
+	}
 	return acks, nil
 }
 

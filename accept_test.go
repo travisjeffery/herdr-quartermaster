@@ -873,6 +873,7 @@ func TestCloseFreshPassNotReusedAfterUnverifiableRun(t *testing.T) {
 }
 
 func TestCloseUnverifiableLeavesOperatorCloseAndRounds(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	// The operator's own close is untouched by an unverifiable escalation.
 	f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}}
 	if err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
@@ -881,6 +882,12 @@ func TestCloseUnverifiableLeavesOperatorCloseAndRounds(t *testing.T) {
 	if err := closeBead(strictGateConfig(), f.env(), f.bead.ID, "checked by hand", "human", io.Discard); err != nil || f.closed != "checked by hand" || len(f.prompts) != 1 {
 		t.Fatalf("operator close: err=%v closed=%q prompts=%d", err, f.closed, len(f.prompts))
 	}
+	// The operator's close answers what the task was waiting on them for;
+	// the worker's refused close answered nothing.
+	if len(*answers) != 1 {
+		t.Fatalf("recorded answers = %+v", *answers)
+	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Task: f.bead.ID, Answer: "closed", By: "human", Via: "close"})
 
 	// A real failure beside a policy block is still a fail: it spends rounds
 	// and goes back to the worker, then to the operator at max_rounds.

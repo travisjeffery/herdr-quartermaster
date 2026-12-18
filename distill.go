@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2215,6 +2216,16 @@ func distillApprove(env distillEnv, ref, by, via string, applyConfig bool) (Dist
 // that the reloaded proposal is still pending and matches expectedBindingHash
 // (including live verifier config eligibility for verifier_allow).
 func distillApproveChecked(env distillEnv, ref, by, via string, applyConfig bool, expectedBindingHash string) (DistillApproveResult, error) {
+	res, err := distillApproveCheckedOnce(env, ref, by, via, applyConfig, expectedBindingHash)
+	// A proposal is a decision only when [distill] decisions puts it in the
+	// queue; otherwise there is nothing in the ledger to answer.
+	if err == nil && env.cfg.Distill.Decisions {
+		noteDecisionAnswered(decisionOutcome{Kind: decisionKindProposal, Subject: res.Proposal.ID, Answer: "approved", By: cmp.Or(strings.TrimSpace(by), "coordinator"), Via: cmp.Or(strings.TrimSpace(via), "cli")})
+	}
+	return res, err
+}
+
+func distillApproveCheckedOnce(env distillEnv, ref, by, via string, applyConfig bool, expectedBindingHash string) (DistillApproveResult, error) {
 	if strings.TrimSpace(by) == "" {
 		by = "coordinator"
 	}
@@ -2560,6 +2571,14 @@ func distillDismiss(env distillEnv, ref, reason, by, via string) (DistillProposa
 // expectedBindingHash is non-empty, atomically verifies under lockDistill()
 // that the reloaded proposal is still pending and matches expectedBindingHash.
 func distillDismissChecked(env distillEnv, ref, reason, by, via, expectedBindingHash string) (DistillProposal, error) {
+	p, err := distillDismissCheckedOnce(env, ref, reason, by, via, expectedBindingHash)
+	if err == nil && env.cfg.Distill.Decisions {
+		noteDecisionAnswered(decisionOutcome{Kind: decisionKindProposal, Subject: p.ID, Answer: "dismissed", By: cmp.Or(strings.TrimSpace(by), "coordinator"), Via: cmp.Or(strings.TrimSpace(via), "cli")})
+	}
+	return p, err
+}
+
+func distillDismissCheckedOnce(env distillEnv, ref, reason, by, via, expectedBindingHash string) (DistillProposal, error) {
 	if strings.TrimSpace(by) == "" {
 		by = "coordinator"
 	}

@@ -695,6 +695,7 @@ func approvePlan(cfg Config, show func(string) (Bead, error), ref, by string, tt
 	if err := appendPlanEvent(digest, e); err != nil {
 		return "", err
 	}
+	noteDecisionAnswered(decisionOutcome{Kind: decisionKindPlan, Task: p.Bead, Subject: digest, Answer: "approved", By: by, Via: via})
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "plan %s (%s, class %d) approved by %s", short(digest), p.Bead, class, by)
 	if via != "" {

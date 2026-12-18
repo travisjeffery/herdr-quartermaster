@@ -100,6 +100,7 @@ func TestBoardAnswerApprovalPrompt(t *testing.T) {
 }
 
 func TestBoardAnswerApprovalPromptEndToEnd(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	screenPrompt := strings.Join([]string{
 		"──────────────────────────────",
@@ -168,6 +169,7 @@ func TestBoardAnswerApprovalPromptEndToEnd(t *testing.T) {
 	if m.view != viewList {
 		t.Fatalf("expected viewList after answering, got %v", m.view)
 	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: decisionKindPrompt, Task: "bk-ask", Subject: parsed.Hash, Answer: "1 Yes", By: "TJ", Via: "board"})
 }
 
 func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {

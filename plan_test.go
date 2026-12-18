@@ -305,6 +305,7 @@ func TestPlanCheckBudget(t *testing.T) {
 }
 
 func TestPlanApproveAndStatus(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	c := newPlanCLI(t, "autonomy:3")
 	digest := mustDigest(t, mustParse(t, mergePlan("b-1")))
 	// Approving needs a checked plan.
@@ -330,6 +331,10 @@ func TestPlanApproveAndStatus(t *testing.T) {
 	out, err = c.run("TJ", 30*time.Minute, "approve", digest[:8])
 	if err != nil || !strings.Contains(out, "approved by TJ") {
 		t.Fatalf("approve: %v %s", err, out)
+	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: decisionKindPlan, Task: "b-1", Subject: digest, Answer: "approved", By: "TJ"})
+	if len(*answers) != 1 {
+		t.Fatalf("refused approvals recorded answers: %+v", *answers)
 	}
 	out, err = c.run("worker", 0, "status", digest)
 	if err != nil || !strings.Contains(out, "approved by TJ until") {

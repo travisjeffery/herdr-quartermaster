@@ -215,6 +215,9 @@ type deskViewerCacheKey struct {
 	user         string
 	selfHost     bool
 	passkeyLabel string
+	// noLinks is the snapshot without signed answer links, which the desk
+	// page asks for (/desk.json?links=0) and mints a link for at confirm.
+	noLinks bool
 }
 
 type cachedJSONWire struct {
@@ -549,7 +552,14 @@ func (s *tapServer) getOrBuildInboxBase(ctx context.Context, now time.Time) (*ca
 }
 
 func (s *tapServer) applyInboxViewer(base *cachedInboxBase, ident tapIdentity) inboxSnapshot {
+	return s.applyInboxViewerLinks(base, ident, false)
+}
+
+func (s *tapServer) applyInboxViewerLinks(base *cachedInboxBase, ident tapIdentity, noLinks bool) inboxSnapshot {
 	snap := base.snap
+	if noLinks {
+		stripSignedAnswerLinks(&snap)
+	}
 	snap.Viewer = inboxViewer{
 		As:           base.snap.Viewer.As,
 		Device:       ident.Device,
@@ -589,8 +599,9 @@ func (e *cachedInboxBase) ensureJSONWireGzip(wire *cachedJSONWire) ([]byte, erro
 	return gz, nil
 }
 
-func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wantGzip bool) (etag string, payload []byte, err error) {
+func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wantGzip, noLinks bool) (etag string, payload []byte, err error) {
 	key := viewerCacheKey(ident)
+	key.noLinks = noLinks
 
 	e.wireMu.Lock()
 	wire := e.jsonByViewer[key]
@@ -616,7 +627,7 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 	}
 	e.wireMu.Unlock()
 
-	snap := s.applyInboxViewer(e, ident)
+	snap := s.applyInboxViewerLinks(e, ident, noLinks)
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return "", nil, fmt.Errorf("marshal desk snapshot: %w", err)
@@ -692,7 +703,7 @@ var deskSnapshotVolatileKeys = map[string]bool{"age": true, "open_age": true, "a
 // sees.
 func deskSnapshotETagSum(raw []byte, viewer deskViewerCacheKey, builtAt time.Time) [sha256.Size]byte {
 	h := sha256.New()
-	fmt.Fprintf(h, "desk-etag-v2\x00%q\x00%q\x00%t\x00%q\x00%d\x00", viewer.device, viewer.user, viewer.selfHost, viewer.passkeyLabel, builtAt.Unix()/int64(deskETagAgeBucket/time.Second))
+	fmt.Fprintf(h, "desk-etag-v2\x00%q\x00%q\x00%t\x00%q\x00%t\x00%d\x00", viewer.device, viewer.user, viewer.selfHost, viewer.passkeyLabel, viewer.noLinks, builtAt.Unix()/int64(deskETagAgeBucket/time.Second))
 	var doc map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()

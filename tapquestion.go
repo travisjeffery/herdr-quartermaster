@@ -586,6 +586,11 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 	if err != nil {
 		return "", err
 	}
+	answer := "free text"
+	if !freeTextOnly {
+		answer = fmt.Sprintf("%d %s", o.Number, o.Label)
+	}
+	noteDecisionAnswered(decisionOutcome{Kind: questionDecisionKind(q), Task: id, Subject: q.Hash, Answer: answer, By: op, Via: via})
 	if warning != "" {
 		return msg + " [" + q.Hash + "]; " + warning, nil
 	}
@@ -687,6 +692,7 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	if err != nil {
 		return "", err
 	}
+	noteDecisionAnswered(decisionOutcome{Kind: questionDecisionKind(q), Task: id, Subject: q.Hash, Answer: fmt.Sprintf("%d %s", o.Number, o.Label), By: by, Via: via})
 	msg := fmt.Sprintf("answered %s autonomously (%s L%d C%d): %d %s", id, by, lvl, effectiveClass, o.Number, o.Label)
 	if warning != "" {
 		return msg + " [" + q.Hash + "]; " + warning, nil

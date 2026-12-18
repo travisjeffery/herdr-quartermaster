@@ -632,6 +632,7 @@ func answerPromptVia(env promptEnv, id, choice, expect, by string, class int, vi
 			return "", fmt.Errorf("sent %q to %s but prompt [%s] is still showing", strings.Join(p.keys(o), " "), a.Name, expect)
 		}
 	}
+	noteDecisionAnswered(decisionOutcome{Kind: decisionKindPrompt, Task: id, Subject: p.Hash, Answer: fmt.Sprintf("%d %s", o.Number, o.Label), By: by, Via: via})
 	msg := fmt.Sprintf("answered %s: %d %s to %s", a.Name, o.Number, o.Label, p.Summary())
 	note := fmt.Sprintf("PROMPT ANSWERED: %d %s to %s [%s] by %s", o.Number, shortTitle(o.Label, 60), p.Summary(), p.Hash, by)
 	if via != "" {

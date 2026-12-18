@@ -412,6 +412,7 @@ func TestDistillSignalExtraction(t *testing.T) {
 }
 
 func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	setupDistillTestDirs(t)
 	now := time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC)
 	since := now.AddDate(0, 0, -7)
@@ -494,11 +495,14 @@ func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
 		t.Fatalf("deduplicated proposal = %+v", got)
 	}
 
-	// Dismiss permanently.
+	// Dismiss permanently. With [distill] decisions the proposal was in the
+	// queue, so dismissing it answers that decision.
+	env.cfg.Distill.Decisions = true
 	dismissed, err := distillDismiss(env, propID, "intentional strict boundary", "human", "cli")
 	if err != nil || dismissed.Status != distillStatusDismissed {
 		t.Fatalf("dismiss = %+v, err=%v", dismissed, err)
 	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: decisionKindProposal, Subject: propID, Answer: "dismissed", By: "human", Via: "cli"})
 
 	// Scan 4 with yet another bead -> dismissed proposal is skipped and NEVER re-surfaced.
 	beads = append(beads, Bead{
@@ -2182,6 +2186,7 @@ func TestDistillMemoryKeyPrefixDeduplication(t *testing.T) {
 }
 
 func TestDistillOperatorPrefProposeApproveAndApply(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	_, cfgDir := setupDistillTestDirs(t)
 	repoDir := t.TempDir()
 	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
@@ -2415,14 +2420,23 @@ func TestDistillOperatorPrefProposeApproveAndApply(t *testing.T) {
 	}
 
 	// Operator applies instructions.md proposal and coordinator_rules removal proposal.
+	env.cfg.Distill.Decisions = true
 	if _, err := distillApprove(env, instrProp.ID, "alice", "cli", true); err != nil {
 		t.Fatalf("apply instructions proposal failed: %v", err)
 	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: decisionKindProposal, Subject: instrProp.ID, Answer: "approved", By: "alice", Via: "cli"})
+	// By default a proposal is not a decision, and approving it answers
+	// none.
+	env.cfg.Distill.Decisions = false
+	*answers = nil
 	if b, err := os.ReadFile(instrPath); err != nil || !strings.Contains(string(b), "Always include race detector verification.") {
 		t.Fatalf("instructions.md not updated: err=%v body=%q", err, b)
 	}
 	if _, err := distillApprove(env, removeProp.ID, "alice", "cli", true); err != nil {
 		t.Fatalf("apply remove rule proposal failed: %v", err)
+	}
+	if len(*answers) != 0 {
+		t.Fatalf("a proposal outside the queue recorded an answer: %+v", *answers)
 	}
 	reloaded2, err := loadOperatorPrefsFromDir(cfgDir, now, operatorPrefsLoadOpts{RequireConfig: true})
 	if err != nil || !slices.Equal(reloaded2.CoordinatorRules, []string{"Ask before touching staging clusters."}) {

@@ -163,7 +163,7 @@
     const mine = ++loadSeq;
     lastLoadAt = Date.now();
     try {
-      const res = await window.fetch('/desk.json', { credentials: 'same-origin', headers: force || !state.etag ? {} : { 'If-None-Match': state.etag } });
+      const res = await window.fetch('/desk.json?links=0', { credentials: 'same-origin', headers: force || !state.etag ? {} : { 'If-None-Match': state.etag } });
       if (mine !== loadSeq) return;
       if (res.status === 401) { state.locked = true; render(); return; }
       if (res.status === 304) { setOnline(true); return; }
@@ -586,8 +586,8 @@
   async function runAnswer(action, choice, answer) {
     if (state.busy) return;
     const picked = M.choicesFor(action).find((c) => c.number === choice);
-    const url = decisionPath(choice === 'text' ? text(action.free_text_path) : text(picked?.path));
-    if (!url) { toast('That answer has no live link. Refreshing.', 'warn'); void load(true); return; }
+    const known = choice === 'text' ? text(action.free_text_path) : text(picked?.path);
+    if (!known && !(text(action.id) && (choice === 'text' ? M.takesText(action) : picked))) { toast('That answer has no live link. Refreshing.', 'warn'); void load(true); return; }
     const label = choice === 'text' ? 'your written answer' : M.describeVerb({ verb: 'choose', choice }, action);
     const shell = openStrip({ kind: 'confirm' }, label, ['Esc cancels']);
     if (!shell) return;
@@ -606,6 +606,18 @@
       void load(true);
     };
     try {
+      // The snapshot carries no signed links: mint the one for exactly this
+      // answer now, from the live decision.
+      let raw = known;
+      if (!raw) {
+        const minted = await postJSON(`/desk/decisions/${encodeURIComponent(text(action.id))}/link`, { choice });
+        if (minted.status === 401) { state.locked = true; throw new Error('session locked'); }
+        if (!minted.ok || !minted.body?.path) throw new Error(text(minted.body?.error) || `HTTP ${minted.status}`);
+        raw = text(minted.body.path);
+      }
+      if (state.prompt !== prompt) return;
+      const url = decisionPath(raw);
+      if (!url) throw new Error('that answer has no live link');
       const got = await getForm(url.pathname + url.search, prompt.abort.signal);
       if (state.prompt !== prompt) return;
       const view = got.view || {};
@@ -772,7 +784,7 @@
   }
 
   function promptText(action) {
-    if (!action?.free_text_path || state.busy) return;
+    if (!M.takesText(action) || state.busy) return;
     promptLine({
       kind: 'text', title: `Your answer for ${action.task}`, multiline: true, max: Number(action.free_text_max) > 0 ? Number(action.free_text_max) : 2000,
       placeholder: 'Answer in your own words', busyLabel: 'Opening the decision…',
@@ -1039,7 +1051,7 @@
     for (const c of choices) {
       box.append(choiceButton({ key: c.key, label: c.label, desc: c.description, tag: c.recommended ? 'Recommended' : '', armed: armed?.verb === 'choose' && text(armed.choice) === c.number, onclick: () => arm(action, { verb: 'choose', choice: c.number }) }));
     }
-    if (action.free_text_path) box.append(choiceButton({ key: 't', label: 'Answer in your own words', onclick: () => promptText(liveAction(action)) }));
+    if (M.takesText(action)) box.append(choiceButton({ key: 't', label: 'Answer in your own words', onclick: () => promptText(liveAction(action)) }));
     if (box.childNodes.length) card.append(box);
     if (action.command) {
       card.append(h('div', { class: 'run' }, h('code', { text: action.command }), act('Copy', 'Y', () => copy(action.command, 'Command'))));
@@ -1049,7 +1061,7 @@
     const effect = armed ? M.describeVerb(armed, action) : '';
     const idle = action.kind === 'run' ? 'Only you can run this. Run it, then the worker carries on.'
       : choices.length ? `Pick an answer: ${choices.map((c) => c.key).join(', ')}, then Enter.`
-        : action.free_text_path ? 'Press t to answer in your own words.' : 'Tell the desk how to proceed (c).';
+        : M.takesText(action) ? 'Press t to answer in your own words.' : 'Tell the desk how to proceed (c).';
     card.append(h('div', { class: `armed-bar${effect ? '' : ' none'}` },
       h('span', { class: 'effect', text: effect || idle }),
       effect ? h('button', { type: 'button', class: 'primary', disabled: state.busy, title: selfHost() ? 'Your passkey confirms it' : null, onclick: () => { const a = liveAction(action); if (a) void confirmVerb(a, armedVerb(a)); } }, 'Confirm ', kbd('↵')) : null));
@@ -1186,7 +1198,7 @@
     const live = task ? M.sessionsByTask(state.sessions)[task] : null;
     const sig = JSON.stringify([
       shown, state.locked, state.busy, state.full, !!state.snap, state.online,
-      action ? [M.actionID(action), action.title, action.question, action.evidence, action.details, action.command, action.answer, action.expires, M.choicesFor(action).map((c) => [c.number, c.label, c.description, c.recommended]), armedVerb(action), ctxFor(action.task), !!action.free_text_path] : null,
+      action ? [M.actionID(action), action.title, action.question, action.evidence, action.details, action.command, action.answer, action.expires, M.choicesFor(action).map((c) => [c.number, c.label, c.description, c.recommended]), armedVerb(action), ctxFor(action.task), M.takesText(action)] : null,
       row?.type === 'event' ? row.raw : null,
       entry ? [entry.sig, entry.error, entry.loading && !entry.data] : null,
       live ? [live.state, live.summary, live.tool] : null,
@@ -1199,7 +1211,7 @@
     if (state.locked || (!row && !state.peek)) inner.append(hero());
     else {
       if (action) inner.append(decisionCard(action));
-      if (row?.type === 'event') inner.append(h('article', { class: 'card' }, h('div', { class: 'card-meta' }, h('span', { class: `chip${row.kind === 'auto' ? ' auto' : ''}`, text: row.kind === 'auto' ? 'ran without you' : row.kind === 'change' ? 'changed' : 'update' }), row.cls ? h('span', { class: 'cls', text: `C${row.cls}` }) : null, row.at ? h('span', { text: stamp(row.at) }) : null), linked(h('p', { class: 'question' }), row.text)));
+      if (row?.type === 'event') inner.append(h('article', { class: 'card' }, h('div', { class: 'card-meta' }, h('span', { class: `chip${row.kind === 'auto' ? ' auto' : ''}`, text: row.kind === 'auto' ? 'ran without you' : row.kind === 'answered' ? 'answered' : row.kind === 'change' ? 'changed' : 'update' }), row.cls ? h('span', { class: 'cls', text: `C${row.cls}` }) : null, row.at ? h('span', { text: stamp(row.at) }) : null), linked(h('p', { class: 'question' }), row.text)));
       if (task) inner.append(...taskDetail(task, !!action));
     }
     const top = focusShown === shown ? focusEl.scrollTop : 0;
@@ -1220,7 +1232,7 @@
     else if (action) {
       out.push(hint(['↵'], 'confirm'), hint(['1', '…'], 'pick'));
       if (M.delegatePlan(action, ctxFor(action.task), catalog())) out.push(hint(['a'], 'hand it back'));
-      if (action.free_text_path) out.push(hint(['t'], 'write'));
+      if (M.takesText(action)) out.push(hint(['t'], 'write'));
       out.push(hint(['s'], 'skip'), hint(['x'], 'close task'), hint(['e'], 'note'), hint(['l'], 'level'), hint(['c'], 'ask the desk'));
     } else if (focusTask()) out.push(hint(['e'], 'note'), hint(['l'], 'level'), hint(['x'], 'close'), hint(['b'], 'nudge'), hint(['O'], 'session'), hint(['c'], 'ask the desk'), hint(['n'], 'next decision'));
     else out.push(hint(['j', 'k'], 'move'), hint(['n'], 'next decision'), hint(['c'], 'tell the desk'));
@@ -1254,7 +1266,7 @@
       const plan = M.delegatePlan(action, ctxFor(action.task), catalog());
       if (plan) add(`Hand back: let the coordinator decide ${action.task} at L${plan.level}`, () => arm(action, { verb: 'delegate', level: plan.level, lease: plan.lease }), 'a', 'delegate let it decide');
       for (const c of M.choicesFor(action)) add(`Pick ${c.key}. ${c.label}`, () => arm(action, { verb: 'choose', choice: c.number }), c.key, 'answer choose');
-      if (action.free_text_path) add('Answer in your own words', () => promptText(action), 't', 'free text write');
+      if (M.takesText(action)) add('Answer in your own words', () => promptText(action), 't', 'free text write');
       if (action.command) add('Copy the command to run', () => copy(action.command, 'Command'), 'Y');
       add('Skip this decision for now', () => skip(action), 's', 'later');
     }
@@ -1387,7 +1399,7 @@
         else toast('This one cannot be handed back: it needs your own answer.', 'warn');
         return true;
       }
-      case 't': if (action.free_text_path) promptText(action); else toast('This decision takes one of its listed answers.', 'warn'); return true;
+      case 't': if (M.takesText(action)) promptText(action); else toast('This decision takes one of its listed answers.', 'warn'); return true;
       case 's': skip(action); return true;
       case 'f': state.full = !state.full; focusSig = ''; renderFocus(); return true;
       case 'Y': if (action.command) copy(action.command, 'Command'); return true;

@@ -25,12 +25,25 @@ type CatchupChoice struct {
 	Description string `json:"description,omitempty"`
 	Recommended bool   `json:"recommended,omitempty"`
 	Path        string `json:"path,omitempty"`
+	// Linkable is set, in a snapshot without signed links, on a choice that
+	// had one: the page mints it on confirm (POST /desk/decisions/<id>/link).
+	Linkable bool `json:"linkable,omitempty"`
 }
 
 type CatchupAction struct {
-	Task                string          `json:"task"`
-	Title               string          `json:"title"`
-	Kind                string          `json:"kind"` // prompt, plan, critical, decide, proposal, run, question; web only: merge, result
+	// ID is the decision's stable ID (decisions.go): the same wherever it
+	// is computed, and the key of its row in the decision ledger. Empty in
+	// the CLI catch-up, which has no installation lineage in hand.
+	ID string `json:"id,omitempty"`
+	// Task is the task the decision is about, or empty when it is about
+	// none (a distill proposal). It is never anything but a task ID.
+	Task  string `json:"task"`
+	Title string `json:"title"`
+	Kind  string `json:"kind"` // prompt, plan, critical, decide, proposal, run, question; web only: merge, result
+	// Subject is what the decision is about beyond its task: the prompt or
+	// question hash, the plan digest, the proposal ID, the delegation ID,
+	// or the pull request URL and head.
+	Subject             string          `json:"subject,omitempty"`
 	Question            string          `json:"question,omitempty"`
 	Options             []string        `json:"options,omitempty"`
 	Choices             []CatchupChoice `json:"choices,omitempty"`
@@ -38,21 +51,46 @@ type CatchupAction struct {
 	RecommendationLabel string          `json:"recommendation_label,omitempty"`
 	Class               int             `json:"class"` // -1 when the task carries no CLASS line
 	Command             string          `json:"command,omitempty"`
-	Hash                string          `json:"hash,omitempty"`
-	Evidence            string          `json:"evidence,omitempty"`
-	Details             string          `json:"details,omitempty"`
-	Answer              string          `json:"answer,omitempty"`
-	Path                string          `json:"path,omitempty"`
-	FreeTextPath        string          `json:"free_text_path,omitempty"`
-	FreeTextMax         int             `json:"free_text_max,omitempty"`
-	Expires             time.Time       `json:"expires,omitzero"`
-	UpdatedAt           time.Time       `json:"updated_at,omitzero"`
+	// Hash is the prompt or question hash, and nothing else.
+	Hash         string `json:"hash,omitempty"`
+	Evidence     string `json:"evidence,omitempty"`
+	Details      string `json:"details,omitempty"`
+	Answer       string `json:"answer,omitempty"`
+	Path         string `json:"path,omitempty"`
+	FreeTextPath string `json:"free_text_path,omitempty"`
+	FreeTextMax  int    `json:"free_text_max,omitempty"`
+	// FreeText is set, in a snapshot without signed links, when the action
+	// takes a written answer (it had a FreeTextPath).
+	FreeText  bool      `json:"free_text,omitempty"`
+	Expires   time.Time `json:"expires,omitzero"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
 	// Web desk only: a ready-to-merge PR (merge) or an unacknowledged
 	// delegation result (result), so the queue is the one list of things
 	// waiting on the operator.
 	PRNumber int    `json:"pr_number,omitempty"`
 	PRURL    string `json:"pr_url,omitempty"`
 	ResultID string `json:"result_id,omitempty"`
+}
+
+// CatchupEvent is one thing that was decided or that changed, as data: what
+// the Decided and Changes lines say in prose.
+type CatchupEvent struct {
+	// ID is the decision's ID when the event is a recorded answer.
+	ID   string `json:"id,omitempty"`
+	Task string `json:"task,omitempty"`
+	// Kind is "auto" for a step taken without the operator, a decision kind
+	// for a recorded answer, or the change: needs_you, blocked, merged,
+	// checks_green, approved, closed, steps.
+	Kind string `json:"kind"`
+	// Class is the autonomy class, -1 when the event carries none.
+	Class  int       `json:"class"`
+	Answer string    `json:"answer,omitempty"`
+	By     string    `json:"by,omitempty"`
+	Via    string    `json:"via,omitempty"`
+	At     time.Time `json:"at,omitzero"`
+	// Text is what to show: the step, the answer or the change, without
+	// the task ID or class that lead the prose line.
+	Text string `json:"text"`
 }
 
 type CatchupLine struct {
@@ -70,12 +108,17 @@ type CatchupRunningGroup struct {
 }
 
 type Catchup struct {
-	At            time.Time             `json:"at"`
-	Since         time.Time             `json:"since,omitzero"`
-	Headline      string                `json:"headline"`
-	Actions       []CatchupAction       `json:"actions"`
-	Decided       []string              `json:"decided"`
-	Changes       []string              `json:"changes"`
+	At       time.Time       `json:"at"`
+	Since    time.Time       `json:"since,omitzero"`
+	Headline string          `json:"headline"`
+	Actions  []CatchupAction `json:"actions"`
+	Decided  []string        `json:"decided"`
+	Changes  []string        `json:"changes"`
+	// DecidedItems and ChangedItems are Decided and Changes as data, for a
+	// reader that would otherwise parse the prose. DecidedItems also carries
+	// the answers the decision ledger recorded since the last check.
+	DecidedItems  []CatchupEvent        `json:"decided_items"`
+	ChangedItems  []CatchupEvent        `json:"changed_items"`
 	Running       []CatchupLine         `json:"running"`
 	RunningGroups []CatchupRunningGroup `json:"running_groups,omitempty"`
 	ParkedCount   int                   `json:"parked_count"`
@@ -99,6 +142,8 @@ func buildCatchup(d Digest, since time.Time) Catchup {
 	sortCatchupActions(c.Actions)
 	if !since.IsZero() {
 		c.Decided = catchupDecidedLines(d.Auto)
+		c.DecidedItems = catchupDecidedItems(d.Auto)
+		c.ChangedItems = catchupChangedItems(d.ChangeItems, d.Auto)
 		// Digest folds the same steps into Changes as grouped autoLines; drop
 		// those grouped lines here because Decided above lists each step itself.
 		grouped := autoLines(d.Auto)
@@ -262,7 +307,8 @@ func catchupFromThreadsAt(cfg Config, threads []Thread, closed []Bead, snoozes S
 		}
 	}
 	if !prev.At.IsZero() {
-		d.Changes = digestChanges(prev, next, byID, prOwner, slices.Clone(closedSince))
+		d.ChangeItems = digestChangeItems(prev, next, byID, prOwner, slices.Clone(closedSince))
+		d.Changes = digestChangeLines(d.ChangeItems)
 		d.Auto = autoChanges(prev, append(slices.Clone(open), closedSince...))
 		d.Changes = append(d.Changes, autoLines(d.Auto)...)
 	}
@@ -317,6 +363,32 @@ func catchupHeadline(c Catchup) string {
 		return "Nothing needs you. Nothing is running."
 	}
 	return strings.Join(parts, " · ")
+}
+
+// catchupDecidedItems is catchupDecidedLines as data, in the same order.
+func catchupDecidedItems(steps []autoStep) []CatchupEvent {
+	sorted := slices.Clone(steps)
+	slices.SortStableFunc(sorted, func(a, b autoStep) int { return autoClass(b.Note) - autoClass(a.Note) })
+	out := make([]CatchupEvent, 0, len(sorted))
+	for _, s := range sorted {
+		out = append(out, CatchupEvent{
+			Task: s.Bead, Kind: "auto", Class: autoClass(s.Note), By: autoActor(s.Note),
+			Text: oneLine(strings.TrimSpace(strings.TrimPrefix(autoTag.ReplaceAllString(s.Note, ""), "AUTO:"))),
+		})
+	}
+	return out
+}
+
+// catchupChangedItems is the catch-up's Changes as data: the state changes
+// since the last check. The automatic steps are in DecidedItems, one each,
+// so the digest's grouped lines for them are left out here as they are from
+// Changes.
+func catchupChangedItems(changes []digestChange, _ []autoStep) []CatchupEvent {
+	out := make([]CatchupEvent, 0, len(changes))
+	for _, ch := range changes {
+		out = append(out, CatchupEvent{Task: ch.Task, Kind: ch.Kind, Class: -1, Text: ch.Text})
+	}
+	return out
 }
 
 // catchupDecidedLines lists each AUTO step with its class, highest first.

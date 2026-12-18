@@ -201,6 +201,7 @@ func TestTapQuestionTokenKinds(t *testing.T) {
 }
 
 func TestTapAnswersQuestionEndToEnd(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	q, _ := parseNeedsMeQuestion(questionNotes)
 	f := newFakeQuestion("idle")
 	s := testQuestionTapServer(t, f, "iphone181")
@@ -239,6 +240,7 @@ func TestTapAnswersQuestionEndToEnd(t *testing.T) {
 	if _, ok := parseNeedsMeQuestion(f.bead.Notes); ok {
 		t.Error("the answered question still parses")
 	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: questionDecisionKind(q), Task: f.bead.ID, Subject: q.Hash, Answer: "2 One region first, then the rest", By: "human", Via: "tap (device iphone181)"})
 }
 
 func TestTapQuestionStaleRefused(t *testing.T) {

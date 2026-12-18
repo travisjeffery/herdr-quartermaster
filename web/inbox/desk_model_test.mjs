@@ -39,8 +39,16 @@ const snap = {
       { task: 't-n', title: 'Stalled', state: 'idle', next: 'worker' },
       { task: 't-c', title: 'Ready', state: 'ready to merge', next: 'you' },
     ],
+    // The prose arrays stay in the snapshot for other readers; the page
+    // reads only the structured ones.
     decided: ['t-a C4: AUTO: merged PR #7', 't-w C?: AUTO: pushed'],
-    changes: ['t-w opened PR #3'],
+    changes: ['needs you: t-w opened PR #3'],
+    decided_items: [
+      { task: 't-a', kind: 'auto', class: 4, text: 'merged PR #7' },
+      { task: 't-w', kind: 'auto', class: -1, text: 'pushed' },
+      { id: 'dec-0123456789ab', task: 't-q', kind: 'decide', class: 3, answer: '2 Ship it', by: 'tj', via: 'tap phone', at: '2026-01-01T00:00:05Z', text: '2 Ship it' },
+    ],
+    changed_items: [{ task: 't-w', kind: 'needs_you', class: -1, text: 't-w opened PR #3' }],
     parked_count: 2,
   },
   questions: [{ bead: 't-a', autonomy: aboveLevel }],
@@ -146,12 +154,14 @@ test('subline states each fact once', () => {
   assert.equal(m.subline({ state: 'blocked', next: 'external', detail: '' }), 'blocked · outside');
 });
 
-test('event lines lead with their task and class', () => {
+test('decided and changed items are read as data, never parsed from prose', () => {
   const m = load();
-  assert.deepEqual(m.parseEventLine('t-a C4: AUTO: merged PR #7'), { task: 't-a', cls: '4', text: 'merged PR #7' });
-  assert.deepEqual(m.parseEventLine('t-w C?: AUTO: pushed'), { task: 't-w', cls: '', text: 'pushed' });
-  assert.deepEqual(m.parseEventLine('app-x1y2.17 opened PR #3'), { task: 'app-x1y2.17', cls: '', text: 'opened PR #3' });
-  assert.deepEqual(m.parseEventLine('Nothing changed'), { task: '', cls: '', text: 'Nothing changed' });
+  assert.deepEqual(m.catchupEvent({ task: 'app-x1y2.17', kind: 'auto', class: 4, text: 'merged PR #7' }), { id: '', task: 'app-x1y2.17', kind: 'auto', cls: '4', text: 'merged PR #7', answer: '', by: '', via: '', at: 0 });
+  assert.equal(m.catchupEvent({ kind: 'auto', class: -1, text: 'pushed' }).cls, '');
+  // A prose line is not an item: nothing in it becomes a task or a class.
+  const f = m.feed({ catchup: { decided: ['t-a C4: AUTO: merged'], changes: ['t-w opened PR #3'] } }, []);
+  assert.deepEqual([f.decided, f.changes], [[], []]);
+  assert.equal(typeof m.parseEventLine, 'undefined');
 });
 
 test('the navigator is one list: decisions first, then work by group', () => {
@@ -182,12 +192,16 @@ test('the updates lens lists what ran without you, what changed and the last day
     { id: 'u2', task: 't-r', change: 'blocked', urgent: true, at: '2026-01-01T00:00:20Z' },
   ];
   const rows = m.navRows({ snap, updates, lens: 'updates', readAt: Date.parse('2026-01-01T00:00:15Z') });
-  assert.deepEqual(rows.filter((r) => r.type === 'header').map((r) => [r.group, r.count]), [['auto', 2], ['change', 1], ['update', 2]]);
+  assert.deepEqual(rows.filter((r) => r.type === 'header').map((r) => [r.group, r.count]), [['auto', 3], ['change', 1], ['update', 2]]);
   const auto = rows.find((r) => r.kind === 'auto');
   assert.deepEqual([auto.task, auto.cls, auto.text], ['t-a', '4', 'merged PR #7']);
+  const answered = rows.find((r) => r.kind === 'answered');
+  assert.deepEqual([answered.task, answered.cls, answered.text], ['t-q', '3', '2 Ship it · by tj · via tap phone']);
+  const changed = rows.find((r) => r.kind === 'change');
+  assert.deepEqual([changed.task, changed.text], ['t-w', 't-w opened PR #3']);
   const recent = rows.filter((r) => r.kind === 'update');
   assert.deepEqual(recent.map((r) => [r.task, r.unread, !!r.urgent]), [['t-r', true, true], ['t-w', false, false]]);
-  assert.equal(m.feed(snap, updates, Date.parse('2026-01-01T00:00:15Z')).unread, 4);
+  assert.equal(m.feed(snap, updates, Date.parse('2026-01-01T00:00:15Z')).unread, 5);
 });
 
 test('selection moves over rows, skips headers and clamps at the ends', () => {
@@ -335,4 +349,19 @@ test('a stream that has said nothing for over a minute is treated as down', () =
   assert.equal(M.streamSilent({ now: 100000, lastAt: 100000 - 70000 }), false);
   assert.equal(M.streamSilent({ now: 100000, lastAt: 100000 - 70001 }), true);
   assert.equal(M.streamSilent({ now: 100000 }), true);
+});
+
+test('a decision is known by its ID and answered without links in the snapshot', () => {
+  const m = load();
+  const proposal = { id: 'dec-aaaaaaaaaaaa', kind: 'proposal', subject: 'dp-1', choices: [{ number: 'approve', label: 'Approve', path: '/desk/distill/dp-1/approve' }] };
+  const question = { id: 'dec-bbbbbbbbbbbb', task: 't-q', kind: 'decide', hash: 'abcd1234', free_text: true, choices: [{ number: '1', label: 'Yes', linkable: true }, { number: '2', label: 'No' }] };
+  assert.equal(m.actionID(question), 'dec-bbbbbbbbbbbb');
+  // A proposal is about no task, and still in the queue.
+  assert.deepEqual(m.buildQueue({ catchup: { actions: [proposal, question] } }).map((a) => a.id), ['dec-aaaaaaaaaaaa', 'dec-bbbbbbbbbbbb']);
+  // Only a choice the server can mint a link for is offered.
+  assert.deepEqual(m.choicesFor(question).map((c) => [c.number, c.path]), [['1', '']]);
+  assert.equal(m.takesText(question), true);
+  assert.equal(m.takesText({ ...question, free_text: false }), false);
+  // A reminted snapshot does not change the item's identity.
+  assert.equal(m.actionID({ ...question, choices: [] }), m.actionID(question));
 });

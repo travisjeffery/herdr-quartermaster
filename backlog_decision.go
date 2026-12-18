@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -197,12 +198,22 @@ func firstString(values []string) string {
 }
 
 // enrichCatchupBacklog turns the read-only catch-up actions into the web
-// desk's actionable queue. It copies only the signed paths already present
-// in this authenticated snapshot; opening one still re-reads live state.
-// Distill proposals join the queue only with proposalsAreDecisions
-// ([distill] decisions): by default nothing waits on one, so it is not a
-// call the operator has to make.
-func enrichCatchupBacklog(snap *inboxSnapshot, proposalsAreDecisions bool) {
+// desk's actionable queue, and gives each one its identity as a decision. It
+// copies only the signed paths already present in this authenticated
+// snapshot; opening one still re-reads live state. Distill proposals join
+// the queue only with proposalsAreDecisions ([distill] decisions): by
+// default nothing waits on one, so it is not a call the operator has to
+// make.
+//
+// It is the one producer of the set of open decisions: the page reads the
+// actions it leaves, and the ticker reconciles the decision ledger from the
+// same list (decisions.go). lineage is the installation lineage the IDs are
+// derived from; with none, actions carry no ID.
+//
+// A task holds one prompt or question at a time, so those merge with the
+// catch-up's own action for the task. A plan, a proposal and a delegation
+// result are each their own item, whatever else the task has.
+func enrichCatchupBacklog(snap *inboxSnapshot, lineage string, proposalsAreDecisions bool) {
 	if snap == nil || snap.Catchup == nil {
 		return
 	}
@@ -212,6 +223,9 @@ func enrichCatchupBacklog(snap *inboxSnapshot, proposalsAreDecisions bool) {
 		if _, seen := byTask[c.Actions[i].Task]; !seen {
 			byTask[c.Actions[i].Task] = i
 		}
+	}
+	hasAction := func(task string) bool {
+		return task != "" && slices.ContainsFunc(c.Actions, func(a CatchupAction) bool { return a.Task == task })
 	}
 	upsert := func(a CatchupAction) {
 		if i, seen := byTask[a.Task]; seen {
@@ -262,7 +276,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, proposalsAreDecisions bool) {
 		case q.Kind == "free_text":
 			kind = "question"
 		}
-		a := CatchupAction{Task: q.Bead, Title: q.Title, Kind: kind, Question: q.Question, Details: q.Details, Command: q.RunCommand, Class: -1, UpdatedAt: q.UpdatedAt}
+		a := CatchupAction{Task: q.Bead, Title: q.Title, Kind: kind, Question: q.Question, Details: q.Details, Command: q.RunCommand, Class: -1, Hash: q.decisionHash, UpdatedAt: q.UpdatedAt}
 		if q.Class != nil {
 			a.Class = *q.Class
 		}
@@ -294,7 +308,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, proposalsAreDecisions bool) {
 		a := CatchupAction{
 			Task: p.Bead, Title: firstNonEmpty(p.Title, "Approve plan "+p.ShortDigest), Kind: "plan",
 			Question: "Approve checked plan " + p.ShortDigest + "?", Details: p.Why, Class: p.Class,
-			Hash: p.Digest, Path: p.ApprovePath, UpdatedAt: p.UpdatedAt,
+			Subject: p.Digest, Path: p.ApprovePath, UpdatedAt: p.UpdatedAt,
 		}
 		for _, step := range p.Steps {
 			label := step.Op
@@ -303,23 +317,22 @@ func enrichCatchupBacklog(snap *inboxSnapshot, proposalsAreDecisions bool) {
 			}
 			a.Options = append(a.Options, label)
 		}
-		// A task can carry both a structured question and a plan. Keep the
-		// question's own panel path, but still expose the plan as its own
-		// queue item by keying the duplicate on the digest.
-		if i, seen := byTask[a.Task]; seen && c.Actions[i].Kind != "plan" {
-			a.Task = p.Digest
-			a.Title = p.Title
+		// A task can carry both a question and a plan, or two plans. Each
+		// plan is its own queue item, named by its digest; the task is still
+		// the task.
+		if hasAction(a.Task) {
+			a.Title = firstNonEmpty(p.Title, a.Title)
 			a.Evidence = "task " + p.Bead
 		}
-		upsert(a)
+		c.Actions = append(c.Actions, a)
 	}
 	for _, p := range snap.Proposals {
 		if !proposalsAreDecisions {
 			break
 		}
 		a := CatchupAction{
-			Task: p.ID, Title: "Distillation proposal", Kind: "proposal", Question: p.Summary,
-			Details: p.Signal, Class: p.Class, Hash: p.ID,
+			Title: "Distillation proposal", Kind: "proposal", Question: p.Summary,
+			Details: p.Signal, Class: p.Class, Subject: p.ID,
 			Choices: []CatchupChoice{
 				{Number: "approve", Label: "Approve", Path: p.ApprovePath},
 				{Number: "dismiss", Label: "Dismiss", Path: p.DismissPath},
@@ -328,31 +341,52 @@ func enrichCatchupBacklog(snap *inboxSnapshot, proposalsAreDecisions bool) {
 		if src := firstString(p.SourceBeads); src != "" {
 			a.Evidence = "from " + src
 		}
-		upsert(a)
+		c.Actions = append(c.Actions, a)
 	}
 	// Ready PRs and delegation results are calls the operator makes too.
 	// They join the queue without displacing a task's decision: a task that
 	// already has one keeps it, and the PR stays under its own scope.
 	for _, r := range snap.ReadyToMerge {
-		if _, seen := byTask[r.Bead]; seen {
+		if hasAction(r.Bead) {
 			continue
 		}
 		a := CatchupAction{
 			Task: r.Bead, Title: firstNonEmpty(r.PRTitle, r.Title), Kind: "merge", Class: r.MergeClass,
 			Question: fmt.Sprintf("PR #%d is ready to merge.", r.PRNumber), PRNumber: r.PRNumber, PRURL: r.PRURL,
+			Subject: mergeDecisionSubject(r.PRURL, r.HeadSHA),
 		}
 		head := ""
 		if r.ShortSHA != "" {
 			head = "head " + r.ShortSHA
 		}
 		a.Evidence = strings.Join(nonEmpty(head, r.ChecksSummary, r.ReviewState), " · ")
-		upsert(a)
+		c.Actions = append(c.Actions, a)
 	}
 	for _, r := range snap.HandoffResults {
 		c.Actions = append(c.Actions, CatchupAction{
-			Task: firstNonEmpty(r.Bead, r.ID), Title: firstNonEmpty(r.Title, "Delegation "+r.ID), Kind: "result", Class: -1,
+			Task: r.Bead, Title: firstNonEmpty(r.Title, "Delegation "+r.ID), Kind: "result", Class: -1,
 			Question: "Delegation " + r.State + ".", Details: strings.TrimSpace(strings.Join(nonEmpty(r.Summary, r.Error), "\n\n")), ResultID: r.ID,
+			Subject: r.ID,
 		})
+	}
+	for i := range c.Actions {
+		a := &c.Actions[i]
+		switch a.Kind {
+		case decisionKindPrompt, decisionKindDecide, decisionKindCritical, decisionKindQuestion, decisionKindRun:
+			// A prompt or question is the task's and its own hash. A wait
+			// with neither (a RUN: command on its own, a note with no
+			// question block) is identified by what it asks.
+			a.Subject = a.Hash
+			if a.Subject == "" && a.Kind == decisionKindPrompt {
+				// A prompt whose screen could not be read has no hash: it
+				// gets no ID rather than one that is not the prompt's.
+				break
+			}
+			if a.Subject == "" {
+				a.Subject = sha256Hex([]byte(a.Task + "\x00" + a.Kind + "\x00" + a.Command + "\x00" + a.Question))[:8]
+			}
+		}
+		a.ID = decisionID(lineage, a.Kind, a.Task, a.Subject)
 	}
 	sortCatchupActions(c.Actions)
 	c.Headline = catchupHeadline(*c)
