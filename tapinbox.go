@@ -573,6 +573,16 @@ func (c inboxCounts) Total() int {
 	return c.Prompts + c.Questions + c.Plans + c.Proposals + c.ReadyToMerge
 }
 
+// decisions is how many calls are waiting on the operator. Pending distill
+// proposals count only when [distill] decisions puts them in the queue.
+func (c inboxCounts) decisions(proposalsAreDecisions bool) int {
+	n := c.Total()
+	if !proposalsAreDecisions {
+		n -= c.Proposals
+	}
+	return n
+}
+
 type inboxDistillProposal struct {
 	ID            string   `json:"id"`
 	Kind          string   `json:"kind"`
@@ -1942,7 +1952,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
 	// Enrich after the handoff results exist: unacknowledged results join
 	// the queue alongside decisions and ready PRs.
-	enrichCatchupBacklog(&snap)
+	enrichCatchupBacklog(&snap, s.fullCfg.Distill.Decisions)
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
 
 	snap.Desk = &deskSummary
@@ -1959,7 +1969,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		snap.ParkedSummary = formatParkedBreakdown(parkedSnoozed, parkedDormant)
 	}
 	snap.DefaultTab = "inbox"
-	if snap.Counts.Total() == 0 && snap.Desk != nil && snap.Desk.Alive {
+	if snap.Counts.decisions(s.fullCfg.Distill.Decisions) == 0 && snap.Desk != nil && snap.Desk.Alive {
 		snap.DefaultTab = "desk"
 	}
 	return &cachedInboxBase{

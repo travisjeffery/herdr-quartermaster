@@ -274,6 +274,7 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 enabled = true            # default true; false disables scan, digest surfacing, and /inbox proposals
 window_days = 7           # default lookback window in days when --since is omitted (1..365)
 min_occurrences = 2       # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
+decisions = false         # default false: proposals stay out of the desk's decision queue and count; true puts them in it
 
 [store]                   # PostgreSQL persistence store (docs/design/postgres-store-rfc.md)
 backend = "postgres"      # PostgreSQL is the sole persistence backend (retired legacy/dolt/mysql/beads values fail closed)

@@ -199,7 +199,10 @@ func firstString(values []string) string {
 // enrichCatchupBacklog turns the read-only catch-up actions into the web
 // desk's actionable queue. It copies only the signed paths already present
 // in this authenticated snapshot; opening one still re-reads live state.
-func enrichCatchupBacklog(snap *inboxSnapshot) {
+// Distill proposals join the queue only with proposalsAreDecisions
+// ([distill] decisions): by default nothing waits on one, so it is not a
+// call the operator has to make.
+func enrichCatchupBacklog(snap *inboxSnapshot, proposalsAreDecisions bool) {
 	if snap == nil || snap.Catchup == nil {
 		return
 	}
@@ -311,6 +314,9 @@ func enrichCatchupBacklog(snap *inboxSnapshot) {
 		upsert(a)
 	}
 	for _, p := range snap.Proposals {
+		if !proposalsAreDecisions {
+			break
+		}
 		a := CatchupAction{
 			Task: p.ID, Title: "Distillation proposal", Kind: "proposal", Question: p.Summary,
 			Details: p.Signal, Class: p.Class, Hash: p.ID,
