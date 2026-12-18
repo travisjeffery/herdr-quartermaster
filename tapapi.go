@@ -125,7 +125,7 @@ func liveTapConfigLoader(path string) func() (TapConfig, error) {
 		if err := validateTapTLSAndWebAuthn(raw.Tap); err != nil {
 			return TapConfig{}, err
 		}
-		if err := validateTapRemoteRuns(raw.Tap); err != nil {
+		if err := validateRetiredTapV1Keys(raw.Tap); err != nil {
 			return TapConfig{}, err
 		}
 		return raw.Tap, nil
