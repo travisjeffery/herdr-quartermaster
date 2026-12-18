@@ -8,7 +8,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // A legacy RUN line has no occurrence ID. Pin the form to the exact notes it
@@ -249,9 +248,6 @@ func (bd boardRunBD) update(expected boardRunSnapshot, field, value string) erro
 }
 
 func completeBoardRun(env promptEnv, id string, selected boardRunSelection, result string) (string, error) {
-	if env.cfg.isAuthoritativeV2() {
-		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanCommandReport)
-	}
 	result = strings.TrimSpace(result)
 	if result == "" {
 		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": "result", "reason": "empty_ran_result"}, "RAN result is required (blank result does not default to ok)")

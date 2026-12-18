@@ -164,16 +164,6 @@ func TestDeskRouterResolve(t *testing.T) {
 		t.Error("answer not routed under self_host_webauthn")
 	}
 	r.closePasskey = false
-
-	r.authoritative = true
-	for _, text := range []string{"answer task-q 2", "close task-q --reason done"} {
-		if _, ok := resolve(text); ok {
-			t.Errorf("resolve(%q) routed under authoritative_v2, want the model", text)
-		}
-	}
-	if _, ok := resolve("status"); !ok {
-		t.Error("status not routed under authoritative_v2")
-	}
 }
 
 func TestConfigDeskRouteInputs(t *testing.T) {

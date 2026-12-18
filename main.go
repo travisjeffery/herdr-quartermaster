@@ -711,12 +711,6 @@ func run(args []string) error {
 		if err := taskOwnershipFence(os.Getenv, "close", pos[0]); err != nil {
 			return err
 		}
-		// Under authoritative_v2, only Path 1 human close (empty or operator --by)
-		// fails closed here; Path 2 standalone local verifier close (--by worker|coordinator)
-		// continues into closeBead.
-		if cfg.isAuthoritativeV2() && (strings.TrimSpace(*by) == "" || cfg.isOperator(*by)) {
-			return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanEval), *jsonFlag, os.Stdout)
-		}
 		if err := closeBead(cfg, liveCloseEnv(cfg), pos[0], *reasonFlag, *by, os.Stdout); err != nil {
 			return err
 		}
@@ -787,9 +781,6 @@ func run(args []string) error {
 	case "answer":
 		if len(pos) != 2 {
 			return fmt.Errorf("usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
-		}
-		if cfg.isAuthoritativeV2() {
-			return qmpExit(authorityUnprovisionedErr(waitauthority.ScopeHumanChoice), *jsonFlag, os.Stdout)
 		}
 		var (
 			msg string

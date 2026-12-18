@@ -525,9 +525,6 @@ func answerNeedsMeText(env promptEnv, id, choice, text, expect, via string, proj
 }
 
 func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, project func(string) string, proof *verifiedTapApproval) (string, error) {
-	if env.cfg.isAuthoritativeV2() {
-		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
-	}
 	if expect == "" {
 		return "", fmt.Errorf("--expect <hash> is required: read the question with `quartermaster tap links %s` first", id)
 	}
@@ -619,9 +616,6 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 // returns the bead to in_progress, journals the decision, and prompts the idle
 // worker.
 func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason string, class int) (string, error) {
-	if env.cfg.isAuthoritativeV2() {
-		return "", authorityUnprovisionedErr(waitauthority.ScopeHumanChoice)
-	}
 	if by == "" || env.cfg.isOperator(by) {
 		return answerNeedsMeTextVia(env, id, choice, text, expect, cmp.Or(via, "cli"))
 	}

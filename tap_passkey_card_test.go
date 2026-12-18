@@ -106,11 +106,6 @@ func TestPasskeyCardNonAttestingAnswers(t *testing.T) {
 	if h.beads[b.ID].Notes != note || h.beads[b.ID].Status != StatusNeedsMe || h.noteCalls != 0 || h.tellCalls != 0 {
 		t.Fatal("non-attesting path changed the marked question")
 	}
-	unsupported := h.cfg
-	unsupported.Authority.Mode = WorkAuthorityV2
-	if _, _, err := buildQuestionCard(unsupported, b.ID, in, "", "", "", h.now); err == nil {
-		t.Fatal("marked card should be unavailable in authoritative mode")
-	}
 }
 
 // The server, whois identities, card, clock, and enrolled authenticator are
@@ -125,7 +120,7 @@ func TestRemotePasskeyCard(t *testing.T) {
 		{"no assertion", 403}, {"different choice", 403},
 		{"different text", 403}, {"another link", 403}, {"another device", 403},
 		{"expired challenge", 403}, {"reissued card", 409}, {"commit conflict", 409}, {"revoked key", 403},
-		{"removed device", 403}, {"no UV", 403}, {"no TLS", 403}, {"authoritative mode", 403},
+		{"removed device", 403}, {"no UV", 403}, {"no TLS", 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWebAuthnTapFixture(t)
@@ -244,8 +239,6 @@ func TestRemotePasskeyCard(t *testing.T) {
 				s.cfg.Devices = nil
 			case "no TLS":
 				origin = strings.Replace(origin, "https:", "http:", 1)
-			case "authoritative mode":
-				s.fullCfg.Authority.Mode = WorkAuthorityV2
 			}
 			headers := http.Header{"Origin": {origin}, "Content-Type": {"application/x-www-form-urlencoded"}, "Sec-Fetch-Site": {"same-origin"}}
 			var page string

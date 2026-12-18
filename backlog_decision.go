@@ -53,7 +53,7 @@ func writeBacklogResult(w http.ResponseWriter, outcome, message string) {
 }
 
 func (s *tapServer) backlogLegacyDisabled(kind string, ident tapIdentity) (int, string, bool) {
-	if !s.fullCfg.isAuthoritativeV2() && !s.env.cfg.isAuthoritativeV2() && s.v1Authority == nil {
+	if s.v1Authority == nil {
 		return 0, "", false
 	}
 	tapCfg, _, _ := s.liveTapGate()

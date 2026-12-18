@@ -1182,7 +1182,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		WebAuthnJS:    webAuthnJS,
 	}
 	if panel {
-		if !passkeyCard || !data.FreeTextLink || !s.tlsEnabled || s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+		if !passkeyCard || !data.FreeTextLink || !s.tlsEnabled || s.v1Authority != nil {
 			s.refuseJSON(w, http.StatusConflict, c.Bead, "No exact marked-card confirmation is available here.")
 			return
 		}
@@ -1246,7 +1246,7 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	// before spending any nonce or writing directly to Beads/worker panes:
 	// shared remote devices fail 403 (shared_device_requires_operator_proof),
 	// and even exclusive devices fail 503 because writes must go through ApplyWait.
-	if s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+	if s.v1Authority != nil {
 		tapCfg, cerr := s.currentTapConfig()
 		if cerr != nil {
 			s.refuse(w, http.StatusServiceUnavailable, c.Bead, "tap policy unavailable")

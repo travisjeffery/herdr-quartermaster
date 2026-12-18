@@ -1006,7 +1006,7 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	// Under authoritative_v2, legacy HTML POST /inbox/plan/<digest> must fail
 	// closed before spending any nonce or writing plan approvals directly to
 	// the local plan store outside ApplyWait.
-	if s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+	if s.v1Authority != nil {
 		tapCfg, cerr := s.currentTapConfig()
 		if cerr != nil {
 			s.refuse(w, http.StatusServiceUnavailable, "", "tap policy unavailable")
@@ -1283,7 +1283,7 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, id, action string, ident tapIdentity) {
 	// Align legacy HTML distill/verifier_allow approvals with shared-device
 	// custody under authoritative_v2 before spending any nonce or mutating state.
-	if s.fullCfg.isAuthoritativeV2() || s.env.cfg.isAuthoritativeV2() || s.v1Authority != nil {
+	if s.v1Authority != nil {
 		tapCfg, cerr := s.currentTapConfig()
 		if cerr != nil {
 			s.refuse(w, http.StatusServiceUnavailable, "", "tap policy unavailable")
@@ -2169,7 +2169,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 	card, hasCard := cards.loadQuestionCard(b.ID)
 
 	if hasLiveOpts {
-		if q.requiresPasskey() && !s.fullCfg.isAuthoritativeV2() && !s.env.cfg.isAuthoritativeV2() && s.v1Authority == nil {
+		if q.requiresPasskey() && s.v1Authority == nil {
 			item.ReviewRevision = q.Hash
 		}
 		// Structured card applies when it matches the live question hash (or
