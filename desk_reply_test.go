@@ -367,6 +367,32 @@ func TestDeskDaemonReplyOperation(t *testing.T) {
 	if n := len(env.promptMessages(t)); n != 2 {
 		t.Fatalf("prompts = %d, want 2", n)
 	}
+
+	// A reply that carries an image, or waits in the queue, is still a reply:
+	// one operation, the reference kept, the quoted context sent.
+	att, err := StoreDeskAttachment(makeTestPNG(t, 8, 8), "shot.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withImage, deduped, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-image", Text: "see this", AttachmentIDs: []string{att.ID}, ReplyTo: reply})
+	if err != nil || deduped || withImage.ReplyTo == nil || len(withImage.Attachments) != 1 {
+		t.Fatalf("reply with an image = %+v, %v, %v", withImage, deduped, err)
+	}
+	waitDeskInputState(t, client, "inp-image", DeskInputCompleted)
+	queued, deduped, err := client.Submit(ctx, DeskSubmitInput{InputID: "inp-queued", Text: "and then?", Mode: deskInputModeQueue, ReplyTo: reply})
+	if err != nil || deduped || queued.ReplyTo == nil || queued.Mode != deskInputModeQueue {
+		t.Fatalf("queued reply = %+v, %v, %v", queued, deduped, err)
+	}
+	waitDeskInputState(t, client, "inp-queued", DeskInputCompleted)
+	prompts := env.promptMessages(t)
+	if len(prompts) != 4 {
+		t.Fatalf("prompts = %d, want 4", len(prompts))
+	}
+	for i, typed := range map[int]string{2: "see this", 3: "and then?"} {
+		if !strings.HasPrefix(prompts[i], "[replying to the desk's message") || !strings.HasSuffix(prompts[i], "\n\n"+typed) {
+			t.Errorf("prompt %d = %q, want the reply context then %q", i, prompts[i], typed)
+		}
+	}
 }
 
 func TestDeskDaemonCarriesReplyWithContext(t *testing.T) {
