@@ -63,9 +63,43 @@ chain is exhausted first and counts as one run.
 Each fallback runs as that backend's **strict default** with its own prompt:
 none of the primary's `mode`, `model`, `model_families` or `allow_*` /
 `deny_*` settings carries over, so a fallback never widens any backend's tool
-boundary. Only `minutes` is shared, and it bounds each backend's run
-separately, so a close can take up to `minutes` times the length of the
+boundary. Only `minutes` and `env` are shared; `minutes` bounds each backend's
+run separately, so a close can take up to `minutes` times the length of the
 chain.
+
+To give a fallback settings of its own, add a
+`[verifier.fallback_config.<backend>]` table for a backend named in
+`fallback`:
+
+```toml
+[verifier]
+backend = "pi"
+model_families = ["astra", "fable"]
+fallback = ["claude"]
+
+[verifier.fallback_config.claude]
+mode = "live-readonly"
+minutes = 20                        # optional; defaults to [verifier] minutes
+allow_commands = [
+  "kubectl config get-contexts",
+  "kubectl --context arn:aws:eks:us-east-2:111122223333:cluster/example get",
+  "kubectl --context arn:aws:eks:us-east-2:111122223333:cluster/example describe",
+  "kubectl --context arn:aws:eks:us-east-2:111122223333:cluster/example logs",
+  "aws --profile viewer * describe-*",
+  "linear issue view",
+]
+deny_paths = ["~/.kube/verifier.config"]
+
+[verifier.fallback_config.claude.env]  # optional; laid over [verifier.env]
+```
+
+A table takes `model`, `model_families`, `mode`, `minutes`, `env`, the
+`allow_*` / `deny_*` settings and `mcp_config`; the backend is the table's
+name. It has no `command`, `fallback` or `max_rounds`, and config load rejects
+any key it does not take, a table for a backend not in `fallback`, and
+everything a primary of that backend would be refused (a live-readonly `pi`,
+a mutating allow entry, `allow_mcp` on `claude` without `mcp_config`). The
+built-in denies below apply to every fallback as they do to a primary.
 
 A fallback whose program is not installed where the close runs is passed
 over, and the record says so (`[fallback not run: claude not installed where
@@ -88,6 +122,77 @@ removing or reordering `fallback` never reuses a pass from the earlier chain.
 Config load rejects an unknown backend name, a duplicate, the primary backend
 itself, and `fallback` combined with the legacy custom `command`. Unset or
 empty means no fallback.
+
+### Environment (`env`)
+
+```toml
+[verifier.env]
+AWS_PROFILE = "viewer"
+KUBECONFIG = "~/.kube/verifier.config"
+```
+
+A verifier inherits the environment of whoever runs `quartermaster close`,
+minus agent and session variables, so by default it reads with the closer's
+cloud profile and kubeconfig. `[verifier.env]` is laid over that after the
+scrubbing, for every attempt, fallbacks included, so it wins over whatever
+the closer exported. Use it to pin the verifier to read-only credentials.
+Config load rejects keys the verifier reserves for its own identity and
+isolation (`BEADS_ACTOR`, `BD_READONLY`, and the scrubbed agent and session
+variables such as `PI_SESSION_ID`, `CLAUDE_CODE_*`, `HERDR_*` and
+`QUARTERMASTER_BEAD`) and dynamic-loader keys (`LD_*`, `DYLD_*`). A value
+starting with `~/` expands to the home directory; any other value is used as
+written, so give other paths absolute. The environment is part of what a
+pass binds to, so changing it re-runs the chain.
+
+#### A viewer-only kubeconfig
+
+A kubeconfig whose EKS users each pin a profile in their exec `env`
+overrides `AWS_PROFILE` from the environment, so pointing `KUBECONFIG` at your
+usual file may still read as an administrator. Generate a separate file for
+the verifier instead, with every EKS user pinned to the viewer profile,
+anything that is not an `aws eks get-token` user (client certificates, static
+tokens) dropped, and no current context, so the verifier has to name one:
+
+```jq
+# verifier-kubeconfig.jq: keep EKS exec users, pin their profile, drop the rest.
+def is_eks: (.user.exec.command? // "") as $c
+  | ($c == "aws" or ($c | endswith("/aws")))
+  and (((.user.exec.args // []) | index("eks")) != null)
+  and (((.user.exec.args // []) | index("get-token")) != null);
+def drop_profile_args: . as $a
+  | [range(0; length) as $i
+     | select(($a[$i] == "--profile") or ($i > 0 and $a[$i-1] == "--profile") or ($a[$i] | startswith("--profile=")) | not)
+     | $a[$i]];
+.users |= (map(select(is_eks))
+  | map(.user.exec.env = (((.user.exec.env // []) | map(select(.name != "AWS_PROFILE"))) + [{"name": "AWS_PROFILE", "value": $profile}])
+        | .user.exec.args = ((.user.exec.args // []) | drop_profile_args)))
+| (.users | map(.name)) as $users
+| .contexts |= map(select(.context.user as $u | $users | index($u) != null))
+| (.contexts | map(.context.cluster)) as $clusters
+| .clusters |= map(select(.name as $n | $clusters | index($n) != null))
+| .["current-context"] = ""
+```
+
+```sh
+(umask 077; KUBECONFIG=$HOME/.kube/config kubectl config view --raw -o json \
+  | jq --arg profile viewer -f verifier-kubeconfig.jq > ~/.kube/verifier.config)
+KUBECONFIG=~/.kube/verifier.config kubectl --context <context> auth can-i create pods   # expect "no"
+```
+
+It only reads your kubeconfig. Run it again whenever you add a cluster to
+your kubeconfig. Keep the file in `deny_paths`.
+
+### Dry run
+
+`quartermaster verifier dry-run <task>` runs the chain on a task exactly as
+`quartermaster close` would (the same prompts, backends, fallbacks, boundaries
+and `env`) and prints each backend in the chain (with the names of the `env`
+keys, never their values), how each attempt ended with its per-criterion
+verdicts, and the outcome a close would have recorded. It records nothing:
+no journal record (so no round spent, and no pass a later close could reuse),
+no note, status, label or inbox item, and no close. It exits non-zero unless
+the outcome is a pass. Use it to try a `[verifier]` change against a real
+task.
 
 ### When the chain is exhausted
 
@@ -208,6 +313,8 @@ allow_commands = [
   "aws --profile viewer * describe-*",
   "aws --profile viewer * list-*",
   "kubectl logs",
+  "kubectl config get-contexts",          # claude only; also "kubectl config current-context"
+  "kubectl --context staging get",         # a context name may be a cloud resource name (arn:...:cluster/x)
   "dig",
 ]
 allow_http = true
@@ -250,7 +357,15 @@ and verifier invocation time:
      `--with-decryption`, `--cli-input-json`, `file://`).
    - Every verifier subprocess runs with `BEADS_ACTOR=verifier`,
      `BD_READONLY=1`, and worker/nested-agent session environment variables
-     scrubbed.
+     scrubbed; `[verifier.env]` cannot set any of them.
+   - `kubectl` stays on the kubeconfig and credentials the verifier's
+     environment selects, on every backend and in strict mode too:
+     `--kubeconfig`, `--user`, `--token`, `--as*`, `--password`,
+     `--client-key` and `--client-certificate` are denied anywhere in a
+     `kubectl` command, as are `kubectl config view` (it prints credentials)
+     and the `kubectl config` writes. `allow_commands` may name exactly
+     `kubectl config get-contexts` or `kubectl config current-context`, on
+     `claude` only (`agy` keeps denying every `kubectl config` subcommand).
 4. **`allow_commands` validation is fail-closed.**
    - Rejects shells and interpreters (`sh`, `bash`, `python3`, `node`, `sudo`,
      `env`, `xargs`, `find`, etc.), IaC/container mutators (`terraform`,

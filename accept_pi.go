@@ -200,12 +200,13 @@ func validatePiVerdict(r verifierResult, criteria []string) error {
 // ordered families, so editing the chain never reuses an older pass.
 func piVerifierContext(v VerifierConfig, prompt string) string {
 	if len(v.ModelFamilies) == 0 {
-		sum := sha256.Sum256([]byte("pi-files-v1\x00" + v.Model + "\x00" + prompt))
+		sum := sha256.Sum256([]byte("pi-files-v1\x00" + v.Model + "\x00" + verifierEnvContext(v.Env) + prompt))
 		return hex.EncodeToString(sum[:])
 	}
 	h := sha256.New()
 	_, _ = h.Write([]byte("pi-files-v3\x00"))
 	_, _ = h.Write([]byte(strings.Join(v.ModelFamilies, ",") + "\x00"))
+	_, _ = h.Write([]byte(verifierEnvContext(v.Env)))
 	_, _ = h.Write([]byte(prompt))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -722,11 +723,11 @@ func readPiRPCModelsResponse(r io.Reader, onResponse func()) (respLine []byte, e
 // thinking levels (reasoning + thinkingLevelMap) are known without guessing.
 // It runs with the same scrubbed environment, output bound, and process-group
 // kill as a verifier attempt.
-func listPiVerifierModels(ctx context.Context, dir string) ([]piListedModel, error) {
+func listPiVerifierModels(ctx context.Context, dir string, env map[string]string) ([]piListedModel, error) {
 	args := piVerifierListModelsCommand()
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Dir = dir
-	cmd.Env = verifierEnv(os.Environ())
+	cmd.Env = verifierEnv(os.Environ(), env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -792,7 +793,7 @@ func runPiVerifierWithFamilies(ctx context.Context, v VerifierConfig, dir, promp
 	if err := v.validate(); err != nil {
 		return "", err
 	}
-	listing, err := listPiVerifierModels(ctx, dir)
+	listing, err := listPiVerifierModels(ctx, dir, v.Env)
 	if err != nil {
 		return "", err
 	}
