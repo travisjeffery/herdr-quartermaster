@@ -9,16 +9,11 @@ import (
 )
 
 var (
-	reIdentifier   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 	reDecisionID   = regexp.MustCompile(`^dec-[0-9a-f]{12}$`)
 	reRunID        = regexp.MustCompile(`^run-(g-[0-9a-f]{12}|v-[0-9a-f]{64}|a-[0-9a-f]{32})$`)
 	reSHA256Digest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	reRFC3339UTC   = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$`)
 )
-
-// ValidateIdentifier reports whether s is a printable-ASCII identifier of at
-// most 128 characters.
-func ValidateIdentifier(s string) bool { return reIdentifier.MatchString(s) }
 
 // ValidateDecisionID reports whether s is a decision ID (dec-<12 hex>).
 func ValidateDecisionID(s string) bool { return reDecisionID.MatchString(s) }

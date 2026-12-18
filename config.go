@@ -2162,23 +2162,6 @@ func validateTapTLSAndWebAuthn(t TapConfig) error {
 	return validateTapSelfHostWebAuthn(t)
 }
 
-func normalizeTapDeviceID(device string) string {
-	return strings.ToLower(nodeShortName(strings.TrimSpace(device)))
-}
-
-func (c TapConfig) isExclusiveNonAgentDevice(device string) bool {
-	short := normalizeTapDeviceID(device)
-	if short == "" {
-		return false
-	}
-	for _, d := range c.ExclusiveNonAgentDevices {
-		if normalizeTapDeviceID(d) == short {
-			return true
-		}
-	}
-	return false
-}
-
 // validateRetiredTapV1Keys refuses the retired /v1 write-route keys. The
 // routes they enabled (POST /v1/decisions/{id}/confirm and /answer, POST
 // /v1/runs and POST /v1/runs/{id}/cancel) needed the retired authoritative_v2
