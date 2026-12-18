@@ -138,13 +138,24 @@
   async function mutate(path, body, optionsPath) {
     let payload = body;
     if (selfHost() && optionsPath) {
-      if (!menu?.prepareRequestOptions || !navigator.credentials) throw new Error('this browser cannot complete the passkey check');
       const opt = await postJSON(optionsPath, body);
-      if (!opt.ok || !opt.body?.publicKey) throw new Error(opt.body?.error || `passkey challenge failed (HTTP ${opt.status})`);
+      if (opt.status === 401) { state.locked = true; throw new Error('session locked'); }
+      // The server says when the unlocked session is enough: no challenge.
+      if (opt.ok && opt.body?.needs_passkey === false) return postChecked(path, payload);
+      if (!opt.ok || !opt.body?.publicKey) {
+        const err = new Error(opt.body?.error || `passkey challenge failed (HTTP ${opt.status})`);
+        err.status = opt.status;
+        throw err;
+      }
+      if (!menu?.prepareRequestOptions || !navigator.credentials) throw new Error('this browser cannot complete the passkey check');
       const cred = await navigator.credentials.get({ publicKey: menu.prepareRequestOptions(opt.body.publicKey) });
       if (!cred) throw new Error('passkey cancelled; nothing changed');
       payload = { ...body, webauthn_challenge_id: opt.body.challenge_id, webauthn_assertion: menu.serializeAssertion(cred) };
     }
+    return postChecked(path, payload);
+  }
+
+  async function postChecked(path, payload) {
     const res = await postJSON(path, payload);
     if (res.status === 401) { state.locked = true; throw new Error('session locked'); }
     if (!res.ok || res.body?.ok === false) {

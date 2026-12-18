@@ -955,9 +955,6 @@
     };
 
     const requestSelfHostAssertion = async (actionPayload) => {
-      if (!win?.PublicKeyCredential || !globalThis.navigator?.credentials) {
-        throw new Error('WebAuthn passkeys are not available in this browser context (requires HTTPS).');
-      }
       openState.statusMsg = 'Requesting target-bound passkey challenge…';
       openState.statusTone = '';
       syncPopoverState();
@@ -967,8 +964,13 @@
         onUnauthorized();
         throw new Error('Passkey session locked (401) — reload to unlock.');
       }
+      // The server says when the unlocked session is enough.
+      if (optRes.ok && optRes.body?.needs_passkey === false) return { challengeId: '', assertion: null };
       if (!optRes.ok || !optRes.body?.publicKey || !optRes.body?.challenge_id) {
         throw new Error(optRes.body?.error || `Could not start passkey verification (HTTP ${optRes.status}).`);
+      }
+      if (!win?.PublicKeyCredential || !globalThis.navigator?.credentials) {
+        throw new Error('WebAuthn passkeys are not available in this browser context (requires HTTPS).');
       }
 
       openState.statusMsg = 'Verify with your passkey to authorize this autonomy change…';

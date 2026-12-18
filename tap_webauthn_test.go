@@ -424,7 +424,7 @@ func TestWebAuthnFailClosedDefaultsAndNonBrowserBoundary(t *testing.T) {
 	}
 
 	// 2. self_host_webauthn = true over TLS with ZERO enrolled passkeys -> self-host 403 fail-closed.
-	sZero, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true, Devices: []string{"iphone181"}}, promptEnv{}, nil)
+	sZero, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true, PasskeyPerDecision: "all", Devices: []string{"iphone181"}}, promptEnv{}, nil)
 	for _, path := range []string{"/desk", "/desk.json", "/desk/status", "/desk/auth/login/options"} {
 		method := http.MethodGet
 		if strings.Contains(path, "login") {
@@ -616,6 +616,7 @@ func TestWebAuthnSessionLifecycleLockExpiryRevocationAndSSE(t *testing.T) {
 		Enabled:                    true,
 		TLS:                        true,
 		SelfHostWebAuthn:           true,
+		PasskeyPerDecision:         "all",
 		SelfHostWebAuthnSessionTTL: "1h",
 		Devices:                    []string{"iphone181"},
 	}, promptEnv{}, nil)
@@ -832,10 +833,11 @@ func TestWebAuthnFreshPerApprovalHardWallAllAlgorithmsAndTargets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWebAuthnTapFixture(t)
 			s, curNow := newTestWebAuthnServer(t, TapConfig{
-				Enabled:          true,
-				TLS:              true,
-				SelfHostWebAuthn: true,
-				Devices:          []string{"iphone181"},
+				Enabled:            true,
+				TLS:                true,
+				SelfHostWebAuthn:   true,
+				PasskeyPerDecision: "all",
+				Devices:            []string{"iphone181"},
 			}, f.env(), nil)
 
 			va := newVirtualAuthenticator(t, tc.alg)
@@ -1001,6 +1003,7 @@ func TestWebAuthnUVRequirementAndQuestionPlanDistillAndRemoteCompat(t *testing.T
 		Enabled:                   true,
 		TLS:                       true,
 		SelfHostWebAuthn:          true,
+		PasskeyPerDecision:        "all",
 		SelfHostWebAuthnRequireUV: true,
 		Devices:                   []string{"iphone181"},
 	}, f.env(), nil)
@@ -1213,9 +1216,10 @@ func TestWebAuthnLiveSSERevocationAndCrossSessionPurposeWall(t *testing.T) {
 
 			cfg := defaultConfig()
 			cfg.Tap = TapConfig{
-				Enabled:          true,
-				TLS:              true,
-				SelfHostWebAuthn: true,
+				Enabled:            true,
+				TLS:                true,
+				SelfHostWebAuthn:   true,
+				PasskeyPerDecision: "all",
 			}
 			f := newWebAuthnTapFixture(t)
 			env := f.env()
@@ -1316,9 +1320,10 @@ func TestWebAuthnLiveSSERevocationAndCrossSessionPurposeWall(t *testing.T) {
 	t.Run("cross-purpose-and-cross-session", func(t *testing.T) {
 		f := newWebAuthnTapFixture(t)
 		s, _ := newTestWebAuthnServer(t, TapConfig{
-			Enabled:          true,
-			TLS:              true,
-			SelfHostWebAuthn: true,
+			Enabled:            true,
+			TLS:                true,
+			SelfHostWebAuthn:   true,
+			PasskeyPerDecision: "all",
 		}, f.env(), nil)
 
 		va := newVirtualAuthenticator(t, coseAlgES256)
@@ -1610,6 +1615,7 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			Enabled:                   true,
 			TLS:                       true,
 			SelfHostWebAuthn:          true,
+			PasskeyPerDecision:        "all",
 			SelfHostWebAuthnRequireUV: true,
 			Devices:                   []string{"iphone181"},
 		}, promptEnv{}, &tapInboxEnv{
@@ -2056,6 +2062,7 @@ func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			Enabled:                   true,
 			TLS:                       true,
 			SelfHostWebAuthn:          true,
+			PasskeyPerDecision:        "all",
 			SelfHostWebAuthnRequireUV: true,
 			Devices:                   []string{"iphone181"},
 		}, promptEnv{}, &tapInboxEnv{

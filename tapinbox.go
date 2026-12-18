@@ -965,13 +965,14 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 	}
 	if backlog {
 		form := backlogPlanForm(item, tok, ident)
+		form.Passkey = s.selfHostNeedsAssertion(ident, s.planIsHigh(p))
 		form.Expires = &claims.Exp
 		writeGoalJSON(w, backlogFormMedia, form)
 		return
 	}
 	nonce := newTapCSPNonce()
 	var webAuthnJS template.JS
-	if ident.SelfHost {
+	if s.selfHostNeedsAssertion(ident, s.planIsHigh(p)) {
 		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
 	}
 	var buf bytes.Buffer
@@ -987,7 +988,7 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 		WebAuthnJS template.JS
 	}{
 		Plan: item, Token: tok, Operator: s.fullCfg.operatorName(), Device: ident.Device, Expires: claims.Exp,
-		SelfHost: ident.SelfHost, CSPNonce: nonce, MetaCSP: tapConfirmMetaCSP(nonce), WebAuthnJS: webAuthnJS,
+		SelfHost: s.selfHostNeedsAssertion(ident, s.planIsHigh(p)), CSPNonce: nonce, MetaCSP: tapConfirmMetaCSP(nonce), WebAuthnJS: webAuthnJS,
 	}
 	if err := tapPlanConfirmTmpl.Execute(&buf, data); err != nil {
 		s.logf("tap: render plan confirm: %v", err)
@@ -1061,7 +1062,7 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	// Hard wall: every self-host plan approval POST requires a fresh
 	// target-bound WebAuthn assertion before spending any nonce.
 	var approvedBy *tapPasskey
-	if ident.SelfHost {
+	if s.selfHostMustVerify(ident, func() bool { return s.planIsHigh(p) }, formAssertionSupplied(r)) {
 		target := webAuthnApprovalTarget{
 			Kind:   tapKindPlan,
 			Task:   p.Bead,
@@ -1221,6 +1222,7 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 	}
 	if backlog {
 		form := backlogDistillForm(s.buildDistillInboxItem(p), bindingHash, action, tok, ident)
+		form.Passkey = s.selfHostNeedsAssertion(ident, p.Class >= passkeyHighClass)
 		if applyNote != "" {
 			form.Text += "\n\n" + applyNote
 		}
@@ -1230,7 +1232,8 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 	}
 	nonce := newTapCSPNonce()
 	var webAuthnJS template.JS
-	if ident.SelfHost {
+	distillSigns := s.selfHostNeedsAssertion(ident, p.Class >= passkeyHighClass)
+	if distillSigns {
 		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
 	}
 	var buf bytes.Buffer
@@ -1260,7 +1263,7 @@ func (s *tapServer) confirmDistill(w http.ResponseWriter, id, action string, ide
 		CanApplyCfg:   canApplyCfg,
 		ApplyNote:     applyNote,
 		VerifierAllow: p.Kind == distillKindVerifierAllow,
-		SelfHost:      ident.SelfHost,
+		SelfHost:      distillSigns,
 		CSPNonce:      nonce,
 		MetaCSP:       tapConfirmMetaCSP(nonce),
 		WebAuthnJS:    webAuthnJS,
@@ -1334,7 +1337,7 @@ func (s *tapServer) executeDistillPost(w http.ResponseWriter, r *http.Request, i
 	// Hard wall: every self-host distill approve/dismiss POST requires a fresh
 	// target-bound WebAuthn assertion before spending any nonce.
 	var approvedBy *tapPasskey
-	if ident.SelfHost {
+	if s.selfHostMustVerify(ident, func() bool { return s.distillProposalIsHigh(id) }, formAssertionSupplied(r)) {
 		textHash := ""
 		if action == "dismiss" {
 			textHash = sha256HexIfNonEmpty(reason)

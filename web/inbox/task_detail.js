@@ -494,9 +494,6 @@
 
     const requestSelfHostNoteAssertion = async (normalizedText) => {
       const nav = win?.navigator || globalThis.navigator;
-      if (!win?.PublicKeyCredential || !nav?.credentials) {
-        throw new Error('WebAuthn passkeys are not available in this browser context (requires HTTPS).');
-      }
       setNoteStatus('Requesting passkey challenge for note…', '');
       const optRes = await postJSON(
         `/desk/tasks/${encodeURIComponent(taskId)}/note/assertion/options`,
@@ -507,10 +504,15 @@
         err.unauthorized = true;
         throw err;
       }
+      // The server says when the unlocked session is enough.
+      if (optRes.ok && optRes.body?.needs_passkey === false) return { challengeId: '', assertion: null };
       if (!optRes.ok || !optRes.body?.publicKey || !optRes.body?.challenge_id) {
         throw new Error(
           optRes.body?.error || `Could not start passkey verification (HTTP ${optRes.status}).`,
         );
+      }
+      if (!win?.PublicKeyCredential || !nav?.credentials) {
+        throw new Error('WebAuthn passkeys are not available in this browser context (requires HTTPS).');
       }
       setNoteStatus('Verify with your passkey to authorize saving this note…', '');
       const cred = await nav.credentials.get({

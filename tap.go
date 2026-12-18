@@ -1086,13 +1086,15 @@ func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, id
 			return
 		}
 		form := backlogPromptForm(c, p, ident)
+		form.Passkey = s.selfHostNeedsAssertion(ident, promptChoiceIsHigh(p, c.Choice))
 		form.Expires = &c.Exp
 		writeGoalJSON(w, backlogFormMedia, form)
 		return
 	}
 	nonce := newTapCSPNonce()
 	var webAuthnJS template.JS
-	if ident.SelfHost {
+	signs := s.selfHostNeedsAssertion(ident, promptChoiceIsHigh(p, c.Choice))
+	if signs {
 		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1109,7 +1111,7 @@ func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, id
 	}{
 		Bead: c.Bead, Summary: p.Summary(), Text: p.String(), Option: o.Label,
 		Operator: s.fullCfg.operatorName(), Device: ident.Device, Number: o.Number,
-		Token: token, Choice: c.Choice, SelfHost: ident.SelfHost,
+		Token: token, Choice: c.Choice, SelfHost: signs,
 		CSPNonce: nonce, MetaCSP: tapConfirmMetaCSP(nonce), WebAuthnJS: webAuthnJS,
 	}
 	if err := tapConfirmTmpl.Execute(w, data); err != nil {
@@ -1158,7 +1160,8 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 	nonce := newTapCSPNonce()
 	var webAuthnJS template.JS
 	passkeyCard := q.requiresPasskey()
-	if ident.SelfHost || passkeyCard {
+	signs := passkeyCard || s.selfHostNeedsAssertion(ident, questionIsHigh(b, q))
+	if signs {
 		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
 	}
 	data := questionConfirmData{
@@ -1172,7 +1175,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		Options:       q.Options,
 		Token:         token,
 		DefaultChoice: c.Choice,
-		Passkey:       ident.SelfHost || passkeyCard,
+		Passkey:       signs,
 		PasskeyCard:   passkeyCard,
 		CSPNonce:      nonce,
 		MetaCSP:       tapConfirmMetaCSP(nonce),
@@ -1280,7 +1283,9 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	}
 	var proof *verifiedTapApproval
 	via := formatTapVia(ident, nil)
-	if ident.SelfHost || target.passkeyCard() {
+	// A passkey card always signs; a self-host session signs what
+	// tap_passkey_policy.go says, read from the live decision.
+	if target.passkeyCard() || s.selfHostMustVerify(ident, func() bool { return s.tapDecisionIsHigh(c, choice) }, formAssertionSupplied(r)) {
 		proof = s.verifyTapApprovalAssertion(w, r, ident, c.Bead, target)
 		if proof == nil {
 			return

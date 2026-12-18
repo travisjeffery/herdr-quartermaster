@@ -771,6 +771,10 @@ func (s *tapServer) handleInboxDeskAutonomyAssertionOptions(w http.ResponseWrite
 		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, reason)
 		return
 	}
+	if !s.selfHostNeedsAssertion(ident, autonomyChangeIsHigh(parsed.TargetLevel, parsed.LeaseLabel)) {
+		writeNoAssertionNeeded(w)
+		return
+	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
 		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, "self-host WebAuthn mode is not active")
@@ -877,7 +881,7 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var approvedBy *tapPasskey
-	if ident.SelfHost {
+	if s.selfHostMustVerify(ident, func() bool { return autonomyChangeIsHigh(parsed.TargetLevel, parsed.LeaseLabel) }, req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
 		pk, assertOK := s.verifySelfHostAutonomyAssertion(w, r, ident, parsed.Bead, parsed.Target, req.WebAuthnChallengeID, req.WebAuthnAssertion)
 		if !assertOK {
 			return

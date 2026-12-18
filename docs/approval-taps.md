@@ -727,11 +727,36 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   (`Secure; HttpOnly; SameSite=Strict; Path=/`). Session tokens are never
   written to disk and vanish on server restart, clicking **Lock** (`POST
   /desk/auth/logout`), TTL expiry, or passkey revocation.
-- **Fresh per-approval hard wall:** A session cookie **never** authorizes an
-  approval on its own. Every self-host approval POST (`/tap/<token>`,
-  `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`, and `/inbox/*`
-  aliases) requires a fresh, single-use, session-bound, target-bound WebAuthn
-  assertion minted via `POST /desk/auth/assertion/options`. The signed
+- **Fresh per-decision assertions (`[tap] passkey_per_decision`):** This is
+  a deliberate loosening of the old hard wall, made at the operator's
+  request. With `"critical"` (the default) the unlocked session alone
+  answers routine decisions from this machine: an ordinary prompt answer or
+  needs_me answer, a plan or distill proposal below class 8, an
+  acknowledgement, a note, an autonomy change below level 8 without a lease,
+  and the `/desk/actions` verbs DISPATCH, HOLD, RESUME, STOP, STATUS and
+  CREATE_TASK. These still need a fresh assertion: a CRITICAL question, a question with no class (unknown impact counts as
+  class 9), or any class 8 or 9 decision (a question's CLASS, a plan's or proposal's class, a
+  standing or countdown prompt grant), a card created with
+  `--require-passkey` (from every device, never relaxed), an autonomy change
+  to level 8 or 9 or any lease, the `/desk/actions` verbs MERGE, SET_LEVEL,
+  AUTONOMY_OFF and AUTONOMY_ON, and closing a task. The server decides from
+  the live decision, never from the request, and the confirmation form or the
+  assertion-options reply (`{"needs_passkey": false}`) tells the page when no
+  ceremony is needed. An assertion that is sent anyway is always verified,
+  and a `passkey_per_decision` value other than `critical` (for example a
+  typo picked up by a live config reload) reads as `all`.
+  Nothing else changes: tailnet and device authentication, the unlocked
+  session (a locked or expired one is refused), same-origin and CSRF headers,
+  the one-time signed nonce with its TTL and target binding, `--expect` hash
+  checks and the autonomy dial. Remote allowlisted devices are unchanged.
+  **To restore the previous behaviour, set `passkey_per_decision = "all"`
+  under `[tap]`**, which brings back the wall described next.
+- **Fresh per-approval hard wall (`"all"`):** A session cookie **never**
+  authorizes an approval on its own. Every self-host approval POST
+  (`/tap/<token>`, `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`, and
+  `/inbox/*` aliases) requires a fresh, single-use, session-bound,
+  target-bound WebAuthn assertion minted via `POST
+  /desk/auth/assertion/options`. The signed
   challenge binds the exact target (bead, prompt/question hash, selected option,
   normalized free-text SHA-256, plan digest, or distill proposal ID/action/reason
   hash), and the server verifies RP ID, exact `https://` origin,

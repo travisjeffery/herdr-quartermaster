@@ -157,6 +157,11 @@ devices = ["my-phone"]    # Tailscale node names allowed to tap; anything else i
 # port = 8642             # bound to this machine's Tailscale address only
 # standalone = false      # true: the ticker leaves the web server to its own service
                           # (`quartermaster tap service install`); read when the ticker starts
+# passkey_per_decision = "critical"  # self-host passkey sessions: "critical" (default) lets the unlocked
+                          # session answer routine decisions and asks a fresh passkey only for CRITICAL,
+                          # class 8/9, --require-passkey cards, level 8/9 or leases, merge, the global level,
+                          # autonomy on/off and close; "all" asks one for every decision (the behaviour before
+                          # this key existed). A deliberate loosening: set "all" to restore the old wall.
 
 [verifier]                # `quartermaster close`'s read-only check (docs/verifier.md)
 max_rounds = 2            # fails in a row before the bead goes to needs_me

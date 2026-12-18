@@ -2070,6 +2070,10 @@ type TapConfig struct {
 	SelfHostWebAuthnRPID       string `toml:"self_host_webauthn_rp_id"`       // optional RP ID override (defaults to TLS MagicDNS hostname)
 	SelfHostWebAuthnSessionTTL string `toml:"self_host_webauthn_session_ttl"` // optional Go duration (default "8h", min "1m", max "24h")
 	SelfHostWebAuthnRequireUV  bool   `toml:"self_host_webauthn_require_uv"`  // require User Verification (UV) in addition to User Presence (UP)
+	// PasskeyPerDecision is when an unlocked self-host passkey session must
+	// also sign each decision: "all" (every one) or "critical" (default:
+	// only the high-impact ones, tap_passkey_policy.go).
+	PasskeyPerDecision string `toml:"passkey_per_decision"`
 }
 
 func (c TapConfig) port() int {
@@ -2388,6 +2392,11 @@ func (c Config) validateTap() error {
 	t := c.Tap
 	if t.Port < 0 || t.Port > 65535 {
 		return fmt.Errorf("[tap] port %d is out of range", t.Port)
+	}
+	switch t.PasskeyPerDecision {
+	case "", passkeyPerDecisionAll, passkeyPerDecisionCritical:
+	default:
+		return fmt.Errorf("[tap] passkey_per_decision %q must be %q or %q", t.PasskeyPerDecision, passkeyPerDecisionAll, passkeyPerDecisionCritical)
 	}
 	if err := validateTapTLSAndWebAuthn(t); err != nil {
 		return err
