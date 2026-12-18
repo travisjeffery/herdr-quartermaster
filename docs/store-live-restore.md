@@ -75,6 +75,9 @@ Archives taken before migration 11 also contain the retired `qm_auth` schema;
 quartermaster ticker stop
 quartermaster desk daemon stop          # if the background desk daemon is running
 systemctl --user stop quartermaster-executor.service 2>/dev/null || true
+# The web server, when [tap] standalone = true runs it as its own service
+# (otherwise it stopped with the ticker):
+systemctl --user stop quartermaster-tap.service 2>/dev/null || true
 # Stop the approval tap server and any headless services or workers.
 ```
 

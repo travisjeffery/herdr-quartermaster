@@ -215,6 +215,17 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   a fresh verified passkey for the chosen option/text, not a Desk unlock.
   See [phone setup and acceptance](approval-taps.md#per-choice-passkeys-on-authorized-phones).
 
+## Running `/desk` as its own service
+
+`/desk` is served by the tap server, which by default lives inside the
+ticker: restarting one restarts the other. Set `[tap] standalone = true` and
+run `quartermaster tap service install` to run the web server as its own
+supervised user service (`quartermaster-tap.service`), then restart the
+ticker once so it lets go of the listener. Routes, authentication and
+security headers are the same either way. See
+[Running the web server as its own service](approval-taps.md#running-the-web-server-as-its-own-service)
+for the switch in both directions, logs and the service's environment.
+
 ## Always-on desk daemon setup
 
 To keep `/desk` desk chat available across crashes, logins, and reboots,

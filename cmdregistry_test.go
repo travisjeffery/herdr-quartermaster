@@ -216,7 +216,7 @@ func emptyCmdRegistry(t *testing.T) {
 	cmdRegistryMu.Lock()
 	savedCmds, savedSubs := cmdRegistry, subcmdRegistry
 	cmdRegistry = map[string]registeredCommand{}
-	subcmdRegistry = map[string]map[string]registeredCommand{cmdParentDesk: {}, cmdParentCoordinator: {}}
+	subcmdRegistry = map[string]map[string]registeredCommand{cmdParentDesk: {}, cmdParentCoordinator: {}, cmdParentTap: {}, cmdParentTicker: {}}
 	cmdRegistryMu.Unlock()
 	t.Cleanup(func() {
 		cmdRegistryMu.Lock()
@@ -442,6 +442,12 @@ func TestCmdRegistryRefusesBadRegistrations(t *testing.T) {
 	}
 	for sub := range coordinatorSubcommands {
 		mustPanic("coordinator "+sub, func() { registerSubcommand(cmdParentCoordinator, registeredCommand{Name: sub, Run: noop}) })
+	}
+	for sub := range tapSubcommands {
+		mustPanic("tap "+sub, func() { registerSubcommand(cmdParentTap, registeredCommand{Name: sub, Run: noop}) })
+	}
+	for sub := range tickerSubcommands {
+		mustPanic("ticker "+sub, func() { registerSubcommand(cmdParentTicker, registeredCommand{Name: sub, Run: noop}) })
 	}
 	mustPanic("parent card", func() { registerSubcommand("card", registeredCommand{Name: "x", Run: noop}) })
 	registerSubcommand(cmdParentDesk, registeredCommand{Name: "qmp-test-dup", Run: noop})
