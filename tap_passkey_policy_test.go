@@ -511,7 +511,7 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 		archiveInbox: func([]string) (int, error) { return 0, nil },
 		clearSnooze:  func(string) error { return nil },
 	}
-	if code, _ := postJSON("/desk/close", map[string]any{"bead": "task-1", "reason": "done", "webauthn_challenge_id": "bogus", "webauthn_assertion": map[string]any{}}); code != http.StatusForbidden && code != http.StatusBadRequest {
+	if code, _ := postJSON("/desk/close", map[string]any{"bead": "task-1", "reason": "done", "webauthn_challenge_id": "bogus", "webauthn_assertion": map[string]any{}}); code != http.StatusForbidden {
 		t.Fatalf("close with a bogus assertion under session = %d, want refused", code)
 	}
 	if code, body := postJSON("/desk/close/assertion/options", map[string]any{"bead": "task-1", "reason": "done"}); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {

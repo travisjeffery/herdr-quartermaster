@@ -746,7 +746,7 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   the live decision, never from the request, and the confirmation form or the
   assertion-options reply (`{"needs_passkey": false}`) tells the page when no
   ceremony is needed. An assertion that is sent anyway is always verified,
-  and a `passkey_per_decision` value other than `critical` (for example a
+  and a `passkey_per_decision` value other than `critical` or `session` (for example a
   typo picked up by a live config reload) reads as `all`.
   Nothing else changes: tailnet and device authentication, the unlocked
   session (a locked or expired one is refused), same-origin and CSRF headers,

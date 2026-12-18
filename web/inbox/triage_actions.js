@@ -474,7 +474,7 @@
 
     const requestSelfHostCloseAssertion = async (bead, reason, entry) => {
       const nav = win?.navigator || globalThis.navigator;
-      entry.statusMsg = 'Requesting passkey challenge for close…';
+      entry.statusMsg = 'Checking whether close needs a passkey…';
       entry.statusTone = '';
       syncEntry(entry);
 
@@ -533,7 +533,7 @@
           'span',
           'inline-close-hint',
           selfHost
-            ? 'Human close · passkey verification required on confirm'
+            ? 'Human close · passkey verification on confirm when required'
             : 'Human close · enter reason and click Confirm Close',
         ),
       );
