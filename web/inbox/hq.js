@@ -131,7 +131,14 @@
     return parts.map((p) => text(p).trim()).filter((p) => p && !seen.has(p.toLowerCase()) && seen.add(p.toLowerCase())).join(' · ');
   };
 
-  window.qmHQ = { actionID, buildQueue, autonomyByTask, letItDecide, workGroups, feed, ownerKey, subline };
+  // Closing the task drops these decisions with it: they are read from the
+  // task's open state. A delegation result or a proposal outlives its task,
+  // so those keep their own Acknowledge / Dismiss instead.
+  const CLOSES_WITH_TASK = new Set(['prompt', 'plan', 'critical', 'decide', 'run', 'question', 'merge']);
+  // The server validates the ID and refuses Layer 2 targets.
+  const closable = (a) => !!a && CLOSES_WITH_TASK.has(text(a.kind)) && text(a.task).trim() !== '';
+
+  window.qmHQ = { actionID, buildQueue, autonomyByTask, letItDecide, workGroups, feed, ownerKey, subline, closable };
   if (!document.body?.classList?.contains('hq')) return;
 
   // ---- page ----
@@ -303,6 +310,75 @@
     }
   }
 
+  // Close the task behind a decision (POST /desk/close). A dialog, not an
+  // inline form, so the 20-second refresh cannot wipe the reason.
+  let closeDialog = null;
+  function openClose(action, anchor) {
+    if (!closable(action) || state.busy) return;
+    closeDialog?.remove();
+    const dlg = h('dialog', { class: 'qm-backlog-decision hq-close-dialog', 'aria-labelledby': 'hq-close-title' });
+    const status = h('p', { class: 'qm-backlog-status', role: 'status', 'aria-live': 'polite' });
+    const reason = h('input', { type: 'text', class: 'hq-close-reason', maxlength: '500', required: true, 'aria-label': 'Close reason', value: 'Dropped from the desk' });
+    const yes = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Yes, close task');
+    const dismiss = () => {
+      if (dlg.open) dlg.close();
+      if (!dlg.isConnected) return;
+      dlg.remove();
+      if (closeDialog === dlg) closeDialog = null;
+      anchor?.focus?.();
+    };
+    const no = h('button', { type: 'button', class: 'btn', onclick: dismiss }, 'Cancel');
+    const form = h('form', { class: 'qm-backlog-form', onsubmit: (e) => { e.preventDefault(); void closeTask(action, reason.value, { dlg, status, yes, no, reason, dismiss }); } },
+      h('label', { class: 'qm-backlog-field' }, 'Reason', reason),
+      h('div', { class: 'qm-backlog-actions' }, yes, no));
+    dlg.append(
+      h('div', { class: 'qm-backlog-head' }, h('strong', { id: 'hq-close-title', text: `Close ${action.task}?` })),
+      h('p', { class: 'qm-backlog-effect', text: 'Closes the task and drops this decision; nothing is answered.' }),
+      h('p', { class: 'qm-backlog-context', text: action.title || action.question || '' }),
+      form, status);
+    dlg.addEventListener('cancel', (e) => { if (dlg.dataset.busy) e.preventDefault(); });
+    dlg.addEventListener('close', dismiss);
+    document.body.append(dlg);
+    closeDialog = dlg;
+    try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); }
+    reason.focus();
+    reason.select();
+  }
+
+  async function closeTask(action, rawReason, ui) {
+    const reason = text(rawReason).replace(/\s+/g, ' ').trim();
+    if (!reason) { ui.status.textContent = 'Give a reason for closing the task.'; ui.reason.focus(); return; }
+    if (ui.dlg.dataset.busy) return;
+    ui.dlg.dataset.busy = '1';
+    ui.yes.disabled = true; ui.no.disabled = true; ui.reason.readOnly = true;
+    ui.status.textContent = `Closing ${action.task}…`;
+    try {
+      const body = { bead: action.task, reason };
+      if (state.snap?.autonomy?.self_host) {
+        ui.status.textContent = 'Verify with your passkey to close the task…';
+        const opt = await postJSON('/desk/close/assertion/options', body);
+        if (!opt.ok || !opt.body?.publicKey) throw new Error(opt.body?.error || `passkey challenge failed (HTTP ${opt.status})`);
+        const menu = window.qmDeskAutonomyMenu;
+        const cred = await navigator.credentials.get({ publicKey: menu.prepareRequestOptions(opt.body.publicKey) });
+        if (!cred) throw new Error('passkey cancelled; the task stays open');
+        body.webauthn_challenge_id = opt.body.challenge_id;
+        body.webauthn_assertion = menu.serializeAssertion(cred);
+      }
+      const res = await postJSON('/desk/close', body);
+      if (res.status === 401) { state.locked = true; throw new Error('session locked; reload to unlock'); }
+      if (!res.ok || !res.body?.ok) throw new Error(res.body?.error || `HTTP ${res.status}`);
+      state.done.add(actionID(action));
+      delete ui.dlg.dataset.busy;
+      ui.dismiss();
+      setNotice(`Closed ${action.task}.${res.body.warning ? ` ${res.body.warning}` : ''}`, res.body.warning ? 'warn' : 'ok');
+      await load(true);
+    } catch (err) {
+      delete ui.dlg.dataset.busy;
+      ui.yes.disabled = false; ui.no.disabled = false; ui.reason.readOnly = false;
+      ui.status.textContent = `Not closed: ${err?.message || 'network error'}`;
+    }
+  }
+
   async function askMerge(action) {
     if (state.busy) return;
     state.busy = true;
@@ -399,6 +475,7 @@
     if (a.kind === 'merge' && /^https:\/\/github\.com\//.test(text(a.pr_url))) acts.append(h('a', { class: 'btn', href: a.pr_url, target: '_blank', rel: 'noopener noreferrer' }, 'PR ↗'));
     if (q.length > 1) acts.append(h('button', { type: 'button', class: 'btn', onclick: () => deferCurrent() }, 'Later ', h('kbd', { text: 'L' })));
     if (taskHref(a.task)) acts.append(h('a', { class: 'btn', href: taskHref(a.task) }, 'Open task ', h('kbd', { text: 'O' })));
+    if (closable(a)) acts.append(h('button', { type: 'button', class: 'btn hq-close-task', disabled: state.busy, title: `Close ${a.task} and drop this decision`, onclick: (e) => openClose(a, e.currentTarget) }, 'Close task ', h('kbd', { text: 'X' })));
     card.append(acts);
 
     if (a.details) {
@@ -567,6 +644,7 @@
     if (k === 'f') { state.full = !state.full; render(); return; }
     if (k === 'o') { const href = taskHref(a.task); if (href) window.location.href = href; return; }
     if (k === 'a') { void confirmLetDecide(a); return; }
+    if (k === 'x' && closable(a)) { e.preventDefault(); openClose(a, document.activeElement); return; }
     // Enter on a focused control (a link, a tab, a button) keeps its own
     // meaning; it takes the recommendation only from the page itself.
     if (k === 'Enter' && e.target?.closest?.('a,button,summary,input,select,textarea,[role=tab],[tabindex]')) return;
