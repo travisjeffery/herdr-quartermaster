@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 const (
@@ -2235,45 +2235,9 @@ func TestV2AuthB_FiveStrictLegacyHistoriesImmutableAndParserStrictness(t *testin
 		t.Fatalf("literal 'running' event kind err = %v, want corrupt_record/unknown_event_kind", strictErr)
 	}
 
-	// Witnessed v2 CLOSE refusal & unrelated authoritative bead activity must mutate 0 bytes and 0 projected fields on all 5 legacy histories.
-	clk := waitauthority.NewFixedClock(now)
-	initSnap := waitauthority.NewStateSnapshot(waitauthority.InstallationMeta{
-		InstallationID:   "inst-auth-test",
-		HistoryLineage:   "inst-auth-0000000000000001",
-		Mode:             waitauthority.AuthorityGradeAuthoritativeV2,
-		MinVersion:       waitauthority.ProtocolVersion,
-		Epoch:            1,
-		FenceTerm:        1,
-		Barrier:          waitauthority.BarrierActive,
-		ContinuityProved: true,
-	})
-	initSnap.Beads["work-0142"] = &waitauthority.BeadRecord{
-		BeadID:      "work-0142",
-		Kind:        waitauthority.BeadKindTask,
-		Incarnation: 1,
-		Status:      waitauthority.BeadStatusOpen,
-	}
-	store := waitauthority.NewMemoryStore(initSnap)
-	wit, err := waitauthority.NewInMemoryWitness(initSnap)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng, err := waitauthority.NewEngine(waitauthority.EngineConfig{}, store, wit, clk)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, perr := eng.CloseBead(context.Background(), waitauthority.CloseBeadRequest{
-		BeadID:     "work-0142",
-		Mode:       waitauthority.CloseModeDelegated,
-		WriterKind: "coordinator",
-		FenceTerm:  1,
-		Ingress: waitauthority.IngressContext{
-			Authenticated: true,
-			PrincipalID:   "coordinator:exec",
-		},
-	})
-	if perr == nil || perr.Code != waitauthority.CodeUnsupportedAuthority {
-		t.Fatalf("witnessed delegated close refusal = %+v, want unsupported_authority", perr)
+	// A delegated CLOSE refusal must mutate 0 bytes and 0 projected fields on all 5 legacy histories.
+	if perr := protocol.RefuseDelegatedClose("work-0142", "", protocol.BeadStatusOpen); perr == nil || perr.Code != protocol.CodeUnsupportedAuthority {
+		t.Fatalf("delegated close refusal = %+v, want unsupported_authority", perr)
 	}
 
 	for path, wantHash := range fileHashesBefore {

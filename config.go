@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -21,7 +19,6 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 type Config struct {
@@ -2056,8 +2053,9 @@ type TapConfig struct {
 	SelfHostWebAuthnSessionTTL string `toml:"self_host_webauthn_session_ttl"` // optional Go duration (default "8h", min "1m", max "24h")
 	SelfHostWebAuthnRequireUV  bool   `toml:"self_host_webauthn_require_uv"`  // require User Verification (UV) in addition to User Presence (UP)
 	// PasskeyPerDecision is when an unlocked self-host passkey session must
-	// also sign each decision: "all" (every one) or "critical" (default:
-	// only the high-impact ones, tap_passkey_policy.go).
+	// also sign each decision: "all" (every one), "critical" (default:
+	// only the high-impact ones) or "session" (none: unlocking the session
+	// is the one passkey; tap_passkey_policy.go).
 	PasskeyPerDecision string `toml:"passkey_per_decision"`
 }
 
@@ -2165,23 +2163,6 @@ func validateTapTLSAndWebAuthn(t TapConfig) error {
 	return validateTapSelfHostWebAuthn(t)
 }
 
-func normalizeTapDeviceID(device string) string {
-	return strings.ToLower(nodeShortName(strings.TrimSpace(device)))
-}
-
-func (c TapConfig) isExclusiveNonAgentDevice(device string) bool {
-	short := normalizeTapDeviceID(device)
-	if short == "" {
-		return false
-	}
-	for _, d := range c.ExclusiveNonAgentDevices {
-		if normalizeTapDeviceID(d) == short {
-			return true
-		}
-	}
-	return false
-}
-
 // validateRetiredTapV1Keys refuses the retired /v1 write-route keys. The
 // routes they enabled (POST /v1/decisions/{id}/confirm and /answer, POST
 // /v1/runs and POST /v1/runs/{id}/cancel) needed the retired authoritative_v2
@@ -2213,9 +2194,9 @@ func (c Config) validateTap() error {
 		return fmt.Errorf("[tap] port %d is out of range", t.Port)
 	}
 	switch t.PasskeyPerDecision {
-	case "", passkeyPerDecisionAll, passkeyPerDecisionCritical:
+	case "", passkeyPerDecisionAll, passkeyPerDecisionCritical, passkeyPerDecisionSession:
 	default:
-		return fmt.Errorf("[tap] passkey_per_decision %q must be %q or %q", t.PasskeyPerDecision, passkeyPerDecisionAll, passkeyPerDecisionCritical)
+		return fmt.Errorf("[tap] passkey_per_decision %q must be %q, %q or %q", t.PasskeyPerDecision, passkeyPerDecisionAll, passkeyPerDecisionCritical, passkeyPerDecisionSession)
 	}
 	if err := validateTapTLSAndWebAuthn(t); err != nil {
 		return err
@@ -2262,10 +2243,12 @@ func (c Config) validateTapHumanOnlyDevices() error {
 	return nil
 }
 
-// WaitAuthorityConfig is [authority]: opt-in single-authority wait governance
-// and separate-custody operator provenance. Disabled by default.
+// WaitAuthorityConfig is [authority]. Only mode is read: unset or
+// "local_store" (the same thing); "authoritative_v2" is retired and fails
+// loading. The other keys configured custody for the retired mode and are
+// accepted and ignored so older configs still load.
 type WaitAuthorityConfig struct {
-	Mode                  string                 `toml:"mode"` // "" | "local_store"; "authoritative_v2" is retired
+	Mode                  string                 `toml:"mode"`
 	InstallationID        string                 `toml:"installation_id"`
 	HistoryLineage        string                 `toml:"history_lineage"`
 	Epoch                 uint64                 `toml:"epoch"`
@@ -2275,145 +2258,31 @@ type WaitAuthorityConfig struct {
 	OperatorSockets       []OperatorSocketConfig `toml:"operator_sockets"`
 }
 
-// OperatorKeyConfig configures one Mechanism A Ed25519 separate-custody
-// operator public key bound to a single human-only capability scope.
+// OperatorKeyConfig is a retired [[authority.operator_keys]] entry, decoded
+// and ignored.
 type OperatorKeyConfig struct {
 	OperatorChannelID string `toml:"operator_channel_id"`
-	Scope             string `toml:"scope"`     // "human_choice" | "human_command_report" | "human_eval"
-	Algorithm         string `toml:"algorithm"` // "ed25519"
+	Scope             string `toml:"scope"`
+	Algorithm         string `toml:"algorithm"`
 	PublicKeyHex      string `toml:"public_key_hex"`
 	OperatorName      string `toml:"operator_name"`
 }
 
-// OperatorSocketConfig configures one Mechanism B1 separate-UID SO_PEERCRED
-// Unix domain socket endpoint bound to a single human-only capability scope.
+// OperatorSocketConfig is a retired [[authority.operator_sockets]] entry,
+// decoded and ignored.
 type OperatorSocketConfig struct {
 	OperatorChannelID string `toml:"operator_channel_id"`
-	Scope             string `toml:"scope"` // "human_choice" | "human_command_report" | "human_eval"
+	Scope             string `toml:"scope"`
 	SocketPath        string `toml:"socket_path"`
-	Mode              uint32 `toml:"mode"` // 0 defaults to 0600; any explicit non-0600 mode fails closed
+	Mode              uint32 `toml:"mode"`
 	OperatorName      string `toml:"operator_name"`
-}
-
-func parseAuthorityScope(raw string) (waitauthority.CapabilityScope, error) {
-	switch waitauthority.CapabilityScope(strings.TrimSpace(raw)) {
-	case waitauthority.ScopeHumanChoice:
-		return waitauthority.ScopeHumanChoice, nil
-	case waitauthority.ScopeHumanCommandReport:
-		return waitauthority.ScopeHumanCommandReport, nil
-	case waitauthority.ScopeHumanEval:
-		return waitauthority.ScopeHumanEval, nil
-	default:
-		return "", fmt.Errorf("unknown operator capability scope %q", raw)
-	}
-}
-
-// WaitAuthorityCustodyConfig constructs and validates the waitauthority
-// separate-custody configuration from [authority] and [tap].
-func (c Config) WaitAuthorityCustodyConfig() (waitauthority.CustodyConfig, error) {
-	a := c.Authority
-	custody := waitauthority.CustodyConfig{
-		MechanismAKeys: make(map[string]waitauthority.PinnedOperatorKey, len(a.OperatorKeys)),
-		B1Sockets:      make(map[waitauthority.CapabilityScope]waitauthority.B1SocketConfig, len(a.OperatorSockets)),
-		RemoteDevices:  make(map[string]waitauthority.RemoteDeviceConfig, len(c.Tap.Devices)),
-		WorkerUIDs:     slices.Clone(a.WorkerUIDs),
-	}
-
-	if len(a.OperatorKeys) > 0 {
-		custody.MechanismAConfigured = true
-		for _, kc := range a.OperatorKeys {
-			scope, err := parseAuthorityScope(kc.Scope)
-			if err != nil {
-				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_keys %q]: %w", kc.OperatorChannelID, err)
-			}
-			alg := strings.ToLower(strings.TrimSpace(kc.Algorithm))
-			if alg == "" {
-				alg = "ed25519"
-			}
-			if alg != "ed25519" {
-				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_keys %q]: unsupported algorithm %q", kc.OperatorChannelID, kc.Algorithm)
-			}
-			pubBytes, err := hex.DecodeString(strings.TrimSpace(kc.PublicKeyHex))
-			if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_keys %q]: public_key_hex must be 64 hex chars (32-byte Ed25519 public key)", kc.OperatorChannelID)
-			}
-			if _, dup := custody.MechanismAKeys[kc.OperatorChannelID]; dup {
-				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_keys %q]: duplicate operator_channel_id", kc.OperatorChannelID)
-			}
-			opName := strings.TrimSpace(kc.OperatorName)
-			if opName == "" {
-				opName = c.operatorName()
-			}
-			custody.MechanismAKeys[kc.OperatorChannelID] = waitauthority.PinnedOperatorKey{
-				OperatorChannelID: kc.OperatorChannelID,
-				Scope:             scope,
-				Algorithm:         alg,
-				PublicKey:         ed25519.PublicKey(pubBytes),
-				OperatorName:      opName,
-			}
-		}
-	}
-
-	if a.ConfiguredOperatorUID != nil || len(a.OperatorSockets) > 0 {
-		if a.ConfiguredOperatorUID == nil {
-			return waitauthority.CustodyConfig{}, errors.New("[authority] operator_sockets requires configured_operator_uid")
-		}
-		custody.MechanismB1Configured = true
-		custody.ConfiguredOperatorUID = *a.ConfiguredOperatorUID
-		for _, sc := range a.OperatorSockets {
-			scope, err := parseAuthorityScope(sc.Scope)
-			if err != nil {
-				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_sockets %q]: %w", sc.OperatorChannelID, err)
-			}
-			mode := fs.FileMode(sc.Mode)
-			if mode == 0 {
-				mode = 0o600
-			}
-			if mode != 0o600 {
-				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_sockets %q]: socket mode must be 0600, got %#o", sc.OperatorChannelID, mode)
-			}
-			if _, dup := custody.B1Sockets[scope]; dup {
-				return waitauthority.CustodyConfig{}, fmt.Errorf("[authority.operator_sockets]: duplicate socket for scope %q", scope)
-			}
-			opName := strings.TrimSpace(sc.OperatorName)
-			if opName == "" {
-				opName = c.operatorName()
-			}
-			custody.B1Sockets[scope] = waitauthority.B1SocketConfig{
-				Scope:             scope,
-				OperatorChannelID: sc.OperatorChannelID,
-				SocketPath:        strings.TrimSpace(sc.SocketPath),
-				Mode:              mode,
-				OperatorName:      opName,
-			}
-		}
-	}
-
-	for _, dev := range c.Tap.Devices {
-		short := normalizeTapDeviceID(dev)
-		if short == "" {
-			continue
-		}
-		custody.RemoteDevices[short] = waitauthority.RemoteDeviceConfig{
-			DeviceID:                  short,
-			OperatorName:              c.operatorName(),
-			TailnetWhoisMatched:       true,
-			FC2SelfHostExcluded:       true,
-			ExclusiveNonAgentEndpoint: c.Tap.isExclusiveNonAgentDevice(short),
-			AllowedScopes:             []waitauthority.CapabilityScope{waitauthority.ScopeHumanChoice},
-		}
-	}
-
-	if err := custody.Validate(); err != nil {
-		return waitauthority.CustodyConfig{}, fmt.Errorf("[authority] %w", err)
-	}
-	return custody, nil
 }
 
 // retiredAuthorityModeErr refuses [authority] mode = "authoritative_v2". The
 // mode never had a provisioned authority behind it: with it set, answers,
-// operator closes and other operator writes only failed as unprovisioned. It is retired rather than
-// ignored so a config that asks for it does not silently run without it.
+// operator closes and other operator writes only failed as unprovisioned. It
+// is retired rather than ignored so a config that asks for it does not
+// silently run without it.
 func retiredAuthorityModeErr(raw string) error {
 	return fmt.Errorf("[authority] mode = %q has been retired (it had no provisioned authority and only refused answers, operator closes and other operator writes); remove it or set %q", raw, WorkAuthorityLocalStore)
 }
@@ -2425,17 +2294,6 @@ func (c Config) validateAuthority() error {
 	}
 	if mode != "" && mode != WorkAuthorityLocalStore {
 		return fmt.Errorf("[authority] unsupported mode %q (want %q or unset)", mode, WorkAuthorityLocalStore)
-	}
-	if c.Authority.InstallationID != "" && !waitauthority.ValidateIdentifier(c.Authority.InstallationID) {
-		return fmt.Errorf("[authority] invalid installation_id %q", c.Authority.InstallationID)
-	}
-	if c.Authority.HistoryLineage != "" && !waitauthority.ValidateIdentifier(c.Authority.HistoryLineage) {
-		return fmt.Errorf("[authority] invalid history_lineage %q", c.Authority.HistoryLineage)
-	}
-	if len(c.Authority.OperatorKeys) > 0 || len(c.Authority.OperatorSockets) > 0 || c.Authority.ConfiguredOperatorUID != nil {
-		if _, err := c.WaitAuthorityCustodyConfig(); err != nil {
-			return err
-		}
 	}
 	return nil
 }

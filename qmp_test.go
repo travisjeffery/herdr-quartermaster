@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 // qmpCatalogWant is the error table of the protocol design, written out
@@ -652,25 +652,25 @@ func TestV2AuthB_QMP27CodeCatalogAndAuthorityTranslation(t *testing.T) {
 	if len(qmpCatalog) != 27 {
 		t.Fatalf("qmpCatalog size = %d, want 27", len(qmpCatalog))
 	}
-	if len(waitauthority.ErrorCatalog) != 27 {
-		t.Fatalf("waitauthority.ErrorCatalog size = %d, want 27", len(waitauthority.ErrorCatalog))
+	if len(protocol.ErrorCatalog) != 27 {
+		t.Fatalf("protocol.ErrorCatalog size = %d, want 27", len(protocol.ErrorCatalog))
 	}
-	for code, wspec := range waitauthority.ErrorCatalog {
+	for code, wspec := range protocol.ErrorCatalog {
 		qspec, ok := qmpCatalog[qmpCode(code)]
 		if !ok {
-			t.Fatalf("missing qmpCatalog entry for waitauthority code %q", code)
+			t.Fatalf("missing qmpCatalog entry for protocol code %q", code)
 		}
 		if qspec.HTTP != wspec.HTTP || qspec.Exit != wspec.Exit || qspec.Retryable != wspec.Retryable {
-			t.Fatalf("code %q spec mismatch: qmp=%+v waitauthority=%+v", code, qspec, wspec)
+			t.Fatalf("code %q spec mismatch: qmp=%+v protocol=%+v", code, qspec, wspec)
 		}
 	}
-	pe := waitauthority.NewError(waitauthority.CodePendingObligation, map[string]any{
+	pe := protocol.NewError(protocol.CodePendingObligation, map[string]any{
 		"decision_id":   "dec-3e4f5a6b7c8d",
 		"receipt_count": 0,
 	}, "cannot confirm while pending RUN: obligation exists")
 	qe, ok := asQMPError(fmt.Errorf("wrapped: %w", pe))
 	if !ok {
-		t.Fatalf("asQMPError did not unwrap waitauthority.ProtocolError")
+		t.Fatalf("asQMPError did not unwrap protocol.ProtocolError")
 	}
 	if qe.Code != qmpPendingObligation || qe.HTTPStatus() != http.StatusConflict || qe.ExitCode() != qmpExitConflict {
 		t.Fatalf("translated error = %+v, want pending_obligation 409/12", qe)

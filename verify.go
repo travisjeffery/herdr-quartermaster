@@ -15,8 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 // verify re-checks stale open beads for evidence that their work is already
@@ -149,7 +148,7 @@ func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
 		},
 		laterPass: gh.LaterPass,
 		close: func(id, reason string) error {
-			return waitconsumer.RefuseExcludedCloseWriter(context.Background(), nil, 0, waitauthority.IngressContext{}, "verify", id, reason)
+			return protocol.RefuseExcludedCloseWriter("verify")
 		},
 		note:  Beads{}.Note,
 		event: writeEvent,
@@ -460,8 +459,7 @@ func applyVerdict(env verifyEnv, v verdict, now time.Time) error {
 	case "close":
 		// verify.go is positively excluded from direct closes outside ApplyWait:
 		// admit 0 closes and return 503 unsupported_authority (advisory flag-only).
-		reason := "quartermaster verify: already done. " + v.summary()
-		return waitconsumer.RefuseExcludedCloseWriter(context.Background(), nil, 0, waitauthority.IngressContext{}, "verify", v.Bead.ID, reason)
+		return protocol.RefuseExcludedCloseWriter("verify")
 	case "flag":
 		summary := "likely stale: " + v.summary()
 		if v.Why != "" {

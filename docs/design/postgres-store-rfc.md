@@ -6,6 +6,13 @@
 > authority witness. The store is now plain `qm_core` tables; see
 > [docs/configuration.md](../configuration.md) and
 > [docs/store-live-restore.md](../store-live-restore.md).
+>
+> **Retired (2026-12-18):** the `authoritative_v2` authority mode itself is
+> gone. `[authority] mode = "authoritative_v2"` fails config loading, and
+> `internal/waitauthority` and `internal/waitconsumer` were deleted; the
+> protocol error catalog and the fixed close refusals that outlived them live
+> in `internal/protocol`. Sections 3.3, 3.5's close guard, D3's separate-UID
+> custody, D7 and PR 5 describe that retired layer and are kept as history.
 
 Status: **accepted** (2026-12-09), not yet implemented. All decisions
 ([D1–D9](#61-decisions-accepted-2026-12-09)) are **Accepted (2026-12-09)** with
@@ -629,6 +636,9 @@ immutable generated ID:
   and renames are out of scope.
 
 ### 3.3 Normalized `wait_authority` schema (`qm_auth`)
+
+> **Retired:** this schema and the `authoritative_v2` mode it served were
+> removed (migration 11 and #392). Kept as a design record.
 
 Replaces `beads_authority.go`'s monolithic `wait_authority_state.state_json`
 blob and `wait_authority_close_guard` side table while preserving every entity

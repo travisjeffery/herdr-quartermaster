@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 const (
@@ -1329,8 +1329,8 @@ func TestV2AuthC_ReviewLoopHelperOnlyViaApplyWait(t *testing.T) {
 	// 1. liveReviewLoopEnv.closeBead refuses unconditionally without ApplyWait (503).
 	liveEnv := liveReviewLoopEnv(defaultConfig(), Herdr{})
 	errLive := liveEnv.closeBead("rev-helper-1", "done")
-	var perrLive *waitauthority.ProtocolError
-	if !errors.As(errLive, &perrLive) || perrLive.Code != waitauthority.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
+	var perrLive *protocol.ProtocolError
+	if !errors.As(errLive, &perrLive) || perrLive.Code != protocol.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
 		t.Fatalf("liveReviewLoopEnv.closeBead without ApplyWait must refuse 503, got %v", errLive)
 	}
 }

@@ -627,3 +627,70 @@ test('self-host WebAuthn inline Close requests target-bound assertion options an
   assert.equal(ctrl.hasOpenClose(), false);
 });
 
+
+test('self-host inline Close posts without a passkey when the server says the session is enough', async () => {
+  const api = loadTriageModule();
+  const doc = new MockDoc();
+
+  const shell = doc.createElement('main');
+  shell.id = 'qm-shell';
+  shell.setAttribute('data-self-host', '1');
+  doc.body.appendChild(shell);
+
+  const qSec = doc.createElement('section');
+  qSec.id = 'questions';
+  const qCard = doc.createElement('article');
+  qCard.setAttribute('data-question-bead', 'wa-close-2');
+  const closeBtn = doc.createElement('button');
+  closeBtn.setAttribute('data-close-bead', 'wa-close-2');
+  closeBtn.setAttribute('data-close-section', 'questions');
+  qCard.appendChild(closeBtn);
+  qSec.appendChild(qCard);
+  doc.body.appendChild(qSec);
+
+  const calls = [];
+  let credGetCalls = 0;
+  const mockWin = {
+    navigator: {
+      credentials: {
+        get: async () => {
+          credGetCalls += 1;
+          return null;
+        },
+      },
+    },
+  };
+
+  const ctrl = api.createTriageActionsController({
+    document: doc,
+    window: mockWin,
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push({ url, body });
+      if (url === '/desk/close/assertion/options') {
+        return { status: 200, ok: true, text: async () => JSON.stringify({ needs_passkey: false }) };
+      }
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({ ok: true, bead: body.bead, status: 'closed', reason: body.reason }),
+      };
+    },
+  });
+  ctrl.hydrateFromDOM();
+
+  closeBtn.click();
+  const input = findAll(qCard, (n) => n.getAttribute('data-close-reason-input') === '1')[0];
+  const confirmBtn = findAll(qCard, (n) => n.getAttribute('data-close-confirm') === 'wa-close-2')[0];
+  input.value = 'Done elsewhere';
+  input.dispatch('input', {});
+  confirmBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(credGetCalls, 0);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, '/desk/close');
+  assert.equal(calls[1].body.webauthn_challenge_id, undefined);
+  assert.equal(calls[1].body.webauthn_assertion, undefined);
+  assert.equal(ctrl.hasOpenClose(), false);
+});

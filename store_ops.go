@@ -121,7 +121,8 @@ Operate Quartermaster's dedicated fsync=on PostgreSQL store.
 store tls adds optional remote worker hosts over Tailnet TLS 1.3 with
 per-host client certificates (quartermaster store tls help).
 
-Common options:
+Common options (config.toml [store] keys data_dir, pgdata, config_dir, backup_dir,
+socket_dir, database and port are their defaults when set; a flag overrides its key):
   --data-dir DIR      root directory for versioned PGDATA and backups
                       (Linux: ~/.local/share/quartermaster/pg; macOS: ~/Library/Application Support/quartermaster/pg)
   --pgdata DIR        versioned PostgreSQL data directory (default: <data-dir>/pg<major>)
@@ -285,15 +286,20 @@ type storePathFlags struct {
 	archiveDir string
 }
 
-func bindStorePathFlags(fs *flag.FlagSet, f *storePathFlags) {
-	fs.StringVar(&f.dataDir, "data-dir", "", "root directory for versioned PGDATA and backups")
-	fs.StringVar(&f.pgData, "pgdata", "", "versioned PostgreSQL data directory")
-	fs.StringVar(&f.configDir, "config-dir", "", "managed PostgreSQL config directory")
-	fs.StringVar(&f.backupDir, "backup-dir", "", "pg_dump archive and base backup directory")
+// bindStorePathFlags binds the store path flags with config.toml's [store]
+// overrides as their defaults, so the lifecycle subcommands find the same
+// cluster the daemons and the CLI use (store_runtime.go); a flag still
+// overrides its key. An empty [store] leaves the standard XDG paths.
+func bindStorePathFlags(fs *flag.FlagSet, f *storePathFlags, cfg StoreConfig) {
+	def := cfg.pathFlags()
+	fs.StringVar(&f.dataDir, "data-dir", def.dataDir, "root directory for versioned PGDATA and backups")
+	fs.StringVar(&f.pgData, "pgdata", def.pgData, "versioned PostgreSQL data directory")
+	fs.StringVar(&f.configDir, "config-dir", def.configDir, "managed PostgreSQL config directory")
+	fs.StringVar(&f.backupDir, "backup-dir", def.backupDir, "pg_dump archive and base backup directory")
 	fs.StringVar(&f.archiveDir, "archive-dir", "", "continuous WAL archive directory (on another device)")
-	fs.StringVar(&f.socketDir, "socket-dir", "", "local Unix socket directory")
-	fs.StringVar(&f.database, "database", storeDefaultDatabase, "target database name")
-	fs.IntVar(&f.port, "port", storeDefaultPort, "local Unix socket port number")
+	fs.StringVar(&f.socketDir, "socket-dir", def.socketDir, "local Unix socket directory")
+	fs.StringVar(&f.database, "database", def.database, "target database name")
+	fs.IntVar(&f.port, "port", def.port, "local Unix socket port number")
 }
 
 func absStorePath(raw string) (string, error) {
@@ -1058,7 +1064,7 @@ func storeInitCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store init", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	var opts storeInitOptions
 	fs.BoolVar(&opts.ForceConfig, "force-config", false, "overwrite existing managed config files (never touches PGDATA)")
 	fs.DurationVar(&opts.ArchiveTimeout, "archive-timeout", 0, "with --archive-dir: archive_timeout (default 60s, or the recorded value)")
@@ -1623,7 +1629,7 @@ func storeDoctorCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store doctor", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	userFlag := fs.String("user", "", "PostgreSQL connection role")
 	requireIdentity := fs.Bool("require-identity", false, "require qm_core.store_identity table row")
 	requireWAL := fs.Bool("require-wal-archive", true, "require continuous WAL archiving (always enforced for store doctor)")
@@ -2184,7 +2190,7 @@ func storeBackupCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store backup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	tagFlag := fs.String("tag", "", "optional backup tag (e.g. pre-migration, pre-pg18)")
 	userFlag := fs.String("user", "", "PostgreSQL role for pg_dump (default: qm_backup if present, else local owner)")
 	noHealth := fs.Bool("no-health", false, "do not update source-health.json")
@@ -2594,7 +2600,7 @@ func storeRestoreVerifyCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store restore-verify", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	fileFlag := fs.String("file", "", "specific .dump archive to verify (default: latest in --backup-dir)")
 	offlineFlag := fs.Bool("offline", false, "skip live schema_migrations head comparison")
 	noHealth := fs.Bool("no-health", false, "do not update source-health.json")
@@ -3402,7 +3408,7 @@ func storeInstallCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store install", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	noStart := fs.Bool("no-start", false, "write unit/plist files without starting or enabling services")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 
@@ -3692,7 +3698,7 @@ func storeServeCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store serve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	pgBinFlag := fs.String("postgres-bin", "", "explicit path to postgres server binary")
 
 	pos, err := interspersed(fs, args)
