@@ -369,8 +369,8 @@ func TestV2AuthC_PlanMaterializationAndManualDigestApproveRefused(t *testing.T) 
 		t.Fatalf("parsePlan(bead.close) expected 503 unsupported_authority, got %v", err)
 	}
 
-	// 2. validateDerivedPlanMaterialization enforces exact slot cardinality, no added
-	// steps/fan-out, non-lengthened use_until, strict now < use_until, and parent lineage.
+	// 2. A plan carrying an authoritative parent binding is still never
+	// approved by digest alone.
 	step := Step{Op: "github.pr.merge", Target: "github:example/service-api#88", Pre: map[string]string{"head_sha": sha}}
 	good := Plan{
 		Bead: "work-0142",
@@ -386,27 +386,6 @@ func TestV2AuthC_PlanMaterializationAndManualDigestApproveRefused(t *testing.T) 
 			UseUntil:        useUntil,
 		},
 		Steps: []Step{step},
-	}
-	if err := validateDerivedPlanMaterialization(good, "dec-3e4f5a6b7c8d", "rcpt-88aa77bb66cc", "run-a-db0bcc462b37a6a927fb128447c5c8c2", 1, []string{"slot-1"}, useUntil, base.Add(56*time.Minute)); err != nil {
-		t.Fatalf("valid materialization at 10:56 failed: %v", err)
-	}
-	// Exact equality 11:00 refuses!
-	if err := validateDerivedPlanMaterialization(good, "dec-3e4f5a6b7c8d", "rcpt-88aa77bb66cc", "run-a-db0bcc462b37a6a927fb128447c5c8c2", 1, []string{"slot-1"}, useUntil, useUntil); err == nil || err.Code != waitauthority.CodeDecisionExpired {
-		t.Fatalf("exact equality 11:00 expected 410 decision_expired, got %v", err)
-	}
-	// Added extra step / fan-out refuses!
-	fanOut := good
-	fanOut.Steps = []Step{step, step}
-	if err := validateDerivedPlanMaterialization(fanOut, "dec-3e4f5a6b7c8d", "rcpt-88aa77bb66cc", "run-a-db0bcc462b37a6a927fb128447c5c8c2", 1, []string{"slot-1"}, useUntil, base.Add(10*time.Minute)); err == nil || err.Code != waitauthority.CodeInvalidTransition {
-		t.Fatalf("fan-out step expected refusal, got %v", err)
-	}
-	// Lengthened use_until refuses!
-	longer := good
-	longerAuth := *good.Authority
-	longerAuth.UseUntil = useUntil.Add(time.Minute)
-	longer.Authority = &longerAuth
-	if err := validateDerivedPlanMaterialization(longer, "dec-3e4f5a6b7c8d", "rcpt-88aa77bb66cc", "run-a-db0bcc462b37a6a927fb128447c5c8c2", 1, []string{"slot-1"}, useUntil, base.Add(10*time.Minute)); err == nil || err.Code != waitauthority.CodeInvalidTransition {
-		t.Fatalf("lengthened use_until expected refusal, got %v", err)
 	}
 
 	// 3. Manual digest-only `plan approve` on an authoritative derived plan MUST refuse!

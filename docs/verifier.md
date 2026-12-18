@@ -299,9 +299,8 @@ and verifier invocation time:
      `verifier_context` digest covering backend, mode, model, compiled policy,
      and prompt, so changing verifier policy or switching modes never reuses a
      pass from an older boundary.
-   - For `backend = "pi"` with `model_families`, both the local journal context
-     and the authoritative `VerifierContextDigest` cover the configured ordered
-     families, so editing or reordering the chain (or switching between
+   - For `backend = "pi"` with `model_families`, the local journal context
+     covers the configured ordered families, so editing or reordering the chain (or switching between
      single-model pi and `model_families`) never reuses an older pass.
    - With `fallback` set, the local journal context covers every backend in
      the chain and its prompt, so a pass from any of them is reused only by

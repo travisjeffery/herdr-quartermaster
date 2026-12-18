@@ -97,9 +97,6 @@ type verifyEnv struct {
 	close     func(id, reason string) error
 	note      func(id, text string) error
 	event     func(Event) error
-	authority waitauthority.ApplyWait
-	fenceTerm uint64
-	ingress   waitauthority.IngressContext
 }
 
 func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
@@ -464,7 +461,7 @@ func applyVerdict(env verifyEnv, v verdict, now time.Time) error {
 		// verify.go is positively excluded from direct closes outside ApplyWait:
 		// admit 0 closes and return 503 unsupported_authority (advisory flag-only).
 		reason := "quartermaster verify: already done. " + v.summary()
-		return waitconsumer.RefuseExcludedCloseWriter(context.Background(), env.authority, env.fenceTerm, env.ingress, "verify", v.Bead.ID, reason)
+		return waitconsumer.RefuseExcludedCloseWriter(context.Background(), nil, 0, waitauthority.IngressContext{}, "verify", v.Bead.ID, reason)
 	case "flag":
 		summary := "likely stale: " + v.summary()
 		if v.Why != "" {
