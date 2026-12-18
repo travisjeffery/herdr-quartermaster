@@ -26,6 +26,10 @@ import (
 //go:embed systemd/quartermaster-tap.service systemd/quartermaster-ticker.service
 var supervisedUnits embed.FS
 
+// tapSupervisedEnv is set by the tap unit and LaunchAgent, so `tap serve`
+// knows a non-zero exit will be restarted.
+const tapSupervisedEnv = "QUARTERMASTER_TAP_SUPERVISED"
+
 const (
 	tapServiceUnit     = "quartermaster-tap.service"
 	tickerServiceUnit  = "quartermaster-ticker.service"
@@ -589,7 +593,7 @@ func tapServiceStatusOn(p platformEnv, cfg Config) tapServiceStatus {
 	st.Agrees = st.Installed == (st.Enabled && st.Standalone)
 	switch {
 	case st.Installed && !st.Enabled:
-		st.Warnings = append(st.Warnings, "[tap] enabled is false: `tap serve` exits at once and the service keeps restarting it; set enabled = true, or run `quartermaster tap service uninstall`")
+		st.Warnings = append(st.Warnings, "[tap] enabled is false: `tap serve` has nothing to serve and the service stops itself; set enabled = true and run `quartermaster tap service install` again, or run `quartermaster tap service uninstall`")
 	case st.Installed && !st.Standalone:
 		st.Warnings = append(st.Warnings, "[tap] standalone is false: a ticker started with this config serves the web server too, and the two fight for the listener; set standalone = true and restart the ticker, or run `quartermaster tap service uninstall`")
 	case !st.Installed && st.Enabled && st.Standalone:

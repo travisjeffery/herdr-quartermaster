@@ -12,9 +12,12 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/quartermaster tap serve
-# Not after a stop: `tap serve` exits 0 on SIGTERM.
+# Not after a stop: `tap serve` exits 0 on SIGTERM. Nor with [tap] enabled =
+# false: under this variable `tap serve` then exits 0 rather than fail every
+# 5s for as long as the config says there is nothing to serve.
 Restart=on-failure
 RestartSec=5s
+Environment=QUARTERMASTER_TAP_SUPERVISED=1
 # An answer given on /desk to a stopped headless worker resumes it as a
 # detached child of this server. It lands in this unit's control group, and
 # the default KillMode=control-group would kill it whenever the web server

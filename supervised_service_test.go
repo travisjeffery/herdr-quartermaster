@@ -73,6 +73,8 @@ func TestSupervisedUnitFiles(t *testing.T) {
 				"Restart":    "on-failure",
 				"RestartSec": "5s",
 				"KillMode":   "process",
+				// `tap serve` exits 0 under it when [tap] is off.
+				"Environment": tapSupervisedEnv + "=1",
 			},
 		},
 		{
@@ -350,6 +352,9 @@ func TestSupervisedServiceInstallUninstallDarwin(t *testing.T) {
 			if env["BEADS_DIR"] != cfg.BeadsDir || env["QUARTERMASTER_STATE_DIR"] != "/tmp/qm state" || !strings.Contains(fmt.Sprint(env["PATH"]), "/opt/claude/bin") {
 				t.Errorf("EnvironmentVariables = %v", env)
 			}
+			if _, marked := env[tapSupervisedEnv]; marked != (tc.svc.cmd == "tap") {
+				t.Errorf("%s set = %v, want it on the tap service only", tapSupervisedEnv, marked)
+			}
 			if want := filepath.Join(home, "Library", "Logs", tc.svc.logName); plist["StandardOutPath"] != want || plist["StandardErrorPath"] != want {
 				t.Errorf("log paths = %v, %v, want %s", plist["StandardOutPath"], plist["StandardErrorPath"], want)
 			}
@@ -473,6 +478,22 @@ func TestTapServiceInstallRefusals(t *testing.T) {
 			t.Error("the service is not installed after install")
 		}
 	})
+}
+
+// Under the tap service a failed `tap serve` is restarted every few seconds
+// for good, so with [tap] off it exits cleanly and the service stays
+// stopped. From a shell it still fails.
+func TestTapServeWithTapsOffUnderService(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := Config{}
+	t.Setenv(tapSupervisedEnv, "")
+	if err := tapCmd(cfg, promptEnv{cfg: cfg}, []string{"serve"}); err == nil || !strings.Contains(err.Error(), "approval taps are off") {
+		t.Fatalf("tap serve from a shell with [tap] off = %v, want a refusal", err)
+	}
+	t.Setenv(tapSupervisedEnv, "1")
+	if err := tapCmd(cfg, promptEnv{cfg: cfg}, []string{"serve"}); err != nil {
+		t.Fatalf("supervised tap serve with [tap] off = %v, want a clean exit", err)
+	}
 }
 
 func TestTapServiceStatus(t *testing.T) {

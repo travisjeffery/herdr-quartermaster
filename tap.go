@@ -1785,6 +1785,14 @@ func tapCmd(cfg Config, env promptEnv, pos []string) error {
 		if len(pos) != 1 {
 			return errors.New("usage: quartermaster tap serve")
 		}
+		if !cfg.Tap.Enabled && os.Getenv(tapSupervisedEnv) != "" {
+			// Under the tap service a failed start is retried every few
+			// seconds for good, and with [tap] off no retry can succeed. A
+			// clean exit leaves the service stopped until it is started
+			// again (supervised_service.go).
+			fmt.Fprintf(os.Stderr, "quartermaster: [tap] enabled is false: nothing to serve, so the service stops; set it and run `%s tap service install` again\n", toolName)
+			return nil
+		}
 		ln, err := startTapServerWithConfig(cfg, env, liveTapInboxEnv(cfg, newHerdr().on(cfg.coordSocket())), func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, "quartermaster: "+format+"\n", args...)
 		})

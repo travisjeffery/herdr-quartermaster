@@ -777,7 +777,10 @@ or `standalone = true` with no service (nothing serves `/desk`).
   `Restart=on-failure` with `RestartSec=5s` and no start limit, so a tailnet
   that comes up late, or a port still held, is retried until it works rather
   than logged once and given up on. `tap serve` exits 0 on `SIGTERM`, so a
-  stop stays stopped. Logs go to the journal
+  stop stays stopped. With `[tap] enabled = false` the service's `tap serve`
+  logs that there is nothing to serve and exits 0 as well, so the unit stops
+  instead of failing every 5 seconds; after setting `enabled = true`, start
+  it again with `quartermaster tap service install`. Logs go to the journal
   (`journalctl --user -u quartermaster-tap -f`), no longer to `ticker.log`.
   Run `loginctl enable-linger "$USER"` to keep it up across logouts.
 - **macOS (`launchd`):** writes and loads
