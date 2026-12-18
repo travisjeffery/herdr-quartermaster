@@ -25,6 +25,9 @@ type CatchupChoice struct {
 	Description string `json:"description,omitempty"`
 	Recommended bool   `json:"recommended,omitempty"`
 	Path        string `json:"path,omitempty"`
+	// Linkable is set, in a snapshot without signed links, on a choice that
+	// had one: the page mints it on confirm (POST /desk/decisions/<id>/link).
+	Linkable bool `json:"linkable,omitempty"`
 }
 
 type CatchupAction struct {
@@ -49,15 +52,18 @@ type CatchupAction struct {
 	Class               int             `json:"class"` // -1 when the task carries no CLASS line
 	Command             string          `json:"command,omitempty"`
 	// Hash is the prompt or question hash, and nothing else.
-	Hash         string    `json:"hash,omitempty"`
-	Evidence     string    `json:"evidence,omitempty"`
-	Details      string    `json:"details,omitempty"`
-	Answer       string    `json:"answer,omitempty"`
-	Path         string    `json:"path,omitempty"`
-	FreeTextPath string    `json:"free_text_path,omitempty"`
-	FreeTextMax  int       `json:"free_text_max,omitempty"`
-	Expires      time.Time `json:"expires,omitzero"`
-	UpdatedAt    time.Time `json:"updated_at,omitzero"`
+	Hash         string `json:"hash,omitempty"`
+	Evidence     string `json:"evidence,omitempty"`
+	Details      string `json:"details,omitempty"`
+	Answer       string `json:"answer,omitempty"`
+	Path         string `json:"path,omitempty"`
+	FreeTextPath string `json:"free_text_path,omitempty"`
+	FreeTextMax  int    `json:"free_text_max,omitempty"`
+	// FreeText is set, in a snapshot without signed links, when the action
+	// takes a written answer (it had a FreeTextPath).
+	FreeText  bool      `json:"free_text,omitempty"`
+	Expires   time.Time `json:"expires,omitzero"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
 	// Web desk only: a ready-to-merge PR (merge) or an unacknowledged
 	// delegation result (result), so the queue is the one list of things
 	// waiting on the operator.

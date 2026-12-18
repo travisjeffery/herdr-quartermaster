@@ -8,6 +8,7 @@ import (
 )
 
 func TestDeskHandoffProjectsPendingWorkNotDeliveryHistory(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	cmdRegistryConfig(t)
 	cursor, _, through, done, blocked := deskReadFixture(t)
 	open, err := CreateDelegation(DelegationRequest{Goal: "do not reissue this ask"}, t0)
@@ -48,6 +49,7 @@ func TestDeskHandoffProjectsPendingWorkNotDeliveryHistory(t *testing.T) {
 	if _, err := ackDeskEvents([]string{done.ID}); err != nil {
 		t.Fatal(err)
 	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: decisionKindResult, Subject: done.ID, Answer: "acknowledged", By: "desk", Via: "desk ack"})
 	afterAck := read()
 	if strings.Contains(afterAck, done.ID) || !strings.Contains(afterAck, blocked.ID) || !strings.Contains(afterAck, open.ID) || !strings.Contains(afterAck, "aaaa1111") {
 		t.Fatalf("bad projection after reconnect: %s", afterAck)

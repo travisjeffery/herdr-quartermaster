@@ -312,7 +312,23 @@ func recordDecisionAnswered(o decisionOutcome) error {
 // noteDecisionAnswered is recordDecisionAnswered for a path that has nowhere
 // to report a ledger failure: the answer stands either way.
 func noteDecisionAnswered(o decisionOutcome) {
+	if decisionAnsweredObserver != nil {
+		decisionAnsweredObserver(o)
+	}
 	_ = recordDecisionAnswered(o)
+}
+
+// decisionAnsweredObserver, when set, sees every outcome an answer path
+// records, ledger or not. Tests use it to prove each path records one.
+var decisionAnsweredObserver func(decisionOutcome)
+
+// noteTaskDecisionsAnswered is recordTaskDecisionsAnswered for a path that
+// has nowhere to report a ledger failure.
+func noteTaskDecisionsAnswered(task, answer, by, via string) {
+	if decisionAnsweredObserver != nil {
+		decisionAnsweredObserver(decisionOutcome{Task: task, Answer: answer, By: by, Via: via})
+	}
+	_ = recordTaskDecisionsAnswered(task, answer, by, via)
 }
 
 // recordTaskDecisionsAnswered records every open decision about task as
@@ -450,4 +466,42 @@ func decisionReconcileTickHook(t Ticker, p tickPass) error {
 		t.log.Printf("decisions: %d opened, %d withdrawn", opened, withdrawn)
 	}
 	return nil
+}
+
+// questionDecisionKind is the decision kind a needs_me question is listed
+// as, for a row an answer path inserts before the ticker has opened it.
+func questionDecisionKind(q NeedsMeQuestion) string {
+	switch {
+	case q.isCritical():
+		return decisionKindCritical
+	case len(q.Options) == 0:
+		return decisionKindQuestion
+	}
+	return decisionKindDecide
+}
+
+// decisionAnswersShown bounds the recorded answers a catch-up lists.
+const decisionAnswersShown = 50
+
+// operatorAnswersSince is what the operator answered since the last check,
+// from the decision ledger, as catch-up events. An answer the coordinator or
+// the dial gave is already among the AUTO steps, so only the operator's are
+// listed. It is empty without a Postgres store or on any error: the
+// catch-up is complete without it.
+func (s *tapServer) operatorAnswersSince(ctx context.Context, since time.Time) []CatchupEvent {
+	rt, ok, err := openRuntimePG(ctx)
+	if err != nil || !ok || rt.remote {
+		return nil
+	}
+	evs, err := answeredDecisionsSince(ctx, rt, since, decisionAnswersShown)
+	if err != nil {
+		return nil
+	}
+	out := evs[:0]
+	for _, e := range evs {
+		if e.By == "operator" || s.fullCfg.isOperator(e.By) {
+			out = append(out, e)
+		}
+	}
+	return out
 }

@@ -856,7 +856,12 @@ func (s *tapServer) handleInboxJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wantGzip := acceptsGzip(r)
-	etag, payload, err := base.getOrBuildJSONWire(s, ident, wantGzip)
+	// The desk page asks for the snapshot without signed answer links and
+	// mints the one it needs when the operator confirms
+	// (POST /desk/decisions/<id>/link), so the snapshot, and its ETag, stay
+	// the same while nothing changes.
+	noLinks := r.URL.Path == "/desk.json" && r.URL.Query().Get("links") == "0"
+	etag, payload, err := base.getOrBuildJSONWire(s, ident, wantGzip, noLinks)
 	if err != nil {
 		s.logf("tap: encode desk.json: %v", err)
 		s.refuseJSON(w, http.StatusInternalServerError, "", "could not encode snapshot JSON")
@@ -1941,6 +1946,9 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 		c, next := catchupFromThreadsAt(s.fullCfg, threads, closedBeads, snoozes, prev, now)
 		catchupNext = next
+		if !c.Since.IsZero() {
+			c.DecidedItems = append(c.DecidedItems, s.operatorAnswersSince(ctx, c.Since)...)
+		}
 		snap.Catchup = &c
 	}
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)

@@ -569,7 +569,8 @@ func (s *deskDaemon) handle(req DeskDaemonRequest) DeskDaemonReply {
 		if len(req.IDs) == 0 {
 			return deskDaemonErrorReply(&DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "ack requires at least one id"})
 		}
-		acks, err := ackDeskEvents(req.IDs)
+		// The page posts acknowledgements here on the operator's behalf.
+		acks, err := ackDeskEventsBy(req.IDs, "operator", "desk")
 		if err != nil {
 			return deskDaemonErrorReply(&DeskDaemonError{Code: DeskDaemonCodeConflict, Message: err.Error()})
 		}

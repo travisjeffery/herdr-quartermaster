@@ -399,6 +399,7 @@ func TestDistillSignalExtraction(t *testing.T) {
 }
 
 func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	setupDistillTestDirs(t)
 	now := time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC)
 	since := now.AddDate(0, 0, -7)
@@ -486,6 +487,7 @@ func TestDistillDeduplicationZeroChurnAndDismissPersistence(t *testing.T) {
 	if err != nil || dismissed.Status != distillStatusDismissed {
 		t.Fatalf("dismiss = %+v, err=%v", dismissed, err)
 	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: decisionKindProposal, Subject: propID, Answer: "dismissed", By: "human", Via: "cli"})
 
 	// Scan 4 with yet another bead -> dismissed proposal is skipped and NEVER re-surfaced.
 	beads = append(beads, Bead{
@@ -2144,6 +2146,7 @@ func TestDistillMemoryKeyPrefixDeduplication(t *testing.T) {
 }
 
 func TestDistillOperatorPrefProposeApproveAndApply(t *testing.T) {
+	answers := captureDecisionAnswers(t)
 	_, cfgDir := setupDistillTestDirs(t)
 	repoDir := t.TempDir()
 	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
@@ -2380,6 +2383,7 @@ func TestDistillOperatorPrefProposeApproveAndApply(t *testing.T) {
 	if _, err := distillApprove(env, instrProp.ID, "alice", "cli", true); err != nil {
 		t.Fatalf("apply instructions proposal failed: %v", err)
 	}
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: decisionKindProposal, Subject: instrProp.ID, Answer: "approved", By: "alice", Via: "cli"})
 	if b, err := os.ReadFile(instrPath); err != nil || !strings.Contains(string(b), "Always include race detector verification.") {
 		t.Fatalf("instructions.md not updated: err=%v body=%q", err, b)
 	}

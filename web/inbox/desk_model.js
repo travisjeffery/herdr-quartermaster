@@ -19,13 +19,19 @@
   // Stable identity for a queue item. Never include a signed decision path:
   // tap tokens carry a fresh nonce on every snapshot rebuild, which would
   // reset the selection, "later" and "answered" on each poll.
-  const actionID = (a) => [a?.kind, a?.task, a?.hash, a?.result_id, a?.command, a?.pr_number].map(text).join('|');
+  // A decision's stable ID when the server gave one; the older composite
+  // key otherwise.
+  const actionID = (a) => text(a?.id) || [a?.kind, a?.task, a?.hash, a?.result_id, a?.command, a?.pr_number].map(text).join('|');
+
+  // Whether an action takes a written answer: its signed path, or, in a
+  // snapshot without links, the server's flag.
+  const takesText = (a) => !!(a?.free_text_path || a?.free_text);
 
   // The decision queue: the server's order (kind rank, then class, then
   // age), minus items answered in this tab, with skipped items moved last.
   const buildQueue = (snap, later = new Set(), done = new Set()) => {
     const all = list(snap?.catchup?.actions)
-      .filter((a) => a && typeof a === 'object' && text(a.task) && !done.has(actionID(a)));
+      .filter((a) => a && typeof a === 'object' && (text(a.task) || text(a.id)) && !done.has(actionID(a)));
     return [...all.filter((a) => !later.has(actionID(a))), ...all.filter((a) => later.has(actionID(a)))];
   };
 
@@ -71,7 +77,7 @@
   const choicesFor = (action) => {
     const out = [];
     const kind = text(action?.kind);
-    list(action?.choices).filter((c) => c?.path).forEach((c, i) => {
+    list(action?.choices).filter((c) => c?.path || c?.linkable).forEach((c, i) => {
       const number = text(c.number);
       out.push({
         number,
@@ -230,14 +236,18 @@
 
   // ---- what happened without me ----
 
-  // "t-a C4: AUTO: merged" and "t-w opened PR #3" both lead with a task ID.
-  const EVENT_LINE = /^([A-Za-z0-9][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)+)(?:\s+C([0-9?]))?:?\s+(.*)$/;
-  const parseEventLine = (line) => {
-    const s = text(line).trim();
-    const m = s.match(EVENT_LINE);
-    if (!m) return { task: '', cls: '', text: s };
-    return { task: m[1], cls: m[2] && m[2] !== '?' ? m[2] : '', text: m[3].replace(/^AUTO:\s*/, '') };
-  };
+  // One decided or changed item as the server structures it.
+  const catchupEvent = (e) => ({
+    id: text(e?.id),
+    task: text(e?.task),
+    kind: text(e?.kind),
+    cls: Number.isInteger(e?.class) && e.class >= 0 ? String(e.class) : '',
+    text: text(e?.text),
+    answer: text(e?.answer),
+    by: text(e?.by),
+    via: text(e?.via),
+    at: Date.parse(e?.at) || 0,
+  });
 
   const feed = (snap, updates, readAt = 0) => {
     const items = list(updates)
@@ -245,8 +255,8 @@
       .map((u) => ({ id: text(u.id), task: text(u.task), change: text(u.change), urgent: !!u.urgent, at: Date.parse(u.at) || 0 }))
       .sort((a, b) => b.at - a.at)
       .map((u) => ({ ...u, unread: u.at > readAt }));
-    const decided = list(snap?.catchup?.decided).map(text).filter(Boolean);
-    const changes = list(snap?.catchup?.changes).map(text).filter(Boolean);
+    const decided = list(snap?.catchup?.decided_items).map(catchupEvent).filter((e) => e.text);
+    const changes = list(snap?.catchup?.changed_items).map(catchupEvent).filter((e) => e.text);
     return { items, decided, changes, unread: items.filter((u) => u.unread).length + decided.length + changes.length };
   };
 
@@ -264,12 +274,15 @@
     };
     if (lens === 'updates') {
       const f = feed(snap, updates, readAt);
-      const event = (kind, line, i) => {
-        const p = parseEventLine(line);
-        return { type: 'event', key: `e:${kind}:${i}:${line}`, task: p.task, cls: p.cls, text: p.text, raw: line, kind, unread: true };
+      const event = (kind, e, i) => {
+        // A recorded answer says what was chosen, by whom and how.
+        const answered = kind === 'auto' && e.kind !== 'auto';
+        const shown = answered ? [e.text, e.by && `by ${e.by}`, e.via && `via ${e.via}`].filter(Boolean).join(' · ') : e.text;
+        const raw = [e.task, e.cls && `C${e.cls}`, shown].filter(Boolean).join(' ');
+        return { type: 'event', key: `e:${kind}:${e.id || i}:${raw}`, task: e.task, cls: e.cls, text: shown, raw, kind: answered ? 'answered' : kind, at: e.at, unread: true };
       };
-      const auto = f.decided.map((line, i) => event('auto', line, i)).filter((r) => matches(q, r.raw));
-      const changed = f.changes.map((line, i) => event('change', line, i)).filter((r) => matches(q, r.raw));
+      const auto = f.decided.map((e, i) => event('auto', e, i)).filter((r) => matches(q, r.raw));
+      const changed = f.changes.map((e, i) => event('change', e, i)).filter((r) => matches(q, r.raw));
       const recent = f.items
         .map((u) => ({ type: 'event', key: `e:update:${u.id || `${u.task}:${u.at}`}`, task: u.task, cls: '', text: u.change, raw: `${u.task} ${u.change}`, kind: 'update', at: u.at, unread: u.unread, urgent: u.urgent }))
         .filter((r) => matches(q, r.raw));
@@ -342,7 +355,7 @@
       shipping: count('shipping'),
       waiting: count('waiting'),
       idle: count('idle'),
-      ranWithoutYou: f.decided.length,
+      ranWithoutYou: f.decided.filter((e) => e.kind === 'auto').length,
       unread: f.unread,
       parked: Number(snap?.catchup?.parked_count) || 0,
       level: Number.isInteger(cat.global_level) ? cat.global_level : null,
@@ -444,8 +457,8 @@
 
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskModel = Object.freeze({
-    actionID, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
-    closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, parseEventLine, feed, navRows, selectable, moveSelection,
+    actionID, takesText, catchupEvent, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
+    closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
     pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,
   });

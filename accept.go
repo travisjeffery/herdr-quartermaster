@@ -2971,6 +2971,18 @@ func verifyRounds(recs []journalRecord, id string, since time.Time) (fails int, 
 // passing universal 1:1 per-criterion coverage across every backend. The
 // verifier always runs; its failure returns here, not to the operator.
 func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) error {
+	if err := closeBeadOnce(cfg, env, id, reason, by, w); err != nil {
+		return err
+	}
+	// The operator closing a task answers whatever it was still waiting on
+	// them for.
+	if cfg.isOperator(by) {
+		noteTaskDecisionsAnswered(id, "closed", by, "close")
+	}
+	return nil
+}
+
+func closeBeadOnce(cfg Config, env closeEnv, id, reason, by string, w io.Writer) error {
 	if strings.TrimSpace(reason) == "" {
 		return errors.New("close needs --reason \"<what shipped and how it was verified>\"")
 	}
