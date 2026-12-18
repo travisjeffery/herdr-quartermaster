@@ -873,8 +873,8 @@ func rpcValidateWaitReceipt(
 }
 
 // rpcParseInboxReceiptBytes parses a receipt file dropped into inbox/receipts/.
-// It supports rpcInboxReceiptEnvelope, raw waitauthority.ReceiptRecord, raw
-// waitauthority.ObligationRecord, and qmpEvent (decision.answered).
+// It supports rpcInboxReceiptEnvelope, raw protocol.ReceiptRecord, raw
+// protocol.ObligationRecord, and qmpEvent (decision.answered).
 func rpcParseInboxReceiptBytes(file string, raw []byte) (rpcWaitReceipt, bool) {
 	var env rpcInboxReceiptEnvelope
 	if json.Unmarshal(raw, &env) == nil && (rpcRawPresent(env.Receipt) || rpcRawPresent(env.Obligation) || env.AnswerText != "" || env.RanLine != "") {

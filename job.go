@@ -24,9 +24,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Durable true-async job queue for coordinator requests (docs/design/coordinator-api.md).
@@ -1622,7 +1621,6 @@ type JobEnv struct {
 	Now         func() time.Time
 	Logf        func(format string, args ...any)
 
-
 	// Crash-window test hooks (nil in production).
 	OnAfterIntent func(jobID string) error
 	OnAfterEffect func(jobID string) error
@@ -1735,7 +1733,7 @@ func liveJobEnv(cfg Config, h Herdr, st *TickerState, threads []Thread, now time
 			return strings.Join(lines, "; "), err
 		},
 		Close: func(b Bead, _, _ string) (string, error) {
-			return "", waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatus(b.Status))
+			return "", protocol.NewDelegatedCloseDisabledError(protocol.BeadStatus(b.Status))
 		},
 		StopWorker: func(b Bead) (string, error) {
 			return stopWorkerForJob(cfg, h, b)
@@ -2293,7 +2291,7 @@ func checkJobAutonomy(cfg Config, b Bead, action string, explicitClass int, by s
 // needs_me, it does not clobber the live question and stops in needs_tj instead.
 func parkJobForApproval(env JobEnv, spec JobSpec, b Bead, ar jobAutonomyResult, record func(jobEvent) error) (JobView, error) {
 	if spec.Request.Verb == JobVerbClose {
-		return JobView{}, waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatus(b.Status))
+		return JobView{}, protocol.NewDelegatedCloseDisabledError(protocol.BeadStatus(b.Status))
 	}
 	if b.Status == StatusNeedsMe {
 		if err := record(jobEvent{
@@ -3161,25 +3159,18 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 }
 
-func refuseDelegatedCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView) *waitauthority.ProtocolError {
-	taskState := waitauthority.BeadStatusOpen
+func refuseDelegatedCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView) *protocol.ProtocolError {
+	taskState := protocol.BeadStatusOpen
 	beadID := v.Bead
 	if beadID == "" && beadName.MatchString(spec.Request.Target) {
 		beadID = spec.Request.Target
 	}
 	if env.Show != nil && beadID != "" {
 		if b, err := env.Show(beadID); err == nil && b.Status != "" {
-			taskState = waitauthority.BeadStatus(b.Status)
+			taskState = protocol.BeadStatus(b.Status)
 		}
 	}
-	legacyCtx := &waitconsumer.LegacyCloseContext{
-		RunID:                 "run-v-" + spec.ID,
-		PriorAuthorityGrade:   "local_store",
-		PriorState:            v.State,
-		ExternalBeadTaskState: taskState,
-	}
-	_, perr := waitconsumer.RefuseDelegatedClose(ctx, nil, 0, waitauthority.IngressContext{}, beadID, legacyCtx, env.clock().UTC())
-	return perr
+	return protocol.RefuseDelegatedClose(beadID, "run-v-"+spec.ID, taskState)
 }
 
 func execCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, _ string, _ func(jobEvent) error) (JobView, error) {
@@ -3639,7 +3630,7 @@ func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 	// (503 / exit 15 unsupported_authority) after auth & syntax validation,
 	// creating 0 job records, 0 parked Q, 0 R, and 0 close admissions.
 	if req.Verb == JobVerbClose {
-		perr := waitauthority.NewDelegatedCloseDisabledError(waitauthority.BeadStatusOpen)
+		perr := protocol.NewDelegatedCloseDisabledError(protocol.BeadStatusOpen)
 		return qmpExit(perr, *jsonFlag, w)
 	}
 	now := time.Now()

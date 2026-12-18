@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 const sha = "0123456789abcdef0123456789abcdef01234567"
@@ -364,8 +364,8 @@ func TestV2AuthC_PlanMaterializationAndManualDigestApproveRefused(t *testing.T) 
 
 	// 1. parsePlan unconditionally refuses bead.close op with 503 unsupported_authority.
 	_, err := parsePlan([]byte(`{"bead":"work-0142","steps":[{"op":"bead.close","target":"work-0142"}]}`))
-	var perr *waitauthority.ProtocolError
-	if !errors.As(err, &perr) || perr.Code != waitauthority.CodeUnsupportedAuthority {
+	var perr *protocol.ProtocolError
+	if !errors.As(err, &perr) || perr.Code != protocol.CodeUnsupportedAuthority {
 		t.Fatalf("parsePlan(bead.close) expected 503 unsupported_authority, got %v", err)
 	}
 
@@ -399,7 +399,7 @@ func TestV2AuthC_PlanMaterializationAndManualDigestApproveRefused(t *testing.T) 
 	_, err = approvePlan(defaultConfig(), func(string) (Bead, error) {
 		return Bead{ID: "work-0142", Status: StatusInProgress}, nil
 	}, dig, "TJ", time.Hour, "", base)
-	if !errors.As(err, &perr) || perr.Code != waitauthority.CodeNotAuthorized {
+	if !errors.As(err, &perr) || perr.Code != protocol.CodeNotAuthorized {
 		t.Fatalf("manual digest approve on derived plan expected 403 not_authorized, got %v", err)
 	}
 }

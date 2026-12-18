@@ -22,9 +22,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Multi-model planning council (`quartermaster council`).
@@ -449,7 +448,7 @@ func liveCouncilEnv(cfg Config, h Herdr, logf func(string, ...any)) councilEnv {
 		note:       bd.Note,
 		createBead: bd.Create,
 		closeBead: func(id, reason string) error {
-			_, perr := waitconsumer.CloseTypedHelper(context.Background(), nil, 0, waitauthority.IngressContext{}, "council", id, reason, "")
+			perr := protocol.RefuseHelperClose("council")
 			return perr
 		},
 		resolveHelper: func(id string) (string, error) {

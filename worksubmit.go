@@ -17,8 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // Unified local CLI bounded write path (quartermaster work submit / cancel)
@@ -304,7 +304,7 @@ func DecodeWorkAdmissionEnvelopeJSON(raw []byte) (WorkAdmissionEnvelope, error) 
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	if !waitauthority.ValidateRunID(runID) {
+	if !protocol.ValidateRunID(runID) {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.run_id"}, "invalid canonical run_id %q", runID)
 	}
 	runKind, err := requireStringField(admObj, "run_kind", "admission")
@@ -329,7 +329,7 @@ func DecodeWorkAdmissionEnvelopeJSON(raw []byte) (WorkAdmissionEnvelope, error) 
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
-	acceptedAt, err := waitauthority.ParseRFC3339UTC(acceptedRaw)
+	acceptedAt, err := protocol.ParseRFC3339UTC(acceptedRaw)
 	if err != nil {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "admission.accepted_at"}, "invalid accepted_at: %v", err)
 	}

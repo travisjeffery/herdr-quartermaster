@@ -20,9 +20,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
 )
 
 // Implementer <-> skeptical reviewer ping-pong loop.
@@ -762,7 +761,7 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 		setStatus:  bd.SetStatus,
 		createBead: bd.Create,
 		closeBead: func(id, reason string) error {
-			_, perr := waitconsumer.CloseTypedHelper(context.Background(), nil, 0, waitauthority.IngressContext{}, "reviewloop", id, reason, "")
+			perr := protocol.RefuseHelperClose("reviewloop")
 			return perr
 		},
 		resolveReviewer: func(id string) (string, error) {

@@ -21,7 +21,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 // Pure, lock-free, strict read-only unified run projector over the two durable
@@ -280,16 +279,33 @@ type WorkEffectSlot struct {
 // WorkCloseVerifierDetail captures structured non-delegated verifier audit
 // metadata while preserving the closed 3-value close_proof.verifier enum.
 type WorkCloseVerifierDetail struct {
-	VerdictID                     string                             `json:"verdict_id,omitempty"`
-	Outcome                       string                             `json:"outcome,omitempty"`
-	RequestedCriterionIDs         []string                           `json:"requested_criterion_ids,omitempty"`
-	EvaluatedCriteria             []waitauthority.EvaluatedCriterion `json:"evaluated_criteria,omitempty"`
-	UnusableReason                *string                            `json:"unusable_reason,omitempty"`
-	PriorVerdictID                string                             `json:"prior_verdict_id,omitempty"`
-	PriorVerdictOutcome           string                             `json:"prior_verdict_outcome,omitempty"`
-	FreshnessUntil                *time.Time                         `json:"freshness_until,omitempty"`
-	EvaluatedEvidenceBundleDigest string                             `json:"evaluated_evidence_bundle_digest,omitempty"`
-	VerifierContextDigest         string                             `json:"verifier_context_digest,omitempty"`
+	VerdictID                     string                   `json:"verdict_id,omitempty"`
+	Outcome                       string                   `json:"outcome,omitempty"`
+	RequestedCriterionIDs         []string                 `json:"requested_criterion_ids,omitempty"`
+	EvaluatedCriteria             []WorkEvaluatedCriterion `json:"evaluated_criteria,omitempty"`
+	UnusableReason                *string                  `json:"unusable_reason,omitempty"`
+	PriorVerdictID                string                   `json:"prior_verdict_id,omitempty"`
+	PriorVerdictOutcome           string                   `json:"prior_verdict_outcome,omitempty"`
+	FreshnessUntil                *time.Time               `json:"freshness_until,omitempty"`
+	EvaluatedEvidenceBundleDigest string                   `json:"evaluated_evidence_bundle_digest,omitempty"`
+	VerifierContextDigest         string                   `json:"verifier_context_digest,omitempty"`
+}
+
+// WorkEvaluatedCriterion is one verifier-evaluated acceptance criterion in
+// close_proof.verifier_detail.
+type WorkEvaluatedCriterion struct {
+	CriterionID                string `json:"criterion_id"`
+	CriterionText              string `json:"criterion_text,omitempty"`
+	CriterionDigest            string `json:"criterion_digest"`
+	Pass                       bool   `json:"pass"`
+	Status                     string `json:"status"`
+	BlockedBy                  string `json:"blocked_by,omitempty"`
+	Evidence                   string `json:"evidence,omitempty"`
+	EvidenceRef                string `json:"evidence_ref,omitempty"`
+	EvidenceDigest             string `json:"evidence_digest"`
+	BoundCriteriaRev           int    `json:"bound_criteria_rev"`
+	BoundEvidenceBundleDigest  string `json:"bound_evidence_bundle_digest"`
+	BoundVerifierContextDigest string `json:"bound_verifier_context_digest"`
 }
 
 // WorkCloseHumanEvaluation captures storage-verified Path 1 direct operator

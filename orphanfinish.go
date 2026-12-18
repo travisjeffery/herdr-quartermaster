@@ -1,15 +1,13 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitconsumer"
+	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 const (
@@ -136,7 +134,7 @@ func (t Ticker) liveOrphanFinishEnv() orphanFinishEnv {
 			return t.cfg.enforce(b, action, by)
 		},
 		closeBead: func(id, reason string) error {
-			return waitconsumer.RefuseExcludedCloseWriter(context.Background(), nil, 0, waitauthority.IngressContext{}, "orphanfinish", id, reason)
+			return protocol.RefuseExcludedCloseWriter("orphanfinish")
 		},
 		note: t.beads.Note,
 		resolve: func(id string) (string, error) {
@@ -658,7 +656,6 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 				}
 			}
 		}
-
 
 		summary := orphanFinishSummary(c, "")
 		if env.event != nil {
