@@ -175,7 +175,7 @@ func TestDecisionLedgerEventsAreNotResumeReceipts(t *testing.T) {
 	// And the suspended-wait search finds nothing in it.
 	susp := rpcSuspendRecord{BeadID: task, WaitQuestionHash: "feedbeef", WaitKind: rpcWaitKindQuestion}
 	senv := rpcSuspendEnv{ReadDecisionEvents: readDecisionAnsweredEvents, InboxReceiptsDir: t.TempDir()}
-	if cand, _, found, err := rpcFindMatchingReceipt(senv, susp, Bead{ID: task, Status: StatusNeedsMe}, nil, time.Now()); err != nil || found {
+	if cand, _, found, err := rpcFindMatchingReceipt(senv, susp, Bead{ID: task, Status: StatusNeedsMe}); err != nil || found {
 		t.Fatalf("a ledger event resumed a suspended wait: %+v found=%v err=%v", cand, found, err)
 	}
 }
