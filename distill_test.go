@@ -1368,7 +1368,8 @@ func TestDistillEscalationsFallbackAndDisabledGuards(t *testing.T) {
 		readJournal: func(time.Time) ([]journalRecord, error) {
 			return []journalRecord{
 				{At: now.Add(-4 * time.Hour), Kind: journalVerify, Bead: "task-v1", Class: -1, Pass: false, Text: "✗ [policy-blocked: sandbox network] live endpoint — no network"},
-				{At: now.Add(-3 * time.Hour), Kind: journalVerify, Bead: "task-v2", Class: -1, Pass: false, Text: "✗ [policy-blocked: sandbox network] live endpoint — no network"},
+				{At: now.Add(-3 * time.Hour), Kind: journalVerifyUnverifiable, Bead: "task-v2", Class: -1, Pass: false, Text: "✗ [policy-blocked: sandbox network] live endpoint — no network"},
+				{At: now.Add(-3 * time.Hour), Kind: journalVerifyInfra, Bead: "task-v3", Class: -1, Pass: false, Text: "claude infra (✗ [policy-blocked: sandbox network] never a signal)"},
 				{At: now.Add(-3 * time.Hour), Kind: journalStallRetry, Bead: "task-s1", Class: -1, Action: "exhausted", Pass: false, Text: "stall retries exhausted"},
 				{At: now.Add(-2 * time.Hour), Kind: journalStallRetry, Bead: "task-s2", Class: -1, Action: "retry_failed", Pass: false, Text: "nudge failed"},
 				{At: now.Add(-2 * time.Hour), Kind: journalReview, Bead: "task-r1", Class: 3, Action: "escalated", Pass: false, Text: "hit max_rounds"},

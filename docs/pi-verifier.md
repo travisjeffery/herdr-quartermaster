@@ -20,8 +20,10 @@ minutes = 15
 
 Use an already configured, authorized model. Providers implemented by extensions
 are unavailable in this backend. Missing pi, missing credentials, unknown models
-or unsupported CLI flags fail closed; there is no Claude fallback. This adapter
-does not install pi, sign in, change a provider, or change agent settings.
+or unsupported CLI flags fail closed; there is no Claude fallback unless
+`[verifier] fallback` names it (see
+[Run outcomes](verifier.md#run-outcomes)). This adapter does not install pi,
+sign in, change a provider, or change agent settings.
 
 ### Model families (`model_families`)
 
@@ -97,7 +99,11 @@ Infrastructure attempts spend no `max_rounds` round: a run whose later family
 returns a fail verdict spends exactly one round, exactly like a single-model
 run, and a run where every attempted family fails on infrastructure errors
 spends none. That exhausted run fails the close with the first infrastructure
-error verbatim, so the original provider failure stays visible.
+error verbatim, so the original provider failure stays visible; it is one
+**infra** run for `[verifier] fallback` and the journal
+([Run outcomes](verifier.md#run-outcomes)). A `policy_blocked`-only verdict is
+final for the family chain but **unverifiable** for the close, so it also moves
+on to a configured `fallback` backend.
 
 Every family is audited with its name, resolved provider/model, effort, error
 class and duration. The audit lines prefix the returned verdict, and

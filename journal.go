@@ -33,6 +33,13 @@ const (
 	journalCheck   = "check"
 	// journalVerify is a verifier verdict on closing a bead (accept.go).
 	journalVerify = "verify"
+	// journalVerifyUnverifiable and journalVerifyInfra are verifier runs that
+	// reached no verdict on the evidence: every non-passing criterion was
+	// policy-blocked, or the verifier could not run. They are their own kinds
+	// so nothing that counts journalVerify records takes one for a failed
+	// round.
+	journalVerifyUnverifiable = "verify_unverifiable"
+	journalVerifyInfra        = "verify_infra"
 	// journalTap is a refused approval tap or a tap-links mint event (tap.go,
 	// taplinks.go): answered prompt taps are journalPrompt, like every prompt answer.
 	journalTap = "tap"
