@@ -1721,12 +1721,14 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 // isWorkerSafeEvent reports whether ev may be disclosed to a single-bead worker
 // profile. Fleet device notifications (audience "device" or kind "notify.*")
 // may carry multi-bead NotifyEnvelope payloads under Subject.Bead=Items[0].Bead
-// and are always excluded from worker streams.
+// and are always excluded from worker streams. So are events for the
+// operator audience (task.* changes, decisions): they exist for the
+// operator's view, and a worker's stream is what it was before they did.
 func isWorkerSafeEvent(ev qmpEvent) bool {
-	if slices.Contains(ev.Audience, "device") {
+	if slices.Contains(ev.Audience, "device") || slices.Contains(ev.Audience, qmpKindOperator) {
 		return false
 	}
-	if strings.HasPrefix(ev.Kind, "notify.") {
+	if strings.HasPrefix(ev.Kind, "notify.") || strings.HasPrefix(ev.Kind, qmpTaskEventPrefix) {
 		return false
 	}
 	return true
@@ -1819,7 +1821,9 @@ func pollWorkerEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, erro
 		startAfter = p.LastPos
 	}
 
-	snap, err := readEventLogSnapshot(startAfter)
+	// Only this worker's events are read: the loop below would drop the
+	// rest, which on the Postgres store is most of the log.
+	snap, err := readEventLogSnapshotMatching(startAfter, filter, true, limit+1)
 	if err != nil {
 		return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "could not read event log")
 	}

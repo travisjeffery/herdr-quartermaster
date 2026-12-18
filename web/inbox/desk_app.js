@@ -28,8 +28,9 @@
   const THEME_KEY = 'qm_desk_theme_v1';
   const FORM_MEDIA = 'application/vnd.quartermaster.backlog-form+json';
   const RESULT_MEDIA = 'application/vnd.quartermaster.backlog-result+json';
-  const POLL_MS = 20000;
-  const UPDATES_POLL_MS = 60000;
+  // How often the poll timer looks at whether a poll is due (desk_model.js
+  // pollEvery: 20s and 60s, or 120s and 300s while the stream is connected).
+  const POLL_TICK_MS = 5000;
   const DETAIL_TTL_MS = 15000;
   // After the selection moves on its own (an answer advanced the queue, a
   // refresh dropped the row), Enter waits this long before it confirms.
@@ -157,8 +158,10 @@
   // Only the newest request may replace the snapshot: a slow poll that
   // started before an answer must not bring the answered item back.
   let loadSeq = 0;
+  let lastLoadAt = 0;
   async function load(force = false) {
     const mine = ++loadSeq;
+    lastLoadAt = Date.now();
     try {
       const res = await window.fetch('/desk.json', { credentials: 'same-origin', headers: force || !state.etag ? {} : { 'If-None-Match': state.etag } });
       if (mine !== loadSeq) return;
@@ -199,7 +202,9 @@
     render();
   }
 
+  let lastUpdatesAt = 0;
   async function loadUpdates() {
+    lastUpdatesAt = Date.now();
     try {
       const res = await window.fetch('/desk.json?view=task-updates', { credentials: 'same-origin' });
       if (!res.ok) return;
@@ -223,6 +228,65 @@
       sessionsES = null;
       window.setTimeout(connectSessions, 15000);
     };
+  }
+
+  // Something changed, pushed as it happens (GET /desk/stream). A frame is
+  // only a hint: the page refetches what it shows. While the stream is up
+  // the polls below are a safety net; without it they run at their usual
+  // rate.
+  let changeES = null;
+  let live = false;
+  let streamAttempt = 0;
+  let lastStreamAt = 0;
+  let pendingChange = null;
+  let changeTimer = 0;
+  function onChange(change) {
+    pendingChange = M.mergeChanges(pendingChange, change);
+    if (changeTimer) return;
+    changeTimer = window.setTimeout(applyChange, M.reloadDelay({ now: Date.now(), lastLoadAt }));
+  }
+  function applyChange() {
+    changeTimer = 0;
+    const change = pendingChange;
+    if (!change) return;
+    if (document.hidden) { pendingChange = null; return; } // a hidden page refetches when it is shown again
+    // An answer is on its way: its own refresh follows, and a snapshot
+    // fetched now could bring the answered item back.
+    if (state.busy || state.prompt?.busy) { changeTimer = window.setTimeout(applyChange, 1000); return; }
+    pendingChange = null;
+    void load();
+    void loadUpdates();
+    const task = focusTask();
+    if (M.changeTouches(change, task)) wantDetail(task, true);
+  }
+  function connectChanges() {
+    if (changeES || document.hidden || !window.EventSource) return;
+    const es = new window.EventSource('/desk/stream');
+    changeES = es;
+    es.onopen = () => {
+      live = true;
+      streamAttempt = 0;
+      lastStreamAt = Date.now();
+      // The stream announces what changes from here on. Whatever changed
+      // before it opened (while it was down, or between the first snapshot
+      // and this moment) was never announced, so look once now.
+      onChange(M.parseChange(null));
+    };
+    es.addEventListener('ping', () => { lastStreamAt = Date.now(); });
+    es.addEventListener('change', (msg) => { lastStreamAt = Date.now(); onChange(M.parseChange(msg.data)); });
+    es.onerror = () => {
+      live = false;
+      // Still open or reconnecting on its own (the stream ends itself every
+      // few minutes): nothing to do. Closed for good: try again later.
+      if (changeES !== es || es.readyState !== window.EventSource.CLOSED) return;
+      changeES = null;
+      window.setTimeout(connectChanges, M.streamBackoff(streamAttempt++));
+    };
+  }
+  function disconnectChanges() {
+    changeES?.close();
+    changeES = null;
+    live = false;
   }
 
   // ---- task detail ----
@@ -1430,13 +1494,23 @@
   if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   document.body.dataset.lens = state.lens;
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { sessionsES?.close(); sessionsES = null; return; }
+    if (document.hidden) { sessionsES?.close(); sessionsES = null; disconnectChanges(); return; }
     void load();
     void loadUpdates();
     connectSessions();
+    connectChanges();
   });
-  window.setInterval(() => { if (!document.hidden && !state.busy && !state.prompt?.busy) void load(); }, POLL_MS);
-  window.setInterval(() => { if (!document.hidden) void loadUpdates(); }, UPDATES_POLL_MS);
+  window.setInterval(() => {
+    if (document.hidden) return;
+    const now = Date.now();
+    // A connection that died without an error (a phone that changed
+    // networks) still looks open. The server pings a quiet stream, so one
+    // that has said nothing is down: poll at the usual rate and reopen it.
+    if (changeES && live && M.streamSilent({ now, lastAt: lastStreamAt })) { disconnectChanges(); connectChanges(); }
+    const every = M.pollEvery(live);
+    if (!state.busy && !state.prompt?.busy && M.pollDue({ now, lastAt: lastLoadAt, every: every.snapshot })) void load();
+    if (M.pollDue({ now, lastAt: lastUpdatesAt, every: every.updates })) void loadUpdates();
+  }, POLL_TICK_MS);
   window.qmDeskApp = { state, openTask, select, load };
 
   applyAskParam();
@@ -1445,4 +1519,5 @@
   void load(true);
   void loadUpdates();
   connectSessions();
+  connectChanges();
 })();

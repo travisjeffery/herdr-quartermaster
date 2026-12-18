@@ -391,10 +391,62 @@
     return `${Math.round(s / 86400)}d`;
   };
 
+  // ---- staying current ----
+
+  // GET /desk/stream says when something changed. Without it the page polls
+  // at its usual rate; while it is connected the polls are only a safety net.
+  const POLL = Object.freeze({ snapshot: 20000, updates: 60000 });
+  const POLL_LIVE = Object.freeze({ snapshot: 120000, updates: 300000 });
+  const pollEvery = (live) => (live ? POLL_LIVE : POLL);
+
+  // Whether a poll timer's tick should fetch: the last fetch (by a poll or
+  // anything else) is at least `every` old, give or take the tick.
+  const pollDue = ({ now, lastAt = 0, every }) => now - lastAt >= every - 1000;
+
+  // A `change` frame is a hint, never data: {seq, kinds, tasks, more}, where
+  // `more` says the frame stands for more than it lists. Anything that does
+  // not parse reads as "something changed, refresh everything".
+  const EVERYTHING = Object.freeze({ seq: 0, kinds: Object.freeze([]), tasks: Object.freeze([]), more: true });
+  const parseChange = (data) => {
+    let v = data;
+    if (typeof data === 'string') {
+      try { v = JSON.parse(data); } catch { return EVERYTHING; }
+    }
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return EVERYTHING;
+    const strings = (a, max) => list(a).filter((x) => typeof x === 'string' && x).slice(0, max);
+    return { seq: Number.isSafeInteger(v.seq) && v.seq > 0 ? v.seq : 0, kinds: strings(v.kinds, 32), tasks: strings(v.tasks, 128), more: !!v.more };
+  };
+
+  // Changes that arrive before the page has refetched are one refetch.
+  const mergeChanges = (a, b) => {
+    if (!a) return b;
+    if (!b) return a;
+    return { seq: Math.max(a.seq || 0, b.seq || 0), kinds: [...new Set([...list(a.kinds), ...list(b.kinds)])], tasks: [...new Set([...list(a.tasks), ...list(b.tasks)])], more: !!(a.more || b.more) };
+  };
+
+  // Whether a change may have touched what is shown for `task`.
+  const changeTouches = (change, task) => !!task && !!change && (!!change.more || list(change.tasks).includes(task));
+
+  // How long to wait before refetching the snapshot after a change: a
+  // moment when the page is quiet, and never more often than `gap` while
+  // changes keep coming (a busy fleet writes a note every few seconds).
+  const reloadDelay = ({ now, lastLoadAt = 0, debounce = 400, gap = 4000 }) => Math.max(debounce, lastLoadAt + gap - now);
+
+  // The server pings a quiet stream every 25 seconds. A stream that has
+  // said nothing for this long is a dead connection the browser has not
+  // noticed yet (a phone that changed networks): the page treats it as down.
+  const STREAM_SILENT_MS = 70000;
+  const streamSilent = ({ now, lastAt = 0 }) => now - lastAt > STREAM_SILENT_MS;
+
+  // How long to wait before opening the stream again after it closed for
+  // good: 2s, doubling to a minute.
+  const streamBackoff = (attempt) => Math.min(60000, 2000 * 2 ** Math.max(0, Math.min(Number(attempt) || 0, 10)));
+
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskModel = Object.freeze({
     actionID, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
     closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, parseEventLine, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
+    pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,
   });
 })(typeof globalThis === 'undefined' ? this : globalThis);

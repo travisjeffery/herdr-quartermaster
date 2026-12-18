@@ -159,6 +159,10 @@ func sanitizeNotifyEnvelopeForFeed(ev NotifyEnvelope) NotifyEnvelope {
 	return clean
 }
 
+// notifyFeedEventFilter selects the only events qmpEventToNotifyEnvelope can
+// accept: notify.* kinds for the device audience.
+var notifyFeedEventFilter = EventFilter{Kinds: []string{"notify.*"}, Audiences: []string{"device"}}
+
 // qmpEventToNotifyEnvelope projects a sequenced log event back into a
 // sanitized NotifyEnvelope if it belongs to the device notification feed for
 // one of the existing notify kinds. Non-device or non-notify kinds return false
@@ -287,6 +291,42 @@ func loadNotifyFeedLocked() (notifyFeedFile, int64, error) {
 	return f, maxLogSeq, nil
 }
 
+// notifyFeedFromSnapshot projects the bounded device notification feed from a
+// snapshot of the Postgres event log: the last notifyFeedMaxEvents
+// notifications, numbered so that the newest is the log's notify count.
+func notifyFeedFromSnapshot(snap eventLogSnapshot) notifyFeedFile {
+	var envs []NotifyEnvelope
+	for _, ev := range snap.Events {
+		if env, ok := qmpEventToNotifyEnvelope(ev); ok {
+			envs = append(envs, env)
+		}
+	}
+	if len(envs) == 0 {
+		return notifyFeedFile{Version: notifyFeedVersion, LatestSeq: snap.Meta.NotifyCount, Events: []NotifyFeedEvent{}}
+	}
+	total := snap.Meta.NotifyCount
+	if uint64(len(envs)) > total {
+		total = uint64(len(envs))
+	}
+	baseSeq := total - uint64(len(envs))
+	start := 0
+	if len(envs) > notifyFeedMaxEvents {
+		start = len(envs) - notifyFeedMaxEvents
+	}
+	events := make([]NotifyFeedEvent, 0, len(envs)-start)
+	for i := start; i < len(envs); i++ {
+		events = append(events, NotifyFeedEvent{
+			Seq:            baseSeq + uint64(i) + 1,
+			NotifyEnvelope: envs[i],
+		})
+	}
+	return notifyFeedFile{
+		Version:   notifyFeedVersion,
+		LatestSeq: total,
+		Events:    events,
+	}
+}
+
 // loadNotifyFeed projects the bounded device notification feed from the
 // sequenced event log (<state>/events/log.jsonl) and any pre-existing
 // <state>/notify/events.json without creating files or taking write locks so
@@ -296,40 +336,13 @@ func loadNotifyFeed() (notifyFeedFile, error) {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return notifyFeedFile{}, err
 	} else if ok {
-		snap, serr := rt.readEventSnapshot(context.Background(), 0)
+		// Only device notifications can become feed entries
+		// (qmpEventToNotifyEnvelope), so only those are read.
+		snap, serr := rt.readEventSnapshotMatching(context.Background(), 0, notifyFeedEventFilter, false, 0)
 		if serr != nil {
 			return notifyFeedFile{}, serr
 		}
-		var envs []NotifyEnvelope
-		for _, ev := range snap.Events {
-			if env, ok := qmpEventToNotifyEnvelope(ev); ok {
-				envs = append(envs, env)
-			}
-		}
-		if len(envs) == 0 {
-			return notifyFeedFile{Version: notifyFeedVersion, LatestSeq: snap.Meta.NotifyCount, Events: []NotifyFeedEvent{}}, nil
-		}
-		total := snap.Meta.NotifyCount
-		if uint64(len(envs)) > total {
-			total = uint64(len(envs))
-		}
-		baseSeq := total - uint64(len(envs))
-		start := 0
-		if len(envs) > notifyFeedMaxEvents {
-			start = len(envs) - notifyFeedMaxEvents
-		}
-		events := make([]NotifyFeedEvent, 0, len(envs)-start)
-		for i := start; i < len(envs); i++ {
-			events = append(events, NotifyFeedEvent{
-				Seq:            baseSeq + uint64(i) + 1,
-				NotifyEnvelope: envs[i],
-			})
-		}
-		return notifyFeedFile{
-			Version:   notifyFeedVersion,
-			LatestSeq: total,
-			Events:    events,
-		}, nil
+		return notifyFeedFromSnapshot(snap), nil
 	}
 	var f notifyFeedFile
 	err := withEventLogReadLock(func() error {

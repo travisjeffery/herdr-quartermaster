@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -774,6 +775,64 @@ func (rt *pgRuntime) ensureEventMetaAndKey(ctx context.Context) (eventLogMeta, [
 // readEventSnapshot reads event bounds and all events with seq > minSeq from
 // one REPEATABLE READ read-only transaction.
 func (rt *pgRuntime) readEventSnapshot(ctx context.Context, minSeq int64) (eventLogSnapshot, error) {
+	return rt.readEventSnapshotWhere(ctx, minSeq, "", nil, 0)
+}
+
+// readEventSnapshotMatching is readEventSnapshot with the events narrowed in
+// SQL to those matching f and, with workerSafe, to those a worker's stream
+// may carry (isWorkerSafeEvent). The bounds are still the whole log's. It
+// exists so a reader that keeps a few kinds does not fetch and decode the
+// whole log, which task.* events make many times larger; every event it
+// returns is one the unfiltered read followed by the same Go filter returns.
+// A limit above zero keeps only the first limit of them, for a reader that
+// pages.
+func (rt *pgRuntime) readEventSnapshotMatching(ctx context.Context, minSeq int64, f EventFilter, workerSafe bool, limit int) (eventLogSnapshot, error) {
+	var (
+		conds []string
+		args  []any
+	)
+	if f.Bead != "" {
+		args = append(args, f.Bead)
+		conds = append(conds, fmt.Sprintf("payload->'subject'->>'bead' = $%d", len(args)+1))
+	}
+	if len(f.Kinds) > 0 {
+		var exact, prefixes []string
+		for _, k := range f.Kinds {
+			if p, ok := strings.CutSuffix(k, ".*"); ok {
+				prefixes = append(prefixes, p+".")
+			} else {
+				exact = append(exact, k)
+			}
+		}
+		args = append(args, exact, prefixes)
+		conds = append(conds, fmt.Sprintf(
+			"(kind = ANY($%d::text[]) OR EXISTS (SELECT 1 FROM unnest($%d::text[]) AS p(prefix) WHERE starts_with(kind, p.prefix)))",
+			len(args), len(args)+1))
+	}
+	if len(f.Audiences) > 0 {
+		args = append(args, f.Audiences)
+		conds = append(conds, fmt.Sprintf("audiences && $%d::text[]", len(args)+1))
+	}
+	if workerSafe {
+		conds = append(conds, "NOT (audiences && ARRAY['device','"+qmpKindOperator+"']::text[])",
+			"NOT starts_with(kind, 'notify.')", "NOT starts_with(kind, '"+qmpTaskEventPrefix+"')")
+	}
+	snap, err := rt.readEventSnapshotWhere(ctx, minSeq, strings.Join(conds, " AND "), args, limit)
+	if err != nil {
+		return eventLogSnapshot{}, err
+	}
+	// The SQL predicate and the canonical matchers must agree.
+	snap.Events = slices.DeleteFunc(snap.Events, func(ev qmpEvent) bool {
+		return !f.matches(ev) || (workerSafe && !isWorkerSafeEvent(ev))
+	})
+	return snap, nil
+}
+
+// readEventSnapshotWhere reads the log's bounds and the events with seq >
+// minSeq that satisfy cond (all of them when cond is ""), from one
+// REPEATABLE READ read-only transaction. cond's parameters are args,
+// numbered from $2. A limit above zero stops after that many events.
+func (rt *pgRuntime) readEventSnapshotWhere(ctx context.Context, minSeq int64, cond string, args []any, limit int) (eventLogSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -825,7 +884,15 @@ func (rt *pgRuntime) readEventSnapshot(ctx context.Context, minSeq int64) (event
 	snap.Meta.LatestSeq = snap.LatestSeq
 	snap.Meta.FloorSeq = snap.FloorSeq
 
-	rows, err := tx.Query(ctx, `SELECT seq, payload FROM qm_core.events WHERE seq > $1 ORDER BY seq`, minSeq)
+	query := `SELECT seq, payload FROM qm_core.events WHERE seq > $1`
+	if cond != "" {
+		query += ` AND ` + cond
+	}
+	query += ` ORDER BY seq`
+	if limit > 0 {
+		query += fmt.Sprintf(` LIMIT %d`, limit)
+	}
+	rows, err := tx.Query(ctx, query, append([]any{minSeq}, args...)...)
 	if err != nil {
 		return eventLogSnapshot{}, err
 	}

@@ -138,8 +138,12 @@ permitted profile: **`qm_query`** for snapshot/entity state lookups and
   Never exposes raw global sequence numbers or foreign-scope counts. Worker
   profiles exclude `device`-audience and `notify.*` fleet notification events
   from paged streams (and reject explicit `device` or `notify.*` filters with
-  `not_authorized`). Wrong-scope cursors fail with `not_authorized`; expired or
-  evicted cursors fail with `cursor_expired` (`resnapshot_required: true`).
+  `not_authorized`). They also never carry events for the `operator` audience
+  (the `task.*` change events the PostgreSQL store writes, and decisions): a
+  worker's stream is what it was before those existed, and a filter that
+  names them returns nothing. Wrong-scope cursors fail with `not_authorized`;
+  expired or evicted cursors fail with `cursor_expired`
+  (`resnapshot_required: true`).
 
 #### Backward-compatible read-only lookup aliases
 
