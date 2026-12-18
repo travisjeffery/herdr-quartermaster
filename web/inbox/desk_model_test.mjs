@@ -14,7 +14,7 @@ function load() {
   // Values built inside the vm realm fail strict deep-equality across
   // realms; compare their JSON shape instead.
   const plain = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
-  const raw = new Set(['actionID', 'fuzzyScore', 'ago', 'closable', 'groupKey', 'selectable', 'effectiveAt', 'moveSelection', 'moveSection', 'selectionAfter', 'describeVerb', 'subline']);
+  const raw = new Set(['actionID', 'fuzzyScore', 'ago', 'closable', 'groupKey', 'selectable', 'effectiveAt', 'moveSelection', 'moveSection', 'selectionAfter', 'describeVerb', 'subline', 'pollDue', 'changeTouches', 'reloadDelay', 'streamBackoff']);
   return Object.fromEntries(Object.entries(window.qmDeskModel).map(([k, fn]) => [k, typeof fn !== 'function' || raw.has(k) ? fn : (...args) => plain(fn(...args))]));
 }
 
@@ -256,4 +256,73 @@ test('ages read at a glance', () => {
   assert.equal(m.ago(now - 3 * 3_600_000, now), '3h');
   assert.equal(m.ago(now - 2 * 86_400_000, now), '2d');
   assert.equal(m.ago(0, now), '');
+});
+
+test('the page polls at its usual rate without the stream and slowly with it', () => {
+  const M = load();
+  assert.deepEqual(M.pollEvery(false), { snapshot: 20000, updates: 60000 });
+  assert.deepEqual(M.pollEvery(true), { snapshot: 120000, updates: 300000 });
+  // A 5s timer polls on the tick that makes the last fetch old enough.
+  const every = M.pollEvery(false).snapshot;
+  assert.equal(M.pollDue({ now: 15000, lastAt: 0, every }), false);
+  assert.equal(M.pollDue({ now: 20000, lastAt: 0, every }), true);
+  assert.equal(M.pollDue({ now: 19500, lastAt: 0, every }), true, 'a tick that fires a little early still polls');
+  // A fetch made for any other reason pushes the next poll out.
+  assert.equal(M.pollDue({ now: 20000, lastAt: 12000, every }), false);
+  assert.equal(M.pollDue({ now: 100000, lastAt: 0, every: M.pollEvery(true).snapshot }), false);
+  assert.equal(M.pollDue({ now: 120000, lastAt: 0, every: M.pollEvery(true).snapshot }), true);
+});
+
+test('a change frame is a bounded list of identifiers, and anything else means everything', () => {
+  const M = load();
+  assert.deepEqual(M.parseChange('{"seq":42,"kinds":["task.note_added","run.updated"],"tasks":["t-a","t-b"]}'), { seq: 42, kinds: ['task.note_added', 'run.updated'], tasks: ['t-a', 't-b'], more: false });
+  assert.deepEqual(M.parseChange({ seq: 7, kinds: [], tasks: ['t-a'], more: true }), { seq: 7, kinds: [], tasks: ['t-a'], more: true });
+  const everything = { seq: 0, kinds: [], tasks: [], more: true };
+  for (const bad of ['', 'not json', '[1,2]', 'null', '"text"', undefined, null, 12]) assert.deepEqual(M.parseChange(bad), everything, `parseChange(${JSON.stringify(bad)})`);
+  // Fields of the wrong shape are dropped, not trusted.
+  assert.deepEqual(M.parseChange({ seq: 'x', kinds: 'task.created', tasks: [1, '', 't-a', null, { id: 't-b' }] }), { seq: 0, kinds: [], tasks: ['t-a'], more: false });
+  assert.deepEqual(M.parseChange({ seq: -3, tasks: 'abc' }), { seq: 0, kinds: [], tasks: [], more: false });
+  const many = M.parseChange({ seq: 1, tasks: Array.from({ length: 500 }, (_, i) => `t-${i}`), kinds: Array.from({ length: 90 }, (_, i) => `k.${i}`) });
+  assert.equal(many.tasks.length, 128);
+  assert.equal(many.kinds.length, 32);
+});
+
+test('changes that pile up before a refetch are one change', () => {
+  const M = load();
+  const a = { seq: 3, kinds: ['task.note_added'], tasks: ['t-a'], more: false };
+  const b = { seq: 9, kinds: ['task.note_added', 'run.updated'], tasks: ['t-b', 't-a'], more: false };
+  assert.deepEqual(M.mergeChanges(a, b), { seq: 9, kinds: ['task.note_added', 'run.updated'], tasks: ['t-a', 't-b'], more: false });
+  assert.deepEqual(M.mergeChanges(null, a), a);
+  assert.deepEqual(M.mergeChanges(a, null), a);
+  assert.equal(M.mergeChanges(a, { seq: 0, kinds: [], tasks: [], more: true }).more, true);
+});
+
+test('only a change about the task in view refreshes its detail', () => {
+  const M = load();
+  const change = { seq: 3, kinds: ['task.note_added'], tasks: ['t-a', 't-b'], more: false };
+  assert.equal(M.changeTouches(change, 't-a'), true);
+  assert.equal(M.changeTouches(change, 't-z'), false);
+  assert.equal(M.changeTouches(change, ''), false);
+  assert.equal(M.changeTouches(null, 't-a'), false);
+  // A frame that stands for more than it lists touches whatever is in view.
+  assert.equal(M.changeTouches({ seq: 0, kinds: [], tasks: [], more: true }, 't-z'), true);
+  assert.equal(M.changeTouches({ seq: 0, kinds: [], tasks: [], more: true }, ''), false);
+});
+
+test('a change refetches soon when the page is quiet and no more than every few seconds when it is not', () => {
+  const M = load();
+  // Nothing fetched lately: just the debounce.
+  assert.equal(M.reloadDelay({ now: 100000, lastLoadAt: 0 }), 400);
+  assert.equal(M.reloadDelay({ now: 100000, lastLoadAt: 90000 }), 400);
+  // Fetched a second ago: wait out the rest of the gap.
+  assert.equal(M.reloadDelay({ now: 100000, lastLoadAt: 99000 }), 3000);
+  assert.equal(M.reloadDelay({ now: 100000, lastLoadAt: 100000 }), 4000);
+  assert.equal(M.reloadDelay({ now: 100000, lastLoadAt: 99000, debounce: 100, gap: 1500 }), 500);
+});
+
+test('a stream that closed for good is reopened with a backoff', () => {
+  const M = load();
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 50].map((n) => M.streamBackoff(n)), [2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000]);
+  assert.equal(M.streamBackoff(-2), 2000);
+  assert.equal(M.streamBackoff(undefined), 2000);
 });

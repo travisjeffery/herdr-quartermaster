@@ -932,6 +932,27 @@ func readEventLogSnapshot(minSeq int64) (eventLogSnapshot, error) {
 	return snap, err
 }
 
+// readEventLogSnapshotMatching reads the log's bounds and the retained events
+// with Seq > minSeq that match f and, with workerSafe, that a worker's
+// stream may carry. On the Postgres store the narrowing happens in SQL, so a
+// reader that keeps a few kinds does not fetch the whole log; the events are
+// the ones readEventLogSnapshot followed by the same filter returns.
+func readEventLogSnapshotMatching(minSeq int64, f EventFilter, workerSafe bool) (eventLogSnapshot, error) {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return eventLogSnapshot{}, err
+	} else if ok {
+		return rt.readEventSnapshotMatching(context.Background(), minSeq, f, workerSafe)
+	}
+	snap, err := readEventLogSnapshot(minSeq)
+	if err != nil {
+		return eventLogSnapshot{}, err
+	}
+	snap.Events = slices.DeleteFunc(snap.Events, func(ev qmpEvent) bool {
+		return !f.matches(ev) || (workerSafe && !isWorkerSafeEvent(ev))
+	})
+	return snap, nil
+}
+
 // readEventLogSnapshotLocked reads retained events with Seq > minSeq. Callers
 // must hold either withEventLogReadLock or withEventLogWriteLock.
 func readEventLogSnapshotLocked(minSeq int64) (eventLogSnapshot, error) {

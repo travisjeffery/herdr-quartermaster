@@ -202,26 +202,26 @@ type rpcSuspendEnv struct {
 
 func defaultRPCSuspendEnv(cfg Config) rpcSuspendEnv {
 	return rpcSuspendEnv{
-		Cfg:         cfg,
-		Show:        (Beads{}).Show,
-		Start:       rpcStart,
-		Now:         time.Now,
-		Timeout:     rpcDefaultSuspendTimeout,
-		ReadJournal: readJournal,
-		ReadDecisionEvents: func(beadID string) ([]qmpEvent, error) {
-			snap, err := readEventLogSnapshot(0)
-			if err != nil {
-				return nil, err
-			}
-			var out []qmpEvent
-			for _, ev := range snap.Events {
-				if ev.Kind == qmpEventDecisionAnswered && ev.Subject.Bead == beadID {
-					out = append(out, ev)
-				}
-			}
-			return out, nil
-		},
+		Cfg:                cfg,
+		Show:               (Beads{}).Show,
+		Start:              rpcStart,
+		Now:                time.Now,
+		Timeout:            rpcDefaultSuspendTimeout,
+		ReadJournal:        readJournal,
+		ReadDecisionEvents: readDecisionAnsweredEvents,
 	}
+}
+
+// readDecisionAnsweredEvents returns the decision.answered events about
+// beadID, in seq order. Only those are read from the log, not all of it.
+func readDecisionAnsweredEvents(beadID string) ([]qmpEvent, error) {
+	snap, err := readEventLogSnapshotMatching(0, EventFilter{Kinds: []string{qmpEventDecisionAnswered}, Bead: beadID}, false)
+	if err != nil {
+		return nil, err
+	}
+	// An empty beadID is no filter to EventFilter; here it means events
+	// about no bead, as it always has.
+	return slices.DeleteFunc(snap.Events, func(ev qmpEvent) bool { return ev.Subject.Bead != beadID }), nil
 }
 
 func (e rpcSuspendEnv) now() time.Time {

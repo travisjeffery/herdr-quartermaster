@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -315,8 +316,15 @@ func TestStoreRestoreVerifyParityFailClosed(t *testing.T) {
 		if !strings.Contains(verr.Error(), "qm_core.tasks") || !strings.Contains(verr.Error(), "qm_core.memories") {
 			t.Fatalf("row_parity error %q did not report both qm_core.tasks and qm_core.memories", verr.Error())
 		}
-		if len(res.ParityMismatches) != 2 {
-			t.Fatalf("expected 2 ParityMismatches, got %+v", res.ParityMismatches)
+		// The two tables the fixture changed, and the event log: the task
+		// change between the backups raised a task.updated event of its own
+		// (migration 0012), so a swapped dump shows there too.
+		var tables []string
+		for _, m := range res.ParityMismatches {
+			tables = append(tables, m.Table)
+		}
+		if want := []string{"qm_core.events", "qm_core.memories", "qm_core.tasks"}; !slices.Equal(tables, want) {
+			t.Fatalf("ParityMismatches = %v, want %v: %+v", tables, want, res.ParityMismatches)
 		}
 	})
 

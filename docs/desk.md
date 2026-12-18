@@ -2,7 +2,7 @@
 
 `/desk` is one page for an operator whose agents run without waiting. Agents proceed on their own up to the autonomy level; the page is where you clear the few calls only you can make, see what is being worked on, and tell the desk agent what you want. Nothing navigates away: task detail, answers, notes, closing a task and changing its autonomy all happen in place.
 
-It renders no task data on the server. It reads `/desk.json` (every 20 seconds, with an ETag, and again when a desk turn ends), the task-updates feed (every minute), the live sessions stream, and `/desk/tasks/<id>.json` for the task in view. Every answer goes through the signed decision routes, the passkey binder and the autonomy endpoint. Routes, caching and the security boundary are in the [Desk Web UI reference](desk-web-ui.md).
+It renders no task data on the server. It reads `/desk.json` (with an ETag), the task-updates feed, the live sessions stream, and `/desk/tasks/<id>.json` for the task in view. One stream, `/desk/stream`, tells it when something changed, and it refetches then; it also re-reads `/desk.json` when a desk turn ends. Without the stream it polls `/desk.json` every 20 seconds and the feed every minute; with it, those polls drop to every 2 and 5 minutes as a safety net. Every answer goes through the signed decision routes, the passkey binder and the autonomy endpoint. Routes, caching and the security boundary are in the [Desk Web UI reference](desk-web-ui.md).
 
 ## Layout
 
