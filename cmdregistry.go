@@ -12,8 +12,9 @@ import (
 )
 
 // The command registry lets a file add a command, `quartermaster <name>`, or
-// a desk or coordinator subcommand, `quartermaster desk <name>`, without a
-// case in main.go, so features that add commands stay in their own files.
+// a desk, coordinator, tap or ticker subcommand, `quartermaster desk <name>`,
+// without a case in main.go, so features that add commands stay in their own
+// files.
 // main.go consults it after the Layer-2 operator fence (layer2fence.go), so
 // a registered command is refused --by <operator> under the exec layer
 // exactly as a built-in one is, and before its generic flag parsing, so a
@@ -47,6 +48,8 @@ type registeredCommand struct {
 const (
 	cmdParentDesk        = "desk"
 	cmdParentCoordinator = "coordinator"
+	cmdParentTap         = "tap"
+	cmdParentTicker      = "ticker"
 )
 
 // builtinCommands are the top-level commands main.go's run handles itself.
@@ -69,7 +72,7 @@ var commandNameRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 var (
 	cmdRegistryMu  sync.RWMutex
 	cmdRegistry    = map[string]registeredCommand{}
-	subcmdRegistry = map[string]map[string]registeredCommand{cmdParentDesk: {}, cmdParentCoordinator: {}}
+	subcmdRegistry = map[string]map[string]registeredCommand{cmdParentDesk: {}, cmdParentCoordinator: {}, cmdParentTap: {}, cmdParentTicker: {}}
 )
 
 // staticSubcommands is the subcommand map main.go and dispatch.go already
@@ -80,6 +83,10 @@ func staticSubcommands(parent string) map[string]bool {
 		return deskSubcommands
 	case cmdParentCoordinator:
 		return coordinatorSubcommands
+	case cmdParentTap:
+		return tapSubcommands
+	case cmdParentTicker:
+		return tickerSubcommands
 	}
 	return nil
 }
@@ -108,14 +115,14 @@ func registerCommand(c registeredCommand) {
 	cmdRegistry[c.Name] = c
 }
 
-// registerSubcommand adds `quartermaster <parent> <c.Name>` for parent desk
-// or coordinator. It panics on a bad parent, a bad or duplicate name, or a
-// name the parent already routes; call it from init.
+// registerSubcommand adds `quartermaster <parent> <c.Name>` for parent desk,
+// coordinator, tap or ticker. It panics on a bad parent, a bad or duplicate
+// name, or a name the parent already routes; call it from init.
 func registerSubcommand(parent string, c registeredCommand) {
 	checkRegisteredCommand(c)
 	static := staticSubcommands(parent)
 	if static == nil {
-		panic(fmt.Sprintf("cmdregistry: %q takes no registered subcommands (desk or coordinator)", parent))
+		panic(fmt.Sprintf("cmdregistry: %q takes no registered subcommands (desk, coordinator, tap or ticker)", parent))
 	}
 	cmdRegistryMu.Lock()
 	defer cmdRegistryMu.Unlock()

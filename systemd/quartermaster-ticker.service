@@ -1,0 +1,27 @@
+# Installed by `quartermaster ticker service install`, which also writes a
+# drop-in (quartermaster-ticker.service.d/quartermaster.conf) with the resolved
+# binary path, environment variables, and PATH.
+[Unit]
+Description=quartermaster: ticker (background automation loop)
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/commands.md#running-the-ticker-as-a-service
+After=quartermaster-postgres.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/quartermaster ticker run
+# Not after `quartermaster ticker stop`: the ticker exits 0 on SIGTERM.
+Restart=on-failure
+RestartSec=5s
+# The ticker starts workers that must outlive it: pi-rpc supervisors
+# (`rpc serve`), the background coordinator (`coordinator serve-exec`) and
+# headless agent sessions. They land in this unit's control group, and the
+# default KillMode=control-group would kill them all whenever the ticker stops
+# or restarts. Only the ticker itself is signalled.
+KillMode=process
+# A pass can sit in a slow bd, gh or herdr call before it sees SIGTERM.
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=default.target
