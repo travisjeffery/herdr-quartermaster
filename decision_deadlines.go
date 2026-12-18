@@ -13,10 +13,13 @@ import (
 // Optional decision deadlines ([decisions] deadline_hours, off by default).
 //
 // A needs_me question still open deadline_hours after it was asked is acted
-// on by the ticker, once per opening, with on_timeout:
+// on by the ticker, once per decision, with on_timeout:
 //
 //   - "park" snoozes the task for another deadline_hours with a reason, so
-//     the question leaves the queue until then (and comes back after);
+//     the question leaves the queue until then; when it comes back it
+//     waits as usual (a parked question is withdrawn and reopened by the
+//     reconcile, and a deadline fires once per decision, so it is never
+//     parked again in a loop);
 //   - "recommend" answers the worker's recommended option as the
 //     coordinator, but only when the question passes the needs_me gate at
 //     fire time (evaluateNeedsMeGate: structured, a recommendation, a
@@ -108,7 +111,7 @@ func openDeadlines(ctx context.Context, rt *pgRuntime, ids []string, d time.Dura
 		SELECT id, opened_at FROM qm_core.decisions
 		 WHERE id = ANY($1) AND state = 'open' AND kind = ANY($2)
 		   AND deadline_canceled_at IS NULL
-		   AND (deadline_fired_at IS NULL OR deadline_fired_at < opened_at)`, ids, decisionDeadlineKinds)
+		   AND deadline_fired_at IS NULL`, ids, decisionDeadlineKinds)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +130,8 @@ func openDeadlines(ctx context.Context, rt *pgRuntime, ids []string, d time.Dura
 
 // attachDecisionDeadlines puts the pending deadline on each action that has
 // one. It changes nothing when deadlines are off or there is no ledger.
+// A deadline fires once per decision ID: the same question asked again
+// has no second deadline.
 func (s *tapServer) attachDecisionDeadlines(ctx context.Context, c *Catchup) {
 	dc := s.fullCfg.Decisions
 	if c == nil || !dc.enabled() {
@@ -173,7 +178,7 @@ func dueDecisions(ctx context.Context, rt *pgRuntime, d time.Duration, now time.
 		SELECT id, task_id, kind, opened_at FROM qm_core.decisions
 		 WHERE state = 'open' AND kind = ANY($1) AND task_id IS NOT NULL
 		   AND deadline_canceled_at IS NULL
-		   AND (deadline_fired_at IS NULL OR deadline_fired_at < opened_at)
+		   AND deadline_fired_at IS NULL
 		   AND opened_at <= $2
 		 ORDER BY opened_at
 		 LIMIT 50`, decisionDeadlineKinds, now.Add(-d).UTC())
@@ -192,7 +197,7 @@ func dueDecisions(ctx context.Context, rt *pgRuntime, d time.Duration, now time.
 	return out, rows.Err()
 }
 
-// markDeadlineFired records what a deadline did, once per opening.
+// markDeadlineFired records what a deadline did, once per decision.
 func markDeadlineFired(ctx context.Context, rt *pgRuntime, id, outcome string, now time.Time) error {
 	_, err := rt.appDB.Pool().Exec(ctx, `
 		UPDATE qm_core.decisions SET deadline_fired_at = $2, deadline_outcome = $3

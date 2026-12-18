@@ -3,9 +3,8 @@
 -- operator canceled the deadline for it.
 --
 -- Executed under SET LOCAL ROLE qm_owner. A deadline fires at most once per
--- opening: a decision reopened after its deadline fired (opened_at later
--- than deadline_fired_at) has a new deadline. These columns change no state,
--- so they raise no event.
+-- decision (deadline_fired_at stays set when a decision is withdrawn and
+-- reopened). These columns change no state, so they raise no event.
 
 ALTER TABLE qm_core.decisions
     ADD COLUMN IF NOT EXISTS deadline_fired_at    TIMESTAMPTZ,

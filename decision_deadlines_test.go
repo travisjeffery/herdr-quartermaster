@@ -239,3 +239,26 @@ func TestDeskCancelsADecisionDeadline(t *testing.T) {
 		t.Fatalf("a canceled deadline fired: %d", n)
 	}
 }
+
+// A parked question comes back as the same decision, withdrawn and reopened
+// by the reconcile; its deadline does not fire again.
+func TestDecisionDeadlineFiresOncePerDecision(t *testing.T) {
+	fx := newDeadlineFixture(t, deadlineQuestion)
+	env := fx.env(decisionTimeoutPark)
+	if n := fx.run(t, env); n != 1 {
+		t.Fatalf("fired %d", n)
+	}
+	q, _ := parseNeedsMeQuestion(deadlineQuestion)
+	open := []openDecision{{ID: fx.id, Kind: decisionKindDecide, Task: fx.f.bead.ID, Subject: q.Hash, Class: 1}}
+	ctx := context.Background()
+	if _, w, err := reconcileDecisions(ctx, fx.rt, nil, true, fx.now.Add(-25*time.Hour)); err != nil || w != 1 {
+		t.Fatalf("withdraw: %d %v", w, err)
+	}
+	if o, _, err := reconcileDecisions(ctx, fx.rt, open, true, fx.now.Add(-25*time.Hour)); err != nil || o != 1 {
+		t.Fatalf("reopen: %d %v", o, err)
+	}
+	delete(fx.snoozed, fx.f.bead.ID)
+	if n := fx.run(t, env); n != 0 || len(fx.snoozed) != 0 {
+		t.Fatalf("fired again after reopening: %d", n)
+	}
+}

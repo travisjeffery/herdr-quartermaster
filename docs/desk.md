@@ -45,12 +45,12 @@ Every decision has a stable ID (`dec-<12hex>`), derived from the installation, i
 
 ### Decision deadlines
 
-Off by default. With `[decisions] deadline_hours = N` (PostgreSQL store), a needs_me question still open N hours after the ledger opened it is acted on once by the ticker:
+Off by default. With `[decisions] deadline_hours = N` (PostgreSQL store), a needs_me question still open N hours after the ledger opened it is acted on once by the ticker (once per decision: a parked question that comes back, or the same question asked again, then waits as usual):
 
-- `on_timeout = "park"` (the default) snoozes the task for another N hours with the reason `decision deadline`, so the question leaves the queue and comes back after.
+- `on_timeout = "park"` (the default) snoozes the task for another N hours with the reason `decision deadline`, so the question leaves the queue and comes back after it.
 - `on_timeout = "recommend"` answers the worker's recommended option as the coordinator, with an `AUTO:` note saying it fired on a decision deadline, but only when the question passes the same gate a coordinator answer does at that moment: a structured question with a recommendation and a `CLASS`, not CRITICAL, not a `RUN:` command, not passkey-required, class 7 or lower and within the task's effective level. Any other question keeps waiting. **Enabling `recommend` reverses "a wait is a state, not a timeout"** ([coordinator API](design/coordinator-api.md)) for the questions it covers.
 
-The page shows a pending deadline on the decision (`parks at 15:00`, `takes 2 (Retry it) at 15:00`; `catchup.actions[].deadline` in the snapshot), and **Cancel the deadline on this decision** in the palette (`POST /desk/decisions/<id>/deadline` `{"action":"cancel"}`, same guards as the other desk mutations) makes that decision wait as it would with deadlines off. A question asked again gets a new deadline. Approval prompts, plans, proposals, merges and delegation results have none.
+The page shows a pending deadline on the decision (`parks at 15:00`, `takes 2 (Retry it) at 15:00`; `catchup.actions[].deadline` in the snapshot), and **Cancel the deadline on this decision** in the palette (`POST /desk/decisions/<id>/deadline` `{"action":"cancel"}`, same guards as the other desk mutations) makes that decision wait as it would with deadlines off. A question asked again in other words is a new decision with its own deadline. Approval prompts, plans, proposals, merges and delegation results have none.
 
 ## Working with a task
 
