@@ -314,7 +314,7 @@ func storeBaseBackupCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store basebackup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	var o storeBaseBackupOptions
 	fs.BoolVar(&o.AllowSameDevice, "allow-same-device", false, "allow a backup or archive dir on PGDATA's device (manifest records media_loss_protected=false)")
 	fs.DurationVar(&o.Wait, "wait", storeBaseBackupDefaultWait, "how long to wait for the backup's WAL to reach the archive")
@@ -606,7 +606,7 @@ func storeRecoverCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store recover", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	var o storeRecoverOptions
 	fs.StringVar(&o.Base, "base", "", "base backup id (or directory); default: the newest that fits the target")
 	fs.StringVar(&o.TargetLSN, "target-lsn", "", "recover through this LSN (recovery_target_lsn, inclusive)")

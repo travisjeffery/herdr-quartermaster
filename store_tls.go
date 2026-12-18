@@ -1015,7 +1015,7 @@ func storeTLSEnableCmd(e storeOpsEnv, args []string) error {
 	var listen, names stringListFlag
 	var noReload, asJSON bool
 	done, err := storeTLSFlags(e, "enable", args, func(fs *flag.FlagSet) {
-		bindStorePathFlags(fs, &pf)
+		bindStorePathFlags(fs, &pf, e.Cfg.Store)
 		fs.Var(&listen, "listen", "Tailnet IP address to listen on (repeatable or comma-separated; default: tailscale ip)")
 		fs.Var(&names, "server-name", "DNS name clients may dial, such as the MagicDNS name (repeatable)")
 		fs.BoolVar(&noReload, "no-reload", false, "write files without reloading the running store")
@@ -1170,7 +1170,7 @@ func storeTLSIssueCmd(e storeOpsEnv, args []string) error {
 	var o storeTLSIssueOptions
 	var asJSON bool
 	done, err := storeTLSFlags(e, "issue", args, func(fs *flag.FlagSet) {
-		bindStorePathFlags(fs, &pf)
+		bindStorePathFlags(fs, &pf, e.Cfg.Store)
 		fs.StringVar(&o.Host, "host", "", "the [hosts.<name>] host the certificate is for")
 		fs.StringVar(&o.Out, "out", "", "new or empty directory to write the host's bundle into")
 		fs.StringVar(&o.CSR, "csr", "", "PEM certificate request made on the host (its key stays there)")
@@ -1354,7 +1354,7 @@ func storeTLSRevokeCmd(e storeOpsEnv, args []string) error {
 	var host, serial string
 	var noReload, asJSON bool
 	done, err := storeTLSFlags(e, "revoke", args, func(fs *flag.FlagSet) {
-		bindStorePathFlags(fs, &pf)
+		bindStorePathFlags(fs, &pf, e.Cfg.Store)
 		fs.StringVar(&host, "host", "", "the host whose certificates to revoke")
 		fs.StringVar(&serial, "serial", "", "revoke only this certificate (decimal serial, from status)")
 		fs.BoolVar(&noReload, "no-reload", false, "write files without reloading the running store")
@@ -1473,7 +1473,7 @@ func storeTLSRefreshCRLCmd(e storeOpsEnv, args []string) error {
 	var pf storePathFlags
 	var noReload, asJSON bool
 	done, err := storeTLSFlags(e, "refresh-crl", args, func(fs *flag.FlagSet) {
-		bindStorePathFlags(fs, &pf)
+		bindStorePathFlags(fs, &pf, e.Cfg.Store)
 		fs.BoolVar(&noReload, "no-reload", false, "write files without reloading the running store")
 		fs.BoolVar(&asJSON, "json", false, "emit JSON output")
 	})
@@ -1525,7 +1525,7 @@ func storeTLSDisableCmd(e storeOpsEnv, args []string) error {
 	var pf storePathFlags
 	var noReload, asJSON bool
 	done, err := storeTLSFlags(e, "disable", args, func(fs *flag.FlagSet) {
-		bindStorePathFlags(fs, &pf)
+		bindStorePathFlags(fs, &pf, e.Cfg.Store)
 		fs.BoolVar(&noReload, "no-reload", false, "write files without reloading the running store")
 		fs.BoolVar(&asJSON, "json", false, "emit JSON output")
 	})
@@ -1593,7 +1593,7 @@ func storeTLSStatusCmd(e storeOpsEnv, args []string) error {
 	var pf storePathFlags
 	var asJSON bool
 	done, err := storeTLSFlags(e, "status", args, func(fs *flag.FlagSet) {
-		bindStorePathFlags(fs, &pf)
+		bindStorePathFlags(fs, &pf, e.Cfg.Store)
 		fs.BoolVar(&asJSON, "json", false, "emit JSON output")
 	})
 	if done || err != nil {

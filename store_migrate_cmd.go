@@ -23,7 +23,7 @@ func storeMigrateCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store migrate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var pf storePathFlags
-	bindStorePathFlags(fs, &pf)
+	bindStorePathFlags(fs, &pf, e.Cfg.Store)
 	userFlag := fs.String("user", "", "explicit PostgreSQL connection role")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 	haveBackup := fs.Bool("i-have-a-backup", false, "apply the plain-store migration (11) without a recent store backup in the backup dir")
