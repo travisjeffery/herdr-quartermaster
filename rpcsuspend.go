@@ -13,8 +13,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/travisjeffery/herdr-quartermaster/internal/waitauthority"
 )
 
 const (
@@ -121,10 +119,13 @@ type rpcSuspendInspection struct {
 // rpcInboxReceiptEnvelope is the typed JSON envelope for answered decision or
 // obligation resolution receipts dropped into inbox/receipts/.
 type rpcInboxReceiptEnvelope struct {
-	Kind       string                          `json:"kind,omitempty"`
-	BeadID     string                          `json:"bead_id,omitempty"`
-	Receipt    *waitauthority.ReceiptRecord    `json:"receipt,omitempty"`
-	Obligation *waitauthority.ObligationRecord `json:"obligation,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+	BeadID string `json:"bead_id,omitempty"`
+	// Receipt and Obligation held receipt records of the retired
+	// authoritative_v2 authority. They are only detected, so a file carrying
+	// one is refused rather than read as a legacy receipt.
+	Receipt    json.RawMessage `json:"receipt,omitempty"`
+	Obligation json.RawMessage `json:"obligation,omitempty"`
 
 	// Legacy Beads-only fields (never accepted for V2-Auth DecisionID waits).
 	WaitQuestionHash string    `json:"wait_question_hash,omitempty"`
@@ -140,10 +141,12 @@ type rpcInboxReceiptEnvelope struct {
 // authoritative snapshot, inbox receipt file, sequenced event log, journal, or
 // bead note before strict validation.
 type rpcWaitReceipt struct {
-	Source              string                          `json:"source,omitempty"`
-	File                string                          `json:"file,omitempty"`
-	AuthorityReceipt    *waitauthority.ReceiptRecord    `json:"receipt,omitempty"`
-	AuthorityObligation *waitauthority.ObligationRecord `json:"obligation,omitempty"`
+	Source string `json:"source,omitempty"`
+	File   string `json:"file,omitempty"`
+	// AuthorityRecord marks a receipt or obligation record of the retired
+	// authoritative_v2 authority, which no wait accepts.
+	AuthorityRecord bool   `json:"-"`
+	authorityBeadID string `json:"-"`
 
 	BeadID           string    `json:"bead_id,omitempty"`
 	WaitQuestionHash string    `json:"wait_question_hash,omitempty"`
@@ -174,15 +177,6 @@ type rpcWaitBoundary struct {
 	ClassN           int
 	PendingRun       bool
 	RunCommand       string
-	ObligationIDs    []string
-	BeadIncarnation  int
-	DecisionID       string
-	DecisionRev      int
-	AuthDigest       string
-	TargetRef        string
-	InstallationID   string
-	HistoryLineage   string
-	Epoch            uint64
 }
 
 // rpcSuspendEnv holds read-only and lifecycle dependencies for hibernation and
@@ -194,7 +188,6 @@ type rpcSuspendEnv struct {
 	Start              func(id string) error
 	Now                func() time.Time
 	Timeout            time.Duration
-	AuthoritySnapshot  func() *waitauthority.StateSnapshot
 	InboxReceiptsDir   string
 	ReadJournal        func(since time.Time) ([]journalRecord, error)
 	ReadDecisionEvents func(beadID string) ([]qmpEvent, error)
@@ -257,13 +250,6 @@ func (e rpcSuspendEnv) receiptsDir() string {
 		return e.InboxReceiptsDir
 	}
 	return filepath.Join(inboxDir(), "receipts")
-}
-
-func (e rpcSuspendEnv) authoritySnap() *waitauthority.StateSnapshot {
-	if e.AuthoritySnapshot != nil {
-		return e.AuthoritySnapshot()
-	}
-	return nil
 }
 
 func rpcSuspendPath(id string) string     { return filepath.Join(rpcDir(id), "suspend.json") }
@@ -336,19 +322,6 @@ func rpcSuspendStatus(id string) (rpcSuspendInspection, error) {
 	return out, nil
 }
 
-// rpcWriteInboxReceipt atomically writes a typed receipt envelope to dir
-// (creating it with 0700 permissions if absent) and returns its filename.
-func rpcWriteInboxReceipt(dir string, env rpcInboxReceiptEnvelope) (string, error) {
-	if err := rpcPrivateDir(dir); err != nil {
-		return "", err
-	}
-	name := "rcpt-" + rpcID() + ".json"
-	if err := rpcSave(filepath.Join(dir, name), env); err != nil {
-		return "", err
-	}
-	return name, nil
-}
-
 func rpcValidateSuspendedIdentity(id string, susp rpcSuspendRecord, prev rpcStatus) error {
 	if susp.Version != rpcSuspendVersion || susp.BeadID != id || susp.SessionID == "" || susp.SessionPath == "" || susp.WaitQuestionHash == "" || susp.StopGeneration == "" {
 		return errors.New("corrupt or incomplete suspend metadata; inspect suspend.json before resuming")
@@ -398,55 +371,11 @@ func rpcValidateSuspendForServe(id string, prev rpcStatus) error {
 	}
 }
 
-// rpcExtractWaitBoundary inspects a live needs_me bead and optional authority
-// snapshot to derive an immutable wait fingerprint without mutating any state.
-func rpcExtractWaitBoundary(b Bead, snap *waitauthority.StateSnapshot) (rpcWaitBoundary, error) {
+// rpcExtractWaitBoundary inspects a live needs_me bead to derive an
+// immutable wait fingerprint without mutating any state.
+func rpcExtractWaitBoundary(b Bead) (rpcWaitBoundary, error) {
 	if b.Status != StatusNeedsMe {
 		return rpcWaitBoundary{}, fmt.Errorf("bead %s is %s, not needs_me; hibernation requires a needs_me wait boundary", b.ID, b.Status)
-	}
-
-	var (
-		openDec     *waitauthority.DecisionRecord
-		pendingObls []string
-		beadInc     int
-		instID      string
-		lineage     string
-		epoch       uint64
-	)
-
-	if snap != nil {
-		if snap.Meta.Barrier != waitauthority.BarrierActive {
-			return rpcWaitBoundary{}, fmt.Errorf("authority barrier is %s; refusing hibernation fail-closed", snap.Meta.Barrier)
-		}
-		instID = snap.Meta.InstallationID
-		lineage = snap.Meta.HistoryLineage
-		epoch = snap.Meta.Epoch
-		if br, ok := snap.Beads[b.ID]; ok {
-			if !waitauthority.IsActiveStatus(br.Status) {
-				return rpcWaitBoundary{}, fmt.Errorf("authority bead %s is %s, not active", b.ID, br.Status)
-			}
-			beadInc = br.Incarnation
-		}
-		for _, dec := range snap.Decisions {
-			if dec.BeadID == b.ID && dec.State == waitauthority.DecisionOpen {
-				if openDec != nil {
-					return rpcWaitBoundary{}, fmt.Errorf("multiple open authority decisions on %s (%s@%d and %s@%d); refusing ambiguous hibernation", b.ID, openDec.DecisionID, openDec.Rev, dec.DecisionID, dec.Rev)
-				}
-				openDec = dec
-			}
-		}
-		if openDec != nil {
-			if openDec.AuthDigest == "" {
-				return rpcWaitBoundary{}, fmt.Errorf("open authority decision %s@%d has empty auth_digest", openDec.DecisionID, openDec.Rev)
-			}
-			if openDec.BeadIncarnation > 0 {
-				beadInc = openDec.BeadIncarnation
-			}
-		}
-		pendingObls = snap.PendingObligationsForBead(b.ID)
-		if openDec == nil && len(pendingObls) == 0 && snap.Meta.Mode == waitauthority.AuthorityGradeAuthoritativeV2 {
-			return rpcWaitBoundary{}, fmt.Errorf("authority snapshot in %s mode has no open decision or pending obligation for %s; refusing legacy downgrade", snap.Meta.Mode, b.ID)
-		}
 	}
 
 	afterLines := linesAfterAnswer(noteLines(b.Notes))
@@ -464,7 +393,7 @@ func rpcExtractWaitBoundary(b Bead, snap *waitauthority.StateSnapshot) (rpcWaitB
 	}
 
 	pendingRunNote := hasPendingRun(b.Notes)
-	pendingRun := pendingRunNote || len(pendingObls) > 0
+	pendingRun := pendingRunNote
 	runCmd := pendingCommand(b.Notes)
 	if runCmd == "" && pendingRunNote {
 		for i := len(afterLines) - 1; i >= 0; i-- {
@@ -493,37 +422,7 @@ func rpcExtractWaitBoundary(b Bead, snap *waitauthority.StateSnapshot) (rpcWaitB
 		}
 	}
 
-	var (
-		decisionID  string
-		decisionRev int
-		authDigest  string
-		targetRef   string
-		decHuman    bool
-	)
-	if openDec != nil {
-		decisionID = openDec.DecisionID
-		decisionRev = openDec.Rev
-		authDigest = openDec.AuthDigest
-		targetRef = openDec.TargetRef
-		if openDec.Critical || (openDec.Terms != nil && openDec.Terms.Policy.Critical) {
-			critical = true
-		}
-		effClass := openDec.Class
-		if openDec.Terms != nil {
-			effClass = max(effClass, int(openDec.Terms.ClassAndCounts.StatedClass), int(openDec.Terms.ClassAndCounts.ComputedFloorClass))
-			if openDec.Terms.Policy.HumanOnly || openDec.Terms.Policy.Critical || openDec.Terms.ActorBinding.ChannelScope == "operator_only" {
-				decHuman = true
-			}
-		}
-		if effClass > classN {
-			classN = effClass
-		}
-		if openDec.HumanOnly || openDec.Critical || effClass > maxStanding {
-			decHuman = true
-		}
-	}
-
-	humanOnly := decHuman || critical || pendingRun || classN < 0 || classN > maxStanding || (openDec == nil && !hasStruct)
+	humanOnly := critical || pendingRun || classN < 0 || classN > maxStanding || !hasStruct
 
 	var (
 		waitKind         string
@@ -537,25 +436,9 @@ func rpcExtractWaitBoundary(b Bead, snap *waitauthority.StateSnapshot) (rpcWaitB
 	}
 
 	switch {
-	case openDec != nil:
-		waitKind = rpcWaitKindDecisionV2
-		waitQuestionHash = openDec.AuthDigest
 	case pendingRun:
 		waitKind = rpcWaitKindRunCommand
-		if askedHash != "" {
-			waitQuestionHash = askedHash
-		} else if len(pendingObls) > 0 && snap != nil {
-			h := sha256.New()
-			for _, oid := range pendingObls {
-				_, _ = h.Write([]byte(oid))
-				_, _ = h.Write([]byte{0})
-				if obl, ok := snap.Obligations[oid]; ok {
-					_, _ = h.Write([]byte(obl.CommandDigest))
-				}
-				_, _ = h.Write([]byte{'\n'})
-			}
-			waitQuestionHash = hex.EncodeToString(h.Sum(nil))[:16]
-		}
+		waitQuestionHash = askedHash
 	case hasStruct:
 		waitKind = rpcWaitKindQuestion
 		waitQuestionHash = qStruct.Hash
@@ -581,15 +464,6 @@ func rpcExtractWaitBoundary(b Bead, snap *waitauthority.StateSnapshot) (rpcWaitB
 		ClassN:           classN,
 		PendingRun:       pendingRun,
 		RunCommand:       runCmd,
-		ObligationIDs:    pendingObls,
-		BeadIncarnation:  beadInc,
-		DecisionID:       decisionID,
-		DecisionRev:      decisionRev,
-		AuthDigest:       authDigest,
-		TargetRef:        targetRef,
-		InstallationID:   instID,
-		HistoryLineage:   lineage,
-		Epoch:            epoch,
 	}, nil
 }
 
@@ -617,7 +491,7 @@ func rpcSuspend(env rpcSuspendEnv, id string) (*rpcSuspendRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	wb, err := rpcExtractWaitBoundary(b, env.authoritySnap())
+	wb, err := rpcExtractWaitBoundary(b)
 	if err != nil {
 		return nil, err
 	}
@@ -686,16 +560,7 @@ func rpcSuspend(env rpcSuspendEnv, id string) (*rpcSuspendRecord, error) {
 		ClassN:            wb.ClassN,
 		PendingRun:        wb.PendingRun,
 		RunCommand:        wb.RunCommand,
-		ObligationIDs:     wb.ObligationIDs,
-		BeadIncarnation:   wb.BeadIncarnation,
 		WaitNoteLineCount: len(noteLines(b.Notes)),
-		DecisionID:        wb.DecisionID,
-		DecisionRev:       wb.DecisionRev,
-		AuthDigest:        wb.AuthDigest,
-		TargetRef:         wb.TargetRef,
-		InstallationID:    wb.InstallationID,
-		HistoryLineage:    wb.HistoryLineage,
-		Epoch:             wb.Epoch,
 		StopGeneration:    st.Generation,
 		StopSeq:           st.Seq,
 	}
@@ -765,303 +630,11 @@ func rpcTimePtrEqual(a, b *time.Time) bool {
 	return a.UTC().Equal(b.UTC())
 }
 
-func rpcActorPtrEqual(a, b *waitauthority.Actor) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func rpcValidateV2AuthReceipt(
-	susp rpcSuspendRecord,
-	snap *waitauthority.StateSnapshot,
-	ar *waitauthority.ReceiptRecord,
-	now time.Time,
-) (rpcVerifiedReceipt, error) {
-	if ar == nil {
-		return rpcVerifiedReceipt{}, errors.New("missing authoritative wait receipt")
-	}
-	if strings.TrimSpace(ar.ReceiptID) == "" {
-		return rpcVerifiedReceipt{}, errors.New("authority receipt missing receipt_id")
-	}
-	if ar.BeadID != susp.BeadID {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt bead %q does not match suspended bead %q", ar.BeadID, susp.BeadID)
-	}
-	if susp.BeadIncarnation > 0 && ar.BeadIncarnation != susp.BeadIncarnation {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt bead incarnation %d does not match suspended incarnation %d", ar.BeadIncarnation, susp.BeadIncarnation)
-	}
-	if susp.InstallationID != "" && ar.InstallationID != susp.InstallationID {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt installation_id %q does not match suspended %q", ar.InstallationID, susp.InstallationID)
-	}
-	if susp.HistoryLineage != "" && ar.HistoryLineage != susp.HistoryLineage {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt history_lineage %q does not match suspended %q", ar.HistoryLineage, susp.HistoryLineage)
-	}
-	if susp.Epoch > 0 && ar.Epoch != susp.Epoch {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt epoch %d does not match suspended epoch %d", ar.Epoch, susp.Epoch)
-	}
-	if susp.DecisionID != "" {
-		if ar.DecisionID != susp.DecisionID || ar.Rev != susp.DecisionRev {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt decision %s@%d does not match suspended wait %s@%d", ar.DecisionID, ar.Rev, susp.DecisionID, susp.DecisionRev)
-		}
-	}
-	if susp.AuthDigest != "" {
-		if ar.AuthDigest == "" || ar.AuthDigest != susp.AuthDigest {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt auth_digest %q does not match suspended %q", ar.AuthDigest, susp.AuthDigest)
-		}
-	} else if susp.WaitQuestionHash != "" && ar.AuthDigest != susp.WaitQuestionHash {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt auth_digest %q does not match suspended wait_question_hash %q", ar.AuthDigest, susp.WaitQuestionHash)
-	}
-	if susp.TargetRef != "" && ar.TargetRef != susp.TargetRef {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt target_ref %q does not match suspended %q", ar.TargetRef, susp.TargetRef)
-	}
-	if ar.Disposition != "answer" && ar.Disposition != "workflow_approve" {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s disposition %q is not an answered wait resolution", ar.ReceiptID, ar.Disposition)
-	}
-	// Strict expiry inequality (now < use_until); equality at expiry is refused.
-	if ar.UseUntil != nil && !now.Before(*ar.UseUntil) {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s expired at %s", ar.ReceiptID, ar.UseUntil.UTC().Format(time.RFC3339))
-	}
-
-	// Closed choice_tag and payload pairing checks.
-	switch ar.ChoiceTag {
-	case "option":
-		if ar.OptionID == nil || !waitauthority.ValidateOptionID(*ar.OptionID) {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s choice_tag=option requires valid option_id", ar.ReceiptID)
-		}
-		if ar.OptionOrTextDigest == nil || *ar.OptionOrTextDigest != *ar.OptionID {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s option_id_or_text_digest mismatch", ar.ReceiptID)
-		}
-		if ar.CommentPresent || (ar.CommentText != nil && *ar.CommentText != "") || ar.CommentDigest != nil {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s choice_tag=option forbids comment fields", ar.ReceiptID)
-		}
-	case "option_with_comment":
-		if ar.OptionID == nil || !waitauthority.ValidateOptionID(*ar.OptionID) {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s choice_tag=option_with_comment requires valid option_id", ar.ReceiptID)
-		}
-		if ar.OptionOrTextDigest == nil || *ar.OptionOrTextDigest != *ar.OptionID {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s option_id_or_text_digest mismatch", ar.ReceiptID)
-		}
-		if !ar.CommentPresent || ar.CommentText == nil || strings.TrimSpace(*ar.CommentText) == "" {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s choice_tag=option_with_comment requires non-blank comment", ar.ReceiptID)
-		}
-		if ar.CommentDigest == nil || *ar.CommentDigest != waitauthority.SHA256Digest([]byte(*ar.CommentText)) {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s comment_digest does not match comment_text", ar.ReceiptID)
-		}
-	case "free_text":
-		if ar.OptionID != nil {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s choice_tag=free_text forbids option_id", ar.ReceiptID)
-		}
-		if ar.CommentPresent || (ar.CommentText != nil && *ar.CommentText != "") || ar.CommentDigest != nil {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s choice_tag=free_text forbids comment fields", ar.ReceiptID)
-		}
-		if ar.OptionOrTextDigest == nil || !waitauthority.ValidateSHA256Digest(*ar.OptionOrTextDigest) {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s choice_tag=free_text requires sha256 option_id_or_text_digest", ar.ReceiptID)
-		}
-	default:
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s has unsupported choice_tag %q", ar.ReceiptID, ar.ChoiceTag)
-	}
-
-	requireHuman := susp.HumanOnly || susp.Critical || susp.ClassN > maxStanding || susp.ClassN < 0
-
-	if snap != nil {
-		dec, ok := snap.Decisions[waitauthority.DecisionKey(ar.DecisionID, ar.Rev)]
-		if !ok {
-			return rpcVerifiedReceipt{}, fmt.Errorf("decision %s@%d absent from authority snapshot", ar.DecisionID, ar.Rev)
-		}
-		if dec.BeadID != susp.BeadID {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority decision %s@%d belongs to %s, not %s", ar.DecisionID, ar.Rev, dec.BeadID, susp.BeadID)
-		}
-		if dec.State != waitauthority.DecisionAnswered {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority decision %s@%d is %s, not answered", ar.DecisionID, ar.Rev, dec.State)
-		}
-		if dec.ReceiptID != ar.ReceiptID {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority decision %s@%d bound to receipt %q, not %q", ar.DecisionID, ar.Rev, dec.ReceiptID, ar.ReceiptID)
-		}
-		if dec.AuthDigest != ar.AuthDigest {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority decision %s@%d auth_digest mismatch", ar.DecisionID, ar.Rev)
-		}
-		stored, ok := snap.Receipts[ar.ReceiptID]
-		if !ok {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s absent from authority snapshot", ar.ReceiptID)
-		}
-		if stored.ReceiptID != ar.ReceiptID ||
-			stored.InstallationID != ar.InstallationID ||
-			stored.HistoryLineage != ar.HistoryLineage ||
-			stored.Epoch != ar.Epoch ||
-			stored.DecisionID != ar.DecisionID ||
-			stored.Rev != ar.Rev ||
-			stored.BeadID != ar.BeadID ||
-			stored.BeadIncarnation != ar.BeadIncarnation ||
-			stored.TargetRef != ar.TargetRef ||
-			stored.AuthDigest != ar.AuthDigest ||
-			stored.Disposition != ar.Disposition ||
-			stored.ChoiceTag != ar.ChoiceTag ||
-			!rpcPtrEqual(stored.OptionID, ar.OptionID) ||
-			!rpcPtrEqual(stored.OptionOrTextDigest, ar.OptionOrTextDigest) ||
-			stored.CommentPresent != ar.CommentPresent ||
-			!rpcPtrEqual(stored.CommentText, ar.CommentText) ||
-			!rpcPtrEqual(stored.CommentDigest, ar.CommentDigest) ||
-			!rpcTimePtrEqual(stored.UseUntil, ar.UseUntil) ||
-			stored.AuthMode != ar.AuthMode ||
-			stored.Chooser != ar.Chooser {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s does not match authoritative snapshot record", ar.ReceiptID)
-		}
-		if stored.UseUntil != nil && !now.Before(*stored.UseUntil) {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s expired at %s", ar.ReceiptID, stored.UseUntil.UTC().Format(time.RFC3339))
-		}
-
-		// Defense-in-depth text mode, option membership, and human-only checks.
-		switch dec.AllowedTextMode {
-		case "none":
-			if ar.ChoiceTag == "free_text" || ar.ChoiceTag == "option_with_comment" {
-				return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s violates decision allowed_text_mode=none", ar.ReceiptID)
-			}
-		case "comment_only":
-			if ar.ChoiceTag == "free_text" {
-				return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s violates decision allowed_text_mode=comment_only", ar.ReceiptID)
-			}
-		case "free_text_only":
-			if ar.ChoiceTag != "free_text" {
-				return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s violates decision allowed_text_mode=free_text_only", ar.ReceiptID)
-			}
-		}
-		if dec.Terms != nil && (ar.ChoiceTag == "option" || ar.ChoiceTag == "option_with_comment") {
-			found := false
-			for i := range dec.Terms.Options {
-				if dec.Terms.Options[i].OptionID == *ar.OptionID {
-					if dec.Terms.Options[i].ActionKind == "close" {
-						return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s option %q has forbidden close action", ar.ReceiptID, *ar.OptionID)
-					}
-					if dec.Terms.Options[i].ActionClass > maxStanding || dec.Terms.Options[i].ActionClass > dec.Terms.Policy.AutonomyLevelCeiling {
-						requireHuman = true
-					}
-					found = true
-					break
-				}
-			}
-			if !found {
-				return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s option %q is not defined on decision %s@%d", ar.ReceiptID, *ar.OptionID, ar.DecisionID, ar.Rev)
-			}
-		}
-		if dec.HumanOnly || dec.Critical || dec.Class > maxStanding ||
-			(dec.Terms != nil && (dec.Terms.Policy.HumanOnly || dec.Terms.Policy.Critical ||
-				dec.Terms.ActorBinding.ChannelScope == "operator_only" ||
-				dec.Terms.ClassAndCounts.StatedClass > maxStanding ||
-				dec.Terms.ClassAndCounts.ComputedFloorClass > maxStanding)) {
-			requireHuman = true
-		}
-	}
-
-	if strings.TrimSpace(ar.Chooser.Name) == "" {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s missing chooser name", ar.ReceiptID)
-	}
-	switch ar.Chooser.Attestation.Level {
-	case waitauthority.AttestClaimed, waitauthority.AttestUnknown, "":
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s has untrusted attestation level %q", ar.ReceiptID, ar.Chooser.Attestation.Level)
-	}
-	if ar.AuthMode == waitauthority.AuthModeDialAuto && ar.ChoiceTag != "option" {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s dial_auto auth_mode requires choice_tag=option, got %q", ar.ReceiptID, ar.ChoiceTag)
-	}
-	if requireHuman {
-		switch ar.AuthMode {
-		case waitauthority.AuthModeHumanReceipt, waitauthority.AuthModeOperatorAttested:
-		default:
-			return rpcVerifiedReceipt{}, fmt.Errorf("human-only/critical wait requires human operator receipt, got auth_mode=%q", ar.AuthMode)
-		}
-		switch ar.Chooser.Attestation.Level {
-		case waitauthority.AttestOperatorCapability, waitauthority.AttestDevice:
-		default:
-			return rpcVerifiedReceipt{}, fmt.Errorf("human-only/critical wait requires operator/device attestation, got %q", ar.Chooser.Attestation.Level)
-		}
-	} else {
-		switch ar.AuthMode {
-		case waitauthority.AuthModeHumanReceipt, waitauthority.AuthModeOperatorAttested, waitauthority.AuthModeDialAuto:
-		default:
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s has unacceptable auth_mode %q", ar.ReceiptID, ar.AuthMode)
-		}
-		switch ar.Chooser.Attestation.Level {
-		case waitauthority.AttestOperatorCapability, waitauthority.AttestDevice, waitauthority.AttestAgent, waitauthority.AttestSystem:
-		default:
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt %s has unacceptable attestation level %q", ar.ReceiptID, ar.Chooser.Attestation.Level)
-		}
-	}
-
-	hashInput := fmt.Sprintf("v2|%s|%s|%d|%s|%d|%s|%s|%s|%s|%s|%s",
-		ar.InstallationID, ar.HistoryLineage, ar.Epoch,
-		ar.DecisionID, ar.Rev, ar.AuthDigest, ar.ReceiptID,
-		ar.Disposition, ar.ChoiceTag,
-		rpcDeref(ar.OptionOrTextDigest), rpcDeref(ar.CommentDigest))
-	rcptHash := fmt.Sprintf("%x", sha256.Sum256([]byte(hashInput)))
-	reqID := rpcWakeRequestID(susp.BeadID, susp.StopGeneration, susp.WaitQuestionHash, ar.ReceiptID)
-
-	var b strings.Builder
-	b.WriteString("[quartermaster: wait receipt resumed saved session]\n")
-	fmt.Fprintf(&b, "Decision: %s@%d (auth_digest: %s)\n", ar.DecisionID, ar.Rev, ar.AuthDigest)
-	fmt.Fprintf(&b, "Receipt: %s (disposition: %s, auth_mode: %s, chooser: %s [%s/%s])\n",
-		ar.ReceiptID, ar.Disposition, ar.AuthMode, ar.Chooser.Name, ar.Chooser.Attestation.Level, ar.Chooser.Attestation.Via)
-	switch ar.ChoiceTag {
-	case "option":
-		fmt.Fprintf(&b, "Choice (option): %s\n", *ar.OptionID)
-	case "option_with_comment":
-		fmt.Fprintf(&b, "Choice (option_with_comment): %s\nComment: %s\n", *ar.OptionID, *ar.CommentText)
-	case "free_text":
-		fmt.Fprintf(&b, "Choice (free_text): digest %s\n", *ar.OptionOrTextDigest)
-	}
-	if ar.UseUntil != nil {
-		fmt.Fprintf(&b, "Use-Until: %s\n", ar.UseUntil.UTC().Format(time.RFC3339))
-	}
-	b.WriteString("Your saved session was resumed from a needs_me wait boundary without replaying prior turns. Inspect your bead and workspace state, verify any remaining gates or obligations, and continue with this receipt.")
-
-	return rpcVerifiedReceipt{
-		ReceiptID:   ar.ReceiptID,
-		ReceiptHash: rcptHash,
-		RequestID:   reqID,
-		PromptText:  b.String(),
-	}, nil
-}
-
 func rpcDeref(p *string) string {
 	if p == nil {
 		return ""
 	}
 	return *p
-}
-
-func rpcValidateObligationResolution(susp rpcSuspendRecord, obl *waitauthority.ObligationRecord) error {
-	if obl == nil {
-		return errors.New("missing obligation record")
-	}
-	if obl.BeadID != susp.BeadID {
-		return fmt.Errorf("obligation %s belongs to %s, not %s", obl.ObligationID, obl.BeadID, susp.BeadID)
-	}
-	if susp.BeadIncarnation > 0 && obl.BeadIncarnation != susp.BeadIncarnation {
-		return fmt.Errorf("obligation %s bead incarnation %d does not match suspended %d", obl.ObligationID, obl.BeadIncarnation, susp.BeadIncarnation)
-	}
-	if obl.State != waitauthority.ObligationResolved {
-		return fmt.Errorf("obligation %s is %s, not resolved", obl.ObligationID, obl.State)
-	}
-	if obl.Reporter == nil || strings.TrimSpace(obl.Reporter.Name) == "" || obl.Reporter.Attestation.Level != waitauthority.AttestOperatorCapability {
-		return fmt.Errorf("obligation %s lacks operator capability provenance", obl.ObligationID)
-	}
-	if strings.TrimSpace(obl.ReportedOutcomeDigest) == "" {
-		return fmt.Errorf("obligation %s missing reported_outcome_digest", obl.ObligationID)
-	}
-	return nil
-}
-
-func rpcObligationMatchesSnapshot(stored, submitted *waitauthority.ObligationRecord) bool {
-	if stored == nil || submitted == nil {
-		return false
-	}
-	return stored.ObligationID == submitted.ObligationID &&
-		stored.Version == submitted.Version &&
-		stored.BeadID == submitted.BeadID &&
-		stored.BeadIncarnation == submitted.BeadIncarnation &&
-		stored.Kind == submitted.Kind &&
-		stored.State == submitted.State &&
-		stored.CommandDigest == submitted.CommandDigest &&
-		stored.ReportedOutcomeDigest == submitted.ReportedOutcomeDigest &&
-		rpcActorPtrEqual(stored.Reporter, submitted.Reporter)
 }
 
 func rpcFindMatchingRanLine(notes, runCommand string, minLine int) (string, bool) {
@@ -1163,9 +736,7 @@ func rpcValidateWaitReceipt(
 	env rpcSuspendEnv,
 	susp rpcSuspendRecord,
 	liveBead Bead,
-	snap *waitauthority.StateSnapshot,
 	rcpt rpcWaitReceipt,
-	now time.Time,
 ) (rpcVerifiedReceipt, error) {
 	if susp.Version != rpcSuspendVersion || !rpcIDRE.MatchString(susp.BeadID) || susp.SessionID == "" || susp.SessionPath == "" || susp.WaitQuestionHash == "" || susp.StopGeneration == "" {
 		return rpcVerifiedReceipt{}, errors.New("invalid or incomplete suspend record")
@@ -1190,50 +761,6 @@ func rpcValidateWaitReceipt(
 		return rpcVerifiedReceipt{}, fmt.Errorf("bead %s still has an unresolved RUN: obligation; refusing resume", liveBead.ID)
 	}
 
-	// Verify authority snapshot invariants whenever a snapshot is available.
-	if snap != nil {
-		if snap.Meta.Barrier != waitauthority.BarrierActive {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority barrier is %s; refusing resume fail-closed", snap.Meta.Barrier)
-		}
-		if susp.InstallationID != "" && snap.Meta.InstallationID != susp.InstallationID {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority installation_id %q does not match suspended %q", snap.Meta.InstallationID, susp.InstallationID)
-		}
-		if susp.HistoryLineage != "" && snap.Meta.HistoryLineage != susp.HistoryLineage {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority history_lineage %q does not match suspended %q", snap.Meta.HistoryLineage, susp.HistoryLineage)
-		}
-		if susp.Epoch > 0 && snap.Meta.Epoch != susp.Epoch {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority epoch %d does not match suspended epoch %d", snap.Meta.Epoch, susp.Epoch)
-		}
-		if br, ok := snap.Beads[susp.BeadID]; ok {
-			if !waitauthority.IsActiveStatus(br.Status) {
-				return rpcVerifiedReceipt{}, fmt.Errorf("authority bead %s is %s; refusing resume", susp.BeadID, br.Status)
-			}
-			if susp.BeadIncarnation > 0 && br.Incarnation != susp.BeadIncarnation {
-				return rpcVerifiedReceipt{}, fmt.Errorf("authority bead incarnation changed (%d != %d); refusing resume", br.Incarnation, susp.BeadIncarnation)
-			}
-			if len(br.Holds) > 0 {
-				return rpcVerifiedReceipt{}, fmt.Errorf("authority bead %s has active hold(s); refusing resume", susp.BeadID)
-			}
-		}
-		if pending := snap.PendingObligationsForBead(susp.BeadID); len(pending) > 0 {
-			return rpcVerifiedReceipt{}, fmt.Errorf("authority bead %s still has pending obligation(s): %s", susp.BeadID, strings.Join(pending, ", "))
-		}
-		for _, dec := range snap.Decisions {
-			if dec.BeadID == susp.BeadID && dec.State == waitauthority.DecisionOpen {
-				return rpcVerifiedReceipt{}, fmt.Errorf("intervening open decision %s@%d exists on %s; refusing resume", dec.DecisionID, dec.Rev, susp.BeadID)
-			}
-		}
-		for _, oid := range susp.ObligationIDs {
-			obl, ok := snap.Obligations[oid]
-			if !ok {
-				return rpcVerifiedReceipt{}, fmt.Errorf("suspended obligation %s missing from authority snapshot", oid)
-			}
-			if err := rpcValidateObligationResolution(susp, obl); err != nil {
-				return rpcVerifiedReceipt{}, err
-			}
-		}
-	}
-
 	// Detect any newer unanswered question on the bead that supersedes this wait.
 	if liveQ, ok := parseTappableNeedsMeQuestion(liveBead.Notes); ok {
 		if susp.DecisionID == "" {
@@ -1244,42 +771,17 @@ func rpcValidateWaitReceipt(
 		}
 	}
 
-	// Branch A: V2-Auth decision wait strictly requires an authoritative ReceiptRecord.
-	if susp.DecisionID != "" {
-		if rcpt.AuthorityReceipt == nil {
-			return rpcVerifiedReceipt{}, fmt.Errorf("V2-Auth decision wait %s@%d requires an authoritative receipt record (legacy prose receipts refused)", susp.DecisionID, susp.DecisionRev)
-		}
-		verified, err := rpcValidateV2AuthReceipt(susp, snap, rcpt.AuthorityReceipt, now)
-		if err != nil {
-			return rpcVerifiedReceipt{}, err
-		}
-		// If the wait also tracked obligations without an attached snapshot,
-		// require a live snapshot for multi-obligation waits and exact match for single-obligation waits.
-		if snap == nil && len(susp.ObligationIDs) > 0 {
-			if len(susp.ObligationIDs) > 1 {
-				return rpcVerifiedReceipt{}, fmt.Errorf("multi-obligation wait (%d obligations) requires a live authority snapshot to verify all obligations are resolved", len(susp.ObligationIDs))
-			}
-			if rcpt.AuthorityObligation == nil || rcpt.AuthorityObligation.ObligationID != susp.ObligationIDs[0] {
-				return rpcVerifiedReceipt{}, errors.New("suspended obligation resolution required alongside decision receipt")
-			}
-			if err := rpcValidateObligationResolution(susp, rcpt.AuthorityObligation); err != nil {
-				return rpcVerifiedReceipt{}, err
-			}
-		}
-		if snap != nil && rcpt.AuthorityObligation != nil {
-			if !slices.Contains(susp.ObligationIDs, rcpt.AuthorityObligation.ObligationID) {
-				return rpcVerifiedReceipt{}, fmt.Errorf("obligation receipt %q is not bound to suspended wait", rcpt.AuthorityObligation.ObligationID)
-			}
-			if !rpcObligationMatchesSnapshot(snap.Obligations[rcpt.AuthorityObligation.ObligationID], rcpt.AuthorityObligation) {
-				return rpcVerifiedReceipt{}, fmt.Errorf("obligation receipt %s does not match authoritative snapshot record", rcpt.AuthorityObligation.ObligationID)
-			}
-		}
-		verified.Source = rcpt.Source
-		verified.File = rcpt.File
-		return verified, nil
+	// A wait recorded under the retired authoritative_v2 authority (bound to
+	// one of its decisions or obligations) can no longer be verified, and no
+	// wait accepts one of its receipt records.
+	if susp.DecisionID != "" || len(susp.ObligationIDs) > 0 {
+		return rpcVerifiedReceipt{}, fmt.Errorf("wait [%s] on %s was bound to the retired authoritative_v2 authority and cannot be resumed from a receipt", susp.WaitQuestionHash, susp.BeadID)
+	}
+	if rcpt.AuthorityRecord {
+		return rpcVerifiedReceipt{}, errors.New("authoritative_v2 receipt records are retired and cannot satisfy a wait")
 	}
 
-	// Branch B: RUN: command obligation wait (without a V2 decision).
+	// Branch B: RUN: command wait.
 	if susp.WaitKind == rpcWaitKindRunCommand {
 		// If a structured question was also paired with RUN:, require a verified
 		// operator/valid answer recorded after the wait as well (never bypass paired gates).
@@ -1288,59 +790,6 @@ func rpcValidateWaitReceipt(
 				return rpcVerifiedReceipt{}, fmt.Errorf("paired question [%s] on %s lacks a verified answer", susp.QuestionHash, liveBead.ID)
 			}
 		}
-		if len(susp.ObligationIDs) > 0 {
-			var resolved []*waitauthority.ObligationRecord
-			if snap != nil {
-				if rcpt.AuthorityObligation != nil {
-					if !slices.Contains(susp.ObligationIDs, rcpt.AuthorityObligation.ObligationID) {
-						return rpcVerifiedReceipt{}, fmt.Errorf("obligation receipt %q is not bound to suspended wait", rcpt.AuthorityObligation.ObligationID)
-					}
-					if !rpcObligationMatchesSnapshot(snap.Obligations[rcpt.AuthorityObligation.ObligationID], rcpt.AuthorityObligation) {
-						return rpcVerifiedReceipt{}, fmt.Errorf("obligation receipt %s does not match authoritative snapshot record", rcpt.AuthorityObligation.ObligationID)
-					}
-				}
-				for _, oid := range susp.ObligationIDs {
-					resolved = append(resolved, snap.Obligations[oid])
-				}
-			} else {
-				if len(susp.ObligationIDs) > 1 {
-					return rpcVerifiedReceipt{}, fmt.Errorf("multi-obligation wait (%d obligations) requires a live authority snapshot to verify all obligations are resolved", len(susp.ObligationIDs))
-				}
-				if rcpt.AuthorityObligation == nil {
-					return rpcVerifiedReceipt{}, errors.New("V2-Auth obligation wait requires resolved obligation record")
-				}
-				if rcpt.AuthorityObligation.ObligationID != susp.ObligationIDs[0] {
-					return rpcVerifiedReceipt{}, fmt.Errorf("obligation receipt %q does not match suspended obligation(s)", rcpt.AuthorityObligation.ObligationID)
-				}
-				if err := rpcValidateObligationResolution(susp, rcpt.AuthorityObligation); err != nil {
-					return rpcVerifiedReceipt{}, err
-				}
-				resolved = append(resolved, rcpt.AuthorityObligation)
-			}
-			var idParts []string
-			var hashBuf strings.Builder
-			var prompt strings.Builder
-			prompt.WriteString("[quartermaster: wait receipt resumed saved session]\n")
-			for _, obl := range resolved {
-				idParts = append(idParts, fmt.Sprintf("%s@%d", obl.ObligationID, obl.Version))
-				fmt.Fprintf(&hashBuf, "obl|%s|%d|%s|%s|%s\n", obl.ObligationID, obl.Version, obl.CommandDigest, obl.ReportedOutcomeDigest, obl.Reporter.Name)
-				fmt.Fprintf(&prompt, "Obligation: %s@%d (kind: %s, state: resolved)\nCommand-Digest: %s\nOutcome-Digest: %s\nReporter: %s [%s/%s]\n",
-					obl.ObligationID, obl.Version, obl.Kind, obl.CommandDigest, obl.ReportedOutcomeDigest,
-					obl.Reporter.Name, obl.Reporter.Attestation.Level, obl.Reporter.Attestation.Via)
-			}
-			prompt.WriteString("Your saved session was resumed from a needs_me wait boundary without replaying prior turns. Inspect your bead and workspace state and continue with this verified obligation resolution.")
-			receiptID := strings.Join(idParts, ",")
-			rcptHash := fmt.Sprintf("%x", sha256.Sum256([]byte(hashBuf.String())))
-			return rpcVerifiedReceipt{
-				ReceiptID:   receiptID,
-				ReceiptHash: rcptHash,
-				RequestID:   rpcWakeRequestID(susp.BeadID, susp.StopGeneration, susp.WaitQuestionHash, receiptID),
-				PromptText:  prompt.String(),
-				Source:      rcpt.Source,
-				File:        rcpt.File,
-			}, nil
-		}
-
 		// Legacy Beads-only RUN: wait requires in_progress + RAN: recorded after this wait.
 		if liveBead.Status != StatusInProgress {
 			return rpcVerifiedReceipt{}, fmt.Errorf("legacy RUN: wait requires bead %s to be in_progress, got %s", liveBead.ID, liveBead.Status)
@@ -1366,12 +815,7 @@ func rpcValidateWaitReceipt(
 		}, nil
 	}
 
-	// Branch C: Legacy non-V2 question wait. Never accept an unbound V2-Auth
-	// ReceiptRecord for a wait that was not bound to an authority decision.
-	if rcpt.AuthorityReceipt != nil {
-		return rpcVerifiedReceipt{}, errors.New("legacy non-V2 wait cannot be satisfied by an unbound authority receipt record")
-	}
-
+	// Branch C: Legacy question wait.
 	if liveBead.Status != StatusInProgress {
 		return rpcVerifiedReceipt{}, fmt.Errorf("legacy question wait requires bead %s to be in_progress, got %s", liveBead.ID, liveBead.Status)
 	}
@@ -1433,45 +877,40 @@ func rpcValidateWaitReceipt(
 // waitauthority.ObligationRecord, and qmpEvent (decision.answered).
 func rpcParseInboxReceiptBytes(file string, raw []byte) (rpcWaitReceipt, bool) {
 	var env rpcInboxReceiptEnvelope
-	if json.Unmarshal(raw, &env) == nil && (env.Receipt != nil || env.Obligation != nil || env.AnswerText != "" || env.RanLine != "") {
+	if json.Unmarshal(raw, &env) == nil && (rpcRawPresent(env.Receipt) || rpcRawPresent(env.Obligation) || env.AnswerText != "" || env.RanLine != "") {
 		switch env.Kind {
 		case "", "decision_receipt", "obligation_receipt", qmpEventDecisionAnswered, "needs_me_answered", "run_completed":
 		default:
 			return rpcWaitReceipt{}, false
 		}
-		return rpcWaitReceipt{
-			Source:              "inbox_receipt",
-			File:                file,
-			AuthorityReceipt:    env.Receipt,
-			AuthorityObligation: env.Obligation,
-			BeadID:              env.BeadID,
-			WaitQuestionHash:    env.WaitQuestionHash,
-			ReceiptID:           env.ReceiptID,
-			AnswerText:          env.AnswerText,
-			Actor:               env.Actor,
-			Via:                 env.Via,
-			RanLine:             env.RanLine,
-			AcceptedAt:          env.AcceptedAt,
-		}, true
-	}
-
-	var ar waitauthority.ReceiptRecord
-	if json.Unmarshal(raw, &ar) == nil && ar.ReceiptID != "" && ar.DecisionID != "" {
-		return rpcWaitReceipt{
+		cand := rpcWaitReceipt{
 			Source:           "inbox_receipt",
 			File:             file,
-			BeadID:           ar.BeadID,
-			AuthorityReceipt: &ar,
-		}, true
+			BeadID:           env.BeadID,
+			WaitQuestionHash: env.WaitQuestionHash,
+			ReceiptID:        env.ReceiptID,
+			AnswerText:       env.AnswerText,
+			Actor:            env.Actor,
+			Via:              env.Via,
+			RanLine:          env.RanLine,
+			AcceptedAt:       env.AcceptedAt,
+		}
+		if rec, ok := rpcAuthorityRecordIn(env.Receipt, env.Obligation); ok {
+			cand.AuthorityRecord = true
+			cand.authorityBeadID = rec
+		}
+		return cand, true
 	}
 
-	var obl waitauthority.ObligationRecord
-	if json.Unmarshal(raw, &obl) == nil && obl.ObligationID != "" && obl.BeadID != "" {
+	// A bare receipt or obligation record of the retired authority.
+	var rec rpcAuthorityRecordShape
+	if json.Unmarshal(raw, &rec) == nil && ((rec.ReceiptID != "" && rec.DecisionID != "") || (rec.ObligationID != "" && rec.BeadID != "")) {
 		return rpcWaitReceipt{
-			Source:              "inbox_receipt",
-			File:                file,
-			BeadID:              obl.BeadID,
-			AuthorityObligation: &obl,
+			Source:          "inbox_receipt",
+			File:            file,
+			BeadID:          rec.BeadID,
+			AuthorityRecord: true,
+			authorityBeadID: rec.BeadID,
 		}, true
 	}
 
@@ -1489,12 +928,38 @@ func rpcParseInboxReceiptBytes(file string, raw []byte) (rpcWaitReceipt, bool) {
 	return rpcWaitReceipt{}, false
 }
 
-func rpcReceiptTargetsWait(susp rpcSuspendRecord, cand rpcWaitReceipt) bool {
-	if cand.AuthorityReceipt != nil {
-		return cand.AuthorityReceipt.BeadID == susp.BeadID || (susp.DecisionID != "" && cand.AuthorityReceipt.DecisionID == susp.DecisionID)
+// rpcAuthorityRecordShape is the identifying part of a receipt or
+// obligation record of the retired authoritative_v2 authority.
+type rpcAuthorityRecordShape struct {
+	ReceiptID    string `json:"receipt_id"`
+	DecisionID   string `json:"decision_id"`
+	ObligationID string `json:"obligation_id"`
+	BeadID       string `json:"bead_id"`
+}
+
+// rpcRawPresent reports whether a JSON member was present and not null.
+func rpcRawPresent(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
+}
+
+// rpcAuthorityRecordIn reports whether an envelope's receipt or obligation
+// member holds an authority record, and the bead it names (the receipt's
+// first).
+func rpcAuthorityRecordIn(receipt, obligation json.RawMessage) (string, bool) {
+	for _, raw := range []json.RawMessage{receipt, obligation} {
+		if !rpcRawPresent(raw) {
+			continue
+		}
+		var rec rpcAuthorityRecordShape
+		_ = json.Unmarshal(raw, &rec)
+		return rec.BeadID, true
 	}
-	if cand.AuthorityObligation != nil {
-		return cand.AuthorityObligation.BeadID == susp.BeadID || slices.Contains(susp.ObligationIDs, cand.AuthorityObligation.ObligationID)
+	return "", false
+}
+
+func rpcReceiptTargetsWait(susp rpcSuspendRecord, cand rpcWaitReceipt) bool {
+	if cand.AuthorityRecord {
+		return cand.authorityBeadID == susp.BeadID
 	}
 	if cand.BeadID != "" && cand.BeadID != susp.BeadID {
 		return false
@@ -1509,35 +974,8 @@ func rpcFindMatchingReceipt(
 	env rpcSuspendEnv,
 	susp rpcSuspendRecord,
 	liveBead Bead,
-	snap *waitauthority.StateSnapshot,
-	now time.Time,
 ) (rpcWaitReceipt, rpcVerifiedReceipt, bool, error) {
 	var candidates []rpcWaitReceipt
-
-	// 1. Authoritative snapshot (highest precedence).
-	if snap != nil {
-		if susp.DecisionID != "" {
-			if dec, ok := snap.Decisions[waitauthority.DecisionKey(susp.DecisionID, susp.DecisionRev)]; ok && dec.ReceiptID != "" {
-				if ar, ok := snap.Receipts[dec.ReceiptID]; ok {
-					arCopy := *ar
-					candidates = append(candidates, rpcWaitReceipt{
-						Source:           "authority_snapshot",
-						BeadID:           arCopy.BeadID,
-						AuthorityReceipt: &arCopy,
-					})
-				}
-			}
-		} else if susp.WaitKind == rpcWaitKindRunCommand && len(susp.ObligationIDs) > 0 {
-			if obl, ok := snap.Obligations[susp.ObligationIDs[0]]; ok {
-				oblCopy := *obl
-				candidates = append(candidates, rpcWaitReceipt{
-					Source:              "authority_snapshot",
-					BeadID:              oblCopy.BeadID,
-					AuthorityObligation: &oblCopy,
-				})
-			}
-		}
-	}
 
 	// 2. Typed inbox receipt drop directory (inbox/receipts/*.json).
 	if entries, err := os.ReadDir(env.receiptsDir()); err == nil {
@@ -1630,7 +1068,7 @@ func rpcFindMatchingReceipt(
 
 	var firstReject error
 	for _, cand := range candidates {
-		verified, err := rpcValidateWaitReceipt(env, susp, liveBead, snap, cand, now)
+		verified, err := rpcValidateWaitReceipt(env, susp, liveBead, cand)
 		if err == nil {
 			return cand, verified, true, nil
 		}
@@ -1680,13 +1118,7 @@ func rpcArchiveMatchingInboxReceipts(dir string, susp rpcSuspendRecord, verified
 			continue
 		}
 		matched := false
-		switch {
-		case cand.AuthorityReceipt != nil:
-			matched = cand.AuthorityReceipt.BeadID == susp.BeadID && cand.AuthorityReceipt.ReceiptID == verified.ReceiptID
-		case cand.AuthorityObligation != nil:
-			wantToken := fmt.Sprintf("%s@%d", cand.AuthorityObligation.ObligationID, cand.AuthorityObligation.Version)
-			matched = cand.AuthorityObligation.BeadID == susp.BeadID && slices.Contains(strings.Split(verified.ReceiptID, ","), wantToken)
-		case cand.BeadID == susp.BeadID && cand.ReceiptID != "":
+		if !cand.AuthorityRecord && cand.BeadID == susp.BeadID && cand.ReceiptID != "" {
 			matched = cand.ReceiptID == verified.ReceiptID
 		}
 		if matched {
@@ -1733,10 +1165,7 @@ func rpcWakeWithReceipt(env rpcSuspendEnv, id string, rcpt rpcWaitReceipt) (*rpc
 	if err != nil {
 		return nil, false, err
 	}
-	snap := env.authoritySnap()
-	now := env.now().UTC()
-
-	verified, err := rpcValidateWaitReceipt(env, susp, liveBead, snap, rcpt, now)
+	verified, err := rpcValidateWaitReceipt(env, susp, liveBead, rcpt)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1777,10 +1206,7 @@ func rpcWakeFromInbox(env rpcSuspendEnv, id string) (*rpcSuspendRecord, bool, er
 	if err != nil {
 		return nil, false, err
 	}
-	snap := env.authoritySnap()
-	now := env.now().UTC()
-
-	_, verified, found, rejectErr := rpcFindMatchingReceipt(env, susp, liveBead, snap, now)
+	_, verified, found, rejectErr := rpcFindMatchingReceipt(env, susp, liveBead)
 	if !found {
 		if rejectErr != nil {
 			return nil, false, rejectErr
@@ -2019,8 +1445,7 @@ func rpcWakeEligible(env rpcSuspendEnv) ([]string, map[string]error) {
 			errs[id] = err
 			continue
 		}
-		snap := env.authoritySnap()
-		_, _, found, rejectErr := rpcFindMatchingReceipt(env, susp, liveBead, snap, env.now().UTC())
+		_, _, found, rejectErr := rpcFindMatchingReceipt(env, susp, liveBead)
 		if !found {
 			if rejectErr != nil {
 				errs[id] = rejectErr
