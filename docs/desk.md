@@ -43,6 +43,15 @@ Picking an answer only highlights it. Only `Enter`, or **Confirm**, sends anythi
 
 Every decision has a stable ID (`dec-<12hex>`), derived from the installation, its kind, its task and what it is about, so the same decision has the same ID on the page, in `/v1/decisions` and in `quartermaster board --decision`. On the PostgreSQL store each one is also a row in `qm_core.decisions` (migration 13): the ticker opens a row when a decision starts waiting and marks it withdrawn when it goes away unanswered, and every answer path (a tap or the page, the board, `quartermaster answer`, the coordinator's answer within its level, plan approval, distill approve and dismiss when proposals are decisions, acknowledging a delegation result, and the operator closing the task) records it answered, by whom and how. The ledger records outcomes; it never decides whether an answer is allowed. On the file store IDs are the same and nothing is recorded.
 
+### Decision deadlines
+
+Off by default. With `[decisions] deadline_hours = N` (PostgreSQL store), a needs_me question still open N hours after the ledger opened it is acted on once by the ticker:
+
+- `on_timeout = "park"` (the default) snoozes the task for another N hours with the reason `decision deadline`, so the question leaves the queue and comes back after.
+- `on_timeout = "recommend"` answers the worker's recommended option as the coordinator, with an `AUTO:` note saying it fired on a decision deadline, but only when the question passes the same gate a coordinator answer does at that moment: a structured question with a recommendation and a `CLASS`, not CRITICAL, not a `RUN:` command, not passkey-required, class 7 or lower and within the task's effective level. Any other question keeps waiting. **Enabling `recommend` reverses "a wait is a state, not a timeout"** ([coordinator API](design/coordinator-api.md)) for the questions it covers.
+
+The page shows a pending deadline on the decision (`parks at 15:00`, `takes 2 (Retry it) at 15:00`; `catchup.actions[].deadline` in the snapshot), and **Cancel the deadline on this decision** in the palette (`POST /desk/decisions/<id>/deadline` `{"action":"cancel"}`, same guards as the other desk mutations) makes that decision wait as it would with deadlines off. A question asked again gets a new deadline. Approval prompts, plans, proposals, merges and delegation results have none.
+
 ## Working with a task
 
 These act on the selected task, whether it is a decision or a row under Work. Each opens a one-line strip at the bottom of the focus pane; `Enter` submits and `Esc` cancels.

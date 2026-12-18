@@ -276,6 +276,12 @@ window_days = 7           # default lookback window in days when --since is omit
 min_occurrences = 2       # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
 decisions = false         # default false: proposals stay out of the desk's decision queue and count; true puts them in it
 
+[decisions]               # optional decision deadlines (docs/desk.md, "Decision deadlines"); PostgreSQL store only
+deadline_hours = 0        # default 0 = off; 1..720 acts on a needs_me question still open this many hours after it was asked
+on_timeout = "park"       # "park" (default) snoozes the task for another deadline_hours; "recommend" takes the worker's
+                          # recommendation through the needs_me gate (never CRITICAL, RUN:, passkey, class 8/9, or above the
+                          # task's level). "recommend" reverses "a wait is a state, not a timeout" for the questions it covers.
+
 [store]                   # PostgreSQL persistence store (docs/design/postgres-store-rfc.md)
 backend = "postgres"      # PostgreSQL is the sole persistence backend (retired legacy/dolt/mysql/beads values fail closed)
 # data_dir = "~/.local/share/quartermaster/pg"  # optional PG data root override
