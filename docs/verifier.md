@@ -98,19 +98,25 @@ empty means no fallback.
   recommendation naming `quartermaster close <task> --by <operator> --reason
   "..."`, and a `CLASS: 3` line, and the task is set to `needs_me`. It is
   recorded in the journal as `verify_unverifiable`, never as a failed round,
-  and the worker is told the work did not fail and not to retry. A repeated
-  close of the same task is refused without running the chain again while the
-  chain, the criteria and the evidence pointers (PR, Actions run and `RAN:`
-  notes) are unchanged. The operator closes it, or widens what the verifier
-  can reach (`fallback`, or `mode = "live-readonly"` allowlists) and has close
-  run again.
+  and the worker is told the work did not fail and not to retry. While the
+  task stays `needs_me`, a repeated close is refused without running the
+  chain again as long as the chain, the criteria, the evidence pointers (PR,
+  Actions run and `RAN:` notes) and the set of fallbacks installed where the
+  close runs are unchanged. The operator closes it, or widens what the
+  verifier can reach (`fallback`, or `mode = "live-readonly"` allowlists) and
+  has close run again. Once the operator hands the task back (or it is
+  reopened after a close), the next close runs the chain again, so a task is
+  never refused by an escalation nobody is holding. A recorded pass is not
+  reused after a later run could not check the task.
 - **Infra** (at least one backend could not run and none reached a verdict on
   the evidence): the close fails with the first infrastructure error, the
   failure is journaled as `verify_infra` with each backend's reason, and the
   task's status and notes are unchanged, so a later close can retry. The third
   such failure in a row for one task, with no verdict in between, writes one
-  `verify_unavailable` inbox item for the coordinator; later failures in the
-  same run of failures write none, and a verdict of any kind starts a new one.
+  `verify_unavailable` inbox item for the coordinator and a `verify_infra`
+  journal record with the action `alerted`; later failures in the same run of
+  failures write none, and a verdict of any kind starts a new one. If the
+  inbox item cannot be written, the next failure tries again.
 
 Both kinds are separate from `verify` in the journal, so they can be counted
 without ever being read as a failed round.

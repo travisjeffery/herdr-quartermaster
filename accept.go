@@ -2466,6 +2466,10 @@ type closeEnv struct {
 	// verifyFallback runs one [verifier] fallback backend the same way; nil
 	// (legacy unit tests) leaves the chain at the primary backend.
 	verifyFallback func(v VerifierConfig, dir, prompt string) (string, error)
+	// verifierInstalled reports whether a fallback backend's program can be
+	// found where this close runs; nil (unit tests) takes every one as
+	// installed.
+	verifierInstalled func(v VerifierConfig) bool
 	// event raises a coordinator inbox item; nil (legacy unit tests) skips it.
 	event   func(Event) error
 	journal func(since time.Time) ([]journalRecord, error)
@@ -2538,6 +2542,7 @@ func liveCloseEnv(cfg Config) closeEnv {
 		enforce:                func(b Bead, by string) (string, error) { return cfg.enforce(b, "close", by) },
 		verify:                 func(dir, prompt string) (string, error) { return runVerifier(cfg.Verifier, dir, prompt) },
 		verifyFallback:         runVerifier,
+		verifierInstalled:      verifierInstalledHere,
 		event:                  writeEvent,
 		journal:                readJournal,
 		record:                 appendJournal,
@@ -3477,6 +3482,64 @@ const (
 	verifierAbsent = "absent"
 )
 
+// errVerifierNotOnPath is why a fallback found missing before it was run was
+// passed over.
+var errVerifierNotOnPath = errors.New("program not found on PATH")
+
+// verifierInstalledHere reports whether v's program resolves in this
+// process, the way running it would look it up.
+func verifierInstalledHere(v VerifierConfig) bool {
+	argv, err := v.command()
+	if err != nil || len(argv) == 0 {
+		// Not this check's to report: running it will.
+		return true
+	}
+	_, err = exec.LookPath(argv[0])
+	return err == nil
+}
+
+// absentFallbacks names the fallback backends of chain that are not installed
+// where this close runs.
+func absentFallbacks(env closeEnv, chain []verifierLink) []string {
+	if env.verifierInstalled == nil {
+		return nil
+	}
+	var out []string
+	for _, l := range chain[1:] {
+		if !env.verifierInstalled(l.cfg) {
+			out = append(out, l.cfg.backendName())
+		}
+	}
+	return out
+}
+
+// verifierGuardContext binds an unverifiable escalation to the chain and to
+// the fallbacks that could not run where it was made. A close from a process
+// that has one of them is a different run, and is not refused as a repeat.
+func verifierGuardContext(chainContext string, absent []string) string {
+	if len(absent) == 0 {
+		return chainContext
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("verifier-guard-v1\x00" + chainContext))
+	for _, name := range absent {
+		_, _ = h.Write([]byte("\x00absent:" + name))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// absentAttempts names the backends of attempts that were passed over as not
+// installed.
+func absentAttempts(attempts []verifierAttempt) []string {
+	var out []string
+	for _, a := range attempts {
+		if a.outcome == verifierAbsent {
+			out = append(out, a.backend)
+		}
+	}
+	return out
+}
+
 // verifierNotInstalled reports whether a verifier run failed because its
 // program could not be found or executed at all, as opposed to starting and
 // then failing.
@@ -3687,22 +3750,49 @@ func unverifiableEscalated(recs []journalRecord, id, chainContext string) bool {
 	return false
 }
 
+// verifyInfraAlerted is the Action of the journalVerifyInfra record written
+// once a run of infrastructure failures has raised its inbox item.
+const verifyInfraAlerted = "alerted"
+
 // verifyInfraRun is how many infrastructure failures bead id has journaled
-// since its last verdict of any kind.
-func verifyInfraRun(recs []journalRecord, id string) int {
-	n := 0
+// since its last verdict of any kind, and whether that run of failures has
+// already raised its inbox item.
+func verifyInfraRun(recs []journalRecord, id string) (n int, alerted bool) {
 	for _, r := range recs {
 		if r.Bead != id {
 			continue
 		}
 		switch r.Kind {
 		case journalVerifyInfra:
-			n++
+			if r.Action == verifyInfraAlerted {
+				alerted = true
+			} else {
+				n++
+			}
 		case journalVerify, journalVerifyUnverifiable:
-			n = 0
+			n, alerted = 0, false
 		}
 	}
-	return n
+	return n, alerted
+}
+
+// passSuperseded reports whether bead id's latest verifier record is an
+// unverifiable escalation: a run after the recorded pass could not check
+// the bead, so that pass is not reused, as it was not when such a run was
+// recorded as a failed round.
+func passSuperseded(recs []journalRecord, id string) bool {
+	for _, r := range slices.Backward(recs) {
+		if r.Bead != id {
+			continue
+		}
+		switch r.Kind {
+		case journalVerifyUnverifiable:
+			return true
+		case journalVerify:
+			return false
+		}
+	}
+	return false
 }
 
 // escalateVerify hands a bead the verifier could not settle to the operator:
@@ -3710,6 +3800,9 @@ func verifyInfraRun(recs []journalRecord, id string) int {
 // recommendation and the CLASS line of the close being asked for, then
 // needs_me.
 func escalateVerify(env closeEnv, id string, note func(string), head, reason, recommendation, step string) error {
+	// The reason is the worker's text. Kept on one line, it cannot start a
+	// line of its own in the note (a RAN: result, a second CLASS line).
+	reason = strings.Join(strings.Fields(reason), " ")
 	note(fmt.Sprintf("%s\nWorker's close reason: %s\nRecommendation: %s\nCLASS: 3 — %s", head, reason, recommendation, step))
 	return env.setStatus(id, StatusNeedsMe)
 }
@@ -3748,19 +3841,31 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 			}
 		}
 	}
+	if fresh && passSuperseded(recs, b.ID) {
+		fresh = false
+	}
 	if fresh {
 		fmt.Fprintf(w, "%s: verifier passed within the last %s\n", b.ID, passFresh)
 		return nil
 	}
 	op := cfg.operatorName()
 	closeCmd := fmt.Sprintf("`quartermaster close %s --by %s --reason \"...\"`", b.ID, op)
-	if unverifiableEscalated(recs, b.ID, chainContext) {
+	// The repeat guard holds only while the bead is still with the operator.
+	// Once they hand it back (or it is reopened after a close) the next
+	// close runs the chain again, so a bead is never refused by an
+	// escalation nobody is holding.
+	absent := absentFallbacks(env, chain)
+	if b.Status == StatusNeedsMe && unverifiableEscalated(recs, b.ID, verifierGuardContext(chainContext, absent)) {
 		fmt.Fprintf(w, "%s: the verifier already reported it cannot check this bead, and it is with %s; it was not run again. %s closes it with %s.\n", b.ID, op, op, closeCmd)
 		return errVerifyUnverifiable
 	}
 	fmt.Fprintf(w, "%s: running the verifier (%s)...\n", b.ID, why)
 	var attempts []verifierAttempt
 	for i, l := range chain {
+		if i > 0 && slices.Contains(absent, l.cfg.backendName()) {
+			attempts = append(attempts, verifierAttempt{backend: l.cfg.backendName(), outcome: verifierAbsent, err: errVerifierNotOnPath})
+			continue
+		}
 		if i > 0 {
 			fmt.Fprintf(w, "%s: %s; running fallback verifier %s...\n", b.ID, attempts[i-1].reason(), l.cfg.backendName())
 		}
@@ -3788,11 +3893,25 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		// it is never a failed round. Nothing else about the bead changes.
 		reasons := chainReasons(attempts)
 		recErr := env.record(journalRecord{At: now, Kind: journalVerifyInfra, Bead: b.ID, Class: -1, Action: "close", Text: reasons})
-		if recErr == nil && env.event != nil && verifyInfraRun(recs, b.ID)+1 == verifyInfraAlert {
-			alert := fmt.Sprintf("%s: the close verifier could not run %d times in a row; the bead stays open and no round was spent. Fix the verifier backend ([verifier] in config.toml), or %s closes it with %s. Last failure: %s",
-				b.ID, verifyInfraAlert, op, closeCmd, verifierHeadExcerpt(reasons, verifierDiagnosticLimit))
-			if err := env.event(Event{Bead: b.ID, Kind: EventVerifierDown, Summary: alert, At: now}); err != nil {
-				fmt.Fprintf(w, "inbox %s: %v\n", b.ID, err)
+		if recErr == nil && env.event != nil {
+			// Counted from the journal as it now reads: a run takes minutes,
+			// and another close of this bead may have failed meanwhile. The
+			// marker keeps a run of failures to one inbox item, and is
+			// written only once the item is, so a failed write is retried
+			// by the next failure.
+			if latest, err := env.journal(time.Time{}); err == nil {
+				recs = latest
+			} else {
+				recs = append(slices.Clone(recs), journalRecord{At: now, Kind: journalVerifyInfra, Bead: b.ID, Action: "close"})
+			}
+			if n, alerted := verifyInfraRun(recs, b.ID); n >= verifyInfraAlert && !alerted {
+				alert := fmt.Sprintf("%s: the close verifier could not run %d times in a row; the bead stays open and no round was spent. Fix the verifier backend ([verifier] in config.toml), or %s closes it with %s. Last failure: %s",
+					b.ID, n, op, closeCmd, verifierHeadExcerpt(reasons, verifierDiagnosticLimit))
+				if err := env.event(Event{Bead: b.ID, Kind: EventVerifierDown, Summary: alert, At: now}); err != nil {
+					fmt.Fprintf(w, "inbox %s: %v\n", b.ID, err)
+				} else if err := env.record(journalRecord{At: now, Kind: journalVerifyInfra, Bead: b.ID, Class: -1, Action: verifyInfraAlerted, Text: fmt.Sprintf("raised %s after %d failures", EventVerifierDown, n)}); err != nil {
+					fmt.Fprintf(w, "journal %s: %v\n", b.ID, err)
+				}
 			}
 		}
 		first := attempts[slices.IndexFunc(attempts, func(a verifierAttempt) bool { return a.outcome == verifierInfra })]
@@ -3817,7 +3936,10 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		if noted, err := env.show(b.ID); err == nil {
 			chainContext = chainVerifierContext(verifierChain(cfg, env, noted))
 		}
-		if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Bead: b.ID, Class: -1, Action: "close", Text: summary, VerifierContext: chainContext}); err != nil {
+		// Bound also to the fallbacks that could not run here, so a close
+		// from a process that has one of them is not refused as a repeat.
+		guard := verifierGuardContext(chainContext, absentAttempts(attempts))
+		if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Bead: b.ID, Class: -1, Action: "close", Text: summary, VerifierContext: guard}); err != nil {
 			return err
 		}
 		fmt.Fprintf(w, "%s: the verifier could not check these criteria. None failed on live evidence and no round was spent; fixing the work will not change this, so do not retry. The bead is needs_me for %s, who closes it with %s:\n%s\n", b.ID, op, closeCmd, failing)
