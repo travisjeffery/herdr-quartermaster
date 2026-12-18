@@ -420,68 +420,14 @@ func run(args []string) error {
 			return runRegisteredCommand(cfg, h, cmd, c, rest)
 		}
 	}
-	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	kind := fs.String("agent", "", "agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one")
-	roleFlag := fs.String("role", "", "dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])")
-	rolloutTargetFlag := fs.String("rollout-target", "", "dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack")
-	maxIterFlag := fs.Int("max-iterations", 0, "dispatch (role:autoresearch): maximum experiment iterations (bounded by [autoresearch] max_iterations_cap)")
-	spendFlag := fs.String("spend", "", "dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating")
-	harnessDirFlag := fs.String("harness-dir", "", "dispatch (role:autoresearch): source directory containing pinned .auto/ harness files")
-	var freezeFlags stringListFlag
-	fs.Var(&freezeFlags, "freeze", "dispatch (role:autoresearch): repo-relative file, dir, or glob frozen from edits (repeatable)")
-	backend := fs.String("backend", "", "dispatch, resume: herdr (default) or pi-rpc (local, headless)")
-	focus := fs.Bool("focus", false, "focus the new workspace")
-	repoFlag := fs.String("repo", "", "configure: the repository quartermaster works in, written to config.toml if it has none")
-	forgeFlag := fs.String("forge", "", "configure: git forge mode (github, auto, or none); auto-detected when omitted")
-	trackerFlag := fs.String("tracker", "", "configure: external issue tracker (none or linear); defaults to none")
-	branchPrefixFlag := fs.String("branch-prefix", "", "configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted")
-	operatorFlag := fs.String("operator", "", "configure: human operator name for audit notes and --by checks (defaults to human)")
-	force := fs.Bool("force", false, "resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels")
-	hostFlag := fs.String("host", "", "dispatch: the worker host to run on")
-	sinceFlag := fs.String("since", "24h", "report window: Nh, Nd or YYYY-MM-DD")
-	yes := fs.Bool("yes", false, "sweep/rpc maintenance: apply safe cleanup; verify: act on the verdicts")
-	maxBytes := fs.Int64("max-bytes", 0, "rpc retain: event log budget in bytes; 0 uses [rpc_retention] event_bytes")
-	days := fs.Int("days", 7, "stale: untouched for at least this many days")
-	release := fs.Bool("release", false, "stale: set each stale claim back to open")
-	deliver := fs.String("deliver", defaultDeliver(), "digest: where to send it: desktop, slack, stdout, none (comma-separated)")
-	always := fs.Bool("always", false, "digest: notify even when nothing changed and nothing needs you")
-	peekFlag := fs.Bool("peek", false, "catchup: do not advance the since-last-check cursor")
-	compactFlag := fs.Bool("compact", false, "context: compact output under 4KB")
-	sectionFlag := &sectionList{}
-	fs.Var(sectionFlag, "section", "context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)")
-	actionFlag := fs.String("action", "", "autonomy check: the kind of step, from the action table (merge, apply, ...)")
-	classFlag := fs.Int("class", -1, "autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases")
-	targetFlag := fs.String("target", "", "autonomy check: the stack or environment an apply, deploy or rollout lands on")
-	amountFlag := fs.String("amount", "", "autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)")
-	forFlag := fs.Duration("for", 0, "autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)")
-	expect := fs.String("expect", "", "answer: the hash of the prompt or needs_me question being answered")
-	questionFlag := fs.Bool("question", false, "answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt")
-	probeFlag := fs.Bool("probe", false, "autonomy check: read-only check that never journals or counts toward the circuit breaker")
-	questionsFlag := fs.Bool("questions", false, "inbox: list live approval prompts and needs_me OPTIONS questions")
-	queueFlag := fs.Bool("queue", false, "board: open directly in the Needs You Decision Queue")
-	decisionFlag := fs.String("decision", "", "board: open the Decision Queue on one exact pending question by its opaque dec-<12 hex> id; navigation only, nothing is selected or sent")
-	jsonFlag := fs.Bool("json", false, "context, digest, inbox, show, memory, roles: emit JSON output")
-	reasonFlag := fs.String("reason", "", "close: what shipped and how it was verified")
-	handoffFlag := fs.Bool("handoff", false, "coordinator: record a handoff for the next coordinator; never stops the running one")
-	handoffShowFlag := fs.Bool("handoff-show", false, "coordinator: print the latest coordinator handoff record")
-	notesFileFlag := fs.String("notes-file", "", "coordinator --handoff: the outgoing coordinator's notes (Part B), or - for stdin")
-	directFlag := fs.Bool("direct", false, "coordinator: open or focus the coordinator in its home, whatever coordinator_mode says; desk ([desk] daemon = true): open the in-process desk session instead of attaching to the background daemon")
-	noStartFlag := fs.Bool("no-start", false, "desk ([desk] daemon = true): attach to the background desk daemon without starting it if stopped")
-	execFlag := fs.Bool("exec", false, "coordinator (delegated mode): focus a running Layer 2, or show quartermaster-exec's status and transcript tail, without starting it")
-	viewFlag := fs.String("view", contextViewAuto, "context: desk, exec or auto (desk in delegated mode from the desk session, else exec)")
-	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
-	notAfterFlag := fs.String("not-after", "", "tell: RFC 3339 time after which the message is dropped undelivered; it is held until the worker is at rest")
-	factsFlag := fs.String("facts-valid-until", "", "tell: RFC 3339 time the message's facts hold until, shown in its header")
-	urgencyFlag := fs.String("urgency", "", "tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)")
-	keyFlag := fs.String("key", "", "tell: idempotency key; the same key and message is sent once")
-	pos, err := interspersed(fs, rest)
+	g, fs, pos, err := parseGenericFlags(cmd, rest) // genericflags.go
 	if err != nil {
 		return err
 	}
 	switch cmd {
 	case "coordinator":
-		if *handoffFlag || *handoffShowFlag || *notesFileFlag != "" {
-			o := coordinatorHandoffOpts{Handoff: *handoffFlag, Show: *handoffShowFlag, NotesFile: *notesFileFlag, Reason: *reasonFlag, JSON: *jsonFlag}
+		if *g.handoffFlag || *g.handoffShowFlag || *g.notesFileFlag != "" {
+			o := coordinatorHandoffOpts{Handoff: *g.handoffFlag, Show: *g.handoffShowFlag, NotesFile: *g.notesFileFlag, Reason: *g.reasonFlag, JSON: *g.jsonFlag}
 			return coordinatorHandoffCmd(cfg, liveCoordinatorHandoffEnv(cfg, h.on(cfg.coordSocket())), o, os.Stdin, os.Stdout)
 		}
 		if len(pos) > 0 && coordinatorSubcommands[pos[0]] {
@@ -490,26 +436,26 @@ func run(args []string) error {
 		if len(pos) > 0 {
 			return fmt.Errorf("unknown coordinator command %q (status, ask or reply; the desk session opens with `quartermaster desk`)", pos[0])
 		}
-		if *directFlag && *execFlag {
+		if *g.directFlag && *g.execFlag {
 			return errors.New("coordinator: --direct and --exec are exclusive")
 		}
-		if *execFlag {
+		if *g.execFlag {
 			return coordinatorExecCmd(cfg, liveCoordinatorCLIEnv(cfg, h), os.Stdout)
 		}
 		open := openCoordinator
-		if *directFlag {
+		if *g.directFlag {
 			open = func(cfg Config, h Herdr, kind string) (string, error) {
 				return coordinatorDirectCmd(cfg, h, liveCoordinatorCLIEnv(cfg, h), kind)
 			}
 		}
-		msg, err := open(cfg, h, *kind)
+		msg, err := open(cfg, h, *g.kind)
 		if err != nil {
 			h.Notify("quartermaster: coordinator failed", err.Error())
 			return err
 		}
 		fmt.Println(msg)
 	case "desk":
-		return deskOpenCmd(cfg, h, *kind, *directFlag, *noStartFlag, pos, fs)
+		return deskOpenCmd(cfg, h, *g.kind, *g.directFlag, *g.noStartFlag, pos, fs)
 	case "dispatch":
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
@@ -518,35 +464,35 @@ func run(args []string) error {
 			return err
 		}
 		msg, err := dispatch(cfg, h, pos[0], DispatchOpts{
-			Kind:          *kind,
-			Role:          *roleFlag,
-			RolloutTarget: *rolloutTargetFlag,
-			Backend:       *backend,
-			Focus:         *focus,
-			Host:          *hostFlag,
-			Force:         *force,
-			By:            *by,
-			MaxIterations: *maxIterFlag,
-			SpendUSD:      *spendFlag,
-			HarnessDir:    *harnessDirFlag,
-			FrozenPaths:   freezeFlags,
+			Kind:          *g.kind,
+			Role:          *g.roleFlag,
+			RolloutTarget: *g.rolloutTargetFlag,
+			Backend:       *g.backend,
+			Focus:         *g.focus,
+			Host:          *g.hostFlag,
+			Force:         *g.force,
+			By:            *g.by,
+			MaxIterations: *g.maxIterFlag,
+			SpendUSD:      *g.spendFlag,
+			HarnessDir:    *g.harnessDirFlag,
+			FrozenPaths:   g.freezeFlags,
 		})
 		if err != nil {
 			return err
 		}
 		fmt.Println(msg)
 	case "roles":
-		return rolesCmd(cfg, pos, *jsonFlag, os.Stdout)
+		return rolesCmd(cfg, pos, *g.jsonFlag, os.Stdout)
 	case "headless":
-		return headlessCmd(cfg, pos, *by, os.Stdout)
+		return headlessCmd(cfg, pos, *g.by, os.Stdout)
 	case "rpc":
 		if len(pos) > 0 && (pos[0] == "retain" || pos[0] == "cleanup") {
-			if *force {
+			if *g.force {
 				return errors.New("RPC maintenance has no force override")
 			}
-			return rpcMaintenanceCmd(cfg, pos, *by, *yes, *maxBytes, os.Stdout)
+			return rpcMaintenanceCmd(cfg, pos, *g.by, *g.yes, *g.maxBytes, os.Stdout)
 		}
-		return rpcCmd(cfg, pos, *by, os.Stdout)
+		return rpcCmd(cfg, pos, *g.by, os.Stdout)
 	case "host":
 		if len(pos) != 1 || pos[0] != "list" {
 			return fmt.Errorf("usage: quartermaster host list")
@@ -560,7 +506,7 @@ func run(args []string) error {
 			h.Notify("quartermaster: no bead", err.Error())
 			return err
 		}
-		msg, err := focusBead(cfg, h, id, *kind, *roleFlag) // focus is the operator's key, never the coordinator's
+		msg, err := focusBead(cfg, h, id, *g.kind, *g.roleFlag) // focus is the operator's key, never the coordinator's
 		if err != nil {
 			h.Notify("quartermaster: "+id, err.Error())
 			return err
@@ -571,17 +517,17 @@ func run(args []string) error {
 		if len(pos) > 0 {
 			return fmt.Errorf("usage: quartermaster context [--view desk|exec|auto] [--compact] [--section %s] [--json]", strings.Join(contextSectionNames, ","))
 		}
-		view, err := resolveContextView(cfg, *viewFlag, os.Getenv, os.Getwd)
+		view, err := resolveContextView(cfg, *g.viewFlag, os.Getenv, os.Getwd)
 		if err != nil {
 			return err
 		}
 		if view == contextViewDesk {
-			if sectionFlag.set {
+			if g.sectionFlag.set {
 				return errors.New("context --section picks sections of the exec view; the desk view always has its three (Needs Your Decision, Delegations, Fleet Snapshot)")
 			}
-			return deskContextCmd(cfg, *jsonFlag, os.Stdout)
+			return deskContextCmd(cfg, *g.jsonFlag, os.Stdout)
 		}
-		sections, err := parseContextSections(sectionFlag.values, sectionFlag.set)
+		sections, err := parseContextSections(g.sectionFlag.values, g.sectionFlag.set)
 		if err != nil {
 			return err
 		}
@@ -608,12 +554,12 @@ func run(args []string) error {
 				return err
 			}
 			haveAllBeads = true
-			if sections.has(ctxThreads) && !*compactFlag {
+			if sections.has(ctxThreads) && !*g.compactFlag {
 				wt = worktreed(cfg, h, threads, st.PRs)
 			}
 		}
-		needNext := sections.has(ctxNext) || sections.has(ctxReady) || (sections.has(ctxSummary) && !*compactFlag)
-		needReady := sections.has(ctxReady) || (sections.has(ctxSummary) && !*compactFlag)
+		needNext := sections.has(ctxNext) || sections.has(ctxReady) || (sections.has(ctxSummary) && !*g.compactFlag)
+		needReady := sections.has(ctxReady) || (sections.has(ctxSummary) && !*g.compactFlag)
 		if needNext || needReady {
 			if !haveAllBeads {
 				if needReady {
@@ -638,26 +584,26 @@ func run(args []string) error {
 			inbox, _ = readInbox()
 		}
 		out, err := renderContextWith(cfg, threads, next, ready, inbox, st, wt, time.Now(), ContextOptions{
-			Compact:  *compactFlag,
+			Compact:  *g.compactFlag,
 			Sections: sections,
-			JSON:     *jsonFlag,
+			JSON:     *g.jsonFlag,
 		})
 		if err != nil {
 			return err
 		}
 		fmt.Print(out)
 	case "show":
-		return showCmd(cfg.readBeads().Show, pos, *jsonFlag, os.Stdout)
+		return showCmd(cfg.readBeads().Show, pos, *g.jsonFlag, os.Stdout)
 	case "memory":
-		return memoryCLI(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *jsonFlag) // task_cmd.go
+		return memoryCLI(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *g.jsonFlag) // task_cmd.go
 	case "catchup":
 		if len(pos) > 0 {
 			return fmt.Errorf("usage: quartermaster catchup [--peek] [--json]")
 		}
-		return runCatchup(cfg, *jsonFlag, *peekFlag, os.Stdout)
+		return runCatchup(cfg, *g.jsonFlag, *g.peekFlag, os.Stdout)
 	case "report":
 		now := time.Now()
-		since, err := parseSince(*sinceFlag, now)
+		since, err := parseSince(*g.sinceFlag, now)
 		if err != nil {
 			return err
 		}
@@ -673,7 +619,7 @@ func run(args []string) error {
 		}
 		switch sub {
 		case "":
-			return runDigest(cfg, *deliver, *always, *jsonFlag, os.Stdout)
+			return runDigest(cfg, *g.deliver, *g.always, *g.jsonFlag, os.Stdout)
 		case "show":
 			return showDigest(cfg)
 		case "install":
@@ -688,12 +634,12 @@ func run(args []string) error {
 			return fmt.Errorf("usage: quartermaster digest [show|install|uninstall] [--deliver desktop,slack,stdout,none] [--always] [--json]")
 		}
 	case "inbox":
-		return inboxCmd(cfg, h, pos, *questionsFlag, *jsonFlag, os.Stdout, os.Stderr)
+		return inboxCmd(cfg, h, pos, *g.questionsFlag, *g.jsonFlag, os.Stdout, os.Stderr)
 	case "resolve":
 		if len(pos) != 1 {
 			return fmt.Errorf("usage: quartermaster resolve <bead> [--force]")
 		}
-		msg, err := resolve(cfg, h, pos[0], *force)
+		msg, err := resolve(cfg, h, pos[0], *g.force)
 		if err != nil {
 			return err
 		}
@@ -708,7 +654,7 @@ func run(args []string) error {
 		if err := taskOwnershipFence(os.Getenv, "close", pos[0]); err != nil {
 			return err
 		}
-		if err := closeBead(cfg, liveCloseEnv(cfg), pos[0], *reasonFlag, *by, os.Stdout); err != nil {
+		if err := closeBead(cfg, liveCloseEnv(cfg), pos[0], *g.reasonFlag, *g.by, os.Stdout); err != nil {
 			return err
 		}
 		if cfg.Reaper.reapOnClose() {
@@ -716,13 +662,13 @@ func run(args []string) error {
 		}
 		return nil
 	case "sweep":
-		return sweep(cfg, liveSweepEnv(h), *yes, os.Stdout)
+		return sweep(cfg, liveSweepEnv(h), *g.yes, os.Stdout)
 	case "resume":
-		lines, err := resumeWithBackend(cfg, h, pos, *kind, *backend, *by)
+		lines, err := resumeWithBackend(cfg, h, pos, *g.kind, *g.backend, *g.by)
 		fmt.Print(strings.Join(append(lines, ""), "\n"))
 		return err
 	case "stale":
-		lines, err := stale(cfg, h, *days, *release, *by)
+		lines, err := stale(cfg, h, *g.days, *g.release, *g.by)
 		fmt.Print(strings.Join(append(lines, ""), "\n"))
 		return err
 	case "verify":
@@ -730,9 +676,9 @@ func run(args []string) error {
 		loadVerifyStateInto(&st)
 		// The ticker's server: a worker running elsewhere isn't seen otherwise,
 		// and its bead would look unattended.
-		lines, err := verifyPass(cfg, liveVerifyEnv(cfg, h.on(cfg.coordSocket())), &st, pos, *yes, time.Now())
+		lines, err := verifyPass(cfg, liveVerifyEnv(cfg, h.on(cfg.coordSocket())), &st, pos, *g.yes, time.Now())
 		fmt.Print(strings.Join(append(lines, ""), "\n"))
-		if *yes && !errors.Is(err, errBudget) {
+		if *g.yes && !errors.Is(err, errBudget) {
 			if serr := saveVerifyState(st); serr != nil {
 				return serr
 			}
@@ -742,10 +688,10 @@ func run(args []string) error {
 		}
 		return err
 	case "autonomy":
-		o := autonomyOpts{Class: *classFlag, Action: *actionFlag, Target: *targetFlag, Amount: *amountFlag, For: *forFlag, Probe: *probeFlag}
+		o := autonomyOpts{Class: *g.classFlag, Action: *g.actionFlag, Target: *g.targetFlag, Amount: *g.amountFlag, For: *g.forFlag, Probe: *g.probeFlag}
 		return autonomyCmd(cfg, liveAutonomyEnv(cfg, h.on(cfg.coordSocket())), pos, o, os.Stdout)
 	case "plan":
-		return planCmd(cfg, Beads{}.Show, pos, *by, *forFlag, os.Stdin, os.Stdout)
+		return planCmd(cfg, Beads{}.Show, pos, *g.by, *g.forFlag, os.Stdin, os.Stdout)
 	case "executor":
 		if len(pos) != 1 {
 			return errors.New("usage: quartermaster executor run|install|uninstall|status")
@@ -767,8 +713,8 @@ func run(args []string) error {
 		if err := taskOwnershipFence(os.Getenv, "tell", pos[0]); err != nil {
 			return err
 		}
-		if o := (messageSendOpts{Bead: pos[0], Text: pos[1], NotAfter: *notAfterFlag, FactsValidUntil: *factsFlag, Urgency: *urgencyFlag, Key: *keyFlag, By: *by}); tellMessageFlagged(o) {
-			return tellMessageCmd(liveMessageEnv(cfg, h.on(cfg.coordSocket())), o, *jsonFlag, os.Stdout) // messages.go
+		if o := (messageSendOpts{Bead: pos[0], Text: pos[1], NotAfter: *g.notAfterFlag, FactsValidUntil: *g.factsFlag, Urgency: *g.urgencyFlag, Key: *g.keyFlag, By: *g.by}); tellMessageFlagged(o) {
+			return tellMessageCmd(liveMessageEnv(cfg, h.on(cfg.coordSocket())), o, *g.jsonFlag, os.Stdout) // messages.go
 		}
 		msg, err := tellCmd(cfg, h.on(cfg.coordSocket()), Beads{}.Show, pos[0], pos[1])
 		if err != nil {
@@ -783,17 +729,17 @@ func run(args []string) error {
 			msg string
 			err error
 		)
-		if *questionFlag && pos[0] != layer2Target {
-			msg, err = answerNeedsMeBy(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], "", *expect, *by, "cli", *reasonFlag, *classFlag)
+		if *g.questionFlag && pos[0] != layer2Target {
+			msg, err = answerNeedsMeBy(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], "", *g.expect, *g.by, "cli", *g.reasonFlag, *g.classFlag)
 		} else {
-			msg, err = answerPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], *expect, *by, *classFlag)
+			msg, err = answerPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], *g.expect, *g.by, *g.classFlag)
 		}
 		if msg != "" {
 			fmt.Println(msg)
 		}
 		return err
 	case "board":
-		return runBoardWithOpts(cfg, boardRunOpts{Queue: *queueFlag, Decision: *decisionFlag})
+		return runBoardWithOpts(cfg, boardRunOpts{Queue: *g.queueFlag, Decision: *g.decisionFlag})
 	case "action":
 		// Plugin actions: open one of this plugin's panes.
 		if len(pos) != 1 {
@@ -838,12 +784,12 @@ func run(args []string) error {
 		return tickerStart(cfg)
 	case "configure":
 		opts := configureOpts{
-			Repo:         *repoFlag,
-			Forge:        *forgeFlag,
-			Tracker:      *trackerFlag,
-			Agent:        *kind,
-			BranchPrefix: *branchPrefixFlag,
-			Operator:     *operatorFlag,
+			Repo:         *g.repoFlag,
+			Forge:        *g.forgeFlag,
+			Tracker:      *g.trackerFlag,
+			Agent:        *g.kind,
+			BranchPrefix: *g.branchPrefixFlag,
+			Operator:     *g.operatorFlag,
 		}
 		lines, err := configure(cfg, opts)
 		fmt.Print(strings.Join(append(lines, ""), "\n"))
