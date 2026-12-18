@@ -86,7 +86,7 @@ func TestDeskActionsQueueJobsAndActImmediately(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.Request.By != cfg.operatorName() || spec.Request.Verb != JobVerbMerge || !strings.Contains(spec.Request.Why, "green (via desk tap (device iphone181))") || spec.Key != "desk-m1" {
+	if spec.Request.By != cfg.operatorName() || spec.Request.Verb != JobVerbMerge || spec.Request.Why != "green (via desk)" || spec.Key != "desk-m1" {
 		t.Fatalf("job request = %+v key %q", spec.Request, spec.Key)
 	}
 	// The same key is the same job.
@@ -109,6 +109,13 @@ func TestDeskActionsQueueJobsAndActImmediately(t *testing.T) {
 	}
 	if code, again, _ := postDeskAction(t, s, `{"verb":"AUTONOMY_OFF","key":"off1"}`, deskMutationHeaders()); code != http.StatusOK || again.ID != off.ID || !again.Deduped {
 		t.Fatalf("autonomy off again = %d %+v", code, again)
+	}
+	// The same key with other arguments is another action, refused.
+	if code, _, _ := postDeskAction(t, s, `{"verb":"SET_LEVEL","args":{"level":"5"},"key":"same"}`, deskMutationHeaders()); code != http.StatusOK {
+		t.Fatal("set level with a fresh key failed")
+	}
+	if code, _, body := postDeskAction(t, s, `{"verb":"SET_LEVEL","args":{"level":"3"},"key":"same"}`, deskMutationHeaders()); code != http.StatusConflict {
+		t.Fatalf("key reused with other arguments = %d %s", code, body)
 	}
 	if code, _, body := postDeskAction(t, s, `{"verb":"AUTONOMY_ON","key":"on1"}`, deskMutationHeaders()); code != http.StatusOK || autonomyStopped() {
 		t.Fatalf("autonomy on = %d %s", code, body)

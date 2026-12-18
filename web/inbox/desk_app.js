@@ -827,7 +827,8 @@
       submit: async (title) => {
         const res = await runAction('CREATE_TASK', '', { title }, { label: 'New task', fallback: { draft: `Create a task: ${title}` } });
         state.prompt.busy = false;
-        closeStrip();
+        // A null result drafted the request in the chat: leave focus there.
+        closeStrip(res !== null);
         if (res?.task) openTask(res.task);
       },
     });
@@ -840,9 +841,9 @@
       submit: async (value) => {
         const want = M.parseGlobalLevel(value);
         if (!want) throw new Error('Give a level 0–8; level 8 takes a lease of 1h, 4h or 8h.');
-        await runAction('SET_LEVEL', '', want, { label: `Global level ${want.level}`, fallback: { draft: `Set the global autonomy level to L${want.level}` } });
+        const res = await runAction('SET_LEVEL', '', want, { label: `Global level ${want.level}`, fallback: { draft: `Set the global autonomy level to L${want.level}` } });
         state.prompt.busy = false;
-        closeStrip();
+        closeStrip(res !== null);
       },
     });
   }
