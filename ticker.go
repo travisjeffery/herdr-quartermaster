@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -1903,14 +1904,10 @@ func tickerRun(cfg Config) error {
 	var notifyWG sync.WaitGroup
 	t.notifyCtx = notifyCtx
 	t.notifyWG = &notifyWG
-	if cfg.Tap.Enabled {
-		// The tap endpoint rides the ticker: no new daemon. A bind failure
-		// (no tailnet, port taken) leaves the ticker running and taps off.
-		if ln, err := startTapServerWithConfig(cfg, livePromptEnv(cfg, t.herdr), liveTapInboxEnv(cfg, t.herdr), logger.Printf); err != nil {
-			logger.Printf("tap: %v (approval taps unavailable)", err)
-		} else {
-			defer ln.Close()
-		}
+	if ln := tickerTapServer(cfg, func() (net.Listener, error) {
+		return startTapServerWithConfig(cfg, livePromptEnv(cfg, t.herdr), liveTapInboxEnv(cfg, t.herdr), logger.Printf)
+	}, logger.Printf); ln != nil {
+		defer ln.Close()
 	}
 	done := make(chan struct{})
 	defer close(done)
@@ -1975,6 +1972,26 @@ func tickerRun(cfg Config) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// tickerTapServer starts the tap endpoint inside the ticker, which it rides
+// unless [tap] standalone hands it to its own service (supervised_service.go),
+// and returns its listener. A bind failure (no tailnet, port taken) leaves
+// the ticker running and taps off.
+func tickerTapServer(cfg Config, start func() (net.Listener, error), logf func(string, ...any)) net.Listener {
+	if !cfg.Tap.Enabled {
+		return nil
+	}
+	if cfg.Tap.Standalone {
+		logf("tap: [tap] standalone is set: the web server runs as its own service (%s), not in the ticker", tapServiceUnit)
+		return nil
+	}
+	ln, err := start()
+	if err != nil {
+		logf("tap: %v (approval taps unavailable)", err)
+		return nil
+	}
+	return ln
 }
 
 // refreshPiRouter keeps the embedded pi extension, router.json and quota.json
@@ -2047,12 +2064,40 @@ func refreshTickerConfig(t *Ticker, routerCfg *Config, load func() (Config, erro
 	}
 }
 
+// tickerSubcommands are what `quartermaster ticker <sub>` takes in main.go.
+var tickerSubcommands = map[string]bool{"run": true, "start": true, "stop": true, "status": true, "notifications": true}
+
+// tickerUnit is the ticker's service manager when `quartermaster ticker
+// service install` has put the ticker under one (supervised_service.go), and
+// nil otherwise. With it, start and stop go through the service manager
+// rather than a detached process and a signal, so no second ticker starts
+// beside the service's and a stopped one is not restarted. Tests replace it.
+var tickerUnit = func() *serviceManager {
+	if !tickerService.installedOn(defaultPlatform) {
+		return nil
+	}
+	m := tickerService.manager(defaultPlatform)
+	return &m
+}
+
+// tickerUnitStartWait is how long tickerStart waits for a ticker its service
+// manager started to write its pid file.
+var tickerUnitStartWait = 5 * time.Second
+
 func tickerStart(cfg Config) error {
+	unit := tickerUnit()
 	if pid := runningPID(); pid != 0 {
 		sock := runningSocket()
+		outside := false
+		if unit != nil {
+			st := unit.state()
+			outside = st.Known && st.PID != pid
+		}
 		switch {
 		case runningLegacy():
 			fmt.Printf("ticker (pid %d) is %s's, from before the rename; restarting it as %s\n", pid, runningTool(), toolName)
+		case outside:
+			fmt.Printf("ticker (pid %d) runs outside %s; restarting it under the service\n", pid, unit.name())
 		case sock != "" && sameSocket(sock, cfg.coordSocket()):
 			fmt.Printf("ticker already running (pid %d)\n", pid)
 			return nil
@@ -2067,6 +2112,22 @@ func tickerStart(cfg Config) error {
 		if err := tickerStop(); err != nil {
 			return err
 		}
+	}
+	if unit != nil {
+		if err := unit.start(); err != nil {
+			return err
+		}
+		// The service manager answers once the process exists, before the
+		// ticker has written its pid file.
+		for deadline := time.Now().Add(tickerUnitStartWait); runningPID() == 0 && time.Now().Before(deadline); {
+			time.Sleep(100 * time.Millisecond)
+		}
+		pid := runningPID()
+		if pid == 0 {
+			return fmt.Errorf("%s started, but the ticker is not running; see %s and %s", unit.name(), unit.logHint(), logPath())
+		}
+		fmt.Printf("ticker started (pid %d) by %s, log %s\n", pid, unit.name(), logPath())
+		return nil
 	}
 	self, err := os.Executable()
 	if err != nil {
@@ -2087,10 +2148,37 @@ func tickerStart(cfg Config) error {
 
 func tickerStop() error {
 	pid := runningPID()
+	if unit := tickerUnit(); unit != nil {
+		// Also with no ticker running: a unit waiting to restart one is
+		// stopped too.
+		stopErr := unit.stop()
+		switch {
+		case pid == 0:
+			fmt.Println("ticker not running")
+			return nil
+		case runningPID() != pid:
+			fmt.Printf("ticker stopped (pid %d) by %s\n", pid, unit.name())
+			return nil
+		case stopErr != nil:
+			fmt.Fprintf(os.Stderr, "quartermaster: %v; stopping the ticker by its pid\n", stopErr)
+		}
+		// It runs outside the service, or the service manager could not be
+		// reached. The ticker exits 0 on SIGTERM, which the service's
+		// restart-on-failure leaves alone.
+	}
 	if pid == 0 {
 		fmt.Println("ticker not running")
 		return nil
 	}
+	if err := tickerSignalStop(pid); err != nil {
+		return err
+	}
+	fmt.Printf("ticker stopped (pid %d)\n", pid)
+	return nil
+}
+
+// tickerSignalStop stops the ticker running as pid and waits for it to go.
+func tickerSignalStop(pid int) error {
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
 		return err
 	}
@@ -2101,7 +2189,6 @@ func tickerStop() error {
 	if runningPID() == pid {
 		return fmt.Errorf("ticker (pid %d) did not stop within 30s", pid)
 	}
-	fmt.Printf("ticker stopped (pid %d)\n", pid)
 	return nil
 }
 
@@ -2123,8 +2210,19 @@ func tickerStatus(cfg Config) {
 		if w := socketWarning(runningSocket(), cfg.coordSocket(), os.Getenv("HERDR_SOCKET_PATH")); w != "" {
 			fmt.Println("warning:", w)
 		}
+		if unit := tickerUnit(); unit != nil {
+			switch st := unit.state(); {
+			case st.Known && st.PID == pid:
+				fmt.Printf("supervised by %s\n", unit.name())
+			case st.Known:
+				fmt.Printf("warning: %s is installed but this ticker runs outside it; run `%s ticker start` to move it under the service\n", unit.name(), toolName)
+			}
+		}
 	} else {
 		fmt.Println("ticker not running")
+		if unit := tickerUnit(); unit != nil {
+			fmt.Printf("%s is installed; `%s ticker start` starts it\n", unit.name(), toolName)
+		}
 	}
 }
 

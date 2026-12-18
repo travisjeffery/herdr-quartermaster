@@ -415,7 +415,14 @@ func run(args []string) error {
 	case "distill":
 		return distillCmd(cfg, liveDistillEnv(cfg), rest, os.Stdout)
 	case "tap":
+		if c, ok := lookupSubcommand(cmd, rest); ok { // cmdregistry.go
+			return runRegisteredCommand(cfg, h, cmd+" "+rest[0], c, rest[1:])
+		}
 		return tapCmd(cfg, livePromptEnv(cfg, h.on(cfg.coordSocket())), rest)
+	case "ticker":
+		if c, ok := lookupSubcommand(cmd, rest); ok { // cmdregistry.go
+			return runRegisteredCommand(cfg, h, cmd+" "+rest[0], c, rest[1:])
+		}
 	case "coordinator":
 		if c, ok := lookupSubcommand(cmd, rest); ok { // cmdregistry.go
 			return runRegisteredCommand(cfg, h, cmd+" "+rest[0], c, rest[1:])

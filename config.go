@@ -2008,6 +2008,12 @@ type TapConfig struct {
 	Enabled bool     `toml:"enabled"`
 	Port    int      `toml:"port"` // 0 takes defaultTapPort
 	Devices []string `toml:"devices"`
+	// Standalone hands the tap server to its own supervised service
+	// (`quartermaster tap service install`, which runs `tap serve`): the
+	// ticker then leaves the listener alone, so restarting either one never
+	// restarts the other. False (default) keeps the server in the ticker.
+	// The ticker reads it once, when it starts.
+	Standalone bool `toml:"standalone"`
 	// V1DecisionAnswerEnabled enables opt-in T2b JSON decision confirmation
 	// and answer endpoints (POST /v1/decisions/{id}/confirm and /answer plus
 	// presentation_nonce minting on GET /v1/decisions/{id}). Off by default so

@@ -1752,6 +1752,9 @@ func tapInboxURL(cfg Config) (string, error) {
 	return strings.TrimSuffix(u, "/desk") + "/inbox", nil
 }
 
+// tapSubcommands are what tapCmd takes.
+var tapSubcommands = map[string]bool{"links": true, "url": true, "serve": true, "passkey": true}
+
 // tapCmd is `quartermaster tap links|url|serve|passkey`.
 func tapCmd(cfg Config, env promptEnv, pos []string) error {
 	if len(pos) == 0 {
@@ -1791,7 +1794,10 @@ func tapCmd(cfg Config, env promptEnv, pos []string) error {
 		defer ln.Close()
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-		<-sig // the ticker runs this itself when [tap] is on; serve is for a staged run
+		// The ticker runs this itself when [tap] is on. serve is for a staged
+		// run, and what the tap service runs once [tap] standalone takes the
+		// server out of the ticker (supervised_service.go).
+		<-sig
 		return nil
 	case "passkey":
 		return tapPasskeyCmd(cfg, pos[1:], os.Stdin, os.Stdout, os.Stderr)
