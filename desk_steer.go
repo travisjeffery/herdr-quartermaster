@@ -60,7 +60,8 @@ func (s *deskDaemon) steerInput(id string) bool {
 		s.inputMu.Unlock()
 		return true
 	}
-	if strings.HasPrefix(strings.TrimSpace(rec.Text), "/") {
+	message := rec.modelText()
+	if strings.HasPrefix(strings.TrimSpace(message), "/") {
 		s.mu.Lock()
 		s.inputModes[id] = deskInputModeQueue
 		s.mu.Unlock()
@@ -99,7 +100,7 @@ func (s *deskDaemon) steerInput(id string) bool {
 		return false
 	}
 	s.inputQueue = slices.DeleteFunc(s.inputQueue, func(q string) bool { return q == id })
-	s.steer = deskSteer{inputID: id, text: rec.Text}
+	s.steer = deskSteer{inputID: id, text: message}
 	p, turnID := s.proc, s.activeTurnID
 	s.mu.Unlock()
 	_, _ = s.stream.Append(DeskUIEvent{
@@ -115,7 +116,7 @@ func (s *deskDaemon) steerInput(id string) bool {
 	})
 	s.inputMu.Unlock()
 
-	fields := map[string]any{"message": rec.Text}
+	fields := map[string]any{"message": message}
 	if len(images) > 0 {
 		fields["images"] = images
 	}
@@ -256,7 +257,7 @@ func (s *deskDaemon) reconcileSteer() {
 		if r, lerr := loadDeskInput(id); lerr == nil && r.State == DeskInputInFlight {
 			r.State, r.UncertainAt, r.UpdatedAt = DeskInputUncertain, now, now
 			r.Error = "steer delivery unknown: " + err.Error()
-			r.SessionConfirmed = deskSessionHasInput(r.SessionFile, r.Text)
+			r.SessionConfirmed = deskSessionHasInput(r.SessionFile, r.modelText())
 			_ = saveDeskInput(r)
 		}
 	}

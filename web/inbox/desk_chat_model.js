@@ -2,18 +2,20 @@
   'use strict';
 
   // Desk chat model: the pure reducer behind the conversation with the desk
-  // agent, and the codec for replying to one specific message.
+  // agent, and what a reply to one specific message sends and shows.
   //
   // Protocol: /desk/snapshot for the tail, then SSE /desk/events from its
   // cursor. Events are deduplicated by seq, and an assistant_message replaces
   // the streamed deltas of the same turn.
   //
-  // Replies are carried in the message text itself, as a short header and a
-  // Markdown quote. The desk runs disposable model sessions that only carry
-  // the last few exchanges, so a bare "reply to message N" would point at
-  // something the model can no longer see; the quote is the context. It also
-  // means every other client (the terminal desk, the durable timeline) shows
-  // a reply as readable text with no protocol change.
+  // A reply is sent as a `reply_to` field naming the message by the id the
+  // timeline has for it (a desk message's turn, an input's id), with the
+  // selected part when only part was picked. The text stays what was typed.
+  // The desk daemon checks the reference and writes the header and quote the
+  // model reads, since a disposable model session cannot see a message by
+  // its id; the admitted event carries the resolved reference back, and it
+  // is drawn from that. Messages sent before this carried the header and
+  // quote in their text, and those are still read for the history.
 
   const text = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
   const list = (v) => (Array.isArray(v) ? v : []);
@@ -54,6 +56,7 @@
     if (kind === 'input_admitted') {
       const e = entryFor(m, `in:${ev.input_id}`, () => ({ role: 'user', inputID: text(ev.input_id), seq, at: ev.at }));
       e.text = text(ev.text);
+      e.reply = sentReply(ev.reply_to);
       e.origin = originOf(ev);
       e.attachments = list(ev.attachments).map((a) => text(a?.id ?? a)).filter(Boolean);
       e.state = 'admitted';
@@ -145,12 +148,15 @@
 
   // ---- replies ----
 
+  // The header and quote older messages carried in their text.
   const REPLY = /^\[replying to (the desk's message|my message|an automated update)(?: from ([0-9]{1,2}:[0-9]{2}))? \(([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\)\]\n((?:>[^\n]*\n?)+)\n?([\s\S]*)$/;
-  const WHO = { desk: "the desk's message", you: 'my message', system: 'an automated update' };
-  const WHO_BACK = Object.fromEntries(Object.entries(WHO).map(([k, v]) => [v, k]));
+  const WHO_BACK = { "the desk's message": 'desk', 'my message': 'you', 'an automated update': 'system' };
+  // A selection longer than this says no more than its start does.
+  const SELECTION_MAX = 4000;
 
   // The part of a message worth quoting: enough to stand on its own for a
   // model that has never seen the original, short enough to stay a reference.
+  // The desk daemon bounds the quote it writes the same way.
   const excerpt = (raw, { maxChars = 600, maxLines = 8 } = {}) => {
     const lines = text(raw).replace(/\r\n?/g, '\n').trim().replace(/\n{3,}/g, '\n\n').split('\n');
     let out = lines.slice(0, maxLines).join('\n');
@@ -169,35 +175,58 @@
   // What the operator wrote, without any reply header it was sent under.
   const bodyOf = (raw) => decodeReply(raw)?.body ?? text(raw);
 
-  const entryText = (e) => {
-    if (!e) return '';
-    if (e.role === 'desk') return [...list(e.parts), e.live ? stripToolLines(e.live) : ''].filter(Boolean).join('\n\n');
-    if (e.role === 'user') return bodyOf(e.text);
-    return text(e.text);
-  };
-
   // A reply target is addressed by the ID the timeline already has for it.
   const refOf = (e) => (e?.role === 'desk' ? text(e.turn) : e?.role === 'user' ? text(e.inputID) : '');
   const keyOfRef = (ref) => (/^(turn|code)-/.test(text(ref)) ? `turn:${ref}` : `in:${ref}`);
 
+  // The reference the daemon resolved for an admitted reply.
+  const sentReply = (r) => {
+    const turn = text(r?.turn_id);
+    const ref = turn || text(r?.input_id);
+    if (!ref) return null;
+    const who = ['desk', 'you', 'system'].includes(r.who) ? r.who : turn ? 'desk' : 'you';
+    return { key: turn ? `turn:${ref}` : `in:${ref}`, ref, who, at: r.at || '', time: '', quote: text(r.quote) };
+  };
+
+  // The message a message replies to: {key, ref, who, at, time, quote}, with
+  // `at` a timestamp (a resolved reference) or `time` an HH:MM (an older
+  // in-text header).
+  const replyOf = (e) => {
+    if (e?.role !== 'user') return null;
+    if (e.reply) return e.reply;
+    const old = decodeReply(e.text);
+    return old ? { key: keyOfRef(old.ref), ref: old.ref, who: old.who, at: '', time: old.time, quote: old.quote } : null;
+  };
+
+  const entryText = (e) => {
+    if (!e) return '';
+    if (e.role === 'desk') return [...list(e.parts), e.live ? stripToolLines(e.live) : ''].filter(Boolean).join('\n\n');
+    if (e.role === 'user') return e.reply ? text(e.text) : bodyOf(e.text);
+    return text(e.text);
+  };
+
+  // `quote` is shown while composing; `selected` is the part the operator
+  // picked, sent for the daemon to quote instead of its own excerpt.
   const replyTarget = (e, { quote = '', time = '' } = {}) => {
     const ref = refOf(e);
     if (!ref) return null;
     const who = e.role === 'desk' ? 'desk' : e.origin === 'system' ? 'system' : 'you';
-    const picked = excerpt(quote) || excerpt(entryText(e));
-    return picked ? { ref, who, time: /^[0-9]{1,2}:[0-9]{2}$/.test(time) ? time : '', quote: picked } : null;
+    const selected = text(quote).trim().slice(0, SELECTION_MAX);
+    const picked = excerpt(selected) || excerpt(entryText(e));
+    return picked ? { ref, who, time: /^[0-9]{1,2}:[0-9]{2}$/.test(time) ? time : '', quote: picked, selected } : null;
   };
 
-  const encodeReply = (target, body) => {
-    const b = text(body).trim();
-    if (!target || !text(target.ref) || !text(target.quote).trim()) return b;
-    const head = `[replying to ${WHO[target.who] || WHO.desk}${target.time ? ` from ${target.time}` : ''} (${target.ref})]`;
-    const quote = text(target.quote).trim().split('\n').map((l) => (l ? `> ${l}` : '>')).join('\n');
-    return `${head}\n${quote}\n\n${b}`;
+  // A desk message is addressed by its turn, an input by its input id.
+  const replyTo = (target) => {
+    const ref = text(target?.ref);
+    if (!ref) return null;
+    const out = target.who === 'desk' ? { turn_id: ref } : { input_id: ref };
+    if (text(target.selected)) out.quote = text(target.selected);
+    return out;
   };
 
   // The desk's direct commands (desk_route.go) must reach it exactly as
-  // typed: no task prefix and no reply header.
+  // typed: no task prefix and no reply reference.
   const DESK_ROUTE = /^(status\??|ack|answer|close)(\s|$)/i;
   const withContext = (raw, context) => {
     const body = text(raw).trim();
@@ -205,10 +234,15 @@
     return `${context}: ${body}`;
   };
 
+  // What POST /desk/messages is sent for a message: its text, and the
+  // message it replies to.
   const composeMessage = ({ body = '', context = '', reply = null } = {}) => {
     const b = text(body).trim();
-    if (DESK_ROUTE.test(b)) return b;
-    return encodeReply(reply, withContext(b, context));
+    if (DESK_ROUTE.test(b)) return { text: b };
+    const out = { text: withContext(b, context) };
+    const to = replyTo(reply);
+    if (to) out.reply_to = to;
+    return out;
   };
 
   // The entries the log shows, in order; the message cursor moves over these.
@@ -224,7 +258,7 @@
 
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskChatModel = Object.freeze({
-    createModel, applyEvent, applySnapshot, stripToolLines, withContext, composeMessage, excerpt, encodeReply, decodeReply, bodyOf,
-    entryText, refOf, keyOfRef, replyTarget, visibleEntries, lastDeskEntry,
+    createModel, applyEvent, applySnapshot, stripToolLines, withContext, composeMessage, excerpt, decodeReply, bodyOf,
+    entryText, refOf, keyOfRef, replyOf, replyTarget, visibleEntries, lastDeskEntry,
   });
 })(typeof globalThis === 'undefined' ? this : globalThis);

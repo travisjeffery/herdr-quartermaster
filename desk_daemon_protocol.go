@@ -59,6 +59,9 @@ type DeskDaemonRequest struct {
 	// Mode is a submitted input's mode: "queue" or empty (steer into a
 	// running turn).
 	Mode string `json:"mode,omitempty"`
+	// ReplyTo is a submitted input's reply reference, sent only under
+	// submit_reply.
+	ReplyTo *DeskReplyTo `json:"reply_to,omitempty"`
 }
 
 // DeskDaemonReply is one JSON line returned for non-streaming ops.
@@ -130,6 +133,8 @@ type DeskSubmitInput struct {
 	ClientID      string   `json:"client_id,omitempty"`
 	Text          string   `json:"text"`
 	AttachmentIDs []string `json:"attachment_ids,omitempty"`
+	// ReplyTo names the earlier timeline message this input replies to.
+	ReplyTo *DeskReplyTo `json:"reply_to,omitempty"`
 	// Mode "queue" waits for the running turn to settle; empty steers the
 	// input into a running turn.
 	Mode string `json:"mode,omitempty"`
@@ -508,11 +513,11 @@ func (s *deskDaemon) handle(req DeskDaemonRequest) DeskDaemonReply {
 			Events:   events,
 		}
 
-	case "submit", deskSubmitWithAttachmentsOp:
-		if (req.Op == deskSubmitWithAttachmentsOp) != (len(req.AttachmentIDs) > 0) {
-			return deskDaemonErrorReply(&DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "use submit for text only or submit_with_attachments with one or more attachment_ids"})
+	case "submit", deskSubmitWithAttachmentsOp, deskSubmitReplyOp:
+		if req.Op != deskSubmitOp(len(req.AttachmentIDs) > 0, req.ReplyTo != nil) {
+			return deskDaemonErrorReply(&DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "use submit for text only, submit_with_attachments with one or more attachment_ids, or submit_reply with a reply_to"})
 		}
-		rec, deduped, err := s.admitInputWithMode(req.InputID, req.ClientID, req.Text, req.AttachmentIDs, req.Mode)
+		rec, deduped, err := s.admitInputReply(req.InputID, req.ClientID, req.Text, req.AttachmentIDs, req.Mode, req.ReplyTo)
 		if err != nil {
 			return deskDaemonErrorReply(err)
 		}
@@ -602,7 +607,7 @@ func (s *deskDaemon) handle(req DeskDaemonRequest) DeskDaemonReply {
 	}
 	return deskDaemonErrorReply(&DeskDaemonError{
 		Code:    DeskDaemonCodeBadRequest,
-		Message: fmt.Sprintf("unknown desk daemon op %q (want status, snapshot, events, submit, submit_with_attachments, inputs, reconcile, rotate, wake, ack or stop)", req.Op),
+		Message: fmt.Sprintf("unknown desk daemon op %q (want status, snapshot, events, submit, submit_with_attachments, submit_reply, inputs, reconcile, rotate, wake, ack or stop)", req.Op),
 	})
 }
 
@@ -881,20 +886,23 @@ func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, af
 
 func (c *DeskDaemonClient) Submit(ctx context.Context, in DeskSubmitInput) (DeskInputRecord, bool, error) {
 	// Legacy daemons ignore unknown fields on "submit", but reject unknown
-	// operations. Never retry an image submission using the text-only op.
-	op := "submit"
-	if len(in.AttachmentIDs) > 0 {
-		op = deskSubmitWithAttachmentsOp
-	}
+	// operations. Never retry an image submission or a reply using the
+	// text-only op.
+	op := deskSubmitOp(len(in.AttachmentIDs) > 0, in.ReplyTo != nil)
 	r, err := c.call(ctx, DeskDaemonRequest{
 		Op:            op,
 		InputID:       in.InputID,
 		ClientID:      in.ClientID,
 		Text:          in.Text,
 		AttachmentIDs: in.AttachmentIDs,
+		ReplyTo:       in.ReplyTo,
 		Mode:          in.Mode,
 	})
 	if err != nil {
+		var de *DeskDaemonError
+		if op == deskSubmitReplyOp && errors.As(err, &de) && de.Code == DeskDaemonCodeBadRequest && strings.HasPrefix(de.Message, "unknown desk daemon op") {
+			return DeskInputRecord{}, false, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "the running desk daemon is an older build that cannot take a reply; restart it, or send the message without replying"}
+		}
 		return DeskInputRecord{}, false, err
 	}
 	if r.Input == nil {
@@ -1221,7 +1229,7 @@ func (h *DeskDaemonHTTPProjection) maxSubmitBytes() int64 {
 	if h != nil && h.MaxSubmitBytes > 0 {
 		return h.MaxSubmitBytes
 	}
-	return deskDaemonInputMaxBytes + (8 << 10)
+	return deskDaemonInputMaxBytes + deskReplySelectionMaxBytes + (8 << 10)
 }
 
 func (h *DeskDaemonHTTPProjection) authorized(r *http.Request) bool {

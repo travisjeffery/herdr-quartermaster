@@ -161,6 +161,7 @@ type DeskInputRecord struct {
 	ClientID      string              `json:"client_id,omitempty"`
 	Text          string              `json:"text"`
 	Attachments   []DeskAttachmentRef `json:"attachments,omitempty"`
+	ReplyTo       *DeskReplyRef       `json:"reply_to,omitempty"`
 	PayloadSHA256 string              `json:"payload_sha256"`
 	// Mode "queue" held the input until the running turn settled; empty
 	// lets it be steered into a running turn.
@@ -200,6 +201,7 @@ type DeskUIEvent struct {
 	Role         string              `json:"role,omitempty"`
 	Text         string              `json:"text,omitempty"`
 	Attachments  []DeskAttachmentRef `json:"attachments,omitempty"`
+	ReplyTo      *DeskReplyRef       `json:"reply_to,omitempty"`
 	Delta        string              `json:"delta,omitempty"`
 	ToolCallID   string              `json:"tool_call_id,omitempty"`
 	ToolName     string              `json:"tool_name,omitempty"`
@@ -779,6 +781,18 @@ func (u *deskUIStream) ReadTail(limit int) (events []DeskUIEvent, hasMoreBefore 
 		all = []DeskUIEvent{}
 	}
 	return all, hasMoreBefore, streamID, baseSeq, lastSeq, nil
+}
+
+// All returns every committed event in seq order, for resolving a reply's
+// reference to an earlier message.
+func (u *deskUIStream) All() ([]DeskUIEvent, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	events, _, err := scanDeskUIEventsFile(u.path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	return events, nil
 }
 
 // Subscribe validates the cursor, registers a live subscriber, and reads any

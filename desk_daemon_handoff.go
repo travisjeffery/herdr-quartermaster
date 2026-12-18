@@ -187,7 +187,7 @@ func (s *deskDaemon) handoffRequestLocked(inputIDs []string) deskHandoff {
 			continue
 		}
 		if rec, err := loadDeskInput(id); err == nil {
-			add(rec.Text, len(rec.Attachments), rec.AdmittedAt)
+			add(rec.modelText(), len(rec.Attachments), rec.AdmittedAt)
 		}
 	}
 	h.Request = clipDeskCarryText(strings.Join(texts, "\n\n"), deskCarryTextMax)

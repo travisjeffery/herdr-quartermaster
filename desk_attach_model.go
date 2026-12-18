@@ -75,6 +75,7 @@ type deskAttachItem struct {
 	ClientID      string
 	Text          string
 	Attachments   []DeskAttachmentRef
+	ReplyTo       *DeskReplyRef
 	InputState    string
 	ErrorMsg      string
 	ReconcileNote string
@@ -932,6 +933,9 @@ func (m *deskAttachModel) applyEvent(ev DeskUIEvent, fromSnapshot bool) {
 		if len(ev.Attachments) > 0 {
 			it.Attachments = slices.Clone(ev.Attachments)
 		}
+		if ev.ReplyTo != nil {
+			it.ReplyTo = ev.ReplyTo
+		}
 
 	case DeskUIEventInputState:
 		m.applyInputStateEvent(ev, fromSnapshot)
@@ -1120,6 +1124,9 @@ func (m *deskAttachModel) ApplySnapshot(snap DeskDaemonSnapshot) {
 			if len(rec.Attachments) > 0 {
 				it.Attachments = slices.Clone(rec.Attachments)
 			}
+			if rec.ReplyTo != nil {
+				it.ReplyTo = rec.ReplyTo
+			}
 			if rec.State == DeskInputReconciled {
 				it.ReconcileNote = formatReconcileSummary(rec.ReconcileDecision, rec.ReconcileNote)
 			}
@@ -1252,6 +1259,9 @@ func (m *deskAttachModel) ApplySubmitResultWithRefs(inputID, text string, stored
 	it := m.ensureUserItem(rec.InputID, rec.ClientID, rec.Text, rec.AdmittedAt, rec.State, rec.Error, false, false)
 	if len(rec.Attachments) > 0 {
 		it.Attachments = slices.Clone(rec.Attachments)
+	}
+	if rec.ReplyTo != nil {
+		it.ReplyTo = rec.ReplyTo
 	}
 	if m.draft.InputID == inputID &&
 		m.draft.Text == m.draft.AttemptedRaw &&
