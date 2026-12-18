@@ -121,7 +121,8 @@ Operate Quartermaster's dedicated fsync=on PostgreSQL store.
 store tls adds optional remote worker hosts over Tailnet TLS 1.3 with
 per-host client certificates (quartermaster store tls help).
 
-Common options:
+Common options (config.toml [store] keys data_dir, pgdata, config_dir, backup_dir,
+socket_dir, database and port are their defaults when set; a flag overrides its key):
   --data-dir DIR      root directory for versioned PGDATA and backups
                       (Linux: ~/.local/share/quartermaster/pg; macOS: ~/Library/Application Support/quartermaster/pg)
   --pgdata DIR        versioned PostgreSQL data directory (default: <data-dir>/pg<major>)
