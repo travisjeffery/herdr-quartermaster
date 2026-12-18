@@ -432,6 +432,12 @@
   // changes keep coming (a busy fleet writes a note every few seconds).
   const reloadDelay = ({ now, lastLoadAt = 0, debounce = 400, gap = 4000 }) => Math.max(debounce, lastLoadAt + gap - now);
 
+  // The server pings a quiet stream every 25 seconds. A stream that has
+  // said nothing for this long is a dead connection the browser has not
+  // noticed yet (a phone that changed networks): the page treats it as down.
+  const STREAM_SILENT_MS = 70000;
+  const streamSilent = ({ now, lastAt = 0 }) => now - lastAt > STREAM_SILENT_MS;
+
   // How long to wait before opening the stream again after it closed for
   // good: 2s, doubling to a minute.
   const streamBackoff = (attempt) => Math.min(60000, 2000 * 2 ** Math.max(0, Math.min(Number(attempt) || 0, 10)));
@@ -441,6 +447,6 @@
     actionID, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
     closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, parseEventLine, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
-    pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff,
+    pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,
   });
 })(typeof globalThis === 'undefined' ? this : globalThis);

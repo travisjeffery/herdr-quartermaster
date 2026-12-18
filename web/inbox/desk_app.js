@@ -236,8 +236,8 @@
   // rate.
   let changeES = null;
   let live = false;
-  let streamOpens = 0;
   let streamAttempt = 0;
+  let lastStreamAt = 0;
   let pendingChange = null;
   let changeTimer = 0;
   function onChange(change) {
@@ -266,10 +266,14 @@
     es.onopen = () => {
       live = true;
       streamAttempt = 0;
-      // Whatever changed while the stream was down was never announced.
-      if (streamOpens++ > 0) onChange(M.parseChange(null));
+      lastStreamAt = Date.now();
+      // The stream announces what changes from here on. Whatever changed
+      // before it opened (while it was down, or between the first snapshot
+      // and this moment) was never announced, so look once now.
+      onChange(M.parseChange(null));
     };
-    es.addEventListener('change', (msg) => onChange(M.parseChange(msg.data)));
+    es.addEventListener('ping', () => { lastStreamAt = Date.now(); });
+    es.addEventListener('change', (msg) => { lastStreamAt = Date.now(); onChange(M.parseChange(msg.data)); });
     es.onerror = () => {
       live = false;
       // Still open or reconnecting on its own (the stream ends itself every
@@ -1494,8 +1498,12 @@
   });
   window.setInterval(() => {
     if (document.hidden) return;
-    const every = M.pollEvery(live);
     const now = Date.now();
+    // A connection that died without an error (a phone that changed
+    // networks) still looks open. The server pings a quiet stream, so one
+    // that has said nothing is down: poll at the usual rate and reopen it.
+    if (changeES && live && M.streamSilent({ now, lastAt: lastStreamAt })) { disconnectChanges(); connectChanges(); }
+    const every = M.pollEvery(live);
     if (!state.busy && !state.prompt?.busy && M.pollDue({ now, lastAt: lastLoadAt, every: every.snapshot })) void load();
     if (M.pollDue({ now, lastAt: lastUpdatesAt, every: every.updates })) void loadUpdates();
   }, POLL_TICK_MS);

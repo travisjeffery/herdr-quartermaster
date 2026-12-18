@@ -936,12 +936,13 @@ func readEventLogSnapshot(minSeq int64) (eventLogSnapshot, error) {
 // with Seq > minSeq that match f and, with workerSafe, that a worker's
 // stream may carry. On the Postgres store the narrowing happens in SQL, so a
 // reader that keeps a few kinds does not fetch the whole log; the events are
-// the ones readEventLogSnapshot followed by the same filter returns.
-func readEventLogSnapshotMatching(minSeq int64, f EventFilter, workerSafe bool) (eventLogSnapshot, error) {
+// the ones readEventLogSnapshot followed by the same filter returns. A limit
+// above zero keeps only the first limit of them, for a reader that pages.
+func readEventLogSnapshotMatching(minSeq int64, f EventFilter, workerSafe bool, limit int) (eventLogSnapshot, error) {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return eventLogSnapshot{}, err
 	} else if ok {
-		return rt.readEventSnapshotMatching(context.Background(), minSeq, f, workerSafe)
+		return rt.readEventSnapshotMatching(context.Background(), minSeq, f, workerSafe, limit)
 	}
 	snap, err := readEventLogSnapshot(minSeq)
 	if err != nil {
@@ -950,6 +951,9 @@ func readEventLogSnapshotMatching(minSeq int64, f EventFilter, workerSafe bool) 
 	snap.Events = slices.DeleteFunc(snap.Events, func(ev qmpEvent) bool {
 		return !f.matches(ev) || (workerSafe && !isWorkerSafeEvent(ev))
 	})
+	if limit > 0 && len(snap.Events) > limit {
+		snap.Events = snap.Events[:limit]
+	}
 	return snap, nil
 }
 
@@ -1823,7 +1827,9 @@ func pollEventLogScopedWithBounds(req ScopedEventPollRequest) (ScopedEventPage, 
 		startAfter = req.startAfterSeq
 	}
 
-	snap, err := readEventLogSnapshot(startAfter)
+	// One page and the event that says there is another: the loop below
+	// keeps no more, and without a cursor this would otherwise be the log.
+	snap, err := readEventLogSnapshotMatching(startAfter, filter, false, limit+1)
 	if err != nil {
 		return ScopedEventPage{}, EventCursorBounds{}, qmpErr(qmpUnavailable, nil, "could not read event log: %v", err)
 	}

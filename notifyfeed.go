@@ -159,14 +159,14 @@ func sanitizeNotifyEnvelopeForFeed(ev NotifyEnvelope) NotifyEnvelope {
 	return clean
 }
 
-// qmpEventToNotifyEnvelope projects a sequenced log event back into a
-// sanitized NotifyEnvelope if it belongs to the device notification feed for
-// one of the existing notify kinds. Non-device or non-notify kinds return false
-// so GET /events never widens what the device feed discloses.
 // notifyFeedEventFilter selects the only events qmpEventToNotifyEnvelope can
 // accept: notify.* kinds for the device audience.
 var notifyFeedEventFilter = EventFilter{Kinds: []string{"notify.*"}, Audiences: []string{"device"}}
 
+// qmpEventToNotifyEnvelope projects a sequenced log event back into a
+// sanitized NotifyEnvelope if it belongs to the device notification feed for
+// one of the existing notify kinds. Non-device or non-notify kinds return false
+// so GET /events never widens what the device feed discloses.
 func qmpEventToNotifyEnvelope(ev qmpEvent) (NotifyEnvelope, bool) {
 	if !isDeviceNotifyEvent(ev) || len(ev.Data) == 0 {
 		return NotifyEnvelope{}, false
@@ -338,7 +338,7 @@ func loadNotifyFeed() (notifyFeedFile, error) {
 	} else if ok {
 		// Only device notifications can become feed entries
 		// (qmpEventToNotifyEnvelope), so only those are read.
-		snap, serr := rt.readEventSnapshotMatching(context.Background(), 0, notifyFeedEventFilter, false)
+		snap, serr := rt.readEventSnapshotMatching(context.Background(), 0, notifyFeedEventFilter, false, 0)
 		if serr != nil {
 			return notifyFeedFile{}, serr
 		}

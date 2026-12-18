@@ -172,6 +172,41 @@ func TestFilteredEventReadsMatchWholeLogOnPostgres(t *testing.T) {
 		t.Fatalf("worker stream = %v, want %v (4 events)", workerGot, workerWant)
 	}
 
+	// A device's or the coordinator's paged poll reads one page, not the log.
+	for _, tc := range []struct {
+		filter EventFilter
+		limit  int
+	}{{EventFilter{}, 3}, {EventFilter{}, 100}, {EventFilter{Kinds: []string{"task.*"}}, 2}, {EventFilter{Bead: first, Kinds: []string{"run.*", "signal.*"}}, 1}, {EventFilter{Bead: "no-such-task"}, 5}} {
+		page, err := pollEventLogScoped(ScopedEventPollRequest{Scope: CursorScope{PrincipalID: "device:phone"}, Filter: tc.filter, Limit: tc.limit, Now: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		for _, ev := range whole.Events {
+			if tc.filter.matches(ev) {
+				want = append(want, ev.ID)
+			}
+		}
+		more := len(want) > tc.limit
+		if more {
+			want = want[:tc.limit]
+		}
+		var got []string
+		for _, ev := range page.Events {
+			got = append(got, ev.ID)
+		}
+		if !slices.Equal(got, want) || page.HasMore != more {
+			t.Fatalf("paged poll %+v limit %d = %v (more %v), want %v (more %v)", tc.filter, tc.limit, got, page.HasMore, want, more)
+		}
+		// The next page continues where this one stopped.
+		if more {
+			next, err := pollEventLogScoped(ScopedEventPollRequest{Scope: CursorScope{PrincipalID: "device:phone"}, Filter: tc.filter, Limit: 100, Cursor: page.NextCursor, Now: now})
+			if err != nil || len(next.Events) == 0 || slices.Contains(want, next.Events[0].ID) {
+				t.Fatalf("second page of %+v = %d event(s), %v", tc.filter, len(next.Events), err)
+			}
+		}
+	}
+
 	// The general form: any filter, with and without the worker rule.
 	for _, f := range []EventFilter{
 		{},
@@ -186,9 +221,12 @@ func TestFilteredEventReadsMatchWholeLogOnPostgres(t *testing.T) {
 	} {
 		for _, workerSafe := range []bool{false, true} {
 			for _, minSeq := range []int64{0, whole.Events[len(whole.Events)/2].Seq} {
-				got, err := readEventLogSnapshotMatching(minSeq, f, workerSafe)
+				got, err := readEventLogSnapshotMatching(minSeq, f, workerSafe, 0)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if capped, err := readEventLogSnapshotMatching(minSeq, f, workerSafe, 2); err != nil || !slices.Equal(ids(capped.Events), ids(got.Events[:min(2, len(got.Events))])) {
+					t.Fatalf("filter %+v with a limit of 2 = %v, %v", f, ids(capped.Events), err)
 				}
 				var want []qmpEvent
 				for _, ev := range whole.Events {
@@ -229,7 +267,7 @@ func TestFilteredEventReadsOnFileStore(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Kind != qmpEventDecisionAnswered || got[0].Subject.Bead != "work-1" {
 		t.Fatalf("decision events for work-1 = %+v, %v", got, err)
 	}
-	snap, err := readEventLogSnapshotMatching(0, EventFilter{Kinds: []string{"run.*"}}, false)
+	snap, err := readEventLogSnapshotMatching(0, EventFilter{Kinds: []string{"run.*"}}, false, 0)
 	if err != nil || len(snap.Events) != 1 || snap.LatestSeq != 4 {
 		t.Fatalf("run.* on the file store = %d event(s), latest %d, %v", len(snap.Events), snap.LatestSeq, err)
 	}

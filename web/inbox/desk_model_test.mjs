@@ -14,7 +14,7 @@ function load() {
   // Values built inside the vm realm fail strict deep-equality across
   // realms; compare their JSON shape instead.
   const plain = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
-  const raw = new Set(['actionID', 'fuzzyScore', 'ago', 'closable', 'groupKey', 'selectable', 'effectiveAt', 'moveSelection', 'moveSection', 'selectionAfter', 'describeVerb', 'subline', 'pollDue', 'changeTouches', 'reloadDelay', 'streamBackoff']);
+  const raw = new Set(['actionID', 'fuzzyScore', 'ago', 'closable', 'groupKey', 'selectable', 'effectiveAt', 'moveSelection', 'moveSection', 'selectionAfter', 'describeVerb', 'subline', 'pollDue', 'changeTouches', 'reloadDelay', 'streamBackoff', 'streamSilent']);
   return Object.fromEntries(Object.entries(window.qmDeskModel).map(([k, fn]) => [k, typeof fn !== 'function' || raw.has(k) ? fn : (...args) => plain(fn(...args))]));
 }
 
@@ -325,4 +325,14 @@ test('a stream that closed for good is reopened with a backoff', () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 50].map((n) => M.streamBackoff(n)), [2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000]);
   assert.equal(M.streamBackoff(-2), 2000);
   assert.equal(M.streamBackoff(undefined), 2000);
+});
+
+test('a stream that has said nothing for over a minute is treated as down', () => {
+  const M = load();
+  // The server pings every 25 seconds, so two missed pings is not yet silence.
+  assert.equal(M.streamSilent({ now: 100000, lastAt: 100000 - 26000 }), false);
+  assert.equal(M.streamSilent({ now: 100000, lastAt: 100000 - 55000 }), false);
+  assert.equal(M.streamSilent({ now: 100000, lastAt: 100000 - 70000 }), false);
+  assert.equal(M.streamSilent({ now: 100000, lastAt: 100000 - 70001 }), true);
+  assert.equal(M.streamSilent({ now: 100000 }), true);
 });

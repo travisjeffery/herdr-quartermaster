@@ -31,14 +31,19 @@ import (
 //
 // Authentication and lifetime are the activity sessions stream's: desk auth
 // at open, again before anything is written (so a revoked device or a locked
-// session ends the stream with nothing more sent), a bounded lifetime and a
-// keepalive.
+// session ends the stream with nothing more sent) and a bounded lifetime.
+// A quiet stream sends a `ping` event, not a comment: the page cannot see
+// comments, and it needs to tell a quiet stream from a dead connection.
 
 var (
 	deskStreamLifetime = 10 * time.Minute
 	// deskStreamKeep is the longest the stream stays silent: a wait that
-	// finds nothing ends in a keepalive comment.
+	// finds nothing ends in a ping.
 	deskStreamKeep = 25 * time.Second
+	// deskStreamFilePoll is how often a waiting stream re-reads the file
+	// store's log, which has no cross-process wakeup. An append in this
+	// process wakes the wait at once.
+	deskStreamFilePoll = time.Second
 	// deskStreamCoalesce is how long a first event waits for the rest of
 	// its burst (a close is a status change, a note and a label) before
 	// one frame goes out for all of them.
@@ -119,6 +124,9 @@ func (s *tapServer) handleDeskStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	since = bounds.LatestSeq
+	// The page refetches its snapshot when the stream opens. What it gets
+	// must not predate the position the stream starts from.
+	s.invalidateInboxCache()
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -129,7 +137,7 @@ func (s *tapServer) handleDeskStream(w http.ResponseWriter, r *http.Request) {
 
 	filter := EventFilter{Kinds: deskStreamKinds}
 	for {
-		resp, _, err := waitEventLog(ctx, EventPollRequest{Since: since, Filter: filter, Limit: deskStreamPage}, deskStreamKeep, nil)
+		resp, err := deskStreamWait(ctx, EventPollRequest{Since: since, Filter: filter, Limit: deskStreamPage}, deskStreamKeep)
 		if ctx.Err() != nil {
 			return
 		}
@@ -182,7 +190,7 @@ func (s *tapServer) handleDeskStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !changed {
-			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+			if _, err := fmt.Fprint(w, "event: ping\ndata: {}\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
@@ -200,6 +208,44 @@ func (s *tapServer) handleDeskStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		flusher.Flush()
+	}
+}
+
+// deskStreamWait returns the events after req.Since once there are any, or an
+// empty response when timeout passes with none. On the Postgres store it is
+// the log's own LISTEN-driven wait. On the file store that wait re-reads the
+// whole log every few milliseconds, which is fine for a short CLI wait and
+// not for a stream that lives for minutes, so this one sleeps on the
+// in-process wakeup and re-reads only once a second otherwise.
+func deskStreamWait(ctx context.Context, req EventPollRequest, timeout time.Duration) (EventPollResponse, error) {
+	if _, ok, err := openRuntimePG(ctx); err != nil {
+		return EventPollResponse{}, err
+	} else if ok {
+		resp, _, err := waitEventLog(ctx, req, timeout, nil)
+		return resp, err
+	}
+	deadline := time.Now().Add(timeout)
+	dir := eventsDir()
+	for {
+		// Subscribe before reading, so an append between the two is seen.
+		wake := eventLogWakeChan(dir)
+		resp, err := pollEventLog(req)
+		if err != nil || len(resp.Events) > 0 || resp.Truncated {
+			return resp, err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return resp, nil
+		}
+		timer := time.NewTimer(min(remaining, deskStreamFilePoll))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return resp, nil
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 }
 

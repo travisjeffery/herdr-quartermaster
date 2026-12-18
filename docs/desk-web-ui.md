@@ -38,7 +38,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | Method & Path | Behavior |
 | --- | --- |
 | `GET`/`HEAD /desk` | [The desk](desk.md): a per-request nonce-CSP shell with no task data (gzip when accepted). It reads `/desk.json`, the task-updates feed, `/desk/activity/sessions/stream` and `/desk/tasks/<id>.json`, learns of changes from `/desk/stream`, streams the chat from `/desk/snapshot` and `/desk/events`, and answers through the existing decision, autonomy, close, note, ack and message routes. `?ask=<id>[&action=nudge]` opens that task and pins the chat to it. |
-| `GET /desk/stream` | Server-Sent Events (`text/event-stream`) saying that something the desk shows changed. It tails the sequenced event log (`task.*`, `run.*`, `notify.*` and `decision.*` kinds) from its position when the stream opened and writes one `event: change` frame per burst: `{"seq": N, "kinds": [...], "tasks": [...]}`, with `"more": true` when the frame stands for more than it lists. Frames carry identifiers only (at most 16 kinds and 64 task IDs) and are hints to refetch, never data. There is no cursor: a page that reconnects refetches and tails from the new position. The snapshot cache is dropped before each frame is written. Same authentication as the other `/desk` routes, checked again before every frame and keepalive; the stream ends itself after 10 minutes and sends `retry: 5000`. |
+| `GET /desk/stream` | Server-Sent Events (`text/event-stream`) saying that something the desk shows changed. It tails the sequenced event log (`task.*`, `run.*`, `notify.*` and `decision.*` kinds) from its position when the stream opened and writes one `event: change` frame per burst: `{"seq": N, "kinds": [...], "tasks": [...]}`, with `"more": true` when the frame stands for more than it lists. Frames carry identifiers only (at most 16 kinds and 64 task IDs) and are hints to refetch, never data. There is no cursor: a page that reconnects refetches and tails from the new position. The snapshot cache is dropped when the stream opens and before each frame is written. A quiet stream sends `event: ping` every 25 seconds (an event, so the page can tell a quiet stream from a dead connection). Same authentication as the other `/desk` routes, checked again before every frame and ping; the stream ends itself after 10 minutes and sends `retry: 5000`. |
 | `GET`/`HEAD /desk/hq` | Authenticated `302 Found` to `/desk` (an old address of the desk page). |
 | `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, desk daemon summary, bounded `task_index` (`known_ids` and active prefixes for live task-ID linkification), and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. |
 | `GET`/`HEAD /desk/tasks/<id>` | Full task detail and management HTML page (`quartermaster show` parity) with per-request nonce CSP, secret-redacted Markdown/Raw rendering, clickable dependency/parent/child links, live worker/PR/delegation/decision-card state, Autonomy Level Menu, inline Close, **Ask Desk** / **Nudge** composer deep links, and human-gated **Add Note**. Returns a clean nonce-CSP `404 Not Found` for unknown or invalid IDs (after authentication). |
@@ -103,9 +103,11 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   task-updates feed every 300); when it is not, they run at their usual 20
   and 60 seconds. A stream that drops is reopened by the browser, or, when
   the server refused it, by the page with a backoff (2 seconds, doubling to
-  a minute); on reopening the page refetches everything, since whatever
-  changed meanwhile was never announced. A hidden tab closes the stream and
-  reopens it when shown. Task changes reach the stream only on the
+  a minute). Every time the stream opens the page refetches everything,
+  since whatever changed before that was never announced. A stream that has
+  sent nothing for 70 seconds, not even a ping, is treated as a dead
+  connection: the page goes back to its usual polls and reopens it. A hidden
+  tab closes the stream and reopens it when shown. Task changes reach the stream only on the
   PostgreSQL store, where the task tables write their own events (`quartermaster
   store migrate` adds them, migration 12); on the file store the stream
   carries run and notification events and the polls cover the rest.

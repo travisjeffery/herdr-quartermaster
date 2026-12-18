@@ -102,35 +102,51 @@ func openDeskStream(t *testing.T, s *tapServer) *deskStreamConn {
 	return c
 }
 
+const deskStreamPing = "event: ping\ndata: {}\n\n"
+
+// nextChange returns the next change frame, passing over pings.
 func (c *deskStreamConn) nextChange(t *testing.T) deskChangeFrame {
 	t.Helper()
-	select {
-	case raw, ok := <-c.frames:
-		if !ok {
-			t.Fatal("the stream ended with no change frame")
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case raw, ok := <-c.frames:
+			if !ok {
+				t.Fatal("the stream ended with no change frame")
+			}
+			if strings.HasPrefix(raw, "event: ping") {
+				continue
+			}
+			if !strings.HasPrefix(raw, "event: change\ndata: ") {
+				t.Fatalf("frame = %q, want a change frame", raw)
+			}
+			var f deskChangeFrame
+			if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(raw, "event: change\ndata: "))), &f); err != nil {
+				t.Fatalf("change frame %q: %v", raw, err)
+			}
+			return f
+		case <-timeout:
+			t.Fatal("no change frame")
 		}
-		if !strings.HasPrefix(raw, "event: change\ndata: ") {
-			t.Fatalf("frame = %q, want a change frame", raw)
-		}
-		var f deskChangeFrame
-		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(raw, "event: change\ndata: "))), &f); err != nil {
-			t.Fatalf("change frame %q: %v", raw, err)
-		}
-		return f
-	case <-time.After(10 * time.Second):
-		t.Fatal("no change frame")
 	}
-	return deskChangeFrame{}
 }
 
+// expectNoFrame fails if a change frame arrives within d. Pings do not count.
 func (c *deskStreamConn) expectNoFrame(t *testing.T, d time.Duration) {
 	t.Helper()
-	select {
-	case raw, ok := <-c.frames:
-		if ok {
-			t.Fatalf("unexpected frame %q", raw)
+	timeout := time.After(d)
+	for {
+		select {
+		case raw, ok := <-c.frames:
+			if ok && !strings.HasPrefix(raw, "event: ping") {
+				t.Fatalf("unexpected frame %q", raw)
+			}
+			if !ok {
+				return
+			}
+		case <-timeout:
+			return
 		}
-	case <-time.After(d):
 	}
 }
 
@@ -196,7 +212,16 @@ func TestDeskStreamChangeFrames(t *testing.T) {
 	s := newDeskStreamServer(t)
 	emitDeskStreamEvent(t, "run.created", "task-old") // before the stream: not replayed
 
+	// Opening the stream drops the snapshot cache: the page refetches when
+	// the stream opens, and what it gets must not predate the position the
+	// stream starts from.
+	s.inboxCache.mu.Lock()
+	genAtConnect := s.inboxCache.gen
+	s.inboxCache.mu.Unlock()
 	c := openDeskStream(t, s)
+	if c.rec.written()[0].gen <= genAtConnect {
+		t.Fatalf("the snapshot cache was not dropped before the stream's first byte (generation %d, was %d)", c.rec.written()[0].gen, genAtConnect)
+	}
 	if ct := c.rec.header.Get("Content-Type"); c.rec.status() != http.StatusOK || !strings.HasPrefix(ct, "text/event-stream") || c.rec.header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("stream response = %d %q", c.rec.status(), ct)
 	}
@@ -238,6 +263,59 @@ func TestDeskStreamChangeFrames(t *testing.T) {
 		if strings.Contains(w.text, "evt-") || strings.Contains(w.text, "\"at\"") || strings.Contains(w.text, "text") {
 			t.Fatalf("the stream wrote event content: %q", w.text)
 		}
+	}
+}
+
+// A quiet stream pings, as an event the page can see (it cannot see an SSE
+// comment), so the page can tell a quiet stream from a dead connection.
+func TestDeskStreamPingsWhenQuiet(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	deskStreamTimings(t, 40*time.Millisecond, 10*time.Millisecond)
+	c := openDeskStream(t, newDeskStreamServer(t))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pings := 0
+		for _, w := range c.rec.written() {
+			if w.text == deskStreamPing {
+				pings++
+			}
+		}
+		if pings >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a quiet stream sent %d ping(s): %+v", pings, c.rec.written())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// On the file store the stream's wait wakes on an append in this process and
+// otherwise re-reads the log about once a second, not continuously.
+func TestDeskStreamWaitOnFileStore(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	req := EventPollRequest{Filter: EventFilter{Kinds: deskStreamKinds}, Limit: deskStreamPage}
+	start := time.Now()
+	resp, err := deskStreamWait(context.Background(), req, 120*time.Millisecond)
+	if err != nil || len(resp.Events) != 0 || time.Since(start) < 100*time.Millisecond {
+		t.Fatalf("a wait with no events = %d event(s), %v, after %s", len(resp.Events), err, time.Since(start))
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_, _ = qmpEmit(qmpEvent{Kind: "run.updated", Subject: qmpSubject{Bead: "task-1"}})
+	}()
+	start = time.Now()
+	resp, err = deskStreamWait(context.Background(), req, 10*time.Second)
+	if err != nil || len(resp.Events) != 1 || resp.Events[0].Subject.Bead != "task-1" {
+		t.Fatalf("a wait woken by an append = %+v, %v", resp.Events, err)
+	}
+	if took := time.Since(start); took > deskStreamFilePoll {
+		t.Fatalf("an append in this process took %s to wake the wait; it should not need the %s re-read", took, deskStreamFilePoll)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if resp, err := deskStreamWait(ctx, EventPollRequest{Since: resp.NextSince, Filter: req.Filter, Limit: req.Limit}, 10*time.Second); err != nil || len(resp.Events) != 0 {
+		t.Fatalf("a cancelled wait = %+v, %v", resp, err)
 	}
 }
 
@@ -285,11 +363,11 @@ func TestDeskStreamRevocationEndsItSilently(t *testing.T) {
 				return TapConfig{Enabled: true, Devices: slices.Clone(devices)}, nil
 			}
 			c := openDeskStream(t, s)
-			// A keepalive goes out while the device is still allowed.
+			// A ping goes out while the device is still allowed.
 			deadline := time.Now().Add(5 * time.Second)
-			for !slices.ContainsFunc(c.rec.written(), func(w deskStreamWrite) bool { return w.text == ": keepalive\n\n" }) {
+			for !slices.ContainsFunc(c.rec.written(), func(w deskStreamWrite) bool { return w.text == deskStreamPing }) {
 				if time.Now().After(deadline) {
-					t.Fatal("no keepalive from an allowed stream")
+					t.Fatal("no ping from an allowed stream")
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -358,11 +436,17 @@ func TestDeskStreamTaskChangesOnPostgres(t *testing.T) {
 		t.Fatalf("pruneTaskEvents = %d, %v", n, err)
 	}
 	env.sql(t, "UPDATE qm_core.events SET created_at = now() - interval '31 days' WHERE kind = 'task.note_added';")
+	// The newest row of the log is kept whatever its age, so the log's
+	// position never moves back.
+	if n, err := pruneTaskEvents(context.Background(), time.Now().Add(-taskEventRetention)); err != nil || n != 0 {
+		t.Fatalf("pruneTaskEvents with the aged event newest = %d, %v; want 0", n, err)
+	}
+	env.create(t, "Newer still")
 	if n, err := pruneTaskEvents(context.Background(), time.Now().Add(-taskEventRetention)); err != nil || n != 1 {
 		t.Fatalf("pruneTaskEvents after ageing a note event = %d, %v; want 1", n, err)
 	}
-	if got := env.sql(t, "SELECT count(*) FROM qm_core.events WHERE kind = 'task.created';"); got != "2" {
-		t.Fatalf("%s task.created events left, want 2", got)
+	if got := env.sql(t, "SELECT count(*) FROM qm_core.events WHERE kind = 'task.created';"); got != "3" {
+		t.Fatalf("%s task.created events left, want 3", got)
 	}
 }
 

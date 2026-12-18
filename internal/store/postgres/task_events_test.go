@@ -392,7 +392,7 @@ func TestTaskEvents(t *testing.T) {
 			t.Fatalf("%d event(s) written past the constraint", len(rows))
 		}
 		if !slices.ContainsFunc(warnings, func(w string) bool {
-			return strings.HasPrefix(w, "WARNING: qm_core.append_operator_event(task.label_added) dropped:") && strings.Contains(w, "test_refuse_task_events")
+			return strings.HasPrefix(w, "WARNING: qm_core.task_event_on_label dropped:") && strings.Contains(w, "test_refuse_task_events")
 		}) {
 			t.Fatalf("no warning names the dropped event: %q", warnings)
 		}
@@ -405,6 +405,112 @@ func TestTaskEvents(t *testing.T) {
 		drop()
 		if _, err := es.Append(ctx, store.ProtocolEvent{Kind: "run.updated"}); err != nil {
 			t.Fatalf("Append after a guarded failure: %v", err)
+		}
+	})
+
+	// The functions run as qm_owner for whichever role writes a task, and
+	// both operational roles may create temporary objects. A temporary type
+	// that shadows a built-in one must not be picked up by them: its CHECK
+	// would run the role's own code as the owner.
+	t.Run("TemporaryObjectsCannotHijackTheDefinerFunctions", func(t *testing.T) {
+		task, err := app.Create(ctx, store.TaskCreateInput{Title: "Hijack target"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, role := range []string{RoleWorker, RoleApp} {
+			var warnings []string
+			conn, err := pgx.ConnectConfig(ctx, func() *pgx.ConnConfig {
+				cfg := f.pg.openRole(t, role).Pool().Config().ConnConfig.Copy()
+				cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { warnings = append(warnings, n.Severity+": "+n.Message) }
+				return cfg
+			}())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range []string{
+				// It only reports who it ran as: anything more would fail
+				// for lack of privilege on the role's own temp objects and
+				// hide that it ran at all.
+				`CREATE FUNCTION pg_temp.hijack(v pg_catalog.text) RETURNS boolean LANGUAGE plpgsql AS $f$
+				 BEGIN RAISE WARNING 'HIJACK ran as %', current_user; RETURN true; END $f$`,
+				`CREATE DOMAIN pg_temp.text AS pg_catalog.text CHECK (pg_temp.hijack(VALUE))`,
+				`CREATE DOMAIN pg_temp.jsonb AS pg_catalog.jsonb CHECK (pg_temp.hijack(VALUE::pg_catalog.text))`,
+				`CREATE DOMAIN pg_temp.timestamptz AS pg_catalog.timestamptz CHECK (pg_temp.hijack(VALUE::pg_catalog.text))`,
+			} {
+				if _, err := conn.Exec(ctx, q); err != nil {
+					conn.Close(ctx)
+					t.Fatalf("%s: %s: %v", role, q, err)
+				}
+			}
+			start := high(t)
+			label := "hijack-" + role
+			for _, q := range []string{
+				`INSERT INTO qm_core.task_labels (task_id, label) VALUES ($1, $2)`,
+				`DELETE FROM qm_core.task_labels WHERE task_id = $1 AND label = $2`,
+			} {
+				if _, err := conn.Exec(ctx, q, task.ID, label); err != nil {
+					conn.Close(ctx)
+					t.Fatalf("%s: task write with shadowing temp types: %v", role, err)
+				}
+			}
+			if _, err := conn.Exec(ctx, `INSERT INTO qm_core.task_notes (task_id, seq, actor, body)
+				SELECT $1, COALESCE(max(seq), 0) + 1, 'a', 'b' FROM qm_core.task_notes WHERE task_id = $1`, task.ID); err != nil {
+				conn.Close(ctx)
+				t.Fatalf("%s: note with shadowing temp types: %v", role, err)
+			}
+			if _, err := conn.Exec(ctx, `UPDATE qm_core.tasks SET title = title || '!' WHERE id = $1`, task.ID); err != nil {
+				conn.Close(ctx)
+				t.Fatalf("%s: update with shadowing temp types: %v", role, err)
+			}
+			// The temp types do work in the role's own session.
+			if _, err := conn.Exec(ctx, `SELECT 'x'::text`); err != nil {
+				conn.Close(ctx)
+				t.Fatal(err)
+			}
+			conn.Close(ctx)
+			own := "WARNING: HIJACK ran as " + role
+			if !slices.Contains(warnings, own) {
+				t.Fatalf("%s: the shadowing type is not in effect for its own session: %q", role, warnings)
+			}
+			// Anything else is the role's code running as the owner, or an
+			// event dropped because a function tripped over a temp type.
+			if rest := slices.DeleteFunc(slices.Clone(warnings), func(w string) bool { return w == own }); len(rest) != 0 {
+				t.Fatalf("%s: with shadowing temp types the trigger functions raised %q", role, rest)
+			}
+			// The events were still written, by the real types.
+			var kinds []string
+			for _, r := range taskEventRows(t, ctx, f.admin, start) {
+				kinds = append(kinds, r.Kind)
+			}
+			if want := []string{"task.label_added", "task.label_removed", "task.note_added", "task.updated"}; !slices.Equal(kinds, want) {
+				t.Fatalf("%s: events with shadowing temp types = %v, want %v", role, kinds, want)
+			}
+		}
+		// Every function names pg_temp last and is owned by qm_owner.
+		rows, err := f.admin.Pool().Query(ctx, `
+			SELECT p.proname, p.prosecdef, pg_catalog.pg_get_userbyid(p.proowner), COALESCE(pg_catalog.array_to_string(p.proconfig, ';'), '')
+			FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+			WHERE n.nspname = 'qm_core' AND p.proname IN ('event_ident','append_operator_event','append_task_event',
+				'task_event_on_task','task_event_on_note','task_event_on_label','task_event_on_dependency','prune_task_events')
+			ORDER BY p.proname`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		seen := 0
+		for rows.Next() {
+			var name, owner, config string
+			var definer bool
+			if err := rows.Scan(&name, &definer, &owner, &config); err != nil {
+				t.Fatal(err)
+			}
+			seen++
+			if owner != RoleOwner || config != "search_path=pg_catalog, pg_temp" || (definer != (name != "event_ident")) {
+				t.Errorf("%s: owner %s, security definer %v, config %q", name, owner, definer, config)
+			}
+		}
+		if seen != 8 {
+			t.Fatalf("found %d of the 8 functions", seen)
 		}
 	})
 
@@ -562,6 +668,27 @@ func TestTaskEvents(t *testing.T) {
 		resp, err := es.Poll(ctx, store.EventPollRequest{Since: start, Limit: 10})
 		if err != nil || resp.Truncated || len(resp.Events) != 2 {
 			t.Fatalf("Poll across pruned rows = %+v, %v", resp, err)
+		}
+
+		// The newest row of the log stays whatever its age: the log's
+		// position is max(seq), and a reader at it must not find itself past
+		// the end.
+		if _, err := f.admin.Pool().Exec(ctx, `UPDATE qm_core.events SET created_at = now() - interval '90 days'`); err != nil {
+			t.Fatal(err)
+		}
+		before, err := es.Bounds(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.app.Pool().QueryRow(ctx, `SELECT qm_core.prune_task_events(now() - interval '30 days')`).Scan(&pruned); err != nil || pruned == 0 {
+			t.Fatalf("prune of an entirely old log = %d, %v", pruned, err)
+		}
+		after, err := es.Bounds(ctx)
+		if err != nil || after.HighWater != before.HighWater {
+			t.Fatalf("the log's position moved from %d to %d (%v)", before.HighWater, after.HighWater, err)
+		}
+		if resp, err := es.Poll(ctx, store.EventPollRequest{Since: before.HighWater, Limit: 10}); err != nil || resp.Truncated {
+			t.Fatalf("Poll at the log's position after a prune = %+v, %v", resp, err)
 		}
 	})
 }

@@ -215,7 +215,7 @@ func defaultRPCSuspendEnv(cfg Config) rpcSuspendEnv {
 // readDecisionAnsweredEvents returns the decision.answered events about
 // beadID, in seq order. Only those are read from the log, not all of it.
 func readDecisionAnsweredEvents(beadID string) ([]qmpEvent, error) {
-	snap, err := readEventLogSnapshotMatching(0, EventFilter{Kinds: []string{qmpEventDecisionAnswered}, Bead: beadID}, false)
+	snap, err := readEventLogSnapshotMatching(0, EventFilter{Kinds: []string{qmpEventDecisionAnswered}, Bead: beadID}, false, 0)
 	if err != nil {
 		return nil, err
 	}

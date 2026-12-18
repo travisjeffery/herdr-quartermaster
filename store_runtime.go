@@ -775,7 +775,7 @@ func (rt *pgRuntime) ensureEventMetaAndKey(ctx context.Context) (eventLogMeta, [
 // readEventSnapshot reads event bounds and all events with seq > minSeq from
 // one REPEATABLE READ read-only transaction.
 func (rt *pgRuntime) readEventSnapshot(ctx context.Context, minSeq int64) (eventLogSnapshot, error) {
-	return rt.readEventSnapshotWhere(ctx, minSeq, "", nil)
+	return rt.readEventSnapshotWhere(ctx, minSeq, "", nil, 0)
 }
 
 // readEventSnapshotMatching is readEventSnapshot with the events narrowed in
@@ -784,7 +784,9 @@ func (rt *pgRuntime) readEventSnapshot(ctx context.Context, minSeq int64) (event
 // exists so a reader that keeps a few kinds does not fetch and decode the
 // whole log, which task.* events make many times larger; every event it
 // returns is one the unfiltered read followed by the same Go filter returns.
-func (rt *pgRuntime) readEventSnapshotMatching(ctx context.Context, minSeq int64, f EventFilter, workerSafe bool) (eventLogSnapshot, error) {
+// A limit above zero keeps only the first limit of them, for a reader that
+// pages.
+func (rt *pgRuntime) readEventSnapshotMatching(ctx context.Context, minSeq int64, f EventFilter, workerSafe bool, limit int) (eventLogSnapshot, error) {
 	var (
 		conds []string
 		args  []any
@@ -815,7 +817,7 @@ func (rt *pgRuntime) readEventSnapshotMatching(ctx context.Context, minSeq int64
 		conds = append(conds, "NOT (audiences && ARRAY['device','"+qmpKindOperator+"']::text[])",
 			"NOT starts_with(kind, 'notify.')", "NOT starts_with(kind, '"+qmpTaskEventPrefix+"')")
 	}
-	snap, err := rt.readEventSnapshotWhere(ctx, minSeq, strings.Join(conds, " AND "), args)
+	snap, err := rt.readEventSnapshotWhere(ctx, minSeq, strings.Join(conds, " AND "), args, limit)
 	if err != nil {
 		return eventLogSnapshot{}, err
 	}
@@ -829,8 +831,8 @@ func (rt *pgRuntime) readEventSnapshotMatching(ctx context.Context, minSeq int64
 // readEventSnapshotWhere reads the log's bounds and the events with seq >
 // minSeq that satisfy cond (all of them when cond is ""), from one
 // REPEATABLE READ read-only transaction. cond's parameters are args,
-// numbered from $2.
-func (rt *pgRuntime) readEventSnapshotWhere(ctx context.Context, minSeq int64, cond string, args []any) (eventLogSnapshot, error) {
+// numbered from $2. A limit above zero stops after that many events.
+func (rt *pgRuntime) readEventSnapshotWhere(ctx context.Context, minSeq int64, cond string, args []any, limit int) (eventLogSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -886,7 +888,11 @@ func (rt *pgRuntime) readEventSnapshotWhere(ctx context.Context, minSeq int64, c
 	if cond != "" {
 		query += ` AND ` + cond
 	}
-	rows, err := tx.Query(ctx, query+` ORDER BY seq`, append([]any{minSeq}, args...)...)
+	query += ` ORDER BY seq`
+	if limit > 0 {
+		query += fmt.Sprintf(` LIMIT %d`, limit)
+	}
+	rows, err := tx.Query(ctx, query, append([]any{minSeq}, args...)...)
 	if err != nil {
 		return eventLogSnapshot{}, err
 	}

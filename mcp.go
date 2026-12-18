@@ -1823,7 +1823,7 @@ func pollWorkerEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, erro
 
 	// Only this worker's events are read: the loop below would drop the
 	// rest, which on the Postgres store is most of the log.
-	snap, err := readEventLogSnapshotMatching(startAfter, filter, true)
+	snap, err := readEventLogSnapshotMatching(startAfter, filter, true, limit+1)
 	if err != nil {
 		return ScopedEventPage{}, qmpErr(qmpUnavailable, nil, "could not read event log")
 	}
