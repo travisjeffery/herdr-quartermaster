@@ -1785,8 +1785,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 				prefix = p
 				cleanupEnforced = true
 			}
-			var closeErr error
-			closeErr = env.closeBead(revID, closeReason)
+			closeErr := env.closeBead(revID, closeReason)
 			if closeErr != nil {
 				msgs = append(msgs, fmt.Sprintf("close reviewer %s failed: %v", revID, closeErr))
 				continue

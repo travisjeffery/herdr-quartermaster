@@ -1224,8 +1224,7 @@ func cleanupCouncilHelpers(env councilEnv, st *CouncilState, closeReason, by str
 				prefix = p
 				enforced = true
 			}
-			var closeErr error
-			closeErr = env.closeBead(helperID, closeReason)
+			closeErr := env.closeBead(helperID, closeReason)
 			if closeErr != nil {
 				msgs = append(msgs, fmt.Sprintf("close helper %s failed: %v", helperID, closeErr))
 				continue

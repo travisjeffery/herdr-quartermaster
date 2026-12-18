@@ -23,7 +23,6 @@ const (
 	rpcSuspendStateResuming   = "resuming"
 	rpcSuspendStateResumed    = "resumed"
 
-	rpcWaitKindDecisionV2   = "decision_v2"
 	rpcWaitKindQuestion     = "question"
 	rpcWaitKindFreeText     = "free_text"
 	rpcWaitKindRunCommand   = "run_command"
@@ -138,8 +137,8 @@ type rpcInboxReceiptEnvelope struct {
 }
 
 // rpcWaitReceipt normalizes a candidate wait-resolution receipt from an
-// authoritative snapshot, inbox receipt file, sequenced event log, journal, or
-// bead note before strict validation.
+// inbox receipt file, sequenced event log, journal, or bead note before
+// strict validation.
 type rpcWaitReceipt struct {
 	Source string `json:"source,omitempty"`
 	File   string `json:"file,omitempty"`
@@ -616,27 +615,6 @@ func rpcWakeRequestID(beadID, stopGeneration, waitHash, receiptID string) string
 	return "wake-" + hex.EncodeToString(sum[:])[:24]
 }
 
-func rpcPtrEqual(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func rpcTimePtrEqual(a, b *time.Time) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.UTC().Equal(b.UTC())
-}
-
-func rpcDeref(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
-}
-
 func rpcFindMatchingRanLine(notes, runCommand string, minLine int) (string, bool) {
 	lines := noteLines(notes)
 	if minLine > len(lines) {
@@ -731,7 +709,7 @@ func rpcNotesHaveValidPairedAnswer(cfg Config, notes, hash string, minLine int, 
 }
 
 // rpcValidateWaitReceipt verifies a candidate receipt against the suspended
-// wait record, live bead state, and optional authority snapshot.
+// wait record and live bead state.
 func rpcValidateWaitReceipt(
 	env rpcSuspendEnv,
 	susp rpcSuspendRecord,
@@ -873,8 +851,9 @@ func rpcValidateWaitReceipt(
 }
 
 // rpcParseInboxReceiptBytes parses a receipt file dropped into inbox/receipts/.
-// It supports rpcInboxReceiptEnvelope, raw protocol.ReceiptRecord, raw
-// protocol.ObligationRecord, and qmpEvent (decision.answered).
+// It supports rpcInboxReceiptEnvelope and qmpEvent (decision.answered), and
+// recognises (to refuse) receipt and obligation records of the retired
+// authoritative_v2 authority.
 func rpcParseInboxReceiptBytes(file string, raw []byte) (rpcWaitReceipt, bool) {
 	var env rpcInboxReceiptEnvelope
 	if json.Unmarshal(raw, &env) == nil && (rpcRawPresent(env.Receipt) || rpcRawPresent(env.Obligation) || env.AnswerText != "" || env.RanLine != "") {
@@ -967,9 +946,9 @@ func rpcReceiptTargetsWait(susp rpcSuspendRecord, cand rpcWaitReceipt) bool {
 	return cand.BeadID == susp.BeadID || (cand.WaitQuestionHash != "" && cand.WaitQuestionHash == susp.WaitQuestionHash)
 }
 
-// rpcFindMatchingReceipt scans authoritative snapshot, inbox/receipts/,
-// decision.answered event-log entries, and (for non-V2 waits only) journal and
-// bead notes to find a verified answered receipt matching susp.
+// rpcFindMatchingReceipt scans inbox/receipts/, decision.answered event-log
+// entries, and journal and bead notes to find a verified answered receipt
+// matching susp.
 func rpcFindMatchingReceipt(
 	env rpcSuspendEnv,
 	susp rpcSuspendRecord,
@@ -977,7 +956,7 @@ func rpcFindMatchingReceipt(
 ) (rpcWaitReceipt, rpcVerifiedReceipt, bool, error) {
 	var candidates []rpcWaitReceipt
 
-	// 2. Typed inbox receipt drop directory (inbox/receipts/*.json).
+	// 1. Typed inbox receipt drop directory (inbox/receipts/*.json).
 	if entries, err := os.ReadDir(env.receiptsDir()); err == nil {
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, e := range entries {
@@ -994,7 +973,7 @@ func rpcFindMatchingReceipt(
 		}
 	}
 
-	// 3. Sequenced event log decision.answered events carrying receipt payloads.
+	// 2. Sequenced event log decision.answered events carrying receipt payloads.
 	if env.ReadDecisionEvents != nil {
 		if evs, err := env.ReadDecisionEvents(susp.BeadID); err == nil {
 			for _, ev := range slices.Backward(evs) {
@@ -1014,7 +993,7 @@ func rpcFindMatchingReceipt(
 		}
 	}
 
-	// 4. Legacy bead notes and post-suspension journalNeedsMe (ONLY for non-V2 waits).
+	// 3. Legacy bead notes and post-suspension journalNeedsMe (ONLY for non-V2 waits).
 	if susp.DecisionID == "" {
 		if susp.WaitKind == rpcWaitKindRunCommand && len(susp.ObligationIDs) == 0 {
 			if ranLine, ok := rpcFindMatchingRanLine(liveBead.Notes, susp.RunCommand, susp.WaitNoteLineCount); ok {
@@ -1127,53 +1106,8 @@ func rpcArchiveMatchingInboxReceipts(dir string, susp rpcSuspendRecord, verified
 	}
 }
 
-// rpcWakeWithReceipt validates rcpt against the suspended wait boundary, wakes
-// the exact saved pi-rpc session, and delivers the receipt context once with
-// deterministic request-id deduplication.
-//
-// Returns (record, woke, err). When the exact receipt was already delivered and
-// recorded as resumed, it returns (record, false, nil) with zero duplicate
-// delivery.
-func rpcWakeWithReceipt(env rpcSuspendEnv, id string, rcpt rpcWaitReceipt) (*rpcSuspendRecord, bool, error) {
-	if !rpcIDRE.MatchString(id) {
-		return nil, false, errors.New("invalid bead id")
-	}
-	if !rpcExists(id) {
-		return nil, false, errors.New("no native RPC worker reservation")
-	}
-	if err := rpcCleanupBarrier(id); err != nil {
-		return nil, false, err
-	}
-	lock, err := rpcAcquireSuspendLock(id)
-	if err != nil {
-		return nil, false, err
-	}
-	defer lock.Close()
-
-	susp, ok, err := rpcLoadSuspend(id)
-	if err != nil {
-		return nil, false, err
-	}
-	if !ok {
-		return nil, false, fmt.Errorf("no suspension record for %s", id)
-	}
-	if susp.State == rpcSuspendStateSuspending {
-		return nil, false, errors.New("hibernation did not complete; inspect suspend.json and status.json before waking")
-	}
-
-	liveBead, err := env.showBead(id)
-	if err != nil {
-		return nil, false, err
-	}
-	verified, err := rpcValidateWaitReceipt(env, susp, liveBead, rcpt)
-	if err != nil {
-		return nil, false, err
-	}
-	return rpcExecuteWakeLocked(env, id, susp, verified)
-}
-
-// rpcWakeFromInbox scans the authoritative snapshot, inbox/receipts/, event
-// log, and (for legacy waits) journal/bead notes for a matching answered
+// rpcWakeFromInbox scans inbox/receipts/, the event log, and journal/bead
+// notes for a matching answered
 // receipt and wakes the suspended pi-rpc worker once.
 func rpcWakeFromInbox(env rpcSuspendEnv, id string) (*rpcSuspendRecord, bool, error) {
 	if !rpcIDRE.MatchString(id) {
@@ -1415,8 +1349,8 @@ func rpcSuspendEligible(env rpcSuspendEnv) ([]string, map[string]error) {
 }
 
 // rpcWakeEligible wakes every suspended pi-rpc worker that has a verified
-// matching answered receipt available in the authority snapshot, inbox
-// receipts, event log, or (for legacy waits) journal/bead notes.
+// matching answered receipt in inbox receipts, the event log, or journal/bead
+// notes.
 func rpcWakeEligible(env rpcSuspendEnv) ([]string, map[string]error) {
 	entries, err := os.ReadDir(rpcRoot())
 	if err != nil {

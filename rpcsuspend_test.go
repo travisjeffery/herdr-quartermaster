@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -799,5 +800,337 @@ func TestRPCWakeRefusesRetiredAuthorityWaitsAndRecords(t *testing.T) {
 	}
 	if _, err := rpcValidateWaitReceipt(env, legacy, live, cand); err != nil {
 		t.Fatalf("null receipt member refused: %v", err)
+	}
+}
+
+// A legacy question wait hibernates the worker without touching its session,
+// worker record or task, and wakes it once from an answered inbox receipt.
+func TestRPCSuspendAndResumeWithLegacyReceipt(t *testing.T) {
+	launch := fixtureSupervisor(t)
+	cmd1 := launch()
+
+	baseNow := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	qNotes := "QUESTION: Proceed with canary rollout? Recommendation: 1 — verified staging\nOPTIONS:\n1. Roll out canary\n2. Hold rollout\nCLASS: 4 — merge"
+	qParsed, ok := parseNeedsMeQuestion(qNotes)
+	if !ok {
+		t.Fatal("fixture question did not parse")
+	}
+
+	var beadMu sync.Mutex
+	bead := Bead{ID: "b-1", Status: StatusNeedsMe, Notes: qNotes}
+	var launched []*exec.Cmd
+	env := rpcSuspendEnv{
+		Cfg: Config{Operator: "alice"},
+		Show: func(id string) (Bead, error) {
+			beadMu.Lock()
+			defer beadMu.Unlock()
+			if id != bead.ID {
+				return Bead{}, fmt.Errorf("unknown bead %s", id)
+			}
+			return bead, nil
+		},
+		Start: func(id string) error {
+			if id != "b-1" {
+				return fmt.Errorf("unexpected bead %s", id)
+			}
+			launched = append(launched, launch())
+			return nil
+		},
+		Now:     func() time.Time { return baseNow },
+		Timeout: 5 * time.Second,
+	}
+
+	beforeStatus, err := rpcClient("b-1", rpcRequest{Op: "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSessionID := beforeStatus.Status.SessionID
+	origSessionFile := beforeStatus.Status.SessionFile
+	origPID := beforeStatus.Status.PID
+	origSessionBytes, err := os.ReadFile(origSessionFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origWorkerBytes, err := os.ReadFile(filepath.Join(rpcDir("b-1"), "worker.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := rpcSuspend(env, "b-1")
+	if err != nil {
+		t.Fatalf("rpcSuspend failed: %v", err)
+	}
+	if err := cmd1.Wait(); err != nil {
+		t.Fatalf("supervisor exit after suspend: %v", err)
+	}
+
+	fi, err := os.Stat(rpcSuspendPath("b-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Fatalf("suspend.json perms = %o, want 0600", fi.Mode().Perm())
+	}
+	rawSuspend, err := os.ReadFile(rpcSuspendPath("b-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawSuspend, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"session_path", "bead_id", "wait_question_hash", "suspended_at"} {
+		if _, exists := rawMap[key]; !exists {
+			t.Fatalf("suspend.json missing required key %q: %s", key, rawSuspend)
+		}
+	}
+	if rec.State != rpcSuspendStateSuspended || rec.BeadID != "b-1" || rec.SessionID != origSessionID ||
+		rec.SessionPath != origSessionFile || rec.WaitQuestionHash != qParsed.Hash || !rec.SuspendedAt.Equal(baseNow) ||
+		rec.QuestionHash != qParsed.Hash || rec.WaitKind != rpcWaitKindQuestion || rec.ClassN != 4 || rec.DecisionID != "" {
+		t.Fatalf("unexpected suspend record: %+v", rec)
+	}
+	if !rpcLeaseFree("b-1") {
+		t.Fatal("session lease still held after hibernation")
+	}
+	if _, err := rpcClient("b-1", rpcRequest{Op: "status"}); err == nil {
+		t.Fatal("supervisor socket still reachable after hibernation")
+	}
+
+	var statusBuf bytes.Buffer
+	if err := rpcCmd(Config{}, []string{"status", "b-1"}, "", &statusBuf); err != nil {
+		t.Fatalf("rpc status failed: %v", err)
+	}
+	var statusReply rpcReply
+	if err := json.Unmarshal(statusBuf.Bytes(), &statusReply); err != nil {
+		t.Fatal(err)
+	}
+	if !statusReply.OK || statusReply.Status == nil || statusReply.Status.Phase != "suspended" ||
+		statusReply.Status.Error != "" || statusReply.Status.Suspended == nil ||
+		statusReply.Status.Suspended.WaitQuestionHash != qParsed.Hash ||
+		statusReply.Status.Suspended.SessionPath != origSessionFile {
+		t.Fatalf("unexpected suspended status reply: %+v", statusReply)
+	}
+
+	if got, _ := os.ReadFile(origSessionFile); !bytes.Equal(got, origSessionBytes) {
+		t.Fatal("session file modified during suspend")
+	}
+	if got, _ := os.ReadFile(filepath.Join(rpcDir("b-1"), "worker.json")); !bytes.Equal(got, origWorkerBytes) {
+		t.Fatal("worker.json modified during suspend")
+	}
+	if bead.Status != StatusNeedsMe || bead.Notes != qNotes {
+		t.Fatal("bead state mutated during suspend")
+	}
+
+	rec2, err := rpcSuspend(env, "b-1")
+	if err != nil || rec2.WaitQuestionHash != rec.WaitQuestionHash {
+		t.Fatalf("idempotent rpcSuspend: rec=%+v err=%v", rec2, err)
+	}
+
+	if _, _, err := rpcWakeFromInbox(env, "b-1"); err == nil {
+		t.Fatal("wake succeeded with no answer receipt")
+	}
+	if !rpcLeaseFree("b-1") {
+		t.Fatal("failed wake started supervisor")
+	}
+
+	// A closed task never wakes, even with its answer recorded.
+	answer := "NEEDS_ME ANSWERED: 1 Roll out canary [" + qParsed.Hash + "] by alice via tap"
+	beadMu.Lock()
+	bead.Status = StatusClosed
+	bead.Notes = qNotes + "\n" + answer
+	beadMu.Unlock()
+	if _, _, err := rpcWakeFromInbox(env, "b-1"); err == nil || !strings.Contains(err.Error(), "bead b-1 is closed") {
+		t.Fatalf("closed task wake err = %v, want the closed refusal", err)
+	}
+	if !rpcLeaseFree("b-1") {
+		t.Fatal("refused wake started supervisor")
+	}
+
+	// The operator's answer lands on the task and in the inbox.
+	beadMu.Lock()
+	bead.Status = StatusInProgress
+	beadMu.Unlock()
+	rcptFile, err := rpcWriteInboxReceipt(env.receiptsDir(), rpcInboxReceiptEnvelope{
+		Kind:             "needs_me_answered",
+		BeadID:           "b-1",
+		WaitQuestionHash: qParsed.Hash,
+		AnswerText:       answer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resumed, woke, err := rpcWakeFromInbox(env, "b-1")
+	if err != nil {
+		t.Fatalf("rpcWakeFromInbox failed: %v", err)
+	}
+	if !woke || resumed.State != rpcSuspendStateResumed || !strings.HasPrefix(resumed.ReceiptID, "ans-") || resumed.ResumeRequestID == "" {
+		t.Fatalf("unexpected wake outcome: woke=%v rec=%+v", woke, resumed)
+	}
+	if _, err := os.Stat(filepath.Join(env.receiptsDir(), "done", rcptFile)); err != nil {
+		t.Fatalf("inbox receipt not archived: %v", err)
+	}
+
+	afterStatus, err := rpcClient("b-1", rpcRequest{Op: "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterStatus.Status.SessionID != origSessionID || afterStatus.Status.SessionFile != origSessionFile {
+		t.Fatalf("resumed different session: got (%s, %s), want (%s, %s)", afterStatus.Status.SessionID, afterStatus.Status.SessionFile, origSessionID, origSessionFile)
+	}
+	if afterStatus.Status.PID == origPID {
+		t.Fatal("supervisor PID did not change across suspend/resume")
+	}
+	waitRPC(t, func() bool {
+		_, _, settled := countRPCEvents(t, "b-1")
+		return settled == 1
+	})
+	if prompts, starts, settled := countRPCEvents(t, "b-1"); prompts != 1 || starts != 1 || settled != 1 {
+		t.Fatalf("expected exactly 1 prompt/start/settled, got prompts=%d starts=%d settled=%d", prompts, starts, settled)
+	}
+
+	// A repeat wake is a no-op.
+	if _, wokeAgain, err := rpcWakeFromInbox(env, "b-1"); err != nil || wokeAgain {
+		t.Fatalf("repeat inbox wake: woke=%v err=%v", wokeAgain, err)
+	}
+	if prompts, starts, settled := countRPCEvents(t, "b-1"); prompts != 1 || starts != 1 || settled != 1 {
+		t.Fatalf("duplicate delivery occurred: prompts=%d starts=%d settled=%d", prompts, starts, settled)
+	}
+	if len(launched) != 1 {
+		t.Fatalf("expected 1 supervisor relaunch, got %d", len(launched))
+	}
+}
+
+// A wake that crashed after its prompt was accepted settles without a second
+// prompt; a second wait reuses the same session; an ambiguous intent receipt
+// fails closed.
+func TestRPCWakeCrashRecoveryAndMultiCycleZeroDuplicate(t *testing.T) {
+	launch := fixtureSupervisor(t)
+	cmd1 := launch()
+
+	baseNow := time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC)
+	q1Notes := "QUESTION: Cycle 1 choice?\nOPTIONS:\n1. A\n2. B\nCLASS: 4 — merge"
+	q1, ok := parseNeedsMeQuestion(q1Notes)
+	if !ok {
+		t.Fatal("cycle 1 question did not parse")
+	}
+	var beadMu sync.Mutex
+	bead := Bead{ID: "b-1", Status: StatusNeedsMe, Notes: q1Notes}
+	setBead := func(status, notes string) {
+		beadMu.Lock()
+		defer beadMu.Unlock()
+		bead.Status, bead.Notes = status, notes
+	}
+	env := rpcSuspendEnv{
+		Cfg: Config{Operator: "alice"},
+		Show: func(string) (Bead, error) {
+			beadMu.Lock()
+			defer beadMu.Unlock()
+			return bead, nil
+		},
+		Start:   func(string) error { launch(); return nil },
+		Now:     func() time.Time { return baseNow },
+		Timeout: 5 * time.Second,
+	}
+	rec1, err := rpcSuspend(env, "b-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd1.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	answer1 := "NEEDS_ME ANSWERED: 1 A [" + q1.Hash + "] by alice via tap"
+	setBead(StatusInProgress, q1Notes+"\n"+answer1)
+	resumed1, woke1, err := rpcWakeFromInbox(env, "b-1")
+	if err != nil || !woke1 {
+		t.Fatalf("cycle 1 wake: woke=%v err=%v", woke1, err)
+	}
+	waitRPC(t, func() bool {
+		_, _, settled := countRPCEvents(t, "b-1")
+		return settled == 1
+	})
+
+	// Crash before suspend.json moved from resuming to resumed, with the
+	// request already accepted.
+	crashed := *resumed1
+	crashed.State = rpcSuspendStateResuming
+	crashed.ResumedAt = time.Time{}
+	if err := rpcSave(rpcSuspendPath("b-1"), crashed); err != nil {
+		t.Fatal(err)
+	}
+	recovered, wokeRec, err := rpcWakeFromInbox(env, "b-1")
+	if err != nil || !wokeRec || recovered.State != rpcSuspendStateResumed {
+		t.Fatalf("crash recovery failed: woke=%v rec=%+v err=%v", wokeRec, recovered, err)
+	}
+	if prompts, starts, settled := countRPCEvents(t, "b-1"); prompts != 1 || starts != 1 || settled != 1 {
+		t.Fatalf("crash recovery duplicated delivery: prompts=%d starts=%d settled=%d", prompts, starts, settled)
+	}
+
+	// Cycle 2: a second wait hibernates the same session again.
+	q2Notes := q1Notes + "\n" + answer1 + "\nQUESTION: Cycle 2 choice?\nOPTIONS:\n1. C\n2. D\nCLASS: 4 — merge"
+	setBead(StatusNeedsMe, q2Notes)
+	q2, ok := parseNeedsMeQuestion(q2Notes)
+	if !ok {
+		t.Fatal("cycle 2 question did not parse")
+	}
+	rec2, err := rpcSuspend(env, "b-1")
+	if err != nil {
+		t.Fatalf("cycle 2 suspend failed: %v", err)
+	}
+	if rec2.SessionPath != rec1.SessionPath || rec2.SessionID != rec1.SessionID || rec2.WaitQuestionHash != q2.Hash {
+		t.Fatalf("cycle 2 suspend lost saved session identity: %+v", rec2)
+	}
+	if !rpcLeaseFree("b-1") {
+		t.Fatal("cycle 2 lease not released")
+	}
+
+	// The cycle 1 answer does not wake cycle 2.
+	setBead(StatusInProgress, q2Notes)
+	if _, _, err := rpcWakeFromInbox(env, "b-1"); err == nil {
+		t.Fatal("cycle 1 answer woke cycle 2")
+	}
+
+	setBead(StatusInProgress, q2Notes+"\nNEEDS_ME ANSWERED: 2 D ["+q2.Hash+"] by alice via tap")
+	resumed2, woke2, err := rpcWakeFromInbox(env, "b-1")
+	if err != nil || !woke2 || resumed2.State != rpcSuspendStateResumed {
+		t.Fatalf("cycle 2 wake failed: woke=%v rec=%+v err=%v", woke2, resumed2, err)
+	}
+	waitRPC(t, func() bool {
+		_, _, settled := countRPCEvents(t, "b-1")
+		return settled == 2
+	})
+	stFinal, err := rpcClient("b-1", rpcRequest{Op: "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stFinal.Status.SessionID != rec1.SessionID || stFinal.Status.SessionFile != rec1.SessionPath {
+		t.Fatalf("multi-cycle session drifted: got (%s, %s), want (%s, %s)", stFinal.Status.SessionID, stFinal.Status.SessionFile, rec1.SessionID, rec1.SessionPath)
+	}
+	if prompts, starts, settled := countRPCEvents(t, "b-1"); prompts != 2 || starts != 2 || settled != 2 {
+		t.Fatalf("expected exactly 2 total prompts across 2 cycles, got prompts=%d starts=%d settled=%d", prompts, starts, settled)
+	}
+
+	// An ambiguous intent receipt while resuming fails closed without a replay.
+	crashedIntent := *resumed2
+	crashedIntent.State = rpcSuspendStateResuming
+	crashedIntent.ResumedAt = time.Time{}
+	if err := rpcSave(rpcSuspendPath("b-1"), crashedIntent); err != nil {
+		t.Fatal(err)
+	}
+	reqPath := filepath.Join(rpcDir("b-1"), "requests", resumed2.ResumeRequestID+".json")
+	var reqRec rpcReceipt
+	if err := rpcLoad(reqPath, &reqRec); err != nil {
+		t.Fatal(err)
+	}
+	reqRec.State = "intent"
+	if err := rpcSave(reqPath, reqRec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rpcWakeFromInbox(env, "b-1"); err == nil || !strings.Contains(err.Error(), "intent") {
+		t.Fatalf("expected fail-closed refusal on ambiguous intent receipt, got %v", err)
+	}
+	if prompts, _, _ := countRPCEvents(t, "b-1"); prompts != 2 {
+		t.Fatalf("ambiguous intent triggered replay: prompts=%d", prompts)
 	}
 }
