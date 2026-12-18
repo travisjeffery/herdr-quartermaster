@@ -244,6 +244,8 @@ type Config struct {
 	// (`quartermaster distill`, digest surfacing, and Tailnet Web Inbox review;
 	// distill.go, docs/distill.md).
 	Distill DistillConfig `toml:"distill"`
+	// Decisions holds optional deadlines on decisions (decision_deadlines.go).
+	Decisions DecisionsConfig `toml:"decisions"`
 
 	// Worktrees configures local copy-on-write (CoW) worktree creation via
 	// git-coworktree and safe CoW-reflink cloning of gitignored dependency
@@ -3296,6 +3298,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateDistill(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.Decisions.validate(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateWorktrees(); err != nil {

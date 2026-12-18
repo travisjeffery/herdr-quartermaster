@@ -382,3 +382,11 @@ test('an action reports its state, and a passkey refusal falls back to a draft',
   assert.equal(m.parseGlobalLevel('9 1h'), null);
   assert.equal(m.parseGlobalLevel('4 1h'), null);
 });
+
+test('a deadline says what it will do and when', () => {
+  const m = load();
+  const clock = () => '15:00';
+  assert.equal(m.describeDeadline({ at: '2026-01-01T15:00:00Z', on_timeout: 'park' }, clock), 'parks at 15:00');
+  assert.equal(m.describeDeadline({ at: '2026-01-01T15:00:00Z', on_timeout: 'recommend', default: 2, default_label: 'Ship it' }, clock), 'takes 2 (Ship it) at 15:00');
+  assert.equal(m.describeDeadline({}, clock), '');
+});

@@ -820,6 +820,14 @@
     });
   }
 
+  const cancelDeadline = (action) => busyWhile('', async () => {
+    const res = await postJSON(`/desk/decisions/${encodeURIComponent(text(action.id))}/deadline`, { action: 'cancel' });
+    if (res.status === 401) { state.locked = true; throw new Error('session locked'); }
+    if (!res.ok) throw new Error(`Deadline not canceled: ${res.body?.error || `HTTP ${res.status}`}`);
+    toast('Deadline canceled: this decision waits for you.', 'ok');
+    void load(true);
+  });
+
   function promptCreateTask() {
     promptLine({
       kind: 'create', title: 'New task title', max: 200, placeholder: 'What should be built',
@@ -1118,6 +1126,7 @@
       action.class >= 0 ? h('span', { class: 'cls', text: `C${action.class}`, title: `Impact class ${action.class}` }) : null,
       taskChip(action.task),
       expires ? h('span', { text: expires > Date.now() ? `expires ${clock(expires)}` : 'expired' }) : null,
+      action.deadline ? h('span', { class: 'deadline', text: M.describeDeadline(action.deadline, clock), title: 'A [decisions] deadline: palette › Cancel the deadline' }) : null,
       h('span', { class: 'pos', text: at >= 0 ? `${at + 1} of ${queue.length}` : '' })));
     card.append(h('h2', { class: 'title', text: action.title || action.task }));
     if (action.question) card.append(linked(h('p', { class: 'question' }), action.question));
@@ -1354,6 +1363,7 @@
       if (M.takesText(action)) add('Answer in your own words', () => promptText(action), 't', 'free text write');
       if (action.command) add('Copy the command to run', () => copy(action.command, 'Command'), 'Y');
       add('Skip this decision for now', () => skip(action), 's', 'later');
+      if (action.deadline && action.id) add('Cancel the deadline on this decision', () => void cancelDeadline(action), '', 'timeout default keep waiting');
     }
     if (task) {
       add(`Ask the desk about ${task}`, () => compose(task), 'c', 'chat message');
