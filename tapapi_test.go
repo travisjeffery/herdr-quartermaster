@@ -2791,16 +2791,3 @@ func TestV2AuthB_T2aLiteralRouteAbsenceAndZeroNonces(t *testing.T) {
 		t.Fatalf("T2a answerable_via_v1 = %v, want false", rawObj["answerable_via_v1"])
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Track 2 T3: Bounded remote Tailnet run submission & H3 cancel (D9 gate)
-
-const (
-	testT3HeadSHA1    = "1111111111111111111111111111111111111111"
-	testT3HeadSHA2    = "2222222222222222222222222222222222222222"
-	testT3PlanDigest  = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	testT3Peer3Addr   = "100.98.26.121:49152"
-	testT3Peer3Device = "shared-laptop"
-	testT3Lineage1    = "inst-auth-0000000000000001"
-	testT3Lineage2    = "inst-auth-0000000000000002"
-)

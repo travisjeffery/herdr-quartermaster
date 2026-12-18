@@ -2022,16 +2022,15 @@ type TapConfig struct {
 	// The ticker reads it once, when it starts.
 	Standalone bool `toml:"standalone"`
 	// V1DecisionAnswerEnabled is retired with the /v1 decision write routes;
-	// setting it fails config loading (validateTapRemoteRuns).
+	// setting it fails config loading (validateRetiredTapV1Keys).
 	V1DecisionAnswerEnabled bool `toml:"v1_decision_answer_enabled"`
 	// ExclusiveNonAgentDevices names allowlisted Tailscale devices positively
-	// verified to have exclusive non-agent operator custody. Allowlisted
-	// devices absent from this list default to shared-device posture and must
-	// carry independent Mechanism A cryptographic proof on T2b.
+	// verified to have exclusive non-agent operator custody (a subset of
+	// Devices).
 	ExclusiveNonAgentDevices []string `toml:"exclusive_non_agent_devices"`
 	// V1RemoteRunsEnabled, V1RemoteRunAllowedVerbs and V1RemoteRunPolicies
 	// are retired with the /v1 run write routes; setting any of them fails
-	// config loading (validateTapRemoteRuns).
+	// config loading (validateRetiredTapV1Keys).
 	V1RemoteRunsEnabled     bool                 `toml:"v1_remote_runs_enabled"`
 	V1RemoteRunAllowedVerbs []string             `toml:"v1_remote_run_allowed_verbs"`
 	V1RemoteRunPolicies     []TapRemoteRunPolicy `toml:"v1_remote_run_policies"`
@@ -2183,13 +2182,13 @@ func (c TapConfig) isExclusiveNonAgentDevice(device string) bool {
 	return false
 }
 
-// validateTapRemoteRuns refuses the retired /v1 write-route keys. The
+// validateRetiredTapV1Keys refuses the retired /v1 write-route keys. The
 // routes they enabled (POST /v1/decisions/{id}/confirm and /answer, POST
 // /v1/runs and POST /v1/runs/{id}/cancel) needed the retired authoritative_v2
 // authority and only ever refused; they are no longer served. The keys stay
 // decodable so a config that still sets them gets this error, not a silent
 // no-op.
-func validateTapRemoteRuns(t TapConfig) error {
+func validateRetiredTapV1Keys(t TapConfig) error {
 	var key string
 	switch {
 	case t.V1DecisionAnswerEnabled:
@@ -2236,7 +2235,7 @@ func (c Config) validateTap() error {
 			return fmt.Errorf("[tap] exclusive_non_agent_devices entry %q must also appear in [tap] devices", d)
 		}
 	}
-	return validateTapRemoteRuns(t)
+	return validateRetiredTapV1Keys(t)
 }
 
 // validateTapHumanOnlyDevices refuses a worker host's tailnet node in [tap]
