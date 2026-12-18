@@ -153,7 +153,6 @@ func TestDecisionDeadlineTakesTheRecommendationOnlyThroughTheGate(t *testing.T) 
 
 func TestDecisionDeadlineLeavesWhatTheGateRefuses(t *testing.T) {
 	for name, notes := range map[string]string{
-		"critical":          strings.Replace(deadlineQuestion, "QUESTION: Retry", "QUESTION: CRITICAL: Retry", 1),
 		"class 8":           strings.Replace(deadlineQuestion, "CLASS: 1 — rerun CI", "CLASS: 8 — production", 1),
 		"above the level":   strings.Replace(deadlineQuestion, "CLASS: 1 — rerun CI", "CLASS: 6 — deploy", 1),
 		"no recommendation": strings.Replace(deadlineQuestion, " Recommendation: 1 — it is a known flake.", "", 1),
@@ -170,6 +169,59 @@ func TestDecisionDeadlineLeavesWhatTheGateRefuses(t *testing.T) {
 				t.Fatalf("outcome = %q", fx.outcome(t))
 			}
 		})
+	}
+}
+
+// A CRITICAL question has no deadline at all: it is never parked out of
+// the queue nor answered.
+func TestDecisionDeadlineNeverTouchesACriticalQuestion(t *testing.T) {
+	for _, mode := range []string{decisionTimeoutPark, decisionTimeoutRecommend} {
+		fx := newDeadlineFixture(t, strings.Replace(deadlineQuestion, "QUESTION: Retry", "QUESTION: CRITICAL: Retry", 1))
+		if n := fx.run(t, fx.env(mode)); n != 0 || len(fx.snoozed) != 0 || len(fx.f.notes) != 0 {
+			t.Fatalf("%s: a CRITICAL question was acted on: %d %v %q", mode, n, fx.snoozed, fx.f.notes)
+		}
+	}
+}
+
+// The deadline takes the recommended option, not the first one.
+func TestDecisionDeadlineTakesTheRecommendedOption(t *testing.T) {
+	fx := newDeadlineFixture(t, strings.Replace(deadlineQuestion, "Recommendation: 1 — it is a known flake.", "Recommendation: 2 — look first.", 1))
+	if n := fx.run(t, fx.env(decisionTimeoutRecommend)); n != 1 || len(fx.f.notes) != 1 || !strings.Contains(fx.f.notes[0], "NEEDS_ME ANSWERED: 2 Investigate first") {
+		t.Fatalf("answered %d %q", n, fx.f.notes)
+	}
+}
+
+// A cancel and a firing cannot both win: once claimed, the deadline cannot
+// be canceled, and once canceled it cannot be claimed.
+func TestDecisionDeadlineClaimAndCancelExcludeEachOther(t *testing.T) {
+	ctx := context.Background()
+	fx := newDeadlineFixture(t, deadlineQuestion)
+	if ok, err := claimDeadline(ctx, fx.rt, fx.id, fx.now); err != nil || !ok {
+		t.Fatalf("claim = %v %v", ok, err)
+	}
+	if ok, _ := cancelDecisionDeadline(ctx, fx.rt, fx.id, "tj", fx.now); ok {
+		t.Fatal("canceled a deadline that was already firing")
+	}
+	if ok, _ := claimDeadline(ctx, fx.rt, fx.id, fx.now); ok {
+		t.Fatal("claimed twice")
+	}
+	fx = newDeadlineFixture(t, deadlineQuestion)
+	if ok, _ := cancelDecisionDeadline(ctx, fx.rt, fx.id, "tj", fx.now); !ok {
+		t.Fatal("cancel failed")
+	}
+	if ok, _ := claimDeadline(ctx, fx.rt, fx.id, fx.now); ok {
+		t.Fatal("claimed a canceled deadline")
+	}
+	// A transient failure gives the claim back.
+	fx = newDeadlineFixture(t, deadlineQuestion)
+	env := fx.env(decisionTimeoutRecommend)
+	fx.f.agent.Status = "working"
+	if n := fx.run(t, env); n != 0 {
+		t.Fatalf("fired with the worker busy: %d", n)
+	}
+	fx.f.agent.Status = "idle"
+	if n := fx.run(t, env); n != 1 || len(fx.f.notes) != 1 {
+		t.Fatalf("not retried after the worker settled: %d %q", n, fx.f.notes)
 	}
 }
 
@@ -196,7 +248,7 @@ func TestDecisionDeadlineCanceledOrChangedDoesNothing(t *testing.T) {
 func TestDecisionDeadlineShowsInTheSnapshot(t *testing.T) {
 	fx := newDeadlineFixture(t, deadlineQuestion)
 	for _, mode := range []string{decisionTimeoutPark, decisionTimeoutRecommend} {
-		s := &tapServer{fullCfg: fx.env(mode).cfg}
+		s := &tapServer{fullCfg: fx.env(mode).cfg, env: fx.env(mode).prompt}
 		c := &Catchup{Actions: []CatchupAction{{ID: fx.id, Task: fx.f.bead.ID, Kind: decisionKindDecide, Recommendation: 1, RecommendationLabel: "Retry it"}, {ID: "dec-000000000000", Kind: decisionKindPlan}}}
 		s.attachDecisionDeadlines(context.Background(), c)
 		dl := c.Actions[0].Deadline
@@ -205,6 +257,22 @@ func TestDecisionDeadlineShowsInTheSnapshot(t *testing.T) {
 		}
 		if mode == decisionTimeoutRecommend && (dl.Default != 1 || dl.DefaultLabel != "Retry it") {
 			t.Fatalf("recommend default = %+v", dl)
+		}
+	}
+	// A question the gate would refuse shows no default under recommend,
+	// and still parks under park.
+	fx.f.bead.Notes = strings.Replace(deadlineQuestion, "CLASS: 1 — rerun CI", "CLASS: 8 — production", 1)
+	q8, _ := parseNeedsMeQuestion(fx.f.bead.Notes)
+	id8 := decisionID(decisionLineage(), decisionKindDecide, fx.f.bead.ID, q8.Hash)
+	if _, _, err := reconcileDecisions(context.Background(), fx.rt, []openDecision{{ID: id8, Kind: decisionKindDecide, Task: fx.f.bead.ID, Subject: q8.Hash, Class: 8}}, false, fx.now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for mode, want := range map[string]bool{decisionTimeoutRecommend: false, decisionTimeoutPark: true} {
+		s := &tapServer{fullCfg: fx.env(mode).cfg, env: fx.env(mode).prompt}
+		c := &Catchup{Actions: []CatchupAction{{ID: id8, Task: fx.f.bead.ID, Kind: decisionKindDecide, Recommendation: 1}}}
+		s.attachDecisionDeadlines(context.Background(), c)
+		if (c.Actions[0].Deadline != nil) != want {
+			t.Fatalf("%s on a class 8 question: deadline %+v", mode, c.Actions[0].Deadline)
 		}
 	}
 	// Off: nothing.

@@ -277,7 +277,7 @@ min_occurrences = 2       # minimum repeated occurrences for pattern-grouped fri
 decisions = false         # default false: proposals stay out of the desk's decision queue and count; true puts them in it
 
 [decisions]               # optional decision deadlines (docs/desk.md, "Decision deadlines"); PostgreSQL store only
-deadline_hours = 0        # default 0 = off; 1..720 acts on a needs_me question still open this many hours after it was asked
+deadline_hours = 0        # default 0 = off; 1..720 acts once on a needs_me question (not CRITICAL, not RUN:) open this long in the decision ledger
 on_timeout = "park"       # "park" (default) snoozes the task for another deadline_hours; "recommend" takes the worker's
                           # recommendation through the needs_me gate (never CRITICAL, RUN:, passkey, class 8/9, or above the
                           # task's level). "recommend" reverses "a wait is a state, not a timeout" for the questions it covers.

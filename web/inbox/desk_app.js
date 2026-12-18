@@ -1127,7 +1127,7 @@
       action.class >= 0 ? h('span', { class: 'cls', text: `C${action.class}`, title: `Impact class ${action.class}` }) : null,
       taskChip(action.task),
       expires ? h('span', { text: expires > Date.now() ? `expires ${clock(expires)}` : 'expired' }) : null,
-      action.deadline ? h('span', { class: 'deadline', text: M.describeDeadline(action.deadline, clock), title: 'A [decisions] deadline: palette › Cancel the deadline' }) : null,
+      action.deadline ? h('span', { class: 'deadline', text: M.describeDeadline(action.deadline, stamp), title: 'A [decisions] deadline: palette › Cancel the deadline' }) : null,
       h('span', { class: 'pos', text: at >= 0 ? `${at + 1} of ${queue.length}` : '' })));
     card.append(h('h2', { class: 'title', text: action.title || action.task }));
     if (action.question) card.append(linked(h('p', { class: 'question' }), action.question));

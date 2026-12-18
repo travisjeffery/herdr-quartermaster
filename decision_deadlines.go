@@ -83,8 +83,10 @@ func (d DecisionsConfig) validate() error {
 }
 
 // decisionDeadlineKinds are the decisions a deadline covers: needs_me
-// questions. An approval prompt holds a live pane and is never defaulted.
-var decisionDeadlineKinds = []string{decisionKindDecide, decisionKindCritical, decisionKindQuestion, decisionKindRun}
+// questions that are neither CRITICAL nor a RUN: command, which stay in
+// front of the operator whatever the deadline. An approval prompt holds a
+// live pane and is never defaulted.
+var decisionDeadlineKinds = []string{decisionKindDecide, decisionKindQuestion}
 
 // CatchupDeadline is a decision's pending deadline, as the snapshot shows it.
 type CatchupDeadline struct {
@@ -162,14 +164,40 @@ func (s *tapServer) attachDecisionDeadlines(ctx context.Context, c *Catchup) {
 		}
 		dl := &CatchupDeadline{At: at, OnTimeout: dc.onTimeout()}
 		if dl.OnTimeout == decisionTimeoutRecommend {
-			if a.Recommendation <= 0 || a.Kind != decisionKindDecide {
-				// Nothing it would take: the question keeps waiting.
+			// Show a default only when the gate would take it now; a
+			// question it would refuse keeps waiting, and the page says
+			// nothing it would not do.
+			rec, label, ok := s.deadlineDefault(*a)
+			if !ok {
 				continue
 			}
-			dl.Default, dl.DefaultLabel = a.Recommendation, a.RecommendationLabel
+			dl.Default, dl.DefaultLabel = rec, label
 		}
 		a.Deadline = dl
 	}
+}
+
+// deadlineDefault is the option a recommend deadline would take on a, read
+// from the live task through the same gate the firing uses.
+func (s *tapServer) deadlineDefault(a CatchupAction) (int, string, bool) {
+	if s.env.show == nil || a.Task == "" {
+		return 0, "", false
+	}
+	b, err := s.env.show(a.Task)
+	if err != nil || b.Status != StatusNeedsMe {
+		return 0, "", false
+	}
+	gate, _, _ := evaluateNeedsMeGate(s.fullCfg, b, decisionDeadlineMaxClass)
+	if gate == nil || decisionID(decisionLineage(), a.Kind, a.Task, gate.Question.Hash) != a.ID {
+		return 0, "", false
+	}
+	label := ""
+	for _, o := range gate.Question.Options {
+		if o.Number == gate.Rec {
+			label = o.Label
+		}
+	}
+	return gate.Rec, label, true
 }
 
 // dueDecisions lists the open needs_me decisions whose deadline has passed.
@@ -197,11 +225,30 @@ func dueDecisions(ctx context.Context, rt *pgRuntime, d time.Duration, now time.
 	return out, rows.Err()
 }
 
-// markDeadlineFired records what a deadline did, once per decision.
-func markDeadlineFired(ctx context.Context, rt *pgRuntime, id, outcome string, now time.Time) error {
+// claimDeadline takes a due deadline before acting on it, so a cancel that
+// lands first wins, a cancel that lands after finds nothing to cancel, and
+// two passes never both act. It reports whether this pass holds it.
+func claimDeadline(ctx context.Context, rt *pgRuntime, id string, now time.Time) (bool, error) {
+	tag, err := rt.appDB.Pool().Exec(ctx, `
+		UPDATE qm_core.decisions SET deadline_fired_at = $2
+		 WHERE id = $1 AND state = 'open' AND deadline_canceled_at IS NULL AND deadline_fired_at IS NULL`, id, now.UTC())
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// releaseDeadline gives back a claim the pass could not act on (the task
+// could not be read, the worker was busy), to try again next pass.
+func releaseDeadline(ctx context.Context, rt *pgRuntime, id string) error {
+	_, err := rt.appDB.Pool().Exec(ctx, `UPDATE qm_core.decisions SET deadline_fired_at = NULL WHERE id = $1`, id)
+	return err
+}
+
+// markDeadlineFired records what a claimed deadline did.
+func markDeadlineFired(ctx context.Context, rt *pgRuntime, id, outcome string) error {
 	_, err := rt.appDB.Pool().Exec(ctx, `
-		UPDATE qm_core.decisions SET deadline_fired_at = $2, deadline_outcome = $3
-		 WHERE id = $1`, id, now.UTC(), decisionBounded(sanitizeDesktopLine(outcome, 400), 500))
+		UPDATE qm_core.decisions SET deadline_outcome = $2 WHERE id = $1`, id, decisionBounded(sanitizeDesktopLine(outcome, 400), 500))
 	return err
 }
 
@@ -209,7 +256,7 @@ func markDeadlineFired(ctx context.Context, rt *pgRuntime, id, outcome string, n
 func cancelDecisionDeadline(ctx context.Context, rt *pgRuntime, id, by string, now time.Time) (bool, error) {
 	tag, err := rt.appDB.Pool().Exec(ctx, `
 		UPDATE qm_core.decisions SET deadline_canceled_at = $2, deadline_canceled_by = $3
-		 WHERE id = $1 AND state = 'open' AND deadline_canceled_at IS NULL`,
+		 WHERE id = $1 AND state = 'open' AND deadline_canceled_at IS NULL AND deadline_fired_at IS NULL`,
 		id, now.UTC(), decisionBounded(sanitizeDesktopLine(by, 100), 128))
 	if err != nil {
 		return false, err
@@ -246,9 +293,10 @@ func fireDecisionDeadline(env deadlineEnv, dd dueDecision, lineage string, now t
 	// The live question must still be the decision's: one asked anew is a
 	// new decision with its own deadline.
 	if hash == "" || decisionID(lineage, dd.Kind, dd.Task, hash) != dd.ID {
-		if !(hasPendingRun(b.Notes) && dd.Kind == decisionKindRun) {
-			return "skipped: the question changed"
-		}
+		return "skipped: the question changed"
+	}
+	if hasPendingRun(b.Notes) || (hasOptions && q.isCritical()) {
+		return "skipped: a RUN: command or CRITICAL question stays with the operator"
 	}
 	hours := dc.DeadlineHours
 	switch dc.onTimeout() {
@@ -335,11 +383,22 @@ func runDecisionDeadlines(ctx context.Context, rt *pgRuntime, env deadlineEnv, n
 	}
 	n := 0
 	for _, dd := range due {
+		claimed, err := claimDeadline(ctx, rt, dd.ID, now)
+		if err != nil {
+			return n, err
+		}
+		if !claimed {
+			continue // canceled, answered or taken since it was read
+		}
 		outcome := fireDecisionDeadline(env, dd, lineage, now)
 		if outcome == "" {
-			continue // transient: try again next pass
+			// Transient: try again next pass.
+			if err := releaseDeadline(ctx, rt, dd.ID); err != nil {
+				return n, err
+			}
+			continue
 		}
-		if err := markDeadlineFired(ctx, rt, dd.ID, outcome, now); err != nil {
+		if err := markDeadlineFired(ctx, rt, dd.ID, outcome); err != nil {
 			return n, err
 		}
 		if env.logf != nil {
