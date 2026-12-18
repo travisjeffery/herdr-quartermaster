@@ -392,6 +392,10 @@ func (s *tapServer) handleDeskActionAssertionOptions(w http.ResponseWriter, r *h
 		s.refuseJSON(w, http.StatusBadRequest, "", "assertion options take the action only")
 		return
 	}
+	if !s.selfHostNeedsAssertion(ident, deskActionIsHigh(parsed.Verb)) {
+		writeNoAssertionNeeded(w)
+		return
+	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
 		s.refuseJSON(w, http.StatusForbidden, "", "self-host WebAuthn mode is not active")
@@ -434,7 +438,7 @@ func (s *tapServer) handleDeskActionPost(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var approvedBy *tapPasskey
-	if ident.SelfHost {
+	if s.selfHostMustVerify(ident, deskActionIsHigh(parsed.Verb), req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
 		pk, assertOK := s.verifySelfHostCloseAssertion(w, r, ident, "", parsed.AssertTarget, req.WebAuthnChallengeID, req.WebAuthnAssertion)
 		if !assertOK {
 			return

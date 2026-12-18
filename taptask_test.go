@@ -660,10 +660,11 @@ func TestTapDeskTaskAddNoteRemoteAndSelfHostWebAuthn(t *testing.T) {
 		"task-wa1": {Bead: Bead{ID: "task-wa1", Title: "WebAuthn task", Status: StatusOpen}},
 	}
 	waSrv, _ := newTestWebAuthnServer(t, TapConfig{
-		Enabled:          true,
-		TLS:              true,
-		SelfHostWebAuthn: true,
-		Devices:          []string{"phone"},
+		Enabled:            true,
+		TLS:                true,
+		SelfHostWebAuthn:   true,
+		PasskeyPerDecision: "all",
+		Devices:            []string{"phone"},
 	}, promptEnv{cfg: Config{Operator: "operator"}}, &tapInboxEnv{})
 	waSrv.deskTasks = &tapTaskEnv{
 		show: func(_ context.Context, id string) (tapTaskRecord, error) {
