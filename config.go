@@ -2412,11 +2412,11 @@ func (c Config) WaitAuthorityCustodyConfig() (waitauthority.CustodyConfig, error
 }
 
 // retiredAuthorityModeErr refuses [authority] mode = "authoritative_v2". The
-// mode never had a provisioned authority behind it: with it set, answers and
-// operator closes only failed as unprovisioned. It is retired rather than
+// mode never had a provisioned authority behind it: with it set, answers,
+// operator closes and other operator writes only failed as unprovisioned. It is retired rather than
 // ignored so a config that asks for it does not silently run without it.
 func retiredAuthorityModeErr(raw string) error {
-	return fmt.Errorf("[authority] mode = %q has been retired (it had no provisioned authority and only refused answers and operator closes); remove it or set %q", raw, WorkAuthorityLocalStore)
+	return fmt.Errorf("[authority] mode = %q has been retired (it had no provisioned authority and only refused answers, operator closes and other operator writes); remove it or set %q", raw, WorkAuthorityLocalStore)
 }
 
 func (c Config) validateAuthority() error {
