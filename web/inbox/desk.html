@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Quartermaster">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="/desk/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/desk/icon.svg">
+<link rel="apple-touch-icon" href="/desk/icon.svg">
+<title>Quartermaster</title>
+<style nonce="{{.CSPNonce}}">{{.InlineCSS}}</style>
+</head>
+<body class="desk" data-zone="nav" data-pane="nav" data-lens="work">
+<header class="bar">
+  <div class="brand"><span class="dot" id="dot" aria-hidden="true"></span><strong>Quartermaster</strong></div>
+  <div class="posture" id="posture" aria-live="polite"></div>
+  <div class="bar-end">
+    <button type="button" class="ghost" id="btn-palette" title="Every command (Ctrl+K)">Commands <kbd>Ctrl K</kbd></button>
+    <button type="button" class="ghost" id="btn-help" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"><kbd>?</kbd></button>
+    {{if .SelfHost}}<button type="button" id="qm-lock-btn" class="ghost" title="Lock this passkey session">Lock</button>{{end}}
+  </div>
+</header>
+<div class="panes">
+  <nav class="pane pane-nav" id="pane-nav" aria-label="Decisions and work">
+    <div class="nav-head">
+      <div class="lens" role="tablist" aria-label="Lens">
+        <button type="button" role="tab" data-lens="work" aria-selected="true">Work <kbd>w</kbd></button>
+        <button type="button" role="tab" data-lens="updates" aria-selected="false">Updates <kbd>u</kbd><span class="badge" id="unread" hidden></span></button>
+      </div>
+      <input type="search" id="filter" class="filter" placeholder="Filter" aria-label="Filter the list" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="nav-list" id="nav-list" role="listbox" aria-label="Decisions and tasks" tabindex="-1"></div>
+  </nav>
+  <main class="pane pane-focus" id="pane-focus" aria-label="Selected item">
+    <div class="focus-scroll" id="focus" tabindex="-1"><p class="loading">Loading…</p></div>
+    <div class="strip" id="strip" hidden></div>
+  </main>
+  <aside class="pane pane-chat" id="pane-chat" aria-label="Desk chat">
+    <div class="chat-head"><strong>Desk</strong><span class="chat-status off" id="chat-status">Connecting…</span><button type="button" class="ghost" id="chat-new" title="Start the desk on a fresh model context; the conversation stays">New context</button></div>
+    <div class="chat-log" id="chat-log" role="log" aria-live="polite" tabindex="-1"></div>
+    <div class="composer" id="composer">
+      <div class="chips" id="chips"></div>
+      <textarea id="chat-input" rows="1" placeholder="Tell the desk…" aria-label="Message the desk" autocomplete="off"></textarea>
+      <div class="composer-row">
+        <label class="ghost attach">Image<input type="file" id="chat-file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
+        <span class="note" id="chat-note" role="status"></span>
+        <button type="button" id="chat-send" class="primary" disabled>Send</button>
+      </div>
+    </div>
+  </aside>
+</div>
+<footer class="hints" id="hints" aria-hidden="true"></footer>
+<nav class="tabs" id="tabs" aria-label="Panes">
+  <button type="button" data-pane="nav">Queue<span class="badge" id="tab-count" hidden></span></button>
+  <button type="button" data-pane="focus">Detail</button>
+  <button type="button" data-pane="chat">Desk</button>
+</nav>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<dialog class="palette" id="palette" aria-label="Commands">
+  <input type="text" id="palette-input" placeholder="Run a command, open a task, or ask the desk…" aria-label="Command" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="palette-list">
+  <div class="palette-list" id="palette-list" role="listbox"></div>
+</dialog>
+<dialog class="help" id="help" aria-labelledby="help-title">
+  <div class="help-head"><strong id="help-title">Keyboard</strong><button type="button" class="ghost" id="help-close">Close <kbd>Esc</kbd></button></div>
+  <div class="help-body" id="help-body"></div>
+  <p class="help-foot">Viewing from {{.Device}}{{if .SelfHost}} (passkey{{if .PasskeyLabel}}: {{.PasskeyLabel}}{{end}}){{end}} · <a href="/desk.json">JSON</a></p>
+</dialog>
+<script nonce="{{.CSPNonce}}">{{.InlineJS}}</script>
+</body>
+</html>

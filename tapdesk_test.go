@@ -685,15 +685,19 @@ func TestTapDeskTriageActionsUnitSuite(t *testing.T) {
 	}
 }
 
-func TestTapDeskBacklogDecisionUnitSuite(t *testing.T) {
+// The desk page's pure models (queue, verbs, navigator; chat reducer and
+// reply codec) are tested in node, like the other embedded modules.
+func TestTapDeskAppUnitSuites(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not available in PATH")
 	}
-	cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", "backlog_decision_test.mjs"))
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("web/inbox/backlog_decision_test.mjs failed: %v\n%s", err, string(out))
+	for _, suite := range []string{"desk_model_test.mjs", "desk_chat_model_test.mjs"} {
+		cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", suite))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Errorf("web/inbox/%s failed: %v\n%s", suite, err, string(out))
+		}
 	}
 }
 
@@ -1011,7 +1015,7 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 		return tapIdentity{Device: "iphone181", User: "operator@example.com"}, nil
 	}
 
-	// 1. GET & HEAD /desk serve the Desk HQ shell (HEAD omits body); GET & HEAD /inbox, /inbox/, /desk/, / redirect 302 -> /desk.
+	// 1. GET & HEAD /desk serve the desk shell (HEAD omits body); GET & HEAD /inbox, /inbox/, /desk/, / redirect 302 -> /desk.
 	deskGet := doDeskReq(s, http.MethodGet, tapGuardName+"/desk?scope=attention", nil, nil, tapPhoneAddr)
 	if deskGet.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d %q", deskGet.Code, deskGet.Body.String())

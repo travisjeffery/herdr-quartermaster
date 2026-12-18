@@ -259,7 +259,7 @@ func TestTapDeskAttachmentsSecurity(t *testing.T) {
 	}
 	body := htmlRec.Body.String()
 	for _, want := range []string{
-		`id="hq-chat-file"`,
+		`id="chat-file"`,
 		`accept="image/png,image/jpeg,image/webp,image/gif"`,
 		`img-src &#39;self&#39; data: blob:;`,
 	} {

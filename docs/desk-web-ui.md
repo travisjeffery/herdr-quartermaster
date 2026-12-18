@@ -3,35 +3,32 @@
 The Tailnet Desk Web UI (`/desk`) is a responsive desktop, laptop, and mobile
 Web UI / PWA embedded directly inside the `quartermaster` binary with zero
 external CDN, font, script, or stylesheet dependencies. `/desk` serves
-**[Desk HQ](desk-hq.md)**: one page to decide what only you can decide, track
-work, catch up, and talk to the desk agent, behind the existing
+**[the desk](desk.md)**: one keyboard-first page to clear what only you can
+decide, track work by task, and talk to the desk agent, behind the existing
 Tailscale-bound tap server. `quartermaster tap url` prints its authenticated
 URL.
 
 ## Responsive layout & PWA support
 
-The header holds the **Decide**, **Work** and **Updates** tabs and the
-automation summary (global level, steps that ran without you, agents working,
-items waiting on you). On screens 1100px and wider the desk chat is a
-right-hand panel beside the active tab; narrower screens add a **Desk** tab
-that gives the chat the full height below the header, with the composer kept
-on screen. The page is installable as a PWA (`/desk/manifest.webmanifest`).
-[Desk HQ](desk-hq.md) describes each tab, the keyboard shortcuts and the
-chat.
+The page has three zones: a navigator (decisions, then every open task by
+whose move it is), a focus pane for the selected item, and the desk chat. The
+top bar keeps the automation picture in view (global level, calls waiting on
+you, tasks working, shipping, waiting and idle, steps that ran without you).
+Under 1180px the focus pane and the chat share the right side; under 760px
+the page shows one zone at a time, with **Queue**, **Detail** and **Desk**
+tabs at the bottom. The page is installable as a PWA
+(`/desk/manifest.webmanifest`). [The desk](desk.md) describes each zone, the
+keyboard shortcuts and the chat.
 
-Choosing an option in Decide opens a short confirmation inside `/desk` (a
-centered dialog, or a bottom sheet on narrow screens): the chosen answer or
-what the plan or proposal will do, one line of context, and **Yes** /
-**Cancel**. The full decision text stays behind **Full decision**, and
-**Other answers…** switches a question to the full chooser. **Close task**
-(`X`) closes the task behind a decision with a reason instead of answering
-it (`POST /desk/close`). **Answer…**
-(no choice yet) opens the chooser directly. The sheet first re-reads that
-exact signed decision link, plan, or proposal, then posts through the same
-target-bound passkey and one-time-token checks as the standalone
-confirmation page. Direct
-confirmation-page links remain the fallback for notifications and
-no-JavaScript use.
+Nothing navigates away. Picking an answer highlights it, and the bar under
+the answers says what `Enter` (or **Confirm**) will do. Confirming first
+re-reads that exact signed decision link, plan, or proposal, then posts
+through the same target-bound passkey and one-time-token checks as the
+standalone confirmation page; a passkey session signs the exact answer in a
+strip at the bottom of the focus pane. Task detail, notes, closing a task
+(`POST /desk/close`) and task autonomy open in the same pane. Direct
+confirmation-page and task-page links remain the fallback for notifications
+and no-JavaScript use.
 
 ## Desk Web UI, API, and backwards-compatible `/inbox` routes
 
@@ -40,15 +37,15 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 
 | Method & Path | Behavior |
 | --- | --- |
-| `GET`/`HEAD /desk` | [Desk HQ](desk-hq.md) with the desk chat: a per-request nonce-CSP shell with no task data (gzip when accepted). It reads `/desk.json` and the task-updates feed, streams the chat from `/desk/snapshot` and `/desk/events`, and answers through the existing decision, autonomy, ack and message routes. `?ask=<id>[&action=nudge]` pins the chat to that task. |
-| `GET`/`HEAD /desk/hq` | Authenticated `302 Found` to `/desk` (the interim Desk HQ address). |
+| `GET`/`HEAD /desk` | [The desk](desk.md): a per-request nonce-CSP shell with no task data (gzip when accepted). It reads `/desk.json`, the task-updates feed, `/desk/activity/sessions/stream` and `/desk/tasks/<id>.json`, streams the chat from `/desk/snapshot` and `/desk/events`, and answers through the existing decision, autonomy, close, note, ack and message routes. `?ask=<id>[&action=nudge]` opens that task and pins the chat to it. |
+| `GET`/`HEAD /desk/hq` | Authenticated `302 Found` to `/desk` (an old address of the desk page). |
 | `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, desk daemon summary, bounded `task_index` (`known_ids` and active prefixes for live task-ID linkification), and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. |
 | `GET`/`HEAD /desk/tasks/<id>` | Full task detail and management HTML page (`quartermaster show` parity) with per-request nonce CSP, secret-redacted Markdown/Raw rendering, clickable dependency/parent/child links, live worker/PR/delegation/decision-card state, Autonomy Level Menu, inline Close, **Ask Desk** / **Nudge** composer deep links, and human-gated **Add Note**. Returns a clean nonce-CSP `404 Not Found` for unknown or invalid IDs (after authentication). |
 | `GET`/`HEAD /desk/tasks/<id>.json` | Live secret-redacted JSON projection of the task detail page (`task`, `relations`, `worker`, `prs`, `delegations`, `plans`, `prompt`, `question`, `milestones`, `notes`, `autonomy`, `autonomy_catalog`, `task_index`). |
-| `POST /desk/tasks/resolve` | Bounded live-store batch task-ID existence check (`{"ids": [...]}`; up to 64 canonical IDs per request) returning only existing tasks (`id`, `title`, `status`, `path`) so Desk HQ, its chat and task pages link real historical or closed tasks without false positives. Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, and `Content-Type: application/json`. |
+| `POST /desk/tasks/resolve` | Bounded live-store batch task-ID existence check (`{"ids": [...]}`; up to 64 canonical IDs per request) returning only existing tasks (`id`, `title`, `status`, `path`) so the desk page, its chat and task pages link real historical or closed tasks without false positives. Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, and `Content-Type: application/json`. |
 | `POST /desk/tasks/<id>/note` | Human-gated operator note addition (`{"text": "..."}`; up to 2000 characters, collapsed to single-line `NOTE [<operator>] via <via>: <text>` audit provenance). Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion. |
 | `POST /desk/tasks/<id>/note/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/tasks/<id>/note` call (cryptographically bound to exact task `id` and normalized note text SHA-256). |
-| `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found`: `/inbox` and `/inbox/` go to `/desk?scope=attention` (Desk HQ ignores the old `scope` parameter); `/` and `/desk/` go to `/desk`. No fragment is supplied (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
+| `GET`/`HEAD /`, `/inbox`, `/inbox/`, `/desk/` | Authenticated `302 Found`: `/inbox` and `/inbox/` go to `/desk?scope=attention` (the page ignores the old `scope` parameter); `/` and `/desk/` go to `/desk`. No fragment is supplied (`Cache-Control: no-store`, framing denial, `nosniff`, `Referrer-Policy: same-origin`). Tailnet auth and worker-host checks run before any redirect; non-`GET`/`HEAD` methods return `405 Method Not Allowed`, and query/host headers are never reflected into `Location`. |
 | `GET /desk/status` | Live desk daemon status (or read-only offline status when the daemon is not running). |
 | `GET /desk/snapshot` | Point-in-time read-only projection (`stream_id`, `base_seq`, `last_seq`, `cursor`, `status`, recent `events`, `inputs`, `uncertain_inputs`, `handoff_refs`). Falls back read-only to disk when offline. |
 | `GET /desk/events` | Strictly render-only Server-Sent Events (`text/event-stream`) supporting `Last-Event-ID` / `?cursor=<stream_id>:<seq>` resume. Stale or mismatched cursors return HTTP `410 Gone` (`reset_required`) or mid-stream `event: reset_required`, prompting the UI to reload `/desk/snapshot` automatically. |
@@ -69,7 +66,7 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `GET`/`HEAD /desk/manifest.webmanifest` | Embedded PWA web app manifest (`start_url: "/desk"`, `scope: "/desk"`, `display: "standalone"`, icon `/desk/icon.svg`). |
 | `GET`/`HEAD /desk/icon.svg` | Embedded vector app icon. |
 | `POST /desk/auth/login/options`, `POST /desk/auth/login/verify` | Opt-in self-host HTTPS W3C WebAuthn unlock challenge and assertion verification; sets ephemeral in-memory `__Host-qm_desk_session` cookie. |
-| `POST /desk/auth/logout` | Immediately invalidates the current self-host WebAuthn session and clears `__Host-qm_desk_session` (**Lock** button in the Desk HQ header). |
+| `POST /desk/auth/logout` | Immediately invalidates the current self-host WebAuthn session and clears `__Host-qm_desk_session` (**Lock** button in the top bar). |
 | `POST /desk/auth/assertion/options` | Mints a fresh, single-use, device/choice-bound challenge for an authorized phone answering a passkey-required card, or a session-bound, target-bound WebAuthn challenge for a self-host approval POST (`/tap/<token>`, `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`). |
 | `GET /desk/auth/enroll`, `POST /desk/auth/enroll/options`, `POST /desk/auth/enroll/verify` | One-time self-host HTTPS passkey enrollment ceremony initiated by interactive `quartermaster tap passkey enroll`. |
 
@@ -83,36 +80,50 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
 
 ## Client behavior & failure handling
 
-- **Desk chat (`web/inbox/hq_chat.js`):** The chat loads the recent timeline
-  from `/desk/snapshot`, then follows `/desk/events` from the snapshot's
-  cursor, deduplicating events by `seq`. A cursor the daemon no longer holds
-  (`410` or `event: reset_required`), or an event from a new `stream_id`,
-  reloads the snapshot. A dropped stream reconnects with backoff (1.5s,
-  doubling to 15s); while the daemon is offline the status reads **Offline**
-  and the chat polls every 10 seconds.
-- **What it shows:** Your messages and the desk's answers only. Thinking and
-  tool calls collapse into one live **Working: <tool>** line on the turn in
+- **Page modules:** `web/inbox/desk_model.js` and
+  `web/inbox/desk_chat_model.js` are pure (the queue, the default action,
+  the navigator rows; the chat reducer and the reply codec) and are tested in
+  node. `web/inbox/desk_chat.js` and `web/inbox/desk_app.js` wire them to the
+  DOM, the keyboard and the network.
+- **Desk chat:** The chat loads the recent timeline from `/desk/snapshot`,
+  then follows `/desk/events` from the snapshot's cursor, deduplicating
+  events by `seq`. A cursor the daemon no longer holds (`410` or
+  `event: reset_required`), or an event from a new `stream_id`, reloads the
+  snapshot. A dropped stream reconnects with backoff (1.5s, doubling to 15s);
+  while the daemon is offline the status reads **Offline** and the chat polls
+  every 10 seconds. A finished turn makes the page re-read `/desk.json`.
+- **What it shows:** Your messages and the desk's answers. Thinking and tool
+  calls collapse into one live **Working: <tool>** line on the turn in
   progress, and `[tool call: …]` lines are dropped from answers (outside code
-  fences). Answers render as safe DOM-constructed Markdown; task IDs in both
-  sides link to `/desk/tasks/<id>`.
+  fences). Inputs the system admits itself (`client_id` starting
+  `quartermaster-`) show as one collapsed **auto** line, and a disposable
+  session rotation shows nothing. Answers render as safe DOM-constructed
+  Markdown; task IDs in both sides open the task in the page.
 - **Task context:** A chip above the composer names the task the next message
   is about, and sending prefixes the message with `<id>: ` (unless it already
   starts that way, or is one of the desk's direct commands: `status`, `ack`,
-  `answer`, `close`). It follows the Decide item in view. **Ask** on a Work row,
-  or a task page's **Ask Desk** link (`/desk?ask=<id>`), pins it until the
-  message is sent or the chip's **×** is pressed, and opens the **Desk** tab on
-  narrow screens. **Nudge / Resume**
-  (`/desk?ask=<id>&action=nudge`) also drafts "check worker status and nudge
-  if idle or stalled." into an empty composer. Nothing is sent without
-  **Send** or `Enter`; the `ask`/`action` parameters are stripped from the URL
-  with `history.replaceState`.
+  `answer`, `close`). It follows the selection. A task page's **Ask Desk**
+  link (`/desk?ask=<id>`) pins it until the message is sent or the chip's
+  **×** is pressed. **Nudge / Resume** (`/desk?ask=<id>&action=nudge`) also
+  drafts "check worker status and nudge if idle or stalled." into an empty
+  composer. Nothing is sent without **Send** or `Enter`; the `ask`/`action`
+  parameters are stripped from the URL with `history.replaceState`.
+- **Replies:** Replying to a message sends
+  `[replying to the desk's message from HH:MM (<turn or input id>)]`, a
+  Markdown quote of that message (the selected part, or a bounded excerpt),
+  a blank line, and the operator's text. The quote is in the text because
+  disposable desk sessions carry only the last few exchanges, so an ID alone
+  would point at something the model cannot see; it also needs no change to
+  `POST /desk/messages`, the durable timeline or the terminal desk. The page
+  reads the header back and shows a reference that jumps to the original.
+  The desk's direct commands are sent exactly as typed, with no header.
 - **Drafts & idempotent sends:** The unsent draft persists in `localStorage`
-  (`qm_hq_chat_draft_v1`). Each send carries a fresh `input_id` and a stable
+  (`qm_desk_draft_v1`). Each send carries a fresh `input_id` and a stable
   per-browser `client_id`; network failures retry the same `input_id`, so the
   daemon deduplicates them. A message that could not be sent stays in the box
   and shows **Not sent** with the reason until the next send. Text typed or
-  images attached while a message is in flight are kept. While a turn is running, **Send
-  (joins current turn)** admits the message into the same turn.
+  images attached while a message is in flight are kept. While a turn is
+  running, **Send (joins this turn)** admits the message into the same turn.
 - **Images:** Paste, drop onto the chat, or use **Image** to attach up to 4
   PNG, JPEG, still WebP or GIF images (5 MiB each) per message, counting
   uploads in flight. Each uploads as `multipart/form-data` through
@@ -129,6 +140,10 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   session is replaced and a "New context started." line appears; the
   conversation stays. A running turn refuses with "Wait for the current turn
   to finish first."
+- **Checking the page in a browser:** `DESK_PREVIEW_DIR=<dir> go test -run
+  TestDeskServesNonceLockedShell .` writes the rendered shell to
+  `<dir>/desk.html`, which can be served with synthetic JSON for a browser
+  check; no desk or task store is involved.
 - **Task detail & management pages (`/desk/tasks/<id>`):** Powered by the
   zero-dependency embedded module `web/inbox/task_detail.js`, every task in the
   live store (including active, waiting, blocked, and historical closed tasks)
@@ -150,7 +165,7 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     (`/desk?ask=<id>&action=nudge` when a worker is attached) chat links, and
     a human-gated **Add Note** form (`POST /desk/tasks/<id>/note`).
 - **Safe, live-store-backed task-ID linkification (`web/inbox/task_links.js`):**
-  Task IDs in Desk HQ, chat messages (user text and assistant Markdown,
+  Task IDs on the desk page, in chat messages (user text and assistant Markdown,
   including inline code) and task detail descriptions/notes link to
   `/desk/tasks/<id>`:
   - *Zero false positives:* Only IDs confirmed against the live store — seeded
@@ -169,7 +184,7 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     always run before any cache hit or conditional response.
   - *Gzip & conditional `ETag`/`304`:* Both `/desk` and `/desk.json` negotiate
     `Accept-Encoding: gzip` (`Vary: Accept-Encoding`). `/desk.json` emits a
-    per-viewer `ETag` and honors `If-None-Match` (`304 Not Modified`); Desk HQ
+    per-viewer `ETag` and honors `If-None-Match` (`304 Not Modified`); the page
     polls it every 20 seconds. Every response keeps `Cache-Control: no-store`
     and its framing/CSP headers, and `/desk` mints a fresh CSP nonce per
     request.

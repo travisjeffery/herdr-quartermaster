@@ -890,7 +890,7 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 	if htmlRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk = %d", htmlRec.Code)
 	}
-	// Desk HQ links task IDs client-side from /desk.json (task_links.js).
+	// The desk page links task IDs client-side from /desk.json (task_links.js).
 }
 
 func TestTapDeskTaskLinksUnitSuite(t *testing.T) {
