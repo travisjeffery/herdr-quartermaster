@@ -271,6 +271,18 @@
     return m[2] ? { level: m[1], lease: m[2] } : { level: m[1] };
   };
 
+  // A decision's pending deadline, in a few words.
+  const describeDeadline = (d, clock = (t) => new Date(t).toISOString()) => {
+    const at = Date.parse(d?.at);
+    if (!at) return '';
+    const when = clock(at);
+    if (text(d.on_timeout) === 'recommend') {
+      const pick = Number(d.default) > 0 ? `takes ${d.default}${text(d.default_label) ? ` (${text(d.default_label)})` : ''}` : 'takes the recommendation';
+      return `${pick} at ${when}`;
+    }
+    return `parks at ${when}`;
+  };
+
   // ---- what happened without me ----
 
   // One decided or changed item as the server structures it.
@@ -494,7 +506,7 @@
 
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskModel = Object.freeze({
-    actionID, takesText, catchupEvent, describeAction, needsPasskeyFallback, parseGlobalLevel, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
+    actionID, takesText, catchupEvent, describeAction, describeDeadline, needsPasskeyFallback, parseGlobalLevel, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
     closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
     pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,

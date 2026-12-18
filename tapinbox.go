@@ -1981,6 +1981,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	// Enrich after the handoff results exist: unacknowledged results join
 	// the queue alongside decisions and ready PRs.
 	enrichCatchupBacklog(&snap, decisionLineage(), s.fullCfg.Distill.Decisions)
+	s.attachDecisionDeadlines(ctx, snap.Catchup)
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
 
 	snap.Desk = &deskSummary
