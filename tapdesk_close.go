@@ -208,26 +208,6 @@ func (s *tapServer) closeEnvForTap() (closeEnv, func() ([]InboxItem, error), fun
 	return env, readInboxFn, archiveInboxFn, clearSnoozeFn
 }
 
-func (s *tapServer) refuseIfCloseAuthoritativeV2(w http.ResponseWriter, ident tapIdentity, bead string) bool {
-	if s.v1Authority == nil {
-		return false
-	}
-	if s.deskClose != nil && s.deskClose.env.authority != nil {
-		return false
-	}
-	tapCfg, cerr := s.currentTapConfig()
-	if cerr != nil {
-		s.refuseJSON(w, http.StatusServiceUnavailable, bead, "tap policy unavailable")
-		return true
-	}
-	if !ident.SelfHost && !tapCfg.isExclusiveNonAgentDevice(ident.Device) {
-		s.refuseJSON(w, http.StatusForbidden, bead, "shared remote device requires separate-custody operator proof via authoritative ingress")
-		return true
-	}
-	s.refuseJSON(w, http.StatusServiceUnavailable, bead, "direct /desk/close is disabled under authoritative_v2; use single-authority ApplyWait ingress")
-	return true
-}
-
 // handleInboxDeskCloseAssertionOptions mints a fresh single-use WebAuthn
 // approval challenge bound to the exact requested (bead, reason) close tuple.
 func (s *tapServer) handleInboxDeskCloseAssertionOptions(w http.ResponseWriter, r *http.Request) {
@@ -266,9 +246,6 @@ func (s *tapServer) handleInboxDeskCloseAssertionOptions(w http.ResponseWriter, 
 	}
 	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
 		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, reason)
-		return
-	}
-	if s.refuseIfCloseAuthoritativeV2(w, ident, parsed.Bead) {
 		return
 	}
 	tapCfg, err := s.currentTapConfig()
@@ -355,9 +332,6 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 	}
 	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
 		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, reason)
-		return
-	}
-	if s.refuseIfCloseAuthoritativeV2(w, ident, parsed.Bead) {
 		return
 	}
 

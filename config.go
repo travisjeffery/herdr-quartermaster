@@ -1985,9 +1985,8 @@ func (c Config) validateNotify() error {
 	return nil
 }
 
-// TapRemoteRunPolicy configures the per-device T3 rights ceiling for one
-// allowlisted exclusive non-agent Tailscale device when [tap]
-// v1_remote_runs_enabled = true.
+// TapRemoteRunPolicy is a retired [tap.v1_remote_run_policies] entry, kept
+// only so a config that still has one is refused with a clear error.
 type TapRemoteRunPolicy struct {
 	Device       string   `toml:"device"`
 	AllowGoal    bool     `toml:"allow_goal"`
@@ -2022,33 +2021,20 @@ type TapConfig struct {
 	// restarts the other. False (default) keeps the server in the ticker.
 	// The ticker reads it once, when it starts.
 	Standalone bool `toml:"standalone"`
-	// V1DecisionAnswerEnabled enables opt-in T2b JSON decision confirmation
-	// and answer endpoints (POST /v1/decisions/{id}/confirm and /answer plus
-	// presentation_nonce minting on GET /v1/decisions/{id}). Off by default so
-	// T2a keeps those routes literally unregistered (404) and GET nonce-free.
+	// V1DecisionAnswerEnabled is retired with the /v1 decision write routes;
+	// setting it fails config loading (validateTapRemoteRuns).
 	V1DecisionAnswerEnabled bool `toml:"v1_decision_answer_enabled"`
 	// ExclusiveNonAgentDevices names allowlisted Tailscale devices positively
 	// verified to have exclusive non-agent operator custody. Allowlisted
 	// devices absent from this list default to shared-device posture and must
 	// carry independent Mechanism A cryptographic proof on T2b.
 	ExclusiveNonAgentDevices []string `toml:"exclusive_non_agent_devices"`
-	// V1RemoteRunsEnabled enables opt-in T3 remote Tailnet run submission
-	// (POST /v1/runs) and H3 object-specific cancellation
-	// (POST /v1/runs/{id}/cancel) behind the explicit D9 gate. Off by default
-	// so T2a keeps POST /v1/runs literally route-absent (405) and
-	// POST /v1/runs/{id}/cancel unregistered (404).
-	V1RemoteRunsEnabled bool `toml:"v1_remote_runs_enabled"`
-	// V1RemoteRunAllowedVerbs is the server-wide D9 opt-in allowlist of finite
-	// single-target effectful verbs permitted on POST /v1/runs ("MERGE",
-	// "DISPATCH"). Empty by default so enabling T3 admits bounded kind="goal"
-	// first until individual verbs are explicitly opted in. Delegated "CLOSE"
-	// (D1 Option 2) and "ANSWER" are unconditionally refused.
-	V1RemoteRunAllowedVerbs []string `toml:"v1_remote_run_allowed_verbs"`
-	// V1RemoteRunPolicies defines per-device T3 rights ceilings. When
-	// V1RemoteRunsEnabled is true, ONLY allowlisted exclusive non-agent
-	// devices with an explicit matching policy entry may invoke POST /v1/runs
-	// or POST /v1/runs/{id}/cancel.
-	V1RemoteRunPolicies []TapRemoteRunPolicy `toml:"v1_remote_run_policies"`
+	// V1RemoteRunsEnabled, V1RemoteRunAllowedVerbs and V1RemoteRunPolicies
+	// are retired with the /v1 run write routes; setting any of them fails
+	// config loading (validateTapRemoteRuns).
+	V1RemoteRunsEnabled     bool                 `toml:"v1_remote_runs_enabled"`
+	V1RemoteRunAllowedVerbs []string             `toml:"v1_remote_run_allowed_verbs"`
+	V1RemoteRunPolicies     []TapRemoteRunPolicy `toml:"v1_remote_run_policies"`
 
 	// TLS enables opt-in Tailscale HTTPS on the tap/desk listener (TLS >= 1.2).
 	// When false (default), the listener serves HTTP on the Tailscale IPv4
@@ -2197,193 +2183,27 @@ func (c TapConfig) isExclusiveNonAgentDevice(device string) bool {
 	return false
 }
 
-func (c TapConfig) v1RemoteVerbAllowed(verb string) bool {
-	want := strings.ToUpper(strings.TrimSpace(verb))
-	if want != JobVerbMerge && want != JobVerbDispatch {
-		return false
-	}
-	for _, v := range c.V1RemoteRunAllowedVerbs {
-		if strings.ToUpper(strings.TrimSpace(v)) == want {
-			return true
-		}
-	}
-	return false
-}
-
-func (c TapConfig) v1RemoteRunPolicy(device string) (TapRemoteRunPolicy, bool) {
-	short := normalizeTapDeviceID(device)
-	if short == "" {
-		return TapRemoteRunPolicy{}, false
-	}
-	for _, p := range c.V1RemoteRunPolicies {
-		if normalizeTapDeviceID(p.Device) == short {
-			return p, true
-		}
-	}
-	return TapRemoteRunPolicy{}, false
-}
-
-func (p TapRemoteRunPolicy) allowsVerb(verb string) bool {
-	want := strings.ToUpper(strings.TrimSpace(verb))
-	if want != JobVerbMerge && want != JobVerbDispatch {
-		return false
-	}
-	for _, v := range p.AllowedVerbs {
-		if strings.ToUpper(strings.TrimSpace(v)) == want {
-			return true
-		}
-	}
-	return false
-}
-
-func (p TapRemoteRunPolicy) allowsBead(bead string) bool {
-	if len(p.AllowedBeads) == 0 {
-		return true
-	}
-	b := strings.TrimSpace(bead)
-	if b == "" {
-		return false
-	}
-	return slices.Contains(p.AllowedBeads, b)
-}
-
-func (p TapRemoteRunPolicy) allowsCancelTargetKind(kind string) bool {
-	if !p.AllowCancel {
-		return false
-	}
-	k := strings.TrimSpace(kind)
-	switch k {
-	case WorkCancelTargetRun, WorkCancelTargetEffectSlot, WorkCancelTargetPendingSubmission, WorkCancelTargetMessageDelivery:
-	default:
-		return false
-	}
-	if len(p.CancelTargetKinds) == 0 {
-		return k == WorkCancelTargetRun || k == WorkCancelTargetEffectSlot
-	}
-	for _, allowed := range p.CancelTargetKinds {
-		if strings.TrimSpace(allowed) == k {
-			return true
-		}
-	}
-	return false
-}
-
-func validateRemoteRunVerbConfig(field, raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed != raw {
-		return "", fmt.Errorf("%s verb %q must be a non-empty, unpadded verb name", field, raw)
-	}
-	upper := strings.ToUpper(trimmed)
-	switch upper {
-	case JobVerbMerge, JobVerbDispatch:
-		return upper, nil
-	case JobVerbClose:
-		return "", fmt.Errorf("%s forbids CLOSE: delegated CLOSE is unconditionally disabled (D1 Option 2)", field)
-	case JobVerbAnswer:
-		return "", fmt.Errorf("%s forbids ANSWER: decision answers must use decision.answer", field)
-	default:
-		return "", fmt.Errorf("%s unsupported remote run verb %q (allowed: MERGE, DISPATCH)", field, raw)
-	}
-}
-
-func validateRemoteCancelTargetKindConfig(field, raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed != raw {
-		return "", fmt.Errorf("%s cancel_target_kinds entry %q must be non-empty and unpadded", field, raw)
-	}
-	switch trimmed {
-	case WorkCancelTargetRun, WorkCancelTargetEffectSlot, WorkCancelTargetPendingSubmission, WorkCancelTargetMessageDelivery:
-		return trimmed, nil
-	case WorkCancelTargetDecisionPresentation, "answer", "receipt", "human_answer", "obligation", "run_obligation":
-		return "", fmt.Errorf("%s forbids %q: remote devices cannot cancel decisions, human answers, receipts, or RUN: obligations", field, trimmed)
-	default:
-		return "", fmt.Errorf("%s unsupported cancel_target_kinds entry %q (allowed: run, effect_slot, pending_submission, message_delivery)", field, raw)
-	}
-}
-
-func validateTapRemoteRunPolicy(t TapConfig, p TapRemoteRunPolicy) error {
-	short := normalizeTapDeviceID(p.Device)
-	if short == "" {
-		return errors.New("[tap.v1_remote_run_policies] device must be a non-empty Tailscale node name")
-	}
-	if len(t.Devices) > 0 && !tapDeviceAllowed(t.Devices, short) {
-		return fmt.Errorf("[tap.v1_remote_run_policies %q] device must also appear in [tap] devices", p.Device)
-	}
-	if !t.isExclusiveNonAgentDevice(short) {
-		return fmt.Errorf("[tap.v1_remote_run_policies %q] device must also appear in [tap] exclusive_non_agent_devices", p.Device)
-	}
-	field := fmt.Sprintf("[tap.v1_remote_run_policies %q]", p.Device)
-	seenVerbs := make(map[string]bool, len(p.AllowedVerbs))
-	for _, rawVerb := range p.AllowedVerbs {
-		verb, err := validateRemoteRunVerbConfig(field+" allowed_verbs", rawVerb)
-		if err != nil {
-			return err
-		}
-		if seenVerbs[verb] {
-			return fmt.Errorf("%s allowed_verbs contains duplicate verb %q", field, verb)
-		}
-		seenVerbs[verb] = true
-	}
-	if len(p.CancelTargetKinds) > 0 && !p.AllowCancel {
-		return fmt.Errorf("%s cancel_target_kinds requires allow_cancel = true", field)
-	}
-	seenKinds := make(map[string]bool, len(p.CancelTargetKinds))
-	for _, rawKind := range p.CancelTargetKinds {
-		k, err := validateRemoteCancelTargetKindConfig(field, rawKind)
-		if err != nil {
-			return err
-		}
-		if seenKinds[k] {
-			return fmt.Errorf("%s cancel_target_kinds contains duplicate kind %q", field, k)
-		}
-		seenKinds[k] = true
-	}
-	seenBeads := make(map[string]bool, len(p.AllowedBeads))
-	for _, rawBead := range p.AllowedBeads {
-		b := strings.TrimSpace(rawBead)
-		if b == "" || b != rawBead || !beadName.MatchString(b) || strings.Contains(b, "..") {
-			return fmt.Errorf("%s allowed_beads contains invalid bead id %q", field, rawBead)
-		}
-		if seenBeads[b] {
-			return fmt.Errorf("%s allowed_beads contains duplicate bead id %q", field, b)
-		}
-		seenBeads[b] = true
-	}
-	return nil
-}
-
+// validateTapRemoteRuns refuses the retired /v1 write-route keys. The
+// routes they enabled (POST /v1/decisions/{id}/confirm and /answer, POST
+// /v1/runs and POST /v1/runs/{id}/cancel) needed the retired authoritative_v2
+// authority and only ever refused; they are no longer served. The keys stay
+// decodable so a config that still sets them gets this error, not a silent
+// no-op.
 func validateTapRemoteRuns(t TapConfig) error {
-	if t.V1RemoteRunsEnabled && !t.Enabled {
-		return errors.New("[tap] v1_remote_runs_enabled requires [tap] enabled = true")
+	var key string
+	switch {
+	case t.V1DecisionAnswerEnabled:
+		key = "v1_decision_answer_enabled"
+	case t.V1RemoteRunsEnabled:
+		key = "v1_remote_runs_enabled"
+	case len(t.V1RemoteRunAllowedVerbs) > 0:
+		key = "v1_remote_run_allowed_verbs"
+	case len(t.V1RemoteRunPolicies) > 0:
+		key = "v1_remote_run_policies"
+	default:
+		return nil
 	}
-	if t.V1RemoteRunsEnabled && len(t.V1RemoteRunPolicies) == 0 {
-		return errors.New("[tap] v1_remote_runs_enabled requires at least one [tap.v1_remote_run_policies] entry")
-	}
-	seenServerVerbs := make(map[string]bool, len(t.V1RemoteRunAllowedVerbs))
-	for _, rawVerb := range t.V1RemoteRunAllowedVerbs {
-		verb, err := validateRemoteRunVerbConfig("[tap] v1_remote_run_allowed_verbs", rawVerb)
-		if err != nil {
-			return err
-		}
-		if seenServerVerbs[verb] {
-			return fmt.Errorf("[tap] v1_remote_run_allowed_verbs contains duplicate verb %q", verb)
-		}
-		seenServerVerbs[verb] = true
-	}
-	seenPolicyDevs := make(map[string]bool, len(t.V1RemoteRunPolicies))
-	for _, p := range t.V1RemoteRunPolicies {
-		short := normalizeTapDeviceID(p.Device)
-		if short != "" {
-			if seenPolicyDevs[short] {
-				return fmt.Errorf("[tap.v1_remote_run_policies] duplicate policy for device %q", p.Device)
-			}
-			seenPolicyDevs[short] = true
-		}
-		if err := validateTapRemoteRunPolicy(t, p); err != nil {
-			return err
-		}
-	}
-	return nil
+	return fmt.Errorf("[tap] %s has been retired with the /v1 write routes, which needed the retired authoritative_v2 authority; remove it (the read-only /v1 routes need no setting)", key)
 }
 
 // validateTap fails closed: an enabled tap endpoint with no device allowlist
@@ -2403,9 +2223,6 @@ func (c Config) validateTap() error {
 	}
 	if t.Enabled && len(t.Devices) == 0 && !t.SelfHostWebAuthn {
 		return errors.New("[tap] enabled needs devices: the Tailscale node names allowed to tap (see `tailscale status`)")
-	}
-	if t.V1DecisionAnswerEnabled && !t.Enabled {
-		return errors.New("[tap] v1_decision_answer_enabled requires [tap] enabled = true")
 	}
 	if err := c.validateTapHumanOnlyDevices(); err != nil {
 		return err
