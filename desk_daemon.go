@@ -140,6 +140,12 @@ type DeskDaemonStatus struct {
 	Rotation        *deskDaemonRotation `json:"rotation,omitempty"`
 	Recovered       bool                `json:"recovered,omitempty"`
 	Error           string              `json:"error,omitempty"`
+	// Parallel lanes (desk_daemon_lanes.go): the cap, how many run and how
+	// many wait, and the inputs running.
+	ParallelCap     int      `json:"parallel_cap"`
+	ParallelRunning int      `json:"parallel_running"`
+	ParallelQueued  int      `json:"parallel_queued"`
+	ParallelInputs  []string `json:"parallel_inputs,omitempty"`
 }
 
 func (m deskDaemonMeta) status() DeskDaemonStatus {
@@ -221,6 +227,9 @@ type deskDaemonOptions struct {
 	// Router answers exact commands without a model call (desk_route.go);
 	// nil sends every input to the model.
 	Router *deskRouter
+	// ParallelLanes caps the "parallel" inputs running at once, each in a
+	// short-lived pi of its own (desk_daemon_lanes.go); 0 refuses them.
+	ParallelLanes int
 }
 
 func (o deskDaemonOptions) withDefaults() deskDaemonOptions {
@@ -283,9 +292,17 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(deskGuide(cfg)), 0o644); err != nil {
 		return deskDaemonOptions{}, err
 	}
+	env := deskDaemonEnv(cfg)
+	lanes := cfg.Desk.parallelLanes()
+	if lanes > 0 {
+		// The main child's task-changing commands take per-task locks
+		// against the parallel lanes' (desk_task_lock.go).
+		env = append(env, deskLaneEnv+"="+deskLaneMain)
+	}
 	return deskDaemonOptions{
 		Args:             withoutPiArg(args, "--quartermaster-desk"),
-		Env:              deskDaemonEnv(cfg),
+		Env:              env,
+		ParallelLanes:    lanes,
 		Dir:              dir,
 		ListenDeskInbox:  cfg.Desk.InboxSocket,
 		CompactAt:        piCompactBudget(cfg.Desk.CompactAtTokens),
@@ -316,7 +333,7 @@ func deskDaemonEnv(cfg Config) []string {
 			"QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE",
 			"QUARTERMASTER_AUTORESEARCH_MANIFEST", "QUARTERMASTER_EXEC_SOCKET",
 			"QUARTERMASTER_RPC", "QUARTERMASTER_RPC_PARK_FILE", "QUARTERMASTER_RPC_HANDOFF_FILE",
-			layerEnv, layerEnvLegacy:
+			deskLaneEnv, layerEnv, layerEnvLegacy:
 			continue
 		}
 		env = append(env, kv)
@@ -423,6 +440,7 @@ type deskDaemon struct {
 	thinkingCarry   string
 	disposable      deskDisposable
 	handoff         deskHandoffs
+	lanes           deskLanes
 }
 
 func (s *deskDaemon) saveLocked() error { return saveDeskDaemonMeta(s.meta) }
@@ -649,6 +667,7 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 		activeTools:    map[string]bool{},
 		wakePending:    wakePending,
 		handoff:        deskHandoffs{kick: make(chan struct{}, 1)},
+		lanes:          deskLanes{running: map[string]*deskLane{}},
 	}
 	s.meta = deskDaemonMeta{
 		Backend:        rpcBackend,
@@ -679,7 +698,7 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 	if err := s.reconcileInputsOnStartup(); err != nil {
 		return s.finish(ctx, err)
 	}
-	if opts.Disposable {
+	if opts.Disposable || opts.ParallelLanes > 0 {
 		// Losing the carried exchanges costs a follow-up its context, not
 		// the desk: start without them rather than refuse to start.
 		c, err := loadDeskCarry()
@@ -688,6 +707,17 @@ func serveDeskDaemon(ctx context.Context, opts deskDaemonOptions) error {
 			s.meta.Error = "read desk carry: " + err.Error()
 		}
 		s.disposable.carry = c
+		s.mu.Unlock()
+	}
+	// Lane results not yet carried into a main prompt, even with lanes
+	// since turned off; losing them costs context, not the desk.
+	if f, err := loadDeskFoldback(); err != nil {
+		s.mu.Lock()
+		s.meta.Error = "read desk lane results: " + err.Error()
+		s.mu.Unlock()
+	} else {
+		s.mu.Lock()
+		s.lanes.fold = f
 		s.mu.Unlock()
 	}
 	if opts.EndTurnAtHandoff {
@@ -1101,11 +1131,38 @@ func (s *deskDaemon) reconcileInputsOnStartup() error {
 		return err
 	}
 	now := time.Now().UTC()
-	var queue []string
+	var queue, laneQueue []string
 	for _, rec := range records {
 		switch rec.State {
 		case DeskInputAdmitted:
-			queue = append(queue, rec.InputID)
+			if rec.Mode != deskInputModeParallel {
+				queue = append(queue, rec.InputID)
+				break
+			}
+			if s.opts.ParallelLanes > 0 {
+				// Never sent: back to the parallel queue, in order.
+				laneQueue = append(laneQueue, rec.InputID)
+				break
+			}
+			// Lanes were turned off since it was admitted; it never runs
+			// in the main lane on its own.
+			rec.State = DeskInputRejected
+			rec.Error = "parallel lanes are off ([desk] parallel_lanes = 0); send it again without parallel"
+			rec.CompletedAt, rec.UpdatedAt = now, now
+			if err := saveDeskInput(rec); err != nil {
+				return err
+			}
+			_, _ = s.stream.Append(DeskUIEvent{
+				Kind:        DeskUIEventInputState,
+				Generation:  s.meta.Generation,
+				InputID:     rec.InputID,
+				Lane:        rec.Lane,
+				ClientID:    rec.ClientID,
+				InputState:  DeskInputRejected,
+				PayloadHash: rec.PayloadSHA256,
+				Error:       true,
+				Notice:      rec.Error,
+			})
 		case DeskInputInFlight, DeskInputAccepted:
 			rec.State = DeskInputUncertain
 			rec.UncertainAt = now
@@ -1122,6 +1179,7 @@ func (s *deskDaemon) reconcileInputsOnStartup() error {
 				Generation:  s.meta.Generation,
 				SessionID:   rec.SessionID,
 				InputID:     rec.InputID,
+				Lane:        rec.Lane,
 				ClientID:    rec.ClientID,
 				InputState:  DeskInputUncertain,
 				PayloadHash: rec.PayloadSHA256,
@@ -1132,8 +1190,9 @@ func (s *deskDaemon) reconcileInputsOnStartup() error {
 	}
 	s.mu.Lock()
 	s.inputQueue = append(s.inputQueue, queue...)
+	s.lanes.queue = append(s.lanes.queue, laneQueue...)
 	for _, rec := range records {
-		if rec.State == DeskInputAdmitted && rec.Mode != "" {
+		if rec.State == DeskInputAdmitted && rec.Mode != "" && rec.Mode != deskInputModeParallel {
 			s.inputModes[rec.InputID] = rec.Mode
 		}
 	}
@@ -1216,8 +1275,8 @@ func (s *deskDaemon) admitInputWithMode(inputID, clientID, text string, attachme
 // new input's reference is resolved against the timeline before anything is
 // stored, and an input whose reference does not resolve is not admitted.
 func (s *deskDaemon) admitInputReply(inputID, clientID, text string, attachmentIDs []string, mode string, reply *DeskReplyTo) (DeskInputRecord, bool, error) {
-	if mode != "" && mode != deskInputModeQueue {
-		return DeskInputRecord{}, false, &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: fmt.Sprintf("unknown input mode %q (want queue or none)", mode)}
+	if err := s.validDeskInputMode(mode); err != nil {
+		return DeskInputRecord{}, false, err
 	}
 	inputID = strings.TrimSpace(inputID)
 	clientID = strings.TrimSpace(clientID)
@@ -1242,7 +1301,12 @@ func (s *deskDaemon) admitInputReply(inputID, clientID, text string, attachmentI
 
 	if existing, err := loadDeskInput(inputID); err == nil {
 		if existing.PayloadSHA256 == hash {
-			if existing.State == DeskInputAdmitted {
+			if existing.State == DeskInputAdmitted && existing.Mode == deskInputModeParallel {
+				// Self-heal into the parallel queue, never the main one.
+				s.mu.Lock()
+				s.enqueueLaneLocked(existing.InputID)
+				s.mu.Unlock()
+			} else if existing.State == DeskInputAdmitted {
 				// Self-heal if a prior admission persisted to disk before enqueue.
 				s.mu.Lock()
 				if !s.stopping && !slices.Contains(s.inputQueue, existing.InputID) &&
@@ -1283,8 +1347,14 @@ func (s *deskDaemon) admitInputReply(inputID, clientID, text string, attachmentI
 		}
 	}
 
-	if rec, ok := s.admitRouted(inputID, clientID, text, hash, mode, attachments, replyTo != nil); ok {
-		return rec, false, nil
+	if mode != deskInputModeParallel {
+		if rec, ok := s.admitRouted(inputID, clientID, text, hash, mode, attachments, replyTo != nil); ok {
+			return rec, false, nil
+		}
+	}
+	lane := ""
+	if mode == deskInputModeParallel {
+		lane = newDeskLaneID()
 	}
 
 	now := time.Now().UTC()
@@ -1299,6 +1369,7 @@ func (s *deskDaemon) admitInputReply(inputID, clientID, text string, attachmentI
 		Generation:    gen,
 		SessionID:     sid,
 		Mode:          mode,
+		Lane:          lane,
 		AdmittedAt:    now,
 		UpdatedAt:     now,
 	}
@@ -1311,6 +1382,7 @@ func (s *deskDaemon) admitInputReply(inputID, clientID, text string, attachmentI
 		Generation:  gen,
 		SessionID:   sid,
 		InputID:     rec.InputID,
+		Lane:        rec.Lane,
 		ClientID:    rec.ClientID,
 		InputState:  DeskInputAdmitted,
 		PayloadHash: rec.PayloadSHA256,
@@ -1328,6 +1400,11 @@ func (s *deskDaemon) admitInputReply(inputID, clientID, text string, attachmentI
 
 	s.mu.Lock()
 	if s.stopping {
+		s.mu.Unlock()
+		return rec, false, nil
+	}
+	if mode == deskInputModeParallel {
+		s.enqueueLaneLocked(rec.InputID)
 		s.mu.Unlock()
 		return rec, false, nil
 	}
@@ -1450,6 +1527,7 @@ func (s *deskDaemon) enqueueWake(through string) (ack string, queued bool, err e
 func (s *deskDaemon) deliverer() {
 	for {
 		s.pump()
+		s.pumpLanes()
 		s.maybeRotateDisposable()
 		select {
 		case <-s.wake:
@@ -1702,6 +1780,7 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	if carry != "" {
 		s.disposable.carryRPC = rpcReqID
 	}
+	fold := s.foldbackForPromptLocked(rec.modelText(), rpcReqID)
 	s.mu.Unlock()
 
 	_, _ = s.stream.Append(DeskUIEvent{
@@ -1715,7 +1794,7 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	})
 	s.inputMu.Unlock()
 
-	promptText := withDeskCarry(carry, buildDeskPromptWithHandoff(rec.modelText()))
+	promptText := withDeskCarry(carry, withDeskFoldback(fold, buildDeskPromptWithHandoff(rec.modelText())))
 	fields := map[string]any{
 		"message":           promptText,
 		"streamingBehavior": "followUp",
@@ -1858,7 +1937,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 		s.textCarry, s.thinkingCarry = "", ""
 		var m rpcViewMessage
 		if json.Unmarshal(rec.Message, &m) == nil && m.Role == "assistant" {
-			if s.opts.Disposable {
+			if s.opts.Disposable || s.opts.ParallelLanes > 0 {
 				if reply := strings.Join(messageTexts(m.Content), "\n"); strings.TrimSpace(reply) != "" {
 					s.disposable.reply = reply // the turn's final reply is its last text
 				}
@@ -2183,6 +2262,7 @@ func (s *deskDaemon) handlePromptResponseLocked(rec rpcRecord, now time.Time) er
 		s.inflightRPC = ""
 	}
 	s.carryAcceptedLocked(rec, disp.Disposition)
+	s.foldbackAcceptedLocked(rec, disp.Disposition)
 	if !rec.Success {
 		s.meta.Error = "desk pi refused " + rec.ID + ": " + rec.Error
 	} else if strings.HasPrefix(s.meta.Error, "desk pi refused ") {
@@ -2289,6 +2369,7 @@ func (s *deskDaemon) statusSnapshotLocked() DeskDaemonStatus {
 	st.PendingInputs = len(s.inputQueue)
 	st.InFlightInput = s.inflightInputID
 	st.ActiveInput = s.activeInputID
+	s.laneStatusLocked(&st)
 	if s.stream != nil {
 		st.StreamID, st.BaseSeq, st.LastSeq = s.stream.Info()
 	}
@@ -2319,13 +2400,20 @@ func openDeskDaemonTranscript() (*os.File, error) {
 }
 
 func (s *deskDaemon) writeTranscriptLocked(raw []byte, now time.Time) error {
+	return s.writeTranscriptLaneLocked(raw, now, "")
+}
+
+// writeTranscriptLaneLocked writes a record from a parallel lane's pi
+// (lane) or the main child's ("").
+func (s *deskDaemon) writeTranscriptLaneLocked(raw []byte, now time.Time, lane string) error {
 	if s.transcript == nil {
 		return nil
 	}
 	raw = scrubRPCTranscriptImages(raw)
 	stamp, _ := json.Marshal(struct {
-		At time.Time `json:"at"`
-	}{now})
+		At   time.Time `json:"at"`
+		Lane string    `json:"lane,omitempty"`
+	}{now, lane})
 	line := append([]byte(`{"_quartermaster":`), stamp...)
 	line = append(line, ',')
 	line = append(line, raw[1:]...)

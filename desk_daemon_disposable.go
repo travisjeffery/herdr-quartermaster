@@ -116,9 +116,14 @@ func formatDeskCarry(exchanges []deskExchange) string {
 	if len(exchanges) == 0 {
 		return ""
 	}
+	return formatDeskCarryWith(fmt.Sprintf("This model session is new; the desk starts one after each turn. Your last %d exchange(s) with the operator follow verbatim, oldest first, so a follow-up can refer to them. They are already answered: act only on the operator's new message below. Tasks, delegations and `quartermaster context --view desk` hold everything else.", len(exchanges)), exchanges)
+}
+
+// formatDeskCarryWith renders the exchanges after intro.
+func formatDeskCarryWith(intro string, exchanges []deskExchange) string {
 	var b strings.Builder
 	b.WriteString(deskDaemonCarryTag + "\n")
-	fmt.Fprintf(&b, "This model session is new; the desk starts one after each turn. Your last %d exchange(s) with the operator follow verbatim, oldest first, so a follow-up can refer to them. They are already answered: act only on the operator's new message below. Tasks, delegations and `quartermaster context --view desk` hold everything else.\n", len(exchanges))
+	b.WriteString(intro + "\n")
 	for _, ex := range exchanges {
 		fmt.Fprintf(&b, "\n[operator %s]\n%s\n", ex.At.UTC().Format(time.RFC3339), ex.Operator)
 		if ex.Images > 0 {
@@ -148,8 +153,8 @@ func withDeskCarry(carry, prompt string) string {
 func (s *deskDaemon) noteExchangeLocked(inputIDs []string, now time.Time) {
 	reply := s.disposable.reply
 	s.disposable.reply = ""
-	if !s.opts.Disposable {
-		return
+	if !s.opts.Disposable && s.opts.ParallelLanes <= 0 {
+		return // parallel lanes carry the exchanges too
 	}
 	var texts []string
 	images := 0
@@ -226,7 +231,7 @@ func (s *deskDaemon) carryAcceptedLocked(rec rpcRecord, disposition string) {
 // clean context (a manual fresh rotation or `start --fresh`), so they do not
 // resurface a turn later. Caller holds mu.
 func (s *deskDaemon) forgetCarryLocked() {
-	if !s.opts.Disposable || (len(s.disposable.carry.Exchanges) == 0 && s.disposable.carry.Rotation == "") {
+	if (!s.opts.Disposable && s.opts.ParallelLanes <= 0) || (len(s.disposable.carry.Exchanges) == 0 && s.disposable.carry.Rotation == "") {
 		return
 	}
 	if err := saveDeskCarry(deskCarry{}); err != nil {

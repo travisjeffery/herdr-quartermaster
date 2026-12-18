@@ -136,8 +136,8 @@ func deskDaemonStatusCmd(env commandEnv, args []string) error {
 	if *asJSON {
 		return writeJSONLine(env.Stdout, st)
 	}
-	_, err = fmt.Fprintf(env.Stdout, "phase=%s alive=%v busy=%v session=%s stream=%s last_seq=%d pending_inputs=%d uncertain_inputs=%d\n",
-		st.Phase, st.Alive, st.Busy, st.SessionID, st.StreamID, st.LastSeq, st.PendingInputs, st.UncertainInputs)
+	_, err = fmt.Fprintf(env.Stdout, "phase=%s alive=%v busy=%v session=%s stream=%s last_seq=%d pending_inputs=%d uncertain_inputs=%d parallel_running=%d parallel_queued=%d parallel_cap=%d\n",
+		st.Phase, st.Alive, st.Busy, st.SessionID, st.StreamID, st.LastSeq, st.PendingInputs, st.UncertainInputs, st.ParallelRunning, st.ParallelQueued, st.ParallelCap)
 	return err
 }
 
@@ -276,21 +276,32 @@ func (f *deskStringSliceFlag) Set(v string) error {
 	return nil
 }
 
+const deskDaemonSubmitUsage = "usage: quartermaster desk daemon submit --id <input_id> [--client ID] [--attach <image>] [--parallel|--queue] [--json] [<text>]"
+
 func deskDaemonSubmitCmd(env commandEnv, args []string) error {
 	fs := flag.NewFlagSet("desk daemon submit", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	inputID := fs.String("id", "", "stable client-generated input_id")
 	clientID := fs.String("client", "", "optional client_id")
 	asJSON := fs.Bool("json", false, "emit JSON")
+	parallel := fs.Bool("parallel", false, "run it at once in a parallel lane of its own beside the main conversation")
+	queue := fs.Bool("queue", false, "hold it until the running turn settles instead of steering it in")
 	var attachPaths deskStringSliceFlag
 	fs.Var(&attachPaths, "attach", "attach local image file (repeatable, max 4, PNG/JPEG/WebP/GIF up to 5 MiB each)")
 	pos, err := interspersed(fs, args)
 	if errors.Is(err, flag.ErrHelp) {
-		_, err = fmt.Fprintln(env.Stdout, "usage: quartermaster desk daemon submit --id <input_id> [--client ID] [--attach <image>] [--json] [<text>]")
+		_, err = fmt.Fprintln(env.Stdout, deskDaemonSubmitUsage)
 		return err
 	}
-	if err != nil || *inputID == "" || (len(pos) == 0 && len(attachPaths) == 0) {
-		return errors.New("usage: quartermaster desk daemon submit --id <input_id> [--client ID] [--attach <image>] [--json] [<text>]")
+	if err != nil || *inputID == "" || (len(pos) == 0 && len(attachPaths) == 0) || (*parallel && *queue) {
+		return errors.New(deskDaemonSubmitUsage)
+	}
+	mode := ""
+	switch {
+	case *parallel:
+		mode = deskInputModeParallel
+	case *queue:
+		mode = deskInputModeQueue
 	}
 	if len(attachPaths) > deskAttachmentMaxPerMessage {
 		return fmt.Errorf("too many --attach images (%d; max %d per message)", len(attachPaths), deskAttachmentMaxPerMessage)
@@ -316,6 +327,7 @@ func deskDaemonSubmitCmd(env commandEnv, args []string) error {
 		ClientID:      *clientID,
 		Text:          strings.Join(pos, " "),
 		AttachmentIDs: attIDs,
+		Mode:          mode,
 	})
 	if err != nil {
 		return err

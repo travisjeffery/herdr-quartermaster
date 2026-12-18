@@ -632,6 +632,11 @@ type DeskConfig struct {
 	// result once the delegation parks or finishes (default true; false
 	// keeps the turn open in `desk ask --wait`).
 	EndTurnAtHandoff *bool `toml:"end_turn_at_handoff"`
+	// ParallelLanes caps how many "parallel" desk inputs the desk daemon
+	// runs at once, each in its own short-lived model session beside the
+	// main conversation (desk_daemon_lanes.go); more wait in a parallel
+	// queue. Default 15; 0 turns parallel lanes off.
+	ParallelLanes *int `toml:"parallel_lanes"`
 	// RouteInputs answers the desk daemon's exact commands (status, ack,
 	// answer, close; desk_route.go) in code, without a model call (default
 	// true; false sends every message to the model).
@@ -658,6 +663,14 @@ type DeskConfig struct {
 
 func (d DeskConfig) metricsSessions() bool {
 	return d.MetricsSessions == nil || *d.MetricsSessions
+}
+
+// parallelLanes is the effective [desk] parallel_lanes.
+func (d DeskConfig) parallelLanes() int {
+	if d.ParallelLanes == nil {
+		return deskParallelLanesDefault
+	}
+	return *d.ParallelLanes
 }
 
 func (d DeskConfig) disposableSessions() bool {
@@ -710,6 +723,9 @@ func (c Config) validateDesk(md *toml.MetaData) error {
 	}
 	if c.Desk.RotateIdleSeconds < 0 || c.Desk.RotateIdleSeconds > 86400 {
 		return errors.New("[desk] rotate_idle_seconds must be between 0 and 86400")
+	}
+	if n := c.Desk.parallelLanes(); n < 0 || n > deskParallelLanesMax {
+		return fmt.Errorf("[desk] parallel_lanes must be between 0 and %d", deskParallelLanesMax)
 	}
 	switch c.Desk.Keybinds {
 	case "", deskKeybindsDefault, deskKeybindsEmacs, deskKeybindsVim:

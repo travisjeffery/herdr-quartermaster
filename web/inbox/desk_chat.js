@@ -12,6 +12,10 @@
   //
   // The chat can only send messages. It never answers a decision, approves a
   // plan or changes autonomy; those go through their own signed routes.
+  //
+  // `/parallel <message>`, Alt+Enter or "Run alongside" sends a message to a
+  // parallel lane of its own, which starts at once beside the desk's current
+  // turn; lane messages and turns carry a lane badge.
 
   const DRAFT_KEY = 'qm_desk_draft_v1';
   const CLIENT_KEY = 'qm_hq_client_v1';
@@ -35,10 +39,13 @@
   // A reply reference shows a plain 24-hour time, whatever the locale.
   const hhmm = (at) => { const d = dateOf(at); return d ? `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}` : ''; };
   const firstLine = (v) => text(v).split('\n').map((l) => l.trim()).find(Boolean) || '';
+  // A lane's badge: "parallel" and the end of its id, enough to tell lanes apart.
+  const laneBadge = (lane) => { const b = h('span', 'lane-badge', `parallel · ${text(lane).replace(/^lane-/, '').slice(0, 4)}`); b.title = `Ran in parallel lane ${text(lane)}, beside the main conversation`; return b; };
 
   const log = root.querySelector('#chat-log');
   const input = root.querySelector('#chat-input');
   const sendBtn = root.querySelector('#chat-send');
+  const alongsideBtn = root.querySelector('#chat-alongside');
   const statusEl = root.querySelector('#chat-status');
   const chipsEl = root.querySelector('#chips');
   const noteEl = root.querySelector('#chat-note');
@@ -155,6 +162,7 @@
       return item;
     }
     const item = h('div', `msg user${e.state === 'uncertain' ? ' uncertain' : ''}`);
+    if (e.lane) item.append(laneBadge(e.lane));
     const rep = C.replyOf(e);
     if (rep) item.append(replyRef(rep));
     const body = h('div', 'msg-body plain');
@@ -169,6 +177,7 @@
 
   function buildDesk(e, body) {
     const item = h('div', `msg desk${e.error ? ' error' : ''}`);
+    if (e.lane) item.append(laneBadge(e.lane));
     const b = h('div', 'msg-body md');
     if (body) { if (md?.renderMarkdown) md.renderMarkdown(document, b, body, resolver?.markdownOptions?.() || null); else b.textContent = body; }
     item.append(b);
@@ -180,6 +189,7 @@
 
   function buildPending(p) {
     const item = h('div', `msg user pending${p.failed ? ' failed' : ''}`);
+    if (p.parallel) item.append(h('span', 'lane-badge', 'parallel'));
     if (p.reply) item.append(replyRef(p.reply));
     item.append(h('div', 'msg-body plain', p.text), h('div', 'msg-meta', p.failed ? 'Not sent' : 'Sending…'));
     return item;
@@ -202,17 +212,17 @@
     for (const e of C.visibleEntries(model)) {
       order.push(e.key);
       if (e.role === 'user') {
-        want.push(keep(e.key, JSON.stringify(['u', e.text, e.attachments, e.state, e.at, e.origin, e.reply]), () => buildUser(e), used));
+        want.push(keep(e.key, JSON.stringify(['u', e.text, e.attachments, e.state, e.at, e.origin, e.reply, e.lane]), () => buildUser(e), used));
       } else if (e.role === 'desk') {
         const body = C.entryText(e);
-        want.push(keep(e.key, JSON.stringify(['d', body, !!e.streaming, e.tool || '', !!e.thinking, !!e.error, e.at]), () => buildDesk(e, body), used));
+        want.push(keep(e.key, JSON.stringify(['d', body, !!e.streaming, e.tool || '', !!e.thinking, !!e.error, e.at, e.lane]), () => buildDesk(e, body), used));
       } else {
         want.push(keep(e.key, JSON.stringify(['s', e.text, !!e.error]), () => h('div', `msg system${e.error ? ' error' : ''}`, e.text), used));
       }
     }
     for (const [id, p] of pending) {
       if (model.byKey.has(`in:${id}`)) { pending.delete(id); continue; }
-      want.push(keep(`pending:${id}`, JSON.stringify(['p', p.text, p.reply, !!p.failed]), () => buildPending(p), used));
+      want.push(keep(`pending:${id}`, JSON.stringify(['p', p.text, p.reply, !!p.failed, !!p.parallel]), () => buildPending(p), used));
     }
     if (!want.length) {
       want.push(keep('empty', locked ? 'locked' : 'empty', () => h('p', 'chat-empty', locked
@@ -255,11 +265,19 @@
 
   function renderStatus() {
     const s = model.status;
+    const lanes = C.lanesRunning(model);
     const label = locked ? 'Locked' : !s.alive ? 'Offline' : s.phase === 'rotating' ? 'Starting new context…' : s.busy ? 'Working' : 'Ready';
-    statusEl.textContent = label;
-    statusEl.className = `chat-status ${locked || !s.alive ? 'off' : s.busy ? 'busy' : 'on'}`;
-    sendBtn.disabled = sending || !s.alive || (!input.value.trim() && !attachments.length);
-    sendBtn.textContent = s.busy ? 'Send (joins this turn)' : 'Send';
+    statusEl.textContent = lanes && s.alive && !locked ? `${label} · ${lanes} parallel` : label;
+    statusEl.className = `chat-status ${locked || !s.alive ? 'off' : s.busy || lanes ? 'busy' : 'on'}`;
+    const empty = !input.value.trim() && !attachments.length;
+    sendBtn.disabled = sending || !s.alive || empty;
+    const typedParallel = C.parseParallel(input.value).parallel;
+    sendBtn.textContent = typedParallel ? 'Send (runs alongside)' : s.busy ? 'Send (joins this turn)' : 'Send';
+    // Offered while the desk is busy on another task than this message's.
+    if (alongsideBtn) {
+      alongsideBtn.hidden = typedParallel || !s.alive || locked || !C.offerAlongside(model, activeContext());
+      alongsideBtn.disabled = sending || empty;
+    }
     renderChips();
     hooks.status?.({ alive: !!s.alive && !locked, busy: !!s.busy });
   }
@@ -321,7 +339,7 @@
   // sent under. `shown` is the reply reference to draw until it is admitted.
   async function submit(message, ids, shown = null, inputID = newInputID()) {
     for (const [id, p] of pending) if (p.failed) pending.delete(id);
-    pending.set(inputID, { text: message.text, reply: shown, failed: false });
+    pending.set(inputID, { text: message.text, reply: shown, failed: false, parallel: message.mode === 'parallel' });
     render();
     log.scrollTop = log.scrollHeight;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -352,15 +370,18 @@
     return false;
   }
 
-  async function send() {
-    const raw = input.value.trim();
+  // `parallel` runs the message in a lane of its own (Alt+Enter, "Run
+  // alongside"); a `/parallel ` prefix does too and is dropped.
+  async function send(parallel = false) {
+    const parsed = C.parseParallel(input.value);
+    const raw = parsed.body;
     if (sending || (!raw && !attachments.length) || !model.status.alive) return;
     const typed = input.value;
     const sent = attachments.slice();
     const replied = reply;
     sending = true;
     renderStatus();
-    const message = C.composeMessage({ body: raw, context: activeContext(), reply: replied?.target });
+    const message = C.composeMessage({ body: raw, context: activeContext(), reply: replied?.target, parallel: parallel || parsed.parallel });
     const ok = await submit(message, sent.map((a) => a.id), message.reply_to ? { ...replied.target, key: replied.key } : null);
     sending = false;
     if (ok) {
@@ -459,7 +480,7 @@
   input.addEventListener('focus', () => hooks.zone?.('chat'));
   input.addEventListener('keydown', (e) => {
     // Safari reports the Enter that commits an IME composition as keyCode 229.
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); void send(); return; }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); void send(e.altKey); return; }
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -483,6 +504,7 @@
   root.addEventListener('dragover', (e) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
   root.addEventListener('drop', (e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); for (const f of e.dataTransfer.files) void upload(f); });
   sendBtn.addEventListener('click', () => void send());
+  alongsideBtn?.addEventListener('click', () => void send(true));
   root.querySelector('#chat-file')?.addEventListener('change', (e) => { for (const f of e.target.files || []) void upload(f); e.target.value = ''; });
   root.querySelector('#chat-new')?.addEventListener('click', () => void rotate());
   log.addEventListener('click', (e) => {

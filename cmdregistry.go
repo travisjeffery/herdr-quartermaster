@@ -42,6 +42,11 @@ type registeredCommand struct {
 	Operator bool
 	// Run gets the arguments after the command's name.
 	Run func(env commandEnv, args []string) error
+	// LockTasks names the tasks the command changes, from its arguments.
+	// Run in a desk lane (QM_DESK_LANE), it holds each one's lock for its
+	// whole run (desk_task_lock.go); nil, or no tasks, locks nothing.
+	// registerCommand fills it from deskLaneTaskLocks.
+	LockTasks func(args []string) []string
 	// documented marks a command main.go's usage text already lists: it is
 	// not listed again under "More commands", and it runs as main.go's own
 	// cases do, its error returned as is.
@@ -109,6 +114,9 @@ func registerCommand(c registeredCommand) {
 	}
 	if _, dup := cmdRegistry[c.Name]; dup {
 		panic(fmt.Sprintf("cmdregistry: %q is already registered", c.Name))
+	}
+	if c.LockTasks == nil {
+		c.LockTasks = deskLaneTaskLocks[c.Name]
 	}
 	cmdRegistry[c.Name] = c
 }
@@ -199,11 +207,16 @@ func runRegisteredCommand(cfg Config, h Herdr, name string, c registeredCommand,
 		op := cfg.operatorName()
 		return fmt.Errorf("%w: `quartermaster %s` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the bead's autonomy level decides, and leave a step above it on its bead as needs_me for %s", errLayer2Operator, name, op, layerEnv, layerExec, op)
 	}
+	release, err := lockDeskLaneTasks(c, args, os.Getenv)
+	if err != nil {
+		return err
+	}
+	defer release()
 	env := commandEnv{Cfg: cfg, Herdr: h, Name: name, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}
 	if c.documented {
 		return c.Run(env, args)
 	}
-	err := c.Run(env, args)
+	err = c.Run(env, args)
 	var ee *exitError
 	if errors.As(err, &ee) {
 		return err // the command chose its exit status (qmpExit)

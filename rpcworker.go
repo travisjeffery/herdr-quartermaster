@@ -895,6 +895,7 @@ func rpcProtectedEnvKey(k string) bool {
 		k == "QUARTERMASTER_RPC" ||
 		k == "QUARTERMASTER_RPC_PARK_FILE" ||
 		k == "QUARTERMASTER_RPC_HANDOFF_FILE" ||
+		k == deskLaneEnv ||
 		k == "QUARTERMASTER_STATE_DIR" ||
 		k == layerEnv ||
 		k == layerEnvLegacy
