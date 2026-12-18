@@ -393,11 +393,21 @@ func TestBackupParityExportedSnapshotConcurrencyAndRestore(t *testing.T) {
 		t.Fatalf("CollectBackupParityFromLocal(tampered): %v", err)
 	}
 	tamperedDiff := CompareBackupParity(manifest, tamperedSnap)
-	if tamperedDiff.OK || len(tamperedDiff.TableMismatches) != 1 || tamperedDiff.TableMismatches[0].Table != "qm_core.tasks" {
-		t.Fatalf("expected single qm_core.tasks mismatch after in-place tamper, got %+v", tamperedDiff)
+	// The tampered row itself, and the task.updated event the tamper raised
+	// in the restored log (migration 0012): nothing else.
+	byTable := map[string]BackupParityTableMismatch{}
+	for _, m := range tamperedDiff.TableMismatches {
+		byTable[m.Table] = m
 	}
-	if tamperedDiff.TableMismatches[0].ManifestRows != 2 || tamperedDiff.TableMismatches[0].RestoredRows != 2 {
-		t.Fatalf("expected equal row counts 2/2 with digest mismatch, got %+v", tamperedDiff.TableMismatches[0])
+	tasksDiff, eventsDiff := byTable["qm_core.tasks"], byTable["qm_core.events"]
+	if tamperedDiff.OK || len(tamperedDiff.TableMismatches) != 2 || tasksDiff.Table == "" || eventsDiff.Table == "" {
+		t.Fatalf("expected qm_core.tasks and qm_core.events mismatches after in-place tamper, got %+v", tamperedDiff)
+	}
+	if tasksDiff.ManifestRows != 2 || tasksDiff.RestoredRows != 2 {
+		t.Fatalf("expected equal row counts 2/2 with digest mismatch, got %+v", tasksDiff)
+	}
+	if eventsDiff.RestoredRows != eventsDiff.ManifestRows+1 {
+		t.Fatalf("expected the tamper's own event as the one extra row in qm_core.events, got %+v", eventsDiff)
 	}
 
 	// Verify digestFullTable hashes the whole composite row even when a table

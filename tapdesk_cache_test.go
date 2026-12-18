@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1757,4 +1759,143 @@ func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
 			t.Fatalf("expected 0 handoff results immediately after self-host ack, got %d", len(afterSnap.HandoffResults))
 		}
 	})
+}
+
+// /desk.json answers 304 while nothing a viewer acts on changed: across
+// rebuilds, across cache invalidations, and as ages tick. It changes when
+// the content does, per viewer, and once per age bucket so ages still move.
+func TestTapDeskETagStableWhileNothingChanged(t *testing.T) {
+	base := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	title := "Active task"
+	inbox := &tapInboxEnv{
+		deriveActiveFromNonClosed: true,
+		nonClosed: func() ([]Bead, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return []Bead{
+				{ID: "work-301", Title: title, Status: StatusInProgress, Priority: 2, UpdatedAt: base.Add(-90 * time.Second), CreatedAt: base.Add(-3 * time.Hour)},
+				{ID: "work-302", Title: "Waiting on review", Status: StatusBlocked, Priority: 1, UpdatedAt: base.Add(-59 * time.Minute), CreatedAt: base.Add(-26 * time.Hour)},
+				{ID: "stale-301", Title: "Stale task", Status: StatusOpen, Priority: 3, UpdatedAt: base.Add(-12 * 24 * time.Hour), CreatedAt: base.Add(-40 * 24 * time.Hour)},
+			}, nil
+		},
+		closed:    func() ([]Bead, error) { return nil, nil },
+		agents:    func() ([]Agent, error) { return nil, nil },
+		loadState: func() TickerState { return TickerState{} },
+		listDelegations: func() ([]Delegation, error) {
+			return []Delegation{{ID: "dlg-000000000301", State: "working", Goal: "Investigate", UpdatedAt: base.Add(-2 * time.Minute)}}, nil
+		},
+	}
+	whois := func(ip string) (tapIdentity, error) {
+		if ip == "100.64.3.11" {
+			return tapIdentity{Device: "tablet", User: "operator@example.test"}, nil
+		}
+		return tapIdentity{Device: "phone", User: "operator@example.test"}, nil
+	}
+	s, clk := newDeskCacheTestServer(t, []string{"phone", "tablet"}, inbox, whois)
+	at := func(d time.Duration) {
+		now := base.Add(d)
+		clk.Store(&now)
+	}
+	get := func(addr, ifNoneMatch string) *httptest.ResponseRecorder {
+		t.Helper()
+		h := http.Header{}
+		if ifNoneMatch != "" {
+			h.Set("If-None-Match", ifNoneMatch)
+		}
+		rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, h, addr)
+		if rec.Code != http.StatusOK && rec.Code != http.StatusNotModified {
+			t.Fatalf("GET /desk.json = %d %s", rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+	const phone, tablet = "100.64.3.10:50001", "100.64.3.11:50001"
+
+	first := get(phone, "")
+	etag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || etag == "" {
+		t.Fatalf("first GET = %d, ETag %q", first.Code, etag)
+	}
+	var snap map[string]any
+	if err := json.Unmarshal(first.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	firstBody := first.Body.String()
+
+	// Well past the cache TTL, so this is a rebuild, and every age and the
+	// generated_at stamp moved.
+	at(90 * time.Second)
+	rebuilt := get(phone, "")
+	if rebuilt.Body.String() == firstBody {
+		t.Fatal("the rebuilt snapshot is byte-identical; the test needs ages or timestamps to have moved")
+	}
+	if got := rebuilt.Header().Get("ETag"); got != etag {
+		t.Fatalf("ETag changed across a rebuild that changed nothing: %s then %s\nfirst:   %s\nrebuilt: %s", etag, got, firstBody, rebuilt.Body.String())
+	}
+	if rec := get(phone, etag); rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+		t.Fatalf("conditional GET after a rebuild = %d with %d bytes, want 304", rec.Code, rec.Body.Len())
+	}
+
+	// A cache invalidation alone (every desk stream frame causes one) is
+	// not a change either.
+	s.invalidateInboxCache()
+	if rec := get(phone, etag); rec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET after an invalidation = %d, want 304", rec.Code)
+	}
+
+	// Another viewer's ETag is its own, and neither validates the other's.
+	other := get(tablet, "").Header().Get("ETag")
+	if other == "" || other == etag {
+		t.Fatalf("two viewers share ETag %s", etag)
+	}
+	if rec := get(tablet, etag); rec.Code != http.StatusOK {
+		t.Fatalf("one viewer's ETag validated another's snapshot: %d", rec.Code)
+	}
+
+	// A real change is a new ETag.
+	mu.Lock()
+	title = "Active task, renamed"
+	mu.Unlock()
+	s.invalidateInboxCache()
+	changed := get(phone, etag)
+	if changed.Code != http.StatusOK || changed.Header().Get("ETag") == etag || !strings.Contains(changed.Body.String(), "renamed") {
+		t.Fatalf("conditional GET after a change = %d, ETag %s", changed.Code, changed.Header().Get("ETag"))
+	}
+	etag = changed.Header().Get("ETag")
+
+	// Ages are text in the snapshot, so an unchanged one is still sent
+	// again once per bucket.
+	at(deskETagAgeBucket + time.Second)
+	if rec := get(phone, etag); rec.Code != http.StatusOK || rec.Header().Get("ETag") == etag {
+		t.Fatalf("conditional GET in the next age bucket = %d, want a fresh 200", rec.Code)
+	}
+}
+
+func TestDeskSnapshotETagSum(t *testing.T) {
+	viewer := deskViewerCacheKey{device: "phone", user: "op"}
+	at := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	doc := func(generated, age, catchupAt, eventAt string) []byte {
+		return []byte(`{"generated_at":"` + generated + `","fleet":[{"bead":"t-1","age":"` + age + `","open_age":"` + age + `","updated_at":"2026-06-15T11:00:00Z"}],` +
+			`"stale_triage":[{"bead":"t-2","age":"` + age + `","age_days":` + strconv.Itoa(len(age)) + `}],` +
+			`"catchup":{"at":"` + catchupAt + `","actions":[{"task":"t-1","expires":"` + eventAt + `"}]}}`)
+	}
+	base := deskSnapshotETagSum(doc("2026-06-15T12:00:00Z", "5m", "2026-06-15T12:00:00Z", "2026-06-15T13:00:00Z"), viewer, at)
+	if got := deskSnapshotETagSum(doc("2026-06-15T12:01:30Z", "6m30s", "2026-06-15T12:01:30Z", "2026-06-15T13:00:00Z"), viewer, at.Add(90*time.Second)); got != base {
+		t.Fatal("generated_at, ages and the catch-up timestamp changed the sum")
+	}
+	// Anything else is content: a timestamp that is not presentation, a
+	// nested "at" outside the catch-up's own, the viewer, the bucket.
+	for name, got := range map[string][sha256.Size]byte{
+		"an action's expiry": deskSnapshotETagSum(doc("2026-06-15T12:00:00Z", "5m", "2026-06-15T12:00:00Z", "2026-06-15T13:00:01Z"), viewer, at),
+		"another viewer":     deskSnapshotETagSum(doc("2026-06-15T12:00:00Z", "5m", "2026-06-15T12:00:00Z", "2026-06-15T13:00:00Z"), deskViewerCacheKey{device: "tablet", user: "op"}, at),
+		"the next bucket":    deskSnapshotETagSum(doc("2026-06-15T12:00:00Z", "5m", "2026-06-15T12:00:00Z", "2026-06-15T13:00:00Z"), viewer, at.Add(deskETagAgeBucket)),
+		"not JSON":           deskSnapshotETagSum([]byte("not json"), viewer, at),
+	} {
+		if got == base {
+			t.Errorf("%s did not change the sum", name)
+		}
+	}
+	if deskSnapshotETagSum([]byte("not json"), viewer, at) != deskSnapshotETagSum([]byte("not json"), viewer, at) {
+		t.Error("the sum of unparsable bytes is not deterministic")
+	}
 }

@@ -66,7 +66,21 @@ const (
 	EventKindLeaseAcquired      = "lease.acquired"
 	EventKindLeaseReleased      = "lease.released"
 	EventKindLeaseExpired       = "lease.expired"
+	// Task events are appended by triggers on the task tables (the Postgres
+	// store's migration 0012), never through EventStore.Append.
+	EventKindTaskCreated       = "task.created"
+	EventKindTaskStatusChanged = "task.status_changed"
+	EventKindTaskUpdated       = "task.updated"
+	EventKindTaskNoteAdded     = "task.note_added"
+	EventKindTaskLabelAdded    = "task.label_added"
+	EventKindTaskLabelRemoved  = "task.label_removed"
+	EventKindTaskDepAdded      = "task.dep_added"
+	EventKindTaskDepRemoved    = "task.dep_removed"
 )
+
+// EventAudienceOperator is the audience of events about the operator's own
+// view of the work: task changes and decisions.
+const EventAudienceOperator = "operator"
 
 var (
 	EventIDRE         = regexp.MustCompile(`^evt-[0-9a-f]{12}$`)

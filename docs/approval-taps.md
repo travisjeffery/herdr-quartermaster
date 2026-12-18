@@ -289,7 +289,19 @@ creation, and zero confirmation nonce minting. Every response carries
     confidential `cur1.*` polling and bounded long-poll over the sequenced event
     log, plus `Accept: text/event-stream` (`Last-Event-ID: cur1.*`) SSE wakeup
     hints. SSE is a non-durable wakeup hint only; clients resume from their last
-    processed cursor on disconnect.
+    processed cursor on disconnect. On the PostgreSQL store the log also
+    carries `task.*` events for the `operator` audience, written by the task
+    tables in the transaction that makes the change: `task.created`
+    (`status`, `parent`), `task.status_changed` (`from`, `to`, `fields`),
+    `task.updated` (`fields`, the names of the columns that changed),
+    `task.note_added` (`seq`, `actor`), `task.label_added` /
+    `task.label_removed` (`label`) and `task.dep_added` / `task.dep_removed`
+    (`depends_on`, or `external: true`, and `type`). They carry identifiers
+    and field names only, never a title, a description or a note body. They
+    are a 30-day window, pruned hourly by the ticker; the task tables remain
+    the record. Narrow a poll with `kinds=` or `audience=` to leave them out.
+    Worker event streams (`qm_events_poll` under a worker profile) never
+    carry them.
   - `GET /v1/decisions` (`?bead=&state=&limit=&cursor=`) and
     `GET /v1/decisions/{id}` (`dec-<12hex>` only): strictly read-only
     `legacy_note_unverified` projection with `answerable_via_v1: false` and

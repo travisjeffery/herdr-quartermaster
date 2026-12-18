@@ -872,24 +872,30 @@ func TestListenNotifyAndDedicatedDial(t *testing.T) {
 		t.Fatalf("insert event for notify: %v", err)
 	}
 
-	got := make(map[string]string, 2)
-	for len(got) < 2 {
+	// The task insert wakes the ticker and, through its task.created event
+	// (migration 0012), the event log's listeners; the direct insert wakes
+	// them again.
+	got := make(map[string][]string, 2)
+	for len(got["qm_ticker"]) < 1 || len(got["qm_events"]) < 2 {
 		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
 		n, err := listenConn.WaitForNotification(waitCtx)
 		waitCancel()
 		if err != nil {
 			t.Fatalf("WaitForNotification failed (got=%v): %v", got, err)
 		}
-		got[n.Channel] = n.Payload
+		got[n.Channel] = append(got[n.Channel], n.Payload)
 	}
 
-	if !strings.Contains(got["qm_ticker"], "task:qm-notify-1:open") {
+	if !strings.Contains(got["qm_ticker"][0], "task:qm-notify-1:open") {
 		t.Errorf("unexpected qm_ticker payload: %q", got["qm_ticker"])
 	}
-	if !strings.Contains(got["qm_events"], ":run.created:qm-notify-1") {
-		t.Errorf("unexpected qm_events payload: %q", got["qm_events"])
+	if !strings.HasSuffix(got["qm_events"][0], ":task.created:qm-notify-1") {
+		t.Errorf("unexpected qm_events payload for the task insert: %q", got["qm_events"][0])
 	}
-	if strings.Contains(got["qm_events"], "secret") {
+	if !strings.Contains(got["qm_events"][1], ":run.created:qm-notify-1") {
+		t.Errorf("unexpected qm_events payload: %q", got["qm_events"][1])
+	}
+	if strings.Contains(strings.Join(got["qm_events"], " "), "secret") {
 		t.Errorf("qm_events payload leaked secret JSON payload: %q", got["qm_events"])
 	}
 }

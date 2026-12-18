@@ -29,8 +29,9 @@ import (
 //     generated fresh per HTML response.
 //   - requireDeskAuth always executes before any cache lookup, ETag check, or
 //     response compression.
-//   - Per-viewer JSON wire entries and ETags vary by full viewer identity
-//     (Device, User, SelfHost, PasskeyLabel) and snapshot generation so no
+//   - Per-viewer JSON wire entries are keyed by full viewer identity
+//     (Device, User, SelfHost, PasskeyLabel), and an ETag is a hash of that
+//     identity with the viewer's own snapshot (deskSnapshotETagSum), so no
 //     viewer ever receives another viewer's payload or 304 Not Modified.
 //   - Every mutating endpoint on tapServer calls s.invalidateInboxCache()
 //     synchronously before returning so the next read reflects the mutation
@@ -620,8 +621,8 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 	if err != nil {
 		return "", nil, fmt.Errorf("marshal desk snapshot: %w", err)
 	}
-	sum := sha256.Sum256(raw)
-	baseTag := hex.EncodeToString(sum[:16]) + "-" + strconv.FormatUint(e.gen, 16)
+	sum := deskSnapshotETagSum(raw, key, e.builtAt)
+	baseTag := hex.EncodeToString(sum[:16])
 	rawETag := `"` + baseTag + `"`
 	gzETag := `"` + baseTag + `-gzip"`
 
@@ -667,6 +668,69 @@ func (e *cachedInboxBase) getOrBuildJSONWire(s *tapServer, ident tapIdentity, wa
 		return gzETag, gz, nil
 	}
 	return rawETag, raw, nil
+}
+
+// deskETagAgeBucket is how often an otherwise unchanged snapshot gets a new
+// ETag. The snapshot carries ages as text ("5m", "2h"), which a viewer that
+// kept getting 304 would never see move.
+const deskETagAgeBucket = 5 * time.Minute
+
+// deskSnapshotVolatileKeys are the snapshot's clock-derived presentation
+// fields, wherever they appear: they change on every rebuild though nothing
+// the viewer acts on did.
+var deskSnapshotVolatileKeys = map[string]bool{"age": true, "open_age": true, "age_days": true}
+
+// deskSnapshotETagSum is the content hash behind /desk.json's ETag: the
+// viewer's snapshot without the fields that only say when it was built
+// (generated_at, the catch-up's own timestamp, ages), so a rebuild that
+// changed nothing answers 304. It is bound to the viewer, and to a coarse
+// time bucket so ages still refresh. A snapshot it cannot parse hashes as
+// its bytes, which is the old behaviour.
+//
+// The generation is not part of it: every change the desk stream reports
+// starts a new generation, and most of them change nothing a given viewer
+// sees.
+func deskSnapshotETagSum(raw []byte, viewer deskViewerCacheKey, builtAt time.Time) [sha256.Size]byte {
+	h := sha256.New()
+	fmt.Fprintf(h, "desk-etag-v2\x00%q\x00%q\x00%t\x00%q\x00%d\x00", viewer.device, viewer.user, viewer.selfHost, viewer.passkeyLabel, builtAt.Unix()/int64(deskETagAgeBucket/time.Second))
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		_, _ = h.Write(raw)
+	} else {
+		delete(doc, "generated_at")
+		if catchup, ok := doc["catchup"].(map[string]any); ok {
+			delete(catchup, "at")
+		}
+		stripDeskSnapshotVolatile(doc)
+		// Maps marshal with sorted keys, so this is canonical.
+		stable, err := json.Marshal(doc)
+		if err != nil {
+			stable = raw
+		}
+		_, _ = h.Write(stable)
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+func stripDeskSnapshotVolatile(v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if deskSnapshotVolatileKeys[k] {
+				delete(x, k)
+				continue
+			}
+			stripDeskSnapshotVolatile(val)
+		}
+	case []any:
+		for _, val := range x {
+			stripDeskSnapshotVolatile(val)
+		}
+	}
 }
 
 // invalidatingResponseWriter wraps an http.ResponseWriter so cache

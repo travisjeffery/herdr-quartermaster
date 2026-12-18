@@ -37,7 +37,8 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 
 | Method & Path | Behavior |
 | --- | --- |
-| `GET`/`HEAD /desk` | [The desk](desk.md): a per-request nonce-CSP shell with no task data (gzip when accepted). It reads `/desk.json`, the task-updates feed, `/desk/activity/sessions/stream` and `/desk/tasks/<id>.json`, streams the chat from `/desk/snapshot` and `/desk/events`, and answers through the existing decision, autonomy, close, note, ack and message routes. `?ask=<id>[&action=nudge]` opens that task and pins the chat to it. |
+| `GET`/`HEAD /desk` | [The desk](desk.md): a per-request nonce-CSP shell with no task data (gzip when accepted). It reads `/desk.json`, the task-updates feed, `/desk/activity/sessions/stream` and `/desk/tasks/<id>.json`, learns of changes from `/desk/stream`, streams the chat from `/desk/snapshot` and `/desk/events`, and answers through the existing decision, autonomy, close, note, ack and message routes. `?ask=<id>[&action=nudge]` opens that task and pins the chat to it. |
+| `GET /desk/stream` | Server-Sent Events (`text/event-stream`) saying that something the desk shows changed. It tails the sequenced event log (`task.*`, `run.*`, `notify.*` and `decision.*` kinds) from its position when the stream opened and writes one `event: change` frame per burst: `{"seq": N, "kinds": [...], "tasks": [...]}`, with `"more": true` when the frame stands for more than it lists. Frames carry identifiers only (at most 16 kinds and 64 task IDs) and are hints to refetch, never data. There is no cursor: a page that reconnects refetches and tails from the new position. The snapshot cache is dropped when the stream opens and before each frame is written. A quiet stream sends `event: ping` every 25 seconds (an event, so the page can tell a quiet stream from a dead connection). Same authentication as the other `/desk` routes, checked again before every frame and ping; the stream ends itself after 10 minutes and sends `retry: 5000`. |
 | `GET`/`HEAD /desk/hq` | Authenticated `302 Found` to `/desk` (an old address of the desk page). |
 | `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, distill proposals, ready PRs, delegations, fleet threads, desk daemon summary, bounded `task_index` (`known_ids` and active prefixes for live task-ID linkification), and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. |
 | `GET`/`HEAD /desk/tasks/<id>` | Full task detail and management HTML page (`quartermaster show` parity) with per-request nonce CSP, secret-redacted Markdown/Raw rendering, clickable dependency/parent/child links, live worker/PR/delegation/decision-card state, Autonomy Level Menu, inline Close, **Ask Desk** / **Nudge** composer deep links, and human-gated **Add Note**. Returns a clean nonce-CSP `404 Not Found` for unknown or invalid IDs (after authentication). |
@@ -92,6 +93,24 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   snapshot. A dropped stream reconnects with backoff (1.5s, doubling to 15s);
   while the daemon is offline the status reads **Offline** and the chat polls
   every 10 seconds. A finished turn makes the page re-read `/desk.json`.
+- **Staying current:** The page opens one `EventSource` on `/desk/stream`.
+  On a `change` frame it re-reads `/desk.json` (conditionally, so an
+  unchanged snapshot costs a `304`) and the task-updates feed, and re-reads
+  the detail of the task in view when the frame names it. Frames that arrive
+  together are one refetch: 400ms after the first when the page is quiet,
+  and at most every 4 seconds while changes keep coming. While the stream is
+  connected the polls are a safety net (`/desk.json` every 120 seconds, the
+  task-updates feed every 300); when it is not, they run at their usual 20
+  and 60 seconds. A stream that drops is reopened by the browser, or, when
+  the server refused it, by the page with a backoff (2 seconds, doubling to
+  a minute). Every time the stream opens the page refetches everything,
+  since whatever changed before that was never announced. A stream that has
+  sent nothing for 70 seconds, not even a ping, is treated as a dead
+  connection: the page goes back to its usual polls and reopens it. A hidden
+  tab closes the stream and reopens it when shown. Task changes reach the stream only on the
+  PostgreSQL store, where the task tables write their own events (`quartermaster
+  store migrate` adds them, migration 12); on the file store the stream
+  carries run and notification events and the polls cover the rest.
 - **What it shows:** Your messages and the desk's answers. Thinking and tool
   calls collapse into one live **Working: <tool>** line on the turn in
   progress, and `[tool call: …]` lines are dropped from answers (outside code
@@ -193,10 +212,17 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     always run before any cache hit or conditional response.
   - *Gzip & conditional `ETag`/`304`:* Both `/desk` and `/desk.json` negotiate
     `Accept-Encoding: gzip` (`Vary: Accept-Encoding`). `/desk.json` emits a
-    per-viewer `ETag` and honors `If-None-Match` (`304 Not Modified`); the page
-    polls it every 20 seconds. Every response keeps `Cache-Control: no-store`
-    and its framing/CSP headers, and `/desk` mints a fresh CSP nonce per
-    request.
+    per-viewer `ETag` and honors `If-None-Match` (`304 Not Modified`). The
+    `ETag` is a hash of the viewer's snapshot without its clock-derived
+    presentation fields (`generated_at`, the catch-up's own timestamp, and
+    the `age`, `open_age` and `age_days` of each item), so a rebuild or a
+    cache invalidation that changed nothing answers `304`. It also changes
+    once every 5 minutes, so the ages a viewer sees still move. The signed
+    one-time answer links inside the snapshot are minted on every rebuild
+    and are part of the hash, so while a prompt or question with answer
+    links is open the `ETag` still changes on each rebuild. Every response
+    keeps `Cache-Control: no-store` and its framing/CSP headers, and `/desk`
+    mints a fresh CSP nonce per request.
 - **Self-host passkey Unlock, Lock, and per-approval verification:** When
   `[tap] tls = true` and `[tap] self_host_webauthn = true` with at least one
   enrolled passkey (`quartermaster tap passkey enroll`), opening `/desk` from

@@ -777,7 +777,22 @@ const (
 	qmpEventLeaseAcquired      = "lease.acquired"
 	qmpEventLeaseReleased      = "lease.released"
 	qmpEventLeaseExpired       = "lease.expired"
+	// task.* events are written by the task tables' own triggers on the
+	// Postgres store (migration 0012), in the transaction that makes the
+	// change, for the operator audience. They carry identifiers and field
+	// names only, and are a 30-day window: the task tables are the record.
+	qmpEventTaskCreated       = "task.created"
+	qmpEventTaskStatusChanged = "task.status_changed"
+	qmpEventTaskUpdated       = "task.updated"
+	qmpEventTaskNoteAdded     = "task.note_added"
+	qmpEventTaskLabelAdded    = "task.label_added"
+	qmpEventTaskLabelRemoved  = "task.label_removed"
+	qmpEventTaskDepAdded      = "task.dep_added"
+	qmpEventTaskDepRemoved    = "task.dep_removed"
 )
+
+// qmpTaskEventPrefix is the kind prefix of every task.* event.
+const qmpTaskEventPrefix = "task."
 
 var qmpEventKindRE = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$`)
 
