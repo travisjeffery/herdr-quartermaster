@@ -468,3 +468,20 @@ func hostList(c Config) string {
 	}
 	return s.String()
 }
+
+// `quartermaster host`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "host", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		_, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 || pos[0] != "list" {
+			return fmt.Errorf("usage: quartermaster host list")
+		}
+		fmt.Print(hostList(cfg))
+		return nil
+	}})
+}

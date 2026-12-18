@@ -952,3 +952,19 @@ func executorUninstallOn(p platformEnv, dir string, serviceCtl func(args ...stri
 		return nil, fmt.Errorf("executor uninstall: unsupported OS %q (supported: linux, darwin)", p.goos)
 	}
 }
+
+// `quartermaster executor`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "executor", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		_, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return errors.New("usage: quartermaster executor run|install|uninstall|status")
+		}
+		return executorCmd(cfg, pos[0], os.Stdout)
+	}})
+}

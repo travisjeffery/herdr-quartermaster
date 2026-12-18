@@ -564,3 +564,16 @@ func inboxCmd(cfg Config, h Herdr, pos []string, questions, asJSON bool, out, er
 	fmt.Fprintf(out, "%d item(s) marked done\n", n)
 	return nil
 }
+
+// `quartermaster inbox`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "inbox", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		return inboxCmd(cfg, h, pos, *g.questionsFlag, *g.jsonFlag, os.Stdout, os.Stderr)
+	}})
+}

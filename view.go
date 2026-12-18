@@ -192,3 +192,21 @@ func unconfigure(c rpc, agents func() ([]Agent, error), clearTokens func(pane st
 	}
 	return nil
 }
+
+// `quartermaster action`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it. It is herdr's plugin hook,
+// never in the usage text; documented keeps it out of "More commands" too.
+func init() {
+	registerCommand(registeredCommand{Name: "action", documented: true, Run: func(env commandEnv, args []string) error {
+		h := env.Herdr
+		_, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		// Plugin actions: open one of this plugin's panes.
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: quartermaster action board|digest")
+		}
+		return h.OpenPane(pos[0])
+	}})
+}

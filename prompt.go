@@ -649,3 +649,24 @@ func answerPromptVia(env promptEnv, id, choice, expect, by string, class int, vi
 	}
 	return msg, nil
 }
+
+// `quartermaster prompt`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "prompt", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg, h := env.Cfg, env.Herdr
+		_, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: quartermaster prompt <bead>")
+		}
+		out, err := showPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0])
+		if err != nil {
+			return err
+		}
+		fmt.Print(out)
+		return nil
+	}})
+}

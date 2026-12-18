@@ -702,3 +702,19 @@ func runCatchup(cfg Config, asJSON, peek bool, w io.Writer) error {
 	}
 	return saveCatchupState(next)
 }
+
+// `quartermaster catchup`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "catchup", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) > 0 {
+			return fmt.Errorf("usage: quartermaster catchup [--peek] [--json]")
+		}
+		return runCatchup(cfg, *g.jsonFlag, *g.peekFlag, os.Stdout)
+	}})
+}

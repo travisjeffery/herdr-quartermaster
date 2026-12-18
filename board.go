@@ -2830,3 +2830,16 @@ func fit(s string, n int) string {
 	}
 	return s + strings.Repeat(" ", n-len(r))
 }
+
+// `quartermaster board`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "board", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, _, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		return runBoardWithOpts(cfg, boardRunOpts{Queue: *g.queueFlag, Decision: *g.decisionFlag})
+	}})
+}

@@ -1386,3 +1386,16 @@ func (r taskRun) forget(key string) error {
 	}
 	return r.ok("Forgot %s", strings.TrimSpace(key))
 }
+
+// `quartermaster memory`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "memory", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		return memoryCLI(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *g.jsonFlag) // task_cmd.go
+	}})
+}

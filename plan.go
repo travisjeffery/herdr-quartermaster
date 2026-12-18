@@ -785,3 +785,16 @@ func planStateFor(cfg Config, events []planEvent, digest string, now time.Time) 
 	}
 	return "not checked: quartermaster plan check <file>"
 }
+
+// `quartermaster plan`, moved from main.go: it parses the shared flags
+// (genericflags.go) and runs as main.go ran it.
+func init() {
+	registerCommand(registeredCommand{Name: "plan", documented: true, Run: func(env commandEnv, args []string) error {
+		cfg := env.Cfg
+		g, _, pos, err := parseGenericFlags(env.Name, args)
+		if err != nil {
+			return err
+		}
+		return planCmd(cfg, Beads{}.Show, pos, *g.by, *g.forFlag, os.Stdin, os.Stdout)
+	}})
+}

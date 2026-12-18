@@ -463,11 +463,22 @@ func TestCmdRegistryRefusesBadRegistrations(t *testing.T) {
 	}
 }
 
+// movedBuiltinCommands are the built-in commands registered from the files
+// that implement them instead of routed by main.go.
+var movedBuiltinCommands = []string{
+	"card", "council", "distill", "inbox-runner", "notify", "review", "rollout", "schedule", "shift", "snooze", "watch", "workflow",
+	"action", "autonomy", "board", "catchup", "context", "digest", "executor", "host", "inbox", "memory", "plan", "prompt", "report", "router", "show",
+}
+
+// unlistedBuiltinCommands are moved commands the usage text has never
+// listed: herdr's plugin hooks.
+var unlistedBuiltinCommands = []string{"action"}
+
 // The built-in commands that moved out of main.go are registered from the
 // files that implement them, stay out of the "More commands" list (main.go's
 // usage text documents them) and run as main.go ran them.
 func TestCmdRegistryMovedBuiltins(t *testing.T) {
-	for _, name := range []string{"card", "council", "distill", "inbox-runner", "notify", "review", "rollout", "schedule", "shift", "snooze", "watch", "workflow"} {
+	for _, name := range movedBuiltinCommands {
 		c, ok := lookupCommand(name)
 		if !ok || !c.documented || c.Operator {
 			t.Errorf("%s: registered=%v %+v", name, ok, c)
@@ -475,7 +486,7 @@ func TestCmdRegistryMovedBuiltins(t *testing.T) {
 		if slices.Contains(builtinCommands, name) || slices.Contains(mainCaseLiterals(t), name) {
 			t.Errorf("%s is still routed by main.go", name)
 		}
-		if !strings.Contains(usage, "quartermaster "+name) {
+		if !strings.Contains(usage, "quartermaster "+name) && !slices.Contains(unlistedBuiltinCommands, name) {
 			t.Errorf("%s is not in the usage text", name)
 		}
 		for _, line := range registeredCommands() {
