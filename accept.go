@@ -2716,7 +2716,9 @@ func runVerifier(v VerifierConfig, dir, prompt string) (string, error) {
 
 // scrubVerifierEnv removes inherited worker/session/nested-agent variables so
 // a verifier never attaches to a parent agent session or inherits worker
-// identity/configuration. Auth and repository variables (such as PATH, HOME,
+// identity/configuration, nor a coordinator layer (QUARTERMASTER_LAYER): it
+// serves none, so it must not be fenced as one or read that layer's context
+// view. Auth and repository variables (such as PATH, HOME,
 // the tasks directory, PI_CODING_AGENT_DIR, and provider API keys) stay.
 func scrubVerifierEnv(env []string) []string {
 	out := make([]string, 0, len(env))
@@ -2740,7 +2742,8 @@ func isScrubbedVerifierEnv(k string) bool {
 		"PI_REASONING_LEVEL", "PI_CODING_AGENT_SESSION_DIR",
 		"PI_CODING_AGENT", "PI_EMPHASIS_GUIDANCE",
 		"HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID",
-		"RIPGREP_CONFIG_PATH", "BD_READONLY", envTask, compatEnvTask, "QUARTERMASTER_ROLE", "QUARTERMASTER_AUTORESEARCH_MANIFEST":
+		"RIPGREP_CONFIG_PATH", "BD_READONLY", envTask, compatEnvTask, "QUARTERMASTER_ROLE", "QUARTERMASTER_AUTORESEARCH_MANIFEST",
+		layerEnv, layerEnvLegacy:
 		return true
 	}
 	return false

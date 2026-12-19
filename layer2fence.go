@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 )
@@ -36,24 +38,30 @@ var layer2OperatorCommands = []string{"focus", "board"}
 // dial, which the CLI does as the operator: setting a level (`level N|-
 // ...`), turning autonomy back on, or granting or revoking (which also lifts
 // a breaker). Reading it, checking a step and `autonomy off` are not.
+//
+// It reads args with the flag set `quartermaster autonomy` parses them with
+// (genericflags.go), flags anywhere, so the two agree on what is a
+// positional argument: a value flag's value (`level --by coordinator`) is
+// not a level to set, and a flag ahead of the subcommand (`--probe level 5
+// b-1`) does not hide it. A command line that flag set refuses fails closed
+// here, except a request for help.
 func layer2AutonomyChange(args []string) bool {
-	if len(args) == 0 {
+	_, fs := newGenericFlags("autonomy")
+	fs.SetOutput(io.Discard)
+	pos, err := interspersed(fs, args)
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		return false
+	case err != nil:
+		return true
+	case len(pos) == 0:
 		return false
 	}
-	switch args[0] {
+	switch pos[0] {
 	case "on", "grant", "revoke":
 		return true
 	case "level", "status":
-		for i := 1; i < len(args); i++ {
-			a := args[i]
-			switch {
-			case a == "--for" || a == "-for":
-				i++ // its value
-			case strings.HasPrefix(a, "-") && a != "-":
-			default:
-				return true // a level (or -) to set
-			}
-		}
+		return len(pos) > 1 // a level (or -) to set
 	}
 	return false
 }
@@ -71,7 +79,7 @@ func layer2OperatorFence(cfg Config, getenv func(string) string, args []string) 
 		return fmt.Errorf("%w: `quartermaster %s` acts as %s (%s=%s); %s", errLayer2Operator, args[0], op, layerEnv, layerExec, how)
 	}
 	if args[0] == "autonomy" && layer2AutonomyChange(args[1:]) {
-		return fmt.Errorf("%w: `quartermaster autonomy %s` changes the dial as %s (%s=%s); only %s changes a level, from the desk session; run each step as yourself (--by coordinator, the default) within the level it has", errLayer2Operator, args[1], op, layerEnv, layerExec, op)
+		return fmt.Errorf("%w: `quartermaster %s` changes the dial as %s (%s=%s); only %s changes a level, from the desk session; run each step as yourself (--by coordinator, the default) within the level it has", errLayer2Operator, strings.Join(args, " "), op, layerEnv, layerExec, op)
 	}
 	if len(args) >= 3 && args[0] == "tap" && args[1] == "passkey" && (args[2] == "enroll" || args[2] == "revoke") {
 		return fmt.Errorf("%w: `quartermaster tap passkey %s` is operator-only (%s=%s)", errLayer2Operator, args[2], layerEnv, layerExec)

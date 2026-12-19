@@ -440,7 +440,10 @@ func withoutPiArg(args []string, flag string) []string {
 // coordinatorExecEnv is Layer 2's environment: the supervisor's, less any
 // worker, pane or session identity it inherited, plus the coordinator's
 // Tasks attribution and [agents.pi] env. QUARTERMASTER_COORDINATOR_LAYER
-// tells its tools which layer they serve.
+// tells its tools which layer they serve, so an inherited layer goes too:
+// the desk session is often what starts the supervisor, and a desk layer
+// left beside the exec one would hand Layer 2 the desk context view and
+// make the MCP profiles refuse the conflict.
 func coordinatorExecEnv(cfg Config) []string {
 	backend, backendErr := cfg.resolvedStoreBackend(os.Getenv)
 	pg := backendErr == nil && backend == storeBackendPG
@@ -462,7 +465,8 @@ func coordinatorExecEnv(cfg Config) []string {
 		switch k {
 		case "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL", envTask, compatEnvTask, "QUARTERMASTER_ROLE",
 			"QUARTERMASTER_AUTORESEARCH_MANIFEST", "QUARTERMASTER_EXEC_SOCKET", "QUARTERMASTER_RPC",
-			"QUARTERMASTER_RPC_PARK_FILE", "QUARTERMASTER_RPC_HANDOFF_FILE", deskLaneEnv:
+			"QUARTERMASTER_RPC_PARK_FILE", "QUARTERMASTER_RPC_HANDOFF_FILE", deskLaneEnv,
+			layerEnv, layerEnvLegacy:
 			continue
 		}
 		env = append(env, kv)
@@ -2621,6 +2625,16 @@ func coordinatorExecLeaseHeld() bool {
 	return false
 }
 
+// coordinatorExecSupervisorEnv is the environment the quartermaster-exec
+// supervisor starts with: ours, pinned to our state and config, less the
+// coordinator layer variables. The supervisor serves Layer 2 rather than
+// being it, and whoever happened to start it (the desk session, the ticker,
+// an operator command) must not name its layer; its pi gets the exec layer
+// from coordinatorExecEnv.
+func coordinatorExecSupervisorEnv() []string {
+	return append(withoutLayerEnv(os.Environ()), "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_CONFIG_DIR="+configDir())
+}
+
 // startCoordinatorExec starts a detached supervisor, quartermaster run with
 // argv (the subcommand that calls serveCoordinatorExec), and waits up to wait
 // for its socket to answer. A live supervisor is returned as is, and one
@@ -2647,7 +2661,7 @@ func startCoordinatorExec(argv []string, wait time.Duration) (coordinatorExecSta
 	}
 	defer logf.Close()
 	cmd := exec.Command(bin, argv...)
-	cmd.Env = append(os.Environ(), "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_CONFIG_DIR="+configDir())
+	cmd.Env = coordinatorExecSupervisorEnv()
 	cmd.Stdout, cmd.Stderr = logf, logf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
