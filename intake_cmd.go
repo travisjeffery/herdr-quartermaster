@@ -113,8 +113,8 @@ func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 	if rep.DryRun {
 		head = "intake dry run"
 	}
-	fmt.Fprintf(out, "%s (%s): %s of max_active %d tasks have a live worker; per_pass %d; %d %s\n",
-		head, state, live, rep.MaxActive, rep.PerPass, len(cfg.Intake.Rules), plural(len(cfg.Intake.Rules), "rule"))
+	fmt.Fprintf(out, "%s (%s): %s of max_active %d tasks have a working worker; %s; per_pass %d; %d %s\n",
+		head, state, live, rep.MaxActive, intakeOpenText(rep.Open, rep.MaxOpen), rep.PerPass, len(cfg.Intake.Rules), plural(len(cfg.Intake.Rules), "rule"))
 	if rep.Skipped != "" {
 		fmt.Fprintf(out, "starts nothing: %s\n", rep.Skipped)
 	}
@@ -165,7 +165,11 @@ func intakeStatusCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) er
 		fmt.Fprintln(out, "last pass: none")
 	} else {
 		lp := st.LastPass
-		fmt.Fprintf(out, "last pass: %s, %d live %s\n", lp.At.UTC().Format(time.RFC3339), lp.Live, plural(lp.Live, "worker"))
+		maxActive, maxOpen := lp.MaxActive, lp.MaxOpen
+		if maxActive == 0 { // a record from before max_open
+			maxActive, maxOpen = st.MaxActive, st.MaxOpen
+		}
+		fmt.Fprintf(out, "last pass: %s, %d of max_active %d tasks had a working worker; %s\n", lp.At.UTC().Format(time.RFC3339), lp.Live, maxActive, intakeOpenText(lp.Open, maxOpen))
 		if lp.Skipped != "" {
 			fmt.Fprintf(out, "  started nothing: %s\n", lp.Skipped)
 		} else if len(lp.Started) == 0 {
@@ -188,6 +192,14 @@ func intakeStatusCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) er
 		fmt.Fprintf(out, "  %s  %d %s, %s: %s\n", b.Task, b.Failures, plural(b.Failures, "failure"), when, shortTitle(b.LastError, 120))
 	}
 	return nil
+}
+
+// intakeOpenText is the open intake starts against max_open.
+func intakeOpenText(open, maxOpen int) string {
+	if maxOpen > 0 {
+		return fmt.Sprintf("%d of max_open %d intake starts open", open, maxOpen)
+	}
+	return fmt.Sprintf("%d intake %s open (no max_open)", open, plural(open, "start"))
 }
 
 // `quartermaster intake`, documented in main.go's usage text.

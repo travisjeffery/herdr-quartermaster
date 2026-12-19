@@ -7,7 +7,8 @@ Intake (`[intake]` in `config.toml` + `quartermaster intake`) lets the ticker st
 ```toml
 [intake]
 enabled = true            # default false: no pass runs and no state is written
-max_active = 4            # start nothing while this many tasks have a live worker, however they were started
+max_active = 4            # start nothing while this many tasks have a working worker, however they were started
+max_open = 8              # optional: start nothing while this many tasks intake started are still open
 per_pass = 1              # tasks started per pass
 interval = "5m"           # how often the ticker runs a pass (at least 1m)
 
@@ -44,7 +45,8 @@ The dry run works with `enabled = false` and writes nothing.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `false` | Turns the ticker's pass on. Off, nothing runs and no state is written; the dry run still reports. |
-| `max_active` | int | `4` | A pass starts nothing while this many non-closed tasks have a live worker (any worker on a task, however it was started), and never starts past it. At least 1. |
+| `max_active` | int | `4` | A pass starts nothing while this many non-closed tasks have a **working** worker (however the task was started), and never starts past it. A worker mid-turn or still starting up counts; one at rest (idle, done, blocked at a prompt, parked) does not, so a worker waiting on review, CI or a decision leaves room. At least 1. |
+| `max_open` | int | *(unset: no limit)* | A pass starts nothing while this many non-closed tasks carry intake's `auto-dispatched` label (tasks intake started that are not yet closed), and never starts past it. Bounds how much a quiet stretch can open, whatever the working count. At least 1 when set. |
 | `per_pass` | int | `1` | The most tasks one pass starts. At least 1. |
 | `interval` | string | `"5m"` | Go duration between passes, at least `1m`. |
 
@@ -65,7 +67,7 @@ Rules are tried in order and a task takes the first one it matches. A task that 
 | `agent` | string | role's agent, else `worker_agent` | Worker agent. |
 | `add_labels` | `[]string` | `[]` | Put on the task before it is dispatched. |
 
-A rule needs at least one of `labels`, `repos`, `types` or `max_priority`: one without would match the whole backlog. Config load refuses a rule with no selector, an empty or duplicate name, an unknown key in `[intake]` or a rule, a bad `interval` or `min_age`, `max_active` or `per_pass` below 1, a `repos` entry that is not a `[repos]` key, an unknown `role` or `agent`, and `add_labels` that would change the task's dial class or level or its dispatcher (`next`, `autonomous`, `supervised`, `autonomy:*`, `schedule:*`, `role:*`, `rollout-target:*`) or that are intake's own (`auto-dispatched`, `intake-failed`, `intake:*`).
+A rule needs at least one of `labels`, `repos`, `types` or `max_priority`: one without would match the whole backlog. Config load refuses a rule with no selector, an empty or duplicate name, an unknown key in `[intake]` or a rule, a bad `interval` or `min_age`, `max_active`, `max_open` or `per_pass` below 1, a `repos` entry that is not a `[repos]` key, an unknown `role` or `agent`, and `add_labels` that would change the task's dial class or level or its dispatcher (`next`, `autonomous`, `supervised`, `autonomy:*`, `schedule:*`, `role:*`, `rollout-target:*`) or that are intake's own (`auto-dispatched`, `intake-failed`, `intake:*`).
 
 ## Eligibility
 
@@ -95,7 +97,9 @@ A task the dial refuses is skipped and journaled with the reason (once per reaso
 ## A pass
 
 - **Order:** rule order, then priority, then oldest created.
-- **Capacity:** when the number of tasks with a live worker is at or above `max_active`, or the worker list could not be read in full, the pass starts nothing. Otherwise it starts at most `per_pass` tasks and never more than `max_active` allows. A task the dial refuses does not use up `per_pass`.
+- **Capacity:** the pass starts nothing when the number of tasks whose worker is working is at or above `max_active`, when `max_open` is set and the number of open tasks intake started is at or above it, or when the worker list could not be read in full. Otherwise it starts at most `per_pass` tasks and never more than `max_active` and `max_open` leave room for. A task the dial refuses does not use up `per_pass`. The skip reason names the limit (or both) that was hit.
+- **Working:** a worker counts as working unless it is at rest: idle or done, or blocked at a prompt (a parked native worker shows as blocked). A worker that is still starting up has no settled status yet and counts as working, so a task the last pass started is not taken for free room by the next.
+- **Reporting:** the dry run, `intake run` and `intake status` show both numbers: working of `max_active`, and open intake starts (of `max_open` when it is set). The pass record in `intake.json` keeps the working count under `live`, with `max_active`, `open` and `max_open` beside it.
 - **A start:** the rule's `add_labels`, `auto-dispatched` and `intake:<rule>` go on the task, it is dispatched by `ticker`, and it gets the note `AUTO: [ticker L<n> C<c>] dispatched by intake rule <name> — <why it was eligible>`. That note surfaces in catch-up's "decided without you" and in the digest like any other `AUTO:` step. The coordinator never dispatches an `auto-dispatched` task a second time.
 - **Failure:** if the labels or the dispatch fail, the labels intake added are taken off again and the task is skipped for an hour. After three failures it is labelled `intake-failed` and one `intake_failed` inbox item is raised for the coordinator; intake leaves the task alone until the label is removed. A dispatch refused by the dial is a denial, not a failure.
 
