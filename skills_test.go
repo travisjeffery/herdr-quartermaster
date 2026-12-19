@@ -20,6 +20,10 @@ func TestWriteBakedSkillsWritesCouncilAndGuidesPointAtIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The council checks quota in the machine-readable form router status has.
+	if !strings.Contains(string(want), "quartermaster router status --json") {
+		t.Error("council skill does not check quota with router status --json")
+	}
 	if string(got) != string(want) || !strings.HasPrefix(string(got), "---\nname: council\n") {
 		t.Fatalf("written council skill does not match the embedded one:\n%s", got)
 	}

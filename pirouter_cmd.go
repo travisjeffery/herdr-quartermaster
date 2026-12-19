@@ -17,9 +17,9 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-const routerUsage = "usage: quartermaster router [status|sync|set worker|coordinator <model>...]"
+const routerUsage = "usage: quartermaster router [status [--json]|sync|set worker|coordinator <model>...]"
 
-func routerCmd(cfg Config, pos []string, out io.Writer) error {
+func routerCmd(cfg Config, pos []string, asJSON bool, out io.Writer) error {
 	sub := "status"
 	var args []string
 	if len(pos) > 0 {
@@ -28,7 +28,10 @@ func routerCmd(cfg Config, pos []string, out io.Writer) error {
 	switch sub {
 	case "status":
 		if len(args) != 0 {
-			return errors.New("usage: quartermaster router [status]")
+			return errors.New("usage: quartermaster router [status] [--json]")
+		}
+		if asJSON {
+			return routerStatusJSON(cfg, time.Now(), out)
 		}
 		return routerStatus(cfg, time.Now(), out)
 	case "sync":
@@ -84,6 +87,131 @@ func routerStatus(cfg Config, now time.Time, out io.Writer) error {
 	quotaPath := piQuotaSnapshotPath()
 	writeQuotaStatus(quotaPath, time.Duration(rc.QuotaMaxAgeSecs)*time.Second, now, out)
 	return nil
+}
+
+// routerStatusDoc is `quartermaster router status --json`.
+type routerStatusDoc struct {
+	WorkerModels      []string                          `json:"worker_models"`
+	CoordinatorModels []string                          `json:"coordinator_models"`
+	ThresholdPct      float64                           `json:"threshold_pct"`
+	RecoverPct        float64                           `json:"recover_pct"`
+	Providers         map[string]piRouterProviderConfig `json:"providers,omitempty"`
+	RouterJSON        routerFileStatus                  `json:"router_json"`
+	Quota             routerQuotaStatus                 `json:"quota"`
+}
+
+type routerFileStatus struct {
+	Path  string `json:"path"`
+	State string `json:"state"`
+}
+
+type routerQuotaStatus struct {
+	Path      string                `json:"path"`
+	State     string                `json:"state"` // ok, missing, unreadable, invalid
+	UpdatedAt *time.Time            `json:"updated_at,omitempty"`
+	Providers []routerQuotaProvider `json:"providers"`
+}
+
+// routerQuotaProvider is one provider's reading. State is fresh, stale,
+// no_reading or invalid; only a fresh reading carries headroom. Available is
+// false only when a fresh reading is at or below the provider's switch
+// threshold: without one, nothing says the provider is spent.
+type routerQuotaProvider struct {
+	Name          string     `json:"name"`
+	State         string     `json:"state"`
+	HeadroomPct   *float64   `json:"headroom_pct,omitempty"`
+	At            *time.Time `json:"at,omitempty"`
+	TightResetsAt *time.Time `json:"tight_resets_at,omitempty"`
+	ThresholdPct  float64    `json:"threshold_pct"`
+	Available     bool       `json:"available"`
+}
+
+func routerStatusJSON(cfg Config, now time.Time, out io.Writer) error {
+	rc := cfg.routerConfig()
+	routerPath := piRouterConfigPath()
+	doc := routerStatusDoc{
+		WorkerModels:      rc.WorkerModels,
+		CoordinatorModels: rc.CoordinatorModels,
+		ThresholdPct:      rc.ThresholdPct,
+		RecoverPct:        rc.RecoverPct,
+		Providers:         rc.Providers,
+		RouterJSON:        routerFileStatus{Path: routerPath, State: routerSyncState(rc, routerPath)},
+		Quota:             readRouterQuota(rc, piQuotaSnapshotPath(), now),
+	}
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "%s\n", b)
+	return err
+}
+
+// readRouterQuota reads quota.json the way writeQuotaStatus prints it.
+func readRouterQuota(rc piRouterConfig, quotaPath string, now time.Time) routerQuotaStatus {
+	st := routerQuotaStatus{Path: quotaPath, State: "ok", Providers: []routerQuotaProvider{}}
+	b, err := os.ReadFile(quotaPath)
+	if err != nil {
+		st.State = "unreadable"
+		if errors.Is(err, fs.ErrNotExist) {
+			st.State = "missing"
+		}
+		return st
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		st.State = "invalid"
+		return st
+	}
+	if g, ok := raw["generated_at"]; ok {
+		var genAt time.Time
+		if json.Unmarshal(g, &genAt) == nil && !genAt.IsZero() {
+			st.UpdatedAt = &genAt
+		}
+	}
+	keys := []string{"antigravity", "claude", "openai"}
+	var extra []string
+	for k := range raw {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" || lk == "generated_at" || slices.Contains(keys, lk) {
+			continue
+		}
+		extra = append(extra, k)
+	}
+	slices.Sort(extra)
+	keys = append(keys, extra...)
+	maxAge := time.Duration(rc.QuotaMaxAgeSecs) * time.Second
+	for _, k := range keys {
+		// The quota name's own [agents.pi.router_providers] entry, else the
+		// router's aliases for it (anthropic for claude, openai-codex for
+		// openai), else the global threshold.
+		threshold := routerThresholdFor(rc, k)
+		if p, ok := rc.Providers[k]; ok {
+			threshold = p.ThresholdPct
+		}
+		r := routerQuotaProvider{Name: k, ThresholdPct: threshold, Available: true}
+		val, ok := raw[k]
+		switch {
+		case !ok || len(bytes.TrimSpace(val)) == 0 || string(bytes.TrimSpace(val)) == "null":
+			r.State = "no_reading"
+		default:
+			var p quotaSnapshotProvider
+			if err := json.Unmarshal(val, &p); err != nil || p.At.IsZero() {
+				r.State = "invalid"
+				break
+			}
+			at := p.At
+			r.At, r.TightResetsAt = &at, p.TightResetsAt
+			age := now.Sub(p.At)
+			if p.Fresh && p.HeadroomPct != nil && age <= maxAge && age >= -5*time.Minute {
+				r.State, r.HeadroomPct = "fresh", p.HeadroomPct
+				r.Available = *p.HeadroomPct > threshold
+			} else {
+				r.State = "stale"
+			}
+		}
+		st.Providers = append(st.Providers, r)
+	}
+	return st
 }
 
 func routerSyncState(want piRouterConfig, path string) string {
@@ -746,10 +874,10 @@ func scanTOMLValueEnd(src string, start int) int {
 func init() {
 	registerCommand(registeredCommand{Name: "router", documented: true, Run: func(env commandEnv, args []string) error {
 		cfg := env.Cfg
-		_, _, pos, err := parseGenericFlags(env.Name, args)
+		g, _, pos, err := parseGenericFlags(env.Name, args)
 		if err != nil {
 			return err
 		}
-		return routerCmd(cfg, pos, os.Stdout)
+		return routerCmd(cfg, pos, *g.jsonFlag, os.Stdout)
 	}})
 }
