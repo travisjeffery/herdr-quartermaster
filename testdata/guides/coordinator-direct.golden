@@ -57,8 +57,8 @@ value   := [^ \t\r\n]+             ; single token, never quoted
 |---|---|---|
 | `req` | always | echoed `<id>`, or `-` if none |
 | `state` | always | `done` · `blocked` · `needs_tj` (`blocked` = tool/precondition; `needs_tj` = operator decision) |
-| `task` | always | acted task; repeat it as `bead`, same value, while old readers run |
-| `task_status` | always | freshly read status (`open`, `in_progress`, `needs_me`, `blocked`, `closed`, …) |
+| `task` | always | acted task, also as `bead` |
+| `task_status` | always | fresh status, also as the old key |
 | `pr` | PR exists | PR URL |
 | `pr_state` | PR exists | `open` · `merged` · `closed` · `draft` |
 | `checks` | PR actions | `pass` · `fail` · `pending` |

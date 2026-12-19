@@ -401,3 +401,10 @@ test('a held question says when its batch goes', () => {
   assert.equal(m.describeHeld(undefined, clock), '');
   assert.equal(m.describeHeld('not a time', clock), '');
 });
+
+test('a snapshot naming tasks only under the new key reads the same', () => {
+  const m = load();
+  const renamed = JSON.parse(JSON.stringify(snap).replaceAll('"bead":', '"task":'));
+  assert.deepEqual(m.autonomyByTask(renamed), m.autonomyByTask(snap));
+  assert.deepEqual(m.workGroups(renamed), m.workGroups(snap));
+});

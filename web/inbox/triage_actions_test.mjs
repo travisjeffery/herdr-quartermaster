@@ -450,7 +450,7 @@ test('inline Close requires reason + explicit Confirm Close on #stale-triage & #
   qConfirm.click();
   await flushMicrotasks();
   assert.equal(requests.length, 2);
-  assert.deepEqual(requests[1].body, { bead: 'q-2', reason: 'No longer needed' });
+  assert.deepEqual(requests[1].body, { task: 'q-2', bead: 'q-2', reason: 'No longer needed' });
   assert.equal(ctrl.hasOpenClose(), false);
   assert.equal(closedEvents.length, 1);
   assert.equal(closedEvents[0].bead, 'q-2');
@@ -612,7 +612,7 @@ test('self-host WebAuthn inline Close requests target-bound assertion options an
   assert.equal(credGetCalls, 1);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/desk/close/assertion/options');
-  assert.deepEqual(calls[0].body, { bead: 'wa-close-1', reason: 'Superseded by PR #99' });
+  assert.deepEqual(calls[0].body, { task: 'wa-close-1', bead: 'wa-close-1', reason: 'Superseded by PR #99' });
   assert.equal(ctrl.hasOpenClose(), true);
 
   // Second attempt: passkey succeeds and posts signed assertion to /desk/close.

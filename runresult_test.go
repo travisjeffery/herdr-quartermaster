@@ -256,10 +256,12 @@ func TestCoordinatorReplyRecordsResult(t *testing.T) {
 	if got.Summary != got.Result.Summary || got.State != DelegationDone || !slices.Equal(got.Tasks, want.Tasks) || !got.Notified {
 		t.Fatalf("desk status = %s", raw)
 	}
-	// The result is what was sent, field for field (less "v").
+	// The result is what was sent, field for field (less "v", plus the
+	// task list under its new name).
 	var sent, back map[string]any
 	_ = json.Unmarshal([]byte(validResult), &sent)
 	delete(sent, "v")
+	sent["tasks"] = sent["beads"]
 	b, _ := json.Marshal(got.Result)
 	_ = json.Unmarshal(b, &back)
 	if !reflect.DeepEqual(sent, back) {
