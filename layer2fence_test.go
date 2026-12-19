@@ -187,6 +187,31 @@ func TestLayerEnvDoesNotLeakIntoWorkersOrTheTicker(t *testing.T) {
 	}
 }
 
+// The desk session is often what starts quartermaster-exec, so neither the
+// supervisor nor Layer 2's pi may inherit its layer: the supervisor serves
+// no layer itself, and pi's only layer is the exec one pinned for it, or it
+// would read the desk context view and the MCP profiles would refuse the
+// conflict between the two spellings.
+func TestDeskLayerDoesNotReachCoordinatorExec(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	t.Setenv(layerEnv, layerDesk)
+	t.Setenv(layerEnvLegacy, layerDesk)
+	for _, kv := range coordinatorExecSupervisorEnv() {
+		if k, _, _ := strings.Cut(kv, "="); k == layerEnv || k == layerEnvLegacy {
+			t.Errorf("exec supervisor env carries %s", kv)
+		}
+	}
+	var layers []string
+	for _, kv := range coordinatorExecEnv(Config{}) {
+		if k, _, _ := strings.Cut(kv, "="); k == layerEnv || k == layerEnvLegacy {
+			layers = append(layers, kv)
+		}
+	}
+	if want := []string{layerEnvLegacy + "=" + layerExec}; !slices.Equal(layers, want) {
+		t.Errorf("Layer 2 env layers = %q, want %q", layers, want)
+	}
+}
+
 // Each herdr CLI process gets our environment less the layer variables,
 // pinned to the socket when there is one.
 func TestHerdrClientEnv(t *testing.T) {
