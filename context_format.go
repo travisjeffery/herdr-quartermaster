@@ -202,6 +202,9 @@ type contextThread struct {
 	Watches       string     `json:"watches,omitempty"`
 	Clocks        string     `json:"clocks,omitempty"`
 	NoAgentKind   string     `json:"no_agent_kind,omitempty"`
+	// HeldUntil is when a routine question held for a decision batch goes
+	// out in one ([decisions] batch_at, decision_batch.go).
+	HeldUntil *time.Time `json:"held_until,omitempty"`
 
 	Folded bool     `json:"folded,omitempty"`
 	Count  int      `json:"count,omitempty"`
@@ -543,6 +546,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 				})
 			}
 		}
+		markContextHeld(cfg.Decisions, items, threads, now) // decision_batch.go
 		if opts.Compact && noAgentCount > 0 {
 			items = append(items, contextThread{
 				Group:  groupKey(GroupNoAgent),
@@ -1231,6 +1235,9 @@ func renderThreadsText(doc *contextDoc) string {
 			if t.Parked {
 				line += " · parked"
 			}
+			if t.HeldUntil != nil {
+				line += " · " + heldUntilLabel(*t.HeldUntil, doc.now)
+			}
 			if t.PR != nil {
 				line += " · PR#" + strconv.Itoa(t.PR.Number)
 			}
@@ -1255,6 +1262,9 @@ func renderThreadsText(doc *contextDoc) string {
 			}
 		} else if t.Question != "" {
 			fmt.Fprintf(&s, "  question: %s\n", t.Question)
+		}
+		if t.HeldUntil != nil {
+			fmt.Fprintf(&s, "  %s (decision batch)\n", heldUntilLabel(*t.HeldUntil, doc.now))
 		}
 		if t.PR != nil && t.PR.URL != "" {
 			fmt.Fprintf(&s, "  %s\n", t.PR.URL)

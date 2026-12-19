@@ -1088,10 +1088,11 @@ func (t Ticker) once(st *TickerState) error {
 	threads, allBeads, agents, agentsComplete, freshPRs, knownPRs, ghRefreshed, err := t.gatherAll(st, now)
 	if err != nil {
 		if threads != nil { // canonical Beads read succeeded; agents are unknown
-			if notifyErr := reconcileDesktopWith(threads, nil, t.cfg.Desktop, now, submitDesktopMessage); notifyErr != nil {
+			pushThreads := decisionBatchPushable(t.cfg, threads) // decision_batch.go: held questions wait for their batch
+			if notifyErr := reconcileDesktopWith(pushThreads, nil, t.cfg.Desktop, now, submitDesktopMessage); notifyErr != nil {
 				t.log.Printf("desktop notifications: %v", notifyErr)
 			}
-			t.reconcileNotify(threads, nil, now)
+			t.reconcileNotify(pushThreads, nil, now)
 		}
 		return err
 	}
@@ -1254,10 +1255,11 @@ func (t Ticker) once(st *TickerState) error {
 	if err := reconcileInbox(alertThreads, t.beads.Show); err != nil {
 		t.log.Printf("inbox reconciliation: %v", err)
 	}
-	if err := reconcileDesktopWith(alertThreads, desktopMilestones, t.cfg.Desktop, now, submitDesktopMessage); err != nil {
+	pushThreads := decisionBatchPushable(t.cfg, alertThreads) // decision_batch.go: held questions wait for their batch
+	if err := reconcileDesktopWith(pushThreads, desktopMilestones, t.cfg.Desktop, now, submitDesktopMessage); err != nil {
 		t.log.Printf("desktop notifications: %v", err)
 	}
-	t.reconcileNotify(alertThreads, desktopMilestones, now)
+	t.reconcileNotify(pushThreads, desktopMilestones, now)
 	watchOutcomes := t.checkWatches(threads, agents, now)
 	if coord, ok := agents[t.cfg.CoordinatorName]; ok {
 		inbox, _ := readInbox()

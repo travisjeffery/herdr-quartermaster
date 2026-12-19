@@ -55,6 +55,13 @@ type DecisionsConfig struct {
 	DeadlineHours int `toml:"deadline_hours"`
 	// OnTimeout is what it does: "park" (default) or "recommend".
 	OnTimeout string `toml:"on_timeout"`
+	// BatchAt lists local wall-clock HH:MM times at which routine needs_me
+	// questions are delivered together (decision_batch.go); empty (the
+	// default) pushes each question as it is asked.
+	BatchAt []string `toml:"batch_at"`
+	// BatchMaxClass is the highest class a batch holds, 0..7 (default 7);
+	// a higher class pushes at once.
+	BatchMaxClass *int `toml:"batch_max_class"`
 }
 
 func (d DecisionsConfig) enabled() bool { return d.DeadlineHours > 0 }
@@ -79,7 +86,7 @@ func (d DecisionsConfig) validate() error {
 	default:
 		return fmt.Errorf("[decisions] on_timeout %q must be %q or %q", d.OnTimeout, decisionTimeoutPark, decisionTimeoutRecommend)
 	}
-	return nil
+	return d.validateBatch() // decision_batch.go
 }
 
 // decisionDeadlineKinds are the decisions a deadline covers: needs_me
