@@ -257,7 +257,7 @@ function hasArgvFlag(flagName: string): boolean {
 }
 
 function defaultWorkerTask(): string {
-  const envTask = (process.env.QUARTERMASTER_BEAD || "").trim();
+  const envTask = (process.env.QUARTERMASTER_TASK || process.env.QUARTERMASTER_BEAD || "").trim();
   if (envTask) return envTask;
   const sessionId = argvFlagValue("--session-id");
   if (sessionId && taskNamePattern.test(sessionId)) return sessionId;
@@ -267,7 +267,7 @@ function defaultWorkerTask(): string {
 function resolveWorkerTask(explicit: unknown): string {
   const task = typeof explicit === "string" && explicit.trim() !== "" ? explicit.trim() : defaultWorkerTask();
   if (!task) {
-    throw new Error("no task id: set QUARTERMASTER_BEAD or pass an explicit task argument");
+    throw new Error("no task id: set QUARTERMASTER_TASK or pass an explicit task argument");
   }
   if (!taskNamePattern.test(task)) {
     throw new Error("invalid task id: " + task);
@@ -337,7 +337,8 @@ function registerWorkerCardTools(pi: any) {
     parameters: {
       type: "object",
       properties: {
-        bead: { type: "string", description: "Task ID (optional when QUARTERMASTER_BEAD is set)" },
+        task: { type: "string", description: "Task ID (optional when QUARTERMASTER_TASK is set)" },
+        bead: { type: "string", description: "Old name of task" },
         question: { type: "string", description: "Short question line" },
         details: { type: "string", description: "Optional extra context" },
         options: {
@@ -402,7 +403,7 @@ function registerWorkerCardTools(pi: any) {
       additionalProperties: false,
     },
     async execute(_toolCallId: string, params: any) {
-      const task = resolveWorkerTask(params?.bead);
+      const task = resolveWorkerTask(params?.task ?? params?.bead);
       const question = typeof params?.question === "string" ? params.question.trim() : "";
       if (!question) throw new Error("ask_user: question is required");
       if (!Array.isArray(params?.options) || params.options.length < 2 || params.options.length > 9) {
@@ -464,6 +465,7 @@ function registerWorkerCardTools(pi: any) {
       }
       const card = runQuartermasterCard(cliArgs, payload);
       pi.appendEntry("quartermaster.ask_user", {
+        task,
         bead: task,
         hash: card.hash,
         class: card.class,
@@ -503,7 +505,8 @@ function registerWorkerCardTools(pi: any) {
     parameters: {
       type: "object",
       properties: {
-        bead: { type: "string", description: "Task ID (optional when QUARTERMASTER_BEAD is set)" },
+        task: { type: "string", description: "Task ID (optional when QUARTERMASTER_TASK is set)" },
+        bead: { type: "string", description: "Old name of task" },
         phase: { type: "string", description: "Short milestone phase identifier (e.g. pr_opened, merged, applied, verified)" },
         status: {
           type: "string",
@@ -527,7 +530,7 @@ function registerWorkerCardTools(pi: any) {
       additionalProperties: false,
     },
     async execute(_toolCallId: string, params: any) {
-      const task = resolveWorkerTask(params?.bead);
+      const task = resolveWorkerTask(params?.task ?? params?.bead);
       const phase = typeof params?.phase === "string" ? params.phase.trim() : "";
       const summary = typeof params?.summary === "string" ? params.summary.trim() : "";
       if (!phase) throw new Error("report_milestone: phase is required");
@@ -542,6 +545,7 @@ function registerWorkerCardTools(pi: any) {
       }
       const rec = runQuartermasterCard(["card", "milestone", task, "--file", "-", "--json"], payload);
       pi.appendEntry("quartermaster.milestone", {
+        task,
         bead: task,
         phase: rec.phase,
         status: rec.status,
@@ -759,7 +763,7 @@ export default function (pi) {
   });
 
   pi.on("session_compact", () => {
-    if (!process.env.QUARTERMASTER_BEAD && !process.env.BEADS_ACTOR) return;
+    if (!process.env.QUARTERMASTER_TASK && !process.env.QUARTERMASTER_BEAD && !process.env.BEADS_ACTOR) return;
     // The desk session works no task: its guide (AGENTS.md, in the system
     // prompt) outlives a compaction, and the task workflow would only set it
     // claiming tasks and searching memories on every prompt.

@@ -1069,7 +1069,7 @@ type agySidecarProc struct {
 	StartTicks       uint64
 	Age              time.Duration
 	GeminiDir        string
-	Task             string // QUARTERMASTER_BEAD from process environ
+	Task             string // QUARTERMASTER_TASK (or the old QUARTERMASTER_BEAD) from process environ
 	Role             string // QUARTERMASTER_ROLE from process environ
 	CoordinatorLayer string // QUARTERMASTER_LAYER or legacy QUARTERMASTER_COORDINATOR_LAYER
 	RPCWorker        bool   // QUARTERMASTER_RPC / QUARTERMASTER_RPC_PARK_FILE / QUARTERMASTER_RPC_HANDOFF_FILE
@@ -1341,7 +1341,7 @@ type sidecarPlanInput struct {
 
 // planSidecarReaps selects stale or orphaned `agy acp --gemini-dir` worker
 // sidecar PIDs to terminate with SIGTERM. It strictly preserves coordinator,
-// desk, quartermaster-exec, interactive agy/pi sessions (no QUARTERMASTER_BEAD),
+// desk, quartermaster-exec, interactive agy/pi sessions (no QUARTERMASTER_TASK),
 // the caller's own process/pane, native pi-rpc workers, headless inbox runners,
 // read-only verifiers, focused panes, refused panes, and any active working,
 // blocked-at-prompt, in-review, ready-to-merge, checks-failing, or rolling-out
@@ -1714,7 +1714,7 @@ func readProcOneAgySidecar(procRoot string, pid int, ownUID int, uptimeSec float
 		StartTicks:       startTicks,
 		Age:              age,
 		GeminiDir:        geminiDir,
-		Task:             strings.TrimSpace(envMap[compatEnvTask]),
+		Task:             workerTaskEnv(func(k string) string { return envMap[k] }),
 		Role:             strings.TrimSpace(envMap["QUARTERMASTER_ROLE"]),
 		CoordinatorLayer: coordLayer,
 		RPCWorker:        rpcWorker,

@@ -1462,7 +1462,7 @@ func isAutoresearchShimContext(getenv func(string) string) bool {
 	if strings.TrimSpace(getenv("QUARTERMASTER_AUTORESEARCH_MANIFEST")) != "" {
 		return true
 	}
-	if id := strings.TrimSpace(getenv(compatEnvTask)); id != "" {
+	if id := workerTaskEnv(getenv); id != "" {
 		if _, ok := hasAutoresearchManifest(id); ok {
 			return true
 		}

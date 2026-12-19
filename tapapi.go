@@ -579,6 +579,9 @@ func parseTapV1Query(rawQuery string, allowed ...string) (map[string]string, err
 	for _, k := range allowed {
 		allowSet[k] = true
 	}
+	if allowSet[compatTaskKey] {
+		allowSet[taskKey] = true // the new name for the task filter (issue 434, B1)
+	}
 	keys := make([]string, 0, len(vals))
 	for k := range vals {
 		keys = append(keys, k)
@@ -594,6 +597,10 @@ func parseTapV1Query(rawQuery string, allowed ...string) (map[string]string, err
 				"duplicate query parameter %q", k)
 		}
 		out[k] = vals[k][0]
+	}
+	if v, ok := out[taskKey]; ok && allowSet[compatTaskKey] {
+		out[compatTaskKey] = v // the new name wins
+		delete(out, taskKey)
 	}
 	return out, nil
 }

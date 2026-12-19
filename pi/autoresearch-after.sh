@@ -10,7 +10,7 @@
 #     plateau (discard / crash / checks_failed) is reached.
 #
 # Environment variables (optional):
-#   QUARTERMASTER_BEAD                 Task ID for card milestone / ask calls.
+#   QUARTERMASTER_TASK                 Task ID for card milestone / ask calls.
 #   QUARTERMASTER_BIN                  Path to quartermaster binary (default: quartermaster).
 #   QUARTERMASTER_AUTORESEARCH_MANIFEST Path to pinned manifest.json for max_iterations.
 #   QM_AUTORESEARCH_MIN_WIN_PCT        Minimum % improvement to emit milestone (default: 2.0).
@@ -448,7 +448,7 @@ def main():
         plateau_runs = 6
     ask_on_stop = (os.environ.get("QM_AUTORESEARCH_ASK_ON_STOP", "1").strip() != "0")
 
-    task = (os.environ.get("QUARTERMASTER_BEAD") or "").strip()
+    task = (os.environ.get("QUARTERMASTER_TASK") or os.environ.get("QUARTERMASTER_BEAD") or "").strip()
     qm_bin = (os.environ.get("QUARTERMASTER_BIN") or "quartermaster").strip() or "quartermaster"
 
     # 1. Emit milestone on baseline keep or significant improvement keep.

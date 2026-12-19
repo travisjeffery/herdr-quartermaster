@@ -21,7 +21,7 @@ router below needs pi 1.6 (virtual models).
 | needs_me wake check | Read from the session file: a prompt after the worker settled resumes the task, pi waking itself doesn't (below). |
 | Finished turns | The id of the session's last turn-ending assistant entry is kept in the ticker's snapshot; a new id is a finished turn even if no pass saw the agent working, and an `error` or `aborted` turn is reported as `stopped on error: <message>`. On a transient ACP stall error (such as `ACP stalled for 5m with no output`), the ticker automatically nudges an active `in_progress` worker up to `[stall_retry] max_retries` times (default `2`, with exponential `backoff_seconds` starting at `30s`), recording each retry in `journal.jsonl` and a task note, resetting after a healthy turn, and escalating to the inbox once the retry cap is exhausted. Tasks that are `needs_me`, `blocked`, `closed`, on job `HOLD`, or at an approval prompt are never auto-retried. |
 | Guards | quartermaster's pi extension, loaded into every pi it starts (below). |
-| Structured cards | Worker sessions (`QUARTERMASTER_BEAD` / `--quartermaster-control`, never the coordinator) get `ask_user` and `report_milestone` tools backed by `quartermaster card` ([structured cards](cards.md)). |
+| Structured cards | Worker sessions (`QUARTERMASTER_TASK` / `--quartermaster-control`, never the coordinator) get `ask_user` and `report_milestone` tools backed by `quartermaster card` ([structured cards](cards.md)). |
 | Close verifier | Default remains `claude -p`. Opt in separately to the [filesystem-only pi verifier](pi-verifier.md) with `[verifier] backend = "pi"`. |
 
 ## Quota routing: the auto models
@@ -251,7 +251,7 @@ passed with `-e`):
   blocks `gh pr create` / `git push` until `.auto/` and `autoresearch.*`
   artifacts are stripped from the branch diff (see [docs/roles.md](roles.md)).
 - **Structured worker tools (`ask_user`, `report_milestone`).** When the
-  extension loads in a worker session (`QUARTERMASTER_BEAD`, `--session-id`, or
+  extension loads in a worker session (`QUARTERMASTER_TASK`, `--session-id`, or
   `--quartermaster-control`, and never the coordinator) and `pi.registerTool`
   is available, it registers two first-class tools backed by `quartermaster card`:
   - `ask_user`: accepts structured `{ question, details?, options, class,

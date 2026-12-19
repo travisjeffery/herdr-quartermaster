@@ -305,7 +305,7 @@ func TestDeskGuide(t *testing.T) {
 		"quartermaster answer <task> <choice> --expect <hash> [--question] --by tj",
 		"quartermaster autonomy level",
 		"quartermaster close <task>",
-		"quartermaster desk ask \"<goal>\" --wait [--bead <id>] [--key <k>]",
+		"quartermaster desk ask \"<goal>\" --wait [--task <id>] [--key <k>]",
 		"on exit 6 run `quartermaster desk wait <id>`",
 		"No sleep or status loops.",
 		"quartermaster desk status",

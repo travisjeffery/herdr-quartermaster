@@ -16,7 +16,7 @@ Each task's cards live in a private directory (`0700` dir, `0600` files) under t
 ```json
 {
   "version": 1,
-  "bead": "task-1",
+  "task": "task-1",
   "created_at": "2026-11-24T00:00:00Z",
   "hash": "a1b2c3d4",
   "question": "Roll out to one region first or all regions?",
@@ -55,7 +55,7 @@ Each task's cards live in a private directory (`0700` dir, `0600` files) under t
 {
   "version": 1,
   "at": "2026-11-24T00:00:00Z",
-  "bead": "task-1",
+  "task": "task-1",
   "phase": "pr_opened",
   "status": "ok",
   "summary": "Opened PR #42",

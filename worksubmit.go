@@ -19,6 +19,7 @@ import (
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Unified local CLI bounded write path (quartermaster work submit / cancel)
@@ -436,11 +437,11 @@ func DeriveWorkCaller(_ Config, getenv func(string) string) (WorkCaller, error) 
 			Role:        role,
 		}, nil
 	}
-	if task := get(compatEnvTask); task != "" {
+	if task := workerTaskEnv(get); task != "" {
 		if !taskName.MatchString(task) {
 			return WorkCaller{}, qmpErr(qmpNotAuthorized,
 				map[string]any{"reason": compatInvalidWorkerTaskEnv},
-				"invalid QUARTERMASTER_BEAD in environment")
+				"invalid QUARTERMASTER_TASK in environment")
 		}
 		return WorkCaller{
 			PrincipalID: "worker:" + task,
@@ -771,6 +772,7 @@ func DecodeWorkSubmitRequestJSON(raw []byte) (WorkSubmitRequest, error) {
 		Kind:           strings.TrimSpace(kind),
 	}
 
+	compatjson.PreferNewInMap(payload, compatjson.Pair{Old: compatTaskKey, New: taskKey})
 	switch req.Kind {
 	case WorkRunKindGoal:
 		if err := checkAllowedObjectFields(payload, "payload", []string{"kind", "goal", compatTaskKey}); err != nil {
@@ -1074,6 +1076,7 @@ func workCanonicalPayloadDigest(payload any) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	b = compatjson.OldView(b) // a digest must not move when keys gain a second name (issue 434, B1)
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	var v any

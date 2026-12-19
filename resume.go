@@ -420,7 +420,7 @@ func resumeOneWithBackend(cfg Config, h Herdr, r Resumable, kindFlag, backend st
 		}
 	}
 	text := resumePrompt(id)
-	env := cfg.agentEnv(kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
+	env := cfg.agentEnv(kind) + " " + taskEnvShell(id)
 	if role.Name != roleImplementer {
 		env += " QUARTERMASTER_ROLE=" + shellQuote(role.Name)
 	}

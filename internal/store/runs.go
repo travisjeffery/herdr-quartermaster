@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Shared run lifecycle states (delegations and coordinator jobs).
@@ -339,6 +340,7 @@ func runResultFieldMap(r RunResult) (map[string]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	b = compatjson.OldView(b) // fields keep their old names here, so a changed-field list does not double
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err
@@ -377,6 +379,7 @@ func RunResultEqual(a, b RunResult) bool {
 // normalizing the result, computing the changed top-level fields, and stripping
 // any Verified entries whose top-level field changed (matching runresult.go:amendRunResult).
 func AmendRunResult(base RunResult, patch map[string]json.RawMessage) (RunResult, []string, error) {
+	compatjson.PreferNewInMap(patch, compatjson.PairsOf[RunResult]()...)
 	if _, ok := patch["verified"]; ok {
 		return RunResult{}, nil, NewCodedError("invalid_result", ErrInvalidInput, false,
 			map[string]any{"floor": runFloorVerified, "floors": []string{runFloorVerified}, "field": "verified"},

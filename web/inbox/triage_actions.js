@@ -55,6 +55,7 @@
 
   const buildCloseRequestPayload = ({ bead: task, reason, challengeId, assertion } = {}) => {
     const payload = {
+      task: cleanText(task),
       bead: cleanText(task),
       reason: typeof reason === 'string' ? reason : '',
     };
@@ -478,7 +479,7 @@
       entry.statusTone = '';
       syncEntry(entry);
 
-      const optRes = await postJSON('/desk/close/assertion/options', { bead: task, reason });
+      const optRes = await postJSON('/desk/close/assertion/options', { task, bead: task, reason });
       if (optRes.status === 401) {
         const err = new Error('Passkey session locked (401) — reload to unlock.');
         err.unauthorized = true;

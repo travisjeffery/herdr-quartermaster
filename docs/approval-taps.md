@@ -116,7 +116,7 @@ Clients on an allowed tailnet device can mint fresh, 15-minute one-time
 `/tap/<token>` links on demand for one task at a live approval prompt or live
 `needs_me` question (with or without an `OPTIONS:` block):
 
-- **`GET /tap-links/<task>`** returns JSON (`bead`, `kind`, `question`,
+- **`GET /tap-links/<task>`** returns JSON (`task`, `kind`, `question`,
   `expires`, `links`, plus `free_text: {url, max_chars}` for `needs_me`
   questions) with `Cache-Control: no-store`.
 - Every call mints fresh nonces without invalidating earlier sets; the one-use
@@ -171,7 +171,7 @@ managing shared bearer tokens:
       "inbox_url": "http://host.example-tailnet.ts.net:8642/inbox",
       "items": [
         {
-          "bead": "task-12",
+          "task": "task-12",
           "reason": "needs_me",
           "summary": "Approve staging rollout?",
           "class": 6
@@ -275,7 +275,7 @@ creation, and zero confirmation nonce minting. Every response carries
   (including `actor`, `by`, `since`, `projection`, `diagnostic`) fail with
   `400 invalid_request`.
 - **Available read-only routes (`GET` only; `405` with `Allow: GET` on other methods):**
-  - `GET /v1/runs` (`?bead=&state=&kind=&active=&limit=&cursor=`): keyset-paginated
+  - `GET /v1/runs` (`?task=&state=&kind=&active=&limit=&cursor=`): keyset-paginated
     (`limit <= 100`) minimal projection over `<state>/delegations/` and
     `<state>/jobs/` with `authority_grade: "local_store"` and confidential
     `cur1.*` pagination cursors.
@@ -285,7 +285,7 @@ creation, and zero confirmation nonce minting. Every response carries
     before any storage read. Corrupt store records fail closed with `503
     unavailable` (`code: "corrupt_record"`, never coercing state or exposing
     counts/paths).
-  - `GET /v1/events` (`?cursor=&kinds=&audience=&bead=&limit=&wait=<=25s`):
+  - `GET /v1/events` (`?cursor=&kinds=&audience=&task=&limit=&wait=<=25s`):
     confidential `cur1.*` polling and bounded long-poll over the sequenced event
     log, plus `Accept: text/event-stream` (`Last-Event-ID: cur1.*`) SSE wakeup
     hints. SSE is a non-durable wakeup hint only; clients resume from their last
@@ -307,7 +307,7 @@ creation, and zero confirmation nonce minting. Every response carries
     decision's ID, kind, class, state and who answered: never the question
     or the answer text. They carry no answer receipt, so a suspended worker
     never resumes on one.
-  - `GET /v1/decisions` (`?bead=&state=&limit=&cursor=`) and
+  - `GET /v1/decisions` (`?task=&state=&limit=&cursor=`) and
     `GET /v1/decisions/{id}` (`dec-<12hex>` only): strictly read-only
     `legacy_note_unverified` projection with `answerable_via_v1: false` and
     **zero confirmation nonce minting**.

@@ -495,7 +495,7 @@ quartermaster job submit --key app-20261123-0017 -- ANSWER backend-iarz.1 2
 # → job=7f3a9c… state=queued
 quartermaster job status 7f3a9c…     # queued | running | parked | done | blocked | needs_tj
 quartermaster job result 7f3a9c…     # the qm-status fields + the audit note text
-quartermaster job list [--bead B]    # recent jobs, newest first
+quartermaster job list [--task B]    # recent jobs, newest first
 quartermaster job cancel 7f3a9c…     # only before the effect runs
 ```
 

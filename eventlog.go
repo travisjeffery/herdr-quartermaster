@@ -1063,6 +1063,7 @@ func validateEventFilter(f EventFilter) (EventFilter, error) {
 		if k == "" {
 			continue
 		}
+		k = canonicalWireValue(k)
 		if !eventLogKindFilter.MatchString(k) {
 			return EventFilter{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "kinds"},
 				"kind %q is not a valid event kind (noun.action or noun.*)", k)

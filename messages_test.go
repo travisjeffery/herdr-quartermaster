@@ -830,7 +830,7 @@ func TestMessageDeadlineTickHook(t *testing.T) {
 		if strings.HasPrefix(name, msg) || name == "journal.jsonl" {
 			continue
 		}
-		if !bytes.Equal(got[name], w) {
+		if !compatOldEqual(got[name], w) {
 			t.Errorf("%s changed", name)
 		}
 	}

@@ -100,7 +100,7 @@ versioned `version: 1` JSON envelope:
   "inbox_url": "http://host.example-tailnet.ts.net:8642/inbox",
   "items": [
     {
-      "bead": "task-42",
+      "task": "task-42",
       "reason": "pr_merged",
       "summary": "task-42: acme/app#42 merged — Add caching layer",
       "pr": "acme/app#42"

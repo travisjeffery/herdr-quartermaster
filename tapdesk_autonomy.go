@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Human-gated task-scoped autonomy mutation endpoints for /desk:
@@ -601,7 +603,12 @@ func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64
 		return errors.New("request body is empty")
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	dec := json.NewDecoder(r.Body)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	raw, _ = compatjson.Normalize(raw, dst) // a task under its new name reads as the old key (issue 434, B1)
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err

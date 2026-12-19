@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 type headlessEnrollment struct {
@@ -98,7 +99,7 @@ func (c HeadlessConfig) bounded() HeadlessConfig {
 }
 func headlessDir() string             { return filepath.Join(stateDir(), "headless") }
 func headlessPath(name string) string { return filepath.Join(headlessDir(), name) }
-func headlessHash(v any) string       { b, _ := json.Marshal(v); return fmt.Sprintf("%x", sha256.Sum256(b)) }
+func headlessHash(v any) string       { b, _ := json.Marshal(v); return fmt.Sprintf("%x", sha256.Sum256(compatjson.OldView(b))) }
 func headlessScope(b Task, repo string) string {
 	return headlessHash([]string{b.ID, b.Title, b.Description, b.Assignee, repo, taskHost(b)})
 }

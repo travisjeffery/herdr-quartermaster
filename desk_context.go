@@ -85,9 +85,9 @@ type deskGuideData struct {
 // answering from the result turn the daemon starts
 // (desk_daemon_handoff.go).
 const (
-	deskGuideDelegateWait = "Delegate ordinary work via `quartermaster desk ask \"<goal>\" --wait [--bead <id>] [--key <k>]`; on exit 6 run `quartermaster desk wait <id>`. No sleep or status loops. Never dispatch, message workers, or answer prompts directly."
+	deskGuideDelegateWait = "Delegate ordinary work via `quartermaster desk ask \"<goal>\" --wait [--task <id>] [--key <k>]`; on exit 6 run `quartermaster desk wait <id>`. No sleep or status loops. Never dispatch, message workers, or answer prompts directly."
 	deskGuideResultWait   = "A finished wait"
-	deskGuideDelegateEnd  = "Delegate ordinary work via `quartermaster desk ask \"<goal>\" [--bead <id>] [--key <k>]`, tell the operator, and end your turn; never wait or poll. Never dispatch, message workers, or answer prompts directly."
+	deskGuideDelegateEnd  = "Delegate ordinary work via `quartermaster desk ask \"<goal>\" [--task <id>] [--key <k>]`, tell the operator, and end your turn; never wait or poll. Never dispatch, message workers, or answer prompts directly."
 	deskGuideResultEnd    = "Its result comes back as an automated `" + deskHandoffResultTag + "` turn with the request; answer that. It"
 )
 

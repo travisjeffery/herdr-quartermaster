@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Task coordinators ([delegated] task_coordinators, off by default): the
@@ -1003,7 +1004,7 @@ func coordinatorExecResumePrompt(d Delegation, items []InboxItem) string {
 			checkpoint = e
 		}
 	}
-	head, _ := json.Marshal(struct {
+	head, _ := compatjson.Marshal(struct {
 		DelegationID string    `json:"delegation_id"`
 		Task         string    `json:"bead"` // compat: phase B (#434)
 		ParkedAt     time.Time `json:"parked_at,omitzero"`

@@ -43,6 +43,7 @@ const immutableHarnessPrefixes = [
 
 export interface AutoresearchManifest {
   version: number;
+  task?: string;
   bead?: string;
   workdir: string;
   base_ref?: string;

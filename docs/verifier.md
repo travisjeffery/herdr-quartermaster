@@ -139,7 +139,7 @@ the closer exported. Use it to pin the verifier to read-only credentials.
 Config load rejects keys the verifier reserves for its own identity and
 isolation (`BEADS_ACTOR`, `BD_READONLY`, and the scrubbed agent and session
 variables such as `PI_SESSION_ID`, `CLAUDE_CODE_*`, `HERDR_*` and
-`QUARTERMASTER_BEAD`) and dynamic-loader keys (`LD_*`, `DYLD_*`). A value
+`QUARTERMASTER_TASK`) and dynamic-loader keys (`LD_*`, `DYLD_*`). A value
 starting with `~/` expands to the home directory; any other value is used as
 written, so give other paths absolute. The environment is part of what a
 pass binds to, so changing it re-runs the chain.
@@ -285,7 +285,7 @@ reason and nothing changes:
 
 1. `on_unverifiable = "coordinator"`.
 2. `--by coordinator`. `--by worker` is refused, so is a caller whose
-   environment is a worker's (`QUARTERMASTER_BEAD` set), and the task
+   environment is a worker's (`QUARTERMASTER_TASK` set), and the task
    ownership fence still applies. The operator closes without `--attest`,
    as before.
 3. The task's latest verifier record is that hand-off, and its guard context

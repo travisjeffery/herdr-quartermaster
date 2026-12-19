@@ -21,6 +21,7 @@ import (
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Execution plans (docs/design/execution-plan.md): a plan is a list of typed
@@ -101,6 +102,7 @@ var (
 // must match the file.
 func parsePlan(data []byte) (Plan, error) {
 	var p Plan
+	data, _ = compatjson.Normalize(data, &p)
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&p); err != nil {
@@ -120,6 +122,7 @@ func parsePlan(data []byte) (Plan, error) {
 		if s.Op == "" {
 			return p, bad("no op")
 		}
+		s.Op = canonicalPlanOp(s.Op) // readers take either spelling; the stored plan keeps the old one until B2
 		if s.Op == compatOpTaskClose || strings.EqualFold(s.Op, "close") {
 			return p, protocol.NewDelegatedCloseDisabledError(protocol.TaskStatusOpen)
 		}
@@ -180,6 +183,10 @@ func (p Plan) canonical() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The digest names the plan, so it hashes the old keys only: a plan
+	// stored before B1 keeps its name, and one written now hashes the
+	// same on an older build.
+	b = compatjson.OldView(b)
 	var v any
 	if err := json.Unmarshal(b, &v); err != nil {
 		return nil, err
@@ -525,6 +532,7 @@ func loadPlan(ref string) (Plan, string, error) {
 		return Plan{}, "", err
 	}
 	var p Plan
+	b, _ = compatjson.Normalize(b, &p)
 	if err := json.Unmarshal(b, &p); err != nil {
 		return Plan{}, "", err
 	}

@@ -531,7 +531,7 @@ func activityEmitOnce(ctx context.Context, env activityEmitEnv, args []string) e
 	if err != nil {
 		return err
 	}
-	ev.Task = strings.TrimSpace(getenv(compatEnvTask))
+	ev.Task = workerTaskEnv(getenv)
 	// Only a session in a herdr pane has one; a headless worker never claims
 	// the pane of whoever dispatched it (workers.go).
 	if getenv(workerModeEnv) != "headless" {

@@ -19,15 +19,15 @@ Schedule a timer with a relative duration (`--in`) or an RFC 3339 timestamp
 (`--at`):
 
 ```sh
-quartermaster timer add --bead app-123 --in 30m --reason "verify post-deploy metrics"
-quartermaster timer add --bead app-123 --at 2026-12-06T18:00:00Z --reason "check maintenance window" --json
+quartermaster timer add --task app-123 --in 30m --reason "verify post-deploy metrics"
+quartermaster timer add --task app-123 --at 2026-12-06T18:00:00Z --reason "check maintenance window" --json
 ```
 
 List pending timers (or all timers including fired and canceled):
 
 ```sh
 quartermaster timer list
-quartermaster timer list --bead app-123 --all --json
+quartermaster timer list --task app-123 --all --json
 ```
 
 Cancel a pending timer:
@@ -43,9 +43,9 @@ quartermaster timer cancel tmr-0123456789ab --json
 - Exactly one of `--in` or `--at` is required. Deadlines must be strictly in the
   future and at most 365 days ahead. `--in` accepts Go durations and day
   prefixes (`30s`, `15m`, `2h`, `7d`, `1d12h`).
-- `--bead` must be a valid task identifier.
+- `--task` must be a valid task identifier.
 - Both the coordinator (Layer 2) and workers can add, list, and cancel timers.
-  Inside a worker (`$QUARTERMASTER_BEAD`), `--bead` defaults to the worker's own
+  Inside a worker (`$QUARTERMASTER_TASK`), `--task` defaults to the worker's own
   task, and the worker may only add or cancel timers for its own task.
   Canceling an already-canceled timer is idempotent; canceling an already-fired
   timer is refused.

@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
@@ -806,6 +807,29 @@ func GetRunLocal(ref string, opts WorkRunOptions) (WorkRunEnvelope, error) {
 type WorkRunWaitEnvelope struct {
 	WorkRunEnvelope
 	TimedOut bool `json:"timed_out"`
+}
+
+// workRunWaitExtra is what WorkRunWaitEnvelope adds to WorkRunEnvelope.
+type workRunWaitExtra struct {
+	TimedOut bool `json:"timed_out"`
+}
+
+// MarshalJSON writes the embedded envelope's members, then timed_out: the
+// envelope's own MarshalJSON would otherwise hide timed_out.
+func (v WorkRunWaitEnvelope) MarshalJSON() ([]byte, error) {
+	return compatjson.Merge(v.WorkRunEnvelope, workRunWaitExtra{v.TimedOut})
+}
+
+func (v *WorkRunWaitEnvelope) UnmarshalJSON(data []byte) error {
+	var extra workRunWaitExtra
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, &v.WorkRunEnvelope); err != nil {
+		return err
+	}
+	v.TimedOut = extra.TimedOut
+	return nil
 }
 
 // WorkRunWaitExitCode maps a terminal WorkRunEnvelope to its CLI wait exit

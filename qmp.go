@@ -22,6 +22,7 @@ import (
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // qmp/1 is the protocol core every noun shares:
@@ -148,6 +149,21 @@ func qmpErr(code qmpCode, details map[string]any, format string, args ...any) *q
 }
 
 func (e *qmpError) Error() string { return string(e.Code) + ": " + e.Message }
+
+// MarshalJSON writes details with each renamed key under both names, so an
+// older reader and a new one see the same truth.
+func (e qmpError) MarshalJSON() ([]byte, error) {
+	type plain qmpError
+	p := plain(e)
+	if p.Details != nil {
+		d := make(map[string]any, len(p.Details)+2)
+		for k, v := range p.Details {
+			d[k] = v
+		}
+		p.Details = compatjson.AddNewToMap(d)
+	}
+	return json.Marshal(p)
+}
 
 // HTTPStatus is the status the HTTP binding answers with.
 func (e *qmpError) HTTPStatus() int { return qmpCatalog[e.Code].HTTP }
@@ -377,7 +393,7 @@ type qmpAttestation struct {
 // presence is recorded on a claimed actor, so an agent that says it acts
 // for the operator is visible as one.
 var qmpHarnessEnv = []string{
-	compatEnvTask, "QUARTERMASTER_ROLE", layerEnv, layerEnvLegacy,
+	envTask, compatEnvTask, "QUARTERMASTER_ROLE", layerEnv, layerEnvLegacy,
 	"PI_CODING_AGENT", "CLAUDECODE", "HERDR_ENV", "HERDR_PANE_ID",
 }
 
@@ -408,7 +424,7 @@ func qmpLocalActor(cfg Config, getenv func(string) string, by, via string, tty *
 	if layer == "" {
 		layer = strings.TrimSpace(getenv(layerEnvLegacy))
 	}
-	task := strings.TrimSpace(getenv(compatEnvTask))
+	task := workerTaskEnv(getenv)
 	att := qmpAttestation{
 		Via:     via,
 		Layer:   layer,
@@ -529,6 +545,7 @@ func qmpRequestDigest(req any) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	b = compatjson.OldView(b) // a digest must not move when keys gain a second name (issue 434, B1)
 	// Numbers stay their literal text (UseNumber): through float64, two
 	// integers above 2^53 could digest the same.
 	dec := json.NewDecoder(bytes.NewReader(b))

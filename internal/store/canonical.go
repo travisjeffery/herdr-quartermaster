@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // MarshalNoEscape encodes v as compact JSON without HTML escaping (<, >, &).
@@ -29,6 +30,9 @@ func CanonicalJSON(v any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Digests name content, so they must not move when a build starts
+	// writing a key under two names (issue 434, B1): hash the old view.
+	raw = compatjson.OldView(raw)
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var parsed any

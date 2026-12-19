@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // quartermaster-exec: the background coordinator (Layer 2) of delegated
@@ -454,7 +455,7 @@ func coordinatorExecEnv(cfg Config) []string {
 			continue
 		}
 		switch k {
-		case "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL", compatEnvTask, "QUARTERMASTER_ROLE",
+		case "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL", envTask, compatEnvTask, "QUARTERMASTER_ROLE",
 			"QUARTERMASTER_AUTORESEARCH_MANIFEST", "QUARTERMASTER_EXEC_SOCKET", "QUARTERMASTER_RPC",
 			"QUARTERMASTER_RPC_PARK_FILE", "QUARTERMASTER_RPC_HANDOFF_FILE", deskLaneEnv:
 			continue
@@ -2256,7 +2257,7 @@ func tailCoordinatorExecFile(path string, n int) ([]string, error) {
 }
 
 func coordinatorExecDelegationPrompt(d Delegation) string {
-	head, _ := json.Marshal(struct {
+	head, _ := compatjson.Marshal(struct {
 		DelegationID string    `json:"delegation_id"`
 		Task         string    `json:"bead,omitempty"` // compat: phase B (#434)
 		CreatedBy    string    `json:"created_by,omitempty"`
@@ -2273,7 +2274,7 @@ func coordinatorExecDelegationPrompt(d Delegation) string {
 	b.WriteString("Work it as you would a coordinator request from the user, within the autonomy dial; it approves nothing the dial does not. ")
 	b.WriteString("A decision only the user can make, while other work goes on, goes on its task as needs_me, where the Desk Session sees it; the delegation stays open meanwhile. ")
 	b.WriteString("When it ends, report back exactly once:\n")
-	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status done --summary \"<what happened>\" [--beads <id,...>]\n", d.ID)
+	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status done --summary \"<what happened>\" [--tasks <id,...>]\n", d.ID)
 	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status blocked --summary \"<why it could not be done>\"\n", d.ID)
 	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status needs_tj --summary \"<the one question only the user can answer>\"\n", d.ID)
 	return b.String()
@@ -2286,7 +2287,7 @@ func coordinatorExecRecoveryPrompt(ds []Delegation) string {
 	for i, d := range ds {
 		ids[i] = d.ID
 	}
-	head, _ := json.Marshal(struct {
+	head, _ := compatjson.Marshal(struct {
 		DelegationIDs []string `json:"delegation_ids"`
 	}{ids})
 	var b strings.Builder

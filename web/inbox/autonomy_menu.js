@@ -403,6 +403,7 @@
   const buildAutonomyRequestPayload = (opts) => {
     const action = opts.action === 'reset' ? 'reset' : 'set';
     const body = {
+      task: firstText(opts.bead),
       bead: firstText(opts.bead),
       action,
     };
@@ -1194,7 +1195,7 @@
         if (!Array.isArray(list)) continue;
         for (const item of list) {
           if (!item || typeof item !== 'object') continue;
-          const task = firstText(item.bead);
+          const task = firstText(item.task ?? item.bead);
           if (!task || !item.autonomy) continue;
           const parsed = parseTaskAutonomy(item.autonomy);
           if (parsed) {

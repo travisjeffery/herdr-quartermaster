@@ -39,7 +39,7 @@
     const out = {};
     for (const items of [snap?.questions, snap?.fleet, snap?.in_progress, snap?.ready_to_merge]) {
       for (const item of list(items)) {
-        const id = text(item?.bead);
+        const id = text(item?.task ?? item?.bead);
         if (id && item.autonomy && !out[id]) out[id] = item.autonomy;
       }
     }
@@ -183,7 +183,7 @@
   // Every open task that is not already in the decision queue, one row each.
   const workGroups = (snap, { filter = '', sessions = [], queued = new Set() } = {}) => {
     const fleet = {};
-    for (const f of list(snap?.fleet)) if (f?.bead) fleet[f.bead] = f;
+    for (const f of list(snap?.fleet)) { const id = f?.task ?? f?.bead; if (id) fleet[id] = f; }
     const live = sessionsByTask(sessions);
     const q = text(filter).trim().toLowerCase();
     const groups = GROUPS.map((g) => ({ ...g, rows: [] }));

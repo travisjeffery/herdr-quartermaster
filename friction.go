@@ -78,8 +78,8 @@ func isFrictionInvocation(args []string) bool {
 }
 
 const frictionUsage = `usage:
-  quartermaster friction [--category env|tooling|harness|docs|ci|other] [--summary TEXT | TEXT...] [--detail TEXT] [--tool NAME] [--bead ID] [--role ROLE] [--json]
-  quartermaster friction list [--since 7d] [--category C] [--bead ID] [--limit N] [--json]
+  quartermaster friction [--category env|tooling|harness|docs|ci|other] [--summary TEXT | TEXT...] [--detail TEXT] [--tool NAME] [--task ID] [--role ROLE] [--json]
+  quartermaster friction list [--since 7d] [--category C] [--task ID] [--limit N] [--json]
 
 Record or list non-blocking harness, tooling, and environment friction entries
 persisted with secret redaction to <state dir>/friction.jsonl for the distill
@@ -453,14 +453,14 @@ func inferFrictionRoleFromEnv(getenv func(string) string) string {
 	case layerDesk:
 		return mcpProfileDesk
 	}
-	if task := strings.TrimSpace(getenv(compatEnvTask)); task != "" && taskName.MatchString(task) {
+	if task := workerTaskEnv(getenv); task != "" && taskName.MatchString(task) {
 		return roleImplementer
 	}
 	return ""
 }
 
 func inferFrictionTaskFromEnv(getenv func(string) string) string {
-	if task := strings.TrimSpace(getenv(compatEnvTask)); task != "" && len(task) <= frictionMaxTaskRunes && taskName.MatchString(task) {
+	if task := workerTaskEnv(getenv); task != "" && len(task) <= frictionMaxTaskRunes && taskName.MatchString(task) {
 		return task
 	}
 	return ""
@@ -494,7 +494,7 @@ func frictionReportCmd(e frictionCmdEnv, args []string) error {
 	detailFlag := fs.String("detail", "", "optional additional context or error excerpt")
 	toolFlag := fs.String("tool", "", "optional tool or command name involved")
 	commandFlag := fs.String("command", "", "alias for --tool")
-	taskFlag := fs.String(compatTaskKey, "", "optional task id (defaults to QUARTERMASTER_BEAD when set)")
+	taskFlag := taskFlag(fs, "optional task id (defaults to QUARTERMASTER_TASK when set)")
 	roleFlag := fs.String("role", "", "optional role name (defaults to launcher env role when set)")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
 
@@ -568,7 +568,7 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 	fs.SetOutput(io.Discard)
 	sinceFlag := fs.String("since", "", "lookback window (Nh, Nd, or YYYY-MM-DD)")
 	categoryFlag := fs.String("category", "", "filter by category: env, tooling, harness, docs, ci, or other")
-	taskFlag := fs.String(compatTaskKey, "", "filter by task id")
+	taskFlag := taskFlag(fs, "filter by task id")
 	limitFlag := fs.Int("limit", frictionDefaultListLimit, "maximum entries to show (0 for all)")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
 
@@ -584,7 +584,7 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 		return err
 	}
 	if len(pos) != 0 {
-		return errors.New("usage: quartermaster friction list [--since 7d] [--category C] [--bead ID] [--limit N] [--json]")
+		return errors.New("usage: quartermaster friction list [--since 7d] [--category C] [--task ID] [--limit N] [--json]")
 	}
 	if *limitFlag < 0 {
 		return errors.New("--limit must be >= 0")

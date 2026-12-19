@@ -26,6 +26,7 @@ import (
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Durable true-async job queue for coordinator requests (docs/design/coordinator-api.md).
@@ -968,8 +969,10 @@ func formatQMStatus(s QMStatus) string {
 	b.WriteString("```qm-status\n")
 	fmt.Fprintf(&b, "req=%s\n", qmStatusToken(s.Req))
 	fmt.Fprintf(&b, "state=%s\n", qmStatusToken(s.State))
+	fmt.Fprintf(&b, taskKVLine, qmStatusToken(s.Task))
 	fmt.Fprintf(&b, compatTaskKVLine, qmStatusToken(s.Task))
 	if s.TaskStatus != "" {
+		fmt.Fprintf(&b, "%s%s\n", taskStatusKV, qmStatusToken(s.TaskStatus))
 		fmt.Fprintf(&b, compatTaskStatusKVLine, qmStatusToken(s.TaskStatus))
 	}
 	if s.PR != "" {
@@ -3563,7 +3566,7 @@ func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (h
 const jobUsage = `usage: quartermaster job submit [--key K] [--why W] [--by WHO] [--expect HASH] [--class N] [--text T] [--json] -- <VERB> [<target> ...]
        quartermaster job status <id> [--json]
        quartermaster job result <id> [--json]
-       quartermaster job list [--bead B] [--state S] [--limit N] [--json]
+       quartermaster job list [--task B] [--state S] [--limit N] [--json]
        quartermaster job cancel <id> [--reason R] [--by WHO] [--json]`
 
 func jobCmd(cfg Config, env JobEnv, args []string, w io.Writer) error {
@@ -3682,9 +3685,11 @@ func jobStatusCmd(args []string, clock func() time.Time, w io.Writer) error {
 		fmt.Fprintf(w, "target=%s\n", v.Target)
 	}
 	if v.Task != "" {
+		fmt.Fprintf(w, taskKVLine, v.Task)
 		fmt.Fprintf(w, compatTaskKVLine, v.Task)
 	}
 	if v.TaskStatus != "" {
+		fmt.Fprintf(w, "%s%s\n", taskStatusKV, v.TaskStatus)
 		fmt.Fprintf(w, compatTaskStatusKVLine, v.TaskStatus)
 	}
 	if v.Age != "" {
@@ -3772,7 +3777,7 @@ func jobResultCmd(args []string, clock func() time.Time, w io.Writer) error {
 func jobListCmd(args []string, clock func() time.Time, w io.Writer) error {
 	fs := flag.NewFlagSet("job list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	taskFlag := fs.String(compatTaskKey, "", "filter to jobs for task B")
+	taskFlag := taskFlag(fs, "filter to jobs for task B")
 	stateFlag := fs.String("state", "", "filter to comma-separated states (queued,running,parked,done,blocked,needs_tj)")
 	limitFlag := fs.Int("limit", 0, "maximum jobs to print (0 = all)")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
@@ -3781,7 +3786,7 @@ func jobListCmd(args []string, clock func() time.Time, w io.Writer) error {
 		return err
 	}
 	if len(pos) != 0 {
-		return errors.New("usage: quartermaster job list [--bead B] [--state S] [--limit N] [--json]")
+		return errors.New("usage: quartermaster job list [--task B] [--state S] [--limit N] [--json]")
 	}
 	if *limitFlag < 0 {
 		return errors.New("--limit must not be negative")
@@ -3899,6 +3904,9 @@ func canonicalJSON(v any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Digests name content, so they must not move when a build starts
+	// writing a key under two names (issue 434, B1): hash the old view.
+	b = compatjson.OldView(b)
 	var raw any
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err

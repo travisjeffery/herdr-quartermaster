@@ -11,7 +11,8 @@ import (
 
 // Phase A of GitHub issue 434 renamed bead to task in prose and Go
 // identifiers only. These are the names it kept because they are persisted
-// or cross a process boundary; phase B adds new names beside them. A change
+// or cross a process boundary; B1 added the new names beside them
+// (compat_b1_test.go) and dropped none of these. A change
 // here breaks a running install or the agents and scripts talking to it.
 
 func TestCompatWireConstantsUnchanged(t *testing.T) {
@@ -111,19 +112,23 @@ func TestCompatWireKeysUnchanged(t *testing.T) {
 	}
 }
 
-func TestCompatFlagNamesUnchanged(t *testing.T) {
+func TestCompatFlagNamesInHelp(t *testing.T) {
 	cmdRegistryConfig(t)
 	for _, c := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"desk", "ask", "-h"}, "  -bead string\n"},
-		{[]string{"coordinator", "reply", "-h"}, "  -beads string\n"},
-		{[]string{"events", "poll", "-h"}, "--bead B"},
+		{[]string{"desk", "ask", "-h"}, "  -task string\n"},
+		{[]string{"coordinator", "reply", "-h"}, "  -tasks string\n"},
+		{[]string{"events", "poll", "-h"}, "--task B"},
 	} {
 		out := captureCmdOutput(t, c.args)
 		if !strings.Contains(out, c.want) {
 			t.Errorf("quartermaster %s: no %q in\n%s", strings.Join(c.args, " "), c.want, out)
+		}
+		// The old flags keep working (compat_b1_test.go) and leave the help.
+		if strings.Contains(out, "-bead") {
+			t.Errorf("quartermaster %s: the old flag is still in the help:\n%s", strings.Join(c.args, " "), out)
 		}
 	}
 }

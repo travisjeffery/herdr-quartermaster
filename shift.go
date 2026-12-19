@@ -1049,7 +1049,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		}
 	}
 
-	envCmd := cfg.agentEnvOn(host, kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
+	envCmd := cfg.agentEnvOn(host, kind) + " " + taskEnvShell(id)
 	if role.Name != roleImplementer {
 		envCmd += " QUARTERMASTER_ROLE=" + shellQuote(role.Name)
 	}

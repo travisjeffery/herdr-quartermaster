@@ -150,7 +150,7 @@ func TestTickHooksNoop(t *testing.T) {
 			t.Errorf("%s: the pass removed it", name)
 		case !inWant:
 			t.Errorf("%s: the pass created it:\n%s", name, g)
-		case !bytes.Equal(g, w):
+		case !compatOldEqual(g, w):
 			t.Errorf("%s changed:\n got: %s\nwant: %s", name, strings.TrimSpace(string(g)), strings.TrimSpace(string(w)))
 		}
 	}

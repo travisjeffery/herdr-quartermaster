@@ -37,9 +37,9 @@ func init() {
 
 const workUsage = `usage:
   quartermaster work get <id> [--json]
-  quartermaster work list [--bead B] [--state S] [--kind goal|verb] [--active] [--limit N] [--json]
+  quartermaster work list [--task B] [--state S] [--kind goal|verb] [--active] [--limit N] [--json]
   quartermaster work wait <id> [--timeout D] [--json]
-  quartermaster work submit --kind goal --goal "<text>" [--bead B] --key K [--correlation T] [--json]
+  quartermaster work submit --kind goal --goal "<text>" [--task B] --key K [--correlation T] [--json]
   quartermaster work submit --kind verb --verb STATUS --target <task|pr-url> [--why "<text>"] --key K [--correlation T] [--json]
   quartermaster work submit --file <json|-> [--json]
   quartermaster work cancel <id> [--target-kind run] --key K [--reason "<text>"] [--correlation T] [--json]
@@ -270,11 +270,11 @@ func (e workCmdEnv) runOptions() (WorkRunOptions, error) {
 		layer = strings.TrimSpace(e.getenv(layerEnvLegacy))
 	}
 	if !layer2Caller(e.getenv) && layer != layerDesk {
-		if task := strings.TrimSpace(e.getenv(compatEnvTask)); task != "" {
+		if task := workerTaskEnv(e.getenv); task != "" {
 			if !taskName.MatchString(task) {
 				return WorkRunOptions{}, qmpErr(qmpNotAuthorized,
 					map[string]any{"reason": compatInvalidWorkerTaskEnv},
-					"invalid QUARTERMASTER_BEAD in environment")
+					"invalid QUARTERMASTER_TASK in environment")
 			}
 			opts.TaskScope = task
 			opts.Projection = WorkProjectionAgent
@@ -306,7 +306,7 @@ func workWantsJSON(args []string) bool {
 func isWorkValueTakingFlag(name string) bool {
 	switch name {
 	case "--goal", "-goal", "--why", "-why", "--reason", "-reason", "--key", "-key",
-		"--correlation", "-correlation", compatTaskFlag, compatTaskFlagShort, "--target", "-target",
+		"--correlation", "-correlation", "--task", "-task", compatTaskFlag, compatTaskFlagShort, "--target", "-target",
 		"--file", "-file", "--kind", "-kind", "--target-kind", "-target-kind",
 		"--timeout", "-timeout", "--limit", "-limit", "--state", "-state":
 		return true
@@ -553,7 +553,7 @@ func workSubmitCmd(e workCmdEnv, args []string) error {
 	fileFlag := fs.String("file", "", "JSON request envelope file or '-' for stdin")
 	kindFlag := fs.String("kind", "", "run kind (goal or verb)")
 	goalFlag := fs.String("goal", "", "bounded goal text (for --kind goal)")
-	taskFlag := fs.String(compatTaskKey, "", "optional focus task id (for --kind goal)")
+	taskFlag := taskFlag(fs, "optional focus task id (for --kind goal)")
 	verbFlag := fs.String("verb", "", "verb name (for --kind verb; only STATUS is admitted)")
 	targetFlag := fs.String("target", "", "single target task id or PR URL (for --verb STATUS)")
 	whyFlag := fs.String("why", "", "optional audit reason (for --kind verb)")
@@ -593,7 +593,7 @@ func workSubmitCmd(e workCmdEnv, args []string) error {
 
 	var req WorkSubmitRequest
 	if set["file"] {
-		for _, conflict := range []string{"kind", "goal", compatTaskKey, "verb", "target", "why", "key", "correlation"} {
+		for _, conflict := range []string{"kind", "goal", taskKey, compatTaskKey, "verb", "target", "why", "key", "correlation"} {
 			if set[conflict] {
 				return workFail(e, args, asJSON, false, qmpErr(qmpInvalidRequest,
 					map[string]any{"field": conflict, "reason": "conflicting_input_flags"},
@@ -619,7 +619,7 @@ func workSubmitCmd(e workCmdEnv, args []string) error {
 				}
 			}
 		} else if kind == WorkRunKindVerb {
-			for _, bad := range []string{"goal", compatTaskKey} {
+			for _, bad := range []string{"goal", taskKey, compatTaskKey} {
 				if set[bad] {
 					return workFail(e, args, asJSON, false, qmpErr(qmpInvalidRequest,
 						map[string]any{"field": bad, "reason": "unknown_field"},
@@ -807,7 +807,7 @@ func workListCmd(e workCmdEnv, args []string) error {
 	}
 	fs := flag.NewFlagSet("work list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	taskFlag := fs.String(compatTaskKey, "", "filter by task id")
+	taskFlag := taskFlag(fs, "filter by task id")
 	stateFlag := fs.String("state", "", "filter by run state")
 	kindFlag := fs.String("kind", "", "filter by run kind (goal or verb)")
 	activeFlag := fs.Bool("active", false, "only non-terminal runs")
@@ -824,7 +824,7 @@ func workListCmd(e workCmdEnv, args []string) error {
 	}
 	if len(pos) != 0 {
 		return workFail(e, args, asJSON, false, qmpErr(qmpInvalidRequest, nil,
-			"usage: quartermaster work list [--bead B] [--state S] [--kind goal|verb] [--active] [--limit N] [--json]"))
+			"usage: quartermaster work list [--task B] [--state S] [--kind goal|verb] [--active] [--limit N] [--json]"))
 	}
 	opts, err := e.runOptions()
 	if err != nil {
@@ -961,8 +961,8 @@ func formatWorkRunLine(r WorkRunEnvelope) string {
 
 func formatWorkRunDetail(r WorkRunEnvelope) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s  %s  %s  bead=%s  authority=%s\n",
-		r.RunID, formatWorkKindLabel(r), formatWorkStateLabel(r), orDash(r.Task), r.AuthorityGrade)
+	fmt.Fprintf(&b, "%s  %s  %s  task=%s  bead=%s  authority=%s\n",
+		r.RunID, formatWorkKindLabel(r), formatWorkStateLabel(r), orDash(r.Task), orDash(r.Task), r.AuthorityGrade)
 	if r.LegacyRef != nil {
 		aliasNote := ""
 		if r.LegacyRef.AliasUsed {

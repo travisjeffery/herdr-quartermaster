@@ -24,8 +24,8 @@ func init() {
 }
 
 const timerUsage = `usage:
-  quartermaster timer add --bead <id> (--in <duration> | --at <RFC3339>) --reason "<why>" [--json]
-  quartermaster timer list [--all] [--bead <id>] [--json]
+  quartermaster timer add --task <id> (--in <duration> | --at <RFC3339>) --reason "<why>" [--json]
+  quartermaster timer list [--all] [--task <id>] [--json]
   quartermaster timer cancel <timer-id> [--json]
 
 A timer is a durable one-shot follow-up reminder attached to a task. It is
@@ -39,7 +39,7 @@ durations and day prefixes (30s, 15m, 2h, 7d, 1d12h); --at accepts RFC 3339
 timestamps (2026-12-06T18:00:00Z).
 
 Both the coordinator (Layer 2) and workers can manage timers. Inside a worker
-($QUARTERMASTER_BEAD), --bead defaults to the worker's own task, and workers
+($QUARTERMASTER_TASK), --task defaults to the worker's own task, and workers
 may only add or cancel timers for their own task.
 `
 
@@ -92,7 +92,7 @@ func timerWorkerOwnTask(a qmpActor, getenv func(string) string) string {
 	case a.Kind == qmpKindWorker:
 		return strings.TrimSpace(a.Task)
 	case a.Kind == qmpKindOperator && a.Attestation.Layer == "":
-		return strings.TrimSpace(getenv(compatEnvTask))
+		return workerTaskEnv(getenv)
 	default:
 		return ""
 	}
@@ -122,7 +122,7 @@ func timerResolveTask(flagTask string, a qmpActor, getenv func(string) string) (
 	}
 	if task == "" {
 		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
-			"name the task with --bead <id> (a worker's own task is the default)")
+			"name the task with --task <id> (a worker's own task is the default)")
 	}
 	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return "", err
@@ -195,7 +195,7 @@ func parseTimerDeadlineFlags(setFlags map[string]bool, inRaw, atRaw string, now 
 func timerAddCmd(e timerCmdEnv, args []string) error {
 	fs := flag.NewFlagSet("timer add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	taskFlag := fs.String(compatTaskKey, "", "task id (defaults to $QUARTERMASTER_BEAD for workers)")
+	taskFlag := taskFlag(fs, "task id (defaults to $QUARTERMASTER_TASK for workers)")
 	inRaw := fs.String("in", "", "relative duration until due (e.g. 15m, 2h, 7d)")
 	atRaw := fs.String("at", "", "absolute RFC 3339 timestamp until due (e.g. 2026-12-06T18:00:00Z)")
 	reasonRaw := fs.String("reason", "", "non-empty reason for the follow-up timer")
@@ -208,7 +208,7 @@ func timerAddCmd(e timerCmdEnv, args []string) error {
 	}
 	if len(pos) != 0 {
 		return timerFail(e, args, asJSON, false, qmpErr(qmpInvalidRequest, nil,
-			"usage: quartermaster timer add --bead <id> (--in <duration> | --at <RFC3339>) --reason \"<why>\" [--json]"))
+			"usage: quartermaster timer add --task <id> (--in <duration> | --at <RFC3339>) --reason \"<why>\" [--json]"))
 	}
 
 	setFlags := map[string]bool{}
@@ -265,7 +265,7 @@ func timerListCmd(e timerCmdEnv, args []string) error {
 	fs := flag.NewFlagSet("timer list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	all := fs.Bool("all", false, "include fired and canceled timers")
-	taskFlag := fs.String(compatTaskKey, "", "filter to timers on this task")
+	taskFlag := taskFlag(fs, "filter to timers on this task")
 	_ = fs.String("by", "", "who is listing timers")
 	asJSON := fs.Bool("json", false, "output JSON")
 
@@ -275,7 +275,7 @@ func timerListCmd(e timerCmdEnv, args []string) error {
 	}
 	if len(pos) != 0 {
 		return timerFail(e, args, asJSON, false, qmpErr(qmpInvalidRequest, nil,
-			"usage: quartermaster timer list [--all] [--bead <id>] [--json]"))
+			"usage: quartermaster timer list [--all] [--task <id>] [--json]"))
 	}
 
 	ts, err := listTimers(timerListFilter{All: *all, Task: strings.TrimSpace(*taskFlag)})

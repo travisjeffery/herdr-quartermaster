@@ -212,7 +212,7 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 		}
 		return r.forget(a.pos[0])
 	case "prime":
-		return r.prime("bd", e.Getenv(compatEnvTask))
+		return r.prime("bd", workerTaskEnv(e.Getenv))
 	}
 	return nil
 }
