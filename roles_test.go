@@ -502,14 +502,14 @@ esac
 	if err := os.WriteFile(filepath.Join(dir, "herdr"), []byte(herdrScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	bdScript := `#!/bin/sh
-echo "$*" >> "$LOG/bd.log"
+	tasksScript := `#!/bin/sh
+echo "$*" >> "$LOG/tasks.log"
 case "$1" in
-show) echo "$FAKE_BEAD" ;;
-list) echo "${FAKE_BEADS_LIST:-[]}" ;;
+show) echo "$FAKE_TASK" ;;
+list) echo "${FAKE_TASKS_LIST:-[]}" ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte(tasksScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -537,7 +537,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 	}
 
 	// Task references an uncloned repo label: worktree = false must still dispatch cleanly!
-	t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Review PR #99","status":"open","labels":["next","repo:uncloned"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-7","title":"Review PR #99","status":"open","labels":["next","repo:uncloned"]}]`)
 	msg, err := dispatch(cfg, newHerdr(), "task-7", DispatchOpts{Role: roleReviewer})
 	if err != nil {
 		t.Fatalf("dispatch reviewer: %v", err)
@@ -586,14 +586,14 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 		t.Errorf("reviewer brief not sent properly:\n%s", fullHerdrLog)
 	}
 	// Persists role:reviewer label on the task.
-	bdLog := logLines(t, dir, "bd")
-	if !slices.Contains(bdLog, "label add task-7 role:reviewer") {
-		t.Errorf("role:reviewer label not persisted: %q", bdLog)
+	tasksLog := logLines(t, dir, "tasks")
+	if !slices.Contains(tasksLog, "label add task-7 role:reviewer") {
+		t.Errorf("role:reviewer label not persisted: %q", tasksLog)
 	}
 
 	// Clear logs and test resume discovery & relaunch with role settings.
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
-	_ = os.Remove(filepath.Join(dir, "bd.log"))
+	_ = os.Remove(filepath.Join(dir, "tasks.log"))
 
 	// orphans must discover task-7 via <state>/roles/task-7 without calling worktree list!
 	wtListCalls := 0
@@ -618,7 +618,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 	}
 
 	// Run resume() end-to-end for task-7.
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"task-7","title":"Review PR #99","status":"in_progress","assignee":"pi","labels":["role:reviewer","repo:uncloned"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"task-7","title":"Review PR #99","status":"in_progress","assignee":"pi","labels":["role:reviewer","repo:uncloned"]}]`)
 	t.Setenv("FAKE_WORKSPACES", `[{"workspace_id":"w5","label":"task-7","worktree":null}]`)
 	t.Setenv("FAKE_PANES", `[{"pane_id":"w5:p1","agent":""}]`)
 	lines, err := resume(cfg, newHerdr(), []string{"task-7"}, "", "TJ")
@@ -634,14 +634,14 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 	}
 
 	// resolve refuses while task is still open/in_progress without --force.
-	t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Review PR #99","status":"in_progress","labels":["role:reviewer","repo:uncloned"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-7","title":"Review PR #99","status":"in_progress","labels":["role:reviewer","repo:uncloned"]}]`)
 	if _, err := resolve(cfg, newHerdr(), "task-7", false); err == nil {
 		t.Fatal("resolve should refuse open worktree=false task without --force")
 	}
 
 	// Close task and resolve: closes non-worktree workspace and deletes <state>/roles/task-7 cleanly without touching git.
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
-	t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Review PR #99","status":"closed","labels":["role:reviewer","repo:uncloned"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-7","title":"Review PR #99","status":"closed","labels":["role:reviewer","repo:uncloned"]}]`)
 	resMsg, err := resolve(cfg, newHerdr(), "task-7", false)
 	if err != nil {
 		t.Fatalf("resolve closed role task: %v", err)
@@ -672,7 +672,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 	}
 	rdir8, _ := roleDir("task-8")
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"task-8","title":"Investigate spike","status":"in_progress","assignee":"pi","labels":["role:investigator"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"task-8","title":"Investigate spike","status":"in_progress","assignee":"pi","labels":["role:investigator"]}]`)
 	t.Setenv("FAKE_WORKSPACES", `[]`)
 	t.Setenv("FAKE_PANES", `[]`)
 	if _, err := resume(cfg, newHerdr(), []string{"task-8"}, "", "TJ"); err != nil {
@@ -695,7 +695,7 @@ func TestWorktreeFalseConfiguredRepoRefAndMissingInstructionsFile(t *testing.T) 
 	cfg := hostsConfig()
 
 	// Configured repo:infra is referenced strictly read-only in the brief.
-	t.Setenv("FAKE_BEAD", `[{"id":"b-ref","title":"Audit infra","status":"open","labels":["next","repo:infra"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-ref","title":"Audit infra","status":"open","labels":["next","repo:infra"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-ref", DispatchOpts{Role: roleInvestigator}); err != nil {
 		t.Fatalf("dispatch investigator with repo:infra: %v", err)
 	}
@@ -705,18 +705,18 @@ func TestWorktreeFalseConfiguredRepoRefAndMissingInstructionsFile(t *testing.T) 
 	}
 
 	// Missing instructions_file fails closed before claiming or creating role dir.
-	_ = os.Remove(filepath.Join(dir, "bd.log"))
+	_ = os.Remove(filepath.Join(dir, "tasks.log"))
 	cfg.Roles = map[string]RoleConfig{
 		roleRollout: {InstructionsFile: filepath.Join(t.TempDir(), "missing.md")},
 	}
-	t.Setenv("FAKE_BEAD", `[{"id":"b-miss","title":"Rollout","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-miss","title":"Rollout","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-miss", DispatchOpts{Role: roleRollout}); err == nil || !strings.Contains(err.Error(), "instructions_file") {
 		t.Fatalf("expected missing instructions_file error, got %v", err)
 	}
 	if _, ok := hasRoleDir("b-miss"); ok {
 		t.Error("failed dispatch still created role dir")
 	}
-	if hasLine(logLines(t, dir, "bd"), "update b-miss --claim") {
+	if hasLine(logLines(t, dir, "tasks"), "update b-miss --claim") {
 		t.Error("failed dispatch still claimed task")
 	}
 }
@@ -739,28 +739,28 @@ func TestDispatchRoleFailClosedAndLabelReplacement(t *testing.T) {
 	cfg := hostsConfig()
 
 	// Unknown --role fails closed before creating anything.
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"T","status":"open"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"T","status":"open"}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-1", DispatchOpts{Role: "unknown"}); err == nil || !strings.Contains(err.Error(), "unknown role") {
 		t.Fatalf("unknown --role: err=%v", err)
 	}
-	if hasLine(logLines(t, dir, "bd"), "update b-1 --claim") {
+	if hasLine(logLines(t, dir, "tasks"), "update b-1 --claim") {
 		t.Error("failed unknown --role still claimed task")
 	}
 
 	// Multiple role:* labels on task fail closed.
-	t.Setenv("FAKE_BEAD", `[{"id":"b-2","title":"T","status":"open","labels":["role:reviewer","role:rollout"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-2","title":"T","status":"open","labels":["role:reviewer","role:rollout"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-2", DispatchOpts{}); err == nil || !strings.Contains(err.Error(), "multiple role labels") {
 		t.Fatalf("multiple role labels: err=%v", err)
 	}
 
 	// Overriding existing role:reviewer label with --role investigator replaces the label.
-	t.Setenv("FAKE_BEAD", `[{"id":"b-3","title":"Diagnose","status":"open","labels":["next","role:reviewer"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-3","title":"Diagnose","status":"open","labels":["next","role:reviewer"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-3", DispatchOpts{Role: roleInvestigator}); err != nil {
 		t.Fatalf("override role: %v", err)
 	}
-	bdLog := logLines(t, dir, "bd")
-	if !slices.Contains(bdLog, "label remove b-3 role:reviewer") || !slices.Contains(bdLog, "label add b-3 role:investigator") {
-		t.Errorf("role label replacement failed: %q", bdLog)
+	tasksLog := logLines(t, dir, "tasks")
+	if !slices.Contains(tasksLog, "label remove b-3 role:reviewer") || !slices.Contains(tasksLog, "label add b-3 role:investigator") {
+		t.Errorf("role label replacement failed: %q", tasksLog)
 	}
 }
 

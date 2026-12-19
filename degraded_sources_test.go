@@ -180,7 +180,7 @@ func TestGitHubPollFailureFreezesWatermarkAndClearsOnRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeFakeBin("bd", `echo "[]"`)
+	writeFakeBin("tasks-stub", `echo "[]"`)
 	writeFakeBin("herdr", `echo '{"result":{"agents":[]}}'`)
 	writeFakeBin("gh", `mode=$(cat "`+modeFile+`")
 if [ "$mode" = "fail" ]; then

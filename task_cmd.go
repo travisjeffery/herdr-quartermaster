@@ -45,7 +45,7 @@ func storeBackend(getenv func(string) string) (string, error) {
 	return backend, err
 }
 
-// taskEnv is what the task, memory, and bd-compat commands run with.
+// taskEnv is what the task and memory commands run with.
 type taskEnv struct {
 	Cfg     Config
 	Ctx     context.Context
@@ -125,10 +125,8 @@ func (e taskEnv) withDefaults() taskEnv {
 	return e
 }
 
-// actor is who writes: an explicit --actor, else QUARTERMASTER_ACTOR (or its
-// old spelling), else the OS user. A pair that disagrees can't be reported
-// from here; loadConfig refuses one before a command runs, and the new
-// spelling wins if this is reached without it.
+// actor is who writes: an explicit --actor, else QUARTERMASTER_ACTOR, else
+// the OS user.
 func (e taskEnv) actor(explicit string) string {
 	if a := strings.TrimSpace(explicit); a != "" {
 		return a
@@ -212,7 +210,7 @@ func defaultRepoKey(cfg Config) string {
 }
 
 // ---------------------------------------------------------------------------
-// Argument parsing shared by task and bd-compat
+// Argument parsing
 // ---------------------------------------------------------------------------
 
 // flagSpec maps every accepted flag spelling to its canonical name; value
@@ -316,15 +314,15 @@ func parsePriority(raw string) (int, error) {
 	return n, nil
 }
 
-// isTaskStoreInvocation reports whether argv invokes `task`, `bd-compat`, or
-// `memory`, all of which operate against the Postgres store without a
-// configured primary repo.
+// isTaskStoreInvocation reports whether argv invokes `task` or `memory`,
+// both of which operate against the Postgres store without a configured
+// primary repo.
 func isTaskStoreInvocation(cfg Config, args []string, getenv func(string) string) bool {
 	if len(args) == 0 {
 		return false
 	}
 	switch args[0] {
-	case "task", "bd-compat", "memory":
+	case "task", "memory":
 		return true
 	default:
 		return false
@@ -346,7 +344,7 @@ func parseDeferTime(raw string) (time.Time, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Verbs shared by task and bd-compat
+// The task verbs
 // ---------------------------------------------------------------------------
 
 // taskRun is one invocation's context.
@@ -355,7 +353,6 @@ type taskRun struct {
 	ts       store.TaskStore
 	out      io.Writer
 	json     bool
-	bd       bool // emit bd's Task wire JSON and bd-style text
 	actor    string
 	cfg      Config
 	readonly bool
@@ -386,17 +383,9 @@ func (r taskRun) writeJSON(v any) error {
 	return err
 }
 
-// emitTasks writes tasks as a JSON array (Task wire shape under bd) or one
-// summary line each.
+// emitTasks writes tasks as a JSON array or one summary line each.
 func (r taskRun) emitTasks(tasks []store.Task) error {
 	if r.json {
-		if r.bd {
-			bdTasks := make([]Task, 0, len(tasks))
-			for _, t := range tasks {
-				bdTasks = append(bdTasks, taskFromStore(t))
-			}
-			return r.writeJSON(bdTasks)
-		}
 		if tasks == nil {
 			tasks = []store.Task{}
 		}
@@ -421,9 +410,6 @@ func (r taskRun) emitTasks(tasks []store.Task) error {
 // emitTask writes one task: a JSON object, or the show rendering.
 func (r taskRun) emitTask(t store.Task, verb string) error {
 	if r.json {
-		if r.bd {
-			return r.writeJSON(taskFromStore(t))
-		}
 		return r.writeJSON(t)
 	}
 	switch verb {
@@ -558,9 +544,6 @@ func (r taskRun) show(a cliArgs) error {
 	for _, id := range a.pos {
 		t, err := r.ts.Get(r.ctx, id)
 		if err != nil {
-			if r.bd && r.json && errors.Is(err, store.ErrTaskNotFound) {
-				_ = r.writeJSON(map[string]any{"error": fmt.Sprintf("no issues found matching %s", id)})
-			}
 			return err
 		}
 		tasks = append(tasks, t)
@@ -704,7 +687,8 @@ func createSpec() *flagSpec {
 		flag("deps", true, "--deps").
 		flag("defer", true, "--defer").
 		flag("repo", true, "--repo").
-		flag("prefix", true, "--prefix", "--id-prefix")
+		flag("prefix", true, "--prefix", "--id-prefix").
+		flag("id", true, "--id")
 }
 
 // create builds a TaskCreateInput: --repo adds repo:<key>; the ID prefix is
@@ -729,6 +713,7 @@ func (r taskRun) create(a cliArgs) error {
 		}
 		in.Priority = p
 	}
+	in.ID, _ = a.str("id")
 	in.Description, _ = a.str("description")
 	in.Design, _ = a.str("design")
 	in.AcceptanceCriteria, _ = a.str("acceptance")
@@ -1086,7 +1071,8 @@ func (r taskRun) dep(a cliArgs) error {
 // names the keys of the few that match that task (see memory_search.go).
 // Prime is re-injected after every pi compaction, so everything here is paid
 // for again on each one.
-func (r taskRun) prime(cmd, task string) error {
+func (r taskRun) prime(task string) error {
+	const cmd = "quartermaster task"
 	mems, err := r.ts.ListMemories(r.ctx)
 	if err != nil {
 		return err
@@ -1095,7 +1081,7 @@ func (r taskRun) prime(cmd, task string) error {
 	b.WriteString("# Task workflow\n\n")
 	fmt.Fprintf(&b, "- Read: `%s show <id>`, `%s ready`, `%s list`, `%s search <text>`.\n", cmd, cmd, cmd, cmd)
 	fmt.Fprintf(&b, "- Write: `%s create \"<title>\"`, `%s update <id> --claim`, `%s note <id> \"<text>\"`, `%s label add <id> <label>`, `%s dep add <id> <blocker>`.\n", cmd, cmd, cmd, cmd, cmd)
-	b.WriteString("- Close: `quartermaster close <id> --by <you> --reason \"<what shipped>\"` (task close and bd close run the same checks).\n")
+	b.WriteString("- Close: `quartermaster close <id> --by <you> --reason \"<what shipped>\"` (task close runs the same checks).\n")
 	if len(mems) > 0 {
 		fmt.Fprintf(&b, "- Memories: %d stored lessons. Before working on a system, tool or service, search them: `quartermaster memory search <words>`; read one with `quartermaster memory get <key>`.\n", len(mems))
 		r.primeTaskMemories(&b, mems, task)
@@ -1144,7 +1130,7 @@ const taskUsage = `usage:
   quartermaster task blocked|count [list filters] [--json]
   quartermaster task create <title> [-t TYPE] [-p N] [-d TEXT] [--design T] [--acceptance T]
                             [--parent ID] [--assignee A] [-l L,...] [--deps ID,...] [--defer T]
-                            [--repo KEY] [--prefix P] [--json]
+                            [--repo KEY] [--prefix P] [--id ID] [--json]
   quartermaster task update <id> [--claim] [--status S] [--title T] [-d T] [-p N] [-t TYPE]
                             [--assignee A] [--parent ID] [--defer T] [--add-label L] [--remove-label L] [--json]
   quartermaster task claim|unclaim <id>
@@ -1256,7 +1242,7 @@ func taskCmd(e taskEnv, args []string) error {
 	case "dep":
 		return r.dep(a)
 	case "prime":
-		return r.prime("quartermaster task", workerTaskEnv(e.Getenv))
+		return r.prime(workerTaskEnv(e.Getenv))
 	}
 	return nil
 }

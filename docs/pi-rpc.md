@@ -28,7 +28,7 @@ python3 scripts/pi-rpc-trial.py --model openai-codex/gpt-6-astra
 ```
 
 The script builds a scratch binary, creates a private scratch Git repository,
-uses a fixture `bd` rather than the real database, points Herdr at a nonexistent
+uses a fixture tasks command rather than the real database, points Herdr at a nonexistent
 binary, and dispatches one native worker with tools/MCP disabled. Two harmless
 model turns exercise the brief and a follow-up. It checks duplicate request
 reconciliation, cancellation, stop, saved-session resume, and refusal of an

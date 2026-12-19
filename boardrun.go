@@ -212,14 +212,14 @@ func boardQuestionNotes(notes string) string {
 }
 
 // Both mutations use the revision from the same read that validated their
-// preconditions. A Board-local lock cannot serialize other bd writers.
-type boardRunBD func(...string) ([]byte, error)
+// preconditions. A Board-local lock cannot serialize other task writers.
+type boardRunTasks func(...string) ([]byte, error)
 type boardRunSnapshot struct {
 	Task
 	Revision string `json:"revision"`
 }
 
-func (bd boardRunBD) snapshot(id string) (boardRunSnapshot, error) {
+func (bd boardRunTasks) snapshot(id string) (boardRunSnapshot, error) {
 	if bd == nil {
 		return boardRunSnapshot{}, fmt.Errorf("revision-guarded Board reporting unavailable")
 	}
@@ -236,12 +236,12 @@ func (bd boardRunBD) snapshot(id string) (boardRunSnapshot, error) {
 	}
 	rev := rows[0].Revision
 	if n, err := strconv.ParseInt(rev, 10, 64); err != nil || strconv.FormatInt(n, 10) != rev {
-		return boardRunSnapshot{}, fmt.Errorf("no valid bd revision; guarded write unavailable")
+		return boardRunSnapshot{}, fmt.Errorf("no valid task revision; guarded write unavailable")
 	}
 	return rows[0], nil
 }
 
-func (bd boardRunBD) update(expected boardRunSnapshot, field, value string) error {
+func (bd boardRunTasks) update(expected boardRunSnapshot, field, value string) error {
 	_, err := bd("update", "--if-status", StatusNeedsMe, "--if-revision", expected.Revision, field, value, "--", expected.ID)
 	return err
 }
@@ -264,7 +264,7 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 	if err != nil || backend == storeBackendPG {
 		return "", fmt.Errorf("Board RUN reporting is not supported on the PostgreSQL store")
 	}
-	b, err := env.runBD.snapshot(id)
+	b, err := env.runTasks.snapshot(id)
 	if err != nil {
 		return "", err
 	}
@@ -284,13 +284,13 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 		return "", fmt.Errorf("worker is %s; reopen the row", a.Status)
 	}
 	note := "RAN: " + r.command + " → " + result + r.reportSuffix()
-	if err := env.runBD.update(b, "--append-notes", note); err != nil {
+	if err := env.runTasks.update(b, "--append-notes", note); err != nil {
 		return "", fmt.Errorf("RAN append not confirmed; worker not prompted: %w", err)
 	}
 	msg := "recorded RAN on " + id
 	// The legacy note and status operations are separate. Don't advance if an
 	// intervening change is visible, even though the report itself was saved.
-	live, err := env.runBD.snapshot(id)
+	live, err := env.runTasks.snapshot(id)
 	if err != nil {
 		return msg, fmt.Errorf("RAN noted; rechecking task: %w", err)
 	}
@@ -302,7 +302,7 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 		msg += "; question still pending (worker not prompted)"
 		return msg, nil
 	}
-	if err := env.runBD.update(live, "--status", StatusInProgress); err != nil {
+	if err := env.runTasks.update(live, "--status", StatusInProgress); err != nil {
 		return msg, fmt.Errorf("RAN noted; guarded resume not confirmed, worker not prompted: %w", err)
 	}
 	msg += "; task is in_progress"

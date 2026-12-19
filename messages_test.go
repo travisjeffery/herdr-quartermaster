@@ -864,7 +864,7 @@ func TestMessageDeadlineTellCLI(t *testing.T) {
 		t.Setenv(k, "")
 	}
 	setTasksDirEnv(t, filepath.Join(dir, "beads"))
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Apply the stack","status":"in_progress"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Apply the stack","status":"in_progress"}]`)
 	t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"b-1","pane_id":"w1:p1","agent":"pi","agent_status":"working","agent_session":{"agent":"pi"}}]`)
 	w := startFakePiWorker(t, "b-1", false)
 

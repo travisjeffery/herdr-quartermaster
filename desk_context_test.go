@@ -268,7 +268,7 @@ func TestDeskRestartHint(t *testing.T) {
 	}
 }
 
-// deskContextCmd end to end, over the fake bd and herdr: it reads threads,
+// deskContextCmd end to end, over the fake tasks command and herdr: it reads threads,
 // the desk inbox and delegations, and still never the inbox.
 func TestDeskContextCmd(t *testing.T) {
 	tk, _, _ := inboxTickerFixture(t)

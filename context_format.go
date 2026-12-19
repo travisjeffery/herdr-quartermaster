@@ -625,7 +625,7 @@ func contextWarnings(cfg Config, threads []Thread, next, ready []Task, st Ticker
 }
 
 // deriveNextTasks selects open tasks labelled "next" from a NonClosed snapshot,
-// preserving its order (matching `bd list --status open --label next`).
+// preserving its order (matching a list of open next-labelled tasks).
 func deriveNextTasks(all []Task) []Task {
 	var out []Task
 	for _, b := range all {

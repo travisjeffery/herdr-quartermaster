@@ -978,8 +978,8 @@ func TestNotifyTickerOnceEndToEndDesktopDisabled(t *testing.T) {
 		{ID: "task-ticker-1", Title: "Deploy API", Status: StatusNeedsMe, Notes: "QUESTION: Approve deploy?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 7 — prod"},
 	}
 	data, _ := json.Marshal(tasks)
-	t.Setenv("FIXTURE_BEADS", string(data))
-	write("bd", "printf '%s\\n' \"$FIXTURE_BEADS\"\n")
+	t.Setenv("FIXTURE_TASKS", string(data))
+	write("tasks-stub", "printf '%s\\n' \"$FIXTURE_TASKS\"\n")
 	write("herdr", "printf '{\"result\":{\"agents\":[]}}\\n'\n")
 
 	cfg := defaultConfig()

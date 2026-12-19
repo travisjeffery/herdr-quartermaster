@@ -16,7 +16,7 @@ zero live LLM calls, and zero modifications to user configuration or tasks:
      - tamper attempts blocked: edit/write to .auto/checks.sh, frozen_contract.txt,
        manifest.json, explicit run_experiment command override, and out-of-band
        SHA-256 tamper caught before run_experiment
-     - session_compact skips bd prime under QUARTERMASTER_ROLE=autoresearch
+     - session_compact skips task prime under QUARTERMASTER_ROLE=autoresearch
   3. Unfinalized PR handoff (bash + gh shim), review request, and quartermaster
      close all fail closed while .auto/ or autoresearch.* remain in branch diff.
   4. Clean .auto/-free branch finalization removes autoresearch:running, passes
@@ -124,7 +124,7 @@ def main():
             json.dumps({"maxIterations": 6, "compactAtPercent": 70}, indent=2) + "\n"
         )
 
-        # 5. Fixture task store + shims (bd, herdr, pi, gh, verifier).
+        # 5. Fixture task store + shims (tasks, herdr, pi, gh, verifier).
         beads_file = root / "beads.json"
         beads_file.write_text(json.dumps({
             "trial-ar": {
@@ -145,8 +145,8 @@ def main():
             },
         }, indent=2))
 
-        bd_bin = bin_dir / "bd"
-        bd_bin.write_text(
+        tasks_bin = bin_dir / "tasks-stub"
+        tasks_bin.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             "from pathlib import Path\n"
@@ -154,7 +154,7 @@ def main():
             "store = root / 'beads.json'\n"
             "data = json.loads(store.read_text())\n"
             "a = sys.argv[1:]\n"
-            "with (root / 'bd-calls.jsonl').open('a') as f:\n"
+            "with (root / 'tasks-calls.jsonl').open('a') as f:\n"
             "    f.write(json.dumps(a) + '\\n')\n"
             "if a[0] == 'prime':\n"
             "    print('SHOULD_NOT_BE_INJECTED_IN_AUTORESEARCH')\n"
@@ -191,9 +191,9 @@ def main():
             "    data[a[1]]['status'] = 'closed'\n"
             "    store.write_text(json.dumps(data, indent=2))\n"
             "else:\n"
-            "    raise SystemExit('unexpected bd call: ' + repr(a))\n"
+            "    raise SystemExit('unexpected tasks call: ' + repr(a))\n"
         )
-        bd_bin.chmod(0o755)
+        tasks_bin.chmod(0o755)
 
         herdr_bin = bin_dir / "herdr"
         herdr_bin.write_text(
@@ -278,8 +278,7 @@ def main():
         }
         env.update(
             HERDR_BIN_PATH=str(herdr_bin),
-            QUARTERMASTER_TASKS_DIR=str(root / "beads"), BEADS_DIR=str(root / "beads"),
-            QUARTERMASTER_CONFIG_DIR=str(config_dir),
+            QUARTERMASTER_TASKS_DIR=str(root / "beads"), QUARTERMASTER_TASKS_COMMAND="tasks-stub", QUARTERMASTER_CONFIG_DIR=str(config_dir),
             QUARTERMASTER_STATE_DIR=str(state_dir),
             QUARTERMASTER_BIN=str(qm),
             TRIAL_ROOT=str(root),
@@ -335,7 +334,7 @@ def main():
 
         # 10. Drive bounded campaign via REAL pi/quartermaster.ts under Node:
         #     keep (baseline #1), keep (win #2), discard (#3), checks_failed (#4),
-        #     adversarial tamper attempts blocked, compaction skips bd prime, and
+        #     adversarial tamper attempts blocked, compaction skips task prime, and
         #     unfinalized push/PR blocked.
         driver = root / "campaign-driver.mjs"
         qm_ts = state_dir / "pi" / "quartermaster.ts"
@@ -516,11 +515,11 @@ assert.equal(shaTamper?.block, true, "out-of-band tamper must block run_experime
 assert.match(shaTamper.reason, /SHA-256 mismatch/);
 writeFileSync(checksPath, savedChecks);
 
-// session_compact under QUARTERMASTER_ROLE=autoresearch must skip bd prime!
+// session_compact under QUARTERMASTER_ROLE=autoresearch must skip task prime!
 for (const h of handlers.session_compact || []) {
   await h({}, { cwd: workdir });
 }
-assert.equal(compactMessages.length, 0, "bd prime must be skipped on session_compact");
+assert.equal(compactMessages.length, 0, "task prime must be skipped on session_compact");
 
 console.log(JSON.stringify({ ok: true, runs: runCount, baseline, best }));
 """
@@ -528,8 +527,7 @@ console.log(JSON.stringify({ ok: true, runs: runCount, baseline, best }));
 
         driver_env = env.copy()
         driver_env.update(
-            QUARTERMASTER_ACTOR="pi", BEADS_ACTOR="pi",
-            QUARTERMASTER_TASK="trial-ar",
+            QUARTERMASTER_ACTOR="pi", QUARTERMASTER_TASK="trial-ar",
             QUARTERMASTER_ROLE="autoresearch",
             QUARTERMASTER_AUTORESEARCH_MANIFEST=str(manifest_path),
             QUARTERMASTER_PI_BASH_HOOKS="",
@@ -538,9 +536,9 @@ console.log(JSON.stringify({ ok: true, runs: runCount, baseline, best }));
         summary = json.loads(dr.stdout.strip().splitlines()[-1])
         assert summary["ok"] is True and summary["baseline"] == 100 and summary["best"] == 50, summary
 
-        # Verify bd prime was never invoked during session_compact.
-        bd_calls = [json.loads(line) for line in (root / "bd-calls.jsonl").read_text().splitlines()]
-        assert not any(c and c[0] == "prime" for c in bd_calls), f"unexpected bd prime call: {bd_calls}"
+        # Verify task prime was never invoked during session_compact.
+        tasks_calls = [json.loads(line) for line in (root / "tasks-calls.jsonl").read_text().splitlines()]
+        assert not any(c and c[0] == "prime" for c in tasks_calls), f"unexpected task prime call: {tasks_calls}"
 
         # Verify milestones emitted by .auto/hooks/after.sh landed in quartermaster card show.
         cards = json.loads(run([str(qm), "card", "show", "trial-ar", "--json"], env=env).stdout)
@@ -566,7 +564,7 @@ console.log(JSON.stringify({ ok: true, runs: runCount, baseline, best }));
         (worktree / "work.py").write_text(winning_work)
         run(["git", "-C", str(worktree), "add", "work.py"])
         run(["git", "-C", str(worktree), "commit", "-m", "Optimize work.py cost from 100ms to 50ms"])
-        run([str(bd_bin), "label", "remove", "trial-ar", "autoresearch:running"], env=env)
+        run([str(tasks_bin), "label", "remove", "trial-ar", "autoresearch:running"], env=env)
 
         # Verify clean diff + check-clean + gh pr create shim + verified close!
         clean_diff = run(["git", "-C", str(worktree), "diff", "--name-only", "main...HEAD"]).stdout.splitlines()

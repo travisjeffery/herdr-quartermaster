@@ -151,7 +151,7 @@ func TestCoordinatorHarnessConfig(t *testing.T) {
 
 func TestStartClaudeLayer2(t *testing.T) {
 	cfg := claudeLayer2Config()
-	env := "pane run %s export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_LAYER='exec' " + coordinatorSessionEnv + "="
+	env := "pane run %s export QUARTERMASTER_ACTOR='claude' QUARTERMASTER_LAYER='exec' " + coordinatorSessionEnv + "="
 
 	t.Run("fresh in a new workers workspace", func(t *testing.T) {
 		bin, calls := claudeLayer2Harness(t)

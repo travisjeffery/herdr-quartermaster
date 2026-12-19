@@ -10,8 +10,8 @@ The verifier runs only for strict-gated tasks: with the default `[gates] mode
 [Gate mode](configuration.md#gate-mode)).
 
 By default, the verifier runs in **strict** mode (`mode = "strict"`): it checks
-local repository files, `git`, `gh`, read-only `bd` (`BD_READONLY=1`, routed
-through `quartermaster bd-compat` under the PostgreSQL store), and `kubectl
+local repository files, `git`, `gh`, read-only `quartermaster task`
+(`show`/`list`/`search`), and `kubectl
 get`/`describe`, while blocking cloud CLIs, HTTP requests, and MCP tools. That
 default never weakens automatically.
 
@@ -27,7 +27,7 @@ non-`GET`/`HEAD` HTTP methods, and credential/secret reads.
 
 | Backend | Strict mode (default) | `mode = "live-readonly"` | Notes |
 |---|---|---|---|
-| `claude` (default) | Local files, `git`, `gh`, `bd`, `kubectl get/describe`, `--permission-mode dontAsk`, `--strict-mcp-config` | Adds validated `--allowedTools`, `--disallowedTools` (writes, secrets, mutations), optional `--mcp-config` | Uses Claude Code tool allow/deny rules |
+| `claude` (default) | Local files, `git`, `gh`, `quartermaster task`, `kubectl get/describe`, `--permission-mode dontAsk`, `--strict-mcp-config` | Adds validated `--allowedTools`, `--disallowedTools` (writes, secrets, mutations), optional `--mcp-config` | Uses Claude Code tool allow/deny rules |
 | `agy` | Headless `agy --sandbox` with read-only OS namespace sandbox, `write_file(*)` / `mcp(*)` / `read_url(*)` / live CLIs denied | Same read-only OS sandbox plus word-by-word RE2 `command(regex:...)` rules, read-only `curl` GET/HEAD, explicit `read_url` domains, and explicit read-only `mcp(server/tool)` allowlist | Enforces `Deny > Ask > Allow` on top of Linux/macOS OS sandbox |
 | `pi` | Filesystem-only (`read`, `grep`, `find`, `ls`); no shell, network, or MCP; optional ordered `model_families` chain resolved per invocation, infrastructure failures only | **Rejected** at config load time | See [docs/pi-verifier.md](pi-verifier.md#model-families-model_families) |
 | Custom `command = [...]` | Runs arbitrary verifier command | **Rejected** when combined with `live-readonly`, policy fields, or `fallback` | Use `backend = "claude"` or `backend = "agy"` so Quartermaster enforces the read-only boundary |
@@ -137,7 +137,7 @@ cloud profile and kubeconfig. `[verifier.env]` is laid over that after the
 scrubbing, for every attempt, fallbacks included, so it wins over whatever
 the closer exported. Use it to pin the verifier to read-only credentials.
 Config load rejects keys the verifier reserves for its own identity and
-isolation (the actor under either spelling, `BD_READONLY`, and the scrubbed agent and session
+isolation (the actor under either spelling, the legacy tool's `BD_READONLY`, and the scrubbed agent and session
 variables such as `PI_SESSION_ID`, `CLAUDE_CODE_*`, `HERDR_*` and
 `QUARTERMASTER_TASK`) and dynamic-loader keys (`LD_*`, `DYLD_*`). A value
 starting with `~/` expands to the home directory; any other value is used as
@@ -445,10 +445,11 @@ and verifier invocation time:
      `aws s3api get-object`, `deployer get deployment-secrets`,
      `deployer get otel-headers`, `pulumi stack export`, `--show-secrets`,
      `--with-decryption`, `--cli-input-json`, `file://`).
-   - Every verifier subprocess runs with `QUARTERMASTER_ACTOR=verifier` (and
-     `BEADS_ACTOR=verifier` for `bd`),
-     `BD_READONLY=1`, and worker/nested-agent session environment variables
-     scrubbed; `[verifier.env]` cannot set any of them.
+   - Every verifier subprocess runs with `QUARTERMASTER_ACTOR=verifier`,
+     with the legacy tool's names and worker/nested-agent session
+     environment variables scrubbed; `[verifier.env]` cannot set any of
+     them. Mutating `bd` subcommands stay denied, since the legacy tool
+     may still be installed and a deny costs nothing.
    - `kubectl` stays on the kubeconfig and credentials the verifier's
      environment selects, on every backend and in strict mode too:
      `--kubeconfig`, `--user`, `--token`, `--as*`, `--password`,
@@ -579,8 +580,7 @@ When running `backend = "agy"` in headless `--sandbox` mode (especially with
   include `gh pr`/`run`/`issue`/`release`/`workflow` read-only subcommands,
   read-only `git` subcommands (with optional `git --no-pager`),
   `quartermaster task show`/`list`/`search`, `quartermaster show`,
-  `quartermaster memory get`, `bd` and `bd --readonly` `show`/`list`/`search`,
-  and `kubectl get`/`describe` with optional leading `--context`,
+  `quartermaster memory get`, and `kubectl get`/`describe` with optional leading `--context`,
   `-n`/`--namespace`, or `-A`/`--all-namespaces` flags.
 
 ---

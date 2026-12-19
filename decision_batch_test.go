@@ -674,8 +674,8 @@ func TestDecisionBatchTickerHoldsThenBatches(t *testing.T) {
 	sinks := newBatchSinks(t)
 	tasks := []Task{{ID: "task-batch-1", Title: "Retry CI", Status: StatusNeedsMe, Notes: batchQuestion}}
 	data, _ := json.Marshal(tasks)
-	t.Setenv("FIXTURE_BEADS", string(data))
-	write("bd", "printf '%s\\n' \"$FIXTURE_BEADS\"\n")
+	t.Setenv("FIXTURE_TASKS", string(data))
+	write("tasks-stub", "printf '%s\\n' \"$FIXTURE_TASKS\"\n")
 	write("herdr", "printf '{\"result\":{\"agents\":[]}}\\n'\n")
 
 	cfg := batchConfig("07:30")

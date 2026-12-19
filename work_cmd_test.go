@@ -178,7 +178,6 @@ func TestWorkBypassPredicate(t *testing.T) {
 		{"coordinator", "status"},
 		{"dispatch", "work-0142"},
 		{"gate", "plan"},
-		{"bd-proxy", "--host", "h1"},
 		{"configure"},
 	}
 	for _, args := range deny {

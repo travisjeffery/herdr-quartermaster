@@ -51,8 +51,7 @@ with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
   ([details](docs/configuration.md#automated-verification-and-human-approvals)).
 - **The task store is the only state; external tools stay optional.** Statuses, notes,
   questions, and memories live in Quartermaster's PostgreSQL task store
-  (`quartermaster task` and `quartermaster memory`, with `quartermaster bd-compat`
-  as a transition shim for legacy `bd` callers), so any session — including the
+  (`quartermaster task` and `quartermaster memory`), so any session — including the
   coordinator after a restart — picks up where things left off. Works cleanly
   with or without GitHub (`forge = "none" | "auto" | "github"`), Linear
   (`tracker = "none"` default), or Tailscale (`[tap]` off by default).

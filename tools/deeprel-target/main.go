@@ -48,12 +48,12 @@ func main() {
 				rest = rest[1:]
 			}
 			os.Exit(runStubPi(rest))
-		case "--internal-stub-bd":
+		case "--internal-stub-tasks":
 			rest := os.Args[2:]
 			if len(rest) > 0 && rest[0] == "--" {
 				rest = rest[1:]
 			}
-			os.Exit(runStubBD(rest))
+			os.Exit(runStubTasks(rest))
 		}
 	}
 

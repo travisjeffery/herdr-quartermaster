@@ -1641,7 +1641,7 @@ func TestCoordinatorExecOptionsFor(t *testing.T) {
 		t.Fatalf("exec dir = %s", opts.Dir)
 	}
 	env := strings.Join(opts.Env, "\n")
-	for _, want := range []string{"BEADS_ACTOR=pi", "BEADS_DIR=/home/u/.beads", "QUARTERMASTER_COORDINATOR_LAYER=exec", "QUARTERMASTER_STATE_DIR=" + stateDir()} {
+	for _, want := range []string{"QUARTERMASTER_ACTOR=pi", "QUARTERMASTER_TASKS_DIR=/home/u/.beads", "QUARTERMASTER_COORDINATOR_LAYER=exec", "QUARTERMASTER_STATE_DIR=" + stateDir()} {
 		if !slices.Contains(opts.Env, want) {
 			t.Errorf("exec env lacks %s", want)
 		}

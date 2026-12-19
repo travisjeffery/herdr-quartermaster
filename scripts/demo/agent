@@ -171,7 +171,7 @@ def context_preview(ctx):
 
 def question_hash(task):
     """Computes the exact 8-char promptHash for a task's live QUESTION/OPTIONS note."""
-    raw = run(f"bd show {task} --json")
+    raw = run(f"quartermaster task show {task} --json")
     try:
         data = json.loads(raw)
         b = data[0] if isinstance(data, list) else data
@@ -327,7 +327,7 @@ def coordinator(prompt):
 # Canned progress for the worker started on camera.
 WORK = {
     "notes-c4j": [
-        ("tool", "bd show notes-c4j", ["notes-c4j · Paginate search endpoint"]),
+        ("tool", "quartermaster task show notes-c4j", ["notes-c4j · Paginate search endpoint"]),
         ("say", "Search returns every match at once. Adding cursor pagination."),
         ("edit", "internal/search/handler.go", "+41 −7"),
         ("edit", "internal/search/handler_test.go", "+68"),

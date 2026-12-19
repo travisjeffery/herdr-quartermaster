@@ -98,7 +98,7 @@ func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 
 // Structured card schema stored under <state dir>/cards/<task>/question.json
 // and <state dir>/cards/<task>/milestones.jsonl. Missing or malformed files
-// fall back cleanly to bd notes and never break /inbox.
+// fall back cleanly to task notes and never break /inbox.
 
 type tapQuestionCard struct {
 	Version        int                    `json:"version"`
@@ -1691,7 +1691,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		return item
 	}
 
-	// 2. Check for a live QUESTION:/OPTIONS: block in bd notes.
+	// 2. Check for a live QUESTION:/OPTIONS: block in task notes.
 	q, hasLiveOpts := parseNeedsMeQuestion(b.Notes)
 	card, hasCard := cards.loadQuestionCard(b.ID)
 
@@ -1773,7 +1773,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 			return item
 		}
 
-		// Standard OPTIONS: question from bd notes (or fallback when card is
+		// Standard OPTIONS: question from task notes (or fallback when card is
 		// missing, malformed, or stale).
 		item.Kind = "options"
 		item.Lines = slices.Clone(q.Lines)
@@ -1810,7 +1810,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		return item
 	}
 
-	// 3. No live OPTIONS: block in bd notes. If a fresh structured card exists
+	// 3. No live OPTIONS: block in task notes. If a fresh structured card exists
 	// for this active needs_me task (and wasn't already answered in notes),
 	// render its rich card read-only (never minting tap links that would fail
 	// taskQuestion's live-note check).

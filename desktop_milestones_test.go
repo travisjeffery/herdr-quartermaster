@@ -714,9 +714,9 @@ func TestDesktopTickerMilestonesEndToEnd(t *testing.T) {
 		}
 	}
 	notifyLog := filepath.Join(dir, "notify-payloads.log")
-	t.Setenv("FIXTURE_BEADS_FILE", tasksFile)
+	t.Setenv("FIXTURE_TASKS_FILE", tasksFile)
 	t.Setenv("NOTIFY_PAYLOADS", notifyLog)
-	write("bd", "IFS= read -r line < \"$FIXTURE_BEADS_FILE\"\nprintf '%s\\n' \"$line\"\n")
+	write("tasks-stub", "IFS= read -r line < \"$FIXTURE_TASKS_FILE\"\nprintf '%s\\n' \"$line\"\n")
 	write("herdr", `case "$*" in
 *"agent list"*) printf '{"result":{"agents":[]}}\n' ;;
 *) printf '{"result":{}}\n' ;;

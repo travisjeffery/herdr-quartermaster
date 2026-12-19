@@ -112,5 +112,5 @@ func RefuseHelperClose(writerKind string) *ProtocolError {
 		"writer":            writerKind,
 		"exempt_admissions": 0,
 		"close_admissions":  0,
-	}, "Helper sub-task cleanup requires ApplyWait; raw bd close is forbidden.")
+	}, "Helper sub-task cleanup requires ApplyWait; a raw close is forbidden.")
 }

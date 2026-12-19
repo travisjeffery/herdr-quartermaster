@@ -173,7 +173,7 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 	bd := Tasks{}
 	cache := boardCachePath()
 	pEnv := livePromptEnv(cfg, h)
-	pEnv.runBD = func(args ...string) ([]byte, error) {
+	pEnv.runTasks = func(args ...string) ([]byte, error) {
 		out, err := bd.run(args...)
 		if err == nil && args[0] == "update" {
 			invalidateTasksCache(bd.resolvedDir())
@@ -900,7 +900,7 @@ func (m *board) loadGC() cmd {
 	}
 }
 
-// loadDetail starts the selected task's slow lookups once: bd show for its
+// loadDetail starts the selected task's slow lookups once: the task for its
 // description, and the end of its agent's screen.
 func (m *board) loadDetail() []cmd {
 	r := m.sel()

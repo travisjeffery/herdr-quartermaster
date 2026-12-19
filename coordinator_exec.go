@@ -478,13 +478,6 @@ func coordinatorExecEnv(cfg Config) []string {
 			env = append(env, tasksDirEnvAssigns(dir)...)
 		}
 	}
-	if pg {
-		if qm, err := shimBinary(); err == nil {
-			if dir, err := writeBDShimFor(qm, true); err == nil {
-				env = prependPathEnv(env, dir)
-			}
-		}
-	}
 	return env
 }
 

@@ -109,11 +109,11 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(filepath.Join(dir, "bd.log"))
+			_ = os.Remove(filepath.Join(dir, "tasks.log"))
 			_ = os.Remove(filepath.Join(dir, "herdr.log"))
 			c := cfg
 			c.Autonomy.Level = tc.level
-			t.Setenv("FAKE_BEAD", tc.taskJSON)
+			t.Setenv("FAKE_TASK", tc.taskJSON)
 			var raw []Task
 			if err := json.Unmarshal([]byte(tc.taskJSON), &raw); err != nil {
 				t.Fatal(err)
@@ -131,7 +131,7 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got err=%v msg=%q", tc.wantErr, err, msg)
 			}
-			if hasLine(logLines(t, dir, "bd"), "update "+raw[0].ID+" --claim") {
+			if hasLine(logLines(t, dir, "tasks"), "update "+raw[0].ID+" --claim") {
 				t.Error("denied rollout dispatch should not claim task")
 			}
 		})
@@ -220,11 +220,11 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedTasks(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(filepath.Join(dir, "bd.log"))
+			_ = os.Remove(filepath.Join(dir, "tasks.log"))
 			_ = os.Remove(filepath.Join(dir, "herdr.log"))
 			c := cfg
 			c.Autonomy.Level = tc.level
-			t.Setenv("FAKE_BEAD", tc.taskJSON)
+			t.Setenv("FAKE_TASK", tc.taskJSON)
 			var raw []Task
 			if err := json.Unmarshal([]byte(tc.taskJSON), &raw); err != nil {
 				t.Fatal(err)
@@ -234,15 +234,15 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedTasks(t *testing.T) {
 				if err != nil {
 					t.Fatalf("expected dispatch allowed, got err=%v", err)
 				}
-				if tc.wantNote != "" && !hasLine(logLines(t, dir, "bd"), "note "+raw[0].ID+" "+tc.wantNote) {
-					t.Errorf("bd log missing %q:\n%s", tc.wantNote, strings.Join(logLines(t, dir, "bd"), "\n"))
+				if tc.wantNote != "" && !hasLine(logLines(t, dir, "tasks"), "note "+raw[0].ID+" "+tc.wantNote) {
+					t.Errorf("bd log missing %q:\n%s", tc.wantNote, strings.Join(logLines(t, dir, "tasks"), "\n"))
 				}
 				return
 			}
 			if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected errNotAutonomous containing %q, got err=%v msg=%q", tc.wantErr, err, msg)
 			}
-			if hasLine(logLines(t, dir, "bd"), "update "+raw[0].ID+" --claim") {
+			if hasLine(logLines(t, dir, "tasks"), "update "+raw[0].ID+" --claim") {
 				t.Error("denied dispatch should not claim task")
 			}
 		})
@@ -256,10 +256,10 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedTasks(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(shortState) })
 		t.Setenv("QUARTERMASTER_STATE_DIR", shortState)
-		_ = os.Remove(filepath.Join(dir, "bd.log"))
+		_ = os.Remove(filepath.Join(dir, "tasks.log"))
 		c := cfg
 		c.Autonomy.Level = 4
-		t.Setenv("FAKE_BEAD", `[{"id":"rpc-unsel-4","title":"Backlog RPC","status":"open"}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"rpc-unsel-4","title":"Backlog RPC","status":"open"}]`)
 		_, err = dispatch(c, newHerdr(), "rpc-unsel-4", DispatchOpts{Backend: rpcBackend, Kind: "pi", By: "coordinator"})
 		if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
 			t.Fatalf("expected pi-rpc unselected dispatch class 5 refusal at L4, got %v", err)
@@ -269,16 +269,16 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedTasks(t *testing.T) {
 
 func TestDispatchWithRolloutTargetFlagAndIdempotency(t *testing.T) {
 	dir := fakeRoleTools(t)
-	// Extend fake bd to handle `create` returning JSON and `list` returning FAKE_BEADS_LIST.
-	bdScript := `#!/bin/sh
-echo "$*" >> "$LOG/bd.log"
+	// Extend fake tasks command to handle `create` returning JSON and `list` returning FAKE_TASKS_LIST.
+	tasksScript := `#!/bin/sh
+echo "$*" >> "$LOG/tasks.log"
 case "$1" in
-show) echo "$FAKE_BEAD" ;;
-list) echo "${FAKE_BEADS_LIST:-[]}" ;;
+show) echo "$FAKE_TASK" ;;
+list) echo "${FAKE_TASKS_LIST:-[]}" ;;
 create) echo '{"id":"roll-99","title":"Rollout Ship cache to dev","status":"open","labels":["role:rollout","rollout-target:dev"]}' ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte(tasksScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -288,7 +288,7 @@ esac
 	cfg.Autonomy.Dev = []string{"dev*", "latest"}
 
 	// Fail closed if --rollout-target is invalid or combined with a non-implementer role.
-	t.Setenv("FAKE_BEAD", `[{"id":"impl-1","title":"Ship cache","status":"open"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"impl-1","title":"Ship cache","status":"open"}]`)
 	if _, err := dispatch(cfg, newHerdr(), "impl-1", DispatchOpts{RolloutTarget: "bad target"}); err == nil || !strings.Contains(err.Error(), "invalid rollout target") {
 		t.Fatalf("expected invalid rollout target error, got %v", err)
 	}
@@ -297,8 +297,8 @@ esac
 	}
 
 	// Happy path: dispatch implementer with --rollout-target dev creates sibling rollout task blocked on impl-1.
-	t.Setenv("FAKE_BEAD", `[{"id":"impl-1","title":"Ship cache","status":"open","priority":2,"parent":"epic-7","labels":["repo:infra"]}]`)
-	t.Setenv("FAKE_BEADS_LIST", `[]`)
+	t.Setenv("FAKE_TASK", `[{"id":"impl-1","title":"Ship cache","status":"open","priority":2,"parent":"epic-7","labels":["repo:infra"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[]`)
 	msg, err := dispatch(cfg, newHerdr(), "impl-1", DispatchOpts{RolloutTarget: "dev", By: "coordinator"})
 	if err != nil {
 		t.Fatalf("dispatch --rollout-target dev: %v", err)
@@ -306,17 +306,17 @@ esac
 	if !strings.Contains(msg, "chained rollout task roll-99 (target dev, class 5) blocked on impl-1") {
 		t.Fatalf("dispatch msg missing chained rollout summary: %q", msg)
 	}
-	fullBDLog := strings.Join(logLines(t, dir, "bd"), "\n")
-	if !strings.Contains(fullBDLog, "create Rollout Ship cache to dev") {
-		t.Fatalf("expected bd create call in log:\n%s", fullBDLog)
+	fullTasksLog := strings.Join(logLines(t, dir, "tasks"), "\n")
+	if !strings.Contains(fullTasksLog, "create Rollout Ship cache to dev") {
+		t.Fatalf("expected bd create call in log:\n%s", fullTasksLog)
 	}
 	for _, want := range []string{"--parent epic-7", "role:rollout,rollout-target:dev,repo:infra", "--deps blocked-by:impl-1"} {
-		if !strings.Contains(fullBDLog, want) {
-			t.Errorf("bd create log missing %q:\n%s", want, fullBDLog)
+		if !strings.Contains(fullTasksLog, want) {
+			t.Errorf("bd create log missing %q:\n%s", want, fullTasksLog)
 		}
 	}
-	if strings.Contains(fullBDLog, "--parent impl-1") {
-		t.Errorf("rollout task must not be parented under impl-1:\n%s", fullBDLog)
+	if strings.Contains(fullTasksLog, "--parent impl-1") {
+		t.Errorf("rollout task must not be parented under impl-1:\n%s", fullTasksLog)
 	}
 }
 
@@ -424,8 +424,8 @@ func TestDispatchResourceLockBlocksConcurrentAndAllowsForceOrRelease(t *testing.
 	cfg.Autonomy.Level = 5
 
 	// 1. Blocked while holder-1 (in_progress) holds lock:staging-cluster (even with --by TJ).
-	t.Setenv("FAKE_BEAD", `[{"id":"task-2","title":"Deploy staging schema","status":"open","labels":["lock:staging-cluster"]}]`)
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"holder-1","title":"Run staging upgrade","status":"in_progress","labels":["lock:staging-cluster"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-2","title":"Deploy staging schema","status":"open","labels":["lock:staging-cluster"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"holder-1","title":"Run staging upgrade","status":"in_progress","labels":["lock:staging-cluster"]}]`)
 	_, err := dispatch(cfg, newHerdr(), "task-2", DispatchOpts{By: "TJ"})
 	if !errors.Is(err, errResourceLocked) {
 		t.Fatalf("expected errResourceLocked, got %v", err)
@@ -435,7 +435,7 @@ func TestDispatchResourceLockBlocksConcurrentAndAllowsForceOrRelease(t *testing.
 			t.Errorf("error missing %q: %v", want, err)
 		}
 	}
-	if hasLine(logLines(t, dir, "bd"), "update task-2 --claim") {
+	if hasLine(logLines(t, dir, "tasks"), "update task-2 --claim") {
 		t.Error("locked dispatch must not claim task")
 	}
 	if hasLine(logLines(t, dir, "herdr"), "worktree create") || hasLine(logLines(t, dir, "herdr"), "agent start") {
@@ -449,26 +449,26 @@ func TestDispatchResourceLockBlocksConcurrentAndAllowsForceOrRelease(t *testing.
 	}
 
 	// 3. Malformed lock: label fails closed even with --force.
-	t.Setenv("FAKE_BEAD", `[{"id":"task-bad","title":"Bad lock","status":"open","labels":["lock:"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-bad","title":"Bad lock","status":"open","labels":["lock:"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "task-bad", DispatchOpts{Force: true, By: "TJ"}); err == nil || !strings.Contains(err.Error(), "empty lock:") {
 		t.Fatalf("malformed lock with --force should fail closed, got %v", err)
 	}
 
 	// 4. --force overrides a held lock and dispatches cleanly.
-	_ = os.Remove(filepath.Join(dir, "bd.log"))
+	_ = os.Remove(filepath.Join(dir, "tasks.log"))
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
-	t.Setenv("FAKE_BEAD", `[{"id":"task-2","title":"Deploy staging schema","status":"open","labels":["lock:staging-cluster"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-2","title":"Deploy staging schema","status":"open","labels":["lock:staging-cluster"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "task-2", DispatchOpts{Force: true, By: "coordinator"}); err != nil {
 		t.Fatalf("dispatch --force should override held lock: %v", err)
 	}
-	if !hasLine(logLines(t, dir, "bd"), "update task-2 --claim") {
+	if !hasLine(logLines(t, dir, "tasks"), "update task-2 --claim") {
 		t.Error("forced dispatch should claim task")
 	}
 
 	// 5. Once holder-1 closes (or removes the lock label), dispatch succeeds without --force.
-	_ = os.Remove(filepath.Join(dir, "bd.log"))
+	_ = os.Remove(filepath.Join(dir, "tasks.log"))
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"holder-1","title":"Run staging upgrade","status":"closed","labels":["lock:staging-cluster"]},{"id":"holder-2","title":"No longer locked","status":"in_progress","labels":[]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"holder-1","title":"Run staging upgrade","status":"closed","labels":["lock:staging-cluster"]},{"id":"holder-2","title":"No longer locked","status":"in_progress","labels":[]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "task-2", DispatchOpts{By: "coordinator"}); err != nil {
 		t.Fatalf("dispatch after lock release failed: %v", err)
 	}
@@ -555,7 +555,7 @@ func TestOpenDeskSessionStartsLayer2ThenDesk(t *testing.T) {
 	}
 	want := "agent list\n" +
 		"workspace create --cwd " + cfg.deskDir() + " --label quartermaster-desk --focus\n" +
-		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_LAYER='desk'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' QUARTERMASTER_LAYER='desk'\n" +
 		"agent start quartermaster-desk --kind claude --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster-desk " + deskFirstPrompt + "\n"
 	if got := herdrCalls(t, calls); got != want {
@@ -621,11 +621,11 @@ func TestOpenDeskSessionStartsHerdrLayer2Unfocused(t *testing.T) {
 	}
 	want := "agent list\n" +
 		"workspace create --cwd " + coordinatorHome() + " --label quartermaster --no-focus\n" +
-		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_LAYER='exec'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' QUARTERMASTER_LAYER='exec'\n" +
 		"agent start quartermaster --kind claude --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster " + layer2FirstPrompt + "\n" +
 		"workspace create --cwd " + cfg.deskDir() + " --label quartermaster-desk --focus\n" +
-		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_LAYER='desk'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' QUARTERMASTER_LAYER='desk'\n" +
 		"agent start quartermaster-desk --kind claude --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster-desk " + deskFirstPrompt + "\n"
 	if got := herdrCalls(t, calls); got != want {
@@ -772,7 +772,7 @@ func TestOpenCoordinatorDelegatedHerdrLayer2(t *testing.T) {
 	}
 	want := "agent list\n" +
 		"workspace create --cwd " + coordinatorHome() + " --label quartermaster --focus\n" +
-		"pane run w5:p1 export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex' QUARTERMASTER_LAYER='exec'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='codex' QUARTERMASTER_LAYER='exec'\n" +
 		"agent start quartermaster --kind codex --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster " + layer2FirstPrompt + "\n"
 	if got := herdrCalls(t, calls); got != want {
@@ -962,12 +962,12 @@ func TestDispatchCalibratedRoleEffortWiring(t *testing.T) {
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(filepath.Join(dir, "herdr.log"))
-			_ = os.Remove(filepath.Join(dir, "bd.log"))
+			_ = os.Remove(filepath.Join(dir, "tasks.log"))
 			cfg := hostsConfig()
 			cfg.WorkerAgent = tc.kind
 			cfg.Roles = tc.rolesCfg
 			taskID := "eff-" + strconv.Itoa(i+1)
-			t.Setenv("FAKE_BEAD", `[{"id":"`+taskID+`","title":"Calibrated effort test","status":"open","labels":["next"]}]`)
+			t.Setenv("FAKE_TASK", `[{"id":"`+taskID+`","title":"Calibrated effort test","status":"open","labels":["next"]}]`)
 			if _, err := dispatch(cfg, newHerdr(), taskID, DispatchOpts{Role: tc.role}); err != nil {
 				t.Fatalf("dispatch(%s, %s): %v", tc.kind, tc.role, err)
 			}
@@ -1071,7 +1071,7 @@ func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
 		for _, kind := range []string{"claude", "codex", "muse", "agy"} {
 			_ = os.Remove(filepath.Join(dir, "herdr.log"))
 			id := "fb-" + kind
-			t.Setenv("FAKE_BEAD", `[{"id":"`+id+`","title":"Non-pi agent","status":"open","labels":["next"]}]`)
+			t.Setenv("FAKE_TASK", `[{"id":"`+id+`","title":"Non-pi agent","status":"open","labels":["next"]}]`)
 			msg, err := dispatch(cfg, newHerdr(), id, DispatchOpts{Kind: kind, By: cfg.operatorName()})
 			if err != nil {
 				t.Fatalf("dispatch(--agent %s): %v", kind, err)
@@ -1090,7 +1090,7 @@ func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
 
 	t.Run("implicit worker_backend=pi-rpc routes explicit --role browser to herdr", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
-		t.Setenv("FAKE_BEAD", `[{"id":"fb-role1","title":"Browser role","status":"open","labels":["next"]}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"fb-role1","title":"Browser role","status":"open","labels":["next"]}]`)
 		msg, err := dispatch(cfg, newHerdr(), "fb-role1", DispatchOpts{Role: "browser", By: cfg.operatorName()})
 		if err != nil {
 			t.Fatalf("dispatch(--role browser): %v", err)
@@ -1105,7 +1105,7 @@ func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
 
 	t.Run("implicit worker_backend=pi-rpc routes task role:browser label to herdr", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
-		t.Setenv("FAKE_BEAD", `[{"id":"fb-role2","title":"Browser label","status":"open","labels":["next","role:browser"]}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"fb-role2","title":"Browser label","status":"open","labels":["next","role:browser"]}]`)
 		msg, err := dispatch(cfg, newHerdr(), "fb-role2", DispatchOpts{By: cfg.operatorName()})
 		if err != nil {
 			t.Fatalf("dispatch(role:browser): %v", err)
@@ -1123,7 +1123,7 @@ func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
 		if err := writeTestJSON(filepath.Join(rpcDir("fb-res"), "worker.json"), rpcWorker{Task: "fb-res", Cwd: t.TempDir()}); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("FAKE_BEAD", `[{"id":"fb-res","title":"Reserved native","status":"in_progress","labels":["next","role:browser"]}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"fb-res","title":"Reserved native","status":"in_progress","labels":["next","role:browser"]}]`)
 
 		for _, tc := range []struct {
 			name string
@@ -1143,7 +1143,7 @@ func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
 	})
 
 	t.Run("implicit worker_backend=pi-rpc keeps default implementer on pi-rpc even when worker_agent=claude", func(t *testing.T) {
-		t.Setenv("FAKE_BEAD", `[{"id":"fb-impl","title":"Default implementer","status":"open","labels":["next"]}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"fb-impl","title":"Default implementer","status":"open","labels":["next"]}]`)
 		// Passing Focus: true proves the implicit implementer dispatch stayed on
 		// pi-rpc (which rejects Focus: true) rather than falling back to herdr.
 		if _, err := dispatch(cfg, newHerdr(), "fb-impl", DispatchOpts{Focus: true, By: cfg.operatorName()}); err == nil || !strings.Contains(err.Error(), "pi-rpc has no pane") {
@@ -1202,7 +1202,7 @@ func TestFocusTaskUnderPiRPCDefault(t *testing.T) {
 	t.Run("fresh non-pi role focuses new herdr pane", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-		t.Setenv("FAKE_BEAD", `[{"id":"foc-br","title":"Browser focus","status":"open","labels":["next","role:browser"]}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"foc-br","title":"Browser focus","status":"open","labels":["next","role:browser"]}]`)
 		msg, err := focusTask(cfg, newHerdr(), "foc-br", "", "")
 		if err != nil {
 			t.Fatalf("focusTask(browser): %v", err)
@@ -1218,7 +1218,7 @@ func TestFocusTaskUnderPiRPCDefault(t *testing.T) {
 	t.Run("fresh implementer task dispatches pi-rpc without failing on Focus: true", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-		t.Setenv("FAKE_BEAD", `[{"id":"foc-new","title":"Fresh native focus","status":"open","labels":["next"]}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"foc-new","title":"Fresh native focus","status":"open","labels":["next"]}]`)
 		stopSentinel := errors.New("test-stop-before-supervisor")
 		prevStart := startRPCSupervisor
 		startRPCSupervisor = func(string) error { return stopSentinel }

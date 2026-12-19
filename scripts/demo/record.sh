@@ -14,7 +14,9 @@
 # out the waits marked here (an agent starting, the ticker's next GitHub
 # pass), rsvg-convert makes PNGs and ffmpeg the video.
 #
-# Needs: go, herdr, bd, tmux, python3, rsvg-convert, ffmpeg, ImageMagick. Takes ~2 minutes.
+# Needs: go, herdr, PostgreSQL, tmux, python3, rsvg-convert, ffmpeg, ImageMagick.
+# Takes ~2 minutes. The store is a scratch cluster under $D, socket and all:
+# XDG_RUNTIME_DIR moves with it, or the demo would find your own store's socket.
 set -eu
 cd "$(dirname "$0")/../.."
 SRC=$(pwd)
@@ -34,6 +36,8 @@ teardown() {
   if [ -f "$D/env.sh" ]; then
     (. "$D/env.sh" && quartermaster ticker stop >/dev/null 2>&1; herdr server stop >/dev/null 2>&1) || true
   fi
+  # store serve turns SIGTERM into Postgres's fast shutdown.
+  [ -f "$D/store.pid" ] && kill "$(cat "$D/store.pid")" 2>/dev/null || true
   tmux -L qmdemo kill-server 2>/dev/null || true
 }
 
@@ -45,7 +49,7 @@ sleep 0.5
 rm -rf "$D"
 # On any failure, stop the capture loop and the scratch session.
 trap 'rm -f "$D/recording"; teardown' EXIT
-mkdir -p "$D/bin" "$D/plugin/bin" "$D/home/.config/herdr" "$D/home/.config/quartermaster" "$D/rec"
+mkdir -p "$D/run" "$D/bin" "$D/plugin/bin" "$D/home/.config/herdr" "$D/home/.config/quartermaster" "$D/rec"
 H_=$D/home
 
 say "building quartermaster"
@@ -93,8 +97,8 @@ chmod +x "$D/bin/"*
 cat >"$D/env.sh" <<EOF
 unset HERDR_PANE_ID HERDR_ENV HERDR_TAB_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_BIN_PATH QUARTERMASTER_TASKS_DIR BEADS_DIR QUARTERMASTER_ACTOR BEADS_ACTOR TMUX
 for v in \$(env | sed -n 's/^\(QUARTERMASTER_[A-Z_]*\|FLATCIRCLE_[A-Z_]*\|KELPIE_[A-Z_]*\|SHEPHERD_[A-Z_]*\)=.*/\1/p'); do unset \$v; done
-export HOME=$H_ XDG_CONFIG_HOME=$H_/.config XDG_STATE_HOME=$H_/.local/state XDG_DATA_HOME=$H_/.local/share XDG_CACHE_HOME=$H_/.cache
-export QUARTERMASTER_TASKS_DIR=$H_/src/notes/.beads BEADS_DIR=$H_/src/notes/.beads BD_NON_INTERACTIVE=1 QM_DEMO=$D PATH=$D/bin:\$PATH SHELL=/bin/zsh COLORTERM=truecolor
+export HOME=$H_ XDG_CONFIG_HOME=$H_/.config XDG_STATE_HOME=$H_/.local/state XDG_DATA_HOME=$H_/.local/share XDG_CACHE_HOME=$H_/.cache XDG_RUNTIME_DIR=$D/run
+export QM_DEMO=$D PATH=$D/bin:\$PATH SHELL=/bin/zsh COLORTERM=truecolor
 export GIT_AUTHOR_NAME=Demo GIT_AUTHOR_EMAIL=demo@example.com GIT_COMMITTER_NAME=Demo GIT_COMMITTER_EMAIL=demo@example.com
 EOF
 . "$D/env.sh"
@@ -151,6 +155,9 @@ level = 5
 
 [desktop]
 enabled = false
+
+[store]
+backend = "postgres"
 EOF
 
 say "seeding the notes repo and its tasks"
@@ -161,11 +168,16 @@ printf '# notes\n\nA small notes app.\n' >README.md
 printf 'package search\n' >internal/search/handler.go
 git add -A && git commit -qm "Initial commit"
 git remote add origin https://github.com/acme/notes.git
-bd init --prefix notes --stealth --quiet --non-interactive </dev/null >/dev/null 2>&1
-bd config set status.custom needs_me >/dev/null
-bd metrics off >/dev/null 2>&1 || true
+quartermaster store init >/dev/null
+quartermaster store serve >"$D/store.log" 2>&1 &
+echo $! >"$D/store.pid"
+i=0
+until quartermaster store migrate >/dev/null 2>&1; do
+  i=$((i + 1)); [ $i -lt 100 ] || { say "the scratch store did not start"; cat "$D/store.log" >&2; exit 1; }
+  sleep 0.2
+done
 task() { # id priority type title [labels]
-  bd create --id "$1" -p "$2" -t "$3" "$4" ${5:+--labels "$5"} --silent >/dev/null
+  quartermaster task create --id "$1" -p "$2" -t "$3" "$4" ${5:+--labels "$5"} >/dev/null
 }
 task notes-7qk 1 task "Add rate limiting to the API"
 task notes-9wc 2 task "Upgrade the Postgres driver to v5"
@@ -224,9 +236,9 @@ quartermaster dispatch notes-7qk --by demo >/dev/null
 quartermaster dispatch notes-9wc --by demo >/dev/null
 quartermaster dispatch notes-h6p --agent codex --by demo >/dev/null
 quartermaster dispatch notes-r8t --by demo >/dev/null
-bd note notes-9wc "PR: https://github.com/acme/notes/pull/45" >/dev/null
-bd note notes-r8t "PR: https://github.com/acme/notes/pull/47" >/dev/null
-bd note notes-h6p "PR: https://github.com/acme/notes/pull/48" >/dev/null
+quartermaster task note notes-9wc "PR: https://github.com/acme/notes/pull/45" >/dev/null
+quartermaster task note notes-r8t "PR: https://github.com/acme/notes/pull/47" >/dev/null
+quartermaster task note notes-h6p "PR: https://github.com/acme/notes/pull/48" >/dev/null
 quartermaster ticker stop >/dev/null 2>&1 || true
 rm -f "$XDG_STATE_HOME/quartermaster/state.json"
 quartermaster ticker start >/dev/null
@@ -245,14 +257,14 @@ done
 quartermaster coordinator >/dev/null
 # A worker asks a structured QUESTION/OPTIONS decision, and a PR's e2e check
 # fails: the ticker turns both into inbox items on its next passes.
-bd note notes-7qk "$(printf '%s\n' \
+quartermaster task note notes-7qk "$(printf '%s\n' \
   'QUESTION: Limit per API key or per client IP? Recommendation: 1 — avoids throttling shared NATs.' \
   'OPTIONS:' \
   '1. Per API key (100 req/min)' \
   '2. Per client IP (60 req/min)' \
   '3. Both, whichever trips first' \
   'CLASS: 2 — API behavior on this PR')" >/dev/null
-bd update notes-7qk --status needs_me >/dev/null
+quartermaster task update notes-7qk --status needs_me >/dev/null
 world REVIEW_REQUIRED BLOCKED BLOCKED FAILURE
 i=0
 until grep -rq '"needs_you"' "$XDG_STATE_HOME/quartermaster/inbox/" 2>/dev/null \

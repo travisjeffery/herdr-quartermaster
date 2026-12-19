@@ -526,7 +526,7 @@ func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
 	if err := os.WriteFile(agentsFile, rawAgents, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bdBin := filepath.Join(binDir, "bd")
+	bdBin := filepath.Join(binDir, "tasks-stub")
 	if err := os.WriteFile(bdBin, []byte("#!/bin/sh\ncat "+shellQuote(tasksFile)+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -870,7 +870,7 @@ func TestTickerOnceSteadyStateSkipsStateRewrite(t *testing.T) {
 	if err := os.WriteFile(agentsFile, rawAgents, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte("#!/bin/sh\ncat "+shellQuote(tasksFile)+"\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "tasks-stub"), []byte("#!/bin/sh\ncat "+shellQuote(tasksFile)+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	herdrBin := filepath.Join(binDir, "herdr")

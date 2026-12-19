@@ -972,12 +972,6 @@ func rpcWorkerEnv(cfg Config, id string) []string {
 				env = prependPathEnv(env, dir)
 			}
 		}
-	} else if pg {
-		if qm, err := shimBinary(); err == nil {
-			if dir, err := writeBDShimFor(qm, true); err == nil {
-				env = prependPathEnv(env, dir)
-			}
-		}
 	}
 	return env
 }

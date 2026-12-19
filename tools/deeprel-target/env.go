@@ -175,8 +175,8 @@ func (e *sandboxEnv) ensureLayout() error {
 	if err := writeExecutableIfChanged(filepath.Join(e.stubBin, "pi"), []byte(piWrapper)); err != nil {
 		return err
 	}
-	bdWrapper := fmt.Sprintf("#!/bin/sh\nexec %s --internal-stub-bd -- \"$@\"\n", shellQuote(exe))
-	if err := writeExecutableIfChanged(filepath.Join(e.stubBin, "bd"), []byte(bdWrapper)); err != nil {
+	tasksWrapper := fmt.Sprintf("#!/bin/sh\nexec %s --internal-stub-tasks -- \"$@\"\n", shellQuote(exe))
+	if err := writeExecutableIfChanged(filepath.Join(e.stubBin, "tasks-stub"), []byte(tasksWrapper)); err != nil {
 		return err
 	}
 	return nil
@@ -263,6 +263,8 @@ func (e *sandboxEnv) scrubbedQuartermasterEnv(extra ...string) []string {
 		"XDG_DATA_HOME=" + filepath.Join(e.qmHome, ".local", "share"),
 		"QUARTERMASTER_STATE_DIR=" + e.qmState,
 		"QUARTERMASTER_CONFIG_DIR=" + e.qmConfig,
+		// No store in the sandbox, so tasks come from the stub above.
+		"QUARTERMASTER_TASKS_COMMAND=tasks-stub",
 		"DEEPREL_STATE_DIR=" + e.stateDir,
 		"DEEPREL_CONTROL_DIR=" + e.controlDir,
 		"QM_DEEPREL_FAULTS_DIR=" + e.faultsDir,

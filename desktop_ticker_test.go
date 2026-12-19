@@ -27,8 +27,8 @@ func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 		tasks = append(tasks, th.Task)
 	}
 	data, _ := json.Marshal(tasks)
-	t.Setenv("FIXTURE_BEADS", string(data))
-	write("bd", "echo \"$*\" >> \"$LOG/bd.log\"\nprintf '%s\\n' \"$FIXTURE_BEADS\"\n")
+	t.Setenv("FIXTURE_TASKS", string(data))
+	write("tasks-stub", "echo \"$*\" >> \"$LOG/tasks.log\"\nprintf '%s\\n' \"$FIXTURE_TASKS\"\n")
 	write("herdr", "exit 1\n")
 	notifier := filepath.Join(dir, "notify-send")
 	if err := os.Rename(notifier, notifier+".held"); err != nil {
@@ -94,7 +94,7 @@ func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 	if lines := logLines(t, dir, "notify-send"); len(lines) != 1 {
 		t.Fatalf("not coalesced: %v", lines)
 	}
-	for _, line := range logLines(t, dir, "bd") {
+	for _, line := range logLines(t, dir, "tasks") {
 		if !strings.HasPrefix(line, "list ") {
 			t.Fatalf("notification mutated task: %s", line)
 		}

@@ -15,7 +15,7 @@ Every run executes entirely inside the sandbox directory (`DEEPREL_STATE_DIR`):
   `BD_*`, `HERDR_*`, `PI_*`, and provider credential variables, pinning
   `QUARTERMASTER_STATE_DIR`, `QUARTERMASTER_CONFIG_DIR`, `HOME`, `TMPDIR`, and
   `XDG_*` inside `DEEPREL_STATE_DIR`.
-- A deterministic local stub `pi` (`--mode rpc`) and stub `bd` are placed ahead
+- A deterministic local stub `pi` (`--mode rpc`) and stub tasks command are placed ahead
   of system directories on `PATH`, so no network calls, LLM calls, live host
   state, or running host daemons are ever touched.
 - Every spawned background supervisor, stub `pi` process, and loopback

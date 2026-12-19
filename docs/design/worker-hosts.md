@@ -1,7 +1,18 @@
 # Worker hosts: running workers on more than one machine
 
-Status: **accepted** (2026-10-15), not yet implemented. Nothing here changes
-behavior until the phases below land. The decisions are recorded at the end.
+Status: **accepted** (2026-10-15), partly implemented. The decisions are
+recorded at the end.
+
+> **The proxy phases are superseded (2026-12-19, issue 434 step C).** This
+> design reaches the task store from a worker host through a forced-command
+> SSH proxy, with a `bd` shim in the image and a `beads-key` secret, and treats
+> direct Tailnet mTLS as the later option. The shim, the proxy and
+> `bd-compat` have been removed, and mTLS is the one way in: an unset
+> `store_access` means it, and `"bd-proxy"` is refused by name. Everything
+> below that assumes the proxy — the shim, the key, the forced-command line,
+> the phase that installs them — won't happen as written. The text stays as
+> the record of what was decided; reworking the image and bootstrap around a
+> store bundle is a decision still to make.
 
 ## Summary
 

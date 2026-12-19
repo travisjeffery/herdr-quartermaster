@@ -941,7 +941,7 @@ func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, name string, sc Sche
 
 // evaluateSchedulePass evaluates due schedules (or one named schedule when
 // targetName != ""). When haveTasks is true (ticker pass), it reuses the
-// already-fetched non-closed tasks instead of spawning a duplicate `bd list`.
+// already-fetched non-closed tasks instead of spawning a duplicate task list.
 // When no schedules are configured or none are due (and !force), it performs
 // zero subprocesses and zero disk writes.
 func evaluateSchedulePass(

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -179,162 +178,115 @@ func TestNewConfigKeysRoundTrip(t *testing.T) {
 	}
 }
 
-func TestConfigEnvPair(t *testing.T) {
+// bd's own variables aren't read any more. An environment isn't a file on
+// disk, so there's nothing to be compatible with: a stale BEADS_DIR in an
+// agent's settings is ignored rather than argued with.
+func TestConfigEnvIgnoresBDsNames(t *testing.T) {
 	getenv := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }
 	}
-	for _, c := range []struct {
-		name string
-		env  map[string]string
-		want string
-		err  bool
-	}{
-		{"neither", nil, "", false},
-		{"old only", map[string]string{"BEADS_DIR": "/old"}, "/old", false},
-		{"new only", map[string]string{"QUARTERMASTER_TASKS_DIR": "/new"}, "/new", false},
-		{"both equal", map[string]string{"QUARTERMASTER_TASKS_DIR": "/x", "BEADS_DIR": "/x"}, "/x", false},
-		{"both different", map[string]string{"QUARTERMASTER_TASKS_DIR": "/new", "BEADS_DIR": "/old"}, "/new", true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			got, err := tasksDirEnv(getenv(c.env))
-			if got != c.want || (err != nil) != c.err {
-				t.Errorf("tasksDirEnv = %q, %v; want %q, err=%v", got, err, c.want, c.err)
-			}
-			if err != nil && (!strings.Contains(err.Error(), "QUARTERMASTER_TASKS_DIR") || !strings.Contains(err.Error(), "BEADS_DIR")) {
-				t.Errorf("the error doesn't name both variables: %v", err)
-			}
-		})
+	if got := tasksDirEnv(getenv(map[string]string{"BEADS_DIR": "/old"})); got != "" {
+		t.Errorf("tasksDirEnv read BEADS_DIR: %q", got)
 	}
-	// The actor's readers have always trimmed it, so whitespace isn't a
-	// disagreement. A path keeps its trailing space.
-	if got, err := actorEnv(getenv(map[string]string{"QUARTERMASTER_ACTOR": " pi ", "BEADS_ACTOR": "pi"})); got != "pi" || err != nil {
-		t.Errorf("actorEnv = %q, %v", got, err)
+	if got := tasksDirEnv(getenv(map[string]string{"QUARTERMASTER_TASKS_DIR": "/new ", "BEADS_DIR": "/old"})); got != "/new " {
+		t.Errorf("tasksDirEnv = %q; a path keeps its trailing space", got)
 	}
-	if _, err := tasksDirEnv(getenv(map[string]string{"QUARTERMASTER_TASKS_DIR": "/x ", "BEADS_DIR": "/x"})); err == nil {
-		t.Error("a directory differing by a trailing space was accepted")
+	if got := actorEnvValue(getenv(map[string]string{"BEADS_ACTOR": "claude"})); got != "" {
+		t.Errorf("actorEnvValue read BEADS_ACTOR: %q", got)
+	}
+	if got := actorEnvValue(getenv(map[string]string{"QUARTERMASTER_ACTOR": " pi "})); got != "pi" {
+		t.Errorf("actorEnvValue = %q", got)
 	}
 }
 
 func TestLoadConfigEnvironment(t *testing.T) {
-	t.Run("a disagreeing pair is refused before a command runs", func(t *testing.T) {
-		for _, env := range []map[string]string{
-			{envTasksDir: "/new", compatEnvTasksDir: "/old"},
-			{envActor: "pi", compatEnvTasksActor: "claude"},
-		} {
-			compatConfigDir(t, "repo = \"/tmp/repo\"\n")
-			for k, v := range env {
-				t.Setenv(k, v)
-			}
-			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "disagree") {
-				t.Errorf("loadConfig with %v = %v", env, err)
-			}
+	t.Run("a stale bd variable doesn't stop a command", func(t *testing.T) {
+		compatConfigDir(t, "repo = \"/tmp/repo\"\n")
+		t.Setenv(compatEnvTasksDir, "/old")
+		t.Setenv(compatEnvTasksActor, "claude")
+		t.Setenv(envActor, "pi")
+		if _, err := loadConfig(); err != nil {
+			t.Errorf("loadConfig refused a stale bd environment: %v", err)
 		}
 	})
-	t.Run("one spelling fills in the other, with its own value", func(t *testing.T) {
-		for _, given := range []string{envTasksDir, compatEnvTasksDir} {
-			compatConfigDir(t, "repo = \"/tmp/repo\"\ntasks_dir = \"/tmp/from-config\"\n")
-			t.Setenv(given, "/tmp/from-env")
-			cfg, err := loadConfig()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if cfg.TasksDir != "/tmp/from-config" {
-				t.Errorf("the environment overrode the config: %q", cfg.TasksDir)
-			}
-			// The other spelling gets the environment's value, not the
-			// config's, so the next load in this process doesn't find a
-			// disagreement this one manufactured.
-			if os.Getenv(envTasksDir) != "/tmp/from-env" || os.Getenv(compatEnvTasksDir) != "/tmp/from-env" {
-				t.Errorf("env after load = %q / %q", os.Getenv(envTasksDir), os.Getenv(compatEnvTasksDir))
-			}
-			if _, err := loadConfig(); err != nil {
-				t.Errorf("the second load failed: %v", err)
-			}
+	t.Run("the environment's directory stands", func(t *testing.T) {
+		compatConfigDir(t, "repo = \"/tmp/repo\"\ntasks_dir = \"/tmp/from-config\"\n")
+		t.Setenv(envTasksDir, "/tmp/from-env")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.TasksDir != "/tmp/from-config" {
+			t.Errorf("the environment overrode the config: %q", cfg.TasksDir)
+		}
+		if os.Getenv(envTasksDir) != "/tmp/from-env" {
+			t.Errorf("env after load = %q", os.Getenv(envTasksDir))
+		}
+		if _, err := loadConfig(); err != nil {
+			t.Errorf("the second load failed: %v", err)
 		}
 	})
-	t.Run("neither spelling gets the config's directory", func(t *testing.T) {
+	t.Run("an old TOML key still names the directory", func(t *testing.T) {
 		compatConfigDir(t, "repo = \"/tmp/repo\"\nbeads_dir = \"/tmp/old\"\n")
 		if _, err := loadConfig(); err != nil {
 			t.Fatal(err)
 		}
-		if os.Getenv(envTasksDir) != "/tmp/old" || os.Getenv(compatEnvTasksDir) != "/tmp/old" {
+		if os.Getenv(envTasksDir) != "/tmp/old" || os.Getenv(compatEnvTasksDir) != "" {
 			t.Errorf("env after load = %q / %q", os.Getenv(envTasksDir), os.Getenv(compatEnvTasksDir))
 		}
 	})
-	t.Run("Postgres leaves both unset", func(t *testing.T) {
+	t.Run("Postgres leaves it unset", func(t *testing.T) {
 		compatConfigDir(t, "repo = \"/tmp/repo\"\ntasks_dir = \"/tmp/tasks\"\n[store]\nbackend = \"postgres\"\n")
 		if _, err := loadConfig(); err != nil {
 			t.Fatal(err)
 		}
-		if os.Getenv(envTasksDir) != "" || os.Getenv(compatEnvTasksDir) != "" {
-			t.Errorf("env after load = %q / %q", os.Getenv(envTasksDir), os.Getenv(compatEnvTasksDir))
+		if os.Getenv(envTasksDir) != "" {
+			t.Errorf("env after load = %q", os.Getenv(envTasksDir))
 		}
 	})
 }
 
-// The sites that scrub or omit a setting have to take both spellings. One
-// left behind outranks what's pinned, because the reader prefers the current
-// name.
+// Nothing reads bd's names, but the sites that scrub or omit a setting still
+// take them. A stale BEADS_ACTOR=worker in a verifier's environment would be
+// a lie about who that process is, even if no code here believes it.
 func TestConfigEnvScrubsTakeBothSpellings(t *testing.T) {
-	t.Run("bd subprocess", func(t *testing.T) {
+	t.Run("tasks command", func(t *testing.T) {
 		stale := []string{"PATH=/bin", "QUARTERMASTER_TASKS_DIR=/stale", "BEADS_DIR=/stale",
-			"BEADS_DB=/stale.db", "QUARTERMASTER_ACTOR=worker", "BEADS_ACTOR=worker", "BD_JSON_ENVELOPE=1"}
+			"QUARTERMASTER_ACTOR=worker", "BEADS_ACTOR=worker"}
 		got := tasksEnv(stale, "/pinned", "pi")
-		want := []string{"PATH=/bin", "QUARTERMASTER_TASKS_DIR=/pinned", "BEADS_DIR=/pinned",
-			"QUARTERMASTER_ACTOR=pi", "BEADS_ACTOR=pi"}
+		want := []string{"PATH=/bin", "QUARTERMASTER_TASKS_DIR=/pinned", "QUARTERMASTER_ACTOR=pi"}
 		if !slices.Equal(got, want) {
 			t.Errorf("tasksEnv =\n%v\nwant\n%v", got, want)
 		}
-		// With nothing to pin, a directory that arrived under the current name
-		// alone still reaches bd, which can't see that name.
-		got = tasksEnv([]string{"QUARTERMASTER_TASKS_DIR=/only-new", "QUARTERMASTER_ACTOR=pi"}, "", "")
-		if !slices.Contains(got, "BEADS_DIR=/only-new") || !slices.Contains(got, "BEADS_ACTOR=pi") {
+		got = tasksEnv([]string{"QUARTERMASTER_TASKS_DIR=/inherited", "BEADS_ACTOR=worker"}, "", "")
+		if !slices.Contains(got, "QUARTERMASTER_TASKS_DIR=/inherited") || slices.Contains(got, "BEADS_ACTOR=worker") {
 			t.Errorf("unpinned tasksEnv = %v", got)
 		}
 	})
 	t.Run("verifier", func(t *testing.T) {
 		got := verifierEnv([]string{"PATH=/bin", "QUARTERMASTER_ACTOR=worker", "BEADS_ACTOR=worker",
 			"QUARTERMASTER_TASKS_DIR=/tasks"}, nil)
-		for _, want := range []string{"QUARTERMASTER_ACTOR=verifier", "BEADS_ACTOR=verifier",
-			"QUARTERMASTER_TASKS_DIR=/tasks", "BEADS_DIR=/tasks", "BD_READONLY=1"} {
+		for _, want := range []string{"QUARTERMASTER_ACTOR=verifier", "QUARTERMASTER_TASKS_DIR=/tasks"} {
 			if !slices.Contains(got, want) {
 				t.Errorf("verifierEnv lacks %s: %v", want, got)
 			}
 		}
 		for _, kv := range got {
-			if strings.Contains(kv, "worker") {
-				t.Errorf("the closer's identity survived: %v", got)
+			if strings.Contains(kv, "worker") || strings.HasPrefix(kv, "BEADS_") || strings.HasPrefix(kv, "BD_") {
+				t.Errorf("the closer's identity or bd's name survived: %v", got)
 			}
 		}
-		// An override for one spelling replaces both inherited ones.
-		got = verifierEnv([]string{"QUARTERMASTER_TASKS_DIR=/inherited", "BEADS_DIR=/inherited"},
+		// An override under bd's name is dropped, not honoured.
+		got = verifierEnv([]string{"QUARTERMASTER_TASKS_DIR=/inherited"},
 			map[string]string{"BEADS_DIR": "/configured"})
-		if !slices.Contains(got, "QUARTERMASTER_TASKS_DIR=/configured") || slices.Contains(got, "QUARTERMASTER_TASKS_DIR=/inherited") {
+		if !slices.Contains(got, "QUARTERMASTER_TASKS_DIR=/inherited") {
 			t.Errorf("verifier override = %v", got)
 		}
 		if err := validateVerifierEnv("[verifier] env", map[string]string{"QUARTERMASTER_ACTOR": "worker"}); err == nil {
-			t.Error("[verifier] env may set the actor under its current name")
+			t.Error("[verifier] env may set the actor")
 		}
-		if err := validateVerifierEnv("[verifier] env", map[string]string{envTasksDir: "/a", compatEnvTasksDir: "/b"}); err == nil {
-			t.Error("[verifier] env may name two directories")
-		}
-	})
-	t.Run("bd-proxy", func(t *testing.T) {
-		base := func(k string) string {
-			return map[string]string{envActor: "desktop-user", compatEnvTasksActor: "desktop-user",
-				envTasksDir: "/tasks", compatEnvTasksDir: "/tasks", "BEADS_DB": "/x.db", "HOME": "/home/u"}[k]
-		}
-		getenv := bdProxyPostgresGetenv(base, "server")
-		if getenv(envActor) != "server" || getenv(compatEnvTasksActor) != "server" {
-			t.Errorf("proxy actor = %q / %q, want the requesting host under both", getenv(envActor), getenv(compatEnvTasksActor))
-		}
-		for _, k := range []string{envTasksDir, compatEnvTasksDir, "BEADS_DB"} {
-			if getenv(k) != "" {
-				t.Errorf("proxy getenv(%s) = %q", k, getenv(k))
-			}
-		}
-		if getenv("HOME") != "/home/u" {
-			t.Error("proxy getenv lost the rest of the environment")
+		if err := validateVerifierEnv("[verifier] env", map[string]string{"BEADS_ACTOR": "worker"}); err == nil {
+			t.Error("[verifier] env may set the actor under bd's name")
 		}
 	})
 	t.Run("headless worker", func(t *testing.T) {
@@ -348,11 +300,11 @@ func TestConfigEnvScrubsTakeBothSpellings(t *testing.T) {
 	})
 }
 
-func TestAgentEnvBothSpellings(t *testing.T) {
+func TestAgentEnvOneSpelling(t *testing.T) {
 	cfg := hostsConfig()
 	cfg.TasksDir = "/home/u/.beads"
-	if got := cfg.agentEnv("claude"); !strings.Contains(got, "QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude'") ||
-		!strings.Contains(got, "QUARTERMASTER_TASKS_DIR='/home/u/.beads' BEADS_DIR='/home/u/.beads'") {
+	if got := cfg.agentEnv("claude"); !strings.Contains(got, "QUARTERMASTER_ACTOR='claude'") ||
+		!strings.Contains(got, "QUARTERMASTER_TASKS_DIR='/home/u/.beads'") || strings.Contains(got, "BEADS_") {
 		t.Errorf("local pane = %q", got)
 	}
 	if got := cfg.agentEnvOn("server", "claude"); strings.Contains(got, "TASKS_DIR=") || strings.Contains(got, "BEADS_DIR=") {
@@ -375,7 +327,7 @@ func TestAgentEnvBothSpellings(t *testing.T) {
 	}
 }
 
-func TestProcessEnvsBothSpellings(t *testing.T) {
+func TestProcessEnvsOneSpelling(t *testing.T) {
 	builders := map[string]func(Config) []string{
 		"rpc worker":  func(c Config) []string { return rpcWorkerEnv(c, "b-1") },
 		"coordinator": coordinatorExecEnv,
@@ -393,8 +345,7 @@ func TestProcessEnvsBothSpellings(t *testing.T) {
 
 			cfg := Config{TasksDir: "/fixture/beads"}
 			got := build(cfg)
-			for _, want := range []string{"QUARTERMASTER_TASKS_DIR=/fixture/beads", "BEADS_DIR=/fixture/beads",
-				"QUARTERMASTER_ACTOR=pi", "BEADS_ACTOR=pi"} {
+			for _, want := range []string{"QUARTERMASTER_TASKS_DIR=/fixture/beads", "QUARTERMASTER_ACTOR=pi"} {
 				if !slices.Contains(got, want) {
 					t.Errorf("lacks %s", want)
 				}
@@ -412,11 +363,10 @@ func TestProcessEnvsBothSpellings(t *testing.T) {
 				}
 			}
 
-			// No directory configured: the inherited one carries over under
-			// both spellings, whichever name it arrived under.
-			t.Setenv(compatEnvTasksDir, "")
+			// No directory configured: the inherited one carries over, and
+			// bd's name for it doesn't.
 			got = build(Config{})
-			if !slices.Contains(got, "BEADS_DIR=/stale") || !slices.Contains(got, "QUARTERMASTER_TASKS_DIR=/stale") {
+			if slices.Contains(got, "BEADS_DIR=/stale") || !slices.Contains(got, "QUARTERMASTER_TASKS_DIR=/stale") {
 				t.Errorf("an inherited directory didn't carry over: %v", got)
 			}
 		})
@@ -425,8 +375,7 @@ func TestProcessEnvsBothSpellings(t *testing.T) {
 
 func TestServiceFilesCarryQuartermastersSpellingAlone(t *testing.T) {
 	drop := unitDropIn("digest install", "/home/me/.beads", []string{"/usr/bin"})
-	// Only quartermaster reads a unit, and loadConfig covers any bd it
-	// spawns, so B2 drops bd's name here while the panes keep it.
+	// A unit carries quartermaster's name alone.
 	if !strings.Contains(drop, "Environment=QUARTERMASTER_TASKS_DIR=/home/me/.beads\n") || strings.Contains(drop, "BEADS_DIR") {
 		t.Errorf("drop-in should carry one spelling:\n%s", drop)
 	}
@@ -442,97 +391,50 @@ func TestServiceFilesCarryQuartermastersSpellingAlone(t *testing.T) {
 	}
 }
 
-// A forbidden MCP launcher has to be caught under either spelling, including
-// the one that wouldn't have won.
-func TestMCPActorBothSpellings(t *testing.T) {
+// A forbidden MCP launcher is caught by the actor it names. bd's variable
+// isn't an identity any more, so a stale one neither forbids nor admits.
+func TestMCPActor(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		env  map[string]string
-		want string
+		fail bool
 	}{
-		{"current name", map[string]string{envActor: "verifier"}, "forbidden"},
-		{"old name beside an innocent current one", map[string]string{envActor: "pi", compatEnvTasksActor: "verifier"}, "forbidden"},
-		{"a disagreement", map[string]string{envActor: "pi", compatEnvTasksActor: "claude"}, "disagree"},
+		{"a verifier", map[string]string{envActor: "verifier"}, true},
+		{"a stale bd actor beside an innocent one", map[string]string{envActor: "pi", compatEnvTasksActor: "verifier"}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			c.env[envTask] = "work-0142"
 			_, err := resolveMCPProfile(Config{}, roleImplementer, func(k string) string { return c.env[k] })
-			if err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Errorf("resolveMCPProfile = %v, want %q", err, c.want)
+			if (err != nil) != c.fail {
+				t.Errorf("resolveMCPProfile = %v, want fail=%v", err, c.fail)
 			}
 		})
 	}
 }
 
-func TestActorReadersPreferTheCurrentName(t *testing.T) {
+func TestActorReaders(t *testing.T) {
 	e := taskEnv{Getenv: func(k string) string {
 		return map[string]string{compatEnvTasksActor: "claude"}[k]
-	}}
-	if got := e.actor(""); got != "claude" {
-		t.Errorf("an older build's actor = %q", got)
+	}, User: func() (string, error) { return "os-user", nil }}
+	if got := e.actor(""); got != "os-user" {
+		t.Errorf("bd's actor was believed: %q", got)
 	}
 	e.Getenv = func(k string) string {
 		return map[string]string{envActor: "pi", compatEnvTasksActor: "claude"}[k]
 	}
 	if got := e.actor(""); got != "pi" {
-		t.Errorf("actor = %q, want the current spelling", got)
+		t.Errorf("actor = %q", got)
 	}
 	if got := e.actor("human"); got != "human" {
 		t.Errorf("an explicit actor lost: %q", got)
 	}
 	t.Setenv(envActor, "")
 	t.Setenv(compatEnvTasksActor, "claude")
-	if got := (Tasks{}).effectiveActor(); got != "claude" {
-		t.Errorf("effectiveActor with the old name = %q", got)
+	if got := (Tasks{}).effectiveActor(); got != toolName {
+		t.Errorf("effectiveActor with bd's name = %q", got)
 	}
 	t.Setenv(envActor, "pi")
 	if got := (Tasks{}).effectiveActor(); got != "pi" {
 		t.Errorf("effectiveActor = %q", got)
-	}
-}
-
-// scripts/bd-shim runs on a worker host, where the pane may have been started
-// by an older build. It takes the actor from either spelling and refuses two
-// different ones, the same rule the binary applies.
-func TestBDShimActorSpellings(t *testing.T) {
-	dir := t.TempDir()
-	key := filepath.Join(dir, "key")
-	if err := os.WriteFile(key, []byte("not a key\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// ssh stands in for the desktop: it prints the command it would have sent.
-	ssh := filepath.Join(dir, "ssh")
-	if err := os.WriteFile(ssh, []byte("#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nshift\necho \"$*\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	shim, err := filepath.Abs("scripts/bd-shim")
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := func(env ...string) (string, error) {
-		cmd := exec.Command("bash", shim, "show", "t-1")
-		cmd.Env = append([]string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
-			"HOME=" + dir, "QM_BEADS_KEY=" + key, "QM_BEADS_TARGET=desktop.example"}, env...)
-		out, err := cmd.CombinedOutput()
-		return string(out), err
-	}
-	for _, c := range []struct {
-		name string
-		env  []string
-		want string
-		fail bool
-	}{
-		{"an older build's pane", []string{"BEADS_ACTOR=claude"}, "'--actor' 'claude' 'show' 't-1'", false},
-		{"the current name alone", []string{"QUARTERMASTER_ACTOR=pi"}, "'--actor' 'pi' 'show' 't-1'", false},
-		{"both, as quartermaster exports them", []string{"QUARTERMASTER_ACTOR=pi", "BEADS_ACTOR=pi"}, "'--actor' 'pi' 'show' 't-1'", false},
-		{"neither", nil, "'show' 't-1'", false},
-		{"two different actors", []string{"QUARTERMASTER_ACTOR=pi", "BEADS_ACTOR=claude"}, "disagree", true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			out, err := run(c.env...)
-			if (err != nil) != c.fail || !strings.Contains(out, c.want) {
-				t.Errorf("bd-shim = %q, %v; want %q", strings.TrimSpace(out), err, c.want)
-			}
-		})
 	}
 }

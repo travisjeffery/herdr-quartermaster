@@ -672,7 +672,7 @@ type VerifyMark struct {
 	Linear  string    `json:"linear,omitempty"`
 	PRs     string    `json:"prs,omitempty"`  // linked PRs' state and head
 	Main    string    `json:"main,omitempty"` // the default branch head (d) last looked at
-	// Desc is the task's description, which bd list leaves out.
+	// Desc is the task's description, which the list leaves out.
 	Desc string `json:"desc,omitempty"`
 	// Refs are the merged PRs (c) found mentioning the task.
 	Refs []string `json:"refs,omitempty"`

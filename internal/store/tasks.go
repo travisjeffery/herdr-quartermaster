@@ -258,6 +258,12 @@ type TaskCreateInput struct {
 	// then FallbackTaskIDPrefix. The prefix is never parsed back out of an ID
 	// for routing; routing reads explicit repo:<key> metadata.
 	IDPrefix string
+	// ID, when set, is the task's exact id instead of a generated one. It
+	// exists for seeding a store with ids something else already names — the
+	// demo recording, a fixture, an import — and it fails on a collision
+	// rather than picking another. A child may not name one: its id says
+	// which parent it belongs to.
+	ID string
 }
 
 const (

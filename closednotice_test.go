@@ -12,7 +12,7 @@ import (
 func closedNotice(t *testing.T, worktrees string) string {
 	t.Helper()
 	fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"closed"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"closed"}]`)
 	t.Setenv("FAKE_WORKTREES", worktrees)
 	tk := Ticker{cfg: hostsConfig(), herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	st := TickerState{Threads: map[string]Snapshot{"b-1": {PRNumber: 7, PRState: "MERGED"}}}

@@ -440,3 +440,38 @@ func TestExecutorRerunsFailedPlan(t *testing.T) {
 		t.Errorf("third run: %+v, %d calls", resp, f.r.calls())
 	}
 }
+
+// A pane started before step C still has a shim directory first on PATH, so
+// writing the shims takes the bd shim an earlier build left in either one.
+// A file that isn't ours stays.
+func TestWriteShimsRemovesStaleBDShim(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", state)
+	for _, sub := range []string{"shims", "bd-shims"} {
+		dir := filepath.Join(state, sub)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\n# "+shimMarker+"\nexec quartermaster bd-compat \"$@\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := writeShims("/opt/qm/quartermaster"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"shims", "bd-shims"} {
+		if _, err := os.Stat(filepath.Join(state, sub, "bd")); !os.IsNotExist(err) {
+			t.Errorf("%s/bd survived: %v", sub, err)
+		}
+	}
+	foreign := filepath.Join(state, "shims", "bd")
+	if err := os.WriteFile(foreign, []byte("#!/bin/sh\necho mine\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeShims("/opt/qm/quartermaster"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(foreign); err != nil {
+		t.Errorf("a foreign bd was deleted: %v", err)
+	}
+}

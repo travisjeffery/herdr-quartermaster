@@ -855,3 +855,72 @@ func pageTask(id string) error {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
 }
+
+// splitCommand splits a command line (the pager) into words the way a POSIX shell would
+// for quoting alone: single quotes, double quotes and backslashes. Nothing is
+// expanded, so characters a shell would act on are refused unquoted (and $
+// and ` inside double quotes) rather than passed on with a different meaning.
+func splitCommand(s string) ([]string, error) {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		case c == '\'':
+			end := strings.IndexByte(s[i+1:], '\'')
+			if end < 0 {
+				return nil, errors.New("unterminated single quote")
+			}
+			cur.WriteString(s[i+1 : i+1+end])
+			i += end + 1
+			inWord = true
+		case c == '"':
+			inWord = true
+			for i++; ; i++ {
+				if i >= len(s) {
+					return nil, errors.New("unterminated double quote")
+				}
+				d := s[i]
+				if d == '"' {
+					break
+				}
+				if d == '$' || d == '`' {
+					return nil, fmt.Errorf("%c is not allowed in double quotes", d)
+				}
+				if d == '\\' && i+1 < len(s) && strings.IndexByte("\"\\$`\n", s[i+1]) >= 0 {
+					i++
+					if s[i] == '\n' {
+						continue
+					}
+					d = s[i]
+				}
+				cur.WriteByte(d)
+			}
+		case c == '\\':
+			if i+1 >= len(s) {
+				return nil, errors.New("trailing backslash")
+			}
+			i++
+			if s[i] != '\n' {
+				cur.WriteByte(s[i])
+				inWord = true
+			}
+		case strings.IndexByte("$`;|&<>(){}*?[]~#!", c) >= 0:
+			return nil, fmt.Errorf("unquoted %c is not allowed", c)
+		default:
+			cur.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words, nil
+}

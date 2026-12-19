@@ -52,8 +52,7 @@ func remoteStoreBundleDir(getenv func(string) string) (string, error) {
 }
 
 // resolveTaskStoreBackend validates QUARTERMASTER_STORE, [store] backend, and
-// QUARTERMASTER_STORE_BUNDLE for task, memory, bd-compat, and bd-proxy
-// invocations. Retired legacy Dolt/MySQL backends and invalid values fail
+// QUARTERMASTER_STORE_BUNDLE for task and memory invocations. Retired legacy Dolt/MySQL backends and invalid values fail
 // closed; otherwise the PostgreSQL backend is selected.
 func resolveTaskStoreBackend(cfg Config, getenv func(string) string) (string, error) {
 	if _, err := cfg.resolvedStoreBackend(getenv); err != nil {

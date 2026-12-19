@@ -48,13 +48,13 @@ func (b Tasks) commitNeedsMeAnswer(expected Task, note string) error {
 	} else if pg {
 		return rt.tasks.CommitQuestionAnswer(ctx, expected.ID, expected.UpdatedAt, expected.Notes, b.effectiveActor(), note)
 	}
-	return commitBDQuestion(boardRunBD(b.run), expected, note)
+	return commitTasksQuestion(boardRunTasks(b.run), expected, note)
 }
 
-// bd's guarded append and guarded transition are separate operations. If
+// The tasks command's guarded append and guarded transition are separate operations. If
 // interrupted after append, leave the note in place; never retry against a
 // newly issued card or send a notification based on the obsolete wait.
-func commitBDQuestion(bd boardRunBD, expected Task, note string) error {
+func commitTasksQuestion(bd boardRunTasks, expected Task, note string) error {
 	rev := expected.answerRevision
 	if n, err := strconv.ParseInt(rev, 10, 64); err != nil || n < 0 || strconv.FormatInt(n, 10) != rev {
 		return errors.New("no valid task revision; guarded question recording unavailable")

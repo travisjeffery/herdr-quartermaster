@@ -66,17 +66,17 @@ func TestAgyArgs(t *testing.T) {
 
 func TestAgyEnvNamesTheKind(t *testing.T) {
 	cfg := Config{TasksDir: "/home/u/.beads"}
-	if got := cfg.agentEnv("agy"); got != "export QUARTERMASTER_ACTOR='agy' BEADS_ACTOR='agy' QUARTERMASTER_TASKS_DIR='/home/u/.beads' BEADS_DIR='/home/u/.beads'" {
+	if got := cfg.agentEnv("agy"); got != "export QUARTERMASTER_ACTOR='agy' QUARTERMASTER_TASKS_DIR='/home/u/.beads'" {
 		t.Errorf("agy env = %q", got)
 	}
-	if got := cfg.agentEnvOn("server", "agy"); got != "export QUARTERMASTER_ACTOR='agy' BEADS_ACTOR='agy'" {
+	if got := cfg.agentEnvOn("server", "agy"); got != "export QUARTERMASTER_ACTOR='agy'" {
 		t.Errorf("agy remote env = %q", got)
 	}
 }
 
 func TestDispatchAgy(t *testing.T) {
 	dir := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 	msg, err := dispatch(hostsConfig(), newHerdr(), "b-1", DispatchOpts{Kind: "agy"})
 	if err != nil {
 		t.Fatal(err)
@@ -85,14 +85,14 @@ func TestDispatchAgy(t *testing.T) {
 		t.Errorf("dispatch said %q", msg)
 	}
 	lines := logLines(t, dir, "herdr")
-	if !hasLine(lines, "pane run w9:p1 export QUARTERMASTER_ACTOR='agy' BEADS_ACTOR='agy'") {
+	if !hasLine(lines, "pane run w9:p1 export QUARTERMASTER_ACTOR='agy'") {
 		t.Errorf("agy pane env not exported: %q", lines)
 	}
 	if !hasLine(lines, "agent start b-1 --kind agy --pane w9:p1 --timeout 30000 -- --mode auto") {
 		t.Errorf("agy not started interactively with its defaults: %q", lines)
 	}
-	if !hasLine(logLines(t, dir, "bd"), "update b-1 --claim") {
-		t.Errorf("task not claimed: %q", logLines(t, dir, "bd"))
+	if !hasLine(logLines(t, dir, "tasks"), "update b-1 --claim") {
+		t.Errorf("task not claimed: %q", logLines(t, dir, "tasks"))
 	}
 	// The brief is prompted into the interactive session, never piped to
 	// agy's stdin (its print mode reads the prompt there and hangs).
@@ -105,7 +105,7 @@ func TestDispatchAgy(t *testing.T) {
 
 func TestDispatchAgyWithGeminiModel(t *testing.T) {
 	dir := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 	cfg := hostsConfig()
 	// [agents.agy] args replace the default, exactly as TOML would load them.
 	cfg.Agents = map[string]AgentConfig{"agy": {Args: []string{"--mode", "auto", "--model", "gemini-4-neon-high"}}}
@@ -119,7 +119,7 @@ func TestDispatchAgyWithGeminiModel(t *testing.T) {
 
 func TestDispatchAgyRejectsPiRPC(t *testing.T) {
 	fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"open"}]`)
 	_, err := dispatch(hostsConfig(), newHerdr(), "b-1", DispatchOpts{Kind: "agy", Backend: rpcBackend})
 	if err == nil || !strings.Contains(err.Error(), "pi-rpc requires --agent pi") {
 		t.Fatalf("agy on the pi-rpc backend: %v", err)

@@ -406,7 +406,7 @@ func TestReviewBumpSuppressions(t *testing.T) {
 func TestReadyForReviewAndBumpPersistAcrossRestartsEndToEnd(t *testing.T) {
 	dir := fakeTools(t)
 	t.Setenv("PATH", dir)
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\ncase \"$1\" in list) printf '%s\\n' '[{\"id\":\"task-1\",\"status\":\"in_progress\",\"title\":\"Queue worker\"}]' ;; esac\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte("#!/bin/sh\ncase \"$1\" in list) printf '%s\\n' '[{\"id\":\"task-1\",\"status\":\"in_progress\",\"title\":\"Queue worker\"}]' ;; esac\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -865,7 +865,7 @@ func TestGatePRsRespectsIgnoreChecks(t *testing.T) {
 func TestReadyForReviewEndToEndWithIgnoreChecks(t *testing.T) {
 	dir := fakeTools(t)
 	t.Setenv("PATH", dir)
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\ncase \"$1\" in list) printf '%s\\n' '[{\"id\":\"task-1\",\"status\":\"in_progress\",\"title\":\"Queue worker\"}]' ;; esac\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte("#!/bin/sh\ncase \"$1\" in list) printf '%s\\n' '[{\"id\":\"task-1\",\"status\":\"in_progress\",\"title\":\"Queue worker\"}]' ;; esac\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

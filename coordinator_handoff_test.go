@@ -546,7 +546,7 @@ case "$1 $2" in
 esac
 `
 	bd := `#!/bin/sh
-echo "$*" >> "` + filepath.Join(dir, "bd.log") + `"
+echo "$*" >> "` + filepath.Join(dir, "tasks.log") + `"
 case "$1" in
 list)
   case "$*" in
@@ -558,7 +558,7 @@ create) echo '{"id":"qm-h1","title":"Coordinator handoff","status":"open","label
 *) echo '{}' ;;
 esac
 `
-	for name, script := range map[string]string{"herdr": herdr, "bd": bd} {
+	for name, script := range map[string]string{"herdr": herdr, "tasks-stub": bd} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -600,15 +600,15 @@ func TestCoordinatorHandoffNeverTouchesRunningCoordinator(t *testing.T) {
 		t.Errorf("herdr calls %q", herdrCalls)
 	}
 
-	bdCalls := logLines(t, dir, "bd")
+	tasksCalls := logLines(t, dir, "tasks")
 	for _, want := range []string{"list --json --limit 0 --status open,in_progress,needs_me,blocked --label coordinator-handoff", "create Coordinator handoff ", "update qm-h1 --status needs_me", "note qm-h1 Coordinator handoff revision 1 recorded: exit the old coordinator (/quit in its pane)"} {
-		if !hasLine(bdCalls, want) {
-			t.Errorf("no bd call starting %q in:\n%s", want, strings.Join(bdCalls, "\n"))
+		if !hasLine(tasksCalls, want) {
+			t.Errorf("no bd call starting %q in:\n%s", want, strings.Join(tasksCalls, "\n"))
 		}
 	}
 	// The description spans lines in the log; the label is create's last argument.
-	if bdLog, _ := os.ReadFile(filepath.Join(dir, "bd.log")); !strings.Contains(string(bdLog), "## Acceptance") || !strings.Contains(string(bdLog), " -l coordinator-handoff\n") {
-		t.Errorf("create without the description or the label:\n%s", bdLog)
+	if tasksLog, _ := os.ReadFile(filepath.Join(dir, "tasks.log")); !strings.Contains(string(tasksLog), "## Acceptance") || !strings.Contains(string(tasksLog), " -l coordinator-handoff\n") {
+		t.Errorf("create without the description or the label:\n%s", tasksLog)
 	}
 
 	st := res.Handoff.State
@@ -692,7 +692,7 @@ const coordinatorFirstPrompt = "Run `quartermaster context` and give me a short 
 func startCalls(prompt string) string {
 	return "agent list\n" +
 		"workspace create --cwd " + coordinatorHome() + " --label quartermaster --focus\n" +
-		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude'\n" +
 		"agent start quartermaster --kind claude --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster " + prompt + "\n"
 }

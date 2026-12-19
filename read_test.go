@@ -29,7 +29,6 @@ func TestTasksEnvPinsDirAndStripsEnvelope(t *testing.T) {
 		"PATH=/usr/bin",
 		"HOME=/home/example",
 		"QUARTERMASTER_TASKS_DIR=/configured/.beads",
-		"BEADS_DIR=/configured/.beads",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("tasksEnv pinned = %q, want %q", got, want)
@@ -40,9 +39,7 @@ func TestTasksEnvPinsDirAndStripsEnvelope(t *testing.T) {
 		"PATH=/usr/bin",
 		"HOME=/home/example",
 		"QUARTERMASTER_TASKS_DIR=/configured/.beads",
-		"BEADS_DIR=/configured/.beads",
 		"QUARTERMASTER_ACTOR=worker",
-		"BEADS_ACTOR=worker",
 	}
 	if !slices.Equal(gotActor, wantActor) {
 		t.Errorf("tasksEnv pinned+actor = %q, want %q", gotActor, wantActor)
@@ -52,8 +49,14 @@ func TestTasksEnvPinsDirAndStripsEnvelope(t *testing.T) {
 	if slices.Contains(gotDefault, "BD_JSON_ENVELOPE=1") {
 		t.Errorf("tasksEnv unpinned kept BD_JSON_ENVELOPE: %q", gotDefault)
 	}
-	if !slices.Contains(gotDefault, "BEADS_DIR=/wrong/.beads") {
-		t.Errorf("tasksEnv unpinned dropped BEADS_DIR: %q", gotDefault)
+	for _, kv := range gotDefault {
+		if strings.HasPrefix(kv, "BEADS_") {
+			t.Errorf("tasksEnv unpinned kept bd's name: %q", gotDefault)
+		}
+	}
+	// An inherited current name carries over.
+	if got := tasksEnv([]string{"QUARTERMASTER_TASKS_DIR=/inherited"}, "", ""); !slices.Contains(got, "QUARTERMASTER_TASKS_DIR=/inherited") {
+		t.Errorf("tasksEnv unpinned = %q", got)
 	}
 }
 
@@ -271,7 +274,7 @@ func TestShowAndMemoryResolveWorkspaceFromUnrelatedCWD(t *testing.T) {
 	repoDir := filepath.Join(tmp, "repo")
 	tasksDir := filepath.Join(tmp, "configured-beads")
 	otherDir := filepath.Join(tmp, "unrelated-cwd")
-	logFile := filepath.Join(tmp, "bd-invocations.jsonl")
+	logFile := filepath.Join(tmp, "tasks-invocations.jsonl")
 
 	for _, d := range []string{cfgDir, stateDir, binDir, repoDir, tasksDir, filepath.Join(otherDir, ".beads")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -281,12 +284,12 @@ func TestShowAndMemoryResolveWorkspaceFromUnrelatedCWD(t *testing.T) {
 	writeFile(t, filepath.Join(cfgDir, "config.toml"),
 		"repo = "+jsonString(repoDir)+"\nbeads_dir = "+jsonString(tasksDir)+"\n", 0o644)
 
-	// Fake bd logs every invocation's argv and relevant env, enforces --readonly,
+	// The stub tasks command logs every invocation's argv and relevant env, enforces --readonly,
 	// rejects any write subcommand, and returns realistic JSON for show/recall.
-	fakeBD := filepath.Join(binDir, "bd")
-	writeFile(t, fakeBD, `#!/bin/sh
+	stub := filepath.Join(binDir, "tasks-stub")
+	writeFile(t, stub, `#!/bin/sh
 set -eu
-printf '%s\t%s\t%s\t%s\n' "$BEADS_DIR" "${BEADS_DB:-}" "${BD_JSON_ENVELOPE:-}" "$*" >> "$QM_BD_LOG"
+printf '%s\t%s\t%s\t%s\n' "$QUARTERMASTER_TASKS_DIR" "${BEADS_DB:-}" "${BD_JSON_ENVELOPE:-}" "$*" >> "$QM_TASKS_LOG"
 case "$1" in
   show)
     has_ro=0
@@ -334,7 +337,7 @@ JSON
         ;;
       *)
         printf '{"error":"no issues found matching the provided IDs","schema_version":1}\n'
-        printf 'warning: beads.role not configured\nIssue %s not found\n' "$id" >&2
+        printf 'Issue %s not found\n' "$id" >&2
         exit 1
         ;;
     esac
@@ -380,7 +383,7 @@ esac
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
 	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("QM_BD_LOG", logFile)
+	t.Setenv("QM_TASKS_LOG", logFile)
 	// Poison caller environment with wrong database overrides and envelope mode.
 	setTasksDirEnv(t, filepath.Join(otherDir, ".beads"))
 	t.Setenv("BEADS_DB", "/wrong/beads.db")
@@ -401,7 +404,7 @@ esac
 	}
 	rb := cfg.readTasks()
 
-	// 1. show --json from unrelated cwd resolves configured workspace and matches bd show fields.
+	// 1. show --json from unrelated cwd resolves configured workspace and matches the show fields.
 	var showBuf bytes.Buffer
 	if err := showCmd(rb.Show, []string{"task-100"}, true, &showBuf); err != nil {
 		t.Fatalf("showCmd --json: %v", err)
@@ -464,7 +467,7 @@ esac
 		t.Errorf("run(show --json) = %+v", runShow)
 	}
 
-	// quartermaster memory always targets Postgres (never falls back to legacy bd recall).
+	// quartermaster memory always targets Postgres (never falls back to a legacy recall).
 	if err := run([]string{"memory", "get", "deploy-note"}); !errors.Is(err, store.ErrUnavailable) {
 		t.Errorf("run(memory get deploy-note) = %v, want store.ErrUnavailable without Postgres cluster", err)
 	}
@@ -472,14 +475,14 @@ esac
 		t.Errorf("run(memory set) = %v, want store.ErrUnavailable without Postgres cluster", err)
 	}
 
-	// 5. Inspect every bd invocation: pinned BEADS_DIR, scrubbed overrides, --readonly, read-only verbs only.
+	// 5. Inspect every invocation: pinned tasks directory, scrubbed overrides, --readonly, read-only verbs only.
 	rawLog, err := os.ReadFile(logFile)
 	if err != nil {
-		t.Fatalf("read bd log: %v", err)
+		t.Fatalf("read tasks log: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
 	if len(lines) != 7 {
-		t.Fatalf("expected 7 bd calls, got %d:\n%s", len(lines), string(rawLog))
+		t.Fatalf("expected 7 tasks calls, got %d:\n%s", len(lines), string(rawLog))
 	}
 	for i, line := range lines {
 		parts := strings.Split(line, "\t")
@@ -488,7 +491,7 @@ esac
 		}
 		gotDir, gotDB, gotEnv, gotArgs := parts[0], parts[1], parts[2], parts[3]
 		if gotDir != tasksDir {
-			t.Errorf("call %d BEADS_DIR = %q, want %q", i, gotDir, tasksDir)
+			t.Errorf("call %d QUARTERMASTER_TASKS_DIR = %q, want %q", i, gotDir, tasksDir)
 		}
 		if gotDB != "" {
 			t.Errorf("call %d BEADS_DB = %q, want scrubbed", i, gotDB)
@@ -499,6 +502,13 @@ esac
 		if !strings.HasPrefix(gotArgs, "show --json --readonly -- ") && !strings.HasPrefix(gotArgs, "recall --json --readonly -- ") {
 			t.Errorf("call %d unexpected read-only args: %q", i, gotArgs)
 		}
+	}
+}
+
+func writeFile(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -532,4 +542,26 @@ func captureStdout(t *testing.T, fn func()) string {
 	out := <-done
 	_ = r.Close()
 	return out
+}
+
+// A config without [store] has nowhere to read tasks from. It used to fork
+// whatever bd was on PATH, which meant a real install that forgot [store]
+// quietly read a legacy database; now only a test that names its stub gets a
+// command at all.
+func TestNoStoreFailsInsteadOfForking(t *testing.T) {
+	t.Setenv(tasksCommandEnv, "")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	for _, name := range []string{"bd", "tasks-stub"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\ntouch "+marker+"\necho '[]'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	if _, err := (Tasks{}).run("list"); !errors.Is(err, store.ErrUnavailable) || !strings.Contains(err.Error(), "no store is configured") {
+		t.Fatalf("list without a store = %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Error("something on PATH was forked anyway")
+	}
 }

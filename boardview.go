@@ -268,7 +268,7 @@ func (m *board) titleLine() string {
 	}
 	switch {
 	case m.tasksErr != "":
-		parts = append(parts, "bd failed: "+m.tasksErr)
+		parts = append(parts, "tasks failed: "+m.tasksErr)
 	case m.data.TasksAt.IsZero() && m.tasksLoading:
 		parts = append(parts, "loading tasks…")
 	case m.tasksLoading:
@@ -338,7 +338,7 @@ func (m *board) hintFor(w int) string {
 		if compact {
 			return "J/K scroll  A answer  f ★rec  z snooze  esc"
 		}
-		return "J/K scroll  V RPC view  a note  A answer  f ★rec  z snooze  o PR  l Linear  b bd show  esc back"
+		return "J/K scroll  V RPC view  a note  A answer  f ★rec  z snooze  o PR  l Linear  b task in pager  esc back"
 	}
 	if compact {
 		return "Q queue  A act  f ★rec  z snooze  N new  @ coord  ?"
@@ -633,7 +633,7 @@ func helpLinesFor(v boardView) []string {
 		"  j/k ↑/↓   move           ^d/^u  page       g/G   top/bottom",
 		"  ]/[ tab   next/prev section                 :     go to a task id",
 		"  /         filter (every word, any field)    s     sort: priority, recent, oldest",
-		"  space v   detail pane    J/K  scroll it     b     bd show in a pager",
+		"  space v   detail pane    J/K  scroll it     b     task in a pager",
 		"  L         cycle layout (auto / compact 2-line / standard / wide split pane)",
 		"  ; M       mark/unmark row                   *     toggle/clear section marks",
 		"  esc q     close pane, clear filter/marks, or quit",

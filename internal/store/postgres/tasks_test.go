@@ -75,6 +75,25 @@ func TestPostgresTaskStore(t *testing.T) {
 		reset(t)
 		testPostgresTaskStoreRepoPrefixedIDs(t, pg)
 	})
+	t.Run("ExplicitID", func(t *testing.T) {
+		reset(t)
+		ts := newTaskStoreAs(t, pg, RoleWorker, "worker-a")
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		got, err := ts.Create(ctx, store.TaskCreateInput{ID: "notes-7qk", Title: "Seeded", Priority: 1, Labels: []string{"next"}})
+		if err != nil || got.ID != "notes-7qk" || !slices.Contains(got.Labels, "next") {
+			t.Fatalf("explicit id = %+v, %v", got, err)
+		}
+		if _, err := ts.Create(ctx, store.TaskCreateInput{ID: "notes-7qk", Title: "Again"}); !errors.Is(err, store.ErrConflict) {
+			t.Errorf("a collision = %v, want ErrConflict rather than another id", err)
+		}
+		if _, err := ts.Create(ctx, store.TaskCreateInput{ID: "not an id", Title: "Bad"}); !errors.Is(err, store.ErrInvalidInput) {
+			t.Errorf("an invalid id = %v", err)
+		}
+		if _, err := ts.Create(ctx, store.TaskCreateInput{ID: "notes-x", Title: "Child", Parent: "notes-7qk"}); !errors.Is(err, store.ErrInvalidInput) {
+			t.Errorf("a child with an id = %v", err)
+		}
+	})
 	t.Run("IDCollisionRetry", func(t *testing.T) {
 		reset(t)
 		testPostgresTaskStoreIDCollisionRetry(t, pg)

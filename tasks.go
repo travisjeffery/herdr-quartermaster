@@ -25,7 +25,7 @@ type Task struct {
 	ID             string `json:"id"`
 	Title          string `json:"title"`
 	Notes          string `json:"notes"`
-	// Description is only in bd show; bd list leaves it out.
+	// Description is only in a show; the list leaves it out.
 	Description string    `json:"description"`
 	CreatedAt   time.Time `json:"created_at"`
 	Status      string    `json:"status"`
@@ -51,7 +51,7 @@ type Dependency struct {
 	Type      string `json:"type"`
 }
 
-// UnmarshalJSON accepts both bd list's {depends_on_id, type} shape and bd
+// UnmarshalJSON accepts both the list's {depends_on_id, type} shape and the
 // show's expanded {id, dependency_type} shape.
 func (d *Dependency) UnmarshalJSON(data []byte) error {
 	var raw struct {
@@ -169,11 +169,11 @@ type Tasks struct {
 	// actor is recorded as the claimer: the agent being started, not whoever
 	// pressed the key.
 	actor string
-	// dir pins the tasks directory (scrubbing competing BEADS_* database
-	// overrides) when set, so callers resolve quartermaster's configured
-	// workspace regardless of cwd or caller environment.
+	// dir pins the tasks directory when set, so callers resolve
+	// quartermaster's configured workspace regardless of cwd or caller
+	// environment.
 	dir string
-	// readonly passes --readonly to bd for read-only wrappers.
+	// readonly passes --readonly to the tasks command for read-only wrappers.
 	readonly bool
 }
 
@@ -194,29 +194,24 @@ func (c Config) readTasks() Tasks {
 	return Tasks{dir: c.tasksDir(), readonly: true}
 }
 
-// tasksEnv is the environment a bd subprocess runs with: environ with
-// BD_JSON_ENVELOPE removed and, when tasksDir is set, every BEADS_* variable
-// replaced by the pinned directory (plus the actor, when one is given).
-//
-// This is the one site that belongs to bd as much as to quartermaster. The bd
-// on PATH may be the legacy tool, which reads only BEADS_DIR and BEADS_ACTOR,
-// or quartermaster's own bd-compat shim, which reads the actor through
-// taskEnv.actor and prefers the current spelling. So both spellings go out
-// with the same value, and the scrub takes the current pair with the BEADS_*
-// overrides: leaving a stale QUARTERMASTER_ACTOR behind would let it outrank
-// the actor pinned here. With no directory to pin, an inherited one is
-// carried over under both spellings instead of being left as it arrived,
-// because a directory that arrived under the current name alone is invisible
-// to bd.
+// tasksCommandEnv names the command that serves tasks when no store is
+// configured. There isn't one in a real install: the store is Postgres, and
+// a config without [store] is an isolated test config. Those tests put a
+// stub on PATH and name it here, which is the seam the legacy bd fork used to
+// be. Naming it explicitly is what stops a real config that forgot [store]
+// from quietly reading whatever legacy database happens to be installed.
+const tasksCommandEnv = "QUARTERMASTER_TASKS_COMMAND"
+
+// tasksEnv is the environment that command runs with: environ with bd's old
+// BEADS_*/BD_* names scrubbed, and the tasks directory and the actor pinned
+// where they're given or carried over where they aren't.
 func tasksEnv(environ []string, tasksDir, actor string) []string {
 	env := slices.DeleteFunc(slices.Clone(environ), func(kv string) bool {
-		return strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
+		k, _, _ := strings.Cut(kv, "=")
+		return strings.HasPrefix(k, compatEnvTasksPrefix) || k == "BD_JSON_ENVELOPE"
 	})
 	if tasksDir != "" {
-		env = slices.DeleteFunc(env, func(kv string) bool {
-			k, _, _ := strings.Cut(kv, "=")
-			return strings.HasPrefix(k, compatEnvTasksPrefix) || isConfigEnvName(k)
-		})
+		env = withoutConfigEnv(env, isConfigEnvName)
 		env = append(env, tasksDirEnvAssigns(tasksDir)...)
 		if actor != "" {
 			env = append(env, actorEnvAssigns(actor)...)
@@ -238,9 +233,13 @@ func tasksEnv(environ []string, tasksDir, actor string) []string {
 }
 
 func (b Tasks) runRaw(args ...string) ([]byte, []byte, error) {
+	name := strings.TrimSpace(os.Getenv(tasksCommandEnv))
+	if name == "" {
+		return nil, nil, fmt.Errorf("%w: no store is configured, so there's nowhere to read tasks from; set [store] backend = %q and run `quartermaster store init`", store.ErrUnavailable, storeBackendPG)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bd", args...)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = tasksEnv(os.Environ(), b.dir, b.actor)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -251,7 +250,10 @@ func (b Tasks) runRaw(args ...string) ([]byte, []byte, error) {
 func (b Tasks) run(args ...string) ([]byte, error) {
 	stdout, stderr, err := b.runRaw(args...)
 	if err != nil {
-		return nil, fmt.Errorf("bd %s: %v: %s", args[0], err, strings.TrimSpace(string(stderr)))
+		if len(bytes.TrimSpace(stderr)) == 0 {
+			return nil, err
+		}
+		return nil, fmt.Errorf("tasks %s: %v: %s", args[0], err, strings.TrimSpace(string(stderr)))
 	}
 	return stdout, nil
 }
@@ -277,7 +279,7 @@ func tasksFromStore(tasks []store.Task) []Task {
 	return out
 }
 
-func taskFilterFromBDListArgs(args []string) (store.TaskFilter, error) {
+func taskFilterFromListArgs(args []string) (store.TaskFilter, error) {
 	a, err := parseCLIArgs(args, filterSpec())
 	if err != nil {
 		return store.TaskFilter{}, err
@@ -295,7 +297,7 @@ func (b Tasks) list(args ...string) ([]Task, error) {
 		if err != nil {
 			return nil, err
 		}
-		f, ferr := taskFilterFromBDListArgs(args)
+		f, ferr := taskFilterFromListArgs(args)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -412,7 +414,7 @@ func (b Tasks) Show(id string) (Task, error) {
 		if isTaskNotFound(out, stderr) {
 			return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 		}
-		return Task{}, fmt.Errorf("bd show: %v: %s", err, strings.TrimSpace(string(stderr)))
+		return Task{}, fmt.Errorf("tasks show: %v: %s", err, strings.TrimSpace(string(stderr)))
 	}
 	var rows []struct {
 		Task
@@ -482,10 +484,10 @@ func (b Tasks) Recall(key string) (string, error) {
 		if strings.Contains(strings.ToLower(string(stderr)), "no memory with key") {
 			return "", fmt.Errorf("%w: %s", errMemoryNotFound, key)
 		}
-		return "", fmt.Errorf("bd recall: %v: %s", err, strings.TrimSpace(string(stderr)))
+		return "", fmt.Errorf("tasks recall: %v: %s", err, strings.TrimSpace(string(stderr)))
 	}
 	if !parsed || resp.Found == nil {
-		return "", fmt.Errorf("bd recall: unexpected output for key %q", key)
+		return "", fmt.Errorf("tasks recall: unexpected output for key %q", key)
 	}
 	if !*resp.Found {
 		return "", fmt.Errorf("%w: %s", errMemoryNotFound, key)
@@ -574,7 +576,7 @@ func (b Tasks) SetLabel(id, label string, on bool) error {
 	return err
 }
 
-// TaskCreateOpts configures `bd create --json` for helper commands such as
+// TaskCreateOpts configures task creation for helper commands such as
 // chained rollout tasks and spawned reviewer tasks.
 type TaskCreateOpts struct {
 	Title       string
@@ -649,7 +651,7 @@ func (b Tasks) Create(opts TaskCreateOpts) (Task, error) {
 	if err := json.Unmarshal(trimmed, &list); err == nil && len(list) > 0 && list[0].ID != "" {
 		return list[0], nil
 	}
-	return Task{}, fmt.Errorf("bd create: unexpected JSON output: %s", shortTitle(string(trimmed), 120))
+	return Task{}, fmt.Errorf("tasks create: unexpected JSON output: %s", shortTitle(string(trimmed), 120))
 }
 
 func (b Tasks) AddDep(id, dependsOn string) error {

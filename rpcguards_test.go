@@ -73,7 +73,7 @@ func TestRPCEnvironmentAndArgs(t *testing.T) {
 			t.Errorf("inherited coordinator identity: %s", bad)
 		}
 	}
-	for _, want := range []string{"BEADS_ACTOR=pi", "BEADS_DIR=/fixture/beads", "CUSTOM=value", "QUARTERMASTER_RPC=1"} {
+	for _, want := range []string{"QUARTERMASTER_ACTOR=pi", "QUARTERMASTER_TASKS_DIR=/fixture/beads", "CUSTOM=value", "QUARTERMASTER_RPC=1"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("missing %s", want)
 		}
@@ -141,8 +141,8 @@ func TestRPCWorkerEnvStripsProtectedAgentEnvAndDeduplicates(t *testing.T) {
 	for k, want := range map[string]string{
 		"CUSTOM":                      "value",
 		"QUARTERMASTER_PI_BASH_HOOKS": "/configured/new.sh",
-		"BEADS_ACTOR":                 "pi",
-		"BEADS_DIR":                   "/fixture/beads",
+		"QUARTERMASTER_ACTOR":         "pi",
+		"QUARTERMASTER_TASKS_DIR":     "/fixture/beads",
 		"QUARTERMASTER_TASK":          "b-1",
 		"QUARTERMASTER_RPC":           "1",
 		"QUARTERMASTER_STATE_DIR":     stateDir(),

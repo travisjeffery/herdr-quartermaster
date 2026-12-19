@@ -38,8 +38,7 @@ env.update(HOME=str(root / 'home'), XDG_CONFIG_HOME=str(config),
            XDG_STATE_HOME=str(state), XDG_CACHE_HOME=str(root / 'cache'),
            QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
            PI_CODING_AGENT_DIR=str(root / 'agent'), PI_OFFLINE='1',
-           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), BEADS_DIR=str(root / 'fixture-tasks'), QUARTERMASTER_ACTOR='pi', BEADS_ACTOR='pi',
-           HERDR_BIN_PATH=str(root / 'absent-herdr'),
+           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), QUARTERMASTER_TASKS_COMMAND="tasks-stub", QUARTERMASTER_ACTOR='pi', HERDR_BIN_PATH=str(root / 'absent-herdr'),
            HERDR_SOCKET_PATH=str(root / 'absent-herdr.sock'),
            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
 env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
@@ -96,7 +95,7 @@ args = ['--offline', '--no-approve', '--no-extensions', '--no-tools', '--no-mcp'
 tasks = {source: dict(id=source, title='Source fixture', status='in_progress'),
          child: dict(id=child, title='Independent fixture', description='Do not execute source work.', status='open')}
 save(root / 'beads.json', tasks)
-(root / 'bin' / 'bd').write_text(f'''#!/usr/bin/env python3
+(root / 'bin' / 'tasks-stub').write_text(f'''#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
 p = Path({str(root)!r})
@@ -105,9 +104,9 @@ if sys.argv[1] == 'show':
 elif sys.argv[1] == 'prime':
     print('Fixture task store only. No model turn authorized.')
 else:
-    with (p/'bd-audit.jsonl').open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
+    with (p/'tasks-audit.jsonl').open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
 ''')
-(root / 'bin' / 'bd').chmod(0o700)
+(root / 'bin' / 'tasks-stub').chmod(0o700)
 
 
 def run(*args, check=True):

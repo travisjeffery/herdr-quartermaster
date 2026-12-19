@@ -61,7 +61,7 @@ func TestRemoteStoreBundleEnvAndBackendResolution(t *testing.T) {
 		return envMap(m)
 	}
 
-	// With no config and no env, task/memory/bd-compat always resolve to postgres,
+	// With no config and no env, task/memory always resolve to postgres,
 	// while runtimeStoreResolution stays inert ("") so isolated unit tests never touch PG.
 	if b, err := resolveTaskStoreBackend(Config{}, baseEnv(nil)); err != nil || b != storeBackendPG {
 		t.Fatalf("default resolveTaskStoreBackend = (%q, %v), want postgres", b, err)
@@ -399,15 +399,6 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 		err := taskCmd(env, args)
 		return out.String(), err
 	}
-	runBDCompat := func(args ...string) (string, error) {
-		var out, errBuf bytes.Buffer
-		env := bdCompatEnv{
-			taskEnv: liveTaskEnv(commandEnv{Cfg: Config{}, Stdout: &out, Stderr: &errBuf, Getenv: os.Getenv}),
-		}
-		env.Ctx = ctx
-		err := bdCompatCmd(env, args)
-		return out.String(), err
-	}
 
 	// 1. quartermaster task create/update/note/show work with QUARTERMASTER_STORE_BUNDLE alone.
 	out, err := runTask("create", "Remote task over mTLS", "-t", "task", "-p", "1", "--json")
@@ -464,47 +455,38 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 		t.Fatalf("adminDB task status = %q, err=%v, want in_progress", dbStatus, err)
 	}
 
-	// 2. quartermaster bd-compat create/update/note/show/remember/recall work with explicit QUARTERMASTER_STORE=postgres too.
+	// 2. The same verbs work with explicit QUARTERMASTER_STORE=postgres too.
 	t.Setenv(storeBackendEnv, storeBackendPG)
-	bdCreateOut, err := runBDCompat("create", "Remote bd-compat task", "-p", "2", "--json")
+	secondOut, err := runTask("create", "Remote task, explicit backend", "-p", "2", "--json")
 	if err != nil {
-		t.Fatalf("bd-compat create: %v", err)
+		t.Fatalf("task create (explicit postgres): %v", err)
 	}
-	var bdTask Task
-	if err := json.Unmarshal([]byte(bdCreateOut), &bdTask); err != nil || bdTask.ID == "" {
-		t.Fatalf("bd-compat create json = %q, err=%v", bdCreateOut, err)
+	var secondTask store.Task
+	if err := json.Unmarshal([]byte(secondOut), &secondTask); err != nil || secondTask.ID == "" {
+		t.Fatalf("task create json = %q, err=%v", secondOut, err)
 	}
-	if _, err := runBDCompat("update", bdTask.ID, "--claim", "--title", "Remote bd-compat updated", "--json"); err != nil {
-		t.Fatalf("bd-compat update: %v", err)
+	if _, err := runTask("update", secondTask.ID, "--claim", "--title", "Remote task updated", "--json"); err != nil {
+		t.Fatalf("task update (explicit postgres): %v", err)
 	}
-	if _, err := runBDCompat("note", bdTask.ID, "bd-compat note over mTLS"); err != nil {
-		t.Fatalf("bd-compat note: %v", err)
+	if _, err := runTask("note", secondTask.ID, "note over mTLS"); err != nil {
+		t.Fatalf("task note (explicit postgres): %v", err)
 	}
-	bdShowOut, err := runBDCompat("show", bdTask.ID, "--json")
+	secondShow, err := runTask("show", secondTask.ID, "--json")
 	if err != nil {
-		t.Fatalf("bd-compat show: %v", err)
+		t.Fatalf("task show (explicit postgres): %v", err)
 	}
-	var bdShown []Task
-	if err := json.Unmarshal([]byte(bdShowOut), &bdShown); err != nil || len(bdShown) != 1 {
-		t.Fatalf("bd-compat show json = %q, err=%v", bdShowOut, err)
+	var secondShown []store.Task
+	if err := json.Unmarshal([]byte(secondShow), &secondShown); err != nil || len(secondShown) != 1 {
+		t.Fatalf("task show json = %q, err=%v", secondShow, err)
 	}
-	if bdShown[0].Title != "Remote bd-compat updated" || bdShown[0].Status != StatusInProgress ||
-		bdShown[0].Assignee != "remote-claude" || !strings.Contains(bdShown[0].Notes, "bd-compat note over mTLS") {
-		t.Fatalf("bd-compat show mismatch: %+v", bdShown[0])
+	if secondShown[0].Title != "Remote task updated" || secondShown[0].Status != store.StatusInProgress ||
+		secondShown[0].Assignee != "remote-claude" || !strings.Contains(secondShown[0].Notes, "note over mTLS") {
+		t.Fatalf("task show mismatch: %+v", secondShown[0])
 	}
-	if _, err := runBDCompat("remember", "--key", "remote-mem", "learned over tls"); err != nil {
-		t.Fatalf("bd-compat remember: %v", err)
-	}
-	if recallOut, err := runBDCompat("recall", "remote-mem", "--json"); err != nil || !strings.Contains(recallOut, `"learned over tls"`) {
-		t.Fatalf("bd-compat recall = %q, err=%v", recallOut, err)
-	}
-	for _, closeArgs := range [][]string{{"close", bdTask.ID, "--reason", "nope"}, {"update", bdTask.ID, "--status", "closed"}} {
-		if _, err := runBDCompat(closeArgs...); err == nil || !strings.Contains(err.Error(), "not autonomous") {
-			t.Fatalf("bd-compat %v = %v, want the autonomy refusal", closeArgs, err)
+	for _, closeArgs := range [][]string{{"close", secondTask.ID, "--reason", "nope"}, {"update", secondTask.ID, "--status", "closed"}} {
+		if _, err := runTask(closeArgs...); err == nil || !strings.Contains(err.Error(), "not autonomous") {
+			t.Fatalf("task %v = %v, want the autonomy refusal", closeArgs, err)
 		}
-	}
-	if _, err := runBDCompat("sql", "SELECT 1"); !errors.Is(err, store.ErrUnauthorized) {
-		t.Fatalf("bd-compat sql = %v, want ErrUnauthorized", err)
 	}
 
 	// 3. quartermaster memory set/get/list/delete work over the mTLS bundle without config.toml/repo.
@@ -528,18 +510,12 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 	if err := run([]string{"task", "note", createdTask.ID, "cli run task note over mtls"}); err != nil {
 		t.Fatalf("run(task note): %v", err)
 	}
-	if err := run([]string{"bd-compat", "note", bdTask.ID, "cli run bd-compat note over mtls"}); err != nil {
-		t.Fatalf("run(bd-compat note): %v", err)
-	}
 	if err := run([]string{"memory", "set", "cli-run-key", "cli-run-val"}); err != nil {
 		t.Fatalf("run(memory set): %v", err)
 	}
-	var cliTaskNotes, cliBDNotes, cliMemVal string
+	var cliTaskNotes, cliMemVal string
 	if err := adminDB.Pool().QueryRow(ctx, `SELECT string_agg(body, E'\n' ORDER BY id) FROM qm_core.task_notes WHERE task_id = $1`, createdTask.ID).Scan(&cliTaskNotes); err != nil || !strings.Contains(cliTaskNotes, "cli run task note over mtls") {
 		t.Fatalf("adminDB task notes after run(task note) = %q, err=%v", cliTaskNotes, err)
-	}
-	if err := adminDB.Pool().QueryRow(ctx, `SELECT string_agg(body, E'\n' ORDER BY id) FROM qm_core.task_notes WHERE task_id = $1`, bdTask.ID).Scan(&cliBDNotes); err != nil || !strings.Contains(cliBDNotes, "cli run bd-compat note over mtls") {
-		t.Fatalf("adminDB bd-compat notes after run(bd-compat note) = %q, err=%v", cliBDNotes, err)
 	}
 	if err := adminDB.Pool().QueryRow(ctx, `SELECT value FROM qm_core.memories WHERE key = $1`, "cli-run-key").Scan(&cliMemVal); err != nil || cliMemVal != "cli-run-val" {
 		t.Fatalf("adminDB memory after run(memory set) = %q, err=%v", cliMemVal, err)
@@ -572,14 +548,11 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 	if _, _, err := openRuntimePG(ctx); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
 		t.Fatalf("openRuntimePG(legacy) err = %v, want retired ErrInvalidInput", err)
 	}
-	retiredBD := bdCompatEnv{
-		taskEnv: liveTaskEnv(commandEnv{Cfg: Config{}, Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Getenv: os.Getenv}),
-	}
-	if err := bdCompatCmd(retiredBD, []string{"list", "--json"}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
-		t.Fatalf("bd-compat(legacy) err = %v, want retired ErrInvalidInput", err)
+	if _, err := runTask("list", "--json"); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("task(legacy) err = %v, want retired ErrInvalidInput", err)
 	}
 
-	// 6. Revoking the host's certificate breaks task, bd-compat, memory, and runtime immediately,
+	// 6. Revoking the host's certificate breaks task, memory, and runtime immediately,
 	// proving none of them bypassed the mTLS bundle to the local Unix socket even with hostile PGHOST.
 	t.Setenv(storeBackendEnv, "")
 	if _, err := storeTLSRevoke(tlsEnv, fx.flags, "edge", "", false, loopbackStorePolicy); err != nil {
@@ -588,9 +561,6 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 	closeRuntimeStores()
 	if _, err := runTask("list"); err == nil {
 		t.Fatal("task list succeeded after host certificate revocation")
-	}
-	if _, err := runBDCompat("list"); err == nil {
-		t.Fatal("bd-compat list succeeded after host certificate revocation")
 	}
 	if err := memoryCLI(Config{}, memEnv, []string{"list"}, false); err == nil {
 		t.Fatal("memory list succeeded after host certificate revocation")

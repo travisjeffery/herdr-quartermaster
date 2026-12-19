@@ -196,38 +196,15 @@ func deskLockTaskCmdTasks(args []string) []string {
 	return a.pos[:1]
 }
 
-// deskLockBDCompatTasks is LockTasks for `quartermaster bd-compat`, what
-// the bd shim runs: the task its changing verbs name.
-func deskLockBDCompatTasks(args []string) []string {
-	verb, rest := bdVerb(args)
-	switch verb {
-	case "update", "assign", "unclaim", "reopen", "close", "label", "dep":
-	default:
-		return nil
-	}
-	a, err := parseCLIArgs(rest, bdSpecFor(verb))
-	if err != nil || len(a.pos) == 0 {
-		return nil
-	}
-	if verb == "label" || verb == "dep" {
-		if len(a.pos) < 2 || a.pos[0] == "list" {
-			return nil
-		}
-		return a.pos[1:2]
-	}
-	return a.pos[:1]
-}
-
 // deskLaneTaskLocks is the LockTasks of each top-level command that
 // changes a task's state or decisions; registerCommand applies it, so the
 // whole set reads here. Notes, reads and delegation are not locked.
 var deskLaneTaskLocks = map[string]func([]string) []string{
-	"answer":    deskLockSharedFlagTask("answer"),
-	"autonomy":  deskLockAutonomyTasks,
-	"bd-compat": deskLockBDCompatTasks,
-	"close":     deskLockSharedFlagTask("close"),
-	"dispatch":  deskLockSharedFlagTask("dispatch"),
-	"resolve":   deskLockSharedFlagTask("resolve"),
-	"resume":    deskLockSharedFlagTasks("resume"),
-	"task":      deskLockTaskCmdTasks,
+	"answer":   deskLockSharedFlagTask("answer"),
+	"autonomy": deskLockAutonomyTasks,
+	"close":    deskLockSharedFlagTask("close"),
+	"dispatch": deskLockSharedFlagTask("dispatch"),
+	"resolve":  deskLockSharedFlagTask("resolve"),
+	"resume":   deskLockSharedFlagTasks("resume"),
+	"task":     deskLockTaskCmdTasks,
 }

@@ -25,7 +25,7 @@ type gcItem struct {
 	inboxFiles []string // only the items whose evidence this row displays
 }
 
-// gcInputs is everything the tidy view is built from. closed is bd list
+// gcInputs is everything the tidy view is built from. closed is the task list
 // --brief, which keeps close_reason; candidates are the leftover worktrees
 // classifySweep found, already inspected.
 type gcInputs struct {

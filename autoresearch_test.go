@@ -168,7 +168,7 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 		MaxIterationsCap:     50,
 	}
 
-	t.Setenv("FAKE_BEAD", `[{"id":"ar-1","title":"Optimize parser","status":"open","labels":["role:autoresearch"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"ar-1","title":"Optimize parser","status":"open","labels":["role:autoresearch"]}]`)
 
 	// 1. Fails closed when extension_path is missing or hash mismatches.
 	noExt := cfg
@@ -226,11 +226,11 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 	}
 
 	// 5. lock:bench-cpu serialization blocks concurrent autoresearch dispatch.
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"ar-other","title":"Active bench","status":"in_progress","labels":["role:autoresearch","lock:bench-cpu"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"ar-other","title":"Active bench","status":"in_progress","labels":["role:autoresearch","lock:bench-cpu"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, SpendUSD: "20", HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errResourceLocked) || !strings.Contains(err.Error(), "lock:bench-cpu") {
 		t.Fatalf("held lock:bench-cpu should block dispatch: err = %v", err)
 	}
-	t.Setenv("FAKE_BEADS_LIST", `[]`)
+	t.Setenv("FAKE_TASKS_LIST", `[]`)
 
 	// 6. Prior passing `autonomy check --action spend --amount 20` satisfies spend-dial gate!
 	var checkOut bytes.Buffer
@@ -308,17 +308,17 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 	}
 
 	// Verify role:autoresearch, autoresearch:running, and lock:bench-cpu labels persisted.
-	bdLog := logLines(t, dir, "bd")
+	tasksLog := logLines(t, dir, "tasks")
 	for _, wantLabel := range []string{"label add ar-1 autoresearch:running", "label add ar-1 lock:bench-cpu"} {
-		if !slices.Contains(bdLog, wantLabel) {
-			t.Errorf("bd log missing %q:\n%s", wantLabel, strings.Join(bdLog, "\n"))
+		if !slices.Contains(tasksLog, wantLabel) {
+			t.Errorf("bd log missing %q:\n%s", wantLabel, strings.Join(tasksLog, "\n"))
 		}
 	}
 
 	// 8. Verify resume preserves pinned extension and QUARTERMASTER_AUTORESEARCH_MANIFEST.
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
 	branch := branchFor(cfg.BranchPrefix, Task{ID: "ar-1", Title: "Optimize parser"})
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"ar-1","title":"Optimize parser","status":"in_progress","assignee":"pi","labels":["role:autoresearch","autoresearch:running","lock:bench-cpu"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"ar-1","title":"Optimize parser","status":"in_progress","assignee":"pi","labels":["role:autoresearch","autoresearch:running","lock:bench-cpu"]}]`)
 	t.Setenv("FAKE_WORKTREES", `[{"branch":"`+branch+`","path":"`+wtDir+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 	if _, err := resume(cfg, newHerdr(), []string{"ar-1"}, "", "human"); err != nil {
 		t.Fatalf("resume autoresearch: %v", err)
@@ -1030,8 +1030,8 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 		MaxIterationsCap:     50,
 	}
 
-	t.Setenv("FAKE_BEAD", `[{"id":"ar-skill","title":"Optimize parser","status":"open","labels":["role:autoresearch"]}]`)
-	t.Setenv("FAKE_BEADS_LIST", `[]`)
+	t.Setenv("FAKE_TASK", `[{"id":"ar-skill","title":"Optimize parser","status":"open","labels":["role:autoresearch"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[]`)
 	if _, err := dispatch(cfg, newHerdr(), "ar-skill", DispatchOpts{
 		MaxIterations: 10,
 		SpendUSD:      "15",
@@ -1099,7 +1099,7 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 	// Verify resume preserves --skill <skillsDir>.
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
 	branch := branchFor(cfg.BranchPrefix, Task{ID: "ar-skill", Title: "Optimize parser"})
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"ar-skill","title":"Optimize parser","status":"in_progress","assignee":"pi","labels":["role:autoresearch","autoresearch:running","lock:bench-cpu"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"ar-skill","title":"Optimize parser","status":"in_progress","assignee":"pi","labels":["role:autoresearch","autoresearch:running","lock:bench-cpu"]}]`)
 	t.Setenv("FAKE_WORKTREES", `[{"branch":"`+branch+`","path":"`+wtDir+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 	if _, err := resume(cfg, newHerdr(), []string{"ar-skill"}, "", "human"); err != nil {
 		t.Fatalf("resume with bundled skills: %v", err)

@@ -316,7 +316,7 @@ func fixtureSupervisor(t *testing.T) func() *exec.Cmd {
 		t.Fatal(err)
 	}
 	// Unsupported dialogs update a fixture bd, never the real database.
-	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/bd.log\"\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "tasks-stub"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/tasks.log\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -479,7 +479,7 @@ func TestRPCUnknownReceiptAndDialogFailClosed(t *testing.T) {
 		return r.Status != nil && r.Status.Phase == "blocked"
 	})
 	waitRPC(t, func() bool {
-		b, _ := os.ReadFile(filepath.Join(stateDir(), "bd.log"))
+		b, _ := os.ReadFile(filepath.Join(stateDir(), "tasks.log"))
 		return bytes.Contains(b, []byte("needs_me"))
 	})
 	if _, err = rpcClient("b-1", rpcRequest{Op: "prompt", ID: "next", Text: "hold"}); err == nil {

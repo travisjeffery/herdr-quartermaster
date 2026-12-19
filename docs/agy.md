@@ -16,7 +16,7 @@ you ask for it. It is the way to run a worker on Google's Gemini models
 | Brief | Typed in with `herdr agent prompt`, as for Claude. A brand-new worktree opens on agy's folder-trust prompt (`↑/↓ Navigate · enter Confirm`); quartermaster queues the brief in the outbox and delivers it once trust is confirmed. agy has no SessionStart hook that loads `quartermaster task prime`; the brief already says to run it first. |
 | Resume | `quartermaster resume` restarts agy with `--continue` in the task's worktree: its most recent conversation there (same conversation id), as with Claude. A task agy claimed resumes as agy. |
 | Board | `t` starts agy (the board's `a`, `g` and `y` were already taken). The detail pane and Herdr's sidebar show the kind as agy. |
-| Env | Worker actor identity (`QUARTERMASTER_ACTOR=agy`, with `BEADS_ACTOR` beside it for `bd`) and store settings are exported in the pane before agy starts, as for every kind, so `quartermaster task` works from the worktree and claims are recorded as agy. |
+| Env | Worker actor identity (`QUARTERMASTER_ACTOR=agy`) and store settings are exported in the pane before agy starts, as for every kind, so `quartermaster task` works from the worktree and claims are recorded as agy. |
 | Close verifier | Unchanged: `claude -p` (or `[verifier]`), whatever the worker's kind. |
 
 ## Interactive sessions only: the stdin caveat

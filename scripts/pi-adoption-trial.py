@@ -34,8 +34,7 @@ for name in list(env):
     if name.startswith("HERDR_") or name.startswith("PI_SESSION_") or name == "QUARTERMASTER_RPC_PARK_FILE":
         env.pop(name)
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           PI_CODING_AGENT_SESSION_DIR=str(root / "sessions"), QUARTERMASTER_TASKS_DIR=str(root / "fixture-tasks"), BEADS_DIR=str(root / "fixture-tasks"),
-           QUARTERMASTER_ACTOR="pi", BEADS_ACTOR="pi", HERDR_PANE_ID="fixture-coordinator:p1", TERM="xterm-256color")
+           PI_CODING_AGENT_SESSION_DIR=str(root / "sessions"), QUARTERMASTER_TASKS_DIR=str(root / "fixture-tasks"), QUARTERMASTER_TASKS_COMMAND="tasks-stub", QUARTERMASTER_ACTOR="pi", HERDR_PANE_ID="fixture-coordinator:p1", TERM="xterm-256color")
 env["PATH"] = str(root / "bin") + os.pathsep + env["PATH"]
 qm = Path(options.binary).resolve() if options.binary else root / "bin" / "quartermaster"
 if not options.binary:
@@ -50,14 +49,14 @@ config.joinpath("config.toml").write_text(f"repo = {json.dumps(str(repo))}\nbran
 fixture = {"id": task, "title": "adoption trial", "status": "in_progress", "assignee": "pi", "labels": [],
            "notes": "Protocol fixture only; no task actions authorized."}
 (root / "bead.json").write_text(json.dumps(fixture))
-(root / "bin" / "bd").write_text(f'''#!/usr/bin/env python3
+(root / "bin" / "tasks-stub").write_text(f'''#!/usr/bin/env python3
 import json,sys
 from pathlib import Path
 p=Path({str(root)!r})
-with (p/'bd-calls.jsonl').open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
+with (p/'tasks-calls.jsonl').open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
 if sys.argv[1] in ('show','list'): print('['+(p/'bead.json').read_text()+']')
 ''')
-(root / "bin" / "bd").chmod(0o700)
+(root / "bin" / "tasks-stub").chmod(0o700)
 herdr = root / "bin" / "herdr"
 herdr.write_text(f'''#!/usr/bin/env python3
 import json,sys

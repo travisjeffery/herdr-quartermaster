@@ -760,11 +760,11 @@ export default function (pi) {
   });
 
   pi.on("session_compact", () => {
-    // Presence is all this needs, so a pair that disagrees isn't this
-    // extension's to refuse: `quartermaster task prime` below refuses it, and
-    // a non-zero status leaves the compaction without a prime.
+    // Presence is all this needs. QUARTERMASTER_BEAD still counts, because a
+    // pane an earlier build started may carry only that; the legacy tool's
+    // actor doesn't.
     if (!process.env.QUARTERMASTER_TASK && !process.env.QUARTERMASTER_BEAD &&
-        !process.env.QUARTERMASTER_ACTOR && !process.env.BEADS_ACTOR) return;
+        !process.env.QUARTERMASTER_ACTOR) return;
     // The desk session works no task: its guide (AGENTS.md, in the system
     // prompt) outlives a compaction, and the task workflow would only set it
     // claiming tasks and searching memories on every prompt.

@@ -44,8 +44,7 @@ herdr plugin link "$PWD"
 ```
 
 Initialize Quartermaster's dedicated PostgreSQL task store (`quartermaster task`
-and `quartermaster memory`; `quartermaster bd-compat` remains available as a
-transition shim for legacy `bd` callers):
+and `quartermaster memory`):
 
 ```sh
 quartermaster store init

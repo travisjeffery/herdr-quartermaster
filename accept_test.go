@@ -190,7 +190,8 @@ func TestVerifierEnvIsolation(t *testing.T) {
 	in := []string{
 		"PATH=/usr/bin",
 		"HOME=/home/test",
-		"BEADS_DIR=/repo/.beads",
+		"QUARTERMASTER_TASKS_DIR=/repo/.beads",
+		"BEADS_DIR=/stale/.beads",
 		"BEADS_ACTOR=worker",
 		"BD_READONLY=0",
 		"HERDR_ENV=1",
@@ -225,10 +226,7 @@ func TestVerifierEnvIsolation(t *testing.T) {
 		"GEMINI_API_KEY=keep-auth",
 		"ANTHROPIC_API_KEY=keep-auth",
 		"QUARTERMASTER_TASKS_DIR=/repo/.beads",
-		"BEADS_DIR=/repo/.beads",
 		"QUARTERMASTER_ACTOR=verifier",
-		"BEADS_ACTOR=verifier",
-		"BD_READONLY=1",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("verifierEnv:\ngot  %v\nwant %v", got, want)
@@ -274,7 +272,7 @@ exit "$FIXTURE_EXIT"
 		t.Fatalf("stderr leaked secret: %v", err)
 	}
 
-	// Verify nested worker/agent env vars were scrubbed and BEADS_ACTOR=verifier set.
+	// Verify nested worker/agent env vars were scrubbed and the verifier actor set.
 	envBytes, err := os.ReadFile(filepath.Join(dir, "env.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -289,11 +287,11 @@ exit "$FIXTURE_EXIT"
 			t.Errorf("verifier inherited %q", forbidden)
 		}
 	}
-	if !strings.Contains(envText, "BEADS_ACTOR=verifier\n") {
-		t.Errorf("BEADS_ACTOR=verifier not set in child env")
+	if !strings.Contains(envText, "QUARTERMASTER_ACTOR=verifier\n") {
+		t.Errorf("the verifier actor isn't set in the child env")
 	}
-	if !strings.Contains(envText, "BD_READONLY=1\n") {
-		t.Errorf("BD_READONLY=1 not set in child env")
+	if strings.Contains(envText, "BD_READONLY=") || strings.Contains(envText, "BEADS_ACTOR=") {
+		t.Errorf("bd's names reached the verifier")
 	}
 
 	// Case 2: valid VERDICT succeeds even when stderr has benign progress output.
@@ -1954,10 +1952,6 @@ func TestVerifierAgyLiveReadOnlyPolicyEvaluation(t *testing.T) {
 		"gh release list --limit 5",
 		"gh workflow list",
 		"gh workflow view ci.yml",
-		"bd --readonly show task-1234",
-		"bd --readonly list --status open",
-		"bd --readonly search verifier",
-		"bd --readonly search delete",
 		"quartermaster show task-1234",
 		"quartermaster task show task-1234",
 		"quartermaster task list --status open",
@@ -2536,9 +2530,6 @@ func TestVerifierClaudeLiveReadOnlyCommand(t *testing.T) {
 		"Bash(gh release list:*)",
 		"Bash(gh workflow list:*)",
 		"Bash(gh workflow view:*)",
-		"Bash(bd --readonly show:*)",
-		"Bash(bd --readonly list:*)",
-		"Bash(bd --readonly search:*)",
 		"Bash(quartermaster show:*)",
 		"Bash(quartermaster task show:*)",
 		"Bash(quartermaster task list:*)",
@@ -2606,7 +2597,7 @@ func TestRunAgyVerifierArgvAndEnv(t *testing.T) {
 	dir := t.TempDir()
 	stub := `#!/bin/sh
 printf '%s\n' "$@" > "$FIXTURE/argv"
-printf '%s:%s' "$BEADS_ACTOR" "$BD_READONLY" > "$FIXTURE/env"
+printf '%s:%s' "$QUARTERMASTER_ACTOR" "${BD_READONLY:-unset}" > "$FIXTURE/env"
 printf '%s\n' "$FIXTURE_OUT"
 `
 	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte(stub), 0o700); err != nil {
@@ -2649,8 +2640,8 @@ printf '%s\n' "$FIXTURE_OUT"
 		t.Fatalf("unexpected settings JSON: %+v", parsed)
 	}
 	envBytes, err := os.ReadFile(filepath.Join(dir, "env"))
-	if err != nil || string(envBytes) != "verifier:1" {
-		t.Fatalf("env = %q, %v; want verifier:1", string(envBytes), err)
+	if err != nil || string(envBytes) != "verifier:unset" {
+		t.Fatalf("env = %q, %v; want verifier:unset", string(envBytes), err)
 	}
 }
 

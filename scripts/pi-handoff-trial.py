@@ -31,7 +31,7 @@ for name in list(env):
     if name.startswith(('HERDR_', 'PI_SESSION_')) or name in ('QUARTERMASTER_RPC_PARK_FILE', 'QUARTERMASTER_RPC_HANDOFF_FILE'):
         env.pop(name)
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), BEADS_DIR=str(root / 'fixture-tasks'), QUARTERMASTER_ACTOR='pi', BEADS_ACTOR='pi', HERDR_PANE_ID='caller:p1')
+           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), QUARTERMASTER_TASKS_COMMAND="tasks-stub", QUARTERMASTER_ACTOR='pi', HERDR_PANE_ID='caller:p1')
 env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
 qm = Path(o.binary).resolve() if o.binary else root / 'bin' / 'quartermaster'
 if not o.binary:
@@ -49,13 +49,13 @@ args = ['--no-approve', '--model', o.model, '--thinking', 'high', '--no-tools', 
 (config / 'config.toml').write_text(f'repo = {json.dumps(str(repo))}\nbranch_prefix = "tj/"\n[agents.pi]\nargs = {json.dumps(args)}\n')
 fixture = dict(id=task, title='fresh handoff fixture', status='needs_me', assignee='claude', labels=[], notes='Waiting for deployment approval; transport only.')
 (root / 'bead.json').write_text(json.dumps(fixture))
-(root / 'bin' / 'bd').write_text(f'''#!/usr/bin/env python3
+(root / 'bin' / 'tasks-stub').write_text(f'''#!/usr/bin/env python3
 import sys
 from pathlib import Path
 p=Path({str(root)!r})
 if sys.argv[1] in ('show','list'): print('['+(p/'bead.json').read_text()+']')
 ''')
-(root / 'bin' / 'bd').chmod(0o700)
+(root / 'bin' / 'tasks-stub').chmod(0o700)
 herdr = root / 'bin' / 'herdr'
 herdr.write_text(f'''#!/usr/bin/env python3
 import sys
