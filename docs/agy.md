@@ -113,10 +113,12 @@ When a worker's level crosses 9, the ticker relaunches it by prompting
 ## What still assumes the other kinds
 
 - **Approval prompts.** `quartermaster prompt`, `answer` and approval taps
-  parse agy's folder-trust prompt (`↑/↓ Navigate · enter Confirm`). Other
-  agy tool-approval menus have not been verified end to end yet; if one
-  doesn't parse, the thread shows as blocked with no hash to answer — answer
-  it in the pane.
+  parse agy's folder-trust prompt (`↑/↓ Navigate · enter Confirm`) and its
+  MCP and command approvals (`↑/↓ Navigate · tab Amend`, checked on agy
+  1.5.29): the title above the prompt's rule (`MCP`, `Command`) leads its
+  summary, and an answer presses the option's digit, which agy takes without
+  enter. Any other agy menu that doesn't parse shows as blocked with no hash
+  to answer — answer it in the pane.
 - **needs_me wake check.** Herdr reports agy's conversation id, but
   quartermaster doesn't read agy's session files, so it can't tell a typed
   prompt from agy waking on its own — the same "unknown" as Codex and Muse
