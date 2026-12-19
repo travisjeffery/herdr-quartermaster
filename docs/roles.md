@@ -254,8 +254,12 @@ Guardrails enforced fail-closed:
 - **Clean `.auto/`-free handoff**: `pi/quartermaster.ts` (`gh pr create` /
   `git push`), the `gh` shim (`gh pr create`), `quartermaster review request`,
   `quartermaster autoresearch check-clean`, and `quartermaster close` all fail
-  closed if any `.auto/` or `autoresearch.*` artifacts remain in the branch diff
-  or HEAD tree.
+  closed if any `.auto/` or campaign file (`autoresearch.md`, `.jsonl`, `.sh`,
+  `.checks.sh`, `.ideas.md`, ...) was added or changed relative to the base
+  branch. Files the repository already tracks on the base, like its own
+  `autoresearch.go`, are not flagged. Once the branch is merged and gone,
+  `quartermaster close` checks what the base branch gained since the campaign
+  started (its manifest's creation, else the task's).
 
 See [docs/workflow-delivery-loop.md](workflow-delivery-loop.md) for the full
 end-to-end guide, [docs/agents.md](agents.md) for prompt-run planning

@@ -1692,3 +1692,102 @@ func TestCheckAutoresearchCleanRepoSourceFilesAndBaseRef(t *testing.T) {
 		}
 	})
 }
+
+// TestCheckTaskAutoresearchCleanPostMergeSinceCampaignStart covers the
+// post-merge fallback in a repository that tracks artifact-named files of its
+// own, as herdr-quartermaster does with prompts/briefs/autoresearch.md.
+func TestCheckTaskAutoresearchCleanPostMergeSinceCampaignStart(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	repo := t.TempDir()
+	git := func(when time.Time, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		stamp := when.UTC().Format(time.RFC3339)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_DATE="+stamp, "GIT_COMMITTER_DATE="+stamp)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	writeRepoFile := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitAt := func(when time.Time, msg string, paths ...string) {
+		t.Helper()
+		git(when, append([]string{"add", "--"}, paths...)...)
+		git(when, "commit", "-m", msg)
+	}
+	created := time.Date(2026, 11, 29, 16, 0, 0, 0, time.UTC)
+	git(created, "init", "-b", "main")
+	git(created, "config", "user.email", "test@example.com")
+	git(created, "config", "user.name", "Test")
+
+	// main already tracks this repository's own sources and its prompt
+	// template prompts/briefs/autoresearch.md before the task exists.
+	writeRepoFile("autoresearch.go", "package main\n")
+	writeRepoFile("pi/autoresearch.ts", "export const ok = true;\n")
+	writeRepoFile("prompts/briefs/autoresearch.md", "# brief\n")
+	commitAt(created.Add(-48*time.Hour), "main with sources and prompt template", ".")
+
+	cfg := defaultConfig()
+	cfg.Repo = repo
+	cfg.BaseBranch = "main"
+	task := Task{ID: "ar-template", Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch"}, CreatedAt: created}
+
+	// Without a campaign start the fallback scans the whole tree and fails closed.
+	if err := checkTaskAutoresearchClean(cfg, Task{ID: task.ID, Labels: task.Labels}); err == nil || !strings.Contains(err.Error(), "prompts/briefs/autoresearch.md") {
+		t.Fatalf("fallback without a campaign start should scan the whole tree: err=%v", err)
+	}
+
+	// The campaign's squash merge touches only source files: clean.
+	writeRepoFile("autoresearch.go", "package main\n// faster\n")
+	commitAt(created.Add(24*time.Hour), "merge campaign", "autoresearch.go")
+	if err := checkTaskAutoresearchClean(cfg, task); err != nil {
+		t.Fatalf("files tracked before the campaign began should not be flagged: %v", err)
+	}
+	if leaks, err := checkAutoresearchCleanSince(repo, "HEAD", created); err != nil || len(leaks) != 0 {
+		t.Fatalf("checkAutoresearchCleanSince: leaks=%v err=%v", leaks, err)
+	}
+
+	// Editing the tracked template after the campaign began fails closed.
+	writeRepoFile("prompts/briefs/autoresearch.md", "# brief v2\n")
+	commitAt(created.Add(25*time.Hour), "edit template", "prompts/briefs/autoresearch.md")
+	if leaks, err := checkAutoresearchCleanSince(repo, "HEAD", created); err == nil || !slices.Equal(leaks, []string{"prompts/briefs/autoresearch.md"}) {
+		t.Fatalf("template edited after campaign start should fail closed: leaks=%v err=%v", leaks, err)
+	}
+
+	// Once prepare has run, the campaign starts at the manifest's creation, so
+	// that template edit (between task creation and prepare) is not flagged,
+	// even with the manifest's workdir gone.
+	digest := strings.Repeat("a", 64)
+	if _, err := saveAutoresearchManifest(AutoresearchManifest{
+		Version: autoresearchManifestVersion, Task: task.ID, CreatedAt: created.Add(25*time.Hour + 30*time.Minute),
+		Workdir: filepath.Join(t.TempDir(), "gone"), MaxIterations: 1,
+		HarnessFiles: map[string]string{".auto/measure.sh": digest, ".auto/config.json": digest},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkTaskAutoresearchClean(cfg, task); err != nil {
+		t.Fatalf("changes before prepare should not be flagged: %v", err)
+	}
+
+	// A real campaign artifact merged after the start fails closed.
+	writeRepoFile(".auto/measure.sh", "#!/bin/sh\necho METRIC x=1\n")
+	writeRepoFile("autoresearch.jsonl", "{}\n")
+	commitAt(created.Add(26*time.Hour), "accidental merge of artifacts", ".auto/measure.sh", "autoresearch.jsonl")
+	err := checkTaskAutoresearchClean(cfg, task)
+	if err == nil || !strings.Contains(err.Error(), ".auto/measure.sh") || !strings.Contains(err.Error(), "autoresearch.jsonl") || strings.Contains(err.Error(), "prompts/briefs") {
+		t.Fatalf("artifacts merged after campaign start must fail closed: err=%v", err)
+	}
+
+	// A campaign start older than every commit falls back to the whole tree.
+	if leaks, err := checkAutoresearchCleanSince(repo, "HEAD", created.Add(-72*time.Hour)); err == nil || !slices.Contains(leaks, ".auto/measure.sh") || !slices.Contains(leaks, "prompts/briefs/autoresearch.md") {
+		t.Fatalf("start before history should scan the whole tree: leaks=%v err=%v", leaks, err)
+	}
+}
