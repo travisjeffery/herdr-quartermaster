@@ -89,6 +89,10 @@ type DigestItem struct {
 	OutboxDelta  string
 	DayCount     int
 	StillWaiting string
+	// ExpiresAt is when the task expires unless touched; zero when it is
+	// not on notice (backlog.go). NoticeSince is when it went on notice.
+	ExpiresAt   time.Time
+	NoticeSince time.Time
 }
 
 type Digest struct {
@@ -109,6 +113,11 @@ type Digest struct {
 	// have sent: listed here, never sent again until reconciled
 	// (outbox_intent.go).
 	HeldChanges []string
+	// Expired are the tasks that expired since the last digest, and
+	// Expiring every task on notice, soonest first (backlog.go). Changes
+	// folds each into one line; the JSON lists them in full.
+	Expired  []Task
+	Expiring []DigestItem
 }
 
 // digestState is what the digest remembers between runs: each task's section,
@@ -176,6 +185,8 @@ type digestInputs struct {
 	agents  map[string]Agent
 	prs     map[string]DigestPR // by URL
 	branch  map[string]string   // task id → the PR URL the ticker found on its branch
+	// notices are the tasks on notice to expire (backlog.go).
+	notices map[string]BacklogNotice
 
 	asked, queries int // PRs looked up on GitHub, and the GraphQL queries that took
 }
@@ -191,6 +202,8 @@ type digestEnv struct {
 	lookup    func(urls []string) (map[string]DigestPR, int, error)
 	show      func(id string) (Task, error)
 	lookupRun func(repo, id string) (Run, error)
+	// notices reads the backlog's notices; nil reads none.
+	notices func() map[string]BacklogNotice
 }
 
 func liveDigestEnv(cfg Config) digestEnv {
@@ -207,6 +220,7 @@ func liveDigestEnv(cfg Config) digestEnv {
 		lookup:    gh.DigestPRs,
 		show:      Tasks{}.Show,
 		lookupRun: gh.RunView,
+		notices:   loadBacklogNotices,
 	}
 }
 
@@ -228,6 +242,9 @@ func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, erro
 	wg.Go(func() { st = env.ticker() })
 	wg.Wait()
 	in.ticker, in.cfg = st, env.cfg
+	if env.notices != nil {
+		in.notices = env.notices()
+	}
 	if env.snoozes != nil {
 		in.snoozes = env.snoozes()
 	} else {
@@ -469,6 +486,10 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 			State: state, Task: b, Section: s, PR: pr, OpenPRs: open, Blockers: blockers, Agent: state.Agent,
 			Linear: cfg.linearKey(b), Stale: state.stale(now),
 		}
+		if n, ok := backlogExpiringNotice(b, in.notices); ok {
+			item.ExpiresAt, item.NoticeSince = n.ExpiresAt, n.Since
+			d.Expiring = append(d.Expiring, item)
+		}
 		if s == SecNeedsYou {
 			if parked, kind, until := classifyNeedsYou(in.cfg, th, in.snoozes, now); parked {
 				item.Parked = true
@@ -494,7 +515,16 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 			return a.UpdatedAt.Before(b.UpdatedAt)
 		})
 	}
+	sort.SliceStable(d.Expiring, func(i, j int) bool { return d.Expiring[i].ExpiresAt.Before(d.Expiring[j].ExpiresAt) })
+	for _, b := range in.closed {
+		if isExpiredClose(b) {
+			d.Expired = append(d.Expired, b)
+		}
+	}
 	d.Changes = digestChanges(prev, next, byID, prOwner, in.closed)
+	if line := noticeChangeLine(prev, d.Expiring); line != "" {
+		d.Changes = append(d.Changes, line)
+	}
 	d.Auto = autoChanges(prev, append(slices.Clone(in.open), in.closed...))
 	d.Changes = append(d.Changes, autoLines(d.Auto)...)
 	return d, next
@@ -602,14 +632,73 @@ func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map
 		}
 	}
 	sort.SliceStable(closed, func(i, j int) bool { return closed[i].ClosedAt.Before(closed[j].ClosedAt) })
+	var expired []Task
 	for _, b := range closed {
+		if isExpiredClose(b) {
+			// Expiries are one line, however many there are.
+			expired = append(expired, b)
+			continue
+		}
 		text := fmt.Sprintf("%s %s", b.ID, shortTitle(b.Title, 60))
 		if r := oneLine(b.CloseReason); r != "" {
 			text += " — " + shortTitle(r, 80)
 		}
 		add("closed", b.ID, "closed", text)
 	}
+	if len(expired) > 0 {
+		add("expired", "", "expired", expiredChangeText(expired))
+	}
 	return out
+}
+
+// expiredChangeText is the one line that stands for every task that expired
+// since the last check: how many, the first few, and where the rest are.
+func expiredChangeText(expired []Task) string {
+	ids := make([]string, 0, 3)
+	for _, b := range expired[:min(3, len(expired))] {
+		ids = append(ids, b.ID)
+	}
+	list := strings.Join(ids, ", ")
+	if more := len(expired) - len(ids); more > 0 {
+		list += fmt.Sprintf(" and %d more", more)
+	}
+	return fmt.Sprintf("%d untouched %s closed on %s own (%s); `quartermaster backlog status` lists them, `quartermaster task reopen <id>` brings one back",
+		len(expired), plural(len(expired), "task"), pluralPronoun(len(expired)), list)
+}
+
+func pluralPronoun(n int) string {
+	if n == 1 {
+		return "its"
+	}
+	return "their"
+}
+
+// noticeChangeLine is the one line for the tasks that went on notice since
+// the last digest, "" when none did (or there is no last digest).
+func noticeChangeLine(prev digestState, expiring []DigestItem) string {
+	if prev.At.IsZero() {
+		return ""
+	}
+	n := 0
+	var first time.Time
+	for _, it := range expiring {
+		if it.NoticeSince.Before(prev.At) {
+			continue
+		}
+		n++
+		if first.IsZero() || it.ExpiresAt.Before(first) {
+			first = it.ExpiresAt
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	verb := "expire from"
+	if n == 1 {
+		verb = "expires"
+	}
+	return fmt.Sprintf("on notice: %d untouched %s %s %s unless touched; `quartermaster backlog` lists them",
+		n, plural(n, "task"), verb, first.Local().Format("Jan 2"))
 }
 
 func (pr DigestPR) name() string { return prName(PR{Number: pr.Number, URL: pr.URL}) }
@@ -674,6 +763,9 @@ func itemLine(it DigestItem, now time.Time) string {
 	parts = append(parts, age)
 	if it.Parked && it.ParkedReason != "" {
 		parts = append(parts, it.ParkedReason)
+	}
+	if !it.ExpiresAt.IsZero() {
+		parts = append(parts, expiryWords(it.ExpiresAt, now))
 	}
 	if it.Linear != "" {
 		parts = append(parts, it.Linear)
@@ -774,6 +866,9 @@ func (d Digest) headline() string {
 	if n := d.stale(); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d stale", n))
 	}
+	if n := len(d.Expiring); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d expiring", n))
+	}
 	return strings.Join(parts, " · ")
 }
 
@@ -829,6 +924,9 @@ func renderDigest(d Digest) string {
 			continue
 		}
 		shown := items
+		if sec == SecBacklog {
+			writeDigestExpiring(&s, d)
+		}
 		if sec == SecBacklog && len(shown) > backlogTop {
 			shown = shown[:backlogTop]
 		}
@@ -855,6 +953,8 @@ type digestSummaryJSON struct {
 	InProgress     int    `json:"in_progress"`
 	Ready          int    `json:"ready"`
 	Backlog        int    `json:"backlog"`
+	Expiring       int    `json:"expiring"`
+	Expired        int    `json:"expired"`
 	Headline       string `json:"headline"`
 	Quiet          string `json:"quiet"`
 }
@@ -879,6 +979,16 @@ type digestItemJSON struct {
 	OutboxDelta  string     `json:"outbox_delta,omitempty"`
 	DayCount     int        `json:"day_count,omitempty"`
 	StillWaiting string     `json:"still_waiting,omitempty"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+}
+
+// digestExpiredJSON is a task that expired since the last digest.
+type digestExpiredJSON struct {
+	Task     string    `json:"task"`
+	Title    string    `json:"title"`
+	Priority int       `json:"priority"`
+	ClosedAt time.Time `json:"closed_at"`
+	Reason   string    `json:"reason"`
 }
 
 type digestJSON struct {
@@ -897,6 +1007,10 @@ type digestJSON struct {
 	InProgress         []digestItemJSON  `json:"in_progress"`
 	Ready              []digestItemJSON  `json:"ready"`
 	Backlog            []digestItemJSON  `json:"backlog"`
+	// Expiring is every task on notice, soonest first; Expired every task
+	// that expired since the last digest. The text folds each into a line.
+	Expiring []digestItemJSON    `json:"expiring"`
+	Expired  []digestExpiredJSON `json:"expired"`
 }
 
 func splitNeedsYouByOutbox(active []DigestItem) (prominent, repeating []DigestItem) {
@@ -908,6 +1022,17 @@ func splitNeedsYouByOutbox(active []DigestItem) (prominent, repeating []DigestIt
 		}
 	}
 	return prominent, repeating
+}
+
+// writeDigestExpiring is the backlog's one line about expiry: how many tasks
+// are on notice and when the first goes.
+func writeDigestExpiring(s *strings.Builder, d Digest) {
+	if len(d.Expiring) == 0 {
+		return
+	}
+	n := len(d.Expiring)
+	fmt.Fprintf(s, "_%d %s on notice: the first %s; `quartermaster backlog` lists them._\n\n",
+		n, plural(n, "task"), expiryWords(d.Expiring[0].ExpiresAt, d.At))
 }
 
 func writeDigestHeldChanges(s *strings.Builder, held []string) {
@@ -979,10 +1104,14 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 	encodeItems := func(src []DigestItem) []digestItemJSON {
 		out := make([]digestItemJSON, 0, len(src))
 		for _, it := range src {
-			var snoozed *time.Time
+			var snoozed, expires *time.Time
 			if !it.SnoozedUntil.IsZero() {
 				u := it.SnoozedUntil
 				snoozed = &u
+			}
+			if !it.ExpiresAt.IsZero() {
+				u := it.ExpiresAt
+				expires = &u
 			}
 			out = append(out, digestItemJSON{
 				Task:         it.Task.ID,
@@ -1004,6 +1133,7 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 				OutboxDelta:  it.OutboxDelta,
 				DayCount:     it.DayCount,
 				StillWaiting: it.StillWaiting,
+				ExpiresAt:    expires,
 			})
 		}
 		return out
@@ -1031,6 +1161,8 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 			InProgress:     d.count(SecInProgress),
 			Ready:          d.count(SecReady),
 			Backlog:        d.count(SecBacklog),
+			Expiring:       len(d.Expiring),
+			Expired:        len(d.Expired),
 			Headline:       d.headline(),
 			Quiet:          d.quiet(),
 		},
@@ -1047,6 +1179,11 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 		InProgress:         items(SecInProgress),
 		Ready:              items(SecReady),
 		Backlog:            items(SecBacklog),
+		Expiring:           encodeItems(d.Expiring),
+		Expired:            []digestExpiredJSON{},
+	}
+	for _, b := range d.Expired {
+		doc.Expired = append(doc.Expired, digestExpiredJSON{Task: b.ID, Title: b.Title, Priority: b.Priority, ClosedAt: b.ClosedAt, Reason: strings.TrimSpace(b.CloseReason)})
 	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

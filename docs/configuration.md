@@ -271,6 +271,12 @@ max_reruns = 2            # max auto-reruns per (pr, head_sha) before surfacing 
 # labels = ["next"]       # all must be present; also repos, types, max_priority, min_age, exclude_labels
 # role = "implementer"    # optional; default the task's role: label, else implementer; also agent, add_labels
 
+# [backlog]               # untouched backlog tasks expire on their own, after notice (docs/backlog.md); validated on load
+# expire = true           # default true; false turns expiry off; ages still show and `quartermaster backlog` still dry-runs
+# expire_after = "60d"    # untouched this long, an open or needs_me task with nothing holding it expires (>= 7d)
+# warn_before = "7d"      # on notice this long first (>= 1d, <= half of expire_after); the first pass only warns
+# keep_labels = []        # labels that hold a task open besides hold
+
 # [login]                 # a helper task completes a recognised login RUN: (docs/logins.md); validated on load
 # enabled = false         # the one switch; off, nothing happens whatever else is set
 # retry_hours = 6         # no new attempt sooner than this after a blocked helper
@@ -492,6 +498,7 @@ infra = ["aws"]
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
 - Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
 - Backlog intake (`[intake]`): [docs/intake.md](intake.md)
+- Backlog expiry (`[backlog]`): [docs/backlog.md](backlog.md)
 - Login helper (`[login]`, `[[logins]]`): [docs/logins.md](logins.md)
 - Distill skill (post-mortems; `[distill]` is retired): [docs/distill.md](distill.md)
 - PostgreSQL live restore & backup row-parity verification (`[store]`): [docs/store-live-restore.md](store-live-restore.md)

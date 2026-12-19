@@ -519,6 +519,9 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 	if len(when) > 0 {
 		para(ansiDim, "", strings.Join(when, " · "))
 	}
+	if r.aging != "" {
+		para(ansiDim, "", r.aging)
+	}
 
 	notes := noteLines(b.Notes)
 	shown := 1

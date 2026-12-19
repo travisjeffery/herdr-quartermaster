@@ -136,8 +136,12 @@ func openDecisionBoard(cfg Config, env boardEnv, locator string, interactive boo
 	if env.snoozes != nil {
 		sn = env.snoozes()
 	}
+	var notices map[string]BacklogNotice
+	if env.backlogNotices != nil {
+		notices = env.backlogNotices()
+	}
 	at := now()
-	m := newBoard(cfg, env, boardData{Tasks: tasks, TasksAt: at, Agents: agents, State: st, Inbox: inbox, Snooze: sn}, now)
+	m := newBoard(cfg, env, boardData{Tasks: tasks, TasksAt: at, Agents: agents, State: st, Inbox: inbox, Snooze: sn, Backlog: notices}, now)
 	m.agentsAt, m.localAt, m.tasksTried = at, at, at
 	pin, err := resolveDecisionLocator(m.all, lin, locator)
 	if err != nil {
