@@ -2755,8 +2755,33 @@ func migrateDir(legacy, dir string) []string {
 }
 
 func loadConfig() (Config, error) {
+	cfg, err := readConfigFile(filepath.Join(configDir(), "config.toml"))
+	if err != nil {
+		return cfg, err
+	}
+	// Keybindings and plugin actions run in the herdr server's environment,
+	// which names no tasks directory; without this isolated non-Postgres test
+	// setups would look in the wrong workspace. Under Postgres (or any
+	// retired/invalid backend rejected above), leave it unset. A directory
+	// the environment already names stands.
+	if storeBackend, _ := cfg.resolvedStoreBackend(os.Getenv); storeBackend != storeBackendPG {
+		dir := tasksDirEnv(os.Getenv)
+		if dir == "" {
+			dir = cfg.TasksDir
+		}
+		os.Setenv(envTasksDir, dir)
+	}
+	setActiveOperator(cfg.Operator)
+	return cfg, nil
+}
+
+// readConfigFile decodes and validates the config at path without touching
+// the process: no environment, no active operator. loadConfig is it plus
+// those; `profile retire` uses it alone to prove an edited file loads before
+// it replaces the real one.
+func readConfigFile(path string) (Config, error) {
 	cfg := defaultConfig()
-	md, err := toml.DecodeFile(filepath.Join(configDir(), "config.toml"), &cfg)
+	md, err := toml.DecodeFile(path, &cfg)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return cfg, err
 	}
@@ -2857,8 +2882,7 @@ func loadConfig() (Config, error) {
 	if err := cfg.validateStore(&md); err != nil {
 		return cfg, err
 	}
-	storeBackend, err := cfg.resolvedStoreBackend(os.Getenv)
-	if err != nil {
+	if _, err := cfg.resolvedStoreBackend(os.Getenv); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateRepoPrefixes(); err != nil {
@@ -2947,19 +2971,6 @@ func loadConfig() (Config, error) {
 	if cfg.TasksDir == "" {
 		cfg.TasksDir = filepath.Join(cfg.Repo, compatTasksDirName)
 	}
-	// Keybindings and plugin actions run in the herdr server's environment,
-	// which names no tasks directory; without this isolated non-Postgres test
-	// setups would look in the wrong workspace. Under Postgres (or any
-	// retired/invalid backend rejected above), leave it unset. A directory
-	// the environment already names stands.
-	if storeBackend != storeBackendPG {
-		dir := tasksDirEnv(os.Getenv)
-		if dir == "" {
-			dir = cfg.TasksDir
-		}
-		os.Setenv(envTasksDir, dir)
-	}
-	setActiveOperator(cfg.Operator)
 	return cfg, nil
 }
 

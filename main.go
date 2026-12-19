@@ -142,6 +142,10 @@ Usage:
                                                        lines (no argument: every configured repo). A task's text
                                                        authorizes its work; [profiles] in config says how far
                                                        work in a repo goes when the task doesn't say
+  quartermaster profile retire <name> [--apply]        drop a profile and what hangs off it: its repos, their
+                [--default-repo KEY] [--diff]          schedules and intake rules, the default repo's successor;
+                [--tasks leave|hold|close] [--json]    dry run unless --apply (backs config.toml up first); open
+                                                       tasks there are listed, and left alone unless you say
   quartermaster breaker [reset <task>...] [--json]   tasks whose automated steps are paused after repeated
                                                        failures; only the operator resets one
   quartermaster tell <task> <text>                     prompt the task's worker: a pi worker over its control
