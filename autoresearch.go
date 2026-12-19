@@ -1315,8 +1315,33 @@ func checkAutoresearchCleanRef(dir, baseBranch, headRef string, includeStaged bo
 	return checkAutoresearchCleanRefWithBase(dir, baseBranch, headRef, includeStaged, true)
 }
 
-func checkAutoresearchCleanTree(dir, headRef string) ([]string, error) {
+// checkAutoresearchCleanSince checks headRef for artifacts added or modified
+// after since. It diffs against the last first-parent commit of headRef made at
+// or before since, so files the repository tracked before the campaign began
+// (such as this repository's own prompts/briefs/autoresearch.md) are not
+// flagged. With a zero since, or no commit that old, it scans headRef's whole
+// tree and fails closed on any artifact-named path.
+func checkAutoresearchCleanSince(dir, headRef string, since time.Time) ([]string, error) {
+	if !since.IsZero() {
+		if base := gitFirstParentAtOrBefore(dir, headRef, since); base != "" {
+			return checkAutoresearchCleanRefWithBase(dir, base, headRef, false, true)
+		}
+	}
 	return checkAutoresearchCleanRefWithBase(dir, "", headRef, false, false)
+}
+
+// gitFirstParentAtOrBefore returns the newest commit on ref's first-parent
+// history whose committer date is at or before t, or "" if there is none.
+func gitFirstParentAtOrBefore(dir, ref string, t time.Time) string {
+	if strings.TrimSpace(ref) == "" {
+		ref = "HEAD"
+	}
+	out, err := exec.Command("git", "-C", dir, "rev-list", "-1", "--first-parent",
+		"--before="+t.UTC().Format(time.RFC3339), ref, "--").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func checkAutoresearchCleanRefWithBase(dir, baseBranch, headRef string, includeStaged, useBaseRef bool) ([]string, error) {
@@ -1388,7 +1413,13 @@ func checkBeadAutoresearchClean(cfg Config, b Bead) error {
 		return nil
 	}
 	baseBranch := cfg.BaseBranch
+	// The campaign starts at prepare (the manifest's creation), or failing that
+	// at the bead's creation; its work reaches the base branch only after.
+	campaignStart := b.CreatedAt
 	if m, _, err := loadAutoresearchManifest(b.ID); err == nil {
+		if !m.CreatedAt.IsZero() {
+			campaignStart = m.CreatedAt
+		}
 		if m.BaseRef != "" {
 			baseBranch = m.BaseRef
 		}
@@ -1412,10 +1443,11 @@ func checkBeadAutoresearchClean(cfg Config, b Bead) error {
 			return cerr
 		}
 	}
-	// If the worktree/branch was already merged and deleted, check the repo's
-	// base branch HEAD directly so an accidental merge of .auto/ still fails closed.
+	// If the worktree/branch was already merged and deleted, check what the
+	// repo's HEAD gained since the campaign began, so an accidental merge of
+	// .auto/ still fails closed but files tracked before it do not.
 	if gitRefExists(repo, "HEAD") {
-		_, cerr := checkAutoresearchCleanTree(repo, "HEAD")
+		_, cerr := checkAutoresearchCleanSince(repo, "HEAD", campaignStart)
 		return cerr
 	}
 	return fmt.Errorf("%w: cannot verify clean finalized diff for %s in %s", errAutoresearch, b.ID, repo)
