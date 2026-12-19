@@ -249,6 +249,17 @@ types = ["bug"]
 		}
 	})
 
+	t.Run("max_open loads, and defaults to no limit", func(t *testing.T) {
+		cfg, err := load(t, "[intake]\nmax_open = 3\n")
+		if err != nil || cfg.Intake.MaxOpen != 3 {
+			t.Fatalf("max_open = %d (err %v), want 3", cfg.Intake.MaxOpen, err)
+		}
+		cfg, err = load(t, "[intake]\nenabled = true\n")
+		if err != nil || cfg.Intake.MaxOpen != 0 {
+			t.Fatalf("default max_open = %d (err %v), want 0 (no limit)", cfg.Intake.MaxOpen, err)
+		}
+	})
+
 	refusals := []struct {
 		name, body, want string
 	}{
@@ -263,6 +274,8 @@ types = ["bug"]
 		{"max_active 0", "[intake]\nmax_active = 0\n", "max_active 0 must be at least 1"},
 		{"max_active negative", "[intake]\nmax_active = -1\n", "max_active -1 must be at least 1"},
 		{"per_pass 0", "[intake]\nper_pass = 0\n", "per_pass 0 must be at least 1"},
+		{"max_open 0", "[intake]\nmax_open = 0\n", "max_open 0 must be at least 1"},
+		{"max_open negative", "[intake]\nmax_open = -2\n", "max_open -2 must be at least 1"},
 		{"unknown repo", "[[intake.rules]]\nname = \"a\"\nrepos = [\"nope\"]\n", "not a [repos] key"},
 		{"add_labels next", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nadd_labels = [\"next\"]\n", "add_labels may not add \"next\""},
 		{"add_labels autonomy", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nadd_labels = [\"autonomy:7\"]\n", "add_labels may not add"},
@@ -1075,5 +1088,238 @@ func TestIntakeCorruptStateFailsClosed(t *testing.T) {
 	}
 	if len(f.dispatched) != 0 {
 		t.Fatalf("dispatched %v", f.dispatched)
+	}
+}
+
+// max_active counts tasks whose worker is working, not every task with a
+// worker (issue #433).
+func TestIntakeMaxActiveCountsWorkingWorkers(t *testing.T) {
+	busy := func(f *fakeIntake, id, status string) Bead {
+		b := intakeTask(id)
+		b.Status = StatusInProgress
+		f.agents[agentName(id)] = Agent{Name: agentName(id), Status: status}
+		return b
+	}
+
+	t.Run("workers at rest leave room", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive = 2
+		f.beads = []Bead{busy(f, "idle-1", "idle"), busy(f, "idle-2", "idle"), busy(f, "done-1", "done"), busy(f, "blocked-1", "blocked"), intakeTask("t-1", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].Task != "t-1" || rep.Live != 0 || rep.Skipped != "" {
+			t.Fatalf("pass = %+v, want t-1 started with none working", rep)
+		}
+	})
+
+	t.Run("two working workers fill max_active 2", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive = 2
+		f.beads = []Bead{busy(f, "w-1", "working"), busy(f, "w-2", "working"), busy(f, "idle-1", "idle"), intakeTask("t-1", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 0 || rep.Live != 2 || !strings.Contains(rep.Skipped, "2 of max_active 2 tasks have a working worker") {
+			t.Fatalf("pass = %+v, want nothing at capacity", rep)
+		}
+		st, err := intakeStatusOf(cfg, f.now)
+		if err != nil || st.LastPass == nil || st.LastPass.Live != 2 || st.LastPass.MaxActive != 2 || !strings.Contains(st.LastPass.Skipped, "max_active") {
+			t.Fatalf("status = %+v (err %v)", st, err)
+		}
+	})
+
+	t.Run("one working worker leaves room for one", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive, cfg.Intake.PerPass = 2, 5
+		f.beads = []Bead{busy(f, "w-1", "working"), busy(f, "idle-1", "idle"), intakeTask("t-1", LabelNext), intakeTask("t-2", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Live != 1 {
+			t.Fatalf("pass = %+v, want one start", rep)
+		}
+	})
+
+	t.Run("a starting-up worker counts as working", func(t *testing.T) {
+		for _, status := range []string{"starting", "unknown", ""} {
+			f := newFakeIntake(t)
+			cfg := intakeConfig(t, 7, selectedRule())
+			cfg.Intake.MaxActive = 1
+			f.beads = []Bead{busy(f, "s-1", status), intakeTask("t-1", LabelNext)}
+			if rep := f.pass(cfg); len(rep.Started) != 0 || rep.Live != 1 {
+				t.Fatalf("status %q: pass = %+v, want the starting worker counted", status, rep)
+			}
+		}
+		// A task the last pass started is working on the next one.
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive = 1
+		f.beads = []Bead{intakeTask("t-1", LabelNext), intakeTask("t-2", LabelNext)}
+		if rep := f.pass(cfg); len(rep.Started) != 1 {
+			t.Fatalf("first pass = %+v", rep)
+		}
+		f.agents[agentName("t-1")] = Agent{Name: agentName("t-1"), Status: "starting"}
+		if rep := f.pass(cfg); len(rep.Started) != 0 || rep.Live != 1 {
+			t.Fatalf("second pass = %+v, want t-1 counted as working", rep)
+		}
+	})
+
+	t.Run("dry run counts working workers", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive = 2
+		f.beads = []Bead{busy(f, "idle-1", "idle"), busy(f, "idle-2", "idle"), intakeTask("t-1", LabelNext)}
+		rep, err := intakeDryRun(cfg, f.env())
+		if err != nil || rep.Live != 0 || rep.Skipped != "" || decisionFor(t, rep, "t-1").Outcome != intakeWouldStart {
+			t.Fatalf("dry run = %+v (err %v)", rep, err)
+		}
+	})
+}
+
+// max_open caps the tasks intake started that are still open (issue #433).
+func TestIntakeMaxOpen(t *testing.T) {
+	started := func(id string) Bead {
+		b := intakeTask(id, intakeAutoLabel, intakeRuleLabel+"selected")
+		b.Status, b.Assignee = StatusInProgress, "claude"
+		return b
+	}
+
+	t.Run("at max_open starts nothing whatever the working count", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive, cfg.Intake.MaxOpen = 10, 3
+		closed := started("c-1")
+		closed.Status = StatusClosed
+		f.beads = []Bead{started("o-1"), started("o-2"), started("o-3"), closed, intakeTask("t-1", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 0 || rep.Live != 0 || rep.Open != 3 || !strings.Contains(rep.Skipped, "3 of max_open 3 tasks intake started are still open") || strings.Contains(rep.Skipped, "max_active") {
+			t.Fatalf("pass = %+v, want nothing at max_open", rep)
+		}
+		st, err := intakeStatusOf(cfg, f.now)
+		if err != nil || st.LastPass == nil || st.LastPass.Open != 3 || st.LastPass.MaxOpen != 3 || st.MaxOpen != 3 {
+			t.Fatalf("status = %+v (err %v)", st, err)
+		}
+		dry, err := intakeDryRun(cfg, f.env())
+		if err != nil || dry.Open != 3 || !strings.Contains(dry.Skipped, "max_open") || decisionFor(t, dry, "t-1").Outcome != intakeEligible {
+			t.Fatalf("dry run = %+v (err %v)", dry, err)
+		}
+	})
+
+	t.Run("never starts past max_open within a pass", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive, cfg.Intake.MaxOpen, cfg.Intake.PerPass = 10, 3, 5
+		f.beads = []Bead{started("o-1"), intakeTask("t-1", LabelNext), intakeTask("t-2", LabelNext), intakeTask("t-3", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 2 {
+			t.Fatalf("started %+v, want 2 (max_open 3 with 1 open)", rep.Started)
+		}
+		dry, err := intakeDryRun(cfg, f.env())
+		if err != nil || dry.Open != 3 || !strings.Contains(dry.Skipped, "max_open") {
+			t.Fatalf("dry run after = %+v (err %v)", dry, err)
+		}
+	})
+
+	t.Run("unset is no limit", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive = 10
+		f.beads = []Bead{started("o-1"), started("o-2"), started("o-3"), started("o-4"), intakeTask("t-1", LabelNext)}
+		if rep := f.pass(cfg); len(rep.Started) != 1 || rep.Open != 4 {
+			t.Fatalf("pass = %+v", rep)
+		}
+	})
+
+	t.Run("both limits hit name both", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive, cfg.Intake.MaxOpen = 1, 1
+		f.agents[agentName("o-1")] = Agent{Name: agentName("o-1"), Status: "working"}
+		f.beads = []Bead{started("o-1"), intakeTask("t-1", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 0 || !strings.Contains(rep.Skipped, "max_active 1") || !strings.Contains(rep.Skipped, "max_open 1") {
+			t.Fatalf("pass = %+v", rep)
+		}
+	})
+}
+
+// The dry run, the pass and `intake status` print both counts.
+func TestIntakeReportsBothCounts(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	cfg.Intake.MaxActive, cfg.Intake.MaxOpen = 3, 2
+	w := intakeTask("w-1", intakeAutoLabel)
+	w.Status = StatusInProgress
+	f.agents[agentName("w-1")] = Agent{Name: agentName("w-1"), Status: "working"}
+	f.beads = []Bead{w, intakeTask("t-1", LabelNext)}
+
+	var out bytes.Buffer
+	if err := intakeCmd(cfg, f.env(), nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "1 of max_active 3 tasks have a working worker; 1 of max_open 2 intake starts open") {
+		t.Fatalf("dry run text = %q", out.String())
+	}
+	out.Reset()
+	if err := intakeCmd(cfg, f.env(), []string{"--json"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var rep IntakeReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil || rep.Live != 1 || rep.MaxActive != 3 || rep.Open != 1 || rep.MaxOpen != 2 {
+		t.Fatalf("dry run json = %+v (err %v)\n%s", rep, err, out.String())
+	}
+	out.Reset()
+	if err := intakeCmd(cfg, f.env(), []string{"run"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "of max_open 2") || !strings.Contains(out.String(), "started t-1") {
+		t.Fatalf("run text = %q", out.String())
+	}
+	out.Reset()
+	if err := intakeCmd(cfg, f.env(), []string{"status"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "1 of max_active 3 tasks had a working worker; 1 of max_open 2 intake starts open") {
+		t.Fatalf("status text = %q", out.String())
+	}
+
+	cfg.Intake.MaxOpen = 0
+	out.Reset()
+	if err := intakeCmd(cfg, f.env(), nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "2 intake starts open (no max_open)") {
+		t.Fatalf("dry run text without max_open = %q", out.String())
+	}
+}
+
+// An intake.json written before max_open still loads and still runs.
+func TestIntakeOldStateFileLoads(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	old := `{
+  "version": 1,
+  "last_pass": {
+    "at": "2026-06-15T11:00:00Z",
+    "live": 4,
+    "skipped": "at capacity: 4 of max_active 4 tasks have a live worker"
+  },
+  "tasks": {
+    "t-9": {"failures": 1, "last_failure": "2026-06-15T11:30:00Z", "last_error": "boom", "retry_at": "2026-06-15T12:30:00Z"}
+  }
+}
+`
+	if err := os.WriteFile(intakeStatePath(), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := intakeStatusOf(cfg, f.now)
+	if err != nil || st.LastPass == nil || st.LastPass.Live != 4 || st.LastPass.MaxActive != 0 || len(st.Backoff) != 1 {
+		t.Fatalf("status = %+v (err %v)", st, err)
+	}
+	var out bytes.Buffer
+	if err := intakeCmd(cfg, f.env(), []string{"status"}, &out); err != nil || !strings.Contains(out.String(), "4 of max_active 4 tasks had a working worker") {
+		t.Fatalf("status text = %q (err %v)", out.String(), err)
+	}
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	if rep := f.pass(cfg); len(rep.Started) != 1 {
+		t.Fatalf("pass over an old intake.json = %+v", rep)
 	}
 }

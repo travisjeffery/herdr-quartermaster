@@ -25,12 +25,13 @@ import (
 // interval: it lists the open, unassigned tasks, keeps those that pass the
 // fixed eligibility guards below and match one of the ordered
 // [[intake.rules]], and starts up to per_pass of them, in rule order, then
-// priority, then oldest first, while fewer than max_active tasks have a live
-// worker. Every start goes through the autonomy dial as any other dispatch
-// the operator did not make: the dispatch class for the task (3 with next,
-// 5 without, higher for a role's class) against the task's level as the dial
-// sets it, with the ticker as the actor, then the [autonomy.budget]
-// dispatches budget, then dispatch's own check.
+// priority, then oldest first, while fewer than max_active tasks have a
+// working worker (and, with max_open set, fewer than max_open tasks intake
+// started are still open). Every start goes through the autonomy dial as any
+// other dispatch the operator did not make: the dispatch class for the task
+// (3 with next, 5 without, higher for a role's class) against the task's
+// level as the dial sets it, with the ticker as the actor, then the
+// [autonomy.budget] dispatches budget, then dispatch's own check.
 //
 // The always-on guards (not configurable): status open with no assignee; no
 // open blocker, not deferred, not snoozed; no needs: label and no held lock:
@@ -96,9 +97,13 @@ var intakeReservedPrefixes = []string{levelLabel, scheduleLabel, roleLabel, roll
 // IntakeConfig is [intake].
 type IntakeConfig struct {
 	Enabled bool `toml:"enabled"`
-	// MaxActive: start nothing while this many tasks have a live worker,
-	// however they were started. Default 4.
+	// MaxActive: start nothing while this many tasks have a working worker
+	// (mid-turn or starting up; not idle, done, blocked or parked), however
+	// they were started. Default 4.
 	MaxActive int `toml:"max_active"`
+	// MaxOpen: start nothing while this many non-closed tasks carry intake's
+	// auto-dispatched label. Unset (0) is no limit.
+	MaxOpen int `toml:"max_open"`
 	// PerPass is how many tasks one pass starts at most. Default 1.
 	PerPass int `toml:"per_pass"`
 	// Interval is how often the ticker runs a pass. Default 5m, at least 1m.
@@ -192,6 +197,9 @@ func (c Config) validateIntake(md *toml.MetaData) error {
 	if ic.MaxActive < 0 || (defined("max_active") && ic.MaxActive < 1) {
 		return fmt.Errorf("[intake] max_active %d must be at least 1", ic.MaxActive)
 	}
+	if ic.MaxOpen < 0 || (defined("max_open") && ic.MaxOpen < 1) {
+		return fmt.Errorf("[intake] max_open %d must be at least 1 (leave it out for no limit)", ic.MaxOpen)
+	}
 	if ic.PerPass < 0 || (defined("per_pass") && ic.PerPass < 1) {
 		return fmt.Errorf("[intake] per_pass %d must be at least 1", ic.PerPass)
 	}
@@ -273,8 +281,17 @@ type IntakeState struct {
 
 // IntakePassRecord is what the last pass did.
 type IntakePassRecord struct {
-	At      time.Time     `json:"at"`
-	Live    int           `json:"live"`
+	At time.Time `json:"at"`
+	// Live is how many non-closed tasks had a working worker (see
+	// intakeWorkerWorking). Before max_open it counted every task with any
+	// worker; the key is kept so an older intake.json still loads.
+	Live int `json:"live"`
+	// MaxActive is the max_active the pass ran with (0 in an older record).
+	MaxActive int `json:"max_active,omitempty"`
+	// Open is how many non-closed tasks carried intake's auto-dispatched
+	// label, and MaxOpen the max_open the pass ran with (0: no limit).
+	Open    int           `json:"open,omitempty"`
+	MaxOpen int           `json:"max_open,omitempty"`
 	Started []IntakeStart `json:"started,omitempty"`
 	// Skipped says why the pass started nothing before looking at tasks:
 	// at capacity, or the worker list was incomplete.
@@ -749,32 +766,84 @@ func intakeDial(cfg Config, env IntakeEnv, b Bead, r IntakeRule, now time.Time) 
 	return true, lvl, cls, ""
 }
 
-// intakeLive counts the tasks with a live worker.
-func intakeLive(beads []Bead, agents map[string]Agent) int {
+// intakeWorkerWorking reports whether a is mid-turn: neither at rest
+// (agentReady: idle or done) nor blocked at a prompt (a parked native worker
+// is listed as blocked), the same split the fresh-handoff check draws. A
+// worker still starting up has no settled status yet and counts as working,
+// so a task a pass just started is not read as free capacity by the next.
+func intakeWorkerWorking(a *Agent) bool {
+	return a != nil && !agentReady(a) && a.Status != "blocked"
+}
+
+// intakeWorking counts the non-closed tasks whose worker is working.
+func intakeWorking(beads []Bead, agents map[string]Agent) int {
 	n := 0
 	for _, b := range beads {
 		if b.Status == StatusClosed {
 			continue
 		}
-		if _, ok := agents[agentName(b.ID)]; ok {
+		if a, ok := agents[agentName(b.ID)]; ok && intakeWorkerWorking(&a) {
 			n++
 		}
 	}
 	return n
 }
 
+// intakeOpen counts the non-closed tasks intake started: those carrying its
+// auto-dispatched label.
+func intakeOpen(beads []Bead) int {
+	n := 0
+	for _, b := range beads {
+		if b.Status != StatusClosed && b.HasLabel(intakeAutoLabel) {
+			n++
+		}
+	}
+	return n
+}
+
+// intakeCapacitySkip is why a pass with this many working tasks and this
+// many open intake starts starts nothing, "" when there is room.
+func intakeCapacitySkip(working, maxActive, open, maxOpen int) string {
+	var why []string
+	if working >= maxActive {
+		why = append(why, fmt.Sprintf("%d of max_active %d tasks have a working worker", working, maxActive))
+	}
+	if maxOpen > 0 && open >= maxOpen {
+		why = append(why, fmt.Sprintf("%d of max_open %d tasks intake started are still open", open, maxOpen))
+	}
+	if len(why) == 0 {
+		return ""
+	}
+	return "at capacity: " + strings.Join(why, "; ")
+}
+
+// intakeRoom is how many tasks a pass may start: per_pass, less what
+// max_active and max_open leave.
+func intakeRoom(perPass, working, maxActive, open, maxOpen int) int {
+	room := min(perPass, maxActive-working)
+	if maxOpen > 0 {
+		room = min(room, maxOpen-open)
+	}
+	return max(room, 0)
+}
+
 // IntakeReport is a dry run's or a pass's result.
 type IntakeReport struct {
-	Enabled   bool             `json:"enabled"`
-	DryRun    bool             `json:"dry_run,omitempty"`
-	At        time.Time        `json:"at"`
-	Live      int              `json:"live"`
-	LiveKnown bool             `json:"live_known"`
-	MaxActive int              `json:"max_active"`
-	PerPass   int              `json:"per_pass"`
-	Skipped   string           `json:"skipped,omitempty"`
-	Started   []IntakeStart    `json:"started"`
-	Tasks     []IntakeDecision `json:"tasks"`
+	Enabled bool      `json:"enabled"`
+	DryRun  bool      `json:"dry_run,omitempty"`
+	At      time.Time `json:"at"`
+	// Live is how many non-closed tasks have a working worker.
+	Live      int  `json:"live"`
+	LiveKnown bool `json:"live_known"`
+	MaxActive int  `json:"max_active"`
+	// Open is how many non-closed tasks intake started; MaxOpen is 0 for
+	// no limit.
+	Open    int              `json:"open"`
+	MaxOpen int              `json:"max_open,omitempty"`
+	PerPass int              `json:"per_pass"`
+	Skipped string           `json:"skipped,omitempty"`
+	Started []IntakeStart    `json:"started"`
+	Tasks   []IntakeDecision `json:"tasks"`
 
 	// lastPass is when the pass that ran last ran: this one, or the one an
 	// interval skip deferred to.
@@ -786,7 +855,7 @@ type IntakeReport struct {
 func intakeDryRun(cfg Config, env IntakeEnv) (IntakeReport, error) {
 	now := env.clock()
 	ic := cfg.Intake
-	rep := IntakeReport{Enabled: ic.Enabled, DryRun: true, At: now, MaxActive: ic.maxActive(), PerPass: ic.perPass(), Started: []IntakeStart{}}
+	rep := IntakeReport{Enabled: ic.Enabled, DryRun: true, At: now, MaxActive: ic.maxActive(), MaxOpen: ic.MaxOpen, PerPass: ic.perPass(), Started: []IntakeStart{}}
 	if env.nonClosed == nil {
 		return rep, errors.New("task reader unavailable")
 	}
@@ -800,17 +869,18 @@ func intakeDryRun(cfg Config, env IntakeEnv) (IntakeReport, error) {
 	}
 	v := newIntakeView(cfg, env, beads, st, now)
 	rep.Tasks = v.plan(beads)
+	rep.Open = intakeOpen(beads)
 	if env.agents != nil {
 		if agents, complete, err := env.agents(); err == nil && complete {
-			rep.Live, rep.LiveKnown = intakeLive(beads, agents), true
+			rep.Live, rep.LiveKnown = intakeWorking(beads, agents), true
 		}
 	}
 	if !rep.LiveKnown {
 		rep.Skipped = "the worker list is unavailable or incomplete; a pass starts nothing then"
-	} else if rep.Live >= rep.MaxActive {
-		rep.Skipped = fmt.Sprintf("at capacity: %d of max_active %d tasks have a live worker", rep.Live, rep.MaxActive)
+	} else {
+		rep.Skipped = intakeCapacitySkip(rep.Live, rep.MaxActive, rep.Open, rep.MaxOpen)
 	}
-	room := min(rep.PerPass, rep.MaxActive-rep.Live)
+	room := intakeRoom(rep.PerPass, rep.Live, rep.MaxActive, rep.Open, rep.MaxOpen)
 	if rep.Skipped != "" {
 		room = 0
 	}
@@ -848,7 +918,7 @@ type intakeOpts struct {
 func runIntakePass(cfg Config, env IntakeEnv, beads []Bead, agents map[string]Agent, agentsComplete bool, o intakeOpts) (IntakeReport, error) {
 	ic := cfg.Intake
 	now := env.clock()
-	rep := IntakeReport{Enabled: ic.Enabled, At: now, MaxActive: ic.maxActive(), PerPass: ic.perPass(), Started: []IntakeStart{}}
+	rep := IntakeReport{Enabled: ic.Enabled, At: now, MaxActive: ic.maxActive(), MaxOpen: ic.MaxOpen, PerPass: ic.perPass(), Started: []IntakeStart{}}
 	if !ic.Enabled {
 		return rep, errors.New("intake is off ([intake] enabled = false); `quartermaster intake` shows what it would start")
 	}
@@ -859,7 +929,8 @@ func runIntakePass(cfg Config, env IntakeEnv, beads []Bead, agents map[string]Ag
 			return false, nil
 		}
 		rep.lastPass = now
-		pass := &IntakePassRecord{At: now}
+		rep.Open = intakeOpen(beads)
+		pass := &IntakePassRecord{At: now, MaxActive: rep.MaxActive, Open: rep.Open, MaxOpen: rep.MaxOpen}
 		prevSkip := ""
 		if st.LastPass != nil {
 			prevSkip = st.LastPass.Skipped
@@ -871,11 +942,9 @@ func runIntakePass(cfg Config, env IntakeEnv, beads []Bead, agents map[string]Ag
 			pass.Skipped = "the worker list is incomplete"
 		} else {
 			rep.LiveKnown = true
-			rep.Live = intakeLive(beads, agents)
+			rep.Live = intakeWorking(beads, agents)
 			pass.Live = rep.Live
-			if rep.Live >= rep.MaxActive {
-				pass.Skipped = fmt.Sprintf("at capacity: %d of max_active %d tasks have a live worker", rep.Live, rep.MaxActive)
-			}
+			pass.Skipped = intakeCapacitySkip(rep.Live, rep.MaxActive, rep.Open, rep.MaxOpen)
 		}
 		if pass.Skipped != "" {
 			rep.Skipped = pass.Skipped
@@ -885,9 +954,10 @@ func runIntakePass(cfg Config, env IntakeEnv, beads []Bead, agents map[string]Ag
 			return true, nil
 		}
 		rep.Tasks = v.plan(beads)
+		room := intakeRoom(rep.PerPass, rep.Live, rep.MaxActive, rep.Open, rep.MaxOpen)
 		started := 0
 		for i := range rep.Tasks {
-			if started >= rep.PerPass || rep.Live+started >= rep.MaxActive {
+			if started >= room {
 				break
 			}
 			d := &rep.Tasks[i]
@@ -1120,10 +1190,14 @@ func intakeTickHook(t Ticker, p tickPass) error {
 
 // IntakeStatus is `quartermaster intake status`.
 type IntakeStatus struct {
-	Enabled  bool                   `json:"enabled"`
-	Interval string                 `json:"interval"`
-	LastPass *IntakePassRecord      `json:"last_pass,omitempty"`
-	Backoff  []IntakeBackoffSummary `json:"backoff"`
+	Enabled  bool   `json:"enabled"`
+	Interval string `json:"interval"`
+	// MaxActive and MaxOpen are the limits as configured now (MaxOpen 0: no
+	// limit); the last pass records the ones it ran with.
+	MaxActive int                    `json:"max_active"`
+	MaxOpen   int                    `json:"max_open,omitempty"`
+	LastPass  *IntakePassRecord      `json:"last_pass,omitempty"`
+	Backoff   []IntakeBackoffSummary `json:"backoff"`
 }
 
 // IntakeBackoffSummary is a task in failure backoff, or given up on.
@@ -1140,7 +1214,7 @@ func intakeStatusOf(cfg Config, now time.Time) (IntakeStatus, error) {
 	if err != nil {
 		return IntakeStatus{}, err
 	}
-	out := IntakeStatus{Enabled: cfg.Intake.Enabled, Interval: cfg.Intake.interval().String(), LastPass: st.LastPass, Backoff: []IntakeBackoffSummary{}}
+	out := IntakeStatus{Enabled: cfg.Intake.Enabled, Interval: cfg.Intake.interval().String(), MaxActive: cfg.Intake.maxActive(), MaxOpen: cfg.Intake.MaxOpen, LastPass: st.LastPass, Backoff: []IntakeBackoffSummary{}}
 	ids := make([]string, 0, len(st.Tasks))
 	for id := range st.Tasks {
 		ids = append(ids, id)

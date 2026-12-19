@@ -272,7 +272,8 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 
 # [intake]                # the ticker starts eligible open backlog tasks by rule (docs/intake.md); validated on load
 # enabled = false         # default false: no pass runs, no state is written; `quartermaster intake` still dry-runs
-# max_active = 4          # start nothing while this many tasks have a live worker (>= 1)
+# max_active = 4          # start nothing while this many tasks have a working worker; idle, done, blocked, parked don't count (>= 1)
+# max_open = 8            # optional, default no limit: start nothing while this many tasks intake started are open (>= 1)
 # per_pass = 1            # tasks started per pass (>= 1)
 # interval = "5m"         # how often the ticker runs a pass (>= 1m)
 # [[intake.rules]]        # tried in order, first match; needs a name and one of labels, repos, types, max_priority
