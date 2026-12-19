@@ -30,6 +30,27 @@ Everything goes through existing read-only commands:
 
 `quartermaster query --views` lists every view and its columns.
 
+## What it keeps
+
+The skill keeps a pattern only when it recurs across distinct tasks or is
+one event that already stands for a loop (a breaker trip, an escalated review
+loop, a stated lesson), and drops what is already known. Three rules keep the
+common noise out:
+
+- **Refusals** are a loop only when one task is refused for the same action
+  and class three times within 15 minutes. The same refusal once per wake,
+  hours apart, is the autonomy dial stopping as designed.
+- **Verifier failures** are windowed by when the `VERIFY:` note was written,
+  not by when the task closed, so an old failure on a task closed today
+  stays out of a 7-day run.
+- **Review findings** fixed in a later round are not lessons. A lesson is
+  proposed once, whole, under a key no stored memory or other proposal
+  uses, after `quartermaster memory search` finds nothing that already says
+  it. Text redaction removed (`[redacted]`) is never copied into a proposal.
+
+`internal/store/postgres/distill_skill_test.go` runs every query in the
+skill against the read-only views and checks both windows.
+
 ## What it may do
 
 The run never applies anything:

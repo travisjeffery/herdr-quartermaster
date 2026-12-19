@@ -30,6 +30,13 @@ lists them and their columns; `--json` for machine output, `--limit` up to
   quartermaster query "select kind, count(*) from qm_views.journal_v where at > now() - interval '7 days' group by 1 order by 2 desc"
   quartermaster query "select at, task_id, kind, action, class, text_redacted from qm_views.journal_v where at > now() - interval '7 days' and kind in ('breaker','stall_retry','verify_infra','verify_unverifiable','schedule','review') order by at desc" --limit 500
   ```
+- Refusal bursts - a refused check is a `check` record with `pass` false.
+  This lists each task refused for the same action and class three times
+  within 15 minutes (`bursts` counts such runs of three, `tightest` is the
+  shortest time three took):
+  ```
+  quartermaster query "select task_id, action, class, count(*) as bursts, min(span) as tightest from (select task_id, action, class, at - lag(at, 2) over (partition by task_id, action, class order by at) as span from qm_views.journal_v where at > now() - interval '7 days' and kind = 'check' and not pass) r where span <= interval '15 minutes' group by 1, 2, 3 order by 4 desc"
+  ```
 - Review loops - rounds that came back `cannot_merge`, loops that hit their
   round cap or escalated:
   ```
@@ -59,7 +66,18 @@ Keep a pattern only when it is worth someone's time:
   stated lesson).
 - It is not the autonomy dial working as designed: above-level or budget
   refusals spread across tasks are expected, not defects. A single task
-  refused for the same action and class three or more times is a loop.
+  refused for the same action and class three or more times within about 15
+  minutes is a loop. The same refusal repeated over hours, once per wake (a
+  new PR head, an operator answer, another actor), is the dial stopping as
+  designed; read the task's notes before calling it a loop.
+- It is not the review loop working as designed: a `cannot_merge` finding
+  that a later round fixed is not a lesson. Keep a review pattern only when
+  the same kind of defect recurs across distinct tasks, or a loop escalated
+  or hit its round cap.
+- It is not damaged evidence: `[redacted]` in a record is text redaction
+  removed, not content. Read the source (`quartermaster review status
+  <task> --json`, the merged code) or drop it; never copy it into a
+  proposal.
 - It is not housekeeping (acknowledged or archived inbox items) or a one-off
   environment blip that has not come back.
 - It is not already known: check open tasks
@@ -85,6 +103,13 @@ times for every pattern you keep.
   Do not dispatch it; it follows the normal dial.
 - A lesson worth keeping: propose the exact
   `quartermaster memory set <key> "<value>"` in the note. Do not run it.
+  Propose one memory per lesson, not one per finding, and keep it whole:
+  no truncated text, file line numbers or one-PR details. Run
+  `quartermaster memory search <words>` first; when a stored memory already
+  says it, drop the proposal, or propose an update to that memory's key if
+  its text is wrong or incomplete. A new key must be unused
+  (`quartermaster memory get <key>` finds nothing) and distinct from every
+  other key in the note, since `memory set` overwrites.
 - A config change - a read-only command the verifier keeps blocking
   (`[verifier] allow_commands`), a coordinator rule, operator instructions:
   never edit the operator's config, rules or instruction files. Write the
