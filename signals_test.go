@@ -13,11 +13,11 @@ import (
 )
 
 // coordTest is a signal or lease command environment over a fresh state
-// directory, with beads, workers and the clock faked.
+// directory, with tasks, workers and the clock faked.
 type coordTest struct {
 	t      *testing.T
 	now    time.Time
-	beads  map[string]Bead
+	tasks  map[string]Task
 	vars   map[string]string
 	watch  WatchEnv
 	tells  *[]string
@@ -28,21 +28,21 @@ type coordTest struct {
 func newCoordTest(t *testing.T) *coordTest {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	ct := &coordTest{t: t, now: t0, vars: map[string]string{}, agents: map[string]Agent{}, beads: map[string]Bead{
+	ct := &coordTest{t: t, now: t0, vars: map[string]string{}, agents: map[string]Agent{}, tasks: map[string]Task{
 		"task-a": {ID: "task-a", Title: "Deploy the app", Status: StatusInProgress},
 		"task-b": {ID: "task-b", Title: "Smoke-test the app", Status: StatusInProgress},
 		"task-c": {ID: "task-c", Title: "Apply the stack", Status: StatusInProgress},
 	}}
-	ct.watch, ct.notes, ct.tells = testWatchEnv(t, &ct.now, ct.beads)
+	ct.watch, ct.notes, ct.tells = testWatchEnv(t, &ct.now, ct.tasks)
 	show := ct.watch.Show
-	ct.watch.Show = func(id string) (Bead, error) {
+	ct.watch.Show = func(id string) (Task, error) {
 		b, err := show(id)
 		if err != nil {
-			return b, fmt.Errorf("%w: %s", errBeadNotFound, id)
+			return b, fmt.Errorf("%w: %s", errTaskNotFound, id)
 		}
 		return b, nil
 	}
-	ct.watch.AgentFor = func(b Bead) (*Agent, error) {
+	ct.watch.AgentFor = func(b Task) (*Agent, error) {
 		if a, ok := ct.agents[agentName(b.ID)]; ok {
 			return &a, nil
 		}
@@ -51,9 +51,9 @@ func newCoordTest(t *testing.T) *coordTest {
 	return ct
 }
 
-// as runs as bead's worker from now on ("" for the coordinator).
-func (ct *coordTest) as(bead string) *coordTest {
-	ct.vars["QUARTERMASTER_BEAD"] = bead
+// as runs as task's worker from now on ("" for the coordinator).
+func (ct *coordTest) as(task string) *coordTest {
+	ct.vars["QUARTERMASTER_BEAD"] = task
 	return ct
 }
 
@@ -129,9 +129,9 @@ func (ct *coordTest) fails(code qmpCode, cmd string, args ...string) qmpError {
 func (ct *coordTest) pass() []watchCheckOutcome {
 	ct.t.Helper()
 	var threads []Thread
-	for _, b := range ct.beads {
+	for _, b := range ct.tasks {
 		if isActiveStatus(b.Status) {
-			th := Thread{Bead: b}
+			th := Thread{Task: b}
 			if a, ok := ct.agents[agentName(b.ID)]; ok {
 				th.Agent = &a
 			}
@@ -145,12 +145,12 @@ func (ct *coordTest) pass() []watchCheckOutcome {
 	return outcomes
 }
 
-func (ct *coordTest) idle(bead string) {
-	ct.agents[agentName(bead)] = Agent{Name: agentName(bead), Kind: "pi", Status: "idle", PaneID: "w1:" + bead}
+func (ct *coordTest) idle(task string) {
+	ct.agents[agentName(task)] = Agent{Name: agentName(task), Kind: "pi", Status: "idle", PaneID: "w1:" + task}
 }
 
-func (ct *coordTest) working(bead string) {
-	ct.agents[agentName(bead)] = Agent{Name: agentName(bead), Kind: "pi", Status: "working", PaneID: "w1:" + bead}
+func (ct *coordTest) working(task string) {
+	ct.agents[agentName(task)] = Agent{Name: agentName(task), Kind: "pi", Status: "working", PaneID: "w1:" + task}
 }
 
 // The acceptance case: a wait registered for task-b on task-a/deploy =
@@ -283,14 +283,14 @@ func TestSignalWaitDefersWhileWorking(t *testing.T) {
 	}
 
 	// needs_me: nobody to wake, so it triggers and the inbox says why.
-	nm := ct.beads["task-c"]
+	nm := ct.tasks["task-c"]
 	nm.Status = StatusNeedsMe
-	ct.beads["task-c"] = nm
+	ct.tasks["task-c"] = nm
 	ct.as("task-c").ok(nil, "signal", "wait", "task-a/deploy", "--value", "stopped")
 	ct.as("task-a").ok(nil, "signal", "emit", "deploy", "stopped")
 	ct.pass()
 	items, err := readInbox()
-	if err != nil || len(items) != 1 || items[0].Bead != "task-c" || !strings.Contains(items[0].Summary, "worker not prompted (bead is needs_me)") {
+	if err != nil || len(items) != 1 || items[0].Task != "task-c" || !strings.Contains(items[0].Summary, "worker not prompted (task is needs_me)") {
 		t.Fatalf("inbox = %+v, %v", items, err)
 	}
 	if len(*ct.tells) != 1 {
@@ -304,8 +304,8 @@ func TestSignalWaitThroughTicker(t *testing.T) {
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-a","status":"in_progress"},{"id":"task-b","status":"in_progress"}]`)
 	t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"task-b","agent":"pi","agent_status":"idle","pane_id":"w1:p2"}]`)
 	now := time.Now().UTC()
-	beads := map[string]Bead{"task-a": {ID: "task-a", Status: StatusInProgress}, "task-b": {ID: "task-b", Status: StatusInProgress}}
-	env, _, tells := testWatchEnv(t, &now, beads)
+	tasks := map[string]Task{"task-a": {ID: "task-a", Status: StatusInProgress}, "task-b": {ID: "task-b", Status: StatusInProgress}}
+	env, _, tells := testWatchEnv(t, &now, tasks)
 	tk.watchEnv = &env
 	ce := coordCmdEnv{Cfg: tk.cfg, Watch: env, Stdout: &bytes.Buffer{}, Getenv: func(k string) string {
 		if k == "QUARTERMASTER_BEAD" {
@@ -337,7 +337,7 @@ func TestSignalWaitThroughTicker(t *testing.T) {
 	if len(*tells) != 1 || !strings.Contains((*tells)[0], sig.ID) {
 		t.Fatalf("tells = %q, want one naming %s", *tells, sig.ID)
 	}
-	// The emit is the coordinator's (no worker bead), stamped as such.
+	// The emit is the coordinator's (no worker task), stamped as such.
 	if sig.By == nil || sig.By.Kind != qmpKindCoordinator || sig.Source != signalAsserted {
 		t.Fatalf("signal = %+v", sig)
 	}
@@ -350,7 +350,7 @@ func TestSignalEmitGetList(t *testing.T) {
 		"--evidence", "https://github.com/example/app/actions/runs/7",
 		"--evidence", "https://github.com/example/app/pull/41",
 		"--evidence", "commit:0F1E2D3C")
-	if s1.Seq != 1 || s1.Bead != "task-a" || s1.V != qmpVersion || s1.By == nil || s1.By.Kind != qmpKindWorker || s1.By.Bead != "task-a" {
+	if s1.Seq != 1 || s1.Task != "task-a" || s1.V != qmpVersion || s1.By == nil || s1.By.Kind != qmpKindWorker || s1.By.Task != "task-a" {
 		t.Fatalf("emit = %+v", s1)
 	}
 	wantEv := []signalEvidence{{Kind: "run", URL: "https://github.com/example/app/actions/runs/7"}, {Kind: "pr", URL: "https://github.com/example/app/pull/41"}, {Kind: "commit", SHA: "0f1e2d3c"}}
@@ -458,7 +458,7 @@ func TestSignalConcurrentEmitsSerialize(t *testing.T) {
 	errs := make(chan error, n)
 	for i := range n {
 		go func() {
-			_, _, err := emitSignal(signalEmitRequest{Bead: "task-a", Name: "deploy", Value: []string{"started", "verified"}[i%2]}, nil, t0)
+			_, _, err := emitSignal(signalEmitRequest{Task: "task-a", Name: "deploy", Value: []string{"started", "verified"}[i%2]}, nil, t0)
 			errs <- err
 		}()
 	}
@@ -517,7 +517,7 @@ func TestSignalCommandRegistered(t *testing.T) {
 	}
 	t.Setenv("QUARTERMASTER_BEAD", "task-b")
 	if err := run([]string{"signal", "emit", "deploy", "verified", "--bead", "task-a"}); exitCodeOf(err) != qmpExitNotPermitted {
-		t.Fatalf("a worker emitting for another bead = %v", err)
+		t.Fatalf("a worker emitting for another task = %v", err)
 	}
 }
 
@@ -554,8 +554,8 @@ func TestSignalRewaitWaitsFromNow(t *testing.T) {
 }
 
 // A worker's process claiming to be the operator still acts only for its
-// own bead; the operator outside a worker acts for any.
-func TestSignalOwnBeadDespiteOperatorClaim(t *testing.T) {
+// own task; the operator outside a worker acts for any.
+func TestSignalOwnTaskDespiteOperatorClaim(t *testing.T) {
 	ct := newCoordTest(t)
 	e := ct.as("task-a").fails(qmpNotAuthorized, "signal", "emit", "deploy", "verified", "--bead", "task-b", "--by", "human")
 	if e.Details["own_bead"] != "task-a" {
@@ -564,11 +564,11 @@ func TestSignalOwnBeadDespiteOperatorClaim(t *testing.T) {
 	ct.as("task-a").fails(qmpNotAuthorized, "lease", "acquire", "iac:x", "--bead", "task-b", "--by", "human")
 	var s signalOut
 	ct.as("task-a").ok(&s, "signal", "emit", "deploy", "verified", "--by", "human")
-	if s.Bead != "task-a" || s.By.Kind != qmpKindOperator {
+	if s.Task != "task-a" || s.By.Kind != qmpKindOperator {
 		t.Fatalf("operator claim in a worker = %+v", s)
 	}
 	ct.as("").ok(&s, "signal", "emit", "deploy", "verified", "--bead", "task-b", "--by", "human")
-	if s.Bead != "task-b" {
+	if s.Task != "task-b" {
 		t.Fatalf("operator = %+v", s)
 	}
 }
@@ -577,7 +577,7 @@ func TestSignalOwnBeadDespiteOperatorClaim(t *testing.T) {
 // and the coordinator hears it did not land.
 func TestSignalWaitLookupFailureTriggers(t *testing.T) {
 	ct := newCoordTest(t)
-	ct.watch.AgentFor = func(Bead) (*Agent, error) { return nil, errors.New("herdr unreachable") }
+	ct.watch.AgentFor = func(Task) (*Agent, error) { return nil, errors.New("herdr unreachable") }
 	ct.as("task-b").ok(nil, "signal", "wait", "task-a/deploy", "--value", "verified")
 	ct.as("task-a").ok(nil, "signal", "emit", "deploy", "verified")
 	ct.pass()
@@ -601,12 +601,12 @@ func TestSignalEvidenceValidatedForEveryCaller(t *testing.T) {
 		{Kind: "commit", SHA: "0f1e2d3c", URL: "https://example.com"},
 		{Kind: "tap", URL: "https://example.com"},
 	} {
-		_, _, err := emitSignal(signalEmitRequest{Bead: "task-a", Name: "deploy", Value: "verified", Evidence: []signalEvidence{ev}}, nil, t0)
+		_, _, err := emitSignal(signalEmitRequest{Task: "task-a", Name: "deploy", Value: "verified", Evidence: []signalEvidence{ev}}, nil, t0)
 		if qe, ok := asQMPError(err); !ok || qe.Code != qmpInvalidRequest {
 			t.Errorf("evidence %+v = %v", ev, err)
 		}
 	}
-	if _, _, err := emitSignal(signalEmitRequest{Bead: "task-a", Name: "deploy", Value: "verified", Source: signalObserved,
+	if _, _, err := emitSignal(signalEmitRequest{Task: "task-a", Name: "deploy", Value: "verified", Source: signalObserved,
 		Evidence: []signalEvidence{{Kind: "run", URL: "https://github.com/example/app/actions/runs/1"}, {Kind: "commit", SHA: "0f1e2d3c"}}}, nil, t0); err != nil {
 		t.Fatal(err)
 	}

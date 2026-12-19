@@ -11,10 +11,10 @@ import (
 	"unicode/utf8"
 )
 
-// fakeBoard is bd and herdr for the board: beads and agents to list, and a
+// fakeBoard is bd and herdr for the board: tasks and agents to list, and a
 // log of every call that would change something.
 type fakeBoard struct {
-	beads   []Bead
+	tasks   []Task
 	agents  []Agent
 	inbox   []InboxItem
 	feed    []NotifyFeedEvent
@@ -24,7 +24,7 @@ type fakeBoard struct {
 	calls   []string
 	// fail makes every write fail.
 	fail error
-	// listed counts bead loads.
+	// listed counts task loads.
 	listed int
 }
 
@@ -34,34 +34,34 @@ func (f *fakeBoard) env() boardEnv {
 		return f.fail
 	}
 	// edit is a write bd took: what the next load returns.
-	edit := func(id string, do func(*Bead)) {
+	edit := func(id string, do func(*Task)) {
 		if f.fail != nil {
 			return
 		}
-		for i := range f.beads {
-			if f.beads[i].ID == id {
-				do(&f.beads[i])
+		for i := range f.tasks {
+			if f.tasks[i].ID == id {
+				do(&f.tasks[i])
 			}
 		}
 	}
 	nextCreated := 0
 	return boardEnv{
-		beads: func() ([]Bead, error) {
+		tasks: func() ([]Task, error) {
 			f.listed++
-			return slices.Clone(f.beads), nil
+			return slices.Clone(f.tasks), nil
 		},
 		agents: func() ([]Agent, error) { return slices.Clone(f.agents), nil },
 		local:  func() (TickerState, []InboxItem) { return TickerState{}, slices.Clone(f.inbox) },
 		events: func() ([]NotifyFeedEvent, []journalRecord, error) {
 			return slices.Clone(f.feed), slices.Clone(f.journal), nil
 		},
-		show: func(id string) (Bead, error) {
-			for _, b := range f.beads {
+		show: func(id string) (Task, error) {
+			for _, b := range f.tasks {
 				if b.ID == id {
 					return b, nil
 				}
 			}
-			return Bead{}, errors.New("no bead " + id)
+			return Task{}, errors.New("no task " + id)
 		},
 		read: func(string) (string, error) { return "screen", nil },
 		gc:   func(boardData) ([]gcItem, error) { return f.gc, nil },
@@ -89,23 +89,23 @@ func (f *fakeBoard) env() boardEnv {
 			if err := rec("answer-needs-me %s choice=%s text=%q expect=%s", id, choice, text, expect); err != nil {
 				return "", err
 			}
-			edit(id, func(b *Bead) {
+			edit(id, func(b *Task) {
 				b.Status = StatusInProgress
 				b.Notes = strings.TrimLeft(b.Notes+"\nNEEDS_ME ANSWERED: "+choice+" by TJ via board", "\n")
 			})
-			return fmt.Sprintf("answered %s; the bead is in_progress", id), nil
+			return fmt.Sprintf("answered %s; the task is in_progress", id), nil
 		},
 
 		note: func(id, text string) error {
-			edit(id, func(b *Bead) { b.Notes += "\n" + text })
+			edit(id, func(b *Task) { b.Notes += "\n" + text })
 			return rec("note %s %s", id, text)
 		},
 		setStatus: func(id, s string) error {
-			edit(id, func(b *Bead) { b.Status = s })
+			edit(id, func(b *Task) { b.Status = s })
 			return rec("status %s %s", id, s)
 		},
 		setLabel: func(id, l string, on bool) error {
-			edit(id, func(b *Bead) {
+			edit(id, func(b *Task) {
 				b.Labels = without(b.Labels, l)
 				if on {
 					b.Labels = append(b.Labels, l)
@@ -114,11 +114,11 @@ func (f *fakeBoard) env() boardEnv {
 			return rec("label %s %s %v", id, l, on)
 		},
 		setPriority: func(id string, p int) error {
-			edit(id, func(b *Bead) { b.Priority = p })
+			edit(id, func(b *Task) { b.Priority = p })
 			return rec("priority %s %d", id, p)
 		},
 		close: func(id, reason string) error { return rec("close %s %s", id, reason) },
-		child: func(parent Bead, title string) (string, error) {
+		child: func(parent Task, title string) (string, error) {
 			return parent.ID + ".1", rec("child %s %s", parent.ID, title)
 		},
 		create: func(title, repo, role string) (string, error) {
@@ -134,7 +134,7 @@ func (f *fakeBoard) env() boardEnv {
 			if role != "" {
 				labels = append(labels, roleLabel+role)
 			}
-			f.beads = append(f.beads, Bead{ID: id, Title: title, Status: StatusOpen, Priority: 2, Type: "task", Labels: labels, UpdatedAt: t0})
+			f.tasks = append(f.tasks, Task{ID: id, Title: title, Status: StatusOpen, Priority: 2, Type: "task", Labels: labels, UpdatedAt: t0})
 			return id, nil
 		},
 		prompt: func(a, text string) error { return rec("prompt %s %s", a, text) },
@@ -156,9 +156,9 @@ func (f *fakeBoard) env() boardEnv {
 			return "resumed", rec("resume %s %s", id, kind)
 		},
 		resolve: func(id string) (string, error) { return "removed", rec("resolve %s", id) },
-		release: func(b Bead, days int) error { return rec("release %s %d", b.ID, days) },
+		release: func(b Task, days int) error { return rec("release %s %d", b.ID, days) },
 		autonomy: func(id string, n int, d time.Duration) (string, error) {
-			edit(id, func(b *Bead) { b.Labels = withLevel(b.Labels, n) })
+			edit(id, func(b *Task) { b.Labels = withLevel(b.Labels, n) })
 			return "autonomy set", rec("autonomy %s %d %s", id, n, d)
 		},
 		focus: func(a string) error { return rec("focus %s", a) },
@@ -184,19 +184,19 @@ func (f *fakeBoard) env() boardEnv {
 	}
 }
 
-func boardBead(id, status string, p int, labels ...string) Bead {
-	return Bead{ID: id, Title: "Title of " + id, Status: status, Priority: p, Type: "task", Labels: labels, UpdatedAt: t0}
+func boardTask(id, status string, p int, labels ...string) Task {
+	return Task{ID: id, Title: "Title of " + id, Status: status, Priority: p, Type: "task", Labels: labels, UpdatedAt: t0}
 }
 
-// testModel is a board over f's beads and agents, as of t0.
+// testModel is a board over f's tasks and agents, as of t0.
 func testModel(t *testing.T, f *fakeBoard) *board {
 	t.Helper()
 	if f == nil {
 		f = &fakeBoard{}
 	}
-	m := newBoard(Config{}, f.env(), boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
+	m := newBoard(Config{}, f.env(), boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
 	// Nothing is due: tests start each refresh themselves.
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
 	return m
 }
 
@@ -230,11 +230,11 @@ func typeText(t *testing.T, m *board, s string) {
 	press(t, m, keys...)
 }
 
-// selectBead moves the selection onto id.
-func selectBead(t *testing.T, m *board, id string) {
+// selectTask moves the selection onto id.
+func selectTask(t *testing.T, m *board, id string) {
 	t.Helper()
 	for i, r := range m.rows {
-		if r.header == "" && r.bead.ID == id {
+		if r.header == "" && r.task.ID == id {
 			m.cur = i
 			return
 		}
@@ -248,7 +248,7 @@ func sections(rows []boardRow) []string {
 		if r.header != "" {
 			out = append(out, r.header)
 		} else {
-			out[len(out)-1] += " " + r.bead.ID
+			out[len(out)-1] += " " + r.task.ID
 		}
 	}
 	return out
@@ -256,17 +256,17 @@ func sections(rows []boardRow) []string {
 
 func testFleet() *fakeBoard {
 	return &fakeBoard{
-		beads: []Bead{
-			boardBead("bk-ask", StatusNeedsMe, 1),
-			boardBead("bk-work", StatusInProgress, 2),
-			boardBead("bk-idle", StatusInProgress, 2),
-			boardBead("bk-gone", StatusInProgress, 3),
-			boardBead("bk-wait", StatusBlocked, 2),
-			boardBead("bk-nx2", StatusOpen, 2, LabelNext),
-			boardBead("bk-nx1", StatusOpen, 1, LabelNext),
+		tasks: []Task{
+			boardTask("bk-ask", StatusNeedsMe, 1),
+			boardTask("bk-work", StatusInProgress, 2),
+			boardTask("bk-idle", StatusInProgress, 2),
+			boardTask("bk-gone", StatusInProgress, 3),
+			boardTask("bk-wait", StatusBlocked, 2),
+			boardTask("bk-nx2", StatusOpen, 2, LabelNext),
+			boardTask("bk-nx1", StatusOpen, 1, LabelNext),
 			{ID: "bk-dep", Title: "Waits", Status: StatusOpen, Priority: 2, Type: "bug", UpdatedAt: t0,
 				Dependencies: []Dependency{{DependsOn: "bk-wait", Type: "blocks"}, {DependsOn: "bk-done", Type: "blocks"}, {DependsOn: "bk-nx1", Type: "parent-child"}}},
-			boardBead("bk-old", StatusOpen, 3),
+			boardTask("bk-old", StatusOpen, 3),
 		},
 		agents: []Agent{
 			{Name: "bk-ask", Kind: "claude", Status: "idle", PaneID: "w:p1"},
@@ -276,7 +276,7 @@ func testFleet() *fakeBoard {
 	}
 }
 
-func TestBuildRowsShowsEveryOpenBeadBySection(t *testing.T) {
+func TestBuildRowsShowsEveryOpenTaskBySection(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	m := testModel(t, testFleet())
 	got := sections(m.all)
@@ -293,7 +293,7 @@ func TestBuildRowsShowsEveryOpenBeadBySection(t *testing.T) {
 		t.Fatalf("sections =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	for _, r := range m.all {
-		if r.bead.ID == "bk-dep" && r.line != "bug · waits on bk-wait · L0" {
+		if r.task.ID == "bk-dep" && r.line != "bug · waits on bk-wait · L0" {
 			t.Errorf("dep line = %q: want only its open blocker", r.line)
 		}
 		if r.header == "next" && r.count != 2 {
@@ -303,9 +303,9 @@ func TestBuildRowsShowsEveryOpenBeadBySection(t *testing.T) {
 }
 
 func TestSortModes(t *testing.T) {
-	f := &fakeBoard{beads: []Bead{boardBead("bk-a", StatusOpen, 3), boardBead("bk-b", StatusOpen, 1), boardBead("bk-c", StatusOpen, 2)}}
-	f.beads[0].UpdatedAt = t0.Add(time.Hour) // newest
-	f.beads[1].UpdatedAt = t0.Add(-time.Hour)
+	f := &fakeBoard{tasks: []Task{boardTask("bk-a", StatusOpen, 3), boardTask("bk-b", StatusOpen, 1), boardTask("bk-c", StatusOpen, 2)}}
+	f.tasks[0].UpdatedAt = t0.Add(time.Hour) // newest
+	f.tasks[1].UpdatedAt = t0.Add(-time.Hour)
 	m := testModel(t, f)
 	for _, want := range []string{"backlog bk-b bk-c bk-a", "backlog bk-a bk-c bk-b", "backlog bk-b bk-c bk-a"} {
 		if got := sections(m.all)[0]; got != want {
@@ -321,7 +321,7 @@ func TestSortModes(t *testing.T) {
 
 func TestFilterMatchesLabelsAndStatus(t *testing.T) {
 	f := testFleet()
-	f.beads[3].Labels = []string{"repo:infra"}
+	f.tasks[3].Labels = []string{"repo:infra"}
 	m := testModel(t, f)
 	press(t, m, "/")
 	typeText(t, m, "infra\r")
@@ -336,18 +336,18 @@ func TestFilterMatchesLabelsAndStatus(t *testing.T) {
 	}
 }
 
-func TestJumpToBead(t *testing.T) {
+func TestJumpToTask(t *testing.T) {
 	m := testModel(t, testFleet())
 	press(t, m, "/")
 	typeText(t, m, "next\r")
 	press(t, m, ":")
 	typeText(t, m, "old\r")
-	if r := m.sel(); r == nil || r.bead.ID != "bk-old" || m.filter.query != "" {
+	if r := m.sel(); r == nil || r.task.ID != "bk-old" || m.filter.query != "" {
 		t.Fatalf("jump: selected %v, filter %q; want bk-old with the filter cleared", r, m.filter.query)
 	}
 	press(t, m, ":")
 	typeText(t, m, "nope\r")
-	if !strings.Contains(m.status, "no open bead matches nope") {
+	if !strings.Contains(m.status, "no open task matches nope") {
 		t.Fatalf("status = %q", m.status)
 	}
 }
@@ -355,27 +355,27 @@ func TestJumpToBead(t *testing.T) {
 func TestSectionJumps(t *testing.T) {
 	m := testModel(t, testFleet())
 	press(t, m, "]", "]")
-	if r := m.sel(); r.bead.ID != "bk-work" {
-		t.Fatalf("after ]] on %s, want bk-work", r.bead.ID)
+	if r := m.sel(); r.task.ID != "bk-work" {
+		t.Fatalf("after ]] on %s, want bk-work", r.task.ID)
 	}
 	press(t, m, "[")
-	if r := m.sel(); r.bead.ID != "bk-idle" {
-		t.Fatalf("after [ on %s, want bk-idle", r.bead.ID)
+	if r := m.sel(); r.task.ID != "bk-idle" {
+		t.Fatalf("after [ on %s, want bk-idle", r.task.ID)
 	}
 	press(t, m, "G")
-	if r := m.sel(); r.bead.ID != "bk-old" {
-		t.Fatalf("G on %s", r.bead.ID)
+	if r := m.sel(); r.task.ID != "bk-old" {
+		t.Fatalf("G on %s", r.task.ID)
 	}
 	press(t, m, "]")
-	if r := m.sel(); r.bead.ID != "bk-old" {
-		t.Fatalf("] past the end moved to %s", r.bead.ID)
+	if r := m.sel(); r.task.ID != "bk-old" {
+		t.Fatalf("] past the end moved to %s", r.task.ID)
 	}
 }
 
 func TestFirstPaintFromCacheThenLoad(t *testing.T) {
 	f := testFleet()
 	cache := filepath.Join(t.TempDir(), "board.json")
-	if err := saveBoardCache(cache, f.beads[:2], t0.Add(-time.Hour)); err != nil {
+	if err := saveBoardCache(cache, f.tasks[:2], t0.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	now := t0
@@ -386,7 +386,7 @@ func TestFirstPaintFromCacheThenLoad(t *testing.T) {
 	if got := sections(m.all); len(got) != 2 {
 		t.Fatalf("cached board = %v", got)
 	}
-	if title := m.titleLine(); !strings.Contains(title, "beads 1h ago") {
+	if title := m.titleLine(); !strings.Contains(title, "tasks 1h ago") {
 		t.Fatalf("title = %q: want the cache's age", title)
 	}
 	cmds := m.tick()
@@ -395,13 +395,13 @@ func TestFirstPaintFromCacheThenLoad(t *testing.T) {
 	}
 	drive(t, m, cmds)
 	if f.listed != 1 || len(boardCountsAll(m)) != 9 {
-		t.Fatalf("after the load: %d lists, %d beads", f.listed, len(boardCountsAll(m)))
+		t.Fatalf("after the load: %d lists, %d tasks", f.listed, len(boardCountsAll(m)))
 	}
-	// Nothing is due again until beadsEvery passes.
-	now = now.Add(beadsEvery / 2)
+	// Nothing is due again until tasksEvery passes.
+	now = now.Add(tasksEvery / 2)
 	drive(t, m, m.tick())
 	if f.listed != 1 {
-		t.Fatal("beads reloaded before they were due")
+		t.Fatal("tasks reloaded before they were due")
 	}
 }
 
@@ -409,7 +409,7 @@ func boardCountsAll(m *board) []string {
 	var out []string
 	for _, r := range m.all {
 		if r.header == "" {
-			out = append(out, r.bead.ID)
+			out = append(out, r.task.ID)
 		}
 	}
 	return out
@@ -418,7 +418,7 @@ func boardCountsAll(m *board) []string {
 func TestAddNote(t *testing.T) {
 	f := testFleet()
 	m := testModel(t, f)
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "a")
 	typeText(t, m, "looked: it is waiting on the vendor\r")
 	if !slices.Equal(f.calls, []string{"note bk-gone looked: it is waiting on the vendor"}) {
@@ -439,12 +439,12 @@ func TestAddNote(t *testing.T) {
 func TestNoteShowsBeforeReload(t *testing.T) {
 	f := testFleet()
 	m := testModel(t, f)
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "a")
 	cmds := m.key("x") // still typing
 	typeText(t, m, "y")
 	cmds = m.key("\r")
-	if latest, _ := notesSplit(m.sel().bead.Notes); latest != "xy" {
+	if latest, _ := notesSplit(m.sel().task.Notes); latest != "xy" {
 		t.Fatalf("latest note before bd answers = %q", latest)
 	}
 	drive(t, m, cmds)
@@ -454,12 +454,12 @@ func TestAnswerOnlyAnIdleWorker(t *testing.T) {
 	f := testFleet()
 	m := testModel(t, f)
 
-	selectBead(t, m, "bk-work")
+	selectTask(t, m, "bk-work")
 	press(t, m, "A")
 	if m.ask != nil || !strings.Contains(m.status, "working; answer once it stops") {
 		t.Fatalf("working agent: ask %v status %q", m.ask, m.status)
 	}
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "A")
 	if m.ask != nil || !strings.Contains(m.status, "no agent") {
 		t.Fatalf("no agent: status %q", m.status)
@@ -469,7 +469,7 @@ func TestAnswerOnlyAnIdleWorker(t *testing.T) {
 	f.agents[0].Status = "blocked"
 	m.data.Agents = slices.Clone(f.agents)
 	m.rebuild()
-	selectBead(t, m, "bk-ask")
+	selectTask(t, m, "bk-ask")
 	press(t, m, "A")
 	if m.ask != nil || !strings.Contains(m.status, "approval prompt") {
 		t.Fatalf("blocked agent: status %q", m.status)
@@ -478,7 +478,7 @@ func TestAnswerOnlyAnIdleWorker(t *testing.T) {
 	f.agents[0].Status = "idle"
 	m.data.Agents = slices.Clone(f.agents)
 	m.rebuild()
-	selectBead(t, m, "bk-ask")
+	selectTask(t, m, "bk-ask")
 	press(t, m, "A")
 	typeText(t, m, "per key, option a\r")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, `send to bk-ask: "per key, option a"?`) {
@@ -508,10 +508,10 @@ func TestAnswerOnlyAnIdleWorker(t *testing.T) {
 func TestDispatchAndResumeConfirm(t *testing.T) {
 	f := testFleet()
 	m := testModel(t, f)
-	selectBead(t, m, "bk-nx1")
+	selectTask(t, m, "bk-nx1")
 	press(t, m, "\r")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "start an agent on bk-nx1") {
-		t.Fatalf("enter on a bead with no agent: %+v", m.ask)
+		t.Fatalf("enter on a task with no agent: %+v", m.ask)
 	}
 	press(t, m, "n")
 	press(t, m, "x", "y")
@@ -521,28 +521,28 @@ func TestDispatchAndResumeConfirm(t *testing.T) {
 
 	m = testModel(t, f)
 	f.calls = nil
-	selectBead(t, m, "bk-idle")
+	selectTask(t, m, "bk-idle")
 	press(t, m, "R")
 	if m.ask != nil || !strings.Contains(m.status, "already has an agent") {
 		t.Fatalf("resume with an agent: %q", m.status)
 	}
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "R", "y")
 	if !slices.Equal(f.calls, []string{"resume bk-gone"}) {
 		t.Fatalf("calls %v", f.calls)
 	}
-	// Enter on a bead with an agent focuses it, without asking.
-	selectBead(t, m, "bk-idle")
+	// Enter on a task with an agent focuses it, without asking.
+	selectTask(t, m, "bk-idle")
 	press(t, m, "\r")
 	if f.calls[len(f.calls)-1] != "focus bk-idle" || !m.quit {
 		t.Fatalf("calls %v", f.calls)
 	}
 }
 
-func TestBeadEdits(t *testing.T) {
+func TestTaskEdits(t *testing.T) {
 	f := testFleet()
 	m := testModel(t, f)
-	selectBead(t, m, "bk-old")
+	selectTask(t, m, "bk-old")
 	press(t, m, "n")
 	if r := m.sel(); r.group != sectionNext {
 		t.Fatalf("n left bk-old in %s", sectionName(r.group))
@@ -550,10 +550,10 @@ func TestBeadEdits(t *testing.T) {
 	press(t, m, "S", "b")
 	// Moving bk-old out of next into blocked keeps the cursor in next rather
 	// than following bk-old into another section.
-	if r := m.sel(); r == nil || r.group != sectionNext || r.bead.ID != "bk-nx2" {
+	if r := m.sel(); r == nil || r.group != sectionNext || r.task.ID != "bk-nx2" {
 		t.Fatalf("after S b moved bk-old out of next, selected %+v, want bk-nx2 in next", r)
 	}
-	selectBead(t, m, "bk-old")
+	selectTask(t, m, "bk-old")
 	press(t, m, "S", "b") // already blocked: nothing to do
 	press(t, m, "S", "z") // not a status: cancelled
 	press(t, m, "P", "0")
@@ -589,7 +589,7 @@ func TestActionErrorsShow(t *testing.T) {
 func TestReloadAfterAnActionWaitsForTheRunningLoad(t *testing.T) {
 	f := testFleet()
 	m := testModel(t, f)
-	running := m.loadBeads()
+	running := m.loadTasks()
 	press(t, m, "n") // its reload must not be lost while one is in flight
 	if !m.reloadAgain {
 		t.Fatal("no reload queued behind the running one")
@@ -603,7 +603,7 @@ func TestReloadAfterAnActionWaitsForTheRunningLoad(t *testing.T) {
 func TestDetailPaneLoadsOnce(t *testing.T) {
 	f := testFleet()
 	m := testModel(t, f)
-	selectBead(t, m, "bk-ask")
+	selectTask(t, m, "bk-ask")
 	press(t, m, " ")
 	d := m.details["bk-ask"]
 	if m.view != viewDetail || d == nil || d.full == nil || !d.tailDone || d.tail[0] != "screen" {
@@ -621,9 +621,9 @@ func TestDetailPaneLoadsOnce(t *testing.T) {
 func TestRenderFitsEightyColumns(t *testing.T) {
 	f := testFleet()
 	for i := range 40 {
-		f.beads = append(f.beads, boardBead(fmt.Sprintf("backend-x%02d", i), StatusOpen, i%5))
-		f.beads[len(f.beads)-1].Title = strings.Repeat("a long title ", 8)
-		f.beads[len(f.beads)-1].Notes = strings.Repeat("a long note ", 20)
+		f.tasks = append(f.tasks, boardTask(fmt.Sprintf("backend-x%02d", i), StatusOpen, i%5))
+		f.tasks[len(f.tasks)-1].Title = strings.Repeat("a long title ", 8)
+		f.tasks[len(f.tasks)-1].Notes = strings.Repeat("a long note ", 20)
 	}
 	m := testModel(t, f)
 	for _, view := range []boardView{viewList, viewDetail, viewHelp} {
@@ -650,30 +650,30 @@ func TestRenderFitsEightyColumns(t *testing.T) {
 
 func TestGCItems(t *testing.T) {
 	now := t0
-	stale := boardBead("bk-stale", StatusInProgress, 2)
+	stale := boardTask("bk-stale", StatusInProgress, 2)
 	stale.UpdatedAt = now.Add(-10 * 24 * time.Hour)
 	stale.Assignee = "claude"
 	stale.Notes = "started\nhalfway"
-	fresh := boardBead("bk-fresh", StatusInProgress, 2)
-	withPR := boardBead("bk-pr", StatusInProgress, 2)
+	fresh := boardTask("bk-fresh", StatusInProgress, 2)
+	withPR := boardTask("bk-pr", StatusInProgress, 2)
 	withPR.UpdatedAt = stale.UpdatedAt
-	flagged := boardBead("bk-flag", StatusOpen, 2)
-	done := boardBead("bk-done", StatusClosed, 2)
+	flagged := boardTask("bk-flag", StatusOpen, 2)
+	done := boardTask("bk-done", StatusClosed, 2)
 	done.ClosedAt = now.Add(-2 * 24 * time.Hour)
 	done.CloseReason = "shipped in #9"
-	dirty := boardBead("bk-dirty", StatusClosed, 2)
-	ghost := boardBead("bk-ghost", StatusClosed, 2)
+	dirty := boardTask("bk-dirty", StatusClosed, 2)
+	ghost := boardTask("bk-ghost", StatusClosed, 2)
 	in := gcInputs{
-		active: []Bead{stale, fresh, withPR, flagged},
-		closed: []Bead{done, dirty, ghost},
+		active: []Task{stale, fresh, withPR, flagged},
+		closed: []Task{done, dirty, ghost},
 		agents: []Agent{{Name: "bk-ghost", Kind: "claude", Status: "idle"}},
 		prs:    map[string]PR{"bk-pr": {Number: 3}},
-		bare:   []Bead{stale, fresh, withPR},
+		bare:   []Task{stale, fresh, withPR},
 		inbox: []InboxItem{
-			{Event: Event{Bead: "bk-flag", Kind: EventLikelyStale, Summary: "likely stale: (b) PR #4 merged", At: now.Add(-time.Hour)}},
-			{Event: Event{Bead: "bk-flag", Kind: EventLikelyStale, Summary: "older flag", At: now.Add(-2 * time.Hour)}},
-			{Event: Event{Bead: "bk-done", Kind: EventAutoClosed, Summary: "closed as already done: (a) INF-1 done", At: now.Add(-time.Hour)}},
-			{Event: Event{Bead: "bk-fresh", Kind: EventNeedsYou, Summary: "not a tidy item"}},
+			{Event: Event{Task: "bk-flag", Kind: EventLikelyStale, Summary: "likely stale: (b) PR #4 merged", At: now.Add(-time.Hour)}},
+			{Event: Event{Task: "bk-flag", Kind: EventLikelyStale, Summary: "older flag", At: now.Add(-2 * time.Hour)}},
+			{Event: Event{Task: "bk-done", Kind: EventAutoClosed, Summary: "closed as already done: (a) INF-1 done", At: now.Add(-time.Hour)}},
+			{Event: Event{Task: "bk-fresh", Kind: EventNeedsYou, Summary: "not a tidy item"}},
 		},
 		candidates: []sweepCandidate{
 			{Path: "/w/bk-done", Branch: "tj/bk-done-title-of-bk-done", Reasons: []string{"bk-done closed"}},
@@ -685,8 +685,8 @@ func TestGCItems(t *testing.T) {
 	byID := map[string]gcItem{}
 	var order []string
 	for _, it := range items {
-		byID[it.bead.ID] = it
-		order = append(order, it.bead.ID)
+		byID[it.task.ID] = it
+		order = append(order, it.task.ID)
 	}
 	if want := []string{"bk-stale", "bk-done", "bk-flag", "bk-dirty", "bk-ghost"}; !slices.Equal(order, want) {
 		t.Fatalf("items = %v, want %v", order, want)
@@ -718,10 +718,10 @@ func TestGCItems(t *testing.T) {
 func TestGCBulkActions(t *testing.T) {
 	f := testFleet()
 	f.gc = []gcItem{
-		{bead: boardBead("bk-1", StatusInProgress, 2), canRelease: true, canClose: true},
-		{bead: boardBead("bk-2", StatusOpen, 2), canClose: true, canDismiss: true},
-		{bead: boardBead("bk-3", StatusClosed, 2), canResolve: true, canDismiss: true},
-		{bead: boardBead("bk-4", StatusClosed, 2), keep: "dirty"},
+		{task: boardTask("bk-1", StatusInProgress, 2), canRelease: true, canClose: true},
+		{task: boardTask("bk-2", StatusOpen, 2), canClose: true, canDismiss: true},
+		{task: boardTask("bk-3", StatusClosed, 2), canResolve: true, canDismiss: true},
+		{task: boardTask("bk-4", StatusClosed, 2), keep: "dirty"},
 	}
 	m := testModel(t, f)
 	press(t, m, "T")
@@ -774,11 +774,11 @@ func TestGCBulkActions(t *testing.T) {
 
 func TestAutonomyLevelKeys(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	f := &fakeBoard{beads: []Bead{boardBead("bk-a", StatusInProgress, 2, LabelSupervised)}}
+	f := &fakeBoard{tasks: []Task{boardTask("bk-a", StatusInProgress, 2, LabelSupervised)}}
 	m := testModel(t, f)
 	m.cfg.Autonomy = defaultConfig().Autonomy
 	m.rebuild()
-	selectBead(t, m, "bk-a")
+	selectTask(t, m, "bk-a")
 	press(t, m, "U")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "set bk-a to autonomy level 4 (now 2)") {
 		t.Fatalf("no confirmation: %+v", m.ask)
@@ -795,7 +795,7 @@ func TestAutonomyLevelKeys(t *testing.T) {
 	if !slices.Equal(f.calls, want) {
 		t.Fatalf("calls %v, want %v", f.calls, want)
 	}
-	if r := m.sel(); r == nil || !strings.Contains(stateLine(Thread{Bead: r.bead, Level: m.cfg.beadMark(r.bead)}), "L5") {
+	if r := m.sel(); r == nil || !strings.Contains(stateLine(Thread{Task: r.task, Level: m.cfg.taskMark(r.task)}), "L5") {
 		t.Fatalf("no L5 marker after setting 5: %+v", r)
 	}
 	// 8 and 9 ask how long instead of y/n.

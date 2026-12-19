@@ -128,7 +128,7 @@ func TestPiSessionFile(t *testing.T) {
 func TestPiTurnFinishes(t *testing.T) {
 	now := time.Now()
 	idle := &Agent{Name: "b-1", Kind: "pi", Status: "idle", Seq: 5}
-	b := Bead{ID: "b-1", Status: StatusInProgress}
+	b := Task{ID: "b-1", Status: StatusInProgress}
 	prev := Snapshot{AgentStatus: "idle", AgentSeq: 5, TurnID: "a2"}
 	finished := func(o Outcome) string {
 		for _, e := range o.Events {
@@ -138,15 +138,15 @@ func TestPiTurnFinishes(t *testing.T) {
 		}
 		return ""
 	}
-	same := Thread{Bead: b, Agent: idle, Turn: &PiTurn{ID: "a2", StopReason: "stop"}}
+	same := Thread{Task: b, Agent: idle, Turn: &PiTurn{ID: "a2", StopReason: "stop"}}
 	if s := finished(transition(same, prev, false, now)); s != "" {
 		t.Errorf("same turn reported again: %q", s)
 	}
-	next := Thread{Bead: b, Agent: idle, Turn: &PiTurn{ID: "a5", StopReason: "stop"}}
+	next := Thread{Task: b, Agent: idle, Turn: &PiTurn{ID: "a5", StopReason: "stop"}}
 	if s := finished(transition(next, prev, false, now)); !strings.Contains(s, "finished a turn") {
 		t.Errorf("new turn end not reported: %q", s)
 	}
-	failed := Thread{Bead: b, Agent: idle, Turn: &PiTurn{ID: "a6", StopReason: "error", Error: "429 rate limited"}}
+	failed := Thread{Task: b, Agent: idle, Turn: &PiTurn{ID: "a6", StopReason: "error", Error: "429 rate limited"}}
 	if s := finished(transition(failed, prev, false, now)); !strings.Contains(s, "stopped on error: 429 rate limited") {
 		t.Errorf("failed turn: %q", s)
 	}
@@ -157,7 +157,7 @@ func TestPiTurnFinishes(t *testing.T) {
 	if got := snapshot(next, prev, now).TurnID; got != "a5" {
 		t.Errorf("snapshot TurnID = %q", got)
 	}
-	if got := snapshot(Thread{Bead: b, Agent: idle}, prev, now).TurnID; got != "a2" {
+	if got := snapshot(Thread{Task: b, Agent: idle}, prev, now).TurnID; got != "a2" {
 		t.Errorf("an unreadable session lost the cursor: %q", got)
 	}
 }

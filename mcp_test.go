@@ -981,9 +981,9 @@ func TestMCPStartupFailClosedAndEnvCrossCheck(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Scoped Run Reads, Cross-Bead Uniform not_found, Golden Parity & Redaction
+// 5. Scoped Run Reads, Cross-Task Uniform not_found, Golden Parity & Redaction
 
-func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
+func TestMCPRunGetListAndCrossTaskIsolation(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
 	copyFixtureTree(t, filepath.Join("testdata", "protocol", "unified", "state"), stateDir)
@@ -993,12 +993,12 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 	workerSrv := mcpNewTestServer(t, roleInvestigator, defaultConfig(), workerEnv, func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 		sc.InstallationLineage = "inst-local-0000000000000001"
-		sc.JournalScopeDenied = func(bead, tool, detail string) {
-			scopeDeniedEvents = append(scopeDeniedEvents, bead+":"+tool+":"+detail)
+		sc.JournalScopeDenied = func(task, tool, detail string) {
+			scopeDeniedEvents = append(scopeDeniedEvents, task+":"+tool+":"+detail)
 		}
 	})
 
-	// Own-bead qm_run_get matches golden agent projection structurally AND textually.
+	// Own-task qm_run_get matches golden agent projection structurally AND textually.
 	ownResp := mcpRoundTrip(t, workerSrv, mcpTestCallReq(t, "g-1", mcpProtocolVersion, "qm_run_get", map[string]any{
 		"v":      1,
 		"run_id": "run-g-112233445566",
@@ -1013,7 +1013,7 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 	}
 	assertJSONMatchesGolden(t, gotEnv, filepath.Join("testdata", "protocol", "unified", "golden", "run_goal_done_amended_agent.json"))
 
-	// Own-bead verb job (run-v-*) succeeds; foreign-bead verb job returns uniform not_found.
+	// Own-task verb job (run-v-*) succeeds; foreign-task verb job returns uniform not_found.
 	ownVerbResp := mcpRoundTrip(t, workerSrv, mcpTestCallReq(t, "gv-1", mcpProtocolVersion, "qm_run_get", map[string]any{
 		"v":      1,
 		"run_id": "run-v-66075f8a4fc9e3847a7b74dda3460bd6b49198539181b30c6b65155c4bcf7aec",
@@ -1030,7 +1030,7 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 		t.Fatalf("foreign verb qm_run_get code = %q, want not_found", errEnv.Error.Code)
 	}
 
-	// Cross-bead qm_run_get (work-0142's run from work-0143 worker) returns uniform not_found identical to absent run,
+	// Cross-task qm_run_get (work-0142's run from work-0143 worker) returns uniform not_found identical to absent run,
 	// and journals SCOPE_DENIED internally.
 	foreignResp := mcpRoundTrip(t, workerSrv, mcpTestCallReq(t, "g-2", mcpProtocolVersion, "qm_run_get", map[string]any{
 		"v":      1,
@@ -1049,15 +1049,15 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 		t.Fatalf("absent qm_run_get code = %q, want not_found", absentErr.Error.Code)
 	}
 	if strings.Contains(foreignErr.Error.Message, "work-0142") || len(foreignErr.Error.Details) != 0 {
-		t.Fatalf("foreign error must not leak foreign bead or details: %+v", foreignErr.Error)
+		t.Fatalf("foreign error must not leak foreign task or details: %+v", foreignErr.Error)
 	}
 	if len(scopeDeniedEvents) != 2 || !strings.Contains(scopeDeniedEvents[1], "work-0143:qm_run_get:") {
 		t.Fatalf("expected 2 internal SCOPE_DENIED events (goal + verb), got %v", scopeDeniedEvents)
 	}
 
-	// Regression: foreign-bead runs with valid spec/job.json but corrupt/missing
+	// Regression: foreign-task runs with valid spec/job.json but corrupt/missing
 	// events.jsonl or corrupt hold file MUST return uniform not_found (zero
-	// cross-bead corruption or existence oracle).
+	// cross-task corruption or existence oracle).
 	corruptForeignGoalDir := filepath.Join(stateDir, "delegations", "dlg-abcdef123456")
 	if err := os.MkdirAll(corruptForeignGoalDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -1117,7 +1117,7 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 	copyFixtureTree(t, filepath.Join("testdata", "protocol", "unified", "state", "jobs", "0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f"),
 		filepath.Join(stateDir, "jobs", "0a3b2cce5ec63094a6fbea1397c8202f135541d310df2a967e7e5fd39259c92f"))
 
-	// Worker qm_run_list returns ONLY own bead's runs and rejects foreign bead filter.
+	// Worker qm_run_list returns ONLY own task's runs and rejects foreign task filter.
 	listResp := mcpRoundTrip(t, workerSrv, mcpTestCallReq(t, "l-1", mcpProtocolVersion, "qm_run_list", map[string]any{"v": 1}))
 	listRes := mcpDecodeToolCallResult(t, listResp)
 	if listRes.IsError {
@@ -1131,8 +1131,8 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 		t.Fatal("expected work-0143 runs in qm_run_list")
 	}
 	for _, r := range listEnv.Runs {
-		if r.Bead != "work-0143" {
-			t.Fatalf("worker qm_run_list leaked foreign run %s (bead=%s)", r.RunID, r.Bead)
+		if r.Task != "work-0143" {
+			t.Fatalf("worker qm_run_list leaked foreign run %s (bead=%s)", r.RunID, r.Task)
 		}
 		if strings.Contains(listRes.Content[0].Text, "/tap/") {
 			t.Fatalf("qm_run_list leaked /tap/ URL: %s", listRes.Content[0].Text)
@@ -1145,10 +1145,10 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 	}))
 	badFilterErr := mcpDecodeDomainError(t, badFilterResp)
 	if badFilterErr.Error.Code != qmpNotAuthorized {
-		t.Fatalf("foreign bead filter code = %q, want not_authorized", badFilterErr.Error.Code)
+		t.Fatalf("foreign task filter code = %q, want not_authorized", badFilterErr.Error.Code)
 	}
 
-	// Fleet profile (coordinator) can observe both beads, still under WorkProjectionAgent redactions.
+	// Fleet profile (coordinator) can observe both tasks, still under WorkProjectionAgent redactions.
 	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, defaultConfig(), mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 	})
@@ -1158,12 +1158,12 @@ func TestMCPRunGetListAndCrossBeadIsolation(t *testing.T) {
 	if err := json.Unmarshal(fleetRes.StructuredContent, &fleetEnv); err != nil {
 		t.Fatalf("unmarshal fleet list: %v", err)
 	}
-	seenBeads := map[string]bool{}
+	seenTasks := map[string]bool{}
 	for _, r := range fleetEnv.Runs {
-		seenBeads[r.Bead] = true
+		seenTasks[r.Task] = true
 	}
-	if !seenBeads["work-0142"] || !seenBeads["work-0143"] {
-		t.Fatalf("coordinator fleet list missing expected beads: %v", seenBeads)
+	if !seenTasks["work-0142"] || !seenTasks["work-0143"] {
+		t.Fatalf("coordinator fleet list missing expected tasks: %v", seenTasks)
 	}
 	if strings.Contains(fleetRes.Content[0].Text, "/tap/") {
 		t.Fatalf("coordinator fleet list leaked /tap/ URL")
@@ -1178,14 +1178,14 @@ func TestMCPEventsPollScopedCursors(t *testing.T) {
 	now := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	// Seed events for two different beads, including a /tap/ token that must be sanitized.
+	// Seed events for two different tasks, including a /tap/ token that must be sanitized.
 	for _, ev := range []qmpEvent{
 		{
 			V:        qmpVersion,
 			Kind:     qmpEventSignalSet,
 			At:       now,
 			Audience: []string{"coordinator", "worker"},
-			Subject:  qmpSubject{Bead: "work-0142"},
+			Subject:  qmpSubject{Task: "work-0142"},
 			Text:     "ready check http://control-host.example.ts.net:8642/tap/secret-bearer-token",
 		},
 		{
@@ -1193,7 +1193,7 @@ func TestMCPEventsPollScopedCursors(t *testing.T) {
 			Kind:     qmpEventSignalSet,
 			At:       now.Add(time.Second),
 			Audience: []string{"coordinator", "worker"},
-			Subject:  qmpSubject{Bead: "work-0143"},
+			Subject:  qmpSubject{Task: "work-0143"},
 			Text:     "foreign secret milestone",
 		},
 	} {
@@ -1231,7 +1231,7 @@ func TestMCPEventsPollScopedCursors(t *testing.T) {
 	if err := json.Unmarshal(p1Res.StructuredContent, &page1); err != nil {
 		t.Fatalf("unmarshal ScopedEventPage: %v", err)
 	}
-	if len(page1.Events) != 1 || page1.Events[0].Subject.Bead != "work-0142" {
+	if len(page1.Events) != 1 || page1.Events[0].Subject.Task != "work-0142" {
 		t.Fatalf("expected 1 work-0142 event, got %+v", page1.Events)
 	}
 	if !strings.HasPrefix(page1.NextCursor, cursorPrefix) {
@@ -1252,13 +1252,13 @@ func TestMCPEventsPollScopedCursors(t *testing.T) {
 		t.Fatalf("expected 0 new events, got %d", len(page2.Events))
 	}
 
-	// Cross-bead cursor replay -> not_authorized.
-	crossBead := mcpRoundTrip(t, w2Srv, mcpTestCallReq(t, "e-3", mcpProtocolVersion, "qm_events_poll", map[string]any{
+	// Cross-task cursor replay -> not_authorized.
+	crossTask := mcpRoundTrip(t, w2Srv, mcpTestCallReq(t, "e-3", mcpProtocolVersion, "qm_events_poll", map[string]any{
 		"v":      1,
 		"cursor": page1.NextCursor,
 	}))
-	if errEnv := mcpDecodeDomainError(t, crossBead); errEnv.Error.Code != qmpNotAuthorized {
-		t.Fatalf("cross-bead cursor code = %q, want not_authorized", errEnv.Error.Code)
+	if errEnv := mcpDecodeDomainError(t, crossTask); errEnv.Error.Code != qmpNotAuthorized {
+		t.Fatalf("cross-task cursor code = %q, want not_authorized", errEnv.Error.Code)
 	}
 
 	// Cross-role cursor replay (investigator cursor replayed on reviewer) -> not_authorized.
@@ -1270,13 +1270,13 @@ func TestMCPEventsPollScopedCursors(t *testing.T) {
 		t.Fatalf("cross-role cursor code = %q, want not_authorized", errEnv.Error.Code)
 	}
 
-	// Foreign bead filter -> not_authorized.
-	badBead := mcpRoundTrip(t, w1Srv, mcpTestCallReq(t, "e-5", mcpProtocolVersion, "qm_events_poll", map[string]any{
+	// Foreign task filter -> not_authorized.
+	badTask := mcpRoundTrip(t, w1Srv, mcpTestCallReq(t, "e-5", mcpProtocolVersion, "qm_events_poll", map[string]any{
 		"v":    1,
 		"bead": "work-0143",
 	}))
-	if errEnv := mcpDecodeDomainError(t, badBead); errEnv.Error.Code != qmpNotAuthorized {
-		t.Fatalf("foreign bead filter code = %q, want not_authorized", errEnv.Error.Code)
+	if errEnv := mcpDecodeDomainError(t, badTask); errEnv.Error.Code != qmpNotAuthorized {
+		t.Fatalf("foreign task filter code = %q, want not_authorized", errEnv.Error.Code)
 	}
 
 	// Malformed/tampered cursor -> cursor_invalid.
@@ -1321,33 +1321,33 @@ func TestMCPEventsPollScopedCursors(t *testing.T) {
 		t.Fatalf("limit=0 code = %q, want invalid_request", errEnv.Error.Code)
 	}
 
-	// Invalid bead filter syntax returns invalid_request consistently (before scope checks).
-	invalidBead := mcpRoundTrip(t, w1Srv, mcpTestCallReq(t, "e-10", mcpProtocolVersion, "qm_events_poll", map[string]any{
+	// Invalid task filter syntax returns invalid_request consistently (before scope checks).
+	invalidTask := mcpRoundTrip(t, w1Srv, mcpTestCallReq(t, "e-10", mcpProtocolVersion, "qm_events_poll", map[string]any{
 		"v":    1,
 		"bead": "../escape",
 	}))
-	if errEnv := mcpDecodeDomainError(t, invalidBead); errEnv.Error.Code != qmpInvalidRequest {
-		t.Fatalf("invalid bead syntax code = %q, want invalid_request", errEnv.Error.Code)
+	if errEnv := mcpDecodeDomainError(t, invalidTask); errEnv.Error.Code != qmpInvalidRequest {
+		t.Fatalf("invalid task syntax code = %q, want invalid_request", errEnv.Error.Code)
 	}
 }
 
-func TestMCPEventsPollWorkerExcludesMultiBeadNotifyAndPaginatesCleanly(t *testing.T) {
+func TestMCPEventsPollWorkerExcludesMultiTaskNotifyAndPaginatesCleanly(t *testing.T) {
 	stateDir := setupEventLogTestEnv(t)
 	now := time.Date(2026, 12, 6, 3, 30, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
 	// Seed interleaved events:
 	// 1) work-0142 signal
-	// 2) multi-bead device notify.needs_me stamped with Subject.Bead=work-0142
+	// 2) multi-task device notify.needs_me stamped with Subject.Task=work-0142
 	//    containing work-0143 PR/summary/fleet counts inside NotifyEnvelope!
-	// 3) non-device notify.* event stamped with Subject.Bead=work-0142
+	// 3) non-device notify.* event stamped with Subject.Task=work-0142
 	// 4) second work-0142 signal
 	if _, err := eventLogAppend(qmpEvent{
 		V:        qmpVersion,
 		Kind:     qmpEventSignalSet,
 		At:       now,
 		Audience: []string{"coordinator"},
-		Subject:  qmpSubject{Bead: "work-0142"},
+		Subject:  qmpSubject{Task: "work-0142"},
 		Text:     "first work-0142 signal",
 	}); err != nil {
 		t.Fatalf("append ev 1: %v", err)
@@ -1358,25 +1358,25 @@ func TestMCPEventsPollWorkerExcludesMultiBeadNotifyAndPaginatesCleanly(t *testin
 		Version: notifyEnvelopeVersion,
 		Event:   "needs_me",
 		At:      now.Add(time.Second).Format(time.RFC3339),
-		Title:   "2 beads need attention (work-0142, work-0143)",
+		Title:   "2 tasks need attention (work-0142, work-0143)",
 		Body:    "work-0143 PR #999 secret rollout summary",
 		Items: []NotifyItem{
-			{Bead: "work-0142", Reason: "needs_me", Summary: "Own task"},
-			{Bead: "work-0143", Reason: "needs_me", Summary: "Foreign secret task PR #999", PR: "https://github.com/example/service-api/pull/999", Class: &cls},
+			{Task: "work-0142", Reason: "needs_me", Summary: "Own task"},
+			{Task: "work-0143", Reason: "needs_me", Summary: "Foreign secret task PR #999", PR: "https://github.com/example/service-api/pull/999", Class: &cls},
 		},
 	})
-	if multiNotify.Subject.Bead != "work-0142" {
-		t.Fatalf("expected multi-bead notify stamped with Items[0].Bead=work-0142, got %q", multiNotify.Subject.Bead)
+	if multiNotify.Subject.Task != "work-0142" {
+		t.Fatalf("expected multi-task notify stamped with Items[0].Task=work-0142, got %q", multiNotify.Subject.Task)
 	}
 	if _, err := eventLogAppend(multiNotify); err != nil {
-		t.Fatalf("append multi-bead notify: %v", err)
+		t.Fatalf("append multi-task notify: %v", err)
 	}
 	if _, err := eventLogAppend(qmpEvent{
 		V:        qmpVersion,
 		Kind:     "notify.digest",
 		At:       now.Add(2 * time.Second),
 		Audience: []string{"coordinator"},
-		Subject:  qmpSubject{Bead: "work-0142"},
+		Subject:  qmpSubject{Task: "work-0142"},
 		Text:     "fleet digest mentioning work-0143",
 	}); err != nil {
 		t.Fatalf("append notify.digest: %v", err)
@@ -1386,7 +1386,7 @@ func TestMCPEventsPollWorkerExcludesMultiBeadNotifyAndPaginatesCleanly(t *testin
 		Kind:     qmpEventSignalSet,
 		At:       now.Add(3 * time.Second),
 		Audience: []string{"coordinator"},
-		Subject:  qmpSubject{Bead: "work-0142"},
+		Subject:  qmpSubject{Task: "work-0142"},
 		Text:     "second work-0142 signal",
 	}); err != nil {
 		t.Fatalf("append ev 4: %v", err)
@@ -1418,7 +1418,7 @@ func TestMCPEventsPollWorkerExcludesMultiBeadNotifyAndPaginatesCleanly(t *testin
 
 	// Paginate with limit=1 across the interleaved stream:
 	// Page 1 -> ev 1 (has_more=true), Page 2 -> ev 4 (has_more=false), Page 3 -> empty.
-	// Neither multi-bead notify.* event nor work-0143 ever appears.
+	// Neither multi-task notify.* event nor work-0143 ever appears.
 	r1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "p1", mcpProtocolVersion, "qm_events_poll", map[string]any{
 		"v": 1, "limit": 1,
 	})))
@@ -1458,7 +1458,7 @@ func TestMCPEventsPollWorkerExcludesMultiBeadNotifyAndPaginatesCleanly(t *testin
 		t.Fatalf("expected empty caught-up page 3, got %+v", pg3)
 	}
 
-	// Trailing multi-bead notify.* after last safe event must NOT cause phantom has_more=true.
+	// Trailing multi-task notify.* after last safe event must NOT cause phantom has_more=true.
 	if _, err := eventLogAppend(multiNotify); err != nil {
 		t.Fatalf("append trailing notify: %v", err)
 	}
@@ -1485,7 +1485,7 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 	// Store A: CLI `card ask`.
 	dirA := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", dirA)
-	storeA := newFakeCardStore(Bead{ID: "work-0142", Status: StatusInProgress})
+	storeA := newFakeCardStore(Task{ID: "work-0142", Status: StatusInProgress})
 	storeA.now = fixedNow
 	cardJSON := `{
 		"question": "Approve staging deployment of service-api?",
@@ -1516,7 +1516,7 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 	// Store B: MCP `qm_ask`.
 	dirB := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", dirB)
-	storeB := newFakeCardStore(Bead{ID: "work-0142", Status: StatusInProgress}, Bead{ID: "work-0143", Status: StatusInProgress})
+	storeB := newFakeCardStore(Task{ID: "work-0142", Status: StatusInProgress}, Task{ID: "work-0143", Status: StatusInProgress})
 	storeB.now = fixedNow
 
 	workerEnv := mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleImplementer)
@@ -1556,7 +1556,7 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 		t.Fatalf("qm_ask failed: %s", string(res.StructuredContent))
 	}
 
-	// Golden parity check: question.json, mirrored bead note, and bead status are byte-for-byte identical.
+	// Golden parity check: question.json, mirrored task note, and task status are byte-for-byte identical.
 	rawCardB, err := os.ReadFile(filepath.Join(dirB, "cards", "work-0142", "question.json"))
 	if err != nil {
 		t.Fatalf("read card B: %v", err)
@@ -1565,10 +1565,10 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 		t.Fatalf("qm_ask question.json differs from card ask:\n--- card ask ---\n%s\n--- qm_ask ---\n%s", string(rawCardA), string(rawCardB))
 	}
 	if !slices.Equal(storeA.notes["work-0142"], storeB.notes["work-0142"]) {
-		t.Fatalf("mirrored bead notes differ:\n  card ask: %q\n  qm_ask:   %q", storeA.notes["work-0142"], storeB.notes["work-0142"])
+		t.Fatalf("mirrored task notes differ:\n  card ask: %q\n  qm_ask:   %q", storeA.notes["work-0142"], storeB.notes["work-0142"])
 	}
-	if storeB.beads["work-0142"].Status != StatusNeedsMe {
-		t.Fatalf("bead status = %q, want needs_me", storeB.beads["work-0142"].Status)
+	if storeB.tasks["work-0142"].Status != StatusNeedsMe {
+		t.Fatalf("task status = %q, want needs_me", storeB.tasks["work-0142"].Status)
 	}
 
 	// Response envelope check: non-secret /inbox URL only, receipt_id is null, never /tap/.
@@ -1634,7 +1634,7 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 		}
 	}
 
-	// Worker cross-bead qm_ask fails with not_authorized and writes zero files.
+	// Worker cross-task qm_ask fails with not_authorized and writes zero files.
 	crossAskArgs := map[string]any{
 		"v":        1,
 		"bead":     "work-0143",
@@ -1644,26 +1644,26 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 	}
 	crossResp := mcpRoundTrip(t, srv, mcpTestCallReq(t, "ask-cross", mcpProtocolVersion, "qm_ask", crossAskArgs))
 	if errEnv := mcpDecodeDomainError(t, crossResp); errEnv.Error.Code != qmpNotAuthorized {
-		t.Fatalf("cross-bead qm_ask code = %q, want not_authorized", errEnv.Error.Code)
+		t.Fatalf("cross-task qm_ask code = %q, want not_authorized", errEnv.Error.Code)
 	}
 	if _, err := os.Stat(filepath.Join(dirB, "cards", "work-0143", "question.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("cross-bead qm_ask wrote foreign card: err=%v", err)
+		t.Fatalf("cross-task qm_ask wrote foreign card: err=%v", err)
 	}
 
-	// Coordinator can call qm_ask with explicit bead, and omitting bead returns -32602.
+	// Coordinator can call qm_ask with explicit task, and omitting task returns -32602.
 	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, cfg, mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
 		sc.StateDir = dirB
 		sc.Now = func() time.Time { return fixedNow }
 		sc.CardEnv = storeB.env()
 	})
-	coordNoBead := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "ask-c1", mcpProtocolVersion, "qm_ask", map[string]any{
+	coordNoTask := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "ask-c1", mcpProtocolVersion, "qm_ask", map[string]any{
 		"v":        1,
-		"question": "Missing bead?",
+		"question": "Missing task?",
 		"class":    5,
 		"options":  []any{map[string]any{"label": "Yes"}, map[string]any{"label": "No"}},
 	}))
-	if coordNoBead.Error == nil || coordNoBead.Error.Code != mcpErrInvalidParams {
-		t.Fatalf("coordinator qm_ask without bead = %+v, want -32602", coordNoBead.Error)
+	if coordNoTask.Error == nil || coordNoTask.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("coordinator qm_ask without task = %+v, want -32602", coordNoTask.Error)
 	}
 	coordAsk := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "ask-c2", mcpProtocolVersion, "qm_ask", crossAskArgs))
 	coordRes := mcpDecodeToolCallResult(t, coordAsk)
@@ -1671,17 +1671,17 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 		t.Fatalf("coordinator qm_ask failed: %s", string(coordRes.StructuredContent))
 	}
 
-	// Closed bead cannot be asked.
-	storeB.beads["work-0145"] = Bead{ID: "work-0145", Status: StatusClosed}
+	// Closed task cannot be asked.
+	storeB.tasks["work-0145"] = Task{ID: "work-0145", Status: StatusClosed}
 	closedAsk := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "ask-closed", mcpProtocolVersion, "qm_ask", map[string]any{
 		"v":        1,
 		"bead":     "work-0145",
-		"question": "Ask closed bead?",
+		"question": "Ask closed task?",
 		"class":    5,
 		"options":  []any{map[string]any{"label": "Yes"}, map[string]any{"label": "No"}},
 	}))
 	if errEnv := mcpDecodeDomainError(t, closedAsk); errEnv.Error.Code != qmpInvalidRequest {
-		t.Fatalf("closed bead qm_ask code = %q, want invalid_request", errEnv.Error.Code)
+		t.Fatalf("closed task qm_ask code = %q, want invalid_request", errEnv.Error.Code)
 	}
 }
 
@@ -1696,12 +1696,12 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 	cfg.Tap.Enabled = true
 
 	store := newFakeCardStore(
-		Bead{
+		Task{
 			ID:     "work-0142",
 			Status: StatusNeedsMe,
 			Notes:  "RUN: kubectl apply -f prod.yaml\nNeeds human confirmation",
 		},
-		Bead{
+		Task{
 			ID:     "work-0143",
 			Status: StatusNeedsMe,
 			Notes:  "RUN: aws iam update-role\nForeign obligation",
@@ -1726,29 +1726,29 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 		t.Fatalf("seed card work-0143: %v", err)
 	}
 
-	// Seed signals and leases on both beads.
-	actor1 := qmpActor{Kind: qmpKindWorker, Bead: "work-0142"}
-	actor2 := qmpActor{Kind: qmpKindWorker, Bead: "work-0143"}
+	// Seed signals and leases on both tasks.
+	actor1 := qmpActor{Kind: qmpKindWorker, Task: "work-0142"}
+	actor2 := qmpActor{Kind: qmpKindWorker, Task: "work-0143"}
 	if _, _, err := emitSignal(signalEmitRequest{
-		V: qmpVersion, Bead: "work-0142", Name: "build", Value: "green",
+		V: qmpVersion, Task: "work-0142", Name: "build", Value: "green",
 		Source: signalAsserted, Note: "ok http://control-host.example.ts.net:8642/tap/tok1",
 	}, &actor1, fixedNow); err != nil {
 		t.Fatalf("emitSignal work-0142: %v", err)
 	}
 	if _, _, err := emitSignal(signalEmitRequest{
-		V: qmpVersion, Bead: "work-0143", Name: "build", Value: "red",
+		V: qmpVersion, Task: "work-0143", Name: "build", Value: "red",
 		Source: signalAsserted, Note: "foreign signal",
 	}, &actor2, fixedNow); err != nil {
 		t.Fatalf("emitSignal work-0143: %v", err)
 	}
 	if _, err := acquireLease(leaseAcquireRequest{
-		V: qmpVersion, Resource: "iac:staging", Bead: "work-0142", TTLSeconds: 1800,
+		V: qmpVersion, Resource: "iac:staging", Task: "work-0142", TTLSeconds: 1800,
 		Purpose: "apply http://control-host.example.ts.net:8642/tap/tok2",
 	}, &actor1, fixedNow); err != nil {
 		t.Fatalf("acquireLease work-0142: %v", err)
 	}
 	if _, err := acquireLease(leaseAcquireRequest{
-		V: qmpVersion, Resource: "iac:prod", Bead: "work-0143", TTLSeconds: 1800,
+		V: qmpVersion, Resource: "iac:prod", Task: "work-0143", TTLSeconds: 1800,
 		Purpose: "foreign lease",
 	}, &actor2, fixedNow); err != nil {
 		t.Fatalf("acquireLease work-0143: %v", err)
@@ -1760,9 +1760,9 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 		sc.StateDir = stateDir
 		sc.Now = func() time.Time { return fixedNow }
 		sc.CardEnv = store.env()
-		sc.BeadShow = store.env().show
-		sc.BeadList = func() ([]Bead, error) {
-			return []Bead{store.beads["work-0142"], store.beads["work-0143"]}, nil
+		sc.TaskShow = store.env().show
+		sc.TaskList = func() ([]Task, error) {
+			return []Task{store.tasks["work-0142"], store.tasks["work-0143"]}, nil
 		}
 		sc.Recheck = func(context.Context, mcpProfile) error {
 			if revoked {
@@ -1772,7 +1772,7 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 		}
 	})
 
-	// 1. qm_decision_get (while card is live): own bead returns open + /inbox URL & redacted /tap/; foreign bead -> uniform not_found.
+	// 1. qm_decision_get (while card is live): own task returns open + /inbox URL & redacted /tap/; foreign task -> uniform not_found.
 	decResp := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "dec-1", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1}))
 	decRes := mcpDecodeToolCallResult(t, decResp)
 	if decRes.IsError {
@@ -1788,7 +1788,7 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 		"v": 1, "bead": "work-0143",
 	}))
 	if errEnv := mcpDecodeDomainError(t, decCross); errEnv.Error.Code != qmpNotFound {
-		t.Fatalf("cross-bead qm_decision_get code = %q, want not_found", errEnv.Error.Code)
+		t.Fatalf("cross-task qm_decision_get code = %q, want not_found", errEnv.Error.Code)
 	}
 
 	// 2. qm_milestone parity with card milestone (and marks previous question card stale).
@@ -1810,12 +1810,12 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 	if err != nil || len(msList) != 1 || msList[0].Phase != "pr_opened" {
 		t.Fatalf("milestones on disk = %+v err=%v", msList, err)
 	}
-	// Cross-bead qm_milestone refused.
+	// Cross-task qm_milestone refused.
 	msCross := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "ms-2", mcpProtocolVersion, "qm_milestone", map[string]any{
 		"v": 1, "bead": "work-0143", "phase": "pr_opened", "summary": "x",
 	}))
 	if errEnv := mcpDecodeDomainError(t, msCross); errEnv.Error.Code != qmpNotAuthorized {
-		t.Fatalf("cross-bead qm_milestone code = %q, want not_authorized", errEnv.Error.Code)
+		t.Fatalf("cross-task qm_milestone code = %q, want not_authorized", errEnv.Error.Code)
 	}
 	// After milestone note moved notes past QUESTION:/OPTIONS:, qm_decision_get reports state: stale.
 	decStale := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "dec-stale", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1})))
@@ -1824,7 +1824,7 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 	}
 
 	// Legacy note fallback when no structured card file exists.
-	store.beads["work-0144"] = Bead{
+	store.tasks["work-0144"] = Task{
 		ID:     "work-0144",
 		Status: StatusNeedsMe,
 		Notes:  "QUESTION: Proceed with migration?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 6 — staging migration",
@@ -1832,7 +1832,7 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, cfg, mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 		sc.Now = func() time.Time { return fixedNow }
-		sc.BeadShow = store.env().show
+		sc.TaskShow = store.env().show
 	})
 	decLegacy := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "dec-legacy", mcpProtocolVersion, "qm_decision_get", map[string]any{
 		"v": 1, "bead": "work-0144",
@@ -1841,29 +1841,29 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 		t.Fatalf("unexpected legacy decision projection: %s", decLegacy.Content[0].Text)
 	}
 
-	// Regression: qm_decision_get MUST fail closed with unavailable when s.beadShow
+	// Regression: qm_decision_get MUST fail closed with unavailable when s.taskShow
 	// fails even if question.json exists on disk, and MUST mark orphaned cards
-	// (errBeadNotFound) as stale without wait_kind or review_url.
-	brokenBeadSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
+	// (errTaskNotFound) as stale without wait_kind or review_url.
+	brokenTaskSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 		sc.Now = func() time.Time { return fixedNow }
-		sc.BeadShow = func(string) (Bead, error) {
-			return Bead{}, errors.New("beads backend connection refused")
+		sc.TaskShow = func(string) (Task, error) {
+			return Task{}, errors.New("tasks backend connection refused")
 		}
 	})
-	decErrResp := mcpRoundTrip(t, brokenBeadSrv, mcpTestCallReq(t, "dec-backend-err", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1}))
+	decErrResp := mcpRoundTrip(t, brokenTaskSrv, mcpTestCallReq(t, "dec-backend-err", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1}))
 	if errEnv := mcpDecodeDomainError(t, decErrResp); errEnv.Error.Code != qmpUnavailable {
-		t.Fatalf("beadShow backend error with existing card returned %q, want unavailable", errEnv.Error.Code)
+		t.Fatalf("taskShow backend error with existing card returned %q, want unavailable", errEnv.Error.Code)
 	}
 
-	orphanBeadSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
+	orphanTaskSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 		sc.Now = func() time.Time { return fixedNow }
-		sc.BeadShow = func(string) (Bead, error) {
-			return Bead{}, errBeadNotFound
+		sc.TaskShow = func(string) (Task, error) {
+			return Task{}, errTaskNotFound
 		}
 	})
-	decOrphan := mcpDecodeToolCallResult(t, mcpRoundTrip(t, orphanBeadSrv, mcpTestCallReq(t, "dec-orphan", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1})))
+	decOrphan := mcpDecodeToolCallResult(t, mcpRoundTrip(t, orphanTaskSrv, mcpTestCallReq(t, "dec-orphan", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1})))
 	var orphanView mcpDecisionEnvelope
 	if err := json.Unmarshal(decOrphan.StructuredContent, &orphanView); err != nil {
 		t.Fatalf("unmarshal orphan decision: %v", err)
@@ -1872,50 +1872,50 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 		t.Fatalf("orphaned card must be stale with empty wait_kind/review_url, got %+v", orphanView)
 	}
 
-	// Closed bead with lingering question.json MUST report state:stale and omit wait_kind/review_url.
-	closedBeadSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
+	// Closed task with lingering question.json MUST report state:stale and omit wait_kind/review_url.
+	closedTaskSrv := mcpNewTestServer(t, roleRollout, cfg, wEnv, func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 		sc.Now = func() time.Time { return fixedNow }
-		sc.BeadShow = func(id string) (Bead, error) {
-			b := store.beads[id]
+		sc.TaskShow = func(id string) (Task, error) {
+			b := store.tasks[id]
 			b.Status = StatusClosed
 			return b, nil
 		}
 	})
-	decClosed := mcpDecodeToolCallResult(t, mcpRoundTrip(t, closedBeadSrv, mcpTestCallReq(t, "dec-closed", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1})))
+	decClosed := mcpDecodeToolCallResult(t, mcpRoundTrip(t, closedTaskSrv, mcpTestCallReq(t, "dec-closed", mcpProtocolVersion, "qm_decision_get", map[string]any{"v": 1})))
 	var closedView mcpDecisionEnvelope
 	if err := json.Unmarshal(decClosed.StructuredContent, &closedView); err != nil {
 		t.Fatalf("unmarshal closed decision: %v", err)
 	}
 	if closedView.State != "stale" || closedView.WaitKind != "" || closedView.ReviewURL != "" {
-		t.Fatalf("closed bead card must be stale with empty wait_kind/review_url, got %+v", closedView)
+		t.Fatalf("closed task card must be stale with empty wait_kind/review_url, got %+v", closedView)
 	}
 
-	// 3. qm_obligation_list: own bead returns SHA-256 command_digest; foreign bead -> not_authorized.
+	// 3. qm_obligation_list: own task returns SHA-256 command_digest; foreign task -> not_authorized.
 	// Re-add RUN: note on work-0142 after card ask appended QUESTION note.
-	b := store.beads["work-0142"]
+	b := store.tasks["work-0142"]
 	b.Notes += "\nRUN: kubectl apply -f prod.yaml\n"
-	store.beads["work-0142"] = b
+	store.tasks["work-0142"] = b
 	oblResp := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "obl-1", mcpProtocolVersion, "qm_obligation_list", map[string]any{"v": 1}))
 	oblRes := mcpDecodeToolCallResult(t, oblResp)
 	if oblRes.IsError {
 		t.Fatalf("qm_obligation_list failed: %s", string(oblRes.StructuredContent))
 	}
 	if !strings.Contains(oblRes.Content[0].Text, `"command_digest":"sha256:`) || strings.Contains(oblRes.Content[0].Text, "work-0143") || strings.Contains(oblRes.Content[0].Text, "kubectl") {
-		t.Fatalf("unexpected qm_obligation_list (must use digest only, no raw cmd or foreign bead): %s", oblRes.Content[0].Text)
+		t.Fatalf("unexpected qm_obligation_list (must use digest only, no raw cmd or foreign task): %s", oblRes.Content[0].Text)
 	}
 	oblCross := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "obl-2", mcpProtocolVersion, "qm_obligation_list", map[string]any{
 		"v": 1, "bead": "work-0143",
 	}))
 	if errEnv := mcpDecodeDomainError(t, oblCross); errEnv.Error.Code != qmpNotAuthorized {
-		t.Fatalf("cross-bead qm_obligation_list code = %q, want not_authorized", errEnv.Error.Code)
+		t.Fatalf("cross-task qm_obligation_list code = %q, want not_authorized", errEnv.Error.Code)
 	}
-	// Fleet coordinator qm_obligation_list returns digests across both beads without raw commands.
+	// Fleet coordinator qm_obligation_list returns digests across both tasks without raw commands.
 	coordOblSrv := mcpNewTestServer(t, mcpProfileCoordinator, cfg, mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 		sc.Now = func() time.Time { return fixedNow }
-		sc.BeadList = func() ([]Bead, error) {
-			return []Bead{store.beads["work-0142"], store.beads["work-0143"]}, nil
+		sc.TaskList = func() ([]Task, error) {
+			return []Task{store.tasks["work-0142"], store.tasks["work-0143"]}, nil
 		}
 	})
 	fleetObl := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordOblSrv, mcpTestCallReq(t, "obl-fleet", mcpProtocolVersion, "qm_obligation_list", map[string]any{"v": 1})))
@@ -1923,7 +1923,7 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 		t.Fatalf("unexpected fleet qm_obligation_list: %s", fleetObl.Content[0].Text)
 	}
 
-	// 4. qm_signal_get & qm_signal_list: own bead redacted; foreign signal -> uniform not_found; foreign list -> not_authorized.
+	// 4. qm_signal_get & qm_signal_list: own task redacted; foreign signal -> uniform not_found; foreign list -> not_authorized.
 	sigResp := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "sig-1", mcpProtocolVersion, "qm_signal_get", map[string]any{
 		"v": 1, "name": "build",
 	}))
@@ -1935,7 +1935,7 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 		"v": 1, "signal": "work-0143/build",
 	}))
 	if errEnv := mcpDecodeDomainError(t, sigCross); errEnv.Error.Code != qmpNotFound {
-		t.Fatalf("cross-bead qm_signal_get code = %q, want not_found", errEnv.Error.Code)
+		t.Fatalf("cross-task qm_signal_get code = %q, want not_found", errEnv.Error.Code)
 	}
 	sigListResp := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "sig-3", mcpProtocolVersion, "qm_signal_list", map[string]any{"v": 1}))
 	sigListRes := mcpDecodeToolCallResult(t, sigListResp)
@@ -1956,7 +1956,7 @@ func TestMCPMilestoneReadToolsAndRevocation(t *testing.T) {
 	}))
 	lseCrossErr := mcpDecodeDomainError(t, lseCross)
 	if lseCrossErr.Error.Code != qmpNotFound {
-		t.Fatalf("cross-bead qm_lease_show code = %q, want not_found", lseCrossErr.Error.Code)
+		t.Fatalf("cross-task qm_lease_show code = %q, want not_found", lseCrossErr.Error.Code)
 	}
 	lseAbsent := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "lse-2b", mcpProtocolVersion, "qm_lease_show", map[string]any{
 		"v": 1, "resource": "iac:never-leased",
@@ -2146,11 +2146,11 @@ func TestMCPWriteProtocolHardeningEscapedNULCaseVariantsAndArgv(t *testing.T) {
 
 	// 4. Regression: qm_milestone scrubs evidence.links[].label for parity with scrubQuestionCard.
 	store := newFakeCardStore()
-	store.beads["work-0142"] = Bead{ID: "work-0142", Status: StatusInProgress}
+	store.tasks["work-0142"] = Task{ID: "work-0142", Status: StatusInProgress}
 	wSrv := mcpNewTestServer(t, roleImplementer, defaultConfig(), mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142"), func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 		sc.CardEnv = store.env()
-		sc.BeadShow = store.env().show
+		sc.TaskShow = store.env().show
 	})
 	msResp := mcpRoundTrip(t, wSrv, mcpTestCallReq(t, "ms-scrub", mcpProtocolVersion, "qm_milestone", map[string]any{
 		"v":       1,
@@ -2373,7 +2373,7 @@ func TestMCPRunSubmitL1GoldenParityIdempotencyAndRefusals(t *testing.T) {
 		IdempotencyKey: "SubmitKey-1",
 		Kind:           WorkRunKindGoal,
 		Goal:           "CLI desk goal with same literal key",
-		Bead:           "work-0142",
+		Task:           "work-0142",
 	}, WorkWriteOptions{
 		StateDir: stateDir,
 		Now:      func() time.Time { return now },
@@ -2386,7 +2386,7 @@ func TestMCPRunSubmitL1GoldenParityIdempotencyAndRefusals(t *testing.T) {
 		t.Fatalf("mcp:desk and local:desk collided on run_id %s", cliAdm.Admission.RunID)
 	}
 
-	// 3. Single-target STATUS submission (bead ID + strictly anchored GitHub PR URL).
+	// 3. Single-target STATUS submission (task ID + strictly anchored GitHub PR URL).
 	sResp := mcpDecodeToolCallResult(t, mcpRoundTrip(t, deskSrv, mcpTestCallReq(t, "status-1", mcpProtocolVersion, "qm_run_submit", map[string]any{
 		"v":               1,
 		"kind":            "verb",
@@ -2508,7 +2508,7 @@ func TestMCPRunCancelL1ParityCanonicalIDAndOwnership(t *testing.T) {
 	cfg.Operator = "alice"
 	now := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
 	var deniedLogs []string
-	logDenied := func(bead, tool, detail string) {
+	logDenied := func(task, tool, detail string) {
 		deniedLogs = append(deniedLogs, tool+":"+detail)
 	}
 
@@ -2548,12 +2548,12 @@ func TestMCPRunCancelL1ParityCanonicalIDAndOwnership(t *testing.T) {
 	}
 
 	// Coordinator-owned and operator-owned queued runs.
-	coordOwned, err := CreateDelegation(DelegationRequest{Goal: "Coordinator queued goal", Bead: "work-0142", CreatedBy: coordinatorExecActor}, now)
+	coordOwned, err := CreateDelegation(DelegationRequest{Goal: "Coordinator queued goal", Task: "work-0142", CreatedBy: coordinatorExecActor}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	coordOwnedID, _ := CanonicalDelegationRunID(coordOwned.ID)
-	opOwned, err := CreateDelegation(DelegationRequest{Goal: "Operator queued goal", Bead: "work-0142", CreatedBy: "alice"}, now)
+	opOwned, err := CreateDelegation(DelegationRequest{Goal: "Operator queued goal", Task: "work-0142", CreatedBy: "alice"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2741,7 +2741,7 @@ func TestMCPRunCancelL1ParityCanonicalIDAndOwnership(t *testing.T) {
 
 	// Case-insensitive operator-creator protection (mixed-case cfg.Operator and legacy alias).
 	for idx, opCreator := range []string{"ALICE", "Alice", strings.ToLower(legacyOperatorAlias), "HUMAN", "Operator"} {
-		dOp, cerr := CreateDelegation(DelegationRequest{Goal: "Op run " + opCreator, Bead: "work-0142", CreatedBy: opCreator}, now)
+		dOp, cerr := CreateDelegation(DelegationRequest{Goal: "Op run " + opCreator, Task: "work-0142", CreatedBy: opCreator}, now)
 		if cerr != nil {
 			t.Fatal(cerr)
 		}
@@ -2775,7 +2775,7 @@ func TestMCPRunReplyCoordinatorFloorsCanonicalIDAndRedaction(t *testing.T) {
 		}
 	})
 
-	d, err := CreateDelegation(DelegationRequest{Goal: "Complete stage T4-Write", Bead: "work-0142", CreatedBy: qmpKindDesk}, now)
+	d, err := CreateDelegation(DelegationRequest{Goal: "Complete stage T4-Write", Task: "work-0142", CreatedBy: qmpKindDesk}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2831,27 +2831,27 @@ func TestMCPRunReplyCoordinatorFloorsCanonicalIDAndRedaction(t *testing.T) {
 	if badSummary.Error.Code != qmpInvalidResult || badSummary.Error.Details["floor"] != runFloorSummary {
 		t.Fatalf("placeholder summary got %+v, want invalid_result(summary)", badSummary.Error)
 	}
-	// Regression: blank/whitespace beads in prose done reply MUST NOT bypass done_names_work floor,
-	// and null elements in beads arrays MUST be rejected with -32602 while leaving delegation open.
-	for _, blankBeads := range [][]string{{""}, {"   "}, {"", " \t "}} {
+	// Regression: blank/whitespace tasks in prose done reply MUST NOT bypass done_names_work floor,
+	// and null elements in tasks arrays MUST be rejected with -32602 while leaving delegation open.
+	for _, blankTasks := range [][]string{{""}, {"   "}, {"", " \t "}} {
 		blankRes := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-blank-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
 			"v": 1, "run_id": runID, "status": "done",
 			"summary": "Completed the work cleanly and verified all tests.",
-			"beads":   blankBeads,
+			"beads":   blankTasks,
 		})))
 		if blankRes.Error.Code != qmpInvalidResult || blankRes.Error.Details["floor"] != runFloorDoneNamesWork {
-			t.Fatalf("blank prose beads %q got %+v, want invalid_result(done_names_work)", blankBeads, blankRes.Error)
+			t.Fatalf("blank prose tasks %q got %+v, want invalid_result(done_names_work)", blankTasks, blankRes.Error)
 		}
 	}
-	nullProseBeads := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
+	nullProseTasks := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
 		"v": 1, "run_id": runID, "status": "done",
 		"summary": "Completed the work cleanly and verified all tests.",
 		"beads":   []any{nil},
 	}))
-	if nullProseBeads.Error == nil || nullProseBeads.Error.Code != mcpErrInvalidParams {
-		t.Fatalf("beads=[null] got resp=%s err=%+v, want -32602", string(nullProseBeads.Result), nullProseBeads.Error)
+	if nullProseTasks.Error == nil || nullProseTasks.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("beads=[null] got resp=%s err=%+v, want -32602", string(nullProseTasks.Result), nullProseTasks.Error)
 	}
-	nullResultBeads := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-res-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
+	nullResultTasks := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-res-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
 		"v": 1, "run_id": runID,
 		"result": map[string]any{
 			"outcome": "done",
@@ -2859,8 +2859,8 @@ func TestMCPRunReplyCoordinatorFloorsCanonicalIDAndRedaction(t *testing.T) {
 			"beads":   []any{nil},
 		},
 	}))
-	if nullResultBeads.Error == nil || nullResultBeads.Error.Code != mcpErrInvalidParams {
-		t.Fatalf("result.beads=[null] got resp=%s err=%+v, want -32602", string(nullResultBeads.Result), nullResultBeads.Error)
+	if nullResultTasks.Error == nil || nullResultTasks.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("result.beads=[null] got resp=%s err=%+v, want -32602", string(nullResultTasks.Result), nullResultTasks.Error)
 	}
 	// Verify delegation is still open (parked) and desk was never woken.
 	stillOpen, err := GetDelegation(d.ID)
@@ -2983,11 +2983,11 @@ func TestMCPTellCoordinatorDeadlinesIdempotencyAndSafety(t *testing.T) {
 	msgEnv := messageEnv{
 		cfg: defaultConfig(),
 		now: func() time.Time { return now },
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			if id == "work-0142" {
-				return Bead{ID: "work-0142", Status: StatusInProgress}, nil
+				return Task{ID: "work-0142", Status: StatusInProgress}, nil
 			}
-			return Bead{}, errBeadNotFound
+			return Task{}, errTaskNotFound
 		},
 		getenv: mcpTestEnvMap(layerEnv, layerExec),
 		agentFor: func(host, name string) (*Agent, error) {
@@ -3000,7 +3000,7 @@ func TestMCPTellCoordinatorDeadlinesIdempotencyAndSafety(t *testing.T) {
 			typed = append(typed, text)
 			return nil
 		},
-		enforce: func(Bead, string, string) (string, error) { return "", nil },
+		enforce: func(Task, string, string) (string, error) { return "", nil },
 		note:    func(string, string) error { return nil },
 		logf:    func(string, ...any) {},
 	}
@@ -3095,12 +3095,12 @@ func TestMCPTellCoordinatorDeadlinesIdempotencyAndSafety(t *testing.T) {
 		t.Fatalf("expired tell code = %q, want message_expired", expErr.Error.Code)
 	}
 
-	// Unknown bead -> not_found.
+	// Unknown task -> not_found.
 	nfErr := mcpDecodeDomainError(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "tell-nf", mcpProtocolVersion, "qm_tell", map[string]any{
-		"v": 1, "bead": "work-9999", "text": "Missing bead.",
+		"v": 1, "bead": "work-9999", "text": "Missing task.",
 	})))
 	if nfErr.Error.Code != qmpNotFound {
-		t.Fatalf("missing bead tell code = %q, want not_found", nfErr.Error.Code)
+		t.Fatalf("missing task tell code = %q, want not_found", nfErr.Error.Code)
 	}
 
 	// Response scrubs /tap/ URLs even if echoed inside message text.
@@ -3122,8 +3122,8 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 
 	now := time.Date(2026, 12, 6, 7, 0, 0, 0, time.UTC)
 	var denied []string
-	logDenied := func(bead, tool, detail string) {
-		denied = append(denied, bead+":"+tool)
+	logDenied := func(task, tool, detail string) {
+		denied = append(denied, task+":"+tool)
 	}
 
 	wASrv := mcpNewTestServer(t, roleImplementer, defaultConfig(), mcpTestEnvMap("QUARTERMASTER_BEAD", "work-0142"), func(sc *mcpServerConfig) {
@@ -3143,7 +3143,7 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 	})
 
 	// --- Signals ---
-	// 1. Worker A emits own-bead signal with safe evidence and scoped idempotency_key.
+	// 1. Worker A emits own-task signal with safe evidence and scoped idempotency_key.
 	sigA1 := mcpDecodeToolCallResult(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-a1", mcpProtocolVersion, "qm_signal_emit", map[string]any{
 		"v":               1,
 		"name":            "deploy",
@@ -3212,12 +3212,12 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 		t.Fatalf("signal key_conflict leaked internal details: %+v", sigAConf.Error)
 	}
 
-	// Cross-bead worker emit and /tap/ evidence URL refused.
+	// Cross-task worker emit and /tap/ evidence URL refused.
 	sigCross := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-cross", mcpProtocolVersion, "qm_signal_emit", map[string]any{
 		"v": 1, "bead": "work-0143", "name": "deploy", "value": "verified",
 	})))
 	if sigCross.Error.Code != qmpNotAuthorized {
-		t.Fatalf("cross-bead signal emit code = %q, want not_authorized", sigCross.Error.Code)
+		t.Fatalf("cross-task signal emit code = %q, want not_authorized", sigCross.Error.Code)
 	}
 	sigTap := mcpDecodeDomainError(t, mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-tap", mcpProtocolVersion, "qm_signal_emit", map[string]any{
 		"v": 1, "name": "deploy", "value": "verified",
@@ -3226,12 +3226,12 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 	if sigTap.Error.Code != qmpInvalidRequest {
 		t.Fatalf("/tap/ evidence on signal emit code = %q, want invalid_request", sigTap.Error.Code)
 	}
-	// Coordinator omitting bead fails with -32602.
-	sigCoordNoBead := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "sig-cnobead", mcpProtocolVersion, "qm_signal_emit", map[string]any{
+	// Coordinator omitting task fails with -32602.
+	sigCoordNoTask := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "sig-cnobead", mcpProtocolVersion, "qm_signal_emit", map[string]any{
 		"v": 1, "name": "deploy", "value": "verified",
 	}))
-	if sigCoordNoBead.Error == nil || sigCoordNoBead.Error.Code != mcpErrInvalidParams {
-		t.Fatalf("coordinator qm_signal_emit without bead got %+v, want -32602", sigCoordNoBead.Error)
+	if sigCoordNoTask.Error == nil || sigCoordNoTask.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("coordinator qm_signal_emit without task got %+v, want -32602", sigCoordNoTask.Error)
 	}
 	// Null element in evidence array fails with -32602.
 	sigNullEv := mcpRoundTrip(t, wASrv, mcpTestCallReq(t, "sig-nullev", mcpProtocolVersion, "qm_signal_emit", map[string]any{
@@ -3260,7 +3260,7 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 	if err := json.Unmarshal(lseA1.StructuredContent, &lEnvA); err != nil {
 		t.Fatal(err)
 	}
-	if lEnvA.Outcome != "acquired" || lEnvA.Lease.Fencing != 1 || lEnvA.Lease.Holder.Bead != "work-0142" {
+	if lEnvA.Outcome != "acquired" || lEnvA.Lease.Fencing != 1 || lEnvA.Lease.Holder.Task != "work-0142" {
 		t.Fatalf("unexpected lease acquire: %+v", lEnvA)
 	}
 
@@ -3272,7 +3272,7 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 		t.Fatalf("contended lease code = %q, want lease_held", lseHeld.Error.Code)
 	}
 	if _, hasPurpose := lseHeld.Error.Details["purpose"]; hasPurpose || strings.Contains(lseHeld.Error.Message, "secret-purpose-from-work-0142") {
-		t.Fatalf("lease_held leaked foreign bead purpose: %+v", lseHeld.Error)
+		t.Fatalf("lease_held leaked foreign task purpose: %+v", lseHeld.Error)
 	}
 
 	// Worker B acquires a different resource with the EXACT same literal key "lease-shared-k1" -> zero collision.
@@ -3314,7 +3314,7 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 		t.Fatalf("lease release oracle: foreign=%+v absent=%+v", foreignRel.Error, absentRel.Error)
 	}
 
-	// Cross-bead bead parameter on lease acquire/renew/release refused with not_authorized.
+	// Cross-task task parameter on lease acquire/renew/release refused with not_authorized.
 	for _, tool := range []string{"qm_lease_acquire", "qm_lease_renew", "qm_lease_release"} {
 		args := map[string]any{"v": 1, "bead": "work-0142"}
 		if tool == "qm_lease_acquire" {
@@ -3324,7 +3324,7 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 		}
 		errEnv := mcpDecodeDomainError(t, mcpRoundTrip(t, wBSrv, mcpTestCallReq(t, "cross-"+tool, mcpProtocolVersion, tool, args)))
 		if errEnv.Error.Code != qmpNotAuthorized {
-			t.Fatalf("cross-bead %s code = %q, want not_authorized", tool, errEnv.Error.Code)
+			t.Fatalf("cross-task %s code = %q, want not_authorized", tool, errEnv.Error.Code)
 		}
 	}
 
@@ -3360,7 +3360,7 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 	if err := json.Unmarshal(lseBAcq.StructuredContent, &lEnvB); err != nil {
 		t.Fatal(err)
 	}
-	if lEnvB.Outcome != "acquired" || lEnvB.Lease.Fencing != 2 || lEnvB.Lease.Holder.Bead != "work-0143" {
+	if lEnvB.Outcome != "acquired" || lEnvB.Lease.Fencing != 2 || lEnvB.Lease.Holder.Task != "work-0143" {
 		t.Fatalf("worker B re-acquire unexpected: %+v", lEnvB)
 	}
 
@@ -3395,12 +3395,12 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 		t.Fatalf("overflowing renew mutated lease: got=%+v want=%+v err=%v", stillB, lEnvB.Lease, err)
 	}
 
-	// Coordinator manages leases on explicit bead and requires bead parameter.
-	coordNoBead := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "lse-cnobead", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
+	// Coordinator manages leases on explicit task and requires task parameter.
+	coordNoTask := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "lse-cnobead", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
 		"v": 1, "resource": "iac:coord-test",
 	}))
-	if coordNoBead.Error == nil || coordNoBead.Error.Code != mcpErrInvalidParams {
-		t.Fatalf("coordinator lease acquire without bead got %+v, want -32602", coordNoBead.Error)
+	if coordNoTask.Error == nil || coordNoTask.Error.Code != mcpErrInvalidParams {
+		t.Fatalf("coordinator lease acquire without task got %+v, want -32602", coordNoTask.Error)
 	}
 	coordAcq := mcpDecodeToolCallResult(t, mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "lse-cacq", mcpProtocolVersion, "qm_lease_acquire", map[string]any{
 		"v": 1, "bead": "work-0144", "resource": "iac:coord-test", "ttl_seconds": 300,
@@ -3410,7 +3410,7 @@ func TestMCPSignalEmitAndLeaseWritesRoleScopeIsolationAndIdempotency(t *testing.
 	}
 
 	if len(denied) == 0 {
-		t.Fatal("expected SCOPE_DENIED journal entries for cross-bead signal/lease denials")
+		t.Fatal("expected SCOPE_DENIED journal entries for cross-task signal/lease denials")
 	}
 }
 
@@ -3505,11 +3505,11 @@ func TestMCPReportFriction(t *testing.T) {
 	now := time.Date(2026, 12, 9, 17, 0, 0, 0, time.UTC)
 
 	var deniedEvents []string
-	journalDenied := func(bead, tool, detail string) {
-		deniedEvents = append(deniedEvents, bead+":"+tool+":"+detail)
+	journalDenied := func(task, tool, detail string) {
+		deniedEvents = append(deniedEvents, task+":"+tool+":"+detail)
 	}
 
-	// 1. Read-only worker (investigator) reports friction with secrets -> scrubbed, scoped to own bead, 0600 perms.
+	// 1. Read-only worker (investigator) reports friction with secrets -> scrubbed, scoped to own task, 0600 perms.
 	invSrv := mcpNewTestServer(t, roleInvestigator, defaultConfig(), mcpTestEnvMap(
 		"QUARTERMASTER_BEAD", "work-0142",
 		"QUARTERMASTER_ROLE", roleInvestigator,
@@ -3534,7 +3534,7 @@ func TestMCPReportFriction(t *testing.T) {
 	if err := json.Unmarshal(res.StructuredContent, &frRes); err != nil {
 		t.Fatalf("unmarshal friction result: %v", err)
 	}
-	if frRes.Kind != "friction" || frRes.Record.Bead != "work-0142" || frRes.Record.Role != roleInvestigator || frRes.Record.Source != "mcp" {
+	if frRes.Kind != "friction" || frRes.Record.Task != "work-0142" || frRes.Record.Role != roleInvestigator || frRes.Record.Source != "mcp" {
 		t.Fatalf("unexpected friction result: %+v", frRes)
 	}
 	if !slices.Contains(frRes.Redactions, "secrets") {
@@ -3544,22 +3544,22 @@ func TestMCPReportFriction(t *testing.T) {
 		t.Fatalf("secret leaked in MCP response: %s", res.Content[0].Text)
 	}
 
-	// 2. Worker cross-bead friction report is refused with not_authorized and journals SCOPE_DENIED.
+	// 2. Worker cross-task friction report is refused with not_authorized and journals SCOPE_DENIED.
 	crossResp := mcpRoundTrip(t, invSrv, mcpTestCallReq(t, "fr-cross", mcpProtocolVersion, "qm_report_friction", map[string]any{
 		"v":        1,
 		"category": "tooling",
-		"summary":  "cross-bead attempt",
+		"summary":  "cross-task attempt",
 		"bead":     "work-9999",
 	}))
 	crossErr := mcpDecodeDomainError(t, crossResp)
 	if crossErr.Error.Code != qmpNotAuthorized {
-		t.Fatalf("cross-bead qm_report_friction code = %q, want not_authorized", crossErr.Error.Code)
+		t.Fatalf("cross-task qm_report_friction code = %q, want not_authorized", crossErr.Error.Code)
 	}
 	if len(deniedEvents) != 1 || !strings.Contains(deniedEvents[0], "work-0142:qm_report_friction:") {
 		t.Fatalf("expected SCOPE_DENIED journal event, got %v", deniedEvents)
 	}
 
-	// 3. Coordinator and desk can report friction with or without optional bead.
+	// 3. Coordinator and desk can report friction with or without optional task.
 	coordSrv := mcpNewTestServer(t, mcpProfileCoordinator, defaultConfig(), mcpTestEnvMap(layerEnv, layerExec), func(sc *mcpServerConfig) {
 		sc.StateDir = stateDir
 		sc.Now = func() time.Time { return now.Add(time.Minute) }
@@ -3576,7 +3576,7 @@ func TestMCPReportFriction(t *testing.T) {
 	if err := json.Unmarshal(coordRes.StructuredContent, &coordFr); err != nil {
 		t.Fatal(err)
 	}
-	if coordFr.Record.Role != mcpProfileCoordinator || coordFr.Record.Bead != "" {
+	if coordFr.Record.Role != mcpProfileCoordinator || coordFr.Record.Task != "" {
 		t.Fatalf("unexpected coordinator friction record: %+v", coordFr.Record)
 	}
 
@@ -3597,7 +3597,7 @@ func TestMCPReportFriction(t *testing.T) {
 	if err := json.Unmarshal(deskRes.StructuredContent, &deskFr); err != nil {
 		t.Fatal(err)
 	}
-	if deskFr.Record.Role != mcpProfileDesk || deskFr.Record.Bead != "work-0143" {
+	if deskFr.Record.Role != mcpProfileDesk || deskFr.Record.Task != "work-0143" {
 		t.Fatalf("unexpected desk friction record: %+v", deskFr.Record)
 	}
 
@@ -3624,14 +3624,14 @@ func TestMCPReportFriction(t *testing.T) {
 		})
 	}
 
-	// 5. Domain validation errors: invalid category, invalid bead, pure-secret summary, state dir mismatch.
+	// 5. Domain validation errors: invalid category, invalid task, pure-secret summary, state dir mismatch.
 	for _, tc := range []struct {
 		name     string
 		args     map[string]any
 		wantCode qmpCode
 	}{
 		{"invalid category", map[string]any{"category": "bogus", "summary": "something"}, qmpInvalidRequest},
-		{"invalid bead", map[string]any{"category": "env", "summary": "something", "bead": "bad bead!"}, qmpInvalidRequest},
+		{"invalid task", map[string]any{"category": "env", "summary": "something", "bead": "bad task!"}, qmpInvalidRequest},
 		{"pure-secret summary", map[string]any{"category": "env", "summary": "ghp" + "_puresecret1234567890"}, qmpInvalidRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3643,7 +3643,7 @@ func TestMCPReportFriction(t *testing.T) {
 	}
 
 	// Verify persisted friction.jsonl contains exactly the 3 valid records, 0600 perms, and zero secrets.
-	// Also verify mutating worker (implementer) with explicit matching bead and state_dir mismatch fail-closed.
+	// Also verify mutating worker (implementer) with explicit matching task and state_dir mismatch fail-closed.
 	implSrv := mcpNewTestServer(t, roleImplementer, defaultConfig(), mcpTestEnvMap(
 		"QUARTERMASTER_BEAD", "work-0144",
 	), func(sc *mcpServerConfig) {
@@ -3709,12 +3709,12 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 	cfg.Tap.Enabled = true
 
 	store := newFakeCardStore(
-		Bead{
+		Task{
 			ID:     "work-0143",
 			Status: StatusNeedsMe,
 			Notes:  "RUN: kubectl apply -f staging.yaml\nNeeds human confirmation",
 		},
-		Bead{
+		Task{
 			ID:     "work-0142",
 			Status: StatusNeedsMe,
 			Notes:  "RUN: aws iam update-role\nForeign obligation",
@@ -3737,38 +3737,38 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		t.Fatalf("seed card work-0142: %v", err)
 	}
 	// Preserve pending RUN: notes on work-0143 after card ask appended QUESTION:.
-	b143 := store.beads["work-0143"]
+	b143 := store.tasks["work-0143"]
 	b143.Notes += "\nRUN: kubectl apply -f staging.yaml\n"
-	store.beads["work-0143"] = b143
+	store.tasks["work-0143"] = b143
 
-	actor143 := qmpActor{Kind: qmpKindWorker, Bead: "work-0143"}
-	actor142 := qmpActor{Kind: qmpKindWorker, Bead: "work-0142"}
+	actor143 := qmpActor{Kind: qmpKindWorker, Task: "work-0143"}
+	actor142 := qmpActor{Kind: qmpKindWorker, Task: "work-0142"}
 	if _, _, err := emitSignal(signalEmitRequest{
-		V: qmpVersion, Bead: "work-0143", Name: "build", Value: "running",
+		V: qmpVersion, Task: "work-0143", Name: "build", Value: "running",
 		Source: signalAsserted, Note: "first http://control-host.example.ts.net:8642/tap/tok0",
 	}, &actor143, fixedNow); err != nil {
 		t.Fatalf("emitSignal work-0143 #1: %v", err)
 	}
 	if _, _, err := emitSignal(signalEmitRequest{
-		V: qmpVersion, Bead: "work-0143", Name: "build", Value: "green",
+		V: qmpVersion, Task: "work-0143", Name: "build", Value: "green",
 		Source: signalAsserted, Note: "ok http://control-host.example.ts.net:8642/tap/tok1",
 	}, &actor143, fixedNow.Add(time.Minute)); err != nil {
 		t.Fatalf("emitSignal work-0143 #2: %v", err)
 	}
 	if _, _, err := emitSignal(signalEmitRequest{
-		V: qmpVersion, Bead: "work-0142", Name: "build", Value: "red",
+		V: qmpVersion, Task: "work-0142", Name: "build", Value: "red",
 		Source: signalAsserted, Note: "foreign signal",
 	}, &actor142, fixedNow); err != nil {
 		t.Fatalf("emitSignal work-0142: %v", err)
 	}
 	if _, err := acquireLease(leaseAcquireRequest{
-		V: qmpVersion, Resource: "iac:staging", Bead: "work-0143", TTLSeconds: 1800,
+		V: qmpVersion, Resource: "iac:staging", Task: "work-0143", TTLSeconds: 1800,
 		Purpose: "apply http://control-host.example.ts.net:8642/tap/tok2",
 	}, &actor143, fixedNow); err != nil {
 		t.Fatalf("acquireLease work-0143: %v", err)
 	}
 	if _, err := acquireLease(leaseAcquireRequest{
-		V: qmpVersion, Resource: "iac:prod", Bead: "work-0142", TTLSeconds: 1800,
+		V: qmpVersion, Resource: "iac:prod", Task: "work-0142", TTLSeconds: 1800,
 		Purpose: "foreign lease",
 	}, &actor142, fixedNow); err != nil {
 		t.Fatalf("acquireLease work-0142: %v", err)
@@ -3782,12 +3782,12 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		sc.InstallationLineage = "inst-local-0000000000000001"
 		sc.Now = func() time.Time { return fixedNow }
 		sc.CardEnv = store.env()
-		sc.BeadShow = store.env().show
-		sc.BeadList = func() ([]Bead, error) {
-			return []Bead{store.beads["work-0143"], store.beads["work-0142"]}, nil
+		sc.TaskShow = store.env().show
+		sc.TaskList = func() ([]Task, error) {
+			return []Task{store.tasks["work-0143"], store.tasks["work-0142"]}, nil
 		}
-		sc.JournalScopeDenied = func(bead, tool, detail string) {
-			denied = append(denied, bead+":"+tool+":"+detail)
+		sc.JournalScopeDenied = func(task, tool, detail string) {
+			denied = append(denied, task+":"+tool+":"+detail)
 		}
 		sc.Recheck = func(context.Context, mcpProfile) error {
 			if revoked {
@@ -3801,9 +3801,9 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		sc.InstallationLineage = "inst-local-0000000000000001"
 		sc.Now = func() time.Time { return fixedNow }
 		sc.CardEnv = store.env()
-		sc.BeadShow = store.env().show
-		sc.BeadList = func() ([]Bead, error) {
-			return []Bead{store.beads["work-0143"], store.beads["work-0142"]}, nil
+		sc.TaskShow = store.env().show
+		sc.TaskList = func() ([]Task, error) {
+			return []Task{store.tasks["work-0143"], store.tasks["work-0142"]}, nil
 		}
 	})
 	deskSrv := mcpNewTestServer(t, mcpProfileDesk, cfg, mcpTestEnvMap(layerEnv, layerDesk), func(sc *mcpServerConfig) {
@@ -3811,9 +3811,9 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		sc.InstallationLineage = "inst-local-0000000000000001"
 		sc.Now = func() time.Time { return fixedNow }
 		sc.CardEnv = store.env()
-		sc.BeadShow = store.env().show
-		sc.BeadList = func() ([]Bead, error) {
-			return []Bead{store.beads["work-0143"], store.beads["work-0142"]}, nil
+		sc.TaskShow = store.env().show
+		sc.TaskList = func() ([]Task, error) {
+			return []Task{store.tasks["work-0143"], store.tasks["work-0142"]}, nil
 		}
 	})
 
@@ -3861,7 +3861,7 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 			legacyArgs: map[string]any{"v": 1},
 		},
 		{
-			name:       "desk decision get explicit bead",
+			name:       "desk decision get explicit task",
 			srv:        deskSrv,
 			queryArgs:  map[string]any{"v": 1, "kind": "decision", "bead": "work-0142"},
 			legacyTool: "qm_decision_get",
@@ -3957,7 +3957,7 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		t.Fatalf("worker qm_query lease list leaked foreign lease: %s", wLeaseList.Content[0].Text)
 	}
 
-	// 2. Worker cross-bead isolation across every kind (uniform not_found for point lookups, not_authorized for list filters)
+	// 2. Worker cross-task isolation across every kind (uniform not_found for point lookups, not_authorized for list filters)
 	//    and SCOPE_DENIED journaling attributed to qm_query.
 	denied = nil
 	crossCases := []struct {
@@ -3998,7 +3998,7 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		t.Fatalf("qm_query lease not_found oracle: foreign=%+v absent=%+v", foreignLeaseErr.Error, absentLeaseErr.Error)
 	}
 
-	// 3. Protocol rejections (-32602): missing kind, fleet missing required bead, mutually exclusive signal params,
+	// 3. Protocol rejections (-32602): missing kind, fleet missing required task, mutually exclusive signal params,
 	//    unknown/case-variant fields, spoofed privilege fields, forbidden argv fields, null values.
 	protoBad := []struct {
 		name string
@@ -4006,11 +4006,11 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		args map[string]any
 	}{
 		{"missing kind", wSrv, map[string]any{"v": 1}},
-		{"fleet decision missing bead", coordSrv, map[string]any{"v": 1, "kind": "decision"}},
-		{"fleet signal by name missing bead", deskSrv, map[string]any{"v": 1, "kind": "signal", "name": "build"}},
+		{"fleet decision missing task", coordSrv, map[string]any{"v": 1, "kind": "decision"}},
+		{"fleet signal by name missing task", deskSrv, map[string]any{"v": 1, "kind": "signal", "name": "build"}},
 		{"signal history without signal or name", wSrv, map[string]any{"v": 1, "kind": "signal", "history": true}},
 		{"signal combined with name", wSrv, map[string]any{"v": 1, "kind": "signal", "signal": "work-0143/build", "name": "build"}},
-		{"signal combined with bead", wSrv, map[string]any{"v": 1, "kind": "signal", "signal": "work-0143/build", "bead": "work-0143"}},
+		{"signal combined with task", wSrv, map[string]any{"v": 1, "kind": "signal", "signal": "work-0143/build", "bead": "work-0143"}},
 		{"unknown field", wSrv, map[string]any{"v": 1, "kind": "run", "bogus": true}},
 		{"case-variant Kind", wSrv, map[string]any{"v": 1, "Kind": "run"}},
 		{"case-variant Run_ID", wSrv, map[string]any{"v": 1, "kind": "run", "Run_ID": "run-g-112233445566"}},
@@ -4040,7 +4040,7 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		{"uppercase kind RUN", map[string]any{"v": 1, "kind": "RUN"}, qmpInvalidRequest},
 		{"empty kind", map[string]any{"v": 1, "kind": ""}, qmpInvalidRequest},
 		{"run_id combined with limit", map[string]any{"v": 1, "kind": "run", "run_id": "run-g-112233445566", "limit": 5}, qmpInvalidRequest},
-		{"run_id combined with bead", map[string]any{"v": 1, "kind": "run", "run_id": "run-g-112233445566", "bead": "work-0143"}, qmpInvalidRequest},
+		{"run_id combined with task", map[string]any{"v": 1, "kind": "run", "run_id": "run-g-112233445566", "bead": "work-0143"}, qmpInvalidRequest},
 		{"empty run_id does not fall back to list", map[string]any{"v": 1, "kind": "run", "run_id": ""}, qmpInvalidRequest},
 		{"bare legacy dlg id rejected", map[string]any{"v": 1, "kind": "run", "run_id": "dlg-112233445566"}, qmpInvalidRequest},
 		{"run with lease resource", map[string]any{"v": 1, "kind": "run", "resource": "iac:staging"}, qmpInvalidRequest},
@@ -4050,7 +4050,7 @@ func TestMCPQueryConsolidatedParityIsolationAndValidation(t *testing.T) {
 		{"empty signal does not fall back to list", map[string]any{"v": 1, "kind": "signal", "signal": ""}, qmpInvalidRequest},
 		{"empty name does not fall back to list", map[string]any{"v": 1, "kind": "signal", "name": ""}, qmpInvalidRequest},
 		{"empty resource does not fall back to list", map[string]any{"v": 1, "kind": "lease", "resource": ""}, qmpInvalidRequest},
-		{"lease with bead", map[string]any{"v": 1, "kind": "lease", "bead": "work-0143"}, qmpInvalidRequest},
+		{"lease with task", map[string]any{"v": 1, "kind": "lease", "bead": "work-0143"}, qmpInvalidRequest},
 	}
 	for _, tc := range domainBad {
 		t.Run("domain_"+tc.name, func(t *testing.T) {
@@ -4135,7 +4135,7 @@ func TestMCPReadOnlyLookupAliasesStrictSchemaAndNoEscalation(t *testing.T) {
 	noQueryProfile := mcpProfile{
 		Name:         roleInvestigator,
 		Kind:         mcpProfileKindWorker,
-		BeadScope:    "work-0142",
+		TaskScope:    "work-0142",
 		PrincipalID:  "mcp:worker:investigator:work-0142",
 		Projection:   WorkProjectionAgent,
 		AllowedTools: []string{"qm_events_poll"},

@@ -665,11 +665,11 @@ func TestMsgSteerSocketDegrades(t *testing.T) {
 
 	t.Run("not in progress", func(t *testing.T) {
 		f := newMsgFixture(t)
-		f.bead.Status = "blocked"
+		f.task.Status = "blocked"
 		f.piWorker("working")
 		w := startSteerPiWorker(t, "b-1", "refuse")
 		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
-		if err != nil || !strings.HasPrefix(out, "not interrupting: steering needs an in_progress bead and b-1 is blocked; it goes next_turn instead\nheld: ") {
+		if err != nil || !strings.HasPrefix(out, "not interrupting: steering needs an in_progress task and b-1 is blocked; it goes next_turn instead\nheld: ") {
 			t.Fatalf("tell: %q, %v", out, err)
 		}
 		if len(f.checks) != 0 || len(w.modes()) != 0 {

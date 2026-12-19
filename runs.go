@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Run is a GitHub Actions run a bead's notes point at: the deploy, canary or
+// Run is a GitHub Actions run a task's notes point at: the deploy, canary or
 // provision that follows a merge.
 type Run struct {
 	ID         int64  `json:"databaseId"`
@@ -68,7 +68,7 @@ func isRunGoneErr(err error) bool {
 
 var runURL = regexp.MustCompile(`https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/(\d+)`)
 
-// NotedRuns returns the Actions runs a bead's notes mention, without any
+// NotedRuns returns the Actions runs a task's notes mention, without any
 // /job or /attempts suffix, ordered by latest mention and capped to the ones
 // the ticker follows.
 func NotedRuns(notes string) []string {
@@ -94,14 +94,14 @@ func (g GH) RunView(repo, id string) (Run, error) {
 	return r, json.Unmarshal(out, &r)
 }
 
-func (t Ticker) refreshRuns(st *TickerState, active []Bead) {
+func (t Ticker) refreshRuns(st *TickerState, active []Task) {
 	t.refreshRunsFor(st, active, active)
 }
 
-// refreshRunsFor updates Actions runs for active beads while preserving
+// refreshRunsFor updates Actions runs for active tasks while preserving
 // previously recorded run states (such as gone/completed runs from orphan
-// finish checks) for other non-closed beads in all.
-func (t Ticker) refreshRunsFor(st *TickerState, active, all []Bead) {
+// finish checks) for other non-closed tasks in all.
+func (t Ticker) refreshRunsFor(st *TickerState, active, all []Task) {
 	runs, backoff := nextRunsAt(st.Runs, st.RunBackoff, active, t.clock(), t.gh.RunView, t.log.Printf)
 	activeIDs := make(map[string]bool, len(active))
 	activeRunKeys := map[string]bool{}
@@ -147,18 +147,18 @@ func (t Ticker) refreshRunsFor(st *TickerState, active, all []Bead) {
 // completed, so it is not followed again, and neither succeeded nor failed.
 const runGone = "gone"
 
-// nextRuns looks up each run the active beads' notes mention. A run already
+// nextRuns looks up each run the active tasks' notes mention. A run already
 // recorded as completed is kept without asking GitHub again, unless it failed,
 // since a rerun reuses its id (polled with bounded exponential backoff); a run
 // GitHub answers 404/410 for (deleted by retention) is recorded as gone.
-func nextRuns(prev map[string][]Run, active []Bead, view func(repo, id string) (Run, error), logf func(string, ...any)) map[string][]Run {
+func nextRuns(prev map[string][]Run, active []Task, view func(repo, id string) (Run, error), logf func(string, ...any)) map[string][]Run {
 	runs, _ := nextRunsAt(prev, nil, active, time.Now(), view, logf)
 	return runs
 }
 
-func nextRunsAt(prev map[string][]Run, prevBackoff map[string]RunBackoff, active []Bead, now time.Time, view func(repo, id string) (Run, error), logf func(string, ...any)) (map[string][]Run, map[string]RunBackoff) {
+func nextRunsAt(prev map[string][]Run, prevBackoff map[string]RunBackoff, active []Task, now time.Time, view func(repo, id string) (Run, error), logf func(string, ...any)) (map[string][]Run, map[string]RunBackoff) {
 	type ref struct {
-		bead string
+		task string
 		url  string
 		repo string
 		id   string
@@ -179,7 +179,7 @@ func nextRunsAt(prev map[string][]Run, prevBackoff map[string]RunBackoff, active
 				old = &cp
 			}
 			refs = append(refs, ref{
-				bead: b.ID,
+				task: b.ID,
 				url:  u,
 				repo: m[1],
 				id:   m[2],
@@ -293,7 +293,7 @@ func nextRunsAt(prev map[string][]Run, prevBackoff map[string]RunBackoff, active
 	runs := map[string][]Run{}
 	for i, r := range found {
 		if r != nil {
-			runs[refs[i].bead] = append(runs[refs[i].bead], *r)
+			runs[refs[i].task] = append(runs[refs[i].task], *r)
 		}
 	}
 	return runs, backoff

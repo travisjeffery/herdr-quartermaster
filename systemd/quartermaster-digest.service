@@ -1,7 +1,7 @@
 # Installed by `quartermaster digest install`, which also writes a drop-in
 # (quartermaster-digest.service.d/quartermaster.conf) with PATH.
 [Unit]
-Description=quartermaster: digest of every open bead
+Description=quartermaster: digest of every open task
 Documentation=https://github.com/travisjeffery/herdr-quartermaster#hourly-digest
 After=graphical-session.target
 

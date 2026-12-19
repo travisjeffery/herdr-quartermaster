@@ -910,7 +910,7 @@ func TestGHHTTPBatchingPartialFallbackAndTickerParallelPolling(t *testing.T) {
 	cfg.BranchPrefix = "topic/"
 	cfg.Repos = map[string]string{}
 	var ghRepos []string
-	var active []Bead
+	var active []Task
 	for n := range 10 {
 		name := fmt.Sprintf("repo-%02d", n)
 		dir := initTestGitRepo(t, fmt.Sprintf("git@github.com:acme/%s.git", name))
@@ -919,7 +919,7 @@ func TestGHHTTPBatchingPartialFallbackAndTickerParallelPolling(t *testing.T) {
 		}
 		cfg.Repos[name] = dir
 		ghRepos = append(ghRepos, dir)
-		active = append(active, Bead{
+		active = append(active, Task{
 			ID:     fmt.Sprintf("task-%02d", n),
 			Title:  "Work " + name,
 			Status: StatusInProgress,
@@ -1082,13 +1082,13 @@ func TestGHTransportSelectionAndCLIFallback(t *testing.T) {
 	})
 }
 
-func TestRunsBackoffDedupAndOpenBeadRetention(t *testing.T) {
+func TestRunsBackoffDedupAndOpenTaskRetention(t *testing.T) {
 	t.Parallel()
 	const base = "https://github.com/acme/app/actions/runs/"
 	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 
 	t.Run("failed runs back off exponentially and reset on rerun", func(t *testing.T) {
-		b := Bead{ID: "task-1", Notes: "Run: " + base + "100"}
+		b := Task{ID: "task-1", Notes: "Run: " + base + "100"}
 		state := "failed"
 		calls := 0
 		view := func(repo, id string) (Run, error) {
@@ -1100,59 +1100,59 @@ func TestRunsBackoffDedupAndOpenBeadRetention(t *testing.T) {
 		}
 
 		// Initial discovery: polled once, scheduled next poll in +2m (PollCount=1).
-		runs, bo := nextRunsAt(nil, nil, []Bead{b}, t0, view, func(string, ...any) {})
+		runs, bo := nextRunsAt(nil, nil, []Task{b}, t0, view, func(string, ...any) {})
 		if calls != 1 || len(runs[b.ID]) != 1 || runs[b.ID][0].PollCount != 1 || !runs[b.ID][0].NextPollAt.Equal(t0.Add(2*time.Minute)) {
 			t.Fatalf("tick 0: calls=%d runs=%+v", calls, runs[b.ID])
 		}
 
 		// +1m: skipped (backoff active)
-		runs, bo = nextRunsAt(runs, bo, []Bead{b}, t0.Add(time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b}, t0.Add(time.Minute), view, func(string, ...any) {})
 		if calls != 1 {
 			t.Fatalf("+1m should skip failed run, calls=%d", calls)
 		}
 
 		// +2m: polled (still failed -> PollCount=2, +4m backoff -> t0+6m)
-		runs, bo = nextRunsAt(runs, bo, []Bead{b}, t0.Add(2*time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b}, t0.Add(2*time.Minute), view, func(string, ...any) {})
 		if calls != 2 || runs[b.ID][0].PollCount != 2 || !runs[b.ID][0].NextPollAt.Equal(t0.Add(6*time.Minute)) {
 			t.Fatalf("+2m: calls=%d runs=%+v", calls, runs[b.ID])
 		}
 
 		// +5m: skipped
-		runs, bo = nextRunsAt(runs, bo, []Bead{b}, t0.Add(5*time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b}, t0.Add(5*time.Minute), view, func(string, ...any) {})
 		if calls != 2 {
 			t.Fatalf("+5m should skip failed run, calls=%d", calls)
 		}
 
 		// +6m -> PollCount=3 (+8m -> t0+14m); +14m -> PollCount=4 (+15m cap -> t0+29m); +29m -> still capped at +15m
-		runs, bo = nextRunsAt(runs, bo, []Bead{b}, t0.Add(6*time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b}, t0.Add(6*time.Minute), view, func(string, ...any) {})
 		if calls != 3 || !runs[b.ID][0].NextPollAt.Equal(t0.Add(14*time.Minute)) {
 			t.Fatalf("+6m: calls=%d runs=%+v", calls, runs[b.ID])
 		}
-		runs, bo = nextRunsAt(runs, bo, []Bead{b}, t0.Add(14*time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b}, t0.Add(14*time.Minute), view, func(string, ...any) {})
 		if calls != 4 || !runs[b.ID][0].NextPollAt.Equal(t0.Add(29*time.Minute)) {
 			t.Fatalf("+14m: calls=%d runs=%+v", calls, runs[b.ID])
 		}
-		runs, bo = nextRunsAt(runs, bo, []Bead{b}, t0.Add(29*time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b}, t0.Add(29*time.Minute), view, func(string, ...any) {})
 		if calls != 5 || !runs[b.ID][0].NextPollAt.Equal(t0.Add(44*time.Minute)) {
 			t.Fatalf("+29m cap: calls=%d runs=%+v", calls, runs[b.ID])
 		}
 
 		// Rerun starts: detected at next due poll and resets backoff immediately.
 		state = "in_progress"
-		runs, bo = nextRunsAt(runs, bo, []Bead{b}, t0.Add(44*time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b}, t0.Add(44*time.Minute), view, func(string, ...any) {})
 		if calls != 6 || runs[b.ID][0].Status != "in_progress" || runs[b.ID][0].PollCount != 0 || !runs[b.ID][0].NextPollAt.IsZero() {
 			t.Fatalf("rerun reset: calls=%d runs=%+v", calls, runs[b.ID])
 		}
 		// Subsequent tick polls in-progress run immediately again.
-		runs, _ = nextRunsAt(runs, bo, []Bead{b}, t0.Add(45*time.Minute), view, func(string, ...any) {})
+		runs, _ = nextRunsAt(runs, bo, []Task{b}, t0.Add(45*time.Minute), view, func(string, ...any) {})
 		if calls != 7 {
 			t.Fatalf("in_progress run should poll every tick, calls=%d", calls)
 		}
 	})
 
 	t.Run("erroring uncached runs back off, 410 marks gone, and shared URLs dedup", func(t *testing.T) {
-		b1 := Bead{ID: "task-a", Notes: "Run: " + base + "200\nRun: " + base + "300"}
-		b2 := Bead{ID: "task-b", Notes: "Run: " + base + "200"}
+		b1 := Task{ID: "task-a", Notes: "Run: " + base + "200\nRun: " + base + "300"}
+		b2 := Task{ID: "task-b", Notes: "Run: " + base + "200"}
 		var mu sync.Mutex
 		counts := map[string]int{}
 		errMode := true
@@ -1169,7 +1169,7 @@ func TestRunsBackoffDedupAndOpenBeadRetention(t *testing.T) {
 			return Run{ID: 200, Repo: repo, URL: base + id, Status: "completed", Conclusion: "success"}, nil
 		}
 
-		runs, bo := nextRunsAt(nil, nil, []Bead{b1, b2}, t0, view, func(string, ...any) {})
+		runs, bo := nextRunsAt(nil, nil, []Task{b1, b2}, t0, view, func(string, ...any) {})
 		if counts["200"] != 1 {
 			t.Fatalf("shared run 200 should be deduplicated to 1 call, got %d", counts["200"])
 		}
@@ -1181,14 +1181,14 @@ func TestRunsBackoffDedupAndOpenBeadRetention(t *testing.T) {
 		}
 
 		// +1m: run 200 is backed off, run 300 is gone -> 0 API calls.
-		runs, bo = nextRunsAt(runs, bo, []Bead{b1, b2}, t0.Add(time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b1, b2}, t0.Add(time.Minute), view, func(string, ...any) {})
 		if counts["200"] != 1 || counts["300"] != 1 {
 			t.Fatalf("+1m expected 0 new calls, got counts=%+v", counts)
 		}
 
-		// +2m: run 200 succeeds and clears backoff for both beads.
+		// +2m: run 200 succeeds and clears backoff for both tasks.
 		errMode = false
-		runs, bo = nextRunsAt(runs, bo, []Bead{b1, b2}, t0.Add(2*time.Minute), view, func(string, ...any) {})
+		runs, bo = nextRunsAt(runs, bo, []Task{b1, b2}, t0.Add(2*time.Minute), view, func(string, ...any) {})
 		if counts["200"] != 2 || len(bo) != 0 {
 			t.Fatalf("+2m recovery: counts=%+v bo=%+v", counts, bo)
 		}
@@ -1197,7 +1197,7 @@ func TestRunsBackoffDedupAndOpenBeadRetention(t *testing.T) {
 		}
 	})
 
-	t.Run("refreshRunsFor preserves open-bead gone runs while non-closed and prunes closed beads", func(t *testing.T) {
+	t.Run("refreshRunsFor preserves open-task gone runs while non-closed and prunes closed tasks", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 		}))
@@ -1209,11 +1209,11 @@ func TestRunsBackoffDedupAndOpenBeadRetention(t *testing.T) {
 			log: log.New(io.Discard, "", 0),
 			now: func() time.Time { return t0 },
 		}
-		openBead := Bead{ID: "task-open", Status: StatusOpen, Notes: "Run: " + base + "777"}
-		activeBead := Bead{ID: "task-active", Status: StatusInProgress, Notes: "Run: " + base + "888"}
+		openTask := Task{ID: "task-open", Status: StatusOpen, Notes: "Run: " + base + "777"}
+		activeTask := Task{ID: "task-active", Status: StatusInProgress, Notes: "Run: " + base + "888"}
 		st := TickerState{
 			Runs: map[string][]Run{
-				openBead.ID: {{ID: 777, Repo: "acme/app", URL: base + "777", Status: "completed", Conclusion: runGone}},
+				openTask.ID: {{ID: 777, Repo: "acme/app", URL: base + "777", Status: "completed", Conclusion: runGone}},
 				"closed-1":  {{ID: 999, Repo: "acme/app", URL: base + "999", Status: "completed", Conclusion: runGone}},
 			},
 			RunBackoff: map[string]RunBackoff{
@@ -1221,22 +1221,22 @@ func TestRunsBackoffDedupAndOpenBeadRetention(t *testing.T) {
 			},
 		}
 
-		tk.refreshRunsFor(&st, []Bead{activeBead}, []Bead{openBead, activeBead})
+		tk.refreshRunsFor(&st, []Task{activeTask}, []Task{openTask, activeTask})
 
-		if _, ok := st.Runs[openBead.ID]; !ok {
-			t.Fatal("open bead's gone run must be preserved across refreshRunsFor")
+		if _, ok := st.Runs[openTask.ID]; !ok {
+			t.Fatal("open task's gone run must be preserved across refreshRunsFor")
 		}
 		if _, ok := st.Runs["closed-1"]; ok {
-			t.Fatal("closed bead's run should be pruned from st.Runs")
+			t.Fatal("closed task's run should be pruned from st.Runs")
 		}
-		if got := st.Runs[activeBead.ID]; len(got) != 1 || got[0].Conclusion != runGone {
-			t.Fatalf("active bead 404 run should be recorded gone, got %+v", got)
+		if got := st.Runs[activeTask.ID]; len(got) != 1 || got[0].Conclusion != runGone {
+			t.Fatalf("active task 404 run should be recorded gone, got %+v", got)
 		}
 		if len(st.RunBackoff) != 0 {
-			t.Fatalf("expected active bead's recovered/gone run backoff to clear, got %+v", st.RunBackoff)
+			t.Fatalf("expected active task's recovered/gone run backoff to clear, got %+v", st.RunBackoff)
 		}
-		if !slices.Equal([]string{st.Runs[openBead.ID][0].Conclusion}, []string{runGone}) {
-			t.Fatalf("unexpected open bead run state: %+v", st.Runs[openBead.ID])
+		if !slices.Equal([]string{st.Runs[openTask.ID][0].Conclusion}, []string{runGone}) {
+			t.Fatalf("unexpected open task run state: %+v", st.Runs[openTask.ID])
 		}
 	})
 }

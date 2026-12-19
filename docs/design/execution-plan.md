@@ -2,7 +2,7 @@
 
 Status: **accepted** (2026-11-08); P1 in progress: the IR, digest and
 `quartermaster plan check|approve|status` are in (`plan.go`), and so is the
-executor daemon with per-bead sockets, durable steps and resume
+executor daemon with per-task sockets, durable steps and resume
 (`executor.go`, `plan run|resume`, `quartermaster executor`), and the `gh`
 shim with merges through the executor (`shim.go`, `merge.go`,
 `quartermaster run`), and IaC applies from a clean checkout of the commit
@@ -107,7 +107,7 @@ What this says:
 ```go
 // A Plan is what a worker proposes and the executor checks, approves and runs.
 type Plan struct {
-	Bead   string // the bead it serves; the dial level comes from it
+	Task   string // the task it serves; the dial level comes from it
 	Actor  string // worker or coordinator, and its pane
 	Source string // how it arrived: shim, mcp, hook, cli
 	Steps  []Step
@@ -179,7 +179,7 @@ changes:
 2. Classify it: `actionClass`/`targetClass` for the op and target, and for
    `iac.apply`, the executor's own preview through `checkPlan`/`classify`
    from `gate.go`. The plan's class is its highest step's.
-3. Compare it with the bead's effective level (`Config.beadLevel`) and the
+3. Compare it with the task's effective level (`Config.taskLevel`) and the
    budgets (`budgetSpent`). It passes if the class is at most the level,
    exactly the existing `autonomy check`.
 4. Record a `check` journal record with the digest.
@@ -195,8 +195,8 @@ step.
 
 The executor is part of the `quartermaster` binary, run as `quartermaster
 executor` under its own systemd user unit next to the ticker, and it
-listens on a Unix socket. It runs one plan per bead at a time, and plans for
-different beads in parallel.
+listens on a Unix socket. It runs one plan per task at a time, and plans for
+different tasks in parallel.
 
 **State** lives in the state dir: `plans/<digest>/plan.json` (immutable) and
 `plans/<digest>/events.jsonl` (append-only, fsynced), mirrored into
@@ -245,9 +245,9 @@ path, and that is worth having on its own.
 | Codex, Muse | The shim alone. Their own pre-tool mechanisms, where they have them, can take the same preview hook later |
 | The coordinator | Its existing enforced commands (`dispatch`, `answer`, ...) stay as they are. It submits no plans of its own in v1 |
 
-**Who is calling.** A request has to name its bead. The executor shouldn't
+**Who is calling.** A request has to name its task. The executor shouldn't
 trust an environment variable the agent controls, so each worker gets
-**its own socket** (`run/<bead>.sock`), created by `dispatch` and mounted
+**its own socket** (`run/<task>.sock`), created by `dispatch` and mounted
 or placed only where that worker can reach it. The socket a request arrives
 on is its identity. On the same Unix user that is still forgeable, and the
 custody stages below say when it stops being.
@@ -288,7 +288,7 @@ When an op family becomes enforced, `autonomy level` and the board change
 | [`mvdan.cc/sh`](https://github.com/mvdan/sh) (`shfmt`'s parser and interpreter, in Go) | Parses bash to an AST; `interp` executes it | **Adopt** for the hook's preview in phase 4. It's Go, so there's no FFI. Don't use `interp` as the executor: argv-level interposition makes it unnecessary |
 | [just-bash](https://github.com/vercel-labs/just-bash) (TypeScript) | An emulated bash with a virtual filesystem for untrusted agent scripts | Not adopted: it's in the wrong language, and the problem here is credentials, not containing reads |
 | Code mode ([Cloudflare](https://blog.cloudflare.com/code-mode/)), isolate REPLs (QuickJS, `isolated-vm`) | The model writes TypeScript against typed bindings in an isolate with no network. Credentials live in the bindings, outside the sandbox | **Same idea as the custody split**, applied to a CLI-shaped harness instead. Not adopted: workers already have a REPL (bash plus the filesystem), so there's nothing to replace |
-| [CaMeL](https://arxiv.org/abs/2503.18813) (prompt injection defeated by design) | A restricted interpreter that tracks where each value came from, so a policy can refuse a tool call whose arguments came from untrusted data | Later, maybe. The plan records `Source` and the bead; tracking taint per argument needs the interpreter this design avoids. The dial's "task bounds the dial" rule stays the advisory defence |
+| [CaMeL](https://arxiv.org/abs/2503.18813) (prompt injection defeated by design) | A restricted interpreter that tracks where each value came from, so a policy can refuse a tool call whose arguments came from untrusted data | Later, maybe. The plan records `Source` and the task; tracking taint per argument needs the interpreter this design avoids. The dial's "task bounds the dial" rule stays the advisory defence |
 | Temporal, Restate | Durable execution services | Not adopted: they mean running a cluster, for one machine with tens of short plans a day |
 | [DBOS Transact for Go](https://github.com/dbos-inc/dbos-transact-golang) | A durable workflow library, checkpointing to Postgres and, in recent releases, SQLite | **Revisit** if plans grow long-running timers (multi-day staged rollouts). Today's plans are data of 1–5 steps, so a step table and an event log are about 200 lines, and a workflow-as-code library fits them poorly |
 | OPA/Rego, Cedar (`cedar-go`) | Policy languages | Not now: the policy is a class lookup that already exists in Go (`actionClasses`, `targetClass`, `classify`). Revisit if per-repo or per-target rules multiply |
@@ -308,7 +308,7 @@ mechanisms and `mvdan.cc/sh`.
 | Phase | What | Size | Value on its own |
 |---|---|---|---|
 | P0 | The census above, committed as `scripts/census.py`, rerunnable | Done in this PR; about 60 lines | Picks the v1 op set from data |
-| **P1 (v1)** | `Plan`/`Step`, digest, op table for `github.pr.merge`/`automerge` and `iac.apply` (Pulumi, OpenTofu); `plan check|approve|status|resume`; `quartermaster executor` with per-bead sockets, intent/outcome events, probes and resume; the `gh`/`pulumi`/`tofu` shims placed by `dispatch` (anything not in the table passes through to the real binary); journal and digest integration | About 1,800 lines of Go with tests; 4 PRs (IR and check, executor and durability, shims and dispatch, IaC apply) | Every merge and apply on one checked, journaled, resumable path, with applies from a clean `rev` instead of the agent's worktree. Still advisory (S1) |
+| **P1 (v1)** | `Plan`/`Step`, digest, op table for `github.pr.merge`/`automerge` and `iac.apply` (Pulumi, OpenTofu); `plan check|approve|status|resume`; `quartermaster executor` with per-task sockets, intent/outcome events, probes and resume; the `gh`/`pulumi`/`tofu` shims placed by `dispatch` (anything not in the table passes through to the real binary); journal and digest integration | About 1,800 lines of Go with tests; 4 PRs (IR and check, executor and durability, shims and dispatch, IaC apply) | Every merge and apply on one checked, journaled, resumable path, with applies from a clean `rev` instead of the agent's worktree. Still advisory (S1) |
 | P2 | Custody for GitHub and cloud (S2): the executor as its own Unix user, a GitHub App, rulesets on the repos it covers, split cloud roles; "enforced" in `autonomy level` | About 400 lines plus setup TJ runs (App creation, rulesets, IAM roles: class 8–9 steps) | **The dial is enforced for merges and applies** |
 | P3 | The executor's MCP server; `deploy.provision`, and chat, issue-tracker and deploy-service writes, through it with its own tokens; connector write tools denied to workers (S3) | About 600 lines | Messages and provisions enforced |
 | P4 | `PreToolUse` preview with `mvdan.cc/sh`: early refusals with reasons, and the plan rendered in TJ's approval | About 300 lines | Fewer wasted turns, better approval screens |
@@ -338,7 +338,7 @@ is in "Decisions" at the end.
 
 ### E3. Where the executor runs
 
-- **(R) a.** A `quartermaster executor` daemon on a Unix socket, per-bead
+- **(R) a.** A `quartermaster executor` daemon on a Unix socket, per-task
   sockets for identity; in v1 the same user, from P2 its own Unix user, or
   the host outside the worker containers.
 - b. In-process in each `quartermaster run`. That's simpler, but the
@@ -364,8 +364,8 @@ is in "Decisions" at the end.
 - **(R) a.** Approval binds to the plan digest and expires after 1 hour.
   The level, budget and preconditions are rechecked before every step, and
   a new head or a new IaC plan means a new digest.
-- b. Approval binds to the bead and op, so TJ approves "merges on this
-  bead" once. Fewer prompts, but an approval no longer says what it
+- b. Approval binds to the task and op, so TJ approves "merges on this
+  task" once. Fewer prompts, but an approval no longer says what it
   approved.
 
 ### E7. Pulumi without a stable update-plan CAS
@@ -394,7 +394,7 @@ is in "Decisions" at the end.
   interpreter.
 - **E2** lowering happens at argv, in `PATH` shims; the hook's bash parse
   may only refuse.
-- **E3** a `quartermaster executor` daemon with per-bead sockets; the same
+- **E3** a `quartermaster executor` daemon with per-task sockets; the same
   Unix user in v1, its own user (or outside the worker containers) from P2.
 - **E4** durability is built: an event log per plan, provider CAS plus
   probes, at-least-once delivery, `needs_me` when a step can't be retried.

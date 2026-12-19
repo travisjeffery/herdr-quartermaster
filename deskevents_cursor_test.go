@@ -54,7 +54,7 @@ func TestDeskEventStampsAreMonotonic(t *testing.T) {
 		if err := damage(); err != nil {
 			t.Fatal(err)
 		}
-		e, _, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "b-1", At: t0.Add(-time.Hour)})
+		e, _, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "b-1", At: t0.Add(-time.Hour)})
 		if err != nil || !e.At.Equal(prev.Add(time.Nanosecond)) {
 			t.Fatalf("after losing the cursor: stamped %v, %v; want %v", e.At, err, prev.Add(time.Nanosecond))
 		}
@@ -76,7 +76,7 @@ func TestDeskEventStoredLateStillWakesDesk(t *testing.T) {
 	})
 	now := time.Now()
 	read := now.Add(-2 * time.Minute) // what the late writer read
-	first, _, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "b-1", At: now.Add(-time.Minute)})
+	first, _, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "b-1", At: now.Add(-time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestNudgeDeskNonPiWatermarkIsAStamp(t *testing.T) {
 	now := time.Now()
 	a := Agent{Name: cfg.deskName(), PaneID: "desk:p1", Status: "idle", Seq: 1}
 	agents := map[string]Agent{a.Name: a}
-	first, _, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "b-1", At: now.Add(-time.Hour)})
+	first, _, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "b-1", At: now.Add(-time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestNudgeDeskNonPiWatermarkIsAStamp(t *testing.T) {
 	if st.Desk == nil || !st.Desk.LastNudge.Equal(first.At) {
 		t.Fatalf("watermark = %+v, want the event's stamp %v", st.Desk, first.At)
 	}
-	if _, _, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "b-2", At: now.Add(-2 * time.Hour)}); err != nil {
+	if _, _, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "b-2", At: now.Add(-2 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	a.Seq = 2
@@ -266,18 +266,18 @@ func TestPendingDeskWakeWithoutDeskState(t *testing.T) {
 }
 
 // A result stored before results were named for their delegation (named for
-// its bead) still certifies its watermark, is still found, and is never
+// its task) still certifies its watermark, is still found, and is never
 // written a second time.
 func TestDeskLegacyResultNames(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	d, err := CreateDelegation(DelegationRequest{Goal: "old work", Bead: "task.one"}, t0)
+	d, err := CreateDelegation(DelegationRequest{Goal: "old work", Task: "task.one"}, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d, err = ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "shipped"}, t0, nil); err != nil {
 		t.Fatal(err)
 	}
-	legacy := DeskEvent{Kind: DeskDelegationDone, Bead: "task.one", DelegationID: d.ID, Summary: "shipped", At: t0, Clears: &InboxCondition{Kind: "manual", Bead: "task.one"}}
+	legacy := DeskEvent{Kind: DeskDelegationDone, Task: "task.one", DelegationID: d.ID, Summary: "shipped", At: t0, Clears: &InboxCondition{Kind: "manual", Task: "task.one"}}
 	name := fmt.Sprintf("%d-task-one-delegation_done.json", t0.UnixNano())
 	if err := os.MkdirAll(deskEventsDir(), 0o700); err != nil {
 		t.Fatal(err)
@@ -300,8 +300,8 @@ func TestDeskLegacyResultNames(t *testing.T) {
 	if n := len(pendingResults(t, d.ID)); n != 1 {
 		t.Fatalf("%d results", n)
 	}
-	// Another bead's name never stands in for it.
+	// Another task's name never stands in for it.
 	if deskEventNamed(fmt.Sprintf("%d-task-two-delegation_done.json", t0.UnixNano()), legacy) {
-		t.Fatal("a different bead's name matched")
+		t.Fatal("a different task's name matched")
 	}
 }

@@ -42,7 +42,7 @@ func (c Config) linearEnabled() bool {
 
 // linearKey returns b's Linear issue key when Linear tracking is enabled in c,
 // or "" when disabled.
-func (c Config) linearKey(b Bead) string {
+func (c Config) linearKey(b Task) string {
 	if !c.linearEnabled() {
 		return ""
 	}
@@ -62,12 +62,12 @@ var linearToken = regexp.MustCompile(`[A-Z][A-Z0-9]*-\d+`)
 
 var notLinear = []string{"SHA", "UTF", "ISO", "RFC", "HTTP", "TLS"}
 
-// linearKey is the Linear issue a bead names: the first key in its title, else
+// linearKey is the Linear issue a task names: the first key in its title, else
 // the first in its notes. With prefixes set only those teams count; without,
 // a denylist keeps the commonest look-alikes out.
-func linearKey(b Bead, prefixes []string) string {
+func linearKey(b Task, prefixes []string) string {
 	// Notes mention other issues in passing ("blocked by ENG-900"); without a
-	// prefix filter, only a note that names the bead's issue counts.
+	// prefix filter, only a note that names the task's issue counts.
 	notes := b.Notes
 	if len(prefixes) == 0 {
 		notes = linearNoteLines(b.Notes)

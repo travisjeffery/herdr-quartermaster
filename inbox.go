@@ -19,7 +19,7 @@ import (
 // original bytes and filenames: coordinator acknowledgements rely on them.
 type InboxCondition struct {
 	Kind string `json:"kind"`
-	Bead string `json:"bead,omitempty"`
+	Task string `json:"bead,omitempty"` // compat: phase B (#434)
 	Key  string `json:"key,omitempty"`
 }
 
@@ -33,21 +33,21 @@ func defaultInboxCondition(e Event) *InboxCondition {
 		// review notices, a close verifier that cannot run, a task intake
 		// gave up on, and a blocked login helper can apply outside the
 		// active-thread set.
-		kind = "bead_closed"
+		kind = compatEventTaskClosed
 	case EventReviewNeeded:
 		kind = "review_needed"
 	case EventReviewFeedback:
 		kind = "review_feedback"
 	case EventOrphanFinish:
 		// Orphan finisher notices can apply to open or in_progress agentless
-		// beads and clear once the bead closes or a live agent picks it up.
+		// tasks and clear once the task closes or a live agent picks it up.
 		kind = "orphan_finish"
 	case EventScheduleCreated, EventScheduleDue:
-		// Standing schedule notices apply to open scheduled beads and clear
+		// Standing schedule notices apply to open scheduled tasks and clear
 		// once dispatched (non-open / live agent) or closed.
 		kind = "schedule_open"
 	case EventNeedsYou:
-		kind = "needs_you" // legacy: either a bead question or an agent prompt
+		kind = "needs_you" // legacy: either a task question or an agent prompt
 	case EventAgentGone:
 		kind = "agent_gone"
 	case EventFailing:
@@ -61,14 +61,14 @@ func defaultInboxCondition(e Event) *InboxCondition {
 	case EventUnsafeAutoMerge:
 		kind = "unsafe_auto_merge"
 	}
-	if e.Bead == "" {
+	if e.Task == "" {
 		kind = "manual" // e.g. the global lease-expired notice
 	}
-	return &InboxCondition{Kind: kind, Bead: e.Bead}
+	return &InboxCondition{Kind: kind, Task: e.Task}
 }
 
 func eventCondition(t Thread, kind EventKind) *InboxCondition {
-	c := defaultInboxCondition(Event{Kind: kind, Bead: t.Bead.ID})
+	c := defaultInboxCondition(Event{Kind: kind, Task: t.Task.ID})
 	switch kind {
 	case EventNeedsYou:
 		switch {
@@ -77,7 +77,7 @@ func eventCondition(t Thread, kind EventKind) *InboxCondition {
 		case t.Agent != nil && t.Agent.Status == "blocked":
 			c.Kind = "agent_blocked"
 		default:
-			c.Kind, c.Key = "needs_me", asked(t.Bead)
+			c.Kind, c.Key = "needs_me", asked(t.Task)
 		}
 	case EventFailing, EventReady, EventReadyForReview, EventReviewBump, EventUnsafeAutoMerge:
 		c.Key = inboxPRKey(t)
@@ -100,30 +100,30 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 	if c == nil {
 		c = defaultInboxCondition(it.Event)
 	}
-	if c.Kind == "manual" || it.Bead == "" {
+	if c.Kind == "manual" || it.Task == "" {
 		return false
 	}
-	if c.Bead != it.Bead {
+	if c.Task != it.Task {
 		return false // malformed metadata is not evidence of resolution
 	}
-	t, ok := active[it.Bead]
-	if c.Kind == "bead_closed" {
-		return ok && t.Bead.Status == StatusClosed
+	t, ok := active[it.Task]
+	if c.Kind == compatEventTaskClosed {
+		return ok && t.Task.Status == StatusClosed
 	}
 	if c.Kind == "unblocked_dispatch" {
-		return ok && (t.Bead.Status == StatusClosed || t.Agent != nil || (t.Bead.Status != StatusOpen && t.Bead.Status != StatusBlocked))
+		return ok && (t.Task.Status == StatusClosed || t.Agent != nil || (t.Task.Status != StatusOpen && t.Task.Status != StatusBlocked))
 	}
 	if c.Kind == "orphan_finish" {
-		return ok && (t.Bead.Status == StatusClosed || t.Agent != nil)
+		return ok && (t.Task.Status == StatusClosed || t.Agent != nil)
 	}
 	if c.Kind == "schedule_open" {
-		return ok && (t.Bead.Status == StatusClosed || t.Agent != nil || t.Bead.Status != StatusOpen)
+		return ok && (t.Task.Status == StatusClosed || t.Agent != nil || t.Task.Status != StatusOpen)
 	}
 	if c.Kind == "review_needed" {
-		if ok && (t.Bead.Status == StatusClosed || t.Bead.Status == StatusNeedsMe) {
+		if ok && (t.Task.Status == StatusClosed || t.Task.Status == StatusNeedsMe) {
 			return true
 		}
-		if loop, found, err := loadReviewLoop(it.Bead); err == nil && found {
+		if loop, found, err := loadReviewLoop(it.Task); err == nil && found {
 			if loop.State == reviewStateEscalated {
 				return true
 			}
@@ -135,10 +135,10 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 		return false
 	}
 	if c.Kind == "review_feedback" {
-		if ok && (t.Bead.Status == StatusClosed || t.Bead.Status == StatusNeedsMe) {
+		if ok && (t.Task.Status == StatusClosed || t.Task.Status == StatusNeedsMe) {
 			return true
 		}
-		if loop, found, err := loadReviewLoop(it.Bead); err == nil && found {
+		if loop, found, err := loadReviewLoop(it.Task); err == nil && found {
 			if loop.State == reviewStateEscalated || loop.State == reviewStateApproved {
 				return true
 			}
@@ -148,15 +148,15 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 		}
 		return false
 	}
-	if !ok || (t.Bead.Status != StatusInProgress && t.Bead.Status != StatusNeedsMe && t.Bead.Status != StatusBlocked) {
+	if !ok || (t.Task.Status != StatusInProgress && t.Task.Status != StatusNeedsMe && t.Task.Status != StatusBlocked) {
 		return true
 	}
 	blocked := t.Agent != nil && t.Agent.Status == "blocked"
 	switch c.Kind {
 	case "needs_you":
-		return t.Bead.Status != StatusNeedsMe && !t.AgentUnknown && !blocked
+		return t.Task.Status != StatusNeedsMe && !t.AgentUnknown && !blocked
 	case "needs_me":
-		return t.Bead.Status != StatusNeedsMe || (!t.HeldWake && c.Key != "" && c.Key != asked(t.Bead))
+		return t.Task.Status != StatusNeedsMe || (!t.HeldWake && c.Key != "" && c.Key != asked(t.Task))
 	case "agent_blocked":
 		return !t.AgentUnknown && !blocked
 	case "prompt":
@@ -176,7 +176,7 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 		// Readiness can flicker while GitHub recomputes checks/gates. The
 		// ticker announces it once per head, so retain that observation
 		// until its resource changes or a human decision supersedes it.
-		return t.Bead.Status == StatusNeedsMe
+		return t.Task.Status == StatusNeedsMe
 	case "ready_for_review", "review_bump":
 		if t.PR == nil {
 			return false
@@ -184,7 +184,7 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 		if t.PR.State != "OPEN" || (c.Key != "" && c.Key != inboxPRKey(t)) {
 			return true
 		}
-		if t.Bead.Status == StatusNeedsMe || t.PR.IsDraft || t.PR.ReviewDecision != "REVIEW_REQUIRED" {
+		if t.Task.Status == StatusNeedsMe || t.PR.IsDraft || t.PR.ReviewDecision != "REVIEW_REQUIRED" {
 			return true
 		}
 		if len(t.Checks.Failing) > 0 || t.PR.MergeState == "DIRTY" || t.PR.Mergeable == "CONFLICTING" {
@@ -206,7 +206,7 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 	return false
 }
 
-func reconcileInbox(threads []Thread, show func(string) (Bead, error)) error {
+func reconcileInbox(threads []Thread, show func(string) (Task, error)) error {
 	items, err := readInbox()
 	if err != nil {
 		return err
@@ -218,12 +218,12 @@ func reconcileInbox(threads []Thread, show func(string) (Bead, error)) error {
 // obsoleteInboxFiles is the files of items whose recorded cause is gone, by
 // inboxObsolete against this tick's threads. The delegated desk inbox
 // (deskevents.go) clears its decisions by these same rules.
-func obsoleteInboxFiles(items []InboxItem, threads []Thread, show func(string) (Bead, error)) []string {
+func obsoleteInboxFiles(items []InboxItem, threads []Thread, show func(string) (Task, error)) []string {
 	active := make(map[string]Thread, len(threads))
 	for _, th := range threads {
-		active[th.Bead.ID] = th
+		active[th.Task.ID] = th
 	}
-	// Only notices raised outside the thread lifecycle need an extra Beads
+	// Only notices raised outside the thread lifecycle need an extra Tasks
 	// read. Cache failures too: unavailable truth must not archive evidence.
 	looked := map[string]bool{}
 	var files []string
@@ -232,10 +232,10 @@ func obsoleteInboxFiles(items []InboxItem, threads []Thread, show func(string) (
 		if c == nil {
 			c = defaultInboxCondition(it.Event)
 		}
-		if _, known := active[it.Bead]; !known && (c.Kind == "bead_closed" || c.Kind == "orphan_finish" || c.Kind == "unblocked_dispatch" || c.Kind == "schedule_open" || c.Kind == "review_needed" || c.Kind == "review_feedback") && show != nil && !looked[it.Bead] {
-			looked[it.Bead] = true
-			if b, err := show(it.Bead); err == nil && b.ID == it.Bead {
-				active[it.Bead] = Thread{Bead: b}
+		if _, known := active[it.Task]; !known && (c.Kind == compatEventTaskClosed || c.Kind == "orphan_finish" || c.Kind == "unblocked_dispatch" || c.Kind == "schedule_open" || c.Kind == "review_needed" || c.Kind == "review_feedback") && show != nil && !looked[it.Task] {
+			looked[it.Task] = true
+			if b, err := show(it.Task); err == nil && b.ID == it.Task {
+				active[it.Task] = Thread{Task: b}
 			}
 		}
 		if inboxObsolete(it, active) {
@@ -246,7 +246,7 @@ func obsoleteInboxFiles(items []InboxItem, threads []Thread, show func(string) (
 }
 
 // inboxDoneFiles archives exactly the displayed files. Empty means none, and
-// a new item for the same bead arriving after rendering is never selected.
+// a new item for the same task arriving after rendering is never selected.
 func inboxDoneFiles(files []string) (int, error) {
 	for _, file := range files {
 		if file == "" || file == "." || filepath.Base(file) != file {
@@ -266,7 +266,7 @@ func inboxDoneFiles(files []string) (int, error) {
 	} else if ok {
 		var archiveIDs []string
 		for _, it := range items {
-			if !want[it.File] || headlessOwned(it.Bead) {
+			if !want[it.File] || headlessOwned(it.Task) {
 				continue // verifier-owned events require verified outcomes
 			}
 			archiveIDs = append(archiveIDs, it.File)
@@ -279,7 +279,7 @@ func inboxDoneFiles(files []string) (int, error) {
 	n := 0
 	var errs []error
 	for _, it := range items {
-		if !want[it.File] || headlessOwned(it.Bead) {
+		if !want[it.File] || headlessOwned(it.Task) {
 			continue // verifier-owned events require verified outcomes
 		}
 		done := filepath.Join(inboxDir(), "done")
@@ -301,16 +301,16 @@ const (
 )
 
 // InboxQuestion is one live decision waiting on a human: either a worker's
-// parseable approval prompt or a needs_me bead's OPTIONS question.
+// parseable approval prompt or a needs_me task's OPTIONS question.
 // Pointer fields omit omitempty so JSON always emits explicit nulls.
 type InboxQuestion struct {
-	Bead           string                `json:"bead"`
+	Task           string                `json:"bead"` // compat: phase B (#434)
 	Kind           string                `json:"kind"`
 	Question       string                `json:"question"`
 	Recommendation *int                  `json:"recommendation"`
 	Options        []InboxQuestionOption `json:"options"`
 	Class          *int                  `json:"class"`
-	BeadStatus     string                `json:"bead_status"`
+	TaskStatus     string                `json:"bead_status"` // compat: phase B (#434)
 	Hash           *string               `json:"hash"`
 	Expires        *string               `json:"expires"`
 	// HeldUntil is when a routine question held for a decision batch goes
@@ -326,7 +326,7 @@ type InboxQuestionOption struct {
 
 type inboxQuestionsEnv struct {
 	cfg     Config
-	active  func() ([]Bead, error)
+	active  func() ([]Task, error)
 	agents  func(host string) ([]Agent, error)
 	prompt  promptEnv
 	state   func() TickerState
@@ -339,7 +339,7 @@ func liveInboxQuestionsEnv(cfg Config, h Herdr, errOut io.Writer) inboxQuestions
 	hh := h.on(cfg.coordSocket())
 	return inboxQuestionsEnv{
 		cfg:    cfg,
-		active: Beads{}.Active,
+		active: Tasks{}.Active,
 		agents: func(host string) ([]Agent, error) {
 			if host != localHost {
 				hc, ok := cfg.host(host)
@@ -363,15 +363,15 @@ func liveInboxQuestionsEnv(cfg Config, h Herdr, errOut io.Writer) inboxQuestions
 
 // inboxQuestions gathers the two live question sources — parseable worker
 // approval prompts and live needs_me OPTIONS questions — without minting tap
-// links or modifying inbox state. RUN: beads and already-answered questions
+// links or modifying inbox state. RUN: tasks and already-answered questions
 // never appear.
 func inboxQuestions(env inboxQuestionsEnv) ([]InboxQuestion, error) {
-	beads, err := env.active()
+	tasks, err := env.active()
 	if err != nil {
 		return nil, err
 	}
 	out := make([]InboxQuestion, 0)
-	if len(beads) == 0 {
+	if len(tasks) == 0 {
 		return out, nil
 	}
 	var st TickerState
@@ -391,8 +391,8 @@ func inboxQuestions(env inboxQuestionsEnv) ([]InboxQuestion, error) {
 	batch := loadDecisionBatchView(env.cfg.Decisions, now) // decision_batch.go
 	hostSeen := map[string]bool{}
 	var hosts []string
-	for _, b := range beads {
-		host := beadHost(b)
+	for _, b := range tasks {
+		host := taskHost(b)
 		if host == "" {
 			host = localHost
 		}
@@ -421,8 +421,8 @@ func inboxQuestions(env inboxQuestionsEnv) ([]InboxQuestion, error) {
 			byHost[host] = m
 		}
 	}
-	for _, b := range beads {
-		host := beadHost(b)
+	for _, b := range tasks {
+		host := taskHost(b)
 		if host == "" {
 			host = localHost
 		}
@@ -431,7 +431,7 @@ func inboxQuestions(env inboxQuestionsEnv) ([]InboxQuestion, error) {
 			agCopy := ag
 			a = &agCopy
 		}
-		th := restoreThreadEvidence(Thread{Bead: b, Agent: a}, st.Threads[b.ID]).derive()
+		th := restoreThreadEvidence(Thread{Task: b, Agent: a}, st.Threads[b.ID]).derive()
 		if runCommand(th) != "" {
 			continue
 		}
@@ -453,23 +453,23 @@ func inboxQuestions(env inboxQuestionsEnv) ([]InboxQuestion, error) {
 			out = append(out, iq)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Bead < out[j].Bead })
+	sort.Slice(out, func(i, j int) bool { return out[i].Task < out[j].Task })
 	return out, nil
 }
 
-func promptInboxQuestion(b Bead, p ApprovalPrompt) InboxQuestion {
+func promptInboxQuestion(b Task, p ApprovalPrompt) InboxQuestion {
 	h := p.Hash
 	return InboxQuestion{
-		Bead:       b.ID,
+		Task:       b.ID,
 		Kind:       questionKindPrompt,
 		Question:   promptQuestionText(p),
 		Options:    questionOptions(p.Options),
-		BeadStatus: b.Status,
+		TaskStatus: b.Status,
 		Hash:       &h,
 	}
 }
 
-func needsMeInboxQuestion(b Bead, q NeedsMeQuestion) InboxQuestion {
+func needsMeInboxQuestion(b Task, q NeedsMeQuestion) InboxQuestion {
 	var class *int
 	if q.ClassN >= 0 {
 		c := q.ClassN
@@ -478,13 +478,13 @@ func needsMeInboxQuestion(b Bead, q NeedsMeQuestion) InboxQuestion {
 	// Hash stays nil for needs_me: its hash lives only bound inside signed
 	// tap tokens, never exposed as an --expect equivalent here.
 	return InboxQuestion{
-		Bead:           b.ID,
+		Task:           b.ID,
 		Kind:           questionKindNeedsMe,
 		Question:       strings.Join(q.Lines, "\n"),
 		Recommendation: q.recommendation(),
 		Options:        questionOptions(q.Options),
 		Class:          class,
-		BeadStatus:     b.Status,
+		TaskStatus:     b.Status,
 	}
 }
 
@@ -548,7 +548,7 @@ func writeInboxQuestions(w io.Writer, qs []InboxQuestion, asJSON bool) error {
 		for i, o := range q.Options {
 			opts[i] = fmt.Sprintf("%d %s", o.N, shortTitle(o.Label, 50))
 		}
-		if _, err := fmt.Fprintf(w, "- %s [%s] %s (%s)\n", q.Bead, strings.Join(meta, " · "), shortTitle(q.Question, 140), strings.Join(opts, " · ")); err != nil {
+		if _, err := fmt.Fprintf(w, "- %s [%s] %s (%s)\n", q.Task, strings.Join(meta, " · "), shortTitle(q.Question, 140), strings.Join(opts, " · ")); err != nil {
 			return err
 		}
 	}
@@ -570,7 +570,7 @@ func inboxCmd(cfg Config, h Herdr, pos []string, questions, asJSON bool, out, er
 		return errors.New("--json applies to `quartermaster inbox --questions`, not `inbox done`")
 	}
 	if len(pos) == 0 || pos[0] != "done" {
-		return errors.New("usage: quartermaster inbox done [<bead>|<file>...] | quartermaster inbox --questions [--json]")
+		return errors.New("usage: quartermaster inbox done [<task>|<file>...] | quartermaster inbox --questions [--json]")
 	}
 	n, err := inboxDone(pos[1:])
 	if err != nil {

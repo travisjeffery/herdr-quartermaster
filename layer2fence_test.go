@@ -222,7 +222,7 @@ func TestCoordinatorGuideLayer2Golden(t *testing.T) {
 		"tell the operator",
 		"offer the operator",
 		"When the operator talks to you through the app agent",
-		"or `<bead>...` for bulk",
+		"or `<task>...` for bulk",
 	} {
 		if strings.Contains(g, license) {
 			t.Errorf("Layer 2 guide still says %q", license)

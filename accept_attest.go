@@ -130,13 +130,13 @@ func recordedBlockedCriteria(text string) ([]blockedCriterion, bool) {
 	return out, true
 }
 
-// latestVerifierRecord is bead id's latest verdict-bearing verifier record:
+// latestVerifierRecord is task id's latest verdict-bearing verifier record:
 // a verify, a verify_unverifiable or a verify_attested. Infrastructure
 // failures reach no verdict and are passed over.
 func latestVerifierRecord(recs []journalRecord, id string) (journalRecord, bool) {
 	for i := len(recs) - 1; i >= 0; i-- {
 		r := recs[i]
-		if r.Bead != id {
+		if r.Task != id {
 			continue
 		}
 		switch r.Kind {
@@ -147,7 +147,7 @@ func latestVerifierRecord(recs []journalRecord, id string) (journalRecord, bool)
 	return journalRecord{}, false
 }
 
-// handoffPending reports whether bead id's latest verdict is a hand-off to
+// handoffPending reports whether task id's latest verdict is a hand-off to
 // the coordinator under guard: the coordinator holds the close, and running
 // the chain again could only end the same way.
 func handoffPending(cfg Config, recs []journalRecord, id, guard string) bool {
@@ -175,14 +175,14 @@ func attestCommand(id string) string {
 // handUnverifiableToCoordinator is verify's unverifiable outcome in
 // coordinator mode: a note, one inbox item and one journal record; the
 // task's status is left as it is.
-func handUnverifiableToCoordinator(cfg Config, env closeEnv, b Bead, attempts []verifierAttempt, summary, reason string, blocked []blockedCriterion, note func(string), now time.Time, w io.Writer) error {
+func handUnverifiableToCoordinator(cfg Config, env closeEnv, b Task, attempts []verifierAttempt, summary, reason string, blocked []blockedCriterion, note func(string), now time.Time, w io.Writer) error {
 	// The reason is the worker's text; on one line it cannot start a line of
 	// its own in the note.
 	reason = strings.Join(strings.Fields(reason), " ")
 	note(fmt.Sprintf("VERIFY: unverifiable [verifier], handed to the coordinator. The verifier could not check these criteria (verifier policy blocked the checks; none failed on live evidence): %s\nBlocked criteria:\n%s\nWorker's close reason: %s\nThe coordinator checks each blocked criterion from live evidence and closes with %s, or sets needs_me with a question.",
 		summary, blockedLines(blocked), reason, attestCommand(b.ID)))
 	// As in the operator path: the note can add pointers to the prompt, so
-	// the guard is taken from the bead as it now reads. But the description
+	// the guard is taken from the task as it now reads. But the description
 	// is the one the verifier checked: an attestation answers the blocked
 	// criteria of that run, so a criterion edited in during the run must
 	// make the guard differ, refusing the attestation and running the chain
@@ -197,17 +197,17 @@ func handUnverifiableToCoordinator(cfg Config, env closeEnv, b Bead, attempts []
 	// so the next close runs the chain again and retries it, instead of being
 	// refused by a hand-off nobody heard about.
 	if env.event != nil {
-		ev := Event{Bead: b.ID, Kind: EventVerifyUnverifiable, At: now, Summary: fmt.Sprintf(
+		ev := Event{Task: b.ID, Kind: EventVerifyUnverifiable, At: now, Summary: fmt.Sprintf(
 			"%s: the close verifier could not check %d criteria (policy-blocked, none failed on live evidence); the close is yours. Check each from live evidence within the dial, never from the worker's summary, and close with %s, or set needs_me with a question:\n%s",
 			b.ID, len(blocked), attestCommand(b.ID), blockedLines(blocked))}
 		if err := env.event(ev); err != nil {
 			return fmt.Errorf("%w: handing the close to the coordinator: %w", errVerifyUnverifiable, err)
 		}
 	}
-	if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Bead: b.ID, Class: -1, Action: unverifiableHandoffAction, Text: withBlockedCriteria(summary, blocked), VerifierContext: guard}); err != nil {
+	if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Task: b.ID, Class: -1, Action: unverifiableHandoffAction, Text: withBlockedCriteria(summary, blocked), VerifierContext: guard}); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "%s: the verifier could not check these criteria. None failed on live evidence and no round was spent; fixing the work will not change this, so do not retry. The close is handed to the coordinator, which checks them and closes the bead:\n%s\n", b.ID, blockedLines(blocked))
+	fmt.Fprintf(w, "%s: the verifier could not check these criteria. None failed on live evidence and no round was spent; fixing the work will not change this, so do not retry. The close is handed to the coordinator, which checks them and closes the task:\n%s\n", b.ID, blockedLines(blocked))
 	return errVerifyUnverifiable
 }
 
@@ -312,7 +312,7 @@ func attestedClose(cfg Config, env closeEnv, getenv func(string) string, id, rea
 	case strings.TrimSpace(by) != attestingActor:
 		return refuse("--by %s: only the coordinator attests a close; a worker's close runs the verifier", by)
 	}
-	if worker := strings.TrimSpace(getenv("QUARTERMASTER_BEAD")); worker != "" {
+	if worker := strings.TrimSpace(getenv(compatEnvTask)); worker != "" {
 		return refuse("this is worker %s's environment (QUARTERMASTER_BEAD); a worker cannot attest a close", worker)
 	}
 	a, err := parseAttestation(data)
@@ -402,7 +402,7 @@ func attestedClose(cfg Config, env closeEnv, getenv func(string) string, id, rea
 	}
 	// Recorded once the task is closed, so a close that failed can be
 	// attested again; the notes carry it either way.
-	recErr := env.record(journalRecord{At: env.now(), Kind: journalVerifyAttested, Bead: id, Class: 3, Action: "close", Pass: true, Text: body, VerifierContext: rec.VerifierContext})
+	recErr := env.record(journalRecord{At: env.now(), Kind: journalVerifyAttested, Task: id, Class: 3, Action: "close", Pass: true, Text: body, VerifierContext: rec.VerifierContext})
 	if prefix != "" {
 		if err := env.note(id, fmt.Sprintf("%s closed %s on attestation — %d criteria the verifier could not check", prefix, id, len(attested))); err != nil {
 			fmt.Fprintf(w, "note %s: %v\n", id, err)
@@ -431,5 +431,5 @@ func attestedCloseLine(s autoStep) (string, bool) {
 		return "", false
 	}
 	_, detail, _ := strings.Cut(s.Note, " — ")
-	return fmt.Sprintf("%s C%d closed on attestation by %s: %s", s.Bead, autoClass(s.Note), autoActor(s.Note), oneLine(detail)), true
+	return fmt.Sprintf("%s C%d closed on attestation by %s: %s", s.Task, autoClass(s.Note), autoActor(s.Note), oneLine(detail)), true
 }

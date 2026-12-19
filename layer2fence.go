@@ -66,7 +66,7 @@ func layer2OperatorFence(cfg Config, getenv func(string) string, args []string) 
 		return nil
 	}
 	op := cfg.operatorName()
-	how := fmt.Sprintf("run it as yourself (--by coordinator, the default) so the bead's autonomy level decides; a step above the level waits on %s: leave it on its bead as needs_me, or reply to the delegation with --status needs_tj", op)
+	how := fmt.Sprintf("run it as yourself (--by coordinator, the default) so the task's autonomy level decides; a step above the level waits on %s: leave it on its task as needs_me, or reply to the delegation with --status needs_tj", op)
 	if slices.Contains(layer2OperatorCommands, args[0]) {
 		return fmt.Errorf("%w: `quartermaster %s` acts as %s (%s=%s); %s", errLayer2Operator, args[0], op, layerEnv, layerExec, how)
 	}

@@ -1,16 +1,16 @@
-# Declarative per-bead watches
+# Declarative per-task watches
 
 `quartermaster watch` attaches read-only external conditions to any non-closed
-bead so the ticker can monitor them on a schedule and wake the coordinator — or
+task so the ticker can monitor them on a schedule and wake the coordinator — or
 an idle worker — once a condition is met, without hardcoding new pollers in Go.
 
 Typical uses:
 
-- A blocked bead waiting for an upstream repository to cut its next release tag.
-- A follow-up bead waiting for an upstream pull request to merge, be approved,
+- A blocked task waiting for an upstream repository to cut its next release tag.
+- A follow-up task waiting for an upstream pull request to merge, be approved,
   turn checks green, or receive a new commit.
-- A rollout bead waiting for a GitHub Actions workflow run to complete.
-- A deployment bead waiting for an HTTP or JSON readiness endpoint to report
+- A rollout task waiting for a GitHub Actions workflow run to complete.
+- A deployment task waiting for an HTTP or JSON readiness endpoint to report
   healthy.
 
 ## Quick examples
@@ -69,7 +69,7 @@ quartermaster watch add app-123 \
 Inspect, force-check, or remove watches:
 
 ```sh
-quartermaster watch list                  # active watches across all beads
+quartermaster watch list                  # active watches across all tasks
 quartermaster watch list app-123 --all    # include triggered, expired, removed
 quartermaster watch list --json           # machine-readable JSON array
 quartermaster watch check app-123 --force # evaluate immediately in foreground
@@ -95,9 +95,9 @@ Common flags on `quartermaster watch add`:
 - `--every <duration>` — check interval; default `5m`, minimum `30s`.
 - `--expires <duration>` — optional TTL (supports Go durations and day suffixes
   like `7d` or `1d12h`).
-- `--on-trigger inbox|wake` — `inbox` (default) emits an inbox event and bead
-  note; `wake` also prompts the bead's worker when safe.
-- `--label "<text>"` — short description shown in `watch list`, `context`, bead
+- `--on-trigger inbox|wake` — `inbox` (default) emits an inbox event and task
+  note; `wake` also prompts the task's worker when safe.
+- `--label "<text>"` — short description shown in `watch list`, `context`, task
   notes, and inbox items.
 
 ## Evaluation, lifecycle, and wake safety
@@ -113,13 +113,13 @@ Common flags on `quartermaster watch add`:
 - **One-shot edge-triggered:** when a watch triggers, it is atomically marked
   `triggered` on disk **before** emitting notifications so concurrent checks or
   ticker restarts never spam duplicates. On trigger, quartermaster:
-  1. Appends `WATCH TRIGGERED [<id>]: <label> — <evidence>` to the bead's notes
+  1. Appends `WATCH TRIGGERED [<id>]: <label> — <evidence>` to the task's notes
      (treated as a bookkeeping note so it never alters a `needs_me` question).
-  2. Emits a `watch_triggered` inbox event (automatically archived once the bead
+  2. Emits a `watch_triggered` inbox event (automatically archived once the task
      closes or the coordinator marks it done).
   3. Appends a `watch` audit record to `journal.jsonl`.
   4. When `--on-trigger wake` is set, prompts the worker **only when safe**.
-- **Wake safety:** a watch wakes a worker only if the bead is not `needs_me`,
+- **Wake safety:** a watch wakes a worker only if the task is not `needs_me`,
   not `closed`, and not `open`, is not owned by the headless coordinator, and
   has a live worker at rest (`idle`/`done`, never `working`, `blocked`, or
   parked). Prompts go through the existing `tell` path prefixed with:
@@ -129,12 +129,12 @@ Common flags on `quartermaster watch add`:
   ```
 
   If the worker is missing, busy, blocked on an approval prompt, or on a
-  `needs_me` bead, quartermaster leaves the worker untouched, emits the
+  `needs_me` task, quartermaster leaves the worker untouched, emits the
   `watch_triggered` inbox event for the coordinator, and records why the worker
   was not prompted.
 - **Expiry and cleanup:** watches past `expires_at` are marked `expired` (with
   a `WATCH EXPIRED` note, `watch_expired` inbox event, and journal entry)
-  without probing. Active watches whose bead has closed are automatically
+  without probing. Active watches whose task has closed are automatically
   retired (`removed`).
 - **Error backoff:** transient probe errors (network failures, timeouts, non-200
   API failures, invalid JSON) increment `consecutive_errors`, record

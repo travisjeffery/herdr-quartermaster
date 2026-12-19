@@ -37,8 +37,8 @@ func TestPiCoordinatorPTYReconcile(t *testing.T) {
 	}
 	at := time.Unix(0, ns)
 	for _, e := range []Event{
-		{At: at.Add(-time.Second), Bead: "fixture-old", Kind: EventNeedsYou},
-		{At: at, Bead: "fixture-new", Kind: EventNeedsYou},
+		{At: at.Add(-time.Second), Task: "fixture-old", Kind: EventNeedsYou},
+		{At: at, Task: "fixture-new", Kind: EventNeedsYou},
 	} {
 		if err := writeEvent(e); err != nil {
 			t.Fatal(err)

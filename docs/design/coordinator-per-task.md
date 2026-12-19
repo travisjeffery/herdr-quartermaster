@@ -252,7 +252,7 @@ supervisor and every coordinator command run on one machine, so the file
 is authoritative. A Postgres lease table is worth it once coordinators
 run on more than one host.
 
-Not fenced yet: the MCP tools and `work` commands, and beads created
+Not fenced yet: the MCP tools and `work` commands, and tasks created
 under the task, which the main session has no reason to touch.
 
 ## A resource graph (shipped)

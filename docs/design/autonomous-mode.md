@@ -1,4 +1,4 @@
-# Autonomous mode: carry a bead to done without TJ, except critical operations
+# Autonomous mode: carry a task to done without TJ, except critical operations
 
 Status: **accepted** (2026-10-28) and implemented. TJ chose the
 recommendation (R) for each of D1–D5 and adopted the standing authorization;
@@ -9,7 +9,7 @@ see "Decisions" at the end. Linear: INF-2126.
 On INF-2119, TJ was the gate at almost every step: needs_me questions the
 worker already had a recommendation for, "go step N" between staged rollout
 steps whose checks had passed, merges, and clean provision applies. Autonomous
-mode lets a worker on an opted-in bead **go ahead on its own recommendation**
+mode lets a worker on an opted-in task **go ahead on its own recommendation**
 at those points and leave an audit line each time. It still **stops for
 critical operations**, always.
 
@@ -28,13 +28,13 @@ TJ's answer, so none can be spoofed into one.
 | "go step N" in a staged rollout | quartermaster rules | **Yes**: go when the previous step verified |
 | Merge once approved and green | quartermaster rules + GitHub | **Yes**: auto-merge exists; add stacked PRs |
 | Provision/deploy apply | quartermaster rules | **Yes**, only when the preview passes the critical check |
-| Installing a merged herdr-quartermaster PR (pull, build, ticker restart) | quartermaster rules | **Yes**, for beads in herdr-quartermaster only (see "Self-install") |
+| Installing a merged herdr-quartermaster PR (pull, build, ticker restart) | quartermaster rules | **Yes**, for tasks in herdr-quartermaster only (see "Self-install") |
 | `/plan-…` comment triggers on TJ's own PRs | quartermaster rules | **Yes** (a comment on our own PR) |
 | Required human review (org ruleset) | org policy | **No.** Never `/sneaky-approve` or bot self-approval. Radar approve mode (INF-2114) is the legitimate route |
 | Claude Code permission prompts, auto-mode classifier | Claude Code | **No.** Never answered or bypassed; see "Standing authorization" |
 | TJ-only RUN commands (SSO/browser login, secret reads/writes) | TJ | **No**: still `RUN:` + needs_me |
 
-**Muse (`--agent muse`).** The bead asked whether Muse workers avoid the
+**Muse (`--agent muse`).** The task asked whether Muse workers avoid the
 classifier. Choosing an agent kind *because* it lacks a safety gate is a way
 around that gate, so autonomous mode will not do it. Muse stays a normal
 worker kind, and the critical-op rules below apply to it in the same way.
@@ -60,22 +60,22 @@ The options as they were put to TJ. The outcome and how the build differs are in
 
 ### D1. Where the policy lives (config shape)
 
-- **(R) a.** Two layers. Opt-in is per bead (label `autonomous`), and a global
+- **(R) a.** Two layers. Opt-in is per task (label `autonomous`), and a global
   setting decides what that label may do:
 
   ```toml
   [autonomy]
   enabled = true              # global kill switch; false makes the label inert
-  default = false             # true = every bead is autonomous unless labeled `supervised`
+  default = false             # true = every task is autonomous unless labeled `supervised`
   merge = true                # merge own PRs once approved + required checks green
   apply = true                # run provision/deploy applies that pass the critical check
   decide = true               # answer own needs_me questions that have a recommendation
   install = true              # install own merged herdr-quartermaster PR (added later; see "Self-install")
   ```
 
-  Dispatch writes the grant into the brief only when the bead is autonomous.
-- b. Global only (`autonomy = true`), with no per-bead label.
-- c. Per bead only, with no config section.
+  Dispatch writes the grant into the brief only when the task is autonomous.
+- b. Global only (`autonomy = true`), with no per-task label.
+- c. Per task only, with no config section.
 
 ### D2. How "critical" is detected
 
@@ -110,7 +110,7 @@ The options as they were put to TJ. The outcome and how the build differs are in
   2. A Linear comment for milestones only (a decision, an apply, a merge), not
      every step, which matches the existing Linear convention.
   3. A line in the hourly digest and in `quartermaster report`, listing each
-     bead's AUTO notes since the last digest, so TJ can review them in one place.
+     task's AUTO notes since the last digest, so TJ can review them in one place.
 - b. bd notes only.
 
 ### D4. Kill switch
@@ -118,12 +118,12 @@ The options as they were put to TJ. The outcome and how the build differs are in
 - **(R) a.** Three levels, and the worker checks them before every autonomous step:
   - Global: `quartermaster autonomy off` writes a stop file in the state dir.
     `[autonomy].enabled = false` does the same and lasts across restarts.
-  - Per bead: `bd label remove <id> autonomous`, or add `supervised`.
+  - Per task: `bd label remove <id> autonomous`, or add `supervised`.
   - Check: `quartermaster autonomy check <id>` exits 0 only if autonomy is on
-    for that bead right now. The brief says to run it before each autonomous
+    for that task right now. The brief says to run it before each autonomous
     step, and to stop to needs_me if it fails. A worker that is already running
     picks up the switch at its next step, with no restart.
-  - The ticker also shows an `auto` marker on the bead's sidebar/board row, so
+  - The ticker also shows an `auto` marker on the task's sidebar/board row, so
     TJ can see which threads run without TJ.
 - b. Global switch only.
 
@@ -143,12 +143,12 @@ The options as they were put to TJ. The outcome and how the build differs are in
 Claude Code's permission prompts and the auto-mode classifier judge each action
 against what the user has authorized. Quartermaster can't and won't answer
 them. What TJ *can* do is state the standing authorization explicitly, so that
-routine autonomous steps on opted-in beads are clearly within what TJ asked
+routine autonomous steps on opted-in tasks are clearly within what TJ asked
 for. Proposed wording for `~/.claude/CLAUDE.md`:
 
-> ## Autonomous beads
+> ## Autonomous tasks
 >
-> A bead labeled `autonomous`, with `quartermaster autonomy check <id>`
+> A task labeled `autonomous`, with `quartermaster autonomy check <id>`
 > passing, authorizes its worker to do these without asking me: choose its own
 > recommended option on a decision and record it as an `AUTO:` note; run the
 > next step of a staged rollout once the previous step's verification passed;
@@ -162,7 +162,7 @@ for. Proposed wording for `~/.claude/CLAUDE.md`:
 > resources, irreversible operations, spending money, messaging people
 > outside the team, approving PRs (including any bot approval), reading or
 > writing secrets, or anything Claude Code blocks. For those, stop and set the
-> bead to needs_me.
+> task to needs_me.
 
 ## Plan (done in the same PR)
 
@@ -172,7 +172,7 @@ for. Proposed wording for `~/.claude/CLAUDE.md`:
    and tests for each refusal case.
 3. AUTO notes in the digest and report, and the `auto` marker on the sidebar
    and board.
-4. Coordinator rules: don't relay a needs_me from an autonomous bead unless it
+4. Coordinator rules: don't relay a needs_me from an autonomous task unless it
    is tagged `CRITICAL:` or the worker has no recommendation.
 
 ## Decisions
@@ -191,12 +191,12 @@ Where the build is more specific than the recommendation:
   labels a refusal "(stateful)" to show how serious it is, and there is no
   config override for it. `--expect op=N,...` is the mechanical form of "the
   change the worker expected".
-- **D1 when the grant is given.** The grant goes into the brief when the bead
+- **D1 when the grant is given.** The grant goes into the brief when the task
   is autonomous at dispatch, judged by config and label but not the stop file,
   so turning autonomy back on reaches the worker. Removing the label, or
   `autonomy off`, takes effect at the worker's next check.
 - **Mid-flight grant and revoke** (2026-10-29, backend-xoc1). TJ wanted to
-  turn autonomy on and off at any stage. `quartermaster autonomy grant <bead>`
+  turn autonomy on and off at any stage. `quartermaster autonomy grant <task>`
   adds `autonomous`, removes `supervised`, records an `AUTO:` note, and sends
   the worker the brief's grant text behind the tag
   `[quartermaster autonomy: granted by TJ]`. `revoke` does the reverse and
@@ -211,25 +211,25 @@ Where the build is more specific than the recommendation:
     agent (a revoke replaces a queued grant), and the ticker sends it once
     the worker is ready, after any queued brief. A revoke waits out
     `needs_me`, where typing would read as TJ's answer; a grant doesn't, so
-    an idle needs_me worker can take its recommendation. An open bead gets
+    an idle needs_me worker can take its recommendation. An open task gets
     the grant in its dispatch brief, and dispatch drops any older notice.
-- **Self-install** (2026-10-29, backend-ivi2). TJ let an autonomous bead in
+- **Self-install** (2026-10-29, backend-ivi2). TJ let an autonomous task in
   herdr-quartermaster install its own merged PR, which backend-xoc1 had
   already done without a rule. `autonomy check <id> --action install` passes
-  only for a bead whose repo is herdr-quartermaster (by the repo path's base
+  only for a task whose repo is herdr-quartermaster (by the repo path's base
   name, `selfRepo`) and while `[autonomy] install` is on. The steps are a
   local pull, `go build -o bin/quartermaster .` in the main checkout the
   installed binary is built from, `ticker stop && ticker start`, and a smoke
   test; the AUTO note records the new HEAD and the result. It is not a deploy:
   nothing leaves the machine, and a bad build is undone by checking out the
   previous commit and building again. Other repos' installs and deploys still
-  go through apply and `gate plan`, and supervised beads still leave the
+  go through apply and `gate plan`, and supervised tasks still leave the
   install to TJ as a `RUN:`.
 - **D4 on worker hosts.** The stop file lives in the desktop's state dir. A
   worker on another host whose image has no `quartermaster` binary fails the
   check (the command is missing), so it never acts on its own. Autonomy on
   remote hosts waits until the image carries the binary and can see the switch.
-- **D3 digest.** New `AUTO:` notes count as digest changes (`<bead> AUTO: …`),
+- **D3 digest.** New `AUTO:` notes count as digest changes (`<task> AUTO: …`),
   so they notify like any other change. Notes carry no timestamps, so the
-  digest keeps each bead's count of AUTO notes and reports those past it. The
-  report lists every AUTO note of each bead touched in its window.
+  digest keeps each task's count of AUTO notes and reports those past it. The
+  report lists every AUTO note of each task touched in its window.

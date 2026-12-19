@@ -299,7 +299,7 @@ func TestExecRotationPressureAndErrors(t *testing.T) {
 func TestExecRotationHandoffBound(t *testing.T) {
 	var ds []Delegation
 	for i := range 40 {
-		ds = append(ds, Delegation{ID: fmt.Sprintf("dlg-%012x", i), Goal: strings.Repeat("long goal ", 2000), Summary: strings.Repeat("checkpoint ", 500), Bead: "b-1", State: DelegationRunning})
+		ds = append(ds, Delegation{ID: fmt.Sprintf("dlg-%012x", i), Goal: strings.Repeat("long goal ", 2000), Summary: strings.Repeat("checkpoint ", 500), Task: "b-1", State: DelegationRunning})
 	}
 	msg := coordinatorExecRecoveryPrompt(ds)
 	if len(msg) > 8192 || !strings.Contains(msg, "Showing 16 of 40") || !strings.Contains(msg, "checkpoint") || strings.Contains(msg, ds[17].ID) {

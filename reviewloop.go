@@ -26,9 +26,9 @@ import (
 
 // Implementer <-> skeptical reviewer ping-pong loop.
 //
-// Each implementer bead's review loop state persists atomically in
-// <state>/review-loops/<bead>.json (mode 0600 inside a 0700 directory) and is
-// mirrored to structured bead notes (REVIEW REQUEST / REVIEW VERDICT / REVIEW
+// Each implementer task's review loop state persists atomically in
+// <state>/review-loops/<task>.json (mode 0600 inside a 0700 directory) and is
+// mirrored to structured task notes (REVIEW REQUEST / REVIEW VERDICT / REVIEW
 // FEEDBACK / REVIEW ESCALATED) and journal.jsonl.
 //
 // Guarantees:
@@ -36,7 +36,7 @@ import (
 //     twice within an active cycle (whether pending, already passed, or
 //     awaiting fixes after cannot_merge).
 //   - Routine PR automated-gate awareness: automatic triggering for
-//     review:required beads avoids stacking a redundant intermediate reviewer
+//     review:required tasks avoids stacking a redundant intermediate reviewer
 //     on routine non-security_paths open PRs already covered by an automated
 //     PR review gate (check, bot review, or current-head approval), while
 //     always escalating diffs matching [review] security_paths and always
@@ -47,7 +47,7 @@ import (
 //     cleanly to needs_me with a structured QUESTION/OPTIONS/CLASS note instead
 //     of spinning forever. Automated callers cannot raise, uncap, or reset an
 //     active positive cap.
-//   - Worktree-free reviewer integration: a companion role:reviewer bead runs
+//   - Worktree-free reviewer integration: a companion role:reviewer task runs
 //     without creating a git worktree and routes structured blocking findings
 //     back to the implementer via quartermaster tell.
 
@@ -111,7 +111,7 @@ type ReviewRound struct {
 	Round                int             `json:"round"`
 	HeadSHA              string          `json:"head_sha"`
 	PRURL                string          `json:"pr_url,omitempty"`
-	Reviewer             string          `json:"reviewer_bead,omitempty"`
+	Reviewer             string          `json:"reviewer_bead,omitempty"` // compat: phase B (#434)
 	ReviewerRole         string          `json:"reviewer_role,omitempty"`
 	MatchedSecurityPaths []string        `json:"matched_security_paths,omitempty"`
 	RequestedAt          time.Time       `json:"requested_at"`
@@ -126,15 +126,15 @@ type ReviewRound struct {
 	RouteResult          string          `json:"route_result,omitempty"`
 }
 
-// ReviewLoopState is the durable ping-pong state for one implementer bead.
+// ReviewLoopState is the durable ping-pong state for one implementer task.
 type ReviewLoopState struct {
 	Version             int           `json:"version"`
-	Bead                string        `json:"bead"`
-	ReviewerBead        string        `json:"reviewer_bead,omitempty"`
+	Task                string        `json:"bead"`                    // compat: phase B (#434)
+	ReviewerTask        string        `json:"reviewer_bead,omitempty"` // compat: phase B (#434)
 	ReviewerRole        string        `json:"reviewer_role,omitempty"`
 	ReviewerSpawned     bool          `json:"reviewer_spawned,omitempty"`
 	SpawnedReviewers    []string      `json:"spawned_reviewers,omitempty"`
-	PendingResolveBeads []string      `json:"pending_resolve_beads,omitempty"`
+	PendingResolveTasks []string      `json:"pending_resolve_beads,omitempty"` // compat: phase B (#434)
 	MaxRounds           int           `json:"max_rounds"`
 	State               string        `json:"state"`
 	CurrentRound        int           `json:"current_round"`
@@ -455,15 +455,15 @@ func matchesSecurityPathsForTrigger(cfg Config, env reviewLoopTriggerEnv, th Thr
 func reviewLoopsDir() string { return filepath.Join(stateDir(), "review-loops") }
 
 func reviewLoopPath(id string) (string, error) {
-	if !beadName.MatchString(id) {
-		return "", fmt.Errorf("%w: invalid bead id %q", errReviewLoop, id)
+	if !taskName.MatchString(id) {
+		return "", fmt.Errorf("%w: invalid task id %q", errReviewLoop, id)
 	}
 	return filepath.Join(reviewLoopsDir(), id+".json"), nil
 }
 
 func lockReviewLoop(id string) (func(), error) {
-	if !beadName.MatchString(id) {
-		return nil, fmt.Errorf("%w: invalid bead id %q", errReviewLoop, id)
+	if !taskName.MatchString(id) {
+		return nil, fmt.Errorf("%w: invalid task id %q", errReviewLoop, id)
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return nil, err
@@ -489,8 +489,8 @@ func lockReviewLoop(id string) (func(), error) {
 }
 
 func loadReviewLoop(id string) (ReviewLoopState, bool, error) {
-	if !beadName.MatchString(id) {
-		return ReviewLoopState{}, false, fmt.Errorf("%w: invalid bead id %q", errReviewLoop, id)
+	if !taskName.MatchString(id) {
+		return ReviewLoopState{}, false, fmt.Errorf("%w: invalid task id %q", errReviewLoop, id)
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return ReviewLoopState{}, false, err
@@ -571,8 +571,8 @@ func pgReviewRoundsForSave(rounds []ReviewRound) []ReviewRound {
 }
 
 func saveReviewLoop(st ReviewLoopState) error {
-	if !beadName.MatchString(st.Bead) {
-		return fmt.Errorf("%w: invalid bead id %q", errReviewLoop, st.Bead)
+	if !taskName.MatchString(st.Task) {
+		return fmt.Errorf("%w: invalid task id %q", errReviewLoop, st.Task)
 	}
 	if st.Version == 0 {
 		st.Version = reviewLoopSchemaVersion
@@ -591,7 +591,7 @@ func saveReviewLoop(st ReviewLoopState) error {
 		}
 		return rt.reviews.Save(context.Background(), sst)
 	}
-	p, err := reviewLoopPath(st.Bead)
+	p, err := reviewLoopPath(st.Task)
 	if err != nil {
 		return err
 	}
@@ -633,12 +633,12 @@ func listReviewLoops() ([]ReviewLoopState, error) {
 			out = append(out, st)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Bead < out[j].Bead })
+	sort.Slice(out, func(i, j int) bool { return out[i].Task < out[j].Task })
 	return out, nil
 }
 
 // reviewLoopContextLine returns a compact single-line summary for quartermaster
-// context output, or "" when bead id has no recorded review loop.
+// context output, or "" when task id has no recorded review loop.
 func reviewLoopContextLine(id string) string {
 	st, ok, err := loadReviewLoop(id)
 	if err != nil || !ok || st.State == "" {
@@ -652,11 +652,11 @@ func reviewLoopContextLine(id string) string {
 	if head != "" {
 		s += " @" + head
 	}
-	if st.ReviewerBead != "" {
+	if st.ReviewerTask != "" {
 		if st.ReviewerRole != "" && st.ReviewerRole != roleReviewer {
-			s += " (reviewer " + st.ReviewerBead + ", role:" + st.ReviewerRole + ")"
+			s += " (reviewer " + st.ReviewerTask + ", role:" + st.ReviewerRole + ")"
 		} else {
-			s += " (reviewer " + st.ReviewerBead + ")"
+			s += " (reviewer " + st.ReviewerTask + ")"
 		}
 	}
 	return s
@@ -735,17 +735,17 @@ type reviewHeadInfo struct {
 // testable without live bd, herdr, or git subprocesses.
 type reviewLoopEnv struct {
 	cfg              Config
-	show             func(id string) (Bead, error)
+	show             func(id string) (Task, error)
 	note             func(id, text string) error
 	setStatus        func(id, status string) error
-	createBead       func(opts BeadCreateOpts) (Bead, error)
-	closeBead        func(id, reason string) error
+	createTask       func(opts TaskCreateOpts) (Task, error)
+	closeTask        func(id, reason string) error
 	resolveReviewer  func(id string) (string, error)
-	resolveHead      func(b Bead) (reviewHeadInfo, error)
-	changedFiles     func(b Bead, info reviewHeadInfo) ([]string, error)
+	resolveHead      func(b Task) (reviewHeadInfo, error)
+	changedFiles     func(b Task, info reviewHeadInfo) ([]string, error)
 	tell             func(id, text string) (string, error)
 	dispatchReviewer func(id, role, agent, by string) (string, error)
-	enforce          func(b Bead, action, by string) (string, error)
+	enforce          func(b Task, action, by string) (string, error)
 	event            func(Event) error
 	journal          func(journalRecord) error
 	now              func() time.Time
@@ -753,24 +753,24 @@ type reviewLoopEnv struct {
 
 func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 	hh := h.on(cfg.coordSocket())
-	bd := Beads{}
+	bd := Tasks{}
 	return reviewLoopEnv{
 		cfg:        cfg,
 		show:       bd.Show,
 		note:       bd.Note,
 		setStatus:  bd.SetStatus,
-		createBead: bd.Create,
-		closeBead: func(id, reason string) error {
+		createTask: bd.Create,
+		closeTask: func(id, reason string) error {
 			perr := protocol.RefuseHelperClose("reviewloop")
 			return perr
 		},
 		resolveReviewer: func(id string) (string, error) {
 			return resolve(cfg, hh, id, false)
 		},
-		resolveHead: func(b Bead) (reviewHeadInfo, error) {
+		resolveHead: func(b Task) (reviewHeadInfo, error) {
 			return liveResolveReviewHead(cfg, hh, b)
 		},
-		changedFiles: func(b Bead, info reviewHeadInfo) ([]string, error) {
+		changedFiles: func(b Task, info reviewHeadInfo) ([]string, error) {
 			return liveChangedFiles(cfg, b, info)
 		},
 		tell: func(id, text string) (string, error) {
@@ -782,12 +782,12 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 			}
 			return dispatch(cfg, hh, id, DispatchOpts{Kind: agent, Role: role, By: by})
 		},
-		enforce: func(b Bead, action, by string) (string, error) {
+		enforce: func(b Task, action, by string) (string, error) {
 			if action == "dispatch" {
 				// Spawning or dispatching a reviewer helper for an active
-				// review:required bead is Class 3 housekeeping (still subject
+				// review:required task is Class 3 housekeeping (still subject
 				// to the rolling-hour dispatch budget), not selecting a new
-				// backlog bead.
+				// backlog task.
 				prefix, _, err := cfg.enforceAtClass(b, action, "review dispatch", classHousekeeping, by)
 				return prefix, err
 			}
@@ -806,7 +806,7 @@ func (e reviewLoopEnv) clock() time.Time {
 	return time.Now()
 }
 
-func liveResolveReviewHead(cfg Config, h Herdr, b Bead) (reviewHeadInfo, error) {
+func liveResolveReviewHead(cfg Config, h Herdr, b Task) (reviewHeadInfo, error) {
 	var info reviewHeadInfo
 	st := loadState()
 	if pr, ok := st.PRs[b.ID]; ok && (pr.State == "" || pr.State == "OPEN") {
@@ -941,7 +941,7 @@ func gitChangedFiles(dir, baseBranch, headSHA string) ([]string, error) {
 	return parseGitNullPaths(out), nil
 }
 
-func liveChangedFiles(cfg Config, b Bead, info reviewHeadInfo) ([]string, error) {
+func liveChangedFiles(cfg Config, b Task, info reviewHeadInfo) ([]string, error) {
 	var dirs []string
 	if d := strings.TrimSpace(info.Workdir); d != "" {
 		dirs = append(dirs, d)
@@ -984,7 +984,7 @@ func matchedSecurityPaths(patterns, files []string) []string {
 // returns [review] security_role (default "security-review") when at least one
 // file matches and that role exists in config; otherwise it falls back to
 // "reviewer".
-func selectReviewRole(cfg Config, env reviewLoopEnv, b Bead, info reviewHeadInfo) (string, []string) {
+func selectReviewRole(cfg Config, env reviewLoopEnv, b Task, info reviewHeadInfo) (string, []string) {
 	if len(cfg.Review.SecurityPaths) == 0 || env.changedFiles == nil {
 		return roleReviewer, nil
 	}
@@ -1003,11 +1003,11 @@ func selectReviewRole(cfg Config, env reviewLoopEnv, b Bead, info reviewHeadInfo
 	return roleReviewer, matched
 }
 
-// ReviewRequestOpts configures `quartermaster review request <bead>`.
+// ReviewRequestOpts configures `quartermaster review request <task>`.
 type ReviewRequestOpts struct {
 	HeadSHA       string
 	PRURL         string
-	ReviewerBead  string
+	ReviewerTask  string
 	SpawnReviewer bool
 	Agent         string
 	MaxRounds     int
@@ -1020,7 +1020,7 @@ type ReviewRequestOpts struct {
 type ReviewRequestResult struct {
 	State                ReviewLoopState `json:"state"`
 	Deduplicated         bool            `json:"deduplicated,omitempty"`
-	SpawnedBead          string          `json:"spawned_bead,omitempty"`
+	SpawnedTask          string          `json:"spawned_bead,omitempty"` // compat: phase B (#434)
 	ReviewerRole         string          `json:"reviewer_role,omitempty"`
 	MatchedSecurityPaths []string        `json:"matched_security_paths,omitempty"`
 	ReviewerAction       string          `json:"reviewer_action,omitempty"`
@@ -1029,7 +1029,7 @@ type ReviewRequestResult struct {
 }
 
 // requestReview starts (or idempotently deduplicates) one bounded skeptical
-// review pass for implementer bead id at head SHA.
+// review pass for implementer task id at head SHA.
 func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestOpts) (ReviewRequestResult, error) {
 	unlock, err := lockReviewLoop(id)
 	if err != nil {
@@ -1038,7 +1038,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	defer unlock()
 
 	if env.show == nil {
-		return ReviewRequestResult{}, fmt.Errorf("%w: bead lookup unavailable", errReviewLoop)
+		return ReviewRequestResult{}, fmt.Errorf("%w: task lookup unavailable", errReviewLoop)
 	}
 	b, err := env.show(id)
 	if err != nil {
@@ -1075,7 +1075,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	if opts.PRURL != "" {
 		info.PRURL = strings.TrimSpace(opts.PRURL)
 	}
-	if isAutoresearchBead(cfg, b) && env.changedFiles != nil {
+	if isAutoresearchTask(cfg, b) && env.changedFiles != nil {
 		if files, ferr := env.changedFiles(b, info); ferr == nil {
 			if leaks := findAutoresearchArtifacts(files); len(leaks) > 0 {
 				return ReviewRequestResult{}, fmt.Errorf("%w: %s has unfinalized autoresearch artifacts in diff (%s); strip .auto/ and autoresearch.* before review", errReviewLoop, id, strings.Join(leaks, ", "))
@@ -1096,7 +1096,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		}
 		st = ReviewLoopState{
 			Version:   reviewLoopSchemaVersion,
-			Bead:      id,
+			Task:      id,
 			MaxRounds: maxR,
 		}
 	}
@@ -1126,7 +1126,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 			_ = appendJournal(journalRecord{
 				At:     now,
 				Kind:   journalReview,
-				Bead:   id,
+				Task:   id,
 				Class:  -1,
 				Action: "reset",
 				Pass:   true,
@@ -1210,23 +1210,23 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		}
 	}
 
-	explicitReviewer := strings.TrimSpace(opts.ReviewerBead)
-	revBead := explicitReviewer
-	if revBead == "" {
-		revBead = st.ReviewerBead
+	explicitReviewer := strings.TrimSpace(opts.ReviewerTask)
+	revTask := explicitReviewer
+	if revTask == "" {
+		revTask = st.ReviewerTask
 	}
-	// If the previously linked reviewer bead was closed, allow spawning a fresh one.
+	// If the previously linked reviewer task was closed, allow spawning a fresh one.
 	// Also upgrade to a fresh security-role reviewer when risk-path matching
-	// escalates past a plain reviewer bead.
-	if revBead != "" && env.show != nil {
-		if rb, rerr := env.show(revBead); rerr == nil {
+	// escalates past a plain reviewer task.
+	if revTask != "" && env.show != nil {
+		if rb, rerr := env.show(revTask); rerr == nil {
 			switch {
 			case opts.SpawnReviewer && rb.Status == StatusClosed:
-				revBead = ""
+				revTask = ""
 			case opts.SpawnReviewer && explicitReviewer == "" && selectedRole != roleReviewer && !rb.HasLabel(roleLabel+selectedRole):
-				revBead = ""
+				revTask = ""
 			default:
-				if lr, lerr := beadRole(rb); lerr == nil && lr != "" {
+				if lr, lerr := taskRole(rb); lerr == nil && lr != "" {
 					selectedRole = lr
 				}
 			}
@@ -1236,14 +1236,14 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	prompt := buildReviewPassPrompt(b, st, nextRound, info, selectedRole, matchedSec)
 
 	var (
-		spawnedBead      string
+		spawnedTask      string
 		reviewerAction   string
 		autoPrefix       string
 		dispatchEnforced bool
 	)
-	if revBead == "" && opts.SpawnReviewer {
-		if env.createBead == nil {
-			return ReviewRequestResult{}, fmt.Errorf("%w: cannot spawn reviewer bead (bead creation unavailable)", errReviewLoop)
+	if revTask == "" && opts.SpawnReviewer {
+		if env.createTask == nil {
+			return ReviewRequestResult{}, fmt.Errorf("%w: cannot spawn reviewer task (task creation unavailable)", errReviewLoop)
 		}
 		if env.enforce != nil && !cfg.isOperator(by) {
 			prefix, err := env.enforce(b, "dispatch", by)
@@ -1261,25 +1261,25 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		if selectedRole != roleReviewer {
 			title = fmt.Sprintf("Review (%s) %s (%s)", selectedRole, shortTitle(b.Title, 38), b.ID)
 		}
-		// Never parent the reviewer under the implementer bead: open children
+		// Never parent the reviewer under the implementer task: open children
 		// prevent the implementer from transitioning to merged on PR merge.
-		created, err := env.createBead(BeadCreateOpts{
+		created, err := env.createTask(TaskCreateOpts{
 			Title:       title,
 			Type:        "task",
 			Priority:    b.Priority,
 			Parent:      b.Parent,
 			Labels:      labels,
-			Description: buildReviewerBeadDescription(b, info, nextRound, st.MaxRounds, selectedRole, matchedSec),
+			Description: buildReviewerTaskDescription(b, info, nextRound, st.MaxRounds, selectedRole, matchedSec),
 		})
 		if err != nil {
-			return ReviewRequestResult{}, fmt.Errorf("create reviewer bead for %s: %w", id, err)
+			return ReviewRequestResult{}, fmt.Errorf("create reviewer task for %s: %w", id, err)
 		}
-		revBead = created.ID
-		spawnedBead = created.ID
+		revTask = created.ID
+		spawnedTask = created.ID
 	}
 
-	if revBead != "" {
-		if spawnedBead == "" && env.enforce != nil && !cfg.isOperator(by) {
+	if revTask != "" {
+		if spawnedTask == "" && env.enforce != nil && !cfg.isOperator(by) {
 			prefix, err := env.enforce(b, "wake", by)
 			if err != nil {
 				return ReviewRequestResult{}, err
@@ -1288,11 +1288,11 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		}
 		told := false
 		if env.tell != nil {
-			if msg, terr := env.tell(revBead, prompt); terr == nil {
+			if msg, terr := env.tell(revTask, prompt); terr == nil {
 				if env.note != nil {
-					_ = env.note(revBead, prompt)
+					_ = env.note(revTask, prompt)
 				}
-				reviewerAction = "told reviewer " + revBead + ": " + msg
+				reviewerAction = "told reviewer " + revTask + ": " + msg
 				told = true
 			}
 		}
@@ -1306,27 +1306,27 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 				dispatchEnforced = true
 			}
 			if env.note != nil {
-				_ = env.note(revBead, prompt)
+				_ = env.note(revTask, prompt)
 			}
 			dispatchBy := by
 			if dispatchEnforced && !cfg.isOperator(by) {
 				// Already enforced and journaled the dispatch check above.
 				dispatchBy = cfg.operatorName()
 			}
-			msg, derr := env.dispatchReviewer(revBead, selectedRole, opts.Agent, dispatchBy)
+			msg, derr := env.dispatchReviewer(revTask, selectedRole, opts.Agent, dispatchBy)
 			if derr != nil {
-				return ReviewRequestResult{}, fmt.Errorf("dispatch reviewer %s: %w", revBead, derr)
+				return ReviewRequestResult{}, fmt.Errorf("dispatch reviewer %s: %w", revTask, derr)
 			}
-			reviewerAction = "dispatched reviewer " + revBead + ": " + msg
+			reviewerAction = "dispatched reviewer " + revTask + ": " + msg
 		} else if !told && env.note != nil {
-			_ = env.note(revBead, prompt)
+			_ = env.note(revTask, prompt)
 		}
-		st.ReviewerBead = revBead
+		st.ReviewerTask = revTask
 		st.ReviewerRole = selectedRole
-		if spawnedBead != "" {
+		if spawnedTask != "" {
 			st.ReviewerSpawned = true
-			if !slices.Contains(st.SpawnedReviewers, spawnedBead) {
-				st.SpawnedReviewers = append(st.SpawnedReviewers, spawnedBead)
+			if !slices.Contains(st.SpawnedReviewers, spawnedTask) {
+				st.SpawnedReviewers = append(st.SpawnedReviewers, spawnedTask)
 			}
 		} else if explicitReviewer != "" {
 			st.ReviewerSpawned = slices.Contains(st.SpawnedReviewers, explicitReviewer)
@@ -1337,7 +1337,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		Round:                nextRound,
 		HeadSHA:              info.HeadSHA,
 		PRURL:                info.PRURL,
-		Reviewer:             revBead,
+		Reviewer:             revTask,
 		ReviewerRole:         selectedRole,
 		MatchedSecurityPaths: matchedSec,
 		RequestedAt:          now,
@@ -1357,8 +1357,8 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 
 	roundStr := formatReviewRound(nextRound, st.MaxRounds)
 	noteText := fmt.Sprintf("REVIEW REQUEST: round %s head=%s", roundStr, short(info.HeadSHA))
-	if revBead != "" {
-		noteText += " reviewer=" + revBead
+	if revTask != "" {
+		noteText += " reviewer=" + revTask
 	}
 	if selectedRole != "" && selectedRole != roleReviewer {
 		noteText += " role=" + selectedRole
@@ -1373,8 +1373,8 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		_ = env.note(id, noteText)
 		if autoPrefix != "" && (by == "ticker" || by == "inbox-runner") {
 			autoLine := fmt.Sprintf("%s requested skeptical review round %s at %s (role %s)", autoPrefix, roundStr, short(info.HeadSHA), selectedRole)
-			if revBead != "" {
-				autoLine = fmt.Sprintf("%s requested skeptical review round %s at %s (role %s, reviewer %s)", autoPrefix, roundStr, short(info.HeadSHA), selectedRole, revBead)
+			if revTask != "" {
+				autoLine = fmt.Sprintf("%s requested skeptical review round %s at %s (role %s, reviewer %s)", autoPrefix, roundStr, short(info.HeadSHA), selectedRole, revTask)
 			}
 			_ = env.note(id, autoLine)
 		}
@@ -1383,7 +1383,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		_ = env.journal(journalRecord{
 			At:     now,
 			Kind:   journalReview,
-			Bead:   id,
+			Task:   id,
 			Class:  classHousekeeping,
 			Action: "request",
 			Pass:   true,
@@ -1393,7 +1393,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 			_ = env.journal(journalRecord{
 				At:     now,
 				Kind:   journalAuto,
-				Bead:   id,
+				Task:   id,
 				Class:  classHousekeeping,
 				Action: "review_request",
 				Pass:   true,
@@ -1411,7 +1411,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	}
 	return ReviewRequestResult{
 		State:                st,
-		SpawnedBead:          spawnedBead,
+		SpawnedTask:          spawnedTask,
 		ReviewerRole:         selectedRole,
 		MatchedSecurityPaths: matchedSec,
 		ReviewerAction:       reviewerAction,
@@ -1489,7 +1489,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 	}
 
 	if env.show == nil {
-		return ReviewVerdictResult{}, fmt.Errorf("%w: bead lookup unavailable", errReviewLoop)
+		return ReviewVerdictResult{}, fmt.Errorf("%w: task lookup unavailable", errReviewLoop)
 	}
 	b, err := env.show(id)
 	if err != nil {
@@ -1507,7 +1507,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 	if !exists {
 		st = ReviewLoopState{
 			Version:   reviewLoopSchemaVersion,
-			Bead:      id,
+			Task:      id,
 			MaxRounds: env.cfg.Review.effectiveMaxRounds(),
 		}
 	}
@@ -1542,7 +1542,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 		st.Rounds = append(st.Rounds, ReviewRound{
 			Round:       st.CurrentRound,
 			HeadSHA:     headSHA,
-			Reviewer:    st.ReviewerBead,
+			Reviewer:    st.ReviewerTask,
 			RequestedAt: now,
 			RequestedBy: by,
 		})
@@ -1582,7 +1582,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 		_ = env.journal(journalRecord{
 			At:     now,
 			Kind:   journalReview,
-			Bead:   id,
+			Task:   id,
 			Class:  0,
 			Action: "verdict:" + verdict,
 			Pass:   verdict == reviewVerdictCanMerge,
@@ -1612,11 +1612,11 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 		}
 		if env.event != nil {
 			_ = env.event(Event{
-				Bead:    id,
+				Task:    id,
 				Kind:    EventReviewPassed,
 				Summary: fmt.Sprintf("%s passed skeptical review round %s at %s (can merge): %s", id, roundStr, short(headSHA), shortTitle(summary, 120)),
 				At:      now,
-				Clears:  &InboxCondition{Kind: "bead_closed", Bead: id, Key: headSHA},
+				Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: headSHA},
 			})
 		}
 		cleanupSpawnedReviewers(env, b, &st, *r, by, now, &res)
@@ -1663,11 +1663,11 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 				res.RouteResult = r.RouteResult
 				if env.event != nil {
 					_ = env.event(Event{
-						Bead:    id,
+						Task:    id,
 						Kind:    EventReviewFeedback,
 						Summary: fmt.Sprintf("%s round %s cannot merge at %s (%d blocking finding(s)); could not tell implementer (%s)", id, roundStr, short(headSHA), len(findings), shortTitle(terr.Error(), 80)),
 						At:      now,
-						Clears:  &InboxCondition{Kind: "review_feedback", Bead: id, Key: headSHA},
+						Clears:  &InboxCondition{Kind: "review_feedback", Task: id, Key: headSHA},
 					})
 				}
 			}
@@ -1687,7 +1687,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 	return res, nil
 }
 
-func escalateReviewLoop(env reviewLoopEnv, b Bead, st *ReviewLoopState, headSHA, why string, now time.Time) error {
+func escalateReviewLoop(env reviewLoopEnv, b Task, st *ReviewLoopState, headSHA, why string, now time.Time) error {
 	st.State = reviewStateEscalated
 	st.EscalatedAt = now
 	st.EscalatedWhy = why
@@ -1714,7 +1714,7 @@ func escalateReviewLoop(env reviewLoopEnv, b Bead, st *ReviewLoopState, headSHA,
 		_ = env.journal(journalRecord{
 			At:     now,
 			Kind:   journalReview,
-			Bead:   b.ID,
+			Task:   b.ID,
 			Class:  classHousekeeping,
 			Action: "escalated",
 			Pass:   false,
@@ -1724,20 +1724,20 @@ func escalateReviewLoop(env reviewLoopEnv, b Bead, st *ReviewLoopState, headSHA,
 	return nil
 }
 
-// cleanupSpawnedReviewers automatically closes spawned sibling reviewer beads
+// cleanupSpawnedReviewers automatically closes spawned sibling reviewer tasks
 // with the passing verdict summary and resolves their role directories or
 // worktrees. It strictly guards against ever closing or resolving the
-// implementer bead (or any non-reviewer implementer bead), and never fails the
+// implementer task (or any non-reviewer implementer task), and never fails the
 // already-recorded verdict if cleanup is skipped, deferred, or errors.
-func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, r ReviewRound, by string, now time.Time, res *ReviewVerdictResult) {
+func cleanupSpawnedReviewers(env reviewLoopEnv, impl Task, st *ReviewLoopState, r ReviewRound, by string, now time.Time, res *ReviewVerdictResult) {
 	var targets []string
 	for _, rid := range st.SpawnedReviewers {
 		if rid != "" && rid != impl.ID && !slices.Contains(targets, rid) {
 			targets = append(targets, rid)
 		}
 	}
-	if st.ReviewerSpawned && st.ReviewerBead != "" && st.ReviewerBead != impl.ID && !slices.Contains(targets, st.ReviewerBead) {
-		targets = append(targets, st.ReviewerBead)
+	if st.ReviewerSpawned && st.ReviewerTask != "" && st.ReviewerTask != impl.ID && !slices.Contains(targets, st.ReviewerTask) {
+		targets = append(targets, st.ReviewerTask)
 	}
 	if len(targets) == 0 {
 		return
@@ -1755,29 +1755,29 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 		if env.show == nil {
 			continue
 		}
-		revBead, err := env.show(revID)
+		revTask, err := env.show(revID)
 		if err != nil {
 			msgs = append(msgs, fmt.Sprintf("cleanup lookup %s failed: %v", revID, err))
 			continue
 		}
-		if revBead.ID != revID || revBead.ID == impl.ID {
+		if revTask.ID != revID || revTask.ID == impl.ID {
 			continue
 		}
-		roleName, rerr := beadRole(revBead)
+		roleName, rerr := taskRole(revTask)
 		if rerr != nil || roleName == "" || roleName == roleImplementer {
 			msgs = append(msgs, fmt.Sprintf("cleanup refused for %s (not a reviewer role)", revID))
 			continue
 		}
 
-		closed := revBead.Status == StatusClosed
+		closed := revTask.Status == StatusClosed
 		cleanupEnforced := false
 		if !closed {
-			if env.closeBead == nil {
+			if env.closeTask == nil {
 				continue
 			}
 			var prefix string
 			if env.enforce != nil && !env.cfg.isOperator(by) {
-				p, eerr := env.enforce(revBead, "close", by)
+				p, eerr := env.enforce(revTask, "close", by)
 				if eerr != nil {
 					msgs = append(msgs, fmt.Sprintf("cleanup skipped for %s: %v", revID, eerr))
 					continue
@@ -1785,7 +1785,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 				prefix = p
 				cleanupEnforced = true
 			}
-			closeErr := env.closeBead(revID, closeReason)
+			closeErr := env.closeTask(revID, closeReason)
 			if closeErr != nil {
 				msgs = append(msgs, fmt.Sprintf("close reviewer %s failed: %v", revID, closeErr))
 				continue
@@ -1800,7 +1800,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 				_ = env.journal(journalRecord{
 					At:     now,
 					Kind:   journalReview,
-					Bead:   revID,
+					Task:   revID,
 					Class:  classHousekeeping,
 					Action: "cleanup_close",
 					Pass:   true,
@@ -1810,7 +1810,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 					_ = env.journal(journalRecord{
 						At:     now,
 						Kind:   journalAuto,
-						Bead:   revID,
+						Task:   revID,
 						Class:  classHousekeeping,
 						Action: "close",
 						Pass:   true,
@@ -1822,7 +1822,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 
 		if closed && env.resolveReviewer != nil {
 			if !cleanupEnforced && env.enforce != nil && !env.cfg.isOperator(by) {
-				if _, eerr := env.enforce(revBead, "resolve", by); eerr != nil {
+				if _, eerr := env.enforce(revTask, "resolve", by); eerr != nil {
 					msgs = append(msgs, fmt.Sprintf("resolve skipped for %s: %v", revID, eerr))
 					continue
 				}
@@ -1835,13 +1835,13 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 				} else {
 					msgs = append(msgs, "resolved "+revID)
 				}
-				if idx := slices.Index(st.PendingResolveBeads, revID); idx >= 0 {
-					st.PendingResolveBeads = slices.Delete(st.PendingResolveBeads, idx, idx+1)
+				if idx := slices.Index(st.PendingResolveTasks, revID); idx >= 0 {
+					st.PendingResolveTasks = slices.Delete(st.PendingResolveTasks, idx, idx+1)
 					pendingChanged = true
 				}
 			} else if strings.Contains(rerr.Error(), "still working") {
-				if !slices.Contains(st.PendingResolveBeads, revID) {
-					st.PendingResolveBeads = append(st.PendingResolveBeads, revID)
+				if !slices.Contains(st.PendingResolveTasks, revID) {
+					st.PendingResolveTasks = append(st.PendingResolveTasks, revID)
 					pendingChanged = true
 				}
 				msgs = append(msgs, fmt.Sprintf("resolve deferred for %s (%v)", revID, rerr))
@@ -1858,10 +1858,10 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Bead, st *ReviewLoopState, 
 	res.ReviewerCleanup = strings.Join(msgs, "; ")
 }
 
-func buildReviewerBeadDescription(impl Bead, info reviewHeadInfo, round, maxRounds int, selectedRole string, matchedSec []string) string {
+func buildReviewerTaskDescription(impl Task, info reviewHeadInfo, round, maxRounds int, selectedRole string, matchedSec []string) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "Skeptical review pass (round %s) for implementer bead %s: %s\n\n", formatReviewRound(round, maxRounds), impl.ID, impl.Title)
-	fmt.Fprintf(&s, "- Target bead: `%s`\n", impl.ID)
+	fmt.Fprintf(&s, "Skeptical review pass (round %s) for implementer task %s: %s\n\n", formatReviewRound(round, maxRounds), impl.ID, impl.Title)
+	fmt.Fprintf(&s, "- Target task: `%s`\n", impl.ID)
 	fmt.Fprintf(&s, "- Target head SHA: `%s`\n", info.HeadSHA)
 	if selectedRole != "" && selectedRole != roleReviewer {
 		fmt.Fprintf(&s, "- Review role: `%s`\n", selectedRole)
@@ -1881,7 +1881,7 @@ func buildReviewerBeadDescription(impl Bead, info reviewHeadInfo, round, maxRoun
 	if info.PRURL != "" {
 		fmt.Fprintf(&s, "- Pull request: %s\n", info.PRURL)
 	}
-	s.WriteString("\nReview the diff at the exact head commit against the target bead's description, design notes, and `## Acceptance` criteria.\n")
+	s.WriteString("\nReview the diff at the exact head commit against the target task's description, design notes, and `## Acceptance` criteria.\n")
 	fmt.Fprintf(&s, "Record the structured verdict with:\n`quartermaster review verdict %s --head %s --verdict can_merge|cannot_merge --summary \"...\" [--finding \"file:line: defect — consequence\"] [--later \"...\"]`\n\n", impl.ID, info.HeadSHA)
 	s.WriteString("## Acceptance\n\n")
 	fmt.Fprintf(&s, "- Exact commit `%s` inspected against `%s` description, design notes, and acceptance criteria\n", short(info.HeadSHA), impl.ID)
@@ -1890,9 +1890,9 @@ func buildReviewerBeadDescription(impl Bead, info reviewHeadInfo, round, maxRoun
 	return s.String()
 }
 
-func buildReviewPassPrompt(impl Bead, st ReviewLoopState, round int, info reviewHeadInfo, selectedRole string, matchedSec []string) string {
+func buildReviewPassPrompt(impl Task, st ReviewLoopState, round int, info reviewHeadInfo, selectedRole string, matchedSec []string) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "%s Skeptical review round %s for implementer bead %s: %s\n\n", reviewHeaderPrefix, formatReviewRound(round, st.MaxRounds), impl.ID, impl.Title)
+	fmt.Fprintf(&s, "%s Skeptical review round %s for implementer task %s: %s\n\n", reviewHeaderPrefix, formatReviewRound(round, st.MaxRounds), impl.ID, impl.Title)
 	fmt.Fprintf(&s, "- Head SHA: `%s`\n", info.HeadSHA)
 	if selectedRole != "" && selectedRole != roleReviewer {
 		fmt.Fprintf(&s, "- Review role: `%s`\n", selectedRole)
@@ -1913,7 +1913,7 @@ func buildReviewPassPrompt(impl Bead, st ReviewLoopState, round int, info review
 		fmt.Fprintf(&s, "- PR: %s\n", info.PRURL)
 	}
 	if desc := strings.TrimSpace(impl.Description); desc != "" {
-		fmt.Fprintf(&s, "\nTarget bead description & acceptance criteria:\n%s\n", desc)
+		fmt.Fprintf(&s, "\nTarget task description & acceptance criteria:\n%s\n", desc)
 	}
 	if len(st.Rounds) > 0 {
 		prev := st.Rounds[len(st.Rounds)-1]
@@ -1929,7 +1929,7 @@ func buildReviewPassPrompt(impl Bead, st ReviewLoopState, round int, info review
 	return s.String()
 }
 
-func buildReviewFeedbackPrompt(impl Bead, r ReviewRound, maxRounds int) string {
+func buildReviewFeedbackPrompt(impl Task, r ReviewRound, maxRounds int) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "%s Skeptical review round %s for %s returned verdict: cannot merge at head %s.\n", reviewHeaderPrefix, formatReviewRound(r.Round, maxRounds), impl.ID, short(r.HeadSHA))
 	fmt.Fprintf(&s, "Summary: %s\n", r.Summary)
@@ -1951,7 +1951,7 @@ func buildReviewFeedbackPrompt(impl Bead, r ReviewRound, maxRounds int) string {
 	return s.String()
 }
 
-func buildReviewPassedPrompt(impl Bead, r ReviewRound, maxRounds int) string {
+func buildReviewPassedPrompt(impl Task, r ReviewRound, maxRounds int) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "%s Skeptical review round %s for %s passed (can merge) at head %s: %s.", reviewHeaderPrefix, formatReviewRound(r.Round, maxRounds), impl.ID, short(r.HeadSHA), r.Summary)
 	if len(r.Later) > 0 {
@@ -1965,9 +1965,9 @@ func buildReviewPassedPrompt(impl Bead, r ReviewRound, maxRounds int) string {
 type reviewLoopTriggerEnv struct {
 	resolveHead     func(th Thread) (string, bool) // headSHA, readyForReview
 	changedFiles    func(th Thread, headSHA string) ([]string, error)
-	autoRequest     func(b Bead, headSHA, prURL string) (ReviewRequestResult, error)
+	autoRequest     func(b Task, headSHA, prURL string) (ReviewRequestResult, error)
 	resolveReviewer func(id string) (string, error)
-	show            func(id string) (Bead, error)
+	show            func(id string) (Task, error)
 	held            func(id string) bool
 	headless        func(id string) bool
 	event           func(Event) error
@@ -1975,7 +1975,7 @@ type reviewLoopTriggerEnv struct {
 }
 
 // drainPendingReviewerResolves completes deferred role-dir / worktree cleanup
-// for closed sibling reviewer beads whose agent was still finishing its turn
+// for closed sibling reviewer tasks whose agent was still finishing its turn
 // when `can_merge` was recorded.
 func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []string {
 	if env.resolveReviewer == nil {
@@ -1987,29 +1987,29 @@ func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []str
 	}
 	var lines []string
 	for _, item := range loops {
-		if len(item.PendingResolveBeads) == 0 {
+		if len(item.PendingResolveTasks) == 0 {
 			continue
 		}
-		unlock, err := lockReviewLoop(item.Bead)
+		unlock, err := lockReviewLoop(item.Task)
 		if err != nil {
 			continue
 		}
-		st, ok, lerr := loadReviewLoop(item.Bead)
-		if lerr != nil || !ok || len(st.PendingResolveBeads) == 0 {
+		st, ok, lerr := loadReviewLoop(item.Task)
+		if lerr != nil || !ok || len(st.PendingResolveTasks) == 0 {
 			unlock()
 			continue
 		}
 		var remaining []string
 		changed := false
-		for _, revID := range st.PendingResolveBeads {
-			if revID == "" || revID == st.Bead {
+		for _, revID := range st.PendingResolveTasks {
+			if revID == "" || revID == st.Task {
 				changed = true
 				continue
 			}
 			if env.show != nil {
 				rb, serr := env.show(revID)
 				if serr != nil {
-					if errors.Is(serr, errBeadNotFound) {
+					if errors.Is(serr, errTaskNotFound) {
 						changed = true
 						continue
 					}
@@ -2020,7 +2020,7 @@ func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []str
 					remaining = append(remaining, revID)
 					continue
 				}
-				if roleName, rerr := beadRole(rb); rerr != nil || roleName == "" || roleName == roleImplementer {
+				if roleName, rerr := taskRole(rb); rerr != nil || roleName == "" || roleName == roleImplementer {
 					changed = true
 					continue
 				}
@@ -2028,7 +2028,7 @@ func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []str
 			rmsg, rerr := env.resolveReviewer(revID)
 			if rerr == nil {
 				changed = true
-				lines = append(lines, fmt.Sprintf("resolved finished reviewer %s for %s: %s", revID, st.Bead, rmsg))
+				lines = append(lines, fmt.Sprintf("resolved finished reviewer %s for %s: %s", revID, st.Task, rmsg))
 				continue
 			}
 			if strings.Contains(rerr.Error(), "still working") {
@@ -2038,14 +2038,14 @@ func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []str
 			// Do not loop forever on permanent resolve errors; log and clear.
 			changed = true
 			if env.logf != nil {
-				env.logf("review loop %s deferred resolve %s: %v", st.Bead, revID, rerr)
+				env.logf("review loop %s deferred resolve %s: %v", st.Task, revID, rerr)
 			}
 		}
 		if changed {
-			st.PendingResolveBeads = remaining
+			st.PendingResolveTasks = remaining
 			st.UpdatedAt = now
 			if serr := saveReviewLoop(st); serr != nil && env.logf != nil {
-				env.logf("review loop %s save pending resolves: %v", st.Bead, serr)
+				env.logf("review loop %s save pending resolves: %v", st.Task, serr)
 			}
 		}
 		unlock()
@@ -2055,7 +2055,7 @@ func drainPendingReviewerResolves(env reviewLoopTriggerEnv, now time.Time) []str
 
 // reviewRequiredGated reports whether b's review:required label holds it for
 // an independent review. The review is automated, so the label always holds.
-func reviewRequiredGated(cfg Config, b Bead) bool {
+func reviewRequiredGated(cfg Config, b Task) bool {
 	return b.HasLabel(reviewRequiredLabel)
 }
 
@@ -2065,28 +2065,28 @@ func reviewLoopEligibleRole(name string) bool {
 
 // checkReviewLoopsPass inspects active implementer/autoresearch threads with
 // either an existing changes_requested review loop or the opt-in review:required
-// label. Beads labelled autoresearch:running are skipped so intermediate .auto/
+// label. Tasks labelled autoresearch:running are skipped so intermediate .auto/
 // commits never spam review rounds. For routine non-security_paths open PRs
 // that are not in an active changes_requested cycle, auto-trigger skips
 // stacking a redundant intermediate reviewer when an automated PR review gate
 // (or fresh current-head approval) already covers the head SHA; diffs matching
 // [review] security_paths always escalate fail-closed. Whenever a new clean
 // head SHA needs review (and no positive max_rounds cap has been reached), it
-// automatically triggers `review request --spawn` for review:required beads
+// automatically triggers `review request --spawn` for review:required tasks
 // (gated by autonomy class 3 + budget + head-SHA dedup), falling back to one
 // deduplicated review_needed inbox event when auto-trigger is skipped, disabled,
 // or fails.
 func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread, now time.Time) []string {
 	lines := drainPendingReviewerResolves(env, now)
 	for _, th := range threads {
-		b := th.Bead
+		b := th.Task
 		if b.Status == StatusClosed || b.Status == StatusNeedsMe {
 			continue
 		}
 		if b.HasLabel(autoresearchRunningLabel) {
 			continue
 		}
-		if role, err := cfg.resolveRoleForBead(b, ""); err != nil || !reviewLoopEligibleRole(role.Name) {
+		if role, err := cfg.resolveRoleForTask(b, ""); err != nil || !reviewLoopEligibleRole(role.Name) {
 			continue
 		}
 		st, exists, err := loadReviewLoop(b.ID)
@@ -2160,7 +2160,7 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		if !curExists {
 			cur = ReviewLoopState{
 				Version:   reviewLoopSchemaVersion,
-				Bead:      b.ID,
+				Task:      b.ID,
 				MaxRounds: cfg.Review.effectiveMaxRounds(),
 			}
 		}
@@ -2208,9 +2208,9 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		if cfg.Review.autoTriggerEnabled() && reviewRequiredGated(cfg, b) && env.autoRequest != nil {
 			switch {
 			case env.held != nil && env.held(b.ID):
-				autoSkip = "bead is on hold"
+				autoSkip = "task is on hold"
 			case env.headless != nil && env.headless(b.ID):
-				autoSkip = "headless-owned bead"
+				autoSkip = "headless-owned task"
 			default:
 				prURL := ""
 				if th.PR != nil && th.PR.State == "OPEN" {
@@ -2232,20 +2232,20 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 		roundStr := formatReviewRound(nextRound, cur.MaxRounds)
 		summary := fmt.Sprintf("%s has new head %s ready for skeptical review round %s; run `quartermaster review request %s --head %s --spawn`",
 			b.ID, short(headSHA), roundStr, b.ID, headSHA)
-		if cur.ReviewerBead != "" {
+		if cur.ReviewerTask != "" {
 			summary = fmt.Sprintf("%s has new head %s ready for skeptical review round %s (reviewer %s); run `quartermaster review request %s --head %s`",
-				b.ID, short(headSHA), roundStr, cur.ReviewerBead, b.ID, headSHA)
+				b.ID, short(headSHA), roundStr, cur.ReviewerTask, b.ID, headSHA)
 		}
 		if autoSkip != "" {
 			summary += fmt.Sprintf(" (auto-trigger skipped: %s)", shortTitle(autoSkip, 120))
 		}
 		if env.event != nil {
 			if err := env.event(Event{
-				Bead:    b.ID,
+				Task:    b.ID,
 				Kind:    EventReviewNeeded,
 				Summary: summary,
 				At:      now,
-				Clears:  &InboxCondition{Kind: "review_needed", Bead: b.ID, Key: headSHA},
+				Clears:  &InboxCondition{Kind: "review_needed", Task: b.ID, Key: headSHA},
 			}); err != nil {
 				if env.logf != nil {
 					env.logf("review loop %s event: %v", b.ID, err)
@@ -2273,7 +2273,7 @@ func (t Ticker) checkReviewLoops(threads []Thread, now time.Time) {
 			if th.Agent == nil || !agentReady(th.Agent) {
 				return "", false
 			}
-			wt, _, err := linkedWorktree(t.cfg, t.herdr, th.Bead)
+			wt, _, err := linkedWorktree(t.cfg, t.herdr, th.Task)
 			if err != nil || wt == nil || !gitWorktreeClean(wt.Path) {
 				return "", false
 			}
@@ -2288,12 +2288,12 @@ func (t Ticker) checkReviewLoops(threads []Thread, now time.Time) {
 		},
 		changedFiles: func(th Thread, headSHA string) ([]string, error) {
 			info := reviewHeadInfo{HeadSHA: headSHA}
-			if wt, _, err := linkedWorktree(t.cfg, t.herdr, th.Bead); err == nil && wt != nil {
+			if wt, _, err := linkedWorktree(t.cfg, t.herdr, th.Task); err == nil && wt != nil {
 				info.Workdir = wt.Path
 			}
-			return liveChangedFiles(t.cfg, th.Bead, info)
+			return liveChangedFiles(t.cfg, th.Task, info)
 		},
-		autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+		autoRequest: func(b Task, headSHA, prURL string) (ReviewRequestResult, error) {
 			return requestReview(t.cfg, liveReviewLoopEnv(t.cfg, t.herdr), b.ID, ReviewRequestOpts{
 				HeadSHA:       headSHA,
 				PRURL:         prURL,
@@ -2304,7 +2304,7 @@ func (t Ticker) checkReviewLoops(threads []Thread, now time.Time) {
 		resolveReviewer: func(id string) (string, error) {
 			return resolve(t.cfg, t.herdr, id, false)
 		},
-		show: t.beads.Show,
+		show: t.tasks.Show,
 		held: func(id string) bool {
 			_, ok := isJobHeld(id)
 			return ok
@@ -2327,9 +2327,9 @@ func (s *stringListFlag) Set(v string) error {
 }
 
 const reviewUsage = `usage:
-  quartermaster review request <bead> [--head <40-sha>] [--pr <url>] [--reviewer <rev-bead>] [--spawn] [--agent K] [--max-rounds N] [--reset] [--by WHO] [--json]
-  quartermaster review verdict <bead> (--file <json|-> | --verdict can_merge|cannot_merge --head <40-sha> --summary "..." [--finding "file:line: defect — consequence"]... [--later "..."]...) [--by WHO] [--no-route] [--json]
-  quartermaster review status [<bead>] [--json]`
+  quartermaster review request <task> [--head <40-sha>] [--pr <url>] [--reviewer <rev-task>] [--spawn] [--agent K] [--max-rounds N] [--reset] [--by WHO] [--json]
+  quartermaster review verdict <task> (--file <json|-> | --verdict can_merge|cannot_merge --head <40-sha> --summary "..." [--finding "file:line: defect — consequence"]... [--later "..."]...) [--by WHO] [--no-route] [--json]
+  quartermaster review status [<task>] [--json]`
 
 func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, out io.Writer) error {
 	if len(args) == 0 {
@@ -2342,8 +2342,8 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		fs.SetOutput(io.Discard)
 		head := fs.String("head", "", "40-character head commit SHA to review")
 		prU := fs.String("pr", "", "pull request URL (optional)")
-		reviewer := fs.String("reviewer", "", "existing role:reviewer bead ID")
-		spawn := fs.Bool("spawn", false, "create and dispatch a worktree-free role:reviewer bead if none is linked")
+		reviewer := fs.String("reviewer", "", "existing role:reviewer task ID")
+		spawn := fs.Bool("spawn", false, "create and dispatch a worktree-free role:reviewer task if none is linked")
 		agent := fs.String("agent", "", "agent kind override for spawned reviewer")
 		maxRounds := fs.Int("max-rounds", 0, "max ping-pong rounds before escalating to needs_me (0 = uncapped, default 0)")
 		reset := fs.Bool("reset", false, "reset round counter and escalation state (requires --by human/<operator>)")
@@ -2365,7 +2365,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		res, err := requestReview(cfg, env, pos[0], ReviewRequestOpts{
 			HeadSHA:       *head,
 			PRURL:         *prU,
-			ReviewerBead:  *reviewer,
+			ReviewerTask:  *reviewer,
 			SpawnReviewer: *spawn,
 			Agent:         *agent,
 			MaxRounds:     *maxRounds,
@@ -2477,7 +2477,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 			}
 			if !ok {
 				if *asJSON {
-					return writePrettyJSON(out, ReviewLoopState{Version: reviewLoopSchemaVersion, Bead: pos[0], MaxRounds: cfg.Review.effectiveMaxRounds()})
+					return writePrettyJSON(out, ReviewLoopState{Version: reviewLoopSchemaVersion, Task: pos[0], MaxRounds: cfg.Review.effectiveMaxRounds()})
 				}
 				fmt.Fprintf(out, "%s: no review loop recorded\n", pos[0])
 				return nil
@@ -2503,7 +2503,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 			return nil
 		}
 		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "BEAD\tSTATE\tROUND\tHEAD\tREVIEWER")
+		fmt.Fprintln(tw, "TASK\tSTATE\tROUND\tHEAD\tREVIEWER")
 		for _, st := range loops {
 			state := st.State
 			head := short(st.LastHeadSHA)
@@ -2512,7 +2512,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 				head = short(st.SkippedHeadSHA)
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-				st.Bead, orDash(state), formatReviewRound(st.CurrentRound, st.MaxRounds), orDash(head), orDash(st.ReviewerBead))
+				st.Task, orDash(state), formatReviewRound(st.CurrentRound, st.MaxRounds), orDash(head), orDash(st.ReviewerTask))
 		}
 		return tw.Flush()
 
@@ -2522,7 +2522,7 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 }
 
 func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
-	fmt.Fprintf(w, "bead:     %s\n", st.Bead)
+	fmt.Fprintf(w, "task:     %s\n", st.Task)
 	fmt.Fprintf(w, "state:    %s\n", orDash(st.State))
 	fmt.Fprintf(w, "rounds:   %s\n", formatReviewRound(st.CurrentRound, st.MaxRounds))
 	if st.MaxRounds > 0 {
@@ -2543,15 +2543,15 @@ func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
 	if st.SkippedHeadSHA != "" {
 		fmt.Fprintf(w, "skipped:  @%s (%s)\n", short(st.SkippedHeadSHA), orDash(st.SkippedGate))
 	}
-	if st.ReviewerBead != "" {
+	if st.ReviewerTask != "" {
 		if st.ReviewerRole != "" && st.ReviewerRole != roleReviewer {
-			fmt.Fprintf(w, "reviewer: %s (role:%s)\n", st.ReviewerBead, st.ReviewerRole)
+			fmt.Fprintf(w, "reviewer: %s (role:%s)\n", st.ReviewerTask, st.ReviewerRole)
 		} else {
-			fmt.Fprintf(w, "reviewer: %s\n", st.ReviewerBead)
+			fmt.Fprintf(w, "reviewer: %s\n", st.ReviewerTask)
 		}
 	}
-	if len(st.PendingResolveBeads) > 0 {
-		fmt.Fprintf(w, "cleanup:  pending resolve (%s)\n", strings.Join(st.PendingResolveBeads, ", "))
+	if len(st.PendingResolveTasks) > 0 {
+		fmt.Fprintf(w, "cleanup:  pending resolve (%s)\n", strings.Join(st.PendingResolveTasks, ", "))
 	}
 	if st.EscalatedWhy != "" {
 		fmt.Fprintf(w, "escalated: %s\n", st.EscalatedWhy)

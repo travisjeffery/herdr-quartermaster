@@ -9,8 +9,8 @@ import (
 
 // Small in-memory prompt fixtures supply their own note/status callbacks.
 // Interleaving tests below use the repository's revision-aware fake bd.
-func fixtureAnswerWriter(env promptEnv) func(Bead, string) error {
-	return func(expected Bead, note string) error {
+func fixtureAnswerWriter(env promptEnv) func(Task, string) error {
+	return func(expected Task, note string) error {
 		b, err := env.show(expected.ID)
 		if err != nil || b.Status != StatusNeedsMe || b.Notes != expected.Notes {
 			return errQuestionChanged
@@ -29,18 +29,18 @@ func TestQuestionCommittedWithJournalUnavailable(t *testing.T) {
 	}
 	f := newFakeQuestion("idle")
 	env := f.env()
-	q, ok := parseNeedsMeQuestion(f.bead.Notes)
+	q, ok := parseNeedsMeQuestion(f.task.Notes)
 	if !ok {
 		t.Fatal("invalid test question")
 	}
-	msg, err := answerNeedsMeVia(env, f.bead.ID, "1", q.Hash, "board")
-	if err != nil || !strings.Contains(msg, "answered "+f.bead.ID) || !strings.Contains(msg, q.Hash) || !strings.Contains(msg, "journal write not confirmed; worker not prompted") {
+	msg, err := answerNeedsMeVia(env, f.task.ID, "1", q.Hash, "board")
+	if err != nil || !strings.Contains(msg, "answered "+f.task.ID) || !strings.Contains(msg, q.Hash) || !strings.Contains(msg, "journal write not confirmed; worker not prompted") {
 		t.Fatalf("unexpected committed result: %q, %v", msg, err)
 	}
-	if _, err := answerNeedsMeVia(env, f.bead.ID, "1", q.Hash, "board"); err == nil {
+	if _, err := answerNeedsMeVia(env, f.task.ID, "1", q.Hash, "board"); err == nil {
 		t.Fatal("answered the same question twice")
 	}
-	if len(f.notes) != 1 || len(f.told) != 0 || f.bead.Status != StatusInProgress {
+	if len(f.notes) != 1 || len(f.told) != 0 || f.task.Status != StatusInProgress {
 		t.Fatal("unexpected answer or notification count")
 	}
 }
@@ -50,8 +50,8 @@ func TestQuestionGuardedCommitConflict(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			f, _, env := sampleRunBoard(exampleChoice)
 			db := runDBFor(f)
-			f.beads[0].answerRevision = "9007199254740993"
-			env.commitAnswer = func(b Bead, note string) error { return commitBDQuestion(db.run, b, note) }
+			f.tasks[0].answerRevision = "9007199254740993"
+			env.commitAnswer = func(b Task, note string) error { return commitBDQuestion(db.run, b, note) }
 			const replacement = "QUESTION: New sample?\nTap passkey revision: 0123456789abcdef0123456789abcdef\nOPTIONS:\n1. One\n2. Two\nCLASS: 0"
 			db.beforeUpdate = func(field string) {
 				if (phase == "before append" && field == "--append-notes") || (phase == "before resume" && field == "--status") {

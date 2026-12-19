@@ -208,7 +208,7 @@ func TestMergeGateFailsClosedOnPartialEvidence(t *testing.T) {
 
 func TestMergeTaskPolicy(t *testing.T) {
 	cfg := Config{BranchPrefix: "tj/"}
-	b := bead(StatusInProgress)
+	b := task(StatusInProgress)
 	p := *readyPR()
 	p.URL = "https://github.com/o/r/pull/7"
 	if !mergeTaskPolicy(cfg, b, p, true).Allowed {
@@ -262,17 +262,17 @@ func TestExecutorEnforcesMergeTaskPolicy(t *testing.T) {
 		pass bool
 	}{
 		{"authorized", func(*execFixture, *fakeGH) {}, true},
-		{"held", func(f *execFixture, _ *fakeGH) { f.bead.Status = StatusNeedsMe }, false},
-		{"blocked", func(f *execFixture, _ *fakeGH) { f.bead.Status = StatusBlocked }, false},
-		{"unrelated", func(f *execFixture, _ *fakeGH) { f.bead.Notes = "" }, false},
-		{"dial lowered", func(f *execFixture, _ *fakeGH) { f.bead.Labels = []string{"autonomy:3"} }, false},
+		{"held", func(f *execFixture, _ *fakeGH) { f.task.Status = StatusNeedsMe }, false},
+		{"blocked", func(f *execFixture, _ *fakeGH) { f.task.Status = StatusBlocked }, false},
+		{"unrelated", func(f *execFixture, _ *fakeGH) { f.task.Notes = "" }, false},
+		{"dial lowered", func(f *execFixture, _ *fakeGH) { f.task.Labels = []string{"autonomy:3"} }, false},
 		{"another author", func(_ *execFixture, g *fakeGH) { g.pr.Gate.Author = "other" }, false},
 		{"unprotected unapproved", func(_ *execFixture, g *fakeGH) { g.pr.ReviewDecision = ""; g.pr.Gate.Reviews = nil }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newExecFixture(t)
 			g := &fakeGH{pr: greenPR()}
-			f.bead.Notes = "PR: https://github.com/acme/app/pull/55"
+			f.task.Notes = "PR: https://github.com/acme/app/pull/55"
 			f.x.runners["github.pr.merge"] = mergeRunner{gh: g.run}
 			f.check(mergePlan("b-1"))
 			tc.edit(f, g)
@@ -295,14 +295,14 @@ func TestExplicitDigestApprovalResumesOnlyOlderNeedsMe(t *testing.T) {
 		t.Run(fmt.Sprintf("%s-newer=%v", tc.status, tc.newer), func(t *testing.T) {
 			f := newExecFixture(t)
 			g := &fakeGH{pr: greenPR()}
-			f.bead.Notes = "PR: https://github.com/acme/app/pull/55"
+			f.task.Notes = "PR: https://github.com/acme/app/pull/55"
 			f.x.runners["github.pr.merge"] = mergeRunner{gh: g.run}
 			f.check(mergePlan("b-1"))
 			now := time.Now()
-			f.bead.Status, f.bead.UpdatedAt = tc.status, now.Add(-time.Minute)
-			f.bead.Labels = []string{"autonomy:3"}
+			f.task.Status, f.task.UpdatedAt = tc.status, now.Add(-time.Minute)
+			f.task.Labels = []string{"autonomy:3"}
 			if tc.newer {
-				f.bead.UpdatedAt = now.Add(time.Minute)
+				f.task.UpdatedAt = now.Add(time.Minute)
 			}
 			if err := appendPlanEvent(f.digest, planEvent{At: now, Kind: planApproved, By: "TJ", Expires: now.Add(time.Hour), Pass: true}); err != nil {
 				t.Fatal(err)
@@ -322,7 +322,7 @@ func TestMergeObservationSurvivesOrdinaryTickerReloads(t *testing.T) {
 	currentUsername = func() (string, error) { return "runner", nil }
 	cfg := defaultConfig()
 	cfg.BranchPrefix = "tj/"
-	b := bead(StatusInProgress)
+	b := task(StatusInProgress)
 	b.Labels = []string{"autonomy:4"}
 	p := greenPR()
 	p.URL = "https://github.com/o/r/pull/7"

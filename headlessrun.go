@@ -111,7 +111,7 @@ func newHeadlessModel(cfg Config, lease *os.File) (*headlessModel, error) {
 	cmd := exec.Command("pi", args...)
 	cmd.Dir = home
 	for _, kv := range rpcWorkerEnv(cfg, "") {
-		if !strings.HasPrefix(kv, "BEADS_ACTOR=") && !strings.HasPrefix(kv, "QUARTERMASTER_EXEC_SOCKET=") {
+		if !strings.HasPrefix(kv, compatEnvTasksActorAssign) && !strings.HasPrefix(kv, "QUARTERMASTER_EXEC_SOCKET=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
@@ -169,7 +169,7 @@ func (m *headlessModel) propose(ctx context.Context, e *headlessEvent, timeout t
 }
 func headlessLiveDeps(cfg Config, propose func(*headlessEvent, func() error) (string, error)) headlessDeps {
 	return headlessDeps{
-		now: time.Now, show: (Beads{}).Show, propose: propose, send: rpcClient,
+		now: time.Now, show: (Tasks{}).Show, propose: propose, send: rpcClient,
 		status: func(id string) (rpcStatus, error) {
 			r, err := rpcClient(id, rpcRequest{Op: "status"})
 			if err != nil {
@@ -190,7 +190,7 @@ func headlessLiveDeps(cfg Config, propose func(*headlessEvent, func() error) (st
 			}
 			return *r.Receipt, nil
 		},
-		authorize: func(b Bead) error {
+		authorize: func(b Task) error {
 			fresh, err := loadConfig()
 			if err != nil {
 				return err
@@ -198,7 +198,7 @@ func headlessLiveDeps(cfg Config, propose func(*headlessEvent, func() error) (st
 			_, err = fresh.enforce(b, "resume", "coordinator")
 			return err
 		},
-		resource: func(en headlessEnrollment, b Bead) error {
+		resource: func(en headlessEnrollment, b Task) error {
 			fresh, err := loadConfig()
 			if err != nil {
 				return err
@@ -312,7 +312,7 @@ func headlessRun(cfg Config) error {
 }
 func headlessEnroll(cfg Config, id, url, by string) error {
 	if !rpcIDRE.MatchString(id) || prURL.FindString(url) != url {
-		return errors.New("enroll needs an exact native bead and GitHub PR URL")
+		return errors.New("enroll needs an exact native task and GitHub PR URL")
 	}
 	gate, err := headlessLock("admission", true)
 	if err != nil {
@@ -332,7 +332,7 @@ func headlessEnroll(cfg Config, id, url, by string) error {
 	if !exists && len(c.Enrolled) >= 32 {
 		return errors.New("bounded trial limit: 32 enrolled workers")
 	}
-	b, err := (Beads{}).Show(id)
+	b, err := (Tasks{}).Show(id)
 	if err != nil {
 		return err
 	}
@@ -364,26 +364,26 @@ func headlessEnroll(cfg Config, id, url, by string) error {
 	if pr.URL != url || pr.HeadSHA == "" || pr.Head != w.Branch || pr.State != "MERGED" {
 		return errors.New("post-merge enrollment requires the exact native worker branch/head already merged; pre-merge workers remain on the existing ticker path")
 	}
-	en := headlessEnrollment{Bead: id, Scope: headlessScope(b, cfg.repoFor(b)), Worker: headlessHash(w), PR: url, Head: pr.HeadSHA, Since: time.Now()}
+	en := headlessEnrollment{Task: id, Scope: headlessScope(b, cfg.repoFor(b)), Worker: headlessHash(w), PR: url, Head: pr.HeadSHA, Since: time.Now()}
 	if exists {
 		if existing.Scope != en.Scope || existing.Worker != en.Worker || existing.PR != en.PR || existing.Head != en.Head {
 			return errors.New("enrollment cannot replace scope or prior action receipts")
 		}
 		// Idempotent recovery if enrollment persisted before event publication.
 		en = existing
-		return writeEvent(Event{Bead: id, Kind: EventMerged, At: en.Since, Summary: "Explicitly enrolled post-merge follow-through; automated observation, not approval"})
+		return writeEvent(Event{Task: id, Kind: EventMerged, At: en.Since, Summary: "Explicitly enrolled post-merge follow-through; automated observation, not approval"})
 	}
 	c.Enrolled[id] = en
 	c.Epoch = rpcID()
 	if auto != "" {
-		if err = (Beads{}).Note(id, auto+" enrolled exact native worker/PR for headless follow-through; no new scope or approval, no accumulated backlog"); err != nil {
+		if err = (Tasks{}).Note(id, auto+" enrolled exact native worker/PR for headless follow-through; no new scope or approval, no accumulated backlog"); err != nil {
 			return err
 		}
 	}
 	if err := rpcSave(headlessPath("control.json"), c); err != nil {
 		return err
 	}
-	return writeEvent(Event{Bead: id, Kind: EventMerged, At: en.Since, Summary: "Explicitly enrolled post-merge follow-through; automated observation, not approval"})
+	return writeEvent(Event{Task: id, Kind: EventMerged, At: en.Since, Summary: "Explicitly enrolled post-merge follow-through; automated observation, not approval"})
 }
 func headlessMode(cfg Config, mode, by string) error {
 	gate, err := headlessLock("admission", true)
@@ -399,7 +399,7 @@ func headlessMode(cfg Config, mode, by string) error {
 		if mode == "paused" {
 			break
 		} // stopping admission never needs permission to resume work
-		b, err := (Beads{}).Show(id)
+		b, err := (Tasks{}).Show(id)
 		if err != nil {
 			return err
 		}
@@ -414,12 +414,12 @@ func headlessMode(cfg Config, mode, by string) error {
 }
 func headlessCmd(cfg Config, pos []string, by string, out io.Writer) error {
 	if len(pos) == 0 {
-		return errors.New("usage: headless enroll <bead> <PR-url> | run | pause | takeover | resume | status | watch | reports | ack <report-id>")
+		return errors.New("usage: headless enroll <task> <PR-url> | run | pause | takeover | resume | status | watch | reports | ack <report-id>")
 	}
 	switch pos[0] {
 	case "enroll":
 		if len(pos) != 3 {
-			return errors.New("enroll needs bead and exact PR URL")
+			return errors.New("enroll needs task and exact PR URL")
 		}
 		return headlessEnroll(cfg, pos[1], pos[2], by)
 	case "run":

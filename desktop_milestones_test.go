@@ -25,8 +25,8 @@ func TestDesktopMilestonePRMerged(t *testing.T) {
 	merged := *open
 	merged.State = "MERGED"
 
-	thOpen := thread(Bead{ID: "task-merge", Status: StatusInProgress, Title: "Caching"}, agent("idle", 1), open)
-	thMerged := thread(Bead{ID: "task-merge", Status: StatusInProgress, Title: "Caching"}, agent("idle", 1), &merged)
+	thOpen := thread(Task{ID: "task-merge", Status: StatusInProgress, Title: "Caching"}, agent("idle", 1), open)
+	thMerged := thread(Task{ID: "task-merge", Status: StatusInProgress, Title: "Caching"}, agent("idle", 1), &merged)
 
 	// First sight of an already-merged PR is baselined and emits no milestone.
 	if ms := desktopMilestonesForTransition(thMerged, Snapshot{}, true, DesktopConfig{}); len(ms) != 0 {
@@ -100,7 +100,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 		Checks:         []Check{{Name: "test", Status: "IN_PROGRESS"}},
 		DetailsFresh:   true,
 	}
-	prev := snapshot(thread(Bead{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), pending), Snapshot{}, now)
+	prev := snapshot(thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), pending), Snapshot{}, now)
 	if !prev.GreenTracked || prev.GreenKey != "" {
 		t.Fatalf("bad initial snapshot: %+v", prev)
 	}
@@ -109,7 +109,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 	draft := *pending
 	draft.IsDraft = true
 	draft.Checks = []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}}
-	if ms := desktopMilestonesForTransition(thread(Bead{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &draft), prev, false, DesktopConfig{}); len(ms) != 0 {
+	if ms := desktopMilestonesForTransition(thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &draft), prev, false, DesktopConfig{}); len(ms) != 0 {
 		t.Fatalf("draft PR emitted milestone: %+v", ms)
 	}
 
@@ -129,7 +129,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 		bad := *pending
 		bad.Checks = []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}}
 		mutate(&bad)
-		if ms := desktopMilestonesForTransition(thread(Bead{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &bad), prev, false, DesktopConfig{}); len(ms) != 0 {
+		if ms := desktopMilestonesForTransition(thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &bad), prev, false, DesktopConfig{}); len(ms) != 0 {
 			t.Fatalf("ineligible PR emitted milestone: %+v for %+v", ms, bad)
 		}
 	}
@@ -137,7 +137,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 	// Pre-upgrade snapshot (GreenTracked=false) must baseline without firing pr_green.
 	green := *pending
 	green.Checks = []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}}
-	thGreen := thread(Bead{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &green)
+	thGreen := thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &green)
 	legacyPrev := Snapshot{Group: GroupReview, PRNumber: 17, PRState: "OPEN", ReviewsSplit: true}
 	if ms := desktopMilestonesForTransition(thGreen, legacyPrev, false, DesktopConfig{}); len(ms) != 0 {
 		t.Fatalf("pre-upgrade snapshot spuriously fired pr_green: %+v", ms)
@@ -178,7 +178,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 	ready.Reviews = []Review{approvalOf("sha1", now)}
 	ready.Gate.Reviews = ready.Reviews
 	ready.Gate.At = now
-	thReady := thread(Bead{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), ready)
+	thReady := thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), ready)
 	msReady := desktopMilestonesForTransition(thReady, prev, false, DesktopConfig{})
 	if len(msReady) != 1 || msReady[0].Reason != "pr_ready" {
 		t.Fatalf("want 1 pr_ready milestone, got %+v", msReady)
@@ -204,7 +204,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 	pushedReady.Gate.Reviews = pushedReady.Reviews
 	pushedReady.Gate.At = now.Add(3 * time.Minute)
 	pushedReady.AutoMerge = &AutoMerge{Method: "SQUASH"}
-	thPushed := thread(Bead{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), pushedReady)
+	thPushed := thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), pushedReady)
 	msBoth := desktopMilestonesForTransition(thPushed, prev, false, DesktopConfig{})
 	if len(msBoth) != 1 || msBoth[0].Reason != "pr_ready" {
 		t.Fatalf("simultaneous green+ready should emit only pr_ready, got %+v", msBoth)
@@ -226,7 +226,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 		Checks:       []Check{{Name: "ci", Status: "COMPLETED", Conclusion: "SUCCESS"}},
 		DetailsFresh: true,
 	}
-	msPersonal := desktopMilestonesForTransition(thread(Bead{ID: "task-personal", Status: StatusInProgress}, agent("idle", 1), personalPR), personalPrev, false, DesktopConfig{})
+	msPersonal := desktopMilestonesForTransition(thread(Task{ID: "task-personal", Status: StatusInProgress}, agent("idle", 1), personalPR), personalPrev, false, DesktopConfig{})
 	if len(msPersonal) != 1 || msPersonal[0].Reason != "pr_green" || !strings.Contains(msPersonal[0].Summary, "green, ready for review") {
 		t.Fatalf("unexpected personal repo green milestone: %+v", msPersonal)
 	}
@@ -239,13 +239,13 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 	tapToken := "cXxiZWFkLTF8YWJjZGVmMTJ8MXwxNzAwMDAwMDAwfDAxMjM0NTY3ODlhYmNkZWY.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	cases := []struct {
 		name      string
-		bead      Bead
+		task      Task
 		wantSub   []string
 		forbidSub []string
 	}{
 		{
 			name: "structured QUESTION/OPTIONS with tap link",
-			bead: Bead{
+			task: Task{
 				ID:     "task-q1",
 				Status: StatusNeedsMe,
 				Title:  "Rollout decision",
@@ -263,7 +263,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 		},
 		{
 			name: "free-text note containing secrets and tokens",
-			bead: Bead{
+			task: Task{
 				ID:     "task-sec",
 				Status: StatusNeedsMe,
 				Title:  "Rotate credentials",
@@ -284,7 +284,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 		},
 		{
 			name: "tailnet MagicDNS, tap-links, inbox, and CLI flags scrubbed",
-			bead: Bead{
+			task: Task{
 				ID:     "task-tap",
 				Status: StatusNeedsMe,
 				Title:  "Check deploy",
@@ -295,7 +295,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 		},
 		{
 			name: "RUN note prefers explanation line and strips secrets",
-			bead: Bead{
+			task: Task{
 				ID:     "task-run",
 				Status: StatusNeedsMe,
 				Title:  "Login required",
@@ -306,7 +306,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 		},
 		{
 			name: "ANSI escapes, newlines, and bidi overrides stripped",
-			bead: Bead{
+			task: Task{
 				ID:     "task-ansi",
 				Status: StatusNeedsMe,
 				Title:  "Clean output",
@@ -317,7 +317,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 		},
 		{
 			name: "cookie header redacted without eating next question line",
-			bead: Bead{
+			task: Task{
 				ID:     "task-cookie",
 				Status: StatusNeedsMe,
 				Title:  "Auth issue",
@@ -328,7 +328,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 		},
 		{
 			name: "note that is only a secret falls back to safe title",
-			bead: Bead{
+			task: Task{
 				ID:     "task-fallback",
 				Status: StatusNeedsMe,
 				Title:  "Approve key rotation",
@@ -347,7 +347,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 				gotTitle, gotBody = title, body
 				return desktopResult{"submitted", "notifier-exited-zero"}
 			}
-			err := reconcileDesktopWith([]Thread{{Bead: tc.bead}}, nil, DesktopConfig{}, now.Add(time.Duration(i)*time.Minute), submit)
+			err := reconcileDesktopWith([]Thread{{Task: tc.task}}, nil, DesktopConfig{}, now.Add(time.Duration(i)*time.Minute), submit)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -366,7 +366,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := j.Items[tc.bead.ID]
+			r := j.Items[tc.task.ID]
 			rawJournal, err := os.ReadFile(desktopPath())
 			if err != nil {
 				t.Fatal(err)
@@ -390,7 +390,7 @@ func TestDesktopNeedsMeNewQuestionVsBookkeepingAndUpgrade(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC)
 
-	// Simulate an existing pre-upgrade receipt (PromptHash=="") for an active needs_me bead.
+	// Simulate an existing pre-upgrade receipt (PromptHash=="") for an active needs_me task.
 	if err := rpcPrivateDir(desktopDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestDesktopNeedsMeNewQuestionVsBookkeepingAndUpgrade(t *testing.T) {
 	}
 
 	// Upgrading adopts the question hash without re-notifying.
-	th := Thread{Bead: Bead{ID: "task-existing", Status: StatusNeedsMe, Notes: "QUESTION: First question?"}}
+	th := Thread{Task: Task{ID: "task-existing", Status: StatusNeedsMe, Notes: "QUESTION: First question?"}}
 	if err := reconcileDesktopWith([]Thread{th}, nil, DesktopConfig{}, now, submit); err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +430,7 @@ func TestDesktopNeedsMeNewQuestionVsBookkeepingAndUpgrade(t *testing.T) {
 	}
 
 	// Appending a bookkeeping note (AUTO:/PR:) does not trigger a duplicate alert.
-	th.Bead.Notes += "\nAUTO: [worker L5 C2] pushed commit\nPR: https://github.com/acme/app/pull/1"
+	th.Task.Notes += "\nAUTO: [worker L5 C2] pushed commit\nPR: https://github.com/acme/app/pull/1"
 	if err := reconcileDesktopWith([]Thread{th}, nil, DesktopConfig{}, now.Add(2*time.Minute), submit); err != nil {
 		t.Fatal(err)
 	}
@@ -438,8 +438,8 @@ func TestDesktopNeedsMeNewQuestionVsBookkeepingAndUpgrade(t *testing.T) {
 		t.Fatalf("bookkeeping note triggered duplicate alert: calls=%d", calls)
 	}
 
-	// A genuinely new question on the same needs_me bead triggers a fresh notification.
-	th.Bead.Notes += "\nQUESTION: Second distinct question?"
+	// A genuinely new question on the same needs_me task triggers a fresh notification.
+	th.Task.Notes += "\nQUESTION: Second distinct question?"
 	if err := reconcileDesktopWith([]Thread{th}, nil, DesktopConfig{}, now.Add(4*time.Minute), submit); err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +464,7 @@ func TestDesktopCoalescingRateLimitingAndMilestoneRetry(t *testing.T) {
 	}
 
 	// T=0: first milestone fires immediately.
-	m1 := desktopMilestone{Key: desktopMilestoneKey("pr_merged", "task-1", "#1"), Bead: "task-1", Reason: "pr_merged", Summary: "task-1: acme/app#1 merged"}
+	m1 := desktopMilestone{Key: desktopMilestoneKey("pr_merged", "task-1", "#1"), Task: "task-1", Reason: "pr_merged", Summary: "task-1: acme/app#1 merged"}
 	if err := reconcileDesktopWith(nil, []desktopMilestone{m1}, DesktopConfig{}, now, submit); err != nil {
 		t.Fatal(err)
 	}
@@ -473,9 +473,9 @@ func TestDesktopCoalescingRateLimitingAndMilestoneRetry(t *testing.T) {
 	}
 
 	// T=15s, 30s, 45s (inside 60s cooldown): burst of 3 milestones + needs_me queues without spamming.
-	m2 := desktopMilestone{Key: desktopMilestoneKey("pr_merged", "task-2", "#2"), Bead: "task-2", Reason: "pr_merged", Summary: "task-2: acme/app#2 merged"}
-	m3 := desktopMilestone{Key: desktopMilestoneKey("pr_green", "task-3", "3@sha"), Bead: "task-3", Reason: "pr_green", Summary: "task-3: acme/app#3 green, awaiting review"}
-	needsTh := Thread{Bead: Bead{ID: "task-4", Status: StatusNeedsMe, Notes: "QUESTION: Proceed with cutover?"}}
+	m2 := desktopMilestone{Key: desktopMilestoneKey("pr_merged", "task-2", "#2"), Task: "task-2", Reason: "pr_merged", Summary: "task-2: acme/app#2 merged"}
+	m3 := desktopMilestone{Key: desktopMilestoneKey("pr_green", "task-3", "3@sha"), Task: "task-3", Reason: "pr_green", Summary: "task-3: acme/app#3 green, awaiting review"}
+	needsTh := Thread{Task: Task{ID: "task-4", Status: StatusNeedsMe, Notes: "QUESTION: Proceed with cutover?"}}
 
 	if err := reconcileDesktopWith(nil, []desktopMilestone{m2}, DesktopConfig{}, now.Add(15*time.Second), submit); err != nil {
 		t.Fatal(err)
@@ -515,7 +515,7 @@ func TestDesktopCoalescingRateLimitingAndMilestoneRetry(t *testing.T) {
 
 	// Failed milestone retries safely on next tick after backoff even when milestones slice is empty.
 	failNext = true
-	m5 := desktopMilestone{Key: desktopMilestoneKey("pr_ready", "task-5", "5@sha"), Bead: "task-5", Reason: "pr_ready", Summary: "task-5: acme/app#5 ready to merge (approved)"}
+	m5 := desktopMilestone{Key: desktopMilestoneKey("pr_ready", "task-5", "5@sha"), Task: "task-5", Reason: "pr_ready", Summary: "task-5: acme/app#5 ready to merge (approved)"}
 	if err := reconcileDesktopWith([]Thread{needsTh}, []desktopMilestone{m5}, DesktopConfig{}, now.Add(2*time.Minute), submit); err == nil {
 		t.Fatal("expected notifier failure error")
 	}
@@ -549,7 +549,7 @@ func TestDesktopBurstTruncationAndUnknownMilestoneNoReplay(t *testing.T) {
 		id := "task-" + string(rune('a'+i-1))
 		milestones = append(milestones, desktopMilestone{
 			Key:     desktopMilestoneKey("pr_merged", id, id),
-			Bead:    id,
+			Task:    id,
 			Reason:  "pr_merged",
 			Summary: id + ": acme/app#1 merged",
 		})
@@ -627,7 +627,7 @@ cooldown_seconds = 15
 	// needs_me_summary = false falls back to generic fixed wording.
 	var gotTitle, gotBody string
 	now := time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC)
-	th := Thread{Bead: Bead{ID: "task-private", Status: StatusNeedsMe, Notes: "QUESTION: Secret detail?"}}
+	th := Thread{Task: Task{ID: "task-private", Status: StatusNeedsMe, Notes: "QUESTION: Secret detail?"}}
 	if err := reconcileDesktopWith([]Thread{th}, nil, cfg.Desktop, now, func(title, body string) desktopResult {
 		gotTitle, gotBody = title, body
 		return desktopResult{"submitted", "notifier-exited-zero"}
@@ -645,7 +645,7 @@ cooldown_seconds = 15
 		t.Fatalf("disabled loadConfig: %v", err)
 	}
 	calls := 0
-	if err := reconcileDesktopWith([]Thread{th}, []desktopMilestone{{Key: "milestone:pr_merged:x:1", Bead: "x", Reason: "pr_merged", Summary: "x: #1 merged"}}, cfg.Desktop, now.Add(time.Minute), func(_, _ string) desktopResult {
+	if err := reconcileDesktopWith([]Thread{th}, []desktopMilestone{{Key: "milestone:pr_merged:x:1", Task: "x", Reason: "pr_merged", Summary: "x: #1 merged"}}, cfg.Desktop, now.Add(time.Minute), func(_, _ string) desktopResult {
 		calls++
 		return desktopResult{"submitted", "notifier-exited-zero"}
 	}); err != nil {
@@ -702,19 +702,19 @@ func TestDesktopTickerMilestonesEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	beadsFile := filepath.Join(dir, "beads.json")
-	writeBeads := func(beads []Bead) {
+	tasksFile := filepath.Join(dir, "beads.json")
+	writeTasks := func(tasks []Task) {
 		t.Helper()
-		b, err := json.Marshal(beads)
+		b, err := json.Marshal(tasks)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(beadsFile, b, 0o600); err != nil {
+		if err := os.WriteFile(tasksFile, b, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	notifyLog := filepath.Join(dir, "notify-payloads.log")
-	t.Setenv("FIXTURE_BEADS_FILE", beadsFile)
+	t.Setenv("FIXTURE_BEADS_FILE", tasksFile)
 	t.Setenv("NOTIFY_PAYLOADS", notifyLog)
 	write("bd", "IFS= read -r line < \"$FIXTURE_BEADS_FILE\"\nprintf '%s\\n' \"$line\"\n")
 	write("herdr", `case "$*" in
@@ -736,7 +736,7 @@ esac
 	st.LastGH = now // keep PR fixtures controlled directly in st.PRs
 
 	// Tick 1: baseline two open PRs with pending checks.
-	writeBeads([]Bead{
+	writeTasks([]Task{
 		{ID: "task-a", Status: StatusInProgress, Title: "Feature A"},
 		{ID: "task-b", Status: StatusInProgress, Title: "Feature B"},
 	})
@@ -768,7 +768,7 @@ esac
 		Number: 11, Title: "Feature B PR", URL: "https://github.com/acme/app/pull/11",
 		State: "MERGED", HeadSHA: "shaB1",
 	}
-	writeBeads([]Bead{
+	writeTasks([]Task{
 		{ID: "task-a", Status: StatusInProgress, Title: "Feature A"},
 		{ID: "task-b", Status: StatusInProgress, Title: "Feature B"},
 		{ID: "task-c", Status: StatusNeedsMe, Title: "Decision C", Notes: "QUESTION: Ship canary now? Tap: http://100.64.0.9:8642/tap/cXx0YXNrLWN8aGFzaHwyfDE3MDAwMDAwMDB8bm9uY2U.BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"},

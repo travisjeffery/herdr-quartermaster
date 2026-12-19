@@ -42,9 +42,9 @@ func ciPR(number int, sha string, checks ...Check) *PR {
 	}
 }
 
-func ciThread(b Bead, pr *PR) Thread {
+func ciThread(b Task, pr *PR) Thread {
 	th := Thread{
-		Bead: b,
+		Task: b,
 		PR:   pr,
 	}
 	if pr != nil {
@@ -202,7 +202,7 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 
 	cfg := defaultConfig()
 	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
-	bead := Bead{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
+	task := Task{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
 	now := t0
 
 	var reruns []string
@@ -235,8 +235,8 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 			reruns = append(reruns, repo+"#"+runID)
 			return nil
 		},
-		canRunLevel: func(b Bead) (bool, string) { return true, "" },
-		enforce: func(b Bead, at time.Time) (string, int, int, error) {
+		canRunLevel: func(b Task) (bool, string) { return true, "" },
+		enforce: func(b Task, at time.Time) (string, int, int, error) {
 			return "AUTO: [ticker L4 C3]", 4, 3, nil
 		},
 		note: func(id, text string) error {
@@ -251,12 +251,12 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 
 	// Baseline: checks pending on sha1.
 	pendingPR := ciPR(42, "sha1111", Check{Name: "test", Status: "IN_PROGRESS"})
-	th0 := ciThread(bead, pendingPR)
+	th0 := ciThread(task, pendingPR)
 	prev := snapshot(th0, Snapshot{}, now)
 
 	// Attempt 1: job 5001 fails with lost runner communication -> rerun 1/2, suppress checks_failing.
 	fail1PR := ciPR(42, "sha1111", ciCheck("test", "FAILURE", "acme/app", "1001", 5001, "2026-11-24T12:01:00Z"))
-	th1 := ciThread(bead, fail1PR)
+	th1 := ciThread(task, fail1PR)
 	out1 := transition(th1, prev, false, now.Add(time.Minute))
 	snap1 := snapshot(th1, prev, now.Add(time.Minute))
 	res1 := runCIRerun(cfg, env, th1, prev, false, true, hasEventKind(out1.Events, EventFailing), &snap1, now.Add(time.Minute))
@@ -303,7 +303,7 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 		}, nil
 	}
 	fail2PR := ciPR(42, "sha1111", ciCheck("test", "FAILURE", "acme/app", "1001", 5002, "2026-11-24T12:03:00Z"))
-	th2 := ciThread(bead, fail2PR)
+	th2 := ciThread(task, fail2PR)
 	out2 := transition(th2, snap1b, false, now.Add(3*time.Minute))
 	snap2 := snapshot(th2, snap1b, now.Add(3*time.Minute))
 	res2 := runCIRerun(cfg, env, th2, snap1b, false, true, hasEventKind(out2.Events, EventFailing), &snap2, now.Add(3*time.Minute))
@@ -319,7 +319,7 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 
 	// Attempt 3: job 5003 fails again -> max_reruns (2) exhausted -> MUST surface checks_failing + worker prompt!
 	fail3PR := ciPR(42, "sha1111", ciCheck("test", "FAILURE", "acme/app", "1001", 5003, "2026-11-24T12:05:00Z"))
-	th3 := ciThread(bead, fail3PR)
+	th3 := ciThread(task, fail3PR)
 	out3 := transition(th3, snap2, false, now.Add(5*time.Minute))
 	snap3 := snapshot(th3, snap2, now.Add(5*time.Minute))
 	res3 := runCIRerun(cfg, env, th3, snap2, false, true, hasEventKind(out3.Events, EventFailing), &snap3, now.Add(5*time.Minute))
@@ -359,7 +359,7 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
-	bead := Bead{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
+	task := Task{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
 	now := t0
 
 	t.Run("same workflow run with one flake job and one lint failure", func(t *testing.T) {
@@ -392,15 +392,15 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 				rerunCalls++
 				return nil
 			},
-			canRunLevel: func(b Bead) (bool, string) { return true, "" },
+			canRunLevel: func(b Task) (bool, string) { return true, "" },
 		}
 
-		prev := snapshot(ciThread(bead, ciPR(10, "sha-mix", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
+		prev := snapshot(ciThread(task, ciPR(10, "sha-mix", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
 		pr := ciPR(10, "sha-mix",
 			ciCheck("test", "FAILURE", "acme/app", "2001", 6001, "2026-11-24T12:01:00Z"),
 			ciCheck("lint", "FAILURE", "acme/app", "2001", 6002, "2026-11-24T12:01:05Z"),
 		)
-		th := ciThread(bead, pr)
+		th := ciThread(task, pr)
 		out := transition(th, prev, false, now.Add(time.Minute))
 		snap := snapshot(th, prev, now.Add(time.Minute))
 		res := runCIRerun(cfg, env, th, prev, false, true, hasEventKind(out.Events, EventFailing), &snap, now.Add(time.Minute))
@@ -438,15 +438,15 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 				rerunCalls++
 				return nil
 			},
-			canRunLevel: func(b Bead) (bool, string) { return true, "" },
+			canRunLevel: func(b Task) (bool, string) { return true, "" },
 		}
 
-		prev := snapshot(ciThread(bead, ciPR(11, "sha-mix2", Check{Name: "unit", Status: "IN_PROGRESS"})), Snapshot{}, now)
+		prev := snapshot(ciThread(task, ciPR(11, "sha-mix2", Check{Name: "unit", Status: "IN_PROGRESS"})), Snapshot{}, now)
 		pr := ciPR(11, "sha-mix2",
 			ciCheck("integration", "FAILURE", "acme/app", "2001", 6001, "2026-11-24T12:01:00Z"),
 			ciCheck("unit", "FAILURE", "acme/app", "2002", 7001, "2026-11-24T12:01:02Z"),
 		)
-		th := ciThread(bead, pr)
+		th := ciThread(task, pr)
 		out := transition(th, prev, false, now.Add(time.Minute))
 		snap := snapshot(th, prev, now.Add(time.Minute))
 		res := runCIRerun(cfg, env, th, prev, false, true, hasEventKind(out.Events, EventFailing), &snap, now.Add(time.Minute))
@@ -470,15 +470,15 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 				rerunCalls++
 				return nil
 			},
-			canRunLevel: func(b Bead) (bool, string) { return true, "" },
+			canRunLevel: func(b Task) (bool, string) { return true, "" },
 		}
 
-		prev := snapshot(ciThread(bead, ciPR(12, "sha-ext", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
+		prev := snapshot(ciThread(task, ciPR(12, "sha-ext", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
 		pr := ciPR(12, "sha-ext",
 			ciCheck("test", "FAILURE", "acme/app", "2001", 6001, "2026-11-24T12:01:00Z"),
 			Check{Context: "external-ci", State: "FAILURE", TargetURL: "https://ci.example.com/builds/99"},
 		)
-		th := ciThread(bead, pr)
+		th := ciThread(task, pr)
 		out := transition(th, prev, false, now.Add(time.Minute))
 		snap := snapshot(th, prev, now.Add(time.Minute))
 		res := runCIRerun(cfg, env, th, prev, false, true, hasEventKind(out.Events, EventFailing), &snap, now.Add(time.Minute))
@@ -512,12 +512,12 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 				rerunCalls++
 				return nil
 			},
-			canRunLevel: func(b Bead) (bool, string) { return true, "" },
+			canRunLevel: func(b Task) (bool, string) { return true, "" },
 		}
 
-		prev := snapshot(ciThread(bead, ciPR(13, "sha-flip", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
+		prev := snapshot(ciThread(task, ciPR(13, "sha-flip", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
 		// Attempt 1: flake -> rerun & suppress.
-		th1 := ciThread(bead, ciPR(13, "sha-flip", ciCheck("test", "FAILURE", "acme/app", "3001", 8001, "2026-11-24T12:01:00Z")))
+		th1 := ciThread(task, ciPR(13, "sha-flip", ciCheck("test", "FAILURE", "acme/app", "3001", 8001, "2026-11-24T12:01:00Z")))
 		out1 := transition(th1, prev, false, now.Add(time.Minute))
 		snap1 := snapshot(th1, prev, now.Add(time.Minute))
 		res1 := runCIRerun(cfg, env, th1, prev, false, true, hasEventKind(out1.Events, EventFailing), &snap1, now.Add(time.Minute))
@@ -529,7 +529,7 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 		// transitionWith does not emit EventFailing because prev.Failing == ["test"],
 		// so runCIRerun must emit EventFailing + prompt itself!
 		isFlake = false
-		th2 := ciThread(bead, ciPR(13, "sha-flip", ciCheck("test", "FAILURE", "acme/app", "3001", 8002, "2026-11-24T12:03:00Z")))
+		th2 := ciThread(task, ciPR(13, "sha-flip", ciCheck("test", "FAILURE", "acme/app", "3001", 8002, "2026-11-24T12:03:00Z")))
 		out2 := transition(th2, snap1, false, now.Add(3*time.Minute))
 		if hasEventKind(out2.Events, EventFailing) {
 			t.Fatal("test precondition: transitionWith should not have re-emitted EventFailing for identical check names")
@@ -548,7 +548,7 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 func TestCIRerunNewHeadSHAResetsCounter(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
-	bead := Bead{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
+	task := Task{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
 	now := t0
 
 	rerunCalls := 0
@@ -568,12 +568,12 @@ func TestCIRerunNewHeadSHAResetsCounter(t *testing.T) {
 			rerunCalls++
 			return nil
 		},
-		canRunLevel: func(b Bead) (bool, string) { return true, "" },
+		canRunLevel: func(b Task) (bool, string) { return true, "" },
 	}
 
 	// Exhaust sha1 (already at 2/2 reruns).
 	prOld := ciPR(42, "sha1111", ciCheck("test", "FAILURE", "acme/app", "4001", 9001, "2026-11-24T12:01:00Z"))
-	prev := snapshot(ciThread(bead, prOld), Snapshot{}, now)
+	prev := snapshot(ciThread(task, prOld), Snapshot{}, now)
 	prev.CIRerun = &CIRerunSnapshot{
 		Key:                 ciRerunPRKey(prOld),
 		Reruns:              2,
@@ -583,7 +583,7 @@ func TestCIRerunNewHeadSHAResetsCounter(t *testing.T) {
 
 	// Push new commit sha2222: counter MUST reset and allow a fresh rerun 1/2.
 	prNew := ciPR(42, "sha2222", ciCheck("test", "FAILURE", "acme/app", "4002", 9002, "2026-11-24T12:10:00Z"))
-	thNew := ciThread(bead, prNew)
+	thNew := ciThread(task, prNew)
 	out := transition(thNew, prev, false, now.Add(10*time.Minute))
 	snap := snapshot(thNew, prev, now.Add(10*time.Minute))
 	res := runCIRerun(cfg, env, thNew, prev, false, true, hasEventKind(out.Events, EventFailing), &snap, now.Add(10*time.Minute))
@@ -622,52 +622,52 @@ func TestCIRerunAutonomyGating(t *testing.T) {
 		return env
 	}
 
-	// Case 1: bead with autonomy:2 below default min_level=3 -> must NOT rerun or suppress.
+	// Case 1: task with autonomy:2 below default min_level=3 -> must NOT rerun or suppress.
 	cfg := strictGateConfig()
-	beadLow := Bead{ID: "task-low", Title: "Low autonomy", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
-	prev := snapshot(ciThread(beadLow, prPending), Snapshot{}, now)
-	thLow := ciThread(beadLow, prFail)
+	taskLow := Task{ID: "task-low", Title: "Low autonomy", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
+	prev := snapshot(ciThread(taskLow, prPending), Snapshot{}, now)
+	thLow := ciThread(taskLow, prFail)
 	out := transition(thLow, prev, false, now.Add(time.Minute))
 	snap := snapshot(thLow, prev, now.Add(time.Minute))
 	reruns, inspected := 0, 0
 	res := runCIRerun(cfg, makeEnv(cfg, &reruns, &inspected), thLow, prev, false, true, hasEventKind(out.Events, EventFailing), &snap, now.Add(time.Minute))
 	if reruns != 0 || inspected != 0 || res.SuppressFailing {
-		t.Fatalf("L2 bead below min_level=3 should skip immediately: reruns=%d inspected=%d res=%+v", reruns, inspected, res)
+		t.Fatalf("L2 task below min_level=3 should skip immediately: reruns=%d inspected=%d res=%+v", reruns, inspected, res)
 	}
 
-	// Case 2: bead with autonomy:3 meets default min_level=3 -> auto-reruns!
-	beadOK := Bead{ID: "task-ok", Title: "L3 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:3"}}
-	prevOK := snapshot(ciThread(beadOK, prPending), Snapshot{}, now)
-	thOK := ciThread(beadOK, prFail)
+	// Case 2: task with autonomy:3 meets default min_level=3 -> auto-reruns!
+	taskOK := Task{ID: "task-ok", Title: "L3 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:3"}}
+	prevOK := snapshot(ciThread(taskOK, prPending), Snapshot{}, now)
+	thOK := ciThread(taskOK, prFail)
 	outOK := transition(thOK, prevOK, false, now.Add(time.Minute))
 	snapOK := snapshot(thOK, prevOK, now.Add(time.Minute))
 	reruns, inspected = 0, 0
 	resOK := runCIRerun(cfg, makeEnv(cfg, &reruns, &inspected), thOK, prevOK, false, true, hasEventKind(outOK.Events, EventFailing), &snapOK, now.Add(time.Minute))
 	if reruns != 1 || !resOK.SuppressFailing {
-		t.Fatalf("L3 bead meeting min_level=3 should rerun: reruns=%d res=%+v", reruns, resOK)
+		t.Fatalf("L3 task meeting min_level=3 should rerun: reruns=%d res=%+v", reruns, resOK)
 	}
 
-	// Case 3: custom min_level=5 blocks an L4 bead.
+	// Case 3: custom min_level=5 blocks an L4 task.
 	cfgStrict := strictGateConfig()
 	cfgStrict.CIRerun.MinLevel = intPtr(5)
-	beadL4 := Bead{ID: "task-l4", Title: "L4 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:4"}}
-	prevL4 := snapshot(ciThread(beadL4, prPending), Snapshot{}, now)
-	thL4 := ciThread(beadL4, prFail)
+	taskL4 := Task{ID: "task-l4", Title: "L4 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:4"}}
+	prevL4 := snapshot(ciThread(taskL4, prPending), Snapshot{}, now)
+	thL4 := ciThread(taskL4, prFail)
 	outL4 := transition(thL4, prevL4, false, now.Add(time.Minute))
 	snapL4 := snapshot(thL4, prevL4, now.Add(time.Minute))
 	reruns, inspected = 0, 0
 	resL4 := runCIRerun(cfgStrict, makeEnv(cfgStrict, &reruns, &inspected), thL4, prevL4, false, true, hasEventKind(outL4.Events, EventFailing), &snapL4, now.Add(time.Minute))
 	if reruns != 0 || resL4.SuppressFailing {
-		t.Fatalf("L4 bead below min_level=5 should not rerun: reruns=%d res=%+v", reruns, resL4)
+		t.Fatalf("L4 task below min_level=5 should not rerun: reruns=%d res=%+v", reruns, resL4)
 	}
 
-	// Case 4: global autonomy-off stop file caps every bead at L2 -> blocks auto-rerun even on L5 bead.
+	// Case 4: global autonomy-off stop file caps every task at L2 -> blocks auto-rerun even on L5 task.
 	if err := os.WriteFile(autonomyStopPath(), []byte("stopped\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	beadL5 := Bead{ID: "task-l5", Title: "L5 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:5"}}
-	prevL5 := snapshot(ciThread(beadL5, prPending), Snapshot{}, now)
-	thL5 := ciThread(beadL5, prFail)
+	taskL5 := Task{ID: "task-l5", Title: "L5 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:5"}}
+	prevL5 := snapshot(ciThread(taskL5, prPending), Snapshot{}, now)
+	thL5 := ciThread(taskL5, prFail)
 	outL5 := transition(thL5, prevL5, false, now.Add(time.Minute))
 	snapL5 := snapshot(thL5, prevL5, now.Add(time.Minute))
 	reruns, inspected = 0, 0
@@ -680,7 +680,7 @@ func TestCIRerunAutonomyGating(t *testing.T) {
 func TestCIRerunInProgressRunWaitsAndErrorsSurface(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
-	bead := Bead{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
+	task := Task{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
 	now := t0
 
 	// Workflow run still in_progress while job 1 already failed on spot preemption:
@@ -706,15 +706,15 @@ func TestCIRerunInProgressRunWaitsAndErrorsSurface(t *testing.T) {
 			rerunCalls++
 			return nil
 		},
-		canRunLevel: func(b Bead) (bool, string) { return true, "" },
+		canRunLevel: func(b Task) (bool, string) { return true, "" },
 	}
 
-	prev := snapshot(ciThread(bead, ciPR(60, "sha-ip", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
+	prev := snapshot(ciThread(task, ciPR(60, "sha-ip", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
 	prInProg := ciPR(60, "sha-ip",
 		ciCheck("test", "FAILURE", "acme/app", "6001", 7101, "2026-11-24T12:01:00Z"),
 		Check{Name: "build", Status: "IN_PROGRESS"},
 	)
-	th1 := ciThread(bead, prInProg)
+	th1 := ciThread(task, prInProg)
 	out1 := transition(th1, prev, false, now.Add(time.Minute))
 	snap1 := snapshot(th1, prev, now.Add(time.Minute))
 	res1 := runCIRerun(cfg, env, th1, prev, false, true, hasEventKind(out1.Events, EventFailing), &snap1, now.Add(time.Minute))
@@ -728,7 +728,7 @@ func TestCIRerunInProgressRunWaitsAndErrorsSurface(t *testing.T) {
 		ciCheck("test", "FAILURE", "acme/app", "6001", 7101, "2026-11-24T12:01:00Z"),
 		Check{Name: "build", Status: "COMPLETED", Conclusion: "SUCCESS"},
 	)
-	th2 := ciThread(bead, prDone)
+	th2 := ciThread(task, prDone)
 	out2 := transition(th2, snap1, false, now.Add(2*time.Minute))
 	snap2 := snapshot(th2, snap1, now.Add(2*time.Minute))
 	res2 := runCIRerun(cfg, env, th2, snap1, false, true, hasEventKind(out2.Events, EventFailing), &snap2, now.Add(2*time.Minute))
@@ -747,8 +747,8 @@ func TestCIRerunInProgressRunWaitsAndErrorsSurface(t *testing.T) {
 	envErr := env
 	envErr.rerunFailed = func(repo, runID string) error { return errors.New("HTTP 422") }
 	prErr := ciPR(61, "sha-err", ciCheck("test", "FAILURE", "acme/app", "6002", 7201, "2026-11-24T12:01:00Z"))
-	prevErr := snapshot(ciThread(bead, ciPR(61, "sha-err", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
-	thErr := ciThread(bead, prErr)
+	prevErr := snapshot(ciThread(task, ciPR(61, "sha-err", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
+	thErr := ciThread(task, prErr)
 	outErr := transition(thErr, prevErr, false, now.Add(time.Minute))
 	snapErr := snapshot(thErr, prevErr, now.Add(time.Minute))
 	resErr := runCIRerun(cfg, envErr, thErr, prevErr, false, true, hasEventKind(outErr.Events, EventFailing), &snapErr, now.Add(time.Minute))
@@ -766,18 +766,18 @@ func TestCIRerunGuardsNeedsMeAndHold(t *testing.T) {
 	rerunCalls := 0
 	env := ciRerunEnv{
 		runDetail: func(repo, runID string) (RunDetail, error) {
-			t.Fatal("guarded bead must not inspect runs")
+			t.Fatal("guarded task must not inspect runs")
 			return RunDetail{}, nil
 		},
 		rerunFailed: func(repo, runID string) error {
 			rerunCalls++
 			return nil
 		},
-		canRunLevel: func(b Bead) (bool, string) { return true, "" },
+		canRunLevel: func(b Task) (bool, string) { return true, "" },
 		held:        func(id string) bool { return id == "task-held" },
 	}
 
-	for _, b := range []Bead{
+	for _, b := range []Task{
 		{ID: "task-needs", Title: "Needs me", Status: StatusNeedsMe},
 		{ID: "task-held", Title: "Held", Status: StatusInProgress},
 	} {
@@ -787,7 +787,7 @@ func TestCIRerunGuardsNeedsMeAndHold(t *testing.T) {
 		snap := snapshot(th, prev, now.Add(time.Minute))
 		res := runCIRerun(cfg, env, th, prev, false, true, hasEventKind(out.Events, EventFailing), &snap, now.Add(time.Minute))
 		if rerunCalls != 0 || res.SuppressFailing {
-			t.Fatalf("bead %s should not rerun or suppress: reruns=%d res=%+v", b.ID, rerunCalls, res)
+			t.Fatalf("task %s should not rerun or suppress: reruns=%d res=%+v", b.ID, rerunCalls, res)
 		}
 	}
 }
@@ -895,14 +895,14 @@ exit 0
 		return tk
 	}
 
-	bead := Bead{
+	task := Task{
 		ID:     "task-1",
 		Title:  "Auto-rerun CI flakes",
 		Status: StatusInProgress,
 		Notes:  "PR: https://github.com/acme/app/pull/88",
 	}
 	worker := Agent{Name: "task-1", Kind: "claude", Status: "idle", PaneID: "w1:p1", Seq: 1}
-	setJSONEnv("FIXTURE_BEADS", []Bead{bead})
+	setJSONEnv("FIXTURE_BEADS", []Task{task})
 	setJSONEnv("FIXTURE_AGENTS", []Agent{worker})
 	setJSONEnv("FIXTURE_ANNOTATIONS", []CheckAnnotation{})
 

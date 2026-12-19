@@ -17,11 +17,11 @@ import (
 const outboxDigestAskLine = "needs you: task-ask Pick rollout order"
 
 func outboxDigestEnv() digestEnv {
-	beads := []Bead{{ID: "task-ask", Title: "Pick rollout order", Status: StatusNeedsMe, Priority: 1,
+	tasks := []Task{{ID: "task-ask", Title: "Pick rollout order", Status: StatusNeedsMe, Priority: 1,
 		Notes: "QUESTION: ship region A first?", UpdatedAt: t0.Add(-time.Hour)}}
 	return digestEnv{
-		open:    func() ([]Bead, error) { return beads, nil },
-		closed:  func(time.Time) ([]Bead, error) { return nil, nil },
+		open:    func() ([]Task, error) { return tasks, nil },
+		closed:  func(time.Time) ([]Task, error) { return nil, nil },
 		agents:  func() ([]Agent, error) { return nil, nil },
 		ticker:  func() TickerState { return TickerState{} },
 		snoozes: func() SnoozeState { return SnoozeState{} },
@@ -56,7 +56,7 @@ func countDigestAnnouncements(msgs []string, id string) int {
 
 func seedDigestBaseline(t *testing.T) {
 	t.Helper()
-	if err := saveDigestState(digestState{At: t0.Add(-time.Hour), Beads: map[string]Section{}}); err != nil {
+	if err := saveDigestState(digestState{At: t0.Add(-time.Hour), Tasks: map[string]Section{}}); err != nil {
 		t.Fatal(err)
 	}
 }

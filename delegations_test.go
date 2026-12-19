@@ -37,14 +37,14 @@ func mustCreateDelegation(t *testing.T, req DelegationRequest) Delegation {
 func TestCreateDelegationPersistsSpecAndQueuedEvent(t *testing.T) {
 	delegationStateDir(t)
 	now := time.Date(2026, 12, 3, 15, 4, 5, 0, time.UTC)
-	d, err := CreateDelegation(DelegationRequest{Goal: "  Land the release PRs  ", Bead: "b-1", CreatedBy: "desk"}, now)
+	d, err := CreateDelegation(DelegationRequest{Goal: "  Land the release PRs  ", Task: "b-1", CreatedBy: "desk"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !delegationIDRE.MatchString(d.ID) || d.State != DelegationQueued || d.Terminal || d.Deduped {
 		t.Fatalf("new delegation = %+v", d)
 	}
-	if d.Goal != "Land the release PRs" || d.Bead != "b-1" || d.CreatedBy != "desk" || !d.CreatedAt.Equal(now) {
+	if d.Goal != "Land the release PRs" || d.Task != "b-1" || d.CreatedBy != "desk" || !d.CreatedAt.Equal(now) {
 		t.Fatalf("spec fields not normalized: %+v", d)
 	}
 	for _, p := range []string{delegationSpecPath(d.ID), delegationEventsPath(d.ID)} {
@@ -81,7 +81,7 @@ func TestCreateDelegationValidates(t *testing.T) {
 	cases := map[string]DelegationRequest{
 		"empty goal":   {Goal: "   "},
 		"long goal":    {Goal: strings.Repeat("g", delegationMaxGoalRunes+1)},
-		"bad bead":     {Goal: "x", Bead: "bad bead"},
+		"bad task":     {Goal: "x", Task: "bad task"},
 		"bad key":      {Goal: "x", Key: "../escape"},
 		"dotdot key":   {Goal: "x", Key: "a..b"},
 		"nul in goal":  {Goal: "a\x00b"},
@@ -110,18 +110,18 @@ func TestCreateDelegationValidates(t *testing.T) {
 
 func TestCreateDelegationIdempotencyKey(t *testing.T) {
 	delegationStateDir(t)
-	first := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Bead: "b-1"})
-	again := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Bead: "b-1"})
+	first := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Task: "b-1"})
+	again := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Task: "b-1"})
 	if again.ID != first.ID || !again.Deduped || first.Deduped {
 		t.Fatalf("repeat = %+v, first = %+v; want the same delegation, deduped", again, first)
 	}
-	if _, err := CreateDelegation(DelegationRequest{Key: "req-1", Goal: "something else", Bead: "b-1"}, time.Time{}); !errors.Is(err, errDelegationKeyConflict) {
+	if _, err := CreateDelegation(DelegationRequest{Key: "req-1", Goal: "something else", Task: "b-1"}, time.Time{}); !errors.Is(err, errDelegationKeyConflict) {
 		t.Fatalf("same key, different goal: err = %v, want errDelegationKeyConflict", err)
 	}
-	if _, err := CreateDelegation(DelegationRequest{Key: "req-1", Goal: "ship it", Bead: "b-2"}, time.Time{}); !errors.Is(err, errDelegationKeyConflict) {
-		t.Fatalf("same key, different bead: err = %v, want errDelegationKeyConflict", err)
+	if _, err := CreateDelegation(DelegationRequest{Key: "req-1", Goal: "ship it", Task: "b-2"}, time.Time{}); !errors.Is(err, errDelegationKeyConflict) {
+		t.Fatalf("same key, different task: err = %v, want errDelegationKeyConflict", err)
 	}
-	other := mustCreateDelegation(t, DelegationRequest{Goal: "ship it", Bead: "b-1"})
+	other := mustCreateDelegation(t, DelegationRequest{Goal: "ship it", Task: "b-1"})
 	if other.ID == first.ID {
 		t.Fatal("a keyless request must create a new delegation")
 	}
@@ -129,7 +129,7 @@ func TestCreateDelegationIdempotencyKey(t *testing.T) {
 	if _, err := ReplyDelegation(first.ID, DelegationReply{State: DelegationDone, Summary: "shipped"}, time.Time{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	done := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Bead: "b-1"})
+	done := mustCreateDelegation(t, DelegationRequest{Key: "req-1", Goal: "ship it", Task: "b-1"})
 	if done.ID != first.ID || done.State != DelegationDone || !done.Deduped {
 		t.Fatalf("after reply = %+v", done)
 	}
@@ -286,7 +286,7 @@ func TestTransitionDelegationIf(t *testing.T) {
 	if err != nil || !changed || got.State != DelegationRunning {
 		t.Fatalf("claim from queued = %+v, %v, %v", got, changed, err)
 	}
-	if _, err := TransitionDelegation(d.ID, DelegationParked, "asked on the bead", "pi", time.Time{}); err != nil {
+	if _, err := TransitionDelegation(d.ID, DelegationParked, "asked on the task", "pi", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	// A late claim finds it parked and leaves it there.
@@ -328,18 +328,18 @@ func TestDelegationStatesUseTheJobVocabulary(t *testing.T) {
 
 func TestReplyDelegationRunsTerminalHookOnce(t *testing.T) {
 	delegationStateDir(t)
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "merge the green PRs", Bead: "b-1"})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "merge the green PRs", Task: "b-1"})
 	var calls []Delegation
 	hook := func(got Delegation) error {
 		calls = append(calls, got)
 		return nil
 	}
-	reply := DelegationReply{State: DelegationDone, Summary: "merged two PRs", Beads: []string{"b-1", " b-2 ", "b-1", ""}, By: "coordinator"}
+	reply := DelegationReply{State: DelegationDone, Summary: "merged two PRs", Tasks: []string{"b-1", " b-2 ", "b-1", ""}, By: "coordinator"}
 	got, err := ReplyDelegation(d.ID, reply, time.Time{}, hook)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != DelegationDone || !got.Terminal || !got.Notified || got.Deduped || strings.Join(got.Beads, ",") != "b-1,b-2" {
+	if got.State != DelegationDone || !got.Terminal || !got.Notified || got.Deduped || strings.Join(got.Tasks, ",") != "b-1,b-2" {
 		t.Fatalf("reply = %+v", got)
 	}
 	if len(calls) != 1 || calls[0].State != DelegationDone || calls[0].Summary != "merged two PRs" || calls[0].Notified {
@@ -355,7 +355,7 @@ func TestReplyDelegationRunsTerminalHookOnce(t *testing.T) {
 	for _, bad := range []DelegationReply{
 		{State: DelegationRunning, Summary: "x"},
 		{State: DelegationDone},
-		{State: DelegationDone, Summary: "x", Beads: []string{"no spaces allowed"}},
+		{State: DelegationDone, Summary: "x", Tasks: []string{"no spaces allowed"}},
 		{State: DelegationDone, Summary: strings.Repeat("s", delegationMaxTextRunes+1)},
 	} {
 		if _, err := ReplyDelegation(d.ID, bad, time.Time{}, hook); !errors.Is(err, errDelegation) {
@@ -366,7 +366,7 @@ func TestReplyDelegationRunsTerminalHookOnce(t *testing.T) {
 
 func TestReplyDelegationRetriesFailedHook(t *testing.T) {
 	delegationStateDir(t)
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "close the stale beads"})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "close the stale tasks"})
 	fail := true
 	calls := 0
 	hook := func(Delegation) error {
@@ -544,7 +544,7 @@ func TestFoldDelegationIgnoresTransitionsAfterTerminal(t *testing.T) {
 	d := foldDelegation(spec, []DelegationEvent{
 		{At: t0, State: DelegationQueued},
 		{At: t0.Add(time.Second), State: DelegationRunning, Summary: "go"},
-		{At: t0.Add(2 * time.Second), State: DelegationDone, Summary: "done", Beads: []string{"b-1"}},
+		{At: t0.Add(2 * time.Second), State: DelegationDone, Summary: "done", Tasks: []string{"b-1"}},
 		{At: t0.Add(3 * time.Second), Notified: true},
 		{At: t0.Add(4 * time.Second), State: DelegationRunning, Summary: "reopened?"},
 	})
@@ -570,7 +570,7 @@ func TestDelegationDeadlinePersistenceAndWaitSidecar(t *testing.T) {
 	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
 
 	// Without Deadline, spec.json omits the field completely for prior-binary compatibility.
-	plain, err := CreateDelegation(DelegationRequest{Goal: "plain delegation", Bead: "task-1"}, now)
+	plain, err := CreateDelegation(DelegationRequest{Goal: "plain delegation", Task: "task-1"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,7 +584,7 @@ func TestDelegationDeadlinePersistenceAndWaitSidecar(t *testing.T) {
 
 	// With Deadline, spec.json stores it in UTC and GetDelegation folds it back.
 	dl := now.Add(35 * time.Minute).In(time.FixedZone("EST", -5*3600))
-	withDL, err := CreateDelegation(DelegationRequest{Goal: "deadlined delegation", Bead: "task-2", Deadline: &dl}, now)
+	withDL, err := CreateDelegation(DelegationRequest{Goal: "deadlined delegation", Task: "task-2", Deadline: &dl}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -661,17 +661,17 @@ func TestDelegationWaitExpiredSidecarIgnoredAndConcurrentCleanupsSafe(t *testing
 	delegationStateDir(t)
 	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
 
-	plain, err := CreateDelegation(DelegationRequest{Goal: "plain", Bead: "task-1"}, now.Add(-time.Hour))
+	plain, err := CreateDelegation(DelegationRequest{Goal: "plain", Task: "task-1"}, now.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	futureDL := now.Add(30 * time.Minute)
-	withFutureDL, err := CreateDelegation(DelegationRequest{Goal: "future deadline", Bead: "task-2", Deadline: &futureDL}, now.Add(-time.Hour))
+	withFutureDL, err := CreateDelegation(DelegationRequest{Goal: "future deadline", Task: "task-2", Deadline: &futureDL}, now.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	pastDL := now.Add(-5 * time.Minute)
-	withPastDL, err := CreateDelegation(DelegationRequest{Goal: "past deadline", Bead: "task-3", Deadline: &pastDL}, now.Add(-time.Hour))
+	withPastDL, err := CreateDelegation(DelegationRequest{Goal: "past deadline", Task: "task-3", Deadline: &pastDL}, now.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -754,18 +754,18 @@ func TestDelegationWaitTTLSweepLegacy(t *testing.T) {
 		t.Fatalf("empty legacy sweep created delegations dir: err=%v", err)
 	}
 
-	openDlg, err := CreateDelegation(DelegationRequest{Goal: "open legacy", Bead: "task-1"}, now.Add(-2*time.Hour))
+	openDlg, err := CreateDelegation(DelegationRequest{Goal: "open legacy", Task: "task-1"}, now.Add(-2*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	termOld, err := CreateDelegation(DelegationRequest{Goal: "done long ago", Bead: "task-2"}, now.Add(-2*time.Hour))
+	termOld, err := CreateDelegation(DelegationRequest{Goal: "done long ago", Task: "task-2"}, now.Add(-2*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ReplyDelegation(termOld.ID, DelegationReply{State: DelegationDone, Summary: "done"}, cutoff.Add(-time.Minute), nil); err != nil {
 		t.Fatal(err)
 	}
-	termNew, err := CreateDelegation(DelegationRequest{Goal: "done just now", Bead: "task-3"}, now.Add(-2*time.Hour))
+	termNew, err := CreateDelegation(DelegationRequest{Goal: "done just now", Task: "task-3"}, now.Add(-2*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -894,11 +894,11 @@ func TestDelegationWaitTTLSweepPostgres(t *testing.T) {
 	t.Cleanup(adminDB.Close)
 
 	cfgDir := filepath.Join(fx.root, "qm-cfg")
-	beadsDir := filepath.Join(fx.root, "legacy-beads")
+	tasksDir := filepath.Join(fx.root, "legacy-beads")
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(beadsDir, 0o700); err != nil {
+	if err := os.MkdirAll(tasksDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
@@ -918,7 +918,7 @@ backup_dir = %q
 socket_dir = %q
 database = %q
 port = %d
-`, fx.root, beadsDir, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+`, fx.root, tasksDir, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
 		t.Fatal(err)
 	}

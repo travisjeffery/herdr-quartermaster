@@ -34,7 +34,7 @@ func TestPiCoordinatorNeverPastes(t *testing.T) {
 	cfg.Nudge = true
 	ticker := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	now := time.Now()
-	if err := writeEvent(Event{At: now, Kind: "changed", Bead: "task-1"}); err != nil {
+	if err := writeEvent(Event{At: now, Kind: "changed", Task: "task-1"}); err != nil {
 		t.Fatal(err)
 	}
 	a := Agent{Name: cfg.CoordinatorName, PaneID: "fixture:p1", Status: "idle"}
@@ -116,7 +116,7 @@ func TestPiCoordinatorDurableAcceptanceAndRetry(t *testing.T) {
 	cfg.Nudge = true
 	ticker := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	now := time.Now()
-	writeEvent(Event{At: now, Bead: "task-1", Kind: "changed"})
+	writeEvent(Event{At: now, Task: "task-1", Kind: "changed"})
 	a := Agent{Name: cfg.CoordinatorName, Status: "working"}
 	a.Session.Agent = "pi"
 	a.Session.Kind = "path"
@@ -168,7 +168,7 @@ func TestPiCoordinatorStatusAndWakeState(t *testing.T) {
 		}
 	})
 	now := time.Now()
-	if err := writeEvent(Event{At: now.Add(-time.Minute), Bead: "task-1", Kind: EventMerged}); err != nil {
+	if err := writeEvent(Event{At: now.Add(-time.Minute), Task: "task-1", Kind: EventMerged}); err != nil {
 		t.Fatal(err)
 	}
 	st := TickerState{}
@@ -297,11 +297,11 @@ func TestPiCoordinatorWakeupHeaderClocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	dl := now.Add(9 * time.Minute)
-	dlg, err := CreateDelegation(DelegationRequest{Goal: "triage queue", Bead: "task-1", Deadline: &dl}, now.Add(-time.Minute))
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "triage queue", Task: "task-1", Deadline: &dl}, now.Add(-time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeEvent(Event{At: now.Add(-30 * time.Second), Bead: "task-1", Kind: EventMerged}); err != nil {
+	if err := writeEvent(Event{At: now.Add(-30 * time.Second), Task: "task-1", Kind: EventMerged}); err != nil {
 		t.Fatal(err)
 	}
 

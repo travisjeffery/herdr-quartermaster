@@ -14,7 +14,7 @@ import (
 
 type forkFixture struct {
 	cfg          Config
-	source, dest Bead
+	source, dest Task
 	worker       rpcWorker
 	status       rpcStatus
 	data         []byte
@@ -38,7 +38,7 @@ func newForkFixture(t *testing.T) forkFixture {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	f := forkFixture{source: Bead{ID: "source", Status: StatusInProgress}, dest: Bead{ID: "child", Title: "Independent task", Description: "Inspect the new task only", Status: StatusOpen}}
+	f := forkFixture{source: Task{ID: "source", Status: StatusInProgress}, dest: Task{ID: "child", Title: "Independent task", Description: "Inspect the new task only", Status: StatusOpen}}
 	repo := t.TempDir()
 	f.cfg = Config{Repo: repo, BranchPrefix: "test/", Gates: GatesConfig{Mode: gateModeStrict}}
 	lease, err := rpcLease(f.source.ID)
@@ -55,8 +55,8 @@ func newForkFixture(t *testing.T) forkFixture {
 			t.Fatal(err)
 		}
 	}
-	f.worker = rpcWorker{Bead: f.source.ID, Cwd: cwd, Branch: "test/source", Args: []string{"--mode", "rpc"}}
-	f.status = rpcStatus{Bead: f.source.ID, Phase: "stopped", SessionID: "source-session", SessionFile: filepath.Join(rpcDir(f.source.ID), "sessions", "source.jsonl"), GracefulStop: true, GracefulStopRequested: true, Generation: "source-generation"}
+	f.worker = rpcWorker{Task: f.source.ID, Cwd: cwd, Branch: "test/source", Args: []string{"--mode", "rpc"}}
+	f.status = rpcStatus{Task: f.source.ID, Phase: "stopped", SessionID: "source-session", SessionFile: filepath.Join(rpcDir(f.source.ID), "sessions", "source.jsonl"), GracefulStop: true, GracefulStopRequested: true, Generation: "source-generation"}
 	header, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": f.status.SessionID, "cwd": cwd})
 	f.data = append(header, []byte("\n"+`{"type":"message","id":"user","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"source task","timestamp":1}}`+"\n"+`{"type":"message","id":"checkpoint","parentId":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop","timestamp":2}}`+"\n"+`{"type":"message","id":"later","parentId":"checkpoint","message":{"role":"user","content":"never replay this prompt"}}`+"\n")...)
 	if err := os.WriteFile(f.status.SessionFile, f.data, 0600); err != nil {

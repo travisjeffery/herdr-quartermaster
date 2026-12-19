@@ -54,7 +54,7 @@ type NotifyEnvelope struct {
 // NotifyItem summarizes one sanitized ticker milestone or blocker item inside
 // a NotifyEnvelope.
 type NotifyItem struct {
-	Bead    string `json:"bead,omitempty"`
+	Task    string `json:"bead,omitempty"` // compat: phase B (#434)
 	Reason  string `json:"reason"`
 	Summary string `json:"summary,omitempty"`
 	PR      string `json:"pr,omitempty"`
@@ -91,7 +91,7 @@ type notifySinkState struct {
 }
 
 type notifyEpisode struct {
-	Bead       string    `json:"bead,omitempty"`
+	Task       string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Reason     string    `json:"reason"`
 	PromptHash string    `json:"prompt_hash,omitempty"`
 	Detected   time.Time `json:"detected"`
@@ -101,7 +101,7 @@ type notifyEpisode struct {
 
 type notifyPendingItem struct {
 	Key     string    `json:"key"`
-	Bead    string    `json:"bead,omitempty"`
+	Task    string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Reason  string    `json:"reason"`
 	Summary string    `json:"summary,omitempty"`
 	PR      string    `json:"pr,omitempty"`
@@ -481,7 +481,7 @@ func sanitizeNotifyEnvelope(ev NotifyEnvelope) NotifyEnvelope {
 				classPtr = cloneIntPtr(it.Class)
 			}
 			clean = append(clean, NotifyItem{
-				Bead:    sanitizeDesktopLine(it.Bead, 120),
+				Task:    sanitizeDesktopLine(it.Task, 120),
 				Reason:  sanitizeDesktopLine(it.Reason, 64),
 				Summary: sanitizeDesktopLine(it.Summary, notifyMaxSummaryRunes),
 				PR:      sanitizeDesktopLine(it.PR, 120),
@@ -825,7 +825,7 @@ func notifyItemSummaryForThread(th Thread, reason string) string {
 	case "needs_me":
 		return desktopNeedsMeSummary(th)
 	case "blocked":
-		return "bead is blocked"
+		return "task is blocked"
 	case "worker_blocked":
 		return "worker awaiting approval"
 	default:
@@ -845,11 +845,11 @@ func formatNotifyItemsMessage(items []notifyPendingItem) (string, string) {
 			if summary == "" {
 				summary = "needs decision"
 			}
-			return "Quartermaster: needs_me", fmt.Sprintf("%s: %s", it.Bead, summary)
+			return "Quartermaster: needs_me", fmt.Sprintf("%s: %s", it.Task, summary)
 		case "worker_blocked":
-			return "Quartermaster: worker attention required", fmt.Sprintf("%s: worker awaiting approval", it.Bead)
+			return "Quartermaster: worker attention required", fmt.Sprintf("%s: worker awaiting approval", it.Task)
 		case "blocked":
-			return "Quartermaster: bead blocked", fmt.Sprintf("%s: blocked", it.Bead)
+			return "Quartermaster: task blocked", fmt.Sprintf("%s: blocked", it.Task)
 		case "pr_merged":
 			return "Quartermaster: PR merged", it.Summary
 		case "pr_ready":
@@ -872,11 +872,11 @@ func formatNotifyItemsMessage(items []notifyPendingItem) (string, string) {
 			if summary == "" {
 				summary = "needs decision"
 			}
-			lines = append(lines, fmt.Sprintf("needs_me %s: %s", it.Bead, summary))
+			lines = append(lines, fmt.Sprintf("needs_me %s: %s", it.Task, summary))
 		case "worker_blocked":
-			lines = append(lines, fmt.Sprintf("worker_blocked %s: awaiting approval", it.Bead))
+			lines = append(lines, fmt.Sprintf("worker_blocked %s: awaiting approval", it.Task))
 		case "blocked":
-			lines = append(lines, fmt.Sprintf("blocked %s", it.Bead))
+			lines = append(lines, fmt.Sprintf("blocked %s", it.Task))
 		case "pr_merged":
 			prCount++
 			lines = append(lines, "merged "+it.Summary)
@@ -898,7 +898,7 @@ func formatNotifyItemsMessage(items []notifyPendingItem) (string, string) {
 	var title string
 	switch {
 	case needsMeCount == len(items):
-		title = fmt.Sprintf("Quartermaster: %d beads need you", needsMeCount)
+		title = fmt.Sprintf("Quartermaster: %d tasks need you", needsMeCount)
 	case prCount == len(items):
 		title = fmt.Sprintf("Quartermaster: %d PR updates", prCount)
 	case needsMeCount > 0:
@@ -968,8 +968,8 @@ func sortNotifyPendingItems(items []notifyPendingItem) []notifyPendingItem {
 		if pi != pj {
 			return pi < pj
 		}
-		if ordered[i].Bead != ordered[j].Bead {
-			return ordered[i].Bead < ordered[j].Bead
+		if ordered[i].Task != ordered[j].Task {
+			return ordered[i].Task < ordered[j].Task
 		}
 		return ordered[i].Key < ordered[j].Key
 	})
@@ -989,7 +989,7 @@ func buildNotifyEnvelopeForSink(pendingItems []notifyPendingItem, pendingRunner 
 		ev.Items = make([]NotifyItem, 0, len(ordered))
 		for _, it := range ordered {
 			ev.Items = append(ev.Items, NotifyItem{
-				Bead:    it.Bead,
+				Task:    it.Task,
 				Reason:  it.Reason,
 				Summary: it.Summary,
 				PR:      it.PR,
@@ -1181,18 +1181,18 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 			reason := desktopReason(th)
 			if reason == "" {
 				// Preserve worker_blocked through transient Herdr observation gaps.
-				if ep, ok := st.Episodes[th.Bead.ID]; ok && ep.Active && ep.Reason == "worker_blocked" && th.Agent == nil && th.Bead.Status == StatusInProgress {
-					active[th.Bead.ID] = true
+				if ep, ok := st.Episodes[th.Task.ID]; ok && ep.Active && ep.Reason == "worker_blocked" && th.Agent == nil && th.Task.Status == StatusInProgress {
+					active[th.Task.ID] = true
 				}
 				continue
 			}
-			id := th.Bead.ID
+			id := th.Task.ID
 			hash := desktopEpisodeHash(th, reason)
 			ep, exists := st.Episodes[id]
 			isNew := !exists || !ep.Active || ep.Reason != reason || (hash != "" && ep.PromptHash != "" && hash != ep.PromptHash)
 			if isNew {
 				ep = notifyEpisode{
-					Bead:       id,
+					Task:       id,
 					Reason:     reason,
 					PromptHash: hash,
 					Detected:   now,
@@ -1208,7 +1208,7 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 				}
 				newlyDue = append(newlyDue, notifyPendingItem{
 					Key:     fmt.Sprintf("episode:%s:%s", id, reason),
-					Bead:    id,
+					Task:    id,
 					Reason:  reason,
 					Summary: sanitizeDesktopLine(notifyItemSummaryForThread(th, reason), notifyMaxSummaryRunes),
 					PR:      prRef,
@@ -1227,7 +1227,7 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 				continue
 			}
 			st.Episodes[m.Key] = notifyEpisode{
-				Bead:     m.Bead,
+				Task:     m.Task,
 				Reason:   m.Reason,
 				Detected: now,
 				Active:   false,
@@ -1235,7 +1235,7 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 			}
 			newlyDue = append(newlyDue, notifyPendingItem{
 				Key:     m.Key,
-				Bead:    m.Bead,
+				Task:    m.Task,
 				Reason:  m.Reason,
 				Summary: sanitizeDesktopLine(m.Summary, notifyMaxSummaryRunes),
 				PR:      sanitizeDesktopLine(m.PR, 120),

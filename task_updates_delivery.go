@@ -26,7 +26,7 @@ func filterPrivatePending(ss *notifySinkState, sink notifySink, episodes map[str
 		if !private {
 			return strings.HasPrefix(it.Key, privatePendingPrefix)
 		}
-		ep := episodes[it.Bead]
+		ep := episodes[it.Task]
 		return !strings.HasPrefix(it.Key, privatePendingPrefix) || !ep.Active || ep.Reason != it.Reason || !ep.Detected.Equal(it.At)
 	})
 }

@@ -492,7 +492,7 @@
     const onNotice = typeof opts.onNotice === 'function' ? opts.onNotice : () => {};
 
     let catalog = null;
-    const tasksByBead = Object.create(null);
+    const tasksByTask = Object.create(null);
     let openState = null;
 
     // Single persistent popover host mounted on document.body so SSE / /desk.json
@@ -610,11 +610,11 @@
       return findDescendantsByAttr(doc.body || doc, 'data-autonomy-bead');
     };
 
-    const findAnchorButton = (bead, section) => {
+    const findAnchorButton = (task, section) => {
       const btns = allBadgeButtons();
       let fallback = null;
       for (const b of btns) {
-        if (firstText(b.getAttribute('data-autonomy-bead')) !== bead) continue;
+        if (firstText(b.getAttribute('data-autonomy-bead')) !== task) continue;
         if (!fallback) fallback = b;
         if (!section || firstText(b.getAttribute('data-autonomy-section')) === section) {
           return b;
@@ -761,7 +761,7 @@
         syncExpandedAttributes();
         return;
       }
-      const taskCtx = tasksByBead[openState.bead] || {
+      const taskCtx = tasksByTask[openState.bead] || {
         effective_level: catalog?.global_level ?? 0,
         global_level: catalog?.global_level ?? 0,
         mark: `L${catalog?.global_level ?? 0}`,
@@ -906,27 +906,27 @@
 
     const closePopover = (restoreFocus) => {
       if (!openState) return;
-      const prevBead = openState.bead;
+      const prevTask = openState.bead;
       const prevSection = openState.section;
       openState = null;
       popover.classList.add('hidden');
       popover.setAttribute('data-open-bead', '');
       syncExpandedAttributes();
       if (restoreFocus) {
-        const anchor = findAnchorButton(prevBead, prevSection);
+        const anchor = findAnchorButton(prevTask, prevSection);
         anchor?.focus?.();
       }
     };
 
-    const openPopoverFor = (bead, section, anchorBtn) => {
-      const id = firstText(bead);
+    const openPopoverFor = (task, section, anchorBtn) => {
+      const id = firstText(task);
       if (!id) return;
       if (openState && openState.submitting) return;
       if (openState && openState.bead === id && openState.section === firstText(section)) {
         closePopover(false);
         return;
       }
-      const taskCtx = tasksByBead[id] || {
+      const taskCtx = tasksByTask[id] || {
         effective_level: catalog?.global_level ?? 0,
         global_level: catalog?.global_level ?? 0,
       };
@@ -989,13 +989,13 @@
       };
     };
 
-    const syncBadgeButtonWithMeta = (btn, bead, meta) => {
+    const syncBadgeButtonWithMeta = (btn, task, meta) => {
       if (btn.className === meta.cls && btn.getAttribute('data-autonomy-ctx') === meta.encoded) {
         return;
       }
       btn.className = meta.cls;
       btn.setAttribute('data-autonomy-ctx', meta.encoded);
-      btn.setAttribute('aria-label', `Autonomy ${meta.label} for ${bead} — click to adjust`);
+      btn.setAttribute('aria-label', `Autonomy ${meta.label} for ${task} — click to adjust`);
       const txt = btn.childNodes?.[0];
       if (txt && txt.classList?.contains?.('autonomy-badge-text')) {
         txt.textContent = meta.label;
@@ -1017,25 +1017,25 @@
       }
     };
 
-    const syncBadgesInDOM = (bead, taskCtx) => {
+    const syncBadgesInDOM = (task, taskCtx) => {
       const meta = {
         label: formatBadgeLabel(taskCtx),
         cls: badgeClassName(taskCtx),
         encoded: JSON.stringify(taskCtx),
       };
       for (const btn of allBadgeButtons()) {
-        if (firstText(btn.getAttribute('data-autonomy-bead')) !== bead) continue;
-        syncBadgeButtonWithMeta(btn, bead, meta);
+        if (firstText(btn.getAttribute('data-autonomy-bead')) !== task) continue;
+        syncBadgeButtonWithMeta(btn, task, meta);
       }
     };
 
     const submitAutonomyChange = async (action) => {
       if (!openState || openState.submitting) return;
-      const bead = openState.bead;
+      const task = openState.bead;
       const isReset = action === 'reset';
       const level = isReset ? null : openState.selectedLevel;
       const leaseDuration = !isReset && level >= 8 ? openState.selectedLease : '';
-      const taskCtx = tasksByBead[bead];
+      const taskCtx = tasksByTask[task];
       const resumeCoordinator =
         !isReset &&
         Boolean(openState.resumeChecked) &&
@@ -1048,7 +1048,7 @@
 
       try {
         const basePayload = buildAutonomyRequestPayload({
-          bead,
+          bead: task,
           action,
           level,
           leaseDuration,
@@ -1062,7 +1062,7 @@
           assertion = auth.assertion;
         }
         const fullPayload = buildAutonomyRequestPayload({
-          bead,
+          bead: task,
           action,
           level,
           leaseDuration,
@@ -1093,12 +1093,12 @@
         }
         const updated = parseTaskAutonomy(res.body.autonomy);
         if (updated) {
-          tasksByBead[bead] = updated;
-          syncBadgesInDOM(bead, updated);
+          tasksByTask[task] = updated;
+          syncBadgesInDOM(task, updated);
         }
         const noticeMsg = res.body.coordinator_notified
-          ? `${bead} updated to ${res.body.level || formatBadgeLabel(updated)} (${res.body.coordinator_note || 'coordinator notified'}).`
-          : `${bead} autonomy updated to ${res.body.level || formatBadgeLabel(updated)}.`;
+          ? `${task} updated to ${res.body.level || formatBadgeLabel(updated)} (${res.body.coordinator_note || 'coordinator notified'}).`
+          : `${task} autonomy updated to ${res.body.level || formatBadgeLabel(updated)}.`;
         closePopover(true);
         onNotice(noticeMsg, res.body.warning ? 'warn' : '');
         onApplied(res.body);
@@ -1114,11 +1114,11 @@
     const bindBadgeButton = (btn, skipCtxParse) => {
       if (!btn) return;
       if (!skipCtxParse) {
-        const bead = firstText(btn.getAttribute('data-autonomy-bead'));
+        const task = firstText(btn.getAttribute('data-autonomy-bead'));
         const rawCtx = btn.getAttribute('data-autonomy-ctx');
-        if (bead && rawCtx) {
+        if (task && rawCtx) {
           const parsed = parseTaskAutonomy(rawCtx);
-          if (parsed) tasksByBead[bead] = parsed;
+          if (parsed) tasksByTask[task] = parsed;
         }
       }
       if (btn.getAttribute('data-autonomy-bound') === '1') return;
@@ -1131,13 +1131,13 @@
       });
     };
 
-    const buildBadgeButton = (section, bead, fallbackLevel, rawTaskCtx) => {
-      const id = firstText(bead);
+    const buildBadgeButton = (section, task, fallbackLevel, rawTaskCtx) => {
+      const id = firstText(task);
       const parsed = parseTaskAutonomy(rawTaskCtx);
       if (id && parsed) {
-        tasksByBead[id] = parsed;
+        tasksByTask[id] = parsed;
       }
-      const ctx = parsed || tasksByBead[id] || null;
+      const ctx = parsed || tasksByTask[id] || null;
       const label = formatBadgeLabel(ctx, fallbackLevel);
       if (!id || !label) return null;
 
@@ -1194,12 +1194,12 @@
         if (!Array.isArray(list)) continue;
         for (const item of list) {
           if (!item || typeof item !== 'object') continue;
-          const bead = firstText(item.bead);
-          if (!bead || !item.autonomy) continue;
+          const task = firstText(item.bead);
+          if (!task || !item.autonomy) continue;
           const parsed = parseTaskAutonomy(item.autonomy);
           if (parsed) {
-            tasksByBead[bead] = parsed;
-            touched.add(bead);
+            tasksByTask[task] = parsed;
+            touched.add(task);
           }
         }
       }
@@ -1207,20 +1207,20 @@
         const btns = allBadgeButtons();
         const metaCache = Object.create(null);
         for (const btn of btns) {
-          const bead = firstText(btn.getAttribute('data-autonomy-bead'));
-          if (!bead || !touched.has(bead)) continue;
-          const taskCtx = tasksByBead[bead];
+          const task = firstText(btn.getAttribute('data-autonomy-bead'));
+          if (!task || !touched.has(task)) continue;
+          const taskCtx = tasksByTask[task];
           if (!taskCtx) continue;
-          let meta = metaCache[bead];
+          let meta = metaCache[task];
           if (!meta) {
             meta = {
               label: formatBadgeLabel(taskCtx),
               cls: badgeClassName(taskCtx),
               encoded: JSON.stringify(taskCtx),
             };
-            metaCache[bead] = meta;
+            metaCache[task] = meta;
           }
-          syncBadgeButtonWithMeta(btn, bead, meta);
+          syncBadgeButtonWithMeta(btn, task, meta);
         }
       }
       if (openState) {
@@ -1288,7 +1288,7 @@
       isOpen: () => Boolean(openState),
       getOpenState: () => (openState ? { ...openState } : null),
       getCatalog: () => catalog,
-      getTaskAutonomy: (bead) => tasksByBead[firstText(bead)] || null,
+      getTaskAutonomy: (task) => tasksByTask[firstText(task)] || null,
       popover,
     };
   };

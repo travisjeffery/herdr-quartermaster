@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-
 )
 
 // A legacy RUN line has no occurrence ID. Pin the form to the exact notes it
@@ -216,7 +215,7 @@ func boardQuestionNotes(notes string) string {
 // preconditions. A Board-local lock cannot serialize other bd writers.
 type boardRunBD func(...string) ([]byte, error)
 type boardRunSnapshot struct {
-	Bead
+	Task
 	Revision string `json:"revision"`
 }
 
@@ -273,7 +272,7 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 	if b.ID != id || b.Status != StatusNeedsMe || selected != r.target(id) {
 		return "", fmt.Errorf("RUN changed or already reported; reopen the row")
 	}
-	host := beadHost(b.Bead)
+	host := taskHost(b.Task)
 	if host == "" {
 		host = localHost
 	}
@@ -306,17 +305,17 @@ func completeBoardRun(env promptEnv, id string, selected boardRunSelection, resu
 	if err := env.runBD.update(live, "--status", StatusInProgress); err != nil {
 		return msg, fmt.Errorf("RAN noted; guarded resume not confirmed, worker not prompted: %w", err)
 	}
-	msg += "; bead is in_progress"
-	host, a = questionWorker(env, live.Bead)
+	msg += "; task is in_progress"
+	host, a = questionWorker(env, live.Task)
 	if a != nil && agentReady(a) && env.tell != nil {
 		// Status and worker delivery are separate systems. Do not deliver a
 		// now-obsolete nudge if a later wait became visible after the commit.
 		after, err := env.show(id)
-		if err != nil || after.ID != id || after.Status != StatusInProgress || after.Notes != live.Notes || beadHost(after) != beadHost(live.Bead) {
+		if err != nil || after.ID != id || after.Status != StatusInProgress || after.Notes != live.Notes || taskHost(after) != taskHost(live.Task) {
 			msg = "recorded RAN on " + id + "; guarded transition committed"
 			return msg, fmt.Errorf("task changed or unavailable after resume, worker not prompted")
 		}
-		prompt := fmt.Sprintf("User ran the requested RUN command:\n%s\nResult: %s\nRecorded as `RAN:` on the bead and returned to in_progress. Check the current task and continue only if it still has no pending waits.", r.command, result)
+		prompt := fmt.Sprintf("User ran the requested RUN command:\n%s\nResult: %s\nRecorded as `RAN:` on the task and returned to in_progress. Check the current task and continue only if it still has no pending waits.", r.command, result)
 		if err := env.tell(host, a, prompt); err != nil {
 			msg += " (prompting worker failed: " + err.Error() + ")"
 		} else {

@@ -27,7 +27,7 @@ type sweepCandidate struct {
 	Unpushed    int
 	Agent       string
 	CheckErr    string
-	ActiveBead  string
+	ActiveTask  string
 }
 
 // sweepEnv is everything sweep reads or changes, so the decision and the
@@ -35,8 +35,8 @@ type sweepCandidate struct {
 type sweepEnv struct {
 	worktrees       func(repo string) ([]Worktree, error)
 	mergedHeads     func(repo string) (map[string]bool, error)
-	closedBeads     func() ([]Bead, error)
-	activeBeads     func() ([]Bead, error)
+	closedTasks     func() ([]Task, error)
+	activeTasks     func() ([]Task, error)
 	prHeads         func() map[string]string
 	agents          func() ([]Agent, error)
 	exists          func(path string) bool
@@ -57,8 +57,8 @@ func liveSweepEnv(h Herdr) sweepEnv {
 			return kept, err
 		},
 		mergedHeads: func(repo string) (map[string]bool, error) { return GH{repo: repo}.MergedHeads() },
-		closedBeads: func() ([]Bead, error) { return Beads{}.list("--status", StatusClosed) },
-		activeBeads: Beads{}.Active,
+		closedTasks: func() ([]Task, error) { return Tasks{}.list("--status", StatusClosed) },
+		activeTasks: Tasks{}.Active,
 		prHeads: func() map[string]string {
 			heads := map[string]string{}
 			for id, pr := range loadState().PRs {
@@ -106,15 +106,15 @@ func gitRun(dir string, args ...string) (string, error) {
 	return stdout.String(), nil
 }
 
-// beadForBranch finds the bead a quartermaster branch was cut for: one whose own
+// taskForBranch finds the task a quartermaster branch was cut for: one whose own
 // name the branch is before one it merely starts with, then the most specific.
 // A parent titled "2 things" owns tj/backend-x-2-things although its child
 // backend-x.2 would also match it.
-func beadForBranch(prefix, branch string, beads []Bead) (Bead, bool) {
-	var best Bead
+func taskForBranch(prefix, branch string, tasks []Task) (Task, bool) {
+	var best Task
 	bestScore := 0
-	for _, b := range beads {
-		if !onBeadBranch(prefix, branch, b) {
+	for _, b := range tasks {
+		if !onTaskBranch(prefix, branch, b) {
 			continue
 		}
 		score := 1
@@ -129,8 +129,8 @@ func beadForBranch(prefix, branch string, beads []Bead) (Bead, bool) {
 }
 
 // classifySweep picks the linked worktrees that are finished with: merged PR,
-// closed bead, or gone from disk. The main checkout is never a candidate.
-func classifySweep(repo, prefix string, wts []Worktree, merged map[string]bool, closed []Bead) []sweepCandidate {
+// closed task, or gone from disk. The main checkout is never a candidate.
+func classifySweep(repo, prefix string, wts []Worktree, merged map[string]bool, closed []Task) []sweepCandidate {
 	var out []sweepCandidate
 	for _, w := range wts {
 		if !w.Linked || filepath.Clean(w.Path) == filepath.Clean(repo) {
@@ -141,7 +141,7 @@ func classifySweep(repo, prefix string, wts []Worktree, merged map[string]bool, 
 			c.Merged = true
 			c.Reasons = append(c.Reasons, "merged")
 		}
-		if b, ok := beadForBranch(prefix, w.Branch, closed); ok {
+		if b, ok := taskForBranch(prefix, w.Branch, closed); ok {
 			c.Reasons = append(c.Reasons, b.ID+" closed")
 		}
 		if w.Prunable {
@@ -200,8 +200,8 @@ func keepReason(c sweepCandidate) string {
 	if c.Agent != "" {
 		why = append(why, "agent "+c.Agent+" in it")
 	}
-	if c.ActiveBead != "" {
-		why = append(why, "bead "+c.ActiveBead+" still active")
+	if c.ActiveTask != "" {
+		why = append(why, "task "+c.ActiveTask+" still active")
 	}
 	return strings.Join(why, ", ")
 }
@@ -235,7 +235,7 @@ func tildePath(p string) string {
 // sweep reports, and with yes removes, finished linked worktrees across every
 // repo. Without yes it changes nothing.
 func sweep(cfg Config, env sweepEnv, yes bool, w io.Writer) error {
-	closed, err := env.closedBeads()
+	closed, err := env.closedTasks()
 	if err != nil {
 		return err
 	}
@@ -244,8 +244,8 @@ func sweep(cfg Config, env sweepEnv, yes bool, w io.Writer) error {
 		return err
 	}
 	// A merged, clean worktree can still belong to live work (a rollout parked
-	// on a deploy, an agent that exited): never sweep an active bead's worktree.
-	active, err := env.activeBeads()
+	// on a deploy, an agent that exited): never sweep an active task's worktree.
+	active, err := env.activeTasks()
 	if err != nil {
 		return err
 	}
@@ -267,7 +267,7 @@ func sweep(cfg Config, env sweepEnv, yes bool, w io.Writer) error {
 	}
 	for i := range cands {
 		inspectSweep(&cands[i], env, agents)
-		cands[i].ActiveBead = activeBeadFor(cfg.BranchPrefix, cands[i].Branch, active, heads)
+		cands[i].ActiveTask = activeTaskFor(cfg.BranchPrefix, cands[i].Branch, active, heads)
 	}
 	if len(cands) == 0 {
 		fmt.Fprintln(w, "nothing to sweep")
@@ -331,10 +331,10 @@ func yesNo(b bool) string {
 	return "no"
 }
 
-// activeBeadFor names the active bead a branch belongs to: by quartermaster's
+// activeTaskFor names the active task a branch belongs to: by quartermaster's
 // branch naming or by the PR head the ticker recorded for it.
-func activeBeadFor(prefix, branch string, active []Bead, heads map[string]string) string {
-	if b, ok := beadForBranch(prefix, branch, active); ok {
+func activeTaskFor(prefix, branch string, active []Task, heads map[string]string) string {
+	if b, ok := taskForBranch(prefix, branch, active); ok {
 		return b.ID
 	}
 	if id, ok := heads[branch]; ok && branch != "" {

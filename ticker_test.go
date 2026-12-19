@@ -35,7 +35,7 @@ func TestTickerNudgeCoordinatorWakeupHeaderClocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	dl := now.Add(9 * time.Minute)
-	dlg, err := CreateDelegation(DelegationRequest{Goal: "check clocks", Bead: "task-1", Deadline: &dl}, now.Add(-time.Minute))
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "check clocks", Task: "task-1", Deadline: &dl}, now.Add(-time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestTickerNudgeCoordinatorWakeupHeaderClocks(t *testing.T) {
 	}
 
 	// Fresh inbox event: non-pi coordinator nudge preserves line 1 and appends [quartermaster.clocks] on line 2.
-	if err := writeEvent(Event{Bead: "task-1", Kind: EventMerged, Summary: "PR merged", At: now}); err != nil {
+	if err := writeEvent(Event{Task: "task-1", Kind: EventMerged, Summary: "PR merged", At: now}); err != nil {
 		t.Fatal(err)
 	}
 	st := &TickerState{CoordReady: now.Add(-time.Minute), CoordSeq: 1}
@@ -211,7 +211,7 @@ func TestTickerLaunchMismatchSkipsNativeRPC(t *testing.T) {
 		log:   log.New(&logs, "", 0),
 	}
 	native := Agent{Name: "b-1", Kind: "pi", Backend: rpcBackend, Status: "idle", PaneID: "rpc:b-1"}
-	th := Thread{Bead: Bead{ID: "b-1", Status: StatusInProgress}, Agent: &native}
+	th := Thread{Task: Task{ID: "b-1", Status: StatusInProgress}, Agent: &native}
 	if got := tk.launchMismatch([]Thread{th}); len(got) != 0 {
 		t.Fatalf("launchMismatch touched native pi-rpc worker: %v", got)
 	}
@@ -245,7 +245,7 @@ func TestTickerRelaunchStaysOnHerdrUnderPiRPCDefault(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(filepath.Join(dir, "herdr.log"))
-			b := Bead{ID: tc.id, Title: "Relaunch " + tc.id, Status: StatusInProgress, Assignee: tc.assignee}
+			b := Task{ID: tc.id, Title: "Relaunch " + tc.id, Status: StatusInProgress, Assignee: tc.assignee}
 			br := branchFor(cfg.BranchPrefix, b)
 			wt := filepath.Join(t.TempDir(), "wt-"+tc.id)
 			runRPCGit(t, repo, "worktree", "add", "-b", br, wt, "main")
@@ -261,11 +261,11 @@ func TestTickerRelaunchStaysOnHerdrUnderPiRPCDefault(t *testing.T) {
 			tk := Ticker{
 				cfg:   cfg,
 				herdr: newHerdr(),
-				beads: Beads{},
+				tasks: Tasks{},
 				log:   log.New(&logs, "", 0),
 			}
 			snap := Snapshot{Relaunch: true}
-			tk.relaunch(Thread{Bead: b, Agent: nil}, &snap, false, time.Now())
+			tk.relaunch(Thread{Task: b, Agent: nil}, &snap, false, time.Now())
 
 			if snap.Relaunch {
 				t.Fatalf("snap.Relaunch not cleared; logs=%s", logs.String())

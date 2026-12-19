@@ -12,13 +12,13 @@ import (
 // alpha (P0), beta1 (P1, older), beta2 (P1), gamma (P2). Only the betas match
 // "beta"; every title contains "fixture".
 func filterDecisionFleet() *fakeBoard {
-	q := func(id, title string, p int, age time.Duration, rec int) Bead {
-		return Bead{
+	q := func(id, title string, p int, age time.Duration, rec int) Task {
+		return Task{
 			ID: id, Title: title, Status: StatusNeedsMe, Priority: p, UpdatedAt: t0.Add(-age),
 			Notes: fmt.Sprintf("QUESTION: Proceed with %s? Recommendation: %d — routine.\nOPTIONS:\n1. Proceed\n2. Hold\nCLASS: 3 — routine", id, rec),
 		}
 	}
-	return &fakeBoard{beads: []Bead{
+	return &fakeBoard{tasks: []Task{
 		q("bk-alpha", "Alpha rotate fixture key", 0, 50*time.Minute, 1),
 		q("bk-beta1", "Beta tidy fixture docs", 1, 40*time.Minute, 2),
 		q("bk-beta2", "Beta rename fixture flag", 1, 30*time.Minute, 1),
@@ -31,32 +31,32 @@ func filterDecisionFleet() *fakeBoard {
 func queueFilterModel(t *testing.T, f *fakeBoard, sn *SnoozeState) *board {
 	t.Helper()
 	if sn == nil {
-		sn = &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}}
+		sn = &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}
 	}
 	env := wireExtendedFakeEnv(f, f.env(), sn)
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0, Snooze: *sn}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0, Snooze: *sn}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
 	return m
 }
 
 func queueIDs(m *board) []string {
 	var ids []string
 	for _, it := range m.queue {
-		ids = append(ids, it.row.bead.ID)
+		ids = append(ids, it.row.task.ID)
 	}
 	return ids
 }
 
 func queueSelID(m *board) string {
 	if it := m.queueSel(); it != nil {
-		return it.row.bead.ID
+		return it.row.task.ID
 	}
 	return ""
 }
 
 func needsMeHash(t *testing.T, f *fakeBoard, id string) string {
 	t.Helper()
-	for _, b := range f.beads {
+	for _, b := range f.tasks {
 		if b.ID == id {
 			q, ok := parseNeedsMeQuestion(b.Notes)
 			if !ok {
@@ -65,7 +65,7 @@ func needsMeHash(t *testing.T, f *fakeBoard, id string) string {
 			return q.Hash
 		}
 	}
-	t.Fatalf("no bead %s", id)
+	t.Fatalf("no task %s", id)
 	return ""
 }
 
@@ -142,7 +142,7 @@ func TestQueueFilterMatchesIDAndTitleInQueueOrder(t *testing.T) {
 		want  []string
 	}{
 		{"deploy", []string{"bk-prompt"}},                                           // title word
-		{"bk-run", []string{"bk-run"}},                                              // bead id
+		{"bk-run", []string{"bk-run"}},                                              // task id
 		{"PROD cleanup", []string{"bk-crit"}},                                       // every word, any case
 		{"cleanup", []string{"bk-crit"}},                                            // snoozed bk-snoozed stays hidden
 		{"bk-", []string{"bk-prompt", "bk-crit", "bk-decide", "bk-run", "bk-free"}}, // queue order kept
@@ -152,7 +152,7 @@ func TestQueueFilterMatchesIDAndTitleInQueueOrder(t *testing.T) {
 	}
 	for _, c := range cases {
 		f := queueFixtureFleet()
-		sn := &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{"bk-snoozed": {Until: t0.Add(4 * time.Hour), CreatedAt: t0}}}
+		sn := &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{"bk-snoozed": {Until: t0.Add(4 * time.Hour), CreatedAt: t0}}}
 		m := queueFilterModel(t, f, sn)
 		press(t, m, "Q", "/")
 		typeKeys(t, m, c.query)
@@ -197,7 +197,7 @@ func TestQueueFilterEnterKeepsEscClearsAndStaysIndependent(t *testing.T) {
 	if m.view != viewList || m.filter.query != "work" || m.queueFilter.query != "bk-d" {
 		t.Fatalf("Q: view=%v board=%q queue=%q", m.view, m.filter.query, m.queueFilter.query)
 	}
-	if r := m.sel(); r == nil || r.bead.ID != "bk-work" {
+	if r := m.sel(); r == nil || r.task.ID != "bk-work" {
 		t.Fatalf("board filter selection changed: %+v", r)
 	}
 	if strings.Contains(strings.Join(screenLines(renderBoard(m, 100, 24)), "\n"), "/bk-d") {
@@ -215,7 +215,7 @@ func TestQueueFilterEnterKeepsEscClearsAndStaysIndependent(t *testing.T) {
 	}
 	// Enter now opens the visible item; Esc returns with the filter kept.
 	press(t, m, "\r")
-	if m.view != viewAnswer || m.ans == nil || m.ans.beadID != "bk-decide" {
+	if m.view != viewAnswer || m.ans == nil || m.ans.taskID != "bk-decide" {
 		t.Fatalf("open: view=%v ans=%+v", m.view, m.ans)
 	}
 	if title := m.titleLine(); !strings.Contains(title, "[1/1]") || !strings.Contains(title, "/bk-d") {
@@ -297,7 +297,7 @@ func TestQueueFilterZeroMatchesIsNotAnEmptyQueue(t *testing.T) {
 	}
 
 	// An empty queue says so, filter or not.
-	empty := &fakeBoard{beads: []Bead{boardBead("bk-open", StatusInProgress, 2)}}
+	empty := &fakeBoard{tasks: []Task{boardTask("bk-open", StatusInProgress, 2)}}
 	m = queueFilterModel(t, empty, nil)
 	press(t, m, "Q", "/")
 	typeKeys(t, m, "nomatch")
@@ -348,9 +348,9 @@ func TestQueueFilterAnswersOnlyVisibleItems(t *testing.T) {
 	}
 
 	// 1 confirms on the visible selection, never the more urgent hidden alpha,
-	// and the answer carries that bead's own question hash.
+	// and the answer carries that task's own question hash.
 	press(t, m, "1")
-	if m.ask == nil || !strings.Contains(m.ask.prompt, "bk-beta1") || m.pendingOptBead != "bk-beta1" {
+	if m.ask == nil || !strings.Contains(m.ask.prompt, "bk-beta1") || m.pendingOptTask != "bk-beta1" {
 		t.Fatalf("1 should confirm on bk-beta1, got %+v", m.ask)
 	}
 	press(t, m, "y")
@@ -402,19 +402,19 @@ func TestQueueFilterAnswerViewStepsAndAdvancesWithinFilter(t *testing.T) {
 	press(t, m, "Q", "/")
 	typeKeys(t, m, "beta")
 	press(t, m, "\r", "\r")
-	if m.ans == nil || m.ans.beadID != "bk-beta1" || !strings.Contains(m.titleLine(), "[1/2]") {
+	if m.ans == nil || m.ans.taskID != "bk-beta1" || !strings.Contains(m.titleLine(), "[1/2]") {
 		t.Fatalf("open: ans=%+v title=%q", m.ans, m.titleLine())
 	}
 	steps := []struct{ key, want string }{{"]", "bk-beta2"}, {"]", "bk-beta1"}, {"[", "bk-beta2"}, {"[", "bk-beta1"}}
 	for _, s := range steps {
 		press(t, m, s.key)
-		if m.ans == nil || m.ans.beadID != s.want {
+		if m.ans == nil || m.ans.taskID != s.want {
 			t.Fatalf("%s: ans=%+v, want %s", s.key, m.ans, s.want)
 		}
 	}
 	// ↵ follows beta1's ★2 and advances to beta2, skipping hidden gamma.
 	press(t, m, "\r", "y")
-	if m.view != viewAnswer || m.ans == nil || m.ans.beadID != "bk-beta2" {
+	if m.view != viewAnswer || m.ans == nil || m.ans.taskID != "bk-beta2" {
 		t.Fatalf("auto-advance left the filter: view=%v ans=%+v", m.view, m.ans)
 	}
 	press(t, m, "f", "y")
@@ -440,19 +440,19 @@ func TestQueueFilterSelectionSurvivesRefreshReorderAndDeletion(t *testing.T) {
 	if queueSelID(m) != "bk-beta2" {
 		t.Fatalf("sel %s", queueSelID(m))
 	}
-	refresh := func() { t.Helper(); drive(t, m, []cmd{m.loadBeads()}) }
+	refresh := func() { t.Helper(); drive(t, m, []cmd{m.loadTasks()}) }
 
-	// A reorder keeps the selected bead, not its index.
-	f.beads[2].Priority = 0
+	// A reorder keeps the selected task, not its index.
+	f.tasks[2].Priority = 0
 	refresh()
 	if got := queueIDs(m); !slices.Equal(got, []string{"bk-beta2", "bk-beta1"}) || queueSelID(m) != "bk-beta2" {
 		t.Fatalf("reorder: %v sel %s", got, queueSelID(m))
 	}
 	// A new urgent item outside the filter stays hidden; one inside appears
 	// in order without moving the selection.
-	f.beads = append(f.beads,
-		Bead{ID: "bk-delta", Title: "Delta urgent fixture", Status: StatusNeedsMe, Priority: 0, UpdatedAt: t0.Add(-time.Hour), Notes: "Which region first?"},
-		Bead{ID: "bk-beta3", Title: "Beta urgent fixture", Status: StatusNeedsMe, Priority: 0, UpdatedAt: t0.Add(-2 * time.Hour), Notes: "Which flag name?"})
+	f.tasks = append(f.tasks,
+		Task{ID: "bk-delta", Title: "Delta urgent fixture", Status: StatusNeedsMe, Priority: 0, UpdatedAt: t0.Add(-time.Hour), Notes: "Which region first?"},
+		Task{ID: "bk-beta3", Title: "Beta urgent fixture", Status: StatusNeedsMe, Priority: 0, UpdatedAt: t0.Add(-2 * time.Hour), Notes: "Which flag name?"})
 	refresh()
 	if got := queueIDs(m); !slices.Equal(got, []string{"bk-beta2", "bk-beta1", "bk-beta3"}) || queueSelID(m) != "bk-beta2" {
 		t.Fatalf("new items: %v sel %s", got, queueSelID(m))
@@ -461,7 +461,7 @@ func TestQueueFilterSelectionSurvivesRefreshReorderAndDeletion(t *testing.T) {
 		t.Fatalf("title %q unfiltered %d", m.titleLine(), m.queueUnfiltered)
 	}
 	// Deleting the selection clamps onto a visible item.
-	f.beads = slices.DeleteFunc(f.beads, func(b Bead) bool { return b.ID == "bk-beta2" })
+	f.tasks = slices.DeleteFunc(f.tasks, func(b Task) bool { return b.ID == "bk-beta2" })
 	refresh()
 	if sel := queueSelID(m); sel != "bk-beta1" {
 		t.Fatalf("after deletion sel %q, queue %v", sel, queueIDs(m))
@@ -471,9 +471,9 @@ func TestQueueFilterSelectionSurvivesRefreshReorderAndDeletion(t *testing.T) {
 		t.Fatalf("G should reach the last visible item, got %s", queueSelID(m))
 	}
 	// Losing every match clamps to the no-match state, safely.
-	for i := range f.beads {
-		if strings.HasPrefix(f.beads[i].ID, "bk-beta") {
-			f.beads[i].Status = StatusInProgress
+	for i := range f.tasks {
+		if strings.HasPrefix(f.tasks[i].ID, "bk-beta") {
+			f.tasks[i].Status = StatusInProgress
 		}
 	}
 	refresh()
@@ -482,7 +482,7 @@ func TestQueueFilterSelectionSurvivesRefreshReorderAndDeletion(t *testing.T) {
 	}
 	_ = renderBoard(m, 140, 24) // the wide split with nothing selected must draw
 	// And a matching item returning is selected.
-	f.beads[1].Status = StatusNeedsMe
+	f.tasks[1].Status = StatusNeedsMe
 	refresh()
 	if queueSelID(m) != "bk-beta1" {
 		t.Fatalf("returning match not selected: %v", queueIDs(m))
@@ -512,7 +512,7 @@ func TestQueueFilterSelectionSurvivesRefreshReorderAndDeletion(t *testing.T) {
 
 func TestQueueFilterHonorsSnoozesAndPendingAnswers(t *testing.T) {
 	f := filterDecisionFleet()
-	sn := &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{"bk-beta1": {Until: t0.Add(4 * time.Hour), CreatedAt: t0}}}
+	sn := &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{"bk-beta1": {Until: t0.Add(4 * time.Hour), CreatedAt: t0}}}
 	m := queueFilterModel(t, f, sn)
 	press(t, m, "Q", "/")
 	typeKeys(t, m, "beta")
@@ -529,7 +529,7 @@ func TestQueueFilterHonorsSnoozesAndPendingAnswers(t *testing.T) {
 	// An in-flight answer marks the visible row, then the answered item leaves.
 	press(t, m, "1")
 	inFlight := m.key("y")
-	if it := m.queueSel(); it == nil || it.row.bead.ID != "bk-beta2" || it.row.pending == nil {
+	if it := m.queueSel(); it == nil || it.row.task.ID != "bk-beta2" || it.row.pending == nil {
 		t.Fatalf("in-flight answer not shown on bk-beta2: %+v", it)
 	}
 	if !strings.Contains(strings.Join(screenLines(renderBoard(m, 100, 24)), "\n"), "bk-beta2") {
@@ -579,16 +579,16 @@ func TestQueueFilterMouseUsesDrawnIdentity(t *testing.T) {
 		t.Fatalf("tap on beta2's stale row selected %s", queueSelID(m))
 	}
 	press(t, m, tap(2, beta2Row))
-	if m.view != viewAnswer || m.ans == nil || m.ans.beadID != "bk-beta2" {
+	if m.view != viewAnswer || m.ans == nil || m.ans.taskID != "bk-beta2" {
 		t.Fatalf("second tap should open bk-beta2: view=%v ans=%+v", m.view, m.ans)
 	}
 	press(t, m, "\x1b")
 
-	// A refresh reorders before the next draw: the tap follows the bead.
+	// A refresh reorders before the next draw: the tap follows the task.
 	_ = renderBoard(m, 100, 24)
 	beta1Row := drawnRow(t, m, "bk-beta1")
-	f.beads[1].Priority = 3
-	drive(t, m, []cmd{m.loadBeads()})
+	f.tasks[1].Priority = 3
+	drive(t, m, []cmd{m.loadTasks()})
 	if got := queueIDs(m); !slices.Equal(got, []string{"bk-beta2", "bk-beta1"}) {
 		t.Fatalf("reorder: %v", got)
 	}
@@ -601,15 +601,15 @@ func TestQueueFilterMouseUsesDrawnIdentity(t *testing.T) {
 	}
 }
 
-func TestQueueFilterWidePreviewOptionsTargetTheDrawnBead(t *testing.T) {
+func TestQueueFilterWidePreviewOptionsTargetTheDrawnTask(t *testing.T) {
 	f := filterDecisionFleet()
 	m := queueFilterModel(t, f, nil)
 	press(t, m, "Q", "/")
 	typeKeys(t, m, "beta")
 	press(t, m, "\r")
 	_ = renderBoard(m, 140, 30)
-	if m.hits.splitCol == 0 || m.hits.optionBead != "bk-beta1" {
-		t.Fatalf("wide preview not drawn for bk-beta1: split=%d bead=%q", m.hits.splitCol, m.hits.optionBead)
+	if m.hits.splitCol == 0 || m.hits.optionTask != "bk-beta1" {
+		t.Fatalf("wide preview not drawn for bk-beta1: split=%d bead=%q", m.hits.splitCol, m.hits.optionTask)
 	}
 	opt1 := optionRow(t, m, 1)
 	col := m.hits.splitCol + 4
@@ -627,11 +627,11 @@ func TestQueueFilterWidePreviewOptionsTargetTheDrawnBead(t *testing.T) {
 	}
 	press(t, m, "n")
 
-	// A refresh drops the drawn bead: its options never apply to the next one.
+	// A refresh drops the drawn task: its options never apply to the next one.
 	_ = renderBoard(m, 140, 30)
 	opt1 = optionRow(t, m, 1)
-	f.beads[2].Status = StatusInProgress
-	drive(t, m, []cmd{m.loadBeads()})
+	f.tasks[2].Status = StatusInProgress
+	drive(t, m, []cmd{m.loadTasks()})
 	if queueSelID(m) != "bk-beta1" {
 		t.Fatalf("sel %s", queueSelID(m))
 	}
@@ -730,7 +730,7 @@ func TestQueueFilterHelpAndHints(t *testing.T) {
 	}
 	press(t, m, "\x1b", "?")
 	help := strings.Join(helpLinesFor(viewQueue), "\n")
-	if m.view != viewHelp || !strings.Contains(help, "filter by bead id or title") || !strings.Contains(help, "esc first clears a kept filter") {
+	if m.view != viewHelp || !strings.Contains(help, "filter by task id or title") || !strings.Contains(help, "esc first clears a kept filter") {
 		t.Errorf("queue help lacks the filter: view=%v\n%s", m.view, help)
 	}
 	press(t, m, "x")

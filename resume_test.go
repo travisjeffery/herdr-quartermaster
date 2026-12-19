@@ -16,33 +16,33 @@ import (
 
 var resumeCfg = Config{Repo: "/r", BranchPrefix: "tj/", WorkerAgent: "claude"}
 
-func ids(beads []Bead) []string {
+func ids(tasks []Task) []string {
 	var out []string
-	for _, b := range beads {
+	for _, b := range tasks {
 		out = append(out, b.ID)
 	}
 	return out
 }
 
-func TestBeadWorktreeMatchesOwnBranchOrPRHead(t *testing.T) {
-	b := Bead{ID: "backend-ab12", Title: "Fix the thing"}
+func TestTaskWorktreeMatchesOwnBranchOrPRHead(t *testing.T) {
+	b := Task{ID: "backend-ab12", Title: "Fix the thing"}
 	own := Worktree{Branch: "tj/backend-ab12-fix-the-thing", Path: "/w/own", Linked: true}
 	moved := Worktree{Branch: "tj/renamed", Path: "/w/moved", Linked: true}
 	checkout := Worktree{Branch: "tj/backend-ab12-fix-the-thing", Path: "/r"}
-	if w, ok := beadWorktree(resumeCfg, b, nil, []Worktree{checkout, own}); !ok || w.Path != "/w/own" {
+	if w, ok := taskWorktree(resumeCfg, b, nil, []Worktree{checkout, own}); !ok || w.Path != "/w/own" {
 		t.Fatalf("own branch: %+v %v; the main checkout must never match", w, ok)
 	}
 	prs := map[string]PR{b.ID: {Head: "tj/renamed"}}
-	if w, ok := beadWorktree(resumeCfg, b, prs, []Worktree{moved}); !ok || w.Path != "/w/moved" {
+	if w, ok := taskWorktree(resumeCfg, b, prs, []Worktree{moved}); !ok || w.Path != "/w/moved" {
 		t.Fatalf("PR head: %+v %v", w, ok)
 	}
-	if _, ok := beadWorktree(resumeCfg, b, nil, []Worktree{moved}); ok {
+	if _, ok := taskWorktree(resumeCfg, b, nil, []Worktree{moved}); ok {
 		t.Fatal("an unrelated branch matched")
 	}
 }
 
 func TestOrphansSkipLiveAgentsAndSplitOnWorktree(t *testing.T) {
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "backend-live", Title: "a"},
 		{ID: "backend-wt.1", Title: "b"},
 		{ID: "backend-none", Title: "c"},
@@ -55,11 +55,11 @@ func TestOrphansSkipLiveAgentsAndSplitOnWorktree(t *testing.T) {
 			{Branch: "tj/backend-wt-1-b", Linked: true, WorkspaceID: "w3"},
 		}, nil
 	})
-	res, bare, err := orphans(resumeCfg, beads, map[string]bool{"backend-live": true}, nil, list)
+	res, bare, err := orphans(resumeCfg, tasks, map[string]bool{"backend-live": true}, nil, list)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res) != 1 || res[0].Bead.ID != "backend-wt.1" || res[0].Worktree.WorkspaceID != "w3" {
+	if len(res) != 1 || res[0].Task.ID != "backend-wt.1" || res[0].Worktree.WorkspaceID != "w3" {
 		t.Fatalf("resumable: %+v", res)
 	}
 	if !slices.Equal(ids(bare), []string{"backend-none"}) {
@@ -72,7 +72,7 @@ func TestOrphansSkipLiveAgentsAndSplitOnWorktree(t *testing.T) {
 
 func TestStaleClaimsAreOldInProgressOnly(t *testing.T) {
 	old := t0.Add(-8 * 24 * time.Hour)
-	bare := []Bead{
+	bare := []Task{
 		{ID: "old", Status: StatusInProgress, UpdatedAt: old},
 		{ID: "young", Status: StatusInProgress, UpdatedAt: t0.Add(-6 * 24 * time.Hour)},
 		{ID: "old-blocked", Status: StatusBlocked, UpdatedAt: old},
@@ -86,26 +86,26 @@ func TestStaleClaimsAreOldInProgressOnly(t *testing.T) {
 }
 
 func TestPickResumable(t *testing.T) {
-	res := []Resumable{{Bead: Bead{ID: "a"}}, {Bead: Bead{ID: "b"}}}
+	res := []Resumable{{Task: Task{ID: "a"}}, {Task: Task{ID: "b"}}}
 	if got, missing := pickResumable(res, nil); len(got) != 2 || missing != nil {
 		t.Fatalf("no names should pick all: %v %v", got, missing)
 	}
 	got, missing := pickResumable(res, []string{"b", "zz"})
-	if len(got) != 1 || got[0].Bead.ID != "b" || !slices.Equal(missing, []string{"zz"}) {
+	if len(got) != 1 || got[0].Task.ID != "b" || !slices.Equal(missing, []string{"zz"}) {
 		t.Fatalf("got %v missing %v", got, missing)
 	}
 }
 
 func TestResumeKind(t *testing.T) {
-	codexClaimed := Bead{Assignee: "codex"}
+	codexClaimed := Task{Assignee: "codex"}
 	cases := []struct {
-		b    Bead
+		b    Task
 		kind string
 		want string
 	}{
 		{codexClaimed, "claude", "claude"},
 		{codexClaimed, "", "codex"},
-		{Bead{Assignee: "tj"}, "", "claude"},
+		{Task{Assignee: "tj"}, "", "claude"},
 	}
 	for _, c := range cases {
 		if got := resumeKind(resumeCfg, c.b, c.kind); got != c.want {
@@ -144,9 +144,9 @@ func TestAgentStartPassesResumeArgsAfterDashes(t *testing.T) {
 func TestContextSplitsNoAgentThreads(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	threads := []Thread{
-		{Bead: Bead{ID: "backend-wt", Status: StatusInProgress, UpdatedAt: t0.Add(-time.Hour)}},
-		{Bead: Bead{ID: "backend-old", Status: StatusInProgress, UpdatedAt: t0.Add(-30 * 24 * time.Hour)}},
-		{Bead: Bead{ID: "backend-older", Status: StatusInProgress, UpdatedAt: t0.Add(-40 * 24 * time.Hour)}},
+		{Task: Task{ID: "backend-wt", Status: StatusInProgress, UpdatedAt: t0.Add(-time.Hour)}},
+		{Task: Task{ID: "backend-old", Status: StatusInProgress, UpdatedAt: t0.Add(-30 * 24 * time.Hour)}},
+		{Task: Task{ID: "backend-older", Status: StatusInProgress, UpdatedAt: t0.Add(-40 * 24 * time.Hour)}},
 	}
 	out := renderContext(Config{Repo: "/r"}, threads, nil, nil, nil, TickerState{}, map[string]bool{"backend-wt": true}, t0)
 	for _, want := range []string{
@@ -164,12 +164,12 @@ func TestContextSplitsNoAgentThreads(t *testing.T) {
 
 func TestResumeKindResolvesAuto(t *testing.T) {
 	cfg := Config{WorkerAgent: "auto"}
-	for _, k := range []string{resumeKind(cfg, Bead{Assignee: "tj@example.com"}, ""), resumeKind(cfg, Bead{}, "auto")} {
+	for _, k := range []string{resumeKind(cfg, Task{Assignee: "tj@example.com"}, ""), resumeKind(cfg, Task{}, "auto")} {
 		if !validKinds[k] {
 			t.Fatalf("auto must resolve to a real agent kind, got %q", k)
 		}
 	}
-	if k := resumeKind(cfg, Bead{Assignee: "codex"}, ""); k != "codex" {
+	if k := resumeKind(cfg, Task{Assignee: "codex"}, ""); k != "codex" {
 		t.Fatalf("the claimer's kind wins over auto, got %q", k)
 	}
 }
@@ -181,8 +181,8 @@ func TestMuseResumesItsLastSession(t *testing.T) {
 	if got := strings.Join(resumeArgs["muse"], " "); got != "resume --last" {
 		t.Fatalf("muse resume args = %q", got)
 	}
-	if k := resumeKind(resumeCfg, Bead{Assignee: "muse"}, ""); k != "muse" {
-		t.Fatalf("a muse-claimed bead resumes as %q", k)
+	if k := resumeKind(resumeCfg, Task{Assignee: "muse"}, ""); k != "muse" {
+		t.Fatalf("a muse-claimed task resumes as %q", k)
 	}
 }
 
@@ -294,8 +294,8 @@ func TestCoordinatorArgs(t *testing.T) {
 	}
 }
 
-func TestAgentEnvExportsBeadsDirAndActor(t *testing.T) {
-	cfg := Config{BeadsDir: "/home/me/it's/.beads"}
+func TestAgentEnvExportsTasksDirAndActor(t *testing.T) {
+	cfg := Config{TasksDir: "/home/me/it's/.beads"}
 	want := `export BEADS_ACTOR='muse' BEADS_DIR='/home/me/it'\''s/.beads'`
 	if got := cfg.agentEnv("muse"); got != want {
 		t.Fatalf("agentEnv = %s, want %s", got, want)
@@ -328,7 +328,7 @@ func TestResolveResumeTarget(t *testing.T) {
 	cases := []struct {
 		name     string
 		cfg      Config
-		bead     Bead
+		task     Task
 		role     EffectiveRole
 		kind     string
 		backend  string
@@ -336,29 +336,29 @@ func TestResolveResumeTarget(t *testing.T) {
 		wantKind string
 		wantErr  string
 	}{
-		{"implicit pi-rpc pi assignee", cfgRPC, Bead{ID: "b-1", Assignee: "pi"}, implRole, "", "", true, "pi", ""},
-		{"implicit pi-rpc human assignee ignores worker_agent", cfgRPC, Bead{ID: "b-1", Assignee: "human"}, implRole, "", "", true, "pi", ""},
-		{"implicit pi-rpc claude assignee falls back to herdr", cfgRPC, Bead{ID: "b-1", Assignee: "claude"}, implRole, "", "", false, "claude", ""},
-		{"implicit pi-rpc explicit claude agent falls back to herdr", cfgRPC, Bead{ID: "b-1", Assignee: "pi"}, implRole, "claude", "", false, "claude", ""},
-		{"implicit pi-rpc explicit codex agent falls back to herdr", cfgRPC, Bead{ID: "b-1", Assignee: "pi"}, implRole, "codex", "", false, "codex", ""},
-		{"implicit pi-rpc explicit muse agent falls back to herdr", cfgRPC, Bead{ID: "b-1", Assignee: "pi"}, implRole, "muse", "", false, "muse", ""},
-		{"implicit pi-rpc explicit agy agent falls back to herdr", cfgRPC, Bead{ID: "b-1", Assignee: "pi"}, implRole, "agy", "", false, "agy", ""},
-		{"implicit pi-rpc non-pi role falls back to herdr", cfgRPC, Bead{ID: "b-1", Assignee: "human"}, browserRole, "", "", false, "claude", ""},
-		{"implicit pi-rpc remote host falls back to herdr", cfgRPC, Bead{ID: "b-1", Assignee: "pi", Labels: []string{"host:remote"}}, implRole, "", "", false, "pi", ""},
-		{"implicit pi-rpc remote host human assignee uses worker_agent", cfgRPC, Bead{ID: "b-1", Assignee: "human", Labels: []string{"host:remote"}}, implRole, "", "", false, "claude", ""},
-		{"explicit herdr overrides worker_backend=pi-rpc", cfgRPC, Bead{ID: "b-1", Assignee: "pi"}, implRole, "", "herdr", false, "pi", ""},
-		{"explicit pi-rpc opts in under herdr default", cfgHerdr, Bead{ID: "b-1", Assignee: "pi"}, implRole, "", rpcBackend, true, "pi", ""},
-		{"explicit pi-rpc with --agent pi overrides claude assignee", cfgHerdr, Bead{ID: "b-1", Assignee: "claude"}, implRole, "pi", rpcBackend, true, "pi", ""},
-		{"explicit pi-rpc fails closed on claude agent", cfgRPC, Bead{ID: "b-1", Assignee: "pi"}, implRole, "claude", rpcBackend, false, "", "pi-rpc requires --agent pi"},
-		{"explicit pi-rpc fails closed on claude assignee", cfgRPC, Bead{ID: "b-1", Assignee: "claude"}, implRole, "", rpcBackend, false, "", "pi-rpc requires --agent pi"},
-		{"explicit pi-rpc fails closed on non-pi role", cfgRPC, Bead{ID: "b-1", Assignee: "pi"}, browserRole, "pi", rpcBackend, false, "", `sets agent "claude"`},
-		{"explicit pi-rpc fails closed on remote host", cfgRPC, Bead{ID: "b-1", Assignee: "pi", Labels: []string{"host:remote"}}, implRole, "pi", rpcBackend, false, "", "local only"},
-		{"unknown backend fails closed", cfgRPC, Bead{ID: "b-1"}, implRole, "", "bogus", false, "", "unknown backend"},
-		{"unknown agent fails closed", cfgRPC, Bead{ID: "b-1"}, implRole, "bogus", "", false, "", "unknown agent kind"},
+		{"implicit pi-rpc pi assignee", cfgRPC, Task{ID: "b-1", Assignee: "pi"}, implRole, "", "", true, "pi", ""},
+		{"implicit pi-rpc human assignee ignores worker_agent", cfgRPC, Task{ID: "b-1", Assignee: "human"}, implRole, "", "", true, "pi", ""},
+		{"implicit pi-rpc claude assignee falls back to herdr", cfgRPC, Task{ID: "b-1", Assignee: "claude"}, implRole, "", "", false, "claude", ""},
+		{"implicit pi-rpc explicit claude agent falls back to herdr", cfgRPC, Task{ID: "b-1", Assignee: "pi"}, implRole, "claude", "", false, "claude", ""},
+		{"implicit pi-rpc explicit codex agent falls back to herdr", cfgRPC, Task{ID: "b-1", Assignee: "pi"}, implRole, "codex", "", false, "codex", ""},
+		{"implicit pi-rpc explicit muse agent falls back to herdr", cfgRPC, Task{ID: "b-1", Assignee: "pi"}, implRole, "muse", "", false, "muse", ""},
+		{"implicit pi-rpc explicit agy agent falls back to herdr", cfgRPC, Task{ID: "b-1", Assignee: "pi"}, implRole, "agy", "", false, "agy", ""},
+		{"implicit pi-rpc non-pi role falls back to herdr", cfgRPC, Task{ID: "b-1", Assignee: "human"}, browserRole, "", "", false, "claude", ""},
+		{"implicit pi-rpc remote host falls back to herdr", cfgRPC, Task{ID: "b-1", Assignee: "pi", Labels: []string{"host:remote"}}, implRole, "", "", false, "pi", ""},
+		{"implicit pi-rpc remote host human assignee uses worker_agent", cfgRPC, Task{ID: "b-1", Assignee: "human", Labels: []string{"host:remote"}}, implRole, "", "", false, "claude", ""},
+		{"explicit herdr overrides worker_backend=pi-rpc", cfgRPC, Task{ID: "b-1", Assignee: "pi"}, implRole, "", "herdr", false, "pi", ""},
+		{"explicit pi-rpc opts in under herdr default", cfgHerdr, Task{ID: "b-1", Assignee: "pi"}, implRole, "", rpcBackend, true, "pi", ""},
+		{"explicit pi-rpc with --agent pi overrides claude assignee", cfgHerdr, Task{ID: "b-1", Assignee: "claude"}, implRole, "pi", rpcBackend, true, "pi", ""},
+		{"explicit pi-rpc fails closed on claude agent", cfgRPC, Task{ID: "b-1", Assignee: "pi"}, implRole, "claude", rpcBackend, false, "", "pi-rpc requires --agent pi"},
+		{"explicit pi-rpc fails closed on claude assignee", cfgRPC, Task{ID: "b-1", Assignee: "claude"}, implRole, "", rpcBackend, false, "", "pi-rpc requires --agent pi"},
+		{"explicit pi-rpc fails closed on non-pi role", cfgRPC, Task{ID: "b-1", Assignee: "pi"}, browserRole, "pi", rpcBackend, false, "", `sets agent "claude"`},
+		{"explicit pi-rpc fails closed on remote host", cfgRPC, Task{ID: "b-1", Assignee: "pi", Labels: []string{"host:remote"}}, implRole, "pi", rpcBackend, false, "", "local only"},
+		{"unknown backend fails closed", cfgRPC, Task{ID: "b-1"}, implRole, "", "bogus", false, "", "unknown backend"},
+		{"unknown agent fails closed", cfgRPC, Task{ID: "b-1"}, implRole, "bogus", "", false, "", "unknown agent kind"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			useRPC, kind, err := resolveResumeTarget(tc.cfg, tc.bead, tc.role, tc.kind, tc.backend)
+			useRPC, kind, err := resolveResumeTarget(tc.cfg, tc.task, tc.role, tc.kind, tc.backend)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
@@ -500,7 +500,7 @@ func TestResumeLegacyOntoPiRPCWorktreeSavedAndFreshSession(t *testing.T) {
 
 	t.Run("reuses exact saved pi session in existing worktree without clobbering files", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
-		b := Bead{ID: "leg-1.2", Title: "Legacy worktree", Status: StatusInProgress, Assignee: "pi"}
+		b := Task{ID: "leg-1.2", Title: "Legacy worktree", Status: StatusInProgress, Assignee: "pi"}
 		branch := branchFor(cfg.BranchPrefix, b)
 		wt := filepath.Join(t.TempDir(), "wt-leg-1-2")
 		runRPCGit(t, repo, "worktree", "add", "-b", branch, wt, "main")
@@ -520,7 +520,7 @@ func TestResumeLegacyOntoPiRPCWorktreeSavedAndFreshSession(t *testing.T) {
 		shiftSessID := "leg-1.2-shift-2"
 		if _, err := saveShiftHandoff(ShiftHandoff{
 			Version:       shiftSchemaVersion,
-			Bead:          b.ID,
+			Task:          b.ID,
 			ShiftNumber:   2,
 			NextAgent:     "pi",
 			NextSessionID: shiftSessID,
@@ -591,7 +591,7 @@ func TestResumeLegacyOntoPiRPCWorktreeSavedAndFreshSession(t *testing.T) {
 			t.Fatalf("branch changed: got %q want %q", gotBranch, branch)
 		}
 
-		// Subsequent resume on already-reserved native bead hits rpcResume with no replay
+		// Subsequent resume on already-reserved native task hits rpcResume with no replay
 		// and refuses --backend herdr without touching Herdr.
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		reLines, err := resumeWithBackend(cfg, newHerdr(), []string{b.ID}, "", "", cfg.operatorName())
@@ -599,7 +599,7 @@ func TestResumeLegacyOntoPiRPCWorktreeSavedAndFreshSession(t *testing.T) {
 			t.Fatalf("second resume = %v, %v", reLines, err)
 		}
 		if _, err := resumeWithBackend(cfg, newHerdr(), []string{b.ID}, "", "herdr", cfg.operatorName()); err == nil || !strings.Contains(err.Error(), "belongs to pi-rpc") {
-			t.Fatalf("resume --backend herdr on native bead = %v", err)
+			t.Fatalf("resume --backend herdr on native task = %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "herdr.log")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("herdr was called on already-reserved native resume:\n%s", strings.Join(logLines(t, dir, "herdr"), "\n"))
@@ -609,7 +609,7 @@ func TestResumeLegacyOntoPiRPCWorktreeSavedAndFreshSession(t *testing.T) {
 
 	t.Run("launches fresh guarded pi-rpc session when saved session is absent or ambiguous", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
-		b := Bead{ID: "leg-fresh", Title: "Fresh session fallback", Status: StatusInProgress, Assignee: "pi"}
+		b := Task{ID: "leg-fresh", Title: "Fresh session fallback", Status: StatusInProgress, Assignee: "pi"}
 		branch := branchFor(cfg.BranchPrefix, b)
 		wt := filepath.Join(t.TempDir(), "wt-leg-fresh")
 		runRPCGit(t, repo, "worktree", "add", "-b", branch, wt, "main")
@@ -720,7 +720,7 @@ func TestResumeLegacyOntoPiRPCExplicitAndFallback(t *testing.T) {
 
 	makeWT := func(t *testing.T, id, title string) (string, string) {
 		t.Helper()
-		b := Bead{ID: id, Title: title}
+		b := Task{ID: id, Title: title}
 		br := branchFor(cfg.BranchPrefix, b)
 		wt := filepath.Join(t.TempDir(), "wt-"+id)
 		runRPCGit(t, repo, "worktree", "add", "-b", br, wt, "main")
@@ -837,10 +837,10 @@ func TestResumeLegacyOntoPiRPCExplicitAndFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("batch resume refuses already-reserved stopped native bead without opening Herdr pane", func(t *testing.T) {
+	t.Run("batch resume refuses already-reserved stopped native task without opening Herdr pane", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		cwd, br := makeWT(t, "batch-nat", "Reserved native")
-		if err := writeTestJSON(filepath.Join(rpcDir("batch-nat"), "worker.json"), rpcWorker{Bead: "batch-nat", Cwd: cwd, Branch: br}); err != nil {
+		if err := writeTestJSON(filepath.Join(rpcDir("batch-nat"), "worker.json"), rpcWorker{Task: "batch-nat", Cwd: cwd, Branch: br}); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
@@ -861,12 +861,12 @@ func TestVerifyResumeRPCTargetRefusals(t *testing.T) {
 	repo, _ := initRPCTestGitRepo(t, "main")
 	cfg := Config{Repo: repo, BranchPrefix: "tj/"}
 	implRole, _ := cfg.resolveRole(roleImplementer)
-	b := Bead{ID: "v-1", Title: "Verify target", Status: StatusInProgress}
+	b := Task{ID: "v-1", Title: "Verify target", Status: StatusInProgress}
 	br := branchFor(cfg.BranchPrefix, b)
 
 	// Main checkout must be refused.
 	if _, _, err := verifyResumeRPCTarget(cfg, b, implRole, Resumable{
-		Bead:     b,
+		Task:     b,
 		Worktree: Worktree{Linked: true, Path: repo, Branch: "main"},
 	}); err == nil || !strings.Contains(err.Error(), "main repository checkout") {
 		t.Fatalf("main checkout accepted: %v", err)
@@ -876,7 +876,7 @@ func TestVerifyResumeRPCTargetRefusals(t *testing.T) {
 	wt := filepath.Join(t.TempDir(), "wt-v1")
 	runRPCGit(t, repo, "worktree", "add", "-b", br, wt, "main")
 	if _, _, err := verifyResumeRPCTarget(cfg, b, implRole, Resumable{
-		Bead:     b,
+		Task:     b,
 		Worktree: Worktree{Linked: true, Path: wt, Branch: "tj/other-branch"},
 	}); err == nil || !strings.Contains(err.Error(), "does not match expected") {
 		t.Fatalf("mismatched branch accepted: %v", err)
@@ -884,11 +884,11 @@ func TestVerifyResumeRPCTargetRefusals(t *testing.T) {
 
 	// Already reserved worktree path must be refused.
 	canonWT, _ := filepath.EvalSymlinks(wt)
-	if err := writeTestJSON(filepath.Join(rpcDir("other-bead"), "worker.json"), rpcWorker{Bead: "other-bead", Cwd: canonWT}); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir("other-bead"), "worker.json"), rpcWorker{Task: "other-bead", Cwd: canonWT}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := verifyResumeRPCTarget(cfg, b, implRole, Resumable{
-		Bead:     b,
+		Task:     b,
 		Worktree: Worktree{Linked: true, Path: wt, Branch: br},
 	}); err == nil || !strings.Contains(err.Error(), "already reserved") {
 		t.Fatalf("reserved worktree accepted: %v", err)
@@ -907,7 +907,7 @@ func TestResumeUnattendedFailsClosedWhenHerdrIncomplete(t *testing.T) {
 	// Start one live native worker so Herdr.observedAgents() returns complete=false
 	// (native-only fallback) when Herdr itself fails.
 	liveDir := t.TempDir()
-	if err := writeTestJSON(filepath.Join(rpcDir("live-rpc"), "worker.json"), rpcWorker{Bead: "live-rpc", Cwd: liveDir, Args: []string{"--mode", "rpc"}}); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir("live-rpc"), "worker.json"), rpcWorker{Task: "live-rpc", Cwd: liveDir, Args: []string{"--mode", "rpc"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := startRPCSupervisor("live-rpc"); err != nil {
@@ -982,7 +982,7 @@ func TestResumeOneRPCFailsClosedOnOrphanedStatus(t *testing.T) {
 	cfg.WorkerAgent = "pi"
 	cfg.Agents = map[string]AgentConfig{"pi": {Args: []string{}}}
 
-	b := Bead{ID: "orph-1", Title: "Orphaned status", Status: StatusInProgress, Assignee: "pi"}
+	b := Task{ID: "orph-1", Title: "Orphaned status", Status: StatusInProgress, Assignee: "pi"}
 	br := branchFor(cfg.BranchPrefix, b)
 	wt := filepath.Join(t.TempDir(), "wt-orph")
 	runRPCGit(t, repo, "worktree", "add", "-b", br, wt, "main")
@@ -996,7 +996,7 @@ func TestResumeOneRPCFailsClosedOnOrphanedStatus(t *testing.T) {
 
 	// Plant an orphaned status.json with non-empty session identity while worker.json is absent.
 	orphaned := rpcStatus{
-		Bead:        "orph-1",
+		Task:        "orph-1",
 		Phase:       "stopped",
 		SessionID:   "orph-1",
 		SessionFile: filepath.Join(t.TempDir(), "orph-1.jsonl"),

@@ -63,7 +63,7 @@ func TestFrictionSecretScrubbing(t *testing.T) {
 		Summary:  "Auth failure with token " + secrets[0] + " during test setup",
 		Detail:   detail,
 		Tool:     "curl --token " + secrets[12],
-		Bead:     "task-101",
+		Task:     "task-101",
 		Role:     "implementer",
 		Source:   "cli",
 		At:       now,
@@ -186,7 +186,7 @@ func TestFrictionFilePermissionsAndConcurrentAppend(t *testing.T) {
 					Summary:  fmt.Sprintf("concurrent lock contention %d-%d", workerID, i),
 					Detail:   fmt.Sprintf("worker %d iteration %d", workerID, i),
 					Tool:     "go",
-					Bead:     fmt.Sprintf("task-%d", workerID),
+					Task:     fmt.Sprintf("task-%d", workerID),
 					Role:     "implementer",
 					Source:   "cli",
 					At:       base.Add(time.Duration(workerID*100+i) * time.Millisecond),
@@ -285,7 +285,7 @@ func TestFrictionCLIReportAndList(t *testing.T) {
 	}
 	getenv := func(k string) string { return envMap[k] }
 
-	// 1. Report via --summary + --category + --detail + --tool + --json, inheriting bead/role from env.
+	// 1. Report via --summary + --category + --detail + --tool + --json, inheriting task/role from env.
 	var out bytes.Buffer
 	err := frictionCmd(frictionCmdEnv{
 		StateDir: stateRoot,
@@ -306,14 +306,14 @@ func TestFrictionCLIReportAndList(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rec1); err != nil {
 		t.Fatalf("unmarshal report json: %v\nbody=%s", err, out.String())
 	}
-	if rec1.Category != "tooling" || rec1.Bead != "task-201" || rec1.Role != "investigator" || rec1.Tool != "go" || rec1.Source != "cli" {
+	if rec1.Category != "tooling" || rec1.Task != "task-201" || rec1.Role != "investigator" || rec1.Tool != "go" || rec1.Source != "cli" {
 		t.Fatalf("unexpected record 1: %+v", rec1)
 	}
 	if !strings.HasPrefix(rec1.Fingerprint, "fr-") {
 		t.Fatalf("expected fr- fingerprint, got %q", rec1.Fingerprint)
 	}
 
-	// 2. Report via positional summary, --command alias, explicit bead/role, same normalized pattern -> identical fingerprint!
+	// 2. Report via positional summary, --command alias, explicit task/role, same normalized pattern -> identical fingerprint!
 	out.Reset()
 	err = frictionCmd(frictionCmdEnv{
 		StateDir: stateRoot,
@@ -355,7 +355,7 @@ func TestFrictionCLIReportAndList(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rec3); err != nil {
 		t.Fatal(err)
 	}
-	if rec3.Category != "other" || rec3.Role != "coordinator" || rec3.Bead != "" {
+	if rec3.Category != "other" || rec3.Role != "coordinator" || rec3.Task != "" {
 		t.Fatalf("unexpected record 3: %+v", rec3)
 	}
 
@@ -373,7 +373,7 @@ func TestFrictionCLIReportAndList(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &listed); err != nil {
 		t.Fatalf("unmarshal list json: %v", err)
 	}
-	if len(listed) != 2 || listed[0].Bead != "task-201" || listed[1].Bead != "task-202" {
+	if len(listed) != 2 || listed[0].Task != "task-201" || listed[1].Task != "task-202" {
 		t.Fatalf("unexpected filtered list: %+v", listed)
 	}
 
@@ -396,7 +396,7 @@ func TestFrictionCLIReportAndList(t *testing.T) {
 		{"--category", "bogus", "something"},
 		{"--summary", "one", "two"},
 		{"--tool", "go", "--command", "git", "conflict"},
-		{"--bead", "bad bead!", "summary"},
+		{"--bead", "bad task!", "summary"},
 		{"--role", "BAD_ROLE", "summary"},
 		{"--role", "bad role!", "summary"},
 		{"list", "extra-pos"},

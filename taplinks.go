@@ -10,16 +10,16 @@ import (
 	"time"
 )
 
-// On-demand tap link minting: GET /tap-links/<bead> on the existing tailnet
+// On-demand tap link minting: GET /tap-links/<task> on the existing tailnet
 // tap listener mints fresh, short-lived (15m) signed one-time /tap/<token>
-// links for a single bead's live approval prompt or live needs_me question.
+// links for a single task's live approval prompt or live needs_me question.
 // Every request enforces the same fail-closed guards as a tap: [tap] enabled,
 // tailnet source IP, `tailscale whois`, and explicit membership in [tap]
 // devices. Minted URLs are bearer credentials returned only in the HTTP
 // response — never stored, logged, journalled, or written to the inbox.
 
 type tapLinksResponse struct {
-	Bead     string            `json:"bead"`
+	Task     string            `json:"bead"` // compat: phase B (#434)
 	Kind     string            `json:"kind"`
 	Question string            `json:"question"`
 	Expires  time.Time         `json:"expires"`
@@ -45,12 +45,12 @@ func (s *tapServer) tapLinksBaseURL() (string, error) {
 	return tapBaseURL(s.cfg)
 }
 
-func (s *tapServer) journalMint(bead, kind, device string, count int) {
+func (s *tapServer) journalMint(task, kind, device string, count int) {
 	text := fmt.Sprintf("TAP MINTED: %d %s link(s) for device %s", count, kind, device)
 	rec := journalRecord{
 		At:     s.now(),
 		Kind:   journalTap,
-		Bead:   bead,
+		Task:   task,
 		Class:  -1,
 		Action: "mint",
 		Pass:   true,
@@ -59,71 +59,71 @@ func (s *tapServer) journalMint(bead, kind, device string, count int) {
 	if err := appendJournal(rec); err != nil {
 		s.logf("tap: journal a mint: %v", err)
 	}
-	s.logf("tap minted: bead=%s kind=%s device=%s count=%d", bead, kind, device, count)
+	s.logf("tap minted: bead=%s kind=%s device=%s count=%d", task, kind, device, count)
 }
 
 func (s *tapServer) handleTapLinks(w http.ResponseWriter, r *http.Request) {
-	rawBead := ""
+	rawTask := ""
 	if rest, ok := strings.CutPrefix(r.URL.Path, "/tap-links/"); ok {
-		rawBead = rest
+		rawTask = rest
 	}
-	journalBead := ""
-	if rawBead != "" && !strings.Contains(rawBead, "/") && beadName.MatchString(rawBead) {
-		journalBead = rawBead
+	journalTask := ""
+	if rawTask != "" && !strings.Contains(rawTask, "/") && taskName.MatchString(rawTask) {
+		journalTask = rawTask
 	}
 
 	// The current policy decides whether taps are off, not the startup
 	// snapshot, so disabling [tap] stops minting without a restart. A
 	// policy load error falls through to requireAuth, which refuses.
 	if tapCfg, err := s.currentTapConfig(); err == nil && !tapCfg.Enabled {
-		s.refuseJSON(w, http.StatusNotFound, journalBead, "approval taps are off")
+		s.refuseJSON(w, http.StatusNotFound, journalTask, "approval taps are off")
 		return
 	}
-	ident, ok := s.requireAuth(w, r, journalBead, true)
+	ident, ok := s.requireAuth(w, r, journalTask, true)
 	if !ok {
 		return
 	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		s.refuseJSON(w, http.StatusMethodNotAllowed, journalBead, "tap-links is GET only")
+		s.refuseJSON(w, http.StatusMethodNotAllowed, journalTask, "tap-links is GET only")
 		return
 	}
-	if rawBead == "" {
-		s.refuseJSON(w, http.StatusNotFound, "", "bead id is required")
+	if rawTask == "" {
+		s.refuseJSON(w, http.StatusNotFound, "", "task id is required")
 		return
 	}
-	if journalBead == "" {
-		s.refuseJSON(w, http.StatusNotFound, "", "invalid bead id")
+	if journalTask == "" {
+		s.refuseJSON(w, http.StatusNotFound, "", "invalid task id")
 		return
 	}
-	bead := journalBead
+	task := journalTask
 
 	if s.env.show == nil {
-		s.refuseJSON(w, http.StatusInternalServerError, bead, "bead lookup is unavailable")
+		s.refuseJSON(w, http.StatusInternalServerError, task, "task lookup is unavailable")
 		return
 	}
-	b, err := s.env.show(bead)
+	b, err := s.env.show(task)
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, errBeadNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+		if errors.Is(err, errTaskNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
 			status = http.StatusNotFound
 		}
-		s.refuseJSON(w, status, bead, err.Error())
+		s.refuseJSON(w, status, task, err.Error())
 		return
 	}
 	if b.ID == "" {
-		b.ID = bead
+		b.ID = task
 	}
 	if b.Status == StatusClosed {
-		s.refuseJSON(w, http.StatusNotFound, b.ID, fmt.Sprintf("the bead is gone: %s is closed", b.ID))
+		s.refuseJSON(w, http.StatusNotFound, b.ID, fmt.Sprintf("the task is gone: %s is closed", b.ID))
 		return
 	}
 	if b.Status == StatusNeedsMe && pendingCommand(b.Notes) != "" {
-		s.refuseJSON(w, http.StatusNotFound, b.ID, fmt.Sprintf("%s is a RUN: bead; commands cannot be tapped", b.ID))
+		s.refuseJSON(w, http.StatusNotFound, b.ID, fmt.Sprintf("%s is a RUN: task; commands cannot be tapped", b.ID))
 		return
 	}
 
-	host := beadHost(b)
+	host := taskHost(b)
 	if host == "" {
 		host = localHost
 	}
@@ -237,7 +237,7 @@ func (s *tapServer) handleTapLinks(w http.ResponseWriter, r *http.Request) {
 		items[i] = tapLinksItem{N: l.Option.Number, Label: l.Option.Label, URL: l.URL}
 	}
 	resp := tapLinksResponse{
-		Bead:     b.ID,
+		Task:     b.ID,
 		Kind:     kind,
 		Question: question,
 		Expires:  time.Unix(exp.Unix(), 0).In(now.Location()),

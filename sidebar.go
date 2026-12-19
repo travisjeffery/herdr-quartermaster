@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// sidebarRow is one pane's sidebar tokens, named by the bead or agent it shows
+// sidebarRow is one pane's sidebar tokens, named by the task or agent it shows
 // for logging.
 type sidebarRow struct {
 	Name   string

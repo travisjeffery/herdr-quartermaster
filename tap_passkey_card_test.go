@@ -68,8 +68,8 @@ func TestPasskeyCardNonAttestingAnswers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := Bead{ID: card.Bead, Status: StatusNeedsMe, Notes: note}
-	h.beads[b.ID] = b
+	b := Task{ID: card.Task, Status: StatusNeedsMe, Notes: note}
+	h.tasks[b.ID] = b
 	env := h.env().Prompt
 	for _, by := range []string{h.cfg.operatorName(), "inbox-runner"} {
 		if _, err := answerNeedsMeBy(env, b.ID, "1", "", card.Hash, by, "cli", "test", 0); !errors.Is(err, errCardPasskeyRequired) {
@@ -103,7 +103,7 @@ func TestPasskeyCardNonAttestingAnswers(t *testing.T) {
 	if view.State != JobStateBlocked || view.Why != errCardPasskeyRequired.Error() || view.Attempts != 0 {
 		t.Fatal("non-attesting job did not stop before intent")
 	}
-	if h.beads[b.ID].Notes != note || h.beads[b.ID].Status != StatusNeedsMe || h.noteCalls != 0 || h.tellCalls != 0 {
+	if h.tasks[b.ID].Notes != note || h.tasks[b.ID].Status != StatusNeedsMe || h.noteCalls != 0 || h.tellCalls != 0 {
 		t.Fatal("non-attesting path changed the marked question")
 	}
 }
@@ -136,11 +136,11 @@ func TestRemotePasskeyCard(t *testing.T) {
 			s.cfg.SelfHostWebAuthn = false
 			issue := func() QuestionCard {
 				t.Helper()
-				err := cardAskCmd(s.fullCfg, cardEnv{show: s.env.show, note: s.env.note, setStatus: s.env.setStatus, now: s.now}, []string{f.bead.ID, "--question", "Which test color?", "--option", "Red", "--option", "Blue", "--class", "0", "--require-passkey"}, nil, io.Discard)
+				err := cardAskCmd(s.fullCfg, cardEnv{show: s.env.show, note: s.env.note, setStatus: s.env.setStatus, now: s.now}, []string{f.task.ID, "--question", "Which test color?", "--option", "Red", "--option", "Blue", "--class", "0", "--require-passkey"}, nil, io.Discard)
 				if err != nil {
 					t.Fatal(err)
 				}
-				card, err := readQuestionCard(f.bead.ID)
+				card, err := readQuestionCard(f.task.ID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -149,21 +149,21 @@ func TestRemotePasskeyCard(t *testing.T) {
 			card := issue()
 			// Exercise the same conditional writer the real bd-backed tap uses,
 			// including a storage revision conflict after verification.
-			f.bead.answerRevision = "1"
-			db := &fakeRunBD{task: &f.bead, revision: 1, note: s.env.note}
+			f.task.answerRevision = "1"
+			db := &fakeRunBD{task: &f.task, revision: 1, note: s.env.note}
 			if tc.name == "commit conflict" {
 				db.beforeUpdate = func(string) { db.revision++ }
 			}
 			notifications := 0
 			committed := false
 			show := s.env.show
-			s.env.show = func(id string) (Bead, error) {
+			s.env.show = func(id string) (Task, error) {
 				if committed && tc.name == "unavailable after commit" {
-					return Bead{}, errors.New("fixture unavailable")
+					return Task{}, errors.New("fixture unavailable")
 				}
 				return show(id)
 			}
-			s.env.commitAnswer = func(b Bead, note string) error {
+			s.env.commitAnswer = func(b Task, note string) error {
 				if err := commitBDQuestion(db.run, b, note); err != nil {
 					return err
 				}
@@ -177,7 +177,7 @@ func TestRemotePasskeyCard(t *testing.T) {
 			s.env.tell = func(string, *Agent, string) error { notifications++; return nil }
 			link := func() string {
 				t.Helper()
-				token, _, err := mintTapTokenKind(s.secret, tapKindQuestion, card.Bead, card.Hash, tapChoiceFreeText, s.now())
+				token, _, err := mintTapTokenKind(s.secret, tapKindQuestion, card.Task, card.Hash, tapChoiceFreeText, s.now())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -211,7 +211,7 @@ func TestRemotePasskeyCard(t *testing.T) {
 			switch tc.name {
 			case "no assertion":
 				// The optional display cache is not the assurance policy.
-				if err := clearQuestionCard(card.Bead); err != nil {
+				if err := clearQuestionCard(card.Task); err != nil {
 					t.Fatal(err)
 				}
 				form = url.Values{"choice": {"2"}}
@@ -258,7 +258,7 @@ func TestRemotePasskeyCard(t *testing.T) {
 				if tc.name == "commit conflict" {
 					wantSpends = 1
 				} // valid assertion, but no answer committed
-				if spends != wantSpends || f.bead.Status != StatusNeedsMe || strings.Contains(f.bead.Notes, "NEEDS_ME ANSWERED:") {
+				if spends != wantSpends || f.task.Status != StatusNeedsMe || strings.Contains(f.task.Notes, "NEEDS_ME ANSWERED:") {
 					t.Fatal("unverified submission spent link or recorded answer")
 				}
 				if tc.name == "different text" {
@@ -277,19 +277,19 @@ func TestRemotePasskeyCard(t *testing.T) {
 						t.Errorf("committed response missing %q", want)
 					}
 				}
-				if strings.Contains(page, "bead is in_progress") {
+				if strings.Contains(page, "task is in_progress") {
 					t.Error("claimed current task state after failed recheck")
 				}
 			}
 			for _, part := range []string{"NEEDS_ME ANSWERED: 2 Blue", "[" + card.Hash + "]", peer.Device, "verified passkey sha256:" + sha256HexString(key)[:24], "line one\nline two"} {
-				if !strings.Contains(f.bead.Notes, part) {
+				if !strings.Contains(f.task.Notes, part) {
 					t.Errorf("missing accepted answer evidence %q", part)
 				}
 			}
-			if strings.Contains(f.bead.Notes, key) || strings.Contains(f.bead.Notes, token) || strings.Contains(f.bead.Notes, string(assertion)) {
+			if strings.Contains(f.task.Notes, key) || strings.Contains(f.task.Notes, token) || strings.Contains(f.task.Notes, string(assertion)) {
 				t.Fatal("audit contains credential or bearer material")
 			}
-			if post() < 400 || spends != 1 || strings.Count(f.bead.Notes, "NEEDS_ME ANSWERED:") != 1 {
+			if post() < 400 || spends != 1 || strings.Count(f.task.Notes, "NEEDS_ME ANSWERED:") != 1 {
 				t.Fatal("duplicate submission not refused")
 			}
 			recs, err := readJournal(time.Time{})
@@ -298,9 +298,9 @@ func TestRemotePasskeyCard(t *testing.T) {
 			}
 			answers := 0
 			for _, rec := range recs {
-				if rec.Kind == journalNeedsMe && rec.Bead == card.Bead {
+				if rec.Kind == journalNeedsMe && rec.Task == card.Task {
 					answers++
-					if !strings.HasPrefix(rec.Text, "NEEDS_ME ANSWERED: 2 Blue") || !strings.Contains(rec.Text, card.Hash) || !strings.Contains(rec.Text, "verified passkey sha256:"+sha256HexString(key)[:24]) || !strings.HasSuffix(rec.Text, "line one\nline two") || !strings.Contains(f.bead.Notes, rec.Text) {
+					if !strings.HasPrefix(rec.Text, "NEEDS_ME ANSWERED: 2 Blue") || !strings.Contains(rec.Text, card.Hash) || !strings.Contains(rec.Text, "verified passkey sha256:"+sha256HexString(key)[:24]) || !strings.HasSuffix(rec.Text, "line one\nline two") || !strings.Contains(f.task.Notes, rec.Text) {
 						t.Fatal("journal does not identify the exact committed choice")
 					}
 				}

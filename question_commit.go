@@ -20,14 +20,14 @@ func questionNoteAppended(before, after, note string) bool {
 // unsupported storage. An error means the guarded commit wasn't confirmed.
 // After confirmation, journal exactly the accepted decision, not a projection
 // of a later read. A warning then suppresses follow-up without inviting replay.
-func (env promptEnv) recordQuestion(expected Bead, note string, audit journalRecord) (warning string, err error) {
+func (env promptEnv) recordQuestion(expected Task, note string, audit journalRecord) (warning string, err error) {
 	if env.commitAnswer == nil || expected.Status != StatusNeedsMe {
 		return "", errors.New("revision-guarded question recording unavailable")
 	}
 	if err := env.commitAnswer(expected, note); err != nil {
 		return "", fmt.Errorf("recording the answer on %s: %w", expected.ID, err)
 	}
-	audit.Kind, audit.Bead = journalNeedsMe, expected.ID
+	audit.Kind, audit.Task = journalNeedsMe, expected.ID
 	if err := appendJournal(audit); err != nil {
 		return "answer saved on the task, but journal write not confirmed; worker not prompted", nil
 	}
@@ -41,7 +41,7 @@ func (env promptEnv) recordQuestion(expected Bead, note string, audit journalRec
 	return "", nil
 }
 
-func (b Beads) commitNeedsMeAnswer(expected Bead, note string) error {
+func (b Tasks) commitNeedsMeAnswer(expected Task, note string) error {
 	ctx := context.Background()
 	if rt, pg, err := openRuntimePG(ctx); err != nil {
 		return err
@@ -54,7 +54,7 @@ func (b Beads) commitNeedsMeAnswer(expected Bead, note string) error {
 // bd's guarded append and guarded transition are separate operations. If
 // interrupted after append, leave the note in place; never retry against a
 // newly issued card or send a notification based on the obsolete wait.
-func commitBDQuestion(bd boardRunBD, expected Bead, note string) error {
+func commitBDQuestion(bd boardRunBD, expected Task, note string) error {
 	rev := expected.answerRevision
 	if n, err := strconv.ParseInt(rev, 10, 64); err != nil || n < 0 || strconv.FormatInt(n, 10) != rev {
 		return errors.New("no valid task revision; guarded question recording unavailable")

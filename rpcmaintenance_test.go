@@ -15,7 +15,7 @@ import (
 
 type rpcMaintenanceFixture struct {
 	cfg     Config
-	bead    Bead
+	task    Task
 	worker  rpcWorker
 	env     rpcCleanupEnv
 	session string
@@ -52,7 +52,7 @@ func maintenanceFixture(t *testing.T) rpcMaintenanceFixture {
 	if real, err := filepath.EvalSymlinks(root); err == nil {
 		root = real
 	}
-	// Do not inherit real state, credentials, sockets, executors or Beads DB.
+	// Do not inherit real state, credentials, sockets, executors or Tasks DB.
 	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "QUARTERMASTER_STATE_DIR", "QUARTERMASTER_CONFIG_DIR", "BEADS_DIR", "PI_CODING_AGENT_DIR"} {
 		t.Setenv(key, filepath.Join(root, key))
 	}
@@ -79,41 +79,41 @@ func maintenanceFixture(t *testing.T) rpcMaintenanceFixture {
 		t.Fatal(err)
 	}
 	lease.Close()
-	w := rpcWorker{Bead: "demo-1", Cwd: filepath.Join(rpcDir("demo-1"), "worktree"), Branch: "fixture-work"}
+	w := rpcWorker{Task: "demo-1", Cwd: filepath.Join(rpcDir("demo-1"), "worktree"), Branch: "fixture-work"}
 	if err := cloneMaintenanceRepoAndWorktree(repo, w.Cwd); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeTestJSON(filepath.Join(rpcDir(w.Bead), "worker.json"), w); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(w.Task), "worker.json"), w); err != nil {
 		t.Fatal(err)
 	}
-	session := filepath.Join(rpcDir(w.Bead), "sessions", "saved.jsonl")
+	session := filepath.Join(rpcDir(w.Task), "sessions", "saved.jsonl")
 	header, _ := json.Marshal(map[string]any{"type": "session", "id": "saved-session", "cwd": w.Cwd, "version": 3})
 	maintenanceWrite(t, session, string(header)+"\n"+`{"type":"message","id":"m1","message":{"role":"assistant","content":[{"type":"text","text":"full saved transcript"}]}}`+"\n")
-	st := rpcStatus{Bead: w.Bead, Phase: "stopped", SessionID: "saved-session", SessionFile: session}
-	if err := writeTestJSON(filepath.Join(rpcDir(w.Bead), "status.json"), st); err != nil {
+	st := rpcStatus{Task: w.Task, Phase: "stopped", SessionID: "saved-session", SessionFile: session}
+	if err := writeTestJSON(filepath.Join(rpcDir(w.Task), "status.json"), st); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(filepath.Join(rpcDir(w.Bead), "requests"), 0700); err != nil {
+	if err := os.Mkdir(filepath.Join(rpcDir(w.Task), "requests"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	r := rpcReceipt{ID: "request-1", Hash: "durable-text-hash", State: "accepted", Response: rpcRecord{Type: "response", ID: "request-1", Command: "prompt", Success: true}}
-	if err := writeTestJSON(filepath.Join(rpcDir(w.Bead), "requests", "request-1.json"), r); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(w.Task), "requests", "request-1.json"), r); err != nil {
 		t.Fatal(err)
 	}
 	response, _ := json.Marshal(r.Response)
 	log := string(response) + "\n" + strings.Repeat(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"streamed text"}}`+"\n", 100) + `{"type":"agent_settled"}` + "\n"
-	maintenanceWrite(t, filepath.Join(rpcDir(w.Bead), "events.jsonl"), log)
-	maintenanceWrite(t, filepath.Join(rpcDir(w.Bead), "stderr.log"), "diagnostics\n")
-	maintenanceWrite(t, filepath.Join(rpcDir(w.Bead), "supervisor.log"), "supervisor diagnostics\n")
-	maintenanceWrite(t, rpcParkPath(w.Bead), "parked evidence")
+	maintenanceWrite(t, filepath.Join(rpcDir(w.Task), "events.jsonl"), log)
+	maintenanceWrite(t, filepath.Join(rpcDir(w.Task), "stderr.log"), "diagnostics\n")
+	maintenanceWrite(t, filepath.Join(rpcDir(w.Task), "supervisor.log"), "supervisor diagnostics\n")
+	maintenanceWrite(t, rpcParkPath(w.Task), "parked evidence")
 	maintenanceWrite(t, filepath.Join(stateDir(), "inbox", "archive", "receipt.md"), "archived inbox evidence")
 	cfg := Config{Repo: repo, BaseBranch: "main", RPCRetention: RPCRetentionConfig{EventBytes: 2048}, Gates: GatesConfig{Mode: gateModeStrict}}
-	return rpcMaintenanceFixture{cfg, Bead{ID: w.Bead, Status: StatusClosed}, w, rpcCleanupEnv{git: gitRun, merged: rpcCleanupMerged}, session}
+	return rpcMaintenanceFixture{cfg, Task{ID: w.Task, Status: StatusClosed}, w, rpcCleanupEnv{git: gitRun, merged: rpcCleanupMerged}, session}
 }
 
 func TestRPCRetentionPreservesEvidenceAndReportsGaps(t *testing.T) {
 	f := maintenanceFixture(t)
-	id := f.bead.ID
+	id := f.task.ID
 	paths := []string{f.session, filepath.Join(rpcDir(id), "requests", "request-1.json"), filepath.Join(rpcDir(id), "worker.json"), filepath.Join(rpcDir(id), "status.json"), filepath.Join(rpcDir(id), "lease"), rpcParkPath(id), filepath.Join(rpcDir(id), "stderr.log"), filepath.Join(rpcDir(id), "supervisor.log"), filepath.Join(stateDir(), "inbox", "archive", "receipt.md")}
 	before := map[string]string{}
 	for _, path := range paths {
@@ -197,7 +197,7 @@ func TestRPCMaintenanceRefusesUnsafeOwners(t *testing.T) {
 	for _, tc := range []string{"lease", "live-pid", "working", "failed", "status-error", "adopted", "handoff", "incomplete-fork", "fork-session-mismatch", "worktree-free", "foreign-path", "missing-session", "wrong-session", "intent", "steer-intent", "malformed-receipt", "incomplete-receipt", "symlink", "hardlink"} {
 		t.Run(tc, func(t *testing.T) {
 			f := maintenanceFixture(t)
-			id := f.bead.ID
+			id := f.task.ID
 			wp := filepath.Join(rpcDir(id), "worker.json")
 			sp := filepath.Join(rpcDir(id), "status.json")
 			rp := filepath.Join(rpcDir(id), "requests", "request-1.json")
@@ -287,7 +287,7 @@ func TestRPCRetentionRefusesInvalidLogsAndBudgets(t *testing.T) {
 	for _, tc := range []string{"disabled", "negative", "partial", "malformed", "protected", "symlink"} {
 		t.Run(tc, func(t *testing.T) {
 			f := maintenanceFixture(t)
-			log := filepath.Join(rpcDir(f.bead.ID), "events.jsonl")
+			log := filepath.Join(rpcDir(f.task.ID), "events.jsonl")
 			limit := int64(1024)
 			switch tc {
 			case "disabled":
@@ -308,7 +308,7 @@ func TestRPCRetentionRefusesInvalidLogsAndBudgets(t *testing.T) {
 				}
 			}
 			before := maintenanceRead(t, log)
-			if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.bead.ID}, "TJ", true, limit, io.Discard); err == nil {
+			if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.task.ID}, "TJ", true, limit, io.Discard); err == nil {
 				t.Fatal("unsafe retention allowed")
 			}
 			if maintenanceRead(t, log) != before {
@@ -323,10 +323,10 @@ func TestRPCCleanupAndInterruptedCompletion(t *testing.T) {
 		t.Run(map[bool]string{false: "normal", true: "interrupted"}[interrupted], func(t *testing.T) {
 			f := maintenanceFixture(t)
 			original := maintenanceRead(t, f.session)
-			if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, false, f.env); err != nil {
+			if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, false, f.env); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := os.Stat(rpcCleanupPath(f.bead.ID)); !os.IsNotExist(err) {
+			if _, err := os.Stat(rpcCleanupPath(f.task.ID)); !os.IsNotExist(err) {
 				t.Fatal("preview wrote checkpoint", err)
 			}
 			if interrupted {
@@ -338,29 +338,29 @@ func TestRPCCleanupAndInterruptedCompletion(t *testing.T) {
 					return out, err
 				}
 			}
-			_, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env)
+			_, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env)
 			if (err != nil) != interrupted {
 				t.Fatalf("remove err=%v", err)
 			}
 			f.env.git = gitRun
-			if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env); err != nil {
+			if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err != nil {
 				t.Fatal("cannot reconcile interrupted cleanup", err)
 			}
 			var checkpoint rpcCleanupRecord
-			if err := rpcLoad(rpcCleanupPath(f.bead.ID), &checkpoint); err != nil || checkpoint.Phase != "removed" {
+			if err := rpcLoad(rpcCleanupPath(f.task.ID), &checkpoint); err != nil || checkpoint.Phase != "removed" {
 				t.Fatal("bad completion", checkpoint, err)
 			}
 			if _, err := os.Stat(f.worker.Cwd); !os.IsNotExist(err) {
 				t.Fatal("checkout retained", err)
 			}
-			if maintenanceRead(t, f.session) != original || !rpcExists(f.bead.ID) {
+			if maintenanceRead(t, f.session) != original || !rpcExists(f.task.ID) {
 				t.Fatal("lost saved session/reservation")
 			}
 			maintenanceGit(t, f.cfg.Repo, "rev-parse", f.worker.Branch) // rollback branch survives
-			if err := rpcStart(f.bead.ID); err == nil || !strings.Contains(err.Error(), "cleanup") {
+			if err := rpcStart(f.task.ID); err == nil || !strings.Contains(err.Error(), "cleanup") {
 				t.Fatal("resume not fenced", err)
 			}
-			if err := rpcServe(f.cfg, f.bead.ID); err == nil || !strings.Contains(err.Error(), "cleanup") {
+			if err := rpcServe(f.cfg, f.task.ID); err == nil || !strings.Contains(err.Error(), "cleanup") {
 				t.Fatal("serve not fenced", err)
 			}
 		})
@@ -373,7 +373,7 @@ func TestRPCCleanupRefusesUnsafeWorktrees(t *testing.T) {
 			f := maintenanceFixture(t)
 			switch tc {
 			case "active":
-				f.bead.Status = StatusInProgress
+				f.task.Status = StatusInProgress
 			case "dirty":
 				maintenanceWrite(t, filepath.Join(f.worker.Cwd, "file"), "modified")
 			case "untracked":
@@ -392,7 +392,7 @@ func TestRPCCleanupRefusesUnsafeWorktrees(t *testing.T) {
 			case "locked":
 				maintenanceGit(t, f.cfg.Repo, "worktree", "lock", f.worker.Cwd)
 			case "dangling-checkpoint":
-				if err := os.Symlink(filepath.Join(rpcDir(f.bead.ID), "missing-target"), rpcCleanupPath(f.bead.ID)); err != nil {
+				if err := os.Symlink(filepath.Join(rpcDir(f.task.ID), "missing-target"), rpcCleanupPath(f.task.ID)); err != nil {
 					t.Fatal(err)
 				}
 			case "interrupted-dirty":
@@ -404,7 +404,7 @@ func TestRPCCleanupRefusesUnsafeWorktrees(t *testing.T) {
 					return gitRun(dir, args...)
 				}
 			}
-			if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env); err == nil {
+			if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil {
 				t.Fatal("unsafe cleanup allowed")
 			}
 			if _, err := os.Stat(f.worker.Cwd); err != nil {
@@ -412,10 +412,10 @@ func TestRPCCleanupRefusesUnsafeWorktrees(t *testing.T) {
 			}
 			if tc == "interrupted-dirty" {
 				f.env.git = gitRun
-				if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env); err == nil {
+				if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil {
 					t.Fatal("retry destroyed new dirty files")
 				}
-				if err := rpcCleanupBarrier(f.bead.ID); err == nil {
+				if err := rpcCleanupBarrier(f.task.ID); err == nil {
 					t.Fatal("interrupted cleanup did not fence resume")
 				}
 			}
@@ -427,30 +427,30 @@ func TestRPCRetentionInterruptedStageAndTUIIsolation(t *testing.T) {
 	f := maintenanceFixture(t)
 	// A crash before rename can leave a private stage. It is not the log and
 	// cannot be interpreted as a gap, a source of receipts, or garbage to sweep.
-	staged := filepath.Join(rpcDir(f.bead.ID), ".retention-interrupted")
+	staged := filepath.Join(rpcDir(f.task.ID), ".retention-interrupted")
 	maintenanceWrite(t, staged, "incomplete staged replacement")
 	tui := filepath.Join(filepath.Dir(f.cfg.Repo), "tui-worktree")
 	maintenanceGit(t, f.cfg.Repo, "worktree", "add", "-b", "tui-work", tui, "main")
 	maintenanceWrite(t, filepath.Join(tui, "untracked"), "TUI draft")
 	tuiSession := filepath.Join(os.Getenv("HOME"), ".pi", "agent", "sessions", "tui.jsonl")
 	maintenanceWrite(t, tuiSession, "TUI saved session")
-	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.bead.ID}, "TJ", true, 0, io.Discard); err != nil {
+	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.task.ID}, "TJ", true, 0, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := rpcMaintenanceCmd(f.cfg, []string{"cleanup", f.bead.ID}, "TJ", true, 0, io.Discard); err != nil {
+	if err := rpcMaintenanceCmd(f.cfg, []string{"cleanup", f.task.ID}, "TJ", true, 0, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if maintenanceRead(t, staged) != "incomplete staged replacement" || maintenanceRead(t, tuiSession) != "TUI saved session" || maintenanceRead(t, filepath.Join(tui, "untracked")) != "TUI draft" {
 		t.Fatal("unrelated evidence changed")
 	}
 	if err := rpcMaintenanceCmd(f.cfg, []string{"cleanup", "tui-1"}, "TJ", true, 0, io.Discard); err == nil {
-		t.Fatal("TUI-only bead cleaned")
+		t.Fatal("TUI-only task cleaned")
 	}
 }
 
 func TestRPCMaintenanceAdmissionAndAutonomy(t *testing.T) {
 	f := maintenanceFixture(t)
-	id := f.bead.ID
+	id := f.task.ID
 	log := filepath.Join(rpcDir(id), "events.jsonl")
 	before := maintenanceRead(t, log)
 	lease, _, err := rpcMaintenanceLock(id)
@@ -481,8 +481,8 @@ func TestRPCMaintenanceAdmissionAndAutonomy(t *testing.T) {
 	bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
 	maintenanceWrite(t, filepath.Join(bin, "bd"), "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"in_progress\"}]'\n")
 	for _, op := range []string{"retain", "cleanup"} {
-		if err := rpcMaintenanceCmd(f.cfg, []string{op, id}, "TJ", true, 0, io.Discard); err == nil || !strings.Contains(err.Error(), "active bead") {
-			t.Fatal("active bead permitted", err)
+		if err := rpcMaintenanceCmd(f.cfg, []string{op, id}, "TJ", true, 0, io.Discard); err == nil || !strings.Contains(err.Error(), "active task") {
+			t.Fatal("active task permitted", err)
 		}
 	}
 }
@@ -510,7 +510,7 @@ func TestRPCCleanupSquashRequiresExactHead(t *testing.T) {
 	// New commits on a previously merged branch must still be preserved.
 	maintenanceWrite(t, filepath.Join(f.worker.Cwd, "file"), "later work")
 	maintenanceGit(t, f.worker.Cwd, "commit", "-am", "later work")
-	if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env); err == nil {
+	if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil {
 		t.Fatal("deleted post-merge work")
 	}
 }
@@ -527,11 +527,11 @@ func TestRPCCleanupInterruptedRegistrationIsNotPruned(t *testing.T) {
 		}
 		return gitRun(dir, args...)
 	}
-	if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env); err == nil {
+	if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil {
 		t.Fatal("fixture interruption not reported")
 	}
 	f.env.git = gitRun
-	if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env); err == nil || !strings.Contains(err.Error(), "still registered") {
+	if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil || !strings.Contains(err.Error(), "still registered") {
 		t.Fatal("pruned ambiguous registration", err)
 	}
 	if maintenanceRead(t, filepath.Join(backup, "file")) != "tracked\n" {
@@ -547,7 +547,7 @@ func TestRPCMaintenanceRevalidationAndPublicationFailure(t *testing.T) {
 			maintenanceWrite(t, filepath.Join(f.worker.Cwd, "ignored"), "precious new file")
 			return nil
 		}
-		if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env); err == nil || !strings.Contains(err.Error(), "changed during cleanup") {
+		if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil || !strings.Contains(err.Error(), "changed during cleanup") {
 			t.Fatal("late ignored file lost", err)
 		}
 		if maintenanceRead(t, filepath.Join(f.worker.Cwd, "ignored")) != "precious new file" {
@@ -556,9 +556,9 @@ func TestRPCMaintenanceRevalidationAndPublicationFailure(t *testing.T) {
 	})
 	t.Run("bead-reopened", func(t *testing.T) {
 		f := maintenanceFixture(t)
-		f.env.recheck = func() error { return errors.New("bead reopened") }
-		if _, err := rpcRemoveWorktree(f.cfg, f.bead, f.worker, true, f.env); err == nil {
-			t.Fatal("ignored closed-bead recheck")
+		f.env.recheck = func() error { return errors.New("task reopened") }
+		if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil {
+			t.Fatal("ignored closed-task recheck")
 		}
 		if _, err := os.Stat(f.worker.Cwd); err != nil {
 			t.Fatal("removed reopened checkout", err)
@@ -566,18 +566,18 @@ func TestRPCMaintenanceRevalidationAndPublicationFailure(t *testing.T) {
 	})
 	t.Run("retention-before-publish", func(t *testing.T) {
 		f := maintenanceFixture(t)
-		path := filepath.Join(rpcDir(f.bead.ID), "events.jsonl")
+		path := filepath.Join(rpcDir(f.task.ID), "events.jsonl")
 		before := maintenanceRead(t, path)
-		lease, _, err := rpcMaintenanceLock(f.bead.ID)
+		lease, _, err := rpcMaintenanceLock(f.task.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer lease.Close()
-		_, err = rpcRetainEvents(f.bead.ID, 2048, true, func() error { return errors.New("publication interrupted") })
+		_, err = rpcRetainEvents(f.task.ID, 2048, true, func() error { return errors.New("publication interrupted") })
 		if err == nil || maintenanceRead(t, path) != before {
 			t.Fatal("failed publication changed authoritative log", err)
 		}
-		if _, err := rpcRetainEvents(f.bead.ID, 2048, true, nil); err != nil {
+		if _, err := rpcRetainEvents(f.task.ID, 2048, true, nil); err != nil {
 			t.Fatal("publication retry failed", err)
 		}
 	})
@@ -589,26 +589,26 @@ func TestRPCMaintenanceAuditOnlyAppliedChanges(t *testing.T) {
 	bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
 	maintenanceWrite(t, filepath.Join(bin, "bd"), "#!/bin/sh\ncase \"$1\" in\n show) printf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"closed\"}]';;\n note) printf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/fixture-notes\";;\n *) exit 1;;\nesac\n")
 	notes := filepath.Join(stateDir(), "fixture-notes")
-	if err := rpcMaintenanceCmd(f.cfg, []string{"cleanup", f.bead.ID}, "worker", true, 4096, io.Discard); err == nil {
+	if err := rpcMaintenanceCmd(f.cfg, []string{"cleanup", f.task.ID}, "worker", true, 4096, io.Discard); err == nil {
 		t.Fatal("invalid cleanup arguments accepted")
 	}
 	if _, err := os.Stat(notes); !os.IsNotExist(err) {
 		t.Fatal("noted refused action", err)
 	}
-	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.bead.ID}, "worker", true, 1<<20, io.Discard); err != nil {
+	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.task.ID}, "worker", true, 1<<20, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(notes); !os.IsNotExist(err) {
 		t.Fatal("noted no-op", err)
 	}
-	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.bead.ID}, "worker", true, 0, io.Discard); err != nil {
+	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.task.ID}, "worker", true, 0, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	before := maintenanceRead(t, notes)
 	if !strings.Contains(before, "completed offline RPC retain") {
 		t.Fatal("missing applied outcome", before)
 	}
-	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.bead.ID}, "worker", true, 0, io.Discard); err != nil {
+	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", f.task.ID}, "worker", true, 0, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if maintenanceRead(t, notes) != before {
@@ -618,7 +618,7 @@ func TestRPCMaintenanceAuditOnlyAppliedChanges(t *testing.T) {
 
 func TestRPCMaintenanceForkAndSteerCompatibility(t *testing.T) {
 	f := maintenanceFixture(t)
-	id := f.bead.ID
+	id := f.task.ID
 	forkSession := filepath.Join(rpcDir(id), "sessions", "fork.jsonl")
 	if err := os.Rename(f.session, forkSession); err != nil {
 		t.Fatal(err)
@@ -627,7 +627,7 @@ func TestRPCMaintenanceForkAndSteerCompatibility(t *testing.T) {
 	if err := writeTestJSON(filepath.Join(rpcDir(id), "worker.json"), f.worker); err != nil {
 		t.Fatal(err)
 	}
-	st := rpcStatus{Bead: id, Phase: "stopped", SessionID: "saved-session", SessionFile: forkSession}
+	st := rpcStatus{Task: id, Phase: "stopped", SessionID: "saved-session", SessionFile: forkSession}
 	if err := writeTestJSON(filepath.Join(rpcDir(id), "status.json"), st); err != nil {
 		t.Fatal(err)
 	}

@@ -28,19 +28,19 @@ const timerUsage = `usage:
   quartermaster timer list [--all] [--bead <id>] [--json]
   quartermaster timer cancel <timer-id> [--json]
 
-A timer is a durable one-shot follow-up reminder attached to a bead. It is
+A timer is a durable one-shot follow-up reminder attached to a task. It is
 strictly separate from recurring [schedules.*] and condition watch rules:
 when due_at arrives on a ticker pass, quartermaster emits one idempotent
 timer_due inbox event and marks the timer fired. It never auto-answers,
-auto-approves, or changes bead autonomy.
+auto-approves, or changes task autonomy.
 
 Deadlines must be in the future and at most 365 days ahead. --in accepts Go
 durations and day prefixes (30s, 15m, 2h, 7d, 1d12h); --at accepts RFC 3339
 timestamps (2026-12-06T18:00:00Z).
 
 Both the coordinator (Layer 2) and workers can manage timers. Inside a worker
-($QUARTERMASTER_BEAD), --bead defaults to the worker's own bead, and workers
-may only add or cancel timers for their own bead.
+($QUARTERMASTER_BEAD), --bead defaults to the worker's own task, and workers
+may only add or cancel timers for their own task.
 `
 
 type timerCmdEnv struct {
@@ -84,27 +84,27 @@ func (e timerCmdEnv) actor(by string) qmpActor {
 	return qmpLocalActor(e.Cfg, e.getenv, by, qmpViaCLI, e.TTY)
 }
 
-// timerWorkerOwnBead returns the caller's own bead when running inside a
+// timerWorkerOwnTask returns the caller's own task when running inside a
 // worker process (including one that claims --by operator), or "" for non-worker
 // callers (coordinator, desk, operator).
-func timerWorkerOwnBead(a qmpActor, getenv func(string) string) string {
+func timerWorkerOwnTask(a qmpActor, getenv func(string) string) string {
 	switch {
 	case a.Kind == qmpKindWorker:
-		return strings.TrimSpace(a.Bead)
+		return strings.TrimSpace(a.Task)
 	case a.Kind == qmpKindOperator && a.Attestation.Layer == "":
-		return strings.TrimSpace(getenv("QUARTERMASTER_BEAD"))
+		return strings.TrimSpace(getenv(compatEnvTask))
 	default:
 		return ""
 	}
 }
 
 func timerActorLabel(a qmpActor, getenv func(string) string) string {
-	if own := timerWorkerOwnBead(a, getenv); own != "" {
+	if own := timerWorkerOwnTask(a, getenv); own != "" {
 		return "worker:" + own
 	}
 	switch {
-	case a.Kind == qmpKindWorker && a.Bead != "":
-		return "worker:" + a.Bead
+	case a.Kind == qmpKindWorker && a.Task != "":
+		return "worker:" + a.Task
 	case a.Name != "":
 		return a.Name
 	case a.Kind != "":
@@ -114,24 +114,24 @@ func timerActorLabel(a qmpActor, getenv func(string) string) string {
 	}
 }
 
-func timerResolveBead(flagBead string, a qmpActor, getenv func(string) string) (string, error) {
-	own := timerWorkerOwnBead(a, getenv)
-	bead := strings.TrimSpace(flagBead)
-	if bead == "" {
-		bead = own
+func timerResolveTask(flagTask string, a qmpActor, getenv func(string) string) (string, error) {
+	own := timerWorkerOwnTask(a, getenv)
+	task := strings.TrimSpace(flagTask)
+	if task == "" {
+		task = own
 	}
-	if bead == "" {
-		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"},
-			"name the bead with --bead <id> (a worker's own bead is the default)")
+	if task == "" {
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
+			"name the task with --bead <id> (a worker's own task is the default)")
 	}
-	if err := checkCoordBead("bead", bead); err != nil {
+	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return "", err
 	}
-	if own != "" && bead != own {
-		return "", qmpErr(qmpNotAuthorized, map[string]any{"bead": bead, "own_bead": own},
-			"a worker may add a timer only for its own bead (%s), not for %s", own, bead)
+	if own != "" && task != own {
+		return "", qmpErr(qmpNotAuthorized, map[string]any{compatTaskKey: task, compatScopeOwnTask: own},
+			"a worker may add a timer only for its own task (%s), not for %s", own, task)
 	}
-	return bead, nil
+	return task, nil
 }
 
 func timerFail(e timerCmdEnv, args []string, asJSON *bool, parseFailed bool, err error) error {
@@ -195,7 +195,7 @@ func parseTimerDeadlineFlags(setFlags map[string]bool, inRaw, atRaw string, now 
 func timerAddCmd(e timerCmdEnv, args []string) error {
 	fs := flag.NewFlagSet("timer add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	beadFlag := fs.String("bead", "", "bead id (defaults to $QUARTERMASTER_BEAD for workers)")
+	taskFlag := fs.String(compatTaskKey, "", "task id (defaults to $QUARTERMASTER_BEAD for workers)")
 	inRaw := fs.String("in", "", "relative duration until due (e.g. 15m, 2h, 7d)")
 	atRaw := fs.String("at", "", "absolute RFC 3339 timestamp until due (e.g. 2026-12-06T18:00:00Z)")
 	reasonRaw := fs.String("reason", "", "non-empty reason for the follow-up timer")
@@ -215,7 +215,7 @@ func timerAddCmd(e timerCmdEnv, args []string) error {
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	actor := e.actor(*by)
-	bead, err := timerResolveBead(*beadFlag, actor, e.getenv)
+	task, err := timerResolveTask(*taskFlag, actor, e.getenv)
 	if err != nil {
 		return timerFail(e, args, asJSON, false, err)
 	}
@@ -231,7 +231,7 @@ func timerAddCmd(e timerCmdEnv, args []string) error {
 	}
 
 	rec, err := addTimer(timerAddRequest{
-		Bead:      bead,
+		Task:      task,
 		DueAt:     dueAt,
 		Reason:    reason,
 		CreatedBy: timerActorLabel(actor, e.getenv),
@@ -244,13 +244,13 @@ func timerAddCmd(e timerCmdEnv, args []string) error {
 		return printJSON(e.Stdout, rec)
 	}
 	_, err = fmt.Fprintf(e.Stdout, "scheduled timer %s for %s due %s: %s\n",
-		rec.ID, rec.Bead, rec.DueAt.UTC().Format(time.RFC3339), plainText(rec.Reason, 120))
+		rec.ID, rec.Task, rec.DueAt.UTC().Format(time.RFC3339), plainText(rec.Reason, 120))
 	return err
 }
 
 func timerLine(t Timer) string {
 	line := fmt.Sprintf("%s  %s  %s  due %s  by %s  %s",
-		t.ID, t.Status, t.Bead, t.DueAt.UTC().Format(time.RFC3339),
+		t.ID, t.Status, t.Task, t.DueAt.UTC().Format(time.RFC3339),
 		plainText(t.CreatedBy, 40), plainText(t.Reason, 120))
 	if t.FiredAt != nil {
 		line += "  fired " + t.FiredAt.UTC().Format(time.RFC3339)
@@ -265,7 +265,7 @@ func timerListCmd(e timerCmdEnv, args []string) error {
 	fs := flag.NewFlagSet("timer list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	all := fs.Bool("all", false, "include fired and canceled timers")
-	beadFlag := fs.String("bead", "", "filter to timers on this bead")
+	taskFlag := fs.String(compatTaskKey, "", "filter to timers on this task")
 	_ = fs.String("by", "", "who is listing timers")
 	asJSON := fs.Bool("json", false, "output JSON")
 
@@ -278,7 +278,7 @@ func timerListCmd(e timerCmdEnv, args []string) error {
 			"usage: quartermaster timer list [--all] [--bead <id>] [--json]"))
 	}
 
-	ts, err := listTimers(timerListFilter{All: *all, Bead: strings.TrimSpace(*beadFlag)})
+	ts, err := listTimers(timerListFilter{All: *all, Task: strings.TrimSpace(*taskFlag)})
 	if err != nil {
 		return timerFail(e, args, asJSON, false, err)
 	}
@@ -321,8 +321,8 @@ func timerCancelCmd(e timerCmdEnv, args []string) error {
 
 	id := strings.TrimSpace(pos[0])
 	actor := e.actor(*by)
-	ownBead := timerWorkerOwnBead(actor, e.getenv)
-	rec, already, err := cancelTimer(id, ownBead, e.now())
+	ownTask := timerWorkerOwnTask(actor, e.getenv)
+	rec, already, err := cancelTimer(id, ownTask, e.now())
 	if err != nil {
 		return timerFail(e, args, asJSON, false, err)
 	}
@@ -333,6 +333,6 @@ func timerCancelCmd(e timerCmdEnv, args []string) error {
 		_, err = fmt.Fprintf(e.Stdout, "timer %s was already canceled\n", rec.ID)
 		return err
 	}
-	_, err = fmt.Fprintf(e.Stdout, "canceled timer %s for %s\n", rec.ID, rec.Bead)
+	_, err = fmt.Fprintf(e.Stdout, "canceled timer %s for %s\n", rec.ID, rec.Task)
 	return err
 }

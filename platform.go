@@ -334,7 +334,7 @@ func (p platformEnv) serviceControl(args ...string) error {
 type launchdPlistData struct {
 	Label    string
 	Binary   string
-	BeadsDir string
+	TasksDir string
 	Path     string
 	LogPath  string
 }
@@ -394,14 +394,14 @@ func (p platformEnv) installLaunchAgent(tmplName, label string, cfg Config, dir 
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return nil, err
 	}
-	beadsDir := ""
+	tasksDir := ""
 	if backend != storeBackendPG {
-		beadsDir = cfg.BeadsDir
+		tasksDir = cfg.TasksDir
 	}
 	content, err := renderLaunchAgentPlist(tmplName, launchdPlistData{
 		Label:    label,
 		Binary:   bin,
-		BeadsDir: beadsDir,
+		TasksDir: tasksDir,
 		Path:     strings.Join(searchPath, ":"),
 		LogPath:  logPath,
 	})

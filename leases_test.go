@@ -26,16 +26,16 @@ func (ct *coordTest) leaseTick(p tickPass) {
 }
 
 // tickPassOf is the pass the ticker would hand its hooks: the fixture's
-// non-closed beads and its workers, every agent listed.
+// non-closed tasks and its workers, every agent listed.
 func (ct *coordTest) tickPassOf() tickPass {
 	p := tickPass{Now: ct.now, Agents: map[string]Agent{}, AgentsComplete: true}
-	for _, b := range ct.beads {
+	for _, b := range ct.tasks {
 		if b.Status == StatusClosed {
 			continue
 		}
-		p.AllBeads = append(p.AllBeads, b)
+		p.AllTasks = append(p.AllTasks, b)
 		if isActiveStatus(b.Status) {
-			th := Thread{Bead: b}
+			th := Thread{Task: b}
 			if a, ok := ct.agents[agentName(b.ID)]; ok {
 				th.Agent = &a
 			}
@@ -58,20 +58,20 @@ func TestLeaseConcurrentAcquire(t *testing.T) {
 			resource = "iac:x-" + string(rune('a'+round))
 		}
 		type result struct {
-			bead string
+			task string
 			out  string
 			code int
 		}
 		results := make(chan result, 2)
 		var start sync.WaitGroup
 		start.Add(1)
-		for _, bead := range []string{"task-a", "task-b"} {
+		for _, task := range []string{"task-a", "task-b"} {
 			go func() {
 				start.Wait()
 				var out bytes.Buffer
 				e := coordCmdEnv{Cfg: defaultConfig(), Watch: ct.watch, Getenv: func(string) string { return "" }, Stdout: &out}
-				err := leaseCmd(e, []string{"acquire", resource, "--bead", bead, "--ttl", "45m", "--purpose", "Stack apply, stage 1.", "--json"})
-				results <- result{bead, out.String(), exitCodeOf(err)}
+				err := leaseCmd(e, []string{"acquire", resource, "--bead", task, "--ttl", "45m", "--purpose", "Stack apply, stage 1.", "--json"})
+				results <- result{task, out.String(), exitCodeOf(err)}
 			}()
 		}
 		start.Done()
@@ -86,7 +86,7 @@ func TestLeaseConcurrentAcquire(t *testing.T) {
 			t.Fatalf("round %d: exits %d and %d, want 0 and 12:\n%s\n%s", round, got[0].code, got[1].code, got[0].out, got[1].out)
 		}
 		var held leaseResult
-		if err := json.Unmarshal([]byte(winner.out), &held); err != nil || held.Outcome != "acquired" || held.Holder.Bead != winner.bead || held.State != leaseHeld {
+		if err := json.Unmarshal([]byte(winner.out), &held); err != nil || held.Outcome != "acquired" || held.Holder.Task != winner.task || held.State != leaseHeld {
 			t.Fatalf("winner printed %q (%v)", winner.out, err)
 		}
 		var env struct {
@@ -97,9 +97,9 @@ func TestLeaseConcurrentAcquire(t *testing.T) {
 		}
 		e := env.Error
 		holder, _ := e.Details["holder"].(map[string]any)
-		if e.Code != qmpLeaseHeld || !e.Retryable || holder["bead"] != winner.bead || e.Details["lease"] != held.ID ||
+		if e.Code != qmpLeaseHeld || !e.Retryable || holder["bead"] != winner.task || e.Details["lease"] != held.ID ||
 			e.Details["expires_at"] != held.ExpiresAt.UTC().Format(time.RFC3339) || e.Details["purpose"] != "Stack apply, stage 1." ||
-			!strings.Contains(e.Message, winner.bead) || !strings.Contains(e.Message, held.ExpiresAt.UTC().Format(time.RFC3339)) {
+			!strings.Contains(e.Message, winner.task) || !strings.Contains(e.Message, held.ExpiresAt.UTC().Format(time.RFC3339)) {
 			t.Fatalf("round %d: lease_held = %+v, holder %+v", round, e, held)
 		}
 	}
@@ -110,10 +110,10 @@ func TestLeaseConcurrentAcquire(t *testing.T) {
 func TestLeaseFencingRises(t *testing.T) {
 	ct := newCoordTest(t)
 	var tokens []int64
-	acquire := func(bead string) leaseResult {
+	acquire := func(task string) leaseResult {
 		t.Helper()
 		var r leaseResult
-		ct.as(bead).ok(&r, "lease", "acquire", "iac:x", "--ttl", "10m")
+		ct.as(task).ok(&r, "lease", "acquire", "iac:x", "--ttl", "10m")
 		if r.Outcome != "acquired" {
 			t.Fatalf("acquire = %+v", r)
 		}
@@ -170,26 +170,26 @@ func TestLeaseFencingRises(t *testing.T) {
 	}
 }
 
-// The acceptance case: a lease whose holder's bead closes is released on
+// The acceptance case: a lease whose holder's task closes is released on
 // the next ticker pass, and the worker that asked with --wait is woken.
 func TestLeaseHolderClosedReleasedAndWaiterWoken(t *testing.T) {
 	tk, st, _ := inboxTickerFixture(t)
 	now := time.Now().UTC()
-	beads := map[string]Bead{
+	tasks := map[string]Task{
 		"task-a": {ID: "task-a", Status: StatusInProgress},
 		"task-b": {ID: "task-b", Status: StatusInProgress},
 	}
-	env, _, tells := testWatchEnv(t, &now, beads)
+	env, _, tells := testWatchEnv(t, &now, tasks)
 	tk.watchEnv = &env
 	tk.now = func() time.Time { return now }
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-a","status":"in_progress"},{"id":"task-b","status":"in_progress"}]`)
 	t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"task-a","agent":"pi","agent_status":"working","pane_id":"w1:p1"},{"name":"task-b","agent":"pi","agent_status":"idle","pane_id":"w1:p2"}]`)
-	run := func(bead string, args ...string) (string, int) {
+	run := func(task string, args ...string) (string, int) {
 		t.Helper()
 		var out bytes.Buffer
 		e := coordCmdEnv{Cfg: tk.cfg, Watch: env, Stdout: &out, Getenv: func(k string) string {
 			if k == "QUARTERMASTER_BEAD" {
-				return bead
+				return task
 			}
 			return ""
 		}}
@@ -219,7 +219,7 @@ func TestLeaseHolderClosedReleasedAndWaiterWoken(t *testing.T) {
 	}
 
 	// task-a closes: the next pass releases its lease and wakes task-b.
-	beads["task-a"] = Bead{ID: "task-a", Status: StatusClosed}
+	tasks["task-a"] = Task{ID: "task-a", Status: StatusClosed}
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-b","status":"in_progress"}]`)
 	now = now.Add(15 * time.Second)
 	if err := tk.once(st); err != nil {
@@ -293,8 +293,8 @@ func TestLeaseHolderClosedReleasedAndWaiterWoken(t *testing.T) {
 
 // A holder whose worker is gone keeps its lease through the grace period,
 // keeps it if the worker comes back, and loses it once gone past the grace.
-// Beads on another host or owned by the headless coordinator are never
-// judged gone, and a missing bead is.
+// Tasks on another host or owned by the headless coordinator are never
+// judged gone, and a missing task is.
 func TestLeaseHolderLiveness(t *testing.T) {
 	ct := newCoordTest(t)
 	ct.as("task-a").ok(nil, "lease", "acquire", "iac:x", "--ttl", "2h")
@@ -331,9 +331,9 @@ func TestLeaseHolderLiveness(t *testing.T) {
 	}
 
 	// Another host's worker is not listed here: never judged gone.
-	remote := ct.beads["task-b"]
+	remote := ct.tasks["task-b"]
 	remote.Labels = []string{hostLabel + "other-host"}
-	ct.beads["task-b"] = remote
+	ct.tasks["task-b"] = remote
 	ct.as("task-b").ok(nil, "lease", "acquire", "iac:y", "--ttl", "2h")
 	for range 3 {
 		ct.now = ct.now.Add(leaseHolderGrace)
@@ -343,7 +343,7 @@ func TestLeaseHolderLiveness(t *testing.T) {
 		t.Fatalf("a remote holder was judged gone: %+v", l)
 	}
 
-	// A holder bead that does not exist.
+	// A holder task that does not exist.
 	ct.as("").ok(nil, "lease", "acquire", "iac:z", "--bead", "task-ghost")
 	ct.leaseTick(ct.tickPassOf())
 	if l, _ = showLease("iac:z"); l.State != leaseReleased || l.EndReason != leaseEndHolderMissing {
@@ -423,7 +423,7 @@ func TestLeaseRenewReleaseShow(t *testing.T) {
 		t.Fatalf("renew past expiry = %+v", e)
 	}
 
-	// A worker holds only for its own bead.
+	// A worker holds only for its own task.
 	ct.as("task-a").fails(qmpNotAuthorized, "lease", "acquire", "iac:x", "--bead", "task-b")
 	ct.as("").fails(qmpInvalidRequest, "lease", "acquire", "iac:x")
 }
@@ -552,7 +552,7 @@ func TestLeaseTickExpiresFixtureLease(t *testing.T) {
 		t.Fatalf("lease = %+v, %v", l, err)
 	}
 	// A lease written without a fence file still bounds the next token.
-	next, err := acquireLease(leaseAcquireRequest{Resource: "iac:example-stack", Bead: "task-one"}, nil, tickNoopNow)
+	next, err := acquireLease(leaseAcquireRequest{Resource: "iac:example-stack", Task: "task-one"}, nil, tickNoopNow)
 	if err != nil || next.Fencing != l.Fencing+1 {
 		t.Fatalf("re-acquire = %+v, %v; want fencing %d", next, err, l.Fencing+1)
 	}
@@ -595,7 +595,7 @@ func TestLeaseStorePrivate(t *testing.T) {
 }
 
 // A keyed repeat of an acquire whose lease has since ended reports it as it
-// stands, and settles nothing: the bead still waits.
+// stands, and settles nothing: the task still waits.
 func TestLeaseKeyedRepeatAfterRelease(t *testing.T) {
 	ct := newCoordTest(t)
 	var first leaseResult
@@ -627,8 +627,8 @@ func TestLeaseKeyedRepeatAfterRelease(t *testing.T) {
 	}
 }
 
-// A lease taken for a bead whose worker was never seen is bounded by its
-// TTL and its bead, not judged gone; once the worker is seen, it is.
+// A lease taken for a task whose worker was never seen is bounded by its
+// TTL and its task, not judged gone; once the worker is seen, it is.
 func TestLeaseHolderNeverSeen(t *testing.T) {
 	ct := newCoordTest(t)
 	var l leaseResult

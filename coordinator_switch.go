@@ -114,7 +114,7 @@ func switchCoordinatorToPiRPCCmd(cfg Config, env coordinatorCLIEnv, args []strin
 		return true, fmt.Errorf("pi-rpc supervisor is alive, but a Herdr pane again holds Layer 2's name %q; stop one coordinator before continuing", cfg.CoordinatorName)
 	}
 
-	fmt.Fprintf(out, "switched Layer 2 from herdr pane %q (%s) to pi-rpc; supervisor alive (pid %d); handoff recorded as %s\n", old.Name, old.PaneID, post.PID, handoff.Bead)
+	fmt.Fprintf(out, "switched Layer 2 from herdr pane %q (%s) to pi-rpc; supervisor alive (pid %d); handoff recorded as %s\n", old.Name, old.PaneID, post.PID, handoff.Task)
 	return true, nil
 }
 

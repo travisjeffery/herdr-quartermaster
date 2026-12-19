@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// New tests never inherit the user's coordinator/config/Beads/home state.
+// New tests never inherit the user's coordinator/config/Tasks/home state.
 func isolateRPCOperations(t *testing.T) {
 	t.Helper()
 	dir := rpcTestDir(t)

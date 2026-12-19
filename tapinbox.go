@@ -45,10 +45,10 @@ const (
 // tapInboxEnv supplies the read-only live sources rendered on /desk,
 // /desk.json, and /inbox.json. Tests replace it with deterministic fakes.
 type tapInboxEnv struct {
-	active                    func() ([]Bead, error)
-	nonClosed                 func() ([]Bead, error)
+	active                    func() ([]Task, error)
+	nonClosed                 func() ([]Task, error)
 	deriveActiveFromNonClosed bool
-	closed                    func() ([]Bead, error)
+	closed                    func() ([]Task, error)
 	inbox                     func() ([]InboxItem, error)
 	agents                    func() ([]Agent, error)
 	loadState                 func() TickerState
@@ -62,13 +62,13 @@ type tapInboxEnv struct {
 }
 
 func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
-	bd := Beads{}
+	bd := Tasks{}
 	hh := h.on(cfg.coordSocket())
 	return &tapInboxEnv{
 		active:                    bd.Active,
 		nonClosed:                 bd.NonClosed,
 		deriveActiveFromNonClosed: true,
-		closed: func() ([]Bead, error) {
+		closed: func() ([]Task, error) {
 			return bd.list("--status", StatusClosed, "--brief")
 		},
 		inbox: readInbox,
@@ -96,13 +96,13 @@ func liveTapInboxEnv(cfg Config, h Herdr) *tapInboxEnv {
 	}
 }
 
-// Structured card schema stored under <state dir>/cards/<bead>/question.json
-// and <state dir>/cards/<bead>/milestones.jsonl. Missing or malformed files
+// Structured card schema stored under <state dir>/cards/<task>/question.json
+// and <state dir>/cards/<task>/milestones.jsonl. Missing or malformed files
 // fall back cleanly to bd notes and never break /inbox.
 
 type tapQuestionCard struct {
 	Version        int                    `json:"version"`
-	Bead           string                 `json:"bead"`
+	Task           string                 `json:"bead"` // compat: phase B (#434)
 	CreatedAt      string                 `json:"created_at,omitempty"`
 	Hash           string                 `json:"hash,omitempty"`
 	Question       string                 `json:"question"`
@@ -155,7 +155,7 @@ type tapCardLink struct {
 type tapMilestoneCard struct {
 	Version  int            `json:"version"`
 	At       string         `json:"at,omitempty"`
-	Bead     string         `json:"bead,omitempty"`
+	Task     string         `json:"bead,omitempty"` // compat: phase B (#434)
 	Phase    string         `json:"phase,omitempty"`
 	Status   string         `json:"status,omitempty"`
 	Summary  string         `json:"summary"`
@@ -163,13 +163,13 @@ type tapMilestoneCard struct {
 }
 
 func tapCardsDir() string             { return filepath.Join(stateDir(), "cards") }
-func tapBeadCardDir(id string) string { return filepath.Join(tapCardsDir(), id) }
+func tapTaskCardDir(id string) string { return filepath.Join(tapCardsDir(), id) }
 
 func normalizeTapQuestionCard(id string, card tapQuestionCard) (*tapQuestionCard, bool) {
 	if card.Version != 0 && card.Version != 1 {
 		return nil, false
 	}
-	if card.Bead != "" && card.Bead != id {
+	if card.Task != "" && card.Task != id {
 		return nil, false
 	}
 	if strings.TrimSpace(card.Question) == "" {
@@ -263,7 +263,7 @@ func loadQuestionCardFromFile(path, id string) (*tapQuestionCard, bool) {
 }
 
 func loadQuestionCard(id string) (*tapQuestionCard, bool) {
-	if !beadName.MatchString(id) {
+	if !taskName.MatchString(id) {
 		return nil, false
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
@@ -271,7 +271,7 @@ func loadQuestionCard(id string) (*tapQuestionCard, bool) {
 	} else if ok {
 		return loadQuestionCardFromPG(rt, id)
 	}
-	return loadQuestionCardFromFile(filepath.Join(tapBeadCardDir(id), "question.json"), id)
+	return loadQuestionCardFromFile(filepath.Join(tapTaskCardDir(id), "question.json"), id)
 }
 
 func loadMilestonesFromPG(rt *pgRuntime, id string, limit int) []tapMilestoneCard {
@@ -288,7 +288,7 @@ func loadMilestonesFromPG(rt *pgRuntime, id string, limit int) []tapMilestoneCar
 		if m.Version != 0 && m.Version != 1 {
 			continue
 		}
-		if m.Bead != "" && m.Bead != id {
+		if m.Task != "" && m.Task != id {
 			continue
 		}
 		if strings.TrimSpace(m.Summary) == "" && strings.TrimSpace(m.Phase) == "" {
@@ -321,7 +321,7 @@ func loadMilestonesFromFile(path, id string, limit int) []tapMilestoneCard {
 			if m.Version != 0 && m.Version != 1 {
 				continue
 			}
-			if m.Bead != "" && m.Bead != id {
+			if m.Task != "" && m.Task != id {
 				continue
 			}
 			if strings.TrimSpace(m.Summary) == "" && strings.TrimSpace(m.Phase) == "" {
@@ -342,7 +342,7 @@ func loadMilestonesFromFile(path, id string, limit int) []tapMilestoneCard {
 }
 
 func loadMilestones(id string, limit int) []tapMilestoneCard {
-	if !beadName.MatchString(id) {
+	if !taskName.MatchString(id) {
 		return nil
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
@@ -350,7 +350,7 @@ func loadMilestones(id string, limit int) []tapMilestoneCard {
 	} else if ok {
 		return loadMilestonesFromPG(rt, id, limit)
 	}
-	return loadMilestonesFromFile(filepath.Join(tapBeadCardDir(id), "milestones.jsonl"), id, limit)
+	return loadMilestonesFromFile(filepath.Join(tapTaskCardDir(id), "milestones.jsonl"), id, limit)
 }
 
 func isSafeHTTPURL(raw string) bool {
@@ -366,23 +366,23 @@ func isSafeHTTPURL(raw string) bool {
 }
 
 // planTapClaims binds a one-time plan approval confirmation form POST to one
-// exact checked plan digest, its bead, the authenticated Tailscale device, an
+// exact checked plan digest, its task, the authenticated Tailscale device, an
 // expiry and a one-time nonce.
 type planTapClaims struct {
 	Kind   string
 	Digest string
-	Bead   string
+	Task   string
 	Device string
 	Exp    time.Time
 	Nonce  string
 }
 
 func (c planTapClaims) payload() string {
-	return strings.Join([]string{c.Kind, c.Digest, c.Bead, c.Device, strconv.FormatInt(c.Exp.Unix(), 10), c.Nonce}, "|")
+	return strings.Join([]string{c.Kind, c.Digest, c.Task, c.Device, strconv.FormatInt(c.Exp.Unix(), 10), c.Nonce}, "|")
 }
 
-func mintPlanTapToken(secret []byte, digest, bead, device string, now time.Time) (string, planTapClaims, error) {
-	for _, f := range []string{digest, bead, device} {
+func mintPlanTapToken(secret []byte, digest, task, device string, now time.Time) (string, planTapClaims, error) {
+	for _, f := range []string{digest, task, device} {
 		if f == "" || strings.Contains(f, "|") {
 			return "", planTapClaims{}, fmt.Errorf("plan approval field %q is not usable", f)
 		}
@@ -394,7 +394,7 @@ func mintPlanTapToken(secret []byte, digest, bead, device string, now time.Time)
 	c := planTapClaims{
 		Kind:   tapKindPlan,
 		Digest: digest,
-		Bead:   bead,
+		Task:   task,
 		Device: device,
 		Exp:    now.Add(tapTTL),
 		Nonce:  hex.EncodeToString(n[:]),
@@ -426,7 +426,7 @@ func parsePlanTapToken(secret []byte, token string, now time.Time) (planTapClaim
 	c := planTapClaims{
 		Kind:   f[0],
 		Digest: f[1],
-		Bead:   f[2],
+		Task:   f[2],
 		Device: f[3],
 		Exp:    time.Unix(exp, 0),
 		Nonce:  f[5],
@@ -495,7 +495,7 @@ func (c inboxCounts) Total() int {
 }
 
 type inboxPrompt struct {
-	Bead        string              `json:"bead"`
+	Task        string              `json:"bead"` // compat: phase B (#434)
 	Title       string              `json:"title"`
 	Priority    int                 `json:"priority"`
 	UpdatedAt   time.Time           `json:"updated_at,omitempty"`
@@ -525,7 +525,7 @@ type inboxPromptOption struct {
 type inboxQuestion struct {
 	// Identifies this marked issuance for a presentation lookup, not an answer capability.
 	ReviewRevision string                 `json:"review_revision,omitempty"`
-	Bead           string                 `json:"bead"`
+	Task           string                 `json:"bead"` // compat: phase B (#434)
 	Title          string                 `json:"title"`
 	Priority       int                    `json:"priority"`
 	UpdatedAt      time.Time              `json:"updated_at,omitempty"`
@@ -594,7 +594,7 @@ func (e *inboxEvidence) empty() bool {
 }
 
 type inboxPlan struct {
-	Bead        string          `json:"bead"`
+	Task        string          `json:"bead"` // compat: phase B (#434)
 	Title       string          `json:"title,omitempty"`
 	Level       string          `json:"level,omitempty"`
 	Digest      string          `json:"digest"`
@@ -632,7 +632,7 @@ type inboxPlanStepIaC struct {
 }
 
 type inboxReadyPR struct {
-	Bead           string             `json:"bead"`
+	Task           string             `json:"bead"` // compat: phase B (#434)
 	Title          string             `json:"title"`
 	Level          string             `json:"level,omitempty"`
 	Autonomy       *inboxTaskAutonomy `json:"autonomy,omitempty"`
@@ -830,23 +830,23 @@ func (s *tapServer) confirmPlan(w http.ResponseWriter, ref string, ident tapIden
 	}
 	events, err := readPlanEvents(digest)
 	if err != nil {
-		s.refuse(w, http.StatusInternalServerError, p.Bead, err.Error())
+		s.refuse(w, http.StatusInternalServerError, p.Task, err.Error())
 		return
 	}
-	var b Bead
+	var b Task
 	if s.env.show != nil {
-		if shown, serr := s.env.show(p.Bead); serr == nil {
+		if shown, serr := s.env.show(p.Task); serr == nil {
 			b = shown
 		}
 	}
 	item, pending, reason := s.describePlan(p, digest, events, b, now)
 	if !pending {
-		s.refuse(w, http.StatusConflict, p.Bead, fmt.Sprintf("plan %s is not awaiting approval (%s)", short(digest), reason))
+		s.refuse(w, http.StatusConflict, p.Task, fmt.Sprintf("plan %s is not awaiting approval (%s)", short(digest), reason))
 		return
 	}
-	tok, claims, err := mintPlanTapToken(s.secret, digest, p.Bead, ident.Device, now)
+	tok, claims, err := mintPlanTapToken(s.secret, digest, p.Task, ident.Device, now)
 	if err != nil {
-		s.refuse(w, http.StatusInternalServerError, p.Bead, "could not mint approval token: "+err.Error())
+		s.refuse(w, http.StatusInternalServerError, p.Task, "could not mint approval token: "+err.Error())
 		return
 	}
 	if backlog {
@@ -908,25 +908,25 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 		if errors.Is(err, errTapExpired) {
 			status = http.StatusGone
 		}
-		s.refuse(w, status, claims.Bead, err.Error())
+		s.refuse(w, status, claims.Task, err.Error())
 		return
 	}
 	p, digest, err := loadPlan(ref)
 	if err != nil {
-		s.refuse(w, http.StatusNotFound, claims.Bead, err.Error())
+		s.refuse(w, http.StatusNotFound, claims.Task, err.Error())
 		return
 	}
-	if claims.Digest != digest || claims.Bead != p.Bead {
-		s.refuse(w, http.StatusBadRequest, p.Bead, "approval token does not match this plan")
+	if claims.Digest != digest || claims.Task != p.Task {
+		s.refuse(w, http.StatusBadRequest, p.Task, "approval token does not match this plan")
 		return
 	}
 	if !strings.EqualFold(claims.Device, ident.Device) {
-		s.refuse(w, http.StatusForbidden, p.Bead, fmt.Sprintf("approval token was minted for device %s, not %s", claims.Device, ident.Device))
+		s.refuse(w, http.StatusForbidden, p.Task, fmt.Sprintf("approval token was minted for device %s, not %s", claims.Device, ident.Device))
 		return
 	}
 	// Re-apply live revocation before spending the nonce (see answer).
 	if reason, ok := s.recheckLiveTapIdentity(ident); !ok {
-		s.refuse(w, http.StatusForbidden, p.Bead, reason)
+		s.refuse(w, http.StatusForbidden, p.Task, reason)
 		return
 	}
 	// Hard wall: every self-host plan approval POST requires a fresh
@@ -935,11 +935,11 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	if s.selfHostMustVerify(ident, func() bool { return s.planIsHigh(p) }, formAssertionSupplied(r)) {
 		target := webAuthnApprovalTarget{
 			Kind:   tapKindPlan,
-			Task:   p.Bead,
+			Task:   p.Task,
 			Ref:    digest,
 			Action: "approve",
 		}
-		pk, ok := s.verifySelfHostApprovalAssertion(w, r, ident, p.Bead, target)
+		pk, ok := s.verifySelfHostApprovalAssertion(w, r, ident, p.Task, target)
 		if !ok {
 			return
 		}
@@ -949,37 +949,37 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	defer s.mu.Unlock()
 	replay, err := s.consume(claims.Nonce, claims.Exp, now)
 	if err != nil {
-		s.refuse(w, http.StatusInternalServerError, p.Bead, "the approval could not be recorded: "+err.Error())
+		s.refuse(w, http.StatusInternalServerError, p.Task, "the approval could not be recorded: "+err.Error())
 		return
 	}
 	if replay {
-		s.refuse(w, http.StatusConflict, p.Bead, "this plan approval token was already used")
+		s.refuse(w, http.StatusConflict, p.Task, "this plan approval token was already used")
 		return
 	}
 	events, err := readPlanEvents(digest)
 	if err != nil {
-		s.refuse(w, http.StatusInternalServerError, p.Bead, err.Error())
+		s.refuse(w, http.StatusInternalServerError, p.Task, err.Error())
 		return
 	}
-	var b Bead
+	var b Task
 	if s.env.show != nil {
-		if shown, serr := s.env.show(p.Bead); serr == nil {
+		if shown, serr := s.env.show(p.Task); serr == nil {
 			b = shown
 		}
 	}
 	if _, pending, reason := s.describePlan(p, digest, events, b, now); !pending {
-		s.refuse(w, http.StatusConflict, p.Bead, fmt.Sprintf("plan %s is no longer awaiting approval (%s)", short(digest), reason))
+		s.refuse(w, http.StatusConflict, p.Task, fmt.Sprintf("plan %s is no longer awaiting approval (%s)", short(digest), reason))
 		return
 	}
 	via := formatTapVia(ident, approvedBy)
 	show := s.env.show
 	if show == nil {
-		show = func(string) (Bead, error) { return Bead{ID: p.Bead}, nil }
+		show = func(string) (Task, error) { return Task{ID: p.Task}, nil }
 	}
 	op := s.fullCfg.operatorName()
 	msg, err := approvePlan(s.fullCfg, show, digest, op, approvalTTL, via, now)
 	if err != nil {
-		s.refuse(w, http.StatusInternalServerError, p.Bead, "plan approval failed: "+err.Error())
+		s.refuse(w, http.StatusInternalServerError, p.Task, "plan approval failed: "+err.Error())
 		return
 	}
 	s.invalidateInboxCache()
@@ -992,11 +992,11 @@ func (s *tapServer) approvePlanPost(w http.ResponseWriter, r *http.Request, ref 
 	data := struct {
 		Digest   string
 		Short    string
-		Bead     string
+		Task     string
 		Operator string
 		Device   string
 		Message  string
-	}{Digest: digest, Short: short(digest), Bead: p.Bead, Operator: op, Device: ident.Device, Message: strings.TrimSpace(msg)}
+	}{Digest: digest, Short: short(digest), Task: p.Task, Operator: op, Device: ident.Device, Message: strings.TrimSpace(msg)}
 	if err := tapPlanApprovedTmpl.Execute(&buf, data); err != nil {
 		tapPage(w, http.StatusOK, "Plan approved", strings.TrimSpace(msg))
 		return
@@ -1044,11 +1044,11 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 
 	// Fetch independent data sources concurrently to minimize cold-build latency.
 	var (
-		active        []Bead
-		nonClosed     []Bead
+		active        []Task
+		nonClosed     []Task
 		derivedActive bool
 		activeWarn    string
-		closedBeads   []Bead
+		closedTasks   []Task
 		inboxItems    []InboxItem
 		agentsList    []Agent
 		agentsErr     error
@@ -1113,10 +1113,10 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 					var aerr error
 					active, aerr = s.inbox.active()
 					if aerr != nil {
-						activeWarn = "active beads unavailable: " + aerr.Error()
+						activeWarn = "active tasks unavailable: " + aerr.Error()
 					}
 				} else {
-					activeWarn = "active beads unavailable: " + err.Error()
+					activeWarn = "active tasks unavailable: " + err.Error()
 				}
 			})
 		} else {
@@ -1125,7 +1125,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 					var err error
 					active, err = s.inbox.active()
 					if err != nil {
-						activeWarn = "active beads unavailable: " + err.Error()
+						activeWarn = "active tasks unavailable: " + err.Error()
 					}
 				})
 			}
@@ -1140,7 +1140,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		if s.inbox.closed != nil {
 			runFetch(func() {
 				if cl, err := s.inbox.closed(); err == nil {
-					closedBeads = cl
+					closedTasks = cl
 				}
 			})
 		}
@@ -1199,14 +1199,14 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 	}
 
-	activeByID := make(map[string]Bead, len(active))
+	activeByID := make(map[string]Task, len(active))
 	for _, b := range active {
 		if b.Status == StatusClosed {
 			continue
 		}
 		activeByID[b.ID] = b
 		if _, ok := byName[agentName(b.ID)]; !ok && s.env.agent != nil {
-			if host := beadHost(b); host != "" && host != localHost {
+			if host := taskHost(b); host != "" && host != localHost {
 				if a, err := s.env.agent(host, agentName(b.ID)); err == nil && a != nil {
 					byName[agentName(b.ID)] = *a
 				}
@@ -1227,14 +1227,14 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	}
 	snap.Plans = plans
 
-	plansByBead := pendingPlansByBead(plans)
-	layer2Blocked := collectLayer2BlockedBeads(deskEvs)
+	plansByTask := pendingPlansByTask(plans)
+	layer2Blocked := collectLayer2BlockedTasks(deskEvs)
 
-	var staleSource []Bead
+	var staleSource []Task
 	if derivedActive {
-		staleSource = dedupeBeads(nonClosed)
+		staleSource = dedupeTasks(nonClosed)
 	} else {
-		staleSource = dedupeBeads(active, nonClosed)
+		staleSource = dedupeTasks(active, nonClosed)
 	}
 	live := make(map[string]bool, len(staleSource))
 	for i := range staleSource {
@@ -1243,7 +1243,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 	}
 	children := openChildCounts(staleSource)
-	progress := computeChildProgressForParents(live, staleSource, closedBeads)
+	progress := computeChildProgressForParents(live, staleSource, closedTasks)
 	autonomyRemote := buildInboxAutonomyCatalog(s.fullCfg, auto, false)
 	autonomySelf := buildInboxAutonomyCatalog(s.fullCfg, auto, true)
 	snap.Autonomy = autonomyRemote
@@ -1255,7 +1255,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 
 	type activeRowResult struct {
 		ok        bool
-		beadID    string
+		taskID    string
 		repo      string
 		pr        *PR
 		hasPrompt bool
@@ -1295,7 +1295,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 		var res activeRowResult
 		res.ok = true
-		res.beadID = b.ID
+		res.taskID = b.ID
 
 		th := threadForAtRaw(s.fullCfg, st, b, byName, now, auto)
 		if n := children[b.ID]; n > 0 {
@@ -1308,7 +1308,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 			cp := p
 			prog = &cp
 		}
-		taskAuto := buildInboxTaskAutonomyWithCards(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now, cardReader)
+		taskAuto := buildInboxTaskAutonomyWithCards(s.fullCfg, th, auto, plansByTask[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now, cardReader)
 		if th.Agent != nil && th.Agent.Status == "blocked" {
 			res.promptUnread = true
 			if p := s.readLivePrompt(b, th.Agent); p != nil {
@@ -1396,8 +1396,8 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	}
 	workWG.Wait()
 
-	repoByBead := make(map[string]string, len(active))
-	prByBead := make(map[string]PR, len(active))
+	repoByTask := make(map[string]string, len(active))
+	prByTask := make(map[string]PR, len(active))
 	snap.Fleet = make([]inboxFleetThread, 0, len(active))
 	parkedSnoozed, parkedDormant := 0, 0
 	for i := range results {
@@ -1427,10 +1427,10 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 			snap.ReadyToMerge = append(snap.ReadyToMerge, r.ready)
 		}
 		if r.repo != "" {
-			repoByBead[r.beadID] = r.repo
+			repoByTask[r.taskID] = r.repo
 		}
 		if r.pr != nil {
-			prByBead[r.beadID] = *r.pr
+			prByTask[r.taskID] = *r.pr
 		}
 		if r.hasIP {
 			snap.InProgress = append(snap.InProgress, r.ip)
@@ -1447,8 +1447,8 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	sort.SliceStable(snap.Prompts, func(i, j int) bool {
 		a, b := snap.Prompts[i], snap.Prompts[j]
 		return compareNeedsYouKeys(
-			needsYouSortKey{Priority: a.Priority, At: a.effectiveAt, Class: -1, ID: a.Bead},
-			needsYouSortKey{Priority: b.Priority, At: b.effectiveAt, Class: -1, ID: b.Bead},
+			needsYouSortKey{Priority: a.Priority, At: a.effectiveAt, Class: -1, ID: a.Task},
+			needsYouSortKey{Priority: b.Priority, At: b.effectiveAt, Class: -1, ID: b.Task},
 		) < 0
 	})
 	sortQuestions := func(qs []inboxQuestion, separateSnoozed bool) {
@@ -1465,22 +1465,22 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 				cj = *qj.Class
 			}
 			return compareNeedsYouKeys(
-				needsYouSortKey{Critical: qi.Critical, Priority: qi.Priority, At: qi.effectiveAt, Class: ci, ID: qi.Bead},
-				needsYouSortKey{Critical: qj.Critical, Priority: qj.Priority, At: qj.effectiveAt, Class: cj, ID: qj.Bead},
+				needsYouSortKey{Critical: qi.Critical, Priority: qi.Priority, At: qi.effectiveAt, Class: ci, ID: qi.Task},
+				needsYouSortKey{Critical: qj.Critical, Priority: qj.Priority, At: qj.effectiveAt, Class: cj, ID: qj.Task},
 			) < 0
 		})
 	}
 	sortQuestions(snap.Questions, false)
 	sortQuestions(snap.ParkedQuestions, true)
 	sort.Slice(snap.ReadyToMerge, func(i, j int) bool {
-		return snap.ReadyToMerge[i].Bead < snap.ReadyToMerge[j].Bead
+		return snap.ReadyToMerge[i].Task < snap.ReadyToMerge[j].Task
 	})
 
 	if rawDlgsErr != nil {
 		snap.Warnings = append(snap.Warnings, "delegations unavailable: "+rawDlgsErr.Error())
 	} else {
 		dlgs, activeD, parkedD, recentD := projectInboxDelegations(rawDlgs, deskEvs)
-		enrichDelegationContext(dlgs, repoByBead, prByBead)
+		enrichDelegationContext(dlgs, repoByTask, prByTask)
 		snap.Delegations = dlgs
 		snap.FleetCounts.ActiveDelegations = activeD
 		snap.FleetCounts.ParkedDelegations = parkedD
@@ -1499,7 +1499,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		if stateErr != nil {
 			snap.Warnings = append(snap.Warnings, "catch-up cursor unavailable: "+stateErr.Error())
 		}
-		c, next := catchupFromThreadsAt(s.fullCfg, threads, closedBeads, snoozes, prev, now)
+		c, next := catchupFromThreadsAt(s.fullCfg, threads, closedTasks, snoozes, prev, now)
 		catchupNext = next
 		if !c.Since.IsZero() {
 			c.DecidedItems = append(c.DecidedItems, s.operatorAnswersSince(ctx, c.Since)...)
@@ -1513,7 +1513,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	enrichCatchupBacklog(&snap, decisionLineage())
 	s.attachDecisionDeadlines(ctx, snap.Catchup)
 	attachDecisionBatchHoldsFromThreads(s.fullCfg.Decisions, snap.Catchup, catchupThreads, now) // decision_batch.go
-	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
+	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedTasks, snap.Delegations)
 
 	snap.Desk = &deskSummary
 
@@ -1538,18 +1538,18 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		stateStamp:     stateStamp,
 		snap:           snap,
 		catchupNext:    catchupNext,
-		beads:          dedupeBeads(staleSource, closedBeads),
+		tasks:          dedupeTasks(staleSource, closedTasks),
 		cards:          cardReader,
 		autonomyRemote: autonomyRemote,
 		autonomySelf:   autonomySelf,
 	}
 }
 
-func (s *tapServer) readLivePrompt(b Bead, a *Agent) *ApprovalPrompt {
+func (s *tapServer) readLivePrompt(b Task, a *Agent) *ApprovalPrompt {
 	if a == nil {
 		return nil
 	}
-	host := beadHost(b)
+	host := taskHost(b)
 	if host == "" {
 		host = localHost
 	}
@@ -1569,7 +1569,7 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 		}
 	} else {
 		var err error
-		links, err = mintTapLinks(s.secret, "", th.Bead.ID, p, now)
+		links, err = mintTapLinks(s.secret, "", th.Task.ID, p, now)
 		if err != nil {
 			return inboxPrompt{}, false
 		}
@@ -1587,12 +1587,12 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 			URL:      s.promptLinkURL(l.URL),
 		})
 	}
-	ages := computeBeadAges(th.Bead, now)
+	ages := computeTaskAges(th.Task, now)
 	item := inboxPrompt{
-		Bead:        th.Bead.ID,
-		Title:       th.Bead.Title,
-		Priority:    th.Bead.Priority,
-		UpdatedAt:   th.Bead.UpdatedAt,
+		Task:        th.Task.ID,
+		Title:       th.Task.Title,
+		Priority:    th.Task.Priority,
+		UpdatedAt:   th.Task.UpdatedAt,
 		Age:         ages.Waiting,
 		OpenAge:     ages.Open,
 		Level:       th.Level,
@@ -1602,7 +1602,7 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 		Countdown:   p.Countdown,
 		Expires:     links[0].Exp,
 		Options:     opts,
-		effectiveAt: effectiveBeadTime(th.Bead),
+		effectiveAt: effectiveTaskTime(th.Task),
 	}
 	if th.Agent != nil {
 		item.AgentKind = th.Agent.Kind
@@ -1614,11 +1614,11 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 // errTapLinksOff is why a snapshot built without answer links has none.
 var errTapLinksOff = errors.New("answer links are not minted for this snapshot")
 
-func (s *tapServer) mintFreeTextLink(bead string, q NeedsMeQuestion, now time.Time) (tapLink, error) {
+func (s *tapServer) mintFreeTextLink(task string, q NeedsMeQuestion, now time.Time) (tapLink, error) {
 	if s.noLinks {
 		return tapLink{}, errTapLinksOff
 	}
-	return mintQuestionFreeTextTapLink(s.secret, "", bead, q, now)
+	return mintQuestionFreeTextTapLink(s.secret, "", task, q, now)
 }
 
 // promptLinkURL is linkURL for a link that may not have been minted.
@@ -1630,14 +1630,14 @@ func (s *tapServer) promptLinkURL(path string) string {
 }
 
 func (s *tapServer) buildQuestionItem(th Thread, pendingPlans map[string]string, now time.Time) (item inboxQuestion) {
-	return s.buildQuestionItemWithCards(th, pendingPlans, now, nil, loadMilestones(th.Bead.ID, inboxMaxMilestones))
+	return s.buildQuestionItemWithCards(th, pendingPlans, now, nil, loadMilestones(th.Task.ID, inboxMaxMilestones))
 }
 
 func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[string]string, now time.Time, cards *inboxCardReader, milestones []tapMilestoneCard) (item inboxQuestion) {
-	b := th.Bead
-	ages := computeBeadAges(b, now)
+	b := th.Task
+	ages := computeTaskAges(b, now)
 	item = inboxQuestion{
-		Bead:        b.ID,
+		Task:        b.ID,
 		Title:       b.Title,
 		Priority:    b.Priority,
 		UpdatedAt:   b.UpdatedAt,
@@ -1645,7 +1645,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		OpenAge:     ages.Open,
 		Level:       th.Level,
 		Milestones:  milestones,
-		effectiveAt: effectiveBeadTime(b),
+		effectiveAt: effectiveTaskTime(b),
 	}
 	defer func() {
 		item.Repo = questionRepoName(th, item.Evidence)
@@ -1811,9 +1811,9 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 	}
 
 	// 3. No live OPTIONS: block in bd notes. If a fresh structured card exists
-	// for this active needs_me bead (and wasn't already answered in notes),
+	// for this active needs_me task (and wasn't already answered in notes),
 	// render its rich card read-only (never minting tap links that would fail
-	// beadQuestion's live-note check).
+	// taskQuestion's live-note check).
 	if hasCard && (card.Hash == "" || !questionCardAnswered(b.Notes, card.Hash)) {
 		item.Kind = "structured"
 		item.decisionHash = card.Hash
@@ -1850,7 +1850,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 	}
 
 	// 4. Free-text needs_me note: tappable via free-text confirm page when a
-	// live question is present; read-only fallback when the bead has no note text.
+	// live question is present; read-only fallback when the task has no note text.
 	item.Kind = "free_text"
 	if fq, ok := parseFreeTextNeedsMeQuestion(b.Notes); ok {
 		item.decisionHash = fq.Hash
@@ -1889,7 +1889,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 
 func (s *tapServer) buildReadyPRItem(th Thread) inboxReadyPR {
 	pr := th.PR
-	class, _ := s.fullCfg.actionClass(th.Bead, "merge", "", "")
+	class, _ := s.fullCfg.actionClass(th.Task, "merge", "", "")
 	if m := prURL.FindStringSubmatch(pr.URL); m != nil {
 		_, name, _ := strings.Cut(m[1], "/")
 		class = max(class, s.fullCfg.Autonomy.MergeClass[name])
@@ -1899,8 +1899,8 @@ func (s *tapServer) buildReadyPRItem(th Thread) inboxReadyPR {
 		safeURL = pr.URL
 	}
 	return inboxReadyPR{
-		Bead:           th.Bead.ID,
-		Title:          th.Bead.Title,
+		Task:           th.Task.ID,
+		Title:          th.Task.Title,
 		Level:          th.Level,
 		MergeClass:     class,
 		PRNumber:       pr.Number,
@@ -1918,12 +1918,12 @@ func (s *tapServer) buildReadyPRItem(th Thread) inboxReadyPR {
 	}
 }
 
-func (s *tapServer) collectPendingPlans(activeByID map[string]Bead, now time.Time) []inboxPlan {
+func (s *tapServer) collectPendingPlans(activeByID map[string]Task, now time.Time) []inboxPlan {
 	digests, err := listPlanDigests()
 	return s.collectPendingPlansFromDigests(digests, err, activeByID, now)
 }
 
-func (s *tapServer) collectPendingPlansFromDigests(digests []string, err error, activeByID map[string]Bead, now time.Time) []inboxPlan {
+func (s *tapServer) collectPendingPlansFromDigests(digests []string, err error, activeByID map[string]Task, now time.Time) []inboxPlan {
 	if err != nil {
 		s.logf("tap: list plans: %v", err)
 		return []inboxPlan{}
@@ -1941,9 +1941,9 @@ func (s *tapServer) collectPendingPlansFromDigests(digests []string, err error, 
 		if err != nil || len(events) == 0 {
 			continue
 		}
-		b, known := activeByID[p.Bead]
+		b, known := activeByID[p.Task]
 		if !known && s.env.show != nil {
-			if shown, serr := s.env.show(p.Bead); serr == nil {
+			if shown, serr := s.env.show(p.Task); serr == nil {
 				b = shown
 			}
 		}
@@ -1967,13 +1967,13 @@ func (s *tapServer) collectPendingPlansFromDigests(digests []string, err error, 
 // describePlan classifies a stored plan's approval state at now, returning
 // pending=true when it is waiting for operator approval (needs_me, expired, or
 // checked with pass == false, and neither done/failed nor belonging to a
-// closed bead).
-func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Bead, now time.Time) (inboxPlan, bool, string) {
+// closed task).
+func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Task, now time.Time) (inboxPlan, bool, string) {
 	if len(events) == 0 {
 		return inboxPlan{}, false, "plan has not been checked"
 	}
 	if b.Status == StatusClosed {
-		return inboxPlan{}, false, p.Bead + " is closed"
+		return inboxPlan{}, false, p.Task + " is closed"
 	}
 	status, why, pending, reason := planPendingStatus(events, now)
 	if !pending {
@@ -1981,7 +1981,7 @@ func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Be
 	}
 
 	if b.ID == "" {
-		b.ID = p.Bead
+		b.ID = p.Task
 	}
 	steps := make([]inboxPlanStep, 0, len(p.Steps))
 	topClass := 0
@@ -2008,11 +2008,11 @@ func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Be
 	}
 	level := ""
 	if b.Title != "" || b.Status != "" {
-		level = s.fullCfg.beadMark(b)
+		level = s.fullCfg.taskMark(b)
 	}
 	approvePath := "/desk/plan/" + digest
 	return inboxPlan{
-		Bead:        p.Bead,
+		Task:        p.Task,
 		Title:       b.Title,
 		Level:       level,
 		Digest:      digest,
@@ -2649,7 +2649,7 @@ button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radi
 <body>
 <h1>Approve plan {{.Plan.ShortDigest}}?</h1>
 <div class="meta">
-  <span class="tag">{{.Plan.Bead}}</span>
+  <span class="tag">{{.Plan.Task}}</span>
   <span class="tag {{planClassTone .Plan.Class}}">C{{.Plan.Class}}</span>
   <span class="tag">{{.Plan.Status}}</span>
 </div>

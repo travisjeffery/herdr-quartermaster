@@ -316,18 +316,18 @@ func (c Config) herdrOn(h Herdr, name string) Herdr {
 	return h
 }
 
-// repoKey names a bead's repo in a host's repos table: its repo: label, or
+// repoKey names a task's repo in a host's repos table: its repo: label, or
 // the default repo's directory name.
-func (c Config) repoKey(b Bead) string {
+func (c Config) repoKey(b Task) string {
 	if name, ok := c.repoName(b); ok && name != "" {
 		return name
 	}
 	return filepath.Base(filepath.Clean(c.Repo))
 }
 
-// repoOn is the bead's repo path on a host. Local uses the coordinator's
+// repoOn is the task's repo path on a host. Local uses the coordinator's
 // paths; a remote host must list the repo.
-func (c Config) repoOn(name string, b Bead) (string, bool) {
+func (c Config) repoOn(name string, b Task) (string, bool) {
 	if name == localHost {
 		return c.repoFor(b), true
 	}
@@ -336,8 +336,8 @@ func (c Config) repoOn(name string, b Bead) (string, bool) {
 	return p, ok
 }
 
-// beadHost is the host a bead's host: label names, "" when it has none.
-func beadHost(b Bead) string {
+// taskHost is the host a task's host: label names, "" when it has none.
+func taskHost(b Task) string {
 	for _, l := range b.Labels {
 		if h, ok := strings.CutPrefix(l, hostLabel); ok {
 			return h
@@ -346,9 +346,9 @@ func beadHost(b Bead) string {
 	return ""
 }
 
-// requiredLabels is every host label a bead needs: its needs:<label>
+// requiredLabels is every host label a task needs: its needs:<label>
 // labels and its repo's repo_needs.
-func (c Config) requiredLabels(b Bead) []string {
+func (c Config) requiredLabels(b Task) []string {
 	var out []string
 	for _, l := range b.Labels {
 		if n, ok := strings.CutPrefix(l, needsLabel); ok && !slices.Contains(out, n) {
@@ -364,13 +364,13 @@ func (c Config) requiredLabels(b Bead) []string {
 }
 
 // hostFor picks the host a dispatch runs on and says why another would not
-// do. Scheduling is manual: --host, else the bead's sticky host: label, else
+// do. Scheduling is manual: --host, else the task's sticky host: label, else
 // local. Constraints (enabled, repo present, labels) apply to whichever host
 // is picked; force skips the label check only.
-func (c Config) hostFor(b Bead, explicit string, force bool) (string, error) {
+func (c Config) hostFor(b Task, explicit string, force bool) (string, error) {
 	name := explicit
 	if name == "" {
-		name = beadHost(b)
+		name = taskHost(b)
 	}
 	if name == "" {
 		name = localHost
@@ -396,9 +396,9 @@ func (c Config) hostFor(b Bead, explicit string, force bool) (string, error) {
 	return name, nil
 }
 
-// setHostLabel records on the bead where its worker runs, dropping any other
-// host: label. A bead going to local without one gets none.
-func setHostLabel(bd Beads, b Bead, name string) error {
+// setHostLabel records on the task where its worker runs, dropping any other
+// host: label. A task going to local without one gets none.
+func setHostLabel(bd Tasks, b Task, name string) error {
 	had := false
 	for _, l := range b.Labels {
 		h, ok := strings.CutPrefix(l, hostLabel)

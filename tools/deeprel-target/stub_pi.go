@@ -340,7 +340,7 @@ func runStubPi(args []string) int {
 }
 
 // runStubBD provides an isolated local `bd` executable inside the sandbox so
-// quartermaster commands never touch host Beads storage.
+// quartermaster commands never touch host Tasks storage.
 func runStubBD(args []string) int {
 	stateDir := os.Getenv("DEEPREL_STATE_DIR")
 	if stateDir != "" {

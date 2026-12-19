@@ -13,8 +13,8 @@ import (
 
 const sha = "0123456789abcdef0123456789abcdef01234567"
 
-func mergePlan(bead string) string {
-	return `{"bead": "` + bead + `", "steps": [{"op": "github.pr.merge", "target": "github:acme/app#55", "pre": {"head_sha": "` + sha + `"}}]}`
+func mergePlan(task string) string {
+	return `{"bead": "` + task + `", "steps": [{"op": "github.pr.merge", "target": "github:acme/app#55", "pre": {"head_sha": "` + sha + `"}}]}`
 }
 
 func mustParse(t *testing.T, s string) Plan {
@@ -108,7 +108,7 @@ func TestParsePlanRefuses(t *testing.T) {
 	for _, tc := range []struct{ name, plan, want string }{
 		{"not json", `{`, "not a plan"},
 		{"unknown field", `{"bead":"b-1","steps":[{"op":"opaque","text":"x"}],"class":1}`, "unknown field"},
-		{"no bead", `{"steps":[{"op":"opaque","text":"x"}]}`, "no bead"},
+		{"no task", `{"steps":[{"op":"opaque","text":"x"}]}`, "no task"},
 		{"no steps", `{"bead":"b-1","steps":[]}`, "no steps"},
 		{"no op", `{"bead":"b-1","steps":[{}]}`, "no op"},
 		{"class 10", `{"bead":"b-1","steps":[{"op":"opaque","text":"x","class":10}]}`, "0-9"},
@@ -180,32 +180,32 @@ func TestStepClass(t *testing.T) {
 		{"opaque", Step{Op: "opaque", Text: "gh api -X DELETE repos/a/b"}, 9, "opaque"},
 		{"unknown op", Step{Op: "helm.upgrade", Target: "x"}, 9, "unknown op"},
 	} {
-		got, why := cfg.stepClass(Bead{ID: "b-1"}, tc.s)
+		got, why := cfg.stepClass(Task{ID: "b-1"}, tc.s)
 		if got != tc.want || !strings.Contains(why, tc.why) {
 			t.Errorf("%s: class %d (%s), want %d (%s)", tc.name, got, why, tc.want, tc.why)
 		}
 	}
 }
 
-// planCLI runs plan subcommands against one bead in a fresh state dir.
+// planCLI runs plan subcommands against one task in a fresh state dir.
 type planCLI struct {
 	t    *testing.T
 	cfg  Config
-	bead Bead
+	task Task
 }
 
 func newPlanCLI(t *testing.T, labels ...string) *planCLI {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	return &planCLI{t: t, cfg: strictGateConfig(), bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: labels}}
+	return &planCLI{t: t, cfg: strictGateConfig(), task: Task{ID: "b-1", Status: StatusInProgress, Labels: labels}}
 }
 
 func (c *planCLI) run(by string, ttl time.Duration, args ...string) (string, error) {
 	var out strings.Builder
-	show := func(id string) (Bead, error) {
-		if id != c.bead.ID {
-			return Bead{}, errors.New("no bead " + id)
+	show := func(id string) (Task, error) {
+		if id != c.task.ID {
+			return Task{}, errors.New("no task " + id)
 		}
-		return c.bead, nil
+		return c.task, nil
 	}
 	err := planCmd(c.cfg, show, args, by, ttl, nil, &out)
 	return out.String(), err
@@ -229,7 +229,7 @@ func TestPlanCheckLevelBoundary(t *testing.T) {
 	if !strings.Contains(out, "class 4") || !strings.Contains(out, "approved by the dial (level 4)") {
 		t.Errorf("output:\n%s", out)
 	}
-	c.bead.Labels = []string{"autonomy:3"}
+	c.task.Labels = []string{"autonomy:3"}
 	out, err = c.run("worker", 0, "check", c.file(mergePlan("b-1")))
 	if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 4, above b-1's level 3") {
 		t.Errorf("merge at 3: %v", err)
@@ -240,13 +240,13 @@ func TestPlanCheckLevelBoundary(t *testing.T) {
 	}
 	// The plan's class is its highest step's: an opaque step makes it 9,
 	// which no standing level reaches.
-	c.bead.Labels = []string{"autonomy:7"}
+	c.task.Labels = []string{"autonomy:7"}
 	two := `{"bead":"b-1","steps":[` + strings.TrimSuffix(strings.SplitN(mergePlan("b-1"), `"steps": [`, 2)[1], "]}") + `,{"op":"opaque","text":"kubectl delete ns x"}]}`
 	if _, err := c.run("worker", 0, "check", c.file(two)); err == nil || !strings.Contains(err.Error(), "class 9") {
 		t.Errorf("merge + opaque at 7: %v", err)
 	}
-	// A closed bead approves nothing.
-	c.bead.Status = StatusClosed
+	// A closed task approves nothing.
+	c.task.Status = StatusClosed
 	if _, err := c.run("worker", 0, "check", c.file(mergePlan("b-1"))); err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Errorf("closed: %v", err)
 	}
@@ -277,7 +277,7 @@ func TestPlanCheckJournalsAndStores(t *testing.T) {
 	}
 	// Stored under its digest, and found again by a prefix.
 	p, d, err := loadPlan(digest[:10])
-	if err != nil || d != digest || p.Bead != "b-1" {
+	if err != nil || d != digest || p.Task != "b-1" {
 		t.Errorf("loadPlan: %v %s %+v", err, d, p)
 	}
 	// A plan file edited after it was stored no longer loads.
@@ -295,7 +295,7 @@ func TestPlanCheckBudget(t *testing.T) {
 	c := newPlanCLI(t, "autonomy:4")
 	c.cfg.Autonomy.Budget.Steps = 2
 	for range 2 {
-		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Bead: "b-1", Class: 2}); err != nil {
+		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Task: "b-1", Class: 2}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -373,9 +373,9 @@ func TestV2AuthC_PlanMaterializationAndManualDigestApproveRefused(t *testing.T) 
 	// approved by digest alone.
 	step := Step{Op: "github.pr.merge", Target: "github:example/service-api#88", Pre: map[string]string{"head_sha": sha}}
 	good := Plan{
-		Bead: "work-0142",
+		Task: "work-0142",
 		Authority: &PlanAuthorityBinding{
-			BeadIncarnation: 1,
+			TaskIncarnation: 1,
 			ChildInstanceID: "child-plan-1",
 			DecisionID:      "dec-3e4f5a6b7c8d",
 			DecisionRev:     1,
@@ -396,8 +396,8 @@ func TestV2AuthC_PlanMaterializationAndManualDigestApproveRefused(t *testing.T) 
 	if err := storePlan(good, dig); err != nil {
 		t.Fatal(err)
 	}
-	_, err = approvePlan(defaultConfig(), func(string) (Bead, error) {
-		return Bead{ID: "work-0142", Status: StatusInProgress}, nil
+	_, err = approvePlan(defaultConfig(), func(string) (Task, error) {
+		return Task{ID: "work-0142", Status: StatusInProgress}, nil
 	}, dig, "TJ", time.Hour, "", base)
 	if !errors.As(err, &perr) || perr.Code != protocol.CodeNotAuthorized {
 		t.Fatalf("manual digest approve on derived plan expected 403 not_authorized, got %v", err)

@@ -14,7 +14,7 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-func TestBeadsEnvPinsDirAndStripsEnvelope(t *testing.T) {
+func TestTasksEnvPinsDirAndStripsEnvelope(t *testing.T) {
 	in := []string{
 		"PATH=/usr/bin",
 		"BEADS_DIR=/wrong/.beads",
@@ -24,17 +24,17 @@ func TestBeadsEnvPinsDirAndStripsEnvelope(t *testing.T) {
 		"HOME=/home/example",
 	}
 
-	got := beadsEnv(in, "/configured/.beads", "")
+	got := tasksEnv(in, "/configured/.beads", "")
 	want := []string{
 		"PATH=/usr/bin",
 		"HOME=/home/example",
 		"BEADS_DIR=/configured/.beads",
 	}
 	if !slices.Equal(got, want) {
-		t.Errorf("beadsEnv pinned = %q, want %q", got, want)
+		t.Errorf("tasksEnv pinned = %q, want %q", got, want)
 	}
 
-	gotActor := beadsEnv(in, "/configured/.beads", "worker")
+	gotActor := tasksEnv(in, "/configured/.beads", "worker")
 	wantActor := []string{
 		"PATH=/usr/bin",
 		"HOME=/home/example",
@@ -42,15 +42,15 @@ func TestBeadsEnvPinsDirAndStripsEnvelope(t *testing.T) {
 		"BEADS_ACTOR=worker",
 	}
 	if !slices.Equal(gotActor, wantActor) {
-		t.Errorf("beadsEnv pinned+actor = %q, want %q", gotActor, wantActor)
+		t.Errorf("tasksEnv pinned+actor = %q, want %q", gotActor, wantActor)
 	}
 
-	gotDefault := beadsEnv(in, "", "")
+	gotDefault := tasksEnv(in, "", "")
 	if slices.Contains(gotDefault, "BD_JSON_ENVELOPE=1") {
-		t.Errorf("beadsEnv unpinned kept BD_JSON_ENVELOPE: %q", gotDefault)
+		t.Errorf("tasksEnv unpinned kept BD_JSON_ENVELOPE: %q", gotDefault)
 	}
 	if !slices.Contains(gotDefault, "BEADS_DIR=/wrong/.beads") {
-		t.Errorf("beadsEnv unpinned dropped BEADS_DIR: %q", gotDefault)
+		t.Errorf("tasksEnv unpinned dropped BEADS_DIR: %q", gotDefault)
 	}
 }
 
@@ -77,7 +77,7 @@ func TestShowCmdJSONAndText(t *testing.T) {
 	updated := time.Date(2026, 11, 21, 15, 30, 0, 0, time.UTC)
 	closed := time.Date(2026, 11, 21, 16, 0, 0, 0, time.UTC)
 
-	sample := Bead{
+	sample := Task{
 		ID:          "task-42",
 		Title:       "Add workspace read wrappers",
 		Status:      StatusClosed,
@@ -86,7 +86,7 @@ func TestShowCmdJSONAndText(t *testing.T) {
 		Assignee:    "alice",
 		Parent:      "task-1",
 		Labels:      []string{"cli", "read-only"},
-		Description: "Read a bead and a memory without cwd dependence.",
+		Description: "Read a task and a memory without cwd dependence.",
 		Notes:       "n1\nn2\nn3\nn4\nn5\nn6\n\nn7",
 		CreatedAt:   created,
 		UpdatedAt:   updated,
@@ -98,9 +98,9 @@ func TestShowCmdJSONAndText(t *testing.T) {
 		},
 	}
 
-	stub := func(id string) (Bead, error) {
+	stub := func(id string) (Task, error) {
 		if id != sample.ID {
-			return Bead{}, errors.New("unexpected id: " + id)
+			return Task{}, errors.New("unexpected id: " + id)
 		}
 		return sample, nil
 	}
@@ -131,9 +131,9 @@ func TestShowCmdJSONAndText(t *testing.T) {
 		t.Errorf("dependencies = %+v, want %+v", got.Dependencies, wantDeps)
 	}
 
-	// An open bead omits zero closed_at and empty close_reason.
-	openStub := func(id string) (Bead, error) {
-		return Bead{ID: id, Title: "Open task", Status: StatusOpen, Priority: 0}, nil
+	// An open task omits zero closed_at and empty close_reason.
+	openStub := func(id string) (Task, error) {
+		return Task{ID: id, Title: "Open task", Status: StatusOpen, Priority: 0}, nil
 	}
 	var openBuf bytes.Buffer
 	if err := showCmd(openStub, []string{"task-0"}, true, &openBuf); err != nil {
@@ -144,10 +144,10 @@ func TestShowCmdJSONAndText(t *testing.T) {
 		t.Fatalf("open json: %v", err)
 	}
 	if _, hasClosedAt := raw["closed_at"]; hasClosedAt {
-		t.Errorf("open bead emitted closed_at: %s", openBuf.String())
+		t.Errorf("open task emitted closed_at: %s", openBuf.String())
 	}
 	if raw["priority"] != float64(0) {
-		t.Errorf("open bead priority = %v, want 0", raw["priority"])
+		t.Errorf("open task priority = %v, want 0", raw["priority"])
 	}
 
 	// Text mode includes key metadata, description, dependencies, and notes.
@@ -160,7 +160,7 @@ func TestShowCmdJSONAndText(t *testing.T) {
 		"task-42 · closed · P2 · task · assignee alice · parent task-1 · labels cli, read-only",
 		"Add workspace read wrappers",
 		"Close reason:\nShipped and verified.",
-		"Description:\nRead a bead and a memory without cwd dependence.",
+		"Description:\nRead a task and a memory without cwd dependence.",
 		"- task-1 (discovered-from)",
 		"- n7",
 	} {
@@ -171,9 +171,9 @@ func TestShowCmdJSONAndText(t *testing.T) {
 
 	// Bad invocations never call show.
 	called := false
-	never := func(string) (Bead, error) {
+	never := func(string) (Task, error) {
 		called = true
-		return Bead{}, nil
+		return Task{}, nil
 	}
 	for _, args := range [][]string{nil, {""}, {"   "}, {"task-1", "task-2"}} {
 		if err := showCmd(never, args, false, &bytes.Buffer{}); err == nil {
@@ -266,17 +266,17 @@ func TestShowAndMemoryResolveWorkspaceFromUnrelatedCWD(t *testing.T) {
 	stateDir := filepath.Join(tmp, "state")
 	binDir := filepath.Join(tmp, "bin")
 	repoDir := filepath.Join(tmp, "repo")
-	beadsDir := filepath.Join(tmp, "configured-beads")
+	tasksDir := filepath.Join(tmp, "configured-beads")
 	otherDir := filepath.Join(tmp, "unrelated-cwd")
 	logFile := filepath.Join(tmp, "bd-invocations.jsonl")
 
-	for _, d := range []string{cfgDir, stateDir, binDir, repoDir, beadsDir, filepath.Join(otherDir, ".beads")} {
+	for _, d := range []string{cfgDir, stateDir, binDir, repoDir, tasksDir, filepath.Join(otherDir, ".beads")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	writeFile(t, filepath.Join(cfgDir, "config.toml"),
-		"repo = "+jsonString(repoDir)+"\nbeads_dir = "+jsonString(beadsDir)+"\n", 0o644)
+		"repo = "+jsonString(repoDir)+"\nbeads_dir = "+jsonString(tasksDir)+"\n", 0o644)
 
 	// Fake bd logs every invocation's argv and relevant env, enforces --readonly,
 	// rejects any write subcommand, and returns realistic JSON for show/recall.
@@ -307,7 +307,7 @@ case "$1" in
 [
   {
     "id": "task-100",
-    "title": "Sample bead from configured workspace",
+    "title": "Sample task from configured workspace",
     "status": "in_progress",
     "priority": 2,
     "issue_type": "task",
@@ -326,7 +326,7 @@ JSON
         exit 0
         ;;
       db-broken)
-        echo "Error: no beads database found" >&2
+        echo "Error: no tasks database found" >&2
         exit 1
         ;;
       *)
@@ -358,7 +358,7 @@ JSON
         exit 0
         ;;
       db-broken)
-        echo "Error: no beads database found" >&2
+        echo "Error: no tasks database found" >&2
         exit 1
         ;;
       *)
@@ -396,7 +396,7 @@ esac
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	rb := cfg.readBeads()
+	rb := cfg.readTasks()
 
 	// 1. show --json from unrelated cwd resolves configured workspace and matches bd show fields.
 	var showBuf bytes.Buffer
@@ -407,7 +407,7 @@ esac
 	if err := json.Unmarshal(showBuf.Bytes(), &gotShow); err != nil {
 		t.Fatalf("unmarshal show --json: %v", err)
 	}
-	if gotShow.ID != "task-100" || gotShow.Title != "Sample bead from configured workspace" || gotShow.Status != StatusInProgress {
+	if gotShow.ID != "task-100" || gotShow.Title != "Sample task from configured workspace" || gotShow.Status != StatusInProgress {
 		t.Errorf("show --json fields = %+v", gotShow)
 	}
 	if !slices.Equal(gotShow.NotesTail, []string{"first note", "second note"}) {
@@ -417,11 +417,11 @@ esac
 		t.Errorf("show --json dependencies = %+v", gotShow.Dependencies)
 	}
 
-	// 2. Missing bead returns clean errBeadNotFound; DB failure does not.
-	if err := showCmd(rb.Show, []string{"missing-bead"}, true, &bytes.Buffer{}); !errors.Is(err, errBeadNotFound) {
-		t.Errorf("missing bead err = %v, want errBeadNotFound", err)
+	// 2. Missing task returns clean errTaskNotFound; DB failure does not.
+	if err := showCmd(rb.Show, []string{"missing-bead"}, true, &bytes.Buffer{}); !errors.Is(err, errTaskNotFound) {
+		t.Errorf("missing task err = %v, want errTaskNotFound", err)
 	}
-	if err := showCmd(rb.Show, []string{"db-broken"}, true, &bytes.Buffer{}); err == nil || errors.Is(err, errBeadNotFound) || !strings.Contains(err.Error(), "no beads database found") {
+	if err := showCmd(rb.Show, []string{"db-broken"}, true, &bytes.Buffer{}); err == nil || errors.Is(err, errTaskNotFound) || !strings.Contains(err.Error(), "no tasks database found") {
 		t.Errorf("db-broken show err = %v, want underlying db error", err)
 	}
 
@@ -436,17 +436,17 @@ esac
 	if err := memoryCmd(rb.Recall, []string{"get", "absent-key"}, false, &bytes.Buffer{}); !errors.Is(err, errMemoryNotFound) {
 		t.Errorf("absent memory err = %v, want errMemoryNotFound", err)
 	}
-	if err := memoryCmd(rb.Recall, []string{"get", "db-broken"}, false, &bytes.Buffer{}); err == nil || errors.Is(err, errMemoryNotFound) || !strings.Contains(err.Error(), "no beads database found") {
+	if err := memoryCmd(rb.Recall, []string{"get", "db-broken"}, false, &bytes.Buffer{}); err == nil || errors.Is(err, errMemoryNotFound) || !strings.Contains(err.Error(), "no tasks database found") {
 		t.Errorf("db-broken recall err = %v, want underlying db error", err)
 	}
 
 	// 4. Full run() dispatch accepts interspersed flags, resolves default repo/.beads,
 	// writes expected stdout, and rejects non-read memory subcommands.
-	if got := (Config{Repo: "/example/repo"}).beadsDir(); got != filepath.Join("/example/repo", ".beads") {
-		t.Errorf("beadsDir default = %q", got)
+	if got := (Config{Repo: "/example/repo"}).tasksDir(); got != filepath.Join("/example/repo", ".beads") {
+		t.Errorf("tasksDir default = %q", got)
 	}
-	if got := (Config{Repo: "/example/repo", BeadsDir: "/custom/beads"}).beadsDir(); got != "/custom/beads" {
-		t.Errorf("beadsDir explicit = %q", got)
+	if got := (Config{Repo: "/example/repo", TasksDir: "/custom/beads"}).tasksDir(); got != "/custom/beads" {
+		t.Errorf("tasksDir explicit = %q", got)
 	}
 	runOut := captureStdout(t, func() {
 		if err := run([]string{"show", "task-100", "--json"}); err != nil {
@@ -484,8 +484,8 @@ esac
 			t.Fatalf("line %d malformed: %q", i, line)
 		}
 		gotDir, gotDB, gotEnv, gotArgs := parts[0], parts[1], parts[2], parts[3]
-		if gotDir != beadsDir {
-			t.Errorf("call %d BEADS_DIR = %q, want %q", i, gotDir, beadsDir)
+		if gotDir != tasksDir {
+			t.Errorf("call %d BEADS_DIR = %q, want %q", i, gotDir, tasksDir)
 		}
 		if gotDB != "" {
 			t.Errorf("call %d BEADS_DB = %q, want scrubbed", i, gotDB)

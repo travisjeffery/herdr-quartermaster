@@ -35,7 +35,7 @@ func TestNeedsMeGateDecidesTheDesk(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			b := Bead{ID: "b-1", Status: StatusNeedsMe, Notes: tc.notes}
+			b := Task{ID: "b-1", Status: StatusNeedsMe, Notes: tc.notes}
 			g, reason, detail := evaluateNeedsMeGate(cfg, b, maxClass)
 			if reason != tc.reason || detail != tc.detail || (g == nil) != (tc.reason != "") {
 				t.Fatalf("evaluateNeedsMeGate = %+v, %q, %q; want %q, %q", g, reason, detail, tc.reason, tc.detail)

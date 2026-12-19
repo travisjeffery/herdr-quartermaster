@@ -56,14 +56,14 @@ func deskViewFixture(t *testing.T) (Config, deskContextInput) {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := Config{CoordinatorName: "quartermaster", CoordinatorAgent: "pi", CoordinatorMode: coordinatorModeDelegated, Operator: "tj"}
-	inboxFixture(t, Event{Bead: "task-raw", Kind: EventMerged, At: t0, Summary: "RAW-INBOX-SUMMARY"})
+	inboxFixture(t, Event{Task: "task-raw", Kind: EventMerged, At: t0, Summary: "RAW-INBOX-SUMMARY"})
 	class9, class7, rec := 9, 7, 2
 	for _, e := range []DeskEvent{
-		{Kind: DeskDecisionNeeded, Bead: "task-one", Key: "prompt|task-one|h1", Reason: deskReasonClassifierDenial, Class: &class9,
+		{Kind: DeskDecisionNeeded, Task: "task-one", Key: "prompt|task-one|h1", Reason: deskReasonClassifierDenial, Class: &class9,
 			Question: "Allow rm -rf build?", Options: []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}}, ExpectHash: "h1", At: t0},
-		{Kind: DeskDecisionNeeded, Bead: "task-two", Key: "needs_me|task-two|fp", Reason: needsMeGateRunCommand, Class: &class7,
+		{Kind: DeskDecisionNeeded, Task: "task-two", Key: "needs_me|task-two|fp", Reason: needsMeGateRunCommand, Class: &class7,
 			Question: "RUN: make deploy", Recommendation: &rec, At: t0.Add(time.Second)},
-		{Kind: DeskDecisionNeeded, Bead: "task-three", Key: "alert|task-three|111-task-three-breaker.json", Reason: string(EventBreaker),
+		{Kind: DeskDecisionNeeded, Task: "task-three", Key: "alert|task-three|111-task-three-breaker.json", Reason: string(EventBreaker),
 			Question: "Breaker tripped", Source: &DeskEventSource{File: "111-task-three-breaker.json", Kind: EventBreaker, At: t0}, At: t0.Add(2 * time.Second)},
 	} {
 		if _, err := writeDeskEvent(e); err != nil {
@@ -71,7 +71,7 @@ func deskViewFixture(t *testing.T) (Config, deskContextInput) {
 		}
 	}
 	open, _ := CreateDelegation(DelegationRequest{Goal: "open work"}, t0)
-	finished, _ := CreateDelegation(DelegationRequest{Goal: "finished work", Bead: "task-two"}, t0)
+	finished, _ := CreateDelegation(DelegationRequest{Goal: "finished work", Task: "task-two"}, t0)
 	acked, _ := CreateDelegation(DelegationRequest{Goal: "old acknowledged work"}, t0)
 	for _, d := range []Delegation{finished, acked} {
 		if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationBlocked, Summary: "no access", Error: "403"}, t0.Add(time.Minute), func(d Delegation) error {
@@ -97,7 +97,7 @@ func deskViewFixture(t *testing.T) (Config, deskContextInput) {
 	_ = open
 	threads := []Thread{
 		needsMeThread("task-two", "RUN: make deploy").derive(),
-		(Thread{Bead: Bead{ID: "task-four", Status: StatusInProgress}, Agent: &Agent{Name: "task-four", Status: "working"}}).derive(),
+		(Thread{Task: Task{ID: "task-four", Status: StatusInProgress}, Agent: &Agent{Name: "task-four", Status: "working"}}).derive(),
 	}
 	return cfg, deskContextInput{
 		events:        events,
@@ -275,8 +275,8 @@ func TestDeskContextCmd(t *testing.T) {
 	cfg := tk.cfg
 	cfg.CoordinatorMode = coordinatorModeDelegated
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"needs_me","notes":"RUN: make deploy"}]`)
-	inboxFixture(t, Event{Bead: "task-one", Kind: EventNeedsYou, At: t0, Summary: "RAW-INBOX-SUMMARY"})
-	if _, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-one", Key: "needs_me|task-one|fp", Reason: needsMeGateRunCommand, Question: "RUN: make deploy", At: t0}); err != nil {
+	inboxFixture(t, Event{Task: "task-one", Kind: EventNeedsYou, At: t0, Summary: "RAW-INBOX-SUMMARY"})
+	if _, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "task-one", Key: "needs_me|task-one|fp", Reason: needsMeGateRunCommand, Question: "RUN: make deploy", At: t0}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := CreateDelegation(DelegationRequest{Goal: "check the fleet"}, t0); err != nil {
@@ -302,9 +302,9 @@ func TestDeskGuide(t *testing.T) {
 		"Layer 2, quartermaster-exec",
 		"Needs Your Decision, Delegations, Fleet Snapshot",
 		"never answer one on your own",
-		"quartermaster answer <bead> <choice> --expect <hash> [--question] --by tj",
+		"quartermaster answer <task> <choice> --expect <hash> [--question] --by tj",
 		"quartermaster autonomy level",
-		"quartermaster close <bead>",
+		"quartermaster close <task>",
 		"quartermaster desk ask \"<goal>\" --wait [--bead <id>] [--key <k>]",
 		"on exit 6 run `quartermaster desk wait <id>`",
 		"No sleep or status loops.",
@@ -327,7 +327,7 @@ func TestDeskGuide(t *testing.T) {
 			t.Errorf("desk guide still references legacy %q", legacy)
 		}
 	}
-	if strings.Contains(g, "quartermaster inbox done <file>") || strings.Contains(g, "quartermaster dispatch <bead>") || !strings.Contains(g, "never run `quartermaster inbox done`") {
+	if strings.Contains(g, "quartermaster inbox done <file>") || strings.Contains(g, "quartermaster dispatch <task>") || !strings.Contains(g, "never run `quartermaster inbox done`") {
 		t.Error("the desk guide teaches inbox or dispatch work")
 	}
 	if strings.Contains(g, "quartermaster coordinator ask") || strings.Contains(g, "quartermaster coordinator status") {
@@ -372,7 +372,7 @@ func TestCoordinatorGuideLayer2Section(t *testing.T) {
 // keeps delegation results, and wakes no desk session.
 func TestSyncDeskEventsDirectRetires(t *testing.T) {
 	tk, _, dir := inboxTickerFixture(t)
-	if _, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-one", Key: "needs_me|task-one|fp", At: t0}); err != nil {
+	if _, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "task-one", Key: "needs_me|task-one|fp", At: t0}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := writeDeskEvent(DeskEvent{Kind: DeskDelegationDone, DelegationID: "dlg-0123456789ab", At: t0}); err != nil {

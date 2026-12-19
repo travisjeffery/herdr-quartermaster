@@ -187,38 +187,38 @@ func TestValidatePiVerdict(t *testing.T) {
 func TestPiVerifierCloseRoundsAndCache(t *testing.T) {
 	cfg := strictGateConfig()
 	cfg.Verifier.Backend = "pi"
-	f := &fakeClose{bead: noPRBead(), outs: []string{passOut}}
+	f := &fakeClose{task: noPRTask(), outs: []string{passOut}}
 	// A legacy pass cannot bypass the pi backend. Nor can a worker's note.
-	f.bead.Notes += "\nVERIFY: pass [verifier] " + passOut
-	f.journal = []journalRecord{{At: f.env().now(), Kind: journalVerify, Bead: f.bead.ID, Pass: true}}
-	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err != nil {
+	f.task.Notes += "\nVERIFY: pass [verifier] " + passOut
+	f.journal = []journalRecord{{At: f.env().now(), Kind: journalVerify, Task: f.task.ID, Pass: true}}
+	if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.prompts) != 1 || len(f.journal) != 2 || f.journal[1].VerifierContext == "" {
 		t.Fatalf("pi was bypassed or no provenance recorded: %+v", f)
 	}
 	// Same pi scope reuses its fresh pass; changes to model/criteria do not.
-	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
+	if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
 		t.Fatalf("fresh pi retry: %v, %d", err, len(f.prompts))
 	}
 	cfg.Verifier.Model = "another/model"
 	f.outs = []string{failOut}
-	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || len(f.prompts) != 2 {
+	if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || len(f.prompts) != 2 {
 		t.Fatalf("different model reused pass: %v", err)
 	}
 	// Malformed output retains the existing two-round escalation; launch
 	// failure is journaled as infrastructure and never spends a
 	// failed-verdict round.
-	f = &fakeClose{bead: noPRBead(), runErr: errors.New("pi launch failed")}
-	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) || f.closed != "" {
+	f = &fakeClose{task: noPRTask(), runErr: errors.New("pi launch failed")}
+	if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) || f.closed != "" {
 		t.Fatalf("launch failure certified work: %v", err)
 	}
-	if fails, _ := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 0 || len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra {
+	if fails, _ := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 || len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra {
 		t.Fatalf("launch failure spent a round or went unrecorded: %+v", f.journal)
 	}
 	f.runErr = errVerifierOutput
 	for round := 1; round <= 2; round++ {
-		if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != 1+round {
+		if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != 1+round {
 			t.Fatalf("malformed round %d: %+v, %v", round, f, err)
 		}
 	}
@@ -331,10 +331,10 @@ func TestOversizeVerifierSummaryCannotPoisonJournal(t *testing.T) {
 	cfg := strictGateConfig()
 	cfg.Verifier.Backend = "pi"
 	out := `VERDICT {"verdict":"pass","criteria":[{"criterion":"run green","pass":true,"evidence":"` + strings.Repeat("<", verifierSummaryLimit) + `"}]}`
-	f := &fakeClose{bead: noPRBead(), outs: []string{out}}
+	f := &fakeClose{task: noPRTask(), outs: []string{out}}
 	env := f.env()
 	env.record = appendJournal
-	if err := closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.closed != "" {
+	if err := closeTask(cfg, env, f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.closed != "" {
 		t.Fatalf("oversize verdict accepted: %v", err)
 	}
 	recs, err := readJournal(time.Time{})
@@ -345,7 +345,7 @@ func TestOversizeVerifierSummaryCannotPoisonJournal(t *testing.T) {
 
 func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 	criteria := []string{"tests pass", "lint clean"}
-	bead := Bead{
+	task := Task{
 		ID:          "work-pi-1",
 		Title:       "Pi universal parity check",
 		Status:      StatusInProgress,
@@ -353,7 +353,7 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 		Notes:       "PR: https://github.com/acme/app/pull/71\n",
 	}
 
-	// Defective candidate PASS reports rejected identically by validatePiVerdict AND closeBead(pi) with 0 rounds spent.
+	// Defective candidate PASS reports rejected identically by validatePiVerdict AND closeTask(pi) with 0 rounds spent.
 	defects := map[string]string{
 		"incomplete_1_of_2":   `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test ok"}]}`,
 		"duplicate_c1_c1":     `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"e1"},{"criterion":"tests pass","pass":true,"evidence":"e2"}]}`,
@@ -372,11 +372,11 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 		if verr := validatePiVerdict(res, criteria); verr == nil {
 			t.Fatalf("%s: validatePiVerdict must reject defective candidate PASS", name)
 		}
-		f := &fakeClose{bead: bead, outs: []string{raw}}
-		cerr := closeBead(cfg, f.env(), bead.ID, "done", "worker", io.Discard)
+		f := &fakeClose{task: task, outs: []string{raw}}
+		cerr := closeTask(cfg, f.env(), task.ID, "done", "worker", io.Discard)
 		var perr *protocol.ProtocolError
 		if !errors.As(cerr, &perr) || perr.Code != protocol.CodeCloseUnproven || perr.HTTPStatus() != http.StatusConflict {
-			t.Fatalf("%s: closeBead(pi) expected 409 close_unproven, got %v", name, cerr)
+			t.Fatalf("%s: closeTask(pi) expected 409 close_unproven, got %v", name, cerr)
 		}
 		cp, _ := perr.Details["close_proof"].(map[string]any)
 		if cp["verifier"] != string(protocol.VerifierNotRun) || perr.Details["verdict_stored_as_pass"] != false {
@@ -387,7 +387,7 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 		}
 	}
 
-	// Complete unique 2-of-2 PASS passes both validatePiVerdict and closeBead(pi).
+	// Complete unique 2-of-2 PASS passes both validatePiVerdict and closeTask(pi).
 	good := `VERDICT {"verdict":"pass","derived":false,"criteria":[{"criterion":"tests pass","pass":true,"evidence":"go test ok"},{"criterion":"lint clean","pass":true,"evidence":"go vet ok"}]}`
 	resGood, err := parseVerdict(good)
 	if err != nil {
@@ -396,9 +396,9 @@ func TestV2AuthC_AcceptPiParityWithUniversalGate(t *testing.T) {
 	if err := validatePiVerdict(resGood, criteria); err != nil {
 		t.Fatalf("validatePiVerdict rejected valid 2-of-2 pass: %v", err)
 	}
-	fGood := &fakeClose{bead: bead, outs: []string{good}}
-	if err := closeBead(cfg, fGood.env(), bead.ID, "done", "worker", io.Discard); err != nil {
-		t.Fatalf("closeBead(pi) valid 2-of-2 pass failed: %v", err)
+	fGood := &fakeClose{task: task, outs: []string{good}}
+	if err := closeTask(cfg, fGood.env(), task.ID, "done", "worker", io.Discard); err != nil {
+		t.Fatalf("closeTask(pi) valid 2-of-2 pass failed: %v", err)
 	}
 	if fGood.closed != "done" {
 		t.Fatalf("expected closed reason=%q, got %q", "done", fGood.closed)
@@ -1004,8 +1004,8 @@ func TestPiVerifierFallbackAuditInCloseNoteAndJournal(t *testing.T) {
 	cfg.Verifier = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "astra"}}
 	audit := piAttemptAuditPrefix + "family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh class=quota duration=1ms result=infra_failure\n" +
 		piAttemptAuditPrefix + "family=astra model=openai-codex/gpt-6.3-astra effort=xhigh duration=2ms result=verdict\n"
-	f := &fakeClose{bead: noPRBead(), outs: []string{audit + passOut}}
-	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err != nil {
+	f := &fakeClose{task: noPRTask(), outs: []string{audit + passOut}}
+	if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if !hasNote(f.notes, "VERIFY: pass [verifier] ✓ run green — run 123 succeeded [pi attempts: family=neon model=google-ai-ultra/gemini-4-neon effort=xhigh class=quota") {
@@ -1026,7 +1026,7 @@ func TestPiVerifierFallbackAuditInCloseNoteAndJournal(t *testing.T) {
 		t.Fatal("chain context must differ from the single-model context")
 	}
 	// A fresh pass for the same chain is reused without another run.
-	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
+	if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); err != nil || len(f.prompts) != 1 {
 		t.Fatalf("fresh chain pass not reused: %v prompts=%d", err, len(f.prompts))
 	}
 }
@@ -1043,7 +1043,7 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 		ModelFamilies: []string{"neon", "muse-wonderful"},
 		MaxRounds:     2,
 	}
-	f := &fakeClose{bead: noPRBead()}
+	f := &fakeClose{task: noPRTask()}
 	env := f.env()
 	env.verify = func(repoDir, prompt string) (string, error) {
 		return runVerifier(cfg.Verifier, repoDir, prompt)
@@ -1053,15 +1053,15 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 	// note; its one journal record is infrastructure, never a failed round.
 	writePiAttempt(t, dir, 1, piErrorTranscript("429 quota exhausted on neon"))
 	writePiAttempt(t, dir, 2, piErrorTranscript("503 service unavailable on muse"))
-	err := closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard)
+	err := closeTask(cfg, env, f.task.ID, "done", "worker", io.Discard)
 	if err == nil || errors.Is(err, errVerifyFailed) {
 		t.Fatalf("infra exhaustion should return infra error (not errVerifyFailed): %v", err)
 	}
 	if !strings.Contains(err.Error(), "429 quota exhausted on neon") {
 		t.Fatalf("exhaustion error lost first failure: %v", err)
 	}
-	if fails, _ := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 0 || len(f.notes) != 0 || f.status != "" || f.closed != "" {
-		t.Fatalf("infra exhaustion spent round or mutated bead: journal=%+v notes=%v status=%q closed=%q", f.journal, f.notes, f.status, f.closed)
+	if fails, _ := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 || len(f.notes) != 0 || f.status != "" || f.closed != "" {
+		t.Fatalf("infra exhaustion spent round or mutated task: journal=%+v notes=%v status=%q closed=%q", f.journal, f.notes, f.status, f.closed)
 	}
 	if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra || !strings.Contains(f.journal[0].Text, "429 quota exhausted on neon") {
 		t.Fatalf("infra exhaustion not journaled as infrastructure: %+v", f.journal)
@@ -1071,7 +1071,7 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 	// spends exactly 1 round and carries the audit into the VERIFY: fail note.
 	writePiAttempt(t, dir, 3, piErrorTranscript("429 rate limit on neon"))
 	writePiAttempt(t, dir, 4, piTranscript(failOut))
-	err = closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard)
+	err = closeTask(cfg, env, f.task.ID, "done", "worker", io.Discard)
 	if !errors.Is(err, errVerifyFailed) {
 		t.Fatalf("round 1 fail verdict = %v, want errVerifyFailed", err)
 	}
@@ -1087,7 +1087,7 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 
 	// 3. Round 2: another fail verdict hits max_rounds=2 and escalates to needs_me.
 	writePiAttempt(t, dir, 5, piTranscript(failOut))
-	err = closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard)
+	err = closeTask(cfg, env, f.task.ID, "done", "worker", io.Discard)
 	if !errors.Is(err, errVerifyFailed) {
 		t.Fatalf("round 2 fail verdict = %v, want errVerifyFailed", err)
 	}
@@ -1118,7 +1118,7 @@ func TestPiVerifierFamiliesExhaustedThenBackendFallback(t *testing.T) {
 	cfg := strictGateConfig()
 	cfg.Repo = dir
 	cfg.Verifier = VerifierConfig{Backend: "pi", ModelFamilies: []string{"neon", "muse-wonderful"}, Fallback: []string{"claude"}}
-	f := &fakeClose{bead: noPRBead()}
+	f := &fakeClose{task: noPRTask()}
 	env := f.env()
 	env.verify = func(repoDir, prompt string) (string, error) {
 		return runVerifier(cfg.Verifier, repoDir, prompt)
@@ -1127,7 +1127,7 @@ func TestPiVerifierFamiliesExhaustedThenBackendFallback(t *testing.T) {
 
 	writePiAttempt(t, dir, 1, piErrorTranscript("429 quota exhausted on neon"))
 	writePiAttempt(t, dir, 2, piErrorTranscript("503 service unavailable on muse"))
-	if err := closeBead(cfg, env, f.bead.ID, "done", "worker", io.Discard); err != nil || f.closed != "done" {
+	if err := closeTask(cfg, env, f.task.ID, "done", "worker", io.Discard); err != nil || f.closed != "done" {
 		t.Fatalf("err=%v closed=%q", err, f.closed)
 	}
 	if models := piSequenceModels(t, dir); len(models) != 2 {

@@ -15,7 +15,7 @@ func TestTaskAndDependencyWireParity(t *testing.T) {
 	now := time.Date(2026, 5, 1, 12, 30, 0, 0, time.UTC)
 
 	// Verify list-style {depends_on_id, type} and show-style {id, dependency_type}
-	// both decode into store.Dependency identically to beads.go.
+	// both decode into store.Dependency identically to tasks.go.
 	raw := `{
 		"id": "task-101.2",
 		"title": "Wire parity check",
@@ -62,7 +62,7 @@ func TestTaskAndDependencyWireParity(t *testing.T) {
 		t.Fatalf("unexpected ParentIDs: %v", parents)
 	}
 
-	// Re-marshal and verify extended zero fields are omitted so wire shape matches legacy Bead.
+	// Re-marshal and verify extended zero fields are omitted so wire shape matches legacy Task.
 	encoded, err := json.Marshal(task)
 	if err != nil {
 		t.Fatalf("marshal task: %v", err)
@@ -115,7 +115,7 @@ func TestEventCursorSecurityOrderAndConfidentiality(t *testing.T) {
 		t.Fatalf("rand key: %v", err)
 	}
 	now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	filter, err := (store.EventFilter{Kinds: []string{"run.*"}, Bead: "task-1"}).Validate()
+	filter, err := (store.EventFilter{Kinds: []string{"run.*"}, Task: "task-1"}).Validate()
 	if err != nil {
 		t.Fatalf("validate filter: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestEventCursorSecurityOrderAndConfidentiality(t *testing.T) {
 		PrincipalID:   "device:handheld-1",
 		RevocationGen: "gen-1",
 		Audience:      "device",
-		Bead:          "task-1",
+		Task:          "task-1",
 		Projection:    "minimal",
 		StreamKind:    store.CursorStreamEvents,
 		Sort:          "seq_asc",
@@ -209,7 +209,7 @@ func TestEventCursorSecurityOrderAndConfidentiality(t *testing.T) {
 		ID:      "ev-1",
 		Kind:    store.EventKindRunCreated,
 		At:      now,
-		Subject: store.EventSubject{Bead: "task-1"},
+		Subject: store.EventSubject{Task: "task-1"},
 	})
 	if se.Seq() != 42 {
 		t.Fatalf("ScopedEvent.Seq() = %d, want 42", se.Seq())
@@ -251,7 +251,7 @@ func TestFrictionSanitizationAndFingerprint(t *testing.T) {
 	rec1, _, err := store.PrepareFrictionRecord(store.FrictionInput{
 		Category: store.FrictionCategoryTooling,
 		Summary:  "go test timed out on PR #42 at 2026-06-01T10:00:00Z",
-		Bead:     "task-12",
+		Task:     "task-12",
 		Source:   "cli",
 	})
 	if err != nil {
@@ -260,7 +260,7 @@ func TestFrictionSanitizationAndFingerprint(t *testing.T) {
 	rec2, _, err := store.PrepareFrictionRecord(store.FrictionInput{
 		Category: store.FrictionCategoryTooling,
 		Summary:  "go test timed out on PR #99 at 2026-06-02T11:00:00Z",
-		Bead:     "task-88",
+		Task:     "task-88",
 		Source:   "cli",
 	})
 	if err != nil {
@@ -280,24 +280,24 @@ func TestFoldDelegationAndReconstructJob(t *testing.T) {
 		Version:   store.DelegationSchemaVersion,
 		ID:        "dlg-0123456789ab",
 		Goal:      "Ship interfaces",
-		Bead:      "task-5",
+		Task:      "task-5",
 		CreatedBy: "desk",
 		CreatedAt: t0,
 	}
 	res := &store.RunResult{
 		Outcome: store.RunStateDone,
 		Summary: "All checks green",
-		Beads:   []string{"task-5"},
+		Tasks:   []string{"task-5"},
 	}
 	amended := &store.RunResult{
 		Outcome: store.RunStateDone,
 		Summary: "All checks green (amended)",
-		Beads:   []string{"task-5", "task-6"},
+		Tasks:   []string{"task-5", "task-6"},
 	}
 	events := []store.DelegationEvent{
 		{At: t0, State: store.RunStateQueued, By: "desk"},
 		{At: t0.Add(time.Minute), State: store.RunStateRunning, By: "coord"},
-		{At: t0.Add(2 * time.Minute), State: store.RunStateDone, Summary: res.Summary, Beads: res.Beads, By: "coord", Result: res},
+		{At: t0.Add(2 * time.Minute), State: store.RunStateDone, Summary: res.Summary, Tasks: res.Tasks, By: "coord", Result: res},
 		// Stray post-terminal state transition must be ignored.
 		{At: t0.Add(3 * time.Minute), State: store.RunStateRunning, By: "broken"},
 		// Valid post-terminal amend and notified markers must apply.
@@ -308,8 +308,8 @@ func TestFoldDelegationAndReconstructJob(t *testing.T) {
 	if !d.Terminal || d.State != store.RunStateDone || !d.Notified {
 		t.Fatalf("unexpected folded delegation: %+v", d)
 	}
-	if d.Summary != "All checks green (amended)" || len(d.Beads) != 2 {
-		t.Fatalf("expected amended result, got summary=%q beads=%v", d.Summary, d.Beads)
+	if d.Summary != "All checks green (amended)" || len(d.Tasks) != 2 {
+		t.Fatalf("expected amended result, got summary=%q beads=%v", d.Summary, d.Tasks)
 	}
 	if d.FinishedAt == nil || !d.FinishedAt.Equal(t0.Add(2*time.Minute)) {
 		t.Fatalf("FinishedAt should remain original finish time, got %v", d.FinishedAt)
@@ -341,7 +341,7 @@ func TestFoldDelegationAndReconstructJob(t *testing.T) {
 	}
 	js.ID = id1
 	view := store.ReconstructJob(js, []store.JobEvent{
-		{At: t0, Kind: store.JobEventQueued, Bead: "task-5", Class: -1, Level: -1},
+		{At: t0, Kind: store.JobEventQueued, Task: "task-5", Class: -1, Level: -1},
 		{At: t0.Add(time.Second), Kind: store.JobEventClaimed, Class: 4, Level: 5},
 		{At: t0.Add(2 * time.Second), Kind: store.JobEventDone, Summary: "merged", Class: 4, Level: 5},
 	})
@@ -391,7 +391,7 @@ func TestSanitizeProtocolEventAndDeviceNotify(t *testing.T) {
 		Kind:     "notify.needs_me",
 		Audience: []string{"device", "device", "BAD AUDIENCE", "desk"},
 		Subject: store.EventSubject{
-			Bead: "\x1b[31mtask-1\x1b[0m",
+			Task: "\x1b[31mtask-1\x1b[0m",
 		},
 		Text: "Bearer secret_token_1234567890 https://host.ts.net/tap/tok-abc",
 		Data: json.RawMessage(`{"version":1,"event":"needs_me","at":"2026-06-01T10:00:00Z","title":"Need \u001b[31mhelp\u001b[0m","body":"tap: https://100.64.0.1:8080/tap/abc","inbox_url":"https://box.example.com/inbox"}`),
@@ -403,8 +403,8 @@ func TestSanitizeProtocolEventAndDeviceNotify(t *testing.T) {
 	if strings.Contains(clean.Text, "secret_token") || strings.Contains(clean.Text, "/tap/") {
 		t.Fatalf("expected Text redacted, got %q", clean.Text)
 	}
-	if clean.Subject.Bead != "task-1" {
-		t.Fatalf("expected ANSI stripped from Subject.Bead, got %q", clean.Subject.Bead)
+	if clean.Subject.Task != "task-1" {
+		t.Fatalf("expected ANSI stripped from Subject.Task, got %q", clean.Subject.Task)
 	}
 	if len(clean.Audience) != 2 || clean.Audience[0] != "device" || clean.Audience[1] != "desk" {
 		t.Fatalf("unexpected sanitized Audience: %v", clean.Audience)
@@ -447,7 +447,7 @@ func TestAmendRunResultInvariants(t *testing.T) {
 	base := store.RunResult{
 		Outcome: store.RunStateDone,
 		Summary: "Initial shipped summary",
-		Beads:   []string{"task-1"},
+		Tasks:   []string{"task-1"},
 		Changes: []store.RunChange{{Kind: "pr", URL: "https://example.com/pr/1", State: "open", Source: "asserted"}},
 		Artifacts: []store.RunArtifact{
 			{Path: "out.txt", SHA256: strings.Repeat("a", 64)},

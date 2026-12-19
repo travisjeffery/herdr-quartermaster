@@ -61,12 +61,12 @@ type queueItem struct {
 	// one (decision_batch.go); zero when it is not held.
 	heldUntil time.Time
 	summary   string
-	// search is the lowercased text the queue's '/' filter matches: the bead
+	// search is the lowercased text the queue's '/' filter matches: the task
 	// ID and title only, so a query narrows by what the card names.
 	search string
 }
 
-// buildQueueItems extracts every bead currently waiting on user input, sorted
+// buildQueueItems extracts every task currently waiting on user input, sorted
 // by urgency (live approval prompts, CRITICAL questions, structured decisions,
 // RUN commands, free-text questions), priority, and oldest-first age so no
 // decision starves. Snoozed non-prompt, non-CRITICAL items are hidden unless
@@ -85,7 +85,7 @@ func buildQueueItems(rows []boardRow, snoozes SnoozeState, now time.Time, includ
 		}
 		it := classifyQueueRow(r)
 		if it.kind != queueKindPrompt && it.kind != queueKindCritical && !(it.question != nil && it.question.isCritical()) {
-			if e, ok := snoozes.activeFor(r.bead, now); ok {
+			if e, ok := snoozes.activeFor(r.task, now); ok {
 				it.snoozed = true
 				it.snoozeExp = e.Until
 				if !includeSnoozed {
@@ -104,13 +104,13 @@ func buildQueueItems(rows []boardRow, snoozes SnoozeState, now time.Time, includ
 		if items[i].kind != items[j].kind {
 			return items[i].kind < items[j].kind
 		}
-		if items[i].row.bead.Priority != items[j].row.bead.Priority {
-			return items[i].row.bead.Priority < items[j].row.bead.Priority
+		if items[i].row.task.Priority != items[j].row.task.Priority {
+			return items[i].row.task.Priority < items[j].row.task.Priority
 		}
-		if !items[i].row.bead.UpdatedAt.Equal(items[j].row.bead.UpdatedAt) {
-			return items[i].row.bead.UpdatedAt.Before(items[j].row.bead.UpdatedAt)
+		if !items[i].row.task.UpdatedAt.Equal(items[j].row.task.UpdatedAt) {
+			return items[i].row.task.UpdatedAt.Before(items[j].row.task.UpdatedAt)
 		}
-		return items[i].row.bead.ID < items[j].row.bead.ID
+		return items[i].row.task.ID < items[j].row.task.ID
 	})
 	return items, snoozedHidden
 }
@@ -119,14 +119,14 @@ func classifyQueueRow(r boardRow) queueItem {
 	it := queueItem{
 		row:    r,
 		classN: -1,
-		search: searchText(r.bead.ID, r.bead.Title),
+		search: searchText(r.task.ID, r.task.Title),
 	}
 	if r.agent != nil && r.agent.Status == "blocked" {
 		it.kind = queueKindPrompt
 		it.summary = "worker blocked at approval prompt"
 		return it
 	}
-	notes := r.bead.Notes
+	notes := r.task.Notes
 	if run := pendingBoardRun(notes); run.pending() {
 		it.kind = queueKindRun
 		it.runCmd, it.question = run.command, run.question
@@ -208,7 +208,7 @@ func (m *board) queueNoMatches() bool {
 
 // rebuildQueue rebuilds m.queue, the visible queue: every waiting item, less
 // snoozed and just-answered ones, narrowed by the queue's '/' query. The
-// selection follows its bead ID, else keeps its index (the next item moves up).
+// selection follows its task ID, else keeps its index (the next item moves up).
 func (m *board) rebuildQueue() {
 	m.rebuildQueueWith(false)
 }
@@ -223,19 +223,19 @@ func (m *board) rebuildQueueWith(topOnMiss bool) {
 	prevCur := m.queueCur
 	var prevID string
 	if it := m.queueSel(); it != nil {
-		prevID = it.row.bead.ID
+		prevID = it.row.task.ID
 	}
 	prevScroll := m.queueScroll
 	var prevTopID string
 	if prevScroll > 0 && prevScroll < len(m.queue) {
-		prevTopID = m.queue[prevScroll].row.bead.ID
+		prevTopID = m.queue[prevScroll].row.task.ID
 	}
 	items, hidden := buildQueueItems(m.all, m.data.Snooze, m.now(), m.queueShowSnoozed)
 	markQueueHeld(m.cfg.Decisions, items, m.now()) // decision_batch.go
 	if len(m.queueDone) > 0 {
 		filtered := items[:0]
 		for _, it := range items {
-			if _, done := m.queueDone[it.row.bead.ID]; !done {
+			if _, done := m.queueDone[it.row.task.ID]; !done {
 				filtered = append(filtered, it)
 			}
 		}
@@ -252,7 +252,7 @@ func (m *board) rebuildQueueWith(topOnMiss bool) {
 	found := -1
 	if prevID != "" {
 		for i, it := range m.queue {
-			if it.row.bead.ID == prevID {
+			if it.row.task.ID == prevID {
 				found = i
 				break
 			}
@@ -271,7 +271,7 @@ func (m *board) rebuildQueueWith(topOnMiss bool) {
 	if prevTopID != "" {
 		topFound := -1
 		for i, it := range m.queue {
-			if it.row.bead.ID == prevTopID {
+			if it.row.task.ID == prevTopID {
 				topFound = i
 				break
 			}
@@ -306,33 +306,33 @@ func (m *board) openQueue() []cmd {
 // option on a structured needs_me question in one keystroke (f), optionally
 // attaching an extra note (e) before sending.
 func (m *board) followRecommendation(r boardRow, fromQueue bool) []cmd {
-	if m.guardAnswerInFlight(r.bead.ID) {
+	if m.guardAnswerInFlight(r.task.ID) {
 		return nil
 	}
-	notes := r.bead.Notes
+	notes := r.task.Notes
 	if r.agent != nil && r.agent.Status == "blocked" {
-		m.status = r.bead.ID + ": approval prompt requires inspecting options (press A)"
+		m.status = r.task.ID + ": approval prompt requires inspecting options (press A)"
 		return nil
 	}
-	if r.bead.Status != StatusNeedsMe || hasPendingRun(notes) {
-		m.status = r.bead.ID + ": no structured recommendation to follow"
+	if r.task.Status != StatusNeedsMe || hasPendingRun(notes) {
+		m.status = r.task.ID + ": no structured recommendation to follow"
 		return nil
 	}
 	q, ok := parseNeedsMeQuestion(boardQuestionNotes(notes))
 	if !ok {
-		m.status = r.bead.ID + ": no structured recommendation to follow"
+		m.status = r.task.ID + ": no structured recommendation to follow"
 		return nil
 	}
 	rec := q.recommendation()
 	if rec == nil || *rec < 1 || *rec > len(q.Options) {
-		m.status = r.bead.ID + ": question has no stated recommendation (press A)"
+		m.status = r.task.ID + ": question has no stated recommendation (press A)"
 		return nil
 	}
-	m.confirmNeedsMeOption(r.bead.ID, q, q.Options[*rec-1], true, fromQueue)
+	m.confirmNeedsMeOption(r.task.ID, q, q.Options[*rec-1], true, fromQueue)
 	return nil
 }
 
-// snoozeAsk opens the quick snooze picker (z) for bead id.
+// snoozeAsk opens the quick snooze picker (z) for task id.
 func (m *board) snoozeAsk(id string, fromQueue bool) {
 	prompt := fmt.Sprintf("snooze %s: 1 2h · 2 4h · 3 1d · 4 3d · 5 1w · 0 clear · t custom", id)
 	m.ask = &ask{prompt: prompt, keys: "123450t", then: func(k string) []cmd {
@@ -451,7 +451,7 @@ func (m *board) queueKey(k string) []cmd {
 	case "r":
 		m.status = "refreshing queue…"
 		m.agentsAt, m.localAt = time.Time{}, time.Time{}
-		return append(m.tick(), m.loadBeads())
+		return append(m.tick(), m.loadTasks())
 	case "E":
 		m.view = viewEvents
 		m.rebuildEvents()
@@ -475,7 +475,7 @@ func (m *board) queueKey(k string) []cmd {
 	}
 	r := it.row
 	if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
-		if m.guardAnswerInFlight(r.bead.ID) {
+		if m.guardAnswerInFlight(r.task.ID) {
 			return nil
 		}
 		n := int(k[0] - '0')
@@ -489,10 +489,10 @@ func (m *board) queueKey(k string) []cmd {
 			return nil
 		default:
 			if q, ok := m.activeStructuredQuestion(r); ok {
-				return m.pickNeedsMeOption(r.bead.ID, q, n, true)
+				return m.pickNeedsMeOption(r.task.ID, q, n, true)
 			}
 			if it.question != nil && len(it.question.Options) > 0 {
-				return m.pickNeedsMeOption(r.bead.ID, *it.question, n, true)
+				return m.pickNeedsMeOption(r.task.ID, *it.question, n, true)
 			}
 			m.status = "free-text question: press t to type an answer (or ↵ to view)"
 			return nil
@@ -504,7 +504,7 @@ func (m *board) queueKey(k string) []cmd {
 	case "f":
 		return m.followRecommendation(r, true)
 	case "t":
-		if m.guardAnswerInFlight(r.bead.ID) {
+		if m.guardAnswerInFlight(r.task.ID) {
 			return nil
 		}
 		switch it.kind {
@@ -517,7 +517,7 @@ func (m *board) queueKey(k string) []cmd {
 		}
 		return nil
 	case "z":
-		m.snoozeAsk(r.bead.ID, true)
+		m.snoozeAsk(r.task.ID, true)
 		return nil
 	case "p", "c":
 		if it.runCmd != "" {
@@ -525,7 +525,7 @@ func (m *board) queueKey(k string) []cmd {
 		}
 		return nil
 	case "y":
-		m.status = m.copied(r.bead.ID, "copied "+r.bead.ID)
+		m.status = m.copied(r.task.ID, "copied "+r.task.ID)
 		return nil
 	case "o":
 		if len(r.prs) == 0 {
@@ -538,10 +538,10 @@ func (m *board) queueKey(k string) []cmd {
 		m.status = openLinearWith(m.cfg, r, m.env.open)
 		return nil
 	case "b":
-		m.handoff = func() error { return pageBead(r.bead.ID) }
+		m.handoff = func() error { return pageTask(r.task.ID) }
 		return nil
 	case "a", "C", "U", "S", "P":
-		return m.beadKey(k, r)
+		return m.taskKey(k, r)
 	}
 	return nil
 }
@@ -592,7 +592,7 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 	for i := start; i < len(m.queue) && len(out) < body; i++ {
 		it := m.queue[i]
 		r := it.row
-		when := age(r.bead.UpdatedAt, now)
+		when := age(r.task.UpdatedAt, now)
 		badge := it.kind.badge()
 		badgeColor := it.kind.color()
 		if r.pending != nil {
@@ -613,10 +613,10 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 		if !it.heldUntil.IsZero() {
 			tags = append(tags, heldUntilLabel(it.heldUntil, now))
 		}
-		meta := fmt.Sprintf("%s P%d %s [%s]", r.bead.ID, r.bead.Priority, when, strings.Join(tags, " "))
+		meta := fmt.Sprintf("%s P%d %s [%s]", r.task.ID, r.task.Priority, when, strings.Join(tags, " "))
 		sub := it.summary
 		if sub == "" {
-			sub = r.bead.Title
+			sub = r.task.Title
 		}
 		if r.pending != nil {
 			sub = r.pending.rowLine()
@@ -625,16 +625,16 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 		}
 
 		scrRow1 := rowOffset + len(out)
-		m.hits.recordQueueRow(scrRow1, i, r.bead.ID)
+		m.hits.recordQueueRow(scrRow1, i, r.task.ID)
 		if i == m.queueCur {
 			out = append(out, ansiInvert+rpcViewFit("▌ "+meta, w)+ansiReset)
 		} else {
-			out = append(out, "  "+badgeColor+fit(badge, 8)+ansiReset+" "+ansiBold+r.bead.ID+ansiReset+" "+ansiDim+fmt.Sprintf("P%d %s", r.bead.Priority, when)+ansiReset+queueTagSuffix(it, w))
+			out = append(out, "  "+badgeColor+fit(badge, 8)+ansiReset+" "+ansiBold+r.task.ID+ansiReset+" "+ansiDim+fmt.Sprintf("P%d %s", r.task.Priority, when)+ansiReset+queueTagSuffix(it, w))
 			out[len(out)-1] = clampStyledLine(out[len(out)-1], "  "+meta, w)
 		}
 		if len(out) < body {
 			scrRow2 := rowOffset + len(out)
-			m.hits.recordQueueRow(scrRow2, i, r.bead.ID)
+			m.hits.recordQueueRow(scrRow2, i, r.task.ID)
 			subStyle := ansiDim
 			if r.pending != nil {
 				subStyle = ansiGreen + ansiBold

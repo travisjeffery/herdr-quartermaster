@@ -27,7 +27,7 @@ const (
 	FrictionMaxSummaryRunes  = 240
 	FrictionMaxDetailRunes   = 600
 	FrictionMaxToolRunes     = 120
-	FrictionMaxBeadRunes     = 64
+	FrictionMaxTaskRunes     = 64
 	FrictionMaxRoleRunes     = 64
 	FrictionMaxLineBytes     = 1 << 20
 	FrictionDefaultListLimit = 50
@@ -105,7 +105,7 @@ type FrictionRecord struct {
 	Summary     string    `json:"summary"`
 	Detail      string    `json:"detail,omitempty"`
 	Tool        string    `json:"tool,omitempty"`
-	Bead        string    `json:"bead,omitempty"`
+	Task        string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Role        string    `json:"role,omitempty"`
 	Source      string    `json:"source,omitempty"`
 	Fingerprint string    `json:"fingerprint"`
@@ -118,7 +118,7 @@ type FrictionInput struct {
 	Summary  string
 	Detail   string
 	Tool     string
-	Bead     string
+	Task     string
 	Role     string
 	Source   string
 	At       time.Time
@@ -128,7 +128,7 @@ type FrictionInput struct {
 type FrictionFilter struct {
 	Since    time.Time
 	Category string
-	Bead     string
+	Task     string
 	Limit    int
 }
 
@@ -283,9 +283,9 @@ func PrepareFrictionRecord(in FrictionInput) (FrictionRecord, bool, error) {
 	if !IsValidFrictionCategory(cat) {
 		return FrictionRecord{}, false, fmt.Errorf("%w: invalid friction category %q (allowed: %s)", ErrInvalidInput, in.Category, strings.Join(FrictionCategories, ", "))
 	}
-	bead := strings.TrimSpace(in.Bead)
-	if bead != "" && (len(bead) > FrictionMaxBeadRunes || !ValidTaskID(bead)) {
-		return FrictionRecord{}, false, fmt.Errorf("%w: invalid bead id %q", ErrInvalidInput, in.Bead)
+	task := strings.TrimSpace(in.Task)
+	if task != "" && (len(task) > FrictionMaxTaskRunes || !ValidTaskID(task)) {
+		return FrictionRecord{}, false, fmt.Errorf("%w: invalid task id %q", ErrInvalidInput, in.Task)
 	}
 	role := strings.TrimSpace(in.Role)
 	if role != "" && (len(role) > FrictionMaxRoleRunes || !roleNameRE.MatchString(role)) {
@@ -311,9 +311,9 @@ func PrepareFrictionRecord(in FrictionInput) (FrictionRecord, bool, error) {
 	}
 	at = at.UTC()
 
-	norm := normalizeFrictionPhrase(summary, bead)
+	norm := normalizeFrictionPhrase(summary, task)
 	if norm == "" {
-		norm = normalizeFrictionPhrase(tool, bead)
+		norm = normalizeFrictionPhrase(tool, task)
 	}
 	if norm == "" {
 		norm = frictionSlug(summary, 64)
@@ -326,7 +326,7 @@ func PrepareFrictionRecord(in FrictionInput) (FrictionRecord, bool, error) {
 		Summary:     summary,
 		Detail:      detail,
 		Tool:        tool,
-		Bead:        bead,
+		Task:        task,
 		Role:        role,
 		Source:      strings.TrimSpace(in.Source),
 		Fingerprint: FrictionPatternFingerprint(cat, norm),

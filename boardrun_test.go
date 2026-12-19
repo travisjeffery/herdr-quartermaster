@@ -17,7 +17,7 @@ const exampleRun = "RUN: sample-check\nwhy: inspect sample\n" + exampleChoice
 // Each fake bd operation is atomic; the read/worker lookup/write sequence isn't.
 type fakeRunBD struct {
 	mu           sync.Mutex
-	task         *Bead
+	task         *Task
 	revision     int64
 	note         func(string, string) error
 	beforeUpdate func(field string)
@@ -55,19 +55,19 @@ func (f *fakeRunBD) run(args ...string) ([]byte, error) {
 }
 
 func runDBFor(f *fakeBoard) *fakeRunBD {
-	return &fakeRunBD{task: &f.beads[0], revision: 9007199254740993, note: f.env().note}
+	return &fakeRunBD{task: &f.tasks[0], revision: 9007199254740993, note: f.env().note}
 }
 
 // Exercise the real result handler with only in-memory task/worker operations.
 func sampleRunBoard(notes string) (*fakeBoard, *board, promptEnv) {
-	f := &fakeBoard{beads: []Bead{{ID: "sample", Status: StatusNeedsMe, Notes: notes}}}
+	f := &fakeBoard{tasks: []Task{{ID: "sample", Status: StatusNeedsMe, Notes: notes}}}
 	env := f.env()
 	pe := promptEnv{show: env.show, note: env.note, setStatus: env.setStatus, agent: func(string, string) (*Agent, error) { return &Agent{Name: "sample", Status: "idle"}, nil }, tell: func(string, *Agent, string) error { f.calls = append(f.calls, "wake"); return nil }}
 	pe.runBD = runDBFor(f).run
 	env.completeRun = func(id string, r boardRunSelection, result string) (string, error) {
 		return completeBoardRun(pe, id, r, result)
 	}
-	return f, newBoard(Config{}, env, boardData{Beads: slices.Clone(f.beads)}, func() time.Time { return t0 }), pe
+	return f, newBoard(Config{}, env, boardData{Tasks: slices.Clone(f.tasks)}, func() time.Time { return t0 }), pe
 }
 
 func TestBoardPairedRunForm(t *testing.T) {
@@ -77,10 +77,10 @@ func TestBoardPairedRunForm(t *testing.T) {
 		t.Fatal("fixture must have both waits")
 	}
 	// The real same-task choice guard remains the floor before reporting.
-	if _, _, err := beadQuestion(pe, "sample"); err == nil {
+	if _, _, err := taskQuestion(pe, "sample"); err == nil {
 		t.Fatal("question accessible before report")
 	}
-	selectBead(t, m, "sample")
+	selectTask(t, m, "sample")
 	press(t, m, "1", "f")
 	if m.ask != nil {
 		t.Fatal("main row offered a choice")
@@ -139,14 +139,14 @@ func TestBoardPairedRunForm(t *testing.T) {
 		t.Fatal("no confirm target")
 	}
 	drive(t, m, m.handleMouse(mouseEvent{row: m.hits.confirmRow, col: yes[0]}))
-	b := f.beads[0]
+	b := f.tasks[0]
 	if len(f.calls) != 1 || !strings.HasPrefix(b.Notes, exampleRun+"\nRAN: sample-check → failed: sample unreadable ") || b.Status != StatusNeedsMe || hasPendingRun(b.Notes) {
 		t.Fatalf("incorrect effects: %v, %+v", f.calls, b)
 	}
 	if m.view != viewQueue || m.ans != nil || m.pendingOpt != 0 || m.ask != nil || len(m.queue) != 1 || m.queue[0].kind != queueKindQuestion || m.queue[0].question.Hash != q.Hash {
 		t.Fatalf("queue skipped/answered/changed question: %+v", m.queue)
 	}
-	if _, _, err := beadQuestion(pe, b.ID); err == nil {
+	if _, _, err := taskQuestion(pe, b.ID); err == nil {
 		t.Fatal("unrelated tap surface acquired a new question")
 	}
 	if gate, reason, _ := evaluateNeedsMeGate(Config{}, b, 9); gate != nil || reason != needsMeGateNotStructured {
@@ -156,7 +156,7 @@ func TestBoardPairedRunForm(t *testing.T) {
 	if m.ans == nil || m.ans.kind != answerKindNeedsMe || m.ans.question.Hash != q.Hash {
 		t.Fatal("question did not survive a fresh open")
 	}
-	if _, q2, err := readBeadQuestion(pe, b.ID, boardQuestionNotes); err != nil || q2.Hash != q.Hash || !slices.Equal(q2.Options, q.Options) {
+	if _, q2, err := readTaskQuestion(pe, b.ID, boardQuestionNotes); err != nil || q2.Hash != q.Hash || !slices.Equal(q2.Options, q.Options) {
 		t.Fatalf("board submit read: %+v %v", q2, err)
 	}
 }
@@ -164,21 +164,21 @@ func TestBoardPairedRunForm(t *testing.T) {
 func TestBoardRunRejectsChangedSubmission(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		change func(*Bead)
+		change func(*Task)
 	}{
-		{"changed task", func(b *Bead) { b.Status = StatusInProgress }},
-		{"edited command", func(b *Bead) { b.Notes = strings.Replace(b.Notes, "sample-check", "check-again", 1) }},
-		{"edited choice", func(b *Bead) { b.Notes = strings.Replace(b.Notes, "2. Wait", "2. Cancel", 1) }},
-		{"already answered", func(b *Bead) { b.Notes += "\nNEEDS_ME ANSWERED: Wait" }},
-		{"other command", func(b *Bead) { b.Notes += "\nRUN: another" }},
-		{"duplicate", func(b *Bead) { b.Notes += "\nRUN: sample-check" }},
-		{"historical occurrence", func(b *Bead) { b.Notes += "\nRAN: sample-check → done\n" + exampleRun }},
+		{"changed task", func(b *Task) { b.Status = StatusInProgress }},
+		{"edited command", func(b *Task) { b.Notes = strings.Replace(b.Notes, "sample-check", "check-again", 1) }},
+		{"edited choice", func(b *Task) { b.Notes = strings.Replace(b.Notes, "2. Wait", "2. Cancel", 1) }},
+		{"already answered", func(b *Task) { b.Notes += "\nNEEDS_ME ANSWERED: Wait" }},
+		{"other command", func(b *Task) { b.Notes += "\nRUN: another" }},
+		{"duplicate", func(b *Task) { b.Notes += "\nRUN: sample-check" }},
+		{"historical occurrence", func(b *Task) { b.Notes += "\nRAN: sample-check → done\n" + exampleRun }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, m, _ := sampleRunBoard(exampleRun)
 			press(t, m, "Q", "\r", "d")
 			typeKeys(t, m, "failed\r")
-			tc.change(&f.beads[0])
+			tc.change(&f.tasks[0])
 			press(t, m, "y")
 			if len(f.calls) != 0 {
 				t.Fatalf("stale submit wrote: %v", f.calls)
@@ -198,7 +198,7 @@ func TestBoardRunAmbiguousReadOnly(t *testing.T) {
 		if m.ask != nil || m.ans != nil || len(f.calls) != 0 || !hasPendingRun(notes) {
 			t.Fatalf("ambiguous history actionable: %q", notes)
 		}
-		if _, _, err := beadQuestion(pe, "sample"); err == nil {
+		if _, _, err := taskQuestion(pe, "sample"); err == nil {
 			t.Fatal("lost the real guard")
 		}
 	}
@@ -298,7 +298,7 @@ func TestBoardRunAppendAcknowledgmentLost(t *testing.T) {
 			t.Fatal("unexpected completion")
 		}
 	}
-	if len(f.calls) != 1 || f.beads[0].Status != StatusNeedsMe {
+	if len(f.calls) != 1 || f.tasks[0].Status != StatusNeedsMe {
 		t.Fatalf("retry after ambiguous write: %v", f.calls)
 	}
 }
@@ -315,7 +315,7 @@ func TestBoardRunPreservesExistingFreeTextView(t *testing.T) {
 	if _, err := completeBoardRun(pe, "sample", pendingBoardRun(notes).target("sample"), "failed"); err != nil {
 		t.Fatal(err)
 	}
-	_, after, err := readBeadQuestion(pe, "sample", boardQuestionNotes)
+	_, after, err := readTaskQuestion(pe, "sample", boardQuestionNotes)
 	if err != nil || after.Hash != q.Hash || len(after.Options) != 0 || len(f.calls) != 1 {
 		t.Fatalf("free-text view changed: %v %v", after, err)
 	}
@@ -336,7 +336,7 @@ func TestBoardRunStandaloneInterleavedSibling(t *testing.T) {
 	if _, err := completeBoardRun(pe, "sample", selected, "failed"); err == nil {
 		t.Fatal("resumed after an intervening append")
 	}
-	b := f.beads[0]
+	b := f.tasks[0]
 	if !hasPendingRun(b.Notes) || !slices.Contains(extractPendingRunCommands(b.Notes), "another") {
 		t.Fatalf("intervening command disappeared: %q", b.Notes)
 	}
@@ -359,7 +359,7 @@ func TestBoardRunStandaloneSiblingAtTransition(t *testing.T) {
 	pe.setStatus = func(string, string) error { t.Fatal("unguarded status fallback"); return nil }
 	selected := pendingBoardRun(notes).target("sample")
 	_, err := completeBoardRun(pe, "sample", selected, "failed")
-	b := f.beads[0]
+	b := f.tasks[0]
 	if err == nil || b.Status != StatusNeedsMe || !slices.Contains(extractPendingRunCommands(b.Notes), "another") || len(f.calls) != 1 || !strings.Contains(f.calls[0], "RAN: sample-check → failed") {
 		t.Fatalf("advanced over sibling: err=%v status=%s calls=%v", err, b.Status, f.calls)
 	}
@@ -370,7 +370,7 @@ func TestBoardRunStandaloneSiblingAtTransition(t *testing.T) {
 
 func TestBoardRunResumeVersionMustNameTheValidatedSnapshot(t *testing.T) {
 	const notes = "RUN: sample-check"
-	for _, change := range []func(*Bead){func(b *Bead) { b.ID = "other" }, func(b *Bead) { b.Status = StatusBlocked }, func(b *Bead) { b.Notes += "\nRUN: another" }} {
+	for _, change := range []func(*Task){func(b *Task) { b.ID = "other" }, func(b *Task) { b.Status = StatusBlocked }, func(b *Task) { b.Notes += "\nRUN: another" }} {
 		f, _, pe := sampleRunBoard(notes)
 		run := pe.runBD
 		pe.runBD = func(args ...string) ([]byte, error) {
@@ -380,13 +380,13 @@ func TestBoardRunResumeVersionMustNameTheValidatedSnapshot(t *testing.T) {
 				if err := json.Unmarshal(raw, &rows); err != nil {
 					t.Fatal(err)
 				}
-				change(&rows[0].Bead)
+				change(&rows[0].Task)
 				return json.Marshal(rows)
 			}
 			return raw, err
 		}
 		_, err := completeBoardRun(pe, "sample", pendingBoardRun(notes).target("sample"), "failed")
-		if err == nil || len(f.calls) != 1 || f.beads[0].Status != StatusNeedsMe {
+		if err == nil || len(f.calls) != 1 || f.tasks[0].Status != StatusNeedsMe {
 			t.Fatalf("resumed mismatched task: %v %v", err, f.calls)
 		}
 	}
@@ -410,7 +410,7 @@ func TestBoardRunGuardUnavailable(t *testing.T) {
 						return db(args...)
 					}
 					if args[0] == "show" {
-						return []byte(`[{"id":"sample","status":"needs_me","notes":` + strconv.Quote(f.beads[0].Notes) + tc.revision + `}]`), nil
+						return []byte(`[{"id":"sample","status":"needs_me","notes":` + strconv.Quote(f.tasks[0].Notes) + tc.revision + `}]`), nil
 					}
 					updates++
 					return nil, errors.New("bd does not support conditional updates")
@@ -420,7 +420,7 @@ func TestBoardRunGuardUnavailable(t *testing.T) {
 				if phase == "resume" {
 					wantReceipts = 1
 				}
-				if err == nil || f.beads[0].Status != StatusNeedsMe || len(f.calls) != wantReceipts || updates != tc.wantUpdates {
+				if err == nil || f.tasks[0].Status != StatusNeedsMe || len(f.calls) != wantReceipts || updates != tc.wantUpdates {
 					t.Fatalf("unguarded mutation: %v %v updates=%d", err, f.calls, updates)
 				}
 			})
@@ -435,8 +435,8 @@ func TestBoardRunLaterWaitSuppressesWake(t *testing.T) {
 	pe.runBD = func(args ...string) ([]byte, error) {
 		data, err := run(args...)
 		if err == nil && slices.Contains(args, "--status") {
-			f.beads[0].Notes += "\nRUN: another"
-			f.beads[0].Status = StatusNeedsMe
+			f.tasks[0].Notes += "\nRUN: another"
+			f.tasks[0].Status = StatusNeedsMe
 		}
 		return data, err
 	}
@@ -457,7 +457,7 @@ func TestBoardRunStandaloneExplicitReason(t *testing.T) {
 	if _, err := completeBoardRun(pe, "sample", r.target("sample"), "listed"); err != nil {
 		t.Fatal(err)
 	}
-	b := f.beads[0]
+	b := f.tasks[0]
 	if hasPendingRun(b.Notes) || b.Status != StatusInProgress || !slices.Contains(f.calls, "wake") {
 		t.Fatalf("standalone completion: %+v, %v", b, f.calls)
 	}
@@ -477,8 +477,8 @@ func TestBoardRunRetainedFreeTextOnMainList(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.agents = []Agent{{Name: "sample", Status: "idle", Kind: "pi"}}
-	m = newBoard(Config{}, m.env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents)}, func() time.Time { return t0 })
-	selectBead(t, m, "sample")
+	m = newBoard(Config{}, m.env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents)}, func() time.Time { return t0 })
+	selectTask(t, m, "sample")
 	r := m.sel()
 	if r.agent == nil {
 		t.Fatal("missing idle worker")
@@ -503,7 +503,7 @@ func TestBoardRunRetainedFreeTextOnMainList(t *testing.T) {
 	}
 	press(t, m, "t")
 	typeKeys(t, m, "inspect later\r")
-	f.beads[0].Notes += "\nQUESTION: Different choice?"
+	f.tasks[0].Notes += "\nQUESTION: Different choice?"
 	press(t, m, "y")
 	if len(f.calls) != 1 || !strings.Contains(m.status, "question changed") {
 		t.Fatalf("stale answer was not hash-checked: %q %v", m.status, f.calls)
@@ -516,13 +516,13 @@ func TestBoardScopedResultCannotClearSibling(t *testing.T) {
 	if _, err := completeBoardRun(pe, "sample", r.target("sample"), "failed"); err != nil {
 		t.Fatal(err)
 	}
-	receipt := strings.TrimPrefix(f.beads[0].Notes, exampleRun+"\n")
+	receipt := strings.TrimPrefix(f.tasks[0].Notes, exampleRun+"\n")
 	for _, notes := range []string{exampleRun + "\nRUN: another\n" + receipt, exampleRun + "\n" + receipt + "\nRUN: another"} {
 		if !hasPendingRun(notes) || !slices.Contains(extractPendingRunCommands(notes), "another") || pendingBoardRun(notes).problem == "" {
 			t.Fatalf("sibling not held: %s", notes)
 		}
 	}
-	for _, notes := range []string{exampleRun + "\nRAN: sample-check → done", f.beads[0].Notes + "\nNEEDS_ME ANSWERED: Wait"} {
+	for _, notes := range []string{exampleRun + "\nRAN: sample-check → done", f.tasks[0].Notes + "\nNEEDS_ME ANSWERED: Wait"} {
 		if _, ok := parseNeedsMeQuestion(boardQuestionNotes(notes)); ok {
 			t.Fatalf("revived old choice: %s", notes)
 		}

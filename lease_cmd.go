@@ -21,20 +21,20 @@ const leaseUsage = `usage:
   quartermaster lease show [<resource>] [--json]
 
 A lease holds a shared resource (iac:<stack>, deploy:<service>,
-ci:<workflow>) for one step of a bead's work: take it before the step, give
+ci:<workflow>) for one step of a task's work: take it before the step, give
 it back after. --bead defaults to $QUARTERMASTER_BEAD; a worker holds,
-renews and releases only for its own bead. While another bead holds the
+renews and releases only for its own task. While another task holds the
 resource, acquire exits 12 (lease_held) naming the holder and its expiry;
 with --wait it also registers a watch that wakes B's worker once, at rest,
 when the resource is free, to acquire it again.
 
 Every lease carries a fencing token that only rises, across release, expiry
 and re-acquire: record the token a step acted under. The ticker expires a
-lease at its TTL (1m to 24h), and releases it early when its holder's bead
+lease at its TTL (1m to 24h), and releases it early when its holder's task
 closes, or when its worker, once seen, has been gone 15 minutes.
 
 Leases are advisory: nothing refuses a step for want of one, and the
-bead-lifetime lock:<name> label that dispatch checks is unchanged.
+task-lifetime lock:<name> label that dispatch checks is unchanged.
 `
 
 func leaseCmd(e coordCmdEnv, args []string) error {
@@ -74,10 +74,10 @@ func leaseTTLFlag(raw string) (time.Duration, error) {
 
 func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("lease acquire")
-	bead := f.String("bead", "", "the bead that holds it (default $QUARTERMASTER_BEAD)")
+	task := f.String(compatTaskKey, "", "the task that holds it (default $QUARTERMASTER_BEAD)")
 	ttlRaw := f.String("ttl", leaseTTLDefault.String(), "how long it holds before it expires (1m to 24h)")
 	purpose := f.String("purpose", "", "one line of English: the step it is held for")
-	wait := f.Bool("wait", false, "while it is held, also wake this bead's worker once when it is free")
+	wait := f.Bool("wait", false, "while it is held, also wake this task's worker once when it is free")
 	key := f.String("key", "", "idempotency key")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
@@ -90,7 +90,7 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	actor := e.actor(*f.by)
 	var holder string
 	if err == nil {
-		holder, err = e.coordBead(*bead, actor, "hold a lease")
+		holder, err = e.coordTask(*task, actor, "hold a lease")
 	}
 	if err != nil {
 		return coordFail(e, args, f.json, err)
@@ -99,10 +99,10 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 		ttl = leaseTTLDefault
 	}
 	resource := strings.TrimSpace(pos[0])
-	req := leaseAcquireRequest{V: qmpVersion, Resource: resource, Bead: holder, TTLSeconds: int64(ttl / time.Second), Purpose: *purpose, Key: *key}
+	req := leaseAcquireRequest{V: qmpVersion, Resource: resource, Task: holder, TTLSeconds: int64(ttl / time.Second), Purpose: *purpose, Key: *key}
 	res, err := acquireLease(req, &actor, e.now())
 	if qe, ok := asQMPError(err); ok && qe.Code == qmpLeaseHeld && *wait {
-		w, existing, werr := addLocalWatch(e.Cfg, e.Watch, Watch{Bead: holder, Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: resource}}},
+		w, existing, werr := addLocalWatch(e.Cfg, e.Watch, Watch{Task: holder, Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: resource}}},
 			func(x Watch) bool { return x.Params.Lease != nil && x.Params.Lease.Resource == resource }, nil)
 		if werr != nil {
 			return coordFail(e, args, f.json, coordWatchErr(holder, werr))
@@ -117,9 +117,9 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	if err != nil {
 		return coordFail(e, args, f.json, err)
 	}
-	// Holding it, the bead no longer waits for it. A keyed repeat of an
+	// Holding it, the task no longer waits for it. A keyed repeat of an
 	// acquire whose lease has since ended holds nothing, and settles nothing.
-	if res.heldAt(e.now()) && res.Holder.Bead == holder {
+	if res.heldAt(e.now()) && res.Holder.Task == holder {
 		settled := func(x Watch) bool { return x.Params.Lease != nil && x.Params.Lease.Resource == resource }
 		if _, werr := settleLocalWatches(holder, WatchKindLease, settled, "settled: acquired "+res.ID); werr != nil {
 			e.Watch.logf("lease watches %s: %v", holder, werr)
@@ -132,10 +132,10 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	switch res.Outcome {
 	case "already_held":
 		line = fmt.Sprintf("%s already holds %s: %s, fencing %d, until %s; extend it with `quartermaster lease renew %s --bead %s`",
-			res.Holder.Bead, res.Resource, res.ID, res.Fencing, res.ExpiresAt.UTC().Format(time.RFC3339), res.ID, res.Holder.Bead)
+			res.Holder.Task, res.Resource, res.ID, res.Fencing, res.ExpiresAt.UTC().Format(time.RFC3339), res.ID, res.Holder.Task)
 	default:
 		line = fmt.Sprintf("acquired %s for %s: %s, fencing %d, until %s; give it back with `quartermaster lease release %s --bead %s`",
-			res.Resource, res.Holder.Bead, res.ID, res.Fencing, res.ExpiresAt.UTC().Format(time.RFC3339), res.ID, res.Holder.Bead)
+			res.Resource, res.Holder.Task, res.ID, res.Fencing, res.ExpiresAt.UTC().Format(time.RFC3339), res.ID, res.Holder.Task)
 	}
 	if res.Deduped {
 		line += fmt.Sprintf(" (key %s already took it; nothing changed)", *key)
@@ -150,7 +150,7 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 
 func leaseRenewCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("lease renew")
-	bead := f.String("bead", "", "the bead that holds it (default $QUARTERMASTER_BEAD)")
+	task := f.String(compatTaskKey, "", "the task that holds it (default $QUARTERMASTER_BEAD)")
 	ttlRaw := f.String("ttl", "", "hold it this long from now (default: its own TTL)")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
@@ -163,7 +163,7 @@ func leaseRenewCmd(e coordCmdEnv, args []string) error {
 	actor := e.actor(*f.by)
 	var holder string
 	if err == nil {
-		holder, err = e.coordBead(*bead, actor, "renew a lease")
+		holder, err = e.coordTask(*task, actor, "renew a lease")
 	}
 	var res leaseResult
 	if err == nil {
@@ -176,13 +176,13 @@ func leaseRenewCmd(e coordCmdEnv, args []string) error {
 		return printJSON(e.Stdout, res)
 	}
 	_, err = fmt.Fprintf(e.Stdout, "renewed %s on %s for %s: fencing %d, until %s\n",
-		res.ID, res.Resource, res.Holder.Bead, res.Fencing, res.ExpiresAt.UTC().Format(time.RFC3339))
+		res.ID, res.Resource, res.Holder.Task, res.Fencing, res.ExpiresAt.UTC().Format(time.RFC3339))
 	return err
 }
 
 func leaseReleaseCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("lease release")
-	bead := f.String("bead", "", "the bead that holds it (default $QUARTERMASTER_BEAD)")
+	task := f.String(compatTaskKey, "", "the task that holds it (default $QUARTERMASTER_BEAD)")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
 		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster lease release <lse-id> [--bead B]")
@@ -190,7 +190,7 @@ func leaseReleaseCmd(e coordCmdEnv, args []string) error {
 	actor := e.actor(*f.by)
 	var holder string
 	if err == nil {
-		holder, err = e.coordBead(*bead, actor, "release a lease")
+		holder, err = e.coordTask(*task, actor, "release a lease")
 	}
 	var res leaseResult
 	if err == nil {
@@ -217,15 +217,15 @@ func leaseLine(l leaseRecord, now time.Time) string {
 	var state string
 	switch {
 	case l.heldAt(now):
-		state = fmt.Sprintf("held by %s until %s", l.Holder.Bead, l.ExpiresAt.UTC().Format(time.RFC3339))
+		state = fmt.Sprintf("held by %s until %s", l.Holder.Task, l.ExpiresAt.UTC().Format(time.RFC3339))
 	case l.State == leaseHeld:
-		state = fmt.Sprintf("free: held by %s, expired %s", l.Holder.Bead, l.ExpiresAt.UTC().Format(time.RFC3339))
+		state = fmt.Sprintf("free: held by %s, expired %s", l.Holder.Task, l.ExpiresAt.UTC().Format(time.RFC3339))
 	default:
 		at := ""
 		if l.EndedAt != nil {
 			at = " " + l.EndedAt.UTC().Format(time.RFC3339)
 		}
-		state = fmt.Sprintf("free: %s by %s%s (%s)", l.State, l.Holder.Bead, at, l.EndReason)
+		state = fmt.Sprintf("free: %s by %s%s (%s)", l.State, l.Holder.Task, at, l.EndReason)
 	}
 	line := fmt.Sprintf("%s  %s  %s  fencing %d", l.Resource, state, l.ID, l.Fencing)
 	if l.Purpose != "" {

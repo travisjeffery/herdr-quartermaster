@@ -122,7 +122,7 @@ var (
 )
 
 // inboxCardReader resolves the PG runtime and local cards directory once per
-// buildInboxBase pass so active-bead loops do not re-read config.toml or stat
+// buildInboxBase pass so active-task loops do not re-read config.toml or stat
 // nonexistent cards/<id> directories hundreds of times.
 type inboxCardReader struct {
 	pgRT         *pgRuntime
@@ -161,7 +161,7 @@ func (r *inboxCardReader) loadQuestionCard(id string) (*tapQuestionCard, bool) {
 	if r == nil {
 		return loadQuestionCard(id)
 	}
-	if !beadName.MatchString(id) {
+	if !taskName.MatchString(id) {
 		return nil, false
 	}
 	if r.questionFn != nil {
@@ -183,7 +183,7 @@ func (r *inboxCardReader) loadMilestones(id string, limit int) []tapMilestoneCar
 	if r == nil {
 		return loadMilestones(id, limit)
 	}
-	if !beadName.MatchString(id) {
+	if !taskName.MatchString(id) {
 		return nil
 	}
 	if r.milestonesFn != nil {
@@ -235,7 +235,7 @@ type cachedInboxBase struct {
 	snap        inboxSnapshot
 	catchupNext digestState
 	// The task-updates feed reads the visible task set and card store.
-	beads          []Bead
+	tasks          []Task
 	cards          *inboxCardReader
 	autonomyRemote *inboxAutonomyCatalog
 	autonomySelf   *inboxAutonomyCatalog

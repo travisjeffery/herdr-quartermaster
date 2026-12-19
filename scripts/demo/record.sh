@@ -3,11 +3,11 @@
 # a scratch Herdr session on made-up data.
 #
 # Everything lives in its own HOME ($QM_DEMO_HOME, default ~/.cache/qmd): a
-# fictional repo (acme/notes) with its beads, a Herdr server and its config,
+# fictional repo (acme/notes) with its tasks, a Herdr server and its config,
 # quartermaster's config, state and ticker. The agents are scripts/demo/agent,
 # a stand-in installed as claude and codex that answers from a script, and gh
 # is scripts/demo/gh, which answers from a JSON file. No model, no GitHub, no
-# real data. Your own Herdr session, beads and config are not touched.
+# real data. Your own Herdr session, tasks and config are not touched.
 #
 # A tmux server with no config hosts the Herdr client; each frame is a
 # `tmux capture-pane -e` dump. scripts/demo/frames turns them into SVGs, leaving
@@ -153,7 +153,7 @@ level = 5
 enabled = false
 EOF
 
-say "seeding the notes repo and its beads"
+say "seeding the notes repo and its tasks"
 mkdir -p "$HOME/src/notes/internal/search"
 cd "$HOME/src/notes"
 git init -q
@@ -164,20 +164,20 @@ git remote add origin https://github.com/acme/notes.git
 bd init --prefix notes --stealth --quiet --non-interactive </dev/null >/dev/null 2>&1
 bd config set status.custom needs_me >/dev/null
 bd metrics off >/dev/null 2>&1 || true
-bead() { # id priority type title [labels]
+task() { # id priority type title [labels]
   bd create --id "$1" -p "$2" -t "$3" "$4" ${5:+--labels "$5"} --silent >/dev/null
 }
-bead notes-7qk 1 task "Add rate limiting to the API"
-bead notes-9wc 2 task "Upgrade the Postgres driver to v5"
-bead notes-h6p 2 task "Dark mode for the settings page"
-bead notes-r8t 2 task "Write the v2 migration guide"
-bead notes-c4j 2 task "Paginate the search endpoint" next
-bead notes-d1f 1 feature "CSV export for reports"
-bead notes-w8m 2 feature "Webhooks for new comments"
-bead notes-s6y 3 task "Document the release process"
+task notes-7qk 1 task "Add rate limiting to the API"
+task notes-9wc 2 task "Upgrade the Postgres driver to v5"
+task notes-h6p 2 task "Dark mode for the settings page"
+task notes-r8t 2 task "Write the v2 migration guide"
+task notes-c4j 2 task "Paginate the search endpoint" next
+task notes-d1f 1 feature "CSV export for reports"
+task notes-w8m 2 feature "Webhooks for new comments"
+task notes-s6y 3 task "Document the release process"
 cd "$SRC"
 
-pr() { # number bead-branch title state review merge-state checks-conclusion
+pr() { # number task-branch title state review merge-state checks-conclusion
   reviews="[]"
   # PR #45 starts with a reviewer comment and upgrades to APPROVED without
   # emitting a separate new_review nudge before ready_to_merge.
@@ -219,7 +219,7 @@ jsonget() { python3 -c "import json, sys; d = json.load(sys.stdin)
 for k in sys.argv[1:]: d = d[k] if not k.isdigit() else d[int(k)]
 print(d)" "$@"; }
 
-say "starting workers on four beads (not recorded)"
+say "starting workers on four tasks (not recorded)"
 quartermaster dispatch notes-7qk --by demo >/dev/null
 quartermaster dispatch notes-9wc --by demo >/dev/null
 quartermaster dispatch notes-h6p --agent codex --by demo >/dev/null
@@ -310,7 +310,7 @@ sleep 0.4
 key Enter
 wait_for "Start it?" 30
 sleep 2.8
-# 2. Dispatch the next bead: worker starts in its own worktree and appears live beside the coordinator.
+# 2. Dispatch the next task: worker starts in its own worktree and appears live beside the coordinator.
 type_text "go"
 sleep 0.4
 key Enter

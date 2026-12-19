@@ -35,7 +35,7 @@ import (
 // answers it the operator's way, once.
 
 const (
-	// layer2Target is what an answer names in place of a bead.
+	// layer2Target is what an answer names in place of a task.
 	layer2Target = coordinatorExecActor
 	// layer2AnswerTTL is how long an answer waits for its dialog to come back.
 	layer2AnswerTTL = time.Hour
@@ -456,7 +456,7 @@ func answerLayer2(env promptEnv, choice, expect, by, via string) (string, error)
 	if _, err := retireLayer2DeskDecision(d.Hash); err != nil {
 		errs = append(errs, fmt.Errorf("retiring its desk event: %w", err))
 	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalPrompt, Bead: layer2Target, Class: -1, Text: note}); err != nil {
+	if err := appendJournal(journalRecord{At: now, Kind: journalPrompt, Task: layer2Target, Class: -1, Text: note}); err != nil {
 		errs = append(errs, fmt.Errorf("journaling it: %w", err))
 	}
 	// Best effort: a supervisor that is down tells Layer 2 when it starts.

@@ -20,12 +20,12 @@ import (
 // tickPass is what one pass observed, handed to every hook. Each hook gets
 // its own shallow copy: the slices and the agent map are new, so a hook can
 // reorder, replace or drop entries without the pass or the next hook seeing
-// it, but what the entries point to (a Thread's Agent, a Bead's labels) is
+// it, but what the entries point to (a Thread's Agent, a Task's labels) is
 // shared and read-only to hooks.
 type tickPass struct {
 	Now            time.Time
 	Threads        []Thread
-	AllBeads       []Bead
+	AllTasks       []Task
 	Agents         map[string]Agent
 	AgentsComplete bool
 }
@@ -75,7 +75,7 @@ func (t Ticker) runTickHooks(p tickPass) {
 	for _, h := range registeredTickHooks() {
 		hp := p
 		hp.Threads = slices.Clone(p.Threads)
-		hp.AllBeads = slices.Clone(p.AllBeads)
+		hp.AllTasks = slices.Clone(p.AllTasks)
 		hp.Agents = maps.Clone(p.Agents)
 		if err := runTickHook(t, h, hp); err != nil {
 			t.log.Printf("tick hook %s: %v", h.Name, err)

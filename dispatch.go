@@ -22,7 +22,7 @@ import (
 )
 
 // kinds are the agents quartermaster starts, by their Herdr kind, which is
-// also the executable and the actor a worker claims its bead as.
+// also the executable and the actor a worker claims its task as.
 var kinds = []string{"claude", "codex", "muse", "pi", "agy"}
 
 var validKinds = func() map[string]bool {
@@ -39,22 +39,22 @@ func kindList(extra ...string) string {
 	return strings.Join(all[:len(all)-1], ", ") + " or " + all[len(all)-1]
 }
 
-// brief is the first prompt a worker gets. It stays short: the bead holds the
+// brief is the first prompt a worker gets. It stays short: the task holds the
 // task, `quartermaster task prime` holds the workflow and memories. Agents
 // without a SessionStart prime hook are told to run it, and agents with one
 // aren't asked to load its large output twice.
-func brief(b Bead, branch, path, linear, instructions string) string {
+func brief(b Task, branch, path, linear, instructions string) string {
 	return briefWithForge(b, branch, path, linear, instructions, true)
 }
 
-func briefWithForge(b Bead, branch, path, linear, instructions string, useGitHub bool) string {
+func briefWithForge(b Task, branch, path, linear, instructions string, useGitHub bool) string {
 	var s strings.Builder
 	s.WriteString(renderPrompt("implementer.md", roleBriefData{
 		ID: b.ID, Title: b.Title, Workdir: path, Branch: branch, Linear: linear, UseGitHub: useGitHub,
 	}))
 	dial := dialBrief(b.ID)
 	if linear == "" {
-		dial = strings.ReplaceAll(dial, " When the bead has an issue in Linear, comment there for a decision, an apply or a merge.", "")
+		dial = strings.ReplaceAll(dial, " When the task has an issue in Linear, comment there for a decision, an apply or a merge.", "")
 	}
 	if !useGitHub {
 		dial = forgeAgnosticDialBrief(dial, b.ID)
@@ -91,15 +91,15 @@ type DispatchOpts struct {
 	Kind    string
 	Role    string
 	// RolloutTarget optionally attaches (or reuses) a dependent role:rollout
-	// bead blocked on this implementer bead targeting RolloutTarget.
+	// task blocked on this implementer task targeting RolloutTarget.
 	RolloutTarget string
 	Focus         bool
-	// Host runs the worker there; empty means the bead's host: label, else
+	// Host runs the worker there; empty means the task's host: label, else
 	// local.
 	Host string
-	// Force dispatches to a host that lacks a label the bead needs.
+	// Force dispatches to a host that lacks a label the task needs.
 	Force bool
-	// By is who decided on it: the operator, or the coordinator, which needs the bead's
+	// By is who decided on it: the operator, or the coordinator, which needs the task's
 	// level to reach dispatch's class.
 	By string
 	// Autoresearch campaign bounds and harness pinning (role:autoresearch only).
@@ -167,37 +167,37 @@ func (c Config) implicitRPCBackend(kind string, role EffectiveRole) bool {
 	return !roleUsesNonPiAgent(role)
 }
 
-// inspectDispatchRPC resolves bead/role metadata for a candidate pi-rpc
+// inspectDispatchRPC resolves task/role metadata for a candidate pi-rpc
 // dispatch so implicit worker_backend = "pi-rpc" can route non-pi roles to
 // herdr and pre-check resource locks before entering dispatchRPC.
-func inspectDispatchRPC(cfg Config, id string, o DispatchOpts, implicitBackend bool) (b Bead, haveBead bool, role EffectiveRole, haveRole bool) {
+func inspectDispatchRPC(cfg Config, id string, o DispatchOpts, implicitBackend bool) (b Task, haveTask bool, role EffectiveRole, haveRole bool) {
 	if !rpcIDRE.MatchString(id) {
-		return Bead{}, false, EffectiveRole{}, false
+		return Task{}, false, EffectiveRole{}, false
 	}
 	if !implicitBackend && (o.Focus || (o.Kind != "" && o.Kind != "pi")) {
-		return Bead{}, false, EffectiveRole{}, false
+		return Task{}, false, EffectiveRole{}, false
 	}
-	if shown, err := (Beads{actor: "pi"}).Show(id); err == nil {
-		b, haveBead = shown, true
-		if r, rerr := cfg.resolveRoleForBead(shown, o.Role); rerr == nil {
+	if shown, err := (Tasks{actor: "pi"}).Show(id); err == nil {
+		b, haveTask = shown, true
+		if r, rerr := cfg.resolveRoleForTask(shown, o.Role); rerr == nil {
 			role, haveRole = r, true
 		}
-		return b, haveBead, role, haveRole
+		return b, haveTask, role, haveRole
 	}
 	if implicitBackend && o.Role != "" {
 		if r, rerr := cfg.resolveRole(o.Role); rerr == nil {
 			role, haveRole = r, true
 		}
 	}
-	return b, haveBead, role, haveRole
+	return b, haveTask, role, haveRole
 }
 
-// focusBead implements `quartermaster focus`: focus an existing worker pane or
+// focusTask implements `quartermaster focus`: focus an existing worker pane or
 // dispatch a fresh worker. Existing pi-rpc reservations have no pane and fail
 // closed without creating a duplicate Herdr pane; an already-running Herdr
 // worker is focused even when worker_backend defaults to pi-rpc; a fresh
 // implicit pi-rpc dispatch starts without forcing pane focus.
-func focusBead(cfg Config, h Herdr, id, kind, role string) (string, error) {
+func focusTask(cfg Config, h Herdr, id, kind, role string) (string, error) {
 	if rpcExists(id) {
 		return "", fmt.Errorf("%s belongs to pi-rpc and has no pane; use quartermaster rpc view %s or quartermaster rpc status %s", id, id, id)
 	}
@@ -227,9 +227,9 @@ func focusBead(cfg Config, h Herdr, id, kind, role string) (string, error) {
 	return dispatch(cfg, h, id, DispatchOpts{Kind: kind, Role: role, Focus: true, By: cfg.operatorName()})
 }
 
-// dispatch starts a worker on a bead, or focuses the one already on it. The
-// worker runs on the host --host names, else the one the bead's host: label
-// records, else local; the bead is labelled with where it went.
+// dispatch starts a worker on a task, or focuses the one already on it. The
+// worker runs on the host --host names, else the one the task's host: label
+// records, else local; the task is labelled with where it went.
 func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	backend := o.Backend
 	implicitBackend := backend == ""
@@ -240,16 +240,16 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		backend = "herdr"
 	}
 	if backend == rpcBackend {
-		showBead, haveBead, role, haveRole := inspectDispatchRPC(cfg, id, o, implicitBackend)
+		showTask, haveTask, role, haveRole := inspectDispatchRPC(cfg, id, o, implicitBackend)
 		if implicitBackend && haveRole && roleUsesNonPiAgent(role) {
 			backend = "herdr"
 		} else {
-			if (o.Kind == "" || o.Kind == "pi") && !o.Focus && haveBead && (!haveRole || !roleUsesNonPiAgent(role)) {
-				lockBead := showBead
+			if (o.Kind == "" || o.Kind == "pi") && !o.Focus && haveTask && (!haveRole || !roleUsesNonPiAgent(role)) {
+				lockTask := showTask
 				if haveRole {
-					lockBead = effectiveBeadForAutoresearchLocks(cfg, showBead, role)
+					lockTask = effectiveTaskForAutoresearchLocks(cfg, showTask, role)
 				}
-				if err := checkDispatchResourceLocks(Beads{actor: "pi"}, lockBead, o.Force); err != nil {
+				if err := checkDispatchResourceLocks(Tasks{actor: "pi"}, lockTask, o.Force); err != nil {
 					return "", err
 				}
 			}
@@ -287,11 +287,11 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if o.Kind != "" && o.Kind != "auto" && !validKinds[o.Kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", o.Kind, kindList("auto"))
 	}
-	b, err := (Beads{}).Show(id)
+	b, err := (Tasks{}).Show(id)
 	if err != nil {
 		return "", err
 	}
-	role, err := cfg.resolveRoleForBead(b, o.Role)
+	role, err := cfg.resolveRoleForTask(b, o.Role)
 	if err != nil {
 		return "", err
 	}
@@ -314,7 +314,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if kind == "pi" && role.Thinking != "" && !isValidPiThinkingLevel(role.Thinking) {
 		return "", fmt.Errorf("role %q: invalid pi thinking level %q (want %s)", role.Name, role.Thinking, strings.Join(piThinkingLevels, ", "))
 	}
-	bd := Beads{actor: kind}
+	bd := Tasks{actor: kind}
 	if role.Worktree {
 		if rn, ok := cfg.repoName(b); !ok {
 			return "", fmt.Errorf("%s is labelled %s%s, which is not in repos; fix the label or add the repo", id, repoLabel, rn)
@@ -331,7 +331,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			return "", fmt.Errorf("--rollout-target applies only to implementer dispatches, not role %q (omit --role or use --role implementer)", role.Name)
 		}
 	}
-	if err := checkDispatchResourceLocks(bd, effectiveBeadForAutoresearchLocks(cfg, b, role), o.Force); err != nil {
+	if err := checkDispatchResourceLocks(bd, effectiveTaskForAutoresearchLocks(cfg, b, role), o.Force); err != nil {
 		return "", err
 	}
 	var (
@@ -445,7 +445,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	if role.Name == roleAutoresearch {
 		_, arManifestPath, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
-			Bead:                id,
+			Task:                id,
 			Workdir:             workdir,
 			HarnessDir:          o.HarnessDir,
 			BaseRef:             cfg.BaseBranch,
@@ -510,13 +510,13 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		if o.RolloutTarget == "" {
 			return summary, nil
 		}
-		ch, cerr := chainRolloutBead(cfg, liveRolloutChainEnv(cfg), id, RolloutChainOpts{
+		ch, cerr := chainRolloutTask(cfg, liveRolloutChainEnv(cfg), id, RolloutChainOpts{
 			Target:      o.RolloutTarget,
 			By:          o.By,
 			SkipEnforce: true,
 		})
 		if cerr != nil {
-			return summary, fmt.Errorf("started worker, but chaining rollout bead failed: %w", cerr)
+			return summary, fmt.Errorf("started worker, but chaining rollout task failed: %w", cerr)
 		}
 		return summary + "; " + ch.Message, nil
 	}
@@ -534,7 +534,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		if prev, ok := loadWorkerSession(name); ok && prev.SessionID != "" && !prev.running() && prev.Cwd == workdir {
 			// Past the context budget it starts fresh from a handoff
 			// instead ([workers] fresh_context, workers.go).
-			prompt, fresh = freshHeadlessBrief(cfg, prev, "quartermaster dispatched "+id+" to you again; continue where you left off.", func() (Bead, EffectiveRole, error) { return b, role, nil })
+			prompt, fresh = freshHeadlessBrief(cfg, prev, "quartermaster dispatched "+id+" to you again; continue where you left off.", func() (Task, EffectiveRole, error) { return b, role, nil })
 			if !fresh {
 				resume = prev.SessionID
 				prompt = "quartermaster dispatched " + id + " to you again; continue where you left off. The current brief follows.\n\n" + text
@@ -601,16 +601,16 @@ func recordPaneWorker(rec workerSession, kind, host string, opened Opened) {
 	})
 }
 
-// resolve removes a finished bead's linked worktree and, once its PR merged,
+// resolve removes a finished task's linked worktree and, once its PR merged,
 // its local branch. It only ever touches a linked worktree herdr lists for the
-// bead's branch, never the main checkout or a workspace other agents share.
-// force resolves an open bead or a working agent's, and removes a worktree
+// task's branch, never the main checkout or a workspace other agents share.
+// force resolves an open task or a working agent's, and removes a worktree
 // with modified or untracked files; without it, a dirty worktree is kept.
 func resolve(cfg Config, h Herdr, id string, force bool) (_ string, err error) {
 	if rpcExists(id) {
 		return "", fmt.Errorf("native RPC worktree retained for session recovery; stop with quartermaster rpc stop %s before explicit cleanup (docs/pi-rpc.md)", id)
 	}
-	b, err := Beads{}.Show(id)
+	b, err := Tasks{}.Show(id)
 	if err != nil {
 		return "", err
 	}
@@ -639,7 +639,7 @@ func resolve(cfg Config, h Herdr, id string, force bool) (_ string, err error) {
 			removeWorkerSession(agentName(id))
 		}
 	}()
-	role, roleErr := cfg.resolveRoleForBead(b, "")
+	role, roleErr := cfg.resolveRoleForTask(b, "")
 	_, hasDir := hasRoleDir(id)
 	if hasDir || (roleErr == nil && !role.Worktree) {
 		closeRoleWorkspace(h, agentName(id))
@@ -708,7 +708,7 @@ func closeRoleWorkspace(h Herdr, name string) {
 // linkedWorktree is the linked worktree herdr lists for b's branch, or for its
 // PR's head when the work moved to another branch; nil when there is none.
 // branches is what it looked for.
-func linkedWorktree(cfg Config, h Herdr, b Bead) (*Worktree, []string, error) {
+func linkedWorktree(cfg Config, h Herdr, b Task) (*Worktree, []string, error) {
 	branches := []string{branchFor(cfg.BranchPrefix, b)}
 	if pr, ok := loadState().PRs[b.ID]; ok && pr.Head != "" && pr.Head != branches[0] {
 		branches = append(branches, pr.Head)
@@ -755,15 +755,15 @@ func gitMergedBranch(repo, branch, base string) bool {
 	return false
 }
 
-// clipboardBead reads a bead id from the Wayland clipboard (y in the board).
-func clipboardBead() (string, error) {
+// clipboardTask reads a task id from the Wayland clipboard (y in the board).
+func clipboardTask() (string, error) {
 	out, err := exec.Command("wl-paste", "-n").Output()
 	if err != nil {
 		return "", errors.New("clipboard is empty")
 	}
 	id := strings.TrimSpace(string(out))
 	if id == "" || strings.ContainsAny(id, " \t\n/") {
-		return "", fmt.Errorf("clipboard does not hold a bead id: %q", shortTitle(id, 40))
+		return "", fmt.Errorf("clipboard does not hold a task id: %q", shortTitle(id, 40))
 	}
 	return id, nil
 }
@@ -1371,7 +1371,7 @@ type coordinatorCLIEnv struct {
 	getwd       func() (string, error)
 	poll        time.Duration
 	now         func() time.Time
-	// check reads a finished delegation's beads and PRs when the desk
+	// check reads a finished delegation's tasks and PRs when the desk
 	// session's wait ends (delegation_check.go); nil checks nothing.
 	check func(Delegation) *delegationCheck
 	// stdin is what `coordinator reply --result -` reads; os.Stdin when nil.
@@ -1511,7 +1511,7 @@ func deskOpenCmd(cfg Config, h Herdr, kind string, direct, noStart bool, pos []s
 		if !direct {
 			if layer2Caller(os.Getenv) {
 				op := cfg.operatorName()
-				return fmt.Errorf("%w: `quartermaster desk` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the bead's autonomy level decides, and leave a step above it on its bead as needs_me for %s",
+				return fmt.Errorf("%w: `quartermaster desk` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the task's autonomy level decides, and leave a step above it on its task as needs_me for %s",
 					errLayer2Operator, op, layerEnv, layerExec, op)
 			}
 			if !cfg.Delegated() {
@@ -1795,11 +1795,11 @@ func delegationStatusCmd(env coordinatorCLIEnv, id string, jsonOut bool, out io.
 // stands, then its result's typed fields.
 func renderDelegationStatus(d Delegation, now time.Time) string {
 	var b strings.Builder
-	bead := ""
-	if d.Bead != "" {
-		bead = " bead " + d.Bead
+	task := ""
+	if d.Task != "" {
+		task = " task " + d.Task
 	}
-	fmt.Fprintf(&b, "%s %s %s%s — %s\n", d.ID, d.State, ago(d.CreatedAt, now), bead, shortTitle(d.Goal, 100))
+	fmt.Fprintf(&b, "%s %s %s%s — %s\n", d.ID, d.State, ago(d.CreatedAt, now), task, shortTitle(d.Goal, 100))
 	if d.Terminal {
 		fmt.Fprintf(&b, "  %s\n", strings.TrimPrefix(delegationOutcomeLine(d), d.ID+" "))
 	} else if d.Summary != "" {
@@ -1854,11 +1854,11 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 	if doc.Mode == coordinatorModeDelegated || len(doc.Delegations) > 0 || doc.DelegationResults > 0 {
 		fmt.Fprintf(&b, "delegations: %d active, %d results waiting for the desk session\n", len(doc.Delegations), doc.DelegationResults)
 		for _, d := range doc.Delegations {
-			bead := ""
-			if d.Bead != "" {
-				bead = " bead " + d.Bead
+			task := ""
+			if d.Task != "" {
+				task = " task " + d.Task
 			}
-			fmt.Fprintf(&b, "  %s %s %s%s — %s\n", d.ID, d.State, ago(d.CreatedAt, now), bead, shortTitle(d.Goal, 100))
+			fmt.Fprintf(&b, "  %s %s %s%s — %s\n", d.ID, d.State, ago(d.CreatedAt, now), task, shortTitle(d.Goal, 100))
 		}
 		if len(doc.Delegations) > 0 {
 			fmt.Fprintf(&b, "  report on one with: %s\n", coordinatorReplyHint)
@@ -2036,8 +2036,8 @@ func delegationOutcomeLine(d Delegation) string {
 	if d.Summary != "" {
 		line += ": " + oneLine(d.Summary)
 	}
-	if len(d.Beads) > 0 {
-		line += " [beads " + strings.Join(d.Beads, ",") + "]"
+	if len(d.Tasks) > 0 {
+		line += " [tasks " + strings.Join(d.Tasks, ",") + "]"
 	}
 	if d.Error != "" {
 		line += " (error: " + oneLine(d.Error) + ")"
@@ -2058,7 +2058,7 @@ func coordinatorAskUsage(cli string) string {
 func coordinatorAskCmd(cfg Config, env coordinatorCLIEnv, cli string, args []string, out io.Writer) error {
 	start := time.Now()
 	fs := flag.NewFlagSet(cli+" ask", flag.ContinueOnError)
-	bead := fs.String("bead", "", "the bead the delegation is about")
+	task := fs.String(compatTaskKey, "", "the task the delegation is about")
 	key := fs.String("key", "", "idempotency key: asking again with it returns the same delegation")
 	var wait waitFlag
 	fs.Var(&wait, "wait", fmt.Sprintf("block until the delegation parks or finishes, for D (default %s); exit 0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 timeout, 7 parked", delegationWaitDefault))
@@ -2092,7 +2092,7 @@ func coordinatorAskCmd(cfg Config, env coordinatorCLIEnv, cli string, args []str
 	if err != nil {
 		return fmt.Errorf("Layer 2 (%s) is not running and did not start, so nothing was delegated: %w", l2.Name, err)
 	}
-	d, err := CreateDelegation(DelegationRequest{Key: *key, Goal: goal, Bead: *bead, CreatedBy: *by}, env.now())
+	d, err := CreateDelegation(DelegationRequest{Key: *key, Goal: goal, Task: *task, CreatedBy: *by}, env.now())
 	if err != nil {
 		return err
 	}
@@ -2168,7 +2168,7 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 	fs := flag.NewFlagSet("coordinator reply", flag.ContinueOnError)
 	status := fs.String("status", "", "parked, done, blocked, needs_tj or canceled")
 	summary := fs.String("summary", "", "what happened, why it is blocked, or the one question for the operator")
-	beadsFlag := fs.String("beads", "", "comma-separated beads the work touched")
+	tasksFlag := fs.String(compatTasksKey, "", "comma-separated tasks the work touched")
 	errText := fs.String("error", "", "what failed, for blocked")
 	by := fs.String("by", "coordinator", "who replies")
 	jsonOut := fs.Bool("json", false, "emit JSON")
@@ -2207,10 +2207,10 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 		}
 		d, err = TransitionDelegation(id, DelegationParked, *summary, *by, now)
 	case DelegationDone, DelegationBlocked, DelegationNeedsTJ:
-		var beads []string
-		for _, b := range strings.Split(*beadsFlag, ",") {
+		var tasks []string
+		for _, b := range strings.Split(*tasksFlag, ",") {
 			if b = strings.TrimSpace(b); b != "" {
-				beads = append(beads, b)
+				tasks = append(tasks, b)
 			}
 		}
 		// Today's form is held to the same floors as a typed result, and
@@ -2219,11 +2219,11 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 		if gerr != nil {
 			return gerr
 		}
-		floors := checkRunResultFloors(RunResult{Outcome: st, Summary: *summary, Beads: beads, Error: *errText})
+		floors := checkRunResultFloors(RunResult{Outcome: st, Summary: *summary, Tasks: tasks, Error: *errText})
 		if floors != nil {
 			return qmpExit(rejectReply(cur, floors, st, *by, false), *jsonOut, out)
 		}
-		d, err = ReplyDelegation(id, DelegationReply{State: st, Summary: *summary, Beads: beads, Error: *errText, By: *by}, now, deskReplyHook(now, &ev))
+		d, err = ReplyDelegation(id, DelegationReply{State: st, Summary: *summary, Tasks: tasks, Error: *errText, By: *by}, now, deskReplyHook(now, &ev))
 	case "canceled", "cancelled":
 		if d, err = CancelDelegation(id, *summary, *by, now); err == nil {
 			// CancelDelegation runs no terminal hook: run it as a reply's
@@ -2300,7 +2300,7 @@ type replyResultArgs struct {
 // coordinatorReplyResultCmd is `coordinator reply <id> --result -|<file>`
 // and `--amend --result`. A reply's result is checked against its schema
 // and the floors, then recorded on the terminal event, which writes its
-// summary, beads and error from it; the desk session hears it as it hears
+// summary, tasks and error from it; the desk session hears it as it hears
 // any reply. An amend replaces the result fields it names on a finished
 // delegation (AmendDelegation) and must clear the floors as amended. Every
 // refusal records nothing and is journaled; every amend that changes the
@@ -2347,7 +2347,7 @@ func coordinatorReplyResultCmd(cfg Config, env coordinatorCLIEnv, id string, a r
 // fields, which belong inside it, --amend without it, and a --status that
 // carries no result.
 func replyResultFlags(a replyResultArgs, st string) error {
-	for _, f := range []string{"summary", "beads", "error"} {
+	for _, f := range []string{"summary", compatTasksKey, "error"} {
 		if a.set[f] {
 			return runResultInvalid(f, "--%s goes inside --result as %q, not beside it", f, f)
 		}
@@ -2471,7 +2471,7 @@ func emitRunEvent(kind string, d Delegation, data map[string]any, text string) e
 	if err != nil {
 		return err
 	}
-	_, err = qmpEmit(qmpEvent{Kind: kind, Audience: []string{qmpKindDesk}, Subject: qmpSubject{Bead: d.Bead, Run: d.ID}, Data: b, Text: text})
+	_, err = qmpEmit(qmpEvent{Kind: kind, Audience: []string{qmpKindDesk}, Subject: qmpSubject{Task: d.Task, Run: d.ID}, Data: b, Text: text})
 	return err
 }
 
@@ -2673,7 +2673,7 @@ func moveQueuedBrief(from, to string) {
 // deliverOutbox sends queued briefs, then queued autonomy notices, to agents
 // that have become ready: local ones from agents, a remote host's from its own
 // listing, made only while it has something queued. needsMe names the agents
-// whose bead is at needs_me, for heldNotice. It returns who got something,
+// whose task is at needs_me, for heldNotice. It returns who got something,
 // host-qualified when remote.
 func deliverOutbox(cfg Config, h Herdr, agents map[string]Agent, needsMe, relaunch map[string]bool) []string {
 	sent := deliverQueued(h, localHost, agents, needsMe, relaunch)
@@ -2807,7 +2807,7 @@ func init() {
 			return err
 		}
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
+			return fmt.Errorf("usage: quartermaster dispatch <task> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
 		}
 		if err := taskOwnershipFence(os.Getenv, "dispatch", pos[0]); err != nil {
 			return err
@@ -2846,11 +2846,11 @@ func init() {
 		id := ""
 		if len(pos) > 0 {
 			id = pos[0]
-		} else if id, err = clipboardBead(); err != nil {
-			h.Notify("quartermaster: no bead", err.Error())
+		} else if id, err = clipboardTask(); err != nil {
+			h.Notify("quartermaster: no task", err.Error())
 			return err
 		}
-		msg, err := focusBead(cfg, h, id, *g.kind, *g.roleFlag) // focus is the operator's key, never the coordinator's
+		msg, err := focusTask(cfg, h, id, *g.kind, *g.roleFlag) // focus is the operator's key, never the coordinator's
 		if err != nil {
 			h.Notify("quartermaster: "+id, err.Error())
 			return err
@@ -2871,7 +2871,7 @@ func init() {
 			return err
 		}
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster resolve <bead> [--force]")
+			return fmt.Errorf("usage: quartermaster resolve <task> [--force]")
 		}
 		msg, err := resolve(cfg, h, pos[0], *g.force)
 		if err != nil {
@@ -2879,7 +2879,7 @@ func init() {
 		}
 		fmt.Println(msg)
 		if cfg.Reaper.reapOnClose() {
-			reapClosedBeadPanes(cfg, h.on(cfg.coordSocket()), pos[0], os.Stderr)
+			reapClosedTaskPanes(cfg, h.on(cfg.coordSocket()), pos[0], os.Stderr)
 		}
 		return nil
 	}})

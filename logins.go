@@ -433,13 +433,13 @@ func withLoginLock(fn func(*LoginState) (dirty bool, err error)) error {
 
 // LoginEnv is what a pass reads and changes, so tests run it on fakes.
 type LoginEnv struct {
-	show func(id string) (Bead, error)
+	show func(id string) (Task, error)
 	// commit appends note to expected and returns it to in_progress, guarded
 	// on expected's revision (the operator's answer path).
-	commit func(expected Bead, note string) error
+	commit func(expected Task, note string) error
 	// wake prompts b's idle worker and says what happened.
-	wake     func(b Bead, prompt string) string
-	create   func(BeadCreateOpts) (Bead, error)
+	wake     func(b Task, prompt string) string
+	create   func(TaskCreateOpts) (Task, error)
 	dispatch func(id string, opts DispatchOpts) (string, error)
 	verify   func(argv []string) error
 	event    func(Event) error
@@ -451,13 +451,13 @@ type LoginEnv struct {
 
 func liveLoginEnv(cfg Config, h Herdr) LoginEnv {
 	hh := h.on(cfg.coordSocket())
-	bd := Beads{dir: cfg.beadsDir()}
+	bd := Tasks{dir: cfg.tasksDir()}
 	pe := livePromptEnv(cfg, hh)
 	pe.show = bd.Show
 	return LoginEnv{
 		show:   bd.Show,
 		commit: bd.commitNeedsMeAnswer,
-		wake: func(b Bead, prompt string) string {
+		wake: func(b Task, prompt string) string {
 			host, a := questionWorker(pe, b)
 			switch {
 			case a == nil:
@@ -525,7 +525,7 @@ func (e LoginEnv) record(r journalRecord) {
 // loginWaitingRun is the pending RUN: command of b when b waits on it
 // alone: needs_me, one clear RUN: not paired with a question, and not a
 // login helper itself. It is "" otherwise.
-func loginWaitingRun(b Bead) string {
+func loginWaitingRun(b Task) string {
 	if b.Status != StatusNeedsMe || hasLoginLabel(b) || !hasPendingRun(b.Notes) {
 		return ""
 	}
@@ -536,7 +536,7 @@ func loginWaitingRun(b Bead) string {
 	return r.command
 }
 
-func hasLoginLabel(b Bead) bool {
+func hasLoginLabel(b Task) bool {
 	return slices.ContainsFunc(b.Labels, func(l string) bool { return strings.HasPrefix(l, loginLabel) })
 }
 
@@ -545,7 +545,7 @@ func hasLoginLabel(b Bead) bool {
 // outright while autonomy is off or b's breaker is tripped, whatever the
 // class. Like intake, it reads the level without the automated
 // human-approval floor.
-func loginDial(cfg Config, env LoginEnv, b Bead, r resolvedLogin, now time.Time) (bool, int, int, string) {
+func loginDial(cfg Config, env LoginEnv, b Task, r resolvedLogin, now time.Time) (bool, int, int, string) {
 	cls := r.Class
 	if env.autonomy == nil {
 		return false, 0, cls, "autonomy state unavailable"
@@ -585,14 +585,14 @@ type loginPass struct {
 	env     LoginEnv
 	now     time.Time
 	logins  map[string]resolvedLogin
-	waiting map[string][]Bead
-	helpers map[string]Bead
-	open    map[string]Bead
+	waiting map[string][]Task
+	helpers map[string]Task
+	open    map[string]Task
 }
 
-func newLoginPass(cfg Config, env LoginEnv, beads []Bead, now time.Time) loginPass {
-	p := loginPass{cfg: cfg, env: env, now: now, logins: map[string]resolvedLogin{}, waiting: map[string][]Bead{}, helpers: map[string]Bead{}, open: map[string]Bead{}}
-	for _, b := range beads {
+func newLoginPass(cfg Config, env LoginEnv, tasks []Task, now time.Time) loginPass {
+	p := loginPass{cfg: cfg, env: env, now: now, logins: map[string]resolvedLogin{}, waiting: map[string][]Task{}, helpers: map[string]Task{}, open: map[string]Task{}}
+	for _, b := range tasks {
 		if b.Status == StatusClosed {
 			continue
 		}
@@ -630,11 +630,11 @@ func (p loginPass) idle(st LoginState) bool {
 
 // runLoginPass runs one pass over the non-closed tasks. With [login]
 // enabled = false it returns at once, reading and writing nothing.
-func runLoginPass(cfg Config, env LoginEnv, beads []Bead) ([]LoginPassResult, error) {
+func runLoginPass(cfg Config, env LoginEnv, tasks []Task) ([]LoginPassResult, error) {
 	if !cfg.Login.Enabled {
 		return nil, nil
 	}
-	p := newLoginPass(cfg, env, beads, env.clock())
+	p := newLoginPass(cfg, env, tasks, env.clock())
 	if st, err := loadLoginState(); err != nil {
 		return nil, err
 	} else if p.idle(st) {
@@ -751,7 +751,7 @@ func (p loginPass) step(r resolvedLogin, es *LoginEntryState) LoginPassResult {
 				if len(r.Verify) == 0 {
 					result = fmt.Sprintf("signed in by login helper %s (the command exited 0)", closed)
 				}
-				p.env.record(journalRecord{At: p.now, Kind: journalLogin, Bead: closed, Class: r.Class, Action: loginCompleted, Pass: true,
+				p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: closed, Class: r.Class, Action: loginCompleted, Pass: true,
 					Text: fmt.Sprintf("login %s: helper %s closed: %s", r.Command, closed, result)})
 				res.Outcome = loginCompleted
 				res.Released, res.Denied = p.release(r, es, waiting, result)
@@ -773,7 +773,7 @@ func (p loginPass) step(r resolvedLogin, es *LoginEntryState) LoginPassResult {
 	if len(waiting) == 0 {
 		return res
 	}
-	var admitted []Bead
+	var admitted []Task
 	for _, b := range waiting {
 		if ok, _, cls, why := loginDial(p.cfg, p.env, b, r, p.now); !ok {
 			p.deny(r, es, b, cls, why)
@@ -818,7 +818,7 @@ func (p loginPass) step(r resolvedLogin, es *LoginEntryState) LoginPassResult {
 	return res
 }
 
-func loginIDs(bs []Bead) []string {
+func loginIDs(bs []Task) []string {
 	out := make([]string, 0, len(bs))
 	for _, b := range bs {
 		out = append(out, b.ID)
@@ -827,9 +827,9 @@ func loginIDs(bs []Bead) []string {
 }
 
 // pruneDenied forgets refusals for tasks that no longer wait.
-func (p loginPass) pruneDenied(es *LoginEntryState, waiting []Bead) {
+func (p loginPass) pruneDenied(es *LoginEntryState, waiting []Task) {
 	for id := range es.Denied {
-		if !slices.ContainsFunc(waiting, func(b Bead) bool { return b.ID == id }) {
+		if !slices.ContainsFunc(waiting, func(b Task) bool { return b.ID == id }) {
 			delete(es.Denied, id)
 		}
 	}
@@ -840,7 +840,7 @@ func (p loginPass) pruneDenied(es *LoginEntryState, waiting []Bead) {
 
 // deny records a dial refusal: in the journal once per reason, never in the
 // inbox. The task stays with the operator.
-func (p loginPass) deny(r resolvedLogin, es *LoginEntryState, b Bead, cls int, why string) {
+func (p loginPass) deny(r resolvedLogin, es *LoginEntryState, b Task, cls int, why string) {
 	if es.Denied[b.ID] == why {
 		return
 	}
@@ -848,19 +848,19 @@ func (p loginPass) deny(r resolvedLogin, es *LoginEntryState, b Bead, cls int, w
 		es.Denied = map[string]string{}
 	}
 	es.Denied[b.ID] = why
-	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Bead: b.ID, Class: cls, Action: loginDenied,
+	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: b.ID, Class: cls, Action: loginDenied,
 		Text: fmt.Sprintf("login %s left %s for the operator: %s", r.Command, b.ID, why)})
 }
 
 // block records an attempt that could not finish: the waiting tasks keep
 // their RUN: note, one inbox item is raised, and no new attempt starts for
 // retry_hours.
-func (p loginPass) block(r resolvedLogin, es *LoginEntryState, on string, waiting []Bead, why string) {
+func (p loginPass) block(r resolvedLogin, es *LoginEntryState, on string, waiting []Task, why string) {
 	es.Blocked, es.BlockedAt, es.RetryAt, es.LastError = true, p.now, p.now.Add(r.Retry), why
 	if on == "" && len(waiting) > 0 {
 		on = waiting[0].ID
 	}
-	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Bead: on, Class: r.Class, Action: loginBlocked,
+	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: on, Class: r.Class, Action: loginBlocked,
 		Text: fmt.Sprintf("login %s: %s", r.Command, why)})
 	if p.env.event == nil {
 		return
@@ -873,9 +873,9 @@ func (p loginPass) block(r resolvedLogin, es *LoginEntryState, on string, waitin
 		r.Command, shortTitle(why, 200), who, es.RetryAt.UTC().Format(time.RFC3339))
 	var clears *InboxCondition
 	if on != "" {
-		clears = &InboxCondition{Kind: "bead_closed", Bead: on}
+		clears = &InboxCondition{Kind: compatEventTaskClosed, Task: on}
 	}
-	if err := p.env.event(Event{Bead: on, Kind: EventLoginBlocked, Summary: summary, At: p.now, Clears: clears}); err != nil && p.env.logf != nil {
+	if err := p.env.event(Event{Task: on, Kind: EventLoginBlocked, Summary: summary, At: p.now, Clears: clears}); err != nil && p.env.logf != nil {
 		p.env.logf("login %s: inbox: %v", r.Key, err)
 	}
 }
@@ -883,7 +883,7 @@ func (p loginPass) block(r resolvedLogin, es *LoginEntryState, on string, waitin
 // release records RAN: on each task that still waits on r exactly, returns
 // it to in_progress, and prompts its idle worker. It re-reads each task and
 // re-checks the dial on what it reads; a task that changed is left alone.
-func (p loginPass) release(r resolvedLogin, es *LoginEntryState, waiting []Bead, result string) (released, denied []string) {
+func (p loginPass) release(r resolvedLogin, es *LoginEntryState, waiting []Task, result string) (released, denied []string) {
 	for _, w := range waiting {
 		b := w
 		if p.env.show != nil {
@@ -927,13 +927,13 @@ func (p loginPass) release(r resolvedLogin, es *LoginEntryState, waiting []Bead,
 				text += "; task changed after the commit, worker not prompted"
 			}
 		}
-		p.env.record(journalRecord{At: p.now, Kind: journalLogin, Bead: b.ID, Class: cls, Action: loginVerified, Pass: true, Text: text})
+		p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: b.ID, Class: cls, Action: loginVerified, Pass: true, Text: text})
 	}
 	return released, denied
 }
 
 // start creates and dispatches the one helper for r.
-func (p loginPass) start(r resolvedLogin, es *LoginEntryState, waiting []Bead, verr error, res *LoginPassResult) {
+func (p loginPass) start(r resolvedLogin, es *LoginEntryState, waiting []Task, verr error, res *LoginPassResult) {
 	if p.env.create == nil || p.env.dispatch == nil {
 		p.block(r, es, "", waiting, "task creator or dispatcher unavailable")
 		res.Outcome, res.Reason = loginBlocked, es.LastError
@@ -944,7 +944,7 @@ func (p loginPass) start(r resolvedLogin, es *LoginEntryState, waiting []Bead, v
 		prio = min(prio, b.Priority)
 	}
 	labels := []string{loginLabel + r.Key, intakeAutoLabel, LabelNext, roleLabel + r.Role}
-	created, err := p.env.create(BeadCreateOpts{
+	created, err := p.env.create(TaskCreateOpts{
 		Title:       "Complete login `" + shortTitle(r.Command, 60) + "` for " + strings.Join(loginIDs(waiting), ", "),
 		Type:        "task",
 		Priority:    max(prio, 0),
@@ -977,7 +977,7 @@ func (p loginPass) start(r resolvedLogin, es *LoginEntryState, waiting []Bead, v
 	if msg != "" {
 		text += " — " + shortTitle(msg, 100)
 	}
-	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Bead: created.ID, Class: r.Class, Action: loginStarted, Pass: true, Text: text})
+	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: created.ID, Class: r.Class, Action: loginStarted, Pass: true, Text: text})
 	res.Outcome = loginStarted
 }
 
@@ -1099,7 +1099,7 @@ func loginTickHook(t Ticker, p tickPass) error {
 	env := loginTickerEnv(t)
 	now := p.Now
 	env.now = func() time.Time { return now }
-	res, err := runLoginPass(t.cfg, env, p.AllBeads)
+	res, err := runLoginPass(t.cfg, env, p.AllTasks)
 	if err != nil {
 		return fmt.Errorf("login: %w", err)
 	}

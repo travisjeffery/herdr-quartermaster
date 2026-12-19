@@ -79,7 +79,7 @@ func decodeQMPErrorEnvelope(t *testing.T, raw string) qmpErrorEnvelope {
 // main (delegations, jobs, messages, signals, leases, and device notifications)
 // emits into <state>/events/log.jsonl through the qmp sink and appears in
 // `events poll` with strictly increasing global seq, typed envelopes, and
-// working kind/audience/bead filters.
+// working kind/audience/task filters.
 func TestEventLogAllActiveNounsOnMain(t *testing.T) {
 	setupEventLogTestEnv(t)
 	now := time.Date(2027, 2, 1, 10, 0, 0, 0, time.UTC)
@@ -87,7 +87,7 @@ func TestEventLogAllActiveNounsOnMain(t *testing.T) {
 	// 1. Delegations: run.created, run.updated, run.finished, run.amended, run.reply_rejected.
 	d1, err := CreateDelegation(DelegationRequest{
 		Goal:      "Verify deployment health",
-		Bead:      "task-del-1",
+		Task:      "task-del-1",
 		Key:       "k-del-1",
 		CreatedBy: "desk",
 	}, now)
@@ -112,7 +112,7 @@ func TestEventLogAllActiveNounsOnMain(t *testing.T) {
 	}
 	d2, err := CreateDelegation(DelegationRequest{
 		Goal:      "Canceled goal",
-		Bead:      "task-del-2",
+		Task:      "task-del-2",
 		Key:       "k-del-2",
 		CreatedBy: "desk",
 	}, now.Add(3*time.Second))
@@ -136,10 +136,10 @@ func TestEventLogAllActiveNounsOnMain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadJob: %v", err)
 	}
-	if err := appendJobEvent(jspec, jobEvent{At: now.Add(6 * time.Second), Kind: jobEventClaimed, Bead: "task-job-1"}); err != nil {
+	if err := appendJobEvent(jspec, jobEvent{At: now.Add(6 * time.Second), Kind: jobEventClaimed, Task: "task-job-1"}); err != nil {
 		t.Fatalf("appendJobEvent claimed: %v", err)
 	}
-	if err := appendJobEvent(jspec, jobEvent{At: now.Add(7 * time.Second), Kind: jobEventDone, Bead: "task-job-1", Summary: "status complete"}); err != nil {
+	if err := appendJobEvent(jspec, jobEvent{At: now.Add(7 * time.Second), Kind: jobEventDone, Task: "task-job-1", Summary: "status complete"}); err != nil {
 		t.Fatalf("appendJobEvent done: %v", err)
 	}
 
@@ -149,7 +149,7 @@ func TestEventLogAllActiveNounsOnMain(t *testing.T) {
 	mRec := messageRecord{
 		V:        qmpVersion,
 		ID:       "msg-0123456789ab",
-		To:       messageTo{Bead: "task-msg-1"},
+		To:       messageTo{Task: "task-msg-1"},
 		From:     &qmpActor{Kind: qmpKindCoordinator},
 		State:    messageQueued,
 		NotAfter: &notAfter,
@@ -166,34 +166,34 @@ func TestEventLogAllActiveNounsOnMain(t *testing.T) {
 
 	// 4. Signals: signal.set.
 	if _, _, err := emitSignal(signalEmitRequest{
-		Bead:   "task-sig-1",
+		Task:   "task-sig-1",
 		Name:   "deploy",
 		Value:  "verified",
 		Source: signalAsserted,
 		Note:   "all pods healthy",
-	}, &qmpActor{Kind: qmpKindWorker, Bead: "task-sig-1"}, now.Add(13*time.Second)); err != nil {
+	}, &qmpActor{Kind: qmpKindWorker, Task: "task-sig-1"}, now.Add(13*time.Second)); err != nil {
 		t.Fatalf("emitSignal: %v", err)
 	}
 
 	// 5. Leases: lease.acquired, lease.released, lease.expired.
 	l1, err := acquireLease(leaseAcquireRequest{
 		Resource:   "iac:example-stack",
-		Bead:       "task-lse-1",
+		Task:       "task-lse-1",
 		TTLSeconds: int64((30 * time.Minute).Seconds()),
 		Purpose:    "apply stack",
-	}, &qmpActor{Kind: qmpKindWorker, Bead: "task-lse-1"}, now.Add(14*time.Second))
+	}, &qmpActor{Kind: qmpKindWorker, Task: "task-lse-1"}, now.Add(14*time.Second))
 	if err != nil {
 		t.Fatalf("acquireLease 1: %v", err)
 	}
-	if _, err := releaseLease(l1.ID, "task-lse-1", &qmpActor{Kind: qmpKindWorker, Bead: "task-lse-1"}, now.Add(15*time.Second)); err != nil {
+	if _, err := releaseLease(l1.ID, "task-lse-1", &qmpActor{Kind: qmpKindWorker, Task: "task-lse-1"}, now.Add(15*time.Second)); err != nil {
 		t.Fatalf("releaseLease: %v", err)
 	}
 	if _, err := acquireLease(leaseAcquireRequest{
 		Resource:   "iac:example-stack-2",
-		Bead:       "task-lse-2",
+		Task:       "task-lse-2",
 		TTLSeconds: int64(time.Minute.Seconds()),
 		Purpose:    "expiring stack",
-	}, &qmpActor{Kind: qmpKindWorker, Bead: "task-lse-2"}, now.Add(16*time.Second)); err != nil {
+	}, &qmpActor{Kind: qmpKindWorker, Task: "task-lse-2"}, now.Add(16*time.Second)); err != nil {
 		t.Fatalf("acquireLease 2: %v", err)
 	}
 	if _, err := reapLeases(tickPass{Now: now.Add(20 * time.Minute)}, nil); err != nil {
@@ -209,7 +209,7 @@ func TestEventLogAllActiveNounsOnMain(t *testing.T) {
 			At:      now.Add(21 * time.Minute).Format(time.RFC3339),
 			Title:   "Quartermaster: needs_me",
 			Body:    "task-ntf-1: Approve rollout?",
-			Items:   []NotifyItem{{Bead: "task-ntf-1", Reason: "needs_me", Summary: "Approve rollout?", Class: &c7}},
+			Items:   []NotifyItem{{Task: "task-ntf-1", Reason: "needs_me", Summary: "Approve rollout?", Class: &c7}},
 		},
 		{
 			Version: 1,
@@ -217,7 +217,7 @@ func TestEventLogAllActiveNounsOnMain(t *testing.T) {
 			At:      now.Add(22 * time.Minute).Format(time.RFC3339),
 			Title:   "Quartermaster: PR merged",
 			Body:    "task-ntf-2: example/app#42 merged",
-			Items:   []NotifyItem{{Bead: "task-ntf-2", Reason: "pr_merged", Summary: "merged", PR: "example/app#42"}},
+			Items:   []NotifyItem{{Task: "task-ntf-2", Reason: "pr_merged", Summary: "merged", PR: "example/app#42"}},
 		},
 	}); err != nil {
 		t.Fatalf("appendNotifyFeedEvents: %v", err)
@@ -353,7 +353,7 @@ func TestEventLogConcurrentWriterHelper(t *testing.T) {
 			Kind:     qmpEventSignalSet,
 			At:       time.Now().UTC(),
 			Audience: []string{qmpKindCoordinator},
-			Subject:  qmpSubject{Bead: "task-w" + writerID},
+			Subject:  qmpSubject{Task: "task-w" + writerID},
 			Data:     data,
 			Text:     fmt.Sprintf("writer %s event %d", writerID, i),
 		}); err != nil {
@@ -474,7 +474,7 @@ func TestEventLogRotationAndSimulatedTickerRestart(t *testing.T) {
 				Kind:     qmpEventSignalSet,
 				At:       time.Date(2027, 2, 1, 12, 0, i, 0, time.UTC),
 				Audience: []string{qmpKindCoordinator},
-				Subject:  qmpSubject{Bead: "task-rot"},
+				Subject:  qmpSubject{Task: "task-rot"},
 				Data:     json.RawMessage(fmt.Sprintf(`{"n":%d,"pad":"%s"}`, i, strings.Repeat("x", 80))),
 				Text:     fmt.Sprintf("rot event %d", i),
 			}); err != nil {
@@ -603,7 +603,7 @@ func TestEventLogRotationAndSimulatedTickerRestart(t *testing.T) {
 		Kind:     qmpEventSignalSet,
 		At:       time.Date(2027, 2, 1, 13, 0, 0, 0, time.UTC),
 		Audience: []string{qmpKindCoordinator},
-		Subject:  qmpSubject{Bead: "task-recover"},
+		Subject:  qmpSubject{Task: "task-recover"},
 		Text:     "recovered after crash",
 	})
 	if err != nil {
@@ -616,7 +616,7 @@ func TestEventLogRotationAndSimulatedTickerRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(afterCrash.Events) != 1 || afterCrash.Events[0].Seq != 51 || afterCrash.Events[0].Subject.Bead != "task-recover" {
+	if len(afterCrash.Events) != 1 || afterCrash.Events[0].Seq != 51 || afterCrash.Events[0].Subject.Task != "task-recover" {
 		t.Fatalf("afterCrash poll = %+v", afterCrash)
 	}
 }
@@ -645,10 +645,10 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 	if _, err := tapSecret(); err != nil {
 		t.Fatalf("tapSecret: %v", err)
 	}
-	// Seed events for bead task-a and foreign bead task-b.
+	// Seed events for task task-a and foreign task task-b.
 	if _, err := eventLogAppend(qmpEvent{
 		Kind: qmpEventSignalSet, At: baseNow, Audience: []string{"worker"},
-		Subject: qmpSubject{Bead: "task-a"}, Text: "alpha-1",
+		Subject: qmpSubject{Task: "task-a"}, Text: "alpha-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +656,7 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 	scopeA := CursorScope{
 		PrincipalID:   "worker:task-a",
 		RevocationGen: "gen-1",
-		Bead:          "task-a",
+		Task:          "task-a",
 		Projection:    "worker",
 		StreamKind:    cursorStreamEvents,
 		Sort:          "seq_asc",
@@ -664,7 +664,7 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 	scopeB := CursorScope{
 		PrincipalID:   "worker:task-b",
 		RevocationGen: "gen-1",
-		Bead:          "task-b",
+		Task:          "task-b",
 		Projection:    "worker",
 		StreamKind:    cursorStreamEvents,
 		Sort:          "seq_asc",
@@ -684,7 +684,7 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 		t.Fatalf("unexpected page1: %+v", page1)
 	}
 
-	// 2. Confidentiality: ciphertext hides principal, bead, seq, and uses unique nonces.
+	// 2. Confidentiality: ciphertext hides principal, task, seq, and uses unique nonces.
 	page1Again, err := pollEventLogScoped(ScopedEventPollRequest{
 		Scope: scopeA,
 		Limit: 10,
@@ -810,7 +810,7 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 		{"wrong principal live cursor", scopeB, baseNow.Add(time.Minute)},
 		{"wrong principal EXPIRED cursor (no expiry oracle)", scopeB, baseNow.Add(time.Hour)},
 		{"revoked generation live cursor", CursorScope{
-			PrincipalID: scopeA.PrincipalID, RevocationGen: "gen-2", Bead: scopeA.Bead,
+			PrincipalID: scopeA.PrincipalID, RevocationGen: "gen-2", Task: scopeA.Task,
 			Projection: scopeA.Projection, StreamKind: scopeA.StreamKind, Sort: scopeA.Sort,
 		}, baseNow.Add(time.Minute)},
 	} {
@@ -830,14 +830,14 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		if _, err := eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: baseNow.Add(time.Duration(i+1) * time.Second),
-			Audience: []string{"worker"}, Subject: qmpSubject{Bead: "task-b"}, Text: fmt.Sprintf("foreign-%d", i),
+			Audience: []string{"worker"}, Subject: qmpSubject{Task: "task-b"}, Text: fmt.Sprintf("foreign-%d", i),
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := eventLogAppend(qmpEvent{
 		Kind: qmpEventSignalSet, At: baseNow.Add(20 * time.Second),
-		Audience: []string{"worker"}, Subject: qmpSubject{Bead: "task-a"}, Text: "alpha-2",
+		Audience: []string{"worker"}, Subject: qmpSubject{Task: "task-a"}, Text: "alpha-2",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -849,7 +849,7 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("page2 after foreign events: %v", err)
 	}
-	if len(page2.Events) != 1 || page2.Events[0].Text != "alpha-2" || page2.Events[0].Subject.Bead != "task-a" {
+	if len(page2.Events) != 1 || page2.Events[0].Text != "alpha-2" || page2.Events[0].Subject.Task != "task-a" {
 		t.Fatalf("page2 events = %+v, want single alpha-2 for task-a", page2.Events)
 	}
 	rawPage2, err := json.Marshal(page2)
@@ -872,7 +872,7 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 		t.Fatalf("scoped event leaked raw global seq: %s", rawPage2)
 	}
 	if strings.Contains(string(rawPage2), "task-b") || strings.Contains(string(rawPage2), "foreign-") {
-		t.Fatalf("scoped page leaked foreign bead content: %s", rawPage2)
+		t.Fatalf("scoped page leaked foreign task content: %s", rawPage2)
 	}
 
 	// 8. Retention floor eviction & epoch mismatch -> 410 cursor_expired.
@@ -881,7 +881,7 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		if _, err := eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: baseNow.Add(time.Duration(30+i) * time.Second),
-			Audience: []string{"worker"}, Subject: qmpSubject{Bead: "task-b"},
+			Audience: []string{"worker"}, Subject: qmpSubject{Task: "task-b"},
 			Data: json.RawMessage(fmt.Sprintf(`{"pad":"%s"}`, strings.Repeat("z", 100))),
 			Text: fmt.Sprintf("evictor-%d", i),
 		}); err != nil {
@@ -935,7 +935,7 @@ func TestEventLogConfidentialCursors(t *testing.T) {
 		t.Fatal(err)
 	}
 	scopeHashScope := scopeA
-	scopeHashScope.FilterHash = (EventFilter{Bead: "task-a"}).filterHash()
+	scopeHashScope.FilterHash = (EventFilter{Task: "task-a"}).filterHash()
 	aheadTok, _, err := sealEventCursor(key, scopeHashScope, EventCursorBounds{
 		Lineage: meta.Lineage, Epoch: meta.Epoch, FloorSeq: meta.FloorSeq, HighWater: meta.LatestSeq + 50,
 	}, meta.LatestSeq+50, "", baseNow.Add(3*time.Minute), cursorDefaultTTL, time.Time{})
@@ -962,7 +962,7 @@ func TestEventLogWaitTimeoutAndFastWake(t *testing.T) {
 
 	ev1, err := eventLogAppend(qmpEvent{
 		Kind: qmpEventSignalSet, At: time.Now().UTC(),
-		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-wait"}, Text: "seed",
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-wait"}, Text: "seed",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1003,7 +1003,7 @@ func TestEventLogWaitTimeoutAndFastWake(t *testing.T) {
 	writeAt := time.Now()
 	if _, err := qmpEmit(qmpEvent{
 		Kind: qmpEventSignalSet, At: time.Now().UTC(),
-		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-wait"}, Text: "in-proc wake",
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-wait"}, Text: "in-proc wake",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1127,7 +1127,7 @@ func TestEventLogWaitTimeoutAndFastWake(t *testing.T) {
 	scopedWriteAt := time.Now()
 	if _, err := qmpEmit(qmpEvent{
 		Kind: qmpEventSignalSet, At: time.Now().UTC(),
-		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-wait-scoped"}, Text: "scoped wake",
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-wait-scoped"}, Text: "scoped wake",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1183,7 +1183,7 @@ func TestEventLogSanitizationNoTapURLOrSecrets(t *testing.T) {
 		Kind:     qmpEventSignalSet,
 		At:       now,
 		Audience: []string{qmpKindCoordinator},
-		Subject:  qmpSubject{Bead: "task-sec"},
+		Subject:  qmpSubject{Task: "task-sec"},
 		Data:     dirtyData,
 		Text:     "Approve http://100.64.2.9:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab Bearer secret_token_abc999 sk_live_1234567890abcdef",
 	}); err != nil {
@@ -1198,7 +1198,7 @@ func TestEventLogSanitizationNoTapURLOrSecrets(t *testing.T) {
 		Title:    "Quartermaster: needs_me",
 		Body:     "task-sec: http://100.64.2.9:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab sk_live_1234567890abcdef",
 		InboxURL: "http://100.64.2.9:8642/inbox",
-		Items:    []NotifyItem{{Bead: "task-sec", Reason: "needs_me", Summary: "Bearer secret_token_abc999"}},
+		Items:    []NotifyItem{{Task: "task-sec", Reason: "needs_me", Summary: "Bearer secret_token_abc999"}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -1231,7 +1231,7 @@ func TestEventLogSanitizationNoTapURLOrSecrets(t *testing.T) {
 }
 
 // TestEventLogCLIErrorsAudiencesAndReadOnlyInert tests command registration,
-// strictly read-only empty-dir polling, worker own-bead scope enforcement,
+// strictly read-only empty-dir polling, worker own-task scope enforcement,
 // and qmp/1 typed error envelopes with exit codes 10-15.
 func TestEventLogCLIErrorsAudiencesAndReadOnlyInert(t *testing.T) {
 	setupEventLogTestEnv(t)
@@ -1256,11 +1256,11 @@ func TestEventLogCLIErrorsAudiencesAndReadOnlyInert(t *testing.T) {
 		t.Fatalf("empty events poll created %s (stat err = %v)", eventsDir(), statErr)
 	}
 
-	// Seed two beads.
-	_, _ = eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: time.Now().UTC(), Audience: []string{"worker"}, Subject: qmpSubject{Bead: "task-a"}, Text: "a-only"})
-	_, _ = eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: time.Now().UTC(), Audience: []string{"worker"}, Subject: qmpSubject{Bead: "task-b"}, Text: "b-only"})
+	// Seed two tasks.
+	_, _ = eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: time.Now().UTC(), Audience: []string{"worker"}, Subject: qmpSubject{Task: "task-a"}, Text: "a-only"})
+	_, _ = eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: time.Now().UTC(), Audience: []string{"worker"}, Subject: qmpSubject{Task: "task-b"}, Text: "b-only"})
 
-	// Worker caller defaults to scoped cur1.* view restricted to its own bead.
+	// Worker caller defaults to scoped cur1.* view restricted to its own task.
 	workerA := func(k string) string {
 		if k == "QUARTERMASTER_BEAD" {
 			return "task-a"
@@ -1281,10 +1281,10 @@ func TestEventLogCLIErrorsAudiencesAndReadOnlyInert(t *testing.T) {
 	if err := json.Unmarshal([]byte(wOut), &wPage); err != nil {
 		t.Fatalf("unmarshal worker page: %v\n%s", err, wOut)
 	}
-	if len(wPage.Events) != 1 || wPage.Events[0].Subject.Bead != "task-a" || !strings.HasPrefix(wPage.NextCursor, cursorPrefix) {
+	if len(wPage.Events) != 1 || wPage.Events[0].Subject.Task != "task-a" || !strings.HasPrefix(wPage.NextCursor, cursorPrefix) {
 		t.Fatalf("workerA page = %+v", wPage)
 	}
-	// Worker cannot read another bead or use global --since or steal another worker's cursor.
+	// Worker cannot read another task or use global --since or steal another worker's cursor.
 	for _, tc := range []struct {
 		name   string
 		getenv func(string) string
@@ -1292,8 +1292,8 @@ func TestEventLogCLIErrorsAudiencesAndReadOnlyInert(t *testing.T) {
 		code   qmpCode
 		exit   int
 	}{
-		{"worker foreign bead", workerA, []string{"poll", "--bead", "task-b", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
-		{"worker spoofed --by operator foreign bead", workerA, []string{"poll", "--by", "human", "--bead", "task-b", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
+		{"worker foreign task", workerA, []string{"poll", "--bead", "task-b", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
+		{"worker spoofed --by operator foreign task", workerA, []string{"poll", "--by", "human", "--bead", "task-b", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
 		{"worker raw --since", workerA, []string{"poll", "--since", "0", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
 		{"worker stolen cursor", workerB, []string{"poll", "--cursor", wPage.NextCursor, "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
 		{"tampered cursor", nil, []string{"poll", "--cursor", "cur1.tampered", "--json"}, qmpCursorInvalid, qmpExitInvalid},
@@ -1350,7 +1350,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		t0 := time.Date(2027, 4, 1, 10, 0, 0, 0, time.UTC)
 		_, _ = eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: t0, Audience: []string{qmpKindCoordinator},
-			Subject: qmpSubject{Bead: "task-clk"}, Text: "seed",
+			Subject: qmpSubject{Task: "task-clk"}, Text: "seed",
 		})
 		var clockOffset atomic.Int64
 		env := eventsCmdEnv{
@@ -1400,7 +1400,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 			clockOffset.Store(int64(5 * time.Minute))
 			_, _ = eventLogAppend(qmpEvent{
 				Kind: qmpEventSignalSet, At: t0.Add(5 * time.Minute),
-				Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-clk"}, Text: "after 5m",
+				Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-clk"}, Text: "after 5m",
 			})
 		}()
 		var wakeBuf bytes.Buffer
@@ -1421,7 +1421,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		setupEventLogTestEnv(t)
 		_, _ = eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: time.Now().UTC(),
-			Audience: []string{qmpKindDesk, qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-iso"}, Text: "iso",
+			Audience: []string{qmpKindDesk, qmpKindCoordinator}, Subject: qmpSubject{Task: "task-iso"}, Text: "iso",
 		})
 		opEnv := func(string) string { return "" }
 		deskEnv := func(k string) string {
@@ -1482,7 +1482,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 			At:      "http://100.64.2.9:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab sk_live_1234567890abcdef",
 			Title:   "Quartermaster: needs_me",
 			Body:    "task-at: clean body",
-			Items:   []NotifyItem{{Bead: "task-at", Reason: "needs_me", Summary: "clean"}},
+			Items:   []NotifyItem{{Task: "task-at", Reason: "needs_me", Summary: "clean"}},
 		}}); err != nil {
 			t.Fatalf("appendNotifyFeedEvents dirty At: %v", err)
 		}
@@ -1497,7 +1497,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 			Kind:     "notify.custom",
 			At:       now,
 			Audience: []string{qmpKindCoordinator},
-			Subject:  qmpSubject{Bead: "task-custom"},
+			Subject:  qmpSubject{Task: "task-custom"},
 			Data:     customData,
 			Text:     "custom notify",
 		}); err != nil {
@@ -1513,7 +1513,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 			Kind:     qmpEventDecisionOpened,
 			At:       now.Add(time.Second),
 			Audience: []string{qmpKindDesk},
-			Subject:  qmpSubject{Bead: "task-dec", Decision: "dec-0123456789ab"},
+			Subject:  qmpSubject{Task: "task-dec", Decision: "dec-0123456789ab"},
 			Data:     decData,
 			Text:     "decision opened",
 		}); err != nil {
@@ -1573,7 +1573,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		time.Sleep(35 * time.Millisecond)
 		if _, err := eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: time.Now().UTC(),
-			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-ro"}, Text: "ro-wake",
+			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-ro"}, Text: "ro-wake",
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1587,9 +1587,9 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		setupEventLogTestEnv(t)
 		now := time.Date(2027, 4, 3, 8, 0, 0, 0, time.UTC)
 		// Event 1 matches; events 2..5 do not match.
-		_, _ = eventLogAppend(qmpEvent{Kind: qmpEventLeaseAcquired, At: now, Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-f"}, Text: "match-1"})
+		_, _ = eventLogAppend(qmpEvent{Kind: qmpEventLeaseAcquired, At: now, Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-f"}, Text: "match-1"})
 		for i := 0; i < 4; i++ {
-			_, _ = eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: now.Add(time.Duration(i+1) * time.Second), Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-f"}, Text: "other"})
+			_, _ = eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: now.Add(time.Duration(i+1) * time.Second), Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-f"}, Text: "other"})
 		}
 		resp, err := pollEventLog(EventPollRequest{Since: 0, Limit: 10, Filter: EventFilter{Kinds: []string{qmpEventLeaseAcquired}}})
 		if err != nil {
@@ -1599,7 +1599,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 			t.Fatalf("filtered !hasMore poll = %+v, want next_since=5 latest_seq=5", resp)
 		}
 		// With limit=1 and a second match at seq 6, has_more is true and next_since stays at 1.
-		_, _ = eventLogAppend(qmpEvent{Kind: qmpEventLeaseAcquired, At: now.Add(10 * time.Second), Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-f"}, Text: "match-2"})
+		_, _ = eventLogAppend(qmpEvent{Kind: qmpEventLeaseAcquired, At: now.Add(10 * time.Second), Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-f"}, Text: "match-2"})
 		respMore, err := pollEventLog(EventPollRequest{Since: 0, Limit: 1, Filter: EventFilter{Kinds: []string{qmpEventLeaseAcquired}}})
 		if err != nil {
 			t.Fatal(err)
@@ -1681,7 +1681,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		t0 := time.Date(2027, 4, 5, 9, 0, 0, 0, time.UTC)
 		if _, err := eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: t0,
-			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-cl"}, Text: "seed",
+			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-cl"}, Text: "seed",
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1750,7 +1750,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		// 4. Cursor-less wait still detects mid-wait retention-floor eviction -> 410 cursor_expired.
 		eventLogMaxFileBytes = 512
 		eventLogMaxArchives = 1
-		evictScope := CursorScope{PrincipalID: "worker:task-cl", Bead: "task-cl", Projection: "worker", StreamKind: cursorStreamEvents, Sort: "seq_asc"}
+		evictScope := CursorScope{PrincipalID: "worker:task-cl", Task: "task-cl", Projection: "worker", StreamKind: cursorStreamEvents, Sort: "seq_asc"}
 		evictDone := make(chan struct{})
 		evictStop := make(chan struct{})
 		go func() {
@@ -1764,7 +1764,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 				}
 				_, _ = eventLogAppend(qmpEvent{
 					Kind: qmpEventSignalSet, At: t0.Add(time.Duration(i+1) * time.Second),
-					Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-other"},
+					Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-other"},
 					Data: json.RawMessage(fmt.Sprintf(`{"pad":"%s"}`, strings.Repeat("p", 120))),
 					Text: fmt.Sprintf("evict-%d", i),
 				})
@@ -1787,7 +1787,7 @@ func TestEventLogReviewRegressions(t *testing.T) {
 		now := time.Date(2027, 4, 6, 8, 0, 0, 0, time.UTC)
 		ev, err := eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: now,
-			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-heal"}, Text: "hello",
+			Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-heal"}, Text: "hello",
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1853,11 +1853,11 @@ func TestV2AuthB_StageEG4cCursorContinuation42To43AndNegatives(t *testing.T) {
 		PrincipalID:   "local:operator",
 		RevocationGen: "rgen-1",
 		Audience:      "",
-		Bead:          "work-0142",
+		Task:          "work-0142",
 		Projection:    "minimal",
 		StreamKind:    cursorStreamEvents,
 		Sort:          "seq_asc",
-		FilterHash:    EventFilter{Bead: "work-0142"}.filterHash(),
+		FilterHash:    EventFilter{Task: "work-0142"}.filterHash(),
 	}
 	if g4cScope.FilterHash != "f86332a141feb147d4cce8dce4320079944367c86fb55c55070d4dff7a0f5a3d" {
 		t.Fatalf("G4c FilterHash = %s", g4cScope.FilterHash)
@@ -1891,11 +1891,11 @@ func TestV2AuthB_StageEG4cCursorContinuation42To43AndNegatives(t *testing.T) {
 	runsScope := CursorScope{
 		PrincipalID:   "local:operator",
 		RevocationGen: "rgen-1",
-		Bead:          "work-0142",
+		Task:          "work-0142",
 		Projection:    "full",
 		StreamKind:    cursorStreamRuns,
 		Sort:          "created_at_asc",
-		FilterHash:    EventFilter{Bead: "work-0142"}.filterHash(),
+		FilterHash:    EventFilter{Task: "work-0142"}.filterHash(),
 	}
 	runsBounds := EventCursorBounds{
 		Lineage:   "inst-auth-0000000000000001",
@@ -1936,7 +1936,7 @@ func TestV2AuthB_StageEG4cCursorContinuation42To43AndNegatives(t *testing.T) {
 			ID:      fmt.Sprintf("evt-%012x", seq),
 			Kind:    qmpEventSignalSet,
 			At:      now42.Add(-time.Duration(42-seq) * time.Second),
-			Subject: qmpSubject{Bead: "work-0142"},
+			Subject: qmpSubject{Task: "work-0142"},
 			Text:    fmt.Sprintf("prior-%d", seq),
 		}
 		line, _ := json.Marshal(ev)
@@ -1950,7 +1950,7 @@ func TestV2AuthB_StageEG4cCursorContinuation42To43AndNegatives(t *testing.T) {
 		Kind: qmpEventRunRefused,
 		At:   now42,
 		Subject: qmpSubject{
-			Bead: "work-0142",
+			Task: "work-0142",
 			Run:  "run-v-2baf65f1150fa4c1c8e05d9dd29438dcdfd1083d146fe509c9208eceaf1c37df",
 		},
 		Data: json.RawMessage(`{"refusal_code":"unsupported_authority","reason":"delegated_close_disabled","required_gate":"D1"}`),
@@ -1979,7 +1979,7 @@ func TestV2AuthB_StageEG4cCursorContinuation42To43AndNegatives(t *testing.T) {
 	ev43, err := eventLogAppend(qmpEvent{
 		Kind:    qmpEventSignalSet,
 		At:      now42.Add(time.Second),
-		Subject: qmpSubject{Bead: "work-0142"},
+		Subject: qmpSubject{Task: "work-0142"},
 		Text:    "post-42-continuation",
 	})
 	if err != nil {
@@ -2088,11 +2088,11 @@ func TestEventLogCursorCodecMatchesStoreCodec(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	scope := CursorScope{
-		PrincipalID: "worker:task-7", RevocationGen: "g3", Audience: "worker", Bead: "task-7",
+		PrincipalID: "worker:task-7", RevocationGen: "g3", Audience: "worker", Task: "task-7",
 		Projection: "minimal", StreamKind: "events", Sort: "seq_asc", FilterHash: strings.Repeat("ab", 32),
 	}
 	sscope := qmstore.CursorScope{
-		PrincipalID: scope.PrincipalID, RevocationGen: scope.RevocationGen, Audience: scope.Audience, Bead: scope.Bead,
+		PrincipalID: scope.PrincipalID, RevocationGen: scope.RevocationGen, Audience: scope.Audience, Task: scope.Task,
 		Projection: scope.Projection, StreamKind: scope.StreamKind, Sort: scope.Sort, FilterHash: scope.FilterHash,
 	}
 	bounds := EventCursorBounds{Lineage: "lin-0011223344556677", Epoch: "ep-8899aabbccddeeff", FloorSeq: 3, HighWater: 42}

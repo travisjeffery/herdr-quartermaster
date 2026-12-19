@@ -248,7 +248,7 @@ func TestTickerForgeSkipsGHAndAutoPollsOnlyGitHubRepos(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Repo = gitlabRepo
 		cfg.Forge = forgeNone
-		tk := Ticker{cfg: cfg, herdr: newHerdr(), beads: Beads{}, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
+		tk := Ticker{cfg: cfg, herdr: newHerdr(), tasks: Tasks{}, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
 		st := TickerState{
 			Threads:      map[string]Snapshot{},
 			PRs:          map[string]PR{},
@@ -284,7 +284,7 @@ func TestTickerForgeSkipsGHAndAutoPollsOnlyGitHubRepos(t *testing.T) {
 		ghLog := filepath.Join(t.TempDir(), "gh.log")
 		setupFakeTools(t, ghLog, 1)
 
-		tk := Ticker{cfg: cfg, herdr: newHerdr(), beads: Beads{}, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
+		tk := Ticker{cfg: cfg, herdr: newHerdr(), tasks: Tasks{}, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
 		st := TickerState{Threads: map[string]Snapshot{}, PRs: map[string]PR{}}
 		_, _, _, _, _, _, ghRefreshed, err := tk.gatherAll(&st, now)
 		if err != nil {
@@ -307,7 +307,7 @@ func TestTickerForgeSkipsGHAndAutoPollsOnlyGitHubRepos(t *testing.T) {
 		cfg.Forge = forgeAuto
 		cfg.Repo = gitlabRepo
 		cfg.Repos = map[string]string{"local": localRepo}
-		tk := Ticker{cfg: cfg, herdr: newHerdr(), beads: Beads{}, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
+		tk := Ticker{cfg: cfg, herdr: newHerdr(), tasks: Tasks{}, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
 		st := TickerState{Threads: map[string]Snapshot{}, PRs: map[string]PR{}}
 		_, _, _, _, _, _, ghRefreshed, err := tk.gatherAll(&st, now)
 		if err != nil {
@@ -330,7 +330,7 @@ func TestTickerForgeSkipsGHAndAutoPollsOnlyGitHubRepos(t *testing.T) {
 		cfg.Forge = forgeAuto
 		cfg.Repo = gitlabRepo
 		cfg.Repos = map[string]string{"gh": ghRepo, "gl": gitlabRepo, "local": localRepo}
-		tk := Ticker{cfg: cfg, herdr: newHerdr(), beads: Beads{}, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
+		tk := Ticker{cfg: cfg, herdr: newHerdr(), tasks: Tasks{}, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
 		st := TickerState{Threads: map[string]Snapshot{}, PRs: map[string]PR{}}
 		_, _, _, _, _, _, ghRefreshed, err := tk.gatherAll(&st, now)
 		if err != nil {
@@ -459,7 +459,7 @@ func TestStatusAndContextSuppressGHBannersWhenForgeDisabledOrUnpolled(t *testing
 }
 
 func TestForgeAgnosticWorkerBriefs(t *testing.T) {
-	b := Bead{ID: "app-42", Title: "Add retry backoff"}
+	b := Task{ID: "app-42", Title: "Add retry backoff"}
 
 	t.Run("implementer brief without GitHub omits gh pr merge and GitHub Actions", func(t *testing.T) {
 		got := briefWithForge(b, "alice/app-42-retry", "/wt/app-42", "", "", false)
@@ -518,7 +518,7 @@ func TestForgeAgnosticWorkerBriefs(t *testing.T) {
 		}
 
 		sh := buildShiftBriefWithForge(b, builtinRolePreset(roleImplementer), ShiftHandoff{
-			Bead:        b.ID,
+			Task:        b.ID,
 			Title:       b.Title,
 			Role:        roleImplementer,
 			ShiftNumber: 2,
@@ -537,12 +537,12 @@ func TestVerifySkipsGitHubProbesWhenForgeDisabled(t *testing.T) {
 	gitlabRepo := initTestGitRepo(t, "git@gitlab.com:acme/service.git")
 	ghRepo := initTestGitRepo(t, "git@github.com:acme/app.git")
 
-	makeBead := func(id, repoLabelName string) Bead {
+	makeTask := func(id, repoLabelName string) Task {
 		var labels []string
 		if repoLabelName != "" {
 			labels = []string{repoLabel + repoLabelName}
 		}
-		return Bead{
+		return Task{
 			ID:          id,
 			Title:       "Fix retry loop",
 			Status:      StatusOpen,
@@ -556,11 +556,11 @@ func TestVerifySkipsGitHubProbesWhenForgeDisabled(t *testing.T) {
 	}
 
 	t.Run("forge = none skips all gh probes but keeps local duplicate and code checks", func(t *testing.T) {
-		b := makeBead("app-1", "")
+		b := makeTask("app-1", "")
 		dup := b
 		dup.ID, dup.Status, dup.CloseReason = "app-0", StatusClosed, "fixed locally"
 		f := newFake(b)
-		f.closedB = []Bead{dup}
+		f.closedB = []Task{dup}
 		f.code["then"] = "retryLoopHandler"
 		f.code["main2"] = ""
 		env := f.env()
@@ -612,9 +612,9 @@ func TestVerifySkipsGitHubProbesWhenForgeDisabled(t *testing.T) {
 	})
 
 	t.Run("forge = auto skips gh probes for GitLab repo while polling GitHub repo", func(t *testing.T) {
-		glBead := makeBead("app-gl", "gl")
-		ghBead := makeBead("app-gh", "gh")
-		f := newFake(glBead, ghBead)
+		glTask := makeTask("app-gl", "gl")
+		ghTask := makeTask("app-gh", "gh")
+		f := newFake(glTask, ghTask)
 		f.prs["https://github.com/acme/app/pull/77"] = prRef{URL: "https://github.com/acme/app/pull/77", State: "MERGED"}
 
 		cfg := vcfg(false)
@@ -625,11 +625,11 @@ func TestVerifySkipsGitHubProbesWhenForgeDisabled(t *testing.T) {
 		if _, err := verifyPass(cfg, f.env(), &st, nil, true, vNow); err != nil {
 			t.Fatalf("verifyPass failed under forge = auto: %v", err)
 		}
-		if m := st.Verified[glBead.ID]; m.Evidence[evPR].Class != "" {
-			t.Errorf("GitLab bead unexpectedly got GitHub PR evidence: %+v", m)
+		if m := st.Verified[glTask.ID]; m.Evidence[evPR].Class != "" {
+			t.Errorf("GitLab task unexpectedly got GitHub PR evidence: %+v", m)
 		}
-		if m := st.Verified[ghBead.ID]; m.Evidence[evPR].Class != evPR {
-			t.Errorf("GitHub bead missing PR evidence under forge = auto: %+v", m)
+		if m := st.Verified[ghTask.ID]; m.Evidence[evPR].Class != evPR {
+			t.Errorf("GitHub task missing PR evidence under forge = auto: %+v", m)
 		}
 	})
 }
@@ -637,7 +637,7 @@ func TestVerifySkipsGitHubProbesWhenForgeDisabled(t *testing.T) {
 func TestOrphanFinishSkipsGitHubWhenForgeDisabled(t *testing.T) {
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	gitlabRepo := initTestGitRepo(t, "git@gitlab.com:acme/service.git")
-	b := Bead{
+	b := Task{
 		ID:        "app-orph",
 		Title:     "Old task",
 		Status:    StatusOpen,
@@ -679,7 +679,7 @@ func TestOrphanFinishSkipsGitHubWhenForgeDisabled(t *testing.T) {
 					runCalls++
 					return Run{}, errors.New("gh must not be called")
 				},
-				closeBead: func(string, string) error {
+				closeTask: func(string, string) error {
 					closeCalls++
 					return nil
 				},
@@ -689,7 +689,7 @@ func TestOrphanFinishSkipsGitHubWhenForgeDisabled(t *testing.T) {
 					b.ID: {Number: 12, URL: "https://github.com/acme/app/pull/12", State: "MERGED", MergedAt: now.Add(-time.Hour)},
 				},
 			}
-			lines := orphanFinishPass(tc.cfg, env, &st, []Bead{b}, nil, true, now)
+			lines := orphanFinishPass(tc.cfg, env, &st, []Task{b}, nil, true, now)
 			if len(lines) != 0 || lookupCalls != 0 || runCalls != 0 || closeCalls != 0 {
 				t.Fatalf("expected orphanFinishPass to skip GitHub: lines=%v lookup=%d run=%d close=%d", lines, lookupCalls, runCalls, closeCalls)
 			}
@@ -699,7 +699,7 @@ func TestOrphanFinishSkipsGitHubWhenForgeDisabled(t *testing.T) {
 
 func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 	gitlabRepo := initTestGitRepo(t, "git@gitlab.com:acme/service.git")
-	b := Bead{
+	b := Task{
 		ID:          "app-close",
 		Title:       "Ship local fix",
 		Status:      StatusInProgress,
@@ -749,12 +749,12 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 			verified := false
 			closed := false
 			env := closeEnv{
-				show:      func(string) (Bead, error) { return b, nil },
+				show:      func(string) (Task, error) { return b, nil },
 				close:     func(string, string) error { closed = true; return nil },
 				note:      func(string, string) error { return nil },
 				setStatus: func(string, string) error { return nil },
 				setLabel:  func(string, string, bool) error { return nil },
-				enforce:   func(Bead, string) (string, error) { return "AUTO: [worker L4 C3]", nil },
+				enforce:   func(Task, string) (string, error) { return "AUTO: [worker L4 C3]", nil },
 				verify: func(_, p string) (string, error) {
 					verified = true
 					if strings.Contains(p, "gh pr/run/issue/release") {
@@ -766,8 +766,8 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 				record:  func(journalRecord) error { return nil },
 				now:     func() time.Time { return time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC) },
 			}
-			if err := closeBead(tc.cfg, env, b.ID, "verified locally", "worker", &out); err != nil {
-				t.Fatalf("closeBead failed: %v", err)
+			if err := closeTask(tc.cfg, env, b.ID, "verified locally", "worker", &out); err != nil {
+				t.Fatalf("closeTask failed: %v", err)
 			}
 			if !verified || !closed {
 				t.Fatalf("verified=%v closed=%v, want both true", verified, closed)
@@ -787,7 +787,7 @@ func TestOrphanFinishAutoMixedRepos(t *testing.T) {
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	gitlabRepo := initTestGitRepo(t, "git@gitlab.com:acme/service.git")
 	ghRepo := initTestGitRepo(t, "git@github.com:acme/app.git")
-	glBead := Bead{
+	glTask := Task{
 		ID:        "app-gl-orph",
 		Title:     "GitLab task",
 		Status:    StatusOpen,
@@ -795,7 +795,7 @@ func TestOrphanFinishAutoMixedRepos(t *testing.T) {
 		Notes:     "PR: https://github.com/acme/gl/pull/1",
 		UpdatedAt: now.Add(-2 * time.Hour),
 	}
-	ghBead := Bead{
+	ghTask := Task{
 		ID:        "app-gh-orph",
 		Title:     "GitHub task",
 		Status:    StatusOpen,
@@ -822,31 +822,31 @@ func TestOrphanFinishAutoMixedRepos(t *testing.T) {
 				},
 			}, nil
 		},
-		show: func(id string) (Bead, error) {
-			if id == ghBead.ID {
-				return ghBead, nil
+		show: func(id string) (Task, error) {
+			if id == ghTask.ID {
+				return ghTask, nil
 			}
-			return glBead, nil
+			return glTask, nil
 		},
 		agents:        func() ([]Agent, bool, error) { return nil, true, nil },
-		canCloseLevel: func(Bead) bool { return true },
-		enforce:       func(Bead, string, string) (string, error) { return "AUTO: [ticker L4 C3]", nil },
-		closeBead: func(id, _ string) error {
+		canCloseLevel: func(Task) bool { return true },
+		enforce:       func(Task, string, string) (string, error) { return "AUTO: [ticker L4 C3]", nil },
+		closeTask: func(id, _ string) error {
 			closed = append(closed, id)
 			return nil
 		},
 		note: func(string, string) error { return nil },
 	}
 	st := TickerState{}
-	orphanFinishPass(cfg, env, &st, []Bead{glBead, ghBead}, nil, true, now)
+	orphanFinishPass(cfg, env, &st, []Task{glTask, ghTask}, nil, true, now)
 	if !slices.Equal(lookedUp, []string{"https://github.com/acme/app/pull/2"}) {
-		t.Fatalf("lookedUp = %v, want only GitHub bead PR", lookedUp)
+		t.Fatalf("lookedUp = %v, want only GitHub task PR", lookedUp)
 	}
 	if len(closed) != 0 {
 		t.Fatalf("orphan finisher must admit 0 direct closes, got closed=%v", closed)
 	}
-	if mark := st.Orphans[ghBead.ID]; mark.Action != orphanActionNotified {
-		t.Fatalf("expected GitHub orphan bead %s to be notified (flag-only), got %+v", ghBead.ID, mark)
+	if mark := st.Orphans[ghTask.ID]; mark.Action != orphanActionNotified {
+		t.Fatalf("expected GitHub orphan task %s to be notified (flag-only), got %+v", ghTask.ID, mark)
 	}
 }
 

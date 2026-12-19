@@ -42,7 +42,7 @@ func TestDelegationReplyCrashHelper(t *testing.T) {
 	}
 	// TestMain clears the state dir variables; the parent's comes separately.
 	t.Setenv("QUARTERMASTER_STATE_DIR", os.Getenv("QM_DLG_CRASH_STATE"))
-	_, err := ReplyDelegation(os.Getenv("QM_DLG_CRASH_ID"), DelegationReply{State: DelegationDone, Summary: "shipped", Beads: []string{"b-1"}, By: "coordinator"}, time.Time{}, func(d Delegation) error {
+	_, err := ReplyDelegation(os.Getenv("QM_DLG_CRASH_ID"), DelegationReply{State: DelegationDone, Summary: "shipped", Tasks: []string{"b-1"}, By: "coordinator"}, time.Time{}, func(d Delegation) error {
 		if point == "after_hook" {
 			if _, _, err := emitDeskDelegationEvent(d, time.Time{}); err != nil {
 				t.Fatal(err)
@@ -70,7 +70,7 @@ func TestDelegationResultSurvivesReplyCrash(t *testing.T) {
 	for point, before := range map[string]int{"after_terminal": 0, "after_hook": 1} {
 		t.Run(point, func(t *testing.T) {
 			delegationStateDir(t)
-			d := mustCreateDelegation(t, DelegationRequest{Goal: "ship it", Bead: "b-1"})
+			d := mustCreateDelegation(t, DelegationRequest{Goal: "ship it", Task: "b-1"})
 			crashReply(t, d.ID, point)
 			got, err := GetDelegation(d.ID)
 			if err != nil || !got.Terminal || got.State != DelegationDone || got.Notified {
@@ -90,7 +90,7 @@ func TestDelegationResultSurvivesReplyCrash(t *testing.T) {
 				t.Fatalf("%d desk results after the ticker's passes, want 1: %+v", len(results), results)
 			}
 			r := results[0]
-			if r.Kind != DeskDelegationDone || r.Summary != "shipped" || r.Bead != "b-1" || r.Question != "ship it" {
+			if r.Kind != DeskDelegationDone || r.Summary != "shipped" || r.Task != "b-1" || r.Question != "ship it" {
 				t.Fatalf("result = %+v", r)
 			}
 			// Named for the delegation and its outcome.

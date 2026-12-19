@@ -38,7 +38,7 @@ import (
 // command the desk guide tells the model to run (deskAnswerHint's shape, by
 // the operator), in the desk model's environment and working directory, so
 // every fence still applies: task ownership, a card's passkey requirement
-// (checkAnswerProof), closeBead's guards. ack goes through the daemon's own
+// (checkAnswerProof), closeTask's guards. ack goes through the daemon's own
 // ack op, as the Web UI's ack button does. close goes to the model when
 // [tap] self_host_webauthn makes the Web UI's close need a passkey.
 //
@@ -165,7 +165,7 @@ func parseDeskRoute(text string) (deskRoute, bool) {
 			return deskRoute{}, false
 		}
 		target := fields[1]
-		if target != layer2Target && !isValidDeskAutonomyBeadID(target) {
+		if target != layer2Target && !isValidDeskAutonomyTaskID(target) {
 			return deskRoute{}, false
 		}
 		n, _ := strconv.Atoi(fields[2])
@@ -183,7 +183,7 @@ func parseDeskRoute(text string) (deskRoute, bool) {
 		if errMsg != "" {
 			return deskRoute{}, false
 		}
-		return deskRoute{Kind: deskRouteClose, Target: v.Bead, Args: []string{"close", v.Bead, "--reason", v.Reason}}, true
+		return deskRoute{Kind: deskRouteClose, Target: v.Task, Args: []string{"close", v.Task, "--reason", v.Reason}}, true
 	}
 	return deskRoute{}, false
 }
@@ -247,7 +247,7 @@ func (r *deskRouter) resolve(rt deskRoute) (deskRoute, bool) {
 		}
 		var args []string
 		for _, it := range items {
-			if it.Kind != DeskDecisionNeeded || (it.Bead != rt.Target && it.Target != rt.Target) {
+			if it.Kind != DeskDecisionNeeded || (it.Task != rt.Target && it.Target != rt.Target) {
 				continue
 			}
 			a := r.answerArgs(it.DeskEvent, rt.Choice)
@@ -280,14 +280,14 @@ func (r *deskRouter) answerArgs(e DeskEvent, n int) []string {
 	switch kind := deskDecisionKind(e); {
 	case kind == layer2DecisionKind && e.Target != "":
 		return []string{"answer", e.Target, choice, "--expect", e.ExpectHash, "--by", r.operator}
-	case kind == "prompt" && e.Bead != "":
-		args := []string{"answer", e.Bead, choice, "--expect", e.ExpectHash}
+	case kind == "prompt" && e.Task != "":
+		args := []string{"answer", e.Task, choice, "--expect", e.ExpectHash}
 		if e.Class != nil {
 			args = append(args, "--class", strconv.Itoa(*e.Class))
 		}
 		return append(args, "--by", r.operator)
-	case kind == "needs_me" && e.Bead != "" && !strings.HasPrefix(e.Question, "RUN: "):
-		return []string{"answer", e.Bead, choice, "--question", "--expect", e.ExpectHash, "--by", r.operator}
+	case kind == "needs_me" && e.Task != "" && !strings.HasPrefix(e.Question, "RUN: "):
+		return []string{"answer", e.Task, choice, "--question", "--expect", e.ExpectHash, "--by", r.operator}
 	}
 	return nil
 }

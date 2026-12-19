@@ -31,7 +31,7 @@ type rpcLogGap struct {
 
 type rpcMaintenanceReport struct {
 	Operation string `json:"operation"`
-	Bead      string `json:"bead"`
+	Task      string `json:"bead"` // compat: phase B (#434)
 	Applied   bool   `json:"applied"`
 	Change    bool   `json:"change"` // would change (preview), or did change (apply)
 	Before    int64  `json:"before_bytes,omitempty"`
@@ -43,7 +43,7 @@ type rpcMaintenanceReport struct {
 }
 
 type rpcCleanupRecord struct {
-	Bead  string    `json:"bead"`
+	Task  string    `json:"bead"` // compat: phase B (#434)
 	Cwd   string    `json:"cwd"`
 	Repo  string    `json:"repo"`
 	Head  string    `json:"head"`
@@ -89,7 +89,7 @@ func rpcMaintenancePath(path string, dir bool) error {
 func rpcMaintenanceLock(id string) (*os.File, rpcWorker, error) {
 	var w rpcWorker
 	if !rpcIDRE.MatchString(id) {
-		return nil, w, errors.New("invalid bead id")
+		return nil, w, errors.New("invalid task id")
 	}
 	for _, name := range []string{"worker.json", "lease", "status.json"} {
 		if err := rpcMaintenancePath(filepath.Join(rpcDir(id), name), false); err != nil {
@@ -108,7 +108,7 @@ func rpcMaintenanceLock(id string) (*os.File, rpcWorker, error) {
 	if err = rpcLoad(filepath.Join(rpcDir(id), "worker.json"), &w); err != nil {
 		return fail(err)
 	}
-	if w.Bead != id || w.Adoption != nil || w.Handoff != nil || w.Cwd != filepath.Join(rpcDir(id), "worktree") || w.Branch == "" {
+	if w.Task != id || w.Adoption != nil || w.Handoff != nil || w.Cwd != filepath.Join(rpcDir(id), "worktree") || w.Branch == "" {
 		return fail(errors.New("maintenance requires a native-dispatch reservation; adopted/handoff/TUI/worktree-free paths are preserved"))
 	}
 	if w.Fork != nil && !w.Fork.Ready {
@@ -118,7 +118,7 @@ func rpcMaintenanceLock(id string) (*os.File, rpcWorker, error) {
 	if err = rpcLoad(filepath.Join(rpcDir(id), "status.json"), &st); err != nil {
 		return fail(err)
 	}
-	if st.Bead != id || st.Phase != "stopped" || st.Error != "" || st.ChildPID != 0 || processAlive(st.PID) {
+	if st.Task != id || st.Phase != "stopped" || st.Error != "" || st.ChildPID != 0 || processAlive(st.PID) {
 		return fail(errors.New("no confirmed stopped owner; preserve worker and inspect status"))
 	}
 	if w.Fork != nil && (st.SessionID != w.Fork.SessionID || st.SessionFile != w.Fork.SessionFile) {
@@ -218,7 +218,7 @@ func rpcWalkRetention(f *os.File, fn func([]byte, string) error) error {
 // includes the gap record, so a crash cannot publish pruned data without its gap.
 // The caller holds the worker lease throughout both passes and publication.
 func rpcRetainEvents(id string, limit int64, apply bool, recheck func() error) (rpcMaintenanceReport, error) {
-	r := rpcMaintenanceReport{Operation: "retain", Bead: id, Message: "sessions, receipts, diagnostics and protected response/dialog events retained"}
+	r := rpcMaintenanceReport{Operation: "retain", Task: id, Message: "sessions, receipts, diagnostics and protected response/dialog events retained"}
 	if limit < 1024 {
 		return r, errors.New("event retention disabled or invalid; set [rpc_retention] event_bytes or --max-bytes to at least 1024")
 	}
@@ -382,10 +382,10 @@ type rpcCleanupEnv struct {
 	recheck func() error
 }
 
-func rpcRemoveWorktree(cfg Config, b Bead, w rpcWorker, apply bool, env rpcCleanupEnv) (rpcMaintenanceReport, error) {
-	r := rpcMaintenanceReport{Operation: "cleanup", Bead: b.ID, Worktree: w.Cwd, Message: "branch, reservation, saved sessions, receipts and logs retained"}
+func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcCleanupEnv) (rpcMaintenanceReport, error) {
+	r := rpcMaintenanceReport{Operation: "cleanup", Task: b.ID, Worktree: w.Cwd, Message: "branch, reservation, saved sessions, receipts and logs retained"}
 	if b.Status != StatusClosed {
-		return r, errors.New("active bead; cleanup requires a closed bead (no force override)")
+		return r, errors.New("active task; cleanup requires a closed task (no force override)")
 	}
 	if _, ok := cfg.repoName(b); !ok {
 		return r, errors.New("unknown repository label")
@@ -403,7 +403,7 @@ func rpcRemoveWorktree(cfg Config, b Bead, w rpcWorker, apply bool, env rpcClean
 		if err := rpcLoad(checkpoint, &saved); err != nil {
 			return r, err
 		}
-		if saved.Bead != b.ID || saved.Cwd != w.Cwd || saved.Repo != repo || saved.Head == "" || (saved.Phase != "intent" && saved.Phase != "removed") {
+		if saved.Task != b.ID || saved.Cwd != w.Cwd || saved.Repo != repo || saved.Head == "" || (saved.Phase != "intent" && saved.Phase != "removed") {
 			return r, errors.New("cleanup checkpoint mismatch")
 		}
 	} else if !errors.Is(lerr, os.ErrNotExist) {
@@ -523,7 +523,7 @@ func rpcRemoveWorktree(cfg Config, b Bead, w rpcWorker, apply bool, env rpcClean
 	if !apply {
 		return r, nil
 	}
-	saved = rpcCleanupRecord{Bead: b.ID, Cwd: w.Cwd, Repo: repo, Head: head, Phase: "intent", At: time.Now().UTC()}
+	saved = rpcCleanupRecord{Task: b.ID, Cwd: w.Cwd, Repo: repo, Head: head, Phase: "intent", At: time.Now().UTC()}
 	if err = rpcSave(checkpoint, saved); err != nil {
 		return r, err
 	}
@@ -559,22 +559,22 @@ func rpcRemoveWorktree(cfg Config, b Bead, w rpcWorker, apply bool, env rpcClean
 
 func rpcMaintenanceCmd(cfg Config, pos []string, by string, apply bool, limit int64, out io.Writer) error {
 	if len(pos) != 2 || (pos[0] != "retain" && pos[0] != "cleanup") {
-		return errors.New("usage: rpc retain|cleanup <bead> [--yes] [--max-bytes N]")
+		return errors.New("usage: rpc retain|cleanup <task> [--yes] [--max-bytes N]")
 	}
 	lease, w, err := rpcMaintenanceLock(pos[1])
 	if err != nil {
 		return err
 	}
 	defer lease.Close()
-	b, err := (Beads{}).Show(pos[1])
+	b, err := (Tasks{}).Show(pos[1])
 	if err != nil {
 		return err
 	}
 	if b.ID != pos[1] {
-		return errors.New("bead identity mismatch")
+		return errors.New("task identity mismatch")
 	}
 	if b.Status != StatusClosed {
-		return errors.New("active bead; maintenance requires a closed bead (no force override)")
+		return errors.New("active task; maintenance requires a closed task (no force override)")
 	}
 	if pos[0] == "cleanup" && limit != 0 {
 		return errors.New("--max-bytes is only for rpc retain")
@@ -583,15 +583,15 @@ func rpcMaintenanceCmd(cfg Config, pos []string, by string, apply bool, limit in
 		limit = cfg.RPCRetention.EventBytes
 	}
 	recheck := func() error {
-		latest, err := (Beads{}).Show(b.ID)
+		latest, err := (Tasks{}).Show(b.ID)
 		if err != nil {
 			return err
 		}
 		if _, ok := cfg.repoName(latest); !ok || latest.ID != b.ID || latest.Status != StatusClosed || cfg.repoFor(latest) != cfg.repoFor(b) {
-			return errors.New("bead changed during maintenance; no removal")
+			return errors.New("task changed during maintenance; no removal")
 		}
 		if apply && !cfg.isOperator(by) {
-			if lvl, _ := cfg.beadLevel(latest, autonomyStopped()); lvl < 3 {
+			if lvl, _ := cfg.taskLevel(latest, autonomyStopped()); lvl < 3 {
 				return fmt.Errorf("%w: maintenance autonomy changed during operation", errNotAutonomous)
 			}
 		}
@@ -623,7 +623,7 @@ func rpcMaintenanceCmd(cfg Config, pos []string, by string, apply bool, limit in
 			return err
 		}
 		if auto != "" && report.Applied {
-			if err = (Beads{}).Note(b.ID, auto+" completed offline RPC "+pos[0]+"; sessions/receipts/reservation retained"); err != nil {
+			if err = (Tasks{}).Note(b.ID, auto+" completed offline RPC "+pos[0]+"; sessions/receipts/reservation retained"); err != nil {
 				return fmt.Errorf("maintenance completed but outcome note failed: %w", err)
 			}
 		}

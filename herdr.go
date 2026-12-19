@@ -601,8 +601,8 @@ func (h Herdr) OpenPane(entrypoint string) error {
 	return err
 }
 
-// agentName maps a bead id onto herdr's agent-name alphabet
-// [a-z][a-z0-9_-]{0,31}: the dot of a sub-bead becomes a dash.
-func agentName(beadID string) string {
-	return strings.ReplaceAll(strings.ToLower(beadID), ".", "-")
+// agentName maps a task id onto herdr's agent-name alphabet
+// [a-z][a-z0-9_-]{0,31}: the dot of a sub-task becomes a dash.
+func agentName(taskID string) string {
+	return strings.ReplaceAll(strings.ToLower(taskID), ".", "-")
 }

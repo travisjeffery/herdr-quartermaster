@@ -91,26 +91,26 @@ func TestHostFor(t *testing.T) {
 	cfg := hostsConfig()
 	cfg.Hosts["off"] = HostConfig{Machine: "off", SSH: "off", Enabled: &off, Repos: serverHost().Repos}
 	cfg.RepoNeeds = map[string][]string{"infra": {"aws"}}
-	bead := func(labels ...string) Bead { return Bead{ID: "b-1", Labels: labels} }
+	task := func(labels ...string) Task { return Task{ID: "b-1", Labels: labels} }
 	for _, c := range []struct {
 		name     string
-		b        Bead
+		b        Task
 		explicit string
 		force    bool
 		want     string
 		err      string
 	}{
-		{"default local", bead(), "", false, "local", ""},
-		{"local carries every label", bead("needs:aws"), "", false, "local", ""},
-		{"explicit", bead(), "server", false, "server", ""},
-		{"sticky", bead("host:server"), "", false, "server", ""},
-		{"explicit moves a sticky bead", bead("host:server"), "local", false, "local", ""},
-		{"unknown", bead(), "nope", false, "", `no host "nope"`},
-		{"disabled", bead(), "off", false, "", "off: disabled"},
-		{"repo missing on host", bead("repo:infra"), "server", false, "", "no repo infra"},
-		{"needs label", bead("needs:aws"), "server", false, "", "lacks label aws"},
-		{"force skips labels", bead("needs:aws"), "server", true, "server", ""},
-		{"has label", bead("needs:go-heavy"), "server", false, "server", ""},
+		{"default local", task(), "", false, "local", ""},
+		{"local carries every label", task("needs:aws"), "", false, "local", ""},
+		{"explicit", task(), "server", false, "server", ""},
+		{"sticky", task("host:server"), "", false, "server", ""},
+		{"explicit moves a sticky task", task("host:server"), "local", false, "local", ""},
+		{"unknown", task(), "nope", false, "", `no host "nope"`},
+		{"disabled", task(), "off", false, "", "off: disabled"},
+		{"repo missing on host", task("repo:infra"), "server", false, "", "no repo infra"},
+		{"needs label", task("needs:aws"), "server", false, "", "lacks label aws"},
+		{"force skips labels", task("needs:aws"), "server", true, "server", ""},
+		{"has label", task("needs:go-heavy"), "server", false, "server", ""},
 	} {
 		got, err := cfg.hostFor(c.b, c.explicit, c.force)
 		if c.err != "" {
@@ -125,7 +125,7 @@ func TestHostFor(t *testing.T) {
 	}
 	// repo_needs apply to local too once local lists its labels.
 	cfg.Hosts["local"] = HostConfig{Labels: []string{"go-heavy"}}
-	if _, err := cfg.hostFor(bead("repo:infra"), "", false); err == nil || !strings.Contains(err.Error(), "lacks label aws") {
+	if _, err := cfg.hostFor(task("repo:infra"), "", false); err == nil || !strings.Contains(err.Error(), "lacks label aws") {
 		t.Errorf("repo_needs on a labelled local: %v", err)
 	}
 }
@@ -168,18 +168,18 @@ func TestHostExec(t *testing.T) {
 
 func TestRepoOn(t *testing.T) {
 	cfg := hostsConfig()
-	if p, ok := cfg.repoOn("server", Bead{}); !ok || p != "~/src/herdr-quartermaster" {
+	if p, ok := cfg.repoOn("server", Task{}); !ok || p != "~/src/herdr-quartermaster" {
 		t.Errorf("default repo by directory name: %q %v", p, ok)
 	}
-	if p, ok := cfg.repoOn("local", Bead{Labels: []string{"repo:infra"}}); !ok || p != "/home/u/src/infra" {
+	if p, ok := cfg.repoOn("local", Task{Labels: []string{"repo:infra"}}); !ok || p != "/home/u/src/infra" {
 		t.Errorf("local: %q %v", p, ok)
 	}
 }
 
-func TestAgentEnvOnRemoteLeavesBeadsDirToProxy(t *testing.T) {
+func TestAgentEnvOnRemoteLeavesTasksDirToProxy(t *testing.T) {
 	t.Setenv(storeBackendEnv, "")
 	t.Setenv(storeBundleEnv, "")
-	cfg := Config{BeadsDir: "/home/u/.beads"}
+	cfg := Config{TasksDir: "/home/u/.beads"}
 	if got := cfg.agentEnvOn("server", "claude"); got != "export BEADS_ACTOR='claude'" {
 		t.Errorf("remote: %q", got)
 	}
@@ -194,7 +194,7 @@ func TestAgentEnvOnTailnetMTLSAndBDProxy(t *testing.T) {
 
 	makeCfg := func(backend string) Config {
 		cfg := hostsConfig()
-		cfg.BeadsDir = "/home/u/.beads"
+		cfg.TasksDir = "/home/u/.beads"
 		cfg.Store.Backend = backend
 		cfg.Hosts["edge"] = HostConfig{
 			Machine:     "edge",
@@ -276,7 +276,7 @@ func TestDispatchToTailnetMTLSHostExportsBundleEnv(t *testing.T) {
 	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 
 	cfg := hostsConfig()
-	cfg.BeadsDir = "/home/u/.beads"
+	cfg.TasksDir = "/home/u/.beads"
 	cfg.Store.Backend = storeBackendPG
 	cfg.Hosts["edge"] = HostConfig{
 		Machine:     "edge",
@@ -381,7 +381,7 @@ func TestDispatchToRemoteHost(t *testing.T) {
 	dir := fakeTools(t)
 	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next","host:old"]}]`)
 	cfg := hostsConfig()
-	cfg.BeadsDir = "/home/u/.beads"
+	cfg.TasksDir = "/home/u/.beads"
 	cfg.Hosts["old"] = HostConfig{Machine: "old", SSH: "old", Repos: serverHost().Repos}
 	msg, err := dispatch(cfg, newHerdr(), "b-1", DispatchOpts{Host: "server"})
 	if err != nil {
@@ -395,7 +395,7 @@ func TestDispatchToRemoteHost(t *testing.T) {
 		"--machine server worktree create --cwd ~/src/herdr-quartermaster --branch tj/b-1-do-it --base main --label b-1",
 		"--machine server pane run w9:p1 export BEADS_ACTOR='claude'",
 		"--machine server agent start b-1 --kind claude --pane w9:p1",
-		"--machine server agent prompt b-1 You are the quartermaster worker for bead b-1",
+		"--machine server agent prompt b-1 You are the quartermaster worker for task b-1",
 		"--machine server tab rename w9:t1",
 		"--machine old agent list",
 		"agent list",
@@ -425,7 +425,7 @@ func TestDispatchLocalAddsNoHostLabel(t *testing.T) {
 		t.Fatal(err)
 	}
 	if bd := logLines(t, dir, "bd"); hasLine(bd, "label") {
-		t.Errorf("local dispatch labelled the bead: %q", bd)
+		t.Errorf("local dispatch labelled the task: %q", bd)
 	}
 	if !hasLine(logLines(t, dir, "herdr"), "worktree create --cwd /home/u/src/herdr-quartermaster") {
 		t.Error("local worktree not created from the local repo")
@@ -467,7 +467,7 @@ func TestDeliverOutboxOnRemoteHost(t *testing.T) {
 }
 
 func TestAgentEnvAppendsConfiguredEnv(t *testing.T) {
-	cfg := Config{BeadsDir: "/home/u/.beads", Agents: map[string]AgentConfig{
+	cfg := Config{TasksDir: "/home/u/.beads", Agents: map[string]AgentConfig{
 		"claude": {Env: []string{"OTEL_LOGS_EXPORTER=otlp", "ATTRS=a=1,b='2'"}},
 	}}
 	want := `export BEADS_ACTOR='claude' BEADS_DIR='/home/u/.beads' OTEL_LOGS_EXPORTER='otlp' ATTRS='a=1,b='\''2'\'''`

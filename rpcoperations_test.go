@@ -121,7 +121,7 @@ func TestRPCForkRechecksUnderLeasesBeforeIntent(t *testing.T) {
 				t.Fatal("ignored concurrent claim")
 			}
 			if rpcExists(f.dest.ID) {
-				t.Fatal("captured changed bead")
+				t.Fatal("captured changed task")
 			}
 		})
 	}
@@ -130,8 +130,8 @@ func TestRPCForkRechecksUnderLeasesBeforeIntent(t *testing.T) {
 func TestRPCOperationAutonomyAndAllowlist(t *testing.T) {
 	f := newForkFixture(t)
 	f.cfg.Autonomy = AutonomyConfig{Level: 2, Max: 7}
-	source, _ := json.Marshal([]Bead{f.source})
-	dest, _ := json.Marshal([]Bead{f.dest})
+	source, _ := json.Marshal([]Task{f.source})
+	dest, _ := json.Marshal([]Task{f.dest})
 	script := "#!/bin/sh\nif [ \"$1\" != show ]; then exit 21; fi\ncase \"$2\" in source) printf '%s\\n' " + shellQuote(string(source)) + ";; child) printf '%s\\n' " + shellQuote(string(dest)) + ";; *) exit 22;; esac\n"
 	if err := os.WriteFile(filepath.Join(stateDir(), "bin", "bd"), []byte(script), 0700); err != nil {
 		t.Fatal(err)

@@ -300,7 +300,7 @@ func openOrCreateLegacyWorktree(hh Herdr, host, repo, baseBranch, branch, label 
 	if err == nil {
 		return opened, true, nil
 	}
-	// A resumed bead already has its branch.
+	// A resumed task already has its branch.
 	opened, err2 := hh.WorktreeOpen(repo, branch, label, focus)
 	if err2 != nil {
 		return Opened{}, false, fmt.Errorf("worktree for %s%s: %v; open: %v", branch, onHost(host), err, err2)

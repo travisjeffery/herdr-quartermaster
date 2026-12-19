@@ -470,7 +470,7 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bd-compat create: %v", err)
 	}
-	var bdTask Bead
+	var bdTask Task
 	if err := json.Unmarshal([]byte(bdCreateOut), &bdTask); err != nil || bdTask.ID == "" {
 		t.Fatalf("bd-compat create json = %q, err=%v", bdCreateOut, err)
 	}
@@ -484,7 +484,7 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bd-compat show: %v", err)
 	}
-	var bdShown []Bead
+	var bdShown []Task
 	if err := json.Unmarshal([]byte(bdShowOut), &bdShown); err != nil || len(bdShown) != 1 {
 		t.Fatalf("bd-compat show json = %q, err=%v", bdShowOut, err)
 	}

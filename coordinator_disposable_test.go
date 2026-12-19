@@ -88,7 +88,7 @@ func TestExecDisposableMainDoesNotDisturbRunningLane(t *testing.T) {
 	h.start()
 	before := execStatus(t)
 
-	laneWork := mustCreateDelegation(t, DelegationRequest{Goal: "lane work HOLD-lane", Bead: "t-lane"})
+	laneWork := mustCreateDelegation(t, DelegationRequest{Goal: "lane work HOLD-lane", Task: "t-lane"})
 	mustEnqueue(t, laneWork)
 	execEventually(t, "lane is busy", func() bool {
 		l, ok := laneFor(t, "t-lane")
@@ -98,7 +98,7 @@ func TestExecDisposableMainDoesNotDisturbRunningLane(t *testing.T) {
 	lanePID := h.deliveredBy(laneWork.ID)[0]
 
 	at, cur := inboxAt(20)
-	inbox.add(InboxItem{Event: Event{Bead: "t-other", Kind: EventNeedsYou, Summary: "unrelated routing update", At: at}, File: "other.json"})
+	inbox.add(InboxItem{Event: Event{Task: "t-other", Kind: EventNeedsYou, Summary: "unrelated routing update", At: at}, File: "other.json"})
 	if _, _, err := notifyCoordinatorExecInbox(cur); err != nil {
 		t.Fatal(err)
 	}

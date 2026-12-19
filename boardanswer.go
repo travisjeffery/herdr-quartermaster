@@ -26,7 +26,7 @@ const (
 // board row, detail pane, and answer view immediately confirm registration and
 // prevent accidental duplicate submissions until the reload catches up.
 type pendingAnswer struct {
-	beadID        string
+	taskID        string
 	kind          answerKind
 	option        int // 1-9 for numbered choices; 0 for free text / RUN / direct reply
 	label         string
@@ -102,7 +102,7 @@ func (m *board) startPendingAnswer(id string, pa pendingAnswer) {
 	if m.pendingAnswers == nil {
 		m.pendingAnswers = map[string]*pendingAnswer{}
 	}
-	pa.beadID = id
+	pa.taskID = id
 	pa.phase = pendingAnswerSending
 	cp := pa
 	m.pendingAnswers[id] = &cp
@@ -113,8 +113,8 @@ func (m *board) startPendingAnswer(id string, pa pendingAnswer) {
 // pending RUN: command shown in viewAnswer so the user can inspect the full
 // text, hash, and options before confirming an answer.
 type answerState struct {
-	beadID     string
-	beadTitle  string
+	taskID     string
+	taskTitle  string
 	kind       answerKind
 	back       boardView
 	fromQueue  bool
@@ -140,7 +140,7 @@ type answerLoadMsg struct {
 // openAnswer handles pressing A on row r:
 //   - A worker blocked at an approval prompt (!) loads the live prompt and
 //     opens viewAnswer with its command, hash, and numbered options.
-//   - A needs_me bead with a structured QUESTION:/OPTIONS: block (or a free-text
+//   - A needs_me task with a structured QUESTION:/OPTIONS: block (or a free-text
 //     needs_me question with no running worker) opens viewAnswer and routes
 //     confirmed answers through the NEEDS_ME ANSWERED --by <operator> via board path.
 //   - Any other idle worker keeps the direct free-text reply prompt.
@@ -149,7 +149,7 @@ func (m *board) openAnswer(r boardRow) []cmd {
 }
 
 func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []cmd {
-	id := r.bead.ID
+	id := r.task.ID
 	backView := m.view
 	if fromQueue {
 		backView = viewQueue
@@ -160,8 +160,8 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 			return nil
 		}
 		m.ans = &answerState{
-			beadID:     id,
-			beadTitle:  r.bead.Title,
+			taskID:     id,
+			taskTitle:  r.task.Title,
 			kind:       answerKindPrompt,
 			back:       backView,
 			fromQueue:  fromQueue,
@@ -173,8 +173,8 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 		return []cmd{m.loadPromptCmd(id)}
 	}
 
-	notes := r.bead.Notes
-	if r.bead.Status == StatusNeedsMe && (r.agent == nil || r.agent.Status != "working") {
+	notes := r.task.Notes
+	if r.task.Status == StatusNeedsMe && (r.agent == nil || r.agent.Status != "working") {
 		if run := pendingBoardRun(notes); run.pending() {
 			if run.problem != "" {
 				m.ans = nil
@@ -183,8 +183,8 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 				return nil
 			}
 			m.ans = &answerState{
-				beadID:     id,
-				beadTitle:  r.bead.Title,
+				taskID:     id,
+				taskTitle:  r.task.Title,
 				kind:       answerKindRun,
 				back:       backView,
 				fromQueue:  fromQueue,
@@ -199,8 +199,8 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 		if q, ok := parseNeedsMeQuestion(notes); ok {
 			qCopy := q
 			m.ans = &answerState{
-				beadID:     id,
-				beadTitle:  r.bead.Title,
+				taskID:     id,
+				taskTitle:  r.task.Title,
 				kind:       answerKindNeedsMe,
 				back:       backView,
 				fromQueue:  fromQueue,
@@ -213,12 +213,12 @@ func (m *board) openAnswerFrom(r boardRow, fromQueue bool, qIdx, qTotal int) []c
 		}
 		// The ordinary idle-worker shortcut is a direct reply. A retained
 		// question must instead use the same hash-checked form as the queue.
-		if r.agent == nil || fromQueue || notes != r.bead.Notes {
+		if r.agent == nil || fromQueue || notes != r.task.Notes {
 			if q, ok := parseFreeTextNeedsMeQuestion(notes); ok {
 				qCopy := q
 				m.ans = &answerState{
-					beadID:     id,
-					beadTitle:  r.bead.Title,
+					taskID:     id,
+					taskTitle:  r.task.Title,
 					kind:       answerKindNeedsMe,
 					back:       backView,
 					fromQueue:  fromQueue,
@@ -253,7 +253,7 @@ func (m *board) refreshBoardWait() []cmd {
 		return nil
 	}
 	a.loading = true
-	id, kind, selected := a.beadID, a.kind, a.run.boardRunSelection
+	id, kind, selected := a.taskID, a.kind, a.run.boardRunSelection
 	return []cmd{func() msg {
 		x := answerLoadMsg{id: id, kind: kind, form: a}
 		b, err := m.env.show(id)
@@ -281,7 +281,7 @@ func (m *board) refreshBoardWait() []cmd {
 }
 
 func (m *board) applyAnswerLoad(x answerLoadMsg) {
-	if m.ans == nil || m.ans.beadID != x.id || m.ans.kind != x.kind || (x.form != nil && m.ans != x.form) {
+	if m.ans == nil || m.ans.taskID != x.id || m.ans.kind != x.kind || (x.form != nil && m.ans != x.form) {
 		return
 	}
 	m.ans.loading = false
@@ -334,7 +334,7 @@ func (m *board) answerKey(k string) []cmd {
 		a.loading = true
 		m.status = "reloading…"
 		if a.kind == answerKindPrompt {
-			return []cmd{m.loadPromptCmd(a.beadID)}
+			return []cmd{m.loadPromptCmd(a.taskID)}
 		}
 		return m.refreshBoardWait()
 	case "]":
@@ -351,7 +351,7 @@ func (m *board) answerKey(k string) []cmd {
 		return nil
 	case "z":
 		if a.kind == answerKindNeedsMe || a.kind == answerKindRun {
-			m.snoozeAsk(a.beadID, a.fromQueue)
+			m.snoozeAsk(a.taskID, a.fromQueue)
 			return nil
 		}
 	}
@@ -370,10 +370,10 @@ func (m *board) answerKey(k string) []cmd {
 			m.status = m.copied(a.run.command, "copied RUN command")
 			return nil
 		case "d", "\r":
-			if m.guardAnswerInFlight(a.beadID) {
+			if m.guardAnswerInFlight(a.taskID) {
 				return nil
 			}
-			id, run, fromQueue := a.beadID, a.run, a.fromQueue
+			id, run, fromQueue := a.taskID, a.run, a.fromQueue
 			m.ask = &ask{prompt: "RAN result for " + id + ": ", text: true, then: func(res string) []cmd {
 				res = strings.TrimSpace(res)
 				if res == "" {
@@ -414,7 +414,7 @@ func (m *board) answerKey(k string) []cmd {
 
 	// One-key accept stated recommendation: f or Enter inside viewAnswer.
 	if (k == "f" || k == "\r") && a.kind == answerKindNeedsMe && a.question != nil {
-		if m.guardAnswerInFlight(a.beadID) {
+		if m.guardAnswerInFlight(a.taskID) {
 			return nil
 		}
 		rec := a.question.recommendation()
@@ -422,13 +422,13 @@ func (m *board) answerKey(k string) []cmd {
 			m.status = "no stated recommendation; pick 1-" + strconv.Itoa(len(a.question.Options)) + " or t"
 			return nil
 		}
-		m.confirmNeedsMeOption(a.beadID, *a.question, a.question.Options[*rec-1], true, a.fromQueue)
+		m.confirmNeedsMeOption(a.taskID, *a.question, a.question.Options[*rec-1], true, a.fromQueue)
 		return nil
 	}
 
 	// Numbered option pick: 1-9.
 	if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
-		if m.guardAnswerInFlight(a.beadID) {
+		if m.guardAnswerInFlight(a.taskID) {
 			return nil
 		}
 		n := int(k[0] - '0')
@@ -438,23 +438,23 @@ func (m *board) answerKey(k string) []cmd {
 				m.status = fmt.Sprintf("no option %d", n)
 				return nil
 			}
-			m.confirmPromptOption(a.beadID, *a.prompt, a.prompt.Options[n-1], a.fromQueue)
+			m.confirmPromptOption(a.taskID, *a.prompt, a.prompt.Options[n-1], a.fromQueue)
 			return nil
 		case answerKindNeedsMe:
 			if a.question == nil || n > len(a.question.Options) {
 				m.status = fmt.Sprintf("no option %d", n)
 				return nil
 			}
-			return m.pickNeedsMeOption(a.beadID, *a.question, n, a.fromQueue)
+			return m.pickNeedsMeOption(a.taskID, *a.question, n, a.fromQueue)
 		}
 	}
 
 	// Custom free-text answer (needs_me questions only; never approval prompts).
 	if k == "t" && a.kind == answerKindNeedsMe && a.question != nil {
-		if m.guardAnswerInFlight(a.beadID) {
+		if m.guardAnswerInFlight(a.taskID) {
 			return nil
 		}
-		m.askCustomNeedsMe(a.beadID, *a.question, a.fromQueue)
+		m.askCustomNeedsMe(a.taskID, *a.question, a.fromQueue)
 		return nil
 	}
 
@@ -462,13 +462,13 @@ func (m *board) answerKey(k string) []cmd {
 }
 
 // activeStructuredQuestion returns r's live structured QUESTION/OPTIONS block
-// when r is a needs_me bead (not RUN: and not currently working) so 1-9 can
+// when r is a needs_me task (not RUN: and not currently working) so 1-9 can
 // answer it directly from the board or queue without an extra view switch.
 func (m *board) activeStructuredQuestion(r boardRow) (NeedsMeQuestion, bool) {
-	if r.bead.Status != StatusNeedsMe || (r.agent != nil && r.agent.Status == "working") {
+	if r.task.Status != StatusNeedsMe || (r.agent != nil && r.agent.Status == "working") {
 		return NeedsMeQuestion{}, false
 	}
-	notes := r.bead.Notes
+	notes := r.task.Notes
 	if hasPendingRun(notes) {
 		return NeedsMeQuestion{}, false
 	}
@@ -491,16 +491,16 @@ func (m *board) pickNeedsMeOption(id string, q NeedsMeQuestion, n int, fromQueue
 }
 
 func (m *board) askFreeTextNeedsMe(r boardRow, fromQueue bool) {
-	if m.guardAnswerInFlight(r.bead.ID) {
+	if m.guardAnswerInFlight(r.task.ID) {
 		return
 	}
-	notes := r.bead.Notes
+	notes := r.task.Notes
 	q, ok := parseTappableNeedsMeQuestion(boardQuestionNotes(notes))
 	if !ok || hasPendingRun(notes) {
-		m.status = r.bead.ID + ": no live needs_me question to answer"
+		m.status = r.task.ID + ": no live needs_me question to answer"
 		return
 	}
-	m.askCustomNeedsMe(r.bead.ID, q, fromQueue)
+	m.askCustomNeedsMe(r.task.ID, q, fromQueue)
 }
 
 func (m *board) askCustomNeedsMe(id string, q NeedsMeQuestion, fromQueue bool) {
@@ -542,7 +542,7 @@ func (m *board) confirmPromptOption(id string, p ApprovalPrompt, o PromptOption,
 		return
 	}
 	m.pendingOpt = o.Number
-	m.pendingOptBead = id
+	m.pendingOptTask = id
 	warn := ""
 	if answerClass(p, o, 0) == 9 {
 		warn = " [class 9]"
@@ -601,7 +601,7 @@ func (m *board) confirmNeedsMeOption(id string, q NeedsMeQuestion, o PromptOptio
 		return
 	}
 	m.pendingOpt = o.Number
-	m.pendingOptBead = id
+	m.pendingOptTask = id
 	tag := ""
 	if isRec {
 		tag = "★ "
@@ -691,14 +691,14 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 		}
 	}
 
-	pa := m.pendingAnswerFor(a.beadID)
+	pa := m.pendingAnswerFor(a.taskID)
 
 	switch a.kind {
 	case answerKindRun:
-		meta := fmt.Sprintf("%s · RUN command · manual step", a.beadID)
+		meta := fmt.Sprintf("%s · RUN command · manual step", a.taskID)
 		para(ansiCyan+ansiBold, "", meta)
-		if a.beadTitle != "" {
-			para(ansiBold, "", a.beadTitle)
+		if a.taskTitle != "" {
+			para(ansiBold, "", a.taskTitle)
 		}
 		if pa != nil {
 			add("", "")
@@ -721,7 +721,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 		if q := a.run.question; q != nil {
 			para(ansiYellow, "  ", "Still pending: "+q.Summary()+" ["+q.Hash+"] — reporting does not answer this question or resume the worker.")
 		}
-		para("", "  ", "z       snooze this bead for later")
+		para("", "  ", "z       snooze this task for later")
 
 	case answerKindPrompt:
 		if a.prompt == nil {
@@ -729,10 +729,10 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 			break
 		}
 		p := a.prompt
-		meta := fmt.Sprintf("%s · approval prompt · hash %s · --by %s", a.beadID, p.Hash, m.cfg.operatorName())
+		meta := fmt.Sprintf("%s · approval prompt · hash %s · --by %s", a.taskID, p.Hash, m.cfg.operatorName())
 		para(ansiCyan+ansiBold, "", meta)
-		if a.beadTitle != "" {
-			para(ansiBold, "", a.beadTitle)
+		if a.taskTitle != "" {
+			para(ansiBold, "", a.taskTitle)
 		}
 		if pa != nil {
 			add("", "")
@@ -752,7 +752,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 		add("", "")
 		add(ansiBold, "Options (press or tap 1-"+strconv.Itoa(len(p.Options))+")")
 		pending := 0
-		if pa == nil && m.pendingOptBead == a.beadID && m.pendingOpt > 0 {
+		if pa == nil && m.pendingOptTask == a.taskID && m.pendingOpt > 0 {
 			pending = m.pendingOpt
 		}
 		for _, o := range p.Options {
@@ -792,13 +792,13 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 			break
 		}
 		q := a.question
-		meta := []string{a.beadID, "needs_me", "hash " + q.Hash, "by " + m.cfg.operatorName() + " via board"}
+		meta := []string{a.taskID, "needs_me", "hash " + q.Hash, "by " + m.cfg.operatorName() + " via board"}
 		if q.Class != "" {
 			meta = append(meta, "CLASS: "+q.Class)
 		}
 		para(ansiCyan+ansiBold, "", strings.Join(meta, " · "))
-		if a.beadTitle != "" {
-			para(ansiBold, "", a.beadTitle)
+		if a.taskTitle != "" {
+			para(ansiBold, "", a.taskTitle)
 		}
 		if pa != nil {
 			add("", "")
@@ -823,7 +823,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 		add("", "")
 		rec := q.recommendation()
 		pending := 0
-		if pa == nil && m.pendingOptBead == a.beadID && m.pendingOpt > 0 {
+		if pa == nil && m.pendingOptTask == a.taskID && m.pendingOpt > 0 {
 			pending = m.pendingOpt
 		}
 		if len(q.Options) > 0 {

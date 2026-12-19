@@ -24,18 +24,18 @@ import (
 
 // Standing recurring scheduled missions ([schedules.<name>] + `quartermaster schedule`).
 //
-// Schedules turn Quartermaster from a one-shot bead runner into a system that
+// Schedules turn Quartermaster from a one-shot task runner into a system that
 // can own recurring operational responsibilities safely:
 //   - Zero-dependency 5-field cron evaluator (min hour dom mon dow) and Go
 //     duration interval evaluator (`every`).
-//   - Strict active-bead deduplication: any non-closed bead (open, in_progress,
+//   - Strict active-task deduplication: any non-closed task (open, in_progress,
 //     needs_me, blocked) carrying `schedule:<name>` suppresses spawning.
 //   - Safe autonomy gating: `auto_dispatch = false` (default) creates the open
-//     bead and emits `schedule_created`; `auto_dispatch = true` checks Class 3
-//     against the effective bead level (clamped by `schedule.autonomy`,
+//     task and emits `schedule_created`; `auto_dispatch = true` checks Class 3
+//     against the effective task level (clamped by `schedule.autonomy`,
 //     `[autonomy] max`, and `autonomy-off`, never permitting unattended L8/L9
 //     and never silently raising above the global dial). When denied, the open
-//     bead is still created and a `schedule_due` inbox event is emitted.
+//     task is still created and a `schedule_due` inbox event is emitted.
 //   - Durable state in `<state dir>/schedules.json` updated atomically under
 //     `schedules.lock`, with zero subprocesses and zero disk writes on no-op
 //     ticks when nothing is due.
@@ -463,7 +463,7 @@ type ScheduleState struct {
 type ScheduleStateEntry struct {
 	Spec        string    `json:"spec,omitempty"`
 	LastFiredAt time.Time `json:"last_fired_at,omitempty"`
-	LastBeadID  string    `json:"last_bead_id,omitempty"`
+	LastTaskID  string    `json:"last_bead_id,omitempty"` // compat: phase B (#434)
 	LastOutcome string    `json:"last_outcome,omitempty"`
 	LastError   string    `json:"last_error,omitempty"`
 	NextDueAt   time.Time `json:"next_due_at,omitempty"`
@@ -612,8 +612,8 @@ type scheduleTickerGate struct {
 // ScheduleEnv supplies external dependencies for schedule evaluation and CLI
 // commands so unit tests run with zero real subprocesses.
 type ScheduleEnv struct {
-	nonClosed func() ([]Bead, error)
-	create    func(BeadCreateOpts) (Bead, error)
+	nonClosed func() ([]Task, error)
+	create    func(TaskCreateOpts) (Task, error)
 	dispatch  func(id string, opts DispatchOpts) (string, error)
 	event     func(Event) error
 	journal   func(journalRecord) error
@@ -626,8 +626,8 @@ type ScheduleEnv struct {
 func liveScheduleEnv(cfg Config, h Herdr) ScheduleEnv {
 	hh := h.on(cfg.coordSocket())
 	return ScheduleEnv{
-		nonClosed: cfg.readBeads().NonClosed,
-		create:    Beads{dir: cfg.beadsDir()}.Create,
+		nonClosed: cfg.readTasks().NonClosed,
+		create:    Tasks{dir: cfg.tasksDir()}.Create,
 		dispatch: func(id string, opts DispatchOpts) (string, error) {
 			return dispatch(cfg, hh, id, opts)
 		},
@@ -669,8 +669,8 @@ type ScheduleRunResult struct {
 	Name       string     `json:"name"`
 	Outcome    string     `json:"outcome"`
 	DryRun     bool       `json:"dry_run,omitempty"`
-	BeadID     string     `json:"bead_id,omitempty"`
-	ActiveBead string     `json:"active_bead,omitempty"`
+	TaskID     string     `json:"bead_id,omitempty"`     // compat: phase B (#434)
+	ActiveTask string     `json:"active_bead,omitempty"` // compat: phase B (#434)
 	NextDueAt  *time.Time `json:"next_due_at,omitempty"`
 	Reason     string     `json:"reason,omitempty"`
 	Error      string     `json:"error,omitempty"`
@@ -695,10 +695,10 @@ type ScheduleSummary struct {
 	AutoDispatch bool       `json:"auto_dispatch"`
 	Due          bool       `json:"due"`
 	NextDueAt    *time.Time `json:"next_due_at,omitempty"`
-	ActiveBead   string     `json:"active_bead,omitempty"`
+	ActiveTask   string     `json:"active_bead,omitempty"` // compat: phase B (#434)
 	ActiveStatus string     `json:"active_status,omitempty"`
 	LastFiredAt  *time.Time `json:"last_fired_at,omitempty"`
-	LastBeadID   string     `json:"last_bead_id,omitempty"`
+	LastTaskID   string     `json:"last_bead_id,omitempty"` // compat: phase B (#434)
 	LastOutcome  string     `json:"last_outcome,omitempty"`
 	LastError    string     `json:"last_error,omitempty"`
 }
@@ -746,14 +746,14 @@ func scheduleEffectiveLevel(cfg Config, name string, sc ScheduleConfig, s autono
 	return lvl, why
 }
 
-// scheduleBeadAutonomyCap returns the `autonomy:N` label value to apply on a
-// newly created scheduled bead. When `sc.Autonomy` is configured, it clamps to
+// scheduleTaskAutonomyCap returns the `autonomy:N` label value to apply on a
+// newly created scheduled task. When `sc.Autonomy` is configured, it clamps to
 // the pre-lease standing global level and `[autonomy] max` so creating a
-// scheduled bead never silently raises autonomy above the global dial. When
+// scheduled task never silently raises autonomy above the global dial. When
 // `sc.Autonomy` is unset while a global lease is active (or s.Level exceeds
-// maxStanding), it pins the bead to the pre-lease standing global level so
-// unattended scheduled beads never inherit or escalate from a global lease.
-func scheduleBeadAutonomyCap(cfg Config, sc ScheduleConfig, s autonomyState, autoErr error) (int, bool) {
+// maxStanding), it pins the task to the pre-lease standing global level so
+// unattended scheduled tasks never inherit or escalate from a global lease.
+func scheduleTaskAutonomyCap(cfg Config, sc ScheduleConfig, s autonomyState, autoErr error) (int, bool) {
 	if sc.Autonomy == nil {
 		if autoErr == nil {
 			standing, _, leased := scheduleStandingGlobalLevel(cfg, s)
@@ -788,7 +788,7 @@ func loadScheduleDescription(name string, sc ScheduleConfig) (string, error) {
 	return strings.Join(parts, "\n\n"), nil
 }
 
-func scheduleBeadLabels(cfg Config, name string, sc ScheduleConfig, autoState autonomyState, autoErr error) []string {
+func scheduleTaskLabels(cfg Config, name string, sc ScheduleConfig, autoState autonomyState, autoErr error) []string {
 	labels := make([]string, 0, len(sc.Labels)+5)
 	labels = append(labels, scheduleLabel+name)
 	if sc.Repo != "" {
@@ -800,17 +800,17 @@ func scheduleBeadLabels(cfg Config, name string, sc ScheduleConfig, autoState au
 	if sc.Lock != "" {
 		labels = append(labels, resourceLockLabel+sc.Lock)
 	}
-	if capLvl, ok := scheduleBeadAutonomyCap(cfg, sc, autoState, autoErr); ok {
+	if capLvl, ok := scheduleTaskAutonomyCap(cfg, sc, autoState, autoErr); ok {
 		labels = append(labels, levelLabel+strconv.Itoa(capLvl))
 	}
 	labels = append(labels, sc.Labels...)
 	return dedupeStrings(labels)
 }
 
-// beadSchedule returns the single schedule:<name> label on b, "" if none is
+// taskSchedule returns the single schedule:<name> label on b, "" if none is
 // present, or an error if b carries an empty/malformed or multiple distinct
 // schedule:* labels.
-func beadSchedule(b Bead) (string, error) {
+func taskSchedule(b Task) (string, error) {
 	var found []string
 	for _, l := range b.Labels {
 		name, ok := strings.CutPrefix(l, scheduleLabel)
@@ -833,9 +833,9 @@ func beadSchedule(b Bead) (string, error) {
 	return "", nil
 }
 
-// beadRepo returns the single repo:<name> label on b, "" if none is present,
+// taskRepo returns the single repo:<name> label on b, "" if none is present,
 // or an error if b carries an empty/malformed or multiple distinct repo:* labels.
-func beadRepo(b Bead) (string, error) {
+func taskRepo(b Task) (string, error) {
 	var found []string
 	for _, l := range b.Labels {
 		name, ok := strings.CutPrefix(l, repoLabel)
@@ -858,12 +858,12 @@ func beadRepo(b Bead) (string, error) {
 	return "", nil
 }
 
-// findActiveScheduleBead scans all non-closed beads (open, in_progress,
+// findActiveScheduleTask scans all non-closed tasks (open, in_progress,
 // needs_me, blocked, etc.) for label `schedule:<name>`. When multiple exist,
 // active worker statuses sort ahead of open and tie-break by ID.
-func findActiveScheduleBead(name string, nonClosed []Bead) (Bead, bool) {
+func findActiveScheduleTask(name string, nonClosed []Task) (Task, bool) {
 	want := scheduleLabel + name
-	var matches []Bead
+	var matches []Task
 	for _, b := range nonClosed {
 		if b.Status == StatusClosed {
 			continue
@@ -873,7 +873,7 @@ func findActiveScheduleBead(name string, nonClosed []Bead) (Bead, bool) {
 		}
 	}
 	if len(matches) == 0 {
-		return Bead{}, false
+		return Task{}, false
 	}
 	sort.Slice(matches, func(i, j int) bool {
 		ai := isActiveStatus(matches[i].Status)
@@ -887,10 +887,10 @@ func findActiveScheduleBead(name string, nonClosed []Bead) (Bead, bool) {
 }
 
 // checkScheduleAutoDispatch evaluates whether `auto_dispatch = true` is allowed
-// for bead `b` under actor `by` at `now`. Returns (allowed, reqClass, reason).
-func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, name string, sc ScheduleConfig, b Bead, by string, autoState autonomyState, stopped bool, autoErr error, now time.Time) (bool, int, string) {
+// for task `b` under actor `by` at `now`. Returns (allowed, reqClass, reason).
+func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, name string, sc ScheduleConfig, b Task, by string, autoState autonomyState, stopped bool, autoErr error, now time.Time) (bool, int, string) {
 	reqClass := classHousekeeping
-	role, rerr := cfg.resolveRoleForBead(b, sc.Role)
+	role, rerr := cfg.resolveRoleForTask(b, sc.Role)
 	if rerr != nil {
 		return false, maxStanding, rerr.Error()
 	}
@@ -940,15 +940,15 @@ func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, name string, sc Sche
 }
 
 // evaluateSchedulePass evaluates due schedules (or one named schedule when
-// targetName != ""). When haveBeads is true (ticker pass), it reuses the
-// already-fetched non-closed beads instead of spawning a duplicate `bd list`.
+// targetName != ""). When haveTasks is true (ticker pass), it reuses the
+// already-fetched non-closed tasks instead of spawning a duplicate `bd list`.
 // When no schedules are configured or none are due (and !force), it performs
 // zero subprocesses and zero disk writes.
 func evaluateSchedulePass(
 	cfg Config,
 	env ScheduleEnv,
-	allBeads []Bead,
-	haveBeads bool,
+	allTasks []Task,
+	haveTasks bool,
 	targetName string,
 	dryRun bool,
 	force bool,
@@ -1026,18 +1026,18 @@ func evaluateSchedulePass(
 		return nil, nil
 	}
 
-	loadBeads := func() ([]Bead, error) {
-		if haveBeads {
-			return slices.Clone(allBeads), nil
+	loadTasks := func() ([]Task, error) {
+		if haveTasks {
+			return slices.Clone(allTasks), nil
 		}
 		if env.nonClosed == nil {
-			return nil, errors.New("beads reader unavailable")
+			return nil, errors.New("tasks reader unavailable")
 		}
 		return env.nonClosed()
 	}
 
 	if dryRun {
-		nonClosed, err := loadBeads()
+		nonClosed, err := loadTasks()
 		if err != nil {
 			return nil, err
 		}
@@ -1053,8 +1053,8 @@ func evaluateSchedulePass(
 	var results []ScheduleRunResult
 	err = withScheduleLock(func(locked *ScheduleState) (bool, error) {
 		var (
-			nonClosed   []Bead
-			beadsLoaded bool
+			nonClosed   []Task
+			tasksLoaded bool
 			autoState   autonomyState
 			stopped     bool
 			autoErr     error
@@ -1081,23 +1081,23 @@ func evaluateSchedulePass(
 				}
 				continue
 			}
-			if !beadsLoaded {
+			if !tasksLoaded {
 				var berr error
-				nonClosed, berr = loadBeads()
+				nonClosed, berr = loadTasks()
 				if berr != nil {
 					return dirty, berr
 				}
-				beadsLoaded = true
+				tasksLoaded = true
 			}
 			if !autoLoaded {
 				autoState, stopped, autoErr = env.loadAutonomyState()
 				autoLoaded = true
 			}
-			res, nextEntry, createdBead := executeOneSchedule(cfg, env, c.name, c.sc, entry, isDue, nonClosed, by, autoState, stopped, autoErr, now)
+			res, nextEntry, createdTask := executeOneSchedule(cfg, env, c.name, c.sc, entry, isDue, nonClosed, by, autoState, stopped, autoErr, now)
 			locked.Schedules[c.name] = nextEntry
 			dirty = true
-			if createdBead != nil {
-				nonClosed = append(nonClosed, *createdBead)
+			if createdTask != nil {
+				nonClosed = append(nonClosed, *createdTask)
 			}
 			results = append(results, res)
 		}
@@ -1111,7 +1111,7 @@ func dryRunOneSchedule(
 	env ScheduleEnv,
 	name string,
 	sc ScheduleConfig,
-	nonClosed []Bead,
+	nonClosed []Task,
 	by string,
 	autoState autonomyState,
 	stopped bool,
@@ -1123,14 +1123,14 @@ func dryRunOneSchedule(
 	if !nextDue.IsZero() {
 		nextPtr = &nextDue
 	}
-	if active, ok := findActiveScheduleBead(name, nonClosed); ok {
+	if active, ok := findActiveScheduleTask(name, nonClosed); ok {
 		return ScheduleRunResult{
 			Name:       name,
 			Outcome:    scheduleOutcomeSkippedActive,
 			DryRun:     true,
-			ActiveBead: active.ID,
+			ActiveTask: active.ID,
 			NextDueAt:  nextPtr,
-			Reason:     fmt.Sprintf("active bead %s (%s) already carries %s%s", active.ID, active.Status, scheduleLabel, name),
+			Reason:     fmt.Sprintf("active task %s (%s) already carries %s%s", active.ID, active.Status, scheduleLabel, name),
 		}
 	}
 	if _, err := loadScheduleDescription(name, sc); err != nil {
@@ -1142,8 +1142,8 @@ func dryRunOneSchedule(
 			Error:     err.Error(),
 		}
 	}
-	labels := scheduleBeadLabels(cfg, name, sc, autoState, autoErr)
-	synthetic := Bead{
+	labels := scheduleTaskLabels(cfg, name, sc, autoState, autoErr)
+	synthetic := Task{
 		ID:       "<new>",
 		Title:    strings.TrimSpace(sc.Title),
 		Status:   StatusOpen,
@@ -1156,7 +1156,7 @@ func dryRunOneSchedule(
 			Outcome:   scheduleOutcomeCreated,
 			DryRun:    true,
 			NextDueAt: nextPtr,
-			Reason:    fmt.Sprintf("would create open bead %q and emit %s", synthetic.Title, EventScheduleCreated),
+			Reason:    fmt.Sprintf("would create open task %q and emit %s", synthetic.Title, EventScheduleCreated),
 		}
 	}
 	allowed, _, reason := checkScheduleAutoDispatch(cfg, env, name, sc, synthetic, by, autoState, stopped, autoErr, now)
@@ -1174,7 +1174,7 @@ func dryRunOneSchedule(
 		Outcome:   scheduleOutcomeDispatched,
 		DryRun:    true,
 		NextDueAt: nextPtr,
-		Reason:    fmt.Sprintf("would create and dispatch bead %q", synthetic.Title),
+		Reason:    fmt.Sprintf("would create and dispatch task %q", synthetic.Title),
 	}
 }
 
@@ -1185,24 +1185,24 @@ func executeOneSchedule(
 	sc ScheduleConfig,
 	prev ScheduleStateEntry,
 	wasDue bool,
-	nonClosed []Bead,
+	nonClosed []Task,
 	by string,
 	autoState autonomyState,
 	stopped bool,
 	autoErr error,
 	now time.Time,
-) (ScheduleRunResult, ScheduleStateEntry, *Bead) {
+) (ScheduleRunResult, ScheduleStateEntry, *Task) {
 	nextDue, _ := sc.nextDueAfter(now)
 	specKey := sc.specKey()
 	entry := prev
 	entry.Spec = specKey
 
-	recordJournal := func(class int, action string, pass bool, beadID, text string) {
+	recordJournal := func(class int, action string, pass bool, taskID, text string) {
 		if env.journal != nil {
 			_ = env.journal(journalRecord{
 				At:     now,
 				Kind:   journalSchedule,
-				Bead:   beadID,
+				Task:   taskID,
 				Class:  class,
 				Action: action,
 				Pass:   pass,
@@ -1211,21 +1211,21 @@ func executeOneSchedule(
 		}
 	}
 
-	// 1. Strict active-bead deduplication across all non-closed beads.
-	if active, ok := findActiveScheduleBead(name, nonClosed); ok {
+	// 1. Strict active-task deduplication across all non-closed tasks.
+	if active, ok := findActiveScheduleTask(name, nonClosed); ok {
 		entry.LastOutcome = scheduleOutcomeSkippedActive
-		entry.LastBeadID = active.ID
+		entry.LastTaskID = active.ID
 		entry.LastError = ""
 		if wasDue || entry.NextDueAt.IsZero() || !entry.NextDueAt.After(now) {
 			entry.NextDueAt = nextDue
 		}
-		reason := fmt.Sprintf("active bead %s (%s) already carries %s%s", active.ID, active.Status, scheduleLabel, name)
+		reason := fmt.Sprintf("active task %s (%s) already carries %s%s", active.ID, active.Status, scheduleLabel, name)
 		recordJournal(classHousekeeping, scheduleOutcomeSkippedActive, true, active.ID, fmt.Sprintf("schedule %s: %s", name, reason))
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:       name,
 			Outcome:    scheduleOutcomeSkippedActive,
-			ActiveBead: active.ID,
+			ActiveTask: active.ID,
 			NextDueAt:  &dueCopy,
 			Reason:     reason,
 		}, entry, nil
@@ -1247,9 +1247,9 @@ func executeOneSchedule(
 		}, entry, nil
 	}
 
-	// 3. Create the scheduled bead with schedule:<name> and clamped autonomy cap.
+	// 3. Create the scheduled task with schedule:<name> and clamped autonomy cap.
 	if env.create == nil {
-		err := errors.New("bead creator unavailable")
+		err := errors.New("task creator unavailable")
 		entry.LastOutcome = scheduleOutcomeError
 		entry.LastError = err.Error()
 		entry.NextDueAt = nextDue
@@ -1262,8 +1262,8 @@ func executeOneSchedule(
 			Error:     err.Error(),
 		}, entry, nil
 	}
-	labels := scheduleBeadLabels(cfg, name, sc, autoState, autoErr)
-	createOpts := BeadCreateOpts{
+	labels := scheduleTaskLabels(cfg, name, sc, autoState, autoErr)
+	createOpts := TaskCreateOpts{
 		Title:       strings.TrimSpace(sc.Title),
 		Type:        "task",
 		Priority:    sc.effectivePriority(),
@@ -1291,7 +1291,7 @@ func executeOneSchedule(
 		created.Status = StatusOpen
 	}
 	entry.LastFiredAt = now
-	entry.LastBeadID = created.ID
+	entry.LastTaskID = created.ID
 	entry.NextDueAt = nextDue
 
 	emitEvent := func(kind EventKind, summary string) {
@@ -1299,11 +1299,11 @@ func executeOneSchedule(
 			return
 		}
 		if err := env.event(Event{
-			Bead:    created.ID,
+			Task:    created.ID,
 			Kind:    kind,
 			Summary: summary,
 			At:      now,
-			Clears:  &InboxCondition{Kind: "schedule_open", Bead: created.ID, Key: name},
+			Clears:  &InboxCondition{Kind: "schedule_open", Task: created.ID, Key: name},
 		}); err != nil && env.logf != nil {
 			env.logf("schedule %s: write %s event: %v", name, kind, err)
 		}
@@ -1320,7 +1320,7 @@ func executeOneSchedule(
 		return ScheduleRunResult{
 			Name:      name,
 			Outcome:   scheduleOutcomeCreated,
-			BeadID:    created.ID,
+			TaskID:    created.ID,
 			NextDueAt: &dueCopy,
 			Reason:    summary,
 		}, entry, &created
@@ -1338,13 +1338,13 @@ func executeOneSchedule(
 		return ScheduleRunResult{
 			Name:      name,
 			Outcome:   scheduleOutcomeAutonomyDenied,
-			BeadID:    created.ID,
+			TaskID:    created.ID,
 			NextDueAt: &dueCopy,
 			Reason:    denyReason,
 		}, entry, &created
 	}
 
-	// 6. Dispatch the created bead.
+	// 6. Dispatch the created task.
 	if env.dispatch == nil {
 		err := errors.New("dispatcher unavailable")
 		entry.LastOutcome = scheduleOutcomeError
@@ -1356,7 +1356,7 @@ func executeOneSchedule(
 		return ScheduleRunResult{
 			Name:      name,
 			Outcome:   scheduleOutcomeError,
-			BeadID:    created.ID,
+			TaskID:    created.ID,
 			NextDueAt: &dueCopy,
 			Error:     err.Error(),
 		}, entry, &created
@@ -1378,7 +1378,7 @@ func executeOneSchedule(
 			return ScheduleRunResult{
 				Name:      name,
 				Outcome:   scheduleOutcomeAutonomyDenied,
-				BeadID:    created.ID,
+				TaskID:    created.ID,
 				NextDueAt: &dueCopy,
 				Reason:    derr.Error(),
 			}, entry, &created
@@ -1392,7 +1392,7 @@ func executeOneSchedule(
 		return ScheduleRunResult{
 			Name:      name,
 			Outcome:   scheduleOutcomeError,
-			BeadID:    created.ID,
+			TaskID:    created.ID,
 			NextDueAt: &dueCopy,
 			Error:     derr.Error(),
 		}, entry, &created
@@ -1410,7 +1410,7 @@ func executeOneSchedule(
 	return ScheduleRunResult{
 		Name:      name,
 		Outcome:   scheduleOutcomeDispatched,
-		BeadID:    created.ID,
+		TaskID:    created.ID,
 		NextDueAt: &dueCopy,
 		Reason:    summary,
 	}, entry, &created
@@ -1427,7 +1427,7 @@ func buildScheduleSummaries(cfg Config, env ScheduleEnv) ([]ScheduleSummary, err
 		return nil, err
 	}
 	if env.nonClosed == nil {
-		return nil, errors.New("beads reader unavailable")
+		return nil, errors.New("tasks reader unavailable")
 	}
 	nonClosed, err := env.nonClosed()
 	if err != nil {
@@ -1455,7 +1455,7 @@ func buildScheduleSummaries(cfg Config, env ScheduleEnv) ([]ScheduleSummary, err
 			AllowActions: slices.Clone(sc.AllowActions),
 			Lock:         sc.Lock,
 			AutoDispatch: sc.AutoDispatch,
-			LastBeadID:   entry.LastBeadID,
+			LastTaskID:   entry.LastTaskID,
 			LastOutcome:  entry.LastOutcome,
 			LastError:    entry.LastError,
 		}
@@ -1470,8 +1470,8 @@ func buildScheduleSummaries(cfg Config, env ScheduleEnv) ([]ScheduleSummary, err
 				row.Due = isDue
 			}
 		}
-		if active, ok := findActiveScheduleBead(name, nonClosed); ok {
-			row.ActiveBead = active.ID
+		if active, ok := findActiveScheduleTask(name, nonClosed); ok {
+			row.ActiveTask = active.ID
 			row.ActiveStatus = active.Status
 		}
 		out = append(out, row)
@@ -1529,7 +1529,7 @@ func scheduleListCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer) 
 		return nil
 	}
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tCADENCE\tNEXT DUE\tACTIVE BEAD\tLAST RUN\tOUTCOME")
+	fmt.Fprintln(tw, "NAME\tSTATE\tCADENCE\tNEXT DUE\tACTIVE TASK\tLAST RUN\tOUTCOME")
 	for _, r := range rows {
 		state := "enabled"
 		if !r.Enabled {
@@ -1542,8 +1542,8 @@ func scheduleListCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer) 
 			nextDue = r.NextDueAt.Format(time.RFC3339)
 		}
 		active := "-"
-		if r.ActiveBead != "" {
-			active = fmt.Sprintf("%s (%s)", r.ActiveBead, r.ActiveStatus)
+		if r.ActiveTask != "" {
+			active = fmt.Sprintf("%s (%s)", r.ActiveTask, r.ActiveStatus)
 		}
 		lastRun := "-"
 		if r.LastFiredAt != nil {
@@ -1552,8 +1552,8 @@ func scheduleListCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer) 
 		outcome := "-"
 		if r.LastOutcome != "" {
 			outcome = r.LastOutcome
-			if r.LastBeadID != "" {
-				outcome += " (" + r.LastBeadID + ")"
+			if r.LastTaskID != "" {
+				outcome += " (" + r.LastTaskID + ")"
 			}
 			if r.LastOutcome == scheduleOutcomeError && r.LastError != "" {
 				outcome += ": " + shortTitle(r.LastError, 60)
@@ -1568,7 +1568,7 @@ func scheduleListCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer) 
 func scheduleCheckCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("schedule check", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	dryRun := fs.Bool("dry-run", false, "evaluate without creating beads, dispatching, or writing state")
+	dryRun := fs.Bool("dry-run", false, "evaluate without creating tasks, dispatching, or writing state")
 	asJSON := fs.Bool("json", false, "output JSON")
 	by := fs.String("by", "coordinator", "who triggered this check (coordinator or operator)")
 	pos, err := interspersed(fs, args)
@@ -1607,8 +1607,8 @@ func scheduleCheckCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer)
 func scheduleRunCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("schedule run", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	dryRun := fs.Bool("dry-run", false, "evaluate without creating beads, dispatching, or writing state")
-	force := fs.Bool("force", false, "fire even if not yet due or disabled (still respects active-bead deduplication)")
+	dryRun := fs.Bool("dry-run", false, "evaluate without creating tasks, dispatching, or writing state")
+	force := fs.Bool("force", false, "fire even if not yet due or disabled (still respects active-task deduplication)")
 	by := fs.String("by", "coordinator", "who triggered this run (coordinator or operator)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	pos, err := interspersed(fs, args)
@@ -1664,24 +1664,24 @@ func formatScheduleRunResult(r ScheduleRunResult) string {
 		if r.DryRun {
 			return fmt.Sprintf("%s%s  CREATED  %s", prefix, r.Name, r.Reason)
 		}
-		return fmt.Sprintf("%s  CREATED  bead=%s  %s", r.Name, r.BeadID, r.Reason)
+		return fmt.Sprintf("%s  CREATED  bead=%s  %s", r.Name, r.TaskID, r.Reason)
 	case scheduleOutcomeDispatched:
 		if r.DryRun {
 			return fmt.Sprintf("%s%s  DISPATCHED  %s", prefix, r.Name, r.Reason)
 		}
-		return fmt.Sprintf("%s  DISPATCHED  bead=%s  %s", r.Name, r.BeadID, r.Reason)
+		return fmt.Sprintf("%s  DISPATCHED  bead=%s  %s", r.Name, r.TaskID, r.Reason)
 	case scheduleOutcomeSkippedActive:
-		return fmt.Sprintf("%s%s  SKIPPED_ACTIVE  active=%s  %s", prefix, r.Name, r.ActiveBead, r.Reason)
+		return fmt.Sprintf("%s%s  SKIPPED_ACTIVE  active=%s  %s", prefix, r.Name, r.ActiveTask, r.Reason)
 	case scheduleOutcomeAutonomyDenied:
 		if r.DryRun {
 			return fmt.Sprintf("%s%s  AUTONOMY_DENIED  %s", prefix, r.Name, r.Reason)
 		}
-		return fmt.Sprintf("%s  AUTONOMY_DENIED  bead=%s  %s", r.Name, r.BeadID, r.Reason)
+		return fmt.Sprintf("%s  AUTONOMY_DENIED  bead=%s  %s", r.Name, r.TaskID, r.Reason)
 	case scheduleOutcomeNotDue:
 		return fmt.Sprintf("%s%s  NOT_DUE  %s (pass --force to run now)", prefix, r.Name, r.Reason)
 	case scheduleOutcomeError:
-		if r.BeadID != "" {
-			return fmt.Sprintf("%s%s  ERROR  bead=%s  %s", prefix, r.Name, r.BeadID, r.Error)
+		if r.TaskID != "" {
+			return fmt.Sprintf("%s%s  ERROR  bead=%s  %s", prefix, r.Name, r.TaskID, r.Error)
 		}
 		return fmt.Sprintf("%s%s  ERROR  %s", prefix, r.Name, r.Error)
 	default:

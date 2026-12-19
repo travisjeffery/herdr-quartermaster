@@ -112,17 +112,17 @@ func newDeskCacheTestServer(t *testing.T, devices []string, inbox *tapInboxEnv, 
 func TestTapDeskCacheViewerIsolationAndFreshNonces(t *testing.T) {
 	var nonClosedCalls atomic.Int64
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "work-101", Title: "Cache viewer isolation check", Status: StatusInProgress, Priority: 1, UpdatedAt: now.Add(-time.Hour)},
 		{ID: "work-102", Title: "Needs review decision", Status: StatusNeedsMe, Priority: 2, Notes: "QUESTION: Ship?\nOPTIONS: 1. Yes\nCLASS: 2", UpdatedAt: now.Add(-2 * time.Hour)},
 	}
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			nonClosedCalls.Add(1)
-			return beads, nil
+			return tasks, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 	}
@@ -270,10 +270,10 @@ func TestTapDeskCacheAuthBeforeCacheAnd304(t *testing.T) {
 
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
-			return []Bead{{ID: "work-201", Title: "Active task", Status: StatusInProgress, UpdatedAt: now}}, nil
+		nonClosed: func() ([]Task, error) {
+			return []Task{{ID: "work-201", Title: "Active task", Status: StatusInProgress, UpdatedAt: now}}, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 	}
@@ -383,10 +383,10 @@ func TestTapDeskCacheGzipNegotiationAndCompactJSON(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
-			return []Bead{{ID: "work-301", Title: "Compression check", Status: StatusInProgress, UpdatedAt: now}}, nil
+		nonClosed: func() ([]Task, error) {
+			return []Task{{ID: "work-301", Title: "Compression check", Status: StatusInProgress, UpdatedAt: now}}, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 	}
@@ -462,7 +462,7 @@ func (panickingWriter) Write([]byte) (int, error) {
 func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
-	beadsByID := map[string]Bead{
+	tasksByID := map[string]Task{
 		"work-401": {
 			ID:        "work-401",
 			Title:     "Stale item to close",
@@ -481,18 +481,18 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			var out []Bead
-			for _, b := range beadsByID {
+			var out []Task
+			for _, b := range tasksByID {
 				if b.Status != StatusClosed {
 					out = append(out, b)
 				}
 			}
 			return out, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 	}
@@ -503,36 +503,36 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 
 	s.deskClose = &tapCloseEnv{
 		env: closeEnv{
-			show: func(id string) (Bead, error) {
+			show: func(id string) (Task, error) {
 				mu.Lock()
 				defer mu.Unlock()
-				b, ok := beadsByID[id]
+				b, ok := tasksByID[id]
 				if !ok {
-					return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+					return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 				}
 				return b, nil
 			},
 			close: func(id, reason string) error {
 				mu.Lock()
 				defer mu.Unlock()
-				b, ok := beadsByID[id]
+				b, ok := tasksByID[id]
 				if !ok {
-					return fmt.Errorf("%w: %s", errBeadNotFound, id)
+					return fmt.Errorf("%w: %s", errTaskNotFound, id)
 				}
 				b.Status = StatusClosed
-				beadsByID[id] = b
+				tasksByID[id] = b
 				return nil
 			},
 			note: func(id, text string) error {
 				mu.Lock()
 				defer mu.Unlock()
-				b := beadsByID[id]
+				b := tasksByID[id]
 				if b.Notes == "" {
 					b.Notes = text
 				} else {
 					b.Notes += "\n" + text
 				}
-				beadsByID[id] = b
+				tasksByID[id] = b
 				return nil
 			},
 			setLabel: func(id, lbl string, on bool) error { return nil },
@@ -546,19 +546,19 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 	s.autonomy = &tapAutonomyEnv{
 		env: autonomyEnv{
 			cfg: &s.fullCfg,
-			show: func(id string) (Bead, error) {
+			show: func(id string) (Task, error) {
 				mu.Lock()
 				defer mu.Unlock()
-				b, ok := beadsByID[id]
+				b, ok := tasksByID[id]
 				if !ok {
-					return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+					return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 				}
 				return b, nil
 			},
 			setLabel: func(id, lbl string, on bool) error {
 				mu.Lock()
 				defer mu.Unlock()
-				b := beadsByID[id]
+				b := tasksByID[id]
 				if on {
 					b.Labels = append(b.Labels, lbl)
 				} else {
@@ -570,19 +570,19 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 					}
 					b.Labels = kept
 				}
-				beadsByID[id] = b
+				tasksByID[id] = b
 				return nil
 			},
 			note: func(id, text string) error {
 				mu.Lock()
 				defer mu.Unlock()
-				b := beadsByID[id]
+				b := tasksByID[id]
 				if b.Notes == "" {
 					b.Notes = text
 				} else {
 					b.Notes += "\n" + text
 				}
-				beadsByID[id] = b
+				tasksByID[id] = b
 				return nil
 			},
 			now: func() time.Time { return now },
@@ -592,17 +592,17 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 		show: func(_ context.Context, id string) (tapTaskRecord, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			b, ok := beadsByID[id]
+			b, ok := tasksByID[id]
 			if !ok {
-				return tapTaskRecord{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return tapTaskRecord{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
-			return tapTaskRecord{Bead: b}, nil
+			return tapTaskRecord{Task: b}, nil
 		},
-		listAll: func(_ context.Context) ([]Bead, error) {
+		listAll: func(_ context.Context) ([]Task, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			var out []Bead
-			for _, b := range beadsByID {
+			var out []Task
+			for _, b := range tasksByID {
 				out = append(out, b)
 			}
 			return out, nil
@@ -610,16 +610,16 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 		addNote: func(_ context.Context, id, _, body string) error {
 			mu.Lock()
 			defer mu.Unlock()
-			b, ok := beadsByID[id]
+			b, ok := tasksByID[id]
 			if !ok {
-				return fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
 			if b.Notes == "" {
 				b.Notes = body
 			} else {
 				b.Notes += "\n" + body
 			}
-			beadsByID[id] = b
+			tasksByID[id] = b
 			return nil
 		},
 	}
@@ -639,14 +639,14 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 		return rec.Code, rec.Header().Get("ETag"), snap
 	}
 
-	// 1. Warm cache and confirm baseline contains both beads.
+	// 1. Warm cache and confirm baseline contains both tasks.
 	code, etag0, snap0 := fetchSnap("")
 	if code != http.StatusOK || len(snap0.StaleTriage) != 1 || len(snap0.InProgress) != 1 {
 		t.Fatalf("baseline code=%d stale=%d ip=%d", code, len(snap0.StaleTriage), len(snap0.InProgress))
 	}
 
 	// 2. POST /desk/close must synchronously invalidate cache at the SAME clock tick.
-	closeBody, _ := json.Marshal(deskCloseRequest{Bead: "work-401", Reason: "completed elsewhere"})
+	closeBody, _ := json.Marshal(deskCloseRequest{Task: "work-401", Reason: "completed elsewhere"})
 	closeRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", bytes.NewReader(closeBody), tapGuardHeaders(
 		"Content-Type", "application/json",
 		"Origin", tapGuardName,
@@ -665,7 +665,7 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 
 	// 3. POST /desk/autonomy must synchronously invalidate cache at the SAME clock tick.
 	lvl := 4
-	autoBody, _ := json.Marshal(deskAutonomyRequest{Bead: "work-402", Action: "set", Level: &lvl})
+	autoBody, _ := json.Marshal(deskAutonomyRequest{Task: "work-402", Action: "set", Level: &lvl})
 	autoRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", bytes.NewReader(autoBody), tapGuardHeaders(
 		"Content-Type", "application/json",
 		"Origin", tapGuardName,
@@ -705,11 +705,11 @@ func TestTapDeskCacheTTLExpiryAndStatFileFreshness(t *testing.T) {
 	var nonClosedCalls atomic.Int64
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			n := nonClosedCalls.Add(1)
-			return []Bead{{ID: "work-501", Title: fmt.Sprintf("Build #%d", n), Status: StatusInProgress}}, nil
+			return []Task{{ID: "work-501", Title: fmt.Sprintf("Build #%d", n), Status: StatusInProgress}}, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 	}
@@ -798,15 +798,15 @@ func TestTapDeskCacheSingleflightAndConcurrentRace(t *testing.T) {
 
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			if nonClosedCalls.Add(1) == 1 {
 				<-gate
 			}
-			return []Bead{
+			return []Task{
 				{ID: "work-601", Title: "Concurrent task", Status: StatusInProgress, UpdatedAt: now},
 			}, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 	}
@@ -934,16 +934,16 @@ func TestTapDeskCacheSingleflightAndConcurrentRace(t *testing.T) {
 func TestTapDeskJSONPreservesEveryItem(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	const n = 55
-	beads := make([]Bead, 0, n*2)
+	tasks := make([]Task, 0, n*2)
 	for i := 1; i <= n; i++ {
-		beads = append(beads, Bead{
+		tasks = append(tasks, Task{
 			ID:        fmt.Sprintf("work-%03d", i),
 			Title:     fmt.Sprintf("Active task %03d", i),
 			Status:    StatusInProgress,
 			Priority:  2,
 			UpdatedAt: now.Add(-time.Duration(i) * time.Minute),
 		})
-		beads = append(beads, Bead{
+		tasks = append(tasks, Task{
 			ID:        fmt.Sprintf("stale-%03d", i),
 			Title:     fmt.Sprintf("Stale task %03d", i),
 			Status:    StatusOpen,
@@ -962,8 +962,8 @@ func TestTapDeskJSONPreservesEveryItem(t *testing.T) {
 	}
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed:                 func() ([]Bead, error) { return beads, nil },
-		closed:                    func() ([]Bead, error) { return nil, nil },
+		nonClosed:                 func() ([]Task, error) { return tasks, nil },
+		closed:                    func() ([]Task, error) { return nil, nil },
 		agents:                    func() ([]Agent, error) { return nil, nil },
 		loadState:                 func() TickerState { return TickerState{} },
 		listDelegations:           func() ([]Delegation, error) { return dlgs, nil },
@@ -1034,10 +1034,10 @@ func TestTapDeskETagEncodingQualification(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
-			return []Bead{{ID: "work-601", Title: "ETag encoding check", Status: StatusInProgress, UpdatedAt: now}}, nil
+		nonClosed: func() ([]Task, error) {
+			return []Task{{ID: "work-601", Title: "ETag encoding check", Status: StatusInProgress, UpdatedAt: now}}, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 	}
@@ -1101,12 +1101,12 @@ func TestTapDeskETagEncodingQualification(t *testing.T) {
 
 func TestTapDeskQuestionCardCacheNoRaceOrMutation(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	const beadID = "work-701"
+	const taskID = "work-701"
 	const rawRationale = "Proceed using token ghp_1234567890abcdef and Authorization: Bearer supersecret999"
 	const rawOptDesc = "Uses client_secret=optionsecret123 during verification"
 
-	bead := Bead{
-		ID:        beadID,
+	task := Task{
+		ID:        taskID,
 		Title:     "Approve release step",
 		Status:    StatusNeedsMe,
 		Priority:  1,
@@ -1117,8 +1117,8 @@ func TestTapDeskQuestionCardCacheNoRaceOrMutation(t *testing.T) {
 
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed:                 func() ([]Bead, error) { return []Bead{bead}, nil },
-		closed:                    func() ([]Bead, error) { return nil, nil },
+		nonClosed:                 func() ([]Task, error) { return []Task{task}, nil },
+		closed:                    func() ([]Task, error) { return nil, nil },
 		agents:                    func() ([]Agent, error) { return nil, nil },
 		loadState:                 func() TickerState { return TickerState{} },
 	}
@@ -1128,16 +1128,16 @@ func TestTapDeskQuestionCardCacheNoRaceOrMutation(t *testing.T) {
 	s, _ := newDeskCacheTestServer(t, []string{"phone"}, inbox, whois)
 	s.deskTasks = &tapTaskEnv{
 		show: func(_ context.Context, id string) (tapTaskRecord, error) {
-			if id != beadID {
-				return tapTaskRecord{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+			if id != taskID {
+				return tapTaskRecord{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
-			return tapTaskRecord{Bead: bead}, nil
+			return tapTaskRecord{Task: task}, nil
 		},
-		listAll: func(_ context.Context) ([]Bead, error) { return []Bead{bead}, nil },
+		listAll: func(_ context.Context) ([]Task, error) { return []Task{task}, nil },
 	}
 
 	// Seed a file-backed question.json with secret-like text in Recommendation and Options.
-	cardDir := tapBeadCardDir(beadID)
+	cardDir := tapTaskCardDir(taskID)
 	if err := os.MkdirAll(cardDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1145,7 +1145,7 @@ func TestTapDeskQuestionCardCacheNoRaceOrMutation(t *testing.T) {
 	cls5 := 5
 	cardJSON, err := json.Marshal(tapQuestionCard{
 		Version:  1,
-		Bead:     beadID,
+		Task:     taskID,
 		Question: "Proceed with release?",
 		Class:    &cls5,
 		Recommendation: &tapCardRecommendation{
@@ -1165,7 +1165,7 @@ func TestTapDeskQuestionCardCacheNoRaceOrMutation(t *testing.T) {
 	}
 
 	// Pre-warm questionCardFileCache before hammering concurrently.
-	initialCard, ok := loadQuestionCardFromFile(cardPath, beadID)
+	initialCard, ok := loadQuestionCardFromFile(cardPath, taskID)
 	if !ok || initialCard == nil || initialCard.Recommendation == nil || initialCard.Recommendation.Rationale != rawRationale {
 		t.Fatalf("initial cached card unexpected: %+v", initialCard)
 	}
@@ -1196,29 +1196,29 @@ func TestTapDeskQuestionCardCacheNoRaceOrMutation(t *testing.T) {
 						return
 					}
 				case 2:
-					rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/tasks/"+beadID, nil, nil, "100.64.9.10:50003")
+					rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/tasks/"+taskID, nil, nil, "100.64.9.10:50003")
 					if rec.Code != http.StatusOK {
-						errCh <- fmt.Errorf("GET /desk/tasks/%s = %d", beadID, rec.Code)
+						errCh <- fmt.Errorf("GET /desk/tasks/%s = %d", taskID, rec.Code)
 						return
 					}
 					body := rec.Body.String()
 					if strings.Contains(body, "ghp_1234567890abcdef") || strings.Contains(body, "supersecret999") || strings.Contains(body, "optionsecret123") {
-						errCh <- fmt.Errorf("GET /desk/tasks/%s leaked unredacted secret", beadID)
+						errCh <- fmt.Errorf("GET /desk/tasks/%s leaked unredacted secret", taskID)
 						return
 					}
 				case 3:
-					rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/tasks/"+beadID+".json", nil, nil, "100.64.9.10:50004")
+					rec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/tasks/"+taskID+".json", nil, nil, "100.64.9.10:50004")
 					if rec.Code != http.StatusOK {
-						errCh <- fmt.Errorf("GET /desk/tasks/%s.json = %d", beadID, rec.Code)
+						errCh <- fmt.Errorf("GET /desk/tasks/%s.json = %d", taskID, rec.Code)
 						return
 					}
 					body := rec.Body.String()
 					if strings.Contains(body, "ghp_1234567890abcdef") || strings.Contains(body, "supersecret999") || strings.Contains(body, "optionsecret123") {
-						errCh <- fmt.Errorf("GET /desk/tasks/%s.json leaked unredacted secret", beadID)
+						errCh <- fmt.Errorf("GET /desk/tasks/%s.json leaked unredacted secret", taskID)
 						return
 					}
 					if !strings.Contains(body, "[REDACTED]") {
-						errCh <- fmt.Errorf("GET /desk/tasks/%s.json missing [REDACTED] marker", beadID)
+						errCh <- fmt.Errorf("GET /desk/tasks/%s.json missing [REDACTED] marker", taskID)
 						return
 					}
 				}
@@ -1232,7 +1232,7 @@ func TestTapDeskQuestionCardCacheNoRaceOrMutation(t *testing.T) {
 	}
 
 	// Verify the cached questionCardFileCache entry was NEVER mutated in place.
-	afterCard, ok := loadQuestionCardFromFile(cardPath, beadID)
+	afterCard, ok := loadQuestionCardFromFile(cardPath, taskID)
 	if !ok || afterCard == nil || afterCard.Recommendation == nil {
 		t.Fatalf("cached card missing after concurrent reads: %+v", afterCard)
 	}
@@ -1259,7 +1259,7 @@ func doDeskReqWithCtx(ctx context.Context, s *tapServer, method, target string, 
 
 func TestTapDeskSingleflightLeaderCancelDoesNotPoisonCache(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	const beadID = "work-801"
+	const taskID = "work-801"
 
 	// Real Unix socket listener standing in for the live desk daemon status RPC,
 	// blocking until the test releases the gate AFTER Client A cancels r.Context().
@@ -1316,8 +1316,8 @@ func TestTapDeskSingleflightLeaderCancelDoesNotPoisonCache(t *testing.T) {
 
 	var nonClosedCalls atomic.Int64
 	var cardsSawCanceled atomic.Bool
-	bead := Bead{
-		ID:        beadID,
+	task := Task{
+		ID:        taskID,
 		Title:     "Verify canary rollout",
 		Status:    StatusNeedsMe,
 		Priority:  1,
@@ -1327,14 +1327,14 @@ func TestTapDeskSingleflightLeaderCancelDoesNotPoisonCache(t *testing.T) {
 	}
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			if nonClosedCalls.Add(1) == 1 {
 				nonClosedEntered <- struct{}{}
 				<-releaseGate
 			}
-			return []Bead{bead}, nil
+			return []Task{task}, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 		cardReader: func(ctx context.Context) *inboxCardReader {
@@ -1347,24 +1347,24 @@ func TestTapDeskSingleflightLeaderCancelDoesNotPoisonCache(t *testing.T) {
 			return &inboxCardReader{
 				pgEnabled: true,
 				questionFn: func(id string) (*tapQuestionCard, bool) {
-					if id != beadID {
+					if id != taskID {
 						return nil, false
 					}
 					return &tapQuestionCard{
 						Version:  1,
-						Bead:     beadID,
+						Task:     taskID,
 						Question: "Deploy canary?",
 						Options:  []tapCardOption{{Number: 1, Label: "Yes"}, {Number: 2, Label: "Hold"}},
 					}, true
 				},
 				milestonesFn: func(id string, limit int) []tapMilestoneCard {
-					if id != beadID {
+					if id != taskID {
 						return nil
 					}
 					return []tapMilestoneCard{{
 						Version: 1,
 						At:      now.Add(-2 * time.Minute).Format(time.RFC3339),
-						Bead:    beadID,
+						Task:    taskID,
 						Phase:   "verify",
 						Status:  "ok",
 						Summary: "Canary checks passed",
@@ -1468,15 +1468,15 @@ func TestTapDeskSingleflightPanicAndTimeoutRecovery(t *testing.T) {
 		releasePanic := make(chan struct{})
 		inbox := &tapInboxEnv{
 			deriveActiveFromNonClosed: true,
-			nonClosed: func() ([]Bead, error) {
+			nonClosed: func() ([]Task, error) {
 				if calls.Add(1) == 1 {
 					entered <- struct{}{}
 					<-releasePanic
 					panic("injected build failure")
 				}
-				return []Bead{{ID: "work-901", Title: "Recovered build", Status: StatusInProgress, UpdatedAt: now}}, nil
+				return []Task{{ID: "work-901", Title: "Recovered build", Status: StatusInProgress, UpdatedAt: now}}, nil
 			},
-			closed:    func() ([]Bead, error) { return nil, nil },
+			closed:    func() ([]Task, error) { return nil, nil },
 			agents:    func() ([]Agent, error) { return nil, nil },
 			loadState: func() TickerState { return TickerState{} },
 		}
@@ -1519,7 +1519,7 @@ func TestTapDeskSingleflightPanicAndTimeoutRecovery(t *testing.T) {
 		if err := json.Unmarshal(gunzipBody(t, recC.Body.Bytes()), &snap); err != nil {
 			t.Fatalf("unmarshal post-panic snapshot: %v", err)
 		}
-		if len(snap.InProgress) != 1 || snap.InProgress[0].Bead != "work-901" {
+		if len(snap.InProgress) != 1 || snap.InProgress[0].Task != "work-901" {
 			t.Fatalf("post-panic snapshot = %+v, want work-901", snap.InProgress)
 		}
 	})
@@ -1528,13 +1528,13 @@ func TestTapDeskSingleflightPanicAndTimeoutRecovery(t *testing.T) {
 		var calls atomic.Int64
 		inbox := &tapInboxEnv{
 			deriveActiveFromNonClosed: true,
-			nonClosed: func() ([]Bead, error) {
+			nonClosed: func() ([]Task, error) {
 				if calls.Add(1) == 1 {
 					time.Sleep(90 * time.Millisecond)
 				}
-				return []Bead{{ID: "work-902", Title: "Fresh after timeout", Status: StatusInProgress, UpdatedAt: now}}, nil
+				return []Task{{ID: "work-902", Title: "Fresh after timeout", Status: StatusInProgress, UpdatedAt: now}}, nil
 			},
-			closed:    func() ([]Bead, error) { return nil, nil },
+			closed:    func() ([]Task, error) { return nil, nil },
 			agents:    func() ([]Agent, error) { return nil, nil },
 			loadState: func() TickerState { return TickerState{} },
 		}
@@ -1574,10 +1574,10 @@ func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
 		client, _ := startTestDeskDaemon(t, env.options())
 		now := time.Now().UTC().Truncate(time.Second)
 
-		seedPending := func(goal, bead, summary string, offset time.Duration) Delegation {
+		seedPending := func(goal, task, summary string, offset time.Duration) Delegation {
 			d, err := CreateDelegation(DelegationRequest{
 				Goal:      goal,
-				Bead:      bead,
+				Task:      task,
 				CreatedBy: "operator",
 			}, now)
 			if err != nil {
@@ -1593,7 +1593,7 @@ func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
 			if _, err := writeDeskEvent(DeskEvent{
 				Kind:         DeskDelegationDone,
 				DelegationID: d.ID,
-				Bead:         bead,
+				Task:         task,
 				Question:     goal,
 				Reason:       DelegationDone,
 				Summary:      summary,
@@ -1679,7 +1679,7 @@ func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
 
 		d, err := CreateDelegation(DelegationRequest{
 			Goal:      "Self-host ack check",
-			Bead:      "task-self-ack",
+			Task:      "task-self-ack",
 			CreatedBy: "operator",
 		}, now)
 		if err != nil {
@@ -1695,7 +1695,7 @@ func TestTapDeskAckSyncCacheInvalidationAndAuthInvariants(t *testing.T) {
 		if _, err := writeDeskEvent(DeskEvent{
 			Kind:         DeskDelegationDone,
 			DelegationID: d.ID,
-			Bead:         "task-self-ack",
+			Task:         "task-self-ack",
 			Question:     "Self-host ack check",
 			Reason:       DelegationDone,
 			Summary:      "Ready for self-host ack",
@@ -1770,16 +1770,16 @@ func TestTapDeskETagStableWhileNothingChanged(t *testing.T) {
 	title := "Active task"
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			return []Bead{
+			return []Task{
 				{ID: "work-301", Title: title, Status: StatusInProgress, Priority: 2, UpdatedAt: base.Add(-90 * time.Second), CreatedAt: base.Add(-3 * time.Hour)},
 				{ID: "work-302", Title: "Waiting on review", Status: StatusBlocked, Priority: 1, UpdatedAt: base.Add(-59 * time.Minute), CreatedAt: base.Add(-26 * time.Hour)},
 				{ID: "stale-301", Title: "Stale task", Status: StatusOpen, Priority: 3, UpdatedAt: base.Add(-12 * 24 * time.Hour), CreatedAt: base.Add(-40 * 24 * time.Hour)},
 			}, nil
 		},
-		closed:    func() ([]Bead, error) { return nil, nil },
+		closed:    func() ([]Task, error) { return nil, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 		listDelegations: func() ([]Delegation, error) {

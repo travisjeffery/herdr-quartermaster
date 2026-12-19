@@ -22,14 +22,14 @@ const loginRun = "aws sso login --profile viewer"
 type fakeLogins struct {
 	t     *testing.T
 	now   time.Time
-	beads []Bead
+	tasks []Task
 
 	autoState autonomyState
 	stopped   bool
 	signedIn  bool
 	verifies  int
 	verified  [][]string
-	created   []BeadCreateOpts
+	created   []TaskCreateOpts
 	dispatch  []string
 	dispErr   error
 	woken     []string
@@ -44,10 +44,10 @@ func newFakeLogins(t *testing.T) *fakeLogins {
 	return &fakeLogins{t: t, now: loginT0}
 }
 
-func (f *fakeLogins) find(id string) *Bead {
-	for i := range f.beads {
-		if f.beads[i].ID == id {
-			return &f.beads[i]
+func (f *fakeLogins) find(id string) *Task {
+	for i := range f.tasks {
+		if f.tasks[i].ID == id {
+			return &f.tasks[i]
 		}
 	}
 	return nil
@@ -55,13 +55,13 @@ func (f *fakeLogins) find(id string) *Bead {
 
 func (f *fakeLogins) env() LoginEnv {
 	return LoginEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			if b := f.find(id); b != nil {
 				return *b, nil
 			}
-			return Bead{}, fmt.Errorf("no task %s", id)
+			return Task{}, fmt.Errorf("no task %s", id)
 		},
-		commit: func(expected Bead, note string) error {
+		commit: func(expected Task, note string) error {
 			b := f.find(expected.ID)
 			if b == nil || b.Status != StatusNeedsMe || b.Notes != expected.Notes {
 				return errQuestionChanged
@@ -70,17 +70,17 @@ func (f *fakeLogins) env() LoginEnv {
 			b.Status = StatusInProgress
 			return nil
 		},
-		wake: func(b Bead, prompt string) string {
+		wake: func(b Task, prompt string) string {
 			if !strings.HasPrefix(prompt, "[quartermaster ticker: automated]") {
 				f.t.Errorf("wake prompt %q is not marked automated", prompt)
 			}
 			f.woken = append(f.woken, b.ID)
 			return "prompted its worker"
 		},
-		create: func(o BeadCreateOpts) (Bead, error) {
+		create: func(o TaskCreateOpts) (Task, error) {
 			f.nextID++
-			b := Bead{ID: fmt.Sprintf("h-%d", f.nextID), Title: o.Title, Status: StatusOpen, Labels: slices.Clone(o.Labels), Description: o.Description}
-			f.beads = append(f.beads, b)
+			b := Task{ID: fmt.Sprintf("h-%d", f.nextID), Title: o.Title, Status: StatusOpen, Labels: slices.Clone(o.Labels), Description: o.Description}
+			f.tasks = append(f.tasks, b)
 			f.created = append(f.created, o)
 			return b, nil
 		},
@@ -112,7 +112,7 @@ func (f *fakeLogins) env() LoginEnv {
 
 func (f *fakeLogins) pass(cfg Config) []LoginPassResult {
 	f.t.Helper()
-	res, err := runLoginPass(cfg, f.env(), slices.Clone(f.beads))
+	res, err := runLoginPass(cfg, f.env(), slices.Clone(f.tasks))
 	if err != nil {
 		f.t.Fatalf("pass: %v", err)
 	}
@@ -130,8 +130,8 @@ func (f *fakeLogins) records(action string) []journalRecord {
 }
 
 // waitingTask is a task stopped at needs_me on RUN: cmd.
-func waitingTask(id, cmd string) Bead {
-	return Bead{ID: id, Title: "task " + id, Status: StatusNeedsMe, Priority: 2,
+func waitingTask(id, cmd string) Task {
+	return Task{ID: id, Title: "task " + id, Status: StatusNeedsMe, Priority: 2,
 		Notes: "started on the report\nRUN: " + cmd + "\nneeds read access to the bucket"}
 }
 
@@ -355,14 +355,14 @@ func TestLoginOffDoesNothing(t *testing.T) {
 	cfg := loginConfig(t, 7, LoginConfig{Name: "portal", Run: "portal-cli login", Verify: []string{"portal-cli", "whoami"}})
 	cfg.Login.Enabled = false
 	f.signedIn = true
-	f.beads = []Bead{waitingTask("t-1", loginRun), waitingTask("t-2", "portal-cli login")}
+	f.tasks = []Task{waitingTask("t-1", loginRun), waitingTask("t-2", "portal-cli login")}
 	loginTickerEnv = func(Ticker) LoginEnv { return f.env() }
 	loginLast.Store(0)
 	t.Cleanup(func() {
 		loginTickerEnv = func(t Ticker) LoginEnv { return liveLoginEnv(t.cfg, t.herdr) }
 		loginLast.Store(0)
 	})
-	if err := loginTickHook(Ticker{cfg: cfg}, tickPass{Now: f.now, AllBeads: f.beads}); err != nil {
+	if err := loginTickHook(Ticker{cfg: cfg}, tickPass{Now: f.now, AllTasks: f.tasks}); err != nil {
 		t.Fatal(err)
 	}
 	if res := f.pass(cfg); res != nil {
@@ -386,7 +386,7 @@ func TestLoginAlreadySignedInReleases(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 5)
 	f.signedIn = true
-	f.beads = []Bead{waitingTask("t-1", loginRun)}
+	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	f.pass(cfg)
 	assertReleased(t, f, loginRun, "already signed in (verified)", "t-1")
 	if !slices.Equal(f.woken, []string{"t-1"}) || len(f.created) != 0 {
@@ -395,7 +395,7 @@ func TestLoginAlreadySignedInReleases(t *testing.T) {
 	if len(f.verified) != 1 || !slices.Equal(f.verified[0], []string{"aws", "sts", "get-caller-identity", "--profile", "viewer"}) {
 		t.Fatalf("verify ran %v", f.verified)
 	}
-	if r := f.records(loginVerified); len(r) != 1 || r[0].Bead != "t-1" || r[0].Class != 5 || !r[0].Pass {
+	if r := f.records(loginVerified); len(r) != 1 || r[0].Task != "t-1" || r[0].Class != 5 || !r[0].Pass {
 		t.Fatalf("verified records = %+v", r)
 	}
 	f.pass(cfg)
@@ -412,7 +412,7 @@ func TestLoginNearMissesStayWithOperator(t *testing.T) {
 	paired.Notes += "\nQUESTION: which profile? Recommendation: 1 — viewer\nOPTIONS:\n1. viewer\n2. admin\nCLASS: 5 — sign in"
 	helperOwn := waitingTask("t-helper", loginRun)
 	helperOwn.Labels = []string{loginLabel + "aws-sso-00000000"}
-	f.beads = []Bead{
+	f.tasks = []Task{
 		waitingTask("t-flag", loginRun+" --region us-east-1"),
 		waitingTask("t-semi", loginRun+"; make deploy"),
 		waitingTask("t-pipe", loginRun+" | tee log"),
@@ -432,7 +432,7 @@ func TestLoginNearMissesStayWithOperator(t *testing.T) {
 
 	// Nothing recognised at all: verify never runs and no state is written.
 	g := newFakeLogins(t)
-	g.beads = []Bead{waitingTask("t-flag", loginRun+" --region us-east-1")}
+	g.tasks = []Task{waitingTask("t-flag", loginRun+" --region us-east-1")}
 	g.pass(cfg)
 	if g.verifies != 0 {
 		t.Fatalf("verify ran %d times for a near miss", g.verifies)
@@ -445,7 +445,7 @@ func TestLoginNearMissesStayWithOperator(t *testing.T) {
 func TestLoginEntryOverridesRecognizer(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 6, LoginConfig{Name: "aws-viewer", Run: loginRun, Verify: []string{"aws", "sts", "get-caller-identity", "--profile", "viewer", "--region", "us-east-1"}, Class: intP(6)})
-	f.beads = []Bead{waitingTask("t-1", loginRun)}
+	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	f.pass(cfg)
 	if len(f.verified) != 1 || !slices.Contains(f.verified[0], "--region") {
 		t.Fatalf("entry verify not used: %v", f.verified)
@@ -459,7 +459,7 @@ func TestLoginEntryOverridesRecognizer(t *testing.T) {
 	off := false
 	cfg = loginConfig(t, 7, LoginConfig{Name: "keep", Run: loginRun, Enabled: &off})
 	g.signedIn = true
-	g.beads = []Bead{waitingTask("t-1", loginRun)}
+	g.tasks = []Task{waitingTask("t-1", loginRun)}
 	g.pass(cfg)
 	assertWaiting(t, g, "t-1")
 	if g.verifies != 0 || len(g.created) != 0 {
@@ -470,7 +470,7 @@ func TestLoginEntryOverridesRecognizer(t *testing.T) {
 	h := newFakeLogins(t)
 	cfg = loginConfig(t, 7, LoginConfig{Name: "portal", Run: "portal-cli login --env dev", Verify: []string{"portal-cli", "whoami"}})
 	h.signedIn = true
-	h.beads = []Bead{waitingTask("t-1", "portal-cli login --env dev")}
+	h.tasks = []Task{waitingTask("t-1", "portal-cli login --env dev")}
 	h.pass(cfg)
 	assertReleased(t, h, "portal-cli login --env dev", "already signed in (verified)", "t-1")
 }
@@ -480,7 +480,7 @@ func TestLoginWithoutVerifyIsNeverAssumedSignedIn(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 5)
 	f.signedIn = true // a verify would pass, but this login has none
-	f.beads = []Bead{waitingTask("t-1", cmd), waitingTask("t-2", cmd)}
+	f.tasks = []Task{waitingTask("t-1", cmd), waitingTask("t-2", cmd)}
 	f.pass(cfg)
 	assertWaiting(t, f, "t-1", "t-2")
 	if f.verifies != 0 || len(f.created) != 1 {
@@ -522,13 +522,13 @@ func TestLoginOneHelperPerCommandAndReleasesAll(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 5)
 	other := "aws sso login --profile other"
-	f.beads = []Bead{waitingTask("t-1", loginRun), waitingTask("t-2", loginRun), waitingTask("t-3", " aws sso  login --profile viewer"), waitingTask("t-9", other)}
-	f.beads[1].Priority = 1
+	f.tasks = []Task{waitingTask("t-1", loginRun), waitingTask("t-2", loginRun), waitingTask("t-3", " aws sso  login --profile viewer"), waitingTask("t-9", other)}
+	f.tasks[1].Priority = 1
 	f.pass(cfg)
 	if len(f.created) != 2 || len(f.dispatch) != 2 {
 		t.Fatalf("created %d helpers, dispatched %v", len(f.created), f.dispatch)
 	}
-	var c BeadCreateOpts
+	var c TaskCreateOpts
 	for _, o := range f.created {
 		if strings.Contains(o.Description, "t-1, t-2, t-3 are waiting") {
 			c = o
@@ -548,7 +548,7 @@ func TestLoginOneHelperPerCommandAndReleasesAll(t *testing.T) {
 	}
 	assertWaiting(t, f, "t-1", "t-2", "t-3", "t-9")
 
-	f.beads = append(f.beads, waitingTask("t-4", loginRun))
+	f.tasks = append(f.tasks, waitingTask("t-4", loginRun))
 	for range 2 {
 		f.now = f.now.Add(time.Minute)
 		f.pass(cfg)
@@ -559,7 +559,7 @@ func TestLoginOneHelperPerCommandAndReleasesAll(t *testing.T) {
 
 	// The viewer helper signs in and closes: its four tasks are released.
 	helper := ""
-	for _, b := range f.beads {
+	for _, b := range f.tasks {
 		if slices.Contains(b.Labels, "login:"+key) {
 			helper = b.ID
 		}
@@ -572,7 +572,7 @@ func TestLoginOneHelperPerCommandAndReleasesAll(t *testing.T) {
 	if b := f.find("t-3"); b.Status != StatusInProgress {
 		t.Fatalf("t-3 not released: %s", b.Status)
 	}
-	if r := f.records(loginCompleted); len(r) != 1 || r[0].Bead != helper {
+	if r := f.records(loginCompleted); len(r) != 1 || r[0].Task != helper {
 		t.Fatalf("completed records = %+v", r)
 	}
 	if len(f.events) != 0 {
@@ -583,7 +583,7 @@ func TestLoginOneHelperPerCommandAndReleasesAll(t *testing.T) {
 func TestLoginBlockedHelperAndRetry(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 5)
-	f.beads = []Bead{waitingTask("t-1", loginRun), waitingTask("t-2", loginRun)}
+	f.tasks = []Task{waitingTask("t-1", loginRun), waitingTask("t-2", loginRun)}
 	f.pass(cfg)
 	h := f.find("h-1")
 	h.Status = StatusNeedsMe
@@ -593,7 +593,7 @@ func TestLoginBlockedHelperAndRetry(t *testing.T) {
 		f.pass(cfg)
 	}
 	assertWaiting(t, f, "t-1", "t-2")
-	if len(f.events) != 1 || f.events[0].Kind != EventLoginBlocked || f.events[0].Bead != "h-1" || !strings.Contains(f.events[0].Summary, "t-1, t-2") {
+	if len(f.events) != 1 || f.events[0].Kind != EventLoginBlocked || f.events[0].Task != "h-1" || !strings.Contains(f.events[0].Summary, "t-1, t-2") {
 		t.Fatalf("events = %+v", f.events)
 	}
 	if r := f.records(loginBlocked); len(r) != 1 {
@@ -619,7 +619,7 @@ func TestLoginClosedHelperWithFailingVerifyBlocks(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 5)
 	cfg.Login.RetryHours = intP(2)
-	f.beads = []Bead{waitingTask("t-1", loginRun)}
+	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	f.pass(cfg)
 	f.find("h-1").Status = StatusClosed
 	f.now = f.now.Add(time.Minute)
@@ -644,7 +644,7 @@ func TestLoginDispatchRefusedBlocks(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 5)
 	f.dispErr = fmt.Errorf("%w: dispatch above level", errNotAutonomous)
-	f.beads = []Bead{waitingTask("t-1", loginRun)}
+	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	f.pass(cfg)
 	f.pass(cfg)
 	assertWaiting(t, f, "t-1")
@@ -679,7 +679,7 @@ func TestLoginDialRefusals(t *testing.T) {
 				cfg := loginConfig(t, 7)
 				tc.set(f, &cfg)
 				f.signedIn = signed
-				f.beads = []Bead{waitingTask("t-1", loginRun)}
+				f.tasks = []Task{waitingTask("t-1", loginRun)}
 				f.pass(cfg)
 				f.pass(cfg)
 				assertWaiting(t, f, "t-1")
@@ -806,7 +806,7 @@ func TestLoginModeRecordedOnStart(t *testing.T) {
 	cfg := loginConfig(t, 5)
 	cfg.Login.Passkey, cfg.Login.Vault = strP("passkey"), strP("agents")
 	cfg.Login.Browser = []string{"omarchy", "agent", "browser"}
-	f.beads = []Bead{waitingTask("t-1", loginRun)}
+	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	f.pass(cfg)
 	if r := f.records(loginStarted); len(r) != 1 || !strings.Contains(r[0].Text, `password manager passkey, vault "agents"`) {
 		t.Fatalf("started records = %+v", r)
@@ -830,13 +830,13 @@ func TestLoginTickHookRunsEveryMinute(t *testing.T) {
 	tick := func(at time.Time) {
 		t.Helper()
 		f.now = at
-		if err := loginTickHook(Ticker{cfg: cfg}, tickPass{Now: at, AllBeads: slices.Clone(f.beads)}); err != nil {
+		if err := loginTickHook(Ticker{cfg: cfg}, tickPass{Now: at, AllTasks: slices.Clone(f.tasks)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	f.beads = []Bead{waitingTask("t-1", loginRun)}
+	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	tick(loginT0)
-	f.beads = append(f.beads, waitingTask("t-2", loginRun))
+	f.tasks = append(f.tasks, waitingTask("t-2", loginRun))
 	tick(loginT0.Add(10 * time.Second))
 	if b := f.find("t-2"); b.Status != StatusNeedsMe {
 		t.Fatal("a tick inside the interval ran a pass")
@@ -927,11 +927,11 @@ func TestLoginCorruptStateFailsClosed(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 5)
 	f.signedIn = true
-	f.beads = []Bead{waitingTask("t-1", loginRun)}
+	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	if err := os.WriteFile(loginStatePath(), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runLoginPass(cfg, f.env(), f.beads); err == nil {
+	if _, err := runLoginPass(cfg, f.env(), f.tasks); err == nil {
 		t.Fatal("pass ran over a corrupt logins.json")
 	}
 	assertWaiting(t, f, "t-1")

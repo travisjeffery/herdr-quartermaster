@@ -197,7 +197,7 @@ func TestCoordinatorAskEnqueuesOnLayer2(t *testing.T) {
 		t.Fatal(err)
 	}
 	all, _ := ListDelegations()
-	if len(all) != 1 || all[0].Goal != "ship the thing" || all[0].Bead != "b-1" || all[0].CreatedBy != "desk" || all[0].State != DelegationQueued {
+	if len(all) != 1 || all[0].Goal != "ship the thing" || all[0].Task != "b-1" || all[0].CreatedBy != "desk" || all[0].State != DelegationQueued {
 		t.Fatalf("delegations = %+v", all)
 	}
 	if !slices.Equal(f.enqueued, []string{all[0].ID}) || !strings.Contains(out.String(), "delegated "+all[0].ID+" to quartermaster-exec") {
@@ -309,7 +309,7 @@ func TestCoordinatorReplyVocabulary(t *testing.T) {
 	cfg := rpcDelegatedConfig()
 	f := &fakeCoordinatorEnv{}
 	newDelegation := func(goal string) Delegation {
-		d, err := CreateDelegation(DelegationRequest{Goal: goal, Bead: "b-1"}, time.Time{})
+		d, err := CreateDelegation(DelegationRequest{Goal: goal, Task: "b-1"}, time.Time{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -341,12 +341,12 @@ func TestCoordinatorReplyVocabulary(t *testing.T) {
 	if items, _ := readDeskEvents(); len(items) != 0 {
 		t.Fatalf("parked wrote desk events %+v", items)
 	}
-	const shipped = "Shipped both pull requests and closed their beads."
+	const shipped = "Shipped both pull requests and closed their tasks."
 	out, err := reply(d.ID, "--status", "done", "--summary", shipped, "--beads", "b-1,b-2")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := GetDelegation(d.ID); got.State != DelegationDone || !got.Notified || !slices.Equal(got.Beads, []string{"b-1", "b-2"}) {
+	if got, _ := GetDelegation(d.ID); got.State != DelegationDone || !got.Notified || !slices.Equal(got.Tasks, []string{"b-1", "b-2"}) {
 		t.Fatalf("done = %+v", got)
 	}
 	if results(DeskDelegationDone, d.ID) != 1 || len(f.woke) != 1 || !strings.Contains(out, "delegation_done") {
@@ -376,7 +376,7 @@ func TestCoordinatorReplyVocabulary(t *testing.T) {
 			t.Fatalf("%s: delegation %+v, %d failed results", st, got, results(DeskDelegationFailed, d.ID))
 		}
 		e, ok := findDeskDelegationEvent(d.ID, DeskDelegationFailed)
-		if !ok || e.Reason != st || e.Question != "try "+st || e.Bead != "b-1" {
+		if !ok || e.Reason != st || e.Question != "try "+st || e.Task != "b-1" {
 			t.Fatalf("%s: desk event %+v", st, e)
 		}
 		if st == "canceled" {
@@ -427,7 +427,7 @@ func TestCoordinatorStatus(t *testing.T) {
 	if _, err := CreateDelegation(DelegationRequest{Goal: "open work"}, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "b-1", Key: "needs_me|b-1|x", At: t0}); err != nil {
+	if _, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "b-1", Key: "needs_me|b-1|x", At: t0}); err != nil {
 		t.Fatal(err)
 	}
 	f := &fakeCoordinatorEnv{
@@ -598,7 +598,7 @@ func TestDeskSubCmdSharesCoordinatorPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err := GetDelegation(f.enqueued[0])
-	if err != nil || d.Goal != "ship it" || d.Bead != "b-2" || d.CreatedBy != "desk" || f.ensured != 1 {
+	if err != nil || d.Goal != "ship it" || d.Task != "b-2" || d.CreatedBy != "desk" || f.ensured != 1 {
 		t.Fatalf("delegation %+v, %v; ensured %d", d, err, f.ensured)
 	}
 	if !strings.Contains(out.String(), "delegated "+d.ID+" to quartermaster-exec") || !strings.Contains(out.String(), "follow it with `quartermaster desk status`") {
@@ -840,7 +840,7 @@ func TestDeskAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := coordinatorSubCmd(cfg, f.cli(), []string{"reply", d.ID, "--status", "done", "--summary", "Shipped it and closed its bead.", "--beads", "b-1"}, io.Discard); err != nil {
+	if err := coordinatorSubCmd(cfg, f.cli(), []string{"reply", d.ID, "--status", "done", "--summary", "Shipped it and closed its task.", "--beads", "b-1"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	// A notice nothing else clears (the fleet-wide lease-expired alert), a
@@ -850,8 +850,8 @@ func TestDeskAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, question, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "b-1", Key: "needs_me|b-1|fp", Reason: needsMeGateRunCommand,
-		Question: "RUN: make deploy", Clears: &InboxCondition{Kind: "needs_me", Bead: "b-1", Key: "fp"}, At: t0})
+	_, question, err := storeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "b-1", Key: "needs_me|b-1|fp", Reason: needsMeGateRunCommand,
+		Question: "RUN: make deploy", Clears: &InboxCondition{Kind: "needs_me", Task: "b-1", Key: "fp"}, At: t0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -861,7 +861,7 @@ func TestDeskAck(t *testing.T) {
 	}
 	// The inbox is Layer 2's: here it can be neither read nor written, and
 	// it ends as it began.
-	if err := writeEvent(Event{Bead: "b-1", Kind: EventNeedsYou, At: t0, Summary: "raw"}); err != nil {
+	if err := writeEvent(Event{Task: "b-1", Kind: EventNeedsYou, At: t0, Summary: "raw"}); err != nil {
 		t.Fatal(err)
 	}
 	inbox := snapshotTree(t, inboxDir())

@@ -55,7 +55,7 @@ func deskDaemonTestConfig() Config {
 	cfg := defaultConfig()
 	cfg.CoordinatorMode = coordinatorModeDelegated
 	cfg.CoordinatorAgent = "pi"
-	cfg.BeadsDir = "/home/user/.beads"
+	cfg.TasksDir = "/home/user/.beads"
 	return cfg
 }
 
@@ -134,7 +134,7 @@ func TestDeskDaemonSystemdUnitStructure(t *testing.T) {
 func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 	t.Run("escapes spaces quotes backslashes apostrophes percent and dollar", func(t *testing.T) {
 		cfg := deskDaemonTestConfig()
-		cfg.BeadsDir = `/home/o'brien/100% "work" \.beads`
+		cfg.TasksDir = `/home/o'brien/100% "work" \.beads`
 		p := platformEnv{
 			goos: "linux",
 			getenv: fakeEnv(map[string]string{
@@ -180,7 +180,7 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 	t.Run("postgres store omits BEADS_DIR", func(t *testing.T) {
 		cfg := deskDaemonTestConfig()
 		cfg.Store.Backend = storeBackendPG
-		cfg.BeadsDir = "/should/not/be/emitted/.beads"
+		cfg.TasksDir = "/should/not/be/emitted/.beads"
 		p := platformEnv{goos: "linux", getenv: fakeEnv(nil)}
 
 		dropIn, err := deskDaemonDropIn(p, cfg, "/home/me/.local/bin/quartermaster", []string{"/home/me/.local/bin", "/usr/bin"})
@@ -214,7 +214,7 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 				name: "newline in BEADS_DIR",
 				cfg: func() Config {
 					c := base
-					c.BeadsDir = "/tmp/ok\nExecStart=/bin/evil"
+					c.TasksDir = "/tmp/ok\nExecStart=/bin/evil"
 					return c
 				}(),
 				bin:  "/home/me/.local/bin/quartermaster",
@@ -462,7 +462,7 @@ func TestDeskDaemonInstallUninstallLinux(t *testing.T) {
 		if !slices.Equal(dropParsed["Service"]["ExecStart"], []string{"", bin + " desk daemon serve-desk"}) {
 			t.Errorf("drop-in ExecStart = %q", dropParsed["Service"]["ExecStart"])
 		}
-		if !slices.Contains(dropParsed["Service"]["Environment"], "BEADS_DIR="+cfg.BeadsDir) {
+		if !slices.Contains(dropParsed["Service"]["Environment"], "BEADS_DIR="+cfg.TasksDir) {
 			t.Errorf("drop-in Environment missing BEADS_DIR: %q", dropParsed["Service"]["Environment"])
 		}
 		pathJoined := strings.Join(dropParsed["Service"]["Environment"], "\n")
@@ -709,7 +709,7 @@ func TestDeskDaemonInstallUninstallDarwin(t *testing.T) {
 		"osascript": "/usr/bin/osascript",
 	})
 	cfg := deskDaemonTestConfig()
-	cfg.BeadsDir = filepath.Join(home, "repo <1>", ".beads")
+	cfg.TasksDir = filepath.Join(home, "repo <1>", ".beads")
 
 	var calls [][]string
 	ctl := func(args ...string) error {
@@ -757,8 +757,8 @@ func TestDeskDaemonInstallUninstallDarwin(t *testing.T) {
 		t.Errorf("ThrottleInterval=%v ExitTimeOut=%v", dict["ThrottleInterval"], dict["ExitTimeOut"])
 	}
 	envVars, _ := dict["EnvironmentVariables"].(map[string]any)
-	if envVars["BEADS_DIR"] != cfg.BeadsDir {
-		t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.BeadsDir)
+	if envVars["BEADS_DIR"] != cfg.TasksDir {
+		t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.TasksDir)
 	}
 	if envVars["QUARTERMASTER_CONFIG_DIR"] != filepath.Join(home, "cfg & 1") {
 		t.Errorf("QUARTERMASTER_CONFIG_DIR = %q", envVars["QUARTERMASTER_CONFIG_DIR"])
@@ -803,7 +803,7 @@ func TestDeskDaemonInstallUninstallDarwin(t *testing.T) {
 	}
 	pgDict := parsePlistDict(t, pgRaw)
 	pgEnv, _ := pgDict["EnvironmentVariables"].(map[string]any)
-	if _, hasBeads := pgEnv["BEADS_DIR"]; hasBeads {
+	if _, hasTasks := pgEnv["BEADS_DIR"]; hasTasks {
 		t.Errorf("darwin postgres plist must omit BEADS_DIR, got %v", pgEnv)
 	}
 

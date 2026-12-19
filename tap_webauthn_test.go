@@ -207,7 +207,7 @@ func newTestWebAuthnServer(t *testing.T, tapCfg TapConfig, env promptEnv, inbox 
 	}
 	if inbox == nil {
 		inbox = &tapInboxEnv{
-			active:          func() ([]Bead, error) { return nil, nil },
+			active:          func() ([]Task, error) { return nil, nil },
 			agents:          func() ([]Agent, error) { return nil, nil },
 			loadState:       func() TickerState { return TickerState{} },
 			loadSnooze:      func() SnoozeState { return SnoozeState{} },
@@ -733,7 +733,7 @@ type webAuthnTapFixture struct {
 	mu      sync.Mutex
 	screens []string
 	prompt  ApprovalPrompt
-	bead    Bead
+	task    Task
 	sent    [][]string
 	notes   []string
 	updated []string
@@ -749,7 +749,7 @@ func newWebAuthnTapFixture(t *testing.T) *webAuthnTapFixture {
 	return &webAuthnTapFixture{
 		screens: []string{bash, screen(t, "claude-idle.txt")},
 		prompt:  p,
-		bead:    Bead{ID: "task-1", Status: StatusInProgress},
+		task:    Task{ID: "task-1", Status: StatusInProgress},
 	}
 }
 
@@ -770,10 +770,10 @@ func (f *webAuthnTapFixture) lastNote() string {
 
 func (f *webAuthnTapFixture) env() promptEnv {
 	e := promptEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			b := f.bead
+			b := f.task
 			if b.ID == "" {
 				b.ID = id
 			}
@@ -800,13 +800,13 @@ func (f *webAuthnTapFixture) env() promptEnv {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.notes = append(f.notes, text)
-			f.bead.Notes = strings.TrimSpace(f.bead.Notes + "\n" + text)
+			f.task.Notes = strings.TrimSpace(f.task.Notes + "\n" + text)
 			return nil
 		},
 		setStatus: func(id, status string) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			f.bead.Status = status
+			f.task.Status = status
 			f.updated = append(f.updated, status)
 			return nil
 		},
@@ -1039,7 +1039,7 @@ func TestWebAuthnUVRequirementAndQuestionPlanAndRemoteCompat(t *testing.T) {
 	// A. Question free-text binding: tampering text after signing is refused!
 	qNote := "QUESTION: Ship now?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 7 — prod"
 	f.mu.Lock()
-	f.bead = Bead{ID: "task-q", Status: StatusNeedsMe, Notes: qNote}
+	f.task = Task{ID: "task-q", Status: StatusNeedsMe, Notes: qNote}
 	f.mu.Unlock()
 	q, ok := parseNeedsMeQuestion(qNote)
 	if !ok {
@@ -1086,11 +1086,11 @@ func TestWebAuthnUVRequirementAndQuestionPlanAndRemoteCompat(t *testing.T) {
 
 	// B. Checked execution plan (/desk/plan/<digest>): requires fresh WebAuthn assertion!
 	plan := Plan{
-		Bead:  "task-p",
+		Task:  "task-p",
 		Steps: []Step{{Op: "gh.merge", Target: "repo#1", Text: "merge"}},
 	}
 	f.mu.Lock()
-	f.bead = Bead{ID: "task-p", Status: StatusNeedsMe}
+	f.task = Task{ID: "task-p", Status: StatusNeedsMe}
 	f.mu.Unlock()
 	digest, err := plan.digest()
 	if err != nil {
@@ -1179,7 +1179,7 @@ func TestWebAuthnLiveSSERevocationAndCrossSessionPurposeWall(t *testing.T) {
 			env := f.env()
 			env.cfg = cfg
 			s, err := newTapServerWithConfig(cfg, env, &tapInboxEnv{
-				active:          func() ([]Bead, error) { return nil, nil },
+				active:          func() ([]Task, error) { return nil, nil },
 				agents:          func() ([]Agent, error) { return nil, nil },
 				loadState:       func() TickerState { return TickerState{} },
 				loadSnooze:      func() SnoozeState { return SnoozeState{} },
@@ -1533,10 +1533,10 @@ func requestAutonomyAssertionOptions(t *testing.T, s *tapServer, cookie *http.Co
 }
 
 func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
-	newEnvServer := func(t *testing.T) (*tapServer, *atomic.Int64, map[string]*Bead, *sync.Mutex, map[string][]string, *atomic.Int32) {
+	newEnvServer := func(t *testing.T) (*tapServer, *atomic.Int64, map[string]*Task, *sync.Mutex, map[string][]string, *atomic.Int32) {
 		t.Helper()
-		var beadMu sync.Mutex
-		beads := map[string]*Bead{
+		var taskMu sync.Mutex
+		tasks := map[string]*Task{
 			"task-wa": {
 				ID:       "task-wa",
 				Status:   StatusNeedsMe,
@@ -1573,15 +1573,15 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			SelfHostWebAuthnRequireUV: true,
 			Devices:                   []string{"iphone181"},
 		}, promptEnv{}, &tapInboxEnv{
-			active: func() ([]Bead, error) {
-				beadMu.Lock()
-				defer beadMu.Unlock()
-				return []Bead{*beads["task-wa"], *beads["task-wa-2"]}, nil
+			active: func() ([]Task, error) {
+				taskMu.Lock()
+				defer taskMu.Unlock()
+				return []Task{*tasks["task-wa"], *tasks["task-wa-2"]}, nil
 			},
-			nonClosed: func() ([]Bead, error) {
-				beadMu.Lock()
-				defer beadMu.Unlock()
-				return []Bead{*beads["task-wa"], *beads["task-wa-2"]}, nil
+			nonClosed: func() ([]Task, error) {
+				taskMu.Lock()
+				defer taskMu.Unlock()
+				return []Task{*tasks["task-wa"], *tasks["task-wa-2"]}, nil
 			},
 			agents:          func() ([]Agent, error) { return nil, nil },
 			loadState:       func() TickerState { return TickerState{} },
@@ -1594,21 +1594,21 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 		s.autonomy = &tapAutonomyEnv{
 			env: autonomyEnv{
 				cfg: &s.fullCfg,
-				show: func(id string) (Bead, error) {
-					beadMu.Lock()
-					defer beadMu.Unlock()
-					b, ok := beads[id]
+				show: func(id string) (Task, error) {
+					taskMu.Lock()
+					defer taskMu.Unlock()
+					b, ok := tasks[id]
 					if !ok {
-						return Bead{}, errors.New("not found")
+						return Task{}, errors.New("not found")
 					}
 					cp := *b
 					cp.Labels = slices.Clone(b.Labels)
 					return cp, nil
 				},
 				setLabel: func(id, label string, add bool) error {
-					beadMu.Lock()
-					defer beadMu.Unlock()
-					b := beads[id]
+					taskMu.Lock()
+					defer taskMu.Unlock()
+					b := tasks[id]
 					if add {
 						if !slices.Contains(b.Labels, label) {
 							b.Labels = append(b.Labels, label)
@@ -1619,20 +1619,20 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 					return nil
 				},
 				note: func(id, text string) error {
-					beadMu.Lock()
-					defer beadMu.Unlock()
+					taskMu.Lock()
+					defer taskMu.Unlock()
 					notes[id] = append(notes[id], text)
 					return nil
 				},
 				agent: func(_, _ string) (*Agent, error) { return nil, nil },
 				now:   s.now,
 			},
-			notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) {
+			notifyCoordinator: func(Config, Task, int, int, int, string, time.Time) (bool, string, error) {
 				coordWakes.Add(1)
 				return true, "notified coordinator", nil
 			},
 		}
-		return s, curNow, beads, &beadMu, notes, &coordWakes
+		return s, curNow, tasks, &taskMu, notes, &coordWakes
 	}
 
 	autonomyHeaders := func() http.Header {
@@ -1652,7 +1652,7 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			{"RS256", coseAlgRS256},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				s, _, beads, beadMu, notes, _ := newEnvServer(t)
+				s, _, tasks, taskMu, notes, _ := newEnvServer(t)
 				va := newVirtualAuthenticator(t, tc.alg)
 				label := "Passkey-" + tc.name
 				credID := enrollPasskeyViaHTTP(t, s, va, label)
@@ -1689,12 +1689,12 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 				if bareRec.Code != http.StatusForbidden {
 					t.Fatalf("bare session POST /desk/autonomy = %d %s, want 403", bareRec.Code, bareRec.Body.String())
 				}
-				beadMu.Lock()
+				taskMu.Lock()
 				if len(notes["task-wa"]) != 0 {
-					beadMu.Unlock()
+					taskMu.Unlock()
 					t.Fatalf("bare session mutated task-wa: %v", notes["task-wa"])
 				}
-				beadMu.Unlock()
+				taskMu.Unlock()
 
 				// Assertion options endpoint refuses remote peer (403), missing CSRF (403), and invalid params (400).
 				optRaw, _ := json.Marshal(map[string]any{"bead": "task-wa", "action": "set", "level": 6})
@@ -1743,9 +1743,9 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 				if !setResp.OK || setResp.EffectiveLevel != 8 || setResp.Level != "L8 · 4h left" {
 					t.Fatalf("%s set resp = %+v", tc.name, setResp)
 				}
-				beadMu.Lock()
+				taskMu.Lock()
 				gotNote := notes["task-wa"][0]
-				beadMu.Unlock()
+				taskMu.Unlock()
 				if !strings.Contains(gotNote, label) || !strings.Contains(gotNote, credID[:8]) {
 					t.Fatalf("%s audit note missing passkey provenance: %q", tc.name, gotNote)
 				}
@@ -1771,12 +1771,12 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 				if resetRec.Code != http.StatusOK {
 					t.Fatalf("%s reset = %d %s", tc.name, resetRec.Code, resetRec.Body.String())
 				}
-				beadMu.Lock()
-				if _, hasOwn := ownLevel(*beads["task-wa"]); hasOwn {
-					beadMu.Unlock()
-					t.Fatalf("%s task-wa still has own level after reset: %v", tc.name, beads["task-wa"].Labels)
+				taskMu.Lock()
+				if _, hasOwn := ownLevel(*tasks["task-wa"]); hasOwn {
+					taskMu.Unlock()
+					t.Fatalf("%s task-wa still has own level after reset: %v", tc.name, tasks["task-wa"].Labels)
 				}
-				beadMu.Unlock()
+				taskMu.Unlock()
 
 				// Remote allowlisted device still works without WebAuthn prompt.
 				remBody, _ := json.Marshal(map[string]any{"bead": "task-wa-2", "action": "set", "level": 6})
@@ -1784,9 +1784,9 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 				if remRec.Code != http.StatusOK {
 					t.Fatalf("remote device POST /desk/autonomy = %d %s", remRec.Code, remRec.Body.String())
 				}
-				beadMu.Lock()
+				taskMu.Lock()
 				remNote := notes["task-wa-2"][0]
-				beadMu.Unlock()
+				taskMu.Unlock()
 				if !strings.Contains(remNote, "via tap (device iphone181)") {
 					t.Fatalf("remote audit note = %q", remNote)
 				}
@@ -1795,7 +1795,7 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 	})
 
 	t.Run("strict target-binding, verification rejections, and concurrent single-use replay", func(t *testing.T) {
-		s, curNow, _, beadMu, notes, coordWakes := newEnvServer(t)
+		s, curNow, _, taskMu, notes, coordWakes := newEnvServer(t)
 		va := newVirtualAuthenticator(t, coseAlgES256)
 		enrollPasskeyViaHTTP(t, s, va, "YubiKey-Strict")
 		cookie := loginPasskeyViaHTTP(t, s, va, 10)
@@ -1816,7 +1816,7 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			{"wrong level", map[string]any{"bead": "task-wa", "action": "set", "level": 7}},
 			{"wrong lease duration", map[string]any{"bead": "task-wa", "action": "set", "level": 8, "lease_duration": "8h"}},
 			{"flipped resume_coordinator", map[string]any{"bead": "task-wa", "action": "set", "level": 8, "lease_duration": "4h", "resume_coordinator": true}},
-			{"wrong bead", map[string]any{"bead": "task-wa-2", "action": "set", "level": 8, "lease_duration": "4h"}},
+			{"wrong task", map[string]any{"bead": "task-wa-2", "action": "set", "level": 8, "lease_duration": "4h"}},
 			{"set vs reset", map[string]any{"bead": "task-wa", "action": "reset"}},
 		} {
 			cid, cb64, rpID := requestAutonomyAssertionOptions(t, s, cookie, baseMint)
@@ -1896,12 +1896,12 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			}
 		}
 
-		beadMu.Lock()
+		taskMu.Lock()
 		if len(notes["task-wa"]) != 0 || len(notes["task-wa-2"]) != 0 {
-			beadMu.Unlock()
+			taskMu.Unlock()
 			t.Fatalf("rejected assertions mutated state: %+v", notes)
 		}
-		beadMu.Unlock()
+		taskMu.Unlock()
 
 		// Concurrent single-use replay across 8 goroutines: exactly 1 succeeds (200), 7 rejected (403).
 		cid, cb64, rpID := requestAutonomyAssertionOptions(t, s, cookie, map[string]any{
@@ -1953,8 +1953,8 @@ func TestWebAuthnAutonomyHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 		if coordWakes.Load() != 1 {
 			t.Fatalf("coordWakes = %d, want 1", coordWakes.Load())
 		}
-		beadMu.Lock()
-		defer beadMu.Unlock()
+		taskMu.Lock()
+		defer taskMu.Unlock()
 		if len(notes["task-wa"]) != 1 || !strings.Contains(notes["task-wa"][0], "YubiKey-Strict") {
 			t.Fatalf("task-wa audit notes after concurrent replay = %v", notes["task-wa"])
 		}
@@ -1991,10 +1991,10 @@ func requestCloseAssertionOptions(t *testing.T, s *tapServer, cookie *http.Cooki
 }
 
 func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
-	newEnvServer := func(t *testing.T) (*tapServer, *atomic.Int64, map[string]*Bead, *sync.Mutex, map[string][]string, *atomic.Int32) {
+	newEnvServer := func(t *testing.T) (*tapServer, *atomic.Int64, map[string]*Task, *sync.Mutex, map[string][]string, *atomic.Int32) {
 		t.Helper()
-		var beadMu sync.Mutex
-		beads := map[string]*Bead{
+		var taskMu sync.Mutex
+		tasks := map[string]*Task{
 			"close-wa-1": {
 				ID:       "close-wa-1",
 				Status:   StatusNeedsMe,
@@ -2020,15 +2020,15 @@ func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			SelfHostWebAuthnRequireUV: true,
 			Devices:                   []string{"iphone181"},
 		}, promptEnv{}, &tapInboxEnv{
-			active: func() ([]Bead, error) {
-				beadMu.Lock()
-				defer beadMu.Unlock()
-				return []Bead{*beads["close-wa-1"], *beads["close-wa-2"]}, nil
+			active: func() ([]Task, error) {
+				taskMu.Lock()
+				defer taskMu.Unlock()
+				return []Task{*tasks["close-wa-1"], *tasks["close-wa-2"]}, nil
 			},
-			nonClosed: func() ([]Bead, error) {
-				beadMu.Lock()
-				defer beadMu.Unlock()
-				return []Bead{*beads["close-wa-1"], *beads["close-wa-2"]}, nil
+			nonClosed: func() ([]Task, error) {
+				taskMu.Lock()
+				defer taskMu.Unlock()
+				return []Task{*tasks["close-wa-1"], *tasks["close-wa-2"]}, nil
 			},
 			agents:          func() ([]Agent, error) { return nil, nil },
 			loadState:       func() TickerState { return TickerState{} },
@@ -2038,28 +2038,28 @@ func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 		s.fullCfg.Operator = "human"
 		s.deskClose = &tapCloseEnv{
 			env: closeEnv{
-				show: func(id string) (Bead, error) {
-					beadMu.Lock()
-					defer beadMu.Unlock()
-					b, ok := beads[id]
+				show: func(id string) (Task, error) {
+					taskMu.Lock()
+					defer taskMu.Unlock()
+					b, ok := tasks[id]
 					if !ok {
-						return Bead{}, errors.New("not found")
+						return Task{}, errors.New("not found")
 					}
 					cp := *b
 					cp.Labels = slices.Clone(b.Labels)
 					return cp, nil
 				},
 				closeWithBy: func(id, reason, by string, _ bool) error {
-					beadMu.Lock()
-					defer beadMu.Unlock()
-					beads[id].Status = StatusClosed
-					beads[id].CloseReason = reason
+					taskMu.Lock()
+					defer taskMu.Unlock()
+					tasks[id].Status = StatusClosed
+					tasks[id].CloseReason = reason
 					closeCount.Add(1)
 					return nil
 				},
 				note: func(id, text string) error {
-					beadMu.Lock()
-					defer beadMu.Unlock()
+					taskMu.Lock()
+					defer taskMu.Unlock()
 					notes[id] = append(notes[id], text)
 					return nil
 				},
@@ -2069,7 +2069,7 @@ func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			readInbox:    func() ([]InboxItem, error) { return nil, nil },
 			archiveInbox: func(files []string) (int, error) { return len(files), nil },
 		}
-		return s, curNow, beads, &beadMu, notes, &closeCount
+		return s, curNow, tasks, &taskMu, notes, &closeCount
 	}
 
 	closeHeaders := func() http.Header {
@@ -2089,7 +2089,7 @@ func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 			{"RS256", coseAlgRS256},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				s, _, _, beadMu, notes, closeCount := newEnvServer(t)
+				s, _, _, taskMu, notes, closeCount := newEnvServer(t)
 				va := newVirtualAuthenticator(t, tc.alg)
 				_ = enrollPasskeyViaHTTP(t, s, va, "Key-"+tc.name)
 				cookie := loginPasskeyViaHTTP(t, s, va, 1)
@@ -2129,9 +2129,9 @@ func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 				if !resp.OK || resp.Status != StatusClosed || closeCount.Load() != 1 {
 					t.Fatalf("%s resp = %+v closes=%d", tc.name, resp, closeCount.Load())
 				}
-				beadMu.Lock()
+				taskMu.Lock()
 				joined := strings.Join(notes["close-wa-1"], "\n")
-				beadMu.Unlock()
+				taskMu.Unlock()
 				if !strings.Contains(joined, "VERIFY: skipped [human]") || !strings.Contains(joined, "Key-"+tc.name) {
 					t.Fatalf("%s audit notes missing human/passkey provenance: %q", tc.name, joined)
 				}
@@ -2153,20 +2153,20 @@ func TestWebAuthnCloseHardWallAllAlgorithmsAndTargetBinding(t *testing.T) {
 		cookie1 := loginPasskeyViaHTTP(t, s, va, 1)
 		cookie2 := loginPasskeyViaHTTP(t, s, va, 2)
 
-		// 1. Cross-bead mismatch -> 403.
+		// 1. Cross-task mismatch -> 403.
 		cid, cb64, rpID := requestCloseAssertionOptions(t, s, cookie1, map[string]any{
 			"bead":   "close-wa-1",
 			"reason": "duplicate",
 		})
 		as := va.makeAssertion(t, cb64, testAssertOpts{rpID: rpID, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV, signCount: 3})
-		wrongBead, _ := json.Marshal(map[string]any{
+		wrongTask, _ := json.Marshal(map[string]any{
 			"bead":                  "close-wa-2",
 			"reason":                "duplicate",
 			"webauthn_challenge_id": cid,
 			"webauthn_assertion":    as,
 		})
-		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(wrongBead), closeHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusForbidden {
-			t.Fatalf("cross-bead mismatch = %d, want 403", rec.Code)
+		if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close", bytes.NewReader(wrongTask), closeHeaders(), testWebAuthnSelfAddr, cookie1); rec.Code != http.StatusForbidden {
+			t.Fatalf("cross-task mismatch = %d, want 403", rec.Code)
 		}
 
 		// 2. Cross-reason mismatch (TextHash binding) -> 403.

@@ -9,7 +9,7 @@ import (
 // The delegated CLOSE refusal keeps its wire form: ordered details, with
 // effects_disposition only in the Go-side details map.
 func TestDelegatedCloseRefusalWire(t *testing.T) {
-	perr := RefuseDelegatedClose("work-0142", "", BeadStatusInProgress)
+	perr := RefuseDelegatedClose("work-0142", "", TaskStatusInProgress)
 	if perr.Code != CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable || perr.ExitCode() != ExitUnavailable || perr.Retryable {
 		t.Fatalf("refusal = %+v", perr)
 	}
@@ -25,7 +25,7 @@ func TestDelegatedCloseRefusalWire(t *testing.T) {
 		t.Fatalf("wire =\n%s\nwant\n%s", raw, want)
 	}
 
-	closed := RefuseDelegatedClose("work-0142", "run-v-abc", BeadStatusClosed)
+	closed := RefuseDelegatedClose("work-0142", "run-v-abc", TaskStatusClosed)
 	if closed.Code != CodeInvalidTransition || closed.Details["reason"] != "already_closed_by_other_attempt" {
 		t.Fatalf("closed refusal = %+v", closed)
 	}

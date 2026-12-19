@@ -13,13 +13,13 @@ router below needs pi 1.6 (virtual models).
 |---|---|
 | Start | `herdr agent start --kind pi`; herdr's own pi extension reports working, idle and blocked. |
 | Models | Workers `quartermaster/worker-auto`, coordinator `quartermaster/coordinator-auto`: quartermaster's pi virtual models, preferring `antigravity/gemini-4-neon:xhigh` (Neon at `xhigh` thinking) first and failing over through `anthropic/claude-opus-5-5` / `anthropic/claude-fable-5-2` and `openai-codex/gpt-6.2-astra` on low provider quota or failover errors (below). `[agents.pi] args` and `coordinator_args` replace them; a physical `--model` opts out of routing. |
-| Model check | Before starting pi, quartermaster runs `pi --list-models <id>` (with the extensions the start will load, quartermaster's included, so the virtual models list) and refuses with the fix if the model isn't listed. When its provider lists other models, the provider is signed in, so the error says the id is not listed and names the provider's models (and the `:thinking` form when the id is a listed one with a level fused on by a hyphen, such as `-xhigh`); when the provider lists nothing, `pi auth check --provider <p>` tells a missing sign-in from a model pi doesn't know. For a virtual model, at least one physical model in its ordered chain must be listed by pi; if none is usable, dispatch fails closed with actionable per-model errors before creating a worktree or claiming the bead. Neither command prints a credential. |
+| Model check | Before starting pi, quartermaster runs `pi --list-models <id>` (with the extensions the start will load, quartermaster's included, so the virtual models list) and refuses with the fix if the model isn't listed. When its provider lists other models, the provider is signed in, so the error says the id is not listed and names the provider's models (and the `:thinking` form when the id is a listed one with a level fused on by a hyphen, such as `-xhigh`); when the provider lists nothing, `pi auth check --provider <p>` tells a missing sign-in from a model pi doesn't know. For a virtual model, at least one physical model in its ordered chain must be listed by pi; if none is usable, dispatch fails closed with actionable per-model errors before creating a worktree or claiming the task. Neither command prints a credential. |
 | Brief | Typed in with `herdr agent prompt`, as for Claude. pi has no SessionStart hook; the brief already says to run `quartermaster task prime` first. |
 | Prompts after the brief | Workers use their control socket (below), with the existing pane fallback. **Coordinator ticker notifications** use a separate authenticated, durable inbox channel, never terminal paste, even when the socket is absent. |
 | Ask-gates | A guarded command on `[agents.pi] ask` waits for `quartermaster answer` instead of blocking (below). The list starts empty. |
-| Sessions | A worker runs `pi --session-id <bead>`, so its session file is `~/.pi/agent/sessions/--<worktree>--/<time>_<bead>.jsonl`. Dispatch and resume open that session by id. |
-| needs_me wake check | Read from the session file: a prompt after the worker settled resumes the bead, pi waking itself doesn't (below). |
-| Finished turns | The id of the session's last turn-ending assistant entry is kept in the ticker's snapshot; a new id is a finished turn even if no pass saw the agent working, and an `error` or `aborted` turn is reported as `stopped on error: <message>`. On a transient ACP stall error (such as `ACP stalled for 5m with no output`), the ticker automatically nudges an active `in_progress` worker up to `[stall_retry] max_retries` times (default `2`, with exponential `backoff_seconds` starting at `30s`), recording each retry in `journal.jsonl` and a bead note, resetting after a healthy turn, and escalating to the inbox once the retry cap is exhausted. Beads that are `needs_me`, `blocked`, `closed`, on job `HOLD`, or at an approval prompt are never auto-retried. |
+| Sessions | A worker runs `pi --session-id <task>`, so its session file is `~/.pi/agent/sessions/--<worktree>--/<time>_<task>.jsonl`. Dispatch and resume open that session by id. |
+| needs_me wake check | Read from the session file: a prompt after the worker settled resumes the task, pi waking itself doesn't (below). |
+| Finished turns | The id of the session's last turn-ending assistant entry is kept in the ticker's snapshot; a new id is a finished turn even if no pass saw the agent working, and an `error` or `aborted` turn is reported as `stopped on error: <message>`. On a transient ACP stall error (such as `ACP stalled for 5m with no output`), the ticker automatically nudges an active `in_progress` worker up to `[stall_retry] max_retries` times (default `2`, with exponential `backoff_seconds` starting at `30s`), recording each retry in `journal.jsonl` and a task note, resetting after a healthy turn, and escalating to the inbox once the retry cap is exhausted. Tasks that are `needs_me`, `blocked`, `closed`, on job `HOLD`, or at an approval prompt are never auto-retried. |
 | Guards | quartermaster's pi extension, loaded into every pi it starts (below). |
 | Structured cards | Worker sessions (`QUARTERMASTER_BEAD` / `--quartermaster-control`, never the coordinator) get `ask_user` and `report_milestone` tools backed by `quartermaster card` ([structured cards](cards.md)). |
 | Close verifier | Default remains `claude -p`. Opt in separately to the [filesystem-only pi verifier](pi-verifier.md) with `[verifier] backend = "pi"`. |
@@ -144,7 +144,7 @@ re-reads it per request.
 
 ## Native RPC alternative
 
-For local headless workers, use `dispatch <bead> --backend pi-rpc --agent pi`.
+For local headless workers, use `dispatch <task> --backend pi-rpc --agent pi`.
 This is an additional opt-in transport, with a persistent supervisor, rather
 than a migration of these TUI sessions. See [native RPC workers](pi-rpc.md) for
 the isolated trial, approvals, lifecycle, limitations and rollback. A separate
@@ -172,16 +172,16 @@ comes from the control socket instead (below), and the pane stays the view.
   delivers), `rpc`, `quartermaster` (sent over the control socket) or
   `extension` (`pi.sendUserMessage` from any other extension). Custom entries
   never reach the model. A needs_me worker that starts working again resumes
-  the bead only if an `interactive`, `rpc` or `quartermaster` entry falls
+  the task only if an `interactive`, `rpc` or `quartermaster` entry falls
   after it settled. Without those entries, any user message after it settled
   counts. The entry is written when pi accepts the prompt, which for a prompt
   queued behind a turn is before the user message itself.
 - **Turns.** The ticker reads the last 1 MiB of the file each pass for the last
   assistant message whose `stopReason` is `stop`, `length`, `error` or
   `aborted`.
-- **Resume.** `--session-id <bead>` opens the worktree's session with that id
+- **Resume.** `--session-id <task>` opens the worktree's session with that id
   or creates it, so a resume after the pane or the machine went away picks up
-  the bead's own conversation, not "the most recent session in this folder".
+  the task's own conversation, not "the most recent session in this folder".
 
 ## Approvals: guards that block, and ask only when told to
 
@@ -204,8 +204,8 @@ passed with `-e`):
   `[agents.pi] ask`, waits for quartermaster instead. The worker shows as
   blocked; the inbox gets "at an approval prompt [hash]" with the command,
   the hook's reason and two options, `1 Yes, run it` and `2 No, block it`;
-  `quartermaster prompt <bead>` shows it and
-  `quartermaster answer <bead> <n> --expect <hash> [--class N]` answers it,
+  `quartermaster prompt <task>` shows it and
+  `quartermaster answer <task> <n> --expect <hash> [--class N]` answers it,
   with the same autonomy check as a Claude prompt. The session records
   `quartermaster.ask` and `quartermaster.answer` custom entries. With no
   answer within `ask_timeout` (default 10m), or with no control socket, it
@@ -213,14 +213,14 @@ passed with `-e`):
   until you add to it; a hook's `deny` is never asked about.
 
   The delegated background coordinator (`QUARTERMASTER_LAYER=exec`,
-  quartermaster-exec) has no control socket, no bead and nobody at it. It
+  quartermaster-exec) has no control socket, no task and nobody at it. It
   asks about an ask-listed command with a select dialog instead, which its
   supervisor declines at once, so it never stalls, and puts to the operator
   as a desk decision (`quartermaster answer quartermaster-exec <n> --expect
   <hash> --by <operator>`, the board or a tap). Once answered, Layer 2 is
   told; retrying the same command within the hour gets the operator's
   answer, once. Everything else it may not run blocks with a hand-off for
-  Layer 2: a `RUN:` note on the bead whose work needs it, or a `needs_tj`
+  Layer 2: a `RUN:` note on the task whose work needs it, or a `needs_tj`
   delegation reply.
 
   ```toml
@@ -256,23 +256,23 @@ passed with `-e`):
   is available, it registers two first-class tools backed by `quartermaster card`:
   - `ask_user`: accepts structured `{ question, details?, options, class,
     class_reason?, recommendation?, critical?, evidence?, iac_preview?,
-    iac_target?, iac_expect? }`, invokes `quartermaster card ask <bead> --file - --json`
-    (persisting `<state dir>/cards/<bead>/question.json`, mirroring a
+    iac_target?, iac_expect? }`, invokes `quartermaster card ask <task> --file - --json`
+    (persisting `<state dir>/cards/<task>/question.json`, mirroring a
     tap-compatible `QUESTION:`/`OPTIONS:`/`CLASS:` note, setting `needs_me`,
     and never lowering an attached IaC preview's class), appends a
     `quartermaster.ask_user` custom session entry, and returns the recorded
     card hash with a reminder to stop and wait for the answer.
   - `report_milestone`: accepts `{ phase, status?, summary, evidence? }`,
-    invokes `quartermaster card milestone <bead> --file - --json` (appending to
-    `<state dir>/cards/<bead>/milestones.jsonl` and mirroring a `MILESTONE`
-    bead note), appends a `quartermaster.milestone` custom session entry, and
+    invokes `quartermaster card milestone <task> --file - --json` (appending to
+    `<state dir>/cards/<task>/milestones.jsonl` and mirroring a `MILESTONE`
+    task note), appends a `quartermaster.milestone` custom session entry, and
     returns confirmation. See [structured cards](cards.md).
 
 ### The control socket
 
 quartermaster starts a local pi worker with
-`--quartermaster-control <state dir>/pi/control/<bead>.sock`. The extension
-listens there and writes a random token to `<bead>.sock.token`; both are mode
+`--quartermaster-control <state dir>/pi/control/<task>.sock`. The extension
+listens there and writes a random token to `<task>.sock.token`; both are mode
 600 in a 700 directory, and every request must carry the token. quartermaster
 is always the client, one JSON line each way (`picontrol.go`):
 
@@ -300,8 +300,8 @@ force pushes, `kubectl delete`, `terraform destroy`); they don't catch an
 apply, a production change or a message to a customer by intent, and shell
 indirection gets past patterns. The extension runs in the worker's own
 process and user, so a worker that edits it can disable it. Keep pi workers
-on code-only beads until they run in an isolated environment with only the
-credentials the bead needs.
+on code-only tasks until they run in an isolated environment with only the
+credentials the task needs.
 
 ## MCP for a pi coordinator
 
@@ -377,7 +377,7 @@ MCP.
 - **`worker_agent = "auto"`** never picks pi: it records no usage reading.
 - **Ticker messages** read as `interactive` when typed and `quartermaster`
   over the socket; either way a ticker prompt to a needs_me worker resumes
-  it, as it does for Claude. The ticker holds them while a bead is needs_me.
+  it, as it does for Claude. The ticker holds them while a task is needs_me.
 - **Claude Code only:** global `~/.claude/CLAUDE.md`, skills under
   `~/.claude/skills`, the memory-recall SessionStart hook, the hosted
   connectors, and tools such as Artifact, ScheduleWakeup, Monitor and the

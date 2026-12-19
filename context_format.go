@@ -164,7 +164,7 @@ type contextAutonomy struct {
 }
 
 type contextInboxItem struct {
-	Bead    string    `json:"bead"`
+	Task    string    `json:"bead"` // compat: phase B (#434)
 	Kind    EventKind `json:"kind"`
 	Summary string    `json:"summary,omitempty"`
 	At      time.Time `json:"at"`
@@ -180,7 +180,7 @@ type contextPR struct {
 }
 
 type contextThread struct {
-	Bead          string     `json:"bead,omitempty"`
+	Task          string     `json:"bead,omitempty"` // compat: phase B (#434)
 	Group         string     `json:"group"`
 	Status        string     `json:"status,omitempty"`
 	Parked        bool       `json:"parked,omitempty"`
@@ -208,7 +208,7 @@ type contextThread struct {
 
 	Folded bool     `json:"folded,omitempty"`
 	Count  int      `json:"count,omitempty"`
-	Beads  []string `json:"beads,omitempty"`
+	Tasks  []string `json:"beads,omitempty"` // compat: phase B (#434)
 
 	group      Group  `json:"-"`
 	repoTag    string `json:"-"`
@@ -227,7 +227,7 @@ func (t contextThread) MarshalJSON() ([]byte, error) {
 			Parked bool     `json:"parked,omitempty"`
 			Count  int      `json:"count"`
 			Folded bool     `json:"folded"`
-			Beads  []string `json:"beads,omitempty"`
+			Tasks  []string `json:"beads,omitempty"` // compat: phase B (#434)
 		}
 		return json.Marshal(foldedThread{
 			Group:  t.Group,
@@ -235,14 +235,14 @@ func (t contextThread) MarshalJSON() ([]byte, error) {
 			Parked: t.Parked,
 			Count:  t.Count,
 			Folded: true,
-			Beads:  t.Beads,
+			Tasks:  t.Tasks,
 		})
 	}
 	type plain contextThread
 	return json.Marshal(plain(t))
 }
 
-type contextBead struct {
+type contextTask struct {
 	ID       string `json:"id"`
 	Priority int    `json:"priority"`
 	Type     string `json:"issue_type,omitempty"`
@@ -259,8 +259,8 @@ type contextDoc struct {
 	Inbox           *[]contextInboxItem     `json:"inbox,omitempty"`
 	Threads         *[]contextThread        `json:"threads,omitempty"`
 	Linear          *[]string               `json:"linear,omitempty"`
-	Next            *[]contextBead          `json:"next,omitempty"`
-	Ready           *[]contextBead          `json:"ready,omitempty"`
+	Next            *[]contextTask          `json:"next,omitempty"`
+	Ready           *[]contextTask          `json:"ready,omitempty"`
 
 	now                 time.Time
 	compact             bool
@@ -282,13 +282,13 @@ type contextDoc struct {
 }
 
 type watchLine struct {
-	bead    string
+	task    string
 	summary string
 }
 
 // renderContextWith renders context according to opts (text or JSON, full or
 // compact, all sections or a subset).
-func renderContextWith(cfg Config, threads []Thread, next, ready []Bead, inbox []InboxItem, st TickerState, worktreed map[string]bool, now time.Time, opts ContextOptions) (string, error) {
+func renderContextWith(cfg Config, threads []Thread, next, ready []Task, inbox []InboxItem, st TickerState, worktreed map[string]bool, now time.Time, opts ContextOptions) (string, error) {
 	doc := buildContextDoc(cfg, threads, next, ready, inbox, st, worktreed, now, opts)
 	if opts.Compact {
 		var measure func(*contextDoc) int
@@ -317,29 +317,29 @@ func renderContextWith(cfg Config, threads []Thread, next, ready []Bead, inbox [
 	return renderContextText(&doc), nil
 }
 
-func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox []InboxItem, st TickerState, worktreed map[string]bool, now time.Time, opts ContextOptions) contextDoc {
+func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Task, inbox []InboxItem, st TickerState, worktreed map[string]bool, now time.Time, opts ContextOptions) contextDoc {
 	threads := slices.Clone(rawThreads)
-	seenBeads := make(map[string]Bead, len(threads)+len(next)+len(ready))
+	seenTasks := make(map[string]Task, len(threads)+len(next)+len(ready))
 	for _, t := range threads {
-		seenBeads[t.Bead.ID] = t.Bead
+		seenTasks[t.Task.ID] = t.Task
 	}
 	for _, b := range next {
-		if _, ok := seenBeads[b.ID]; !ok {
-			seenBeads[b.ID] = b
+		if _, ok := seenTasks[b.ID]; !ok {
+			seenTasks[b.ID] = b
 		}
 	}
 	for _, b := range ready {
-		if _, ok := seenBeads[b.ID]; !ok {
-			seenBeads[b.ID] = b
+		if _, ok := seenTasks[b.ID]; !ok {
+			seenTasks[b.ID] = b
 		}
 	}
-	allSeen := make([]Bead, 0, len(seenBeads))
-	for _, b := range seenBeads {
+	allSeen := make([]Task, 0, len(seenTasks))
+	for _, b := range seenTasks {
 		allSeen = append(allSeen, b)
 	}
 	if children := openChildCounts(allSeen); len(children) > 0 {
 		for i := range threads {
-			if n := children[threads[i].Bead.ID]; n > threads[i].OpenChildren {
+			if n := children[threads[i].Task.ID]; n > threads[i].OpenChildren {
 				threads[i].OpenChildren = n
 				threads[i] = threads[i].derive()
 			}
@@ -359,7 +359,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 		counts[g]++
 		if g == GroupNeedsYou {
 			parked, kind, until := classifyNeedsYou(cfg, t, snoozes, now)
-			parkedByID[t.Bead.ID] = parkedMeta{parked: parked, kind: kind, until: until}
+			parkedByID[t.Task.ID] = parkedMeta{parked: parked, kind: kind, until: until}
 			if parked {
 				needsYouParked++
 				if kind == parkedReasonSnoozed {
@@ -378,12 +378,12 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 			return gi < gj
 		}
 		if gi == GroupNeedsYou {
-			pi, pj := parkedByID[threads[i].Bead.ID].parked, parkedByID[threads[j].Bead.ID].parked
+			pi, pj := parkedByID[threads[i].Task.ID].parked, parkedByID[threads[j].Task.ID].parked
 			if pi != pj {
 				return !pi
 			}
 		}
-		return threads[i].Bead.ID < threads[j].Bead.ID
+		return threads[i].Task.ID < threads[j].Task.ID
 	})
 
 	doc := contextDoc{
@@ -464,7 +464,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 		items := make([]contextInboxItem, 0, len(inbox))
 		for _, it := range inbox {
 			ci := contextInboxItem{
-				Bead: it.Bead,
+				Task: it.Task,
 				Kind: it.Kind,
 				At:   it.At,
 			}
@@ -478,17 +478,17 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 	}
 
 	if opts.Sections.has(ctxThreads) {
-		var watchesByBead map[string][]Watch
+		var watchesByTask map[string][]Watch
 		shownWatches := map[string]bool{}
 		if !opts.Compact {
-			watchesByBead = activeWatchesByBead()
+			watchesByTask = activeWatchesByTask()
 			ensureClockData()
 		}
 		items := make([]contextThread, 0, len(threads))
 		noAgentCount := 0
 		for _, t := range threads {
 			g := classify(t)
-			isNeedsMe := t.Bead.Status == StatusNeedsMe
+			isNeedsMe := t.Task.Status == StatusNeedsMe
 			if g == GroupNoAgent {
 				if opts.Compact && !isNeedsMe {
 					noAgentCount++
@@ -496,32 +496,32 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 				}
 				kind := "bare"
 				switch {
-				case worktreed[t.Bead.ID]:
+				case worktreed[t.Task.ID]:
 					kind = "resumable"
-					doc.noAgentRes = append(doc.noAgentRes, t.Bead.ID)
-				case worktreed != nil && len(staleClaims([]Bead{t.Bead}, st.PRs, now, staleAge)) > 0:
+					doc.noAgentRes = append(doc.noAgentRes, t.Task.ID)
+				case worktreed != nil && len(staleClaims([]Task{t.Task}, st.PRs, now, staleAge)) > 0:
 					kind = "stale"
-					doc.noAgentStale = append(doc.noAgentStale, t.Bead.ID)
+					doc.noAgentStale = append(doc.noAgentStale, t.Task.ID)
 				default:
-					doc.noAgentBare = append(doc.noAgentBare, t.Bead.ID)
+					doc.noAgentBare = append(doc.noAgentBare, t.Task.ID)
 				}
 				ct := buildContextThread(cfg, t, g, kind, opts.Compact)
-				if ws := watchesByBead[t.Bead.ID]; len(ws) > 0 {
+				if ws := watchesByTask[t.Task.ID]; len(ws) > 0 {
 					ct.Watches = formatThreadWatches(ws)
 				}
 				if !opts.Compact {
-					ct.Clocks = formatThreadClocksLine(cfg, autoState, autoErr, journalRecs, journalErr, activeDlgs, dlgWaits, t.Bead, now)
+					ct.Clocks = formatThreadClocksLine(cfg, autoState, autoErr, journalRecs, journalErr, activeDlgs, dlgWaits, t.Task, now)
 				}
 				items = append(items, ct)
 				continue
 			}
 			ct := buildContextThread(cfg, t, g, "", opts.Compact)
 			if g == GroupNeedsYou {
-				if pm := parkedByID[t.Bead.ID]; pm.parked {
+				if pm := parkedByID[t.Task.ID]; pm.parked {
 					ct.Parked = true
 					ct.parkedKind = pm.kind
 					if !opts.Compact {
-						ct.ParkedReason = formatParkedReason(pm.kind, pm.until, t.Bead.UpdatedAt, now)
+						ct.ParkedReason = formatParkedReason(pm.kind, pm.until, t.Task.UpdatedAt, now)
 						if !pm.until.IsZero() {
 							u := pm.until
 							ct.SnoozedUntil = &u
@@ -529,20 +529,20 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 					}
 				}
 			}
-			if ws := watchesByBead[t.Bead.ID]; len(ws) > 0 {
+			if ws := watchesByTask[t.Task.ID]; len(ws) > 0 {
 				ct.Watches = formatThreadWatches(ws)
-				shownWatches[t.Bead.ID] = true
+				shownWatches[t.Task.ID] = true
 			}
 			if !opts.Compact {
-				ct.Clocks = formatThreadClocksLine(cfg, autoState, autoErr, journalRecs, journalErr, activeDlgs, dlgWaits, t.Bead, now)
+				ct.Clocks = formatThreadClocksLine(cfg, autoState, autoErr, journalRecs, journalErr, activeDlgs, dlgWaits, t.Task, now)
 			}
 			items = append(items, ct)
 		}
-		for _, id := range slices.Sorted(maps.Keys(watchesByBead)) {
+		for _, id := range slices.Sorted(maps.Keys(watchesByTask)) {
 			if !shownWatches[id] {
 				doc.extraWatches = append(doc.extraWatches, watchLine{
-					bead:    id,
-					summary: formatThreadWatches(watchesByBead[id]),
+					task:    id,
+					summary: formatThreadWatches(watchesByTask[id]),
 				})
 			}
 		}
@@ -572,9 +572,9 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 	}
 
 	if opts.Sections.has(ctxNext) {
-		items := make([]contextBead, 0, len(next))
+		items := make([]contextTask, 0, len(next))
 		for _, b := range next {
-			items = append(items, buildContextBead(b, opts.Compact))
+			items = append(items, buildContextTask(b, opts.Compact))
 		}
 		doc.Next = &items
 	}
@@ -584,7 +584,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 		for _, b := range next {
 			nextIDs[b.ID] = true
 		}
-		var rest []Bead
+		var rest []Task
 		for _, b := range ready {
 			if !nextIDs[b.ID] && b.Status == StatusOpen {
 				rest = append(rest, b)
@@ -593,9 +593,9 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 		if len(rest) > 15 {
 			rest = rest[:15]
 		}
-		items := make([]contextBead, 0, len(rest))
+		items := make([]contextTask, 0, len(rest))
 		for _, b := range rest {
-			items = append(items, buildContextBead(b, opts.Compact))
+			items = append(items, buildContextTask(b, opts.Compact))
 		}
 		doc.Ready = &items
 	}
@@ -603,7 +603,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 	return doc
 }
 
-func contextWarnings(cfg Config, threads []Thread, next, ready []Bead, st TickerState) []string {
+func contextWarnings(cfg Config, threads []Thread, next, ready []Task, st TickerState) []string {
 	var out []string
 	if failing, ok := cfg.ghFailingRepos(st); ok {
 		out = append(out, fmt.Sprintf("gh has been failing since %s (%s); PR state below is stale.", st.GHFailingFor.Format(time.Kitchen), strings.Join(failing, ", ")))
@@ -622,10 +622,10 @@ func contextWarnings(cfg Config, threads []Thread, next, ready []Bead, st Ticker
 	return out
 }
 
-// deriveNextBeads selects open beads labelled "next" from a NonClosed snapshot,
+// deriveNextTasks selects open tasks labelled "next" from a NonClosed snapshot,
 // preserving its order (matching `bd list --status open --label next`).
-func deriveNextBeads(all []Bead) []Bead {
-	var out []Bead
+func deriveNextTasks(all []Task) []Task {
+	var out []Task
 	for _, b := range all {
 		if b.Status == StatusOpen && b.HasLabel(LabelNext) {
 			out = append(out, b)
@@ -634,15 +634,15 @@ func deriveNextBeads(all []Bead) []Bead {
 	return out
 }
 
-// deriveReadyBeads selects open beads with no live "blocks" dependency in all,
+// deriveReadyTasks selects open tasks with no live "blocks" dependency in all,
 // ordered by (priority ASC, created_at ASC, id ASC) and capped at limit
 // (matching `bd ready --json --limit N`).
-func deriveReadyBeads(all []Bead, limit int) []Bead {
+func deriveReadyTasks(all []Task, limit int) []Task {
 	live := make(map[string]bool, len(all))
 	for _, b := range all {
 		live[b.ID] = true
 	}
-	var out []Bead
+	var out []Task
 	for _, b := range all {
 		if b.Status != StatusOpen {
 			continue
@@ -680,7 +680,7 @@ func buildContextAutonomy(a AutonomyConfig, now time.Time, compact bool) (contex
 
 func buildContextAutonomyFromState(a AutonomyConfig, s autonomyState, err error, clocks *ClockSnapshot, now time.Time, compact bool) (contextAutonomy, string) {
 	if err != nil {
-		warn := fmt.Sprintf("%v; every bead reads as level 0 until it is fixed", err)
+		warn := fmt.Sprintf("%v; every task reads as level 0 until it is fixed", err)
 		return contextAutonomy{Level: 0, Max: a.Max, Clocks: clocks, Warning: warn},
 			fmt.Sprintf("WARNING: %s\n", warn)
 	}
@@ -726,11 +726,11 @@ func buildContextThread(cfg Config, t Thread, g Group, noAgentKind string, compa
 		t.Linear = ""
 	}
 	ct := contextThread{
-		Bead:      t.Bead.ID,
+		Task:      t.Task.ID,
 		Group:     groupKey(g),
-		Status:    t.Bead.Status,
+		Status:    t.Task.Status,
 		group:     g,
-		isNeedsMe: t.Bead.Status == StatusNeedsMe,
+		isNeedsMe: t.Task.Status == StatusNeedsMe,
 	}
 	if t.PR != nil {
 		pr := &contextPR{Number: t.PR.Number}
@@ -745,51 +745,51 @@ func buildContextThread(cfg Config, t Thread, g Group, noAgentKind string, compa
 	if compact {
 		return ct
 	}
-	ct.repoTag = repoTag(cfg, t.Bead)
-	if name, ok := cfg.repoName(t.Bead); ok && name != "" {
+	ct.repoTag = repoTag(cfg, t.Task)
+	if name, ok := cfg.repoName(t.Task); ok && name != "" {
 		ct.Repo = name
 	}
-	ct.roleTag = roleTag(cfg, t.Bead)
-	if role, err := cfg.resolveRoleForBead(t.Bead, ""); err == nil && role.Name != roleImplementer {
+	ct.roleTag = roleTag(cfg, t.Task)
+	if role, err := cfg.resolveRoleForTask(t.Task, ""); err == nil && role.Name != roleImplementer {
 		ct.Role = role.Name
 	}
-	ct.targetTag = rolloutTargetTag(t.Bead)
-	if target, err := rolloutTarget(t.Bead); err == nil && target != "" {
+	ct.targetTag = rolloutTargetTag(t.Task)
+	if target, err := rolloutTarget(t.Task); err == nil && target != "" {
 		ct.RolloutTarget = target
 	}
-	ct.ReviewLoop = reviewLoopContextLine(t.Bead.ID)
+	ct.ReviewLoop = reviewLoopContextLine(t.Task.ID)
 	ct.State = stateLine(t)
 	agent := "no agent"
 	if t.Agent != nil {
 		agent = t.Agent.Kind + " " + t.Agent.Status
 	}
 	ct.Agent = agent
-	ct.Title = shortTitle(t.Bead.Title, 70)
+	ct.Title = shortTitle(t.Task.Title, 70)
 	ct.Linear = t.Linear
 	ct.Level = t.Level
 	ct.NoAgentKind = noAgentKind
-	if g == GroupNeedsYou && t.Bead.Status == StatusNeedsMe {
+	if g == GroupNeedsYou && t.Task.Status == StatusNeedsMe {
 		cmd := runCommand(t)
 		ct.Run = cmd
 		if q, ok := liveQuestion(t); ok {
 			ct.Question = shortTitle(strings.Join(q.Lines, " "), 200)
 			ct.Options = q.Choices()
 			if !compact {
-				ct.cardLine = cardContextLines(t.Bead)
+				ct.cardLine = cardContextLines(t.Task)
 			}
 		} else if cmd != "" {
-			if reason := pendingCommandReason(t.Bead.Notes); reason != "" {
+			if reason := pendingCommandReason(t.Task.Notes); reason != "" {
 				ct.Question = shortTitle(reason, 200)
 			}
 		} else {
-			ct.Question = needsMeSummaryNote(t.Bead.Notes, 200)
+			ct.Question = needsMeSummaryNote(t.Task.Notes, 200)
 		}
 	}
 	return ct
 }
 
-func buildContextBead(b Bead, compact bool) contextBead {
-	cb := contextBead{
+func buildContextTask(b Task, compact bool) contextTask {
+	cb := contextTask{
 		ID:       b.ID,
 		Priority: b.Priority,
 		Type:     b.Type,
@@ -802,7 +802,7 @@ func buildContextBead(b Bead, compact bool) contextBead {
 
 // enforceCompactBudget applies the spec's truncation order until sizeFn(doc)
 // fits strictly under compactContextBudget (< 4 KB), never dropping any
-// needs_me bead.
+// needs_me task.
 func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 	over := func() bool { return sizeFn(doc) >= compactContextBudget }
 	if !over() {
@@ -813,7 +813,7 @@ func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 	// metadata never starves threads or inbox items under the 4 KB budget.
 	if doc.Ready != nil && len(*doc.Ready) > 0 {
 		doc.readyOmitted += len(*doc.Ready)
-		empty := []contextBead{}
+		empty := []contextTask{}
 		doc.Ready = &empty
 		if !over() {
 			return
@@ -839,7 +839,7 @@ func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 	// 3. Selected next and linear reminders if still over budget.
 	if doc.Next != nil && len(*doc.Next) > 0 {
 		doc.nextOmitted += len(*doc.Next)
-		empty := []contextBead{}
+		empty := []contextTask{}
 		doc.Next = &empty
 		if !over() {
 			return
@@ -879,7 +879,7 @@ func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 
 	// 7. Extreme fallback: drop autonomy leases and clocks, pack parked needs_me IDs first
 	// (keeping active needs_me threads individual when possible), then pack any
-	// remaining needs_me IDs onto a single folded entry so every needs_me bead
+	// remaining needs_me IDs onto a single folded entry so every needs_me task
 	// stays named under 4 KB.
 	if doc.Autonomy != nil && (len(doc.Autonomy.Leases) > 0 || doc.Autonomy.Clocks != nil) {
 		doc.Autonomy.Leases = nil
@@ -980,7 +980,7 @@ func packParkedNeedsMeThreads(doc *contextDoc) bool {
 	var rest []contextThread
 	for _, t := range *doc.Threads {
 		if !t.Folded && t.isNeedsMe && t.Parked {
-			ids = append(ids, t.Bead)
+			ids = append(ids, t.Task)
 			continue
 		}
 		rest = append(rest, t)
@@ -995,7 +995,7 @@ func packParkedNeedsMeThreads(doc *contextDoc) bool {
 		Parked: true,
 		Folded: true,
 		Count:  len(ids),
-		Beads:  ids,
+		Tasks:  ids,
 	}
 	out := append(rest, packed)
 	doc.Threads = &out
@@ -1003,7 +1003,7 @@ func packParkedNeedsMeThreads(doc *contextDoc) bool {
 }
 
 // packNeedsMeThreads compacts individual needs_me threads into a single ID
-// list entry while keeping every needs_me bead named.
+// list entry while keeping every needs_me task named.
 func packNeedsMeThreads(doc *contextDoc) {
 	if doc.Threads == nil {
 		return
@@ -1012,11 +1012,11 @@ func packNeedsMeThreads(doc *contextDoc) {
 	var rest []contextThread
 	for _, t := range *doc.Threads {
 		if !t.Folded && t.isNeedsMe {
-			ids = append(ids, t.Bead)
+			ids = append(ids, t.Task)
 			continue
 		}
-		if t.Folded && t.group == GroupNeedsYou && t.Status == StatusNeedsMe && len(t.Beads) > 0 {
-			ids = append(ids, t.Beads...)
+		if t.Folded && t.group == GroupNeedsYou && t.Status == StatusNeedsMe && len(t.Tasks) > 0 {
+			ids = append(ids, t.Tasks...)
 			continue
 		}
 		rest = append(rest, t)
@@ -1030,7 +1030,7 @@ func packNeedsMeThreads(doc *contextDoc) {
 		Status: StatusNeedsMe,
 		Folded: true,
 		Count:  len(ids),
-		Beads:  ids,
+		Tasks:  ids,
 	}
 	out := append([]contextThread{packed}, rest...)
 	doc.Threads = &out
@@ -1071,10 +1071,10 @@ func renderContextText(doc *contextDoc) string {
 		parts = append(parts, renderLinearText(doc))
 	}
 	if doc.Next != nil {
-		parts = append(parts, renderBeadSectionText("## Selected next", " (open, label `next`)", *doc.Next, doc.nextOmitted, doc.compact))
+		parts = append(parts, renderTaskSectionText("## Selected next", " (open, label `next`)", *doc.Next, doc.nextOmitted, doc.compact))
 	}
 	if doc.Ready != nil {
-		parts = append(parts, renderBeadSectionText("## Ready", " (open, unblocked)", *doc.Ready, doc.readyOmitted, doc.compact))
+		parts = append(parts, renderTaskSectionText("## Ready", " (open, unblocked)", *doc.Ready, doc.readyOmitted, doc.compact))
 	}
 	return strings.Join(parts, "\n")
 }
@@ -1181,10 +1181,10 @@ func renderInboxText(doc *contextDoc) string {
 			return s.String()
 		}
 		for _, it := range items {
-			if it.Bead == "" {
+			if it.Task == "" {
 				fmt.Fprintf(&s, "- [%s]\n", it.Kind)
 			} else {
-				fmt.Fprintf(&s, "- %s [%s]\n", it.Bead, it.Kind)
+				fmt.Fprintf(&s, "- %s [%s]\n", it.Task, it.Kind)
 			}
 		}
 		if doc.inboxOmitted > 0 {
@@ -1196,12 +1196,12 @@ func renderInboxText(doc *contextDoc) string {
 		}
 		return s.String()
 	}
-	s.WriteString("## Inbox (unhandled; `quartermaster inbox done <file>` for one item, [bead...] for bulk)\n")
+	s.WriteString("## Inbox (unhandled; `quartermaster inbox done <file>` for one item, [task...] for bulk)\n")
 	if len(items) == 0 {
 		s.WriteString("(empty)\n")
 	}
 	for _, it := range items {
-		fmt.Fprintf(&s, "- %s %s [%s] %s\n", it.At.Local().Format("15:04"), it.Bead, it.Kind, it.Summary)
+		fmt.Fprintf(&s, "- %s %s [%s] %s\n", it.At.Local().Format("15:04"), it.Task, it.Kind, it.Summary)
 		if it.File != "" {
 			fmt.Fprintf(&s, "  file: %s\n", it.File)
 		}
@@ -1220,18 +1220,18 @@ func renderThreadsText(doc *contextDoc) string {
 		}
 		for _, t := range items {
 			if t.Folded {
-				if len(t.Beads) > 0 {
+				if len(t.Tasks) > 0 {
 					label := t.Status
 					if t.Parked {
 						label += " parked"
 					}
-					fmt.Fprintf(&s, "- %s (%d): %s\n", label, t.Count, strings.Join(t.Beads, ", "))
+					fmt.Fprintf(&s, "- %s (%d): %s\n", label, t.Count, strings.Join(t.Tasks, ", "))
 				} else {
 					fmt.Fprintf(&s, "- %s: %d\n", t.Group, t.Count)
 				}
 				continue
 			}
-			line := fmt.Sprintf("- %s · %s", t.Bead, t.Group)
+			line := fmt.Sprintf("- %s · %s", t.Task, t.Group)
 			if t.Parked {
 				line += " · parked"
 			}
@@ -1251,7 +1251,7 @@ func renderThreadsText(doc *contextDoc) string {
 		if t.Parked && t.ParkedReason != "" {
 			state = "parked (" + t.ParkedReason + ")"
 		}
-		fmt.Fprintf(&s, "- %s%s%s%s · %s · %s · %s\n", t.Bead, t.repoTag, t.roleTag, t.targetTag, state, t.Agent, t.Title)
+		fmt.Fprintf(&s, "- %s%s%s%s · %s · %s · %s\n", t.Task, t.repoTag, t.roleTag, t.targetTag, state, t.Agent, t.Title)
 		if t.Run != "" {
 			fmt.Fprintf(&s, "  run: %s\n", t.Run)
 		}
@@ -1280,7 +1280,7 @@ func renderThreadsText(doc *contextDoc) string {
 		}
 	}
 
-	s.WriteString("## Threads (bead · state · agent)\n")
+	s.WriteString("## Threads (task · state · agent)\n")
 	if len(items) == 0 {
 		s.WriteString("(none)\n")
 	}
@@ -1334,7 +1334,7 @@ func renderThreadsText(doc *contextDoc) string {
 		fmt.Fprintf(&s, "- claimed, no agent (%d): %s\n", len(doc.noAgentBare), strings.Join(doc.noAgentBare, ", "))
 	}
 	for _, w := range doc.extraWatches {
-		fmt.Fprintf(&s, "- %s · watches: %s\n", w.bead, w.summary)
+		fmt.Fprintf(&s, "- %s · watches: %s\n", w.task, w.summary)
 	}
 	return s.String()
 }
@@ -1368,29 +1368,29 @@ func renderLinearText(doc *contextDoc) string {
 	return s.String()
 }
 
-func renderBeadSectionText(heading, detail string, beads []contextBead, omitted int, compact bool) string {
+func renderTaskSectionText(heading, detail string, tasks []contextTask, omitted int, compact bool) string {
 	var s strings.Builder
 	if compact {
 		s.WriteString(heading + "\n")
-		if len(beads) == 0 && omitted > 0 {
+		if len(tasks) == 0 && omitted > 0 {
 			fmt.Fprintf(&s, "(%d omitted)\n", omitted)
 			return s.String()
 		}
-		if len(beads) == 0 {
+		if len(tasks) == 0 {
 			s.WriteString("(none)\n")
 			return s.String()
 		}
-		for _, b := range beads {
+		for _, b := range tasks {
 			fmt.Fprintf(&s, "- %s P%d\n", b.ID, b.Priority)
 		}
 		return s.String()
 	}
 	s.WriteString(heading + detail + "\n")
-	if len(beads) == 0 {
+	if len(tasks) == 0 {
 		s.WriteString("(none)\n")
 		return s.String()
 	}
-	for _, b := range beads {
+	for _, b := range tasks {
 		fmt.Fprintf(&s, "- %s P%d %s: %s\n", b.ID, b.Priority, b.Type, b.Title)
 	}
 	return s.String()
@@ -1425,10 +1425,10 @@ func init() {
 		var (
 			st           TickerState
 			threads      []Thread
-			allBeads     []Bead
-			haveAllBeads bool
-			next         []Bead
-			ready        []Bead
+			allTasks     []Task
+			haveAllTasks bool
+			next         []Task
+			ready        []Task
 			inbox        []InboxItem
 			wt           map[string]bool
 		)
@@ -1440,11 +1440,11 @@ func init() {
 			if runningPID() != 0 {
 				st.LastGH = now
 			}
-			threads, allBeads, _, _, _, _, _, err = t.gatherAll(&st, now)
+			threads, allTasks, _, _, _, _, _, err = t.gatherAll(&st, now)
 			if err != nil {
 				return err
 			}
-			haveAllBeads = true
+			haveAllTasks = true
 			if sections.has(ctxThreads) && !*g.compactFlag {
 				wt = worktreed(cfg, h, threads, st.PRs)
 			}
@@ -1452,22 +1452,22 @@ func init() {
 		needNext := sections.has(ctxNext) || sections.has(ctxReady) || (sections.has(ctxSummary) && !*g.compactFlag)
 		needReady := sections.has(ctxReady) || (sections.has(ctxSummary) && !*g.compactFlag)
 		if needNext || needReady {
-			if !haveAllBeads {
+			if !haveAllTasks {
 				if needReady {
-					if all, nerr := (Beads{}).NonClosed(); nerr == nil {
-						allBeads = all
-						haveAllBeads = true
+					if all, nerr := (Tasks{}).NonClosed(); nerr == nil {
+						allTasks = all
+						haveAllTasks = true
 					}
 				} else {
-					next, _ = Beads{}.Next()
+					next, _ = Tasks{}.Next()
 				}
 			}
-			if haveAllBeads {
+			if haveAllTasks {
 				if needNext {
-					next = deriveNextBeads(allBeads)
+					next = deriveNextTasks(allTasks)
 				}
 				if needReady {
-					ready = deriveReadyBeads(allBeads, 30)
+					ready = deriveReadyTasks(allTasks, 30)
 				}
 			}
 		}

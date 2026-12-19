@@ -11,21 +11,21 @@ import (
 	"time"
 )
 
-// fakeDelegationCheckDeps answers bead and PR reads from maps and records
+// fakeDelegationCheckDeps answers task and PR reads from maps and records
 // which PRs were read.
 type fakeDelegationCheckDeps struct {
 	mu    sync.Mutex
-	beads map[string]Bead
+	tasks map[string]Task
 	prs   map[string]PR
 	read  []string
 }
 
 func (f *fakeDelegationCheckDeps) deps(waiting bool) delegationCheckDeps {
 	return delegationCheckDeps{
-		bead: func(id string) (Bead, error) {
-			b, ok := f.beads[id]
+		task: func(id string) (Task, error) {
+			b, ok := f.tasks[id]
 			if !ok {
-				return Bead{}, errors.New("no issues found matching " + id)
+				return Task{}, errors.New("no issues found matching " + id)
 			}
 			return b, nil
 		},
@@ -44,10 +44,10 @@ func (f *fakeDelegationCheckDeps) deps(waiting bool) delegationCheckDeps {
 	}
 }
 
-// A check reads each named bead once, then the PRs the typed result, the
-// summary and the beads' latest notes name, once each, and says how to
+// A check reads each named task once, then the PRs the typed result, the
+// summary and the tasks' latest notes name, once each, and says how to
 // acknowledge a waiting result; what it can't read it reports.
-func TestCheckDelegationReadsBeadsPRsAndAck(t *testing.T) {
+func TestCheckDelegationReadsTasksPRsAndAck(t *testing.T) {
 	const (
 		typed  = "https://github.com/o/r/pull/1"
 		linked = "https://github.com/o/r/pull/2"
@@ -55,7 +55,7 @@ func TestCheckDelegationReadsBeadsPRsAndAck(t *testing.T) {
 		older  = "https://github.com/o/r/pull/9"
 	)
 	f := &fakeDelegationCheckDeps{
-		beads: map[string]Bead{
+		tasks: map[string]Task{
 			"b-1": {ID: "b-1", Title: "Ship the thing", Status: StatusClosed, Notes: "PR: " + older + "\nPR: " + noted},
 			"b-2": {ID: "b-2", Title: "Follow up", Status: StatusInProgress, Notes: "PR: " + typed},
 		},
@@ -68,23 +68,23 @@ func TestCheckDelegationReadsBeadsPRsAndAck(t *testing.T) {
 			}},
 		},
 	}
-	d := Delegation{ID: "dlg-1", State: DelegationDone, Terminal: true, Bead: "b-1", Beads: []string{"b-1", "b-2", "b-gone"},
+	d := Delegation{ID: "dlg-1", State: DelegationDone, Terminal: true, Task: "b-1", Tasks: []string{"b-1", "b-2", "b-gone"},
 		Summary: "merged " + typed + " and opened " + linked + "/files",
 		Result:  &RunResult{Changes: []RunChange{{Kind: "PR", URL: typed, Source: "asserted"}, {Kind: "deploy", URL: "https://deploy.example/1"}}},
 	}
 	c := checkDelegation(d, f.deps(true))
-	if got := []string{c.Beads[0].ID, c.Beads[1].ID, c.Beads[2].ID}; len(c.Beads) != 3 || !slices.Equal(got, []string{"b-1", "b-2", "b-gone"}) {
-		t.Fatalf("beads = %+v", c.Beads)
+	if got := []string{c.Tasks[0].ID, c.Tasks[1].ID, c.Tasks[2].ID}; len(c.Tasks) != 3 || !slices.Equal(got, []string{"b-1", "b-2", "b-gone"}) {
+		t.Fatalf("tasks = %+v", c.Tasks)
 	}
-	if c.Beads[0].Status != StatusClosed || c.Beads[0].Title != "Ship the thing" || !strings.Contains(c.Beads[2].Error, "no issues found") {
-		t.Errorf("beads = %+v", c.Beads)
+	if c.Tasks[0].Status != StatusClosed || c.Tasks[0].Title != "Ship the thing" || !strings.Contains(c.Tasks[2].Error, "no issues found") {
+		t.Errorf("tasks = %+v", c.Tasks)
 	}
 	var urls []string
 	for _, pc := range c.PRs {
 		urls = append(urls, pc.URL)
 	}
 	if want := []string{typed, linked, noted}; !slices.Equal(urls, want) {
-		t.Errorf("PRs %v, want %v (typed, then the summary's, then each bead's latest noted; the deploy and older notes skipped)", urls, want)
+		t.Errorf("PRs %v, want %v (typed, then the summary's, then each task's latest noted; the deploy and older notes skipped)", urls, want)
 	}
 	slices.Sort(f.read)
 	if want := []string{typed, linked, noted}; !slices.Equal(f.read, want) {
@@ -103,8 +103,8 @@ func TestCheckDelegationReadsBeadsPRsAndAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"  check: bead b-1 closed · Ship the thing\n",
-		"  check: bead b-gone unreadable: no issues found matching b-gone\n",
+		"  check: task b-1 closed · Ship the thing\n",
+		"  check: task b-gone unreadable: no issues found matching b-gone\n",
 		"  check: pr " + typed + " merged 3m ago · head 0123456789ab\n",
 		"  check: pr " + linked + " unreadable: gh pr view: not found\n",
 		"  check: pr " + noted + " open draft · review review_required · checks 1 passing, 1 failing (lint), 1 pending\n",
@@ -116,30 +116,30 @@ func TestCheckDelegationReadsBeadsPRsAndAck(t *testing.T) {
 	}
 
 	// Nothing waiting: no ack. A delegation naming nothing reads nothing.
-	if c := checkDelegation(Delegation{ID: "dlg-2", State: DelegationDone, Terminal: true, Summary: "answered the question"}, f.deps(false)); c.Ack != "" || len(c.Beads) != 0 || len(c.PRs) != 0 {
+	if c := checkDelegation(Delegation{ID: "dlg-2", State: DelegationDone, Terminal: true, Summary: "answered the question"}, f.deps(false)); c.Ack != "" || len(c.Tasks) != 0 || len(c.PRs) != 0 {
 		t.Errorf("empty check = %+v", c)
 	}
 }
 
-// A check reads at most delegationCheckBeadsMax beads and
-// delegationCheckPRsMax PRs, and says how many beads it left.
+// A check reads at most delegationCheckTasksMax tasks and
+// delegationCheckPRsMax PRs, and says how many tasks it left.
 func TestCheckDelegationBounds(t *testing.T) {
-	f := &fakeDelegationCheckDeps{beads: map[string]Bead{}, prs: map[string]PR{}}
+	f := &fakeDelegationCheckDeps{tasks: map[string]Task{}, prs: map[string]PR{}}
 	d := Delegation{ID: "dlg-3", State: DelegationDone, Terminal: true}
-	for i := range delegationCheckBeadsMax + 2 {
+	for i := range delegationCheckTasksMax + 2 {
 		id := "b-" + string(rune('a'+i))
-		d.Beads = append(d.Beads, id)
-		f.beads[id] = Bead{ID: id, Status: StatusClosed}
+		d.Tasks = append(d.Tasks, id)
+		f.tasks[id] = Task{ID: id, Status: StatusClosed}
 	}
 	for i := range delegationCheckPRsMax + 3 {
 		d.Summary += " https://github.com/o/r/pull/" + string(rune('1'+i))
 	}
 	c := checkDelegation(d, f.deps(false))
-	if len(c.Beads) != delegationCheckBeadsMax || c.BeadsMore != 2 || len(c.PRs) != delegationCheckPRsMax || len(f.read) != delegationCheckPRsMax {
-		t.Fatalf("beads %d (+%d), prs %d, read %d", len(c.Beads), c.BeadsMore, len(c.PRs), len(f.read))
+	if len(c.Tasks) != delegationCheckTasksMax || c.TasksMore != 2 || len(c.PRs) != delegationCheckPRsMax || len(f.read) != delegationCheckPRsMax {
+		t.Fatalf("tasks %d (+%d), prs %d, read %d", len(c.Tasks), c.TasksMore, len(c.PRs), len(f.read))
 	}
 	var out bytes.Buffer
-	if err := writeDelegationCheck(&out, c, t0); err != nil || !strings.Contains(out.String(), "check: 2 more beads not read") {
+	if err := writeDelegationCheck(&out, c, t0); err != nil || !strings.Contains(out.String(), "check: 2 more tasks not read") {
 		t.Errorf("%v:\n%s", err, out.String())
 	}
 }
@@ -171,7 +171,7 @@ func TestReadDelegationCheckPRsBudget(t *testing.T) {
 // `coordinator ask --wait` print none.
 func TestDeskWaitPrintsCheck(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	f := &fakeDelegationCheckDeps{beads: map[string]Bead{"b-1": {ID: "b-1", Title: "Ship it", Status: StatusClosed}}}
+	f := &fakeDelegationCheckDeps{tasks: map[string]Task{"b-1": {ID: "b-1", Title: "Ship it", Status: StatusClosed}}}
 	deps := f.deps(false)
 	deps.resultWaiting = func(d Delegation) bool { return deskResultPending(d, 0) }
 	fc := &fakeCoordinatorEnv{execAlive: true}
@@ -185,8 +185,8 @@ func TestDeskWaitPrintsCheck(t *testing.T) {
 		t.Fatalf("timeout: %v, %d checks\n%s", err, checks, out.String())
 	}
 
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "ship it", Bead: "b-1"})
-	d, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "shipped the thing", Beads: []string{"b-1"}}, time.Time{}, nil)
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "ship it", Task: "b-1"})
+	d, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "shipped the thing", Tasks: []string{"b-1"}}, time.Time{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestDeskWaitPrintsCheck(t *testing.T) {
 	if err := deskWaitCmd(cli, []string{d.ID}, &out); err != nil {
 		t.Fatalf("desk wait: %v\n%s", err, out.String())
 	}
-	for _, want := range []string{d.ID + " done", "  check: bead b-1 closed · Ship it\n", "  ack: quartermaster desk ack " + d.ID + " (once you have told the operator)\n"} {
+	for _, want := range []string{d.ID + " done", "  check: task b-1 closed · Ship it\n", "  ack: quartermaster desk ack " + d.ID + " (once you have told the operator)\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("desk wait lacks %q:\n%s", want, out.String())
 		}
@@ -211,8 +211,8 @@ func TestDeskWaitPrintsCheck(t *testing.T) {
 		Delegation Delegation      `json:"delegation"`
 		Check      delegationCheck `json:"check"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Delegation.ID != d.ID || len(doc.Check.Beads) != 1 ||
-		doc.Check.Beads[0].Status != StatusClosed || doc.Check.Ack != deskAckHint(d.ID) {
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Delegation.ID != d.ID || len(doc.Check.Tasks) != 1 ||
+		doc.Check.Tasks[0].Status != StatusClosed || doc.Check.Ack != deskAckHint(d.ID) {
 		t.Fatalf("desk wait --json = %+v, %v\n%s", doc, err, out.String())
 	}
 
@@ -220,14 +220,14 @@ func TestDeskWaitPrintsCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if err := deskWaitCmd(cli, []string{d.ID}, &out); err != nil || !strings.Contains(out.String(), "check: bead b-1") || strings.Contains(out.String(), "ack:") {
+	if err := deskWaitCmd(cli, []string{d.ID}, &out); err != nil || !strings.Contains(out.String(), "check: task b-1") || strings.Contains(out.String(), "ack:") {
 		t.Fatalf("after ack: %v\n%s", err, out.String())
 	}
 
 	// coordinator ask --wait is Layer 2's: no check.
 	before := checks
 	fc.onEnqueue = func(d Delegation) {
-		if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "answered over there", Beads: []string{"b-1"}}, time.Time{}, nil); err != nil {
+		if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "answered over there", Tasks: []string{"b-1"}}, time.Time{}, nil); err != nil {
 			t.Error(err)
 		}
 	}

@@ -183,7 +183,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
 		cfg.Gates.Mode = gateModeStrict
-		b := Bead{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
+		b := Task{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
 
 		if _, err := cfg.enforce(b, "dispatch", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "ask alice, and on their go rerun with --by alice") {
 			t.Fatalf("coordinator enforce err = %v", err)
@@ -203,7 +203,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 			if err := tripBreaker("task-1", "test", now); err != nil {
 				t.Fatal(err)
 			}
-			f := &fakeAutonomy{bead: Bead{ID: "task-1", Status: StatusInProgress}}
+			f := &fakeAutonomy{task: Task{ID: "task-1", Status: StatusInProgress}}
 			if _, err := setLevel(cfg, f.env(), "task-1", 5, 0, by, now); err != nil {
 				t.Fatalf("setLevel(--by %q): %v", by, err)
 			}
@@ -218,7 +218,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 
 		// autonomyCmd check/off messages reflect configured operator.
 		var out bytes.Buffer
-		f := &fakeAutonomy{bead: Bead{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}}
+		f := &fakeAutonomy{task: Task{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}}
 		if err := autonomyCmd(cfg, f.env(), []string{"off"}, autonomyOpts{Class: -1}, &out); err != nil {
 			t.Fatal(err)
 		}
@@ -230,33 +230,33 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		}
 	})
 
-	t.Run("accept closeBead skips verifier for every operator alias", func(t *testing.T) {
+	t.Run("accept closeTask skips verifier for every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
 		cfg.Gates.Mode = gateModeStrict
 		for _, by := range operators {
-			b := noPRBead()
+			b := noPRTask()
 			b.ID = "task-close"
-			f := &fakeClose{bead: b}
+			f := &fakeClose{task: b}
 			env := f.env()
-			env.enforce = func(b Bead, who string) (string, error) {
+			env.enforce = func(b Task, who string) (string, error) {
 				return cfg.enforce(b, "close", who)
 			}
-			if err := closeBead(cfg, env, b.ID, "verified manually", by, io.Discard); err != nil {
-				t.Fatalf("closeBead(--by %q): %v", by, err)
+			if err := closeTask(cfg, env, b.ID, "verified manually", by, io.Discard); err != nil {
+				t.Fatalf("closeTask(--by %q): %v", by, err)
 			}
 			wantNote := "VERIFY: skipped [" + by + "]"
 			if f.closed == "" || len(f.prompts) != 0 || !hasNote(f.notes, wantNote) {
-				t.Errorf("closeBead(--by %q): closed=%q prompts=%d notes=%q", by, f.closed, len(f.prompts), f.notes)
+				t.Errorf("closeTask(--by %q): closed=%q prompts=%d notes=%q", by, f.closed, len(f.prompts), f.notes)
 			}
 		}
 
 		// Escalation note uses configured operator name.
-		b := noPRBead()
+		b := noPRTask()
 		b.ID = "task-close"
-		f := &fakeClose{bead: b, outs: []string{failOut, failOut}}
-		_ = closeBead(cfg, f.env(), b.ID, "done", "worker", io.Discard)
-		_ = closeBead(cfg, f.env(), b.ID, "done", "worker", io.Discard)
+		f := &fakeClose{task: b, outs: []string{failOut, failOut}}
+		_ = closeTask(cfg, f.env(), b.ID, "done", "worker", io.Discard)
+		_ = closeTask(cfg, f.env(), b.ID, "done", "worker", io.Discard)
 		last := f.notes[len(f.notes)-1]
 		if !strings.Contains(last, "escalated to alice") || !strings.Contains(last, "--by alice") {
 			t.Errorf("escalation note missing configured operator alice: %s", last)
@@ -298,20 +298,20 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 				t.Fatalf("liveApproval(--by %q) = %+v, %v", by, appr, ok)
 			}
 
-			// executor.recheck treats operator approval as standing above bead level 2.
+			// executor.recheck treats operator approval as standing above task level 2.
 			x := &executor{
 				cfg: cfg,
-				show: func(string) (Bead, error) {
-					return Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}, nil
+				show: func(string) (Task, error) {
+					return Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}, nil
 				},
 				now: time.Now,
 			}
-			if kind, why := x.recheck(Plan{Bead: "b-1"}, digest, 8); kind != "" {
+			if kind, why := x.recheck(Plan{Task: "b-1"}, digest, 8); kind != "" {
 				t.Errorf("executor.recheck(--by %q) stopped: %s %s", by, kind, why)
 			}
 
 			// mergePlanPolicy treats operator approval as answering an older needs_me hold.
-			b := Bead{ID: "b-1", Status: StatusNeedsMe, UpdatedAt: now.Add(-time.Minute)}
+			b := Task{ID: "b-1", Status: StatusNeedsMe, UpdatedAt: now.Add(-time.Minute)}
 			pr := PR{URL: "https://github.com/acme/app/pull/55", Head: "alice/b-1-fix"}
 			pol := mergePlanPolicy(cfg, b, pr, planEvent{At: now, By: by})
 			if !pol.Allowed {
@@ -326,7 +326,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		cfg.Operator = "alice"
 		cfg.Gates.Mode = gateModeStrict
 		now := time.Now().UTC()
-		b := Bead{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
+		b := Task{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
 
 		for _, by := range operators {
 			ar, err := checkJobAutonomy(cfg, b, "merge", 4, by, now)
@@ -355,7 +355,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		_ = appendJournal(journalRecord{
 			At:   time.Now().UTC(),
 			Kind: journalNeedsMe,
-			Bead: "b-card",
+			Task: "b-card",
 			Text: "NEEDS_ME ANSWERED: 1 Approve [cafebabe] by coordinator via job 1111 — approved by alice",
 		})
 		if _, _, _, _, ok := tapAnswerForCard(cfg, "b-card", "cafebabe"); ok {
@@ -364,7 +364,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		_ = appendJournal(journalRecord{
 			At:   time.Now().UTC(),
 			Kind: journalNeedsMe,
-			Bead: "b-card",
+			Task: "b-card",
 			Text: "NEEDS_ME ANSWERED: 1 Approve [cafebabe] by alice via tap (device phone)",
 		})
 		choice, actor, _, _, ok := tapAnswerForCard(cfg, "b-card", "cafebabe")
@@ -396,11 +396,11 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		for _, by := range operators {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 			fq := newFakeQuestion("idle")
-			fq.bead.Notes = "CRITICAL: delete prod bucket\nQUESTION: Delete?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 8 — prod delete"
+			fq.task.Notes = "CRITICAL: delete prod bucket\nQUESTION: Delete?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 8 — prod delete"
 			env := fq.env()
 			env.cfg = cfg
 			env.level = func(string) (int, string) { return 0, "" }
-			if _, err := answerNeedsMeBy(env, fq.bead.ID, "1", "", q.Hash, by, "cli", "", -1); err != nil {
+			if _, err := answerNeedsMeBy(env, fq.task.ID, "1", "", q.Hash, by, "cli", "", -1); err != nil {
 				t.Errorf("answerNeedsMeBy(--by %q) on CRITICAL failed: %v", by, err)
 			}
 			if len(fq.notes) != 1 || !strings.Contains(fq.notes[0], "by alice via cli") {
@@ -418,7 +418,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		cfg.Autonomy.Prod = []string{"prod*"}
 
 		// Rollout dispatch at level 2 for class 7 prod target.
-		b := Bead{ID: "roll-1", Status: StatusOpen, Labels: []string{"autonomy:2", "role:rollout", "rollout-target:prod"}}
+		b := Task{ID: "roll-1", Status: StatusOpen, Labels: []string{"autonomy:2", "role:rollout", "rollout-target:prod"}}
 		role := builtinRolePreset(roleRollout)
 		if _, err := cfg.enforceDispatch(b, role, "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "--by alice") {
 			t.Fatalf("coordinator enforceDispatch err = %v", err)
@@ -435,11 +435,11 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		// Review loop --reset.
 		for _, by := range operators {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-			f := newFakeReviewEnv(Bead{ID: "task-impl", Status: StatusInProgress, Title: "Impl"})
+			f := newFakeReviewEnv(Task{ID: "task-impl", Status: StatusInProgress, Title: "Impl"})
 			f.headInfo["task-impl"] = reviewHeadInfo{HeadSHA: testHeadSHA1}
 			st := ReviewLoopState{
 				Version:      reviewLoopSchemaVersion,
-				Bead:         "task-impl",
+				Task:         "task-impl",
 				MaxRounds:    2,
 				CurrentRound: 2,
 				State:        reviewStateEscalated,
@@ -522,18 +522,18 @@ func TestTapAndInboxUseConfiguredOperator(t *testing.T) {
 	}
 
 	tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0)}
-	if suf := tk.tapEventSuffix(Thread{Bead: Bead{ID: "task-ab12"}, Prompt: &p}); !strings.Contains(suf, "tap to answer as alice") {
+	if suf := tk.tapEventSuffix(Thread{Task: Task{ID: "task-ab12"}, Prompt: &p}); !strings.Contains(suf, "tap to answer as alice") {
 		t.Errorf("tapEventSuffix = %q", suf)
 	}
 
 	// /inbox.json reports Viewing as alice, and plan approval records alice.
-	b := Bead{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply change"}
-	plan := Plan{Bead: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo hi"}}}
+	b := Task{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply change"}
+	plan := Plan{Task: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo hi"}}}
 	digest := writeCheckedPlanFixture(t, cfg, b, plan, []planEvent{
 		{At: now.Add(-time.Minute), Kind: planChecked, Class: 9, Level: 4, Pass: false, Why: "class 9"},
 	}, now)
-	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Bead, error) { return b, nil }}, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{b}, nil },
+	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Task, error) { return b, nil }}, &tapInboxEnv{
+		active: func() ([]Task, error) { return []Task{b}, nil },
 	}, "iphone181")
 	s.now = func() time.Time { return now }
 
@@ -567,12 +567,12 @@ func TestGuideAndBriefHaveNoHardcodedLegacyOperator(t *testing.T) {
 		t.Errorf("coordinatorGuide still mentions TJ:\n%s", guide)
 	}
 
-	imp := brief(Bead{ID: "b-1", Title: "T"}, "alice/b-1-t", "/wt/b-1", "", "")
+	imp := brief(Task{ID: "b-1", Title: "T"}, "alice/b-1-t", "/wt/b-1", "", "")
 	if strings.Contains(imp, "TJ") {
 		t.Errorf("implementer brief still mentions TJ:\n%s", imp)
 	}
 	for _, roleName := range []string{roleReviewer, roleInvestigator, roleRollout} {
-		rb := briefForRole(Bead{ID: "b-2", Title: "T"}, builtinRolePreset(roleName), "", "/state/roles/b-2", "/r", "", "", "")
+		rb := briefForRole(Task{ID: "b-2", Title: "T"}, builtinRolePreset(roleName), "", "/state/roles/b-2", "/r", "", "", "")
 		if strings.Contains(rb, "TJ") {
 			t.Errorf("%s brief still mentions TJ:\n%s", roleName, rb)
 		}

@@ -107,7 +107,7 @@ func TestSelfMergeRepoMatching(t *testing.T) {
 	if (Config{}).selfMergeRepo("https://github.com/acme/app/pull/55") {
 		t.Fatal("empty config exempted a repo")
 	}
-	b := bead(StatusInProgress)
+	b := task(StatusInProgress)
 	p := *readyPR()
 	p.URL = "https://github.com/acme/app/pull/7"
 	if !mergeTaskPolicy(cfg, b, p, true).SelfMerge || !mergeTaskPolicy(cfg, b, p, false).SelfMerge {
@@ -205,7 +205,7 @@ func TestExecutorSelfMergeRepos(t *testing.T) {
 			p := selfMergePR()
 			p.Policy = nil
 			g := &fakeGH{pr: p}
-			f.bead.Notes = "PR: https://github.com/acme/app/pull/55"
+			f.task.Notes = "PR: https://github.com/acme/app/pull/55"
 			f.x.runners["github.pr.merge"] = mergeRunner{gh: g.run}
 			f.check(mergePlan("b-1"))
 			kind := f.runPlan()

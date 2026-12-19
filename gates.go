@@ -52,7 +52,7 @@ func (g GatesConfig) validate() error {
 // explicitHumanBound reports whether b keeps its written autonomy level for
 // approval checks instead of the automated floor: it carries its own level,
 // or a legacy strict input says the dial is to be read as written.
-func (c Config) explicitHumanBound(b Bead) bool {
+func (c Config) explicitHumanBound(b Task) bool {
 	if c.Gates.Mode == gateModeStrict || b.HasLabel(LabelGateStrict) {
 		return true
 	}
@@ -64,7 +64,7 @@ func (c Config) explicitHumanBound(b Bead) bool {
 // human-approval floor unless an explicit bound applies. It never raises a
 // capped level, a task whose circuit breaker has tripped, or any task while
 // autonomy is off.
-func (c Config) automatedLevel(b Bead, lvl int, why string, s autonomyState, stopped bool) (int, string) {
+func (c Config) automatedLevel(b Task, lvl int, why string, s autonomyState, stopped bool) (int, string) {
 	if lvl >= humanApprovalFloorClass || why != "" || c.explicitHumanBound(b) || c.autonomyDisabled(stopped) {
 		return lvl, why
 	}

@@ -41,13 +41,13 @@ func opxScanReviewLoop(row pgx.Row) (store.ReviewLoopState, error) {
 		escalated        *time.Time
 		updated          time.Time
 	)
-	if err := row.Scan(&st.Bead, &st.ReviewerBead, &st.ReviewerRole, &st.ReviewerSpawned, &spawned, &pending,
+	if err := row.Scan(&st.Task, &st.ReviewerTask, &st.ReviewerRole, &st.ReviewerSpawned, &spawned, &pending,
 		&st.MaxRounds, &st.State, &st.CurrentRound, &st.LastHeadSHA, &st.PassedHeadSHA, &st.NotifiedHeadSHA,
 		&st.SkippedHeadSHA, &st.SkippedGate, &escalated, &st.EscalatedWhy, &updated); err != nil {
 		return store.ReviewLoopState{}, err
 	}
 	st.SpawnedReviewers = opxNilIfEmpty(spawned)
-	st.PendingResolveBeads = opxNilIfEmpty(pending)
+	st.PendingResolveTasks = opxNilIfEmpty(pending)
 	st.EscalatedAt = opxFromNull(escalated)
 	st.UpdatedAt = opxScanTime(updated)
 	return st, nil
@@ -142,7 +142,7 @@ func (r *ReviewStore) Save(ctx context.Context, st store.ReviewLoopState) error 
 	if err := r.checkWritable(); err != nil {
 		return err
 	}
-	if err := opxCheckTaskID(st.Bead); err != nil {
+	if err := opxCheckTaskID(st.Task); err != nil {
 		return err
 	}
 	if st.Version == 0 {
@@ -168,13 +168,13 @@ func (r *ReviewStore) Save(ctx context.Context, st store.ReviewLoopState) error 
 				notified_head_sha = EXCLUDED.notified_head_sha, skipped_head_sha = EXCLUDED.skipped_head_sha,
 				skipped_gate = EXCLUDED.skipped_gate, escalated_at = EXCLUDED.escalated_at,
 				escalated_why = EXCLUDED.escalated_why, updated_at = EXCLUDED.updated_at`,
-			st.Bead, opxNullText(st.ReviewerBead), st.ReviewerRole, st.ReviewerSpawned, opxStrs(st.SpawnedReviewers),
-			opxStrs(st.PendingResolveBeads), st.MaxRounds, st.State, st.CurrentRound, st.LastHeadSHA,
+			st.Task, opxNullText(st.ReviewerTask), st.ReviewerRole, st.ReviewerSpawned, opxStrs(st.SpawnedReviewers),
+			opxStrs(st.PendingResolveTasks), st.MaxRounds, st.State, st.CurrentRound, st.LastHeadSHA,
 			st.PassedHeadSHA, st.NotifiedHeadSHA, st.SkippedHeadSHA, st.SkippedGate, opxNullTime(st.EscalatedAt),
 			st.EscalatedWhy, opxLedgerTime(st.UpdatedAt)); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM qm_core.review_rounds WHERE task_id = $1`, st.Bead); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM qm_core.review_rounds WHERE task_id = $1`, st.Task); err != nil {
 			return err
 		}
 		for _, rd := range st.Rounds {
@@ -191,7 +191,7 @@ func (r *ReviewStore) Save(ctx context.Context, st store.ReviewLoopState) error 
 					matched_security_paths, requested_at, requested_by, verdict, summary, findings_json, later_items,
 					verdict_at, verdict_by, routed_at, route_result)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-				st.Bead, rd.Round, rd.HeadSHA, rd.PRURL, rd.Reviewer, rd.ReviewerRole, opxStrs(rd.MatchedSecurityPaths),
+				st.Task, rd.Round, rd.HeadSHA, rd.PRURL, rd.Reviewer, rd.ReviewerRole, opxStrs(rd.MatchedSecurityPaths),
 				opxLedgerTime(rd.RequestedAt), rd.RequestedBy, rd.Verdict, rd.Summary, raw, opxStrs(rd.Later),
 				opxNullTime(rd.VerdictAt), rd.VerdictBy, opxNullTime(rd.RoutedAt), rd.RouteResult); err != nil {
 				return err
@@ -222,14 +222,14 @@ func (r *ReviewStore) List(ctx context.Context) ([]store.ReviewLoopState, error)
 			return err
 		}
 		for i := range loops {
-			loops[i].Rounds = rds[loops[i].Bead]
+			loops[i].Rounds = rds[loops[i].Task]
 		}
 		return nil
 	})
 	if err != nil || len(loops) == 0 {
 		return nil, err
 	}
-	sort.Slice(loops, func(i, j int) bool { return loops[i].Bead < loops[j].Bead })
+	sort.Slice(loops, func(i, j int) bool { return loops[i].Task < loops[j].Task })
 	return loops, nil
 }
 

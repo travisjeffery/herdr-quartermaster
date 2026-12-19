@@ -17,8 +17,8 @@ import (
 
 type localHotPathFixture struct {
 	cfg    Config
-	beads  []Bead
-	active []Bead
+	tasks  []Task
+	active []Task
 	agents []Agent
 	byName map[string]Agent
 	state  TickerState
@@ -58,8 +58,8 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 		tb.Fatalf("saveAutonomy: %v", err)
 	}
 
-	var beads []Bead
-	var active []Bead
+	var tasks []Task
+	var active []Task
 	var agents []Agent
 	byName := map[string]Agent{}
 	threadsSnap := map[string]Snapshot{}
@@ -68,7 +68,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 	notedPRs := map[string]PR{}
 	runs := map[string][]Run{}
 
-	// 58 in_progress beads
+	// 58 in_progress tasks
 	for i := range 58 {
 		id := fmt.Sprintf("demo-ip%03d", i)
 		var labels []string
@@ -175,7 +175,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 		if i >= 50 {
 			upd = dormantUpdated
 		}
-		b := Bead{
+		b := Task{
 			ID:        id,
 			Title:     fmt.Sprintf("In-progress task %03d for local hotpath benchmark", i),
 			Notes:     notes,
@@ -187,7 +187,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 			Labels:    labels,
 			UpdatedAt: upd,
 		}
-		beads = append(beads, b)
+		tasks = append(tasks, b)
 		active = append(active, b)
 		threadsSnap[id] = Snapshot{
 			Group:              GroupWorking,
@@ -198,7 +198,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 		}
 	}
 
-	// 45 needs_me beads
+	// 45 needs_me tasks
 	for i := range 45 {
 		id := fmt.Sprintf("demo-nm%03d", i)
 		upd := recentUpdated
@@ -211,7 +211,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 		} else if i%3 == 1 {
 			notes = "RUN: echo verify-step\nNeeds operator shell access."
 		}
-		b := Bead{
+		b := Task{
 			ID:        id,
 			Title:     fmt.Sprintf("Needs-me decision %03d", i),
 			Notes:     notes,
@@ -222,7 +222,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 			Assignee:  "pi",
 			UpdatedAt: upd,
 		}
-		beads = append(beads, b)
+		tasks = append(tasks, b)
 		active = append(active, b)
 		threadsSnap[id] = Snapshot{
 			Group:              GroupNeedsYou,
@@ -234,14 +234,14 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 		}
 	}
 
-	// 33 blocked beads
+	// 33 blocked tasks
 	for i := range 33 {
 		id := fmt.Sprintf("demo-bl%03d", i)
 		var deps []Dependency
 		if i%2 == 0 {
 			deps = []Dependency{{DependsOn: "demo-ip000", Type: "blocks"}}
 		}
-		b := Bead{
+		b := Task{
 			ID:           id,
 			Title:        fmt.Sprintf("Blocked item %03d", i),
 			Notes:        fmt.Sprintf("Blocked on upstream %d.", i),
@@ -253,7 +253,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 			UpdatedAt:    recentUpdated,
 			Dependencies: deps,
 		}
-		beads = append(beads, b)
+		tasks = append(tasks, b)
 		active = append(active, b)
 		threadsSnap[id] = Snapshot{
 			Group:              GroupBlocked,
@@ -264,7 +264,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 		}
 	}
 
-	// 327 open beads (total 463)
+	// 327 open tasks (total 463)
 	for i := range 327 {
 		id := fmt.Sprintf("demo-op%03d", i)
 		var labels []string
@@ -296,7 +296,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 		} else if i >= 240 {
 			prio = 3
 		}
-		b := Bead{
+		b := Task{
 			ID:           id,
 			Title:        fmt.Sprintf("Open backlog task %03d", i),
 			CreatedAt:    baseCreated.Add(15*24*time.Hour + time.Duration(i*37)*time.Minute),
@@ -308,7 +308,7 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 			UpdatedAt:    recentUpdated,
 			Dependencies: deps,
 		}
-		beads = append(beads, b)
+		tasks = append(tasks, b)
 	}
 
 	verified := make(map[string]VerifyMark, 445)
@@ -378,12 +378,12 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 	}
 
 	inbox := []InboxItem{
-		{Event: Event{Bead: "demo-nm000", Kind: EventNeedsYou, Summary: "demo-nm000 needs decision", At: recentUpdated}, File: "1-demo-nm000.json"},
+		{Event: Event{Task: "demo-nm000", Kind: EventNeedsYou, Summary: "demo-nm000 needs decision", At: recentUpdated}, File: "1-demo-nm000.json"},
 	}
 
 	return localHotPathFixture{
 		cfg:    cfg,
-		beads:  beads,
+		tasks:  tasks,
 		active: active,
 		agents: agents,
 		byName: byName,
@@ -397,37 +397,37 @@ func boardRowsFingerprint(rows []boardRow) string {
 	var sb strings.Builder
 	for _, r := range rows {
 		fmt.Fprintf(&sb, "H=%q|ID=%s|G=%d|L=%q|C=%q|R=%q|LN=%q|P=%d|M=%d|RN=%d|S=%q\n",
-			r.header, r.bead.ID, r.group, r.line, r.color, r.run, r.linear,
+			r.header, r.task.ID, r.group, r.line, r.color, r.run, r.linear,
 			len(r.prs), len(r.moves), len(r.runs), r.search)
 	}
 	sum := sha256.Sum256([]byte(sb.String()))
 	return hex.EncodeToString(sum[:])
 }
 
-func TestDeriveNextAndReadyBeads(t *testing.T) {
+func TestDeriveNextAndReadyTasks(t *testing.T) {
 	t1 := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Hour)
 	t3 := t2.Add(time.Hour)
 
-	all := []Bead{
+	all := []Task{
 		{ID: "ip-1", Status: StatusInProgress, Priority: 0, Labels: []string{LabelNext}, CreatedAt: t1},
 		{ID: "bl-1", Status: StatusBlocked, Priority: 1, CreatedAt: t1},
 		{ID: "nm-1", Status: StatusNeedsMe, Priority: 1, CreatedAt: t1},
-		// Open + next + blocked by live bead: included in Next, excluded from Ready.
+		// Open + next + blocked by live task: included in Next, excluded from Ready.
 		{ID: "op-next-blocked", Status: StatusOpen, Priority: 1, Labels: []string{LabelNext}, CreatedAt: t1,
 			Dependencies: []Dependency{{DependsOn: "ip-1", Type: "blocks"}}},
 		// Open + next + unblocked: included in both Next and Ready.
 		{ID: "op-next-ready", Status: StatusOpen, Priority: 2, Labels: []string{LabelNext}, CreatedAt: t2},
-		// Open + blocked by a CLOSED bead (absent from all): included in Ready.
+		// Open + blocked by a CLOSED task (absent from all): included in Ready.
 		{ID: "op-closed-dep", Status: StatusOpen, Priority: 1, CreatedAt: t2,
 			Dependencies: []Dependency{{DependsOn: "closed-99", Type: "blocks"}}},
-		// Open + parent-child to blocked parent + related to open bead: non-blocking deps, included in Ready.
+		// Open + parent-child to blocked parent + related to open task: non-blocking deps, included in Ready.
 		{ID: "op-nonblocking-deps", Status: StatusOpen, Priority: 1, CreatedAt: t1, Parent: "bl-1",
 			Dependencies: []Dependency{
 				{DependsOn: "bl-1", Type: "parent-child"},
 				{DependsOn: "ip-1", Type: "related"},
 			}},
-		// Open + blocked by another open bead: excluded from Ready.
+		// Open + blocked by another open task: excluded from Ready.
 		{ID: "op-blocked-by-open", Status: StatusOpen, Priority: 0, CreatedAt: t1,
 			Dependencies: []Dependency{{DependsOn: "op-next-ready", Type: "blocks"}}},
 		// Tie-break test: same priority and CreatedAt -> sorted by ID ASC.
@@ -435,36 +435,36 @@ func TestDeriveNextAndReadyBeads(t *testing.T) {
 		{ID: "op-tie-a", Status: StatusOpen, Priority: 1, CreatedAt: t3},
 	}
 
-	next := deriveNextBeads(all)
+	next := deriveNextTasks(all)
 	gotNext := make([]string, len(next))
 	for i, b := range next {
 		gotNext[i] = b.ID
 	}
 	wantNext := []string{"op-next-blocked", "op-next-ready"}
 	if !slices.Equal(gotNext, wantNext) {
-		t.Fatalf("deriveNextBeads = %v, want %v", gotNext, wantNext)
+		t.Fatalf("deriveNextTasks = %v, want %v", gotNext, wantNext)
 	}
 
-	ready := deriveReadyBeads(all, 30)
+	ready := deriveReadyTasks(all, 30)
 	gotReady := make([]string, len(ready))
 	for i, b := range ready {
 		gotReady[i] = b.ID
 	}
 	wantReady := []string{"op-nonblocking-deps", "op-closed-dep", "op-tie-a", "op-tie-b", "op-next-ready"}
 	if !slices.Equal(gotReady, wantReady) {
-		t.Fatalf("deriveReadyBeads = %v, want %v", gotReady, wantReady)
+		t.Fatalf("deriveReadyTasks = %v, want %v", gotReady, wantReady)
 	}
 
 	// Limit is respected after sorting.
-	limited := deriveReadyBeads(all, 2)
+	limited := deriveReadyTasks(all, 2)
 	if len(limited) != 2 || limited[0].ID != "op-nonblocking-deps" || limited[1].ID != "op-closed-dep" {
-		t.Fatalf("deriveReadyBeads(limit=2) = %+v", limited)
+		t.Fatalf("deriveReadyTasks(limit=2) = %+v", limited)
 	}
 }
 
 func TestLocalHotPathBoardGoldenParity(t *testing.T) {
 	f := makeLocalHotPathFixture(t, t.TempDir())
-	data := boardData{Beads: f.beads, Agents: f.agents, State: f.state, Inbox: f.inbox}
+	data := boardData{Tasks: f.tasks, Agents: f.agents, State: f.state, Inbox: f.inbox}
 
 	// Locked baseline SHA-256 digests captured on unmodified main before optimization.
 	want := map[sortMode]string{
@@ -486,9 +486,9 @@ func TestLocalHotPathBoardGoldenParity(t *testing.T) {
 func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
 	dir := t.TempDir()
 	f := makeLocalHotPathFixture(t, dir)
-	data := boardData{Beads: f.beads, Agents: f.agents, State: f.state, Inbox: f.inbox}
+	data := boardData{Tasks: f.tasks, Agents: f.agents, State: f.state, Inbox: f.inbox}
 
-	// 1) buildRows across 463 beads reads autonomy.json and autonomy-off exactly once.
+	// 1) buildRows across 463 tasks reads autonomy.json and autonomy-off exactly once.
 	loadsBefore := autonomyLoadCount.Load()
 	stopsBefore := autonomyStopCount.Load()
 	rows := buildRows(f.cfg, data, sortPriority)
@@ -504,9 +504,9 @@ func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
 
 	// 2) Ticker.gatherAll across 136 active threads reads autonomy.json and autonomy-off exactly once.
 	binDir := t.TempDir()
-	beadsFile := filepath.Join(binDir, "beads.json")
+	tasksFile := filepath.Join(binDir, "beads.json")
 	agentsFile := filepath.Join(binDir, "agents.json")
-	rawBeads, err := json.Marshal(f.beads)
+	rawTasks, err := json.Marshal(f.tasks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,14 +520,14 @@ func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(beadsFile, rawBeads, 0o600); err != nil {
+	if err := os.WriteFile(tasksFile, rawTasks, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(agentsFile, rawAgents, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	bdBin := filepath.Join(binDir, "bd")
-	if err := os.WriteFile(bdBin, []byte("#!/bin/sh\ncat "+shellQuote(beadsFile)+"\n"), 0o755); err != nil {
+	if err := os.WriteFile(bdBin, []byte("#!/bin/sh\ncat "+shellQuote(tasksFile)+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	herdrBin := filepath.Join(binDir, "herdr")
@@ -538,7 +538,7 @@ func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
 	t.Setenv("HERDR_BIN_PATH", herdrBin)
 	t.Setenv("BEADS_DIR", t.TempDir())
 
-	tk := Ticker{cfg: f.cfg, herdr: newHerdr(), beads: Beads{}, log: log.New(io.Discard, "", 0)}
+	tk := Ticker{cfg: f.cfg, herdr: newHerdr(), tasks: Tasks{}, log: log.New(io.Discard, "", 0)}
 	st := f.state
 	loadsBefore = autonomyLoadCount.Load()
 	stopsBefore = autonomyStopCount.Load()
@@ -566,10 +566,10 @@ func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
 	}
 	for _, th := range threadsStopped {
 		if th.Level != "L2" {
-			t.Fatalf("thread %s level under autonomy-off = %q, want L2", th.Bead.ID, th.Level)
+			t.Fatalf("thread %s level under autonomy-off = %q, want L2", th.Task.ID, th.Level)
 		}
 		if th.PR != nil && th.PR.Policy != nil && th.PR.Policy.Allowed {
-			t.Fatalf("thread %s merge policy unexpectedly allowed under autonomy-off", th.Bead.ID)
+			t.Fatalf("thread %s merge policy unexpectedly allowed under autonomy-off", th.Task.ID)
 		}
 	}
 	_ = os.Remove(autonomyStopPath())
@@ -584,10 +584,10 @@ func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
 	}
 	for _, th := range threadsCorrupt {
 		if th.Level != "L0" {
-			t.Fatalf("thread %s level with corrupt autonomy.json = %q, want L0", th.Bead.ID, th.Level)
+			t.Fatalf("thread %s level with corrupt autonomy.json = %q, want L0", th.Task.ID, th.Level)
 		}
 		if th.PR != nil && th.PR.Policy != nil && th.PR.Policy.Allowed {
-			t.Fatalf("thread %s merge policy unexpectedly allowed with corrupt autonomy.json", th.Bead.ID)
+			t.Fatalf("thread %s merge policy unexpectedly allowed with corrupt autonomy.json", th.Task.ID)
 		}
 	}
 }
@@ -761,15 +761,15 @@ func TestCheckPiVirtualModelDeduplicatesAuthCheckOnFailure(t *testing.T) {
 func TestLocalHotPathContextRenderContractsAndCompactBudget(t *testing.T) {
 	f := makeLocalHotPathFixture(t, t.TempDir())
 	auto := loadAutonomySnapshot(f.now)
-	children := openChildCounts(f.beads)
+	children := openChildCounts(f.tasks)
 	threads := make([]Thread, 0, len(f.active))
 	for _, b := range f.active {
 		th := threadForAtRaw(f.cfg, f.state, b, f.byName, f.now, auto)
 		th.OpenChildren = children[b.ID]
 		threads = append(threads, th.derive())
 	}
-	next := deriveNextBeads(f.beads)
-	ready := deriveReadyBeads(f.beads, 30)
+	next := deriveNextTasks(f.tasks)
+	ready := deriveReadyTasks(f.tasks, 30)
 	if len(next) != 5 {
 		t.Fatalf("derived next len = %d, want 5", len(next))
 	}
@@ -848,9 +848,9 @@ func TestTickerOnceSteadyStateSkipsStateRewrite(t *testing.T) {
 
 	// Deterministic offline bd + herdr shims.
 	binDir := t.TempDir()
-	beadsFile := filepath.Join(binDir, "beads.json")
+	tasksFile := filepath.Join(binDir, "beads.json")
 	agentsFile := filepath.Join(binDir, "agents.json")
-	rawBeads, err := json.Marshal(f.beads)
+	rawTasks, err := json.Marshal(f.tasks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,13 +864,13 @@ func TestTickerOnceSteadyStateSkipsStateRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(beadsFile, rawBeads, 0o600); err != nil {
+	if err := os.WriteFile(tasksFile, rawTasks, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(agentsFile, rawAgents, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte("#!/bin/sh\ncat "+shellQuote(beadsFile)+"\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte("#!/bin/sh\ncat "+shellQuote(tasksFile)+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	herdrBin := filepath.Join(binDir, "herdr")
@@ -898,7 +898,7 @@ func TestTickerOnceSteadyStateSkipsStateRewrite(t *testing.T) {
 		t.Fatalf("tick 1 save: wrote=%v err=%v", wrote1, err)
 	}
 
-	// Tick 2 (15s later, steady state): must not rewrite state.json and must read autonomy O(1) times (not per bead).
+	// Tick 2 (15s later, steady state): must not rewrite state.json and must read autonomy O(1) times (not per task).
 	beforeStat, err := os.Stat(statePath())
 	if err != nil {
 		t.Fatal(err)
@@ -934,7 +934,7 @@ func TestTickerOnceSteadyStateSkipsStateRewrite(t *testing.T) {
 
 func BenchmarkLocalHotPathBuildRows(b *testing.B) {
 	f := makeLocalHotPathFixture(b, b.TempDir())
-	data := boardData{Beads: f.beads, Agents: f.agents, State: f.state, Inbox: f.inbox}
+	data := boardData{Tasks: f.tasks, Agents: f.agents, State: f.state, Inbox: f.inbox}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
@@ -947,7 +947,7 @@ func BenchmarkLocalHotPathBuildRows(b *testing.B) {
 
 func BenchmarkLocalHotPathGatherThreads(b *testing.B) {
 	f := makeLocalHotPathFixture(b, b.TempDir())
-	children := openChildCounts(f.beads)
+	children := openChildCounts(f.tasks)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {

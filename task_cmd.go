@@ -89,7 +89,7 @@ func (e taskEnv) withDefaults() taskEnv {
 	if e.CloseTask == nil {
 		cfg := e.Cfg
 		e.CloseTask = func(id, reason, by string, out io.Writer) error {
-			return closeBead(cfg, liveCloseEnv(cfg), id, reason, by, out)
+			return closeTask(cfg, liveCloseEnv(cfg), id, reason, by, out)
 		}
 	}
 	if e.Getenv == nil {
@@ -130,7 +130,7 @@ func (e taskEnv) actor(explicit string) string {
 	if a := strings.TrimSpace(explicit); a != "" {
 		return a
 	}
-	if a := strings.TrimSpace(e.Getenv("BEADS_ACTOR")); a != "" {
+	if a := strings.TrimSpace(e.Getenv(compatEnvTasksActor)); a != "" {
 		return a
 	}
 	if u, err := e.User(); err == nil {
@@ -352,7 +352,7 @@ type taskRun struct {
 	ts       store.TaskStore
 	out      io.Writer
 	json     bool
-	bd       bool // emit bd's Bead wire JSON and bd-style text
+	bd       bool // emit bd's Task wire JSON and bd-style text
 	actor    string
 	cfg      Config
 	readonly bool
@@ -360,12 +360,12 @@ type taskRun struct {
 	closeTask func(id, reason, by string, out io.Writer) error
 }
 
-func taskToBead(t store.Task) Bead {
+func taskFromStore(t store.Task) Task {
 	deps := make([]Dependency, 0, len(t.Dependencies))
 	for _, d := range t.Dependencies {
 		deps = append(deps, Dependency{DependsOn: d.DependsOn, Type: d.Type})
 	}
-	return Bead{
+	return Task{
 		ID: t.ID, Title: t.Title, Notes: t.Notes, Description: t.Description,
 		CreatedAt: t.CreatedAt, Status: t.Status, Priority: t.Priority, Type: t.Type,
 		Assignee: t.Assignee, Labels: t.Labels, Parent: t.Parent, UpdatedAt: t.UpdatedAt,
@@ -383,16 +383,16 @@ func (r taskRun) writeJSON(v any) error {
 	return err
 }
 
-// emitTasks writes tasks as a JSON array (Bead wire shape under bd) or one
+// emitTasks writes tasks as a JSON array (Task wire shape under bd) or one
 // summary line each.
 func (r taskRun) emitTasks(tasks []store.Task) error {
 	if r.json {
 		if r.bd {
-			beads := make([]Bead, 0, len(tasks))
+			bdTasks := make([]Task, 0, len(tasks))
 			for _, t := range tasks {
-				beads = append(beads, taskToBead(t))
+				bdTasks = append(bdTasks, taskFromStore(t))
 			}
-			return r.writeJSON(beads)
+			return r.writeJSON(bdTasks)
 		}
 		if tasks == nil {
 			tasks = []store.Task{}
@@ -419,7 +419,7 @@ func (r taskRun) emitTasks(tasks []store.Task) error {
 func (r taskRun) emitTask(t store.Task, verb string) error {
 	if r.json {
 		if r.bd {
-			return r.writeJSON(taskToBead(t))
+			return r.writeJSON(taskFromStore(t))
 		}
 		return r.writeJSON(t)
 	}
@@ -431,7 +431,7 @@ func (r taskRun) emitTask(t store.Task, verb string) error {
 		_, err := fmt.Fprintf(r.out, "✓ Updated issue: %s\n", t.ID)
 		return err
 	}
-	_, err := io.WriteString(r.out, formatBeadShow(taskToBead(t)))
+	_, err := io.WriteString(r.out, formatTaskShow(taskFromStore(t)))
 	return err
 }
 
@@ -1079,11 +1079,11 @@ func (r taskRun) dep(a cliArgs) error {
 }
 
 // prime renders the session-start task workflow and says how to search the
-// stored memories. It inlines no memory bodies; for a worker on task bead it
+// stored memories. It inlines no memory bodies; for a worker on task task it
 // names the keys of the few that match that task (see memory_search.go).
 // Prime is re-injected after every pi compaction, so everything here is paid
 // for again on each one.
-func (r taskRun) prime(cmd, bead string) error {
+func (r taskRun) prime(cmd, task string) error {
 	mems, err := r.ts.ListMemories(r.ctx)
 	if err != nil {
 		return err
@@ -1095,25 +1095,25 @@ func (r taskRun) prime(cmd, bead string) error {
 	b.WriteString("- Close: `quartermaster close <id> --by <you> --reason \"<what shipped>\"` (task close and bd close run the same checks).\n")
 	if len(mems) > 0 {
 		fmt.Fprintf(&b, "- Memories: %d stored lessons. Before working on a system, tool or service, search them: `quartermaster memory search <words>`; read one with `quartermaster memory get <key>`.\n", len(mems))
-		r.primeTaskMemories(&b, mems, bead)
+		r.primeTaskMemories(&b, mems, task)
 	}
 	_, err = io.WriteString(r.out, b.String())
 	return err
 }
 
 // primeTaskMemories names the keys of the memories that best match task
-// bead's title and contain at least two of its terms. Keys, not bodies: keys
+// task's title and contain at least two of its terms. Keys, not bodies: keys
 // describe their lesson, so the worker can fetch the ones that apply, and a
 // match that doesn't apply costs a few words rather than a paragraph. Only the
 // title is used, since a description's common words match unrelated lessons.
-// It writes nothing when there is no bead or the task can't be read: prime
+// It writes nothing when there is no task or the task can't be read: prime
 // must still work.
-func (r taskRun) primeTaskMemories(b *strings.Builder, mems []store.Memory, bead string) {
-	bead = strings.TrimSpace(bead)
-	if bead == "" {
+func (r taskRun) primeTaskMemories(b *strings.Builder, mems []store.Memory, task string) {
+	task = strings.TrimSpace(task)
+	if task == "" {
 		return
 	}
-	t, err := r.ts.Get(r.ctx, bead)
+	t, err := r.ts.Get(r.ctx, task)
 	if err != nil {
 		return
 	}
@@ -1124,7 +1124,7 @@ func (r taskRun) primeTaskMemories(b *strings.Builder, mems []store.Memory, bead
 		}
 	}
 	if len(keys) > 0 {
-		fmt.Fprintf(b, "- Memories that may apply to %s: %s.\n", bead, strings.Join(keys, ", "))
+		fmt.Fprintf(b, "- Memories that may apply to %s: %s.\n", task, strings.Join(keys, ", "))
 	}
 }
 
@@ -1253,7 +1253,7 @@ func taskCmd(e taskEnv, args []string) error {
 	case "dep":
 		return r.dep(a)
 	case "prime":
-		return r.prime("quartermaster task", e.Getenv("QUARTERMASTER_BEAD"))
+		return r.prime("quartermaster task", e.Getenv(compatEnvTask))
 	}
 	return nil
 }

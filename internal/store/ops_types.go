@@ -161,8 +161,8 @@ type BlockerMark struct {
 type DeferredBlocker struct {
 	Kind        string      `json:"kind"`
 	Key         string      `json:"key"`
-	BeadID      string      `json:"bead_id,omitempty"`
-	BeadTitle   string      `json:"bead_title,omitempty"`
+	TaskID      string      `json:"bead_id,omitempty"`    // compat: phase B (#434)
+	TaskTitle   string      `json:"bead_title,omitempty"` // compat: phase B (#434)
 	UpstreamPRs []string    `json:"upstream_prs,omitempty"`
 	PR          *PRSnapshot `json:"pr,omitempty"`
 }
@@ -177,9 +177,9 @@ type TaskBlockerState struct {
 
 type BlockerState struct {
 	Initialized bool                        `json:"initialized,omitempty"`
-	LiveBeads   []string                    `json:"live_beads,omitempty"`
+	LiveTasks   []string                    `json:"live_beads,omitempty"` // compat: phase B (#434)
 	OpenPRs     []string                    `json:"open_prs,omitempty"`
-	Beads       map[string]TaskBlockerState `json:"beads,omitempty"`
+	Tasks       map[string]TaskBlockerState `json:"beads,omitempty"` // compat: phase B (#434)
 }
 
 type DeskWakeState struct {
@@ -246,12 +246,12 @@ type TickerState struct {
 
 type InboxCondition struct {
 	Kind string `json:"kind"`
-	Bead string `json:"bead,omitempty"`
+	Task string `json:"bead,omitempty"` // compat: phase B (#434)
 	Key  string `json:"key,omitempty"`
 }
 
 type InboxEvent struct {
-	Bead    string          `json:"bead"`
+	Task    string          `json:"bead"` // compat: phase B (#434)
 	Kind    string          `json:"kind"`
 	Summary string          `json:"summary"`
 	At      time.Time       `json:"at"`
@@ -289,7 +289,7 @@ type DeskEventSource struct {
 
 type DeskEvent struct {
 	Kind           string                `json:"kind"`
-	Bead           string                `json:"bead,omitempty"`
+	Task           string                `json:"bead,omitempty"` // compat: phase B (#434)
 	Target         string                `json:"target,omitempty"`
 	Class          *int                  `json:"class,omitempty"`
 	Question       string                `json:"question,omitempty"`
@@ -300,7 +300,7 @@ type DeskEvent struct {
 	Reason         string                `json:"reason,omitempty"`
 	Key            string                `json:"key,omitempty"`
 	DelegationID   string                `json:"delegation_id,omitempty"`
-	Beads          []string              `json:"beads,omitempty"`
+	Tasks          []string              `json:"beads,omitempty"` // compat: phase B (#434)
 	Evidence       []string              `json:"evidence,omitempty"`
 	Summary        string                `json:"summary,omitempty"`
 	Source         *DeskEventSource      `json:"source,omitempty"`
@@ -383,7 +383,7 @@ type AutonomyState struct {
 type JournalRecord struct {
 	At              time.Time `json:"at"`
 	Kind            string    `json:"kind"`
-	Bead            string    `json:"bead,omitempty"`
+	Task            string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Class           int       `json:"class"`
 	Action          string    `json:"action,omitempty"`
 	Amount          string    `json:"amount,omitempty"`
@@ -435,7 +435,7 @@ type CardEvidence struct {
 type QuestionCard struct {
 	PasskeyRevision string              `json:"passkey_revision,omitempty"`
 	Version         int                 `json:"version"`
-	Bead            string              `json:"bead"`
+	Task            string              `json:"bead"` // compat: phase B (#434)
 	CreatedAt       time.Time           `json:"created_at"`
 	Hash            string              `json:"hash"`
 	Question        string              `json:"question"`
@@ -459,7 +459,7 @@ type MilestoneEvidence struct {
 type MilestoneRecord struct {
 	Version  int                `json:"version"`
 	At       time.Time          `json:"at"`
-	Bead     string             `json:"bead"`
+	Task     string             `json:"bead"` // compat: phase B (#434)
 	Phase    string             `json:"phase"`
 	Status   string             `json:"status"`
 	Summary  string             `json:"summary"`
@@ -490,13 +490,13 @@ type Attestation struct {
 type Actor struct {
 	Kind        string      `json:"kind"`
 	Name        string      `json:"name,omitempty"`
-	Bead        string      `json:"bead,omitempty"`
+	Task        string      `json:"bead,omitempty"` // compat: phase B (#434)
 	Claim       string      `json:"claim,omitempty"`
 	Attestation Attestation `json:"attestation"`
 }
 
 type WorkerMessageTo struct {
-	Bead string `json:"bead"`
+	Task string `json:"bead"` // compat: phase B (#434)
 }
 
 type WorkerMessageAttempt struct {
@@ -544,7 +544,7 @@ type SignalEvidence struct {
 type SignalRecord struct {
 	V         int              `json:"v"`
 	ID        string           `json:"id"`
-	Bead      string           `json:"bead"`
+	Task      string           `json:"bead"` // compat: phase B (#434)
 	Name      string           `json:"name"`
 	Value     string           `json:"value"`
 	Seq       int64            `json:"seq"`
@@ -557,7 +557,7 @@ type SignalRecord struct {
 }
 
 type LeaseHolder struct {
-	Bead string `json:"bead"`
+	Task string `json:"bead"` // compat: phase B (#434)
 }
 
 type ResourceLease struct {
@@ -630,7 +630,7 @@ type CmdWatchParams struct {
 }
 
 type SignalWatchParams struct {
-	Bead     string   `json:"bead"`
+	Task     string   `json:"bead"` // compat: phase B (#434)
 	Name     string   `json:"name"`
 	Values   []string `json:"values,omitempty"`
 	AfterSeq int64    `json:"after_seq"`
@@ -652,7 +652,7 @@ type WatchParams struct {
 
 type Watch struct {
 	ID                string      `json:"id"`
-	Bead              string      `json:"bead"`
+	Task              string      `json:"bead"` // compat: phase B (#434)
 	Kind              string      `json:"kind"`
 	Label             string      `json:"label"`
 	Params            WatchParams `json:"params"`
@@ -672,7 +672,7 @@ type Watch struct {
 type Timer struct {
 	V          int        `json:"v"`
 	ID         string     `json:"id"`
-	Bead       string     `json:"bead"`
+	Task       string     `json:"bead"` // compat: phase B (#434)
 	DueAt      time.Time  `json:"due_at"`
 	CreatedAt  time.Time  `json:"created_at"`
 	CreatedBy  string     `json:"created_by"`
@@ -685,7 +685,7 @@ type Timer struct {
 type ScheduleStateEntry struct {
 	Spec        string    `json:"spec,omitempty"`
 	LastFiredAt time.Time `json:"last_fired_at,omitempty"`
-	LastBeadID  string    `json:"last_bead_id,omitempty"`
+	LastTaskID  string    `json:"last_bead_id,omitempty"` // compat: phase B (#434)
 	LastOutcome string    `json:"last_outcome,omitempty"`
 	LastError   string    `json:"last_error,omitempty"`
 	NextDueAt   time.Time `json:"next_due_at,omitempty"`
@@ -699,14 +699,14 @@ type ScheduleState struct {
 type SnoozeEntry struct {
 	Until       time.Time `json:"until"`
 	CreatedAt   time.Time `json:"created_at"`
-	BeadUpdated time.Time `json:"bead_updated,omitempty"`
+	TaskUpdated time.Time `json:"bead_updated,omitempty"` // compat: phase B (#434)
 	Asked       string    `json:"asked,omitempty"`
 	Reason      string    `json:"reason,omitempty"`
 }
 
 type SnoozeState struct {
 	Version int                    `json:"version"`
-	Beads   map[string]SnoozeEntry `json:"beads"`
+	Tasks   map[string]SnoozeEntry `json:"beads"` // compat: phase B (#434)
 }
 
 const (
@@ -734,7 +734,7 @@ type SourceHealthState struct {
 // Plans
 
 type PlanAuthorityBinding struct {
-	BeadIncarnation  int       `json:"bead_incarnation,omitempty"`
+	TaskIncarnation  int       `json:"bead_incarnation,omitempty"` // compat: phase B (#434)
 	ChildInstanceID  string    `json:"child_instance_id,omitempty"`
 	ChildInstanceIDs []string  `json:"child_instance_ids,omitempty"`
 	DecisionID       string    `json:"decision_id,omitempty"`
@@ -761,7 +761,7 @@ type PlanStep struct {
 }
 
 type ExecutionPlan struct {
-	Bead      string                `json:"bead"`
+	Task      string                `json:"bead"` // compat: phase B (#434)
 	Actor     string                `json:"actor,omitempty"`
 	Source    string                `json:"source,omitempty"`
 	Authority *PlanAuthorityBinding `json:"authority,omitempty"`
@@ -808,7 +808,7 @@ type NotifyEnvelope struct {
 // NotifyItem summarizes one sanitized ticker milestone or blocker item inside
 // a NotifyEnvelope.
 type NotifyItem struct {
-	Bead    string `json:"bead,omitempty"`
+	Task    string `json:"bead,omitempty"` // compat: phase B (#434)
 	Reason  string `json:"reason"`
 	Summary string `json:"summary,omitempty"`
 	PR      string `json:"pr,omitempty"`
@@ -825,7 +825,7 @@ type NotifyRunnerInfo struct {
 
 type NotifyPendingItem struct {
 	Key     string    `json:"key"`
-	Bead    string    `json:"bead,omitempty"`
+	Task    string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Reason  string    `json:"reason"`
 	Summary string    `json:"summary,omitempty"`
 	PR      string    `json:"pr,omitempty"`
@@ -852,7 +852,7 @@ type NotifySinkState struct {
 }
 
 type NotifyEpisode struct {
-	Bead       string    `json:"bead,omitempty"`
+	Task       string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Reason     string    `json:"reason"`
 	PromptHash string    `json:"prompt_hash,omitempty"`
 	Detected   time.Time `json:"detected"`
@@ -867,7 +867,7 @@ type NotifyStatusFile struct {
 }
 
 type DesktopReceipt struct {
-	Bead       string    `json:"bead,omitempty"`
+	Task       string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Reason     string    `json:"reason"`
 	PromptHash string    `json:"prompt_hash,omitempty"`
 	Summary    string    `json:"summary,omitempty"`
@@ -902,7 +902,7 @@ type DigestPR struct {
 
 type DigestState struct {
 	At                time.Time           `json:"at"`
-	Beads             map[string]int      `json:"beads"`
+	Tasks             map[string]int      `json:"beads"` // compat: phase B (#434)
 	PRs               map[string]DigestPR `json:"prs"`
 	Auto              map[string]int      `json:"auto,omitempty"`
 	PreSurfaceCleared map[string]bool     `json:"presurface_cleared,omitempty"`

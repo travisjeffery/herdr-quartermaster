@@ -55,16 +55,16 @@ func newTestDeskTasksServer(t *testing.T, records map[string]tapTaskRecord, inbo
 			defer mu.Unlock()
 			rec, ok := records[id]
 			if !ok {
-				return tapTaskRecord{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return tapTaskRecord{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
 			return rec, nil
 		},
-		listAll: func(_ context.Context) ([]Bead, error) {
+		listAll: func(_ context.Context) ([]Task, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			out := make([]Bead, 0, len(records))
+			out := make([]Task, 0, len(records))
 			for _, rec := range records {
-				out = append(out, rec.Bead)
+				out = append(out, rec.Task)
 			}
 			return out, nil
 		},
@@ -73,13 +73,13 @@ func newTestDeskTasksServer(t *testing.T, records map[string]tapTaskRecord, inbo
 			defer mu.Unlock()
 			rec, ok := records[id]
 			if !ok {
-				return fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
 			notesAdded[id] = append(notesAdded[id], body)
-			if rec.Bead.Notes == "" {
-				rec.Bead.Notes = body
+			if rec.Task.Notes == "" {
+				rec.Task.Notes = body
 			} else {
-				rec.Bead.Notes += "\n" + body
+				rec.Task.Notes += "\n" + body
 			}
 			rec.StructuredNotes = append(rec.StructuredNotes, store.TaskNote{
 				TaskID:    id,
@@ -111,7 +111,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 	secretBearer := "Bearer sk_live_secret_token_value_123456"
 	secretTap := "/tap/abcdef123456.987654fedcba"
 
-	parentBead := Bead{
+	parentTask := Task{
 		ID:        "demo-k9m2",
 		Title:     "Parent epic for task detail page",
 		Status:    StatusInProgress,
@@ -120,7 +120,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		CreatedAt: now.Add(-48 * time.Hour),
 		UpdatedAt: now.Add(-2 * time.Hour),
 	}
-	blockerBead := Bead{
+	blockerTask := Task{
 		ID:        "dep-blk1",
 		Title:     "Upstream schema migration",
 		Status:    StatusOpen,
@@ -128,7 +128,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		CreatedAt: now.Add(-24 * time.Hour),
 		UpdatedAt: now.Add(-3 * time.Hour),
 	}
-	childOpen := Bead{
+	childOpen := Task{
 		ID:        "demo-k9m2.1.1",
 		Title:     "Subtask still open",
 		Status:    StatusInProgress,
@@ -137,7 +137,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		CreatedAt: now.Add(-5 * time.Hour),
 		UpdatedAt: now.Add(-1 * time.Hour),
 	}
-	childClosed := Bead{
+	childClosed := Task{
 		ID:          "demo-k9m2.1.2",
 		Title:       "Subtask completed",
 		Status:      StatusClosed,
@@ -148,7 +148,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		ClosedAt:    now.Add(-2 * time.Hour),
 		CloseReason: "Done and verified",
 	}
-	downstreamBead := Bead{
+	downstreamTask := Task{
 		ID:        "dep-down1",
 		Title:     "Downstream rollout",
 		Status:    StatusBlocked,
@@ -159,7 +159,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 			{DependsOn: "demo-k9m2.1", Type: store.DepBlocks},
 		},
 	}
-	relatedBead := Bead{
+	relatedTask := Task{
 		ID:        "t-vwxyz",
 		Title:     "All-letter task reference",
 		Status:    StatusOpen,
@@ -167,7 +167,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		CreatedAt: now.Add(-3 * time.Hour),
 		UpdatedAt: now.Add(-30 * time.Minute),
 	}
-	closedBead := Bead{
+	closedTask := Task{
 		ID:          "old-closed1",
 		Title:       "Historical closed task",
 		Status:      StatusClosed,
@@ -177,7 +177,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		ClosedAt:    now.Add(-72 * time.Hour),
 		CloseReason: "Shipped in PR #40 (" + secretBearer + ")",
 	}
-	targetBead := Bead{
+	targetTask := Task{
 		ID:          "demo-k9m2.1",
 		Title:       "Implement task detail page and safe ID links",
 		Status:      StatusNeedsMe,
@@ -205,20 +205,20 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 	}
 
 	records := map[string]tapTaskRecord{
-		parentBead.ID:     {Bead: parentBead},
-		blockerBead.ID:    {Bead: blockerBead},
-		childOpen.ID:      {Bead: childOpen},
-		childClosed.ID:    {Bead: childClosed},
-		downstreamBead.ID: {Bead: downstreamBead},
-		relatedBead.ID:    {Bead: relatedBead},
-		closedBead.ID:     {Bead: closedBead},
-		targetBead.ID: {
-			Bead:               targetBead,
+		parentTask.ID:     {Task: parentTask},
+		blockerTask.ID:    {Task: blockerTask},
+		childOpen.ID:      {Task: childOpen},
+		childClosed.ID:    {Task: childClosed},
+		downstreamTask.ID: {Task: downstreamTask},
+		relatedTask.ID:    {Task: relatedTask},
+		closedTask.ID:     {Task: closedTask},
+		targetTask.ID: {
+			Task:               targetTask,
 			Design:             "### Design\n\nKeep routes modular alongside `demo-k9m2`.",
 			AcceptanceCriteria: "- Renders full show parity\n- Links `t-vwxyz` safely",
 			StructuredNotes: []store.TaskNote{
-				{TaskID: targetBead.ID, Seq: 1, Actor: "worker-1", Body: "PR: https://github.com/example/repo/pull/42", CreatedAt: now.Add(-3 * time.Hour)},
-				{TaskID: targetBead.ID, Seq: 2, Actor: "worker-1", Body: "Checked `dep-blk1` without leaking " + secretBearer, CreatedAt: now.Add(-1 * time.Hour)},
+				{TaskID: targetTask.ID, Seq: 1, Actor: "worker-1", Body: "PR: https://github.com/example/repo/pull/42", CreatedAt: now.Add(-3 * time.Hour)},
+				{TaskID: targetTask.ID, Seq: 2, Actor: "worker-1", Body: "Checked `dep-blk1` without leaking " + secretBearer, CreatedAt: now.Add(-1 * time.Hour)},
 			},
 		},
 	}
@@ -239,7 +239,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 	dlg := Delegation{
 		ID:        "dlg-aabbccddeeff",
 		Goal:      "Build /desk/tasks/<id> UI",
-		Bead:      "demo-k9m2.1",
+		Task:      "demo-k9m2.1",
 		State:     DelegationRunning,
 		Summary:   "Implementing tests",
 		CreatedAt: now.Add(-2 * time.Hour),
@@ -247,15 +247,15 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 	}
 
 	inbox := &tapInboxEnv{
-		nonClosed: func() ([]Bead, error) {
-			return []Bead{parentBead, blockerBead, childOpen, downstreamBead, relatedBead, targetBead}, nil
+		nonClosed: func() ([]Task, error) {
+			return []Task{parentTask, blockerTask, childOpen, downstreamTask, relatedTask, targetTask}, nil
 		},
-		closed: func() ([]Bead, error) {
-			return []Bead{childClosed, closedBead}, nil
+		closed: func() ([]Task, error) {
+			return []Task{childClosed, closedTask}, nil
 		},
 		agents: func() ([]Agent, error) {
 			return []Agent{{
-				Name:    agentName(targetBead.ID),
+				Name:    agentName(targetTask.ID),
 				Kind:    "pi",
 				Status:  "running",
 				Backend: "rpc",
@@ -263,14 +263,14 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		},
 		loadState: func() TickerState {
 			return TickerState{
-				PRs: map[string]PR{targetBead.ID: pr},
+				PRs: map[string]PR{targetTask.ID: pr},
 			}
 		},
 		listDelegations: func() ([]Delegation, error) {
 			return []Delegation{dlg}, nil
 		},
 		workerRuntime: func(th Thread, _ Snapshot, _ time.Time) inboxWorkerRuntime {
-			if th.Bead.ID == targetBead.ID {
+			if th.Task.ID == targetTask.ID {
 				return inboxWorkerRuntime{
 					Provider: "openai",
 					Model:    "gpt-5.4",
@@ -305,7 +305,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("unmarshal task detail JSON: %v", err)
 	}
-	if snap.Task.ID != "demo-k9m2.1" || snap.Task.Title != targetBead.Title || snap.Task.Status != StatusNeedsMe {
+	if snap.Task.ID != "demo-k9m2.1" || snap.Task.Title != targetTask.Title || snap.Task.Status != StatusNeedsMe {
 		t.Fatalf("unexpected task header: %+v", snap.Task)
 	}
 	if snap.Task.Priority != 1 || snap.Task.Type != "feature" || snap.Task.Assignee != "worker-1" {
@@ -427,7 +427,7 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 
 func TestTapDeskTaskDetailInvalidAndUnknownIDs404(t *testing.T) {
 	records := map[string]tapTaskRecord{
-		"task-ab12": {Bead: Bead{ID: "task-ab12", Title: "Real task", Status: StatusOpen}},
+		"task-ab12": {Task: Task{ID: "task-ab12", Title: "Real task", Status: StatusOpen}},
 	}
 	s, _, _ := newTestDeskTasksServer(t, records, nil)
 
@@ -499,10 +499,10 @@ func TestTapDeskTaskDetailInvalidAndUnknownIDs404(t *testing.T) {
 func TestTapDeskTasksResolveEndpoint(t *testing.T) {
 	secret := "Bearer ghp_1234567890abcdef1234567890abcdef1234"
 	records := map[string]tapTaskRecord{
-		"task-ab12":   {Bead: Bead{ID: "task-ab12", Title: "Active task " + secret, Status: StatusInProgress}},
-		"t-vwxyz":     {Bead: Bead{ID: "t-vwxyz", Title: "All-letter task", Status: StatusOpen}},
-		"demo-k9m2.1": {Bead: Bead{ID: "demo-k9m2.1", Title: "Dotted child task", Status: StatusNeedsMe}},
-		"old-closed1": {Bead: Bead{ID: "old-closed1", Title: "Historical closed task", Status: StatusClosed}},
+		"task-ab12":   {Task: Task{ID: "task-ab12", Title: "Active task " + secret, Status: StatusInProgress}},
+		"t-vwxyz":     {Task: Task{ID: "t-vwxyz", Title: "All-letter task", Status: StatusOpen}},
+		"demo-k9m2.1": {Task: Task{ID: "demo-k9m2.1", Title: "Dotted child task", Status: StatusNeedsMe}},
+		"old-closed1": {Task: Task{ID: "old-closed1", Title: "Historical closed task", Status: StatusClosed}},
 	}
 	s, _, _ := newTestDeskTasksServer(t, records, nil)
 
@@ -600,7 +600,7 @@ func TestTapDeskTasksResolveEndpoint(t *testing.T) {
 func TestTapDeskTaskAddNoteRemoteAndSelfHostWebAuthn(t *testing.T) {
 	// 1. Remote allowlisted device: saves single-line provenance note and neutralizes multiline spoofing.
 	records := map[string]tapTaskRecord{
-		"task-ab12": {Bead: Bead{ID: "task-ab12", Title: "Demo task", Status: StatusInProgress}},
+		"task-ab12": {Task: Task{ID: "task-ab12", Title: "Demo task", Status: StatusInProgress}},
 	}
 	s, mu, notesAdded := newTestDeskTasksServer(t, records, nil)
 
@@ -657,7 +657,7 @@ func TestTapDeskTaskAddNoteRemoteAndSelfHostWebAuthn(t *testing.T) {
 	var waMu sync.Mutex
 	waNotes := []string{}
 	waRecords := map[string]tapTaskRecord{
-		"task-wa1": {Bead: Bead{ID: "task-wa1", Title: "WebAuthn task", Status: StatusOpen}},
+		"task-wa1": {Task: Task{ID: "task-wa1", Title: "WebAuthn task", Status: StatusOpen}},
 	}
 	waSrv, _ := newTestWebAuthnServer(t, TapConfig{
 		Enabled:            true,
@@ -670,7 +670,7 @@ func TestTapDeskTaskAddNoteRemoteAndSelfHostWebAuthn(t *testing.T) {
 		show: func(_ context.Context, id string) (tapTaskRecord, error) {
 			rec, ok := waRecords[id]
 			if !ok {
-				return tapTaskRecord{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return tapTaskRecord{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
 			return rec, nil
 		},
@@ -769,7 +769,7 @@ func TestTapDeskTaskAddNoteRemoteAndSelfHostWebAuthn(t *testing.T) {
 
 func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	ipBead := Bead{
+	ipTask := Task{
 		ID:        "task-ab12",
 		Title:     "In-progress feature",
 		Status:    StatusInProgress,
@@ -777,7 +777,7 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 		CreatedAt: now.Add(-2 * time.Hour),
 		UpdatedAt: now.Add(-10 * time.Minute),
 	}
-	qBead := Bead{
+	qTask := Task{
 		ID:        "t-vwxyz",
 		Title:     "All-letter waiting question",
 		Status:    StatusNeedsMe,
@@ -786,7 +786,7 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 		UpdatedAt: now.Add(-20 * time.Minute),
 		Notes:     "QUESTION: Ship now?\nOPTIONS:\n1. Yes\n2. Later\nCLASS: 4 — main",
 	}
-	readyBead := Bead{
+	readyTask := Task{
 		ID:        "demo-k9m2.1",
 		Title:     "Ready PR task",
 		Status:    StatusInProgress,
@@ -795,7 +795,7 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 		UpdatedAt: now.Add(-30 * time.Minute),
 		Notes:     "PR: https://github.com/example/repo/pull/77",
 	}
-	staleBead := Bead{
+	staleTask := Task{
 		ID:        "stale-99ab",
 		Title:     "Old untouched task",
 		Status:    StatusOpen,
@@ -803,7 +803,7 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 		CreatedAt: now.Add(-14 * 24 * time.Hour),
 		UpdatedAt: now.Add(-14 * 24 * time.Hour),
 	}
-	closedBead := Bead{
+	closedTask := Task{
 		ID:        "old-closed1",
 		Title:     "Older closed task",
 		Status:    StatusClosed,
@@ -839,8 +839,8 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 	dlg := Delegation{
 		ID:        "dlg-112233445566",
 		Goal:      "Track active work",
-		Bead:      "task-ab12",
-		Beads:     []string{"task-ab12", "demo-k9m2.1"},
+		Task:      "task-ab12",
+		Tasks:     []string{"task-ab12", "demo-k9m2.1"},
 		State:     DelegationRunning,
 		CreatedAt: now.Add(-1 * time.Hour),
 		UpdatedAt: now.Add(-5 * time.Minute),
@@ -848,14 +848,14 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 
 	inbox := &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
-			return []Bead{ipBead, qBead, readyBead, staleBead}, nil
+		nonClosed: func() ([]Task, error) {
+			return []Task{ipTask, qTask, readyTask, staleTask}, nil
 		},
-		closed: func() ([]Bead, error) {
-			return []Bead{closedBead}, nil
+		closed: func() ([]Task, error) {
+			return []Task{closedTask}, nil
 		},
 		loadState: func() TickerState {
-			return TickerState{PRs: map[string]PR{readyBead.ID: readyPR}}
+			return TickerState{PRs: map[string]PR{readyTask.ID: readyPR}}
 		},
 		listDelegations: func() ([]Delegation, error) {
 			return []Delegation{dlg}, nil

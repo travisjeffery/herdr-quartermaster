@@ -392,7 +392,7 @@ func fakeCoordinatorExecOptions(env []string) coordinatorExecOptions {
 		Args:         []string{"--model", "fake/model"},
 		Env:          append(base, env...),
 		StartTimeout: 20 * time.Second,
-		// Tasks here are not beads; read none, rather than run bd.
+		// Tasks here are not tasks; read none, rather than run bd.
 		TaskResources: func(string) ([]string, error) { return nil, nil },
 	}
 }
@@ -598,20 +598,20 @@ func TestCoordinatorExecDeliversDelegationsAcrossTurns(t *testing.T) {
 		t.Fatalf("socket: %v %v", fi, err)
 	}
 
-	first := mustCreateDelegation(t, DelegationRequest{Goal: "Merge the green release PRs HOLD", Bead: "b-1"})
+	first := mustCreateDelegation(t, DelegationRequest{Goal: "Merge the green release PRs HOLD", Task: "b-1"})
 	if r := mustEnqueue(t, first); r.Queued || r.Deduped || r.Receipt == nil || r.Receipt.State != execReceiptPending {
 		t.Fatalf("first enqueue = %+v", r)
 	}
 	execEventually(t, "the first delegation is running in a held turn", func() bool {
 		return h.deliveries(first.ID) == 1 && delegationState(t, first.ID) == DelegationRunning && execStatus(t).Busy
 	})
-	if p := h.prompts()[0]; !strings.Contains(p, "Goal:\nMerge the green release PRs HOLD") || !strings.Contains(p, "Focus bead: b-1") ||
+	if p := h.prompts()[0]; !strings.Contains(p, "Goal:\nMerge the green release PRs HOLD") || !strings.Contains(p, "Focus task: b-1") ||
 		!strings.Contains(p, "quartermaster coordinator reply "+first.ID+" --status done") {
 		t.Fatalf("delegation prompt = %q", p)
 	}
 
 	// Mid-turn, the next delegation waits in the supervisor, not in pi.
-	second := mustCreateDelegation(t, DelegationRequest{Goal: "Then close the stale beads"})
+	second := mustCreateDelegation(t, DelegationRequest{Goal: "Then close the stale tasks"})
 	if r := mustEnqueue(t, second); !r.Queued {
 		t.Fatalf("second enqueue during a turn = %+v, want queued", r)
 	}
@@ -777,12 +777,12 @@ func TestCoordinatorExecRefusesBadRequests(t *testing.T) {
 	if _, err := coordinatorExecCall(coordinatorExecRequest{Op: "enqueue_delegation", DelegationID: "../../x"}); err == nil {
 		t.Fatal("enqueued an invalid id")
 	}
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "the real goal", Bead: "b-1"})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "the real goal", Task: "b-1"})
 	if _, err := coordinatorExecCall(coordinatorExecRequest{Op: "enqueue_delegation", DelegationID: d.ID, Goal: "a different goal"}); err == nil {
 		t.Fatal("enqueued with a goal that does not match the store")
 	}
-	if _, err := coordinatorExecCall(coordinatorExecRequest{Op: "enqueue_delegation", DelegationID: d.ID, Bead: "b-2"}); err == nil {
-		t.Fatal("enqueued with a bead that does not match the store")
+	if _, err := coordinatorExecCall(coordinatorExecRequest{Op: "enqueue_delegation", DelegationID: d.ID, Task: "b-2"}); err == nil {
+		t.Fatal("enqueued with a task that does not match the store")
 	}
 	canceled := mustCreateDelegation(t, DelegationRequest{Goal: "never mind"})
 	if _, err := CancelDelegation(canceled.ID, "", "desk", time.Time{}); err != nil {
@@ -951,7 +951,7 @@ func TestCoordinatorExecRecoveryNoticeRebuiltAtSend(t *testing.T) {
 	h := newExecHarness(t)
 	h.start()
 	finishes := mustCreateDelegation(t, DelegationRequest{Goal: "finishes while the notice waits"})
-	open := mustCreateDelegation(t, DelegationRequest{Goal: "still open", Bead: "b-4"})
+	open := mustCreateDelegation(t, DelegationRequest{Goal: "still open", Task: "b-4"})
 	mustEnqueue(t, finishes)
 	mustEnqueue(t, open)
 	execEventually(t, "both delegations run", func() bool {
@@ -984,7 +984,7 @@ func TestCoordinatorExecRecoveryNoticeRebuiltAtSend(t *testing.T) {
 		t.Fatalf("first notice = %q, want both delegations", got[0])
 	}
 	for _, n := range got[1:] {
-		if strings.Contains(n, finishes.ID) || !strings.Contains(n, open.ID+" (bead b-4)") {
+		if strings.Contains(n, finishes.ID) || !strings.Contains(n, open.ID+" (task b-4)") {
 			t.Fatalf("notice after the delegation finished = %q, want only %s", n, open.ID)
 		}
 	}
@@ -992,9 +992,9 @@ func TestCoordinatorExecRecoveryNoticeRebuiltAtSend(t *testing.T) {
 
 func TestCoordinatorExecRecoveryNoticeNamesOnlyOpenDelegations(t *testing.T) {
 	delegationStateDir(t)
-	start := func(goal, bead string) Delegation {
+	start := func(goal, task string) Delegation {
 		t.Helper()
-		d := mustCreateDelegation(t, DelegationRequest{Goal: goal, Bead: bead})
+		d := mustCreateDelegation(t, DelegationRequest{Goal: goal, Task: task})
 		d, err := TransitionDelegation(d.ID, DelegationRunning, "delivered", coordinatorExecActor, time.Time{})
 		if err != nil {
 			t.Fatal(err)
@@ -1009,11 +1009,11 @@ func TestCoordinatorExecRecoveryNoticeNamesOnlyOpenDelegations(t *testing.T) {
 	if _, err := ReplyDelegation(done.ID, DelegationReply{State: DelegationDone, Summary: "shipped", By: "pi"}, time.Time{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := TransitionDelegation(parked.ID, DelegationParked, "asked on the bead", "pi", time.Time{}); err != nil {
+	if _, err := TransitionDelegation(parked.ID, DelegationParked, "asked on the task", "pi", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	notice := coordinatorExecRecoveryNotice(recorded)
-	if !strings.HasPrefix(notice, coordinatorExecRecoveryTag+` {"delegation_ids":["`+running.ID+`"]}`) || !strings.Contains(notice, running.ID+" (bead b-1)") {
+	if !strings.HasPrefix(notice, coordinatorExecRecoveryTag+` {"delegation_ids":["`+running.ID+`"]}`) || !strings.Contains(notice, running.ID+" (task b-1)") {
 		t.Fatalf("notice = %q, want only %s", notice, running.ID)
 	}
 	for _, id := range []string{done.ID, parked.ID, gone.ID} {
@@ -1086,7 +1086,7 @@ func TestCoordinatorExecRecycledPIDDoesNotBlockStart(t *testing.T) {
 func TestCoordinatorExecReplyRunsTerminalCallback(t *testing.T) {
 	h := newExecHarness(t)
 	h.start()
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "ship the fix", Bead: "b-7"})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "ship the fix", Task: "b-7"})
 	mustEnqueue(t, d)
 	execEventually(t, "the delegation runs", func() bool { return delegationState(t, d.ID) == DelegationRunning })
 	if st := execStatus(t); st.ActiveDelegations != 1 {
@@ -1095,14 +1095,14 @@ func TestCoordinatorExecReplyRunsTerminalCallback(t *testing.T) {
 	// Layer 2 reports back; the hook is how the Desk Session hears of it.
 	var woke []Delegation
 	hook := func(got Delegation) error { woke = append(woke, got); return nil }
-	reply := DelegationReply{State: DelegationDone, Summary: "merged PR 12", Beads: []string{"b-7"}, By: "pi"}
+	reply := DelegationReply{State: DelegationDone, Summary: "merged PR 12", Tasks: []string{"b-7"}, By: "pi"}
 	if _, err := ReplyDelegation(d.ID, reply, time.Time{}, hook); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ReplyDelegation(d.ID, reply, time.Time{}, hook); err != nil {
 		t.Fatal(err)
 	}
-	if len(woke) != 1 || woke[0].State != DelegationDone || woke[0].Summary != "merged PR 12" || strings.Join(woke[0].Beads, ",") != "b-7" {
+	if len(woke) != 1 || woke[0].State != DelegationDone || woke[0].Summary != "merged PR 12" || strings.Join(woke[0].Tasks, ",") != "b-7" {
 		t.Fatalf("terminal hook calls = %+v, want one", woke)
 	}
 	if st := execStatus(t); st.ActiveDelegations != 0 {
@@ -1124,7 +1124,7 @@ func TestCoordinatorExecRestartAfterPiCrash(t *testing.T) {
 	session := execStatus(t).SessionFile
 
 	// pi dies after its session took the prompt but before it answered.
-	persisted := mustCreateDelegation(t, DelegationRequest{Goal: "CRASH-AFTER the prompt is saved", Bead: "b-2"})
+	persisted := mustCreateDelegation(t, DelegationRequest{Goal: "CRASH-AFTER the prompt is saved", Task: "b-2"})
 	mustEnqueue(t, persisted)
 	if err := run.wait(t); err == nil || !strings.Contains(err.Error(), "pi exited") {
 		t.Fatalf("serve after pi crashed = %v", err)
@@ -1173,7 +1173,7 @@ func TestCoordinatorExecRestartAfterPiCrash(t *testing.T) {
 			notices = append(notices, p)
 		}
 	}
-	if len(notices) != 1 || !strings.Contains(notices[0], routine.ID) || !strings.Contains(notices[0], persisted.ID+" (bead b-2)") {
+	if len(notices) != 1 || !strings.Contains(notices[0], routine.ID) || !strings.Contains(notices[0], persisted.ID+" (task b-2)") {
 		t.Fatalf("recovery notices = %q", notices)
 	}
 
@@ -1260,7 +1260,7 @@ func TestCoordinatorExecReconcilesLeftoverReceipts(t *testing.T) {
 func TestCoordinatorExecFreshSessionSettlesAgainstThePreviousOne(t *testing.T) {
 	h := newExecHarness(t)
 	run := h.start()
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "CRASH-AFTER saved in the old session\nwith a second line", Bead: "b-4"})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "CRASH-AFTER saved in the old session\nwith a second line", Task: "b-4"})
 	mustEnqueue(t, d)
 	if err := run.wait(t); err == nil {
 		t.Fatal("serve survived pi crashing")
@@ -1484,7 +1484,7 @@ func TestCoordinatorExecSupervisorKilledAndRestarted(t *testing.T) {
 	if again, err := startCoordinatorExec(argv, time.Second); err != nil || again.PID != st.PID {
 		t.Fatalf("second start = %+v, %v; want the running supervisor", again, err)
 	}
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "long work HOLD", Bead: "b-3"})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "long work HOLD", Task: "b-3"})
 	mustEnqueue(t, d)
 	execEventually(t, "the delegation runs", func() bool { return delegationState(t, d.ID) == DelegationRunning })
 
@@ -1508,7 +1508,7 @@ func TestCoordinatorExecSupervisorKilledAndRestarted(t *testing.T) {
 	}
 	execEventually(t, "the model hears about the open delegation", func() bool {
 		for _, p := range h.prompts() {
-			if strings.HasPrefix(p, coordinatorExecRecoveryTag) && strings.Contains(p, d.ID+" (bead b-3)") {
+			if strings.HasPrefix(p, coordinatorExecRecoveryTag) && strings.Contains(p, d.ID+" (task b-3)") {
 				return true
 			}
 		}
@@ -1625,7 +1625,7 @@ func TestCoordinatorExecOptionsFor(t *testing.T) {
 	dir := fakeTools(t)
 	fakePiTool(t, dir, piAutoListing, 0)
 	cfg := hostsConfig()
-	cfg.BeadsDir = "/home/u/.beads"
+	cfg.TasksDir = "/home/u/.beads"
 	t.Setenv("HERDR_PANE_ID", "w1:p1")
 	t.Setenv("QUARTERMASTER_BEAD", "b-9")
 	opts, err := coordinatorExecOptionsFor(cfg)
@@ -1647,7 +1647,7 @@ func TestCoordinatorExecOptionsFor(t *testing.T) {
 		}
 	}
 	if strings.Contains(env, "HERDR_PANE_ID=") || strings.Contains(env, "QUARTERMASTER_BEAD=") {
-		t.Errorf("exec env inherited a pane or bead identity")
+		t.Errorf("exec env inherited a pane or task identity")
 	}
 	cfg.Agents = map[string]AgentConfig{"pi": {CoordinatorArgs: []string{"--model", piCoordinatorVirtualModel, "--no-session"}}}
 	if _, err := coordinatorExecOptionsFor(cfg); err == nil || !strings.Contains(err.Error(), "--no-session") {
@@ -1659,15 +1659,15 @@ func TestCoordinatorExecOptionsFor(t *testing.T) {
 }
 
 func TestCoordinatorExecPrompts(t *testing.T) {
-	d := Delegation{ID: "dlg-0123456789ab", Goal: "Land it\nthen report", Bead: "b-1", CreatedBy: "desk", CreatedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)}
+	d := Delegation{ID: "dlg-0123456789ab", Goal: "Land it\nthen report", Task: "b-1", CreatedBy: "desk", CreatedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)}
 	p := coordinatorExecDelegationPrompt(d)
 	head, _, _ := strings.Cut(p, "\n")
 	var meta struct {
 		ID   string `json:"delegation_id"`
-		Bead string `json:"bead"`
+		Task string `json:"bead"` // compat: phase B (#434)
 	}
 	if !strings.HasPrefix(head, coordinatorExecDelegationTag+" ") || json.Unmarshal([]byte(strings.TrimPrefix(head, coordinatorExecDelegationTag+" ")), &meta) != nil ||
-		meta.ID != d.ID || meta.Bead != "b-1" {
+		meta.ID != d.ID || meta.Task != "b-1" {
 		t.Fatalf("delegation header = %q", head)
 	}
 	for _, want := range []string{"Goal:\nLand it\nthen report\n", "--status done", "--status blocked", "--status needs_tj", "needs_me"} {
@@ -1676,7 +1676,7 @@ func TestCoordinatorExecPrompts(t *testing.T) {
 		}
 	}
 	r := coordinatorExecRecoveryPrompt([]Delegation{d, {ID: "dlg-ba9876543210", Goal: "second"}})
-	if !strings.Contains(r, `"delegation_ids":["dlg-0123456789ab","dlg-ba9876543210"]`) || !strings.Contains(r, "- dlg-0123456789ab (bead b-1) [] goal: Land it then report;") ||
+	if !strings.Contains(r, `"delegation_ids":["dlg-0123456789ab","dlg-ba9876543210"]`) || !strings.Contains(r, "- dlg-0123456789ab (task b-1) [] goal: Land it then report;") ||
 		!strings.Contains(r, "- dlg-ba9876543210 [] goal: second;") || !strings.Contains(r, "approves nothing") {
 		t.Fatalf("recovery prompt = %q", r)
 	}
@@ -1742,7 +1742,7 @@ func deadPID(t *testing.T) int {
 func TestCoordinatorExecLateApplyKeepsParked(t *testing.T) {
 	delegationStateDir(t)
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "needs a decision"})
-	if _, err := TransitionDelegation(d.ID, DelegationParked, "asked on the bead", "pi", time.Time{}); err != nil {
+	if _, err := TransitionDelegation(d.ID, DelegationParked, "asked on the task", "pi", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	writeExecReceipt(t, coordinatorExecReceipt{DelegationID: d.ID, State: execReceiptAccepted, Disposition: "started"})
@@ -2012,7 +2012,7 @@ func TestCoordinatorExecWakeupHeaderClocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	dl := now.Add(15 * time.Minute)
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "verify wakeup clocks", Bead: "task-1", Deadline: &dl})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "verify wakeup clocks", Task: "task-1", Deadline: &dl})
 
 	h.start()
 
@@ -2177,11 +2177,11 @@ func TestCoordinatorExecInboxWakeListsDelta(t *testing.T) {
 	at := func(m int) time.Time { return time.Date(2026, 12, 16, 14, m, 0, 0, time.UTC) }
 	cur := func(m int) string { return fmt.Sprintf("%019d", at(m).UnixNano()) }
 	items := []InboxItem{
-		{Event: Event{Bead: "b-old", Kind: EventNeedsYou, Summary: "already woken for", At: at(1)}, File: "f1.json"},
-		{Event: Event{Bead: "b-2", Kind: EventReady, Summary: "PR #12 ready\nto merge", At: at(3)}, File: "f3.json"},
+		{Event: Event{Task: "b-old", Kind: EventNeedsYou, Summary: "already woken for", At: at(1)}, File: "f1.json"},
+		{Event: Event{Task: "b-2", Kind: EventReady, Summary: "PR #12 ready\nto merge", At: at(3)}, File: "f3.json"},
 		{Event: Event{Kind: EventCoordinatorExecDown, Summary: "exec down", At: at(4)}, File: "f4.json"},
-		{Event: Event{Bead: "b-1", Kind: EventNeedsYou, Summary: "which option?", At: at(2)}, File: "f2.json"},
-		{Event: Event{Bead: "b-late", Kind: EventNeedsYou, Summary: "after the cursor", At: at(9)}, File: "f9.json"},
+		{Event: Event{Task: "b-1", Kind: EventNeedsYou, Summary: "which option?", At: at(2)}, File: "f2.json"},
+		{Event: Event{Task: "b-late", Kind: EventNeedsYou, Summary: "after the cursor", At: at(9)}, File: "f9.json"},
 	}
 	got, omitted := coordinatorExecInboxDelta(items, cur(1), cur(5))
 	if omitted != 0 || len(got) != 2 || got[0].File != "f2.json" || got[1].File != "f3.json" {
@@ -2199,11 +2199,11 @@ func TestCoordinatorExecInboxWakeListsDelta(t *testing.T) {
 
 	var many []InboxItem
 	for i := range coordinatorExecInboxLimit + 3 {
-		many = append(many, InboxItem{Event: Event{Bead: fmt.Sprintf("b-%02d", i), Kind: EventNeedsYou, At: at(10).Add(time.Duration(i) * time.Second)}, File: fmt.Sprintf("m%02d.json", i)})
+		many = append(many, InboxItem{Event: Event{Task: fmt.Sprintf("b-%02d", i), Kind: EventNeedsYou, At: at(10).Add(time.Duration(i) * time.Second)}, File: fmt.Sprintf("m%02d.json", i)})
 	}
 	got, omitted = coordinatorExecInboxDelta(many, "", cur(30))
-	if omitted != 3 || len(got) != coordinatorExecInboxLimit || got[0].Bead != "b-03" {
-		t.Fatalf("capped delta = %d items, first %s, +%d", len(got), got[0].Bead, omitted)
+	if omitted != 3 || len(got) != coordinatorExecInboxLimit || got[0].Task != "b-03" {
+		t.Fatalf("capped delta = %d items, first %s, +%d", len(got), got[0].Task, omitted)
 	}
 	if text := coordinatorExecInboxDeltaPrompt(cur(30), got, omitted); !strings.Contains(text, "3 older new items are not listed") {
 		t.Fatalf("capped wake:\n%s", text)
@@ -2226,7 +2226,7 @@ func steerHarness(t *testing.T, env ...string) (*execHarness, func() (steers, cl
 	h.opts.SteerInbox = true
 	at := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
 	h.opts.ReadInbox = func() ([]InboxItem, error) {
-		return []InboxItem{{Event: Event{Bead: "b-9", Kind: EventNeedsYou, Summary: "which option?", At: at}, File: "f9.json"}}, nil
+		return []InboxItem{{Event: Event{Task: "b-9", Kind: EventNeedsYou, Summary: "which option?", At: at}, File: "f9.json"}}, nil
 	}
 	counts := func() (steers, clears, inboxPrompts int) {
 		for _, r := range h.records() {

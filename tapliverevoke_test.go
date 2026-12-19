@@ -264,8 +264,8 @@ func TestTapAuthenticatesBeforeTokenParsing(t *testing.T) {
 			continue
 		}
 		refused++
-		if r.Bead != "" {
-			t.Fatalf("pre-auth refusal journalled a bead: %+v", r)
+		if r.Task != "" {
+			t.Fatalf("pre-auth refusal journalled a task: %+v", r)
 		}
 		for _, h := range hidden {
 			if strings.Contains(r.Text, h) {
@@ -328,12 +328,12 @@ func TestTapInboxPlanLiveRevocation(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Autonomy.Level = 4
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	b := Bead{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply a change"}
-	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Bead: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
+	b := Task{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply a change"}
+	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Task: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
 		{At: now.Add(-time.Minute), Kind: planNeedsMe, Class: 8, Why: "waiting"},
 	}, now)
-	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Bead, error) { return b, nil }}, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{b}, nil },
+	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Task, error) { return b, nil }}, &tapInboxEnv{
+		active: func() ([]Task, error) { return []Task{b}, nil },
 	}, "iphone181")
 	s.now = func() time.Time { return now }
 	spent := tapGuardCountSpends(s)

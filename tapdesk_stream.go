@@ -85,7 +85,7 @@ func (f *deskChangeFrame) add(events []qmpEvent) {
 				f.More = true
 			}
 		}
-		id := ev.Subject.Bead
+		id := ev.Subject.Task
 		if id == "" || !isValidDeskTaskID(id) || slices.Contains(f.Tasks, id) {
 			continue
 		}

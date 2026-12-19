@@ -24,11 +24,11 @@ import (
 //   - Hard wall on self-host WebAuthn: bare session cookie is always refused
 //     with 403; every self-host close requires a fresh, single-use,
 //     session-bound WebAuthn assertion cryptographically bound to the exact
-//     (bead, normalized reason SHA-256) tuple.
-//   - Human-only close path: closes via closeBead with the configured operator
+//     (task, normalized reason SHA-256) tuple.
+//   - Human-only close path: closes via closeTask with the configured operator
 //     identity (--by human equivalent audit note) plus explicit tap/passkey
 //     provenance note, then archives obsolete stale-triage inbox entries for
-//     that bead only.
+//     that task only.
 
 const (
 	tapKindClose            = "close"
@@ -36,7 +36,7 @@ const (
 	deskCloseMaxReasonRunes = 500
 )
 
-// tapCloseEnv supplies the bead close and inbox/snooze cleanup hooks used by
+// tapCloseEnv supplies the task close and inbox/snooze cleanup hooks used by
 // POST /desk/close. Production falls back to liveCloseEnv and live inbox/snooze
 // stores; tests inject deterministic fakes.
 type tapCloseEnv struct {
@@ -47,12 +47,12 @@ type tapCloseEnv struct {
 }
 
 type deskCloseAssertionOptionsRequest struct {
-	Bead   string `json:"bead"`
+	Task   string `json:"bead"` // compat: phase B (#434)
 	Reason string `json:"reason"`
 }
 
 type deskCloseRequest struct {
-	Bead                string                    `json:"bead"`
+	Task                string                    `json:"bead"` // compat: phase B (#434)
 	Reason              string                    `json:"reason"`
 	WebAuthnChallengeID string                    `json:"webauthn_challenge_id,omitempty"`
 	WebAuthnAssertion   *webAuthnAssertionPayload `json:"webauthn_assertion,omitempty"`
@@ -60,7 +60,7 @@ type deskCloseRequest struct {
 
 type deskCloseResponse struct {
 	OK            bool   `json:"ok"`
-	Bead          string `json:"bead"`
+	Task          string `json:"bead"` // compat: phase B (#434)
 	Status        string `json:"status"`
 	Reason        string `json:"reason"`
 	ArchivedInbox int    `json:"archived_inbox,omitempty"`
@@ -69,7 +69,7 @@ type deskCloseResponse struct {
 }
 
 type validatedDeskClose struct {
-	Bead       string
+	Task       string
 	Reason     string
 	ReasonHash string
 	Target     webAuthnApprovalTarget
@@ -94,11 +94,11 @@ func normalizeDeskCloseReason(raw string) (string, int, string) {
 	return normalized, 0, ""
 }
 
-func validateDeskCloseParams(rawBead, rawReason string) (validatedDeskClose, int, string) {
-	if rawBead == layer2Target {
+func validateDeskCloseParams(rawTask, rawReason string) (validatedDeskClose, int, string) {
+	if rawTask == layer2Target {
 		return validatedDeskClose{}, http.StatusForbidden, "Layer 2 coordinator target cannot be closed via /desk/close"
 	}
-	if !isValidDeskAutonomyBeadID(rawBead) {
+	if !isValidDeskAutonomyTaskID(rawTask) {
 		return validatedDeskClose{}, http.StatusBadRequest, "invalid task ID"
 	}
 	reason, status, errMsg := normalizeDeskCloseReason(rawReason)
@@ -107,12 +107,12 @@ func validateDeskCloseParams(rawBead, rawReason string) (validatedDeskClose, int
 	}
 	reasonHash := sha256HexString(reason)
 	return validatedDeskClose{
-		Bead:       rawBead,
+		Task:       rawTask,
 		Reason:     reason,
 		ReasonHash: reasonHash,
 		Target: webAuthnApprovalTarget{
 			Kind:     tapKindClose,
-			Task:     rawBead,
+			Task:     rawTask,
 			Action:   "close",
 			Ref:      "close",
 			TextHash: reasonHash,
@@ -124,7 +124,7 @@ func (s *tapServer) verifySelfHostCloseAssertion(
 	w http.ResponseWriter,
 	r *http.Request,
 	ident tapIdentity,
-	bead string,
+	task string,
 	target webAuthnApprovalTarget,
 	challengeID string,
 	assertion *webAuthnAssertionPayload,
@@ -134,38 +134,38 @@ func (s *tapServer) verifySelfHostCloseAssertion(
 	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, "self-host WebAuthn passkey mode is not active")
+		s.refuseJSON(w, http.StatusForbidden, task, "self-host WebAuthn passkey mode is not active")
 		return tapPasskey{}, false
 	}
 	challengeID = strings.TrimSpace(challengeID)
 	if challengeID == "" || assertion == nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, "a fresh WebAuthn passkey assertion is required for self-host task close")
+		s.refuseJSON(w, http.StatusForbidden, task, "a fresh WebAuthn passkey assertion is required for self-host task close")
 		return tapPasskey{}, false
 	}
 	now := s.now()
 	ch, err := s.consumeWebAuthnChallenge(challengeID, webAuthnPurposeApproval, ident.SessionID, "", &target, now)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	origin, err := s.webAuthnOrigin()
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	rpID, err := s.webAuthnRPID(tapCfg)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	activePasskeys, _, err := loadActiveTapPasskeys()
 	if err != nil || len(activePasskeys) == 0 {
-		s.refuseJSON(w, http.StatusForbidden, bead, "no active operator passkeys enrolled")
+		s.refuseJSON(w, http.StatusForbidden, task, "no active operator passkeys enrolled")
 		return tapPasskey{}, false
 	}
 	pk, err := verifyWebAuthnAssertion(*assertion, activePasskeys, ch.Challenge, rpID, origin, tapCfg.SelfHostWebAuthnRequireUV, now)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	return pk, true
@@ -177,11 +177,11 @@ func (s *tapServer) closeEnvForTap() (closeEnv, func() ([]InboxItem, error), fun
 	archiveInboxFn := inboxDoneFiles
 	clearSnoozeFn := func(id string) error {
 		st := loadSnoozeState()
-		if _, ok := st.Beads[id]; !ok {
+		if _, ok := st.Tasks[id]; !ok {
 			return nil
 		}
 		return mutateSnoozeState(s.now(), func(cur *SnoozeState) error {
-			delete(cur.Beads, id)
+			delete(cur.Tasks, id)
 			return nil
 		})
 	}
@@ -203,13 +203,13 @@ func (s *tapServer) closeEnvForTap() (closeEnv, func() ([]InboxItem, error), fun
 		env.now = s.now
 	}
 	if env.enforce == nil {
-		env.enforce = func(b Bead, by string) (string, error) { return s.fullCfg.enforce(b, "close", by) }
+		env.enforce = func(b Task, by string) (string, error) { return s.fullCfg.enforce(b, "close", by) }
 	}
 	return env, readInboxFn, archiveInboxFn, clearSnoozeFn
 }
 
 // handleInboxDeskCloseAssertionOptions mints a fresh single-use WebAuthn
-// approval challenge bound to the exact requested (bead, reason) close tuple.
+// approval challenge bound to the exact requested (task, reason) close tuple.
 func (s *tapServer) handleInboxDeskCloseAssertionOptions(w http.ResponseWriter, r *http.Request) {
 	ident, ok := s.requireDeskAuth(w, r, true)
 	if !ok {
@@ -235,17 +235,17 @@ func (s *tapServer) handleInboxDeskCloseAssertionOptions(w http.ResponseWriter, 
 		s.refuseJSON(w, http.StatusBadRequest, "", "invalid close assertion options payload")
 		return
 	}
-	parsed, status, errMsg := validateDeskCloseParams(req.Bead, req.Reason)
+	parsed, status, errMsg := validateDeskCloseParams(req.Task, req.Reason)
 	if errMsg != "" {
-		safeBead := ""
-		if isValidDeskAutonomyBeadID(req.Bead) {
-			safeBead = req.Bead
+		safeTask := ""
+		if isValidDeskAutonomyTaskID(req.Task) {
+			safeTask = req.Task
 		}
-		s.refuseJSON(w, status, safeBead, errMsg)
+		s.refuseJSON(w, status, safeTask, errMsg)
 		return
 	}
 	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
-		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, reason)
+		s.refuseJSON(w, http.StatusForbidden, parsed.Task, reason)
 		return
 	}
 	if !s.selfHostNeedsAssertion(ident, true) {
@@ -254,22 +254,22 @@ func (s *tapServer) handleInboxDeskCloseAssertionOptions(w http.ResponseWriter, 
 	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
-		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, "self-host WebAuthn mode is not active")
+		s.refuseJSON(w, http.StatusForbidden, parsed.Task, "self-host WebAuthn mode is not active")
 		return
 	}
 	activePasskeys, _, err := loadActiveTapPasskeys()
 	if err != nil || len(activePasskeys) == 0 {
-		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, "no active operator passkeys are enrolled")
+		s.refuseJSON(w, http.StatusForbidden, parsed.Task, "no active operator passkeys are enrolled")
 		return
 	}
 	rpID, err := s.webAuthnRPID(tapCfg)
 	if err != nil {
-		s.refuseJSON(w, http.StatusInternalServerError, parsed.Bead, err.Error())
+		s.refuseJSON(w, http.StatusInternalServerError, parsed.Task, err.Error())
 		return
 	}
 	ch, err := s.mintWebAuthnChallenge(webAuthnPurposeApproval, ident.SessionID, "", &parsed.Target, s.now())
 	if err != nil {
-		s.refuseJSON(w, http.StatusInternalServerError, parsed.Bead, "could not mint close approval challenge")
+		s.refuseJSON(w, http.StatusInternalServerError, parsed.Task, "could not mint close approval challenge")
 		return
 	}
 	writeWebAuthnJSON(w, http.StatusOK, map[string]any{
@@ -284,15 +284,15 @@ func (s *tapServer) handleInboxDeskCloseAssertionOptions(w http.ResponseWriter, 
 	})
 }
 
-func obsoleteInboxFilesForClosedBead(items []InboxItem, closedBead Bead) []string {
-	if closedBead.ID == "" || len(items) == 0 {
+func obsoleteInboxFilesForClosedTask(items []InboxItem, closedTask Task) []string {
+	if closedTask.ID == "" || len(items) == 0 {
 		return nil
 	}
-	closedBead.Status = StatusClosed
-	active := map[string]Thread{closedBead.ID: {Bead: closedBead}}
+	closedTask.Status = StatusClosed
+	active := map[string]Thread{closedTask.ID: {Task: closedTask}}
 	var files []string
 	for _, it := range items {
-		if it.Bead != closedBead.ID || it.File == "" {
+		if it.Task != closedTask.ID || it.File == "" {
 			continue
 		}
 		if it.Kind == EventLikelyStale || inboxObsolete(it, active) {
@@ -325,24 +325,24 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 		s.refuseJSON(w, http.StatusBadRequest, "", "invalid close payload: "+err.Error())
 		return
 	}
-	parsed, status, errMsg := validateDeskCloseParams(req.Bead, req.Reason)
+	parsed, status, errMsg := validateDeskCloseParams(req.Task, req.Reason)
 	if errMsg != "" {
-		safeBead := ""
-		if isValidDeskAutonomyBeadID(req.Bead) {
-			safeBead = req.Bead
+		safeTask := ""
+		if isValidDeskAutonomyTaskID(req.Task) {
+			safeTask = req.Task
 		}
-		s.refuseJSON(w, status, safeBead, errMsg)
+		s.refuseJSON(w, status, safeTask, errMsg)
 		return
 	}
 	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
-		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, reason)
+		s.refuseJSON(w, http.StatusForbidden, parsed.Task, reason)
 		return
 	}
 
 	var approvedBy *tapPasskey
 	supplied := req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil
 	if s.selfHostMustVerify(ident, func() bool { return true }, supplied) {
-		pk, assertOK := s.verifySelfHostCloseAssertion(w, r, ident, parsed.Bead, parsed.Target, req.WebAuthnChallengeID, req.WebAuthnAssertion)
+		pk, assertOK := s.verifySelfHostCloseAssertion(w, r, ident, parsed.Task, parsed.Target, req.WebAuthnChallengeID, req.WebAuthnAssertion)
 		if !assertOK {
 			return
 		}
@@ -353,20 +353,20 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 	defer s.mu.Unlock()
 
 	cEnv, readInboxFn, archiveInboxFn, clearSnoozeFn := s.closeEnvForTap()
-	b, err := cEnv.show(parsed.Bead)
+	b, err := cEnv.show(parsed.Task)
 	if err != nil {
-		s.refuseJSON(w, http.StatusNotFound, parsed.Bead, "task not found: "+parsed.Bead)
+		s.refuseJSON(w, http.StatusNotFound, parsed.Task, "task not found: "+parsed.Task)
 		return
 	}
 	if b.Status == StatusClosed {
-		s.refuseJSON(w, http.StatusConflict, parsed.Bead, parsed.Bead+" is already closed")
+		s.refuseJSON(w, http.StatusConflict, parsed.Task, parsed.Task+" is already closed")
 		return
 	}
 
 	operator := s.fullCfg.operatorName()
 	via := formatTapVia(ident, approvedBy)
 	var closeOut bytes.Buffer
-	if err := closeBead(s.fullCfg, cEnv, parsed.Bead, parsed.Reason, operator, &closeOut); err != nil {
+	if err := closeTask(s.fullCfg, cEnv, parsed.Task, parsed.Reason, operator, &closeOut); err != nil {
 		lower := strings.ToLower(err.Error())
 		httpCode := http.StatusInternalServerError
 		switch {
@@ -378,14 +378,14 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 		case strings.Contains(lower, "not found"):
 			httpCode = http.StatusNotFound
 		}
-		s.refuseJSON(w, httpCode, parsed.Bead, "could not close task: "+err.Error())
+		s.refuseJSON(w, httpCode, parsed.Task, "could not close task: "+err.Error())
 		return
 	}
 
 	var warnings []string
 	if cEnv.note != nil {
 		auditNote := fmt.Sprintf("CLOSED [%s] via %s — %s", operator, via, parsed.Reason)
-		if nerr := cEnv.note(parsed.Bead, auditNote); nerr != nil {
+		if nerr := cEnv.note(parsed.Task, auditNote); nerr != nil {
 			warnings = append(warnings, "provenance audit note failed: "+nerr.Error())
 		}
 	}
@@ -395,7 +395,7 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 		items, ierr := readInboxFn()
 		if ierr != nil {
 			warnings = append(warnings, "inbox cleanup read failed: "+ierr.Error())
-		} else if files := obsoleteInboxFilesForClosedBead(items, b); len(files) > 0 {
+		} else if files := obsoleteInboxFilesForClosedTask(items, b); len(files) > 0 {
 			n, aerr := archiveInboxFn(files)
 			archived = n
 			if aerr != nil {
@@ -404,16 +404,16 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if clearSnoozeFn != nil {
-		if serr := clearSnoozeFn(parsed.Bead); serr != nil {
+		if serr := clearSnoozeFn(parsed.Task); serr != nil {
 			warnings = append(warnings, "snooze cleanup failed: "+serr.Error())
 		}
 	}
 
 	s.invalidateInboxCache()
-	msg := fmt.Sprintf("Closed %s as %s via %s.", parsed.Bead, operator, via)
+	msg := fmt.Sprintf("Closed %s as %s via %s.", parsed.Task, operator, via)
 	resp := deskCloseResponse{
 		OK:            true,
-		Bead:          parsed.Bead,
+		Task:          parsed.Task,
 		Status:        StatusClosed,
 		Reason:        parsed.Reason,
 		ArchivedInbox: archived,

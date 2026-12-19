@@ -256,7 +256,7 @@ type WorkAuthorization struct {
 // WorkEffectEvidence holds structured non-prose target state recorded with a
 // succeeded effect slot.
 type WorkEffectEvidence struct {
-	BeadStatus string `json:"bead_status,omitempty"`
+	TaskStatus string `json:"bead_status,omitempty"` // compat: phase B (#434)
 	PRState    string `json:"pr_state,omitempty"`
 	Checks     string `json:"checks,omitempty"`
 	Head       string `json:"head,omitempty"`
@@ -338,7 +338,7 @@ type WorkCloseProof struct {
 	CleanHoldsAndObligations string                    `json:"clean_holds_and_obligations"`
 	Verifier                 string                    `json:"verifier"`
 	MissingProof             []string                  `json:"missing_proof"`
-	BeadIncarnation          int                       `json:"bead_incarnation,omitempty"`
+	TaskIncarnation          int                       `json:"bead_incarnation,omitempty"` // compat: phase B (#434)
 	CriteriaRev              int                       `json:"criteria_rev,omitempty"`
 	CriteriaDigest           string                    `json:"criteria_digest,omitempty"`
 	VerifierDetail           *WorkCloseVerifierDetail  `json:"verifier_detail,omitempty"`
@@ -352,7 +352,7 @@ type WorkResultEnvelope struct {
 	Provenance     string            `json:"provenance"`
 	Revision       int               `json:"revision"`
 	Summary        string            `json:"summary,omitempty"`
-	Beads          []string          `json:"beads,omitempty"`
+	Tasks          []string          `json:"beads,omitempty"` // compat: phase B (#434)
 	Changes        []RunChange       `json:"changes,omitempty"`
 	Artifacts      []RunArtifact     `json:"artifacts,omitempty"`
 	OpenDecisions  []string          `json:"open_decisions,omitempty"`
@@ -392,7 +392,7 @@ type WorkRunEnvelope struct {
 	State               string              `json:"state"`
 	Terminal            bool                `json:"terminal"`
 	Canceled            bool                `json:"canceled"`
-	Bead                string              `json:"bead,omitempty"`
+	Task                string              `json:"bead,omitempty"` // compat: phase B (#434)
 	Wait                *WorkWait           `json:"wait"`
 	Obligations         []WorkObligation    `json:"obligations"`
 	Authorization       WorkAuthorization   `json:"authorization"`
@@ -438,7 +438,7 @@ type WorkRunOptions struct {
 	Now                 time.Time
 	InstallationLineage string
 	Projection          WorkProjectionMode
-	BeadScope           string
+	TaskScope           string
 	InboxURL            string
 	Diagnostic          bool
 }
@@ -448,7 +448,7 @@ type WorkRunListFilter struct {
 	Kind       string
 	State      string
 	ActiveOnly bool
-	Bead       string
+	Task       string
 	Limit      int
 }
 
@@ -971,9 +971,9 @@ func ListRuns(filter WorkRunListFilter, opts WorkRunOptions) (WorkRunListEnvelop
 	if len(diags) > 0 {
 		sortWorkDiagnostics(diags)
 		if !opts.Diagnostic {
-			return WorkRunListEnvelope{}, newWorkCorruptListError(storeName, diags, opts.BeadScope != "")
+			return WorkRunListEnvelope{}, newWorkCorruptListError(storeName, diags, opts.TaskScope != "")
 		}
-		if opts.BeadScope != "" {
+		if opts.TaskScope != "" {
 			diags = collapseScopedDiagnostics(storeName)
 		}
 	}
@@ -982,10 +982,10 @@ func ListRuns(filter WorkRunListFilter, opts WorkRunOptions) (WorkRunListEnvelop
 	// never affect counts or ordering.
 	filtered := runs[:0]
 	for _, r := range runs {
-		if opts.BeadScope != "" && r.Bead != opts.BeadScope {
+		if opts.TaskScope != "" && r.Task != opts.TaskScope {
 			continue
 		}
-		if filter.Bead != "" && r.Bead != filter.Bead {
+		if filter.Task != "" && r.Task != filter.Task {
 			continue
 		}
 		if filter.State != "" && r.State != filter.State {
@@ -1069,7 +1069,7 @@ func getRunByRef(ref WorkRunRef, opts WorkRunOptions) (WorkRunEnvelope, error) {
 		}
 		return WorkRunEnvelope{}, err
 	}
-	if opts.BeadScope != "" && env.Bead != opts.BeadScope {
+	if opts.TaskScope != "" && env.Task != opts.TaskScope {
 		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 	}
 	return env, nil
@@ -1090,9 +1090,9 @@ func validateWorkRunOptions(opts *WorkRunOptions) error {
 		return qmpErr(qmpInvalidRequest, map[string]any{"field": "projection"},
 			"unknown projection mode %q (want local, minimal, or agent)", opts.Projection)
 	}
-	if opts.BeadScope != "" && !beadName.MatchString(opts.BeadScope) {
-		return qmpErr(qmpInvalidRequest, map[string]any{"field": "bead_scope"},
-			"invalid bead scope %q", opts.BeadScope)
+	if opts.TaskScope != "" && !taskName.MatchString(opts.TaskScope) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskScope},
+			"invalid task scope %q", opts.TaskScope)
 	}
 	if opts.InboxURL != "" {
 		if err := validateWorkInboxURL(opts.InboxURL); err != nil {
@@ -1111,9 +1111,9 @@ func validateWorkRunListFilter(f WorkRunListFilter) error {
 		return qmpErr(qmpInvalidRequest, map[string]any{"field": "state"},
 			"invalid run state filter %q", f.State)
 	}
-	if f.Bead != "" && !beadName.MatchString(f.Bead) {
-		return qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"},
-			"invalid bead filter %q", f.Bead)
+	if f.Task != "" && !taskName.MatchString(f.Task) {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
+			"invalid task filter %q", f.Task)
 	}
 	if f.Limit < 0 {
 		return qmpErr(qmpInvalidRequest, map[string]any{"field": "limit"},
@@ -1381,7 +1381,7 @@ func listDelegationRunsStrict(stateRoot, lineage string, opts WorkRunOptions, no
 				diags = append(diags, ce.Diagnostics...)
 				continue
 			}
-			// A valid spec whose bead lies outside BeadScope is filtered before
+			// A valid spec whose task lies outside TaskScope is filtered before
 			// reading events (readDelegationRunStrict returns qmpNotFound).
 			if qe, ok := asQMPError(rerr); ok && qe.Code == qmpNotFound {
 				continue
@@ -1415,8 +1415,8 @@ func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, o
 		if strings.TrimSpace(spec.Goal) == "" {
 			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_goal", "spec.json goal is empty")
 		}
-		if spec.Bead != "" && !beadName.MatchString(spec.Bead) {
-			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_bead", "spec.json bead id is invalid")
+		if spec.Task != "" && !taskName.MatchString(spec.Task) {
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, compatInvalidSpecTask, "spec.json task id is invalid")
 		}
 		if spec.Key != "" && (!delegationKeyRE.MatchString(spec.Key) || strings.Contains(spec.Key, "..")) {
 			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_key", "spec.json idempotency key is invalid")
@@ -1424,7 +1424,7 @@ func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, o
 		if spec.CreatedAt.IsZero() {
 			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "missing_created_at", "spec.json created_at is zero")
 		}
-		if opts.BeadScope != "" && spec.Bead != opts.BeadScope {
+		if opts.TaskScope != "" && spec.Task != opts.TaskScope {
 			return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 		}
 		if len(events) == 0 {
@@ -1439,13 +1439,13 @@ func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, o
 			return WorkRunEnvelope{}, ferr
 		}
 		var holds []string
-		if spec.Bead != "" {
-			hold, hasHold, herr := readHoldStrict(stateRoot, spec.Bead, ref.CanonicalID, ref.NativeID)
+		if spec.Task != "" {
+			hold, hasHold, herr := readHoldStrict(stateRoot, spec.Task, ref.CanonicalID, ref.NativeID)
 			if herr != nil {
 				return WorkRunEnvelope{}, herr
 			}
-			if hasHold && hold.Bead == spec.Bead {
-				holds = []string{"hold:" + spec.Bead}
+			if hasHold && hold.Task == spec.Task {
+				holds = []string{"hold:" + spec.Task}
 			}
 		}
 		if holds == nil {
@@ -1503,8 +1503,8 @@ func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, o
 	if strings.TrimSpace(spec.Goal) == "" {
 		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_goal", "spec.json goal is empty")
 	}
-	if spec.Bead != "" && !beadName.MatchString(spec.Bead) {
-		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_bead", "spec.json bead id is invalid")
+	if spec.Task != "" && !taskName.MatchString(spec.Task) {
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, compatInvalidSpecTask, "spec.json task id is invalid")
 	}
 	if spec.Key != "" && (!delegationKeyRE.MatchString(spec.Key) || strings.Contains(spec.Key, "..")) {
 		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_key", "spec.json idempotency key is invalid")
@@ -1513,9 +1513,9 @@ func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, o
 		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "missing_created_at", "spec.json created_at is zero")
 	}
 
-	// Enforce BeadScope before reading foreign events/holds so out-of-scope runs
+	// Enforce TaskScope before reading foreign events/holds so out-of-scope runs
 	// never leak corruption or existence.
-	if opts.BeadScope != "" && spec.Bead != opts.BeadScope {
+	if opts.TaskScope != "" && spec.Task != opts.TaskScope {
 		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 	}
 
@@ -1540,13 +1540,13 @@ func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, o
 	}
 
 	var holds []string
-	if spec.Bead != "" {
-		hold, hasHold, herr := readHoldStrict(stateRoot, spec.Bead, ref.CanonicalID, ref.NativeID)
+	if spec.Task != "" {
+		hold, hasHold, herr := readHoldStrict(stateRoot, spec.Task, ref.CanonicalID, ref.NativeID)
 		if herr != nil {
 			return WorkRunEnvelope{}, herr
 		}
-		if hasHold && hold.Bead == spec.Bead {
-			holds = []string{"hold:" + spec.Bead}
+		if hasHold && hold.Task == spec.Task {
+			holds = []string{"hold:" + spec.Task}
 		}
 	}
 	if holds == nil {
@@ -1561,7 +1561,7 @@ type foldedDelegationStrict struct {
 	terminal   bool
 	canceled   bool
 	summary    string
-	beads      []string
+	tasks      []string
 	errText    string
 	result     *RunResult
 	revision   int
@@ -1625,8 +1625,8 @@ func foldDelegationEventsStrict(spec DelegationSpec, raw []byte, runID string) (
 			if e.Summary != "" {
 				out.summary = e.Summary
 			}
-			if len(e.Beads) > 0 {
-				out.beads = slices.Clone(e.Beads)
+			if len(e.Tasks) > 0 {
+				out.tasks = slices.Clone(e.Tasks)
 			}
 			out.errText = e.Error
 			if delegationTerminal(e.State) {
@@ -1659,7 +1659,7 @@ func foldDelegationEventsStrict(spec DelegationSpec, raw []byte, runID string) (
 		r := cloneRunResult(e.Result)
 		out.result = r
 		out.summary = r.Summary
-		out.beads = slices.Clone(r.Beads)
+		out.tasks = slices.Clone(r.Tasks)
 		out.errText = r.Error
 		out.revision++
 		out.updatedAt = e.At.UTC()
@@ -1714,7 +1714,7 @@ func projectDelegationEnvelope(
 			Revision:   f.revision,
 		}
 		if f.result != nil {
-			res.Beads = slices.Clone(f.result.Beads)
+			res.Tasks = slices.Clone(f.result.Tasks)
 			res.OpenDecisions = redactions.scrubTextSlice(f.result.OpenDecisions)
 			res.NothingChanged = f.result.NothingChanged
 			res.Verified = redactions.scrubVerified(f.result.Verified)
@@ -1724,7 +1724,7 @@ func projectDelegationEnvelope(
 			res.Changes = redactions.scrubChanges(f.result.Changes)
 			res.Artifacts = redactions.scrubArtifacts(f.result.Artifacts)
 		} else {
-			res.Beads = slices.Clone(f.beads)
+			res.Tasks = slices.Clone(f.tasks)
 			res.Summary = redactions.scrubText(f.summary)
 			res.Error = redactions.scrubText(f.errText)
 		}
@@ -1752,7 +1752,7 @@ func projectDelegationEnvelope(
 		State:               f.state,
 		Terminal:            f.terminal,
 		Canceled:            f.canceled,
-		Bead:                spec.Bead,
+		Task:                spec.Task,
 		Wait:                wait,
 		Obligations:         []WorkObligation{},
 		Authorization: WorkAuthorization{
@@ -1934,7 +1934,7 @@ func readJobRunStrict(stateRoot string, ref WorkRunRef, lineage string, opts Wor
 		if derr != nil || wantDigest != ref.NativeID {
 			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "spec_digest_mismatch", "job.json canonical digest does not match id")
 		}
-		if opts.BeadScope != "" && beadName.MatchString(spec.Request.Target) && spec.Request.Target != opts.BeadScope {
+		if opts.TaskScope != "" && taskName.MatchString(spec.Request.Target) && spec.Request.Target != opts.TaskScope {
 			return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 		}
 		evs, cerr := storeConvert[[]jobEvent](sEvs)
@@ -1949,14 +1949,14 @@ func readJobRunStrict(stateRoot string, ref WorkRunRef, lineage string, opts Wor
 		if ferr != nil {
 			return WorkRunEnvelope{}, ferr
 		}
-		if opts.BeadScope != "" && folded.bead != opts.BeadScope {
+		if opts.TaskScope != "" && folded.task != opts.TaskScope {
 			return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 		}
 		var holdRec jobHoldRecord
 		hasHold := false
-		if folded.bead != "" && folded.bead != "-" && beadName.MatchString(folded.bead) {
+		if folded.task != "" && folded.task != "-" && taskName.MatchString(folded.task) {
 			var herr error
-			holdRec, hasHold, herr = readHoldStrict(stateRoot, folded.bead, ref.CanonicalID, ref.NativeID)
+			holdRec, hasHold, herr = readHoldStrict(stateRoot, folded.task, ref.CanonicalID, ref.NativeID)
 			if herr != nil {
 				return WorkRunEnvelope{}, herr
 			}
@@ -2027,9 +2027,9 @@ func readJobRunStrict(stateRoot string, ref WorkRunRef, lineage string, opts Wor
 		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json", 0, "spec_digest_mismatch", "job.json canonical digest does not match id")
 	}
 
-	// If target is an explicit bead outside BeadScope, fail uniform not_found
+	// If target is an explicit task outside TaskScope, fail uniform not_found
 	// before reading foreign events/holds.
-	if opts.BeadScope != "" && beadName.MatchString(spec.Request.Target) && spec.Request.Target != opts.BeadScope {
+	if opts.TaskScope != "" && taskName.MatchString(spec.Request.Target) && spec.Request.Target != opts.TaskScope {
 		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 	}
 
@@ -2052,15 +2052,15 @@ func readJobRunStrict(stateRoot string, ref WorkRunRef, lineage string, opts Wor
 	if err != nil {
 		return WorkRunEnvelope{}, err
 	}
-	if opts.BeadScope != "" && folded.bead != opts.BeadScope {
+	if opts.TaskScope != "" && folded.task != opts.TaskScope {
 		return WorkRunEnvelope{}, qmpErr(qmpNotFound, nil, "run %s not found", ref.CanonicalID)
 	}
 
 	var holdRec jobHoldRecord
 	hasHold := false
-	if folded.bead != "" && folded.bead != "-" && beadName.MatchString(folded.bead) {
+	if folded.task != "" && folded.task != "-" && taskName.MatchString(folded.task) {
 		var herr error
-		holdRec, hasHold, herr = readHoldStrict(stateRoot, folded.bead, ref.CanonicalID, ref.NativeID)
+		holdRec, hasHold, herr = readHoldStrict(stateRoot, folded.task, ref.CanonicalID, ref.NativeID)
 		if herr != nil {
 			return WorkRunEnvelope{}, herr
 		}
@@ -2073,8 +2073,8 @@ type foldedJobStrict struct {
 	state          string
 	terminal       bool
 	canceled       bool
-	bead           string
-	beadStatus     string
+	task           string
+	taskStatus     string
 	pr             string
 	prState        string
 	checks         string
@@ -2124,8 +2124,8 @@ func foldJobEventsStrict(spec JobSpec, raw []byte, runID string) (foldedJobStric
 		effectiveBy: spec.Request.By,
 		updatedAt:   spec.CreatedAt.UTC(),
 	}
-	if beadName.MatchString(spec.Request.Target) {
-		out.bead = spec.Request.Target
+	if taskName.MatchString(spec.Request.Target) {
+		out.task = spec.Request.Target
 	}
 
 	seenQueued := false
@@ -2256,11 +2256,11 @@ func foldJobEventsStrict(spec JobSpec, raw []byte, runID string) (foldedJobStric
 		}
 
 		out.updatedAt = e.At.UTC()
-		if e.Bead != "" {
-			out.bead = e.Bead
+		if e.Task != "" {
+			out.task = e.Task
 		}
-		if e.BeadStatus != "" {
-			out.beadStatus = e.BeadStatus
+		if e.TaskStatus != "" {
+			out.taskStatus = e.TaskStatus
 		}
 		if e.PR != "" {
 			out.pr = e.PR
@@ -2301,20 +2301,20 @@ func foldJobEventsStrict(spec JobSpec, raw []byte, runID string) (foldedJobStric
 	return out, nil
 }
 
-func readHoldStrict(stateRoot, bead, runID, nativeID string) (jobHoldRecord, bool, error) {
+func readHoldStrict(stateRoot, task, runID, nativeID string) (jobHoldRecord, bool, error) {
 	if rt, pg, err := openWorkRuntimePG(stateRoot); err != nil {
-		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+bead+".json", 0, "corrupt_hold_record", "postgres hold store unavailable")
+		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+task+".json", 0, "corrupt_hold_record", "postgres hold store unavailable")
 	} else if pg {
-		sh, found, herr := rt.runs.GetTaskHold(context.Background(), bead)
+		sh, found, herr := rt.runs.GetTaskHold(context.Background(), task)
 		if herr != nil {
-			return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+bead+".json", 0, "corrupt_hold_record", "hold record could not be read safely")
+			return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+task+".json", 0, "corrupt_hold_record", "hold record could not be read safely")
 		}
 		if !found {
 			return jobHoldRecord{}, false, nil
 		}
 		rec, cerr := storeConvert[jobHoldRecord](sh)
-		if cerr != nil || rec.Bead != bead {
-			return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+bead+".json", 0, "corrupt_hold_record", "hold record failed validation")
+		if cerr != nil || rec.Task != task {
+			return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds/"+task+".json", 0, "corrupt_hold_record", "hold record failed validation")
 		}
 		return rec, true, nil
 	}
@@ -2337,8 +2337,8 @@ func readHoldStrict(stateRoot, bead, runID, nativeID string) (jobHoldRecord, boo
 	if lerr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, "holds", 0, "corrupt_hold_record", "jobs/holds is unreadable or not a directory")
 	}
-	relFile := "holds/" + bead + ".json"
-	b, exists, err := readRegularFileStrict(filepath.Join(holdsDir, bead+".json"), workRunMaxSpecBytes, WorkRunStoreJobs, runID, nativeID, relFile)
+	relFile := "holds/" + task + ".json"
+	b, exists, err := readRegularFileStrict(filepath.Join(holdsDir, task+".json"), workRunMaxSpecBytes, WorkRunStoreJobs, runID, nativeID, relFile)
 	if err != nil {
 		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, relFile, 0, "corrupt_hold_record", "hold record could not be read safely")
 	}
@@ -2350,7 +2350,7 @@ func readHoldStrict(stateRoot, bead, runID, nativeID string) (jobHoldRecord, boo
 		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, relFile, 0, "corrupt_hold_record", "hold record is not valid UTF-8 JSON")
 	}
 	var rec jobHoldRecord
-	if err := json.Unmarshal(trimmed, &rec); err != nil || rec.Bead != bead {
+	if err := json.Unmarshal(trimmed, &rec); err != nil || rec.Task != task {
 		return jobHoldRecord{}, false, newWorkCorruptError(WorkRunStoreJobs, runID, nativeID, relFile, 0, "corrupt_hold_record", "hold record failed validation")
 	}
 	return rec, true, nil
@@ -2363,11 +2363,11 @@ func jobEffectKind(verb string) string {
 	case JobVerbDispatch:
 		return "worker.dispatch"
 	case JobVerbClose:
-		return "bead.close"
+		return compatOpTaskClose
 	case JobVerbHold:
-		return "bead.hold"
+		return compatOpTaskHold
 	case JobVerbResume:
-		return "bead.resume"
+		return compatOpTaskResume
 	case JobVerbStop:
 		return "worker.stop"
 	case JobVerbAnswer:
@@ -2382,7 +2382,7 @@ func jobEffectKind(verb string) string {
 func projectJobEffectSlot(spec JobSpec, f foldedJobStrict, redactions *redactionTracker) WorkEffectSlot {
 	target := f.pr
 	if target == "" {
-		target = f.bead
+		target = f.task
 	}
 	if target == "" {
 		target = spec.Request.Target
@@ -2427,9 +2427,9 @@ func projectJobEffectSlot(spec JobSpec, f foldedJobStrict, redactions *redaction
 	switch f.lastOutcome {
 	case resultOK:
 		slot.State = WorkEffectSucceeded
-		if f.beadStatus != "" || f.prState != "" || f.checks != "" || f.head != "" {
+		if f.taskStatus != "" || f.prState != "" || f.checks != "" || f.head != "" {
 			slot.Evidence = &WorkEffectEvidence{
-				BeadStatus: f.beadStatus,
+				TaskStatus: f.taskStatus,
 				PRState:    f.prState,
 				Checks:     f.checks,
 				Head:       f.head,
@@ -2564,7 +2564,7 @@ func projectJobAuthorization(spec JobSpec, f foldedJobStrict, holds []string, pr
 	return auth
 }
 
-func projectCloseProof(hasHold bool, bead string) *WorkCloseProof {
+func projectCloseProof(hasHold bool, task string) *WorkCloseProof {
 	cleanHolds := WorkProofUnknown
 	missing := []string{
 		"own_completed_pr",
@@ -2574,7 +2574,7 @@ func projectCloseProof(hasHold bool, bead string) *WorkCloseProof {
 	}
 	if hasHold {
 		cleanHolds = WorkProofUnproven
-		missing = append(missing, "pending_hold:"+bead)
+		missing = append(missing, "pending_hold:"+task)
 	}
 	return &WorkCloseProof{
 		OwnCompletedPR:           WorkProofUnknown,
@@ -2600,7 +2600,7 @@ func projectJobEnvelope(
 
 	holds := []string{}
 	if hasHold {
-		holds = []string{"hold:" + holdRec.Bead}
+		holds = []string{"hold:" + holdRec.Task}
 	}
 
 	var wait *WorkWait
@@ -2633,7 +2633,7 @@ func projectJobEnvelope(
 
 	var closeProof *WorkCloseProof
 	if spec.Request.Verb == JobVerbClose {
-		closeProof = projectCloseProof(hasHold, f.bead)
+		closeProof = projectCloseProof(hasHold, f.task)
 	}
 
 	var result *WorkResultEnvelope
@@ -2644,8 +2644,8 @@ func projectJobEnvelope(
 			Revision:   1,
 			Summary:    redactions.scrubText(f.summary),
 		}
-		if f.bead != "" && f.bead != "-" {
-			res.Beads = []string{f.bead}
+		if f.task != "" && f.task != "-" {
+			res.Tasks = []string{f.task}
 		}
 		if f.state != JobStateDone {
 			res.Error = redactions.scrubText(f.why)
@@ -2654,9 +2654,9 @@ func projectJobEnvelope(
 		result = res
 	}
 
-	bead := f.bead
-	if bead == "-" {
-		bead = ""
+	task := f.task
+	if task == "-" {
+		task = ""
 	}
 	createdAt := spec.CreatedAt.UTC()
 	updatedAt := f.updatedAt.UTC()
@@ -2679,7 +2679,7 @@ func projectJobEnvelope(
 		State:               f.state,
 		Terminal:            f.terminal,
 		Canceled:            f.canceled,
-		Bead:                bead,
+		Task:                task,
 		Wait:                wait,
 		Obligations:         []WorkObligation{},
 		Authorization:       projectJobAuthorization(spec, f, holds, opts.Projection),

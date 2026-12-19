@@ -25,15 +25,15 @@ import (
 // cache sentinels.
 //
 // Panes become eligible under two configurable windows ([reaper]):
-//   - finished_grace (default 10m): closed beads, merged PRs (with no open or
+//   - finished_grace (default 10m): closed tasks, merged PRs (with no open or
 //     unmerged replacement PR, open children, rolling-out label, or human
 //     wait), completed reviewer/verifier roles, and superseded review
-//     helper beads.
+//     helper tasks.
 //   - idle_ttl (default 30m): open worker panes sitting affirmatively at rest
-//     (idle/done) on needs_me, blocked, or idle in_progress/open beads, with
+//     (idle/done) on needs_me, blocked, or idle in_progress/open tasks, with
 //     per-category toggles in [reaper].
 //
-// Closing a pane only ends the terminal: worktrees, branches, bead state, and
+// Closing a pane only ends the terminal: worktrees, branches, task state, and
 // on-disk agent session transcripts (Pi, Claude, Codex, Muse, agy) stay on
 // disk untouched so on-demand `quartermaster resume` continues seamlessly.
 // Actively working panes, blocked terminal prompts, live pi control-socket
@@ -55,7 +55,7 @@ const (
 	minKeyringSentinelStaleAge = defaultReaperSidecarInterval
 )
 
-// paneReapMark records when a bead's pane became reap-eligible and why.
+// paneReapMark records when a task's pane became reap-eligible and why.
 // Marks persist in the ticker state so grace and idle-TTL windows survive a
 // ticker restart. Pane and Host bind eligibility to the exact pane that earned
 // it (and Seq binds idle marks to one at-rest state_change_seq): a replacement
@@ -73,7 +73,7 @@ type paneReapMark struct {
 func (m paneReapMark) isIdle() bool { return m.Class == paneReapClassIdle }
 
 type paneReapAction struct {
-	Bead   string
+	Task   string
 	Pane   string
 	Host   string
 	Reason string
@@ -81,7 +81,7 @@ type paneReapAction struct {
 	Seq    int64
 }
 
-// paneReapGate throttles periodic closed-bead and sidecar sweeps in memory
+// paneReapGate throttles periodic closed-task and sidecar sweeps in memory
 // without mutating TickerState on steady-state ticks.
 type paneReapGate struct {
 	mu               sync.Mutex
@@ -152,7 +152,7 @@ type paneReapEnv struct {
 	observe         func() ([]Agent, bool, error)
 	closePane       func(host, pane string) error
 	hasLiveAsk      func(a *Agent) bool
-	listClosed      func() ([]Bead, error)
+	listClosed      func() ([]Task, error)
 	listReviewLoops func() ([]ReviewLoopState, error)
 	loadReviewLoop  func(id string) (ReviewLoopState, bool, error)
 	selfPaneID      func() string
@@ -254,7 +254,7 @@ func planPaneReapsWithTTL(marks map[string]paneReapMark, agents map[string]Agent
 			keep[id] = bindMarkWithSeq(mark, a)
 		default:
 			actions = append(actions, paneReapAction{
-				Bead:   id,
+				Task:   id,
 				Pane:   a.PaneID,
 				Host:   a.Host,
 				Reason: mark.Reason,
@@ -263,7 +263,7 @@ func planPaneReapsWithTTL(marks map[string]paneReapMark, agents map[string]Agent
 			})
 		}
 	}
-	sort.Slice(actions, func(i, j int) bool { return actions[i].Bead < actions[j].Bead })
+	sort.Slice(actions, func(i, j int) bool { return actions[i].Task < actions[j].Task })
 	return actions, keep
 }
 
@@ -284,7 +284,7 @@ func bindMarkWithSeq(mark paneReapMark, a Agent) paneReapMark {
 }
 
 // graceStart anchors the grace period at first observation: the later
-// of the finishing event and now. A bead that finished while the
+// of the finishing event and now. A task that finished while the
 // ticker was down therefore still gets its full readable window, and a
 // future-stamped event (clock skew) cannot shorten it below zero.
 func graceStart(event, now time.Time) time.Time {
@@ -294,17 +294,17 @@ func graceStart(event, now time.Time) time.Time {
 	return now
 }
 
-// closedReapMark is the mark for a bead the ticker saw leave the active
+// closedReapMark is the mark for a task the ticker saw leave the active
 // set closed (or discovered closed during a sweep): reviewer and verifier
-// role beads close when their work completes, implementer beads when their
+// role tasks close when their work completes, implementer tasks when their
 // PR merged or the work ended.
-func closedReapMark(b Bead, prev Snapshot, now time.Time) (paneReapMark, bool) {
+func closedReapMark(b Task, prev Snapshot, now time.Time) (paneReapMark, bool) {
 	if b.Status != StatusClosed {
 		return paneReapMark{}, false
 	}
 	since := graceStart(b.ClosedAt, now)
 	reason := "closed"
-	if role, err := beadRole(b); err == nil && (role == "reviewer" || role == "verifier") {
+	if role, err := taskRole(b); err == nil && (role == "reviewer" || role == "verifier") {
 		reason = "role done"
 	} else if prev.PRState == "MERGED" {
 		reason = "merged"
@@ -313,16 +313,16 @@ func closedReapMark(b Bead, prev Snapshot, now time.Time) (paneReapMark, bool) {
 }
 
 // mergedReapMark is the mark for a still-open thread whose delivery
-// has merged: the work is delivered even though the bead has not been
+// has merged: the work is delivered even though the task has not been
 // closed yet. It mirrors the thread derivation's merged case — an
 // earlier PR merged behind a still-open or closed-unmerged picked PR, or
 // open children still to deliver, means the worker is mid-flight and its
 // pane must survive idle gaps between turns. Rolling-out threads likewise
-// keep their pane until the bead closes.
+// keep their pane until the task closes.
 func mergedReapMark(t Thread, now time.Time) (paneReapMark, bool) {
 	// A thread waiting on a human is not finished, even with a merged
 	// PR: the answer may send the worker back to work in this pane.
-	if t.Bead.Status == StatusNeedsMe || t.derived().group() == GroupNeedsYou {
+	if t.Task.Status == StatusNeedsMe || t.derived().group() == GroupNeedsYou {
 		return paneReapMark{}, false
 	}
 	if t.derived().RollingOut || t.OpenChildren > 0 {
@@ -368,17 +368,17 @@ func idleReapMark(cfg ReaperConfig, th Thread, snap Snapshot, hasLiveAsk bool, n
 	}
 	var reason string
 	switch {
-	case th.Bead.Status == StatusNeedsMe:
+	case th.Task.Status == StatusNeedsMe:
 		if !cfg.reapNeedsMe() {
 			return paneReapMark{}, false
 		}
 		reason = "idle needs_me"
-	case th.Bead.Status == StatusBlocked || th.derived().Kind == ThreadBlocked:
+	case th.Task.Status == StatusBlocked || th.derived().Kind == ThreadBlocked:
 		if !cfg.reapBlocked() {
 			return paneReapMark{}, false
 		}
 		reason = "idle blocked"
-	case th.Bead.Status == StatusInProgress || th.Bead.Status == StatusOpen:
+	case th.Task.Status == StatusInProgress || th.Task.Status == StatusOpen:
 		if !cfg.reapIdle() {
 			return paneReapMark{}, false
 		}
@@ -412,9 +412,9 @@ func hasActiveWorkflowRun(runs []Run) bool {
 	return false
 }
 
-// reviewLoopKeepsActiveReviewer reports whether rl's current ReviewerBead is
+// reviewLoopKeepsActiveReviewer reports whether rl's current ReviewerTask is
 // still needed for an active or reusable review round (pending review, or
-// changes_requested below the round cap where round N+1 reuses ReviewerBead
+// changes_requested below the round cap where round N+1 reuses ReviewerTask
 // via tell). Unknown states fail closed and keep the reviewer.
 func reviewLoopKeepsActiveReviewer(rl ReviewLoopState) bool {
 	switch rl.State {
@@ -427,19 +427,19 @@ func reviewLoopKeepsActiveReviewer(rl ReviewLoopState) bool {
 	}
 }
 
-// supersededReviewBeads returns reviewer helper bead IDs from a review loop
+// supersededReviewTasks returns reviewer helper task IDs from a review loop
 // that are no longer the active or reusable reviewer (prior rounds, completed
 // or capped reviews, or pending-resolve helpers).
-func supersededReviewBeads(rl ReviewLoopState) []string {
+func supersededReviewTasks(rl ReviewLoopState) []string {
 	keepActive := reviewLoopKeepsActiveReviewer(rl)
 	seen := map[string]bool{}
 	var out []string
 	add := func(id string) {
 		id = strings.TrimSpace(id)
-		if id == "" || id == rl.Bead || seen[id] {
+		if id == "" || id == rl.Task || seen[id] {
 			return
 		}
-		if keepActive && id == rl.ReviewerBead {
+		if keepActive && id == rl.ReviewerTask {
 			return
 		}
 		seen[id] = true
@@ -448,37 +448,37 @@ func supersededReviewBeads(rl ReviewLoopState) []string {
 	for _, rb := range rl.SpawnedReviewers {
 		add(rb)
 	}
-	for _, rb := range rl.PendingResolveBeads {
+	for _, rb := range rl.PendingResolveTasks {
 		add(rb)
 	}
-	if !keepActive && rl.ReviewerSpawned && rl.ReviewerBead != "" {
-		add(rl.ReviewerBead)
+	if !keepActive && rl.ReviewerSpawned && rl.ReviewerTask != "" {
+		add(rl.ReviewerTask)
 	}
 	sort.Strings(out)
 	return out
 }
 
-// allReviewHelperBeads returns every reviewer helper bead ID spawned for a
-// review loop (used when the parent target bead itself is closed/resolved).
-// Externally attached non-spawned --reviewer beads are excluded.
-func allReviewHelperBeads(rl ReviewLoopState) []string {
+// allReviewHelperTasks returns every reviewer helper task ID spawned for a
+// review loop (used when the parent target task itself is closed/resolved).
+// Externally attached non-spawned --reviewer tasks are excluded.
+func allReviewHelperTasks(rl ReviewLoopState) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(id string) {
 		id = strings.TrimSpace(id)
-		if id == "" || id == rl.Bead || seen[id] {
+		if id == "" || id == rl.Task || seen[id] {
 			return
 		}
 		seen[id] = true
 		out = append(out, id)
 	}
 	if rl.ReviewerSpawned {
-		add(rl.ReviewerBead)
+		add(rl.ReviewerTask)
 	}
 	for _, rb := range rl.SpawnedReviewers {
 		add(rb)
 	}
-	for _, rb := range rl.PendingResolveBeads {
+	for _, rb := range rl.PendingResolveTasks {
 		add(rb)
 	}
 	sort.Strings(out)
@@ -507,14 +507,14 @@ func preserveMarkSince(prev paneReapMark, prevSeen bool, next paneReapMark) pane
 }
 
 // reapPanes refreshes reap marks from this pass's threads and closes every
-// pane the planner releases. Callers that also hold all non-closed beads
-// (such as Ticker.once) call reapPanesWithAll so untracked closed beads and
-// idle open-bead panes are swept in the same pass.
+// pane the planner releases. Callers that also hold all non-closed tasks
+// (such as Ticker.once) call reapPanesWithAll so untracked closed tasks and
+// idle open-task panes are swept in the same pass.
 func (t Ticker) reapPanes(st *TickerState, threads []Thread, agents map[string]Agent, complete bool, prompted map[string]bool, now time.Time) {
 	t.reapPanesWithAll(st, threads, nil, false, agents, complete, prompted, now)
 }
 
-func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []Bead, hasAllBeads bool, agents map[string]Agent, complete bool, prompted map[string]bool, now time.Time) {
+func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allTasks []Task, hasAllTasks bool, agents map[string]Agent, complete bool, prompted map[string]bool, now time.Time) {
 	if !t.cfg.Reaper.enabled() {
 		return
 	}
@@ -526,10 +526,10 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 	activeIDs := map[string]bool{}
 	nonClosedByAgent := map[string]bool{}
 	for _, th := range threads {
-		activeIDs[th.Bead.ID] = true
-		nonClosedByAgent[agentName(th.Bead.ID)] = true
+		activeIDs[th.Task.ID] = true
+		nonClosedByAgent[agentName(th.Task.ID)] = true
 	}
-	for _, b := range allBeads {
+	for _, b := range allTasks {
 		nonClosedByAgent[agentName(b.ID)] = true
 	}
 
@@ -541,7 +541,7 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 		}
 	}
 
-	// Collect superseded review helper beads up front so a superseded
+	// Collect superseded review helper tasks up front so a superseded
 	// helper still present in active threads keeps its finished mark cleanly
 	// across ticks instead of oscillating with idleReapMark.
 	var supersededHelpers map[string]string
@@ -551,7 +551,7 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 
 	// 1. Refresh marks for active threads (merged / superseded beats idle).
 	for _, th := range threads {
-		id := th.Bead.ID
+		id := th.Task.ID
 		if prompted[id] {
 			delete(st.PaneReaps, id)
 			continue
@@ -582,8 +582,8 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 		delete(st.PaneReaps, id)
 	}
 
-	// 2. Refresh idle marks for non-active open beads that still hold a Herdr pane.
-	for _, b := range allBeads {
+	// 2. Refresh idle marks for non-active open tasks that still hold a Herdr pane.
+	for _, b := range allTasks {
 		if activeIDs[b.ID] || b.Status != StatusOpen {
 			continue
 		}
@@ -599,7 +599,7 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 			continue
 		}
 		hasAsk := agentReady(&a) && !a.Focused && t.paneHasLiveAsk(&a)
-		th := Thread{Bead: b, Agent: &a}.derive()
+		th := Thread{Task: b, Agent: &a}.derive()
 		if mark, ok := idleReapMark(t.cfg.Reaper, th, st.Threads[b.ID], hasAsk, now); ok {
 			prev, seen := st.PaneReaps[b.ID]
 			st.PaneReaps[b.ID] = preserveMarkSince(prev, seen, mark)
@@ -622,21 +622,21 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 		st.PaneReaps[hid] = preserveMarkSince(prev, seen, mark)
 	}
 
-	// 4. Periodically sweep lingering Herdr panes belonging to closed beads
+	// 4. Periodically sweep lingering Herdr panes belonging to closed tasks
 	// that were never seen in st.Threads (e.g. closed while ticker was down).
 	finishedGrace := t.cfg.Reaper.finishedGrace()
-	closedBeads := map[string]bool{}
-	if hasAllBeads && hasClosableAgent {
+	closedTasks := map[string]bool{}
+	if hasAllTasks && hasClosableAgent {
 		for id := range t.markUntrackedClosedPanes(st, agents, nonClosedByAgent, protected, now) {
 			if m, hasMark := st.PaneReaps[id]; !hasMark || now.Sub(m.Since) >= finishedGrace {
-				closedBeads[id] = true
+				closedTasks[id] = true
 			}
 		}
 	}
 	for id, m := range st.PaneReaps {
 		if !m.isIdle() && now.Sub(m.Since) >= finishedGrace &&
 			(m.Reason == "closed" || m.Reason == "role done" || m.Reason == "superseded review" || m.Reason == "superseded helper") {
-			closedBeads[id] = true
+			closedTasks[id] = true
 		}
 	}
 
@@ -649,37 +649,37 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 	for _, act := range actions {
 		if !t.reapGuardWithProtected(act, protected) {
 			// Fresh state does not prove this exact pane is still eligible;
-			// keep the mark and refuse sidecar reaping for this bead too.
-			st.PaneReaps[act.Bead] = marks[act.Bead]
-			refused[act.Bead] = true
-			delete(closedBeads, act.Bead)
+			// keep the mark and refuse sidecar reaping for this task too.
+			st.PaneReaps[act.Task] = marks[act.Task]
+			refused[act.Task] = true
+			delete(closedTasks, act.Task)
 			continue
 		}
 		if err := t.closeReapedPane(act); err != nil {
-			t.logf("reap pane %s (%s): %v", act.Bead, act.Reason, err)
-			st.PaneReaps[act.Bead] = marks[act.Bead]
-			refused[act.Bead] = true
-			delete(closedBeads, act.Bead)
+			t.logf("reap pane %s (%s): %v", act.Task, act.Reason, err)
+			st.PaneReaps[act.Task] = marks[act.Task]
+			refused[act.Task] = true
+			delete(closedTasks, act.Task)
 			continue
 		}
-		justReaped[act.Bead] = true
+		justReaped[act.Task] = true
 		kind := "finished"
 		if act.Class == paneReapClassIdle {
 			kind = "idle"
 		}
-		t.logf("reaped %s pane for %s (%s); worktree and session logs kept", kind, act.Bead, act.Reason)
+		t.logf("reaped %s pane for %s (%s); worktree and session logs kept", kind, act.Task, act.Reason)
 	}
 	// Any finished mark still retained in st.PaneReaps (grace not elapsed,
 	// focused, working, replacement pane, incomplete listing, or refused)
-	// stays alive on this tick and must not lose its sidecar via closedBeads.
+	// stays alive on this tick and must not lose its sidecar via closedTasks.
 	for id, m := range st.PaneReaps {
 		if !m.isIdle() {
-			delete(closedBeads, id)
+			delete(closedTasks, id)
 		}
 	}
 
 	// 6. Sweep stale/orphaned agy ACP sidecars and stale keyring sentinels.
-	t.sweepAgySidecars(st, threads, protected, prompted, closedBeads, justReaped, refused, now)
+	t.sweepAgySidecars(st, threads, protected, prompted, closedTasks, justReaped, refused, now)
 }
 
 func (t Ticker) logf(format string, args ...any) {
@@ -713,11 +713,11 @@ func (t Ticker) loadReviewLoopForReap(id string) (ReviewLoopState, bool, error) 
 	return loadReviewLoop(id)
 }
 
-func (t Ticker) listClosedForReap() ([]Bead, error) {
+func (t Ticker) listClosedForReap() ([]Task, error) {
 	if t.paneReapEnv != nil && t.paneReapEnv.listClosed != nil {
 		return t.paneReapEnv.listClosed()
 	}
-	return t.beads.list("--status", StatusClosed, "--brief")
+	return t.tasks.list("--status", StatusClosed, "--brief")
 }
 
 func (t Ticker) listReviewLoopsForReap(threads []Thread) []ReviewLoopState {
@@ -732,7 +732,7 @@ func (t Ticker) listReviewLoopsForReap(threads []Thread) []ReviewLoopState {
 	if t.paneReapEnv != nil && t.paneReapEnv.loadReviewLoop != nil {
 		var list []ReviewLoopState
 		for _, th := range threads {
-			if rl, ok, err := t.paneReapEnv.loadReviewLoop(th.Bead.ID); err == nil && ok {
+			if rl, ok, err := t.paneReapEnv.loadReviewLoop(th.Task.ID); err == nil && ok {
 				list = append(list, rl)
 			}
 		}
@@ -752,7 +752,7 @@ func (t Ticker) collectSupersededHelpers(threads []Thread, agents map[string]Age
 	activeHelpers := map[string]bool{}
 	for _, rl := range loops {
 		if reviewLoopKeepsActiveReviewer(rl) {
-			if id := strings.TrimSpace(rl.ReviewerBead); id != "" {
+			if id := strings.TrimSpace(rl.ReviewerTask); id != "" {
 				activeHelpers[id] = true
 			}
 		}
@@ -776,7 +776,7 @@ func (t Ticker) collectSupersededHelpers(threads []Thread, agents map[string]Age
 		}
 	}
 	for _, rl := range loops {
-		for _, hid := range supersededReviewBeads(rl) {
+		for _, hid := range supersededReviewTasks(rl) {
 			record(hid, "superseded review")
 		}
 	}
@@ -810,7 +810,7 @@ func (t Ticker) markUntrackedClosedPanes(st *TickerState, agents map[string]Agen
 		t.logf("reap closed sweep: %v", err)
 		return map[string]bool{}
 	}
-	closedByAgent := map[string]Bead{}
+	closedByAgent := map[string]Task{}
 	closedIDs := map[string]bool{}
 	for _, b := range closed {
 		if b.Status != StatusClosed {
@@ -819,11 +819,11 @@ func (t Ticker) markUntrackedClosedPanes(st *TickerState, agents map[string]Agen
 		closedByAgent[agentName(b.ID)] = b
 		closedIDs[b.ID] = true
 	}
-	var nonBeadNames []string
+	var nonTaskNames []string
 	for _, name := range unmatched {
 		b, ok := closedByAgent[name]
 		if !ok {
-			nonBeadNames = append(nonBeadNames, name)
+			nonTaskNames = append(nonTaskNames, name)
 			continue
 		}
 		if mark, ok := closedReapMark(b, Snapshot{}, now); ok {
@@ -833,7 +833,7 @@ func (t Ticker) markUntrackedClosedPanes(st *TickerState, agents map[string]Agen
 			st.PaneReaps[b.ID] = preserveMarkSince(prev, seen, mark)
 		}
 	}
-	t.reapGate.recordClosedSweep(nonBeadNames, now)
+	t.reapGate.recordClosedSweep(nonTaskNames, now)
 	return closedIDs
 }
 
@@ -871,7 +871,7 @@ func localAgentsByName(list []Agent) map[string]Agent {
 }
 
 func (t Ticker) reapGuardWithProtected(act paneReapAction, protected map[string]bool) bool {
-	targetName := agentName(act.Bead)
+	targetName := agentName(act.Task)
 	if protected[targetName] {
 		return false
 	}
@@ -910,29 +910,29 @@ func (t Ticker) closeReapedPane(act paneReapAction) error {
 	return t.cfg.herdrOn(t.herdr, act.Host).PaneClose(act.Pane)
 }
 
-// reapClosedBeadPanes immediately closes eligible unfocused idle/done Herdr
-// panes belonging to beadID and any review helper beads spawned for
-// it, plus any leaked agy ACP sidecars for those beads. Called best-effort
+// reapClosedTaskPanes immediately closes eligible unfocused idle/done Herdr
+// panes belonging to taskID and any review helper tasks spawned for
+// it, plus any leaked agy ACP sidecars for those tasks. Called best-effort
 // after `quartermaster close` and `quartermaster resolve` when
 // [reaper] reap_on_close is enabled. Never closes the caller's own pane,
 // protected panes, working/focused/live-ask panes, or native pi-rpc workers,
 // and never deletes worktrees, branches, or session transcripts.
-func reapClosedBeadPanes(cfg Config, h Herdr, beadID string, w io.Writer) {
+func reapClosedTaskPanes(cfg Config, h Herdr, taskID string, w io.Writer) {
 	if !cfg.Reaper.reapOnClose() {
 		return
 	}
-	reapClosedBeadPanesWithEnv(cfg, h, nil, beadID, time.Now(), w)
+	reapClosedTaskPanesWithEnv(cfg, h, nil, taskID, time.Now(), w)
 }
 
-func reapClosedBeadPanesWithEnv(cfg Config, h Herdr, env *paneReapEnv, beadID string, now time.Time, w io.Writer) int {
-	if !cfg.Reaper.reapOnClose() || strings.TrimSpace(beadID) == "" {
+func reapClosedTaskPanesWithEnv(cfg Config, h Herdr, env *paneReapEnv, taskID string, now time.Time, w io.Writer) int {
+	if !cfg.Reaper.reapOnClose() || strings.TrimSpace(taskID) == "" {
 		return 0
 	}
 	tk := Ticker{cfg: cfg, herdr: h, paneReapEnv: env}
 	protected := reaperProtectedAgents(cfg)
 
 	type candidate struct {
-		bead   string
+		task   string
 		reason string
 	}
 	seen := map[string]bool{}
@@ -943,11 +943,11 @@ func reapClosedBeadPanesWithEnv(cfg Config, h Herdr, env *paneReapEnv, beadID st
 			return
 		}
 		seen[id] = true
-		cands = append(cands, candidate{bead: id, reason: reason})
+		cands = append(cands, candidate{task: id, reason: reason})
 	}
-	add(beadID, "closed")
-	if rl, ok, err := tk.loadReviewLoopForReap(beadID); err == nil && ok {
-		for _, hid := range allReviewHelperBeads(rl) {
+	add(taskID, "closed")
+	if rl, ok, err := tk.loadReviewLoopForReap(taskID); err == nil && ok {
+		for _, hid := range allReviewHelperTasks(rl) {
 			add(hid, "superseded review")
 		}
 	}
@@ -964,48 +964,48 @@ func reapClosedBeadPanesWithEnv(cfg Config, h Herdr, env *paneReapEnv, beadID st
 	refused := map[string]bool{}
 	selfPane := tk.selfPaneID()
 	for _, c := range cands {
-		a, ok := byName[agentName(c.bead)]
+		a, ok := byName[agentName(c.task)]
 		if ok {
 			if a.Backend == rpcBackend || a.Focused || !agentReady(&a) || (selfPane != "" && a.PaneID == selfPane) || tk.paneHasLiveAsk(&a) {
-				refused[c.bead] = true
+				refused[c.task] = true
 				continue
 			}
 			if a.PaneID != "" {
 				act := paneReapAction{
-					Bead:   c.bead,
+					Task:   c.task,
 					Pane:   a.PaneID,
 					Host:   a.Host,
 					Reason: c.reason,
 					Class:  paneReapClassFinished,
 				}
 				if !tk.reapGuardWithProtected(act, protected) {
-					refused[c.bead] = true
+					refused[c.task] = true
 					continue
 				}
 				if err := tk.closeReapedPane(act); err != nil {
-					refused[c.bead] = true
+					refused[c.task] = true
 					continue
 				}
 				reapedCount++
-				justReaped[c.bead] = true
-				closedSet[c.bead] = true
+				justReaped[c.task] = true
+				closedSet[c.task] = true
 				if w != nil {
-					fmt.Fprintf(w, "reaped pane %s for %s (%s); worktree and session logs kept\n", act.Pane, act.Bead, act.Reason)
+					fmt.Fprintf(w, "reaped pane %s for %s (%s); worktree and session logs kept\n", act.Pane, act.Task, act.Reason)
 				}
 				continue
 			}
 		}
-		closedSet[c.bead] = true
+		closedSet[c.task] = true
 	}
 
-	// Targeted sidecar cleanup strictly scoped to this bead and its helpers.
+	// Targeted sidecar cleanup strictly scoped to this task and its helpers.
 	if senv, ok := tk.effectiveSidecarEnv(); ok && cfg.Reaper.sidecarTTL() > 0 {
 		reapedSidecars := 0
 		if senv.listSidecars != nil && senv.verifySidecar != nil && senv.terminate != nil {
 			if procs, perr := senv.listSidecars(now); perr == nil {
 				var scoped []agySidecarProc
 				for _, p := range procs {
-					if closedSet[p.Bead] || justReaped[p.Bead] {
+					if closedSet[p.Task] || justReaped[p.Task] {
 						scoped = append(scoped, p)
 					}
 				}
@@ -1021,11 +1021,11 @@ func reapClosedBeadPanesWithEnv(cfg Config, h Herdr, env *paneReapEnv, beadID st
 						Agents:         freshAgents,
 						AgentsComplete: freshComplete,
 						Protected:      protected,
-						ClosedBeads:    closedSet,
+						ClosedTasks:    closedSet,
 						JustReaped:     justReaped,
 						Refused:        refused,
 						HasLiveAsk:     tk.paneHasLiveAsk,
-						IsRPCBead:      senv.isRPCBead,
+						IsRPCTask:      senv.isRPCTask,
 						PIDAlive:       senv.pidAlive,
 						SelfPID:        senv.selfPID,
 						SelfPaneID:     senv.selfPaneID,
@@ -1043,7 +1043,7 @@ func reapClosedBeadPanesWithEnv(cfg Config, h Herdr, env *paneReapEnv, beadID st
 						}
 						reapedSidecars++
 						if w != nil {
-							fmt.Fprintf(w, "reaped stale agy sidecar pid %d for %s (%s)\n", act.PID, act.Bead, act.Reason)
+							fmt.Fprintf(w, "reaped stale agy sidecar pid %d for %s (%s)\n", act.PID, act.Task, act.Reason)
 						}
 					}
 				}
@@ -1069,7 +1069,7 @@ type agySidecarProc struct {
 	StartTicks       uint64
 	Age              time.Duration
 	GeminiDir        string
-	Bead             string // QUARTERMASTER_BEAD from process environ
+	Task             string // QUARTERMASTER_BEAD from process environ
 	Role             string // QUARTERMASTER_ROLE from process environ
 	CoordinatorLayer string // QUARTERMASTER_LAYER or legacy QUARTERMASTER_COORDINATOR_LAYER
 	RPCWorker        bool   // QUARTERMASTER_RPC / QUARTERMASTER_RPC_PARK_FILE / QUARTERMASTER_RPC_HANDOFF_FILE
@@ -1081,7 +1081,7 @@ type agySidecarProc struct {
 
 type sidecarReapAction struct {
 	PID        int
-	Bead       string
+	Task       string
 	GeminiDir  string
 	Reason     string
 	StartTicks uint64
@@ -1092,7 +1092,7 @@ type sidecarReapEnv struct {
 	verifySidecar func(act sidecarReapAction) bool
 	terminate     func(pid int) error
 	pidAlive      func(pid int) bool
-	isRPCBead     func(id string) bool
+	isRPCTask     func(id string) bool
 	sentinelPath  string
 	selfPID       int
 	selfPaneID    string
@@ -1146,15 +1146,15 @@ func pathWithinTempDirs(p string, tempDirs []string) bool {
 	return pathWithinAnyDir(p, tempDirs) || pathWithinAnyDir(evalOrCleanPath(p), tempDirs)
 }
 
-func liveSidecarAllowed(h Herdr, statePath, beadsDir string, tempDirs []string) bool {
-	return liveSidecarAllowedWith(h, statePath, beadsDir, tempDirs, exec.LookPath)
+func liveSidecarAllowed(h Herdr, statePath, tasksDir string, tempDirs []string) bool {
+	return liveSidecarAllowedWith(h, statePath, tasksDir, tempDirs, exec.LookPath)
 }
 
 // liveSidecarAllowedWith permits live host /proc sidecar scanning and keyring
 // sentinel cleanup for real local Herdr sessions (including real installed
 // HERDR_BIN_PATH such as /usr/bin/herdr) while rejecting remote hosts,
 // zero-value Herdr clients, and synthetic/temp-dir test stubs.
-func liveSidecarAllowedWith(h Herdr, statePath, beadsDir string, tempDirs []string, lookPath func(string) (string, error)) bool {
+func liveSidecarAllowedWith(h Herdr, statePath, tasksDir string, tempDirs []string, lookPath func(string) (string, error)) bool {
 	if h.machine != "" || h.hostName() != localHost {
 		return false
 	}
@@ -1182,7 +1182,7 @@ func liveSidecarAllowedWith(h Herdr, statePath, beadsDir string, tempDirs []stri
 	if strings.TrimSpace(statePath) == "" || pathWithinTempDirs(statePath, tempDirs) {
 		return false
 	}
-	if strings.TrimSpace(beadsDir) != "" && pathWithinTempDirs(beadsDir, tempDirs) {
+	if strings.TrimSpace(tasksDir) != "" && pathWithinTempDirs(tasksDir, tempDirs) {
 		return false
 	}
 	return true
@@ -1204,7 +1204,7 @@ func (t Ticker) effectiveSidecarEnv() (sidecarReapEnv, bool) {
 	if t.paneReapObserve != nil || t.paneReapClose != nil || t.paneReapEnv != nil {
 		return sidecarReapEnv{}, false
 	}
-	if !liveSidecarAllowed(t.herdr, stateDir(), t.beads.dir, sidecarTempDirs()) {
+	if !liveSidecarAllowed(t.herdr, stateDir(), t.tasks.dir, sidecarTempDirs()) {
 		return sidecarReapEnv{}, false
 	}
 	ownUID := os.Getuid()
@@ -1227,7 +1227,7 @@ func (t Ticker) effectiveSidecarEnv() (sidecarReapEnv, bool) {
 			return err
 		},
 		pidAlive:      sidecarPIDAlive,
-		isRPCBead:     rpcExists,
+		isRPCTask:     rpcExists,
 		sentinelPath:  defaultAntigravityKeyringSentinelPath(),
 		selfPID:       os.Getpid(),
 		selfPaneID:    t.selfPaneID(),
@@ -1243,7 +1243,7 @@ func sidecarPIDAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-func (t Ticker) sweepAgySidecars(st *TickerState, threads []Thread, protected, prompted, closedBeads, justReaped, refused map[string]bool, now time.Time) {
+func (t Ticker) sweepAgySidecars(st *TickerState, threads []Thread, protected, prompted, closedTasks, justReaped, refused map[string]bool, now time.Time) {
 	if t.cfg.Reaper.sidecarTTL() <= 0 {
 		return
 	}
@@ -1282,11 +1282,11 @@ func (t Ticker) sweepAgySidecars(st *TickerState, threads []Thread, protected, p
 			AgentsComplete: freshComplete,
 			Protected:      protected,
 			Prompted:       prompted,
-			ClosedBeads:    closedBeads,
+			ClosedTasks:    closedTasks,
 			JustReaped:     justReaped,
 			Refused:        refused,
 			HasLiveAsk:     t.paneHasLiveAsk,
-			IsRPCBead:      senv.isRPCBead,
+			IsRPCTask:      senv.isRPCTask,
 			PIDAlive:       senv.pidAlive,
 			SelfPID:        senv.selfPID,
 			SelfPaneID:     senv.selfPaneID,
@@ -1302,11 +1302,11 @@ func (t Ticker) sweepAgySidecars(st *TickerState, threads []Thread, protected, p
 			continue
 		}
 		if err := senv.terminate(act.PID); err != nil {
-			t.logf("reap agy sidecar pid %d (%s, %s): %v", act.PID, act.Bead, act.Reason, err)
+			t.logf("reap agy sidecar pid %d (%s, %s): %v", act.PID, act.Task, act.Reason, err)
 			continue
 		}
 		reaped++
-		t.logf("reaped stale agy sidecar pid %d for %s (%s)", act.PID, act.Bead, act.Reason)
+		t.logf("reaped stale agy sidecar pid %d for %s (%s)", act.PID, act.Task, act.Reason)
 	}
 	cleared, serr := cleanStaleKeyringSentinel(senv.sentinelPath, reaped > 0 || len(justReaped) > 0, t.cfg.Reaper.finishedGrace(), now)
 	if serr != nil {
@@ -1325,11 +1325,11 @@ type sidecarPlanInput struct {
 	AgentsComplete bool
 	Protected      map[string]bool
 	Prompted       map[string]bool
-	ClosedBeads    map[string]bool
+	ClosedTasks    map[string]bool
 	JustReaped     map[string]bool
 	Refused        map[string]bool
 	HasLiveAsk     func(*Agent) bool
-	IsRPCBead      func(string) bool
+	IsRPCTask      func(string) bool
 	PIDAlive       func(int) bool
 	SelfPID        int
 	SelfPaneID     string
@@ -1352,7 +1352,7 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 	}
 	threadByID := make(map[string]Thread, len(in.Threads))
 	for _, th := range in.Threads {
-		threadByID[th.Bead.ID] = th
+		threadByID[th.Task.ID] = th
 	}
 	protectedPanes := map[string]bool{}
 	for name, a := range in.Agents {
@@ -1383,10 +1383,10 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 			continue
 		}
 		// Never touch interactive agy or non-Quartermaster pi sessions.
-		if p.Bead == "" {
+		if p.Task == "" {
 			continue
 		}
-		name := agentName(p.Bead)
+		name := agentName(p.Task)
 		if in.Protected[name] {
 			continue
 		}
@@ -1404,7 +1404,7 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 		if p.PPID == 1 || (p.OwnerPID > 0 && !pidAlive(p.OwnerPID)) {
 			actions = append(actions, sidecarReapAction{
 				PID:        p.PID,
-				Bead:       p.Bead,
+				Task:       p.Task,
 				GeminiDir:  p.GeminiDir,
 				Reason:     "orphaned agy sidecar",
 				StartTicks: p.StartTicks,
@@ -1412,30 +1412,30 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 			continue
 		}
 
-		if in.Refused[p.Bead] {
+		if in.Refused[p.Task] {
 			continue
 		}
-		if in.IsRPCBead != nil && in.IsRPCBead(p.Bead) {
+		if in.IsRPCTask != nil && in.IsRPCTask(p.Task) {
 			continue
 		}
 
 		a, hasAgent := in.Agents[name]
 
-		// 2. Just-reaped pane or confirmed closed bead.
-		if in.JustReaped[p.Bead] || in.ClosedBeads[p.Bead] {
+		// 2. Just-reaped pane or confirmed closed task.
+		if in.JustReaped[p.Task] || in.ClosedTasks[p.Task] {
 			if hasAgent && (a.Focused || !agentReady(&a) || hasAsk(&a) || a.Backend == rpcBackend) {
 				continue
 			}
-			if !in.JustReaped[p.Bead] && (!in.AgentsComplete || (hasAgent && p.Age < in.FinishedGrace)) {
+			if !in.JustReaped[p.Task] && (!in.AgentsComplete || (hasAgent && p.Age < in.FinishedGrace)) {
 				continue
 			}
-			reason := "closed bead agy sidecar"
-			if in.JustReaped[p.Bead] {
+			reason := "closed task agy sidecar"
+			if in.JustReaped[p.Task] {
 				reason = "reaped pane agy sidecar"
 			}
 			actions = append(actions, sidecarReapAction{
 				PID:        p.PID,
-				Bead:       p.Bead,
+				Task:       p.Task,
 				GeminiDir:  p.GeminiDir,
 				Reason:     reason,
 				StartTicks: p.StartTicks,
@@ -1452,7 +1452,7 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 			if p.Age >= in.FinishedGrace {
 				actions = append(actions, sidecarReapAction{
 					PID:        p.PID,
-					Bead:       p.Bead,
+					Task:       p.Task,
 					GeminiDir:  p.GeminiDir,
 					Reason:     "detached agy sidecar",
 					StartTicks: p.StartTicks,
@@ -1462,10 +1462,10 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 		}
 
 		// 4. Long-idle done/waiting worker sidecar past sidecar_ttl.
-		if a.Backend == rpcBackend || a.Focused || !agentReady(&a) || in.Prompted[p.Bead] || hasAsk(&a) {
+		if a.Backend == rpcBackend || a.Focused || !agentReady(&a) || in.Prompted[p.Task] || hasAsk(&a) {
 			continue
 		}
-		if th, ok := threadByID[p.Bead]; ok {
+		if th, ok := threadByID[p.Task]; ok {
 			if th.Prompt != nil || th.derived().RollingOut {
 				continue
 			}
@@ -1474,13 +1474,13 @@ func planSidecarReaps(in sidecarPlanInput) []sidecarReapAction {
 				continue
 			}
 		}
-		idleSince := sidecarIdleSince(p.Bead, a, in.Marks, in.Snapshots)
+		idleSince := sidecarIdleSince(p.Task, a, in.Marks, in.Snapshots)
 		if idleSince.IsZero() || in.Now.Sub(idleSince) < in.SidecarTTL || p.Age < in.SidecarTTL {
 			continue
 		}
 		actions = append(actions, sidecarReapAction{
 			PID:        p.PID,
-			Bead:       p.Bead,
+			Task:       p.Task,
 			GeminiDir:  p.GeminiDir,
 			Reason:     "stale idle agy sidecar",
 			StartTicks: p.StartTicks,
@@ -1714,7 +1714,7 @@ func readProcOneAgySidecar(procRoot string, pid int, ownUID int, uptimeSec float
 		StartTicks:       startTicks,
 		Age:              age,
 		GeminiDir:        geminiDir,
-		Bead:             strings.TrimSpace(envMap["QUARTERMASTER_BEAD"]),
+		Task:             strings.TrimSpace(envMap[compatEnvTask]),
 		Role:             strings.TrimSpace(envMap["QUARTERMASTER_ROLE"]),
 		CoordinatorLayer: coordLayer,
 		RPCWorker:        rpcWorker,
@@ -1765,7 +1765,7 @@ func verifyProcAgySidecar(procRoot string, ownUID int, act sidecarReapAction) bo
 	if !ok {
 		return false
 	}
-	if p.GeminiDir != act.GeminiDir || p.Bead != act.Bead {
+	if p.GeminiDir != act.GeminiDir || p.Task != act.Task {
 		return false
 	}
 	if p.CoordinatorLayer != "" || p.RPCWorker || p.InboxRunner || p.Verifier {

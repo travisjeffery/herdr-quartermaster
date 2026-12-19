@@ -20,8 +20,8 @@ func TestReviewVerifyAndFrictionStores(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	sha2 := strings.Repeat("b", 40)
 	loop := store.ReviewLoopState{
-		Bead:            "task-20",
-		ReviewerBead:    "task-21",
+		Task:            "task-20",
+		ReviewerTask:    "task-21",
 		State:           store.ReviewStatePending,
 		CurrentRound:    2,
 		LastHeadSHA:     sha2,
@@ -39,7 +39,7 @@ func TestReviewVerifyAndFrictionStores(t *testing.T) {
 		t.Fatalf("Reviews.Save: %v", err)
 	}
 	got, ok, err := e.reviews.Get(ctx, "task-20")
-	if err != nil || !ok || got.LastHeadSHA != sha2 || got.Version != 1 || got.MaxRounds != 0 || got.ReviewerBead != "task-21" ||
+	if err != nil || !ok || got.LastHeadSHA != sha2 || got.Version != 1 || got.MaxRounds != 0 || got.ReviewerTask != "task-21" ||
 		len(got.Rounds) != 2 || got.Rounds[0].Findings[0].Line != 3 || got.Rounds[0].Later[0] != "docs" ||
 		!got.Rounds[0].VerdictAt.Equal(now) || !got.Rounds[1].VerdictAt.IsZero() || got.Rounds[1].Findings != nil ||
 		got.Rounds[1].MatchedSecurityPaths[0] != "auth/" || got.SpawnedReviewers != nil || !got.EscalatedAt.IsZero() {
@@ -67,19 +67,19 @@ func TestReviewVerifyAndFrictionStores(t *testing.T) {
 	if after, _, err := e.reviews.Get(ctx, "task-20"); err != nil || len(after.Rounds) != 1 {
 		t.Fatalf("failed save must roll back: %+v err=%v", after, err)
 	}
-	if err := e.reviews.Save(ctx, store.ReviewLoopState{Bead: "task-21", State: "bogus"}); !errors.Is(err, store.ErrInvalidInput) {
+	if err := e.reviews.Save(ctx, store.ReviewLoopState{Task: "task-21", State: "bogus"}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("bogus state = %v, want ErrInvalidInput", err)
 	}
-	if err := e.reviews.Save(ctx, store.ReviewLoopState{Bead: "no-such-task", State: store.ReviewStatePending}); !errors.Is(err, store.ErrTaskNotFound) {
+	if err := e.reviews.Save(ctx, store.ReviewLoopState{Task: "no-such-task", State: store.ReviewStatePending}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("unknown task = %v, want ErrTaskNotFound", err)
 	}
 	if _, _, err := e.reviews.Get(ctx, "../escape"); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("Reviews.Get traversal = %v, want ErrInvalidInput", err)
 	}
-	if err := e.reviews.Save(ctx, store.ReviewLoopState{Bead: "task-21", State: store.ReviewStateCanMerge}); err != nil {
+	if err := e.reviews.Save(ctx, store.ReviewLoopState{Task: "task-21", State: store.ReviewStateCanMerge}); err != nil {
 		t.Fatalf("Reviews.Save task-21: %v", err)
 	}
-	if list, err := e.reviews.List(ctx); err != nil || len(list) != 2 || list[0].Bead != "task-20" || len(list[0].Rounds) != 1 {
+	if list, err := e.reviews.List(ctx); err != nil || len(list) != 2 || list[0].Task != "task-20" || len(list[0].Rounds) != 1 {
 		t.Fatalf("Reviews.List: %+v err=%v", list, err)
 	}
 	// Cross-pool contention on ReviewStore.WithLock fails with ErrBusy.
@@ -104,7 +104,7 @@ func TestReviewVerifyAndFrictionStores(t *testing.T) {
 		t.Fatalf("Reviews.Get after delete: ok=%v err=%v", ok, err)
 	}
 	roReviews := NewReviewStore(e.app, OperationalOptions{ReadOnly: true})
-	if err := roReviews.Save(ctx, store.ReviewLoopState{Bead: "task-1"}); !errors.Is(err, store.ErrReadOnly) {
+	if err := roReviews.Save(ctx, store.ReviewLoopState{Task: "task-1"}); !errors.Is(err, store.ErrReadOnly) {
 		t.Fatalf("ReadOnly Reviews.Save = %v", err)
 	}
 	if err := roReviews.WithLock(ctx, "task-1", func() error { return nil }); !errors.Is(err, store.ErrReadOnly) {
@@ -163,7 +163,7 @@ func TestReviewVerifyAndFrictionStores(t *testing.T) {
 
 	// FrictionStore: record with redaction, list filtering and limit.
 	rec, redacted, err := e.friction.Record(ctx, store.FrictionInput{Category: store.FrictionCategoryCI,
-		Summary: "CI failed with Bearer tok-secret-999999999", Bead: "task-20", Source: "cli", At: now})
+		Summary: "CI failed with Bearer tok-secret-999999999", Task: "task-20", Source: "cli", At: now})
 	if err != nil || !redacted || strings.Contains(rec.Summary, "tok-secret") || rec.Version != 1 {
 		t.Fatalf("Friction.Record: %+v redacted=%v err=%v", rec, redacted, err)
 	}
@@ -174,16 +174,16 @@ func TestReviewVerifyAndFrictionStores(t *testing.T) {
 	if _, _, err := e.friction.Record(ctx, store.FrictionInput{Category: store.FrictionCategoryEnv, Summary: "flaky dns", Source: "cli"}); err != nil {
 		t.Fatalf("Friction.Record 2: %v", err)
 	}
-	if err := e.friction.AppendRaw(ctx, store.FrictionRecord{Category: store.FrictionCategoryCI, Summary: "raw", Bead: "task-20", At: now.Add(time.Minute), Fingerprint: "fr-x"}); err != nil {
+	if err := e.friction.AppendRaw(ctx, store.FrictionRecord{Category: store.FrictionCategoryCI, Summary: "raw", Task: "task-20", At: now.Add(time.Minute), Fingerprint: "fr-x"}); err != nil {
 		t.Fatalf("Friction.AppendRaw: %v", err)
 	}
 	if _, _, err := e.friction.Record(ctx, store.FrictionInput{Category: "bogus", Summary: "x"}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("Friction.Record bad category = %v, want ErrInvalidInput", err)
 	}
-	if _, _, err := e.friction.Record(ctx, store.FrictionInput{Category: store.FrictionCategoryCI, Summary: "x", Bead: "no-such-task"}); !errors.Is(err, store.ErrTaskNotFound) {
+	if _, _, err := e.friction.Record(ctx, store.FrictionInput{Category: store.FrictionCategoryCI, Summary: "x", Task: "no-such-task"}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("Friction.Record unknown task = %v, want ErrTaskNotFound", err)
 	}
-	list, err := e.friction.List(ctx, store.FrictionFilter{Category: " CI ", Bead: "task-20"})
+	list, err := e.friction.List(ctx, store.FrictionFilter{Category: " CI ", Task: "task-20"})
 	if err != nil || len(list) != 2 || list[0].Fingerprint != rec.Fingerprint || list[1].Summary != "raw" {
 		t.Fatalf("Friction.List: %+v err=%v", list, err)
 	}

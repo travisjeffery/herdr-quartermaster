@@ -141,7 +141,7 @@ func buildCatchup(d Digest, since time.Time) Catchup {
 	for _, it := range d.Sections[SecNeedsYou] {
 		if it.Parked {
 			c.ParkedCount++
-			c.Parked = append(c.Parked, it.Bead.ID)
+			c.Parked = append(c.Parked, it.Task.ID)
 			continue
 		}
 		c.Actions = append(c.Actions, catchupActionFor(it))
@@ -262,25 +262,25 @@ func catchupFromThreads(cfg Config, threads []Thread, snoozes SnoozeState, now t
 // catchupFromThreadsAt is catchupFromThreads against the web desk's own
 // last-caught-up cursor. It returns the next cursor without saving it; only
 // the explicit mark-caught-up endpoint persists that state.
-func catchupFromThreadsAt(cfg Config, threads []Thread, closed []Bead, snoozes SnoozeState, prev digestState, now time.Time) (Catchup, digestState) {
+func catchupFromThreadsAt(cfg Config, threads []Thread, closed []Task, snoozes SnoozeState, prev digestState, now time.Time) (Catchup, digestState) {
 	d := Digest{At: now, Sections: map[Section][]DigestItem{}, Total: len(threads)}
-	next := digestState{At: now, Beads: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
-	byID := map[string]Bead{}
+	next := digestState{At: now, Tasks: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
+	byID := map[string]Task{}
 	prOwner := map[string]string{}
-	var open []Bead
+	var open []Task
 	for _, th := range threads {
-		byID[th.Bead.ID] = th.Bead
-		if th.Bead.Status == StatusClosed {
+		byID[th.Task.ID] = th.Task
+		if th.Task.Status == StatusClosed {
 			continue
 		}
-		open = append(open, th.Bead)
+		open = append(open, th.Task)
 		state := th.derived()
 		sec := sectionFor(state)
-		next.Beads[th.Bead.ID] = sec
-		if n := len(autoNotes(th.Bead.Notes)); n > 0 {
-			next.Auto[th.Bead.ID] = n
+		next.Tasks[th.Task.ID] = sec
+		if n := len(autoNotes(th.Task.Notes)); n > 0 {
+			next.Auto[th.Task.ID] = n
 		}
-		it := DigestItem{State: state, Bead: th.Bead, Section: sec, Blockers: th.Blockers, Agent: state.Agent, Stale: state.stale(now)}
+		it := DigestItem{State: state, Task: th.Task, Section: sec, Blockers: th.Blockers, Agent: state.Agent, Stale: state.stale(now)}
 		if th.PR != nil {
 			pr := digestObservationWith(*th.PR, cfg.IgnoreChecks)
 			it.PR = &pr
@@ -290,7 +290,7 @@ func catchupFromThreadsAt(cfg Config, threads []Thread, closed []Bead, snoozes S
 			if pr.URL != "" {
 				next.PRs[pr.URL] = pr
 				if _, taken := prOwner[pr.URL]; !taken {
-					prOwner[pr.URL] = th.Bead.ID
+					prOwner[pr.URL] = th.Task.ID
 				}
 			}
 		}
@@ -303,7 +303,7 @@ func catchupFromThreadsAt(cfg Config, threads []Thread, closed []Bead, snoozes S
 		}
 		d.Sections[sec] = append(d.Sections[sec], it)
 	}
-	var closedSince []Bead
+	var closedSince []Task
 	for _, b := range closed {
 		byID[b.ID] = b
 		if !prev.At.IsZero() && !b.ClosedAt.Before(prev.At) {
@@ -383,7 +383,7 @@ func catchupDecidedItems(steps []autoStep) []CatchupEvent {
 			kind = catchupKindAttestedClose
 		}
 		out = append(out, CatchupEvent{
-			Task: s.Bead, Kind: kind, Class: autoClass(s.Note), By: autoActor(s.Note),
+			Task: s.Task, Kind: kind, Class: autoClass(s.Note), By: autoActor(s.Note),
 			Text: oneLine(strings.TrimSpace(strings.TrimPrefix(autoTag.ReplaceAllString(s.Note, ""), "AUTO:"))),
 		})
 	}
@@ -418,24 +418,24 @@ func catchupDecidedLines(steps []autoStep) []string {
 		if c := autoClass(s.Note); c >= 0 {
 			label = fmt.Sprintf("C%d", c)
 		}
-		out = append(out, fmt.Sprintf("%s %s: %s", s.Bead, label, oneLine(autoTag.ReplaceAllString(s.Note, "AUTO: "))))
+		out = append(out, fmt.Sprintf("%s %s: %s", s.Task, label, oneLine(autoTag.ReplaceAllString(s.Note, "AUTO: "))))
 	}
 	return out
 }
 
 func catchupActionFor(it DigestItem) CatchupAction {
-	a := CatchupAction{Task: it.Bead.ID, Title: it.Bead.Title, Class: -1, UpdatedAt: it.Bead.UpdatedAt}
+	a := CatchupAction{Task: it.Task.ID, Title: it.Task.Title, Class: -1, UpdatedAt: it.Task.UpdatedAt}
 	if it.PR != nil {
 		// The PR number and state are evidence enough; the raw URL is not
 		// echoed into text or HTML surfaces.
 		a.Evidence = prLine(it.PR, it.OpenPRs)
 	}
-	notes := it.Bead.Notes
+	notes := it.Task.Notes
 	switch {
 	case it.State.Waiting == WaitPrompt:
 		a.Kind = "prompt"
 		a.Question = "worker stopped at an approval prompt"
-		a.Answer = "quartermaster prompt " + it.Bead.ID + ", then answer in the board queue (Q)"
+		a.Answer = "quartermaster prompt " + it.Task.ID + ", then answer in the board queue (Q)"
 		return a
 	case it.State.Waiting == WaitCommand && it.State.Command != "":
 		a.Kind = "run"
@@ -499,7 +499,7 @@ func (a *CatchupAction) applyQuestion(q NeedsMeQuestion) {
 }
 
 func catchupLineFor(it DigestItem) CatchupLine {
-	l := CatchupLine{Task: it.Bead.ID, Title: it.Bead.Title, Detail: itemDetail(it)}
+	l := CatchupLine{Task: it.Task.ID, Title: it.Task.Title, Detail: itemDetail(it)}
 	st := it.State
 	switch {
 	case st.Kind == ThreadWorking:
@@ -640,7 +640,7 @@ func catchupBoardLine(rows []boardRow, snoozes SnoozeState, now time.Time) strin
 	lead := fmt.Sprintf("%d need you", len(items))
 	if len(items) > 0 {
 		top := items[0]
-		lead += " (top: " + top.row.bead.ID
+		lead += " (top: " + top.row.task.ID
 		if top.rec != nil {
 			lead += fmt.Sprintf(" · pick %d %s", *top.rec, top.recLabel)
 		} else if top.runCmd != "" {

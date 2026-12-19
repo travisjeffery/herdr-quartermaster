@@ -336,7 +336,7 @@ func formatDeskHandoffResult(h deskHandoff, d Delegation, result string) string 
 
 // deskHandoffResultFor renders a delegation as `desk wait` prints it once
 // it parks or finishes: its status, then for a finished one the live check
-// of its beads and pull requests and the command that acks its result.
+// of its tasks and pull requests and the command that acks its result.
 func deskHandoffResultFor(cfg Config) func(Delegation) string {
 	check := liveDelegationCheck(cfg)
 	return func(d Delegation) string {

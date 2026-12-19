@@ -5,12 +5,12 @@
 #   - Emits `quartermaster card milestone` on baseline keeps and significant
 #     keep wins (default >= 2.0% improvement over prior best).
 #   - Emits a warning milestone, records a structured `quartermaster card ask`
-#     question card (setting bead status to needs_me), and prints a steer
+#     question card (setting task status to needs_me), and prints a steer
 #     directive when the iteration budget (maxIterations) or a non-keep
 #     plateau (discard / crash / checks_failed) is reached.
 #
 # Environment variables (optional):
-#   QUARTERMASTER_BEAD                 Bead ID for card milestone / ask calls.
+#   QUARTERMASTER_BEAD                 Task ID for card milestone / ask calls.
 #   QUARTERMASTER_BIN                  Path to quartermaster binary (default: quartermaster).
 #   QUARTERMASTER_AUTORESEARCH_MANIFEST Path to pinned manifest.json for max_iterations.
 #   QM_AUTORESEARCH_MIN_WIN_PCT        Minimum % improvement to emit milestone (default: 2.0).
@@ -448,18 +448,18 @@ def main():
         plateau_runs = 6
     ask_on_stop = (os.environ.get("QM_AUTORESEARCH_ASK_ON_STOP", "1").strip() != "0")
 
-    bead = (os.environ.get("QUARTERMASTER_BEAD") or "").strip()
+    task = (os.environ.get("QUARTERMASTER_BEAD") or "").strip()
     qm_bin = (os.environ.get("QUARTERMASTER_BIN") or "quartermaster").strip() or "quartermaster"
 
     # 1. Emit milestone on baseline keep or significant improvement keep.
-    if bead and status == "keep" and metric is not None:
+    if task and status == "keep" and metric is not None:
         if prev_best is None:
             summary = f"baseline #{run_num or 1}: {metric_name}={fmt_metric(metric, metric_unit)}"
             if desc:
                 summary += f" — {desc}"
             if run_timing_text:
                 summary += f" | {run_timing_text}"
-            args = ["card", "milestone", bead, "--phase", "experiment_baseline", "--status", "ok", "--summary", summary]
+            args = ["card", "milestone", task, "--phase", "experiment_baseline", "--status", "ok", "--summary", summary]
             if commit:
                 args.extend(["--sha", commit])
             run_qm(qm_bin, args)
@@ -485,7 +485,7 @@ def main():
                         summary += f" — {desc}"
                     if run_timing_text:
                         summary += f" | {run_timing_text}"
-                    args = ["card", "milestone", bead, "--phase", "experiment_win", "--status", "ok", "--summary", summary]
+                    args = ["card", "milestone", task, "--phase", "experiment_win", "--status", "ok", "--summary", summary]
                     if commit:
                         args.extend(["--sha", commit])
                     run_qm(qm_bin, args)
@@ -502,16 +502,16 @@ def main():
         if segment_timing_text:
             summary += f" | {segment_timing_text}"
         asked = False
-        if bead:
+        if task:
             run_qm(
                 qm_bin,
-                ["card", "milestone", bead, "--phase", "experiment_budget_reached", "--status", "warn", "--summary", summary],
+                ["card", "milestone", task, "--phase", "experiment_budget_reached", "--status", "warn", "--summary", summary],
             )
             if ask_on_stop:
                 asked = run_qm(
                     qm_bin,
                     [
-                        "card", "ask", bead,
+                        "card", "ask", task,
                         "--question", f"Autoresearch reached iteration budget ({total_runs}/{max_iterations}; best {metric_name}={best_str}). How should I proceed?",
                         "--option", "Finalize winning changes cleanly (strip .auto/ and autoresearch.*) and continue to review/PR",
                         "--option", "Extend campaign budget with a new pinned manifest and maxIterations",
@@ -540,16 +540,16 @@ def main():
         if segment_timing_text:
             summary += f" | {segment_timing_text}"
         asked = False
-        if bead:
+        if task:
             run_qm(
                 qm_bin,
-                ["card", "milestone", bead, "--phase", "experiment_plateau", "--status", "warn", "--summary", summary],
+                ["card", "milestone", task, "--phase", "experiment_plateau", "--status", "warn", "--summary", summary],
             )
             if ask_on_stop:
                 asked = run_qm(
                     qm_bin,
                     [
-                        "card", "ask", bead,
+                        "card", "ask", task,
                         "--question", f"Autoresearch hit plateau ({consecutive_non_keeps} consecutive non-keeps; best {metric_name}={best_str}). How should I proceed?",
                         "--option", "Finalize current best changes cleanly (strip .auto/ and autoresearch.*) and continue to review/PR",
                         "--option", "Continue exploring a new direction within remaining iteration budget",

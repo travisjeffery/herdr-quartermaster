@@ -542,7 +542,7 @@ func TestQMPLocalActor(t *testing.T) {
 		getenv      func(string) string
 		by          string
 		kind, level string
-		bead        string
+		task        string
 		relayed     bool
 		harness     []string
 	}{
@@ -556,7 +556,7 @@ func TestQMPLocalActor(t *testing.T) {
 		{"inbox runner", env(), "inbox-runner", qmpKindInboxRunner, qmpAttestAgent, "", false, nil},
 		{"direct coordinator", env(), "coordinator", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
 		{"unknown claim", env(), "someone", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
-		{"worker claim without a bead", env(), "worker", qmpKindWorker, qmpAttestAgent, "", false, nil},
+		{"worker claim without a task", env(), "worker", qmpKindWorker, qmpAttestAgent, "", false, nil},
 		// Kinds the CLI never carries are not taken from a claim.
 		{"ticker claim", env(), "ticker", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
 		{"verifier claim", env(), "verifier", qmpKindCoordinator, qmpAttestAgent, "", false, nil},
@@ -565,7 +565,7 @@ func TestQMPLocalActor(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			a := qmpLocalActor(cfg, tc.getenv, tc.by, qmpViaCLI, &yes)
-			if a.Kind != tc.kind || a.Attestation.Level != tc.level || a.Bead != tc.bead || a.Attestation.Relayed != tc.relayed || a.Claim != strings.TrimSpace(tc.by) {
+			if a.Kind != tc.kind || a.Attestation.Level != tc.level || a.Task != tc.task || a.Attestation.Relayed != tc.relayed || a.Claim != strings.TrimSpace(tc.by) {
 				t.Fatalf("actor = %+v", a)
 			}
 			if !slices.Equal(a.Attestation.Harness, tc.harness) || a.Attestation.Via != qmpViaCLI || a.Attestation.TTY == nil || !*a.Attestation.TTY {
@@ -606,7 +606,7 @@ func TestQMPEmit(t *testing.T) {
 	at := time.Date(2027, 1, 5, 12, 40, 2, 0, time.FixedZone("EST", -5*3600))
 	e, err := qmpEmit(qmpEvent{
 		Kind: qmpEventDecisionOpened, At: at, Audience: []string{"desk", "device"},
-		Subject: qmpSubject{Bead: "task-14", Decision: "dec-7f3a9c0b1d2e"},
+		Subject: qmpSubject{Task: "task-14", Decision: "dec-7f3a9c0b1d2e"},
 		Data:    json.RawMessage(`{"rev":1,"class":7,"critical":false}`),
 		Text:    "task-14: Apply the plan with its riders? (class 7)",
 	})
@@ -621,7 +621,7 @@ func TestQMPEmit(t *testing.T) {
 		t.Fatalf("journal: %+v, %v", recs, err)
 	}
 	r := recs[0]
-	if r.Kind != journalQMP || r.Action != qmpEventDecisionOpened || r.Bead != "task-14" || r.Class != -1 || !r.At.Equal(at) {
+	if r.Kind != journalQMP || r.Action != qmpEventDecisionOpened || r.Task != "task-14" || r.Class != -1 || !r.At.Equal(at) {
 		t.Fatalf("journal record = %+v", r)
 	}
 	var back qmpEvent

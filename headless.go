@@ -1,7 +1,7 @@
 package main
 
 // The headless coordinator is an opt-in event consumer, not a second task
-// board. Beads owns outcomes. Its model can propose follow-up or blocking; only
+// board. Tasks owns outcomes. Its model can propose follow-up or blocking; only
 // this deterministic reconciler can admit a fixed, fenced worker notification.
 import (
 	"crypto/sha256"
@@ -18,7 +18,7 @@ import (
 )
 
 type headlessEnrollment struct {
-	Bead   string    `json:"bead"`
+	Task   string    `json:"bead"` // compat: phase B (#434)
 	Scope  string    `json:"scope"`
 	Worker string    `json:"worker"`
 	PR     string    `json:"pr"`
@@ -32,7 +32,7 @@ type headlessControl struct {
 }
 type headlessEvent struct {
 	ID        string    `json:"id"`
-	Bead      string    `json:"bead"`
+	Task      string    `json:"bead"` // compat: phase B (#434)
 	Kind      EventKind `json:"kind"`
 	At        time.Time `json:"at"`
 	State     string    `json:"state"`            // received, delivered, processing, action-requested, verified-handled, explicitly-blocked
@@ -54,7 +54,7 @@ type headlessJournal struct {
 }
 type headlessReport struct {
 	ID        string    `json:"id"`
-	Bead      string    `json:"bead,omitempty"`
+	Task      string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Milestone string    `json:"milestone"`
 	Reason    string    `json:"reason"`
 	At        time.Time `json:"at"`
@@ -99,8 +99,8 @@ func (c HeadlessConfig) bounded() HeadlessConfig {
 func headlessDir() string             { return filepath.Join(stateDir(), "headless") }
 func headlessPath(name string) string { return filepath.Join(headlessDir(), name) }
 func headlessHash(v any) string       { b, _ := json.Marshal(v); return fmt.Sprintf("%x", sha256.Sum256(b)) }
-func headlessScope(b Bead, repo string) string {
-	return headlessHash([]string{b.ID, b.Title, b.Description, b.Assignee, repo, beadHost(b)})
+func headlessScope(b Task, repo string) string {
+	return headlessHash([]string{b.ID, b.Title, b.Description, b.Assignee, repo, taskHost(b)})
 }
 func headlessLock(name string, exclusive bool) (*os.File, error) {
 	if err := rpcPrivateDir(headlessDir()); err != nil {
@@ -188,7 +188,7 @@ func headlessTerminal(e *headlessEvent) bool {
 // on one request. Summaries and timestamps never supply authorization or text.
 func (j *headlessJournal) receive(c headlessControl, items []InboxItem) {
 	for _, it := range items {
-		en, ok := c.Enrolled[it.Bead]
+		en, ok := c.Enrolled[it.Task]
 		if !ok || it.At.Before(en.Since) || it.At.IsZero() {
 			continue
 		}
@@ -197,9 +197,9 @@ func (j *headlessJournal) receive(c headlessControl, items []InboxItem) {
 		default:
 			continue
 		}
-		key := headlessHash([]string{en.Bead, en.PR, en.Head, string(it.Kind), en.Scope})
+		key := headlessHash([]string{en.Task, en.PR, en.Head, string(it.Kind), en.Scope})
 		if _, ok := j.Events[key]; !ok {
-			j.Events[key] = &headlessEvent{ID: key, Bead: it.Bead, Kind: it.Kind, At: it.At, State: "received"}
+			j.Events[key] = &headlessEvent{ID: key, Task: it.Task, Kind: it.Kind, At: it.At, State: "received"}
 		}
 	}
 }
@@ -211,7 +211,7 @@ func headlessPublish(e *headlessEvent, now time.Time) error {
 	if e.Reason == "needs_me" {
 		milestone = "decision-needed"
 	}
-	return headlessReportOnce(headlessReport{ID: headlessHash([]string{e.Bead, milestone, e.Reason, fmt.Sprint(e.Episode)}), Bead: e.Bead, Milestone: milestone, Reason: e.Reason, At: now})
+	return headlessReportOnce(headlessReport{ID: headlessHash([]string{e.Task, milestone, e.Reason, fmt.Sprint(e.Episode)}), Task: e.Task, Milestone: milestone, Reason: e.Reason, At: now})
 }
 func headlessReportOnce(r headlessReport) error {
 	dir := headlessPath("reports")
@@ -228,12 +228,12 @@ func headlessReportOnce(r headlessReport) error {
 }
 
 // The seams keep deterministic transition/failure tests independent of models,
-// GitHub, Beads and any live workers.
+// GitHub, Tasks and any live workers.
 type headlessDeps struct {
-	show      func(string) (Bead, error)
-	resource  func(headlessEnrollment, Bead) error
+	show      func(string) (Task, error)
+	resource  func(headlessEnrollment, Task) error
 	status    func(string) (rpcStatus, error)
-	authorize func(Bead) error
+	authorize func(Task) error
 	propose   func(*headlessEvent, func() error) (string, error)
 	send      func(string, rpcRequest) (rpcReply, error)
 	receipt   func(string, string) (rpcReceipt, error)
@@ -261,11 +261,11 @@ func (j *headlessJournal) retry(e *headlessEvent, reason string, c HeadlessConfi
 	return j.save()
 }
 func headlessWorkerText(en headlessEnrollment) string {
-	return fmt.Sprintf("[quartermaster: automated follow-through, not the user, approves nothing] Fresh read confirms the enrolled PR %s at %s is merged. Inspect your bead, saved work and any uncertain action receipts first. Continue only the already-authorized remaining scope, rechecking autonomy and exact resource state before each action. Never replay an action with unknown outcome. This is not approval, an answer to a blocker, or permission to install/deploy. Record verified outcomes or the exact blocker in Beads. Delivery and ending a turn are not completion.", en.PR, en.Head)
+	return fmt.Sprintf("[quartermaster: automated follow-through, not the user, approves nothing] Fresh read confirms the enrolled PR %s at %s is merged. Inspect your task, saved work and any uncertain action receipts first. Continue only the already-authorized remaining scope, rechecking autonomy and exact resource state before each action. Never replay an action with unknown outcome. This is not approval, an answer to a blocker, or permission to install/deploy. Record verified outcomes or the exact blocker in Tasks. Delivery and ending a turn are not completion.", en.PR, en.Head)
 }
 func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headlessEvent, d headlessDeps) error {
 	now := d.now()
-	en, ok := c.Enrolled[e.Bead]
+	en, ok := c.Enrolled[e.Task]
 	if !ok {
 		return errors.New("event no longer enrolled")
 	}
@@ -279,7 +279,7 @@ func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headless
 	if c.Mode != "background" || now.Before(e.Next) {
 		return nil
 	}
-	b, err := d.show(e.Bead)
+	b, err := d.show(e.Task)
 	if err != nil {
 		if e.State == "explicitly-blocked" {
 			return headlessPublish(e, now)
@@ -291,7 +291,7 @@ func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headless
 		// Task truth, not a model claim. A worker must use the existing close verifier.
 		e.State = "verified-handled"
 		e.Episode = 0
-		e.Reason = "bead-closed"
+		e.Reason = compatReasonTaskClosed
 		if err := j.save(); err != nil {
 			return err
 		}
@@ -326,7 +326,7 @@ func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headless
 	}
 	if e.Request != "" {
 		// Reconcile receipts, never infer success from an idle worker/model turn.
-		r, err := d.receipt(e.Bead, e.Request)
+		r, err := d.receipt(e.Task, e.Request)
 		if err != nil {
 			return j.block(e, "delivery-unknown", now)
 		}
@@ -350,7 +350,7 @@ func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headless
 	if err := d.resource(en, b); err != nil {
 		return j.block(e, "scope-or-resource-changed", now)
 	}
-	st, err := d.status(e.Bead)
+	st, err := d.status(e.Task)
 	if err != nil {
 		e.Attempt++
 		return j.retry(e, "worker-unavailable", hc, now)
@@ -393,14 +393,14 @@ func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headless
 		return j.block(e, "consumer-blocked", now)
 	}
 	// Revalidate after the model turn. No model field can expand this action.
-	gate, err := headlessAdmission(e.Bead, c.Epoch)
+	gate, err := headlessAdmission(e.Task, c.Epoch)
 	if err != nil {
 		return err
 	}
 	if gate != nil {
 		defer gate.Close()
 	}
-	b, err = d.show(e.Bead)
+	b, err = d.show(e.Task)
 	if err != nil || b.Status != StatusInProgress {
 		return j.block(e, "task-state-changed", now)
 	}
@@ -410,17 +410,17 @@ func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headless
 	if err = d.authorize(b); err != nil {
 		return j.block(e, "authorization-required", now)
 	}
-	st, err = d.status(e.Bead)
+	st, err = d.status(e.Task)
 	if err != nil || st.Phase != "idle" {
 		return j.block(e, "worker-state-changed", now)
 	}
-	e.Request = "follow-" + headlessHash([]string{en.Bead, en.PR, en.Head, en.Scope})
+	e.Request = "follow-" + headlessHash([]string{en.Task, en.PR, en.Head, en.Scope})
 	e.Requested = now
 	e.State = "action-requested"
 	if err = j.save(); err != nil {
 		return err
 	} // durable intent BEFORE any downstream action
-	r, err := d.send(e.Bead, rpcRequest{Op: "prompt", ID: e.Request, Text: headlessWorkerText(en), Owner: c.Epoch})
+	r, err := d.send(e.Task, rpcRequest{Op: "prompt", ID: e.Request, Text: headlessWorkerText(en), Owner: c.Epoch})
 	if err != nil || r.Receipt == nil {
 		return j.block(e, "delivery-unknown", now)
 	}

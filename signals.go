@@ -19,10 +19,10 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// Signals are named facts a worker sets on its own bead for other workers to
-// wait on: "task-11/deploy is verified". A signal is addressed <bead>/<name>,
+// Signals are named facts a worker sets on its own task for other workers to
+// wait on: "task-11/deploy is verified". A signal is addressed <task>/<name>,
 // its latest value wins and its history is kept, one JSON line per value, in
-// signals/<bead>/<name>.jsonl. Waiting is a watch of kind signal
+// signals/<task>/<name>.jsonl. Waiting is a watch of kind signal
 // (watch.go), so a waiter is woken once by the ticker instead of polling in
 // its own context.
 //
@@ -61,7 +61,7 @@ type signalEvidence struct {
 type signalRecord struct {
 	V        int              `json:"v"`
 	ID       string           `json:"id"`
-	Bead     string           `json:"bead"`
+	Task     string           `json:"bead"` // compat: phase B (#434)
 	Name     string           `json:"name"`
 	Value    string           `json:"value"`
 	Seq      int64            `json:"seq"`
@@ -75,14 +75,14 @@ type signalRecord struct {
 	At        time.Time  `json:"at"`
 }
 
-// Addr is the signal's address, <bead>/<name>.
-func (s signalRecord) Addr() string { return s.Bead + "/" + s.Name }
+// Addr is the signal's address, <task>/<name>.
+func (s signalRecord) Addr() string { return s.Task + "/" + s.Name }
 
 // signalEmitRequest is one emit. Its digest (without key) binds an
 // idempotency key in the signal family.
 type signalEmitRequest struct {
 	V        int              `json:"v"`
-	Bead     string           `json:"bead"`
+	Task     string           `json:"bead"` // compat: phase B (#434)
 	Name     string           `json:"name"`
 	Value    string           `json:"value"`
 	Source   string           `json:"source"`
@@ -93,15 +93,15 @@ type signalEmitRequest struct {
 
 func signalsDir() string { return filepath.Join(stateDir(), "signals") }
 
-func signalPath(bead, name string) string {
-	return filepath.Join(signalsDir(), bead, name+".jsonl")
+func signalPath(task, name string) string {
+	return filepath.Join(signalsDir(), task, name+".jsonl")
 }
 
-// checkCoordBead refuses a bead id that is not one: a signal or lease names
-// its bead in a path and in a wake.
-func checkCoordBead(field, bead string) error {
-	if !beadName.MatchString(bead) || len(bead) > 128 {
-		return qmpErr(qmpInvalidRequest, map[string]any{"field": field}, "%s %q is not a bead id", field, bead)
+// checkCoordTask refuses a task id that is not one: a signal or lease names
+// its task in a path and in a wake.
+func checkCoordTask(field, task string) error {
+	if !taskName.MatchString(task) || len(task) > 128 {
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": field}, "%s %q is not a task id", field, task)
 	}
 	return nil
 }
@@ -115,20 +115,20 @@ func checkSignalWord(field, s string) error {
 	return nil
 }
 
-// parseSignalAddr splits <bead>/<name>.
-func parseSignalAddr(addr string) (bead, name string, err error) {
-	bead, name, ok := strings.Cut(strings.TrimSpace(addr), "/")
+// parseSignalAddr splits <task>/<name>.
+func parseSignalAddr(addr string) (task, name string, err error) {
+	task, name, ok := strings.Cut(strings.TrimSpace(addr), "/")
 	if !ok {
 		return "", "", qmpErr(qmpInvalidRequest, map[string]any{"field": "signal"},
-			"signal %q is not <bead>/<name> (task-11/deploy)", addr)
+			"signal %q is not <task>/<name> (task-11/deploy)", addr)
 	}
-	if err := checkCoordBead("bead", bead); err != nil {
+	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return "", "", err
 	}
 	if err := checkSignalWord("name", name); err != nil {
 		return "", "", err
 	}
-	return bead, name, nil
+	return task, name, nil
 }
 
 // parseSignalEvidence reads one --evidence: an http(s) URL, its kind taken
@@ -172,7 +172,7 @@ func validateSignalEmit(req *signalEmitRequest) error {
 	if err := qmpCheckVersion(req.V); err != nil {
 		return err
 	}
-	if err := checkCoordBead("bead", req.Bead); err != nil {
+	if err := checkCoordTask(compatTaskKey, req.Task); err != nil {
 		return err
 	}
 	if err := checkSignalWord("name", req.Name); err != nil {
@@ -218,23 +218,23 @@ func validateSignalEmit(req *signalEmitRequest) error {
 
 // withSignalLock runs fn holding the signal's flock: emits of one signal
 // serialize, so seq rises by one per value.
-func withSignalLock(bead, name string, fn func() error) error {
+func withSignalLock(task, name string, fn func() error) error {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return err
 	} else if ok {
-		return rt.withAdvisoryLock(context.Background(), "signal:"+bead+"/"+name, fn)
+		return rt.withAdvisoryLock(context.Background(), "signal:"+task+"/"+name, fn)
 	}
-	dir := filepath.Join(signalsDir(), bead)
+	dir := filepath.Join(signalsDir(), task)
 	return withFlock(dir, filepath.Join(dir, name+".lock"), fn)
 }
 
-// readSignalHistory is every value of bead/name, oldest first; nil when it
+// readSignalHistory is every value of task/name, oldest first; nil when it
 // was never set. A line that does not parse (a write cut short) is skipped.
-func readSignalHistory(bead, name string) ([]signalRecord, error) {
+func readSignalHistory(task, name string) ([]signalRecord, error) {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return nil, err
 	} else if ok {
-		list, lerr := rt.ops.ListSignals(context.Background(), bead, name)
+		list, lerr := rt.ops.ListSignals(context.Background(), task, name)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -243,7 +243,7 @@ func readSignalHistory(bead, name string) ([]signalRecord, error) {
 		}
 		return storeConvert[[]signalRecord](list)
 	}
-	b, err := os.ReadFile(signalPath(bead, name))
+	b, err := os.ReadFile(signalPath(task, name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -264,9 +264,9 @@ func readSignalHistory(bead, name string) ([]signalRecord, error) {
 	return out, nil
 }
 
-// latestSignal is bead/name's current value, or nil.
-func latestSignal(bead, name string) (*signalRecord, error) {
-	hist, err := readSignalHistory(bead, name)
+// latestSignal is task/name's current value, or nil.
+func latestSignal(task, name string) (*signalRecord, error) {
+	hist, err := readSignalHistory(task, name)
 	if err != nil || len(hist) == 0 {
 		return nil, err
 	}
@@ -289,8 +289,8 @@ func emitSignal(req signalEmitRequest, by *qmpActor, now time.Time) (signalRecor
 	return qmpIdempotent(qmpFamilySignal, req.Key, req, qmpIDSignal, now, func(id string) (signalRecord, error) {
 		var rec signalRecord
 		fresh := false
-		err := withSignalLock(req.Bead, req.Name, func() error {
-			hist, err := readSignalHistory(req.Bead, req.Name)
+		err := withSignalLock(req.Task, req.Name, func() error {
+			hist, err := readSignalHistory(req.Task, req.Name)
 			if err != nil {
 				return err
 			}
@@ -303,7 +303,7 @@ func emitSignal(req signalEmitRequest, by *qmpActor, now time.Time) (signalRecor
 				seq = max(seq, h.Seq)
 			}
 			rec = signalRecord{
-				V: qmpVersion, ID: id, Bead: req.Bead, Name: req.Name, Value: req.Value,
+				V: qmpVersion, ID: id, Task: req.Task, Name: req.Name, Value: req.Value,
 				Seq: seq + 1, Source: req.Source, By: by, Evidence: req.Evidence, Note: req.Note, At: now,
 			}
 			fresh = true
@@ -321,7 +321,7 @@ func emitSignal(req signalEmitRequest, by *qmpActor, now time.Time) (signalRecor
 				rec, cerr = storeConvert[signalRecord](stored)
 				return cerr
 			}
-			return appendPrivateJSONL(signalPath(req.Bead, req.Name), rec)
+			return appendPrivateJSONL(signalPath(req.Task, req.Name), rec)
 		})
 		if err != nil {
 			return signalRecord{}, err
@@ -330,7 +330,7 @@ func emitSignal(req signalEmitRequest, by *qmpActor, now time.Time) (signalRecor
 			data, _ := json.Marshal(map[string]any{"name": rec.Name, "value": rec.Value, "seq": rec.Seq, "source": rec.Source})
 			_, _ = qmpEmit(qmpEvent{
 				Kind: qmpEventSignalSet, At: now, Audience: []string{"coordinator"},
-				Subject: qmpSubject{Bead: rec.Bead, Signal: rec.ID},
+				Subject: qmpSubject{Task: rec.Task, Signal: rec.ID},
 				Data:    data,
 				Text:    fmt.Sprintf("%s = %s (%s)", rec.Addr(), rec.Value, rec.Source),
 			})
@@ -339,15 +339,15 @@ func emitSignal(req signalEmitRequest, by *qmpActor, now time.Time) (signalRecor
 	})
 }
 
-// listSignals is the latest value of every signal, of one bead when bead is
-// set, ordered by bead and name.
-func listSignals(bead string) ([]signalRecord, error) {
+// listSignals is the latest value of every signal, of one task when task is
+// set, ordered by task and name.
+func listSignals(task string) ([]signalRecord, error) {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return nil, err
 	} else if ok {
-		return rt.listLatestSignals(context.Background(), bead)
+		return rt.listLatestSignals(context.Background(), task)
 	}
-	beads, err := os.ReadDir(signalsDir())
+	tasks, err := os.ReadDir(signalsDir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -355,8 +355,8 @@ func listSignals(bead string) ([]signalRecord, error) {
 		return nil, err
 	}
 	var out []signalRecord
-	for _, bd := range beads {
-		if !bd.IsDir() || (bead != "" && bd.Name() != bead) || !beadName.MatchString(bd.Name()) {
+	for _, bd := range tasks {
+		if !bd.IsDir() || (task != "" && bd.Name() != task) || !taskName.MatchString(bd.Name()) {
 			continue
 		}
 		files, err := os.ReadDir(filepath.Join(signalsDir(), bd.Name()))
@@ -378,12 +378,12 @@ func listSignals(bead string) ([]signalRecord, error) {
 		}
 	}
 	slices.SortFunc(out, func(a, b signalRecord) int {
-		return cmp.Or(strings.Compare(a.Bead, b.Bead), strings.Compare(a.Name, b.Name))
+		return cmp.Or(strings.Compare(a.Task, b.Task), strings.Compare(a.Name, b.Name))
 	})
 	return out, nil
 }
 
-// signalByText names who set s, for a wake or a listing: kinds and bead ids
+// signalByText names who set s, for a wake or a listing: kinds and task ids
 // only, never free text.
 func signalByText(s signalRecord) string {
 	if s.Source == signalObserved {
@@ -394,8 +394,8 @@ func signalByText(s signalRecord) string {
 	}
 	who := s.By.Kind
 	switch {
-	case s.By.Bead != "":
-		who += " " + s.By.Bead
+	case s.By.Task != "":
+		who += " " + s.By.Task
 	case s.By.Name != "" && s.By.Name != s.By.Kind:
 		who += " " + s.By.Name
 	}
@@ -406,7 +406,7 @@ func signalByText(s signalRecord) string {
 // first value set after AfterSeq that is one of Values (any value when
 // Values is empty).
 type SignalWatchParams struct {
-	Bead     string   `json:"bead"`
+	Task     string   `json:"bead"` // compat: phase B (#434)
 	Name     string   `json:"name"`
 	Values   []string `json:"values,omitempty"`
 	AfterSeq int64    `json:"after_seq"`
@@ -415,17 +415,17 @@ type SignalWatchParams struct {
 // signalWatchLabel is a signal watch's default label.
 func signalWatchLabel(p SignalWatchParams) string {
 	if len(p.Values) == 0 {
-		return fmt.Sprintf("signal %s/%s set", p.Bead, p.Name)
+		return fmt.Sprintf("signal %s/%s set", p.Task, p.Name)
 	}
-	return fmt.Sprintf("signal %s/%s = %s", p.Bead, p.Name, strings.Join(p.Values, "|"))
+	return fmt.Sprintf("signal %s/%s = %s", p.Task, p.Name, strings.Join(p.Values, "|"))
 }
 
 // validateSignalWatchParams checks a signal watch's parameters.
 func validateSignalWatchParams(p *SignalWatchParams) error {
 	if p == nil {
-		return errors.New("signal watches are registered with `quartermaster signal wait <bead>/<name> --value V`")
+		return errors.New("signal watches are registered with `quartermaster signal wait <task>/<name> --value V`")
 	}
-	if err := checkCoordBead("bead", p.Bead); err != nil {
+	if err := checkCoordTask(compatTaskKey, p.Task); err != nil {
 		return err
 	}
 	if err := checkSignalWord("name", p.Name); err != nil {
@@ -449,7 +449,7 @@ func evalSignalWatch(p *SignalWatchParams) (watchEvalResult, error) {
 	if p == nil {
 		return watchEvalResult{}, errors.New("missing signal params")
 	}
-	hist, err := readSignalHistory(p.Bead, p.Name)
+	hist, err := readSignalHistory(p.Task, p.Name)
 	if err != nil {
 		return watchEvalResult{}, err
 	}

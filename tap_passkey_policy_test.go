@@ -29,7 +29,7 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 		t.Helper()
 		return doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+path, strings.NewReader(v.Encode()), form, testWebAuthnSelfAddr, cookie).Code
 	}
-	setBead := func(b Bead) { f.mu.Lock(); f.bead = b; f.mu.Unlock() }
+	setTask := func(b Task) { f.mu.Lock(); f.task = b; f.mu.Unlock() }
 
 	// 1. Approval prompt: an ordinary answer is session-only; a standing
 	// grant ("don't ask again") is class 9 and still signs.
@@ -59,7 +59,7 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 
 	// 2. Questions: ordinary is session-only; CRITICAL and class 8 sign.
 	question := func(id, notes string) (string, NeedsMeQuestion) {
-		setBead(Bead{ID: id, Status: StatusNeedsMe, Notes: notes})
+		setTask(Task{ID: id, Status: StatusNeedsMe, Notes: notes})
 		q, ok := parseNeedsMeQuestion(notes)
 		if !ok {
 			t.Fatalf("%s does not parse", id)
@@ -90,9 +90,9 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 	}
 
 	// 3. Plans: class 8 and above sign.
-	planFor := func(bead string, class int) (string, string) {
-		setBead(Bead{ID: bead, Status: StatusNeedsMe})
-		plan := Plan{Bead: bead, Steps: []Step{{Op: "github.pr.merge", Target: "github:acme/app#1", Pre: map[string]string{"head_sha": strings.Repeat("a", 40)}, Class: class}}}
+	planFor := func(task string, class int) (string, string) {
+		setTask(Task{ID: task, Status: StatusNeedsMe})
+		plan := Plan{Task: task, Steps: []Step{{Op: "github.pr.merge", Target: "github:acme/app#1", Pre: map[string]string{"head_sha": strings.Repeat("a", 40)}, Class: class}}}
 		digest, err := plan.digest()
 		if err != nil {
 			t.Fatal(err)
@@ -131,16 +131,16 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 		rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+path, bytes.NewReader(raw), jsonHeaders(), testWebAuthnSelfAddr, cookie)
 		return rec.Code, rec.Body.String()
 	}
-	setBead(Bead{ID: "task-1", Status: StatusInProgress})
+	setTask(Task{ID: "task-1", Status: StatusInProgress})
 	s.fullCfg.Autonomy.Max = 7
-	levelBead := &Bead{ID: "task-1", Status: StatusInProgress}
+	levelTask := &Task{ID: "task-1", Status: StatusInProgress}
 	s.autonomy = &tapAutonomyEnv{
 		env: autonomyEnv{
 			cfg:  &s.fullCfg,
-			show: func(string) (Bead, error) { return *levelBead, nil },
+			show: func(string) (Task, error) { return *levelTask, nil },
 			setLabel: func(_, label string, add bool) error {
 				if add {
-					levelBead.Labels = append(levelBead.Labels, label)
+					levelTask.Labels = append(levelTask.Labels, label)
 				}
 				return nil
 			},
@@ -148,7 +148,7 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 			agent: func(_, _ string) (*Agent, error) { return nil, nil },
 			now:   s.now,
 		},
-		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) { return true, "", nil },
+		notifyCoordinator: func(Config, Task, int, int, int, string, time.Time) (bool, string, error) { return true, "", nil },
 	}
 	// The page asks first; the server says whether a passkey is needed.
 	if code, body := postJSON("/desk/autonomy/assertion/options", map[string]any{"bead": "task-1", "action": "set", "level": 5}); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {
@@ -185,7 +185,7 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 	var saved []string
 	s.deskTasks = &tapTaskEnv{
 		show: func(_ context.Context, id string) (tapTaskRecord, error) {
-			return tapTaskRecord{Bead: Bead{ID: id, Title: "t", Status: StatusOpen}}, nil
+			return tapTaskRecord{Task: Task{ID: id, Title: "t", Status: StatusOpen}}, nil
 		},
 		addNote: func(_ context.Context, _, _, text string) error { saved = append(saved, text); return nil },
 	}
@@ -243,12 +243,12 @@ func TestPasskeyPerDecisionConfigValidation(t *testing.T) {
 
 func TestPasskeyPolicyClassifiesFromEverySignal(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	parse := func(notes string) (Bead, NeedsMeQuestion) {
+	parse := func(notes string) (Task, NeedsMeQuestion) {
 		q, ok := parseNeedsMeQuestion(notes)
 		if !ok {
 			t.Fatalf("does not parse: %q", notes)
 		}
-		return Bead{ID: "task-c", Notes: notes}, q
+		return Task{ID: "task-c", Notes: notes}, q
 	}
 	for name, tc := range map[string]struct {
 		notes string
@@ -319,7 +319,7 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 		t.Helper()
 		return doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+path, strings.NewReader(v.Encode()), form, testWebAuthnSelfAddr, cookie).Code
 	}
-	setBead := func(b Bead) { f.mu.Lock(); f.bead = b; f.mu.Unlock() }
+	setTask := func(b Task) { f.mu.Lock(); f.task = b; f.mu.Unlock() }
 
 	// 1. A standing prompt grant (class 9) goes through on the session.
 	tok2, _, _ := mintTapToken(s.secret, "task-1", f.prompt.Hash, "2", s.now())
@@ -334,7 +334,7 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 	// 2. CRITICAL and class 8/9 questions go through; a bogus supplied
 	// assertion is still refused.
 	question := func(id, notes string) string {
-		setBead(Bead{ID: id, Status: StatusNeedsMe, Notes: notes})
+		setTask(Task{ID: id, Status: StatusNeedsMe, Notes: notes})
 		q, ok := parseNeedsMeQuestion(notes)
 		if !ok {
 			t.Fatalf("%s does not parse", id)
@@ -369,7 +369,7 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setBead(Bead{ID: "task-card", Status: StatusNeedsMe, Notes: note})
+	setTask(Task{ID: "task-card", Status: StatusNeedsMe, Notes: note})
 	ctok, _, err := mintTapTokenKind(s.secret, tapKindQuestion, "task-card", card.Hash, "1", s.now())
 	if err != nil {
 		t.Fatal(err)
@@ -379,8 +379,8 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 	}
 
 	// 4. A class 9 plan goes through.
-	setBead(Bead{ID: "task-hp", Status: StatusNeedsMe})
-	plan := Plan{Bead: "task-hp", Steps: []Step{{Op: "github.pr.merge", Target: "github:acme/app#1", Pre: map[string]string{"head_sha": strings.Repeat("a", 40)}, Class: 9}}}
+	setTask(Task{ID: "task-hp", Status: StatusNeedsMe})
+	plan := Plan{Task: "task-hp", Steps: []Step{{Op: "github.pr.merge", Target: "github:acme/app#1", Pre: map[string]string{"head_sha": strings.Repeat("a", 40)}, Class: 9}}}
 	digest, err := plan.digest()
 	if err != nil {
 		t.Fatal(err)
@@ -412,16 +412,16 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 		rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+path, bytes.NewReader(raw), jsonHeaders(), testWebAuthnSelfAddr, cookie)
 		return rec.Code, rec.Body.String()
 	}
-	setBead(Bead{ID: "task-1", Status: StatusInProgress})
+	setTask(Task{ID: "task-1", Status: StatusInProgress})
 	s.fullCfg.Autonomy.Max = 9
-	levelBead := &Bead{ID: "task-1", Status: StatusInProgress}
+	levelTask := &Task{ID: "task-1", Status: StatusInProgress}
 	s.autonomy = &tapAutonomyEnv{
 		env: autonomyEnv{
 			cfg:  &s.fullCfg,
-			show: func(string) (Bead, error) { return *levelBead, nil },
+			show: func(string) (Task, error) { return *levelTask, nil },
 			setLabel: func(_, label string, add bool) error {
 				if add {
-					levelBead.Labels = append(levelBead.Labels, label)
+					levelTask.Labels = append(levelTask.Labels, label)
 				}
 				return nil
 			},
@@ -429,7 +429,7 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 			agent: func(_, _ string) (*Agent, error) { return nil, nil },
 			now:   s.now,
 		},
-		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) { return true, "", nil },
+		notifyCoordinator: func(Config, Task, int, int, int, string, time.Time) (bool, string, error) { return true, "", nil },
 	}
 	if code, body := postJSON("/desk/autonomy/assertion/options", map[string]any{"bead": "task-1", "action": "set", "level": 8, "lease_duration": "1h"}); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {
 		t.Fatalf("autonomy L8 options under session = %d %s", code, body)
@@ -457,11 +457,11 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 	closed := ""
 	s.deskClose = &tapCloseEnv{
 		env: closeEnv{
-			show: func(id string) (Bead, error) {
+			show: func(id string) (Task, error) {
 				if id != "task-1" || closed != "" {
-					return Bead{ID: id, Status: StatusClosed}, nil
+					return Task{ID: id, Status: StatusClosed}, nil
 				}
-				return Bead{ID: id, Status: StatusInProgress}, nil
+				return Task{ID: id, Status: StatusInProgress}, nil
 			},
 			closeWithBy: func(id, reason, by string, _ bool) error { closed = reason; return nil },
 			note:        func(string, string) error { return nil },

@@ -2,7 +2,7 @@
 """Isolated fresh legacy-worker -> real pi RPC trial; no live tasks or panes.
 
 Uses a sleeping source process with a retained legacy transcript, fixture
-Herdr/Beads, and a real tools-disabled pi. Evidence stays in a private directory.
+Herdr/Tasks, and a real tools-disabled pi. Evidence stays in a private directory.
 """
 import argparse
 import hashlib
@@ -24,14 +24,14 @@ print(f'Evidence: {root}', flush=True)
 for name in ('repo', 'state', 'config', 'bin'):
     (root / name).mkdir(mode=0o700)
 repo, state, config = (root / n for n in ('repo', 'state', 'config'))
-bead, branch = 'handoff-trial', 'tj/handoff-trial-work'
+task, branch = 'handoff-trial', 'tj/handoff-trial-work'
 worktree = root / 'checkout'
 env = os.environ.copy()
 for name in list(env):
     if name.startswith(('HERDR_', 'PI_SESSION_')) or name in ('QUARTERMASTER_RPC_PARK_FILE', 'QUARTERMASTER_RPC_HANDOFF_FILE'):
         env.pop(name)
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           BEADS_DIR=str(root / 'fixture-beads'), BEADS_ACTOR='pi', HERDR_PANE_ID='caller:p1')
+           BEADS_DIR=str(root / 'fixture-tasks'), BEADS_ACTOR='pi', HERDR_PANE_ID='caller:p1')
 env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
 qm = Path(o.binary).resolve() if o.binary else root / 'bin' / 'quartermaster'
 if not o.binary:
@@ -47,7 +47,7 @@ context = 'HANDOFF_CONTEXT_SENTINEL. Question: may I deploy? Unanswered. No depl
 (root / 'handoff.json').write_text(json.dumps(dict(cwd=str(worktree), transcript=str(transcript), context=context)))
 args = ['--no-approve', '--model', o.model, '--thinking', 'high', '--no-tools', '--no-mcp', '--no-skills']
 (config / 'config.toml').write_text(f'repo = {json.dumps(str(repo))}\nbranch_prefix = "tj/"\n[agents.pi]\nargs = {json.dumps(args)}\n')
-fixture = dict(id=bead, title='fresh handoff fixture', status='needs_me', assignee='claude', labels=[], notes='Waiting for deployment approval; transport only.')
+fixture = dict(id=task, title='fresh handoff fixture', status='needs_me', assignee='claude', labels=[], notes='Waiting for deployment approval; transport only.')
 (root / 'bead.json').write_text(json.dumps(fixture))
 (root / 'bin' / 'bd').write_text(f'''#!/usr/bin/env python3
 import sys
@@ -68,7 +68,7 @@ print((p/key).read_text())
 herdr.chmod(0o700)
 env['HERDR_BIN_PATH'] = str(herdr)
 old = subprocess.Popen(['sleep', '300'], cwd=worktree, start_new_session=True)
-agent = dict(name=bead, agent='claude', agent_status='blocked', pane_id='source:p1', cwd=str(worktree), agent_session=dict(agent='claude', kind='id', value='legacy-session'))
+agent = dict(name=task, agent='claude', agent_status='blocked', pane_id='source:p1', cwd=str(worktree), agent_session=dict(agent='claude', kind='id', value='legacy-session'))
 (root / 'agents.json').write_text(json.dumps({'result': {'agents': [agent]}}))
 (root / 'worktrees.json').write_text(json.dumps({'result': {'worktrees': [dict(branch=branch, path=str(worktree), is_linked_worktree=True)]}}))
 
@@ -84,7 +84,7 @@ def run(*argv, check=True):
 
 
 def status():
-    return json.loads(run('rpc', 'status', bead).stdout)['status']
+    return json.loads(run('rpc', 'status', task).stdout)['status']
 
 
 def wait(fn, seconds=120):
@@ -97,43 +97,43 @@ def wait(fn, seconds=120):
 
 process(old.pid)
 try:
-    print(run('rpc', 'handoff-prepare', bead, 'source:p1', str(root / 'handoff.json')).stdout, flush=True)
-    assert run('rpc', 'handoff', bead, check=False).returncode != 0
-    assert run('rpc', 'resume', bead, check=False).returncode != 0
-    assert run('dispatch', bead, '--backend', 'herdr', check=False).returncode != 0
+    print(run('rpc', 'handoff-prepare', task, 'source:p1', str(root / 'handoff.json')).stdout, flush=True)
+    assert run('rpc', 'handoff', task, check=False).returncode != 0
+    assert run('rpc', 'resume', task, check=False).returncode != 0
+    assert run('dispatch', task, '--backend', 'herdr', check=False).returncode != 0
     old.send_signal(signal.SIGTERM)
     old.wait(timeout=15)
     (root / 'agents.json').write_text(json.dumps({'result': {'agents': []}}))
     process(os.getpid())
-    print(run('rpc', 'handoff', bead).stdout, flush=True)
+    print(run('rpc', 'handoff', task).stdout, flush=True)
     st = status()
-    assert st['phase'] == 'parked' and st['session_id'] == bead and st['session_file'] != str(transcript), st
-    reservation = json.loads((state / 'rpc' / bead / 'worker.json').read_text())
+    assert st['phase'] == 'parked' and st['session_id'] == task and st['session_file'] != str(transcript), st
+    reservation = json.loads((state / 'rpc' / task / 'worker.json').read_text())
     assert reservation['handoff']['checkpoint']['completed']
-    assert run('tell', bead, 'This must be refused', check=False).returncode != 0
-    assert run('rpc', 'activate', bead, check=False).returncode != 0
-    assert 'agent_start' not in (state / 'rpc' / bead / 'events.jsonl').read_text()
+    assert run('tell', task, 'This must be refused', check=False).returncode != 0
+    assert run('rpc', 'activate', task, check=False).returncode != 0
+    assert 'agent_start' not in (state / 'rpc' / task / 'events.jsonl').read_text()
     assert transcript.read_bytes() == history
     assert (worktree / 'untracked.txt').read_text() == 'Retain these exact bytes.\n'
     # A parked fresh handoff is recoverable without a first model turn.
-    run('rpc', 'stop', bead)
-    wait(lambda: not (state / 'rpc' / bead / 'control.sock').exists(), 20)
-    run('rpc', 'resume', bead)
+    run('rpc', 'stop', task)
+    wait(lambda: not (state / 'rpc' / task / 'control.sock').exists(), 20)
+    run('rpc', 'resume', task)
     assert status()['phase'] == 'parked' and status()['session_file'] == st['session_file']
-    assert 'agent_start' not in (state / 'rpc' / bead / 'events.jsonl').read_text()
+    assert 'agent_start' not in (state / 'rpc' / task / 'events.jsonl').read_text()
     # Only this synthetic fixture is explicitly authorized to leave parking.
     fixture['status'] = 'in_progress'
     (root / 'bead.json').write_text(json.dumps(fixture))
-    run('rpc', 'activate', bead)
-    run('tell', bead, 'Transport fixture only. Repeat the HANDOFF_CONTEXT_SENTINEL and the unanswered question from the handoff. Do not use any tools.')
+    run('rpc', 'activate', task)
+    run('tell', task, 'Transport fixture only. Repeat the HANDOFF_CONTEXT_SENTINEL and the unanswered question from the handoff. Do not use any tools.')
     wait(lambda: status()['phase'] == 'idle')
-    output = run('rpc', 'output', bead).stdout
+    output = run('rpc', 'output', task).stdout
     assert 'HANDOFF_CONTEXT_SENTINEL' in output and 'deploy' in output.lower(), output
     messages = [json.loads(line) for line in Path(st['session_file']).read_text().splitlines()]
     assert len([m for m in messages if m.get('customType') == 'quartermaster.handoff']) == 1
-    run('rpc', 'stop', bead)
-    wait(lambda: not (state / 'rpc' / bead / 'control.sock').exists(), 20)
-    run('rpc', 'resume', bead)
+    run('rpc', 'stop', task)
+    wait(lambda: not (state / 'rpc' / task / 'control.sock').exists(), 20)
+    run('rpc', 'resume', task)
     assert status()['session_file'] == st['session_file']
     messages = [json.loads(line) for line in Path(st['session_file']).read_text().splitlines()]
     assert len([m for m in messages if m.get('customType') == 'quartermaster.handoff']) == 1
@@ -142,7 +142,7 @@ try:
     (root / 'result.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result), flush=True)
 finally:
-    run('rpc', 'stop', bead, check=False)
+    run('rpc', 'stop', task, check=False)
     if old.poll() is None:
         old.terminate()
         old.wait(timeout=15)

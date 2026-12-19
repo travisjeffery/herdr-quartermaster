@@ -82,11 +82,11 @@ func intakeRunCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) error
 	if !cfg.Intake.Enabled {
 		return errors.New("intake is off ([intake] enabled = false); `quartermaster intake` shows what a pass would start")
 	}
-	beads, agents, complete, err := readIntakeInputs(env)
+	tasks, agents, complete, err := readIntakeInputs(env)
 	if err != nil {
 		return err
 	}
-	rep, err := runIntakePass(cfg, env, beads, agents, complete, intakeOpts{})
+	rep, err := runIntakePass(cfg, env, tasks, agents, complete, intakeOpts{})
 	if err != nil {
 		return err
 	}
@@ -205,6 +205,6 @@ func intakeOpenText(open, maxOpen int) string {
 // `quartermaster intake`, documented in main.go's usage text.
 func init() {
 	registerCommand(registeredCommand{Name: "intake", documented: true, Run: func(env commandEnv, args []string) error {
-		return intakeCmd(env.Cfg, liveIntakeEnv(env.Cfg, env.Herdr, Beads{dir: env.Cfg.beadsDir()}), args, env.Stdout)
+		return intakeCmd(env.Cfg, liveIntakeEnv(env.Cfg, env.Herdr, Tasks{dir: env.Cfg.tasksDir()}), args, env.Stdout)
 	}})
 }

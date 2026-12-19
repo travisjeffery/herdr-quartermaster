@@ -34,33 +34,33 @@ func newPGJobFixture(t *testing.T) *pgJobFixture {
 }
 
 func (f *pgJobFixture) env() JobEnv {
-	bd := Beads{}
+	bd := Tasks{}
 	return JobEnv{
 		Cfg:       f.cfg,
 		Show:      bd.Show,
 		Active:    bd.Active,
 		Note:      bd.Note,
 		SetStatus: bd.SetStatus,
-		PRForBead: func(id string) (PR, bool) {
+		PRForTask: func(id string) (PR, bool) {
 			if f.pr.URL == "" {
 				return PR{}, false
 			}
 			return f.pr, true
 		},
-		BeadForPR: func(string) (string, bool) { return "", false },
+		TaskForPR: func(string) (string, bool) { return "", false },
 		ViewPR: func(context.Context, string) (PR, error) {
 			if f.viewErr != nil {
 				return PR{}, f.viewErr
 			}
 			return f.pr, nil
 		},
-		MergePR: func(ctx context.Context, b Bead, pr PR, by string) (string, error) {
+		MergePR: func(ctx context.Context, b Task, pr PR, by string) (string, error) {
 			f.merges++
 			return runJobMergePlan(ctx, f.cfg, b, pr, by, f.now)
 		},
-		Dispatch:    func(b Bead, by string) (string, error) { return "dispatched " + b.ID, nil },
-		Resume:      func(b Bead, by string) (string, error) { return "resumed " + b.ID, nil },
-		StopWorker:  func(b Bead) (string, error) { return "stopped " + b.ID, nil },
+		Dispatch:    func(b Task, by string) (string, error) { return "dispatched " + b.ID, nil },
+		Resume:      func(b Task, by string) (string, error) { return "resumed " + b.ID, nil },
+		StopWorker:  func(b Task) (string, error) { return "stopped " + b.ID, nil },
 		FleetStatus: func() (string, error) { return "1 working", nil },
 		Now:         func() time.Time { return f.now },
 		Logf:        func(string, ...any) {},
@@ -163,7 +163,7 @@ func TestJobsRunEndToEndOnPostgres(t *testing.T) {
 	if v.State != JobStateDone || f.merges != 1 || runner.calls() != 1 || !strings.Contains(v.AuditNote, "MERGED [job:") {
 		t.Fatalf("MERGE through the in-process executor: state %s why %q merges %d runner calls %d note %q", v.State, v.Why, f.merges, runner.calls(), v.AuditNote)
 	}
-	if b, _ := (Beads{}).Show(task); !strings.Contains(b.Notes, "MERGED [job:") {
+	if b, _ := (Tasks{}).Show(task); !strings.Contains(b.Notes, "MERGED [job:") {
 		t.Fatalf("the merge note is not on the task: %q", b.Notes)
 	}
 	for name, want := range map[string]struct {
@@ -249,7 +249,7 @@ func TestDeskActionCreatesATaskOnPostgres(t *testing.T) {
 	if code != http.StatusOK || a.State != JobStateDone || a.Task == "" {
 		t.Fatalf("create = %d %s", code, body)
 	}
-	b, err := (Beads{}).Show(a.Task)
+	b, err := (Tasks{}).Show(a.Task)
 	if err != nil || b.Title != "Write the runbook" || b.Priority != 1 || b.Description != "For the restore drill." || !strings.Contains(b.Notes, "CREATED [") || !strings.Contains(b.Notes, "via desk tap (device iphone181)") {
 		t.Fatalf("created task = %+v, %v", b, err)
 	}
@@ -265,7 +265,7 @@ func TestDeskActionCreatesATaskOnPostgres(t *testing.T) {
 	}
 	found := false
 	for _, ev := range evs.Events {
-		found = found || (ev.Kind == qmpEventRunFinished && ev.Subject.Run == a.ID && ev.Subject.Bead == a.Task)
+		found = found || (ev.Kind == qmpEventRunFinished && ev.Subject.Run == a.ID && ev.Subject.Task == a.Task)
 	}
 	if !found {
 		t.Fatal("no run.finished event for the action")

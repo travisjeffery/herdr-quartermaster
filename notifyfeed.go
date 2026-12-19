@@ -83,7 +83,7 @@ func extractActiveNoteClass(notes string) int {
 // needs_me thread from its live CLASS: note or matching structured question
 // card so polling consumers can prioritize urgent items without an extra lookup.
 func notifyNeedsMeClass(th Thread) *int {
-	notes := th.Bead.Notes
+	notes := th.Task.Notes
 	if pendingCommand(notes) != "" {
 		if n := extractActiveNoteClass(notes); n >= 0 {
 			return inboxIntPtr(n)
@@ -91,7 +91,7 @@ func notifyNeedsMeClass(th Thread) *int {
 		return nil
 	}
 
-	card, hasCard := loadQuestionCard(th.Bead.ID)
+	card, hasCard := loadQuestionCard(th.Task.ID)
 	if q, hasLiveOpts := parseNeedsMeQuestion(notes); hasLiveOpts {
 		if hasCard && (card.Hash == "" || card.Hash == q.Hash) && card.Class != nil {
 			return cloneIntPtr(card.Class)
@@ -131,10 +131,10 @@ func notifyEnvelopeToQMPEvent(clean NotifyEnvelope) qmpEvent {
 	if err != nil || at.IsZero() {
 		at = time.Now().UTC()
 	}
-	bead := ""
+	task := ""
 	for _, it := range clean.Items {
-		if it.Bead != "" {
-			bead = it.Bead
+		if it.Task != "" {
+			task = it.Task
 			break
 		}
 	}
@@ -147,7 +147,7 @@ func notifyEnvelopeToQMPEvent(clean NotifyEnvelope) qmpEvent {
 		Kind:     kind,
 		At:       at.UTC(),
 		Audience: []string{"device"},
-		Subject:  qmpSubject{Bead: bead},
+		Subject:  qmpSubject{Task: task},
 		Data:     data,
 		Text:     text,
 	}

@@ -96,9 +96,9 @@ func projectDeskHandoff(events []DeskEventItem, delegations []Delegation) ([]Des
 	for _, e := range events {
 		if deskDelegationResult(e.Kind) {
 			results[e.DelegationID] = true
-			add(string(e.Kind), e.DelegationID, e.Bead, "")
+			add(string(e.Kind), e.DelegationID, e.Task, "")
 		} else if e.Kind == DeskDecisionNeeded {
-			subject := e.Bead
+			subject := e.Task
 			if subject == "" {
 				subject = e.Target
 			}
@@ -107,13 +107,13 @@ func projectDeskHandoff(events []DeskEventItem, delegations []Delegation) ([]Des
 	}
 	for _, d := range delegations {
 		if !d.Terminal {
-			add(d.State, d.ID, d.Bead, "")
+			add(d.State, d.ID, d.Task, "")
 		} else if !d.Notified && !results[d.ID] {
 			// The terminal append can precede its notification hook. Don't
 			// lose that result, or resurrect one acked before the hook's
 			// completion marker was written. The ticker owns hook repair.
 			if _, emitted := findDeskDelegationEvent(d.ID, deskDelegationKind(d)); !emitted {
-				add("result_awaiting_notification", d.ID, d.Bead, "")
+				add("result_awaiting_notification", d.ID, d.Task, "")
 			}
 		}
 	}

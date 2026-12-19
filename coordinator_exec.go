@@ -288,7 +288,7 @@ type coordinatorExecRequest struct {
 	Op           string `json:"op"`
 	DelegationID string `json:"delegation_id,omitempty"`
 	Goal         string `json:"goal,omitempty"`
-	Bead         string `json:"bead,omitempty"`
+	Task         string `json:"bead,omitempty"` // compat: phase B (#434)
 	Through      string `json:"through,omitempty"`
 	Lines        int    `json:"lines,omitempty"`
 
@@ -438,23 +438,23 @@ func withoutPiArg(args []string, flag string) []string {
 
 // coordinatorExecEnv is Layer 2's environment: the supervisor's, less any
 // worker, pane or session identity it inherited, plus the coordinator's
-// Beads attribution and [agents.pi] env. QUARTERMASTER_COORDINATOR_LAYER
+// Tasks attribution and [agents.pi] env. QUARTERMASTER_COORDINATOR_LAYER
 // tells its tools which layer they serve.
 func coordinatorExecEnv(cfg Config) []string {
 	backend, backendErr := cfg.resolvedStoreBackend(os.Getenv)
 	pg := backendErr == nil && backend == storeBackendPG
-	omitBeadsDir := pg || backendErr != nil
+	omitTasksDir := pg || backendErr != nil
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") {
 			continue
 		}
-		if omitBeadsDir && k == "BEADS_DIR" {
+		if omitTasksDir && k == compatEnvTasksDir {
 			continue
 		}
 		switch k {
-		case "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL", "QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE",
+		case "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL", compatEnvTask, "QUARTERMASTER_ROLE",
 			"QUARTERMASTER_AUTORESEARCH_MANIFEST", "QUARTERMASTER_EXEC_SOCKET", "QUARTERMASTER_RPC",
 			"QUARTERMASTER_RPC_PARK_FILE", "QUARTERMASTER_RPC_HANDOFF_FILE", deskLaneEnv:
 			continue
@@ -462,9 +462,9 @@ func coordinatorExecEnv(cfg Config) []string {
 		env = append(env, kv)
 	}
 	env = append(env, cfg.Agents["pi"].Env...)
-	env = append(env, "BEADS_ACTOR=pi", "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_COORDINATOR_LAYER=exec")
-	if !omitBeadsDir && cfg.BeadsDir != "" {
-		env = append(env, "BEADS_DIR="+cfg.BeadsDir)
+	env = append(env, compatEnvTasksActorPi, "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_COORDINATOR_LAYER=exec")
+	if !omitTasksDir && cfg.TasksDir != "" {
+		env = append(env, compatEnvTasksDirAssign+cfg.TasksDir)
 	}
 	if pg {
 		if qm, err := shimBinary(); err == nil {
@@ -874,7 +874,7 @@ func (s *coordinatorExec) reconcile(restart bool, prevSession string) ([]Delegat
 		}
 		switch r.State {
 		case execReceiptPending:
-			queue = append(queue, queued{id, d.CreatedAt, d.Bead})
+			queue = append(queue, queued{id, d.CreatedAt, d.Task})
 		case execReceiptIntent, execReceiptAccepted:
 			if r.SessionFile == "" {
 				r.SessionFile = prevSession
@@ -1209,7 +1209,7 @@ func (s *coordinatorExec) status() coordinatorExecStatus {
 
 // enqueue records a pending receipt for a queued delegation and wakes the
 // deliverer. A delegation already received answers with its receipt and
-// Deduped, never a second delivery. Goal and bead, when given, must match
+// Deduped, never a second delivery. Goal and task, when given, must match
 // the store, which is what pi is told.
 func (s *coordinatorExec) enqueue(req coordinatorExecRequest) coordinatorExecReply {
 	fail := func(err error) coordinatorExecReply { return coordinatorExecReply{Error: err.Error()} }
@@ -1224,8 +1224,8 @@ func (s *coordinatorExec) enqueue(req coordinatorExecRequest) coordinatorExecRep
 	if g := strings.TrimSpace(req.Goal); g != "" && g != d.Goal {
 		return fail(fmt.Errorf("%w: goal does not match stored delegation %s", errDelegation, id))
 	}
-	if b := strings.TrimSpace(req.Bead); b != "" && b != d.Bead {
-		return fail(fmt.Errorf("%w: bead %s does not match stored delegation %s", errDelegation, b, id))
+	if b := strings.TrimSpace(req.Task); b != "" && b != d.Task {
+		return fail(fmt.Errorf("%w: task %s does not match stored delegation %s", errDelegation, b, id))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2258,20 +2258,20 @@ func tailCoordinatorExecFile(path string, n int) ([]string, error) {
 func coordinatorExecDelegationPrompt(d Delegation) string {
 	head, _ := json.Marshal(struct {
 		DelegationID string    `json:"delegation_id"`
-		Bead         string    `json:"bead,omitempty"`
+		Task         string    `json:"bead,omitempty"` // compat: phase B (#434)
 		CreatedBy    string    `json:"created_by,omitempty"`
 		CreatedAt    time.Time `json:"created_at"`
-	}{d.ID, d.Bead, d.CreatedBy, d.CreatedAt})
+	}{d.ID, d.Task, d.CreatedBy, d.CreatedAt})
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s\n", coordinatorExecDelegationTag, head)
 	b.WriteString("The Desk Session delegated this to you, the background coordinator.\n\nGoal:\n")
 	b.WriteString(d.Goal)
 	b.WriteString("\n\n")
-	if d.Bead != "" {
-		fmt.Fprintf(&b, "Focus bead: %s (`quartermaster task show %s`).\n", d.Bead, d.Bead)
+	if d.Task != "" {
+		fmt.Fprintf(&b, "Focus task: %s (`quartermaster task show %s`).\n", d.Task, d.Task)
 	}
 	b.WriteString("Work it as you would a coordinator request from the user, within the autonomy dial; it approves nothing the dial does not. ")
-	b.WriteString("A decision only the user can make, while other work goes on, goes on its bead as needs_me, where the Desk Session sees it; the delegation stays open meanwhile. ")
+	b.WriteString("A decision only the user can make, while other work goes on, goes on its task as needs_me, where the Desk Session sees it; the delegation stays open meanwhile. ")
 	b.WriteString("When it ends, report back exactly once:\n")
 	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status done --summary \"<what happened>\" [--beads <id,...>]\n", d.ID)
 	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status blocked --summary \"<why it could not be done>\"\n", d.ID)
@@ -2293,11 +2293,11 @@ func coordinatorExecRecoveryPrompt(ds []Delegation) string {
 	fmt.Fprintf(&b, "%s %s\n", coordinatorExecRecoveryTag, head)
 	b.WriteString("[quartermaster: automated, not the user, approves nothing] Session handoff: inspect these open deliveries (some may be ambiguous). This is not a new ask, command or approval. Do not replay them:\n")
 	for _, d := range ds {
-		bead := ""
-		if d.Bead != "" {
-			bead = " (bead " + shortTitle(d.Bead, 80) + ")"
+		task := ""
+		if d.Task != "" {
+			task = " (task " + shortTitle(d.Task, 80) + ")"
 		}
-		fmt.Fprintf(&b, "- %s%s [%s] goal: %s; checkpoint: %s\n", d.ID, bead, d.State, shortTitle(d.Goal, 180), shortTitle(d.Summary, 120))
+		fmt.Fprintf(&b, "- %s%s [%s] goal: %s; checkpoint: %s\n", d.ID, task, d.State, shortTitle(d.Goal, 180), shortTitle(d.Summary, 120))
 	}
 	fmt.Fprintf(&b, "Showing %d of %d; use `quartermaster coordinator status` for the full list and `quartermaster coordinator status <id>` for durable details.\n", len(ds), count)
 	b.WriteString("Re-check each one's real state (`quartermaster task show`, `gh`) before acting, then continue it or report it with `quartermaster coordinator reply <id> --status done|blocked|needs_tj --summary \"...\"`.\n")
@@ -2367,11 +2367,11 @@ func coordinatorExecInboxDeltaPrompt(through string, items []InboxItem, omitted 
 	fmt.Fprintf(&b, "%s {\"through\":%q}\n", coordinatorExecInboxTag, through)
 	b.WriteString("[quartermaster ticker: automated, not the user, approves nothing] New inbox items (`quartermaster inbox done <file>` when handled):\n")
 	for _, it := range items {
-		bead := it.Bead
-		if bead == "" {
-			bead = "-"
+		task := it.Task
+		if task == "" {
+			task = "-"
 		}
-		fmt.Fprintf(&b, "- %s %s [%s] %s\n", it.At.UTC().Format("15:04Z"), bead, it.Kind, shortTitle(oneLine(it.Summary), 300))
+		fmt.Fprintf(&b, "- %s %s [%s] %s\n", it.At.UTC().Format("15:04Z"), task, it.Kind, shortTitle(oneLine(it.Summary), 300))
 		if it.File != "" {
 			fmt.Fprintf(&b, "  file: %s\n", it.File)
 		}
@@ -2512,7 +2512,7 @@ func coordinatorExecStatusNow() (coordinatorExecStatus, error) {
 // delivers it once pi is idle. Queued reports that it waits behind a turn
 // or other delegations; Deduped that the supervisor already had it.
 func enqueueCoordinatorExecDelegation(d Delegation) (coordinatorExecReply, error) {
-	return coordinatorExecCall(coordinatorExecRequest{Op: "enqueue_delegation", DelegationID: d.ID, Goal: d.Goal, Bead: d.Bead})
+	return coordinatorExecCall(coordinatorExecRequest{Op: "enqueue_delegation", DelegationID: d.ID, Goal: d.Goal, Task: d.Task})
 }
 
 // notifyCoordinatorExecInbox tells Layer 2 the inbox changed through

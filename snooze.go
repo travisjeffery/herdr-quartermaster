@@ -19,33 +19,33 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// defaultNeedsMeParkedDays is how long an agentless, non-critical needs_me bead
+// defaultNeedsMeParkedDays is how long an agentless, non-critical needs_me task
 // may go untouched before views group it under Parked / Dormant instead of Active.
 const defaultNeedsMeParkedDays = 7
 
-// SnoozeEntry records an active temporary park on a needs_me bead. A snooze
-// stays in effect until Until passes, the bead's UpdatedAt advances past
-// BeadUpdated (or CreatedAt when BeadUpdated is zero), or the bead's active
+// SnoozeEntry records an active temporary park on a needs_me task. A snooze
+// stays in effect until Until passes, the task's UpdatedAt advances past
+// TaskUpdated (or CreatedAt when TaskUpdated is zero), or the task's active
 // question fingerprint changes.
 type SnoozeEntry struct {
 	Until       time.Time `json:"until"`
 	CreatedAt   time.Time `json:"created_at"`
-	BeadUpdated time.Time `json:"bead_updated,omitempty"`
+	TaskUpdated time.Time `json:"bead_updated,omitempty"` // compat: phase B (#434)
 	Asked       string    `json:"asked,omitempty"`
 	Reason      string    `json:"reason,omitempty"`
 }
 
-// SnoozeState is the durable set of per-bead snooze entries in snooze.json.
+// SnoozeState is the durable set of per-task snooze entries in snooze.json.
 type SnoozeState struct {
 	Version int                    `json:"version"`
-	Beads   map[string]SnoozeEntry `json:"beads"`
+	Tasks   map[string]SnoozeEntry `json:"beads"` // compat: phase B (#434)
 }
 
 func snoozePath() string     { return filepath.Join(stateDir(), "snooze.json") }
 func snoozeLockPath() string { return filepath.Join(stateDir(), "snooze.lock") }
 
 func loadSnoozeState() SnoozeState {
-	st := SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}}
+	st := SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}
 	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
 		sst, lerr := rt.ops.LoadSnoozeState(context.Background())
 		if lerr == nil {
@@ -56,8 +56,8 @@ func loadSnoozeState() SnoozeState {
 		if st.Version == 0 {
 			st.Version = 1
 		}
-		if st.Beads == nil {
-			st.Beads = map[string]SnoozeEntry{}
+		if st.Tasks == nil {
+			st.Tasks = map[string]SnoozeEntry{}
 		}
 		return st
 	} else if err != nil {
@@ -68,13 +68,13 @@ func loadSnoozeState() SnoozeState {
 		return st
 	}
 	if err := json.Unmarshal(b, &st); err != nil {
-		return SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}}
+		return SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}
 	}
 	if st.Version == 0 {
 		st.Version = 1
 	}
-	if st.Beads == nil {
-		st.Beads = map[string]SnoozeEntry{}
+	if st.Tasks == nil {
+		st.Tasks = map[string]SnoozeEntry{}
 	}
 	return st
 }
@@ -83,8 +83,8 @@ func saveSnoozeState(st SnoozeState) error {
 	if st.Version == 0 {
 		st.Version = 1
 	}
-	if st.Beads == nil {
-		st.Beads = map[string]SnoozeEntry{}
+	if st.Tasks == nil {
+		st.Tasks = map[string]SnoozeEntry{}
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return err
@@ -114,8 +114,8 @@ func mutateSnoozeState(now time.Time, fn func(*SnoozeState) error) error {
 			if st.Version == 0 {
 				st.Version = 1
 			}
-			if st.Beads == nil {
-				st.Beads = map[string]SnoozeEntry{}
+			if st.Tasks == nil {
+				st.Tasks = map[string]SnoozeEntry{}
 			}
 			if ferr := fn(&st); ferr != nil {
 				return ferr
@@ -141,9 +141,9 @@ func mutateSnoozeState(now time.Time, fn func(*SnoozeState) error) error {
 	}
 	st := loadSnoozeState()
 	// Prune already-expired entries so snooze.json stays bounded.
-	for id, e := range st.Beads {
+	for id, e := range st.Tasks {
 		if !now.Before(e.Until) {
-			delete(st.Beads, id)
+			delete(st.Tasks, id)
 		}
 	}
 	if err := fn(&st); err != nil {
@@ -153,13 +153,13 @@ func mutateSnoozeState(now time.Time, fn func(*SnoozeState) error) error {
 }
 
 // activeFor reports whether b currently has a live, unwoken snooze at now.
-// A snooze ends automatically when its timer expires, when the bead is updated
+// A snooze ends automatically when its timer expires, when the task is updated
 // after it was snoozed, or when a different question is asked.
-func (s SnoozeState) activeFor(b Bead, now time.Time) (SnoozeEntry, bool) {
-	if len(s.Beads) == 0 {
+func (s SnoozeState) activeFor(b Task, now time.Time) (SnoozeEntry, bool) {
+	if len(s.Tasks) == 0 {
 		return SnoozeEntry{}, false
 	}
-	e, ok := s.Beads[b.ID]
+	e, ok := s.Tasks[b.ID]
 	if !ok {
 		return SnoozeEntry{}, false
 	}
@@ -167,10 +167,10 @@ func (s SnoozeState) activeFor(b Bead, now time.Time) (SnoozeEntry, bool) {
 		return SnoozeEntry{}, false
 	}
 	if !b.UpdatedAt.IsZero() {
-		if !e.BeadUpdated.IsZero() && b.UpdatedAt.After(e.BeadUpdated) {
+		if !e.TaskUpdated.IsZero() && b.UpdatedAt.After(e.TaskUpdated) {
 			return SnoozeEntry{}, false
 		}
-		if e.BeadUpdated.IsZero() && !e.CreatedAt.IsZero() && b.UpdatedAt.After(e.CreatedAt) {
+		if e.TaskUpdated.IsZero() && !e.CreatedAt.IsZero() && b.UpdatedAt.After(e.CreatedAt) {
 			return SnoozeEntry{}, false
 		}
 	}
@@ -212,13 +212,13 @@ func parseSnoozeDuration(raw string) (time.Duration, error) {
 }
 
 type snoozeEnv struct {
-	show func(string) (Bead, error)
+	show func(string) (Task, error)
 	now  func() time.Time
 }
 
 func liveSnoozeEnv(cfg Config) snoozeEnv {
 	return snoozeEnv{
-		show: cfg.readBeads().Show,
+		show: cfg.readTasks().Show,
 		now:  time.Now,
 	}
 }
@@ -226,8 +226,8 @@ func liveSnoozeEnv(cfg Config) snoozeEnv {
 func snoozeCmd(_ Config, env snoozeEnv, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("snooze", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	clearFlag := fs.Bool("clear", false, "clear an active snooze on the bead")
-	reasonFlag := fs.String("reason", "", "optional note explaining why the bead was snoozed")
+	clearFlag := fs.Bool("clear", false, "clear an active snooze on the task")
+	reasonFlag := fs.String("reason", "", "optional note explaining why the task was snoozed")
 	jsonFlag := fs.Bool("json", false, "emit snoozes as JSON (when listing)")
 	pos, err := interspersed(fs, args)
 	if err != nil {
@@ -240,16 +240,16 @@ func snoozeCmd(_ Config, env snoozeEnv, args []string, out io.Writer) error {
 
 	if *clearFlag {
 		if len(pos) != 1 || *reasonFlag != "" || *jsonFlag {
-			return errors.New("usage: quartermaster snooze <bead> --clear")
+			return errors.New("usage: quartermaster snooze <task> --clear")
 		}
 		id := strings.TrimSpace(pos[0])
 		if id == "" {
-			return errors.New("usage: quartermaster snooze <bead> --clear")
+			return errors.New("usage: quartermaster snooze <task> --clear")
 		}
 		var existed bool
 		if err := mutateSnoozeState(now, func(st *SnoozeState) error {
-			_, existed = st.Beads[id]
-			delete(st.Beads, id)
+			_, existed = st.Tasks[id]
+			delete(st.Tasks, id)
 			return nil
 		}); err != nil {
 			return err
@@ -265,25 +265,25 @@ func snoozeCmd(_ Config, env snoozeEnv, args []string, out io.Writer) error {
 	// No positional args: list currently unexpired snoozes.
 	if len(pos) == 0 {
 		if *reasonFlag != "" {
-			return errors.New("usage: quartermaster snooze <bead> <duration> [--reason R] | quartermaster snooze <bead> --clear")
+			return errors.New("usage: quartermaster snooze <task> <duration> [--reason R] | quartermaster snooze <task> --clear")
 		}
 		st := loadSnoozeState()
 		type row struct {
-			Bead   string    `json:"bead"`
+			Task   string    `json:"bead"` // compat: phase B (#434)
 			Until  time.Time `json:"until"`
 			Reason string    `json:"reason,omitempty"`
 		}
-		rows := make([]row, 0, len(st.Beads))
-		for id, e := range st.Beads {
+		rows := make([]row, 0, len(st.Tasks))
+		for id, e := range st.Tasks {
 			if now.Before(e.Until) {
-				rows = append(rows, row{Bead: id, Until: e.Until, Reason: e.Reason})
+				rows = append(rows, row{Task: id, Until: e.Until, Reason: e.Reason})
 			}
 		}
 		sort.Slice(rows, func(i, j int) bool {
 			if !rows[i].Until.Equal(rows[j].Until) {
 				return rows[i].Until.Before(rows[j].Until)
 			}
-			return rows[i].Bead < rows[j].Bead
+			return rows[i].Task < rows[j].Task
 		})
 		if *jsonFlag {
 			enc := json.NewEncoder(out)
@@ -291,11 +291,11 @@ func snoozeCmd(_ Config, env snoozeEnv, args []string, out io.Writer) error {
 			return enc.Encode(rows)
 		}
 		if len(rows) == 0 {
-			fmt.Fprintln(out, "(no snoozed beads)")
+			fmt.Fprintln(out, "(no snoozed tasks)")
 			return nil
 		}
 		for _, r := range rows {
-			line := fmt.Sprintf("- %s until %s", r.Bead, r.Until.Local().Format("2006-01-02 15:04 MST"))
+			line := fmt.Sprintf("- %s until %s", r.Task, r.Until.Local().Format("2006-01-02 15:04 MST"))
 			if r.Reason != "" {
 				line += " — " + r.Reason
 			}
@@ -305,36 +305,36 @@ func snoozeCmd(_ Config, env snoozeEnv, args []string, out io.Writer) error {
 	}
 
 	if *jsonFlag || len(pos) != 2 {
-		return errors.New("usage: quartermaster snooze <bead> <duration> [--reason R] | quartermaster snooze <bead> --clear")
+		return errors.New("usage: quartermaster snooze <task> <duration> [--reason R] | quartermaster snooze <task> --clear")
 	}
 	id := strings.TrimSpace(pos[0])
 	if id == "" {
-		return errors.New("bead id is required")
+		return errors.New("task id is required")
 	}
 	dur, err := parseSnoozeDuration(pos[1])
 	if err != nil {
 		return err
 	}
-	var b Bead
+	var b Task
 	if env.show != nil {
 		b, err = env.show(id)
 		if err != nil {
 			return err
 		}
 		if b.Status == StatusClosed {
-			return fmt.Errorf("cannot snooze closed bead %s", id)
+			return fmt.Errorf("cannot snooze closed task %s", id)
 		}
 	}
 	until := now.Add(dur)
 	entry := SnoozeEntry{
 		Until:       until,
 		CreatedAt:   now,
-		BeadUpdated: b.UpdatedAt,
+		TaskUpdated: b.UpdatedAt,
 		Asked:       asked(b),
 		Reason:      strings.TrimSpace(*reasonFlag),
 	}
 	if err := mutateSnoozeState(now, func(st *SnoozeState) error {
-		st.Beads[id] = entry
+		st.Tasks[id] = entry
 		return nil
 	}); err != nil {
 		return err
@@ -350,7 +350,7 @@ func hasLiveUnparkedAgent(t Thread) bool {
 	if t.Agent == nil {
 		return false
 	}
-	if t.Agent.Backend == rpcBackend && rpcParked(t.Bead.ID) {
+	if t.Agent.Backend == rpcBackend && rpcParked(t.Task.ID) {
 		return false
 	}
 	return true
@@ -366,7 +366,7 @@ func hasActivePrompt(t Thread) bool {
 
 // isCriticalNeedsMe reports whether b carries a currently unanswered CRITICAL:
 // note or structured critical question card.
-func isCriticalNeedsMe(b Bead) bool {
+func isCriticalNeedsMe(b Task) bool {
 	if b.Status != StatusNeedsMe {
 		return false
 	}
@@ -399,17 +399,17 @@ func classifyNeedsYou(cfg Config, t Thread, snoozes SnoozeState, now time.Time) 
 	if hasActivePrompt(t) {
 		return false, "", time.Time{}
 	}
-	if e, ok := snoozes.activeFor(t.Bead, now); ok {
+	if e, ok := snoozes.activeFor(t.Task, now); ok {
 		return true, parkedReasonSnoozed, e.Until
 	}
 	if hasLiveUnparkedAgent(t) {
 		return false, "", time.Time{}
 	}
-	if isCriticalNeedsMe(t.Bead) {
+	if isCriticalNeedsMe(t.Task) {
 		return false, "", time.Time{}
 	}
 	threshold := cfg.needsMeParkedAfter()
-	if threshold > 0 && !t.Bead.UpdatedAt.IsZero() && now.Sub(t.Bead.UpdatedAt) >= threshold {
+	if threshold > 0 && !t.Task.UpdatedAt.IsZero() && now.Sub(t.Task.UpdatedAt) >= threshold {
 		return true, parkedReasonDormant, time.Time{}
 	}
 	return false, "", time.Time{}
@@ -484,7 +484,7 @@ func isExplicitQuestionDirective(l string) bool {
 }
 
 // isNonAnswerHousekeepingNote reports whether l is a housekeeping note appended
-// while a bead waits (e.g. AUTO: handoff, likely_stale rejected, PR:, Linear:,
+// while a task waits (e.g. AUTO: handoff, likely_stale rejected, PR:, Linear:,
 // MILESTONE:) that does not answer or supersede an open question.
 func isNonAnswerHousekeepingNote(l string) bool {
 	if isAnswerBoundaryLine(l) || isExplicitQuestionDirective(l) || l == "OPTIONS:" || isClassLine(l) {
@@ -493,7 +493,7 @@ func isNonAnswerHousekeepingNote(l string) bool {
 	return isHousekeepingNote(l)
 }
 
-// needsMeSummaryNote picks the best 1-line summary for a needs_me bead,
+// needsMeSummaryNote picks the best 1-line summary for a needs_me task,
 // preferring the latest unanswered CRITICAL: / QUESTION: / RUN: / OPTIONS:
 // note over housekeeping notes (AUTO: ... handoff ..., likely_stale rejected,
 // etc.), and falling back to lastNote only when no non-housekeeping note exists.

@@ -15,10 +15,10 @@ import (
 const testLocateLineage = "inst-local-00000000000000a1"
 
 // questionLocator is the legacy decision id GET /v1/decisions reports for
-// bead id's live question in f.
+// task id's live question in f.
 func questionLocator(t *testing.T, f *fakeBoard, id string) string {
 	t.Helper()
-	for _, b := range f.beads {
+	for _, b := range f.tasks {
 		if b.ID == id {
 			q, ok := parseTappableNeedsMeQuestion(b.Notes)
 			if !ok {
@@ -27,13 +27,13 @@ func questionLocator(t *testing.T, f *fakeBoard, id string) string {
 			return legacyDecisionID(testLocateLineage, "question", id, q.Hash)
 		}
 	}
-	t.Fatalf("no bead %s", id)
+	t.Fatalf("no task %s", id)
 	return ""
 }
 
 func liveQuestionHash(t *testing.T, f *fakeBoard, id string) string {
 	t.Helper()
-	for _, b := range f.beads {
+	for _, b := range f.tasks {
 		if b.ID == id {
 			q, ok := parseTappableNeedsMeQuestion(b.Notes)
 			if !ok {
@@ -42,14 +42,14 @@ func liveQuestionHash(t *testing.T, f *fakeBoard, id string) string {
 			return q.Hash
 		}
 	}
-	t.Fatalf("no bead %s", id)
+	t.Fatalf("no task %s", id)
 	return ""
 }
 
-func editBead(f *fakeBoard, id string, do func(*Bead)) {
-	for i := range f.beads {
-		if f.beads[i].ID == id {
-			do(&f.beads[i])
+func editTask(f *fakeBoard, id string, do func(*Task)) {
+	for i := range f.tasks {
+		if f.tasks[i].ID == id {
+			do(&f.tasks[i])
 		}
 	}
 }
@@ -72,8 +72,8 @@ func assertInert(t *testing.T, f *fakeBoard, m *board) {
 	if m == nil {
 		return
 	}
-	if m.ans != nil || m.ask != nil || m.pendingOpt != 0 || m.pendingOptBead != "" || len(m.pendingAnswers) != 0 || m.handoff != nil || m.quit {
-		t.Fatalf("locating selected or opened something: ans=%+v ask=%+v pendingOpt=%d/%s pending=%v", m.ans, m.ask, m.pendingOpt, m.pendingOptBead, m.pendingAnswers)
+	if m.ans != nil || m.ask != nil || m.pendingOpt != 0 || m.pendingOptTask != "" || len(m.pendingAnswers) != 0 || m.handoff != nil || m.quit {
+		t.Fatalf("locating selected or opened something: ans=%+v ask=%+v pendingOpt=%d/%s pending=%v", m.ans, m.ask, m.pendingOpt, m.pendingOptTask, m.pendingAnswers)
 	}
 }
 
@@ -87,7 +87,7 @@ func TestDecisionLocatorRefusesBeforeReadingAnything(t *testing.T) {
 		want        string
 	}{
 		{"empty", "", true, "opaque dec-<12 hex> id"},
-		{"bead id", "bk-decide", true, "opaque dec-<12 hex> id"},
+		{"task id", "bk-decide", true, "opaque dec-<12 hex> id"},
 		{"upper case", strings.ToUpper(valid), true, "opaque dec-<12 hex> id"},
 		{"too long", valid + "0", true, "opaque dec-<12 hex> id"},
 		{"trailing newline", valid + "\n", true, "opaque dec-<12 hex> id"},
@@ -99,7 +99,7 @@ func TestDecisionLocatorRefusesBeforeReadingAnything(t *testing.T) {
 			read := 0
 			tripped := func(what string) { read++; t.Errorf("read %s before refusing", what) }
 			env := boardEnv{
-				beads:   func() ([]Bead, error) { tripped("beads"); return nil, nil },
+				tasks:   func() ([]Task, error) { tripped("beads"); return nil, nil },
 				agents:  func() ([]Agent, error) { tripped("agents"); return nil, nil },
 				local:   func() (TickerState, []InboxItem) { tripped("local"); return TickerState{}, nil },
 				snoozes: func() SnoozeState { tripped("snoozes"); return SnoozeState{} },
@@ -126,7 +126,7 @@ func TestDecisionLocatorOpensNumberedQuestionWithNothingSelected(t *testing.T) {
 	locator := questionLocator(t, f, "bk-decide")
 	hash := liveQuestionHash(t, f, "bk-decide")
 	if strings.Contains(locator, "bk-decide") || strings.Contains(locator, hash) {
-		t.Fatalf("locator %q carries the bead or the hash", locator)
+		t.Fatalf("locator %q carries the task or the hash", locator)
 	}
 
 	m, err := openLocated(t, f, nil, locator)
@@ -136,17 +136,17 @@ func TestDecisionLocatorOpensNumberedQuestionWithNothingSelected(t *testing.T) {
 	if m.view != viewQueue || !m.queueHome || queueSelID(m) != "bk-decide" {
 		t.Fatalf("view=%v home=%v sel=%s, want the queue on bk-decide", m.view, m.queueHome, queueSelID(m))
 	}
-	if top := m.queue[0].row.bead.ID; top == "bk-decide" {
+	if top := m.queue[0].row.task.ID; top == "bk-decide" {
 		t.Fatalf("fixture should put a more urgent item first, got %s", top)
 	}
-	if m.located == nil || m.located.bead != "bk-decide" || m.located.hash != hash {
+	if m.located == nil || m.located.task != "bk-decide" || m.located.hash != hash {
 		t.Fatalf("located = %+v", m.located)
 	}
 	if !strings.Contains(m.status, "located for review only; nothing is selected or sent") {
 		t.Fatalf("status = %q", m.status)
 	}
 	assertInert(t, f, m)
-	// The wide split preview shows the question itself, read from the bead.
+	// The wide split preview shows the question itself, read from the task.
 	if out := renderBoard(m, 150, 40); !strings.Contains(out, "close it?") {
 		t.Fatalf("wide queue preview does not show the located question:\n%s", out)
 	}
@@ -154,8 +154,8 @@ func TestDecisionLocatorOpensNumberedQuestionWithNothingSelected(t *testing.T) {
 
 	// Picking is the board's own two-step confirm; cancelling changes nothing.
 	press(t, m, "1")
-	if m.ask == nil || m.pendingOptBead != "bk-decide" || m.pendingOpt != 1 {
-		t.Fatalf("1 should ask to confirm option 1 on bk-decide: ask=%+v pending=%d/%s", m.ask, m.pendingOpt, m.pendingOptBead)
+	if m.ask == nil || m.pendingOptTask != "bk-decide" || m.pendingOpt != 1 {
+		t.Fatalf("1 should ask to confirm option 1 on bk-decide: ask=%+v pending=%d/%s", m.ask, m.pendingOpt, m.pendingOptTask)
 	}
 	press(t, m, "n")
 	if len(f.calls) != 0 || m.pendingOpt != 0 || m.located == nil {
@@ -237,7 +237,7 @@ func TestDecisionLocatorRefusesWhatItDoesNotNameExactly(t *testing.T) {
 			name: "edited question",
 			loc:  fromNotes("bk-decide"),
 			edit: func(f *fakeBoard) {
-				editBead(f, "bk-decide", func(b *Bead) { b.Notes = strings.Replace(b.Notes, "close it?", "close it now?", 1) })
+				editTask(f, "bk-decide", func(b *Task) { b.Notes = strings.Replace(b.Notes, "close it?", "close it now?", 1) })
 			},
 			want: "not pending as linked",
 		},
@@ -245,7 +245,7 @@ func TestDecisionLocatorRefusesWhatItDoesNotNameExactly(t *testing.T) {
 			name: "options changed",
 			loc:  fromNotes("bk-decide"),
 			edit: func(f *fakeBoard) {
-				editBead(f, "bk-decide", func(b *Bead) { b.Notes = strings.Replace(b.Notes, "2. Keep PR open", "2. Keep PR open and rebase", 1) })
+				editTask(f, "bk-decide", func(b *Task) { b.Notes = strings.Replace(b.Notes, "2. Keep PR open", "2. Keep PR open and rebase", 1) })
 			},
 			want: "not pending as linked",
 		},
@@ -253,9 +253,9 @@ func TestDecisionLocatorRefusesWhatItDoesNotNameExactly(t *testing.T) {
 			name: "answered",
 			loc:  fromNotes("bk-decide"),
 			edit: func(f *fakeBoard) {
-				editBead(f, "bk-decide", func(b *Bead) {
+				editTask(f, "bk-decide", func(b *Task) {
 					b.Status = StatusInProgress
-					b.Notes += "\nNEEDS_ME ANSWERED: 1 Close PR and bead by TJ via board"
+					b.Notes += "\nNEEDS_ME ANSWERED: 1 Close PR and task by TJ via board"
 				})
 			},
 			want: "not pending as linked",
@@ -264,7 +264,7 @@ func TestDecisionLocatorRefusesWhatItDoesNotNameExactly(t *testing.T) {
 			name: "back in progress without a note",
 			loc:  fromNotes("bk-decide"),
 			edit: func(f *fakeBoard) {
-				editBead(f, "bk-decide", func(b *Bead) { b.Status = StatusInProgress })
+				editTask(f, "bk-decide", func(b *Task) { b.Status = StatusInProgress })
 			},
 			want: "not pending as linked",
 		},
@@ -277,9 +277,9 @@ func TestDecisionLocatorRefusesWhatItDoesNotNameExactly(t *testing.T) {
 			want: "working again",
 		},
 		{
-			name: "question and approval prompt on one bead",
+			name: "question and approval prompt on one task",
 			loc: func(t *testing.T, f *fakeBoard) string {
-				editBead(f, "bk-prompt", func(b *Bead) {
+				editTask(f, "bk-prompt", func(b *Task) {
 					b.Status = StatusNeedsMe
 					b.Notes = "QUESTION: Rotate the key? Recommendation: 1 — due.\nOPTIONS:\n1. Rotate\n2. Wait\nCLASS: 3 — routine"
 				})
@@ -298,7 +298,7 @@ func TestDecisionLocatorRefusesWhatItDoesNotNameExactly(t *testing.T) {
 			name: "RUN command asked after the question",
 			loc:  fromNotes("bk-decide"),
 			edit: func(f *fakeBoard) {
-				editBead(f, "bk-decide", func(b *Bead) { b.Notes += "\nRUN: gh pr close 40\nwhy: needs your token" })
+				editTask(f, "bk-decide", func(b *Task) { b.Notes += "\nRUN: gh pr close 40\nwhy: needs your token" })
 			},
 			want: "nothing opened",
 		},
@@ -306,7 +306,7 @@ func TestDecisionLocatorRefusesWhatItDoesNotNameExactly(t *testing.T) {
 			name: "RUN command paired with the question",
 			loc:  fromNotes("bk-decide"),
 			edit: func(f *fakeBoard) {
-				editBead(f, "bk-decide", func(b *Bead) { b.Notes = "RUN: gh auth refresh\n" + b.Notes })
+				editTask(f, "bk-decide", func(b *Task) { b.Notes = "RUN: gh auth refresh\n" + b.Notes })
 			},
 			want: "RUN: command is pending",
 		},
@@ -336,7 +336,7 @@ func TestDecisionLocatorRefusesWhatItDoesNotNameExactly(t *testing.T) {
 func TestDecisionLocatorIdenticalReaskIsNavigationOnly(t *testing.T) {
 	f := queueFixtureFleet()
 	locator := questionLocator(t, f, "bk-decide")
-	editBead(f, "bk-decide", func(b *Bead) {
+	editTask(f, "bk-decide", func(b *Task) {
 		q := b.Notes
 		b.Notes = q + "\nNEEDS_ME ANSWERED: 2 Keep PR open by TJ via board\nfollow-up: the PR picked up a new commit\n" + q
 	})
@@ -352,7 +352,7 @@ func TestDecisionLocatorIdenticalReaskIsNavigationOnly(t *testing.T) {
 
 func TestDecisionLocatorShowsASnoozedQuestion(t *testing.T) {
 	f := queueFixtureFleet()
-	sn := &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{
+	sn := &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{
 		"bk-snoozed": {Until: t0.Add(4 * time.Hour), CreatedAt: t0.Add(-time.Hour)},
 	}}
 	m, err := openLocated(t, f, sn, questionLocator(t, f, "bk-snoozed"))
@@ -363,7 +363,7 @@ func TestDecisionLocatorShowsASnoozedQuestion(t *testing.T) {
 		t.Fatalf("snoozed target not shown: showSnoozed=%v sel=%s", m.queueShowSnoozed, queueSelID(m))
 	}
 	assertInert(t, f, m)
-	if _, still := sn.Beads["bk-snoozed"]; !still {
+	if _, still := sn.Tasks["bk-snoozed"]; !still {
 		t.Fatal("locating cleared the snooze")
 	}
 }
@@ -375,14 +375,14 @@ func TestDecisionLocatorReleasesWhenTheQuestionChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An unchanged reload keeps it.
-	drive(t, m, []cmd{m.loadBeads()})
+	drive(t, m, []cmd{m.loadTasks()})
 	if m.located == nil || !strings.Contains(m.status, "located for review only") {
 		t.Fatalf("unchanged reload dropped the pin: located=%+v status=%q", m.located, m.status)
 	}
 	// The worker re-asks with different options: the locator no longer names
 	// what the board shows, and the board says so instead of following it.
-	editBead(f, "bk-decide", func(b *Bead) { b.Notes = strings.Replace(b.Notes, "2. Keep PR open", "2. Rebase and keep", 1) })
-	drive(t, m, []cmd{m.loadBeads()})
+	editTask(f, "bk-decide", func(b *Task) { b.Notes = strings.Replace(b.Notes, "2. Keep PR open", "2. Rebase and keep", 1) })
+	drive(t, m, []cmd{m.loadTasks()})
 	if m.located != nil || !strings.Contains(m.status, "changed or is no longer pending on bk-decide") {
 		t.Fatalf("changed question kept the pin: located=%+v status=%q", m.located, m.status)
 	}
@@ -390,33 +390,33 @@ func TestDecisionLocatorReleasesWhenTheQuestionChanges(t *testing.T) {
 }
 
 // The locator is the id GET /v1/decisions already reports for a question, so
-// every question it lists from the bead's notes opens on that exact bead. A
+// every question it lists from the task's notes opens on that exact task. A
 // decision that exists only as a structured card is listed but refused. The
 // HTTP side gives the host, loopback and a raw locator nothing.
 func TestDecisionLocatorMatchesV1AndGrantsNothingOverHTTP(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", state)
 	f := queueFixtureFleet()
-	f.beads = append(f.beads, Bead{
+	f.tasks = append(f.tasks, Task{
 		ID: "bk-card", Title: "Card-only decision", Status: StatusNeedsMe, Priority: 2, UpdatedAt: t0.Add(-5 * time.Minute),
 		Notes: "Waiting on the structured card.",
 	})
-	if err := os.MkdirAll(tapBeadCardDir("bk-card"), 0o700); err != nil {
+	if err := os.MkdirAll(tapTaskCardDir("bk-card"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	card := `{"version":1,"bead":"bk-card","question":"Pick a rollout window?","options":[{"number":1,"label":"Tonight"},{"number":2,"label":"Tomorrow"}]}`
-	if err := os.WriteFile(filepath.Join(tapBeadCardDir("bk-card"), "question.json"), []byte(card), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tapTaskCardDir("bk-card"), "question.json"), []byte(card), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// The worker at an approval prompt is read over herdr; leave it out here.
-	var active []Bead
-	for _, b := range f.beads {
+	var active []Task
+	for _, b := range f.tasks {
 		if b.ID != "bk-prompt" && b.ID != "bk-work" {
 			active = append(active, b)
 		}
 	}
 	inbox := &tapInboxEnv{
-		active: func() ([]Bead, error) { return slices.Clone(active), nil },
+		active: func() ([]Task, error) { return slices.Clone(active), nil },
 		agents: func() ([]Agent, error) { return nil, nil },
 	}
 	s := newTestV1Server(t, []string{testV1PeerDevice}, inbox)
@@ -432,23 +432,23 @@ func TestDecisionLocatorMatchesV1AndGrantsNothingOverHTTP(t *testing.T) {
 		if d.DecisionKind != "question" {
 			continue
 		}
-		if d.Bead == "bk-card" {
+		if d.Task == "bk-card" {
 			if m, err := openLocated(t, f, nil, d.DecisionID); err == nil || m != nil || !strings.Contains(err.Error(), "not pending as linked") {
 				t.Fatalf("card-only %s opened %v, %v; want a refusal", d.DecisionID, m, err)
 			}
 			assertInert(t, f, nil)
-			located = append(located, "refused:"+d.Bead)
+			located = append(located, "refused:"+d.Task)
 			continue
 		}
 		m, err := openLocated(t, f, nil, d.DecisionID)
 		if err != nil {
-			t.Fatalf("%s (%s): %v", d.DecisionID, d.Bead, err)
+			t.Fatalf("%s (%s): %v", d.DecisionID, d.Task, err)
 		}
-		if queueSelID(m) != d.Bead {
-			t.Fatalf("%s opened on %s, /v1 says %s", d.DecisionID, queueSelID(m), d.Bead)
+		if queueSelID(m) != d.Task {
+			t.Fatalf("%s opened on %s, /v1 says %s", d.DecisionID, queueSelID(m), d.Task)
 		}
 		assertInert(t, f, m)
-		located = append(located, d.Bead)
+		located = append(located, d.Task)
 	}
 	slices.Sort(located)
 	if want := []string{"bk-crit", "bk-decide", "bk-free", "bk-snoozed", "refused:bk-card"}; !slices.Equal(located, want) {
@@ -469,7 +469,7 @@ func TestDecisionLocatorMatchesV1AndGrantsNothingOverHTTP(t *testing.T) {
 				t.Fatalf("%s %s from %s = %d, want a refusal", tc.method, tc.path, tc.addr, rec.Code)
 			}
 			body := rec.Body.String()
-			for _, leak := range []string{"bk-decide", "close it?", "Close PR and bead"} {
+			for _, leak := range []string{"bk-decide", "close it?", "Close PR and task"} {
 				if strings.Contains(body, leak) {
 					t.Fatalf("refusal leaked %q: %s", leak, body)
 				}

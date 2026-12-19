@@ -43,7 +43,7 @@ func rpcVisibilityAll() map[string]rpcVisibility {
 func (m *board) openNative(r boardRow) bool {
 	native := r.native != nil || r.agent != nil && r.agent.Backend == rpcBackend
 	if m.env.isNative != nil {
-		native = native || m.env.isNative(r.bead.ID)
+		native = native || m.env.isNative(r.task.ID)
 	}
 	if !native {
 		return false
@@ -60,13 +60,13 @@ func (m *board) openNative(r boardRow) bool {
 		links = append(links, run.URL)
 	}
 	if m.cfg.linearEnabled() && r.linear != "" {
-		if u := m.cfg.linearURL(r.linear, r.bead.Notes); u != "" {
+		if u := m.cfg.linearURL(r.linear, r.task.Notes); u != "" {
 			links = append(links, u)
 		}
 	}
 	// This in-process screen borrows the existing plugin pane, not a worker
 	// pane. Returning merely repaints the board; it never focuses/starts pi.
-	m.handoff = func() error { return m.env.viewNative(r.bead.ID, r.bead.Title, links) }
+	m.handoff = func() error { return m.env.viewNative(r.task.ID, r.task.Title, links) }
 	return true
 }
 

@@ -18,7 +18,7 @@ const (
 )
 
 // needsMeGate is a question that passed: structured, not critical, with a
-// recommendation, and a CLASS within maxClass and the bead's level.
+// recommendation, and a CLASS within maxClass and the task's level.
 type needsMeGate struct {
 	Question NeedsMeQuestion
 	Rec      int
@@ -32,7 +32,7 @@ type needsMeGate struct {
 // effective level. A question that fails returns nil, the failed check's
 // reason (needsMeGate*) and a detail such as "C6 > max 5". The caller decides
 // that b is needs_me at all.
-func evaluateNeedsMeGate(cfg Config, b Bead, maxClass int) (*needsMeGate, string, string) {
+func evaluateNeedsMeGate(cfg Config, b Task, maxClass int) (*needsMeGate, string, string) {
 	if hasPendingRun(b.Notes) {
 		return nil, needsMeGateRunCommand, ""
 	}
@@ -56,7 +56,7 @@ func evaluateNeedsMeGate(cfg Config, b Bead, maxClass int) (*needsMeGate, string
 	if q.ClassN > maxClass {
 		return nil, needsMeGateAboveMaxClass, fmt.Sprintf("C%d > max %d", q.ClassN, maxClass)
 	}
-	lvl, _ := cfg.beadLevel(b, autonomyStopped())
+	lvl, _ := cfg.taskLevel(b, autonomyStopped())
 	if q.ClassN > lvl {
 		return nil, needsMeGateAboveLevel, fmt.Sprintf("C%d > L%d", q.ClassN, lvl)
 	}

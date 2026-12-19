@@ -270,7 +270,7 @@ func validateDeskAction(cfg Config, req deskActionRequest) (validatedDeskAction,
 			return validatedDeskAction{}, http.StatusBadRequest, "MERGE takes a task ID or a GitHub pull request URL"
 		}
 	case JobVerbDispatch, JobVerbHold, JobVerbResume, JobVerbStop:
-		if v.Target == layer2Target || !isValidDeskAutonomyBeadID(v.Target) {
+		if v.Target == layer2Target || !isValidDeskAutonomyTaskID(v.Target) {
 			return validatedDeskAction{}, http.StatusBadRequest, verb + " takes a task ID"
 		}
 	case JobVerbStatus:
@@ -343,7 +343,7 @@ func validateDeskAction(cfg Config, req deskActionRequest) (validatedDeskAction,
 func deskActionFromJob(v JobView) deskAction {
 	return deskAction{
 		ID: v.Job, Verb: v.Verb, Target: v.Target, Key: v.Key, State: v.State, Done: v.Terminal,
-		Why: v.Why, Summary: v.Summary, Task: v.Bead, Job: v.Job, Deduped: v.Deduped, At: v.UpdatedAt,
+		Why: v.Why, Summary: v.Summary, Task: v.Task, Job: v.Job, Deduped: v.Deduped, At: v.UpdatedAt,
 	}
 }
 
@@ -522,7 +522,7 @@ func (s *tapServer) handleDeskActionPost(w http.ResponseWriter, r *http.Request)
 		}
 		s.logf("tap: desk action %s %s queued as job %s by %s via %s", parsed.Verb, orDash(parsed.Target), short(v.Job), operator, via)
 		if !v.Deduped {
-			_ = appendJournal(journalRecord{At: now, Kind: journalJob, Bead: v.Bead, Class: -1, Action: strings.ToLower(parsed.Verb), Pass: true, Text: fmt.Sprintf("job %s submitted by %s via %s", short(v.Job), operator, via)})
+			_ = appendJournal(journalRecord{At: now, Kind: journalJob, Task: v.Task, Class: -1, Action: strings.ToLower(parsed.Verb), Pass: true, Text: fmt.Sprintf("job %s submitted by %s via %s", short(v.Job), operator, via)})
 		}
 		writeWebAuthnJSON(w, http.StatusAccepted, deskActionFromJob(v))
 		return
@@ -587,14 +587,14 @@ func (s *tapServer) runImmediateDeskAction(v validatedDeskAction, operator, via 
 		}
 		create := s.deskCreateTask
 		if create == nil {
-			create = Beads{}.Create
+			create = Tasks{}.Create
 		}
-		b, err := create(BeadCreateOpts{Title: v.Args["title"], Type: "task", Priority: v.Priority, Description: v.Args["description"], Labels: labels})
+		b, err := create(TaskCreateOpts{Title: v.Args["title"], Type: "task", Priority: v.Priority, Description: v.Args["description"], Labels: labels})
 		if err != nil {
 			return "", "", err
 		}
 		note := fmt.Sprintf("CREATED [%s] via %s", operator, via)
-		if nerr := (Beads{}).Note(b.ID, note); nerr != nil {
+		if nerr := (Tasks{}).Note(b.ID, note); nerr != nil {
 			return "created " + b.ID + " (its provenance note failed: " + nerr.Error() + ")", b.ID, nil
 		}
 		return "created " + b.ID + ": " + b.Title, b.ID, nil
@@ -631,7 +631,7 @@ func (s *tapServer) announceDeskAction(a deskAction) {
 		Kind:     qmpEventRunFinished,
 		At:       a.At,
 		Audience: []string{qmpKindDesk},
-		Subject:  qmpSubject{Bead: a.Task, Run: a.ID},
+		Subject:  qmpSubject{Task: a.Task, Run: a.ID},
 		Data:     data,
 		Text:     shortTitle(fmt.Sprintf("desk %s %s", strings.ToLower(a.Verb), a.State), 140),
 	})

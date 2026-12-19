@@ -18,7 +18,7 @@ import (
 
 // The control channel to a local pi worker: quartermaster's pi extension
 // (pi/quartermaster.ts) listens on a unix socket quartermaster names with
-// --quartermaster-control, one per worker, named for its bead. quartermaster
+// --quartermaster-control, one per worker, named for its task. quartermaster
 // is always the client. It sends a prompt there instead of typing it into the
 // pane, and reads and answers the question the extension's guard is waiting
 // on (an "ask"), the way it reads and answers a Claude Code approval prompt
@@ -37,7 +37,7 @@ import (
 // piControlDir holds the sockets, their tokens and config.json.
 func piControlDir() string { return filepath.Join(stateDir(), "pi", "control") }
 
-// piControlSocket is the socket of the worker on a bead's agent name.
+// piControlSocket is the socket of the worker on a task's agent name.
 func piControlSocket(name string) string { return filepath.Join(piControlDir(), name+".sock") }
 
 // piControlTimeout bounds one request: the extension answers from memory.
@@ -349,12 +349,12 @@ func (c Config) validatePiAsk() error {
 	return nil
 }
 
-// tellCmd is the tell command: text to a bead's worker as a prompt.
+// tellCmd is the tell command: text to a task's worker as a prompt.
 // A local pi worker gets it over its control socket, queued behind a turn it
 // is running; any other worker gets it typed into its pane, and only when it
 // is at rest, since typing into a working or blocked pane can land in the
 // middle of something.
-func tellCmd(cfg Config, h Herdr, show func(string) (Bead, error), id, text string) (string, error) {
+func tellCmd(cfg Config, h Herdr, show func(string) (Task, error), id, text string) (string, error) {
 	if strings.TrimSpace(text) == "" {
 		return "", errors.New("nothing to tell")
 	}
@@ -374,7 +374,7 @@ func tellCmd(cfg Config, h Herdr, show func(string) (Bead, error), id, text stri
 	if rpcExists(b.ID) {
 		return rpcTell(b.ID, text)
 	}
-	host, name := beadHost(b), agentName(b.ID)
+	host, name := taskHost(b), agentName(b.ID)
 	if host == "" {
 		host = localHost
 	}
@@ -418,15 +418,15 @@ func init() {
 			return err
 		}
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: quartermaster tell <bead> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
+			return fmt.Errorf("usage: quartermaster tell <task> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
 		}
 		if err := taskOwnershipFence(os.Getenv, "tell", pos[0]); err != nil {
 			return err
 		}
-		if o := (messageSendOpts{Bead: pos[0], Text: pos[1], NotAfter: *g.notAfterFlag, FactsValidUntil: *g.factsFlag, Urgency: *g.urgencyFlag, Key: *g.keyFlag, By: *g.by}); tellMessageFlagged(o) {
+		if o := (messageSendOpts{Task: pos[0], Text: pos[1], NotAfter: *g.notAfterFlag, FactsValidUntil: *g.factsFlag, Urgency: *g.urgencyFlag, Key: *g.keyFlag, By: *g.by}); tellMessageFlagged(o) {
 			return tellMessageCmd(liveMessageEnv(cfg, h.on(cfg.coordSocket())), o, *g.jsonFlag, os.Stdout) // messages.go
 		}
-		msg, err := tellCmd(cfg, h.on(cfg.coordSocket()), Beads{}.Show, pos[0], pos[1])
+		msg, err := tellCmd(cfg, h.on(cfg.coordSocket()), Tasks{}.Show, pos[0], pos[1])
 		if err != nil {
 			return err
 		}

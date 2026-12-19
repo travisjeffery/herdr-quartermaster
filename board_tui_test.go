@@ -25,7 +25,7 @@ func typeKeys(t *testing.T, m *board, s string) {
 func queueFixtureFleet() *fakeBoard {
 	now := t0
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{
 				ID:        "bk-prompt",
 				Title:     "Approve deploy command",
@@ -47,7 +47,7 @@ func queueFixtureFleet() *fakeBoard {
 				Status:    StatusNeedsMe,
 				Priority:  2,
 				UpdatedAt: now.Add(-45 * time.Minute),
-				Notes:     "QUESTION: PR #40 has 0 unique changes left; close it? Recommendation: 1 — already landed.\nOPTIONS:\n1. Close PR and bead\n2. Keep PR open\nCLASS: 3 — close superseded PR",
+				Notes:     "QUESTION: PR #40 has 0 unique changes left; close it? Recommendation: 1 — already landed.\nOPTIONS:\n1. Close PR and task\n2. Keep PR open\nCLASS: 3 — close superseded PR",
 			},
 			{
 				ID:        "bk-snoozed",
@@ -103,7 +103,7 @@ func queueFixtureFleet() *fakeBoard {
 func wireExtendedFakeEnv(f *fakeBoard, env boardEnv, snoozeState *SnoozeState) boardEnv {
 	env.snoozes = func() SnoozeState {
 		if snoozeState == nil {
-			return SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}}
+			return SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}
 		}
 		return *snoozeState
 	}
@@ -114,30 +114,30 @@ func wireExtendedFakeEnv(f *fakeBoard, env boardEnv, snoozeState *SnoozeState) b
 		}
 		f.calls = append(f.calls, fmt.Sprintf("snooze %s %s", id, dur))
 		if snoozeState != nil {
-			if snoozeState.Beads == nil {
-				snoozeState.Beads = map[string]SnoozeEntry{}
+			if snoozeState.Tasks == nil {
+				snoozeState.Tasks = map[string]SnoozeEntry{}
 			}
-			snoozeState.Beads[id] = SnoozeEntry{Until: t0.Add(d), CreatedAt: t0}
+			snoozeState.Tasks[id] = SnoozeEntry{Until: t0.Add(d), CreatedAt: t0}
 		}
 		return fmt.Sprintf("snoozed %s (%s)", id, dur), nil
 	}
 	env.clearSnooze = func(id string) (string, error) {
 		f.calls = append(f.calls, "clear-snooze "+id)
 		if snoozeState != nil {
-			delete(snoozeState.Beads, id)
+			delete(snoozeState.Tasks, id)
 		}
 		return "cleared snooze on " + id, nil
 	}
 	env.completeRun = func(id string, run boardRunSelection, result string) (string, error) {
 		command := run.command
 		f.calls = append(f.calls, fmt.Sprintf("complete-run %s %q -> %q", id, command, result))
-		for i := range f.beads {
-			if f.beads[i].ID == id {
-				f.beads[i].Status = StatusInProgress
-				f.beads[i].Notes += "\nRAN: " + command + " → " + result
+		for i := range f.tasks {
+			if f.tasks[i].ID == id {
+				f.tasks[i].Status = StatusInProgress
+				f.tasks[i].Notes += "\nRAN: " + command + " → " + result
 			}
 		}
-		return "recorded RAN on " + id + "; bead is in_progress", nil
+		return "recorded RAN on " + id + "; task is in_progress", nil
 	}
 	return env
 }
@@ -146,7 +146,7 @@ func TestBoardDecisionQueueOrderingAndSnoozeToggle(t *testing.T) {
 	f := queueFixtureFleet()
 	sn := &SnoozeState{
 		Version: 1,
-		Beads: map[string]SnoozeEntry{
+		Tasks: map[string]SnoozeEntry{
 			"bk-snoozed": {Until: t0.Add(4 * time.Hour), CreatedAt: t0.Add(-time.Hour)},
 			// Snoozing a prompt or CRITICAL question must never hide it.
 			"bk-crit":   {Until: t0.Add(4 * time.Hour), CreatedAt: t0.Add(-time.Hour)},
@@ -154,7 +154,7 @@ func TestBoardDecisionQueueOrderingAndSnoozeToggle(t *testing.T) {
 		},
 	}
 	env := wireExtendedFakeEnv(f, f.env(), sn)
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: f.beads, Agents: f.agents, Snooze: *sn}, func() time.Time { return t0 })
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks, Agents: f.agents, Snooze: *sn}, func() time.Time { return t0 })
 
 	press(t, m, "Q")
 	if m.view != viewQueue {
@@ -165,7 +165,7 @@ func TestBoardDecisionQueueOrderingAndSnoozeToggle(t *testing.T) {
 	}
 	var gotIDs []string
 	for _, it := range m.queue {
-		gotIDs = append(gotIDs, it.row.bead.ID)
+		gotIDs = append(gotIDs, it.row.task.ID)
 	}
 	wantIDs := []string{"bk-prompt", "bk-crit", "bk-decide", "bk-run", "bk-free"}
 	if !slices.Equal(gotIDs, wantIDs) {
@@ -174,14 +174,14 @@ func TestBoardDecisionQueueOrderingAndSnoozeToggle(t *testing.T) {
 
 	// Pressing H reveals snoozed items at the end of the queue.
 	press(t, m, "H")
-	if len(m.queue) != 6 || m.queue[5].row.bead.ID != "bk-snoozed" || !m.queue[5].snoozed {
+	if len(m.queue) != 6 || m.queue[5].row.task.ID != "bk-snoozed" || !m.queue[5].snoozed {
 		t.Fatalf("expected bk-snoozed shown after H, got %+v", m.queue)
 	}
 }
 
 func TestBoardQueueAutoAdvanceAndStepKeys(t *testing.T) {
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{
 				ID:        "bk-q1",
 				Title:     "First routine question",
@@ -200,11 +200,11 @@ func TestBoardQueueAutoAdvanceAndStepKeys(t *testing.T) {
 			},
 		},
 	}
-	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: f.beads}, func() time.Time { return t0 })
+	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks}, func() time.Time { return t0 })
 
 	press(t, m, "Q", "\r")
-	if m.view != viewAnswer || m.ans == nil || !m.ans.fromQueue || m.ans.beadID != "bk-q1" {
+	if m.view != viewAnswer || m.ans == nil || !m.ans.fromQueue || m.ans.taskID != "bk-q1" {
 		t.Fatalf("expected queue answer on bk-q1, got view=%v ans=%+v", m.view, m.ans)
 	}
 	if title := m.titleLine(); !strings.Contains(title, "[1/2]") {
@@ -213,17 +213,17 @@ func TestBoardQueueAutoAdvanceAndStepKeys(t *testing.T) {
 
 	// ] steps forward to bk-q2; [ steps back to bk-q1.
 	press(t, m, "]")
-	if m.ans == nil || m.ans.beadID != "bk-q2" {
+	if m.ans == nil || m.ans.taskID != "bk-q2" {
 		t.Fatalf("] should advance to bk-q2, got %+v", m.ans)
 	}
 	press(t, m, "[")
-	if m.ans == nil || m.ans.beadID != "bk-q1" {
+	if m.ans == nil || m.ans.taskID != "bk-q1" {
 		t.Fatalf("[ should step back to bk-q1, got %+v", m.ans)
 	}
 
 	// f follows ★ recommendation 1 on bk-q1 -> auto-advances directly into bk-q2!
 	press(t, m, "f", "y")
-	if m.view != viewAnswer || m.ans == nil || m.ans.beadID != "bk-q2" {
+	if m.view != viewAnswer || m.ans == nil || m.ans.taskID != "bk-q2" {
 		t.Fatalf("answering bk-q1 in queue should auto-advance to bk-q2, got view=%v ans=%+v status=%q", m.view, m.ans, m.status)
 	}
 	// Enter follows ★ recommendation 2 on bk-q2 -> queue hits 0 and returns cleanly to viewQueue!
@@ -241,10 +241,10 @@ func TestBoardQueueAutoAdvanceAndStepKeys(t *testing.T) {
 
 func TestBoardFollowRecommendationAndOptionPlusNote(t *testing.T) {
 	f := queueFixtureFleet()
-	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: f.beads, Agents: f.agents}, func() time.Time { return t0 })
+	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks, Agents: f.agents}, func() time.Time { return t0 })
 
-	selectBead(t, m, "bk-decide")
+	selectTask(t, m, "bk-decide")
 	// Press f directly on main board, then e (+note), type extra note, submit!
 	press(t, m, "f")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "★ 1.") || !strings.Contains(m.ask.prompt, "e +note") {
@@ -262,13 +262,13 @@ func TestBoardFollowRecommendationAndOptionPlusNote(t *testing.T) {
 
 func TestBoardRunCardCopyAndComplete(t *testing.T) {
 	f := queueFixtureFleet()
-	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: f.beads, Agents: f.agents}, func() time.Time { return t0 })
+	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks, Agents: f.agents}, func() time.Time { return t0 })
 
-	selectBead(t, m, "bk-run")
+	selectTask(t, m, "bk-run")
 	press(t, m, "A")
 	if m.view != viewAnswer || m.ans == nil || m.ans.kind != answerKindRun {
-		t.Fatalf("expected answerKindRun for RUN bead, got view=%v ans=%+v", m.view, m.ans)
+		t.Fatalf("expected answerKindRun for RUN task, got view=%v ans=%+v", m.view, m.ans)
 	}
 	screen := strings.Join(screenLines(renderBoard(m, 80, 24)), "\n")
 	if !strings.Contains(screen, "aws sso login --profile dev") || !strings.Contains(screen, "session token expired") {
@@ -301,12 +301,12 @@ func TestBoardRunCardCopyAndComplete(t *testing.T) {
 	}
 
 	// Directly test completeBoardRun helper rejects blank result and records explicit outcome.
-	rb := Bead{ID: "bk-run-2", Status: StatusNeedsMe, Notes: "RUN: tofu apply\nwhy: prod"}
+	rb := Task{ID: "bk-run-2", Status: StatusNeedsMe, Notes: "RUN: tofu apply\nwhy: prod"}
 	var notes, told []string
 	pEnv := promptEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			if id != rb.ID {
-				return Bead{}, errors.New("not found")
+				return Task{}, errors.New("not found")
 			}
 			return rb, nil
 		},
@@ -334,11 +334,11 @@ func TestBoardRunCardCopyAndComplete(t *testing.T) {
 
 func TestBoardSnoozePickerAndClear(t *testing.T) {
 	f := queueFixtureFleet()
-	sn := &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}}
+	sn := &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}
 	env := wireExtendedFakeEnv(f, f.env(), sn)
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: f.beads, Agents: f.agents}, func() time.Time { return t0 })
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks, Agents: f.agents}, func() time.Time { return t0 })
 
-	selectBead(t, m, "bk-decide")
+	selectTask(t, m, "bk-decide")
 	press(t, m, "z", "1")
 	if !slices.Contains(f.calls, "snooze bk-decide 2h") {
 		t.Fatalf("expected 2h snooze call, got %v", f.calls)
@@ -356,8 +356,8 @@ func TestBoardSnoozePickerAndClear(t *testing.T) {
 
 func TestBoardResponsiveLayoutsNoOverflow(t *testing.T) {
 	f := queueFixtureFleet()
-	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: f.beads, Agents: f.agents}, func() time.Time { return t0 })
+	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks, Agents: f.agents}, func() time.Time { return t0 })
 
 	sizes := []struct{ w, h int }{
 		{42, 18},  // narrow mobile portrait (Moshi)
@@ -372,7 +372,7 @@ func TestBoardResponsiveLayoutsNoOverflow(t *testing.T) {
 		for _, v := range []boardView{viewList, viewQueue, viewDetail, viewEvents, viewHelp} {
 			m.view = v
 			if v == viewDetail {
-				selectBead(t, m, "bk-decide")
+				selectTask(t, m, "bk-decide")
 			}
 			lines := screenLines(renderBoard(m, sz.w, sz.h))
 			if len(lines) != sz.h {
@@ -386,13 +386,13 @@ func TestBoardResponsiveLayoutsNoOverflow(t *testing.T) {
 		}
 	}
 
-	// Mobile (<80) list shows 2-line card with readable bead title even at 42 cols!
+	// Mobile (<80) list shows 2-line card with readable task title even at 42 cols!
 	m.view = viewList
 	m.layout = layoutAuto
-	selectBead(t, m, "bk-decide")
+	selectTask(t, m, "bk-decide")
 	mobileScreen := strings.Join(screenLines(renderBoard(m, 42, 20)), "\n")
 	if !strings.Contains(mobileScreen, "bk-decide") || !strings.Contains(mobileScreen, "Close superseded") {
-		t.Errorf("mobile 42-col compact card should show bead title:\n%s", mobileScreen)
+		t.Errorf("mobile 42-col compact card should show task title:\n%s", mobileScreen)
 	}
 
 	// Wide desktop (>=130) list renders live split pane with │ divider, Open Question preview, and no duplicate Waiting section!
@@ -430,8 +430,8 @@ func TestSGRMouseParsingAndInteractions(t *testing.T) {
 	}
 
 	f := queueFixtureFleet()
-	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: f.beads, Agents: f.agents}, func() time.Time { return t0 })
+	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks, Agents: f.agents}, func() time.Time { return t0 })
 
 	// Render queue, click on bk-decide row, click again to open viewAnswer,
 	// click option 1 row, click y on confirmation bar!
@@ -440,7 +440,7 @@ func TestSGRMouseParsingAndInteractions(t *testing.T) {
 	var decideRow int
 	found := false
 	for scrRow, qIdx := range m.hits.rowTargets {
-		if qIdx < len(m.queue) && m.queue[qIdx].row.bead.ID == "bk-decide" {
+		if qIdx < len(m.queue) && m.queue[qIdx].row.task.ID == "bk-decide" {
 			decideRow = scrRow
 			found = true
 			break
@@ -451,12 +451,12 @@ func TestSGRMouseParsingAndInteractions(t *testing.T) {
 	}
 	// First tap selects bk-decide.
 	press(t, m, fmt.Sprintf("\x1b[<0;5;%dM", decideRow+1))
-	if it := m.queueSel(); it == nil || it.row.bead.ID != "bk-decide" {
+	if it := m.queueSel(); it == nil || it.row.task.ID != "bk-decide" {
 		t.Fatalf("first tap did not select bk-decide: %+v", it)
 	}
 	// Second tap opens viewAnswer!
 	press(t, m, fmt.Sprintf("\x1b[<0;5;%dM", decideRow+1))
-	if m.view != viewAnswer || m.ans == nil || m.ans.beadID != "bk-decide" {
+	if m.view != viewAnswer || m.ans == nil || m.ans.taskID != "bk-decide" {
 		t.Fatalf("second tap did not open viewAnswer: view=%v ans=%+v", m.view, m.ans)
 	}
 	// Render viewAnswer, tap option 1 row!
@@ -558,7 +558,7 @@ func TestWaitingDoneAndHistoryReadability(t *testing.T) {
 		"autonomy level - set by TJ",
 	}, "\n")
 
-	b := Bead{
+	b := Task{
 		ID:        "bk-read",
 		Title:     "Stage-1 canary rollout",
 		Status:    StatusNeedsMe,
@@ -567,11 +567,11 @@ func TestWaitingDoneAndHistoryReadability(t *testing.T) {
 		Notes:     notes,
 	}
 	r := boardRow{
-		bead:  b,
+		task:  b,
 		group: GroupNeedsYou,
 		prs:   []PR{{Number: 99, URL: "https://github.com/example/repo/pull/99", State: "MERGED", Title: "Add audit logging"}},
 	}
-	d := &beadDetail{full: &b}
+	d := &taskDetail{full: &b}
 
 	rendered := strings.Join(texts(detailLines(r, d, 80)), "\n")
 	if !strings.Contains(rendered, "Done\n  ✓ VERIFIED: unit tests") {
@@ -599,8 +599,8 @@ func TestWaitingDoneAndHistoryReadability(t *testing.T) {
 
 func TestInstantDigitSelectionSwitchEnterAndSplitClick(t *testing.T) {
 	f := queueFixtureFleet()
-	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: f.beads, Agents: f.agents}, func() time.Time { return t0 })
+	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks, Agents: f.agents}, func() time.Time { return t0 })
 	m.cfg.Autonomy = defaultConfig().Autonomy
 
 	// 1) In viewQueue, pressing 1 immediately selects option 1 with inline highlight and banner;
@@ -608,17 +608,17 @@ func TestInstantDigitSelectionSwitchEnterAndSplitClick(t *testing.T) {
 	press(t, m, "Q")
 	// Move to bk-decide (index 2: bk-prompt, bk-crit, bk-decide)
 	for i, it := range m.queue {
-		if it.row.bead.ID == "bk-decide" {
+		if it.row.task.ID == "bk-decide" {
 			m.queueCur = i
 			break
 		}
 	}
 	press(t, m, "1")
-	if m.ask == nil || m.pendingOpt != 1 || m.pendingOptBead != "bk-decide" {
-		t.Fatalf("pressing 1 in viewQueue should immediately select option 1: ask=%+v pending=%d/%s", m.ask, m.pendingOpt, m.pendingOptBead)
+	if m.ask == nil || m.pendingOpt != 1 || m.pendingOptTask != "bk-decide" {
+		t.Fatalf("pressing 1 in viewQueue should immediately select option 1: ask=%+v pending=%d/%s", m.ask, m.pendingOpt, m.pendingOptTask)
 	}
 	wide := strings.Join(screenLines(renderBoard(m, 150, 34)), "\n")
-	if !strings.Contains(wide, "❯ 1. Close PR and bead") || !strings.Contains(wide, "Option 1 selected") {
+	if !strings.Contains(wide, "❯ 1. Close PR and task") || !strings.Contains(wide, "Option 1 selected") {
 		t.Fatalf("wide split preview missing inline highlight or selection banner:\n%s", wide)
 	}
 	// Pressing 2 while confirming switches to option 2 rather than cancelling!
@@ -634,7 +634,7 @@ func TestInstantDigitSelectionSwitchEnterAndSplitClick(t *testing.T) {
 
 	// 2) In viewQueue, pressing t on bk-free opens custom free-text prompt immediately.
 	for i, it := range m.queue {
-		if it.row.bead.ID == "bk-free" {
+		if it.row.task.ID == "bk-free" {
 			m.queueCur = i
 			break
 		}
@@ -645,10 +645,10 @@ func TestInstantDigitSelectionSwitchEnterAndSplitClick(t *testing.T) {
 	}
 	press(t, m, "\x1b")
 
-	// 3) In viewList, pressing 1 on a structured needs_me bead answers option 1 (not autonomy),
+	// 3) In viewList, pressing 1 on a structured needs_me task answers option 1 (not autonomy),
 	// pressing 5 reports "no option 5" instead of changing autonomy, while pressing 5 on bk-work still sets autonomy!
 	press(t, m, "Q") // back to viewList
-	selectBead(t, m, "bk-crit")
+	selectTask(t, m, "bk-crit")
 	press(t, m, "5")
 	if m.ask != nil || !strings.Contains(m.status, "no option 5") {
 		t.Fatalf("out-of-range digit on structured question should not change autonomy: ask=%+v status=%q", m.ask, m.status)
@@ -667,16 +667,16 @@ func TestInstantDigitSelectionSwitchEnterAndSplitClick(t *testing.T) {
 	}
 	clickCol := m.hits.splitCol + 6
 	press(t, m, fmt.Sprintf("\x1b[<0;%d;%dM", clickCol+1, opt2Row+1))
-	if m.ask == nil || m.pendingOpt != 2 || m.pendingOptBead != "bk-crit" {
-		t.Fatalf("clicking option 2 in wide split right pane did not select option 2: ask=%+v pending=%d/%s", m.ask, m.pendingOpt, m.pendingOptBead)
+	if m.ask == nil || m.pendingOpt != 2 || m.pendingOptTask != "bk-crit" {
+		t.Fatalf("clicking option 2 in wide split right pane did not select option 2: ask=%+v pending=%d/%s", m.ask, m.pendingOpt, m.pendingOptTask)
 	}
 	press(t, m, "\x1b")
 
-	// Normal in_progress bead still uses 0-9 for autonomy level.
-	selectBead(t, m, "bk-work")
+	// Normal in_progress task still uses 0-9 for autonomy level.
+	selectTask(t, m, "bk-work")
 	press(t, m, "5")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "autonomy level 5") {
-		t.Fatalf("digit 5 on non-question bead should still prompt autonomy level: ask=%+v", m.ask)
+		t.Fatalf("digit 5 on non-question task should still prompt autonomy level: ask=%+v", m.ask)
 	}
 	press(t, m, "n")
 }

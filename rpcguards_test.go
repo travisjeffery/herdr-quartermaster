@@ -66,7 +66,7 @@ func TestRPCEnvironmentAndArgs(t *testing.T) {
 	t.Setenv("PI_SESSION_FILE", "/coordinator.jsonl")
 	t.Setenv("PI_MODEL", "wrong")
 	t.Setenv("QUARTERMASTER_EXEC_SOCKET", "/wrong.sock")
-	cfg := Config{BeadsDir: "/fixture/beads", Agents: map[string]AgentConfig{"pi": {Env: []string{"CUSTOM=value"}}}}
+	cfg := Config{TasksDir: "/fixture/beads", Agents: map[string]AgentConfig{"pi": {Env: []string{"CUSTOM=value"}}}}
 	env := strings.Join(rpcWorkerEnv(cfg, "b-1"), "\n")
 	for _, bad := range []string{"HERDR_ENV=", "HERDR_PANE_ID=", "PI_SESSION_ID=", "PI_SESSION_FILE=", "PI_MODEL=", "QUARTERMASTER_EXEC_SOCKET=/wrong"} {
 		if strings.Contains(env, bad) {
@@ -94,7 +94,7 @@ func TestRPCWorkerEnvStripsProtectedAgentEnvAndDeduplicates(t *testing.T) {
 	t.Setenv("QUARTERMASTER_PI_BASH_HOOKS", "/ambient/old.sh")
 	t.Setenv("QUARTERMASTER_LAYER", "desk")
 	cfg := Config{
-		BeadsDir: "/fixture/beads",
+		TasksDir: "/fixture/beads",
 		Agents: map[string]AgentConfig{
 			"pi": {
 				Env: []string{
