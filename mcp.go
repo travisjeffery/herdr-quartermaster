@@ -258,7 +258,11 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 	envTask := workerTaskEnv(getenv)
 	envLayerPrimary := strings.TrimSpace(getenv(layerEnv))
 	envLayerLegacy := strings.TrimSpace(getenv(layerEnvLegacy))
-	envActor := strings.TrimSpace(getenv(compatEnvTasksActor))
+	// Both spellings of the actor are checked, not just the one that wins: a
+	// launcher that says QUARTERMASTER_ACTOR=pi beside BEADS_ACTOR=verifier is
+	// a verifier launcher, and resolving the pair first would hide it.
+	envActorPrimary := strings.TrimSpace(getenv(envActor))
+	envActorLegacy := strings.TrimSpace(getenv(compatEnvTasksActor))
 
 	for _, kv := range []struct {
 		name string
@@ -267,11 +271,15 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		{"QUARTERMASTER_ROLE", envRole},
 		{layerEnv, envLayerPrimary},
 		{layerEnvLegacy, envLayerLegacy},
-		{compatEnvTasksActor, envActor},
+		{envActor, envActorPrimary},
+		{compatEnvTasksActor, envActorLegacy},
 	} {
 		if kv.val != "" && mcpForbiddenRoles[strings.ToLower(kv.val)] {
 			return mcpProfile{}, fmt.Errorf("mcp: %s=%q is permanently forbidden from MCP stdio", kv.name, kv.val)
 		}
+	}
+	if _, err := actorEnv(getenv); err != nil {
+		return mcpProfile{}, fmt.Errorf("mcp: %v", err)
 	}
 
 	if envLayerPrimary != "" && envLayerLegacy != "" && envLayerPrimary != envLayerLegacy {

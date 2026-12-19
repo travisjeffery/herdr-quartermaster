@@ -139,7 +139,7 @@ func TestBDProxyHelper(t *testing.T) {
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", os.Getenv("QM_TEST_CONFIG_DIR"))
 	t.Setenv("QUARTERMASTER_STATE_DIR", os.Getenv("QM_TEST_STATE_DIR"))
 	if v := os.Getenv("QM_TEST_BEADS_DIR"); v != "" {
-		t.Setenv("BEADS_DIR", v)
+		setTasksDirEnv(t, v)
 	}
 	if v := os.Getenv("QM_TEST_STORE"); v != "" {
 		t.Setenv(storeBackendEnv, v)
@@ -453,7 +453,9 @@ SSH_ORIGINAL_COMMAND="$*" exec "$QM_TEST_BIN" -test.run='^TestBDProxyHelper$'
 			"QM_TEST_BEADS_DIR="+frozenTasks,
 			"QM_BEADS_TARGET=desktop.example",
 			"QM_BEADS_KEY="+key,
+			"QUARTERMASTER_ACTOR=worker-a",
 			"BEADS_ACTOR=worker-a",
+			"QUARTERMASTER_TASKS_DIR="+frozenTasks,
 			"BEADS_DIR="+frozenTasks,
 		)
 		var out, errb strings.Builder
@@ -569,7 +571,9 @@ port = %d
 			"QM_TEST_BEADS_DIR="+frozenTasks,
 			"QM_BEADS_TARGET=desktop.example",
 			"QM_BEADS_KEY="+key,
+			"QUARTERMASTER_ACTOR="+actor,
 			"BEADS_ACTOR="+actor,
+			"QUARTERMASTER_TASKS_DIR="+frozenTasks,
 			"BEADS_DIR="+frozenTasks,
 		)
 		var out, errb strings.Builder

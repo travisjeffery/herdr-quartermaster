@@ -166,7 +166,8 @@ The boundary is the available tool implementations, **not a read-only prompt**:
 - Project trust is declined for this invocation; context files, skills, themes
   and prompt-template discovery are disabled. No persistent session is written.
 - Inherited worker/session identity and ripgrep command configuration are
-  removed. The verifier is attributed as `BEADS_ACTOR=verifier`.
+  removed. The verifier is attributed as `QUARTERMASTER_ACTOR=verifier`,
+  with `BEADS_ACTOR=verifier` beside it for `bd`.
 - Each run has the existing timeout and bounded stdout/stderr; cancellation
   terminates the pi process group, including search helpers. The adapter
   refuses an observed tool name outside its fixed read set.

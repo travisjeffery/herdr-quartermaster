@@ -41,7 +41,7 @@ for name in list(env):
     if name.startswith(('HERDR_', 'PI_SESSION_')) or name in ('QUARTERMASTER_EXEC_SOCKET', 'QUARTERMASTER_RPC_PARK_FILE', 'QUARTERMASTER_RPC_HANDOFF_FILE'):
         env.pop(name)
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           BEADS_DIR=str(root / 'fixture-tasks'), HERDR_BIN_PATH=str(root / 'no-herdr'))
+           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), BEADS_DIR=str(root / 'fixture-tasks'), HERDR_BIN_PATH=str(root / 'no-herdr'))
 env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
 (config / 'config.toml').write_text(f'repo = {json.dumps(str(checkout))}\n')
 task = dict(id='demo-view', title='Example viewer task', status='in_progress', priority=2,

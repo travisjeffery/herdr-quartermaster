@@ -48,7 +48,8 @@ exports (`*.schema1.json`):
 No external `deeprel` binary is required for CI or local Go verification:
 
 ```sh
-env -u QUARTERMASTER_STATE_DIR -u QUARTERMASTER_CONFIG_DIR -u BEADS_DIR \
+env -u QUARTERMASTER_STATE_DIR -u QUARTERMASTER_CONFIG_DIR \
+  -u QUARTERMASTER_TASKS_DIR -u BEADS_DIR \
   go test -race -count=1 -run '^TestDeeprel' .
 ```
 

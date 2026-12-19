@@ -1259,7 +1259,7 @@ authority_witness_dir = "~/qm-witness"
 		}
 		for _, retired := range []string{"legacy", "dolt", "mysql", "beads", "LEGACY"} {
 			t.Setenv("QUARTERMASTER_STORE", retired)
-			t.Setenv("BEADS_DIR", "")
+			setTasksDirEnv(t, "")
 			if _, err := cfg.resolvedStoreBackend(os.Getenv); err == nil || !strings.Contains(err.Error(), "retired") {
 				t.Fatalf("retired QUARTERMASTER_STORE=%q err = %v, want retired error", retired, err)
 			}
@@ -1271,7 +1271,7 @@ authority_witness_dir = "~/qm-witness"
 				t.Fatalf("loadConfig with retired QUARTERMASTER_STORE=%q leaked BEADS_DIR=%q", retired, got)
 			}
 			// agentEnvOn must not fall back to exporting BEADS_DIR when store backend is retired.
-			if env := cfg.agentEnv("pi"); strings.Contains(env, "BEADS_DIR=") {
+			if env := cfg.agentEnv("pi"); strings.Contains(env, "BEADS_DIR=") || strings.Contains(env, "QUARTERMASTER_TASKS_DIR=") {
 				t.Fatalf("agentEnv with retired QUARTERMASTER_STORE=%q exported BEADS_DIR: %q", retired, env)
 			}
 		}

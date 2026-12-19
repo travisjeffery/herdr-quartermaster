@@ -25,8 +25,14 @@ type Config struct {
 	Headless     HeadlessConfig     `toml:"headless"`
 	RPCRetention RPCRetentionConfig `toml:"rpc_retention"`
 
-	Repo     string `toml:"repo"`
-	TasksDir string `toml:"beads_dir"` // compat: phase B (#434)
+	Repo string `toml:"repo"`
+	// TasksDir is the legacy bd database directory, repo/.beads when unset.
+	// Postgres doesn't use it, but bd and older builds still find the
+	// directory through it. LegacyTasksDir is its old spelling, beads_dir:
+	// reconcileConfigNames folds it on here and clears it at load, so nothing
+	// else reads it (compat_config.go, issue 447).
+	TasksDir       string  `toml:"tasks_dir"`
+	LegacyTasksDir *string `toml:"beads_dir"` // compat: issue 447
 	// Operator names the human operator in user-facing messages, audit notes,
 	// and --by authorization checks (defaults to "human"). "human", "operator",
 	// and legacy "TJ" are always accepted as operator aliases.
@@ -1878,7 +1884,10 @@ type TapRemoteRunPolicy struct {
 	CancelTargetKinds []string `toml:"cancel_target_kinds"`
 	// AllowedTasks optionally restricts run submissions and cancellations to an
 	// explicit set of task IDs. Empty allows any task within the device's role.
-	AllowedTasks []string `toml:"allowed_beads"` // compat: phase B (#434)
+	// LegacyAllowedTasks is its old spelling, allowed_beads, folded on here at
+	// load (compat_config.go). The table stays retired either way.
+	AllowedTasks       []string `toml:"allowed_tasks"`
+	LegacyAllowedTasks []string `toml:"allowed_beads"` // compat: issue 447
 	// CancelOwnOnly restricts POST /v1/runs/{id}/cancel to runs submitted by
 	// this same device principal.
 	CancelOwnOnly bool `toml:"cancel_own_only"`
@@ -2201,7 +2210,7 @@ type AgentConfig struct {
 	// and [] keeps a kind off bypass. The coordinator never gets them.
 	BypassArgs []string `toml:"bypass_args"`
 	// Env is "NAME=value" pairs exported in the agent's pane before it
-	// starts, after BEADS_ACTOR and BEADS_DIR, on every host.
+	// starts, after the actor and tasks directory, on every host.
 	Env []string `toml:"env"`
 	// Ask (pi only) lists the bash commands, as regular expressions, that a
 	// worker asks quartermaster about when a guard hook would ask the user,
@@ -2241,8 +2250,8 @@ type RouterProviderConfig struct {
 }
 
 // defaultAgentArgs apply to a kind when [agents.<kind>] args is unset. Muse's
-// sandbox scrubs the environment (BEADS_DIR) and blocks gh's credentials, so
-// a sandboxed Muse worker can't use bd or open a PR. Its :auto-review profile
+// sandbox scrubs the environment (the tasks directory) and blocks gh's
+// credentials, so a sandboxed Muse worker can't use bd or open a PR. Its :auto-review profile
 // keeps the approval judge but lets the judge, not a human, decide, so an
 // unattended worker doesn't wait on a prompt nobody is watching. agy's Auto
 // mode is the same idea (a review judge for commands that would leave its
@@ -2272,32 +2281,37 @@ var defaultBypassArgs = map[string][]string{
 	"codex":  {"--dangerously-bypass-approvals-and-sandbox"},
 }
 
-// agentEnv is the shell command that exports what bd needs into an agent's
-// pane before it starts: BEADS_DIR, so bd finds the shared database from a
-// worktree, and BEADS_ACTOR, so the agent acts as its kind. Claude and Codex
-// also set these in their own configs; Muse has nowhere to, and its hooks and
-// unsandboxed shell inherit the pane's environment.
+// agentEnv is the shell command that exports what an agent's pane needs
+// before it starts: the tasks directory, so bd finds the shared database
+// from a worktree, and the actor, so the agent acts as its kind. Both go out
+// under their current names and their old ones (compat_config.go), because
+// bd reads only the old pair and a pane may outlive the build that started
+// it. Claude and Codex also set these in their own configs; Muse has nowhere
+// to, and its hooks and unsandboxed shell inherit the pane's environment.
 //
-// On a remote host BEADS_DIR stays out: bd-proxy hosts reach the desktop
-// database through their SSH proxy, while tailnet-mtls hosts under the
-// Postgres store export QUARTERMASTER_STORE=postgres and
+// On a remote host the tasks directory stays out: bd-proxy hosts reach the
+// desktop database through their SSH proxy, while tailnet-mtls hosts under
+// the Postgres store export QUARTERMASTER_STORE=postgres and
 // QUARTERMASTER_STORE_BUNDLE=/run/qm-secrets/pg for direct mTLS access.
 func (c Config) agentEnv(kind string) string { return c.agentEnvOn(localHost, kind) }
 
 func (c Config) agentEnvOn(host, kind string) string {
 	backend, err := c.resolvedStoreBackend(os.Getenv)
 	pg := err == nil && backend == storeBackendPG
-	cmd := "export BEADS_ACTOR=" + shellQuote(kind)
+	cmd := "export " + actorEnvShell(kind)
 	switch {
 	case host == localHost && pg:
-		cmd = "unset BEADS_DIR && " + cmd + bdShimEnvFor(true)
+		cmd = unsetTasksDirShell + " && " + cmd + bdShimEnvFor(true)
 	case host != localHost && pg && c.storeAccess(host) == storeAccessTailnetMTLS:
-		cmd = "unset BEADS_DIR && " + cmd + remoteStoreBundlePaneEnv()
+		cmd = unsetTasksDirShell + " && " + cmd + remoteStoreBundlePaneEnv()
 	case c.TasksDir != "" && host == localHost && err == nil:
-		cmd += " BEADS_DIR=" + shellQuote(c.TasksDir)
+		cmd += " " + tasksDirEnvShell(c.TasksDir)
 	}
 	for _, e := range c.Agents[kind].Env {
 		k, v, _ := strings.Cut(e, "=")
+		if isConfigEnvName(k) {
+			continue // validateAgents refuses these; don't trust a code-built config
+		}
 		cmd += " " + k + "=" + shellQuote(v)
 	}
 	return cmd
@@ -2328,8 +2342,10 @@ func (c Config) validateDeskThinking(kind string) error {
 }
 
 // validateAgents checks each [agents.<kind>] env entry is NAME=value with a
-// name the shell can export unquoted. BEADS_ACTOR and BEADS_DIR are
-// quartermaster's to set: a remote pane must not get BEADS_DIR.
+// name the shell can export unquoted. The actor and the tasks directory are
+// quartermaster's to set, under either spelling: a remote pane must not get
+// a tasks directory, and setting one spelling here would disagree with the
+// other one quartermaster exports.
 func (c Config) validateAgents() error {
 	if c.WorkerBackend != "" && c.WorkerBackend != "herdr" && c.WorkerBackend != rpcBackend {
 		return fmt.Errorf("unknown worker_backend %q (herdr or pi-rpc)", c.WorkerBackend)
@@ -2350,7 +2366,7 @@ func (c Config) validateAgents() error {
 			if !ok || !envNameRE.MatchString(k) {
 				return fmt.Errorf("[agents.%s] env: %q is not NAME=value", kind, e)
 			}
-			if k == compatEnvTasksActor || k == compatEnvTasksDir {
+			if isConfigEnvName(k) {
 				return fmt.Errorf("[agents.%s] env: quartermaster sets %s itself", kind, k)
 			}
 		}
@@ -2793,6 +2809,17 @@ func loadConfig() (Config, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return cfg, err
 	}
+	if err := cfg.reconcileConfigNames(&md); err != nil {
+		return cfg, err
+	}
+	// An environment whose two spellings of the actor or the tasks directory
+	// disagree is refused here, before a command runs, because several of
+	// the readers have nowhere to report an error (compat_config.go). The
+	// check comes after decoding so a caller that tolerates a load error
+	// still has the configured settings rather than bare defaults.
+	if err := checkConfigEnv(os.Getenv); err != nil {
+		return cfg, err
+	}
 	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
 	if cfg.CoordinatorHarness == "" {
 		// A loaded config whose coordinator_agent is claude runs Layer 2 as
@@ -2976,11 +3003,22 @@ func loadConfig() (Config, error) {
 		cfg.TasksDir = filepath.Join(cfg.Repo, compatTasksDirName)
 	}
 	// Keybindings and plugin actions run in the herdr server's environment,
-	// which has no BEADS_DIR; without this isolated non-Postgres test setups
-	// would look in the wrong workspace. Under Postgres (or any retired/invalid
-	// backend rejected above), leave BEADS_DIR unset.
-	if storeBackend != storeBackendPG && os.Getenv(compatEnvTasksDir) == "" {
-		os.Setenv(compatEnvTasksDir, cfg.TasksDir)
+	// which names no tasks directory; without this isolated non-Postgres test
+	// setups would look in the wrong workspace. Under Postgres (or any
+	// retired/invalid backend rejected above), leave both spellings unset.
+	//
+	// A directory the environment already names stands, under whichever
+	// spelling it arrived, and the other spelling gets the same value rather
+	// than the config's. Writing the config's directory beside a different
+	// one from the environment would manufacture exactly the disagreement
+	// checkConfigEnv refuses on the next load in this process.
+	if storeBackend != storeBackendPG {
+		dir, _ := tasksDirEnv(os.Getenv)
+		if dir == "" {
+			dir = cfg.TasksDir
+		}
+		os.Setenv(envTasksDir, dir)
+		os.Setenv(compatEnvTasksDir, dir)
 	}
 	setActiveOperator(cfg.Operator)
 	return cfg, nil

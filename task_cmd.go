@@ -125,12 +125,15 @@ func (e taskEnv) withDefaults() taskEnv {
 	return e
 }
 
-// actor is who writes: an explicit --actor, else BEADS_ACTOR, else the OS user.
+// actor is who writes: an explicit --actor, else QUARTERMASTER_ACTOR (or its
+// old spelling), else the OS user. A pair that disagrees can't be reported
+// from here; loadConfig refuses one before a command runs, and the new
+// spelling wins if this is reached without it.
 func (e taskEnv) actor(explicit string) string {
 	if a := strings.TrimSpace(explicit); a != "" {
 		return a
 	}
-	if a := strings.TrimSpace(e.Getenv(compatEnvTasksActor)); a != "" {
+	if a := actorEnvValue(e.Getenv); a != "" {
 		return a
 	}
 	if u, err := e.User(); err == nil {

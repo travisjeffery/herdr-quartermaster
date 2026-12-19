@@ -41,6 +41,7 @@ func TestVerifierEnvOverridesInheritedEnv(t *testing.T) {
 		"PATH=/usr/bin",
 		"AWS_PROFILE=viewer",
 		"KUBECONFIG=" + filepath.Join(home, ".kube/verifier.config"),
+		"QUARTERMASTER_ACTOR=verifier",
 		"BEADS_ACTOR=verifier",
 		"BD_READONLY=1",
 	}
@@ -56,7 +57,7 @@ func TestVerifierEnvValidation(t *testing.T) {
 		t.Fatalf("valid env rejected: %v", err)
 	}
 	for _, key := range []string{
-		"BEADS_ACTOR", "BD_READONLY", "PI_SESSION_ID", "PI_MODEL", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+		"QUARTERMASTER_ACTOR", "BEADS_ACTOR", "BD_READONLY", "PI_SESSION_ID", "PI_MODEL", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
 		"ANTIGRAVITY_CSRF_TOKEN", "HERDR_PANE_ID", "QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE", "RIPGREP_CONFIG_PATH",
 		"LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
 	} {
@@ -116,7 +117,7 @@ func TestRunVerifierAppliesConfiguredEnv(t *testing.T) {
 	t.Setenv("FIXTURE_OUT", passOut)
 	t.Setenv("AWS_PROFILE", "admin")
 	t.Setenv("KUBECONFIG", "/home/x/.kube/config")
-	t.Setenv("BEADS_ACTOR", "worker")
+	setActorEnv(t, "worker")
 	v := VerifierConfig{Command: []string{filepath.Join(dir, "verifier-stub")}, Env: map[string]string{"AWS_PROFILE": "viewer", "KUBECONFIG": "/k/verifier.config"}}
 	if out, err := runVerifier(v, dir, "prompt"); err != nil || strings.TrimSpace(out) != passOut {
 		t.Fatalf("runVerifier = %q, %v", out, err)

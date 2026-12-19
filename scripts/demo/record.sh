@@ -91,10 +91,10 @@ ln -s ../plugin/bin/quartermaster "$D/bin/qm"
 chmod +x "$D/bin/"*
 
 cat >"$D/env.sh" <<EOF
-unset HERDR_PANE_ID HERDR_ENV HERDR_TAB_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_BIN_PATH BEADS_DIR BEADS_ACTOR TMUX
+unset HERDR_PANE_ID HERDR_ENV HERDR_TAB_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_BIN_PATH QUARTERMASTER_TASKS_DIR BEADS_DIR QUARTERMASTER_ACTOR BEADS_ACTOR TMUX
 for v in \$(env | sed -n 's/^\(QUARTERMASTER_[A-Z_]*\|FLATCIRCLE_[A-Z_]*\|KELPIE_[A-Z_]*\|SHEPHERD_[A-Z_]*\)=.*/\1/p'); do unset \$v; done
 export HOME=$H_ XDG_CONFIG_HOME=$H_/.config XDG_STATE_HOME=$H_/.local/state XDG_DATA_HOME=$H_/.local/share XDG_CACHE_HOME=$H_/.cache
-export BEADS_DIR=$H_/src/notes/.beads BD_NON_INTERACTIVE=1 QM_DEMO=$D PATH=$D/bin:\$PATH SHELL=/bin/zsh COLORTERM=truecolor
+export QUARTERMASTER_TASKS_DIR=$H_/src/notes/.beads BEADS_DIR=$H_/src/notes/.beads BD_NON_INTERACTIVE=1 QM_DEMO=$D PATH=$D/bin:\$PATH SHELL=/bin/zsh COLORTERM=truecolor
 export GIT_AUTHOR_NAME=Demo GIT_AUTHOR_EMAIL=demo@example.com GIT_COMMITTER_NAME=Demo GIT_COMMITTER_EMAIL=demo@example.com
 EOF
 . "$D/env.sh"

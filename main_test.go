@@ -51,7 +51,10 @@ func TestMain(m *testing.M) {
 	os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	os.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
 	os.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
-	for _, k := range []string{"HERDR_BIN_PATH", "HERDR_SOCKET_PATH", "HERDR_SESSION", "BEADS_DIR", storeBackendEnv} {
+	// Both spellings of the tasks directory and the actor go, so a test run
+	// from a worker's pane doesn't inherit that worker's identity, and
+	// loadConfig doesn't refuse a pair the pane happened to carry.
+	for _, k := range []string{"HERDR_BIN_PATH", "HERDR_SOCKET_PATH", "HERDR_SESSION", envTasksDir, compatEnvTasksDir, envActor, compatEnvTasksActor, storeBackendEnv} {
 		os.Unsetenv(k)
 	}
 	// Tap URLs must never carry the live machine's MagicDNS name in a test:
@@ -76,6 +79,22 @@ func TestMain(m *testing.M) {
 	cleanupTmp()
 	stopLeakWatch()
 	os.Exit(code)
+}
+
+// setTasksDirEnv and setActorEnv set both spellings of a setting, the way
+// quartermaster itself exports them. A test that sets only the old one would
+// otherwise meet whatever the previous test's loadConfig left in the new one,
+// and loadConfig refuses a pair that disagrees.
+func setTasksDirEnv(tb testing.TB, dir string) {
+	tb.Helper()
+	tb.Setenv(envTasksDir, dir)
+	tb.Setenv(compatEnvTasksDir, dir)
+}
+
+func setActorEnv(tb testing.TB, actor string) {
+	tb.Helper()
+	tb.Setenv(envActor, actor)
+	tb.Setenv(compatEnvTasksActor, actor)
 }
 
 // A fresh install has no config yet; version and help must still work.

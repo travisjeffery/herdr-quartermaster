@@ -66,10 +66,10 @@ func TestAgyArgs(t *testing.T) {
 
 func TestAgyEnvNamesTheKind(t *testing.T) {
 	cfg := Config{TasksDir: "/home/u/.beads"}
-	if got := cfg.agentEnv("agy"); got != "export BEADS_ACTOR='agy' BEADS_DIR='/home/u/.beads'" {
+	if got := cfg.agentEnv("agy"); got != "export QUARTERMASTER_ACTOR='agy' BEADS_ACTOR='agy' QUARTERMASTER_TASKS_DIR='/home/u/.beads' BEADS_DIR='/home/u/.beads'" {
 		t.Errorf("agy env = %q", got)
 	}
-	if got := cfg.agentEnvOn("server", "agy"); got != "export BEADS_ACTOR='agy'" {
+	if got := cfg.agentEnvOn("server", "agy"); got != "export QUARTERMASTER_ACTOR='agy' BEADS_ACTOR='agy'" {
 		t.Errorf("agy remote env = %q", got)
 	}
 }
@@ -85,7 +85,7 @@ func TestDispatchAgy(t *testing.T) {
 		t.Errorf("dispatch said %q", msg)
 	}
 	lines := logLines(t, dir, "herdr")
-	if !hasLine(lines, "pane run w9:p1 export BEADS_ACTOR='agy'") {
+	if !hasLine(lines, "pane run w9:p1 export QUARTERMASTER_ACTOR='agy' BEADS_ACTOR='agy'") {
 		t.Errorf("agy pane env not exported: %q", lines)
 	}
 	if !hasLine(lines, "agent start b-1 --kind agy --pane w9:p1 --timeout 30000 -- --mode auto") {

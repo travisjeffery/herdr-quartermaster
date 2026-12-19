@@ -560,6 +560,10 @@ func configureSummary(path string, cfg Config, outcome configureOutcome, env con
 		if eff.Repo == "" {
 			loaded := defaultConfig()
 			if md, err := toml.DecodeFile(path, &loaded); err == nil {
+				// A summary has nowhere to report a disagreement between the
+				// two spellings, and it doesn't print the tasks directory
+				// anyway; the new spelling stays in the field either way.
+				_ = loaded.reconcileConfigNames(&md)
 				loaded.ghSecondsSet = md.IsDefined("gh_seconds")
 				loaded.Repo = expandHome(loaded.Repo)
 				eff = loaded

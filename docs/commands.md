@@ -241,7 +241,7 @@ quartermaster ticker service uninstall   # stops the ticker; `quartermaster tick
 **Environment.** A service-managed ticker, and every worker it starts, runs with the service's environment, not that of the shell or Herdr server that used to start it. `install` records, as `quartermaster desk daemon install` does:
 
 - a `PATH` with the directories of `quartermaster`, the agent CLIs (`claude`, `codex`, `pi`, `muse`, `agy`), `node`, `bd`, `gh`, `herdr`, `git`, `tailscale`, the desktop notifier and mise's shims, as they resolve when you run it (never quartermaster's own worker shim directories), then the system directories;
-- `BEADS_DIR` when not using the PostgreSQL store, and `QUARTERMASTER_CONFIG_DIR`, `QUARTERMASTER_STATE_DIR` and `QUARTERMASTER_STORE` when they are set.
+- the tasks directory (`QUARTERMASTER_TASKS_DIR`, and `BEADS_DIR` for `bd`) when not using the PostgreSQL store, and `QUARTERMASTER_CONFIG_DIR`, `QUARTERMASTER_STATE_DIR` and `QUARTERMASTER_STORE` when they are set.
 
 Nothing else your shell exports is carried over: an `SSH_AUTH_SOCK`, a `GH_TOKEN` or an API key a worker needs has to come from the service manager's environment (`systemctl --user show-environment`, `~/.config/environment.d/`) or a drop-in of your own beside `quartermaster.conf`, which `uninstall` leaves in place. **To refresh the recorded environment** after a tool moves or one of those variables changes, run `quartermaster ticker service install` again: it rewrites the drop-in and restarts the ticker (workers keep running, with the environment they started with).
 

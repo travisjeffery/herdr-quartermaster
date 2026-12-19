@@ -38,7 +38,7 @@ env.update(HOME=str(root / 'home'), XDG_CONFIG_HOME=str(config),
            XDG_STATE_HOME=str(state), XDG_CACHE_HOME=str(root / 'cache'),
            QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
            PI_CODING_AGENT_DIR=str(root / 'agent'), PI_OFFLINE='1',
-           BEADS_DIR=str(root / 'fixture-tasks'), BEADS_ACTOR='pi',
+           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), BEADS_DIR=str(root / 'fixture-tasks'), QUARTERMASTER_ACTOR='pi', BEADS_ACTOR='pi',
            HERDR_BIN_PATH=str(root / 'absent-herdr'),
            HERDR_SOCKET_PATH=str(root / 'absent-herdr.sock'),
            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')

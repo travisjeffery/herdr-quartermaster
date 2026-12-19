@@ -536,7 +536,7 @@ func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HERDR_BIN_PATH", herdrBin)
-	t.Setenv("BEADS_DIR", t.TempDir())
+	setTasksDirEnv(t, t.TempDir())
 
 	tk := Ticker{cfg: f.cfg, herdr: newHerdr(), tasks: Tasks{}, log: log.New(io.Discard, "", 0)}
 	st := f.state
@@ -879,7 +879,7 @@ func TestTickerOnceSteadyStateSkipsStateRewrite(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HERDR_BIN_PATH", herdrBin)
-	t.Setenv("BEADS_DIR", t.TempDir())
+	setTasksDirEnv(t, t.TempDir())
 
 	tickNow := f.now
 	tk := newTicker(f.cfg, log.New(io.Discard, "", 0))

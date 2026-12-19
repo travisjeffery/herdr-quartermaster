@@ -285,7 +285,7 @@ func TestMigrateAutonomy(t *testing.T) {
 func TestLoadConfigMigratesAutonomy(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
-	t.Setenv("BEADS_DIR", dir)
+	setTasksDirEnv(t, dir)
 	write := func(s string) {
 		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("repo = \"/r\"\n"+s), 0o644); err != nil {
 			t.Fatal(err)

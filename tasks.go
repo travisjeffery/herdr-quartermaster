@@ -169,15 +169,15 @@ type Tasks struct {
 	// actor is recorded as the claimer: the agent being started, not whoever
 	// pressed the key.
 	actor string
-	// dir pins BEADS_DIR (scrubbing competing BEADS_* database overrides) when
-	// set, so callers resolve quartermaster's configured workspace regardless
-	// of cwd or caller environment.
+	// dir pins the tasks directory (scrubbing competing BEADS_* database
+	// overrides) when set, so callers resolve quartermaster's configured
+	// workspace regardless of cwd or caller environment.
 	dir string
 	// readonly passes --readonly to bd for read-only wrappers.
 	readonly bool
 }
 
-// tasksDir is the configured Tasks database directory for c: beads_dir when
+// tasksDir is the configured Tasks database directory for c: tasks_dir when
 // set, else repo/.beads.
 func (c Config) tasksDir() string {
 	if c.TasksDir != "" {
@@ -194,26 +194,45 @@ func (c Config) readTasks() Tasks {
 	return Tasks{dir: c.tasksDir(), readonly: true}
 }
 
-// tasksEnv returns environ with BD_JSON_ENVELOPE removed and, when tasksDir is
-// set, every BEADS_* variable replaced by the pinned BEADS_DIR (plus
-// BEADS_ACTOR when actor is set).
+// tasksEnv is the environment a bd subprocess runs with: environ with
+// BD_JSON_ENVELOPE removed and, when tasksDir is set, every BEADS_* variable
+// replaced by the pinned directory (plus the actor, when one is given).
+//
+// This is the one site that belongs to bd as much as to quartermaster. The bd
+// on PATH may be the legacy tool, which reads only BEADS_DIR and BEADS_ACTOR,
+// or quartermaster's own bd-compat shim, which reads the actor through
+// taskEnv.actor and prefers the current spelling. So both spellings go out
+// with the same value, and the scrub takes the current pair with the BEADS_*
+// overrides: leaving a stale QUARTERMASTER_ACTOR behind would let it outrank
+// the actor pinned here. With no directory to pin, an inherited one is
+// carried over under both spellings instead of being left as it arrived,
+// because a directory that arrived under the current name alone is invisible
+// to bd.
 func tasksEnv(environ []string, tasksDir, actor string) []string {
-	env := slices.Clone(environ)
+	env := slices.DeleteFunc(slices.Clone(environ), func(kv string) bool {
+		return strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
+	})
 	if tasksDir != "" {
 		env = slices.DeleteFunc(env, func(kv string) bool {
-			return strings.HasPrefix(kv, compatEnvTasksPrefix) || strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
+			k, _, _ := strings.Cut(kv, "=")
+			return strings.HasPrefix(k, compatEnvTasksPrefix) || isConfigEnvName(k)
 		})
-		env = append(env, compatEnvTasksDirAssign+tasksDir)
+		env = append(env, tasksDirEnvAssigns(tasksDir)...)
 		if actor != "" {
-			env = append(env, compatEnvTasksActorAssign+actor)
+			env = append(env, actorEnvAssigns(actor)...)
 		}
 		return env
 	}
-	env = slices.DeleteFunc(env, func(kv string) bool {
-		return strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
-	})
+	dir, inherited := tasksDirEnvIn(env), actorEnvIn(env)
+	env = withoutConfigEnv(env, isConfigEnvName)
+	if dir != "" {
+		env = append(env, tasksDirEnvAssigns(dir)...)
+	}
+	if actor == "" {
+		actor = inherited
+	}
 	if actor != "" {
-		env = append(env, compatEnvTasksActorAssign+actor)
+		env = append(env, actorEnvAssigns(actor)...)
 	}
 	return env
 }
@@ -241,7 +260,7 @@ func (b Tasks) effectiveActor() string {
 	if a := strings.TrimSpace(b.actor); a != "" {
 		return a
 	}
-	if a := strings.TrimSpace(os.Getenv(compatEnvTasksActor)); a != "" {
+	if a := actorEnvValue(os.Getenv); a != "" {
 		return a
 	}
 	return toolName

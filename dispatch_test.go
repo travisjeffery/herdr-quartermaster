@@ -555,7 +555,7 @@ func TestOpenDeskSessionStartsLayer2ThenDesk(t *testing.T) {
 	}
 	want := "agent list\n" +
 		"workspace create --cwd " + cfg.deskDir() + " --label quartermaster-desk --focus\n" +
-		"pane run w5:p1 export BEADS_ACTOR='claude' QUARTERMASTER_LAYER='desk'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_LAYER='desk'\n" +
 		"agent start quartermaster-desk --kind claude --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster-desk " + deskFirstPrompt + "\n"
 	if got := herdrCalls(t, calls); got != want {
@@ -621,11 +621,11 @@ func TestOpenDeskSessionStartsHerdrLayer2Unfocused(t *testing.T) {
 	}
 	want := "agent list\n" +
 		"workspace create --cwd " + coordinatorHome() + " --label quartermaster --no-focus\n" +
-		"pane run w5:p1 export BEADS_ACTOR='claude' QUARTERMASTER_LAYER='exec'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_LAYER='exec'\n" +
 		"agent start quartermaster --kind claude --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster " + layer2FirstPrompt + "\n" +
 		"workspace create --cwd " + cfg.deskDir() + " --label quartermaster-desk --focus\n" +
-		"pane run w5:p1 export BEADS_ACTOR='claude' QUARTERMASTER_LAYER='desk'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_LAYER='desk'\n" +
 		"agent start quartermaster-desk --kind claude --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster-desk " + deskFirstPrompt + "\n"
 	if got := herdrCalls(t, calls); got != want {
@@ -772,7 +772,7 @@ func TestOpenCoordinatorDelegatedHerdrLayer2(t *testing.T) {
 	}
 	want := "agent list\n" +
 		"workspace create --cwd " + coordinatorHome() + " --label quartermaster --focus\n" +
-		"pane run w5:p1 export BEADS_ACTOR='codex' QUARTERMASTER_LAYER='exec'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex' QUARTERMASTER_LAYER='exec'\n" +
 		"agent start quartermaster --kind codex --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster " + layer2FirstPrompt + "\n"
 	if got := herdrCalls(t, calls); got != want {

@@ -5,7 +5,14 @@
 #
 #   QM_BEADS_TARGET  ssh destination of the desktop (default: desktop.local)
 #   QM_BEADS_KEY     the host's Beads key (default: ~/.config/qm-worker/beads-key)
-#   BEADS_ACTOR      sent as --actor; without it the desktop logs the host name
+#   QUARTERMASTER_ACTOR
+#                    sent as --actor, with BEADS_ACTOR as its old spelling;
+#                    without either the desktop logs the host name
+#
+# The two QM_BEADS_* names stay as they are. They name this shim's own ssh
+# target and key, they're set when a host is bootstrapped rather than by
+# quartermaster, and they go away with the shim itself in step C of issue 434,
+# so a second spelling would only be a second thing to bootstrap wrong.
 #
 # ssh joins its arguments with spaces and the desktop splits them again, so
 # each argument goes single-quoted: bd-proxy understands the quoting, never
@@ -23,8 +30,18 @@ if [ ! -r "$key" ]; then
   exit 1
 fi
 
+# Quartermaster exports the actor under both names, and an older build
+# exported only BEADS_ACTOR. Two different actors is a mistake worth naming
+# rather than a coin toss, the same rule the binary applies.
+actor=${QUARTERMASTER_ACTOR:-${BEADS_ACTOR:-}}
+if [ -n "${QUARTERMASTER_ACTOR:-}" ] && [ -n "${BEADS_ACTOR:-}" ] &&
+   [ "$QUARTERMASTER_ACTOR" != "$BEADS_ACTOR" ]; then
+  echo "bd: QUARTERMASTER_ACTOR=$QUARTERMASTER_ACTOR and BEADS_ACTOR=$BEADS_ACTOR disagree; set one" >&2
+  exit 1
+fi
+
 args=()
-[ -n "${BEADS_ACTOR:-}" ] && args+=("'--actor'" "'${BEADS_ACTOR//\'/\'\\\'\'}'")
+[ -n "$actor" ] && args+=("'--actor'" "'${actor//\'/\'\\\'\'}'")
 for a in "$@"; do
   args+=("'${a//\'/\'\\\'\'}'")
 done

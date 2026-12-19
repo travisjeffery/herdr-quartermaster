@@ -886,8 +886,7 @@ func rpcProtectedEnvKey(k string) bool {
 		k == "PI_MODEL" ||
 		k == "PI_PROVIDER" ||
 		k == "PI_REASONING_LEVEL" ||
-		k == compatEnvTasksActor ||
-		k == compatEnvTasksDir ||
+		isConfigEnvName(k) ||
 		isTaskEnvName(k) ||
 		k == "QUARTERMASTER_ROLE" ||
 		k == "QUARTERMASTER_AUTORESEARCH_MANIFEST" ||
@@ -934,19 +933,13 @@ func rpcWorkerEnv(cfg Config, id string) []string {
 		indexByKey[k] = len(env)
 		env = append(env, kv)
 	}
+	// The directory is held aside and written back below under both
+	// spellings, so a worker inherits one that arrived under either name and
+	// inherits none at all under Postgres.
+	inherited := tasksDirEnvIn(os.Environ())
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		if k == compatEnvTasksDir {
-			if omitTasksDir || cfg.TasksDir != "" {
-				continue
-			}
-			setEnv(k, kv)
-			continue
-		}
-		if rpcProtectedEnvKey(k) {
+		if !ok || rpcProtectedEnvKey(k) {
 			continue
 		}
 		setEnv(k, kv)
@@ -958,14 +951,19 @@ func rpcWorkerEnv(cfg Config, id string) []string {
 		}
 		setEnv(k, kv)
 	}
-	env = append(env, compatEnvTasksActorPi)
+	env = append(env, actorEnvAssigns("pi")...)
 	env = append(env, taskEnvAssigns(id)...)
 	env = append(env, "QUARTERMASTER_RPC=1", "QUARTERMASTER_STATE_DIR="+stateDir())
 	if manifestPath, ok := hasAutoresearchManifest(id); ok {
 		env = append(env, "QUARTERMASTER_ROLE="+roleAutoresearch, "QUARTERMASTER_AUTORESEARCH_MANIFEST="+manifestPath)
 	}
-	if !omitTasksDir && cfg.TasksDir != "" {
-		env = append(env, compatEnvTasksDirAssign+cfg.TasksDir)
+	if dir := cfg.TasksDir; !omitTasksDir {
+		if dir == "" {
+			dir = inherited
+		}
+		if dir != "" {
+			env = append(env, tasksDirEnvAssigns(dir)...)
+		}
 	}
 	if execOpen(id) {
 		env = append(env, "QUARTERMASTER_EXEC_SOCKET="+taskSocket(id))

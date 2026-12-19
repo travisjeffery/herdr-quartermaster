@@ -14,8 +14,13 @@ import (
 // The repository calls a task a task (GitHub issue 434, phase A). The old
 // word survives only in the compatibility surfaces phase A keeps for phase
 // B: names that are persisted or cross a process boundary. B1 writes the
-// new names beside these and drops none, so this list only shrinks at B2. This guard fails
-// when the old word appears anywhere else, so it does not creep back. To
+// new names beside these and drops none, and issue 447 does the same for the
+// config keys and the environment, so this list only shrinks at B2: the old
+// TOML keys are still accepted, and bd still reads BEADS_DIR and BEADS_ACTOR
+// under exactly those names. Every name 447 keeps was already listed; its
+// only change below teaches the escaped-newline pattern the second config
+// key, because the new tests put allowed_beads after a \n in a fixture. This guard fails when the old word appears
+// anywhere else, so it does not creep back. To
 // rename a file or package from a branch cut before the rename, run
 // scripts/rename-bead-to-task.py on it.
 
@@ -48,7 +53,7 @@ var compatGuardAllowed = []*regexp.Regexp{
 	// kinds, error codes, MCP names, and the legacy bd file names design
 	// documents cite.
 	regexp.MustCompile(`\b(?:bead_id|bead_status|bead_closed|bead_kind|bead_note|bead_scope|bead_title|bead_updated|bead_incarnation|bead_snapshot|beads_at|beads_more|beads_dir|allowed_beads|live_beads|last_bead_id|active_bead|own_bead|target_bead|spawned_bead|rpc_bead|rollout_bead|impl_bead|holder_bead|reviewer_bead|pending_resolve_beads|source_beads|source_beads_fingerprint|outside_bead_scope|invalid_worker_bead_env|invalid_spec_bead|harness_bead|config_beads|mutable_bead_scope_rechecked_on_submit_and_cancel_replay|beads_authority\.go|beads_dolt\.go|beads_mysql\.go|beads_cache\.go|beads_dolt|beads_mysql|beads_file)\b`),
-	regexp.MustCompile(`\\nbeads_dir\b`), // the same config key after an escaped newline
+	regexp.MustCompile(`\\n(?:beads_dir|allowed_beads)\b`), // the same config keys after an escaped newline
 	// The delegation tables' beads column.
 	regexp.MustCompile(`summary,\s+beads, error_text|^\s*beads(?:, error_text| = \$7)`),
 	// Plan ops and the event reason.

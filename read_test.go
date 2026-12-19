@@ -28,6 +28,7 @@ func TestTasksEnvPinsDirAndStripsEnvelope(t *testing.T) {
 	want := []string{
 		"PATH=/usr/bin",
 		"HOME=/home/example",
+		"QUARTERMASTER_TASKS_DIR=/configured/.beads",
 		"BEADS_DIR=/configured/.beads",
 	}
 	if !slices.Equal(got, want) {
@@ -38,7 +39,9 @@ func TestTasksEnvPinsDirAndStripsEnvelope(t *testing.T) {
 	wantActor := []string{
 		"PATH=/usr/bin",
 		"HOME=/home/example",
+		"QUARTERMASTER_TASKS_DIR=/configured/.beads",
 		"BEADS_DIR=/configured/.beads",
+		"QUARTERMASTER_ACTOR=worker",
 		"BEADS_ACTOR=worker",
 	}
 	if !slices.Equal(gotActor, wantActor) {
@@ -379,7 +382,7 @@ esac
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("QM_BD_LOG", logFile)
 	// Poison caller environment with wrong database overrides and envelope mode.
-	t.Setenv("BEADS_DIR", filepath.Join(otherDir, ".beads"))
+	setTasksDirEnv(t, filepath.Join(otherDir, ".beads"))
 	t.Setenv("BEADS_DB", "/wrong/beads.db")
 	t.Setenv("BD_JSON_ENVELOPE", "1")
 

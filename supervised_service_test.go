@@ -188,6 +188,7 @@ func TestSupervisedServiceInstallUninstallLinux(t *testing.T) {
 			// The desk daemon's environment capture, plus the agent CLIs and
 			// tailscale on PATH.
 			wantEnv := []string{
+				"QUARTERMASTER_TASKS_DIR=" + cfg.TasksDir,
 				"BEADS_DIR=" + cfg.TasksDir,
 				"PATH=" + strings.Join([]string{filepath.Dir(bin), "/opt/pi/bin", "/opt/claude/bin", "/opt/ts/bin", "/usr/local/bin", "/usr/bin", "/bin"}, ":"),
 			}
@@ -1012,7 +1013,7 @@ func TestTapStandaloneConfigKey(t *testing.T) {
 	}
 	dir := t.TempDir()
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
-	t.Setenv("BEADS_DIR", filepath.Join(dir, ".beads"))
+	setTasksDirEnv(t, filepath.Join(dir, ".beads"))
 	path := filepath.Join(dir, "config.toml")
 	write := func(tap string) {
 		t.Helper()

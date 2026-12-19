@@ -12,8 +12,9 @@ import (
 // Phase A of GitHub issue 434 renamed bead to task in prose and Go
 // identifiers only. These are the names it kept because they are persisted
 // or cross a process boundary; B1 added the new names beside them
-// (compat_b1_test.go) and dropped none of these. A change
-// here breaks a running install or the agents and scripts talking to it.
+// (compat_b1_test.go) and issue 447 did the same for the config keys and the
+// environment (compat_config_test.go), dropping none of these. A change here
+// breaks a running install or the agents and scripts talking to it.
 
 func TestCompatWireConstantsUnchanged(t *testing.T) {
 	for got, want := range map[string]string{
@@ -25,6 +26,14 @@ func TestCompatWireConstantsUnchanged(t *testing.T) {
 		compatEnvTasksActorAssign:   "BEADS_ACTOR=",
 		compatEnvTasksActorPi:       "BEADS_ACTOR=pi",
 		compatEnvTasksActorVerifier: "BEADS_ACTOR=verifier",
+		envTasksDir:                 "QUARTERMASTER_TASKS_DIR",
+		envTasksDirAssign:           "QUARTERMASTER_TASKS_DIR=",
+		envActor:                    "QUARTERMASTER_ACTOR",
+		envActorAssign:              "QUARTERMASTER_ACTOR=",
+		tasksDirKey:                 "tasks_dir",
+		compatTasksDirKey:           "beads_dir",
+		allowedTasksKey:             "allowed_tasks",
+		compatAllowedKey:            "allowed_beads",
 		compatEnvTasksPrefix:        "BEADS_",
 		compatTaskKey:               "bead",
 		compatTasksKey:              "beads",
@@ -82,8 +91,15 @@ func TestCompatWireKeysUnchanged(t *testing.T) {
 		{journalRecord{}, "Task", "json", "bead"},
 		{boardData{}, "Tasks", "json", "beads"},
 		{boardData{}, "TasksAt", "json", "beads_at"},
-		{Config{}, "TasksDir", "toml", "beads_dir"},
-		{TapRemoteRunPolicy{}, "AllowedTasks", "toml", "allowed_beads"},
+		// Both TOML spellings, pinned together: the current key on the field
+		// everything reads, the old one on the field reconcileConfigNames
+		// folds in and clears. Losing either one breaks a config somebody
+		// already has, and swapping them would make the old name the one an
+		// encoded config writes.
+		{Config{}, "TasksDir", "toml", "tasks_dir"},
+		{Config{}, "LegacyTasksDir", "toml", "beads_dir"},
+		{TapRemoteRunPolicy{}, "AllowedTasks", "toml", "allowed_tasks"},
+		{TapRemoteRunPolicy{}, "LegacyAllowedTasks", "toml", "allowed_beads"},
 		{store.Task{}, "TaskKind", "json", "bead_kind"},
 		{store.Delegation{}, "Tasks", "json", "beads"},
 		{store.EventSubject{}, "Task", "json", "bead"},

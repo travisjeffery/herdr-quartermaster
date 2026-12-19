@@ -106,7 +106,7 @@ type VerifierConfig struct {
 	// scrubbed, so it wins over whatever the closer exported (for example a
 	// read-only cloud profile, or a kubeconfig whose users are pinned to
 	// one). Keys the verifier reserves for its own identity and isolation
-	// (BEADS_ACTOR, BD_READONLY, the scrubbed agent and session variables)
+	// (the actor, BD_READONLY, the scrubbed agent and session variables)
 	// and dynamic-loader keys (LD_*, DYLD_*) are rejected at config load. A
 	// value starting with "~/" expands to the home directory; any other value
 	// is used as written, so give other paths absolute.
@@ -1520,7 +1520,7 @@ func (v VerifierConfig) validateFallback() error {
 // scrub, or a dynamic-loader variable that would inject code into it:
 // [verifier] env may not set any of them.
 func verifierEnvReserved(k string) bool {
-	if k == compatEnvTasksActor || k == "BD_READONLY" || isScrubbedVerifierEnv(k) {
+	if isActorEnvName(k) || k == "BD_READONLY" || isScrubbedVerifierEnv(k) {
 		return true
 	}
 	u := strings.ToUpper(k)
@@ -1528,7 +1528,10 @@ func verifierEnvReserved(k string) bool {
 }
 
 // validateVerifierEnv checks an env table: portable names, none reserved,
-// one-line values.
+// one-line values, and no disagreement between the two spellings of the
+// tasks directory. That pair isn't reserved — pointing a verifier at another
+// directory is a legitimate thing to configure — but verifierEnv writes both
+// spellings, so it has to be told one directory.
 func validateVerifierEnv(where string, env map[string]string) error {
 	for _, k := range slices.Sorted(maps.Keys(env)) {
 		if !verifierEnvKeyRE.MatchString(k) {
@@ -1540,6 +1543,11 @@ func validateVerifierEnv(where string, env map[string]string) error {
 		if strings.ContainsAny(env[k], "\x00\r\n") {
 			return fmt.Errorf("%s %q: the value must be a single line", where, k)
 		}
+	}
+	fresh, hasFresh := env[envTasksDir]
+	old, hasOld := env[compatEnvTasksDir]
+	if hasFresh && hasOld && expandHome(fresh) != expandHome(old) {
+		return fmt.Errorf("%s: %s=%q and %s=%q disagree; they name the same directory, so set one", where, envTasksDir, fresh, compatEnvTasksDir, old)
 	}
 	return nil
 }
@@ -2720,7 +2728,7 @@ func runVerifier(v VerifierConfig, dir, prompt string) (string, error) {
 // scrubVerifierEnv removes inherited worker/session/nested-agent variables so
 // a verifier never attaches to a parent agent session or inherits worker
 // identity/configuration. Auth and repository variables (such as PATH, HOME,
-// BEADS_DIR, PI_CODING_AGENT_DIR, and provider API keys) stay untouched.
+// the tasks directory, PI_CODING_AGENT_DIR, and provider API keys) stay.
 func scrubVerifierEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
@@ -2751,17 +2759,30 @@ func isScrubbedVerifierEnv(k string) bool {
 
 // verifierEnv builds an isolated environment for any verifier subprocess:
 // env scrubbed, then overrides ([verifier] env) laid over it so they win over
-// whatever the closer exported, and BEADS_ACTOR=verifier and BD_READONLY=1
-// pinned last, without duplicates. A reserved key in overrides is dropped
-// even if it got past config validation.
+// whatever the closer exported, the tasks directory written under both
+// spellings, and the verifier actor and BD_READONLY=1 pinned last, without
+// duplicates. A reserved key in overrides is dropped even if it got past
+// config validation.
+//
+// The actor needs both spellings pinned and both scrubbed first. Pinning only
+// BEADS_ACTOR would leave a closer's QUARTERMASTER_ACTOR in place, and the
+// reader prefers that one, so the verifier would write as the worker it was
+// meant to check.
 func verifierEnv(env []string, overrides map[string]string) []string {
-	out := make([]string, 0, len(env)+len(overrides)+2)
+	out := make([]string, 0, len(env)+len(overrides)+4)
+	_, dirFresh := overrides[envTasksDir]
+	_, dirOld := overrides[compatEnvTasksDir]
 	for _, kv := range scrubVerifierEnv(env) {
 		k, _, _ := strings.Cut(kv, "=")
-		if k == compatEnvTasksActor || k == "BD_READONLY" {
+		if isActorEnvName(k) || k == "BD_READONLY" {
 			continue
 		}
 		if _, set := overrides[k]; set && !verifierEnvReserved(k) {
+			continue
+		}
+		// An override for either spelling of the directory replaces both, or
+		// the inherited spelling would survive beside it and disagree.
+		if isTasksDirEnvName(k) && (dirFresh || dirOld) {
 			continue
 		}
 		out = append(out, kv)
@@ -2772,7 +2793,10 @@ func verifierEnv(env []string, overrides map[string]string) []string {
 		}
 		out = append(out, k+"="+expandHome(overrides[k]))
 	}
-	return append(out, compatEnvTasksActorVerifier, "BD_READONLY=1")
+	if dir := tasksDirEnvIn(out); dir != "" {
+		out = append(withoutConfigEnv(out, isTasksDirEnvName), tasksDirEnvAssigns(dir)...)
+	}
+	return append(append(out, actorEnvAssigns("verifier")...), "BD_READONLY=1")
 }
 
 func runVerifierContext(ctx context.Context, v VerifierConfig, dir, prompt string) (string, error) {
