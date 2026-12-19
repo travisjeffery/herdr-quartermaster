@@ -112,9 +112,10 @@ Usage:
                                                        --decision puts the queue cursor on one exact question
   quartermaster ticker run|start|stop|status|notifications  background loop and desktop delivery receipts
   quartermaster tick                                   one ticker pass in the foreground
-  quartermaster router [status|sync]                   inspect Pi virtual-model router chains, thresholds, sync state
-                                                       and provider headroom; sync router.json from config.toml
-  quartermaster router set worker|coordinator M...     update ordered Pi router models in config.toml and sync router.json
+  quartermaster router [status|sync]                   inspect Pi virtual-model router chains, seats, thresholds, sync state
+                                                       and each provider's budget; sync router.json from config.toml
+  quartermaster router set worker|coordinator|routine M...  update ordered Pi router models in config.toml and sync router.json
+  quartermaster router pin M|unpin                     route every role to one model, over chains, seats and budget
   quartermaster watch add|list|remove|check ...        manage declarative read-only per-task watches evaluated by the ticker
   quartermaster schedule list|check|run ...            manage standing recurring scheduled missions ([schedules.<name>])
   quartermaster intake [run|status] [--json]           preview, run or inspect the ticker's backlog intake ([intake])

@@ -181,7 +181,25 @@ const (
 
 	piRouterThresholdDefault = 20.0 // percent provider headroom left
 	piRouterRecoverDefault   = 30.0
+	piRouterReserveDefault   = 40.0 // percent routine work leaves frontier roles
+
+	// The router's names for the coordinator and desk sessions in
+	// frontier_roles; workers go by their role.
+	piSeatCoordinator = "coordinator"
+	piSeatDesk        = "desk"
 )
+
+// piRoutineModels are the default cheaper seats routine roles route through
+// first: the fast Antigravity tier, Sonnet, and Astra at low thinking.
+var piRoutineModels = []string{
+	"antigravity/gemini-4-hydrogen:medium",
+	"anthropic/claude-sonnet-5-5:medium",
+	"openai-codex/gpt-6.2-astra:low",
+}
+
+// piFrontierRoles keep frontier seats by default: planning (the coordinator
+// and desk, investigator), review (reviewer) and verification (rollout).
+var piFrontierRoles = []string{piSeatCoordinator, piSeatDesk, roleReviewer, roleInvestigator, roleRollout}
 
 // isPiVirtualModel reports whether model is one of quartermaster's virtual
 // auto models, and which role's chain it routes through.
@@ -210,6 +228,28 @@ type piRouterConfig struct {
 	RecoverPct        float64                           `json:"recover_pct"`
 	Providers         map[string]piRouterProviderConfig `json:"providers,omitempty"`
 	QuotaMaxAgeSecs   int64                             `json:"quota_max_age_seconds"`
+	// RoutineModels is the chain routine roles route through: the cheaper
+	// seats, then the worker chain as a last resort.
+	RoutineModels []string       `json:"routine_models"`
+	Budget        piRouterBudget `json:"budget"`
+	// Pin, when set, is the one physical model every role routes to.
+	Pin string `json:"pin,omitempty"`
+}
+
+// piRouterBudget is the budget policy in router.json.
+type piRouterBudget struct {
+	Enabled       bool     `json:"enabled"`
+	FrontierRoles []string `json:"frontier_roles"`
+	ReservePct    float64  `json:"reserve_pct"`
+}
+
+// seat is the seat a session in role routes on: "frontier" or "routine".
+// role is a worker role, piSeatCoordinator or piSeatDesk.
+func (rc piRouterConfig) seat(role string) string {
+	if !rc.Budget.Enabled || slices.Contains(rc.Budget.FrontierRoles, role) {
+		return "frontier"
+	}
+	return "routine"
 }
 
 type piRouterProviderConfig struct {
@@ -308,6 +348,9 @@ func (c Config) routerConfig() piRouterConfig {
 		ThresholdPct:      piRouterThresholdDefault,
 		RecoverPct:        piRouterRecoverDefault,
 		QuotaMaxAgeSecs:   int64(quotaMaxAge.Seconds()),
+		RoutineModels:     routineChain(pc, workerChain),
+		Budget:            routerBudget(pc.RouterBudget),
+		Pin:               pc.RouterPin,
 	}
 	if pc.RouterThreshold != nil {
 		rc.ThresholdPct = *pc.RouterThreshold
@@ -341,9 +384,50 @@ func (c Config) routerConfig() piRouterConfig {
 	return rc
 }
 
+// routineChain is the chain routine roles route through: the cheaper seats
+// first, then the worker chain. Unset, a hand-set worker chain stands in for
+// the seats, so it holds routine workers too and a pin made by setting it
+// keeps working.
+func routineChain(pc AgentConfig, workerChain []string) []string {
+	var routine []string
+	switch {
+	case len(pc.RouterRoutineModels) > 0:
+		routine = pc.RouterRoutineModels
+	case len(pc.RouterWorkerModels) == 0 && pc.RouterWorkerModel == "":
+		routine = piRoutineModels
+	}
+	return dedupePiModels(append(slices.Clone(routine), workerChain...))
+}
+
+// routerBudget is [agents.pi.router_budget] over its defaults.
+func routerBudget(b *RouterBudgetConfig) piRouterBudget {
+	out := piRouterBudget{Enabled: true, FrontierRoles: slices.Clone(piFrontierRoles), ReservePct: piRouterReserveDefault}
+	if b == nil {
+		return out
+	}
+	if b.Enabled != nil {
+		out.Enabled = *b.Enabled
+	}
+	if b.FrontierRoles != nil {
+		out.FrontierRoles = []string{}
+		for _, r := range b.FrontierRoles {
+			if r = strings.TrimSpace(r); r != "" && !slices.Contains(out.FrontierRoles, r) {
+				out.FrontierRoles = append(out.FrontierRoles, r)
+			}
+		}
+	}
+	if b.Reserve != nil {
+		out.ReservePct = *b.Reserve
+	}
+	return out
+}
+
 // modelsFor is the ordered physical model chain a virtual model for routerRole
 // routes through.
 func (rc piRouterConfig) modelsFor(routerRole string) []string {
+	if rc.Pin != "" {
+		return []string{rc.Pin}
+	}
 	if routerRole == "coordinator" {
 		return rc.CoordinatorModels
 	}
@@ -390,7 +474,8 @@ func (c Config) validatePiRouter() error {
 	for kind, a := range c.Agents {
 		set := a.RouterWorkerModels != nil || a.RouterCoordinatorModels != nil ||
 			a.RouterWorkerModel != "" || a.RouterCoordinatorModel != "" || a.RouterFallbackModel != "" ||
-			a.RouterThreshold != nil || a.RouterRecover != nil || len(a.RouterProviders) > 0
+			a.RouterThreshold != nil || a.RouterRecover != nil || len(a.RouterProviders) > 0 ||
+			a.RouterRoutineModels != nil || a.RouterPin != "" || a.RouterBudget != nil
 		if kind != "pi" && set {
 			return fmt.Errorf("[agents.%s] router_* applies only to pi", kind)
 		}
@@ -401,6 +486,9 @@ func (c Config) validatePiRouter() error {
 	}
 	if pc.RouterCoordinatorModels != nil && len(pc.RouterCoordinatorModels) == 0 {
 		return fmt.Errorf("[agents.pi] router_coordinator_models: must list at least one physical model")
+	}
+	if pc.RouterRoutineModels != nil && len(pc.RouterRoutineModels) == 0 {
+		return fmt.Errorf("[agents.pi] router_routine_models: must list at least one physical model")
 	}
 	if len(pc.RouterWorkerModels) > 0 && pc.RouterWorkerModel != "" {
 		return fmt.Errorf("[agents.pi] set router_worker_models or router_worker_model, not both")
@@ -414,6 +502,7 @@ func (c Config) validatePiRouter() error {
 	}{
 		{"router_worker_models", pc.RouterWorkerModels},
 		{"router_coordinator_models", pc.RouterCoordinatorModels},
+		{"router_routine_models", pc.RouterRoutineModels},
 	} {
 		for _, m := range list.models {
 			if err := validatePiPhysicalModel(list.name, m); err != nil {
@@ -425,6 +514,7 @@ func (c Config) validatePiRouter() error {
 		"router_worker_model":      pc.RouterWorkerModel,
 		"router_coordinator_model": pc.RouterCoordinatorModel,
 		"router_fallback_model":    pc.RouterFallbackModel,
+		"router_pin":               pc.RouterPin,
 	} {
 		if m != "" {
 			if err := validatePiPhysicalModel(name, m); err != nil {
@@ -440,6 +530,9 @@ func (c Config) validatePiRouter() error {
 	}
 	if rc.RecoverPct < rc.ThresholdPct {
 		return fmt.Errorf("[agents.pi] router_recover %v is below router_threshold %v: it would switch back while still under the threshold", rc.RecoverPct, rc.ThresholdPct)
+	}
+	if err := c.validatePiRouterBudget(rc.Budget); err != nil {
+		return err
 	}
 	seenProviders := make(map[string]string, len(pc.RouterProviders))
 	for rawKey, pcfg := range pc.RouterProviders {
@@ -466,6 +559,22 @@ func (c Config) validatePiRouter() error {
 		}
 		if effRec < effTh {
 			return fmt.Errorf("[agents.pi.router_providers.%s] effective recover %v is below effective threshold %v", key, effRec, effTh)
+		}
+	}
+	return nil
+}
+
+// validatePiRouterBudget checks [agents.pi.router_budget]: the reserve is a
+// percent, and each frontier role is a role a session can have, so a typo
+// can't quietly move reviewers onto routine seats.
+func (c Config) validatePiRouterBudget(b piRouterBudget) error {
+	if !validPercent(b.ReservePct) {
+		return fmt.Errorf("[agents.pi.router_budget] reserve %v: want a percent from 0 to 100", b.ReservePct)
+	}
+	known := append([]string{piSeatCoordinator, piSeatDesk}, c.roleNames()...)
+	for _, r := range b.FrontierRoles {
+		if !slices.Contains(known, r) {
+			return fmt.Errorf("[agents.pi.router_budget] frontier_roles: unknown role %q (want %s)", r, strings.Join(known, ", "))
 		}
 	}
 	return nil

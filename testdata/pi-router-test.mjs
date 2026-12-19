@@ -20,6 +20,8 @@ const {
   parseRouterConfig,
   quotaFailure,
   quotaKeyForModel,
+  routeChain,
+  seatFor,
   stripThinkingLevel,
   thinkingLevelOf,
   thresholdsFor,
@@ -54,6 +56,7 @@ function quota(agyLeft, claudeLeft, openaiLeft, opts = {}) {
           fresh: (pOpts.fresh ?? opts.fresh) !== false,
           at: new Date(now - (pOpts.ageMs ?? opts.ageMs ?? 60_000)).toISOString(),
           tight_resets_at: pOpts.resetsAt ?? opts.resetsAt ?? new Date(now + 3600_000).toISOString(),
+          exhausts_at: pOpts.exhaustsAt ?? null,
         };
   return parseQuotaSnapshot(
     JSON.stringify({
@@ -272,7 +275,99 @@ const customChainCfg = parseRouterConfig(
 check("custom worker_models filters bad and dedupes", customChainCfg.worker_models, [AGY, CLAUDE_W]);
 check("custom coordinator_models", customChainCfg.coordinator_models, [CLAUDE_C, OPENAI]);
 
+// Seats: frontier roles keep the worker/coordinator chains, every other
+// role is routine; the budget off makes every seat frontier.
+const HYDROGEN = "antigravity/gemini-4-hydrogen";
+const SONNET = "anthropic/claude-sonnet-5-5";
+check("implementer is routine", seatFor(cfg, "implementer"), "routine");
+check("unset role is an implementer", seatFor(cfg, ""), "routine");
+for (const r of ["reviewer", "investigator", "rollout", "coordinator", "desk"]) {
+  check(r + " is frontier", seatFor(cfg, r), "frontier");
+}
+check("budget off: implementer is frontier", seatFor(parseRouterConfig(JSON.stringify({ budget: { enabled: false } })), "implementer"), "frontier");
+check(
+  "configured frontier_roles",
+  seatFor(parseRouterConfig(JSON.stringify({ budget: { frontier_roles: ["implementer"] } })), "reviewer"),
+  "routine",
+);
+check("default routine chain: cheaper seats, then the worker chain", cfg.routine_models, [
+  HYDROGEN + ":medium",
+  SONNET + ":medium",
+  OPENAI + ":low",
+  AGY_DEFAULT,
+  CLAUDE_W,
+]);
+check(
+  "a hand-set worker chain holds routine work too",
+  parseRouterConfig(JSON.stringify({ worker_models: ["acp/claude-sub/opus"] })).routine_models,
+  ["acp/claude-sub/opus"],
+);
+check("routeChain follows the seat", routeChain(cfg, "worker", "routine")[0], HYDROGEN + ":medium");
+check("routeChain frontier", routeChain(cfg, "worker", "frontier")[0], AGY_DEFAULT);
+
+// Budget: a routine seat takes the first provider with budget to spare.
+const routine = (over) => route({ seat: "routine", ...over });
+const early = new Date(now + 3 * 86400_000).toISOString();
+check("routine, nothing read: today's walk, marked over budget", [routine({}).model, routine({}).why], [
+  HYDROGEN,
+  "routine:over-budget:antigravity:no-fresh-quota",
+]);
+check("routine runs the cheap seat at its :medium", routine({}).thinkingLevel, "medium");
+// An unread provider is not headroom: antigravity comes first in the chain
+// but has no reading, so a fresh claude reading above the reserve wins.
+const claudeHasBudget = quota(null, 80, null);
+check("unread antigravity is skipped for budgeted claude", [routine({ quota: claudeHasBudget }).model, routine({ quota: claudeHasBudget }).why], [
+  SONNET,
+  "routine:claude:in-budget",
+]);
+check("a frontier seat on the same readings keeps its chain", route({ quota: claudeHasBudget }).model, AGY);
+const staleAgy = quota(90, 80, null, { agy: { ageMs: 7 * 3600_000 } });
+check("a stale reading is unread, not 90% headroom", routine({ quota: staleAgy }).model, SONNET);
+check("below the reserve is not budget", routine({ quota: quota(null, 35, 60) }).model, OPENAI);
+check(
+  "projected to run dry before the reset is not budget",
+  routine({ quota: quota(null, 80, 60, { claude: { exhaustsAt: early } }) }).model,
+  OPENAI,
+);
+check(
+  "no budget anywhere: today's walk on the routine chain",
+  routine({ quota: quota(30, 35, 25) }).why,
+  "routine:over-budget:antigravity:headroom-ok",
+);
+check(
+  "reserve is configurable",
+  routine({ config: parseRouterConfig(JSON.stringify({ budget: { reserve_pct: 30 } })), quota: quota(null, 35, 60) }).model,
+  SONNET,
+);
+check(
+  "budget off: a routine seat walks its chain without the budget",
+  route({ seat: "routine", config: parseRouterConfig(JSON.stringify({ budget: { enabled: false } })), quota: claudeHasBudget }).model,
+  HYDROGEN,
+);
+
+// A pin wins over chains, seats, budget and quota.
+const PIN = "acp/claude-sub/opus";
+const pinned = parseRouterConfig(JSON.stringify({ pin: PIN + ":high" }));
+check("pin on a routine seat", [route({ config: pinned, seat: "routine", quota: claudeHasBudget }).model, route({ config: pinned, seat: "routine" }).why], [PIN, "pinned"]);
+check("pin carries its :thinking", route({ config: pinned }).thinkingLevel, "high");
+check("pin on a frontier coordinator", route({ config: pinned, role: "coordinator" }).model, PIN);
+check(
+  "pin holds through a quota failure",
+  route({ config: pinned, reason: "retry", failed: PIN, failedError: "429 rate limit" }).model,
+  PIN,
+);
+check("routeChain is the pin alone", routeChain(pinned, "worker", "routine"), [PIN + ":high"]);
+check("a malformed pin is no pin", parseRouterConfig(JSON.stringify({ pin: "not a model" })).pin, undefined);
+check(
+  "continuation stays sticky under a pin",
+  route({ config: pinned, reason: "continuation", previous: CLAUDE_W }).model,
+  CLAUDE_W,
+);
+
 // Extension integration: quartermaster.ts virtual model route() thinkingLevel and usable filtering.
+// These run as a reviewer, a frontier seat, so the worker chain applies; the
+// routine seat has its own cases below.
+process.env.QUARTERMASTER_ROLE = "reviewer";
 const { default: registerQuartermaster } = await import("../pi/quartermaster.ts");
 const virtualModels = new Map();
 const fakePi = {
@@ -315,6 +410,13 @@ const fullCtx = makeCtx([AGY, AGY_NR, CLAUDE_W, CLAUDE_C, OPENAI]);
 const extW1 = workerVM.route({ reason: "user", thinkingLevel: "low" }, fullCtx);
 check("extension worker turn 1 picks agy", extW1.model.provider + "/" + extW1.model.id, AGY);
 check("extension worker turn 1 runs agy at the default :xhigh", extW1.thinkingLevel, "xhigh");
+
+// An implementer (no QUARTERMASTER_ROLE) is routine: the cheaper seats come
+// first, and this catalog's first usable one is Astra at :low.
+delete process.env.QUARTERMASTER_ROLE;
+const extRoutine = workerVM.route({ reason: "user", thinkingLevel: "xhigh" }, fullCtx);
+check("extension implementer routes a routine seat", [extRoutine.model.provider + "/" + extRoutine.model.id, extRoutine.thinkingLevel], [OPENAI, "low"]);
+process.env.QUARTERMASTER_ROLE = "reviewer";
 
 const extC1 = coordVM.route({ reason: "user", thinkingLevel: "low" }, fullCtx);
 check("extension coordinator turn 1 picks agy", extC1.model.provider + "/" + extC1.model.id, AGY);

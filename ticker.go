@@ -1977,6 +1977,17 @@ func refreshPiRouter(lastGood *Config, load func() (Config, error), now time.Tim
 	if err := writeQuotaSnapshotChecked(now); err != nil {
 		logf("quota snapshot: %v", err)
 	}
+	// The budget's early warning, once per provider window, from the
+	// snapshot just written.
+	if snap, err := readQuotaSnapshot(); err == nil {
+		fired, aerr := alertQuotaBudget(lastGood.Desktop, snap, now, submitDesktopMessage)
+		for _, w := range fired {
+			logf("quota budget: %s", w)
+		}
+		if aerr != nil {
+			logf("quota budget alerts: %v", aerr)
+		}
+	}
 }
 
 func normalizeWorkerBackend(v string) string {

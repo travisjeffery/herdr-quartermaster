@@ -85,6 +85,8 @@ import {
   parseModelSpec,
   parseQuotaSnapshot,
   parseRouterConfig,
+  routeChain,
+  seatFor,
 } from "./router.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -630,7 +632,17 @@ export default function (pi) {
               typeof routerPath === "string" && routerPath ? path.join(path.dirname(routerPath), "quota.json") : "";
             const nowMs = Date.now();
             const quota = parseQuotaSnapshot(quotaPath ? readOr(quotaPath) : "", nowMs, config.quota_max_age_seconds * 1000);
-            const chain = role === "coordinator" ? config.coordinator_models : config.worker_models;
+            // The seat follows the session's role: the worker's
+            // QUARTERMASTER_ROLE (implementer when unset), or the
+            // coordinator or desk session.
+            const sessionRole =
+              role === "coordinator"
+                ? quartermasterLayer() === "desk"
+                  ? "desk"
+                  : "coordinator"
+                : (process.env.QUARTERMASTER_ROLE || "").trim().toLowerCase() || "implementer";
+            const seat = seatFor(config, sessionRole);
+            const chain = routeChain(config, role, seat);
             const usableMap = new Map<string, { model: any; thinkingLevel: string | null }>();
             for (const spec of chain) {
               const resolved = findUsable(ctx, spec);
@@ -640,6 +652,7 @@ export default function (pi) {
             }
             const decision = decideRoute({
               role,
+              seat,
               config,
               quota,
               nowMs,
