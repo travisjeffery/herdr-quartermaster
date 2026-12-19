@@ -304,6 +304,9 @@ const (
 	EventScheduleDue     EventKind = "schedule_due"
 	EventVerifierDown    EventKind = "verify_unavailable"
 	EventIntakeFailed    EventKind = "intake_failed"
+	// EventVerifyUnverifiable hands a close the verifier could not check to
+	// the coordinator ([verifier] on_unverifiable = "coordinator").
+	EventVerifyUnverifiable EventKind = "verify_unverifiable"
 )
 
 type Event struct {

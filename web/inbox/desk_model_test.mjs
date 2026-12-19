@@ -393,3 +393,11 @@ test('a deadline says what it will do and when', () => {
   assert.equal(m.describeDeadline({ at: '2026-01-01T15:00:00Z', on_timeout: 'recommend', default: 2, default_label: 'Ship it' }, clock), 'takes 2 (Ship it) at 15:00');
   assert.equal(m.describeDeadline({}, clock), '');
 });
+
+test('a held question says when its batch goes', () => {
+  const m = load();
+  const clock = () => '07:30';
+  assert.equal(m.describeHeld('2026-01-02T07:30:00Z', clock), 'held until 07:30');
+  assert.equal(m.describeHeld(undefined, clock), '');
+  assert.equal(m.describeHeld('not a time', clock), '');
+});

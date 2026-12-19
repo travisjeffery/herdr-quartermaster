@@ -28,7 +28,7 @@ func defaultInboxCondition(e Event) *InboxCondition {
 	switch e.Kind {
 	case "closed", EventAutoClosed:
 		kind = "manual"
-	case EventLikelyStale, EventLeaseExpired, EventBreaker, EventWatchTriggered, EventWatchExpired, EventUnblocked, EventReviewPassed, EventVerifierDown, EventIntakeFailed:
+	case EventLikelyStale, EventLeaseExpired, EventBreaker, EventWatchTriggered, EventWatchExpired, EventUnblocked, EventReviewPassed, EventVerifierDown, EventIntakeFailed, EventVerifyUnverifiable:
 		// Verify, lease expiry, breakers, watches, blocker wakeups, passed
 		// review notices, a close verifier that cannot run, and a task
 		// intake gave up on can apply outside the active-thread set.
@@ -312,6 +312,9 @@ type InboxQuestion struct {
 	BeadStatus     string                `json:"bead_status"`
 	Hash           *string               `json:"hash"`
 	Expires        *string               `json:"expires"`
+	// HeldUntil is when a routine question held for a decision batch goes
+	// out in one ([decisions] batch_at, decision_batch.go); absent otherwise.
+	HeldUntil *string `json:"held_until,omitempty"`
 }
 
 // InboxQuestionOption is one numbered choice of an InboxQuestion.
@@ -384,6 +387,7 @@ func inboxQuestions(env inboxQuestionsEnv) ([]InboxQuestion, error) {
 	if env.now != nil {
 		now = env.now()
 	}
+	batch := loadDecisionBatchView(env.cfg.Decisions, now) // decision_batch.go
 	hostSeen := map[string]bool{}
 	var hosts []string
 	for _, b := range beads {
@@ -440,7 +444,12 @@ func inboxQuestions(env inboxQuestionsEnv) ([]InboxQuestion, error) {
 			if parked, _, _ := classifyNeedsYou(env.cfg, th, snoozes, now); parked {
 				continue
 			}
-			out = append(out, needsMeInboxQuestion(b, q))
+			iq := needsMeInboxQuestion(b, q)
+			if at, held := batch.heldUntil(b, a != nil && a.Status == "blocked"); held {
+				v := at.Format(time.RFC3339)
+				iq.HeldUntil = &v
+			}
+			out = append(out, iq)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Bead < out[j].Bead })
@@ -528,6 +537,11 @@ func writeInboxQuestions(w io.Writer, qs []InboxQuestion, asJSON bool) error {
 		}
 		if q.Recommendation != nil {
 			meta = append(meta, fmt.Sprintf("rec %d", *q.Recommendation))
+		}
+		if q.HeldUntil != nil {
+			if at, err := time.Parse(time.RFC3339, *q.HeldUntil); err == nil {
+				meta = append(meta, heldUntilLabel(at, time.Now()))
+			}
 		}
 		opts := make([]string, len(q.Options))
 		for i, o := range q.Options {

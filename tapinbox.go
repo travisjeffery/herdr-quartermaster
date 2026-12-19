@@ -1487,6 +1487,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		snap.FleetCounts.RecentDelegations = recentD
 	}
 	var catchupNext digestState
+	var catchupThreads []Thread
 	{
 		var threads []Thread
 		for i := range results {
@@ -1503,6 +1504,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		if !c.Since.IsZero() {
 			c.DecidedItems = append(c.DecidedItems, s.operatorAnswersSince(ctx, c.Since)...)
 		}
+		catchupThreads = threads
 		snap.Catchup = &c
 	}
 	snap.HandoffResults = collectInboxHandoffResults(deskEvs, snap.Delegations)
@@ -1510,6 +1512,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	// the queue alongside decisions and ready PRs.
 	enrichCatchupBacklog(&snap, decisionLineage())
 	s.attachDecisionDeadlines(ctx, snap.Catchup)
+	attachDecisionBatchHoldsFromThreads(s.fullCfg.Decisions, snap.Catchup, catchupThreads, now) // decision_batch.go
 	snap.TaskIndex = buildInboxTaskLinkIndex(staleSource, closedBeads, snap.Delegations)
 
 	snap.Desk = &deskSummary

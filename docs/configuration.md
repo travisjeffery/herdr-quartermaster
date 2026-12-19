@@ -169,6 +169,7 @@ max_rounds = 2            # fails in a row before the bead goes to needs_me
 minutes = 15              # one run's time limit
 # backend = "claude"      # "claude" (default), "agy", or "pi" (filesystem-only)
 # fallback = []           # ordered other backends tried, at their strict defaults, when a run is unverifiable or fails on infrastructure
+# on_unverifiable = "operator"  # or "coordinator": the coordinator settles a close the verifier could not check, on its own evidence (docs/verifier.md#attested-close-on_unverifiable)
 # [verifier.fallback_config.claude]  # optional per-fallback settings (mode, allowlists, model, env, minutes)
 # [verifier.env]          # env for every attempt, over the closer's: e.g. AWS_PROFILE = "viewer", KUBECONFIG = "~/.kube/verifier.config"
 # mode = "strict"         # "strict" (default) or opt-in "live-readonly" (claude/agy only)
@@ -286,6 +287,11 @@ deadline_hours = 0        # default 0 = off; 1..720 acts once on a needs_me ques
 on_timeout = "park"       # "park" (default) snoozes the task for another deadline_hours; "recommend" takes the worker's
                           # recommendation through the needs_me gate (never CRITICAL, RUN:, passkey, class 8/9, or above the
                           # task's level). "recommend" reverses "a wait is a state, not a timeout" for the questions it covers.
+batch_at = []             # optional decision batches (docs/desk.md, "Decision batches"); any store. Local 24-hour "HH:MM" times,
+                          # no duplicates, e.g. ["07:30", "16:00"]. Default empty = push each needs_me question as asked.
+batch_max_class = 7       # 0..7 (default 7): a question with a CLASS line at or below this waits for the next batch_at time;
+                          # CRITICAL, RUN:, approval prompts, passkey cards, no CLASS line, a higher class, and class 8/9 push at once.
+                          # Keep deadline_hours longer than the longest gap between batch times.
 
 [store]                   # PostgreSQL persistence store (docs/design/postgres-store-rfc.md)
 backend = "postgres"      # PostgreSQL is the sole persistence backend (retired legacy/dolt/mysql/beads values fail closed)

@@ -96,6 +96,11 @@ type VerifierConfig struct {
 	// backend, so the built-in denies and the live-readonly rules hold for
 	// every attempt. Its env is laid over [verifier] env.
 	FallbackConfig map[string]VerifierFallbackConfig `toml:"fallback_config"`
+	// OnUnverifiable is who settles a close the whole chain ends as
+	// unverifiable: "operator" (the default, "" too) sets needs_me for the
+	// operator; "coordinator" hands it to the coordinator, which may close it
+	// on an attestation (accept_attest.go).
+	OnUnverifiable string `toml:"on_unverifiable"`
 	// Env sets environment variables for every verifier attempt, fallbacks
 	// included. It is applied after the closer's environment is inherited and
 	// scrubbed, so it wins over whatever the closer exported (for example a
@@ -1338,6 +1343,9 @@ func (v VerifierConfig) validate() error {
 		return err
 	}
 	if err := v.validateFallback(); err != nil {
+		return err
+	}
+	if err := v.validateOnUnverifiable(); err != nil {
 		return err
 	}
 	switch v.Mode {
@@ -3195,30 +3203,33 @@ func closeBeadOnce(cfg Config, env closeEnv, id, reason, by string, w io.Writer)
 			}
 		}
 	}
-	if b.HasLabel(LabelRollingOut) {
-		if err := env.setLabel(id, LabelRollingOut, false); err != nil {
-			return err
-		}
-	}
-	if b.HasLabel(autoresearchRunningLabel) {
-		if err := env.setLabel(id, autoresearchRunningLabel, false); err != nil {
-			return err
-		}
-	}
-	var closeErr error
-	if env.closeWithBy != nil {
-		closeErr = env.closeWithBy(id, reason, by, verifierSkipped)
-	} else {
-		closeErr = env.close(id, reason)
-	}
-	if closeErr != nil {
-		return closeErr
+	if err := finishClose(env, b, reason, by, verifierSkipped); err != nil {
+		return err
 	}
 	if prefix != "" {
 		note(prefix + " close — " + reason)
 	}
 	fmt.Fprintf(w, "closed %s\n", id)
 	return nil
+}
+
+// finishClose is the end of every admitted close: it clears rolling-out and
+// the autoresearch label, then closes b as by.
+func finishClose(env closeEnv, b Bead, reason, by string, verifierSkipped bool) error {
+	if b.HasLabel(LabelRollingOut) {
+		if err := env.setLabel(b.ID, LabelRollingOut, false); err != nil {
+			return err
+		}
+	}
+	if b.HasLabel(autoresearchRunningLabel) {
+		if err := env.setLabel(b.ID, autoresearchRunningLabel, false); err != nil {
+			return err
+		}
+	}
+	if env.closeWithBy != nil {
+		return env.closeWithBy(b.ID, reason, by, verifierSkipped)
+	}
+	return env.close(b.ID, reason)
 }
 
 // How one verifier run ends. Only verifierFail spends a round toward
@@ -3503,7 +3514,7 @@ func unverifiableEscalated(recs []journalRecord, id, chainContext string) bool {
 		switch r.Kind {
 		case journalVerifyUnverifiable:
 			return r.VerifierContext == chainContext
-		case journalVerify:
+		case journalVerify, journalVerifyAttested:
 			return false
 		}
 	}
@@ -3546,7 +3557,7 @@ func passSuperseded(recs []journalRecord, id string) bool {
 			continue
 		}
 		switch r.Kind {
-		case journalVerifyUnverifiable:
+		case journalVerifyUnverifiable, journalVerifyAttested:
 			return true
 		case journalVerify:
 			return false
@@ -3653,6 +3664,10 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		fmt.Fprintf(w, "%s: the verifier already reported it cannot check this bead, and it is with %s; it was not run again. %s closes it with %s.\n", b.ID, op, op, closeCmd)
 		return errVerifyUnverifiable
 	}
+	if handoffPending(cfg, recs, b.ID, verifierGuardContext(chainContext, absent)) {
+		fmt.Fprintf(w, "%s: the verifier already reported it cannot check this bead, and it is with the coordinator, which checks the blocked criteria and closes it on attestation; it was not run again. The work did not fail: do not retry.\n", b.ID)
+		return errVerifyUnverifiable
+	}
 	fmt.Fprintf(w, "%s: running the verifier (%s)...\n", b.ID, why)
 	attempts, covErr := runVerifierChain(cfg, b, chain, absent, verifierContext, now, w)
 	if covErr != nil {
@@ -3698,6 +3713,11 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		}
 		return errors.Join(infraErr, recErr)
 	case verifierUnverifiable:
+		if cfg.Verifier.handsUnverifiableToCoordinator() {
+			if blocked, ok := attestableBlocked(res, acceptanceCriteria(b.Description)); ok {
+				return handUnverifiableToCoordinator(cfg, env, b, attempts, summary, reason, blocked, note, now, w)
+			}
+		}
 		if err := escalateVerify(env, b.ID, note,
 			fmt.Sprintf("VERIFY: unverifiable [verifier], escalated to %s. The verifier could not check these criteria (verifier policy blocked the checks; none failed on live evidence): %s", op, summary),
 			reason,
@@ -3769,12 +3789,20 @@ func init() {
 			return err
 		}
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s]", cfg.operatorName())
+			return fmt.Errorf("usage: quartermaster close <bead> --reason \"...\" [--by worker|coordinator|%s] | close <bead> --by coordinator --attest <file|->", cfg.operatorName())
 		}
 		if err := taskOwnershipFence(os.Getenv, "close", pos[0]); err != nil {
 			return err
 		}
-		if err := closeBead(cfg, liveCloseEnv(cfg), pos[0], *g.reasonFlag, *g.by, os.Stdout); err != nil {
+		if *g.attestFlag != "" {
+			data, err := readAttestation(*g.attestFlag, os.Stdin, os.ReadFile)
+			if err != nil {
+				return err
+			}
+			if err := attestedClose(cfg, liveCloseEnv(cfg), os.Getenv, pos[0], *g.reasonFlag, *g.by, data, os.Stdout); err != nil {
+				return err
+			}
+		} else if err := closeBead(cfg, liveCloseEnv(cfg), pos[0], *g.reasonFlag, *g.by, os.Stdout); err != nil {
 			return err
 		}
 		if cfg.Reaper.reapOnClose() {

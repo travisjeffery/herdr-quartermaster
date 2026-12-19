@@ -62,6 +62,9 @@ type CatchupAction struct {
 	// Deadline is the decision's pending deadline ([decisions]
 	// deadline_hours), when it has one.
 	Deadline *CatchupDeadline `json:"deadline,omitempty"`
+	// HeldUntil is when a routine question held for a decision batch
+	// ([decisions] batch_at) goes out in one (decision_batch.go).
+	HeldUntil *time.Time `json:"held_until,omitempty"`
 	// FreeText is set, in a snapshot without signed links, when the action
 	// takes a written answer (it had a FreeTextPath).
 	FreeText  bool      `json:"free_text,omitempty"`
@@ -81,7 +84,8 @@ type CatchupEvent struct {
 	// ID is the decision's ID when the event is a recorded answer.
 	ID   string `json:"id,omitempty"`
 	Task string `json:"task,omitempty"`
-	// Kind is "auto" for a step taken without the operator, a decision kind
+	// Kind is "auto" for a step taken without the operator ("attested_close"
+	// for a close on the coordinator's attestation), a decision kind
 	// for a recorded answer, or the change: needs_you, blocked, merged,
 	// checks_green, approved, closed, steps.
 	Kind string `json:"kind"`
@@ -374,8 +378,12 @@ func catchupDecidedItems(steps []autoStep) []CatchupEvent {
 	slices.SortStableFunc(sorted, func(a, b autoStep) int { return autoClass(b.Note) - autoClass(a.Note) })
 	out := make([]CatchupEvent, 0, len(sorted))
 	for _, s := range sorted {
+		kind := "auto"
+		if isAttestedCloseNote(s.Note) {
+			kind = catchupKindAttestedClose
+		}
 		out = append(out, CatchupEvent{
-			Task: s.Bead, Kind: "auto", Class: autoClass(s.Note), By: autoActor(s.Note),
+			Task: s.Bead, Kind: kind, Class: autoClass(s.Note), By: autoActor(s.Note),
 			Text: oneLine(strings.TrimSpace(strings.TrimPrefix(autoTag.ReplaceAllString(s.Note, ""), "AUTO:"))),
 		})
 	}
@@ -402,6 +410,10 @@ func catchupDecidedLines(steps []autoStep) []string {
 	slices.SortStableFunc(sorted, func(a, b autoStep) int { return autoClass(b.Note) - autoClass(a.Note) })
 	var out []string
 	for _, s := range sorted {
+		if line, ok := attestedCloseLine(s); ok {
+			out = append(out, line)
+			continue
+		}
 		label := "C?"
 		if c := autoClass(s.Note); c >= 0 {
 			label = fmt.Sprintf("C%d", c)
@@ -542,6 +554,9 @@ func renderCatchup(c Catchup) string {
 			}
 			if a.Class >= 0 {
 				fmt.Fprintf(&s, "  class: %d\n", a.Class)
+			}
+			if a.HeldUntil != nil {
+				fmt.Fprintf(&s, "  %s (decision batch)\n", heldUntilLabel(*a.HeldUntil, c.At))
 			}
 			if a.Evidence != "" {
 				fmt.Fprintf(&s, "  evidence: %s\n", a.Evidence)
@@ -688,6 +703,7 @@ func runCatchup(cfg Config, asJSON, peek bool, w io.Writer) error {
 	built, next := buildDigestFor(in, prev, cfg, now)
 	built.Warnings = warnings
 	c := buildCatchup(built, prev.At)
+	attachDecisionBatchHoldsFromDigest(cfg, &c, in, now) // decision_batch.go
 	if asJSON {
 		raw, err := catchupJSON(c)
 		if err != nil {

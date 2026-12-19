@@ -283,6 +283,13 @@
     return `parks at ${when}`;
   };
 
+  // A routine question held for a [decisions] batch, in a few words.
+  const describeHeld = (at, clock = (t) => new Date(t).toISOString()) => {
+    const t = Date.parse(at);
+    if (!t) return '';
+    return `held until ${clock(t)}`;
+  };
+
   // ---- what happened without me ----
 
   // One decided or changed item as the server structures it.
@@ -506,7 +513,7 @@
 
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskModel = Object.freeze({
-    actionID, takesText, catchupEvent, describeAction, describeDeadline, needsPasskeyFallback, parseGlobalLevel, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
+    actionID, takesText, catchupEvent, describeAction, describeDeadline, describeHeld, needsPasskeyFallback, parseGlobalLevel, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
     closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
     pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,
