@@ -125,6 +125,198 @@ func TestParsePromptAgyTrust(t *testing.T) {
 	}
 }
 
+// keysFor is the keys answering p with choice.
+func keysFor(t *testing.T, p ApprovalPrompt, choice string) []string {
+	t.Helper()
+	o, err := p.choose(choice)
+	if err != nil {
+		t.Fatalf("choose(%q): %v", choice, err)
+	}
+	return p.keys(o)
+}
+
+// The agy-* approval fixtures are agy 1.5.29 screens captured from a staged
+// session (tool and conversation text made generic): a title above the rule
+// that tops the prompt, a numbered menu, and a "↑/↓ Navigate · tab Amend"
+// footer with neither esc nor enter in it.
+func TestParsePromptAgyMCP(t *testing.T) {
+	p, ok := parsePrompt(screen(t, "agy-mcp-6.txt"))
+	if !ok {
+		t.Fatal("no prompt found")
+	}
+	want := []string{
+		"Yes, allow tool call",
+		"Yes, and always allow tool 'examples/inspect-widget-ids' in this conversation",
+		"Yes, and always allow tool 'examples/inspect-widget-ids' (Persist to settings.json)",
+		"No, deny tool call",
+		"No, and always deny tool 'examples/inspect-widget-ids' in this conversation",
+		"No, and always deny tool 'examples/inspect-widget-ids' (Persist to settings.json)",
+	}
+	if !p.Numbered || !slices.Equal(labels(p), want) {
+		t.Fatalf("options = %q (numbered %v)", labels(p), p.Numbered)
+	}
+	for i, o := range p.Options {
+		if o.Number != i+1 || o.Selected != (i == 0) {
+			t.Errorf("option %d = %+v", i+1, o)
+		}
+	}
+	// The title above the rule, not the conversation (an earlier MCP call
+	// included) above it.
+	if want := []string{"MCP", "examples/inspect-widget-ids", "Allow calling this tool?"}; !slices.Equal(p.Lines, want) {
+		t.Errorf("lines = %q", p.Lines)
+	}
+	if got := p.Summary(); got != "MCP: examples/inspect-widget-ids" {
+		t.Errorf("summary = %q", got)
+	}
+	if got, want := p.Choices(), "1 Yes, allow tool call · 2 Yes, and always allow tool… · 3 Yes, and always allow tool… · 4 No, deny tool call · 5 No, and always deny tool… · 6 No, and always deny tool…"; got != want {
+		t.Errorf("choices = %q", got)
+	}
+	if p.Countdown != "" || len(p.Hash) != 8 {
+		t.Errorf("countdown %q hash %q", p.Countdown, p.Hash)
+	}
+	// agy takes the digit alone, wherever the cursor is (staged: 4 declined
+	// the call; 1 with the cursor on 2 allowed it once).
+	for choice, want := range map[string][]string{"1": {"1"}, "4": {"4"}, "6": {"6"}, "yes, allow": {"1"}, "no, deny": {"4"}} {
+		if got := keysFor(t, p, choice); !slices.Equal(got, want) {
+			t.Errorf("choose(%q) keys = %q, want %q", choice, got, want)
+		}
+	}
+	if _, err := p.choose("no"); err == nil {
+		t.Error(`choose("no") picked one of three No options`)
+	}
+	if _, err := p.choose("7"); err == nil {
+		t.Error("choose(7) succeeded on a six-option menu")
+	}
+}
+
+func TestParsePromptAgyCommand(t *testing.T) {
+	p, ok := parsePrompt(screen(t, "agy-command-4.txt"))
+	if !ok {
+		t.Fatal("no prompt found")
+	}
+	want := []string{"Yes, run command", "Yes, and always allow in this conversation for commands that start with 'mkdir'", "Yes, and always allow for commands that start with 'mkdir' (Persist to settings.json)", "No, cancel"}
+	if !p.Numbered || !slices.Equal(labels(p), want) || !p.Options[0].Selected {
+		t.Fatalf("options = %+v", p.Options)
+	}
+	if want := []string{"Command", "Requesting permission for:", "mkdir -p out2 && touch out2/hello.txt", "Run this command?"}; !slices.Equal(p.Lines, want) {
+		t.Errorf("lines = %q", p.Lines)
+	}
+	// The command, not its lead-in.
+	if got := p.Summary(); got != "Command: mkdir -p out2 && touch out2/hello.txt" {
+		t.Errorf("summary = %q", got)
+	}
+	if got, want := p.Choices(), "1 Yes, run command · 2 Yes, and always allow in this conversation for… · 3 Yes, and always allow for commands that start… · 4 No, cancel"; got != want {
+		t.Errorf("choices = %q", got)
+	}
+	// Staged: 1 ran the command.
+	for choice, want := range map[string][]string{"1": {"1"}, "yes, run": {"1"}, "no": {"4"}} {
+		if got := keysFor(t, p, choice); !slices.Equal(got, want) {
+			t.Errorf("choose(%q) keys = %q, want %q", choice, got, want)
+		}
+	}
+}
+
+// A narrow pane wraps agy's option labels, and the command, flush to the left
+// edge, and cuts the footer short.
+func TestParsePromptAgyNarrow(t *testing.T) {
+	mcp, ok := parsePrompt(screen(t, "agy-mcp-narrow.txt"))
+	if !ok {
+		t.Fatal("no MCP prompt found")
+	}
+	if !mcp.Numbered || len(mcp.Options) != 6 || !mcp.Options[0].Selected {
+		t.Fatalf("options = %+v", mcp.Options)
+	}
+	if got := mcp.Options[1].Label; got != "Yes, and always allow tool 'examples/inspect- widget-ids' in this conversation" {
+		t.Errorf("wrapped option 2 = %q", got)
+	}
+	if got := mcp.Options[3].Label; got != "No, deny tool call" {
+		t.Errorf("option 4 = %q", got)
+	}
+	if got := mcp.Summary(); got != "MCP: examples/inspect-widget-ids" {
+		t.Errorf("summary = %q", got)
+	}
+	if got := keysFor(t, mcp, "4"); !slices.Equal(got, []string{"4"}) {
+		t.Errorf("keys = %q", got)
+	}
+
+	cmd, ok := parsePrompt(screen(t, "agy-command-narrow.txt"))
+	if !ok {
+		t.Fatal("no command prompt found")
+	}
+	want := []string{"Yes, run command", "Yes, and always allow in this conversation for commands that start with 'mkdir'", "Yes, and always allow for commands that start with 'mkdir' (Persist to settings.json)", "No, cancel"}
+	if !cmd.Numbered || !slices.Equal(labels(cmd), want) || !cmd.Options[0].Selected {
+		t.Fatalf("options = %q", labels(cmd))
+	}
+	if want := []string{"Command", "Requesting permission for:", "mkdir -p out3/some/deeper/directory/path &&", "touch", "out3/some/deeper/directory/path/hello-world.tx", "t", "Run this command?"}; !slices.Equal(cmd.Lines, want) {
+		t.Errorf("lines = %q", cmd.Lines)
+	}
+	if got := cmd.Summary(); got != "Command: mkdir -p out3/some/deeper/directory/path &&" {
+		t.Errorf("summary = %q", got)
+	}
+
+	// Flush continuation lines are agy's alone: under another agent's footer
+	// they end the menu, so it is not read.
+	escaped := strings.Replace(screen(t, "agy-mcp-narrow.txt"), "↑/↓ Navigate · tab Amend", "Esc to cancel", 1)
+	if p, ok := parsePrompt(escaped); ok {
+		t.Errorf("flush wraps under an esc footer parsed as %+v", p)
+	}
+}
+
+func TestPromptHashAgy(t *testing.T) {
+	raw := screen(t, "agy-mcp-6.txt")
+	a, _ := parsePrompt(raw)
+	if again, _ := parsePrompt(raw); again.Hash != a.Hash {
+		t.Fatalf("hash %s then %s for the same screen", a.Hash, again.Hash)
+	}
+	// The cursor moves, the footer changes and the conversation above the
+	// title scrolls while the same prompt shows.
+	moved := strings.Replace(raw, "> 1. Yes", "  1. Yes", 1)
+	moved = strings.Replace(moved, "  2. Yes, and", "> 2. Yes, and", 1)
+	moved = strings.Replace(moved, "↑/↓ Navigate · tab Amend", "↑/↓ Navigate · tab Am", 1)
+	moved = strings.Replace(moved, "> Try the same call once more", "> Try that call again", 1)
+	b, ok := parsePrompt(moved)
+	if !ok || b.Hash != a.Hash || !b.Options[1].Selected || b.Options[0].Selected {
+		t.Errorf("hash %s vs %s (ok %v), options %+v", a.Hash, b.Hash, ok, b.Options)
+	}
+	other, _ := parsePrompt(strings.ReplaceAll(raw, "examples/inspect-widget-ids", "examples/remove-widget-ids"))
+	if other.Hash == a.Hash {
+		t.Error("a different tool hashed the same")
+	}
+	retitled, _ := parsePrompt(strings.Replace(raw, "\nMCP\n─", "\nCommand\n─", 1))
+	if retitled.Hash == a.Hash || retitled.Lines[0] != "Command" {
+		t.Errorf("a different title hashed the same: %q", retitled.Lines)
+	}
+	cmd, _ := parsePrompt(screen(t, "agy-command-4.txt"))
+	cut, _ := parsePrompt(strings.Replace(screen(t, "agy-command-4.txt"), "ctrl+g edit/expand command", "ctrl+g edit/expand comm", 1))
+	if cmd.Hash != cut.Hash {
+		t.Errorf("a cut footer changed the hash: %s vs %s", cmd.Hash, cut.Hash)
+	}
+}
+
+func TestParsePromptAgyNone(t *testing.T) {
+	for _, name := range []string{"agy-idle.txt", "agy-working.txt"} {
+		if p, ok := parsePrompt(screen(t, name)); ok {
+			t.Errorf("%s parsed as %+v", name, p)
+		}
+	}
+	for name, s := range map[string]string{
+		// A numbered list in the conversation, no option under the cursor.
+		"list": "● Here is the plan:\n  1. Read the code\n  2. Fix it\n\n  ↑/↓ Navigate · tab Amend\n",
+		// The footer right under a rule: no options.
+		"rule": "MCP\n" + strings.Repeat("─", 40) + "\n\n  ↑/↓ Navigate · tab Amend\n",
+		// Two options under the cursor.
+		"two cursors": "Allow calling this tool?\n> 1. Yes\n> 2. No\n\n  ↑/↓ Navigate · tab Amend\n",
+		// One option.
+		"one option": "Allow calling this tool?\n> 1. Yes\n\n  ↑/↓ Navigate · tab Amend\n",
+		// The words mid-line, not agy's footer.
+		"mid-line": "Allow calling this tool?\n> 1. Yes\n  2. No\n\nPress ↑/↓ Navigate to move\n",
+	} {
+		if p, ok := parsePrompt(s); ok {
+			t.Errorf("%s parsed as %+v", name, p)
+		}
+	}
+}
+
 // muse-bash-2.txt is a herdr visible read of a staged muse worker at an
 // approval prompt (escalated bash, 39-column pane, so the title and the
 // second option are cut at the pane edge and the command wraps).
@@ -328,6 +520,40 @@ func TestAnswerPromptMuse(t *testing.T) {
 	}
 	if len(stale.sent) != 0 || len(stale.notes) != 0 {
 		t.Errorf("stale hash sent %q, noted %q", stale.sent, stale.notes)
+	}
+}
+
+func TestAnswerPromptAgy(t *testing.T) {
+	mcp := screen(t, "agy-mcp-6.txt")
+	p, ok := parsePrompt(mcp)
+	if !ok {
+		t.Fatal("no prompt found")
+	}
+	f := &fakePane{screens: []string{mcp, screen(t, "agy-idle.txt")}}
+	msg, err := answerPrompt(f.env(), "backend-ab12", "4", p.Hash, "TJ", -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 1 || !slices.Equal(f.sent[0], []string{"4"}) {
+		t.Errorf("sent %q", f.sent)
+	}
+	if !strings.Contains(msg, "4 No, deny tool call to MCP: examples/inspect-widget-ids") {
+		t.Errorf("msg = %q", msg)
+	}
+	want := "PROMPT ANSWERED: 4 No, deny tool call to MCP: examples/inspect-widget-ids [" + p.Hash + "] by TJ"
+	if !slices.Equal(f.notes, []string{want}) {
+		t.Errorf("notes = %q", f.notes)
+	}
+	// The coordinator allows once within the level, never always.
+	for _, c := range []struct {
+		choice string
+		ok     bool
+	}{{"1", true}, {"2", false}, {"3", false}, {"5", false}} {
+		f := &fakePane{screens: []string{mcp, screen(t, "agy-working.txt")}, level: 7}
+		_, err := answerPrompt(f.env(), "backend-ab12", c.choice, p.Hash, "coordinator", 2)
+		if c.ok != (err == nil) || c.ok != (len(f.sent) == 1) {
+			t.Errorf("coordinator answering %s: err = %v, sent %q", c.choice, err, f.sent)
+		}
 	}
 }
 

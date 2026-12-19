@@ -44,17 +44,30 @@ var (
 	cursorRe    = regexp.MustCompile(`^(\s*)[❯›>⟩]\s+(.*)$`)
 	footerRe    = regexp.MustCompile(`(?i)\b(esc|enter) to\b|press enter|\benter (?:to )?confirm\b`)
 	countdownRe = regexp.MustCompile(`will automatically deny this request in (.+?), to avoid`)
+	// navFooterRe is agy's key hint under a selection menu: "↑/↓ Navigate ·
+	// tab Amend" under a tool approval, "↑/↓ Navigate · enter Confirm" under
+	// its trust prompt. A narrow pane cuts it short rather than wrapping it.
+	navFooterRe = regexp.MustCompile(`^\s*↑/↓ Navigate\b`)
 )
+
+// navTitleMax bounds the title agy draws on the line above its prompt's
+// rule ("MCP", "Command").
+const navTitleMax = 40
 
 // promptHeaderMax bounds how far above its options a prompt's text is looked
 // for when no rule line marks its top.
 const promptHeaderMax = 20
 
 // parsePrompt finds the selection prompt at the bottom of a pane's text. A
-// prompt ends in a footer naming esc or enter ("Esc to cancel"), right below
-// its options, with one of them under the cursor; anything else on screen, a
-// numbered list in the conversation included, is not a prompt. A screen with
-// no such footer can still hold a boxed prompt (parseBoxedPrompt).
+// prompt ends in a footer naming esc or enter ("Esc to cancel"), or agy's
+// "↑/↓ Navigate" key hint, right below its options, with one of them under
+// the cursor; anything else on screen, a numbered list in the conversation
+// included, is not a prompt. A screen with no such footer can still hold a
+// boxed prompt (parseBoxedPrompt).
+//
+// agy draws its approval's title ("MCP", "Command") on the line above the
+// rule that tops the prompt, and a narrow pane wraps its option labels flush
+// to the left edge rather than under the label (numberedMenu's flush).
 func parsePrompt(screen string) (ApprovalPrompt, bool) {
 	lines := strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n")
 	for i := range lines {
@@ -67,7 +80,8 @@ func parsePrompt(screen string) (ApprovalPrompt, bool) {
 	if end < 0 {
 		return ApprovalPrompt{}, false
 	}
-	if !footerRe.MatchString(lines[end]) {
+	nav := navFooterRe.MatchString(lines[end])
+	if !nav && !footerRe.MatchString(lines[end]) {
 		return parseBoxedPrompt(lines, end)
 	}
 	// The option block: the non-blank lines right above the footer.
@@ -82,7 +96,7 @@ func parsePrompt(screen string) (ApprovalPrompt, bool) {
 	for first > 0 && lines[first-1] != "" && !isRule(lines[first-1]) {
 		first--
 	}
-	opts, numbered, skip, ok := parseOptions(lines[first : last+1])
+	opts, numbered, skip, ok := parseOptions(lines[first:last+1], nav)
 	if !ok {
 		return ApprovalPrompt{}, false
 	}
@@ -90,18 +104,47 @@ func parsePrompt(screen string) (ApprovalPrompt, bool) {
 	first += skip
 	var p ApprovalPrompt
 	p.Options, p.Numbered = opts, numbered
-	// The prompt's text: up to the rule line above it, or a bounded look-up.
-	top := first - promptHeaderMax
+	p.Lines, p.Countdown = promptText(lines, first, nav)
+	p.Hash = promptHash(p)
+	return p, true
+}
+
+// promptText is the prompt's text above its options at lines[first]: up to
+// the rule line above it, or a bounded look-up, and for agy (nav) the title
+// above that rule.
+func promptText(lines []string, first int, nav bool) (text []string, countdown string) {
+	top, title := first-promptHeaderMax, ""
 	for i := first - 1; i >= 0 && i >= first-promptHeaderMax; i-- {
 		if isRule(lines[i]) {
 			top = i + 1
+			if nav {
+				title = navTitle(lines, i)
+			}
 			break
 		}
 	}
-	top = max(top, 0)
-	p.Lines, p.Countdown = headerLines(lines[top:first])
-	p.Hash = promptHash(p)
-	return p, true
+	text, countdown = headerLines(lines[max(top, 0):first])
+	if title != "" {
+		text = append([]string{title}, text...)
+	}
+	return text, countdown
+}
+
+// navTitle is the title agy draws right above the rule at lines[rule]: a
+// short line at the left edge with a blank line (or the screen's top) above
+// it. The conversation above, its turns indented or marked, is not one.
+func navTitle(lines []string, rule int) string {
+	if rule < 1 {
+		return ""
+	}
+	t := lines[rule-1]
+	if t == "" || indent(t) > 0 || isRule(t) || len([]rune(t)) > navTitleMax || cursorRe.MatchString(t) {
+		return ""
+	}
+	if rule >= 2 && lines[rule-2] != "" {
+		return ""
+	}
+	return t
 }
 
 // headerLines is a prompt's text above its options: blank and separator
@@ -171,7 +214,7 @@ func parseBoxedPrompt(lines []string, end int) (ApprovalPrompt, bool) {
 		if optEnd < top {
 			break
 		}
-		opts, numbered, skip, ok := parseOptions(lines[top : optEnd+1])
+		opts, numbered, skip, ok := parseOptions(lines[top:optEnd+1], false)
 		if !ok {
 			continue
 		}
@@ -185,15 +228,15 @@ func parseBoxedPrompt(lines []string, end int) (ApprovalPrompt, bool) {
 }
 
 // parseOptions reads an option block: a numbered menu (1. Yes, 2. No, with
-// wrapped labels continuing on indented lines) or a plain one, each option on
-// its own line, one of them under the cursor. Lines before the first option
-// are the question; skip is how many there are.
-func parseOptions(block []string) (opts []PromptOption, numbered bool, skip int, ok bool) {
+// wrapped labels continuing on indented lines, or at any indent when flush)
+// or a plain one, each option on its own line, one of them under the cursor.
+// Lines before the first option are the question; skip is how many there are.
+func parseOptions(block []string, flush bool) (opts []PromptOption, numbered bool, skip int, ok bool) {
 	// The menu is the last "1." that starts one: a file or command shown above
 	// it can hold numbered lines of its own.
 	for start := len(block) - 1; start >= 0; start-- {
 		if m := optionRe.FindStringSubmatch(block[start]); m != nil && m[3] == "1" {
-			if opts, ok := numberedMenu(block[start:]); ok {
+			if opts, ok := numberedMenu(block[start:], flush); ok {
 				return opts, true, start, true
 			}
 		}
@@ -224,8 +267,9 @@ func parseOptions(block []string) (opts []PromptOption, numbered bool, skip int,
 }
 
 // numberedMenu reads lines from option 1 on: each option numbered in turn, a
-// wrapped label continuing on lines indented at least to its own column.
-func numberedMenu(lines []string) ([]PromptOption, bool) {
+// wrapped label continuing on lines indented at least to its own column, or,
+// when flush (agy in a narrow pane), on any non-blank line.
+func numberedMenu(lines []string, flush bool) ([]PromptOption, bool) {
 	var opts []PromptOption
 	textCol := 0
 	for _, l := range lines {
@@ -238,7 +282,7 @@ func numberedMenu(lines []string) ([]PromptOption, bool) {
 			textCol = len([]rune(l)) - len([]rune(m[4]))
 			continue
 		}
-		if indent(l) < textCol {
+		if strings.TrimSpace(l) == "" || (!flush && indent(l) < textCol) {
 			return nil, false
 		}
 		opts[len(opts)-1].Label += " " + strings.TrimSpace(l)
@@ -293,10 +337,11 @@ func (p ApprovalPrompt) Summary() string {
 	case 1:
 		return shortTitle(p.Lines[0], 100)
 	}
-	// The second line is the command or file, unless it is a tip.
+	// The second line is the command or file, unless it is a tip or a
+	// lead-in to it (agy's "Requesting permission for:").
 	detail := p.Lines[1]
 	for _, l := range p.Lines[1:] {
-		if !strings.HasPrefix(l, "Tip:") {
+		if !strings.HasPrefix(l, "Tip:") && !strings.HasSuffix(l, ":") {
 			detail = l
 			break
 		}
