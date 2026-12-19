@@ -368,7 +368,7 @@ const buildTaskDetailDOM = ({ selfHost = false } = {}) => {
 
   const heroCard = doc.createElement('article');
   heroCard.id = 'task-hero-card';
-  heroCard.setAttribute('data-question-bead', 't-vwxyz');
+  heroCard.setAttribute('data-question-task', 't-vwxyz');
   shell.appendChild(heroCard);
 
   const statusBadge = doc.createElement('span');
@@ -392,7 +392,7 @@ const buildTaskDetailDOM = ({ selfHost = false } = {}) => {
   const autoBtn = doc.createElement('button');
   autoBtn.id = 'task-autonomy-btn';
   autoBtn.className = 'autonomy-badge-btn';
-  autoBtn.setAttribute('data-autonomy-bead', 't-vwxyz');
+  autoBtn.setAttribute('data-autonomy-task', 't-vwxyz');
   autoBtn.setAttribute('data-autonomy-section', 'task-detail');
   autoBtn.setAttribute(
     'data-autonomy-ctx',
@@ -414,7 +414,7 @@ const buildTaskDetailDOM = ({ selfHost = false } = {}) => {
   const closeBtn = doc.createElement('button');
   closeBtn.id = 'task-close-btn';
   closeBtn.className = 'btn btn-xs row-close-btn';
-  closeBtn.setAttribute('data-close-bead', 't-vwxyz');
+  closeBtn.setAttribute('data-close-task', 't-vwxyz');
   closeBtn.setAttribute('data-close-section', 'task-detail');
   closeBtn.setAttribute('data-close-status', 'in_progress');
   closeBtn.setAttribute('data-close-title', 'Task title');
@@ -755,7 +755,7 @@ test('task detail controller wires Autonomy Menu, Inline Close, and Remote Add N
     const autoReq = requests.find((r) => r.url === '/desk/autonomy');
     assert.ok(autoReq);
     assert.equal(autoReq.headers['X-Quartermaster-Desk'], '1');
-    assert.equal(autoReq.body.bead, 't-vwxyz');
+    assert.equal(autoReq.body.task, 't-vwxyz');
     assert.equal(autoReq.body.level, 6);
     assert.equal(dom.autoBtn.children[0].textContent, 'L6');
 
@@ -788,7 +788,7 @@ test('task detail controller wires Autonomy Menu, Inline Close, and Remote Add N
     const closeReq = requests.find((r) => r.url === '/desk/close');
     assert.ok(closeReq);
     assert.equal(closeReq.headers['X-Quartermaster-Desk'], '1');
-    assert.equal(closeReq.body.bead, 't-vwxyz');
+    assert.equal(closeReq.body.task, 't-vwxyz');
     assert.equal(dom.statusBadge.textContent, 'closed');
     assert.equal(dom.closeBtn.classList.contains('hidden'), true);
     const closeReasonBox = dom.doc.getElementById('task-close-reason-box');

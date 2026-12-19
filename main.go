@@ -348,6 +348,11 @@ func run(args []string) error {
 	for _, msg := range migrateDirs() {
 		fmt.Fprintln(os.Stderr, "quartermaster:", msg)
 	}
+	if isDaemonStart(args) {
+		for _, msg := range rewriteTaskNamesOnce() {
+			fmt.Fprintln(os.Stderr, "quartermaster:", msg)
+		}
+	}
 	cfg, err := loadConfig()
 	// configure is how a first-time install gets its config; job reads and
 	// submissions operate on stateDir() and can run without a configured repo.

@@ -776,10 +776,10 @@ func TestRPCWakeRefusesRetiredAuthorityWaitsAndRecords(t *testing.T) {
 	}
 
 	for name, raw := range map[string]string{
-		"envelope receipt":    `{"kind":"decision_receipt","bead_id":"b-1","receipt":{"receipt_id":"rcpt-1","decision_id":"dec-1","bead_id":"b-1"},"answer_text":"` + answer + `"}`,
-		"envelope obligation": `{"kind":"obligation_receipt","bead_id":"b-1","obligation":{"obligation_id":"obl-1","bead_id":"b-1"}}`,
-		"bare receipt":        `{"receipt_id":"rcpt-1","decision_id":"dec-1","bead_id":"b-1"}`,
-		"bare obligation":     `{"obligation_id":"obl-1","bead_id":"b-1"}`,
+		"envelope receipt":    `{"kind":"decision_receipt","task_id":"b-1","receipt":{"receipt_id":"rcpt-1","decision_id":"dec-1","bead_id":"b-1"},"answer_text":"` + answer + `"}`,
+		"envelope obligation": `{"kind":"obligation_receipt","task_id":"b-1","obligation":{"obligation_id":"obl-1","bead_id":"b-1"}}`,
+		"bare receipt":        `{"receipt_id":"rcpt-1","decision_id":"dec-1","task_id":"b-1"}`,
+		"bare obligation":     `{"obligation_id":"obl-1","task_id":"b-1"}`,
 	} {
 		cand, ok := rpcParseInboxReceiptBytes("r.json", []byte(raw))
 		if !ok || !cand.AuthorityRecord {
@@ -794,7 +794,7 @@ func TestRPCWakeRefusesRetiredAuthorityWaitsAndRecords(t *testing.T) {
 	}
 
 	// A null receipt member is no record: the envelope is read as before.
-	cand, ok := rpcParseInboxReceiptBytes("r.json", []byte(`{"bead_id":"b-1","receipt":null,"answer_text":"`+answer+`"}`))
+	cand, ok := rpcParseInboxReceiptBytes("r.json", []byte(`{"task_id":"b-1","receipt":null,"answer_text":"`+answer+`"}`))
 	if !ok || cand.AuthorityRecord {
 		t.Fatalf("null receipt member: parsed=%v authority=%v", ok, cand.AuthorityRecord)
 	}
@@ -879,7 +879,7 @@ func TestRPCSuspendAndResumeWithLegacyReceipt(t *testing.T) {
 	if err := json.Unmarshal(rawSuspend, &rawMap); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"session_path", "bead_id", "wait_question_hash", "suspended_at"} {
+	for _, key := range []string{"session_path", "task_id", "wait_question_hash", "suspended_at"} {
 		if _, exists := rawMap[key]; !exists {
 			t.Fatalf("suspend.json missing required key %q: %s", key, rawSuspend)
 		}

@@ -309,7 +309,7 @@ func TestFoldDelegationAndReconstructJob(t *testing.T) {
 		t.Fatalf("unexpected folded delegation: %+v", d)
 	}
 	if d.Summary != "All checks green (amended)" || len(d.Tasks) != 2 {
-		t.Fatalf("expected amended result, got summary=%q beads=%v", d.Summary, d.Tasks)
+		t.Fatalf("expected amended result, got summary=%q task=%v", d.Summary, d.Tasks)
 	}
 	if d.FinishedAt == nil || !d.FinishedAt.Equal(t0.Add(2*time.Minute)) {
 		t.Fatalf("FinishedAt should remain original finish time, got %v", d.FinishedAt)

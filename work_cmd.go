@@ -273,7 +273,7 @@ func (e workCmdEnv) runOptions() (WorkRunOptions, error) {
 		if task := workerTaskEnv(e.getenv); task != "" {
 			if !taskName.MatchString(task) {
 				return WorkRunOptions{}, qmpErr(qmpNotAuthorized,
-					map[string]any{"reason": compatInvalidWorkerTaskEnv},
+					map[string]any{"reason": invalidWorkerTaskEnv},
 					"invalid QUARTERMASTER_TASK in environment")
 			}
 			opts.TaskScope = task
@@ -306,7 +306,7 @@ func workWantsJSON(args []string) bool {
 func isWorkValueTakingFlag(name string) bool {
 	switch name {
 	case "--goal", "-goal", "--why", "-why", "--reason", "-reason", "--key", "-key",
-		"--correlation", "-correlation", "--task", "-task", compatTaskFlag, compatTaskFlagShort, "--target", "-target",
+		"--correlation", "-correlation", "--task", "-task", "--target", "-target",
 		"--file", "-file", "--kind", "-kind", "--target-kind", "-target-kind",
 		"--timeout", "-timeout", "--limit", "-limit", "--state", "-state":
 		return true
@@ -593,7 +593,7 @@ func workSubmitCmd(e workCmdEnv, args []string) error {
 
 	var req WorkSubmitRequest
 	if set["file"] {
-		for _, conflict := range []string{"kind", "goal", taskKey, compatTaskKey, "verb", "target", "why", "key", "correlation"} {
+		for _, conflict := range []string{"kind", "goal", taskKey, "verb", "target", "why", "key", "correlation"} {
 			if set[conflict] {
 				return workFail(e, args, asJSON, false, qmpErr(qmpInvalidRequest,
 					map[string]any{"field": conflict, "reason": "conflicting_input_flags"},
@@ -619,7 +619,7 @@ func workSubmitCmd(e workCmdEnv, args []string) error {
 				}
 			}
 		} else if kind == WorkRunKindVerb {
-			for _, bad := range []string{"goal", taskKey, compatTaskKey} {
+			for _, bad := range []string{"goal", taskKey} {
 				if set[bad] {
 					return workFail(e, args, asJSON, false, qmpErr(qmpInvalidRequest,
 						map[string]any{"field": bad, "reason": "unknown_field"},
@@ -961,8 +961,8 @@ func formatWorkRunLine(r WorkRunEnvelope) string {
 
 func formatWorkRunDetail(r WorkRunEnvelope) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s  %s  %s  task=%s  bead=%s  authority=%s\n",
-		r.RunID, formatWorkKindLabel(r), formatWorkStateLabel(r), orDash(r.Task), orDash(r.Task), r.AuthorityGrade)
+	fmt.Fprintf(&b, "%s  %s  %s  task=%s  authority=%s\n",
+		r.RunID, formatWorkKindLabel(r), formatWorkStateLabel(r), orDash(r.Task), r.AuthorityGrade)
 	if r.LegacyRef != nil {
 		aliasNote := ""
 		if r.LegacyRef.AliasUsed {

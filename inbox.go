@@ -33,7 +33,7 @@ func defaultInboxCondition(e Event) *InboxCondition {
 		// review notices, a close verifier that cannot run, a task intake
 		// gave up on, and a blocked login helper can apply outside the
 		// active-thread set.
-		kind = compatEventTaskClosed
+		kind = eventTaskClosed
 	case EventReviewNeeded:
 		kind = "review_needed"
 	case EventReviewFeedback:

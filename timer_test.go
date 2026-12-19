@@ -81,7 +81,7 @@ func TestTimerAddInAndAt(t *testing.T) {
 
 	// 1. --in duration (JSON)
 	env, out := timerTestEnv(t, baseNow, nil)
-	if err := timerCmd(env, []string{"add", "--bead", "task-1", "--in", "30m", "--reason", "check canary rollout", "--json"}); err != nil {
+	if err := timerCmd(env, []string{"add", "--task", "task-1", "--in", "30m", "--reason", "check canary rollout", "--json"}); err != nil {
 		t.Fatalf("timer add --in: %v", err)
 	}
 	var t1 Timer
@@ -117,7 +117,7 @@ func TestTimerAddInAndAt(t *testing.T) {
 
 	// 2. --in with day suffix (plain text)
 	env2, out2 := timerTestEnv(t, baseNow, nil)
-	if err := timerCmd(env2, []string{"add", "--bead", "task-2", "--in", "1d12h", "--reason", "recheck migration"}); err != nil {
+	if err := timerCmd(env2, []string{"add", "--task", "task-2", "--in", "1d12h", "--reason", "recheck migration"}); err != nil {
 		t.Fatalf("timer add --in 1d12h: %v", err)
 	}
 	if !strings.Contains(out2.String(), "task-2") || !strings.Contains(out2.String(), "2026-12-08T00:00:00Z") || !strings.Contains(out2.String(), "recheck migration") {
@@ -126,7 +126,7 @@ func TestTimerAddInAndAt(t *testing.T) {
 
 	// 3. --at RFC3339 with non-UTC offset normalized to UTC (JSON)
 	env3, out3 := timerTestEnv(t, baseNow, nil)
-	if err := timerCmd(env3, []string{"add", "--bead", "task-3", "--at", "2026-12-06T10:30:00-05:00", "--reason", "follow up after window", "--json"}); err != nil {
+	if err := timerCmd(env3, []string{"add", "--task", "task-3", "--at", "2026-12-06T10:30:00-05:00", "--reason", "follow up after window", "--json"}); err != nil {
 		t.Fatalf("timer add --at: %v", err)
 	}
 	var t3 Timer
@@ -148,23 +148,23 @@ func TestTimerAddValidation(t *testing.T) {
 		args []string
 	}{
 		{"missing task", []string{"add", "--in", "10m", "--reason", "check"}},
-		{"invalid task traversal", []string{"add", "--bead", "../escape", "--in", "10m", "--reason", "check"}},
-		{"invalid task spaces", []string{"add", "--bead", "task 1", "--in", "10m", "--reason", "check"}},
-		{"missing reason", []string{"add", "--bead", "task-1", "--in", "10m"}},
-		{"whitespace reason", []string{"add", "--bead", "task-1", "--in", "10m", "--reason", "   \t\n  "}},
-		{"nul in reason", []string{"add", "--bead", "task-1", "--in", "10m", "--reason", "bad\x00reason"}},
-		{"too long reason", []string{"add", "--bead", "task-1", "--in", "10m", "--reason", strings.Repeat("a", timerReasonMaxRunes+1)}},
-		{"missing deadline", []string{"add", "--bead", "task-1", "--reason", "check"}},
-		{"both in and at", []string{"add", "--bead", "task-1", "--in", "10m", "--at", "2026-12-06T13:00:00Z", "--reason", "check"}},
-		{"zero duration", []string{"add", "--bead", "task-1", "--in", "0s", "--reason", "check"}},
-		{"negative duration", []string{"add", "--bead", "task-1", "--in", "-5m", "--reason", "check"}},
-		{"bad duration", []string{"add", "--bead", "task-1", "--in", "soon", "--reason", "check"}},
-		{"in exceeds horizon", []string{"add", "--bead", "task-1", "--in", "366d", "--reason", "check"}},
-		{"at invalid format", []string{"add", "--bead", "task-1", "--at", "2026-12-06 13:00:00", "--reason", "check"}},
-		{"at in past", []string{"add", "--bead", "task-1", "--at", "2026-12-06T11:59:59Z", "--reason", "check"}},
-		{"at equal now", []string{"add", "--bead", "task-1", "--at", "2026-12-06T12:00:00Z", "--reason", "check"}},
-		{"at exceeds horizon", []string{"add", "--bead", "task-1", "--at", "2027-12-07T12:00:01Z", "--reason", "check"}},
-		{"extra positional arg", []string{"add", "extra", "--bead", "task-1", "--in", "10m", "--reason", "check"}},
+		{"invalid task traversal", []string{"add", "--task", "../escape", "--in", "10m", "--reason", "check"}},
+		{"invalid task spaces", []string{"add", "--task", "task 1", "--in", "10m", "--reason", "check"}},
+		{"missing reason", []string{"add", "--task", "task-1", "--in", "10m"}},
+		{"whitespace reason", []string{"add", "--task", "task-1", "--in", "10m", "--reason", "   \t\n  "}},
+		{"nul in reason", []string{"add", "--task", "task-1", "--in", "10m", "--reason", "bad\x00reason"}},
+		{"too long reason", []string{"add", "--task", "task-1", "--in", "10m", "--reason", strings.Repeat("a", timerReasonMaxRunes+1)}},
+		{"missing deadline", []string{"add", "--task", "task-1", "--reason", "check"}},
+		{"both in and at", []string{"add", "--task", "task-1", "--in", "10m", "--at", "2026-12-06T13:00:00Z", "--reason", "check"}},
+		{"zero duration", []string{"add", "--task", "task-1", "--in", "0s", "--reason", "check"}},
+		{"negative duration", []string{"add", "--task", "task-1", "--in", "-5m", "--reason", "check"}},
+		{"bad duration", []string{"add", "--task", "task-1", "--in", "soon", "--reason", "check"}},
+		{"in exceeds horizon", []string{"add", "--task", "task-1", "--in", "366d", "--reason", "check"}},
+		{"at invalid format", []string{"add", "--task", "task-1", "--at", "2026-12-06 13:00:00", "--reason", "check"}},
+		{"at in past", []string{"add", "--task", "task-1", "--at", "2026-12-06T11:59:59Z", "--reason", "check"}},
+		{"at equal now", []string{"add", "--task", "task-1", "--at", "2026-12-06T12:00:00Z", "--reason", "check"}},
+		{"at exceeds horizon", []string{"add", "--task", "task-1", "--at", "2027-12-07T12:00:01Z", "--reason", "check"}},
+		{"extra positional arg", []string{"add", "extra", "--task", "task-1", "--in", "10m", "--reason", "check"}},
 	}
 
 	for _, tc := range cases {
@@ -194,7 +194,7 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 
 	// Layer 2 (QUARTERMASTER_LAYER=exec) can add, list, cancel for any task.
 	l2Env, l2Out := timerTestEnv(t, baseNow, map[string]string{layerEnv: layerExec})
-	if err := timerCmd(l2Env, []string{"add", "--bead", "task-a", "--in", "15m", "--reason", "layer2 follow-up", "--json"}); err != nil {
+	if err := timerCmd(l2Env, []string{"add", "--task", "task-a", "--in", "15m", "--reason", "layer2 follow-up", "--json"}); err != nil {
 		t.Fatalf("layer2 add: %v", err)
 	}
 	var l2Timer Timer
@@ -208,12 +208,12 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 	// Layer 2 with --by operator is blocked by the Layer-2 operator fence in run().
 	t.Setenv(layerEnv, layerExec)
 	t.Setenv("QUARTERMASTER_BEAD", "")
-	if err := run([]string{"timer", "add", "--bead", "task-a", "--in", "15m", "--reason", "nope", "--by", "operator"}); !errors.Is(err, errLayer2Operator) {
+	if err := run([]string{"timer", "add", "--task", "task-a", "--in", "15m", "--reason", "nope", "--by", "operator"}); !errors.Is(err, errLayer2Operator) {
 		t.Fatalf("layer2 --by operator = %v, want errLayer2Operator", err)
 	}
 	t.Setenv(layerEnv, "")
 
-	// Worker can add for its own task (explicit --bead or omitted default).
+	// Worker can add for its own task (explicit --task or omitted default).
 	wEnv, wOut := timerTestEnv(t, baseNow, map[string]string{"QUARTERMASTER_BEAD": "task-w1"})
 	if err := timerCmd(wEnv, []string{"add", "--in", "20m", "--reason", "worker self follow-up", "--json"}); err != nil {
 		t.Fatalf("worker default-task add: %v", err)
@@ -228,7 +228,7 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 
 	// Worker passing --by operator for its own task cannot spoof created_by.
 	wSpoofEnv, wSpoofOut := timerTestEnv(t, baseNow, map[string]string{"QUARTERMASTER_BEAD": "task-w1"})
-	if err := timerCmd(wSpoofEnv, []string{"add", "--bead", "task-w1", "--by", "operator", "--in", "25m", "--reason", "own task check", "--json"}); err != nil {
+	if err := timerCmd(wSpoofEnv, []string{"add", "--task", "task-w1", "--by", "operator", "--in", "25m", "--reason", "own task check", "--json"}); err != nil {
 		t.Fatalf("worker own-task --by operator: %v", err)
 	}
 	var wSpoof Timer
@@ -242,7 +242,7 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 	// End-to-end through run() (main.go -> cmdregistry.go).
 	t.Setenv("QUARTERMASTER_BEAD", "")
 	addOut := captureStdout(t, func() {
-		if err := run([]string{"timer", "add", "--bead", "task-e2e", "--in", "10m", "--reason", "end to end check", "--json"}); err != nil {
+		if err := run([]string{"timer", "add", "--task", "task-e2e", "--in", "10m", "--reason", "end to end check", "--json"}); err != nil {
 			t.Fatalf("run timer add: %v", err)
 		}
 	})
@@ -251,7 +251,7 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 		t.Fatalf("run timer add output = %q (%v)", addOut, err)
 	}
 	listOut := captureStdout(t, func() {
-		if err := run([]string{"timer", "list", "--bead", "task-e2e", "--json"}); err != nil {
+		if err := run([]string{"timer", "list", "--task", "task-e2e", "--json"}); err != nil {
 			t.Fatalf("run timer list: %v", err)
 		}
 	})
@@ -275,7 +275,7 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 	// Worker cannot add for another task, even if claiming --by operator.
 	for _, extra := range [][]string{nil, {"--by", "operator"}} {
 		env, _ := timerTestEnv(t, baseNow, map[string]string{"QUARTERMASTER_BEAD": "task-w1"})
-		args := append([]string{"add", "--bead", "task-a", "--in", "10m", "--reason", "cross-bead"}, extra...)
+		args := append([]string{"add", "--task", "task-a", "--in", "10m", "--reason", "cross-bead"}, extra...)
 		err := timerCmd(env, args)
 		if exitCodeOf(err) != qmpExitNotPermitted {
 			t.Fatalf("worker cross-task add (%v): exit=%d (%v), want %d", extra, exitCodeOf(err), err, qmpExitNotPermitted)
@@ -319,9 +319,9 @@ func TestTimerListAndCancel(t *testing.T) {
 		t.Fatalf("list created timers dir on clean state: %v", err)
 	}
 
-	// Invalid --bead filter on list returns invalid_request.
+	// Invalid --task filter on list returns invalid_request.
 	envBadFilter, _ := timerTestEnv(t, baseNow, nil)
-	if err := timerCmd(envBadFilter, []string{"list", "--bead", "../bad"}); exitCodeOf(err) != qmpExitInvalid {
+	if err := timerCmd(envBadFilter, []string{"list", "--task", "../bad"}); exitCodeOf(err) != qmpExitInvalid {
 		t.Fatalf("list bad task: exit=%d (%v), want %d", exitCodeOf(err), err, qmpExitInvalid)
 	}
 
@@ -380,9 +380,9 @@ func TestTimerListAndCancel(t *testing.T) {
 		t.Fatalf("list order = %+v", listRes.Timers)
 	}
 
-	// Filter by --bead.
+	// Filter by --task.
 	envTask, outTask := timerTestEnv(t, baseNow, nil)
-	if err := timerCmd(envTask, []string{"list", "--bead", "task-b", "--json"}); err != nil {
+	if err := timerCmd(envTask, []string{"list", "--task", "task-b", "--json"}); err != nil {
 		t.Fatal(err)
 	}
 	var taskRes struct {

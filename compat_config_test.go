@@ -423,12 +423,12 @@ func TestProcessEnvsBothSpellings(t *testing.T) {
 	}
 }
 
-func TestServiceFilesCarryBothSpellings(t *testing.T) {
+func TestServiceFilesCarryQuartermastersSpellingAlone(t *testing.T) {
 	drop := unitDropIn("digest install", "/home/me/.beads", []string{"/usr/bin"})
-	for _, want := range []string{"Environment=QUARTERMASTER_TASKS_DIR=/home/me/.beads\n", "Environment=BEADS_DIR=/home/me/.beads\n"} {
-		if !strings.Contains(drop, want) {
-			t.Errorf("drop-in lacks %q:\n%s", want, drop)
-		}
+	// Only quartermaster reads a unit, and loadConfig covers any bd it
+	// spawns, so B2 drops bd's name here while the panes keep it.
+	if !strings.Contains(drop, "Environment=QUARTERMASTER_TASKS_DIR=/home/me/.beads\n") || strings.Contains(drop, "BEADS_DIR") {
+		t.Errorf("drop-in should carry one spelling:\n%s", drop)
 	}
 	for _, tmpl := range []string{"desk-daemon", "digest", "executor", "tap", "ticker"} {
 		raw, err := launchdTemplates.ReadFile("launchd/com.travisjeffery.quartermaster." + tmpl + ".plist.tmpl")
@@ -436,8 +436,8 @@ func TestServiceFilesCarryBothSpellings(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !strings.Contains(string(raw), "<key>QUARTERMASTER_TASKS_DIR</key>") ||
-			!strings.Contains(string(raw), "<key>BEADS_DIR</key>") {
-			t.Errorf("the %s plist doesn't carry both spellings", tmpl)
+			strings.Contains(string(raw), "<key>BEADS_DIR</key>") {
+			t.Errorf("the %s plist should carry one spelling", tmpl)
 		}
 	}
 }

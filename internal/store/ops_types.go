@@ -1,6 +1,9 @@
 package store
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // Operational wire DTOs aligned with existing state-dir JSON/JSONL records so
 // legacy and Postgres OpsStore implementations share identical JSON shapes.
@@ -771,6 +774,21 @@ type ExecutionPlan struct {
 // Digest returns the lowercase SHA-256 hex digest of p's canonical JSON,
 // matching root plan.go:Plan.digest().
 func (p ExecutionPlan) Digest() (string, error) {
+	// The digest view maps a switched op back to the spelling stored plans
+	// were digested under, exactly as the root Plan does; the stored plan
+	// keeps task.hold. Without this the two digests would disagree for any
+	// plan that is not a merge, and SavePlan would refuse it.
+	p.Steps = slices.Clone(p.Steps)
+	for i := range p.Steps {
+		switch p.Steps[i].Op {
+		case "task.close":
+			p.Steps[i].Op = "bead.close"
+		case "task.hold":
+			p.Steps[i].Op = "bead.hold"
+		case "task.resume":
+			p.Steps[i].Op = "bead.resume"
+		}
+	}
 	return CanonicalSHA256(p)
 }
 

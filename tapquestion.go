@@ -460,7 +460,7 @@ func readTaskQuestion(env promptEnv, id string, project func(string) string) (Ta
 	}
 	if hasPendingRun(b.Notes) {
 		return b, NeedsMeQuestion{}, qmpErr(qmpPendingObligation, map[string]any{
-			compatTaskKey:       id,
+			taskKey:             id,
 			"receipt_count":     0,
 			"effect_admissions": 0,
 		}, "cannot confirm question on %s while a same-task RUN: obligation is pending; zero receipts committed", id)

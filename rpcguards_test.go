@@ -105,7 +105,7 @@ func TestRPCWorkerEnvStripsProtectedAgentEnvAndDeduplicates(t *testing.T) {
 					"QUARTERMASTER_RPC_PARK_FILE=/evil/park",
 					"QUARTERMASTER_RPC_HANDOFF_FILE=/evil/handoff",
 					"QUARTERMASTER_RPC=0",
-					"QUARTERMASTER_BEAD=wrong",
+					"QUARTERMASTER_TASK=wrong",
 					"QUARTERMASTER_STATE_DIR=/evil/state",
 					"BEADS_ACTOR=claude",
 					"BEADS_DIR=/evil/beads",
@@ -143,7 +143,7 @@ func TestRPCWorkerEnvStripsProtectedAgentEnvAndDeduplicates(t *testing.T) {
 		"QUARTERMASTER_PI_BASH_HOOKS": "/configured/new.sh",
 		"BEADS_ACTOR":                 "pi",
 		"BEADS_DIR":                   "/fixture/beads",
-		"QUARTERMASTER_BEAD":          "b-1",
+		"QUARTERMASTER_TASK":          "b-1",
 		"QUARTERMASTER_RPC":           "1",
 		"QUARTERMASTER_STATE_DIR":     stateDir(),
 	} {

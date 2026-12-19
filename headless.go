@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 type headlessEnrollment struct {
@@ -99,7 +99,10 @@ func (c HeadlessConfig) bounded() HeadlessConfig {
 }
 func headlessDir() string             { return filepath.Join(stateDir(), "headless") }
 func headlessPath(name string) string { return filepath.Join(headlessDir(), name) }
-func headlessHash(v any) string       { b, _ := json.Marshal(v); return fmt.Sprintf("%x", sha256.Sum256(compatjson.OldView(b))) }
+func headlessHash(v any) string {
+	b, _ := json.Marshal(v)
+	return fmt.Sprintf("%x", sha256.Sum256(compatjson.OldViewOf(b, v)))
+}
 func headlessScope(b Task, repo string) string {
 	return headlessHash([]string{b.ID, b.Title, b.Description, b.Assignee, repo, taskHost(b)})
 }
@@ -292,7 +295,7 @@ func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headless
 		// Task truth, not a model claim. A worker must use the existing close verifier.
 		e.State = "verified-handled"
 		e.Episode = 0
-		e.Reason = compatReasonTaskClosed
+		e.Reason = reasonTaskClosed
 		if err := j.save(); err != nil {
 			return err
 		}

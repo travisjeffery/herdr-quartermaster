@@ -20,9 +20,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // qmp/1 is the protocol core every noun shares:
@@ -160,7 +160,7 @@ func (e qmpError) MarshalJSON() ([]byte, error) {
 		for k, v := range p.Details {
 			d[k] = v
 		}
-		p.Details = compatjson.AddNewToMap(d)
+		p.Details = compatjson.RenameMapNew(d)
 	}
 	return json.Marshal(p)
 }
@@ -545,7 +545,7 @@ func qmpRequestDigest(req any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	b = compatjson.OldView(b) // a digest must not move when keys gain a second name (issue 434, B1)
+	b = compatjson.OldViewOf(b, req) // a digest must not move when keys are renamed (issue 434, B1/B2)
 	// Numbers stay their literal text (UseNumber): through float64, two
 	// integers above 2^53 could digest the same.
 	dec := json.NewDecoder(bytes.NewReader(b))

@@ -953,7 +953,7 @@ func TestCloseInfraIsJournaledAndAlertsOncePerEpisode(t *testing.T) {
 		!strings.Contains(ev.Summary, "`quartermaster close backend-ab12 --by human --reason \"...\"`") {
 		t.Fatalf("inbox event: %+v", ev)
 	}
-	if c := defaultInboxCondition(ev); c.Kind != "bead_closed" || c.Task != f.task.ID {
+	if c := defaultInboxCondition(ev); c.Kind != "task_closed" || c.Task != f.task.ID {
 		t.Fatalf("event should clear when the task closes: %+v", c)
 	}
 	closeInfra(4)

@@ -339,7 +339,6 @@ function registerWorkerCardTools(pi: any) {
       type: "object",
       properties: {
         task: { type: "string", description: "Task ID (optional when QUARTERMASTER_TASK is set)" },
-        bead: { type: "string", description: "Old name of task" },
         question: { type: "string", description: "Short question line" },
         details: { type: "string", description: "Optional extra context" },
         options: {
@@ -467,7 +466,6 @@ function registerWorkerCardTools(pi: any) {
       const card = runQuartermasterCard(cliArgs, payload);
       pi.appendEntry("quartermaster.ask_user", {
         task,
-        bead: task,
         hash: card.hash,
         class: card.class,
         critical: Boolean(card.critical),
@@ -507,7 +505,6 @@ function registerWorkerCardTools(pi: any) {
       type: "object",
       properties: {
         task: { type: "string", description: "Task ID (optional when QUARTERMASTER_TASK is set)" },
-        bead: { type: "string", description: "Old name of task" },
         phase: { type: "string", description: "Short milestone phase identifier (e.g. pr_opened, merged, applied, verified)" },
         status: {
           type: "string",
@@ -547,7 +544,6 @@ function registerWorkerCardTools(pi: any) {
       const rec = runQuartermasterCard(["card", "milestone", task, "--file", "-", "--json"], payload);
       pi.appendEntry("quartermaster.milestone", {
         task,
-        bead: task,
         phase: rec.phase,
         status: rec.status,
         summary: rec.summary,

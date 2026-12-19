@@ -162,16 +162,14 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 		"req":         "app-20261123-0017",
 		"state":       "done",
 		"task":        "b-123",
-		"bead":        "b-123",
 		"task_status": "in_progress",
-		"bead_status": "in_progress",
 		"class":       "2",
 	}
 	if !maps.Equal(fields, want) {
 		t.Fatalf("parsed status block = %v, want %v", fields, want)
 	}
-	if !strings.Contains(g, "[req:"+want["req"]+"] Answered with option 2; "+want["bead"]) {
-		t.Errorf("worked example first line does not echo [req:%s] and task %s", want["req"], want["bead"])
+	if !strings.Contains(g, "[req:"+want["req"]+"] Answered with option 2; "+want["task"]) {
+		t.Errorf("worked example first line does not echo [req:%s] and task %s", want["req"], want["task"])
 	}
 }
 

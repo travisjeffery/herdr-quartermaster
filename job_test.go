@@ -444,7 +444,7 @@ func TestJobSubmitDurableAndRetrieveAfterTickerRestartNoCoordinator(t *testing.T
 		t.Fatalf("result missing correlation tag or audit note:\n%s", resultText)
 	}
 	qm := parseQMStatusBlock(t, resultText)
-	if qm["req"] != "app-20261124-0017" || qm["state"] != "done" || qm["bead"] != "task-1" || qm["bead_status"] != "in_progress" || qm["job"] != jobID {
+	if qm["req"] != "app-20261124-0017" || qm["state"] != "done" || qm["task"] != "task-1" || qm["task_status"] != "in_progress" || qm["job"] != jobID {
 		t.Fatalf("unexpected qm-status fields: %+v", qm)
 	}
 
@@ -805,7 +805,7 @@ func TestJobParkedNeedsMeWaitMultiDayAndAtMostOnceResume(t *testing.T) {
 		h.now = h.now.Add(24 * time.Hour)
 		processPendingJobs(context.Background(), h.env())
 	}
-	listOut, err := h.runCLI("list", "--bead", "task-m")
+	listOut, err := h.runCLI("list", "--task", "task-m")
 	if err != nil {
 		t.Fatalf("list failed: %v", err)
 	}
@@ -1256,8 +1256,8 @@ func TestJobAllGateVerbsAndListFiltering(t *testing.T) {
 	}
 	checkState(jOther.Job, JobStateDone)
 
-	// Verify list ordering (newest first), --bead filter, --state filter, --limit, and --json.
-	raw, err := h.runCLI("list", "--bead", "task-v", "--json")
+	// Verify list ordering (newest first), --task filter, --state filter, --limit, and --json.
+	raw, err := h.runCLI("list", "--task", "task-v", "--json")
 	if err != nil {
 		t.Fatalf("list --json failed: %v", err)
 	}
@@ -1318,7 +1318,7 @@ func TestJobCLIEndToEndNoDaemonOrConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run job status failed: %v", err)
 	}
-	if !strings.Contains(stOut, "state=queued") || !strings.Contains(stOut, "bead=task-cli") {
+	if !strings.Contains(stOut, "state=queued") || !strings.Contains(stOut, "task=task-cli") {
 		t.Fatalf("unexpected status stdout:\n%s", stOut)
 	}
 
@@ -1544,11 +1544,11 @@ func TestV2AuthC_D1DelegatedCloseRefusalAnd5FrozenLegacyHistories(t *testing.T) 
 				if extStatus == StatusClosed {
 					if !errors.As(err, &perr) || perr.Code != protocol.CodeInvalidTransition || perr.HTTPStatus() != http.StatusConflict ||
 						perr.Details["reason"] != "already_closed_by_other_attempt" || perr.Details["effects_disposition"] != "disabled" {
-						t.Fatalf("%s (bead=closed) expected 409 invalid_transition already_closed_by_other_attempt, got %v", hx.name, err)
+						t.Fatalf("%s (task=closed) expected 409 invalid_transition already_closed_by_other_attempt, got %v", hx.name, err)
 					}
 				} else {
 					if !errors.As(err, &perr) || perr.Code != protocol.CodeUnsupportedAuthority || perr.HTTPStatus() != http.StatusServiceUnavailable {
-						t.Fatalf("%s (bead=%s) expected 503 unsupported_authority, got %v", hx.name, extStatus, err)
+						t.Fatalf("%s (task=%s) expected 503 unsupported_authority, got %v", hx.name, extStatus, err)
 					}
 				}
 				// Verify probeJobEffect also NEVER synthesizes happened=true even when task is externally closed!
@@ -1556,14 +1556,14 @@ func TestV2AuthC_D1DelegatedCloseRefusalAnd5FrozenLegacyHistories(t *testing.T) 
 				view := reconstructJob(spec, evs, base)
 				happened, known, retrySafe, _, _, _, _ := probeJobEffect(context.Background(), env, spec, view)
 				if happened || known || retrySafe {
-					t.Fatalf("%s probeJobEffect(bead=%s) must never synthesize success: happened=%v known=%v retrySafe=%v", hx.name, extStatus, happened, known, retrySafe)
+					t.Fatalf("%s probeJobEffect(task=%s) must never synthesize success: happened=%v known=%v retrySafe=%v", hx.name, extStatus, happened, known, retrySafe)
 				}
 
 				// Byte-for-byte legacy immutability check!
 				gotJob, _ := os.ReadFile(filepath.Join(jobDir(hx.id), "job.json"))
 				gotEvs, _ := os.ReadFile(filepath.Join(jobDir(hx.id), "events.jsonl"))
 				if string(gotJob) != hx.jobJSON || string(gotEvs) != hx.eventsL {
-					t.Fatalf("%s mutated legacy files under bead=%s!", hx.name, extStatus)
+					t.Fatalf("%s mutated legacy files under task=%s!", hx.name, extStatus)
 				}
 				afterRun, err := GetRunCanonical("run-v-"+hx.id, runOpts)
 				if err != nil {
@@ -1575,7 +1575,7 @@ func TestV2AuthC_D1DelegatedCloseRefusalAnd5FrozenLegacyHistories(t *testing.T) 
 				}
 			}
 			if closeCalls != 0 {
-				t.Fatalf("expected 0 close calls across all 5 histories (bead=%s), got %d", extStatus, closeCalls)
+				t.Fatalf("expected 0 close calls across all 5 histories (task=%s), got %d", extStatus, closeCalls)
 			}
 		}
 

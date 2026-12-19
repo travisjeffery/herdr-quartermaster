@@ -1773,9 +1773,9 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
 
   <div id="task-detail-notice" class="task-detail-notice hidden" role="status" aria-live="polite"></div>
 
-  <article id="task-hero-card" class="card task-hero-card" data-question-bead="{{.Task.ID}}">
+  <article id="task-hero-card" class="card task-hero-card" data-question-task="{{.Task.ID}}">
     <div class="card-meta task-hero-meta">
-      <span class="bead mono" id="task-hero-id">{{.Task.ID}}</span>
+      <span class="task mono" id="task-hero-id">{{.Task.ID}}</span>
       <button type="button" class="btn btn-xs copy-btn" data-copy="{{.Task.ID}}" aria-label="Copy task ID {{.Task.ID}}">Copy ID</button>
       <span id="task-status-badge" class="tag {{taskStatusTone .Task.Status}}">{{.Task.Status}}</span>
       <span class="tag prio-tag">P{{.Task.Priority}}</span>
@@ -1812,7 +1812,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
       <a class="btn btn-sm" id="task-nudge-link" href="/desk?ask={{.Task.ID}}&amp;action=nudge">Nudge / Resume</a>
       {{end}}
       {{if .CanClose}}
-      <button type="button" id="task-close-btn" class="btn btn-sm row-close-btn" data-close-bead="{{.Task.ID}}" data-close-section="task-detail" aria-expanded="false" aria-label="Close {{.Task.ID}}">Close</button>
+      <button type="button" id="task-close-btn" class="btn btn-sm row-close-btn" data-close-task="{{.Task.ID}}" data-close-section="task-detail" aria-expanded="false" aria-label="Close {{.Task.ID}}">Close</button>
       {{end}}
     </div>
   </article>
@@ -2152,7 +2152,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
           {{range .Delegations}}
           <div class="task-pr-item">
             <div class="card-meta">
-              <span class="bead mono">{{.ID}}</span>
+              <span class="task mono">{{.ID}}</span>
               <span class="tag {{delegationTone .State .Canceled}}">{{if .Canceled}}canceled{{else}}{{.State}}{{end}}</span>
               {{if .NeedsAck}}<span class="tag warn">unacked</span>{{end}}
             </div>
@@ -2167,7 +2167,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
     </aside>
   </div>
 {{define "autonomyBadge"}}
-{{- if .HasBadge}}<button type="button" class="{{.Class}}" data-autonomy-bead="{{.Task}}" data-autonomy-section="{{.Section}}"{{if .CtxJSON}} data-autonomy-ctx="{{.CtxJSON}}"{{end}} aria-haspopup="dialog" aria-expanded="false" aria-label="Autonomy {{.Label}} for {{.Task}} — click to adjust"><span class="autonomy-badge-text">{{.Label}}</span><span class="autonomy-caret" aria-hidden="true">▾</span></button>{{end -}}
+{{- if .HasBadge}}<button type="button" class="{{.Class}}" data-autonomy-task="{{.Task}}" data-autonomy-section="{{.Section}}"{{if .CtxJSON}} data-autonomy-ctx="{{.CtxJSON}}"{{end}} aria-haspopup="dialog" aria-expanded="false" aria-label="Autonomy {{.Label}} for {{.Task}} — click to adjust"><span class="autonomy-badge-text">{{.Label}}</span><span class="autonomy-caret" aria-hidden="true">▾</span></button>{{end -}}
 {{end}}
 {{define "taskRefRow"}}
 <div class="task-rel-item">

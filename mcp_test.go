@@ -1132,7 +1132,7 @@ func TestMCPRunGetListAndCrossTaskIsolation(t *testing.T) {
 	}
 	for _, r := range listEnv.Runs {
 		if r.Task != "work-0143" {
-			t.Fatalf("worker qm_run_list leaked foreign run %s (bead=%s)", r.RunID, r.Task)
+			t.Fatalf("worker qm_run_list leaked foreign run %s (task=%s)", r.RunID, r.Task)
 		}
 		if strings.Contains(listRes.Content[0].Text, "/tap/") {
 			t.Fatalf("qm_run_list leaked /tap/ URL: %s", listRes.Content[0].Text)
@@ -2849,7 +2849,7 @@ func TestMCPRunReplyCoordinatorFloorsCanonicalIDAndRedaction(t *testing.T) {
 		"beads":   []any{nil},
 	}))
 	if nullProseTasks.Error == nil || nullProseTasks.Error.Code != mcpErrInvalidParams {
-		t.Fatalf("beads=[null] got resp=%s err=%+v, want -32602", string(nullProseTasks.Result), nullProseTasks.Error)
+		t.Fatalf("task=[null] got resp=%s err=%+v, want -32602", string(nullProseTasks.Result), nullProseTasks.Error)
 	}
 	nullResultTasks := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "rep-null-res-beads", mcpProtocolVersion, "qm_run_reply", map[string]any{
 		"v": 1, "run_id": runID,
@@ -2860,7 +2860,7 @@ func TestMCPRunReplyCoordinatorFloorsCanonicalIDAndRedaction(t *testing.T) {
 		},
 	}))
 	if nullResultTasks.Error == nil || nullResultTasks.Error.Code != mcpErrInvalidParams {
-		t.Fatalf("result.beads=[null] got resp=%s err=%+v, want -32602", string(nullResultTasks.Result), nullResultTasks.Error)
+		t.Fatalf("result.task=[null] got resp=%s err=%+v, want -32602", string(nullResultTasks.Result), nullResultTasks.Error)
 	}
 	// Verify delegation is still open (parked) and desk was never woken.
 	stillOpen, err := GetDelegation(d.ID)

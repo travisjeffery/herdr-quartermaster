@@ -13,13 +13,21 @@ import (
 
 // The repository calls a task a task (GitHub issue 434, phase A). The old
 // word survives only in the compatibility surfaces phase A keeps for phase
-// B: names that are persisted or cross a process boundary. B1 writes the
-// new names beside these and drops none, and issue 447 does the same for the
-// config keys and the environment, so this list only shrinks at B2: the old
-// TOML keys are still accepted, and bd still reads BEADS_DIR and BEADS_ACTOR
-// under exactly those names. Every name 447 keeps was already listed; its
-// only change below teaches the escaped-newline pattern the second config
-// key, because the new tests put allowed_beads after a \n in a fixture. This guard fails when the old word appears
+// B: names that are persisted or cross a process boundary. B2 dropped the
+// old name from every writer, so what is left below is exactly what a later
+// step still owns, plus the readers that meet what earlier builds stored:
+//
+//   - the struct tags and wire names a reader keys off, and the fixtures and
+//     design records written in them (the readers go when nothing stored
+//     needs them);
+//   - the store schema's columns and tables, which are B3's migration;
+//   - bd's own environment, database directory, shim, proxy and fixture
+//     names, which are step C's;
+//   - the old flag names in the test that proves they are gone and in a
+//     historical design record.
+//
+// The DOM attributes and CSS class left with B2, since the server and the
+// page come from the same build. This guard fails when the old word appears
 // anywhere else, so it does not creep back. To
 // rename a file or package from a branch cut before the rename, run
 // scripts/rename-bead-to-task.py on it.
@@ -60,8 +68,6 @@ var compatGuardAllowed = []*regexp.Regexp{
 	regexp.MustCompile(`\bbead\.(?:close|hold|resume)\b|\bbead-closed\b`),
 	// State-directory, legacy database and fixture file names.
 	regexp.MustCompile(`(?:^|[^\w)\]])\.beads\b|\bbeads-cache\b|\bbeads-key\b|\bqm-beads\b|\bbeads?\.(?:json|jsonl|db|role)\b`),
-	// The DOM data attributes and CSS class the server and the web UI share.
-	regexp.MustCompile(`\bdata-[a-z-]*bead\b|class=\\?"bead\b`),
 	// The capitalized old word itself, in the table that maps a key to its
 	// new name (internal/compatjson) and Thread's "Bead" key.
 	regexp.MustCompile(`"Beads?"`),

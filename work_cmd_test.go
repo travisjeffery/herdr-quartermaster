@@ -139,7 +139,7 @@ func TestWorkBypassPredicate(t *testing.T) {
 		{"work", "get", testGoalParkedNativeID, "--json"},
 		{"work", "get", "--help"},
 		{"work", "list"},
-		{"work", "list", "--json", "--bead", "work-0142"},
+		{"work", "list", "--json", "--task", "work-0142"},
 		{"work", "wait", testGoalDoneCanonical, "--timeout", "10ms", "--json"},
 		{"work", "submit", "--help"},
 		{"work", "cancel", "--help"},
@@ -1138,7 +1138,7 @@ func TestWorkCLIIntegrationReadOnlyLegacyNoRepo(t *testing.T) {
 
 		// 1. Submit goal via CLI flags, replay identical, reject conflicting key.
 		out, errOut, code := runSubprocess(t, bin, cwd, env,
-			"work", "submit", "--kind", "goal", "--bead", "work-0301", "--goal", "Verify release checks.", "--key", "cli-goal-1", "--json")
+			"work", "submit", "--kind", "goal", "--task", "work-0301", "--goal", "Verify release checks.", "--key", "cli-goal-1", "--json")
 		if code != 0 || errOut != "" {
 			t.Fatalf("work submit goal: code=%d stderr=%q stdout=%q", code, errOut, out)
 		}
@@ -1154,7 +1154,7 @@ func TestWorkCLIIntegrationReadOnlyLegacyNoRepo(t *testing.T) {
 
 		// Replay identical returns immutable original accepted_at + deduped=true.
 		out, errOut, code = runSubprocess(t, bin, cwd, env,
-			"work", "submit", "--kind", "goal", "--bead", "work-0301", "--goal", "Verify release checks.", "--key", "cli-goal-1", "--json")
+			"work", "submit", "--kind", "goal", "--task", "work-0301", "--goal", "Verify release checks.", "--key", "cli-goal-1", "--json")
 		if code != 0 || errOut != "" {
 			t.Fatalf("work submit goal replay: code=%d stderr=%q stdout=%q", code, errOut, out)
 		}
@@ -1169,7 +1169,7 @@ func TestWorkCLIIntegrationReadOnlyLegacyNoRepo(t *testing.T) {
 
 		// Conflicting payload on same key -> exit 12 key_conflict with zero run_id leak.
 		out, errOut, code = runSubprocess(t, bin, cwd, env,
-			"work", "submit", "--kind", "goal", "--bead", "work-0302", "--goal", "Different goal.", "--key", "cli-goal-1", "--json")
+			"work", "submit", "--kind", "goal", "--task", "work-0302", "--goal", "Different goal.", "--key", "cli-goal-1", "--json")
 		if code != qmpExitConflict || errOut != "" {
 			t.Fatalf("work submit conflict: code=%d stderr=%q stdout=%q", code, errOut, out)
 		}

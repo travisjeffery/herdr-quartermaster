@@ -251,7 +251,7 @@ func TestContextJSONSpecShape(t *testing.T) {
 	var parsed struct {
 		Summary map[string]int `json:"summary"`
 		Inbox   []struct {
-			Task    string    `json:"bead"` // compat: phase B (#434)
+			Task    string    `json:"task"` // compat: phase B (#434)
 			Kind    EventKind `json:"kind"`
 			Summary string    `json:"summary"`
 			At      time.Time `json:"at"`
@@ -275,7 +275,7 @@ func TestContextJSONSpecShape(t *testing.T) {
 		t.Fatalf("threads len = %d, want 3 (needs_you, review, folded no_agent): %v", len(parsed.Threads), parsed.Threads)
 	}
 	ask := parsed.Threads[0]
-	if ask["bead"] != "app-ask" || ask["group"] != "needs_you" || ask["status"] != StatusNeedsMe {
+	if ask["task"] != "app-ask" || ask["group"] != "needs_you" || ask["status"] != StatusNeedsMe {
 		t.Errorf("ask thread = %v", ask)
 	}
 	if prVal, hasPR := ask["pr"]; !hasPR || prVal != nil {
@@ -398,8 +398,8 @@ func jsonNamedTasks(t *testing.T, raw string) map[string]bool {
 	t.Helper()
 	var doc struct {
 		Threads []struct {
-			Task  string   `json:"bead"`  // compat: phase B (#434)
-			Tasks []string `json:"beads"` // compat: phase B (#434)
+			Task  string   `json:"task"`  // compat: phase B (#434)
+			Tasks []string `json:"tasks"` // compat: phase B (#434)
 		} `json:"threads"`
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
@@ -465,7 +465,7 @@ func TestContextCompactLargeFixtureBudgetAndNeedsMe(t *testing.T) {
 			if tc.needsMeCount <= 20 {
 				var doc struct {
 					Threads []struct {
-						Task   string `json:"bead"` // compat: phase B (#434)
+						Task   string `json:"task"` // compat: phase B (#434)
 						Status string `json:"status"`
 						Folded bool   `json:"folded"`
 					} `json:"threads"`
@@ -875,7 +875,7 @@ func TestContextResourceClocksTextCompactAndJSON(t *testing.T) {
 			Clocks *ClockSnapshot         `json:"clocks"`
 		} `json:"autonomy"`
 		Threads []struct {
-			Task   string `json:"bead"` // compat: phase B (#434)
+			Task   string `json:"task"` // compat: phase B (#434)
 			Clocks string `json:"clocks"`
 		} `json:"threads"`
 	}

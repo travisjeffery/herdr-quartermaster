@@ -348,7 +348,7 @@ func opxTestRunStoreReplyAndAmendParity(t *testing.T, e *opxEnv) {
 		t.Fatalf("ReplyDelegation typed: %+v err=%v", done, err)
 	}
 	if done.Summary != "shipped the change" || len(done.Tasks) != 2 || done.Result == nil || done.Result.Changes[0].Source != "asserted" {
-		t.Fatalf("typed reply not normalized: summary=%q beads=%v result=%+v", done.Summary, done.Tasks, done.Result)
+		t.Fatalf("typed reply not normalized: summary=%q task=%v result=%+v", done.Summary, done.Tasks, done.Result)
 	}
 	afterDone := opxDelegationEventCount(t, e, d.ID)
 	retry, err := r.ReplyDelegation(ctx, d.ID, store.DelegationReply{State: store.RunStateDone, Summary: "retry after crash"}, now.Add(3*time.Minute))

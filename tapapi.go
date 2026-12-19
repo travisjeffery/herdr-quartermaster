@@ -656,7 +656,7 @@ func parseTapV1TaskFilter(raw string) (string, error) {
 		return "", nil
 	}
 	if !taskName.MatchString(b) {
-		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id")
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey}, "invalid task id")
 	}
 	return b, nil
 }

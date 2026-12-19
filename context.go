@@ -197,8 +197,8 @@ value   := [^ \t\r\n]+             ; single token, never quoted
 |---|---|---|
 | ` + "`req`" + ` | always | echoed ` + "`<id>`" + `, or ` + "`-`" + ` if none |
 | ` + "`state`" + ` | always | ` + "`done`" + ` · ` + "`blocked`" + ` · ` + "`needs_tj`" + ` (` + "`blocked`" + ` = tool/precondition; ` + "`needs_tj`" + ` = operator decision) |
-| ` + "`task`" + ` | always | acted task, also as ` + compatTaskKVDoc + ` |
-| ` + "`task_status`" + ` | always | fresh status, also as the old key |
+| ` + "`task`" + ` | always | acted task |
+| ` + "`task_status`" + ` | always | fresh status |
 | ` + "`pr`" + ` | PR exists | PR URL |
 | ` + "`pr_state`" + ` | PR exists | ` + "`open`" + ` · ` + "`merged`" + ` · ` + "`closed`" + ` · ` + "`draft`" + ` |
 | ` + "`checks`" + ` | PR actions | ` + "`pass`" + ` · ` + "`fail`" + ` · ` + "`pending`" + ` |
@@ -215,9 +215,7 @@ Example:
 req=app-20261123-0017
 state=done
 task=b-123
-bead=b-123
 task_status=in_progress
-bead_status=in_progress
 class=2
 ` + "```" + `
 ` + "````" + `

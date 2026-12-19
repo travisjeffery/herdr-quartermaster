@@ -405,7 +405,7 @@
       if (autonomyMenu && snap.autonomy) {
         autonomyMenu.updateFromSnapshot({
           autonomy: snap.autonomy_catalog,
-          questions: [{ task: taskId, bead: taskId, autonomy: snap.autonomy }],
+          questions: [{ task: taskId, autonomy: snap.autonomy }],
         });
       }
     };

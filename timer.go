@@ -178,7 +178,7 @@ func readTimerFile(path, expectedID string) (Timer, error) {
 		rec.ID != expectedID ||
 		!validTimerID(rec.ID) ||
 		!validTimerStatus(rec.Status) ||
-		checkCoordTask(compatTaskKey, rec.Task) != nil ||
+		checkCoordTask(taskKey, rec.Task) != nil ||
 		rec.DueAt.IsZero() ||
 		strings.TrimSpace(rec.Reason) == "" {
 		return Timer{}, fmt.Errorf("timer record %s is corrupt", path)
@@ -233,7 +233,7 @@ func sortTimers(ts []Timer) {
 
 func addTimer(req timerAddRequest) (Timer, error) {
 	task := strings.TrimSpace(req.Task)
-	if err := checkCoordTask(compatTaskKey, task); err != nil {
+	if err := checkCoordTask(taskKey, task); err != nil {
 		return Timer{}, err
 	}
 	reason, err := validateTimerReason(req.Reason)
@@ -317,7 +317,7 @@ func addTimer(req timerAddRequest) (Timer, error) {
 func listTimers(filter timerListFilter) ([]Timer, error) {
 	filterTask := strings.TrimSpace(filter.Task)
 	if filterTask != "" {
-		if err := checkCoordTask(compatTaskKey, filterTask); err != nil {
+		if err := checkCoordTask(taskKey, filterTask); err != nil {
 			return nil, err
 		}
 	}
@@ -442,7 +442,7 @@ func cancelTimer(id, ownTask string, now time.Time) (Timer, bool, error) {
 			return rerr
 		}
 		if ownTask != "" && rec.Task != ownTask {
-			return qmpErr(qmpNotAuthorized, map[string]any{"timer": id, compatTaskKey: rec.Task, compatScopeOwnTask: ownTask},
+			return qmpErr(qmpNotAuthorized, map[string]any{"timer": id, taskKey: rec.Task, ownTaskScope: ownTask},
 				"a worker may cancel a timer only for its own task (%s), not for %s", ownTask, rec.Task)
 		}
 		switch rec.Status {

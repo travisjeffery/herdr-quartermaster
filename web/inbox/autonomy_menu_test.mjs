@@ -250,11 +250,11 @@ const createMockDOM = (catalogObj) => {
       return matches[0] || null;
     },
     querySelectorAll(sel) {
-      if (sel === '[data-autonomy-bead]') {
-        return findAll(doc.body, (n) => n.getAttribute && n.getAttribute('data-autonomy-bead') !== null);
+      if (sel === '[data-autonomy-task]') {
+        return findAll(doc.body, (n) => n.getAttribute && n.getAttribute('data-autonomy-task') !== null);
       }
-      if (sel === '[data-ask-bead]') {
-        return findAll(doc.body, (n) => n.getAttribute && n.getAttribute('data-ask-bead') !== null);
+      if (sel === '[data-ask-task]') {
+        return findAll(doc.body, (n) => n.getAttribute && n.getAttribute('data-ask-task') !== null);
       }
       if (sel === '[data-desk-ack]') {
         return findAll(doc.body, (n) => n.getAttribute && n.getAttribute('data-desk-ack') !== null);
@@ -329,7 +329,7 @@ const createMockDOM = (catalogObj) => {
 
   const makeSSRBadge = (section, task, ctx) => {
     const btn = new MockEl('button', '', 'tag autonomy-badge-btn', doc);
-    btn.setAttribute('data-autonomy-bead', task);
+    btn.setAttribute('data-autonomy-task', task);
     btn.setAttribute('data-autonomy-section', section);
     btn.setAttribute('data-autonomy-ctx', JSON.stringify(ctx));
     btn.setAttribute('aria-haspopup', 'dialog');
@@ -414,16 +414,16 @@ test('autonomy_menu.js pure helpers enforce authoritative ladder, lease defaults
 
   // Request payload omits lease for <8 and omits level/lease for reset.
   assert.deepEqual(
-    api.buildAutonomyRequestPayload({ task: 't-1', bead: 't-1', action: 'set', level: 6, leaseDuration: '4h', resumeCoordinator: false }),
-    { task: 't-1', bead: 't-1', action: 'set', level: 6 },
+    api.buildAutonomyRequestPayload({ task: 't-1', action: 'set', level: 6, leaseDuration: '4h', resumeCoordinator: false }),
+    { task: 't-1', action: 'set', level: 6 },
   );
   assert.deepEqual(
-    api.buildAutonomyRequestPayload({ task: 't-1', bead: 't-1', action: 'set', level: 8, leaseDuration: '4h', resumeCoordinator: true }),
-    { task: 't-1', bead: 't-1', action: 'set', level: 8, lease_duration: '4h', resume_coordinator: true },
+    api.buildAutonomyRequestPayload({ task: 't-1', action: 'set', level: 8, leaseDuration: '4h', resumeCoordinator: true }),
+    { task: 't-1', action: 'set', level: 8, lease_duration: '4h', resume_coordinator: true },
   );
   assert.deepEqual(
-    api.buildAutonomyRequestPayload({ task: 't-1', bead: 't-1', action: 'reset', level: 5, leaseDuration: '4h', resumeCoordinator: true }),
-    { task: 't-1', bead: 't-1', action: 'reset' },
+    api.buildAutonomyRequestPayload({ task: 't-1', action: 'reset', level: 5, leaseDuration: '4h', resumeCoordinator: true }),
+    { task: 't-1', action: 'reset' },
   );
 });
 
@@ -638,7 +638,6 @@ test('autonomy popover renders authoritative 0-9 ladder, task-aware context, lea
   assert.equal(requests[0].init.headers['Content-Type'], 'application/json');
   assert.deepEqual(requests[0].body, {
     task: 'task-above',
-    bead: 'task-above',
     action: 'set',
     level: 8,
     lease_duration: '8h',
@@ -767,7 +766,7 @@ test('self-host WebAuthn autonomy flow fetches target-bound assertion options an
     assert.equal(calls.length, 2);
     assert.equal(calls[0].url, '/desk/autonomy/assertion/options');
     assert.equal(calls[0].headers['X-Quartermaster-Desk'], '1');
-    assert.deepEqual(calls[0].body, { task: 'task-sec', bead: 'task-sec', action: 'set', level: 6 });
+    assert.deepEqual(calls[0].body, { task: 'task-sec', action: 'set', level: 6 });
     assert.ok(credGetOpts?.publicKey?.rpId === 'desk.example.ts.net');
     assert.equal(calls[1].url, '/desk/autonomy');
     assert.equal(calls[1].headers['X-Quartermaster-Desk'], '1');
@@ -849,7 +848,7 @@ test('autonomy popover locks close controls while submitting and still triggers 
   doc.dispatch('keydown', { key: 'Escape' });
   badge2.dispatch('click');
   assert.equal(ctrl.isOpen(), true);
-  assert.equal(ctrl.getOpenState().bead, 'task-1');
+  assert.equal(ctrl.getOpenState().task, 'task-1');
 
   // Resolve in-flight POST with 401 -> onUnauthorized fires and submitting clears cleanly.
   resolveFetch({

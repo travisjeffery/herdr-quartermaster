@@ -289,7 +289,7 @@ func TestDispatchToTailnetMTLSHostExportsBundleEnv(t *testing.T) {
 		t.Fatalf("dispatch to tailnet-mtls host: %v", err)
 	}
 	herdr := logLines(t, dir, "herdr")
-	wantPane := "--machine edge pane run w9:p1 unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' QUARTERMASTER_TASK='b-1' QUARTERMASTER_BEAD='b-1'"
+	wantPane := "--machine edge pane run w9:p1 unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' QUARTERMASTER_TASK='b-1'"
 	if !slices.Contains(herdr, wantPane) {
 		t.Fatalf("missing expected pane env line %q in:\n%s", wantPane, strings.Join(herdr, "\n"))
 	}
@@ -301,7 +301,7 @@ func TestDispatchToTailnetMTLSHostExportsBundleEnv(t *testing.T) {
 		t.Fatalf("dispatch to bd-proxy host: %v", err)
 	}
 	herdr2 := logLines(t, dir2, "herdr")
-	wantProxyPane := "--machine server pane run w9:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_TASK='b-2' QUARTERMASTER_BEAD='b-2'"
+	wantProxyPane := "--machine server pane run w9:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_TASK='b-2'"
 	if !slices.Contains(herdr2, wantProxyPane) {
 		t.Fatalf("missing expected bd-proxy pane env line %q in:\n%s", wantProxyPane, strings.Join(herdr2, "\n"))
 	}

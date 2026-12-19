@@ -84,8 +84,8 @@ records = [
 session.write_text(''.join(json.dumps(r) + '\n' for r in records))
 session.chmod(0o600)
 source_bytes = session.read_bytes()
-save(src / 'worker.json', dict(bead=source, cwd=str(cwd), branch='trial/source', args=['--mode', 'rpc']))
-save(src / 'status.json', dict(bead=source, phase='stopped', session_id='source-session',
+save(src / 'worker.json', dict(task=source, cwd=str(cwd), branch='trial/source', args=['--mode', 'rpc']))
+save(src / 'status.json', dict(task=source, phase='stopped', session_id='source-session',
                              session_file=str(session), supervisor_pid=0, pi_pid=0,
                              graceful_stop=True, graceful_stop_requested=True, generation='fixture'))
 args = ['--offline', '--no-approve', '--no-extensions', '--no-tools', '--no-mcp',

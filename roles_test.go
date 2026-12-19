@@ -866,7 +866,7 @@ func TestContextAndCoordinatorGuideRoles(t *testing.T) {
 	}
 	var doc struct {
 		Threads []struct {
-			Task string `json:"bead"` // compat: phase B (#434)
+			Task string `json:"task"` // compat: phase B (#434)
 			Role string `json:"role"`
 		} `json:"threads"`
 	}
@@ -958,7 +958,7 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 	}
 	var doc struct {
 		Threads []struct {
-			Task          string `json:"bead"` // compat: phase B (#434)
+			Task          string `json:"task"` // compat: phase B (#434)
 			RolloutTarget string `json:"rollout_target"`
 		} `json:"threads"`
 	}

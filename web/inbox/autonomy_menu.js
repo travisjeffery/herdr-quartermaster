@@ -403,8 +403,7 @@
   const buildAutonomyRequestPayload = (opts) => {
     const action = opts.action === 'reset' ? 'reset' : 'set';
     const body = {
-      task: firstText(opts.bead),
-      bead: firstText(opts.bead),
+      task: firstText(opts.task),
       action,
     };
     if (action === 'set') {
@@ -602,20 +601,20 @@
     const allBadgeButtons = () => {
       if (typeof doc.querySelectorAll === 'function') {
         try {
-          const list = doc.querySelectorAll('[data-autonomy-bead]');
+          const list = doc.querySelectorAll('[data-autonomy-task]');
           if (list && list.length > 0) return Array.from(list);
         } catch {
           // Fall back to DOM walk on minimal mock documents.
         }
       }
-      return findDescendantsByAttr(doc.body || doc, 'data-autonomy-bead');
+      return findDescendantsByAttr(doc.body || doc, 'data-autonomy-task');
     };
 
     const findAnchorButton = (task, section) => {
       const btns = allBadgeButtons();
       let fallback = null;
       for (const b of btns) {
-        if (firstText(b.getAttribute('data-autonomy-bead')) !== task) continue;
+        if (firstText(b.getAttribute('data-autonomy-task')) !== task) continue;
         if (!fallback) fallback = b;
         if (!section || firstText(b.getAttribute('data-autonomy-section')) === section) {
           return b;
@@ -628,7 +627,7 @@
       for (const btn of allBadgeButtons()) {
         const isTarget =
           Boolean(openState) &&
-          firstText(btn.getAttribute('data-autonomy-bead')) === openState.bead &&
+          firstText(btn.getAttribute('data-autonomy-task')) === openState.task &&
           (!openState.section ||
             firstText(btn.getAttribute('data-autonomy-section')) === openState.section);
         btn.setAttribute('aria-expanded', isTarget ? 'true' : 'false');
@@ -762,7 +761,7 @@
         syncExpandedAttributes();
         return;
       }
-      const taskCtx = tasksByTask[openState.bead] || {
+      const taskCtx = tasksByTask[openState.task] || {
         effective_level: catalog?.global_level ?? 0,
         global_level: catalog?.global_level ?? 0,
         mark: `L${catalog?.global_level ?? 0}`,
@@ -771,8 +770,8 @@
       ensureLeaseButtonsDOM();
 
       popover.classList.remove('hidden');
-      popover.setAttribute('data-open-bead', openState.bead);
-      titleEl.textContent = `Autonomy · ${openState.bead}`;
+      popover.setAttribute('data-open-task', openState.task);
+      titleEl.textContent = `Autonomy · ${openState.task}`;
 
       // Update header metadata pills in place without touching interactive controls.
       clearChildren(subMetaEl);
@@ -858,7 +857,7 @@
           btn.disabled = openState.submitting;
         }
         leaseNoticeEl.textContent =
-          `Time-boxed lease: L${openState.selectedLevel} expires automatically after ${dur} and reverts to this task's previous level. Scoped only to ${openState.bead} (never modifies global autonomy).`;
+          `Time-boxed lease: L${openState.selectedLevel} expires automatically after ${dur} and reverts to this task's previous level. Scoped only to ${openState.task} (never modifies global autonomy).`;
       }
 
       const showResume = canShowResumeCheckbox(taskCtx, openState.selectedLevel, false, catalog);
@@ -907,11 +906,11 @@
 
     const closePopover = (restoreFocus) => {
       if (!openState) return;
-      const prevTask = openState.bead;
+      const prevTask = openState.task;
       const prevSection = openState.section;
       openState = null;
       popover.classList.add('hidden');
-      popover.setAttribute('data-open-bead', '');
+      popover.setAttribute('data-open-task', '');
       syncExpandedAttributes();
       if (restoreFocus) {
         const anchor = findAnchorButton(prevTask, prevSection);
@@ -923,7 +922,7 @@
       const id = firstText(task);
       if (!id) return;
       if (openState && openState.submitting) return;
-      if (openState && openState.bead === id && openState.section === firstText(section)) {
+      if (openState && openState.task === id && openState.section === firstText(section)) {
         closePopover(false);
         return;
       }
@@ -940,7 +939,7 @@
         9: defaultLeaseForLevel(9, catalog),
       };
       openState = {
-        bead: id,
+        task: id,
         section: firstText(section),
         selectedLevel: initialLevel,
         selectedLease: leaseByLevel[initialLevel] || defaultLeaseForLevel(initialLevel, catalog),
@@ -1025,14 +1024,14 @@
         encoded: JSON.stringify(taskCtx),
       };
       for (const btn of allBadgeButtons()) {
-        if (firstText(btn.getAttribute('data-autonomy-bead')) !== task) continue;
+        if (firstText(btn.getAttribute('data-autonomy-task')) !== task) continue;
         syncBadgeButtonWithMeta(btn, task, meta);
       }
     };
 
     const submitAutonomyChange = async (action) => {
       if (!openState || openState.submitting) return;
-      const task = openState.bead;
+      const task = openState.task;
       const isReset = action === 'reset';
       const level = isReset ? null : openState.selectedLevel;
       const leaseDuration = !isReset && level >= 8 ? openState.selectedLease : '';
@@ -1049,7 +1048,7 @@
 
       try {
         const basePayload = buildAutonomyRequestPayload({
-          bead: task,
+          task: task,
           action,
           level,
           leaseDuration,
@@ -1063,7 +1062,7 @@
           assertion = auth.assertion;
         }
         const fullPayload = buildAutonomyRequestPayload({
-          bead: task,
+          task: task,
           action,
           level,
           leaseDuration,
@@ -1115,7 +1114,7 @@
     const bindBadgeButton = (btn, skipCtxParse) => {
       if (!btn) return;
       if (!skipCtxParse) {
-        const task = firstText(btn.getAttribute('data-autonomy-bead'));
+        const task = firstText(btn.getAttribute('data-autonomy-task'));
         const rawCtx = btn.getAttribute('data-autonomy-ctx');
         if (task && rawCtx) {
           const parsed = parseTaskAutonomy(rawCtx);
@@ -1126,7 +1125,7 @@
       btn.setAttribute('data-autonomy-bound', '1');
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation?.();
-        const id = firstText(btn.getAttribute('data-autonomy-bead'));
+        const id = firstText(btn.getAttribute('data-autonomy-task'));
         const sec = firstText(btn.getAttribute('data-autonomy-section'));
         if (id) openPopoverFor(id, sec, btn);
       });
@@ -1144,7 +1143,7 @@
 
       const btn = el(doc, 'button', badgeClassName(ctx));
       btn.type = 'button';
-      btn.setAttribute('data-autonomy-bead', id);
+      btn.setAttribute('data-autonomy-task', id);
       btn.setAttribute('data-autonomy-section', firstText(section));
       if (ctx) {
         btn.setAttribute('data-autonomy-ctx', JSON.stringify(ctx));
@@ -1152,7 +1151,7 @@
       btn.setAttribute('aria-haspopup', 'dialog');
       const isOpenHere =
         Boolean(openState) &&
-        openState.bead === id &&
+        openState.task === id &&
         (!openState.section || openState.section === firstText(section));
       btn.setAttribute('aria-expanded', isOpenHere ? 'true' : 'false');
       if (isOpenHere) btn.classList.add('active');
@@ -1208,7 +1207,7 @@
         const btns = allBadgeButtons();
         const metaCache = Object.create(null);
         for (const btn of btns) {
-          const task = firstText(btn.getAttribute('data-autonomy-bead'));
+          const task = firstText(btn.getAttribute('data-autonomy-task'));
           if (!task || !touched.has(task)) continue;
           const taskCtx = tasksByTask[task];
           if (!taskCtx) continue;
@@ -1228,7 +1227,7 @@
         // Refresh read-only task context in place without clobbering user draft
         // selection, lease duration, resume toggle, or active keyboard focus.
         syncPopoverState();
-        const anchor = findAnchorButton(openState.bead, openState.section);
+        const anchor = findAnchorButton(openState.task, openState.section);
         if (anchor) {
           positionPopover(anchor);
         }
@@ -1271,7 +1270,7 @@
       if (isInsideElement(target, popover)) return;
       let cur = target;
       while (cur) {
-        if (typeof cur.getAttribute === 'function' && cur.getAttribute('data-autonomy-bead')) {
+        if (typeof cur.getAttribute === 'function' && cur.getAttribute('data-autonomy-task')) {
           return;
         }
         cur = cur.parentNode;

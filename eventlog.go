@@ -1055,7 +1055,7 @@ func validateEventFilter(f EventFilter) (EventFilter, error) {
 	var out EventFilter
 	out.Task = strings.TrimSpace(f.Task)
 	if out.Task != "" && !taskName.MatchString(out.Task) {
-		return EventFilter{}, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
+		return EventFilter{}, qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey},
 			"task %q is not a valid task id", out.Task)
 	}
 	for _, k := range f.Kinds {
@@ -1063,13 +1063,18 @@ func validateEventFilter(f EventFilter) (EventFilter, error) {
 		if k == "" {
 			continue
 		}
-		k = canonicalWireValue(k)
 		if !eventLogKindFilter.MatchString(k) {
 			return EventFilter{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "kinds"},
 				"kind %q is not a valid event kind (noun.action or noun.*)", k)
 		}
-		if !slices.Contains(out.Kinds, k) {
-			out.Kinds = append(out.Kinds, k)
+		// The log holds kinds from both sides of the rename (issue 434,
+		// B2), so a filter naming either spelling matches both. The SQL
+		// narrowing and the Go matcher both read this list, which is what
+		// keeps them agreeing.
+		for _, spelling := range wireValueSpellings(k) {
+			if !slices.Contains(out.Kinds, spelling) {
+				out.Kinds = append(out.Kinds, spelling)
+			}
 		}
 	}
 	slices.Sort(out.Kinds)

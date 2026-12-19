@@ -18,6 +18,15 @@ import (
 // A site that scrubs or omits one spelling does the same to the other, or a
 // stale value leaks through under the name nobody scrubbed. Nothing is
 // dropped here; that belongs to a later step, and the bd shim to step C.
+//
+// B2's line through this file: BEADS_DIR and BEADS_ACTOR are bd's own
+// environment, not quartermaster spellings of anything, so a writer whose
+// process tree may still run bd — an agent pane, the verifier, the RPC and
+// coordinator and desk builders, the bd subprocess itself, the process
+// environment loadConfig sets — keeps pinning both names until step C takes
+// bd away. What B2 drops is the old name where only quartermaster reads it:
+// the service units and LaunchAgents, which loadConfig covers for any bd
+// they spawn. The TOML writers already named only the current keys.
 const (
 	// envTasksDir is the tasks directory, beside compatEnvTasksDir. Only
 	// loadConfig reads it, and only to decide what the process environment

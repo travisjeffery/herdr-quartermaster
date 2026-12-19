@@ -282,7 +282,7 @@ func recordFrictionInDir(stateRoot string, in FrictionInput) (FrictionRecord, bo
 	task := strings.TrimSpace(in.Task)
 	if task != "" && (len(task) > frictionMaxTaskRunes || !taskName.MatchString(task)) {
 		return FrictionRecord{}, false, &frictionValidationError{
-			Field:   compatTaskKey,
+			Field:   taskKey,
 			Message: fmt.Sprintf("invalid task id %q", in.Task),
 		}
 	}

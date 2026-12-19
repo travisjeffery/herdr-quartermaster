@@ -697,8 +697,8 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 			t.Errorf("ThrottleInterval=%v ExitTimeOut=%v", dict["ThrottleInterval"], dict["ExitTimeOut"])
 		}
 		envVars, _ := dict["EnvironmentVariables"].(map[string]any)
-		if envVars["BEADS_DIR"] != cfg.TasksDir {
-			t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.TasksDir)
+		if envVars["QUARTERMASTER_TASKS_DIR"] != cfg.TasksDir {
+			t.Errorf("QUARTERMASTER_TASKS_DIR = %q, want %q", envVars["QUARTERMASTER_TASKS_DIR"], cfg.TasksDir)
 		}
 		if pathVal, _ := envVars["PATH"].(string); !strings.Contains(pathVal, "/opt/homebrew/bin") || !strings.Contains(pathVal, "/usr/bin") {
 			t.Errorf("PATH = %q", pathVal)
@@ -768,8 +768,8 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 			t.Errorf("Nice = %v", dict["Nice"])
 		}
 		envVars, _ := dict["EnvironmentVariables"].(map[string]any)
-		if envVars["BEADS_DIR"] != cfg.TasksDir {
-			t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.TasksDir)
+		if envVars["QUARTERMASTER_TASKS_DIR"] != cfg.TasksDir {
+			t.Errorf("QUARTERMASTER_TASKS_DIR = %q, want %q", envVars["QUARTERMASTER_TASKS_DIR"], cfg.TasksDir)
 		}
 		if _, hasRunAtLoad := dict["RunAtLoad"]; hasRunAtLoad {
 			t.Errorf("digest plist should not set RunAtLoad")

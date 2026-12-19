@@ -9,6 +9,8 @@ import (
 // not do that on a browser timer. Project only headers from the same last 500
 // device notifications, in the same statement/snapshot. No event bodies,
 // prompts, summaries, evidence, or global sequence numbers go on the wire.
+// Items stored before B2 name the task under the old key, so the projection
+// reads either.
 func taskUpdatesFeed(ctx context.Context, base *cachedInboxBase) (notifyFeedFile, error) {
 	cards := base.cards
 	if cards == nil || (!cards.pgEnabled && cards.pgErr == nil) {
@@ -30,13 +32,13 @@ func taskUpdatesFeed(ctx context.Context, base *cachedInboxBase) (notifyFeedFile
 		}
 	}
 	rows, err := cards.pgRT.appDB.Pool().Query(ctx, `
-		SELECT n.seq, n.env->>'at', n.env->>'event', i->>'bead', i->>'reason'
+		SELECT n.seq, n.env->>'at', n.env->>'event', coalesce(i->>'task', i->>'bead'), i->>'reason'
 		FROM (SELECT seq, payload->'data' AS env FROM qm_core.events
 		      WHERE audiences @> ARRAY['device']::text[] AND kind=ANY($1)
 		      ORDER BY seq DESC LIMIT $2) n
 		CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(n.env->'items')='array'
 		      THEN n.env->'items' ELSE '[]'::jsonb END) i
-		WHERE i->>'bead'=ANY($3) AND i->>'reason' IS NOT NULL
+		WHERE coalesce(i->>'task', i->>'bead')=ANY($3) AND i->>'reason' IS NOT NULL
 		      AND n.env->>'at' IS NOT NULL AND n.env->>'event' IS NOT NULL
 		ORDER BY n.seq`, kinds, notifyFeedMaxEvents, ids)
 	if err != nil {

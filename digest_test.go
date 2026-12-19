@@ -413,7 +413,7 @@ func TestDigestInstall(t *testing.T) {
 		t.Errorf("timer:\n%s", timer)
 	}
 	drop, _ := os.ReadFile(filepath.Join(dir, digestService+".d", toolName+".conf"))
-	if !strings.Contains(string(drop), "Environment=BEADS_DIR=/home/me/src/app/.beads\n") ||
+	if !strings.Contains(string(drop), "Environment=QUARTERMASTER_TASKS_DIR=/home/me/src/app/.beads\n") ||
 		!strings.Contains(string(drop), "Environment=PATH=/opt/mise/qm:/usr/local/bin:/usr/bin:/bin\n") {
 		t.Errorf("drop-in:\n%s", drop)
 	}
@@ -691,7 +691,7 @@ func TestDigestOptInLinearTracking(t *testing.T) {
 			}
 			var parsed struct {
 				InProgress []struct {
-					Task   string `json:"bead"` // compat: phase B (#434)
+					Task   string `json:"task"` // compat: phase B (#434)
 					Linear string `json:"linear"`
 				} `json:"in_progress"`
 			}

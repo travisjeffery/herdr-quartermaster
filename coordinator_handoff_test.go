@@ -249,7 +249,7 @@ func TestCoordinatorHandoffCreatesThenUpdatesOneTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !res.Created || res.Revision != 1 || store.creates != 1 || len(store.tasks) != 1 {
-		t.Fatalf("first handoff: created=%v revision=%d creates=%d beads=%d", res.Created, res.Revision, store.creates, len(store.tasks))
+		t.Fatalf("first handoff: created=%v revision=%d creates=%d task=%d", res.Created, res.Revision, store.creates, len(store.tasks))
 	}
 	b := *store.tasks[res.Task]
 	if b.Status != StatusNeedsMe || !b.HasLabel(labelCoordinatorHandoff) || b.Title != "Coordinator handoff 2026-03-04" {
@@ -321,10 +321,10 @@ func TestCoordinatorHandoffCreatesThenUpdatesOneTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res2.Created || res2.Task != res.Task || res2.Revision != 2 {
-		t.Fatalf("second handoff: created=%v bead=%s revision=%d", res2.Created, res2.Task, res2.Revision)
+		t.Fatalf("second handoff: created=%v task=%s revision=%d", res2.Created, res2.Task, res2.Revision)
 	}
 	if store.creates != 1 || store.updates != 1 || len(store.tasks) != 1 {
-		t.Fatalf("second handoff made tasks: creates=%d updates=%d beads=%d", store.creates, store.updates, len(store.tasks))
+		t.Fatalf("second handoff made tasks: creates=%d updates=%d task=%d", store.creates, store.updates, len(store.tasks))
 	}
 	b = *store.tasks[res.Task]
 	if b.Title != "Coordinator handoff 2026-03-05" || !strings.Contains(b.Description, handoffNotesV2) || strings.Contains(b.Description, "rotate the staging") {

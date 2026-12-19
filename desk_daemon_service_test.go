@@ -160,7 +160,6 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 
 		wantEnv := []string{
 			`"QUARTERMASTER_TASKS_DIR=/home/o'brien/100%% \"work\" \\.beads"`,
-			`"BEADS_DIR=/home/o'brien/100%% \"work\" \\.beads"`,
 			`"QUARTERMASTER_CONFIG_DIR=/tmp/cfg 50%%/dir"`,
 			`QUARTERMASTER_STATE_DIR=/tmp/state$1/dir`,
 			`"PATH=/home/user 100%%/$dir/.local/bin:/opt/pi 2%%/bin:/usr/local/bin:/usr/bin:/bin"`,
@@ -463,7 +462,7 @@ func TestDeskDaemonInstallUninstallLinux(t *testing.T) {
 		if !slices.Equal(dropParsed["Service"]["ExecStart"], []string{"", bin + " desk daemon serve-desk"}) {
 			t.Errorf("drop-in ExecStart = %q", dropParsed["Service"]["ExecStart"])
 		}
-		if !slices.Contains(dropParsed["Service"]["Environment"], "BEADS_DIR="+cfg.TasksDir) {
+		if !slices.Contains(dropParsed["Service"]["Environment"], "QUARTERMASTER_TASKS_DIR="+cfg.TasksDir) {
 			t.Errorf("drop-in Environment missing BEADS_DIR: %q", dropParsed["Service"]["Environment"])
 		}
 		pathJoined := strings.Join(dropParsed["Service"]["Environment"], "\n")
@@ -758,8 +757,8 @@ func TestDeskDaemonInstallUninstallDarwin(t *testing.T) {
 		t.Errorf("ThrottleInterval=%v ExitTimeOut=%v", dict["ThrottleInterval"], dict["ExitTimeOut"])
 	}
 	envVars, _ := dict["EnvironmentVariables"].(map[string]any)
-	if envVars["BEADS_DIR"] != cfg.TasksDir {
-		t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.TasksDir)
+	if envVars["QUARTERMASTER_TASKS_DIR"] != cfg.TasksDir {
+		t.Errorf("QUARTERMASTER_TASKS_DIR = %q, want %q", envVars["QUARTERMASTER_TASKS_DIR"], cfg.TasksDir)
 	}
 	if envVars["QUARTERMASTER_CONFIG_DIR"] != filepath.Join(home, "cfg & 1") {
 		t.Errorf("QUARTERMASTER_CONFIG_DIR = %q", envVars["QUARTERMASTER_CONFIG_DIR"])

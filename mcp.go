@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"io"
 	"io/fs"
 	"net/url"
@@ -17,7 +18,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // MCP 2026-07-28 stdio-only adapter with model-independent functional role
@@ -757,6 +757,15 @@ func buildMCPToolAllowedKeys(defs []mcpToolDef, profile mcpProfile) map[string]m
 		keys := make(map[string]bool, len(props))
 		for k := range props {
 			keys[k] = true
+		}
+		// The schema teaches only the new name (B2), but arguments arrive
+		// normalized onto the old keys and a client holding an earlier
+		// schema still sends them, so the reader allows both.
+		if keys[taskKey] {
+			keys[compatTaskKey] = true
+		}
+		if keys[tasksKey] {
+			keys[compatTasksKey] = true
 		}
 		out[td.Name] = keys
 	}
@@ -1614,7 +1623,7 @@ func (s *mcpServer) execRunList(auditTool, rawTask, rawState, rawKind string, ac
 	}
 	taskFilter := strings.TrimSpace(rawTask)
 	if taskFilter != "" && !taskName.MatchString(taskFilter) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task filter %q", taskFilter)
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey}, "invalid task filter %q", taskFilter)
 	}
 	opts := s.workRunOptions()
 	if opts.TaskScope != "" {
@@ -1939,7 +1948,7 @@ func (s *mcpServer) toolDecisionGet(raw json.RawMessage, keys map[string]json.Ra
 	}
 	_, hasTask := keys[compatTaskKey]
 	if s.profile.TaskScope == "" && !hasTask {
-		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"task\""}, nil
 	}
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
@@ -1949,7 +1958,7 @@ func (s *mcpServer) toolDecisionGet(raw json.RawMessage, keys map[string]json.Ra
 
 func (s *mcpServer) execDecisionGet(auditTool, rawTask string, hasTaskArg bool) (any, *mcpRPCError, error) {
 	if s.profile.TaskScope == "" && !hasTaskArg {
-		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"task\""}, nil
 	}
 
 	targetTask := strings.TrimSpace(rawTask)
@@ -1957,7 +1966,7 @@ func (s *mcpServer) execDecisionGet(auditTool, rawTask string, hasTaskArg bool) 
 		targetTask = s.profile.TaskScope
 	}
 	if !taskName.MatchString(targetTask) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", targetTask)
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey}, "invalid task id %q", targetTask)
 	}
 	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
 		s.journalScopeDenied(s.profile.TaskScope, auditTool, "cross-task decision lookup refused")
@@ -2178,7 +2187,7 @@ func (s *mcpServer) toolObligationList(raw json.RawMessage) (any, *mcpRPCError, 
 func (s *mcpServer) execObligationList(auditTool, rawTask string) (any, *mcpRPCError, error) {
 	taskFilter := strings.TrimSpace(rawTask)
 	if taskFilter != "" && !taskName.MatchString(taskFilter) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", taskFilter)
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey}, "invalid task id %q", taskFilter)
 	}
 	if s.profile.TaskScope != "" {
 		if taskFilter != "" && taskFilter != s.profile.TaskScope {
@@ -2289,7 +2298,7 @@ func (s *mcpServer) toolSignalGet(raw json.RawMessage, keys map[string]json.RawM
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide either \"signal\" (<task>/<name>) or \"name\""}, nil
 	}
 	if hasSignal && (hasName || hasTask) {
-		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "\"signal\" cannot be combined with \"bead\" or \"name\""}, nil
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "\"signal\" cannot be combined with \"task\" or \"name\""}, nil
 	}
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
@@ -2302,7 +2311,7 @@ func (s *mcpServer) execSignalGet(auditTool, rawSignal, rawTask, rawName string,
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide either \"signal\" (<task>/<name>) or \"name\""}, nil
 	}
 	if hasSignal && (hasName || hasTask) {
-		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "\"signal\" cannot be combined with \"bead\" or \"name\""}, nil
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "\"signal\" cannot be combined with \"task\" or \"name\""}, nil
 	}
 
 	var task, name string
@@ -2320,11 +2329,11 @@ func (s *mcpServer) execSignalGet(auditTool, rawSignal, rawTask, rawName string,
 		task = strings.TrimSpace(rawTask)
 		if task == "" {
 			if s.profile.TaskScope == "" {
-				return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+				return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"task\""}, nil
 			}
 			task = s.profile.TaskScope
 		}
-		if err := checkCoordTask(compatTaskKey, task); err != nil {
+		if err := checkCoordTask(taskKey, task); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -2385,7 +2394,7 @@ func (s *mcpServer) toolSignalList(raw json.RawMessage) (any, *mcpRPCError, erro
 func (s *mcpServer) execSignalList(auditTool, rawTask string) (any, *mcpRPCError, error) {
 	taskFilter := strings.TrimSpace(rawTask)
 	if taskFilter != "" {
-		if err := checkCoordTask(compatTaskKey, taskFilter); err != nil {
+		if err := checkCoordTask(taskKey, taskFilter); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -2567,7 +2576,7 @@ func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage
 	}
 	if s.profile.TaskScope == "" {
 		if _, ok := keys[compatTaskKey]; !ok {
-			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"task\""}, nil
 		}
 	}
 	if err := checkMCPArgVersion(in.V); err != nil {
@@ -2579,7 +2588,7 @@ func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage
 		targetTask = s.profile.TaskScope
 	}
 	if !taskName.MatchString(targetTask) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", targetTask)
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey}, "invalid task id %q", targetTask)
 	}
 	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
 		s.journalScopeDenied(s.profile.TaskScope, "qm_ask", "cross-task ask refused")
@@ -2669,7 +2678,7 @@ func (s *mcpServer) toolMilestone(raw json.RawMessage, keys map[string]json.RawM
 		targetTask = s.profile.TaskScope
 	}
 	if !taskName.MatchString(targetTask) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", targetTask)
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey}, "invalid task id %q", targetTask)
 	}
 	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
 		s.journalScopeDenied(s.profile.TaskScope, "qm_milestone", "cross-task milestone refused")
@@ -2767,7 +2776,7 @@ func (s *mcpServer) toolReportFriction(raw json.RawMessage, keys map[string]json
 		targetTask = s.profile.TaskScope
 	}
 	if targetTask != "" && (len(targetTask) > frictionMaxTaskRunes || !taskName.MatchString(targetTask)) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", targetTask)
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey}, "invalid task id %q", targetTask)
 	}
 	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
 		s.journalScopeDenied(s.profile.TaskScope, "qm_report_friction", "cross-task friction report refused")
@@ -3620,7 +3629,7 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 		return nil, rpcErr, nil
 	}
 	if _, ok := keys[compatTaskKey]; !ok {
-		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"task\""}, nil
 	}
 	if _, ok := keys["text"]; !ok {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"text\""}, nil
@@ -3630,7 +3639,7 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 	}
 
 	task := strings.TrimSpace(in.Task)
-	if err := checkCoordTask(compatTaskKey, task); err != nil {
+	if err := checkCoordTask(taskKey, task); err != nil {
 		return nil, nil, err
 	}
 	if _, err := qmpText("text", in.Text, messageMaxTextRunes); err != nil {
@@ -3774,7 +3783,7 @@ func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.Raw
 	}
 	if s.profile.TaskScope == "" {
 		if _, ok := keys[compatTaskKey]; !ok {
-			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"task\""}, nil
 		}
 	}
 	if evRaw, hasEv := keys["evidence"]; hasEv {
@@ -3790,7 +3799,7 @@ func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.Raw
 	if targetTask == "" {
 		targetTask = s.profile.TaskScope
 	}
-	if err := checkCoordTask(compatTaskKey, targetTask); err != nil {
+	if err := checkCoordTask(taskKey, targetTask); err != nil {
 		return nil, nil, err
 	}
 	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
@@ -3888,14 +3897,14 @@ type mcpLeaseWriteEnvelope struct {
 func (s *mcpServer) resolveLeaseWriteTask(toolName, rawTask string, keys map[string]json.RawMessage) (string, *mcpRPCError, error) {
 	if s.profile.TaskScope == "" {
 		if _, ok := keys[compatTaskKey]; !ok {
-			return "", &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
+			return "", &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"task\""}, nil
 		}
 	}
 	targetTask := strings.TrimSpace(rawTask)
 	if targetTask == "" {
 		targetTask = s.profile.TaskScope
 	}
-	if err := checkCoordTask(compatTaskKey, targetTask); err != nil {
+	if err := checkCoordTask(taskKey, targetTask); err != nil {
 		return "", nil, err
 	}
 	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
@@ -4600,10 +4609,10 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 	return out
 }
 
-// addTaskNamesToSchema gives every task property in a closed MCP schema its
-// new name beside the old one, and takes the old name out of required: the
-// server accepts either and still refuses a call that names no task, so a
-// client that validates against the schema may send only the new name.
+// addTaskNamesToSchema writes every task property in a closed MCP schema
+// under its new name alone, required included. The server still accepts the
+// old argument name, because a client may be holding a schema from an
+// earlier build, but it no longer teaches that name to anyone new.
 func addTaskNamesToSchema(schema map[string]any) {
 	if props, ok := schema["properties"].(map[string]any); ok {
 		for _, p := range []compatjson.Pair{{Old: compatTaskKey, New: taskKey}, {Old: compatTasksKey, New: tasksKey}} {
@@ -4611,6 +4620,7 @@ func addTaskNamesToSchema(schema map[string]any) {
 				if _, have := props[p.New]; !have {
 					props[p.New] = v
 				}
+				delete(props, p.Old)
 			}
 		}
 		for _, v := range props {
@@ -4623,8 +4633,15 @@ func addTaskNamesToSchema(schema map[string]any) {
 		addTaskNamesToSchema(items)
 	}
 	if req, ok := schema["required"].([]string); ok {
-		schema["required"] = slices.DeleteFunc(slices.Clone(req), func(k string) bool {
-			return k == compatTaskKey || k == compatTasksKey
-		})
+		out := slices.Clone(req)
+		for i, k := range out {
+			switch k {
+			case compatTaskKey:
+				out[i] = taskKey
+			case compatTasksKey:
+				out[i] = tasksKey
+			}
+		}
+		schema["required"] = out
 	}
 }

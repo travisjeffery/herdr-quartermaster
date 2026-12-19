@@ -1,10 +1,18 @@
 // Code generated for GitHub issue 434, step B1. DO NOT EDIT by hand
 // beyond adding or removing a type: every type here writes its renamed
-// JSON keys under both names and reads either (see internal/compatjson).
+// JSON keys under the new name alone and reads either (see internal/compatjson).
 
 package store
 
 import "github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
+
+// The keys writers use since B2, for the field names an error or a
+// changed-field list carries. The old pair in compat_names.go is what a
+// reader still accepts.
+const (
+	taskKey  = "task"
+	tasksKey = "tasks"
+)
 
 func (v Actor) MarshalJSON() ([]byte, error) {
 	type plain Actor

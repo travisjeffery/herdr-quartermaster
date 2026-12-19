@@ -371,7 +371,7 @@ func TestSnoozeCLIDurationExpiryWakeAndClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	var listed []struct {
-		Task   string    `json:"bead"` // compat: phase B (#434)
+		Task   string    `json:"task"` // compat: phase B (#434)
 		Until  time.Time `json:"until"`
 		Reason string    `json:"reason"`
 	}
@@ -543,7 +543,7 @@ func TestContextSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.
 			NeedsYouParked int `json:"needs_you_parked"`
 		} `json:"summary"`
 		Threads []struct {
-			Task         string     `json:"bead"` // compat: phase B (#434)
+			Task         string     `json:"task"` // compat: phase B (#434)
 			Group        string     `json:"group"`
 			Parked       bool       `json:"parked"`
 			ParkedReason string     `json:"parked_reason"`

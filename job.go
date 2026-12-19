@@ -24,9 +24,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Durable true-async job queue for coordinator requests (docs/design/coordinator-api.md).
@@ -970,10 +970,8 @@ func formatQMStatus(s QMStatus) string {
 	fmt.Fprintf(&b, "req=%s\n", qmStatusToken(s.Req))
 	fmt.Fprintf(&b, "state=%s\n", qmStatusToken(s.State))
 	fmt.Fprintf(&b, taskKVLine, qmStatusToken(s.Task))
-	fmt.Fprintf(&b, compatTaskKVLine, qmStatusToken(s.Task))
 	if s.TaskStatus != "" {
 		fmt.Fprintf(&b, "%s%s\n", taskStatusKV, qmStatusToken(s.TaskStatus))
-		fmt.Fprintf(&b, compatTaskStatusKVLine, qmStatusToken(s.TaskStatus))
 	}
 	if s.PR != "" {
 		fmt.Fprintf(&b, "pr=%s\n", qmStatusToken(s.PR))
@@ -3686,11 +3684,9 @@ func jobStatusCmd(args []string, clock func() time.Time, w io.Writer) error {
 	}
 	if v.Task != "" {
 		fmt.Fprintf(w, taskKVLine, v.Task)
-		fmt.Fprintf(w, compatTaskKVLine, v.Task)
 	}
 	if v.TaskStatus != "" {
 		fmt.Fprintf(w, "%s%s\n", taskStatusKV, v.TaskStatus)
-		fmt.Fprintf(w, compatTaskStatusKVLine, v.TaskStatus)
 	}
 	if v.Age != "" {
 		fmt.Fprintf(w, "age=%s\n", v.Age)
@@ -3906,7 +3902,7 @@ func canonicalJSON(v any) ([]byte, error) {
 	}
 	// Digests name content, so they must not move when a build starts
 	// writing a key under two names (issue 434, B1): hash the old view.
-	b = compatjson.OldView(b)
+	b = compatjson.OldViewOf(b, v)
 	var raw any
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err

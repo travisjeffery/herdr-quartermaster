@@ -5,11 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // MarshalNoEscape encodes v as compact JSON without HTML escaping (<, >, &).
@@ -31,8 +31,9 @@ func CanonicalJSON(v any) ([]byte, error) {
 		return nil, err
 	}
 	// Digests name content, so they must not move when a build starts
-	// writing a key under two names (issue 434, B1): hash the old view.
-	raw = compatjson.OldView(raw)
+	// writing a key under two names, or only the new one (issue 434, B1/B2):
+	// hash the old view of v's type.
+	raw = compatjson.OldViewOf(raw, v)
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var parsed any

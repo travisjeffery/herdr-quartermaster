@@ -70,8 +70,8 @@ for i in range(150):
 session.write_text(''.join(json.dumps(e) + '\n' for e in entries))
 args = ['--mode', 'rpc', '--model', o.model, '--no-tools', '--no-mcp', '--no-skills', '--no-approve',
         '-e', str(Path('pi/quartermaster.ts').resolve()), '--quartermaster-control', str(state / 'pi' / 'control' / 'demo-view.sock')]
-(worker / 'worker.json').write_text(json.dumps(dict(bead='demo-view', cwd=str(checkout), branch='fixture', args=args)))
-(worker / 'status.json').write_text(json.dumps(dict(bead='demo-view', phase='stopped', session_id='demo-view', session_file=str(session))))
+(worker / 'worker.json').write_text(json.dumps(dict(task='demo-view', cwd=str(checkout), branch='fixture', args=args)))
+(worker / 'status.json').write_text(json.dumps(dict(task='demo-view', phase='stopped', session_id='demo-view', session_file=str(session))))
 (worker / 'parked').write_text('fixture barrier\n')
 
 

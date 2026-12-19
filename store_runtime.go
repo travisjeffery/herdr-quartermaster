@@ -22,6 +22,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
@@ -614,6 +615,11 @@ func storeConvert[Dst any](src any) (Dst, error) {
 	if err != nil {
 		return dst, err
 	}
+	// A strict type (Plan) has no UnmarshalJSON, so it reads only its old
+	// tags; B1's doubled keys hid that, and a B2 writer names the task once.
+	// Normalizing first is what every other strict reader does, and a type
+	// with its own unmarshaler accepts the old keys anyway.
+	b, _ = compatjson.Normalize(b, &dst)
 	if err := json.Unmarshal(b, &dst); err != nil {
 		return dst, err
 	}
@@ -790,7 +796,9 @@ func (rt *pgRuntime) readEventSnapshotMatching(ctx context.Context, minSeq int64
 	)
 	if f.Task != "" {
 		args = append(args, f.Task)
-		conds = append(conds, fmt.Sprintf("payload->'subject'->>'bead' = $%d", len(args)+1))
+		// Payloads written before B2 name the subject under the old key
+		// (or both), so the narrowing reads either, the new one first.
+		conds = append(conds, fmt.Sprintf("coalesce(payload->'subject'->>'task', payload->'subject'->>'bead') = $%d", len(args)+1))
 	}
 	if len(f.Kinds) > 0 {
 		var exact, prefixes []string

@@ -70,7 +70,7 @@ func TestLeaseConcurrentAcquire(t *testing.T) {
 				start.Wait()
 				var out bytes.Buffer
 				e := coordCmdEnv{Cfg: defaultConfig(), Watch: ct.watch, Getenv: func(string) string { return "" }, Stdout: &out}
-				err := leaseCmd(e, []string{"acquire", resource, "--bead", task, "--ttl", "45m", "--purpose", "Stack apply, stage 1.", "--json"})
+				err := leaseCmd(e, []string{"acquire", resource, "--task", task, "--ttl", "45m", "--purpose", "Stack apply, stage 1.", "--json"})
 				results <- result{task, out.String(), exitCodeOf(err)}
 			}()
 		}
@@ -97,7 +97,7 @@ func TestLeaseConcurrentAcquire(t *testing.T) {
 		}
 		e := env.Error
 		holder, _ := e.Details["holder"].(map[string]any)
-		if e.Code != qmpLeaseHeld || !e.Retryable || holder["bead"] != winner.task || e.Details["lease"] != held.ID ||
+		if e.Code != qmpLeaseHeld || !e.Retryable || holder["task"] != winner.task || e.Details["lease"] != held.ID ||
 			e.Details["expires_at"] != held.ExpiresAt.UTC().Format(time.RFC3339) || e.Details["purpose"] != "Stack apply, stage 1." ||
 			!strings.Contains(e.Message, winner.task) || !strings.Contains(e.Message, held.ExpiresAt.UTC().Format(time.RFC3339)) {
 			t.Fatalf("round %d: lease_held = %+v, holder %+v", round, e, held)
@@ -253,7 +253,7 @@ func TestLeaseHolderClosedReleasedAndWaiterWoken(t *testing.T) {
 	if _, code := run("task-b", "release", next.ID); code != 0 {
 		t.Fatal(code)
 	}
-	if _, code := run("task-a", "acquire", "iac:x", "--bead", "task-a"); code != 0 {
+	if _, code := run("task-a", "acquire", "iac:x", "--task", "task-a"); code != 0 {
 		t.Fatal(code)
 	}
 	if _, code := run("task-b", "acquire", "iac:x", "--wait"); code != qmpExitConflict {
@@ -344,7 +344,7 @@ func TestLeaseHolderLiveness(t *testing.T) {
 	}
 
 	// A holder task that does not exist.
-	ct.as("").ok(nil, "lease", "acquire", "iac:z", "--bead", "task-ghost")
+	ct.as("").ok(nil, "lease", "acquire", "iac:z", "--task", "task-ghost")
 	ct.leaseTick(ct.tickPassOf())
 	if l, _ = showLease("iac:z"); l.State != leaseReleased || l.EndReason != leaseEndHolderMissing {
 		t.Fatalf("missing holder: %+v", l)
@@ -376,7 +376,7 @@ func TestLeaseRenewReleaseShow(t *testing.T) {
 	}
 	ct.as("task-b").fails(qmpNotAuthorized, "lease", "renew", l.ID)
 	ct.as("task-b").fails(qmpNotAuthorized, "lease", "release", l.ID)
-	ct.as("task-a").fails(qmpNotAuthorized, "lease", "release", l.ID, "--bead", "task-b")
+	ct.as("task-a").fails(qmpNotAuthorized, "lease", "release", l.ID, "--task", "task-b")
 	ct.as("task-a").fails(qmpInvalidRequest, "lease", "renew", l.ID, "--ttl", "48h")
 	ct.as("task-a").fails(qmpInvalidRequest, "lease", "acquire", "IAC:Bad")
 	ct.as("task-a").fails(qmpInvalidRequest, "lease", "acquire", "iac:x", "--ttl", "10s")
@@ -424,7 +424,7 @@ func TestLeaseRenewReleaseShow(t *testing.T) {
 	}
 
 	// A worker holds only for its own task.
-	ct.as("task-a").fails(qmpNotAuthorized, "lease", "acquire", "iac:x", "--bead", "task-b")
+	ct.as("task-a").fails(qmpNotAuthorized, "lease", "acquire", "iac:x", "--task", "task-b")
 	ct.as("").fails(qmpInvalidRequest, "lease", "acquire", "iac:x")
 }
 
@@ -452,10 +452,10 @@ func TestLeaseAcquireIdempotent(t *testing.T) {
 func TestLeaseCommandRegistered(t *testing.T) {
 	cmdRegistryConfig(t)
 	t.Setenv("QUARTERMASTER_BEAD", "")
-	if err := run([]string{"lease", "acquire", "iac:x", "--bead", "task-a"}); err != nil {
+	if err := run([]string{"lease", "acquire", "iac:x", "--task", "task-a"}); err != nil {
 		t.Fatal(err)
 	}
-	err := run([]string{"lease", "acquire", "iac:x", "--bead", "task-b"})
+	err := run([]string{"lease", "acquire", "iac:x", "--task", "task-b"})
 	if exitCodeOf(err) != qmpExitConflict || !strings.Contains(err.Error(), "held by task-a") {
 		t.Fatalf("second acquire = %v (exit %d)", err, exitCodeOf(err))
 	}
@@ -632,7 +632,7 @@ func TestLeaseKeyedRepeatAfterRelease(t *testing.T) {
 func TestLeaseHolderNeverSeen(t *testing.T) {
 	ct := newCoordTest(t)
 	var l leaseResult
-	ct.as("").ok(&l, "lease", "acquire", "iac:x", "--bead", "task-c", "--ttl", "3h")
+	ct.as("").ok(&l, "lease", "acquire", "iac:x", "--task", "task-c", "--ttl", "3h")
 	if l.HolderSeenAt != nil {
 		t.Fatalf("seen at a coordinator's acquire: %+v", l)
 	}

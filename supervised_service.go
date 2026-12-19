@@ -463,7 +463,7 @@ Environment: the server, and a worker it resumes when you answer it from
 /desk, runs with the service's environment, not your shell's. install
 records a PATH that finds quartermaster, the agent CLIs, bd, gh, herdr, git,
 tailscale and mise shims as they resolve now, plus the tasks directory
-(QUARTERMASTER_TASKS_DIR, and BEADS_DIR for bd), QUARTERMASTER_CONFIG_DIR,
+(QUARTERMASTER_TASKS_DIR), QUARTERMASTER_CONFIG_DIR,
 QUARTERMASTER_STATE_DIR and QUARTERMASTER_STORE when set. Run install again
 to refresh it; put anything else the service
 needs in a drop-in beside quartermaster.conf.
@@ -491,7 +491,7 @@ Environment: the ticker, and every worker it starts, runs with the service's
 environment, not that of the shell or herdr server that used to start it.
 install records a PATH that finds quartermaster, the agent CLIs, bd, gh,
 herdr, git, tailscale and mise shims as they resolve now, plus the tasks
-directory (QUARTERMASTER_TASKS_DIR, and BEADS_DIR for bd),
+directory (QUARTERMASTER_TASKS_DIR),
 QUARTERMASTER_CONFIG_DIR, QUARTERMASTER_STATE_DIR and QUARTERMASTER_STORE
 when set. Nothing else your shell exports is carried over. Run install
 again to refresh it, which restarts the ticker; put anything else workers

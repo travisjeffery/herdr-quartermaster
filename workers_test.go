@@ -145,7 +145,7 @@ func TestDispatchHeadlessClaudeWorker(t *testing.T) {
 	if l.Args[0] != "-p" || !slices.Contains(l.Args, "stream-json") || !slices.Contains(l.Args, "--verbose") || slices.Contains(l.Args, "--resume") {
 		t.Fatalf("args = %q", l.Args)
 	}
-	if !strings.Contains(l.Env, "QUARTERMASTER_BEAD='hw-1'") || !strings.Contains(l.Prompt, "hw-1") {
+	if !strings.Contains(l.Env, "QUARTERMASTER_TASK='hw-1'") || !strings.Contains(l.Prompt, "hw-1") {
 		t.Fatalf("env %q / prompt missing the task", l.Env)
 	}
 	wt := l.Cwd
@@ -480,7 +480,7 @@ func TestHeadlessEnvStripsDispatcherContext(t *testing.T) {
 	got := headlessEnv([]string{
 		"PATH=/bin", "HOME=/home/u",
 		"HERDR_ENV=1", "HERDR_PANE_ID=wRA:p1", "HERDR_WORKSPACE_ID=wRA", "HERDR_TAB_ID=wRA:t1", "HERDR_SOCKET_PATH=/s", "HERDR_SESSION=x",
-		"QUARTERMASTER_BEAD=someone-else", "QUARTERMASTER_ROLE=reviewer", "QUARTERMASTER_EXEC_SOCKET=/x",
+		"QUARTERMASTER_TASK=someone-else", "QUARTERMASTER_ROLE=reviewer", "QUARTERMASTER_EXEC_SOCKET=/x",
 		"QUARTERMASTER_STATE_DIR=/state", "QUARTERMASTER_CONFIG_DIR=/cfg",
 		"CLAUDECODE=1", "CLAUDE_CODE_ENTRYPOINT=cli", "CLAUDE_CODE_USE_BEDROCK=1",
 	})
@@ -509,7 +509,7 @@ func TestStartHeadlessProcessEnvironment(t *testing.T) {
 	if err := os.MkdirAll(workersDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pid, err := startHeadlessProcess(headlessLaunch{Name: "env-1", Cwd: t.TempDir(), Env: "export QUARTERMASTER_BEAD='env-1'", Args: []string{"-p"}, Prompt: "the brief", Log: workerLogPath("env-1")})
+	pid, err := startHeadlessProcess(headlessLaunch{Name: "env-1", Cwd: t.TempDir(), Env: "export QUARTERMASTER_TASK='env-1'", Args: []string{"-p"}, Prompt: "the brief", Log: workerLogPath("env-1")})
 	if err != nil || pid <= 0 {
 		t.Fatalf("start = %d, %v", pid, err)
 	}
@@ -523,12 +523,12 @@ func TestStartHeadlessProcessEnvironment(t *testing.T) {
 	if env == "" {
 		t.Fatal("the stand-in never ran")
 	}
-	for _, bad := range []string{"HERDR_ENV=", "HERDR_PANE_ID=", "HERDR_SOCKET_PATH=", "QUARTERMASTER_BEAD=dispatcher-task"} {
+	for _, bad := range []string{"HERDR_ENV=", "HERDR_PANE_ID=", "HERDR_SOCKET_PATH=", "QUARTERMASTER_TASK=dispatcher-task"} {
 		if strings.Contains(env, bad) {
 			t.Errorf("worker inherited %s", bad)
 		}
 	}
-	for _, want := range []string{"QUARTERMASTER_BEAD=env-1", "QUARTERMASTER_WORKER_MODE=headless"} {
+	for _, want := range []string{"QUARTERMASTER_TASK=env-1", "QUARTERMASTER_WORKER_MODE=headless"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("worker env lacks %s", want)
 		}
@@ -544,7 +544,7 @@ func TestActivityEmitHeadlessWorkerClaimsNoPane(t *testing.T) {
 	emit := func(mode string) {
 		env := activityEmitEnv{
 			Getenv: func(k string) string {
-				return map[string]string{"QUARTERMASTER_BEAD": "hp-1", "HERDR_PANE_ID": "wRA:p1", workerModeEnv: mode}[k]
+				return map[string]string{"QUARTERMASTER_TASK": "hp-1", "HERDR_PANE_ID": "wRA:p1", workerModeEnv: mode}[k]
 			},
 			Record: func(_ context.Context, ev ActivityEvent) (ActivityEvent, error) { got = ev; return ev, nil },
 		}
@@ -682,7 +682,7 @@ func TestPromptHeadlessWorker(t *testing.T) {
 		t.Fatalf("launches = %d", len(*launches))
 	}
 	l := (*launches)[0]
-	if l.Prompt != "carry on" || !slices.Equal(l.Args[:5], []string{"-p", "--model", "opus", "--resume", "sess-7"}) || !strings.Contains(l.Env, "QUARTERMASTER_BEAD='ph-stop'") {
+	if l.Prompt != "carry on" || !slices.Equal(l.Args[:5], []string{"-p", "--model", "opus", "--resume", "sess-7"}) || !strings.Contains(l.Env, "QUARTERMASTER_TASK='ph-stop'") {
 		t.Fatalf("launch = %+v", l)
 	}
 	if rec, _ := loadWorkerSession("ph-stop"); !rec.running() || rec.SessionID != "sess-7" {
@@ -986,7 +986,7 @@ func TestPromptHeadlessWorkerRotatesPastBudget(t *testing.T) {
 	if slices.Contains(l.Args, "--resume") || !slices.Equal(l.Args[:3], []string{"-p", "--model", "opus"}) {
 		t.Fatalf("a rotation resumed the old session: %q", l.Args)
 	}
-	if l.Cwd != wt || !strings.Contains(l.Env, "QUARTERMASTER_BEAD='fc-1'") || !strings.Contains(l.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000") {
+	if l.Cwd != wt || !strings.Contains(l.Env, "QUARTERMASTER_TASK='fc-1'") || !strings.Contains(l.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000") {
 		t.Fatalf("launch cwd %q env %q", l.Cwd, l.Env)
 	}
 	for _, want := range []string{"fc-1", "Shift Handoff (Shift #1", "PROGRESS-MARKER: pushed the fix", "tj/long-task", "tests pass", "CI failed: go vet", "context budget: the previous session reached 260000 tokens (budget 200000)"} {

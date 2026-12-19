@@ -374,7 +374,7 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 	if err := checkLeaseResource(req.Resource); err != nil {
 		return leaseResult{}, err
 	}
-	if err := checkCoordTask(compatTaskKey, req.Task); err != nil {
+	if err := checkCoordTask(taskKey, req.Task); err != nil {
 		return leaseResult{}, err
 	}
 	if req.TTLSeconds == 0 {
@@ -577,7 +577,7 @@ func releaseLease(id, task string, by *qmpActor, now time.Time) (leaseResult, er
 	if err := checkLeaseID(id); err != nil {
 		return leaseResult{}, err
 	}
-	if err := checkCoordTask(compatTaskKey, task); err != nil {
+	if err := checkCoordTask(taskKey, task); err != nil {
 		return leaseResult{}, err
 	}
 	if now.IsZero() {
@@ -650,7 +650,7 @@ func renewLease(id, task string, ttl time.Duration, by *qmpActor, now time.Time)
 	if err := checkLeaseID(id); err != nil {
 		return leaseResult{}, err
 	}
-	if err := checkCoordTask(compatTaskKey, task); err != nil {
+	if err := checkCoordTask(taskKey, task); err != nil {
 		return leaseResult{}, err
 	}
 	if ttl != 0 {

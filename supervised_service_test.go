@@ -189,7 +189,6 @@ func TestSupervisedServiceInstallUninstallLinux(t *testing.T) {
 			// tailscale on PATH.
 			wantEnv := []string{
 				"QUARTERMASTER_TASKS_DIR=" + cfg.TasksDir,
-				"BEADS_DIR=" + cfg.TasksDir,
 				"PATH=" + strings.Join([]string{filepath.Dir(bin), "/opt/pi/bin", "/opt/claude/bin", "/opt/ts/bin", "/usr/local/bin", "/usr/bin", "/bin"}, ":"),
 			}
 			if !slices.Equal(drop["Environment"], wantEnv) {
@@ -350,7 +349,7 @@ func TestSupervisedServiceInstallUninstallDarwin(t *testing.T) {
 				t.Errorf("Label, RunAtLoad, ExitTimeOut = %v, %v, %v", plist["Label"], plist["RunAtLoad"], plist["ExitTimeOut"])
 			}
 			env, _ := plist["EnvironmentVariables"].(map[string]any)
-			if env["BEADS_DIR"] != cfg.TasksDir || env["QUARTERMASTER_STATE_DIR"] != "/tmp/qm state" || !strings.Contains(fmt.Sprint(env["PATH"]), "/opt/claude/bin") {
+			if env["QUARTERMASTER_TASKS_DIR"] != cfg.TasksDir || env["QUARTERMASTER_STATE_DIR"] != "/tmp/qm state" || !strings.Contains(fmt.Sprint(env["PATH"]), "/opt/claude/bin") {
 				t.Errorf("EnvironmentVariables = %v", env)
 			}
 			if _, marked := env[tapSupervisedEnv]; marked != (tc.svc.cmd == "tap") {
