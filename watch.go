@@ -1613,7 +1613,7 @@ func notifyWatchExpired(env WatchEnv, w Watch, now time.Time) {
 		Kind:    EventWatchExpired,
 		Summary: fmt.Sprintf("watch [%s] expired (%s): %s", w.ID, w.Label, w.Evidence),
 		At:      now,
-		Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: w.Task, Key: w.ID},
+		Clears:  &InboxCondition{Kind: eventTaskClosed, Task: w.Task, Key: w.ID},
 	}); err != nil {
 		env.logf("watch inbox %s: %v", w.Task, err)
 	}
@@ -1668,7 +1668,7 @@ func notifyWatchTriggered(env WatchEnv, w Watch, b Task, hasTask bool, agents ma
 		Kind:    EventWatchTriggered,
 		Summary: summary,
 		At:      now,
-		Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: w.Task, Key: w.ID},
+		Clears:  &InboxCondition{Kind: eventTaskClosed, Task: w.Task, Key: w.ID},
 	}); err != nil {
 		env.logf("watch inbox %s: %v", w.Task, err)
 	}

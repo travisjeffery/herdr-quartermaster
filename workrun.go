@@ -1115,7 +1115,7 @@ func validateWorkRunOptions(opts *WorkRunOptions) error {
 			"unknown projection mode %q (want local, minimal, or agent)", opts.Projection)
 	}
 	if opts.TaskScope != "" && !taskName.MatchString(opts.TaskScope) {
-		return qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskScope},
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": taskScopeCode},
 			"invalid task scope %q", opts.TaskScope)
 	}
 	if opts.InboxURL != "" {
@@ -1136,7 +1136,7 @@ func validateWorkRunListFilter(f WorkRunListFilter) error {
 			"invalid run state filter %q", f.State)
 	}
 	if f.Task != "" && !taskName.MatchString(f.Task) {
-		return qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
+		return qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey},
 			"invalid task filter %q", f.Task)
 	}
 	if f.Limit < 0 {
@@ -1440,7 +1440,7 @@ func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, o
 			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_goal", "spec.json goal is empty")
 		}
 		if spec.Task != "" && !taskName.MatchString(spec.Task) {
-			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, compatInvalidSpecTask, "spec.json task id is invalid")
+			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, invalidSpecTaskCode, "spec.json task id is invalid")
 		}
 		if spec.Key != "" && (!delegationKeyRE.MatchString(spec.Key) || strings.Contains(spec.Key, "..")) {
 			return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_key", "spec.json idempotency key is invalid")
@@ -1528,7 +1528,7 @@ func readDelegationRunStrict(stateRoot string, ref WorkRunRef, lineage string, o
 		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_goal", "spec.json goal is empty")
 	}
 	if spec.Task != "" && !taskName.MatchString(spec.Task) {
-		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, compatInvalidSpecTask, "spec.json task id is invalid")
+		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, invalidSpecTaskCode, "spec.json task id is invalid")
 	}
 	if spec.Key != "" && (!delegationKeyRE.MatchString(spec.Key) || strings.Contains(spec.Key, "..")) {
 		return WorkRunEnvelope{}, newWorkCorruptError(WorkRunStoreDelegations, ref.CanonicalID, ref.NativeID, "spec.json", 0, "invalid_spec_key", "spec.json idempotency key is invalid")
@@ -2387,11 +2387,11 @@ func jobEffectKind(verb string) string {
 	case JobVerbDispatch:
 		return "worker.dispatch"
 	case JobVerbClose:
-		return compatOpTaskClose
+		return opTaskClose
 	case JobVerbHold:
-		return compatOpTaskHold
+		return opTaskHold
 	case JobVerbResume:
-		return compatOpTaskResume
+		return opTaskResume
 	case JobVerbStop:
 		return "worker.stop"
 	case JobVerbAnswer:

@@ -377,7 +377,7 @@ func TestLinearDisabledAcrossCallSites(t *testing.T) {
 			var doc struct {
 				Linear  any `json:"linear"`
 				Threads []struct {
-					Task   string `json:"bead"` // compat: phase B (#434)
+					Task   string `json:"task"` // compat: phase B (#434)
 					State  string `json:"state"`
 					Linear string `json:"linear"`
 				} `json:"threads"`

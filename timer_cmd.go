@@ -121,14 +121,14 @@ func timerResolveTask(flagTask string, a qmpActor, getenv func(string) string) (
 		task = own
 	}
 	if task == "" {
-		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey},
 			"name the task with --task <id> (a worker's own task is the default)")
 	}
-	if err := checkCoordTask(compatTaskKey, task); err != nil {
+	if err := checkCoordTask(taskKey, task); err != nil {
 		return "", err
 	}
 	if own != "" && task != own {
-		return "", qmpErr(qmpNotAuthorized, map[string]any{compatTaskKey: task, compatScopeOwnTask: own},
+		return "", qmpErr(qmpNotAuthorized, map[string]any{taskKey: task, ownTaskScope: own},
 			"a worker may add a timer only for its own task (%s), not for %s", own, task)
 	}
 	return task, nil

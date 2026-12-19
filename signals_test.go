@@ -322,7 +322,7 @@ func TestSignalWaitThroughTicker(t *testing.T) {
 	ce.Getenv = func(string) string { return "" }
 	var out bytes.Buffer
 	ce.Stdout = &out
-	if err := signalCmd(ce, []string{"emit", "deploy", "verified", "--bead", "task-a", "--json"}); err != nil {
+	if err := signalCmd(ce, []string{"emit", "deploy", "verified", "--task", "task-a", "--json"}); err != nil {
 		t.Fatal(err)
 	}
 	var sig signalRecord
@@ -385,9 +385,9 @@ func TestSignalEmitGetList(t *testing.T) {
 	if strings.Join(addrs, " ") != "task-a/deploy=verified task-a/pr=merged task-c/apply=done" {
 		t.Fatalf("list = %q", addrs)
 	}
-	ct.ok(&list, "signal", "list", "--bead", "task-c")
+	ct.ok(&list, "signal", "list", "--task", "task-c")
 	if len(list.Signals) != 1 {
-		t.Fatalf("list --bead = %+v", list)
+		t.Fatalf("list --task = %+v", list)
 	}
 	out, code, _ := ct.run("signal", "get", "task-a/deploy")
 	if code != 0 || !strings.HasPrefix(out, "task-a/deploy = verified  seq 2  asserted by worker task-a") {
@@ -402,10 +402,10 @@ func TestSignalEmitGetList(t *testing.T) {
 	ct.fails(qmpInvalidRequest, "signal", "emit", "deploy", "verified", "--evidence", "file:///etc/passwd")
 	ct.fails(qmpInvalidRequest, "signal", "emit", "deploy", "verified", "--evidence", "commit:xyz")
 	ct.fails(qmpInvalidRequest, "signal", "emit", "deploy", "verified", "--note", "a\x00b")
-	ct.fails(qmpInvalidRequest, "signal", "emit", "deploy", "verified", "--bead", "../etc")
+	ct.fails(qmpInvalidRequest, "signal", "emit", "deploy", "verified", "--task", "../etc")
 	ct.fails(qmpInvalidRequest, "signal", "frob")
-	notMine := ct.as("task-a").fails(qmpNotAuthorized, "signal", "emit", "deploy", "verified", "--bead", "task-b")
-	if notMine.Details["own_bead"] != "task-a" {
+	notMine := ct.as("task-a").fails(qmpNotAuthorized, "signal", "emit", "deploy", "verified", "--task", "task-b")
+	if notMine.Details["own_task"] != "task-a" {
 		t.Fatalf("not_authorized = %+v", notMine)
 	}
 	ct.as("").fails(qmpInvalidRequest, "signal", "emit", "deploy", "verified")
@@ -505,7 +505,7 @@ func TestSignalStorePrivateAndTolerant(t *testing.T) {
 func TestSignalCommandRegistered(t *testing.T) {
 	cmdRegistryConfig(t)
 	t.Setenv("QUARTERMASTER_BEAD", "")
-	if err := run([]string{"signal", "emit", "deploy", "verified", "--bead", "task-a"}); err != nil {
+	if err := run([]string{"signal", "emit", "deploy", "verified", "--task", "task-a"}); err != nil {
 		t.Fatal(err)
 	}
 	if s, err := latestSignal("task-a", "deploy"); err != nil || s == nil || s.Value != "verified" {
@@ -516,7 +516,7 @@ func TestSignalCommandRegistered(t *testing.T) {
 		t.Fatalf("get missing = %v (exit %d)", err, exitCodeOf(err))
 	}
 	t.Setenv("QUARTERMASTER_BEAD", "task-b")
-	if err := run([]string{"signal", "emit", "deploy", "verified", "--bead", "task-a"}); exitCodeOf(err) != qmpExitNotPermitted {
+	if err := run([]string{"signal", "emit", "deploy", "verified", "--task", "task-a"}); exitCodeOf(err) != qmpExitNotPermitted {
 		t.Fatalf("a worker emitting for another task = %v", err)
 	}
 }
@@ -557,17 +557,17 @@ func TestSignalRewaitWaitsFromNow(t *testing.T) {
 // own task; the operator outside a worker acts for any.
 func TestSignalOwnTaskDespiteOperatorClaim(t *testing.T) {
 	ct := newCoordTest(t)
-	e := ct.as("task-a").fails(qmpNotAuthorized, "signal", "emit", "deploy", "verified", "--bead", "task-b", "--by", "human")
-	if e.Details["own_bead"] != "task-a" {
+	e := ct.as("task-a").fails(qmpNotAuthorized, "signal", "emit", "deploy", "verified", "--task", "task-b", "--by", "human")
+	if e.Details["own_task"] != "task-a" {
 		t.Fatalf("refusal = %+v", e)
 	}
-	ct.as("task-a").fails(qmpNotAuthorized, "lease", "acquire", "iac:x", "--bead", "task-b", "--by", "human")
+	ct.as("task-a").fails(qmpNotAuthorized, "lease", "acquire", "iac:x", "--task", "task-b", "--by", "human")
 	var s signalOut
 	ct.as("task-a").ok(&s, "signal", "emit", "deploy", "verified", "--by", "human")
 	if s.Task != "task-a" || s.By.Kind != qmpKindOperator {
 		t.Fatalf("operator claim in a worker = %+v", s)
 	}
-	ct.as("").ok(&s, "signal", "emit", "deploy", "verified", "--bead", "task-b", "--by", "human")
+	ct.as("").ok(&s, "signal", "emit", "deploy", "verified", "--task", "task-b", "--by", "human")
 	if s.Task != "task-b" {
 		t.Fatalf("operator = %+v", s)
 	}

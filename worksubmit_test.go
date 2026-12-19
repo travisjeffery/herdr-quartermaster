@@ -1452,9 +1452,11 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 
 	decodeStrict := func(raw []byte, dst any) {
 		t.Helper()
-		// A prior binary ignores the new names step B1 writes beside the
-		// old ones; everything else must be exactly its schema.
-		dec := json.NewDecoder(bytes.NewReader(compatjson.OldView(raw)))
+		// The prior binary is a B1 build: it reads a task under either
+		// name, which is what normalizing onto these structs' old tags
+		// stands in for here. Everything else must be exactly its schema,
+		// so B2 may drop the old keys but may not add a field it refuses.
+		dec := json.NewDecoder(bytes.NewReader(compatjson.OldViewOf(raw, dst)))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(dst); err != nil {
 			t.Fatalf("prior-binary strict decode failed for %s: %v", string(raw), err)
@@ -1520,7 +1522,7 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 		t.Fatalf("prior stepJob(STATUS): %v", err)
 	}
 	if stepped.State != JobStateDone || stepped.Task != "work-0200" {
-		t.Fatalf("stepped STATUS job = (state=%q bead=%q), want done/work-0200", stepped.State, stepped.Task)
+		t.Fatalf("stepped STATUS job = (state=%q task=%q), want done/work-0200", stepped.State, stepped.Task)
 	}
 
 	// 5. Prior strict unified projector reads all 7 pre-existing + 4 newly written runs with ZERO diagnostics!

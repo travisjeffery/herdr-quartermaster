@@ -2,86 +2,116 @@ package main
 
 import (
 	"flag"
-	"fmt"
 	"strings"
 )
 
-// New names for a task, step B1 of GitHub issue 434. Each stands beside the
-// old name in compat_names.go: flags and environment variables are accepted
-// under both, JSON is written under both and read from either (see
-// internal/compatjson), and key=value output prints both.
+// Names for a task after step B2 of GitHub issue 434. Writers use only these:
+// JSON keys (internal/compatjson), flags, the worker environment, key=value
+// output and the single-string values below. The old names in compat_names.go
+// survive only where a reader meets something already written — a state
+// file, a stored payload, an environment a pane from an earlier build still
+// carries — and in the digest view, which hashes the old spelling so stored
+// digests keep naming the same content.
 const (
 	taskKey  = "task"  // JSON key, query parameter and flag name
 	tasksKey = "tasks" // JSON key and flag name
-	// envTask names the worker's task. Workers are started with it and
-	// with compatEnvTask, holding the same value; readers prefer it.
+	// envTask names the worker's task. Workers are started with it alone;
+	// readers still accept the old variable, because a pane started by an
+	// earlier build carries only that one.
 	envTask       = "QUARTERMASTER_TASK"
 	envTaskAssign = envTask + "="
-	taskKVLine    = "task=%s\n"    // key=value output, printed before the old line
-	taskStatusKV  = "task_status=" // key=value output, printed before the old line
+	taskKVLine    = "task=%s\n"    // key=value output
+	taskStatusKV  = "task_status=" // key=value output
 )
 
-// Values that cannot be written under two names at once. Readers accept
-// these beside the old spelling in compat_names.go; writers keep the old
-// spelling until step B2 switches them.
+// Values that cannot be written under two names at once. B1 kept writers on
+// the old spelling while readers learned both; B2 switches the writers, and
+// readers and filters go on accepting either for what is already stored.
 const (
-	eventTaskClosed      = "task_closed"             // event kind; written from B2
-	reasonTaskClosed     = "task-closed"             // event reason; written from B2
-	opTaskClose          = "task.close"              // plan op; written from B2
-	opTaskHold           = "task.hold"               // plan op; written from B2
-	opTaskResume         = "task.resume"             // plan op; written from B2
-	kindTaskNote         = "task_note"               // receipt kind; written from B2
-	taskScopeCode        = "task_scope"              // error code; written from B2
-	outsideTaskScope     = "outside_task_scope"      // error code; written from B2
-	invalidWorkerTaskEnv = "invalid_worker_task_env" // error code; written from B2
-	invalidSpecTaskCode  = "invalid_spec_task"       // error code; written from B2
+	eventTaskClosed      = "task_closed"             // inbox clear-condition kind
+	reasonTaskClosed     = "task-closed"             // event reason
+	opTaskClose          = "task.close"              // plan op and job effect kind
+	opTaskHold           = "task.hold"               // plan op and job effect kind
+	opTaskResume         = "task.resume"             // plan op and job effect kind
+	kindTaskNote         = "task_note"               // receipt source
+	ownTaskScope         = "own_task"                // error detail key
+	taskScopeCode        = "task_scope"              // error detail field
+	outsideTaskScope     = "outside_task_scope"      // error reason
+	invalidWorkerTaskEnv = "invalid_worker_task_env" // error reason
+	invalidSpecTaskCode  = "invalid_spec_task"       // corruption code
 )
 
-// isTaskClosedKind reports whether kind is the task-closed event kind under
-// either spelling.
+// wireValuePairs are the single-string values B2 switched, old spelling
+// first. A reader that compares a stored value with one of these must take
+// either spelling; a filter must match either.
+var wireValuePairs = [][2]string{
+	{compatEventTaskClosed, eventTaskClosed},
+	{compatReasonTaskClosed, reasonTaskClosed},
+	{compatOpTaskClose, opTaskClose},
+	{compatOpTaskHold, opTaskHold},
+	{compatOpTaskResume, opTaskResume},
+	{compatKindTaskNote, kindTaskNote},
+	{compatScopeOwnTask, ownTaskScope},
+	{compatTaskScope, taskScopeCode},
+	{compatOutsideTaskScope, outsideTaskScope},
+	{compatInvalidWorkerTaskEnv, invalidWorkerTaskEnv},
+	{compatInvalidSpecTask, invalidSpecTaskCode},
+}
+
+// isTaskClosedKind reports whether kind is the task-closed clear condition
+// under either spelling. Stored inbox items carry whichever spelling the
+// build that wrote them used, so this stays a two-spelling reader.
 func isTaskClosedKind(kind string) bool {
 	return kind == compatEventTaskClosed || kind == eventTaskClosed
 }
 
-// canonicalPlanOp maps a plan op's new spelling to the old one the op table
-// is keyed by, until B2 switches the table.
-func canonicalPlanOp(op string) string {
-	switch op {
-	case opTaskClose:
-		return compatOpTaskClose
-	case opTaskHold:
-		return compatOpTaskHold
-	case opTaskResume:
-		return compatOpTaskResume
+// newWireValue maps a switched value's old spelling to the one writers use
+// now, leaving anything else as it is. A reader that normalizes what it read
+// (a plan op, a state file being rewritten) goes through this, so what it
+// stores next carries the new spelling.
+func newWireValue(v string) string {
+	for _, p := range wireValuePairs {
+		if v == p[0] {
+			return p[1]
+		}
 	}
-	return op
+	return v
 }
 
-// canonicalWireValue maps a value that cannot be doubled (an event kind, a
-// plan op, an error code, a reason) from its new spelling to the old one
-// writers still use, so a reader or a filter accepts either.
-func canonicalWireValue(v string) string {
-	switch v {
-	case eventTaskClosed:
-		return compatEventTaskClosed
-	case reasonTaskClosed:
-		return compatReasonTaskClosed
-	case kindTaskNote:
-		return compatKindTaskNote
-	case taskScopeCode:
-		return compatTaskScope
-	case outsideTaskScope:
-		return compatOutsideTaskScope
-	case invalidWorkerTaskEnv:
-		return compatInvalidWorkerTaskEnv
-	case invalidSpecTaskCode:
-		return compatInvalidSpecTask
+// oldWireValue is newWireValue backwards, for the digest view alone: a plan
+// hashes with its ops in the spelling every stored plan was digested under,
+// so switching the writer does not orphan an approval bound to that digest.
+func oldWireValue(v string) string {
+	for _, p := range wireValuePairs {
+		if v == p[1] {
+			return p[0]
+		}
 	}
-	return canonicalPlanOp(v)
+	return v
 }
+
+// wireValueSpellings is every spelling a filter for v must match: both when
+// v is a switched value under either name, just v otherwise. The event log
+// holds kinds from builds on both sides of B2, and a filter naming one
+// spelling means the kind, not the build that wrote it. Prefixes are left
+// alone — task.* already names a large family of its own, so expanding
+// the old prefix onto it would answer a question nobody asked.
+func wireValueSpellings(v string) []string {
+	for _, p := range wireValuePairs {
+		if v == p[0] || v == p[1] {
+			return []string{p[0], p[1]}
+		}
+	}
+	return []string{v}
+}
+
+// canonicalPlanOp maps a plan op to the spelling writers use now, so a plan
+// read from before B2 is stored again with task.hold rather than the old op.
+func canonicalPlanOp(op string) string { return newWireValue(op) }
 
 // workerTaskEnv is the worker's task from the environment: QUARTERMASTER_TASK,
-// else the old QUARTERMASTER_BEAD, trimmed; "" when neither is set.
+// else the old variable a pane from an earlier build still carries, trimmed;
+// "" when neither is set.
 func workerTaskEnv(getenv func(string) string) string {
 	if v := strings.TrimSpace(getenv(envTask)); v != "" {
 		return v
@@ -90,113 +120,36 @@ func workerTaskEnv(getenv func(string) string) string {
 }
 
 // isTaskEnvName reports whether name is the worker-task variable under
-// either spelling.
+// either spelling. Scrubbers need both: dropping only the current name would
+// let a stale old one through, and the reader above still accepts it.
 func isTaskEnvName(name string) bool {
 	return name == envTask || name == compatEnvTask
 }
 
-// taskEnvAssigns are the environment entries that start a worker on task
-// id: the new variable and the old one, holding the same value.
+// taskEnvAssigns is the environment entry that starts a worker on task id.
 func taskEnvAssigns(id string) []string {
-	return []string{envTaskAssign + id, compatEnvTaskAssign + id}
+	return []string{envTaskAssign + id}
 }
 
 // taskEnvShell is taskEnvAssigns for a shell command line, the value quoted.
 func taskEnvShell(id string) string {
-	q := shellQuote(id)
-	return envTaskAssign + q + " " + compatEnvTaskAssign + q
+	return envTaskAssign + shellQuote(id)
 }
 
-// aliasFlag is one name of a string flag that has two: the new one and the
-// old one. Both write the same value; giving both with different values is
-// an error.
-type aliasFlag struct {
-	st   *aliasFlagState
-	name string
-}
+// The old --bead and --beads flags are gone rather than kept as aliases. A
+// flag is not a file on disk: nothing stored names one, and the callers that
+// could have (systemd units, harness hooks, config.toml command templates,
+// schedules, dotfiles and ~/.local/bin) were checked before this step and
+// none of them passes either flag. Help has documented --task since B1, so a
+// person or an agent typing the old name gets the flag package's error and
+// the usage text beside it.
 
-type aliasFlagState struct {
-	val      string
-	newName  string
-	oldName  string
-	givenNew *string
-	givenOld *string
-}
-
-func (f *aliasFlag) String() string {
-	if f == nil || f.st == nil {
-		return ""
-	}
-	return f.st.val
-}
-
-func (f *aliasFlag) Set(s string) error {
-	st := f.st
-	other, mine, otherName := st.givenOld, &st.givenNew, st.oldName
-	if f.name == st.oldName {
-		other, mine, otherName = st.givenNew, &st.givenOld, st.newName
-	}
-	if other != nil && *other != s {
-		return fmt.Errorf("--%s %q and --%s %q disagree; give one", f.name, s, otherName, *other)
-	}
-	v := s
-	*mine = &v
-	st.val = s
-	return nil
-}
-
-// aliasStringFlag defines a string flag under newName and under its old
-// name oldName, which keeps working but leaves the usage text.
-func aliasStringFlag(fs *flag.FlagSet, newName, oldName, usage string) *string {
-	st := &aliasFlagState{newName: newName, oldName: oldName}
-	fs.Var(&aliasFlag{st, newName}, newName, usage)
-	fs.Var(&aliasFlag{st, oldName}, oldName, "old name of --"+newName)
-	// NewFlagSet installs a default Usage, so this replaces it outright;
-	// no caller here sets one of its own.
-	{
-		fs.Usage = func() {
-			if fs.Name() == "" {
-				fmt.Fprintf(fs.Output(), "Usage:\n")
-			} else {
-				fmt.Fprintf(fs.Output(), "Usage of %s:\n", fs.Name())
-			}
-			printVisibleDefaults(fs)
-		}
-	}
-	return &st.val
-}
-
-// taskFlag is --task, also accepted as --bead.
+// taskFlag is --task.
 func taskFlag(fs *flag.FlagSet, usage string) *string {
-	return aliasStringFlag(fs, taskKey, compatTaskKey, usage)
+	return fs.String(taskKey, "", usage)
 }
 
-// tasksFlag is --tasks, also accepted as --beads.
+// tasksFlag is --tasks.
 func tasksFlag(fs *flag.FlagSet, usage string) *string {
-	return aliasStringFlag(fs, tasksKey, compatTasksKey, usage)
-}
-
-// isOldAliasFlag reports whether f is the old name of a renamed flag.
-func isOldAliasFlag(f *flag.Flag) bool {
-	a, ok := f.Value.(*aliasFlag)
-	return ok && a.st != nil && a.name == a.st.oldName
-}
-
-// printVisibleDefaults is fs.PrintDefaults without the old names of
-// renamed flags.
-func printVisibleDefaults(fs *flag.FlagSet) {
-	vis := flag.NewFlagSet(fs.Name(), flag.ContinueOnError)
-	vis.SetOutput(fs.Output())
-	fs.VisitAll(func(f *flag.Flag) {
-		if isOldAliasFlag(f) {
-			return
-		}
-		if _, ok := f.Value.(*aliasFlag); ok {
-			vis.String(f.Name, f.DefValue, f.Usage)
-		} else {
-			vis.Var(f.Value, f.Name, f.Usage)
-		}
-		vis.Lookup(f.Name).DefValue = f.DefValue
-	})
-	vis.PrintDefaults()
+	return fs.String(tasksKey, "", usage)
 }

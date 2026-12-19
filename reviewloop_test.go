@@ -491,7 +491,7 @@ func TestReviewCLIAndContextRendering(t *testing.T) {
 	}
 	var doc struct {
 		Threads []struct {
-			Task       string `json:"bead"` // compat: phase B (#434)
+			Task       string `json:"task"` // compat: phase B (#434)
 			ReviewLoop string `json:"review_loop"`
 		} `json:"threads"`
 	}

@@ -442,16 +442,15 @@ func userUnitDir() string { return defaultPlatform.userServiceDir() }
 // unitDropIn is a user unit's machine-specific part, written by `quartermaster
 // <by>`: a PATH that finds quartermaster, gh, herdr, git and notify-send,
 // which a user service started before the desktop session imports its
-// environment would not have (and the tasks directory, under both spellings,
-// only when non-empty: a unit outlives the build that wrote it, and bd reads
-// only the old one).
+// environment would not have (and the tasks directory, only when non-empty).
+// The unit names it in quartermaster's spelling alone since B2: loadConfig
+// puts the directory in the process environment under bd's name too, so a bd
+// this process spawns still finds it until step C removes bd.
 func unitDropIn(by, tasksDir string, path []string) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "# Written by `quartermaster %s`; run it again to refresh.\n[Service]\n", by)
 	if tasksDir != "" {
-		for _, kv := range tasksDirEnvAssigns(tasksDir) {
-			fmt.Fprintf(&s, "Environment=%s\n", systemdQuote(kv))
-		}
+		fmt.Fprintf(&s, "Environment=%s\n", systemdQuote(envTasksDirAssign+tasksDir))
 	}
 	fmt.Fprintf(&s, "Environment=%s\n", systemdQuote("PATH="+strings.Join(path, ":")))
 	return s.String()

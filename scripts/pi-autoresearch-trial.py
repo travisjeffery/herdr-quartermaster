@@ -529,7 +529,7 @@ console.log(JSON.stringify({ ok: true, runs: runCount, baseline, best }));
         driver_env = env.copy()
         driver_env.update(
             QUARTERMASTER_ACTOR="pi", BEADS_ACTOR="pi",
-            QUARTERMASTER_BEAD="trial-ar",
+            QUARTERMASTER_TASK="trial-ar",
             QUARTERMASTER_ROLE="autoresearch",
             QUARTERMASTER_AUTORESEARCH_MANIFEST=str(manifest_path),
             QUARTERMASTER_PI_BASH_HOOKS="",

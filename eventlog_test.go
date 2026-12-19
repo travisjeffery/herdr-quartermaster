@@ -1292,8 +1292,8 @@ func TestEventLogCLIErrorsAudiencesAndReadOnlyInert(t *testing.T) {
 		code   qmpCode
 		exit   int
 	}{
-		{"worker foreign task", workerA, []string{"poll", "--bead", "task-b", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
-		{"worker spoofed --by operator foreign task", workerA, []string{"poll", "--by", "human", "--bead", "task-b", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
+		{"worker foreign task", workerA, []string{"poll", "--task", "task-b", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
+		{"worker spoofed --by operator foreign task", workerA, []string{"poll", "--by", "human", "--task", "task-b", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
 		{"worker raw --since", workerA, []string{"poll", "--since", "0", "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
 		{"worker stolen cursor", workerB, []string{"poll", "--cursor", wPage.NextCursor, "--json"}, qmpNotAuthorized, qmpExitNotPermitted},
 		{"tampered cursor", nil, []string{"poll", "--cursor", "cur1.tampered", "--json"}, qmpCursorInvalid, qmpExitInvalid},

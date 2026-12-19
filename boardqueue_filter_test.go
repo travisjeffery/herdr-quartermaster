@@ -609,7 +609,7 @@ func TestQueueFilterWidePreviewOptionsTargetTheDrawnTask(t *testing.T) {
 	press(t, m, "\r")
 	_ = renderBoard(m, 140, 30)
 	if m.hits.splitCol == 0 || m.hits.optionTask != "bk-beta1" {
-		t.Fatalf("wide preview not drawn for bk-beta1: split=%d bead=%q", m.hits.splitCol, m.hits.optionTask)
+		t.Fatalf("wide preview not drawn for bk-beta1: split=%d task=%q", m.hits.splitCol, m.hits.optionTask)
 	}
 	opt1 := optionRow(t, m, 1)
 	col := m.hits.splitCol + 4

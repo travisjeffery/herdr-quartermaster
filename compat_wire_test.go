@@ -118,13 +118,14 @@ func TestCompatWireKeysUnchanged(t *testing.T) {
 		}
 	}
 	// Thread's field had no tag before the rename, so its key was its Go
-	// name; the tag keeps that key.
+	// name. The tag still says Bead, which is what the reader keys off, and
+	// the writer names it Task since B2.
 	b, err := json.Marshal(Thread{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), `"Bead":`) {
-		t.Errorf("Thread JSON lost its Bead key: %s", b)
+	if !strings.Contains(string(b), `"Task":`) || strings.Contains(string(b), `"Bead":`) {
+		t.Errorf("Thread JSON should carry only the new key: %s", b)
 	}
 }
 

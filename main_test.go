@@ -212,7 +212,7 @@ func TestCoordinatorAskEnqueuesOnLayer2(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	f := &fakeCoordinatorEnv{execAlive: true}
 	var out bytes.Buffer
-	if err := coordinatorSubCmd(rpcDelegatedConfig(), f.cli(), []string{"ask", "ship", "the", "thing", "--bead", "b-1", "--key", "k1"}, &out); err != nil {
+	if err := coordinatorSubCmd(rpcDelegatedConfig(), f.cli(), []string{"ask", "ship", "the", "thing", "--task", "b-1", "--key", "k1"}, &out); err != nil {
 		t.Fatal(err)
 	}
 	all, _ := ListDelegations()
@@ -227,7 +227,7 @@ func TestCoordinatorAskEnqueuesOnLayer2(t *testing.T) {
 		t.Fatalf("coordinator home guide = %.80q, %v", b, err)
 	}
 	out.Reset()
-	if err := coordinatorSubCmd(rpcDelegatedConfig(), f.cli(), []string{"ask", "ship the thing", "--bead", "b-1", "--key", "k1", "--json"}, &out); err != nil {
+	if err := coordinatorSubCmd(rpcDelegatedConfig(), f.cli(), []string{"ask", "ship the thing", "--task", "b-1", "--key", "k1", "--json"}, &out); err != nil {
 		t.Fatal(err)
 	}
 	var doc struct {
@@ -361,7 +361,7 @@ func TestCoordinatorReplyVocabulary(t *testing.T) {
 		t.Fatalf("parked wrote desk events %+v", items)
 	}
 	const shipped = "Shipped both pull requests and closed their tasks."
-	out, err := reply(d.ID, "--status", "done", "--summary", shipped, "--beads", "b-1,b-2")
+	out, err := reply(d.ID, "--status", "done", "--summary", shipped, "--tasks", "b-1,b-2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func TestCoordinatorReplyVocabulary(t *testing.T) {
 	if results(DeskDelegationDone, d.ID) != 1 || len(f.woke) != 1 || !strings.Contains(out, "delegation_done") {
 		t.Fatalf("results %d, woke %v, out %q", results(DeskDelegationDone, d.ID), f.woke, out)
 	}
-	if _, err := reply(d.ID, "--status", "done", "--summary", shipped, "--beads", "b-1"); err != nil {
+	if _, err := reply(d.ID, "--status", "done", "--summary", shipped, "--tasks", "b-1"); err != nil {
 		t.Fatalf("repeat reply: %v", err)
 	}
 	if results(DeskDelegationDone, d.ID) != 1 || len(f.woke) != 1 {
@@ -613,7 +613,7 @@ func TestDeskSubCmdSharesCoordinatorPaths(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := deskSubCmd(cfg, f.cli(), []string{"ask", "ship", "it", "--bead", "b-2", "--key", "k2"}, &out); err != nil {
+	if err := deskSubCmd(cfg, f.cli(), []string{"ask", "ship", "it", "--task", "b-2", "--key", "k2"}, &out); err != nil {
 		t.Fatal(err)
 	}
 	d, err := GetDelegation(f.enqueued[0])
@@ -625,7 +625,7 @@ func TestDeskSubCmdSharesCoordinatorPaths(t *testing.T) {
 	}
 	// The same key through coordinator ask is the same delegation.
 	out.Reset()
-	if err := coordinatorSubCmd(cfg, f.cli(), []string{"ask", "ship it", "--bead", "b-2", "--key", "k2", "--json"}, &out); err != nil || !strings.Contains(out.String(), d.ID) || !strings.Contains(out.String(), `"deduped": true`) {
+	if err := coordinatorSubCmd(cfg, f.cli(), []string{"ask", "ship it", "--task", "b-2", "--key", "k2", "--json"}, &out); err != nil || !strings.Contains(out.String(), d.ID) || !strings.Contains(out.String(), `"deduped": true`) {
 		t.Fatalf("coordinator ask under the desk's key: %v, %s", err, out.String())
 	}
 	if err := deskSubCmd(cfg, f.cli(), []string{"ask"}, io.Discard); err == nil || !strings.HasPrefix(err.Error(), `usage: quartermaster desk ask "<goal>"`) {
@@ -859,7 +859,7 @@ func TestDeskAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := coordinatorSubCmd(cfg, f.cli(), []string{"reply", d.ID, "--status", "done", "--summary", "Shipped it and closed its task.", "--beads", "b-1"}, io.Discard); err != nil {
+	if err := coordinatorSubCmd(cfg, f.cli(), []string{"reply", d.ID, "--status", "done", "--summary", "Shipped it and closed its task.", "--tasks", "b-1"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	// A notice nothing else clears (the fleet-wide lease-expired alert), a

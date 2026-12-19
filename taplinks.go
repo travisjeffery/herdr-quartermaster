@@ -59,7 +59,7 @@ func (s *tapServer) journalMint(task, kind, device string, count int) {
 	if err := appendJournal(rec); err != nil {
 		s.logf("tap: journal a mint: %v", err)
 	}
-	s.logf("tap minted: bead=%s kind=%s device=%s count=%d", task, kind, device, count)
+	s.logf("tap minted: task=%s kind=%s device=%s count=%d", task, kind, device, count)
 }
 
 func (s *tapServer) handleTapLinks(w http.ResponseWriter, r *http.Request) {

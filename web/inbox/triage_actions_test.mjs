@@ -340,9 +340,9 @@ test('inline Close requires reason + explicit Confirm Close on #stale-triage & #
   const staleList = doc.createElement('div');
   staleList.id = 'stale-triage-list';
   const staleCard = doc.createElement('article');
-  staleCard.setAttribute('data-triage-bead', 'stale-1');
+  staleCard.setAttribute('data-triage-task', 'stale-1');
   const staleCloseBtn = doc.createElement('button');
-  staleCloseBtn.setAttribute('data-close-bead', 'stale-1');
+  staleCloseBtn.setAttribute('data-close-task', 'stale-1');
   staleCloseBtn.setAttribute('data-close-section', 'stale-triage');
   staleCloseBtn.setAttribute('data-close-signal', 'close?');
   staleCloseBtn.setAttribute('data-close-reason', 'PR #55 merged');
@@ -355,9 +355,9 @@ test('inline Close requires reason + explicit Confirm Close on #stale-triage & #
   const qSec = doc.createElement('section');
   qSec.id = 'questions';
   const qCard = doc.createElement('article');
-  qCard.setAttribute('data-question-bead', 'q-2');
+  qCard.setAttribute('data-question-task', 'q-2');
   const qCloseBtn = doc.createElement('button');
-  qCloseBtn.setAttribute('data-close-bead', 'q-2');
+  qCloseBtn.setAttribute('data-close-task', 'q-2');
   qCloseBtn.setAttribute('data-close-section', 'questions');
   qCard.appendChild(qCloseBtn);
   qSec.appendChild(qCard);
@@ -388,7 +388,7 @@ test('inline Close requires reason + explicit Confirm Close on #stale-triage & #
         text: async () =>
           JSON.stringify({
             ok: true,
-            bead: parsed.bead,
+            task: parsed.task,
             status: 'closed',
             reason: parsed.reason,
             archived_inbox: 1,
@@ -450,10 +450,10 @@ test('inline Close requires reason + explicit Confirm Close on #stale-triage & #
   qConfirm.click();
   await flushMicrotasks();
   assert.equal(requests.length, 2);
-  assert.deepEqual(requests[1].body, { task: 'q-2', bead: 'q-2', reason: 'No longer needed' });
+  assert.deepEqual(requests[1].body, { task: 'q-2', reason: 'No longer needed' });
   assert.equal(ctrl.hasOpenClose(), false);
   assert.equal(closedEvents.length, 1);
-  assert.equal(closedEvents[0].bead, 'q-2');
+  assert.equal(closedEvents[0].task, 'q-2');
   assert.match(notices[0].m, /Closed q-2: No longer needed \(archived 1 inbox item\)/);
 });
 
@@ -469,7 +469,7 @@ test('failed Close stays with the retained draft, not a new question for the sam
   head.appendChild(heading);
   section.appendChild(head);
   const card = doc.createElement('article');
-  card.setAttribute('data-question-bead', 'sample');
+  card.setAttribute('data-question-task', 'sample');
   section.appendChild(card);
   const elsewhere = doc.createElement('input');
   doc.body.appendChild(elsewhere);
@@ -484,10 +484,10 @@ test('failed Close stays with the retained draft, not a new question for the sam
   input.dispatch('input');
 
   // Activity retired the old issuance, retaining only the independent panel.
-  card.removeAttribute('data-question-bead');
+  card.removeAttribute('data-question-task');
   card.setAttribute('data-close-draft-only', '1');
   const replacement = doc.createElement('article');
-  replacement.setAttribute('data-question-bead', 'sample');
+  replacement.setAttribute('data-question-task', 'sample');
   section.appendChild(replacement);
   confirm.click();
   // A browser drops focus to the body when the focused Confirm is disabled.
@@ -530,9 +530,9 @@ test('self-host WebAuthn inline Close requests target-bound assertion options an
   const qSec = doc.createElement('section');
   qSec.id = 'questions';
   const qCard = doc.createElement('article');
-  qCard.setAttribute('data-question-bead', 'wa-close-1');
+  qCard.setAttribute('data-question-task', 'wa-close-1');
   const closeBtn = doc.createElement('button');
-  closeBtn.setAttribute('data-close-bead', 'wa-close-1');
+  closeBtn.setAttribute('data-close-task', 'wa-close-1');
   closeBtn.setAttribute('data-close-section', 'questions');
   qCard.appendChild(closeBtn);
   qSec.appendChild(qCard);
@@ -593,7 +593,7 @@ test('self-host WebAuthn inline Close requests target-bound assertion options an
         status: 200,
         ok: true,
         text: async () =>
-          JSON.stringify({ ok: true, bead: body.bead, status: 'closed', reason: body.reason }),
+          JSON.stringify({ ok: true, task: body.task, status: 'closed', reason: body.reason }),
       };
     },
   });
@@ -612,7 +612,7 @@ test('self-host WebAuthn inline Close requests target-bound assertion options an
   assert.equal(credGetCalls, 1);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/desk/close/assertion/options');
-  assert.deepEqual(calls[0].body, { task: 'wa-close-1', bead: 'wa-close-1', reason: 'Superseded by PR #99' });
+  assert.deepEqual(calls[0].body, { task: 'wa-close-1', reason: 'Superseded by PR #99' });
   assert.equal(ctrl.hasOpenClose(), true);
 
   // Second attempt: passkey succeeds and posts signed assertion to /desk/close.
@@ -640,9 +640,9 @@ test('self-host inline Close posts without a passkey when the server says the se
   const qSec = doc.createElement('section');
   qSec.id = 'questions';
   const qCard = doc.createElement('article');
-  qCard.setAttribute('data-question-bead', 'wa-close-2');
+  qCard.setAttribute('data-question-task', 'wa-close-2');
   const closeBtn = doc.createElement('button');
-  closeBtn.setAttribute('data-close-bead', 'wa-close-2');
+  closeBtn.setAttribute('data-close-task', 'wa-close-2');
   closeBtn.setAttribute('data-close-section', 'questions');
   qCard.appendChild(closeBtn);
   qSec.appendChild(qCard);
@@ -673,7 +673,7 @@ test('self-host inline Close posts without a passkey when the server says the se
       return {
         status: 200,
         ok: true,
-        text: async () => JSON.stringify({ ok: true, bead: body.bead, status: 'closed', reason: body.reason }),
+        text: async () => JSON.stringify({ ok: true, task: body.task, status: 'closed', reason: body.reason }),
       };
     },
   });

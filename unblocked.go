@@ -1052,7 +1052,7 @@ func handleClearedBlockers(
 				Kind:    EventUnblocked,
 				Summary: summary,
 				At:      now,
-				Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: dedupeKey},
+				Clears:  &InboxCondition{Kind: eventTaskClosed, Task: id, Key: dedupeKey},
 			}); err != nil {
 				return "", "", fmt.Sprintf("%s: write unblocked event: %v", id, err)
 			}
@@ -1108,7 +1108,7 @@ func handleClearedBlockers(
 
 	if skipReason != "" {
 		summary := blockerInboxSummary(b, cleared, remainingDeps, blockerActionNotified, skipReason)
-		clearsKind := compatEventTaskClosed
+		clearsKind := eventTaskClosed
 		if b.Status == StatusOpen && len(remainingDeps) == 0 {
 			clearsKind = "unblocked_dispatch"
 		}
@@ -1139,7 +1139,7 @@ func handleClearedBlockers(
 				Kind:    EventUnblocked,
 				Summary: summary,
 				At:      now,
-				Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: dedupeKey},
+				Clears:  &InboxCondition{Kind: eventTaskClosed, Task: id, Key: dedupeKey},
 			})
 		}
 		if env.journal != nil {
@@ -1180,7 +1180,7 @@ func handleClearedBlockers(
 			Kind:    EventUnblocked,
 			Summary: summary,
 			At:      now,
-			Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: dedupeKey},
+			Clears:  &InboxCondition{Kind: eventTaskClosed, Task: id, Key: dedupeKey},
 		}); err != nil && env.logf != nil {
 			env.logf("blocker wakeup: write unblocked event %s: %v", id, err)
 		}
@@ -1423,7 +1423,7 @@ func handleUnblockedChainedRollout(
 			Kind:    EventUnblocked,
 			Summary: summary,
 			At:      now,
-			Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: dedupeKey},
+			Clears:  &InboxCondition{Kind: eventTaskClosed, Task: id, Key: dedupeKey},
 		}); err != nil && env.logf != nil {
 			env.logf("blocker wakeup: write unblocked event %s: %v", id, err)
 		}

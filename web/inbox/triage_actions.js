@@ -53,10 +53,9 @@
     return { ok: true, reason: normalized, error: '' };
   };
 
-  const buildCloseRequestPayload = ({ bead: task, reason, challengeId, assertion } = {}) => {
+  const buildCloseRequestPayload = ({ task, reason, challengeId, assertion } = {}) => {
     const payload = {
       task: cleanText(task),
-      bead: cleanText(task),
       reason: typeof reason === 'string' ? reason : '',
     };
     if (cleanText(challengeId)) {
@@ -267,10 +266,10 @@
     const closed = new Set();
     // Drafts belong to presentations; a confirmation is exclusive to the task.
     const isSubmitting = (task) =>
-      [...closeDrafts.values()].some((d) => d.bead === task && d.submitting);
+      [...closeDrafts.values()].some((d) => d.task === task && d.submitting);
     const syncOtherDrafts = (entry) => {
       for (const draft of closeDrafts.values()) {
-        if (draft !== entry && draft.bead === entry.bead) draft.syncPanel?.();
+        if (draft !== entry && draft.task === entry.task) draft.syncPanel?.();
       }
     };
 
@@ -336,7 +335,7 @@
       if (isDraftOnly(retained) && isDescendant(retained, scope) && findDirectInlinePanel(retained)) {
         return retained;
       }
-      const attr = section === 'stale-triage' ? 'data-triage-bead' : 'data-question-bead';
+      const attr = section === 'stale-triage' ? 'data-triage-task' : 'data-question-task';
       for (const node of findDescendantsByAttr(scope, attr)) {
         if (cleanText(node.getAttribute(attr)) === task) {
           return node;
@@ -347,10 +346,10 @@
 
     const findCloseButtonOnCard = (card, section, task) => {
       if (!card) return null;
-      for (const btn of findDescendantsByAttr(card, 'data-close-bead')) {
+      for (const btn of findDescendantsByAttr(card, 'data-close-task')) {
         if (
           btn.tagName === 'BUTTON' &&
-          cleanText(btn.getAttribute('data-close-bead')) === task &&
+          cleanText(btn.getAttribute('data-close-task')) === task &&
           cleanText(btn.getAttribute('data-close-section')) === section
         ) {
           return btn;
@@ -386,7 +385,7 @@
 
     const retireCloseDrafts = (task) => {
       for (const [key, draft] of closeDrafts) {
-        if (draft.bead !== task) continue;
+        if (draft.task !== task) continue;
         const card = findCardFor(draft.section, task) || draft.card;
         if (card) removePanelFromCard(card, draft.section, task);
         draft.open = false;
@@ -420,7 +419,7 @@
       syncOtherDrafts(entry);
       entry.statusMsg = message;
       entry.statusTone = 'err';
-      const liveCard = findCardFor(entry.section, entry.bead);
+      const liveCard = findCardFor(entry.section, entry.task);
       if (liveCard) {
         if (entry.card === liveCard && typeof entry.syncPanel === 'function') {
           entry.syncPanel();
@@ -436,7 +435,7 @@
         entry.open = false;
         entry.card = null;
         entry.syncPanel = null;
-        closeDrafts.delete(draftKey(entry.section, entry.bead));
+        closeDrafts.delete(draftKey(entry.section, entry.task));
         onNotice(message, 'err');
       }
       if (unauthorized) {
@@ -479,7 +478,7 @@
       entry.statusTone = '';
       syncEntry(entry);
 
-      const optRes = await postJSON('/desk/close/assertion/options', { task, bead: task, reason });
+      const optRes = await postJSON('/desk/close/assertion/options', { task, reason });
       if (optRes.status === 401) {
         const err = new Error('Passkey session locked (401) — reload to unlock.');
         err.unauthorized = true;
@@ -522,12 +521,12 @@
       const panel = el(doc, 'div', 'inline-close-panel');
       panel.setAttribute('data-inline-close-panel', '1');
       panel.setAttribute('data-close-section', entry.section);
-      panel.setAttribute('data-close-bead', entry.bead);
+      panel.setAttribute('data-close-task', entry.task);
       panel.setAttribute('role', 'region');
-      panel.setAttribute('aria-label', `Close ${entry.bead}`);
+      panel.setAttribute('aria-label', `Close ${entry.task}`);
 
       const head = el(doc, 'div', 'inline-close-head');
-      head.appendChild(el(doc, 'span', 'inline-close-title', `Close ${entry.bead}`));
+      head.appendChild(el(doc, 'span', 'inline-close-title', `Close ${entry.task}`));
       head.appendChild(
         el(
           doc,
@@ -540,7 +539,7 @@
       );
       panel.appendChild(head);
 
-      const inputId = `inline-close-reason-${entry.section}-${entry.bead}`;
+      const inputId = `inline-close-reason-${entry.section}-${entry.task}`;
       const label = el(doc, 'label', 'inline-close-label', 'Close reason (required)');
       label.setAttribute('for', inputId);
       panel.appendChild(label);
@@ -550,7 +549,7 @@
       input.id = inputId;
       input.setAttribute('data-close-reason-input', '1');
       input.setAttribute('data-close-section', entry.section);
-      input.setAttribute('data-close-bead', entry.bead);
+      input.setAttribute('data-close-task', entry.task);
       input.setAttribute('maxlength', String(CLOSE_MAX_REASON_CHARS));
       input.setAttribute('autocomplete', 'off');
       input.setAttribute(
@@ -568,12 +567,12 @@
       const actions = el(doc, 'div', 'inline-close-actions');
       const confirmBtn = el(doc, 'button', 'btn btn-sm btn-danger inline-close-confirm-btn', 'Confirm Close');
       confirmBtn.type = 'button';
-      confirmBtn.setAttribute('data-close-confirm', entry.bead);
+      confirmBtn.setAttribute('data-close-confirm', entry.task);
       confirmBtn.setAttribute('data-close-section', entry.section);
 
       const cancelBtn = el(doc, 'button', 'btn btn-sm inline-close-cancel-btn', 'Cancel');
       cancelBtn.type = 'button';
-      cancelBtn.setAttribute('data-close-cancel', entry.bead);
+      cancelBtn.setAttribute('data-close-cancel', entry.task);
       cancelBtn.setAttribute('data-close-section', entry.section);
 
       actions.appendChild(confirmBtn);
@@ -583,7 +582,7 @@
       const syncPanel = () => {
         const check = normalizeCloseReason(entry.reason);
         input.disabled = Boolean(entry.submitting);
-        confirmBtn.disabled = isSubmitting(entry.bead) || !check.ok;
+        confirmBtn.disabled = isSubmitting(entry.task) || !check.ok;
         confirmBtn.textContent = entry.submitting ? 'Closing…' : 'Confirm Close';
         cancelBtn.disabled = Boolean(entry.submitting);
         status.textContent = entry.statusMsg || '';
@@ -596,7 +595,7 @@
       entry.syncPanel = syncPanel;
 
       const submitClose = async () => {
-        if (!entry.open || entry.card !== card || isSubmitting(entry.bead)) return;
+        if (!entry.open || entry.card !== card || isSubmitting(entry.task)) return;
         const check = normalizeCloseReason(entry.reason);
         if (!check.ok) {
           entry.statusMsg = check.error;
@@ -606,7 +605,7 @@
           return;
         }
         entry.submitting = true;
-        entry.statusMsg = `Closing ${entry.bead}…`;
+        entry.statusMsg = `Closing ${entry.task}…`;
         entry.statusTone = '';
         syncEntry(entry);
         syncOtherDrafts(entry);
@@ -615,13 +614,13 @@
           let challengeId = '';
           let assertion = null;
           if (selfHost) {
-            const auth = await requestSelfHostCloseAssertion(entry.bead, check.reason, entry);
+            const auth = await requestSelfHostCloseAssertion(entry.task, check.reason, entry);
             challengeId = auth.challengeId;
             assertion = auth.assertion;
           }
           if (!entry.open) return;
           const payload = buildCloseRequestPayload({
-            bead: entry.bead,
+            task: entry.task,
             reason: check.reason,
             challengeId,
             assertion,
@@ -643,16 +642,16 @@
             return;
           }
 
-          markClosed(entry.bead);
+          markClosed(entry.task);
           if (win?.CustomEvent) {
-            doc.dispatchEvent?.(new win.CustomEvent('qm-task-closed', { detail: entry.bead }));
+            doc.dispatchEvent?.(new win.CustomEvent('qm-task-closed', { detail: entry.task }));
           }
           const archivedSuffix =
             Number(res.body.archived_inbox) > 0
               ? ` (archived ${res.body.archived_inbox} inbox item${res.body.archived_inbox === 1 ? '' : 's'})`
               : '';
           onNotice(
-            `Closed ${entry.bead}: ${res.body.reason || check.reason}${archivedSuffix}.`,
+            `Closed ${entry.task}: ${res.body.reason || check.reason}${archivedSuffix}.`,
             res.body.warning ? 'warn' : '',
           );
           onClosed(res.body);
@@ -679,7 +678,7 @@
       input.addEventListener('keydown', (ev) => {
         if (ev.key === 'Escape') {
           ev.preventDefault?.();
-          cancelInlineClose(entry.section, entry.bead, true);
+          cancelInlineClose(entry.section, entry.task, true);
           return;
         }
         if (ev.key === 'Enter') {
@@ -701,12 +700,12 @@
       });
 
       cancelBtn.addEventListener('click', () => {
-        cancelInlineClose(entry.section, entry.bead, true);
+        cancelInlineClose(entry.section, entry.task, true);
       });
 
       syncPanel();
       card.appendChild(panel);
-      setTriggerExpanded(card, entry.section, entry.bead, true);
+      setTriggerExpanded(card, entry.section, entry.task, true);
 
       if (shouldFocus) {
         if (entry.focusTarget === 'confirm') {
@@ -751,7 +750,7 @@
       const prefill = guidedCloseReason(opts.signal, opts.reason);
       const entry = {
         section: sec,
-        bead: id,
+        task: id,
         open: true,
         reason: prefill,
         signal: cleanText(opts.signal),
@@ -785,7 +784,7 @@
       if (!isDescendant(active, container)) return;
       const sec = cleanText(active.getAttribute('data-close-section'));
       const id = cleanText(
-        active.getAttribute('data-close-bead') ||
+        active.getAttribute('data-close-task') ||
           active.getAttribute('data-close-confirm') ||
           active.getAttribute('data-close-cancel'),
       );
@@ -809,7 +808,7 @@
       if (!sec) return;
       for (const [key, entry] of Array.from(closeDrafts.entries())) {
         if (entry.section !== sec || !entry.open) continue;
-        const card = findCardFor(sec, entry.bead, container);
+        const card = findCardFor(sec, entry.task, container);
         if (!card) {
           entry.card = null;
           entry.syncPanel = null;
@@ -829,7 +828,7 @@
       if (!btn || btn.getAttribute('data-close-bound') === '1') return;
       btn.setAttribute('data-close-bound', '1');
       btn.addEventListener('click', () => {
-        const task = cleanText(btn.getAttribute('data-close-bead'));
+        const task = cleanText(btn.getAttribute('data-close-task'));
         const section = cleanText(btn.getAttribute('data-close-section'));
         const signal = cleanText(btn.getAttribute('data-close-signal'));
         const reason = cleanText(btn.getAttribute('data-close-reason'));
@@ -850,7 +849,7 @@
       if (!id || !sec || closed.has(id) || win?.qmDeskTaskLinks?.isValidTaskId?.(task) === false) return null;
       const btn = el(doc, 'button', 'btn btn-xs row-close-btn', 'Close');
       btn.type = 'button';
-      btn.setAttribute('data-close-bead', id);
+      btn.setAttribute('data-close-task', id);
       btn.setAttribute('data-close-section', sec);
       if (cleanText(opts.signal)) btn.setAttribute('data-close-signal', cleanText(opts.signal));
       if (cleanText(opts.reason)) btn.setAttribute('data-close-reason', cleanText(opts.reason));
@@ -866,7 +865,7 @@
       if (!btn || btn.getAttribute('data-nudge-bound') === '1') return;
       btn.setAttribute('data-nudge-bound', '1');
       btn.addEventListener('click', () => {
-        const task = cleanText(btn.getAttribute('data-nudge-bead'));
+        const task = cleanText(btn.getAttribute('data-nudge-task'));
         if (!task) return;
         const quotaWaitLabel = cleanText(btn.getAttribute('data-nudge-wait'));
         onComposeDraft(
@@ -882,7 +881,7 @@
       if (!id) return null;
       const btn = el(doc, 'button', 'btn btn-xs row-nudge-btn', 'Nudge');
       btn.type = 'button';
-      btn.setAttribute('data-nudge-bead', id);
+      btn.setAttribute('data-nudge-task', id);
       if (cleanText(opts.quotaWaitLabel)) {
         btn.setAttribute('data-nudge-wait', cleanText(opts.quotaWaitLabel));
       }
@@ -895,7 +894,7 @@
       if (!btn || btn.getAttribute('data-ready-merge-bound') === '1') return;
       btn.setAttribute('data-ready-merge-bound', '1');
       btn.addEventListener('click', () => {
-        const task = cleanText(btn.getAttribute('data-ready-merge-bead'));
+        const task = cleanText(btn.getAttribute('data-ready-merge-task'));
         const prNum = Number(btn.getAttribute('data-ready-merge-pr'));
         if (!task) return;
         const prSuffix = Number.isFinite(prNum) && prNum > 0 ? ` (PR #${Math.floor(prNum)})` : '';
@@ -913,7 +912,7 @@
       const prNum = Number(prNumber);
       const btn = el(doc, 'button', 'btn btn-primary ready-merge-btn', 'Ask Desk to merge / roll out');
       btn.type = 'button';
-      btn.setAttribute('data-ready-merge-bead', id);
+      btn.setAttribute('data-ready-merge-task', id);
       if (Number.isFinite(prNum) && prNum > 0) {
         btn.setAttribute('data-ready-merge-pr', String(Math.floor(prNum)));
         btn.setAttribute('aria-label', `Ask Desk to merge or roll out PR #${Math.floor(prNum)} for ${id}`);
@@ -927,13 +926,13 @@
     const hydrateFromDOM = () => {
       if (!doc) return;
       selfHost = parseSelfHostFromDOM(doc);
-      for (const btn of findDescendantsByAttr(doc.body, 'data-close-bead')) {
+      for (const btn of findDescendantsByAttr(doc.body, 'data-close-task')) {
         if (btn.tagName === 'BUTTON') bindCloseButton(btn);
       }
-      for (const btn of findDescendantsByAttr(doc.body, 'data-nudge-bead')) {
+      for (const btn of findDescendantsByAttr(doc.body, 'data-nudge-task')) {
         if (btn.tagName === 'BUTTON') bindNudgeButton(btn);
       }
-      for (const btn of findDescendantsByAttr(doc.body, 'data-ready-merge-bead')) {
+      for (const btn of findDescendantsByAttr(doc.body, 'data-ready-merge-task')) {
         if (btn.tagName === 'BUTTON') bindReadyMergeButton(btn);
       }
     };
@@ -974,7 +973,7 @@
         if (!e) return null;
         return {
           section: e.section,
-          bead: e.bead,
+          task: e.task,
           open: e.open,
           reason: e.reason,
           signal: e.signal,

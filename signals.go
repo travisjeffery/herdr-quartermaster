@@ -122,7 +122,7 @@ func parseSignalAddr(addr string) (task, name string, err error) {
 		return "", "", qmpErr(qmpInvalidRequest, map[string]any{"field": "signal"},
 			"signal %q is not <task>/<name> (task-11/deploy)", addr)
 	}
-	if err := checkCoordTask(compatTaskKey, task); err != nil {
+	if err := checkCoordTask(taskKey, task); err != nil {
 		return "", "", err
 	}
 	if err := checkSignalWord("name", name); err != nil {
@@ -172,7 +172,7 @@ func validateSignalEmit(req *signalEmitRequest) error {
 	if err := qmpCheckVersion(req.V); err != nil {
 		return err
 	}
-	if err := checkCoordTask(compatTaskKey, req.Task); err != nil {
+	if err := checkCoordTask(taskKey, req.Task); err != nil {
 		return err
 	}
 	if err := checkSignalWord("name", req.Name); err != nil {
@@ -425,7 +425,7 @@ func validateSignalWatchParams(p *SignalWatchParams) error {
 	if p == nil {
 		return errors.New("signal watches are registered with `quartermaster signal wait <task>/<name> --value V`")
 	}
-	if err := checkCoordTask(compatTaskKey, p.Task); err != nil {
+	if err := checkCoordTask(taskKey, p.Task); err != nil {
 		return err
 	}
 	if err := checkSignalWord("name", p.Name); err != nil {

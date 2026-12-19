@@ -538,7 +538,7 @@
   }
 
   const runDelegate = (action, plan) => busyWhile(selfHost() ? 'Verify with your passkey to hand this off…' : '', async () => {
-    const body = { task: action.task, bead: action.task, action: 'set', level: plan.level, resume_coordinator: true };
+    const body = { task: action.task, action: 'set', level: plan.level, resume_coordinator: true };
     if (plan.lease) body.lease_duration = plan.lease;
     let res;
     try { res = await mutate('/desk/autonomy', body, '/desk/autonomy/assertion/options'); } catch (err) { throw new Error(`Not handed off: ${err.message}`); }
@@ -874,7 +874,7 @@
       busyLabel: selfHost() ? 'Verify with your passkey to close the task…' : `Closing ${task}…`,
       submit: async (reason) => {
         let res;
-        try { res = await mutate('/desk/close', { task, bead: task, reason }, '/desk/close/assertion/options'); } catch (err) { throw new Error(`Not closed: ${err.message}`); }
+        try { res = await mutate('/desk/close', { task, reason }, '/desk/close/assertion/options'); } catch (err) { throw new Error(`Not closed: ${err.message}`); }
         // Closing the task drops the decisions that live on it.
         for (const a of M.buildQueue(state.snap)) if (text(a.task) === task && M.closable(a)) state.done.add(M.actionID(a));
         state.prompt.busy = false;
@@ -936,7 +936,7 @@
       prompt.busy = true;
       status.textContent = selfHost() ? 'Verify with your passkey to change the level…' : 'Saving…';
       status.className = 'strip-status';
-      const body = menu.buildAutonomyRequestPayload({ bead: task, action: pick.reset ? 'reset' : 'set', level: pick.level, leaseDuration: pick.lease, resumeCoordinator: resumable() && pick.resume });
+      const body = menu.buildAutonomyRequestPayload({ task, action: pick.reset ? 'reset' : 'set', level: pick.level, leaseDuration: pick.lease, resumeCoordinator: resumable() && pick.resume });
       try {
         const res = await mutate('/desk/autonomy', body, '/desk/autonomy/assertion/options');
         prompt.busy = false;

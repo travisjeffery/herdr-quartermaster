@@ -696,7 +696,7 @@ section{margin:0 0 22px}
 .card.crit{border-color:var(--crit);box-shadow:0 0 0 1px var(--crit)}
 .card.high{border-color:var(--high)}
 .card-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;font-size:.79rem;color:var(--muted)}
-.bead{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;color:var(--text);font-size:.84rem}
+.task{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;color:var(--text);font-size:.84rem}
 .tag{display:inline-flex;align-items:center;padding:2px 7px;border-radius:6px;font-size:.73rem;font-weight:700;background:var(--surface-alt);color:var(--muted);border:1px solid var(--border)}
 .tag.low{background:var(--ok-bg);color:var(--ok);border-color:transparent}
 .tag.med{background:var(--accent-bg);color:var(--accent);border-color:transparent}
@@ -988,7 +988,7 @@ pre{margin:8px 0;padding:10px 12px;background:var(--surface-alt);border:1px soli
 }
 .task-id-link:hover{text-decoration:underline}
 .task-id-link:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-.bead.task-id-link{color:var(--accent)}
+.task.task-id-link{color:var(--accent)}
 .tag.task-id-link{color:var(--accent);border:1px solid transparent}
 .tag.task-id-link:hover{border-color:var(--accent);text-decoration:none}
 .task-id-code-link{text-decoration:none}

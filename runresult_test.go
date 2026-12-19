@@ -261,7 +261,8 @@ func TestCoordinatorReplyRecordsResult(t *testing.T) {
 	var sent, back map[string]any
 	_ = json.Unmarshal([]byte(validResult), &sent)
 	delete(sent, "v")
-	sent["tasks"] = sent["beads"]
+	sent["tasks"] = sent["beads"] // the input still names them the old way
+	delete(sent, "beads")
 	b, _ := json.Marshal(got.Result)
 	_ = json.Unmarshal(b, &back)
 	if !reflect.DeepEqual(sent, back) {
@@ -317,7 +318,7 @@ func TestCoordinatorReplyResultRefusals(t *testing.T) {
 		"status parked":    {validResult, []string{"--status", "parked"}, qmpInvalidRequest, "--result is for done, blocked or needs_tj"},
 		"status canceled":  {validResult, []string{"--status", "canceled"}, qmpInvalidRequest, "--result is for done, blocked or needs_tj"},
 		"summary beside":   {validResult, []string{"--summary", "Shipped it, more or less, today."}, qmpInvalidRequest, "--summary goes inside --result"},
-		"tasks beside":     {validResult, []string{"--beads", "b-1"}, qmpInvalidRequest, "--beads goes inside --result"},
+		"tasks beside":     {validResult, []string{"--tasks", "b-1"}, qmpInvalidRequest, "--tasks goes inside --result"},
 		"bad task":         {`{"v":1,"outcome":"done","summary":"Opened the pull request; checks are green.","beads":["bad task"]}`, nil, qmpInvalidRequest, `invalid task id "bad task"`},
 		"verified":         {`{"v":1,"outcome":"done","summary":"Opened the pull request; checks are green.","beads":["b-1"],"verified":[{"field":"beads","by":"ticker","at":"2027-01-05T00:00:00Z"}]}`, nil, qmpInvalidResult, "verified is written only by the ticker and the verifier"},
 		"asserted only":    {`{"v":1,"outcome":"done","summary":"Opened the pull request; checks are green.","changes":[{"kind":"pr","source":"verified"}]}`, nil, qmpInvalidRequest, `a replier only asserts`},
@@ -367,8 +368,8 @@ func TestCoordinatorReplyProseLineGolden(t *testing.T) {
 		args   []string
 		golden string
 	}{
-		{[]string{"--status", "done", "--summary", "Opened the pull request; checks are green.", "--beads", "task-12, b-2,task-12"},
-			`{"at":"2027-01-05T16:18:42Z","state":"done","summary":"Opened the pull request; checks are green.","beads":["task-12","b-2"],"by":"coordinator"}`},
+		{[]string{"--status", "done", "--summary", "Opened the pull request; checks are green.", "--tasks", "task-12, b-2,task-12"},
+			`{"at":"2027-01-05T16:18:42Z","state":"done","summary":"Opened the pull request; checks are green.","tasks":["task-12","b-2"],"by":"coordinator"}`},
 		{[]string{"--status", "blocked", "--summary", "The remote refused the push twice.", "--error", "push rejected: protected branch", "--by", "quartermaster-exec"},
 			`{"at":"2027-01-05T16:18:42Z","state":"blocked","summary":"The remote refused the push twice.","error":"push rejected: protected branch","by":"quartermaster-exec"}`},
 		{[]string{"--status", "needs_tj", "--summary", "RUN: gh auth login --hostname github.com"},
@@ -379,7 +380,7 @@ func TestCoordinatorReplyProseLineGolden(t *testing.T) {
 			t.Fatalf("%q: exit %d, %v", tc.args, code, err)
 		}
 		lines := strings.Split(strings.TrimSpace(x.eventsFile(x.d.ID)), "\n")
-		if len(lines) != 4 || string(compatjson.OldView([]byte(lines[2]))) != tc.golden || !strings.Contains(lines[3], `"notified":true`) {
+		if len(lines) != 4 || lines[2] != tc.golden || !strings.Contains(lines[3], `"notified":true`) {
 			t.Fatalf("events.jsonl:\n%s\nwant line 3:\n%s", strings.Join(lines, "\n"), tc.golden)
 		}
 		// The same bytes the record had before results existed.
@@ -393,7 +394,7 @@ func TestCoordinatorReplyProseLineGolden(t *testing.T) {
 			Canceled bool      `json:"canceled,omitempty"`
 			Notified bool      `json:"notified,omitempty"`
 			Summary  string    `json:"summary,omitempty"`
-			Tasks    []string  `json:"beads,omitempty"` // compat: phase B (#434)
+			Tasks    []string  `json:"tasks,omitempty"` // compat: phase B (#434)
 			Error    string    `json:"error,omitempty"`
 			By       string    `json:"by,omitempty"`
 		}{ev.At, ev.State, ev.Canceled, ev.Notified, ev.Summary, ev.Tasks, ev.Error, ev.By})
@@ -528,7 +529,7 @@ func TestCoordinatorReplyAmendsProseResult(t *testing.T) {
 		t.Fatalf("the prose reply's record changed: %+v", events[2])
 	}
 	// A repeated prose reply on a finished delegation says how to correct it.
-	out, code, err := x.run("", "reply", x.d.ID, "--status", "done", "--summary", "Merged the chart bump and closed the task.", "--beads", "task-12")
+	out, code, err := x.run("", "reply", x.d.ID, "--status", "done", "--summary", "Merged the chart bump and closed the task.", "--tasks", "task-12")
 	if err != nil || code != 0 || !strings.Contains(out, "already done: this reply recorded nothing new") || !strings.Contains(out, "--amend --result -") {
 		t.Fatalf("repeat reply: %q, %v", out, err)
 	}
@@ -712,14 +713,14 @@ func TestNormalizeRunResult(t *testing.T) {
 		field string
 	}{
 		"outcome":     {RunResult{Outcome: "running", Summary: "s"}, "outcome"},
-		"bead":        {RunResult{Outcome: "done", Tasks: []string{"no spaces"}}, "beads"},
+		"bead":        {RunResult{Outcome: "done", Tasks: []string{"no spaces"}}, "tasks"},
 		"kind":        {RunResult{Outcome: "done", Changes: []RunChange{{URL: "u"}}}, "changes[0].kind"},
 		"source":      {RunResult{Outcome: "done", Changes: []RunChange{{Kind: "pr", Source: "checked"}}}, "changes[0].source"},
 		"path":        {RunResult{Outcome: "done", Artifacts: []RunArtifact{{SHA256: "x"}}}, "artifacts[0].path"},
 		"sha256":      {RunResult{Outcome: "done", Artifacts: []RunArtifact{{Path: "a", SHA256: "abc"}}}, "artifacts[0].sha256"},
 		"nul":         {RunResult{Outcome: "done", Summary: "a\x00b"}, "summary"},
 		"long":        {RunResult{Outcome: "done", Summary: strings.Repeat("s", delegationMaxTextRunes+1)}, "summary"},
-		"too many":    {RunResult{Outcome: "done", Tasks: many}, "beads"},
+		"too many":    {RunResult{Outcome: "done", Tasks: many}, "tasks"},
 		"oversize":    {RunResult{Outcome: "done", Next: slices.Repeat([]string{strings.Repeat("n", 1000)}, 70)}, "result"},
 		"verify none": {RunResult{Outcome: "done", Verified: []RunVerification{{Field: "beads"}}}, "verified[0]"},
 	} {
@@ -835,6 +836,9 @@ func TestRunResultFieldsMatchJSONTags(t *testing.T) {
 	var tags []string
 	for i := range typ.NumField() {
 		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if n := compatjson.NewKey(name); n != "" {
+			name = n // the tag is the reader's; the writer names it anew
+		}
 		tags = append(tags, name)
 	}
 	if !slices.Equal(tags, runResultFields) {

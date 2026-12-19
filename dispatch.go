@@ -2347,7 +2347,7 @@ func coordinatorReplyResultCmd(cfg Config, env coordinatorCLIEnv, id string, a r
 // fields, which belong inside it, --amend without it, and a --status that
 // carries no result.
 func replyResultFlags(a replyResultArgs, st string) error {
-	for _, f := range []string{"summary", tasksKey, compatTasksKey, "error"} {
+	for _, f := range []string{"summary", tasksKey, "error"} {
 		if a.set[f] {
 			return runResultInvalid(f, "--%s goes inside --result as %q, not beside it", f, f)
 		}

@@ -1,11 +1,10 @@
-// Package compatjson writes and reads JSON objects under both the old and the
-// new name for a task (GitHub issue 434, step B1).
+// Package compatjson writes JSON objects under the new name for a task and
+// reads either name (GitHub issue 434, step B2).
 //
-// A struct keeps its old JSON tags. Its MarshalJSON writes each old key with
-// the new key beside it, holding the same value; its UnmarshalJSON accepts
-// either, the new key winning. A build from before B1 reads the old key and
-// ignores the new one, so old and new builds can share state files, event
-// payloads and responses. B2 stops writing the old keys.
+// A struct keeps its old JSON tags, because the tags are what the reader and
+// the digest view key off. Its MarshalJSON writes only the new key; its
+// UnmarshalJSON accepts either, the new key winning, so files and payloads
+// already on disk under the old name (or under both, from B1) still load.
 package compatjson
 
 import (
@@ -126,14 +125,14 @@ func keysOf(t reflect.Type, seen []reflect.Type) []string {
 }
 
 // Marshal encodes v, a struct (or pointer to one) with its old JSON tags,
-// adding each renamed key's new name beside it with the same value. Call it
-// from MarshalJSON with v converted to a type without the method.
+// writing each renamed key under its new name alone. Call it from
+// MarshalJSON with v converted to a type without the method.
 func Marshal(v any) ([]byte, error) {
 	b, err := marshalNoEscape(v)
 	if err != nil {
 		return nil, err
 	}
-	return AddNew(b, Pairs(reflect.TypeOf(v))...)
+	return RenameNew(b, Pairs(reflect.TypeOf(v))...)
 }
 
 // Unmarshal decodes data into v, a pointer to a struct with its old JSON
@@ -225,10 +224,10 @@ func encode(ms []member) []byte {
 	return buf.Bytes()
 }
 
-// AddNew returns the JSON object data with each pair's new key written
-// just before its old key, holding the same value. A new key already
-// present is left as it is. Anything but an object is returned unchanged.
-func AddNew(data []byte, pairs ...Pair) ([]byte, error) {
+// RenameNew returns the JSON object data with each pair's old key written
+// under its new name alone. A new key already present wins and the old one
+// goes. Anything but an object is returned unchanged.
+func RenameNew(data []byte, pairs ...Pair) ([]byte, error) {
 	if len(pairs) == 0 {
 		return data, nil
 	}
@@ -240,17 +239,24 @@ func AddNew(data []byte, pairs ...Pair) ([]byte, error) {
 	for _, m := range ms {
 		present[m.key] = true
 	}
-	out := make([]member, 0, len(ms)+len(pairs))
+	out := make([]member, 0, len(ms))
 	changed := false
 	for _, m := range ms {
+		drop := false
 		for _, p := range pairs {
-			if m.key == p.Old && !present[p.New] {
-				out = append(out, member{p.New, m.val})
-				present[p.New] = true
+			if m.key == p.Old {
+				if present[p.New] {
+					drop = true
+				} else {
+					m.key = p.New
+					present[p.New] = true
+				}
 				changed = true
 			}
 		}
-		out = append(out, m)
+		if !drop {
+			out = append(out, m)
+		}
 	}
 	if !changed {
 		return data, nil
@@ -409,18 +415,52 @@ func compact(b []byte) []byte {
 	return buf.Bytes()
 }
 
-// AddNewToMap adds, for each key of m with a new name, the new key with the
-// same value, unless it is already there. It is for JSON objects built as
-// maps.
-func AddNewToMap[V any](m map[string]V) map[string]V {
+// RenameMapNew moves each key of m with a new name onto that name alone, a
+// new key already present winning. It is for JSON objects built as maps,
+// whose keys this build writes (error details).
+func RenameMapNew[V any](m map[string]V) map[string]V {
 	for k, v := range m {
 		if n := NewKey(k); n != "" {
 			if _, ok := m[n]; !ok {
 				m[n] = v
 			}
+			delete(m, k)
 		}
 	}
 	return m
+}
+
+// ToNewInMap moves each pair's old key in m onto its new key, the new value
+// winning when both are there. It is for patches a reader accepts under
+// either name and then works with under the new one (amendments, whose
+// changed-field list names the new field).
+func ToNewInMap[V any](m map[string]V, pairs ...Pair) {
+	for _, p := range pairs {
+		if v, ok := m[p.Old]; ok {
+			if _, have := m[p.New]; !have {
+				m[p.New] = v
+			}
+			delete(m, p.Old)
+		}
+	}
+}
+
+// OldViewOf is data, v's JSON as this build writes it, as a build from
+// before the rename wrote it: each key v's type renamed goes back to its old
+// name, in nested structs, slices and map values too. Digests hash this
+// view, so a plan, request or job stored before B1, under both names in B1,
+// or under the new name now all hash to the same digest. The view is
+// type-aware on purpose: a key that always said "task" (task_id on some
+// types) must not be mapped back just because another type's bead_id became
+// task_id, and only v's type says which is which. Data that is not one JSON
+// value, and values whose type carries no renamed keys (maps, raw messages),
+// come back as they are.
+func OldViewOf(data []byte, v any) []byte {
+	b, err := Normalize(data, v)
+	if err != nil {
+		return data
+	}
+	return b
 }
 
 // PreferNewNamed is PreferNew for the given pairs in every object in data,

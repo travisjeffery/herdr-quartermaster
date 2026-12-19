@@ -998,7 +998,7 @@ func rpcFindMatchingReceipt(
 		if susp.WaitKind == rpcWaitKindRunCommand && len(susp.ObligationIDs) == 0 {
 			if ranLine, ok := rpcFindMatchingRanLine(liveTask.Notes, susp.RunCommand, susp.WaitNoteLineCount); ok {
 				candidates = append(candidates, rpcWaitReceipt{
-					Source:           compatKindTaskNote,
+					Source:           kindTaskNote,
 					TaskID:           susp.TaskID,
 					WaitQuestionHash: susp.WaitQuestionHash,
 					RanLine:          ranLine,
@@ -1008,7 +1008,7 @@ func rpcFindMatchingReceipt(
 			// Scan live task notes recorded strictly after this wait first, then post-suspension journal entries.
 			if ansLine, ok := rpcFindLegacyAnswerLineAfterWait(liveTask.Notes, susp.WaitQuestionHash, susp.WaitNoteLineCount); ok {
 				candidates = append(candidates, rpcWaitReceipt{
-					Source:     compatKindTaskNote,
+					Source:     kindTaskNote,
 					TaskID:     susp.TaskID,
 					AnswerText: ansLine,
 				})
@@ -1018,7 +1018,7 @@ func rpcFindMatchingReceipt(
 				for i := len(lines) - 1; i >= start; i-- {
 					if strings.HasPrefix(lines[i], "NEEDS_ME ANSWERED:") {
 						candidates = append(candidates, rpcWaitReceipt{
-							Source:     compatKindTaskNote,
+							Source:     kindTaskNote,
 							TaskID:     susp.TaskID,
 							AnswerText: lines[i],
 						})

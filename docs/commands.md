@@ -4,7 +4,7 @@ Full CLI reference, interactive board controls, Herdr sidebar and keybindings, h
 
 For the overview, see [README.md](../README.md). For quick setup, see [docs/quickstart.md](quickstart.md). For `config.toml` and the autonomy dial, see [docs/configuration.md](configuration.md).
 
-A task has two names for now, while builds from before the rename are still running. Flags take `--task`/`--tasks` and the old `--bead`/`--beads`; workers get `QUARTERMASTER_TASK` and `QUARTERMASTER_BEAD`; JSON carries the `task` keys and the old keys with the same values, and every reader accepts either, the new one winning. Values that can't be doubled (plan ops, event kinds, error codes) are still written in the old spelling and read in either. Digests and hashes cover the old keys only, so nothing already stored changes its name.
+A task is written under one name now. Flags take `--task`/`--tasks` only; workers get `QUARTERMASTER_TASK`; JSON, `key=value` output, MCP schemas and the web UI carry the `task` keys alone, and the values that couldn't be doubled (plan ops, event kinds, error codes) use the new spelling. Readers still accept the old names for anything already on disk or already stored, the new one winning, and the first command after the upgrade rewrites quartermaster's own state files once — archives, transcripts and backups keep their original bytes. Digests cover the old spelling, so a plan or request stored before the rename keeps the digest its approval or idempotency key was bound to. `BEADS_DIR` and `BEADS_ACTOR` remain where the legacy `bd` may still run, because those are its variables; they go when it does.
 
 ## CLI commands
 

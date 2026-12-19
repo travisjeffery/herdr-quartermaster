@@ -1169,7 +1169,7 @@ func intakeLevelFail(env IntakeEnv, d *IntakeDecision, r IntakeRule, dial, cls, 
 	if env.event != nil {
 		summary := fmt.Sprintf("intake started %s (%s) under rule %s but could not set %s%d: %s. Its worker is running at the dial's level %d; set the level with `quartermaster autonomy level %d %s`.",
 			d.Task, shortTitle(d.Title, 60), r.Name, levelLabel, n, shortTitle(err.Error(), 200), dial, n, d.Task)
-		if eerr := env.event(Event{Task: d.Task, Kind: EventIntakeFailed, Summary: summary, At: now, Clears: &InboxCondition{Kind: compatEventTaskClosed, Task: d.Task}}); eerr != nil && env.logf != nil {
+		if eerr := env.event(Event{Task: d.Task, Kind: EventIntakeFailed, Summary: summary, At: now, Clears: &InboxCondition{Kind: eventTaskClosed, Task: d.Task}}); eerr != nil && env.logf != nil {
 			env.logf("intake: %s: inbox: %v", d.Task, eerr)
 		}
 	}
@@ -1209,7 +1209,7 @@ func intakeFail(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, err 
 		if env.event != nil {
 			summary := fmt.Sprintf("intake could not start %s (%s) after %d tries; labelled %s, so intake leaves it alone until the label is removed. Last error: %s",
 				d.Task, shortTitle(d.Title, 60), ts.Failures, intakeFailedLabel, shortTitle(err.Error(), 200))
-			if eerr := env.event(Event{Task: d.Task, Kind: EventIntakeFailed, Summary: summary, At: now, Clears: &InboxCondition{Kind: compatEventTaskClosed, Task: d.Task}}); eerr != nil && env.logf != nil {
+			if eerr := env.event(Event{Task: d.Task, Kind: EventIntakeFailed, Summary: summary, At: now, Clears: &InboxCondition{Kind: eventTaskClosed, Task: d.Task}}); eerr != nil && env.logf != nil {
 				env.logf("intake: %s: inbox: %v", d.Task, eerr)
 			}
 		}

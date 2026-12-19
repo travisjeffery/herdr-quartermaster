@@ -5,13 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Shared run lifecycle states (delegations and coordinator jobs).
@@ -152,7 +152,7 @@ const (
 var (
 	runResultSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	runResultFields   = []string{
-		"outcome", "summary", compatTasksKey, "changes", "artifacts",
+		"outcome", "summary", tasksKey, "changes", "artifacts",
 		"open_decisions", "nothing_changed", "next", "error", "verified",
 	}
 )
@@ -218,7 +218,7 @@ func NormalizeRunResult(r RunResult) (RunResult, error) {
 		field string
 		n     int
 	}{
-		{compatTasksKey, len(r.Tasks)},
+		{tasksKey, len(r.Tasks)},
 		{"changes", len(r.Changes)},
 		{"artifacts", len(r.Artifacts)},
 		{"open_decisions", len(r.OpenDecisions)},
@@ -238,7 +238,7 @@ func NormalizeRunResult(r RunResult) (RunResult, error) {
 		}
 		if !ValidTaskID(b) {
 			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
-				map[string]any{"field": compatTasksKey}, "invalid task id %s", runQuote(b))
+				map[string]any{"field": tasksKey}, "invalid task id %s", runQuote(b))
 		}
 		if !slices.Contains(out.Tasks, b) {
 			out.Tasks = append(out.Tasks, b)
@@ -340,7 +340,6 @@ func runResultFieldMap(r RunResult) (map[string]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	b = compatjson.OldView(b) // fields keep their old names here, so a changed-field list does not double
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err
@@ -379,7 +378,7 @@ func RunResultEqual(a, b RunResult) bool {
 // normalizing the result, computing the changed top-level fields, and stripping
 // any Verified entries whose top-level field changed (matching runresult.go:amendRunResult).
 func AmendRunResult(base RunResult, patch map[string]json.RawMessage) (RunResult, []string, error) {
-	compatjson.PreferNewInMap(patch, compatjson.PairsOf[RunResult]()...)
+	compatjson.ToNewInMap(patch, compatjson.PairsOf[RunResult]()...) // a patch may name either; the changed list names the new field
 	if _, ok := patch["verified"]; ok {
 		return RunResult{}, nil, NewCodedError("invalid_result", ErrInvalidInput, false,
 			map[string]any{"floor": runFloorVerified, "floors": []string{runFloorVerified}, "field": "verified"},
@@ -432,6 +431,9 @@ func AmendRunResult(base RunResult, patch map[string]json.RawMessage) (RunResult
 		merged.Verified = slices.DeleteFunc(merged.Verified, func(v RunVerification) bool {
 			top, _, _ := strings.Cut(v.Field, ".")
 			top, _, _ = strings.Cut(top, "[")
+			if n := compatjson.NewKey(top); n != "" {
+				top = n // a confirmation stored before B2 names the old field
+			}
 			return slices.Contains(changed, top)
 		})
 		if len(merged.Verified) == 0 {

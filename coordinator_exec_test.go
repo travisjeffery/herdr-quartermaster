@@ -1664,7 +1664,7 @@ func TestCoordinatorExecPrompts(t *testing.T) {
 	head, _, _ := strings.Cut(p, "\n")
 	var meta struct {
 		ID   string `json:"delegation_id"`
-		Task string `json:"bead"` // compat: phase B (#434)
+		Task string `json:"task"` // compat: phase B (#434)
 	}
 	if !strings.HasPrefix(head, coordinatorExecDelegationTag+" ") || json.Unmarshal([]byte(strings.TrimPrefix(head, coordinatorExecDelegationTag+" ")), &meta) != nil ||
 		meta.ID != d.ID || meta.Task != "b-1" {

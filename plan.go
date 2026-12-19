@@ -19,9 +19,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Execution plans (docs/design/execution-plan.md): a plan is a list of typed
@@ -122,8 +122,8 @@ func parsePlan(data []byte) (Plan, error) {
 		if s.Op == "" {
 			return p, bad("no op")
 		}
-		s.Op = canonicalPlanOp(s.Op) // readers take either spelling; the stored plan keeps the old one until B2
-		if s.Op == compatOpTaskClose || strings.EqualFold(s.Op, "close") {
+		s.Op = canonicalPlanOp(s.Op) // readers take either spelling; the stored plan carries the new one
+		if s.Op == opTaskClose || strings.EqualFold(s.Op, "close") {
 			return p, protocol.NewDelegatedCloseDisabledError(protocol.TaskStatusOpen)
 		}
 		if s.Class < 0 || s.Class > 9 {
@@ -179,14 +179,22 @@ func parsePlan(data []byte) (Plan, error) {
 // canonical is p as JSON with every object's keys sorted and no HTML
 // escaping, so the digest depends only on what the plan says.
 func (p Plan) canonical() ([]byte, error) {
+	// The digest view, not the stored plan: ops go back to the spelling
+	// every plan stored before B2 was digested under, the way the keys do
+	// below. An approval binds to this digest, so switching the writer to
+	// task.hold must not orphan one granted for the same plan.
+	p.Steps = slices.Clone(p.Steps)
+	for i := range p.Steps {
+		p.Steps[i].Op = oldWireValue(p.Steps[i].Op)
+	}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
 	}
 	// The digest names the plan, so it hashes the old keys only: a plan
-	// stored before B1 keeps its name, and one written now hashes the
-	// same on an older build.
-	b = compatjson.OldView(b)
+	// stored before B1, under both names in B1, or under the new name now
+	// all keep the same digest.
+	b = compatjson.OldViewOf(b, p)
 	var v any
 	if err := json.Unmarshal(b, &v); err != nil {
 		return nil, err

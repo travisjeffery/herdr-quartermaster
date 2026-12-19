@@ -149,7 +149,7 @@ func TestUnverifiableHandedToCoordinator(t *testing.T) {
 			t.Errorf("inbox summary lacks %q: %s", want, f.events[0].Summary)
 		}
 	}
-	if c := defaultInboxCondition(f.events[0]); c.Kind != "bead_closed" {
+	if c := defaultInboxCondition(f.events[0]); c.Kind != "task_closed" {
 		t.Errorf("inbox condition: %+v", c)
 	}
 	// The note says who has it and lists each blocked criterion.

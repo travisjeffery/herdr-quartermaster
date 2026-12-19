@@ -54,7 +54,7 @@ func (e CodedError) MarshalJSON() ([]byte, error) {
 		for k, v := range p.Details {
 			d[k] = v
 		}
-		p.Details = compatjson.AddNewToMap(d)
+		p.Details = compatjson.RenameMapNew(d)
 	}
 	return json.Marshal(p)
 }

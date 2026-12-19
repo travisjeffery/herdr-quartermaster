@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"io"
 	"io/fs"
 	"log"
@@ -21,7 +22,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // The executor (docs/design/execution-plan.md, "Execution and durability")
@@ -510,7 +510,25 @@ const journalExec = "exec"
 
 func runDir() string              { return filepath.Join(stateDir(), "run") }
 func controlSocket() string       { return filepath.Join(runDir(), "executor.sock") }
-func taskSocket(id string) string { return filepath.Join(runDir(), compatTasksKey, id+".sock") }
+func taskSocket(id string) string { return filepath.Join(runDir(), tasksKey, id+".sock") }
+
+// taskSocketToDial is taskSocket, or the socket under the directory name
+// from before B2 when only that one is there. An executor that has not
+// restarted since the rename still listens under the old directory, and a
+// plan should reach it rather than report no executor. New sockets are only
+// ever opened under run/tasks, and the executor prunes the old directory
+// when it starts, so the fallback empties itself.
+func taskSocketToDial(id string) string {
+	sock := taskSocket(id)
+	if _, err := os.Stat(sock); err == nil {
+		return sock
+	}
+	old := filepath.Join(runDir(), compatTasksKey, id+".sock")
+	if _, err := os.Stat(old); err == nil {
+		return old
+	}
+	return sock
+}
 
 // taskName is what a task id must look like to name a socket or lock file.
 var taskName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -584,6 +602,9 @@ func (x *executor) serve(ctx context.Context) error {
 			open[b.ID+".sock"] = true
 		}
 	}
+	// Sockets under the pre-B2 directory name go with the restart that
+	// replaces the executor listening on them.
+	_ = os.RemoveAll(filepath.Join(runDir(), compatTasksKey))
 	// A socket left by a task that is no longer active goes.
 	if entries, err := os.ReadDir(filepath.Dir(taskSocket("x"))); err == nil {
 		for _, e := range entries {
@@ -802,7 +823,7 @@ func planRun(data []byte, w io.Writer) error {
 		if err := json.Unmarshal(data, &p); err != nil || p.Task == "" {
 			return fmt.Errorf("%w: no task, and no QUARTERMASTER_EXEC_SOCKET", errPlan)
 		}
-		sock = taskSocket(p.Task)
+		sock = taskSocketToDial(p.Task)
 	}
 	resp, err := execCall(sock, execRequest{Run: data}, 0)
 	if err != nil {

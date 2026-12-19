@@ -87,14 +87,14 @@ func (e coordCmdEnv) coordTask(flagTask string, a qmpActor, action string) (stri
 		task = own
 	}
 	if task == "" {
-		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey},
 			"name the task to %s for with --task <task> (a worker's own task is the default)", action)
 	}
-	if err := checkCoordTask(compatTaskKey, task); err != nil {
+	if err := checkCoordTask(taskKey, task); err != nil {
 		return "", err
 	}
 	if own != "" && task != own {
-		return "", qmpErr(qmpNotAuthorized, map[string]any{compatTaskKey: task, compatScopeOwnTask: own},
+		return "", qmpErr(qmpNotAuthorized, map[string]any{taskKey: task, ownTaskScope: own},
 			"a worker may %s only for its own task (%s), not for %s", action, own, task)
 	}
 	return task, nil
@@ -345,7 +345,7 @@ func signalListCmd(e coordCmdEnv, args []string) error {
 		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal list [--task B] [--json]")
 	}
 	if err == nil && *task != "" {
-		err = checkCoordTask(compatTaskKey, *task)
+		err = checkCoordTask(taskKey, *task)
 	}
 	var sigs []signalRecord
 	if err == nil {
@@ -479,9 +479,9 @@ func coordWatchErr(task string, err error) error {
 	}
 	switch {
 	case errors.Is(err, errTaskNotFound):
-		return qmpErr(qmpNotFound, map[string]any{compatTaskKey: task}, "%v", err)
+		return qmpErr(qmpNotFound, map[string]any{taskKey: task}, "%v", err)
 	case errors.Is(err, errWatchTaskClosed):
-		return qmpErr(qmpInvalidRequest, map[string]any{compatTaskKey: task}, "%v", err)
+		return qmpErr(qmpInvalidRequest, map[string]any{taskKey: task}, "%v", err)
 	}
 	return err
 }

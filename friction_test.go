@@ -324,7 +324,7 @@ func TestFrictionCLIReportAndList(t *testing.T) {
 		"report",
 		"--category", "tooling",
 		"--command", "go",
-		"--bead", "task-202",
+		"--task", "task-202",
 		"--role", "implementer",
 		"go", "test", "cache", "permission", "denied", "on", "task-202",
 	})
@@ -396,7 +396,7 @@ func TestFrictionCLIReportAndList(t *testing.T) {
 		{"--category", "bogus", "something"},
 		{"--summary", "one", "two"},
 		{"--tool", "go", "--command", "git", "conflict"},
-		{"--bead", "bad task!", "summary"},
+		{"--task", "bad task!", "summary"},
 		{"--role", "BAD_ROLE", "summary"},
 		{"--role", "bad role!", "summary"},
 		{"list", "extra-pos"},

@@ -19,18 +19,26 @@ import (
 )
 
 // compatOldEqual reports whether got matches want, a fixture an older build
-// wrote, as that build reads it: equal bytes, or equal JSON once the new
-// names step B1 of GitHub issue 434 writes beside the old ones are left out.
+// wrote: equal bytes, or equal JSON once both sides carry the names step B2
+// of GitHub issue 434 writes. The fixtures stay in the old spelling on
+// purpose, because they are also the evidence that an old file still loads.
 func compatOldEqual(got, want []byte) bool {
-	return bytes.Equal(got, want) || bytes.Equal(compatjson.OldView(got), compatjson.OldView(want))
+	if bytes.Equal(got, want) {
+		return true
+	}
+	g, gok := rewriteTaskNamesJSON(got)
+	w, wok := rewriteTaskNamesJSON(want)
+	return gok && wok && bytes.Equal(g, w)
 }
 
-// Step B1 of GitHub issue 434: a task has both names everywhere a name is
-// stored or crosses a process, so a build from before B1 and this one can
-// share state. These tests pin the two directions and the surfaces that
-// cannot simply double a key.
+// Steps B1 and B2 of GitHub issue 434. B1 wrote both names everywhere a name
+// is stored or crosses a process; B2 drops the old name from every writer
+// while readers go on accepting it, switches the values that could not be
+// doubled, and rewrites the state files once. These tests pin the old
+// fixtures still loading, the writers carrying only the new name, and the
+// digests not moving in either step.
 
-func TestB1OldFixtureLoadsAndNewWriteSatisfiesOldReader(t *testing.T) {
+func TestB2OldFixtureLoadsAndNewWriteCarriesOnlyTheNewName(t *testing.T) {
 	// As a build from before B1 wrote it: old keys only, nested too.
 	old := []byte(`{"id":"dlg-1","goal":"g","bead":"t-1","created_by":"desk","created_at":"2026-12-19T00:00:00Z","state":"done","terminal":true,"beads":["t-1","t-2"],"result":{"outcome":"done","summary":"s","beads":["t-1"]},"updated_at":"2026-12-19T01:00:00Z"}`)
 	var d Delegation
@@ -44,28 +52,22 @@ func TestB1OldFixtureLoadsAndNewWriteSatisfiesOldReader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"task":"t-1"`, `"bead":"t-1"`, `"tasks":["t-1","t-2"]`, `"beads":["t-1","t-2"]`, `"tasks":["t-1"]`} {
+	for _, want := range []string{`"task":"t-1"`, `"tasks":["t-1","t-2"]`, `"tasks":["t-1"]`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("new write has no %s: %s", want, b)
 		}
 	}
-	// A reader that knows only the old names, written out here so it cannot
-	// drift with the production type.
-	var oldReader struct {
-		Task   string   `json:"bead"`
-		Tasks  []string `json:"beads"`
-		Result struct {
-			Tasks []string `json:"beads"`
-		} `json:"result"`
+	if strings.Contains(string(b), "bead") {
+		t.Errorf("new write still carries an old key: %s", b)
 	}
-	if err := json.Unmarshal(b, &oldReader); err != nil {
-		t.Fatal(err)
-	}
-	if oldReader.Task != "t-1" || len(oldReader.Tasks) != 2 || len(oldReader.Result.Tasks) != 1 {
-		t.Fatalf("old-only reader: %+v", oldReader)
+	// The B1 form, both names at once, loads too: state written between the
+	// two steps is the common case at install time.
+	var both Delegation
+	if err := json.Unmarshal([]byte(`{"task":"t-1","bead":"t-1","tasks":["t-1"],"beads":["t-1"]}`), &both); err != nil || both.Task != "t-1" || len(both.Tasks) != 1 {
+		t.Fatalf("both-names fixture: %+v %v", both, err)
 	}
 	if !compatOldEqual(b, old) {
-		t.Errorf("new write is not the old fixture plus new names:\n%s\n%s", b, old)
+		t.Errorf("new write is not the old fixture under the new names:\n%s\n%s", b, old)
 	}
 	// The new name alone reads, and it wins when the two disagree.
 	var d2 Delegation
@@ -88,7 +90,7 @@ func TestB1EmbeddedFieldsSurvive(t *testing.T) {
 		t.Errorf("signal output lost deduped: %s", b)
 	}
 	b, _ = json.Marshal(runResultRequest{V: 1, RunResult: RunResult{Outcome: "done", Summary: "s", Tasks: []string{"t-1"}}})
-	if !strings.Contains(string(b), `"v":1`) || !strings.Contains(string(b), `"tasks":["t-1"]`) || !strings.Contains(string(b), `"beads":["t-1"]`) {
+	if !strings.Contains(string(b), `"v":1`) || !strings.Contains(string(b), `"tasks":["t-1"]`) || strings.Contains(string(b), "bead") {
 		t.Errorf("result request: %s", b)
 	}
 	var req runResultRequest
@@ -132,6 +134,51 @@ func TestB1DigestsDoNotMove(t *testing.T) {
 	}
 }
 
+func TestB2PlanDigestSurvivesTheOpSwitch(t *testing.T) {
+	// The sharp edge of B2: the op is a value inside the digested plan, so
+	// switching the writer to task.hold would orphan every approval bound to
+	// a plan digested under the old op unless the digest view mapped it back.
+	// All three stored forms of one plan must keep one digest.
+	var want string
+	for _, in := range [][]byte{
+		[]byte(`{"bead":"t-1","steps":[{"op":"bead.hold","text":"x","class":3}]}`),              // before B1
+		[]byte(`{"task":"t-1","bead":"t-1","steps":[{"op":"bead.hold","text":"x","class":3}]}`), // B1
+		[]byte(`{"task":"t-1","steps":[{"op":"task.hold","text":"x","class":3}]}`),              // B2
+	} {
+		p, err := parsePlan(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Steps[0].Op != opTaskHold {
+			t.Fatalf("stored op = %q, want the new spelling", p.Steps[0].Op)
+		}
+		got, err := p.digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want == "" {
+			want = got
+			// And it is the pre-B1 digest itself, not merely a stable one.
+			if pre := sha256Hex([]byte(`{"bead":"t-1","steps":[{"class":3,"op":"bead.hold","text":"x"}]}`)); got != pre {
+				t.Errorf("plan digest = %s, want the pre-B1 digest %s", got, pre)
+			}
+		} else if got != want {
+			t.Errorf("plan digest moved across spellings: %s, want %s (%s)", got, want, in)
+		}
+	}
+	// A key that always said task must not be mapped back just because
+	// another type's old key became it, which is why the digest view is
+	// type-aware rather than a text substitution.
+	type native struct {
+		TaskID string `json:"task_id"`
+		Task   string `json:"bead,omitempty"`
+	}
+	b := []byte(`{"task_id":"a","task":"b"}`) // as a B2 writer names them
+	if got := string(compatjson.OldViewOf(b, native{})); !strings.Contains(got, `"task_id":"a"`) || !strings.Contains(got, `"bead":"b"`) {
+		t.Errorf("digest view rewrote a native task_id: %s", got)
+	}
+}
+
 func TestB1StrictReadersTakeNewNameAndStayStrict(t *testing.T) {
 	if _, err := parsePlan([]byte(`{"task":"t-1","steps":[{"op":"opaque","text":"true"}],"nope":1}`)); err == nil {
 		t.Error("plan: an unknown field was accepted")
@@ -164,13 +211,13 @@ func TestB1AmendPatchNewName(t *testing.T) {
 	if len(merged.Tasks) != 1 || merged.Tasks[0] != "t-2" {
 		t.Fatalf("amended tasks: %+v", merged)
 	}
-	if len(changed) != 1 || changed[0] != compatTasksKey {
-		t.Errorf("changed fields = %v, want the old name once", changed)
+	if len(changed) != 1 || changed[0] != tasksKey {
+		t.Errorf("changed fields = %v, want the new name once", changed)
 	}
 }
 
 func TestB1FlagsAndEnvironment(t *testing.T) {
-	for _, args := range [][]string{{"--task", "t-1"}, {"--bead", "t-1"}, {"--task", "t-1", "--bead", "t-1"}} {
+	for _, args := range [][]string{{"--task", "t-1"}, {"-task=t-1"}} {
 		fs := flag.NewFlagSet("x", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		v := taskFlag(fs, "the task")
@@ -181,8 +228,16 @@ func TestB1FlagsAndEnvironment(t *testing.T) {
 	fs := flag.NewFlagSet("x", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	taskFlag(fs, "the task")
-	if err := fs.Parse([]string{"--task", "t-1", "--bead", "t-2"}); err == nil {
-		t.Error("disagreeing --task and --bead were accepted")
+	// The old flag is gone, not an alias: nothing stored names a flag, and
+	// the live callers were checked before B2 dropped it.
+	if err := fs.Parse([]string{"--bead", "t-1"}); err == nil {
+		t.Error("--bead was accepted")
+	}
+	fs2 := flag.NewFlagSet("x", flag.ContinueOnError)
+	fs2.SetOutput(io.Discard)
+	tasksFlag(fs2, "the tasks")
+	if err := fs2.Parse([]string{"--beads", "t-1"}); err == nil {
+		t.Error("--beads was accepted")
 	}
 	var buf bytes.Buffer
 	fs.SetOutput(&buf)
@@ -197,35 +252,50 @@ func TestB1FlagsAndEnvironment(t *testing.T) {
 	if got := workerTaskEnv(get(map[string]string{envTask: "t-new", compatEnvTask: "t-old"})); got != "t-new" {
 		t.Errorf("new variable should win: %q", got)
 	}
-	if got := taskEnvAssigns("t-1"); !reflect.DeepEqual(got, []string{"QUARTERMASTER_TASK=t-1", "QUARTERMASTER_BEAD=t-1"}) {
+	if got := taskEnvAssigns("t-1"); !reflect.DeepEqual(got, []string{"QUARTERMASTER_TASK=t-1"}) {
 		t.Errorf("worker environment: %v", got)
 	}
 }
 
 func TestB1ValuesAndKeyValue(t *testing.T) {
-	// Writers keep the old spelling; readers and filters take either.
+	// Writers switched; readers and filters take either, because the log
+	// and the inbox hold values from both sides of the step.
 	if !isTaskClosedKind("task_closed") || !isTaskClosedKind(compatEventTaskClosed) {
 		t.Error("task-closed kind")
 	}
-	f, err := validateEventFilter(EventFilter{Kinds: []string{"task.close"}})
-	if err != nil || len(f.Kinds) != 1 || f.Kinds[0] != compatOpTaskClose {
-		t.Errorf("kind filter: %+v %v", f, err)
+	for _, spelling := range []string{"task.close", compatOpTaskClose} {
+		f, err := validateEventFilter(EventFilter{Kinds: []string{spelling}})
+		if err != nil || len(f.Kinds) != 2 || !f.matches(qmpEvent{Kind: "task.close"}) || !f.matches(qmpEvent{Kind: compatOpTaskClose}) {
+			t.Errorf("kind filter for %s should match both spellings: %+v %v", spelling, f, err)
+		}
+	}
+	// A prefix stays as written: task.* is a family of its own.
+	if f, err := validateEventFilter(EventFilter{Kinds: []string{"task.*"}}); err != nil || len(f.Kinds) != 1 {
+		t.Errorf("prefix filter: %+v %v", f, err)
 	}
 	if _, err := parsePlan([]byte(`{"task":"t-1","steps":[{"op":"task.close"}]}`)); err == nil {
 		t.Error("task.close was not refused the way the old spelling is")
 	}
-	p, err := parsePlan([]byte(`{"task":"t-1","steps":[{"op":"task.hold","text":"x"}]}`))
-	if err != nil || p.Steps[0].Op != compatOpTaskHold {
-		t.Errorf("plan op should be stored in the old spelling: %+v %v", p, err)
+	for _, in := range []string{`{"task":"t-1","steps":[{"op":"task.hold","text":"x"}]}`, `{"bead":"t-1","steps":[{"op":"bead.hold","text":"x"}]}`} {
+		p, err := parsePlan([]byte(in))
+		if err != nil || p.Steps[0].Op != opTaskHold {
+			t.Errorf("plan op should be stored in the new spelling: %+v %v", p, err)
+		}
 	}
-	if got := canonicalWireValue("outside_task_scope"); got != compatOutsideTaskScope {
+	if got := newWireValue(compatOutsideTaskScope); got != outsideTaskScope {
 		t.Errorf("error code: %q", got)
 	}
+	if c := defaultInboxCondition(Event{Kind: EventUnblocked, Task: "t-1"}); c.Kind != eventTaskClosed {
+		t.Errorf("clear condition should be written in the new spelling: %+v", c)
+	}
 	out := formatQMStatus(QMStatus{Req: "r", State: "done", Task: "t-1", TaskStatus: "closed", Job: "j"})
-	for _, want := range []string{"task=t-1\n", "bead=t-1\n", "task_status=closed\n", "bead_status=closed\n"} {
+	for _, want := range []string{"task=t-1\n", "task_status=closed\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("qm-status has no %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "bead") {
+		t.Errorf("qm-status still prints an old key:\n%s", out)
 	}
 }
 
@@ -250,8 +320,8 @@ func TestB1HTTPQueryAndMCP(t *testing.T) {
 	defs := buildMCPToolDefs(mcpProfile{AllowedTools: []string{"qm_lease_acquire", "qm_query"}})
 	for _, d := range defs {
 		props, _ := d.InputSchema["properties"].(map[string]any)
-		if props[taskKey] == nil || props[compatTaskKey] == nil {
-			t.Errorf("%s schema should carry both names: %v", d.Name, props)
+		if props[taskKey] == nil || props[compatTaskKey] != nil {
+			t.Errorf("%s schema should teach only the new name: %v", d.Name, props)
 		}
 		if req, _ := d.InputSchema["required"].([]string); strings.Contains(strings.Join(req, ","), compatTaskKey) {
 			t.Errorf("%s still requires the old name: %v", d.Name, req)
@@ -259,10 +329,10 @@ func TestB1HTTPQueryAndMCP(t *testing.T) {
 	}
 }
 
-// Every named struct with a renamed JSON key writes both names. The list in
+// Every named struct with a renamed JSON key writes the new name and reads either. The list in
 // compat_json.go is long and hand-kept, so this scan is what stops a new type
-// from quietly shipping the old key alone.
-func TestB1EveryRenamedJSONTypeWritesBothNames(t *testing.T) {
+// from quietly shipping the old key.
+func TestB2EveryRenamedJSONTypeHasAMarshaler(t *testing.T) {
 	for _, dir := range []string{".", "internal/store", "tools/deeprel-target"} {
 		renamed, marshalers := map[string]string{}, map[string]bool{}
 		entries, err := os.ReadDir(dir)
@@ -318,5 +388,121 @@ func TestB1EveryRenamedJSONTypeWritesBothNames(t *testing.T) {
 				t.Errorf("%s: %s (%s) has a renamed JSON key and no MarshalJSON; add it to compat_json.go, or say in that file why it writes one name", dir, name, file)
 			}
 		}
+	}
+}
+
+func TestB2StateRewriteRunsOnceAndLeavesArchivesAlone(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", root)
+	write := func(rel, body string) string {
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	plan := write("plans/abc.json", `{"bead":"t-1","steps":[{"op":"bead.hold","text":"bead_closed","class":3}]}`+"\n")
+	both := write("state.json", `{"task":"t-new","bead":"t-old","bead_status":"open","clears":{"kind":"bead_closed","bead":"t-1"},"n":9007199254740993}`)
+	log := write("events/log.jsonl", "{\"bead\":\"t-1\"}\nnot json\n\n{\"kind\":\"bead_note\",\"field\":\"beads\"}\n")
+	archive := write("inbox/archive.json", `{"bead":"t-1"}`)
+	transcript := write("rpc/t-1/session.json", `{"bead":"t-1"}`)
+	broken := write("cards/broken.json", `{"bead":`)
+	if msgs := rewriteTaskNamesOnce(); len(msgs) != 1 {
+		t.Fatalf("rewrite messages: %v", msgs)
+	}
+	read := func(path string) string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if got := read(plan); !strings.Contains(got, `"task":"t-1"`) || !strings.Contains(got, `"op":"task.hold"`) || !strings.Contains(got, `"text":"bead_closed"`) {
+		t.Errorf("plan should carry new keys and ops but keep prose: %s", got)
+	}
+	// The rewritten plan keeps the digest it had under the old names.
+	p, err := parsePlan([]byte(read(plan)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.digest(); got != sha256Hex([]byte(`{"bead":"t-1","steps":[{"class":3,"op":"bead.hold","text":"bead_closed"}]}`)) {
+		t.Errorf("rewritten plan digest moved: %s", got)
+	}
+	if got := read(both); strings.Contains(got, "bead") || !strings.Contains(got, `"task":"t-new"`) || !strings.Contains(got, "9007199254740993") || !strings.Contains(got, `"kind":"task_closed"`) {
+		t.Errorf("both-names state: %s", got)
+	}
+	if got := read(log); !strings.Contains(got, "not json") || !strings.Contains(got, `"task":"t-1"`) || !strings.Contains(got, `"kind":"task_note"`) || !strings.Contains(got, `"field":"tasks"`) {
+		t.Errorf("jsonl should rewrite lines it can and keep the rest: %s", got)
+	}
+	for _, path := range []string{archive, transcript, broken} {
+		if got := read(path); !strings.Contains(got, "bead") {
+			t.Errorf("%s should keep its original bytes: %s", path, got)
+		}
+	}
+	if fi, _ := os.Stat(plan); fi.Mode().Perm() != 0o640 {
+		t.Errorf("rewrite changed the mode: %v", fi.Mode())
+	}
+	// Once: the marker stops a second pass, even over a file that appears later.
+	late := write("cards/late.json", `{"bead":"t-2"}`)
+	if msgs := rewriteTaskNamesOnce(); len(msgs) != 0 || !strings.Contains(read(late), "bead") {
+		t.Errorf("second run should do nothing: %v %s", msgs, read(late))
+	}
+	// And without the marker the work is idempotent, which is what makes an
+	// interrupted first run safe to repeat.
+	if err := os.Remove(filepath.Join(root, taskNamesMarker)); err != nil {
+		t.Fatal(err)
+	}
+	before := read(plan)
+	rewriteTaskNamesOnce()
+	if read(plan) != before || strings.Contains(read(late), "bead") {
+		t.Errorf("repeat should be a no-op for done files and finish the rest")
+	}
+}
+
+func TestB2RewriteWaitsForADaemonStart(t *testing.T) {
+	// An install restarts the daemons; a read or a refused submission
+	// promises to leave the state directory as it found it.
+	for _, args := range [][]string{{"ticker", "run"}, {"executor", "run"}, {"tap", "serve"}, {"headless", "watch"}, {"headless", "run"}, {"desk", "daemon", "serve-desk"}} {
+		if !isDaemonStart(args) {
+			t.Errorf("%v should run the rewrite", args)
+		}
+	}
+	for _, args := range [][]string{{"work", "submit"}, {"task", "list"}, {"ticker", "status"}, {"desk"}, nil} {
+		if isDaemonStart(args) {
+			t.Errorf("%v must not rewrite state", args)
+		}
+	}
+}
+
+func TestB2TaskSocketFallsBackToTheOldDirectory(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", root)
+	if got := taskSocket("t-1"); !strings.Contains(got, filepath.Join("run", "tasks")) {
+		t.Fatalf("new sockets belong under run/tasks: %s", got)
+	}
+	if got := taskSocketToDial("t-1"); got != taskSocket("t-1") {
+		t.Errorf("with no socket anywhere, dial the new path: %s", got)
+	}
+	old := filepath.Join(runDir(), compatTasksKey, "t-1.sock")
+	if err := os.MkdirAll(filepath.Dir(old), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := taskSocketToDial("t-1"); got != old {
+		t.Errorf("an executor from before B2 should still be reachable: %s", got)
+	}
+	if err := os.MkdirAll(filepath.Dir(taskSocket("t-1")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskSocket("t-1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := taskSocketToDial("t-1"); got != taskSocket("t-1") {
+		t.Errorf("the new socket should win: %s", got)
 	}
 }

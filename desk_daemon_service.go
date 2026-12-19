@@ -246,16 +246,15 @@ func serviceDropIn(p platformEnv, cfg Config, by, qmBin, args string, searchPath
 	s.WriteString("[Service]\n")
 
 	if backend != storeBackendPG {
-		// Both spellings, because a unit outlives the build that wrote it and
-		// bd reads only the old one (compat_config.go).
+		// Quartermaster's spelling alone (B2): loadConfig puts the
+		// directory in the process environment under bd's name too, for
+		// any bd this process spawns (compat_config.go).
 		if tasksDir := strings.TrimSpace(cfg.TasksDir); tasksDir != "" {
-			for _, name := range []string{envTasksDir, compatEnvTasksDir} {
-				v, err := systemdEscapeEnvLiteral(name, name+"="+tasksDir)
-				if err != nil {
-					return "", err
-				}
-				fmt.Fprintf(&s, "Environment=%s\n", v)
+			v, err := systemdEscapeEnvLiteral(envTasksDir, envTasksDirAssign+tasksDir)
+			if err != nil {
+				return "", err
 			}
+			fmt.Fprintf(&s, "Environment=%s\n", v)
 		}
 	}
 	if cfgEnv := strings.TrimSpace(p.getenv("QUARTERMASTER_CONFIG_DIR")); cfgEnv != "" {

@@ -1616,7 +1616,7 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 				Kind:    EventReviewPassed,
 				Summary: fmt.Sprintf("%s passed skeptical review round %s at %s (can merge): %s", id, roundStr, short(headSHA), shortTitle(summary, 120)),
 				At:      now,
-				Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: headSHA},
+				Clears:  &InboxCondition{Kind: eventTaskClosed, Task: id, Key: headSHA},
 			})
 		}
 		cleanupSpawnedReviewers(env, b, &st, *r, by, now, &res)

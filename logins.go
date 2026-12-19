@@ -873,7 +873,7 @@ func (p loginPass) block(r resolvedLogin, es *LoginEntryState, on string, waitin
 		r.Command, shortTitle(why, 200), who, es.RetryAt.UTC().Format(time.RFC3339))
 	var clears *InboxCondition
 	if on != "" {
-		clears = &InboxCondition{Kind: compatEventTaskClosed, Task: on}
+		clears = &InboxCondition{Kind: eventTaskClosed, Task: on}
 	}
 	if err := p.env.event(Event{Task: on, Kind: EventLoginBlocked, Summary: summary, At: p.now, Clears: clears}); err != nil && p.env.logf != nil {
 		p.env.logf("login %s: inbox: %v", r.Key, err)

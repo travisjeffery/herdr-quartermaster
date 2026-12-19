@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"io"
 	"os"
 	"regexp"
@@ -12,7 +13,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Typed delegation results: what a finished goal run reports, beside the
@@ -122,7 +122,7 @@ type RunVerification struct {
 
 // runResultFields are RunResult's JSON field names: what an amend may
 // replace. TestRunResultFieldsMatchJSONTags keeps the list in step.
-var runResultFields = []string{"outcome", "summary", compatTasksKey, "changes", "artifacts", "open_decisions", "nothing_changed", "next", "error", "verified"}
+var runResultFields = []string{"outcome", "summary", tasksKey, "changes", "artifacts", "open_decisions", "nothing_changed", "next", "error", "verified"}
 
 // runResultRequest is the --result input: a result with the protocol's
 // version.
@@ -216,7 +216,7 @@ func normalizeRunResult(r RunResult) (RunResult, error) {
 	for _, list := range []struct {
 		field string
 		n     int
-	}{{compatTasksKey, len(r.Tasks)}, {"changes", len(r.Changes)}, {"artifacts", len(r.Artifacts)}, {"open_decisions", len(r.OpenDecisions)}, {"next", len(r.Next)}, {"verified", len(r.Verified)}} {
+	}{{tasksKey, len(r.Tasks)}, {"changes", len(r.Changes)}, {"artifacts", len(r.Artifacts)}, {"open_decisions", len(r.OpenDecisions)}, {"next", len(r.Next)}, {"verified", len(r.Verified)}} {
 		if list.n > runResultMaxItems {
 			return RunResult{}, qmpErr(qmpInvalidRequest, map[string]any{"field": list.field, "max": runResultMaxItems},
 				"%s lists %d items; the maximum is %d", list.field, list.n, runResultMaxItems)
@@ -228,7 +228,7 @@ func normalizeRunResult(r RunResult) (RunResult, error) {
 			continue
 		}
 		if !taskName.MatchString(b) {
-			return RunResult{}, runResultInvalid(compatTasksKey, "invalid task id %s", runQuote(b))
+			return RunResult{}, runResultInvalid(tasksKey, "invalid task id %s", runQuote(b))
 		}
 		if !slices.Contains(out.Tasks, b) {
 			out.Tasks = append(out.Tasks, b)
@@ -357,7 +357,7 @@ func runResultFloors(r RunResult) []runFloorFailure {
 	switch r.Outcome {
 	case DelegationDone:
 		if len(r.Tasks) == 0 && len(r.Changes) == 0 && len(r.Artifacts) == 0 && !r.NothingChanged {
-			out = append(out, runFloorFailure{runFloorDoneNamesWork, compatTasksKey,
+			out = append(out, runFloorFailure{runFloorDoneNamesWork, tasksKey,
 				`a done result names what it touched: its tasks (--tasks, or "tasks"), "changes" or "artifacts", or says "nothing_changed": true`})
 		}
 	case DelegationBlocked:
@@ -462,7 +462,7 @@ func readRunResultInput(arg string, stdin io.Reader) ([]byte, error) {
 // it is dropped from verified; a patch naming verified is refused, since
 // only checkers write it.
 func amendRunResult(base RunResult, patch map[string]json.RawMessage) (RunResult, []string, error) {
-	compatjson.PreferNewInMap(patch, compatjson.PairsOf[RunResult]()...)
+	compatjson.ToNewInMap(patch, compatjson.PairsOf[RunResult]()...) // a patch may name either; the changed list names the new field
 	if _, ok := patch["verified"]; ok {
 		return RunResult{}, nil, qmpErr(qmpInvalidResult, map[string]any{"floor": runFloorVerified, "floors": []string{runFloorVerified}, "field": "verified"},
 			"verified is written only by the ticker and the verifier, never by the replier: leave it out")
@@ -513,6 +513,9 @@ func amendRunResult(base RunResult, patch map[string]json.RawMessage) (RunResult
 		merged.Verified = slices.DeleteFunc(merged.Verified, func(v RunVerification) bool {
 			top, _, _ := strings.Cut(v.Field, ".")
 			top, _, _ = strings.Cut(top, "[")
+			if n := compatjson.NewKey(top); n != "" {
+				top = n // a confirmation stored before B2 names the old field
+			}
 			return slices.Contains(changed, top)
 		})
 		if len(merged.Verified) == 0 {
@@ -531,7 +534,6 @@ func runResultFieldMap(r RunResult) (map[string]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	b = compatjson.OldView(b) // fields keep their old names here, so a changed-field list does not double
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err

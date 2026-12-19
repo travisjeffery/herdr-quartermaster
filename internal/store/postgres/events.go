@@ -395,7 +395,7 @@ func pgevQueryEvents(ctx context.Context, q pgevQuerier, after int64, f store.Ev
 	args := []any{after}
 	if f.Task != "" {
 		args = append(args, f.Task)
-		conds = append(conds, fmt.Sprintf("payload->'subject'->>'bead' = $%d", len(args)))
+		conds = append(conds, fmt.Sprintf("coalesce(payload->'subject'->>'task', payload->'subject'->>'bead') = $%d", len(args))) // payloads from before B2 carry the old key
 	}
 	if len(f.Kinds) > 0 {
 		var exact, prefixes []string

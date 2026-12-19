@@ -351,12 +351,12 @@
       if (typeof doc.querySelectorAll === 'function') {
         const attrs = [
           'data-task-link',
-          'data-filter-bead',
-          'data-question-bead',
-          'data-triage-bead',
-          'data-ready-bead',
-          'data-fleet-bead',
-          'data-vis-bead',
+          'data-filter-task',
+          'data-question-task',
+          'data-triage-task',
+          'data-ready-task',
+          'data-fleet-task',
+          'data-vis-task',
         ];
         for (const attr of attrs) {
           let nodes = [];

@@ -150,7 +150,7 @@ func (f EventFilter) Validate() (EventFilter, error) {
 	out.Task = strings.TrimSpace(f.Task)
 	if out.Task != "" && !ValidTaskID(out.Task) {
 		return EventFilter{}, NewCodedError("invalid_request", ErrInvalidInput, false,
-			map[string]any{"field": compatTaskKey}, "task %q is not a valid task id", out.Task)
+			map[string]any{"field": taskKey}, "task %q is not a valid task id", out.Task)
 	}
 	for _, k := range f.Kinds {
 		k = strings.TrimSpace(k)
@@ -161,8 +161,13 @@ func (f EventFilter) Validate() (EventFilter, error) {
 			return EventFilter{}, NewCodedError("invalid_request", ErrInvalidInput, false,
 				map[string]any{"field": "kinds"}, "kind %q is not a valid event kind (noun.action or noun.*)", k)
 		}
-		if !slices.Contains(out.Kinds, k) {
-			out.Kinds = append(out.Kinds, k)
+		// The log holds kinds from both sides of the rename (issue 434,
+		// B2), so a filter naming either spelling of a switched kind
+		// matches both. Prefixes stay as written.
+		for _, spelling := range kindSpellings(k) {
+			if !slices.Contains(out.Kinds, spelling) {
+				out.Kinds = append(out.Kinds, spelling)
+			}
 		}
 	}
 	slices.Sort(out.Kinds)
@@ -181,6 +186,17 @@ func (f EventFilter) Validate() (EventFilter, error) {
 	}
 	slices.Sort(out.Audiences)
 	return out, nil
+}
+
+// kindSpellings is every spelling a filter for k must match. Only the
+// dotted values B2 switched can appear in a kind filter at all.
+func kindSpellings(k string) []string {
+	for _, p := range [][2]string{{"bead.close", "task.close"}, {"bead.hold", "task.hold"}, {"bead.resume", "task.resume"}} {
+		if k == p[0] || k == p[1] {
+			return []string{p[0], p[1]}
+		}
+	}
+	return []string{k}
 }
 
 // Matches reports whether e satisfies f.

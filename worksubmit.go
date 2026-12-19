@@ -17,9 +17,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Unified local CLI bounded write path (quartermaster work submit / cancel)
@@ -440,7 +440,7 @@ func DeriveWorkCaller(_ Config, getenv func(string) string) (WorkCaller, error) 
 	if task := workerTaskEnv(get); task != "" {
 		if !taskName.MatchString(task) {
 			return WorkCaller{}, qmpErr(qmpNotAuthorized,
-				map[string]any{"reason": compatInvalidWorkerTaskEnv},
+				map[string]any{"reason": invalidWorkerTaskEnv},
 				"invalid QUARTERMASTER_TASK in environment")
 		}
 		return WorkCaller{
@@ -474,7 +474,7 @@ func checkWorkCallerBaseAuth(c WorkCaller, op string, now time.Time) error {
 		return qmpErr(qmpNotAuthorized, map[string]any{"reason": "role_not_permitted"}, "caller role %q is not permitted to perform %s", c.Role, op)
 	}
 	if c.TaskScope != "" && !taskName.MatchString(c.TaskScope) {
-		return qmpErr(qmpNotAuthorized, map[string]any{"reason": compatInvalidWorkerTaskEnv}, "invalid caller task scope")
+		return qmpErr(qmpNotAuthorized, map[string]any{"reason": invalidWorkerTaskEnv}, "invalid caller task scope")
 	}
 	return nil
 }
@@ -1076,7 +1076,7 @@ func workCanonicalPayloadDigest(payload any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	b = compatjson.OldView(b) // a digest must not move when keys gain a second name (issue 434, B1)
+	b = compatjson.OldViewOf(b, payload) // a digest must not move when keys are renamed (issue 434, B1/B2)
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	var v any
@@ -1306,13 +1306,13 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	if goal == "" {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "goal"}, "goal is required")
 	}
-	task, err := validateWorkTaskID(compatTaskKey, req.Task)
+	task, err := validateWorkTaskID(taskKey, req.Task)
 	if err != nil {
 		return WorkAdmissionEnvelope{}, err
 	}
 	if opts.Caller.TaskScope != "" && task != opts.Caller.TaskScope {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpNotAuthorized,
-			map[string]any{"reason": compatOutsideTaskScope},
+			map[string]any{"reason": outsideTaskScope},
 			"worker caller may only submit goals for its own task %s", opts.Caller.TaskScope)
 	}
 
@@ -1358,7 +1358,7 @@ func submitWorkGoal(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 		if rec != nil {
 			if opts.Caller.TaskScope != "" && rec.TargetTask != opts.Caller.TaskScope {
 				return qmpErr(qmpNotAuthorized,
-					map[string]any{"reason": compatOutsideTaskScope},
+					map[string]any{"reason": outsideTaskScope},
 					"caller is not authorized to replay submission outside its task scope")
 			}
 			if rec.RequestDigest != digest {
@@ -1486,7 +1486,7 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 	}
 	if opts.Caller.TaskScope != "" && target != opts.Caller.TaskScope {
 		return WorkAdmissionEnvelope{}, qmpErr(qmpNotAuthorized,
-			map[string]any{"reason": compatOutsideTaskScope},
+			map[string]any{"reason": outsideTaskScope},
 			"worker caller may only submit STATUS for its own task %s", opts.Caller.TaskScope)
 	}
 
@@ -1564,7 +1564,7 @@ func submitWorkVerb(req WorkSubmitRequest, corr string, opts WorkWriteOptions, n
 		if rec != nil {
 			if opts.Caller.TaskScope != "" && rec.TargetTask != opts.Caller.TaskScope {
 				return qmpErr(qmpNotAuthorized,
-					map[string]any{"reason": compatOutsideTaskScope},
+					map[string]any{"reason": outsideTaskScope},
 					"caller is not authorized to replay submission outside its task scope")
 			}
 			if rec.RequestDigest != digest {
