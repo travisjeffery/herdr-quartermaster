@@ -127,6 +127,9 @@ Usage:
                                                        lines (no argument: every configured repo). A task's text
                                                        authorizes its work; [profiles] in config says how far
                                                        work in a repo goes when the task doesn't say
+  quartermaster brief <task> | --repo KEY [--role R]   the exact brief a worker dispatched on it would read,
+                [--title T] [--label L] [--agent K]    or on a hypothetical task in repo KEY; same code as
+                [--backend B] [--host H] [--json]      dispatch, and it writes and starts nothing
   quartermaster breaker [reset <task>...] [--json]   tasks whose automated steps are paused after repeated
                                                        failures; only the operator resets one
   quartermaster tell <task> <text>                     prompt the task's worker: a pi worker over its control
