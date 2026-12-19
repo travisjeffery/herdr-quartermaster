@@ -40,6 +40,10 @@ type fakeIntake struct {
 	// labelsAtDispatch are each dispatched task's labels when it was
 	// dispatched.
 	labelsAtDispatch map[string][]string
+	// levelCalls are the levels setLevel was asked for, as id=n; levelErr,
+	// when set, fails setLevel for that task before it writes anything.
+	levelCalls []string
+	levelErr   map[string]error
 }
 
 func newFakeIntake(t *testing.T) *fakeIntake {
@@ -48,7 +52,8 @@ func newFakeIntake(t *testing.T) *fakeIntake {
 	return &fakeIntake{
 		t: t, now: intakeT0, agents: map[string]Agent{}, complete: true,
 		notes: map[string][]string{}, dispatchErr: map[string]error{}, labelsAtDispatch: map[string][]string{},
-		snooze: SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}},
+		levelErr: map[string]error{},
+		snooze:   SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}},
 	}
 }
 
@@ -62,6 +67,21 @@ func (f *fakeIntake) find(id string) *Task {
 }
 
 func (f *fakeIntake) env() IntakeEnv {
+	env := f.baseEnv()
+	// setLevel is the real one, `quartermaster autonomy level`'s path, on
+	// the fake's tasks.
+	env.setLevel = func(id string, n int) error {
+		f.levelCalls = append(f.levelCalls, fmt.Sprintf("%s=%d", id, n))
+		if err := f.levelErr[id]; err != nil {
+			return err
+		}
+		_, err := setLevel(defaultConfig(), autonomyEnv{show: env.show, setLabel: env.setLabel, note: env.note}, id, n, 0, intakeActor, f.now)
+		return err
+	}
+	return env
+}
+
+func (f *fakeIntake) baseEnv() IntakeEnv {
 	return IntakeEnv{
 		nonClosed: func() ([]Task, error) { return slices.Clone(f.tasks), nil },
 		agents:    func() (map[string]Agent, bool, error) { return f.agents, f.complete, nil },
@@ -235,6 +255,7 @@ add_labels = ["review:required"]
 [[intake.rules]]
 name = "bugs"
 types = ["bug"]
+level = 0
 `)
 		if err != nil {
 			t.Fatal(err)
@@ -244,8 +265,11 @@ types = ["bug"]
 			t.Fatalf("intake = %+v", ic)
 		}
 		r := ic.Rules[0]
-		if r.Name != "selected" || r.MaxPriority == nil || *r.MaxPriority != 2 || r.minAge() != 24*time.Hour || r.Agent != "claude" || !slices.Equal(r.AddLabels, []string{"review:required"}) {
+		if r.Name != "selected" || r.MaxPriority == nil || *r.MaxPriority != 2 || r.minAge() != 24*time.Hour || r.Agent != "claude" || !slices.Equal(r.AddLabels, []string{"review:required"}) || r.Level != nil {
 			t.Fatalf("rule = %+v", r)
+		}
+		if l := ic.Rules[1].Level; l == nil || *l != 0 {
+			t.Fatalf("rule bugs level = %v, want 0", l)
 		}
 	})
 
@@ -282,6 +306,8 @@ types = ["bug"]
 		{"unknown role", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nrole = \"wizard\"\n", "unknown role"},
 		{"unknown agent", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nagent = \"robot\"\n", "agent \"robot\""},
 		{"bad priority", "[[intake.rules]]\nname = \"a\"\nmax_priority = 9\n", "max_priority 9"},
+		{"level 8", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nlevel = 8\n", "level 8 must be between 0 and 7"},
+		{"level negative", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nlevel = -1\n", "level -1 must be between 0 and 7"},
 		{"label-unsafe name", "[[intake.rules]]\nname = \"Big Rule\"\nlabels = [\"next\"]\n", "name must match"},
 	}
 	for _, tc := range refusals {
@@ -750,6 +776,197 @@ func TestIntakeDial(t *testing.T) {
 		}
 		if b := f.find("t-1"); slices.Contains(b.Labels, intakeAutoLabel) || slices.Contains(b.Labels, intakeRuleLabel+"selected") {
 			t.Fatalf("labels not rolled back: %v", b.Labels)
+		}
+	})
+}
+
+func TestIntakeRuleLevel(t *testing.T) {
+	ownLevels := func(b *Task) []string {
+		var out []string
+		for _, l := range b.Labels {
+			if strings.HasPrefix(l, levelLabel) {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+
+	t.Run("caps an unselected task below the dial after a class 5 dispatch", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 5, IntakeRule{Name: "work", Types: []string{"bug"}, Level: intP(4)})
+		b := intakeTask("bug-1")
+		b.Type = "bug"
+		f.tasks = []Task{b}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].Class != 5 || rep.Started[0].Level != 5 || rep.Started[0].GivenLevel == nil || *rep.Started[0].GivenLevel != 4 {
+			t.Fatalf("started %+v, want bug-1 dispatched at L5 C5 and given L4", rep.Started)
+		}
+		if got := ownLevels(f.find("bug-1")); !slices.Equal(got, []string{levelLabel + "4"}) {
+			t.Fatalf("level labels = %v, want [autonomy:4]", got)
+		}
+		// The level goes on after the dispatch, not before it.
+		if got := f.labelsAtDispatch["bug-1"]; slices.ContainsFunc(got, func(l string) bool { return strings.HasPrefix(l, levelLabel) }) {
+			t.Fatalf("labels at dispatch %v already carry a level", got)
+		}
+		notes := f.notes["bug-1"]
+		auto := notes[len(notes)-1]
+		if !strings.HasPrefix(auto, "AUTO: [ticker L5 C5] dispatched by intake rule work; given level 4 (rule level 4) — ") {
+			t.Fatalf("AUTO note = %q", auto)
+		}
+		if !slices.ContainsFunc(notes, func(n string) bool { return strings.Contains(n, "autonomy level 4 set by ticker") }) {
+			t.Fatalf("notes %q lack setLevel's audit note", notes)
+		}
+		recs := f.intakeRecords(intakeStarted)
+		if len(recs) != 1 || !strings.Contains(recs[0].Text, "given level 4") {
+			t.Fatalf("started records = %+v", recs)
+		}
+		if len(f.events) != 0 {
+			t.Fatalf("inbox items %+v for a clean start", f.events)
+		}
+	})
+
+	t.Run("never raises: the dial's lower level is given", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 3, IntakeRule{Name: "selected", Labels: []string{LabelNext}, Level: intP(4)})
+		f.tasks = []Task{intakeTask("t-1", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].GivenLevel == nil || *rep.Started[0].GivenLevel != 3 {
+			t.Fatalf("started %+v, want t-1 given L3", rep.Started)
+		}
+		if got := ownLevels(f.find("t-1")); !slices.Equal(got, []string{levelLabel + "3"}) {
+			t.Fatalf("level labels = %v, want [autonomy:3]", got)
+		}
+	})
+
+	t.Run("a lower own level is kept", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, IntakeRule{Name: "selected", Labels: []string{LabelNext}, Level: intP(4)})
+		f.tasks = []Task{intakeTask("t-1", LabelNext, levelLabel+"3")}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].GivenLevel == nil || *rep.Started[0].GivenLevel != 3 {
+			t.Fatalf("started %+v, want t-1 kept at L3", rep.Started)
+		}
+		if got := ownLevels(f.find("t-1")); !slices.Equal(got, []string{levelLabel + "3"}) {
+			t.Fatalf("level labels = %v, want [autonomy:3]", got)
+		}
+		if len(f.levelCalls) != 0 {
+			t.Fatalf("setLevel called %v for a task already at its level", f.levelCalls)
+		}
+		// autonomy:2 is below a class 3 dispatch, so a pass never starts
+		// it; given a start, the rule leaves it alone too.
+		two := intakeTask("t-2", LabelNext, levelLabel+"2")
+		g := intakeGivenLevel(cfg.Intake.Rules[0], 2)
+		if g == nil || *g != 2 {
+			t.Fatalf("given level = %v, want 2", g)
+		}
+		if err := intakeGiveLevel(IntakeEnv{}, two, *g); err != nil {
+			t.Fatalf("keeping autonomy:2 wrote a label: %v", err)
+		}
+	})
+
+	t.Run("a higher own level is lowered to the rule's", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, IntakeRule{Name: "selected", Labels: []string{LabelNext}, Level: intP(4)})
+		f.tasks = []Task{intakeTask("t-1", LabelNext, levelLabel+"6")}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].Level != 6 || rep.Started[0].GivenLevel == nil || *rep.Started[0].GivenLevel != 4 {
+			t.Fatalf("started %+v, want t-1 dispatched at L6 and given L4", rep.Started)
+		}
+		if got := ownLevels(f.find("t-1")); !slices.Equal(got, []string{levelLabel + "4"}) {
+			t.Fatalf("level labels = %v, want [autonomy:4]", got)
+		}
+	})
+
+	t.Run("a failed level write after dispatch still counts as started", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 5, IntakeRule{Name: "work", Types: []string{"bug"}, Level: intP(4)})
+		b := intakeTask("bug-1")
+		b.Type = "bug"
+		f.tasks = []Task{b}
+		f.levelErr["bug-1"] = errors.New("store locked")
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].GivenLevel != nil || len(f.dispatched) != 1 {
+			t.Fatalf("started %+v (dispatched %v), want bug-1 started with no level given", rep.Started, f.dispatched)
+		}
+		bb := f.find("bug-1")
+		if got := ownLevels(bb); len(got) != 0 || !slices.Contains(bb.Labels, intakeAutoLabel) {
+			t.Fatalf("labels = %v, want intake's labels kept and no level", bb.Labels)
+		}
+		if !slices.ContainsFunc(f.notes["bug-1"], func(n string) bool {
+			return strings.Contains(n, "could not give it level 4") && strings.Contains(n, "store locked") && strings.Contains(n, "dial's level 5")
+		}) {
+			t.Fatalf("notes = %q", f.notes["bug-1"])
+		}
+		if recs := f.intakeRecords(intakeLevelFailed); len(recs) != 1 || recs[0].Task != "bug-1" || !strings.Contains(recs[0].Text, "store locked") {
+			t.Fatalf("level_failed records = %+v", f.intakeRecords(""))
+		}
+		if recs := f.intakeRecords(intakeFailed); len(recs) != 0 {
+			t.Fatalf("a started task journaled a failed start: %+v", recs)
+		}
+		if len(f.events) != 1 || f.events[0].Kind != EventIntakeFailed || f.events[0].Task != "bug-1" || !strings.Contains(f.events[0].Summary, "dial's level 5") {
+			t.Fatalf("events = %+v, want one inbox item", f.events)
+		}
+		st, _ := loadIntakeState()
+		if st.Tasks["bug-1"].Failures != 0 {
+			t.Fatalf("a started task counted a failure: %+v", st.Tasks["bug-1"])
+		}
+	})
+
+	t.Run("a label that went on despite an error counts", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 5, IntakeRule{Name: "selected", Labels: []string{LabelNext}, Level: intP(4)})
+		f.tasks = []Task{intakeTask("t-1", LabelNext)}
+		env := f.env()
+		real := env.setLevel
+		env.setLevel = func(id string, n int) error {
+			if err := real(id, n); err != nil {
+				return err
+			}
+			return errors.New("tell t-1: pane gone")
+		}
+		rep, err := runIntakePass(cfg, env, slices.Clone(f.tasks), f.agents, f.complete, intakeOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Started) != 1 || rep.Started[0].GivenLevel == nil || *rep.Started[0].GivenLevel != 4 || len(f.events) != 0 {
+			t.Fatalf("started %+v, events %+v", rep.Started, f.events)
+		}
+	})
+
+	t.Run("dry run shows the level each task would get", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 5, IntakeRule{Name: "work", Types: []string{"bug"}, Level: intP(4)}, selectedRule())
+		b := intakeTask("bug-1")
+		b.Type = "bug"
+		f.tasks = []Task{b, intakeTask("t-1", LabelNext)}
+		rep, err := intakeDryRun(cfg, f.env())
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := decisionFor(t, rep, "bug-1")
+		if d.Outcome != intakeWouldStart || d.GivenLevel == nil || *d.GivenLevel != 4 || intakeLevelText(d) != "L5 C5 -> L4" {
+			t.Fatalf("bug-1 = %+v (%s)", d, intakeLevelText(d))
+		}
+		if d := decisionFor(t, rep, "t-1"); d.GivenLevel != nil || intakeLevelText(d) != "L5 C3" {
+			t.Fatalf("t-1, whose rule sets no level = %+v (%s)", d, intakeLevelText(d))
+		}
+		var out bytes.Buffer
+		writeIntakeReport(&out, cfg, rep)
+		if !strings.Contains(out.String(), "L5 C5 -> L4") {
+			t.Fatalf("dry run text lacks the given level:\n%s", out.String())
+		}
+		if len(f.levelCalls) != 0 || len(f.dispatched) != 0 {
+			t.Fatalf("dry run wrote: levels %v, dispatched %v", f.levelCalls, f.dispatched)
+		}
+	})
+
+	t.Run("a rule without level gives none", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 5, selectedRule())
+		f.tasks = []Task{intakeTask("t-1", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].GivenLevel != nil || len(f.levelCalls) != 0 || len(ownLevels(f.find("t-1"))) != 0 {
+			t.Fatalf("started %+v, level calls %v", rep.Started, f.levelCalls)
 		}
 	})
 }

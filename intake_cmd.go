@@ -123,7 +123,7 @@ func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 			fmt.Fprintln(out, "started nothing")
 		}
 		for _, s := range rep.Started {
-			fmt.Fprintf(out, "started %s by rule %s (L%d C%d)\n", s.Task, s.Rule, s.Level, s.Class)
+			fmt.Fprintf(out, "started %s by rule %s (L%d C%d%s)\n", s.Task, s.Rule, s.Level, s.Class, intakeGivenText(s))
 		}
 	}
 	if len(rep.Tasks) == 0 {
@@ -176,7 +176,7 @@ func intakeStatusCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) er
 			fmt.Fprintln(out, "  started nothing")
 		}
 		for _, s := range lp.Started {
-			fmt.Fprintf(out, "  started %s by rule %s (L%d C%d)\n", s.Task, s.Rule, s.Level, s.Class)
+			fmt.Fprintf(out, "  started %s by rule %s (L%d C%d%s)\n", s.Task, s.Rule, s.Level, s.Class, intakeGivenText(s))
 		}
 	}
 	if len(st.Backoff) == 0 {
