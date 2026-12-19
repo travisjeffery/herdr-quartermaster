@@ -1,0 +1,110 @@
+# Backlog intake
+
+Intake (`[intake]` in `config.toml` + `quartermaster intake`) lets the ticker start eligible open backlog tasks on its own, by rule. Without it, a task starts only when the operator or the coordinator dispatches it; only scheduled missions and chained rollouts dispatch themselves. Intake is off by default, and every start it makes goes through the same autonomy-dial check as any other dispatch the operator did not make.
+
+## Quick example
+
+```toml
+[intake]
+enabled = true            # default false: no pass runs and no state is written
+max_active = 4            # start nothing while this many tasks have a live worker, however they were started
+per_pass = 1              # tasks started per pass
+interval = "5m"           # how often the ticker runs a pass (at least 1m)
+
+[[intake.rules]]          # tried in order; a task takes the first rule it matches
+name = "selected"
+labels = ["next"]         # every label must be present
+max_priority = 2
+
+[[intake.rules]]
+name = "app-bugs"
+repos = ["app"]
+types = ["bug"]
+min_age = "24h"
+exclude_labels = ["hold"]
+role = "implementer"
+add_labels = ["review:required"]
+```
+
+Try a rule set before turning it on, and inspect what the ticker did:
+
+```sh
+quartermaster intake                  # dry run: what the next pass would start, and why each other open task would not
+quartermaster intake --json
+quartermaster intake run              # one pass now, through the same gates (needs enabled = true)
+quartermaster intake status [--json]  # the last pass, what it started, and tasks in failure backoff
+```
+
+The dry run works with `enabled = false` and writes nothing.
+
+## Configuration
+
+### `[intake]`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Turns the ticker's pass on. Off, nothing runs and no state is written; the dry run still reports. |
+| `max_active` | int | `4` | A pass starts nothing while this many non-closed tasks have a live worker (any worker on a task, however it was started), and never starts past it. At least 1. |
+| `per_pass` | int | `1` | The most tasks one pass starts. At least 1. |
+| `interval` | string | `"5m"` | Go duration between passes, at least `1m`. |
+
+### `[[intake.rules]]`
+
+Rules are tried in order and a task takes the first one it matches. A task that matches no rule is never started.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | *(required)* | Unique, `^[a-z0-9][a-z0-9_-]*$`; a started task is labelled `intake:<name>`. |
+| `labels` | `[]string` | `[]` | Every label must be on the task. |
+| `repos` | `[]string` | `[]` | `[repos]` keys (or the default repo's directory name) the task belongs to. A `repo:` label naming no `[repos]` key matches none. |
+| `types` | `[]string` | `[]` | Issue types; a task with no type counts as `task`. |
+| `max_priority` | int | *(unset)* | Priority at most this number (0 is highest), 0 to 4. |
+| `min_age` | string | `""` | Created at least this long ago (`24h`, `3d`, `1w`). A task with no created time never matches. |
+| `exclude_labels` | `[]string` | `[]` | None of these may be on the task. |
+| `role` | string | task's `role:` label, else `implementer` | Dispatch role (built-in or `[roles.<name>]`). |
+| `agent` | string | role's agent, else `worker_agent` | Worker agent. |
+| `add_labels` | `[]string` | `[]` | Put on the task before it is dispatched. |
+
+A rule needs at least one of `labels`, `repos`, `types` or `max_priority`: one without would match the whole backlog. Config load refuses a rule with no selector, an empty or duplicate name, an unknown key in `[intake]` or a rule, a bad `interval` or `min_age`, `max_active` or `per_pass` below 1, a `repos` entry that is not a `[repos]` key, an unknown `role` or `agent`, and `add_labels` that would change the task's dial class or level or its dispatcher (`next`, `autonomous`, `supervised`, `autonomy:*`, `schedule:*`, `role:*`, `rollout-target:*`) or that are intake's own (`auto-dispatched`, `intake-failed`, `intake:*`).
+
+## Eligibility
+
+These guards always apply and cannot be configured. A task is considered only when all of them hold:
+
+- status `open`, with no assignee;
+- ready: no open blocker, not deferred (`defer_until` in the future), not snoozed;
+- no `needs:` label, and no `lock:` label held by an `in_progress` task (what dispatch refuses without `--force`);
+- a non-empty `## Acceptance` section, read as the verifier reads it (bullet items under the heading). This is the eval gate: a task with nothing to verify is never started automatically;
+- not a parent with open children;
+- no `schedule:*` label and not a chained `role:rollout` task (schedules and the blocker wakeup dispatch those);
+- not already labelled `auto-dispatched` or `intake-failed`.
+
+Intake re-reads each task just before it starts it, and runs every guard again on what it reads.
+
+## The dial
+
+Every start is checked the way a non-operator dispatch is, with the ticker as the actor:
+
+- the class is the dispatch class for the task: 3 when it carries `next`, 5 when it does not, higher for a role's class (a `role:rollout` target, a `role:autoresearch` spend);
+- the level is the task's level as the dial sets it: its own `autonomy:N` or the global level, capped by `[autonomy] max` unless a lease lifts it, by `quartermaster autonomy off` (and `[autonomy] enabled = false`), and by a tripped circuit breaker. It does not take the automated human-approval floor that approval checks use for a task without its own level, so an unselected task waits until the dial is at 5;
+- `[autonomy.budget] dispatches` applies: once the hour's dispatches are spent, intake starts nothing more until the window moves on;
+- dispatch then runs its own check, which journals the dispatch as any other.
+
+A task the dial refuses is skipped and journaled with the reason (once per reason, not every pass). It raises no inbox item.
+
+## A pass
+
+- **Order:** rule order, then priority, then oldest created.
+- **Capacity:** when the number of tasks with a live worker is at or above `max_active`, or the worker list could not be read in full, the pass starts nothing. Otherwise it starts at most `per_pass` tasks and never more than `max_active` allows. A task the dial refuses does not use up `per_pass`.
+- **A start:** the rule's `add_labels`, `auto-dispatched` and `intake:<rule>` go on the task, it is dispatched by `ticker`, and it gets the note `AUTO: [ticker L<n> C<c>] dispatched by intake rule <name> — <why it was eligible>`. That note surfaces in catch-up's "decided without you" and in the digest like any other `AUTO:` step. The coordinator never dispatches an `auto-dispatched` task a second time.
+- **Failure:** if the labels or the dispatch fail, the labels intake added are taken off again and the task is skipped for an hour. After three failures it is labelled `intake-failed` and one `intake_failed` inbox item is raised for the coordinator; intake leaves the task alone until the label is removed. A dispatch refused by the dial is a denial, not a failure.
+
+## State and journal
+
+- The pass runs from a ticker hook every `interval`. Its state, the last pass and per-task failure counts, lives in `<state dir>/intake.json`, written atomically under `<state dir>/intake.lock`. It does not use or change the store schema. A corrupt `intake.json` fails closed: no pass runs until it is fixed or removed.
+- Every outcome is journaled in the autonomy journal under kind `intake`, with the action `started`, `skipped` (a pass that started nothing because of capacity), `denied` or `failed`, and the class.
+- With `enabled = false` the hook returns at once: no pass, no journal record, no `intake.json` or `intake.lock`.
+
+## Out of scope
+
+Intake does not write acceptance criteria for tasks that lack them, reprioritise the backlog, or close stale tasks.

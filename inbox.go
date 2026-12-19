@@ -28,10 +28,10 @@ func defaultInboxCondition(e Event) *InboxCondition {
 	switch e.Kind {
 	case "closed", EventAutoClosed:
 		kind = "manual"
-	case EventLikelyStale, EventLeaseExpired, EventBreaker, EventWatchTriggered, EventWatchExpired, EventUnblocked, EventReviewPassed, EventVerifierDown, EventVerifyUnverifiable:
+	case EventLikelyStale, EventLeaseExpired, EventBreaker, EventWatchTriggered, EventWatchExpired, EventUnblocked, EventReviewPassed, EventVerifierDown, EventIntakeFailed, EventVerifyUnverifiable:
 		// Verify, lease expiry, breakers, watches, blocker wakeups, passed
-		// review notices, and a close verifier
-		// that cannot run can apply outside the active-thread set.
+		// review notices, a close verifier that cannot run, and a task
+		// intake gave up on can apply outside the active-thread set.
 		kind = "bead_closed"
 	case EventReviewNeeded:
 		kind = "review_needed"

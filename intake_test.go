@@ -1,0 +1,1000 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+var intakeT0 = time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+const intakeAcceptance = "Do the thing.\n\n## Acceptance\n- the thing is done\n- the test passes\n"
+
+// fakeIntake is a backlog, a worker list, the dial's state and a
+// dispatcher, all in memory.
+type fakeIntake struct {
+	t        *testing.T
+	now      time.Time
+	beads    []Bead
+	agents   map[string]Agent
+	complete bool
+
+	autoState   autonomyState
+	stopped     bool
+	snooze      SnoozeState
+	jrn         []journalRecord // everything journaled: intake records and dispatch checks
+	events      []Event
+	notes       map[string][]string
+	labelOps    []string
+	dispatched  []string
+	dispatchOps []DispatchOpts
+	// dispatchErr, when set, fails dispatching that task.
+	dispatchErr map[string]error
+	// labelsAtDispatch are each dispatched task's labels when it was
+	// dispatched.
+	labelsAtDispatch map[string][]string
+}
+
+func newFakeIntake(t *testing.T) *fakeIntake {
+	t.Helper()
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	return &fakeIntake{
+		t: t, now: intakeT0, agents: map[string]Agent{}, complete: true,
+		notes: map[string][]string{}, dispatchErr: map[string]error{}, labelsAtDispatch: map[string][]string{},
+		snooze: SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}},
+	}
+}
+
+func (f *fakeIntake) find(id string) *Bead {
+	for i := range f.beads {
+		if f.beads[i].ID == id {
+			return &f.beads[i]
+		}
+	}
+	return nil
+}
+
+func (f *fakeIntake) env() IntakeEnv {
+	return IntakeEnv{
+		nonClosed: func() ([]Bead, error) { return slices.Clone(f.beads), nil },
+		agents:    func() (map[string]Agent, bool, error) { return f.agents, f.complete, nil },
+		show: func(id string) (Bead, error) {
+			if b := f.find(id); b != nil {
+				c := *b
+				c.Labels = slices.Clone(b.Labels)
+				return c, nil
+			}
+			return Bead{}, fmt.Errorf("no task %s", id)
+		},
+		setLabel: func(id, label string, on bool) error {
+			b := f.find(id)
+			if b == nil {
+				return fmt.Errorf("no task %s", id)
+			}
+			if on {
+				f.labelOps = append(f.labelOps, "+"+id+":"+label)
+				if !slices.Contains(b.Labels, label) {
+					b.Labels = append(b.Labels, label)
+				}
+			} else {
+				f.labelOps = append(f.labelOps, "-"+id+":"+label)
+				b.Labels = slices.DeleteFunc(b.Labels, func(l string) bool { return l == label })
+			}
+			return nil
+		},
+		note: func(id, text string) error {
+			f.notes[id] = append(f.notes[id], text)
+			return nil
+		},
+		dispatch: func(id string, o DispatchOpts) (string, error) {
+			if o.By != intakeActor {
+				f.t.Errorf("dispatch %s by %q, want %q", id, o.By, intakeActor)
+			}
+			if err := f.dispatchErr[id]; err != nil {
+				return "", err
+			}
+			// What dispatch's own check journals when it passes.
+			f.jrn = append(f.jrn, journalRecord{At: f.now, Kind: journalCheck, Bead: id, Class: 3, Action: "dispatch", Pass: true})
+			b := f.find(id)
+			f.labelsAtDispatch[id] = slices.Clone(b.Labels)
+			b.Status, b.Assignee = StatusInProgress, "claude"
+			f.agents[agentName(id)] = Agent{Name: agentName(id)}
+			f.dispatched = append(f.dispatched, id)
+			f.dispatchOps = append(f.dispatchOps, o)
+			return "started worker", nil
+		},
+		event: func(e Event) error {
+			f.events = append(f.events, e)
+			return nil
+		},
+		journal: func(r journalRecord) error {
+			f.jrn = append(f.jrn, r)
+			return nil
+		},
+		autonomy: func() (autonomyState, bool, error) { return f.autoState, f.stopped, nil },
+		readJrn: func(since time.Time) ([]journalRecord, error) {
+			var out []journalRecord
+			for _, r := range f.jrn {
+				if !r.At.Before(since) {
+					out = append(out, r)
+				}
+			}
+			return out, nil
+		},
+		snoozes: func() SnoozeState { return f.snooze },
+		now:     func() time.Time { return f.now },
+	}
+}
+
+// pass runs one pass now.
+func (f *fakeIntake) pass(cfg Config) IntakeReport {
+	f.t.Helper()
+	rep, err := runIntakePass(cfg, f.env(), slices.Clone(f.beads), f.agents, f.complete, intakeOpts{})
+	if err != nil {
+		f.t.Fatalf("pass: %v", err)
+	}
+	return rep
+}
+
+func (f *fakeIntake) intakeRecords(action string) []journalRecord {
+	var out []journalRecord
+	for _, r := range f.jrn {
+		if r.Kind == journalIntake && (action == "" || r.Action == action) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func intakeTask(id string, labels ...string) Bead {
+	return Bead{
+		ID: id, Title: "task " + id, Status: StatusOpen, Priority: 2, Type: "task",
+		CreatedAt: intakeT0.Add(-48 * time.Hour), UpdatedAt: intakeT0.Add(-48 * time.Hour),
+		Description: intakeAcceptance, Labels: labels,
+	}
+}
+
+func intakeConfig(t *testing.T, level int, rules ...IntakeRule) Config {
+	t.Helper()
+	cfg := defaultConfig()
+	cfg.Repo = filepath.Join(t.TempDir(), "main")
+	cfg.Repos = map[string]string{"app": t.TempDir(), "docs": t.TempDir()}
+	cfg.Autonomy.Level = level
+	cfg.Autonomy.Max = 7
+	cfg.Autonomy.Budget = BudgetConfig{}
+	cfg.Intake = IntakeConfig{Enabled: true, MaxActive: 4, PerPass: 1, Rules: rules}
+	return cfg
+}
+
+func intP(n int) *int { return &n }
+
+func selectedRule() IntakeRule { return IntakeRule{Name: "selected", Labels: []string{LabelNext}} }
+
+func decisionFor(t *testing.T, rep IntakeReport, id string) IntakeDecision {
+	t.Helper()
+	for _, d := range rep.Tasks {
+		if d.Task == id {
+			return d
+		}
+	}
+	t.Fatalf("no decision for %s in %+v", id, rep.Tasks)
+	return IntakeDecision{}
+}
+
+func TestIntakeConfigValidation(t *testing.T) {
+	repoDir, appDir := t.TempDir(), t.TempDir()
+	load := func(t *testing.T, body string) (Config, error) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
+		head := fmt.Sprintf("repo = %q\n\n[repos]\napp = %q\n\n", repoDir, appDir)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(head+body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return loadConfig()
+	}
+
+	t.Run("absent is off with defaults", func(t *testing.T) {
+		cfg, err := load(t, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ic := cfg.Intake
+		if ic.Enabled || ic.maxActive() != 4 || ic.perPass() != 1 || ic.interval() != 5*time.Minute || len(ic.Rules) != 0 {
+			t.Fatalf("default intake = %+v (max_active %d, per_pass %d, interval %s)", ic, ic.maxActive(), ic.perPass(), ic.interval())
+		}
+	})
+
+	t.Run("a full config loads", func(t *testing.T) {
+		cfg, err := load(t, `
+[intake]
+enabled = true
+max_active = 3
+per_pass = 2
+interval = "10m"
+
+[[intake.rules]]
+name = "selected"
+labels = ["next"]
+repos = ["app"]
+types = ["task", "bug"]
+max_priority = 2
+min_age = "24h"
+exclude_labels = ["hold"]
+role = "implementer"
+agent = "claude"
+add_labels = ["review:required"]
+
+[[intake.rules]]
+name = "bugs"
+types = ["bug"]
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ic := cfg.Intake
+		if !ic.Enabled || ic.maxActive() != 3 || ic.perPass() != 2 || ic.interval() != 10*time.Minute || len(ic.Rules) != 2 {
+			t.Fatalf("intake = %+v", ic)
+		}
+		r := ic.Rules[0]
+		if r.Name != "selected" || r.MaxPriority == nil || *r.MaxPriority != 2 || r.minAge() != 24*time.Hour || r.Agent != "claude" || !slices.Equal(r.AddLabels, []string{"review:required"}) {
+			t.Fatalf("rule = %+v", r)
+		}
+	})
+
+	refusals := []struct {
+		name, body, want string
+	}{
+		{"no selector", "[[intake.rules]]\nname = \"all\"\nexclude_labels = [\"hold\"]\n", "needs at least one of labels, repos, types or max_priority"},
+		{"empty name", "[[intake.rules]]\nname = \"\"\nlabels = [\"next\"]\n", "name is required"},
+		{"duplicate name", "[[intake.rules]]\nname = \"a\"\nlabels = [\"next\"]\n\n[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\n", "duplicate rule name"},
+		{"unknown intake key", "[intake]\nenabeld = true\n", `[intake] unknown key "enabeld"`},
+		{"unknown rule key", "[[intake.rules]]\nname = \"a\"\nlabels = [\"next\"]\nlabel = \"x\"\n", `[[intake.rules]] unknown key "label"`},
+		{"bad interval", "[intake]\ninterval = \"soon\"\n", "[intake] interval"},
+		{"interval under a minute", "[intake]\ninterval = \"30s\"\n", "[intake] interval"},
+		{"bad min_age", "[[intake.rules]]\nname = \"a\"\nlabels = [\"next\"]\nmin_age = \"yesterday\"\n", "min_age"},
+		{"max_active 0", "[intake]\nmax_active = 0\n", "max_active 0 must be at least 1"},
+		{"max_active negative", "[intake]\nmax_active = -1\n", "max_active -1 must be at least 1"},
+		{"per_pass 0", "[intake]\nper_pass = 0\n", "per_pass 0 must be at least 1"},
+		{"unknown repo", "[[intake.rules]]\nname = \"a\"\nrepos = [\"nope\"]\n", "not a [repos] key"},
+		{"add_labels next", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nadd_labels = [\"next\"]\n", "add_labels may not add \"next\""},
+		{"add_labels autonomy", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nadd_labels = [\"autonomy:7\"]\n", "add_labels may not add"},
+		{"unknown role", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nrole = \"wizard\"\n", "unknown role"},
+		{"unknown agent", "[[intake.rules]]\nname = \"a\"\ntypes = [\"bug\"]\nagent = \"robot\"\n", "agent \"robot\""},
+		{"bad priority", "[[intake.rules]]\nname = \"a\"\nmax_priority = 9\n", "max_priority 9"},
+		{"label-unsafe name", "[[intake.rules]]\nname = \"Big Rule\"\nlabels = [\"next\"]\n", "name must match"},
+	}
+	for _, tc := range refusals {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := load(t, tc.body)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("loadConfig error = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestIntakeOffRunsNothingAndWritesNothing(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	cfg.Intake.Enabled = false
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	intakeTickerEnv = func(Ticker) IntakeEnv { return f.env() }
+	intakeLast.Store(0)
+	t.Cleanup(func() {
+		intakeTickerEnv = func(t Ticker) IntakeEnv { return liveIntakeEnv(t.cfg, t.herdr, t.beads) }
+		intakeLast.Store(0)
+	})
+
+	if err := intakeTickHook(Ticker{cfg: cfg}, tickPass{Now: f.now, AllBeads: f.beads, Agents: f.agents, AgentsComplete: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIntakePass(cfg, f.env(), f.beads, f.agents, true, intakeOpts{}); err == nil || !strings.Contains(err.Error(), "intake is off") {
+		t.Fatalf("pass with intake off = %v, want refused", err)
+	}
+	var out bytes.Buffer
+	if err := intakeCmd(cfg, f.env(), []string{"run"}, &out); err == nil || !strings.Contains(err.Error(), "intake is off") {
+		t.Fatalf("intake run with intake off = %v, want refused", err)
+	}
+	for _, p := range []string{intakeStatePath(), intakeLockPath()} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s exists with intake off (err %v)", p, err)
+		}
+	}
+	if len(f.dispatched) != 0 || len(f.jrn) != 0 || len(f.events) != 0 || len(f.labelOps) != 0 {
+		t.Fatalf("intake off did work: dispatched %v journal %v events %v labels %v", f.dispatched, f.jrn, f.events, f.labelOps)
+	}
+
+	// The dry run still reports, and still writes nothing.
+	out.Reset()
+	if err := intakeCmd(cfg, f.env(), []string{"--json"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var rep IntakeReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("dry run JSON: %v\n%s", err, out.String())
+	}
+	if rep.Enabled || !rep.DryRun || len(rep.Tasks) != 1 || rep.Tasks[0].Outcome != intakeWouldStart || rep.Tasks[0].Rule != "selected" {
+		t.Fatalf("dry run = %+v", rep)
+	}
+	out.Reset()
+	if err := intakeCmd(cfg, f.env(), nil, &out); err != nil || !strings.Contains(out.String(), "t-1") || !strings.Contains(out.String(), intakeWouldStart) {
+		t.Fatalf("dry run text = %q (err %v)", out.String(), err)
+	}
+	for _, p := range []string{intakeStatePath(), intakeLockPath()} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s exists after a dry run (err %v)", p, err)
+		}
+	}
+	if len(f.dispatched) != 0 || len(f.jrn) != 0 {
+		t.Fatalf("dry run did work: %v %v", f.dispatched, f.jrn)
+	}
+}
+
+// The ticker with no [intake] (the default) writes no intake state.
+func TestIntakeDefaultTickerPassWritesNoState(t *testing.T) {
+	tk, st, _ := inboxTickerFixture(t)
+	t.Setenv("FIXTURE_ACTIVE", `[{"id":"t-1","title":"x","status":"open","labels":["next"],"description":"## Acceptance\n- done\n"}]`)
+	if tk.cfg.Intake.Enabled {
+		t.Fatal("intake is on by default")
+	}
+	if err := tk.once(st); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{intakeStatePath(), intakeLockPath()} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s exists after a default tick (err %v)", p, err)
+		}
+	}
+}
+
+func TestIntakeAlwaysOnGuards(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, IntakeRule{Name: "all-tasks", Types: []string{"task"}})
+	future := intakeT0.Add(time.Hour)
+	past := intakeT0.Add(-time.Hour)
+
+	ok := intakeTask("ok")
+	inProgress := intakeTask("in-progress")
+	inProgress.Status = StatusInProgress
+	assigned := intakeTask("assigned")
+	assigned.Assignee = "someone"
+	blocked := intakeTask("blocked")
+	blocked.Dependencies = []Dependency{{DependsOn: "in-progress", Type: "blocks"}}
+	closedBlocker := intakeTask("closed-blocker")
+	closedBlocker.Dependencies = []Dependency{{DependsOn: "gone", Type: "blocks"}}
+	deferred := intakeTask("deferred")
+	deferred.DeferUntil = &future
+	wasDeferred := intakeTask("was-deferred")
+	wasDeferred.DeferUntil = &past
+	snoozed := intakeTask("snoozed")
+	f.snooze.Beads["snoozed"] = SnoozeEntry{Until: future, CreatedAt: intakeT0.Add(-time.Minute)}
+	noAcceptance := intakeTask("no-acceptance")
+	noAcceptance.Description = "Do the thing."
+	emptyAcceptance := intakeTask("empty-acceptance")
+	emptyAcceptance.Description = "Do the thing.\n\n## Acceptance\n\n## Notes\n- not a criterion\n"
+	parent := intakeTask("parent")
+	child := intakeTask("child", LabelNext)
+	child.Parent = "parent"
+	child.Status = StatusBlocked
+	holder := intakeTask("holder", resourceLockLabel+"db")
+	holder.Status = StatusInProgress
+	locked := intakeTask("locked", resourceLockLabel+"db")
+	freeLock := intakeTask("free-lock", resourceLockLabel+"cache")
+	rollout := intakeTask("rollout", roleLabel+roleRollout, rolloutTargetLabel+"org/app/dev")
+
+	f.beads = []Bead{
+		ok, inProgress, assigned, blocked, closedBlocker, deferred, wasDeferred, snoozed,
+		noAcceptance, emptyAcceptance, parent, child, holder, locked, freeLock, rollout,
+		intakeTask("auto", intakeAutoLabel),
+		intakeTask("failed", intakeFailedLabel),
+		intakeTask("scheduled", scheduleLabel+"nightly"),
+		intakeTask("needs", needsLabel+"gpu"),
+	}
+	rep, err := intakeDryRun(cfg, f.env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range rep.Tasks {
+		if d.Task == "in-progress" || d.Task == "assigned" || d.Task == "holder" || d.Task == "child" {
+			t.Fatalf("%s is not an open, unassigned task but was considered: %+v", d.Task, d)
+		}
+	}
+	want := map[string]string{
+		"blocked":          "blocked by in-progress",
+		"deferred":         "deferred until",
+		"snoozed":          "snoozed until",
+		"no-acceptance":    "no ## Acceptance section",
+		"empty-acceptance": "no ## Acceptance section",
+		"parent":           "a parent with 1 open child",
+		"locked":           "lock held",
+		"rollout":          "chained role:rollout",
+		"auto":             "already labelled auto-dispatched",
+		"failed":           "labelled intake-failed",
+		"scheduled":        "has schedule:nightly",
+		"needs":            "has needs:gpu",
+	}
+	for id, reason := range want {
+		d := decisionFor(t, rep, id)
+		if d.Outcome != intakeSkipped || !strings.Contains(d.Reason, reason) {
+			t.Errorf("%s: %s %q, want skipped %q", id, d.Outcome, d.Reason, reason)
+		}
+	}
+	for _, id := range []string{"ok", "closed-blocker", "was-deferred", "free-lock"} {
+		if d := decisionFor(t, rep, id); d.Outcome != intakeWouldStart && d.Outcome != intakeEligible {
+			t.Errorf("%s: %s %q, want eligible", id, d.Outcome, d.Reason)
+		}
+	}
+
+	// A pass with room for everything starts only the eligible tasks.
+	cfg.Intake.MaxActive, cfg.Intake.PerPass = 50, 50
+	f.pass(cfg)
+	slices.Sort(f.dispatched)
+	if want := []string{"closed-blocker", "free-lock", "ok", "was-deferred"}; !slices.Equal(f.dispatched, want) {
+		t.Fatalf("dispatched %v, want %v", f.dispatched, want)
+	}
+}
+
+// The listing can leave the description out; intake reads the task for it.
+func TestIntakeReadsDescriptionForAcceptance(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	full := intakeTask("t-1", LabelNext)
+	f.beads = []Bead{full}
+	listed := full
+	listed.Description = ""
+	rep, err := runIntakePass(cfg, f.env(), []Bead{listed}, f.agents, true, intakeOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Started) != 1 || rep.Started[0].Task != "t-1" {
+		t.Fatalf("started %+v, want t-1 (description read from the store)", rep.Started)
+	}
+}
+
+func TestIntakeRuleFields(t *testing.T) {
+	type tc struct {
+		name    string
+		rule    IntakeRule
+		match   []Bead
+		nomatch []Bead
+	}
+	old := intakeTask("old", "x")
+	young := intakeTask("young", "x")
+	young.CreatedAt = intakeT0.Add(-time.Hour)
+	unknownAge := intakeTask("unknown-age", "x")
+	unknownAge.CreatedAt = time.Time{}
+	p1 := intakeTask("p1", "x")
+	p1.Priority = 1
+	p3 := intakeTask("p3", "x")
+	p3.Priority = 3
+	bug := intakeTask("bug", "x")
+	bug.Type = "bug"
+	untyped := intakeTask("untyped", "x")
+	untyped.Type = ""
+	epic := intakeTask("epic", "x")
+	epic.Type = "epic"
+	cases := []tc{
+		{"labels all present", IntakeRule{Name: "r", Labels: []string{"a", "b"}},
+			[]Bead{intakeTask("ab", "a", "b", "c")}, []Bead{intakeTask("a-only", "a"), intakeTask("none")}},
+		{"repos", IntakeRule{Name: "r", Repos: []string{"app", "main"}},
+			[]Bead{intakeTask("in-app", repoLabel+"app"), intakeTask("default-repo")},
+			[]Bead{intakeTask("in-docs", repoLabel+"docs"), intakeTask("unknown-repo", repoLabel+"nope")}},
+		{"types", IntakeRule{Name: "r", Types: []string{"task", "bug"}},
+			[]Bead{bug, untyped, intakeTask("task")}, []Bead{epic}},
+		{"max_priority", IntakeRule{Name: "r", MaxPriority: intP(2)},
+			[]Bead{p1, intakeTask("p2")}, []Bead{p3}},
+		{"min_age", IntakeRule{Name: "r", Labels: []string{"x"}, MinAge: "24h"},
+			[]Bead{old}, []Bead{young, unknownAge}},
+		{"exclude_labels", IntakeRule{Name: "r", Labels: []string{"x"}, ExcludeLabels: []string{"hold"}},
+			[]Bead{intakeTask("go", "x")}, []Bead{intakeTask("held", "x", "hold")}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeIntake(t)
+			cfg := intakeConfig(t, 7, c.rule)
+			v := newIntakeView(cfg, f.env(), nil, IntakeState{}, intakeT0)
+			for _, b := range c.match {
+				if idx, _ := v.match(b); idx != 0 {
+					t.Errorf("%s does not match %+v", b.ID, c.rule)
+				}
+			}
+			for _, b := range c.nomatch {
+				if idx, _ := v.match(b); idx != -1 {
+					t.Errorf("%s matches %+v", b.ID, c.rule)
+				}
+			}
+		})
+	}
+
+	t.Run("role agent and add_labels", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, IntakeRule{Name: "rev", Labels: []string{LabelNext}, Role: roleInvestigator, Agent: "codex", AddLabels: []string{"review:required", "triaged"}})
+		f.beads = []Bead{intakeTask("t-1", LabelNext, "triaged")}
+		f.pass(cfg)
+		if len(f.dispatchOps) != 1 || f.dispatchOps[0].Role != roleInvestigator || f.dispatchOps[0].Kind != "codex" {
+			t.Fatalf("dispatch opts = %+v", f.dispatchOps)
+		}
+		got := f.labelsAtDispatch["t-1"]
+		for _, l := range []string{"review:required", "triaged", intakeAutoLabel, intakeRuleLabel + "rev"} {
+			if !slices.Contains(got, l) {
+				t.Errorf("labels at dispatch %v lack %s", got, l)
+			}
+		}
+		if slices.Contains(f.labelOps, "+t-1:triaged") {
+			t.Errorf("re-added a label the task had: %v", f.labelOps)
+		}
+	})
+
+	t.Run("role and agent default", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		f.beads = []Bead{intakeTask("t-1", LabelNext)}
+		f.pass(cfg)
+		if len(f.dispatchOps) != 1 || f.dispatchOps[0].Role != "" || f.dispatchOps[0].Kind != "" {
+			t.Fatalf("dispatch opts = %+v, want the task's own role and the default agent", f.dispatchOps)
+		}
+	})
+}
+
+func TestIntakeFirstMatchAndOrder(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7,
+		IntakeRule{Name: "bugs", Types: []string{"bug"}},
+		IntakeRule{Name: "selected", Labels: []string{LabelNext}},
+	)
+	bug := intakeTask("bug-next", LabelNext)
+	bug.Type = "bug"
+	bug.Priority = 3
+	early := intakeTask("next-early", LabelNext)
+	early.CreatedAt = intakeT0.Add(-72 * time.Hour)
+	late := intakeTask("next-late", LabelNext)
+	high := intakeTask("next-high", LabelNext)
+	high.Priority = 0
+	high.CreatedAt = intakeT0.Add(-time.Hour)
+	f.beads = []Bead{late, high, early, bug, intakeTask("other")}
+
+	rep, err := intakeDryRun(cfg, f.env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := decisionFor(t, rep, "bug-next"); d.Rule != "bugs" {
+		t.Fatalf("bug-next took rule %q, want the first match, bugs", d.Rule)
+	}
+	if d := decisionFor(t, rep, "other"); d.Rule != "" || d.Reason != "no rule matched" {
+		t.Fatalf("other = %+v, want no rule matched", d)
+	}
+	var order []string
+	for _, d := range rep.Tasks {
+		if d.Rule != "" {
+			order = append(order, d.Task)
+		}
+	}
+	// Rule order first (bugs before selected, whatever the priority), then
+	// priority, then oldest.
+	if want := []string{"bug-next", "next-high", "next-early", "next-late"}; !slices.Equal(order, want) {
+		t.Fatalf("order %v, want %v", order, want)
+	}
+
+	cfg.Intake.PerPass, cfg.Intake.MaxActive = 4, 10
+	f.pass(cfg)
+	if want := []string{"bug-next", "next-high", "next-early", "next-late"}; !slices.Equal(f.dispatched, want) {
+		t.Fatalf("dispatched %v, want %v", f.dispatched, want)
+	}
+	if got := f.labelsAtDispatch["bug-next"]; !slices.Contains(got, intakeRuleLabel+"bugs") {
+		t.Fatalf("bug-next labels %v, want intake:bugs", got)
+	}
+}
+
+func TestIntakeDial(t *testing.T) {
+	t.Run("a next task starts at level 3", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 3, selectedRule())
+		f.beads = []Bead{intakeTask("t-1", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].Level != 3 || rep.Started[0].Class != 3 {
+			t.Fatalf("started %+v, want t-1 at L3 C3", rep.Started)
+		}
+		notes := f.notes["t-1"]
+		if len(notes) != 1 || !strings.HasPrefix(notes[0], "AUTO: [ticker L3 C3] dispatched by intake rule selected — labels next") {
+			t.Fatalf("notes = %q", notes)
+		}
+		if recs := f.intakeRecords(intakeStarted); len(recs) != 1 || recs[0].Bead != "t-1" || recs[0].Class != 3 || !recs[0].Pass {
+			t.Fatalf("journal = %+v", f.intakeRecords(""))
+		}
+	})
+
+	t.Run("an unselected task needs level 5", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 4, IntakeRule{Name: "bugs", Types: []string{"bug"}})
+		b := intakeTask("bug-1")
+		b.Type = "bug"
+		f.beads = []Bead{b}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 0 || len(f.dispatched) != 0 {
+			t.Fatalf("started %+v at level 4", rep.Started)
+		}
+		d := decisionFor(t, rep, "bug-1")
+		if d.Outcome != intakeDenied || !strings.Contains(d.Reason, "class 5") {
+			t.Fatalf("decision = %+v, want denied at class 5", d)
+		}
+		recs := f.intakeRecords(intakeDenied)
+		if len(recs) != 1 || recs[0].Class != 5 || !strings.Contains(recs[0].Text, "class 5") {
+			t.Fatalf("denied records = %+v", recs)
+		}
+		if len(f.events) != 0 {
+			t.Fatalf("a denial raised inbox items: %+v", f.events)
+		}
+		// A standing denial is journaled once, not every pass.
+		f.now = f.now.Add(10 * time.Minute)
+		f.pass(cfg)
+		if recs := f.intakeRecords(intakeDenied); len(recs) != 1 {
+			t.Fatalf("denial journaled %d times, want once", len(recs))
+		}
+		if b := f.find("bug-1"); slices.Contains(b.Labels, intakeAutoLabel) {
+			t.Fatalf("denied task was labelled: %v", b.Labels)
+		}
+
+		cfg.Autonomy.Level = 5
+		f.now = f.now.Add(10 * time.Minute)
+		rep = f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].Class != 5 || rep.Started[0].Level != 5 {
+			t.Fatalf("started %+v at level 5, want bug-1 C5", rep.Started)
+		}
+	})
+
+	t.Run("a task's own level is the dial's", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		f.beads = []Bead{intakeTask("t-1", LabelNext, levelLabel+"2")}
+		if rep := f.pass(cfg); len(rep.Started) != 0 {
+			t.Fatalf("started %+v at autonomy:2", rep.Started)
+		}
+	})
+
+	t.Run("autonomy off starts nothing", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		f.stopped = true
+		f.beads = []Bead{intakeTask("t-1", LabelNext), intakeTask("t-2", LabelNext)}
+		cfg.Intake.PerPass = 2
+		rep := f.pass(cfg)
+		if len(rep.Started) != 0 || len(f.dispatched) != 0 {
+			t.Fatalf("started %+v with autonomy off", rep.Started)
+		}
+		if d := decisionFor(t, rep, "t-1"); d.Outcome != intakeDenied || !strings.Contains(d.Reason, "autonomy is off") {
+			t.Fatalf("decision = %+v", d)
+		}
+	})
+
+	t.Run("autonomy disabled in config starts nothing", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		off := false
+		cfg.Autonomy.Enabled = &off
+		f.beads = []Bead{intakeTask("t-1", LabelNext)}
+		if rep := f.pass(cfg); len(rep.Started) != 0 {
+			t.Fatalf("started %+v with [autonomy] enabled = false", rep.Started)
+		}
+	})
+
+	t.Run("a tripped breaker holds its task", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		f.autoState.Breakers = map[string]autonomyBreaker{"t-1": {At: intakeT0, Reason: "loop"}}
+		f.beads = []Bead{intakeTask("t-1", LabelNext)}
+		if rep := f.pass(cfg); len(rep.Started) != 0 {
+			t.Fatalf("started %+v with a tripped breaker", rep.Started)
+		}
+	})
+
+	t.Run("an exhausted dispatch budget stops further starts that hour", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Autonomy.Budget.Dispatches = 2
+		cfg.Intake.PerPass, cfg.Intake.MaxActive = 5, 10
+		// One dispatch already this hour.
+		f.jrn = append(f.jrn, journalRecord{At: intakeT0.Add(-30 * time.Minute), Kind: journalCheck, Bead: "earlier", Class: 3, Action: "dispatch", Pass: true})
+		f.beads = []Bead{intakeTask("t-1", LabelNext), intakeTask("t-2", LabelNext), intakeTask("t-3", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].Task != "t-1" {
+			t.Fatalf("started %+v, want only t-1 before the budget ran out", rep.Started)
+		}
+		if d := decisionFor(t, rep, "t-2"); d.Outcome != intakeDenied || !strings.Contains(d.Reason, "dispatches in the last hour") {
+			t.Fatalf("t-2 = %+v, want denied by the budget", d)
+		}
+		// Later in the same hour: still nothing.
+		f.now = intakeT0.Add(20 * time.Minute)
+		if rep := f.pass(cfg); len(rep.Started) != 0 {
+			t.Fatalf("started %+v within the hour", rep.Started)
+		}
+		// Once the window has passed, starts resume.
+		f.now = intakeT0.Add(61 * time.Minute)
+		if rep := f.pass(cfg); len(rep.Started) != 2 {
+			t.Fatalf("started %+v after the hour, want 2 (budget 2)", rep.Started)
+		}
+	})
+
+	t.Run("dispatch's own refusal is a denial, not a failure", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		f.beads = []Bead{intakeTask("t-1", LabelNext)}
+		f.dispatchErr["t-1"] = fmt.Errorf("%w: refused", errNotAutonomous)
+		rep := f.pass(cfg)
+		if d := decisionFor(t, rep, "t-1"); d.Outcome != intakeDenied {
+			t.Fatalf("decision = %+v", d)
+		}
+		st, _ := loadIntakeState()
+		if st.Tasks["t-1"].Failures != 0 {
+			t.Fatalf("a dial refusal counted as a failure: %+v", st.Tasks["t-1"])
+		}
+		if b := f.find("t-1"); slices.Contains(b.Labels, intakeAutoLabel) || slices.Contains(b.Labels, intakeRuleLabel+"selected") {
+			t.Fatalf("labels not rolled back: %v", b.Labels)
+		}
+	})
+}
+
+func TestIntakeCapacity(t *testing.T) {
+	t.Run("max_active", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive, cfg.Intake.PerPass = 2, 5
+		busy := intakeTask("busy-1")
+		busy.Status = StatusInProgress
+		busy2 := intakeTask("busy-2")
+		busy2.Status = StatusNeedsMe
+		f.agents[agentName("busy-1")] = Agent{Name: agentName("busy-1")}
+		f.agents[agentName("busy-2")] = Agent{Name: agentName("busy-2")}
+		f.agents["coordinator"] = Agent{Name: "coordinator"} // not a task's worker
+		f.beads = []Bead{busy, busy2, intakeTask("t-1", LabelNext), intakeTask("t-2", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 0 || rep.Live != 2 || !strings.Contains(rep.Skipped, "at capacity") {
+			t.Fatalf("pass = %+v, want nothing at capacity", rep)
+		}
+		if recs := f.intakeRecords(intakeSkipped); len(recs) != 1 {
+			t.Fatalf("skipped records = %+v", recs)
+		}
+		f.now = f.now.Add(10 * time.Minute)
+		f.pass(cfg)
+		if recs := f.intakeRecords(intakeSkipped); len(recs) != 1 {
+			t.Fatalf("a standing capacity skip journaled %d times, want once", len(recs))
+		}
+
+		// One worker gone: room for one, whatever per_pass says.
+		delete(f.agents, agentName("busy-2"))
+		f.now = f.now.Add(10 * time.Minute)
+		rep = f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].Task != "t-1" {
+			t.Fatalf("started %+v, want t-1 only", rep.Started)
+		}
+	})
+
+	t.Run("an incomplete worker list starts nothing", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		f.complete = false
+		f.beads = []Bead{intakeTask("t-1", LabelNext)}
+		if rep := f.pass(cfg); len(rep.Started) != 0 || !strings.Contains(rep.Skipped, "incomplete") {
+			t.Fatalf("pass = %+v", rep)
+		}
+	})
+
+	t.Run("per_pass", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 7, selectedRule())
+		cfg.Intake.MaxActive, cfg.Intake.PerPass = 10, 2
+		f.beads = []Bead{intakeTask("t-1", LabelNext), intakeTask("t-2", LabelNext), intakeTask("t-3", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 2 {
+			t.Fatalf("started %+v, want 2", rep.Started)
+		}
+		if d := decisionFor(t, rep, "t-3"); d.Outcome != intakeEligible {
+			t.Fatalf("t-3 = %+v, want left eligible", d)
+		}
+	})
+
+	t.Run("a denied task does not use up per_pass", func(t *testing.T) {
+		f := newFakeIntake(t)
+		cfg := intakeConfig(t, 3, IntakeRule{Name: "any", MaxPriority: intP(4)})
+		unselected := intakeTask("a-unselected")
+		unselected.Priority = 0
+		f.beads = []Bead{unselected, intakeTask("b-next", LabelNext)}
+		rep := f.pass(cfg)
+		if len(rep.Started) != 1 || rep.Started[0].Task != "b-next" {
+			t.Fatalf("started %+v, want b-next after a-unselected was denied", rep.Started)
+		}
+	})
+}
+
+func TestIntakeFailureBackoff(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, IntakeRule{Name: "selected", Labels: []string{LabelNext}, AddLabels: []string{"review:required"}})
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	f.dispatchErr["t-1"] = errors.New("worktree: disk full")
+
+	rep := f.pass(cfg)
+	if d := decisionFor(t, rep, "t-1"); d.Outcome != intakeFailed || !strings.Contains(d.Reason, "disk full") {
+		t.Fatalf("decision = %+v", d)
+	}
+	b := f.find("t-1")
+	for _, l := range []string{intakeAutoLabel, intakeRuleLabel + "selected", "review:required"} {
+		if slices.Contains(b.Labels, l) {
+			t.Fatalf("failed start left %s on the task: %v", l, b.Labels)
+		}
+	}
+	st, err := loadIntakeState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ts := st.Tasks["t-1"]; ts.Failures != 1 || !ts.RetryAt.Equal(intakeT0.Add(time.Hour)) {
+		t.Fatalf("state = %+v", ts)
+	}
+
+	// Within the hour it is skipped.
+	f.now = intakeT0.Add(30 * time.Minute)
+	rep = f.pass(cfg)
+	if d := decisionFor(t, rep, "t-1"); d.Outcome != intakeSkipped || !strings.Contains(d.Reason, "failure backoff") {
+		t.Fatalf("decision in backoff = %+v", d)
+	}
+	var out bytes.Buffer
+	if err := intakeCmd(cfg, f.env(), []string{"status"}, &out); err != nil || !strings.Contains(out.String(), "t-1") || !strings.Contains(out.String(), "disk full") {
+		t.Fatalf("status = %q (err %v)", out.String(), err)
+	}
+
+	// Two more failures, an hour apart: labelled and one inbox item.
+	for i := 2; i <= 3; i++ {
+		f.now = f.now.Add(61 * time.Minute)
+		f.pass(cfg)
+	}
+	if n := len(f.intakeRecords(intakeFailed)); n != 3 {
+		t.Fatalf("%d failed records, want 3", n)
+	}
+	if b := f.find("t-1"); !slices.Contains(b.Labels, intakeFailedLabel) {
+		t.Fatalf("labels after 3 failures = %v", b.Labels)
+	}
+	if len(f.events) != 1 || f.events[0].Kind != EventIntakeFailed || f.events[0].Bead != "t-1" || f.events[0].Clears == nil {
+		t.Fatalf("events = %+v, want one intake_failed", f.events)
+	}
+
+	// From then on intake leaves it alone: no more tries, no more items.
+	f.now = f.now.Add(2 * time.Hour)
+	rep = f.pass(cfg)
+	if d := decisionFor(t, rep, "t-1"); d.Outcome != intakeSkipped || !strings.Contains(d.Reason, intakeFailedLabel) {
+		t.Fatalf("decision = %+v", d)
+	}
+	if len(f.events) != 1 || len(f.intakeRecords(intakeFailed)) != 3 {
+		t.Fatalf("further work after giving up: events %d, failed %d", len(f.events), len(f.intakeRecords(intakeFailed)))
+	}
+
+	// A success clears the count.
+	g := newFakeIntake(t)
+	g.beads = []Bead{intakeTask("t-2", LabelNext)}
+	g.dispatchErr["t-2"] = errors.New("flaky")
+	g.pass(cfg)
+	delete(g.dispatchErr, "t-2")
+	g.now = g.now.Add(61 * time.Minute)
+	if rep := g.pass(cfg); len(rep.Started) != 1 {
+		t.Fatalf("retry after backoff started %+v", rep.Started)
+	}
+	if st, _ := loadIntakeState(); st.Tasks["t-2"].Failures != 0 {
+		t.Fatalf("failure count kept after a success: %+v", st.Tasks["t-2"])
+	}
+}
+
+// A task that changed since the listing is checked again before it starts.
+func TestIntakeRereadsTaskBeforeStarting(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	listed := intakeTask("t-1", LabelNext)
+	now := listed
+	now.Assignee = "someone"
+	f.beads = []Bead{now}
+	rep, err := runIntakePass(cfg, f.env(), []Bead{listed}, f.agents, true, intakeOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Started) != 0 || len(f.dispatched) != 0 {
+		t.Fatalf("started %+v after the task was assigned", rep.Started)
+	}
+}
+
+func TestIntakeTickHookRunsEveryInterval(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	cfg.Intake.Interval = "5m"
+	cfg.Intake.MaxActive = 10
+	intakeTickerEnv = func(Ticker) IntakeEnv { return f.env() }
+	intakeLast.Store(0)
+	t.Cleanup(func() {
+		intakeTickerEnv = func(t Ticker) IntakeEnv { return liveIntakeEnv(t.cfg, t.herdr, t.beads) }
+		intakeLast.Store(0)
+	})
+	tick := func(at time.Time) {
+		t.Helper()
+		f.now = at
+		if err := intakeTickHook(Ticker{cfg: cfg}, tickPass{Now: at, AllBeads: slices.Clone(f.beads), Agents: f.agents, AgentsComplete: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	tick(intakeT0)
+	if len(f.dispatched) != 1 {
+		t.Fatalf("first tick dispatched %v", f.dispatched)
+	}
+	f.beads = append(f.beads, intakeTask("t-2", LabelNext))
+	tick(intakeT0.Add(time.Minute))
+	if len(f.dispatched) != 1 {
+		t.Fatalf("a tick within the interval dispatched %v", f.dispatched)
+	}
+	// A restarted ticker (no in-memory gate) still honours the last pass.
+	intakeLast.Store(0)
+	tick(intakeT0.Add(2 * time.Minute))
+	if len(f.dispatched) != 1 {
+		t.Fatalf("a restarted ticker within the interval dispatched %v", f.dispatched)
+	}
+	tick(intakeT0.Add(6 * time.Minute))
+	if len(f.dispatched) != 2 {
+		t.Fatalf("the next interval dispatched %v", f.dispatched)
+	}
+	st, err := intakeStatusOf(cfg, f.now)
+	if err != nil || st.LastPass == nil || len(st.LastPass.Started) != 1 || st.LastPass.Started[0].Task != "t-2" {
+		t.Fatalf("status = %+v (err %v)", st, err)
+	}
+}
+
+func TestIntakeRunAndStatusCommands(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	var out bytes.Buffer
+	if err := intakeCmd(cfg, f.env(), []string{"run", "--json"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var rep IntakeReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if len(rep.Started) != 1 || rep.Started[0].Task != "t-1" || rep.Started[0].Rule != "selected" {
+		t.Fatalf("run = %+v", rep)
+	}
+	out.Reset()
+	if err := intakeCmd(cfg, f.env(), []string{"status", "--json"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var st IntakeStatus
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if !st.Enabled || st.LastPass == nil || len(st.LastPass.Started) != 1 || len(st.Backoff) != 0 {
+		t.Fatalf("status = %+v", st)
+	}
+	out.Reset()
+	if err := intakeCmd(cfg, f.env(), []string{"status"}, &out); err != nil || !strings.Contains(out.String(), "started t-1 by rule selected (L7 C3)") {
+		t.Fatalf("status text = %q (err %v)", out.String(), err)
+	}
+	if err := intakeCmd(cfg, f.env(), []string{"bogus"}, &out); err == nil {
+		t.Fatal("intake bogus succeeded")
+	}
+}
+
+func TestIntakeCorruptStateFailsClosed(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	if err := os.WriteFile(intakeStatePath(), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIntakePass(cfg, f.env(), f.beads, f.agents, true, intakeOpts{}); err == nil {
+		t.Fatal("pass ran over a corrupt intake.json")
+	}
+	if len(f.dispatched) != 0 {
+		t.Fatalf("dispatched %v", f.dispatched)
+	}
+}
