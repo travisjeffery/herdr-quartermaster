@@ -622,11 +622,11 @@ func (s *coordinatorExec) laneObserver(l *execLane) func([]byte, rpcRecord) erro
 			switch rec.Method {
 			case "confirm", "select", "input", "editor":
 				l.dialogs++
-				p, dlg := l.proc, layer2DialogOf(raw)
+				p, dlg, session := l.proc, layer2DialogOf(raw), l.sessionFile
 				s.wg.Add(1)
 				go func() {
 					defer s.wg.Done()
-					resp := s.resolveDialog(rec.ID, dlg)
+					resp := s.resolveDialog(rec.ID, session, dlg)
 					if p != nil {
 						_ = p.write(resp)
 					}

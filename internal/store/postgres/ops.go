@@ -3052,6 +3052,14 @@ func opxCheckLayer2Hash(hash string) error {
 	return nil
 }
 
+// opxLayer2DialogJSON is dialog_json: the dialog and, under raised_by, the
+// sessions that raised it, which have no column of their own. A build that
+// predates raised_by reads the dialog and ignores the key.
+type opxLayer2DialogJSON struct {
+	store.Layer2Dialog
+	Sessions []string `json:"raised_by,omitempty"`
+}
+
 func (o *OpsStore) queryLayer2(ctx context.Context, where string, args ...any) ([]store.Layer2Decision, error) {
 	q, err := o.q()
 	if err != nil {
@@ -3073,9 +3081,11 @@ func (o *OpsStore) queryLayer2(ctx context.Context, where string, args ...any) (
 		if err := rows.Scan(&d.Hash, &dialog, &ans, &d.Raised, &raised, &lastR); err != nil {
 			return nil, opxMapErr(err)
 		}
-		if err := opxUnmarshal("layer2 decision "+d.Hash, dialog, &d.Dialog); err != nil {
+		var dj opxLayer2DialogJSON
+		if err := opxUnmarshal("layer2 decision "+d.Hash, dialog, &dj); err != nil {
 			return nil, err
 		}
+		d.Dialog, d.Sessions = dj.Layer2Dialog, dj.Sessions
 		if len(ans) > 0 && string(ans) != "null" {
 			var a store.Layer2Answer
 			if err := opxUnmarshal("layer2 decision answer "+d.Hash, ans, &a); err != nil {
@@ -3110,7 +3120,7 @@ func (o *OpsStore) SaveLayer2Decision(ctx context.Context, d store.Layer2Decisio
 	if err := opxCheckLayer2Hash(d.Hash); err != nil {
 		return err
 	}
-	dialog, err := opxJSON(d.Dialog)
+	dialog, err := opxJSON(opxLayer2DialogJSON{Layer2Dialog: d.Dialog, Sessions: d.Sessions})
 	if err != nil {
 		return err
 	}

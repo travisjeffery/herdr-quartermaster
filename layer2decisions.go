@@ -33,6 +33,13 @@ import (
 // layer2AnswerTTL, the supervisor tells Layer 2 about it once, and when its
 // pi raises the same dialog again (Layer 2 retries the step) the supervisor
 // answers it the operator's way, once.
+//
+// A question outlives the pi session that raised it when Layer 2 moves to a
+// fresh session or a task coordinator ends: nobody is left to retry the
+// step, so an answer would reach no one. Each decision records the sessions
+// that raised it, and one that no running session raised is orphaned
+// (layer2orphans.go): it is shown so, refuses an answer, and is retired
+// rather than answered, by `quartermaster desk retire` or the ticker.
 
 const (
 	// layer2Target is what an answer names in place of a task.
@@ -122,6 +129,13 @@ type layer2Decision struct {
 	LastRaisedAt time.Time     `json:"last_raised_at"`
 	Raised       int           `json:"raised"`
 	Answer       *layer2Answer `json:"answer,omitempty"`
+	// Sessions are the session files of the Layer 2 pis that raised it, the
+	// main pi's or a task coordinator's, latest last; none on a decision
+	// recorded before they were kept.
+	Sessions []string `json:"sessions,omitempty"`
+	// Orphaned marks a pending decision no running Layer 2 session raised,
+	// as pendingLayer2Decisions reads it; never stored.
+	Orphaned bool `json:"-"`
 }
 
 // layer2Answer is the operator's answer to a decision.
@@ -138,6 +152,10 @@ type layer2Answer struct {
 	Announced time.Time `json:"announced,omitzero"`
 	// Used is when the supervisor answered the dialog's return with it.
 	Used time.Time `json:"used,omitzero"`
+	// Retired, when set, makes this no answer: the decision was retired
+	// without one, for this reason (layer2orphans.go). Expires is At, so it
+	// is never given to a dialog or announced.
+	Retired string `json:"retired,omitempty"`
 }
 
 func (d layer2Decision) prompt() ApprovalPrompt { return d.Dialog.prompt() }
@@ -169,6 +187,9 @@ func (a layer2Answer) response(id string, d layer2Dialog) map[string]any {
 }
 
 func (a layer2Answer) String() string {
+	if a.Retired != "" {
+		return "retired without an answer (" + a.Retired + ")"
+	}
 	if a.Choice == 0 {
 		return fmt.Sprintf("text %q", shortTitle(a.Text, 80))
 	}
@@ -238,11 +259,13 @@ func saveLayer2Decision(d layer2Decision) error {
 	return rpcSave(layer2DecisionPath(d.Hash), d)
 }
 
-// takeLayer2Dialog is the supervisor's step for a dialog its pi raised.
-// With an answer for it still waiting, it spends that answer and returns it
-// to give. Otherwise it records the dialog as a pending decision, a new one
-// or the same one raised again, for the caller to put to the operator.
-func takeLayer2Dialog(dlg layer2Dialog, now time.Time) (d layer2Decision, replay *layer2Answer, err error) {
+// takeLayer2Dialog is the supervisor's step for a dialog the pi running
+// session (its session file; "" when unknown) raised. With an answer for it
+// still waiting, it spends that answer and returns it to give. Otherwise it
+// records the dialog as a pending decision, a new one or the same one raised
+// again, with session among those that raised it, for the caller to put to
+// the operator.
+func takeLayer2Dialog(dlg layer2Dialog, session string, now time.Time) (d layer2Decision, replay *layer2Answer, err error) {
 	p := dlg.prompt()
 	err = withLayer2Decisions(func() error {
 		cur, lerr := loadLayer2Decision(p.Hash)
@@ -259,11 +282,13 @@ func takeLayer2Dialog(dlg layer2Dialog, now time.Time) (d layer2Decision, replay
 			cur.LastRaisedAt = now
 			d = cur
 		case lerr == nil || errors.Is(lerr, fs.ErrNotExist):
-			// New, or its last answer was spent or ran out: ask again.
+			// New, or its last answer was spent, ran out or was a
+			// retirement: ask again.
 			d = layer2Decision{Hash: p.Hash, Dialog: dlg, RaisedAt: now, LastRaisedAt: now, Raised: 1}
 		default:
 			return lerr
 		}
+		d.Sessions = withLayer2Session(d.Sessions, session)
 		pruneLayer2DecisionsLocked(now)
 		return saveLayer2Decision(d)
 	})
@@ -340,13 +365,20 @@ func listLayer2Decisions() ([]layer2Decision, error) {
 	return out, nil
 }
 
-// pendingLayer2Decisions are the decisions still waiting on the operator.
+// pendingLayer2Decisions are the decisions still waiting on the operator,
+// each marked Orphaned when no running Layer 2 session raised it.
 func pendingLayer2Decisions() ([]layer2Decision, error) {
 	all, err := listLayer2Decisions()
 	var out []layer2Decision
 	for _, d := range all {
 		if d.Answer == nil {
 			out = append(out, d)
+		}
+	}
+	if len(out) > 0 {
+		live := readLayer2Liveness()
+		for i := range out {
+			out[i].Orphaned = live.orphaned(out[i])
 		}
 	}
 	return out, err
@@ -359,20 +391,29 @@ func layer2Agent() *Agent {
 }
 
 // layer2Prompt is the pending decision with hash, or with no hash the
-// oldest: what `quartermaster prompt quartermaster-exec` and the board show
-// and a tap re-reads.
+// oldest one not orphaned: what `quartermaster prompt quartermaster-exec`
+// and the board show and a tap re-reads.
 func layer2Prompt(hash string) (ApprovalPrompt, *Agent, error) {
 	pending, err := pendingLayer2Decisions()
 	if err != nil {
 		return ApprovalPrompt{}, nil, err
 	}
+	orphaned := 0
 	for _, d := range pending {
+		if hash == "" && d.Orphaned {
+			orphaned++
+			continue
+		}
 		if hash == "" || d.Hash == hash {
 			return d.prompt(), layer2Agent(), nil
 		}
 	}
 	if hash != "" {
 		return ApprovalPrompt{}, nil, fmt.Errorf("%s has no question [%s] waiting: it was answered, or never raised", layer2Target, hash)
+	}
+	if orphaned > 0 {
+		return ApprovalPrompt{}, nil, fmt.Errorf("%s: %w: the %d %s it has waiting %s orphaned (%s, %s); retire with `%s`",
+			layer2Target, errNoPrompt, orphaned, plural(orphaned, "question"), pluralVerb(orphaned), layer2OrphanReason, layer2OrphanMeans, layer2RetireOrphanedHint)
 	}
 	return ApprovalPrompt{}, nil, fmt.Errorf("%s: %w", layer2Target, errNoPrompt)
 }
@@ -390,6 +431,11 @@ func showLayer2Prompts(cfg Config) (string, error) {
 	var b strings.Builder
 	for _, d := range pending {
 		p := d.prompt()
+		if d.Orphaned {
+			fmt.Fprintf(&b, "%s asked [%s] (raised %d×, first %s), orphaned: %s, %s\n%sretire: %s\n\n",
+				layer2Target, p.Hash, d.Raised, d.RaisedAt.Local().Format("Jan 2 15:04"), layer2OrphanReason, layer2OrphanMeans, p.String(), layer2RetireHint(p.Hash))
+			continue
+		}
 		choice := "<choice>"
 		if len(p.Options) == 0 {
 			choice = `"<text>"`
@@ -420,8 +466,14 @@ func answerLayer2(env promptEnv, choice, expect, by, via string) (string, error)
 		if err != nil {
 			return err
 		}
+		if d.Answer != nil && d.Answer.Retired != "" {
+			return fmt.Errorf("%s's question [%s] was retired without an answer by %s: %s", layer2Target, expect, d.Answer.By, d.Answer.Retired)
+		}
 		if d.Answer != nil {
 			return fmt.Errorf("%s's question [%s] was already answered %s by %s", layer2Target, expect, d.Answer.String(), d.Answer.By)
+		}
+		if readLayer2Liveness().orphaned(d) {
+			return fmt.Errorf("%s's question [%s] is orphaned: %s, %s; retire it with `%s`", layer2Target, expect, layer2OrphanReason, layer2OrphanMeans, layer2RetireHint(expect))
 		}
 		a := layer2Answer{By: by, Via: via, At: now, Expires: now.Add(layer2AnswerTTL)}
 		p := d.prompt()
@@ -573,6 +625,10 @@ func layer2TapLinksText(cfg Config, now time.Time) (string, error) {
 			s.WriteString("\n")
 		}
 		p := d.prompt()
+		if d.Orphaned {
+			fmt.Fprintf(&s, "%s asked [%s], orphaned: %s, %s\n%sretire: %s\n", layer2Target, p.Hash, layer2OrphanReason, layer2OrphanMeans, p.String(), layer2RetireHint(p.Hash))
+			continue
+		}
 		fmt.Fprintf(&s, "%s asks [%s]\n%s", layer2Target, p.Hash, p.String())
 		if len(p.Options) == 0 {
 			fmt.Fprintf(&s, "takes text: quartermaster answer %s \"<text>\" --expect %s --by %s\n", layer2Target, p.Hash, cfg.operatorName())

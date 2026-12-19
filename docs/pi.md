@@ -219,7 +219,9 @@ passed with `-e`):
   as a desk decision (`quartermaster answer quartermaster-exec <n> --expect
   <hash> --by <operator>`, the board or a tap). Once answered, Layer 2 is
   told; retrying the same command within the hour gets the operator's
-  answer, once. Everything else it may not run blocks with a hand-off for
+  answer, once. A question whose session has ended (Layer 2 moved to a
+  fresh session) is marked orphaned and retired instead, by the ticker or
+  `quartermaster desk retire`. Everything else it may not run blocks with a hand-off for
   Layer 2: a `RUN:` note on the task whose work needs it, or a `needs_tj`
   delegation reply.
 

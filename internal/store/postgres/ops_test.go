@@ -698,14 +698,16 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if d, ok, err := o.LoadDigestState(ctx); err != nil || !ok || d.Tasks["task-1"] != 1 || !d.At.Equal(now) {
 		t.Fatalf("LoadDigestState: %+v ok=%v err=%v", d, ok, err)
 	}
-	if err := o.SaveLayer2Decision(ctx, store.Layer2Decision{Hash: "0123abcd", Dialog: store.Layer2Dialog{Method: "confirm", Title: "Run?"}, RaisedAt: now, LastRaisedAt: now, Raised: 1}); err != nil {
+	if err := o.SaveLayer2Decision(ctx, store.Layer2Decision{Hash: "0123abcd", Dialog: store.Layer2Dialog{Method: "confirm", Title: "Run?"}, RaisedAt: now, LastRaisedAt: now, Raised: 1,
+		Sessions: []string{"/s/a.jsonl", "/s/b.jsonl"}}); err != nil {
 		t.Fatalf("SaveLayer2Decision: %v", err)
 	}
 	if err := o.SaveLayer2Decision(ctx, store.Layer2Decision{Hash: "00000000", Dialog: store.Layer2Dialog{Method: "select", Title: "Pick", Options: []string{"a"}},
 		RaisedAt: now.Add(-time.Minute), LastRaisedAt: now, Raised: 2, Answer: &store.Layer2Answer{Choice: 1, By: "tj", At: now, Expires: now.Add(time.Hour)}}); err != nil {
 		t.Fatalf("SaveLayer2Decision 2: %v", err)
 	}
-	if d, ok, err := o.GetLayer2Decision(ctx, "0123abcd"); err != nil || !ok || d.Raised != 1 || d.Answer != nil {
+	if d, ok, err := o.GetLayer2Decision(ctx, "0123abcd"); err != nil || !ok || d.Raised != 1 || d.Answer != nil || d.Dialog.Title != "Run?" ||
+		len(d.Sessions) != 2 || d.Sessions[1] != "/s/b.jsonl" {
 		t.Fatalf("GetLayer2Decision: %+v ok=%v err=%v", d, ok, err)
 	}
 	if ds, err := o.ListLayer2Decisions(ctx); err != nil || len(ds) != 2 || ds[0].Hash != "00000000" || ds[0].Answer == nil || ds[0].Answer.Choice != 1 {

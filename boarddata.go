@@ -139,14 +139,35 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 }
 
 // layer2Row is the one row standing for the questions Layer 2's own pi
-// raised: its target in place of a task, blocked at the oldest, which A
-// answers like a worker's prompt (workerPrompt, answerPromptVia).
+// raised: its target in place of a task, blocked at the oldest one not
+// orphaned, which A answers like a worker's prompt (workerPrompt,
+// answerPromptVia). Orphaned ones are counted, in plain words, with how to
+// retire them; a row of nothing but orphans says only that.
 func layer2Row(ds []layer2Decision) boardRow {
-	line := "Layer 2 asks: " + ds[0].prompt().Summary()
-	if len(ds) > 1 {
-		line += fmt.Sprintf(" (+%d more)", len(ds)-1)
+	var live, orphaned []layer2Decision
+	for _, d := range ds {
+		if d.Orphaned {
+			orphaned = append(orphaned, d)
+		} else {
+			live = append(live, d)
+		}
 	}
+	var line string
 	b := Task{ID: layer2Target, Title: "the background coordinator (Layer 2) asks the operator", Status: StatusNeedsMe, UpdatedAt: ds[0].RaisedAt}
+	if len(live) > 0 {
+		line = "Layer 2 asks: " + live[0].prompt().Summary()
+		if len(live) > 1 {
+			line += fmt.Sprintf(" (+%d more)", len(live)-1)
+		}
+		if len(orphaned) > 0 {
+			line += fmt.Sprintf(" · %d orphaned, %s (%s)", len(orphaned), layer2OrphanReason, layer2RetireOrphanedHint)
+		}
+		b.UpdatedAt = live[0].RaisedAt
+	} else {
+		b.Title = "the background coordinator (Layer 2) asked, but the session that asked has ended"
+		line = fmt.Sprintf("orphaned: %s, %s · %d %s · retire: %s",
+			layer2OrphanReason, layer2OrphanMeans, len(orphaned), plural(len(orphaned), "question"), layer2RetireOrphanedHint)
+	}
 	r := boardRow{task: b, agent: layer2Agent(), group: GroupNeedsYou, line: line, color: groupColor(GroupNeedsYou)}
 	r.search = searchText(sectionName(GroupNeedsYou), layer2Target, b.Title, line)
 	return r

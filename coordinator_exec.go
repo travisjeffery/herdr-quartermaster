@@ -1305,12 +1305,12 @@ func (s *coordinatorExec) observe(raw []byte, rec rpcRecord) error {
 			// have, else decline it, as a closed dialog would, and put it to
 			// them. Neither halts the supervisor.
 			s.dialogs++
-			p, dlg := s.proc, layer2DialogOf(raw)
+			p, dlg, session := s.proc, layer2DialogOf(raw), s.meta.SessionFile
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
 				defer func() { s.mu.Lock(); s.dialogs--; s.mu.Unlock(); s.signal() }()
-				resp := s.resolveDialog(rec.ID, dlg)
+				resp := s.resolveDialog(rec.ID, session, dlg)
 				if p != nil {
 					_ = p.write(resp)
 				}
@@ -1320,13 +1320,14 @@ func (s *coordinatorExec) observe(raw []byte, rec rpcRecord) error {
 	return nil
 }
 
-// resolveDialog is the response to dialog id: the operator's waiting answer
-// to the same dialog, spent here, or a decline, after recording the dialog
-// as a decision and putting it to the operator. A failure to record or put
-// it is noted in exec.json, and the dialog declined all the same.
-func (s *coordinatorExec) resolveDialog(id string, dlg layer2Dialog) map[string]any {
+// resolveDialog is the response to dialog id, which the pi running session
+// (its session file) raised: the operator's waiting answer to the same
+// dialog, spent here, or a decline, after recording the dialog as a
+// decision and putting it to the operator. A failure to record or put it is
+// noted in exec.json, and the dialog declined all the same.
+func (s *coordinatorExec) resolveDialog(id, session string, dlg layer2Dialog) map[string]any {
 	decline := map[string]any{"type": "extension_ui_response", "id": id, "cancelled": true}
-	d, replay, err := takeLayer2Dialog(dlg, time.Now().UTC())
+	d, replay, err := takeLayer2Dialog(dlg, session, time.Now().UTC())
 	if err != nil {
 		s.noteError("dialog "+id, err)
 		return decline
