@@ -200,6 +200,8 @@ func TestVerifierEnvIsolation(t *testing.T) {
 		"HERDR_WORKSPACE_ID=w1",
 		"HERDR_SOCKET_PATH=/tmp/herdr.sock",
 		"QUARTERMASTER_BEAD=b-1",
+		"QUARTERMASTER_LAYER=exec",
+		"QUARTERMASTER_COORDINATOR_LAYER=exec",
 		"ANTIGRAVITY_AGENT=1",
 		"ANTIGRAVITY_APP_DATA_DIR=/tmp/acp",
 		"ANTIGRAVITY_CONVERSATION_ID=conv-1",
@@ -254,6 +256,8 @@ exit "$FIXTURE_EXIT"
 	t.Setenv("HERDR_PANE_ID", "w1:p9")
 	t.Setenv("QUARTERMASTER_BEAD", "b-parent")
 	setActorEnv(t, "worker")
+	t.Setenv(layerEnv, layerExec)
+	t.Setenv(layerEnvLegacy, layerExec)
 
 	cfg := VerifierConfig{Command: []string{stub}}
 
@@ -282,6 +286,7 @@ exit "$FIXTURE_EXIT"
 		"ANTIGRAVITY_CONVERSATION_ID=", "ANTIGRAVITY_LS_ADDRESS=",
 		"CLAUDECODE=", "PI_CODING_AGENT=", "HERDR_ENV=", "HERDR_PANE_ID=",
 		"QUARTERMASTER_BEAD=", "BEADS_ACTOR=worker",
+		layerEnv + "=", layerEnvLegacy + "=",
 	} {
 		if strings.Contains(envText, forbidden) {
 			t.Errorf("verifier inherited %q", forbidden)

@@ -138,8 +138,10 @@ scrubbing, for every attempt, fallbacks included, so it wins over whatever
 the closer exported. Use it to pin the verifier to read-only credentials.
 Config load rejects keys the verifier reserves for its own identity and
 isolation (the actor under either spelling, the legacy tool's `BD_READONLY`, and the scrubbed agent and session
-variables such as `PI_SESSION_ID`, `CLAUDE_CODE_*`, `HERDR_*` and
-`QUARTERMASTER_TASK`) and dynamic-loader keys (`LD_*`, `DYLD_*`). A value
+variables such as `PI_SESSION_ID`, `CLAUDE_CODE_*`, `HERDR_*`,
+`QUARTERMASTER_TASK` and the coordinator layer, `QUARTERMASTER_LAYER` and
+`QUARTERMASTER_COORDINATOR_LAYER`, since a verifier serves no layer) and
+dynamic-loader keys (`LD_*`, `DYLD_*`). A value
 starting with `~/` expands to the home directory; any other value is used as
 written, so give other paths absolute. The environment is part of what a
 pass binds to, so changing it re-runs the chain.
@@ -446,10 +448,10 @@ and verifier invocation time:
      `deployer get otel-headers`, `pulumi stack export`, `--show-secrets`,
      `--with-decryption`, `--cli-input-json`, `file://`).
    - Every verifier subprocess runs with `QUARTERMASTER_ACTOR=verifier`,
-     with the legacy tool's names and worker/nested-agent session
-     environment variables scrubbed; `[verifier.env]` cannot set any of
-     them. Mutating `bd` subcommands stay denied, since the legacy tool
-     may still be installed and a deny costs nothing.
+     with the legacy tool's names and worker/nested-agent session and
+     coordinator layer environment variables scrubbed; `[verifier.env]`
+     cannot set any of them. Mutating `bd` subcommands stay denied, since
+     the legacy tool may still be installed and a deny costs nothing.
    - `kubectl` stays on the kubeconfig and credentials the verifier's
      environment selects, on every backend and in strict mode too:
      `--kubeconfig`, `--user`, `--token`, `--as*`, `--password`,

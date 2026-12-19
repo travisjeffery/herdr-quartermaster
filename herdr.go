@@ -94,6 +94,20 @@ func pinSocket(env []string, socket string) []string {
 	return append(out, "HERDR_SOCKET_PATH="+socket)
 }
 
+// herdrClientEnv is the environment of a herdr CLI process: ours less the
+// coordinator layer variables, pinned to socket when it is set. A pane is
+// never a layer by inheritance: a worker it runs serves none, and Layer 2
+// and the desk session get theirs from the line typed into their own pane
+// (layerEnvCommand). So nothing herdr could carry from its client into a
+// pane or a server it starts names one.
+func herdrClientEnv(env []string, socket string) []string {
+	env = withoutLayerEnv(env)
+	if socket != "" {
+		env = pinSocket(env, socket)
+	}
+	return env
+}
+
 // output runs a herdr command and returns what it printed.
 func (h Herdr) output(timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -103,9 +117,7 @@ func (h Herdr) output(timeout time.Duration, args ...string) ([]byte, error) {
 		argv = append([]string{"--machine", h.machine}, args...)
 	}
 	cmd := exec.CommandContext(ctx, h.bin, argv...)
-	if h.socket != "" {
-		cmd.Env = pinSocket(os.Environ(), h.socket)
-	}
+	cmd.Env = herdrClientEnv(os.Environ(), h.socket)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

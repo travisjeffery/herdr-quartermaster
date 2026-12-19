@@ -386,6 +386,14 @@ func resolveRPCBaseRef(repo, configuredBase string) (startRef, baseBranch string
 
 var startRPCSupervisor = rpcStart
 
+// rpcSupervisorEnv is the environment `quartermaster rpc serve` starts with:
+// ours, pinned to our state and config, less the coordinator layer
+// variables, since the supervisor serves the worker and not the layer that
+// dispatched it.
+func rpcSupervisorEnv() []string {
+	return append(withoutLayerEnv(os.Environ()), "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_CONFIG_DIR="+configDir())
+}
+
 func rpcStart(id string) error {
 	if err := rpcCleanupBarrier(id); err != nil {
 		return err
@@ -404,7 +412,7 @@ func rpcStart(id string) error {
 	}
 	defer f.Close()
 	cmd := exec.Command(bin, "rpc", "serve", id)
-	cmd.Env = append(os.Environ(), "QUARTERMASTER_STATE_DIR="+stateDir(), "QUARTERMASTER_CONFIG_DIR="+configDir())
+	cmd.Env = rpcSupervisorEnv()
 	cmd.Stdout, cmd.Stderr = f, f
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err = cmd.Start(); err != nil {

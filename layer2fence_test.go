@@ -53,6 +53,16 @@ func TestLayer2FenceRefusesOperatorAuthority(t *testing.T) {
 		{"autonomy", "on"},
 		{"autonomy", "grant", "b-1"},
 		{"autonomy", "revoke", "b-1"},
+		// A value flag's value is not taken for the level, and a flag ahead
+		// of the subcommand does not hide it: the command reads both so.
+		{"autonomy", "level", "--by", "coordinator", "5", "b-1"},
+		{"autonomy", "--probe", "level", "5", "b-1"},
+		{"autonomy", "--for", "1h", "level", "8"},
+		{"autonomy", "--json", "grant", "b-1"},
+		{"autonomy", "--by=coordinator", "on"},
+		{"autonomy", "--class", "3", "revoke", "b-1"},
+		// One the command's flag set refuses fails closed.
+		{"autonomy", "level", "--no-such-flag", "5", "b-1"},
 	}
 	for _, layer := range []string{layerEnv, layerEnvLegacy} {
 		t.Run(layer, func(t *testing.T) {
@@ -97,6 +107,20 @@ func TestLayer2FenceAllows(t *testing.T) {
 		{"autonomy", "off"},
 		{"autonomy", "check", "b-1", "--class", "3"},
 		{"autonomy", "check", "b-1", "--action", "merge", "--probe"},
+		// Value flags are read as the command reads them: their values are
+		// not a level to set.
+		{"autonomy", "level", "--by", "coordinator"},
+		{"autonomy", "level", "-by", "coordinator"},
+		{"autonomy", "level", "--by=coordinator"},
+		{"autonomy", "level", "--for", "4h"},
+		{"autonomy", "level", "--since", "24h", "--json"},
+		{"autonomy", "status", "--json"},
+		{"autonomy", "--by", "coordinator", "level"},
+		{"autonomy", "--probe", "check", "b-1", "--class", "3"},
+		{"autonomy", "check", "b-1", "--action", "apply", "--target", "dev"},
+		{"autonomy", "check", "b-1", "--action", "spend", "--amount", "40"},
+		{"autonomy", "--json", "off"},
+		{"autonomy", "level", "-h"},
 	} {
 		if err := layer2OperatorFence(cfg, exec, args); err != nil {
 			t.Errorf("Layer 2 %q refused: %v", args, err)
@@ -152,9 +176,74 @@ func TestLayerEnvDoesNotLeakIntoWorkersOrTheTicker(t *testing.T) {
 			t.Errorf("rpc worker env carries %s", kv)
 		}
 	}
+	for _, kv := range rpcSupervisorEnv() {
+		if k, _, _ := strings.Cut(kv, "="); k == layerEnv || k == layerEnvLegacy {
+			t.Errorf("rpc supervisor env carries %s", kv)
+		}
+	}
 	got := withoutLayerEnv([]string{"A=1", layerEnv + "=exec", layerEnvLegacy + "=exec", "B=2"})
 	if !slices.Equal(got, []string{"A=1", "B=2"}) {
 		t.Errorf("withoutLayerEnv = %q", got)
+	}
+}
+
+// Each herdr CLI process gets our environment less the layer variables,
+// pinned to the socket when there is one.
+func TestHerdrClientEnv(t *testing.T) {
+	in := []string{"A=1", layerEnv + "=exec", "HERDR_SOCKET_PATH=/old.sock", layerEnvLegacy + "=exec", "HERDR_SESSION=s"}
+	if got, want := herdrClientEnv(in, ""), []string{"A=1", "HERDR_SOCKET_PATH=/old.sock", "HERDR_SESSION=s"}; !slices.Equal(got, want) {
+		t.Errorf("herdrClientEnv(no socket) = %q, want %q", got, want)
+	}
+	if got, want := herdrClientEnv(in, "/new.sock"), []string{"A=1", "HERDR_SOCKET_PATH=/new.sock"}; !slices.Equal(got, want) {
+		t.Errorf("herdrClientEnv(socket) = %q, want %q", got, want)
+	}
+}
+
+// A herdr-pane worker dispatched by Layer 2 (QUARTERMASTER_LAYER=exec, and
+// quartermaster-exec's legacy variable) never sees the layer: a pane's
+// environment is the herdr server's plus the line typed into it, and
+// neither the line nor any herdr process quartermaster runs carries it, so
+// herdr has nothing to pass on. (The socket path sends only a call's
+// parameters.)
+func TestHerdrPaneWorkerDispatchCarriesNoLayer(t *testing.T) {
+	dir := fakeTools(t)
+	real := filepath.Join(dir, "herdr-real")
+	if err := os.Rename(filepath.Join(dir, "herdr"), real); err != nil {
+		t.Fatal(err)
+	}
+	// One record per herdr process: its subcommand and the layer variables
+	// it was given.
+	wrapper := "#!/bin/sh\nprintf '%s %s|%s|%s\\n' \"$1\" \"$2\" \"${" + layerEnv + "-unset}\" \"${" + layerEnvLegacy + "-unset}\" >> \"$LOG/herdr-env.log\"\nexec " + shellQuote(real) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "herdr"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
+	t.Setenv(layerEnv, layerExec)
+	t.Setenv(layerEnvLegacy, layerExec)
+	if _, err := dispatch(hostsConfig(), newHerdr(), "b-1", DispatchOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	calls := logLines(t, dir, "herdr")
+	for _, want := range []string{"worktree create", "pane run w9:p1 export ", "agent start b-1 "} {
+		if !hasLine(calls, want) {
+			t.Fatalf("no %q among the herdr calls %q", want, calls)
+		}
+	}
+	for _, c := range calls {
+		if strings.Contains(c, layerEnv) || strings.Contains(c, layerEnvLegacy) {
+			t.Errorf("herdr call names the layer: %q", c)
+		}
+	}
+	records := logLines(t, dir, "herdr-env")
+	for _, want := range []string{"worktree create|", "pane run|", "agent start|"} {
+		if !hasLine(records, want) {
+			t.Fatalf("no %q among the herdr env records %q", want, records)
+		}
+	}
+	for _, r := range records {
+		if !strings.HasSuffix(r, "|unset|unset") {
+			t.Errorf("herdr ran with the layer set (subcommand|%s|%s): %q", layerEnv, layerEnvLegacy, r)
+		}
 	}
 }
 
