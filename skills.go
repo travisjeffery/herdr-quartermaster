@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"embed"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -44,6 +45,31 @@ func writeBakedSkills() error {
 		if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, content) {
 			return nil
 		}
-		return writeAtomic(dst, content)
+		return writeSkillFile(dst, content)
 	})
+}
+
+// writeSkillFile replaces path with data through a temp file of its own, so
+// the coordinator, the desk and their lanes can write the skills at the same
+// time.
+func writeSkillFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr, os.Chmod(tmp, 0o644)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

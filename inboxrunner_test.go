@@ -138,6 +138,15 @@ notify = false
 			t.Errorf("%s: err = %v, want substring %q", tc.name, err, tc.want)
 		}
 	}
+
+	// Kinds of removed features still load and are ignored.
+	retired, err := writeCfg("[inbox_runner]\nkinds = [\"ready_for_review\", \"council_done\", \"council_failed\"]")
+	if err != nil {
+		t.Fatalf("retired kinds: %v", err)
+	}
+	if got := retired.InboxRunner.allowedKindSet(); len(got) != 1 || !got["ready_for_review"] {
+		t.Errorf("retired kinds allowed = %v, want only ready_for_review", got)
+	}
 }
 
 func TestInboxRunnerAllowlistFiltering(t *testing.T) {

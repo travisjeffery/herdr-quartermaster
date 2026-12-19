@@ -61,6 +61,10 @@ var inboxRunnerForbiddenKinds = map[string]bool{
 	string(EventUnsafeAutoMerge): true,
 }
 
+// inboxRunnerRetiredKinds are kinds of removed features. A config that still
+// lists one loads, and allowedKindSet ignores it: nothing emits them now.
+var inboxRunnerRetiredKinds = map[string]bool{"council_done": true, "council_failed": true}
+
 // inboxRunnerKnownKinds are the known non-human-gated inbox event kinds that
 // may be configured in [inbox_runner] kinds.
 var inboxRunnerKnownKinds = map[string]bool{
@@ -232,7 +236,7 @@ func (c Config) validateInboxRunner() error {
 		if inboxRunnerForbiddenKinds[k] {
 			return fmt.Errorf("[inbox_runner] kind %q is human-gated and cannot be allowlisted", k)
 		}
-		if !inboxRunnerKnownKinds[k] {
+		if !inboxRunnerKnownKinds[k] && !inboxRunnerRetiredKinds[k] {
 			return fmt.Errorf("[inbox_runner] unknown kind %q", k)
 		}
 	}

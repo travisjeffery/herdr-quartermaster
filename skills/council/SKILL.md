@@ -26,10 +26,12 @@ coordinator: `quartermaster desk ask "council: <question>" [--bead <target>]`.
 
 ## 2. Fan out (no cross-talk)
 
-For each seat role:
+For each seat role (seat and chair tasks are not children of the target, so
+they never hold its merge or close; `quartermaster task search "Council seat (<target>)"`
+finds them):
 
 ```
-quartermaster task create "Council seat: <short question>" --parent <target> \
+quartermaster task create "Council seat (<target>): <short question>" \
   -d "<question>
 
 Answer alone: do not read sibling tasks or other seats' notes. Read the live
@@ -49,8 +51,8 @@ another.
 ## 3. Collect
 
 Wait for each seat's finished/idle inbox item, then read its `PLAN:` note
-with `quartermaster task show <seat-task>`. A seat that fails or stalls: note
-it on the target and go on with at least two plans.
+with `quartermaster task show <seat-task>`. A seat that fails or stalls: close
+it, note it on the target, and go on with at least two plans.
 
 ## 4. Chair (blind)
 
@@ -58,7 +60,7 @@ Strip model, role, and seat names from each plan, shuffle them, and label
 them Plan A, Plan B, Plan C. Keep the label-to-seat map to yourself.
 
 ```
-quartermaster task create "Council chair: <short question>" --parent <target> \
+quartermaster task create "Council chair (<target>): <short question>" \
   -d "<question>
 
 Plan A:
