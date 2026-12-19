@@ -31,8 +31,10 @@ lists them and their columns; `--json` for machine output, `--limit` up to
   quartermaster query "select at, task_id, kind, action, class, text_redacted from qm_views.journal_v where at > now() - interval '7 days' and kind in ('breaker','stall_retry','verify_infra','verify_unverifiable','schedule','review') order by at desc" --limit 500
   ```
 - Refusal bursts - a refused check is a `check` record with `pass` false.
-  This lists each task refused for the same action and class three times
-  within 15 minutes (`bursts` counts such runs of three, `tightest` is the
+  This lists each task refused for the same action three times within
+  15 minutes (it also groups by the legacy `class` column, so refusals
+  recorded before the dial left do not merge unlike steps; new records
+  all write -1) (`bursts` counts such runs of three, `tightest` is the
   shortest time three took):
   ```
   quartermaster query "select task_id, action, class, count(*) as bursts, min(span) as tightest from (select task_id, action, class, at - lag(at, 2) over (partition by task_id, action, class order by at) as span from qm_views.journal_v where at > now() - interval '7 days' and kind = 'check' and not pass) r where span <= interval '15 minutes' group by 1, 2, 3 order by 4 desc"
@@ -72,11 +74,11 @@ Keep a pattern only when it is worth someone's time:
 - It recurs across at least two distinct tasks, or it is one concrete event
   that already stands for a loop (a breaker trip, an escalated review loop, a
   stated lesson).
-- It is not the autonomy dial working as designed: above-level or budget
+- It is not a stop line or a circuit breaker working as designed:
   refusals spread across tasks are expected, not defects. A single task
-  refused for the same action and class three or more times within about 15
-  minutes is a loop. The same refusal repeated over hours, once per wake (a
-  new PR head, an operator answer, another actor), is the dial stopping as
+  refused for the same action three or more times within about 15 minutes
+  is a loop. The same refusal repeated over hours, once per wake (a new PR
+  head, an operator answer, another actor), is the breaker pausing work as
   designed; read the task's notes before calling it a loop.
 - It is not the review loop working as designed: a `cannot_merge` finding
   that a later round fixed is not a lesson. Keep a review pattern only when
@@ -98,9 +100,7 @@ times for every pattern you keep.
 
 ## 3. Propose (never apply)
 
-- A harness, tooling or process fix: one follow-up task per pattern, created
-  only when `quartermaster autonomy check <task> --class 3` passes
-  (otherwise list it in the note for the operator):
+- A harness, tooling or process fix: one follow-up task per pattern:
   ```
   quartermaster task create "<imperative title>" -t task -p 3 -d "<what recurs, evidence: task IDs and times>
 
@@ -108,7 +108,7 @@ times for every pattern you keep.
   - <checkable outcome>
   - <checkable outcome>"
   ```
-  Do not dispatch it; it follows the normal dial.
+  Do not dispatch it; it waits to be selected.
 - A lesson worth keeping: propose the exact
   `quartermaster memory set <key> "<value>"` in the note. Do not run it.
   Propose one memory per lesson, not one per finding, and keep it whole:
@@ -147,7 +147,8 @@ quartermaster task note <task> "QUESTION: Apply the distill proposals in the DIS
 OPTIONS:
 1. I will make the edits as written
 2. Drop them
-CLASS: 9 - operator config"
+CRITICAL: these edits are the operator's to make
+STOP: editing the operator's config, rules or instructions"
 quartermaster task update <task> --status needs_me
 ```
 

@@ -9,10 +9,9 @@ authorized installer owns this procedure, with independent verification.
 1. Require an approving GitHub review on the exact PR head, green required
    checks, and no unresolved findings. An unprotected repository or a local
    source review is not an approving GitHub review. Keep the PR draft and
-   auto-merge off until this gate; check merge autonomy before marking ready
-   and enabling auto-merge. Do not self-approve or bypass checks.
+   auto-merge off until this gate; follow the repository profile before marking ready. Do not self-approve or bypass checks.
 2. After merge, record the exact merge SHA, approved head and PR URL privately.
-   The installer must separately check install autonomy and obtain exclusive
+   The installer must obtain exclusive
    installation ownership from the coordinator. Do not install a branch build
    or let `git pull` silently include unrelated unreviewed runtime changes.
 3. Baseline for this work is `4e282900b1125aecee1aa4a0337c17d2530f29a2`.
@@ -54,7 +53,7 @@ git rev-parse HEAD             # must equal the recorded merged target
 # Stop here if HEAD is not exactly the reviewed merged installation target.
 go build -o bin/quartermaster .
 quartermaster ticker stop && quartermaster ticker start
-quartermaster autonomy level
+quartermaster profile
 quartermaster ticker status
 quartermaster ticker notifications
 ```

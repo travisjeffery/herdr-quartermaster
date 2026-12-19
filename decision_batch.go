@@ -23,21 +23,19 @@ import (
 // queue, inbox --questions, context) marked "held until <time>", but it
 // raises no desktop alert and no [notify] sink event. At each batch time the
 // ticker sends one batch notification per sink instead, with how many
-// decisions are waiting, their highest class, and how many steps were
-// decided without the operator since the last batch.
+// decisions are waiting and how many steps were decided without the
+// operator since the last batch.
 //
-// A question is held only when every one of these holds (heldDecision):
-// the task is needs_me with no live approval prompt; it is a decide or
-// question kind, the kinds a decision deadline covers (not CRITICAL, no
-// pending RUN: command); it does not require a passkey; and it has a CLASS
-// line at or below batch_max_class. Anything else, and every alert that is
-// not a needs_me question, pushes as it always has. When in doubt it is not
-// held.
+// A question is held only when it is routine (heldDecision): the task is
+// needs_me with no live approval prompt, no pending RUN: command, no
+// CRITICAL: line, no passkey, and no stop line — neither the worker's STOP:
+// marker nor the conservative text screen. Everything else pushes at once,
+// as does every alert that is not a needs_me question.
 //
 // The hold is a filter in front of the desktop and notify reconciles
 // (decisionBatchPushable), so a held question has no receipt or episode at
-// all; the moment it stops qualifying (a CRITICAL: line, a class above the
-// limit) it is a new episode and pushes on that pass. A question delivered
+// all; the moment it stops qualifying (a CRITICAL: or STOP: line) it is a
+// new episode and pushes on that pass. A question delivered
 // in a batch that still qualifies stays held: it is not pushed one by one
 // afterwards.
 //
@@ -55,9 +53,6 @@ import (
 // sends the batch twice.
 
 const (
-	// decisionBatchMaxClass is the highest batch_max_class and its default.
-	// Class 8 and 9 always push.
-	decisionBatchMaxClass = 7
 	// decisionBatchEvent is the batch notification's envelope event. It is
 	// delivered to every sink subscribed to needs_me, the event the held
 	// questions would otherwise have raised.
@@ -72,13 +67,6 @@ var decisionBatchTimeRE = regexp.MustCompile(`^([01][0-9]|2[0-3]):([0-5][0-9])$`
 
 func (d DecisionsConfig) batchEnabled() bool { return len(d.BatchAt) > 0 }
 
-func (d DecisionsConfig) batchMaxClass() int {
-	if d.BatchMaxClass == nil {
-		return decisionBatchMaxClass
-	}
-	return *d.BatchMaxClass
-}
-
 func (d DecisionsConfig) validateBatch() error {
 	seen := map[string]bool{}
 	for _, at := range d.BatchAt {
@@ -90,19 +78,15 @@ func (d DecisionsConfig) validateBatch() error {
 		}
 		seen[at] = true
 	}
-	if d.BatchMaxClass != nil && (*d.BatchMaxClass < 0 || *d.BatchMaxClass > decisionBatchMaxClass) {
-		return fmt.Errorf("[decisions] batch_max_class %d must be between 0 and %d (class 8 and 9 always push)", *d.BatchMaxClass, decisionBatchMaxClass)
-	}
 	return nil
 }
 
-// decisionBatchHold is a held question: its task, the live question's hash
-// and class. Key identifies this asking of it.
+// decisionBatchHold is a held question: its task and the live question's
+// hash. Key identifies this asking of it.
 type decisionBatchHold struct {
-	Key   string
-	Task  string
-	Hash  string
-	Class int
+	Key  string
+	Task string
+	Hash string
 }
 
 // heldDecision is the one rule for whether b's live question waits for a
@@ -126,11 +110,10 @@ func heldDecision(dc DecisionsConfig, b Task, approvalPending bool) (decisionBat
 	if q.requiresPasskey() || q.isCritical() {
 		return decisionBatchHold{}, false
 	}
-	// No CLASS line resolves up: it pushes.
-	if q.ClassN < 0 || q.ClassN > dc.batchMaxClass() {
+	if q.stopReason() != "" {
 		return decisionBatchHold{}, false
 	}
-	return decisionBatchHold{Key: b.ID + "@" + q.Hash, Task: b.ID, Hash: q.Hash, Class: q.ClassN}, true
+	return decisionBatchHold{Key: b.ID + "@" + q.Hash, Task: b.ID, Hash: q.Hash}, true
 }
 
 // threadApprovalPending is a live approval prompt on th's worker.
@@ -449,10 +432,8 @@ func attachDecisionBatchHoldsFromDigest(cfg Config, c *Catchup, in digestInputs,
 // decisionBatchSummary is what one batch says.
 type decisionBatchSummary struct {
 	Slots []string
-	// Waiting is every decision waiting on the operator, held or not, and
-	// TopClass their highest class (-1 when none carries one).
-	Waiting  int
-	TopClass int
+	// Waiting is every decision waiting on the operator, held or not.
+	Waiting int
 	// Held is the questions this batch delivers for the first time.
 	Held []decisionBatchItem
 	// Decided is the steps taken without the operator since the last batch.
@@ -471,9 +452,6 @@ func (s decisionBatchSummary) message() (string, string) {
 		return title, "Nothing is waiting on you; " + decided + "."
 	}
 	waiting := fmt.Sprintf("%d %s waiting on you", s.Waiting, plural(s.Waiting, "decision"))
-	if s.TopClass >= 0 {
-		waiting += fmt.Sprintf(", highest class %d", s.TopClass)
-	}
 	held := fmt.Sprintf("%d new in this batch", len(s.Held))
 	return title, waiting + " (" + held + "); " + decided + "."
 }
@@ -485,8 +463,7 @@ func (s decisionBatchSummary) envelope(now time.Time) NotifyEnvelope {
 		if i >= decisionBatchMaxItems {
 			break
 		}
-		c := it.Hold.Class
-		ev.Items = append(ev.Items, NotifyItem{Task: it.Hold.Task, Reason: "needs_me", Summary: it.Summary, Class: &c})
+		ev.Items = append(ev.Items, NotifyItem{Task: it.Hold.Task, Reason: "needs_me", Summary: it.Summary})
 	}
 	return sanitizeNotifyEnvelope(ev)
 }
@@ -584,10 +561,7 @@ func runDecisionBatchLocked(env decisionBatchEnv, dc DecisionsConfig, holds map[
 		return nil
 	}
 	c, next := decisionBatchCatchup(env, threads, all, st.Since, now)
-	s := decisionBatchSummary{Slots: due, Waiting: len(c.Actions), TopClass: -1, Decided: len(c.Decided)}
-	for _, a := range c.Actions {
-		s.TopClass = max(s.TopClass, a.Class)
-	}
+	s := decisionBatchSummary{Slots: due, Waiting: len(c.Actions), Decided: len(c.Decided)}
 	keys := make([]string, 0, len(holds))
 	for key := range holds {
 		keys = append(keys, key)

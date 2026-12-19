@@ -150,8 +150,8 @@ linear_prefixes = ["APP"]
 verify_minutes = 0
 review_bump_hours = 0
 
-[autonomy]
-level = 5
+[profiles]
+default = "Finish the task, merge it when checks are green, and stop only at a stop line."
 
 [desktop]
 enabled = false
@@ -262,8 +262,7 @@ quartermaster task note notes-7qk "$(printf '%s\n' \
   'OPTIONS:' \
   '1. Per API key (100 req/min)' \
   '2. Per client IP (60 req/min)' \
-  '3. Both, whichever trips first' \
-  'CLASS: 2 — API behavior on this PR')" >/dev/null
+  '3. Both, whichever trips first')" >/dev/null
 quartermaster task update notes-7qk --status needs_me >/dev/null
 world REVIEW_REQUIRED BLOCKED BLOCKED FAILURE
 i=0
@@ -315,8 +314,8 @@ CAPTURE=$!
 
 say "recording"
 sleep 1.4
-# 1. Ask what's going on: coordinator reads quartermaster context (Autonomy, Inbox,
-#    structured needs_me question/options, and active threads with L5 badges).
+# 1. Ask what's going on: coordinator reads quartermaster context (Profiles, Inbox,
+#    structured needs_me question/options, and active threads).
 type_text "what's going on?"
 sleep 0.4
 key Enter

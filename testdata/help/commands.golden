@@ -1,13 +1,9 @@
 $ quartermaster action -h
 Usage of action:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -15,9 +11,7 @@ Usage of action:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -37,7 +31,7 @@ Usage of action:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -70,8 +64,6 @@ Usage of action:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -89,17 +81,15 @@ Usage of action:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -108,14 +98,10 @@ error: flag: help requested
 
 $ quartermaster answer -h
 Usage of answer:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -123,9 +109,7 @@ Usage of answer:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -145,7 +129,7 @@ Usage of answer:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -178,8 +162,6 @@ Usage of answer:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -197,141 +179,30 @@ Usage of answer:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
     	sweep/rpc maintenance: apply safe cleanup; verify: act on the verdicts
 error: flag: help requested
 
-$ quartermaster autonomy -h
-Usage of autonomy:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
-  -agent string
-    	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
-  -always
-    	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
-  -attest string
-    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
-  -backend string
-    	dispatch, resume: herdr (default) or pi-rpc (local, headless)
-  -branch-prefix string
-    	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
-  -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
-  -compact
-    	context: compact output under 4KB
-  -days int
-    	stale: untouched for at least this many days (default 7)
-  -decision string
-    	board: open the Decision Queue on one exact pending question by its opaque dec-<12 hex> id; navigation only, nothing is selected or sent
-  -deliver string
-    	digest: where to send it: desktop, slack, stdout, none (comma-separated) (default "desktop")
-  -direct
-    	coordinator: open or focus the coordinator in its home, whatever coordinator_mode says; desk ([desk] daemon = true): open the in-process desk session instead of attaching to the background daemon
-  -exec
-    	coordinator (delegated mode): focus a running Layer 2, or show quartermaster-exec's status and transcript tail, without starting it
-  -expect string
-    	answer: the hash of the prompt or needs_me question being answered
-  -facts-valid-until string
-    	tell: RFC 3339 time the message's facts hold until, shown in its header
-  -focus
-    	focus the new workspace
-  -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
-  -force
-    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
-  -forge string
-    	configure: git forge mode (github, auto, or none); auto-detected when omitted
-  -freeze value
-    	dispatch (role:autoresearch): repo-relative file, dir, or glob frozen from edits (repeatable)
-  -handoff
-    	coordinator: record a handoff for the next coordinator; never stops the running one
-  -handoff-show
-    	coordinator: print the latest coordinator handoff record
-  -harness-dir string
-    	dispatch (role:autoresearch): source directory containing pinned .auto/ harness files
-  -host string
-    	dispatch: the worker host to run on
-  -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
-  -key string
-    	tell: idempotency key; the same key and message is sent once
-  -max-bytes int
-    	rpc retain: event log budget in bytes; 0 uses [rpc_retention] event_bytes
-  -max-iterations int
-    	dispatch (role:autoresearch): maximum experiment iterations (bounded by [autoresearch] max_iterations_cap)
-  -no-start
-    	desk ([desk] daemon = true): attach to the background desk daemon without starting it if stopped
-  -not-after string
-    	tell: RFC 3339 time after which the message is dropped undelivered; it is held until the worker is at rest
-  -notes-file string
-    	coordinator --handoff: the outgoing coordinator's notes (Part B), or - for stdin
-  -operator string
-    	configure: human operator name for audit notes and --by checks (defaults to human)
-  -peek
-    	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
-  -question
-    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
-  -questions
-    	inbox: list live approval prompts and needs_me OPTIONS questions
-  -queue
-    	board: open directly in the Needs You Decision Queue
-  -reason string
-    	close: what shipped and how it was verified
-  -release
-    	stale: set each stale claim back to open
-  -repo string
-    	configure: the repository quartermaster works in, written to config.toml if it has none
-  -role string
-    	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
-  -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
-  -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
-  -since string
-    	report window: Nh, Nd or YYYY-MM-DD (default "24h")
-  -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
-  -tracker string
-    	configure: external issue tracker (none or linear); defaults to none
-  -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
-  -view string
-    	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
-  -yes
-    	sweep/rpc maintenance: apply safe cleanup; verify: act on the verdicts
-error: flag: help requested
+$ quartermaster breaker -h
+error: usage: quartermaster breaker [reset <task>...] [--json]
 
 $ quartermaster board -h
 Usage of board:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -339,9 +210,7 @@ Usage of board:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -361,7 +230,7 @@ Usage of board:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -394,8 +263,6 @@ Usage of board:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -413,17 +280,15 @@ Usage of board:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -432,14 +297,10 @@ error: flag: help requested
 
 $ quartermaster catchup -h
 Usage of catchup:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -447,9 +308,7 @@ Usage of catchup:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -469,7 +328,7 @@ Usage of catchup:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -502,8 +361,6 @@ Usage of catchup:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -521,17 +378,15 @@ Usage of catchup:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -540,14 +395,10 @@ error: flag: help requested
 
 $ quartermaster close -h
 Usage of close:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -555,9 +406,7 @@ Usage of close:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -577,7 +426,7 @@ Usage of close:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -610,8 +459,6 @@ Usage of close:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -629,17 +476,15 @@ Usage of close:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -648,14 +493,10 @@ error: flag: help requested
 
 $ quartermaster configure -h
 Usage of configure:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -663,9 +504,7 @@ Usage of configure:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -685,7 +524,7 @@ Usage of configure:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -718,8 +557,6 @@ Usage of configure:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -737,17 +574,15 @@ Usage of configure:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -756,14 +591,10 @@ error: flag: help requested
 
 $ quartermaster context -h
 Usage of context:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -771,9 +602,7 @@ Usage of context:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -793,7 +622,7 @@ Usage of context:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -826,8 +655,6 @@ Usage of context:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -845,17 +672,15 @@ Usage of context:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -864,14 +689,10 @@ error: flag: help requested
 
 $ quartermaster coordinator -h
 Usage of coordinator:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -879,9 +700,7 @@ Usage of coordinator:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -901,7 +720,7 @@ Usage of coordinator:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -934,8 +753,6 @@ Usage of coordinator:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -953,17 +770,15 @@ Usage of coordinator:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -972,14 +787,10 @@ error: flag: help requested
 
 $ quartermaster desk -h
 Usage of desk:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -987,9 +798,7 @@ Usage of desk:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1009,7 +818,7 @@ Usage of desk:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1042,8 +851,6 @@ Usage of desk:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1061,17 +868,15 @@ Usage of desk:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1080,14 +885,10 @@ error: flag: help requested
 
 $ quartermaster digest -h
 Usage of digest:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1095,9 +896,7 @@ Usage of digest:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1117,7 +916,7 @@ Usage of digest:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1150,8 +949,6 @@ Usage of digest:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1169,17 +966,15 @@ Usage of digest:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1188,14 +983,10 @@ error: flag: help requested
 
 $ quartermaster dispatch -h
 Usage of dispatch:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1203,9 +994,7 @@ Usage of dispatch:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1225,7 +1014,7 @@ Usage of dispatch:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1258,8 +1047,6 @@ Usage of dispatch:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1277,17 +1064,15 @@ Usage of dispatch:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1296,14 +1081,10 @@ error: flag: help requested
 
 $ quartermaster executor -h
 Usage of executor:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1311,9 +1092,7 @@ Usage of executor:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1333,7 +1112,7 @@ Usage of executor:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1366,8 +1145,6 @@ Usage of executor:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1385,17 +1162,15 @@ Usage of executor:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1404,14 +1179,10 @@ error: flag: help requested
 
 $ quartermaster focus -h
 Usage of focus:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1419,9 +1190,7 @@ Usage of focus:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1441,7 +1210,7 @@ Usage of focus:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1474,8 +1243,6 @@ Usage of focus:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1493,17 +1260,15 @@ Usage of focus:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1512,14 +1277,10 @@ error: flag: help requested
 
 $ quartermaster headless -h
 Usage of headless:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1527,9 +1288,7 @@ Usage of headless:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1549,7 +1308,7 @@ Usage of headless:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1582,8 +1341,6 @@ Usage of headless:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1601,17 +1358,15 @@ Usage of headless:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1620,14 +1375,10 @@ error: flag: help requested
 
 $ quartermaster host -h
 Usage of host:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1635,9 +1386,7 @@ Usage of host:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1657,7 +1406,7 @@ Usage of host:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1690,8 +1439,6 @@ Usage of host:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1709,17 +1456,15 @@ Usage of host:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1728,14 +1473,10 @@ error: flag: help requested
 
 $ quartermaster inbox -h
 Usage of inbox:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1743,9 +1484,7 @@ Usage of inbox:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1765,7 +1504,7 @@ Usage of inbox:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1798,8 +1537,6 @@ Usage of inbox:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1817,17 +1554,15 @@ Usage of inbox:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1836,14 +1571,10 @@ error: flag: help requested
 
 $ quartermaster memory -h
 Usage of memory:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1851,9 +1582,7 @@ Usage of memory:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1873,7 +1602,7 @@ Usage of memory:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1906,8 +1635,6 @@ Usage of memory:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -1925,17 +1652,15 @@ Usage of memory:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -1944,14 +1669,10 @@ error: flag: help requested
 
 $ quartermaster plan -h
 Usage of plan:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -1959,9 +1680,7 @@ Usage of plan:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -1981,7 +1700,7 @@ Usage of plan:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2014,8 +1733,6 @@ Usage of plan:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2033,17 +1750,15 @@ Usage of plan:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2052,14 +1767,10 @@ error: flag: help requested
 
 $ quartermaster prompt -h
 Usage of prompt:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2067,9 +1778,7 @@ Usage of prompt:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2089,7 +1798,7 @@ Usage of prompt:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2122,8 +1831,6 @@ Usage of prompt:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2141,17 +1848,15 @@ Usage of prompt:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2160,14 +1865,10 @@ error: flag: help requested
 
 $ quartermaster report -h
 Usage of report:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2175,9 +1876,7 @@ Usage of report:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2197,7 +1896,7 @@ Usage of report:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2230,8 +1929,6 @@ Usage of report:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2249,17 +1946,15 @@ Usage of report:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2268,14 +1963,10 @@ error: flag: help requested
 
 $ quartermaster resolve -h
 Usage of resolve:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2283,9 +1974,7 @@ Usage of resolve:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2305,7 +1994,7 @@ Usage of resolve:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2338,8 +2027,6 @@ Usage of resolve:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2357,17 +2044,15 @@ Usage of resolve:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2376,14 +2061,10 @@ error: flag: help requested
 
 $ quartermaster resume -h
 Usage of resume:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2391,9 +2072,7 @@ Usage of resume:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2413,7 +2092,7 @@ Usage of resume:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2446,8 +2125,6 @@ Usage of resume:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2465,17 +2142,15 @@ Usage of resume:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2484,14 +2159,10 @@ error: flag: help requested
 
 $ quartermaster roles -h
 Usage of roles:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2499,9 +2170,7 @@ Usage of roles:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2521,7 +2190,7 @@ Usage of roles:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2554,8 +2223,6 @@ Usage of roles:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2573,17 +2240,15 @@ Usage of roles:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2592,14 +2257,10 @@ error: flag: help requested
 
 $ quartermaster router -h
 Usage of router:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2607,9 +2268,7 @@ Usage of router:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2629,7 +2288,7 @@ Usage of router:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2662,8 +2321,6 @@ Usage of router:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2681,17 +2338,15 @@ Usage of router:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2700,14 +2355,10 @@ error: flag: help requested
 
 $ quartermaster rpc -h
 Usage of rpc:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2715,9 +2366,7 @@ Usage of rpc:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2737,7 +2386,7 @@ Usage of rpc:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2770,8 +2419,6 @@ Usage of rpc:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2789,17 +2436,15 @@ Usage of rpc:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2808,14 +2453,10 @@ error: flag: help requested
 
 $ quartermaster show -h
 Usage of show:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2823,9 +2464,7 @@ Usage of show:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2845,7 +2484,7 @@ Usage of show:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2878,8 +2517,6 @@ Usage of show:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -2897,17 +2534,15 @@ Usage of show:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -2916,14 +2551,10 @@ error: flag: help requested
 
 $ quartermaster stale -h
 Usage of stale:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -2931,9 +2562,7 @@ Usage of stale:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -2953,7 +2582,7 @@ Usage of stale:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2986,8 +2615,6 @@ Usage of stale:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3005,17 +2632,15 @@ Usage of stale:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3024,14 +2649,10 @@ error: flag: help requested
 
 $ quartermaster startup -h
 Usage of startup:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3039,9 +2660,7 @@ Usage of startup:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3061,7 +2680,7 @@ Usage of startup:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3094,8 +2713,6 @@ Usage of startup:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3113,17 +2730,15 @@ Usage of startup:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3132,14 +2747,10 @@ error: flag: help requested
 
 $ quartermaster sweep -h
 Usage of sweep:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3147,9 +2758,7 @@ Usage of sweep:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3169,7 +2778,7 @@ Usage of sweep:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3202,8 +2811,6 @@ Usage of sweep:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3221,17 +2828,15 @@ Usage of sweep:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3240,14 +2845,10 @@ error: flag: help requested
 
 $ quartermaster tell -h
 Usage of tell:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3255,9 +2856,7 @@ Usage of tell:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3277,7 +2876,7 @@ Usage of tell:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3310,8 +2909,6 @@ Usage of tell:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3329,17 +2926,15 @@ Usage of tell:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3348,14 +2943,10 @@ error: flag: help requested
 
 $ quartermaster tick -h
 Usage of tick:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3363,9 +2954,7 @@ Usage of tick:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3385,7 +2974,7 @@ Usage of tick:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3418,8 +3007,6 @@ Usage of tick:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3437,17 +3024,15 @@ Usage of tick:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3456,14 +3041,10 @@ error: flag: help requested
 
 $ quartermaster ticker -h
 Usage of ticker:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3471,9 +3052,7 @@ Usage of ticker:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3493,7 +3072,7 @@ Usage of ticker:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3526,8 +3105,6 @@ Usage of ticker:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3545,17 +3122,15 @@ Usage of ticker:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3564,14 +3139,10 @@ error: flag: help requested
 
 $ quartermaster unconfigure -h
 Usage of unconfigure:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3579,9 +3150,7 @@ Usage of unconfigure:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3601,7 +3170,7 @@ Usage of unconfigure:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3634,8 +3203,6 @@ Usage of unconfigure:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3653,17 +3220,15 @@ Usage of unconfigure:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3672,14 +3237,10 @@ error: flag: help requested
 
 $ quartermaster verify -h
 Usage of verify:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3687,9 +3248,7 @@ Usage of verify:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3709,7 +3268,7 @@ Usage of verify:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3742,8 +3301,6 @@ Usage of verify:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3761,17 +3318,15 @@ Usage of verify:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3788,7 +3343,7 @@ $ quartermaster host x
 error: usage: quartermaster host list
 
 $ quartermaster context x
-error: usage: quartermaster context [--view desk|exec|auto] [--compact] [--section summary,autonomy,inbox,threads,linear,next,ready] [--json]
+error: usage: quartermaster context [--view desk|exec|auto] [--compact] [--section summary,profiles,inbox,threads,linear,next,ready] [--json]
 
 $ quartermaster catchup x
 error: usage: quartermaster catchup [--peek] [--json]
@@ -3812,7 +3367,7 @@ $ quartermaster tell x
 error: usage: quartermaster tell <task> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]
 
 $ quartermaster answer x
-error: usage: quartermaster answer <task> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|human] [--class N] [--reason R]
+error: usage: quartermaster answer <task> <choice> --expect <hash> [--question] [--by coordinator|human] [--reason R]
 
 $ quartermaster action
 error: usage: quartermaster action board|digest
@@ -3829,14 +3384,10 @@ error: unknown coordinator command "bogus" (status, ask or reply; the desk sessi
 $ quartermaster dispatch --no-such-flag
 flag provided but not defined: -no-such-flag
 Usage of dispatch:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3844,9 +3395,7 @@ Usage of dispatch:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3866,7 +3415,7 @@ Usage of dispatch:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3899,8 +3448,6 @@ Usage of dispatch:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -3918,17 +3465,15 @@ Usage of dispatch:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes
@@ -3938,14 +3483,10 @@ error: flag provided but not defined: -no-such-flag
 $ quartermaster report --since
 flag needs an argument: -since
 Usage of report:
-  -action string
-    	autonomy check: the kind of step, from the action table (merge, apply, ...)
   -agent string
     	agent kind: claude, codex, muse, pi, agy or auto; coordinator, desk: the kind it starts, if it starts one
   -always
     	digest: notify even when nothing changed and nothing needs you
-  -amount string
-    	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
   -attest string
     	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
@@ -3953,9 +3494,7 @@ Usage of report:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
-  -class int
-    	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
+    	dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped (default "coordinator")
   -compact
     	context: compact output under 4KB
   -days int
@@ -3975,7 +3514,7 @@ Usage of report:
   -focus
     	focus the new workspace
   -for duration
-    	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
+    	plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -4008,8 +3547,6 @@ Usage of report:
     	configure: human operator name for audit notes and --by checks (defaults to human)
   -peek
     	catchup: do not advance the since-last-check cursor
-  -probe
-    	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
     	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
@@ -4027,17 +3564,15 @@ Usage of report:
   -rollout-target string
     	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
-    	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
+    	context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
     	report window: Nh, Nd or YYYY-MM-DD (default "24h")
   -spend string
-    	dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating
-  -target string
-    	autonomy check: the stack or environment an apply, deploy or rollout lands on
+    	dispatch (role:autoresearch): the campaign spend bound in USD
   -tracker string
     	configure: external issue tracker (none or linear); defaults to none
   -urgency string
-    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)
+    	tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)
   -view string
     	context: desk, exec or auto (desk in delegated mode from the desk session, else exec) (default "auto")
   -yes

@@ -204,8 +204,7 @@ quartermaster store migrate --socket-dir "$SOCKET_DIR"
    ```bash
    quartermaster store doctor --require-identity
    ```
-5. Review the autonomy stop flag, breakers and leases (`quartermaster autonomy
-   level`) before resuming automation.
+5. Review tripped breakers (`quartermaster profile`) before resuming automation.
 6. Restart services and smoke-check:
    ```bash
    quartermaster ticker start

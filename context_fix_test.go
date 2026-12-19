@@ -41,68 +41,49 @@ func TestCoordinatorGuideAppendsConfiguredRules(t *testing.T) {
 	}
 }
 
-func TestContextShowsDial(t *testing.T) {
+func TestContextShowsProfiles(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := Config{Repo: "/r", Autonomy: AutonomyConfig{Level: 4, Max: 7}}
-	if err := saveAutonomy(autonomyState{Leases: map[string]autonomyLease{"b-1": {Level: 8, Until: t0.Add(time.Hour)}}}); err != nil {
+	cfg := defaultConfig()
+	cfg.Repo = "/r/app"
+	cfg.Repos = map[string]string{"own": "/r/own"}
+	cfg.Profiles.Groups = map[string]ProfileGroup{"own": {Repos: []string{"own"}, Text: "Finish it and merge it."}}
+	if err := tripBreaker("b-1", "3 failed checks in a row", t0); err != nil {
 		t.Fatal(err)
 	}
 	out := renderContext(cfg, nil, nil, nil, nil, TickerState{}, nil, t0)
-	for _, want := range []string{
-		"## Autonomy",
-		"level: 4 (global, from [autonomy] level), max 7",
-		"lease: b-1 at 8 until",
-		"(expires in 1h)",
-		"reporting: one line per update listing the AUTO: steps since the last",
-		"budget (rolling 1h): dispatches unlimited · steps unlimited · applies unlimited",
-		"verifier: 15m/run (max 2 rounds)",
-	} {
+	for _, want := range []string{"## Profiles", "Finish it and merge it.", "b-1", "Circuit breakers tripped", "verifier:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("context missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Index(out, "## Autonomy") > strings.Index(out, "## Inbox") {
-		t.Error("the dial is not at the top")
+	if strings.Contains(out, "level:") || strings.Contains(out, "budget (rolling") {
+		t.Errorf("context still shows a dial:\n%s", out)
+	}
+	if strings.Index(out, "## Profiles") > strings.Index(out, "## Inbox") {
+		t.Error("profiles are not at the top")
 	}
 }
 
-func TestReportingMode(t *testing.T) {
-	for g, want := range map[int]string{0: "each AUTO: step", 3: "each AUTO: step", 4: "one line per update", 6: "one line per update", 7: "between digests", 9: "between digests"} {
-		if got := reportingMode(g); !strings.Contains(got, want) {
-			t.Errorf("level %d: %q", g, got)
-		}
-	}
-}
-
-func TestCoordinatorGuidePointsAtCheck(t *testing.T) {
+func TestCoordinatorGuideAuthority(t *testing.T) {
 	g := coordinatorGuide(Config{Repo: "/r"})
 	for _, want := range []string{
-		"quartermaster autonomy check <task> --action A [--target T]",
-		"3 operator's machine/task state (`next`/`schedule:*` dispatch, resume, stale release, verified close)",
-		"4 main (approved, green PR merge) & spend ≤ $500 (one charge, or per month for a recurring cost)",
-		"5 internal messages, configured `[autonomy] dev` targets (when `prod` is set and doesn't match) passing `gate plan`, unselected dispatch (no `next`/`schedule:*`)",
-		"6 other non-prod infra passing `gate plan`",
-		"7 prod additive/in-place & spend > $500 (one charge, or per month for a recurring cost) or unestimated (`--action spend --amount <USD>[/month]`)",
-		"AUTO: [coordinator L<n> C<c>]",
-		"never lower than the worker's `CLASS:`",
-		"taste or voice, other people",
-		"it never widens a task or authorizes an action, at any level",
-		"classifier denials (countdown to auto-deny) and standing permissions",
-		"are class 9",
-		"--action merge` passes; else tell the operator",
+		"a task's text says what its worker may do",
+		"quartermaster profile <task>",
+		"There are no levels to check",
+		"An explicit instruction in a task beats the profile either way",
+		"production deletes and stateful replaces, secrets, money, messages to people outside the team, and anything irreversible",
+		"AUTO: [coordinator] <what>",
+		"routine work needs no ritual",
+		"it never widens a task or authorizes an action",
+		"classifier denial (the countdown kind), a standing permission",
+		"quartermaster breaker reset <task>",
+		"Quartermaster refuses a stop-line",
 	} {
 		if !strings.Contains(g, want) {
 			t.Errorf("guide missing %q", want)
 		}
 	}
-	for _, gone := range []string{
-		"6 other non-prod infra and\n  dispatching a task the operator didn't select",
-		"outside messages, money or approving a PR",
-		"wait for TJ's go-ahead",
-		"only on TJ's go-ahead",
-		"autonomy grant|revoke",
-		"never answer it for TJ",
-	} {
+	for _, gone := range []string{"autonomy check", "L<n>", "class 9", "autonomy grant", "wait for TJ's go-ahead"} {
 		if strings.Contains(g, gone) {
 			t.Errorf("guide still says %q", gone)
 		}
@@ -120,7 +101,7 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 	for _, want := range []string{
 		"Explicit target",
 		"Bare verbs resolve narrowly",
-		"Bare-verb echo at class ≥ 4",
+		"Bare-verb echo for anything that changes something",
 		"`STATUS` with no target",
 		"quartermaster context --compact",
 		"[req:<id>] <VERB> <target> — <one-line why>",
@@ -135,7 +116,7 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 			t.Errorf("guide missing %q", want)
 		}
 	}
-	for _, key := range []string{"req", "state", "task", "task_status", "pr", "pr_state", "checks", "head", "class", "job"} {
+	for _, key := range []string{"req", "state", "task", "task_status", "pr", "pr_state", "checks", "head", "job"} {
 		if !strings.Contains(g, "| `"+key+"` |") {
 			t.Errorf("guide status-block table missing key %q", key)
 		}
@@ -163,7 +144,6 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 		"state":       "done",
 		"task":        "b-123",
 		"task_status": "in_progress",
-		"class":       "2",
 	}
 	if !maps.Equal(fields, want) {
 		t.Fatalf("parsed status block = %v, want %v", fields, want)
@@ -186,15 +166,19 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 	delegatedGuide := coordinatorGuide(delegatedCfg)
 	l2Section := layer2Guide(delegatedCfg)
 	desk := deskGuide(delegatedCfg)
-	impGH := briefWithForge(b, "alice/task-42-retry", "/wt/task-42", "", "", true)
-	impNoGH := briefWithForge(b, "alice/task-42-retry", "/wt/task-42", "", "", false)
-	rev := briefForRole(b, builtinRolePreset(roleReviewer), "", "/state/roles/task-42", "/r", "", "", "")
-	inv := briefForRole(b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-42", "/r", "", "", "")
-	roll := briefForRole(bRoll, builtinRolePreset(roleRollout), "", "/state/roles/roll-42", "/r", "", "", "")
-	ar := briefForRole(b, builtinRolePreset(roleAutoresearch), "alice/task-42-opt", "/wt/task-42", "", "", "", "")
+	impGH := briefWithForge(defaultConfig(), b, "alice/task-42-retry", "/wt/task-42", "", "", true)
+	impNoGH := briefWithForge(defaultConfig(), b, "alice/task-42-retry", "/wt/task-42", "", "", false)
+	rev := briefForRole(defaultConfig(), b, builtinRolePreset(roleReviewer), "", "/state/roles/task-42", "/r", "", "", "")
+	inv := briefForRole(defaultConfig(), b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-42", "/r", "", "", "")
+	roll := briefForRole(defaultConfig(), bRoll, builtinRolePreset(roleRollout), "", "/state/roles/roll-42", "/r", "", "", "")
+	ar := briefForRole(defaultConfig(), b, builtinRolePreset(roleAutoresearch), "alice/task-42-opt", "/wt/task-42", "", "", "", "")
 
-	noLinearDial := strings.ReplaceAll(dialBrief(b.ID), " When the task has an issue in Linear, comment there for a decision, an apply or a merge.", "")
-	// Size budgets guard against re-bloating generated prompts.
+	authorityGH := defaultConfig().authorityBrief(b, roleImplementer, true)
+	authorityNoGH := defaultConfig().authorityBrief(b, roleImplementer, false)
+	// Size budgets guard against re-bloating generated prompts. Briefs carry
+	// the task authority, the repository profile paragraph and the stop lines
+	// in words, which is longer than the dial table they replaced and is the
+	// point of the change.
 	budgets := []struct {
 		name     string
 		text     string
@@ -205,12 +189,12 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 		{"layer2Guide", l2Section, 2000},
 		{"coordinatorAppGuide", coordinatorAppGuide, 3400},
 		{"deskGuide", desk, 2900},
-		{"brief(github=true) body", strings.TrimSuffix(impGH, noLinearDial), 3500},
-		{"brief(github=false) body", strings.TrimSuffix(impNoGH, forgeAgnosticDialBrief(noLinearDial, b.ID)), 3200},
-		{"reviewerBrief", rev, 5000},
-		{"investigatorBrief", inv, 4200},
-		{"rolloutBrief(target=dev)", roll, 5000},
-		{"autoresearchBrief", ar, 4800},
+		{"brief(defaultConfig(), github=true) body", strings.Replace(impGH, authorityGH, "", 1), 3500},
+		{"brief(defaultConfig(), github=false) body", strings.Replace(impNoGH, authorityNoGH, "", 1), 3200},
+		{"reviewerBrief", rev, 6300},
+		{"investigatorBrief", inv, 5600},
+		{"rolloutBrief(target=dev)", roll, 6200},
+		{"autoresearchBrief", ar, 6200},
 		{"deskFirstPrompt", deskFirstPrompt, 160},
 		{"layer2FirstPrompt", layer2FirstPrompt, 160},
 		{"layer2Notice", layer2Notice, 280},
@@ -224,20 +208,20 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 
 	// Legacy predecessor aliases and superseded historical prose stay out of all generated prompts.
 	allPrompts := map[string]string{
-		"coordinatorGuide(direct)":    directGuide,
-		"coordinatorGuide(delegated)": delegatedGuide,
-		"layer2Guide":                 l2Section,
-		"coordinatorAppGuide":         coordinatorAppGuide,
-		"deskGuide":                   desk,
-		"brief(github=true)":          impGH,
-		"brief(github=false)":         impNoGH,
-		"reviewerBrief":               rev,
-		"investigatorBrief":           inv,
-		"rolloutBrief":                roll,
-		"autoresearchBrief":           ar,
-		"deskFirstPrompt":             deskFirstPrompt,
-		"layer2FirstPrompt":           layer2FirstPrompt,
-		"layer2Notice":                layer2Notice,
+		"coordinatorGuide(direct)":             directGuide,
+		"coordinatorGuide(delegated)":          delegatedGuide,
+		"layer2Guide":                          l2Section,
+		"coordinatorAppGuide":                  coordinatorAppGuide,
+		"deskGuide":                            desk,
+		"brief(defaultConfig(), github=true)":  impGH,
+		"brief(defaultConfig(), github=false)": impNoGH,
+		"reviewerBrief":                        rev,
+		"investigatorBrief":                    inv,
+		"rolloutBrief":                         roll,
+		"autoresearchBrief":                    ar,
+		"deskFirstPrompt":                      deskFirstPrompt,
+		"layer2FirstPrompt":                    layer2FirstPrompt,
+		"layer2Notice":                         layer2Notice,
 	}
 	for name, text := range allPrompts {
 		lower := strings.ToLower(text)
@@ -262,8 +246,8 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			"coordinatorGuide(direct)",
 			directGuide,
 			[]string{
-				"Autonomy dial (0–9)", "gate plan", "answer <task> <choice> --expect <hash>",
-				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
+				"**Authority:**", "gate plan", "answer <task> <choice> --expect <hash>",
+				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "VERIFY:",
 				"NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close", "## Acceptance",
 				"SHA-256", "lock:bench-cpu", "calibrated effort levels",
 				"diagnosis→fix", "read-only isolation", "security_paths", "automated review gate",
@@ -273,8 +257,8 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			"coordinatorGuide(delegated)",
 			delegatedGuide,
 			[]string{
-				"Autonomy dial (0–9)", "gate plan", "answer <task> <choice> --expect <hash>",
-				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
+				"**Authority:**", "gate plan", "answer <task> <choice> --expect <hash>",
+				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "VERIFY:",
 				"NEEDS_ME ANSWERED:", "[quartermaster.delegation]", "[quartermaster.dialog-answer]",
 				"QUARTERMASTER_LAYER=exec", "Never write under the desk directory", "never `quartermaster inbox done` its item",
 				"read-only verifier", "quartermaster close", "## Acceptance", "SHA-256", "calibrated effort levels",
@@ -291,30 +275,29 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			},
 		},
 		{
-			"brief(github=true)",
+			"brief(defaultConfig(), github=true)",
 			impGH,
 			[]string{
-				"quartermaster autonomy check task-42", "gate plan", "CRITICAL:", "RUN:", "RAN:",
-				"AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "NEEDS_ME ANSWERED:",
+				"The task text is the authority", "Stop lines.", "gate plan", "CRITICAL:", "RUN:", "RAN:",
+				"AUTO:", "QUESTION:", "OPTIONS:", "NEEDS_ME ANSWERED:",
 				"read-only verifier", "quartermaster close task-42 --by worker", "## Acceptance",
-				"[quartermaster autonomy: level N, set by <operator>]",
 			},
 		},
 		{
 			"reviewerBrief",
 			rev,
 			[]string{
-				"Autonomy (0–9)", "CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:",
-				"CLASS:", "NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close task-42 --by worker",
-				"quartermaster review verdict", "quartermaster autonomy check task-42 --action approve",
+				"Stop lines.", "CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:",
+				"NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close task-42 --by worker",
+				"quartermaster review verdict",
 			},
 		},
 		{
 			"investigatorBrief",
 			inv,
 			[]string{
-				"Autonomy (0–9)", "Make no mutations", "CRITICAL:", "RUN:", "RAN:", "AUTO:",
-				"QUESTION:", "OPTIONS:", "CLASS:", "NEEDS_ME ANSWERED:", "read-only verifier",
+				"Stop lines.", "Make no mutations", "CRITICAL:", "RUN:", "RAN:", "AUTO:",
+				"QUESTION:", "OPTIONS:", "NEEDS_ME ANSWERED:", "read-only verifier",
 				"quartermaster close task-42 --by worker",
 			},
 		},
@@ -322,8 +305,8 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			"rolloutBrief",
 			roll,
 			[]string{
-				"Autonomy (0–9)", "quartermaster gate plan", "QUARTERMASTER_EXPECT", "rolling-out",
-				"CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:",
+				"Stop lines.", "quartermaster gate plan", "QUARTERMASTER_EXPECT", "rolling-out",
+				"CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:", "STOP:",
 				"NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close roll-42 --by worker",
 			},
 		},
@@ -331,11 +314,10 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			"autoresearchBrief",
 			ar,
 			[]string{
-				"Autonomy (0–9)", "QUARTERMASTER_AUTORESEARCH_MANIFEST", "lock:bench-cpu",
+				"Stop lines.", "QUARTERMASTER_AUTORESEARCH_MANIFEST", "lock:bench-cpu",
 				"autoresearch:running", "/autoresearch finalize", "quartermaster autoresearch check-clean",
-				"CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:",
+				"CRITICAL:", "RUN:", "RAN:", "AUTO:", "QUESTION:", "OPTIONS:", "STOP:",
 				"NEEDS_ME ANSWERED:", "quartermaster close task-42 --by worker",
-				"[quartermaster autonomy: level N, set by <operator>]",
 			},
 		},
 	}

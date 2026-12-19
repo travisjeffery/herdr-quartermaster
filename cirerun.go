@@ -14,7 +14,6 @@ import (
 
 const (
 	defaultCIRerunMaxReruns = 2
-	defaultCIRerunMinLevel  = classHousekeeping // 3
 	ciRerunPendingTimeout   = 10 * time.Minute
 	ciRerunMaxLogBytes      = 512 * 1024
 )
@@ -47,9 +46,6 @@ type CIRerunConfig struct {
 	// MaxReruns is the maximum number of automatic `gh run rerun --failed`
 	// calls per (pr, head_sha); 0 disables auto-rerun. Default: 2.
 	MaxReruns int `toml:"max_reruns"`
-	// MinLevel is the minimum task autonomy level required before the ticker
-	// automatically reruns failed CI jobs. Default: 3.
-	MinLevel *int `toml:"min_level"`
 	// Patterns are regular expressions matched against failing job conclusions,
 	// failure annotations, and failed log output. Omitted (nil) uses
 	// defaultCIRerunPatterns; an explicit empty list ([]) disables matching.
@@ -61,13 +57,6 @@ func (c CIRerunConfig) enabled() bool {
 		return false
 	}
 	return c.MaxReruns > 0 && len(c.effectivePatterns()) > 0
-}
-
-func (c CIRerunConfig) minLevel() int {
-	if c.MinLevel == nil {
-		return defaultCIRerunMinLevel
-	}
-	return *c.MinLevel
 }
 
 func (c CIRerunConfig) effectivePatterns() []string {
@@ -96,9 +85,6 @@ func (c CIRerunConfig) compilePatterns() ([]*regexp.Regexp, error) {
 func (c Config) validateCIRerun() error {
 	if c.CIRerun.MaxReruns < 0 {
 		return fmt.Errorf("[ci_rerun] max_reruns %d is negative; use 0 to disable", c.CIRerun.MaxReruns)
-	}
-	if c.CIRerun.MinLevel != nil && (*c.CIRerun.MinLevel < 0 || *c.CIRerun.MinLevel > 9) {
-		return fmt.Errorf("[ci_rerun] min_level %d must be 0-9", *c.CIRerun.MinLevel)
 	}
 	if _, err := c.CIRerun.compilePatterns(); err != nil {
 		return err
@@ -265,15 +251,15 @@ type ciFailureAnalysis struct {
 	NonFlakeReason string
 }
 
-// ciRerunEnv isolates all GitHub, Tasks, autonomy, and guard dependencies so
+// ciRerunEnv isolates all GitHub, Tasks, and guard dependencies so
 // CI flake detection and bounded rerun logic can be tested deterministically.
 type ciRerunEnv struct {
 	runDetail   func(repo, runID string) (RunDetail, error)
 	annotations func(repo string, jobID int64) ([]CheckAnnotation, error)
 	failedLog   func(repo, runID string, jobID int64) (string, error)
 	rerunFailed func(repo, runID string) error
-	canRunLevel func(b Task) (bool, string)
-	enforce     func(b Task, now time.Time) (prefix string, level int, class int, err error)
+	canRun      func(b Task) (bool, string)
+	enforce     func(b Task, now time.Time) (prefix string, err error)
 	note        func(id, text string) error
 	journal     func(journalRecord) error
 	held        func(id string) bool
@@ -281,24 +267,8 @@ type ciRerunEnv struct {
 	logf        func(format string, args ...any)
 }
 
-func (c Config) enforceCIRerun(b Task, now time.Time) (string, int, int, error) {
-	class := c.CIRerun.minLevel()
-	lvl, why := c.taskLevel(b, autonomyStopped())
-	prefix, err := c.allow(b.ID, "ticker", "ci-rerun", class, lvl, why)
-	if err != nil {
-		return "", lvl, class, err
-	}
-	recs, err := readJournal(now.Add(-budgetWindow))
-	if err != nil {
-		return "", lvl, class, err
-	}
-	if spent := budgetSpent(c.Autonomy.Budget, recs, b.ID, class, "ci-rerun"); spent != "" {
-		return "", lvl, class, fmt.Errorf("%w: %s", errNotAutonomous, spent)
-	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Task: b.ID, Class: class, Action: "ci-rerun", Pass: true, Text: "by ticker"}); err != nil {
-		return "", lvl, class, err
-	}
-	return prefix, lvl, class, nil
+func (c Config) enforceCIRerun(b Task, now time.Time) (string, error) {
+	return c.enforce(b, "ci-rerun", "ticker")
 }
 
 func (t Ticker) liveCIRerunEnv() ciRerunEnv {
@@ -307,16 +277,11 @@ func (t Ticker) liveCIRerunEnv() ciRerunEnv {
 		annotations: t.gh.CheckRunAnnotations,
 		failedLog:   t.gh.RunFailedLog,
 		rerunFailed: t.gh.RunRerunFailed,
-		canRunLevel: func(b Task) (bool, string) {
-			class := t.cfg.CIRerun.minLevel()
-			lvl, why := t.cfg.taskLevel(b, autonomyStopped())
-			if lvl >= class {
-				return true, ""
+		canRun: func(b Task) (bool, string) {
+			if br, tripped := breakerFor(b.ID); tripped {
+				return false, "its circuit breaker has tripped (" + br.Reason + ")"
 			}
-			if why != "" {
-				why = ", capped by " + why
-			}
-			return false, fmt.Sprintf("ci-rerun (min_level %d) is above %s's level %d%s", class, b.ID, lvl, why)
+			return true, ""
 		},
 		enforce: t.cfg.enforceCIRerun,
 		note:    t.tasks.Note,
@@ -633,7 +598,6 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 
 	fp := ciFailureFingerprintWith(th.PR, cfg.IgnoreChecks)
 	wasSuppressed := st.PendingRerun || st.WaitingCompletion
-	class := cfg.CIRerun.minLevel()
 
 	surface := func(exhausted bool) ciRerunResult {
 		st.PendingRerun = false
@@ -650,7 +614,7 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 					At:     now,
 					Kind:   journalCIRerun,
 					Task:   id,
-					Class:  class,
+					Class:  -1,
 					Action: "exhausted",
 					Pass:   false,
 					Text:   summary,
@@ -702,7 +666,7 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 					At:     now,
 					Kind:   journalCIRerun,
 					Task:   id,
-					Class:  class,
+					Class:  -1,
 					Action: "timeout",
 					Pass:   false,
 					Text:   fmt.Sprintf("PR #%d rerun did not clear after %s", th.PR.Number, ciRerunPendingTimeout),
@@ -740,8 +704,8 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 		return surface(true)
 	}
 
-	if env.canRunLevel != nil {
-		if ok, why := env.canRunLevel(th.Task); !ok {
+	if env.canRun != nil {
+		if ok, why := env.canRun(th.Task); !ok {
 			logf("ci rerun %s: skipped PR #%d (%s)", id, th.PR.Number, why)
 			return surface(false)
 		}
@@ -773,18 +737,18 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 		return surface(true)
 	}
 
-	autoPrefix := fmt.Sprintf("AUTO: [ticker L%d C%d]", class, class)
+	autoPrefix := "AUTO: [ticker]"
 	if env.enforce != nil {
-		prefix, _, enforcedClass, err := env.enforce(th.Task, now)
+		prefix, err := env.enforce(th.Task, now)
 		if err != nil {
-			logf("ci rerun %s: autonomy denied PR #%d: %v", id, th.PR.Number, err)
+			logf("ci rerun %s: held PR #%d: %v", id, th.PR.Number, err)
 			if env.journal != nil {
 				_ = env.journal(journalRecord{
 					At:     now,
 					Kind:   journalCIRerun,
 					Task:   id,
-					Class:  enforcedClass,
-					Action: "autonomy_denied",
+					Class:  -1,
+					Action: "held",
 					Pass:   false,
 					Text:   err.Error(),
 				})
@@ -794,7 +758,6 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 		if prefix != "" {
 			autoPrefix = prefix
 		}
-		class = enforcedClass
 	}
 
 	if env.rerunFailed == nil {
@@ -824,8 +787,8 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 			}
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: class, Action: "ci_rerun", Pass: true, Text: autoNote})
-			_ = env.journal(journalRecord{At: now, Kind: journalCIRerun, Task: id, Class: class, Action: "rerun", Pass: true, Text: autoNote})
+			_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: -1, Action: "ci_rerun", Pass: true, Text: autoNote})
+			_ = env.journal(journalRecord{At: now, Kind: journalCIRerun, Task: id, Class: -1, Action: "rerun", Pass: true, Text: autoNote})
 		}
 		logf("ci rerun %s: %s", id, autoNote)
 	}
@@ -833,7 +796,7 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 	if rerunErr != nil {
 		logf("ci rerun %s: %v", id, rerunErr)
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalCIRerun, Task: id, Class: class, Action: "rerun_failed", Pass: false, Text: rerunErr.Error()})
+			_ = env.journal(journalRecord{At: now, Kind: journalCIRerun, Task: id, Class: -1, Action: "rerun_failed", Pass: false, Text: rerunErr.Error()})
 		}
 		return surface(false)
 	}

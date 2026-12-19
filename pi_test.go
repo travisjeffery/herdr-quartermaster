@@ -345,13 +345,13 @@ func TestPiDefaults(t *testing.T) {
 		t.Errorf("default router chains = %+v", rc)
 	}
 	cfg := defaultConfig()
-	if got := strings.Join(cfg.agentArgs("pi", false), " "); got != "--approve --model quartermaster/worker-auto" {
+	if got := strings.Join(cfg.agentArgs("pi"), " "); got != "--approve --model quartermaster/worker-auto" {
 		t.Errorf("worker args = %q", got)
 	}
 	if got := strings.Join(cfg.coordinatorArgs("pi"), " "); got != "--approve --model quartermaster/coordinator-auto" {
 		t.Errorf("coordinator args = %q", got)
 	}
-	if got := cfg.agentArgs("pi", true); slices.Contains(got, "--dangerously-skip-permissions") {
+	if got := cfg.agentArgs("pi"); slices.Contains(got, "--dangerously-skip-permissions") {
 		t.Errorf("pi got another kind's bypass args: %q", got)
 	}
 	// A configured table replaces both; without coordinator_args the
@@ -377,7 +377,7 @@ func TestPiLaunch(t *testing.T) {
 	dir := fakeTools(t)
 	fakePiTool(t, dir, piAutoListing, 0)
 	cfg := defaultConfig()
-	args, err := cfg.piLaunch(localHost, cfg.agentArgs("pi", false), "worker", "backend-ab12.1")
+	args, err := cfg.piLaunch(localHost, cfg.agentArgs("pi"), "worker", "backend-ab12.1")
 	if err != nil {
 		t.Fatal(err)
 	}

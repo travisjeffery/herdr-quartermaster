@@ -21,12 +21,13 @@ import (
 //     reconcile, and a deadline fires once per decision, so it is never
 //     parked again in a loop);
 //   - "recommend" answers the worker's recommended option as the
-//     coordinator, but only when the question passes the needs_me gate at
-//     fire time (evaluateNeedsMeGate: structured, a recommendation, a
-//     CLASS, not CRITICAL, not RUN:, not passkey-required, class at most 7
-//     and within the task's effective level), through answerNeedsMeBy with
-//     an AUTO note saying it fired on a deadline. A question that does not
-//     pass keeps waiting.
+//     coordinator, but only when the question is routine at fire time
+//     (evaluateNeedsMeGate: structured, a recommendation, not CRITICAL, not
+//     RUN:, not passkey-required, no stop line by marker or by the
+//     conservative text screen, no tripped breaker), through
+//     answerNeedsMeBy with an AUTO note saying it fired on a deadline. A
+//     stop-line question is never auto-answered and never parked out of
+//     sight; it keeps waiting, visibly.
 //
 // Enabling "recommend" reverses, for the decisions it covers, the rule that
 // a wait is a state and not a timeout (docs/design/coordinator-api.md).
@@ -42,8 +43,6 @@ const (
 	decisionDeadlineMaxHours = 720
 	// decisionDeadlineEach is how often the ticker looks for deadlines.
 	decisionDeadlineEach = time.Minute
-	// decisionDeadlineMaxClass is the highest class a deadline answers.
-	decisionDeadlineMaxClass = 7
 	// decisionDeadlineActor answers a question on a deadline.
 	decisionDeadlineActor = "coordinator"
 )
@@ -59,9 +58,6 @@ type DecisionsConfig struct {
 	// questions are delivered together (decision_batch.go); empty (the
 	// default) pushes each question as it is asked.
 	BatchAt []string `toml:"batch_at"`
-	// BatchMaxClass is the highest class a batch holds, 0..7 (default 7);
-	// a higher class pushes at once.
-	BatchMaxClass *int `toml:"batch_max_class"`
 }
 
 func (d DecisionsConfig) enabled() bool { return d.DeadlineHours > 0 }
@@ -194,7 +190,7 @@ func (s *tapServer) deadlineDefault(a CatchupAction) (int, string, bool) {
 	if err != nil || b.Status != StatusNeedsMe {
 		return 0, "", false
 	}
-	gate, _, _ := evaluateNeedsMeGate(s.fullCfg, b, decisionDeadlineMaxClass)
+	gate, _, _ := evaluateNeedsMeGate(b)
 	if gate == nil || decisionID(decisionLineage(), a.Kind, a.Task, gate.Question.Hash) != a.ID {
 		return 0, "", false
 	}
@@ -305,6 +301,13 @@ func fireDecisionDeadline(env deadlineEnv, dd dueDecision, lineage string, now t
 	if hasPendingRun(b.Notes) || (hasOptions && q.isCritical()) {
 		return "skipped: a RUN: command or CRITICAL question stays with the operator"
 	}
+	if hasOptions {
+		if stop := q.stopReason(); stop != "" {
+			return "skipped: a stop line (" + stop + ") stays with the operator"
+		}
+	} else if fq, ok := parseFreeTextNeedsMeQuestion(b.Notes); ok && (fq.isCritical() || fq.stopReason() != "") {
+		return "skipped: a stop line stays with the operator"
+	}
 	hours := dc.DeadlineHours
 	switch dc.onTimeout() {
 	case decisionTimeoutPark:
@@ -316,12 +319,12 @@ func fireDecisionDeadline(env deadlineEnv, dd dueDecision, lineage string, now t
 		_ = appendJournal(journalRecord{At: now, Kind: journalNeedsMe, Task: dd.Task, Class: -1, Text: reason})
 		return "parked until " + entry.Until.UTC().Format(time.RFC3339)
 	case decisionTimeoutRecommend:
-		gate, why, detail := evaluateNeedsMeGate(env.cfg, b, decisionDeadlineMaxClass)
+		gate, why, detail := evaluateNeedsMeGate(b)
 		if gate == nil {
 			return "skipped: " + strings.TrimSpace(why+" "+detail)
 		}
 		reason := fmt.Sprintf("fired on a decision deadline: nobody answered in %dh, so the worker's recommendation was taken ([decisions] on_timeout = %q)", hours, decisionTimeoutRecommend)
-		msg, err := answerNeedsMeBy(env.prompt, dd.Task, strconv.Itoa(gate.Rec), "", gate.Question.Hash, decisionDeadlineActor, "decision deadline", reason, gate.Question.ClassN)
+		msg, err := answerNeedsMeBy(env.prompt, dd.Task, strconv.Itoa(gate.Rec), "", gate.Question.Hash, decisionDeadlineActor, "decision deadline", reason)
 		if err != nil {
 			if errors.Is(err, errWorkerWorking) {
 				return ""

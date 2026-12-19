@@ -178,7 +178,6 @@
       (typeof win?.fetch === 'function' ? win.fetch.bind(win) : globalThis.fetch);
     const mdApi = options.markdownApi || win?.qmDeskMarkdown || root?.qmDeskMarkdown || null;
     const taskLinksApi = options.taskLinksApi || win?.qmDeskTaskLinks || root?.qmDeskTaskLinks || null;
-    const autonomyApi = options.autonomyApi || win?.qmDeskAutonomyMenu || root?.qmDeskAutonomyMenu || null;
     const triageApi = options.triageApi || win?.qmDeskTriageActions || root?.qmDeskTriageActions || null;
 
     const dom = {
@@ -402,12 +401,6 @@
       if (Array.isArray(snap.notes)) {
         renderNotesList(snap.notes);
       }
-      if (autonomyMenu && snap.autonomy) {
-        autonomyMenu.updateFromSnapshot({
-          autonomy: snap.autonomy_catalog,
-          questions: [{ task: taskId, autonomy: snap.autonomy }],
-        });
-      }
     };
 
     const refreshTaskSnapshot = async (manual = false) => {
@@ -442,24 +435,6 @@
         return null;
       }
     };
-
-    const autonomyMenu = autonomyApi
-      ? autonomyApi.createAutonomyMenuController({
-          document: doc,
-          window: win,
-          fetch: fetchFn,
-          onApplied: () => {
-            refreshTaskSnapshot();
-          },
-          onUnauthorized: () => {
-            showNotice('Session locked (401) — reload to unlock with passkey.', 'err');
-          },
-          onNotice: (msg, tone) => {
-            showNotice(msg, tone);
-          },
-        })
-      : null;
-    autonomyMenu?.hydrateFromDOM?.();
 
     const triageActions = triageApi
       ? triageApi.createTriageActionsController({
@@ -658,7 +633,6 @@
       refreshTaskSnapshot,
       submitNote,
       resolver: taskLinkResolver,
-      autonomyMenu,
       triageActions,
       destroy: () => {
         taskLinkResolver?.destroy?.();

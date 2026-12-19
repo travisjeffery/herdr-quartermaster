@@ -49,8 +49,10 @@ type CatchupAction struct {
 	Choices             []CatchupChoice `json:"choices,omitempty"`
 	Recommendation      int             `json:"recommendation,omitempty"`
 	RecommendationLabel string          `json:"recommendation_label,omitempty"`
-	Class               int             `json:"class"` // -1 when the task carries no CLASS line
-	Command             string          `json:"command,omitempty"`
+	// Stop is the stop line this decision touches, in words; empty when
+	// it's routine.
+	Stop    string `json:"stop,omitempty"`
+	Command string `json:"command,omitempty"`
 	// Hash is the prompt or question hash, and nothing else.
 	Hash         string `json:"hash,omitempty"`
 	Evidence     string `json:"evidence,omitempty"`
@@ -88,15 +90,14 @@ type CatchupEvent struct {
 	// for a close on the coordinator's attestation), a decision kind
 	// for a recorded answer, or the change: needs_you, blocked, merged,
 	// checks_green, approved, closed, steps.
-	Kind string `json:"kind"`
-	// Class is the autonomy class, -1 when the event carries none.
-	Class  int       `json:"class"`
+	Kind   string    `json:"kind"`
+	Stop   string    `json:"stop,omitempty"`
 	Answer string    `json:"answer,omitempty"`
 	By     string    `json:"by,omitempty"`
 	Via    string    `json:"via,omitempty"`
 	At     time.Time `json:"at,omitzero"`
 	// Text is what to show: the step, the answer or the change, without
-	// the task ID or class that lead the prose line.
+	// the task ID that leads the prose line.
 	Text string `json:"text"`
 }
 
@@ -200,8 +201,11 @@ func sortCatchupActions(actions []CatchupAction) {
 		if r := rank(a.Kind) - rank(b.Kind); r != 0 {
 			return r
 		}
-		if a.Class != b.Class {
-			return b.Class - a.Class
+		if (a.Stop != "") != (b.Stop != "") {
+			if a.Stop != "" {
+				return -1
+			}
+			return 1
 		}
 		if !a.UpdatedAt.Equal(b.UpdatedAt) {
 			if a.UpdatedAt.Before(b.UpdatedAt) {
@@ -375,7 +379,6 @@ func catchupHeadline(c Catchup) string {
 // catchupDecidedItems is catchupDecidedLines as data, in the same order.
 func catchupDecidedItems(steps []autoStep) []CatchupEvent {
 	sorted := slices.Clone(steps)
-	slices.SortStableFunc(sorted, func(a, b autoStep) int { return autoClass(b.Note) - autoClass(a.Note) })
 	out := make([]CatchupEvent, 0, len(sorted))
 	for _, s := range sorted {
 		kind := "auto"
@@ -383,7 +386,7 @@ func catchupDecidedItems(steps []autoStep) []CatchupEvent {
 			kind = catchupKindAttestedClose
 		}
 		out = append(out, CatchupEvent{
-			Task: s.Task, Kind: kind, Class: autoClass(s.Note), By: autoActor(s.Note),
+			Task: s.Task, Kind: kind, By: autoActor(s.Note),
 			Text: oneLine(strings.TrimSpace(strings.TrimPrefix(autoTag.ReplaceAllString(s.Note, ""), "AUTO:"))),
 		})
 	}
@@ -397,34 +400,29 @@ func catchupDecidedItems(steps []autoStep) []CatchupEvent {
 func catchupChangedItems(changes []digestChange, _ []autoStep) []CatchupEvent {
 	out := make([]CatchupEvent, 0, len(changes))
 	for _, ch := range changes {
-		out = append(out, CatchupEvent{Task: ch.Task, Kind: ch.Kind, Class: -1, Text: ch.Text})
+		out = append(out, CatchupEvent{Task: ch.Task, Kind: ch.Kind, Text: ch.Text})
 	}
 	return out
 }
 
-// catchupDecidedLines lists each AUTO step with its class, highest first.
-// Unlike digest's autoLines it never folds low-class steps into a count, so
-// the operator can course-correct a specific assumed call after the fact.
+// catchupDecidedLines lists each AUTO step. Unlike digest's autoLines it
+// never folds steps into a count, so the operator can course-correct a
+// specific assumed call after the fact.
 func catchupDecidedLines(steps []autoStep) []string {
 	sorted := slices.Clone(steps)
-	slices.SortStableFunc(sorted, func(a, b autoStep) int { return autoClass(b.Note) - autoClass(a.Note) })
 	var out []string
 	for _, s := range sorted {
 		if line, ok := attestedCloseLine(s); ok {
 			out = append(out, line)
 			continue
 		}
-		label := "C?"
-		if c := autoClass(s.Note); c >= 0 {
-			label = fmt.Sprintf("C%d", c)
-		}
-		out = append(out, fmt.Sprintf("%s %s: %s", s.Task, label, oneLine(autoTag.ReplaceAllString(s.Note, "AUTO: "))))
+		out = append(out, fmt.Sprintf("%s: %s", s.Task, oneLine(autoTag.ReplaceAllString(s.Note, "AUTO: "))))
 	}
 	return out
 }
 
 func catchupActionFor(it DigestItem) CatchupAction {
-	a := CatchupAction{Task: it.Task.ID, Title: it.Task.Title, Class: -1, UpdatedAt: it.Task.UpdatedAt}
+	a := CatchupAction{Task: it.Task.ID, Title: it.Task.Title, UpdatedAt: it.Task.UpdatedAt}
 	if it.PR != nil {
 		// The PR number and state are evidence enough; the raw URL is not
 		// echoed into text or HTML surfaces.
@@ -479,7 +477,7 @@ func catchupActionFor(it DigestItem) CatchupAction {
 
 func (a *CatchupAction) applyQuestion(q NeedsMeQuestion) {
 	a.Question = q.Summary()
-	a.Class, a.Hash = q.ClassN, q.Hash
+	a.Stop, a.Hash = q.stopReason(), q.Hash
 	for _, o := range q.Options {
 		a.Options = append(a.Options, o.Label)
 	}
@@ -552,8 +550,8 @@ func renderCatchup(c Catchup) string {
 			if a.Command != "" {
 				fmt.Fprintf(&s, "  run: %s\n", a.Command)
 			}
-			if a.Class >= 0 {
-				fmt.Fprintf(&s, "  class: %d\n", a.Class)
+			if a.Stop != "" {
+				fmt.Fprintf(&s, "  stop line: %s\n", a.Stop)
 			}
 			if a.HeldUntil != nil {
 				fmt.Fprintf(&s, "  %s (decision batch)\n", heldUntilLabel(*a.HeldUntil, c.At))

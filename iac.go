@@ -23,7 +23,7 @@ import (
 // its own directory, previews there and saves the plan (`pulumi preview
 // --save-plan`, `tofu plan -out`), classifies the preview with gate's
 // classifier, and applies exactly that saved plan (`pulumi up --plan`, `tofu
-// apply <planfile>`). The preview's digest is in the plan the dial or operator
+// apply <planfile>`). The preview's digest is in the plan quartermaster or the operator
 // approves, so an approval covers that preview and no other.
 //
 // Pulumi's update plans are experimental (E7). When a preview can't save

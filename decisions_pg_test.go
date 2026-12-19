@@ -219,7 +219,7 @@ func TestDecisionReconcileFromTheDeskSnapshot(t *testing.T) {
 	if err := rt.appDB.Pool().QueryRow(ctx, `SELECT kind, COALESCE(task_id, ''), class, question FROM qm_core.decisions WHERE id = $1`, id).Scan(&kind, &taskID, &class, &question); err != nil {
 		t.Fatal(err)
 	}
-	if kind != decisionKindDecide || taskID != f.task.ID || class != 7 || !strings.Contains(question, "Ship to all regions") {
+	if kind != decisionKindDecide || taskID != f.task.ID || class != -1 || !strings.Contains(question, "Ship to all regions") {
 		t.Fatalf("opened row = kind %q task %q class %d question %q", kind, taskID, class, question)
 	}
 	// A blocked worker whose prompt cannot be read makes the snapshot

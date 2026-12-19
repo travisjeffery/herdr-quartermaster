@@ -329,11 +329,11 @@ function registerWorkerCardTools(pi: any) {
     name: "ask_user",
     label: "Ask User",
     description:
-      "Record a structured needs_me question card (2-9 options, impact class 0-9, optional recommendation and evidence), " +
-      "mirror a tap-compatible QUESTION:/OPTIONS:/CLASS: note on the task, set task status to needs_me, and pause for the user's answer.",
-    promptSnippet: "Ask the user a structured needs_me question with 2-9 options, impact class, recommendation, and evidence",
+      "Record a structured needs_me question card (2-9 options, optional stop line, recommendation and evidence), " +
+      "mirror a tap-compatible QUESTION:/OPTIONS:/STOP: note on the task, set task status to needs_me, and pause for the user's answer.",
+    promptSnippet: "Ask the user a structured needs_me question with 2-9 options, stop line, recommendation, and evidence",
     promptGuidelines: [
-      "Use ask_user when a decision or step above your autonomy level requires user input; after calling ask_user, stop and wait for the user's answer.",
+      "Use ask_user only at a stop line, a taste call, or genuinely conflicting evidence — do the whole task otherwise; after calling ask_user, stop and wait for the user's answer.",
     ],
     parameters: {
       type: "object",
@@ -352,14 +352,12 @@ function registerWorkerCardTools(pi: any) {
               number: { type: "integer", minimum: 1, maximum: 9 },
               label: { type: "string" },
               description: { type: "string" },
-              class: { type: "integer", minimum: 0, maximum: 9 },
             },
             required: ["label"],
             additionalProperties: false,
           },
         },
-        class: { type: "integer", minimum: 0, maximum: 9, description: "Impact class 0-9 (cannot lower an attached IaC preview class)" },
-        class_reason: { type: "string", description: "Short explanation of why the step has this class" },
+        stop: { type: "string", description: "The stop line this crosses, in words (production delete, secrets, money, an outside message, irreversible); omit for a routine question" },
         recommendation: {
           type: "object",
           properties: {
@@ -369,7 +367,7 @@ function registerWorkerCardTools(pi: any) {
           required: ["option"],
           additionalProperties: false,
         },
-        critical: { type: "boolean", description: "Mark true for class 8-9 or irreversible decisions" },
+        critical: { type: "boolean", description: "A stop line sets this by itself" },
         evidence: {
           type: "object",
           properties: {
@@ -395,11 +393,11 @@ function registerWorkerCardTools(pi: any) {
           },
           additionalProperties: false,
         },
-        iac_preview: { type: "string", description: "Optional path to pulumi preview --json or tofu show -json file for gate classification" },
+        iac_preview: { type: "string", description: "Optional path to pulumi preview --json or tofu show -json file for the gate check" },
         iac_target: { type: "string", description: "Optional IaC target stack/environment when iac_preview is supplied" },
         iac_expect: { type: "string", description: "Optional expected IaC counts (e.g. create=1,update=1)" },
       },
-      required: ["question", "options", "class"],
+      required: ["question", "options"],
       additionalProperties: false,
     },
     async execute(_toolCallId: string, params: any) {
@@ -419,24 +417,14 @@ function registerWorkerCardTools(pi: any) {
         if (!label) throw new Error("ask_user: option " + (idx + 1) + " label is empty");
         const out: any = { number: typeof opt?.number === "number" ? opt.number : idx + 1, label };
         if (typeof opt?.description === "string" && opt.description.trim() !== "") out.description = opt.description.trim();
-        if (typeof opt?.class === "number") {
-          if (!Number.isInteger(opt.class) || opt.class < 0 || opt.class > 9) {
-            throw new Error("ask_user: option " + (idx + 1) + " class must be an integer 0-9");
-          }
-          out.class = opt.class;
-        }
         return out;
       });
-      if (!Number.isInteger(params?.class) || params.class < 0 || params.class > 9) {
-        throw new Error("ask_user: class must be an integer 0-9");
-      }
       const payload: any = {
         question,
         options,
-        class: params.class,
       };
       if (typeof params.details === "string" && params.details.trim() !== "") payload.details = params.details.trim();
-      if (typeof params.class_reason === "string" && params.class_reason.trim() !== "") payload.class_reason = params.class_reason.trim();
+      if (typeof params.stop === "string" && params.stop.trim() !== "") payload.stop = params.stop.trim();
       if (typeof params.critical === "boolean") payload.critical = params.critical;
       if (params.recommendation && typeof params.recommendation === "object") {
         const optNum = params.recommendation.option;
@@ -467,7 +455,7 @@ function registerWorkerCardTools(pi: any) {
       pi.appendEntry("quartermaster.ask_user", {
         task,
         hash: card.hash,
-        class: card.class,
+        stop: card.stop ?? "",
         critical: Boolean(card.critical),
         question: card.question,
         options: card.options,
@@ -481,10 +469,8 @@ function registerWorkerCardTools(pi: any) {
               card.hash +
               "] on " +
               task +
-              " (class " +
-              card.class +
-              (card.critical ? ", CRITICAL" : "") +
-              ") and set task status to needs_me. Stop now and wait for the user's answer.",
+              (card.stop ? " (needs the operator: " + card.stop + ")" : "") +
+              " and set task status to needs_me. Stop now and wait for the user's answer.",
           },
         ],
         details: card,
@@ -1032,7 +1018,7 @@ export default function (pi) {
           reason:
             "The background coordinator never changes or unsets its layer: QUARTERMASTER_LAYER=exec is why " +
             "quartermaster refuses --by <operator> from Layer 2, since every goal reaches it relayed. Run the step " +
-            "as yourself (--by coordinator), within the autonomy dial.\n\n" + layer2HandOff,
+            "as yourself (--by coordinator), stopping at stop lines.\n\n" + layer2HandOff,
         };
       }
       const payload = JSON.stringify({

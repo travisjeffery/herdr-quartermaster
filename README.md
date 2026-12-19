@@ -37,17 +37,18 @@ with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
   pre-PR implementer ↔ skeptical reviewer ping-pong (`quartermaster review`),
   or ask the coordinator to council a question (read-only seats on different
   models, then a blind chair) before touching code.
-- **0–9 autonomy dial — step in only for real decisions.** Choose how far
-  workers can go on their own: from read-only (`L0`) and branch/PR work (`L2`)
-  to merging reviewed PRs (`L4`), dev rollouts (`L5`), or time-boxed `L8`–`L9`
-  leases. Routine steps proceed with `AUTO:` audit trails; anything above the
-  dial pauses cleanly at `needs_me` and can be answered in the coordinator, the
-  board's Decision Queue (`Q`), or from your phone over Tailscale.
+- **The task is the authority — step in only for real decisions.** Workers
+  do the whole task you wrote, without asking permission for the steps it
+  implies. A repository profile (a paragraph in config, careful by default)
+  guides work nobody authored by hand, and plain-word stop lines —
+  production deletes, secrets, money, outside messages, anything
+  irreversible — park at `needs_me` for you, answerable in the coordinator,
+  the board's Decision Queue (`Q`), or from your phone over Tailscale.
+  ([design](docs/design/task-authority.md))
 - **Automated verification, one human line.** The close verifier and
   `review:required` review always run, and their failures go back to the
-  worker. You are reached only for class 8–9 steps, human-only input,
-  product calls no run can settle, dead ends, and exhausted verification.
-  A task with its own lower `autonomy:N` level keeps that tighter bound
+  worker. You are reached only for stop lines, human-only input,
+  product calls no run can settle, dead ends, and exhausted verification
   ([details](docs/configuration.md#automated-verification-and-human-approvals)).
 - **The task store is the only state; external tools stay optional.** Statuses, notes,
   questions, and memories live in Quartermaster's PostgreSQL task store
@@ -92,7 +93,7 @@ via `quartermaster context`.
    in `outbox/` if the agent opens on a trust prompt).
 3. **Workers execute against the task store.** Workers log progress with `quartermaster task note`, link
    `PR: <url>` and Actions runs, set `needs_me` (with
-   `QUESTION:`/`OPTIONS:`/`CLASS:` or `RUN: <cmd>`) when blocked on you, and
+   `QUESTION:`/`OPTIONS:` (plus `STOP:` at a stop line) or `RUN: <cmd>`) when blocked on you, and
    label post-merge work `rolling-out`.
 4. **The ticker watches.** Every 15s it joins active tasks with live Herdr
    agents; every 60s (when GitHub forge is enabled) it polls linked PRs,
@@ -143,21 +144,21 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 - [Thread state model](docs/thread-state.md) — Shared derived state precedence across sidebar, board, context, and digest.
 
 ### Configuration & CLI reference
-- [Configuration & autonomy dial](docs/configuration.md) — Complete `config.toml` reference, 0–9 impact-class dial, budgets, and remote worker hosts.
+- [Configuration & repository profiles](docs/configuration.md) — Complete `config.toml` reference, repository profiles and stop lines, and remote worker hosts.
 - [CLI commands, board keys & setup](docs/commands.md) — Full CLI reference, board keybindings & tidy view, Herdr sidebar/keys, hourly digest, install from source, and legacy upgrades.
 - [Running the tests](docs/testing.md) — Postgres test clusters on tmpfs, the initdb template, and filters for the root package.
 - [Agents & worker setup](docs/agents.md) — Requirements and setup notes for `claude`, `codex`, `pi`, `muse`, `agy`, `pi-rpc`, and worker roles.
 
-### Autonomy, verification & delivery
+### Authority, verification & delivery
 - [Read-only verifier](docs/verifier.md) — Independent acceptance-criteria verification on `quartermaster close` (`strict` and `live-readonly`).
 - [Worker roles](docs/roles.md) — Built-in (`implementer`, `reviewer`, `investigator`, `rollout`) and custom `[roles.<name>]` presets.
 - [Shift handoffs & resource locks](docs/shift-handoff.md) — Fresh-context `quartermaster shift` handoffs and `lock:<name>` shared-resource mutexes.
 - [Structured cards](docs/cards.md) — Structured `ask_user` / milestone cards (`quartermaster card`).
 - [End-to-end delivery loop](docs/workflow-delivery-loop.md) — Bounded pre-PR `quartermaster review` ping-pong, security-path routing, and auto-chained `quartermaster rollout`.
 - [Watches](docs/watches.md) — Declarative per-task external condition watches (`gh-release`, `gh-pr`, `gh-run`, `http`, `cmd`).
-- [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-task deduplication, autonomy-gated `auto_dispatch`, and `quartermaster schedule`.
-- [Backlog intake](docs/intake.md) — Opt-in `[intake]` rules that let the ticker start eligible open tasks (with an `## Acceptance` section) through the autonomy dial, with a capacity cap, failure backoff, and `quartermaster intake`.
-- [Login helper](docs/logins.md) — Opt-in `[login] enabled = true` lets a helper task complete a recognised login command a task is waiting on (`RUN:`), within the autonomy dial, a password-manager mode and vault, and fixed browser rules; `[[logins]]` adds custom commands and overrides; `quartermaster login`.
+- [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-task deduplication, `auto_dispatch`, and `quartermaster schedule`.
+- [Backlog intake](docs/intake.md) — Opt-in `[intake]` rules that let the ticker start eligible open tasks (with an `## Acceptance` section) with a capacity cap, failure backoff, and `quartermaster intake`.
+- [Login helper](docs/logins.md) — Opt-in `[login] enabled = true` lets a helper task complete a recognised login command a task is waiting on (`RUN:`), within a password-manager mode and vault, and fixed browser rules; `[[logins]]` adds custom commands and overrides; `quartermaster login`.
 - [Distill](docs/distill.md) — A baked skill that reads the journal, review loops, verifier results and friction reports and proposes follow-up tasks and config edits.
 - [Async coordinator jobs](docs/jobs.md) — Durable state-dir-backed job queue (`quartermaster job`) for coordinator gate verbs.
 

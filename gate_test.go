@@ -133,20 +133,20 @@ func TestPlanExpect(t *testing.T) {
 
 func TestGateCmd(t *testing.T) {
 	var out strings.Builder
-	if err := gateCmd([]string{"plan", "testdata/plans/tofu-update.json"}, "create=1,update=1", "dev", AutonomyConfig{Prod: []string{"prod"}, Widespread: 5}, nil, &out); err != nil {
+	if err := gateCmd([]string{"plan", "testdata/plans/tofu-update.json"}, "create=1,update=1", "dev", TargetsConfig{Prod: []string{"prod"}}, nil, &out); err != nil {
 		t.Fatalf("pass: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "class: 6 (dev: not production)\nok: no delete") {
+	if !strings.Contains(out.String(), "target: dev: not production\nok: no delete") {
 		t.Errorf("output:\n%s", out.String())
 	}
 	out.Reset()
-	if err := gateCmd([]string{"plan", "-"}, "", "", defaultConfig().Autonomy, strings.NewReader(string(readPlan(t, "tofu-destroy.json"))), &out); !errors.Is(err, errGateBlocked) || !strings.Contains(out.String(), "class: 9 (no --target, so production)\nBLOCKED") {
+	if err := gateCmd([]string{"plan", "-"}, "", "", defaultConfig().Targets, strings.NewReader(string(readPlan(t, "tofu-destroy.json"))), &out); !errors.Is(err, errGateBlocked) || !strings.Contains(out.String(), "target: no --target, so production\nBLOCKED") {
 		t.Errorf("destroy from stdin: %v\n%s", err, out.String())
 	}
-	if err := gateCmd([]string{"plan", "-"}, "", "", defaultConfig().Autonomy, strings.NewReader("garbage"), &out); !errors.Is(err, errGateBlocked) {
+	if err := gateCmd([]string{"plan", "-"}, "", "", defaultConfig().Targets, strings.NewReader("garbage"), &out); !errors.Is(err, errGateBlocked) {
 		t.Errorf("garbage: %v", err)
 	}
-	if err := gateCmd([]string{"plan"}, "", "", defaultConfig().Autonomy, nil, &out); err == nil || !strings.Contains(err.Error(), "usage") {
+	if err := gateCmd([]string{"plan"}, "", "", defaultConfig().Targets, nil, &out); err == nil || !strings.Contains(err.Error(), "usage") {
 		t.Errorf("usage: %v", err)
 	}
 }
@@ -160,32 +160,32 @@ func tofuDeletes(n int) string {
 	return `{"format_version": "1.2", "resource_changes": [` + strings.Join(rcs, ",") + `]}`
 }
 
-func TestPlanClass(t *testing.T) {
-	a := AutonomyConfig{Prod: []string{"*prod*"}, Widespread: 5}
-	aDev := AutonomyConfig{Prod: []string{"*prod*"}, Dev: []string{"dev", "*-dev"}, Widespread: 5}
+func TestPlanTargetAndBlock(t *testing.T) {
+	a := TargetsConfig{Prod: []string{"*prod*"}}
+	aDev := TargetsConfig{Prod: []string{"*prod*"}, Dev: []string{"dev", "*-dev"}}
 	for _, tc := range []struct {
 		name, plan, target string
-		a                  AutonomyConfig
-		class              int
+		a                  TargetsConfig
+		kind               string
 		pass               bool
 	}{
-		{"update in dev", "tofu-update.json", "org/app/dev", aDev, 5, true},
-		{"update dev-prod overlap is prod", "tofu-update.json", "org/dev/prod", aDev, 7, true},
-		{"update dev with no prod patterns fails closed", "tofu-update.json", "org/app/dev", AutonomyConfig{Dev: []string{"dev"}, Widespread: 5}, 7, true},
-		{"update off prod", "tofu-update.json", "org/app/staging", a, 6, true},
-		{"update off prod with dev configured", "tofu-update.json", "org/app/staging", aDev, 6, true},
-		{"update in prod", "tofu-update.json", "org/app/prod", a, 7, true},
-		{"no target is prod", "pulumi-update.json", "", a, 7, true},
-		{"no patterns is prod", "pulumi-update.json", "staging", AutonomyConfig{Widespread: 5}, 7, true},
-		{"delete in dev", tofuDeletes(1), "dev", aDev, 7, false},
-		{"stateful replace in dev", "pulumi-replace.json", "dev", aDev, 8, false},
-		{"delete off prod", tofuDeletes(1), "staging", a, 7, false},
-		{"delete in prod", tofuDeletes(1), "prod", a, 8, false},
-		{"stateful replace off prod", "pulumi-replace.json", "staging", a, 8, false},
-		{"deletes up to widespread", tofuDeletes(5), "prod", a, 8, false},
-		{"deletes past widespread", tofuDeletes(6), "staging", a, 9, false},
-		{"unknown op", "tofu-destroy.json", "staging", a, 9, false},
-		{"summary-only delete is untyped", `{"changeSummary": {"delete": 1}}`, "staging", a, 8, false},
+		{"update in dev", "tofu-update.json", "org/app/dev", aDev, "dev", true},
+		{"update dev-prod overlap is prod", "tofu-update.json", "org/dev/prod", aDev, "production", true},
+		{"update dev with no prod patterns fails closed", "tofu-update.json", "org/app/dev", TargetsConfig{Dev: []string{"dev"}}, "production", true},
+		{"update off prod", "tofu-update.json", "org/app/staging", a, "not production", true},
+		{"update off prod with dev configured", "tofu-update.json", "org/app/staging", aDev, "not production", true},
+		{"update in prod", "tofu-update.json", "org/app/prod", a, "production", true},
+		{"no target is prod", "pulumi-update.json", "", a, "production", true},
+		{"no patterns is prod", "pulumi-update.json", "staging", TargetsConfig{}, "production", true},
+		{"delete in dev", tofuDeletes(1), "dev", aDev, "dev", false},
+		{"stateful replace in dev", "pulumi-replace.json", "dev", aDev, "dev", false},
+		{"delete off prod", tofuDeletes(1), "staging", a, "not production", false},
+		{"delete in prod", tofuDeletes(1), "prod", a, "production", false},
+		{"stateful replace off prod", "pulumi-replace.json", "staging", a, "not production", false},
+		{"deletes in prod", tofuDeletes(5), "prod", a, "production", false},
+		{"many deletes", tofuDeletes(6), "staging", a, "not production", false},
+		{"unknown op", "tofu-destroy.json", "staging", a, "not production", false},
+		{"summary-only delete is untyped", `{"changeSummary": {"delete": 1}}`, "staging", a, "not production", false},
 	} {
 		data := []byte(tc.plan)
 		if strings.HasSuffix(tc.plan, ".json") {
@@ -196,17 +196,17 @@ func TestPlanClass(t *testing.T) {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		c.classify(tc.a, tc.target)
-		if c.Class != tc.class || c.ok() != tc.pass {
-			t.Errorf("%s: class %d pass %v, want %d %v\n%s", tc.name, c.Class, c.ok(), tc.class, tc.pass, renderPlanCheck(c))
+		if c.Kind != tc.kind || c.ok() != tc.pass {
+			t.Errorf("%s: kind %q pass %v, want %q %v\n%s", tc.name, c.Kind, c.ok(), tc.kind, tc.pass, renderPlanCheck(c))
 		}
-		if out := renderPlanCheck(c); !strings.Contains(out, fmt.Sprintf("class: %d (", tc.class)) {
+		if out := renderPlanCheck(c); !strings.Contains(out, "target: ") || strings.Contains(out, "class") {
 			t.Errorf("%s: render:\n%s", tc.name, out)
 		}
 	}
 }
 
 func TestPlanRefused(t *testing.T) {
-	a := AutonomyConfig{Prod: []string{"*prod*"}, Widespread: 5}
+	a := TargetsConfig{Prod: []string{"*prod*"}}
 	for name, tc := range map[string]struct{ plan, expect string }{
 		"expect mismatch": {"testdata/plans/tofu-update.json", "create=2,update=1"},
 		"errored":         {"-", ""},
@@ -214,7 +214,7 @@ func TestPlanRefused(t *testing.T) {
 		var out strings.Builder
 		in := strings.NewReader(`{"format_version": "1.2", "errored": true, "resource_changes": []}`)
 		err := gateCmd([]string{"plan", tc.plan}, tc.expect, "staging", a, in, &out)
-		if !errors.Is(err, errGateBlocked) || !strings.Contains(out.String(), "REFUSED") || strings.Contains(out.String(), "class:") {
+		if !errors.Is(err, errGateBlocked) || !strings.Contains(out.String(), "REFUSED") || strings.Contains(out.String(), "ok:") {
 			t.Errorf("%s: %v\n%s", name, err, out.String())
 		}
 	}

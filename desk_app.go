@@ -13,7 +13,7 @@ import (
 // the conversation with the desk agent. It renders no data server-side: the
 // shell loads /desk.json, the task-updates feed, the live sessions stream
 // and /desk/tasks/<id>.json, and answers through the same signed decision
-// routes, passkey binder and autonomy endpoint as the standalone pages.
+// routes, passkey binder and decision routes as the standalone pages.
 
 //go:embed web/inbox/desk.html
 var deskAppHTML string
@@ -36,11 +36,10 @@ var deskAppJS string
 var deskAppTmpl = template.Must(template.New("desk").Parse(deskAppHTML))
 
 func deskAppInlineJS() template.JS {
-	// Shared helpers first (Markdown, task links, the autonomy and passkey
+	// Shared helpers first (Markdown, task links, the passkey
 	// helpers), then the pure models, the chat pane, and the page itself.
 	return template.JS(tapInboxEmbeddedMarkdownJS + "\n" +
 		tapInboxEmbeddedTaskLinksJS + "\n" +
-		tapInboxEmbeddedAutonomyMenuJS + "\n" +
 		tapWebAuthnEmbeddedJS + "\n" +
 		deskModelJS + "\n" +
 		deskChatModelJS + "\n" +

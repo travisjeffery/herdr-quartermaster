@@ -45,7 +45,7 @@ The request ID binds both text and operation. Repeating the same ID/text/op
 returns its existing receipt without sending again, even after cancellation.
 Reusing an ID across steer/tell or with changed text fails. Old receipts with
 no `operation` remain follow-up/prompt receipts. Re-invoking `steer` still passes
-its command-level autonomy/audit gate; use read-only `receipt` to reconcile
+its command-level audit gate; use read-only `receipt` to reconcile
 without another budgeted check or attempt note. An `intent` is ambiguous,
 including after client timeout or crash; late responses still update it. Use
 `receipt` for read-only reconciliation after the task or worker stops.
@@ -65,7 +65,7 @@ with a new ID. Client disconnection alone is not cancellation.
 (ID, caller and text hash, not the text) before submission. The durable receipt
 and pi response/events record transport outcome. The steering text does **not**
 grant approval or authorize a higher-impact action: independently apply the
-normal autonomy/authorization rules to what the instruction would cause.
+normal authorization rules to what the instruction would cause.
 
 ## Fork an offline checkpoint into separate work
 
@@ -138,7 +138,7 @@ The normal managed pi guard receives the parking marker and blocks input/tools
 until activation. Runtime session-fork/switch guards remain unchanged. Source
 and destination can subsequently run independently under their own leases.
 Activation permits normal ticker deliveries, so it is substantive continuation,
-not a harmless live transport test. No source autonomy grant, claim or pending
+not a harmless live transport test. No source grant, claim or pending
 queue is transferred; both tasks' class-3 fork gates must pass independently.
 The destination's current configuration/guard baseline applies on launch.
 

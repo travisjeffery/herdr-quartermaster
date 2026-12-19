@@ -24,7 +24,7 @@ type fakeOrphanEnv struct {
 	complete   bool
 	notedPRs   map[string]PR
 	runs       map[string]Run
-	level      int
+	paused     bool
 	enforceErr error
 	closeErr   error
 	resolveMsg string
@@ -42,7 +42,7 @@ type fakeOrphanEnv struct {
 	prLookups int
 }
 
-func newFakeOrphanEnv(level int, tasks ...Task) *fakeOrphanEnv {
+func newFakeOrphanEnv(tasks ...Task) *fakeOrphanEnv {
 	m := make(map[string]Task, len(tasks))
 	for _, b := range tasks {
 		m[b.ID] = b
@@ -52,7 +52,6 @@ func newFakeOrphanEnv(level int, tasks ...Task) *fakeOrphanEnv {
 		complete:   true,
 		notedPRs:   map[string]PR{},
 		runs:       map[string]Run{},
-		level:      level,
 		resolveMsg: "removed worktree /tmp/wt; deleted merged branch topic/task",
 		held:       map[string]bool{},
 		headless:   map[string]bool{},
@@ -88,14 +87,14 @@ func (f *fakeOrphanEnv) env() orphanFinishEnv {
 			}
 			return Run{}, fmt.Errorf("run %s not found", id)
 		},
-		canCloseLevel: func(b Task) bool {
-			return f.level >= classHousekeeping
+		canClose: func(b Task) bool {
+			return !f.paused
 		},
 		enforce: func(b Task, action, by string) (string, error) {
 			if f.enforceErr != nil {
 				return "", f.enforceErr
 			}
-			return allow(b.ID, by, action, classHousekeeping, f.level, "")
+			return autoPrefix(by), nil
 		},
 		closeTask: func(id, reason string) error {
 			if f.closeErr != nil {
@@ -399,7 +398,7 @@ func TestOrphanSweepExcludesParentsWithOpenChildrenAndEpics(t *testing.T) {
 	}
 
 	all := []Task{epicNoChildren, parentTask, openChild, parentViaDep, depChild}
-	f := newFakeOrphanEnv(5, all...)
+	f := newFakeOrphanEnv(all...)
 	st := TickerState{
 		PRs: map[string]PR{
 			"epic-empty":      {Number: 10, URL: "https://github.com/acme/app/pull/10", State: "MERGED", MergedAt: now.Add(-30 * time.Minute)},
@@ -414,7 +413,7 @@ func TestOrphanSweepExcludesParentsWithOpenChildrenAndEpics(t *testing.T) {
 	}
 }
 
-func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
+func TestOrphanSweepMergedSurfacesFlagOnly(t *testing.T) {
 	now := t0
 	cfg := defaultConfig()
 	cfg.BranchPrefix = "topic/"
@@ -429,8 +428,8 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
 
-	t.Run("L3+ never direct-closes and surfaces deduplicated orphan_finish", func(t *testing.T) {
-		f := newFakeOrphanEnv(3, b)
+	t.Run("never direct-closes and surfaces deduplicated orphan_finish", func(t *testing.T) {
+		f := newFakeOrphanEnv(b)
 		st := TickerState{
 			PRs:     map[string]PR{"task-1": pr},
 			Threads: map[string]Snapshot{"task-1": {Group: GroupMerged, PRNumber: 77, PRState: "MERGED"}},
@@ -453,13 +452,14 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 		}
 	})
 
-	t.Run("below L3 surfaces deduplicated orphan_finish and remains flag-only when raised to L3", func(t *testing.T) {
-		f := newFakeOrphanEnv(2, b)
+	t.Run("paused surfaces deduplicated orphan_finish and remains flag-only after reset", func(t *testing.T) {
+		f := newFakeOrphanEnv(b)
+		f.paused = true
 		st := TickerState{PRs: map[string]PR{"task-1": pr}}
 
 		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now)
 		if len(f.closed) != 0 || len(f.resolved) != 0 {
-			t.Fatalf("should not close or resolve below L3: closed=%v resolved=%v", f.closed, f.resolved)
+			t.Fatalf("should not close or resolve while paused: closed=%v resolved=%v", f.closed, f.resolved)
 		}
 		if len(f.events) != 1 || f.events[0].Kind != EventOrphanFinish {
 			t.Fatalf("events = %+v, want one orphan_finish", f.events)
@@ -471,22 +471,22 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 			}
 		}
 
-		// Second pass still at L2: strictly deduplicated.
+		// Second pass while paused: strictly deduplicated.
 		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now.Add(6*time.Minute))
 		if len(f.events) != 1 || len(f.closed) != 0 {
-			t.Fatalf("second L2 pass duplicated event: events=%+v closed=%v", f.events, f.closed)
+			t.Fatalf("second paused pass duplicated event: events=%+v closed=%v", f.events, f.closed)
 		}
 
-		// Raising autonomy to L3+ STILL never direct-closes from ticker (zero close authority).
-		f.level = 3
+		// Resetting the breaker still never direct-closes from ticker (zero close authority).
+		f.paused = false
 		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now.Add(12*time.Minute))
 		if len(f.closed) != 0 || len(f.events) != 1 {
-			t.Fatalf("ticker must stay flag-only even at L3+: closed=%v events=%+v", f.closed, f.events)
+			t.Fatalf("ticker must stay flag-only after reset: closed=%v events=%+v", f.closed, f.events)
 		}
 	})
 
 	t.Run("repeated sweeps are deduplicated and admit 0 direct closes", func(t *testing.T) {
-		f := newFakeOrphanEnv(4, b)
+		f := newFakeOrphanEnv(b)
 		st := TickerState{PRs: map[string]PR{"task-1": pr}}
 
 		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now)
@@ -530,7 +530,7 @@ func TestOrphanSweepOpenTaskWithMergedPR(t *testing.T) {
 		Notes:     "Follow-up to https://github.com/acme/app/pull/89",
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
-	f := newFakeOrphanEnv(4, openOwn, openCited)
+	f := newFakeOrphanEnv(openOwn, openCited)
 	f.notedPRs[prURL] = PR{Number: 88, URL: prURL, State: "MERGED", Head: "topic/task-open-fix", MergedAt: now.Add(-15 * time.Minute)}
 	f.notedPRs["https://github.com/acme/app/pull/89"] = PR{Number: 89, URL: "https://github.com/acme/app/pull/89", State: "MERGED", MergedAt: now.Add(-30 * time.Minute)}
 
@@ -590,7 +590,7 @@ func TestOrphanSweepRollingOutCompletedRunsAndGuards(t *testing.T) {
 	}
 
 	all := []Task{rollingDone, rollingInProgress, rollingNoRuns, rollingFailed}
-	f := newFakeOrphanEnv(5, all...)
+	f := newFakeOrphanEnv(all...)
 	mergedPR := PR{Number: 91, URL: prURL, State: "MERGED", MergedAt: now.Add(-30 * time.Minute)}
 	st := TickerState{
 		PRs: map[string]PR{
@@ -683,7 +683,7 @@ func TestOrphanSweepSkipsLiveAgentsGraceWindowAndRespectsMaxPerPass(t *testing.T
 	notesRemainTask.Notes += "\nRemaining: update dashboard"
 
 	all := []Task{liveTask, freshTask, recentMergeTask, b4, b5, b6, heldTask, notesRemainTask}
-	f := newFakeOrphanEnv(5, all...)
+	f := newFakeOrphanEnv(all...)
 	f.held["task-7"] = true
 	agents := map[string]Agent{"task-1": {Name: "task-1", Status: "idle"}}
 	st := TickerState{
@@ -814,8 +814,7 @@ func TestTickerOnceOrphanFinisherEndToEnd(t *testing.T) {
 	cfg.Repo = t.TempDir()
 	cfg.BranchPrefix = "topic/"
 	cfg.Nudge, cfg.VerifyMinutes = false, 0
-	cfg.Autonomy.Level = 4
-	f := newFakeOrphanEnv(4, tasks...)
+	f := newFakeOrphanEnv(tasks...)
 	fEnv := f.env()
 	fEnv.event = writeEvent
 
@@ -901,7 +900,7 @@ func TestOrphanSweepReopenedTaskAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 		Title:     "Reopened task",
 		Type:      "task",
 		Status:    StatusInProgress,
-		Notes:     "PR: " + prURL + "\nAUTO: [ticker L4 C3] orphan finisher closed after PR #120 (" + prURL + ") merged",
+		Notes:     "PR: " + prURL + "\nAUTO: [ticker] orphan finisher closed after PR #120 (" + prURL + ") merged",
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
 	// A non-rolling-out task with a noted post-merge run still in progress waits; once completed it surfaces orphan_finish (never auto-closes).
@@ -925,7 +924,7 @@ func TestOrphanSweepReopenedTaskAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 	}
 
 	all := []Task{reopened, withRun, openRoll}
-	f := newFakeOrphanEnv(5, all...)
+	f := newFakeOrphanEnv(all...)
 	mergedPR := PR{Number: 120, URL: prURL, State: "MERGED", MergedAt: now.Add(-25 * time.Minute)}
 	f.notedPRs[prURL] = mergedPR
 	f.runs["7702"] = Run{ID: 7702, Workflow: "Canary", Status: "completed", Conclusion: "success", URL: "https://github.com/acme/app/actions/runs/7702", CreatedAt: now.Add(-15 * time.Minute)}
@@ -1013,7 +1012,7 @@ func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) 
 				Notes:     "PR: " + prURL,
 				UpdatedAt: base.Add(-20 * time.Minute),
 			}
-			f := newFakeOrphanEnv(5, b)
+			f := newFakeOrphanEnv(b)
 			mergedPR := PR{Number: 71, URL: prURL, State: "MERGED", MergedAt: base.Add(-25 * time.Minute)}
 			f.notedPRs[prURL] = mergedPR
 			st := TickerState{

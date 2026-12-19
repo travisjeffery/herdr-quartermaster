@@ -24,8 +24,7 @@ import (
 //
 // Security invariants:
 //   - Only viewer-agnostic snapshot data is cached; per-viewer fields
-//     (Viewer.Device, Viewer.User, Viewer.SelfHost, Viewer.PasskeyLabel,
-//     Autonomy.SelfHost) are overlaid per request and CSP nonces are always
+//     (Viewer.Device, Viewer.User, Viewer.SelfHost, Viewer.PasskeyLabel) are overlaid per request and CSP nonces are always
 //     generated fresh per HTML response.
 //   - requireDeskAuth always executes before any cache lookup, ETag check, or
 //     response compression.
@@ -235,10 +234,8 @@ type cachedInboxBase struct {
 	snap        inboxSnapshot
 	catchupNext digestState
 	// The task-updates feed reads the visible task set and card store.
-	tasks          []Task
-	cards          *inboxCardReader
-	autonomyRemote *inboxAutonomyCatalog
-	autonomySelf   *inboxAutonomyCatalog
+	tasks []Task
+	cards *inboxCardReader
 
 	wireMu        sync.Mutex
 	jsonByViewer  map[deskViewerCacheKey]*cachedJSONWire
@@ -419,7 +416,6 @@ func (c *tapInboxCache) localStateStamp() (string, deskLocalStateStamp) {
 			filepath.Join(root, "desk", deskEventsDirName),
 			filepath.Join(root, "delegations"),
 			filepath.Join(root, "autonomy.json"),
-			filepath.Join(root, "autonomy-off"),
 			filepath.Join(root, "snooze.json"),
 			filepath.Join(root, "plans"),
 			filepath.Join(root, "desk", "daemon", "daemon.json"),
@@ -565,11 +561,6 @@ func (s *tapServer) applyInboxViewerLinks(base *cachedInboxBase, ident tapIdenti
 		User:         ident.User,
 		SelfHost:     ident.SelfHost,
 		PasskeyLabel: ident.PasskeyLabel,
-	}
-	if ident.SelfHost {
-		snap.Autonomy = base.autonomySelf
-	} else {
-		snap.Autonomy = base.autonomyRemote
 	}
 	return snap
 }

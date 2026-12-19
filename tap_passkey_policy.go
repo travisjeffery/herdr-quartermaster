@@ -10,19 +10,18 @@ import (
 //
 // A self-host desk session is unlocked with a passkey (the
 // __Host-qm_desk_session cookie). With [tap] passkey_per_decision = "all",
-// every decision, note, close and autonomy change from that session also
+// every decision, note and close from that session also
 // needs a fresh WebAuthn assertion bound to exactly that request. With
 // "critical", the default, the unlocked session is enough for routine
 // calls, and these keep the fresh target-bound assertion:
 //
-//   - a CRITICAL question, or any decision of class 8 or 9 (a question's
-//     CLASS, a plan's class, an approval
-//     prompt's standing or countdown grant);
+//   - a decision that crosses a stop line: a CRITICAL or STOP: question
+//     (by marker or by the conservative screen), a plan with a step that
+//     stops, an approval prompt's standing or countdown grant or one
+//     releasing a destructive command;
 //   - a question card created with --require-passkey (never relaxed: it
 //     needs the assertion from every device, as before);
-//   - an autonomy change to level 8 or 9, or any lease;
-//   - the /desk/actions verbs MERGE, SET_LEVEL, AUTONOMY_OFF and
-//     AUTONOMY_ON;
+//   - the /desk/actions verb MERGE;
 //   - closing a task.
 //
 // With "session", the unlocked session is enough for everything above too:
@@ -34,7 +33,7 @@ import (
 // The server decides from the live decision, never from the request. Every
 // other check is unchanged: tailnet and device authentication, the unlocked
 // session, same-origin and CSRF headers, the one-time signed nonce and its
-// TTL and target binding, --expect hash checks, and the autonomy dial.
+// TTL and target binding, and --expect hash checks.
 // Remote allowlisted devices are unaffected (they never had per-request
 // assertions, and a passkey card still demands one from them).
 
@@ -42,8 +41,6 @@ const (
 	passkeyPerDecisionAll      = "all"
 	passkeyPerDecisionCritical = "critical"
 	passkeyPerDecisionSession  = "session"
-	// passkeyHighClass is the lowest class that always needs an assertion.
-	passkeyHighClass = 8
 )
 
 // passkeyMode is the live [tap] passkey_per_decision. An unreadable config,
@@ -113,23 +110,21 @@ func formAssertionSupplied(r *http.Request) bool {
 }
 
 // questionIsHigh reports whether a needs_me question always needs an
-// assertion: CRITICAL, class 8 or 9 by its CLASS line, its note's active
-// class or its card, or no class at all (an answer of unknown impact counts
-// as class 9, as it does everywhere else).
+// assertion: CRITICAL, or a stop line by its marker, the text screen, or
+// its card. A routine question rides the unlocked session.
 func questionIsHigh(b Task, q NeedsMeQuestion) bool {
-	if q.isCritical() || extractNoteCritical(b.Notes) {
+	if q.isCritical() || extractNoteCritical(b.Notes) || q.stopReason() != "" {
 		return true
 	}
-	class := max(q.ClassN, extractActiveNoteClass(b.Notes))
-	if card, ok := loadQuestionCard(b.ID); ok && card.Class != nil {
-		class = max(class, *card.Class)
+	if card, ok := loadQuestionCard(b.ID); ok && card.stopReason() != "" {
+		return true
 	}
-	return class < 0 || class >= passkeyHighClass
+	return false
 }
 
-// promptChoiceIsHigh reports whether answering prompt p with choice is a
-// class 9 grant: a standing approval ("don't ask again") or one under a
-// countdown.
+// promptChoiceIsHigh reports whether answering prompt p with choice
+// crosses a stop line: a standing approval ("don't ask again"), one under
+// a countdown, or one releasing a destructive command.
 func promptChoiceIsHigh(p ApprovalPrompt, choice string) bool {
 	if p.Countdown != "" {
 		return true
@@ -140,7 +135,7 @@ func promptChoiceIsHigh(p ApprovalPrompt, choice string) bool {
 	}
 	for _, o := range p.Options {
 		if o.Number == n {
-			return standingRe.MatchString(o.Label)
+			return promptStopReason(p, o) != ""
 		}
 	}
 	return true
@@ -172,19 +167,16 @@ func (s *tapServer) planIsHigh(p Plan) bool {
 	if show == nil {
 		return true
 	}
-	class, err := classifyPlan(s.fullCfg, show, p)
-	return err != nil || class >= passkeyHighClass
-}
-
-// autonomyChangeIsHigh: a level of 8 or 9, or any lease.
-func autonomyChangeIsHigh(level int, lease string) bool {
-	return level >= passkeyHighClass || lease != ""
+	if _, err := show(p.Task); err != nil {
+		return true
+	}
+	return s.fullCfg.planStop(p) != ""
 }
 
 // deskActionIsHigh: the /desk/actions verbs that always need an assertion.
 func deskActionIsHigh(verb string) bool {
 	switch verb {
-	case JobVerbMerge, deskActionVerbSetLevel, deskActionVerbAutoOff, deskActionVerbAutoOn:
+	case JobVerbMerge:
 		return true
 	}
 	return false

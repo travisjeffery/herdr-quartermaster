@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,8 +25,8 @@ import (
 // MERGE, DISPATCH, HOLD, RESUME, STOP and STATUS go through the job store
 // (job.go, docs/jobs.md) with the operator as submitter: the action ID is
 // the job ID, the ticker runs it (a new job wakes it), and its progress is
-// on /desk/stream as run.* events and readable here by ID. CREATE_TASK,
-// SET_LEVEL, AUTONOMY_OFF and AUTONOMY_ON take effect in the request; their
+// on /desk/stream as run.* events and readable here by ID. CREATE_TASK
+// takes effect in the request; its
 // outcome is in the response, is announced on the stream as a run.finished
 // event, and is readable by ID for as long as this server runs. Their key
 // is durable: it is bound to the request in the idempotency store
@@ -51,9 +50,6 @@ const (
 	deskActionAssertionKind  = "desk_action"
 	deskActionSyncIDPrefix   = "act-"
 	deskActionVerbCreateTask = "CREATE_TASK"
-	deskActionVerbSetLevel   = "SET_LEVEL"
-	deskActionVerbAutoOff    = "AUTONOMY_OFF"
-	deskActionVerbAutoOn     = "AUTONOMY_ON"
 	// deskActionKeyFamily is the idempotency family immediate actions'
 	// keys are bound in.
 	deskActionKeyFamily = "desk.action"
@@ -115,9 +111,6 @@ var (
 	deskActionKeyRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,58}$`)
 )
 
-// deskActionLeases are the lease lengths the page offers for level 8.
-var deskActionLeases = map[string]time.Duration{"1h": time.Hour, "4h": 4 * time.Hour, "8h": 8 * time.Hour}
-
 // deskActionArgs are the arguments each verb takes; anything else is refused.
 var deskActionArgs = map[string][]string{
 	JobVerbMerge:             {"why"},
@@ -127,9 +120,6 @@ var deskActionArgs = map[string][]string{
 	JobVerbStop:              {"why"},
 	JobVerbStatus:            nil,
 	deskActionVerbCreateTask: {"title", "description", "repo", "priority"},
-	deskActionVerbSetLevel:   {"level", "lease"},
-	deskActionVerbAutoOff:    nil,
-	deskActionVerbAutoOn:     nil,
 }
 
 type deskActionRequest struct {
@@ -213,8 +203,6 @@ type validatedDeskAction struct {
 	// Digest is what the passkey assertion is bound to besides the verb and
 	// target: the canonical arguments and the key.
 	Digest       string
-	Level        int
-	Lease        time.Duration
 	Priority     int
 	AssertTarget webAuthnApprovalTarget
 }
@@ -244,7 +232,7 @@ func validateDeskAction(cfg Config, req deskActionRequest) (validatedDeskAction,
 	if !deskActionKeyRE.MatchString(req.Key) {
 		return validatedDeskAction{}, http.StatusBadRequest, "key must be 1-59 characters of letters, digits, '.', '_' or '-'"
 	}
-	v := validatedDeskAction{Verb: verb, Target: strings.TrimSpace(req.Target), Key: req.Key, Args: map[string]string{}, Level: -1, Priority: 2}
+	v := validatedDeskAction{Verb: verb, Target: strings.TrimSpace(req.Target), Key: req.Key, Args: map[string]string{}, Priority: 2}
 	for k, val := range req.Args {
 		if !slices.Contains(allowed, k) {
 			return validatedDeskAction{}, http.StatusBadRequest, fmt.Sprintf("%s takes no argument %q", verb, k)
@@ -270,7 +258,7 @@ func validateDeskAction(cfg Config, req deskActionRequest) (validatedDeskAction,
 			return validatedDeskAction{}, http.StatusBadRequest, "MERGE takes a task ID or a GitHub pull request URL"
 		}
 	case JobVerbDispatch, JobVerbHold, JobVerbResume, JobVerbStop:
-		if v.Target == layer2Target || !isValidDeskAutonomyTaskID(v.Target) {
+		if v.Target == layer2Target || !isValidDeskMutationTaskID(v.Target) {
 			return validatedDeskAction{}, http.StatusBadRequest, verb + " takes a task ID"
 		}
 	case JobVerbStatus:
@@ -302,27 +290,6 @@ func validateDeskAction(cfg Config, req deskActionRequest) (validatedDeskAction,
 			}
 			v.Priority = n
 		}
-	case deskActionVerbSetLevel:
-		n, err := strconv.Atoi(v.Args["level"])
-		if err != nil || n < 0 || n > 9 || v.Args["level"] != strconv.Itoa(n) {
-			return validatedDeskAction{}, http.StatusBadRequest, "level is 0-8"
-		}
-		lease := v.Args["lease"]
-		switch {
-		case n == 9:
-			return validatedDeskAction{}, http.StatusForbidden, "level 9 is set only on a task, with a lease, never globally"
-		case n == 8:
-			d, ok := deskActionLeases[lease]
-			if !ok {
-				return validatedDeskAction{}, http.StatusBadRequest, "level 8 is a lease: lease must be 1h, 4h or 8h"
-			}
-			v.Lease = d
-		case lease != "":
-			return validatedDeskAction{}, http.StatusBadRequest, "only level 8 takes a lease"
-		case n > cfg.Autonomy.Max:
-			return validatedDeskAction{}, http.StatusForbidden, fmt.Sprintf("level %d is above [autonomy] max %d; only level 8, as a lease, goes past it", n, cfg.Autonomy.Max)
-		}
-		v.Level = n
 	}
 	canon, err := json.Marshal(struct {
 		Verb   string            `json:"verb"`
@@ -598,27 +565,6 @@ func (s *tapServer) runImmediateDeskAction(v validatedDeskAction, operator, via 
 			return "created " + b.ID + " (its provenance note failed: " + nerr.Error() + ")", b.ID, nil
 		}
 		return "created " + b.ID + ": " + b.Title, b.ID, nil
-	case deskActionVerbSetLevel:
-		msg, err := setGlobalLevel(s.fullCfg, v.Level, v.Lease, now)
-		if err != nil {
-			return "", "", err
-		}
-		_ = appendJournal(journalRecord{At: now, Kind: journalLevel, Class: -1, Text: fmt.Sprintf("global level set by %s via %s", operator, via)})
-		return msg, "", nil
-	case deskActionVerbAutoOff, deskActionVerbAutoOn:
-		off := v.Verb == deskActionVerbAutoOff
-		if err := setAutonomyStopped(off, now); err != nil {
-			return "", "", err
-		}
-		word := "on"
-		if off {
-			word = "off"
-		}
-		_ = appendJournal(journalRecord{At: now, Kind: journalLevel, Class: -1, Text: fmt.Sprintf("autonomy %s by %s via %s", word, operator, via)})
-		if off {
-			return fmt.Sprintf("autonomy off: every task is capped at level %d", stopCap), "", nil
-		}
-		return "autonomy on: tasks go ahead up to their level", "", nil
 	}
 	return "", "", errors.New("unknown action")
 }

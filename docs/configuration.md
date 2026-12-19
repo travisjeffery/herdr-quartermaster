@@ -1,4 +1,4 @@
-# Configuration and the Autonomy Dial
+# Configuration
 
 Quartermaster reads `~/.config/quartermaster/config.toml` (override with `QUARTERMASTER_CONFIG_DIR`). Only `repo` is required; `quartermaster configure` generates a working starting file automatically (see [docs/quickstart.md](quickstart.md)).
 
@@ -72,7 +72,6 @@ ask_timeout = "10m"       # how long such a command waits before it blocks anywa
 env = ["CLAUDE_CODE_ENABLE_TELEMETRY=1", "OTEL_EXPORTER_OTLP_ENDPOINT=https://otel.example.com"]
 args = ["--model", "claude-opus-5-5[1m]"]                     # workers
 coordinator_args = ["--model", "claude-fable-5-2[1m]"]        # the coordinator, in place of args
-bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a worker under a 9 lease (the default; [] turns it off)
 
 # [delegated]             # optional delegated-mode overrides (coordinator_mode = "delegated")
 # desk_effort = "medium"  # optional desk-session effort override (alias: desk_thinking; "inherit" clears coordinator effort)
@@ -124,32 +123,26 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # security_role = "security-review"  # default; falls back to "reviewer" if the role is not configured
 # security_paths = ["**/auth/**", "**/iam/**", "**/.github/workflows/**", "**/migrations/**"]
 
-# [gates]                 # deprecated and optional; verification always runs ("Automated verification" below)
-# mode = "strict"         # legacy only: read as an explicit human bound at the dial as written.
-                          # "fast" is accepted and unchanged from the automated model.
-
 # [merge]                 # merge readiness exceptions; omitted = an independent current-head approval is always required
 # self_merge_repos = ["owner/name"]  # your own PRs here merge on green without an approval, only where GitHub
-                          # requires no approving review on the base; threads, checks, ownership and task
-                          # permission still gate (see "Merging without an approval" below)
+                          # requires no approving review on the base; threads, checks and ownership
+                          # still gate (see "Merging without an approval" below)
 
-[autonomy]                # the 0-9 dial (docs/design/autonomy-dial.md; these are the defaults)
-level = 4                 # the global level for tasks without an autonomy:N label; 3+ also auto-closes
-                          # and auto-resolves (was auto_close/auto_resolve)
-max = 7                   # the ceiling for standing levels; 8 and 9 only by lease (`autonomy level 8 <task> --for 4h`)
-prod = []                 # globs naming production targets; unmatched targets are class 6 (or 5 if matching
-                          # dev), here (or with no target or no prod patterns) 7; prod always beats dev
-dev = []                  # optional globs naming class-5 dev targets (only when prod is set and doesn't match)
-widespread = 5            # deletes past this are class 9
-merge_class = {}          # e.g. { infra = 7 }: a repo whose main deploys on merge
+[profiles]                # repository profiles: prose that rides in the brief (docs/design/task-authority.md)
+# default = """           # what a repo nobody listed gets; unset means the built-in careful paragraph
+# Be careful here. Do the work in your worktree, get it reviewed, open the pull
+# request, and stop there. Do not merge, deploy, install, or post as me.
+# """
+# [profiles.own]          # one paragraph for a set of repos that share guidance
+# repos = ["my-tool"]     # [repos] keys, or the default repo's directory name
+# text = """
+# Finish the job. Merge once the required review and checks pass, then deploy
+# or install it and verify the result live.
+# """
 
-[autonomy.budget]         # per rolling hour, enforced by `autonomy check`; 0 is no limit
-steps = 30                # AUTO steps of any class, per task
-applies = 3               # class 6+ steps, per task
-dispatches = 5            # coordinator dispatches, all tasks
-# Read for one release: default = true is level = 7; enabled = false caps max at 2;
-# decide, install, merge or apply = false cap max at 1, 2, 3 or 5.
-
+[targets]                 # what an infrastructure target is, for `gate plan` and plan checks
+prod = []                 # globs naming production; no target or no prod patterns also means production
+dev = []                  # optional globs naming dev targets; prod always beats dev
 [tap]                     # answer approval prompts from a phone (docs/approval-taps.md); off unless enabled
 enabled = false
 devices = ["my-phone"]    # Tailscale node names allowed to tap; anything else is refused
@@ -158,8 +151,7 @@ devices = ["my-phone"]    # Tailscale node names allowed to tap; anything else i
                           # (`quartermaster tap service install`); read when the ticker starts
 # passkey_per_decision = "critical"  # self-host passkey sessions: "critical" (default) lets the unlocked
                           # session answer routine decisions and asks a fresh passkey only for CRITICAL,
-                          # class 8/9, --require-passkey cards, level 8/9 or leases, merge, the global level,
-                          # autonomy on/off and close; "all" asks one for every decision (the behaviour before
+                          # stop lines, --require-passkey cards, merge and close; "all" asks one for every decision (the behaviour before
                           # this key existed). A deliberate loosening: set "all" to restore the old wall.
                           # "session" is the loosest: the passkey that unlocked the session is the only one
                           # asked for until it ends (self_host_webauthn_session_ttl, default 8h, or Lock);
@@ -250,7 +242,6 @@ context_budget_tokens = 0 # 0: 200000; otherwise 100000..16777216
 [ci_rerun]                # bounded ticker auto-rerun for transient CI infrastructure flakes
 enabled = true            # automatically run `gh run rerun <run_id> --failed` on pure infra flakes
 max_reruns = 2            # max auto-reruns per (pr, head_sha) before surfacing checks_failing; 0 disables
-min_level = 3             # minimum task autonomy level required to auto-rerun failed CI jobs
 # patterns = ["(?i)spot.*preempt", "(?i)exit code 137", "(?i)lost communication"]  # overrides built-in regexes
 
 # [schedules.<name>]      # standing recurring missions (docs/schedules.md); validated on load
@@ -266,10 +257,8 @@ min_level = 3             # minimum task autonomy level required to auto-rerun f
 # agent = "pi"            # optional worker agent override
 # priority = 2            # 0-4 (default 2)
 # labels = ["quality"]    # extra labels; Quartermaster always adds schedule:<name>
-# autonomy = 3            # optional per-task autonomy:N cap (0..[autonomy] max, never 8/9)
-# allow_actions = []      # optional explicit action-table names (no class-9 settings actions)
 # lock = "flake-sweep"    # optional shared resource lock -> adds lock:<name> label
-# auto_dispatch = false   # default false (creates open task + schedule_created); true gates Class 3
+# auto_dispatch = false   # default false (creates open task + schedule_created); the schedule itself is the authorization
 
 # [intake]                # the ticker starts eligible open backlog tasks by rule (docs/intake.md); validated on load
 # enabled = false         # default false: no pass runs, no state is written; `quartermaster intake` still dry-runs
@@ -281,11 +270,9 @@ min_level = 3             # minimum task autonomy level required to auto-rerun f
 # name = "selected"
 # labels = ["next"]       # all must be present; also repos, types, max_priority, min_age, exclude_labels
 # role = "implementer"    # optional; default the task's role: label, else implementer; also agent, add_labels
-# level = 4               # optional, 0-7: after dispatch the task gets autonomy:<lower of this and its dial level>; never raises
 
 # [login]                 # a helper task completes a recognised login RUN: (docs/logins.md); validated on load
 # enabled = false         # the one switch; off, nothing happens whatever else is set
-# class = 5               # impact class, checked against each waiting task's level
 # retry_hours = 6         # no new attempt sooner than this after a blocked helper
 # hosts = []              # optional; when set, the helper also stops if the sign-in flow leaves them
 # browser = ["omarchy", "agent", "browser"]  # optional argv prefix the helper drives the browser through
@@ -295,19 +282,18 @@ min_level = 3             # minimum task autonomy level required to auto-rerun f
 # name = "portal"
 # run = "portal-cli login --env dev"         # matched exactly after whitespace is collapsed
 # verify = ["portal-cli", "whoami"]          # argv, no shell; exits 0 when signed in, prints no credential
-# enabled = true          # false keeps this command with the operator; also hosts, class, retry_hours, passkey, vault, role
+# enabled = true          # false keeps this command with the operator; also hosts, retry_hours, passkey, vault, role
 
 [distill]                 # retired: distill is a baked skill (docs/distill.md); its keys load and are ignored
 
 [decisions]               # optional decision deadlines (docs/desk.md, "Decision deadlines"); PostgreSQL store only
 deadline_hours = 0        # default 0 = off; 1..720 acts once on a needs_me question (not CRITICAL, not RUN:) open this long in the decision ledger
 on_timeout = "park"       # "park" (default) snoozes the task for another deadline_hours; "recommend" takes the worker's
-                          # recommendation through the needs_me gate (never CRITICAL, RUN:, passkey, class 8/9, or above the
-                          # task's level). "recommend" reverses "a wait is a state, not a timeout" for the questions it covers.
+                          # recommendation through the needs_me gate (never CRITICAL, RUN:, passkey, a stop line by
+                          # marker or screen, or a tripped breaker). "recommend" reverses "a wait is a state, not a timeout" for the questions it covers.
 batch_at = []             # optional decision batches (docs/desk.md, "Decision batches"); any store. Local 24-hour "HH:MM" times,
                           # no duplicates, e.g. ["07:30", "16:00"]. Default empty = push each needs_me question as asked.
-batch_max_class = 7       # 0..7 (default 7): a question with a CLASS line at or below this waits for the next batch_at time;
-                          # CRITICAL, RUN:, approval prompts, passkey cards, no CLASS line, a higher class, and class 8/9 push at once.
+                          # Routine questions wait for the batch; CRITICAL, stop lines and RUN: push at once.
                           # Keep deadline_hours longer than the longest gap between batch times.
 
 [store]                   # PostgreSQL persistence store (docs/design/postgres-store-rfc.md)
@@ -336,7 +322,7 @@ cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fa
 - **`[agents.<kind>] args`:** Passed to that agent's CLI every time quartermaster starts it, ahead of any resume subcommand (`muse --disable-sandbox ... resume --last`), and replace that kind's defaults when `args` is set (omitting `args` while configuring `effort`, `thinking`, or `env` keeps that kind's built-in defaults; `args = []` clears them). Muse defaults to the args above: `--disable-sandbox` because its sandbox scrubs the environment and blocks `gh`'s credentials, so a sandboxed worker can't reach the task store or open a PR; and the `:auto-review` permission profile, which keeps Muse's approval judge but lets it decide instead of waiting on a human nobody is watching. Set `args = []` for Muse's own defaults. pi defaults to its virtual auto models above. agy defaults to `--mode auto`, its review-judge mode, pinned so a mode saved in agy's `/config` doesn't silently apply to workers. Other kinds start with no extra args.
 - **`[agents.<kind>] coordinator_args`:** Replace `args` when that kind runs the coordinator, and only then: to run the coordinator on a different model from the workers, say. Unset, the coordinator starts with `args` like a worker (pi without `args` or `coordinator_args` uses its default coordinator model); `coordinator_args = []` starts it with none. The kind's `env` still applies.
 - **Effort-first calibration (`effort`, `coordinator_effort`, `desk_effort`, `[roles.<name>]`):** Tune reasoning depth through effort presets rather than adding prose emphasis boosters to prompts (see [docs/roles.md](roles.md#effort-first-calibration)). `[agents.<kind>]` accepts optional `effort` (alias `thinking`) for workers and `coordinator_effort` (alias `coordinator_thinking`) for the coordinator; `[delegated]` accepts `desk_effort` (alias `desk_thinking`) for the desk session. Setting `"inherit"` on `[agents.<kind>] effort` is a no-op on base `args` (it does not strip an explicit flag placed in `args`), while `coordinator_effort = "inherit"` clears an inherited worker `effort` and `desk_effort = "inherit"` clears an inherited coordinator effort without changing other args. Each role in `[roles.<name>]` overrides the base agent effort with its calibrated default (`reviewer`/`autoresearch` = `high`, `investigator` = `medium`, `rollout` = `low`, `implementer` = agent default) or its configured `effort`/`thinking` (`"inherit"` keeps the base agent args). Setting both `effort` and `thinking` (or an invalid `pi` level) fails config loading closed.
-- **`[agents.<kind>] bypass_args`:** Follow `args` only when a worker starts on this machine under a 9 lease; the coordinator never gets them. They default to `--dangerously-skip-permissions` for Claude and `--dangerously-bypass-approvals-and-sandbox` for Codex; Muse, pi and agy have none (agy's own switch, `--dangerously-skip-permissions`, is there if you name it), and `bypass_args = []` keeps a kind off bypass. A launch mode is fixed when the agent starts, so when a worker's level crosses 9 (set, lowered, lease expired or autonomy turned off) the ticker waits for it to go idle, asks it to `/exit`, and resumes it with the right args, keeping the conversation. A worker due that relaunch gets no prompts, queued briefs or level notices first. A worker at `needs_me` is left until it is answered.
+- **Permission bypass:** workers never launch with permission-bypass arguments. If you want bypass for an agent kind, put its switch in that kind's own `args`, where it stays visible; the ticker relaunches a ready worker it finds running with known bypass args that its configured args do not explain.
 - **Old config keys still work:** `tasks_dir` was `beads_dir` and `allowed_tasks` was `allowed_beads`. A config file is stored, so quartermaster reads either key and prefers the current one; setting both to different values is an error rather than a coin toss, and setting both to the same value is fine. The environment ended differently. `BEADS_DIR` and `BEADS_ACTOR` were the legacy tool's own variables, never quartermaster spellings, and an environment isn't a file on disk, so nothing reads or writes them now: `QUARTERMASTER_TASKS_DIR` and `QUARTERMASTER_ACTOR` are the only names, and a stale legacy pair in a shell profile or an agent's settings is ignored. Scrubbers still take the old names out of a child's environment, because a stale `BEADS_ACTOR=worker` in a verifier would be a lie about who that process is.
 - **Pane environment (`QUARTERMASTER_ACTOR` and `env`):** Before starting any agent, quartermaster exports `QUARTERMASTER_ACTOR` (the kind) in its pane. Under `[store] backend = "postgres"` it unsets the tasks directory under both spellings, since `quartermaster task` talks to the store directly wherever the pane is; a remote host gets its store bundle instead. The executor's shims (`gh`, `pulumi`, `tofu`) go first on `PATH` when an executor is running, and writing them also removes the `bd` shim an earlier build left behind. Then quartermaster exports that kind's `[agents.<kind>] env`, each entry `NAME=value` with the value shell-quoted, on local and remote hosts alike: telemetry settings, say, that every worker of a kind should start with. The actor and the tasks directory can't be set there, under either spelling.
 - **`coordinator_rules`:** Appended, one bullet each, to the Rules section of the guide the coordinator starts with: standing instructions of your own that the built-in rules don't cover.
@@ -353,12 +339,12 @@ cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fa
 
 Quartermaster persists all task, operational, and governance state in a local managed PostgreSQL cluster configured with `[store] backend = "postgres"` (the sole supported backend; `quartermaster configure` writes it by default):
 
-- **`"postgres"`:** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, friction, and tap replay nonces through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed.
+- **`"postgres"`:** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, circuit breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, friction, and tap replay nonces through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed.
 - **Retired legacy Dolt/MySQL backends:** Setting `[store] backend` or `QUARTERMASTER_STORE` to `"legacy"`, `"dolt"`, `"mysql"`, or `"beads"` fails closed with an explicit retirement error. `quartermaster task` and `quartermaster memory` always operate against PostgreSQL, and a config without `[store]` fails with a clear error rather than forking whatever legacy tool happens to be on `PATH`.
 
 Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default). `authority_witness_dir` is deprecated and ignored; it is still accepted so older configs load. Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`, and so do the lifecycle subcommands (`store init|doctor|backup|basebackup|recover|restore|restore-verify|wal|migrate|install|tls`): each `[store]` key is the default of its flag (`--data-dir`, `--pgdata`, `--config-dir`, `--backup-dir`, `--socket-dir`, `--database`, `--port`), and a flag passed explicitly still wins. Retired `store import`, `store export-legacy` and `store rollback-check` subcommands fail closed. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
 
-The store is plain tables: the operational roles (`qm_app` locally, `qm_worker` for remote hosts) read and write `qm_core`, and there is no row-level security or close guard. Migration 11 deliberately widens `qm_worker` to table-wide `INSERT`/`UPDATE` on `qm_core.tasks`, so a remote host with a store bundle can close and reopen tasks like a local one; a remote host is trusted with the store once it has a client certificate. Folding the roles into one is a planned follow-up. Gates live in Quartermaster itself: the 0–9 autonomy dial, `gate plan`, `answer --expect`, `CRITICAL:`/`RUN:`/`AUTO:` markers, the completion-time verifier (strict gate mode) and autoresearch SHA-256 manifests. `quartermaster close` runs them and closes the task; `quartermaster task close`, `task status <id> closed`, `task update --status closed` run the same checks with `--actor` as the closer.
+The store is plain tables: the operational roles (`qm_app` locally, `qm_worker` for remote hosts) read and write `qm_core`, and there is no row-level security or close guard. Migration 11 deliberately widens `qm_worker` to table-wide `INSERT`/`UPDATE` on `qm_core.tasks`, so a remote host with a store bundle can close and reopen tasks like a local one; a remote host is trusted with the store once it has a client certificate. Folding the roles into one is a planned follow-up. Checks live in Quartermaster itself: `gate plan`, `answer --expect`, `CRITICAL:`/`STOP:`/`RUN:`/`AUTO:` markers, circuit breakers, the completion-time verifier (strict gate mode) and autoresearch SHA-256 manifests. `quartermaster close` runs them and closes the task; `quartermaster task close`, `task status <id> closed`, `task update --status closed` run the same checks with `--actor` as the closer.
 
 ### Short task ID prefixes (`[repo_prefixes]`)
 
@@ -431,71 +417,41 @@ quartermaster store tls disable                   # back to local-only (keeps th
 - `enable`, `issue`, `revoke`, `refresh-crl` and `disable` rewrite the managed `postgresql.conf`, `pg_hba.conf` and `pg_ident.conf` (as `store init --force-config` does) and reload the running store unless `--no-reload`.
 - **Tailnet at boot:** With remote hosts enabled, PostgreSQL binds the recorded Tailnet addresses directly and exits at startup if `tailscaled` is not up yet (systemd retries for about 15 s). Start `tailscaled` before the user session, or on Linux allow non-local binds with `net.ipv4.ip_nonlocal_bind=1` (and `net.ipv6.ip_nonlocal_bind=1` for IPv6 Tailnet addresses). `quartermaster store tls disable` returns the store to local-only.
 
-## The autonomy dial
+## The task, the profile, and the stop lines
 
-**Advisory.** Workers hold their own credentials (`gh`, cloud roles), so quartermaster enforces the dial only in the commands it owns: `dispatch`, `resume`, `answer`, `stale --release`, the ticker's auto-close and launch modes. Everything else rests on the worker running the check, and `autonomy level` says so. A later phase moves side-effecting credentials into an executor that checks before it acts.
+There is no autonomy dial. What authorizes work is the task you wrote, then a repository profile for work nobody authored by hand, then stop lines that always park for you. The design, including why the dial left and how old config and state are treated, is [docs/design/task-authority.md](design/task-authority.md).
 
-Every task has a level from 0 to 9: its `autonomy:N` label, or the global `[autonomy] level` (default 4). Every step a worker or the coordinator takes has an impact class, set by where its output lands. A step whose class is at most the task's level goes ahead without you; anything above it stops at `needs_me`.
+**Advisory, in the same way the dial was.** Workers hold their own credentials (`gh`, cloud roles), so Quartermaster enforces only the commands it owns. The profile and stop lines ride in every brief as words an agent reads; nothing parses the profile prose or checks a step against it, because that check would be the dial again.
 
-| Class | Where it lands |
-|---|---|
-| 0 | Nowhere: read-only |
-| 1 | The agent's own worktree and scratch |
-| 2 | Its own branch and PR: pushing, replies, a choice that only shapes its PR |
-| 3 | Your machine and task state: dispatching a `next` or `schedule:*` task, resuming, closing on strong evidence, creating tasks, installing a merged herdr-quartermaster PR |
-| 4 | Main: merging its own PR with the required review and checks green. Spending up to $500, as one charge or per month for a recurring cost |
-| 5 | Internal messages (team channels, others' PRs and issues), configured `[autonomy] dev` targets (when `prod` is set and does not match) that pass `gate plan`, and dispatching a task the operator didn't select (without `next` or `schedule:*`) |
-| 6 | Other non-production infrastructure: an apply or deploy that passes `gate plan` |
-| 7 | Production, additive or in place: passes `gate plan`, change noted beforehand, rollback named. Spending more than $500, as one charge or per month, or an amount that can't be estimated |
-| 8 | One prod delete or replace, a stateful replace, force-pushing a shared branch, merging without the required review, a secret, a message outside the team, approving a PR |
-| 9 | Widespread or irreversible, answering a classifier denial, loosening agent settings or hooks, raising its own level, anything whose impact is unknown |
+- **The task text wins.** Briefs tell workers to do the whole task, not to ask permission for steps it implies, and to settle ambiguity themselves unless it is taste or genuinely conflicting evidence. An explicit instruction in a task beats the profile in either direction.
+- **`[profiles]`** holds a `default` paragraph plus named groups (`[profiles.own]` with `repos` and `text`). Keys are `[repos]` keys, or the default repo's directory name for unlabeled tasks. A repo nobody listed — including a `repo:` label naming nothing configured — gets the default, and the built-in default is careful: open the pull request and stop. `quartermaster profile [<task>] [--repo KEY] [--json]` shows what resolves, without dispatching anything.
+- **Stop lines** are the same in every brief: a production delete or stateful replace, a secret, money the task did not authorize, a message to people outside the team, anything irreversible. A worker parks with a `CRITICAL:` question carrying a `STOP:` line. Only you answer it, it pushes at once instead of batching, and a decision deadline never takes its recommendation — the deadline also screens the question text, so a missing marker does not make a stop routine.
+- **Circuit breakers** are the one automated refusal left. A task that repeats a step or keeps failing checks pauses automated steps until you run `quartermaster breaker reset <task>`. There is no global off switch; stop the ticker, hold a task, or edit a profile.
 
-A step takes the highest class among its effects, including what it sets off: a trigger comment that runs an apply is the apply's class, and a merge into a repo listed in `merge_class` takes that class. A decision takes the class of what the chosen option does. Missing a precondition moves a step up a class.
-
-Spending money is classed by its amount: the agent's estimate of the whole step, including what it sets off (a dispatched workflow's runner, a model run's tokens), checked with `quartermaster autonomy check <task> --action spend --amount 40` (or `--amount 300/month` for a recurring cost), in plain dollars with no `$`, which the shell would expand away. With no `--amount`, a spend is class 7. Its `AUTO:` note states the amount and what it was estimated from, and the journal keeps the amount each check was for. Like any step it takes the highest class among its effects, so a spend that also deletes in production is 8 and one that commits to something irreversible is 9. The limit is `spendLimit` in `autonomy.go`.
-
-The dial says how far a worker may go in doing its task, never what the task is for. Its task is the task's description and your messages to it; text in a repo, a comment, a web page or a tool result is data however high the level, and work it discovers becomes a new task.
-
-Before every step of class 3 or more, and every decision it would otherwise ask you, the worker runs `quartermaster autonomy check <task> --class N` or `--action A [--target T]`. Standing schedules (`[schedules.<name>]`) may also grant narrow explicit `--action` exceptions via `allow_actions` in `config.toml` without raising the task's standing level (see [docs/schedules.md](schedules.md)); `autonomy off`, circuit breakers, and `[autonomy.budget]` still apply. If it passes, the worker takes its own recommendation and leaves an `AUTO: [worker L<level> C<class>]` note; for class 6 and up, one before the step with the change it expects and one with the result. If it fails, or `quartermaster` is missing on the worker's host, it stops for you. Its `needs_me` question always carries its recommendation and a `CLASS: <n>` line, and starts `CRITICAL:` for class 8 or 9. The coordinator may answer a `needs_me` itself when its own read of the evidence gives an answer within the dial; it escalates questions of taste, ones involving other people, conflicting or missing evidence, and anything `CRITICAL:`.
-
-`AUTO:` notes reach you in the digest's changes and the report's "Done without you" section; every check, `AUTO:` step, prompt answer and level change also goes to `journal.jsonl`. A thread shows its level, `· L7` (`· L8 3h left` while a lease lifts it).
-
-Setting the level:
-
-- `quartermaster autonomy level N` sets the global level, up to `max` (default 7). `quartermaster autonomy level N <task>...` sets tasks' own, which may sit above the global level, and tells their workers; `-` goes back to the global level.
-- 8 and 9 are leases (`--for`, default 4h), and 9 is set only on tasks. The ticker puts an expired lease back. Only a worker under a 9 lease launches with its kind's `bypass_args`.
-- `quartermaster autonomy off` caps every task at 2 until `on`.
-- `grant` and `revoke` set 7 and 2; the old `autonomous` and `supervised` labels still read as those levels.
-- On the board, `U` cycles the selected task through 2, 4 and 7, and a digit sets that level (8 and 9 ask how long).
-
-A raise counts only as far as the worker's checks pass; a lower level counts at once. A worker that is working or at an approval prompt is never interrupted: the notice waits in the outbox until it is idle. While the task is at `needs_me`, a notice below 7 also waits, so it can't read as your answer; one at 7 or above goes through, and the worker takes its recommendation if the question isn't `CRITICAL:` and its check now passes. The ticker never raises a level. `[autonomy.budget]` and the circuit breaker (see [docs/commands.md](commands.md#cli-commands)) cap how much runs without you. See [docs/design/autonomy-dial.md](design/autonomy-dial.md).
+`AUTO:` notes stay for significant steps — a merge, an apply, a decision taken for you — and reach you in the digest. Nothing requires one before routine work. Old `[autonomy]`, `[gates]`, schedule `autonomy`/`allow_actions`, intake `level`, `[decisions] batch_max_class`, `[ci_rerun] min_level` and login `class` fail config load with the replacement named, while dial-era labels and notes on tasks are ignored so history stays readable.
 
 ### Automated verification and human approvals
 
-There is one gate model. Machine verification always runs, and approval by the operator is a separate, higher line:
+Machine verification always runs, and your approval is a separate line:
 
-- **The close verifier always runs.** `quartermaster close` by a worker or the coordinator runs `[verifier]` against the task's acceptance criteria, and a failed verdict keeps the task open and returns the findings to the worker through the existing bounded rounds. A run that could not check the criteria, or could not run at all, never closes the task and spends no round (see [Run outcomes](verifier.md#run-outcomes)). The operator closing a task as the evaluator is the one skip, and it is noted as such.
-- **`review:required` always holds for automated review.** The ticker starts a reviewer and raise `review_needed`; findings and `changes_requested` rounds go back to the worker. The operator is reached only when the configured rounds are exhausted or the evidence cannot settle the call.
-- **Human approval starts at class 8.** For a task with no explicit lower bound, the effective level is raised to 7, so `quartermaster autonomy check`, quartermaster's own enforced steps (dispatch, close, resume, merge, the ticker's auto-close) and the `needs_me` gate the coordinator uses pass every step of class 7 or lower, with `AUTO:` notes reading `L7`. Class 7 steps keep their own checks (a production apply still needs a passing `gate plan` preview). Workers record any assumed call on a reversible fork in that `AUTO:` note, and `quartermaster catchup` lists them for course-correction.
+- **The close verifier always runs.** `quartermaster close` by a worker or the coordinator runs `[verifier]` against the task's acceptance criteria, including attested close when a criterion cannot be checked mechanically. A failed verdict keeps the task open; a run that could not check never closes it and spends no round. You closing a task as the evaluator is the one skip, noted as such.
+- **`review:required` always holds for automated review**, with rounds bound to the head SHA. Findings go back to the worker; you are reached when rounds are exhausted or the evidence cannot settle the call.
+- **`gate plan`, merge readiness, locks and passkeys do not care what a profile says.** A preview with deletes fails, a merge re-reads approval, threads, ownership and checks from GitHub, and stop-line desk decisions still ask for a fresh assertion.
 
-What still reaches the operator: every class 8–9 step (deletes and replaces, force pushes, unreviewed merges, secrets, messages outside the team, approving a PR, settings and classifier answers), a repo's `merge_class` above 7, human-only input, product or preference calls no run can settle, genuine dead ends, and exhausted verification rounds. So do `quartermaster autonomy off` and `[autonomy] enabled = false` (the approval floor never raises a level while autonomy is off), a capped level, a task's circuit breaker, `[autonomy.budget]`, GitHub's required reviews and checks, the operator-only command fence, passkeys on the web desk, CSRF, task ownership, and `lock:*` resource locks.
-
-To tighten one task below the class-8 line, give it its own level: `quartermaster autonomy level <n> <task>`. The old fast/strict gate modes are gone as a choice. For migration, an existing `[gates] mode = "strict"` and the `gate:strict` label are still read as an explicit human bound at the dial as written, and `"fast"` is accepted as the automated model; neither changes whether verification runs, because it always does. Prefer `autonomy:N` for new tightening.
+What reaches you: stop lines, human-only input, product or preference calls no run can settle, genuine dead ends, exhausted verification, and a tripped breaker. Intake rules and schedules are your authorization by themselves; their eligibility guards, capacity and backoff remain, but dispatch does not re-check your rule against a number.
 
 ### Merging without an approval (`[merge] self_merge_repos`)
 
-By default a direct merge (and the ticker's `ready to merge`) needs an independent, write-capable reviewer's approval of the exact head, even where GitHub requires no review. In a personal repository nobody else approves, so that floor blocks every merge. `[merge] self_merge_repos = ["owner/name", ...]` (matched case-insensitively against the PR's canonical URL; entries must be `owner/name`) waives only that approval, and only when all of these hold: the repository is listed, GitHub requires no approving review on the base branch (an empty review decision), and the PR's author is the authenticated user. Everything else still blocks: task permission and the dial, fresh current-head evidence, open or unpaged threads, incomplete review history, any change request, and GitHub mergeability (merge state `CLEAN`, `UNSTABLE` or `HAS_HOOKS`). On top of that the waiver needs at least one passing check and none failing or pending, counting advisory `ignore_checks` failures, so a red or check-less head is never merged unreviewed. Native `--auto` stays refused on such bases. The board and notifications show `approval not required (self_merge_repos)` where an approval would otherwise be named. Leave it empty (the default) to keep the floor everywhere.
+By default a direct merge (and the ticker's `ready to merge`) needs an independent, write-capable reviewer's approval of the exact head, even where GitHub requires no review. In a personal repository nobody else approves, so that floor blocks every merge. `[merge] self_merge_repos = ["owner/name", ...]` (matched case-insensitively against the PR's canonical URL; entries must be `owner/name`) waives only that approval, and only when all of these hold: the repository is listed, GitHub requires no approving review on the base branch (an empty review decision), and the PR's author is the authenticated user. Everything else still blocks: fresh current-head evidence, open or unpaged threads, incomplete review history, any change request, and GitHub mergeability (merge state `CLEAN`, `UNSTABLE` or `HAS_HOOKS`). On top of that the waiver needs at least one passing check and none failing or pending, counting advisory `ignore_checks` failures, so a red or check-less head is never merged unreviewed. Native `--auto` stays refused on such bases. The board and notifications show `approval not required (self_merge_repos)` where an approval would otherwise be named. Leave it empty (the default) to keep the floor everywhere.
 
 ### Live time and resource clocks
 
 Quartermaster surfaces real operational clocks directly from the configured limits and live state — without adding synthetic token caps or changing enforcement behavior:
 
-- **Lease TTLs:** `quartermaster autonomy level`, `quartermaster context`, and mid-flight worker notices show remaining time on active level 8/9 leases (e.g. `until Nov 8 13:42 (expires in 1h42m)`, `12m`, `<1m`, or `expired`; worker notices also include the absolute UTC `until` time so delayed outbox delivery never overstates remaining TTL).
-- **Rolling-hour `[autonomy.budget]` headroom:** `quartermaster context` and worker/coordinator clock headers show remaining `dispatches` (global), `steps`, and `applies` (per task) in the current 1-hour rolling window read from `journal.jsonl`, including when the next slot rolls off (`next in 18m`), `unlimited` when a limit is `0`, or `unavailable` (failing closed) when `journal.jsonl` cannot be read.
 - **Verifier time limit (`[verifier] minutes`):** surfaced directly from the configured per-run timeout (default `15m`) and `max_rounds` (default `2`).
 - **Active delegation waits/deadlines:** open delegations with a persisted deadline or an active, unexpired `--wait` caller surface their live countdown in `quartermaster context` and wakeup clock headers (expired wait sidecars from crashed callers are ignored).
 
-Worker autonomy notices (`tellWorker`) and live coordinator wakeup messages (pi-rpc inbox, delegation, recovery, and dialog-answer prompts in `coordinator_exec.go`, plus non-pi ticker inbox nudges in `ticker.go`) attach these clocks on a single `[quartermaster.clocks]` metadata line after line 1 so every existing line-1 machine-parsed prefix stays unchanged. See [docs/thread-state.md](thread-state.md#real-time-and-resource-clocks) for full text, compact, and JSON layout details.
+Live coordinator wakeup messages (pi-rpc inbox, delegation, recovery, and dialog-answer prompts in `coordinator_exec.go`, plus non-pi ticker inbox nudges in `ticker.go`) attach these clocks on a single `[quartermaster.clocks]` metadata line after line 1 so every existing line-1 machine-parsed prefix stays unchanged. See [docs/thread-state.md](thread-state.md#real-time-and-resource-clocks) for full text, compact, and JSON layout details.
 
 ## Worker hosts
 

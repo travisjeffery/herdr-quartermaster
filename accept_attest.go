@@ -198,7 +198,7 @@ func handUnverifiableToCoordinator(cfg Config, env closeEnv, b Task, attempts []
 	// refused by a hand-off nobody heard about.
 	if env.event != nil {
 		ev := Event{Task: b.ID, Kind: EventVerifyUnverifiable, At: now, Summary: fmt.Sprintf(
-			"%s: the close verifier could not check %d criteria (policy-blocked, none failed on live evidence); the close is yours. Check each from live evidence within the dial, never from the worker's summary, and close with %s, or set needs_me with a question:\n%s",
+			"%s: the close verifier could not check %d criteria (policy-blocked, none failed on live evidence); the close is yours. Check each from live evidence, never from the worker's summary, and close with %s, or set needs_me with a question:\n%s",
 			b.ID, len(blocked), attestCommand(b.ID), blockedLines(blocked))}
 		if err := env.event(ev); err != nil {
 			return fmt.Errorf("%w: handing the close to the coordinator: %w", errVerifyUnverifiable, err)
@@ -291,7 +291,7 @@ func matchAttestation(a attestation, blocked []blockedCriterion) ([]attestedCrit
 
 // attestedClose is `quartermaster close <task> --by coordinator --attest
 // <file|->`. Each guard below refuses with its reason and changes nothing;
-// the dial is checked last, since a passing check is journaled.
+// the breaker is checked last, since a passing check is journaled.
 func attestedClose(cfg Config, env closeEnv, getenv func(string) string, id, reason, by string, data []byte, w io.Writer) error {
 	refuse := func(format string, args ...any) error {
 		return fmt.Errorf("%w: %s", errAttestRefused, fmt.Sprintf(format, args...))
@@ -375,8 +375,7 @@ func attestedClose(cfg Config, env closeEnv, getenv func(string) string, id, rea
 			return err
 		}
 	}
-	// 5. The dial: a close is class 3, under the same check, budget and
-	// breaker as every other coordinator step.
+	// 5. The breaker, as for every other automated step.
 	prefix, err := env.enforce(b, by)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errAttestRefused, err)
@@ -425,11 +424,11 @@ func isAttestedCloseNote(note string) bool {
 }
 
 // attestedCloseLine is an attested close as its own kind in the digest,
-// report and catch-up: "<task> C3 closed on attestation by <actor>: <what>".
+// report and catch-up: "<task> closed on attestation by <actor>: <what>".
 func attestedCloseLine(s autoStep) (string, bool) {
 	if !isAttestedCloseNote(s.Note) {
 		return "", false
 	}
 	_, detail, _ := strings.Cut(s.Note, " — ")
-	return fmt.Sprintf("%s C%d closed on attestation by %s: %s", s.Task, autoClass(s.Note), autoActor(s.Note), oneLine(detail)), true
+	return fmt.Sprintf("%s closed on attestation by %s: %s", s.Task, autoActor(s.Note), oneLine(detail)), true
 }

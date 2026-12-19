@@ -657,10 +657,9 @@ func TestCoordinatorGuideDocumentsReadyForReviewAndBump(t *testing.T) {
 		"ready_for_review",
 		"review_bump",
 		"review_bump_hours",
-		"--action post",
-		"class 5",
+		"follows the repository profile",
 		"team review channel",
-		"AUTO: [coordinator L<n> C5]",
+		"AUTO: [coordinator] posted PR",
 	} {
 		if !strings.Contains(g, want) {
 			t.Errorf("coordinatorGuide missing %q", want)

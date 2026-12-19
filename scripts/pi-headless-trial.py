@@ -101,7 +101,7 @@ pi = subprocess.run(["which", options.pi], text=True, capture_output=True, check
 common = ["--offline", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates", "--thinking", "off"]
 (root / "config/config.toml").write_text(
     f'repo = {json.dumps(str(root / "repo"))}\ntasks_dir = {json.dumps(env["QUARTERMASTER_TASKS_DIR"])}\nbase_branch = "main"\n'
-    '[autonomy]\nlevel = 4\nmax = 4\n[headless]\npoll_seconds = 1\nbackoff_seconds = 1\nmodel_seconds = 10\nstall_seconds = 5\nfollow_seconds = 5\n'
+    '[headless]\npoll_seconds = 1\nbackoff_seconds = 1\nmodel_seconds = 10\nstall_seconds = 5\nfollow_seconds = 5\n'
     '[agents.pi]\nargs = ' + json.dumps(common + ["--model", "fixture/worker", "--tools", "fixture_install", "-e", str(source / "testdata/pi-headless-worker.ts")]) +
     '\ncoordinator_args = ' + json.dumps(common + ["--model", "fixture/consumer"]) + '\n')
 qm = root / "bin/quartermaster"

@@ -477,7 +477,6 @@ func TestMCPProtocolVsDomainErrorsAndMatchingTextContent(t *testing.T) {
 			name: "nested spoofed actor inside qm_ask option",
 			req: mcpTestCallReq(t, 10, mcpProtocolVersion, "qm_ask", map[string]any{
 				"question": "Q?",
-				"class":    5,
 				"options": []any{
 					map[string]any{"label": "Yes", "actor": "operator"},
 					map[string]any{"label": "No"},
@@ -1490,8 +1489,6 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 	cardJSON := `{
 		"question": "Approve staging deployment of service-api?",
 		"details": "All checks passed on head 7c9e2a1f.",
-		"class": 6,
-		"class_reason": "non-prod infrastructure apply",
 		"recommendation": {"option": 1, "rationale": "preview matches expectation"},
 		"options": [
 			{"label": "Approve apply", "description": "Proceed with staged rollout"},
@@ -1530,11 +1527,9 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 	})
 
 	askArgs := map[string]any{
-		"v":            1,
-		"question":     "Approve staging deployment of service-api?",
-		"details":      "All checks passed on head 7c9e2a1f.",
-		"class":        6,
-		"class_reason": "non-prod infrastructure apply",
+		"v":        1,
+		"question": "Approve staging deployment of service-api?",
+		"details":  "All checks passed on head 7c9e2a1f.",
 		"recommendation": map[string]any{
 			"option":    1,
 			"rationale": "preview matches expectation",
@@ -1624,7 +1619,6 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 		badEvArgs := map[string]any{
 			"v":        1,
 			"question": "Check link?",
-			"class":    5,
 			"options":  []any{map[string]any{"label": "Yes"}, map[string]any{"label": "No"}},
 			"evidence": map[string]any{"links": []any{map[string]any{"label": "bad", "url": badURL}}},
 		}
@@ -1639,7 +1633,6 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 		"v":        1,
 		"bead":     "work-0143",
 		"question": "Foreign ask?",
-		"class":    5,
 		"options":  []any{map[string]any{"label": "Yes"}, map[string]any{"label": "No"}},
 	}
 	crossResp := mcpRoundTrip(t, srv, mcpTestCallReq(t, "ask-cross", mcpProtocolVersion, "qm_ask", crossAskArgs))
@@ -1659,7 +1652,6 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 	coordNoTask := mcpRoundTrip(t, coordSrv, mcpTestCallReq(t, "ask-c1", mcpProtocolVersion, "qm_ask", map[string]any{
 		"v":        1,
 		"question": "Missing task?",
-		"class":    5,
 		"options":  []any{map[string]any{"label": "Yes"}, map[string]any{"label": "No"}},
 	}))
 	if coordNoTask.Error == nil || coordNoTask.Error.Code != mcpErrInvalidParams {
@@ -1677,7 +1669,6 @@ func TestMCPAskGoldenParityAndSafeInboxURL(t *testing.T) {
 		"v":        1,
 		"bead":     "work-0145",
 		"question": "Ask closed task?",
-		"class":    5,
 		"options":  []any{map[string]any{"label": "Yes"}, map[string]any{"label": "No"}},
 	}))
 	if errEnv := mcpDecodeDomainError(t, closedAsk); errEnv.Error.Code != qmpInvalidRequest {

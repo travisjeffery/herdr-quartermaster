@@ -380,7 +380,7 @@ func resumeOneWithBackend(cfg Config, h Herdr, r Resumable, kindFlag, backend st
 			return "", fmt.Errorf("autoresearch manifest for %s: %w", id, err)
 		}
 	}
-	args := cfg.workerArgs(kind, cfg.launchBypass(r.Task, localHost), role, resumeArgs[kind]...)
+	args := cfg.workerArgs(kind, role, resumeArgs[kind]...)
 	if kind == "pi" {
 		var err error
 		if args, err = cfg.piLaunchForRoleWithSkills(localHost, args, "worker", id, []string{arExt.Path}, []string{arExt.SkillsDir}); err != nil {

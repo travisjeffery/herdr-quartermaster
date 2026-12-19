@@ -105,7 +105,7 @@ func parseBoardRun(notes string, lines []string) boardRun {
 		end = start
 	}
 	for i, l := range lines[:end] {
-		if i == run || isClassLine(l) || isNonAnswerHousekeepingNote(l) {
+		if i == run || isMarkerLine(l) || isNonAnswerHousekeepingNote(l) {
 			continue
 		}
 		// A labelled explanation may discuss options or questions without

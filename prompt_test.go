@@ -450,7 +450,6 @@ type fakePane struct {
 	screens []string
 	sent    [][]string
 	notes   []string
-	level   int
 }
 
 func (f *fakePane) env() promptEnv {
@@ -469,7 +468,6 @@ func (f *fakePane) env() promptEnv {
 		},
 		note:  func(id, text string) error { f.notes = append(f.notes, text); return nil },
 		sleep: func(time.Duration) {},
-		level: func(string) (int, string) { return f.level, "" },
 	}
 }
 
@@ -477,7 +475,7 @@ func TestAnswerPrompt(t *testing.T) {
 	bash := screen(t, "claude-bash-4.txt")
 	p, _ := parsePrompt(bash)
 	f := &fakePane{screens: []string{bash, screen(t, "claude-idle.txt")}}
-	msg, err := answerPrompt(f.env(), "backend-ab12", "1", p.Hash, "TJ", -1)
+	msg, err := answerPrompt(f.env(), "backend-ab12", "1", p.Hash, "TJ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +498,7 @@ func TestAnswerPromptMuse(t *testing.T) {
 		t.Fatal("no prompt found")
 	}
 	f := &fakePane{screens: []string{bash, screen(t, "muse-idle.txt")}}
-	msg, err := answerPrompt(f.env(), "backend-ab12", "1", p.Hash, "TJ", -1)
+	msg, err := answerPrompt(f.env(), "backend-ab12", "1", p.Hash, "TJ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +513,7 @@ func TestAnswerPromptMuse(t *testing.T) {
 	}
 	// The usual refusal: a hash read from an earlier (different) prompt.
 	stale := &fakePane{screens: []string{screen(t, "muse-bash-2.txt")}}
-	if _, err := answerPrompt(stale.env(), "backend-ab12", "1", p.Hash, "TJ", -1); err == nil || !strings.Contains(err.Error(), "the prompt changed") {
+	if _, err := answerPrompt(stale.env(), "backend-ab12", "1", p.Hash, "TJ"); err == nil || !strings.Contains(err.Error(), "the prompt changed") {
 		t.Fatalf("stale hash: err = %v", err)
 	}
 	if len(stale.sent) != 0 || len(stale.notes) != 0 {
@@ -530,7 +528,7 @@ func TestAnswerPromptAgy(t *testing.T) {
 		t.Fatal("no prompt found")
 	}
 	f := &fakePane{screens: []string{mcp, screen(t, "agy-idle.txt")}}
-	msg, err := answerPrompt(f.env(), "backend-ab12", "4", p.Hash, "TJ", -1)
+	msg, err := answerPrompt(f.env(), "backend-ab12", "4", p.Hash, "TJ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,13 +542,13 @@ func TestAnswerPromptAgy(t *testing.T) {
 	if !slices.Equal(f.notes, []string{want}) {
 		t.Errorf("notes = %q", f.notes)
 	}
-	// The coordinator allows once within the level, never always.
+	// The coordinator allows once, never always.
 	for _, c := range []struct {
 		choice string
 		ok     bool
 	}{{"1", true}, {"2", false}, {"3", false}, {"5", false}} {
-		f := &fakePane{screens: []string{mcp, screen(t, "agy-working.txt")}, level: 7}
-		_, err := answerPrompt(f.env(), "backend-ab12", c.choice, p.Hash, "coordinator", 2)
+		f := &fakePane{screens: []string{mcp, screen(t, "agy-working.txt")}}
+		_, err := answerPrompt(f.env(), "backend-ab12", c.choice, p.Hash, "coordinator")
 		if c.ok != (err == nil) || c.ok != (len(f.sent) == 1) {
 			t.Errorf("coordinator answering %s: err = %v, sent %q", c.choice, err, f.sent)
 		}
@@ -560,7 +558,7 @@ func TestAnswerPromptAgy(t *testing.T) {
 func TestAnswerPromptRefusesChangedPrompt(t *testing.T) {
 	bash, _ := parsePrompt(screen(t, "claude-bash-4.txt"))
 	f := &fakePane{screens: []string{screen(t, "claude-write-3.txt")}}
-	_, err := answerPrompt(f.env(), "backend-ab12", "1", bash.Hash, "coordinator", 9)
+	_, err := answerPrompt(f.env(), "backend-ab12", "1", bash.Hash, "coordinator")
 	if err == nil || !strings.Contains(err.Error(), "the prompt changed") {
 		t.Fatalf("err = %v", err)
 	}
@@ -571,11 +569,11 @@ func TestAnswerPromptRefusesChangedPrompt(t *testing.T) {
 
 func TestAnswerPromptGone(t *testing.T) {
 	f := &fakePane{screens: []string{screen(t, "claude-idle.txt")}}
-	_, err := answerPrompt(f.env(), "backend-ab12", "1", "abcd1234", "coordinator", 9)
+	_, err := answerPrompt(f.env(), "backend-ab12", "1", "abcd1234", "coordinator")
 	if !errors.Is(err, errNoPrompt) || len(f.sent) != 0 {
 		t.Fatalf("err = %v, sent %q", err, f.sent)
 	}
-	if _, err := answerPrompt(f.env(), "backend-ab12", "1", "", "coordinator", 9); err == nil || !strings.Contains(err.Error(), "--expect") {
+	if _, err := answerPrompt(f.env(), "backend-ab12", "1", "", "coordinator"); err == nil || !strings.Contains(err.Error(), "--expect") {
 		t.Errorf("no --expect: err = %v", err)
 	}
 }
@@ -583,8 +581,8 @@ func TestAnswerPromptGone(t *testing.T) {
 func TestAnswerPromptStillShowing(t *testing.T) {
 	bash := screen(t, "claude-bash-4.txt")
 	p, _ := parsePrompt(bash)
-	f := &fakePane{screens: []string{bash}, level: 9}
-	_, err := answerPrompt(f.env(), "backend-ab12", "no", p.Hash, "coordinator", 9)
+	f := &fakePane{screens: []string{bash}}
+	_, err := answerPrompt(f.env(), "backend-ab12", "no", p.Hash, "coordinator")
 	if err == nil || !strings.Contains(err.Error(), "still showing") {
 		t.Fatalf("err = %v", err)
 	}
@@ -636,33 +634,29 @@ func TestBlockedPromptReachesInboxOncePerPrompt(t *testing.T) {
 	}
 }
 
-// The coordinator answers only within the task's level, by the class of what
-// the answer releases; classifier denials, standing options and answers it
-// didn't classify are 9.
-func TestAnswerPromptEnforcesLevel(t *testing.T) {
+// Anyone other than the operator answers a routine prompt. A classifier
+// denial, a standing permission, and a mode switch stay with the operator,
+// and choosing the refusing option is always allowed.
+func TestAnswerPromptStopLines(t *testing.T) {
 	bash := screen(t, "claude-bash-4.txt")
 	deny := screen(t, "claude-autodeny.txt")
 	idle := screen(t, "claude-idle.txt")
 	for _, c := range []struct {
 		name, screen, choice, by string
-		class, level             int
 		want                     string // note prefix; "" = refused
 	}{
-		{"within level", bash, "1", "coordinator", 2, 4, "AUTO: [coordinator L4 C2] PROMPT ANSWERED: 1 Yes"},
-		{"above level", bash, "1", "coordinator", 5, 4, ""},
-		{"unclassified", bash, "1", "coordinator", -1, 7, ""},
-		{"don't ask again", bash, "2", "coordinator", 2, 7, ""},
-		{"mode switch", bash, "3", "coordinator", 2, 7, ""},
-		{"classifier denial", deny, "1", "coordinator", 1, 7, ""},
-		{"classifier denial at 9", deny, "1", "coordinator", 1, 9, "AUTO: [coordinator L9 C9]"},
-		{"TJ", deny, "2", "TJ", -1, 0, "PROMPT ANSWERED: 2 Yes, and don't ask"},
+		{"routine", bash, "1", "coordinator", "AUTO: [coordinator] PROMPT ANSWERED: 1 Yes"},
+		{"don't ask again", bash, "2", "coordinator", ""},
+		{"mode switch", bash, "3", "coordinator", ""},
+		{"classifier denial", deny, "1", "coordinator", ""},
+		{"TJ", deny, "2", "TJ", "PROMPT ANSWERED: 2 Yes, and don't ask"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p, _ := parsePrompt(c.screen)
-			f := &fakePane{screens: []string{c.screen, idle}, level: c.level}
-			_, err := answerPrompt(f.env(), "backend-ab12", c.choice, p.Hash, c.by, c.class)
+			f := &fakePane{screens: []string{c.screen, idle}}
+			_, err := answerPrompt(f.env(), "backend-ab12", c.choice, p.Hash, c.by)
 			if c.want == "" {
-				if !errors.Is(err, errNotAutonomous) || len(f.sent) != 0 || len(f.notes) != 0 {
+				if err == nil || !strings.Contains(err.Error(), "stays with") || len(f.sent) != 0 || len(f.notes) != 0 {
 					t.Fatalf("err = %v, sent %q, notes %q; want a refusal", err, f.sent, f.notes)
 				}
 				return

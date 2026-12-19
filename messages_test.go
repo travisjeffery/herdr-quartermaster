@@ -87,7 +87,7 @@ func newMsgFixture(t *testing.T) *msgFixture {
 			if f.enforceErr != nil {
 				return "", f.enforceErr
 			}
-			return "AUTO: [" + by + " L3 C3]", nil
+			return "AUTO: [" + by + "]", nil
 		},
 		note: func(id, text string) error {
 			f.notes = append(f.notes, id+" "+text)
@@ -527,7 +527,7 @@ func TestMessageDeadlineKeyAndRefusals(t *testing.T) {
 }
 
 // interrupt steers a native-RPC worker's running turn only when the
-// sender passes the steer autonomy check; otherwise the message goes
+// sender passes the breaker check; otherwise the message goes
 // next_turn and tell says why. So does one to a control-socket worker whose
 // extension predates steering (picontrol_test.go has the rest).
 func TestMessageDeadlineInterrupt(t *testing.T) {
@@ -539,13 +539,13 @@ func TestMessageDeadlineInterrupt(t *testing.T) {
 	t.Run("check fails, held", func(t *testing.T) {
 		f := newMsgFixture(t)
 		w := busy(f)
-		f.enforceErr = fmt.Errorf("%w: steer (class 3) is above b-1's level 2", errNotAutonomous)
+		f.enforceErr = fmt.Errorf("%w: automated steps on b-1 are paused (3 failed steers in 10m)", errBreaker)
 		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
 		if err != nil {
 			t.Fatal(err)
 		}
 		first, second, _ := strings.Cut(out, "\n")
-		if !strings.HasPrefix(first, "not interrupting: the steer autonomy check (quartermaster autonomy check b-1 --action steer) did not pass for coordinator: not autonomous") ||
+		if !strings.HasPrefix(first, "not interrupting: the steer check did not pass for b-1: circuit breaker") ||
 			!strings.HasSuffix(first, "; it goes next_turn instead") || !strings.HasPrefix(second, "held: b-1 has been working for 41m; msg-") {
 			t.Fatalf("tell printed %q", out)
 		}
@@ -583,7 +583,7 @@ func TestMessageDeadlineInterrupt(t *testing.T) {
 		if m.State != messageDelivered || m.Transport != messageViaSteer || m.Degraded != "" {
 			t.Fatalf("record = %+v", m)
 		}
-		if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [coordinator L3 C3] pi-rpc steer attempt "+m.ID+" by coordinator") {
+		if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [coordinator] pi-rpc steer attempt "+m.ID+" by coordinator") {
 			t.Fatalf("notes = %q", f.notes)
 		}
 	})
@@ -591,7 +591,7 @@ func TestMessageDeadlineInterrupt(t *testing.T) {
 	t.Run("check fails, no deadline", func(t *testing.T) {
 		f := newMsgFixture(t)
 		w := busy(f)
-		f.enforceErr = errNotAutonomous
+		f.enforceErr = errBreaker
 		out, err := f.tell(messageSendOpts{Urgency: messageInterrupt})
 		if err != nil || !strings.HasPrefix(out, "not interrupting: ") || !strings.Contains(out, "\ndelivered msg-") || !strings.Contains(out, "over native pi RPC; request msg-") || !strings.HasSuffix(out, ", queued behind its running turn\n") {
 			t.Fatalf("tell: %q, %v", out, err)

@@ -283,16 +283,8 @@ func TestPiCoordinatorWakeupHeaderClocks(t *testing.T) {
 			WakeState: "ready",
 		}
 	})
-	ticker.cfg.Autonomy.Budget = BudgetConfig{Steps: 30, Applies: 3, Dispatches: 5}
 	ticker.cfg.Verifier.Minutes = 18
 
-	if err := saveAutonomy(autonomyState{
-		Leases: map[string]autonomyLease{
-			"task-1": {Level: 8, Until: now.Add(1*time.Hour + 42*time.Minute)},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -306,26 +298,20 @@ func TestPiCoordinatorWakeupHeaderClocks(t *testing.T) {
 	}
 
 	st := TickerState{}
-	loadsBefore := autonomyLoadCount.Load()
 	got := ticker.nudgePiCoordinator(&st, coord, now)
 	if got == nil {
 		t.Fatal("nudgePiCoordinator returned nil")
 	}
 	// Preserve the no-arbitrary-text security invariant on the inbox socket and
-	// avoid wasted per-tick clock/autonomy disk scans during inbox nudges/polls.
+	//
 	if seenReq.Op != "inbox" || seenReq.Text != "" {
 		t.Fatalf("inbox socket request violated watermark-only invariant: %+v", seenReq)
-	}
-	if delta := autonomyLoadCount.Load() - loadsBefore; delta != 0 {
-		t.Fatalf("nudgePiCoordinator triggered %d loadAutonomy calls, want 0", delta)
 	}
 
 	clocksLine := coordinatorWakeupClocksHeader(ticker.cfg, now)
 	for _, want := range []string{
 		clocksHeaderTag + " ",
-		"lease L8 task-1 expires in 1h42m",
 		"delegation " + dlg.ID + " (task-1) deadline 9m",
-		"dispatches 4/5 left/hr (next in 50m)",
 		"verifier 18m/run",
 	} {
 		if !strings.Contains(clocksLine, want) {

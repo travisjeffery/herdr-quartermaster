@@ -167,8 +167,7 @@ func rpcSteerNote(auto, request, by, text string) string {
 // rpcSteerMessage routes a message sent with urgency interrupt
 // (messages.go): it steers the native-RPC worker's running turn with text
 // only when the worker is running a turn it can be steered in, its task is
-// in_progress, and by passes the steer autonomy check (class 3, the check
-// rpc steer runs). Otherwise it sends nothing and returns why, and the
+// in_progress, and by passes the steer breaker check (the check rpc steer runs). Otherwise it sends nothing and returns why, and the
 // caller delivers the message next_turn instead. st is the worker's status
 // as just read, nil when its supervisor did not answer. The steer goes out
 // under request, so the receipt it leaves is the message's.
@@ -185,7 +184,7 @@ func rpcSteerMessage(b Task, st *rpcStatus, request, text, by string, enforce fu
 	}
 	auto, err := enforce(b, "steer", by)
 	if err != nil {
-		return rpcReply{}, fmt.Sprintf("the steer autonomy check (quartermaster autonomy check %s --action steer) did not pass for %s: %v", b.ID, by, err), nil
+		return rpcReply{}, fmt.Sprintf("the steer check did not pass for %s: %v", b.ID, err), nil
 	}
 	if err := note(b.ID, rpcSteerNote(auto, request, by, text)); err != nil {
 		return rpcReply{}, "", err

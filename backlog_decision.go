@@ -82,7 +82,11 @@ func backlogQuestionForm(c tapClaims, q NeedsMeQuestion, ident tapIdentity) back
 
 func backlogPlanForm(item inboxPlan, token string, ident tapIdentity) backlogDecisionForm {
 	var text strings.Builder
-	fmt.Fprintf(&text, "Plan %s for %s\nClass %d — level %s\nWhy: %s\n", item.Digest, item.Task, item.Class, item.Level, item.Why)
+	fmt.Fprintf(&text, "Plan %s for %s\n", item.Digest, item.Task)
+	if item.Stop != "" {
+		fmt.Fprintf(&text, "Stops for you: %s\n", item.Stop)
+	}
+	fmt.Fprintf(&text, "Why: %s\n", item.Why)
 	for i, step := range item.Steps {
 		fmt.Fprintf(&text, "\n%d. %s", i+1, step.Op)
 		if step.Target != "" {
@@ -203,7 +207,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 	}
 
 	for _, p := range snap.Prompts {
-		a := CatchupAction{Task: p.Task, Title: p.Title, Kind: "prompt", Question: strings.Join(p.Lines, "\n"), Class: -1, Hash: p.Hash, Expires: p.Expires, UpdatedAt: p.UpdatedAt}
+		a := CatchupAction{Task: p.Task, Title: p.Title, Kind: "prompt", Question: strings.Join(p.Lines, "\n"), Hash: p.Hash, Expires: p.Expires, UpdatedAt: p.UpdatedAt}
 		if a.Question == "" {
 			a.Question = p.Summary
 		}
@@ -226,10 +230,8 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 		case q.Kind == "free_text":
 			kind = "question"
 		}
-		a := CatchupAction{Task: q.Task, Title: q.Title, Kind: kind, Question: q.Question, Details: q.Details, Command: q.RunCommand, Class: -1, Hash: q.decisionHash, UpdatedAt: q.UpdatedAt}
-		if q.Class != nil {
-			a.Class = *q.Class
-		}
+		a := CatchupAction{Task: q.Task, Title: q.Title, Kind: kind, Question: q.Question, Details: q.Details, Command: q.RunCommand, Hash: q.decisionHash, UpdatedAt: q.UpdatedAt}
+		a.Stop = q.Stop
 		if q.Expires != nil {
 			a.Expires = *q.Expires
 		}
@@ -257,7 +259,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 	for _, p := range snap.Plans {
 		a := CatchupAction{
 			Task: p.Task, Title: firstNonEmpty(p.Title, "Approve plan "+p.ShortDigest), Kind: "plan",
-			Question: "Approve checked plan " + p.ShortDigest + "?", Details: p.Why, Class: p.Class,
+			Question: "Approve checked plan " + p.ShortDigest + "?", Details: p.Why, Stop: p.Stop,
 			Subject: p.Digest, Path: p.ApprovePath, UpdatedAt: p.UpdatedAt,
 		}
 		for _, step := range p.Steps {
@@ -284,7 +286,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 			continue
 		}
 		a := CatchupAction{
-			Task: r.Task, Title: firstNonEmpty(r.PRTitle, r.Title), Kind: "merge", Class: r.MergeClass,
+			Task: r.Task, Title: firstNonEmpty(r.PRTitle, r.Title), Kind: "merge",
 			Question: fmt.Sprintf("PR #%d is ready to merge.", r.PRNumber), PRNumber: r.PRNumber, PRURL: r.PRURL,
 			Subject: mergeDecisionSubject(r.PRURL, r.HeadSHA),
 		}
@@ -297,7 +299,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 	}
 	for _, r := range snap.HandoffResults {
 		c.Actions = append(c.Actions, CatchupAction{
-			Task: r.Task, Title: firstNonEmpty(r.Title, "Delegation "+r.ID), Kind: "result", Class: -1,
+			Task: r.Task, Title: firstNonEmpty(r.Title, "Delegation "+r.ID), Kind: "result",
 			Question: "Delegation " + r.State + ".", Details: strings.TrimSpace(strings.Join(nonEmpty(r.Summary, r.Error), "\n\n")), ResultID: r.ID,
 			Subject: r.ID,
 		})

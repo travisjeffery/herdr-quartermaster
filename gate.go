@@ -12,14 +12,13 @@ import (
 	"strings"
 )
 
-// `quartermaster gate plan <file>` is the check an autonomous worker runs on
-// an infrastructure preview before applying it. It passes only a plan that
+// `quartermaster gate plan <file>` is the check a worker runs on an
+// infrastructure preview before applying it. It passes only a plan that
 // creates, updates or reads: any delete, any replace, any operation it does
 // not know, a plan that does not parse, and a plan that differs from the
-// change the worker expected all fail. Failing means stop for the operator, unless
-// `quartermaster autonomy check <task> --class N` passes for the class it
-// prints (docs/design/autonomy-dial.md, D3). A plan it can't parse, or one
-// that differs from --expect, gets no class: stop for the operator.
+// change the worker expected all fail. Failing is a stop line
+// (docs/design/task-authority.md): the worker parks for the operator, and no
+// profile or task implication argues with the gate.
 
 // planSafe are the only operations a plan may contain and still pass: Pulumi
 // step ops and OpenTofu actions alike.
@@ -37,8 +36,8 @@ var statefulHints = []string{
 	"opensearch", "elasticsearch", "redshift", "backup", "ecr", "snapshot", "clickhouse",
 }
 
-// planDestructive are the delete and replace operations a plan can be classed
-// by. Any other operation outside planSafe is unknown, so class 9.
+// planDestructive are the delete and replace operations. Any other operation
+// outside planSafe is unknown, and unknown stops too.
 var planDestructive = []string{"delete", "replace", "create-replacement", "delete-replaced", "discard", "discard-replaced"}
 
 // planDeletes each remove one resource; a Pulumi replace's other steps name
@@ -59,11 +58,9 @@ type PlanCheck struct {
 	// Problems are reasons the plan fails that are not a single change: it
 	// errored, or it differs from what was expected.
 	Problems []string
-	// Target, Prod, Dev and Class are set by classify.
+	// Target and Kind are set by classify.
 	Target string
-	Prod   bool
-	Dev    bool
-	Class  int
+	Kind   string
 }
 
 func (c PlanCheck) ok() bool { return len(c.Blocked) == 0 && len(c.Problems) == 0 }
@@ -75,32 +72,11 @@ func (c *PlanCheck) add(op, typ, name string) {
 	}
 }
 
-// classify sets the plan's impact class on target: 5, 6 or 7 by target; 8 for a
-// delete or replace in production, or of a stateful (or untyped) resource
-// anywhere; 7 for one elsewhere; 9 past a.Widespread deletes or for an
-// operation it doesn't know. One plan is one stack, so deletes across stacks
-// are left to the budgets.
-func (c *PlanCheck) classify(a AutonomyConfig, target string) {
-	c.Target, c.Class = target, a.targetClass(target)
-	c.Prod = c.Class == 7
-	c.Dev = c.Class == 5
-	deletes := 0
-	for _, b := range c.Blocked {
-		switch {
-		case !slices.Contains(planDestructive, b.Op):
-			c.Class = 9
-		case c.Prod || b.Stateful || b.Type == "":
-			c.Class = max(c.Class, 8)
-		default:
-			c.Class = max(c.Class, 7)
-		}
-		if slices.Contains(planDeletes, b.Op) {
-			deletes++
-		}
-	}
-	if deletes > a.Widespread {
-		c.Class = 9
-	}
+// classify names what the plan's target is. It labels the refusal or the
+// pass; the verdict itself never depended on the target, since every delete
+// and replace fails anywhere.
+func (c *PlanCheck) classify(t TargetsConfig, target string) {
+	c.Target, c.Kind = target, t.targetKind(target)
 }
 
 func stateful(typ string) bool {
@@ -277,16 +253,15 @@ func renderPlanCheck(c PlanCheck) string {
 		counts = append(counts, fmt.Sprintf("%d %s", c.Counts[op], op))
 	}
 	fmt.Fprintf(&s, "plan: %s, %s\n", c.Format, orDash(strings.Join(counts, ", ")))
+	fmt.Fprintf(&s, "target: %s\n", targetWord(c))
 	switch {
 	case len(c.Problems) > 0:
-		s.WriteString("REFUSED: no class for this plan; stop for the operator\n")
+		s.WriteString("REFUSED: this plan can't be trusted as written; stop for the operator\n")
 	case c.ok():
-		fmt.Fprintf(&s, "class: %d (%s)\n", c.Class, targetWord(c))
 		s.WriteString("ok: no delete, replace or unknown operation\n")
 		return s.String()
 	default:
-		fmt.Fprintf(&s, "class: %d (%s)\n", c.Class, targetWord(c))
-		fmt.Fprintf(&s, "BLOCKED: go ahead only if `quartermaster autonomy check <task> --class %d` passes, else stop for the operator (CRITICAL: delete/replace)\n", c.Class)
+		s.WriteString("BLOCKED: a delete, replace or unknown operation is a stop line; park at needs_me with CRITICAL: and STOP: a delete, replace or unknown operation\n")
 	}
 	for _, p := range c.Problems {
 		fmt.Fprintf(&s, "- %s\n", p)
@@ -303,24 +278,18 @@ func renderPlanCheck(c PlanCheck) string {
 
 // targetWord says how classify read the target.
 func targetWord(c PlanCheck) string {
-	switch {
-	case c.Target == "":
+	if c.Target == "" {
 		return "no --target, so production"
-	case c.Prod:
-		return c.Target + ": production"
-	case c.Dev:
-		return c.Target + ": dev"
 	}
-	return c.Target + ": not production"
+	return c.Target + ": " + c.Kind
 }
 
 var errGateBlocked = errors.New("gate: plan blocked")
 
 // gateCmd is `quartermaster gate plan <file|-> [--expect op=n,...] [--target
-// T]`. It prints the plan's class and exits nonzero unless the plan passes:
-// class 7 or below, as before the dial, so a worker that only checks the
-// exit status still stops at every delete.
-func gateCmd(pos []string, expect, target string, a AutonomyConfig, stdin io.Reader, w io.Writer) error {
+// T]`. It exits nonzero unless the plan passes, so a worker that only
+// checks the exit status stops at every delete.
+func gateCmd(pos []string, expect, target string, t TargetsConfig, stdin io.Reader, w io.Writer) error {
 	if len(pos) != 2 || pos[0] != "plan" {
 		return errors.New("usage: quartermaster gate plan <file|-> [--expect create=N,update=N,...] [--target <stack>]")
 	}
@@ -345,7 +314,7 @@ func gateCmd(pos []string, expect, target string, a AutonomyConfig, stdin io.Rea
 		}
 		c.expect(want)
 	}
-	c.classify(a, target)
+	c.classify(t, target)
 	fmt.Fprint(w, renderPlanCheck(c))
 	if !c.ok() {
 		return errGateBlocked

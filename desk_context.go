@@ -106,7 +106,7 @@ type deskDecisionView struct {
 	Target         string                `json:"target,omitempty"`
 	Kind           string                `json:"kind"`
 	Reason         string                `json:"reason,omitempty"`
-	Class          *int                  `json:"class,omitempty"`
+	Stop           string                `json:"stop,omitempty"`
 	Question       string                `json:"question,omitempty"`
 	Options        []InboxQuestionOption `json:"options,omitempty"`
 	Recommendation *int                  `json:"recommendation,omitempty"`
@@ -159,9 +159,8 @@ type deskFleetView struct {
 	NeedsYouParked int                     `json:"needs_you_parked,omitempty"`
 	Layer2         *coordinatorLayerStatus `json:"layer2,omitempty"`
 	Ticker         string                  `json:"ticker"`
-	AutonomyLevel  int                     `json:"autonomy_level"`
-	AutonomyMax    int                     `json:"autonomy_max"`
-	AutonomyOff    bool                    `json:"autonomy_off,omitempty"`
+	Profiles       []contextProfile        `json:"profiles,omitempty"`
+	Breakers       []string                `json:"breakers,omitempty"`
 	Warnings       []string                `json:"warnings,omitempty"`
 	// Restart says what is down in delegated mode (Layer 2, the ticker)
 	// and the desk command that starts it again.
@@ -186,7 +185,7 @@ type deskContextInput struct {
 	snoozes       SnoozeState
 	layer2        *coordinatorLayerStatus
 	tickerRunning bool
-	autonomy      contextAutonomy
+	profiles      contextProfiles
 	warnings      []string
 	ledger        *OutboxLedger
 	preSurface    *PreSurfaceChecker
@@ -209,10 +208,6 @@ func deskDecisionKind(e DeskEvent) string {
 // the operator has decided.
 func deskAnswerHint(cfg Config, kind string, e DeskEvent) string {
 	op := cfg.operatorName()
-	class := "<N>"
-	if e.Class != nil {
-		class = fmt.Sprint(*e.Class)
-	}
 	switch {
 	case kind == layer2DecisionKind && e.ExpectHash != "":
 		choice := "<choice>"
@@ -221,7 +216,7 @@ func deskAnswerHint(cfg Config, kind string, e DeskEvent) string {
 		}
 		return fmt.Sprintf("quartermaster answer %s %s --expect %s --by %s", e.Target, choice, e.ExpectHash, op)
 	case kind == "prompt" && e.ExpectHash != "":
-		return fmt.Sprintf("quartermaster answer %s <choice> --expect %s --class %s --by %s", e.Task, e.ExpectHash, class, op)
+		return fmt.Sprintf("quartermaster answer %s <choice> --expect %s --by %s", e.Task, e.ExpectHash, op)
 	case kind == "needs_me" && strings.HasPrefix(e.Question, "RUN: "):
 		return fmt.Sprintf("the operator runs it; report the result with `quartermaster tell %s \"<result>\"`", e.Task)
 	case kind == "needs_me" && e.ExpectHash != "":
@@ -246,7 +241,7 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 		case DeskDecisionNeeded:
 			kind := deskDecisionKind(e.DeskEvent)
 			v := deskDecisionView{
-				Task: e.Task, Target: e.Target, Kind: kind, Reason: e.Reason, Class: e.Class, Question: e.Question,
+				Task: e.Task, Target: e.Target, Kind: kind, Reason: e.Reason, Stop: e.stopReason(), Question: e.Question,
 				Options: e.Options, Recommendation: e.Recommendation, ExpectHash: e.ExpectHash,
 				Answer: deskAnswerHint(cfg, kind, e.DeskEvent), TapLinks: e.TapLinks, Summary: e.Summary, At: e.At,
 				ID: deskEventID(e.File),
@@ -333,7 +328,7 @@ func deskRestartHint(cfg Config, in deskContextInput) string {
 
 func buildDeskFleet(cfg Config, in deskContextInput) deskFleetView {
 	f := deskFleetView{Threads: []deskFleetGroup{}, Layer2: in.layer2, Ticker: "stopped",
-		AutonomyLevel: in.autonomy.Level, AutonomyMax: in.autonomy.Max, AutonomyOff: in.autonomy.Stopped, Warnings: in.warnings}
+		Profiles: in.profiles.Profiles, Breakers: in.profiles.Breakers, Warnings: in.warnings}
 	if in.tickerRunning {
 		f.Ticker = "running"
 	}
@@ -419,8 +414,8 @@ func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 		what += " (" + d.Reason + ")"
 	}
 	head = append(head, what)
-	if d.Class != nil {
-		head = append(head, fmt.Sprintf("class %d", *d.Class))
+	if d.Stop != "" {
+		head = append(head, "stop line: "+d.Stop)
 	}
 	head = append(head, ago(d.At, now))
 	fmt.Fprintf(b, "- %s\n", strings.Join(head, " · "))
@@ -493,8 +488,8 @@ func writeDeskDecisionRepeat(b *strings.Builder, d deskDecisionView) {
 		what += " (" + d.Reason + ")"
 	}
 	head = append(head, what)
-	if d.Class != nil {
-		head = append(head, fmt.Sprintf("class %d", *d.Class))
+	if d.Stop != "" {
+		head = append(head, "stop line: "+d.Stop)
 	}
 	wait := d.StillWaiting
 	if wait == "" {
@@ -570,11 +565,21 @@ func writeDeskFleet(b *strings.Builder, f deskFleetView) {
 	if f.Layer2 != nil {
 		fmt.Fprintf(b, "- Layer 2: %s\n", f.Layer2.line())
 	}
-	autonomy := fmt.Sprintf("level %d (max %d)", f.AutonomyLevel, f.AutonomyMax)
-	if f.AutonomyOff {
-		autonomy += ", off"
+	fmt.Fprintf(b, "- ticker: %s\n", f.Ticker)
+	if len(f.Profiles) > 0 {
+		parts := make([]string, 0, len(f.Profiles))
+		for _, cp := range f.Profiles {
+			if len(cp.Repos) == 0 {
+				parts = append(parts, cp.Name+" (anything else)")
+			} else {
+				parts = append(parts, cp.Name+": "+strings.Join(cp.Repos, ", "))
+			}
+		}
+		fmt.Fprintf(b, "- profiles: %s\n", strings.Join(parts, " · "))
 	}
-	fmt.Fprintf(b, "- ticker: %s · autonomy: %s\n", f.Ticker, autonomy)
+	if len(f.Breakers) > 0 {
+		fmt.Fprintf(b, "- paused by a circuit breaker: %s\n", strings.Join(f.Breakers, "; "))
+	}
 	if f.Restart != "" {
 		fmt.Fprintf(b, "- %s\n", f.Restart)
 	}
@@ -632,14 +637,14 @@ func deskContextCmd(cfg Config, asJSON bool, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("delegations: %w", err)
 	}
-	auto, _ := buildContextAutonomy(cfg.Autonomy, now, true)
+	auto, _ := buildContextProfiles(cfg, nil, true)
 	in := deskContextInput{
 		events:        events,
 		delegations:   delegations,
 		threads:       threads,
 		snoozes:       loadSnoozeState(),
 		tickerRunning: running,
-		autonomy:      auto,
+		profiles:      auto,
 		warnings:      contextWarnings(cfg, threads, nil, nil, st),
 		preSurface:    livePreSurfaceChecker(cfg, st, threads),
 		now:           now,

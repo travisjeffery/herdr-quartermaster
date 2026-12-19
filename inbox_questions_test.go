@@ -119,7 +119,7 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &rawRows); err != nil {
 		t.Fatalf("invalid json: %v\n%s", err, rawJSON)
 	}
-	wantKeys := []string{"class", "expires", "hash", "kind", "options", "question", "recommendation", "task", "task_status"}
+	wantKeys := []string{"expires", "hash", "kind", "options", "question", "recommendation", "task", "task_status"}
 	if len(rawRows) != 4 {
 		t.Fatalf("want 4 rows, got %d:\n%s", len(rawRows), rawJSON)
 	}
@@ -157,8 +157,8 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	if ask.Hash != nil || ask.Expires != nil {
 		t.Fatalf("task-ask hash/expires must be nil: %+v", ask)
 	}
-	if ask.Class == nil || *ask.Class != 7 {
-		t.Fatalf("task-ask class = %v, want 7", ask.Class)
+	if ask.Stop != "" {
+		t.Fatalf("task-ask stop = %q, want routine (a legacy class 7 is not a stop line)", ask.Stop)
 	}
 	if ask.Recommendation == nil || *ask.Recommendation != 2 {
 		t.Fatalf("task-ask recommendation = %v, want 2", ask.Recommendation)
@@ -182,7 +182,7 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	if bash.Hash == nil || *bash.Hash != wantBash.Hash {
 		t.Fatalf("task-bash hash = %v, want %q", bash.Hash, wantBash.Hash)
 	}
-	if bash.Class != nil || bash.Recommendation != nil || bash.Expires != nil {
+	if bash.Stop != "" || bash.Recommendation != nil || bash.Expires != nil {
 		t.Fatalf("task-bash class/rec/expires must be nil: %+v", bash)
 	}
 	if !strings.Contains(bash.Question, "mkdir -p out2 && touch out2/hello.txt") {
@@ -320,7 +320,7 @@ func TestInboxQuestionsExcludesRunAnsweredFreeTextAndUnparseable(t *testing.T) {
 	}
 
 	fb := byID["task-fallback-needs-me"]
-	if fb.Kind != questionKindNeedsMe || fb.Class != nil || fb.Recommendation != nil || fb.Hash != nil {
+	if fb.Kind != questionKindNeedsMe || fb.Recommendation != nil || fb.Hash != nil {
 		t.Errorf("task-fallback-needs-me = %+v", fb)
 	}
 	if !strings.HasPrefix(fb.Question, "CRITICAL: deleting bucket\nDelete now?") {
@@ -328,7 +328,7 @@ func TestInboxQuestionsExcludesRunAnsweredFreeTextAndUnparseable(t *testing.T) {
 	}
 
 	sup := byID["task-superseded"]
-	if sup.Kind != questionKindNeedsMe || sup.Class == nil || *sup.Class != 0 || sup.Recommendation == nil || *sup.Recommendation != 2 {
+	if sup.Kind != questionKindNeedsMe || sup.Stop != "" || sup.Recommendation == nil || *sup.Recommendation != 2 {
 		t.Errorf("task-superseded = %+v", sup)
 	}
 	if !strings.HasPrefix(sup.Question, "Second?") {
@@ -437,7 +437,6 @@ func TestWriteInboxQuestionsEmptyAndTextAndCmdErrors(t *testing.T) {
 		t.Fatalf("empty text = %q, want (none)", textBuf.String())
 	}
 
-	c := 7
 	r := 2
 	h := "abcd1234"
 	textBuf.Reset()
@@ -447,7 +446,7 @@ func TestWriteInboxQuestionsEmptyAndTextAndCmdErrors(t *testing.T) {
 			Kind:           questionKindNeedsMe,
 			Question:       "Ship now?",
 			Recommendation: &r,
-			Class:          &c,
+			Stop:           "production delete",
 			Options:        []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "Later"}},
 			TaskStatus:     StatusNeedsMe,
 		},
@@ -464,7 +463,7 @@ func TestWriteInboxQuestionsEmptyAndTextAndCmdErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := textBuf.String()
-	for _, want := range []string{"task-ask [needs_me · C7 · rec 2]", "Ship now?", "1 Yes · 2 Later", "task-cmd [prompt · abcd1234]"} {
+	for _, want := range []string{"task-ask [needs_me · stop line: production delete · rec 2]", "Ship now?", "1 Yes · 2 Later", "task-cmd [prompt · abcd1234]"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("text output lacks %q:\n%s", want, out)
 		}
@@ -529,10 +528,10 @@ func TestInboxQuestionsEndToEndCLIAndJQ(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("want 2 questions, got %d:\n%s", len(got), out.String())
 	}
-	if got[0].Task != "task-ask" || got[0].Kind != questionKindNeedsMe || got[0].Hash != nil || got[0].Class == nil || *got[0].Class != 7 || got[0].Recommendation == nil || *got[0].Recommendation != 2 {
+	if got[0].Task != "task-ask" || got[0].Kind != questionKindNeedsMe || got[0].Hash != nil || got[0].Stop != "" || got[0].Recommendation == nil || *got[0].Recommendation != 2 {
 		t.Fatalf("got[0] = %+v", got[0])
 	}
-	if got[1].Task != "task-bash" || got[1].Kind != questionKindPrompt || got[1].Hash == nil || *got[1].Hash != wantBash.Hash || got[1].Class != nil || got[1].Recommendation != nil {
+	if got[1].Task != "task-bash" || got[1].Kind != questionKindPrompt || got[1].Hash == nil || *got[1].Hash != wantBash.Hash || got[1].Recommendation != nil {
 		t.Fatalf("got[1] = %+v", got[1])
 	}
 	if strings.Contains(out.String(), wantAsk.Hash) {
@@ -541,7 +540,7 @@ func TestInboxQuestionsEndToEndCLIAndJQ(t *testing.T) {
 
 	// Verify output parses with jq when jq is installed on the host.
 	if jqPath, err := exec.LookPath("jq"); err == nil {
-		cmd := exec.Command(jqPath, "-e", `type == "array" and length == 2 and (.[0].kind == "needs_me" and .[0].hash == null and .[0].class == 7 and .[0].recommendation == 2 and .[0].expires == null) and (.[1].kind == "prompt" and (.[1].hash | type == "string") and .[1].class == null and .[1].recommendation == null and .[1].expires == null)`)
+		cmd := exec.Command(jqPath, "-e", `type == "array" and length == 2 and (.[0].kind == "needs_me" and .[0].hash == null and .[0].recommendation == 2 and .[0].expires == null) and (.[1].kind == "prompt" and (.[1].hash | type == "string") and .[1].recommendation == null and .[1].expires == null)`)
 		cmd.Stdin = bytes.NewReader(out.Bytes())
 		if jqOut, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("jq check failed: %v\n%s\ninput:\n%s", err, string(jqOut), out.String())

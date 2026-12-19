@@ -265,7 +265,8 @@ func TestExecutorEnforcesMergeTaskPolicy(t *testing.T) {
 		{"held", func(f *execFixture, _ *fakeGH) { f.task.Status = StatusNeedsMe }, false},
 		{"blocked", func(f *execFixture, _ *fakeGH) { f.task.Status = StatusBlocked }, false},
 		{"unrelated", func(f *execFixture, _ *fakeGH) { f.task.Notes = "" }, false},
-		{"dial lowered", func(f *execFixture, _ *fakeGH) { f.task.Labels = []string{"autonomy:3"} }, false},
+		{"dial-era labels mean nothing", func(f *execFixture, _ *fakeGH) { f.task.Labels = []string{"autonomy:0", "supervised"} }, true},
+		{"breaker tripped", func(f *execFixture, _ *fakeGH) { _ = tripBreaker(f.task.ID, "loop", time.Now()) }, false},
 		{"another author", func(_ *execFixture, g *fakeGH) { g.pr.Gate.Author = "other" }, false},
 		{"unprotected unapproved", func(_ *execFixture, g *fakeGH) { g.pr.ReviewDecision = ""; g.pr.Gate.Reviews = nil }, false},
 	} {

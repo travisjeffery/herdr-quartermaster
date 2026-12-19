@@ -14,259 +14,6 @@ import (
 	"time"
 )
 
-func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
-	dir := fakeRoleTools(t)
-	cfg := hostsConfig()
-	cfg.Gates.Mode = gateModeStrict
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Dev = []string{"dev*", "latest"}
-	cfg.Autonomy.Max = 7
-
-	cases := []struct {
-		name      string
-		taskJSON  string
-		role      string
-		level     int
-		by        string
-		wantAllow bool
-		wantErr   string
-	}{
-		{
-			name:      "dev target class 5 blocked at L4",
-			taskJSON:  `[{"id":"roll-dev-4","title":"Rollout to dev","status":"open","labels":["role:rollout","rollout-target:dev"]}]`,
-			level:     4,
-			by:        "coordinator",
-			wantAllow: false,
-			wantErr:   "class 5",
-		},
-		{
-			name:      "dev target class 5 allowed at L5",
-			taskJSON:  `[{"id":"roll-dev-5","title":"Rollout to dev","status":"open","labels":["role:rollout","rollout-target:dev"]}]`,
-			level:     5,
-			by:        "coordinator",
-			wantAllow: true,
-		},
-		{
-			name:      "latest dev target class 5 allowed at L5",
-			taskJSON:  `[{"id":"roll-latest-5","title":"Rollout to latest","status":"open","labels":["role:rollout","rollout-target:latest"]}]`,
-			level:     5,
-			by:        "coordinator",
-			wantAllow: true,
-		},
-		{
-			name:      "staging target class 6 blocked at L5",
-			taskJSON:  `[{"id":"roll-stg-5","title":"Rollout to staging","status":"open","labels":["role:rollout","rollout-target:staging"]}]`,
-			level:     5,
-			by:        "coordinator",
-			wantAllow: false,
-			wantErr:   "class 6",
-		},
-		{
-			name:      "staging target class 6 allowed at L6",
-			taskJSON:  `[{"id":"roll-stg-6","title":"Rollout to staging","status":"open","labels":["role:rollout","rollout-target:staging"]}]`,
-			level:     6,
-			by:        "coordinator",
-			wantAllow: true,
-		},
-		{
-			name:      "prod target class 7 blocked at L6",
-			taskJSON:  `[{"id":"roll-prod-6","title":"Rollout to prod","status":"open","labels":["role:rollout","rollout-target:prod"]}]`,
-			level:     6,
-			by:        "coordinator",
-			wantAllow: false,
-			wantErr:   "class 7",
-		},
-		{
-			name:      "prod target class 7 allowed by TJ",
-			taskJSON:  `[{"id":"roll-prod-tj","title":"Rollout to prod","status":"open","labels":["role:rollout","rollout-target:prod"]}]`,
-			level:     4,
-			by:        "TJ",
-			wantAllow: true,
-		},
-		{
-			name:      "untargeted rollout with next remains class 3 at L4",
-			taskJSON:  `[{"id":"roll-plain-next","title":"Rollout check","status":"open","labels":["next","role:rollout"]}]`,
-			level:     4,
-			by:        "coordinator",
-			wantAllow: true,
-		},
-		{
-			name:      "untargeted rollout without next is class 5 blocked at L4",
-			taskJSON:  `[{"id":"roll-plain-4","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
-			level:     4,
-			by:        "coordinator",
-			wantAllow: false,
-			wantErr:   "class 5",
-		},
-		{
-			name:      "untargeted rollout without next is class 5 allowed at L5",
-			taskJSON:  `[{"id":"roll-plain-5","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
-			level:     5,
-			by:        "coordinator",
-			wantAllow: true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(filepath.Join(dir, "tasks.log"))
-			_ = os.Remove(filepath.Join(dir, "herdr.log"))
-			c := cfg
-			c.Autonomy.Level = tc.level
-			t.Setenv("FAKE_TASK", tc.taskJSON)
-			var raw []Task
-			if err := json.Unmarshal([]byte(tc.taskJSON), &raw); err != nil {
-				t.Fatal(err)
-			}
-			msg, err := dispatch(c, newHerdr(), raw[0].ID, DispatchOpts{Role: tc.role, By: tc.by})
-			if tc.wantAllow {
-				if err != nil {
-					t.Fatalf("expected dispatch allowed, got err=%v", err)
-				}
-				if !strings.Contains(msg, "role rollout") {
-					t.Errorf("msg = %q, want role rollout", msg)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("expected error containing %q, got err=%v msg=%q", tc.wantErr, err, msg)
-			}
-			if hasLine(logLines(t, dir, "tasks"), "update "+raw[0].ID+" --claim") {
-				t.Error("denied rollout dispatch should not claim task")
-			}
-		})
-	}
-}
-
-func TestDispatchAutonomyClassForSelectedVsUnselectedTasks(t *testing.T) {
-	dir := fakeRoleTools(t)
-	cfg := hostsConfig()
-	cfg.Gates.Mode = gateModeStrict
-	cfg.Autonomy.Max = 7
-
-	cases := []struct {
-		name      string
-		taskJSON  string
-		level     int
-		by        string
-		wantAllow bool
-		wantNote  string
-		wantErr   string
-	}{
-		{
-			name:      "unselected open task blocked at L3 as class 5",
-			taskJSON:  `[{"id":"unsel-3","title":"Backlog task","status":"open"}]`,
-			level:     3,
-			by:        "coordinator",
-			wantAllow: false,
-			wantErr:   "class 5",
-		},
-		{
-			name:      "unselected open task blocked at L4 as class 5",
-			taskJSON:  `[{"id":"unsel-4","title":"Backlog task","status":"open"}]`,
-			level:     4,
-			by:        "coordinator",
-			wantAllow: false,
-			wantErr:   "class 5",
-		},
-		{
-			name:      "unselected open task allowed at L5 as class 5",
-			taskJSON:  `[{"id":"unsel-5","title":"Backlog task","status":"open"}]`,
-			level:     5,
-			by:        "coordinator",
-			wantAllow: true,
-			wantNote:  "AUTO: [coordinator L5 C5]",
-		},
-		{
-			name:      "unselected open task allowed by operator at L2",
-			taskJSON:  `[{"id":"unsel-op","title":"Backlog task","status":"open"}]`,
-			level:     2,
-			by:        "human",
-			wantAllow: true,
-		},
-		{
-			name:      "next task blocked at L2 as class 3",
-			taskJSON:  `[{"id":"next-2","title":"Selected task","status":"open","labels":["next"]}]`,
-			level:     2,
-			by:        "coordinator",
-			wantAllow: false,
-			wantErr:   "class 3",
-		},
-		{
-			name:      "next task allowed at L3 as class 3",
-			taskJSON:  `[{"id":"next-3","title":"Selected task","status":"open","labels":["next"]}]`,
-			level:     3,
-			by:        "coordinator",
-			wantAllow: true,
-			wantNote:  "AUTO: [coordinator L3 C3]",
-		},
-		{
-			name:      "schedule task allowed at L3 as class 3",
-			taskJSON:  `[{"id":"sched-3","title":"Daily distill","status":"open","labels":["schedule:daily-distill"]}]`,
-			level:     3,
-			by:        "coordinator",
-			wantAllow: true,
-			wantNote:  "AUTO: [coordinator L3 C3]",
-		},
-		{
-			name:      "empty schedule label fails closed as class 5 at L4",
-			taskJSON:  `[{"id":"sched-empty","title":"Malformed schedule","status":"open","labels":["schedule:"]}]`,
-			level:     4,
-			by:        "coordinator",
-			wantAllow: false,
-			wantErr:   "class 5",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(filepath.Join(dir, "tasks.log"))
-			_ = os.Remove(filepath.Join(dir, "herdr.log"))
-			c := cfg
-			c.Autonomy.Level = tc.level
-			t.Setenv("FAKE_TASK", tc.taskJSON)
-			var raw []Task
-			if err := json.Unmarshal([]byte(tc.taskJSON), &raw); err != nil {
-				t.Fatal(err)
-			}
-			msg, err := dispatch(c, newHerdr(), raw[0].ID, DispatchOpts{By: tc.by})
-			if tc.wantAllow {
-				if err != nil {
-					t.Fatalf("expected dispatch allowed, got err=%v", err)
-				}
-				if tc.wantNote != "" && !hasLine(logLines(t, dir, "tasks"), "note "+raw[0].ID+" "+tc.wantNote) {
-					t.Errorf("bd log missing %q:\n%s", tc.wantNote, strings.Join(logLines(t, dir, "tasks"), "\n"))
-				}
-				return
-			}
-			if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("expected errNotAutonomous containing %q, got err=%v msg=%q", tc.wantErr, err, msg)
-			}
-			if hasLine(logLines(t, dir, "tasks"), "update "+raw[0].ID+" --claim") {
-				t.Error("denied dispatch should not claim task")
-			}
-		})
-	}
-
-	// Verify pi-rpc backend enforces the same Class 5 gate for unselected tasks at L4.
-	t.Run("pi-rpc unselected open task blocked at L4 as class 5", func(t *testing.T) {
-		shortState, err := os.MkdirTemp("", "qm-rpc-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(shortState) })
-		t.Setenv("QUARTERMASTER_STATE_DIR", shortState)
-		_ = os.Remove(filepath.Join(dir, "tasks.log"))
-		c := cfg
-		c.Autonomy.Level = 4
-		t.Setenv("FAKE_TASK", `[{"id":"rpc-unsel-4","title":"Backlog RPC","status":"open"}]`)
-		_, err = dispatch(c, newHerdr(), "rpc-unsel-4", DispatchOpts{Backend: rpcBackend, Kind: "pi", By: "coordinator"})
-		if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
-			t.Fatalf("expected pi-rpc unselected dispatch class 5 refusal at L4, got %v", err)
-		}
-	})
-}
-
 func TestDispatchWithRolloutTargetFlagAndIdempotency(t *testing.T) {
 	dir := fakeRoleTools(t)
 	// Extend fake tasks command to handle `create` returning JSON and `list` returning FAKE_TASKS_LIST.
@@ -283,9 +30,8 @@ esac
 	}
 
 	cfg := hostsConfig()
-	cfg.Autonomy.Level = 5
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Dev = []string{"dev*", "latest"}
+	cfg.Targets.Prod = []string{"*prod*"}
+	cfg.Targets.Dev = []string{"dev*", "latest"}
 
 	// Fail closed if --rollout-target is invalid or combined with a non-implementer role.
 	t.Setenv("FAKE_TASK", `[{"id":"impl-1","title":"Ship cache","status":"open"}]`)
@@ -303,7 +49,7 @@ esac
 	if err != nil {
 		t.Fatalf("dispatch --rollout-target dev: %v", err)
 	}
-	if !strings.Contains(msg, "chained rollout task roll-99 (target dev, class 5) blocked on impl-1") {
+	if !strings.Contains(msg, "chained rollout task roll-99 (target dev, dev) blocked on impl-1") {
 		t.Fatalf("dispatch msg missing chained rollout summary: %q", msg)
 	}
 	fullTasksLog := strings.Join(logLines(t, dir, "tasks"), "\n")
@@ -323,10 +69,8 @@ esac
 func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
-	cfg.Gates.Mode = gateModeStrict
-	cfg.Autonomy.Level = 5
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Dev = []string{"dev*", "latest"}
+	cfg.Targets.Prod = []string{"*prod*"}
+	cfg.Targets.Dev = []string{"dev*", "latest"}
 
 	tasks := []Task{
 		{ID: "impl-10", Title: "Add queue worker", Status: StatusInProgress, Priority: 1, Parent: "epic-2"},
@@ -363,7 +107,7 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 			return nil
 		},
 		enforce: func(b Task, action, by string) (string, error) {
-			return allow(b.ID, by, action, classHousekeeping, 5, "")
+			return autoPrefix(by), nil
 		},
 	}
 
@@ -376,7 +120,7 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &res1); err != nil {
 		t.Fatalf("unmarshal chain JSON: %v", err)
 	}
-	if !res1.Created || res1.RolloutTask != "roll-10" || res1.TargetClass != 5 {
+	if !res1.Created || res1.RolloutTask != "roll-10" || res1.TargetKind != "dev" {
 		t.Fatalf("unexpected first chain result: %+v", res1)
 	}
 	if len(created) != 1 || created[0].Parent != "epic-2" {
@@ -396,7 +140,7 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 		t.Fatalf("second chain should reuse roll-10: res=%+v created=%d", res2, len(created))
 	}
 
-	// Status reports target class, level, auto_allowed, and blocker.
+	// Status reports the target in words, whether a breaker pauses it, and the blocker.
 	buf.Reset()
 	if err := rolloutCmd(cfg, env, []string{"status", "impl-10", "--json"}, &buf); err != nil {
 		t.Fatalf("rollout status --json: %v", err)
@@ -405,23 +149,20 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &rows); err != nil || len(rows) != 1 {
 		t.Fatalf("unexpected rollout status JSON: %v\n%s", err, buf.String())
 	}
-	if rows[0].Task != "roll-10" || rows[0].Target != "dev" || rows[0].TargetClass != 5 || !rows[0].AutoAllowed || !slices.Equal(rows[0].BlockedBy, []string{"impl-10"}) {
+	if rows[0].Task != "roll-10" || rows[0].Target != "dev" || rows[0].TargetKind != "dev" || rows[0].Paused || !slices.Equal(rows[0].BlockedBy, []string{"impl-10"}) {
 		t.Fatalf("unexpected status row: %+v", rows[0])
 	}
 
-	// liveRolloutChainEnv enforces Class 3 task creation even when impl lacks next at L4.
-	cfgL4 := cfg
-	cfgL4.Autonomy.Level = 4
-	liveEnv := liveRolloutChainEnv(cfgL4)
-	if prefix, err := liveEnv.enforce(Task{ID: "impl-10", Status: StatusInProgress}, "dispatch", "coordinator"); err != nil || prefix != "AUTO: [coordinator L4 C3]" {
-		t.Fatalf("liveRolloutChainEnv enforce at L4 = %q, %v; want AUTO: [coordinator L4 C3]", prefix, err)
+	// The chain itself is the authorization; only a breaker refuses.
+	liveEnv := liveRolloutChainEnv(cfg)
+	if prefix, err := liveEnv.enforce(Task{ID: "impl-10", Status: StatusInProgress}, "dispatch", "coordinator"); err != nil || prefix != "AUTO: [coordinator]" {
+		t.Fatalf("liveRolloutChainEnv enforce = %q, %v; want AUTO: [coordinator]", prefix, err)
 	}
 }
 
 func TestDispatchResourceLockBlocksConcurrentAndAllowsForceOrRelease(t *testing.T) {
 	dir := fakeRoleTools(t)
 	cfg := hostsConfig()
-	cfg.Autonomy.Level = 5
 
 	// 1. Blocked while holder-1 (in_progress) holds lock:staging-cluster (even with --by TJ).
 	t.Setenv("FAKE_TASK", `[{"id":"task-2","title":"Deploy staging schema","status":"open","labels":["lock:staging-cluster"]}]`)
@@ -900,7 +641,7 @@ func TestDispatchAndCoordinatorActionableCLIErrors(t *testing.T) {
 func TestBriefSingleWorkerDiagnosisToFixGuidance(t *testing.T) {
 	b := Task{ID: "task-77", Title: "Diagnose and fix flaky retry", Status: StatusInProgress}
 	for name, useGitHub := range map[string]bool{"github": true, "forge-agnostic": false} {
-		got := briefWithForge(b, "alice/task-77-retry", "/wt/task-77", "", "", useGitHub)
+		got := briefWithForge(defaultConfig(), b, "alice/task-77-retry", "/wt/task-77", "", "", useGitHub)
 		for _, want := range []string{
 			"Own diagnosis, implementation, and verification end-to-end in this worker",
 			"avoid unnecessary investigator handoffs",
@@ -1260,14 +1001,14 @@ func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
 	}
 
 	samples := map[string]string{
-		"implementer-github":          brief(b, "alice/t-1234", "/w/t-1234", "", ""),
-		"implementer-no-github":       briefWithForge(b, "alice/t-1234", "/w/t-1234", "", "", false),
-		"reviewer":                    briefForRoleWithForge(b, roleFor(roleReviewer, false), "", "/roles/t-1234", "/r", "", "", "", true),
-		"investigator":                briefForRoleWithForge(b, roleFor(roleInvestigator, false), "", "/roles/t-1234", "/r", "", "", "", true),
-		"rollout-github":              briefForRoleWithForge(b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", true),
-		"rollout-no-github":           briefForRoleWithForge(b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", false),
-		"autoresearch-github":         briefForRoleWithForge(b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", true),
-		"autoresearch-no-github":      briefForRoleWithForge(b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", false),
+		"implementer-github":          brief(defaultConfig(), b, "alice/t-1234", "/w/t-1234", "", ""),
+		"implementer-no-github":       briefWithForge(defaultConfig(), b, "alice/t-1234", "/w/t-1234", "", "", false),
+		"reviewer":                    briefForRoleWithForge(defaultConfig(), b, roleFor(roleReviewer, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"investigator":                briefForRoleWithForge(defaultConfig(), b, roleFor(roleInvestigator, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"rollout-github":              briefForRoleWithForge(defaultConfig(), b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", true),
+		"rollout-no-github":           briefForRoleWithForge(defaultConfig(), b, roleFor(roleRollout, false), "", "/roles/t-1234", "/r", "", "", "", false),
+		"autoresearch-github":         briefForRoleWithForge(defaultConfig(), b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", true),
+		"autoresearch-no-github":      briefForRoleWithForge(defaultConfig(), b, roleFor(roleAutoresearch, true), "alice/t-1234", "/w/t-1234", "", "", "", "", false),
 		"coordinator-direct":          coordinatorGuide(directCfg),
 		"coordinator-delegated":       coordinatorGuide(delegatedCfg),
 		"coordinator-exec-delegation": coordinatorExecDelegationPrompt(dlg),
@@ -1275,7 +1016,7 @@ func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
 		"desk-guide":                  deskGuide(delegatedCfg),
 		"worker-resume":               resumePrompt(b.ID),
 		"chained-rollout-description": buildChainedRolloutDescription(b, "dev", nil),
-		"shift-brief":                 buildShiftBrief(b, roleFor(roleImplementer, true), h, "/state/handoffs/t-1234.json", "", "", ""),
+		"shift-brief":                 buildShiftBrief(defaultConfig(), b, roleFor(roleImplementer, true), h, "/state/handoffs/t-1234.json", "", "", ""),
 		"blocker-wake-open":           blockerWakePrompt(b, []clearedBlocker{{Kind: clearedBlockerDep, TaskID: "t-0001"}}, nil),
 		"blocker-wake-blocked":        blockerWakePrompt(Task{ID: "t-1234", Status: StatusBlocked}, []clearedBlocker{{Kind: clearedBlockerDep, TaskID: "t-0001"}}, nil),
 	}

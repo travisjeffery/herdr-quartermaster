@@ -14,7 +14,7 @@ quartermaster rpc retain <task> --max-bytes 8388608 --yes
 quartermaster rpc cleanup <task> --yes
 ```
 
-`--yes` applies the operation under the existing class-3 `resolve` autonomy
+`--yes` applies the operation under the existing `resolve`
 gate. It is not a force flag. `--by TJ` is only for a decision actually made by
 the operator. There is no override for active tasks, live leases, missing or
 ambiguous owner/session evidence, dirty or unmerged work, or adopted/TUI paths.

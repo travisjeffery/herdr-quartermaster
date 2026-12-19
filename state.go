@@ -65,8 +65,8 @@ type Thread struct {
 	// Merged is every merged PR of the task's, the pick or not, so a merge
 	// behind another open PR is still announced.
 	Merged []PR
-	// Level is the task's effective autonomy level as levelMark shows it.
-	Level string
+	// Profile is the name of the repository profile governing the task.
+	Profile string
 	// Prompt is the approval prompt a blocked agent is showing, when the
 	// ticker could read it.
 	Prompt *ApprovalPrompt
@@ -108,7 +108,7 @@ func pendingCommand(notes string) string {
 		}
 	}
 	end := len(lines)
-	for end > 0 && (isNonAnswerHousekeepingNote(lines[end-1]) || isClassLine(lines[end-1])) {
+	for end > 0 && (isNonAnswerHousekeepingNote(lines[end-1]) || isMarkerLine(lines[end-1])) {
 		end--
 	}
 	lines = lines[:end]
@@ -167,9 +167,6 @@ func stateLine(t Thread) string {
 	}
 	if t.Linear != "" {
 		s += " · " + t.Linear
-	}
-	if t.Level != "" {
-		s += " · " + t.Level
 	}
 	return s
 }
@@ -444,7 +441,7 @@ func activeQuestionText(notes string) string {
 	var latestAsks, latestNonBookkeeping string
 	for i := len(after) - 1; i >= 0; i-- {
 		l := after[i]
-		if isBookkeepingNote(l) || isClassLine(l) {
+		if isBookkeepingNote(l) || isMarkerLine(l) {
 			continue
 		}
 		if latestNonBookkeeping == "" {
@@ -453,7 +450,7 @@ func activeQuestionText(notes string) string {
 		if block, ok := structuredQuestionBlock(after, i); ok {
 			return block
 		}
-		if l == "OPTIONS:" && i > 0 && !isBookkeepingNote(after[i-1]) && !isClassLine(after[i-1]) {
+		if l == "OPTIONS:" && i > 0 && !isBookkeepingNote(after[i-1]) && !isMarkerLine(after[i-1]) {
 			start := i - 1
 			if start > 0 && strings.HasPrefix(after[start-1], "CRITICAL:") {
 				start--

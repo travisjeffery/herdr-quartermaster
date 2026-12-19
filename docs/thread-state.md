@@ -100,7 +100,7 @@ Display staleness is a `ThreadState` property: waiting over four hours, active
 work/delivery over one day, or blocked over seven days since the task update.
 Queued work and observations with no timestamp are not called stale. This is
 not the lifecycle policy for releasing claims, verifier evidence, or expiring
-an autonomy lease; none of those policies changes here.
+a breaker; none of those policies changes here.
 
 `TestThreadStateMatrixAndViews` enumerates task status × agent status × PR
 state/readiness × rolling-out, and checks the sidebar, context, board, detail,
@@ -112,10 +112,6 @@ background evidence, dependency blocks and selection without losing metadata.
 `clocks.go` builds a deterministic, point-in-time `ClockSnapshot` from live
 state without adding synthetic token caps or altering any enforcement gate:
 
-- **Autonomy lease TTLs:** remaining time on active global and per-task level
-  8/9 leases (rounded down, e.g. `1h42m`, `12m`, `<1m`, or `expired`), shown
-  alongside absolute timestamps in `quartermaster autonomy level` and
-  `quartermaster context`.
 - **Active delegation wait/deadline countdowns:** live countdowns for open
   (`queued`, `running`, `parked`) delegations that carry a persisted `deadline`
   in `spec.json` or an active `WaitDelegation` `--wait` caller (recorded in a
@@ -126,34 +122,16 @@ state without adding synthetic token caps or altering any enforcement gate:
 - **Verifier time limit:** per-run timeout and consecutive failure cap sourced
   directly from `[verifier]` (`minutes`, default `15m`, and `max_rounds`,
   default `2`).
-- **Rolling-hour autonomy budget headroom:** remaining capacity and next-slot
-  rolloff countdown over the 1-hour rolling window read from `journal.jsonl`
-  against `[autonomy.budget]` (`dispatches` globally, plus `steps` and
-  `applies` per task, or `unlimited` when a limit is `0`). When `journal.jsonl`
-  cannot be read, budget clocks fail closed as `unavailable` (with `remaining`
-  omitted) to match autonomy enforcement rather than advertising synthetic full
-  headroom.
 
 Where clocks surface:
 
-- **`quartermaster context`:** full text renders lease countdowns, rolling-hour
-  budget headroom, verifier run limits, and active delegation waits inside
-  `## Autonomy` (plus a per-thread `clocks:` line under `## Threads` only when
-  a thread has an active lease, delegation wait/deadline, or rolling-hour step
-  usage). Compact text emits a single `clocks:` summary line inside
-  `## Autonomy`. JSON exposes structured `autonomy.clocks`, per-lease
-  `remaining`/`remaining_seconds`, and per-thread `clocks` without adding
-  top-level section keys; compact JSON caps `autonomy.clocks` leases and
-  delegations to the 2 soonest entries and sheds `autonomy.clocks` right after
-  `Ready` if needed to stay under the 4 KB compact budget.
+- **`quartermaster context`:** verifier run limits and active delegation waits ride with the profiles section; JSON keeps structured clocks.
 - **Worker notices (`tellWorker`) and coordinator wakeups (`coordinator_exec.go`, `ticker.go`):**
   attach a single compact `[quartermaster.clocks] ...` metadata line
   immediately after line 1 whenever relevant clocks are active. Worker notices
-  include absolute UTC `until` timestamps alongside active lease and delegation
-  countdowns so notices queued in `outbox/` never overstate remaining time on
+  include absolute UTC `until` timestamps alongside delegation countdowns so notices queued in `outbox/` never overstate remaining time on
   delayed delivery. Line 1 machine-parsed prefixes (`[quartermaster.inbox]`,
   `[quartermaster.delegation]`, `[quartermaster.delegation-recovery]`,
-  `[quartermaster.dialog-answer]`, `[quartermaster autonomy: level ...]`, and
-  the non-pi `[quartermaster ticker: ...]` nudge) stay verbatim, and the pi
+  `[quartermaster.dialog-answer]`, the non-pi `[quartermaster ticker: ...]` nudge) stay verbatim, and the pi
   coordinator inbox socket (`picoordinator.go`) keeps its watermark-only
   request invariant without per-tick clock scans.

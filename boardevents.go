@@ -17,7 +17,7 @@ type eventRow struct {
 	at        time.Time
 	kind      string
 	task      string
-	class     int // -1 when none
+	stop      string
 	seq       uint64
 	inboxFile string
 	summary   string
@@ -72,7 +72,6 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 			at:        it.At,
 			kind:      kind,
 			task:      it.Task,
-			class:     -1,
 			inboxFile: it.File,
 			summary:   oneLine(it.Summary),
 		})
@@ -91,13 +90,13 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 			at, _ = time.Parse(time.RFC3339, ev.At)
 		}
 		task := ""
-		class := -1
+		stop := ""
 		for _, it := range ev.Items {
 			if task == "" && it.Task != "" {
 				task = it.Task
 			}
-			if class < 0 && it.Class != nil {
-				class = *it.Class
+			if stop == "" {
+				stop = it.Stop
 			}
 		}
 		summary := ev.Body
@@ -109,7 +108,7 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 			at:      at,
 			kind:    ev.Event,
 			task:    task,
-			class:   class,
+			stop:    stop,
 			seq:     ev.Seq,
 			summary: oneLine(summary),
 		})
@@ -127,7 +126,6 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 			at:      r.At,
 			kind:    "AUTO",
 			task:    r.Task,
-			class:   r.Class,
 			summary: summary,
 		})
 	}
@@ -353,8 +351,8 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 			task = "-"
 		}
 		tag := ""
-		if r.class >= 0 {
-			tag = fmt.Sprintf(" [C%d]", r.class)
+		if r.stop != "" {
+			tag = " [stop line: " + r.stop + "]"
 		}
 		if r.seq > 0 {
 			tag = fmt.Sprintf(" #%d%s", r.seq, tag)

@@ -216,7 +216,7 @@ func TestVerifierFallbackConfigRunsLiveReadOnly(t *testing.T) {
 		t.Fatalf("primary picked up the fallback's settings: %+v", chain[0])
 	}
 	// The fallback's prompt describes its own live tools.
-	cfg := strictGateConfig()
+	cfg := defaultConfig()
 	cfg.Verifier = v
 	links := verifierChain(cfg, (&fakeClose{task: noPRTask()}).env(), noPRTask())
 	if !strings.Contains(links[1].prompt, `mode = "live-readonly"`) || !strings.Contains(links[1].prompt, "kubectl config get-contexts") ||
@@ -356,7 +356,7 @@ func TestVerifierDeniesKubectlCredentialOverrides(t *testing.T) {
 
 func TestVerifierDryRunRecordsNothing(t *testing.T) {
 	t.Parallel()
-	cfg := strictGateConfig()
+	cfg := defaultConfig()
 	cfg.Verifier = VerifierConfig{Backend: "pi", Fallback: []string{"claude"}, Env: map[string]string{"AWS_PROFILE": "viewer"},
 		FallbackConfig: map[string]VerifierFallbackConfig{"claude": {Mode: "live-readonly", AllowCommands: []string{"dig"}}}}
 	f := &fakeClose{task: noPRTask(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {out: passOut}}}

@@ -1101,7 +1101,7 @@ func TestWorkRunRealStoreRoundTripCompatibility(t *testing.T) {
 
 	// 2. Round-trip against live CreateDelegation / TransitionDelegation / ReplyDelegation / AmendDelegation / CancelDelegation
 	// and live submitJob / processPendingJobs / cancelJob (including crash-recovered 2-attempt retry-safe MERGE).
-	h := newJobTestHarness(t, 4)
+	h := newJobTestHarness(t)
 	stateDir := os.Getenv("QUARTERMASTER_STATE_DIR")
 	now := h.now
 

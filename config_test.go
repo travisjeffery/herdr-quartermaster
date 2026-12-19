@@ -631,81 +631,17 @@ func TestLoadConfigScheduleAllowActionsValidation(t *testing.T) {
 		}
 	}
 
-	t.Run("valid allow_actions loads cleanly", func(t *testing.T) {
-		writeCfg(t, `
-repo = "/tmp/repo"
-
-[schedules.pr-review]
-every = "30m"
-title = "Periodic PR review"
-role = "reviewer"
-autonomy = 5
-allow_actions = ["approve", "post"]
-
-[schedules.empty-allow]
-every = "1h"
-title = "Empty allow_actions"
-allow_actions = []
-`)
-		cfg, err := loadConfig()
-		if err != nil {
-			t.Fatalf("loadConfig failed: %v", err)
-		}
-		if got := cfg.Schedules["pr-review"].AllowActions; !slices.Equal(got, []string{"approve", "post"}) {
-			t.Fatalf("pr-review AllowActions = %v, want [approve post]", got)
-		}
-		if got := cfg.Schedules["empty-allow"].AllowActions; len(got) != 0 {
-			t.Fatalf("empty-allow AllowActions = %v, want empty", got)
-		}
-	})
-
-	base := "repo = \"/tmp/repo\"\n[schedules.pr-review]\nevery = \"30m\"\ntitle = \"Periodic PR review\"\n"
-	invalid := map[string]struct {
-		toml string
-		want string
-	}{
-		"empty entry": {
-			toml: base + "allow_actions = [\"\"]\n",
-			want: "must be non-empty",
-		},
-		"whitespace-only entry": {
-			toml: base + "allow_actions = [\"   \"]\n",
-			want: "must be non-empty",
-		},
-		"surrounding whitespace": {
-			toml: base + "allow_actions = [\" approve \"]\n",
-			want: "without surrounding whitespace",
-		},
-		"unknown action": {
-			toml: base + "allow_actions = [\"bogus\"]\n",
-			want: "unknown action",
-		},
-		"wildcard action": {
-			toml: base + "allow_actions = [\"*\"]\n",
-			want: "unknown action",
-		},
-		"uppercase action": {
-			toml: base + "allow_actions = [\"APPROVE\"]\n",
-			want: "unknown action",
-		},
-		"meta classifier action": {
-			toml: base + "allow_actions = [\"classifier\"]\n",
-			want: "not permitted on standing schedules",
-		},
-		"meta loosen-settings action": {
-			toml: base + "allow_actions = [\"loosen-settings\"]\n",
-			want: "not permitted on standing schedules",
-		},
-		"duplicate action": {
-			toml: base + "allow_actions = [\"approve\", \"approve\"]\n",
-			want: "duplicate allow_actions entry",
-		},
-	}
-	for name, tc := range invalid {
-		t.Run("reject/"+name, func(t *testing.T) {
+	// The dial's schedule keys fail clearly rather than loading quietly.
+	for name, tc := range map[string]struct{ toml, want string }{
+		"autonomy":       {"repo = \"/tmp/repo\"\n[schedules.x]\nevery = \"30m\"\ntitle = \"X\"\nautonomy = 5\n", "autonomy is gone"},
+		"allow_actions":  {"repo = \"/tmp/repo\"\n[schedules.x]\nevery = \"30m\"\ntitle = \"X\"\nallow_actions = [\"approve\"]\n", "allow_actions is gone"},
+		"autonomy table": {"repo = \"/tmp/repo\"\n[autonomy]\nlevel = 4\n", "[autonomy] is gone"},
+		"gates":          {"repo = \"/tmp/repo\"\n[gates]\nmode = \"strict\"\n", "[gates] is gone"},
+	} {
+		t.Run("retired/"+name, func(t *testing.T) {
 			writeCfg(t, tc.toml)
 			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("loadConfig() err = %v, want substring %q", err, tc.want)
+				t.Fatalf("loadConfig() err = %v, want %q", err, tc.want)
 			}
 		})
 	}
@@ -1041,7 +977,7 @@ worktree = false
 
 		// Omitting args on [agents.pi] preserves defaultAgentArgs["pi"] and adds --thinking medium.
 		wantPiWorker := []string{"--approve", "--model", piWorkerVirtualModel, "--thinking", "medium"}
-		if got := cfg.agentArgs("pi", false); !slices.Equal(got, wantPiWorker) {
+		if got := cfg.agentArgs("pi"); !slices.Equal(got, wantPiWorker) {
 			t.Errorf("agentArgs(pi) = %q, want %q", got, wantPiWorker)
 		}
 		// Coordinator applies coordinator_effort = "high" on default coordinator args.
@@ -1056,7 +992,7 @@ worktree = false
 		}
 
 		// Explicit args = [] clears non-empty defaults (agy defaults to ["--mode", "auto"]) while still applying thinking; coordinator_thinking = "inherit" clears worker effort.
-		if got := cfg.agentArgs("agy", false); !slices.Equal(got, []string{"--effort", "low"}) {
+		if got := cfg.agentArgs("agy"); !slices.Equal(got, []string{"--effort", "low"}) {
 			t.Errorf("agentArgs(agy) = %q, want [--effort low]", got)
 		}
 		if got := cfg.coordinatorArgs("agy"); len(got) != 0 {

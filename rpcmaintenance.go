@@ -591,8 +591,8 @@ func rpcMaintenanceCmd(cfg Config, pos []string, by string, apply bool, limit in
 			return errors.New("task changed during maintenance; no removal")
 		}
 		if apply && !cfg.isOperator(by) {
-			if lvl, _ := cfg.taskLevel(latest, autonomyStopped()); lvl < 3 {
-				return fmt.Errorf("%w: maintenance autonomy changed during operation", errNotAutonomous)
+			if breakerTripped(latest.ID) {
+				return fmt.Errorf("%w: a circuit breaker tripped during maintenance", errBreaker)
 			}
 		}
 		b = latest
@@ -605,7 +605,7 @@ func rpcMaintenanceCmd(cfg Config, pos []string, by string, apply bool, limit in
 		return rpcRemoveWorktree(cfg, b, w, apply, rpcCleanupEnv{git: gitRun, merged: rpcCleanupMerged, recheck: recheck})
 	}
 	// Refusals and no-ops are not actions. Preview under the same lease before
-	// charging the autonomy gate; note an outcome only after a real change.
+	// the breaker check; note an outcome only after a real change.
 	report, err := compute(false)
 	if err != nil {
 		return err

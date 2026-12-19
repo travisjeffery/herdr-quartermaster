@@ -22,12 +22,11 @@ Each task's cards live in a private directory (`0700` dir, `0600` files) under t
   "question": "Roll out to one region first or all regions?",
   "details": "Canary metrics are still warming up in region A.",
   "critical": false,
-  "class": 7,
-  "class_reason": "production rollout",
+  "stop": "",
   "recommendation": { "option": 2, "rationale": "limit blast radius" },
   "options": [
-    { "number": 1, "label": "All regions at once", "description": "Faster rollout", "class": 7 },
-    { "number": 2, "label": "One region first", "description": "Canary first", "class": 7 }
+    { "number": 1, "label": "All regions at once", "description": "Faster rollout" },
+    { "number": 2, "label": "One region first", "description": "Canary first" }
   ],
   "evidence": {
     "pr_url": "https://github.com/acme/app/pull/42",
@@ -42,7 +41,7 @@ Each task's cards live in a private directory (`0700` dir, `0600` files) under t
       "replace": 0,
       "delete": 0,
       "summary": "1 create, 0 update, 0 replace, 0 destroy",
-      "excerpt": "plan: pulumi, 1 create\nclass: 7 (org/app/prod: production)\n..."
+      "excerpt": "plan: pulumi, 1 create\norg/app/prod: production, routine\n..."
     },
     "links": [{ "label": "PR", "url": "https://github.com/acme/app/pull/42" }]
   }
@@ -72,15 +71,16 @@ Each task's cards live in a private directory (`0700` dir, `0600` files) under t
 ## Compatibility and safety guarantees
 
 - **Hash parity with approval taps (`tapquestion.go`).** When `card ask` records a question,
-  it formats the matching `QUESTION:` / `OPTIONS:` / `CLASS:` (and optional `CRITICAL:`) task
+  it formats the matching `QUESTION:` / `OPTIONS:` (plus `CRITICAL:` and `STOP:` at a stop line) task
   note, computes `QuestionCard.Hash` through `parseNeedsMeQuestion`, sets task status to
   `needs_me`, and appends a journal record. Signed `/tap/<token>` links and web inbox actions
   target that exact hash.
-- **Class elevation (never lowering).** Options must be 2–9 items, and `class` must be 0–9.
-  When `--iac-preview <file>` is supplied, quartermaster classifies the preview via `gate.go`
-  (`checkPlan` + `classify`) and elevates `class` to at least the preview's computed class
-  (and class 9 on parse/expect problems). Raw JSON `evidence.iac` counts enforce a conservative
-  minimum class as well. Class 8 and 9 questions are automatically marked `critical: true`.
+- **A stopping preview makes a stopping card.** Options must be 2–9 items.
+  When `--iac-preview <file>` is supplied, quartermaster checks the preview via `gate.go`,
+  and a preview with deletes, replaces, an unknown operation, or counts that do not match
+  `--iac-expect` marks the card with that stop line whatever the worker wrote. Raw JSON
+  `evidence.iac` counts do the same. A card with a stop line is automatically `critical: true`,
+  and a dial-era `class` of 8 or 9 from an old brief still reads as one.
 - **Stale detection.** Readers verify `question.json` against the live task: if the task leaves
   `needs_me`, waits on a `RUN:` command, or its notes no longer end in an `OPTIONS:` question
   hashing to `QuestionCard.Hash`, the card is treated as stale/superseded.
@@ -95,7 +95,6 @@ quartermaster card ask <task> --file <json|-> [--iac-preview preview.json --iac-
 quartermaster card ask <task> \
   --question "Apply stack change?" \
   --option "Approve apply" --option "Abort" \
-  --class 7 --class-reason "production apply" \
   --recommend 1 --rationale "preview matches expected changes" \
   --iac-preview preview.json --iac-target org/app/prod --iac-expect create=1,update=1
 

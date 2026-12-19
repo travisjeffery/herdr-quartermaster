@@ -33,7 +33,7 @@ func rpcLaunchArgsForRole(cfg Config, id string, role EffectiveRole) ([]string, 
 	if role.Thinking != "" && !isValidPiThinkingLevel(role.Thinking) {
 		return nil, fmt.Errorf("role %q: invalid pi thinking level %q (want %s)", role.Name, role.Thinking, strings.Join(piThinkingLevels, ", "))
 	}
-	args := cfg.workerArgs("pi", false, role)
+	args := cfg.workerArgs("pi", role)
 	for _, a := range args {
 		key, _, _ := strings.Cut(a, "=")
 		switch key {
@@ -247,7 +247,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if err = startRPCSupervisor(id); err != nil {
 		return "", err
 	}
-	text := briefForRoleWithForge(b, role, branch, cwd, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
+	text := briefForRoleWithForge(cfg, b, role, branch, cwd, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
 	text += "\nTransport: native pi RPC, no Herdr pane. Do not run herdr commands. Inspect with quartermaster rpc status/output/events; use quartermaster tell for follow-ups.\n"
 	reqID := "brief-" + rpcID()
 	if _, err = rpcClient(id, rpcRequest{Op: "prompt", ID: reqID, Text: text}); err != nil {
@@ -1006,7 +1006,7 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		auto, err := cfg.enforce(b, "resume", by)
 		if err != nil {
 			return err
-		} // local process control is class 3
+		} // local process control is routine
 		var r rpcReply
 		if op == "stop-graceful" {
 			if auto != "" {

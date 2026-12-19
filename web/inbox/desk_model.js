@@ -14,7 +14,6 @@
 
   const text = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
   const list = (v) => (Array.isArray(v) ? v : []);
-  const int = (v) => (Number.isInteger(v) ? v : -1);
 
   // Stable identity for a queue item. Never include a signed decision path:
   // tap tokens carry a fresh nonce on every snapshot rebuild, which would
@@ -27,48 +26,12 @@
   // snapshot without links, the server's flag.
   const takesText = (a) => !!(a?.free_text_path || a?.free_text);
 
-  // The decision queue: the server's order (kind rank, then class, then
+  // The decision queue: the server's order (kind rank, stop lines first, then
   // age), minus items answered in this tab, with skipped items moved last.
   const buildQueue = (snap, later = new Set(), done = new Set()) => {
     const all = list(snap?.catchup?.actions)
       .filter((a) => a && typeof a === 'object' && (text(a.task) || text(a.id)) && !done.has(actionID(a)));
     return [...all.filter((a) => !later.has(actionID(a))), ...all.filter((a) => later.has(actionID(a)))];
-  };
-
-  const autonomyByTask = (snap) => {
-    const out = {};
-    for (const items of [snap?.questions, snap?.fleet, snap?.in_progress, snap?.ready_to_merge]) {
-      for (const item of list(items)) {
-        const id = text(item?.task ?? item?.bead);
-        if (id && item.autonomy && !out[id]) out[id] = item.autonomy;
-      }
-    }
-    return out;
-  };
-
-  // The level a task would really run at if set to `level`: standing levels
-  // stop at [autonomy] max, a global stop caps everything at 2.
-  const effectiveAt = (level, catalog) => {
-    const max = Number.isInteger(catalog?.config_max) ? catalog.config_max : 7;
-    let limit = level >= 8 ? level : max;
-    if (catalog?.stopped && limit > 2) limit = 2;
-    return Math.min(level, limit);
-  };
-
-  // Delegate: raise the task to the lowest level that clears this wait and
-  // hand the call to the coordinator, which takes the recommendation. This
-  // mirrors the server's resume_coordinator rule (an above-level structured
-  // wait with a class and a recommendation; never CRITICAL, RUN, a ready PR
-  // or a delegation result). The server re-checks all of it.
-  const delegatePlan = (action, ctx, catalog) => {
-    if (!action || !ctx || !ctx.can_resume_wait || ctx.blocked_reason !== 'above_level') return null;
-    if (['critical', 'run', 'merge', 'result'].includes(text(action.kind))) return null;
-    if (!(Number(action.recommendation) > 0)) return null;
-    const need = Math.max(int(ctx.unblock_level), int(ctx.resume_class));
-    if (need < 0 || need > 9 || need <= (Number.isInteger(ctx.effective_level) ? ctx.effective_level : -1)) return null;
-    if (int(ctx.resume_class) >= 0 && effectiveAt(need, catalog) < ctx.resume_class) return null;
-    const lease = need >= 8 ? (text(catalog?.default_leases?.[String(need)]) || (need === 9 ? '1h' : '4h')) : '';
-    return { level: need, lease };
   };
 
   // Choices the operator can answer in the page (each has a signed path).
@@ -97,25 +60,18 @@
   const recommendedChoice = (action) => choicesFor(action).find((c) => c.recommended) || null;
 
   // What Enter does on a decision before the operator picks anything.
-  //
-  // The harness defaults to not waiting, so where the server lets the
-  // coordinator take the call, the default hands it back (delegate) and the
-  // task stops asking for that class. That default stays inside the
-  // operator's own standing ceiling ([autonomy] max): a time-boxed L8/L9
-  // lease, a CRITICAL card and a RUN command are never pre-armed. Anything
-  // else pre-arms the worker's recommendation, a one-off answer.
-  const defaultVerb = (action, ctx, catalog) => {
+  // The worker's recommendation, when there is one. A stop line, a CRITICAL
+  // card and a RUN command are never pre-armed: those are the calls only the
+  // operator makes, so they take a deliberate pick.
+  const defaultVerb = (action) => {
     if (!action) return null;
     const kind = text(action.kind);
     if (kind === 'merge') return { verb: 'merge' };
     if (kind === 'result') return action.result_id ? { verb: 'ack' } : null;
-    if (kind === 'run' || kind === 'critical') return null;
-    const plan = delegatePlan(action, ctx, catalog);
-    const ceiling = Number.isInteger(catalog?.config_max) ? catalog.config_max : 7;
-    if (plan && !plan.lease && plan.level <= ceiling) return { verb: 'delegate', level: plan.level, lease: plan.lease };
+    if (kind === 'run' || kind === 'critical' || text(action.stop)) return null;
     const rec = recommendedChoice(action);
     if (rec) return { verb: 'choose', choice: rec.number };
-    if (kind === 'plan' && action.path && !(Number(action.class) >= 8)) return { verb: 'choose', choice: 'approve' };
+    if (kind === 'plan' && action.path) return { verb: 'choose', choice: 'approve' };
     return null;
   };
 
@@ -124,8 +80,6 @@
     if (!verb || !action) return '';
     const task = text(action.task);
     switch (verb.verb) {
-      case 'delegate':
-        return `Raise ${task} to L${verb.level}${verb.lease ? ` for ${verb.lease}` : ''} and let the coordinator take the recommendation`;
       case 'choose': {
         const c = choicesFor(action).find((x) => x.number === text(verb.choice));
         if (text(action.kind) === 'plan') return `Approve the checked plan for ${task}`;
@@ -205,7 +159,7 @@
         pr: Number(f.pr_number) || 0,
         prURL: text(f.pr_url),
         checks: text(f.checks),
-        level: text(f.autonomy?.mark) || text(f.level),
+        profile: text(f.profile),
         stale: !!f.stale,
         quota: text(f.quota_wait?.label),
         live: s && s.state === 'working' ? (s.summary || s.tool) : '',
@@ -262,15 +216,6 @@
     return Number(status) === 403 && /^(per-action WebAuthn assertions are only used for self-host sessions|self-host WebAuthn mode is not active)$/.test(m);
   };
 
-  // "5" or "8 4h" as the global level action's arguments, or null.
-  const parseGlobalLevel = (raw) => {
-    const m = /^\s*([0-8])(?:\s+(1h|4h|8h))?\s*$/.exec(text(raw));
-    if (!m) return null;
-    if (m[1] === '8' && !m[2]) return null;
-    if (m[1] !== '8' && m[2]) return null;
-    return m[2] ? { level: m[1], lease: m[2] } : { level: m[1] };
-  };
-
   // A decision's pending deadline, in a few words.
   const describeDeadline = (d, clock = (t) => new Date(t).toISOString()) => {
     const at = Date.parse(d?.at);
@@ -297,7 +242,7 @@
     id: text(e?.id),
     task: text(e?.task),
     kind: text(e?.kind),
-    cls: Number.isInteger(e?.class) && e.class >= 0 ? String(e.class) : '',
+    stop: text(e?.stop),
     text: text(e?.text),
     answer: text(e?.answer),
     by: text(e?.by),
@@ -334,15 +279,15 @@
         // A recorded answer says what was chosen, by whom and how.
         const answered = kind === 'auto' && e.kind !== 'auto';
         const shown = answered ? [e.text, e.by && `by ${e.by}`, e.via && `via ${e.via}`].filter(Boolean).join(' · ') : e.text;
-        const raw = [e.task, e.cls && `C${e.cls}`, shown].filter(Boolean).join(' ');
-        return { type: 'event', key: `e:${kind}:${e.id || i}:${raw}`, task: e.task, cls: e.cls, text: shown, raw, kind: answered ? 'answered' : kind, at: e.at, unread: true };
+        const raw = [e.task, shown].filter(Boolean).join(' ');
+        return { type: 'event', key: `e:${kind}:${e.id || i}:${raw}`, task: e.task, stop: e.stop, text: shown, raw, kind: answered ? 'answered' : kind, at: e.at, unread: true };
       };
       const auto = f.decided.map((e, i) => event('auto', e, i)).filter((r) => matches(q, r.raw));
       const changed = f.changes.map((e, i) => event('change', e, i)).filter((r) => matches(q, r.raw));
       const recent = f.items
-        .map((u) => ({ type: 'event', key: `e:update:${u.id || `${u.task}:${u.at}`}`, task: u.task, cls: '', text: u.change, raw: `${u.task} ${u.change}`, kind: 'update', at: u.at, unread: u.unread, urgent: u.urgent }))
+        .map((u) => ({ type: 'event', key: `e:update:${u.id || `${u.task}:${u.at}`}`, task: u.task, stop: '', text: u.change, raw: `${u.task} ${u.change}`, kind: 'update', at: u.at, unread: u.unread, urgent: u.urgent }))
         .filter((r) => matches(q, r.raw));
-      section('auto', 'Ran without you', auto, 'steps the dial covered');
+      section('auto', 'Ran without you', auto, 'significant steps, noted');
       section('change', 'Changed', changed, 'since you last cleared');
       section('update', 'Last 24 hours', recent, 'task updates');
       return rows;
@@ -404,7 +349,6 @@
     const groups = workGroups(snap, { queued: new Set(queue.map((a) => text(a.task))) });
     const count = (key) => groups.find((g) => g.key === key)?.rows.length || 0;
     const f = feed(snap, updates, readAt);
-    const cat = snap?.autonomy || {};
     return {
       needYou: queue.length,
       working: count('working'),
@@ -414,9 +358,7 @@
       ranWithoutYou: f.decided.filter((e) => e.kind === 'auto').length,
       unread: f.unread,
       parked: Number(snap?.catchup?.parked_count) || 0,
-      level: Number.isInteger(cat.global_level) ? cat.global_level : null,
-      stopped: !!cat.stopped,
-      cappedBy: text(cat.global_capped_by),
+      breakers: list(snap?.breakers).length,
     };
   };
 
@@ -513,7 +455,7 @@
 
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskModel = Object.freeze({
-    actionID, takesText, catchupEvent, describeAction, describeDeadline, describeHeld, needsPasskeyFallback, parseGlobalLevel, buildQueue, autonomyByTask, effectiveAt, delegatePlan, choicesFor, recommendedChoice, defaultVerb, describeVerb,
+    actionID, takesText, catchupEvent, describeAction, describeDeadline, describeHeld, needsPasskeyFallback, buildQueue, choicesFor, recommendedChoice, defaultVerb, describeVerb,
     closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
     pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,

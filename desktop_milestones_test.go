@@ -430,7 +430,7 @@ func TestDesktopNeedsMeNewQuestionVsBookkeepingAndUpgrade(t *testing.T) {
 	}
 
 	// Appending a bookkeeping note (AUTO:/PR:) does not trigger a duplicate alert.
-	th.Task.Notes += "\nAUTO: [worker L5 C2] pushed commit\nPR: https://github.com/acme/app/pull/1"
+	th.Task.Notes += "\nAUTO: [worker] pushed commit\nPR: https://github.com/acme/app/pull/1"
 	if err := reconcileDesktopWith([]Thread{th}, nil, DesktopConfig{}, now.Add(2*time.Minute), submit); err != nil {
 		t.Fatal(err)
 	}

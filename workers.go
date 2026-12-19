@@ -1011,13 +1011,13 @@ func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claude
 			At:     h.CreatedAt,
 			Kind:   journalShift,
 			Task:   b.ID,
-			Class:  classHousekeeping,
+			Class:  -1,
 			Action: "fresh-context",
 			Pass:   true,
 			Text:   fmt.Sprintf("rotated %s to a fresh session (shift #%d, %d tokens, budget %d)", b.ID, num, tail.Tokens, budget),
 		})
 	}
-	brief := buildShiftBriefWithForge(b, role, h, path, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
+	brief := buildShiftBriefWithForge(cfg, b, role, h, path, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
 	return brief + "\n## The message this session starts with\n\nIt was sent to the previous session; act on it now.\n\n" + message + "\n", nil
 }
 

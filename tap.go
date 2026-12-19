@@ -667,7 +667,6 @@ type tapServer struct {
 	fullCfg            Config
 	env                promptEnv
 	inbox              *tapInboxEnv
-	autonomy           *tapAutonomyEnv
 	deskClose          *tapCloseEnv
 	deskTasks          *tapTaskEnv
 	deskDial           func() (*DeskDaemonClient, bool)
@@ -786,8 +785,6 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/rotate", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskRotate)))
 	mux.HandleFunc("/desk/ack", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAck)))
 	mux.HandleFunc("/desk/reconcile", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskReconcile)))
-	mux.HandleFunc("/desk/autonomy", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAutonomy)))
-	mux.HandleFunc("/desk/autonomy/assertion/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskAutonomyAssertionOptions)))
 	mux.HandleFunc("/desk/close", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskClose)))
 	mux.HandleFunc("/desk/actions", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskActions)))
 	mux.HandleFunc("/desk/actions/", tapDenyFraming(tapDeskSecurityHeaders(s.handleDeskActions)))
@@ -1277,7 +1274,7 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 			return
 		}
 	} else {
-		msg, err = answerPromptVia(s.env, c.Task, c.Choice, c.Hash, s.fullCfg.operatorName(), -1, via)
+		msg, err = answerPromptVia(s.env, c.Task, c.Choice, c.Hash, s.fullCfg.operatorName(), via)
 		if err != nil {
 			s.refuse(w, http.StatusConflict, c.Task, "the tap was recorded but the prompt was not answered: "+err.Error())
 			return

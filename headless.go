@@ -265,7 +265,7 @@ func (j *headlessJournal) retry(e *headlessEvent, reason string, c HeadlessConfi
 	return j.save()
 }
 func headlessWorkerText(en headlessEnrollment) string {
-	return fmt.Sprintf("[quartermaster: automated follow-through, not the user, approves nothing] Fresh read confirms the enrolled PR %s at %s is merged. Inspect your task, saved work and any uncertain action receipts first. Continue only the already-authorized remaining scope, rechecking autonomy and exact resource state before each action. Never replay an action with unknown outcome. This is not approval, an answer to a blocker, or permission to install/deploy. Record verified outcomes or the exact blocker in Tasks. Delivery and ending a turn are not completion.", en.PR, en.Head)
+	return fmt.Sprintf("[quartermaster: automated follow-through, not the user, approves nothing] Fresh read confirms the enrolled PR %s at %s is merged. Inspect your task, saved work and any uncertain action receipts first. Continue only the already-authorized remaining scope, rechecking the stop lines and exact resource state before each action. Never replay an action with unknown outcome. This is not approval, an answer to a blocker, or permission to install/deploy. Record verified outcomes or the exact blocker in Tasks. Delivery and ending a turn are not completion.", en.PR, en.Head)
 }
 func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headlessEvent, d headlessDeps) error {
 	now := d.now()
@@ -308,7 +308,7 @@ func (j *headlessJournal) step(c headlessControl, hc HeadlessConfig, e *headless
 		return j.block(e, "task-not-active", now)
 	}
 	if e.State == "explicitly-blocked" && e.Request == "" {
-		// Only a changed task blocker or newly passing autonomy is evidence to
+		// Only a changed task blocker or a reset circuit breaker is evidence to
 		// requeue. Provider failures, changed scope and model refusals require
 		// explicit foreground investigation, never periodic model retries.
 		switch e.Reason {

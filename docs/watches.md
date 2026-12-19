@@ -167,4 +167,4 @@ Even when `allow_cmd = true`:
 - Captured stdout and stderr are size-bounded so noisy commands cannot exhaust
   memory.
 - Keep `cmd` probes strictly read-only. Never use a watch probe to mutate state
-  or bypass the autonomy dial.
+  or bypass a stop line.

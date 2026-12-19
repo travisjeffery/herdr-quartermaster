@@ -251,12 +251,12 @@ func TestBriefGenerationInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Implementer with worktree=true and no role instructions preserves brief() verbatim.
+	// Implementer with worktree=true and no role instructions preserves brief(defaultConfig(), ) verbatim.
 	imp := builtinRolePreset(roleImplementer)
-	wantImp := brief(b, "tj/task-42-review", "/wt/task-42", "ENG-10", "Global rule.")
-	gotImp := briefForRole(b, imp, "tj/task-42-review", "/wt/task-42", "", "ENG-10", "Global rule.", "")
+	wantImp := brief(defaultConfig(), b, "tj/task-42-review", "/wt/task-42", "ENG-10", "Global rule.")
+	gotImp := briefForRole(defaultConfig(), b, imp, "tj/task-42-review", "/wt/task-42", "", "ENG-10", "Global rule.", "")
 	if gotImp != wantImp {
-		t.Errorf("implementer brief diverged from brief():\ngot:\n%s\nwant:\n%s", gotImp, wantImp)
+		t.Errorf("implementer brief diverged from brief(defaultConfig(), ):\ngot:\n%s\nwant:\n%s", gotImp, wantImp)
 	}
 
 	// Non-implementer briefs must omit PR-authoring and auto-merge boilerplate.
@@ -277,7 +277,7 @@ func TestBriefGenerationInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loadRoleInstructions(%s): %v", name, err)
 		}
-		got := briefForRole(b, role, "", "/state/roles/task-42", "/src/app", "ENG-10", "Global standing rule.", roleInstr)
+		got := briefForRole(defaultConfig(), b, role, "", "/state/roles/task-42", "/src/app", "ENG-10", "Global standing rule.", roleInstr)
 		for _, bad := range forbidden {
 			if strings.Contains(got, bad) {
 				t.Errorf("%s brief unexpectedly contains PR-authoring/auto-merge text %q:\n%s", name, bad, got)
@@ -300,7 +300,7 @@ func TestBriefGenerationInvariants(t *testing.T) {
 	}
 
 	// Role-specific semantic requirements.
-	revText := briefForRole(b, builtinRolePreset(roleReviewer), "", "/state/roles/task-42", "/src/app", "", "", "")
+	revText := briefForRole(defaultConfig(), b, builtinRolePreset(roleReviewer), "", "/state/roles/task-42", "/src/app", "", "", "")
 	for _, must := range []string{"skeptical", "head commit SHA", "needs_me", "file/line", "never include task IDs", "only when"} {
 		if !strings.Contains(strings.ToLower(revText), strings.ToLower(must)) {
 			t.Errorf("reviewer brief missing %q", must)
@@ -309,7 +309,7 @@ func TestBriefGenerationInvariants(t *testing.T) {
 	if strings.Contains(revText, "ONLY when") {
 		t.Errorf("reviewer brief still contains shouted prose booster ONLY")
 	}
-	invText := briefForRole(b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-42", "/src/app", "", "", "")
+	invText := briefForRole(defaultConfig(), b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-42", "/src/app", "", "", "")
 	for _, must := range []string{"strictly read-only", "Make no mutations", "follow-up tasks"} {
 		if !strings.Contains(invText, must) {
 			t.Errorf("investigator brief missing %q", must)
@@ -318,13 +318,13 @@ func TestBriefGenerationInvariants(t *testing.T) {
 	if strings.Contains(invText, "ZERO mutations") {
 		t.Errorf("investigator brief still contains shouted prose booster ZERO")
 	}
-	rollText := briefForRole(b, builtinRolePreset(roleRollout), "", "/state/roles/task-42", "/src/app", "", "", "")
+	rollText := briefForRole(defaultConfig(), b, builtinRolePreset(roleRollout), "", "/state/roles/task-42", "/src/app", "", "", "")
 	for _, must := range []string{"rolling-out", "Actions run URL", "quartermaster gate plan", "Acceptance"} {
 		if !strings.Contains(rollText, must) {
 			t.Errorf("rollout brief missing %q", must)
 		}
 	}
-	arText := briefForRole(b, builtinRolePreset(roleAutoresearch), "tj/task-42-opt", "/wt/task-42", "", "", "", "")
+	arText := briefForRole(defaultConfig(), b, builtinRolePreset(roleAutoresearch), "tj/task-42-opt", "/wt/task-42", "", "", "", "")
 	for _, must := range []string{"pi-autoresearch", "QUARTERMASTER_AUTORESEARCH_MANIFEST", "run_experiment", "lock:bench-cpu", "autoresearch:running", "quartermaster autoresearch check-clean"} {
 		if !strings.Contains(arText, must) {
 			t.Errorf("autoresearch brief missing %q", must)
@@ -364,7 +364,7 @@ func TestWorkerArgsMergingAndPiExcludeTools(t *testing.T) {
 		Args:         []string{"--no-lens-context"},
 		ExcludeTools: []string{"edit", "mcp__memory__memory_delete", "write"},
 	}
-	gotPi := cfg.workerArgs("pi", false, piRole)
+	gotPi := cfg.workerArgs("pi", piRole)
 	wantPi := []string{
 		"--approve",
 		"--model", "anthropic/claude-opus-5-5",
@@ -394,21 +394,21 @@ func TestWorkerArgsMergingAndPiExcludeTools(t *testing.T) {
 	}
 
 	// claude: replaces --model= and --effort, keeps --continue last.
-	gotClaude := cfg.workerArgs("claude", false, EffectiveRole{Model: "sonnet", Thinking: "high"}, resumeArgs["claude"]...)
+	gotClaude := cfg.workerArgs("claude", EffectiveRole{Model: "sonnet", Thinking: "high"}, resumeArgs["claude"]...)
 	wantClaude := []string{"--model", "sonnet", "--effort", "high", "--continue"}
 	if !slices.Equal(gotClaude, wantClaude) {
 		t.Errorf("claude workerArgs:\n got %q\nwant %q", gotClaude, wantClaude)
 	}
 
 	// muse: replaces --effort= with --reasoning-effort, keeps resume --last at end.
-	gotMuse := cfg.workerArgs("muse", false, EffectiveRole{Model: "m1", Thinking: "high"}, resumeArgs["muse"]...)
+	gotMuse := cfg.workerArgs("muse", EffectiveRole{Model: "m1", Thinking: "high"}, resumeArgs["muse"]...)
 	wantMuse := []string{"--disable-sandbox", "--reasoning-effort", "high", "--model", "m1", "resume", "--last"}
 	if !slices.Equal(gotMuse, wantMuse) {
 		t.Errorf("muse workerArgs:\n got %q\nwant %q", gotMuse, wantMuse)
 	}
 
 	// codex: replaces -m with --model and -c/-c=/--config/--config= model_reasoning_effort=... with --config, keeps resume --last at end.
-	gotCodex := cfg.workerArgs("codex", false, EffectiveRole{Model: "o4", Thinking: "high"}, resumeArgs["codex"]...)
+	gotCodex := cfg.workerArgs("codex", EffectiveRole{Model: "o4", Thinking: "high"}, resumeArgs["codex"]...)
 	wantCodex := []string{"--model", "o4", "--config", "model_reasoning_effort=high", "resume", "--last"}
 	if !slices.Equal(gotCodex, wantCodex) {
 		t.Errorf("codex workerArgs:\n got %q\nwant %q", gotCodex, wantCodex)
@@ -426,7 +426,7 @@ func TestWorkerArgsMergingAndPiExcludeTools(t *testing.T) {
 	}
 
 	// agy: replaces --model and appends --effort.
-	gotAgy := cfg.workerArgs("agy", false, EffectiveRole{Model: "gemini-4-neon-xhigh", Thinking: "xhigh"}, resumeArgs["agy"]...)
+	gotAgy := cfg.workerArgs("agy", EffectiveRole{Model: "gemini-4-neon-xhigh", Thinking: "xhigh"}, resumeArgs["agy"]...)
 	wantAgy := []string{"--mode", "auto", "--model", "gemini-4-neon-xhigh", "--effort", "xhigh", "--continue"}
 	if !slices.Equal(gotAgy, wantAgy) {
 		t.Errorf("agy workerArgs:\n got %q\nwant %q", gotAgy, wantAgy)
@@ -445,28 +445,28 @@ func TestWorkerArgsMergingAndPiExcludeTools(t *testing.T) {
 	invRole, _ := cleanCfg.resolveRole(roleInvestigator)
 	rollInherit, _ := cleanCfg.resolveRole(roleRollout)
 	impRole, _ := cleanCfg.resolveRole(roleImplementer)
-	if got := cleanCfg.workerArgs("claude", false, revRole); !slices.Equal(got, []string{"--effort", "high"}) {
+	if got := cleanCfg.workerArgs("claude", revRole); !slices.Equal(got, []string{"--effort", "high"}) {
 		t.Errorf("claude reviewer calibrated args = %q", got)
 	}
-	if got := cleanCfg.workerArgs("claude", false, invRole); !slices.Equal(got, []string{"--effort", "medium"}) {
+	if got := cleanCfg.workerArgs("claude", invRole); !slices.Equal(got, []string{"--effort", "medium"}) {
 		t.Errorf("claude investigator calibrated args = %q", got)
 	}
-	if got := cleanCfg.workerArgs("claude", false, rollInherit); !slices.Equal(got, []string{"--effort", "medium"}) {
+	if got := cleanCfg.workerArgs("claude", rollInherit); !slices.Equal(got, []string{"--effort", "medium"}) {
 		t.Errorf("claude rollout inherit args = %q, want base [--effort medium]", got)
 	}
-	if got := cleanCfg.workerArgs("claude", false, impRole); !slices.Equal(got, []string{"--effort", "medium"}) {
+	if got := cleanCfg.workerArgs("claude", impRole); !slices.Equal(got, []string{"--effort", "medium"}) {
 		t.Errorf("claude implementer args = %q, want base [--effort medium]", got)
 	}
-	if got := defaultConfig().workerArgs("codex", false, builtinRolePreset(roleRollout)); !slices.Equal(got, []string{"--config", "model_reasoning_effort=low"}) {
+	if got := defaultConfig().workerArgs("codex", builtinRolePreset(roleRollout)); !slices.Equal(got, []string{"--config", "model_reasoning_effort=low"}) {
 		t.Errorf("codex rollout calibrated args = %q", got)
 	}
-	if got := defaultConfig().workerArgs("muse", false, builtinRolePreset(roleReviewer)); !slices.Contains(got, "--reasoning-effort") || !slices.Contains(got, "high") {
+	if got := defaultConfig().workerArgs("muse", builtinRolePreset(roleReviewer)); !slices.Contains(got, "--reasoning-effort") || !slices.Contains(got, "high") {
 		t.Errorf("muse reviewer calibrated args = %q", got)
 	}
-	if got := defaultConfig().workerArgs("agy", false, builtinRolePreset(roleInvestigator)); !slices.Equal(got, []string{"--mode", "auto", "--effort", "medium"}) {
+	if got := defaultConfig().workerArgs("agy", builtinRolePreset(roleInvestigator)); !slices.Equal(got, []string{"--mode", "auto", "--effort", "medium"}) {
 		t.Errorf("agy investigator calibrated args = %q", got)
 	}
-	if got := defaultConfig().workerArgs("pi", false, builtinRolePreset(roleReviewer)); !slices.Contains(got, "--thinking") || !slices.Contains(got, "high") {
+	if got := defaultConfig().workerArgs("pi", builtinRolePreset(roleReviewer)); !slices.Contains(got, "--thinking") || !slices.Contains(got, "high") {
 		t.Errorf("pi reviewer calibrated args = %q", got)
 	}
 }
@@ -911,16 +911,16 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 	if got, err := rolloutTarget(b); err != nil || got != "dev" {
 		t.Fatalf("rolloutTarget = %q, %v; want dev", got, err)
 	}
-	// Rollout brief surfaces target and target-scoped autonomy check.
-	rb := briefForRole(b, builtinRolePreset(roleRollout), "", "/state/roles/roll-1", "/r", "", "", "")
-	for _, want := range []string{"Target environment/stack: `dev`", "--action rollout --target dev", "rolling-out"} {
+	// Rollout brief surfaces target and the gate-plan interlock.
+	rb := briefForRole(defaultConfig(), b, builtinRolePreset(roleRollout), "", "/state/roles/roll-1", "/r", "", "", "")
+	for _, want := range []string{"Target environment/stack: `dev`", "Gate every preview for `dev`", "rolling-out"} {
 		if !strings.Contains(rb, want) {
 			t.Errorf("rolloutBrief missing %q:\n%s", want, rb)
 		}
 	}
-	// Reviewer brief surfaces ping-pong verdict handoff command and --action approve check without PR-authoring boilerplate.
-	revText := briefForRole(Task{ID: "rev-1", Title: "Review change"}, builtinRolePreset(roleReviewer), "", "/state/roles/rev-1", "/r", "", "", "")
-	if !strings.Contains(revText, "quartermaster review verdict") || !strings.Contains(revText, "quartermaster autonomy check rev-1 --action approve") || strings.Contains(revText, "auto-merge") {
+	// Reviewer brief surfaces ping-pong verdict handoff and profile-governed approval without PR-authoring boilerplate.
+	revText := briefForRole(defaultConfig(), Task{ID: "rev-1", Title: "Review change"}, builtinRolePreset(roleReviewer), "", "/state/roles/rev-1", "/r", "", "", "")
+	if !strings.Contains(revText, "quartermaster review verdict") || !strings.Contains(revText, "only when the task or profile says approving is part of the job") || strings.Contains(revText, "auto-merge") {
 		t.Errorf("reviewerBrief missing verdict/approve command or leaked auto-merge:\n%s", revText)
 	}
 
@@ -981,7 +981,7 @@ func TestRoleUnknownErrorHintAndAutoresearchForgeAgnosticBrief(t *testing.T) {
 	if _, err := cfg.resolveRole("nonexistent"); err == nil || !strings.Contains(err.Error(), "quartermaster roles") {
 		t.Errorf("unknown role err = %v, want quartermaster roles hint", err)
 	}
-	ar := briefForRoleWithForge(
+	ar := briefForRoleWithForge(defaultConfig(),
 		Task{ID: "ar-2", Title: "Tune parser"},
 		builtinRolePreset(roleAutoresearch),
 		"alice/ar-2-tune", "/wt/ar-2", "", "", "", "", false,
@@ -991,7 +991,7 @@ func TestRoleUnknownErrorHintAndAutoresearchForgeAgnosticBrief(t *testing.T) {
 			t.Errorf("forge-agnostic autoresearch brief leaked GitHub token %q:\n%s", bad, ar)
 		}
 	}
-	for _, want := range []string{"QUARTERMASTER_AUTORESEARCH_MANIFEST", "quartermaster autoresearch check-clean", "approved branch merge"} {
+	for _, want := range []string{"QUARTERMASTER_AUTORESEARCH_MANIFEST", "quartermaster autoresearch check-clean", "record the finalized commit SHA"} {
 		if !strings.Contains(ar, want) {
 			t.Errorf("forge-agnostic autoresearch brief missing %q:\n%s", want, ar)
 		}
@@ -1023,7 +1023,7 @@ func TestStreamlinedRoleGuidanceAndNoMandatoryHandoffs(t *testing.T) {
 	}
 
 	b := Task{ID: "task-stream", Title: "Diagnose and fix cache race", Status: StatusInProgress}
-	inv := briefForRole(b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-stream", "/r", "", "", "")
+	inv := briefForRole(defaultConfig(), b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-stream", "/r", "", "", "")
 	for _, want := range []string{
 		"strict read-only isolation boundary",
 		"one implementer can own the fix end-to-end",
@@ -1034,7 +1034,7 @@ func TestStreamlinedRoleGuidanceAndNoMandatoryHandoffs(t *testing.T) {
 		}
 	}
 
-	rev := briefForRole(b, builtinRolePreset(roleReviewer), "", "/state/roles/task-stream", "/r", "", "", "")
+	rev := briefForRole(defaultConfig(), b, builtinRolePreset(roleReviewer), "", "/state/roles/task-stream", "/r", "", "", "")
 	for _, want := range []string{
 		"avoid redundant churn over passing automated checks",
 		"respect any configured review-loop round cap",

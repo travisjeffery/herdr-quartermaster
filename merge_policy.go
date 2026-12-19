@@ -90,15 +90,12 @@ func mergePlanPolicy(cfg Config, b Task, pr PR, approval planEvent) MergePolicy 
 	return mergeTaskPolicy(cfg, b, pr, true)
 }
 
-// tickerMergePolicy is a read-only advisory check. The executor independently
-// rechecks the plan's digest approval, level and budget immediately before an
-// action. GitHub mergeability never substitutes for that authorization.
+// tickerMergePolicy is a read-only advisory check: the task is in progress
+// and the PR is its own. Whether merging was called for is in the task and
+// the repo profile, which the worker reads; the executor independently
+// rechecks the plan's digest approval and every GitHub prerequisite
+// immediately before it merges. GitHub mergeability never substitutes for
+// that.
 func tickerMergePolicy(cfg Config, b Task, pr PR) MergePolicy {
-	class, err := cfg.actionClass(b, "merge", "", "")
-	if m := prURL.FindStringSubmatch(pr.URL); m != nil {
-		_, name, _ := strings.Cut(m[1], "/")
-		class = max(class, cfg.Autonomy.MergeClass[name])
-	}
-	level, _ := cfg.taskLevel(b, autonomyStopped())
-	return mergeTaskPolicy(cfg, b, pr, err == nil && level >= class)
+	return mergeTaskPolicy(cfg, b, pr, true)
 }

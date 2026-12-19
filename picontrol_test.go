@@ -281,11 +281,11 @@ func TestPiAskPrompt(t *testing.T) {
 }
 
 // quartermaster prompt and answer reach a pi worker's ask over its socket,
-// with the same hash and autonomy checks as a prompt on screen.
+// with the same hash and stop lines as a prompt on screen.
 func TestAnswerPiAsk(t *testing.T) {
 	ask := &piAsk{ID: "1-abc", Command: "git push --force", Reason: "r", Options: []string{"Yes, run it", "No, block it"}}
 	var answered []string
-	f := &fakePane{screens: []string{"nothing on screen"}, level: 4}
+	f := &fakePane{screens: []string{"nothing on screen"}}
 	env := f.env()
 	env.piAsk = func(host string, a *Agent) (*piAsk, bool, error) { return ask, true, nil }
 	env.piAnswer = func(a *Agent, id string, choice int, by string) error {
@@ -298,22 +298,22 @@ func TestAnswerPiAsk(t *testing.T) {
 	if err != nil || !strings.Contains(out, "["+p.Hash+"]") || !strings.Contains(out, "git push --force") {
 		t.Fatalf("show: %q, %v", out, err)
 	}
-	if _, err := answerPrompt(env, "b-1", "1", "deadbeef", "coordinator", 2); err == nil || !strings.Contains(err.Error(), "the prompt changed") {
+	if _, err := answerPrompt(env, "b-1", "1", "deadbeef", "coordinator"); err == nil || !strings.Contains(err.Error(), "the prompt changed") {
 		t.Errorf("wrong hash: %v", err)
 	}
-	if _, err := answerPrompt(env, "b-1", "1", p.Hash, "coordinator", 5); !errors.Is(err, errNotAutonomous) {
-		t.Errorf("above level: %v", err)
+	if _, err := answerPrompt(env, "b-1", "1", p.Hash, "coordinator"); err == nil || !strings.Contains(err.Error(), "irreversible stays with") {
+		t.Errorf("force-push: %v", err)
 	}
 	if len(answered) != 0 || len(f.sent) != 0 {
 		t.Fatalf("answered %q, keys %q", answered, f.sent)
 	}
-	if _, err := answerPrompt(env, "b-1", "yes", p.Hash, "coordinator", 2); err != nil {
+	if _, err := answerPrompt(env, "b-1", "no", p.Hash, "coordinator"); err != nil {
 		t.Fatal(err)
 	}
-	if len(answered) != 1 || answered[0] != "b-1 1-abc 1 coordinator" || len(f.sent) != 0 {
+	if len(answered) != 1 || answered[0] != "b-1 1-abc 2 coordinator" || len(f.sent) != 0 {
 		t.Errorf("answered %q, keys %q", answered, f.sent)
 	}
-	if len(f.notes) != 1 || !strings.HasPrefix(f.notes[0], "AUTO: [coordinator L4 C2] PROMPT ANSWERED: 1 Yes, run it to pi guard asks: Bash command: git push --force ["+p.Hash+"]") {
+	if len(f.notes) != 1 || !strings.HasPrefix(f.notes[0], "AUTO: [coordinator] PROMPT ANSWERED: 2 No, block it to pi guard asks: Bash command: git push --force ["+p.Hash+"]") {
 		t.Errorf("notes = %q", f.notes)
 	}
 	// Nothing waiting: no prompt, and the screen isn't read instead.
@@ -494,7 +494,7 @@ func TestMsgSteerSocket(t *testing.T) {
 			t.Fatalf("record = %+v", m)
 		}
 		if !slices.Equal(f.checks, []string{"b-1 steer coordinator"}) || len(f.notes) != 1 ||
-			!strings.HasPrefix(f.notes[0], "b-1 AUTO: [coordinator L3 C3] pi control-socket steer attempt "+m.ID+" by coordinator; text hash ") ||
+			!strings.HasPrefix(f.notes[0], "b-1 AUTO: [coordinator] pi control-socket steer attempt "+m.ID+" by coordinator; text hash ") ||
 			strings.Contains(f.notes[0], msgRelayText) {
 			t.Fatalf("checks %q, notes %q", f.checks, f.notes)
 		}
@@ -505,10 +505,10 @@ func TestMsgSteerSocket(t *testing.T) {
 
 	t.Run("fails", func(t *testing.T) {
 		f, h := start(t, false)
-		f.enforceErr = fmt.Errorf("%w: steer (class 3) is above b-1's level 2", errNotAutonomous)
+		f.enforceErr = fmt.Errorf("%w: automated steps on b-1 are paused (3 failed steers in 10m)", errBreaker)
 		out, err := f.tell(messageSendOpts{NotAfter: notAfter, Urgency: messageInterrupt})
 		first, second, _ := strings.Cut(out, "\n")
-		if err != nil || !strings.HasPrefix(first, "not interrupting: the steer autonomy check (quartermaster autonomy check b-1 --action steer) did not pass for coordinator: not autonomous") ||
+		if err != nil || !strings.HasPrefix(first, "not interrupting: the steer check did not pass for coordinator: circuit breaker") ||
 			!strings.HasSuffix(first, "; it goes next_turn instead") || !strings.HasPrefix(second, "held: b-1 is working; msg-") {
 			t.Fatalf("tell: %q, %v", out, err)
 		}
@@ -533,7 +533,7 @@ func TestMsgSteerSocket(t *testing.T) {
 
 	t.Run("fails, no deadline", func(t *testing.T) {
 		f, h := start(t, false)
-		f.enforceErr = errNotAutonomous
+		f.enforceErr = errBreaker
 		out, err := f.tell(messageSendOpts{Urgency: messageInterrupt})
 		if err != nil || !strings.HasPrefix(out, "not interrupting: ") || !strings.Contains(out, "\ndelivered msg-") || !strings.HasSuffix(out, " over its control socket, queued behind its running turn\n") {
 			t.Fatalf("tell: %q, %v", out, err)

@@ -54,7 +54,7 @@ Usage:
   quartermaster rollout chain|status ...               attach or inspect dependent role:rollout tasks for target environments
   quartermaster rpc status|output|events <task>        inspect a native worker (no Herdr needed)
   quartermaster rpc tell <task> <request-id> <text>     idempotent submission/reconciliation; never replays intent
-  quartermaster rpc steer <task> <request-id> <text>    explicit running-turn steering (class 3); never tell fallback
+  quartermaster rpc steer <task> <request-id> <text>    explicit running-turn steering; never tell fallback
   quartermaster rpc fork <source> <dest> <entry-id>    prepare a parked independent checkpoint copy; source stopped
   quartermaster rpc fork-status <dest>                inspect durable fork intent/completion; never retry it
   quartermaster rpc receipt <task> <request-id>        reconcile a possibly delivered message, even after exit
@@ -73,7 +73,7 @@ Usage:
   quartermaster headless enroll|run|pause|takeover|resume|status|watch|reports|ack
                                                        opt-in fenced native coordinator (docs/pi-headless.md)
   quartermaster context [--compact] [--section S,...] [--json]  the coordinator's per-turn digest
-                [--view desk|exec|auto]                (S: summary,autonomy,inbox,threads,linear,next,ready);
+                [--view desk|exec|auto]                (S: summary,profiles,inbox,threads,linear,next,ready);
                                                        --view desk is the delegated desk session's three sections
   quartermaster show <task> [--json]                   show one task from the store (read-only)
   quartermaster memory get <key> [--json]              read one stored memory by key (read-only)
@@ -106,7 +106,7 @@ Usage:
   quartermaster stale [--days N] [--release]           claims with no agent or worktree untouched N days
                 [--by WHO]                             (default 7); --release reopens them
   quartermaster verify [<task>...] [--yes]             stale tasks with evidence they are already done; --yes
-                                                       closes (at autonomy level 3+) or flags them like the ticker
+                                                       closes or flags them like the ticker
   quartermaster board [--queue]                        every open task by state (or --queue for the Needs You
                 [--decision <dec-id>]                  decision queue): act on them, tidy up finished work;
                                                        --decision puts the queue cursor on one exact question
@@ -123,18 +123,12 @@ Usage:
                 [--tracker T] [--agent K]              agent view, and summary (M: github|auto|none; T: none|linear;
                 [--branch-prefix P] [--operator WHO]   never overwrites an existing config.toml)
   quartermaster unconfigure                            stop the ticker, remove the view and sidebar tokens
-  quartermaster autonomy level                         the dial: global level, max, leases, each active
-                                                       task's effective level (advisory)
-  quartermaster autonomy level N|- [<task>...]         set the global level, or tasks' own and tell their
-                [--for D]                              workers; - goes back to the global/config level;
-                                                       8 needs --for (default 4h), 9 only on tasks with --for
-  quartermaster autonomy check <task> [--class N]      exit 0 only if the task may take a step of class N
-                [--action A [--target T]] [--probe]    (or action A, on target T) without the operator right now;
-                [--amount USD[/month]]                 --action spend is class 4 up to $500, one charge or
-                                                       per month, else 7 (7 too with no --amount); --probe
-                                                       is read-only (never journals or trips the breaker)
-  quartermaster autonomy on|off                        off caps every task at level 2 until on
-  quartermaster autonomy grant|revoke <task>           level 7 or 2 on a task (the old autonomous/supervised)
+  quartermaster profile [<task>] [--repo KEY] [--json]  the standing guidance a task or repo gets, and the stop
+                                                       lines (no argument: every configured repo). A task's text
+                                                       authorizes its work; [profiles] in config says how far
+                                                       work in a repo goes when the task doesn't say
+  quartermaster breaker [reset <task>...] [--json]   tasks whose automated steps are paused after repeated
+                                                       failures; only the operator resets one
   quartermaster tell <task> <text>                     prompt the task's worker: a pi worker over its control
                                                        socket, queued behind a running turn; others typed into
                                                        the pane, only when at rest
@@ -148,8 +142,8 @@ Usage:
                                                        lists the questions the delegated background coordinator's
                                                        own pi raised, which only the operator answers
   quartermaster answer <task> <choice> --expect HASH   answer a live approval prompt (or a task's structured
-                [--question] [--by WHO] [--class N]    needs_me question with --question) only if it still
-                [--reason R]                           has HASH; enforces the autonomy dial when --by is not the operator
+                [--question] [--by WHO]    needs_me question with --question) only if it still
+                [--reason R]                           has HASH; a stop line, CRITICAL: or RUN: stays with the operator
   quartermaster tap links <task>                       signed one-time links (options + free text) that answer
                                                        the task's prompt or needs_me question as the operator when tapped
                                                        from an allowed phone (needs [tap] enabled; the ticker
@@ -162,24 +156,23 @@ Usage:
                                                        hands it to tap service)
   quartermaster tap passkey enroll|list|revoke         enroll (interactive TTY), list, or revoke W3C WebAuthn
                                                        passkeys for opt-in Tailscale HTTPS self-host /desk access
-  quartermaster gate plan <file|-> [--expect op=N,...] print a pulumi preview --json or tofu show -json
-                [--target T]                           plan's class on target T (5/6/7 by [autonomy] prod/dev, 8
-                                                       delete/replace in prod or stateful, 9 widespread or
-                                                       unknown op); exit 0 only for no delete, replace or
-                                                       unknown op (and, with --expect, exactly those changes)
-  quartermaster plan check <file|->                    classify an execution plan (JSON: task, steps of op, target,
-                                                       args, pre) by its highest step, store it under its SHA-256
-                                                       digest and approve it for 1h if the task's level reaches it;
-                                                       else exit nonzero naming the digest for the operator
+  quartermaster gate plan <file|-> [--expect op=N,...] check a pulumi preview --json or tofu show -json plan
+                [--target T]                           against [targets] prod/dev; exit 0 only for no delete,
+                                                       replace or unknown op (and, with --expect, exactly those
+                                                       changes). Anything else is a stop line for the operator
+  quartermaster plan check <file|->                    check an execution plan (JSON: task, steps of op, target,
+                                                       args, pre), store it under its SHA-256 digest and approve
+                                                       it for 1h when every step is routine; a step that crosses
+                                                       a stop line exits nonzero naming the digest
   quartermaster plan approve <digest> --by <op> [--for D]
                                                        operator's approval of a checked plan (default 1h)
-  quartermaster plan status <digest>                   a checked plan, its classes, its approval and its run
+  quartermaster plan status <digest>                   a checked plan, what stops for you, its approval and its run
   quartermaster plan run <file|->                      send a plan to the executor on its task's socket
                                                        ($QUARTERMASTER_EXEC_SOCKET): checked unless approved, then
                                                        run step by step; exit 0 only when every step is done
   quartermaster plan resume <digest>                   the executor continues a stopped plan (after the operator approves it)
-  quartermaster card ask <task> (--file F | --question Q --option A --option B --class N [...])
-                                                       write a structured question card, mirror QUESTION:/OPTIONS:/CLASS:, set needs_me
+  quartermaster card ask <task> (--file F | --question Q --option A --option B [--stop LINE] [...])
+                                                       write a structured question card, mirror QUESTION:/OPTIONS:/STOP:, set needs_me
   quartermaster card milestone <task> --phase P --summary S [--status info|ok|warn|blocked] [...]
                                                        append a structured milestone record and MILESTONE note
   quartermaster card show <task> [--json]              inspect a task's active/stale question card and milestones
@@ -198,8 +191,8 @@ Usage:
   quartermaster version
 
 K is the agent kind: claude, codex, muse, pi or agy; dispatch and focus also take auto.
-WHO is who decided: coordinator (the default), worker (close) or human (or configured operator). Without --by human, dispatch, resume,
-stale --release and answer refuse a step above the task's autonomy level and note
-the ones they take ("AUTO: [coordinator L4 C3] ..."). The delegated background
-coordinator (QUARTERMASTER_LAYER=exec) can never pass the operator as WHO, run
-focus or board, or change the autonomy dial: every goal reaches it relayed.
+WHO is who decided: coordinator (the default), worker (close) or human (or configured operator). A task's text
+authorizes its work and its repository profile says how far work there goes; dispatch, resume, stale --release
+and answer note the significant steps they take ("AUTO: [coordinator] ...") and refuse only a stop line or a
+tripped circuit breaker. The delegated background coordinator (QUARTERMASTER_LAYER=exec) can never pass the
+operator as WHO, run focus or board, or reset a breaker: every goal reaches it relayed.

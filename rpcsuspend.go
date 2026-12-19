@@ -49,7 +49,8 @@ type rpcSuspendRecord struct {
 	WaitKind          string   `json:"wait_kind"`
 	Critical          bool     `json:"critical,omitempty"`
 	HumanOnly         bool     `json:"human_only,omitempty"`
-	ClassN            int      `json:"class_n"`
+	ClassN            int      `json:"class_n"` // dial-era waits only
+	Stop              string   `json:"stop,omitempty"`
 	PendingRun        bool     `json:"pending_run,omitempty"`
 	RunCommand        string   `json:"run_command,omitempty"`
 	ObligationIDs     []string `json:"obligation_ids,omitempty"`
@@ -174,6 +175,7 @@ type rpcWaitBoundary struct {
 	Critical         bool
 	HumanOnly        bool
 	ClassN           int
+	Stop             string
 	PendingRun       bool
 	RunCommand       string
 }
@@ -405,12 +407,11 @@ func rpcExtractWaitBoundary(b Task) (rpcWaitBoundary, error) {
 
 	critical := false
 	classN := -1
+	stop := ""
 	if hasStruct {
-		critical = qStruct.isCritical()
-		classN = qStruct.ClassN
+		critical, classN, stop = qStruct.isCritical(), qStruct.ClassN, qStruct.stopReason()
 	} else if hasFree {
-		critical = qFree.isCritical()
-		classN = qFree.ClassN
+		critical, classN, stop = qFree.isCritical(), qFree.ClassN, qFree.stopReason()
 	}
 	for _, l := range afterLines {
 		if strings.HasPrefix(l, "CRITICAL:") {
@@ -419,9 +420,17 @@ func rpcExtractWaitBoundary(b Task) (rpcWaitBoundary, error) {
 		if _, cn, ok := parseClassLine(l); ok && classN < 0 && cn >= 0 {
 			classN = cn
 		}
+		if why, ok := parseStopLine(l); ok && stop == "" {
+			stop = why
+		}
+	}
+	if classN >= 8 && stop == "" {
+		stop = "a stop line (parked under the old dial)"
 	}
 
-	humanOnly := critical || pendingRun || classN < 0 || classN > maxStanding || !hasStruct
+	// A structured routine question can be answered by the coordinator, so
+	// its wait doesn't need the operator's own receipt. Everything else does.
+	humanOnly := critical || pendingRun || stop != "" || !hasStruct
 
 	var (
 		waitKind         string
@@ -461,6 +470,7 @@ func rpcExtractWaitBoundary(b Task) (rpcWaitBoundary, error) {
 		Critical:         critical,
 		HumanOnly:        humanOnly,
 		ClassN:           classN,
+		Stop:             stop,
 		PendingRun:       pendingRun,
 		RunCommand:       runCmd,
 	}, nil
@@ -557,6 +567,7 @@ func rpcSuspend(env rpcSuspendEnv, id string) (*rpcSuspendRecord, error) {
 		Critical:          wb.Critical,
 		HumanOnly:         wb.HumanOnly,
 		ClassN:            wb.ClassN,
+		Stop:              wb.Stop,
 		PendingRun:        wb.PendingRun,
 		RunCommand:        wb.RunCommand,
 		WaitNoteLineCount: len(noteLines(b.Notes)),
@@ -764,7 +775,7 @@ func rpcValidateWaitReceipt(
 		// If a structured question was also paired with RUN:, require a verified
 		// operator/valid answer recorded after the wait as well (never bypass paired gates).
 		if susp.QuestionHash != "" {
-			if !rpcNotesHaveValidPairedAnswer(env.Cfg, liveTask.Notes, susp.QuestionHash, susp.WaitNoteLineCount, susp.HumanOnly || susp.Critical || susp.ClassN > maxStanding || susp.ClassN < 0) {
+			if !rpcNotesHaveValidPairedAnswer(env.Cfg, liveTask.Notes, susp.QuestionHash, susp.WaitNoteLineCount, susp.humanOnly()) {
 				return rpcVerifiedReceipt{}, fmt.Errorf("paired question [%s] on %s lacks a verified answer", susp.QuestionHash, liveTask.ID)
 			}
 		}
@@ -820,7 +831,7 @@ func rpcValidateWaitReceipt(
 	if corroboratedLine != answerText {
 		return rpcVerifiedReceipt{}, fmt.Errorf("answer receipt does not match live task answer recorded after wait [%s]", susp.WaitQuestionHash)
 	}
-	requireHuman := susp.HumanOnly || susp.Critical || susp.ClassN > maxStanding || susp.ClassN < 0 ||
+	requireHuman := susp.humanOnly() ||
 		susp.WaitKind == rpcWaitKindFreeText || susp.WaitKind == rpcWaitKindUnstructured
 	if requireHuman {
 		if _, ok := env.Cfg.answeredByOperatorActor(answerText, susp.WaitQuestionHash); !ok {
@@ -1396,4 +1407,12 @@ func rpcWakeEligible(env rpcSuspendEnv) ([]string, map[string]error) {
 		}
 	}
 	return woke, errs
+}
+
+// humanOnly is whether this wait needs the operator's own answer. A wait
+// suspended before the dial was removed carries a class instead of a stop
+// line: 8 or 9, or no class at all on a structured question it recorded as
+// human-only, keeps the caution it was suspended with.
+func (r rpcSuspendRecord) humanOnly() bool {
+	return r.HumanOnly || r.Critical || r.Stop != "" || r.ClassN >= 8
 }

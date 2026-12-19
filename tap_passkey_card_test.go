@@ -23,7 +23,7 @@ func TestPasskeyCardPolicyIsPerRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	q, ok := parseTappableNeedsMeQuestion(note)
-	if !ok || !strings.HasPrefix(q.Hash, tapPasskeyHashPrefix) || q.Hash != card.Hash || !strings.Contains(q.String(), "Option 2 context: C0 Sky sample") {
+	if !ok || !strings.HasPrefix(q.Hash, tapPasskeyHashPrefix) || q.Hash != card.Hash || !strings.Contains(q.String(), "Option 2 context: Sky sample") {
 		t.Fatal("required revision missing from live question")
 	}
 	in.RequirePasskey = false
@@ -59,7 +59,7 @@ func TestPasskeyCardMetadataNotQuestionProse(t *testing.T) {
 }
 
 func TestPasskeyCardNonAttestingAnswers(t *testing.T) {
-	h := newJobTestHarness(t, 5)
+	h := newJobTestHarness(t)
 	in, err := parseQuestionCardInput([]byte(`{"question":"Which sample?","options":[{"label":"Red"},{"label":"Blue"}],"class":6,"recommendation":{"option":1},"require_passkey":true}`))
 	if err != nil {
 		t.Fatal(err)
@@ -72,23 +72,15 @@ func TestPasskeyCardNonAttestingAnswers(t *testing.T) {
 	h.tasks[b.ID] = b
 	env := h.env().Prompt
 	for _, by := range []string{h.cfg.operatorName(), "inbox-runner"} {
-		if _, err := answerNeedsMeBy(env, b.ID, "1", "", card.Hash, by, "cli", "test", 0); !errors.Is(err, errCardPasskeyRequired) {
+		if _, err := answerNeedsMeBy(env, b.ID, "1", "", card.Hash, by, "cli", "test"); !errors.Is(err, errCardPasskeyRequired) {
 			t.Fatalf("%s: expected passkey requirement, got %v", by, err)
 		}
 	}
 	if _, err := answerNeedsMeText(env, b.ID, tapChoiceFreeText, "Blue", card.Hash, "board", boardQuestionNotes); !errors.Is(err, errCardPasskeyRequired) {
 		t.Fatalf("Board: expected passkey requirement, got %v", err)
 	}
-	if gate, why, _ := evaluateNeedsMeGate(h.cfg, b, 5); gate != nil || why != needsMeGatePasskey {
+	if gate, why, _ := evaluateNeedsMeGate(b); gate != nil || why != needsMeGatePasskey {
 		t.Fatal("marked question eligible for unattended answer")
-	}
-	snap := autonomySnapshot{}
-	if wait := evaluateTaskAutonomyWait(h.cfg, b, snap, false); wait.CanResume || wait.Reason != needsMeGatePasskey {
-		t.Fatal("Desk projection offered a resume for a marked wait")
-	}
-	server := &tapServer{fullCfg: h.cfg}
-	if _, why, code := server.verifyResumeEligibilityLocked(autonomyEnv{}, b, snap, validatedDeskAutonomy{}, h.now); code != http.StatusConflict || why != errCardPasskeyRequired.Error() {
-		t.Fatalf("marked wait resume validation: %d %s", code, why)
 	}
 	j, err := submitJob(JobRequest{Verb: JobVerbAnswer, Target: b.ID, Choice: "1", By: h.cfg.operatorName(), Class: -1}, "test-choice", h.now)
 	if err != nil {
@@ -136,7 +128,7 @@ func TestRemotePasskeyCard(t *testing.T) {
 			s.cfg.SelfHostWebAuthn = false
 			issue := func() QuestionCard {
 				t.Helper()
-				err := cardAskCmd(s.fullCfg, cardEnv{show: s.env.show, note: s.env.note, setStatus: s.env.setStatus, now: s.now}, []string{f.task.ID, "--question", "Which test color?", "--option", "Red", "--option", "Blue", "--class", "0", "--require-passkey"}, nil, io.Discard)
+				err := cardAskCmd(s.fullCfg, cardEnv{show: s.env.show, note: s.env.note, setStatus: s.env.setStatus, now: s.now}, []string{f.task.ID, "--question", "Which test color?", "--option", "Red", "--option", "Blue", "--require-passkey"}, nil, io.Discard)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -60,25 +60,22 @@ func writeCheckedPlanFixture(t *testing.T, cfg Config, b Task, p Plan, extraEven
 	if err := storePlan(p, digest); err != nil {
 		t.Fatal(err)
 	}
-	show := func(string) (Task, error) { return b, nil }
-	class, _ := classifyPlan(cfg, show, p)
+	_ = cfg
+	_ = b
 	if len(extraEvents) == 0 {
 		if err := appendPlanEvent(digest, planEvent{
 			At:    now,
 			Kind:  planChecked,
-			Class: class,
-			Level: 4,
+			Class: -1,
+			Level: -1,
 			Pass:  false,
-			Why:   "class above task level",
+			Why:   "crosses a stop line",
 		}); err != nil {
 			t.Fatal(err)
 		}
 		return digest
 	}
 	for _, ev := range extraEvents {
-		if ev.Class == 0 {
-			ev.Class = class
-		}
 		if err := appendPlanEvent(digest, ev); err != nil {
 			t.Fatal(err)
 		}
@@ -402,9 +399,7 @@ CLASS: 8 — one prod delete`
 	// Pending checked plans + non-pending plans to verify filtering.
 	cfg := defaultConfig()
 	cfg.BranchPrefix = "tj/"
-	cfg.Autonomy.Level = 4
-	cfg.Autonomy.Max = 7
-	cfg.Autonomy.Prod = []string{"*prod*"}
+	cfg.Targets.Prod = []string{"*prod*"}
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
 	previewPath := writePulumiPreviewFile(t, tmp)
@@ -425,7 +420,7 @@ CLASS: 8 — one prod delete`
 		Steps: []Step{{Op: opOpaque, Text: "tofu apply -auto-approve", Target: "tofu:prod"}},
 	}
 	stoppedDigest := writeCheckedPlanFixture(t, cfg, Task{ID: "task-9", Status: StatusNeedsMe}, stoppedPlan, []planEvent{
-		{At: now.Add(-10 * time.Minute), Kind: planChecked, Class: 9, Level: 4, Pass: true},
+		{At: now.Add(-10 * time.Minute), Kind: planChecked, Class: 9, Level: -1, Pass: true},
 		{At: now.Add(-5 * time.Minute), Kind: planNeedsMe, Class: 9, Why: "probe could not confirm"},
 	}, now)
 
@@ -489,7 +484,6 @@ CLASS: 8 — one prod delete`
 		note:      func(string, string) error { return nil },
 		setStatus: func(string, string) error { return nil },
 		sleep:     func(time.Duration) {},
-		level:     func(string) (int, string) { return 4, "" },
 	}
 	ienv := &tapInboxEnv{
 		active: func() ([]Task, error) { return tasks, nil },
@@ -571,7 +565,7 @@ CLASS: 8 — one prod delete`
 		}
 	}
 
-	// Verify questions sorted critical first, then highest class descending.
+	// Verify questions sorted critical first.
 	qByTask := map[string]inboxQuestion{}
 	for _, q := range snap.Questions {
 		qByTask[q.Task] = q
@@ -579,7 +573,7 @@ CLASS: 8 — one prod delete`
 	if snap.Questions[0].Task != "task-3" || !snap.Questions[0].Critical {
 		t.Errorf("expected CRITICAL task-3 first, got %+v", snap.Questions[0])
 	}
-	if q2 := qByTask["task-2"]; q2.Kind != "structured" || !q2.Tappable || q2.FreeText == nil || q2.FreeText.MaxChars != tapMaxFreeTextRunes || q2.Class == nil || *q2.Class != 7 ||
+	if q2 := qByTask["task-2"]; q2.Kind != "structured" || !q2.Tappable || q2.FreeText == nil || q2.FreeText.MaxChars != tapMaxFreeTextRunes || q2.Stop != "" ||
 		q2.Recommendation == nil || q2.Recommendation.Option != 2 ||
 		q2.Evidence == nil || q2.Evidence.IaC == nil || q2.Evidence.IaC.Create != 1 || q2.Evidence.IaC.Update != 2 ||
 		q2.Evidence.CostEstimate != "$25/month" || len(q2.Milestones) != 2 {
@@ -590,7 +584,7 @@ CLASS: 8 — one prod delete`
 			t.Errorf("expected unsafe link stripped, got %+v", q2.Evidence.Links)
 		}
 	}
-	if q3 := qByTask["task-3"]; q3.Kind != "options" || !q3.Tappable || q3.FreeText == nil || q3.FreeText.MaxChars != tapMaxFreeTextRunes || q3.Class == nil || *q3.Class != 8 ||
+	if q3 := qByTask["task-3"]; q3.Kind != "options" || !q3.Tappable || q3.FreeText == nil || q3.FreeText.MaxChars != tapMaxFreeTextRunes || q3.Stop == "" ||
 		q3.Evidence == nil || q3.Evidence.PlanDigest != pendingDigest || q3.Evidence.PlanApprovePath != "/desk/plan/"+pendingDigest ||
 		q3.Evidence.IaC == nil || q3.Evidence.IaC.Delete != 1 {
 		t.Fatalf("options question task-3 = %+v", q3)
@@ -607,15 +601,15 @@ CLASS: 8 — one prod delete`
 	for _, pl := range snap.Plans {
 		planByDigest[pl.Digest] = pl
 	}
-	if iacItem, ok := planByDigest[pendingDigest]; !ok || iacItem.Class != 8 || len(iacItem.Steps) != 1 || iacItem.Steps[0].IaC == nil || iacItem.Steps[0].IaC.Delete != 1 || len(iacItem.Steps[0].IaC.Blocked) != 1 {
+	if iacItem, ok := planByDigest[pendingDigest]; !ok || iacItem.Stop == "" || len(iacItem.Steps) != 1 || iacItem.Steps[0].IaC == nil || iacItem.Steps[0].IaC.Delete != 1 || len(iacItem.Steps[0].IaC.Blocked) != 1 {
 		t.Fatalf("pending iac plan = %+v (ok=%v)", iacItem, ok)
 	}
-	if stItem, ok := planByDigest[stoppedDigest]; !ok || stItem.Status != planNeedsMe || stItem.Class != 9 {
+	if stItem, ok := planByDigest[stoppedDigest]; !ok || stItem.Status != planNeedsMe || stItem.Stop == "" {
 		t.Fatalf("stopped plan = %+v (ok=%v)", stItem, ok)
 	}
 
 	// Verify Section 4: Ready-to-merge PRs (task-6 only).
-	if len(snap.ReadyToMerge) != 1 || snap.ReadyToMerge[0].Task != "task-6" || snap.ReadyToMerge[0].PRNumber != 42 || snap.ReadyToMerge[0].ShortSHA != short(readySHA) || snap.ReadyToMerge[0].MergeClass != 4 {
+	if len(snap.ReadyToMerge) != 1 || snap.ReadyToMerge[0].Task != "task-6" || snap.ReadyToMerge[0].PRNumber != 42 || snap.ReadyToMerge[0].ShortSHA != short(readySHA) {
 		t.Fatalf("ready_to_merge = %+v", snap.ReadyToMerge)
 	}
 
@@ -712,8 +706,7 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 
 	cfg := defaultConfig()
 	cfg.BranchPrefix = "tj/"
-	cfg.Autonomy.Level = 4
-	cfg.Autonomy.Prod = []string{"*prod*"}
+	cfg.Targets.Prod = []string{"*prod*"}
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181", "ipad"}}
 
 	b := Task{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply production change"}
@@ -727,7 +720,7 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 		}},
 	}
 	digest := writeCheckedPlanFixture(t, cfg, b, p, []planEvent{
-		{At: now.Add(-5 * time.Minute), Kind: planChecked, Class: 8, Level: 4, Pass: false, Why: "class 8 above level 4"},
+		{At: now.Add(-5 * time.Minute), Kind: planChecked, Class: 8, Level: -1, Pass: false, Why: "class 8 above level 4"},
 		{At: now.Add(-2 * time.Minute), Kind: planNeedsMe, Class: 8, Why: "waiting for TJ"},
 	}, now)
 
@@ -926,7 +919,6 @@ func TestTapInboxPiAskExpiredPlanAndEndToEndTap(t *testing.T) {
 			return nil
 		},
 		sleep: func(time.Duration) {},
-		level: func(string) (int, string) { return 4, "" },
 	}
 	s := newTestInboxServer(t, cfg, penv, &tapInboxEnv{
 		active: func() ([]Task, error) { return []Task{piTask}, nil },
@@ -1037,7 +1029,6 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 			return nil
 		},
 		sleep: func(time.Duration) {},
-		level: func(string) (int, string) { return 4, "" },
 	}
 	penv.commitAnswer = fixtureAnswerWriter(penv)
 	ienv := &tapInboxEnv{
@@ -1176,9 +1167,8 @@ func renderSingleQuestionInbox(t *testing.T, b Task, card *tapQuestionCard) (inb
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 	penv := promptEnv{
-		cfg:   cfg,
-		show:  func(string) (Task, error) { return b, nil },
-		level: func(string) (int, string) { return 4, "" },
+		cfg:  cfg,
+		show: func(string) (Task, error) { return b, nil },
 	}
 	ienv := &tapInboxEnv{
 		active:    func() ([]Task, error) { return []Task{b}, nil },

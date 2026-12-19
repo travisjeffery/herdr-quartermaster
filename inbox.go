@@ -309,7 +309,7 @@ type InboxQuestion struct {
 	Question       string                `json:"question"`
 	Recommendation *int                  `json:"recommendation"`
 	Options        []InboxQuestionOption `json:"options"`
-	Class          *int                  `json:"class"`
+	Stop           string                `json:"stop,omitempty"`
 	TaskStatus     string                `json:"bead_status"` // compat: phase B (#434)
 	Hash           *string               `json:"hash"`
 	Expires        *string               `json:"expires"`
@@ -470,11 +470,6 @@ func promptInboxQuestion(b Task, p ApprovalPrompt) InboxQuestion {
 }
 
 func needsMeInboxQuestion(b Task, q NeedsMeQuestion) InboxQuestion {
-	var class *int
-	if q.ClassN >= 0 {
-		c := q.ClassN
-		class = &c
-	}
 	// Hash stays nil for needs_me: its hash lives only bound inside signed
 	// tap tokens, never exposed as an --expect equivalent here.
 	return InboxQuestion{
@@ -483,7 +478,7 @@ func needsMeInboxQuestion(b Task, q NeedsMeQuestion) InboxQuestion {
 		Question:       strings.Join(q.Lines, "\n"),
 		Recommendation: q.recommendation(),
 		Options:        questionOptions(q.Options),
-		Class:          class,
+		Stop:           q.stopReason(),
 		TaskStatus:     b.Status,
 	}
 }
@@ -533,8 +528,8 @@ func writeInboxQuestions(w io.Writer, qs []InboxQuestion, asJSON bool) error {
 		if q.Hash != nil {
 			meta = append(meta, *q.Hash)
 		}
-		if q.Class != nil {
-			meta = append(meta, fmt.Sprintf("C%d", *q.Class))
+		if q.Stop != "" {
+			meta = append(meta, "stop line: "+q.Stop)
 		}
 		if q.Recommendation != nil {
 			meta = append(meta, fmt.Sprintf("rec %d", *q.Recommendation))

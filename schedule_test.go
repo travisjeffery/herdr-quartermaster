@@ -26,10 +26,7 @@ type fakeScheduleHarness struct {
 	}
 	events      []Event
 	journal     []journalRecord
-	autoState   autonomyState
-	autoStopped bool
-	autoErr     error
-	jrnRecords  []journalRecord
+	breakers    map[string]autonomyBreaker
 	nonClosedN  int
 	createErr   error
 	dispatchErr error
@@ -95,19 +92,8 @@ func (f *fakeScheduleHarness) env() ScheduleEnv {
 			f.journal = append(f.journal, r)
 			return nil
 		},
-		autonomy: func() (autonomyState, bool, error) {
-			return f.autoState, f.autoStopped, f.autoErr
-		},
-		readJrn: func(since time.Time) ([]journalRecord, error) {
-			var out []journalRecord
-			for _, r := range f.jrnRecords {
-				if !r.At.Before(since) {
-					out = append(out, r)
-				}
-			}
-			return out, nil
-		},
-		now: func() time.Time { return f.now },
+		breaker: func(id string) (autonomyBreaker, bool) { b, ok := f.breakers[id]; return b, ok },
+		now:     func() time.Time { return f.now },
 	}
 }
 
@@ -119,8 +105,6 @@ func baseScheduleConfig(t *testing.T) Config {
 		"app":  t.TempDir(),
 		"docs": t.TempDir(),
 	}
-	cfg.Autonomy.Level = 5
-	cfg.Autonomy.Max = 7
 	return cfg
 }
 
@@ -149,10 +133,6 @@ repo = %q
 [repos]
 app = %q
 
-[autonomy]
-level = 5
-max = 6
-
 [schedules.nightly-sweep]
 cron = "0 2 * * *"
 timezone = "America/New_York"
@@ -164,7 +144,6 @@ role = "investigator"
 agent = "pi"
 priority = 1
 labels = ["ops", "quality"]
-autonomy = 4
 lock = "ci-sweep"
 auto_dispatch = true
 
@@ -349,38 +328,24 @@ priority = 5
 			wantErr: "priority 5 must be 0-4",
 		},
 		{
-			name: "autonomy L8 disallowed",
+			name: "schedule autonomy is gone",
 			snippet: `
-[schedules.bad-l8]
+[schedules.capped]
 cron = "0 2 * * *"
-title = "Unattended L8"
-autonomy = 8
+title = "Capped"
+autonomy = 3
 `,
-			wantErr: "unattended L8/L9",
+			wantErr: "autonomy is gone: the schedule itself is the authorization",
 		},
 		{
-			name: "autonomy L9 disallowed",
+			name: "schedule allow_actions is gone",
 			snippet: `
-[schedules.bad-l9]
+[schedules.allowed]
 cron = "0 2 * * *"
-title = "Unattended L9"
-autonomy = 9
+title = "Allowed"
+allow_actions = ["approve"]
 `,
-			wantErr: "unattended L8/L9",
-		},
-		{
-			name: "autonomy exceeds max",
-			snippet: `
-[autonomy]
-level = 4
-max = 4
-
-[schedules.over-max]
-cron = "0 2 * * *"
-title = "Over max"
-autonomy = 5
-`,
-			wantErr: "exceeds [autonomy] max",
+			wantErr: "allow_actions is gone",
 		},
 		{
 			name: "invalid lock name",
@@ -401,26 +366,6 @@ title = "Spoof schedule"
 labels = ["schedule:other"]
 `,
 			wantErr: "managed automatically",
-		},
-		{
-			name: "forbidden autonomy label in labels",
-			snippet: `
-[schedules.spoof-auto]
-cron = "0 2 * * *"
-title = "Spoof autonomy"
-labels = ["autonomy:7"]
-`,
-			wantErr: "use the autonomy field instead",
-		},
-		{
-			name: "forbidden autonomous label in labels",
-			snippet: `
-[schedules.spoof-autonomous]
-cron = "0 2 * * *"
-title = "Spoof autonomous"
-labels = ["autonomous"]
-`,
-			wantErr: "use the autonomy field instead",
 		},
 		{
 			name: "label with comma",
@@ -891,7 +836,7 @@ func TestScheduleActiveTaskDeduplication(t *testing.T) {
 	}
 }
 
-func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
+func TestScheduleAutoDispatch(t *testing.T) {
 	t0 := time.Date(2026, 6, 15, 2, 0, 5, 0, time.UTC)
 
 	t.Run("auto_dispatch false creates open task and emits schedule_created", func(t *testing.T) {
@@ -913,7 +858,6 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 				Agent:           "pi",
 				Priority:        intPtr(1),
 				Labels:          []string{"quality", "nightly-tag"},
-				Autonomy:        intPtr(3),
 				Lock:            "flake-sweep",
 				AutoDispatch:    false,
 			},
@@ -939,7 +883,7 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		if !strings.Contains(c.Description, "Run nightly flake detection.") || !strings.Contains(c.Description, "Sweep passes") {
 			t.Errorf("description = %q, want both inline and file content", c.Description)
 		}
-		for _, wantLabel := range []string{"schedule:nightly", "repo:app", "role:investigator", "lock:flake-sweep", "autonomy:3", "quality", "nightly-tag"} {
+		for _, wantLabel := range []string{"schedule:nightly", "repo:app", "role:investigator", "lock:flake-sweep", "quality", "nightly-tag"} {
 			if !slices.Contains(c.Labels, wantLabel) {
 				t.Errorf("created labels %v missing %q", c.Labels, wantLabel)
 			}
@@ -949,10 +893,9 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		}
 	})
 
-	t.Run("auto_dispatch true dispatches at L3+", func(t *testing.T) {
+	t.Run("auto_dispatch true dispatches: the schedule is the authorization", func(t *testing.T) {
 		h := newFakeScheduleHarness(t, t0)
 		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 3
 		cfg.Schedules = map[string]ScheduleConfig{
 			"nightly": {
 				Cron:         "0 2 * * *",
@@ -976,277 +919,6 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		}
 		if len(h.events) != 0 {
 			t.Fatalf("expected no inbox event when auto_dispatch succeeds, got %+v", h.events)
-		}
-	})
-
-	t.Run("auto_dispatch denied at global L2 creates open task and emits schedule_due", func(t *testing.T) {
-		h := newFakeScheduleHarness(t, t0)
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 2
-		cfg.Schedules = map[string]ScheduleConfig{
-			"nightly": {
-				Cron:         "0 2 * * *",
-				Timezone:     "UTC",
-				Title:        "Nightly sweep",
-				AutoDispatch: true,
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || res[0].TaskID != "sched-1" {
-			t.Fatalf("results = %+v, want autonomy_denied sched-1", res)
-		}
-		if len(h.dispatched) != 0 {
-			t.Fatalf("dispatch must not run when denied: %+v", h.dispatched)
-		}
-		if len(h.events) != 1 || h.events[0].Kind != EventScheduleDue || h.events[0].Task != "sched-1" {
-			t.Fatalf("events = %+v, want 1 schedule_due for sched-1", h.events)
-		}
-	})
-
-	t.Run("schedule.autonomy cap below Class 3 blocks auto_dispatch even when global is L5", func(t *testing.T) {
-		h := newFakeScheduleHarness(t, t0)
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 5
-		cfg.Schedules = map[string]ScheduleConfig{
-			"cautious": {
-				Cron:         "0 2 * * *",
-				Timezone:     "UTC",
-				Title:        "Cautious check",
-				Autonomy:     intPtr(2),
-				AutoDispatch: true,
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied {
-			t.Fatalf("results = %+v, want autonomy_denied", res)
-		}
-		if len(h.dispatched) != 0 {
-			t.Fatalf("expected no dispatch when schedule.autonomy=2")
-		}
-		if !slices.Contains(h.created[0].Labels, "autonomy:2") {
-			t.Fatalf("labels = %v, want autonomy:2", h.created[0].Labels)
-		}
-		if len(h.events) != 1 || h.events[0].Kind != EventScheduleDue {
-			t.Fatalf("events = %+v, want schedule_due", h.events)
-		}
-	})
-
-	t.Run("schedule.autonomy never silently raises above global dial", func(t *testing.T) {
-		h := newFakeScheduleHarness(t, t0)
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 2
-		cfg.Autonomy.Max = 7
-		cfg.Schedules = map[string]ScheduleConfig{
-			"cannot-raise": {
-				Cron:         "0 2 * * *",
-				Timezone:     "UTC",
-				Title:        "Cannot silently raise",
-				Autonomy:     intPtr(5),
-				AutoDispatch: true,
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied {
-			t.Fatalf("results = %+v, want autonomy_denied", res)
-		}
-		if len(h.dispatched) != 0 {
-			t.Fatalf("dispatch must not bypass global L2 via schedule.autonomy=5")
-		}
-		if slices.Contains(h.created[0].Labels, "autonomy:5") {
-			t.Fatalf("task must NOT be labeled autonomy:5 when global dial is L2: %v", h.created[0].Labels)
-		}
-		if !slices.Contains(h.created[0].Labels, "autonomy:2") {
-			t.Fatalf("task should be clamped to autonomy:2, got %v", h.created[0].Labels)
-		}
-	})
-
-	t.Run("standing schedule reverts to pre-lease standing global level under default-config L8 lease", func(t *testing.T) {
-		h := newFakeScheduleHarness(t, t0)
-		l8 := 8
-		h.autoState = autonomyState{
-			Level: &l8,
-			Leases: map[string]autonomyLease{
-				"": {Level: 8, Until: t0.Add(4 * time.Hour), Prev: nil},
-			},
-		}
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 4
-		cfg.Autonomy.Max = 7
-		cfg.Schedules = map[string]ScheduleConfig{
-			"no-lease": {
-				Cron:         "0 2 * * *",
-				Timezone:     "UTC",
-				Title:        "Must not escalate to L7 under global L8 lease",
-				AutoDispatch: false,
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated {
-			t.Fatalf("results = %+v", res)
-		}
-		if slices.Contains(h.created[0].Labels, "autonomy:7") || slices.Contains(h.created[0].Labels, "autonomy:8") {
-			t.Fatalf("task must NOT escalate to autonomy:7 or autonomy:8 under global L8 lease: %v", h.created[0].Labels)
-		}
-		if !slices.Contains(h.created[0].Labels, "autonomy:4") {
-			t.Fatalf("expected task to be pinned to pre-lease standing level autonomy:4, got %v", h.created[0].Labels)
-		}
-	})
-
-	t.Run("standing schedule under supervised L2 + global L8 lease (active or expired) denies auto_dispatch and pins L2", func(t *testing.T) {
-		for _, tc := range []struct {
-			name  string
-			until time.Time
-		}{
-			{"active_lease", t0.Add(4 * time.Hour)},
-			{"expired_lease_before_expireLeases", t0.Add(-10 * time.Minute)},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				h := newFakeScheduleHarness(t, t0)
-				l8 := 8
-				prev2 := 2
-				h.autoState = autonomyState{
-					Level: &l8,
-					Leases: map[string]autonomyLease{
-						"": {Level: 8, Until: tc.until, Prev: &prev2},
-					},
-				}
-				cfg := baseScheduleConfig(t)
-				cfg.Autonomy.Level = 4
-				cfg.Autonomy.Max = 7
-				cfg.Schedules = map[string]ScheduleConfig{
-					"supervised-unset": {
-						Cron:         "0 2 * * *",
-						Timezone:     "UTC",
-						Title:        "Unset autonomy must revert to Prev L2",
-						AutoDispatch: true,
-					},
-					"supervised-capped": {
-						Cron:         "0 2 * * *",
-						Timezone:     "UTC",
-						Title:        "Schedule autonomy=5 must clamp to Prev L2",
-						Autonomy:     intPtr(5),
-						AutoDispatch: true,
-					},
-				}
-
-				res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-				if err != nil {
-					t.Fatalf("evaluateSchedulePass: %v", err)
-				}
-				if len(res) != 2 {
-					t.Fatalf("results len = %d, want 2: %+v", len(res), res)
-				}
-				for _, r := range res {
-					if r.Outcome != scheduleOutcomeAutonomyDenied {
-						t.Errorf("schedule %s outcome = %s, want autonomy_denied", r.Name, r.Outcome)
-					}
-				}
-				if len(h.dispatched) != 0 {
-					t.Fatalf("expected 0 dispatches under Prev=L2, got %+v", h.dispatched)
-				}
-				if len(h.events) != 2 || h.events[0].Kind != EventScheduleDue || h.events[1].Kind != EventScheduleDue {
-					t.Fatalf("events = %+v, want 2 schedule_due events", h.events)
-				}
-				for _, c := range h.created {
-					if !slices.Contains(c.Labels, "autonomy:2") {
-						t.Errorf("task %q labels = %v, want autonomy:2 (never L7/L5/L4)", c.Title, c.Labels)
-					}
-				}
-			})
-		}
-	})
-
-	t.Run("autonomy-off stop file denies auto_dispatch", func(t *testing.T) {
-		h := newFakeScheduleHarness(t, t0)
-		h.autoStopped = true
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 5
-		cfg.Schedules = map[string]ScheduleConfig{
-			"nightly": {
-				Cron:         "0 2 * * *",
-				Timezone:     "UTC",
-				Title:        "Nightly sweep",
-				AutoDispatch: true,
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || len(h.dispatched) != 0 {
-			t.Fatalf("results = %+v, dispatched=%d, want autonomy_denied", res, len(h.dispatched))
-		}
-		if len(h.events) != 1 || h.events[0].Kind != EventScheduleDue {
-			t.Fatalf("events = %+v, want schedule_due", h.events)
-		}
-	})
-
-	t.Run("dispatch budget exhausted denies auto_dispatch", func(t *testing.T) {
-		h := newFakeScheduleHarness(t, t0)
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 5
-		cfg.Autonomy.Budget.Dispatches = 1
-		h.jrnRecords = []journalRecord{
-			{At: t0.Add(-5 * time.Minute), Kind: journalCheck, Task: "other-1", Class: 3, Action: "dispatch", Pass: true},
-		}
-		cfg.Schedules = map[string]ScheduleConfig{
-			"nightly": {
-				Cron:         "0 2 * * *",
-				Timezone:     "UTC",
-				Title:        "Nightly sweep",
-				AutoDispatch: true,
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || len(h.dispatched) != 0 {
-			t.Fatalf("results = %+v, want autonomy_denied when dispatch budget exhausted", res)
-		}
-	})
-
-	t.Run("operator --by human overrides Class 3 auto_dispatch gate", func(t *testing.T) {
-		h := newFakeScheduleHarness(t, t0)
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 2
-		cfg.Schedules = map[string]ScheduleConfig{
-			"nightly": {
-				Cron:         "0 2 * * *",
-				Timezone:     "UTC",
-				Title:        "Nightly sweep",
-				Autonomy:     intPtr(2),
-				AutoDispatch: true,
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "nightly", false, true, "human", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeDispatched || len(h.dispatched) != 1 {
-			t.Fatalf("results = %+v, dispatched=%d, want dispatched", res, len(h.dispatched))
-		}
-		if h.dispatched[0].opts.By != "human" {
-			t.Errorf("dispatched By = %q, want human", h.dispatched[0].opts.By)
 		}
 	})
 
@@ -1497,7 +1169,6 @@ func TestScheduleCLI(t *testing.T) {
 	t0 := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 	h := newFakeScheduleHarness(t, t0)
 	cfg := baseScheduleConfig(t)
-	cfg.Autonomy.Level = 5
 	cfg.Schedules = map[string]ScheduleConfig{
 		"due-now": {
 			Every: "6h",
@@ -1696,40 +1367,12 @@ func TestScheduleCLI(t *testing.T) {
 	}
 }
 
-func TestScheduleRoleClassGating(t *testing.T) {
+func TestScheduleSpendBound(t *testing.T) {
 	t0 := time.Date(2026, 6, 15, 2, 0, 5, 0, time.UTC)
-
-	t.Run("role:rollout targeting prod requires Class 7 and is denied at L5", func(t *testing.T) {
-		h := newFakeScheduleHarness(t, t0)
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 5
-		cfg.Autonomy.Prod = []string{"*prod*"}
-		cfg.Schedules = map[string]ScheduleConfig{
-			"prod-check": {
-				Cron:         "0 2 * * *",
-				Timezone:     "UTC",
-				Title:        "Prod rollout check",
-				Role:         "rollout",
-				Labels:       []string{"rollout-target:prod-us"},
-				AutoDispatch: true,
-			},
-		}
-		res, err := evaluateSchedulePass(cfg, h.env(), nil, false, "", false, false, "ticker", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || len(h.dispatched) != 0 {
-			t.Fatalf("results = %+v, dispatched=%d, want autonomy_denied", res, len(h.dispatched))
-		}
-		if len(h.events) != 1 || h.events[0].Kind != EventScheduleDue {
-			t.Fatalf("events = %+v, want schedule_due", h.events)
-		}
-	})
 
 	t.Run("role:autoresearch without default_spend_usd denies auto_dispatch even for --by human in dry-run", func(t *testing.T) {
 		h := newFakeScheduleHarness(t, t0)
 		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 7
 		cfg.Schedules = map[string]ScheduleConfig{
 			"nightly-opt": {
 				Cron:         "0 2 * * *",
@@ -1743,17 +1386,17 @@ func TestScheduleRoleClassGating(t *testing.T) {
 		if err != nil {
 			t.Fatalf("evaluateSchedulePass: %v", err)
 		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || len(h.dispatched) != 0 {
-			t.Fatalf("results = %+v, dispatched=%d, want autonomy_denied", res, len(h.dispatched))
+		if len(res) != 1 || res[0].Outcome != scheduleOutcomeHeld || len(h.dispatched) != 0 {
+			t.Fatalf("results = %+v, dispatched=%d, want held", res, len(h.dispatched))
 		}
-		// Dry-run with --by human must also report autonomy_denied to match live dispatch.
+		// Dry-run with --by human must also report held to match live dispatch.
 		h.nonClosed = nil
 		dryRes, err := evaluateSchedulePass(cfg, h.env(), nil, false, "nightly-opt", true, true, "human", time.Time{})
 		if err != nil {
 			t.Fatalf("dry-run --by human: %v", err)
 		}
-		if len(dryRes) != 1 || dryRes[0].Outcome != scheduleOutcomeAutonomyDenied || !dryRes[0].DryRun {
-			t.Fatalf("dry-run --by human = %+v, want dry_run autonomy_denied", dryRes)
+		if len(dryRes) != 1 || dryRes[0].Outcome != scheduleOutcomeHeld || !dryRes[0].DryRun {
+			t.Fatalf("dry-run --by human = %+v, want dry_run held", dryRes)
 		}
 	})
 }
@@ -1788,10 +1431,6 @@ func TestScheduleTickerOnceIntegration(t *testing.T) {
 			}, nil
 		},
 		event: writeEvent,
-		autonomy: func() (autonomyState, bool, error) {
-			return autonomyState{}, false, nil
-		},
-		readJrn: func(time.Time) ([]journalRecord, error) { return nil, nil },
 	}
 	tk.scheduleEnv = &env
 
@@ -1854,106 +1493,4 @@ func TestTaskScheduleLabelParsing(t *testing.T) {
 			t.Errorf("%s: taskSchedule(%v) = (%q, %v), want (%q, err=%v)", tc.name, tc.labels, got, err, tc.want, tc.wantErr)
 		}
 	}
-}
-
-func TestScheduleAllowActionsCreationAndAutoDispatch(t *testing.T) {
-	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
-
-	t.Run("created schedule task matches allow_actions and appears in summary JSON", func(t *testing.T) {
-		f := newFakeScheduleHarness(t, now)
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 5
-		cfg.Schedules = map[string]ScheduleConfig{
-			"pr-review": {
-				Every:        "30m",
-				Title:        "Periodic PR review",
-				Role:         "reviewer",
-				Autonomy:     ptr(5),
-				AllowActions: []string{"approve"},
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, f.env(), nil, false, "", false, false, "coordinator", time.Time{})
-		if err != nil {
-			t.Fatalf("evaluateSchedulePass: %v", err)
-		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated {
-			t.Fatalf("res = %+v", res)
-		}
-		if len(f.nonClosed) != 1 {
-			t.Fatalf("created tasks = %d, want 1", len(f.nonClosed))
-		}
-		created := f.nonClosed[0]
-		if schedName, ok := cfg.scheduleAllowsAction(created, "approve", actionClasses["approve"], autonomyState{}, false, nil); !ok || schedName != "pr-review" {
-			t.Fatalf("scheduleAllowsAction(created, approve) = (%q, %v), want (pr-review, true); labels=%v", schedName, ok, created.Labels)
-		}
-		if _, ok := cfg.scheduleAllowsAction(created, "delete", actionClasses["delete"], autonomyState{}, false, nil); ok {
-			t.Fatal("scheduleAllowsAction unexpectedly allowed delete")
-		}
-
-		var buf bytes.Buffer
-		if err := scheduleCmd(cfg, f.env(), []string{"list", "--json"}, &buf); err != nil {
-			t.Fatalf("schedule list --json: %v", err)
-		}
-		var rows []ScheduleSummary
-		if err := json.Unmarshal(buf.Bytes(), &rows); err != nil {
-			t.Fatalf("unmarshal schedule list: %v", err)
-		}
-		if len(rows) != 1 || !slices.Equal(rows[0].AllowActions, []string{"approve"}) {
-			t.Fatalf("rows = %+v, want allow_actions=[approve]", rows)
-		}
-	})
-
-	t.Run("allow_actions dispatch permits auto_dispatch at L2 while respecting autonomy off and rollout elevation", func(t *testing.T) {
-		f := newFakeScheduleHarness(t, now)
-		cfg := baseScheduleConfig(t)
-		cfg.Autonomy.Level = 2
-		cfg.Autonomy.Prod = []string{"*prod*"}
-		cfg.Schedules = map[string]ScheduleConfig{
-			"dispatch-ok": {
-				Every:        "1h",
-				Title:        "Allowed auto-dispatch",
-				Role:         "investigator",
-				AutoDispatch: true,
-				AllowActions: []string{"dispatch"},
-			},
-			"approve-only": {
-				Every:        "1h",
-				Title:        "Approve-only cannot auto-dispatch at L2",
-				Role:         "reviewer",
-				AutoDispatch: true,
-				AllowActions: []string{"approve"},
-			},
-			"rollout-prod": {
-				Every:        "1h",
-				Title:        "Prod rollout cannot bypass class 7 via dispatch allow_actions",
-				Role:         "rollout",
-				Labels:       []string{"rollout-target:org/app/prod"},
-				AutoDispatch: true,
-				AllowActions: []string{"dispatch"},
-			},
-		}
-
-		res, err := evaluateSchedulePass(cfg, f.env(), nil, false, "dispatch-ok", true, false, "coordinator", time.Time{})
-		if err != nil || len(res) != 1 || res[0].Outcome != scheduleOutcomeDispatched {
-			t.Fatalf("dispatch-ok dry-run: res=%+v err=%v, want dispatched", res, err)
-		}
-
-		res, err = evaluateSchedulePass(cfg, f.env(), nil, false, "approve-only", true, false, "coordinator", time.Time{})
-		if err != nil || len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied {
-			t.Fatalf("approve-only dry-run: res=%+v err=%v, want autonomy_denied", res, err)
-		}
-
-		res, err = evaluateSchedulePass(cfg, f.env(), nil, false, "rollout-prod", true, false, "coordinator", time.Time{})
-		if err != nil || len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied {
-			t.Fatalf("rollout-prod dry-run: res=%+v err=%v, want autonomy_denied", res, err)
-		}
-
-		// Global autonomy-off must deny even allow_actions = ["dispatch"].
-		f.autoStopped = true
-		res, err = evaluateSchedulePass(cfg, f.env(), nil, false, "dispatch-ok", true, false, "coordinator", time.Time{})
-		if err != nil || len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || !strings.Contains(res[0].Reason, "autonomy is off") {
-			t.Fatalf("dispatch-ok while stopped: res=%+v err=%v, want autonomy_denied with autonomy is off", res, err)
-		}
-	})
 }

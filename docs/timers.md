@@ -63,4 +63,4 @@ quartermaster timer cancel tmr-0123456789ab --json
   `inbox/done` by timer ID so restarts and concurrent ticks never double-fire.
   Canceled timers never fire.
 - **Pure wakeup:** firing a timer never auto-answers a `needs_me` question,
-  never auto-approves anything, and never mutates task autonomy or guards.
+  never auto-approves anything, and never changes a profile or guards.

@@ -45,8 +45,6 @@ type verdict struct {
 	Action string
 	// Why is what kept a strong verdict from closing.
 	Why string
-	// Level is the task's autonomy level the verdict was reached at.
-	Level int
 }
 
 type linearIssue struct {
@@ -96,6 +94,7 @@ type verifyEnv struct {
 	close     func(id, reason string) error
 	note      func(id, text string) error
 	event     func(Event) error
+	breaker   func(id string) bool // nil: the live breaker state
 }
 
 func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
@@ -203,7 +202,7 @@ func decide(b Task, ev []evidence, openChildren int, autoClose bool) verdict {
 	case workRemains(b) != "":
 		v.Why = workRemains(b)
 	case !autoClose:
-		v.Why = "its autonomy level is below 3"
+		v.Why = "its circuit breaker has tripped"
 	default:
 		v.Action = "close"
 	}
@@ -1069,7 +1068,6 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 		if w.full {
 			m.FullAt = now
 		}
-		lvl, _ := cfg.taskLevel(w.b, autonomyStopped())
 		ev := orderedEvidence(m.Evidence)
 		// shortcut: a rejection is dated by the pass that first sees it, so
 		// evidence that arrived between the note and that pass counts as seen.
@@ -1082,8 +1080,7 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 			}
 		}
 		ev = slices.DeleteFunc(ev, func(e evidence) bool { return slices.Contains(m.Rejected, e.key()) })
-		v := decide(w.b, ev, children[w.b.ID], lvl >= classHousekeeping)
-		v.Level = lvl
+		v := decide(w.b, ev, children[w.b.ID], !(env.breaker != nil && env.breaker(w.b.ID) || env.breaker == nil && breakerTripped(w.b.ID)))
 		if !act || v.line() != m.Line {
 			lines = append(lines, v.line())
 		}

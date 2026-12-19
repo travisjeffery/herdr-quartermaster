@@ -10,33 +10,28 @@ import (
 // passes, and keeps the rest for the operator with the gate's reason.
 func TestNeedsMeGateDecidesTheDesk(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := delegatedConfig() // standing level 4
-	cfg.Gates.Mode = gateModeStrict
-	// The desk keeps for the operator what no one else may answer at the
-	// standing maximum.
-	maxClass := maxStanding
+	cfg := delegatedConfig()
 	cases := []struct {
 		name   string
 		notes  string
 		reason string
 		detail string
 	}{
-		{"within the dial", structuredQuestion(2, true, false), "", ""},
-		{"at the dial", structuredQuestion(4, true, false), "", ""},
+		{"routine", structuredQuestion(-1, true, false), "", ""},
+		{"dial-era class", structuredQuestion(7, true, false), "", ""},
 		{"run command", "RUN: aws sso login", needsMeGateRunCommand, ""},
 		{"run beside a question", structuredQuestion(2, true, false) + "RUN: make deploy\n", needsMeGateRunCommand, ""},
 		{"free text", "QUESTION: what should the banner say?", needsMeGateNotStructured, ""},
 		{"critical", structuredQuestion(2, true, true), needsMeGateCritical, ""},
 		{"no recommendation", structuredQuestion(2, false, false), needsMeGateNoRecommendation, ""},
-		{"no recommendation nor class", structuredQuestion(-1, false, false), needsMeGateNoRecommendation, ""},
-		{"no class", structuredQuestion(-1, true, false), needsMeGateNoClass, ""},
-		{"above the dial", structuredQuestion(5, true, false), needsMeGateAboveLevel, "C5 > L4"},
-		{"above the max class", structuredQuestion(8, true, false), needsMeGateAboveMaxClass, "C8 > max 7"},
+		{"legacy class 8", structuredQuestion(8, true, false), needsMeGateStopLine, "8 — the merge"},
+		{"declared stop", structuredQuestion(-1, true, false) + "STOP: production delete\n", needsMeGateStopLine, "production delete"},
+		{"screened stop", "QUESTION: Drop the production database? Recommendation: 1 — it's unused\nOPTIONS:\n1. Yes\n2. No\n", needsMeGateStopLine, "production delete or stateful replace"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			b := Task{ID: "b-1", Status: StatusNeedsMe, Notes: tc.notes}
-			g, reason, detail := evaluateNeedsMeGate(cfg, b, maxClass)
+			g, reason, detail := evaluateNeedsMeGate(b)
 			if reason != tc.reason || detail != tc.detail || (g == nil) != (tc.reason != "") {
 				t.Fatalf("evaluateNeedsMeGate = %+v, %q, %q; want %q, %q", g, reason, detail, tc.reason, tc.detail)
 			}

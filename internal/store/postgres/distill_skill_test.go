@@ -99,7 +99,7 @@ func TestDistillSkillQueries(t *testing.T) {
 			(now() - interval '2 hours',                         'check', 'qm-burst', 2, 'push', true, 'ok'),
 			(now() - interval '2 hours' + interval '1 minute',   'check', 'qm-burst', 2, 'push', true, 'ok'),
 			(now() - interval '2 hours' + interval '2 minutes',  'check', 'qm-burst', 2, 'push', true, 'ok'),
-			-- The dial stopping as designed: one refusal per wake, hours apart.
+			-- A breaker pausing work as designed: one refusal per wake, hours apart.
 			(now() - interval '30 hours', 'check', 'qm-spread', 8, 'approve', false, 'refused'),
 			(now() - interval '25 hours', 'check', 'qm-spread', 8, 'approve', false, 'refused'),
 			(now() - interval '20 hours', 'check', 'qm-spread', 8, 'approve', false, 'refused'),

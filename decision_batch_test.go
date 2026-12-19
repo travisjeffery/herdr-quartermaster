@@ -25,7 +25,8 @@ const (
 	batchCritical = "CRITICAL: this touches billing\nQUESTION: Retry the flaky job?\nOPTIONS:\n1. Retry it\n2. Investigate first\nCLASS: 3 — rerun CI"
 	batchRun      = "RUN: ./scripts/rotate-keys.sh\nThe keys expire tonight.\nCLASS: 3 — rotate"
 	batchNoClass  = "QUESTION: Retry the flaky job?\nOPTIONS:\n1. Retry it\n2. Investigate first"
-	batchClass8   = "QUESTION: Ship to production?\nOPTIONS:\n1. Ship\n2. Hold\nCLASS: 8 — production"
+	batchClass8   = "QUESTION: Delete the production bucket?\nOPTIONS:\n1. Delete\n2. Hold\nSTOP: production delete"
+	batchScreened = "QUESTION: Drop the production database? Recommendation: 1 — unused.\nOPTIONS:\n1. Drop it\n2. Keep it"
 	batchPasskey  = "QUESTION: Ship it?\nTap passkey revision: 0123456789abcdef0123456789abcdef\nOPTIONS:\n1. Ship\n2. Hold\nCLASS: 3 — rerun CI"
 )
 
@@ -60,15 +61,13 @@ func setupBatchEnv(t *testing.T) string {
 }
 
 func TestDecisionBatchConfigValidation(t *testing.T) {
-	seven, zero, neg, eight, nine := 7, 0, -1, 8, 9
 	for _, tc := range []struct {
 		cfg DecisionsConfig
 		ok  bool
 	}{
 		{DecisionsConfig{}, true},
 		{DecisionsConfig{BatchAt: []string{"07:30"}}, true},
-		{DecisionsConfig{BatchAt: []string{"00:00", "12:00", "23:59"}, BatchMaxClass: &seven}, true},
-		{DecisionsConfig{BatchAt: []string{"07:30"}, BatchMaxClass: &zero}, true},
+		{DecisionsConfig{BatchAt: []string{"00:00", "12:00", "23:59"}}, true},
 		// Not 24-hour HH:MM.
 		{DecisionsConfig{BatchAt: []string{"7:30"}}, false},
 		{DecisionsConfig{BatchAt: []string{"24:00"}}, false},
@@ -79,18 +78,14 @@ func TestDecisionBatchConfigValidation(t *testing.T) {
 		{DecisionsConfig{BatchAt: []string{""}}, false},
 		// A duplicate time.
 		{DecisionsConfig{BatchAt: []string{"07:30", "17:00", "07:30"}}, false},
-		// batch_max_class outside 0..7.
-		{DecisionsConfig{BatchAt: []string{"07:30"}, BatchMaxClass: &neg}, false},
-		{DecisionsConfig{BatchAt: []string{"07:30"}, BatchMaxClass: &eight}, false},
-		{DecisionsConfig{BatchAt: []string{"07:30"}, BatchMaxClass: &nine}, false},
 	} {
 		if err := tc.cfg.validate(); (err == nil) != tc.ok {
 			t.Errorf("%+v: err %v, want ok=%v", tc.cfg, err, tc.ok)
 		}
 	}
 	d := defaultConfig().Decisions
-	if d.batchEnabled() || d.batchMaxClass() != 7 {
-		t.Fatalf("batches are on by default or the default limit moved: %+v", d)
+	if d.batchEnabled() {
+		t.Fatalf("batches are on by default: %+v", d)
 	}
 	// Off, the ticker hook does nothing at all.
 	if err := decisionBatchTickHook(Ticker{cfg: defaultConfig()}, tickPass{Now: time.Now()}); err != nil {
@@ -107,19 +102,18 @@ func TestDecisionBatchConfigLoadsFromTOML(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("[decisions]\nbatch_at = [\"07:30\", \"16:00\"]\nbatch_max_class = 5\n")
+	write("[decisions]\nbatch_at = [\"07:30\", \"16:00\"]\n")
 	cfg, err := loadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.Decisions; len(got.BatchAt) != 2 || got.BatchAt[1] != "16:00" || got.batchMaxClass() != 5 {
+	if got := cfg.Decisions; len(got.BatchAt) != 2 || got.BatchAt[1] != "16:00" {
 		t.Fatalf("[decisions] = %+v", got)
 	}
 	for _, bad := range []string{
 		"[decisions]\nbatch_at = [\"7:30\"]\n",
 		"[decisions]\nbatch_at = [\"07:30\", \"07:30\"]\n",
-		"[decisions]\nbatch_at = [\"07:30\"]\nbatch_max_class = 8\n",
-		"[decisions]\nbatch_at = [\"07:30\"]\nbatch_max_class = -1\n",
+		"[decisions]\nbatch_at = [\"07:30\"]\nbatch_max_class = 5\n",
 	} {
 		write(bad)
 		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "[decisions] batch_") {
@@ -128,11 +122,8 @@ func TestDecisionBatchConfigLoadsFromTOML(t *testing.T) {
 	}
 }
 
-func TestDecisionBatchHeldIsOnlyARoutineClassedQuestion(t *testing.T) {
+func TestDecisionBatchHeldIsOnlyARoutineQuestion(t *testing.T) {
 	dc := batchConfig("07:30").Decisions
-	three := 3
-	low := dc
-	low.BatchMaxClass = &three
 	for _, tc := range []struct {
 		name     string
 		dc       DecisionsConfig
@@ -140,17 +131,17 @@ func TestDecisionBatchHeldIsOnlyARoutineClassedQuestion(t *testing.T) {
 		approval bool
 		held     bool
 	}{
-		{"structured, class 3", dc, needsMeTask("t-1", batchQuestion), false, true},
-		{"free text, class 2", dc, needsMeTask("t-1", batchFreeText), false, true},
+		{"structured routine", dc, needsMeTask("t-1", batchQuestion), false, true},
+		{"free text routine", dc, needsMeTask("t-1", batchFreeText), false, true},
 		{"batches off", DecisionsConfig{}, needsMeTask("t-1", batchQuestion), false, false},
 		{"not needs_me", dc, Task{ID: "t-1", Status: StatusInProgress, Notes: batchQuestion}, false, false},
 		{"CRITICAL", dc, needsMeTask("t-1", batchCritical), false, false},
 		{"RUN:", dc, needsMeTask("t-1", batchRun), false, false},
 		{"approval prompt", dc, needsMeTask("t-1", batchQuestion), true, false},
-		{"no CLASS line", dc, needsMeTask("t-1", batchNoClass), false, false},
-		{"class 8", dc, needsMeTask("t-1", batchClass8), false, false},
-		{"class above batch_max_class", low, needsMeTask("t-1", strings.Replace(batchQuestion, "CLASS: 3", "CLASS: 4", 1)), false, false},
-		{"class at batch_max_class", low, needsMeTask("t-1", batchQuestion), false, true},
+		{"no marker at all", dc, needsMeTask("t-1", batchNoClass), false, true},
+		{"declared stop", dc, needsMeTask("t-1", batchClass8), false, false},
+		{"screened stop", dc, needsMeTask("t-1", batchScreened), false, false},
+		{"legacy class 8", dc, needsMeTask("t-1", "QUESTION: Ship?\nOPTIONS:\n1. Ship\n2. Hold\nCLASS: 8 — production"), false, false},
 		{"passkey", dc, needsMeTask("t-1", batchPasskey), false, false},
 		{"no question at all", dc, needsMeTask("t-1", ""), false, false},
 	} {
@@ -270,11 +261,8 @@ func TestDecisionBatchHeldQuestionRaisesNoAlertAndUrgentOnesPush(t *testing.T) {
 		idleThread(needsMeTask("t-run", batchRun)),
 		prompted,
 		idleThread(needsMeTask("t-class8", batchClass8)),
-		idleThread(needsMeTask("t-noclass", batchNoClass)),
+		idleThread(needsMeTask("t-screened", batchScreened)),
 	}
-	low := cfg
-	three := 3
-	low.Decisions.BatchMaxClass = &three
 	for i, th := range urgent {
 		desktop = nil
 		at := now.Add(time.Duration(i+1) * time.Hour) // past the desktop cooldown
@@ -288,16 +276,6 @@ func TestDecisionBatchHeldQuestionRaisesNoAlertAndUrgentOnesPush(t *testing.T) {
 			t.Errorf("%s: sink got %+v", th.Task.ID, evs)
 		}
 	}
-	// A class above a lowered batch_max_class pushes too.
-	desktop = nil
-	four := idleThread(needsMeTask("t-class4", strings.Replace(batchQuestion, "CLASS: 3", "CLASS: 4", 1)))
-	pushPass(t, low, []Thread{held, four}, now.Add(10*time.Hour), &desktop)
-	if len(desktop) != 1 {
-		t.Fatalf("class 4 over batch_max_class 3: desktop %q", desktop)
-	}
-	if evs := sinks.events("/all"); evs[len(evs)-1].Items[0].Task != "t-class4" {
-		t.Fatalf("class 4 over batch_max_class 3: sink %+v", evs)
-	}
 	for _, ev := range sinks.events("/all") {
 		for _, it := range ev.Items {
 			if it.Task == "t-held" {
@@ -310,7 +288,7 @@ func TestDecisionBatchHeldQuestionRaisesNoAlertAndUrgentOnesPush(t *testing.T) {
 	}
 }
 
-func TestDecisionBatchReclassifiedUpwardPushesOnTheNextPass(t *testing.T) {
+func TestDecisionBatchStopLinePushesOnTheNextPass(t *testing.T) {
 	setupBatchEnv(t)
 	sinks := newBatchSinks(t)
 	cfg := batchConfig("07:30")
@@ -394,7 +372,7 @@ func TestDecisionBatchSendsOncePerSinkAndNeverTwice(t *testing.T) {
 		t.Fatal("sent before the batch time")
 	}
 	// A step decided without the operator since the last batch.
-	held.Notes = "AUTO: [worker L6 C2] pushed branch\n" + batchQuestion
+	held.Notes = "AUTO: [worker] pushed branch\n" + batchQuestion
 	threads[0] = idleThread(held)
 	if !r.pass(threads, nil, day(19, 7, 30)) {
 		t.Fatal("no batch at 07:30")
@@ -404,7 +382,7 @@ func TestDecisionBatchSendsOncePerSinkAndNeverTwice(t *testing.T) {
 		t.Fatalf("one batch per sink: all %+v, merged %+v, desktop %q", all, merged, r.desktop)
 	}
 	ev := all[0]
-	if ev.Event != decisionBatchEvent || !strings.Contains(ev.Body, "2 decisions waiting on you, highest class 3 (1 new in this batch)") ||
+	if ev.Event != decisionBatchEvent || !strings.Contains(ev.Body, "2 decisions waiting on you (1 new in this batch)") ||
 		!strings.Contains(ev.Body, "1 step decided without you since the last batch") || len(ev.Items) != 1 || ev.Items[0].Task != "t-held" {
 		t.Fatalf("batch envelope = %+v", ev)
 	}
@@ -455,7 +433,7 @@ func TestDecisionBatchSendsOncePerSinkAndNeverTwice(t *testing.T) {
 		t.Fatal("missed 07:30 delivered twice")
 	}
 	all = sinks.events("/all")
-	if len(all) != 2 || !strings.Contains(all[1].Body, "3 decisions waiting on you, highest class 3 (1 new in this batch)") || len(all[1].Items) != 1 || all[1].Items[0].Task != "t-later" {
+	if len(all) != 2 || !strings.Contains(all[1].Body, "3 decisions waiting on you (1 new in this batch)") || len(all[1].Items) != 1 || all[1].Items[0].Task != "t-later" {
 		t.Fatalf("second batch = %+v", all)
 	}
 

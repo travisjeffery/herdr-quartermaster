@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -14,7 +16,7 @@ import (
 // Board health: one point-in-time verdict on the machinery the board
 // otherwise leaves invisible — the delegated background coordinator
 // (Layer 2, quartermaster-exec), the delegations it should be working,
-// the pi quota router, and time-boxed autonomy leases. The board pins it
+// the pi quota router. The board pins it
 // under its title (boardview.go), the ticker flips stalled delegations
 // out of "running" and badges the desk session's Herdr row from it
 // (ticker.go). Direct mode has no Layer 2 and health does not apply.
@@ -87,7 +89,7 @@ type boardHealth struct {
 	Layer2     layer2Health
 	Stalled    []stalledDelegation
 	Router     routerHealth
-	Leases     []LeaseClock // active leases at levels 8 and 9 only
+	Breakers   []string // tasks whose circuit breaker has tripped
 	At         time.Time
 }
 
@@ -144,16 +146,8 @@ func (h boardHealth) stripLines() (main, detail string) {
 			parts = append(parts, "router ok")
 		}
 	}
-	for i, l := range h.Leases {
-		if i == 2 {
-			parts = append(parts, fmt.Sprintf("(+%d leases)", len(h.Leases)-2))
-			break
-		}
-		lease := fmt.Sprintf("L%d %s left", l.Level, l.Remaining)
-		if l.Target != "" && l.Target != "global" {
-			lease += " " + l.Target
-		}
-		parts = append(parts, lease)
+	if len(h.Breakers) > 0 {
+		parts = append(parts, "paused by a circuit breaker: "+strings.Join(h.Breakers, ", "))
 	}
 	main = strings.Join(parts, " · ")
 
@@ -221,7 +215,7 @@ func (h boardHealth) inspectLine() string {
 }
 
 // boardHealthInputs is one gathered look at Layer 2, its delegations, the
-// router and the leases. computeBoardHealth gathers it live; tests build
+// router and the breakers. computeBoardHealth gathers it live; tests build
 // it directly.
 type boardHealthInputs struct {
 	exec          execHealth            // pi-rpc probe (execliveness.go)
@@ -234,7 +228,7 @@ type boardHealthInputs struct {
 	quotaErr      string
 	router        piRouterConfig
 	routerApplies bool
-	leases        []LeaseClock
+	breakers      []string
 }
 
 func buildBoardHealth(cfg Config, in boardHealthInputs, now time.Time) boardHealth {
@@ -245,11 +239,7 @@ func buildBoardHealth(cfg Config, in boardHealthInputs, now time.Time) boardHeal
 	h.Stalled = findStalledDelegations(in.delegations, in.receiptErr, now)
 	h.Layer2 = buildLayer2Health(cfg, in, h.Stalled, now)
 	h.Router = buildRouterHealth(in, now)
-	for _, l := range in.leases {
-		if l.Level >= 8 && !l.Expired {
-			h.Leases = append(h.Leases, l)
-		}
-	}
+	h.Breakers = in.breakers
 	return h
 }
 
@@ -648,8 +638,8 @@ func computeBoardHealth(cfg Config, now time.Time, agents map[string]Agent) boar
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		in.quotaErr = err.Error()
 	}
-	if snap := loadAutonomySnapshot(now); snap.err == nil {
-		in.leases = buildLeaseClocks(snap.state, nil, now)
+	if breakers, err := loadBreakers(); err == nil {
+		in.breakers = slices.Sorted(maps.Keys(breakers))
 	}
 	return buildBoardHealth(cfg, in, now)
 }

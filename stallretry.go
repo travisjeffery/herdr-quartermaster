@@ -82,7 +82,7 @@ func isTransientACPStall(turn *PiTurn) bool {
 type stallRetryGuard struct {
 	Held        bool // durable job HOLD active on this task
 	Headless    bool // headless-owned task
-	Relaunching bool // autonomy launch-mode relaunch in progress
+	Relaunching bool // launch-mode relaunch in progress
 	LiveAsk     bool // live pi control-socket approval ask active
 }
 

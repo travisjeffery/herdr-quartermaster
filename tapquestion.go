@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,9 +20,13 @@ import (
 //	OPTIONS:
 //	1. All regions at once
 //	2. One region first, then the rest
-//	CLASS: 7 — production rollout
+//	STOP: production delete
 //
-// The CLASS line may sit in the question lines instead of after the options,
+// The STOP line is there only when the step crosses a stop line
+// (docs/design/task-authority.md), and it may sit in the question lines
+// instead of after the options. A legacy CLASS line from the dial era
+// parses the same way, and a class of 8 or 9 reads as a stop line, so a
+// question parked under the dial does not become routine.
 // and a CRITICAL: line right before QUESTION: is part of the question.
 // Anything else — a free-text question, a RUN: command, a block the thread
 // has since written past — parses to nothing, and the task behaves exactly
@@ -35,8 +40,12 @@ type NeedsMeQuestion struct {
 	// first when the worker marked it so.
 	Lines   []string
 	Options []PromptOption
-	// Class is the CLASS line's text after "CLASS:", "" when there is none;
-	// ClassN its number, -1 when it carries none.
+	// Stop is the STOP line's text: which stop line the step crosses, ""
+	// for a routine question.
+	Stop string
+	// Class is a legacy CLASS line's text after "CLASS:", "" when there is
+	// none; ClassN its number, -1 when it carries none. New questions
+	// carry no class.
 	Class  string
 	ClassN int
 	Hash   string
@@ -78,8 +87,14 @@ func (q NeedsMeQuestion) tapHash(rawLines []string, questionIndex int) string {
 		return tapPasskeyHashPrefix + sha256HexString(q.String())
 	}
 	hashLines := q.Lines
-	if q.Class != "" {
-		hashLines = append(append([]string{}, q.Lines...), "CLASS: "+q.Class)
+	if q.Stop != "" || q.Class != "" {
+		hashLines = append([]string{}, q.Lines...)
+		if q.Stop != "" {
+			hashLines = append(hashLines, "STOP: "+q.Stop)
+		}
+		if q.Class != "" {
+			hashLines = append(hashLines, "CLASS: "+q.Class)
+		}
 	}
 	return promptHash(ApprovalPrompt{Lines: hashLines, Options: q.Options})
 }
@@ -168,11 +183,15 @@ func parseFreeTextNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 		}
 	}
 	if qIdx >= 0 {
+		q.questionPrelude(after, qIdx) // markers above the question count too
 		start := qIdx
-		if start > 0 && strings.HasPrefix(after[start-1], "CRITICAL:") {
-			start--
-		}
 		for _, l := range after[start:] {
+			if stop, ok := parseStopLine(l); ok {
+				if q.Stop == "" {
+					q.Stop = stop
+				}
+				continue
+			}
 			if class, n, ok := parseClassLine(l); ok {
 				if q.Class == "" {
 					q.Class, q.ClassN = class, n
@@ -202,6 +221,12 @@ func parseFreeTextNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 			start--
 		}
 		for _, l := range meaningful[start:] {
+			if stop, ok := parseStopLine(l); ok {
+				if q.Stop == "" {
+					q.Stop = stop
+				}
+				continue
+			}
 			if class, cn, ok := parseClassLine(l); ok {
 				if q.Class == "" {
 					q.Class, q.ClassN = class, cn
@@ -229,6 +254,32 @@ func parseTappableNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 		return q, true
 	}
 	return parseFreeTextNeedsMeQuestion(notes)
+}
+
+// questionPrelude absorbs marker lines written right above a question —
+// "STOP: money" or a dial-era "CLASS: 9 — settings" — so a question parked
+// that way doesn't read as routine. Only the unbroken run of markers (and a
+// CRITICAL: among them, which the caller keeps as a line) counts; anything
+// earlier is an older note.
+func (q *NeedsMeQuestion) questionPrelude(lines []string, start int) int {
+	for start > 0 {
+		l := lines[start-1]
+		if stop, ok := parseStopLine(l); ok {
+			if q.Stop == "" {
+				q.Stop = stop
+			}
+		} else if class, n, ok := parseClassLine(l); ok {
+			if q.Class == "" {
+				q.Class, q.ClassN = class, n
+			}
+		} else if strings.HasPrefix(l, "CRITICAL:") && !slices.Contains(q.Lines, l) {
+			q.Lines = append([]string{l}, q.Lines...)
+		} else {
+			break
+		}
+		start--
+	}
+	return start
 }
 
 // parseNeedsMeQuestion reads the question a needs_me task's notes end with.
@@ -278,6 +329,10 @@ func parseNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 		if l == "" {
 			continue
 		}
+		if stop, ok := parseStopLine(l); ok && q.Stop == "" {
+			q.Stop = stop
+			continue
+		}
 		if class, n, ok := parseClassLine(l); ok && q.Class == "" {
 			q.Class, q.ClassN = class, n
 			continue
@@ -299,11 +354,15 @@ func parseNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	if start < 0 {
 		return NeedsMeQuestion{}, false
 	}
-	if start > 0 && strings.HasPrefix(lines[start-1], "CRITICAL:") {
-		q.Lines = append(q.Lines, lines[start-1])
-	}
+	q.questionPrelude(lines, start)
 	for _, l := range lines[start:at] {
 		if l == "" {
+			continue
+		}
+		if stop, ok := parseStopLine(l); ok {
+			if q.Stop == "" {
+				q.Stop = stop
+			}
 			continue
 		}
 		if class, n, ok := parseClassLine(l); ok {
@@ -323,8 +382,50 @@ func parseNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	return q, true
 }
 
-// parseClassLine reads "CLASS: 7 — production rollout": its text after the
-// prefix and its number (-1 when it has none in range).
+// parseStopLine reads "STOP: production delete".
+func parseStopLine(l string) (string, bool) {
+	text, ok := strings.CutPrefix(l, "STOP:")
+	if !ok {
+		return "", false
+	}
+	if text = strings.TrimSpace(text); text == "" {
+		text = "something only the operator decides"
+	}
+	return text, true
+}
+
+// declaredStop is the stop line the worker marked, or the one a legacy
+// class of 8 or 9 stands for. "" is a routine question as written.
+func (q NeedsMeQuestion) declaredStop() string {
+	if q.Stop != "" {
+		return q.Stop
+	}
+	if q.ClassN >= 8 {
+		if q.Class != "" {
+			return q.Class
+		}
+		return "something only the operator decides"
+	}
+	return ""
+}
+
+// stopReason is why only the operator answers q: its declared stop line, or
+// the one its text trips on the conservative screen (stopLineIn). The
+// screen covers the question and its options, because the chosen option is
+// what would run.
+func (q NeedsMeQuestion) stopReason() string {
+	if stop := q.declaredStop(); stop != "" {
+		return stop
+	}
+	parts := append([]string{}, q.Lines...)
+	for _, o := range q.Options {
+		parts = append(parts, o.Label)
+	}
+	return stopLineIn(strings.Join(parts, "\n"))
+}
+
+// parseClassLine reads a legacy "CLASS: 7 — production rollout": its text
+// after the prefix and its number (-1 when it has none in range).
 func parseClassLine(l string) (string, int, bool) {
 	text, ok := strings.CutPrefix(l, "CLASS:")
 	if !ok {
@@ -354,8 +455,8 @@ func (q NeedsMeQuestion) recommendation() *int {
 	return nil
 }
 
-// isCritical reports whether q carries a CRITICAL: line, meaning only the user
-// may answer it regardless of the autonomy dial.
+// isCritical reports whether q carries a CRITICAL: line, meaning only the
+// operator may answer it.
 func (q NeedsMeQuestion) isCritical() bool {
 	for _, l := range q.Lines {
 		if strings.HasPrefix(strings.TrimSpace(l), "CRITICAL:") {
@@ -405,6 +506,9 @@ func (q NeedsMeQuestion) String() string {
 		for _, o := range q.Options {
 			fmt.Fprintf(&s, "%d. %s\n", o.Number, o.Label)
 		}
+	}
+	if q.Stop != "" {
+		fmt.Fprintf(&s, "STOP: %s\n", q.Stop)
 	}
 	if q.Class != "" {
 		fmt.Fprintf(&s, "CLASS: %s\n", q.Class)
@@ -603,14 +707,13 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 
 // answerNeedsMeBy records an answer to a task's structured needs_me question.
 // When by is "" or identifies the operator, it preserves the human tap/board/CLI path verbatim.
-// When by is another actor (such as "coordinator" or "inbox-runner"), it fails
-// closed on non-structured questions, free-text-only answers, RUN: commands,
-// CRITICAL: lines, missing CLASS or --class, classes above maxStanding (7), or
-// classes above the task's effective autonomy level (never lowering below the
-// worker's stated CLASS), records both NEEDS_ME ANSWERED and AUTO notes,
-// returns the task to in_progress, journals the decision, and prompts the idle
-// worker.
-func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason string, class int) (string, error) {
+// Anyone else answers a routine question only: it refuses an unstructured
+// question, a free-text answer, a pending RUN: command, a CRITICAL: line, a
+// declared stop line, a passkey card, and a tripped circuit breaker. The
+// coordinator answering here has read the evidence, so the conservative text
+// screen is not applied on top of its judgment; the unattended paths
+// (evaluateNeedsMeGate) do apply it.
+func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason string) (string, error) {
 	if by == "" || env.cfg.isOperator(by) {
 		return answerNeedsMeTextVia(env, id, choice, text, expect, cmp.Or(via, "cli"))
 	}
@@ -619,9 +722,6 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	}
 	if choice == "" || choice == tapChoiceFreeText {
 		return "", errors.New("autonomous answers require an enumerated option number, not free text")
-	}
-	if class < 0 || class > 9 {
-		return "", errors.New("--class 0-9 is required when answering a needs_me question autonomously")
 	}
 	b, err := env.show(id)
 	if err != nil {
@@ -646,25 +746,17 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	if q.isCritical() {
 		return "", fmt.Errorf("refusing to auto-answer %s: CRITICAL question requires the user", id)
 	}
-	if q.ClassN < 0 {
-		return "", fmt.Errorf("refusing to auto-answer %s: question carries no CLASS line", id)
+	if stop := q.declaredStop(); stop != "" {
+		return "", fmt.Errorf("refusing to auto-answer %s: %s needs %s", id, stop, env.cfg.operatorName())
+	}
+	if br, tripped := breakerFor(id); tripped {
+		return "", fmt.Errorf("%w: automated steps on %s are paused (%s)", errBreaker, id, br.Reason)
 	}
 	o, err := q.choose(choice)
 	if err != nil {
 		return "", err
 	}
-	effectiveClass := max(class, q.ClassN)
-	if effectiveClass > maxStanding {
-		return "", fmt.Errorf("%w: answering %s (class %d) exceeds standing autonomy max %d; only the user may answer it", errNotAutonomous, id, effectiveClass, maxStanding)
-	}
-	if env.level == nil {
-		return "", errors.New("cannot check autonomy level for needs_me answer")
-	}
-	lvl, why := env.level(id)
-	prefix, err := env.cfg.allow(id, by, fmt.Sprintf("answering %d %s", o.Number, shortTitle(o.Label, 40)), effectiveClass, lvl, why)
-	if err != nil {
-		return "", err
-	}
+	prefix := autoPrefix(by)
 	host, a := questionWorker(env, b)
 	if a != nil && a.Status == "working" {
 		return "", errWorkerWorking
@@ -677,17 +769,17 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	noteLine1 := fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, by, via)
 	noteLine2 := fmt.Sprintf("%s answered %q: %d. %s — %s", prefix, shortTitle(q.Summary(), 80), o.Number, shortTitle(o.Label, 60), reasonText)
 	note := noteLine1 + "\n" + noteLine2
-	warning, err := env.recordQuestion(b, note, journalRecord{At: time.Now(), Class: effectiveClass, Text: noteLine1})
+	warning, err := env.recordQuestion(b, note, journalRecord{At: time.Now(), Class: -1, Text: noteLine1})
 	if err != nil {
 		return "", err
 	}
 	noteDecisionAnswered(decisionOutcome{Kind: questionDecisionKind(q), Task: id, Subject: q.Hash, Answer: fmt.Sprintf("%d %s", o.Number, o.Label), By: by, Via: via})
-	msg := fmt.Sprintf("answered %s autonomously (%s L%d C%d): %d %s", id, by, lvl, effectiveClass, o.Number, o.Label)
+	msg := fmt.Sprintf("answered %s for %s: %d %s", id, env.cfg.operatorName(), o.Number, o.Label)
 	if warning != "" {
 		return msg + " [" + q.Hash + "]; " + warning, nil
 	}
 	msg += "; the task is in_progress"
-	prompt := fmt.Sprintf("%s answered your needs_me question within autonomy level %d (class %d, via %s): %d. %s\nReason: %s\nThe question was: %s\nThe task is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED / AUTO. Carry on with that choice.", by, lvl, effectiveClass, via, o.Number, o.Label, reasonText, q.Summary())
+	prompt := fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nReason: %s\nThe question was: %s\nThe task is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED / AUTO. Carry on with that choice.", by, via, o.Number, o.Label, reasonText, q.Summary())
 	switch {
 	case a == nil:
 		return msg + notPrompted(env, id, "no worker is running"), nil

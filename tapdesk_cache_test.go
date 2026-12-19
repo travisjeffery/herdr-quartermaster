@@ -85,8 +85,6 @@ func newDeskCacheTestServer(t *testing.T, devices []string, inbox *tapInboxEnv, 
 
 	cfg := Config{
 		Operator: "operator",
-		Autonomy: AutonomyConfig{Level: 2, Max: 7},
-		Gates:    GatesConfig{Mode: gateModeStrict},
 		Tap: TapConfig{
 			Enabled: true,
 			Devices: devices,
@@ -178,7 +176,7 @@ func TestTapDeskCacheViewerIsolationAndFreshNonces(t *testing.T) {
 		t.Fatalf("viewer B leaked viewer A identity: %+v", snapB.Viewer)
 	}
 
-	// Also verify self-host overlay isolates Viewer.SelfHost, PasskeyLabel, and Autonomy.SelfHost
+	// Also verify self-host overlay isolates Viewer.SelfHost, PasskeyLabel
 	// without rebuilding the cached base snapshot.
 	base, err := s.getOrBuildInboxBase(context.Background(), now)
 	if err != nil {
@@ -194,11 +192,11 @@ func TestTapDeskCacheViewerIsolationAndFreshNonces(t *testing.T) {
 		Device: "phone-a",
 		User:   "alice@example.test",
 	})
-	if !selfSnap.Viewer.SelfHost || selfSnap.Viewer.PasskeyLabel != "Security Key" || selfSnap.Autonomy == nil || !selfSnap.Autonomy.SelfHost {
-		t.Fatalf("self-host overlay missing expected flags: viewer=%+v autonomy=%+v", selfSnap.Viewer, selfSnap.Autonomy)
+	if !selfSnap.Viewer.SelfHost || selfSnap.Viewer.PasskeyLabel != "Security Key" {
+		t.Fatalf("self-host overlay missing expected flags: viewer=%+v", selfSnap.Viewer)
 	}
-	if remoteSnap.Viewer.SelfHost || remoteSnap.Viewer.PasskeyLabel != "" || remoteSnap.Autonomy == nil || remoteSnap.Autonomy.SelfHost {
-		t.Fatalf("remote overlay polluted by self-host flags: viewer=%+v autonomy=%+v", remoteSnap.Viewer, remoteSnap.Autonomy)
+	if remoteSnap.Viewer.SelfHost || remoteSnap.Viewer.PasskeyLabel != "" {
+		t.Fatalf("remote overlay polluted by self-host flags: viewer=%+v", remoteSnap.Viewer)
 	}
 
 	// Base snapshot should have been built exactly once across all warm viewer requests.
@@ -472,7 +470,7 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 		},
 		"work-402": {
 			ID:        "work-402",
-			Title:     "In-progress item for autonomy & notes",
+			Title:     "In-progress item for notes",
 			Status:    StatusInProgress,
 			Priority:  1,
 			UpdatedAt: now.Add(-time.Hour),
@@ -542,51 +540,6 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 		readInbox:    func() ([]InboxItem, error) { return nil, nil },
 		archiveInbox: func([]string) (int, error) { return 0, nil },
 		clearSnooze:  func(string) error { return nil },
-	}
-	s.autonomy = &tapAutonomyEnv{
-		env: autonomyEnv{
-			cfg: &s.fullCfg,
-			show: func(id string) (Task, error) {
-				mu.Lock()
-				defer mu.Unlock()
-				b, ok := tasksByID[id]
-				if !ok {
-					return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
-				}
-				return b, nil
-			},
-			setLabel: func(id, lbl string, on bool) error {
-				mu.Lock()
-				defer mu.Unlock()
-				b := tasksByID[id]
-				if on {
-					b.Labels = append(b.Labels, lbl)
-				} else {
-					var kept []string
-					for _, existing := range b.Labels {
-						if existing != lbl {
-							kept = append(kept, existing)
-						}
-					}
-					b.Labels = kept
-				}
-				tasksByID[id] = b
-				return nil
-			},
-			note: func(id, text string) error {
-				mu.Lock()
-				defer mu.Unlock()
-				b := tasksByID[id]
-				if b.Notes == "" {
-					b.Notes = text
-				} else {
-					b.Notes += "\n" + text
-				}
-				tasksByID[id] = b
-				return nil
-			},
-			now: func() time.Time { return now },
-		},
 	}
 	s.deskTasks = &tapTaskEnv{
 		show: func(_ context.Context, id string) (tapTaskRecord, error) {
@@ -663,26 +616,9 @@ func TestTapDeskCacheMutationInvalidation(t *testing.T) {
 		t.Fatalf("after POST /desk/close, stale=%d etag changed=%v", len(snap1.StaleTriage), etag1 != etag0)
 	}
 
-	// 3. POST /desk/autonomy must synchronously invalidate cache at the SAME clock tick.
-	lvl := 4
-	autoBody, _ := json.Marshal(deskAutonomyRequest{Task: "work-402", Action: "set", Level: &lvl})
-	autoRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", bytes.NewReader(autoBody), tapGuardHeaders(
-		"Content-Type", "application/json",
-		"Origin", tapGuardName,
-		tapDeskCSRFHeader, tapDeskCSRFValue,
-	), "100.64.4.10:50001")
-	if autoRec.Code != http.StatusOK {
-		t.Fatalf("POST /desk/autonomy = %d %s", autoRec.Code, autoRec.Body.String())
-	}
-	code, etag2, snap2 := fetchSnap(etag1)
-	if code != http.StatusOK {
-		t.Fatalf("after POST /desk/autonomy, GET /desk.json with stale ETag = %d, want 200", code)
-	}
-	if etag2 == etag1 || len(snap2.InProgress) != 1 || snap2.InProgress[0].Autonomy == nil || snap2.InProgress[0].Autonomy.EffectiveLevel != 4 {
-		t.Fatalf("after POST /desk/autonomy, expected level 4 immediately; got %+v", snap2.InProgress)
-	}
+	etag2 := etag1
 
-	// 4. POST /desk/tasks/<id>/note must synchronously invalidate cache at the SAME clock tick.
+	// 3. POST /desk/tasks/<id>/note must synchronously invalidate cache at the SAME clock tick.
 	noteBody, _ := json.Marshal(deskTaskNoteRequest{Text: "Verified deployment metric"})
 	noteRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/tasks/work-402/note", bytes.NewReader(noteBody), tapGuardHeaders(
 		"Content-Type", "application/json",
@@ -732,8 +668,8 @@ func TestTapDeskCacheTTLExpiryAndStatFileFreshness(t *testing.T) {
 		t.Fatalf("r2 within TTL code=%d calls=%d, want 1", r2.Code, nonClosedCalls.Load())
 	}
 
-	// Out-of-band disk write to autonomy.json at the SAME timestamp invalidates via localStateStamp.
-	if err := os.WriteFile(filepath.Join(stateDir(), "autonomy.json"), []byte(`{"level":5}`), 0o600); err != nil {
+	// Out-of-band disk write to the breaker state at the SAME timestamp invalidates via localStateStamp.
+	if err := os.WriteFile(filepath.Join(stateDir(), "autonomy.json"), []byte(`{"breakers":{"work-501":{"reason":"repeated failures","at":"2026-06-15T12:00:00Z"}}}`), 0o600); err != nil {
 		t.Fatalf("write autonomy.json: %v", err)
 	}
 	r3 := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, "100.64.5.10:50001")

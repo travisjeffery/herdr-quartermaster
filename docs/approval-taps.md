@@ -194,10 +194,7 @@ managing shared bearer tokens:
 - **Privacy guarantees:** Events inherit the shared `notify.go`/`desktop.go`
   sanitization — secrets, tokens, generic URLs, and signed `/tap/<token>` bearer
   links are never stored or returned. Only the validated non-secret `inbox_url`
-  (`/inbox`) is included when `[tap]` is enabled. `items[].class` (`0`–`9`,
-  omitted when unset) is extracted for `needs_me` items from live `CLASS:` notes
-  or structured question cards so consumers can separate urgent (`class >= 7`)
-  from batched notifications without an extra round trip.
+  (`/inbox`) is included when `[tap]` is enabled. `items[].stop` names the stop line a `needs_me` item crosses, when it crosses one.
 - **Local CLI inspection:** `quartermaster notify events [--since <seq>] [--limit <N>] [--event <kinds>] [--json]`
   reads the same local feed file strictly read-only. See
   [docs/notifications.md](notifications.md).
@@ -205,7 +202,7 @@ managing shared bearer tokens:
 The inbox shows four live queues:
 
 1. **Approval prompts:** blocked workers with a parsed prompt (or pi control
-   ask), displaying task id/title, autonomy level, prompt hash, the **actual
+   ask), displaying task id/title, prompt hash, the **actual
    command/prompt lines**, and fresh server-minted one-time `/tap/<token>`
    links per option (opening the standard confirm+POST page).
 2. **`needs_me` questions and structured cards:** split into **Active** (shown
@@ -233,7 +230,7 @@ The inbox shows four live queues:
 3. **Pending checked execution plans (`plans/<digest>/`):** checked plans
    waiting for TJ approval (`needs_me`, `expired`, or `checked` with
    `pass == false`, excluding `done`/`failed` runs and closed tasks), showing
-   steps, classes, and IaC preview counts when readable. Clicking **Review &
+   steps, stop lines, and IaC preview counts when readable. Clicking **Review &
    Approve Plan** opens `GET /inbox/plan/<digest>` (a read-only review page
    carrying a freshly minted, HMAC-signed, one-time token bound to the exact
    digest, task, and `tailscale whois` device); submitting `POST
@@ -242,7 +239,7 @@ The inbox shows four live queues:
    `--by TJ` path and journalling the approval with device identity.
 4. **Ready-to-merge PRs:** read-only list of active threads currently in
    `ready to merge` state with PR link, short head SHA, checks summary,
-   review state, autonomy level, and merge class (no unconfirmed merge
+   review state (no unconfirmed merge
    buttons).
 
 All existing `/tap/<token>` links and `quartermaster tap links <task>`
@@ -367,9 +364,9 @@ a failure at any step spends nothing and is journalled (`TAP REFUSED: …` in
    must not already be working again.
 
 A tap answers as TJ (`--by TJ` semantics): it is not gated by the task's
-autonomy level or the class of the command it releases, because it *is* TJ
-deciding, with the command in front of him. Coordinator answers keep their
-class gate; nothing about `quartermaster answer` changes.
+stop lines, because it *is* TJ
+deciding, with the command in front of him. Coordinator answers stay
+routine-only.
 
 ## Devices must be human-only
 
@@ -535,9 +532,7 @@ never typed into — the answer stands on the task, a follow-up note says it
 was not prompted, and the result page says so too.
 
 As with prompts, a tap is TJ deciding, so it is not gated by the task's
-autonomy class; the `CLASS:` line is shown on the confirm page (as part of
-the question) so the decision is made with the class of what each option
-authorizes in view. That includes `CRITICAL:` questions: they are reserved
+stop lines; the stop line is shown on the confirm page in words. That includes `CRITICAL:` questions: they are reserved
 for TJ, and a tap *is* TJ. The coordinator's own rules for answering
 `needs_me` questions are unchanged.
 
@@ -633,7 +628,7 @@ reissue the decision without the requirement.
 harmless test task, not an outstanding operator request:
 
 ```sh
-quartermaster card ask <new-test-task> --require-passkey --class 0 \
+quartermaster card ask <new-test-task> --require-passkey \
   --question 'Which sample color?' --option Red --option Blue
 ```
 
@@ -733,16 +728,11 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
 - **Fresh per-decision assertions (`[tap] passkey_per_decision`):** This is
   a deliberate loosening of the old hard wall, made at the operator's
   request. With `"critical"` (the default) the unlocked session alone
-  answers routine decisions from this machine: an ordinary prompt answer or
-  needs_me answer, a plan below class 8, an
-  acknowledgement, a note, an autonomy change below level 8 without a lease,
+  answers routine decisions from this machine: an ordinary prompt answer, a routine
+  needs_me answer, a routine plan, an
+  acknowledgement, a note,
   and the `/desk/actions` verbs DISPATCH, HOLD, RESUME, STOP, STATUS and
-  CREATE_TASK. These still need a fresh assertion: a CRITICAL question, a question with no class (unknown impact counts as
-  class 9), or any class 8 or 9 decision (a question's CLASS, a plan's class, a
-  standing or countdown prompt grant), a card created with
-  `--require-passkey` (from every device, never relaxed), an autonomy change
-  to level 8 or 9 or any lease, the `/desk/actions` verbs MERGE, SET_LEVEL,
-  AUTONOMY_OFF and AUTONOMY_ON, and closing a task. The server decides from
+  CREATE_TASK. These still need a fresh assertion: a CRITICAL or stop-line question (by marker or the text screen), a plan with a stopping step, a standing or destructive prompt grant, a card created with `--require-passkey`, MERGE, and closing a task. The server decides from
   the live decision, never from the request, and the confirmation form or the
   assertion-options reply (`{"needs_passkey": false}`) tells the page when no
   ceremony is needed. An assertion that is sent anyway is always verified,
@@ -751,7 +741,7 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   Nothing else changes: tailnet and device authentication, the unlocked
   session (a locked or expired one is refused), same-origin and CSRF headers,
   the one-time signed nonce with its TTL and target binding, `--expect` hash
-  checks and the autonomy dial. Remote allowlisted devices are unchanged.
+  checks and the stop lines. Remote allowlisted devices are unchanged.
   **To restore the previous behaviour, set `passkey_per_decision = "all"`
   under `[tap]`**, which brings back the wall described next.
 - **One passkey per session (`"session"`):** The loosest setting, chosen
@@ -759,8 +749,8 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   only one asked for until the session ends: its TTL expires
   (`[tap] self_host_webauthn_session_ttl`, default 8h) or you click
   **Lock**. Every kind `"critical"` keeps behind a fresh assertion (CRITICAL
-  and class 8 or 9 decisions, standing or countdown prompt grants, level 8
-  or 9 and leases, MERGE, SET_LEVEL, AUTONOMY_OFF, AUTONOMY_ON and close)
+  and stop-line decisions, standing or countdown prompt grants and prompts
+  releasing a destructive command, MERGE and close)
   goes through on the unlocked session alone. Two things do not change: a
   card created with `--require-passkey` still needs its own assertion, and
   an assertion that is sent anyway is still verified. A locked or expired

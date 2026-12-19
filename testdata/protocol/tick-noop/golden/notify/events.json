@@ -13,8 +13,7 @@
         {
           "bead": "task-two",
           "reason": "needs_me",
-          "summary": "Apply the plan, or hold?",
-          "class": 6
+          "summary": "Apply the plan, or hold?"
         }
       ]
     }

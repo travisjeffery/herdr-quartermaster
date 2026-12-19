@@ -32,7 +32,7 @@ A timer is a durable one-shot follow-up reminder attached to a task. It is
 strictly separate from recurring [schedules.*] and condition watch rules:
 when due_at arrives on a ticker pass, quartermaster emits one idempotent
 timer_due inbox event and marks the timer fired. It never auto-answers,
-auto-approves, or changes task autonomy.
+auto-approves, or changes circuit breakers.
 
 Deadlines must be in the future and at most 365 days ahead. --in accepts Go
 durations and day prefixes (30s, 15m, 2h, 7d, 1d12h); --at accepts RFC 3339

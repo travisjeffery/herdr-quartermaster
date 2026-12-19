@@ -169,7 +169,6 @@ func buildReportFor(cfg Config, since time.Time, closed, active []Task, merged [
 	children := openChildCounts(active)
 	for _, b := range active {
 		th := threadFor(cfg, st, b, agents)
-		th.Level = "" // the report is a work summary, not the autonomy dashboard
 		th.Blockers = waitsOn(b, live)
 		th.OpenChildren = children[b.ID]
 		th = th.derive()
@@ -269,7 +268,7 @@ func renderReport(r Report, now time.Time) string {
 	}
 
 	// Only tasks that took steps without the operator have these, so the section shows
-	// only when there are some. Steps are grouped by class, highest first.
+	// only when there are some.
 	if len(r.Auto) > 0 {
 		var steps []autoStep
 		for _, a := range r.Auto {

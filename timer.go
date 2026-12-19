@@ -29,7 +29,7 @@ import (
 // mutated atomically under an exclusive flock (<state>/timers/lock). When
 // due_at <= p.Now on a tick pass, a pending timer emits one idempotent
 // timer_due inbox event and marks itself fired with fired_at. A timer never
-// auto-answers, auto-approves, or mutates task autonomy or guards.
+// auto-answers, auto-approves, or mutates circuit breakers or guards.
 
 const (
 	// EventTimerDue is the inbox event emitted when a one-shot follow-up timer

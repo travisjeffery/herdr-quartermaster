@@ -442,8 +442,6 @@ type promptEnv struct {
 	// it has one: how a tap answer reaches the worker it unblocks.
 	tell  func(host string, a *Agent, text string) error
 	sleep func(time.Duration)
-	// level is the task's effective autonomy level and the cap that lowered it.
-	level func(id string) (int, string)
 	// piAsk reads the ask a pi worker is waiting on over its control socket:
 	// ok false when it has no socket, so its screen is read instead.
 	piAsk func(host string, a *Agent) (ask *piAsk, ok bool, err error)
@@ -479,13 +477,6 @@ func livePromptEnv(cfg Config, h Herdr) promptEnv {
 			}
 			return c.Answer(id, choice, by)
 		},
-		level: func(id string) (int, string) {
-			b, err := bd.Show(id)
-			if err != nil {
-				return 0, err.Error()
-			}
-			return cfg.taskLevel(b, autonomyStopped())
-		},
 	}
 }
 
@@ -494,16 +485,27 @@ func livePromptEnv(cfg Config, h Herdr) promptEnv {
 // switch.
 var standingRe = regexp.MustCompile(`(?i)don'?t ask|do not ask|always|auto-accept|this session|\bmode\b|bypass`)
 
-// answerClass is the impact class of answering p with o (D7): 9 for a
-// classifier denial, which counts down, and for an option granting standing
-// permission (loosening settings); else the class of the command it
-// releases, as the answerer gives it, and 9 when it gives none: an answer of
-// unknown impact is class 9.
-func answerClass(p ApprovalPrompt, o PromptOption, given int) int {
-	if p.Countdown != "" || standingRe.MatchString(o.Label) || given < 0 {
-		return 9
+// refusingRe matches an option that declines the prompt. Declining once is not a
+// grant, so anyone may choose it; a standing refusal still changes policy.
+var refusingRe = regexp.MustCompile(`(?i)^\s*(no|deny|decline|reject|refuse|cancel|abort|stop)\b`)
+
+// promptStopReason is why answering p with o stays with the operator: a
+// classifier denial, which counts down; an option granting standing
+// permission, which changes future policy rather than answering this
+// prompt; or a prompt releasing a command that crosses a stop line, such as
+// the infrastructure deletes a worker's guard asks about. "" is a routine
+// prompt the coordinator may answer on the evidence.
+func promptStopReason(p ApprovalPrompt, o PromptOption) string {
+	if refusingRe.MatchString(o.Label) && !standingRe.MatchString(o.Label) {
+		return ""
 	}
-	return given
+	switch {
+	case p.Countdown != "":
+		return "a classifier denial"
+	case standingRe.MatchString(o.Label):
+		return "a standing-permission option"
+	}
+	return stopLineIn(strings.Join(p.Lines, "\n"))
 }
 
 // promptReadLines is how much of the screen is read: a prompt with a long
@@ -606,10 +608,10 @@ const answerWait = 5 * time.Second
 // showing, so an answer never lands on a prompt it wasn't meant for. It then
 // waits for that prompt to go and notes the answer on the task.
 //
-// Anyone other than the operator answers only within the task's autonomy level, by the class
-// of what the answer releases, and the note starts AUTO:.
-func answerPrompt(env promptEnv, id, choice, expect, by string, class int) (string, error) {
-	return answerPromptVia(env, id, choice, expect, by, class, "")
+// Anyone other than the operator answers a routine prompt only
+// (promptStopReason), and the note starts AUTO:.
+func answerPrompt(env promptEnv, id, choice, expect, by string) (string, error) {
+	return answerPromptVia(env, id, choice, expect, by, "")
 }
 
 // answerPromptVia is answerPrompt with via naming how the operator's answer arrived
@@ -617,12 +619,9 @@ func answerPrompt(env promptEnv, id, choice, expect, by string, class int) (stri
 // trail carries the transport and its identity evidence. Every guard — the
 // expected hash, the wait for the prompt to clear, the note, the journal —
 // is this one path; a tap is only another way of reaching it.
-func answerPromptVia(env promptEnv, id, choice, expect, by string, class int, via string) (string, error) {
+func answerPromptVia(env promptEnv, id, choice, expect, by, via string) (string, error) {
 	if expect == "" {
 		return "", fmt.Errorf("--expect <hash> is required: read the prompt with `quartermaster prompt %s` first", id)
-	}
-	if class > 9 {
-		return "", errors.New("--class must be 0-9")
 	}
 	if id == layer2Target {
 		// Layer 2's own question: answered by the operator alone, and kept
@@ -643,14 +642,13 @@ func answerPromptVia(env promptEnv, id, choice, expect, by string, class int, vi
 	}
 	auto := ""
 	if !env.cfg.isOperator(by) {
-		lvl, why := env.level(id)
-		what := fmt.Sprintf("answering %d %s", o.Number, shortTitle(o.Label, 40))
-		if class < 0 {
-			what += " (no --class given)"
+		if stop := promptStopReason(p, o); stop != "" {
+			return "", fmt.Errorf("refusing to answer %s for %s: %s stays with %s", id, by, stop, env.cfg.operatorName())
 		}
-		if auto, err = env.cfg.allow(id, by, what, answerClass(p, o, class), lvl, why); err != nil {
-			return "", err
+		if br, tripped := breakerFor(id); tripped {
+			return "", fmt.Errorf("%w: automated steps on %s are paused (%s)", errBreaker, id, br.Reason)
 		}
+		auto = autoPrefix(by)
 	}
 	if p.askID != "" {
 		// The extension takes the answer at once, or refuses it.
@@ -726,16 +724,16 @@ func init() {
 			return perr
 		}
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: quartermaster answer <task> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
+			return fmt.Errorf("usage: quartermaster answer <task> <choice> --expect <hash> [--question] [--by coordinator|%s] [--reason R]", cfg.operatorName())
 		}
 		var (
 			msg string
 			err error
 		)
 		if *g.questionFlag && pos[0] != layer2Target {
-			msg, err = answerNeedsMeBy(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], "", *g.expect, *g.by, "cli", *g.reasonFlag, *g.classFlag)
+			msg, err = answerNeedsMeBy(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], "", *g.expect, *g.by, "cli", *g.reasonFlag)
 		} else {
-			msg, err = answerPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], *g.expect, *g.by, *g.classFlag)
+			msg, err = answerPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0], pos[1], *g.expect, *g.by)
 		}
 		if msg != "" {
 			fmt.Println(msg)

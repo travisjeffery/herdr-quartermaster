@@ -49,13 +49,11 @@ type jobTestHarness struct {
 	onAfterEff  func(jobID string) error
 }
 
-func newJobTestHarness(t *testing.T, globalLevel int) *jobTestHarness {
+func newJobTestHarness(t *testing.T) *jobTestHarness {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", t.TempDir())
-	cfg := strictGateConfig() // the dial as written, no fast gate floor
-	cfg.Autonomy.Level = globalLevel
-	cfg.Autonomy.Max = 7
+	cfg := defaultConfig()
 	return &jobTestHarness{
 		t:        t,
 		cfg:      cfg,
@@ -115,13 +113,6 @@ func (h *jobTestHarness) env() JobEnv {
 			return nil
 		},
 		sleep: func(time.Duration) {},
-		level: func(id string) (int, string) {
-			b, err := h.show(id)
-			if err != nil {
-				return 0, err.Error()
-			}
-			return h.cfg.taskLevel(b, autonomyStopped())
-		},
 	}
 
 	pEnv.commitAnswer = fixtureAnswerWriter(pEnv)
@@ -359,7 +350,7 @@ func TestJobRequestParsing(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req, key, err := parseJobRequest(tc.tokens, tc.key, tc.why, tc.text, "", "coordinator", -1)
+			req, key, err := parseJobRequest(tc.tokens, tc.key, tc.why, tc.text, "", "coordinator")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got req=%+v", req)
@@ -378,7 +369,7 @@ func TestJobRequestParsing(t *testing.T) {
 }
 
 func TestJobSubmitDurableAndRetrieveAfterTickerRestartNoCoordinator(t *testing.T) {
-	h := newJobTestHarness(t, 4)
+	h := newJobTestHarness(t)
 	h.tasks["task-1"] = Task{
 		ID:     "task-1",
 		Status: StatusNeedsMe,
@@ -455,7 +446,7 @@ func TestJobSubmitDurableAndRetrieveAfterTickerRestartNoCoordinator(t *testing.T
 }
 
 func TestJobIdempotencyKeyDedupConflictAndConcurrentSubmit(t *testing.T) {
-	h := newJobTestHarness(t, 4)
+	h := newJobTestHarness(t)
 	h.tasks["task-1"] = Task{ID: "task-1", Status: StatusOpen, Labels: []string{LabelNext}}
 
 	// Concurrent submits with the same idempotency key must all return the exact same job ID.
@@ -531,41 +522,26 @@ func TestJobIdempotencyKeyDedupConflictAndConcurrentSubmit(t *testing.T) {
 		t.Fatalf("expected key index repaired on disk: %v", err)
 	}
 
-	// Unselected open task DISPATCH job at L4 parks as Class 5; at L5 it dispatches cleanly.
-	h.tasks["task-unsel"] = Task{ID: "task-unsel", Status: StatusOpen}
-	jPark, err := submitJob(JobRequest{Verb: JobVerbDispatch, Target: "task-unsel", By: "coordinator", Class: -1}, "req-unsel-l4", h.now.Add(3*time.Minute))
+	// An unselected open task dispatches on the job itself; nobody has to
+	// approve a number first, and dial-era labels mean nothing.
+	h.tasks["task-unsel"] = Task{ID: "task-unsel", Status: StatusOpen, Labels: []string{"autonomy:1", "gate:strict"}}
+	jOk, err := submitJob(JobRequest{Verb: JobVerbDispatch, Target: "task-unsel", By: "coordinator", Class: -1}, "req-unsel", h.now.Add(3*time.Minute))
 	if err != nil {
-		t.Fatalf("submit unselected dispatch at L4: %v", err)
+		t.Fatalf("submit unselected dispatch: %v", err)
 	}
 	processPendingJobs(context.Background(), h.env())
-	sPark, ePark, err := loadJob(jPark.Job)
-	if err != nil {
-		t.Fatalf("load parked job: %v", err)
-	}
-	vPark := reconstructJob(sPark, ePark, h.now.Add(4*time.Minute))
-	if vPark.State != JobStateParked || vPark.Class != 5 {
-		t.Fatalf("unselected dispatch at L4 = state %s class %d, want parked class 5", vPark.State, vPark.Class)
-	}
-
-	h5 := newJobTestHarness(t, 5)
-	h5.tasks["task-unsel-5"] = Task{ID: "task-unsel-5", Status: StatusOpen}
-	jOk, err := submitJob(JobRequest{Verb: JobVerbDispatch, Target: "task-unsel-5", By: "coordinator", Class: -1}, "req-unsel-l5", h5.now)
-	if err != nil {
-		t.Fatalf("submit unselected dispatch at L5: %v", err)
-	}
-	processPendingJobs(context.Background(), h5.env())
 	sOk, eOk, err := loadJob(jOk.Job)
 	if err != nil {
-		t.Fatalf("load L5 job: %v", err)
+		t.Fatalf("load job: %v", err)
 	}
-	vOk := reconstructJob(sOk, eOk, h5.now.Add(time.Minute))
-	if vOk.State != JobStateDone || vOk.Class != 5 || h5.dispCalls != 1 {
-		t.Fatalf("unselected dispatch at L5 = state %s class %d calls=%d, want done class 5 calls=1", vOk.State, vOk.Class, h5.dispCalls)
+	vOk := reconstructJob(sOk, eOk, h.now.Add(4*time.Minute))
+	if vOk.State != JobStateDone || vOk.Class != -1 || h.dispCalls != 2 {
+		t.Fatalf("unselected dispatch = state %s class %d calls=%d, want done with no class", vOk.State, vOk.Class, h.dispCalls)
 	}
 }
 
 func TestJobAnswerNeedsMeAtMostOnceAndFreeText(t *testing.T) {
-	h := newJobTestHarness(t, 4)
+	h := newJobTestHarness(t)
 	h.tasks["task-1"] = Task{
 		ID:     "task-1",
 		Status: StatusNeedsMe,
@@ -607,7 +583,7 @@ func TestJobAnswerNeedsMeAtMostOnceAndFreeText(t *testing.T) {
 		Notes:  "QUESTION: Which accounts should be included?",
 	}
 	verbatim := "Include account-a  and account-b; leave the rest off."
-	ftReq, ftKey, err := parseJobRequest([]string{"ANSWER", "task-2", "—", verbatim}, "key-freetext-1", "", "", "", "TJ", -1)
+	ftReq, ftKey, err := parseJobRequest([]string{"ANSWER", "task-2", "—", verbatim}, "key-freetext-1", "", "", "", "TJ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -637,7 +613,7 @@ func TestJobAnswerNeedsMeAtMostOnceAndFreeText(t *testing.T) {
 }
 
 func TestJobAnswerCommittedBeforeNotificationCheck(t *testing.T) {
-	h := newJobTestHarness(t, 4)
+	h := newJobTestHarness(t)
 	const id = "task-sample"
 	h.tasks[id] = Task{ID: id, Status: StatusNeedsMe, Notes: exampleChoice}
 	h.workers[id] = &Agent{Name: id, Status: "idle", PaneID: "p-1"}
@@ -674,7 +650,7 @@ func TestJobAnswerCommittedBeforeNotificationCheck(t *testing.T) {
 }
 
 func TestJobConcurrentAnswerRaceAppliesAtMostOnce(t *testing.T) {
-	h := newJobTestHarness(t, 4)
+	h := newJobTestHarness(t)
 	h.tasks["task-race"] = Task{
 		ID:     "task-race",
 		Status: StatusNeedsMe,
@@ -720,7 +696,7 @@ func TestJobConcurrentAnswerRaceAppliesAtMostOnce(t *testing.T) {
 }
 
 func TestJobAnswerApprovalPromptAtMostOnceAndClassifierGuard(t *testing.T) {
-	h := newJobTestHarness(t, 4)
+	h := newJobTestHarness(t)
 	h.tasks["task-p"] = Task{ID: "task-p", Status: StatusInProgress}
 	h.workers["task-p"] = &Agent{Name: "task-p", Status: "blocked", PaneID: "p-1"}
 	h.prompts["task-p"] = strings.Join([]string{
@@ -753,7 +729,7 @@ func TestJobAnswerApprovalPromptAtMostOnceAndClassifierGuard(t *testing.T) {
 		t.Fatalf("expected prompt job 2 blocked, got %+v", v2)
 	}
 
-	// Standing permission ("Don't ask again") by coordinator is class 9 -> needs_tj.
+	// A standing permission ("Don't ask again") stays with the operator.
 	h.workers["task-p"].Status = "blocked"
 	h.prompts["task-p"] = strings.Join([]string{
 		"──────────────────────────────",
@@ -770,16 +746,19 @@ func TestJobAnswerApprovalPromptAtMostOnceAndClassifierGuard(t *testing.T) {
 	processPendingJobs(context.Background(), h.env())
 	s3, e3, _ := loadJob(j3.Job)
 	v3 := reconstructJob(s3, e3, h.now)
-	if v3.State != JobStateNeedsTJ || v3.Class != 9 {
-		t.Fatalf("expected standing-permission prompt to stop in needs_tj class 9, got %+v", v3)
+	if v3.State != JobStateNeedsTJ || v3.Class != -1 {
+		t.Fatalf("expected standing-permission prompt to stop in needs_tj, got %+v", v3)
 	}
 }
 
 func TestJobParkedNeedsMeWaitMultiDayAndAtMostOnceResume(t *testing.T) {
-	// Autonomy L2 < merge class 4 -> MERGE job parks on a needs_me question.
-	h := newJobTestHarness(t, 2)
+	// A tripped breaker parks a MERGE job on a needs_me question for the operator.
+	h := newJobTestHarness(t)
 	prURL := "https://github.com/acme/app/pull/77"
 	h.tasks["task-m"] = Task{ID: "task-m", Status: StatusInProgress}
+	if err := tripBreaker("task-m", "repeated merge failures", h.now); err != nil {
+		t.Fatal(err)
+	}
 	h.prs[prURL] = PR{URL: prURL, Number: 77, State: "OPEN", HeadSHA: jobTestSHA}
 	h.taskToPR["task-m"] = prURL
 	h.prToTask[prURL] = "task-m"
@@ -870,6 +849,9 @@ func TestJobParkedNeedsMeWaitMultiDayAndAtMostOnceResume(t *testing.T) {
 	// Test decline (option 2) on a second parked job.
 	prURL2 := "https://github.com/acme/app/pull/78"
 	h.tasks["task-m2"] = Task{ID: "task-m2", Status: StatusInProgress}
+	if err := tripBreaker("task-m2", "repeated merge failures", h.now); err != nil {
+		t.Fatal(err)
+	}
 	h.prs[prURL2] = PR{URL: prURL2, Number: 78, State: "OPEN", HeadSHA: jobTestSHA}
 	h.taskToPR["task-m2"] = prURL2
 	jm2, err := submitJob(JobRequest{Verb: JobVerbMerge, Target: "task-m2", By: "coordinator", Class: -1}, "merge-req-2", h.now)
@@ -901,7 +883,7 @@ func TestJobParkedNeedsMeWaitMultiDayAndAtMostOnceResume(t *testing.T) {
 }
 
 func TestJobCancelBeforeAndAfterEffect(t *testing.T) {
-	h := newJobTestHarness(t, 2)
+	h := newJobTestHarness(t)
 	h.tasks["task-c1"] = Task{ID: "task-c1", Status: StatusOpen}
 	h.tasks["task-c2"] = Task{ID: "task-c2", Status: StatusInProgress}
 
@@ -922,7 +904,10 @@ func TestJobCancelBeforeAndAfterEffect(t *testing.T) {
 		t.Fatalf("canceled queued job still executed!")
 	}
 
-	// 2. Cancel a parked job before TJ answers.
+	// 2. Cancel a job parked by a tripped breaker before TJ answers.
+	if err := tripBreaker("task-c2", "repeated dispatch failures", h.now); err != nil {
+		t.Fatal(err)
+	}
 	jp, err := submitJob(JobRequest{Verb: JobVerbDispatch, Target: "task-c2", By: "coordinator", Class: -1}, "cancel-p", h.now)
 	if err != nil {
 		t.Fatal(err)
@@ -963,7 +948,7 @@ func TestJobCrashWindows(t *testing.T) {
 	simCrash := errors.New("simulated ticker crash")
 
 	t.Run("crash after job.json before events.jsonl", func(t *testing.T) {
-		h := newJobTestHarness(t, 4)
+		h := newJobTestHarness(t)
 		h.tasks["task-w1"] = Task{ID: "task-w1", Status: StatusInProgress}
 		spec := JobSpec{
 			Version:   jobSchemaVersion,
@@ -991,7 +976,7 @@ func TestJobCrashWindows(t *testing.T) {
 	})
 
 	t.Run("torn trailing JSONL line ignored safely", func(t *testing.T) {
-		h := newJobTestHarness(t, 4)
+		h := newJobTestHarness(t)
 		h.tasks["task-w2"] = Task{ID: "task-w2", Status: StatusInProgress}
 		j, err := submitJob(JobRequest{Verb: JobVerbStatus, Target: "task-w2", By: "coordinator", Class: -1}, "torn-line", h.now)
 		if err != nil {
@@ -1015,7 +1000,7 @@ func TestJobCrashWindows(t *testing.T) {
 	})
 
 	t.Run("ANSWER needs_me crashes after effect before outcome settles once", func(t *testing.T) {
-		h := newJobTestHarness(t, 4)
+		h := newJobTestHarness(t)
 		h.tasks["task-w3"] = Task{
 			ID:     "task-w3",
 			Status: StatusNeedsMe,
@@ -1053,7 +1038,7 @@ func TestJobCrashWindows(t *testing.T) {
 	})
 
 	t.Run("ANSWER needs_me crashes after intent before effect never blind retries", func(t *testing.T) {
-		h := newJobTestHarness(t, 4)
+		h := newJobTestHarness(t)
 		h.tasks["task-w4"] = Task{
 			ID:     "task-w4",
 			Status: StatusNeedsMe,
@@ -1084,7 +1069,7 @@ func TestJobCrashWindows(t *testing.T) {
 	})
 
 	t.Run("MERGE crashes after merge before outcome recovers via probe once", func(t *testing.T) {
-		h := newJobTestHarness(t, 4)
+		h := newJobTestHarness(t)
 		prURL := "https://github.com/acme/app/pull/88"
 		h.tasks["task-w5"] = Task{ID: "task-w5", Status: StatusInProgress}
 		h.prs[prURL] = PR{URL: prURL, Number: 88, State: "OPEN", HeadSHA: jobTestSHA}
@@ -1112,7 +1097,7 @@ func TestJobCrashWindows(t *testing.T) {
 	})
 
 	t.Run("MERGE crashes after intent before merge retries safely", func(t *testing.T) {
-		h := newJobTestHarness(t, 4)
+		h := newJobTestHarness(t)
 		prURL := "https://github.com/acme/app/pull/89"
 		h.tasks["task-w6"] = Task{ID: "task-w6", Status: StatusInProgress}
 		h.prs[prURL] = PR{URL: prURL, Number: 89, State: "OPEN", HeadSHA: jobTestSHA}
@@ -1137,7 +1122,7 @@ func TestJobCrashWindows(t *testing.T) {
 	})
 
 	t.Run("pre-existing CLOSE job is unconditionally refused with 0 closes and 0 legacy mutations", func(t *testing.T) {
-		h := newJobTestHarness(t, 2)
+		h := newJobTestHarness(t)
 		h.tasks["task-w7"] = Task{ID: "task-w7", Status: StatusInProgress}
 
 		j, err := submitJob(JobRequest{Verb: JobVerbClose, Target: "task-w7", Why: "verified", By: "coordinator", Class: -1}, "crash-parked-close", h.now)
@@ -1162,7 +1147,7 @@ func TestJobCrashWindows(t *testing.T) {
 	})
 
 	t.Run("crash after outcome(ok) on non-CLOSE verb settles cleanly", func(t *testing.T) {
-		h := newJobTestHarness(t, 4)
+		h := newJobTestHarness(t)
 		h.tasks["task-w8"] = Task{ID: "task-w8", Status: StatusInProgress}
 		j, err := submitJob(JobRequest{Verb: JobVerbHold, Target: "task-w8", Why: "hold", By: "TJ", Class: -1}, "crash-after-outcome", h.now)
 		if err != nil {
@@ -1183,7 +1168,7 @@ func TestJobCrashWindows(t *testing.T) {
 }
 
 func TestJobAllGateVerbsAndListFiltering(t *testing.T) {
-	h := newJobTestHarness(t, 4)
+	h := newJobTestHarness(t)
 	h.tasks["task-v"] = Task{ID: "task-v", Status: StatusOpen}
 	h.tasks["task-other"] = Task{ID: "task-other", Status: StatusInProgress}
 

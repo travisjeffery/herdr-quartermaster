@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/signal"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -132,7 +131,6 @@ type boardEnv struct {
 	resume         func(id, kind string) (string, error)
 	resolve        func(id string) (string, error)
 	release        func(b Task, days int) error
-	autonomy       func(id string, n int, d time.Duration) (string, error)
 	focus          func(agent string) error
 	inboxDone      func(files []string) error
 	copy           func(text string) error
@@ -230,7 +228,7 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return p, err
 		},
 		answerPrompt: func(id, choice, expect string) (string, error) {
-			return answerPromptVia(pEnv, id, choice, expect, cfg.operatorName(), -1, "board")
+			return answerPromptVia(pEnv, id, choice, expect, cfg.operatorName(), "board")
 		},
 		answerNeedsMe: func(id, choice, text, expect string) (string, error) {
 			return answerNeedsMeText(pEnv, id, choice, text, expect, "board", boardQuestionNotes)
@@ -285,9 +283,6 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 		prompt: h.Prompt,
 		askCoordinator: func(text string) (string, error) {
 			return askBoardCoordinator(cfg, h.Agents, h.Prompt, text)
-		},
-		autonomy: func(id string, n int, d time.Duration) (string, error) {
-			return setLevel(cfg, liveAutonomyEnv(cfg, h), id, n, d, cfg.operatorName(), time.Now())
 		},
 		dispatch: func(id, kind, role string, focus bool) (string, error) {
 			return dispatch(cfg, h, id, DispatchOpts{Kind: kind, Role: role, Focus: focus, By: cfg.operatorName()})
@@ -1585,65 +1580,24 @@ func (m *board) taskKey(k string, r boardRow) []cmd {
 		return []cmd{func() msg {
 			return doneMsg{text: id + " " + word, err: m.env.setLabel(id, LabelNext, on), reload: true}
 		}}
-	case "U", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9":
-		// When a structured needs_me question with numbered OPTIONS is visible on
-		// the selected task, digits 1-9 answer that question directly instead of
-		// changing its autonomy level (U and 0 still manage autonomy).
-		if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
-			if r.task.Status == StatusNeedsMe && hasPendingRun(r.task.Notes) {
-				m.status = "RUN pending: press A to inspect"
-				return nil
-			}
-			if q, ok := m.activeStructuredQuestion(r); ok {
-				if m.guardAnswerInFlight(id) {
-					return nil
-				}
-				n := int(k[0] - '0')
-				if n > len(q.Options) {
-					m.status = fmt.Sprintf("no option %d (1-%d; press U for autonomy)", n, len(q.Options))
-					return nil
-				}
-				return m.pickNeedsMeOption(id, q, n, false)
-			}
-		}
-		lvl, _ := m.cfg.dialLevel(r.task, autonomyStopped()) // the level the keys set, before the automated approval floor
-		n, _ := strconv.Atoi(k)
-		if k == "U" {
-			// The usual stops: supervised, the default, autonomous, then round.
-			n = levelSupervised
-			for _, s := range []int{levelSupervised, 4, levelAutonomous} {
-				if s > lvl {
-					n = s
-					break
-				}
-			}
-		}
-		set := func(d time.Duration) []cmd {
-			m.local(id, func(b *Task) { b.Labels = withLevel(b.Labels, n) })
-			return []cmd{func() msg {
-				text, err := m.env.autonomy(id, n, d)
-				return doneMsg{text: text, err: err, reload: true}
-			}}
-		}
-		if n >= 8 {
-			// 8 and 9 are leases; entering how long is the confirmation.
-			hint := "empty for 4h"
-			if n == 9 {
-				hint = "required"
-			}
-			m.ask = &ask{prompt: fmt.Sprintf("%s autonomy level %d (now %d) for how long, e.g. 2h (%s): ", id, n, lvl, hint), text: true, then: func(a string) []cmd {
-				var d time.Duration
-				if a = strings.TrimSpace(a); a != "" {
-					var err error
-					if d, err = time.ParseDuration(a); err != nil || d <= 0 {
-						return []cmd{func() msg { return doneMsg{err: fmt.Errorf("not a duration: %q", a)} }}
-					}
-				}
-				return set(d)
-			}}
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+		// Digits answer a visible structured question. They do nothing else.
+		if r.task.Status == StatusNeedsMe && hasPendingRun(r.task.Notes) {
+			m.status = "RUN pending: press A to inspect"
 			return nil
 		}
-		m.ask = confirm(fmt.Sprintf("set %s to autonomy level %d (now %d)?", id, n, lvl), func() []cmd { return set(0) })
+		if q, ok := m.activeStructuredQuestion(r); ok {
+			if m.guardAnswerInFlight(id) {
+				return nil
+			}
+			n := int(k[0] - '0')
+			if n > len(q.Options) {
+				m.status = fmt.Sprintf("no option %d (1-%d)", n, len(q.Options))
+				return nil
+			}
+			return m.pickNeedsMeOption(id, q, n, false)
+		}
+		m.status = "nothing to answer here"
 	case "S":
 		statuses := map[string]string{"o": StatusOpen, "i": StatusInProgress, "b": StatusBlocked, "m": StatusNeedsMe}
 		m.ask = &ask{prompt: id + " status: o open · i in_progress · b blocked · m needs_me", keys: "oibm", then: func(a string) []cmd {

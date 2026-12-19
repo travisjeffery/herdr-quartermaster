@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"io"
 	"io/fs"
 	"net"
@@ -21,7 +22,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Local 0600 Unix socket JSON/NDJSON protocol, Go client, process lifecycle

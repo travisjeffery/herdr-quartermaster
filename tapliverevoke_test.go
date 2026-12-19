@@ -326,7 +326,6 @@ func TestTapInboxPlanLiveRevocation(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", tmp)
 	now := time.Now().UTC().Truncate(time.Second)
 	cfg := defaultConfig()
-	cfg.Autonomy.Level = 4
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 	b := Task{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply a change"}
 	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Task: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{

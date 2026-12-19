@@ -341,8 +341,8 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 	if snap.Question == nil || len(snap.Question.Options) != 2 || !snap.Question.Tappable {
 		t.Fatalf("expected active tappable Needs You question: %+v", snap.Question)
 	}
-	if snap.AutonomyCatalog == nil || snap.Autonomy == nil || !snap.CanClose || !snap.CanAddNote {
-		t.Fatalf("expected autonomy + controls enabled: auto=%+v canClose=%v canAddNote=%v", snap.Autonomy, snap.CanClose, snap.CanAddNote)
+	if snap.Task.Profile == "" || snap.ProfileText == "" || !snap.CanClose || !snap.CanAddNote {
+		t.Fatalf("expected profile + controls enabled: profile=%q text=%q canClose=%v canAddNote=%v", snap.Task.Profile, snap.ProfileText, snap.CanClose, snap.CanAddNote)
 	}
 	if len(snap.Notes) != 2 {
 		t.Fatalf("expected 2 structured notes, got %d", len(snap.Notes))
@@ -370,7 +370,6 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		`href="/desk?ask=demo-k9m2.1"`,
 		`href="/desk?ask=demo-k9m2.1&amp;action=nudge"`,
 		`data-close-task="demo-k9m2.1"`,
-		`data-autonomy-task="demo-k9m2.1"`,
 		`id="task-format-md-btn"`,
 		`id="task-format-raw-btn"`,
 		`id="task-add-note-form"`,
@@ -863,8 +862,6 @@ func TestTapDeskDashboardTaskLinksAndTaskIndex(t *testing.T) {
 	}
 
 	s, _, _ := newTestDeskTasksServer(t, nil, inbox)
-	s.fullCfg.Autonomy.Level = 4
-	s.fullCfg.Autonomy.Max = 7
 	jsonRec := doDeskReq(s, http.MethodGet, tapGuardName+"/desk.json", nil, nil, tapPhoneAddr)
 	if jsonRec.Code != http.StatusOK {
 		t.Fatalf("GET /desk.json = %d %s", jsonRec.Code, jsonRec.Body.String())

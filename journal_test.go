@@ -4,9 +4,7 @@ import (
 	"errors"
 	"io"
 	"log"
-	"os"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -38,106 +36,18 @@ func TestAutoLines(t *testing.T) {
 		{"a-1", "AUTO: [worker L4 C3] resolved worktree"},
 		{"a-3", "AUTO: legacy step — evidence"},
 	}
+	// Significant steps in words, with the dial-era tag stripped. The dial
+	// made agents note routine work too, so its low classes fold into one
+	// count per task rather than flooding a digest; a note written now has
+	// no class and always shows.
 	want := []string{
-		"a-3 C?: AUTO: legacy step — evidence",
-		"a-2 C7: AUTO: applied prod — gate ok, 2 update",
-		"a-1 C4: merged #3",
-		"a-1: 2 step(s) at class 3 or below",
+		"a-1: merged #3 — approved",
+		"a-2: applied prod — gate ok, 2 update",
+		"a-3: legacy step — evidence",
+		"a-1: 2 routine step(s) noted under the old dial",
 	}
 	if got := autoLines(steps); !slices.Equal(got, want) {
 		t.Errorf("got\n%q\nwant\n%q", got, want)
-	}
-	if got := topClass(steps); got != 7 {
-		t.Errorf("topClass = %d", got)
-	}
-}
-
-func TestBudgetSpent(t *testing.T) {
-	b := BudgetConfig{Steps: 3, Applies: 1, Dispatches: 2}
-	recs := []journalRecord{
-		{Kind: journalAuto, Task: "a-1", Class: 6},
-		{Kind: journalAuto, Task: "a-1", Class: 2},
-		{Kind: journalAuto, Task: "a-2", Class: 2},
-		{Kind: journalCheck, Task: "x", Action: "dispatch", Pass: true},
-		{Kind: journalCheck, Task: "y", Action: "dispatch", Pass: false},
-	}
-	if got := budgetSpent(b, recs, "a-1", 2, "push"); got != "" {
-		t.Errorf("under budget: %q", got)
-	}
-	if got := budgetSpent(b, recs, "a-1", 6, "apply"); !strings.Contains(got, "applies = 1") {
-		t.Errorf("applies: %q", got)
-	}
-	if got := budgetSpent(b, append(recs, journalRecord{Kind: journalAuto, Task: "a-1", Class: 1}), "a-1", 1, ""); !strings.Contains(got, "steps = 3") {
-		t.Errorf("steps: %q", got)
-	}
-	if got := budgetSpent(b, append(recs, journalRecord{Kind: journalCheck, Action: "dispatch", Pass: true}), "z", 3, "dispatch"); !strings.Contains(got, "dispatches = 2") {
-		t.Errorf("dispatches: %q", got)
-	}
-	if got := budgetSpent(BudgetConfig{}, recs, "a-1", 6, "apply"); got != "" {
-		t.Errorf("0 is no limit: %q", got)
-	}
-}
-
-func TestCheckBudgetAndBreaker(t *testing.T) {
-	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := defaultConfig()
-	cfg.Gates.Mode = gateModeStrict
-	cfg.Autonomy.Budget = BudgetConfig{Applies: 1}
-	f := &fakeAutonomy{task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:7"}}}
-	check := func(o autonomyOpts) error {
-		return autonomyCmd(cfg, f.env(), []string{"check", "b-1"}, o, io.Discard)
-	}
-	apply := autonomyOpts{Class: -1, Action: "apply", Target: "dev"}
-	if err := check(apply); err != nil {
-		t.Fatalf("first apply: %v", err)
-	}
-	now := time.Now()
-	if err := appendJournal(journalRecord{At: now, Kind: journalAuto, Task: "b-1", Class: 7, Text: "AUTO: [worker L7 C7] applied"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := check(apply); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "budget") {
-		t.Fatalf("second apply: %v, want a budget failure", err)
-	}
-	// A bare check is not journaled, so it neither counts nor resets the run.
-	if err := check(autonomyOpts{Class: -1}); err != nil {
-		t.Fatalf("bare check at 7: %v", err)
-	}
-	if err := check(apply); err == nil {
-		t.Fatal("third apply passed")
-	}
-	if err := check(apply); err == nil {
-		t.Fatal("fourth apply passed")
-	}
-	recs, err := readJournal(time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var kinds []string
-	for _, r := range recs {
-		kinds = append(kinds, r.Kind)
-	}
-	if want := []string{"check", "auto", "check", "check", "check", "breaker"}; !slices.Equal(kinds, want) {
-		t.Errorf("journal kinds %q, want %q", kinds, want)
-	}
-	if lvl, why := cfg.taskLevel(f.task, false); lvl != breakerCap || !strings.Contains(why, "circuit breaker") {
-		t.Errorf("after the breaker: level %d (%s)", lvl, why)
-	}
-	items, err := readInbox()
-	if err != nil || len(items) != 1 || !strings.Contains(items[0].Event.Summary, "circuit breaker") {
-		t.Errorf("inbox: %+v, %v", items, err)
-	}
-	// Only TJ lifts it.
-	if _, err := setLevel(cfg, f.env(), "b-1", 5, 0, "the ticker (lease expired)", now); err != nil {
-		t.Fatal(err)
-	}
-	if lvl, _ := cfg.taskLevel(f.task, false); lvl != breakerCap {
-		t.Errorf("a non-TJ level change lifted the breaker: %d", lvl)
-	}
-	if _, err := setLevel(cfg, f.env(), "b-1", 5, 0, "TJ", now); err != nil {
-		t.Fatal(err)
-	}
-	if lvl, _ := cfg.taskLevel(f.task, false); lvl != 5 {
-		t.Errorf("after TJ set 5: %d", lvl)
 	}
 }
 
@@ -164,74 +74,8 @@ func TestJournalAuto(t *testing.T) {
 	if snap.Auto != 3 {
 		t.Errorf("count %d", snap.Auto)
 	}
-	if lvl, _ := tk.cfg.taskLevel(th.Task, false); lvl != breakerCap {
-		t.Errorf("repeated step: level %d, want %d", lvl, breakerCap)
-	}
-}
-
-func TestJournalAutoScheduleAllowActionsRespectsAutonomyOff(t *testing.T) {
-	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := defaultConfig()
-	cfg.Schedules = map[string]ScheduleConfig{
-		"pr-review": {
-			Every:        "30m",
-			Title:        "Periodic PR review",
-			Role:         "reviewer",
-			AllowActions: []string{"approve"},
-		},
-	}
-	tk := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
-	now := time.Now()
-	th := Thread{Task: Task{
-		ID:     "sched-j1",
-		Status: StatusInProgress,
-		Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:5"},
-		Notes:  "AUTO: [worker L5 C8] approved — a",
-	}}
-	var snap Snapshot
-	tk.journalAuto(th, Snapshot{}, false, &snap, now)
-
-	// While autonomy is off, repeated AUTO notes must not trip the circuit breaker.
-	if err := os.WriteFile(autonomyStopPath(), []byte("off\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	prev := snap
-	th.Task.Notes += "\nAUTO: [worker L5 C8] approved — b\nAUTO: [worker L5 C8] approved — c"
-	tk.journalAuto(th, prev, true, &snap, now)
-	if s, err := loadAutonomy(); err != nil {
-		t.Fatalf("loadAutonomy: %v", err)
-	} else if _, tripped := s.Breakers[th.Task.ID]; tripped {
-		t.Fatalf("journalAuto tripped breaker while autonomy is off: %+v", s.Breakers)
-	}
-
-	// Once autonomy is back on, repeated AUTO notes on a low-level schedule task DO trip the breaker.
-	if err := os.Remove(autonomyStopPath()); err != nil {
-		t.Fatal(err)
-	}
-	th.Task.Labels = []string{"schedule:pr-review", "role:reviewer", "autonomy:2"}
-	prev = snap
-	th.Task.Notes += "\nAUTO: [worker L2 C8] approved — d"
-	tk.journalAuto(th, prev, true, &snap, now)
-	if s, err := loadAutonomy(); err != nil {
-		t.Fatalf("loadAutonomy: %v", err)
-	} else if _, tripped := s.Breakers[th.Task.ID]; !tripped {
-		t.Fatalf("journalAuto did not trip breaker when autonomy is on")
-	}
-}
-
-func TestEnforceDispatchBudget(t *testing.T) {
-	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := defaultConfig()
-	cfg.Autonomy.Budget = BudgetConfig{Dispatches: 1}
-	b := Task{ID: "b-1", Status: StatusOpen, Labels: []string{LabelNext}}
-	if _, err := cfg.enforce(b, "dispatch", "coordinator"); err != nil {
-		t.Fatalf("first dispatch: %v", err)
-	}
-	if _, err := cfg.enforce(b, "dispatch", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "budget") {
-		t.Errorf("second dispatch: %v, want a budget failure", err)
-	}
-	if _, err := cfg.enforce(b, "dispatch", "TJ"); err != nil {
-		t.Errorf("TJ's dispatch: %v", err)
+	if _, tripped := breakerFor(th.Task.ID); !tripped {
+		t.Error("repeated step did not trip the circuit breaker")
 	}
 }
 
@@ -306,20 +150,32 @@ func TestFailedRunDistinctProbesVsRepeatedStepAndProbeFlag(t *testing.T) {
 		t.Error("6 consecutive mixed failures must trip failedRun backstop")
 	}
 
-	// --probe checks fail closed at level 5 without journaling or tripping the breaker.
-	cfg := strictGateConfig() // fast mode would report level 6
-	cfg.Autonomy.Level = 5
-	f := &fakeAutonomy{task: Task{ID: "b-probe", Status: StatusInProgress}}
-	for range 5 {
-		err := autonomyCmd(cfg, f.env(), []string{"check", "b-probe"}, autonomyOpts{Class: 7, Probe: true}, io.Discard)
-		if !errors.Is(err, errNotAutonomous) {
-			t.Fatalf("probe check class 7 at level 5: err = %v, want errNotAutonomous", err)
+}
+
+// The breaker is the one automated refusal left: it pauses a looping task,
+// the operator still acts, and only a reset resumes it.
+func TestBreakerPausesAutomatedSteps(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	cfg := defaultConfig()
+	b := Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:0", "supervised"}}
+	for _, a := range []string{"dispatch", "merge", "close", "apply", "post"} {
+		if auto, err := cfg.enforce(b, a, "coordinator"); err != nil || auto != "AUTO: [coordinator]" {
+			t.Errorf("%s on a task with dial-era labels: %q, %v", a, auto, err)
 		}
 	}
-	if recs, err := readJournal(time.Time{}); err != nil || len(recs) != 0 {
-		t.Fatalf("--probe must not write journal entries: recs=%+v err=%v", recs, err)
+	if err := tripBreaker(b.ID, "3 failed checks", time.Now()); err != nil {
+		t.Fatal(err)
 	}
-	if lvl, why := cfg.taskLevel(f.task, false); lvl != 5 || why != "" {
-		t.Fatalf("--probe must not trip circuit breaker: level=%d why=%q", lvl, why)
+	if _, err := cfg.enforce(b, "dispatch", "coordinator"); !errors.Is(err, errBreaker) {
+		t.Errorf("automated step while paused: %v, want errBreaker", err)
+	}
+	if _, err := cfg.enforce(b, "dispatch", cfg.operatorName()); err != nil {
+		t.Errorf("operator step while paused: %v", err)
+	}
+	if err := saveBreakers(map[string]autonomyBreaker{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.enforce(b, "dispatch", "coordinator"); err != nil {
+		t.Errorf("after reset: %v", err)
 	}
 }

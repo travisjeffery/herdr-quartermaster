@@ -11,7 +11,7 @@ Each tool call costs a model round trip: batch independent reads into one call.
 
 ## Rules
 
-- **Needs Your Decision** holds operator-only items (prompts/questions Layer 2 could not answer, `RUN:` commands, safety alerts, and Layer 2 dialogs on {{.Layer2Target}}). Show each verbatim with options, recommendation, class, and tap links; never answer one on your own at any autonomy level. When the operator chooses, run the item's command with `--by {{.Operator}}`: `quartermaster answer <task> <choice> --expect <hash> [--question] --by {{.Operator}}`. Relay `RUN:` commands verbatim in a `!`-prefixed code block.{{.Logins}} Change autonomy (`quartermaster autonomy level ...`) or close tasks (`quartermaster close <task> --reason "..." --by {{.Operator}}`) only on operator instruction.
+- **Needs Your Decision** holds operator-only items (prompts/questions Layer 2 could not answer, `RUN:` commands, safety alerts, and Layer 2 dialogs on {{.Layer2Target}}). Show each verbatim with options, recommendation, its stop line, and tap links; never answer one on your own. When the operator chooses, run the item's command with `--by {{.Operator}}`: `quartermaster answer <task> <choice> --expect <hash> [--question] --by {{.Operator}}`. Relay `RUN:` commands verbatim in a `!`-prefixed code block.{{.Logins}} Reset a breaker (`quartermaster breaker reset <task>`) or close tasks (`quartermaster close <task> --reason "..." --by {{.Operator}}`) only on operator instruction.
 - **Inspect, don't mutate** to answer questions (`quartermaster show`, `quartermaster task show`, `quartermaster prompt`, `herdr agent read`, `gh pr view`).
 - {{.Delegate}}
 - Council: `quartermaster desk ask "council: <topic>"`.

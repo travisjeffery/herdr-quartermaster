@@ -16,34 +16,38 @@ import (
 	"strings"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // Structured ask_user and report_milestone cards.
 //
 // Each task's active question card lives at <state dir>/cards/<task>/question.json
 // and its append-only milestone log at <state dir>/cards/<task>/milestones.jsonl.
-// Question cards mirror the QUESTION:/OPTIONS:/CLASS: task-note convention and
+// Question cards mirror the QUESTION:/OPTIONS:/STOP: task-note convention and
 // compute their Hash through parseNeedsMeQuestion so approval taps and web views
 // share one identity for a live question.
 
 const cardSchemaVersion = 1
 
 type QuestionCard struct {
-	Version         int                 `json:"version"`
-	Task            string              `json:"bead"` // compat: phase B (#434)
-	CreatedAt       time.Time           `json:"created_at"`
-	Hash            string              `json:"hash"`
-	Question        string              `json:"question"`
-	Details         string              `json:"details,omitempty"`
-	Critical        bool                `json:"critical"`
-	PasskeyRevision string              `json:"passkey_revision,omitempty"`
-	Class           int                 `json:"class"`
-	ClassReason     string              `json:"class_reason,omitempty"`
-	Recommendation  *CardRecommendation `json:"recommendation,omitempty"`
-	Options         []CardOption        `json:"options"`
-	Evidence        *CardEvidence       `json:"evidence,omitempty"`
+	Version         int       `json:"version"`
+	Task            string    `json:"bead"` // compat: phase B (#434)
+	CreatedAt       time.Time `json:"created_at"`
+	Hash            string    `json:"hash"`
+	Question        string    `json:"question"`
+	Details         string    `json:"details,omitempty"`
+	Critical        bool      `json:"critical"`
+	PasskeyRevision string    `json:"passkey_revision,omitempty"`
+	// Stop is the stop line this question crosses, "" when routine.
+	Stop string `json:"stop,omitempty"`
+	// Class and ClassReason are dial-era fields on stored cards. A class of
+	// 8 or 9 still reads as a stop line.
+	Class          int                 `json:"class,omitempty"`
+	ClassReason    string              `json:"class_reason,omitempty"`
+	Recommendation *CardRecommendation `json:"recommendation,omitempty"`
+	Options        []CardOption        `json:"options"`
+	Evidence       *CardEvidence       `json:"evidence,omitempty"`
 }
 
 type CardRecommendation struct {
@@ -55,7 +59,8 @@ type CardOption struct {
 	Number      int    `json:"number"`
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
-	Class       *int   `json:"class,omitempty"`
+	// Class is a dial-era option class; 8 or 9 reads as a stop line.
+	Class *int `json:"class,omitempty"`
 }
 
 type CardEvidence struct {
@@ -339,30 +344,34 @@ func readMilestones(task string) ([]MilestoneRecord, error) {
 	return out, sc.Err()
 }
 
-// cardIACFromPreview classifies a pulumi/tofu preview file with gate.go and
+// cardIACFromPreview checks a pulumi/tofu preview file with gate.go and
 // returns the structured IaC evidence, the preview's SHA-256 digest, and the
-// minimum impact class (never lower than gate plan's classification; problems
-// force class 9).
-func cardIACFromPreview(a AutonomyConfig, previewPath, target, expect string) (*CardIACEvidence, string, int, PlanCheck, error) {
+// stop line the preview crosses ("" for an additive plan that matches its
+// expected counts). Evidence can't understate itself: a preview with deletes
+// makes the card a stop whatever the worker wrote.
+func cardIACFromPreview(t TargetsConfig, previewPath, target, expect string) (*CardIACEvidence, string, string, PlanCheck, error) {
 	data, err := os.ReadFile(previewPath)
 	if err != nil {
-		return nil, "", 9, PlanCheck{}, fmt.Errorf("iac preview: %w", err)
+		return nil, "", "", PlanCheck{}, fmt.Errorf("iac preview: %w", err)
 	}
 	pc, err := checkPlan(data)
 	if err != nil {
-		return nil, "", 9, PlanCheck{}, fmt.Errorf("iac preview: %w", err)
+		return nil, "", "", PlanCheck{}, fmt.Errorf("iac preview: %w", err)
 	}
 	if expect != "" {
 		want, err := parseExpect(expect)
 		if err != nil {
-			return nil, "", 9, PlanCheck{}, err
+			return nil, "", "", PlanCheck{}, err
 		}
 		pc.expect(want)
 	}
-	pc.classify(a, target)
-	class := pc.Class
-	if len(pc.Problems) > 0 {
-		class = 9
+	pc.classify(t, target)
+	stop := ""
+	switch {
+	case len(pc.Problems) > 0:
+		stop = "an apply whose preview doesn't hold up"
+	case !pc.ok():
+		stop = "a delete, replace or unknown operation"
 	}
 	excerpt := strings.TrimSpace(renderPlanCheck(pc))
 	if len(excerpt) > 2000 {
@@ -378,7 +387,7 @@ func cardIACFromPreview(a AutonomyConfig, previewPath, target, expect string) (*
 		Summary: iacSummaryCounts(pc),
 		Excerpt: excerpt,
 	}
-	return iac, sha256Hex(data), class, pc, nil
+	return iac, sha256Hex(data), stop, pc, nil
 }
 
 func iacSummaryCounts(pc PlanCheck) string {
@@ -386,34 +395,21 @@ func iacSummaryCounts(pc PlanCheck) string {
 		pc.Counts["create"], pc.Counts["update"], pc.Counts["replace"], pc.Counts["delete"])
 }
 
-// iacEvidenceMinClass computes a conservative floor from attached CardIACEvidence
-// when no preview file was passed, so raw JSON evidence cannot understate class.
-func iacEvidenceMinClass(a AutonomyConfig, iac *CardIACEvidence) int {
-	if iac == nil {
-		return 0
+// iacEvidenceStop is the stop line attached IaC evidence crosses when no
+// preview file was passed, so raw JSON evidence cannot understate itself.
+func iacEvidenceStop(iac *CardIACEvidence) string {
+	if iac != nil && iac.Delete+iac.Replace > 0 {
+		return "a delete, replace or unknown operation"
 	}
-	class := a.targetClass(iac.Target)
-	prod := class == 7
-	deletes := iac.Delete + iac.Replace
-	if deletes > 0 {
-		if prod {
-			class = max(class, 8)
-		} else {
-			class = max(class, 7)
-		}
-		if a.Widespread > 0 && deletes > a.Widespread {
-			class = 9
-		}
-	}
-	return class
+	return ""
 }
 
-// formatQuestionCardNote formats card into the exact QUESTION:/OPTIONS:/CLASS:
+// formatQuestionCardNote formats card into the exact QUESTION:/OPTIONS:/STOP:
 // (and optional CRITICAL:) task note parsed by tapquestion.go.
 func formatQuestionCardNote(card QuestionCard) string {
 	var b strings.Builder
 	if card.Critical {
-		crit := oneLine(card.ClassReason)
+		crit := oneLine(card.stopReason())
 		if crit == "" {
 			crit = oneLine(card.Question)
 		}
@@ -433,9 +429,6 @@ func formatQuestionCardNote(card QuestionCard) string {
 		// and signs, even when the separate display card is unavailable.
 		for _, o := range card.Options {
 			detail := oneLine(o.Description)
-			if o.Class != nil {
-				detail = strings.TrimSpace(fmt.Sprintf("C%d %s", *o.Class, detail))
-			}
 			if detail != "" {
 				fmt.Fprintf(&b, "Option %d context: %s\n", o.Number, detail)
 			}
@@ -451,10 +444,8 @@ func formatQuestionCardNote(card QuestionCard) string {
 	for _, o := range card.Options {
 		fmt.Fprintf(&b, "%d. %s\n", o.Number, oneLine(o.Label))
 	}
-	if r := oneLine(card.ClassReason); r != "" {
-		fmt.Fprintf(&b, "CLASS: %d — %s", card.Class, r)
-	} else {
-		fmt.Fprintf(&b, "CLASS: %d", card.Class)
+	if stop := oneLine(card.stopReason()); stop != "" {
+		fmt.Fprintf(&b, "STOP: %s", stop)
 	}
 	return b.String()
 }
@@ -497,12 +488,15 @@ func formatCardEvidenceLine(ev *CardEvidence) string {
 }
 
 type questionCardInput struct {
-	Version        int                 `json:"version,omitempty"`
-	Task           string              `json:"bead,omitempty"` // compat: phase B (#434)
-	Question       string              `json:"question"`
-	Details        string              `json:"details,omitempty"`
-	Critical       bool                `json:"critical,omitempty"`
-	RequirePasskey bool                `json:"require_passkey,omitempty"`
+	Version        int    `json:"version,omitempty"`
+	Task           string `json:"bead,omitempty"` // compat: phase B (#434)
+	Question       string `json:"question"`
+	Details        string `json:"details,omitempty"`
+	Critical       bool   `json:"critical,omitempty"`
+	RequirePasskey bool   `json:"require_passkey,omitempty"`
+	Stop           string `json:"stop,omitempty"`
+	// Class and ClassReason are accepted from a worker still running an old
+	// brief: 8 or 9 becomes a stop line, anything else is dropped.
 	Class          *int                `json:"class,omitempty"`
 	ClassReason    string              `json:"class_reason,omitempty"`
 	Recommendation *CardRecommendation `json:"recommendation,omitempty"`
@@ -527,8 +521,8 @@ func parseQuestionCardInput(data []byte) (questionCardInput, error) {
 	return in, nil
 }
 
-// buildQuestionCard validates input, applies IaC preview/evidence class floors
-// (never lowering class), formats the mirrored task note, and computes its exact
+// buildQuestionCard validates input, marks the stop line IaC evidence or the
+// worker names, formats the mirrored task note, and computes its exact
 // tapquestion.go hash.
 func buildQuestionCard(cfg Config, task string, in questionCardInput, iacPreviewPath, iacTarget, iacExpect string, now time.Time) (QuestionCard, string, error) {
 	if !taskName.MatchString(task) {
@@ -609,14 +603,14 @@ func buildQuestionCard(cfg Config, task string, in questionCardInput, iacPreview
 		ev = &cp
 	}
 
-	previewClass := -1
+	previewStop := ""
 	var previewWhy string
 	if iacPreviewPath != "" {
-		iac, digest, pClass, pc, err := cardIACFromPreview(cfg.Autonomy, iacPreviewPath, iacTarget, iacExpect)
+		iac, digest, pStop, pc, err := cardIACFromPreview(cfg.Targets, iacPreviewPath, iacTarget, iacExpect)
 		if err != nil {
 			return QuestionCard{}, "", err
 		}
-		previewClass = pClass
+		previewStop = pStop
 		previewWhy = fmt.Sprintf("%s (%s)", targetWord(pc), counts(pc))
 		if ev == nil {
 			ev = &CardEvidence{}
@@ -632,27 +626,27 @@ func buildQuestionCard(cfg Config, task string, in questionCardInput, iacPreview
 		}
 		ev.PlanDigest = digest
 	} else if ev != nil && ev.IAC != nil {
-		previewClass = iacEvidenceMinClass(cfg.Autonomy, ev.IAC)
+		previewStop = iacEvidenceStop(ev.IAC)
 	}
 
-	if in.Class == nil && previewClass < 0 {
-		return QuestionCard{}, "", errors.New("class (0-9) is required")
+	stop := strings.TrimSpace(in.Stop)
+	if previewStop != "" {
+		stop = previewStop
+		if previewWhy != "" {
+			stop += " — " + previewWhy
+		}
 	}
-	class := 0
+	legacy := maxOptClass
 	if in.Class != nil {
 		if *in.Class < 0 || *in.Class > 9 {
-			return QuestionCard{}, "", fmt.Errorf("class %d must be 0-9", *in.Class)
+			return QuestionCard{}, "", fmt.Errorf("class %d must be 0-9; new cards carry a stop line in words instead", *in.Class)
 		}
-		class = *in.Class
+		legacy = max(legacy, *in.Class)
 	}
-	if maxOptClass > class {
-		class = maxOptClass
-	}
-	classReason := strings.TrimSpace(in.ClassReason)
-	if previewClass > class {
-		class = previewClass
-		if classReason == "" && previewWhy != "" {
-			classReason = previewWhy
+	if stop == "" && legacy >= 8 {
+		stop = strings.TrimSpace(in.ClassReason)
+		if stop == "" {
+			stop = "something only the operator decides"
 		}
 	}
 
@@ -662,9 +656,8 @@ func buildQuestionCard(cfg Config, task string, in questionCardInput, iacPreview
 		CreatedAt:      now.UTC(),
 		Question:       qText,
 		Details:        strings.TrimSpace(in.Details),
-		Critical:       in.Critical || class >= 8,
-		Class:          class,
-		ClassReason:    classReason,
+		Critical:       in.Critical || stop != "",
+		Stop:           stop,
 		Recommendation: rec,
 		Options:        opts,
 		Evidence:       ev,
@@ -682,15 +675,15 @@ func buildQuestionCard(cfg Config, task string, in questionCardInput, iacPreview
 	if !ok {
 		return QuestionCard{}, "", errors.New("formatted question note failed parseNeedsMeQuestion round-trip")
 	}
-	if parsed.ClassN != card.Class || len(parsed.Options) != len(card.Options) {
-		return QuestionCard{}, "", fmt.Errorf("formatted question note mismatch: class %d vs %d, options %d vs %d", parsed.ClassN, card.Class, len(parsed.Options), len(card.Options))
+	if (parsed.declaredStop() != "") != (card.Stop != "") || len(parsed.Options) != len(card.Options) {
+		return QuestionCard{}, "", fmt.Errorf("formatted question note mismatch: stop %q vs %q, options %d vs %d", parsed.declaredStop(), card.Stop, len(parsed.Options), len(card.Options))
 	}
 	card.Hash = parsed.Hash
 	return card, note, nil
 }
 
 // writeQuestionCard validates, writes question.json atomically, mirrors the
-// hash-compatible QUESTION:/OPTIONS:/CLASS: task note, sets needs_me, and journals it.
+// hash-compatible task note, sets needs_me, and journals it.
 func writeQuestionCard(cfg Config, env cardEnv, task string, in questionCardInput, iacPreviewPath, iacTarget, iacExpect string) (QuestionCard, error) {
 	if env.show != nil {
 		b, err := env.show(task)
@@ -739,8 +732,8 @@ func writeQuestionCard(cfg Config, env cardEnv, task string, in questionCardInpu
 			return card, fmt.Errorf("question card written, but setting %s to needs_me failed: %w", task, err)
 		}
 	}
-	jText := fmt.Sprintf("ask [%s] C%d: %s", card.Hash, card.Class, shortTitle(card.Question, 120))
-	if err := appendJournal(journalRecord{At: now.UTC(), Kind: journalCard, Task: task, Class: card.Class, Action: "ask", Pass: true, Text: jText}); err != nil {
+	jText := fmt.Sprintf("ask [%s]%s: %s", card.Hash, cardStopTag(card.Stop), shortTitle(card.Question, 120))
+	if err := appendJournal(journalRecord{At: now.UTC(), Kind: journalCard, Task: task, Class: -1, Action: "ask", Pass: true, Text: jText}); err != nil {
 		return card, fmt.Errorf("question card written, but journaling failed: %w", err)
 	}
 	return card, nil
@@ -915,7 +908,7 @@ func listCardTasks() ([]string, error) {
 	return ids, nil
 }
 
-const cardUsage = "usage: quartermaster card ask <task> (--file <json|-> | --question Q --option A --option B --class N [...]) | milestone <task> --phase P --summary S [--status info|ok|warn|blocked] [...] | show <task> [--json] | list [--json]"
+const cardUsage = "usage: quartermaster card ask <task> (--file <json|-> | --question Q --option A --option B [--stop LINE] [...]) | milestone <task> --phase P --summary S [--status info|ok|warn|blocked] [...] | show <task> [--json] | list [--json]"
 
 func cardCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Writer) error {
 	if len(args) == 0 {
@@ -944,8 +937,7 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 	detailsFlag := fs.String("details", "", "optional extra context")
 	var optionFlags stringSliceFlag
 	fs.Var(&optionFlags, "option", "repeatable option label (2-9)")
-	classFlag := fs.Int("class", -1, "impact class 0-9")
-	classReasonFlag := fs.String("class-reason", "", "reason for class")
+	stopFlag := fs.String("stop", "", "the stop line this question crosses, in words; omit for a routine question")
 	recommendFlag := fs.Int("recommend", 0, "recommended option number (1-based)")
 	rationaleFlag := fs.String("rationale", "", "rationale for recommendation")
 	criticalFlag := fs.Bool("critical", false, "mark question critical")
@@ -965,7 +957,7 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("usage: quartermaster card ask <task> (--file <json|-> | --question Q --option A --option B --class N [...])")
+		return errors.New("usage: quartermaster card ask <task> (--file <json|-> | --question Q --option A --option B [--stop LINE] [...])")
 	}
 	task := pos[0]
 	var in questionCardInput
@@ -991,15 +983,8 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 			in.Options[i] = CardOption{Number: i + 1, Label: lbl}
 		}
 	}
-	if *classFlag < -1 || *classFlag > 9 {
-		return fmt.Errorf("class %d must be 0-9", *classFlag)
-	}
-	if *classFlag >= 0 {
-		c := *classFlag
-		in.Class = &c
-	}
-	if *classReasonFlag != "" {
-		in.ClassReason = *classReasonFlag
+	if *stopFlag != "" {
+		in.Stop = *stopFlag
 	}
 	if *recommendFlag > 0 {
 		in.Recommendation = &CardRecommendation{Option: *recommendFlag, Rationale: *rationaleFlag}
@@ -1039,7 +1024,7 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 		enc.SetEscapeHTML(false)
 		return enc.Encode(card)
 	}
-	fmt.Fprintf(w, "card %s [%s] C%d (%d options): %s\n", card.Task, card.Hash, card.Class, len(card.Options), shortTitle(card.Question, 100))
+	fmt.Fprintf(w, "card %s [%s]%s (%d options): %s\n", card.Task, card.Hash, cardStopTag(card.Stop), len(card.Options), shortTitle(card.Question, 100))
 	return nil
 }
 
@@ -1161,7 +1146,7 @@ func cardShowCmd(env cardEnv, args []string, w io.Writer) error {
 		if q.Critical {
 			crit = " CRITICAL"
 		}
-		fmt.Fprintf(w, "question %s [%s] (%s) C%d%s: %s\n", q.Task, q.Hash, state, q.Class, crit, q.Question)
+		fmt.Fprintf(w, "question %s [%s] (%s)%s%s: %s\n", q.Task, q.Hash, state, cardStopTag(q.stopReason()), crit, q.Question)
 		if q.Details != "" {
 			fmt.Fprintf(w, "  details: %s\n", q.Details)
 		}
@@ -1176,9 +1161,6 @@ func cardShowCmd(env cardEnv, args []string, w io.Writer) error {
 			line := fmt.Sprintf("  %d. %s", o.Number, o.Label)
 			if o.Description != "" {
 				line += " — " + o.Description
-			}
-			if o.Class != nil {
-				line += fmt.Sprintf(" [C%d]", *o.Class)
 			}
 			fmt.Fprintln(w, line)
 		}
@@ -1238,7 +1220,7 @@ func cardListCmd(env cardEnv, args []string, w io.Writer) error {
 			if v.Live {
 				st = "live"
 			}
-			parts = append(parts, fmt.Sprintf("question [%s] C%d %s: %s", v.Question.Hash, v.Question.Class, st, shortTitle(v.Question.Question, 60)))
+			parts = append(parts, fmt.Sprintf("question [%s]%s %s: %s", v.Question.Hash, cardStopTag(v.Question.stopReason()), st, shortTitle(v.Question.Question, 60)))
 		}
 		if len(v.Milestones) > 0 {
 			last := v.Milestones[len(v.Milestones)-1]
@@ -1264,7 +1246,9 @@ func cardContextLines(b Task) string {
 	if card.Critical {
 		crit = " CRITICAL"
 	}
-	parts = append(parts, fmt.Sprintf("C%d%s", card.Class, crit))
+	if tag := strings.TrimSpace(cardStopTag(card.stopReason()) + crit); tag != "" {
+		parts = append(parts, tag)
+	}
 	if card.Recommendation != nil {
 		parts = append(parts, fmt.Sprintf("rec %d", card.Recommendation.Option))
 	}
@@ -1279,4 +1263,26 @@ func init() {
 	registerCommand(registeredCommand{Name: "card", documented: true, Run: func(env commandEnv, args []string) error {
 		return cardCmd(env.Cfg, liveCardEnv(), args, env.Stdin, env.Stdout)
 	}})
+}
+
+// stopReason is the stop line a card crosses, reading a dial-era class of 8
+// or 9 as one.
+func (c QuestionCard) stopReason() string {
+	if c.Stop != "" {
+		return c.Stop
+	}
+	if c.Class >= 8 {
+		if c.ClassReason != "" {
+			return c.ClassReason
+		}
+		return "something only the operator decides"
+	}
+	return ""
+}
+
+func cardStopTag(stop string) string {
+	if stop == "" {
+		return ""
+	}
+	return " (needs you: " + stop + ")"
 }

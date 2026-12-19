@@ -105,7 +105,6 @@ func deskViewFixture(t *testing.T) (Config, deskContextInput) {
 		threads:       threads,
 		layer2:        &coordinatorLayerStatus{Layer: layerExec, Name: coordinatorExecActor, Kind: "pi", Backend: rpcBackend, Alive: true, Status: execPhaseIdle, PID: 5, Dir: coordinatorHome()},
 		tickerRunning: true,
-		autonomy:      contextAutonomy{Level: 4, Max: 7},
 		now:           t0.Add(time.Hour),
 	}
 }
@@ -148,10 +147,10 @@ func TestDeskContextOnlyThreeSections(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"- task-one · prompt (classifier_denial) · class 9 · 1h ago",
+		"- task-one · prompt (classifier_denial) · stop line: something only the operator decides · 1h ago",
 		"  options: 1. Yes · 2. No",
-		"  then: quartermaster answer task-one <choice> --expect h1 --class 9 --by tj",
-		"- task-two · needs_me (run_command) · class 7",
+		"  then: quartermaster answer task-one <choice> --expect h1 --by tj",
+		"- task-two · needs_me (run_command)",
 		"  RUN: make deploy",
 		"  then: the operator runs it; report the result with `quartermaster tell task-two \"<result>\"`",
 		"- task-three · alert (breaker_tripped)",
@@ -162,7 +161,7 @@ func TestDeskContextOnlyThreeSections(t *testing.T) {
 		"  goal: open work",
 		"- threads: 1 needs you, 1 working",
 		"- Layer 2: quartermaster-exec (pi, pi-rpc), idle, pid 5",
-		"- ticker: running · autonomy: level 4 (max 7)",
+		"- ticker: running",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("desk view lacks %q:\n%s", want, text)
@@ -303,7 +302,7 @@ func TestDeskGuide(t *testing.T) {
 		"Needs Your Decision, Delegations, Fleet Snapshot",
 		"never answer one on your own",
 		"quartermaster answer <task> <choice> --expect <hash> [--question] --by tj",
-		"quartermaster autonomy level",
+		"quartermaster breaker reset <task>",
 		"quartermaster close <task>",
 		"quartermaster desk ask \"<goal>\" --wait [--task <id>] [--key <k>]",
 		"on exit 6 run `quartermaster desk wait <id>`",

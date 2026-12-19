@@ -91,7 +91,7 @@ args = ['--offline', '--no-approve', '--no-extensions', '--no-tools', '--no-mcp'
         '--no-skills', '--no-prompt-templates']
 (config / 'config.toml').write_text(
     f'repo = {json.dumps(str(repo))}\nbranch_prefix = "trial/"\n'
-    f'[autonomy]\nlevel = 3\nmax = 3\n[agents.pi]\nargs = {json.dumps(args)}\n')
+    f'[agents.pi]\nargs = {json.dumps(args)}\n')
 tasks = {source: dict(id=source, title='Source fixture', status='in_progress'),
          child: dict(id=child, title='Independent fixture', description='Do not execute source work.', status='open')}
 save(root / 'beads.json', tasks)

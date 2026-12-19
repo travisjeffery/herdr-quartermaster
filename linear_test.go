@@ -80,10 +80,10 @@ func TestContextLinearSectionOmittedWithoutKeys(t *testing.T) {
 
 func TestBriefNamesLinearIssue(t *testing.T) {
 	b := Task{ID: "backend-a1", Title: "ENG-1102: root the hosts"}
-	if got := brief(b, "tj/x", "/w", "ENG-1102", ""); !strings.Contains(got, "Linear issue: ENG-1102. Prefix the PR title with `ENG-1102: `") {
+	if got := brief(defaultConfig(), b, "tj/x", "/w", "ENG-1102", ""); !strings.Contains(got, "Linear issue: ENG-1102. Prefix the PR title with `ENG-1102: `") {
 		t.Errorf("got %q", got)
 	}
-	if got := brief(b, "tj/x", "/w", "", ""); strings.Contains(got, "Linear") {
+	if got := brief(defaultConfig(), b, "tj/x", "/w", "", ""); strings.Contains(got, "Linear") {
 		t.Errorf("brief without Linear key should omit all Linear instructions, got:\n%s", got)
 	}
 }
@@ -345,12 +345,12 @@ func TestLinearDisabledAcrossCallSites(t *testing.T) {
 				{Name: roleRollout, Brief: roleRollout, Worktree: false},
 			}
 			for _, role := range roles {
-				got := briefForRole(b, role, "user/app-42", "/wt/app-42", "/r", key, "", "")
+				got := briefForRole(defaultConfig(), b, role, "user/app-42", "/wt/app-42", "/r", key, "", "")
 				if strings.Contains(got, "Linear") {
 					t.Errorf("role %s brief contained Linear instruction when disabled:\n%s", role.Name, got)
 				}
 			}
-			shiftText := buildShiftBrief(b, roles[0], ShiftHandoff{
+			shiftText := buildShiftBrief(defaultConfig(), b, roles[0], ShiftHandoff{
 				Task:    b.ID,
 				Branch:  "user/app-42",
 				Workdir: "/wt/app-42",
@@ -539,8 +539,8 @@ func TestLinearEnabledBackwardsCompatCallSites(t *testing.T) {
 				t.Fatalf("threadForAt Linear = %q, want ENG-42", th.Linear)
 			}
 
-			gotBrief := brief(b, "user/app-99", "/wt/app-99", cfg.linearKey(b), "")
-			if !strings.Contains(gotBrief, "Linear issue: ENG-42") || !strings.Contains(gotBrief, "When the task has an issue in Linear") {
+			gotBrief := brief(defaultConfig(), b, "user/app-99", "/wt/app-99", cfg.linearKey(b), "")
+			if !strings.Contains(gotBrief, "Linear issue: ENG-42") || !strings.Contains(gotBrief, "comment on the Linear issue too") {
 				t.Errorf("enabled brief missing Linear guidance:\n%s", gotBrief)
 			}
 

@@ -160,15 +160,14 @@ type Config struct {
 	// here (roles.go, docs/roles.md).
 	Roles map[string]RoleConfig `toml:"roles"`
 
-	// Autonomy is the dial: how far tasks go without the operator; see
-	// docs/design/autonomy-dial.md. It also decides what auto_close and
-	// auto_resolve did: the ticker closes and resolves at level 3 and above.
-	Autonomy AutonomyConfig `toml:"autonomy"`
+	// Profiles is the standing guidance a repo's work gets, as prose that
+	// rides in the brief; see docs/design/task-authority.md. A repo nobody
+	// lists gets the careful default.
+	Profiles ProfilesConfig `toml:"profiles,omitempty"`
 
-	// Gates is the deprecated gate-mode section. It stays parseable for
-	// existing configs; verification always runs, and a legacy strict value
-	// is read only as an explicit human bound. See gates.go.
-	Gates GatesConfig `toml:"gates"`
+	// Targets names what infrastructure targets are (production, dev), for
+	// `gate plan` and rollout status. It grants nothing.
+	Targets TargetsConfig `toml:"targets"`
 
 	// Verifier checks in-scope tasks before `quartermaster close` closes
 	// them; see accept.go.
@@ -590,16 +589,15 @@ type DelegatedConfig struct {
 	// <state>/desk): an absolute path or one starting with ~/.
 	DeskDir string `toml:"desk_dir"`
 	// EscalatePromptSeconds is how long a worker's live approval prompt is
-	// left to the background coordinator, which may answer it within the
-	// dial, before it reaches the desk session as decision_needed. The clock
+	// left to the background coordinator, which may answer a routine one, before it reaches the desk session as decision_needed. The clock
 	// starts once the prompt has outlasted prompt_debounce_seconds. A prompt
 	// counting down to an automatic deny escalates at once; 0 escalates every
 	// prompt once debounced. Default 60.
 	EscalatePromptSeconds *int `toml:"escalate_prompt_seconds"`
 	// EscalateNeedsMeSeconds is how long a needs_me question the background
-	// coordinator may answer within the dial stays unanswered before it
-	// reaches the desk anyway. Questions only the operator may answer (RUN:,
-	// CRITICAL:, above the dial, missing evidence) escalate at once; 0
+	// coordinator may answer stays unanswered before it reaches the desk
+	// anyway. Questions only the operator may answer (RUN:, CRITICAL:, a
+	// stop line, missing evidence) escalate at once; 0
 	// escalates every question at once. Default 900.
 	EscalateNeedsMeSeconds *int `toml:"escalate_needs_me_seconds"`
 }
@@ -950,21 +948,12 @@ type ScheduleConfig struct {
 	// Labels are optional extra task labels; Quartermaster always adds
 	// schedule:<name>.
 	Labels []string `toml:"labels"`
-	// Autonomy is an optional per-task autonomy:N cap (0..[autonomy] max,
-	// never permitting unattended L8/L9).
-	Autonomy *int `toml:"autonomy"`
-	// AllowActions lists specific actions from actionClasses (excluding
-	// class-9 meta/settings actions such as classifier and loosen-settings)
-	// that tasks carrying schedule:<name> may take via explicit --action checks
-	// even above their standing autonomy level. Respects autonomy-off, circuit
-	// breakers, and [autonomy.budget], and never grants generic --class checks.
-	AllowActions []string `toml:"allow_actions"`
 	// Lock is an optional shared resource lock name; adds lock:<name> label.
 	Lock string `toml:"lock"`
 	// AutoDispatch controls whether firing also dispatches the created task.
 	// Default false creates an open task and emits schedule_created; true
-	// dispatches only when Class 3 passes against the effective task level,
-	// otherwise leaves the task open and emits schedule_due.
+	// also dispatches it, because the schedule itself is the authorization.
+	// A tripped circuit breaker or a failed dispatch leaves it open.
 	AutoDispatch bool `toml:"auto_dispatch"`
 }
 
@@ -1082,31 +1071,6 @@ func (c Config) validateSchedules() error {
 		if sc.Priority != nil && (*sc.Priority < 0 || *sc.Priority > 4) {
 			return fmt.Errorf("%s priority %d must be 0-4", scope, *sc.Priority)
 		}
-		if sc.Autonomy != nil {
-			if *sc.Autonomy < 0 || *sc.Autonomy > maxStanding {
-				return fmt.Errorf("%s autonomy %d must be 0-%d (unattended L8/L9 leases are not permitted on standing schedules)", scope, *sc.Autonomy, maxStanding)
-			}
-			if *sc.Autonomy > c.Autonomy.Max {
-				return fmt.Errorf("%s autonomy %d exceeds [autonomy] max (%d)", scope, *sc.Autonomy, c.Autonomy.Max)
-			}
-		}
-		seenAllowActions := make(map[string]bool, len(sc.AllowActions))
-		for _, act := range sc.AllowActions {
-			if act == "" || strings.TrimSpace(act) != act {
-				return fmt.Errorf("%s allow_actions entry %q must be non-empty without surrounding whitespace", scope, act)
-			}
-			cls, ok := actionClasses[act]
-			if !ok {
-				return fmt.Errorf("%s allow_actions contains unknown action %q", scope, act)
-			}
-			if scheduleDisallowedActions[act] || cls >= 9 {
-				return fmt.Errorf("%s allow_actions action %q is not permitted on standing schedules", scope, act)
-			}
-			if seenAllowActions[act] {
-				return fmt.Errorf("%s duplicate allow_actions entry %q", scope, act)
-			}
-			seenAllowActions[act] = true
-		}
 		if sc.Lock != "" {
 			if err := validateResourceLockName(sc.Lock); err != nil {
 				return fmt.Errorf("%s lock: %w", scope, err)
@@ -1122,7 +1086,7 @@ func (c Config) validateSchedules() error {
 				return fmt.Errorf("%s label %q is not allowed (%s labels are managed automatically)", scope, lbl, scheduleLabel)
 			}
 			if strings.HasPrefix(lbl, levelLabel) || lbl == LabelAutonomous || lbl == LabelSupervised {
-				return fmt.Errorf("%s label %q is not allowed (use the autonomy field instead)", scope, lbl)
+				return fmt.Errorf("%s label %q is not allowed: levels are gone, and the schedule description says what the mission may do", scope, lbl)
 			}
 			if lockName, ok := strings.CutPrefix(lbl, resourceLockLabel); ok {
 				if err := validateResourceLockName(lockName); err != nil {
@@ -2205,9 +2169,10 @@ type AgentConfig struct {
 	CoordinatorThinking string `toml:"coordinator_thinking"`
 	// CoordinatorEffort is an alias for CoordinatorThinking; set at most one.
 	CoordinatorEffort string `toml:"coordinator_effort"`
-	// BypassArgs follow Args when a worker starts under a 9 lease, turning
-	// the agent's own permission checks off; unset takes the kind's default,
-	// and [] keeps a kind off bypass. The coordinator never gets them.
+	// BypassArgs are the arguments that turn this kind's own permission
+	// checks off. Quartermaster never adds them; it only recognizes a worker
+	// started with them before the dial left, so the ticker can relaunch it.
+	// Unset takes the kind's default.
 	BypassArgs []string `toml:"bypass_args"`
 	// Env is "NAME=value" pairs exported in the agent's pane before it
 	// starts, after the actor and tasks directory, on every host.
@@ -2275,7 +2240,7 @@ var defaultCoordinatorArgs = map[string][]string{
 }
 
 // defaultBypassArgs are each kind's switch for its own permission checks,
-// used only under a 9 lease (docs/design/autonomy-dial.md, D8).
+// recognized so a worker started with them can be relaunched without.
 var defaultBypassArgs = map[string][]string{
 	"claude": {"--dangerously-skip-permissions"},
 	"codex":  {"--dangerously-bypass-approvals-and-sandbox"},
@@ -2378,7 +2343,7 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''
 // default), any kind-level thinking/effort setting, its bypass args when
 // bypass, then extra, such as a resume subcommand. Configured args go first
 // because codex takes its root options before a subcommand.
-func (c Config) agentArgs(kind string, bypass bool, extra ...string) []string {
+func (c Config) agentArgs(kind string, extra ...string) []string {
 	args := defaultAgentArgs[kind]
 	var thinking string
 	if a, ok := c.Agents[kind]; ok {
@@ -2392,9 +2357,6 @@ func (c Config) agentArgs(kind string, bypass bool, extra ...string) []string {
 	args = slices.Clone(args)
 	if thinking != "" {
 		args = setThinkingArg(kind, args, thinking)
-	}
-	if bypass {
-		args = append(args, c.bypassArgs(kind)...)
 	}
 	return append(args, extra...)
 }
@@ -2453,14 +2415,6 @@ func (c Config) bypassArgs(kind string) []string {
 		return a.BypassArgs
 	}
 	return defaultBypassArgs[kind]
-}
-
-// launchBypass reports whether b's worker starts with bypass args: only
-// under a 9 lease, the stop file counted, and only on this machine, since the
-// ticker can restart a worker only through resume, which is local.
-func (c Config) launchBypass(b Task, host string) bool {
-	lvl, _ := c.taskLevel(b, autonomyStopped())
-	return lvl == 9 && host == localHost
 }
 
 const (
@@ -2656,7 +2610,6 @@ func defaultConfig() Config {
 		StaleDays:             3,
 		VerifyMax:             20,
 		GHMinRemaining:        1000,
-		Autonomy:              AutonomyConfig{Level: 4, Max: maxStanding, Widespread: 5, Budget: BudgetConfig{Steps: 30, Applies: 3, Dispatches: 5}},
 		StallRetry:            StallRetryConfig{MaxRetries: defaultStallMaxRetries, BackoffSeconds: defaultStallBackoffSeconds},
 		OrphanFinish: OrphanFinishConfig{
 			IntervalSeconds: defaultOrphanFinishIntervalSeconds,
@@ -2842,8 +2795,10 @@ func loadConfig() (Config, error) {
 	if err := cfg.validateTracker(); err != nil {
 		return cfg, err
 	}
-	cfg.Autonomy.migrate(md.IsDefined("autonomy", "level"))
-	if err := cfg.Autonomy.validate(); err != nil {
+	if err := retiredConfigError(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.Targets.validate(); err != nil {
 		return cfg, err
 	}
 	cfg.Repo, cfg.TasksDir = expandHome(cfg.Repo), expandHome(cfg.TasksDir)
@@ -2909,7 +2864,7 @@ func loadConfig() (Config, error) {
 	if err := cfg.validateRepoPrefixes(); err != nil {
 		return cfg, err
 	}
-	if err := cfg.Gates.validate(); err != nil {
+	if err := cfg.validateProfiles(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateDesktop(); err != nil {

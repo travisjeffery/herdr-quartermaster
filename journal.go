@@ -18,15 +18,18 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// The journal is the dial's audit trail (docs/design/autonomy-dial.md,
-// "Auditing"): task notes can be edited by the agents being audited and carry
-// no time, so every AUTO: step the ticker sees, every prompt answer, level
-// change, lease expiry, breaker trip and check is appended to journal.jsonl in
-// the state dir with its own timestamp. An agent on this machine can still
-// rewrite it; shipping it off the machine is out of scope.
+// The journal is the audit trail: task notes can be edited by the agents
+// being audited and carry no time, so every AUTO: step the ticker sees,
+// every prompt answer, breaker trip and automated step is appended to
+// journal.jsonl in the state dir with its own timestamp. An agent on this
+// machine can still rewrite it; shipping it off the machine is out of scope.
+// It is a machine surface and keeps full fidelity; the digest reads plain
+// words out of it rather than showing it.
 const (
-	journalAuto    = "auto"
-	journalPrompt  = "prompt"
+	journalAuto   = "auto"
+	journalPrompt = "prompt"
+	// journalLevel and journalLease are dial-era kinds; nothing records new
+	// ones, and old records still read.
 	journalLevel   = "level"
 	journalLease   = "lease"
 	journalBreaker = "breaker"
@@ -154,9 +157,9 @@ func readJournal(since time.Time) ([]journalRecord, error) {
 	return out, sc.Err()
 }
 
-// autoTag is the head of an AUTO: note: "AUTO: [<actor> L<n> C<c>] ".
-// Actor names may include hyphens (e.g. "inbox-runner").
-var autoTag = regexp.MustCompile(`^AUTO:\s*\[([A-Za-z0-9_-]+)\s+L(\d)\s+C(\d)\]\s*`)
+// autoTag is the head of an AUTO: note: "AUTO: [<actor>] ", or the dial
+// era's "AUTO: [<actor> L<n> C<c>] ". Actor names may include hyphens.
+var autoTag = regexp.MustCompile(`^AUTO:\s*\[([A-Za-z0-9_-]+)(?:\s+L(\d)\s+C(\d))?\]\s*`)
 
 // autoActor is the actor named in an AUTO: note's tag ("worker", "coordinator",
 // "inbox-runner"), or "" when the note carries no tag.
@@ -168,11 +171,11 @@ func autoActor(note string) string {
 	return m[1]
 }
 
-// autoClass is an AUTO: note's class, -1 when it carries no tag (notes from
-// before the dial).
+// autoClass is a dial-era AUTO: note's class, -1 for every new note. The
+// journal keeps it where history has it; no surface shows it.
 func autoClass(note string) int {
 	m := autoTag.FindStringSubmatch(note)
-	if m == nil {
+	if m == nil || m[3] == "" {
 		return -1
 	}
 	c, _ := strconv.Atoi(m[3])
@@ -191,103 +194,42 @@ type autoStep struct {
 	Task, Note string
 }
 
-// autoLines groups steps by class, highest first: 7 and up (and notes with no
-// class, whose impact is unknown) each with its evidence, 4–6 one line each
-// without it, 3 and below as a count per task.
+// autoLines is the significant steps agents took, one plain line each with
+// its evidence. AUTO: notes are written for steps worth auditing, so there
+// is nothing to fold into a count and no number to show beside them.
 func autoLines(steps []autoStep) []string {
-	byClass := func(s autoStep) int {
-		if c := autoClass(s.Note); c >= 0 {
-			return c
-		}
-		return 10 // unknown sorts above 9
-	}
-	sorted := slices.Clone(steps)
-	slices.SortStableFunc(sorted, func(a, b autoStep) int { return byClass(b) - byClass(a) })
 	var out, tasks []string
-	low := map[string]int{}
-	for _, s := range sorted {
-		// An attested close is its own kind at any class, so the operator can
-		// audit every one.
+	routine := map[string]int{}
+	for _, s := range steps {
 		if line, ok := attestedCloseLine(s); ok {
 			out = append(out, line)
 			continue
 		}
-		switch c := byClass(s); {
-		case c >= 7:
-			label := "C?"
-			if c <= 9 {
-				label = "C" + strconv.Itoa(c)
-			}
-			out = append(out, fmt.Sprintf("%s %s: %s", s.Task, label, oneLine(autoTag.ReplaceAllString(s.Note, "AUTO: "))))
-		case c >= 4:
-			out = append(out, fmt.Sprintf("%s C%d: %s", s.Task, c, autoWhat(s.Note)))
-		default:
-			if low[s.Task] == 0 {
+		// The dial made agents note routine steps too; its low classes fold
+		// into a count so old notes don't flood a human surface.
+		if c := autoClass(s.Note); c >= 0 && c <= 3 {
+			if routine[s.Task] == 0 {
 				tasks = append(tasks, s.Task)
 			}
-			low[s.Task]++
+			routine[s.Task]++
+			continue
 		}
+		out = append(out, fmt.Sprintf("%s: %s", s.Task, oneLine(strings.TrimPrefix(autoTag.ReplaceAllString(s.Note, ""), "AUTO:"))))
 	}
 	for _, b := range tasks {
-		out = append(out, fmt.Sprintf("%s: %d step(s) at class 3 or below", b, low[b]))
+		out = append(out, fmt.Sprintf("%s: %d routine step(s) noted under the old dial", b, routine[b]))
 	}
 	return out
 }
 
-// topClass is the highest class among steps, -1 when none has one.
-func topClass(steps []autoStep) int {
-	top := -1
-	for _, s := range steps {
-		top = max(top, autoClass(s.Note))
-	}
-	return top
-}
+const journalWindow = time.Hour
 
-// BudgetConfig is [autonomy.budget]: how many steps a task may take without the operator
-// per rolling hour. 0 is no limit.
-type BudgetConfig struct {
-	Steps      int `toml:"steps"`      // AUTO steps of any class, per task
-	Applies    int `toml:"applies"`    // class 6 and up, per task
-	Dispatches int `toml:"dispatches"` // coordinator dispatches, global
-}
-
-const budgetWindow = time.Hour
-
-// budgetSpent is why a class step on task id (action, if any) would go over
-// budget, "" if it wouldn't. recs is the journal over the last budgetWindow.
-// Dispatches are counted by their passed checks, since the coordinator checks
-// before every dispatch it makes without the operator.
-func budgetSpent(b BudgetConfig, recs []journalRecord, id string, class int, action string) string {
-	var steps, applies, dispatches int
-	for _, r := range recs {
-		switch {
-		case r.Kind == journalAuto && r.Task == id:
-			steps++
-			if r.Class >= 6 {
-				applies++
-			}
-		case r.Kind == journalCheck && r.Pass && r.Action == "dispatch":
-			dispatches++
-		}
-	}
-	switch {
-	case b.Steps > 0 && steps >= b.Steps:
-		return fmt.Sprintf("budget: %s took %d steps in the last hour ([autonomy.budget] steps = %d)", id, steps, b.Steps)
-	case class >= 6 && b.Applies > 0 && applies >= b.Applies:
-		return fmt.Sprintf("budget: %s took %d class 6+ steps in the last hour ([autonomy.budget] applies = %d)", id, applies, b.Applies)
-	case action == "dispatch" && b.Dispatches > 0 && dispatches >= b.Dispatches:
-		return fmt.Sprintf("budget: %d dispatches in the last hour ([autonomy.budget] dispatches = %d)", dispatches, b.Dispatches)
-	}
-	return ""
-}
-
-// The circuit breaker caps a task at breakerCap when it loops: breakerRun
-// consecutive failed checks of the same (action, class) step (or
-// breakerTotalRun consecutive failed checks across any actions) within
-// budgetWindow, or the same non-inbox-runner AUTO: step breakerRun times
-// running. It only lowers; `autonomy level` by the operator lifts it.
+// The circuit breaker pauses automated steps on a task that loops:
+// breakerRun consecutive failed checks of the same step (or breakerTotalRun
+// across any actions) within journalWindow, or the same AUTO: step
+// breakerRun times running. It's about failure, not permission, and only
+// the operator resets it (`quartermaster breaker reset`).
 const (
-	breakerCap      = 2
 	breakerRun      = 3
 	breakerTotalRun = 6
 )
@@ -298,7 +240,7 @@ type autonomyBreaker struct {
 }
 
 // failedRun says whether task id's recent failed checks look like a loop:
-// breakerRun (3) consecutive failures of the same (action, class) step, or
+// breakerRun (3) consecutive failures of the same action, or
 // breakerTotalRun (6) consecutive failed checks overall regardless of action.
 // Checking 2-3 distinct candidate actions while classifying a step does not
 // false-trip the breaker.
@@ -355,34 +297,35 @@ func repeatedRun(notes []string) bool {
 	return true
 }
 
-// tripBreaker caps task id at breakerCap, journals it and raises an inbox
-// item. A task already tripped stays as it was.
+// tripBreaker pauses automated steps on task id, journals it and raises an
+// inbox item. A task already tripped stays as it was.
 func tripBreaker(id, reason string, now time.Time) error {
-	s, err := loadAutonomy()
+	breakers, err := loadBreakers()
 	if err != nil {
 		return err
 	}
-	if _, ok := s.Breakers[id]; ok {
+	if _, ok := breakers[id]; ok {
 		return nil
 	}
-	if s.Breakers == nil {
-		s.Breakers = map[string]autonomyBreaker{}
+	if breakers == nil {
+		breakers = map[string]autonomyBreaker{}
 	}
-	s.Breakers[id] = autonomyBreaker{At: now, Reason: reason}
-	if err := saveAutonomy(s); err != nil {
+	breakers[id] = autonomyBreaker{At: now, Reason: reason}
+	if err := saveBreakers(breakers); err != nil {
 		return err
 	}
-	summary := fmt.Sprintf("circuit breaker: %s capped at level %d (%s); `quartermaster autonomy level N %s` restores it", id, breakerCap, reason, id)
+	summary := fmt.Sprintf("circuit breaker: automated steps on %s are paused (%s); `quartermaster breaker reset %s` resumes them", id, reason, id)
 	return errors.Join(
 		appendJournal(journalRecord{At: now, Kind: journalBreaker, Task: id, Class: -1, Text: reason}),
 		writeEvent(Event{Task: id, Kind: EventBreaker, Summary: summary, At: now}),
 	)
 }
 
-// journalAuto journals the AUTO: notes th's task gained since prev, notifies
-// the operator of class 7 and up without blocking, and trips the breaker on a repeated
-// step. A task seen for the first time only sets the count, so a restart or
-// a long-running task doesn't land its old notes in the last hour.
+// journalAuto journals the AUTO: notes th's task gained since prev and trips
+// the breaker on a repeated step. The steps themselves reach the operator
+// in the digest, in plain words; nothing here pushes. A task seen for the
+// first time only sets the count, so a restart or a long-running task
+// doesn't land its old notes in the last hour.
 func (t Ticker) journalAuto(th Thread, prev Snapshot, seen bool, snap *Snapshot, now time.Time) {
 	notes := autoNotes(th.Task.Notes)
 	snap.Auto = len(notes)
@@ -391,21 +334,14 @@ func (t Ticker) journalAuto(th Thread, prev Snapshot, seen bool, snap *Snapshot,
 	}
 	id := th.Task.ID
 	for _, n := range notes[prev.Auto:] {
-		c := autoClass(n)
-		if err := appendJournal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: c, Text: n}); err != nil {
+		if err := appendJournal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: autoClass(n), Text: n}); err != nil {
 			t.log.Printf("journal: %v", err)
-		}
-		if c >= 7 {
-			t.herdr.Notify(fmt.Sprintf("%s: class %d step", id, c), shortTitle(autoWhat(n), 80))
 		}
 	}
 	if !repeatedRun(notes) {
 		return
 	}
-	stopped := autonomyStopped()
-	if lvl, _ := t.cfg.taskLevel(th.Task, stopped); lvl > breakerCap || (!t.cfg.autonomyDisabled(stopped) && t.cfg.hasScheduleAllowActions(th.Task)) {
-		if err := tripBreaker(id, fmt.Sprintf("the same step %d times running: %s", breakerRun, shortTitle(autoWhat(notes[len(notes)-1]), 60)), now); err != nil {
-			t.log.Printf("breaker %s: %v", id, err)
-		}
+	if err := tripBreaker(id, fmt.Sprintf("the same step %d times running: %s", breakerRun, shortTitle(autoWhat(notes[len(notes)-1]), 60)), now); err != nil {
+		t.log.Printf("breaker %s: %v", id, err)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -27,11 +26,12 @@ import (
 // [[intake.rules]], and starts up to per_pass of them, in rule order, then
 // priority, then oldest first, while fewer than max_active tasks have a
 // working worker (and, with max_open set, fewer than max_open tasks intake
-// started are still open). Every start goes through the autonomy dial as any
-// other dispatch the operator did not make: the dispatch class for the task
-// (3 with next, 5 without, higher for a role's class) against the task's
-// level as the dial sets it, with the ticker as the actor, then the
-// [autonomy.budget] dispatches budget, then dispatch's own check.
+// started are still open). The rule itself is the authorization — the
+// operator wrote it — so no permission check stands between a match and a
+// dispatch. What can still hold a task is a tripped circuit breaker, an
+// autoresearch campaign with no spend bound, or a role that doesn't
+// resolve. How far the work then goes is the task's and its repo profile's
+// business, and a rule carries no cap of its own.
 //
 // The always-on guards (not configurable): status open with no assignee; no
 // open blocker, not deferred, not snoozed; no needs: label and no held lock:
@@ -69,10 +69,6 @@ const (
 	intakeMinInterval      = time.Minute
 	intakeBackoff          = time.Hour
 	intakeMaxFailures      = 3
-	// intakeMaxRuleLevel is the highest level a rule may give: 8 and 9 are
-	// leased levels only the operator sets.
-	intakeMaxRuleLevel = 7
-
 	// journalIntake is an intake pass outcome.
 	journalIntake = "intake"
 
@@ -80,8 +76,6 @@ const (
 	intakeSkipped = "skipped"
 	intakeDenied  = "denied"
 	intakeFailed  = "failed"
-	// intakeLevelFailed is a start whose rule level could not be given.
-	intakeLevelFailed = "level_failed"
 	// intakeEligible is a dry-run row the pass would consider but not
 	// start this time (per_pass or capacity reached first).
 	intakeEligible = "eligible"
@@ -93,8 +87,8 @@ const (
 var intakeRuleNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // intakeReservedLabels are labels a rule's add_labels may not put on a task:
-// the ones that change the dial's class or level for it, pick another
-// dispatcher, or are intake's own.
+// the dial-era ones, the ones that pick another dispatcher, and intake's
+// own marks.
 var intakeReservedLabels = []string{LabelNext, LabelAutonomous, LabelSupervised, intakeAutoLabel, intakeFailedLabel}
 
 var intakeReservedPrefixes = []string{levelLabel, scheduleLabel, roleLabel, rolloutTargetLabel, intakeRuleLabel}
@@ -142,11 +136,6 @@ type IntakeRule struct {
 	Agent string `toml:"agent"`
 	// AddLabels go on the task before it is dispatched.
 	AddLabels []string `toml:"add_labels"`
-	// Level, 0 to 7, caps the tasks this rule starts: once dispatched, a
-	// task gets its own level autonomy:<n>, the lower of Level and what the
-	// dial gives it then. It never raises a level, and the dispatch itself
-	// is checked against the dial before the cap.
-	Level *int `toml:"level"`
 }
 
 func (c IntakeConfig) maxActive() int {
@@ -252,9 +241,6 @@ func (c Config) validateIntake(md *toml.MetaData) error {
 		if r.MaxPriority != nil && (*r.MaxPriority < 0 || *r.MaxPriority > 4) {
 			return fmt.Errorf("%s: max_priority %d must be between 0 and 4", where, *r.MaxPriority)
 		}
-		if r.Level != nil && (*r.Level < 0 || *r.Level > intakeMaxRuleLevel) {
-			return fmt.Errorf("%s: level %d must be between 0 and %d", where, *r.Level, intakeMaxRuleLevel)
-		}
 		if strings.TrimSpace(r.MinAge) != "" {
 			if _, err := parseSnoozeDuration(r.MinAge); err != nil {
 				return fmt.Errorf("%s: min_age %q: want a positive duration such as 24h, 3d or 1w", where, r.MinAge)
@@ -270,7 +256,7 @@ func (c Config) validateIntake(md *toml.MetaData) error {
 		}
 		for _, l := range r.AddLabels {
 			if slices.Contains(intakeReservedLabels, l) || slices.ContainsFunc(intakeReservedPrefixes, func(p string) bool { return strings.HasPrefix(l, p) }) {
-				return fmt.Errorf("%s: add_labels may not add %q: it would change the task's dial class or level, its dispatcher, or intake's own marks", where, l)
+				return fmt.Errorf("%s: add_labels may not add %q: that label belongs to the retired dial, another dispatcher, or intake itself", where, l)
 			}
 		}
 	}
@@ -313,13 +299,14 @@ type IntakePassRecord struct {
 
 // IntakeStart is one task a pass started.
 type IntakeStart struct {
-	Task  string `json:"task"`
-	Rule  string `json:"rule"`
-	Level int    `json:"level"`
-	Class int    `json:"class"`
-	// GivenLevel is the level a rule with level gave the task once it was
-	// dispatched (see IntakeRule.Level); unset when the rule sets none or
-	// the label could not be written.
+	Task string `json:"task"`
+	Rule string `json:"rule"`
+	// Profile is the repo profile the task's brief carries.
+	Profile string `json:"profile,omitempty"`
+	// Level, Class and GivenLevel are dial-era fields, kept so an older
+	// intake.json still loads and its history stays readable.
+	Level      int  `json:"level,omitempty"`
+	Class      int  `json:"class,omitempty"`
 	GivenLevel *int `json:"given_level,omitempty"`
 }
 
@@ -408,15 +395,10 @@ type IntakeEnv struct {
 	dispatch  func(id string, opts DispatchOpts) (string, error)
 	event     func(Event) error
 	journal   func(journalRecord) error
-	autonomy  func() (autonomyState, bool, error)
-	readJrn   func(since time.Time) ([]journalRecord, error)
+	breaker   func(id string) (autonomyBreaker, bool)
 	snoozes   func() SnoozeState
 	now       func() time.Time
 	logf      func(string, ...any)
-
-	// setLevel gives a task its own level, as `quartermaster autonomy
-	// level N <task>` does.
-	setLevel func(id string, n int) error
 }
 
 func liveIntakeEnv(cfg Config, h Herdr, bd Tasks) IntakeEnv {
@@ -442,17 +424,9 @@ func liveIntakeEnv(cfg Config, h Herdr, bd Tasks) IntakeEnv {
 		dispatch: func(id string, opts DispatchOpts) (string, error) {
 			return dispatch(cfg, hh, id, opts)
 		},
-		setLevel: func(id string, n int) error {
-			_, err := setLevel(cfg, liveAutonomyEnv(cfg, h), id, n, 0, intakeActor, time.Now())
-			return err
-		},
 		event:   writeEvent,
 		journal: appendJournal,
-		autonomy: func() (autonomyState, bool, error) {
-			s, err := loadAutonomy()
-			return s, autonomyStopped(), err
-		},
-		readJrn: readJournal,
+		breaker: breakerFor,
 		snoozes: loadSnoozeState,
 		now:     time.Now,
 	}
@@ -482,15 +456,13 @@ type IntakeDecision struct {
 	// Rule is the rule the task matched, if it got that far.
 	Rule string `json:"rule,omitempty"`
 	// Outcome is would_start or eligible for a task that passes every
-	// guard and a rule, denied for one the dial refuses, and skipped (with
+	// guard and a rule, denied for one a breaker or a missing spend bound
+	// holds, and skipped (with
 	// the first reason) for the rest. A pass records started or failed.
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason,omitempty"`
-	Level   *int   `json:"level,omitempty"`
-	Class   *int   `json:"class,omitempty"`
-	// GivenLevel is the level the task gets once started, when its rule
-	// sets level: the lower of the rule's and Level.
-	GivenLevel *int `json:"given_level,omitempty"`
+	// Profile is the repo profile the task's brief would carry.
+	Profile string `json:"profile,omitempty"`
 
 	ruleIdx int
 	task    Task
@@ -737,61 +709,33 @@ func intakeLabelsFor(b Task, r IntakeRule) (Task, []string) {
 	return b, added
 }
 
-// intakeDial is the dial check an intake start takes: the dispatch class
-// for b with role (and a role's spend class), against b's level as the dial
-// sets it (own or global level, max, leases, autonomy off, its breaker), with
-// the ticker as the actor, then the dispatch budget. It reads but never
-// journals; dispatch's own check journals the pass.
-//
-// The level is the dial's as written, without the automated human-approval
-// floor that raises an unbounded task's level for approval checks: an
-// unselected task needs the dial at 5 before the ticker starts it on its own,
-// as a scheduled dispatch reads the standing dial too.
-func intakeDial(cfg Config, env IntakeEnv, b Task, r IntakeRule, now time.Time) (bool, int, int, string) {
+// intakeCheck is what can hold an eligible task back from a rule that
+// matched it: a role that doesn't resolve, an autoresearch campaign with no
+// spend bound (money nobody authorized), or a tripped circuit breaker. The
+// rule authorized the dispatch, so there is nothing else to check.
+func intakeCheck(cfg Config, env IntakeEnv, b Task, r IntakeRule) (bool, string) {
 	role, err := cfg.resolveRoleForTask(b, r.Role)
 	if err != nil {
-		return false, 0, maxStanding, err.Error()
+		return false, err.Error()
 	}
-	cls, _, err := cfg.dispatchAutonomyClass(b, role)
-	if err != nil {
-		return false, 0, maxStanding, err.Error()
+	if _, err := rolloutTarget(b); err != nil {
+		return false, err.Error()
 	}
 	if role.Name == roleAutoresearch {
 		spend := strings.TrimSpace(cfg.Autoresearch.DefaultSpendUSD)
 		if spend == "" {
-			return false, 0, classSpendUnknown, fmt.Sprintf("%v: role:autoresearch needs [autoresearch] default_spend_usd (unbounded spend is class %d)", errNotAutonomous, classSpendUnknown)
+			return false, "role:autoresearch needs [autoresearch] default_spend_usd: intake won't start a campaign whose spend nobody bounded"
 		}
-		sc, err := spendClass(spend)
-		if err != nil {
-			return false, 0, classSpendUnknown, "autoresearch spend: " + err.Error()
+		if _, err := parseAmount(spend); err != nil {
+			return false, "autoresearch spend: " + err.Error()
 		}
-		cls = max(cls, sc)
 	}
-	if env.autonomy == nil {
-		return false, 0, cls, "autonomy state unavailable"
+	if env.breaker != nil {
+		if br, tripped := env.breaker(b.ID); tripped {
+			return false, "its circuit breaker has tripped (" + br.Reason + ")"
+		}
 	}
-	s, stopped, err := env.autonomy()
-	if err != nil {
-		return false, 0, cls, "cannot read autonomy state: " + err.Error()
-	}
-	lvl, why := cfg.Autonomy.level(s, b, stopped, now)
-	if cfg.autonomyDisabled(stopped) && lvl > stopCap {
-		lvl, why = stopCap, "autonomy is off (`quartermaster autonomy on`)"
-	}
-	if _, err := cfg.allow(b.ID, intakeActor, "intake dispatch", cls, lvl, why); err != nil {
-		return false, lvl, cls, err.Error()
-	}
-	if env.readJrn == nil {
-		return false, lvl, cls, "journal unavailable"
-	}
-	recs, err := env.readJrn(now.Add(-budgetWindow))
-	if err != nil {
-		return false, lvl, cls, "cannot read autonomy journal: " + err.Error()
-	}
-	if spent := budgetSpent(cfg.Autonomy.Budget, recs, b.ID, cls, "dispatch"); spent != "" {
-		return false, lvl, cls, fmt.Sprintf("%v: %s", errNotAutonomous, spent)
-	}
-	return true, lvl, cls, ""
+	return true, ""
 }
 
 // intakeWorkerWorking reports whether a is mid-turn: neither at rest
@@ -919,11 +863,8 @@ func intakeDryRun(cfg Config, env IntakeEnv) (IntakeReport, error) {
 		}
 		r := cfg.Intake.Rules[d.ruleIdx]
 		cand, _ := intakeLabelsFor(d.task, r)
-		ok, lvl, cls, reason := intakeDial(cfg, env, cand, r, now)
-		d.Level, d.Class = &lvl, &cls
-		if ok {
-			d.GivenLevel = intakeGivenLevel(r, lvl)
-		}
+		ok, reason := intakeCheck(cfg, env, cand, r)
+		d.Profile, _ = cfg.taskProfile(cand)
 		switch {
 		case !ok:
 			d.Outcome, d.Reason = intakeDenied, reason
@@ -997,7 +938,7 @@ func runIntakePass(cfg Config, env IntakeEnv, tasks []Task, agents map[string]Ag
 			}
 			if intakeStart(cfg, env, st, v, d, now) {
 				started++
-				pass.Started = append(pass.Started, IntakeStart{Task: d.Task, Rule: d.Rule, Level: *d.Level, Class: *d.Class, GivenLevel: d.GivenLevel})
+				pass.Started = append(pass.Started, IntakeStart{Task: d.Task, Rule: d.Rule, Profile: d.Profile})
 			}
 		}
 		rep.Started = slices.Clone(pass.Started)
@@ -1041,10 +982,10 @@ func intakeStart(cfg Config, env IntakeEnv, st *IntakeState, v intakeView, d *In
 		d.task, d.why = again.task, again.why
 	}
 	cand, added := intakeLabelsFor(d.task, r)
-	ok, lvl, cls, reason := intakeDial(cfg, env, cand, r, now)
-	d.Level, d.Class = &lvl, &cls
+	ok, reason := intakeCheck(cfg, env, cand, r)
+	d.Profile, _ = cfg.taskProfile(cand)
 	if !ok {
-		intakeDeny(env, st, d, cls, reason, now)
+		intakeDeny(env, st, d, reason, now)
 		return false
 	}
 	rollback := func() {
@@ -1070,114 +1011,43 @@ func intakeStart(cfg Config, env IntakeEnv, st *IntakeState, v intakeView, d *In
 	}
 	if labelErr != nil {
 		rollback()
-		intakeFail(env, st, d, cls, labelErr, now)
+		intakeFail(env, st, d, labelErr, now)
 		return false
 	}
 	if env.dispatch == nil {
 		rollback()
-		intakeFail(env, st, d, cls, errors.New("dispatcher unavailable"), now)
+		intakeFail(env, st, d, errors.New("dispatcher unavailable"), now)
 		return false
 	}
 	msg, err := env.dispatch(d.Task, DispatchOpts{Kind: r.Agent, Role: r.Role, By: intakeActor})
 	if err != nil {
 		rollback()
-		if errors.Is(err, errNotAutonomous) {
-			intakeDeny(env, st, d, cls, err.Error(), now)
+		if errors.Is(err, errBreaker) {
+			intakeDeny(env, st, d, err.Error(), now)
 			return false
 		}
-		intakeFail(env, st, d, cls, err, now)
+		intakeFail(env, st, d, err, now)
 		return false
 	}
 	delete(st.Tasks, d.Task)
 	d.Outcome, d.Reason = intakeStarted, d.why
-	// Only now, with the worker started, does the rule's level go on: the
-	// dispatch was checked against the dial as it stood before the cap.
-	given := ""
-	if g := intakeGivenLevel(r, lvl); g != nil {
-		if err := intakeGiveLevel(env, d.task, *g); err != nil {
-			intakeLevelFail(env, d, r, lvl, cls, *g, err, now)
-		} else {
-			d.GivenLevel = g
-			given = fmt.Sprintf("; given level %d (rule level %d)", *g, *r.Level)
-		}
-	}
-	note := fmt.Sprintf("AUTO: [%s L%d C%d] dispatched by intake rule %s%s — %s", intakeActor, lvl, cls, r.Name, given, d.why)
+	note := fmt.Sprintf("AUTO: [%s] dispatched by intake rule %s (profile %s) — %s", intakeActor, r.Name, d.Profile, d.why)
 	if env.note != nil {
 		if err := env.note(d.Task, note); err != nil && env.logf != nil {
 			env.logf("intake: note %s: %v", d.Task, err)
 		}
 	}
-	text := fmt.Sprintf("intake rule %s started %s (%s)%s: %s", r.Name, d.Task, shortTitle(d.Title, 60), given, d.why)
+	text := fmt.Sprintf("intake rule %s started %s (%s): %s", r.Name, d.Task, shortTitle(d.Title, 60), d.why)
 	if msg != "" {
 		text += " — " + shortTitle(msg, 100)
 	}
-	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: cls, Action: intakeStarted, Pass: true, Text: text})
+	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: -1, Action: intakeStarted, Pass: true, Text: text})
 	return true
 }
 
-// intakeGivenLevel is the level a task r starts gets, nil when r sets none:
-// the lower of r's level and dial, the level the dial gives the task. A
-// rule never raises a level.
-func intakeGivenLevel(r IntakeRule, dial int) *int {
-	if r.Level == nil {
-		return nil
-	}
-	n := min(*r.Level, dial)
-	return &n
-}
-
-// intakeGiveLevel gives b its own level n through setLevel, the path
-// `quartermaster autonomy level` takes. A task whose own level is already n
-// keeps its label. When setLevel fails after the label went on (a worker
-// notice that could not be delivered, say), the task is re-read and the
-// label that is there counts.
-func intakeGiveLevel(env IntakeEnv, b Task, n int) error {
-	if own, ok := ownLevel(b); ok && own == n {
-		return nil
-	}
-	if env.setLevel == nil {
-		return errors.New("level writer unavailable")
-	}
-	err := env.setLevel(b.ID, n)
-	if err == nil {
-		return nil
-	}
-	if env.show != nil {
-		if fresh, serr := env.show(b.ID); serr == nil && fresh.HasLabel(levelLabel+strconv.Itoa(n)) {
-			if own, ok := ownLevel(fresh); ok && own == n {
-				if env.logf != nil {
-					env.logf("intake: %s: level %d set, but: %v", b.ID, n, err)
-				}
-				return nil
-			}
-		}
-	}
-	return err
-}
-
-// intakeLevelFail records a rule level that could not be given to a task
-// whose worker is already running: a note on the task, a journal record
-// and one inbox item, since the worker runs at the dial's level.
-func intakeLevelFail(env IntakeEnv, d *IntakeDecision, r IntakeRule, dial, cls, n int, err error, now time.Time) {
-	text := fmt.Sprintf("intake rule %s started %s but could not give it level %d (%s%d): %v; its worker is running at the dial's level %d", r.Name, d.Task, n, levelLabel, n, err, dial)
-	if env.note != nil {
-		if nerr := env.note(d.Task, text); nerr != nil && env.logf != nil {
-			env.logf("intake: note %s: %v", d.Task, nerr)
-		}
-	}
-	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: cls, Action: intakeLevelFailed, Text: text})
-	if env.event != nil {
-		summary := fmt.Sprintf("intake started %s (%s) under rule %s but could not set %s%d: %s. Its worker is running at the dial's level %d; set the level with `quartermaster autonomy level %d %s`.",
-			d.Task, shortTitle(d.Title, 60), r.Name, levelLabel, n, shortTitle(err.Error(), 200), dial, n, d.Task)
-		if eerr := env.event(Event{Task: d.Task, Kind: EventIntakeFailed, Summary: summary, At: now, Clears: &InboxCondition{Kind: eventTaskClosed, Task: d.Task}}); eerr != nil && env.logf != nil {
-			env.logf("intake: %s: inbox: %v", d.Task, eerr)
-		}
-	}
-}
-
-// intakeDeny records a dial refusal: in the journal once per reason, and
+// intakeDeny records a held task: in the journal once per reason, and
 // never in the inbox.
-func intakeDeny(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, reason string, now time.Time) {
+func intakeDeny(env IntakeEnv, st *IntakeState, d *IntakeDecision, reason string, now time.Time) {
 	d.Outcome, d.Reason = intakeDenied, reason
 	ts := st.Tasks[d.Task]
 	if ts.Denied == reason {
@@ -1185,12 +1055,12 @@ func intakeDeny(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, reas
 	}
 	ts.Denied = reason
 	st.Tasks[d.Task] = ts
-	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: cls, Action: intakeDenied, Text: fmt.Sprintf("intake rule %s held %s: %s", d.Rule, d.Task, reason)})
+	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: -1, Action: intakeDenied, Text: fmt.Sprintf("intake rule %s held %s: %s", d.Rule, d.Task, reason)})
 }
 
 // intakeFail counts a failed start: an hour's backoff, and at
 // intakeMaxFailures the intake-failed label and one inbox item.
-func intakeFail(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, err error, now time.Time) {
+func intakeFail(env IntakeEnv, st *IntakeState, d *IntakeDecision, err error, now time.Time) {
 	ts := st.Tasks[d.Task]
 	ts.Failures++
 	ts.LastFailure = now
@@ -1199,7 +1069,7 @@ func intakeFail(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, err 
 	ts.Denied = ""
 	d.Outcome = intakeFailed
 	d.Reason = fmt.Sprintf("dispatch failed (%d of %d): %v", ts.Failures, intakeMaxFailures, err)
-	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: cls, Action: intakeFailed, Text: fmt.Sprintf("intake rule %s could not start %s (failure %d of %d): %v", d.Rule, d.Task, ts.Failures, intakeMaxFailures, err)})
+	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: -1, Action: intakeFailed, Text: fmt.Sprintf("intake rule %s could not start %s (failure %d of %d): %v", d.Rule, d.Task, ts.Failures, intakeMaxFailures, err)})
 	if ts.Failures >= intakeMaxFailures && !ts.Alerted {
 		if env.setLabel != nil {
 			if lerr := env.setLabel(d.Task, intakeFailedLabel, true); lerr != nil && env.logf != nil {
@@ -1336,23 +1206,10 @@ func intakeStatusOf(cfg Config, now time.Time) (IntakeStatus, error) {
 	return out, nil
 }
 
-// intakeLevelText renders a decision's level and class, and the level a
-// rule with level would give the task: L5 C5 -> L4.
-func intakeLevelText(d IntakeDecision) string {
-	if d.Level == nil || d.Class == nil {
+// intakeProfileText is the profile a task's brief carries, for the dry run.
+func intakeProfileText(d IntakeDecision) string {
+	if d.Profile == "" {
 		return "-"
 	}
-	out := "L" + strconv.Itoa(*d.Level) + " C" + strconv.Itoa(*d.Class)
-	if d.GivenLevel != nil {
-		out += " -> L" + strconv.Itoa(*d.GivenLevel)
-	}
-	return out
-}
-
-// intakeGivenText is ", given L<n>" for a start its rule gave a level.
-func intakeGivenText(s IntakeStart) string {
-	if s.GivenLevel == nil {
-		return ""
-	}
-	return ", given L" + strconv.Itoa(*s.GivenLevel)
+	return d.Profile
 }

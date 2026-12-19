@@ -463,8 +463,11 @@ func linesAfterAnswer(lines []string) []string {
 	return lines[base:]
 }
 
-// isClassLine reports whether l is a CLASS: line.
-func isClassLine(l string) bool {
+// isMarkerLine reports whether l is a STOP: or legacy CLASS: marker.
+func isMarkerLine(l string) bool {
+	if _, ok := parseStopLine(l); ok {
+		return true
+	}
 	_, _, ok := parseClassLine(l)
 	return ok
 }
@@ -482,7 +485,7 @@ func isExplicitQuestionDirective(l string) bool {
 // while a task waits (e.g. AUTO: handoff, likely_stale rejected, PR:, Linear:,
 // MILESTONE:) that does not answer or supersede an open question.
 func isNonAnswerHousekeepingNote(l string) bool {
-	if isAnswerBoundaryLine(l) || isExplicitQuestionDirective(l) || l == "OPTIONS:" || isClassLine(l) {
+	if isAnswerBoundaryLine(l) || isExplicitQuestionDirective(l) || l == "OPTIONS:" || isMarkerLine(l) {
 		return false
 	}
 	return isHousekeepingNote(l)

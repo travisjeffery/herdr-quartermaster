@@ -43,19 +43,9 @@ func makeLocalHotPathFixture(tb testing.TB, stateDir string) localHotPathFixture
 	cfg.Tracker = "linear"
 	cfg.LinearPrefixes = []string{"ENG"}
 	cfg.Forge = "github"
-	cfg.Autonomy = AutonomyConfig{Level: 5, Max: 7}
 
-	if err := saveAutonomy(autonomyState{
-		Level: intPtr(5),
-		Leases: map[string]autonomyLease{
-			"demo-ip001": {Level: 8, Until: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC), Prev: intPtr(5)},
-			"demo-ip002": {Level: 8, Until: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), Prev: intPtr(5)},
-		},
-		Breakers: map[string]autonomyBreaker{
-			"demo-ip003": {Reason: "repeated failures", At: recentUpdated},
-		},
-	}); err != nil {
-		tb.Fatalf("saveAutonomy: %v", err)
+	if err := saveBreakers(map[string]autonomyBreaker{"demo-ip003": {Reason: "repeated failures", At: recentUpdated}}); err != nil {
+		tb.Fatalf("saveBreakers: %v", err)
 	}
 
 	var tasks []Task
@@ -466,11 +456,12 @@ func TestLocalHotPathBoardGoldenParity(t *testing.T) {
 	f := makeLocalHotPathFixture(t, t.TempDir())
 	data := boardData{Tasks: f.tasks, Agents: f.agents, State: f.state, Inbox: f.inbox}
 
-	// Locked baseline SHA-256 digests captured on unmodified main before optimization.
+	// Locked baseline digests. Recaptured when board rows stopped carrying
+	// autonomy levels and classes; a row now says its state in plain words.
 	want := map[sortMode]string{
-		sortPriority: "b1e11b5e68c071a7ab20f484330268047a87bd6782261b0805ba60834e6e52b4",
-		sortRecent:   "a25d48efddd190abbb5d98d02d59369bc71f277d8a346145c1dc2343e396fcef",
-		sortOldest:   "6215b68f62e87eb15d9523225aca28d133851047393af8877c3c91399aebcfbe",
+		sortPriority: "66f8658c8e58492a012f55b79088dcc4eb385d272ccb78f05e163bd13c566d4e",
+		sortRecent:   "be3cb15fdfc9d79ddc5ff223d20d95787c60153b37e086d727864a8f39ae9aec",
+		sortOldest:   "8dde6e8f92959510f164b32276d27663a37670d6b73381f58aadc4adab89a583",
 	}
 	for _, mode := range []sortMode{sortPriority, sortRecent, sortOldest} {
 		rows := buildRows(f.cfg, data, mode)
@@ -478,116 +469,7 @@ func TestLocalHotPathBoardGoldenParity(t *testing.T) {
 			t.Fatalf("buildRows[%s] len = %d, want 472", mode, len(rows))
 		}
 		if got := boardRowsFingerprint(rows); got != want[mode] {
-			t.Fatalf("boardRows[%s] golden mismatch:\n got  %s\n want %s", mode, got, want[mode])
-		}
-	}
-}
-
-func TestAutonomySnapshotReadOncePerPassAndFailClosed(t *testing.T) {
-	dir := t.TempDir()
-	f := makeLocalHotPathFixture(t, dir)
-	data := boardData{Tasks: f.tasks, Agents: f.agents, State: f.state, Inbox: f.inbox}
-
-	// 1) buildRows across 463 tasks reads autonomy.json and autonomy-off exactly once.
-	loadsBefore := autonomyLoadCount.Load()
-	stopsBefore := autonomyStopCount.Load()
-	rows := buildRows(f.cfg, data, sortPriority)
-	if len(rows) == 0 {
-		t.Fatal("buildRows returned empty")
-	}
-	if got := autonomyLoadCount.Load() - loadsBefore; got != 1 {
-		t.Fatalf("buildRows loadAutonomy calls = %d, want 1", got)
-	}
-	if got := autonomyStopCount.Load() - stopsBefore; got != 1 {
-		t.Fatalf("buildRows autonomyStopped calls = %d, want 1", got)
-	}
-
-	// 2) Ticker.gatherAll across 136 active threads reads autonomy.json and autonomy-off exactly once.
-	binDir := t.TempDir()
-	tasksFile := filepath.Join(binDir, "beads.json")
-	agentsFile := filepath.Join(binDir, "agents.json")
-	rawTasks, err := json.Marshal(f.tasks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawAgents, err := json.Marshal(struct {
-		Result struct {
-			Agents []Agent `json:"agents"`
-		} `json:"result"`
-	}{Result: struct {
-		Agents []Agent `json:"agents"`
-	}{Agents: f.agents}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(tasksFile, rawTasks, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(agentsFile, rawAgents, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	bdBin := filepath.Join(binDir, "tasks-stub")
-	if err := os.WriteFile(bdBin, []byte("#!/bin/sh\ncat "+shellQuote(tasksFile)+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	herdrBin := filepath.Join(binDir, "herdr")
-	if err := os.WriteFile(herdrBin, []byte("#!/bin/sh\ncat "+shellQuote(agentsFile)+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("HERDR_BIN_PATH", herdrBin)
-	setTasksDirEnv(t, t.TempDir())
-
-	tk := Ticker{cfg: f.cfg, herdr: newHerdr(), tasks: Tasks{}, log: log.New(io.Discard, "", 0)}
-	st := f.state
-	loadsBefore = autonomyLoadCount.Load()
-	stopsBefore = autonomyStopCount.Load()
-	threads, all, _, _, _, _, _, err := tk.gatherAll(&st, f.now)
-	if err != nil {
-		t.Fatalf("gatherAll: %v", err)
-	}
-	if len(threads) != 136 || len(all) != 463 {
-		t.Fatalf("gatherAll returned %d threads / %d all, want 136 / 463", len(threads), len(all))
-	}
-	if got := autonomyLoadCount.Load() - loadsBefore; got != 1 {
-		t.Fatalf("gatherAll loadAutonomy calls = %d, want 1", got)
-	}
-	if got := autonomyStopCount.Load() - stopsBefore; got != 1 {
-		t.Fatalf("gatherAll autonomyStopped calls = %d, want 1", got)
-	}
-
-	// 3) autonomy-off appearing between passes immediately caps next pass to L2 (never stale across passes).
-	if err := os.WriteFile(autonomyStopPath(), []byte("stop\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	threadsStopped, _, _, _, _, _, _, err := tk.gatherAll(&st, f.now)
-	if err != nil {
-		t.Fatalf("gatherAll after autonomy-off: %v", err)
-	}
-	for _, th := range threadsStopped {
-		if th.Level != "L2" {
-			t.Fatalf("thread %s level under autonomy-off = %q, want L2", th.Task.ID, th.Level)
-		}
-		if th.PR != nil && th.PR.Policy != nil && th.PR.Policy.Allowed {
-			t.Fatalf("thread %s merge policy unexpectedly allowed under autonomy-off", th.Task.ID)
-		}
-	}
-	_ = os.Remove(autonomyStopPath())
-
-	// 4) Corrupt autonomy.json fails closed to L0 and disallows merge policy.
-	if err := os.WriteFile(autonomyStatePath(), []byte("{corrupt"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	threadsCorrupt, _, _, _, _, _, _, err := tk.gatherAll(&st, f.now)
-	if err != nil {
-		t.Fatalf("gatherAll with corrupt autonomy.json: %v", err)
-	}
-	for _, th := range threadsCorrupt {
-		if th.Level != "L0" {
-			t.Fatalf("thread %s level with corrupt autonomy.json = %q, want L0", th.Task.ID, th.Level)
-		}
-		if th.PR != nil && th.PR.Policy != nil && th.PR.Policy.Allowed {
-			t.Fatalf("thread %s merge policy unexpectedly allowed with corrupt autonomy.json", th.Task.ID)
+			t.Errorf("boardRows[%s] golden mismatch:\n got  %s\n want %s", mode, got, want[mode])
 		}
 	}
 }
@@ -760,11 +642,10 @@ func TestCheckPiVirtualModelDeduplicatesAuthCheckOnFailure(t *testing.T) {
 
 func TestLocalHotPathContextRenderContractsAndCompactBudget(t *testing.T) {
 	f := makeLocalHotPathFixture(t, t.TempDir())
-	auto := loadAutonomySnapshot(f.now)
 	children := openChildCounts(f.tasks)
 	threads := make([]Thread, 0, len(f.active))
 	for _, b := range f.active {
-		th := threadForAtRaw(f.cfg, f.state, b, f.byName, f.now, auto)
+		th := threadForAtRaw(f.cfg, f.state, b, f.byName, f.now)
 		th.OpenChildren = children[b.ID]
 		threads = append(threads, th.derive())
 	}
@@ -807,7 +688,7 @@ func TestLocalHotPathContextRenderContractsAndCompactBudget(t *testing.T) {
 			if err := json.Unmarshal([]byte(out1), &parsed); err != nil {
 				t.Fatalf("%s invalid JSON: %v", tc.name, err)
 			}
-			for _, key := range []string{"summary", "autonomy", "inbox", "threads", "next", "ready"} {
+			for _, key := range []string{"summary", "profiles", "inbox", "threads", "next", "ready"} {
 				if _, ok := parsed[key]; !ok {
 					t.Fatalf("%s JSON missing key %q", tc.name, key)
 				}
@@ -898,20 +779,15 @@ func TestTickerOnceSteadyStateSkipsStateRewrite(t *testing.T) {
 		t.Fatalf("tick 1 save: wrote=%v err=%v", wrote1, err)
 	}
 
-	// Tick 2 (15s later, steady state): must not rewrite state.json and must read autonomy O(1) times (not per task).
+	// Tick 2 (15s later, steady state): must not rewrite state.json.
 	beforeStat, err := os.Stat(statePath())
 	if err != nil {
 		t.Fatal(err)
 	}
 	tickNow = tickNow.Add(15 * time.Second)
-	loadsBefore := autonomyLoadCount.Load()
 	st2 := store.load()
 	if err := tk.once(&st2); err != nil {
 		t.Fatalf("tick 2 once: %v", err)
-	}
-	// gatherAll (1) + expireLeases (1) + launchMismatch (<=1) = <=3 across all 136 active threads.
-	if got := autonomyLoadCount.Load() - loadsBefore; got > 3 {
-		t.Fatalf("tick 2 loadAutonomy calls = %d, want <= 3 across 136 active threads", got)
 	}
 	wrote2, err := store.save(st2)
 	if err != nil {
@@ -951,10 +827,9 @@ func BenchmarkLocalHotPathGatherThreads(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		auto := loadAutonomySnapshot(f.now)
 		threads := make([]Thread, 0, len(f.active))
 		for _, bd := range f.active {
-			th := threadForAtRaw(f.cfg, f.state, bd, f.byName, f.now, auto)
+			th := threadForAtRaw(f.cfg, f.state, bd, f.byName, f.now)
 			th.OpenChildren = children[bd.ID]
 			threads = append(threads, th.derive())
 		}

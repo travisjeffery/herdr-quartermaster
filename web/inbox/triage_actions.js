@@ -236,15 +236,6 @@
     const shell = doc.getElementById?.('qm-shell');
     if (!shell || typeof shell.getAttribute !== 'function') return false;
     if (shell.getAttribute('data-self-host') === '1') return true;
-    const rawCat = shell.getAttribute('data-autonomy-catalog');
-    if (rawCat) {
-      try {
-        const parsed = JSON.parse(rawCat);
-        if (parsed && typeof parsed === 'object' && parsed.self_host) return true;
-      } catch {
-        // Ignore malformed catalog attribute.
-      }
-    }
     return false;
   };
 
@@ -941,8 +932,6 @@
       if (!body || typeof body !== 'object') return;
       if (typeof body.viewer?.self_host === 'boolean') {
         selfHost = body.viewer.self_host;
-      } else if (typeof body.autonomy?.self_host === 'boolean') {
-        selfHost = body.autonomy.self_host;
       }
     };
 

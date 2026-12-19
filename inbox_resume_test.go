@@ -123,8 +123,8 @@ func TestInboxUnrelatedNotesPreserveWaitingQuestionAcrossViews(t *testing.T) {
 			prev := snapshot(th, Snapshot{}, t0)
 			for i, note := range []string{
 				"coordinator checked the worktree",
-				"AUTO: [worker L4 C2] verified tests; existing question still waiting?",
-				"AUTO: [coordinator L4 C3] reconciled notice",
+				"AUTO: [worker] verified tests; existing question still waiting?",
+				"AUTO: [coordinator] reconciled notice",
 				"PR: https://github.com/example/app/pull/7",
 			} {
 				th.Task.Notes += "\n" + note

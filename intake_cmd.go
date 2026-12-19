@@ -123,7 +123,7 @@ func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 			fmt.Fprintln(out, "started nothing")
 		}
 		for _, s := range rep.Started {
-			fmt.Fprintf(out, "started %s by rule %s (L%d C%d%s)\n", s.Task, s.Rule, s.Level, s.Class, intakeGivenText(s))
+			fmt.Fprintf(out, "started %s by rule %s%s\n", s.Task, s.Rule, intakeStartProfile(s))
 		}
 	}
 	if len(rep.Tasks) == 0 {
@@ -133,13 +133,13 @@ func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 		return
 	}
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "TASK\tP\tOUTCOME\tRULE\tDIAL\tREASON")
+	fmt.Fprintln(tw, "TASK\tP\tOUTCOME\tRULE\tPROFILE\tREASON")
 	for _, d := range rep.Tasks {
 		rule := d.Rule
 		if rule == "" {
 			rule = "-"
 		}
-		fmt.Fprintf(tw, "%s\tP%d\t%s\t%s\t%s\t%s\n", d.Task, d.Priority, d.Outcome, rule, intakeLevelText(d), shortTitle(d.Reason, 140))
+		fmt.Fprintf(tw, "%s\tP%d\t%s\t%s\t%s\t%s\n", d.Task, d.Priority, d.Outcome, rule, intakeProfileText(d), shortTitle(d.Reason, 140))
 	}
 	_ = tw.Flush()
 }
@@ -176,7 +176,7 @@ func intakeStatusCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) er
 			fmt.Fprintln(out, "  started nothing")
 		}
 		for _, s := range lp.Started {
-			fmt.Fprintf(out, "  started %s by rule %s (L%d C%d%s)\n", s.Task, s.Rule, s.Level, s.Class, intakeGivenText(s))
+			fmt.Fprintf(out, "  started %s by rule %s%s\n", s.Task, s.Rule, intakeStartProfile(s))
 		}
 	}
 	if len(st.Backoff) == 0 {
@@ -207,4 +207,13 @@ func init() {
 	registerCommand(registeredCommand{Name: "intake", documented: true, Run: func(env commandEnv, args []string) error {
 		return intakeCmd(env.Cfg, liveIntakeEnv(env.Cfg, env.Herdr, Tasks{dir: env.Cfg.tasksDir()}), args, env.Stdout)
 	}})
+}
+
+// intakeStartProfile names the profile a start's brief carried, when the
+// record has one (dial-era records don't).
+func intakeStartProfile(s IntakeStart) string {
+	if s.Profile == "" {
+		return ""
+	}
+	return " (profile " + s.Profile + ")"
 }

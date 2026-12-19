@@ -12,7 +12,7 @@ URL.
 
 The page has three zones: a navigator (decisions, then every open task by
 whose move it is), a focus pane for the selected item, and the desk chat. The
-top bar keeps the automation picture in view (global level, calls waiting on
+top bar keeps the automation picture in view (calls waiting on
 you, tasks working, shipping, waiting and idle, steps that ran without you).
 Under 1180px the focus pane and the chat share the right side; under 760px
 the page shows one zone at a time, with **Queue**, **Detail** and **Desk**
@@ -26,7 +26,7 @@ re-reads that exact signed decision link, plan, or proposal, then posts
 through the same target-bound passkey and one-time-token checks as the
 standalone confirmation page; a passkey session signs the exact answer in a
 strip at the bottom of the focus pane. Task detail, notes, closing a task
-(`POST /desk/close`) and task autonomy open in the same pane. Direct
+(`POST /desk/close`) open in the same pane. Direct
 confirmation-page and task-page links remain the fallback for notifications
 and no-JavaScript use.
 
@@ -37,12 +37,12 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 
 | Method & Path | Behavior |
 | --- | --- |
-| `GET`/`HEAD /desk` | [The desk](desk.md): a per-request nonce-CSP shell with no task data (gzip when accepted). It reads `/desk.json`, the task-updates feed, `/desk/activity/sessions/stream` and `/desk/tasks/<id>.json`, learns of changes from `/desk/stream`, streams the chat from `/desk/snapshot` and `/desk/events`, and answers through the existing decision, autonomy, close, note, ack and message routes. `?ask=<id>[&action=nudge]` opens that task and pins the chat to it. |
+| `GET`/`HEAD /desk` | [The desk](desk.md): a per-request nonce-CSP shell with no task data (gzip when accepted). It reads `/desk.json`, the task-updates feed, `/desk/activity/sessions/stream` and `/desk/tasks/<id>.json`, learns of changes from `/desk/stream`, streams the chat from `/desk/snapshot` and `/desk/events`, and answers through the existing decision, close, note, ack and message routes. `?ask=<id>[&action=nudge]` opens that task and pins the chat to it. |
 | `GET /desk/stream` | Server-Sent Events (`text/event-stream`) saying that something the desk shows changed. It tails the sequenced event log (`task.*`, `run.*`, `notify.*` and `decision.*` kinds) from its position when the stream opened and writes one `event: change` frame per burst: `{"seq": N, "kinds": [...], "tasks": [...]}`, with `"more": true` when the frame stands for more than it lists. Frames carry identifiers only (at most 16 kinds and 64 task IDs) and are hints to refetch, never data. There is no cursor: a page that reconnects refetches and tails from the new position. The snapshot cache is dropped when the stream opens and before each frame is written. A quiet stream sends `event: ping` every 25 seconds (an event, so the page can tell a quiet stream from a dead connection). Same authentication as the other `/desk` routes, checked again before every frame and ping; the stream ends itself after 10 minutes and sends `retry: 5000`. |
 | `GET`/`HEAD /desk/hq` | Authenticated `302 Found` to `/desk` (an old address of the desk page). |
-| `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, ready PRs, delegations, fleet threads, desk daemon summary, bounded `task_index` (`known_ids` and active prefixes for live task-ID linkification), and the authoritative Levels 0–9 autonomy catalog plus per-task autonomy context. With `?links=0` (what the desk page asks for) it carries no signed answer links and no link expiries: a choice that had one is marked `linkable`, an action that took a written answer `free_text`, and the page mints the link on confirm (`POST /desk/decisions/<id>/link`), so the snapshot and its `ETag` stay the same while nothing changes. `/inbox.json`, `/tap-links/<task>`, notifications and inbox event files keep their links. Each `catchup.actions` item has an `id` (`dec-<12hex>`, the same ID `/v1/decisions` and `board --decision` use for a needs_me question), a `task` that is only ever a task ID or empty, a `hash` that is only a prompt or question hash, and a `subject` (the hash, plan digest, proposal ID, delegation ID, or pull request URL and head). `catchup.decided_items` and `catchup.changed_items` are the prose `decided` and `changes` lines as data (`id`, `task`, `kind`, `class`, `answer`, `by`, `via`, `at`, `text`); on the PostgreSQL store `decided_items` also lists the operator's recorded answers since the last check. |
-| `GET`/`HEAD /desk/tasks/<id>` | Full task detail and management HTML page (`quartermaster show` parity) with per-request nonce CSP, secret-redacted Markdown/Raw rendering, clickable dependency/parent/child links, live worker/PR/delegation/decision-card state, Autonomy Level Menu, inline Close, **Ask Desk** / **Nudge** composer deep links, and human-gated **Add Note**. Returns a clean nonce-CSP `404 Not Found` for unknown or invalid IDs (after authentication). |
-| `GET`/`HEAD /desk/tasks/<id>.json` | Live secret-redacted JSON projection of the task detail page (`task`, `relations`, `worker`, `prs`, `delegations`, `plans`, `prompt`, `question`, `milestones`, `notes`, `autonomy`, `autonomy_catalog`, `task_index`). |
+| `GET`/`HEAD /desk.json` | Live JSON snapshot of prompts, questions, pending plans, ready PRs, delegations, fleet threads, desk daemon summary, bounded `task_index` (`known_ids` and active prefixes for live task-ID linkification). With `?links=0` (what the desk page asks for) it carries no signed answer links and no link expiries: a choice that had one is marked `linkable`, an action that took a written answer `free_text`, and the page mints the link on confirm (`POST /desk/decisions/<id>/link`), so the snapshot and its `ETag` stay the same while nothing changes. `/inbox.json`, `/tap-links/<task>`, notifications and inbox event files keep their links. Each `catchup.actions` item has an `id` (`dec-<12hex>`, the same ID `/v1/decisions` and `board --decision` use for a needs_me question), a `task` that is only ever a task ID or empty, a `hash` that is only a prompt or question hash, and a `subject` (the hash, plan digest, proposal ID, delegation ID, or pull request URL and head). `catchup.decided_items` and `catchup.changed_items` are the prose `decided` and `changes` lines as data (`id`, `task`, `kind`, `stop`, `answer`, `by`, `via`, `at`, `text`); on the PostgreSQL store `decided_items` also lists the operator's recorded answers since the last check. |
+| `GET`/`HEAD /desk/tasks/<id>` | Full task detail and management HTML page (`quartermaster show` parity) with per-request nonce CSP, secret-redacted Markdown/Raw rendering, clickable dependency/parent/child links, live worker/PR/delegation/decision-card state, inline Close, **Ask Desk** / **Nudge** composer deep links, and human-gated **Add Note**. Returns a clean nonce-CSP `404 Not Found` for unknown or invalid IDs (after authentication). |
+| `GET`/`HEAD /desk/tasks/<id>.json` | Live secret-redacted JSON projection of the task detail page (`task`, `relations`, `worker`, `prs`, `delegations`, `plans`, `prompt`, `question`, `milestones`, `notes`, `profile`, `breaker`, `task_index`). |
 | `POST /desk/tasks/resolve` | Bounded live-store batch task-ID existence check (`{"ids": [...]}`; up to 64 canonical IDs per request) returning only existing tasks (`id`, `title`, `status`, `path`) so the desk page, its chat and task pages link real historical or closed tasks without false positives. Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, and `Content-Type: application/json`. |
 | `POST /desk/tasks/<id>/note` | Human-gated operator note addition (`{"text": "..."}`; up to 2000 characters, collapsed to single-line `NOTE [<operator>] via <via>: <text>` audit provenance). Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion. |
 | `POST /desk/tasks/<id>/note/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/tasks/<id>/note` call (cryptographically bound to exact task `id` and normalized note text SHA-256). Under `[tap] passkey_per_decision = "critical"` (default) it answers `{"needs_passkey": false}` instead, and the note posts with the session alone. |
@@ -55,15 +55,13 @@ endpoints are mounted under `/desk` on the existing Tailscale-bound tap server:
 | `POST /desk/attachments` | Authenticated same-origin image upload (`multipart/form-data` field `file` or raw image bytes with optional `X-Attachment-Name`). Bounded to 5 MiB per image, magic-byte and structurally validated strictly to `image/png`, `image/jpeg`, `image/webp` (still images only), and `image/gif` (rejecting SVG, HTML, JS, polyglots, corrupt files, and dimension bombs), persisted under `<state>/desk/daemon/attachments/` (`0700`/`0600`), and returns `201 Created` with opaque metadata (`id`, `mime_type`, `bytes`, `width`, `height`, `sha256`, `name`). |
 | `GET`/`HEAD /desk/attachments/<id>` | Authenticated read-only image serving for opaque IDs (`^[a-zA-Z0-9_-]{16,64}$`) with strict headers (`Content-Type` from validated metadata, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, `Content-Disposition: inline`, framing denial, and strict CSP). Works offline after daemon stop for historical timeline replay. |
 | `POST /desk/rotate` | Settled between-turn model-session rotation (`{"fresh": true, "reason": "web_ui"}`). Replaces only the model session while preserving `stream_id`, monotonic `seq`, and the entire UI timeline; refuses with `409 Conflict` (`unsettled`) if a turn or input is active. |
-| `POST /desk/actions` | The operator's actions from the page: `{"verb", "target", "args", "key"}`. `MERGE` (task or PR URL), `DISPATCH`, `HOLD`, `RESUME`, `STOP` (task) and `STATUS` (task, PR or none) are submitted to the job store ([jobs](jobs.md)) with the operator as submitter and `desk-<key>` as the idempotency key; the response (`202`) is the action with `id` = the job ID and `state: "queued"`, and the ticker, woken by the insert, runs it. `CREATE_TASK` (`title`, optional `description`, `repo`, `priority`), `SET_LEVEL` (`level` 0 up to `[autonomy] max`, or `8` with `lease` `1h`/`4h`/`8h`; `9` is refused) and `AUTONOMY_OFF` / `AUTONOMY_ON` take effect in the request and answer `200` (`done`) or `409` (`blocked`, with `why`). Every action's progress is a `run.*` event on `/desk/stream`. The same key returns the same action (`deduped: true`), and another action of the same kind (job or immediate) under a used key is `409`. For the immediate verbs the key is bound durably (`qm_core.idempotency_keys` on the Postgres store, `<state>/keys/desk.action/` otherwise), so a retry after a web server restart returns the first outcome instead of, say, creating a second task; a key whose first request stopped between acting and recording its outcome is refused with `409` (check whether it took effect, then use a new key). Guards: desk authentication, same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, a strict body, and in a self-host session a fresh single-use passkey assertion bound to the verb, target and a digest of the arguments and key. Close and answering stay on their own routes; the desk chat cannot reach this one. |
-| `POST /desk/actions/assertion/options` | Mints the passkey challenge for one exact `POST /desk/actions` request (self-host sessions only). Under `"critical"` it answers `{"needs_passkey": false}` for every verb but MERGE, SET_LEVEL, AUTONOMY_OFF and AUTONOMY_ON, and under `"session"` for every verb. |
+| `POST /desk/actions` | The operator's actions from the page: `{"verb", "target", "args", "key"}`. `MERGE` (task or PR URL), `DISPATCH`, `HOLD`, `RESUME`, `STOP` (task) and `STATUS` (task, PR or none) are submitted to the job store ([jobs](jobs.md)) with the operator as submitter and `desk-<key>` as the idempotency key; the response (`202`) is the action with `id` = the job ID and `state: "queued"`, and the ticker, woken by the insert, runs it. `CREATE_TASK` (`title`, optional `description`, `repo`, `priority`) takes effect in the request and answer `200` (`done`) or `409` (`blocked`, with `why`). Every action's progress is a `run.*` event on `/desk/stream`. The same key returns the same action (`deduped: true`), and another action of the same kind (job or immediate) under a used key is `409`. For the immediate verbs the key is bound durably (`qm_core.idempotency_keys` on the Postgres store, `<state>/keys/desk.action/` otherwise), so a retry after a web server restart returns the first outcome instead of, say, creating a second task; a key whose first request stopped between acting and recording its outcome is refused with `409` (check whether it took effect, then use a new key). Guards: desk authentication, same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, a strict body, and in a self-host session a fresh single-use passkey assertion bound to the verb, target and a digest of the arguments and key. Close and answering stay on their own routes; the desk chat cannot reach this one. |
+| `POST /desk/actions/assertion/options` | Mints the passkey challenge for one exact `POST /desk/actions` request (self-host sessions only). Under `"critical"` it answers `{"needs_passkey": false}` for every verb but MERGE, and under `"session"` for every verb. |
 | `GET /desk/actions/<id>` | The action's state: `id`, `verb`, `target`, `key`, `state` (`queued`, `running`, `parked`, `done`, `blocked`, `needs_tj`), `terminal`, `why`, `summary`, `task`, `job`. Job-backed actions are read from the job store; immediate ones are kept for the life of the web server. |
 | `POST /desk/decisions/<id>/deadline` | `{"action": "cancel"}`: cancels one open decision's `[decisions]` deadline, so it waits as with deadlines off. Same guards as the other JSON desk mutations; no passkey assertion, since it only makes the decision wait longer. `404` when the decision is not open or has no deadline to cancel. |
 | `POST /desk/decisions/<id>/link` | Mints the signed one-time answer link for exactly one answer to an open decision (`{"choice": "<option number>"}`, or `"text"` for a written answer; `approve`/`dismiss` for a proposal, `approve` for a plan, whose routes are not signed). It finds `<id>` among the decisions the desk shows, re-reads the live prompt or question, refuses a decision that is not open (`404`), one that was answered or changed since it was shown (`409`) and a choice it does not offer (`400`), and returns `{"id", "choice", "path"}`. The page then reads and posts that path through the unchanged `/tap/` route and passkey binding. Same guards as the other JSON desk mutations: same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, a strict body. |
 | `POST /desk/ack` | Acknowledges unacknowledged delegation results (`{"ids": ["dlg-..."]}`) and emits a `desk_ack` timeline event. |
 | `POST /desk/reconcile` | Explicitly reconciles an `uncertain` input (`{"input_id": "...", "decision": "acknowledged", "note": "..."}`) without ever auto-resending it to the model. |
-| `POST /desk/autonomy` | Human-gated, task-scoped autonomy mutation (`action: "set"` or `"reset"`, `level: 0–9`, required allowlisted `lease_duration` `"1h"`/`"4h"`/`"8h"` for L8–L9, optional server-verified `resume_coordinator`). Requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion. Never mutates global autonomy level or max. |
-| `POST /desk/autonomy/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/autonomy` call (bound to exact `task`, `action`, `level`, `lease_duration`, and `resume_coordinator`). Under `"critical"` it answers `{"needs_passkey": false}` for a level below 8 with no lease, and under `"session"` for every change. |
 | `POST /desk/close` | Human-gated inline task close (`{"task": "<id>", "reason": "<non-empty reason>"}`). Validates an existing non-closed task ID (refusing Layer 2 targets) and non-empty bounded reason (up to 500 characters), requires same-origin POST checks, `X-Quartermaster-Desk: 1`, `Content-Type: application/json`, and on self-host sessions a fresh target-bound WebAuthn assertion (unless `passkey_per_decision = "session"`, where the options reply is `{"needs_passkey": false}`), closes via the human operator path with audit provenance notes, and archives obsolete stale-triage inbox entries for that task. |
 | `POST /desk/close/assertion/options` | Mints a fresh, single-use, session-bound, target-bound WebAuthn approval challenge for a self-host `POST /desk/close` call (cryptographically bound to exact `task` and normalized `reason` SHA-256). Under `"session"` it answers `{"needs_passkey": false}` instead. |
 | `GET`/`POST /desk/plan/<digest>` | Read-only plan confirmation page and same-origin, nonce-protected approval POST. An in-page backlog panel can negotiate the same handler as JSON with `Accept: application/vnd.quartermaster.backlog-form+json` on GET and `application/vnd.quartermaster.backlog-result+json` on POST. |
@@ -191,8 +189,9 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     options, free-text link, and evidence), full secret-redacted Markdown
     description/design/acceptance criteria, milestones, and full chronological
     notes.
-  - *Direct management actions:* **Autonomy Level Menu** (`POST
-    /desk/autonomy`), **Inline Close** (`POST /desk/close`), **Ask Desk about
+  - *Direct management actions:* the repository profile the task's brief
+    carries, a banner when its circuit breaker has paused automated steps,
+    **Inline Close** (`POST /desk/close`), **Ask Desk about
     `<id>`** (`/desk?ask=<id>`) and **Nudge / Resume**
     (`/desk?ask=<id>&action=nudge` when a worker is attached) chat links, and
     a human-gated **Add Note** form (`POST /desk/tasks/<id>/note`).
@@ -212,7 +211,7 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
     bounded TTL (3s) with singleflight coalescing, local state-directory mtime
     checks, and immediate synchronous invalidation across every state-changing
     `/desk/*` and `/tap/*` POST handler. Authentication (`requireDeskAuth`)
-    and the per-viewer identity overlay (`Viewer` and `Autonomy.SelfHost`)
+    and the per-viewer identity overlay (`Viewer`)
     always run before any cache hit or conditional response.
   - *Gzip & conditional `ETag`/`304`:* Both `/desk` and `/desk.json` negotiate
     `Accept-Encoding: gzip` (`Vary: Accept-Encoding`). `/desk.json` emits a
@@ -236,8 +235,7 @@ Tailnet authentication first and return `404 Not Found` without redirecting.
   the passkey is revoked, API calls return `401` (`auth_required: true`), live
   SSE streams terminate immediately, and the UI prompts to re-unlock without
   losing unsent drafts. Submitting any approval confirmation page (`/tap/*`,
-  `/desk/plan/*`), task autonomy change
-  (`POST /desk/autonomy`), inline task close (`POST /desk/close`), or task note
+  `/desk/plan/*`) (`POST inline task close (`POST /desk/close`), or task note
   (`POST /desk/tasks/<id>/note`) from the host machine transparently requests a
   fresh target-bound passkey assertion before posting. Remote allowlisted
   non-agent `[tap] devices` continue authenticating independently. On a question
@@ -286,9 +284,8 @@ Every route added for the Desk Web UI obeys the exact same fail-closed
 security model as existing tap routes. One deliberate loosening applies to
 self-host passkey sessions: with `[tap] passkey_per_decision = "critical"`
 (the default) the unlocked session alone answers routine decisions, notes,
-low autonomy changes and the routine `/desk/actions` verbs, while CRITICAL
-and class 8 or 9 decisions, `--require-passkey` cards, level 8 or 9 or any
-lease, MERGE, the global level, autonomy on/off and closing a task keep the
+routine decisions and the routine `/desk/actions` verbs, while CRITICAL
+and stop-line decisions, `--require-passkey` cards, MERGE and closing a task keep the
 fresh target-bound assertion ([approval taps](approval-taps.md)). Set
 `passkey_per_decision = "all"` to require an assertion on every decision, as
 before. `passkey_per_decision = "session"` is the loosest setting: the
@@ -333,15 +330,14 @@ Set `"critical"` or `"all"` to go back.
    `frame-ancestors 'none'`, eliminating open-redirect and framing vectors.
 3. **Same-origin POST & CSRF protection:** Every state-changing POST
    (`/desk/messages`, `/desk/attachments`, `/desk/rotate`, `/desk/ack`, `/desk/reconcile`,
-   `/desk/autonomy`, `/desk/autonomy/assertion/options`, `/desk/close`,
+   `/desk/close`,
    `/desk/close/assertion/options`, `/desk/tasks/resolve`,
    `/desk/tasks/<id>/note`, `/desk/tasks/<id>/note/assertion/options`,
    `/desk/auth/*`, and `/inbox/desk/*` aliases, plus `/tap/*`, `/desk/plan/*`,
    `/inbox/plan/*`) calls
    `requireSameOriginPost` (Origin, `Sec-Fetch-Site`, `Sec-Fetch-Dest`,
    `Referer`) after authentication and before reading request bodies or mutating
-   state. `POST /desk/autonomy`, `POST /desk/autonomy/assertion/options`,
-   `POST /desk/close`, `POST /desk/close/assertion/options`,
+   state.    `POST /desk/close`, `POST /desk/close/assertion/options`,
    `POST /desk/tasks/resolve`, `POST /desk/tasks/<id>/note`, and
    `POST /desk/tasks/<id>/note/assertion/options` additionally enforce the
    custom header `X-Quartermaster-Desk: 1` and `Content-Type: application/json`
@@ -353,8 +349,7 @@ Set `"critical"` or `"all"` to go back.
    `needs_me` question, approve a checked execution plan, mint links, or spend
    tap nonces. Decision cards continue
    to require explicit per-card confirmation over signed one-time links — and
-   on self-host WebAuthn sessions, every approval POST, task autonomy mutation
-   (`POST /desk/autonomy`), inline task close (`POST /desk/close`), and
+   on self-host WebAuthn sessions, every approval POST (`POST inline task close (`POST /desk/close`), and
    operator task note (`POST /desk/tasks/<id>/note`) additionally requires a
    fresh, single-use, session-bound, target-bound WebAuthn passkey assertion
    verified before any tap nonce is spent or task state is mutated (a session

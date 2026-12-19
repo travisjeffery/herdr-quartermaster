@@ -44,7 +44,7 @@ import (
 //   - Optional round cap: uncapped by default (max_rounds = 0). When an
 //     explicit positive cap is configured via [review] max_rounds or
 //     --max-rounds N, reaching max_rounds on a cannot_merge verdict escalates
-//     cleanly to needs_me with a structured QUESTION/OPTIONS/CLASS note instead
+//     cleanly to needs_me with a structured QUESTION/OPTIONS note instead
 //     of spinning forever. Automated callers cannot raise, uncap, or reset an
 //     active positive cap.
 //   - Worktree-free reviewer integration: a companion role:reviewer task runs
@@ -784,12 +784,7 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 		},
 		enforce: func(b Task, action, by string) (string, error) {
 			if action == "dispatch" {
-				// Spawning or dispatching a reviewer helper for an active
-				// review:required task is Class 3 housekeeping (still subject
-				// to the rolling-hour dispatch budget), not selecting a new
-				// backlog task.
-				prefix, _, err := cfg.enforceAtClass(b, action, "review dispatch", classHousekeeping, by)
-				return prefix, err
+				return cfg.enforceWhat(b, action, "review dispatch", by)
 			}
 			return cfg.enforce(b, action, by)
 		},
@@ -1384,7 +1379,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 			At:     now,
 			Kind:   journalReview,
 			Task:   id,
-			Class:  classHousekeeping,
+			Class:  -1,
 			Action: "request",
 			Pass:   true,
 			Text:   noteText,
@@ -1394,7 +1389,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 				At:     now,
 				Kind:   journalAuto,
 				Task:   id,
-				Class:  classHousekeeping,
+				Class:  -1,
 				Action: "review_request",
 				Pass:   true,
 				Text:   noteText,
@@ -1699,7 +1694,7 @@ func escalateReviewLoop(env reviewLoopEnv, b Task, st *ReviewLoopState, headSHA,
 		roundStr := formatReviewRound(st.CurrentRound, st.MaxRounds)
 		_ = env.note(b.ID, fmt.Sprintf("REVIEW ESCALATED: round %s head=%s — %s", roundStr, short(headSHA), why))
 		question := fmt.Sprintf(
-			"QUESTION: Skeptical review loop for %s reached max rounds (%s) at %s (%s). How should we proceed? Recommendation: 1 — inspect the remaining blocking findings and either grant one more fix round or narrow scope.\nOPTIONS:\n1. Reset review cap (`quartermaster review request %s --reset --by %s`) and have implementer address remaining findings\n2. Accept current head %s and proceed to human PR review\n3. Pause implementer and take over manually\nCLASS: 3 — review loop escalation after max rounds",
+			"QUESTION: Skeptical review loop for %s reached max rounds (%s) at %s (%s). How should we proceed? Recommendation: 1 — inspect the remaining blocking findings and either grant one more fix round or narrow scope.\nOPTIONS:\n1. Reset review cap (`quartermaster review request %s --reset --by %s`) and have implementer address remaining findings\n2. Accept current head %s and proceed to human PR review\n3. Pause implementer and take over manually",
 			b.ID, roundStr, short(headSHA), shortTitle(why, 120), b.ID, env.cfg.operatorName(), short(headSHA))
 		if err := env.note(b.ID, question); err != nil {
 			return err
@@ -1715,7 +1710,7 @@ func escalateReviewLoop(env reviewLoopEnv, b Task, st *ReviewLoopState, headSHA,
 			At:     now,
 			Kind:   journalReview,
 			Task:   b.ID,
-			Class:  classHousekeeping,
+			Class:  -1,
 			Action: "escalated",
 			Pass:   false,
 			Text:   why,
@@ -1801,7 +1796,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Task, st *ReviewLoopState, 
 					At:     now,
 					Kind:   journalReview,
 					Task:   revID,
-					Class:  classHousekeeping,
+					Class:  -1,
 					Action: "cleanup_close",
 					Pass:   true,
 					Text:   closeReason,
@@ -1811,7 +1806,7 @@ func cleanupSpawnedReviewers(env reviewLoopEnv, impl Task, st *ReviewLoopState, 
 						At:     now,
 						Kind:   journalAuto,
 						Task:   revID,
-						Class:  classHousekeeping,
+						Class:  -1,
 						Action: "close",
 						Pass:   true,
 						Text:   closeReason,
@@ -2073,7 +2068,7 @@ func reviewLoopEligibleRole(name string) bool {
 // [review] security_paths always escalate fail-closed. Whenever a new clean
 // head SHA needs review (and no positive max_rounds cap has been reached), it
 // automatically triggers `review request --spawn` for review:required tasks
-// (gated by autonomy class 3 + budget + head-SHA dedup), falling back to one
+// (head-SHA deduped, and paused while the breaker is tripped), falling back to one
 // deduplicated review_needed inbox event when auto-trigger is skipped, disabled,
 // or fails.
 func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread, now time.Time) []string {

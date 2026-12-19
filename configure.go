@@ -504,7 +504,7 @@ func renderConfigTemplate(p configurePlan) string {
 
 	b.WriteString("\n# See docs/quickstart.md and README.md for everything else: repos, base_branch,\n")
 	b.WriteString("# tick_seconds, idle_seconds, prompt_debounce_seconds, review_bump_hours, nudge,\n")
-	b.WriteString("# [agents.<kind>], [roles.<name>], [autonomy], [verifier], [desktop], [notify],\n")
+	b.WriteString("# [agents.<kind>], [roles.<name>], [profiles], [targets], [verifier], [desktop], [notify],\n")
 	b.WriteString("# [watches], [stall_retry], [orphan_finish], [ci_rerun].\n")
 	return b.String()
 }

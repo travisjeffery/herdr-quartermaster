@@ -494,8 +494,8 @@ func compactRowBadge(r boardRow) string {
 			if q.isCritical() {
 				parts = append(parts, "CRIT")
 			}
-			if q.ClassN >= 0 {
-				parts = append(parts, fmt.Sprintf("C%d", q.ClassN))
+			if why := q.stopReason(); why != "" {
+				parts = append(parts, "stop line: "+why)
 			}
 			if rec := q.recommendation(); rec != nil {
 				parts = append(parts, fmt.Sprintf("★%d", *rec))
@@ -653,8 +653,8 @@ func (m *board) decisionPreviewLines(r boardRow, w int) []previewLine {
 	if q, ok := parseNeedsMeQuestion(notes); ok {
 		hdr := "Open Question"
 		var meta []string
-		if q.ClassN >= 0 {
-			meta = append(meta, fmt.Sprintf("C%d", q.ClassN))
+		if why := q.stopReason(); why != "" {
+			meta = append(meta, "stop line: "+why)
 		}
 		meta = append(meta, fmt.Sprintf("1-%d pick", len(q.Options)))
 		rec := q.recommendation()
@@ -725,8 +725,8 @@ func (m *board) decisionPreviewLines(r boardRow, w int) []previewLine {
 	}
 	if q, ok := parseFreeTextNeedsMeQuestion(notes); ok {
 		hdr := "Open Question (free text · A opens form · t in form · z snooze)"
-		if q.ClassN >= 0 {
-			hdr = fmt.Sprintf("Open Question (C%d · free text · A opens form · t in form)", q.ClassN)
+		if why := q.stopReason(); why != "" {
+			hdr = "Open Question (stop line: " + why + " · free text · A opens form · t in form)"
 		}
 		add(ansiYellow+ansiBold, hdr)
 		if pa != nil {

@@ -15,8 +15,8 @@ under `[roles.<name>]` in `~/.config/quartermaster/config.toml`:
 | `implementer` | `true` | `implementer` | *(agent default)* | Default coding worker. Owns diagnosis, implementation, testing, PR authoring, and auto-merge end-to-end in one context without splitting a separate investigator handoff. |
 | `reviewer` | `false` | `reviewer` | `high` | Skeptical, evidence-first PR or pre-PR reviewer reserved for high-risk `security_paths` diffs, pre-PR checks, or explicit opt-in reviews (avoiding redundant stacking on routine PRs already covered by an automated review gate). Inspects full diff, tests/CI checks, and all review threads against the target task's description, design notes, and `## Acceptance` criteria; records structured `can_merge` / `cannot_merge` verdicts via `quartermaster review verdict` (routing findings back to the implementer via `quartermaster tell`, and escalating to `needs_me` if an optional positive `max_rounds` cap is configured and reached); omits PR-authoring/auto-merge boilerplate; approves at the exact verified head SHA only when explicitly authorized with zero blocking findings. Never includes internal tracking IDs or tooling mentions in public reviews. |
 | `investigator` | `false` | `investigator` | `medium` | Strictly read-only triage and root-cause diagnosis reserved for tasks that genuinely require a read-only isolation boundary (live incident triage, audits, planning councils, or read-only research). Gathers live evidence with zero mutations to repos, PRs, or infrastructure; summarizes findings and self-contained follow-up tasks with `## Acceptance` criteria so one implementer can own any fix end-to-end. |
-| `rollout` | `false` | `rollout` | `low` | Post-merge rollout and live verification. Uses `rolling-out`, optional `rollout-target:<target>` target-class dial gating (Class 5 for configured `[autonomy] dev`, Class 6 for other non-prod, Class 7 for prod/unmatched), and Actions run URLs; validates IaC previews with `quartermaster gate plan`, respects autonomy dial and `needs_me` gates, verifies live acceptance criteria, and closes via `quartermaster close`. |
-| `autoresearch` | `true` | `autoresearch` | `high` | Constraint-gated `pi-autoresearch` optimization worker (`agent = "pi"`). Requires a pinned `[autoresearch] extension_path`, explicit `maxIterations` and autonomy spend bounds, and `lock:bench-cpu` serialization; enforces immutable harness & `frozen_paths` SHA-256 verification via `pi/quartermaster.ts`, skips `quartermaster task prime` compaction bloat, suppresses `review:required` auto-trigger while `autoresearch:running` is set, bridges milestones/stops via `.auto/hooks/after.sh`, and enforces clean `.auto/`-free branch diffs before PR creation or `quartermaster close`. |
+| `rollout` | `false` | `rollout` | `low` | Post-merge rollout and live verification. Uses `rolling-out`, optional `rollout-target:<target>`; the chain is the authorization and gate plan still stops a destructive apply, and Actions run URLs; validates IaC previews with `quartermaster gate plan`, parks stop lines for the operator, verifies live acceptance criteria, and closes via `quartermaster close`. |
+| `autoresearch` | `true` | `autoresearch` | `high` | Constraint-gated `pi-autoresearch` optimization worker (`agent = "pi"`). Requires a pinned `[autoresearch] extension_path`, explicit `maxIterations` and a spend bound, and `lock:bench-cpu` serialization; enforces immutable harness & `frozen_paths` SHA-256 verification via `pi/quartermaster.ts`, skips `quartermaster task prime` compaction bloat, suppresses `review:required` auto-trigger while `autoresearch:running` is set, bridges milestones/stops via `.auto/hooks/after.sh`, and enforces clean `.auto/`-free branch diffs before PR creation or `quartermaster close`. |
 
 ## Effort-first calibration
 
@@ -56,7 +56,7 @@ Keep work in one worker unless a role boundary provides real isolation or risk c
 - **Diagnosis → fix stays in one `implementer` worker by default:** when a bug or feature requires inspecting code/logs and then shipping a fix, dispatch a single `implementer` worker. Avoid splitting an `investigator` task just to diagnose before creating an `implementer` task to fix it—the handoff duplicates context without adding safety.
 - **Reserve `investigator` for strict read-only isolation:** use `--role investigator` when mutations must be prevented by construction—live production incident triage, security/architecture audits, multi-model planning councils, or read-only research where no code edit is planned. When an investigation does uncover a concrete fix, capture crisp facts once so a single `implementer` can ship it end-to-end.
 - **Reserve `reviewer` / `review:required` for high-risk or opt-in passes:** avoid stacking intermediate review loops on routine PRs when CI or an automated PR review gate already covers the commit. Use `review:required` and `[review] security_paths` for sensitive paths (auth, IAM, workflows, migrations), pre-PR validation of complex changes, or explicit opt-in reviews via `quartermaster review request`. Completion-time acceptance verification for `rolling-out`, Actions-run, and no-PR tasks remains enforced independently by the read-only verifier on `quartermaster close`.
-- **Use `rollout` for distinct post-merge target stages:** attach `role:rollout` + `rollout-target:<target>` when post-merge deployment, provisioning, or live environment verification needs target-class autonomy gating (`dev` Class 5, other non-prod Class 6, `prod` Class 7).
+- **Use `rollout` for distinct post-merge target stages:** attach `role:rollout` + `rollout-target:<target>` for post-merge deployment, provisioning, or live verification.
 
 ## Selecting and persisting a role
 
@@ -195,14 +195,12 @@ Two built-in workflow helpers build directly on `reviewer` and `rollout` roles:
   `quartermaster dispatch --rollout-target <target>`)**: attaches a dependent
   worktree-free `role:rollout` task with `rollout-target:<target>` and a
   `blocks` dependency on the implementer task. Once the implementer task closes,
-  the ticker auto-dispatches the rollout task when its autonomy level reaches
-  the target's class (Class 5 for configured `[autonomy] dev`, Class 6 for other
-  non-prod, Class 7 for prod or unmatched targets).
+  the ticker auto-dispatches the rollout task whatever the target; incomplete discovery still holds, and gate plan stops a destructive apply.
 
 ## Constraint-gated autoresearch (`role:autoresearch`)
 
 `role:autoresearch` hosts bounded `pi-autoresearch` campaigns inside an isolated
-worktree under strict anti-Goodhart and autonomy controls:
+worktree under strict anti-Goodhart controls:
 
 ```toml
 [autoresearch]
@@ -231,9 +229,7 @@ Guardrails enforced fail-closed:
   unless `extension_path` is configured (matching `extension_sha256` and/or
   multi-file `extension_tree_sha256` when set; compute with
   `quartermaster autoresearch hash`), `maxIterations` is within
-  `1..max_iterations_cap`, a spend bound (`--spend`, `default_spend_usd`, or a
-  passing `quartermaster autonomy check <task> --action spend --amount <USD>`)
-  passes the task's autonomy level, and `lock:bench-cpu` has no active conflict.
+  `1..max_iterations_cap`, a spend bound (`--spend` or `default_spend_usd` — money is a stop line, and the bound is what authorizes it), and `lock:bench-cpu` has no active conflict.
   When `extension_path` sits inside a `pi-autoresearch` checkout with a sibling
   `skills/` directory (`autoresearch-create`, `autoresearch-finalize`,
   `autoresearch-hooks`), worker launches also pass `--skill <skills-dir>` to Pi.

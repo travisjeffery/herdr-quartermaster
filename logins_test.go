@@ -24,18 +24,17 @@ type fakeLogins struct {
 	now   time.Time
 	tasks []Task
 
-	autoState autonomyState
-	stopped   bool
-	signedIn  bool
-	verifies  int
-	verified  [][]string
-	created   []TaskCreateOpts
-	dispatch  []string
-	dispErr   error
-	woken     []string
-	events    []Event
-	jrn       []journalRecord
-	nextID    int
+	breakers map[string]autonomyBreaker
+	signedIn bool
+	verifies int
+	verified [][]string
+	created  []TaskCreateOpts
+	dispatch []string
+	dispErr  error
+	woken    []string
+	events   []Event
+	jrn      []journalRecord
+	nextID   int
 }
 
 func newFakeLogins(t *testing.T) *fakeLogins {
@@ -103,10 +102,10 @@ func (f *fakeLogins) env() LoginEnv {
 			}
 			return errors.New("verify failed: exit status 255")
 		},
-		event:    func(e Event) error { f.events = append(f.events, e); return nil },
-		journal:  func(r journalRecord) error { f.jrn = append(f.jrn, r); return nil },
-		autonomy: func() (autonomyState, bool, error) { return f.autoState, f.stopped, nil },
-		now:      func() time.Time { return f.now },
+		event:   func(e Event) error { f.events = append(f.events, e); return nil },
+		journal: func(r journalRecord) error { f.jrn = append(f.jrn, r); return nil },
+		breaker: func(id string) (autonomyBreaker, bool) { b, ok := f.breakers[id]; return b, ok },
+		now:     func() time.Time { return f.now },
 	}
 }
 
@@ -141,8 +140,7 @@ func loginConfig(t *testing.T, level int, logins ...LoginConfig) Config {
 	t.Helper()
 	cfg := defaultConfig()
 	cfg.Repo = filepath.Join(t.TempDir(), "main")
-	cfg.Autonomy.Level = level
-	cfg.Autonomy.Max = 7
+	_ = level
 	cfg.Login.Enabled = true
 	cfg.Logins = logins
 	return cfg
@@ -165,7 +163,7 @@ func assertReleased(t *testing.T, f *fakeLogins, cmd, result string, ids ...stri
 		if b.Status != StatusInProgress || hasPendingRun(b.Notes) {
 			t.Fatalf("%s not released: %s\n%s", id, b.Status, b.Notes)
 		}
-		if !strings.Contains(b.Notes, "RAN: "+cmd+" → "+result) || !strings.Contains(b.Notes, "AUTO: [ticker L") {
+		if !strings.Contains(b.Notes, "RAN: "+cmd+" → "+result) || !strings.Contains(b.Notes, "AUTO: [ticker]") {
 			t.Fatalf("%s notes lack the RAN: %q and AUTO: lines:\n%s", id, result, b.Notes)
 		}
 	}
@@ -266,7 +264,7 @@ func TestLoginConfigValidation(t *testing.T) {
 			t.Fatalf("default = %+v %+v (err %v)", cfg.Login, cfg.Logins, err)
 		}
 		r, ok, _ := cfg.resolveLogin("aws sso login")
-		if !ok || r.Class != 5 || r.Retry != 6*time.Hour || r.Mode != "auto" || r.Role != roleImplementer || r.Hosts != nil {
+		if !ok || r.Retry != 6*time.Hour || r.Mode != "auto" || r.Role != roleImplementer || r.Hosts != nil {
 			t.Fatalf("defaults = %+v", r)
 		}
 	})
@@ -276,13 +274,11 @@ enabled = true
 browser = ["omarchy", "agent", "browser"]
 passkey = "passkey"
 vault = "agents"
-class = 4
 retry_hours = 3
 hosts = ["*.awsapps.com", "github.com"]
 
 `+entry+`verify = ["portal-cli", "whoami"]
 hosts = ["portal.example.com"]
-class = 6
 role = "implementer"
 retry_hours = 2
 passkey = "never"
@@ -297,11 +293,11 @@ enabled = false
 			t.Fatal(err)
 		}
 		r, ok, _ := cfg.resolveLogin("aws sso login")
-		if !cfg.Login.Enabled || !ok || r.Class != 4 || r.Retry != 3*time.Hour || r.Mode != "passkey" || r.Vault != "agents" || !slices.Equal(r.Hosts, []string{"*.awsapps.com", "github.com"}) {
+		if !cfg.Login.Enabled || !ok || r.Retry != 3*time.Hour || r.Mode != "passkey" || r.Vault != "agents" || !slices.Equal(r.Hosts, []string{"*.awsapps.com", "github.com"}) {
 			t.Fatalf("global defaults = %+v", r)
 		}
 		e, ok, _ := cfg.resolveLogin("portal-cli   login --env dev")
-		if !ok || e.Key != "deploy-portal" || e.Class != 6 || e.Retry != 2*time.Hour || e.Mode != "never" || e.Vault != "other" || !slices.Equal(e.Verify, []string{"portal-cli", "whoami"}) || !slices.Equal(e.Hosts, []string{"portal.example.com"}) {
+		if !ok || e.Key != "deploy-portal" || e.Retry != 2*time.Hour || e.Mode != "never" || e.Vault != "other" || !slices.Equal(e.Verify, []string{"portal-cli", "whoami"}) || !slices.Equal(e.Hosts, []string{"portal.example.com"}) {
 			t.Fatalf("entry = %+v", e)
 		}
 		if _, ok, why := cfg.resolveLogin("gh auth login"); ok || !strings.Contains(why, "enabled = false") {
@@ -325,8 +321,8 @@ enabled = false
 		{"inner star host", entry + "hosts = [\"a.*.example.com\"]\n", `host "a.*.example.com"`},
 		{"glued star host", "[login]\nhosts = [\"*example.com\"]\n", `host "*example.com"`},
 		{"url host", entry + "hosts = [\"https://x.example.com\"]\n", `host "https://x.example.com"`},
-		{"class high", entry + "class = 10\n", "class 10 must be between 0 and 9"},
-		{"global class low", "[login]\nclass = -1\n", "[login]: class -1 must be between 0 and 9"},
+		{"entry class is gone", entry + "class = 5\n", "class is gone"},
+		{"global class is gone", "[login]\nclass = 5\n", "class is gone"},
 		{"unknown role", entry + "role = \"no-such-role\"\n", "role:"},
 		{"retry zero", entry + "retry_hours = 0\n", "retry_hours 0 must be at least 1"},
 		{"global retry zero", "[login]\nretry_hours = 0\n", "[login]: retry_hours 0"},
@@ -395,7 +391,7 @@ func TestLoginAlreadySignedInReleases(t *testing.T) {
 	if len(f.verified) != 1 || !slices.Equal(f.verified[0], []string{"aws", "sts", "get-caller-identity", "--profile", "viewer"}) {
 		t.Fatalf("verify ran %v", f.verified)
 	}
-	if r := f.records(loginVerified); len(r) != 1 || r[0].Task != "t-1" || r[0].Class != 5 || !r[0].Pass {
+	if r := f.records(loginVerified); len(r) != 1 || r[0].Task != "t-1" || r[0].Class != -1 || !r[0].Pass {
 		t.Fatalf("verified records = %+v", r)
 	}
 	f.pass(cfg)
@@ -444,13 +440,13 @@ func TestLoginNearMissesStayWithOperator(t *testing.T) {
 
 func TestLoginEntryOverridesRecognizer(t *testing.T) {
 	f := newFakeLogins(t)
-	cfg := loginConfig(t, 6, LoginConfig{Name: "aws-viewer", Run: loginRun, Verify: []string{"aws", "sts", "get-caller-identity", "--profile", "viewer", "--region", "us-east-1"}, Class: intP(6)})
+	cfg := loginConfig(t, 6, LoginConfig{Name: "aws-viewer", Run: loginRun, Verify: []string{"aws", "sts", "get-caller-identity", "--profile", "viewer", "--region", "us-east-1"}})
 	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	f.pass(cfg)
 	if len(f.verified) != 1 || !slices.Contains(f.verified[0], "--region") {
 		t.Fatalf("entry verify not used: %v", f.verified)
 	}
-	if len(f.created) != 1 || !slices.Contains(f.created[0].Labels, "login:aws-viewer") || !strings.Contains(f.created[0].Description, "[[logins]] aws-viewer") || !strings.Contains(f.created[0].Description, "--class 6") {
+	if len(f.created) != 1 || !slices.Contains(f.created[0].Labels, "login:aws-viewer") || !strings.Contains(f.created[0].Description, "[[logins]] aws-viewer") {
 		t.Fatalf("helper = %+v", f.created)
 	}
 
@@ -643,33 +639,24 @@ func TestLoginClosedHelperWithFailingVerifyBlocks(t *testing.T) {
 func TestLoginDispatchRefusedBlocks(t *testing.T) {
 	f := newFakeLogins(t)
 	cfg := loginConfig(t, 5)
-	f.dispErr = fmt.Errorf("%w: dispatch above level", errNotAutonomous)
+	f.dispErr = fmt.Errorf("%w: automated steps paused", errBreaker)
 	f.tasks = []Task{waitingTask("t-1", loginRun)}
 	f.pass(cfg)
 	f.pass(cfg)
 	assertWaiting(t, f, "t-1")
-	if len(f.created) != 1 || len(f.events) != 1 || !strings.Contains(f.events[0].Summary, "dial refused") {
+	if len(f.created) != 1 || len(f.events) != 1 || !strings.Contains(f.events[0].Summary, "circuit breaker") {
 		t.Fatalf("created %d, events %+v", len(f.created), f.events)
 	}
 }
 
-func TestLoginDialRefusals(t *testing.T) {
+func TestLoginBreakerRefusal(t *testing.T) {
 	cases := []struct {
 		name string
 		set  func(*fakeLogins, *Config)
 		want string
 	}{
-		{"default class 5 above level", func(f *fakeLogins, c *Config) { c.Autonomy.Level = 4 }, "above t-1's level 4"},
-		{"global class above level", func(f *fakeLogins, c *Config) { c.Login.Class = intP(7); c.Autonomy.Level = 6 }, "(class 7)"},
-		{"autonomy off", func(f *fakeLogins, c *Config) { f.stopped = true }, "autonomy is off"},
-		{"autonomy disabled", func(f *fakeLogins, c *Config) { off := false; c.Autonomy.Enabled = &off }, "autonomy is off"},
 		{"breaker", func(f *fakeLogins, c *Config) {
-			f.autoState.Breakers = map[string]autonomyBreaker{"t-1": {At: loginT0, Reason: "three failed checks"}}
-		}, "circuit breaker"},
-		{"low class still refused when off", func(f *fakeLogins, c *Config) { c.Login.Class = intP(1); f.stopped = true }, "autonomy is off"},
-		{"low class still refused by breaker", func(f *fakeLogins, c *Config) {
-			c.Login.Class = intP(1)
-			f.autoState.Breakers = map[string]autonomyBreaker{"t-1": {At: loginT0, Reason: "tripped"}}
+			f.breakers = map[string]autonomyBreaker{"t-1": {At: loginT0, Reason: "three failed checks"}}
 		}, "circuit breaker"},
 	}
 	for _, tc := range cases {
@@ -747,7 +734,7 @@ func TestLoginHelperDescriptionRules(t *testing.T) {
 							"- Approve only the device or consent request for this command.\n",
 							loginModeRules[m.want],
 							"Mode: " + loginModeText(m.want, v.want) + ".",
-							"--class 5",
+							"This task authorizes exactly this login and nothing else.",
 							"`aws sts get-caller-identity --profile viewer` exits 0",
 						}, loginEveryModeRules...)
 						var mustNot []string
@@ -855,7 +842,7 @@ func TestLoginCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	var l LoginList
-	if err := json.Unmarshal(out.Bytes(), &l); err != nil || !l.Enabled || l.Defaults.Class != 5 || l.Defaults.Mode != "never" || len(l.Recognizers) != len(loginRecognizers) || len(l.Entries) != 2 || l.Entries[0].Overrides != "aws-sso" || l.Entries[1].Enabled {
+	if err := json.Unmarshal(out.Bytes(), &l); err != nil || !l.Enabled || l.Defaults.Mode != "never" || len(l.Recognizers) != len(loginRecognizers) || len(l.Entries) != 2 || l.Entries[0].Overrides != "aws-sso" || l.Entries[1].Enabled {
 		t.Fatalf("list = %s (err %v)", out.String(), err)
 	}
 	out.Reset()

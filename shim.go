@@ -25,7 +25,7 @@ import (
 // `quartermaster run -- gh <argv>`, so the executor sees the argv after the
 // shell expanded it. run lowers that argv to a plan step: `gh pr merge` and
 // `gh api -X PUT repos/o/r/pulls/N/merge` become github.pr.merge or
-// github.pr.automerge, a form of them it can't read becomes opaque (class 9),
+// github.pr.automerge, a form of them it can't read becomes opaque, which stops for the operator,
 // and every other subcommand runs the real gh unchanged. This is routing, not
 // custody (S1): the worker still holds gh's token.
 
@@ -324,7 +324,7 @@ func lowerGH(args []string, l ghLookup) (s Step, ok bool, err error) {
 	return Step{}, false, nil
 }
 
-// opaqueGH is argv as an opaque step: class 9, run only with the operator's approval,
+// opaqueGH is argv as an opaque step: run only with the operator's approval,
 // exactly as given, from the worker's directory.
 func opaqueGH(args []string, l ghLookup, why string) (Step, bool, error) {
 	argv, _ := json.Marshal(args)

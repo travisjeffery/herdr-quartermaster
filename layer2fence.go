@@ -13,12 +13,12 @@ import (
 // (Layer 2) never hears the operator: every goal it works reaches it relayed
 // by the desk session, and a delegation's created_by is only what the desk
 // session said. So nothing Layer 2 runs may claim the operator's authority,
-// which skips the autonomy dial. Its launchers start it with
+// which is what a stop line waits for. Its launchers start it with
 // QUARTERMASTER_LAYER=exec (quartermaster-exec's environment also carries the
 // legacy QUARTERMASTER_COORDINATOR_LAYER=exec); with either set, the CLI
 // refuses --by <operator> on every command, and the commands that act as the
-// operator without a --by (focus, the board, job cancel's default, changing
-// the autonomy dial). Like the
+// operator without a --by (focus, the board, job cancel's default, resetting
+// a circuit breaker). Like the
 // control sockets, it is not a boundary against the same user: it keeps
 // Layer 2's own tool calls honest, and the guide tells it why.
 
@@ -34,36 +34,25 @@ func layer2Caller(getenv func(string) string) bool {
 // operator's focus key and their board, where every action is theirs.
 var layer2OperatorCommands = []string{"focus", "board"}
 
-// layer2AutonomyChange reports whether args (after "autonomy") change the
-// dial, which the CLI does as the operator: setting a level (`level N|-
-// ...`), turning autonomy back on, or granting or revoking (which also lifts
-// a breaker). Reading it, checking a step and `autonomy off` are not.
+// layer2BreakerReset reports whether args (after "breaker") reset a
+// breaker, which the CLI does as the operator. Listing breakers is not.
 //
-// It reads args with the flag set `quartermaster autonomy` parses them with
-// (genericflags.go), flags anywhere, so the two agree on what is a
-// positional argument: a value flag's value (`level --by coordinator`) is
-// not a level to set, and a flag ahead of the subcommand (`--probe level 5
-// b-1`) does not hide it. A command line that flag set refuses fails closed
-// here, except a request for help.
-func layer2AutonomyChange(args []string) bool {
-	_, fs := newGenericFlags("autonomy")
+// It reads args with the flag set `quartermaster breaker` parses them with,
+// so the two agree on what is a positional argument: a flag ahead of the
+// subcommand (`--json reset b-1`) does not hide it. A command line that
+// flag set refuses fails closed here, except a request for help.
+func layer2BreakerReset(args []string) bool {
+	fs := flag.NewFlagSet("breaker", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	pos, err := interspersed(fs, args)
+	fs.Bool("json", false, "")
+	err := fs.Parse(args)
 	switch {
 	case errors.Is(err, flag.ErrHelp):
 		return false
 	case err != nil:
 		return true
-	case len(pos) == 0:
-		return false
 	}
-	switch pos[0] {
-	case "on", "grant", "revoke":
-		return true
-	case "level", "status":
-		return len(pos) > 1 // a level (or -) to set
-	}
-	return false
+	return fs.NArg() > 0 && fs.Arg(0) == "reset"
 }
 
 // layer2OperatorFence refuses, for a Layer 2 caller, a command line that
@@ -74,12 +63,12 @@ func layer2OperatorFence(cfg Config, getenv func(string) string, args []string) 
 		return nil
 	}
 	op := cfg.operatorName()
-	how := fmt.Sprintf("run it as yourself (--by coordinator, the default) so the task's autonomy level decides; a step above the level waits on %s: leave it on its task as needs_me, or reply to the delegation with --status needs_tj", op)
+	how := fmt.Sprintf("run it as yourself (--by coordinator, the default); a stop line waits on %s: leave it on its task as needs_me, or reply to the delegation with --status needs_tj", op)
 	if slices.Contains(layer2OperatorCommands, args[0]) {
 		return fmt.Errorf("%w: `quartermaster %s` acts as %s (%s=%s); %s", errLayer2Operator, args[0], op, layerEnv, layerExec, how)
 	}
-	if args[0] == "autonomy" && layer2AutonomyChange(args[1:]) {
-		return fmt.Errorf("%w: `quartermaster %s` changes the dial as %s (%s=%s); only %s changes a level, from the desk session; run each step as yourself (--by coordinator, the default) within the level it has", errLayer2Operator, strings.Join(args, " "), op, layerEnv, layerExec, op)
+	if args[0] == "breaker" && layer2BreakerReset(args[1:]) {
+		return fmt.Errorf("%w: `quartermaster breaker reset` resumes paused work as %s (%s=%s); only %s resets a circuit breaker, from the desk session; %s", errLayer2Operator, op, layerEnv, layerExec, op, how)
 	}
 	if len(args) >= 3 && args[0] == "tap" && args[1] == "passkey" && (args[2] == "enroll" || args[2] == "revoke") {
 		return fmt.Errorf("%w: `quartermaster tap passkey %s` is operator-only (%s=%s)", errLayer2Operator, args[2], layerEnv, layerExec)

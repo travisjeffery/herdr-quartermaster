@@ -47,7 +47,7 @@ func catchupFixtureDigest() Digest {
 			SecWaiting:    {review},
 		},
 		Changes: []string{"t-work: PR #8 checks went green"},
-		Auto:    []autoStep{{Task: "t-work", Note: "AUTO: [worker L6 C2] pushed branch — tests pass"}},
+		Auto:    []autoStep{{Task: "t-work", Note: "AUTO: [worker] pushed branch — tests pass"}},
 	}
 }
 
@@ -71,8 +71,8 @@ func TestBuildCatchup(t *testing.T) {
 	if first.Recommendation != 2 || first.RecommendationLabel != "One region first" {
 		t.Errorf("recommendation = %d %q, want 2 One region first", first.Recommendation, first.RecommendationLabel)
 	}
-	if first.Class != 7 {
-		t.Errorf("class = %d, want 7", first.Class)
+	if first.Stop != "" {
+		t.Errorf("stop = %q, want routine", first.Stop)
 	}
 	if !strings.Contains(first.Evidence, "#7") {
 		t.Errorf("evidence = %q, want the PR pointer", first.Evidence)

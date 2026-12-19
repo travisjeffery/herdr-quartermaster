@@ -538,7 +538,6 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 
 	pr42 := "https://github.com/acme/app/pull/42"
 	run99 := "https://github.com/acme/app/actions/runs/99"
-	class7, class8, class9 := 7, 8, 9
 
 	// Checker that reports EVERYTHING closed/merged/green so any bypass of a hard guard fails immediately.
 	allResolvedChecker := &PreSurfaceChecker{
@@ -583,18 +582,18 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 			wantGuard: "critical",
 		},
 		{
-			name: "CRITICAL class 8",
+			name: "declared stop line",
 			target: PreSurfaceTarget{
 				ItemID: "task-c8", TaskID: "task-c8", Kind: "needs_me",
-				Class: &class8, Question: "Replace stateful cluster?",
+				Stop: "production delete or stateful replace", Question: "Replace stateful cluster?",
 			},
 			wantGuard: "critical",
 		},
 		{
-			name: "CRITICAL class 9",
+			name: "stop line in words",
 			target: PreSurfaceTarget{
 				ItemID: "task-c9", TaskID: "task-c9", Kind: "needs_me",
-				Class: &class9, Question: "Loosen hook policy?",
+				Stop: "loosening agent settings", Question: "Loosen hook policy?",
 			},
 			wantGuard: "critical",
 		},
@@ -610,7 +609,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 			name: "classifier denial prompt",
 			target: PreSurfaceTarget{
 				ItemID: "task-deny", TaskID: "task-deny", Kind: "prompt",
-				Reason: deskReasonClassifierDenial, Class: &class9, Question: "Allow rm?",
+				Reason: deskReasonClassifierDenial, Stop: "classifier denial", Question: "Allow rm?",
 			},
 			wantGuard: "critical",
 		},
@@ -640,19 +639,19 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 			wantGuard: "human_gate",
 		},
 		{
-			name: "autonomy above_level human gate",
+			name: "stop-line reason",
 			target: PreSurfaceTarget{
 				ItemID: "task-lvl", TaskID: "task-lvl", Kind: "needs_me",
-				Reason: needsMeGateAboveLevel, Class: &class7, Question: "Apply production plan?",
+				Reason: needsMeGateStopLine, Question: "Apply production plan?",
 				ExpectHash: "abcd1234",
 			},
-			wantGuard: "human_gate",
+			wantGuard: "critical",
 		},
 		{
-			name: "autonomy above_max_class human gate",
+			name: "breaker reason",
 			target: PreSurfaceTarget{
 				ItemID: "task-max", TaskID: "task-max", Kind: "needs_me",
-				Reason: needsMeGateAboveMaxClass, Class: &class7, Question: "Apply shared infra plan?",
+				Reason: needsMeGateBreaker, Question: "Apply shared infra plan?",
 			},
 			wantGuard: "human_gate",
 		},
@@ -1144,13 +1143,13 @@ func TestDeskOutboxLayer2StableItemIDAcrossSiblingDialogs(t *testing.T) {
 func TestDeskContextOutboxLedgerPreSurfaceAndCommitAfterDelivery(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := Config{CoordinatorName: "quartermaster", CoordinatorMode: coordinatorModeDelegated, Operator: "tj"}
-	class7, rec := 7, 1
+	rec := 1
 	pr42 := "https://github.com/acme/app/pull/42"
 
 	gateEvent := DeskEventItem{
 		DeskEvent: DeskEvent{
 			Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1",
-			Reason: needsMeGateAboveLevel, Class: &class7,
+			Reason: needsMeGateStopLine, Stop: "production delete",
 			Question:       "QUESTION: Apply plan v1?\nOPTIONS:\n1. Apply\n2. Hold",
 			Options:        []InboxQuestionOption{{N: 1, Label: "Apply"}, {N: 2, Label: "Hold"}},
 			Recommendation: &rec, ExpectHash: "h1", At: t0,
@@ -1269,11 +1268,11 @@ func TestDeskContextOutboxLedgerPreSurfaceAndCommitAfterDelivery(t *testing.T) {
 func TestDeskDeltaDeliveryCommitAfterDeliveryAndPreSurface(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := Config{CoordinatorName: "quartermaster", CoordinatorMode: coordinatorModeDelegated, Operator: "tj"}
-	class7, rec := 7, 1
+	rec := 1
 
 	_, gateID := deskReadStore(t, DeskEvent{
 		Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1",
-		Reason: needsMeGateAboveLevel, Class: &class7,
+		Reason: needsMeGateStopLine, Stop: "production delete",
 		Question: "Apply staged update?", Options: []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}},
 		Recommendation: &rec, ExpectHash: "h1", At: t0,
 	})

@@ -145,7 +145,6 @@ func (f *fakeQuestion) env() promptEnv {
 		setStatus: func(_ string, status string) error { f.task.Status = status; return nil },
 		tell:      func(_ string, _ *Agent, text string) error { f.told = append(f.told, text); return f.tellErr },
 		sleep:     func(time.Duration) {},
-		level:     func(string) (int, string) { return 0, "" },
 	}
 	e.commitAnswer = fixtureAnswerWriter(e)
 	return e
@@ -433,7 +432,7 @@ func TestContextShowsQuestionOptions(t *testing.T) {
 }
 
 func TestBriefAsksForOptionsConvention(t *testing.T) {
-	s := brief(task(StatusInProgress), "tj/x", "/w/x", "", "")
+	s := brief(defaultConfig(), task(StatusInProgress), "tj/x", "/w/x", "", "")
 	for _, want := range []string{"QUESTION: <question> Recommendation: <n> — <why>", "OPTIONS:", "NEEDS_ME ANSWERED:", "Free text still works"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("brief lacks %q:\n%s", want, s)
@@ -514,7 +513,7 @@ func TestParseFreeTextNeedsMeQuestion(t *testing.T) {
 		"already answered":  "Should we ship?\nNEEDS_ME ANSWERED: free text to Should we ship? [abcd1234] by TJ via tap (device iphone181): yes",
 		"not prompted tail": "Should we ship?\nNEEDS_ME ANSWERED: free text to Should we ship? [abcd1234] by TJ via tap (device iphone181): yes\nthe tap answer above was recorded but the worker was not prompted (no worker is running); prompt it with the answer",
 		"auto resumed":      "Should we ship?\nauto: agent resumed after needs_me",
-		"bookkeeping only":  "PR: https://github.com/example/repo/pull/1\nAUTO: [worker L4 C2] pushed",
+		"bookkeeping only":  "PR: https://github.com/example/repo/pull/1\nAUTO: [worker] pushed",
 		"class only":        "CLASS: 7 — prod",
 	} {
 		if q, ok := parseTappableNeedsMeQuestion(notes); ok {
@@ -849,7 +848,7 @@ func TestTapFreeTextStaleGuardsAndRunExclusion(t *testing.T) {
 	}
 }
 
-func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
+func TestAnswerNeedsMeByStopLines(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 
 	makeEnv := func(b *Task, agentStatus string, lvl int, why string) (promptEnv, *[]string, *[]string) {
@@ -881,15 +880,12 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 				told = append(told, text)
 				return nil
 			},
-			level: func(id string) (int, string) {
-				return lvl, why
-			},
 		}
 		env.commitAnswer = fixtureAnswerWriter(env)
 		return env, &notes, &told
 	}
 
-	// Happy path: structured C3 question answered autonomously at L5 by inbox-runner.
+	// Happy path: a routine structured question answered by inbox-runner.
 	b := Task{
 		ID:     "task-auto-1",
 		Status: StatusNeedsMe,
@@ -900,15 +896,15 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 		t.Fatal("question did not parse")
 	}
 	env, notes, told := makeEnv(&b, "idle", 5, "")
-	msg, err := answerNeedsMeBy(env, b.ID, "1", "", q.Hash, "inbox-runner", "cli", "verified 0 unique diff against main", 3)
+	msg, err := answerNeedsMeBy(env, b.ID, "1", "", q.Hash, "inbox-runner", "cli", "verified 0 unique diff against main")
 	if err != nil {
 		t.Fatalf("autonomous answer failed: %v", err)
 	}
-	if !strings.Contains(msg, "inbox-runner L5 C3") || b.Status != StatusInProgress {
+	if !strings.Contains(msg, "answered task-auto-1") || b.Status != StatusInProgress {
 		t.Fatalf("unexpected result: msg=%q status=%s", msg, b.Status)
 	}
 	if len(*notes) != 1 || !strings.Contains((*notes)[0], "NEEDS_ME ANSWERED: 1 Close superseded PR and task") ||
-		!strings.Contains((*notes)[0], "AUTO: [inbox-runner L5 C3] answered") ||
+		!strings.Contains((*notes)[0], "AUTO: [inbox-runner] answered") ||
 		!strings.Contains((*notes)[0], "verified 0 unique diff against main") {
 		t.Fatalf("unexpected notes: %q", *notes)
 	}
@@ -944,24 +940,14 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 			choice: tapChoiceFreeText, lvl: 5, class: 3, want: "enumerated option",
 		},
 		{
-			name:   "missing class line",
-			notes:  "QUESTION: Pick one? Recommendation: 1 — first.\nOPTIONS:\n1. First\n2. Second",
-			choice: "1", lvl: 5, class: 3, want: "no CLASS line",
+			name:   "declared stop line",
+			notes:  "QUESTION: Delete the bucket? Recommendation: 1 — ok.\nOPTIONS:\n1. Delete\n2. Keep\nSTOP: production delete",
+			choice: "1", lvl: 5, class: 3, want: "production delete needs",
 		},
 		{
-			name:   "never lower below worker class",
-			notes:  "QUESTION: Apply sandbox? Recommendation: 1 — clean.\nOPTIONS:\n1. Apply\n2. Hold\nCLASS: 6 — sandbox apply",
-			choice: "1", lvl: 5, class: 3, want: "class 6",
-		},
-		{
-			name:   "class 8 human only",
+			name:   "legacy class 8",
 			notes:  "QUESTION: Delete prod resource? Recommendation: 1 — ok.\nOPTIONS:\n1. Delete\n2. Keep\nCLASS: 8 — prod delete",
-			choice: "1", lvl: 9, class: 8, want: "standing autonomy max 7",
-		},
-		{
-			name:   "missing --class flag",
-			notes:  "QUESTION: Pick one? Recommendation: 1 — first.\nOPTIONS:\n1. First\n2. Second\nCLASS: 3 — routine",
-			choice: "1", lvl: 5, class: -1, want: "--class 0-9",
+			choice: "1", lvl: 9, class: 8, want: "8 — prod delete needs",
 		},
 	}
 	for _, tc := range refusals {
@@ -973,7 +959,7 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 				hash = rq.Hash
 			}
 			renv, rnotes, rtold := makeEnv(&rb, "idle", tc.lvl, "")
-			_, err := answerNeedsMeBy(renv, rb.ID, tc.choice, "", hash, "coordinator", "cli", "reason", tc.class)
+			_, err := answerNeedsMeBy(renv, rb.ID, tc.choice, "", hash, "coordinator", "cli", "reason")
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want substring %q", err, tc.want)
 			}

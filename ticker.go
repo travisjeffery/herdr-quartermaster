@@ -501,10 +501,9 @@ func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Task, map
 			}
 		}
 	}
-	auto := loadAutonomySnapshot(time.Now())
 	threads := make([]Thread, 0, len(active))
 	for _, b := range active {
-		th := threadForAtRaw(t.cfg, *st, b, byName, now, auto)
+		th := threadForAtRaw(t.cfg, *st, b, byName, now)
 		th.OpenChildren = children[b.ID]
 		th.AgentUnknown = !agentsComplete && th.Agent == nil
 		threads = append(threads, th.derive())
@@ -519,12 +518,12 @@ func threadFor(cfg Config, st TickerState, b Task, byName map[string]Agent) Thre
 }
 
 func threadForAt(cfg Config, st TickerState, b Task, byName map[string]Agent, now time.Time) Thread {
-	return threadForAtRaw(cfg, st, b, byName, now, loadAutonomySnapshot(time.Now())).derive()
+	return threadForAtRaw(cfg, st, b, byName, now).derive()
 }
 
-func threadForAtRaw(cfg Config, st TickerState, b Task, byName map[string]Agent, now time.Time, auto autonomySnapshot) Thread {
+func threadForAtRaw(cfg Config, st TickerState, b Task, byName map[string]Agent, now time.Time) Thread {
 	th := Thread{Task: b, Linear: cfg.linearKey(b)}
-	th.Level = auto.taskMark(cfg, b)
+	th.Profile, _ = cfg.taskProfile(b)
 	if a, ok := byName[agentName(b.ID)]; ok {
 		th.Agent = &a
 	}
@@ -542,7 +541,7 @@ func threadForAtRaw(cfg Config, st TickerState, b Task, byName map[string]Agent,
 					pr.Gate, pr.DetailsFresh = nil, false
 				}
 			}
-			policy := tickerMergePolicyWithAutonomy(cfg, b, pr, auto)
+			policy := tickerMergePolicy(cfg, b, pr)
 			pr.Policy = &policy
 			th.PR = &pr
 			th.Checks = summarizeChecksWith(pr.Checks, cfg.IgnoreChecks)
@@ -553,16 +552,6 @@ func threadForAtRaw(cfg Config, st TickerState, b Task, byName map[string]Agent,
 		th.Runs = st.Runs[b.ID]
 	}
 	return restoreThreadEvidence(th, st.Threads[b.ID])
-}
-
-func tickerMergePolicyWithAutonomy(cfg Config, b Task, pr PR, auto autonomySnapshot) MergePolicy {
-	class, err := cfg.actionClass(b, "merge", "", "")
-	if m := prURL.FindStringSubmatch(pr.URL); m != nil {
-		_, name, _ := strings.Cut(m[1], "/")
-		class = max(class, cfg.Autonomy.MergeClass[name])
-	}
-	level, _ := auto.taskLevel(cfg, b)
-	return mergeTaskPolicy(cfg, b, pr, err == nil && level >= class)
 }
 
 func (t Ticker) refreshPRs(st *TickerState, active []Task) (map[string]PR, map[string]PR) {
@@ -1109,16 +1098,6 @@ func (t Ticker) once(st *TickerState) error {
 	for _, th := range threads {
 		needsMe[agentName(th.Task.ID)] = th.Task.Status == StatusNeedsMe
 	}
-	events, err := expireLeases(t.cfg, liveAutonomyEnv(t.cfg, t.herdr), now)
-	if err != nil {
-		t.log.Printf("autonomy leases: %v", err)
-	}
-	for _, e := range events {
-		t.log.Printf("%s: %s", orDash(e.Task), e.Summary)
-		if err := writeEvent(e); err != nil {
-			t.log.Printf("inbox: %v", err)
-		}
-	}
 	relaunch := t.launchMismatch(threads)
 	// Remove departed workers' notices before delivery, not just at the end
 	// of this pass when leftActive clears their sidebar rows.
@@ -1417,14 +1396,12 @@ func (t Ticker) reconcileNotify(threads []Thread, milestones []desktopMilestone,
 	}
 }
 
-// launchMismatch is the ready workers, by agent name, whose launch mode no
-// longer matches their level: started with their kind's bypass args below 9,
-// or without them at 9 (docs/design/autonomy-dial.md, D8). The ticker lists
+// launchMismatch is the ready workers, by agent name, still running with
+// their kind's permission-bypass args. Workers never launch that way now,
+// so this only tidies up workers started before the change. The ticker lists
 // only this machine's agents, and remote workers never start with bypass.
 func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 	out := map[string]bool{}
-	var auto autonomySnapshot
-	haveAuto := false
 	for _, th := range threads {
 		a := th.Agent
 		// A needs_me worker waits on the operator, and typing /exit into it would read as
@@ -1442,12 +1419,7 @@ func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 			t.log.Printf("launch mode of %s: %v", th.Task.ID, err)
 			continue
 		}
-		if !haveAuto {
-			auto = loadAutonomySnapshot(time.Now())
-			haveAuto = true
-		}
-		lvl, _ := auto.taskLevel(t.cfg, th.Task)
-		if launchedWith(argv, args) != (lvl == 9) {
+		if launchedWith(argv, args) {
 			out[a.Name] = true
 		}
 	}
@@ -1467,9 +1439,9 @@ func launchedWith(argv [][]string, args []string) bool {
 	return false
 }
 
-// relaunch restarts a worker whose launch mode no longer matches its level,
+// relaunch restarts a worker still running with permission-bypass args,
 // in two passes: once it has been idle a while it is asked to exit, and on a
-// later pass, its agent gone, it is resumed with the right args, keeping the
+// later pass, its agent gone, it is resumed without them, keeping the
 // conversation.
 func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
 	id := th.Task.ID
@@ -1477,12 +1449,8 @@ func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
 	case th.Agent == nil && snap.Relaunch:
 		snap.Relaunch = false
 		mode := "without"
-		if t.cfg.launchBypass(th.Task, localHost) {
-			mode = "with"
-		}
-		// The relaunch carries out a level change already made, so a lowered
-		// level must not block it. Pin to Herdr: relaunch only exits Herdr
-		// workers to toggle bypass_args, which pi-rpc never applies and must
+		// Pin to Herdr: relaunch only exits Herdr workers to drop
+		// bypass_args, which pi-rpc never applies and must
 		// not implicitly migrate from a legacy pane.
 		if _, err := resumeWithBackend(t.cfg, t.herdr, []string{id}, "", "herdr", t.cfg.operatorName()); err != nil {
 			t.log.Printf("relaunch %s: %v", id, err)
@@ -1490,7 +1458,7 @@ func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
 			return
 		}
 		t.log.Printf("relaunched %s %s bypass args", id, mode)
-		_ = t.tasks.Note(id, "quartermaster relaunched the worker "+mode+" its kind's bypass args, to match its autonomy level")
+		_ = t.tasks.Note(id, "quartermaster relaunched the worker "+mode+" its kind's bypass args")
 	case due && th.Agent != nil && th.Agent.Backend != rpcBackend && deliverable(*snap, now, t.cfg.idle()):
 		if err := t.herdr.Prompt(th.Agent.PaneID, "/exit"); err != nil {
 			t.log.Printf("relaunch %s: exit: %v", id, err)
@@ -1599,7 +1567,7 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 			}
 		} else {
 			wt, _, werr := linkedWorktree(t.cfg, t.herdr, b)
-			if lvl, _ := t.cfg.taskLevel(b, autonomyStopped()); werr == nil && wt == nil {
+			if werr == nil && wt == nil {
 				summary += "; its worktree is already removed"
 			} else if reapPending || (hasAgent && a.Focused) {
 				// The finished pane is still inside its reap grace (or
@@ -1609,7 +1577,7 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 				// closes only the pane and preserves the worktree, so
 				// leave removal to an explicit resolve.
 				summary += fmt.Sprintf("; its pane closes after the reap grace; run `quartermaster resolve %s` to remove its worktree", id)
-			} else if lvl >= classHousekeeping && prev.PRState == "MERGED" && (!hasAgent || agentReady(&a)) {
+			} else if !breakerTripped(id) && prev.PRState == "MERGED" && (!hasAgent || agentReady(&a)) {
 				if res, err := resolve(t.cfg, t.herdr, id, false); err != nil {
 					summary += "; auto-resolve failed: " + err.Error()
 				} else {
@@ -1702,8 +1670,8 @@ func (t Ticker) checkSchedules(allTasks []Task, now time.Time) {
 			t.log.Printf("schedule %s dispatched %s", r.Name, r.TaskID)
 		case scheduleOutcomeSkippedActive:
 			t.log.Printf("schedule %s skipped (active %s)", r.Name, r.ActiveTask)
-		case scheduleOutcomeAutonomyDenied:
-			t.log.Printf("schedule %s created %s (auto_dispatch denied: %s)", r.Name, r.TaskID, r.Reason)
+		case scheduleOutcomeHeld:
+			t.log.Printf("schedule %s created %s (auto_dispatch held: %s)", r.Name, r.TaskID, r.Reason)
 		case scheduleOutcomeError:
 			t.log.Printf("schedule %s error: %s", r.Name, r.Error)
 		}

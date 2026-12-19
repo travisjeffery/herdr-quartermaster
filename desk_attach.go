@@ -155,7 +155,7 @@ func deskAttachCmd(env commandEnv, args []string) error {
 	}
 	if layer2Caller(getenv) {
 		op := env.Cfg.operatorName()
-		return fmt.Errorf("%w: `quartermaster desk attach` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the task's autonomy level decides, and leave a step above it on its task as needs_me for %s",
+		return fmt.Errorf("%w: `quartermaster desk attach` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) a stop line stays on its task as needs_me for %s",
 			errLayer2Operator, op, layerEnv, layerExec, op)
 	}
 
@@ -256,7 +256,7 @@ func runDeskAttach(cfg Config, opts deskAttachOpts) error {
 	}
 	if layer2Caller(getenv) {
 		op := cfg.operatorName()
-		return fmt.Errorf("%w: `quartermaster desk attach` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the task's autonomy level decides, and leave a step above it on its task as needs_me for %s",
+		return fmt.Errorf("%w: `quartermaster desk attach` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) a stop line stays on its task as needs_me for %s",
 			errLayer2Operator, op, layerEnv, layerExec, op)
 	}
 	resolvedKeybinds, err := resolveDeskAttachKeybinds(cfg.Desk.Keybinds, opts.Keybinds)

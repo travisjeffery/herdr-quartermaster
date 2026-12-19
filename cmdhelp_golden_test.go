@@ -14,7 +14,7 @@ import (
 // Moving a command out of main.go must leave every one byte for byte the
 // same (testdata/help/commands.golden).
 var cmdUsageProbes = [][]string{
-	{"action", "-h"}, {"answer", "-h"}, {"autonomy", "-h"}, {"board", "-h"}, {"catchup", "-h"},
+	{"action", "-h"}, {"answer", "-h"}, {"breaker", "-h"}, {"board", "-h"}, {"catchup", "-h"},
 	{"close", "-h"}, {"configure", "-h"}, {"context", "-h"}, {"coordinator", "-h"}, {"desk", "-h"},
 	{"digest", "-h"}, {"dispatch", "-h"}, {"executor", "-h"}, {"focus", "-h"}, {"headless", "-h"},
 	{"host", "-h"}, {"inbox", "-h"}, {"memory", "-h"}, {"plan", "-h"}, {"prompt", "-h"},

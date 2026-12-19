@@ -41,8 +41,8 @@ func goalMarkedQuestionText(q NeedsMeQuestion) string {
 		}
 		lines = append(lines, line)
 	}
-	if q.Class != "" {
-		lines = append(lines, "Class: "+q.Class)
+	if why := q.stopReason(); why != "" {
+		lines = append(lines, "Stop line: "+why)
 	}
 	return strings.Join(lines, "\n")
 }

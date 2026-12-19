@@ -8,7 +8,6 @@ import vm from 'node:vm';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const markdownSource = fs.readFileSync(path.join(__dirname, 'markdown.js'), 'utf8');
 const taskLinksSource = fs.readFileSync(path.join(__dirname, 'task_links.js'), 'utf8');
-const autonomyMenuSource = fs.readFileSync(path.join(__dirname, 'autonomy_menu.js'), 'utf8');
 const triageActionsSource = fs.readFileSync(path.join(__dirname, 'triage_actions.js'), 'utf8');
 
 class MockTextNode {

@@ -226,14 +226,17 @@ func (x *executor) record(digest string, p Plan, e planEvent) error {
 
 // end records how a plan ended or stopped and, when it stopped for the operator, puts
 // the task to needs_me with the question.
-func (x *executor) end(digest string, p Plan, class int, kind, why string) (string, error) {
-	err := x.record(digest, p, planEvent{Kind: kind, Class: class, Why: why})
+func (x *executor) end(digest string, p Plan, kind, why string) (string, error) {
+	err := x.record(digest, p, planEvent{Kind: kind, Class: -1, Level: -1, Why: why})
 	if kind == planDone || kind == planFailed {
 		x.cleanupPlan(p)
 	}
 	if kind == planNeedsMe || kind == planExpired {
 		op := x.cfg.operatorName()
-		note := fmt.Sprintf("EXEC: plan %s stopped: %s. To go on: quartermaster plan approve %s --by %s, then quartermaster plan resume %s\nCLASS: %d — plan %s", short(digest), why, digest, op, digest, class, short(digest))
+		note := fmt.Sprintf("EXEC: plan %s stopped: %s. To go on: quartermaster plan approve %s --by %s, then quartermaster plan resume %s", short(digest), why, digest, op, digest)
+		if stop := x.cfg.planStop(p); stop != "" {
+			note += "\nCRITICAL: this plan needs your approval before it runs\nSTOP: " + stop
+		}
 		if nerr := x.needsMe(p.Task, note); nerr != nil {
 			err = errors.Join(err, fmt.Errorf("needs_me on %s: %w", p.Task, nerr))
 		}
@@ -243,10 +246,11 @@ func (x *executor) end(digest string, p Plan, class int, kind, why string) (stri
 }
 
 // recheck is what stops plan p before its next step, "" if nothing does: a
-// closed task; no live approval; and for the dial's approval, a level now
-// below the plan's class or a spent budget. The operator's approval stands above the
-// level until it expires.
-func (x *executor) recheck(p Plan, digest string, class int) (kind, why string) {
+// closed task, no live approval, and — for an automated approval, including
+// one the dial gave — a step that now crosses a stop line or a tripped
+// circuit breaker. The operator's approval stands until it expires, because
+// approving a digest is the explicit word a stop line asks for.
+func (x *executor) recheck(p Plan, digest string) (kind, why string) {
 	now := x.now()
 	b, err := x.show(p.Task)
 	if err != nil {
@@ -266,18 +270,11 @@ func (x *executor) recheck(p Plan, digest string, class int) (kind, why string) 
 	if x.cfg.isOperator(a.By) {
 		return "", ""
 	}
-	if lvl, capped := x.cfg.taskLevel(b, autonomyStopped()); class > lvl {
-		if capped != "" {
-			capped = ", capped by " + capped
-		}
-		return planNeedsMe, fmt.Sprintf("class %d is above %s's level %d now%s", class, b.ID, lvl, capped)
+	if stop := x.cfg.planStop(p); stop != "" {
+		return planNeedsMe, "a stop line: " + stop
 	}
-	recs, err := readJournal(now.Add(-budgetWindow))
-	if err != nil {
-		return planNeedsMe, "journal: " + err.Error()
-	}
-	if spent := budgetSpent(x.cfg.Autonomy.Budget, recs, b.ID, class, ""); spent != "" {
-		return planNeedsMe, spent
+	if br, tripped := breakerFor(b.ID); tripped {
+		return planNeedsMe, "the circuit breaker has tripped (" + br.Reason + ")"
 	}
 	return "", ""
 }
@@ -303,14 +300,8 @@ func (x *executor) execPlan(ctx context.Context, digest string) (string, error) 
 	if e, ok := lastRun(events); ok && (e.Kind == planDone || e.Kind == planFailed) {
 		return e.Kind, nil
 	}
-	b, err := x.show(p.Task)
-	if err != nil {
+	if _, err := x.show(p.Task); err != nil {
 		return "", err
-	}
-	class := 0
-	for _, s := range p.Steps {
-		c, _ := x.cfg.stepClass(b, s)
-		class = max(class, c)
 	}
 	// Every step needs a runner before the first one runs, so a plan never
 	// stops halfway for want of one.
@@ -322,25 +313,25 @@ func (x *executor) execPlan(ctx context.Context, digest string) (string, error) 
 			continue
 		}
 		if _, started := lastRun(events); !started {
-			return x.end(digest, p, class, planFailed, fmt.Sprintf("step %d: the executor can't run %s yet", i+1, s.Op))
+			return x.end(digest, p, planFailed, fmt.Sprintf("step %d: the executor can't run %s yet", i+1, s.Op))
 		}
-		return x.end(digest, p, class, planNeedsMe, fmt.Sprintf("step %d: no runner for %s to carry it on", i+1, s.Op))
+		return x.end(digest, p, planNeedsMe, fmt.Sprintf("step %d: no runner for %s to carry it on", i+1, s.Op))
 	}
 	for i, s := range p.Steps {
-		kind, err := x.runStep(ctx, digest, p, class, i+1, s, x.runners[s.Op])
+		kind, err := x.runStep(ctx, digest, p, i+1, s, x.runners[s.Op])
 		if kind != "" || err != nil {
 			return kind, err
 		}
 	}
-	return x.end(digest, p, class, planDone, "")
+	return x.end(digest, p, planDone, "")
 }
 
 // runStep takes step n to ok, returning "" and nil, or ends the plan and
 // returns how. A ctx that ends mid-step leaves it pending and returns "".
-func (x *executor) runStep(ctx context.Context, digest string, p Plan, class, n int, s Step, r opRunner) (string, error) {
+func (x *executor) runStep(ctx context.Context, digest string, p Plan, n int, s Step, r opRunner) (string, error) {
 	tag := stepTag(digest, n)
 	outcome := func(attempt int, result, evidence string) error {
-		return x.record(digest, p, planEvent{Kind: planOutcome, Class: class, Step: n, Attempt: attempt, Result: result, Evidence: evidence})
+		return x.record(digest, p, planEvent{Kind: planOutcome, Class: -1, Level: -1, Step: n, Attempt: attempt, Result: result, Evidence: evidence})
 	}
 	for {
 		if ctx.Err() != nil {
@@ -355,32 +346,32 @@ func (x *executor) runStep(ctx context.Context, digest string, p Plan, class, n 
 		case resultOK:
 			return "", nil
 		case resultFailed:
-			return x.end(digest, p, class, planFailed, fmt.Sprintf("step %d failed", n))
+			return x.end(digest, p, planFailed, fmt.Sprintf("step %d failed", n))
 		case "pending":
 			// It may have happened: ask the provider before anything else.
 			happened, known, evidence, err := r.probe(ctx, s, tag)
 			switch {
 			case err != nil:
-				return x.end(digest, p, class, planNeedsMe, fmt.Sprintf("step %d: probe: %v", n, err))
+				return x.end(digest, p, planNeedsMe, fmt.Sprintf("step %d: probe: %v", n, err))
 			case !known:
-				return x.end(digest, p, class, planNeedsMe, fmt.Sprintf("step %d may have happened and its probe can't tell", n))
+				return x.end(digest, p, planNeedsMe, fmt.Sprintf("step %d may have happened and its probe can't tell", n))
 			case happened:
 				if err := outcome(attempts, resultOK, "probe: "+evidence); err != nil {
 					return "", err
 				}
 				return "", nil
 			case !r.retrySafe():
-				return x.end(digest, p, class, planNeedsMe, fmt.Sprintf("step %d didn't happen and %s isn't retry-safe", n, s.Op))
+				return x.end(digest, p, planNeedsMe, fmt.Sprintf("step %d didn't happen and %s isn't retry-safe", n, s.Op))
 			case attempts >= maxAttempts:
-				return x.end(digest, p, class, planNeedsMe, fmt.Sprintf("step %d didn't happen after %d attempts", n, attempts))
+				return x.end(digest, p, planNeedsMe, fmt.Sprintf("step %d didn't happen after %d attempts", n, attempts))
 			}
 			x.sleep(ctx, backoff(attempts))
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
 		}
-		if kind, why := x.recheck(p, digest, class); kind != "" {
-			return x.end(digest, p, class, kind, fmt.Sprintf("before step %d: %s", n, why))
+		if kind, why := x.recheck(p, digest); kind != "" {
+			return x.end(digest, p, kind, fmt.Sprintf("before step %d: %s", n, why))
 		}
 		if m, ok := r.(mergeRunner); ok {
 			m.policy = func(pr PR) MergePolicy {
@@ -390,7 +381,7 @@ func (x *executor) runStep(ctx context.Context, digest string, p Plan, class, n 
 				}
 				// recheck above established live digest authorization. Recheck
 				// again at the mutation boundary, independently of GitHub.
-				kind, why := x.recheck(p, digest, class)
+				kind, why := x.recheck(p, digest)
 				if kind != "" {
 					return MergePolicy{Reason: why}
 				}
@@ -408,12 +399,12 @@ func (x *executor) runStep(ctx context.Context, digest string, p Plan, class, n 
 		}
 		if err := r.pre(ctx, s); err != nil {
 			if errors.Is(err, errStale) || errors.Is(err, errUnmet) {
-				return x.end(digest, p, class, planFailed, fmt.Sprintf("step %d: %v", n, err))
+				return x.end(digest, p, planFailed, fmt.Sprintf("step %d: %v", n, err))
 			}
-			return x.end(digest, p, class, planNeedsMe, fmt.Sprintf("step %d: preconditions: %v", n, err))
+			return x.end(digest, p, planNeedsMe, fmt.Sprintf("step %d: preconditions: %v", n, err))
 		}
 		attempt := attempts + 1
-		if err := x.record(digest, p, planEvent{Kind: planIntent, Class: class, Step: n, Attempt: attempt}); err != nil {
+		if err := x.record(digest, p, planEvent{Kind: planIntent, Class: -1, Level: -1, Step: n, Attempt: attempt}); err != nil {
 			// No intent on disk, so no effect: stop before acting.
 			return "", err
 		}
@@ -436,7 +427,7 @@ func (x *executor) runStep(ctx context.Context, digest string, p Plan, class, n 
 			if oerr := outcome(attempt, resultFailed, err.Error()); oerr != nil {
 				return "", oerr
 			}
-			return x.end(digest, p, class, planFailed, fmt.Sprintf("step %d: %v", n, err))
+			return x.end(digest, p, planFailed, fmt.Sprintf("step %d: %v", n, err))
 		}
 	}
 }
@@ -500,7 +491,7 @@ type execRequest struct {
 type execResponse struct {
 	Digest string `json:"digest,omitempty"`
 	// State is the plan's end (done, failed, needs_me, expired), waiting when
-	// the dial didn't approve it, ok for a control request, error.
+	// a stop line left it unapproved, ok for a control request, error.
 	State  string `json:"state"`
 	Why    string `json:"why,omitempty"`
 	Output string `json:"output,omitempty"`
@@ -732,7 +723,7 @@ func (x *executor) submit(ctx context.Context, task string, raw json.RawMessage)
 		return fail(err)
 	}
 	// An apply is previewed here, from a clean checkout, before it is
-	// checked: its class comes from that preview.
+	// checked: the stop-line verdict comes from that preview.
 	if p, err = x.prepare(ctx, p); err != nil {
 		return fail(err)
 	}
@@ -747,7 +738,7 @@ func (x *executor) submit(ctx context.Context, task string, raw json.RawMessage)
 	var out strings.Builder
 	if _, ok := liveApproval(events, x.now()); !ok {
 		if err := checkPlanFor(x.cfg, x.show, p, x.now(), &out); err != nil {
-			if errors.Is(err, errNotAutonomous) {
+			if errors.Is(err, errPlanWaiting) {
 				return execResponse{Digest: digest, State: "waiting", Why: err.Error(), Output: out.String()}
 			}
 			return fail(err)

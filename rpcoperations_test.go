@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func emitOperationEvent(t *testing.T, s *rpcSupervisor, event any) {
@@ -127,30 +128,26 @@ func TestRPCForkRechecksUnderLeasesBeforeIntent(t *testing.T) {
 	}
 }
 
-func TestRPCOperationAutonomyAndAllowlist(t *testing.T) {
+func TestRPCOperationBreakerAndAllowlist(t *testing.T) {
 	f := newForkFixture(t)
-	f.cfg.Autonomy = AutonomyConfig{Level: 2, Max: 7}
 	source, _ := json.Marshal([]Task{f.source})
 	dest, _ := json.Marshal([]Task{f.dest})
 	script := "#!/bin/sh\nif [ \"$1\" != show ]; then exit 21; fi\ncase \"$2\" in source) printf '%s\\n' " + shellQuote(string(source)) + ";; child) printf '%s\\n' " + shellQuote(string(dest)) + ";; *) exit 22;; esac\n"
 	if err := os.WriteFile(filepath.Join(stateDir(), "bin", "tasks-stub"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, action := range []string{"steer", "fork"} {
-		class, err := f.cfg.actionClass(f.source, action, "", "")
-		if err != nil || class != 3 {
-			t.Fatal(action, class, err)
-		}
+	if err := tripBreaker(f.source.ID, "repeated rpc failures", time.Now()); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := rpcSteerCmd(f.cfg, f.source.ID, "id", "direction", "worker"); !errors.Is(err, errNotAutonomous) {
+	if _, err := rpcSteerCmd(f.cfg, f.source.ID, "id", "direction", "worker"); !errors.Is(err, errBreaker) {
 		t.Fatal("steer not gated", err)
 	}
 	var out bytes.Buffer
-	if err := rpcForkCmd(f.cfg, []string{"fork", f.source.ID, f.dest.ID, "checkpoint"}, "worker", &out); !errors.Is(err, errNotAutonomous) {
+	if err := rpcForkCmd(f.cfg, []string{"fork", f.source.ID, f.dest.ID, "checkpoint"}, "worker", &out); !errors.Is(err, errBreaker) {
 		t.Fatal("fork not gated", err)
 	}
 	if rpcExists(f.dest.ID) {
-		t.Fatal("autonomy refusal wrote reservation")
+		t.Fatal("breaker refusal wrote reservation")
 	}
 	s := &rpcSupervisor{}
 	for _, op := range []string{"fork", "clone", "switch_session", "new_session", "bash", "set_model", "extension_ui_response"} {

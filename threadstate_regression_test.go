@@ -80,7 +80,7 @@ func TestUnrelatedNoteDoesNotRenotifyWaitingThread(t *testing.T) {
 	b.Notes = "Question: which option?"
 	th := thread(b, agent("idle", 1), nil)
 	prev := snapshot(th, Snapshot{}, t0)
-	for _, note := range []string{"coordinator checked the worktree", "AUTO: [worker L4 C2] verified tests"} {
+	for _, note := range []string{"coordinator checked the worktree", "AUTO: [worker] verified tests"} {
 		th.Task.Notes += "\n" + note
 		if out := transition(th, prev, false, t0); out.Notify || len(out.Events) != 0 {
 			t.Fatalf("unrelated note re-notified: %+v", out)

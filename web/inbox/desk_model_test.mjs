@@ -18,16 +18,14 @@ function load() {
   return Object.fromEntries(Object.entries(window.qmDeskModel).map(([k, fn]) => [k, typeof fn !== 'function' || raw.has(k) ? fn : (...args) => plain(fn(...args))]));
 }
 
-const catalog = { global_level: 5, config_max: 7, default_leases: { 8: '4h', 9: '1h' } };
-const aboveLevel = { effective_level: 3, blocked_reason: 'above_level', can_resume_wait: true, unblock_level: 4, resume_class: 4, blocked_summary: 'C4 step above L3' };
-const decide = { task: 't-a', title: 'Merge the fix?', kind: 'decide', class: 4, recommendation: 2, hash: 'h1', choices: [{ number: '1', label: 'Hold', path: '/tap/a1' }, { number: '2', label: 'Merge now', path: '/tap/a2', recommended: true }] };
+const decide = { task: 't-a', title: 'Merge the fix?', kind: 'decide', recommendation: 2, hash: 'h1', choices: [{ number: '1', label: 'Hold', path: '/tap/a1' }, { number: '2', label: 'Merge now', path: '/tap/a2', recommended: true }] };
 const snap = {
-  autonomy: catalog,
+  breakers: [{ task: 't-paused' }],
   catchup: {
     actions: [
       decide,
-      { task: 't-b', kind: 'critical', class: 8, recommendation: 1, hash: 'h2', choices: [{ number: '1', label: 'Go', path: '/tap/b1', recommended: true }] },
-      { task: 't-c', kind: 'merge', class: 4, pr_number: 9 },
+      { task: 't-b', kind: 'critical', stop: 'money', recommendation: 1, hash: 'h2', choices: [{ number: '1', label: 'Go', path: '/tap/b1', recommended: true }] },
+      { task: 't-c', kind: 'merge', pr_number: 9 },
       { kind: 'decide' },
     ],
     running: [
@@ -41,18 +39,17 @@ const snap = {
     ],
     // The prose arrays stay in the snapshot for other readers; the page
     // reads only the structured ones.
-    decided: ['t-a C4: AUTO: merged PR #7', 't-w C?: AUTO: pushed'],
+    decided: ['t-a: AUTO: merged PR #7', 't-w: AUTO: pushed'],
     changes: ['needs you: t-w opened PR #3'],
     decided_items: [
-      { task: 't-a', kind: 'auto', class: 4, text: 'merged PR #7' },
-      { task: 't-w', kind: 'auto', class: -1, text: 'pushed' },
-      { id: 'dec-0123456789ab', task: 't-q', kind: 'decide', class: 3, answer: '2 Ship it', by: 'tj', via: 'tap phone', at: '2026-01-01T00:00:05Z', text: '2 Ship it' },
+      { task: 't-a', kind: 'auto', text: 'merged PR #7' },
+      { task: 't-w', kind: 'auto', text: 'pushed' },
+      { id: 'dec-0123456789ab', task: 't-q', kind: 'decide', answer: '2 Ship it', by: 'tj', via: 'tap phone', at: '2026-01-01T00:00:05Z', text: '2 Ship it' },
     ],
-    changed_items: [{ task: 't-w', kind: 'needs_you', class: -1, text: 't-w opened PR #3' }],
+    changed_items: [{ task: 't-w', kind: 'needs_you', text: 't-w opened PR #3' }],
     parked_count: 2,
   },
-  questions: [{ bead: 't-a', autonomy: aboveLevel }],
-  fleet: [{ bead: 't-w', pr_number: 3, agent_kind: 'claude', age: '2h', autonomy: { mark: 'L5' } }],
+  fleet: [{ bead: 't-w', pr_number: 3, agent_kind: 'claude', age: '2h', profile: 'own' }],
 };
 
 test('queue keeps server order, drops task-less items, moves skipped items last and hides answered ones', () => {
@@ -69,37 +66,17 @@ test('an item keeps its identity when its signed paths are reminted', () => {
   assert.equal(m.actionID(decide), m.actionID(reminted));
 });
 
-test('delegate is offered only for an above-level wait with a recommendation', () => {
+test('the default verb is the recommendation, and a stop line is never pre-armed', () => {
   const m = load();
-  assert.deepEqual(m.delegatePlan(decide, aboveLevel, catalog), { level: 4, lease: '' });
-  assert.equal(m.delegatePlan(snap.catchup.actions[1], aboveLevel, catalog), null, 'critical stays with the human');
-  assert.equal(m.delegatePlan(snap.catchup.actions[2], aboveLevel, catalog), null, 'a ready PR is not a wait to resume');
-  assert.equal(m.delegatePlan({ ...decide, recommendation: 0 }, aboveLevel, catalog), null);
-  assert.equal(m.delegatePlan(decide, { ...aboveLevel, can_resume_wait: false }, catalog), null);
-  assert.equal(m.delegatePlan(decide, { ...aboveLevel, blocked_reason: 'critical' }, catalog), null);
-  assert.equal(m.delegatePlan(decide, { ...aboveLevel, effective_level: 4 }, catalog), null, 'already covered');
-  assert.deepEqual(m.delegatePlan(decide, { ...aboveLevel, unblock_level: 8, resume_class: 8 }, catalog), { level: 8, lease: '4h' });
-  // A global stop caps every standing level at 2: raising cannot clear a C4 wait.
-  assert.equal(m.delegatePlan(decide, aboveLevel, { ...catalog, stopped: true }), null);
-});
-
-test('the default verb hands the call back where the server allows it, inside the standing ceiling', () => {
-  const m = load();
-  assert.deepEqual(m.defaultVerb(decide, aboveLevel, catalog), { verb: 'delegate', level: 4, lease: '' });
-  // No resumable wait: the recommendation is the default, a one-off answer.
-  assert.deepEqual(m.defaultVerb(decide, null, catalog), { verb: 'choose', choice: '2' });
-  // A lease-range grant is never the default; the recommendation is.
-  assert.deepEqual(m.defaultVerb(decide, { ...aboveLevel, unblock_level: 8, resume_class: 8 }, catalog), { verb: 'choose', choice: '2' });
-  // Above the operator's own ceiling: same.
-  assert.deepEqual(m.defaultVerb(decide, { ...aboveLevel, unblock_level: 6, resume_class: 6 }, { ...catalog, config_max: 5 }), { verb: 'choose', choice: '2' });
-  // CRITICAL and RUN are never pre-armed.
-  assert.equal(m.defaultVerb(snap.catchup.actions[1], aboveLevel, catalog), null);
-  assert.equal(m.defaultVerb({ task: 't-r', kind: 'run', command: 'gh auth login' }, null, catalog), null);
-  assert.deepEqual(m.defaultVerb(snap.catchup.actions[2], null, catalog), { verb: 'merge' });
-  assert.deepEqual(m.defaultVerb({ task: 't-d', kind: 'result', result_id: 'dlg-1' }, null, catalog), { verb: 'ack' });
-  assert.deepEqual(m.defaultVerb({ task: 't-p', kind: 'plan', class: 5, path: '/desk/plan/abc' }, null, catalog), { verb: 'choose', choice: 'approve' });
-  assert.equal(m.defaultVerb({ task: 't-p', kind: 'plan', class: 8, path: '/desk/plan/abc' }, null, catalog), null);
-  assert.equal(m.defaultVerb({ task: 't-q', kind: 'question', free_text_path: '/tap/q' }, null, catalog), null);
+  assert.deepEqual(m.defaultVerb(decide), { verb: 'choose', choice: '2' });
+  assert.equal(m.defaultVerb({ ...decide, stop: 'secrets' }), null);
+  assert.equal(m.defaultVerb(snap.catchup.actions[1]), null);
+  assert.equal(m.defaultVerb({ task: 't-r', kind: 'run', command: 'gh auth login' }), null);
+  assert.deepEqual(m.defaultVerb(snap.catchup.actions[2]), { verb: 'merge' });
+  assert.deepEqual(m.defaultVerb({ task: 't-d', kind: 'result', result_id: 'dlg-1' }), { verb: 'ack' });
+  assert.deepEqual(m.defaultVerb({ task: 't-p', kind: 'plan', path: '/desk/plan/abc' }), { verb: 'choose', choice: 'approve' });
+  assert.equal(m.defaultVerb({ task: 't-p', kind: 'plan', stop: 'production delete or stateful replace', path: '/desk/plan/abc' }), null);
+  assert.equal(m.defaultVerb({ task: 't-q', kind: 'question', free_text_path: '/tap/q' }), null);
 });
 
 test('choices map to digit keys by number, or by position when they have none', () => {
@@ -116,8 +93,6 @@ test('choices map to digit keys by number, or by position when they have none', 
 
 test('each verb says exactly what confirming it does', () => {
   const m = load();
-  assert.equal(m.describeVerb({ verb: 'delegate', level: 4, lease: '' }, decide), 'Raise t-a to L4 and let the coordinator take the recommendation');
-  assert.equal(m.describeVerb({ verb: 'delegate', level: 8, lease: '4h' }, decide), 'Raise t-a to L8 for 4h and let the coordinator take the recommendation');
   assert.equal(m.describeVerb({ verb: 'choose', choice: '2' }, decide), 'Answer 2. Merge now');
   assert.equal(m.describeVerb({ verb: 'merge' }, snap.catchup.actions[2]), 'Ask the desk to merge PR #9 for t-c');
   assert.equal(m.describeVerb({ verb: 'ack' }, { task: 't-d', result_id: 'dlg-1' }), 'Acknowledge delegation result dlg-1');
@@ -130,7 +105,7 @@ test('work groups tasks by whose move it is and leaves queued tasks to the queue
   const w = m.workGroups(snap).find((g) => g.key === 'working').rows[0];
   assert.equal(w.pr, 3);
   assert.equal(w.agent, 'claude');
-  assert.equal(w.level, 'L5');
+  assert.equal(w.profile, 'own');
   assert.deepEqual(m.workGroups(snap, { filter: 'stall' }).flatMap((g) => g.rows.map((r) => r.id)), ['t-n']);
 });
 
@@ -156,10 +131,10 @@ test('subline states each fact once', () => {
 
 test('decided and changed items are read as data, never parsed from prose', () => {
   const m = load();
-  assert.deepEqual(m.catchupEvent({ task: 'app-x1y2.17', kind: 'auto', class: 4, text: 'merged PR #7' }), { id: '', task: 'app-x1y2.17', kind: 'auto', cls: '4', text: 'merged PR #7', answer: '', by: '', via: '', at: 0 });
-  assert.equal(m.catchupEvent({ kind: 'auto', class: -1, text: 'pushed' }).cls, '');
-  // A prose line is not an item: nothing in it becomes a task or a class.
-  const f = m.feed({ catchup: { decided: ['t-a C4: AUTO: merged'], changes: ['t-w opened PR #3'] } }, []);
+  assert.deepEqual(m.catchupEvent({ task: 'app-x1y2.17', kind: 'auto', text: 'merged PR #7' }), { id: '', task: 'app-x1y2.17', kind: 'auto', stop: '', text: 'merged PR #7', answer: '', by: '', via: '', at: 0 });
+  assert.equal(m.catchupEvent({ kind: 'auto', text: 'pushed' }).stop, '');
+  // A prose line is not an item: nothing in it becomes a task.
+  const f = m.feed({ catchup: { decided: ['t-a: AUTO: merged'], changes: ['t-w opened PR #3'] } }, []);
   assert.deepEqual([f.decided, f.changes], [[], []]);
   assert.equal(typeof m.parseEventLine, 'undefined');
 });
@@ -194,9 +169,9 @@ test('the updates lens lists what ran without you, what changed and the last day
   const rows = m.navRows({ snap, updates, lens: 'updates', readAt: Date.parse('2026-01-01T00:00:15Z') });
   assert.deepEqual(rows.filter((r) => r.type === 'header').map((r) => [r.group, r.count]), [['auto', 3], ['change', 1], ['update', 2]]);
   const auto = rows.find((r) => r.kind === 'auto');
-  assert.deepEqual([auto.task, auto.cls, auto.text], ['t-a', '4', 'merged PR #7']);
+  assert.deepEqual([auto.task, auto.stop, auto.text], ['t-a', '', 'merged PR #7']);
   const answered = rows.find((r) => r.kind === 'answered');
-  assert.deepEqual([answered.task, answered.cls, answered.text], ['t-q', '3', '2 Ship it · by tj · via tap phone']);
+  assert.deepEqual([answered.task, answered.stop, answered.text], ['t-q', '', '2 Ship it · by tj · via tap phone']);
   const changed = rows.find((r) => r.kind === 'change');
   assert.deepEqual([changed.task, changed.text], ['t-w', 't-w opened PR #3']);
   const recent = rows.filter((r) => r.kind === 'update');
@@ -235,9 +210,8 @@ test('the summary counts each task once', () => {
   const m = load();
   const s = m.summarize(snap);
   assert.deepEqual([s.needYou, s.working, s.shipping, s.waiting, s.idle], [3, 1, 2, 2, 1]);
-  assert.deepEqual([s.ranWithoutYou, s.parked, s.level, s.stopped], [2, 2, 5, false]);
-  assert.equal(m.summarize({ autonomy: { stopped: true } }).stopped, true);
-  assert.equal(m.summarize(null).level, null);
+  assert.deepEqual([s.ranWithoutYou, s.parked, s.breakers], [2, 2, 1]);
+  assert.equal(m.summarize(null).breakers, 0);
 });
 
 test('closing a task is offered only for decisions that live on it', () => {
@@ -250,16 +224,16 @@ test('closing a task is offered only for decisions that live on it', () => {
 
 test('palette ranking prefers word starts and keeps ties in listed order', () => {
   const m = load();
-  const commands = [{ title: 'Close task' }, { title: 'Add note' }, { title: 'Set autonomy level', keywords: 'dial' }, { title: 'Collapse section' }];
+  const commands = [{ title: 'Close task' }, { title: 'Add note' }, { title: 'Show profiles', keywords: 'profile' }, { title: 'Collapse section' }];
   assert.deepEqual(m.rankCommands(commands, 'cl').map((c) => c.title).slice(0, 2), ['Close task', 'Collapse section']);
-  assert.deepEqual(m.rankCommands(commands, 'dial').map((c) => c.title), ['Set autonomy level']);
+  assert.deepEqual(m.rankCommands(commands, 'profile').map((c) => c.title), ['Show profiles']);
   // Keywords help a command be found but never outrank or dilute a title.
   const lenses = [{ title: 'Mark updates as read', keywords: 'caught up clear' }, { title: 'Show updates', keywords: 'ran without you changes feed' }];
   assert.equal(m.rankCommands(lenses, 'updates')[0].title, 'Show updates');
   assert.equal(m.rankCommands(lenses, 'feed')[0].title, 'Show updates');
   assert.deepEqual(m.rankCommands(commands, 'zzz'), []);
   assert.equal(m.rankCommands(commands, '').length, 4);
-  assert.ok(m.fuzzyScore('an', 'Add note') > m.fuzzyScore('an', 'Set autonomy level'));
+  assert.ok(m.fuzzyScore('an', 'Add note') > m.fuzzyScore('an', 'Show profiles'));
 });
 
 test('ages read at a glance', () => {
@@ -377,13 +351,8 @@ test('an action reports its state, and a passkey refusal falls back to a draft',
   assert.equal(m.needsPasskeyFallback(undefined, 'passkey cancelled; nothing changed'), false);
   assert.equal(m.needsPasskeyFallback(403, 'WebAuthn challenge is unknown, expired, or already used'), false);
   assert.equal(m.needsPasskeyFallback(undefined, 'this browser cannot complete the passkey check'), true);
-  assert.equal(m.needsPasskeyFallback(403, 'level 8 is above [autonomy] max'), false);
+  assert.equal(m.needsPasskeyFallback(403, 'that task is closed'), false);
   assert.equal(m.needsPasskeyFallback(409, 'passkey'), false);
-  assert.deepEqual(m.parseGlobalLevel('5'), { level: '5' });
-  assert.deepEqual(m.parseGlobalLevel(' 8 4h '), { level: '8', lease: '4h' });
-  assert.equal(m.parseGlobalLevel('8'), null);
-  assert.equal(m.parseGlobalLevel('9 1h'), null);
-  assert.equal(m.parseGlobalLevel('4 1h'), null);
 });
 
 test('a deadline says what it will do and when', () => {
@@ -405,6 +374,5 @@ test('a held question says when its batch goes', () => {
 test('a snapshot naming tasks only under the new key reads the same', () => {
   const m = load();
   const renamed = JSON.parse(JSON.stringify(snap).replaceAll('"bead":', '"task":'));
-  assert.deepEqual(m.autonomyByTask(renamed), m.autonomyByTask(snap));
   assert.deepEqual(m.workGroups(renamed), m.workGroups(snap));
 });

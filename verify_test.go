@@ -54,6 +54,7 @@ type fakeVerify struct {
 	closedN []string
 	notes   []string
 	events  []Event
+	paused  bool
 }
 
 func newFake(tasks ...Task) *fakeVerify {
@@ -137,6 +138,7 @@ func (f *fakeVerify) env() verifyEnv {
 			f.notes = append(f.notes, id+": "+text)
 			return nil
 		},
+		breaker: func(string) bool { return f.paused },
 		event: func(e Event) error {
 			f.events = append(f.events, e)
 			return nil
@@ -144,20 +146,21 @@ func (f *fakeVerify) env() verifyEnv {
 	}
 }
 
-// vcfg is the default config, with the global level just below the one that
-// auto-closes unless autoClose.
+// vcfg is the default config. autoClose false means the fake's tasks are
+// paused by a circuit breaker, which is now the only thing that turns a
+// strong close into a flag; pass reads it from here.
+var verifyPaused bool
+
 func vcfg(autoClose bool) Config {
-	c := strictGateConfig() // the level decides close vs flag, as written
+	verifyPaused = !autoClose
+	c := defaultConfig()
 	c.Tracker = trackerLinear
-	c.Autonomy.Level = classHousekeeping
-	if !autoClose {
-		c.Autonomy.Level--
-	}
 	return c
 }
 
 func pass(t *testing.T, f *fakeVerify, cfg Config, st *TickerState, now time.Time) []string {
 	t.Helper()
+	f.paused = verifyPaused
 	lines, err := verifyPass(cfg, f.env(), st, nil, true, now)
 	if err != nil {
 		t.Fatalf("verifyPass: %v", err)
@@ -183,16 +186,16 @@ func TestVerifyOwnMergedPRRefusesDirectClose(t *testing.T) {
 	}
 }
 
-func TestVerifyFlagOnlyBelowLevel3(t *testing.T) {
+func TestVerifyFlagOnlyWhenPaused(t *testing.T) {
 	f := newFake(withNote(x0w5(), "Linear: INF-994\nPR: "+pr14190))
 	f.prs[pr14190] = prRef{URL: pr14190, State: "MERGED"}
 	st := TickerState{}
 	lines := pass(t, f, vcfg(false), &st, vNow)
 	if len(f.closedN) != 0 {
-		t.Fatalf("closed %v at level 2", f.closedN)
+		t.Fatalf("closed %v while paused", f.closedN)
 	}
-	if len(f.events) != 1 || f.events[0].Kind != EventLikelyStale || !strings.Contains(f.events[0].Summary, "level is below 3") {
-		t.Fatalf("events = %+v, want one likely_stale saying the level is below 3", f.events)
+	if len(f.events) != 1 || f.events[0].Kind != EventLikelyStale || !strings.Contains(f.events[0].Summary, "circuit breaker") {
+		t.Fatalf("events = %+v, want one likely_stale naming the breaker", f.events)
 	}
 	if !strings.Contains(strings.Join(lines, "\n"), "backend-x0w5 flag") {
 		t.Fatalf("lines = %q", lines)
@@ -740,7 +743,7 @@ func TestVerifyRealWrongCloses(t *testing.T) {
 				t.Fatalf("closed %v", f.closedN)
 			}
 			// Reopened after verify closed it: never closed on the same evidence.
-			f.tasks[0].Notes += "\nAUTO: [verify L4 C3] closed as already done — linear: ENG-1 is Done; pr: merged " + other
+			f.tasks[0].Notes += "\nAUTO: [verify] closed as already done — linear: ENG-1 is Done; pr: merged " + other
 			f.tasks[0].UpdatedAt = x0w5().UpdatedAt.Add(time.Hour)
 			pass(t, f, cfg, &st, vNow.Add(48*time.Hour))
 			if len(f.closedN) != 0 {
@@ -997,7 +1000,6 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 				Task:     b,
 				Evidence: []evidence{{Class: evPR, Strong: true, Detail: "PR #71 merged"}},
 				Action:   "close",
-				Level:    5,
 			}
 			errApply := applyVerdict(env, v, base)
 			var perrApply *protocol.ProtocolError

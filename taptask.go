@@ -107,25 +107,25 @@ type deskTaskNoteResponse struct {
 }
 
 type deskTaskDetailSnapshot struct {
-	Version         int                   `json:"version"`
-	GeneratedAt     time.Time             `json:"generated_at"`
-	Viewer          inboxViewer           `json:"viewer"`
-	Task            deskTaskDetail        `json:"task"`
-	Relations       deskTaskRelations     `json:"relations"`
-	Execution       deskTaskExecution     `json:"execution"`
-	AutonomyCatalog *inboxAutonomyCatalog `json:"autonomy_catalog,omitempty"`
-	Autonomy        *inboxTaskAutonomy    `json:"autonomy,omitempty"`
-	Question        *inboxQuestion        `json:"question,omitempty"`
-	Prompt          *inboxPrompt          `json:"prompt,omitempty"`
-	PendingPlans    []inboxPlan           `json:"pending_plans,omitempty"`
-	Delegations     []inboxDelegation     `json:"delegations,omitempty"`
-	Milestones      []tapMilestoneCard    `json:"milestones,omitempty"`
-	Notes           []deskTaskNote        `json:"notes"`
-	KnownTaskIDs    []string              `json:"known_task_ids,omitempty"`
-	CanClose        bool                  `json:"can_close"`
-	CanAddNote      bool                  `json:"can_add_note"`
-	ActivityBack    string                `json:"-"`
-	Warnings        []string              `json:"warnings,omitempty"`
+	Version      int                `json:"version"`
+	GeneratedAt  time.Time          `json:"generated_at"`
+	Viewer       inboxViewer        `json:"viewer"`
+	Task         deskTaskDetail     `json:"task"`
+	Relations    deskTaskRelations  `json:"relations"`
+	Execution    deskTaskExecution  `json:"execution"`
+	ProfileText  string             `json:"profile_text,omitempty"`
+	Breaker      string             `json:"breaker,omitempty"`
+	Question     *inboxQuestion     `json:"question,omitempty"`
+	Prompt       *inboxPrompt       `json:"prompt,omitempty"`
+	PendingPlans []inboxPlan        `json:"pending_plans,omitempty"`
+	Delegations  []inboxDelegation  `json:"delegations,omitempty"`
+	Milestones   []tapMilestoneCard `json:"milestones,omitempty"`
+	Notes        []deskTaskNote     `json:"notes"`
+	KnownTaskIDs []string           `json:"known_task_ids,omitempty"`
+	CanClose     bool               `json:"can_close"`
+	CanAddNote   bool               `json:"can_add_note"`
+	ActivityBack string             `json:"-"`
+	Warnings     []string           `json:"warnings,omitempty"`
 
 	CSPNonce  string       `json:"-"`
 	MetaCSP   string       `json:"-"`
@@ -152,7 +152,7 @@ type deskTaskDetail struct {
 	Description        string         `json:"description,omitempty"`
 	Design             string         `json:"design,omitempty"`
 	AcceptanceCriteria string         `json:"acceptance_criteria,omitempty"`
-	Level              string         `json:"level,omitempty"`
+	Profile            string         `json:"profile,omitempty"`
 	ChildProgress      *ChildProgress `json:"child_progress,omitempty"`
 }
 
@@ -960,8 +960,7 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		}
 	}
 
-	auto := loadAutonomySnapshot(now)
-	th := threadForAtRaw(s.fullCfg, st, b, byName, now, auto)
+	th := threadForAtRaw(s.fullCfg, st, b, byName, now)
 	if childProg != nil && childProg.Open > 0 {
 		th.OpenChildren = childProg.Open
 		th = th.derive()
@@ -978,17 +977,14 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		pendingPlans[pl.Digest] = pl.ApprovePath
 		pendingPlans[pl.ShortDigest] = pl.ApprovePath
 	}
-	plansByTask := pendingPlansByTask(taskPlans)
 
-	deskEvs, deskEvsErr := readDeskEvents()
-	layer2Blocked := collectLayer2BlockedTasks(deskEvs)
+	deskEvs, _ := readDeskEvents()
 
 	runtimeFn := inspectWorkerRuntime
 	if s.inbox != nil && s.inbox.workerRuntime != nil {
 		runtimeFn = s.inbox.workerRuntime
 	}
 	rowDetails := buildInboxRowDetailsWithRuntime(th, runtimeFn(th, st.Threads[b.ID], now))
-	taskAuto := buildInboxTaskAutonomy(s.fullCfg, th, auto, plansByTask[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now)
 
 	var promptItem *inboxPrompt
 	if th.Agent != nil && th.Agent.Status == "blocked" {
@@ -1002,7 +998,6 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 	var questionItem *inboxQuestion
 	if b.Status == StatusNeedsMe && !answered(th) {
 		q := s.buildQuestionItem(th, pendingPlans, now)
-		q.Autonomy = taskAuto
 		if parked, kind, until := classifyNeedsYou(s.fullCfg, th, snoozes, now); parked {
 			q.Parked = true
 			q.parkedKind = kind
@@ -1118,6 +1113,11 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		parentID = relations.Parent.ID
 	}
 
+	_, profileText := s.fullCfg.taskProfile(b)
+	breakerReason := ""
+	if br, tripped := breakerFor(b.ID); tripped {
+		breakerReason = br.Reason
+	}
 	snap := deskTaskDetailSnapshot{
 		Version:     1,
 		GeneratedAt: now,
@@ -1147,23 +1147,23 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 			Description:        redactDeskFullText(strings.TrimSpace(b.Description)),
 			Design:             redactDeskFullText(strings.TrimSpace(rec.Design)),
 			AcceptanceCriteria: redactDeskFullText(strings.TrimSpace(rec.AcceptanceCriteria)),
-			Level:              th.Level,
+			Profile:            th.Profile,
 			ChildProgress:      childProg,
 		},
-		Relations:       relations,
-		Execution:       execState,
-		AutonomyCatalog: buildInboxAutonomyCatalog(s.fullCfg, auto, ident.SelfHost),
-		Autonomy:        taskAuto,
-		Question:        questionItem,
-		Prompt:          promptItem,
-		PendingPlans:    taskPlans,
-		Delegations:     taskDlgs,
-		Milestones:      milestones,
-		Notes:           buildDeskTaskNotes(rec),
-		KnownTaskIDs:    knownIDs,
-		CanClose:        b.Status != StatusClosed && b.ID != layer2Target && isValidDeskAutonomyTaskID(b.ID),
-		CanAddNote:      b.ID != layer2Target && isValidDeskTaskID(b.ID),
-		Warnings:        warnings,
+		Relations:    relations,
+		Execution:    execState,
+		ProfileText:  profileText,
+		Breaker:      breakerReason,
+		Question:     questionItem,
+		Prompt:       promptItem,
+		PendingPlans: taskPlans,
+		Delegations:  taskDlgs,
+		Milestones:   milestones,
+		Notes:        buildDeskTaskNotes(rec),
+		KnownTaskIDs: knownIDs,
+		CanClose:     b.Status != StatusClosed && b.ID != layer2Target && isValidDeskMutationTaskID(b.ID),
+		CanAddNote:   b.ID != layer2Target && isValidDeskTaskID(b.ID),
+		Warnings:     warnings,
 	}
 	return snap, true, nil
 }
@@ -1766,7 +1766,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
   </div>
 </header>
 
-<main id="qm-shell" class="task-detail-shell" data-task-id="{{.Task.ID}}"{{if .Viewer.SelfHost}} data-self-host="1"{{end}}{{if .AutonomyCatalog}} data-autonomy-catalog="{{autonomyJSON .AutonomyCatalog}}"{{end}}{{if gt (len .KnownTaskIDs) 0}} data-task-index="{{taskIndexJSON .KnownTaskIDs}}"{{end}}>
+<main id="qm-shell" class="task-detail-shell" data-task-id="{{.Task.ID}}"{{if .Viewer.SelfHost}} data-self-host="1"{{end}}{{if gt (len .KnownTaskIDs) 0}} data-task-index="{{taskIndexJSON .KnownTaskIDs}}"{{end}}>
   {{range .Warnings}}
   <div class="warn-banner">{{.}}</div>
   {{end}}
@@ -1782,7 +1782,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
       {{if .Task.Type}}<span class="tag">{{.Task.Type}}</span>{{end}}
       {{if .Task.Repo}}<span class="tag mono">{{.Task.Repo}}</span>{{end}}
       {{if .Task.Age}}<span class="tag age-tag"{{if ageTitle .Task.Age .Task.OpenAge}} title="{{ageTitle .Task.Age .Task.OpenAge}}"{{end}}>{{.Task.Age}}</span>{{end}}
-      {{template "autonomyBadge" (autonomyBadgeFor "task-detail" .Task.ID .Task.Level .Autonomy)}}
+      {{if .Task.Profile}}<span class="tag" title="{{.ProfileText}}">{{.Task.Profile}} profile</span>{{end}}{{if .Breaker}}<span class="tag crit">paused by a circuit breaker: {{.Breaker}}</span>{{end}}
     </div>
 
     {{if .Task.Title}}<h2 class="task-hero-title">{{.Task.Title}}</h2>{{end}}
@@ -1843,12 +1843,12 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
   <section id="task-question-section">
     <div class="sec-head"><h2>Needs You · Decision Card</h2></div>
     {{$q := .Question}}
-    {{$tone := classTone $q.Class $q.Critical}}
+    {{$tone := stopTone $q.Stop $q.Critical}}
     <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if $q.Parked}} parked{{end}}" data-task-decision-card="1">
       <div class="card-meta">
         {{if $q.Parked}}<span class="tag">{{if $q.ParkedReason}}{{$q.ParkedReason}}{{else}}parked{{end}}</span>{{end}}
         {{if $q.Critical}}<span class="tag crit">CRITICAL</span>{{end}}
-        {{if $q.Class}}<span class="tag {{$tone}}">{{classBadge $q.Class $q.ClassText}}</span>{{end}}
+        {{if $q.Stop}}<span class="tag {{$tone}}">stop line: {{$q.Stop}}</span>{{end}}
         {{if eq $q.Kind "run"}}<span class="tag warn">RUN</span>
         {{else if eq $q.Kind "structured"}}<span class="tag med">card</span>
         {{else if eq $q.Kind "options"}}<span class="tag med">options</span>
@@ -1910,7 +1910,6 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
             <span class="opt-top">
               <span>{{.Number}}. {{.Label}}</span>
               {{if .Recommended}}<span class="tag med">Recommended</span>{{end}}
-              {{if .Class}}<span class="tag {{classTone .Class false}}">{{classNum .Class}}</span>{{end}}
             </span>
             {{if .Description}}<span class="opt-desc">{{.Description}}</span>{{end}}
           </a>
@@ -1919,7 +1918,6 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
             <span class="opt-top">
               <span>{{.Number}}. {{.Label}}</span>
               {{if .Recommended}}<span class="tag med">Recommended</span>{{end}}
-              {{if .Class}}<span class="tag {{classTone .Class false}}">{{classNum .Class}}</span>{{end}}
             </span>
             {{if .Description}}<span class="opt-desc">{{.Description}}</span>{{end}}
           </div>
@@ -2068,7 +2066,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
           {{range .PendingPlans}}
           <div class="task-rel-item">
             <a class="task-id-link mono" href="{{.ApprovePath}}">{{.ShortDigest}}</a>
-            <span class="tag {{planClassTone .Class}}">C{{.Class}}</span>
+            {{if .Stop}}<span class="tag crit">stops for you: {{.Stop}}</span>{{end}}
             <span class="tag warn">{{.Status}}</span>
             <a class="btn btn-xs" href="{{.ApprovePath}}">Review →</a>
           </div>
@@ -2166,9 +2164,6 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
       {{end}}
     </aside>
   </div>
-{{define "autonomyBadge"}}
-{{- if .HasBadge}}<button type="button" class="{{.Class}}" data-autonomy-task="{{.Task}}" data-autonomy-section="{{.Section}}"{{if .CtxJSON}} data-autonomy-ctx="{{.CtxJSON}}"{{end}} aria-haspopup="dialog" aria-expanded="false" aria-label="Autonomy {{.Label}} for {{.Task}} — click to adjust"><span class="autonomy-badge-text">{{.Label}}</span><span class="autonomy-caret" aria-hidden="true">▾</span></button>{{end -}}
-{{end}}
 {{define "taskRefRow"}}
 <div class="task-rel-item">
   {{if .Path}}<a class="task-id-link mono" href="{{.Path}}">{{.ID}}</a>{{else}}<span class="mono">{{.ID}}</span>{{end}}

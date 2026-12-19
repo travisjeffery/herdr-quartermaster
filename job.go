@@ -200,7 +200,6 @@ type QMStatus struct {
 	PRState    string `json:"pr_state,omitempty"`
 	Checks     string `json:"checks,omitempty"`
 	Head       string `json:"head,omitempty"`
-	Class      *int   `json:"class,omitempty"`
 	Job        string `json:"job"`
 }
 
@@ -956,10 +955,6 @@ func buildQMStatus(v JobView) QMStatus {
 			st.Checks = qmStatusToken(v.Checks)
 		}
 	}
-	if v.Class >= 0 {
-		c := v.Class
-		st.Class = &c
-	}
 	return st
 }
 
@@ -985,9 +980,6 @@ func formatQMStatus(s QMStatus) string {
 	if s.Head != "" {
 		fmt.Fprintf(&b, "head=%s\n", qmStatusToken(s.Head))
 	}
-	if s.Class != nil {
-		fmt.Fprintf(&b, "class=%d\n", *s.Class)
-	}
 	fmt.Fprintf(&b, "job=%s\n", qmStatusToken(s.Job))
 	b.WriteString("```\n")
 	return b.String()
@@ -995,10 +987,7 @@ func formatQMStatus(s QMStatus) string {
 
 // parseJobRequest parses positional request tokens (after flags / --) plus flag
 // overrides into a validated JobRequest and optional extracted [req:id] key.
-func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect, flagBy string, flagClass int) (JobRequest, string, error) {
-	if flagClass < -1 || flagClass > 9 {
-		return JobRequest{}, "", fmt.Errorf("%w: --class must be 0-9", errJob)
-	}
+func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect, flagBy string) (JobRequest, string, error) {
 	if len(tokens) == 0 {
 		return JobRequest{}, "", fmt.Errorf("%w: request is required (verbs: %s)", errJob, strings.Join(validJobVerbs, ", "))
 	}
@@ -1068,7 +1057,7 @@ func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect
 	req := JobRequest{
 		Verb:   verb,
 		Expect: strings.TrimSpace(flagExpect),
-		Class:  flagClass,
+		Class:  -1,
 		By:     by,
 	}
 
@@ -1787,11 +1776,10 @@ func runJobMergePlan(ctx context.Context, cfg Config, b Task, pr PR, by string, 
 	}
 	if _, ok := liveApproval(events, now); !ok {
 		if cfg.isOperator(by) {
-			class, _ := classifyPlan(cfg, func(string) (Task, error) { return b, nil }, p)
-			if err := appendPlanEvent(digest, planEvent{At: now, Kind: planChecked, Class: class, Level: -1, Pass: true}); err != nil {
+			if err := appendPlanEvent(digest, planEvent{At: now, Kind: planChecked, Class: -1, Level: -1, Pass: true}); err != nil {
 				return "", err
 			}
-			if err := appendPlanEvent(digest, planEvent{At: now, Kind: planApproved, Class: class, Level: -1, Pass: true, By: by, Expires: now.Add(approvalTTL)}); err != nil {
+			if err := appendPlanEvent(digest, planEvent{At: now, Kind: planApproved, Class: -1, Level: -1, Pass: true, By: by, Expires: now.Add(approvalTTL)}); err != nil {
 				return "", err
 			}
 		} else {
@@ -1830,7 +1818,7 @@ func runJobMergePlan(ctx context.Context, cfg Config, b Task, pr PR, by string, 
 		}
 		return fmt.Sprintf("merged %s at %s", pr.URL, short(pr.HeadSHA)), nil
 	case planNeedsMe, planExpired:
-		return "", fmt.Errorf("%w: %s", errNotAutonomous, last.Why)
+		return "", fmt.Errorf("%w: %s", errBreaker, last.Why)
 	default:
 		why := last.Why
 		if why == "" {
@@ -2242,55 +2230,29 @@ func hasParkedJobForHash(task, hash string) bool {
 	return false
 }
 
-// jobAutonomyResult captures the result of checking the autonomy dial for a job.
-type jobAutonomyResult struct {
-	class   int
-	level   int
+// jobCheckResult is the one refusal a job step can meet. The task and the
+// person who submitted the job are the authorization; a merge still goes
+// through the executor, which re-reads readiness from GitHub.
+type jobCheckResult struct {
 	autoTag string
 	failWhy string
 }
 
-func checkJobAutonomy(cfg Config, b Task, action string, explicitClass int, by string, now time.Time) (jobAutonomyResult, error) {
-	class := explicitClass
-	if action != "" {
-		ac, err := cfg.actionClass(b, action, "", "")
-		if err != nil {
-			return jobAutonomyResult{class: max(class, 9), level: -1, failWhy: err.Error()}, nil
-		}
-		class = max(class, ac)
-	}
-	if class < 0 {
-		class = 9
-	}
+func checkJob(cfg Config, b Task, action, by string) jobCheckResult {
 	if cfg.isOperator(by) {
-		return jobAutonomyResult{class: class, level: -1}, nil
+		return jobCheckResult{}
 	}
-	lvl, capped := cfg.taskLevel(b, autonomyStopped())
-	if class > lvl {
-		why := fmt.Sprintf("%s (class %d) is above %s's level %d", orDash(action), class, b.ID, lvl)
-		if capped != "" {
-			why += ", capped by " + capped
-		}
-		return jobAutonomyResult{class: class, level: lvl, failWhy: why}, nil
+	if br, tripped := breakerFor(b.ID); tripped {
+		return jobCheckResult{failWhy: b.ID + "'s circuit breaker has tripped (" + br.Reason + "), so automated steps are paused"}
 	}
-	recs, err := readJournal(now.Add(-budgetWindow))
-	if err != nil {
-		return jobAutonomyResult{}, err
-	}
-	if spent := budgetSpent(cfg.Autonomy.Budget, recs, b.ID, class, action); spent != "" {
-		return jobAutonomyResult{class: class, level: lvl, failWhy: spent}, nil
-	}
-	return jobAutonomyResult{
-		class:   class,
-		level:   lvl,
-		autoTag: fmt.Sprintf("AUTO: [%s L%d C%d]", by, lvl, class),
-	}, nil
+	_ = action
+	return jobCheckResult{autoTag: autoPrefix(by)}
 }
 
-// parkJobForApproval writes a hash-compatible QUESTION:/OPTIONS:/CLASS: note on
+// parkJobForApproval writes a hash-compatible QUESTION:/OPTIONS: note on
 // b, sets b to needs_me, and transitions the job to parked. If b is already at
 // needs_me, it does not clobber the live question and stops in needs_tj instead.
-func parkJobForApproval(env JobEnv, spec JobSpec, b Task, ar jobAutonomyResult, record func(jobEvent) error) (JobView, error) {
+func parkJobForApproval(env JobEnv, spec JobSpec, b Task, ar jobCheckResult, record func(jobEvent) error) (JobView, error) {
 	if spec.Request.Verb == JobVerbClose {
 		return JobView{}, protocol.NewDelegatedCloseDisabledError(protocol.TaskStatus(b.Status))
 	}
@@ -2299,8 +2261,8 @@ func parkJobForApproval(env JobEnv, spec JobSpec, b Task, ar jobAutonomyResult, 
 			Kind:       jobEventNeedsTJ,
 			Task:       b.ID,
 			TaskStatus: b.Status,
-			Class:      ar.class,
-			Level:      ar.level,
+			Class:      -1,
+			Level:      -1,
 			Why:        fmt.Sprintf("%s; %s already has an open needs_me wait", ar.failWhy, b.ID),
 		}); err != nil {
 			return JobView{}, err
@@ -2309,16 +2271,14 @@ func parkJobForApproval(env JobEnv, spec JobSpec, b Task, ar jobAutonomyResult, 
 	}
 	actionDesc := fmt.Sprintf("%s %s", spec.Request.Verb, spec.Request.Target)
 	var nb strings.Builder
-	if ar.class >= 8 {
-		fmt.Fprintf(&nb, "CRITICAL: %s (class %d)\n", actionDesc, ar.class)
-		fmt.Fprintf(&nb, "QUESTION: Approve %s? (job %s)\n", actionDesc, short(spec.ID))
-	} else {
-		fmt.Fprintf(&nb, "QUESTION: Approve %s? (job %s) Recommendation: 1 — approve and execute\n", actionDesc, short(spec.ID))
-	}
+	// A parked job always waits for a person: no recommendation, so no
+	// deadline or automated answer can take it.
+	fmt.Fprintf(&nb, "CRITICAL: %s is held\n", actionDesc)
+	fmt.Fprintf(&nb, "QUESTION: Approve %s? (job %s)\n", actionDesc, short(spec.ID))
 	nb.WriteString("OPTIONS:\n")
 	fmt.Fprintf(&nb, "1. Approve and run %s\n", actionDesc)
 	fmt.Fprintf(&nb, "2. Decline and cancel job %s\n", short(spec.ID))
-	fmt.Fprintf(&nb, "CLASS: %d — %s", ar.class, oneLine(ar.failWhy))
+	fmt.Fprintf(&nb, "STOP: %s", oneLine(ar.failWhy))
 	note := nb.String()
 
 	q, ok := parseNeedsMeQuestion(note)
@@ -2339,8 +2299,8 @@ func parkJobForApproval(env JobEnv, spec JobSpec, b Task, ar jobAutonomyResult, 
 		Kind:       jobEventParked,
 		Task:       b.ID,
 		TaskStatus: StatusNeedsMe,
-		Class:      ar.class,
-		Level:      ar.level,
+		Class:      -1,
+		Level:      -1,
 		TargetKind: "needs_me",
 		TargetHash: q.Hash,
 		AuditNote:  note,
@@ -2563,21 +2523,22 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
-		cls := answerClass(p, opt, req.Class)
 		if !env.Cfg.isOperator(effectiveBy) {
-			lvl, why := env.Cfg.taskLevel(b, autonomyStopped())
-			if pEnv.level != nil {
-				lvl, why = pEnv.level(taskID)
+			if why := promptStopReason(p, opt); why != "" {
+				if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: why + ": this stays with " + env.Cfg.operatorName()}); rerr != nil {
+					return v, rerr
+				}
+				return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 			}
-			if _, aerr := env.Cfg.allow(taskID, effectiveBy, fmt.Sprintf("answering prompt [%s] option %d", p.Hash, opt.Number), cls, lvl, why); aerr != nil {
-				if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: cls, Level: lvl, TargetKind: "prompt", TargetHash: p.Hash, Why: aerr.Error()}); rerr != nil {
+			if br, tripped := breakerFor(taskID); tripped {
+				if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: "its circuit breaker has tripped (" + br.Reason + ")"}); rerr != nil {
 					return v, rerr
 				}
 				return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 			}
 		}
 		if alreadyAnsweredInJournal(journalPrompt, taskID, p.Hash) || noteHasAnswer(b.Notes, "PROMPT ANSWERED:", p.Hash) {
-			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: cls, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: "already answered"}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: "already answered"}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2587,7 +2548,7 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 			return v, cerr
 		}
 		if !claimed {
-			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: cls, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: fmt.Sprintf("already answered by job %s", short(owner))}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: fmt.Sprintf("already answered by job %s", short(owner))}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2598,7 +2559,7 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 			Attempt:     attempt,
 			Task:        taskID,
 			TaskStatus:  b.Status,
-			Class:       cls,
+			Class:       -1,
 			Level:       -1,
 			TargetKind:  "prompt",
 			TargetHash:  p.Hash,
@@ -2615,10 +2576,10 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		if req.Why != "" {
 			via += " — " + oneLine(req.Why)
 		}
-		msg, aerr := answerPromptVia(pEnv, taskID, req.Choice, p.Hash, effectiveBy, req.Class, via)
+		msg, aerr := answerPromptVia(pEnv, taskID, req.Choice, p.Hash, effectiveBy, via)
 		if aerr != nil {
-			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, Class: cls, Level: -1, Result: resultFailed, Why: aerr.Error()})
-			_ = record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: freshTaskStatus(env, taskID, b.Status), Class: cls, Level: -1, Why: aerr.Error()})
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, Class: -1, Level: -1, Result: resultFailed, Why: aerr.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: freshTaskStatus(env, taskID, b.Status), Class: -1, Level: -1, Why: aerr.Error()})
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		if env.OnAfterEffect != nil {
@@ -2628,10 +2589,10 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		}
 		noteLine := fmt.Sprintf("PROMPT ANSWERED: %d %s to %s [%s] by %s via %s", opt.Number, shortTitle(opt.Label, 60), p.Summary(), p.Hash, effectiveBy, via)
 		bs := freshTaskStatus(env, taskID, b.Status)
-		if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, TaskStatus: bs, Class: cls, Level: -1, Result: resultOK, AuditNote: noteLine, Summary: msg}); err != nil {
+		if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, TaskStatus: bs, Class: -1, Level: -1, Result: resultOK, AuditNote: noteLine, Summary: msg}); err != nil {
 			return v, err
 		}
-		if err := record(jobEvent{Kind: jobEventDone, Task: taskID, TaskStatus: bs, Class: cls, Level: -1, AuditNote: noteLine, Summary: msg}); err != nil {
+		if err := record(jobEvent{Kind: jobEventDone, Task: taskID, TaskStatus: bs, Class: -1, Level: -1, AuditNote: noteLine, Summary: msg}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2665,26 +2626,25 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if err := q.checkAnswerProof(taskID, req.Choice, req.FreeText, nil); err != nil {
-		if rerr := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: q.ClassN, Level: -1, TargetKind: "needs_me", TargetHash: q.Hash, Why: err.Error()}); rerr != nil {
+		if rerr := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "needs_me", TargetHash: q.Hash, Why: err.Error()}); rerr != nil {
 			return v, rerr
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	qHash := q.Hash
 	qSummary := q.Summary()
-	qClass := q.ClassN
 	qCritical := len(q.Lines) > 0 && strings.HasPrefix(q.Lines[0], "CRITICAL:")
 	var chosenOpt *PromptOption
 	if req.Choice != "" {
 		if len(q.Options) == 0 {
-			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: max(qClass, -1), Level: -1, Why: "question has no OPTIONS block; answer with free text"}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: "question has no OPTIONS block; answer with free text"}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		o, oerr := q.choose(req.Choice)
 		if oerr != nil {
-			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: max(qClass, -1), Level: -1, Why: oerr.Error()}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: oerr.Error()}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2693,36 +2653,40 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	}
 
 	if req.Expect != "" && qHash != req.Expect {
-		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: max(qClass, -1), Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: fmt.Sprintf("question changed: [%s] != expected [%s]", qHash, req.Expect)}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: fmt.Sprintf("question changed: [%s] != expected [%s]", qHash, req.Expect)}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 
-	// Autonomy check for non-operator answers.
-	effClass := max(qClass, req.Class)
-	if qCritical {
-		effClass = max(effClass, 8)
-	}
-	autoPrefix := ""
+	// A non-operator answer refuses CRITICAL, a stop line (declared, or in
+	// the question and the answer that would run), and a tripped breaker.
+	autoTag := ""
 	if !env.Cfg.isOperator(effectiveBy) {
-		if effClass < 0 {
-			effClass = 9
+		answer := req.FreeText
+		if chosenOpt != nil {
+			answer = chosenOpt.Label + " " + answer
 		}
-		lvl, why := env.Cfg.taskLevel(b, autonomyStopped())
-		if qCritical {
-			if err := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: "CRITICAL question requires " + env.Cfg.operatorName()}); err != nil {
+		why := ""
+		switch {
+		case qCritical:
+			why = "CRITICAL question requires " + env.Cfg.operatorName()
+		case q.stopReason() != "":
+			why = "stop line: " + q.stopReason()
+		case stopLineIn(answer) != "":
+			why = "stop line in the answer: " + stopLineIn(answer)
+		default:
+			if br, tripped := breakerFor(taskID); tripped {
+				why = "its circuit breaker has tripped (" + br.Reason + ")"
+			}
+		}
+		if why != "" {
+			if err := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: why}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
-		var aerr error
-		if autoPrefix, aerr = env.Cfg.allow(taskID, effectiveBy, "answering needs_me question ["+qHash+"]", effClass, lvl, why); aerr != nil {
-			if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: aerr.Error()}); rerr != nil {
-				return v, rerr
-			}
-			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
-		}
+		autoTag = autoPrefix(effectiveBy)
 	}
 
 	// Check if worker is already working again (matches tapquestion.go guard).
@@ -2730,7 +2694,7 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	if pEnv.agent != nil {
 		host, worker = questionWorker(pEnv, b)
 		if worker != nil && worker.Status == "working" {
-			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: errWorkerWorking.Error()}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: errWorkerWorking.Error()}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2739,7 +2703,7 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 
 	// At-most-once guard: check journal/notes AND atomically claim (needs_me, task, qHash).
 	if alreadyAnsweredInJournal(journalNeedsMe, taskID, qHash) || noteHasAnswer(b.Notes, "NEEDS_ME ANSWERED:", qHash) {
-		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: "already answered"}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: "already answered"}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2749,7 +2713,7 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		return v, cerr
 	}
 	if !claimed {
-		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: fmt.Sprintf("already answered by job %s", short(owner))}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: fmt.Sprintf("already answered by job %s", short(owner))}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2761,7 +2725,7 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		Attempt:     attempt,
 		Task:        taskID,
 		TaskStatus:  b.Status,
-		Class:       effClass,
+		Class:       -1,
 		Level:       -1,
 		TargetKind:  "needs_me",
 		TargetHash:  qHash,
@@ -2781,16 +2745,16 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	_, liveQ, err := taskQuestion(pEnv, taskID)
 	if err != nil || liveQ.Hash != qHash {
 		const why = "question changed before the answer could be recorded"
-		if rerr := record(jobEvent{Kind: jobEventBlocked, Task: taskID, Class: effClass, Level: -1, Why: why}); rerr != nil {
+		if rerr := record(jobEvent{Kind: jobEventBlocked, Task: taskID, Class: -1, Level: -1, Why: why}); rerr != nil {
 			return v, rerr
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	note := formatJobNeedsMeAnswerNote(chosenOpt, req.FreeText, req.Why, qSummary, qHash, effectiveBy, via, autoPrefix)
-	warning, err := pEnv.recordQuestion(b, note, journalRecord{At: env.clock().UTC(), Class: effClass, Text: note})
+	note := formatJobNeedsMeAnswerNote(chosenOpt, req.FreeText, req.Why, qSummary, qHash, effectiveBy, via, autoTag)
+	warning, err := pEnv.recordQuestion(b, note, journalRecord{At: env.clock().UTC(), Class: -1, Text: note})
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, Class: effClass, Level: -1, Result: resultFailed, Why: err.Error()})
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: -1, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, Class: -1, Level: -1, Result: resultFailed, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 
@@ -2816,10 +2780,10 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	}
 
 	bs := freshTaskStatus(env, taskID, StatusInProgress)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, TaskStatus: bs, Class: effClass, Level: -1, Result: resultOK, AuditNote: note, Summary: summary}); err != nil {
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, TaskStatus: bs, Class: -1, Level: -1, Result: resultOK, AuditNote: note, Summary: summary}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Task: taskID, TaskStatus: bs, Class: effClass, Level: -1, AuditNote: note, Summary: summary}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: taskID, TaskStatus: bs, Class: -1, Level: -1, AuditNote: note, Summary: summary}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2901,15 +2865,12 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: b.ID + " is closed"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	ar, err := checkJobAutonomy(env.Cfg, b, "", max(3, req.Class), effectiveBy, env.clock().UTC())
-	if err != nil {
-		return v, err
-	}
+	ar := checkJob(env.Cfg, b, "hold", effectiveBy)
 	if ar.failWhy != "" {
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, EffectiveBy: effectiveBy}); err != nil {
 		return v, err
 	}
 	if env.OnAfterIntent != nil {
@@ -2918,8 +2879,8 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 		}
 	}
 	if err := setJobHold(jobHoldRecord{Task: b.ID, JobID: spec.ID, By: effectiveBy, Why: req.Why, At: env.clock().UTC()}); err != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: -1, Level: -1, Result: resultFailed, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	note := fmt.Sprintf("HOLD [job:%s]: parked by %s", short(spec.ID), effectiveBy)
@@ -2931,8 +2892,8 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	}
 	if env.Note != nil {
 		if err := env.Note(b.ID, note); err != nil {
-			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
-			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: -1, Level: -1, Result: resultFailed, Why: err.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: err.Error()})
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 	}
@@ -2943,10 +2904,10 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	}
 	bs := freshTaskStatus(env, b.ID, b.Status)
 	summary := fmt.Sprintf("held %s; no dispatch/resume until RESUME", b.ID)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: summary}); err != nil {
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: -1, Level: -1, Result: resultOK, AuditNote: note, Summary: summary}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: summary}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: -1, Level: -1, AuditNote: note, Summary: summary}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2967,15 +2928,12 @@ func execDispatchJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, e
 		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: fmt.Sprintf("%s is on hold (job %s); submit RESUME first", b.ID, short(hrec.JobID))})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	ar, err := checkJobAutonomy(env.Cfg, b, "dispatch", req.Class, effectiveBy, env.clock().UTC())
-	if err != nil {
-		return v, err
-	}
+	ar := checkJob(env.Cfg, b, "dispatch", effectiveBy)
 	if ar.failWhy != "" {
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, EffectiveBy: effectiveBy}); err != nil {
 		return v, err
 	}
 	if env.OnAfterIntent != nil {
@@ -2984,17 +2942,17 @@ func execDispatchJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, e
 		}
 	}
 	if env.Dispatch == nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "dispatch handler unavailable"})
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: "dispatch handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: -1, Level: -1, Result: resultFailed, Why: "dispatch handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: "dispatch handler unavailable"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	msg, derr := env.Dispatch(b, effectiveBy)
 	if derr != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: derr.Error()})
-		if errors.Is(derr, errNotAutonomous) {
-			_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: derr.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: -1, Level: -1, Result: resultFailed, Why: derr.Error()})
+		if errors.Is(derr, errBreaker) {
+			_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: -1, Level: -1, Why: derr.Error()})
 		} else {
-			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: derr.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: -1, Level: -1, Why: derr.Error()})
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
@@ -3014,10 +2972,10 @@ func execDispatchJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, e
 		}
 	}
 	bs := freshTaskStatus(env, b.ID, StatusInProgress)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: -1, Level: -1, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: -1, Level: -1, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3034,15 +2992,12 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: b.ID + " is closed"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	ar, err := checkJobAutonomy(env.Cfg, b, "resume", req.Class, effectiveBy, env.clock().UTC())
-	if err != nil {
-		return v, err
-	}
+	ar := checkJob(env.Cfg, b, "resume", effectiveBy)
 	if ar.failWhy != "" {
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, EffectiveBy: effectiveBy}); err != nil {
 		return v, err
 	}
 	if env.OnAfterIntent != nil {
@@ -3052,8 +3007,8 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	}
 	wasHeld, err := clearJobHold(b.ID)
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: -1, Level: -1, Result: resultFailed, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	var msg string
@@ -3064,11 +3019,11 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 			if wasHeld && strings.Contains(rerr.Error(), "nothing to resume") {
 				msg = "cleared hold on " + b.ID
 			} else {
-				_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: rerr.Error()})
-				if errors.Is(rerr, errNotAutonomous) {
-					_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: rerr.Error()})
+				_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: -1, Level: -1, Result: resultFailed, Why: rerr.Error()})
+				if errors.Is(rerr, errBreaker) {
+					_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: -1, Level: -1, Why: rerr.Error()})
 				} else {
-					_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: rerr.Error()})
+					_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: -1, Level: -1, Why: rerr.Error()})
 				}
 				return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 			}
@@ -3092,10 +3047,10 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		}
 	}
 	bs := freshTaskStatus(env, b.ID, b.Status)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: -1, Level: -1, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: -1, Level: -1, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3108,15 +3063,12 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 		_ = record(jobEvent{Kind: jobEventBlocked, Task: req.Target, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	ar, err := checkJobAutonomy(env.Cfg, b, "resume", req.Class, effectiveBy, env.clock().UTC())
-	if err != nil {
-		return v, err
-	}
+	ar := checkJob(env.Cfg, b, "resume", effectiveBy)
 	if ar.failWhy != "" {
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, EffectiveBy: effectiveBy}); err != nil {
 		return v, err
 	}
 	if env.OnAfterIntent != nil {
@@ -3125,14 +3077,14 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 		}
 	}
 	if env.StopWorker == nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "stop handler unavailable"})
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: "stop handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: -1, Level: -1, Result: resultFailed, Why: "stop handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: "stop handler unavailable"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	msg, serr := env.StopWorker(b)
 	if serr != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: serr.Error()})
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: serr.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: -1, Level: -1, Result: resultFailed, Why: serr.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: -1, Level: -1, Why: serr.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	note := fmt.Sprintf("STOP [job:%s]: %s", short(spec.ID), oneLine(msg))
@@ -3151,10 +3103,10 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 		}
 	}
 	bs := freshTaskStatus(env, b.ID, b.Status)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: -1, Level: -1, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: -1, Level: -1, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3218,20 +3170,17 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 	}
-	ar, err := checkJobAutonomy(env.Cfg, b, "merge", req.Class, effectiveBy, env.clock().UTC())
-	if err != nil {
-		return v, err
-	}
+	ar := checkJob(env.Cfg, b, "merge", effectiveBy)
 	if ar.failWhy != "" {
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	if env.ViewPR == nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: prURL, Class: ar.class, Level: ar.level, Why: "PR reader unavailable"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: prURL, Class: -1, Level: -1, Why: "PR reader unavailable"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	pr, perr := env.ViewPR(ctx, prURL)
 	if perr != nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: prURL, Class: ar.class, Level: ar.level, Why: perr.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: prURL, Class: -1, Level: -1, Why: perr.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if pr.URL == "" {
@@ -3247,8 +3196,8 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 			PRState:    "merged",
 			Checks:     checks,
 			Head:       pr.HeadSHA,
-			Class:      ar.class,
-			Level:      ar.level,
+			Class:      -1,
+			Level:      -1,
 			Summary:    fmt.Sprintf("PR %s already merged at %s", pr.URL, short(pr.HeadSHA)),
 		})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3262,8 +3211,8 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 			PRState:    prStateToken(pr),
 			Checks:     checks,
 			Head:       pr.HeadSHA,
-			Class:      ar.class,
-			Level:      ar.level,
+			Class:      -1,
+			Level:      -1,
 			Why:        fmt.Sprintf("PR %s is %s", pr.URL, prStateToken(pr)),
 		})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3279,8 +3228,8 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 		PRState:     prStateToken(pr),
 		Checks:      checks,
 		Head:        pr.HeadSHA,
-		Class:       ar.class,
-		Level:       ar.level,
+		Class:       -1,
+		Level:       -1,
 		EffectiveBy: effectiveBy,
 	}); err != nil {
 		return v, err
@@ -3291,18 +3240,18 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 		}
 	}
 	if env.MergePR == nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, PR: pr.URL, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "merge handler unavailable"})
-		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: "merge handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, PR: pr.URL, Head: pr.HeadSHA, Class: -1, Level: -1, Result: resultFailed, Why: "merge handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: -1, Level: -1, Why: "merge handler unavailable"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	evidence, merr := env.MergePR(ctx, b, pr, effectiveBy)
 	if merr != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, PR: pr.URL, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultFailed, Why: merr.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, PR: pr.URL, Head: pr.HeadSHA, Class: -1, Level: -1, Result: resultFailed, Why: merr.Error()})
 		bs := freshTaskStatus(env, b.ID, b.Status)
-		if errors.Is(merr, errNotAutonomous) {
-			_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: merr.Error()})
+		if errors.Is(merr, errBreaker) {
+			_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: -1, Level: -1, Why: merr.Error()})
 		} else {
-			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: merr.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: -1, Level: -1, Why: merr.Error()})
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
@@ -3322,10 +3271,10 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 		}
 	}
 	bs := freshTaskStatus(env, b.ID, b.Status)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: "merged", Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: evidence}); err != nil {
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: "merged", Checks: checks, Head: pr.HeadSHA, Class: -1, Level: -1, Result: resultOK, AuditNote: note, Summary: evidence}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: "merged", Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, AuditNote: note, Summary: evidence}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: "merged", Checks: checks, Head: pr.HeadSHA, Class: -1, Level: -1, AuditNote: note, Summary: evidence}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3561,7 +3510,7 @@ func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (h
 
 // CLI: quartermaster job submit|status|result|list|cancel
 
-const jobUsage = `usage: quartermaster job submit [--key K] [--why W] [--by WHO] [--expect HASH] [--class N] [--text T] [--json] -- <VERB> [<target> ...]
+const jobUsage = `usage: quartermaster job submit [--key K] [--why W] [--by WHO] [--expect HASH] [--text T] [--json] -- <VERB> [<target> ...]
        quartermaster job status <id> [--json]
        quartermaster job result <id> [--json]
        quartermaster job list [--task B] [--state S] [--limit N] [--json]
@@ -3596,7 +3545,6 @@ func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 	whyFlag := fs.String("why", "", "one-line audit reason")
 	textFlag := fs.String("text", "", "free-text answer for ANSWER on a needs_me question (verbatim, max 2000 chars)")
 	expectFlag := fs.String("expect", "", "expected prompt or question hash for ANSWER")
-	classFlag := fs.Int("class", -1, "explicit impact class floor (0-9)")
 	byFlag := fs.String("by", "coordinator", "who decided: coordinator (default) or human")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
 
@@ -3623,7 +3571,7 @@ func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 		reqTokens = append([]string{v}, reqTokens...)
 	}
 
-	req, key, err := parseJobRequest(reqTokens, *keyFlag, *whyFlag, *textFlag, *expectFlag, *byFlag, *classFlag)
+	req, key, err := parseJobRequest(reqTokens, *keyFlag, *whyFlag, *textFlag, *expectFlag, *byFlag)
 	if err != nil {
 		return err
 	}

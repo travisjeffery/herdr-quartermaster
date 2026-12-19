@@ -98,7 +98,7 @@ func validateDeskCloseParams(rawTask, rawReason string) (validatedDeskClose, int
 	if rawTask == layer2Target {
 		return validatedDeskClose{}, http.StatusForbidden, "Layer 2 coordinator target cannot be closed via /desk/close"
 	}
-	if !isValidDeskAutonomyTaskID(rawTask) {
+	if !isValidDeskMutationTaskID(rawTask) {
 		return validatedDeskClose{}, http.StatusBadRequest, "invalid task ID"
 	}
 	reason, status, errMsg := normalizeDeskCloseReason(rawReason)
@@ -238,7 +238,7 @@ func (s *tapServer) handleInboxDeskCloseAssertionOptions(w http.ResponseWriter, 
 	parsed, status, errMsg := validateDeskCloseParams(req.Task, req.Reason)
 	if errMsg != "" {
 		safeTask := ""
-		if isValidDeskAutonomyTaskID(req.Task) {
+		if isValidDeskMutationTaskID(req.Task) {
 			safeTask = req.Task
 		}
 		s.refuseJSON(w, status, safeTask, errMsg)
@@ -328,7 +328,7 @@ func (s *tapServer) handleInboxDeskClose(w http.ResponseWriter, r *http.Request)
 	parsed, status, errMsg := validateDeskCloseParams(req.Task, req.Reason)
 	if errMsg != "" {
 		safeTask := ""
-		if isValidDeskAutonomyTaskID(req.Task) {
+		if isValidDeskMutationTaskID(req.Task) {
 			safeTask = req.Task
 		}
 		s.refuseJSON(w, status, safeTask, errMsg)

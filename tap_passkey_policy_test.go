@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Under the default passkey_per_decision ("critical"), an unlocked self-host
@@ -89,7 +88,7 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 		t.Fatalf("ordinary question with the session only = %d", code)
 	}
 
-	// 3. Plans: class 8 and above sign.
+	// 3. Plans: a stopping step signs; a routine merge does not.
 	planFor := func(task string, class int) (string, string) {
 		setTask(Task{ID: task, Status: StatusNeedsMe})
 		plan := Plan{Task: task, Steps: []Step{{Op: "github.pr.merge", Target: "github:acme/app#1", Pre: map[string]string{"head_sha": strings.Repeat("a", 40)}, Class: class}}}
@@ -100,7 +99,7 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 		if err := storePlan(plan, digest); err != nil {
 			t.Fatal(err)
 		}
-		if err := appendPlanEvent(digest, planEvent{Kind: planChecked, At: s.now(), Class: class, Pass: false, Why: "exceeds level"}); err != nil {
+		if err := appendPlanEvent(digest, planEvent{Kind: planChecked, At: s.now(), Class: class, Pass: false, Why: "stops for the operator"}); err != nil {
 			t.Fatal(err)
 		}
 		page := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/plan/"+digest, nil, nil, testWebAuthnSelfAddr, cookie)
@@ -112,11 +111,11 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 	}
 	digest, ptok := planFor("task-hp", 9)
 	if code := post("/desk/plan/"+digest, url.Values{"token": {ptok}}); code != http.StatusForbidden {
-		t.Fatalf("class 9 plan without assertion = %d, want 403", code)
+		t.Fatalf("stopping plan without assertion = %d, want 403", code)
 	}
 	digest, ptok = planFor("task-lp", 5)
 	if code := post("/desk/plan/"+digest, url.Values{"token": {ptok}}); code != http.StatusOK {
-		t.Fatalf("class 5 plan with the session only = %d", code)
+		t.Fatalf("routine plan with the session only = %d", code)
 	}
 
 	// 5. JSON desk mutations.
@@ -132,50 +131,20 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 		return rec.Code, rec.Body.String()
 	}
 	setTask(Task{ID: "task-1", Status: StatusInProgress})
-	s.fullCfg.Autonomy.Max = 7
-	levelTask := &Task{ID: "task-1", Status: StatusInProgress}
-	s.autonomy = &tapAutonomyEnv{
-		env: autonomyEnv{
-			cfg:  &s.fullCfg,
-			show: func(string) (Task, error) { return *levelTask, nil },
-			setLabel: func(_, label string, add bool) error {
-				if add {
-					levelTask.Labels = append(levelTask.Labels, label)
-				}
-				return nil
-			},
-			note:  func(string, string) error { return nil },
-			agent: func(_, _ string) (*Agent, error) { return nil, nil },
-			now:   s.now,
-		},
-		notifyCoordinator: func(Config, Task, int, int, int, string, time.Time) (bool, string, error) { return true, "", nil },
-	}
-	// The page asks first; the server says whether a passkey is needed.
-	if code, body := postJSON("/desk/autonomy/assertion/options", map[string]any{"bead": "task-1", "action": "set", "level": 5}); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {
-		t.Fatalf("autonomy L5 options = %d %s", code, body)
-	}
-	if code, body := postJSON("/desk/autonomy", map[string]any{"bead": "task-1", "action": "set", "level": 5}); code != http.StatusOK {
-		t.Fatalf("autonomy L5 with the session only = %d %s", code, body)
-	}
-	if code, body := postJSON("/desk/autonomy/assertion/options", map[string]any{"bead": "task-1", "action": "set", "level": 8, "lease_duration": "1h"}); code != http.StatusOK || !strings.Contains(body, "challenge_id") {
-		t.Fatalf("autonomy L8 options = %d %s", code, body)
-	}
-	if code, _ := postJSON("/desk/autonomy", map[string]any{"bead": "task-1", "action": "set", "level": 8, "lease_duration": "1h"}); code != http.StatusForbidden {
-		t.Fatalf("autonomy L8 lease without assertion = %d, want 403", code)
+	// There is no level to set any more.
+	if code, _ := postJSON("/desk/autonomy", map[string]any{"bead": "task-1", "action": "set", "level": 5}); code != http.StatusNotFound {
+		t.Fatalf("removed autonomy route = %d, want 404", code)
 	}
 	if code, _ := postJSON("/desk/close", map[string]any{"bead": "task-1", "reason": "done"}); code != http.StatusForbidden {
 		t.Fatalf("close without assertion = %d, want 403", code)
 	}
-	for _, verb := range []string{"AUTONOMY_OFF", "AUTONOMY_ON"} {
-		if code, _ := postJSON("/desk/actions", map[string]any{"verb": verb, "key": "k-" + verb}); code != http.StatusForbidden {
-			t.Errorf("%s without assertion = %d, want 403", verb, code)
+	for _, verb := range []string{"AUTONOMY_OFF", "AUTONOMY_ON", "SET_LEVEL"} {
+		if code, _ := postJSON("/desk/actions", map[string]any{"verb": verb, "key": "k-" + verb}); code != http.StatusBadRequest {
+			t.Errorf("removed verb %s = %d, want 400", verb, code)
 		}
 	}
 	if code, _ := postJSON("/desk/actions", map[string]any{"verb": "MERGE", "target": "task-1", "key": "k-merge"}); code != http.StatusForbidden {
 		t.Fatalf("MERGE without assertion = %d, want 403", code)
-	}
-	if code, _ := postJSON("/desk/actions", map[string]any{"verb": "SET_LEVEL", "args": map[string]string{"level": "3"}, "key": "k-lvl"}); code != http.StatusForbidden {
-		t.Fatalf("SET_LEVEL without assertion = %d, want 403", code)
 	}
 	if code, body := postJSON("/desk/actions", map[string]any{"verb": "HOLD", "target": "task-1", "key": "k-hold"}); code != http.StatusAccepted {
 		t.Fatalf("HOLD with the session only = %d %s", code, body)
@@ -201,8 +170,8 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 	if logout.Code >= 300 {
 		t.Fatalf("logout = %d", logout.Code)
 	}
-	if code, _ := postJSON("/desk/autonomy", map[string]any{"bead": "task-1", "action": "set", "level": 4}); code != http.StatusUnauthorized && code != http.StatusForbidden {
-		t.Fatalf("locked session autonomy = %d, want refused", code)
+	if code, _ := postJSON("/desk/close", map[string]any{"bead": "task-1", "reason": "done"}); code != http.StatusUnauthorized && code != http.StatusForbidden {
+		t.Fatalf("locked session close = %d, want refused", code)
 	}
 	tok, _ = question("task-q2", "QUESTION: Ship later?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 4 — main")
 	if code := post("/tap/"+tok, url.Values{}); code == http.StatusOK {
@@ -225,7 +194,7 @@ func TestSessionPasskeyAllPolicy(t *testing.T) {
 	h := selfHostSameOriginHeaders()
 	h.Set("Content-Type", "application/json")
 	h.Set(tapDeskCSRFHeader, tapDeskCSRFValue)
-	rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/autonomy/assertion/options", strings.NewReader(`{"bead":"task-1","action":"set","level":5}`), h, testWebAuthnSelfAddr, cookie)
+	rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/close/assertion/options", strings.NewReader(`{"bead":"task-1","reason":"done"}`), h, testWebAuthnSelfAddr, cookie)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "challenge_id") {
 		t.Fatalf("options under all = %d %s", rec.Code, rec.Body.String())
 	}
@@ -255,7 +224,9 @@ func TestPasskeyPolicyClassifiesFromEverySignal(t *testing.T) {
 		high  bool
 	}{
 		"ordinary":                {"QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 4 — main", false},
-		"no class at all":         {"QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No", true},
+		"no marker at all":        {"QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No", false},
+		"declared stop":           {"QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No\nSTOP: money", true},
+		"screened stop":           {"QUESTION: Delete the production bucket?\nOPTIONS:\n1. Yes\n2. No", true},
 		"class 8 line":            {"QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 8 — prod", true},
 		"critical in question":    {"QUESTION: CRITICAL: Ship?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 4 — main", true},
 		"active class note above": {"CLASS: 9 — settings\nQUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No", true},
@@ -275,9 +246,6 @@ func TestPasskeyPolicyClassifiesFromEverySignal(t *testing.T) {
 	}
 	if !promptChoiceIsHigh(ApprovalPrompt{Options: p.Options}, "x") {
 		t.Error("an unknown choice is not high")
-	}
-	if !autonomyChangeIsHigh(8, "1h") || !autonomyChangeIsHigh(3, "1h") || autonomyChangeIsHigh(7, "") {
-		t.Error("autonomy classification")
 	}
 }
 
@@ -378,7 +346,7 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 		t.Fatalf("require-passkey card without assertion under session = %d, want 403", code)
 	}
 
-	// 4. A class 9 plan goes through.
+	// 4. A stopping plan goes through.
 	setTask(Task{ID: "task-hp", Status: StatusNeedsMe})
 	plan := Plan{Task: "task-hp", Steps: []Step{{Op: "github.pr.merge", Target: "github:acme/app#1", Pre: map[string]string{"head_sha": strings.Repeat("a", 40)}, Class: 9}}}
 	digest, err := plan.digest()
@@ -388,7 +356,7 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 	if err := storePlan(plan, digest); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendPlanEvent(digest, planEvent{Kind: planChecked, At: s.now(), Class: 9, Pass: false, Why: "exceeds level"}); err != nil {
+	if err := appendPlanEvent(digest, planEvent{Kind: planChecked, At: s.now(), Class: 9, Pass: false, Why: "stops for the operator"}); err != nil {
 		t.Fatal(err)
 	}
 	page := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/plan/"+digest, nil, nil, testWebAuthnSelfAddr, cookie)
@@ -397,10 +365,9 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 		t.Fatalf("plan page: %d", page.Code)
 	}
 	if code := post("/desk/plan/"+digest, url.Values{"token": {m[1]}}); code != http.StatusOK {
-		t.Fatalf("class 9 plan with the session only = %d", code)
+		t.Fatalf("stopping plan with the session only = %d", code)
 	}
-	// 5. JSON desk mutations: level 8 with a lease, the gated
-	// /desk/actions verbs and close.
+	// 5. JSON desk mutations: the gated /desk/actions verbs and close.
 	jsonHeaders := func() http.Header {
 		h := selfHostSameOriginHeaders()
 		h.Set("Content-Type", "application/json")
@@ -413,45 +380,12 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 		return rec.Code, rec.Body.String()
 	}
 	setTask(Task{ID: "task-1", Status: StatusInProgress})
-	s.fullCfg.Autonomy.Max = 9
-	levelTask := &Task{ID: "task-1", Status: StatusInProgress}
-	s.autonomy = &tapAutonomyEnv{
-		env: autonomyEnv{
-			cfg:  &s.fullCfg,
-			show: func(string) (Task, error) { return *levelTask, nil },
-			setLabel: func(_, label string, add bool) error {
-				if add {
-					levelTask.Labels = append(levelTask.Labels, label)
-				}
-				return nil
-			},
-			note:  func(string, string) error { return nil },
-			agent: func(_, _ string) (*Agent, error) { return nil, nil },
-			now:   s.now,
-		},
-		notifyCoordinator: func(Config, Task, int, int, int, string, time.Time) (bool, string, error) { return true, "", nil },
-	}
-	if code, body := postJSON("/desk/autonomy/assertion/options", map[string]any{"bead": "task-1", "action": "set", "level": 8, "lease_duration": "1h"}); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {
-		t.Fatalf("autonomy L8 options under session = %d %s", code, body)
-	}
-	if code, body := postJSON("/desk/autonomy", map[string]any{"bead": "task-1", "action": "set", "level": 8, "lease_duration": "1h"}); code != http.StatusOK {
-		t.Fatalf("autonomy L8 lease with the session only = %d %s", code, body)
-	}
-	for _, req := range []map[string]any{
-		{"verb": "MERGE", "target": "task-1", "key": "k-merge"},
-		{"verb": "SET_LEVEL", "args": map[string]string{"level": "3"}, "key": "k-lvl"},
-		{"verb": "AUTONOMY_OFF", "key": "k-off"},
-		{"verb": "AUTONOMY_ON", "key": "k-on"},
-	} {
+	for _, req := range []map[string]any{{"verb": "MERGE", "target": "task-1", "key": "k-merge"}} {
 		if code, body := postJSON("/desk/actions/assertion/options", req); code != http.StatusOK || !strings.Contains(body, `"needs_passkey":false`) {
 			t.Errorf("%s options under session = %d %s", req["verb"], code, body)
 		}
-		want := http.StatusOK
-		if req["verb"] == "MERGE" {
-			want = http.StatusAccepted // queued as a job
-		}
-		if code, body := postJSON("/desk/actions", req); code != want {
-			t.Errorf("%s with the session only = %d %s, want %d", req["verb"], code, body, want)
+		if code, body := postJSON("/desk/actions", req); code != http.StatusAccepted {
+			t.Errorf("%s with the session only = %d %s", req["verb"], code, body)
 		}
 	}
 	closed := ""

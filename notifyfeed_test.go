@@ -167,7 +167,7 @@ func TestNotifyFeedRingBufferPersistenceTruncationAndPagination(t *testing.T) {
 	}
 }
 
-func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
+func TestNotifyFeedStopExtractionAndSanitization(t *testing.T) {
 	cfg, _, _ := setupNotifyTestEnv(t)
 	cfg.Desktop.Enabled = boolPtr(false)
 	cfg.Tap = TapConfig{Enabled: true, Port: 8642, Devices: []string{"phone"}}
@@ -310,40 +310,25 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 		byTask[ev.Items[0].Task] = ev
 	}
 
-	checkClass := func(task string, want *int) {
+	checkStop := func(task, want string) {
 		t.Helper()
 		ev, ok := byTask[task]
 		if !ok {
 			t.Fatalf("missing feed event for %s", task)
 		}
-		got := ev.Items[0].Class
-		if want == nil {
-			if got != nil {
-				t.Errorf("%s: class = %d, want nil", task, *got)
-			}
-			// Also confirm "class" key is omitted from JSON when nil.
-			b, _ := json.Marshal(ev.Items[0])
-			if strings.Contains(string(b), `"class"`) {
-				t.Errorf("%s: nil class should be omitted from JSON: %s", task, string(b))
-			}
-			return
+		if got := ev.Items[0].Stop; (got != "") != (want != "") || (want != "" && !strings.Contains(got, want)) {
+			t.Errorf("%s: stop = %q, want it to mention %q", task, got, want)
 		}
-		if got == nil || *got != *want {
-			t.Errorf("%s: class = %v, want %d", task, got, *want)
-			return
-		}
-		b, _ := json.Marshal(ev.Items[0])
-		if !strings.Contains(string(b), fmt.Sprintf(`"class":%d`, *want)) {
-			t.Errorf("%s: expected serialized class %d in %s", task, *want, string(b))
+		if ev.Items[0].Class != nil {
+			t.Errorf("%s: a new event still carries a class", task)
 		}
 	}
-
-	checkClass("task-opts-c7", intPtr(7))
-	checkClass("task-c0", intPtr(0))
-	checkClass("task-run-c8", intPtr(8))
-	checkClass("task-card", intPtr(8))
-	checkClass("task-stale-card", nil)
-	checkClass("task-blk", nil)
+	checkStop("task-opts-c7", "") // a dial-era class 7 is routine now
+	checkStop("task-c0", "")
+	checkStop("task-run-c8", "command")
+	checkStop("task-card", "stateful migration")
+	checkStop("task-stale-card", "")
+	checkStop("task-blk", "")
 }
 
 func TestNotifyFeedRecordsTickerWithoutDesktopOrSinks(t *testing.T) {
@@ -407,8 +392,8 @@ func TestNotifyFeedRecordsTickerWithoutDesktopOrSinks(t *testing.T) {
 	if !slices.Equal(gotKinds, []string{"needs_me", "worker_blocked", "pr_merged"}) {
 		t.Fatalf("feed event order/kinds = %v, want [needs_me worker_blocked pr_merged]", gotKinds)
 	}
-	if feed.Events[0].Items[0].Class == nil || *feed.Events[0].Items[0].Class != 7 {
-		t.Fatalf("expected class=7 on needs_me feed event, got %+v", feed.Events[0].Items)
+	if feed.Events[0].Items[0].Class != nil || feed.Events[0].Items[0].Stop != "" {
+		t.Fatalf("routine needs_me should carry neither class nor stop, got %+v", feed.Events[0].Items)
 	}
 
 	// Second identical tick must NOT duplicate any feed events.
@@ -580,7 +565,6 @@ func TestTapEventsHTTPEndpointAuthValidationReplayAndConcurrency(t *testing.T) {
 		}
 
 		// Populate 4 events and replay via HTTP cursor + event filter + limit.
-		c7 := 7
 		if err := appendNotifyFeedEvents([]NotifyEnvelope{
 			{
 				Version:  1,
@@ -589,7 +573,7 @@ func TestTapEventsHTTPEndpointAuthValidationReplayAndConcurrency(t *testing.T) {
 				Title:    "Quartermaster: needs_me",
 				Body:     "task-1: Approve prod deploy?",
 				InboxURL: "http://100.78.70.17:8642/inbox",
-				Items:    []NotifyItem{{Task: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Class: &c7}},
+				Items:    []NotifyItem{{Task: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Stop: "money"}},
 			},
 			{
 				Version: 1,
@@ -631,7 +615,7 @@ func TestTapEventsHTTPEndpointAuthValidationReplayAndConcurrency(t *testing.T) {
 		if p1.LatestSeq != 4 || p1.NextSince != 2 || !p1.HasMore || p1.Truncated || len(p1.Events) != 2 {
 			t.Fatalf("page 1 = %+v", p1)
 		}
-		if p1.Events[0].Seq != 1 || p1.Events[0].Items[0].Class == nil || *p1.Events[0].Items[0].Class != 7 {
+		if p1.Events[0].Seq != 1 || p1.Events[0].Items[0].Stop != "money" {
 			t.Fatalf("page 1 event 0 = %+v", p1.Events[0])
 		}
 
@@ -741,7 +725,6 @@ func TestNotifyCLIEventsCommand(t *testing.T) {
 		t.Fatalf("notify events --json should not create notify dir, stat err = %v", err)
 	}
 
-	c8 := 8
 	if err := appendNotifyFeedEvents([]NotifyEnvelope{
 		{
 			Version: 1,
@@ -749,7 +732,7 @@ func TestNotifyCLIEventsCommand(t *testing.T) {
 			At:      "2026-11-25T05:00:00Z",
 			Title:   "Quartermaster: needs_me",
 			Body:    "task-cli-1: Rotate token?",
-			Items:   []NotifyItem{{Task: "task-cli-1", Reason: "needs_me", Summary: "Rotate token?", Class: &c8}},
+			Items:   []NotifyItem{{Task: "task-cli-1", Reason: "needs_me", Summary: "Rotate token?", Stop: "secrets"}},
 		},
 		{
 			Version: 1,
@@ -769,7 +752,7 @@ func TestNotifyCLIEventsCommand(t *testing.T) {
 		t.Fatalf("notify events text: %v", err)
 	}
 	text := out.String()
-	for _, want := range []string{"latest_seq=2", "#1", "needs_me", "[C8]", "task-cli-1", "#2", "pr_merged", "task-cli-2"} {
+	for _, want := range []string{"latest_seq=2", "#1", "needs_me", "(needs you: secrets)", "task-cli-1", "#2", "pr_merged", "task-cli-2"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("text output missing %q:\n%s", want, text)
 		}
@@ -835,7 +818,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
           "bead": "task-1",
           "reason": "needs_me",
           "summary": "Approve prod deploy?",
-          "class": 7
+          "stop": "money"
         }
       ]
     },
@@ -884,7 +867,6 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c7 := 7
 	if err := appendNotifyFeedEvents([]NotifyEnvelope{
 		{
 			Version:  1,
@@ -893,7 +875,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 			Title:    "Quartermaster: needs_me",
 			Body:     "task-1: Approve prod deploy? http://100.78.70.17:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab sk_live_1234567890abcdef",
 			InboxURL: "http://100.78.70.17:8642/inbox",
-			Items:    []NotifyItem{{Task: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Class: &c7}},
+			Items:    []NotifyItem{{Task: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Stop: "money"}},
 		},
 	}); err != nil {
 		t.Fatalf("append notify 1: %v", err)

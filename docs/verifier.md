@@ -233,7 +233,7 @@ without ever being read as a failed round.
 ### Attested close (`on_unverifiable`)
 
 An unverifiable close escalates to the operator by default
-(`on_unverifiable = "operator"`), so a routine class 3 close the verifier
+(`on_unverifiable = "operator"`), so a routine close the verifier
 cannot reach waits for them. With
 
 ```toml
@@ -297,22 +297,21 @@ reason and nothing changes:
 4. The attestation names every criterion the run reported as policy-blocked,
    by exact text, once, each with non-empty `evidence` and `source`, and
    nothing else.
-5. The dial allows the coordinator a class 3 step on the task now (the same
-   check as every coordinator close: `autonomy off`, budgets and the breaker
-   apply). It is checked last.
+5. The task's circuit breaker hasn't tripped, the same check as every
+   coordinator close. It is checked last.
 6. The task is `open` or `in_progress`.
 
 On accept it notes `VERIFY: attested [coordinator]`, one line per criterion
 (`✓ (attested) <criterion> — <evidence> [<source>]`, whitespace collapsed to
 one line) and what the verifier could not check; closes the task exactly as a
 verified close does (labels, `rolling-out` cleared); journals `verify_attested`
-(class 3, action `close`, pass true); and notes `AUTO: [coordinator L<n> C3]
+(action `close`, pass true); and notes `AUTO: [coordinator]
 closed <task> on attestation — <k> criteria the verifier could not check`. A
 `verify_attested` record is never reused as a verifier pass, and after one a
 reopened task's next close runs the verifier again.
 
-When the coordinator cannot confirm a criterion (checking it needs a step
-above the task's level, or the evidence contradicts it), it does not attest:
+When the coordinator cannot confirm a criterion (checking it crosses a stop line,
+or the evidence contradicts it), it does not attest:
 it sets `needs_me` with a question. Attested closes are listed as their own
 kind ("closed on attestation") in catch-up's "decided without you" and in the
 digest and report; `quartermaster query` shows `verify_attested` in the

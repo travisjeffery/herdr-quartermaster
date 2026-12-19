@@ -20,8 +20,7 @@ import (
 // When a tracked blocking task transitions to closed or a referenced PR
 // transitions to MERGED, the ticker emits a deduplicated `unblocked` event.
 // If the unblocked task has a live idle worker (at rest, not `needs_me`, not
-// held/headless/parked/relaunching) and its autonomy level reaches Class 3,
-// the ticker wakes the worker once with the exact cleared blocker evidence and
+// held/headless/parked/relaunching), the ticker wakes the worker once with the exact cleared blocker evidence and
 // records an `AUTO: [ticker ...]` note; otherwise it surfaces `unblocked` to
 // the coordinator inbox. Deduplication state rides in TickerState (state.json)
 // so ticker restarts never repeat nudges.
@@ -436,7 +435,7 @@ type blockerWakeEnv struct {
 	agentFor        func(b Task) (*Agent, error)
 	wake            func(b Task, a Agent, text string) error
 	enforce         func(b Task, action, by string) (string, error)
-	enforceRollout  func(b Task, target, by string) (string, int, error)
+	enforceRollout  func(b Task, target, by string) (string, error)
 	dispatchRollout func(b Task, target string) (string, error)
 	event           func(Event) error
 	journal         func(journalRecord) error
@@ -477,12 +476,13 @@ func (t Ticker) liveBlockerWakeEnv() blockerWakeEnv {
 		enforce: func(b Task, action, by string) (string, error) {
 			return t.cfg.enforce(b, action, by)
 		},
-		enforceRollout: func(b Task, target, by string) (string, int, error) {
+		enforceRollout: func(b Task, target, by string) (string, error) {
 			return t.cfg.enforceRolloutDispatch(b, target, by)
 		},
 		dispatchRollout: func(b Task, _ string) (string, error) {
-			// Autonomy dial and budget were already enforced at the target's
-			// rollout class immediately prior via enforceRollout.
+			// The chain is the authorization, and the breaker was checked
+			// immediately prior via enforceRollout. The apply itself still
+			// goes through gate plan, which stops on a delete or replace.
 			return dispatch(t.cfg, t.herdr, b.ID, DispatchOpts{Role: roleRollout, By: t.cfg.operatorName()})
 		},
 		event:   writeEvent,
@@ -552,7 +552,7 @@ func (t Ticker) checkBlockers(
 }
 
 // blockerWakeupPass tracks dependency and referenced-PR blocker transitions
-// across ticks, wakes eligible idle non-needs_me workers at autonomy L3+, and
+// across ticks, wakes eligible idle non-needs_me workers, and
 // surfaces unblocked events to the coordinator inbox.
 func blockerWakeupPass(
 	cfg Config,
@@ -1018,7 +1018,7 @@ func blockerWakeupPass(
 }
 
 // handleClearedBlockers evaluates wakeup eligibility for task b's newly cleared
-// blockers, wakes an eligible idle non-needs_me worker at L3+, and records the
+// blockers, wakes an eligible idle non-needs_me worker, and records the
 // deduplicated unblocked event, note, and journal entry. Returns action="" only
 // when no wake occurred and the inbox event write failed (allowing retry).
 func handleClearedBlockers(
@@ -1058,14 +1058,15 @@ func handleClearedBlockers(
 			}
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: classHousekeeping, Action: blockerActionWoken, Pass: true, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: -1, Action: blockerActionWoken, Pass: true, Text: summary})
 		}
 		return blockerActionWoken, "woken by gh-pr watch", summary
 	}
 
 	// First-class chained rollout auto-dispatch: when an open role:rollout task
 	// with rollout-target:<target> clears its final blocker, auto-dispatch it
-	// if within the target's autonomy dial class (e.g. C5 configured dev at L5).
+	// The chain itself is the authorization; gate plan still stops the apply
+	// on a delete or a stateful replace.
 	if b.Status == StatusOpen && len(remainingDeps) == 0 && !hasRemainingOpenPRs {
 		if target, ok, err := isChainedRolloutTask(cfg, b); err == nil && ok {
 			return handleUnblockedChainedRollout(
@@ -1124,12 +1125,12 @@ func handleClearedBlockers(
 			}
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: classHousekeeping, Action: blockerActionNotified, Pass: false, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: -1, Action: blockerActionNotified, Pass: false, Text: summary})
 		}
 		return blockerActionNotified, skipReason, summary
 	}
 
-	// Eligible idle non-needs_me worker at L3+: wake once with exact cleared blocker(s).
+	// Eligible idle non-needs_me worker: wake once with exact cleared blocker(s).
 	prompt := blockerWakePrompt(b, cleared, remainingDeps)
 	if err := env.wake(b, *agent, prompt); err != nil {
 		summary := blockerInboxSummary(b, cleared, remainingDeps, blockerActionWakeFailed, err.Error())
@@ -1143,13 +1144,13 @@ func handleClearedBlockers(
 			})
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: classHousekeeping, Action: blockerActionWakeFailed, Pass: false, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: -1, Action: blockerActionWakeFailed, Pass: false, Text: summary})
 		}
 		return blockerActionWakeFailed, err.Error(), summary
 	}
 
 	if autoPrefix == "" {
-		autoPrefix = fmt.Sprintf("AUTO: [ticker L%d C%d]", classHousekeeping, classHousekeeping)
+		autoPrefix = "AUTO: [ticker]"
 	}
 	autoNote := fmt.Sprintf("%s woke idle worker after blocker cleared: %s", autoPrefix, desc)
 	noteOK := false
@@ -1170,8 +1171,8 @@ func handleClearedBlockers(
 		st.Threads[id] = snap
 	}
 	if env.journal != nil {
-		_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: classHousekeeping, Action: "blocker_wake", Pass: true, Text: autoNote})
-		_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: classHousekeeping, Action: blockerActionWoken, Pass: true, Text: desc})
+		_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: -1, Action: "blocker_wake", Pass: true, Text: autoNote})
+		_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: -1, Action: blockerActionWoken, Pass: true, Text: desc})
 	}
 	summary := blockerInboxSummary(b, cleared, remainingDeps, blockerActionWoken, "")
 	if env.event != nil {
@@ -1270,7 +1271,7 @@ func checkBlockerWakeEligibility(
 	return a, ""
 }
 
-// handleUnblockedChainedRollout evaluates and performs autonomy-dial-gated
+// handleUnblockedChainedRollout evaluates and performs
 // auto-dispatch for an open role:rollout task carrying rollout-target:<target>
 // once all of its blockers have cleared.
 func handleUnblockedChainedRollout(
@@ -1287,7 +1288,6 @@ func handleUnblockedChainedRollout(
 	now time.Time,
 ) (action, detail, line string) {
 	id := b.ID
-	targetCls := max(dispatchClass(b), cfg.Autonomy.targetClass(target))
 	skipReason := ""
 
 	switch {
@@ -1325,26 +1325,12 @@ func handleUnblockedChainedRollout(
 	}
 
 	var autoPrefix string
-	cls := targetCls
-	if skipReason == "" {
-		if env.enforceRollout != nil {
-			prefix, c, err := env.enforceRollout(b, target, "ticker")
-			if err != nil {
-				skipReason = err.Error()
-			} else {
-				autoPrefix = prefix
-				if c > 0 {
-					cls = c
-				}
-			}
+	if skipReason == "" && env.enforceRollout != nil {
+		prefix, err := env.enforceRollout(b, target, "ticker")
+		if err != nil {
+			skipReason = err.Error()
 		} else {
-			lvl, why := cfg.taskLevel(b, autonomyStopped())
-			prefix, err := cfg.allow(b.ID, "ticker", fmt.Sprintf("chained rollout dispatch (%s)", target), targetCls, lvl, why)
-			if err != nil {
-				skipReason = err.Error()
-			} else {
-				autoPrefix = prefix
-			}
+			autoPrefix = prefix
 		}
 	}
 
@@ -1362,7 +1348,7 @@ func handleUnblockedChainedRollout(
 			}
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: cls, Action: blockerActionNotified, Pass: false, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: -1, Action: blockerActionNotified, Pass: false, Text: summary})
 		}
 		return blockerActionNotified, skipReason, summary
 	}
@@ -1395,13 +1381,13 @@ func handleUnblockedChainedRollout(
 			})
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: cls, Action: blockerActionDispatchFailed, Pass: false, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: -1, Action: blockerActionDispatchFailed, Pass: false, Text: summary})
 		}
 		return blockerActionDispatchFailed, err.Error(), summary
 	}
 
 	if autoPrefix == "" {
-		autoPrefix = fmt.Sprintf("AUTO: [ticker L%d C%d]", cls, cls)
+		autoPrefix = "AUTO: [ticker]"
 	}
 	autoNote := fmt.Sprintf("%s auto-dispatched chained rollout task %s for target %s after blocker cleared: %s", autoPrefix, id, target, desc)
 	if dispatchMsg != "" {
@@ -1413,8 +1399,8 @@ func handleUnblockedChainedRollout(
 		}
 	}
 	if env.journal != nil {
-		_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: cls, Action: "rollout_dispatch", Pass: true, Text: autoNote})
-		_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: cls, Action: blockerActionDispatched, Pass: true, Text: desc})
+		_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: -1, Action: "rollout_dispatch", Pass: true, Text: autoNote})
+		_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: -1, Action: blockerActionDispatched, Pass: true, Text: desc})
 	}
 	summary := blockerInboxSummary(b, cleared, nil, blockerActionDispatched, "target "+target)
 	if env.event != nil {

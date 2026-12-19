@@ -394,7 +394,7 @@ func desktopNeedsMeSummary(th Thread) string {
 func pendingCommandReason(notes string) string {
 	lines := noteLines(notes)
 	end := len(lines)
-	for end > 0 && (isNonAnswerHousekeepingNote(lines[end-1]) || isClassLine(lines[end-1])) {
+	for end > 0 && (isNonAnswerHousekeepingNote(lines[end-1]) || isMarkerLine(lines[end-1])) {
 		end--
 	}
 	lines = lines[:end]
@@ -413,7 +413,7 @@ func pendingCommandReason(notes string) string {
 		return ""
 	}
 	next := lines[runIdx+1]
-	if isBookkeepingNote(next) || strings.HasPrefix(next, "RUN:") || isClassLine(next) {
+	if isBookkeepingNote(next) || strings.HasPrefix(next, "RUN:") || isMarkerLine(next) {
 		return ""
 	}
 	return next

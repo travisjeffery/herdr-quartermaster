@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"io/fs"
 	"maps"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Task coordinators ([delegated] task_coordinators, off by default): the

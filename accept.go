@@ -2640,7 +2640,7 @@ type closeEnv struct {
 	note      func(id, text string) error
 	setStatus func(id, status string) error
 	setLabel  func(id, label string, on bool) error
-	// enforce is the dial's check for closing on someone's behalf.
+	// enforce refuses a close while the task's breaker is tripped.
 	enforce func(b Task, by string) (string, error)
 	// verify runs the verifier on prompt in dir and returns its stdout.
 	verify func(dir, prompt string) (string, error)
@@ -3577,13 +3577,13 @@ func passSuperseded(recs []journalRecord, id string) bool {
 
 // escalateVerify hands a task the verifier could not settle to the operator:
 // one note with the verifier's side, the worker's close reason, a
-// recommendation and the CLASS line of the close being asked for, then
+// recommendation and the close being asked for, then
 // needs_me.
 func escalateVerify(env closeEnv, id string, note func(string), head, reason, recommendation, step string) error {
 	// The reason is the worker's text. Kept on one line, it cannot start a
-	// line of its own in the note (a RAN: result, a second CLASS line).
+	// line of its own in the note (a RAN: result, a second marker line).
 	reason = strings.Join(strings.Fields(reason), " ")
-	note(fmt.Sprintf("%s\nWorker's close reason: %s\nRecommendation: %s\nCLASS: 3 — %s", head, reason, recommendation, step))
+	note(fmt.Sprintf("%s\nWorker's close reason: %s\nRecommendation: %s\nAsked: %s", head, reason, recommendation, step))
 	return env.setStatus(id, StatusNeedsMe)
 }
 

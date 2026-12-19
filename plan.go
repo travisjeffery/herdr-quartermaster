@@ -25,9 +25,9 @@ import (
 )
 
 // Execution plans (docs/design/execution-plan.md): a plan is a list of typed
-// operations a worker proposes, checked against the dial before anything
-// runs. This file is the IR, its digest and the check; the executor that runs
-// approved plans comes later. Approval, by the dial or by the operator, binds to the
+// operations a worker proposes, checked against the stop lines before
+// anything runs. This file is the IR, its digest and the check; executor.go
+// runs approved plans. Approval, automated or by the operator, binds to the
 // plan's digest and expires, so a new head or a new preview needs a new one.
 
 // PlanAuthorityBinding binds a derived execution plan immutably to its
@@ -53,7 +53,7 @@ type PlanAuthorityBinding struct {
 
 // A Plan is what a worker proposes and quartermaster checks and approves.
 type Plan struct {
-	Task      string                `json:"bead"`                // compat: phase B (#434); the task it serves; the level comes from it
+	Task      string                `json:"bead"`                // compat: phase B (#434); the task it serves
 	Actor     string                `json:"actor,omitempty"`     // worker or coordinator, and its pane
 	Source    string                `json:"source,omitempty"`    // how it arrived: shim, mcp, hook, cli
 	Authority *PlanAuthorityBinding `json:"authority,omitempty"` // authoritative H1 parent receipt & slot lineage
@@ -66,20 +66,21 @@ type Step struct {
 	Args   map[string]string `json:"args,omitempty"`   // op-specific, already expanded
 	Pre    map[string]string `json:"pre,omitempty"`    // must still hold when the step runs: head_sha, plan_digest, rev
 	Text   string            `json:"text,omitempty"`   // for an opaque step, the exact argv or tool call
-	// Class is the class the proposer states. It can raise the step's class,
-	// never lower it.
+	// Class is a legacy impact class the proposer stated. It stays in the
+	// plan because the digest covers it; 8 or above reads as the proposer
+	// asking for the operator.
 	Class int `json:"class,omitempty"`
 }
 
 // opSpec is one row of the op table.
 type opSpec struct {
-	action string   // the dial action it is, for actionClass
+	action string   // what kind of step it is, for the journal
 	pre    []string // preconditions the step must carry
 }
 
 const opOpaque = "opaque"
 
-// ops is the op table. An op not in it is opaque, class 9.
+// ops is the op table. An op not in it is opaque, and stops.
 var ops = map[string]opSpec{
 	"github.pr.merge":     {action: "merge", pre: []string{"head_sha"}},
 	"github.pr.automerge": {action: "merge", pre: []string{"head_sha"}},
@@ -94,6 +95,9 @@ var (
 	githubTarget = regexp.MustCompile(`^github:([\w.-]+)/([\w.-]+)#([1-9][0-9]*)$`)
 	fullSHA      = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	errPlan      = errors.New("plan")
+	// errPlanWaiting is a plan that checked cleanly and waits for the
+	// operator, as opposed to one that couldn't be checked at all.
+	errPlanWaiting = errors.New("waiting for the operator")
 )
 
 // parsePlan reads a plan, checks its shape and normalizes it: an iac.apply
@@ -225,39 +229,38 @@ func sha256Hex(b []byte) string {
 // short is a digest as status lines show it.
 func short(d string) string { return d[:min(12, len(d))] }
 
-// stepClass is one step's class on task b and why: the highest of the op
-// table's (through actionClass and targetClass), gate's classification of an
-// apply's preview, and the class the step states.
-func (c Config) stepClass(b Task, s Step) (int, string) {
-	class, why := c.opClass(b, s)
-	if s.Class > class {
-		class, why = s.Class, why+fmt.Sprintf("; raised to %d as stated", s.Class)
+// stepStop is why a step stops for the operator, "" when it is routine, and
+// a plain description either way. A merge is routine here because the
+// executor reads current-head approval, threads, ownership and checks from
+// GitHub itself before it merges; whether merging was called for at all is
+// the task's and profile's business, in words. An apply is routine only
+// with a preview that parses, matches the counts the worker expected, and
+// contains no delete, replace or unknown operation. Anything opaque stops.
+func (c Config) stepStop(s Step) (stop, why string) {
+	if s.Class >= 8 {
+		_, why = c.opStop(s)
+		return "the proposer marked this step as needing the operator", why
 	}
-	return class, why
+	return c.opStop(s)
 }
 
-func (c Config) opClass(b Task, s Step) (int, string) {
+func (c Config) opStop(s Step) (string, string) {
 	switch s.Op {
 	case "github.pr.merge", "github.pr.automerge":
-		class, _ := c.actionClass(b, "merge", "", "")
-		m := githubTarget.FindStringSubmatch(s.Target)
-		if mc := c.Autonomy.MergeClass[m[2]]; mc > class {
-			class = mc
-		}
-		return class, "merge at " + short(s.Pre["head_sha"])
+		return "", "merge at " + short(s.Pre["head_sha"]) + ", readiness read from GitHub at merge time"
 	case "iac.apply":
 		tool, stack, _ := strings.Cut(s.Target, ":")
 		path := s.Args["preview"]
 		if path == "" {
-			return 9, "apply with no preview, so nothing to classify"
+			return "an apply with no preview", "apply with no preview, so nothing to check"
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return 9, "preview: " + err.Error()
+			return "an apply whose preview can't be read", "preview: " + err.Error()
 		}
 		pc, err := checkPlan(data)
 		if err != nil {
-			return 9, "preview: " + err.Error()
+			return "an apply whose preview can't be read", "preview: " + err.Error()
 		}
 		if pc.Format != tool {
 			pc.Problems = append(pc.Problems, fmt.Sprintf("the preview is %s output, the target %s", pc.Format, tool))
@@ -266,49 +269,56 @@ func (c Config) opClass(b Task, s Step) (int, string) {
 		if e != "" {
 			want, err := parseExpect(e)
 			if err != nil {
-				return 9, "expect: " + err.Error()
+				return "an apply with unreadable expected counts", "expect: " + err.Error()
 			}
 			pc.expect(want)
 		}
 		// The selectors the step carries (AWS_PROFILE, KUBECONFIG, ...) choose
 		// what it reaches too, so a production pattern matching one of them
-		// makes it production. Selectors can only raise the class to
-		// production, never lower a non-dev target to dev.
+		// makes it production in the description.
 		var env map[string]string
 		_ = json.Unmarshal([]byte(s.Args["env"]), &env)
 		maps.DeleteFunc(env, func(k, _ string) bool { return !slices.Contains(iacEnv, k) })
-		pc.classify(c.Autonomy, stack)
+		pc.classify(c.Targets, stack)
 		for _, k := range sortedKeys(env) {
-			if matchesTarget(env[k], c.Autonomy.Prod) {
-				pc.classify(c.Autonomy, env[k])
+			if matchesTarget(env[k], c.Targets.Prod) {
+				pc.classify(c.Targets, env[k])
 				break
 			}
 		}
 		pc.Target = stack
 		why := "apply on " + targetWord(pc) + ", preview " + counts(pc)
 		if len(env) > 0 {
-			why += " (with " + strings.Join(func() []string {
-				var kv []string
-				for _, k := range sortedKeys(env) {
-					kv = append(kv, k+"="+env[k])
-				}
-				return kv
-			}(), ", ") + ")"
+			var kv []string
+			for _, k := range sortedKeys(env) {
+				kv = append(kv, k+"="+env[k])
+			}
+			why += " (with " + strings.Join(kv, ", ") + ")"
 		}
-		if len(pc.Problems) > 0 {
-			// gate gives a plan with problems no class: it stops for the operator.
-			return 9, why + "; " + strings.Join(pc.Problems, "; ")
+		switch {
+		case len(pc.Problems) > 0:
+			return "an apply whose preview doesn't hold up", why + "; " + strings.Join(pc.Problems, "; ")
+		case !pc.ok():
+			return "a delete, replace or unknown operation", why + "; the preview deletes, replaces, or does something unknown"
+		case e == "":
+			return "an apply with no expected counts", why + "; no expected counts, so nothing says this is the change the worker meant"
 		}
-		if e == "" {
-			// The dial's rule: a step missing a precondition, here the
-			// change noted beforehand, is one class up.
-			return min(9, pc.Class+1), why + "; no expected counts, so one class up"
-		}
-		return pc.Class, why + ", as expected"
+		return "", why + ", as expected"
 	case opOpaque:
-		return 9, "opaque"
+		return "an opaque step quartermaster can't check", "opaque"
 	}
-	return 9, "unknown op, so opaque"
+	return "an unknown operation", "unknown op, so opaque"
+}
+
+// planStop is the first step of p that stops for the operator, "" when the
+// whole plan is routine.
+func (c Config) planStop(p Plan) string {
+	for i, s := range p.Steps {
+		if stop, why := c.stepStop(s); stop != "" {
+			return fmt.Sprintf("step %d (%s): %s — %s", i+1, s.Op, stop, why)
+		}
+	}
+	return ""
 }
 
 // counts is a preview's changes, as "create 1, update 2".
@@ -329,14 +339,15 @@ func counts(pc PlanCheck) string {
 // from plan check and approve; the executor (executor.go) adds intent and
 // outcome around every step, then one of the ends.
 type planEvent struct {
-	At    time.Time `json:"at"`
-	Kind  string    `json:"kind"`
-	Class int       `json:"class"`
-	Level int       `json:"level"`
-	Pass  bool      `json:"pass,omitempty"`
+	At   time.Time `json:"at"`
+	Kind string    `json:"kind"`
+	// Class and Level are dial-era fields; new events write -1.
+	Class int  `json:"class"`
+	Level int  `json:"level"`
+	Pass  bool `json:"pass,omitempty"`
 	// Why is what failed a check, or why a plan ended as it did.
 	Why     string    `json:"why,omitempty"`
-	By      string    `json:"by,omitempty"` // dial or operator
+	By      string    `json:"by,omitempty"` // quartermaster or the operator; old events say dial
 	Expires time.Time `json:"expires,omitzero"`
 	// Step (1-based) and Attempt are an intent's or an outcome's.
 	Step    int `json:"step,omitempty"`
@@ -564,10 +575,10 @@ func liveApproval(events []planEvent, now time.Time) (planEvent, bool) {
 
 const planUsage = "usage: quartermaster plan check <file|-> | approve <digest> --by <operator> [--for D] | status <digest> | run <file|-> | resume <digest>"
 
-// planCmd is `quartermaster plan`. check classifies a plan, stores it under
-// its digest and approves it by the dial when its class is at most the
-// task's level and the budgets allow; otherwise it exits nonzero, naming the
-// digest the operator approves. approve is for the operator. status shows a plan and its approval.
+// planCmd is `quartermaster plan`. check stores a plan under its digest and
+// approves it when every step is routine; a step that crosses a stop line
+// exits nonzero, naming the digest the operator approves. approve is for
+// the operator. status shows a plan and its approval.
 func planCmd(cfg Config, show func(string) (Task, error), pos []string, by string, ttl time.Duration, stdin io.Reader, w io.Writer) error {
 	if len(pos) != 2 {
 		return errors.New(planUsage)
@@ -629,7 +640,7 @@ func planCmd(cfg Config, show func(string) (Task, error), pos []string, by strin
 func approvePlan(cfg Config, show func(string) (Task, error), ref, by string, ttl time.Duration, via string, now time.Time) (string, error) {
 	if !cfg.isOperator(by) {
 		op := cfg.operatorName()
-		return "", fmt.Errorf("%w: plan approve is for the operator (--by %s); the dial approves with plan check", errNotAutonomous, op)
+		return "", fmt.Errorf("plan approve is for the operator (--by %s); a routine plan approves itself with plan check", op)
 	}
 	if ttl <= 0 {
 		ttl = approvalTTL
@@ -643,8 +654,7 @@ func approvePlan(cfg Config, show func(string) (Task, error), ref, by string, tt
 			"reason": "manual_digest_approve_forbidden_for_derived_plan",
 		}, "Manual digest-only plan approve is forbidden for authoritative derived plan %s; obtain fresh bound ApplyWait receipt authority.", short(digest))
 	}
-	class, _ := classifyPlan(cfg, show, p)
-	e := planEvent{At: now, Kind: planApproved, Class: class, Level: -1, Pass: true, By: by, Expires: now.Add(ttl)}
+	e := planEvent{At: now, Kind: planApproved, Class: -1, Level: -1, Pass: true, By: by, Expires: now.Add(ttl)}
 	if via != "" {
 		e.Evidence = "via " + via
 	}
@@ -653,7 +663,7 @@ func approvePlan(cfg Config, show func(string) (Task, error), ref, by string, tt
 	}
 	noteDecisionAnswered(decisionOutcome{Kind: decisionKindPlan, Task: p.Task, Subject: digest, Answer: "approved", By: by, Via: via})
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "plan %s (%s, class %d) approved by %s", short(digest), p.Task, class, by)
+	fmt.Fprintf(&sb, "plan %s (%s) approved by %s", short(digest), p.Task, by)
 	if via != "" {
 		fmt.Fprintf(&sb, " via %s", via)
 	}
@@ -667,7 +677,7 @@ func approvePlan(cfg Config, show func(string) (Task, error), ref, by string, tt
 	if via != "" {
 		text += " via " + via
 	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Task: p.Task, Class: class, Action: "plan", Pass: true, Text: text}); err != nil {
+	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Task: p.Task, Class: -1, Action: "plan", Pass: true, Text: text}); err != nil {
 		return sb.String(), err
 	}
 	return sb.String(), nil
@@ -680,20 +690,6 @@ func readPlanArg(arg string, stdin io.Reader) ([]byte, error) {
 	return os.ReadFile(arg)
 }
 
-// classifyPlan is p's class, the highest of its steps', on its task.
-func classifyPlan(cfg Config, show func(string) (Task, error), p Plan) (int, error) {
-	b, err := show(p.Task)
-	if err != nil {
-		return 9, err
-	}
-	class := 0
-	for _, s := range p.Steps {
-		c, _ := cfg.stepClass(b, s)
-		class = max(class, c)
-	}
-	return class, nil
-}
-
 // checkPlanFor is plan check on a parsed plan.
 func checkPlanFor(cfg Config, show func(string) (Task, error), p Plan, now time.Time, w io.Writer) error {
 	digest, err := p.digest()
@@ -704,37 +700,30 @@ func checkPlanFor(cfg Config, show func(string) (Task, error), p Plan, now time.
 	if err != nil {
 		return err
 	}
-	class, _ := classifyPlan(cfg, func(string) (Task, error) { return b, nil }, p)
-	lvl, why := cfg.taskLevel(b, autonomyStopped())
+	stop := cfg.planStop(p)
 	var fail error
 	switch {
 	case b.Status == StatusClosed:
-		fail = fmt.Errorf("%w: %s is closed", errNotAutonomous, b.ID)
-	case class > lvl:
-		if why != "" {
-			why = ", capped by " + why
+		fail = fmt.Errorf("%w: %s is closed", errPlanWaiting, b.ID)
+	case stop != "":
+		fail = fmt.Errorf("%w: plan %s crosses a stop line: %s", errPlanWaiting, short(digest), stop)
+	default:
+		if br, tripped := breakerFor(b.ID); tripped {
+			fail = fmt.Errorf("%w: %w: automated steps on %s are paused (%s)", errPlanWaiting, errBreaker, b.ID, br.Reason)
 		}
-		fail = fmt.Errorf("%w: plan %s is class %d, above %s's level %d%s", errNotAutonomous, short(digest), class, b.ID, lvl, why)
-	}
-	recs, err := readJournal(now.Add(-budgetWindow))
-	if err != nil {
-		return err
-	}
-	if spent := budgetSpent(cfg.Autonomy.Budget, recs, b.ID, class, ""); fail == nil && spent != "" {
-		fail = fmt.Errorf("%w: plan %s: %s", errNotAutonomous, short(digest), spent)
 	}
 	if err := storePlan(p, digest); err != nil {
 		return err
 	}
-	e := planEvent{At: now, Kind: planChecked, Class: class, Level: lvl, Pass: fail == nil}
+	e := planEvent{At: now, Kind: planChecked, Class: -1, Level: -1, Pass: fail == nil}
 	if fail != nil {
 		e.Why = fail.Error()
 	}
 	errs := []error{appendPlanEvent(digest, e)}
 	if fail == nil {
-		errs = append(errs, appendPlanEvent(digest, planEvent{At: now, Kind: planApproved, Class: class, Level: lvl, Pass: true, By: "dial", Expires: now.Add(approvalTTL)}))
+		errs = append(errs, appendPlanEvent(digest, planEvent{At: now, Kind: planApproved, Class: -1, Level: -1, Pass: true, By: "quartermaster", Expires: now.Add(approvalTTL)}))
 	}
-	rec := journalRecord{At: now, Kind: journalCheck, Task: b.ID, Class: class, Action: "plan", Pass: fail == nil, Text: "plan " + short(digest)}
+	rec := journalRecord{At: now, Kind: journalCheck, Task: b.ID, Class: -1, Action: "plan", Pass: fail == nil, Text: "plan " + short(digest)}
 	if fail != nil {
 		rec.Text = fail.Error()
 	}
@@ -744,32 +733,40 @@ func checkPlanFor(cfg Config, show func(string) (Task, error), p Plan, now time.
 	}
 	fmt.Fprint(w, renderPlan(cfg, b, p, digest))
 	if fail != nil {
-		if failedRun(append(recs, rec), b.ID) && lvl > breakerCap {
+		if recs, rerr := readJournal(now.Add(-journalWindow)); rerr == nil && failedRun(recs, b.ID) {
 			fail = errors.Join(fail, tripBreaker(b.ID, fmt.Sprintf("%d failed checks in a row", breakerRun), now))
 		}
 		op := cfg.operatorName()
 		fmt.Fprintf(w, "waiting for %s: quartermaster plan approve %s --by %s\n", op, digest, op)
 		return fail
 	}
-	fmt.Fprintf(w, "approved by the dial (level %d) until %s; advisory\n", lvl, now.Add(approvalTTL).Format("15:04"))
+	fmt.Fprintf(w, "approved: every step is routine; the approval lasts until %s\n", now.Add(approvalTTL).Format("15:04"))
 	return nil
 }
 
-// renderPlan is p, step by step with each step's class and why.
+// renderPlan is p, step by step, saying which steps stop and why.
 func renderPlan(cfg Config, b Task, p Plan, digest string) string {
 	var sb strings.Builder
-	top := 0
 	var lines []string
+	routine := true
 	for i, s := range p.Steps {
-		c, why := cfg.stepClass(b, s)
-		top = max(top, c)
+		stop, why := cfg.stepStop(s)
 		what := s.Target
 		if s.Op == opOpaque || s.Text != "" && what == "" {
 			what = strconv.Quote(s.Text)
 		}
-		lines = append(lines, fmt.Sprintf("  %d. %s %s: class %d (%s)", i+1, s.Op, what, c, why))
+		verdict := "routine"
+		if stop != "" {
+			routine = false
+			verdict = "stops for " + cfg.operatorName() + ": " + stop
+		}
+		lines = append(lines, fmt.Sprintf("  %d. %s %s: %s (%s)", i+1, s.Op, what, verdict, why))
 	}
-	fmt.Fprintf(&sb, "plan %s for %s: class %d, %d step(s)\n", short(digest), p.Task, top, len(p.Steps))
+	word := "routine"
+	if !routine {
+		word = "needs " + cfg.operatorName()
+	}
+	fmt.Fprintf(&sb, "plan %s for %s: %s, %d step(s)\n", short(digest), p.Task, word, len(p.Steps))
 	for _, l := range lines {
 		sb.WriteString(l + "\n")
 	}
