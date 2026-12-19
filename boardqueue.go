@@ -53,7 +53,7 @@ type queueItem struct {
 	question  *NeedsMeQuestion
 	rec       *int
 	recLabel  string
-	classN    int
+	stop      string
 	runCmd    string
 	snoozed   bool
 	snoozeExp time.Time
@@ -118,7 +118,6 @@ func buildQueueItems(rows []boardRow, snoozes SnoozeState, now time.Time, includ
 func classifyQueueRow(r boardRow) queueItem {
 	it := queueItem{
 		row:    r,
-		classN: -1,
 		search: searchText(r.task.ID, r.task.Title),
 	}
 	if r.agent != nil && r.agent.Status == "blocked" {
@@ -135,7 +134,7 @@ func classifyQueueRow(r boardRow) queueItem {
 			it.summary = "RUN: " + run.command
 		}
 		if run.question != nil {
-			it.classN = run.question.ClassN
+			it.stop = run.question.stopReason()
 			it.summary += " · question pending"
 		}
 		return it
@@ -144,7 +143,7 @@ func classifyQueueRow(r boardRow) queueItem {
 	if q, ok := parseNeedsMeQuestion(notes); ok {
 		qCopy := q
 		it.question = &qCopy
-		it.classN = q.ClassN
+		it.stop = q.stopReason()
 		it.rec = q.recommendation()
 		if it.rec != nil && *it.rec >= 1 && *it.rec <= len(q.Options) {
 			it.recLabel = q.Options[*it.rec-1].Label
@@ -160,7 +159,7 @@ func classifyQueueRow(r boardRow) queueItem {
 	if q, ok := parseFreeTextNeedsMeQuestion(notes); ok {
 		qCopy := q
 		it.question = &qCopy
-		it.classN = q.ClassN
+		it.stop = q.stopReason()
 		if q.isCritical() {
 			it.kind = queueKindCritical
 		} else {
@@ -601,8 +600,8 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 		}
 		var tags []string
 		tags = append(tags, badge)
-		if it.classN >= 0 {
-			tags = append(tags, fmt.Sprintf("C%d", it.classN))
+		if it.stop != "" {
+			tags = append(tags, "stop line")
 		}
 		if it.rec != nil {
 			tags = append(tags, fmt.Sprintf("★rec%d", *it.rec))
@@ -649,8 +648,8 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 
 func queueTagSuffix(it queueItem, w int) string {
 	var parts []string
-	if it.classN >= 0 {
-		parts = append(parts, fmt.Sprintf("C%d", it.classN))
+	if it.stop != "" {
+		parts = append(parts, "stop line: "+it.stop)
 	}
 	if it.rec != nil {
 		parts = append(parts, ansiGreen+ansiBold+fmt.Sprintf("★rec%d", *it.rec)+ansiReset)

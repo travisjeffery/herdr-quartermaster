@@ -13,12 +13,11 @@
   // chat message is about it. Every operation happens here; nothing
   // navigates away. State comes from /desk.json, the task-updates feed, the
   // live sessions stream and /desk/tasks/<id>.json, and every answer goes
-  // through the same signed decision routes, passkey binder and autonomy
+  // through the same signed decision routes, passkey binder
   // endpoint as before. The page never answers anything on its own: each
   // answer is an explicit Enter or click on an action it has spelled out.
 
   const chat = window.qmDeskChat || null;
-  const menu = window.qmDeskAutonomyMenu || null;
   const links = window.qmDeskTaskLinks || null;
   const md = window.qmDeskMarkdown || null;
 
@@ -107,9 +106,7 @@
   };
   const safeURL = (raw) => md?.sanitizeUrl?.(text(raw)) || '';
   const readAt = () => Number(storage.get(READ_KEY)) || 0;
-  const catalog = () => state.snap?.autonomy || null;
-  const selfHost = () => !!catalog()?.self_host;
-  const ctxFor = (task) => state.details.get(task)?.data?.autonomy || M.autonomyByTask(state.snap)[task] || null;
+  const selfHost = () => !!state.snap?.viewer?.self_host;
   const currentRow = () => state.rows.find((r) => r.key === state.sel) || null;
   const currentAction = () => { const r = state.peek ? null : currentRow(); return r?.type === 'decision' ? r.action : null; };
   const focusTask = () => state.peek || text(currentRow()?.task);
@@ -361,7 +358,7 @@
 
   // ---- task detail ----
 
-  const detailSig = (d) => JSON.stringify([d?.task, d?.relations, d?.execution, d?.autonomy, list(d?.pending_plans).map((p) => [p.digest, p.status]), d?.delegations, d?.milestones, d?.notes, d?.can_close, d?.can_add_note, d?.warnings]);
+  const detailSig = (d) => JSON.stringify([d?.task, d?.relations, d?.execution, d?.profile_text, d?.breaker, list(d?.pending_plans).map((p) => [p.digest, p.status]), d?.delegations, d?.milestones, d?.notes, d?.can_close, d?.can_add_note, d?.warnings]);
   let detailTimer = 0;
   function wantDetail(id, force = false) {
     if (!id || !links?.isValidTaskId?.(id)) return;
@@ -488,7 +485,7 @@
 
   // The same item as it stands now: its signed paths are reminted on every refresh.
   const liveAction = (action) => { const a = currentAction(); return a && M.actionID(a) === M.actionID(action) ? a : null; };
-  const armedVerb = (action) => (state.armed && state.armed.id === M.actionID(action) ? state.armed.verb : M.defaultVerb(action, ctxFor(action.task), catalog()));
+  const armedVerb = (action) => (state.armed && state.armed.id === M.actionID(action) ? state.armed.verb : M.defaultVerb(action));
 
   // Pick a verb. Picking never sends anything: only Enter or the Confirm
   // button does, on the action the page has spelled out.
@@ -520,7 +517,6 @@
     if (!action || !verb || state.busy || state.prompt) return;
     if (Date.now() < state.settleUntil) { toast('The selection just changed. Check it, then confirm again.', 'warn'); return; }
     if (verb.verb === 'choose') return runAnswer(action, text(verb.choice), '');
-    if (verb.verb === 'delegate') return runDelegate(action, verb);
     if (verb.verb === 'merge') return runMerge(action);
     if (verb.verb === 'ack') return runAck(action);
     return undefined;
@@ -536,16 +532,6 @@
       render();
     }
   }
-
-  const runDelegate = (action, plan) => busyWhile(selfHost() ? 'Verify with your passkey to hand this off…' : '', async () => {
-    const body = { task: action.task, action: 'set', level: plan.level, resume_coordinator: true };
-    if (plan.lease) body.lease_duration = plan.lease;
-    let res;
-    try { res = await mutate('/desk/autonomy', body, '/desk/autonomy/assertion/options'); } catch (err) { throw new Error(`Not handed off: ${err.message}`); }
-    markDone(action);
-    toast(`${action.task} is now L${plan.level}${plan.lease ? ` for ${plan.lease}` : ''}; the coordinator takes the recommendation.${res.warning ? ` ${res.warning}` : ''}`, res.warning ? 'warn' : 'ok');
-    void load(true);
-  });
 
   const runMerge = (action) => busyWhile(selfHost() ? 'Verify with your passkey to merge…' : '', async () => {
     const pr = Number(action.pr_number) > 0 ? ` PR #${Math.floor(Number(action.pr_number))}` : '';
@@ -853,20 +839,6 @@
     });
   }
 
-  function promptGlobalLevel() {
-    promptLine({
-      kind: 'level', title: 'Global autonomy level: 0 up to [autonomy] max, or 8 with a lease ("8 4h")', max: 8,
-      busyLabel: selfHost() ? 'Verify with your passkey to set the level…' : 'Setting…',
-      submit: async (value) => {
-        const want = M.parseGlobalLevel(value);
-        if (!want) throw new Error('Give a level 0–8; level 8 takes a lease of 1h, 4h or 8h.');
-        const res = await runAction('SET_LEVEL', '', want, { label: `Global level ${want.level}`, fallback: { draft: `Set the global autonomy level to L${want.level}` } });
-        state.prompt.busy = false;
-        closeStrip(res !== null);
-      },
-    });
-  }
-
   function promptClose(task) {
     if (!task) return;
     promptLine({
@@ -896,84 +868,6 @@
       submit: async (value) => { state.prompt.busy = false; await runAnswer(action, 'text', value); },
     });
   }
-
-  // The autonomy dial for one task: how far it may go without asking.
-  function promptLevel(task) {
-    if (!task) return;
-    const cat = menu?.parseAutonomyCatalog?.(catalog());
-    if (!cat) { toast('The autonomy levels have not loaded yet.', 'warn'); return; }
-    const ctx = menu.parseTaskAutonomy(ctxFor(task));
-    const pick = { level: ctx ? ctx.effective_level : cat.global_level, reset: false, lease: '', resume: true };
-    const inner = openStrip({ kind: 'level' }, `Autonomy for ${task}`, ['0–9 picks', 'r inherits the global level', 'Enter applies', 'Esc cancels']);
-    if (!inner) return;
-    const levels = h('div', { class: 'levels', role: 'group', 'aria-label': 'Level' });
-    const explain = h('div', { class: 'strip-explain' });
-    const extra = h('div', { class: 'levels' });
-    const status = h('div', { class: 'strip-status', role: 'status', 'aria-live': 'polite' });
-    const box = h('div', { tabindex: '-1' }, levels, explain, extra, status);
-    inner.append(box);
-    const prompt = state.prompt;
-    const resumable = () => !pick.reset && !!ctx && menu.canShowResumeCheckbox(ctx, pick.level, false, cat);
-    const paint = () => {
-      levels.replaceChildren(...Array.from({ length: 10 }, (_, n) => h('button', {
-        type: 'button', 'aria-pressed': !pick.reset && pick.level === n ? 'true' : 'false', class: ctx && ctx.effective_level === n ? 'current' : null,
-        title: cat.levels.find((l) => l.level === n)?.title, onclick: () => { pick.level = n; pick.reset = false; paint(); },
-      }, `L${n}`)), h('button', { type: 'button', 'aria-pressed': pick.reset ? 'true' : 'false', onclick: () => { pick.reset = true; paint(); } }, 'Inherit'));
-      const spec = cat.levels.find((l) => l.level === pick.level);
-      explain.textContent = pick.reset
-        ? `Removes this task's own level; it follows the global L${cat.global_level}.`
-        : [spec ? `L${pick.level} ${spec.title}.` : `L${pick.level}.`, spec && ctx ? menu.explainLevelForTask(spec, ctx, cat) : text(spec?.summary)].filter(Boolean).join(' ');
-      const bits = [];
-      if (!pick.reset && pick.level >= 8) {
-        if (!cat.lease_options.includes(pick.lease)) pick.lease = menu.defaultLeaseForLevel(pick.level, cat);
-        for (const opt of cat.lease_options) bits.push(h('button', { type: 'button', 'aria-pressed': pick.lease === opt ? 'true' : 'false', title: 'Lease length ([ and ] change it)', onclick: () => { pick.lease = opt; paint(); } }, opt));
-      }
-      if (resumable()) bits.push(h('button', { type: 'button', 'aria-pressed': pick.resume ? 'true' : 'false', title: 'Space toggles it', onclick: () => { pick.resume = !pick.resume; paint(); } }, 'Also hand the waiting call to the coordinator'));
-      extra.replaceChildren(...bits);
-    };
-    const apply = async () => {
-      if (prompt.busy) return;
-      prompt.busy = true;
-      status.textContent = selfHost() ? 'Verify with your passkey to change the level…' : 'Saving…';
-      status.className = 'strip-status';
-      const body = menu.buildAutonomyRequestPayload({ task, action: pick.reset ? 'reset' : 'set', level: pick.level, leaseDuration: pick.lease, resumeCoordinator: resumable() && pick.resume });
-      try {
-        const res = await mutate('/desk/autonomy', body, '/desk/autonomy/assertion/options');
-        prompt.busy = false;
-        closeStrip();
-        toast(`${text(res.message) || `${task} autonomy updated.`}${res.warning ? ` ${res.warning}` : ''}`, res.warning ? 'warn' : 'ok');
-        wantDetail(task, true);
-        void load(true);
-      } catch (err) {
-        if (state.prompt !== prompt) return;
-        prompt.busy = false;
-        status.textContent = `Not changed: ${text(err?.message) || 'network error'}`;
-        status.className = 'strip-status err';
-        box.focus();
-      }
-    };
-    box.addEventListener('keydown', (e) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const k = e.key;
-      const handled = () => { e.preventDefault(); e.stopPropagation(); };
-      if (/^[0-9]$/.test(k)) { handled(); pick.level = Number(k); pick.reset = false; paint(); return; }
-      if (k === 'r') { handled(); pick.reset = true; paint(); return; }
-      if (k === ' ' && resumable()) { handled(); pick.resume = !pick.resume; paint(); return; }
-      if ((k === '[' || k === ']') && !pick.reset && pick.level >= 8) {
-        handled();
-        const at = cat.lease_options.indexOf(pick.lease) + (k === ']' ? 1 : -1);
-        pick.lease = cat.lease_options[Math.max(0, Math.min(cat.lease_options.length - 1, at))];
-        paint();
-        return;
-      }
-      if (k === 'Enter') { handled(); void apply(); return; }
-      if (k === 'Escape') { handled(); closeStrip(); }
-    });
-    paint();
-    box.focus();
-  }
-
-  // ---- other task actions ----
 
   const prURLFor = (task) => {
     // A task opened from a link has no row: only its own detail names its PR.
@@ -1036,16 +930,13 @@
     const stat = (n, label, cls, title, onclick) => h('button', { type: 'button', class: `stat ${cls}${n ? '' : ' zero'}`, title, onclick }, h('span', { class: 'n', text: n }), label);
     const jump = (group) => () => { if (state.lens !== 'work') setLens('work'); const row = state.rows.find((r) => M.selectable(r) && (r.group === group || (group === 'you' && r.type === 'decision'))); if (row) select(row.key, { show: true }); };
     $('posture').replaceChildren(
-      h('span', {
-        class: `lvl${s.stopped ? ' stopped' : ''}`,
-        title: s.stopped ? 'Autonomy is off everywhere: every task is capped at L2.' : `Global autonomy level${s.cappedBy ? ` (capped by ${s.cappedBy})` : ''}. Steps at or below it run without asking; a task can carry its own level.`,
-      }, s.stopped ? 'Stopped' : s.level == null ? 'L?' : `L${s.level}`),
+      s.breakers ? h('span', { class: 'stat', title: 'Tasks paused by a circuit breaker after repeated failures' }, h('span', { class: 'n', text: s.breakers }), 'paused') : null,
       stat(s.needYou, 'need you', 'you', 'Go to the first decision (n)', jump('you')),
       stat(s.working, 'working', '', 'Agents working', jump('working')),
       stat(s.shipping, 'shipping', '', 'In review, merging or rolling out', jump('shipping')),
       stat(s.waiting, 'waiting', '', 'Waiting on another task or outside', jump('waiting')),
       stat(s.idle, 'idle', '', "Nobody's moving these", jump('idle')),
-      stat(s.ranWithoutYou, 'ran without you', 'auto', 'Steps the dial covered since you last cleared (u)', () => setLens('updates')),
+      stat(s.ranWithoutYou, 'ran without you', 'auto', 'Significant steps agents took since you last cleared (u)', () => setLens('updates')),
       s.parked ? h('span', { class: 'stat zero', title: 'Parked questions: snoozed, or with no agent for a while' }, h('span', { class: 'n', text: s.parked }), 'parked') : null,
     );
     const unread = $('unread');
@@ -1065,8 +956,8 @@
   function renderNav() {
     const rows = state.rows;
     const sig = JSON.stringify([state.sel, state.peek, state.lens, state.locked, !!state.snap, rows.map((r) => (r.type === 'header' ? [r.key, r.count, r.collapsed]
-      : r.type === 'decision' ? [r.key, r.later, r.action.title, r.action.class, r.action.question]
-        : r.type === 'task' ? [r.key, r.row.title, M.subline(r.row), r.row.live, r.row.level]
+      : r.type === 'decision' ? [r.key, r.later, r.action.title, r.action.stop, r.action.question]
+        : r.type === 'task' ? [r.key, r.row.title, M.subline(r.row), r.row.live]
           : [r.key, r.unread, r.text]))]);
     if (sig === navSig) return;
     navSig = sig;
@@ -1088,17 +979,17 @@
       if (r.type === 'decision') {
         const a = r.action;
         el.append(
-          h('div', { class: 'row-top' }, h('span', { class: `chip k-${text(a.kind)}`, text: a.kind }), a.class >= 0 ? h('span', { class: 'cls', text: `C${a.class}` }) : null,
+          h('div', { class: 'row-top' }, h('span', { class: `chip k-${text(a.kind)}`, text: a.kind }), a.stop ? h('span', { class: 'cls', text: 'stop line', title: a.stop }) : null,
             h('span', { class: 'row-title', text: a.title || a.task }), h('span', { class: 'row-end', text: r.later ? 'later' : M.ago(when(a.updated_at)) })),
           h('div', { class: 'row-sub', text: [a.task, firstLine(a.question)].filter(Boolean).join(' · ') }));
       } else if (r.type === 'task') {
         const t = r.row;
         el.append(
-          h('div', { class: 'row-top' }, t.state === 'checks failing' ? h('span', { class: 'chip s-bad', text: 'failing' }) : null, h('span', { class: 'row-title', text: t.title }), h('span', { class: 'row-end', text: [t.level, t.age].filter(Boolean).join(' ') })),
+          h('div', { class: 'row-top' }, t.state === 'checks failing' ? h('span', { class: 'chip s-bad', text: 'failing' }) : null, h('span', { class: 'row-title', text: t.title }), h('span', { class: 'row-end', text: t.age })),
           h('div', { class: 'row-sub' }, t.live ? h('span', { class: 'live', text: t.live }) : `${t.id} · ${M.subline(t)}`));
       } else {
         el.append(
-          h('div', { class: 'row-top' }, r.kind === 'auto' ? h('span', { class: 'chip auto', text: r.cls ? `C${r.cls}` : 'auto' }) : null, h('span', { class: 'row-title', text: r.text }), h('span', { class: 'row-end', text: r.at ? clock(r.at) : '' })),
+          h('div', { class: 'row-top' }, r.kind === 'auto' ? h('span', { class: 'chip auto', text: 'auto' }) : null, h('span', { class: 'row-title', text: r.text }), h('span', { class: 'row-end', text: r.at ? clock(r.at) : '' })),
           r.task ? h('div', { class: 'row-sub', text: r.task }) : null);
       }
       out.push(el);
@@ -1127,15 +1018,13 @@
   function decisionCard(action) {
     const queue = state.rows.filter((r) => r.type === 'decision');
     const at = queue.findIndex((r) => r.key === state.sel);
-    const ctx = ctxFor(action.task);
     const armed = armedVerb(action);
-    const plan = M.delegatePlan(action, ctx, catalog());
     const choices = M.choicesFor(action);
     const card = h('article', { class: `card k-${text(action.kind)}` });
     const expires = when(action.expires);
     card.append(h('div', { class: 'card-meta' },
       h('span', { class: `chip k-${text(action.kind)}`, text: action.kind }),
-      action.class >= 0 ? h('span', { class: 'cls', text: `C${action.class}`, title: `Impact class ${action.class}` }) : null,
+      action.stop ? h('span', { class: 'cls', text: `stop line: ${action.stop}` }) : null,
       taskChip(action.task),
       expires ? h('span', { text: expires > Date.now() ? `expires ${clock(expires)}` : 'expired' }) : null,
       action.deadline ? h('span', { class: 'deadline', text: M.describeDeadline(action.deadline, stamp), title: 'A [decisions] deadline: palette › Cancel the deadline' }) : null,
@@ -1144,17 +1033,8 @@
     card.append(h('h2', { class: 'title', text: action.title || action.task }));
     if (action.question) card.append(linked(h('p', { class: 'question' }), action.question));
     if (action.evidence) card.append(h('p', { class: 'evidence', text: action.evidence }));
-    if (ctx?.blocked_summary) card.append(h('p', { class: 'why', text: ctx.blocked_summary }));
 
     const box = h('div', { class: 'choices' });
-    if (plan) {
-      box.append(choiceButton({
-        key: 'a', cls: 'delegate', tag: 'hands it back', tagClass: 'auto', armed: armed?.verb === 'delegate',
-        label: `Let the coordinator decide at L${plan.level}${plan.lease ? ` for ${plan.lease}` : ''}`,
-        desc: `Raises ${action.task} to L${plan.level} for its remaining steps${plan.lease ? ' until the lease ends' : ''}. The coordinator re-checks this wait and takes the recommendation.`,
-        onclick: () => arm(action, { verb: 'delegate', level: plan.level, lease: plan.lease }),
-      }));
-    }
     for (const c of choices) {
       box.append(choiceButton({ key: c.key, label: c.label, desc: c.description, tag: c.recommended ? 'Recommended' : '', armed: armed?.verb === 'choose' && text(armed.choice) === c.number, onclick: () => arm(action, { verb: 'choose', choice: c.number }) }));
     }
@@ -1202,7 +1082,6 @@
     }
     const t = d.task || {};
     const x = d.execution || {};
-    const auto = d.autonomy || null;
     const live = M.sessionsByTask(state.sessions)[id];
     const closed = text(t.status) === 'closed';
     out.push(h('div', { class: 'task-head' },
@@ -1210,17 +1089,15 @@
       Number.isInteger(t.priority) ? h('span', { class: 'cls', text: `P${t.priority}` }) : null,
       t.issue_type ? h('span', { text: t.issue_type }) : null,
       t.repo ? h('span', { text: t.repo }) : null,
-      auto ? h('span', { class: 'chip auto', title: 'Autonomy for this task (l changes it)', text: text(auto.mark) || `L${auto.effective_level}` }) : null,
-      list(t.labels).filter((l) => !/^(repo|autonomy):/.test(l)).map((l) => h('span', { class: 'chip', text: l }))));
+      t.profile ? h('span', { class: 'chip auto', title: text(d.profile_text), text: `${t.profile} profile` }) : null,
+      list(t.labels).filter((l) => !/^(repo:|autonomy:|autonomous$|supervised$|gate:strict$)/.test(l)).map((l) => h('span', { class: 'chip', text: l }))));
     if (!underDecision) out.push(h('h2', { class: 'title', text: t.title || id }));
-    const banner = auto && menu ? menu.buildTaskBanner(menu.parseTaskAutonomy(auto), menu.parseAutonomyCatalog(catalog() || d.autonomy_catalog)) : null;
-    if (banner) out.push(h('div', { class: `banner tone-${banner.tone}`, text: banner.text }));
+    if (d.breaker) out.push(h('div', { class: 'banner tone-warn', text: `Paused by a circuit breaker: ${d.breaker}. Reset it with quartermaster breaker reset ${id}.` }));
     for (const w of list(d.warnings)) out.push(h('div', { class: 'banner tone-warn', text: w }));
 
     const acts = h('div', { class: 'actions' });
     if (!underDecision) acts.append(act('Ask the desk', 'c', () => compose(id)));
     if (d.can_add_note) acts.append(act('Note', 'e', () => promptNote(id)));
-    if (auto) acts.append(act('Level', 'l', () => promptLevel(id)));
     if (x.has_worker) acts.append(act('Nudge', 'b', () => compose(id, chat?.NUDGE_DRAFT)), act('Open session', 'O', () => void openSession(id)));
     if (!underDecision && prURLFor(id)) acts.append(act('PR ↗', 'o', () => openPR(id)));
     acts.append(act('Copy ID', 'y', () => copy(id, 'Task ID')));
@@ -1256,7 +1133,7 @@
     ].filter(([, v]) => v?.id);
     if (rel.length) out.push(section('Related tasks', relList(rel)));
     for (const p of list(d.pending_plans)) {
-      out.push(section(`Plan ${text(p.short_digest)} · C${p.class} · ${text(p.status)}`, p.why ? h('p', { class: 'evidence', text: p.why }) : null,
+      out.push(section(`Plan ${text(p.short_digest)}${p.stop ? ` · stops for you: ${p.stop}` : ''} · ${text(p.status)}`, p.why ? h('p', { class: 'evidence', text: p.why }) : null,
         h('ol', { class: 'md-ol' }, list(p.steps).map((s) => h('li', { text: [s.op, s.target, s.text, s.iac?.summary].filter(Boolean).join(' ') })))));
     }
     const dlg = list(d.delegations);
@@ -1305,7 +1182,7 @@
     const live = task ? M.sessionsByTask(state.sessions)[task] : null;
     const sig = JSON.stringify([
       shown, state.locked, state.busy, state.full, !!state.snap, state.online,
-      action ? [M.actionID(action), action.title, action.question, action.evidence, action.details, action.command, action.answer, action.expires, M.choicesFor(action).map((c) => [c.number, c.label, c.description, c.recommended]), armedVerb(action), ctxFor(action.task), M.takesText(action)] : null,
+      action ? [M.actionID(action), action.title, action.question, action.evidence, action.details, action.command, action.answer, action.expires, M.choicesFor(action).map((c) => [c.number, c.label, c.description, c.recommended]), armedVerb(action), action.stop, M.takesText(action)] : null,
       row?.type === 'event' ? row.raw : null,
       entry ? [entry.sig, entry.error, entry.loading && !entry.data] : null,
       live ? [live.state, live.summary, live.tool] : null,
@@ -1318,7 +1195,7 @@
     if (state.locked || (!row && !state.peek)) inner.append(hero());
     else {
       if (action) inner.append(decisionCard(action));
-      if (row?.type === 'event') inner.append(h('article', { class: 'card' }, h('div', { class: 'card-meta' }, h('span', { class: `chip${row.kind === 'auto' ? ' auto' : ''}`, text: row.kind === 'auto' ? 'ran without you' : row.kind === 'answered' ? 'answered' : row.kind === 'change' ? 'changed' : 'update' }), row.cls ? h('span', { class: 'cls', text: `C${row.cls}` }) : null, row.at ? h('span', { text: stamp(row.at) }) : null), linked(h('p', { class: 'question' }), row.text)));
+      if (row?.type === 'event') inner.append(h('article', { class: 'card' }, h('div', { class: 'card-meta' }, h('span', { class: `chip${row.kind === 'auto' ? ' auto' : ''}`, text: row.kind === 'auto' ? 'ran without you' : row.kind === 'answered' ? 'answered' : row.kind === 'change' ? 'changed' : 'update' }), row.at ? h('span', { text: stamp(row.at) }) : null), linked(h('p', { class: 'question' }), row.text)));
       if (task) inner.append(...taskDetail(task, !!action));
     }
     const top = focusShown === shown ? focusEl.scrollTop : 0;
@@ -1338,10 +1215,9 @@
     else if (state.zone === 'chat') out.push(hint(['j', 'k'], 'message'), hint(['r'], 'reply'), hint(['y'], 'copy'), hint(['c'], 'write'), hint(['Esc'], 'back to the list'));
     else if (action) {
       out.push(hint(['↵'], 'confirm'), hint(['1', '…'], 'pick'));
-      if (M.delegatePlan(action, ctxFor(action.task), catalog())) out.push(hint(['a'], 'hand it back'));
       if (M.takesText(action)) out.push(hint(['t'], 'write'));
-      out.push(hint(['s'], 'skip'), hint(['x'], 'close task'), hint(['e'], 'note'), hint(['l'], 'level'), hint(['c'], 'ask the desk'));
-    } else if (focusTask()) out.push(hint(['e'], 'note'), hint(['l'], 'level'), hint(['x'], 'close'), hint(['b'], 'nudge'), hint(['O'], 'session'), hint(['c'], 'ask the desk'), hint(['n'], 'next decision'));
+      out.push(hint(['s'], 'skip'), hint(['x'], 'close task'), hint(['e'], 'note'), hint(['c'], 'ask the desk'));
+    } else if (focusTask()) out.push(hint(['e'], 'note'), hint(['x'], 'close'), hint(['b'], 'nudge'), hint(['O'], 'session'), hint(['c'], 'ask the desk'), hint(['n'], 'next decision'));
     else out.push(hint(['j', 'k'], 'move'), hint(['n'], 'next decision'), hint(['c'], 'tell the desk'));
     out.push(hint(['m'], 'messages'), hint(['Ctrl K'], 'commands'), hint(['?'], 'keys'));
     $('hints').replaceChildren(...out);
@@ -1370,8 +1246,6 @@
     if (action) {
       const armed = armedVerb(action);
       if (armed) add(`Confirm: ${M.describeVerb(armed, action)}`, () => void confirmVerb(action, armed), '↵');
-      const plan = M.delegatePlan(action, ctxFor(action.task), catalog());
-      if (plan) add(`Hand back: let the coordinator decide ${action.task} at L${plan.level}`, () => arm(action, { verb: 'delegate', level: plan.level, lease: plan.lease }), 'a', 'delegate let it decide');
       for (const c of M.choicesFor(action)) add(`Pick ${c.key}. ${c.label}`, () => arm(action, { verb: 'choose', choice: c.number }), c.key, 'answer choose');
       if (M.takesText(action)) add('Answer in your own words', () => promptText(action), 't', 'free text write');
       if (action.command) add('Copy the command to run', () => copy(action.command, 'Command'), 'Y');
@@ -1381,7 +1255,6 @@
     if (task) {
       add(`Ask the desk about ${task}`, () => compose(task), 'c', 'chat message');
       add(`Add a note to ${task}`, () => promptNote(task), 'e');
-      add(`Set the autonomy level for ${task}`, () => promptLevel(task), 'l', 'dial');
       add(`Nudge ${task}`, () => compose(task, chat?.NUDGE_DRAFT), 'b', 'resume stalled');
       add(`Stop the worker on ${task}`, () => void busyWhile(selfHost() ? 'Verify with your passkey…' : '', () => runAction('STOP', task, {}, { label: `Stop ${task}`, fallback: { task, draft: `${task}: stop the worker` } })), '', 'halt exit');
       add(`Resume ${task}`, () => void busyWhile(selfHost() ? 'Verify with your passkey…' : '', () => runAction('RESUME', task, {}, { label: `Resume ${task}`, fallback: { task, draft: `${task}: resume` } })), '', 'restart worker');
@@ -1395,9 +1268,6 @@
     add('Browse messages', () => { setZone('chat', { focus: false }); chat?.enterLog?.(); }, 'm', 'chat history');
     add('New task', () => promptCreateTask(), '', 'create start work');
     add('Desk status', () => void chat?.send?.('status'), '', 'overview');
-    add('Set the global autonomy level', () => promptGlobalLevel(), '', 'dial');
-    add('Stop autonomy everywhere', () => void busyWhile(selfHost() ? 'Verify with your passkey…' : '', () => runAction('AUTONOMY_OFF', '', {}, { label: 'Autonomy off', fallback: { draft: 'Turn autonomy off everywhere (quartermaster autonomy off).' } })), '', 'halt pause');
-    add('Turn autonomy back on', () => void busyWhile(selfHost() ? 'Verify with your passkey…' : '', () => runAction('AUTONOMY_ON', '', {}, { label: 'Autonomy on', fallback: { draft: 'Turn autonomy back on (quartermaster autonomy on).' } })), '', 'resume');
     add('Show work', () => setLens('work'), 'w');
     if (state.collapsed.size) add('Unfold every section', () => { state.collapsed.clear(); storage.set(FOLD_KEY, ''); render(); }, '', 'expand');
     add('Show updates', () => setLens('updates'), 'u', 'ran without you changes feed');
@@ -1452,8 +1322,8 @@
 
   const KEYS = [
     ['Move', [['j / k', 'Next / previous row'], ['J / K', 'Next / previous section'], ['g / G', 'First / last row'], ['n / N', 'Next / previous decision'], ['z', 'Fold the section'], ['w / u', 'Work / updates'], ['/', 'Filter the list'], ['Space', 'Scroll the detail'], ['Esc', 'Back out one step']]],
-    ['Decide', [['Enter', 'Confirm the highlighted action'], ['1 – 9', 'Pick that answer'], ['a', 'Hand it back to the coordinator'], ['t', 'Answer in your own words'], ['s', 'Skip for now'], ['f', 'Full context'], ['Y', 'Copy the command to run']]],
-    ['Task', [['e', 'Add a note'], ['l', 'Autonomy level'], ['x', 'Close the task'], ['b', 'Nudge the worker'], ['O', 'Open the worker session'], ['o', 'Open the pull request'], ['y', 'Copy the task ID']]],
+    ['Decide', [['Enter', 'Confirm the highlighted action'], ['1 – 9', 'Pick that answer'], ['t', 'Answer in your own words'], ['s', 'Skip for now'], ['f', 'Full context'], ['Y', 'Copy the command to run']]],
+    ['Task', [['e', 'Add a note'], ['x', 'Close the task'], ['b', 'Nudge the worker'], ['O', 'Open the worker session'], ['o', 'Open the pull request'], ['y', 'Copy the task ID']]],
     ['Desk chat', [['c', 'Write to the desk about the selection'], ['r', 'Reply to a message'], ['m', 'Browse messages'], ['↑ / Alt ↑ ↓', 'Choose the message to reply to, from the box'], ['Enter', 'Send'], ['Shift Enter', 'New line']]],
     ['Everything else', [['Ctrl K', 'Every command, by name'], ['U', 'Mark updates as read'], ['R', 'Refresh now'], ['?', 'This list']]],
   ];
@@ -1481,7 +1351,6 @@
       case 'z': toggleFold(row?.type === 'decision' ? 'you' : row?.group || row?.kind); return true;
       case ' ': focusEl.scrollBy({ top: (e.shiftKey ? -0.8 : 0.8) * focusEl.clientHeight, behavior: 'smooth' }); return true;
       case 'e': if (task) promptNote(task); return true;
-      case 'l': if (task) promptLevel(task); return true;
       case 'x': if (task) promptClose(task); return true;
       case 'b': if (task) compose(task, chat?.NUDGE_DRAFT); return true;
       case 'o': if (task) openPR(task); return true;
@@ -1499,12 +1368,6 @@
       return true;
     }
     switch (k) {
-      case 'a': {
-        const plan = M.delegatePlan(action, ctxFor(action.task), catalog());
-        if (plan) arm(action, { verb: 'delegate', level: plan.level, lease: plan.lease });
-        else toast('This one cannot be handed back: it needs your own answer.', 'warn');
-        return true;
-      }
       case 't': if (M.takesText(action)) promptText(action); else toast('This decision takes one of its listed answers.', 'warn'); return true;
       case 's': skip(action); return true;
       case 'f': state.full = !state.full; focusSig = ''; renderFocus(); return true;

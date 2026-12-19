@@ -581,9 +581,9 @@ func TestTimerTickHookLifecycleAndIdempotency(t *testing.T) {
 	if err != nil || reloaded.Status != TimerStatusFired || reloaded.FiredAt == nil || !reloaded.FiredAt.Equal(dueAt) {
 		t.Fatalf("reloaded fired timer = %+v, err=%v", reloaded, err)
 	}
-	// Verify autonomy state was not created or mutated.
-	if _, err := os.Stat(autonomyStatePath()); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("timer tick touched autonomy state: %v", err)
+	// Verify breaker state was not created or mutated.
+	if _, err := os.Stat(breakerStatePath()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("timer tick touched breaker state: %v", err)
 	}
 
 	// Repeated ticks with advancing clock must NOT double-fire and must NOT lose the inbox item.

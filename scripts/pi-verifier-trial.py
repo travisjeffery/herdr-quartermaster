@@ -32,7 +32,7 @@ env.update(QUARTERMASTER_CONFIG_DIR=str(config), QUARTERMASTER_STATE_DIR=str(sta
 env["PATH"] = str(bins) + os.pathsep + env["PATH"]
 config.joinpath("config.toml").write_text(
     f'repo = {json.dumps(str(repo))}\ntasks_dir = {json.dumps(env["QUARTERMASTER_TASKS_DIR"])}\n'
-    'base_branch = "main"\n[autonomy]\nlevel = 4\nmax = 4\n'
+    'base_branch = "main"\n'
     f'[verifier]\nbackend = "pi"\nmodel = {json.dumps(args.model)}\nminutes = 2\n')
 
 # All task operations are fixture-only. Unexpected calls fail closed.

@@ -47,22 +47,12 @@ func TestLayer2FenceRefusesOperatorAuthority(t *testing.T) {
 		{"job", "cancel", "j-1"},
 		{"focus", "b-1"},
 		{"board"},
-		{"autonomy", "level", "9", "b-1", "--for", "1h"},
-		{"autonomy", "level", "--for", "4h", "8"},
-		{"autonomy", "level", "-", "b-1"},
-		{"autonomy", "on"},
-		{"autonomy", "grant", "b-1"},
-		{"autonomy", "revoke", "b-1"},
-		// A value flag's value is not taken for the level, and a flag ahead
-		// of the subcommand does not hide it: the command reads both so.
-		{"autonomy", "level", "--by", "coordinator", "5", "b-1"},
-		{"autonomy", "--probe", "level", "5", "b-1"},
-		{"autonomy", "--for", "1h", "level", "8"},
-		{"autonomy", "--json", "grant", "b-1"},
-		{"autonomy", "--by=coordinator", "on"},
-		{"autonomy", "--class", "3", "revoke", "b-1"},
-		// One the command's flag set refuses fails closed.
-		{"autonomy", "level", "--no-such-flag", "5", "b-1"},
+		{"breaker", "reset", "b-1"},
+		// A flag ahead of the subcommand does not hide it: the command
+		// reads both so. One its flag set refuses fails closed.
+		{"breaker", "--json", "reset", "b-1"},
+		{"breaker", "--json=true", "reset", "b-1"},
+		{"breaker", "--no-such-flag", "reset", "b-1"},
 	}
 	for _, layer := range []string{layerEnv, layerEnvLegacy} {
 		t.Run(layer, func(t *testing.T) {
@@ -95,32 +85,17 @@ func TestLayer2FenceAllows(t *testing.T) {
 	for _, args := range [][]string{
 		{"dispatch", "b-1"},
 		{"dispatch", "b-1", "--by", "coordinator"},
-		{"answer", "b-1", "1", "--expect", "abcd1234", "--class", "3"},
+		{"answer", "b-1", "1", "--expect", "abcd1234"},
 		{"close", "b-1", "--reason", "shipped", "--by", "worker"},
 		{"stale", "--release"},
 		{"job", "cancel", "j-1", "--by", "coordinator"},
 		{"coordinator", "reply", "dlg-0123456789ab", "--status", "done", "--summary", "by alice's request"},
 		{"tell", "b-1", "--by alice is not a flag here"},
 		{"context"},
-		{"autonomy", "level"},
-		{"autonomy", "status"},
-		{"autonomy", "off"},
-		{"autonomy", "check", "b-1", "--class", "3"},
-		{"autonomy", "check", "b-1", "--action", "merge", "--probe"},
-		// Value flags are read as the command reads them: their values are
-		// not a level to set.
-		{"autonomy", "level", "--by", "coordinator"},
-		{"autonomy", "level", "-by", "coordinator"},
-		{"autonomy", "level", "--by=coordinator"},
-		{"autonomy", "level", "--for", "4h"},
-		{"autonomy", "level", "--since", "24h", "--json"},
-		{"autonomy", "status", "--json"},
-		{"autonomy", "--by", "coordinator", "level"},
-		{"autonomy", "--probe", "check", "b-1", "--class", "3"},
-		{"autonomy", "check", "b-1", "--action", "apply", "--target", "dev"},
-		{"autonomy", "check", "b-1", "--action", "spend", "--amount", "40"},
-		{"autonomy", "--json", "off"},
-		{"autonomy", "level", "-h"},
+		{"profile", "b-1"},
+		{"breaker"},
+		{"breaker", "--json"},
+		{"breaker", "-h"},
 	} {
 		if err := layer2OperatorFence(cfg, exec, args); err != nil {
 			t.Errorf("Layer 2 %q refused: %v", args, err)

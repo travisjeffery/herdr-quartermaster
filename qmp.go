@@ -328,7 +328,7 @@ const (
 	qmpAttestDevice = "device"
 	// qmpAttestClaimed: a local process said it acts for the operator.
 	qmpAttestClaimed = "claimed"
-	// qmpAttestAgent: an agent acted within the dial.
+	// qmpAttestAgent: an agent acted on a task.
 	qmpAttestAgent = "agent"
 	// qmpAttestSystem: the ticker did it by rule.
 	qmpAttestSystem = "system"
@@ -380,7 +380,7 @@ type qmpAttestation struct {
 	Harness []string `json:"harness,omitempty"`
 	Pane    string   `json:"pane,omitempty"`
 	Relayed bool     `json:"relayed"`
-	// agent: the role, and what the autonomy check saw.
+	// agent: the role, and what the breaker check saw.
 	Role         string `json:"role,omitempty"`
 	LevelChecked *int   `json:"level_checked,omitempty"`
 	ClassChecked *int   `json:"class_checked,omitempty"`
@@ -451,7 +451,7 @@ func qmpLocalActor(cfg Config, getenv func(string) string, by, via string, tty *
 		a.Kind = by
 	default:
 		// The CLI's --by defaults to coordinator, and every caller that is
-		// not the operator is held to the dial as the coordinator is.
+		// not the operator counts as automation, as the coordinator does.
 		a.Kind = qmpKindCoordinator
 	}
 	if a.Kind == qmpKindCoordinator && a.Name == "" && cfg.CoordinatorName != "" {

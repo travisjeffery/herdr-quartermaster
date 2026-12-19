@@ -518,8 +518,6 @@ def main():
                         "--option", "Stop campaign without publishing changes",
                         "--recommend", "1",
                         "--rationale", "Iteration budget reached; finalize verified gains cleanly.",
-                        "--class", "2",
-                        "--class-reason", "finalize or extend bounded autoresearch campaign",
                     ],
                 )
         if asked:
@@ -556,8 +554,6 @@ def main():
                         "--option", "Stop campaign without publishing changes",
                         "--recommend", "1",
                         "--rationale", "Diminishing returns across consecutive non-keeps.",
-                        "--class", "2",
-                        "--class-reason", "decide next step after autoresearch plateau",
                     ],
                 )
         if asked:

@@ -161,11 +161,11 @@ func waitingNotes(notes []string) int {
 	if len(notes) == 0 {
 		return 0
 	}
-	// Skip trailing CLASS: and non-answer housekeeping lines (e.g. autonomy
-	// level changes or AUTO handoff notes) when checking for a live structured
+	// Skip trailing markers and non-answer housekeeping lines (e.g. AUTO
+	// handoff notes) when checking for a live structured
 	// QUESTION:/OPTIONS: block at the tail.
 	end := len(notes) - 1
-	for end >= 0 && (isClassLine(notes[end]) || isNonAnswerHousekeepingNote(notes[end])) {
+	for end >= 0 && (isMarkerLine(notes[end]) || isNonAnswerHousekeepingNote(notes[end])) {
 		end--
 	}
 	if end >= 0 && questionOptionRe.MatchString(notes[end]) {
@@ -608,8 +608,8 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 				for _, ev := range parts.evidence {
 					appendWrappedCapped(&out, ansiDim, ansiDim, "  Evidence: ", "    ", ev, w, 2)
 				}
-				if q.Class != "" {
-					para(ansiDim, "  ", "Class "+q.Class)
+				if why := q.stopReason(); why != "" {
+					para(ansiDim, "  ", "Stop line: "+why)
 				}
 				para(ansiDim, "  ", fmt.Sprintf("1-%d pick · f ★rec · t text · A opens the structured question", len(q.Options)))
 				return

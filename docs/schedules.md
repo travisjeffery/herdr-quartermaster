@@ -1,6 +1,6 @@
 # Standing scheduled missions
 
-Standing schedules (`[schedules.<name>]` in `config.toml` + `quartermaster schedule`) let Quartermaster own recurring operational work safely — nightly test-flake sweeps, weekly repository hygiene checks, or periodic dependency audits — without piling up duplicate tasks or bypassing the autonomy dial.
+Standing schedules (`[schedules.<name>]` in `config.toml` + `quartermaster schedule`) let Quartermaster own recurring operational work safely — nightly test-flake sweeps, weekly repository hygiene checks, or periodic dependency audits — without piling up duplicate tasks.
 
 ## Quick examples
 
@@ -22,7 +22,6 @@ Run the flaky-test reproduction suite on main, summarize any new flakes, and ope
 role = "investigator"
 priority = 2
 labels = ["quality"]
-autonomy = 3
 lock = "flake-sweep"
 auto_dispatch = true
 
@@ -48,7 +47,6 @@ Follow the distill skill (`~/.local/state/quartermaster/skills/distill/SKILL.md`
 role = "investigator"
 priority = 3
 labels = ["maintenance", "distill"]
-autonomy = 3
 auto_dispatch = false
 ```
 
@@ -82,11 +80,9 @@ Schedule names must match `^[a-z0-9][a-z0-9_-]*$`. Every schedule is validated s
 | `role` | string | `""` | Optional built-in or configured `[roles.<name>]` role; adds `role:<name>` label. |
 | `agent` | string | `""` | Optional worker agent override (`claude`, `codex`, `muse`, `pi`, `agy`, or `auto`). |
 | `priority` | int | `2` | Task priority (`0`–`4`). |
-| `labels` | `[]string` | `[]` | Extra task labels. Quartermaster always adds `schedule:<name>`. Forbidden: `schedule:*`, `autonomy:*`, `autonomous`, `supervised` (use `autonomy` instead). |
-| `autonomy` | int | *(unset)* | Optional per-task `autonomy:N` cap (`0`–`[autonomy] max`; never `8` or `9`). |
-| `allow_actions` | `[]string` | `[]` | Optional explicit action names from the autonomy action table (e.g. `["approve"]`) authorized for tasks matching this schedule even above their standing level. Rejects empty/whitespace entries, duplicates, unknown actions, and class-9 meta/settings actions (`classifier`, `loosen-settings`). |
+| `labels` | `[]string` | `[]` | Extra task labels. Quartermaster always adds `schedule:<name>`. Forbidden: `schedule:*` and dial-era labels. |
 | `lock` | string | `""` | Optional shared resource lock name; adds `lock:<name>` label. |
-| `auto_dispatch` | bool | `false` | `false` creates the open task and emits `schedule_created`. `true` dispatches only when the autonomy check passes; otherwise leaves the task open and emits `schedule_due`. |
+| `auto_dispatch` | bool | `false` | `false` creates the open task and emits `schedule_created`. `true` dispatches it; a tripped breaker leaves the task open and emits `schedule_due`. |
 
 ### Cron and interval semantics
 
@@ -105,23 +101,15 @@ Quartermaster always labels scheduled tasks with `schedule:<name>`. Before creat
 - The outcome is recorded as `skipped_active` with the active task ID.
 - Even `quartermaster schedule run <name> --force` enforces active-task deduplication so recurring jobs never pile up duplicate work.
 
-### Autonomy dial gating
+### The schedule is the authorization
 
-Standing schedules never bypass the autonomy dial or silently raise autonomy:
+Writing a schedule is the decision to run that mission, so dispatch does not re-check it against a number:
 
 - **`auto_dispatch = false` (default):** creates the open task and emits a `schedule_created` inbox event for the coordinator.
-- **`auto_dispatch = true`:** creates the task, then checks Class 3 (`dispatch`, or the higher target/spend class required by `role:rollout` / `role:autoresearch`) against the effective standing level — clamped by `schedule.autonomy`, `[autonomy] max`, `autonomy-off` (`stopCap = 2`), and the rolling-hour dispatch budget.
-  - If allowed, dispatches the worker with the schedule's configured `agent` and `role` and records `dispatched`.
-  - If denied, leaves the task `open`, emits a `schedule_due` inbox event explaining why auto-dispatch was held, and records `autonomy_denied`.
-- **Never raises autonomy:** if `[schedules.<name>] autonomy = 5` is configured while the global dial is `L2`, the effective level stays `L2` and the created task is clamped to `autonomy:2`.
-- **No unattended L8/L9 or lease escalation:** `autonomy = 8` or `9` is rejected at config load, and if a global `L8` lease (active or not-yet-expired) is present when a schedule fires, Quartermaster ignores the lease, evaluates against the pre-lease standing global level (`Prev`, or `[autonomy] level` if unset, clamped to `min([autonomy] max, 7)`), and pins the created task to that standing level so it never inherits or retains a lease escalation.
-- **Schedule-scoped `allow_actions`:** When a standing mission needs one narrow action above its standing level (for example `allow_actions = ["approve"]` on a scheduled PR review mission capped at `L5`), configure `allow_actions` on `[schedules.<name>]` in `config.toml`:
-  - Read strictly from `config.toml` — never from mutable task labels or descriptions.
-  - Matches only when the task carries the single `schedule:<name>` label for that configured table (multiple distinct `schedule:*` labels or unconfigured names fail closed) and, if the schedule pins a role or repo, the matching sole `role:<role>` / `repo:<repo>` label.
-  - Grants only explicit `--action <A>` checks (and matching enforced command actions) listed in `allow_actions`; generic `--class N` checks, bare checks, and other actions of the same class (such as `delete`, `secret`, or `apply`) remain gated at the task's standing level.
-  - Never permits class-9 meta/settings actions (`classifier`, `loosen-settings`) or any action whose resolved class reaches 9 (such as `[autonomy] merge_class = 9`), and always respects `quartermaster autonomy off`, `[autonomy] enabled = false`, circuit breakers, and `[autonomy.budget]`.
-  - Audited in `journal.jsonl` and `AUTO:` notes with `schedule:<name> allow_actions` alongside the action's real impact class.
-- **Operator override:** `quartermaster schedule run <name> --force --by <operator>` (e.g. `--by human`) authorizes dispatch as the operator while still honoring `schedule.autonomy` caps and active-task deduplication.
+- **`auto_dispatch = true`:** creates and dispatches the task with the schedule's configured `agent` and `role`. A tripped circuit breaker, or an autoresearch mission with no spend bound, leaves it `open`, emits `schedule_due` saying why, and records `held`.
+- **How far the worker goes** comes from the mission text and the repository profile in its brief, with the usual stop lines. If a mission should approve low-risk pull requests, say so in its description; there is no action allowlist to keep in sync with it.
+- Retired `autonomy` and `allow_actions` keys fail config load, so a schedule cannot look capped when it is not.
+- **Operator override:** `quartermaster schedule run <name> --force --by <operator>` dispatches as the operator, still honoring active-task deduplication.
 
 ### Inbox lifecycle
 
@@ -129,7 +117,7 @@ Both `schedule_created` and `schedule_due` inbox items stay visible in the coord
 
 ### Durable state and zero-churn ticker integration
 
-- State is persisted atomically (temp file + rename under `<state dir>/schedules.lock`) in `<state dir>/schedules.json`, recording `last_fired_at`, `last_bead_id`, `last_outcome` (`created`, `dispatched`, `skipped_active`, `autonomy_denied`, `error`), `last_error`, and `next_due_at`.
+- State is persisted atomically (temp file + rename under `<state dir>/schedules.lock`) in `<state dir>/schedules.json`, recording `last_fired_at`, `last_bead_id`, `last_outcome` (`created`, `dispatched`, `skipped_active`, `held`, `error`), `last_error`, and `next_due_at`.
 - Inside `Ticker.once`, schedule checks are throttled to at most once per minute. When no schedules are configured or no schedule is due, the ticker spawns **zero subprocesses** and performs **zero disk writes** (neither `schedules.json` nor `schedules.lock` is touched).
 - Corrupt `schedules.json` files fail closed rather than silently resetting state and double-firing schedules.
 - Every evaluation outcome is audited in `<state dir>/journal.jsonl` under kind `"schedule"`.

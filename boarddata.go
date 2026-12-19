@@ -100,14 +100,13 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 		live[b.ID] = true
 	}
 	now := time.Now()
-	auto := loadAutonomySnapshot(now)
 	children := openChildCounts(data.Tasks)
 	sections := map[Group][]boardRow{}
 	for _, b := range data.Tasks {
 		if b.Status != StatusOpen && b.Status != StatusInProgress && b.Status != StatusNeedsMe && b.Status != StatusBlocked {
 			continue
 		}
-		th := threadForAtRaw(cfg, data.State, b, byName, now, auto)
+		th := threadForAtRaw(cfg, data.State, b, byName, now)
 		th.Blockers = waitsOn(b, live)
 		th.OpenChildren = children[b.ID]
 		th = th.derive()
@@ -216,7 +215,9 @@ func queuedRow(st TickerState, th Thread) boardRow {
 	if role, err := taskRole(b); err == nil && role != "" && role != roleImplementer {
 		parts = append(parts, "role:"+role)
 	}
-	parts = append(parts, th.Level)
+	if th.Profile != "" && th.Profile != "default" {
+		parts = append(parts, th.Profile+" profile")
+	}
 	line := strings.Join(parts, " · ")
 	var urls []string
 	for _, pr := range prs {

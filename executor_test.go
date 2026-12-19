@@ -64,7 +64,7 @@ type execFixture struct {
 }
 
 // newExecFixture is an executor over a fresh state dir with task b-1 at
-// autonomy level 4, where a merge (class 4) is approved by the dial.
+// a routine merge approves automatically.
 func newExecFixture(t *testing.T) *execFixture {
 	t.Helper()
 	if os.Getenv("QM_CRASH_HELPER") == "" && os.Getenv("QM_KEEP_STATE") == "" {
@@ -76,7 +76,7 @@ func newExecFixture(t *testing.T) *execFixture {
 		t.Fatal(err)
 	}
 	f.x = &executor{
-		cfg: strictGateConfig(),
+		cfg: defaultConfig(),
 		show: func(id string) (Task, error) {
 			if id != f.task.ID {
 				return Task{}, errors.New("no task " + id)
@@ -264,7 +264,7 @@ func TestExecutorCrashMidStep(t *testing.T) {
 		if got := f.kinds(); !slices.Equal(got, []string{"intent 1/1", "needs_me"}) {
 			t.Errorf("events %v", got)
 		}
-		if len(f.asked) != 1 || !strings.Contains(f.asked[0], "isn't retry-safe") || !strings.Contains(f.asked[0], "CLASS: 4") {
+		if len(f.asked) != 1 || !strings.Contains(f.asked[0], "isn't retry-safe") {
 			t.Errorf("asked %q", f.asked)
 		}
 		if f.r.calls() != 0 {
@@ -324,20 +324,20 @@ func TestExecutorUnknownOutcome(t *testing.T) {
 }
 
 func TestExecutorRechecksBeforeEachStep(t *testing.T) {
-	// The level drops after step 1: step 2 doesn't run.
+	// The breaker trips after step 1: step 2 doesn't run.
 	f := newExecFixture(t)
 	f.check(twoMerges("b-1"))
-	f.x.runners["github.pr.merge"] = &lowerAfter{fakeRunner: f.r, f: f}
+	f.x.runners["github.pr.merge"] = &tripAfter{fakeRunner: f.r, f: f}
 	if kind := f.runPlan(); kind != planNeedsMe {
 		t.Fatalf("ended %s: %v", kind, f.kinds())
 	}
 	if got := f.kinds(); !slices.Equal(got, []string{"intent 1/1", "outcome 1 ok", "needs_me"}) {
 		t.Errorf("events %v", got)
 	}
-	if len(f.asked) != 1 || !strings.Contains(f.asked[0], "above b-1's level 3") {
+	if len(f.asked) != 1 || !strings.Contains(f.asked[0], "circuit breaker has tripped") {
 		t.Errorf("asked %q", f.asked)
 	}
-	// TJ approves it: it goes on from step 2, above the level.
+	// TJ approves the digest: it goes on from step 2, breaker notwithstanding.
 	out, err := (&planCLI{t: t, cfg: f.x.cfg, task: f.task}).run("TJ", 0, "approve", f.digest)
 	if err != nil {
 		t.Fatal(err)
@@ -369,15 +369,15 @@ func TestExecutorRechecksBeforeEachStep(t *testing.T) {
 	}
 }
 
-// lowerAfter lowers the task's level to 3 once a step has run.
-type lowerAfter struct {
+// tripAfter trips the breaker once a step has run.
+type tripAfter struct {
 	*fakeRunner
 	f *execFixture
 }
 
-func (l *lowerAfter) do(ctx context.Context, s Step, tag string) (string, error) {
+func (l *tripAfter) do(ctx context.Context, s Step, tag string) (string, error) {
 	ev, err := l.fakeRunner.do(ctx, s, tag)
-	l.f.task.Labels = []string{"autonomy:3"}
+	_ = tripBreaker(l.f.task.ID, "repeated failures", time.Now())
 	return ev, err
 }
 
@@ -449,18 +449,20 @@ func TestExecutorSockets(t *testing.T) {
 	if err := planRun([]byte(plan), &out); err != nil {
 		t.Fatalf("plan run: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "approved by the dial") || !strings.Contains(out.String(), "done") {
+	if !strings.Contains(out.String(), "approved: every step is routine") || !strings.Contains(out.String(), "done") {
 		t.Errorf("output:\n%s", out.String())
 	}
 	// The socket names the task: a plan for another is refused.
 	if err := planRun([]byte(mergePlan("b-2")), io.Discard); err == nil || !strings.Contains(err.Error(), "on b-1's socket") {
 		t.Errorf("plan for b-2 on b-1's socket: %v", err)
 	}
-	// Above the level: waiting for TJ, nothing run.
-	f.task.Labels = []string{"autonomy:3"}
+	// A tripped breaker: waiting for TJ, nothing run.
+	if err := tripBreaker("b-1", "repeated failures", time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	calls := f.r.calls()
-	if err := planRun([]byte(twoMerges("b-1")), io.Discard); err == nil || !strings.Contains(err.Error(), "above b-1's level 3") || f.r.calls() != calls {
-		t.Errorf("above the level: %v", err)
+	if err := planRun([]byte(twoMerges("b-1")), io.Discard); err == nil || !strings.Contains(err.Error(), "circuit breaker tripped") || f.r.calls() != calls {
+		t.Errorf("paused: %v", err)
 	}
 	// TJ approves; plan resume runs it through the control socket.
 	f.digest = mustDigest(t, mustParse(t, twoMerges("b-1")))

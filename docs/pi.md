@@ -205,8 +205,8 @@ passed with `-e`):
   blocked; the inbox gets "at an approval prompt [hash]" with the command,
   the hook's reason and two options, `1 Yes, run it` and `2 No, block it`;
   `quartermaster prompt <task>` shows it and
-  `quartermaster answer <task> <n> --expect <hash> [--class N]` answers it,
-  with the same autonomy check as a Claude prompt. The session records
+  `quartermaster answer <task> <n> --expect <hash>` answers it,
+  with the same prompt rules as a Claude prompt. The session records
   `quartermaster.ask` and `quartermaster.answer` custom entries. With no
   answer within `ask_timeout` (default 10m), or with no control socket, it
   blocks with the usual hand-off. The list starts empty, so nothing asks
@@ -287,7 +287,7 @@ is always the client, one JSON line each way (`picontrol.go`):
 written from `[agents.pi]` on each pi start and read on each ask. The token
 keeps out other users and stale clients; it does not keep out the worker,
 which runs as the same user, any more than a pane does. An answer still goes
-through `quartermaster answer`'s autonomy check. If the socket is missing or
+through `quartermaster answer`'s prompt rules. If the socket is missing or
 doesn't answer, quartermaster types into the pane and the guards block, as
 before. This fallback applies only to workers; the coordinator has a separate
 [notification-only channel](pi-coordinator-inbox.md), with durable coalescing,

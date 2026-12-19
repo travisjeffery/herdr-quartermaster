@@ -332,23 +332,23 @@ func TestIACRunner(t *testing.T) {
 					t.Errorf("ran in the worktree: %s", c)
 				}
 			}
-			// parsePlan binds the preview's digest, and the class is gate's.
+			// parsePlan binds the preview's digest, and the verdict is gate's.
 			p, err := parsePlan(mustJSON(t, Plan{Task: "b-1", Steps: []Step{s}}))
 			if err != nil {
 				t.Fatal(err)
 			}
 			s = p.Steps[0]
 			cfg := defaultConfig()
-			cfg.Autonomy.Prod = []string{"prod"}
-			if c, why := cfg.stepClass(Task{ID: "b-1"}, s); c != 6 || !strings.Contains(why, "as expected") {
-				t.Errorf("class %d (%s), want 6 as expected", c, why)
+			cfg.Targets.Prod = []string{"prod"}
+			if stop, why := cfg.stepStop(s); stop != "" || !strings.Contains(why, "as expected") {
+				t.Errorf("stop %q (%s), want routine as expected", stop, why)
 			}
 			// A production selector makes it production, whatever the target says.
 			prodProfile := s
 			prodProfile.Args = maps.Clone(s.Args)
 			prodProfile.Args["env"] = `{"AWS_PROFILE":"prod"}`
-			if c, why := cfg.stepClass(Task{ID: "b-1"}, prodProfile); c != 7 || !strings.Contains(why, "AWS_PROFILE=prod") {
-				t.Errorf("prod profile: class %d (%s), want 7", c, why)
+			if stop, why := cfg.stepStop(prodProfile); stop != "" || !strings.Contains(why, "production") || !strings.Contains(why, "AWS_PROFILE=prod") {
+				t.Errorf("prod profile: stop %q (%s), want production named", stop, why)
 			}
 			if err := r.pre(ctx, s); err != nil {
 				t.Fatalf("pre: %v", err)
@@ -485,9 +485,9 @@ func TestExecutorIACApply(t *testing.T) {
 	tools := &fakeIACTools{t: t, planCode: 2}
 	// gate:strict keeps this at its own level 6: fast mode now covers C7 by
 	// default, and this test covers the wait-for-approval path itself.
-	task := Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:6", LabelGateStrict}}
+	task := Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:6", "gate:strict"}}
 	cfg := defaultConfig()
-	cfg.Autonomy.Prod = []string{"prod"}
+	cfg.Targets.Prod = []string{"prod"}
 	var asked []string
 	x := &executor{
 		cfg:     cfg,
@@ -508,9 +508,9 @@ func TestExecutorIACApply(t *testing.T) {
 		return x.submit(ctx, "b-1", mustJSON(t, Plan{Source: "shim", Steps: []Step{s}}))
 	}
 
-	// Staging at level 6: approved by the dial and applied.
+	// Staging, additive and as expected: routine, and applied.
 	resp := submit("tofu:app/infra/staging", nil)
-	if resp.State != planDone || !strings.Contains(resp.Output, "applied tofu:app/infra/staging") || !strings.Contains(resp.Output, "class 6") {
+	if resp.State != planDone || !strings.Contains(resp.Output, "applied tofu:app/infra/staging") {
 		t.Fatalf("staging: %+v", resp)
 	}
 	p, _, err := loadPlan(resp.Digest)
@@ -524,12 +524,20 @@ func TestExecutorIACApply(t *testing.T) {
 		t.Errorf("a done apply kept its checkout: %v", err)
 	}
 
-	// Production is class 7, above level 6: previewed, then waiting for TJ
-	// with nothing applied and the checkout kept for the resume.
+	// Production is not a level any more: an additive preview that matches
+	// its expected counts is routine there too.
 	applies := len(tools.ran("tofu apply"))
 	resp = submit("tofu:app/infra/prod", nil)
-	if resp.State != "waiting" || !strings.Contains(resp.Why, "class 7, above b-1's level 6") || len(tools.ran("tofu apply")) != applies {
+	if resp.State != planDone || len(tools.ran("tofu apply")) != applies+1 {
 		t.Fatalf("prod: %+v", resp)
+	}
+
+	// Without expected counts nothing says the preview is the change meant,
+	// so it stops for TJ with nothing applied and the checkout kept.
+	applies = len(tools.ran("tofu apply"))
+	resp = submit("tofu:app/infra/staging", func(s *Step) { delete(s.Args, "expect") })
+	if resp.State != "waiting" || !strings.Contains(resp.Why, "stop line") || len(tools.ran("tofu apply")) != applies {
+		t.Fatalf("no expect: %+v", resp)
 	}
 	p, digest, err := loadPlan(resp.Digest)
 	if err != nil {
@@ -544,12 +552,6 @@ func TestExecutorIACApply(t *testing.T) {
 	tools.planCode = 2
 	if kind, err := x.execPlan(ctx, digest); err != nil || kind != planDone || len(tools.ran("tofu apply")) != applies+1 {
 		t.Errorf("resume after TJ's approval: %s %v", kind, err)
-	}
-
-	// Without expected counts, staging is one class up.
-	resp = submit("tofu:app/infra/staging", func(s *Step) { delete(s.Args, "expect") })
-	if resp.State != "waiting" || !strings.Contains(resp.Why, "class 7") {
-		t.Errorf("no expect: %+v", resp)
 	}
 
 	// A preview the worker brings isn't taken: the executor makes its own.

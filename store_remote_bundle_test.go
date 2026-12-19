@@ -429,15 +429,16 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 		t.Fatalf("task show mismatch: %+v", gotTask)
 	}
 
-	// Task close goes through the close checks of `quartermaster close`, which
-	// a level-0 task stops before any write.
+	// Task close goes through the close checks of `quartermaster close`. A
+	// remote worker can't read breaker state, and unreadable state counts as
+	// tripped, so the close stops before any write rather than guessing.
 	for _, closeArgs := range [][]string{
 		{"close", createdTask.ID},
 		{"update", createdTask.ID, "--status", "closed"},
 		{"status", createdTask.ID, "closed"},
 	} {
-		if _, err := runTask(closeArgs...); err == nil || !strings.Contains(err.Error(), "not autonomous") {
-			t.Fatalf("task %v = %v, want the autonomy refusal", closeArgs, err)
+		if _, err := runTask(closeArgs...); err == nil || !strings.Contains(err.Error(), "circuit breaker") {
+			t.Fatalf("task %v = %v, want the breaker refusal", closeArgs, err)
 		}
 	}
 	ts, release, err := openTaskStore(ctx, Config{}, os.Getenv, storeBackendPG, "remote-claude")
@@ -484,8 +485,8 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 		t.Fatalf("task show mismatch: %+v", secondShown[0])
 	}
 	for _, closeArgs := range [][]string{{"close", secondTask.ID, "--reason", "nope"}, {"update", secondTask.ID, "--status", "closed"}} {
-		if _, err := runTask(closeArgs...); err == nil || !strings.Contains(err.Error(), "not autonomous") {
-			t.Fatalf("task %v = %v, want the autonomy refusal", closeArgs, err)
+		if _, err := runTask(closeArgs...); err == nil || !strings.Contains(err.Error(), "circuit breaker") {
+			t.Fatalf("task %v = %v, want the breaker refusal", closeArgs, err)
 		}
 	}
 

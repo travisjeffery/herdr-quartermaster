@@ -38,8 +38,8 @@ loop, a stated lesson), and drops what is already known. Three rules keep the
 common noise out:
 
 - **Refusals** are a loop only when one task is refused for the same action
-  and class three times within 15 minutes. The same refusal once per wake,
-  hours apart, is the autonomy dial stopping as designed.
+  three times within 15 minutes. The same refusal once per wake, hours
+  apart, is a stop line or a circuit breaker working as designed.
 - **Verifier failures** are windowed by when the `VERIFY:` note was written,
   not by when the task closed, so an old failure on a task closed today
   stays out of a 7-day run.
@@ -56,8 +56,7 @@ skill against the read-only views and checks both windows.
 The run never applies anything:
 
 - **Harness or process fixes** become ordinary follow-up tasks with
-  `## Acceptance`, created only when `quartermaster autonomy check <task>
-  --class 3` passes (otherwise they are listed in the note). It does not
+  `## Acceptance`. It does not
   dispatch them.
 - **Lessons** are proposed as an exact `quartermaster memory set` command in
   the note.

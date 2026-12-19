@@ -15,7 +15,7 @@ func autoMergePR() *PR {
 }
 
 func TestBriefTurnsOnAutoMerge(t *testing.T) {
-	s := brief(task(StatusInProgress), "tj/x", "/w/x", "", "")
+	s := brief(defaultConfig(), task(StatusInProgress), "tj/x", "/w/x", "", "")
 	for _, want := range []string{"`gh pr merge <url> --auto --squash`", "Leave auto-merge off on drafts", "`gh pr merge <url> --disable-auto`", "note that on the task and carry on"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("brief lacks %q:\n%s", want, s)
@@ -164,7 +164,7 @@ func TestUnsafeNativeAutoMergePolicyBAndInboxClear(t *testing.T) {
 }
 
 func TestBriefStartsWithTaskPrime(t *testing.T) {
-	s := brief(task(StatusInProgress), "tj/x", "/w/x", "", "")
+	s := brief(defaultConfig(), task(StatusInProgress), "tj/x", "/w/x", "", "")
 	prime, show := strings.Index(s, "`quartermaster task prime`"), strings.Index(s, "`quartermaster task show ")
 	if prime < 0 || show < 0 || prime > show {
 		t.Fatalf("the brief should ask for quartermaster task prime before quartermaster task show:\n%s", s)

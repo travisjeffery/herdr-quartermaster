@@ -108,6 +108,7 @@ type tapQuestionCard struct {
 	Question       string                 `json:"question"`
 	Details        string                 `json:"details,omitempty"`
 	Critical       bool                   `json:"critical,omitempty"`
+	Stop           string                 `json:"stop,omitempty"`
 	Class          *int                   `json:"class,omitempty"`
 	ClassReason    string                 `json:"class_reason,omitempty"`
 	Recommendation *tapCardRecommendation `json:"recommendation,omitempty"`
@@ -462,7 +463,8 @@ type inboxSnapshot struct {
 	Fleet            []inboxFleetThread     `json:"fleet,omitempty"`
 	FleetCounts      inboxFleetCounts       `json:"fleet_counts,omitempty"`
 	Desk             *inboxDeskSummary      `json:"desk,omitempty"`
-	Autonomy         *inboxAutonomyCatalog  `json:"autonomy,omitempty"`
+	Profiles         []contextProfile       `json:"profiles,omitempty"`
+	Breakers         []string               `json:"breakers,omitempty"`
 	TaskIndex        *inboxTaskLinkIndex    `json:"task_index,omitempty"`
 	Catchup          *Catchup               `json:"catchup,omitempty"`
 
@@ -501,7 +503,7 @@ type inboxPrompt struct {
 	UpdatedAt   time.Time           `json:"updated_at,omitempty"`
 	Age         string              `json:"age,omitempty"`
 	OpenAge     string              `json:"open_age,omitempty"`
-	Level       string              `json:"level,omitempty"`
+	Profile     string              `json:"profile,omitempty"`
 	AgentKind   string              `json:"agent_kind,omitempty"`
 	AgentStatus string              `json:"agent_status,omitempty"`
 	Hash        string              `json:"hash"`
@@ -531,8 +533,7 @@ type inboxQuestion struct {
 	UpdatedAt      time.Time              `json:"updated_at,omitempty"`
 	Age            string                 `json:"age,omitempty"`
 	OpenAge        string                 `json:"open_age,omitempty"`
-	Level          string                 `json:"level,omitempty"`
-	Autonomy       *inboxTaskAutonomy     `json:"autonomy,omitempty"`
+	Profile        string                 `json:"profile,omitempty"`
 	Repo           string                 `json:"repo,omitempty"`
 	PRNumber       int                    `json:"pr_number,omitempty"`
 	PRURL          string                 `json:"pr_url,omitempty"`
@@ -542,8 +543,7 @@ type inboxQuestion struct {
 	Parked         bool                   `json:"parked,omitempty"`
 	ParkedReason   string                 `json:"parked_reason,omitempty"`
 	SnoozedUntil   *time.Time             `json:"snoozed_until,omitempty"`
-	Class          *int                   `json:"class,omitempty"`
-	ClassText      string                 `json:"class_text,omitempty"`
+	Stop           string                 `json:"stop,omitempty"`
 	Question       string                 `json:"question"`
 	Details        string                 `json:"details,omitempty"`
 	RunCommand     string                 `json:"run_command,omitempty"`
@@ -573,7 +573,6 @@ type inboxQuestionOption struct {
 	Number      int    `json:"number"`
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
-	Class       *int   `json:"class,omitempty"`
 	Recommended bool   `json:"recommended,omitempty"`
 	Path        string `json:"path,omitempty"`
 	URL         string `json:"url,omitempty"`
@@ -596,13 +595,13 @@ func (e *inboxEvidence) empty() bool {
 type inboxPlan struct {
 	Task        string          `json:"bead"` // compat: phase B (#434)
 	Title       string          `json:"title,omitempty"`
-	Level       string          `json:"level,omitempty"`
+	Profile     string          `json:"profile,omitempty"`
 	Digest      string          `json:"digest"`
 	ShortDigest string          `json:"short_digest"`
 	Status      string          `json:"status"` // "waiting", "needs_me", "expired"
 	Why         string          `json:"why,omitempty"`
 	State       string          `json:"state"`
-	Class       int             `json:"class"`
+	Stop        string          `json:"stop,omitempty"`
 	UpdatedAt   time.Time       `json:"updated_at"`
 	Steps       []inboxPlanStep `json:"steps"`
 	ApprovePath string          `json:"approve_path"`
@@ -614,7 +613,7 @@ type inboxPlanStep struct {
 	Op     string            `json:"op"`
 	Target string            `json:"target,omitempty"`
 	Text   string            `json:"text,omitempty"`
-	Class  int               `json:"class"`
+	Stop   string            `json:"stop,omitempty"`
 	Why    string            `json:"why,omitempty"`
 	IaC    *inboxPlanStepIaC `json:"iac,omitempty"`
 }
@@ -632,23 +631,21 @@ type inboxPlanStepIaC struct {
 }
 
 type inboxReadyPR struct {
-	Task           string             `json:"bead"` // compat: phase B (#434)
-	Title          string             `json:"title"`
-	Level          string             `json:"level,omitempty"`
-	Autonomy       *inboxTaskAutonomy `json:"autonomy,omitempty"`
-	MergeClass     int                `json:"merge_class"`
-	PRNumber       int                `json:"pr_number"`
-	PRTitle        string             `json:"pr_title,omitempty"`
-	PRURL          string             `json:"pr_url"`
-	HeadSHA        string             `json:"head_sha"`
-	ShortSHA       string             `json:"short_sha"`
-	ChecksSummary  string             `json:"checks_summary,omitempty"`
-	ChecksPassing  int                `json:"checks_passing"`
-	ChecksPending  int                `json:"checks_pending"`
-	ChecksFailing  []string           `json:"checks_failing,omitempty"`
-	ReviewState    string             `json:"review_state"`
-	ReviewDecision string             `json:"review_decision,omitempty"`
-	AutoMerge      bool               `json:"auto_merge,omitempty"`
+	Task           string   `json:"bead"` // compat: phase B (#434)
+	Title          string   `json:"title"`
+	Profile        string   `json:"profile,omitempty"`
+	PRNumber       int      `json:"pr_number"`
+	PRTitle        string   `json:"pr_title,omitempty"`
+	PRURL          string   `json:"pr_url"`
+	HeadSHA        string   `json:"head_sha"`
+	ShortSHA       string   `json:"short_sha"`
+	ChecksSummary  string   `json:"checks_summary,omitempty"`
+	ChecksPassing  int      `json:"checks_passing"`
+	ChecksPending  int      `json:"checks_pending"`
+	ChecksFailing  []string `json:"checks_failing,omitempty"`
+	ReviewState    string   `json:"review_state"`
+	ReviewDecision string   `json:"review_decision,omitempty"`
+	AutoMerge      bool     `json:"auto_merge,omitempty"`
 }
 
 func (s *tapServer) linkURL(path string) string {
@@ -1056,7 +1053,6 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		snoozes       SnoozeState
 		deskEvs       []DeskEventItem
 		deskEvsErr    error
-		auto          autonomySnapshot
 		rawDlgs       []Delegation
 		rawDlgsErr    error
 		deskSummary   inboxDeskSummary
@@ -1159,7 +1155,6 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	}
 
 	runFetch(func() { deskEvs, deskEvsErr = readDeskEvents() })
-	runFetch(func() { auto = loadAutonomySnapshot(now) })
 	runFetch(func() {
 		listFn := ListDelegations
 		if s.inbox != nil && s.inbox.listDelegations != nil {
@@ -1227,9 +1222,6 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	}
 	snap.Plans = plans
 
-	plansByTask := pendingPlansByTask(plans)
-	layer2Blocked := collectLayer2BlockedTasks(deskEvs)
-
 	var staleSource []Task
 	if derivedActive {
 		staleSource = dedupeTasks(nonClosed)
@@ -1244,9 +1236,8 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	}
 	children := openChildCounts(staleSource)
 	progress := computeChildProgressForParents(live, staleSource, closedTasks)
-	autonomyRemote := buildInboxAutonomyCatalog(s.fullCfg, auto, false)
-	autonomySelf := buildInboxAutonomyCatalog(s.fullCfg, auto, true)
-	snap.Autonomy = autonomyRemote
+	profiles, _ := buildContextProfiles(s.fullCfg, nil, true)
+	snap.Profiles, snap.Breakers = profiles.Profiles, profiles.Breakers
 
 	runtimeFn := inspectWorkerRuntime
 	if s.inbox != nil && s.inbox.workerRuntime != nil {
@@ -1284,7 +1275,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	go func() {
 		defer workWG.Done()
 		staleItems = buildInboxStaleTriageItems(
-			collectStaleTriagePrepared(s.fullCfg, staleSource, live, children, auto, byName, st, inboxItems, progress, now, staleAge),
+			collectStaleTriagePrepared(s.fullCfg, staleSource, live, children, byName, st, inboxItems, progress, now, staleAge),
 		)
 	}()
 
@@ -1297,7 +1288,7 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		res.ok = true
 		res.taskID = b.ID
 
-		th := threadForAtRaw(s.fullCfg, st, b, byName, now, auto)
+		th := threadForAtRaw(s.fullCfg, st, b, byName, now)
 		if n := children[b.ID]; n > 0 {
 			th.OpenChildren = n
 			th = th.derive()
@@ -1308,7 +1299,6 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 			cp := p
 			prog = &cp
 		}
-		taskAuto := buildInboxTaskAutonomyWithCards(s.fullCfg, th, auto, plansByTask[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now, cardReader)
 		if th.Agent != nil && th.Agent.Status == "blocked" {
 			res.promptUnread = true
 			if p := s.readLivePrompt(b, th.Agent); p != nil {
@@ -1329,7 +1319,6 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 
 		if needQuestion {
 			qItem := s.buildQuestionItemWithCards(th, pendingPlans, now, cardReader, rawMilestones)
-			qItem.Autonomy = taskAuto
 			if parked, kind, until := classifyNeedsYou(s.fullCfg, th, snoozes, now); parked {
 				qItem.Parked = true
 				qItem.parkedKind = kind
@@ -1346,7 +1335,6 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 		if classify(th) == GroupReady && th.PR != nil {
 			readyItem := s.buildReadyPRItem(th)
-			readyItem.Autonomy = taskAuto
 			res.hasReady = true
 			res.ready = readyItem
 		}
@@ -1358,12 +1346,10 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		}
 		if b.Status == StatusInProgress {
 			ipItem := buildInboxInProgressItemWithDetails(th, prog, rowDetails, now)
-			ipItem.Autonomy = taskAuto
 			res.hasIP = true
 			res.ip = ipItem
 		}
 		fleetItem, grp := buildInboxFleetThreadWithDetails(th, prog, rowDetails, now)
-		fleetItem.Autonomy = taskAuto
 		res.fleet = fleetItem
 		res.grp = grp
 		results[i] = res
@@ -1447,8 +1433,8 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	sort.SliceStable(snap.Prompts, func(i, j int) bool {
 		a, b := snap.Prompts[i], snap.Prompts[j]
 		return compareNeedsYouKeys(
-			needsYouSortKey{Priority: a.Priority, At: a.effectiveAt, Class: -1, ID: a.Task},
-			needsYouSortKey{Priority: b.Priority, At: b.effectiveAt, Class: -1, ID: b.Task},
+			needsYouSortKey{Priority: a.Priority, At: a.effectiveAt, ID: a.Task},
+			needsYouSortKey{Priority: b.Priority, At: b.effectiveAt, ID: b.Task},
 		) < 0
 	})
 	sortQuestions := func(qs []inboxQuestion, separateSnoozed bool) {
@@ -1457,16 +1443,9 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 			if separateSnoozed && (qi.parkedKind == parkedReasonSnoozed) != (qj.parkedKind == parkedReasonSnoozed) {
 				return qi.parkedKind != parkedReasonSnoozed
 			}
-			ci, cj := -1, -1
-			if qi.Class != nil {
-				ci = *qi.Class
-			}
-			if qj.Class != nil {
-				cj = *qj.Class
-			}
 			return compareNeedsYouKeys(
-				needsYouSortKey{Critical: qi.Critical, Priority: qi.Priority, At: qi.effectiveAt, Class: ci, ID: qi.Task},
-				needsYouSortKey{Critical: qj.Critical, Priority: qj.Priority, At: qj.effectiveAt, Class: cj, ID: qj.Task},
+				needsYouSortKey{Critical: qi.Critical, Priority: qi.Priority, At: qi.effectiveAt, Stop: qi.Stop != "", ID: qi.Task},
+				needsYouSortKey{Critical: qj.Critical, Priority: qj.Priority, At: qj.effectiveAt, Stop: qj.Stop != "", ID: qj.Task},
 			) < 0
 		})
 	}
@@ -1532,16 +1511,14 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 		snap.DefaultTab = "desk"
 	}
 	return &cachedInboxBase{
-		gen:            gen,
-		builtAt:        now,
-		stateRoot:      stateRoot,
-		stateStamp:     stateStamp,
-		snap:           snap,
-		catchupNext:    catchupNext,
-		tasks:          dedupeTasks(staleSource, closedTasks),
-		cards:          cardReader,
-		autonomyRemote: autonomyRemote,
-		autonomySelf:   autonomySelf,
+		gen:         gen,
+		builtAt:     now,
+		stateRoot:   stateRoot,
+		stateStamp:  stateStamp,
+		snap:        snap,
+		catchupNext: catchupNext,
+		tasks:       dedupeTasks(staleSource, closedTasks),
+		cards:       cardReader,
 	}
 }
 
@@ -1595,7 +1572,7 @@ func (s *tapServer) buildPromptItem(th Thread, p ApprovalPrompt, now time.Time) 
 		UpdatedAt:   th.Task.UpdatedAt,
 		Age:         ages.Waiting,
 		OpenAge:     ages.Open,
-		Level:       th.Level,
+		Profile:     th.Profile,
 		Hash:        p.Hash,
 		Summary:     p.Summary(),
 		Lines:       slices.Clone(p.Lines),
@@ -1643,7 +1620,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		UpdatedAt:   b.UpdatedAt,
 		Age:         ages.Waiting,
 		OpenAge:     ages.Open,
-		Level:       th.Level,
+		Profile:     th.Profile,
 		Milestones:  milestones,
 		effectiveAt: effectiveTaskTime(b),
 	}
@@ -1674,17 +1651,14 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		} else {
 			item.Question = "Command waiting for you to run"
 			for _, l := range item.Lines {
-				if !strings.HasPrefix(l, "RUN:") && !isClassLine(l) {
+				if !strings.HasPrefix(l, "RUN:") && !isMarkerLine(l) {
 					item.Question = l
 					break
 				}
 			}
 		}
 		item.Critical = extractNoteCritical(b.Notes)
-		if text, cn := extractNoteClass(b.Notes); cn >= 0 {
-			item.Class = inboxIntPtr(cn)
-			item.ClassText = text
-		}
+		item.Stop = noteStop(b.Notes)
 		if ev := buildNoteEvidence(b.Notes, pendingPlans); !ev.empty() {
 			item.Evidence = ev
 		}
@@ -1731,13 +1705,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 			item.Question = card.Question
 			item.Details = card.Details
 			item.Critical = card.Critical || (len(q.Lines) > 0 && strings.HasPrefix(q.Lines[0], "CRITICAL:"))
-			if card.Class != nil {
-				item.Class = inboxIntPtr(*card.Class)
-				item.ClassText = formatClassText(*card.Class, card.ClassReason)
-			} else if q.ClassN >= 0 {
-				item.Class = inboxIntPtr(q.ClassN)
-				item.ClassText = q.Class
-			}
+			item.Stop = firstNonEmpty(card.stopReason(), q.stopReason())
 			item.Recommendation = cloneTapCardRecommendation(card.Recommendation)
 			if item.Recommendation == nil {
 				item.Recommendation = extractNoteRecommendation(q.Lines)
@@ -1756,9 +1724,6 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 						opt.Label = co.Label
 					}
 					opt.Description = co.Description
-					if co.Class != nil {
-						opt.Class = inboxIntPtr(*co.Class)
-					}
 				}
 				if item.Recommendation != nil && item.Recommendation.Option == o.Number {
 					opt.Recommended = true
@@ -1785,10 +1750,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 			}
 		}
 		item.Critical = len(q.Lines) > 0 && strings.HasPrefix(q.Lines[0], "CRITICAL:")
-		if q.ClassN >= 0 {
-			item.Class = inboxIntPtr(q.ClassN)
-			item.ClassText = q.Class
-		}
+		item.Stop = q.stopReason()
 		item.Recommendation = extractNoteRecommendation(q.Lines)
 		for i, o := range q.Options {
 			opt := inboxQuestionOption{
@@ -1823,22 +1785,13 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		item.Question = card.Question
 		item.Details = card.Details
 		item.Critical = card.Critical || extractNoteCritical(b.Notes)
-		if card.Class != nil {
-			item.Class = inboxIntPtr(*card.Class)
-			item.ClassText = formatClassText(*card.Class, card.ClassReason)
-		} else if text, cn := extractNoteClass(b.Notes); cn >= 0 {
-			item.Class = inboxIntPtr(cn)
-			item.ClassText = text
-		}
+		item.Stop = firstNonEmpty(card.stopReason(), noteStop(b.Notes))
 		item.Recommendation = cloneTapCardRecommendation(card.Recommendation)
 		for _, co := range card.Options {
 			opt := inboxQuestionOption{
 				Number:      co.Number,
 				Label:       co.Label,
 				Description: co.Description,
-			}
-			if co.Class != nil {
-				opt.Class = inboxIntPtr(*co.Class)
 			}
 			if item.Recommendation != nil && item.Recommendation.Option == co.Number {
 				opt.Recommended = true
@@ -1877,10 +1830,7 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 		item.Question = "(needs_me — no note text recorded)"
 	}
 	item.Critical = extractNoteCritical(b.Notes)
-	if text, cn := extractNoteClass(b.Notes); cn >= 0 {
-		item.Class = inboxIntPtr(cn)
-		item.ClassText = text
-	}
+	item.Stop = noteStop(b.Notes)
 	if ev := buildNoteEvidence(b.Notes, pendingPlans); !ev.empty() {
 		item.Evidence = ev
 	}
@@ -1889,11 +1839,6 @@ func (s *tapServer) buildQuestionItemWithCards(th Thread, pendingPlans map[strin
 
 func (s *tapServer) buildReadyPRItem(th Thread) inboxReadyPR {
 	pr := th.PR
-	class, _ := s.fullCfg.actionClass(th.Task, "merge", "", "")
-	if m := prURL.FindStringSubmatch(pr.URL); m != nil {
-		_, name, _ := strings.Cut(m[1], "/")
-		class = max(class, s.fullCfg.Autonomy.MergeClass[name])
-	}
 	safeURL := ""
 	if isSafeHTTPURL(pr.URL) {
 		safeURL = pr.URL
@@ -1901,8 +1846,7 @@ func (s *tapServer) buildReadyPRItem(th Thread) inboxReadyPR {
 	return inboxReadyPR{
 		Task:           th.Task.ID,
 		Title:          th.Task.Title,
-		Level:          th.Level,
-		MergeClass:     class,
+		Profile:        th.Profile,
 		PRNumber:       pr.Number,
 		PRTitle:        pr.Title,
 		PRURL:          safeURL,
@@ -1953,8 +1897,8 @@ func (s *tapServer) collectPendingPlansFromDigests(digests []string, err error, 
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Class != out[j].Class {
-			return out[i].Class > out[j].Class
+		if (out[i].Stop != "") != (out[j].Stop != "") {
+			return out[i].Stop != ""
 		}
 		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
 			return out[i].UpdatedAt.After(out[j].UpdatedAt)
@@ -1984,16 +1928,18 @@ func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Ta
 		b.ID = p.Task
 	}
 	steps := make([]inboxPlanStep, 0, len(p.Steps))
-	topClass := 0
+	planStop := ""
 	for i, st := range p.Steps {
-		c, stepWhy := s.fullCfg.stepClass(b, st)
-		topClass = max(topClass, c)
+		stop, stepWhy := s.fullCfg.stepStop(st)
+		if planStop == "" {
+			planStop = stop
+		}
 		ps := inboxPlanStep{
 			Number: i + 1,
 			Op:     st.Op,
 			Target: st.Target,
 			Text:   st.Text,
-			Class:  c,
+			Stop:   stop,
 			Why:    stepWhy,
 		}
 		if st.Op == "iac.apply" {
@@ -2001,26 +1947,19 @@ func (s *tapServer) describePlan(p Plan, digest string, events []planEvent, b Ta
 		}
 		steps = append(steps, ps)
 	}
-	// If the latest recorded event carried a higher class, don't under-report.
 	lastEv := events[len(events)-1]
-	if lastEv.Class > topClass {
-		topClass = lastEv.Class
-	}
-	level := ""
-	if b.Title != "" || b.Status != "" {
-		level = s.fullCfg.taskMark(b)
-	}
+	profile, _ := s.fullCfg.taskProfile(b)
 	approvePath := "/desk/plan/" + digest
 	return inboxPlan{
 		Task:        p.Task,
 		Title:       b.Title,
-		Level:       level,
+		Profile:     profile,
 		Digest:      digest,
 		ShortDigest: short(digest),
 		Status:      status,
 		Why:         why,
 		State:       planStateFor(s.fullCfg, events, digest, now),
-		Class:       topClass,
+		Stop:        planStop,
 		UpdatedAt:   lastEv.At,
 		Steps:       steps,
 		ApprovePath: approvePath,
@@ -2496,66 +2435,26 @@ func resolvePendingPlanPath(digest string, pendingPlans map[string]string) strin
 	return ""
 }
 
-func formatClassText(n int, reason string) string {
-	if reason != "" {
-		return fmt.Sprintf("%d — %s", n, reason)
+// noteStop is the stop line a task's waiting notes declare or trip.
+func noteStop(notes string) string {
+	if q, ok := parseNeedsMeQuestion(notes); ok {
+		return q.stopReason()
 	}
-	return strconv.Itoa(n)
+	if q, ok := parseFreeTextNeedsMeQuestion(notes); ok {
+		return q.stopReason()
+	}
+	return stopLineIn(activeQuestionText(notes))
 }
 
 func inboxIntPtr(v int) *int { return &v }
 
 var tapInboxFuncs = template.FuncMap{
 	"joinLines": func(lines []string) string { return strings.Join(lines, "\n") },
-	"classBadge": func(c *int, text string) string {
-		if c == nil {
-			return ""
-		}
-		num := strconv.Itoa(*c)
-		reason := strings.TrimSpace(text)
-		if rest, ok := strings.CutPrefix(reason, num); ok {
-			reason = strings.TrimSpace(strings.TrimLeft(rest, "—-:· "))
-		}
-		if reason != "" {
-			return fmt.Sprintf("C%d — %s", *c, reason)
-		}
-		return "C" + num
-	},
-	"classNum": func(c *int) string {
-		if c == nil {
-			return ""
-		}
-		return fmt.Sprintf("C%d", *c)
-	},
-	"classTone": func(c *int, critical bool) string {
-		if critical {
+	"stopTone": func(stop string, critical bool) string {
+		if critical || stop != "" {
 			return "crit"
 		}
-		if c == nil {
-			return "neutral"
-		}
-		switch {
-		case *c >= 8:
-			return "crit"
-		case *c == 7:
-			return "high"
-		case *c >= 4:
-			return "med"
-		default:
-			return "low"
-		}
-	},
-	"planClassTone": func(c int) string {
-		switch {
-		case c >= 8:
-			return "crit"
-		case c == 7:
-			return "high"
-		case c >= 4:
-			return "med"
-		default:
-			return "low"
-		}
+		return "neutral"
 	},
 	"shortDigest": short,
 	"fmtTime": func(v any) string {
@@ -2606,8 +2505,6 @@ var tapInboxFuncs = template.FuncMap{
 	},
 	"runLinks":         inboxRunLinks,
 	"rowDetailsFor":    rowDetailsFor,
-	"autonomyBadgeFor": autonomyBadgeFor,
-	"autonomyJSON":     encodeAutonomyJSONAttr,
 	"workerModelLabel": formatWorkerModelBadge,
 	"quotaWaitTone":    quotaWaitBadgeTone,
 	"ssrInProgress": func(list []inboxInProgressItem) []inboxInProgressItem {
@@ -2650,7 +2547,7 @@ button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radi
 <h1>Approve plan {{.Plan.ShortDigest}}?</h1>
 <div class="meta">
   <span class="tag">{{.Plan.Task}}</span>
-  <span class="tag {{planClassTone .Plan.Class}}">C{{.Plan.Class}}</span>
+  {{if .Plan.Stop}}<span class="tag crit">needs you: {{.Plan.Stop}}</span>{{else}}<span class="tag">routine</span>{{end}}
   <span class="tag">{{.Plan.Status}}</span>
 </div>
 {{if .Plan.Title}}<p><strong>{{.Plan.Title}}</strong></p>{{end}}
@@ -2658,7 +2555,7 @@ button{font-size:1.1em;font-weight:700;padding:.8em 1.2em;width:100%;border-radi
 <p><strong>Full digest:</strong> <code>{{.Plan.Digest}}</code></p>
 {{range .Plan.Steps}}
 <div class="step">
-  <div><strong>{{.Number}}. {{.Op}}</strong> {{.Target}} <span class="tag {{planClassTone .Class}}">C{{.Class}}</span></div>
+  <div><strong>{{.Number}}. {{.Op}}</strong> {{.Target}}{{if .Stop}} <span class="tag crit">stops for you: {{.Stop}}</span>{{end}}</div>
   {{if .Text}}<pre>{{.Text}}</pre>{{end}}
   {{if .Why}}<div>{{.Why}}</div>{{end}}
   {{if .IaC}}
@@ -2703,3 +2600,21 @@ pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;b
 <p><a href="/desk">Back to Desk</a></p>
 </body>
 </html>`))
+
+// stopReason is the stop line a stored card crosses, reading a dial-era
+// class of 8 or 9 as one.
+func (c *tapQuestionCard) stopReason() string {
+	if c == nil {
+		return ""
+	}
+	if c.Stop != "" {
+		return c.Stop
+	}
+	if c.Class != nil && *c.Class >= 8 {
+		if c.ClassReason != "" {
+			return c.ClassReason
+		}
+		return "something only the operator decides"
+	}
+	return ""
+}

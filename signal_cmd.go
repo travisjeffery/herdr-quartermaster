@@ -193,7 +193,7 @@ after the signal is set to one of the values (any value without --value);
 if it already holds one of them, wait says so and registers nothing.
 
 A signal is an observation, never authority: it approves nothing, and the
-next step still runs its own autonomy check.
+next step still runs its own breaker check.
 `
 
 func signalCmd(e coordCmdEnv, args []string) error {

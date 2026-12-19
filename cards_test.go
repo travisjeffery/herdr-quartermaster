@@ -75,12 +75,10 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 	input := `{
   "question": "Roll out to one region first or all regions?",
   "details": "Canary metrics are still warming up in region A.",
-  "class": 7,
-  "class_reason": "production rollout",
   "recommendation": {"option": 2, "rationale": "limit blast radius"},
   "options": [
-    {"number": 1, "label": "All regions at once", "description": "Faster rollout", "class": 7},
-    {"number": 2, "label": "One region first", "description": "Canary first", "class": 7}
+    {"number": 1, "label": "All regions at once", "description": "Faster rollout"},
+    {"number": 2, "label": "One region first", "description": "Canary first"}
   ],
   "evidence": {
     "pr_url": "https://github.com/acme/app/pull/42",
@@ -97,7 +95,7 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 	if err := json.Unmarshal([]byte(out.String()), &got); err != nil {
 		t.Fatalf("decode output JSON: %v\n%s", err, out.String())
 	}
-	if got.Version != 1 || got.Task != "b-1" || got.Class != 7 || got.Critical {
+	if got.Version != 1 || got.Task != "b-1" || got.Stop != "" || got.Critical {
 		t.Fatalf("unexpected card header: %+v", got)
 	}
 	if len(got.Hash) != 8 {
@@ -131,7 +129,7 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readQuestionCard: %v", err)
 	}
-	if disk.Hash != got.Hash || disk.Class != 7 || disk.Recommendation == nil || disk.Recommendation.Option != 2 {
+	if disk.Hash != got.Hash || disk.Recommendation == nil || disk.Recommendation.Option != 2 {
 		t.Fatalf("disk card mismatch: %+v", disk)
 	}
 
@@ -147,7 +145,7 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 	if parsed.Hash != got.Hash {
 		t.Fatalf("hash mismatch: parseNeedsMeQuestion=%q vs card=%q\nnotes:\n%s", parsed.Hash, got.Hash, b.Notes)
 	}
-	if parsed.ClassN != 7 || len(parsed.Options) != 2 {
+	if parsed.declaredStop() != "" || len(parsed.Options) != 2 {
 		t.Fatalf("parsed question = %+v", parsed)
 	}
 	if live, why := questionCardLive(disk, b); !live {
@@ -156,7 +154,7 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 
 	// Context renders the card summary line alongside question/options.
 	ctxOut := renderContext(cfg, []Thread{thread(b, agent("idle", 1), nil)}, nil, nil, nil, TickerState{}, nil, store.now)
-	if !strings.Contains(ctxOut, "card: C7 · rec 2") {
+	if !strings.Contains(ctxOut, "rec 2") {
 		t.Errorf("context missing live card summary:\n%s", ctxOut)
 	}
 
@@ -189,73 +187,72 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 	}
 }
 
-func TestQuestionCardIACPreviewClassElevation(t *testing.T) {
+func TestQuestionCardIACPreviewStopLine(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Widespread = 5
+	cfg.Targets.Prod = []string{"*prod*"}
 
 	cases := []struct {
 		name         string
 		preview      string
 		target       string
 		expect       string
-		statedClass  string
-		wantClass    int
+		statedStop   string
+		wantStop     string
 		wantCritical bool
 	}{
 		{
-			name:         "staging update cannot be lowered to 2",
+			name:         "staging update is routine",
 			preview:      "testdata/plans/tofu-update.json",
 			target:       "org/app/staging",
 			expect:       "create=1,update=1",
-			statedClass:  "2",
-			wantClass:    6,
+			statedStop:   "",
+			wantStop:     "",
 			wantCritical: false,
 		},
 		{
-			name:         "prod update cannot be lowered to 4",
+			name:         "prod additive update is routine",
 			preview:      "testdata/plans/tofu-update.json",
 			target:       "org/app/prod",
 			expect:       "create=1,update=1",
-			statedClass:  "4",
-			wantClass:    7,
+			statedStop:   "",
+			wantStop:     "",
 			wantCritical: false,
 		},
 		{
-			name:         "stateful replace elevates to 8 and critical",
+			name:         "stateful replace stops",
 			preview:      "testdata/plans/pulumi-replace.json",
 			target:       "org/app/staging",
 			expect:       "",
-			statedClass:  "3",
-			wantClass:    8,
+			statedStop:   "",
+			wantStop:     "a delete, replace or unknown operation",
 			wantCritical: true,
 		},
 		{
-			name:         "expect mismatch elevates to 9 and critical",
+			name:         "expect mismatch stops",
 			preview:      "testdata/plans/tofu-update.json",
 			target:       "org/app/staging",
 			expect:       "create=99",
-			statedClass:  "5",
-			wantClass:    9,
+			statedStop:   "",
+			wantStop:     "an apply whose preview doesn't hold up",
 			wantCritical: true,
 		},
 		{
-			name:         "unknown op elevates to 9 and critical",
+			name:         "destroy stops",
 			preview:      "testdata/plans/tofu-destroy.json",
 			target:       "org/app/staging",
 			expect:       "",
-			statedClass:  "4",
-			wantClass:    9,
+			statedStop:   "",
+			wantStop:     "a delete, replace or unknown operation",
 			wantCritical: true,
 		},
 		{
-			name:         "stated class higher than preview is preserved",
+			name:         "a stated stop survives a routine preview",
 			preview:      "testdata/plans/tofu-update.json",
 			target:       "org/app/staging",
 			expect:       "create=1,update=1",
-			statedClass:  "8",
-			wantClass:    8,
+			statedStop:   "money",
+			wantStop:     "money",
 			wantCritical: true,
 		},
 	}
@@ -268,10 +265,12 @@ func TestQuestionCardIACPreviewClassElevation(t *testing.T) {
 				"--question", "Apply infrastructure change?",
 				"--option", "Approve apply",
 				"--option", "Abort",
-				"--class", tc.statedClass,
 				"--iac-preview", tc.preview,
 				"--iac-target", tc.target,
 				"--json",
+			}
+			if tc.statedStop != "" {
+				args = append(args, "--stop", tc.statedStop)
 			}
 			if tc.expect != "" {
 				args = append(args, "--iac-expect", tc.expect)
@@ -284,8 +283,8 @@ func TestQuestionCardIACPreviewClassElevation(t *testing.T) {
 			if err := json.Unmarshal([]byte(out.String()), &got); err != nil {
 				t.Fatalf("decode: %v", err)
 			}
-			if got.Class != tc.wantClass || got.Critical != tc.wantCritical {
-				t.Fatalf("got class=%d critical=%v, want class=%d critical=%v", got.Class, got.Critical, tc.wantClass, tc.wantCritical)
+			if !strings.HasPrefix(got.Stop, tc.wantStop) || (tc.wantStop == "" && got.Stop != "") || got.Critical != tc.wantCritical {
+				t.Fatalf("got stop=%q critical=%v, want %q/%v", got.Stop, got.Critical, tc.wantStop, tc.wantCritical)
 			}
 			if got.Evidence == nil || got.Evidence.IAC == nil {
 				t.Fatalf("missing structured IaC evidence: %+v", got.Evidence)
@@ -298,17 +297,16 @@ func TestQuestionCardIACPreviewClassElevation(t *testing.T) {
 				t.Errorf("plan_digest = %q, want %q", got.Evidence.PlanDigest, sha256Hex(rawPreview))
 			}
 			parsed, ok := parseNeedsMeQuestion(store.tasks["b-iac"].Notes)
-			if !ok || parsed.Hash != got.Hash || parsed.ClassN != tc.wantClass {
+			if !ok || parsed.Hash != got.Hash || (parsed.declaredStop() != "") != (tc.wantStop != "") {
 				t.Fatalf("mirrored note mismatch: ok=%v parsed=%+v card=%+v", ok, parsed, got)
 			}
 		})
 	}
 
-	// Raw JSON evidence.iac with prod delete also cannot be lowered below 8.
+	// Raw JSON evidence.iac with a delete stops by itself.
 	store := newFakeCardStore(Task{ID: "b-raw", Status: StatusInProgress})
 	rawIn := `{
 		"question": "Apply raw IaC?",
-		"class": 2,
 		"options": [{"label": "Apply"}, {"label": "Cancel"}],
 		"evidence": {"iac": {"tool": "tofu", "target": "org/app/prod", "create": 0, "update": 0, "replace": 0, "delete": 1}}
 	}`
@@ -320,8 +318,8 @@ func TestQuestionCardIACPreviewClassElevation(t *testing.T) {
 	if err := json.Unmarshal([]byte(out.String()), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Class < 8 || !got.Critical {
-		t.Fatalf("raw prod delete was not elevated: class=%d critical=%v", got.Class, got.Critical)
+	if got.Stop == "" || !got.Critical {
+		t.Fatalf("raw delete did not stop: %+v", got)
 	}
 }
 
@@ -341,8 +339,7 @@ func TestQuestionCardValidationAndStaleDetection(t *testing.T) {
 		{"unknown field", "b-1", `{"question":"Q?","class":2,"options":[{"label":"A"},{"label":"B"}],"extra":1}`},
 		{"too few options", "b-1", `{"question":"Q?","class":2,"options":[{"label":"A"}]}`},
 		{"too many options", "b-1", `{"question":"Q?","class":2,"options":[{"label":"1"},{"label":"2"},{"label":"3"},{"label":"4"},{"label":"5"},{"label":"6"},{"label":"7"},{"label":"8"},{"label":"9"},{"label":"10"}]}`},
-		{"missing class", "b-1", `{"question":"Q?","options":[{"label":"A"},{"label":"B"}]}`},
-		{"class out of range", "b-1", `{"question":"Q?","class":10,"options":[{"label":"A"},{"label":"B"}]}`},
+		{"legacy class out of range", "b-1", `{"question":"Q?","class":10,"options":[{"label":"A"},{"label":"B"}]}`},
 		{"bad recommendation", "b-1", `{"question":"Q?","class":2,"recommendation":{"option":5},"options":[{"label":"A"},{"label":"B"}]}`},
 		{"closed task", "b-closed", `{"question":"Q?","class":2,"options":[{"label":"A"},{"label":"B"}]}`},
 		{"path traversal task", "../bad", `{"question":"Q?","class":2,"options":[{"label":"A"},{"label":"B"}]}`},
@@ -358,7 +355,7 @@ func TestQuestionCardValidationAndStaleDetection(t *testing.T) {
 
 	// Write a valid card, then verify stale detection for multiple mutation cases.
 	var out strings.Builder
-	if err := cardCmd(cfg, store.env(), []string{"ask", "b-1", "--question", "Pick one?", "--option", "One", "--option", "Two", "--class", "3"}, nil, &out); err != nil {
+	if err := cardCmd(cfg, store.env(), []string{"ask", "b-1", "--question", "Pick one?", "--option", "One", "--option", "Two"}, nil, &out); err != nil {
 		t.Fatal(err)
 	}
 	card, err := readQuestionCard("b-1")
@@ -430,7 +427,6 @@ func TestMilestonesPersistenceAndCLIShowList(t *testing.T) {
 		"--question", "Proceed?",
 		"--option", "Yes",
 		"--option", "No",
-		"--class", "4",
 	}, nil, &out); err != nil {
 		t.Fatalf("ask b-2: %v", err)
 	}
@@ -500,7 +496,7 @@ echo "$*" >> "$FAKE_QM_LOG"
 cat > "$FAKE_QM_STDIN"
 case "$2" in
   ask)
-    printf '{"version":1,"bead":"%s","hash":"deadbeef","class":7,"critical":false,"question":"Ship it?","options":[{"number":1,"label":"Yes"},{"number":2,"label":"No"}]}\n' "$3"
+    printf '{"version":1,"bead":"%s","hash":"deadbeef","stop":"money","critical":false,"question":"Ship it?","options":[{"number":1,"label":"Yes"},{"number":2,"label":"No"}]}\n' "$3"
     ;;
   milestone)
     printf '{"version":1,"at":"2026-11-24T12:00:00Z","bead":"%s","phase":"pr_opened","status":"ok","summary":"PR opened"}\n' "$3"
@@ -542,8 +538,7 @@ const askTool = tools.get("ask_user");
 const msTool = tools.get("report_milestone");
 const askRes = await askTool.execute("c1", {
   question: "Ship it?",
-  class: 7,
-  class_reason: "prod deploy",
+  stop: "money",
   recommendation: { option: 1, rationale: "tests green" },
   options: [{ label: "Yes" }, { label: "No" }],
 });
@@ -584,7 +579,7 @@ console.log(JSON.stringify({ registered, askRes, askStdin, msRes, msStdin, entri
 		} `json:"askRes"`
 		AskStdin struct {
 			Question string `json:"question"`
-			Class    int    `json:"class"`
+			Stop     string `json:"stop"`
 		} `json:"askStdin"`
 		MsStdin struct {
 			Phase   string `json:"phase"`
@@ -601,7 +596,7 @@ console.log(JSON.stringify({ registered, askRes, askStdin, msRes, msStdin, entri
 	if strings.Join(res.Registered, ",") != "ask_user,report_milestone" {
 		t.Fatalf("registered tools = %v", res.Registered)
 	}
-	if res.AskStdin.Question != "Ship it?" || res.AskStdin.Class != 7 {
+	if res.AskStdin.Question != "Ship it?" || res.AskStdin.Stop != "money" {
 		t.Errorf("ask stdin = %+v", res.AskStdin)
 	}
 	if res.MsStdin.Phase != "pr_opened" || res.MsStdin.Summary != "PR opened" {
@@ -652,7 +647,7 @@ func TestV2AuthB_CardsConflictingPrefilledDigestAndReadInertness(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantDigest := sha256Hex([]byte(previewBody))
-	cfg := Config{Autonomy: AutonomyConfig{Dev: []string{"dev"}, Prod: []string{"prod"}}}
+	cfg := Config{Targets: TargetsConfig{Dev: []string{"dev"}, Prod: []string{"prod"}}}
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 
 	cls := 5
@@ -692,7 +687,7 @@ func TestV2AuthB_CardsConflictingPrefilledDigestAndReadInertness(t *testing.T) {
 		Status: StatusNeedsMe,
 		Notes:  "QUESTION: Proceed? Recommendation: 1 — safe.\nOPTIONS:\n1. Yes\n2. No\nCLASS: 3 — check",
 	}
-	_, _, _ = evaluateNeedsMeGate(cfg, b, 5)
+	_, _, _ = evaluateNeedsMeGate(b)
 	_ = deriveThreadState(Thread{Task: b})
 	_, _ = loadOutboxLedger()
 	_, _ = loadCardView(cardEnv{show: func(string) (Task, error) { return b, nil }}, b.ID)
@@ -716,7 +711,6 @@ func TestCardRunURLNormalizationAndDedupe(t *testing.T) {
 		"--question", "Retry failed CI?",
 		"--option", "Retry",
 		"--option", "Hold",
-		"--class", "4",
 		"--run-url", "https://github.com/acme/app/actions/runs/901.",
 		"--run-url", "(https://github.com/acme/app/actions/runs/902),",
 		"--run-url", "https://github.com/acme/app/actions/runs/901/",

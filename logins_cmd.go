@@ -21,7 +21,6 @@ const loginUsage = `Usage:
 
 // LoginDefaults are the effective [login] settings.
 type LoginDefaults struct {
-	Class      int      `json:"class"`
 	RetryHours int      `json:"retry_hours"`
 	Mode       string   `json:"mode"`
 	Vault      string   `json:"vault,omitempty"`
@@ -73,7 +72,6 @@ type LoginCheck struct {
 	Why      string   `json:"why"`
 	Source   string   `json:"source,omitempty"`
 	Key      string   `json:"key,omitempty"`
-	Class    int      `json:"class,omitempty"`
 	Role     string   `json:"role,omitempty"`
 	Mode     string   `json:"mode,omitempty"`
 	Vault    string   `json:"vault,omitempty"`
@@ -122,10 +120,7 @@ func writeLoginJSON(out io.Writer, v any) error {
 
 func loginDefaultsOf(cfg Config) LoginDefaults {
 	g := cfg.Login
-	d := LoginDefaults{Class: loginDefaultClass, RetryHours: loginDefaultRetryHours, Mode: loginModeAuto, Hosts: g.Hosts, Browser: g.Browser}
-	if g.Class != nil {
-		d.Class = *g.Class
-	}
+	d := LoginDefaults{RetryHours: loginDefaultRetryHours, Mode: loginModeAuto, Hosts: g.Hosts, Browser: g.Browser}
 	if g.RetryHours != nil {
 		d.RetryHours = *g.RetryHours
 	}
@@ -196,7 +191,7 @@ func loginListCmd(cfg Config, args []string, out io.Writer) error {
 	if len(d.Browser) > 0 {
 		browser = strings.Join(d.Browser, " ")
 	}
-	fmt.Fprintf(out, "defaults: class %d, retry_hours %d, %s, hosts %s, browser %s\n\n", d.Class, d.RetryHours, loginModeText(d.Mode, d.Vault), hosts, browser)
+	fmt.Fprintf(out, "defaults: retry_hours %d, %s, hosts %s, browser %s\n\n", d.RetryHours, loginModeText(d.Mode, d.Vault), hosts, browser)
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "BUILT-IN\tFORMS\tVERIFY")
 	for _, r := range l.Recognizers {
@@ -265,7 +260,7 @@ func loginCheckCmd(cfg Config, env LoginEnv, args []string, out io.Writer) error
 		if !res.Enabled {
 			res.Why += ", but [login] enabled = false, so it stays with the operator"
 		}
-		res.Source, res.Key, res.Class, res.Role, res.Mode, res.Vault, res.Hosts, res.Verify = r.Source(), r.Key, r.Class, r.Role, r.Mode, r.Vault, r.Hosts, r.Verify
+		res.Source, res.Key, res.Role, res.Mode, res.Vault, res.Hosts, res.Verify = r.Source(), r.Key, r.Role, r.Mode, r.Vault, r.Hosts, r.Verify
 		if len(r.Verify) > 0 && env.verify != nil {
 			verr = env.verify(r.Verify)
 			v := verr == nil
@@ -291,7 +286,7 @@ func loginCheckCmd(cfg Config, env LoginEnv, args []string, out io.Writer) error
 			if len(cfg.Login.Browser) > 0 {
 				browser = strings.Join(cfg.Login.Browser, " ")
 			}
-			fmt.Fprintf(out, "  class:   %d (checked against each waiting task's level)\n  role:    %s\n  mode:    %s\n  hosts:   %s\n  browser: %s\n", r.Class, r.Role, loginModeText(r.Mode, r.Vault), hosts, browser)
+			fmt.Fprintf(out, "  role:    %s\n  mode:    %s\n  hosts:   %s\n  browser: %s\n", r.Role, loginModeText(r.Mode, r.Vault), hosts, browser)
 			switch {
 			case len(r.Verify) == 0:
 				fmt.Fprintln(out, "  verify:  none; never assumed signed in, success is the command's own exit status")

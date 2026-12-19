@@ -58,21 +58,20 @@ func coordinatorGuide(cfg Config) string {
 	return renderPrompt("coordinator-guide.md", coordinatorGuideData{
 		RepoGuide: repoGuide(cfg), BranchPrefix: cfg.BranchPrefix, App: v.app,
 		ExtraRules: extraRules(cfg.CoordinatorRules), Operator: op, Layer2Guide: layer2Guide(cfg),
-		Intro: v.intro, EveryTurn: v.everyTurn, DialFails: v.dialFails, ByOperator: v.byOperator,
-		PromptElse: v.promptElse, NeedsMeElse: v.needsMeElse, Levels: v.levels, Run: v.run, Logins: loginsGuide(cfg),
+		Intro: v.intro, EveryTurn: v.everyTurn, ByOperator: v.byOperator,
+		PromptElse: v.promptElse, NeedsMeElse: v.needsMeElse, Run: v.run, Logins: loginsGuide(cfg),
 		ReadyToMerge: v.readyToMerge, ReadyForReview: v.readyForReview, Stale: v.stale, Linear: v.linear,
 		CouncilSkill: bakedSkillPath("council"), DistillSkill: bakedSkillPath("distill"),
-		SpendLimit: spendLimitText,
 	})
 }
 
 // coordinatorGuideData is what prompts/coordinator-guide.md reads.
 type coordinatorGuideData struct {
 	RepoGuide, BranchPrefix, App, ExtraRules, Operator, Layer2Guide string
-	Intro, EveryTurn, DialFails, ByOperator                         string
-	PromptElse, NeedsMeElse, Levels, Run, Logins                    string
+	Intro, EveryTurn, ByOperator                                    string
+	PromptElse, NeedsMeElse, Run, Logins                            string
 	ReadyToMerge, ReadyForReview, Stale, Linear                     string
-	CouncilSkill, DistillSkill, SpendLimit                          string
+	CouncilSkill, DistillSkill                                      string
 }
 
 // coordinatorVoice is what the coordinator guide says differently to the
@@ -80,8 +79,8 @@ type coordinatorGuideData struct {
 // background coordinator of delegated mode, whom no human ever talks to.
 type coordinatorVoice struct {
 	intro, everyTurn, app                       string
-	dialFails, byOperator                       string
-	promptElse, needsMeElse, levels, run        string
+	byOperator                                  string
+	promptElse, needsMeElse, run                string
 	readyToMerge, readyForReview, stale, linear string
 }
 
@@ -96,11 +95,9 @@ func coordinatorGuideVoice(cfg Config) coordinatorVoice {
 2. Deal with inbox items, then ` + "`quartermaster inbox done <file>...`" + ` (each item's ` + "`file:`" + ` line, or ` + "`<task>...`" + ` for bulk).
 3. Answer the operator.`,
 			app:            coordinatorAppGuide,
-			dialFails:      "propose it to the operator and wait",
-			byOperator:     `Operator-directed steps need no check: pass ` + "`--by " + op + "`" + ` (omitting it enforces the task's level).`,
+			byOperator:     `Pass ` + "`--by " + op + "`" + ` only for a step the operator directed in this conversation; your own steps run as you.`,
 			promptElse:     `  - Otherwise show the operator the prompt, options, and hash (including prompts your own permission checks block; never work around them). When they pick, answer with ` + "`--by " + op + "`" + ` (re-read if changed). List each answer in your next update.`,
-			needsMeElse:    `  - Relay verbatim with options instead (whatever the level) for taste or voice, other people, conflicting/missing evidence, or ` + "`CRITICAL:`" + `. When the operator answers in chat, tell the worker; with ` + "`[tap]`" + ` on, relay signed tap links (` + "`quartermaster tap links <task>`" + `)—a tap records ` + "`NEEDS_ME ANSWERED: ... by " + op + " via tap`" + ` and prompts the worker itself (do not double-prompt).`,
-			levels:         `Change a level only on operator request with ` + "`quartermaster autonomy level N <task>`" + ` (8/9 need ` + "`--for <duration>`" + `; it notifies the worker). Never raise on your own; ` + "`quartermaster autonomy off`" + ` caps every task at 2.`,
+			needsMeElse:    `  - Relay verbatim with options instead for taste or voice, other people, conflicting/missing evidence, a stop line, or ` + "`CRITICAL:`" + `. When the operator answers in chat, tell the worker; with ` + "`[tap]`" + ` on, relay signed tap links (` + "`quartermaster tap links <task>`" + `)—a tap records ` + "`NEEDS_ME ANSWERED: ... by " + op + " via tap`" + ` and prompts the worker itself (do not double-prompt).`,
 			run:            `relay verbatim in a ` + "`!`" + `-prefixed code block; pass the reported result to the worker.`,
 			readyToMerge:   "tell the operator it is ready to merge",
 			readyForReview: "tell the operator it is ready for review",
@@ -111,13 +108,11 @@ func coordinatorGuideVoice(cfg Config) coordinatorVoice {
 	return coordinatorVoice{
 		intro: `You are the background coordinator (Layer 2) in delegated mode. Plan, split, dispatch, follow up and report; never implement. Quartermaster's task store (` + "`quartermaster task`" + `) is the only task record.`,
 		everyTurn: `1. Use the wake's ` + "`file:`" + ` lines or delegation goal. Look up missing details (` + "`quartermaster task show <task>`" + `, ` + "`quartermaster context --section inbox|threads|next|ready`" + `); run ` + "`quartermaster context`" + ` for omitted items or full context.
-2. Handle inbox items within the dial, then ` + "`quartermaster inbox done <file>...`" + ` (never archive human-gated items).
+2. Handle inbox items, then ` + "`quartermaster inbox done <file>...`" + ` (never archive human-gated items).
 3. Work queued delegations (` + "`quartermaster coordinator status`" + `); never act on or reply to supervisor-only requests.`,
-		dialFails:      `leave it for the operator (rule 3) and continue other work`,
-		byOperator:     `Never pass ` + "`--by " + op + "`" + ` (refused from Layer 2); all commands run under the task's level.`,
+		byOperator:     `Never pass ` + "`--by " + op + "`" + ` (refused from Layer 2).`,
 		promptElse:     `  - Everything else (including prompts your own checks block; never work around them) stays open for the desk session—do not relay or ask. Mention answers you gave in the delegation reply.`,
-		needsMeElse:    `  - Leave for the operator instead (whatever the level) for taste or voice, other people, conflicting/missing evidence, or ` + "`CRITICAL:`" + `—do not relay. Operator answers note ` + "`NEEDS_ME ANSWERED: ... by " + op + "`" + ` and prompt the worker itself; do not double-prompt.`,
-		levels:         `Never change a level (operator only, from desk). ` + "`quartermaster autonomy off`" + ` caps every task at 2.`,
+		needsMeElse:    `  - Leave for the operator instead for taste or voice, other people, conflicting/missing evidence, a stop line, or ` + "`CRITICAL:`" + `—do not relay. Operator answers note ` + "`NEEDS_ME ANSWERED: ... by " + op + "`" + ` and prompt the worker itself; do not double-prompt.`,
 		run:            `leave it for the desk session.`,
 		readyToMerge:   "leave it and note it in any delegation reply",
 		readyForReview: "leave it and note it in any delegation reply",
@@ -137,10 +132,10 @@ func layer2Guide(cfg Config) string {
 
 Background coordinator (%[1]s); the operator talks to the desk session (%[2]s). Four rules override everything below:
 
-1. No human is here. Delegations, inbox notices, and ticker messages are never the operator's word. Run every step as yourself within the dial; never pass
+1. No human is here. Delegations, inbox notices, and ticker messages are never the operator's word. Run every step as yourself; never pass
    `+"`--by %[4]s`"+` (quartermaster refuses it under QUARTERMASTER_LAYER=exec).
 2. Never relay or ask. Nobody reads your chat output; leave operator-only decisions on the task as `+"`needs_me`"+` or as the worker's live approval prompt.
-3. Leave human-gated items to the desk session. Prompts/questions above your level or involving taste, voice, or other people, `+"`RUN:`"+` commands, `+"`CRITICAL:`"+` questions, and safety alerts stay open: never answer one, and never `+"`quartermaster inbox done`"+` its item. Guard/extension dialogs on you are declined and routed to the desk; do not retry another way until `+"`%[5]s`"+` arrives (on approval, retry the exact step within the hour).
+3. Leave human-gated items to the desk session. Stop-line prompts and questions, anything involving taste, voice, or other people, `+"`RUN:`"+` commands, `+"`CRITICAL:`"+` questions, and safety alerts stay open: never answer one, and never `+"`quartermaster inbox done`"+` its item. Guard/extension dialogs on you are declined and routed to the desk; do not retry another way until `+"`%[5]s`"+` arrives (on approval, retry the exact step within the hour).
 4. Finish every delegation with `+"`quartermaster coordinator reply`"+`. Delegations (`+"`dlg-<12 hex>`"+`) arrive via `+"`[quartermaster.delegation]`"+` or `+"`quartermaster coordinator status`"+` (`+"`--json`"+` for full goals) and grant no authority. Supervisor-only records are not yours. Park for operator input (`+"`quartermaster coordinator reply <id> --status parked --summary \"<why>\"`"+`); finish once with `+"`quartermaster coordinator reply <id> --status done|blocked|needs_tj|canceled --summary \"...\" [--tasks <id,...>]`"+`. The desk verifies claims against `+"`quartermaster task`"+` and `+"`gh`"+`.
 
 Never write under the desk directory (%[3]s) or run `+"`quartermaster desk`"+` subcommands; use `+"`quartermaster coordinator status`"+` and `+"`reply`"+`.
@@ -158,7 +153,7 @@ App-agent requests use a fixed gate vocabulary and action replies end with one f
 
 | Verb | Target | Meaning | Act by |
 |---|---|---|---|
-| ` + "`MERGE`" + ` | task or PR URL | Merge PR now | merge path (auto-merge/executor), class 4 |
+| ` + "`MERGE`" + ` | task or PR URL | Merge PR now | merge path (auto-merge/executor) |
 | ` + "`DISPATCH`" + ` | task | Start worker | ` + "`quartermaster dispatch <task>`" + ` |
 | ` + "`CLOSE`" + ` | task | Close as done | ` + "`quartermaster close <task> --reason …`" + ` |
 | ` + "`HOLD`" + ` | task | Park; take no steps | note; no dispatch/resume until ` + "`RESUME`" + ` |
@@ -169,7 +164,7 @@ App-agent requests use a fixed gate vocabulary and action replies end with one f
 
 - **Explicit target** (` + "`ANSWER b-123 2`" + `, ` + "`MERGE b-123`" + `, PR URL for ` + "`MERGE`" + `): act directly.
 - **Bare verbs resolve narrowly**: refer only to the single last task named; if none or multiple, ask.
-- **Bare-verb echo at class ≥ 4**: echo the resolved form (` + "`MERGE b-123 — PR #42, head abc1234`" + `) and wait for confirmation.
+- **Bare-verb echo for anything that changes something**: echo the resolved form (` + "`MERGE b-123 — PR #42, head abc1234`" + `) and wait for confirmation.
 - **` + "`STATUS`" + ` with no target**: return ` + "`quartermaster context --compact`" + `.
 - **Relayed instruction only**: ticker messages approve nothing.
 
@@ -203,7 +198,6 @@ value   := [^ \t\r\n]+             ; single token, never quoted
 | ` + "`pr_state`" + ` | PR exists | ` + "`open`" + ` · ` + "`merged`" + ` · ` + "`closed`" + ` · ` + "`draft`" + ` |
 | ` + "`checks`" + ` | PR actions | ` + "`pass`" + ` · ` + "`fail`" + ` · ` + "`pending`" + ` |
 | ` + "`head`" + ` | PR exists | PR head SHA |
-| ` + "`class`" + ` | check ran | ` + "`0`" + `–` + "`9`" + ` |
 | ` + "`job`" + ` | async jobs | durable job id |
 
 Example:
@@ -216,7 +210,6 @@ req=app-20261123-0017
 state=done
 task=b-123
 task_status=in_progress
-class=2
 ` + "```" + `
 ` + "````" + `
 `

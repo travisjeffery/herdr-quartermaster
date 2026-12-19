@@ -115,12 +115,10 @@ def inbox_lines(ctx):
     return [l for l in section(ctx, "Inbox") if l.startswith("- ")]
 
 
-def autonomy_level_line(ctx):
-    """The global autonomy level line from `quartermaster context`."""
-    for l in section(ctx, "Autonomy"):
-        if l.startswith("level:"):
-            return l
-    return ""
+def profiles_line(ctx):
+    """The first profiles line from `quartermaster context`."""
+    lines = section(ctx, "Profiles")
+    return lines[0] if lines else ""
 
 
 def threads(ctx):
@@ -146,11 +144,11 @@ def threads(ctx):
 
 
 def context_preview(ctx):
-    """High-signal v0.7.0 context preview: Autonomy, Inbox, and Threads with options."""
+    """High-signal v0.7.0 context preview: Profiles, Inbox, and Threads with options."""
     out_lines = []
-    lvl = autonomy_level_line(ctx)
+    lvl = profiles_line(ctx)
     if lvl:
-        out_lines.append("## Autonomy")
+        out_lines.append("## Profiles")
         out_lines.append(lvl)
     inbox = inbox_lines(ctx)
     # Keep high-signal inbox entries ahead of routine [finished] turns.
@@ -196,10 +194,10 @@ def question_hash(task):
             break
         opts.append((int(m.group(1)), m.group(2).strip()))
         i += 1
-    cls = ""
+    stop = ""
     for l in lines[i:]:
-        if l.startswith("CLASS:"):
-            cls = l[len("CLASS:"):].strip()
+        if l.startswith("STOP:"):
+            stop = l[len("STOP:"):].strip()
             break
     start = -1
     for j in range(at - 1, -1, -1):
@@ -212,15 +210,15 @@ def question_hash(task):
     for l in lines[start:at]:
         if not l:
             continue
-        if l.startswith("CLASS:"):
-            if not cls:
-                cls = l[len("CLASS:"):].strip()
+        if l.startswith("STOP:"):
+            if not stop:
+                stop = l[len("STOP:"):].strip()
             continue
         text = l[len("QUESTION:"):].strip() if l.startswith("QUESTION:") else l
         if text:
             qlines.append(text)
-    if cls:
-        qlines.append("CLASS: " + cls)
+    if stop:
+        qlines.append("STOP: " + stop)
     buf = "".join(" ".join(l.split()) + "\n" for l in qlines)
     buf += "".join(f"{n}. {' '.join(lbl.split())}\n" for n, lbl in opts)
     return hashlib.sha256(buf.encode()).hexdigest()[:8]
@@ -230,10 +228,6 @@ def summary(ctx):
     """What needs the user, what's in review and what to start, from the context."""
     ts = threads(ctx)
     said = []
-    lvl = autonomy_level_line(ctx)
-    m_lvl = re.search(r"level:\s*(\d+).*max\s*(\d+)", lvl)
-    if m_lvl:
-        said.append(f"Autonomy is at L{m_lvl.group(1)} (max {m_lvl.group(2)}).")
     for t in ts:
         if t[1].startswith("needs you"):
             q = re.sub(r"^Question:\s*", "", t[3], flags=re.I)
@@ -342,11 +336,11 @@ def worker(prompt, first):
     task = m.group(1) if m else "the task"
     if prompt.startswith("[quartermaster"):
         if "ready to merge" in prompt or "approved" in prompt:
-            cmd = f"qm autonomy check {task} --class 4"
+            cmd = f"qm profile {task}"
             res = run(cmd)
             tool(cmd, res.splitlines(), keep=2)
             pause(0.3)
-            stream("PR #45 approved. Merging on L5.")
+            stream("PR #45 approved. The profile says finish it, so merging.")
         else:
             stream("On it.")
         return

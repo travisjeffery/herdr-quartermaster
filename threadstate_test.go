@@ -64,7 +64,6 @@ func TestThreadStateMatrixAndViews(t *testing.T) {
 		"U": {kind: ThreadWaiting, waiting: WaitUser, group: GroupNeedsYou, section: SecNeedsYou},
 	}
 	cfg := defaultConfig()
-	cfg.Autonomy.Level = 4
 	for _, row := range rows {
 		for col, code := range strings.Fields(row.want) {
 			for _, rolling := range []bool{false, true} {
@@ -426,7 +425,6 @@ func TestIgnoreChecksThreadStateAndViews(t *testing.T) {
 	}
 	r := buildReportFor(cfg, t0, nil, []Task{b}, nil, st)
 	reportTh := th
-	reportTh.Level = ""
 	if len(r.InFlight) != 1 || r.InFlight[0].Derived.Gate != GateReview || r.InFlight[0].State != stateLine(reportTh) {
 		t.Fatalf("report = %+v, want %q", r.InFlight, stateLine(reportTh))
 	}

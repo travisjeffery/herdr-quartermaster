@@ -1,6 +1,6 @@
 # Login helper
 
-A worker that needs a login stops with a `RUN: <command>` note and `needs_me`, and the operator runs the command. Often that is the only human step in the task: approving a device or consent page in a browser. The login helper lets the ticker complete a recognised login instead, with a helper task, inside the autonomy dial and fixed rules. Every other `RUN:` stays the operator's.
+A worker that needs a login stops with a `RUN: <command>` note and `needs_me`, and the operator runs the command. Often that is the only human step in the task: approving a device or consent page in a browser. The login helper lets the ticker complete a recognised login instead, with a helper task under fixed rules. Every other `RUN:` stays the operator's.
 
 ## Setup: one switch
 
@@ -14,7 +14,7 @@ That is all it takes. Off (the default), the ticker hook returns at once and not
 When it is on, these four things bound what it does:
 
 - **Only recognised login commands.** A pending `RUN:` is completed only when its whole command is one of the built-in login commands below (strictly parsed) or a `[[logins]]` entry's `run`. Anything else, including a near miss, stays with the operator.
-- **The dial class.** Each step is checked as a non-operator action: the login's class (default 5) against the waiting task's level. Above the level, with autonomy off, or with the task's breaker tripped, the task stays with the operator.
+- **The switch.** `[login] enabled = true` is itself the authorization; a tripped circuit breaker on the waiting task still keeps it with the operator.
 - **The password-manager mode.** What the helper may take from the browser's password-manager extension (default `auto`).
 - **The vault.** When set, the only vault it may take credentials from.
 
@@ -51,7 +51,6 @@ Flag values and the account argument must be plain names (letters, digits and `.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `false` | The switch. |
-| `class` | int | `5` | Impact class of completing a login, 0 to 9, checked against each waiting task's level. |
 | `retry_hours` | int | `6` | After a helper could not finish, no new attempt for this long. At least 1. |
 | `hosts` | `[]string` | unset | When set, the helper also stops if the sign-in flow leaves these hosts. Lower-case host names with at least two labels, optionally with one leading `*.`. |
 | `browser` | `[]string` | unset | The argv prefix of the one command the helper drives the browser through, such as `["omarchy", "agent", "browser"]`. Set, it is told to use only that command (and its `--help`), so every worker kind signs in the same way, in the agent's own browser profile. Unset, it uses its role's own browser tools. Quartermaster itself never drives a browser. |
@@ -68,7 +67,7 @@ Entries are for custom login commands and for overrides. An entry matches its `r
 | `run` | string | *(required)* | The `RUN:` command it answers. |
 | `enabled` | bool | `true` | `false` keeps this command with the operator even though a recogniser would match it. |
 | `verify` | `[]string` | the recogniser's | An argv (no shell, 30-second timeout, the ticker's environment, output discarded) that exits 0 when signed in and prints no credential. |
-| `hosts`, `class`, `retry_hours`, `passkey`, `vault` | | `[login]`'s | Overrides for this command. |
+| `hosts`, `retry_hours`, `passkey`, `vault` | | `[login]`'s | Overrides for this command. |
 | `role` | string | `implementer` | The helper's worker role. |
 
 ```toml
@@ -87,7 +86,7 @@ enabled = false
 Config load refuses:
 
 - in `[[logins]]`: a duplicate `name` or `run`, a missing `name` or `run`, a name that looks like a recognised command's key, an empty `verify` or an empty argument in it, and an unknown `role`;
-- in `[login]` or an entry: an empty `hosts` list or a host broader than one leading `*.`, a `class` outside 0 to 9, a `retry_hours` below 1, a `passkey` other than `auto`, `passkey` or `never`, and an empty `vault`;
+- in `[login]` or an entry: an empty `hosts` list or a host broader than one leading `*.`, a retired `class` key, a `retry_hours` below 1, a `passkey` other than `auto`, `passkey` or `never`, and an empty `vault`;
 - an empty `browser` or an empty element in it;
 - any unknown key in `[login]` or an entry.
 
@@ -107,13 +106,12 @@ With `vault` set, the helper uses a credential only when the extension shows it 
 
 A tick hook runs a pass every minute. It looks at each `needs_me` task whose pending `RUN:` is a login. A `RUN:` paired with a question, or one the Board cannot read clearly, is not looked at. A helper task's own `RUN:` goes to the operator.
 
-1. **The dial.** As above. A refusal is journaled once per reason and raises no inbox item.
-2. **Already signed in.** If the login has a `verify` and it passes, the task gets `RAN: <command> → already signed in (verified)` and an `AUTO: [ticker L<n> C<c>] …` line. It returns to `in_progress` through the same revision-guarded commit the operator's answers use, and its idle worker is prompted.
+1. **The circuit breaker.** Enabling the login is the authorization, but a task whose breaker has tripped stays paused. A refusal is journaled once per reason and raises no inbox item.
+2. **Already signed in.** If the login has a `verify` and it passes, the task gets `RAN: <command> → already signed in (verified)` and an `AUTO: [ticker] …` line. It returns to `in_progress` through the same revision-guarded commit the operator's answers use, and its idle worker is prompted.
 3. **Otherwise** one helper task is created and dispatched by `ticker` for each distinct login command, shared by every task waiting on that command.
    - Labels: `login:<key>`, `auto-dispatched` (so intake and the coordinator never start it again), `next` and `role:<role>`.
    - Description: the command, the mode and vault, and the rules below.
    - Acceptance: `verify` passes, or, with no `verify`, the command exited 0.
-   - Its dispatch goes through dispatch's own dial check.
 4. **When the helper closes** and `verify` passes (or it noted `LOGIN EXIT: 0`), every waiting task is released with `RAN: <command> → signed in by login helper <id> …`. With a `verify`, the waiting tasks are also released as soon as it passes, even while the helper is open.
 5. **When it cannot finish**, the waiting tasks keep their `RUN:` note for the operator, one `login_blocked` inbox item is raised, and no new helper starts for `retry_hours`. "Cannot finish" means it stops at `needs_me`, closes without success, or cannot be created or dispatched. A blocked helper that is still open stays with the operator; a new attempt starts once it is closed and `retry_hours` have passed.
 

@@ -457,7 +457,7 @@ func TestConfigNeedsMeParkedDaysValidation(t *testing.T) {
 func TestContextSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	cfg := Config{Repo: "/r", Autonomy: AutonomyConfig{Level: 4, Max: 7}}
+	cfg := Config{Repo: "/r"}
 
 	activeHot := Task{
 		ID:        "app-active",
@@ -776,7 +776,7 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 func TestCompactContextPacksParkedNeedsMeBeforeActive(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	cfg := Config{Repo: "/r", Autonomy: AutonomyConfig{Level: 4, Max: 7}}
+	cfg := Config{Repo: "/r"}
 
 	var threads []Thread
 	for i := 0; i < 3; i++ {

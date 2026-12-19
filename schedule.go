@@ -30,12 +30,14 @@ import (
 //     duration interval evaluator (`every`).
 //   - Strict active-task deduplication: any non-closed task (open, in_progress,
 //     needs_me, blocked) carrying `schedule:<name>` suppresses spawning.
-//   - Safe autonomy gating: `auto_dispatch = false` (default) creates the open
-//     task and emits `schedule_created`; `auto_dispatch = true` checks Class 3
-//     against the effective task level (clamped by `schedule.autonomy`,
-//     `[autonomy] max`, and `autonomy-off`, never permitting unattended L8/L9
-//     and never silently raising above the global dial). When denied, the open
-//     task is still created and a `schedule_due` inbox event is emitted.
+//   - The schedule is the authorization: the operator wrote it, and its
+//     description says what the mission may do. `auto_dispatch = false`
+//     (default) creates the open task and emits `schedule_created`; true also
+//     dispatches it. A tripped circuit breaker, an autoresearch campaign with
+//     no spend bound, or a role that doesn't resolve still holds the dispatch,
+//     and then the open task stays and a `schedule_due` inbox event is emitted.
+//     How far the work goes is the description's and the repo profile's
+//     business; a schedule carries no level and no list of allowed actions.
 //   - Durable state in `<state dir>/schedules.json` updated atomically under
 //     `schedules.lock`, with zero subprocesses and zero disk writes on no-op
 //     ticks when nothing is due.
@@ -46,13 +48,13 @@ const (
 	scheduleLockFile    = "schedules.lock"
 	scheduleMinInterval = time.Minute
 
-	scheduleOutcomeCreated        = "created"
-	scheduleOutcomeDispatched     = "dispatched"
-	scheduleOutcomeSkippedActive  = "skipped_active"
-	scheduleOutcomeAutonomyDenied = "autonomy_denied"
-	scheduleOutcomeError          = "error"
-	scheduleOutcomeNotDue         = "not_due"
-	scheduleOutcomeDisabled       = "disabled"
+	scheduleOutcomeCreated       = "created"
+	scheduleOutcomeDispatched    = "dispatched"
+	scheduleOutcomeSkippedActive = "skipped_active"
+	scheduleOutcomeHeld          = "held"
+	scheduleOutcomeError         = "error"
+	scheduleOutcomeNotDue        = "not_due"
+	scheduleOutcomeDisabled      = "disabled"
 )
 
 // cronSpec is a parsed 5-field cron schedule (min hour dom mon dow).
@@ -617,8 +619,7 @@ type ScheduleEnv struct {
 	dispatch  func(id string, opts DispatchOpts) (string, error)
 	event     func(Event) error
 	journal   func(journalRecord) error
-	autonomy  func() (autonomyState, bool, error)
-	readJrn   func(since time.Time) ([]journalRecord, error)
+	breaker   func(id string) (autonomyBreaker, bool)
 	now       func() time.Time
 	logf      func(string, ...any)
 }
@@ -633,11 +634,7 @@ func liveScheduleEnv(cfg Config, h Herdr) ScheduleEnv {
 		},
 		event:   writeEvent,
 		journal: appendJournal,
-		autonomy: func() (autonomyState, bool, error) {
-			s, err := loadAutonomy()
-			return s, autonomyStopped(), err
-		},
-		readJrn: readJournal,
+		breaker: breakerFor,
 		now:     time.Now,
 	}
 }
@@ -647,21 +644,6 @@ func (e ScheduleEnv) clock() time.Time {
 		return e.now()
 	}
 	return time.Now()
-}
-
-func (e ScheduleEnv) loadAutonomyState() (autonomyState, bool, error) {
-	if e.autonomy != nil {
-		return e.autonomy()
-	}
-	s, err := loadAutonomy()
-	return s, autonomyStopped(), err
-}
-
-func (e ScheduleEnv) readJournalSince(since time.Time) ([]journalRecord, error) {
-	if e.readJrn != nil {
-		return e.readJrn(since)
-	}
-	return readJournal(since)
 }
 
 // ScheduleRunResult describes the outcome of evaluating one schedule.
@@ -678,19 +660,19 @@ type ScheduleRunResult struct {
 
 // ScheduleSummary is one row emitted by `quartermaster schedule list`.
 type ScheduleSummary struct {
-	Name         string     `json:"name"`
-	Enabled      bool       `json:"enabled"`
-	Cadence      string     `json:"cadence"`
-	Cron         string     `json:"cron,omitempty"`
-	Every        string     `json:"every,omitempty"`
-	Timezone     string     `json:"timezone,omitempty"`
-	Title        string     `json:"title"`
-	Repo         string     `json:"repo,omitempty"`
-	Role         string     `json:"role,omitempty"`
-	Agent        string     `json:"agent,omitempty"`
-	Priority     int        `json:"priority"`
-	Autonomy     *int       `json:"autonomy,omitempty"`
-	AllowActions []string   `json:"allow_actions,omitempty"`
+	Name     string `json:"name"`
+	Enabled  bool   `json:"enabled"`
+	Cadence  string `json:"cadence"`
+	Cron     string `json:"cron,omitempty"`
+	Every    string `json:"every,omitempty"`
+	Timezone string `json:"timezone,omitempty"`
+	Title    string `json:"title"`
+	Repo     string `json:"repo,omitempty"`
+	Role     string `json:"role,omitempty"`
+	Agent    string `json:"agent,omitempty"`
+	Priority int    `json:"priority"`
+	// Profile is the repo profile this schedule's tasks get.
+	Profile      string     `json:"profile,omitempty"`
 	Lock         string     `json:"lock,omitempty"`
 	AutoDispatch bool       `json:"auto_dispatch"`
 	Due          bool       `json:"due"`
@@ -701,73 +683,6 @@ type ScheduleSummary struct {
 	LastTaskID   string     `json:"last_bead_id,omitempty"` // compat: phase B (#434)
 	LastOutcome  string     `json:"last_outcome,omitempty"`
 	LastError    string     `json:"last_error,omitempty"`
-}
-
-// scheduleStandingGlobalLevel resolves the standing (non-lease) global
-// autonomy level, ignoring any global lease on s.Leases[""] (active or
-// expired) and any out-of-range standing s.Level > maxStanding. When a global
-// lease is present, it reverts to *s.Leases[""].Prev if set and within
-// 0..maxStanding, else cfg.Autonomy.Level, clamped to min(Max, maxStanding).
-func scheduleStandingGlobalLevel(cfg Config, s autonomyState) (lvl int, why string, leased bool) {
-	maxAllowed := min(cfg.Autonomy.Max, maxStanding)
-	lease, hasLease := s.Leases[""]
-	raw := cfg.Autonomy.global(s)
-	leased = hasLease || raw > maxStanding
-	if leased {
-		if hasLease && lease.Prev != nil && *lease.Prev >= 0 && *lease.Prev <= maxStanding {
-			raw = *lease.Prev
-		} else {
-			raw = cfg.Autonomy.Level
-		}
-	}
-	if raw < 0 {
-		raw = 0
-	}
-	if raw > maxAllowed {
-		return maxAllowed, fmt.Sprintf("[autonomy] max = %d", cfg.Autonomy.Max), leased
-	}
-	return raw, "", leased
-}
-
-// scheduleEffectiveLevel computes the effective autonomy level for a standing
-// schedule without ever silently raising above the standing global dial,
-// exceeding `[autonomy] max`, bypassing `autonomy-off`, or inheriting L8/L9
-// leases.
-func scheduleEffectiveLevel(cfg Config, name string, sc ScheduleConfig, s autonomyState, stopped bool) (int, string) {
-	lvl, why, _ := scheduleStandingGlobalLevel(cfg, s)
-	if stopped && lvl > stopCap {
-		lvl = stopCap
-		why = "autonomy is off (`quartermaster autonomy on`)"
-	}
-	if sc.Autonomy != nil && *sc.Autonomy < lvl {
-		lvl = *sc.Autonomy
-		why = fmt.Sprintf("[schedules.%s] autonomy = %d", name, *sc.Autonomy)
-	}
-	return lvl, why
-}
-
-// scheduleTaskAutonomyCap returns the `autonomy:N` label value to apply on a
-// newly created scheduled task. When `sc.Autonomy` is configured, it clamps to
-// the pre-lease standing global level and `[autonomy] max` so creating a
-// scheduled task never silently raises autonomy above the global dial. When
-// `sc.Autonomy` is unset while a global lease is active (or s.Level exceeds
-// maxStanding), it pins the task to the pre-lease standing global level so
-// unattended scheduled tasks never inherit or escalate from a global lease.
-func scheduleTaskAutonomyCap(cfg Config, sc ScheduleConfig, s autonomyState, autoErr error) (int, bool) {
-	if sc.Autonomy == nil {
-		if autoErr == nil {
-			standing, _, leased := scheduleStandingGlobalLevel(cfg, s)
-			if leased {
-				return standing, true
-			}
-		}
-		return 0, false
-	}
-	if autoErr != nil {
-		return 0, true
-	}
-	standing, _, _ := scheduleStandingGlobalLevel(cfg, s)
-	return min(*sc.Autonomy, standing), true
 }
 
 func loadScheduleDescription(name string, sc ScheduleConfig) (string, error) {
@@ -788,7 +703,7 @@ func loadScheduleDescription(name string, sc ScheduleConfig) (string, error) {
 	return strings.Join(parts, "\n\n"), nil
 }
 
-func scheduleTaskLabels(cfg Config, name string, sc ScheduleConfig, autoState autonomyState, autoErr error) []string {
+func scheduleTaskLabels(name string, sc ScheduleConfig) []string {
 	labels := make([]string, 0, len(sc.Labels)+5)
 	labels = append(labels, scheduleLabel+name)
 	if sc.Repo != "" {
@@ -799,9 +714,6 @@ func scheduleTaskLabels(cfg Config, name string, sc ScheduleConfig, autoState au
 	}
 	if sc.Lock != "" {
 		labels = append(labels, resourceLockLabel+sc.Lock)
-	}
-	if capLvl, ok := scheduleTaskAutonomyCap(cfg, sc, autoState, autoErr); ok {
-		labels = append(labels, levelLabel+strconv.Itoa(capLvl))
 	}
 	labels = append(labels, sc.Labels...)
 	return dedupeStrings(labels)
@@ -886,57 +798,32 @@ func findActiveScheduleTask(name string, nonClosed []Task) (Task, bool) {
 	return matches[0], true
 }
 
-// checkScheduleAutoDispatch evaluates whether `auto_dispatch = true` is allowed
-// for task `b` under actor `by` at `now`. Returns (allowed, reqClass, reason).
-func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, name string, sc ScheduleConfig, b Task, by string, autoState autonomyState, stopped bool, autoErr error, now time.Time) (bool, int, string) {
-	reqClass := classHousekeeping
-	role, rerr := cfg.resolveRoleForTask(b, sc.Role)
-	if rerr != nil {
-		return false, maxStanding, rerr.Error()
+// checkScheduleAutoDispatch is what can hold `auto_dispatch = true` back:
+// a role that doesn't resolve, an autoresearch campaign with no spend bound,
+// or a tripped circuit breaker. The schedule authorized the dispatch.
+func checkScheduleAutoDispatch(cfg Config, env ScheduleEnv, sc ScheduleConfig, b Task) (bool, string) {
+	role, err := cfg.resolveRoleForTask(b, sc.Role)
+	if err != nil {
+		return false, err.Error()
 	}
-	if cls, _, cerr := cfg.dispatchAutonomyClass(b, role); cerr != nil {
-		return false, maxStanding, cerr.Error()
-	} else if cls > reqClass {
-		reqClass = cls
+	if _, err := rolloutTarget(b); err != nil {
+		return false, err.Error()
 	}
 	if role.Name == roleAutoresearch {
 		spendUSD := strings.TrimSpace(cfg.Autoresearch.DefaultSpendUSD)
 		if spendUSD == "" {
-			return false, classSpendUnknown, fmt.Sprintf("%v: role:autoresearch requires [autoresearch] default_spend_usd for auto_dispatch (unbounded spend is class %d)", errNotAutonomous, classSpendUnknown)
+			return false, "role:autoresearch requires [autoresearch] default_spend_usd for auto_dispatch: a schedule won't start a campaign whose spend nobody bounded"
 		}
-		if spendCls, serr := spendClass(spendUSD); serr != nil {
-			return false, classSpendUnknown, fmt.Sprintf("autoresearch spend: %v", serr)
-		} else if spendCls > reqClass {
-			reqClass = spendCls
+		if _, err := parseAmount(spendUSD); err != nil {
+			return false, "autoresearch spend: " + err.Error()
 		}
 	}
-	if cfg.isOperator(by) {
-		return true, reqClass, ""
-	}
-	if autoErr != nil {
-		return false, reqClass, fmt.Sprintf("cannot read autonomy state: %v", autoErr)
-	}
-	lvl, why := scheduleEffectiveLevel(cfg, name, sc, autoState, stopped)
-	if _, err := cfg.allow(b.ID, by, "schedule auto_dispatch", reqClass, lvl, why); err != nil {
-		schedAllowName, schedAllowed := cfg.scheduleAllowsAction(b, "dispatch", reqClass, autoState, stopped, autoErr)
-		if reqClass > actionClasses["dispatch"] || !schedAllowed || schedAllowName != name {
-			if why == "" && reqClass <= actionClasses["dispatch"] {
-				if extraWhy := cfg.scheduleAllowDenyReason(b, "dispatch", reqClass, autoState, stopped, autoErr); extraWhy != "" {
-					_, err = cfg.allow(b.ID, by, "schedule auto_dispatch", reqClass, lvl, extraWhy)
-				}
-			}
-			return false, reqClass, err.Error()
+	if env.breaker != nil && b.ID != "<new>" {
+		if br, tripped := env.breaker(b.ID); tripped {
+			return false, "its circuit breaker has tripped (" + br.Reason + ")"
 		}
 	}
-	recs, err := env.readJournalSince(now.Add(-budgetWindow))
-	if err != nil {
-		return false, reqClass, fmt.Sprintf("cannot read autonomy journal: %v", err)
-	}
-	if spent := budgetSpent(cfg.Autonomy.Budget, recs, b.ID, reqClass, "dispatch"); spent != "" {
-		op := cfg.operatorName()
-		return false, reqClass, fmt.Sprintf("%v: %s; ask %s, and on their go rerun with --by %s", errNotAutonomous, spent, op, op)
-	}
-	return true, reqClass, ""
+	return true, ""
 }
 
 // evaluateSchedulePass evaluates due schedules (or one named schedule when
@@ -1041,10 +928,9 @@ func evaluateSchedulePass(
 		if err != nil {
 			return nil, err
 		}
-		autoState, stopped, autoErr := env.loadAutonomyState()
 		results := make([]ScheduleRunResult, 0, len(dueList))
 		for _, c := range dueList {
-			res := dryRunOneSchedule(cfg, env, c.name, c.sc, nonClosed, by, autoState, stopped, autoErr, now)
+			res := dryRunOneSchedule(cfg, env, c.name, c.sc, nonClosed, now)
 			results = append(results, res)
 		}
 		return results, nil
@@ -1055,10 +941,6 @@ func evaluateSchedulePass(
 		var (
 			nonClosed   []Task
 			tasksLoaded bool
-			autoState   autonomyState
-			stopped     bool
-			autoErr     error
-			autoLoaded  bool
 			dirty       bool
 		)
 		for _, c := range dueList {
@@ -1089,11 +971,7 @@ func evaluateSchedulePass(
 				}
 				tasksLoaded = true
 			}
-			if !autoLoaded {
-				autoState, stopped, autoErr = env.loadAutonomyState()
-				autoLoaded = true
-			}
-			res, nextEntry, createdTask := executeOneSchedule(cfg, env, c.name, c.sc, entry, isDue, nonClosed, by, autoState, stopped, autoErr, now)
+			res, nextEntry, createdTask := executeOneSchedule(cfg, env, c.name, c.sc, entry, isDue, nonClosed, by, now)
 			locked.Schedules[c.name] = nextEntry
 			dirty = true
 			if createdTask != nil {
@@ -1112,10 +990,6 @@ func dryRunOneSchedule(
 	name string,
 	sc ScheduleConfig,
 	nonClosed []Task,
-	by string,
-	autoState autonomyState,
-	stopped bool,
-	autoErr error,
 	now time.Time,
 ) ScheduleRunResult {
 	nextDue, _ := sc.nextDueAfter(now)
@@ -1142,7 +1016,7 @@ func dryRunOneSchedule(
 			Error:     err.Error(),
 		}
 	}
-	labels := scheduleTaskLabels(cfg, name, sc, autoState, autoErr)
+	labels := scheduleTaskLabels(name, sc)
 	synthetic := Task{
 		ID:       "<new>",
 		Title:    strings.TrimSpace(sc.Title),
@@ -1159,11 +1033,11 @@ func dryRunOneSchedule(
 			Reason:    fmt.Sprintf("would create open task %q and emit %s", synthetic.Title, EventScheduleCreated),
 		}
 	}
-	allowed, _, reason := checkScheduleAutoDispatch(cfg, env, name, sc, synthetic, by, autoState, stopped, autoErr, now)
+	allowed, reason := checkScheduleAutoDispatch(cfg, env, sc, synthetic)
 	if !allowed {
 		return ScheduleRunResult{
 			Name:      name,
-			Outcome:   scheduleOutcomeAutonomyDenied,
+			Outcome:   scheduleOutcomeHeld,
 			DryRun:    true,
 			NextDueAt: nextPtr,
 			Reason:    reason,
@@ -1187,9 +1061,6 @@ func executeOneSchedule(
 	wasDue bool,
 	nonClosed []Task,
 	by string,
-	autoState autonomyState,
-	stopped bool,
-	autoErr error,
 	now time.Time,
 ) (ScheduleRunResult, ScheduleStateEntry, *Task) {
 	nextDue, _ := sc.nextDueAfter(now)
@@ -1197,13 +1068,13 @@ func executeOneSchedule(
 	entry := prev
 	entry.Spec = specKey
 
-	recordJournal := func(class int, action string, pass bool, taskID, text string) {
+	recordJournal := func(action string, pass bool, taskID, text string) {
 		if env.journal != nil {
 			_ = env.journal(journalRecord{
 				At:     now,
 				Kind:   journalSchedule,
 				Task:   taskID,
-				Class:  class,
+				Class:  -1,
 				Action: action,
 				Pass:   pass,
 				Text:   text,
@@ -1220,7 +1091,7 @@ func executeOneSchedule(
 			entry.NextDueAt = nextDue
 		}
 		reason := fmt.Sprintf("active task %s (%s) already carries %s%s", active.ID, active.Status, scheduleLabel, name)
-		recordJournal(classHousekeeping, scheduleOutcomeSkippedActive, true, active.ID, fmt.Sprintf("schedule %s: %s", name, reason))
+		recordJournal(scheduleOutcomeSkippedActive, true, active.ID, fmt.Sprintf("schedule %s: %s", name, reason))
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:       name,
@@ -1237,7 +1108,7 @@ func executeOneSchedule(
 		entry.LastOutcome = scheduleOutcomeError
 		entry.LastError = err.Error()
 		entry.NextDueAt = nextDue
-		recordJournal(classHousekeeping, scheduleOutcomeError, false, "", err.Error())
+		recordJournal(scheduleOutcomeError, false, "", err.Error())
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:      name,
@@ -1247,13 +1118,13 @@ func executeOneSchedule(
 		}, entry, nil
 	}
 
-	// 3. Create the scheduled task with schedule:<name> and clamped autonomy cap.
+	// 3. Create the scheduled task with schedule:<name>.
 	if env.create == nil {
 		err := errors.New("task creator unavailable")
 		entry.LastOutcome = scheduleOutcomeError
 		entry.LastError = err.Error()
 		entry.NextDueAt = nextDue
-		recordJournal(classHousekeeping, scheduleOutcomeError, false, "", err.Error())
+		recordJournal(scheduleOutcomeError, false, "", err.Error())
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:      name,
@@ -1262,7 +1133,7 @@ func executeOneSchedule(
 			Error:     err.Error(),
 		}, entry, nil
 	}
-	labels := scheduleTaskLabels(cfg, name, sc, autoState, autoErr)
+	labels := scheduleTaskLabels(name, sc)
 	createOpts := TaskCreateOpts{
 		Title:       strings.TrimSpace(sc.Title),
 		Type:        "task",
@@ -1275,7 +1146,7 @@ func executeOneSchedule(
 		entry.LastOutcome = scheduleOutcomeError
 		entry.LastError = err.Error()
 		entry.NextDueAt = nextDue
-		recordJournal(classHousekeeping, scheduleOutcomeError, false, "", fmt.Sprintf("schedule %s create failed: %v", name, err))
+		recordJournal(scheduleOutcomeError, false, "", fmt.Sprintf("schedule %s create failed: %v", name, err))
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:      name,
@@ -1315,7 +1186,7 @@ func executeOneSchedule(
 		entry.LastError = ""
 		summary := fmt.Sprintf("schedule %s created %s (%s)", name, created.ID, shortTitle(created.Title, 80))
 		emitEvent(EventScheduleCreated, summary)
-		recordJournal(classHousekeeping, scheduleOutcomeCreated, true, created.ID, summary)
+		recordJournal(scheduleOutcomeCreated, true, created.ID, summary)
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:      name,
@@ -1326,18 +1197,18 @@ func executeOneSchedule(
 		}, entry, &created
 	}
 
-	// 5. auto_dispatch = true -> gate Class 3 (or higher role class) safely.
-	allowed, reqClass, denyReason := checkScheduleAutoDispatch(cfg, env, name, sc, created, by, autoState, stopped, autoErr, now)
+	// 5. auto_dispatch = true, unless something holds it (checkScheduleAutoDispatch).
+	allowed, denyReason := checkScheduleAutoDispatch(cfg, env, sc, created)
 	if !allowed {
-		entry.LastOutcome = scheduleOutcomeAutonomyDenied
+		entry.LastOutcome = scheduleOutcomeHeld
 		entry.LastError = denyReason
-		summary := fmt.Sprintf("schedule %s created %s (%s); auto_dispatch denied: %s", name, created.ID, shortTitle(created.Title, 60), denyReason)
+		summary := fmt.Sprintf("schedule %s created %s (%s); auto_dispatch held: %s", name, created.ID, shortTitle(created.Title, 60), denyReason)
 		emitEvent(EventScheduleDue, summary)
-		recordJournal(reqClass, scheduleOutcomeAutonomyDenied, false, created.ID, summary)
+		recordJournal(scheduleOutcomeHeld, false, created.ID, summary)
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:      name,
-			Outcome:   scheduleOutcomeAutonomyDenied,
+			Outcome:   scheduleOutcomeHeld,
 			TaskID:    created.ID,
 			NextDueAt: &dueCopy,
 			Reason:    denyReason,
@@ -1351,7 +1222,7 @@ func executeOneSchedule(
 		entry.LastError = err.Error()
 		summary := fmt.Sprintf("schedule %s created %s (%s); auto_dispatch failed: %v", name, created.ID, shortTitle(created.Title, 60), err)
 		emitEvent(EventScheduleDue, summary)
-		recordJournal(reqClass, scheduleOutcomeError, false, created.ID, summary)
+		recordJournal(scheduleOutcomeError, false, created.ID, summary)
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:      name,
@@ -1368,16 +1239,16 @@ func executeOneSchedule(
 		By:   by,
 	})
 	if derr != nil {
-		if errors.Is(derr, errNotAutonomous) {
-			entry.LastOutcome = scheduleOutcomeAutonomyDenied
+		if errors.Is(derr, errBreaker) {
+			entry.LastOutcome = scheduleOutcomeHeld
 			entry.LastError = derr.Error()
-			summary := fmt.Sprintf("schedule %s created %s (%s); auto_dispatch denied: %v", name, created.ID, shortTitle(created.Title, 60), derr)
+			summary := fmt.Sprintf("schedule %s created %s (%s); auto_dispatch held: %v", name, created.ID, shortTitle(created.Title, 60), derr)
 			emitEvent(EventScheduleDue, summary)
-			recordJournal(reqClass, scheduleOutcomeAutonomyDenied, false, created.ID, summary)
+			recordJournal(scheduleOutcomeHeld, false, created.ID, summary)
 			dueCopy := entry.NextDueAt
 			return ScheduleRunResult{
 				Name:      name,
-				Outcome:   scheduleOutcomeAutonomyDenied,
+				Outcome:   scheduleOutcomeHeld,
 				TaskID:    created.ID,
 				NextDueAt: &dueCopy,
 				Reason:    derr.Error(),
@@ -1387,7 +1258,7 @@ func executeOneSchedule(
 		entry.LastError = derr.Error()
 		summary := fmt.Sprintf("schedule %s created %s (%s); auto_dispatch failed: %v", name, created.ID, shortTitle(created.Title, 60), derr)
 		emitEvent(EventScheduleDue, summary)
-		recordJournal(reqClass, scheduleOutcomeError, false, created.ID, summary)
+		recordJournal(scheduleOutcomeError, false, created.ID, summary)
 		dueCopy := entry.NextDueAt
 		return ScheduleRunResult{
 			Name:      name,
@@ -1405,7 +1276,7 @@ func executeOneSchedule(
 	if msg != "" {
 		summary += " — " + shortTitle(msg, 100)
 	}
-	recordJournal(reqClass, scheduleOutcomeDispatched, true, created.ID, summary)
+	recordJournal(scheduleOutcomeDispatched, true, created.ID, summary)
 	dueCopy := entry.NextDueAt
 	return ScheduleRunResult{
 		Name:      name,
@@ -1451,8 +1322,7 @@ func buildScheduleSummaries(cfg Config, env ScheduleEnv) ([]ScheduleSummary, err
 			Role:         sc.Role,
 			Agent:        sc.Agent,
 			Priority:     sc.effectivePriority(),
-			Autonomy:     sc.Autonomy,
-			AllowActions: slices.Clone(sc.AllowActions),
+			Profile:      scheduleProfile(cfg, sc),
 			Lock:         sc.Lock,
 			AutoDispatch: sc.AutoDispatch,
 			LastTaskID:   entry.LastTaskID,
@@ -1672,11 +1542,11 @@ func formatScheduleRunResult(r ScheduleRunResult) string {
 		return fmt.Sprintf("%s  DISPATCHED  task=%s  %s", r.Name, r.TaskID, r.Reason)
 	case scheduleOutcomeSkippedActive:
 		return fmt.Sprintf("%s%s  SKIPPED_ACTIVE  active=%s  %s", prefix, r.Name, r.ActiveTask, r.Reason)
-	case scheduleOutcomeAutonomyDenied:
+	case scheduleOutcomeHeld:
 		if r.DryRun {
-			return fmt.Sprintf("%s%s  AUTONOMY_DENIED  %s", prefix, r.Name, r.Reason)
+			return fmt.Sprintf("%s%s  HELD  %s", prefix, r.Name, r.Reason)
 		}
-		return fmt.Sprintf("%s  AUTONOMY_DENIED  task=%s  %s", r.Name, r.TaskID, r.Reason)
+		return fmt.Sprintf("%s  HELD  task=%s  %s", r.Name, r.TaskID, r.Reason)
 	case scheduleOutcomeNotDue:
 		return fmt.Sprintf("%s%s  NOT_DUE  %s (pass --force to run now)", prefix, r.Name, r.Reason)
 	case scheduleOutcomeError:
@@ -1694,4 +1564,14 @@ func init() {
 	registerCommand(registeredCommand{Name: "schedule", documented: true, Run: func(env commandEnv, args []string) error {
 		return scheduleCmd(env.Cfg, liveScheduleEnv(env.Cfg, env.Herdr.on(env.Cfg.coordSocket())), args, env.Stdout)
 	}})
+}
+
+// scheduleProfile is the profile a schedule's tasks get, by its repo.
+func scheduleProfile(cfg Config, sc ScheduleConfig) string {
+	key := sc.Repo
+	if key == "" {
+		key = cfg.defaultRepoKey()
+	}
+	name, _ := cfg.repoProfile(key)
+	return name
 }

@@ -601,7 +601,6 @@ func TestInstantDigitSelectionSwitchEnterAndSplitClick(t *testing.T) {
 	f := queueFixtureFleet()
 	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
 	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: f.tasks, Agents: f.agents}, func() time.Time { return t0 })
-	m.cfg.Autonomy = defaultConfig().Autonomy
 
 	// 1) In viewQueue, pressing 1 immediately selects option 1 with inline highlight and banner;
 	// pressing 2 switches selection to option 2 instead of cancelling; pressing Enter submits!
@@ -672,13 +671,15 @@ func TestInstantDigitSelectionSwitchEnterAndSplitClick(t *testing.T) {
 	}
 	press(t, m, "\x1b")
 
-	// Normal in_progress task still uses 0-9 for autonomy level.
+	// Digits, U and 0 do nothing on a task with no question: there is no
+	// level to set.
 	selectTask(t, m, "bk-work")
-	press(t, m, "5")
-	if m.ask == nil || !strings.Contains(m.ask.prompt, "autonomy level 5") {
-		t.Fatalf("digit 5 on non-question task should still prompt autonomy level: ask=%+v", m.ask)
+	for _, k := range []string{"5", "U", "0"} {
+		press(t, m, k)
+		if m.ask != nil {
+			t.Fatalf("%s on a non-question task opened a prompt: ask=%+v", k, m.ask)
+		}
 	}
-	press(t, m, "n")
 }
 
 func TestWakePipeNonBlockingDrainAndPoll(t *testing.T) {

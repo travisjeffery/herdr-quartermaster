@@ -67,8 +67,7 @@ quartermaster shift task-42 --force --by TJ --reason "wedged worker"
 - **At-rest guard:** refuses to interrupt a worker that is currently `working`,
   `blocked`, waiting on an active control-socket approval ask, or running in
   the caller's own pane unless `--force` is explicitly passed.
-- **Autonomy dial gating (Class 3):** requires the task's effective autonomy
-  level to reach Class 3 (matching `dispatch` and `resume`), or `--by TJ`.
+- **Breaker:** a tripped circuit breaker pauses an automated shift; the operator can always shift.
   Checks run before any artifact, note, or pane mutation so denied shifts leave
   no side effects.
 - **Guaranteed fresh context:**
@@ -108,7 +107,7 @@ A task may carry more than one `lock:<name>` label (for example both
   `lock:<name>` holds that lock. `open`, `blocked`, `needs_me`, and `closed`
   tasks do not hold locks, and a task never conflicts with itself.
 - **Manual dispatch (`quartermaster dispatch`):** checks held locks before
-  consuming autonomy dispatch budget, creating a worktree/role directory, or
+  creating a worktree/role directory, or
   claiming the task. If another `in_progress` task holds a matching
   `lock:<name>`, `dispatch` fails closed naming every conflicting lock and
   holding task. Pass `--force` to override a held lock explicitly.
@@ -119,8 +118,7 @@ A task may carry more than one `lock:<name>` label (for example both
   - Serializes multiple tasks sharing a `lock:<name>` even when they unblock on
     the exact same tick: once the first task auto-dispatches, the remaining
     tasks immediately see it as holding the lock and wait cleanly.
-  - Automatically dispatches (for chained `role:rollout` tasks within the
-    autonomy dial) or wakes/notifies waiting tasks as soon as the holding task
+  - Automatically dispatches (for chained `role:rollout` tasks) or wakes/notifies waiting tasks as soon as the holding task
     closes or removes its `lock:<name>` label.
 
 See also [docs/roles.md](roles.md) and

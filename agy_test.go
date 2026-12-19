@@ -28,7 +28,7 @@ func TestAgyResumesItsLastConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := defaultConfig()
-	args := cfg.agentArgs("agy", false, resumeArgs["agy"]...)
+	args := cfg.agentArgs("agy", resumeArgs["agy"]...)
 	if err := (Herdr{bin: bin}).AgentStart("b-1", "agy", "w1:p1", args...); err != nil {
 		t.Fatal(err)
 	}
@@ -41,23 +41,22 @@ func TestAgyResumesItsLastConversation(t *testing.T) {
 
 func TestAgyArgs(t *testing.T) {
 	var cfg Config
-	if got := strings.Join(cfg.agentArgs("agy", false), " "); got != "--mode auto" {
+	if got := strings.Join(cfg.agentArgs("agy"), " "); got != "--mode auto" {
 		t.Errorf("agy default args = %q", got)
 	}
 	if got := strings.Join(cfg.coordinatorArgs("agy"), " "); got != "--mode auto" {
 		t.Errorf("agy coordinator args = %q", got)
 	}
-	// Like muse and pi, agy has no bypass default: a 9 lease adds nothing
-	// until [agents.agy] bypass_args names agy's switch.
-	if got := strings.Join(cfg.agentArgs("agy", true), " "); got != "--mode auto" {
+	// Like muse and pi, agy has no bypass default: nothing adds bypass args.
+	if got := strings.Join(cfg.agentArgs("agy"), " "); got != "--mode auto" {
 		t.Errorf("agy bypass args = %q", got)
 	}
 	cfg.Agents = map[string]AgentConfig{"agy": {Args: []string{"--mode", "auto", "--model", "gemini-4-neon-high"}, BypassArgs: []string{"--dangerously-skip-permissions"}}}
-	if got := strings.Join(cfg.agentArgs("agy", false), " "); got != "--mode auto --model gemini-4-neon-high" {
+	if got := strings.Join(cfg.agentArgs("agy"), " "); got != "--mode auto --model gemini-4-neon-high" {
 		t.Errorf("configured agy args = %q", got)
 	}
-	if got := strings.Join(cfg.agentArgs("agy", true, resumeArgs["agy"]...), " "); got != "--mode auto --model gemini-4-neon-high --dangerously-skip-permissions --continue" {
-		t.Errorf("configured agy bypass+resume args = %q", got)
+	if got := strings.Join(cfg.agentArgs("agy", resumeArgs["agy"]...), " "); got != "--mode auto --model gemini-4-neon-high --continue" {
+		t.Errorf("configured agy resume args (bypass args never launch) = %q", got)
 	}
 	if defaultConfig().WorkerAgent == "agy" || defaultConfig().CoordinatorAgent == "agy" {
 		t.Error("agy became a default")

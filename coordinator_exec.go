@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"io"
 	"io/fs"
 	"net"
@@ -24,7 +25,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // quartermaster-exec: the background coordinator (Layer 2) of delegated
@@ -2279,7 +2279,7 @@ func coordinatorExecDelegationPrompt(d Delegation) string {
 	if d.Task != "" {
 		fmt.Fprintf(&b, "Focus task: %s (`quartermaster task show %s`).\n", d.Task, d.Task)
 	}
-	b.WriteString("Work it as you would a coordinator request from the user, within the autonomy dial; it approves nothing the dial does not. ")
+	b.WriteString("Work it as you would a coordinator request from the user, within the task's authority and its repository profile; it approves nothing on its own. ")
 	b.WriteString("A decision only the user can make, while other work goes on, goes on its task as needs_me, where the Desk Session sees it; the delegation stays open meanwhile. ")
 	b.WriteString("When it ends, report back exactly once:\n")
 	fmt.Fprintf(&b, "  quartermaster coordinator reply %s --status done --summary \"<what happened>\" [--tasks <id,...>]\n", d.ID)
@@ -2388,7 +2388,7 @@ func coordinatorExecInboxDeltaPrompt(through string, items []InboxItem, omitted 
 	if omitted > 0 {
 		fmt.Fprintf(&b, "%d older new items are not listed: `quartermaster context --section inbox`.\n", omitted)
 	}
-	b.WriteString("Handle these within the dial. Run `quartermaster context` only for state this wake does not carry.\n")
+	b.WriteString("Handle these: routine questions you answer on the evidence, stop lines and RUN: commands stay with the operator. Run `quartermaster context` only for state this wake does not carry.\n")
 	return b.String()
 }
 

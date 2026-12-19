@@ -123,18 +123,16 @@ func TestParsePlanRefuses(t *testing.T) {
 			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
 		}
 	}
-	// An unknown op is not refused: it is opaque, class 9.
+	// An unknown op is not refused at parse: it stops for the operator.
 	if _, err := parsePlan([]byte(`{"bead":"b-1","steps":[{"op":"helm.upgrade"}]}`)); err != nil {
 		t.Errorf("unknown op: %v", err)
 	}
 }
 
-func TestStepClass(t *testing.T) {
+func TestStepStop(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Dev = []string{"dev"}
-	cfg.Autonomy.Widespread = 5
-	cfg.Autonomy.MergeClass = map[string]int{"infra": 7, "docs": 1}
+	cfg.Targets.Prod = []string{"*prod*"}
+	cfg.Targets.Dev = []string{"dev"}
 	tofu, pulumi := copyPreview(t, "tofu-update.json"), copyPreview(t, "pulumi-update.json")
 	replace := copyPreview(t, "pulumi-replace.json")
 	apply := func(target, preview, expect string) Step {
@@ -144,45 +142,30 @@ func TestStepClass(t *testing.T) {
 		}
 		return s
 	}
-	applyEnv := func(target, preview, expect, envJSON string) Step {
-		s := apply(target, preview, expect)
-		s.Args["env"] = envJSON
-		return s
-	}
 	merge := func(op, repo string) Step {
 		return Step{Op: op, Target: "github:acme/" + repo + "#5", Pre: map[string]string{"head_sha": sha}}
 	}
 	for _, tc := range []struct {
-		name string
-		s    Step
-		want int
-		why  string
+		name      string
+		s         Step
+		stop, why string
 	}{
-		{"merge", merge("github.pr.merge", "app"), 4, "merge at 0123456789ab"},
-		{"automerge", merge("github.pr.automerge", "app"), 4, "merge"},
-		{"merge_class raises by target repo", merge("github.pr.merge", "infra"), 7, "merge"},
-		{"merge_class can't lower", merge("github.pr.merge", "docs"), 4, "merge"},
-		{"stated class raises", Step{Op: "github.pr.merge", Target: "github:acme/app#5", Pre: map[string]string{"head_sha": sha}, Class: 6}, 6, "raised to 6 as stated"},
-		{"stated class can't lower", Step{Op: "opaque", Text: "x", Class: 2}, 9, "opaque"},
-		{"apply in dev", apply("tofu:org/app/dev", tofu, "create=1,update=1"), 5, "org/app/dev: dev, preview create 1, update 1, as expected"},
-		{"apply in dev, no expected counts is one class up", apply("tofu:org/app/dev", tofu, ""), 6, "no expected counts, so one class up"},
-		{"dev env selector cannot downgrade staging", applyEnv("tofu:org/app/staging", tofu, "create=1,update=1", `{"AWS_PROFILE":"dev"}`), 6, "not production"},
-		{"prod env selector overrides dev target", applyEnv("tofu:org/app/dev", tofu, "create=1,update=1", `{"AWS_PROFILE":"prod"}`), 7, "production"},
-		{"apply off prod", apply("tofu:org/app/staging", tofu, "create=1,update=1"), 6, "not production, preview create 1, update 1, as expected"},
-		{"apply in prod", apply("tofu:org/app/prod", tofu, "create=1,update=1"), 7, "production"},
-		{"no expected counts is one class up", apply("tofu:org/app/staging", tofu, ""), 7, "no expected counts, so one class up"},
-		{"apply as expected", apply("pulumi:org/app/staging", pulumi, "create=1,update=1"), 6, "staging"},
-		{"apply not as expected", apply("pulumi:org/app/staging", pulumi, "create=2"), 9, "expected"},
-		{"preview from the other tool", apply("pulumi:org/app/staging", tofu, ""), 9, "the preview is tofu output, the target pulumi"},
-		{"stateful replace", apply("pulumi:org/app/staging", replace, "create-replacement=1,delete=1,delete-replaced=1,replace=1,update=1"), 8, "staging"},
-		{"stateful replace, no expected counts", apply("pulumi:org/app/staging", replace, ""), 9, "one class up"},
-		{"no preview", Step{Op: "iac.apply", Target: "tofu:org/app/staging"}, 9, "no preview"},
-		{"opaque", Step{Op: "opaque", Text: "gh api -X DELETE repos/a/b"}, 9, "opaque"},
-		{"unknown op", Step{Op: "helm.upgrade", Target: "x"}, 9, "unknown op"},
+		{"merge", merge("github.pr.merge", "app"), "", "readiness read from GitHub"},
+		{"automerge", merge("github.pr.automerge", "app"), "", "merge"},
+		{"proposer marked it", Step{Op: "github.pr.merge", Target: "github:acme/app#5", Pre: map[string]string{"head_sha": sha}, Class: 8}, "proposer marked", "merge"},
+		{"apply in dev", apply("tofu:org/app/dev", tofu, "create=1,update=1"), "", "dev, preview create 1, update 1, as expected"},
+		{"apply in prod, clean", apply("tofu:org/app/prod", tofu, "create=1,update=1"), "", "production"},
+		{"no expected counts", apply("tofu:org/app/dev", tofu, ""), "no expected counts", "nothing says this is the change"},
+		{"apply not as expected", apply("pulumi:org/app/staging", pulumi, "create=2"), "doesn't hold up", "expected"},
+		{"preview from the other tool", apply("pulumi:org/app/staging", tofu, ""), "doesn't hold up", "the preview is tofu output"},
+		{"stateful replace", apply("pulumi:org/app/prod", replace, "create-replacement=1,delete=1,delete-replaced=1,replace=1,update=1"), "delete, replace or unknown", "production"},
+		{"no preview", Step{Op: "iac.apply", Target: "tofu:org/app/staging"}, "no preview", "nothing to check"},
+		{"opaque", Step{Op: "opaque", Text: "gh api -X DELETE repos/a/b"}, "opaque step", "opaque"},
+		{"unknown op", Step{Op: "helm.upgrade", Target: "x"}, "unknown operation", "opaque"},
 	} {
-		got, why := cfg.stepClass(Task{ID: "b-1"}, tc.s)
-		if got != tc.want || !strings.Contains(why, tc.why) {
-			t.Errorf("%s: class %d (%s), want %d (%s)", tc.name, got, why, tc.want, tc.why)
+		stop, why := cfg.stepStop(tc.s)
+		if (tc.stop == "") != (stop == "") || !strings.Contains(stop, tc.stop) || !strings.Contains(why, tc.why) {
+			t.Errorf("%s: stop %q (%s), want %q (%s)", tc.name, stop, why, tc.stop, tc.why)
 		}
 	}
 }
@@ -196,7 +179,7 @@ type planCLI struct {
 
 func newPlanCLI(t *testing.T, labels ...string) *planCLI {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	return &planCLI{t: t, cfg: strictGateConfig(), task: Task{ID: "b-1", Status: StatusInProgress, Labels: labels}}
+	return &planCLI{t: t, cfg: defaultConfig(), task: Task{ID: "b-1", Status: StatusInProgress, Labels: labels}}
 }
 
 func (c *planCLI) run(by string, ttl time.Duration, args ...string) (string, error) {
@@ -219,31 +202,26 @@ func (c *planCLI) file(plan string) string {
 	return path
 }
 
-func TestPlanCheckLevelBoundary(t *testing.T) {
-	// A merge is class 4: level 4 approves it, 3 doesn't.
-	c := newPlanCLI(t, "autonomy:4")
+func TestPlanCheckRoutineAndStopLines(t *testing.T) {
+	// A merge is routine whatever dial-era labels the task carries: the
+	// executor reads readiness from GitHub itself before merging.
+	c := newPlanCLI(t, "autonomy:0", "supervised")
 	out, err := c.run("worker", 0, "check", c.file(mergePlan("b-1")))
 	if err != nil {
-		t.Fatalf("merge at 4: %v\n%s", err, out)
+		t.Fatalf("merge: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "class 4") || !strings.Contains(out, "approved by the dial (level 4)") {
+	if !strings.Contains(out, "routine") || !strings.Contains(out, "approved: every step is routine") {
 		t.Errorf("output:\n%s", out)
 	}
-	c.task.Labels = []string{"autonomy:3"}
-	out, err = c.run("worker", 0, "check", c.file(mergePlan("b-1")))
-	if !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 4, above b-1's level 3") {
-		t.Errorf("merge at 3: %v", err)
-	}
-	digest := mustDigest(t, mustParse(t, mergePlan("b-1")))
-	if !strings.Contains(out, "quartermaster plan approve "+digest+" --by human") {
-		t.Errorf("a failed check names the digest to approve:\n%s", out)
-	}
-	// The plan's class is its highest step's: an opaque step makes it 9,
-	// which no standing level reaches.
-	c.task.Labels = []string{"autonomy:7"}
+	// One stopping step stops the plan, and the check names the digest.
 	two := `{"bead":"b-1","steps":[` + strings.TrimSuffix(strings.SplitN(mergePlan("b-1"), `"steps": [`, 2)[1], "]}") + `,{"op":"opaque","text":"kubectl delete ns x"}]}`
-	if _, err := c.run("worker", 0, "check", c.file(two)); err == nil || !strings.Contains(err.Error(), "class 9") {
-		t.Errorf("merge + opaque at 7: %v", err)
+	out, err = c.run("worker", 0, "check", c.file(two))
+	if !errors.Is(err, errPlanWaiting) || !strings.Contains(err.Error(), "crosses a stop line") {
+		t.Errorf("merge + opaque: %v", err)
+	}
+	digest := mustDigest(t, mustParse(t, two))
+	if !strings.Contains(out, "quartermaster plan approve "+digest+" --by human") {
+		t.Errorf("a stopping check names the digest to approve:\n%s", out)
 	}
 	// A closed task approves nothing.
 	c.task.Status = StatusClosed
@@ -253,7 +231,7 @@ func TestPlanCheckLevelBoundary(t *testing.T) {
 }
 
 func TestPlanCheckJournalsAndStores(t *testing.T) {
-	c := newPlanCLI(t, "autonomy:4")
+	c := newPlanCLI(t)
 	if _, err := c.run("worker", 0, "check", c.file(mergePlan("b-1"))); err != nil {
 		t.Fatal(err)
 	}
@@ -262,18 +240,18 @@ func TestPlanCheckJournalsAndStores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recs) != 1 || recs[0].Kind != journalCheck || recs[0].Action != "plan" || !recs[0].Pass || recs[0].Class != 4 || !strings.Contains(recs[0].Text, short(digest)) {
+	if len(recs) != 1 || recs[0].Kind != journalCheck || recs[0].Action != "plan" || !recs[0].Pass || recs[0].Class != -1 || !strings.Contains(recs[0].Text, short(digest)) {
 		t.Errorf("journal %+v", recs)
 	}
 	events, err := readPlanEvents(digest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 2 || events[0].Kind != planChecked || events[1].Kind != planApproved || events[1].By != "dial" {
+	if len(events) != 2 || events[0].Kind != planChecked || events[1].Kind != planApproved || events[1].By != "quartermaster" {
 		t.Fatalf("events %+v", events)
 	}
 	if ttl := events[1].Expires.Sub(events[1].At); ttl != approvalTTL {
-		t.Errorf("dial approval lasts %v, want %v", ttl, approvalTTL)
+		t.Errorf("routine approval lasts %v, want %v", ttl, approvalTTL)
 	}
 	// Stored under its digest, and found again by a prefix.
 	p, d, err := loadPlan(digest[:10])
@@ -291,37 +269,25 @@ func TestPlanCheckJournalsAndStores(t *testing.T) {
 	}
 }
 
-func TestPlanCheckBudget(t *testing.T) {
-	c := newPlanCLI(t, "autonomy:4")
-	c.cfg.Autonomy.Budget.Steps = 2
-	for range 2 {
-		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Task: "b-1", Class: 2}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := c.run("worker", 0, "check", c.file(mergePlan("b-1"))); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "budget") {
-		t.Errorf("over budget: %v", err)
-	}
-}
-
 func TestPlanApproveAndStatus(t *testing.T) {
 	answers := captureDecisionAnswers(t)
-	c := newPlanCLI(t, "autonomy:3")
-	digest := mustDigest(t, mustParse(t, mergePlan("b-1")))
+	c := newPlanCLI(t)
+	plan := `{"bead":"b-1","steps":[{"op":"opaque","text":"kubectl delete ns x"}]}`
+	digest := mustDigest(t, mustParse(t, plan))
 	// Approving needs a checked plan.
 	if _, err := c.run("TJ", 0, "approve", digest); err == nil || !strings.Contains(err.Error(), "plan check first") {
 		t.Errorf("unchecked: %v", err)
 	}
-	if _, err := c.run("worker", 0, "check", c.file(mergePlan("b-1"))); err == nil {
-		t.Fatal("merge passed at 3")
+	if _, err := c.run("worker", 0, "check", c.file(plan)); err == nil {
+		t.Fatal("opaque plan passed")
 	}
 	out, err := c.run("worker", 0, "status", digest[:12])
-	if err != nil || !strings.Contains(out, "waiting for human") || !strings.Contains(out, "1. github.pr.merge github:acme/app#55: class 4") {
+	if err != nil || !strings.Contains(out, "waiting for human") || !strings.Contains(out, "1. opaque") {
 		t.Errorf("status before approval: %v\n%s", err, out)
 	}
 	// Only TJ approves.
 	for _, by := range []string{"coordinator", "worker"} {
-		if _, err := c.run(by, 0, "approve", digest); !errors.Is(err, errNotAutonomous) {
+		if _, err := c.run(by, 0, "approve", digest); err == nil {
 			t.Errorf("approve by %s: %v", by, err)
 		}
 	}

@@ -544,8 +544,8 @@ func (m *board) confirmPromptOption(id string, p ApprovalPrompt, o PromptOption,
 	m.pendingOpt = o.Number
 	m.pendingOptTask = id
 	warn := ""
-	if answerClass(p, o, 0) == 9 {
-		warn = " [class 9]"
+	if why := promptStopReason(p, o); why != "" {
+		warn = " [" + why + "]"
 	}
 	var keys strings.Builder
 	keys.WriteString("y\r")
@@ -739,7 +739,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 			para(ansiGreen+ansiBold, "  ", pa.bannerLine())
 		}
 		if p.Countdown != "" {
-			para(ansiRed+ansiBold, "", "auto-deny in "+p.Countdown+" (class 9)")
+			para(ansiRed+ansiBold, "", "auto-deny in "+p.Countdown+" — a classifier denial, so only you answer it")
 		}
 		add("", "")
 		add(ansiBold, "Prompt")
@@ -763,8 +763,8 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 				style = ansiBold
 			}
 			tag := ""
-			if answerClass(*p, o, 0) == 9 {
-				tag = " [class 9]"
+			if why := promptStopReason(*p, o); why != "" {
+				tag = " [" + why + "]"
 				style = ansiYellow + ansiBold
 			}
 			if pa != nil && pa.option == o.Number {
@@ -793,8 +793,8 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 		}
 		q := a.question
 		meta := []string{a.taskID, "needs_me", "hash " + q.Hash, "by " + m.cfg.operatorName() + " via board"}
-		if q.Class != "" {
-			meta = append(meta, "CLASS: "+q.Class)
+		if why := q.stopReason(); why != "" {
+			meta = append(meta, "stop line: "+why)
 		}
 		para(ansiCyan+ansiBold, "", strings.Join(meta, " · "))
 		if a.taskTitle != "" {

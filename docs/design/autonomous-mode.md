@@ -1,5 +1,7 @@
 # Autonomous mode: carry a task to done without TJ, except critical operations
 
+> **Superseded** by [The task is the authority](task-authority.md) (2026-12-19). Kept for history; the dial described here no longer exists.
+
 Status: **accepted** (2026-10-28) and implemented. TJ chose the
 recommendation (R) for each of D1–D5 and adopted the standing authorization;
 see "Decisions" at the end. Linear: INF-2126.

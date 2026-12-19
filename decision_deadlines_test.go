@@ -81,7 +81,6 @@ func (fx *deadlineFixture) env(onTimeout string) deadlineEnv {
 	cfg.Decisions = DecisionsConfig{DeadlineHours: 24, OnTimeout: onTimeout}
 	penv := fx.f.env()
 	penv.cfg = cfg
-	penv.level = func(string) (int, string) { return 4, "" }
 	return deadlineEnv{
 		cfg:    cfg,
 		prompt: penv,
@@ -154,7 +153,8 @@ func TestDecisionDeadlineTakesTheRecommendationOnlyThroughTheGate(t *testing.T) 
 func TestDecisionDeadlineLeavesWhatTheGateRefuses(t *testing.T) {
 	for name, notes := range map[string]string{
 		"class 8":           strings.Replace(deadlineQuestion, "CLASS: 1 — rerun CI", "CLASS: 8 — production", 1),
-		"above the level":   strings.Replace(deadlineQuestion, "CLASS: 1 — rerun CI", "CLASS: 6 — deploy", 1),
+		"declared stop":     strings.Replace(deadlineQuestion, "CLASS: 1 — rerun CI", "STOP: money", 1),
+		"screened stop":     strings.Replace(deadlineQuestion, "Retry the flaky job?", "Delete the production bucket?", 1),
 		"no recommendation": strings.Replace(deadlineQuestion, " Recommendation: 1 — it is a known flake.", "", 1),
 	} {
 		t.Run(name, func(t *testing.T) {

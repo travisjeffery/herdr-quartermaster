@@ -462,7 +462,7 @@ func TestForgeAgnosticWorkerBriefs(t *testing.T) {
 	b := Task{ID: "app-42", Title: "Add retry backoff"}
 
 	t.Run("implementer brief without GitHub omits gh pr merge and GitHub Actions", func(t *testing.T) {
-		got := briefWithForge(b, "alice/app-42-retry", "/wt/app-42", "", "", false)
+		got := briefWithForge(defaultConfig(), b, "alice/app-42-retry", "/wt/app-42", "", "", false)
 		for _, forbidden := range []string{
 			"gh pr merge",
 			"gh pr edit",
@@ -479,7 +479,7 @@ func TestForgeAgnosticWorkerBriefs(t *testing.T) {
 		for _, want := range []string{
 			"not using GitHub forge automation",
 			"branch `alice/app-42-retry`",
-			"quartermaster autonomy check app-42 --action merge",
+			"Merge into the target branch only when the task or profile calls for it",
 			"quartermaster close app-42 --by worker",
 		} {
 			if !strings.Contains(got, want) {
@@ -489,14 +489,14 @@ func TestForgeAgnosticWorkerBriefs(t *testing.T) {
 	})
 
 	t.Run("implementer brief with GitHub preserves gh pr merge instructions", func(t *testing.T) {
-		got := briefWithForge(b, "alice/app-42-retry", "/wt/app-42", "", "", true)
+		got := briefWithForge(defaultConfig(), b, "alice/app-42-retry", "/wt/app-42", "", "", true)
 		if !strings.Contains(got, "gh pr merge <url> --auto --squash") {
 			t.Errorf("GitHub brief missing gh pr merge instructions:\n%s", got)
 		}
 	})
 
 	t.Run("implementer brief with Linear key and without GitHub stays forge-agnostic", func(t *testing.T) {
-		got := briefWithForge(b, "alice/app-42-retry", "/wt/app-42", "TEAM-42", "", false)
+		got := briefWithForge(defaultConfig(), b, "alice/app-42-retry", "/wt/app-42", "TEAM-42", "", false)
 		if strings.Contains(got, "gh pr merge") || strings.Contains(got, "Prefix the PR title") {
 			t.Errorf("forge-agnostic Linear brief leaked PR/gh guidance:\n%s", got)
 		}
@@ -507,17 +507,17 @@ func TestForgeAgnosticWorkerBriefs(t *testing.T) {
 
 	t.Run("rollout, reviewer, investigator, and shift briefs without GitHub omit GitHub Actions and gh pr merge", func(t *testing.T) {
 		for _, roleName := range []string{roleReviewer, roleInvestigator, roleRollout} {
-			rb := briefForRoleWithForge(b, builtinRolePreset(roleName), "", "/state/roles/app-42", "/repo/gitlab", "", "", "", false)
+			rb := briefForRoleWithForge(defaultConfig(), b, builtinRolePreset(roleName), "", "/state/roles/app-42", "/repo/gitlab", "", "", "", false)
 			if strings.Contains(rb, "GitHub Actions") || strings.Contains(rb, "gh pr merge") {
 				t.Errorf("forge-agnostic %s brief leaked GitHub instructions:\n%s", roleName, rb)
 			}
 		}
-		roll := briefForRoleWithForge(b, builtinRolePreset(roleRollout), "", "/state/roles/app-42", "/repo/gitlab", "", "", "", false)
+		roll := briefForRoleWithForge(defaultConfig(), b, builtinRolePreset(roleRollout), "", "/state/roles/app-42", "/repo/gitlab", "", "", "", false)
 		if !strings.Contains(roll, "pipeline URLs") {
 			t.Errorf("forge-agnostic rollout brief missing pipeline URL guidance:\n%s", roll)
 		}
 
-		sh := buildShiftBriefWithForge(b, builtinRolePreset(roleImplementer), ShiftHandoff{
+		sh := buildShiftBriefWithForge(defaultConfig(), b, builtinRolePreset(roleImplementer), ShiftHandoff{
 			Task:        b.ID,
 			Title:       b.Title,
 			Role:        roleImplementer,
@@ -618,6 +618,7 @@ func TestVerifySkipsGitHubProbesWhenForgeDisabled(t *testing.T) {
 		f.prs["https://github.com/acme/app/pull/77"] = prRef{URL: "https://github.com/acme/app/pull/77", State: "MERGED"}
 
 		cfg := vcfg(false)
+		f.paused = verifyPaused
 		cfg.Forge = forgeAuto
 		cfg.Repo = gitlabRepo
 		cfg.Repos = map[string]string{"gl": gitlabRepo, "gh": ghRepo}
@@ -714,7 +715,7 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 		{
 			name: "forge none",
 			cfg: func() Config {
-				c := strictGateConfig()
+				c := defaultConfig()
 				c.Repo = gitlabRepo
 				c.Forge = forgeNone
 				return c
@@ -723,7 +724,7 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 		{
 			name: "forge auto non-GitHub repo",
 			cfg: func() Config {
-				c := strictGateConfig()
+				c := defaultConfig()
 				c.Repo = gitlabRepo
 				c.Forge = forgeAuto
 				return c
@@ -754,7 +755,7 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 				note:      func(string, string) error { return nil },
 				setStatus: func(string, string) error { return nil },
 				setLabel:  func(string, string, bool) error { return nil },
-				enforce:   func(Task, string) (string, error) { return "AUTO: [worker L4 C3]", nil },
+				enforce:   func(Task, string) (string, error) { return "AUTO: [worker]", nil },
 				verify: func(_, p string) (string, error) {
 					verified = true
 					if strings.Contains(p, "gh pr/run/issue/release") {
@@ -828,9 +829,9 @@ func TestOrphanFinishAutoMixedRepos(t *testing.T) {
 			}
 			return glTask, nil
 		},
-		agents:        func() ([]Agent, bool, error) { return nil, true, nil },
-		canCloseLevel: func(Task) bool { return true },
-		enforce:       func(Task, string, string) (string, error) { return "AUTO: [ticker L4 C3]", nil },
+		agents:   func() ([]Agent, bool, error) { return nil, true, nil },
+		canClose: func(Task) bool { return true },
+		enforce:  func(Task, string, string) (string, error) { return "AUTO: [ticker]", nil },
 		closeTask: func(id, _ string) error {
 			closed = append(closed, id)
 			return nil

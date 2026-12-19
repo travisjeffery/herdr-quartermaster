@@ -21,16 +21,8 @@ func TestTickerNudgeCoordinatorWakeupHeaderClocks(t *testing.T) {
 	cfg.CoordinatorAgent = "claude"
 	cfg.Nudge = true
 	cfg.IdleSeconds = 10
-	cfg.Autonomy.Budget = BudgetConfig{Steps: 20, Applies: 3, Dispatches: 5}
 	cfg.Verifier.Minutes = 19
 
-	if err := saveAutonomy(autonomyState{
-		Leases: map[string]autonomyLease{
-			"task-1": {Level: 8, Until: now.Add(1*time.Hour + 42*time.Minute)},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -44,13 +36,9 @@ func TestTickerNudgeCoordinatorWakeupHeaderClocks(t *testing.T) {
 	agents := map[string]Agent{coord.Name: coord}
 	ticker := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 
-	// No fresh inbox items: must not nudge or trigger extra autonomy/clock disk loads.
+	// No fresh inbox items: must not nudge.
 	stIdle := &TickerState{CoordReady: now.Add(-time.Minute), CoordSeq: 1}
-	loadsBefore := autonomyLoadCount.Load()
 	ticker.nudgeCoordinator(stIdle, agents, now)
-	if delta := autonomyLoadCount.Load() - loadsBefore; delta != 0 {
-		t.Fatalf("no-op nudgeCoordinator triggered %d loadAutonomy calls, want 0", delta)
-	}
 
 	// Fresh inbox event: non-pi coordinator nudge preserves line 1 and appends [quartermaster.clocks] on line 2.
 	if err := writeEvent(Event{Task: "task-1", Kind: EventMerged, Summary: "PR merged", At: now}); err != nil {
@@ -71,9 +59,7 @@ func TestTickerNudgeCoordinatorWakeupHeaderClocks(t *testing.T) {
 	}
 	for _, want := range []string{
 		clocksHeaderTag + " ",
-		"lease L8 task-1 expires in 1h42m",
 		"delegation " + dlg.ID + " (task-1) deadline 9m",
-		"dispatches 4/5 left/hr (next in 50m)",
 		"verifier 19m/run",
 	} {
 		if !strings.Contains(lines[1], want) {

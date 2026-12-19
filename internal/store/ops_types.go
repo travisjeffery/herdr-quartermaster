@@ -444,7 +444,8 @@ type QuestionCard struct {
 	Question        string              `json:"question"`
 	Details         string              `json:"details,omitempty"`
 	Critical        bool                `json:"critical"`
-	Class           int                 `json:"class"`
+	Stop            string              `json:"stop,omitempty"`
+	Class           int                 `json:"class,omitempty"`
 	ClassReason     string              `json:"class_reason,omitempty"`
 	Recommendation  *CardRecommendation `json:"recommendation,omitempty"`
 	Options         []CardOption        `json:"options"`

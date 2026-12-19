@@ -158,9 +158,6 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 
 	cfg := hostsConfig()
 
-	cfg.Gates.Mode = gateModeStrict
-	cfg.Autonomy.Level = 5
-	cfg.Autonomy.Max = 7
 	cfg.Autoresearch = AutoresearchConfig{
 		ExtensionPath:        extFile,
 		ExtensionSHA256:      extSHA,
@@ -202,27 +199,13 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 		t.Fatalf("missing maxIterations: err = %v", err)
 	}
 
-	// 4. Fails closed when spend-dial bound is missing (class 7) or exceeds task level.
-	if _, err := dispatch(cfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "--action spend") {
+	// 4. Money is a stop line: no spend bound, no campaign. With one, the
+	// bound itself is the authorization, whatever its size.
+	if _, err := dispatch(cfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, HarnessDir: harnessDir, By: "coordinator"}); err == nil || !strings.Contains(err.Error(), "requires a spend bound") {
 		t.Fatalf("missing spend bound: err = %v", err)
 	}
-	if _, err := dispatch(cfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, SpendUSD: "600", HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) {
-		t.Fatalf("spend $600 (class 7) at level 5 should fail closed: err = %v", err)
-	}
-	lowCfg := cfg
-	lowCfg.Autonomy.Level = 3
-	if _, err := dispatch(lowCfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, SpendUSD: "20", HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) {
-		t.Fatalf("spend $20 (class 4) at level 3 should fail closed: err = %v", err)
-	}
-	// Unselected autoresearch task (no next/schedule:*) requires Class 5 even when spend <= $500 (Class 4).
-	l4Cfg := cfg
-	l4Cfg.Autonomy.Level = 4
-	if _, err := dispatch(l4Cfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, SpendUSD: "20", HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
-		t.Fatalf("unselected autoresearch at level 4 should fail closed as class 5: err = %v", err)
-	}
-	// Selecting the autoresearch task with next lowers dispatch base to Class 3, so spend $20 (Class 4) passes at L4.
-	if prefix, spend, err := l4Cfg.enforceAutoresearchDispatch(Task{ID: "ar-next", Status: StatusOpen, Labels: []string{LabelNext, "role:autoresearch"}}, "20", "coordinator"); err != nil || spend != "20" || prefix != "AUTO: [coordinator L4 C4]" {
-		t.Fatalf("next autoresearch enforce at level 4: prefix=%q spend=%q err=%v", prefix, spend, err)
+	if prefix, spend, err := cfg.enforceAutoresearchDispatch(Task{ID: "ar-next", Status: StatusOpen, Labels: []string{"role:autoresearch"}}, "600", "coordinator"); err != nil || spend != "600" || prefix != "AUTO: [coordinator]" {
+		t.Fatalf("bounded autoresearch: prefix=%q spend=%q err=%v", prefix, spend, err)
 	}
 
 	// 5. lock:bench-cpu serialization blocks concurrent autoresearch dispatch.
@@ -232,15 +215,9 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 	}
 	t.Setenv("FAKE_TASKS_LIST", `[]`)
 
-	// 6. Prior passing `autonomy check --action spend --amount 20` satisfies spend-dial gate!
-	var checkOut bytes.Buffer
-	env := autonomyEnv{
-		show: func(id string) (Task, error) {
-			return Task{ID: id, Title: "Optimize parser", Status: StatusOpen, Labels: []string{"role:autoresearch"}}, nil
-		},
-	}
-	if err := autonomyCmd(cfg, env, []string{"check", "ar-1"}, autonomyOpts{Class: -1, Action: "spend", Amount: "20"}, &checkOut); err != nil {
-		t.Fatalf("autonomy check spend: %v", err)
+	// 6. A spend bound the journal already recorded counts.
+	if _, _, err := cfg.enforceAutoresearchDispatch(Task{ID: "ar-1", Status: StatusOpen, Labels: []string{"role:autoresearch"}}, "20", "coordinator"); err != nil {
+		t.Fatalf("record spend: %v", err)
 	}
 
 	// 7. Dispatch succeeds, writes 0600 manifest, pins both extensions, exports env, and labels task.
@@ -338,7 +315,7 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 
 func TestAutoresearchReviewLoopSuppressionAndResumption(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := strictGateConfig()
+	cfg := defaultConfig()
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	headSHA := strings.Repeat("a", 40)
 
@@ -717,7 +694,6 @@ func TestAutoresearchCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := defaultConfig()
-	cfg.Gates.Mode = gateModeStrict
 
 	// prepare -> status -> verify passes; tampering a frozen file causes verify to fail closed.
 	var buf bytes.Buffer
@@ -1021,8 +997,6 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := hostsConfig()
-	cfg.Autonomy.Level = 5
-	cfg.Autonomy.Max = 7
 	cfg.Autoresearch = AutoresearchConfig{
 		ExtensionPath:        extPath,
 		ExtensionTreeSHA256:  info.TreeSHA256,
@@ -1141,7 +1115,6 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 		}},
 		worktrees: []Worktree{{Branch: shiftBranch, Path: shiftWT, Linked: true, WorkspaceID: "w8"}},
 		panes:     map[string][]Pane{"w8": {{ID: "w8:p1", Agent: "ar-shift", Cwd: shiftWT}}},
-		level:     5,
 		now:       time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC),
 	}
 	if _, err := shiftWorker(shiftCfg, sh.env(shiftCfg), "ar-shift", ShiftOpts{Reason: "fresh autoresearch context", By: "coordinator"}); err != nil {
@@ -1156,7 +1129,7 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 	}
 
 	// 3. Verify role:autoresearch brief mentions /autoresearch finalize and autoresearch-finalize.
-	bText := briefForRole(
+	bText := briefForRole(defaultConfig(),
 		Task{ID: "ar-skill", Title: "Optimize parser"},
 		builtinRolePreset(roleAutoresearch),
 		branch, wtDir, "", "", "", "",

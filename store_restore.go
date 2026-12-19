@@ -540,7 +540,7 @@ func storeRestoreNextSteps(res storeRestoreResult, intoIsStore bool, archiveDir,
 		)
 		steps = append(steps,
 			"run `quartermaster store doctor --require-identity` (enforces durability, identity, and WAL archiving)",
-			"review autonomy stop flag, breakers, and expired leases, restart services (`quartermaster ticker start`), and take a fresh `quartermaster store backup --tag post-restore` + `store restore-verify`"+condSuffix(archiveDir != "", " + `quartermaster store basebackup` on the new WAL archive"),
+			"review tripped circuit breakers, restart services (`quartermaster ticker start`), and take a fresh `quartermaster store backup --tag post-restore` + `store restore-verify`"+condSuffix(archiveDir != "", " + `quartermaster store basebackup` on the new WAL archive"),
 		)
 	}
 	return steps

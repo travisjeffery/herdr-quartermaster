@@ -157,11 +157,7 @@ func (f *fakeBoard) env() boardEnv {
 		},
 		resolve: func(id string) (string, error) { return "removed", rec("resolve %s", id) },
 		release: func(b Task, days int) error { return rec("release %s %d", b.ID, days) },
-		autonomy: func(id string, n int, d time.Duration) (string, error) {
-			edit(id, func(b *Task) { b.Labels = withLevel(b.Labels, n) })
-			return "autonomy set", rec("autonomy %s %d %s", id, n, d)
-		},
-		focus: func(a string) error { return rec("focus %s", a) },
+		focus:   func(a string) error { return rec("focus %s", a) },
 		inboxDone: func(files []string) error {
 			if err := rec("dismiss %s", strings.Join(files, ",")); err != nil {
 				return err
@@ -293,7 +289,7 @@ func TestBuildRowsShowsEveryOpenTaskBySection(t *testing.T) {
 		t.Fatalf("sections =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	for _, r := range m.all {
-		if r.task.ID == "bk-dep" && r.line != "bug · waits on bk-wait · L0" {
+		if r.task.ID == "bk-dep" && r.line != "bug · waits on bk-wait" {
 			t.Errorf("dep line = %q: want only its open blocker", r.line)
 		}
 		if r.header == "next" && r.count != 2 {
@@ -769,45 +765,5 @@ func TestGCBulkActions(t *testing.T) {
 	press(t, m, "\x1b")
 	if m.view != viewList {
 		t.Fatal("esc should leave the tidy view")
-	}
-}
-
-func TestAutonomyLevelKeys(t *testing.T) {
-	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	f := &fakeBoard{tasks: []Task{boardTask("bk-a", StatusInProgress, 2, LabelSupervised)}}
-	m := testModel(t, f)
-	m.cfg.Autonomy = defaultConfig().Autonomy
-	m.rebuild()
-	selectTask(t, m, "bk-a")
-	press(t, m, "U")
-	if m.ask == nil || !strings.Contains(m.ask.prompt, "set bk-a to autonomy level 4 (now 2)") {
-		t.Fatalf("no confirmation: %+v", m.ask)
-	}
-	press(t, m, "n")
-	if len(f.calls) != 0 {
-		t.Fatalf("declined level ran: %v", f.calls)
-	}
-	// U cycles 2, 4, 7 and round to 2; a digit sets any standing level.
-	for _, k := range []string{"U", "U", "U", "5"} {
-		press(t, m, k, "y")
-	}
-	want := []string{"autonomy bk-a 4 0s", "autonomy bk-a 7 0s", "autonomy bk-a 2 0s", "autonomy bk-a 5 0s"}
-	if !slices.Equal(f.calls, want) {
-		t.Fatalf("calls %v, want %v", f.calls, want)
-	}
-	if r := m.sel(); r == nil || !strings.Contains(stateLine(Thread{Task: r.task, Level: m.cfg.taskMark(r.task)}), "L5") {
-		t.Fatalf("no L5 marker after setting 5: %+v", r)
-	}
-	// 8 and 9 ask how long instead of y/n.
-	press(t, m, "8")
-	if m.ask == nil || !m.ask.text || !strings.Contains(m.ask.prompt, "for how long") {
-		t.Fatalf("no duration prompt: %+v", m.ask)
-	}
-	typeText(t, m, "2h\r")
-	press(t, m, "9")
-	typeText(t, m, "soon\r")
-	want = append(want, "autonomy bk-a 8 2h0m0s")
-	if !slices.Equal(f.calls, want) {
-		t.Fatalf("calls %v, want %v", f.calls, want)
 	}
 }

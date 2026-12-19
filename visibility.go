@@ -522,12 +522,13 @@ func stageBadgeTone(stage string) string {
 }
 
 // needsYouSortKey orders Needs You items by criticality, priority (P0..P4),
-// freshness (newest active timestamp first), impact class (descending), and ID.
+// freshness (newest active timestamp first), whether a stop line is
+// waiting, and ID.
 type needsYouSortKey struct {
 	Critical bool
 	Priority int
 	At       time.Time
-	Class    int // -1 when unset
+	Stop     bool
 	ID       string
 }
 
@@ -561,20 +562,26 @@ func compareNeedsYouKeys(a, b needsYouSortKey) int {
 		}
 		return 1
 	}
-	if a.Class != b.Class {
-		return cmp.Compare(b.Class, a.Class)
+	if a.Stop != b.Stop {
+		if a.Stop {
+			return -1
+		}
+		return 1
 	}
 	return cmp.Compare(a.ID, b.ID)
 }
 
 func needsYouBoardRowKey(r boardRow) needsYouSortKey {
 	crit := (r.agent != nil && r.agent.Status == "blocked") || extractNoteCritical(r.task.Notes)
-	_, cn := extractNoteClass(r.task.Notes)
+	stop := false
+	if q, ok := parseNeedsMeQuestion(r.task.Notes); ok {
+		stop = q.stopReason() != ""
+	}
 	return needsYouSortKey{
 		Critical: crit,
 		Priority: r.task.Priority,
 		At:       effectiveTaskTime(r.task),
-		Class:    cn,
+		Stop:     stop,
 		ID:       r.task.ID,
 	}
 }
@@ -688,7 +695,7 @@ func hasFinishedNoteEvidence(notes string) (string, bool) {
 	var lines []string
 	for _, raw := range strings.Split(notes, "\n") {
 		l := strings.TrimSpace(raw)
-		if l == "" || isClassLine(l) {
+		if l == "" || isMarkerLine(l) {
 			continue
 		}
 		lines = append(lines, l)
@@ -926,8 +933,7 @@ func collectStaleTriageWithThreshold(
 		}
 	}
 	openChildren := openChildCounts(deduped)
-	auto := loadAutonomySnapshot(now)
-	return collectStaleTriagePrepared(cfg, deduped, live, openChildren, auto, byName, st, inbox, progress, now, threshold)
+	return collectStaleTriagePrepared(cfg, deduped, live, openChildren, byName, st, inbox, progress, now, threshold)
 }
 
 func collectStaleTriagePrepared(
@@ -935,7 +941,6 @@ func collectStaleTriagePrepared(
 	deduped []Task,
 	live map[string]bool,
 	openChildren map[string]int,
-	auto autonomySnapshot,
 	byName map[string]Agent,
 	st TickerState,
 	inbox []InboxItem,
@@ -979,7 +984,7 @@ func collectStaleTriagePrepared(
 					if staleDur, _ := taskStaleDuration(b, now); staleDur <= threshold {
 						continue
 					}
-					th := threadForAtRaw(cfg, st, b, byName, now, auto)
+					th := threadForAtRaw(cfg, st, b, byName, now)
 					th.Blockers = waitsOn(b, live)
 					th.OpenChildren = openChildren[b.ID]
 					th = th.derive()
@@ -1011,7 +1016,7 @@ func collectStaleTriagePrepared(
 		if staleDur, _ := taskStaleDuration(b, now); staleDur <= threshold {
 			continue
 		}
-		th := threadForAtRaw(cfg, st, b, byName, now, auto)
+		th := threadForAtRaw(cfg, st, b, byName, now)
 		th.Blockers = waitsOn(b, live)
 		th.OpenChildren = openChildren[b.ID]
 		th = th.derive()
@@ -1054,7 +1059,6 @@ func applyBoardVisibility(
 		}
 	}
 	openChildren := openChildCounts(data.Tasks)
-	auto := loadAutonomySnapshot(now)
 
 	out := slices.Clone(canonical)
 	rowByID := make(map[string]boardRow, len(out))
@@ -1101,7 +1105,7 @@ func applyBoardVisibility(
 			}
 			stage := ""
 			if prog == nil {
-				th := threadForAtRaw(cfg, data.State, r.task, byName, now, auto)
+				th := threadForAtRaw(cfg, data.State, r.task, byName, now)
 				th.Blockers = waitsOn(r.task, live)
 				th.OpenChildren = openChildren[r.task.ID]
 				th = th.derive()

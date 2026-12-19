@@ -1,5 +1,5 @@
 {{template "header.md" .}}Role mandate (post-merge rollout and verification):
-{{if .Target}}- Target environment/stack: `{{.Target}}`. Check `quartermaster autonomy check {{.ID}} --action rollout --target {{.Target}}` before acting on `{{.Target}}`.
+{{if .Target}}- Target environment/stack: `{{.Target}}`. Gate every preview for `{{.Target}}` before you apply it, as the authority section below says.
 {{end}}- Drive post-merge rollout, provisioning, and live verification without authoring PRs or throwaway branches.
 {{if .UseGitHub}}- Label `rolling-out` (`quartermaster task label add {{.ID}} rolling-out`) while active, confirm the merged PR/SHA from task notes, and record every Actions run URL in `quartermaster task note {{.ID}}`.
 {{else}}- Label `rolling-out` (`quartermaster task label add {{.ID}} rolling-out`) while active, confirm the merged branch/SHA from task notes, and record rollout steps or pipeline URLs in `quartermaster task note {{.ID}}`.
@@ -7,4 +7,4 @@
 
 {{template "reporting.md" .}}{{if .Linear}}
 Linear issue: {{.Linear}}. Comment on rollout milestones and move to Done once live verification passes.
-{{end}}{{template "dial.md" .}}{{/* the role instructions follow */ -}}
+{{end}}{{.Authority}}{{/* the role instructions follow */ -}}

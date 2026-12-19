@@ -10,7 +10,6 @@
   "rev": 1,
   "bead": "work-0142",
   "wait_kind": "approval_required",
-  "class": 7,
   "critical": false,
   "target_hash": "040fa1c1",
   "review_url": "http://control-host.example.ts.net:8642/inbox",

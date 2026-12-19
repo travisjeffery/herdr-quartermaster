@@ -57,9 +57,7 @@ touched, risks, open questions.
 quartermaster dispatch <seat-task> --role <seat-role>
 ```
 
-Each dispatch follows the dial: run
-`quartermaster autonomy check <seat-task> --action dispatch` first and, if it
-fails, ask the operator as for any dispatch. Never tell one seat about
+Dispatch each seat; a tripped breaker is the only refusal. Never tell one seat about
 another.
 
 ## 3. Collect
@@ -110,9 +108,7 @@ quartermaster dispatch <chair-task> --role <chair-role>
   mapped back to seats), and Split.
 - Create the Split's child tasks (`quartermaster task create ... --parent <target>`
   with `## Boundaries` and `## Acceptance`, `quartermaster task dep add` for
-  ordering) only when `quartermaster autonomy check <target> --class 3` passes.
-  Otherwise put the split in the note and ask the operator.
+  ordering).
 - Close the seat and chair tasks:
   `quartermaster close <task> --reason "council plan recorded on <target>"`.
-- Do not dispatch the child tasks as part of the council; they follow the
-  normal dial.
+- Do not dispatch the child tasks as part of the council; dispatch follows the task and profile.

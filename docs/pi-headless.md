@@ -11,7 +11,7 @@ claimed, idle native worker to inspect and finish its **already-authorized
 post-merge scope**. The service does not install, merge, deploy, approve, close
 tasks, start/restart workers, change providers, or dispatch backlog. Those
 substantive actions remain the worker's responsibility under the existing
-scope, autonomy, executor and verification gates. Pre-merge work stays on the
+scope, executor and verification gates. Pre-merge work stays on the
 existing ticker path; enrolling an open PR is refused.
 
 ## Ownership and authorization
@@ -53,7 +53,7 @@ an additional fail-closed extension blocks even late-loaded/nested tools. The
 normal configured extensions and quartermaster guard baseline still load.
 Custom event messages preserve automated provenance, not human authorization.
 The Go supervisor constructs the worker notice itself and freshly checks task,
-scope, resource, worker state and autonomy **again after the model turn**. Model
+scope, resource, worker state and stop lines **again after the model turn**. Model
 output cannot supply a command, target, approval, report, or evidence of success.
 Normal pi extension trust/security limitations still apply.
 
@@ -89,7 +89,7 @@ it runs; it is never repeatedly restarted or prompted just because it is idle.
 Proposal-only failures retry with exponential backoff and a capped attempt
 count. Usage/provider failures eventually remain blocked without model polling.
 Task blockers remain durable. A changed `needs_me`/`blocked` task status or newly
-passing autonomy is relevant evidence to reconsider an unsent notification;
+a clear stop-line check is relevant evidence to reconsider an unsent notification;
 automated events cannot answer a human blocker. Unknown deliveries only
 reconcile receipts. Other failures require foreground investigation. Clearing a
 blocker and encountering it again creates a new report/readback episode.

@@ -72,7 +72,7 @@ func TestDeskHandoffStalePromptIdentityCannotAnswerReplacement(t *testing.T) {
 		t.Fatal(got)
 	}
 	replacement := &fakePane{screens: []string{screen(t, "claude-write-3.txt")}}
-	if _, err := answerPrompt(replacement.env(), ref.Task, "1", ref.ExpectHash, "operator", -1); err == nil || !strings.Contains(err.Error(), "prompt changed") {
+	if _, err := answerPrompt(replacement.env(), ref.Task, "1", ref.ExpectHash, "operator"); err == nil || !strings.Contains(err.Error(), "prompt changed") {
 		t.Fatalf("stale identity was not rejected: %v", err)
 	}
 	if len(replacement.sent)+len(replacement.notes) != 0 {

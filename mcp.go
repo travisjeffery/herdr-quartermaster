@@ -27,7 +27,7 @@ import (
 // Strictly stdio-only (zero network imports or listeners), stateless core
 // (mandatory server/discover, per-request _meta.io.modelcontextprotocol/*,
 // zero initialize/session state), and permanently omits all operator verbs
-// (T0: decision.answer, autonomy.*, close --by operator, plan.approve,
+// (T0: decision.answer, breaker reset, close --by operator, plan.approve,
 // obligation.report, tap.links), qm_run_wait, verifier, and inbox-runner.
 
 const (
@@ -1918,8 +1918,7 @@ type mcpDecisionEnvelope struct {
 	Hash           string              `json:"hash,omitempty"`
 	Question       string              `json:"question"`
 	Details        string              `json:"details,omitempty"`
-	Class          int                 `json:"class"`
-	ClassReason    string              `json:"class_reason,omitempty"`
+	Stop           string              `json:"stop,omitempty"`
 	Critical       bool                `json:"critical"`
 	Recommendation *CardRecommendation `json:"recommendation,omitempty"`
 	Options        []CardOption        `json:"options"`
@@ -2013,8 +2012,7 @@ func (s *mcpServer) execDecisionGet(auditTool, rawTask string, hasTaskArg bool) 
 			Hash:           scrubbed.Hash,
 			Question:       scrubbed.Question,
 			Details:        scrubbed.Details,
-			Class:          scrubbed.Class,
-			ClassReason:    scrubbed.ClassReason,
+			Stop:           scrubbed.stopReason(),
 			Critical:       scrubbed.Critical,
 			Recommendation: scrubbed.Recommendation,
 			Options:        scrubbed.Options,
@@ -2048,9 +2046,8 @@ func (s *mcpServer) execDecisionGet(auditTool, rawTask string, hasTaskArg bool) 
 				State:          "open",
 				Hash:           q.Hash,
 				Question:       red.scrubText(q.Summary()),
-				Class:          q.ClassN,
-				ClassReason:    red.scrubText(q.Class),
-				Critical:       q.isCritical() || q.ClassN >= 8,
+				Stop:           red.scrubText(q.stopReason()),
+				Critical:       q.isCritical(),
 				Recommendation: rec,
 				Options:        opts,
 				WaitKind:       WorkWaitApprovalRequired,
@@ -2066,7 +2063,7 @@ func (s *mcpServer) execDecisionGet(auditTool, rawTask string, hasTaskArg bool) 
 func scrubQuestionCard(c QuestionCard, red *redactionTracker) QuestionCard {
 	c.Question = red.scrubText(c.Question)
 	c.Details = red.scrubText(c.Details)
-	c.ClassReason = red.scrubText(c.ClassReason)
+	c.Stop, c.ClassReason = red.scrubText(c.Stop), red.scrubText(c.ClassReason)
 	if c.Recommendation != nil {
 		cp := *c.Recommendation
 		cp.Rationale = red.scrubText(cp.Rationale)
@@ -2551,8 +2548,7 @@ func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage
 		Question       string              `json:"question"`
 		Details        string              `json:"details"`
 		Critical       bool                `json:"critical"`
-		Class          *int                `json:"class"`
-		ClassReason    string              `json:"class_reason"`
+		Stop           string              `json:"stop"`
 		Recommendation *CardRecommendation `json:"recommendation"`
 		Options        []CardOption        `json:"options"`
 		Evidence       *CardEvidence       `json:"evidence"`
@@ -2610,8 +2606,7 @@ func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage
 		Question:       in.Question,
 		Details:        in.Details,
 		Critical:       in.Critical,
-		Class:          in.Class,
-		ClassReason:    in.ClassReason,
+		Stop:           in.Stop,
 		Recommendation: in.Recommendation,
 		Options:        in.Options,
 		Evidence:       in.Evidence,
@@ -4287,7 +4282,6 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 									"number":      map[string]any{"type": "integer", "minimum": 1, "maximum": maxQuestionOptions},
 									"label":       map[string]any{"type": "string"},
 									"description": map[string]any{"type": "string"},
-									"class":       map[string]any{"type": "integer", "minimum": 0, "maximum": 9},
 								},
 								"required": []string{"label"},
 							},

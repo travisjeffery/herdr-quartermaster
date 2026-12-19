@@ -20,15 +20,14 @@ skeptical reviewer (role:reviewer or security-review, worktree-free, head-SHA tr
   ▼
 PR / CI / automated + required review / merge → implementer task closes
   │  (rolling-out, Actions-run, and no-PR tasks always pass completion-time read-only verifier)
-  ▼  unblocked auto-dispatch (gated by [autonomy] target class)
+  ▼  unblocked auto-dispatch
 chained rollout (role:rollout + rollout-target:<target>, worktree-free)
   │  watch build/deploy runs → gate plan → live verify → quartermaster close (read-only verifier)
   ▼
 verified done
 ```
 
-Every transition is durable, idempotent, deduplicated, and bounded by the
-autonomy dial. Avoid splitting mandatory `investigator → implementer` handoffs
+Every transition is durable, idempotent, deduplicated, and stopped only by the stop lines. Avoid splitting mandatory `investigator → implementer` handoffs
 for routine bugs or features; reserve `role:investigator` for strict read-only
 isolation boundaries (see [docs/roles.md](roles.md#choosing-when-to-split-roles-avoid-mandatory-handoffs)).
 
@@ -125,8 +124,7 @@ How automatic triggering and routing work:
     working defer auto-review until the worker is at rest or the PR is ready.
   - **Active `changes_requested` follow-ups & pre-PR worktrees**: always trigger
     normally, invoking `quartermaster review request <task> --head <sha> --spawn
-    --by ticker` (gated by autonomy Class 3, rolling-hour budgets, and active-
-    cycle head-SHA deduplication), or falling back to one deduplicated
+    --by ticker` (with active-cycle head-SHA deduplication), or falling back to one deduplicated
     `review_needed` inbox event when auto-trigger is skipped, disabled, or fails.
 - **Path-based security-review selection**: `review request --spawn` inspects
   changed files with `git diff --name-only <base>...<head>`. If any changed path
@@ -220,15 +218,14 @@ Verdict safety invariants:
   entering the final round before escalation, and `verdict == cannot_merge` at
   `current_round >= max_rounds` stops routing back to the implementer, records
   `REVIEW ESCALATED:`, appends a structured `QUESTION:` / `OPTIONS:` /
-  `CLASS: 3` note, and sets the implementer task to `needs_me`. Automated
+  note, and sets the implementer task to `needs_me`. Automated
   callers cannot raise, uncap, or reset an active cap; only explicit operator
   action (`quartermaster review request <task> --reset --by <operator>`) resets
   it.
 - **Automatic sibling reviewer cleanup on `can_merge`**: when
   `quartermaster review verdict <task> --verdict can_merge` records a passing
   verdict for a spawned sibling reviewer task, Quartermaster automatically
-  closes the sibling reviewer task with the verdict summary (gated by autonomy
-  Class 3) and resolves its role directory or worktree — never touching the
+  closes the sibling reviewer task with the verdict summary and resolves its role directory or worktree — never touching the
   implementer task or manually supplied `--reviewer` tasks. If the reviewer
   agent invoked `review verdict` mid-turn (still working), resolution is
   deferred and completed automatically on the next ticker pass once the agent
@@ -274,7 +271,7 @@ quartermaster rollout chain task-10 --target staging \
   --acceptance "Staging deploy workflow completes green" \
   --acceptance "Gateway returns 429 with Retry-After on burst probe"
 
-# Inspect chained rollout tasks and whether the autonomy dial permits auto-dispatch
+# Inspect chained rollout tasks
 quartermaster rollout status
 quartermaster rollout status task-10 --json
 ```
@@ -291,27 +288,17 @@ How the chain is structured:
 - Idempotent: calling `rollout chain` or `dispatch --rollout-target` again for
   the same `(impl-task, target)` reuses the existing non-closed rollout task.
 
-### Autonomy dial gating by target class
+### Targets
 
-Configure `[autonomy]` patterns in `~/.config/quartermaster/config.toml`:
+`[targets]` patterns say what a target is — production, dev, or not production —
+and gate plan uses that wording. They grant nothing: the chain itself is the
+authorization, whatever the target, and a destructive preview still stops.
 
 ```toml
-[autonomy]
-level = 5
-max = 7
+[targets]
 prod = ["*prod*", "*production*"]
 dev = ["dev*", "latest"]
 ```
-
-Dispatching a targeted `role:rollout` task (via ticker auto-dispatch on unblock,
-or manual coordinator `quartermaster dispatch`) enforces
-`max(3, targetClass(target))` plus `[autonomy.budget]`:
-
-| Target example | `[autonomy]` match | Effective dispatch class | Auto-dispatches at L5? |
-| --- | --- | --- | --- |
-| `dev`, `dev-east`, `latest` | Matches `dev` (and not `prod`, with `prod` set) | **Class 5** | Yes (L5+) |
-| `staging`, `qa` | Matches neither `prod` nor `dev` (with `prod` set) | **Class 6** | No — surfaces `unblocked` inbox item (auto-dispatches at L6+) |
-| `prod`, `app/prod` | Matches `prod` (or `prod` is unset) | **Class 7** | No — surfaces `unblocked` inbox item (auto-dispatches at L7+ or `--by TJ`) |
 
 ### Unblocked auto-dispatch
 
@@ -321,22 +308,17 @@ referenced upstream PRs clear):
 1. **Ticker auto-dispatch**: on the next tick, `blockerWakeupPass` verifies that
    the rollout task is still `open` (live re-read), all blockers are cleared,
    agent discovery is complete, no live worker exists, and the task is not held
-   or headless-owned. If the target's autonomy class and hourly budget pass, the
-   ticker notes the upstream cleared blocker / merged PR URL(s) on the rollout
+   or headless-owned. The ticker notes the upstream cleared blocker / merged PR URL(s) on the rollout
    task, dispatches the worktree-free `role:rollout` worker, records an
-   `AUTO: [ticker L<n> C<c>]` note and journal entries, and marks the transition
+   `AUTO: [ticker]` note and journal entries, and marks the transition
    in `state.json` so ticker restarts never double-dispatch.
-2. **Above-dial fallback**: if the target's class exceeds the task's autonomy
-   level (for example `staging` C6 or `prod` C7 at L5), the ticker does not
-   dispatch; it emits an `unblocked` inbox event (`Clears.Kind =
-   "unblocked_dispatch"`).
+2. **Held work**: incomplete discovery, a lock, or a tripped breaker still holds dispatch and surfaces an `unblocked` inbox item.
 3. **Coordinator handling**:
    - Once any actor dispatches or closes the rollout task, `reconcileInbox`
      automatically archives stale `unblocked_dispatch` inbox items on the next
      tick.
    - `rolloutBrief` includes the explicit `rollout-target:<target>` and
-     `quartermaster autonomy check <id> --action rollout --target <target>`
-     instructions. The rollout worker labels the task `rolling-out`, tracks
+     The rollout worker labels the task `rolling-out`, tracks
      post-merge Actions run URLs, validates IaC previews via `quartermaster gate
      plan --target <target>`, verifies live health against `## Acceptance`, and
      closes via `quartermaster close` (which runs the read-only verifier and

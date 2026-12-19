@@ -43,47 +43,25 @@ func kindList(extra ...string) string {
 // task, `quartermaster task prime` holds the workflow and memories. Agents
 // without a SessionStart prime hook are told to run it, and agents with one
 // aren't asked to load its large output twice.
-func brief(b Task, branch, path, linear, instructions string) string {
-	return briefWithForge(b, branch, path, linear, instructions, true)
+func brief(cfg Config, b Task, branch, path, linear, instructions string) string {
+	return briefWithForge(cfg, b, branch, path, linear, instructions, true)
 }
 
-func briefWithForge(b Task, branch, path, linear, instructions string, useGitHub bool) string {
+func briefWithForge(cfg Config, b Task, branch, path, linear, instructions string, useGitHub bool) string {
 	var s strings.Builder
 	s.WriteString(renderPrompt("implementer.md", roleBriefData{
 		ID: b.ID, Title: b.Title, Workdir: path, Branch: branch, Linear: linear, UseGitHub: useGitHub,
 	}))
-	dial := dialBrief(b.ID)
-	if linear == "" {
-		dial = strings.ReplaceAll(dial, " When the task has an issue in Linear, comment there for a decision, an apply or a merge.", "")
+	s.WriteString(cfg.authorityBrief(b, roleImplementer, useGitHub))
+	if linear != "" {
+		s.WriteString("- When you merge, apply, or take a decision for the operator, comment on the Linear issue too.\n")
 	}
-	if !useGitHub {
-		dial = forgeAgnosticDialBrief(dial, b.ID)
-	}
-	s.WriteString(dial)
 	if strings.TrimSpace(instructions) != "" {
 		s.WriteString("\nStanding instructions:\n")
 		s.WriteString(strings.TrimSpace(instructions))
 		s.WriteString("\n")
 	}
 	return s.String()
-}
-
-// forgeAgnosticDialBrief rewrites the GitHub-specific merge and gh-shim lines
-// in dialBrief into forge-agnostic branch/merge workflow guidance.
-func forgeAgnosticDialBrief(dial, id string) string {
-	lines := strings.Split(dial, "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		switch {
-		case strings.HasPrefix(line, "- Merging ("):
-			out = append(out, "- Merging (`quartermaster autonomy check "+id+" --action merge`): verify tests and required reviews on the exact current commit before merging your branch into the target branch. If the check fails or review is missing, stop and leave merging to the user.")
-		case strings.HasPrefix(line, "- Your `gh` may be quartermaster's shim"):
-			continue
-		default:
-			out = append(out, line)
-		}
-	}
-	return strings.Join(out, "\n")
 }
 
 type DispatchOpts struct {
@@ -99,8 +77,8 @@ type DispatchOpts struct {
 	Host string
 	// Force dispatches to a host that lacks a label the task needs.
 	Force bool
-	// By is who decided on it: the operator, or the coordinator, which needs the task's
-	// level to reach dispatch's class.
+	// By is who decided on it: the operator, or an automated actor, whose
+	// steps pause while the task's circuit breaker is tripped.
 	By string
 	// Autoresearch campaign bounds and harness pinning (role:autoresearch only).
 	MaxIterations int
@@ -385,7 +363,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	args := cfg.workerArgs(kind, cfg.launchBypass(b, host), role)
+	args := cfg.workerArgs(kind, role)
 	if kind == "pi" {
 		// Before the worktree/role dir and the claim, so a model pi can't run
 		// leaves nothing behind.
@@ -486,9 +464,9 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		tab := opened.PaneID[:strings.LastIndex(opened.PaneID, ":")] + ":t1"
 		_ = hh.TabRename(tab, shortTitle(b.Title, 34))
 	}
-	// The brief says how to check the level, so an older notice is moot.
+	// A brief is what a starting worker should read, not a stale level notice.
 	clearAutonomyNotice(host, name)
-	text := briefForRoleWithForge(b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
+	text := briefForRoleWithForge(cfg, b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
 	if auto != "" {
 		// The step is done once the worktree/role workspace is up; a failed
 		// brief still leaves the dispatch on record.
@@ -1511,7 +1489,7 @@ func deskOpenCmd(cfg Config, h Herdr, kind string, direct, noStart bool, pos []s
 		if !direct {
 			if layer2Caller(os.Getenv) {
 				op := cfg.operatorName()
-				return fmt.Errorf("%w: `quartermaster desk` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the task's autonomy level decides, and leave a step above it on its task as needs_me for %s",
+				return fmt.Errorf("%w: `quartermaster desk` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) and leave a stop line on its task as needs_me for %s",
 					errLayer2Operator, op, layerEnv, layerExec, op)
 			}
 			if !cfg.Delegated() {
@@ -2661,7 +2639,7 @@ func moveQueuedBrief(from, to string) {
 	} else if err != nil {
 		return
 	}
-	for _, ext := range []string{".md", ".autonomy"} {
+	for _, ext := range []string{".md"} {
 		src, dst := filepath.Join(outboxDir(), from+ext), filepath.Join(outboxDir(), to+ext)
 		if _, err := os.Stat(dst); err == nil {
 			continue
@@ -2670,11 +2648,11 @@ func moveQueuedBrief(from, to string) {
 	}
 }
 
-// deliverOutbox sends queued briefs, then queued autonomy notices, to agents
-// that have become ready: local ones from agents, a remote host's from its own
-// listing, made only while it has something queued. needsMe names the agents
-// whose task is at needs_me, for heldNotice. It returns who got something,
-// host-qualified when remote.
+// deliverOutbox sends queued briefs to agents that have become ready: local
+// ones from agents, a remote host's from its own listing, made only while it
+// has something queued. A level notice queued before the dial was removed is
+// dropped rather than delivered. It returns who got something, host-qualified
+// when remote.
 func deliverOutbox(cfg Config, h Herdr, agents map[string]Agent, needsMe, relaunch map[string]bool) []string {
 	sent := deliverQueued(h, localHost, agents, needsMe, relaunch)
 	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
@@ -2730,11 +2708,10 @@ func deliverOutbox(cfg Config, h Herdr, agents map[string]Agent, needsMe, relaun
 	return sent
 }
 
-// deliverQueued sends what is queued on host to its ready agents. A brief
-// goes first; an autonomy notice waits for the next pass after one, since
-// the agent is busy with the brief. A worker due a relaunch gets nothing
-// until it has restarted.
-func deliverQueued(h Herdr, host string, agents map[string]Agent, needsMe, relaunch map[string]bool) []string {
+// deliverQueued sends queued briefs on host to its ready agents, and drops
+// any level notice left from before the change. A worker due a relaunch gets
+// nothing until it has restarted.
+func deliverQueued(h Herdr, host string, agents map[string]Agent, _, relaunch map[string]bool) []string {
 	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
 		outboxHost := host
 		if outboxHost == "" {
@@ -2744,17 +2721,19 @@ func deliverQueued(h Herdr, host string, agents map[string]Agent, needsMe, relau
 		if lerr != nil {
 			return nil
 		}
+		for _, m := range msgs {
+			if m.Kind == "autonomy" {
+				_, _, _ = rt.ops.ConsumeOutbox(context.Background(), outboxHost, m.Agent, m.Kind)
+			}
+		}
 		var sent []string
-		for _, kind := range []string{"brief", "autonomy"} {
+		for _, kind := range []string{"brief"} {
 			for _, m := range msgs {
 				if m.Kind != kind || slices.Contains(sent, m.Agent) {
 					continue
 				}
 				a, ok := agents[m.Agent]
 				if !ok || !agentReady(&a) || relaunch[m.Agent] {
-					continue
-				}
-				if kind == "autonomy" && heldNotice(m.Body, needsMe[m.Agent]) {
 					continue
 				}
 				if _, err := promptPiAgent(h, a, m.Body); err == nil {
@@ -2772,8 +2751,13 @@ func deliverQueued(h Herdr, host string, agents map[string]Agent, needsMe, relau
 	if err != nil {
 		return nil
 	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".autonomy") {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 	var sent []string
-	for _, suffix := range []string{".md", ".autonomy"} {
+	for _, suffix := range []string{".md"} {
 		for _, e := range entries {
 			name, ok := strings.CutSuffix(e.Name(), suffix)
 			if e.IsDir() || !ok || slices.Contains(sent, name) {
@@ -2785,7 +2769,7 @@ func deliverQueued(h Herdr, host string, agents map[string]Agent, needsMe, relau
 			}
 			path := filepath.Join(dir, e.Name())
 			text, err := os.ReadFile(path)
-			if err != nil || (suffix == ".autonomy" && heldNotice(string(text), needsMe[name])) {
+			if err != nil {
 				continue
 			}
 			if _, err := promptPiAgent(h, a, string(text)); err == nil {

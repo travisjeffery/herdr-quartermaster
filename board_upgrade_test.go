@@ -41,7 +41,7 @@ func TestBoardAnswerApprovalPrompt(t *testing.T) {
 		"git push origin feat/test",
 		"hash " + p.Hash,
 		"1. Yes",
-		"[class 9]",
+		"[a standing-permission option]",
 		"3. No",
 	} {
 		if !strings.Contains(screen, want) {
@@ -62,8 +62,8 @@ func TestBoardAnswerApprovalPrompt(t *testing.T) {
 
 	// Pick option 2, decline confirmation.
 	press(t, m, "2")
-	if m.ask == nil || !strings.Contains(m.ask.prompt, p.Hash) || !strings.Contains(m.ask.prompt, "[class 9]") {
-		t.Fatalf("expected hash + class 9 confirmation, got %+v", m.ask)
+	if m.ask == nil || !strings.Contains(m.ask.prompt, p.Hash) || !strings.Contains(m.ask.prompt, "[a standing-permission option]") {
+		t.Fatalf("expected hash + standing-permission confirmation, got %+v", m.ask)
 	}
 	press(t, m, "n")
 	if len(f.calls) != 0 {
@@ -138,7 +138,7 @@ func TestBoardAnswerApprovalPromptEndToEnd(t *testing.T) {
 		return p, err
 	}
 	env.answerPrompt = func(id, choice, expect string) (string, error) {
-		return answerPromptVia(pEnv, id, choice, expect, "TJ", -1, "board")
+		return answerPromptVia(pEnv, id, choice, expect, "TJ", "board")
 	}
 
 	m := newBoard(Config{}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
@@ -226,7 +226,6 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 	screen := strings.Join(screenLines(renderBoard(m, 90, 24)), "\n")
 	for _, want := range []string{
 		"Roll out to one region first or all regions?",
-		"CLASS: 7 — production rollout",
 		"1. All regions at once",
 		"2. One region first",
 		"recommended",
@@ -489,7 +488,6 @@ func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 
 func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	class7 := 7
 	// Verify loadBoardEvents reads real notify/events.json and journal.jsonl.
 	if err := appendNotifyFeedEvents([]NotifyEnvelope{
 		{
@@ -498,7 +496,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 			At:      t0.Add(-2 * time.Minute).UTC().Format(time.RFC3339),
 			Title:   "Decision needed",
 			Body:    "bk-ask needs decision",
-			Items:   []NotifyItem{{Task: "bk-ask", Reason: "needs_me", Class: &class7}},
+			Items:   []NotifyItem{{Task: "bk-ask", Reason: "needs_me", Stop: "money"}},
 		},
 		{
 			Version: notifyEnvelopeVersion,
@@ -516,7 +514,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 		Kind:  journalAuto,
 		Task:  "bk-work",
 		Class: 4,
-		Text:  "AUTO: [worker L5 C4] merged PR #41 — checks green",
+		Text:  "AUTO: [worker] merged PR #41 — checks green",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -568,7 +566,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 		"recent events (3)",
 		"AUTO",
 		"pr_merged",
-		"[C7]",
+		"[stop line: money]",
 	} {
 		if !strings.Contains(screen, want) {
 			t.Errorf("events screen missing %q:\n%s", want, screen)

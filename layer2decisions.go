@@ -407,7 +407,7 @@ func showLayer2Prompts(cfg Config) (string, error) {
 func answerLayer2(env promptEnv, choice, expect, by, via string) (string, error) {
 	op := env.cfg.operatorName()
 	if !env.cfg.isOperator(by) {
-		return "", fmt.Errorf("only %s answers what %s asks: it is Layer 2's own question, which no autonomy level lets a coordinator answer; pass --by %s", op, layer2Target, op)
+		return "", fmt.Errorf("only %s answers what %s asks: it is Layer 2's own question, which no coordinator answers; pass --by %s", op, layer2Target, op)
 	}
 	now := time.Now()
 	var d layer2Decision

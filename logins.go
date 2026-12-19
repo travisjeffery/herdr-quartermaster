@@ -34,9 +34,8 @@ import (
 // entry with enabled = false keeps its command with the operator. Anything
 // else stays with the operator.
 //
-// For a waiting task the step is checked against the dial (the login's
-// class against the task's level as the dial sets it; autonomy off or a
-// tripped breaker refuse it whatever the class). If the login has a verify
+// Enabling the login is the authorization, so the only check left is the
+// waiting task's circuit breaker. If the login has a verify
 // command and it already passes, the task gets `RAN: <command> → already
 // signed in (verified)` and returns to in_progress through the same
 // revision-guarded commit the operator's answers use, and its idle worker is
@@ -77,7 +76,6 @@ const (
 	// verify command exits 0.
 	loginExitMarker = "LOGIN EXIT: 0"
 
-	loginDefaultClass      = 5
 	loginDefaultRetryHours = 6
 	loginVerifyTimeout     = 30 * time.Second
 	// loginInterval is how often the ticker runs a pass.
@@ -106,8 +104,6 @@ type LoginSettings struct {
 	// collection name, as the extension shows it) the helper may take
 	// credentials from. Unset, whichever the extension offers.
 	Vault *string `toml:"vault"`
-	// Class is the impact class of completing a login; default 5.
-	Class *int `toml:"class"`
 	// RetryHours: no new attempt sooner than this after a failure; default 6.
 	RetryHours *int `toml:"retry_hours"`
 	// Hosts, when set, are the only hosts a sign-in flow may stay on.
@@ -129,7 +125,6 @@ type LoginConfig struct {
 	// no credential.
 	Verify     []string `toml:"verify"`
 	Hosts      []string `toml:"hosts"`
-	Class      *int     `toml:"class"`
 	Role       string   `toml:"role"`
 	RetryHours *int     `toml:"retry_hours"`
 	Passkey    *string  `toml:"passkey"`
@@ -156,7 +151,6 @@ type resolvedLogin struct {
 	Recognizer string
 	Verify     []string
 	Hosts      []string
-	Class      int
 	Role       string
 	Mode       string
 	Vault      string
@@ -193,11 +187,8 @@ func (c Config) resolveLogin(cmd string) (resolvedLogin, bool, string) {
 	if entry == nil && why != "" {
 		return resolvedLogin{}, false, "not a recognised login (" + why + ") and no [[logins]] entry runs it"
 	}
-	r := resolvedLogin{Command: n, Class: loginDefaultClass, Role: roleImplementer, Mode: loginModeAuto, Retry: loginDefaultRetryHours * time.Hour}
+	r := resolvedLogin{Command: n, Role: roleImplementer, Mode: loginModeAuto, Retry: loginDefaultRetryHours * time.Hour}
 	g := c.Login
-	if g.Class != nil {
-		r.Class = *g.Class
-	}
 	if g.RetryHours != nil {
 		r.Retry = time.Duration(*g.RetryHours) * time.Hour
 	}
@@ -222,9 +213,6 @@ func (c Config) resolveLogin(cmd string) (resolvedLogin, bool, string) {
 		if len(entry.Hosts) > 0 {
 			r.Hosts = entry.Hosts
 		}
-		if entry.Class != nil {
-			r.Class = *entry.Class
-		}
 		if strings.TrimSpace(entry.Role) != "" {
 			r.Role = entry.Role
 		}
@@ -246,15 +234,12 @@ func validLoginHost(h string) bool {
 	return loginHostRE.MatchString(strings.TrimPrefix(h, "*."))
 }
 
-func checkLoginCommon(where string, mode, vault *string, class, retry *int, hosts []string, hostsDefined bool) error {
+func checkLoginCommon(where string, mode, vault *string, retry *int, hosts []string, hostsDefined bool) error {
 	if mode != nil && !slices.Contains(loginModes, *mode) {
 		return fmt.Errorf("%s: passkey %q must be one of %s", where, *mode, strings.Join(loginModes, ", "))
 	}
 	if vault != nil && strings.TrimSpace(*vault) == "" {
 		return fmt.Errorf("%s: vault is empty: name the vault, or leave it unset", where)
-	}
-	if class != nil && (*class < 0 || *class > 9) {
-		return fmt.Errorf("%s: class %d must be between 0 and 9", where, *class)
 	}
 	if retry != nil && *retry < 1 {
 		return fmt.Errorf("%s: retry_hours %d must be at least 1", where, *retry)
@@ -292,7 +277,7 @@ func (c Config) validateLogins(md *toml.MetaData) error {
 			return errors.New("[login] browser has an empty argument")
 		}
 	}
-	if err := checkLoginCommon("[login]", g.Passkey, g.Vault, g.Class, g.RetryHours, g.Hosts, defined("login", "hosts")); err != nil {
+	if err := checkLoginCommon("[login]", g.Passkey, g.Vault, g.RetryHours, g.Hosts, defined("login", "hosts")); err != nil {
 		return err
 	}
 	names, runs := map[string]bool{}, map[string]string{}
@@ -328,7 +313,7 @@ func (c Config) validateLogins(md *toml.MetaData) error {
 				return fmt.Errorf("%s: verify has an empty argument", where)
 			}
 		}
-		if err := checkLoginCommon(where, l.Passkey, l.Vault, l.Class, l.RetryHours, l.Hosts, l.Hosts != nil); err != nil {
+		if err := checkLoginCommon(where, l.Passkey, l.Vault, l.RetryHours, l.Hosts, l.Hosts != nil); err != nil {
 			return err
 		}
 		if strings.TrimSpace(l.Role) != "" {
@@ -369,7 +354,7 @@ type LoginEntryState struct {
 	BlockedAt time.Time `json:"blocked_at,omitzero"`
 	RetryAt   time.Time `json:"retry_at,omitzero"`
 	LastError string    `json:"last_error,omitempty"`
-	// Denied is the last dial refusal journaled per waiting task, so a
+	// Denied is the last refusal journaled per waiting task, so a
 	// standing refusal is journaled once.
 	Denied map[string]string `json:"denied,omitempty"`
 }
@@ -444,7 +429,7 @@ type LoginEnv struct {
 	verify   func(argv []string) error
 	event    func(Event) error
 	journal  func(journalRecord) error
-	autonomy func() (autonomyState, bool, error)
+	breaker  func(id string) (autonomyBreaker, bool)
 	now      func() time.Time
 	logf     func(string, ...any)
 }
@@ -477,11 +462,8 @@ func liveLoginEnv(cfg Config, h Herdr) LoginEnv {
 		verify:  runLoginVerify,
 		event:   writeEvent,
 		journal: appendJournal,
-		autonomy: func() (autonomyState, bool, error) {
-			s, err := loadAutonomy()
-			return s, autonomyStopped(), err
-		},
-		now: time.Now,
+		breaker: breakerFor,
+		now:     time.Now,
 	}
 }
 
@@ -540,31 +522,15 @@ func hasLoginLabel(b Task) bool {
 	return slices.ContainsFunc(b.Labels, func(l string) bool { return strings.HasPrefix(l, loginLabel) })
 }
 
-// loginDial is the dial check a login step takes: the login's class against
-// b's level as the dial sets it, with the ticker as the actor. It refuses
-// outright while autonomy is off or b's breaker is tripped, whatever the
-// class. Like intake, it reads the level without the automated
-// human-approval floor.
-func loginDial(cfg Config, env LoginEnv, b Task, r resolvedLogin, now time.Time) (bool, int, int, string) {
-	cls := r.Class
-	if env.autonomy == nil {
-		return false, 0, cls, "autonomy state unavailable"
+// loginCheck is the one refusal left: a waiting task whose circuit breaker
+// has tripped keeps its RUN: for the operator.
+func loginCheck(env LoginEnv, b Task) (bool, string) {
+	if env.breaker != nil {
+		if br, tripped := env.breaker(b.ID); tripped {
+			return false, "its circuit breaker has tripped (" + br.Reason + ")"
+		}
 	}
-	s, stopped, err := env.autonomy()
-	if err != nil {
-		return false, 0, cls, "cannot read autonomy state: " + err.Error()
-	}
-	lvl, why := cfg.Autonomy.level(s, b, stopped, now)
-	if cfg.autonomyDisabled(stopped) {
-		return false, min(lvl, stopCap), cls, "autonomy is off (`quartermaster autonomy on`)"
-	}
-	if br, ok := s.Breakers[b.ID]; ok {
-		return false, lvl, cls, "its circuit breaker is tripped (" + br.Reason + ")"
-	}
-	if _, err := cfg.allow(b.ID, loginActor, "login "+r.Command, cls, lvl, why); err != nil {
-		return false, lvl, cls, err.Error()
-	}
-	return true, lvl, cls, ""
+	return true, ""
 }
 
 // LoginPassResult is what one pass did for one login command.
@@ -751,7 +717,7 @@ func (p loginPass) step(r resolvedLogin, es *LoginEntryState) LoginPassResult {
 				if len(r.Verify) == 0 {
 					result = fmt.Sprintf("signed in by login helper %s (the command exited 0)", closed)
 				}
-				p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: closed, Class: r.Class, Action: loginCompleted, Pass: true,
+				p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: closed, Class: -1, Action: loginCompleted, Pass: true,
 					Text: fmt.Sprintf("login %s: helper %s closed: %s", r.Command, closed, result)})
 				res.Outcome = loginCompleted
 				res.Released, res.Denied = p.release(r, es, waiting, result)
@@ -775,8 +741,8 @@ func (p loginPass) step(r resolvedLogin, es *LoginEntryState) LoginPassResult {
 	}
 	var admitted []Task
 	for _, b := range waiting {
-		if ok, _, cls, why := loginDial(p.cfg, p.env, b, r, p.now); !ok {
-			p.deny(r, es, b, cls, why)
+		if ok, why := loginCheck(p.env, b); !ok {
+			p.deny(r, es, b, why)
 			res.Denied = append(res.Denied, b.ID)
 			continue
 		}
@@ -784,7 +750,7 @@ func (p loginPass) step(r resolvedLogin, es *LoginEntryState) LoginPassResult {
 	}
 	if len(admitted) == 0 {
 		if res.Outcome == "" {
-			res.Outcome, res.Reason = loginDenied, "the dial refuses every waiting task"
+			res.Outcome, res.Reason = loginDenied, "every waiting task is held"
 		}
 		return res
 	}
@@ -838,9 +804,9 @@ func (p loginPass) pruneDenied(es *LoginEntryState, waiting []Task) {
 	}
 }
 
-// deny records a dial refusal: in the journal once per reason, never in the
+// deny records a refusal: in the journal once per reason, never in the
 // inbox. The task stays with the operator.
-func (p loginPass) deny(r resolvedLogin, es *LoginEntryState, b Task, cls int, why string) {
+func (p loginPass) deny(r resolvedLogin, es *LoginEntryState, b Task, why string) {
 	if es.Denied[b.ID] == why {
 		return
 	}
@@ -848,7 +814,7 @@ func (p loginPass) deny(r resolvedLogin, es *LoginEntryState, b Task, cls int, w
 		es.Denied = map[string]string{}
 	}
 	es.Denied[b.ID] = why
-	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: b.ID, Class: cls, Action: loginDenied,
+	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: b.ID, Class: -1, Action: loginDenied,
 		Text: fmt.Sprintf("login %s left %s for the operator: %s", r.Command, b.ID, why)})
 }
 
@@ -860,7 +826,7 @@ func (p loginPass) block(r resolvedLogin, es *LoginEntryState, on string, waitin
 	if on == "" && len(waiting) > 0 {
 		on = waiting[0].ID
 	}
-	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: on, Class: r.Class, Action: loginBlocked,
+	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: on, Class: -1, Action: loginBlocked,
 		Text: fmt.Sprintf("login %s: %s", r.Command, why)})
 	if p.env.event == nil {
 		return
@@ -882,7 +848,7 @@ func (p loginPass) block(r resolvedLogin, es *LoginEntryState, on string, waitin
 
 // release records RAN: on each task that still waits on r exactly, returns
 // it to in_progress, and prompts its idle worker. It re-reads each task and
-// re-checks the dial on what it reads; a task that changed is left alone.
+// re-checks the breaker on what it reads; a task that changed is left alone.
 func (p loginPass) release(r resolvedLogin, es *LoginEntryState, waiting []Task, result string) (released, denied []string) {
 	for _, w := range waiting {
 		b := w
@@ -900,16 +866,16 @@ func (p loginPass) release(r resolvedLogin, es *LoginEntryState, waiting []Task,
 		if got, ok, _ := p.cfg.resolveLogin(cmd); !ok || got.Key != r.Key {
 			continue
 		}
-		ok, lvl, cls, why := loginDial(p.cfg, p.env, b, r, p.now)
+		ok, why := loginCheck(p.env, b)
 		if !ok {
-			p.deny(r, es, b, cls, why)
+			p.deny(r, es, b, why)
 			denied = append(denied, b.ID)
 			continue
 		}
 		if p.env.commit == nil {
 			continue
 		}
-		note := fmt.Sprintf("RAN: %s → %s\nAUTO: [%s L%d C%d] login (%s) done, so this RUN: is answered; back to in_progress", cmd, result, loginActor, lvl, cls, r.Source())
+		note := fmt.Sprintf("RAN: %s → %s\nAUTO: [%s] login (%s) done, so this RUN: is answered; back to in_progress", cmd, result, loginActor, r.Source())
 		if err := p.env.commit(b, note); err != nil {
 			if p.env.logf != nil {
 				p.env.logf("login %s: release %s: %v", r.Key, b.ID, err)
@@ -927,7 +893,7 @@ func (p loginPass) release(r resolvedLogin, es *LoginEntryState, waiting []Task,
 				text += "; task changed after the commit, worker not prompted"
 			}
 		}
-		p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: b.ID, Class: cls, Action: loginVerified, Pass: true, Text: text})
+		p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: b.ID, Class: -1, Action: loginVerified, Pass: true, Text: text})
 	}
 	return released, denied
 }
@@ -962,8 +928,8 @@ func (p loginPass) start(r resolvedLogin, es *LoginEntryState, waiting []Task, v
 	msg, err := p.env.dispatch(created.ID, DispatchOpts{Role: r.Role, By: loginActor})
 	if err != nil {
 		why := "could not dispatch helper " + created.ID + ": " + err.Error()
-		if errors.Is(err, errNotAutonomous) {
-			why = "the dial refused dispatching helper " + created.ID + ": " + err.Error()
+		if errors.Is(err, errBreaker) {
+			why = "dispatching helper " + created.ID + " was held: " + err.Error()
 		}
 		p.block(r, es, created.ID, waiting, why)
 		res.Outcome, res.Reason = loginBlocked, es.LastError
@@ -977,7 +943,7 @@ func (p loginPass) start(r resolvedLogin, es *LoginEntryState, waiting []Task, v
 	if msg != "" {
 		text += " — " + shortTitle(msg, 100)
 	}
-	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: created.ID, Class: r.Class, Action: loginStarted, Pass: true, Text: text})
+	p.env.record(journalRecord{At: p.now, Kind: journalLogin, Task: created.ID, Class: -1, Action: loginStarted, Pass: true, Text: text})
 	res.Outcome = loginStarted
 }
 
@@ -1051,7 +1017,7 @@ func loginHelperDescription(cfg Config, r resolvedLogin, waiting []string) strin
 		s.WriteString(rule)
 	}
 	s.WriteString("- On anything these rules do not allow, note what you met, set this task to `needs_me`, and stop. Do not write a `RUN:` note for this login.\n")
-	fmt.Fprintf(&s, "- This step is class %d: run `quartermaster autonomy check <this task> --class %d` first, and stop at `needs_me` if it fails.\n\n", r.Class, r.Class)
+	s.WriteString("- This task authorizes exactly this login and nothing else. A credential you were not told to use, a flow that leaves the allowed hosts, or anything irreversible is a stop line: park at `needs_me`.\n\n")
 	s.WriteString("## Acceptance\n")
 	if len(r.Verify) > 0 {
 		fmt.Fprintf(&s, "- `%s` exits 0 (`quartermaster login check '%s'` runs it)\n", strings.Join(r.Verify, " "), r.Command)

@@ -20,7 +20,7 @@ import (
 
 // Leases are step-scoped holds on a shared resource ("iac:example-stack"),
 // taken by a worker for its task before a step that must not run twice at
-// once, and given back after it. They are advisory, like the autonomy dial:
+// once, and given back after it. They are advisory, like the task's authority:
 // nothing refuses a step for want of a lease, and the task-lifetime
 // lock:<name> label (resourcelock.go) stays what dispatch checks.
 //

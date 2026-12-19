@@ -24,7 +24,7 @@ import (
 //
 // Each shift writes a durable structured handoff artifact to
 // `<state>/handoffs/<task>.json` (atomic 0600 inside a 0700 directory),
-// mirrors a concise `HANDOFF:` note on the task, enforces Class 3 autonomy
+// mirrors a concise `HANDOFF:` note on the task, journals the step
 // (matching dispatch/resume), cleanly stops the current at-rest worker pane
 // (refusing mid-turn workers unless `--force`), and briefs the fresh-context
 // replacement with the handoff artifact.
@@ -231,8 +231,7 @@ func liveShiftEnv(cfg Config, h Herdr) shiftEnv {
 		show: bd.Show,
 		note: bd.Note,
 		enforce: func(b Task, by string) (string, error) {
-			prefix, _, err := cfg.enforceAtClass(b, "shift", "shift", classHousekeeping, by)
-			return prefix, err
+			return cfg.enforce(b, "shift", by)
 		},
 		agents: func(host string) ([]Agent, error) {
 			return cfg.herdrOn(hh, host).Agents()
@@ -558,12 +557,12 @@ func formatHandoffNote(h ShiftHandoff, artifactPath string) string {
 	return strings.Join(parts, " | ")
 }
 
-func buildShiftBrief(b Task, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string) string {
-	return buildShiftBriefWithForge(b, role, h, artifactPath, linear, globalInstr, roleInstr, true)
+func buildShiftBrief(cfg Config, b Task, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string) string {
+	return buildShiftBriefWithForge(cfg, b, role, h, artifactPath, linear, globalInstr, roleInstr, true)
 }
 
-func buildShiftBriefWithForge(b Task, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string, useGitHub bool) string {
-	base := briefForRoleWithForge(b, role, h.Branch, h.Workdir, h.RepoRef, linear, globalInstr, roleInstr, useGitHub)
+func buildShiftBriefWithForge(cfg Config, b Task, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string, useGitHub bool) string {
+	base := briefForRoleWithForge(cfg, b, role, h.Branch, h.Workdir, h.RepoRef, linear, globalInstr, roleInstr, useGitHub)
 	var s strings.Builder
 	s.WriteString(base)
 	fmt.Fprintf(&s, "\n## Shift Handoff (Shift #%d — Fresh Context)\n\n", h.ShiftNumber)
@@ -733,7 +732,7 @@ func fillShiftContext(env shiftEnv, h *ShiftHandoff, b Task, useGitHub bool, kno
 }
 
 // shiftWorker performs a clean-context shift handoff on task id: validates
-// preconditions and at-rest status, enforces Class 3 autonomy, writes a durable
+// preconditions and at-rest status, journals the step, writes a durable
 // handoff artifact under <state>/handoffs/<task>.json (0600) plus a concise
 // HANDOFF: note, stops the existing worker pane without touching git state,
 // and spawns a fresh-context worker on the exact same worktree or role dir.
@@ -941,7 +940,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 			return ShiftResult{}, fmt.Errorf("%w: autoresearch manifest for %s: %v", errShift, id, err)
 		}
 	}
-	args := cfg.workerArgs(kind, cfg.launchBypass(b, host), role)
+	args := cfg.workerArgs(kind, role)
 	nextSessionID := ""
 	if kind == "pi" {
 		if env.piLaunch != nil {
@@ -959,7 +958,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		args = replaceFlagValue(args, []string{"--session-id"}, []string{"--session-id", nextSessionID})
 	}
 
-	// Enforce Class 3 autonomy BEFORE writing artifacts, adding notes, or
+	// Check the circuit breaker BEFORE writing artifacts, adding notes, or
 	// stopping the live worker.
 	by := strings.TrimSpace(opts.By)
 	if by == "" {
@@ -1068,7 +1067,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		_ = env.runPane(host, pane, envCmd)
 	}
 
-	briefText := buildShiftBriefWithForge(b, role, handoff, artifactPath, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
+	briefText := buildShiftBriefWithForge(cfg, b, role, handoff, artifactPath, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
 
 	if env.startAgent == nil {
 		return ShiftResult{}, fmt.Errorf("%w: agent launcher unavailable", errShift)
@@ -1109,7 +1108,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 			At:     now,
 			Kind:   journalShift,
 			Task:   id,
-			Class:  classHousekeeping,
+			Class:  -1,
 			Action: "shift",
 			Pass:   true,
 			Text:   msg,

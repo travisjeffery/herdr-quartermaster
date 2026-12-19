@@ -27,7 +27,7 @@ import (
 // its own context.
 //
 // A signal is an observation, never authority: it grants nothing, and the
-// step a waiter takes next runs its own autonomy check as before.
+// step a waiter takes next runs its own breaker check as before.
 
 // Signal sources.
 const (

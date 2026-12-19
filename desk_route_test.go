@@ -127,7 +127,7 @@ func TestDeskRouterResolve(t *testing.T) {
 	}
 	for text, want := range map[string]string{
 		"answer task-q 2": "answer task-q 2 --question --expect hq --by op",
-		"answer task-p 1": "answer task-p 1 --expect hp --class 3 --by op",
+		"answer task-p 1": "answer task-p 1 --expect hp --by op",
 	} {
 		if got, ok := resolve(text); !ok || strings.Join(got, " ") != want {
 			t.Errorf("resolve(%q) = %q (%v), want %q", text, got, ok, want)

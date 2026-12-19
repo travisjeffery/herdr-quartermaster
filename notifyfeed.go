@@ -66,55 +66,32 @@ func cloneIntPtr(p *int) *int {
 	return &v
 }
 
-// extractActiveNoteClass scans lines after the last answer boundary in reverse
-// for a valid CLASS: N (0-9) line, avoiding stale classes from earlier answered
-// questions or commands.
-func extractActiveNoteClass(notes string) int {
-	lines := linesAfterAnswer(noteLines(notes))
-	for i := len(lines) - 1; i >= 0; i-- {
-		if _, n, ok := parseClassLine(lines[i]); ok && n >= 0 && n <= 9 {
-			return n
-		}
-	}
-	return -1
-}
-
-// notifyNeedsMeClass extracts the live autonomy impact class (0-9) for a
-// needs_me thread from its live CLASS: note or matching structured question
-// card so polling consumers can prioritize urgent items without an extra lookup.
-func notifyNeedsMeClass(th Thread) *int {
+// notifyNeedsMeStop is the stop line a needs_me thread's live question
+// crosses, "" when it is routine, so a notification can say why it needs the
+// operator rather than carrying a number.
+func notifyNeedsMeStop(th Thread) string {
 	notes := th.Task.Notes
 	if pendingCommand(notes) != "" {
-		if n := extractActiveNoteClass(notes); n >= 0 {
-			return inboxIntPtr(n)
+		return "a command for you to run"
+	}
+	if q, ok := parseNeedsMeQuestion(notes); ok {
+		if stop := q.stopReason(); stop != "" {
+			return stop
 		}
-		return nil
-	}
-
-	card, hasCard := loadQuestionCard(th.Task.ID)
-	if q, hasLiveOpts := parseNeedsMeQuestion(notes); hasLiveOpts {
-		if hasCard && (card.Hash == "" || card.Hash == q.Hash) && card.Class != nil {
-			return cloneIntPtr(card.Class)
+		if card, has := loadQuestionCard(th.Task.ID); has && (card.Hash == "" || card.Hash == q.Hash) {
+			return card.stopReason()
 		}
-		if q.ClassN >= 0 && q.ClassN <= 9 {
-			return inboxIntPtr(q.ClassN)
+		return ""
+	}
+	if card, has := loadQuestionCard(th.Task.ID); has && (card.Hash == "" || !questionCardAnswered(notes, card.Hash)) {
+		if stop := card.stopReason(); stop != "" {
+			return stop
 		}
-		if n := extractActiveNoteClass(notes); n >= 0 {
-			return inboxIntPtr(n)
-		}
-		return nil
 	}
-
-	if hasCard && (card.Hash == "" || !questionCardAnswered(notes, card.Hash)) && card.Class != nil {
-		return cloneIntPtr(card.Class)
+	if fq, ok := parseFreeTextNeedsMeQuestion(notes); ok {
+		return fq.stopReason()
 	}
-	if fq, ok := parseFreeTextNeedsMeQuestion(notes); ok && fq.ClassN >= 0 && fq.ClassN <= 9 {
-		return inboxIntPtr(fq.ClassN)
-	}
-	if n := extractActiveNoteClass(notes); n >= 0 {
-		return inboxIntPtr(n)
-	}
-	return nil
+	return ""
 }
 
 // notifyEnvelopeToQMPEvent converts a sanitized NotifyEnvelope into its
@@ -677,8 +654,8 @@ func writeNotifyEvents(w io.Writer, resp NotifyEventsResponse, asJSON bool) erro
 	for _, ev := range resp.Events {
 		classTag := ""
 		for _, it := range ev.Items {
-			if it.Class != nil {
-				classTag = fmt.Sprintf(" [C%d]", *it.Class)
+			if it.Stop != "" {
+				classTag = " (needs you: " + it.Stop + ")"
 				break
 			}
 		}

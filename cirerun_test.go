@@ -58,8 +58,8 @@ func TestCIRerunConfig(t *testing.T) {
 	if !def.enabled() {
 		t.Fatalf("default [ci_rerun] should be enabled: %+v", def)
 	}
-	if def.MaxReruns != 2 || def.minLevel() != 3 {
-		t.Fatalf("default [ci_rerun] = max_reruns=%d min_level=%d, want 2 and 3", def.MaxReruns, def.minLevel())
+	if def.MaxReruns != 2 {
+		t.Fatalf("default [ci_rerun] = max_reruns=%d, want 2", def.MaxReruns)
 	}
 	if len(def.effectivePatterns()) == 0 {
 		t.Fatal("default [ci_rerun] patterns should be non-empty")
@@ -82,7 +82,7 @@ func TestCIRerunConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("absent [ci_rerun]: %v", err)
 	}
-	if !cfg.CIRerun.enabled() || cfg.CIRerun.MaxReruns != 2 || cfg.CIRerun.minLevel() != 3 {
+	if !cfg.CIRerun.enabled() || cfg.CIRerun.MaxReruns != 2 {
 		t.Fatalf("absent [ci_rerun] = %+v", cfg.CIRerun)
 	}
 
@@ -101,29 +101,19 @@ func TestCIRerunConfig(t *testing.T) {
 		t.Fatalf("empty patterns=[] should disable matching: err=%v cfg=%+v", err, cfg.CIRerun)
 	}
 
-	write("repo = \"/repo\"\n[ci_rerun]\nmax_reruns = 3\nmin_level = 4\npatterns = [\"(?i)custom infra flake\"]\n")
-	if cfg, err := loadConfig(); err != nil || !cfg.CIRerun.enabled() || cfg.CIRerun.MaxReruns != 3 || cfg.CIRerun.minLevel() != 4 || len(cfg.CIRerun.effectivePatterns()) != 1 {
+	write("repo = \"/repo\"\n[ci_rerun]\nmax_reruns = 3\npatterns = [\"(?i)custom infra flake\"]\n")
+	if cfg, err := loadConfig(); err != nil || !cfg.CIRerun.enabled() || cfg.CIRerun.MaxReruns != 3 || len(cfg.CIRerun.effectivePatterns()) != 1 {
 		t.Fatalf("custom [ci_rerun]: err=%v cfg=%+v", err, cfg.CIRerun)
 	}
 
-	write("repo = \"/repo\"\n[ci_rerun]\nmin_level = 0\n")
-	if cfg, err := loadConfig(); err != nil || cfg.CIRerun.minLevel() != 0 {
-		t.Fatalf("min_level=0: err=%v min=%d", err, cfg.CIRerun.minLevel())
+	write("repo = \"/repo\"\n[ci_rerun]\nmin_level = 3\n")
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "min_level is gone") {
+		t.Fatalf("min_level accepted: %v", err)
 	}
 
 	write("repo = \"/repo\"\n[ci_rerun]\nmax_reruns = -1\n")
 	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "max_reruns") {
 		t.Fatalf("negative max_reruns accepted: %v", err)
-	}
-
-	write("repo = \"/repo\"\n[ci_rerun]\nmin_level = 10\n")
-	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "min_level") {
-		t.Fatalf("min_level=10 accepted: %v", err)
-	}
-
-	write("repo = \"/repo\"\n[ci_rerun]\nmin_level = -1\n")
-	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "min_level") {
-		t.Fatalf("min_level=-1 accepted: %v", err)
 	}
 
 	write("repo = \"/repo\"\n[ci_rerun]\npatterns = [\"[invalid\"]\n")
@@ -201,7 +191,7 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
 
 	cfg := defaultConfig()
-	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
+	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2}
 	task := Task{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
 	now := t0
 
@@ -235,9 +225,9 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 			reruns = append(reruns, repo+"#"+runID)
 			return nil
 		},
-		canRunLevel: func(b Task) (bool, string) { return true, "" },
-		enforce: func(b Task, at time.Time) (string, int, int, error) {
-			return "AUTO: [ticker L4 C3]", 4, 3, nil
+		canRun: func(b Task) (bool, string) { return true, "" },
+		enforce: func(b Task, at time.Time) (string, error) {
+			return "AUTO: [ticker]", nil
 		},
 		note: func(id, text string) error {
 			notes = append(notes, id+": "+text)
@@ -266,7 +256,7 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 	if len(reruns) != 1 || reruns[0] != "acme/app#1001" {
 		t.Fatalf("attempt 1 reruns = %v, want [acme/app#1001]", reruns)
 	}
-	if len(notes) != 1 || !strings.Contains(notes[0], "AUTO: [ticker L4 C3]") || !strings.Contains(notes[0], "1/2") || !strings.Contains(notes[0], "run 1001") {
+	if len(notes) != 1 || !strings.Contains(notes[0], "AUTO: [ticker]") || !strings.Contains(notes[0], "1/2") || !strings.Contains(notes[0], "run 1001") {
 		t.Fatalf("attempt 1 notes = %v", notes)
 	}
 	if snap1.CIRerun == nil || snap1.CIRerun.Reruns != 1 || !snap1.CIRerun.PendingRerun {
@@ -358,7 +348,7 @@ func TestCIRerunMatchingFlakeBoundedAndExhaustion(t *testing.T) {
 
 func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
+	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2}
 	task := Task{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
 	now := t0
 
@@ -392,7 +382,7 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 				rerunCalls++
 				return nil
 			},
-			canRunLevel: func(b Task) (bool, string) { return true, "" },
+			canRun: func(b Task) (bool, string) { return true, "" },
 		}
 
 		prev := snapshot(ciThread(task, ciPR(10, "sha-mix", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
@@ -438,7 +428,7 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 				rerunCalls++
 				return nil
 			},
-			canRunLevel: func(b Task) (bool, string) { return true, "" },
+			canRun: func(b Task) (bool, string) { return true, "" },
 		}
 
 		prev := snapshot(ciThread(task, ciPR(11, "sha-mix2", Check{Name: "unit", Status: "IN_PROGRESS"})), Snapshot{}, now)
@@ -470,7 +460,7 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 				rerunCalls++
 				return nil
 			},
-			canRunLevel: func(b Task) (bool, string) { return true, "" },
+			canRun: func(b Task) (bool, string) { return true, "" },
 		}
 
 		prev := snapshot(ciThread(task, ciPR(12, "sha-ext", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
@@ -512,7 +502,7 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 				rerunCalls++
 				return nil
 			},
-			canRunLevel: func(b Task) (bool, string) { return true, "" },
+			canRun: func(b Task) (bool, string) { return true, "" },
 		}
 
 		prev := snapshot(ciThread(task, ciPR(13, "sha-flip", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
@@ -547,7 +537,7 @@ func TestCIRerunMixedFlakeAndRealFailureDoesNotSuppress(t *testing.T) {
 
 func TestCIRerunNewHeadSHAResetsCounter(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
+	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2}
 	task := Task{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
 	now := t0
 
@@ -568,7 +558,7 @@ func TestCIRerunNewHeadSHAResetsCounter(t *testing.T) {
 			rerunCalls++
 			return nil
 		},
-		canRunLevel: func(b Task) (bool, string) { return true, "" },
+		canRun: func(b Task) (bool, string) { return true, "" },
 	}
 
 	// Exhaust sha1 (already at 2/2 reruns).
@@ -596,7 +586,7 @@ func TestCIRerunNewHeadSHAResetsCounter(t *testing.T) {
 	}
 }
 
-func TestCIRerunAutonomyGating(t *testing.T) {
+func TestCIRerunBreakerGating(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
 
@@ -622,50 +612,24 @@ func TestCIRerunAutonomyGating(t *testing.T) {
 		return env
 	}
 
-	// Case 1: task with autonomy:2 below default min_level=3 -> must NOT rerun or suppress.
-	cfg := strictGateConfig()
-	taskLow := Task{ID: "task-low", Title: "Low autonomy", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
+	// Dial-era labels mean nothing: a bounded rerun runs.
+	cfg := defaultConfig()
+	taskLow := Task{ID: "task-low", Title: "Old labels", Status: StatusInProgress, Labels: []string{"autonomy:0", "supervised"}}
 	prev := snapshot(ciThread(taskLow, prPending), Snapshot{}, now)
 	thLow := ciThread(taskLow, prFail)
 	out := transition(thLow, prev, false, now.Add(time.Minute))
 	snap := snapshot(thLow, prev, now.Add(time.Minute))
 	reruns, inspected := 0, 0
 	res := runCIRerun(cfg, makeEnv(cfg, &reruns, &inspected), thLow, prev, false, true, hasEventKind(out.Events, EventFailing), &snap, now.Add(time.Minute))
-	if reruns != 0 || inspected != 0 || res.SuppressFailing {
-		t.Fatalf("L2 task below min_level=3 should skip immediately: reruns=%d inspected=%d res=%+v", reruns, inspected, res)
+	if reruns != 1 || !res.SuppressFailing {
+		t.Fatalf("dial-era labels should not block a rerun: reruns=%d res=%+v", reruns, res)
 	}
 
-	// Case 2: task with autonomy:3 meets default min_level=3 -> auto-reruns!
-	taskOK := Task{ID: "task-ok", Title: "L3 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:3"}}
-	prevOK := snapshot(ciThread(taskOK, prPending), Snapshot{}, now)
-	thOK := ciThread(taskOK, prFail)
-	outOK := transition(thOK, prevOK, false, now.Add(time.Minute))
-	snapOK := snapshot(thOK, prevOK, now.Add(time.Minute))
-	reruns, inspected = 0, 0
-	resOK := runCIRerun(cfg, makeEnv(cfg, &reruns, &inspected), thOK, prevOK, false, true, hasEventKind(outOK.Events, EventFailing), &snapOK, now.Add(time.Minute))
-	if reruns != 1 || !resOK.SuppressFailing {
-		t.Fatalf("L3 task meeting min_level=3 should rerun: reruns=%d res=%+v", reruns, resOK)
-	}
-
-	// Case 3: custom min_level=5 blocks an L4 task.
-	cfgStrict := strictGateConfig()
-	cfgStrict.CIRerun.MinLevel = intPtr(5)
-	taskL4 := Task{ID: "task-l4", Title: "L4 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:4"}}
-	prevL4 := snapshot(ciThread(taskL4, prPending), Snapshot{}, now)
-	thL4 := ciThread(taskL4, prFail)
-	outL4 := transition(thL4, prevL4, false, now.Add(time.Minute))
-	snapL4 := snapshot(thL4, prevL4, now.Add(time.Minute))
-	reruns, inspected = 0, 0
-	resL4 := runCIRerun(cfgStrict, makeEnv(cfgStrict, &reruns, &inspected), thL4, prevL4, false, true, hasEventKind(outL4.Events, EventFailing), &snapL4, now.Add(time.Minute))
-	if reruns != 0 || resL4.SuppressFailing {
-		t.Fatalf("L4 task below min_level=5 should not rerun: reruns=%d res=%+v", reruns, resL4)
-	}
-
-	// Case 4: global autonomy-off stop file caps every task at L2 -> blocks auto-rerun even on L5 task.
-	if err := os.WriteFile(autonomyStopPath(), []byte("stopped\n"), 0o644); err != nil {
+	// A tripped breaker does block it.
+	if err := tripBreaker("task-l5", "loop", now); err != nil {
 		t.Fatal(err)
 	}
-	taskL5 := Task{ID: "task-l5", Title: "L5 autonomy", Status: StatusInProgress, Labels: []string{"autonomy:5"}}
+	taskL5 := Task{ID: "task-l5", Title: "Paused", Status: StatusInProgress}
 	prevL5 := snapshot(ciThread(taskL5, prPending), Snapshot{}, now)
 	thL5 := ciThread(taskL5, prFail)
 	outL5 := transition(thL5, prevL5, false, now.Add(time.Minute))
@@ -673,13 +637,13 @@ func TestCIRerunAutonomyGating(t *testing.T) {
 	reruns, inspected = 0, 0
 	resL5 := runCIRerun(cfg, makeEnv(cfg, &reruns, &inspected), thL5, prevL5, false, true, hasEventKind(outL5.Events, EventFailing), &snapL5, now.Add(time.Minute))
 	if reruns != 0 || resL5.SuppressFailing {
-		t.Fatalf("autonomy-off stop file should block rerun: reruns=%d res=%+v", reruns, resL5)
+		t.Fatalf("a tripped breaker should block rerun: reruns=%d res=%+v", reruns, resL5)
 	}
 }
 
 func TestCIRerunInProgressRunWaitsAndErrorsSurface(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
+	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2}
 	task := Task{ID: "task-1", Title: "Fix widget", Status: StatusInProgress}
 	now := t0
 
@@ -706,7 +670,7 @@ func TestCIRerunInProgressRunWaitsAndErrorsSurface(t *testing.T) {
 			rerunCalls++
 			return nil
 		},
-		canRunLevel: func(b Task) (bool, string) { return true, "" },
+		canRun: func(b Task) (bool, string) { return true, "" },
 	}
 
 	prev := snapshot(ciThread(task, ciPR(60, "sha-ip", Check{Name: "test", Status: "IN_PROGRESS"})), Snapshot{}, now)
@@ -773,8 +737,8 @@ func TestCIRerunGuardsNeedsMeAndHold(t *testing.T) {
 			rerunCalls++
 			return nil
 		},
-		canRunLevel: func(b Task) (bool, string) { return true, "" },
-		held:        func(id string) bool { return id == "task-held" },
+		canRun: func(b Task) (bool, string) { return true, "" },
+		held:   func(id string) bool { return id == "task-held" },
 	}
 
 	for _, b := range []Task{
@@ -879,14 +843,13 @@ exit 0
 
 	now := time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC)
 	cfg := defaultConfig()
-	cfg.Gates.Mode = gateModeStrict
 	cfg.Repo = t.TempDir()
 	cfg.GHSeconds = 30
 	cfg.IdleSeconds = 0
 	cfg.VerifyMinutes = 0
 	cfg.OrphanFinish.IntervalSeconds = 0
 	cfg.Nudge = false
-	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2, MinLevel: intPtr(3)}
+	cfg.CIRerun = CIRerunConfig{Enabled: ciBoolPtr(true), MaxReruns: 2}
 
 	newTestTicker := func() Ticker {
 		var logs bytes.Buffer
@@ -960,7 +923,7 @@ exit 0
 		t.Fatalf("tick 1 flake should suppress worker failing-checks prompt, got %v", prompts)
 	}
 	tasksLog := strings.Join(readLines("tasks.log"), "\n")
-	if !strings.Contains(tasksLog, "AUTO: [ticker L4 C3] reran failed CI jobs for PR #88") || !strings.Contains(tasksLog, "(1/2, run 8801)") {
+	if !strings.Contains(tasksLog, "AUTO: [ticker] reran failed CI jobs for PR #88") || !strings.Contains(tasksLog, "(1/2, run 8801)") {
 		t.Fatalf("tick 1 missing AUTO note in tasks.log:\n%s", tasksLog)
 	}
 

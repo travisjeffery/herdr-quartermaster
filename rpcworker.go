@@ -385,7 +385,7 @@ func (s *rpcSupervisor) event(raw []byte, rec rpcRecord) error {
 		switch rec.Method {
 		case "confirm", "select", "input", "editor":
 			// No blanket yes, no unattended dialog approval API. The existing
-			// configured ask gates still use prompt/answer and its autonomy check.
+			// configured ask gates still use prompt/answer and its breaker check.
 			s.phaseLocked("blocked")
 			s.status.Error = "Unsupported RPC extension dialog: " + rec.Title + ". Stop this worker; resolve the request explicitly before resuming. See events.jsonl."
 			go s.blockDialog(rec)

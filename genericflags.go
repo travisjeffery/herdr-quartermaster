@@ -36,14 +36,9 @@ type genericFlags struct {
 	peekFlag          *bool
 	compactFlag       *bool
 	sectionFlag       *sectionList
-	actionFlag        *string
-	classFlag         *int
-	targetFlag        *string
-	amountFlag        *string
 	forFlag           *time.Duration
 	expect            *string
 	questionFlag      *bool
-	probeFlag         *bool
 	questionsFlag     *bool
 	queueFlag         *bool
 	decisionFlag      *string
@@ -72,7 +67,7 @@ func newGenericFlags(cmd string) (*genericFlags, *flag.FlagSet) {
 	g.roleFlag = fs.String("role", "", "dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])")
 	g.rolloutTargetFlag = fs.String("rollout-target", "", "dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack")
 	g.maxIterFlag = fs.Int("max-iterations", 0, "dispatch (role:autoresearch): maximum experiment iterations (bounded by [autoresearch] max_iterations_cap)")
-	g.spendFlag = fs.String("spend", "", "dispatch (role:autoresearch): estimated campaign spend in USD for autonomy spend-dial gating")
+	g.spendFlag = fs.String("spend", "", "dispatch (role:autoresearch): the campaign spend bound in USD")
 	g.harnessDirFlag = fs.String("harness-dir", "", "dispatch (role:autoresearch): source directory containing pinned .auto/ harness files")
 	fs.Var(&g.freezeFlags, "freeze", "dispatch (role:autoresearch): repo-relative file, dir, or glob frozen from edits (repeatable)")
 	g.backend = fs.String("backend", "", "dispatch, resume: herdr (default) or pi-rpc (local, headless)")
@@ -94,15 +89,10 @@ func newGenericFlags(cmd string) (*genericFlags, *flag.FlagSet) {
 	g.peekFlag = fs.Bool("peek", false, "catchup: do not advance the since-last-check cursor")
 	g.compactFlag = fs.Bool("compact", false, "context: compact output under 4KB")
 	g.sectionFlag = &sectionList{}
-	fs.Var(g.sectionFlag, "section", "context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)")
-	g.actionFlag = fs.String("action", "", "autonomy check: the kind of step, from the action table (merge, apply, ...)")
-	g.classFlag = fs.Int("class", -1, "autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases")
-	g.targetFlag = fs.String("target", "", "autonomy check: the stack or environment an apply, deploy or rollout lands on")
-	g.amountFlag = fs.String("amount", "", "autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)")
-	g.forFlag = fs.Duration("for", 0, "autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)")
+	fs.Var(g.sectionFlag, "section", "context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)")
+	g.forFlag = fs.Duration("for", 0, "plan approve: how long the approval lasts (default 1h)")
 	g.expect = fs.String("expect", "", "answer: the hash of the prompt or needs_me question being answered")
 	g.questionFlag = fs.Bool("question", false, "answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt")
-	g.probeFlag = fs.Bool("probe", false, "autonomy check: read-only check that never journals or counts toward the circuit breaker")
 	g.questionsFlag = fs.Bool("questions", false, "inbox: list live approval prompts and needs_me OPTIONS questions")
 	g.queueFlag = fs.Bool("queue", false, "board: open directly in the Needs You Decision Queue")
 	g.decisionFlag = fs.String("decision", "", "board: open the Decision Queue on one exact pending question by its opaque dec-<12 hex> id; navigation only, nothing is selected or sent")
@@ -116,10 +106,10 @@ func newGenericFlags(cmd string) (*genericFlags, *flag.FlagSet) {
 	g.noStartFlag = fs.Bool("no-start", false, "desk ([desk] daemon = true): attach to the background desk daemon without starting it if stopped")
 	g.execFlag = fs.Bool("exec", false, "coordinator (delegated mode): focus a running Layer 2, or show quartermaster-exec's status and transcript tail, without starting it")
 	g.viewFlag = fs.String("view", contextViewAuto, "context: desk, exec or auto (desk in delegated mode from the desk session, else exec)")
-	g.by = fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class")
+	g.by = fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; automated steps pause while the task's circuit breaker is tripped")
 	g.notAfterFlag = fs.String("not-after", "", "tell: RFC 3339 time after which the message is dropped undelivered; it is held until the worker is at rest")
 	g.factsFlag = fs.String("facts-valid-until", "", "tell: RFC 3339 time the message's facts hold until, shown in its header")
-	g.urgencyFlag = fs.String("urgency", "", "tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it, if the steer autonomy check passes)")
+	g.urgencyFlag = fs.String("urgency", "", "tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)")
 	g.keyFlag = fs.String("key", "", "tell: idempotency key; the same key and message is sent once")
 	return g, fs
 }

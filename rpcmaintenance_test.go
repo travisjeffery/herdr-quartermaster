@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -107,7 +108,7 @@ func maintenanceFixture(t *testing.T) rpcMaintenanceFixture {
 	maintenanceWrite(t, filepath.Join(rpcDir(w.Task), "supervisor.log"), "supervisor diagnostics\n")
 	maintenanceWrite(t, rpcParkPath(w.Task), "parked evidence")
 	maintenanceWrite(t, filepath.Join(stateDir(), "inbox", "archive", "receipt.md"), "archived inbox evidence")
-	cfg := Config{Repo: repo, BaseBranch: "main", RPCRetention: RPCRetentionConfig{EventBytes: 2048}, Gates: GatesConfig{Mode: gateModeStrict}}
+	cfg := Config{Repo: repo, BaseBranch: "main", RPCRetention: RPCRetentionConfig{EventBytes: 2048}}
 	return rpcMaintenanceFixture{cfg, Task{ID: w.Task, Status: StatusClosed}, w, rpcCleanupEnv{git: gitRun, merged: rpcCleanupMerged}, session}
 }
 
@@ -448,7 +449,7 @@ func TestRPCRetentionInterruptedStageAndTUIIsolation(t *testing.T) {
 	}
 }
 
-func TestRPCMaintenanceAdmissionAndAutonomy(t *testing.T) {
+func TestRPCMaintenanceAdmissionAndBreaker(t *testing.T) {
 	f := maintenanceFixture(t)
 	id := f.task.ID
 	log := filepath.Join(rpcDir(id), "events.jsonl")
@@ -461,11 +462,13 @@ func TestRPCMaintenanceAdmissionAndAutonomy(t *testing.T) {
 		t.Fatal("supervisor entered during maintenance", err)
 	}
 	lease.Close()
-	f.cfg.Autonomy.Level = 0
-	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", id}, "worker", true, 0, io.Discard); !errors.Is(err, errNotAutonomous) {
+	if err := tripBreaker(id, "repeated maintenance failures", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", id}, "worker", true, 0, io.Discard); !errors.Is(err, errBreaker) {
 		t.Fatal("ungated retention", err)
 	}
-	if err := rpcMaintenanceCmd(f.cfg, []string{"cleanup", id}, "worker", true, 0, io.Discard); !errors.Is(err, errNotAutonomous) {
+	if err := rpcMaintenanceCmd(f.cfg, []string{"cleanup", id}, "worker", true, 0, io.Discard); !errors.Is(err, errBreaker) {
 		t.Fatal("ungated cleanup", err)
 	}
 	if maintenanceRead(t, log) != before {
@@ -474,7 +477,7 @@ func TestRPCMaintenanceAdmissionAndAutonomy(t *testing.T) {
 	if _, err := os.Stat(rpcCleanupPath(id)); !os.IsNotExist(err) {
 		t.Fatal("denied gate wrote cleanup intent", err)
 	}
-	// Dry runs remain available below the mutation gate.
+	// Dry runs remain available while the task is paused.
 	if err := rpcMaintenanceCmd(f.cfg, []string{"retain", id}, "worker", false, 0, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +588,6 @@ func TestRPCMaintenanceRevalidationAndPublicationFailure(t *testing.T) {
 
 func TestRPCMaintenanceAuditOnlyAppliedChanges(t *testing.T) {
 	f := maintenanceFixture(t)
-	f.cfg.Autonomy.Level, f.cfg.Autonomy.Max = 3, 3
 	bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
 	maintenanceWrite(t, filepath.Join(bin, "tasks-stub"), "#!/bin/sh\ncase \"$1\" in\n show) printf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"closed\"}]';;\n note) printf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/fixture-notes\";;\n *) exit 1;;\nesac\n")
 	notes := filepath.Join(stateDir(), "fixture-notes")

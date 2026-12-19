@@ -11,7 +11,7 @@
   // the desk daemon quotes it for the model, see desk_chat_model.js.
   //
   // The chat can only send messages. It never answers a decision, approves a
-  // plan or changes autonomy; those go through their own signed routes.
+  // plan; those go through their own signed routes.
   //
   // `/parallel <message>`, Alt+Enter or "Run alongside" sends a message to a
   // parallel lane of its own, which starts at once beside the desk's current

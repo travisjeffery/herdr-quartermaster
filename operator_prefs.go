@@ -178,8 +178,10 @@ func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error)
 	if err := cfg.validateTracker(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
-	cfg.Autonomy.migrate(md.IsDefined("autonomy", "level"))
-	if err := cfg.Autonomy.validate(); err != nil {
+	if err := retiredConfigError(&md); err != nil {
+		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
+	}
+	if err := cfg.Targets.validate(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
 	cfg.Repo, cfg.TasksDir = expandHome(cfg.Repo), expandHome(cfg.TasksDir)
@@ -220,7 +222,7 @@ func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error)
 	if err := cfg.validateTap(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
-	if err := cfg.Gates.validate(); err != nil {
+	if err := cfg.Targets.validate(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
 	if err := cfg.validateDesktop(); err != nil {

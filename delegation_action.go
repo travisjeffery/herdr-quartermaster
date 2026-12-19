@@ -116,7 +116,7 @@ func deskActionCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writ
 
 // One authenticated grant is for one immutable delegation. Current must
 // independently resolve the target, head, acting identity and policy, including
-// skill and autonomy gates. Approve must condition the write on that same
+// skill and stop lines. Approve must condition the write on that same
 // snapshot and return positive evidence of exactly that review. There is no
 // such authenticated review adapter today; only offline tests supply one.
 type reviewBinding struct {

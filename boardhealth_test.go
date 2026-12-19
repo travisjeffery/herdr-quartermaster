@@ -183,22 +183,14 @@ func TestBoardHealthRouter(t *testing.T) {
 	})
 }
 
-func TestBoardHealthLeaseCountdowns(t *testing.T) {
+func TestBoardHealthBreakers(t *testing.T) {
 	now := healthNow
 	in := healthInputs(now)
-	in.leases = []LeaseClock{
-		makeLeaseClock("", autonomyLease{Level: 7, Until: now.Add(time.Hour)}, now),
-		makeLeaseClock("b-1", autonomyLease{Level: 8, Until: now.Add(90 * time.Minute)}, now),
-		makeLeaseClock("", autonomyLease{Level: 9, Until: now.Add(-time.Minute)}, now),
-	}
+	in.breakers = []string{"b-1"}
 	h := buildBoardHealth(rpcDelegatedConfig(), in, now)
-	if len(h.Leases) != 1 || h.Leases[0].Level != 8 {
-		t.Fatalf("leases = %+v", h.Leases)
-	}
-	if main, _ := h.stripLines(); !strings.Contains(main, "L8 1h30m left b-1") {
+	if main, _ := h.stripLines(); !strings.Contains(main, "paused by a circuit breaker: b-1") {
 		t.Fatalf("strip = %q", main)
 	}
-	// A lease alone never badges the desk row.
 	if h.badge() != "" {
 		t.Fatalf("badge = %q", h.badge())
 	}
@@ -426,8 +418,8 @@ func TestBoardHealthStripAndActions(t *testing.T) {
 			Delegation: Delegation{ID: "dlg-example", Task: "bk-1", State: DelegationParked},
 			Reason:     "stalled: no progress for 9m", Flipped: true,
 		}},
-		Router: routerHealth{Applicable: true, Stale: true, Warnings: []string{"claude quota stale"}},
-		Leases: []LeaseClock{makeLeaseClock("", autonomyLease{Level: 8, Until: t0.Add(90 * time.Minute)}, t0)},
+		Router:   routerHealth{Applicable: true, Stale: true, Warnings: []string{"claude quota stale"}},
+		Breakers: []string{"bk-1"},
 	}
 	m := newBoard(Config{}, env, boardData{Tasks: f.tasks, TasksAt: t0, Health: health}, func() time.Time { return t0 })
 
@@ -435,7 +427,7 @@ func TestBoardHealthStripAndActions(t *testing.T) {
 	screen := strings.Join(lines, "\n")
 	for _, want := range []string{
 		"Layer 2 errored · provider/model-x", "1 stalled", "router stale",
-		"L8 1h30m left", "last error: pi exited on its own",
+		"paused by a circuit breaker: bk-1", "last error: pi exited on its own",
 		"dlg-example (bk-1) stalled: no progress for 9m", "claude quota stale",
 	} {
 		if !strings.Contains(screen, want) {

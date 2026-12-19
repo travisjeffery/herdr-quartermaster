@@ -147,7 +147,6 @@ func demoBoard(t *testing.T) *board {
 		GHSeconds:      60,
 		Tracker:        trackerLinear,
 		LinearPrefixes: []string{"APP"},
-		Autonomy:       AutonomyConfig{Level: 5, Max: maxStanding},
 	}
 	m := newBoard(cfg, env, data, func() time.Time { return demoAt })
 	m.agentsAt, m.localAt, m.tasksTried = demoAt, demoAt, demoAt
@@ -225,7 +224,6 @@ func demoData() (threads []Thread, next, ready []Task, st TickerState) {
 		"1. Per API key (100 req/min, anonymous calls share one bucket)",
 		"2. Per client IP (60 req/min)",
 		"3. Both, whichever trips first",
-		"CLASS: 2 — API behavior on this PR",
 	}, "\n")
 	draft := demoPR(50, "APP-14: Add rate limiting to the API", "OPEN")
 	draft.IsDraft = true

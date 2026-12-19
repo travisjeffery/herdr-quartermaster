@@ -102,7 +102,7 @@ func TestBacklogPlanFormAndResult(t *testing.T) {
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 	b := Task{ID: "task-plan", Status: StatusNeedsMe, Title: "Apply checked change"}
 	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Task: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
-		{At: now.Add(-time.Minute), Kind: planNeedsMe, Class: 8, Why: "waiting"},
+		{At: now.Add(-time.Minute), Kind: planNeedsMe, Class: -1, Level: -1, Why: "stops for the operator: production delete"},
 	}, now)
 	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Task, error) { return b, nil }}, &tapInboxEnv{
 		active: func() ([]Task, error) { return []Task{b}, nil },
@@ -142,7 +142,7 @@ func TestBacklogCatchupClearPersistsWebCursor(t *testing.T) {
 	}
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	work := Task{ID: "t-work", Title: "Migrate", Status: StatusInProgress, Notes: "AUTO: [worker L6 C2] pushed branch", UpdatedAt: now.Add(-time.Minute)}
+	work := Task{ID: "t-work", Title: "Migrate", Status: StatusInProgress, Notes: "AUTO: [worker] pushed branch", UpdatedAt: now.Add(-time.Minute)}
 	s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{
 		active: func() ([]Task, error) { return []Task{work}, nil }, agents: func() ([]Agent, error) { return []Agent{{Name: "t-work", Status: "working"}}, nil },
 		loadState: func() TickerState { return TickerState{} }, loadSnooze: func() SnoozeState { return SnoozeState{} },
@@ -174,7 +174,7 @@ func TestCatchupFromThreadsAtUsesCursorAndGroups(t *testing.T) {
 	prevAt := t0.Add(-2 * time.Hour)
 	notes := "QUESTION: Roll out now? Recommendation: 1\nOPTIONS:\n1. Ship\n2. Wait\nCLASS: 8 — prod"
 	waiting := Thread{Task: Task{ID: "t-decide", Title: "Roll out", Status: StatusNeedsMe, Notes: notes, Priority: 1, UpdatedAt: t0.Add(-time.Hour)}}.derive()
-	working := Thread{Task: Task{ID: "t-work", Title: "Migrate", Status: StatusInProgress, Notes: "AUTO: [worker L6 C2] pushed branch", Priority: 1, UpdatedAt: t0.Add(-time.Minute)}, Agent: &Agent{Name: "t-work", Status: "working"}}.derive()
+	working := Thread{Task: Task{ID: "t-work", Title: "Migrate", Status: StatusInProgress, Notes: "AUTO: [worker] pushed branch", Priority: 1, UpdatedAt: t0.Add(-time.Minute)}, Agent: &Agent{Name: "t-work", Status: "working"}}.derive()
 	closed := []Task{{ID: "t-done", Title: "Shipped work", Status: StatusClosed, ClosedAt: t0.Add(-30 * time.Minute), CloseReason: "merged"}}
 	prev := digestState{At: prevAt, Tasks: map[string]Section{"t-work": SecInProgress}, PRs: map[string]DigestPR{}, Auto: map[string]int{"t-work": 0}}
 
@@ -228,7 +228,7 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 			FreeText: &inboxFreeTextLink{Path: "/tap/free", MaxChars: tapMaxFreeTextRunes},
 			Details:  "checks are green",
 		}},
-		Plans: []inboxPlan{{Task: "t-plan", Digest: "abc123", ShortDigest: "abc123", Title: "Apply prod change", ApprovePath: "/desk/plan/abc123", Class: 8, Why: "waiting for approval"}},
+		Plans: []inboxPlan{{Task: "t-plan", Digest: "abc123", ShortDigest: "abc123", Title: "Apply prod change", ApprovePath: "/desk/plan/abc123", Stop: "production delete", Why: "waiting for approval"}},
 	}
 	enrichCatchupBacklog(&snap, "lin-test")
 	byTask := map[string]CatchupAction{}
@@ -265,9 +265,9 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 
 func TestEnrichCatchupBacklogAddsReadyPRsAndResultsWithoutDisplacingDecisions(t *testing.T) {
 	snap := inboxSnapshot{
-		Catchup: &Catchup{Actions: []CatchupAction{{Task: "t-decide", Kind: "decide", Class: 3, Question: "Ship?"}}},
+		Catchup: &Catchup{Actions: []CatchupAction{{Task: "t-decide", Kind: "decide", Question: "Ship?"}}},
 		ReadyToMerge: []inboxReadyPR{
-			{Task: "t-ready", PRNumber: 42, PRTitle: "Add inbox", PRURL: "https://github.com/o/r/pull/42", ShortSHA: "abc1234", ChecksSummary: "checks green", ReviewState: "approved", MergeClass: 4},
+			{Task: "t-ready", PRNumber: 42, PRTitle: "Add inbox", PRURL: "https://github.com/o/r/pull/42", ShortSHA: "abc1234", ChecksSummary: "checks green", ReviewState: "approved"},
 			{Task: "t-decide", PRNumber: 7},
 		},
 		HandoffResults: []inboxHandoffResult{{ID: "dlg-1", State: "completed", Task: "t-dlg", Title: "Port the tests", Summary: "All green"}},
@@ -284,7 +284,7 @@ func TestEnrichCatchupBacklogAddsReadyPRsAndResultsWithoutDisplacingDecisions(t 
 		t.Errorf("decision displaced by its ready PR: %+v", d)
 	}
 	m := byKind["merge"]
-	if m.Task != "t-ready" || m.PRNumber != 42 || m.PRURL == "" || m.Class != 4 || m.Evidence != "head abc1234 · checks green · approved" {
+	if m.Task != "t-ready" || m.PRNumber != 42 || m.PRURL == "" || m.Evidence != "head abc1234 · checks green · approved" {
 		t.Errorf("merge action = %+v", m)
 	}
 	r := byKind["result"]

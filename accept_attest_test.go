@@ -16,7 +16,7 @@ import (
 // handed to the coordinator, which closes it on its own evidence.
 
 func coordinatorModeConfig() Config {
-	cfg := strictGateConfig()
+	cfg := defaultConfig()
 	cfg.Verifier.OnUnverifiable = onUnverifiableCoordinator
 	return cfg
 }
@@ -100,7 +100,7 @@ func TestOnUnverifiableConfig(t *testing.T) {
 // An explicit "operator" is the default: the operator gets the close, as
 // before, and nothing is handed to the coordinator.
 func TestOnUnverifiableOperatorEscalatesAsBefore(t *testing.T) {
-	cfg := strictGateConfig()
+	cfg := defaultConfig()
 	cfg.Verifier.OnUnverifiable = onUnverifiableOperator
 	f := &fakeClose{task: attestTask(), outs: []string{blockedTwoOut}}
 	if err := closeTask(cfg, f.env(), f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
@@ -259,7 +259,7 @@ func TestAttestedCloseAccepted(t *testing.T) {
 		}
 	}
 	autoNote := f.notes[2]
-	if autoNote != "AUTO: [coordinator L4 C3] closed backend-ab12 on attestation — 2 criteria the verifier could not check" || !isAttestedCloseNote(autoNote) {
+	if autoNote != "AUTO: [coordinator] closed backend-ab12 on attestation — 2 criteria the verifier could not check" || !isAttestedCloseNote(autoNote) {
 		t.Fatalf("AUTO note: %q", autoNote)
 	}
 	last := f.journal[len(f.journal)-1]
@@ -392,11 +392,11 @@ func TestAttestedCloseRefusals(t *testing.T) {
 			},
 			want: "no verifier run on record",
 		},
-		"the dial below 3": {
+		"a tripped breaker": {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, _ *func(string) string, _ *[]byte) {
 				f.denied = true
 			},
-			is: errNotAutonomous,
+			is: errBreaker,
 		},
 		"the task needs_me": {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, _ *func(string) string, _ *[]byte) {
@@ -436,37 +436,27 @@ func TestAttestedCloseRefusals(t *testing.T) {
 	}
 }
 
-// The dial check is the real one: a level below 3, and autonomy off, refuse.
-func TestAttestedCloseUsesTheDial(t *testing.T) {
+// The breaker check is the real one, and dial-era labels mean nothing.
+func TestAttestedCloseBreaker(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := coordinatorModeConfig()
 	live := func(b Task, by string) (string, error) { return cfg.enforce(b, "close", by) }
-
 	f := handOff(t)
-	f.task.Labels = append(f.task.Labels, "autonomy:2")
+	f.task.Labels = append(f.task.Labels, "autonomy:2", "supervised")
 	env := f.env()
 	env.enforce = live
+	if err := tripBreaker(f.task.ID, "loop", time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	err := attestedClose(cfg, env, noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
-	if !errors.Is(err, errAttestRefused) || !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 3") || f.closed != "" {
-		t.Fatalf("level 2: %v closed=%q", err, f.closed)
+	if !errors.Is(err, errAttestRefused) || !errors.Is(err, errBreaker) || f.closed != "" {
+		t.Fatalf("tripped: %v closed=%q", err, f.closed)
 	}
-
-	f = handOff(t)
-	f.task.Labels = append(f.task.Labels, "autonomy:7")
-	env = f.env()
-	env.enforce = live
-	if err := os.WriteFile(autonomyStopPath(), nil, 0o644); err != nil {
+	if err := saveBreakers(map[string]autonomyBreaker{}); err != nil {
 		t.Fatal(err)
 	}
-	err = attestedClose(cfg, env, noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
-	if !errors.Is(err, errAttestRefused) || !strings.Contains(err.Error(), "autonomy is off") || f.closed != "" {
-		t.Fatalf("autonomy off: %v closed=%q", err, f.closed)
-	}
-	if err := os.Remove(autonomyStopPath()); err != nil {
-		t.Fatal(err)
-	}
-	if err := attestedClose(cfg, env, noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); err != nil || f.closed == "" || !hasNote(f.notes, "AUTO: [coordinator L7 C3] closed backend-ab12 on attestation") {
-		t.Fatalf("autonomy back on at 7: %v closed=%q notes=%q", err, f.closed, f.notes)
+	if err := attestedClose(cfg, env, noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); err != nil || f.closed == "" || !hasNote(f.notes, "AUTO: [coordinator] closed backend-ab12 on attestation") {
+		t.Fatalf("reset: %v closed=%q notes=%q", err, f.closed, f.notes)
 	}
 }
 
@@ -547,12 +537,12 @@ func TestHandOffGuardBindsTheCheckedDescription(t *testing.T) {
 }
 
 func TestAttestedCloseIsItsOwnKind(t *testing.T) {
-	attested := autoStep{Task: "backend-ab12", Note: "AUTO: [coordinator L4 C3] closed backend-ab12 on attestation — 2 criteria the verifier could not check"}
-	other := autoStep{Task: "backend-ab12", Note: "AUTO: [coordinator L4 C3] close — shipped"}
-	want := "backend-ab12 C3 closed on attestation by coordinator: 2 criteria the verifier could not check"
+	attested := autoStep{Task: "backend-ab12", Note: "AUTO: [coordinator] closed backend-ab12 on attestation — 2 criteria the verifier could not check"}
+	other := autoStep{Task: "backend-ab12", Note: "AUTO: [coordinator] close — shipped"}
+	want := "backend-ab12 closed on attestation by coordinator: 2 criteria the verifier could not check"
 
 	lines := autoLines([]autoStep{other, attested})
-	if !slices.Contains(lines, want) || !slices.Contains(lines, "backend-ab12: 1 step(s) at class 3 or below") {
+	if !slices.Contains(lines, want) || !slices.Contains(lines, "backend-ab12: close — shipped") {
 		t.Fatalf("autoLines: %q", lines)
 	}
 	if isAttestedCloseNote(other.Note) || isAttestedCloseNote("closed backend-ab12 on attestation") {

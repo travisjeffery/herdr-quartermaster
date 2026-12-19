@@ -1,10 +1,12 @@
 package main
 
-import "fmt"
-
-// The one rule for whether a needs_me question may be answered by someone
-// other than the operator — a coordinator — within the autonomy dial. The
-// delegated desk uses it to decide which questions are the operator's alone.
+// The one rule for whether a needs_me question may be answered without the
+// operator — by the coordinator, or by a decision deadline taking the
+// worker's recommendation. It is a short list of refusals, not a permission
+// calculation: a RUN: command, an unstructured question, a passkey card, a
+// CRITICAL: line, a stop line, no recommendation, or a tripped circuit
+// breaker. Everything else is routine, and the answerer still has to judge
+// the evidence for itself.
 
 const (
 	needsMeGateRunCommand       = "run_command"
@@ -12,27 +14,23 @@ const (
 	needsMeGateCritical         = "critical"
 	needsMeGatePasskey          = "passkey_required"
 	needsMeGateNoRecommendation = "no_recommendation"
-	needsMeGateNoClass          = "no_class"
-	needsMeGateAboveMaxClass    = "above_max_class"
-	needsMeGateAboveLevel       = "above_level"
+	needsMeGateStopLine         = "stop_line"
+	needsMeGateBreaker          = "circuit_breaker"
 )
 
-// needsMeGate is a question that passed: structured, not critical, with a
-// recommendation, and a CLASS within maxClass and the task's level.
+// needsMeGate is a question that passed.
 type needsMeGate struct {
 	Question NeedsMeQuestion
 	Rec      int
-	Level    int
-	MaxClass int
 }
 
-// evaluateNeedsMeGate checks b's live question, in this order: an unanswered
-// RUN: command, no structured QUESTION/OPTIONS block, a CRITICAL: line, no
-// recommendation, no CLASS line, a class above maxClass, a class above b's
-// effective level. A question that fails returns nil, the failed check's
-// reason (needsMeGate*) and a detail such as "C6 > max 5". The caller decides
-// that b is needs_me at all.
-func evaluateNeedsMeGate(cfg Config, b Task, maxClass int) (*needsMeGate, string, string) {
+// evaluateNeedsMeGate checks b's live question. A question that fails
+// returns nil, the failed check's reason (needsMeGate*) and a detail in
+// plain words, such as the stop line it crosses. The stop-line check reads
+// the worker's STOP: marker and the conservative text screen, so a deadline
+// never auto-takes a recommendation on a question that merely forgot the
+// marker.
+func evaluateNeedsMeGate(b Task) (*needsMeGate, string, string) {
 	if hasPendingRun(b.Notes) {
 		return nil, needsMeGateRunCommand, ""
 	}
@@ -44,21 +42,17 @@ func evaluateNeedsMeGate(cfg Config, b Task, maxClass int) (*needsMeGate, string
 		return nil, needsMeGatePasskey, errCardPasskeyRequired.Error()
 	}
 	if q.isCritical() {
-		return nil, needsMeGateCritical, ""
+		return nil, needsMeGateCritical, q.declaredStop()
+	}
+	if stop := q.stopReason(); stop != "" {
+		return nil, needsMeGateStopLine, stop
 	}
 	rec := q.recommendation()
 	if rec == nil {
 		return nil, needsMeGateNoRecommendation, ""
 	}
-	if q.ClassN < 0 {
-		return nil, needsMeGateNoClass, ""
+	if br, tripped := breakerFor(b.ID); tripped {
+		return nil, needsMeGateBreaker, br.Reason
 	}
-	if q.ClassN > maxClass {
-		return nil, needsMeGateAboveMaxClass, fmt.Sprintf("C%d > max %d", q.ClassN, maxClass)
-	}
-	lvl, _ := cfg.taskLevel(b, autonomyStopped())
-	if q.ClassN > lvl {
-		return nil, needsMeGateAboveLevel, fmt.Sprintf("C%d > L%d", q.ClassN, lvl)
-	}
-	return &needsMeGate{Question: q, Rec: *rec, Level: lvl, MaxClass: maxClass}, "", ""
+	return &needsMeGate{Question: q, Rec: *rec}, "", ""
 }

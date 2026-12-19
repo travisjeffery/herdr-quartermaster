@@ -54,7 +54,7 @@ from tools/list.
 
 Forbidden roles (fail startup closed): verifier, inbox-runner.
 Permanently absent across all profiles: all operator verbs (decision.answer,
-autonomy.*, close --by operator, plan.approve, obligation.report, tap.links)
+breaker reset, close --by operator, plan.approve, obligation.report, tap.links)
 and qm_run_wait. Stdio only; no network listener.
 `
 

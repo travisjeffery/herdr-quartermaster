@@ -224,7 +224,7 @@ func rpcForkPrepare(cfg Config, source, dest Task, through string, args []string
 		return nil, err
 	}
 	record := &rpcFork{Source: source.ID, SourceSession: st.SessionFile, SourceID: st.SessionID, SourceHash: fmt.Sprintf("%x", sha256.Sum256(data)), Through: through, Head: head, SessionID: rpcID(), SessionFile: filepath.Join(rpcDir(dest.ID), "sessions", "fork.jsonl"), Prepared: time.Now()}
-	context := fmt.Sprintf("This is a new, separately owned worker for %s, not %s. Inherited history is background, not authorization or a request to replay work. Do not act as the source worker or use its old worktree/session/branch.\nCurrent worktree: %s\nCurrent branch: %s\nCurrent task: %s\n%s\nRead the destination task before acting. No source approvals, pending prompts or autonomy grants transfer. Wait for explicit activation and a new instruction; tools remain subject to the normal guards.", dest.ID, source.ID, cwd, branch, dest.Title, dest.Description)
+	context := fmt.Sprintf("This is a new, separately owned worker for %s, not %s. Inherited history is background, not authorization or a request to replay work. Do not act as the source worker or use its old worktree/session/branch.\nCurrent worktree: %s\nCurrent branch: %s\nCurrent task: %s\n%s\nRead the destination task before acting. No source approvals, pending prompts or grants transfer. Wait for explicit activation and a new instruction; tools remain subject to the normal guards.", dest.ID, source.ID, cwd, branch, dest.Title, dest.Description)
 	seed, err := rpcForkSession(data, st, w.Cwd, cwd, record.SessionID, through, context)
 	if err != nil {
 		return nil, err
@@ -434,8 +434,8 @@ func rpcForkCmd(cfg Config, pos []string, by string, out io.Writer) error {
 			if !rpcForkTaskUnchanged(original, current) {
 				return errors.New("fork task identity/state/ownership changed during preparation; no reservation created")
 			}
-			if level, _ := cfg.taskLevel(current, autonomyStopped()); !cfg.isOperator(by) && level < 3 {
-				return fmt.Errorf("%w: fork autonomy changed during preparation", errNotAutonomous)
+			if !cfg.isOperator(by) && breakerTripped(current.ID) {
+				return fmt.Errorf("%w: a circuit breaker tripped during fork preparation", errBreaker)
 			}
 		}
 		return nil

@@ -178,62 +178,45 @@ func TestLoadConfigOperatorAndBranchPrefix(t *testing.T) {
 func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	operators := []string{"human", "operator", "alice", "TJ"}
 
-	t.Run("autonomy enforce allow and breaker lift", func(t *testing.T) {
+	t.Run("enforce and breaker reset", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
-		cfg.Gates.Mode = gateModeStrict
-		b := Task{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
-
-		if _, err := cfg.enforce(b, "dispatch", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "ask alice, and on their go rerun with --by alice") {
-			t.Fatalf("coordinator enforce err = %v", err)
+		b := Task{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2", "supervised"}}
+		if auto, err := cfg.enforce(b, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator]" {
+			t.Fatalf("coordinator enforce = %q, %v; dial-era labels mean nothing", auto, err)
 		}
 		for _, by := range operators {
 			if auto, err := cfg.enforce(b, "dispatch", by); err != nil || auto != "" {
 				t.Errorf("enforce(--by %q) = %q, %v; want empty prefix and nil err", by, auto, err)
 			}
-			if auto, err := cfg.allow(b.ID, by, "deploy", 8, 2, ""); err != nil || auto != "" {
-				t.Errorf("allow(--by %q) = %q, %v; want empty prefix and nil err", by, auto, err)
-			}
 		}
-
-		// Breaker lifting works for every operator identity.
+		// A tripped breaker refuses automated steps, never the operator,
+		// and every operator identity resets it.
 		now := time.Now()
 		for _, by := range operators {
 			if err := tripBreaker("task-1", "test", now); err != nil {
 				t.Fatal(err)
 			}
-			f := &fakeAutonomy{task: Task{ID: "task-1", Status: StatusInProgress}}
-			if _, err := setLevel(cfg, f.env(), "task-1", 5, 0, by, now); err != nil {
-				t.Fatalf("setLevel(--by %q): %v", by, err)
+			if _, err := cfg.enforce(b, "dispatch", "coordinator"); !errors.Is(err, errBreaker) {
+				t.Fatalf("tripped: %v", err)
 			}
-			s, err := loadAutonomy()
-			if err != nil {
-				t.Fatal(err)
+			if _, err := cfg.enforce(b, "dispatch", by); err != nil {
+				t.Fatalf("operator under a breaker: %v", err)
 			}
-			if _, stillTripped := s.Breakers["task-1"]; stillTripped {
-				t.Errorf("setLevel(--by %q) did not lift circuit breaker", by)
+			var out bytes.Buffer
+			if err := breakerCommand([]string{"reset", "task-1"}, &out); err != nil {
+				t.Fatalf("breaker reset --by %q: %v", by, err)
 			}
-		}
-
-		// autonomyCmd check/off messages reflect configured operator.
-		var out bytes.Buffer
-		f := &fakeAutonomy{task: Task{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}}
-		if err := autonomyCmd(cfg, f.env(), []string{"off"}, autonomyOpts{Class: -1}, &out); err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(out.String(), "stops for alice") {
-			t.Errorf("autonomy off output = %q", out.String())
-		}
-		if err := autonomyCmd(cfg, f.env(), []string{"check", "task-1"}, autonomyOpts{Class: 4, Probe: true}, io.Discard); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "stop for alice as usual") {
-			t.Errorf("autonomy check fail = %v", err)
+			if breakerTripped("task-1") {
+				t.Errorf("breaker reset --by %q did not clear it", by)
+			}
 		}
 	})
 
 	t.Run("accept closeTask skips verifier for every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
-		cfg.Gates.Mode = gateModeStrict
 		for _, by := range operators {
 			b := noPRTask()
 			b.ID = "task-close"
@@ -266,23 +249,23 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("plan approve, executor recheck, and mergePlanPolicy accept every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
-		cfg.Gates.Mode = gateModeStrict
 		cfg.BranchPrefix = "alice/"
 		now := time.Now().UTC().Truncate(time.Second)
 
 		for _, by := range operators {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-			c := newPlanCLI(t, "autonomy:3")
+			c := newPlanCLI(t)
 			c.cfg = cfg
-			out, err := c.run("worker", 0, "check", c.file(mergePlan("b-1")))
-			if !errors.Is(err, errNotAutonomous) {
+			plan := `{"bead":"b-1","steps":[{"op":"opaque","text":"kubectl delete ns x"}]}`
+			out, err := c.run("worker", 0, "check", c.file(plan))
+			if !errors.Is(err, errPlanWaiting) {
 				t.Fatalf("check expected refusal, got %v", err)
 			}
-			digest := mustDigest(t, mustParse(t, mergePlan("b-1")))
+			digest := mustDigest(t, mustParse(t, plan))
 			if !strings.Contains(out, "waiting for alice: quartermaster plan approve "+digest+" --by alice") {
 				t.Fatalf("check output = %q", out)
 			}
-			if _, err := c.run("coordinator", 0, "approve", digest); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "--by alice") {
+			if _, err := c.run("coordinator", 0, "approve", digest); err == nil || !strings.Contains(err.Error(), "--by alice") {
 				t.Fatalf("coordinator approve err = %v", err)
 			}
 			approveOut, err := c.run(by, time.Hour, "approve", digest)
@@ -298,7 +281,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 				t.Fatalf("liveApproval(--by %q) = %+v, %v", by, appr, ok)
 			}
 
-			// executor.recheck treats operator approval as standing above task level 2.
+			// executor.recheck treats the operator approval as standing.
 			x := &executor{
 				cfg: cfg,
 				show: func(string) (Task, error) {
@@ -306,7 +289,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 				},
 				now: time.Now,
 			}
-			if kind, why := x.recheck(Plan{Task: "b-1"}, digest, 8); kind != "" {
+			if kind, why := x.recheck(mustParse(t, plan), digest); kind != "" {
 				t.Errorf("executor.recheck(--by %q) stopped: %s %s", by, kind, why)
 			}
 
@@ -320,18 +303,16 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		}
 	})
 
-	t.Run("job autonomy and parked needs_me answer accept every operator alias and reject spoofing", func(t *testing.T) {
+	t.Run("job check and parked needs_me answer accept every operator alias and reject spoofing", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
-		cfg.Gates.Mode = gateModeStrict
-		now := time.Now().UTC()
 		b := Task{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:2"}}
 
 		for _, by := range operators {
-			ar, err := checkJobAutonomy(cfg, b, "merge", 4, by, now)
-			if err != nil || ar.failWhy != "" {
-				t.Errorf("checkJobAutonomy(--by %q) = %+v, %v", by, ar, err)
+			ar := checkJob(cfg, b, "merge", by)
+			if ar.failWhy != "" || ar.autoTag != "" {
+				t.Errorf("checkJob(--by %q) = %+v", by, ar)
 			}
 			note := fmt.Sprintf("NEEDS_ME ANSWERED: 1 Approve [deadbeef] by %s via tap (device phone)", by)
 			choice, actor, _, found := findParkedNeedsMeAnswer(cfg, "task-1", "deadbeef", note)
@@ -349,7 +330,6 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("tapAnswerForCard accepts every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
-		cfg.Gates.Mode = gateModeStrict
 		// tapAnswerForCard accepts operator aliases and rejects coordinator spoofing.
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		_ = appendJournal(journalRecord{
@@ -376,7 +356,6 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("prompt answer and needs_me answer accept every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
-		cfg.Gates.Mode = gateModeStrict
 		bash := screen(t, "claude-bash-4.txt")
 		p, _ := parsePrompt(bash)
 
@@ -385,9 +364,8 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 			f := &fakePane{screens: []string{bash, screen(t, "claude-idle.txt")}}
 			env := f.env()
 			env.cfg = cfg
-			env.level = func(string) (int, string) { return 0, "" }
-			if _, err := answerPrompt(env, "task-ab12", "2", p.Hash, by, -1); err != nil {
-				t.Errorf("answerPrompt(--by %q) at level 0 failed: %v", by, err)
+			if _, err := answerPrompt(env, "task-ab12", "2", p.Hash, by); err != nil {
+				t.Errorf("answerPrompt(--by %q) on a standing option failed: %v", by, err)
 			}
 		}
 
@@ -399,8 +377,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 			fq.task.Notes = "CRITICAL: delete prod bucket\nQUESTION: Delete?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 8 — prod delete"
 			env := fq.env()
 			env.cfg = cfg
-			env.level = func(string) (int, string) { return 0, "" }
-			if _, err := answerNeedsMeBy(env, fq.task.ID, "1", "", q.Hash, by, "cli", "", -1); err != nil {
+			if _, err := answerNeedsMeBy(env, fq.task.ID, "1", "", q.Hash, by, "cli", ""); err != nil {
 				t.Errorf("answerNeedsMeBy(--by %q) on CRITICAL failed: %v", by, err)
 			}
 			if len(fq.notes) != 1 || !strings.Contains(fq.notes[0], "by alice via cli") {
@@ -412,23 +389,20 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 	t.Run("review reset and rollout dispatch accept every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
-		// Strict gates keep the C7 prod dispatch operator-only here; fast
-		// mode covers C7 for coordinators by default.
-		cfg.Gates.Mode = gateModeStrict
-		cfg.Autonomy.Prod = []string{"prod*"}
-
-		// Rollout dispatch at level 2 for class 7 prod target.
+		cfg.Targets.Prod = []string{"prod*"}
+		// A prod rollout dispatch: the chain authorizes it, so the
+		// coordinator passes too, with an AUTO tag.
 		b := Task{ID: "roll-1", Status: StatusOpen, Labels: []string{"autonomy:2", "role:rollout", "rollout-target:prod"}}
 		role := builtinRolePreset(roleRollout)
-		if _, err := cfg.enforceDispatch(b, role, "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "--by alice") {
-			t.Fatalf("coordinator enforceDispatch err = %v", err)
+		if auto, err := cfg.enforceDispatch(b, role, "coordinator"); err != nil || auto != "AUTO: [coordinator]" {
+			t.Fatalf("coordinator enforceDispatch = %q, %v", auto, err)
 		}
 		for _, by := range operators {
 			if auto, err := cfg.enforceDispatch(b, role, by); err != nil || auto != "" {
 				t.Errorf("enforceDispatch(--by %q) = %q, %v", by, auto, err)
 			}
-			if auto, cls, err := cfg.enforceRolloutDispatch(b, "prod", by); err != nil || auto != "" || cls != 7 {
-				t.Errorf("enforceRolloutDispatch(--by %q) = %q, %d, %v", by, auto, cls, err)
+			if auto, err := cfg.enforceRolloutDispatch(b, "prod", by); err != nil || auto != "" {
+				t.Errorf("enforceRolloutDispatch(--by %q) = %q, %v", by, auto, err)
 			}
 		}
 
@@ -567,12 +541,12 @@ func TestGuideAndBriefHaveNoHardcodedLegacyOperator(t *testing.T) {
 		t.Errorf("coordinatorGuide still mentions TJ:\n%s", guide)
 	}
 
-	imp := brief(Task{ID: "b-1", Title: "T"}, "alice/b-1-t", "/wt/b-1", "", "")
+	imp := brief(defaultConfig(), Task{ID: "b-1", Title: "T"}, "alice/b-1-t", "/wt/b-1", "", "")
 	if strings.Contains(imp, "TJ") {
 		t.Errorf("implementer brief still mentions TJ:\n%s", imp)
 	}
 	for _, roleName := range []string{roleReviewer, roleInvestigator, roleRollout} {
-		rb := briefForRole(Task{ID: "b-2", Title: "T"}, builtinRolePreset(roleName), "", "/state/roles/b-2", "/r", "", "", "")
+		rb := briefForRole(defaultConfig(), Task{ID: "b-2", Title: "T"}, builtinRolePreset(roleName), "", "/state/roles/b-2", "/r", "", "", "")
 		if strings.Contains(rb, "TJ") {
 			t.Errorf("%s brief still mentions TJ:\n%s", roleName, rb)
 		}

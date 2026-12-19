@@ -246,8 +246,10 @@ func (m *board) titleLine() string {
 				parts = append(parts, "RUN command")
 			default:
 				parts = append(parts, "needs_me")
-				if m.ans.question != nil && m.ans.question.ClassN >= 0 {
-					parts = append(parts, fmt.Sprintf("C%d", m.ans.question.ClassN))
+				if m.ans.question != nil {
+					if why := m.ans.question.stopReason(); why != "" {
+						parts = append(parts, "stop line: "+why)
+					}
 				}
 			}
 			if m.ans.loading {
@@ -639,7 +641,7 @@ func helpLinesFor(v boardView) []string {
 		"  esc q     close pane, clear filter/marks, or quit",
 		"  r         refresh now    T    tidy view     E     live events / inbox view",
 		"  H         health: Layer 2 state, model and last error, stalled delegations,",
-		"            router quota and L8/L9 leases (R restart, n re-nudge stalled)",
+		"            router quota and paused circuit breakers (R restart, n re-nudge stalled)",
 		"",
 		"  ↵         view native RPC history; otherwise focus/start (confirms; r picks role)",
 		"  V         read-only native history (including parked/stopped workers)",
@@ -650,8 +652,7 @@ func helpLinesFor(v boardView) []string {
 		"  f         follow ★ recommendation           z   snooze task (2h/4h/1d/3d/1w)",
 		"  n         toggle next (single or marked)    S   set status         P  priority",
 		"  N         create top-level task (repo/role) +   create child task  @  ask coord",
-		"  U 0-9     autonomy level: U cycles 2 4 7, a digit sets it (confirms; 8 and 9",
-		"            ask how long); the worker is told when idle. L4 on a row is its level",
+		"  1-9       answer the question shown on the selected task",
 		"  C         close --by human (single/marked)  d   resolve worktree (never --force)",
 		"  o l       open PR / Linear (OSC 52 over SSH) y p copy id / RUN command (OSC 52)",
 		"",

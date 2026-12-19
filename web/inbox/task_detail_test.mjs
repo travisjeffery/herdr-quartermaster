@@ -8,7 +8,6 @@ import vm from 'node:vm';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const markdownSource = fs.readFileSync(path.join(__dirname, 'markdown.js'), 'utf8');
 const taskLinksSource = fs.readFileSync(path.join(__dirname, 'task_links.js'), 'utf8');
-const autonomyMenuSource = fs.readFileSync(path.join(__dirname, 'autonomy_menu.js'), 'utf8');
 const triageActionsSource = fs.readFileSync(path.join(__dirname, 'triage_actions.js'), 'utf8');
 const taskDetailSource = fs.readFileSync(path.join(__dirname, 'task_detail.js'), 'utf8');
 
@@ -261,20 +260,6 @@ const assertSafeDom = (root) => {
   }
 };
 
-const sampleAutonomyCatalog = (selfHost = false) => ({
-  global_level: 4,
-  self_host: selfHost,
-  default_lease_l8: '4h',
-  default_lease_l9: '1h',
-  lease_presets: ['1h', '4h', '8h', '24h'],
-  levels: Array.from({ length: 10 }, (_, level) => ({
-    level,
-    name: `Level ${level}`,
-    summary: `Summary for L${level}`,
-    requires_lease: level >= 8,
-  })),
-});
-
 const createStorage = () => {
   const map = new Map();
   return {
@@ -338,7 +323,6 @@ const loadModules = (opts = {}) => {
   });
   vm.runInContext(markdownSource, ctx, { filename: 'markdown.js' });
   vm.runInContext(taskLinksSource, ctx, { filename: 'task_links.js' });
-  vm.runInContext(autonomyMenuSource, ctx, { filename: 'autonomy_menu.js' });
   vm.runInContext(triageActionsSource, ctx, { filename: 'triage_actions.js' });
   vm.runInContext(taskDetailSource, ctx, { filename: 'task_detail.js' });
   return {
@@ -357,7 +341,6 @@ const buildTaskDetailDOM = ({ selfHost = false } = {}) => {
   shell.id = 'qm-shell';
   shell.setAttribute('data-task-id', 't-vwxyz');
   shell.setAttribute('data-self-host', selfHost ? '1' : '0');
-  shell.setAttribute('data-autonomy-catalog', JSON.stringify(sampleAutonomyCatalog(selfHost)));
   shell.setAttribute('data-task-index', JSON.stringify({ known_ids: ['t-vwxyz', 'demo-k9m2.1'] }));
   doc.body.appendChild(shell);
 
@@ -388,28 +371,6 @@ const buildTaskDetailDOM = ({ selfHost = false } = {}) => {
   copyRunBtn.setAttribute('data-copy', 'quartermaster show t-vwxyz');
   copyRunBtn.textContent = 'Copy command';
   heroCard.appendChild(copyRunBtn);
-
-  const autoBtn = doc.createElement('button');
-  autoBtn.id = 'task-autonomy-btn';
-  autoBtn.className = 'autonomy-badge-btn';
-  autoBtn.setAttribute('data-autonomy-task', 't-vwxyz');
-  autoBtn.setAttribute('data-autonomy-section', 'task-detail');
-  autoBtn.setAttribute(
-    'data-autonomy-ctx',
-    JSON.stringify({
-      effective_level: 4,
-      global_level: 4,
-      mark: 'L4',
-      has_pr: true,
-      pr_number: 42,
-      merge_class: 6,
-      unblock_level: 6,
-    }),
-  );
-  const autoLbl = doc.createElement('span');
-  autoLbl.textContent = 'L4';
-  autoBtn.appendChild(autoLbl);
-  heroCard.appendChild(autoBtn);
 
   const closeBtn = doc.createElement('button');
   closeBtn.id = 'task-close-btn';
@@ -489,7 +450,6 @@ const buildTaskDetailDOM = ({ selfHost = false } = {}) => {
     statusBadge,
     copyIdBtn,
     copyRunBtn,
-    autoBtn,
     closeBtn,
     formatMdBtn,
     formatRawBtn,
@@ -648,7 +608,7 @@ test('task detail controller renders Markdown/Raw with live task links, XSS safe
   }
 });
 
-test('task detail controller wires Autonomy Menu, Inline Close, and Remote Add Note with snapshot refresh', async () => {
+test('task detail controller wires Inline Close, and Remote Add Note with snapshot refresh', async () => {
   const requests = [];
   const notesState = [
     { seq: 1, body: 'Initial note referencing demo-k9m2.1', actor: 'worker', created_at: '2026-12-14T10:00:00Z' },
@@ -661,21 +621,6 @@ test('task detail controller wires Autonomy Menu, Inline Close, and Remote Add N
     const body = init.body ? JSON.parse(init.body) : null;
     requests.push({ url, method, headers: init.headers || {}, body });
 
-    if (url === '/desk/autonomy' && method === 'POST') {
-      return {
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            ok: true,
-            bead: 't-vwxyz',
-            action: 'set',
-            level: 'L6',
-            effective_level: 6,
-            autonomy: { effective_level: 6, own_level: 6, has_override: true, global_level: 4, mark: 'L6' },
-          }),
-      };
-    }
     if (url === '/desk/tasks/t-vwxyz/note' && method === 'POST') {
       notesState.push({
         seq: notesState.length + 1,
@@ -720,8 +665,7 @@ test('task detail controller wires Autonomy Menu, Inline Close, and Remote Add N
             can_close: taskStatus !== 'closed',
             task: { id: 't-vwxyz', status: taskStatus, close_reason: closeReason },
             notes: notesState,
-            autonomy_catalog: sampleAutonomyCatalog(false),
-            autonomy: { effective_level: 6, own_level: 6, has_override: true, global_level: 4, mark: 'L6' },
+            profile: { name: 'own', repo: 'app', text: 'Finish it.' },
             task_index: { known_ids: ['t-vwxyz', 'demo-k9m2.1'] },
           }),
       };
@@ -742,24 +686,7 @@ test('task detail controller wires Autonomy Menu, Inline Close, and Remote Add N
       resolveDebounceMs: 0,
     });
 
-    // 1. Autonomy Level Menu opens from hero badge, posts /desk/autonomy, updates badge & refreshes JSON.
-    dom.autoBtn.dispatch('click');
-    const pop = dom.doc.getElementById('qm-autonomy-popover');
-    assert.ok(pop && !pop.classList.contains('hidden'));
-    const levelBtns = findAll(pop, (n) => n.getAttribute?.('data-autonomy-level') !== null);
-    levelBtns[6].dispatch('click');
-    const applyBtn = findAll(pop, (n) => n.classList?.contains('autonomy-apply-btn'))[0];
-    applyBtn.dispatch('click');
-    await new Promise((r) => setTimeout(r, 20));
-
-    const autoReq = requests.find((r) => r.url === '/desk/autonomy');
-    assert.ok(autoReq);
-    assert.equal(autoReq.headers['X-Quartermaster-Desk'], '1');
-    assert.equal(autoReq.body.task, 't-vwxyz');
-    assert.equal(autoReq.body.level, 6);
-    assert.equal(dom.autoBtn.children[0].textContent, 'L6');
-
-    // 2. Add Note submits POST /desk/tasks/t-vwxyz/note, clears input, refreshes notes list, links demo-k9m2.1 safely.
+    // 1. Add Note submits POST /desk/tasks/t-vwxyz/note, clears input, refreshes notes list, links demo-k9m2.1 safely.
     dom.noteInput.value = 'Verified child demo-k9m2.1\nand <svg onload=alert(1)>';
     dom.noteForm.dispatch('submit');
     await new Promise((r) => setTimeout(r, 20));
@@ -774,7 +701,7 @@ test('task detail controller wires Autonomy Menu, Inline Close, and Remote Add N
     assert.deepEqual(noteLinks, ['/desk/tasks/demo-k9m2.1', '/desk/tasks/demo-k9m2.1']);
     assertSafeDom(dom.notesList);
 
-    // 3. Inline Close posts /desk/close, updates status badge to closed, hides Close button, and shows linked close reason.
+    // 2. Inline Close posts /desk/close, updates status badge to closed, hides Close button, and shows linked close reason.
     dom.closeBtn.dispatch('click');
     const reasonInput = findAll(dom.heroCard, (n) => n.getAttribute?.('data-close-reason-input') === '1')[0];
     assert.ok(reasonInput, 'inline close editor rendered inside hero card');

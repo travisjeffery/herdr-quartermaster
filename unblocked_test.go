@@ -115,7 +115,7 @@ func (f *fakeBlockerEnv) env() blockerWakeEnv {
 			if f.enforceErr != nil {
 				return "", f.enforceErr
 			}
-			return allow(b.ID, by, action, classHousekeeping, f.level, "")
+			return autoPrefix(by), nil
 		},
 		event: func(e Event) error {
 			if f.eventErr != nil {
@@ -206,7 +206,7 @@ func TestBlockerWakeupDependencyCloseAndDedupeAcrossRestarts(t *testing.T) {
 	if !strings.Contains(f.wakes[0].Text, blockerWakeHeaderPrefix) || !strings.Contains(f.wakes[0].Text, "task-a") {
 		t.Fatalf("wake prompt missing automated header or closed task ID: %q", f.wakes[0].Text)
 	}
-	if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [ticker L5 C3]") || !strings.Contains(f.notes[0], "task-a") {
+	if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [ticker]") || !strings.Contains(f.notes[0], "task-a") {
 		t.Fatalf("unexpected AUTO note: %+v", f.notes)
 	}
 	if len(f.events) != 1 || f.events[0].Kind != EventUnblocked || f.events[0].Task != "task-b" {
@@ -302,7 +302,7 @@ func TestBlockerWakeupReferencedPRMergeFromNotes(t *testing.T) {
 	if !strings.Contains(prompt, upstreamURL) || !strings.Contains(prompt, mergeSHA) {
 		t.Fatalf("wake prompt missing merged PR URL or SHA: %q", prompt)
 	}
-	if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [ticker L4 C3]") || !strings.Contains(f.notes[0], upstreamURL) || !strings.Contains(f.notes[0], mergeSHA) {
+	if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [ticker]") || !strings.Contains(f.notes[0], upstreamURL) || !strings.Contains(f.notes[0], mergeSHA) {
 		t.Fatalf("unexpected AUTO note: %+v", f.notes)
 	}
 	if len(f.events) != 1 || f.events[0].Kind != EventUnblocked || !strings.Contains(f.events[0].Summary, upstreamURL) || !strings.Contains(f.events[0].Summary, mergeSHA) {
@@ -364,7 +364,7 @@ func TestBlockerWakeupReferencedPRMergeFromWatchAndHeadSHAFallback(t *testing.T)
 	if !strings.Contains(f.wakes[0].Text, prURLStr) || !strings.Contains(f.wakes[0].Text, headSHA) {
 		t.Fatalf("wake prompt missing watch PR URL or fallback HeadSHA: %q", f.wakes[0].Text)
 	}
-	if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [ticker L3 C3]") {
+	if len(f.notes) != 1 || !strings.Contains(f.notes[0], "AUTO: [ticker]") {
 		t.Fatalf("unexpected notes: %+v", f.notes)
 	}
 	if len(f.events) != 1 || f.events[0].Kind != EventUnblocked {
@@ -452,11 +452,11 @@ func TestBlockerWakeupNeverWakesWorkingOrNeedsMeOrUnsafeStates(t *testing.T) {
 			wantReason: "approval prompt",
 		},
 		{
-			name:       "autonomy below class 3",
+			name:       "breaker tripped",
 			status:     StatusInProgress,
 			agent:      &Agent{Name: "task-b", Status: "idle", PaneID: "w1:p1"},
-			level:      2,
-			wantReason: "class 3",
+			level:      -1,
+			wantReason: "circuit breaker",
 		},
 		{
 			name:       "held task",
@@ -525,6 +525,9 @@ func TestBlockerWakeupNeverWakesWorkingOrNeedsMeOrUnsafeStates(t *testing.T) {
 				Dependencies: []Dependency{{DependsOn: "task-a", Type: "blocks"}},
 			}
 			f := newFakeBlockerEnv(tc.level, blocker, waiting)
+			if tc.level < 0 {
+				f.enforceErr = fmt.Errorf("%w: automated steps on task-b are paused (loop)", errBreaker)
+			}
 			if tc.liveAsk {
 				f.liveAsk["task-b"] = true
 			}
@@ -818,7 +821,6 @@ printf '{"result":{}}\n'
 	cfg.Nudge = false
 	cfg.VerifyMinutes = 0
 	cfg.OrphanFinish.IntervalSeconds = 0
-	cfg.Autonomy.Level = 5
 
 	f := newFakeBlockerEnv(5, depA, taskB)
 	env := f.env()
@@ -1064,19 +1066,18 @@ func TestBlockerWakeupReopenedDependencyFiresAgainOnSecondClose(t *testing.T) {
 	}
 }
 
-func TestChainedRolloutAutoDispatchAutonomyDialAndDedupe(t *testing.T) {
+func TestChainedRolloutAutoDispatchAndDedupe(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
 
 	cfg := testBlockerConfig()
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Dev = []string{"dev*", "latest"}
-	cfg.Autonomy.Max = 7
+	cfg.Targets.Prod = []string{"*prod*"}
+	cfg.Targets.Dev = []string{"dev*", "latest"}
 
 	runCase := func(t *testing.T, target string, level int, agentsComplete bool, extraDep bool, wantDispatched bool, wantSummarySub string) {
 		t.Helper()
 		c := cfg
-		c.Autonomy.Level = level
+		_ = level
 		impl := Task{
 			ID:     "impl-1",
 			Title:  "Implement retry backoff",
@@ -1103,11 +1104,7 @@ func TestChainedRolloutAutoDispatchAutonomyDialAndDedupe(t *testing.T) {
 		f := newFakeBlockerEnv(level, allLive...)
 		var dispatched []string
 		env := f.env()
-		env.enforceRollout = func(b Task, tgt, by string) (string, int, error) {
-			cls := max(dispatchClass(b), c.Autonomy.targetClass(tgt))
-			prefix, err := allow(b.ID, by, fmt.Sprintf("chained rollout dispatch (%s)", tgt), cls, level, "")
-			return prefix, cls, err
-		}
+		env.enforceRollout = func(b Task, tgt, by string) (string, error) { return autoPrefix(by), nil }
 		env.dispatchRollout = func(b Task, tgt string) (string, error) {
 			dispatched = append(dispatched, b.ID+":"+tgt)
 			return "started pi on " + b.ID + " (role rollout)", nil
@@ -1137,7 +1134,7 @@ func TestChainedRolloutAutoDispatchAutonomyDialAndDedupe(t *testing.T) {
 			}
 			// Upstream PR URL should be noted on the rollout task alongside AUTO note.
 			joinedNotes := strings.Join(f.notes, "\n")
-			if !strings.Contains(joinedNotes, "https://github.com/acme/app/pull/77") || !strings.Contains(joinedNotes, "AUTO: [ticker L") {
+			if !strings.Contains(joinedNotes, "https://github.com/acme/app/pull/77") || !strings.Contains(joinedNotes, "AUTO: [ticker]") {
 				t.Fatalf("expected upstream PR and AUTO note on rollout task, got:\n%s", joinedNotes)
 			}
 		} else if len(dispatched) != 0 {
@@ -1158,23 +1155,19 @@ func TestChainedRolloutAutoDispatchAutonomyDialAndDedupe(t *testing.T) {
 		}
 	}
 
-	t.Run("dev target auto-dispatches at L5", func(t *testing.T) {
+	t.Run("dev target auto-dispatches", func(t *testing.T) {
 		runCase(t, "dev", 5, true, false, true, "auto-dispatched chained rollout worker (target dev)")
 	})
-	t.Run("latest dev target auto-dispatches at L5", func(t *testing.T) {
+	t.Run("latest dev target auto-dispatches", func(t *testing.T) {
 		runCase(t, "latest", 5, true, false, true, "auto-dispatched chained rollout worker (target latest)")
 	})
-	t.Run("dev target blocked at L4 surfaces unblocked_dispatch", func(t *testing.T) {
-		runCase(t, "dev", 4, true, false, false, "class 5")
+	// The chain is the authorization whatever the target; gate plan is
+	// what stops a destructive apply, not a level.
+	t.Run("staging target auto-dispatches", func(t *testing.T) {
+		runCase(t, "staging", 0, true, false, true, "auto-dispatched chained rollout worker (target staging)")
 	})
-	t.Run("staging target blocked at L5", func(t *testing.T) {
-		runCase(t, "staging", 5, true, false, false, "class 6")
-	})
-	t.Run("staging target auto-dispatches at L6", func(t *testing.T) {
-		runCase(t, "staging", 6, true, false, true, "auto-dispatched chained rollout worker (target staging)")
-	})
-	t.Run("prod target blocked at L6", func(t *testing.T) {
-		runCase(t, "prod", 6, true, false, false, "class 7")
+	t.Run("prod target auto-dispatches", func(t *testing.T) {
+		runCase(t, "prod", 0, true, false, true, "auto-dispatched chained rollout worker (target prod)")
 	})
 	t.Run("incomplete agent discovery fails closed", func(t *testing.T) {
 		runCase(t, "dev", 5, false, false, false, "worker discovery incomplete")
@@ -1214,10 +1207,8 @@ func TestBlockerWakeupResourceLockSkipsAndDispatchesOnClose(t *testing.T) {
 	now := t0
 
 	cfg := testBlockerConfig()
-	cfg.Autonomy.Level = 5
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Dev = []string{"dev*"}
-	cfg.Autonomy.Max = 7
+	cfg.Targets.Prod = []string{"*prod*"}
+	cfg.Targets.Dev = []string{"dev*"}
 
 	impl := Task{
 		ID:     "impl-1",
@@ -1242,11 +1233,7 @@ func TestBlockerWakeupResourceLockSkipsAndDispatchesOnClose(t *testing.T) {
 	f := newFakeBlockerEnv(5, impl, holder, roll)
 	var dispatched []string
 	env := f.env()
-	env.enforceRollout = func(b Task, tgt, by string) (string, int, error) {
-		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(tgt))
-		prefix, err := allow(b.ID, by, fmt.Sprintf("chained rollout dispatch (%s)", tgt), cls, 5, "")
-		return prefix, cls, err
-	}
+	env.enforceRollout = func(b Task, tgt, by string) (string, error) { return autoPrefix(by), nil }
 	env.dispatchRollout = func(b Task, tgt string) (string, error) {
 		dispatched = append(dispatched, b.ID+":"+tgt)
 		return "started pi on " + b.ID, nil
@@ -1310,10 +1297,8 @@ func TestBlockerWakeupResourceLockDispatchesWhenLabelRemoved(t *testing.T) {
 	now := t0
 
 	cfg := testBlockerConfig()
-	cfg.Autonomy.Level = 5
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Dev = []string{"dev*"}
-	cfg.Autonomy.Max = 7
+	cfg.Targets.Prod = []string{"*prod*"}
+	cfg.Targets.Dev = []string{"dev*"}
 
 	holder := Task{
 		ID:     "holder-1",
@@ -1330,11 +1315,7 @@ func TestBlockerWakeupResourceLockDispatchesWhenLabelRemoved(t *testing.T) {
 	f := newFakeBlockerEnv(5, holder, roll)
 	var dispatched []string
 	env := f.env()
-	env.enforceRollout = func(b Task, tgt, by string) (string, int, error) {
-		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(tgt))
-		prefix, err := allow(b.ID, by, fmt.Sprintf("chained rollout dispatch (%s)", tgt), cls, 5, "")
-		return prefix, cls, err
-	}
+	env.enforceRollout = func(b Task, tgt, by string) (string, error) { return autoPrefix(by), nil }
 	env.dispatchRollout = func(b Task, tgt string) (string, error) {
 		dispatched = append(dispatched, b.ID+":"+tgt)
 		return "started pi on " + b.ID, nil
@@ -1372,10 +1353,8 @@ func TestBlockerWakeupResourceLockSerializesSameTickDispatches(t *testing.T) {
 	now := t0
 
 	cfg := testBlockerConfig()
-	cfg.Autonomy.Level = 5
-	cfg.Autonomy.Prod = []string{"*prod*"}
-	cfg.Autonomy.Dev = []string{"dev*"}
-	cfg.Autonomy.Max = 7
+	cfg.Targets.Prod = []string{"*prod*"}
+	cfg.Targets.Dev = []string{"dev*"}
 
 	impl := Task{ID: "impl-1", Title: "Shared prereq", Status: StatusInProgress}
 	rollA := Task{
@@ -1396,11 +1375,7 @@ func TestBlockerWakeupResourceLockSerializesSameTickDispatches(t *testing.T) {
 	f := newFakeBlockerEnv(5, impl, rollA, rollB)
 	var dispatched []string
 	env := f.env()
-	env.enforceRollout = func(b Task, tgt, by string) (string, int, error) {
-		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(tgt))
-		prefix, err := allow(b.ID, by, fmt.Sprintf("chained rollout dispatch (%s)", tgt), cls, 5, "")
-		return prefix, cls, err
-	}
+	env.enforceRollout = func(b Task, tgt, by string) (string, error) { return autoPrefix(by), nil }
 	env.dispatchRollout = func(b Task, tgt string) (string, error) {
 		dispatched = append(dispatched, b.ID)
 		b.Status = StatusInProgress

@@ -114,7 +114,7 @@ func opRPCInit(env *sandboxEnv, in stepInput) error {
 			return err
 		}
 	}
-	cfgText := fmt.Sprintf("repo = %q\n\n[autonomy]\nlevel = 5\n", repoDir)
+	cfgText := fmt.Sprintf("repo = %q\n", repoDir)
 	if err := writeAtomicFile(filepath.Join(env.qmConfig, "config.toml"), []byte(cfgText), 0o600); err != nil {
 		return err
 	}

@@ -85,7 +85,7 @@ func deskReadFixture(t *testing.T) (cursor string, want []string, newest string,
 	t.Helper()
 	class7, rec := 7, 1
 	first, _ := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Task: "task-one", Key: "needs_me|task-one|fp1",
-		Reason: needsMeGateAboveLevel, Class: &class7, Question: "Apply the plan with its riders?",
+		Reason: needsMeGateStopLine, Class: &class7, Question: "Apply the plan with its riders?",
 		Options: []InboxQuestionOption{{N: 1, Label: "Apply"}, {N: 2, Label: "Hold"}}, Recommendation: &rec, ExpectHash: "aaaa1111", At: t0})
 	cursor = deskStamp(first.At.UnixNano())
 
@@ -508,7 +508,7 @@ func deskReadDecision(t *testing.T, n int) DeskEvent {
 		"Rollback is the previous release tag, and the change is additive, so a revert is one deploy.\n"+
 		"OPTIONS:\n1. %s\n2. %s\n3. %s\n"+
 		"CLASS: 7 — an in-place update to a shared stack that passes the plan gate with its counts noted beforehand.", task, opts[0].Label, opts[1].Label, opts[2].Label)
-	return DeskEvent{Kind: DeskDecisionNeeded, Task: task, Key: "needs_me|" + task + "|" + hash, Reason: needsMeGateAboveLevel,
+	return DeskEvent{Kind: DeskDecisionNeeded, Task: task, Key: "needs_me|" + task + "|" + hash, Reason: needsMeGateStopLine,
 		Class: &class, Question: q, Options: opts, Recommendation: &rec, ExpectHash: hash,
 		TapLinks: deskReadTapLinks(t, task, hash, opts), At: t0.Add(time.Duration(n) * time.Second)}
 }

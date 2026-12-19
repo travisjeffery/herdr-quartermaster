@@ -103,21 +103,21 @@ type orphanCandidate struct {
 // orphanFinishEnv is everything the orphan finisher sweep reads or changes,
 // kept injectable for deterministic unit tests.
 type orphanFinishEnv struct {
-	show          func(id string) (Task, error)
-	agents        func() ([]Agent, bool, error)
-	lookupPRs     func(urls []string) (map[string]PR, error)
-	runView       func(repo, id string) (Run, error)
-	canCloseLevel func(b Task) bool
-	enforce       func(b Task, action, by string) (string, error)
-	closeTask     func(id, reason string) error
-	note          func(id, text string) error
-	resolve       func(id string) (string, error)
-	event         func(Event) error
-	journal       func(journalRecord) error
-	clearOutbox   func(agent string) error
-	held          func(id string) bool
-	headless      func(id string) bool
-	logf          func(format string, args ...any)
+	show        func(id string) (Task, error)
+	agents      func() ([]Agent, bool, error)
+	lookupPRs   func(urls []string) (map[string]PR, error)
+	runView     func(repo, id string) (Run, error)
+	canClose    func(b Task) bool
+	enforce     func(b Task, action, by string) (string, error)
+	closeTask   func(id, reason string) error
+	note        func(id, text string) error
+	resolve     func(id string) (string, error)
+	event       func(Event) error
+	journal     func(journalRecord) error
+	clearOutbox func(agent string) error
+	held        func(id string) bool
+	headless    func(id string) bool
+	logf        func(format string, args ...any)
 }
 
 func (t Ticker) liveOrphanFinishEnv() orphanFinishEnv {
@@ -126,10 +126,7 @@ func (t Ticker) liveOrphanFinishEnv() orphanFinishEnv {
 		agents:    t.herdr.observedAgents,
 		lookupPRs: t.gh.Lookup,
 		runView:   t.gh.RunView,
-		canCloseLevel: func(b Task) bool {
-			lvl, _ := t.cfg.taskLevel(b, autonomyStopped())
-			return lvl >= classHousekeeping
-		},
+		canClose:  func(b Task) bool { return !breakerTripped(b.ID) },
 		enforce: func(b Task, action, by string) (string, error) {
 			return t.cfg.enforce(b, action, by)
 		},
@@ -465,7 +462,7 @@ func orphanFinishSummary(c orphanCandidate, extraWhy string) string {
 }
 
 // orphanFinishPass runs one bounded sweep over non-closed tasks, auto-closing
-// eligible PR-only agentless tasks at autonomy level 3+ and emitting
+// eligible PR-only agentless tasks whose breaker has not tripped, emitting
 // deduplicated orphan_finish inbox items for rolling-out, verifier-scoped,
 // below-L3, or failed-close tasks.
 func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Task, agents map[string]Agent, agentsComplete bool, now time.Time) []string {
@@ -651,7 +648,7 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Ta
 				if !c.CanAutoClose {
 					continue
 				}
-				if env.canCloseLevel != nil && !env.canCloseLevel(c.Task) {
+				if env.canClose != nil && !env.canClose(c.Task) {
 					continue
 				}
 			}

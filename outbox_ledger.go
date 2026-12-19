@@ -656,7 +656,7 @@ func deskDecisionOutboxCandidates(decisions []deskDecisionView) []OutboxCandidat
 			Target         string                `json:"target"`
 			Kind           string                `json:"kind"`
 			Reason         string                `json:"reason"`
-			Class          *int                  `json:"class,omitempty"`
+			Stop           string                `json:"stop,omitempty"`
 			Question       string                `json:"question"`
 			Options        []InboxQuestionOption `json:"options,omitempty"`
 			Recommendation *int                  `json:"recommendation,omitempty"`
@@ -668,7 +668,7 @@ func deskDecisionOutboxCandidates(decisions []deskDecisionView) []OutboxCandidat
 			Target:         d.Target,
 			Kind:           d.Kind,
 			Reason:         d.Reason,
-			Class:          d.Class,
+			Stop:           d.Stop,
 			Question:       d.Question,
 			Options:        d.Options,
 			Recommendation: d.Recommendation,
@@ -724,7 +724,7 @@ type PreSurfaceTarget struct {
 	Target     string
 	Kind       string
 	Reason     string
-	Class      *int
+	Stop       string
 	Question   string
 	Options    []InboxQuestionOption
 	ExpectHash string
@@ -918,10 +918,10 @@ func hasCriticalSignal(notes string) bool {
 	if extractNoteCritical(notes) {
 		return true
 	}
-	if q, ok := parseNeedsMeQuestion(notes); ok && (q.isCritical() || q.ClassN >= 8) {
+	if q, ok := parseNeedsMeQuestion(notes); ok && (q.isCritical() || q.stopReason() != "") {
 		return true
 	}
-	if q, ok := parseFreeTextNeedsMeQuestion(notes); ok && (q.isCritical() || q.ClassN >= 8) {
+	if q, ok := parseFreeTextNeedsMeQuestion(notes); ok && (q.isCritical() || q.stopReason() != "") {
 		return true
 	}
 	for _, l := range substantiveWaitingNotes(notes) {
@@ -930,6 +930,9 @@ func hasCriticalSignal(notes string) bool {
 			return true
 		}
 		if n, ok := parseClassNumberInLine(trimmed); ok && n >= 8 {
+			return true
+		}
+		if _, ok := parseStopLine(trimmed); ok {
 			return true
 		}
 	}
@@ -949,7 +952,7 @@ func isRunObligationTarget(t PreSurfaceTarget, liveTask *Task, th *Thread) bool 
 }
 
 func isCriticalTarget(t PreSurfaceTarget, liveTask *Task, th *Thread) bool {
-	if t.Reason == needsMeGateCritical || (t.Class != nil && *t.Class >= 8) {
+	if t.Reason == needsMeGateCritical || t.Reason == needsMeGateStopLine || t.Stop != "" {
 		return true
 	}
 	for _, notes := range targetNotes(t, liveTask, th) {
@@ -966,7 +969,7 @@ func isCriticalTarget(t PreSurfaceTarget, liveTask *Task, th *Thread) bool {
 		return false
 	}
 	card, ok := loadQuestionCard(t.TaskID)
-	if !ok || (!card.Critical && (card.Class == nil || *card.Class < 8)) {
+	if !ok || (!card.Critical && card.stopReason() == "") {
 		return false
 	}
 	notes := ""
@@ -997,9 +1000,9 @@ func isHumanGateTarget(t PreSurfaceTarget) bool {
 		return true
 	}
 	return slices.Contains([]string{
-		string(EventBreaker), string(EventLeaseExpired), string(EventUnsafeAutoMerge),
-		needsMeGateNotStructured, needsMeGateAboveLevel, needsMeGateAboveMaxClass,
-		needsMeGateNoRecommendation, needsMeGateNoClass, needsMeGatePasskey,
+		string(EventBreaker), string(EventUnsafeAutoMerge),
+		needsMeGateNotStructured, needsMeGateStopLine, needsMeGateBreaker,
+		needsMeGateNoRecommendation, needsMeGatePasskey,
 	}, t.Reason)
 }
 
@@ -1383,7 +1386,7 @@ func preSurfaceTargetFromDeskDecision(e DeskEventItem, v deskDecisionView) PreSu
 		Target:     v.Target,
 		Kind:       v.Kind,
 		Reason:     v.Reason,
-		Class:      v.Class,
+		Stop:       v.Stop,
 		Question:   v.Question,
 		Options:    v.Options,
 		ExpectHash: v.ExpectHash,

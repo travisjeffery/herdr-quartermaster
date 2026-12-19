@@ -205,7 +205,7 @@ func helpText() string {
 func runRegisteredCommand(cfg Config, h Herdr, name string, c registeredCommand, args []string) error {
 	if c.Operator && layer2Caller(os.Getenv) {
 		op := cfg.operatorName()
-		return fmt.Errorf("%w: `quartermaster %s` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) so the task's autonomy level decides, and leave a step above it on its task as needs_me for %s", errLayer2Operator, name, op, layerEnv, layerExec, op)
+		return fmt.Errorf("%w: `quartermaster %s` acts as %s (%s=%s); run each step as yourself (--by coordinator, the default) a stop line stays on its task as needs_me for %s", errLayer2Operator, name, op, layerEnv, layerExec, op)
 	}
 	release, err := lockDeskLaneTasks(c, args, os.Getenv)
 	if err != nil {

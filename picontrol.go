@@ -29,7 +29,7 @@ import (
 // socket and token are mode 600 in a 700 directory. That keeps out other
 // users and stale clients. It is not a boundary against the worker itself,
 // which runs as the same user, as the pane is not: an answer still passes the
-// same autonomy check as answering a Claude prompt.
+// same breaker check as answering a Claude prompt.
 //
 // With no socket, or one that doesn't answer, quartermaster falls back to the
 // pane, and the extension's guards block as they always did.

@@ -69,7 +69,7 @@
 <text x="87.2" y="184.4" fill="#a9b1d6" textLength="75.60000000000001" lengthAdjust="spacingAndGlyphs">notes-r8t</text>
 <text x="314" y="184.4" fill="#1a1b26" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
 <text x="322.40000000000003" y="184.4" fill="#7aa2f7" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
-<text x="347.6" y="184.4" fill="#414868" textLength="117.60000000000001" lengthAdjust="spacingAndGlyphs">⎿  ## Autonomy</text>
+<text x="347.6" y="184.4" fill="#414868" textLength="117.60000000000001" lengthAdjust="spacingAndGlyphs">⎿  ## Profiles</text>
 <text x="902" y="184.4" fill="#7aa2f7" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
 <text x="910.4000000000001" y="184.4" fill="#565f89" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
 <text x="1305.2" y="184.4" fill="#565f89" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
@@ -78,7 +78,7 @@
 <text x="87.2" y="204.4" fill="#a9b1d6" textLength="75.60000000000001" lengthAdjust="spacingAndGlyphs">notes-c4j</text>
 <text x="314" y="204.4" fill="#1a1b26" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
 <text x="322.40000000000003" y="204.4" fill="#7aa2f7" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
-<text x="347.6" y="204.4" fill="#414868" textLength="420" lengthAdjust="spacingAndGlyphs">   level: 5 (global, from [autonomy] level), max 7</text>
+<text x="347.6" y="204.4" fill="#414868" textLength="420" lengthAdjust="spacingAndGlyphs">   notes: finish it and merge it · anything else: careful</text>
 <text x="902" y="204.4" fill="#7aa2f7" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
 <text x="910.4000000000001" y="204.4" fill="#565f89" textLength="8.4" lengthAdjust="spacingAndGlyphs">│</text>
 <text x="918.8000000000001" y="204.4" fill="#414868" textLength="8.4" lengthAdjust="spacingAndGlyphs">❯</text>

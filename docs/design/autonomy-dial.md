@@ -1,5 +1,7 @@
 # Autonomy dial: one 0–9 level, set by where an action lands
 
+> **Superseded** by [The task is the authority](task-authority.md) (2026-12-19). Kept for history; the dial described here no longer exists.
+
 Status: **accepted** (2026-11-08), not yet implemented. TJ chose the
 recommendation (R) for every decision; see "Decisions" at the end. This
 draft folds in two independent designs written in parallel without reading

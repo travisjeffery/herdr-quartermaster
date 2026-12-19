@@ -133,7 +133,7 @@ func TestOutboxCleanupFailureDoesNotHaltInboxReconciliation(t *testing.T) {
 	t.Setenv("FAKE_TASK", `[{"id":"task-one","status":"closed"}]`)
 	// A nonempty directory at the notice path is a portable removal failure,
 	// even when the test process can override ordinary file permissions.
-	if err := writeAtomic(filepath.Join(noticePath(localHost, "task-one"), "fixture"), []byte("keep")); err != nil {
+	if err := writeAtomic(filepath.Join(filepath.Join(outboxDirOn(localHost), agentName("task-one")+".autonomy"), "fixture"), []byte("keep")); err != nil {
 		t.Fatal(err)
 	}
 	inboxFixture(t, Event{Task: "task-one", Kind: EventNeedsYou, At: t0})

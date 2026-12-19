@@ -1,4 +1,6 @@
-# Execution plans: a checked, durable executor for the autonomy dial
+# Execution plans: a checked, durable executor
+
+> The executor remains; its permission model is now [task, profile, and stop lines](task-authority.md), not the dial below.
 
 Status: **accepted** (2026-11-08); P1 in progress: the IR, digest and
 `quartermaster plan check|approve|status` are in (`plan.go`), and so is the

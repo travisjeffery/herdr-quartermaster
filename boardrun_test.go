@@ -149,7 +149,7 @@ func TestBoardPairedRunForm(t *testing.T) {
 	if _, _, err := taskQuestion(pe, b.ID); err == nil {
 		t.Fatal("unrelated tap surface acquired a new question")
 	}
-	if gate, reason, _ := evaluateNeedsMeGate(Config{}, b, 9); gate != nil || reason != needsMeGateNotStructured {
+	if gate, reason, _ := evaluateNeedsMeGate(b); gate != nil || reason != needsMeGateNotStructured {
 		t.Fatal("report made the recommendation automatic")
 	}
 	press(t, m, "\r")

@@ -794,9 +794,6 @@ func (d Digest) quiet() string {
 		return s + "; no steps without you"
 	}
 	s += fmt.Sprintf("; %d step(s) without you", len(d.Auto))
-	if c := topClass(d.Auto); c >= 0 {
-		s += fmt.Sprintf(", highest class %d", c)
-	}
 	return s
 }
 

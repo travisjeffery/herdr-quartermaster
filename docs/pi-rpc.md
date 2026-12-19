@@ -290,11 +290,8 @@ quartermaster rpc resume <task>
 quartermaster tell <task> 'Read the task and continue from the saved work.'
 ```
 
-`dispatch` uses the standard dispatch autonomy check (class 3 for `next` or
-`schedule:*` tasks, class 5 for unselected tasks, or higher for targeted
-rollout / autoresearch spend), while `resume`, `cancel` and `stop` use the
-existing class-3 autonomy check. `--by <operator>` is only for a decision
-**actually made by the operator**, not a way for an agent to override the dial.
+`dispatch`, `resume`, `cancel` and `stop` refuse only a tripped circuit breaker for automated callers. `--by <operator>` is only for a decision
+**actually made by the operator**, not a way for an agent to override a breaker.
 The worker receives the normal brief, task actor identity, guard extension,
 configured environment, and executor socket/shims when the executor is running.
 No shell/PTY or pane is created.
@@ -556,7 +553,7 @@ python3 scripts/pi-handoff-trial.py --binary /absolute/quartermaster --model <au
 `rpc steer` is separate from queued `tell` follow-ups. `rpc fork` creates a
 new parked identity/session/worktree from an explicit checkpoint of a stopped
 native source; it never switches a live session. See [steering/fork controls,
-receipts, autonomy and recovery](pi-rpc-operations.md) before using either.
+receipts and recovery](pi-rpc-operations.md) before using either.
 
 ## Reconnection is not resume
 
@@ -633,7 +630,7 @@ guarded preservation-only work; it refuses those legacy owners untouched.
 The same `pi/quartermaster.ts` extension runs the same bash hooks, denies broad
 subagents, records prompt origins and refreshes `quartermaster task prime` after compaction.
 Configured ask-gates retain their existing authenticated control socket and
-`quartermaster prompt` / `quartermaster answer --expect` autonomy/audit path.
+`quartermaster prompt` / `quartermaster answer --expect` audit path.
 Native ask status comes over a structured `setStatus` event. A hook denial is
 never converted into an approval. Native fork/session-switch hooks refuse
 changing the session behind its supervisor.

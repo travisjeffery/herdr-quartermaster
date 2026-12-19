@@ -69,7 +69,7 @@ type AutoresearchConfig struct {
 	// DefaultMaxMinutes optionally bounds campaign wall time in minutes.
 	DefaultMaxMinutes int `toml:"default_max_minutes"`
 	// DefaultSpendUSD optionally supplies a default estimated spend in USD for
-	// autonomy spend-dial gating when --spend is not passed on dispatch.
+	// the campaign spend bound when --spend is not passed on dispatch.
 	DefaultSpendUSD string `toml:"default_spend_usd"`
 	// RequireBenchLock enforces lock:bench-cpu serialization for
 	// role:autoresearch dispatches (default true when unset).
@@ -691,7 +691,7 @@ func (c Config) resolveAutoresearchMaxIterations(explicit int, harnessDir, workd
 		}
 		if present {
 			if n <= 0 {
-				return 0, fmt.Errorf("%w: %s maxIterations (%d) must be positive (class %d unbounded spend)", errAutoresearch, cfgPath, n, classSpendUnknown)
+				return 0, fmt.Errorf("%w: %s maxIterations (%d) must be positive: an unbounded campaign is unbounded spend", errAutoresearch, cfgPath, n)
 			}
 			if n > capVal {
 				return 0, fmt.Errorf("%w: %s maxIterations (%d) exceeds max_iterations_cap (%d)", errAutoresearch, cfgPath, n, capVal)
@@ -705,7 +705,7 @@ func (c Config) resolveAutoresearchMaxIterations(explicit int, harnessDir, workd
 		}
 		return c.Autoresearch.DefaultMaxIterations, nil
 	}
-	return 0, fmt.Errorf("%w: role:autoresearch requires a positive maxIterations bound (--max-iterations N, .auto/config.json maxIterations, or [autoresearch] default_max_iterations); unbounded campaigns fail closed (class %d)", errAutoresearch, classSpendUnknown)
+	return 0, fmt.Errorf("%w: role:autoresearch requires a positive maxIterations bound (--max-iterations N, .auto/config.json maxIterations, or [autoresearch] default_max_iterations); unbounded campaigns fail closed", errAutoresearch)
 }
 
 func freshAutoresearchSpendCheck(recs []journalRecord, taskID string, since time.Time) (string, bool) {
@@ -722,9 +722,10 @@ func freshAutoresearchSpendCheck(recs []journalRecord, taskID string, since time
 	return "", false
 }
 
-// enforceAutoresearchDispatch enforces both mandatory spend-dial gating
-// (--action spend --amount <USD>) and dispatch autonomy class + hourly budget
-// for role:autoresearch tasks. Missing spend bounds fail closed as class 7.
+// enforceAutoresearchDispatch requires a spend bound before an autoresearch
+// campaign runs, and journals it. Money is a stop line, and the bound — from
+// the task, the config, or a spend the journal already recorded — is what
+// authorizes it; without one, dispatch fails closed.
 func (c Config) enforceAutoresearchDispatch(b Task, spendFlag, by string) (prefix string, spendUSD string, err error) {
 	now := time.Now()
 	spendUSD = strings.TrimSpace(spendFlag)
@@ -735,7 +736,7 @@ func (c Config) enforceAutoresearchDispatch(b Task, spendFlag, by string) (prefi
 	if spendUSD == "" {
 		recs, rerr := readJournal(now.Add(-autoresearchSpendCheckMaxAge))
 		if rerr != nil {
-			return "", "", fmt.Errorf("%w: cannot read autonomy journal for spend check: %v", errAutoresearch, rerr)
+			return "", "", fmt.Errorf("%w: cannot read the journal for a recorded spend bound: %v", errAutoresearch, rerr)
 		}
 		if amt, ok := freshAutoresearchSpendCheck(recs, b.ID, now.Add(-autoresearchSpendCheckMaxAge)); ok {
 			spendUSD = amt
@@ -743,18 +744,16 @@ func (c Config) enforceAutoresearchDispatch(b Task, spendFlag, by string) (prefi
 		}
 	}
 	if spendUSD == "" {
-		return "", "", fmt.Errorf("%w: role:autoresearch requires a spend-dial bound (--spend <USD>, [autoresearch] default_spend_usd, or a passing `quartermaster autonomy check %s --action spend --amount <USD>`); unbounded spend is class %d", errNotAutonomous, b.ID, classSpendUnknown)
+		return "", "", fmt.Errorf("%w: role:autoresearch requires a spend bound (--spend <USD> or [autoresearch] default_spend_usd); money nobody authorized is a stop line, so ask %s", errAutoresearch, c.operatorName())
 	}
-	spendCls, err := spendClass(spendUSD)
-	if err != nil {
+	if _, err := parseAmount(spendUSD); err != nil {
 		return "", "", fmt.Errorf("autoresearch spend: %w", err)
 	}
-	cls := max(dispatchClass(b), spendCls)
 	if c.isOperator(by) {
 		return "", spendUSD, nil
 	}
-	what := fmt.Sprintf("autoresearch dispatch (spend %s)", spendUSD)
-	prefix, _, err = c.enforceAtClass(b, "dispatch", what, cls, by)
+	what := fmt.Sprintf("autoresearch dispatch (spend bound %s)", spendUSD)
+	prefix, err = c.enforceWhat(b, "dispatch", what, by)
 	if err != nil {
 		return "", spendUSD, err
 	}
@@ -763,7 +762,7 @@ func (c Config) enforceAutoresearchDispatch(b Task, spendFlag, by string) (prefi
 			At:     now,
 			Kind:   journalCheck,
 			Task:   b.ID,
-			Class:  spendCls,
+			Class:  -1,
 			Action: "spend",
 			Amount: spendUSD,
 			Pass:   true,

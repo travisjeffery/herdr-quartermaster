@@ -98,17 +98,13 @@ too. Commands that access paths outside the worktree (including the task store
 socket or state directory) may fail once inside agy's sandbox and then succeed
 when agy retries outside it under Auto mode's review judge.
 
-agy has no default bypass args, like Muse and pi: a worker under a 9 lease
-keeps Auto mode's prompts. To opt in, name agy's own switch:
-
-```toml
-[agents.agy]
-bypass_args = ["--dangerously-skip-permissions"]
-```
-
-When a worker's level crosses 9, the ticker relaunches it by prompting
-`/exit` and resuming; on agy 1.5.15, `/exit` exits cleanly to the shell and
-`quartermaster resume` continues the same conversation via `--continue`.
+Workers never launch with their permission checks bypassed, so an agy worker
+keeps Auto mode's prompts. `bypass_args` only names the switch the ticker
+relaunches away from when it finds a ready worker still running with it — for
+agy, `"--dangerously-skip-permissions"` if you ever set it. That relaunch
+prompts `/exit` and resumes; on agy 1.5.15, `/exit` exits cleanly to the
+shell and `quartermaster resume` continues the same conversation via
+`--continue`.
 
 ## What still assumes the other kinds
 

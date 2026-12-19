@@ -23,7 +23,7 @@ type contextSection string
 
 const (
 	ctxSummary  contextSection = "summary"
-	ctxAutonomy contextSection = "autonomy"
+	ctxProfiles contextSection = "profiles"
 	ctxInbox    contextSection = "inbox"
 	ctxThreads  contextSection = "threads"
 	ctxLinear   contextSection = "linear"
@@ -32,11 +32,11 @@ const (
 )
 
 var contextSectionOrder = []contextSection{
-	ctxSummary, ctxAutonomy, ctxInbox, ctxThreads, ctxLinear, ctxNext, ctxReady,
+	ctxSummary, ctxProfiles, ctxInbox, ctxThreads, ctxLinear, ctxNext, ctxReady,
 }
 
 var contextSectionNames = []string{
-	string(ctxSummary), string(ctxAutonomy), string(ctxInbox),
+	string(ctxSummary), string(ctxProfiles), string(ctxInbox),
 	string(ctxThreads), string(ctxLinear), string(ctxNext), string(ctxReady),
 }
 
@@ -79,6 +79,9 @@ func parseContextSections(specs []string, explicit bool) (contextSections, error
 			name := strings.TrimSpace(raw)
 			if name == "" {
 				continue
+			}
+			if name == "autonomy" {
+				name = string(ctxProfiles) // the section's old name
 			}
 			sec := contextSection(name)
 			if !slices.Contains(contextSectionOrder, sec) {
@@ -143,26 +146,18 @@ type contextSummary struct {
 	Warnings       []string `json:"warnings,omitempty"`
 }
 
-type contextAutonomyLease struct {
-	Target           string    `json:"target"`
-	Level            int       `json:"level"`
-	Until            time.Time `json:"until"`
-	Remaining        string    `json:"remaining,omitempty"`
-	RemainingSeconds int64     `json:"remaining_seconds,omitempty"`
-	Prev             *int      `json:"prev,omitempty"`
-	Expired          bool      `json:"expired,omitempty"`
+type contextProfile struct {
+	Name  string   `json:"name"`
+	Repos []string `json:"repos,omitempty"`
+	Text  string   `json:"text,omitempty"`
 }
 
-type contextAutonomy struct {
-	Level     int                    `json:"level"`
-	Source    string                 `json:"source,omitempty"`
-	CappedBy  string                 `json:"capped_by,omitempty"`
-	Max       int                    `json:"max"`
-	Stopped   bool                   `json:"stopped,omitempty"`
-	Reporting string                 `json:"reporting,omitempty"`
-	Leases    []contextAutonomyLease `json:"leases,omitempty"`
-	Clocks    *ClockSnapshot         `json:"clocks,omitempty"`
-	Warning   string                 `json:"warning,omitempty"`
+// contextProfiles is what authorizes work: the repository profiles, any
+// tripped circuit breakers, and the clocks. There is no level.
+type contextProfiles struct {
+	Profiles []contextProfile `json:"profiles"`
+	Breakers []string         `json:"breakers,omitempty"`
+	Clocks   *ClockSnapshot   `json:"clocks,omitempty"`
 }
 
 type contextInboxItem struct {
@@ -197,7 +192,7 @@ type contextThread struct {
 	Agent         string     `json:"agent,omitempty"`
 	Title         string     `json:"title,omitempty"`
 	Linear        string     `json:"linear,omitempty"`
-	Level         string     `json:"level,omitempty"`
+	Profile       string     `json:"profile,omitempty"`
 	Run           string     `json:"run,omitempty"`
 	Question      string     `json:"question,omitempty"`
 	Options       string     `json:"options,omitempty"`
@@ -257,7 +252,7 @@ type contextTask struct {
 type contextDoc struct {
 	Summary         *contextSummary         `json:"summary,omitempty"`
 	DegradedSources []contextDegradedSource `json:"degraded_sources,omitempty"`
-	Autonomy        *contextAutonomy        `json:"autonomy,omitempty"`
+	Profiles        *contextProfiles        `json:"profiles,omitempty"`
 	Inbox           *[]contextInboxItem     `json:"inbox,omitempty"`
 	Threads         *[]contextThread        `json:"threads,omitempty"`
 	Linear          *[]string               `json:"linear,omitempty"`
@@ -272,7 +267,7 @@ type contextDoc struct {
 	needsYouParked      int
 	needsYouSnoozed     int
 	needsYouDormant     int
-	autonomyFull        string
+	profilesFull        string
 	noAgentRes          []string
 	noAgentStale        []string
 	noAgentBare         []string
@@ -425,10 +420,6 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Task, inbox 
 
 	var (
 		clockDataLoaded bool
-		autoState       autonomyState
-		autoErr         error
-		journalRecs     []journalRecord
-		journalErr      error
 		activeDlgs      []Delegation
 		dlgWaits        map[string]delegationWaitState
 	)
@@ -437,29 +428,23 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Task, inbox 
 			return
 		}
 		clockDataLoaded = true
-		autoState, autoErr = loadAutonomy()
-		journalRecs, journalErr = readJournal(now.Add(-budgetWindow))
 		activeDlgs, _ = ActiveDelegations()
 		dlgWaits = loadDelegationWaits(activeDlgs, now)
 	}
 
-	if opts.Sections.has(ctxAutonomy) {
+	if opts.Sections.has(ctxProfiles) {
 		ensureClockData()
 		snap := buildClockSnapshot(clockInputs{
 			Cfg:         cfg,
-			Autonomy:    autoState,
-			AutonomyErr: autoErr,
-			Journal:     journalRecs,
-			JournalErr:  journalErr,
 			Delegations: activeDlgs,
 			WaitByID:    dlgWaits,
 		}, now)
 		if opts.Compact && opts.JSON {
 			snap = compactClockSnapshot(snap)
 		}
-		a, full := buildContextAutonomyFromState(cfg.Autonomy, autoState, autoErr, &snap, now, opts.Compact)
-		doc.Autonomy = &a
-		doc.autonomyFull = full
+		a, full := buildContextProfiles(cfg, &snap, opts.Compact)
+		doc.Profiles = &a
+		doc.profilesFull = full
 	}
 
 	if opts.Sections.has(ctxInbox) {
@@ -512,7 +497,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Task, inbox 
 					ct.Watches = formatThreadWatches(ws)
 				}
 				if !opts.Compact {
-					ct.Clocks = formatThreadClocksLine(cfg, autoState, autoErr, journalRecs, journalErr, activeDlgs, dlgWaits, t.Task, now)
+					ct.Clocks = formatThreadClocksLine(cfg, activeDlgs, dlgWaits, t.Task, now)
 				}
 				items = append(items, ct)
 				continue
@@ -536,7 +521,7 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Task, inbox 
 				shownWatches[t.Task.ID] = true
 			}
 			if !opts.Compact {
-				ct.Clocks = formatThreadClocksLine(cfg, autoState, autoErr, journalRecs, journalErr, activeDlgs, dlgWaits, t.Task, now)
+				ct.Clocks = formatThreadClocksLine(cfg, activeDlgs, dlgWaits, t.Task, now)
 			}
 			items = append(items, ct)
 		}
@@ -675,52 +660,45 @@ func deriveReadyTasks(all []Task, limit int) []Task {
 	return out
 }
 
-func buildContextAutonomy(a AutonomyConfig, now time.Time, compact bool) (contextAutonomy, string) {
-	s, err := loadAutonomy()
-	return buildContextAutonomyFromState(a, s, err, nil, now, compact)
-}
-
-func buildContextAutonomyFromState(a AutonomyConfig, s autonomyState, err error, clocks *ClockSnapshot, now time.Time, compact bool) (contextAutonomy, string) {
-	if err != nil {
-		warn := fmt.Sprintf("%v; every task reads as level 0 until it is fixed", err)
-		return contextAutonomy{Level: 0, Max: a.Max, Clocks: clocks, Warning: warn},
-			fmt.Sprintf("WARNING: %s\n", warn)
+// buildContextProfiles is the profiles section. Compact keeps names and
+// repos only; the full form carries the prose, because this is an agent
+// surface and the prose is what a worker is told.
+func buildContextProfiles(cfg Config, clocks *ClockSnapshot, compact bool) (contextProfiles, string) {
+	_, def := cfg.repoProfile("")
+	out := contextProfiles{Clocks: clocks}
+	add := func(name string, repos []string, text string) {
+		cp := contextProfile{Name: name, Repos: repos}
+		if !compact {
+			cp.Text = text
+		}
+		out.Profiles = append(out.Profiles, cp)
 	}
-	stopped := autonomyStopped()
-	g, why := a.capped(s, "", a.global(s), stopped, now)
-	src := "[autonomy] level"
-	if s.Level != nil {
-		src = "autonomy level"
+	add("default", nil, def)
+	for _, name := range slices.Sorted(maps.Keys(cfg.Profiles.Groups)) {
+		g := cfg.Profiles.Groups[name]
+		add(name, slices.Sorted(slices.Values(g.Repos)), strings.TrimSpace(g.Text))
 	}
-	ca := contextAutonomy{
-		Level:   g,
-		Max:     a.Max,
-		Stopped: stopped,
-		Clocks:  clocks,
+	breakers, _ := loadBreakers()
+	for _, id := range slices.Sorted(maps.Keys(breakers)) {
+		out.Breakers = append(out.Breakers, id+": "+breakers[id].Reason)
 	}
-	if !compact {
-		ca.Source = src
-		ca.CappedBy = why
-		ca.Reporting = reportingMode(g)
+	var b strings.Builder
+	b.WriteString("The task text is the authority. A repository profile is standing guidance for work nobody authored by hand, and an explicit instruction in a task beats it in either direction.\n\n")
+	for _, cp := range out.Profiles {
+		where := "anything else"
+		if len(cp.Repos) > 0 {
+			where = strings.Join(cp.Repos, ", ")
+		}
+		fmt.Fprintf(&b, "%s (%s): %s\n\n", cp.Name, where, cp.Text)
 	}
-	for _, key := range slices.Sorted(maps.Keys(s.Leases)) {
-		l := s.Leases[key]
-		lc := makeLeaseClock(key, l, now)
-		ca.Leases = append(ca.Leases, contextAutonomyLease{
-			Target:           lc.Target,
-			Level:            lc.Level,
-			Until:            lc.Until,
-			Remaining:        lc.Remaining,
-			RemainingSeconds: lc.RemainingSeconds,
-			Prev:             l.Prev,
-			Expired:          lc.Expired,
-		})
+	b.WriteString(stopLinesText + "\n")
+	if len(out.Breakers) > 0 {
+		fmt.Fprintf(&b, "\nCircuit breakers tripped (automated steps paused; `quartermaster breaker reset <task>` clears one): %s\n", strings.Join(out.Breakers, "; "))
 	}
-	full := autonomyStatus(a, s, stopped, nil, now) + "reporting: " + reportingMode(g) + "\n"
 	if clocks != nil {
-		full += renderContextClocksText(*clocks, false)
+		b.WriteString(renderContextClocksText(*clocks, false))
 	}
-	return ca, full
+	return out, b.String()
 }
 
 func buildContextThread(cfg Config, t Thread, g Group, noAgentKind string, compact bool) contextThread {
@@ -768,7 +746,7 @@ func buildContextThread(cfg Config, t Thread, g Group, noAgentKind string, compa
 	ct.Agent = agent
 	ct.Title = shortTitle(t.Task.Title, 70)
 	ct.Linear = t.Linear
-	ct.Level = t.Level
+	ct.Profile = t.Profile
 	ct.NoAgentKind = noAgentKind
 	if g == GroupNeedsYou && t.Task.Status == StatusNeedsMe {
 		cmd := runCommand(t)
@@ -821,8 +799,8 @@ func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 			return
 		}
 	}
-	if doc.Autonomy != nil && doc.Autonomy.Clocks != nil {
-		doc.Autonomy.Clocks = nil
+	if doc.Profiles != nil && doc.Profiles.Clocks != nil {
+		doc.Profiles.Clocks = nil
 		if !over() {
 			return
 		}
@@ -879,13 +857,12 @@ func enforceCompactBudget(doc *contextDoc, sizeFn func(*contextDoc) int) {
 		return
 	}
 
-	// 7. Extreme fallback: drop autonomy leases and clocks, pack parked needs_me IDs first
+	// 7. Extreme fallback: drop clocks, pack parked needs_me IDs first
 	// (keeping active needs_me threads individual when possible), then pack any
 	// remaining needs_me IDs onto a single folded entry so every needs_me task
 	// stays named under 4 KB.
-	if doc.Autonomy != nil && (len(doc.Autonomy.Leases) > 0 || doc.Autonomy.Clocks != nil) {
-		doc.Autonomy.Leases = nil
-		doc.Autonomy.Clocks = nil
+	if doc.Profiles != nil && doc.Profiles.Clocks != nil {
+		doc.Profiles.Clocks = nil
 		if !over() {
 			return
 		}
@@ -1060,8 +1037,8 @@ func renderContextText(doc *contextDoc) string {
 	if len(doc.DegradedSources) > 0 {
 		parts = append(parts, renderDegradedSourcesText(doc))
 	}
-	if doc.Autonomy != nil {
-		parts = append(parts, renderAutonomyText(doc))
+	if doc.Profiles != nil {
+		parts = append(parts, renderProfilesText(doc))
 	}
 	if doc.Inbox != nil {
 		parts = append(parts, renderInboxText(doc))
@@ -1146,30 +1123,30 @@ func renderSummaryText(doc *contextDoc) string {
 	return s.String()
 }
 
-func renderAutonomyText(doc *contextDoc) string {
+func renderProfilesText(doc *contextDoc) string {
 	var s strings.Builder
 	if doc.compact {
-		s.WriteString("## Autonomy\n")
-		a := doc.Autonomy
-		if a.Warning != "" {
-			fmt.Fprintf(&s, "warning: %s\n", a.Warning)
-			return s.String()
+		s.WriteString("## Profiles\n")
+		a := doc.Profiles
+		parts := make([]string, 0, len(a.Profiles))
+		for _, cp := range a.Profiles {
+			if len(cp.Repos) == 0 {
+				parts = append(parts, cp.Name+" (anything else)")
+			} else {
+				parts = append(parts, cp.Name+": "+strings.Join(cp.Repos, ", "))
+			}
 		}
-		fmt.Fprintf(&s, "level: %d (max %d)", a.Level, a.Max)
-		if a.Stopped {
-			s.WriteString(", off")
+		s.WriteString(strings.Join(parts, " · ") + "\n")
+		if len(a.Breakers) > 0 {
+			fmt.Fprintf(&s, "breakers tripped: %s\n", strings.Join(a.Breakers, "; "))
 		}
-		if len(a.Leases) > 0 {
-			fmt.Fprintf(&s, ", %d lease(s)", len(a.Leases))
-		}
-		s.WriteByte('\n')
 		if a.Clocks != nil {
 			s.WriteString(renderContextClocksText(*a.Clocks, true))
 		}
 		return s.String()
 	}
-	s.WriteString("## Autonomy (`quartermaster autonomy level`)\n")
-	s.WriteString(doc.autonomyFull)
+	s.WriteString("## Profiles (`quartermaster profile`)\n")
+	s.WriteString(doc.profilesFull)
 	return s.String()
 }
 

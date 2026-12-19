@@ -79,7 +79,7 @@ func TestSidebarStateNeverLeaksMachinery(t *testing.T) {
 	pr.Policy = &MergePolicy{Allowed: false, Reason: "task merge authorization unavailable per policy dump"}
 	pr.Gate = &MergeGate{Head: "deadbeef", OpenThreads: 3}
 	th := thread(task(StatusInProgress), agent("working", 1), pr)
-	th.Level = "L7"
+	th.Profile = "internal-profile-name"
 	th.Linear = "ENG-9999"
 	th.Checks.IgnoredFailing = []string{"advisory verifier scan output"}
 	th.Turn = &PiTurn{StopReason: "error", Error: "verifier said no: raw policy text"}
@@ -87,7 +87,7 @@ func TestSidebarStateNeverLeaksMachinery(t *testing.T) {
 	for _, leak := range []string{
 		"policy", "authorization", "blocked:", "current PR details",
 		"verifier", "report-only", "advisory", "open threads",
-		"L7", "ENG-9999", "deadbeef", "raw",
+		"L7", "internal-profile-name", "ENG-9999", "deadbeef", "raw",
 	} {
 		if strings.Contains(title, leak) || strings.Contains(state, leak) {
 			t.Errorf("card leaked %q: title=%q state=%q", leak, title, state)
@@ -468,7 +468,7 @@ func TestSidebarStateEnrichedNeverLeaksMachinery(t *testing.T) {
 	th.ClosedChildren = 2
 	th.OpenChildren = 3
 	th.LikelyStale = true
-	th.Level = "L7"
+	th.Profile = "internal-profile-name"
 	th.Linear = "ENG-9999"
 	th.Checks.IgnoredFailing = []string{"advisory verifier scan output"}
 	th.Turn = &PiTurn{StopReason: "error", Error: "verifier said no: raw policy text"}
@@ -477,7 +477,7 @@ func TestSidebarStateEnrichedNeverLeaksMachinery(t *testing.T) {
 	for _, leak := range []string{
 		"likely_stale", "https://", "secret-deploy", "--token",
 		"policy", "authorization", "verifier", "advisory",
-		"open threads", "L7", "ENG-9999", "deadbeef", "raw",
+		"open threads", "L7", "internal-profile-name", "ENG-9999", "deadbeef", "raw",
 	} {
 		if strings.Contains(got, leak) {
 			t.Errorf("enriched state leaked %q: %q", leak, got)

@@ -38,9 +38,6 @@ var tapInboxEmbeddedTaskLinksJS string
 //go:embed web/inbox/task_detail.js
 var tapInboxEmbeddedTaskDetailJS string
 
-//go:embed web/inbox/autonomy_menu.js
-var tapInboxEmbeddedAutonomyMenuJS string
-
 //go:embed web/inbox/triage_actions.js
 var tapInboxEmbeddedTriageActionsJS string
 
@@ -77,7 +74,6 @@ func init() {
 	tapTaskDetailInlineJSVal = template.JS(
 		tapInboxEmbeddedMarkdownJS + "\n" +
 			tapInboxEmbeddedTaskLinksJS + "\n" +
-			tapInboxEmbeddedAutonomyMenuJS + "\n" +
 			tapInboxEmbeddedTriageActionsJS + "\n" +
 			tapInboxEmbeddedTaskDetailJS + "\n" +
 			tapWebAuthnEmbeddedJS,
@@ -243,8 +239,7 @@ type inboxFleetThread struct {
 	Age            string                `json:"age,omitempty"`
 	OpenAge        string                `json:"open_age,omitempty"`
 	UpdatedAt      time.Time             `json:"updated_at,omitempty"`
-	Level          string                `json:"level,omitempty"`
-	Autonomy       *inboxTaskAutonomy    `json:"autonomy,omitempty"`
+	Profile        string                `json:"profile,omitempty"`
 	AgentKind      string                `json:"agent_kind,omitempty"`
 	AgentStatus    string                `json:"agent_status,omitempty"`
 	WorkerProvider string                `json:"worker_provider,omitempty"`
@@ -276,8 +271,7 @@ type inboxInProgressItem struct {
 	Age            string                `json:"age,omitempty"`
 	OpenAge        string                `json:"open_age,omitempty"`
 	UpdatedAt      time.Time             `json:"updated_at,omitempty"`
-	Level          string                `json:"level,omitempty"`
-	Autonomy       *inboxTaskAutonomy    `json:"autonomy,omitempty"`
+	Profile        string                `json:"profile,omitempty"`
 	AgentKind      string                `json:"agent_kind,omitempty"`
 	AgentStatus    string                `json:"agent_status,omitempty"`
 	WorkerProvider string                `json:"worker_provider,omitempty"`
@@ -1548,7 +1542,7 @@ func buildInboxFleetThreadWithDetails(th Thread, prog *ChildProgress, details in
 		Age:            ages.Waiting,
 		OpenAge:        ages.Open,
 		UpdatedAt:      th.Task.UpdatedAt,
-		Level:          th.Level,
+		Profile:        th.Profile,
 		WorkerProvider: details.WorkerProvider,
 		WorkerModel:    details.WorkerModel,
 		QuotaWait:      details.QuotaWait,
@@ -1603,7 +1597,7 @@ func buildInboxInProgressItemWithDetails(th Thread, prog *ChildProgress, details
 		Age:            ages.Waiting,
 		OpenAge:        ages.Open,
 		UpdatedAt:      th.Task.UpdatedAt,
-		Level:          th.Level,
+		Profile:        th.Profile,
 		WorkerProvider: details.WorkerProvider,
 		WorkerModel:    details.WorkerModel,
 		QuotaWait:      details.QuotaWait,

@@ -46,7 +46,7 @@ import (
 // (rpcsteer.go) or a local pi worker whose control socket offers it (its
 // ping lists the steer capability; a session started before it does not
 // until it reloads quartermaster's extension), and only when the sender
-// passes the steer autonomy check; otherwise the message goes next_turn,
+// passes the steer breaker check; otherwise the message goes next_turn,
 // and tell says why. The ticker never steers on its own.
 
 // Message states.
@@ -400,7 +400,7 @@ func messageInstant(t, now time.Time) string {
 // Reaching the worker
 
 // messageEnv is what sending and delivering a message use, so tests can
-// stand in for herdr, tasks and the autonomy dial.
+// stand in for herdr, tasks and the task's authority.
 type messageEnv struct {
 	cfg    Config
 	now    func() time.Time
@@ -411,7 +411,7 @@ type messageEnv struct {
 	agentFor func(host, name string) (*Agent, error)
 	// typeInto types text into pane on host.
 	typeInto func(host, pane, text string) error
-	// enforce is the autonomy check a step takes for by (Config.enforce).
+	// enforce is the breaker check a step takes for by (Config.enforce).
 	enforce func(b Task, action, by string) (string, error)
 	note    func(id, text string) error
 	logf    func(format string, args ...any)
@@ -729,7 +729,7 @@ type attemptOpts struct {
 	// socket) takes it now, behind its running turn: tell's immediate path
 	// for a message without not_after.
 	Push bool
-	// By is the sender, whose autonomy check gates a steer.
+	// By is the sender, whose breaker check gates a steer.
 	By string
 }
 
@@ -815,7 +815,7 @@ func (env messageEnv) interrupt(m *messageRecord, b Task, p messagePeer, perr er
 }
 
 // steerRPC steers a native-RPC worker's running turn (rpcSteerMessage, which
-// runs the task and autonomy checks), under the message's own request id.
+// runs the task and breaker checks), under the message's own request id.
 func (env messageEnv) steerRPC(m *messageRecord, b Task, p messagePeer, body, by string, now time.Time) (bool, error) {
 	m.Attempt = &messageAttempt{At: now, Transport: messageViaSteer}
 	if err := writeMessage(*m); err != nil {
@@ -838,7 +838,7 @@ func (env messageEnv) steerRPC(m *messageRecord, b Task, p messagePeer, body, by
 // steerSocket steers a local pi worker's running turn over its control
 // socket (prompt mode steer), with the checks rpcSteerMessage makes for a
 // native-RPC worker: its task is in_progress and by passes the steer
-// autonomy check (class 3), and a note of the attempt goes on the task
+// circuit breaker, and a note of the attempt goes on the task
 // before anything is sent. The worker's extension refuses a steer once its
 // turn has ended; then nothing was sent, and the message goes next_turn.
 func (env messageEnv) steerSocket(m *messageRecord, b Task, p messagePeer, body, by string, now time.Time) (bool, error) {
@@ -848,7 +848,7 @@ func (env messageEnv) steerSocket(m *messageRecord, b Task, p messagePeer, body,
 	}
 	auto, err := env.enforce(b, "steer", by)
 	if err != nil {
-		m.Degraded = fmt.Sprintf("the steer autonomy check (quartermaster autonomy check %s --action steer) did not pass for %s: %v", b.ID, by, err)
+		m.Degraded = fmt.Sprintf("the steer check did not pass for %s: %v", by, err)
 		return false, nil
 	}
 	if err := env.note(b.ID, socketSteerNote(auto, m.ID, by, body)); err != nil {

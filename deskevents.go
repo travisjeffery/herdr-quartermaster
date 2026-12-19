@@ -30,7 +30,7 @@ type DeskEventKind string
 const (
 	// DeskDecisionNeeded escalates what waits on the operator: an approval
 	// prompt the background coordinator has not resolved, a needs_me
-	// question it may not answer (RUN:, CRITICAL:, above the dial, or
+	// question it may not answer (RUN:, CRITICAL:, a stop line, or
 	// missing evidence) or has left unanswered past its deadline, a safety
 	// alert, or a question the background coordinator's own pi raised.
 	DeskDecisionNeeded DeskEventKind = "decision_needed"
@@ -43,14 +43,12 @@ const (
 
 // Why a decision_needed item reached the operator. A needs_me question the
 // background coordinator may not answer carries the shared gate's reason
-// (needsMeGate*: run_command, not_structured, critical, no_recommendation,
-// no_class, above_max_class, above_level); a safety alert its inbox kind.
+// (needsMeGate*); a safety alert its inbox kind.
 const (
 	deskReasonPrompt            = "approval_prompt"
 	deskReasonClassifierDenial  = "classifier_denial"
 	deskReasonAgentBlocked      = "agent_blocked"
 	deskReasonDeadline          = "unanswered_deadline"
-	deskClassifierDenialClass   = 9
 	deskEventsDirName           = "events"
 	deskEscalationsFile         = "escalations.json"
 	deskCursorFile              = "cursor.json"
@@ -76,8 +74,7 @@ type DeskEventSource struct {
 	At   time.Time `json:"at"`
 }
 
-// DeskEvent is one desk inbox item. Pointer fields are null when unknown:
-// a question with no CLASS line has no class, not class 0.
+// DeskEvent is one desk inbox item.
 type DeskEvent struct {
 	Kind DeskEventKind `json:"kind"`
 	Task string        `json:"bead,omitempty"` // compat: phase B (#434)
@@ -85,7 +82,10 @@ type DeskEvent struct {
 	// background coordinator itself (layer2Target) for a question its own pi
 	// raised (layer2decisions.go).
 	Target string `json:"target,omitempty"`
-	// Class is the impact class of what answering releases, when known.
+	// Stop is the stop line this decision crosses, in words.
+	Stop string `json:"stop,omitempty"`
+	// Class is what an event written before the dial was removed carries.
+	// Nothing writes it; a class of 8 or 9 still reads as a stop line.
 	Class *int `json:"class,omitempty"`
 	// Question is what the operator is asked: the needs_me question, the
 	// approval prompt's own lines, the RUN: command, or the safety alert;
@@ -650,10 +650,9 @@ func deskLiveDecisions(cfg Config, th *Thread, snoozes SnoozeState, now time.Tim
 		e.ExpectHash = p.Hash
 		e.Reason = deskReasonPrompt
 		if p.Countdown != "" {
-			// A classifier denial is class 9: only the operator answers it,
-			// and it denies itself when the countdown ends.
-			class := deskClassifierDenialClass
-			e.Class, e.Reason = &class, deskReasonClassifierDenial
+			// Only the operator answers a classifier denial, and it denies
+			// itself when the countdown ends.
+			e.Stop, e.Reason = "a classifier denial", deskReasonClassifierDenial
 			promptAfter = 0
 		}
 		return []deskCandidate{{event: e, thread: th, after: promptAfter}}, true
@@ -667,7 +666,7 @@ func deskLiveDecisions(cfg Config, th *Thread, snoozes SnoozeState, now time.Tim
 	fp := asked(th.Task)
 	e := base("needs_me", fp, InboxCondition{Kind: "needs_me", Task: id, Key: fp})
 	after := time.Duration(0)
-	if g, reason, _ := evaluateNeedsMeGate(cfg, th.Task, maxStanding); g != nil {
+	if g, reason, _ := evaluateNeedsMeGate(th.Task); g != nil {
 		// The background coordinator may answer it; past the deadline the
 		// operator hears anyway.
 		e.Reason, after = deskReasonDeadline, cfg.escalateNeedsMeAfter()
@@ -679,7 +678,7 @@ func deskLiveDecisions(cfg Config, th *Thread, snoozes SnoozeState, now time.Tim
 }
 
 // fillDeskQuestion copies a needs_me thread's question into e: its RUN:
-// command, or its question, options, recommendation, class and hash.
+// command, or its question, options, recommendation, stop line and hash.
 func fillDeskQuestion(e *DeskEvent, th Thread) {
 	if cmd := runCommand(th); cmd != "" {
 		e.Question = "RUN: " + cmd
@@ -694,10 +693,7 @@ func fillDeskQuestion(e *DeskEvent, th Thread) {
 	e.Options = questionOptions(q.Options)
 	e.Recommendation = q.recommendation()
 	e.ExpectHash = q.Hash
-	if q.ClassN >= 0 {
-		class := q.ClassN
-		e.Class = &class
-	}
+	e.Stop = q.stopReason()
 }
 
 // deskAlertDecisions turns alert inbox items whose cause still stands into
@@ -1263,7 +1259,7 @@ func deskTapLinks(cfg Config, th Thread, e DeskEvent, now time.Time, logf func(s
 	switch {
 	case th.Prompt != nil && th.Prompt.Hash == e.ExpectHash:
 		if e.Reason == deskReasonClassifierDenial {
-			return nil // class 9: answered deliberately, never by a stray tap
+			return nil // answered deliberately, never by a stray tap
 		}
 		links, err = mintTapLinks(secret, base, th.Task.ID, *th.Prompt, now)
 	default:
@@ -1288,4 +1284,16 @@ func deskTapLinks(cfg Config, th Thread, e DeskEvent, now time.Time, logf func(s
 		out = append(out, DeskTapLink{Option: l.Option.Number, Label: l.Option.Label, URL: l.URL, Expires: l.Exp})
 	}
 	return out
+}
+
+// stopReason is the stop line an event carries, reading a pre-change class
+// of 8 or 9 as one.
+func (e DeskEvent) stopReason() string {
+	if e.Stop != "" {
+		return e.Stop
+	}
+	if e.Class != nil && *e.Class >= 8 {
+		return "something only the operator decides"
+	}
+	return ""
 }

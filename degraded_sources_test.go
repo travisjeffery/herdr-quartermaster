@@ -373,7 +373,6 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 	cfg.Forge = forgeNone
 	cfg.Tracker = trackerLinear
 	cfg.LinearPrefixes = []string{"ENG"}
-	cfg.Autonomy.Level = 2 // flag rather than close so Acted records likely_stale
 
 	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
 	prevLinearAt := now.Add(-2 * time.Hour)
@@ -923,7 +922,7 @@ func TestPiLaunchSucceedsWithCorruptQuotaObservation(t *testing.T) {
 	}
 
 	cfg := defaultConfig()
-	args, err := cfg.piLaunch(localHost, cfg.agentArgs("pi", false), "worker", "task-q1")
+	args, err := cfg.piLaunch(localHost, cfg.agentArgs("pi"), "worker", "task-q1")
 	if err != nil {
 		t.Fatalf("piLaunch aborted on corrupt external quota observation: %v", err)
 	}

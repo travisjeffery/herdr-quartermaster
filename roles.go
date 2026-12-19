@@ -553,8 +553,8 @@ func unknownRoles(cfg Config, threads []Thread, taskLists ...[]Task) []string {
 // args (and optional bypass args), applying role overrides (model, thinking,
 // extra args, pi exclude_tools), and appending trailing subcommands such as
 // resumeArgs.
-func (c Config) workerArgs(kind string, bypass bool, role EffectiveRole, extra ...string) []string {
-	args := applyRoleArgs(kind, c.agentArgs(kind, bypass), role)
+func (c Config) workerArgs(kind string, role EffectiveRole, extra ...string) []string {
+	args := applyRoleArgs(kind, c.agentArgs(kind), role)
 	return append(args, extra...)
 }
 
@@ -833,33 +833,33 @@ func loadRoleInstructions(role EffectiveRole) (string, error) {
 // briefForRole builds the initial worker prompt for role. For the default
 // implementer role with worktree=true and no role-specific instructions, it
 // returns the exact existing brief() output for full backward compatibility.
-func briefForRole(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
-	return briefForRoleWithForge(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, true)
+func briefForRole(cfg Config, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
+	return briefForRoleWithForge(cfg, b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, true)
 }
 
-func briefForRoleWithForge(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func briefForRoleWithForge(cfg Config, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	briefKind := role.Brief
 	switch briefKind {
 	case roleReviewer:
-		return reviewerBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+		return reviewerBrief(cfg, b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	case roleInvestigator:
-		return investigatorBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+		return investigatorBrief(cfg, b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	case roleRollout:
-		return rolloutBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+		return rolloutBrief(cfg, b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	case roleAutoresearch:
-		return autoresearchBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+		return autoresearchBrief(cfg, b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	default:
-		return implementerBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+		return implementerBrief(cfg, b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 	}
 }
 
-func implementerBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func implementerBrief(cfg Config, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	var out string
 	if role.Worktree {
-		out = briefWithForge(b, branch, workdir, linear, globalInstructions, useGitHub)
+		out = briefWithForge(cfg, b, branch, workdir, linear, globalInstructions, useGitHub)
 	} else {
 		// Implementer brief template explicitly configured with worktree = false.
-		base := briefWithForge(b, branch, workdir, linear, globalInstructions, useGitHub)
+		base := briefWithForge(cfg, b, branch, workdir, linear, globalInstructions, useGitHub)
 		oldLine := fmt.Sprintf("It is already claimed for you. Worktree %s on branch %s.\n", workdir, branch)
 		newLine := fmt.Sprintf("It is already claimed for you. Role: %s (worktree disabled). Working directory: %s (isolated role directory; no git worktree or branch was created).\n", role.Name, workdir)
 		if repoRef != "" {
@@ -876,14 +876,14 @@ type roleBriefData struct {
 	Workdir, Branch, RepoRef   string
 	Linear, Target, Kind       string
 	CloseExample               string
-	SpendLimit, ExpectEnv      string
+	ExpectEnv, Authority       string
 	RunningLabel               string
 	Worktree, UseGitHub        bool
 }
 
 // roleBrief renders the role's brief template (prompts/briefs/<kind>.md) and
 // appends the standing and role instructions.
-func roleBrief(kind, label, closeExample string, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func roleBrief(cfg Config, kind, label, closeExample string, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	target, _ := rolloutTarget(b)
 	if kind != roleRollout {
 		target = ""
@@ -894,7 +894,7 @@ func roleBrief(kind, label, closeExample string, b Task, role EffectiveRole, bra
 		Workdir: workdir, Branch: branch, RepoRef: repoRef,
 		Linear: linear, Target: target, Kind: kind,
 		CloseExample: closeExample,
-		SpendLimit:   spendLimitText, ExpectEnv: expectEnv,
+		ExpectEnv:    expectEnv, Authority: cfg.authorityBrief(b, kind, useGitHub),
 		RunningLabel: autoresearchRunningLabel,
 		Worktree:     role.Worktree, UseGitHub: useGitHub,
 	}))
@@ -920,20 +920,20 @@ func appendRoleInstructions(base, roleName, roleInstructions string) string {
 	return base + fmt.Sprintf("\nRole instructions (%s):\n%s\n", roleName, strings.TrimSpace(roleInstructions))
 }
 
-func reviewerBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
-	return roleBrief(roleReviewer, "reviewer", "<head SHA reviewed, verdict, and evidence>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+func reviewerBrief(cfg Config, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+	return roleBrief(cfg, roleReviewer, "reviewer", "<head SHA reviewed, verdict, and evidence>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 }
 
-func investigatorBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
-	return roleBrief(roleInvestigator, "investigator", "<root cause or findings summary and evidence>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+func investigatorBrief(cfg Config, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+	return roleBrief(cfg, roleInvestigator, "investigator", "<root cause or findings summary and evidence>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 }
 
-func rolloutBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
-	return roleBrief(roleRollout, "rollout", "<what rolled out and how live health and acceptance criteria were verified>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+func rolloutBrief(cfg Config, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+	return roleBrief(cfg, roleRollout, "rollout", "<what rolled out and how live health and acceptance criteria were verified>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 }
 
-func autoresearchBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
-	return roleBrief(roleAutoresearch, "autoresearch", "", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
+func autoresearchBrief(cfg Config, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+	return roleBrief(cfg, roleAutoresearch, "autoresearch", "", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 }
 
 // rolesCmd implements `quartermaster roles [--json]`: read-only view of all

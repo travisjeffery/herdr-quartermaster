@@ -148,7 +148,7 @@ func openDecisionsOf(c *Catchup) []openDecision {
 		}
 		seen[a.ID] = true
 		out = append(out, openDecision{
-			ID: a.ID, Kind: a.Kind, Task: a.Task, Subject: a.Subject, Class: a.Class,
+			ID: a.ID, Kind: a.Kind, Task: a.Task, Subject: a.Subject, Class: -1,
 			Question: decisionQuestionText(firstNonEmpty(a.Question, a.Title)),
 		})
 	}
@@ -362,7 +362,7 @@ func recordTaskDecisionsAnswered(task, answer, by, via string) error {
 // first, as catch-up events. It is empty without a Postgres store.
 func answeredDecisionsSince(ctx context.Context, rt *pgRuntime, since time.Time, limit int) ([]CatchupEvent, error) {
 	rows, err := rt.appDB.Pool().Query(ctx, `
-		SELECT id, kind, COALESCE(task_id, ''), class, answer, answered_by, via, resolved_at
+		SELECT id, kind, COALESCE(task_id, ''), answer, answered_by, via, resolved_at
 		  FROM qm_core.decisions
 		 WHERE state = 'answered' AND resolved_at > $1
 		 ORDER BY resolved_at DESC
@@ -374,7 +374,7 @@ func answeredDecisionsSince(ctx context.Context, rt *pgRuntime, since time.Time,
 	var out []CatchupEvent
 	for rows.Next() {
 		var e CatchupEvent
-		if err := rows.Scan(&e.ID, &e.Kind, &e.Task, &e.Class, &e.Answer, &e.By, &e.Via, &e.At); err != nil {
+		if err := rows.Scan(&e.ID, &e.Kind, &e.Task, &e.Answer, &e.By, &e.Via, &e.At); err != nil {
 			return nil, err
 		}
 		e.At = e.At.UTC()
@@ -481,7 +481,7 @@ const decisionAnswersShown = 50
 
 // operatorAnswersSince is what the operator answered since the last check,
 // from the decision ledger, as catch-up events. An answer the coordinator or
-// the dial gave is already among the AUTO steps, so only the operator's are
+// a deadline gave is already among the AUTO steps, so only the operator's are
 // listed. It is empty without a Postgres store or on any error: the
 // catch-up is complete without it.
 func (s *tapServer) operatorAnswersSince(ctx context.Context, since time.Time) []CatchupEvent {

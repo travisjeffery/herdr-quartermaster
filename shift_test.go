@@ -73,7 +73,7 @@ type fakeShiftHarness struct {
 	pr          *PR
 	review      *ReviewLoopState
 	milestones  []MilestoneRecord
-	level       int
+	paused      bool
 	liveAsk     bool
 	callerPane  string
 	startErr    error
@@ -112,7 +112,13 @@ func (f *fakeShiftHarness) env(cfg Config) shiftEnv {
 			return nil
 		},
 		enforce: func(b Task, by string) (string, error) {
-			return allow(b.ID, by, "shift", classHousekeeping, f.level, "")
+			if cfg.isOperator(by) {
+				return "", nil
+			}
+			if f.paused {
+				return "", errBreaker
+			}
+			return autoPrefix(by), nil
 		},
 		agents: func(host string) ([]Agent, error) {
 			return slices.Clone(f.agents), nil
@@ -284,7 +290,6 @@ func TestShiftWorktreeHandoffArtifactNoteFreshSessionAndGitPreserved(t *testing.
 				SHA:   headSHA,
 			},
 		}},
-		level:      5,
 		exitOnQuit: true,
 		now:        t0.Add(time.Hour),
 	}
@@ -355,7 +360,7 @@ func TestShiftWorktreeHandoffArtifactNoteFreshSessionAndGitPreserved(t *testing.
 			t.Errorf("HANDOFF note missing %q:\n%s", must, f.notes[0])
 		}
 	}
-	if !strings.HasPrefix(f.notes[1], "AUTO: [coordinator L5 C3] shifted task-1") {
+	if !strings.HasPrefix(f.notes[1], "AUTO: [coordinator] shifted task-1") {
 		t.Errorf("unexpected AUTO note: %q", f.notes[1])
 	}
 
@@ -417,7 +422,7 @@ func TestShiftWorktreeHandoffArtifactNoteFreshSessionAndGitPreserved(t *testing.
 	}
 
 	// Verify journal entry recorded.
-	if len(f.journal) != 1 || f.journal[0].Kind != journalShift || f.journal[0].Class != classHousekeeping || !f.journal[0].Pass {
+	if len(f.journal) != 1 || f.journal[0].Kind != journalShift || f.journal[0].Class != -1 || !f.journal[0].Pass {
 		t.Fatalf("unexpected journal records: %+v", f.journal)
 	}
 
@@ -487,7 +492,6 @@ func TestShiftRoleDirWithoutWorktree(t *testing.T) {
 			Cwd:         rdir,
 		}},
 		panes:      map[string][]Pane{"w5": {{ID: "w5:p1", Agent: "task-rev", Cwd: rdir}}},
-		level:      4,
 		exitOnQuit: true,
 		now:        t0,
 	}
@@ -536,7 +540,7 @@ func TestShiftRefusesActiveTurnBlockedAndLowAutonomy(t *testing.T) {
 	}
 	cfg := defaultConfig()
 
-	baseHarness := func(status string, level int) *fakeShiftHarness {
+	baseHarness := func(status string) *fakeShiftHarness {
 		return &fakeShiftHarness{
 			task: Task{
 				ID:       "task-guard",
@@ -554,13 +558,12 @@ func TestShiftRefusesActiveTurnBlockedAndLowAutonomy(t *testing.T) {
 				Cwd:         rdir,
 			}},
 			panes: map[string][]Pane{"w6": {{ID: "w6:p1", Agent: "task-guard", Cwd: rdir}}},
-			level: level,
 			now:   t0,
 		}
 	}
 
 	// 1. Mid-turn working agent refused without --force, zero side effects.
-	f1 := baseHarness("working", 5)
+	f1 := baseHarness("working")
 	if _, err := shiftWorker(cfg, f1.env(cfg), "task-guard", ShiftOpts{By: "coordinator"}); !errors.Is(err, errShiftActiveTurn) {
 		t.Fatalf("working agent without --force: err=%v, want errShiftActiveTurn", err)
 	}
@@ -572,47 +575,48 @@ func TestShiftRefusesActiveTurnBlockedAndLowAutonomy(t *testing.T) {
 	}
 
 	// 2. Blocked agent refused without --force.
-	f2 := baseHarness("blocked", 5)
+	f2 := baseHarness("blocked")
 	if _, err := shiftWorker(cfg, f2.env(cfg), "task-guard", ShiftOpts{By: "coordinator"}); !errors.Is(err, errShiftActiveTurn) {
 		t.Fatalf("blocked agent without --force: err=%v, want errShiftActiveTurn", err)
 	}
 
 	// 3. Active control-socket approval ask refused without --force.
-	f3 := baseHarness("idle", 5)
+	f3 := baseHarness("idle")
 	f3.liveAsk = true
 	if _, err := shiftWorker(cfg, f3.env(cfg), "task-guard", ShiftOpts{By: "coordinator"}); !errors.Is(err, errShiftActiveTurn) {
 		t.Fatalf("live ask without --force: err=%v, want errShiftActiveTurn", err)
 	}
 
 	// 4. Caller's own active pane refused without --force.
-	f4 := baseHarness("idle", 5)
+	f4 := baseHarness("idle")
 	f4.callerPane = "w6:p1"
 	if _, err := shiftWorker(cfg, f4.env(cfg), "task-guard", ShiftOpts{By: "coordinator"}); !errors.Is(err, errShiftActiveTurn) {
 		t.Fatalf("caller pane without --force: err=%v, want errShiftActiveTurn", err)
 	}
 
-	// 5. Class 3 autonomy enforced: Level 2 denied for coordinator with zero side effects.
-	f5 := baseHarness("idle", 2)
-	if _, err := shiftWorker(cfg, f5.env(cfg), "task-guard", ShiftOpts{By: "coordinator"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 3") {
-		t.Fatalf("L2 coordinator shift: err=%v, want errNotAutonomous class 3", err)
+	// 5. A tripped breaker denies the coordinator with zero side effects.
+	f5 := baseHarness("idle")
+	f5.paused = true
+	if _, err := shiftWorker(cfg, f5.env(cfg), "task-guard", ShiftOpts{By: "coordinator"}); !errors.Is(err, errBreaker) {
+		t.Fatalf("paused coordinator shift: err=%v, want errBreaker", err)
 	}
 	if len(f5.closedPanes) != 0 || len(f5.notes) != 0 {
-		t.Fatalf("denied autonomy shift had side effects: closed=%v notes=%v", f5.closedPanes, f5.notes)
+		t.Fatalf("denied paused shift had side effects: closed=%v notes=%v", f5.closedPanes, f5.notes)
 	}
 	if _, ok, _ := loadShiftHandoff("task-guard"); ok {
-		t.Fatal("denied autonomy shift must not write handoff artifact")
+		t.Fatal("denied paused shift must not write handoff artifact")
 	}
 
-	// 6. --by TJ allowed at Level 2 with no AUTO note.
+	// 6. --by TJ allowed while paused, with no AUTO note.
 	if _, err := shiftWorker(cfg, f5.env(cfg), "task-guard", ShiftOpts{By: "TJ"}); err != nil {
-		t.Fatalf("TJ shift at L2 failed: %v", err)
+		t.Fatalf("TJ shift while paused failed: %v", err)
 	}
 	if len(f5.notes) != 1 || !strings.HasPrefix(f5.notes[0], "HANDOFF:") {
 		t.Fatalf("TJ shift notes = %+v, want only HANDOFF note", f5.notes)
 	}
 
 	// 7. --force shifts an actively working agent without typing /exit mid-turn.
-	f6 := baseHarness("working", 5)
+	f6 := baseHarness("working")
 	if _, err := shiftWorker(cfg, f6.env(cfg), "task-guard", ShiftOpts{Force: true, By: "coordinator"}); err != nil {
 		t.Fatalf("forced shift failed: %v", err)
 	}
@@ -638,9 +642,8 @@ func TestShiftExitedWorkerSplitPaneQueuedBriefAndValidation(t *testing.T) {
 
 	// Validation fail-closed cases.
 	fVal := &fakeShiftHarness{
-		task:  Task{ID: "task-closed", Status: StatusClosed},
-		level: 5,
-		now:   t0,
+		task: Task{ID: "task-closed", Status: StatusClosed},
+		now:  t0,
 	}
 	if _, err := shiftWorker(cfg, fVal.env(cfg), "../escape", ShiftOpts{}); !errors.Is(err, errShift) {
 		t.Fatalf("invalid task id should fail closed: %v", err)
@@ -660,7 +663,6 @@ func TestShiftExitedWorkerSplitPaneQueuedBriefAndValidation(t *testing.T) {
 		worktrees: []Worktree{{Branch: branch, Path: wtDir, Linked: true, WorkspaceID: "w9"}},
 		panes:     map[string][]Pane{"w9": {{ID: "w9:p1", Agent: "", Cwd: wtDir}}},
 		startErr:  errors.New("agent_not_ready: folder trust prompt"),
-		level:     5,
 		now:       t0,
 	}
 	res, err := shiftWorker(cfg, fExited.env(cfg), "task-1", ShiftOpts{By: "coordinator"})
@@ -696,7 +698,6 @@ func TestShiftExitedWorkerSplitPaneQueuedBriefAndValidation(t *testing.T) {
 		}},
 		worktrees:  []Worktree{{Branch: branch, Path: wtDir, Linked: true, WorkspaceID: "w9"}},
 		panes:      map[string][]Pane{"w9": {{ID: "w9:p1", Agent: "task-1", Cwd: wtDir}, {ID: "w9:p9", Agent: "", Cwd: wtDir}}},
-		level:      5,
 		exitOnQuit: true,
 		now:        t0.Add(time.Minute),
 	}
@@ -733,7 +734,7 @@ func TestShiftFormatsUncappedReviewLoopWithoutSlashZero(t *testing.T) {
 		t.Fatalf("formatHandoffNote rendered unexpected uncapped review string: %q", note)
 	}
 
-	brief := buildShiftBrief(
+	brief := buildShiftBrief(defaultConfig(),
 		Task{ID: "task-uncap", Title: "Uncapped shift", Status: StatusInProgress},
 		EffectiveRole{Name: roleImplementer, Worktree: true, Brief: roleImplementer},
 		h,

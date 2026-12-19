@@ -239,7 +239,7 @@ func (r *digestRun) deliverOnce(dest string) error {
 	// From 7 up the digest is all the operator hears, so it arrives even when
 	// empty: quiet must look different from broken. Output asked for on stdout
 	// is always written.
-	if dest != OutboxDestStdout && !r.always && !d.worthNotifying() && !digestOnly(r.cfg) {
+	if dest != OutboxDestStdout && !r.always && !d.worthNotifying() {
 		// Nothing to announce here: prune what stopped pending, as a full
 		// render does, without sending.
 		return commitOutboxChannel(ch, OutboxSurfaceDigest, cands, r.cursor(), r.now)
@@ -289,7 +289,7 @@ func (r *digestRun) status() string {
 			sent = append(sent, s)
 		}
 	}
-	wantNotify := r.always || r.render.worthNotifying() || digestOnly(r.cfg)
+	wantNotify := r.always || r.render.worthNotifying()
 	switch {
 	case len(sent) > 0:
 		return "notified " + strings.Join(sent, ", ")
@@ -329,18 +329,8 @@ func commitOutboxChannel(channel, seedFrom string, candidates []OutboxCandidate,
 	})
 }
 
-// digestOnly says whether the global dial is in its digest-only reporting
-// band (docs/design/autonomy-dial.md, "What TJ hears").
-func digestOnly(cfg Config) bool {
-	s, err := loadAutonomy()
-	if err != nil {
-		return true // can't tell: deliver rather than go quiet
-	}
-	g, _ := cfg.Autonomy.capped(s, "", cfg.Autonomy.global(s), autonomyStopped(), time.Now())
-	return g >= digestOnlyLevel
-}
-
-const digestOnlyLevel = 7
+// A quiet digest used to go out only at a high dial level, which the
+// configured level never reached. Quiet digests simply aren't sent.
 
 func notifyDesktop(title, body string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

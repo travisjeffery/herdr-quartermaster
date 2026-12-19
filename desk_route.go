@@ -165,7 +165,7 @@ func parseDeskRoute(text string) (deskRoute, bool) {
 			return deskRoute{}, false
 		}
 		target := fields[1]
-		if target != layer2Target && !isValidDeskAutonomyTaskID(target) {
+		if target != layer2Target && !isValidDeskMutationTaskID(target) {
 			return deskRoute{}, false
 		}
 		n, _ := strconv.Atoi(fields[2])
@@ -282,9 +282,6 @@ func (r *deskRouter) answerArgs(e DeskEvent, n int) []string {
 		return []string{"answer", e.Target, choice, "--expect", e.ExpectHash, "--by", r.operator}
 	case kind == "prompt" && e.Task != "":
 		args := []string{"answer", e.Task, choice, "--expect", e.ExpectHash}
-		if e.Class != nil {
-			args = append(args, "--class", strconv.Itoa(*e.Class))
-		}
 		return append(args, "--by", r.operator)
 	case kind == "needs_me" && e.Task != "" && !strings.HasPrefix(e.Question, "RUN: "):
 		return []string{"answer", e.Task, choice, "--question", "--expect", e.ExpectHash, "--by", r.operator}

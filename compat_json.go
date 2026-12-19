@@ -26,16 +26,6 @@ func (v *BlockerState) UnmarshalJSON(data []byte) error {
 	return compatjson.Unmarshal(data, (*plain)(v))
 }
 
-func (v BudgetClock) MarshalJSON() ([]byte, error) {
-	type plain BudgetClock
-	return compatjson.Marshal(plain(v))
-}
-
-func (v *BudgetClock) UnmarshalJSON(data []byte) error {
-	type plain BudgetClock
-	return compatjson.Unmarshal(data, (*plain)(v))
-}
-
 func (v CoordinatorHandoff) MarshalJSON() ([]byte, error) {
 	type plain CoordinatorHandoff
 	return compatjson.Marshal(plain(v))
@@ -573,16 +563,6 @@ func (v delegationCheck) MarshalJSON() ([]byte, error) {
 
 func (v *delegationCheck) UnmarshalJSON(data []byte) error {
 	type plain delegationCheck
-	return compatjson.Unmarshal(data, (*plain)(v))
-}
-
-func (v deskAutonomyResponse) MarshalJSON() ([]byte, error) {
-	type plain deskAutonomyResponse
-	return compatjson.Marshal(plain(v))
-}
-
-func (v *deskAutonomyResponse) UnmarshalJSON(data []byte) error {
-	type plain deskAutonomyResponse
 	return compatjson.Unmarshal(data, (*plain)(v))
 }
 
@@ -1149,18 +1129,6 @@ func (v questionCardInput) MarshalJSON() ([]byte, error) {
 // milestoneInput is decoded strictly; its reader normalizes first, so it has no UnmarshalJSON.
 func (v milestoneInput) MarshalJSON() ([]byte, error) {
 	type plain milestoneInput
-	return compatjson.Marshal(plain(v))
-}
-
-// deskAutonomyAssertionOptionsRequest is decoded strictly; its reader normalizes first, so it has no UnmarshalJSON.
-func (v deskAutonomyAssertionOptionsRequest) MarshalJSON() ([]byte, error) {
-	type plain deskAutonomyAssertionOptionsRequest
-	return compatjson.Marshal(plain(v))
-}
-
-// deskAutonomyRequest is decoded strictly; its reader normalizes first, so it has no UnmarshalJSON.
-func (v deskAutonomyRequest) MarshalJSON() ([]byte, error) {
-	type plain deskAutonomyRequest
 	return compatjson.Marshal(plain(v))
 }
 

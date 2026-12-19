@@ -11,7 +11,7 @@ tools over a **stdio-only** subprocess conforming to the official **MCP
 - **Not auto-enabled in agent launch configs:** invoking `quartermaster mcp
   serve` is opt-in; existing agent launch configurations are unchanged.
 - **Zero operator verbs ever:** operator authority verbs (`decision.answer`,
-  `autonomy.*`, `close --by operator`, `plan.approve`, `obligation.report`,
+  `breaker reset`, `close --by operator`, `plan.approve`, `obligation.report`,
   `tap.links`) and `qm_run_wait` are permanently absent from every profile.
 
 ## Wire protocol (`2026-07-28`)
@@ -187,7 +187,7 @@ mutating tool:
   single auditable tool name without hidden sub-action dispatch.
 
 - **`qm_ask`**: writes the exact same `question.json`, mirrored
-  `QUESTION:/OPTIONS:/CLASS:` task note, `needs_me` status, and journal record
+  `QUESTION:/OPTIONS:/STOP:` task note, `needs_me` status, and journal record
   as `quartermaster card ask`. Returns `state: "open"`,
   `wait_kind: "approval_required"`, `authorization: {"status": "requested",
   "receipt_id": null}`, and only a non-secret `/inbox` `review_url` (never
@@ -254,7 +254,7 @@ mutating tool:
 ## Permanently absent verbs and security boundaries
 
 - **Operator verbs are permanently absent from every profile:**
-  `decision.answer`, `autonomy.*`, `close --by operator`, `plan.approve`,
+  `decision.answer`, `breaker reset`, `close --by operator`, `plan.approve`,
   `obligation.report`, `tap.links`, and arbitrary shell/argv execution are
   never advertised in `tools/list` and return JSON-RPC `-32602` on direct
   `tools/call`.

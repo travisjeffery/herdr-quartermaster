@@ -150,26 +150,6 @@ func deskSharedFlagPositionals(name string, args []string) []string {
 	return pos
 }
 
-// deskLockAutonomyTasks is LockTasks for `quartermaster autonomy`: the
-// tasks `level N <task>...`, `grant <task>` and `revoke <task>` change.
-func deskLockAutonomyTasks(args []string) []string {
-	pos := deskSharedFlagPositionals("autonomy", args)
-	if len(pos) == 0 {
-		return nil
-	}
-	switch pos[0] {
-	case "level":
-		if len(pos) > 2 {
-			return pos[2:]
-		}
-	case "grant", "revoke":
-		if len(pos) > 1 {
-			return pos[1:2]
-		}
-	}
-	return nil
-}
-
 // deskLockTaskCmdTasks is LockTasks for `quartermaster task`: the task its
 // changing verbs name. Notes and reads are not locked.
 func deskLockTaskCmdTasks(args []string) []string {
@@ -201,10 +181,15 @@ func deskLockTaskCmdTasks(args []string) []string {
 // whole set reads here. Notes, reads and delegation are not locked.
 var deskLaneTaskLocks = map[string]func([]string) []string{
 	"answer":   deskLockSharedFlagTask("answer"),
-	"autonomy": deskLockAutonomyTasks,
 	"close":    deskLockSharedFlagTask("close"),
 	"dispatch": deskLockSharedFlagTask("dispatch"),
 	"resolve":  deskLockSharedFlagTask("resolve"),
 	"resume":   deskLockSharedFlagTasks("resume"),
 	"task":     deskLockTaskCmdTasks,
+	"breaker": func(args []string) []string {
+		if len(args) > 1 && args[0] == "reset" {
+			return args[1:]
+		}
+		return nil
+	},
 }

@@ -27,7 +27,6 @@ func postDeskAction(t *testing.T, s *tapServer, body string, h http.Header) (int
 
 func TestDeskActionsRefuseWhatTheyDoNotTake(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.Autonomy.Max = 6
 	s := newDeskActionServer(t, cfg)
 	for _, tc := range []struct {
 		name string
@@ -35,37 +34,30 @@ func TestDeskActionsRefuseWhatTheyDoNotTake(t *testing.T) {
 		h    http.Header
 		want int
 	}{
-		{"cross-origin", `{"verb":"AUTONOMY_OFF","key":"k1"}`, tapGuardHeaders("Origin", "https://evil.example", "Content-Type", "application/json", tapDeskCSRFHeader, tapDeskCSRFValue), http.StatusForbidden},
-		{"no CSRF header", `{"verb":"AUTONOMY_OFF","key":"k1"}`, tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json"), http.StatusForbidden},
-		{"form body", `verb=AUTONOMY_OFF`, tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/x-www-form-urlencoded", tapDeskCSRFHeader, tapDeskCSRFValue), http.StatusUnsupportedMediaType},
-		{"unknown field", `{"verb":"AUTONOMY_OFF","key":"k1","by":"coordinator"}`, deskMutationHeaders(), http.StatusBadRequest},
+		{"cross-origin", `{"verb":"CREATE_TASK","key":"k1"}`, tapGuardHeaders("Origin", "https://evil.example", "Content-Type", "application/json", tapDeskCSRFHeader, tapDeskCSRFValue), http.StatusForbidden},
+		{"no CSRF header", `{"verb":"CREATE_TASK","key":"k1"}`, tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/json"), http.StatusForbidden},
+		{"form body", `verb=CREATE_TASK`, tapGuardHeaders("Origin", tapGuardName, "Content-Type", "application/x-www-form-urlencoded", tapDeskCSRFHeader, tapDeskCSRFValue), http.StatusUnsupportedMediaType},
+		{"unknown field", `{"verb":"CREATE_TASK","key":"k1","by":"coordinator"}`, deskMutationHeaders(), http.StatusBadRequest},
 		{"unknown verb", `{"verb":"CLOSE","target":"t-ab12","key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
 		{"answer is not an action", `{"verb":"ANSWER","target":"t-ab12","key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
-		{"no key", `{"verb":"AUTONOMY_OFF"}`, deskMutationHeaders(), http.StatusBadRequest},
-		{"bad key", `{"verb":"AUTONOMY_OFF","key":"../x"}`, deskMutationHeaders(), http.StatusBadRequest},
+		{"no key", `{"verb":"CREATE_TASK"}`, deskMutationHeaders(), http.StatusBadRequest},
+		{"bad key", `{"verb":"CREATE_TASK","key":"../x"}`, deskMutationHeaders(), http.StatusBadRequest},
 		{"merge without target", `{"verb":"MERGE","key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
 		{"merge odd target", `{"verb":"MERGE","target":"https://evil.example/x","key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
 		{"stop layer 2", `{"verb":"STOP","target":"` + layer2Target + `","key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
 		{"unknown argument", `{"verb":"STOP","target":"t-ab12","args":{"class":"9"},"key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
-		{"target where none is taken", `{"verb":"AUTONOMY_OFF","target":"t-ab12","key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
+		{"target where none is taken", `{"verb":"CREATE_TASK","target":"t-ab12","key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
 		{"task without title", `{"verb":"CREATE_TASK","args":{"title":"  "},"key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
 		{"task in unknown repo", `{"verb":"CREATE_TASK","args":{"title":"x","repo":"nope"},"key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
-		{"level above max", `{"verb":"SET_LEVEL","args":{"level":"7"},"key":"k1"}`, deskMutationHeaders(), http.StatusForbidden},
-		{"level 9", `{"verb":"SET_LEVEL","args":{"level":"9","lease":"1h"},"key":"k1"}`, deskMutationHeaders(), http.StatusForbidden},
-		{"level 8 without lease", `{"verb":"SET_LEVEL","args":{"level":"8"},"key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
-		{"level 8 odd lease", `{"verb":"SET_LEVEL","args":{"level":"8","lease":"30d"},"key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
-		{"lease below 8", `{"verb":"SET_LEVEL","args":{"level":"3","lease":"1h"},"key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
-		{"level not a number", `{"verb":"SET_LEVEL","args":{"level":"03"},"key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
+		{"the dial is gone", `{"verb":"SET_LEVEL","args":{"level":"5"},"key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
+		{"autonomy off is gone", `{"verb":"AUTONOMY_OFF","key":"k1"}`, deskMutationHeaders(), http.StatusBadRequest},
 	} {
 		if code, _, body := postDeskAction(t, s, tc.body, tc.h); code != tc.want {
 			t.Errorf("%s: %d %s, want %d", tc.name, code, body, tc.want)
 		}
 	}
-	if autonomyStopped() {
-		t.Fatal("a refused request turned autonomy off")
-	}
 	// A remote device has no passkey challenge to ask for.
-	rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/actions/assertion/options", strings.NewReader(`{"verb":"AUTONOMY_OFF","key":"k1"}`), deskMutationHeaders(), tapPhoneAddr)
+	rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/actions/assertion/options", strings.NewReader(`{"verb":"CREATE_TASK","key":"k1"}`), deskMutationHeaders(), tapPhoneAddr)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("remote assertion options = %d", rec.Code)
 	}
@@ -76,7 +68,6 @@ func TestDeskActionsRefuseWhatTheyDoNotTake(t *testing.T) {
 
 func TestDeskActionsQueueJobsAndActImmediately(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.Autonomy.Max = 6
 	s := newDeskActionServer(t, cfg)
 
 	// A merge is a job, submitted as the operator.
@@ -104,43 +95,30 @@ func TestDeskActionsQueueJobsAndActImmediately(t *testing.T) {
 		t.Fatalf("GET merge action = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Autonomy off and on, and the global level, take effect at once.
-	code, off, body := postDeskAction(t, s, `{"verb":"AUTONOMY_OFF","key":"off1"}`, deskMutationHeaders())
-	if code != http.StatusOK || off.State != JobStateDone || !autonomyStopped() || !deskActionSyncIDRE.MatchString(off.ID) {
-		t.Fatalf("autonomy off = %d %s", code, body)
+	// Creating a task takes effect at once, and its key is durable.
+	s.deskCreateTask = func(o TaskCreateOpts) (Task, error) { return Task{ID: "t-new", Title: o.Title}, nil }
+	code, off, body := postDeskAction(t, s, `{"verb":"CREATE_TASK","args":{"title":"Write it"},"key":"off1"}`, deskMutationHeaders())
+	if code != http.StatusOK || off.State != JobStateDone || !deskActionSyncIDRE.MatchString(off.ID) {
+		t.Fatalf("create = %d %s", code, body)
 	}
-	if code, again, _ := postDeskAction(t, s, `{"verb":"AUTONOMY_OFF","key":"off1"}`, deskMutationHeaders()); code != http.StatusOK || again.ID != off.ID || !again.Deduped {
-		t.Fatalf("autonomy off again = %d %+v", code, again)
+	if code, again, _ := postDeskAction(t, s, `{"verb":"CREATE_TASK","args":{"title":"Write it"},"key":"off1"}`, deskMutationHeaders()); code != http.StatusOK || again.ID != off.ID || !again.Deduped {
+		t.Fatalf("create again = %d %+v", code, again)
 	}
-	// The same key with other arguments is another action, refused.
-	if code, _, _ := postDeskAction(t, s, `{"verb":"SET_LEVEL","args":{"level":"5"},"key":"same"}`, deskMutationHeaders()); code != http.StatusOK {
-		t.Fatal("set level with a fresh key failed")
-	}
-	if code, _, body := postDeskAction(t, s, `{"verb":"SET_LEVEL","args":{"level":"3"},"key":"same"}`, deskMutationHeaders()); code != http.StatusConflict {
+	if code, _, body := postDeskAction(t, s, `{"verb":"CREATE_TASK","args":{"title":"Other"},"key":"off1"}`, deskMutationHeaders()); code != http.StatusConflict {
 		t.Fatalf("key reused with other arguments = %d %s", code, body)
 	}
-	if code, _, body := postDeskAction(t, s, `{"verb":"AUTONOMY_ON","key":"on1"}`, deskMutationHeaders()); code != http.StatusOK || autonomyStopped() {
-		t.Fatalf("autonomy on = %d %s", code, body)
-	}
-	code, lvl, body := postDeskAction(t, s, `{"verb":"SET_LEVEL","args":{"level":"5"},"key":"lvl1"}`, deskMutationHeaders())
-	st, _ := loadAutonomy()
-	if code != http.StatusOK || lvl.State != JobStateDone || st.Level == nil || *st.Level != 5 {
-		t.Fatalf("set level = %d %s, state %+v", code, body, st.Level)
-	}
-	if code, lease, body := postDeskAction(t, s, `{"verb":"SET_LEVEL","args":{"level":"8","lease":"1h"},"key":"lvl2"}`, deskMutationHeaders()); code != http.StatusOK || lease.State != JobStateDone {
-		t.Fatalf("level 8 lease = %d %s", code, body)
-	}
 	rec = doDeskReq(s, http.MethodGet, tapGuardName+"/desk/actions/"+off.ID, nil, nil, tapPhoneAddr)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"AUTONOMY_OFF"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"CREATE_TASK"`) {
 		t.Fatalf("GET immediate action = %d %s", rec.Code, rec.Body.String())
 	}
+
 }
 
-// In a self-host passkey session every action needs a fresh assertion bound
-// to exactly that action.
+// With passkey_per_decision = "all", a self-host passkey session needs a
+// fresh assertion bound to exactly that action. Under the default only
+// MERGE (and stop lines and closes) do.
 func TestDeskActionsNeedAPasskeyAssertionBoundToTheAction(t *testing.T) {
-	s, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true, Devices: []string{"phone"}}, promptEnv{cfg: Config{Operator: "operator"}}, &tapInboxEnv{})
-	s.fullCfg.Autonomy.Max = 6
+	s, _ := newTestWebAuthnServer(t, TapConfig{Enabled: true, TLS: true, SelfHostWebAuthn: true, PasskeyPerDecision: "all", Devices: []string{"phone"}}, promptEnv{cfg: Config{Operator: "operator"}}, &tapInboxEnv{})
 	va := newVirtualAuthenticator(t, coseAlgES256)
 	_ = enrollPasskeyViaHTTP(t, s, va, "Desk-Key")
 	cookie := loginPasskeyViaHTTP(t, s, va, 1)
@@ -155,8 +133,9 @@ func TestDeskActionsNeedAPasskeyAssertionBoundToTheAction(t *testing.T) {
 		rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+path, bytes.NewReader(raw), headers(), testWebAuthnSelfAddr, cookie)
 		return rec.Code, rec.Body.String()
 	}
-	action := map[string]any{"verb": "AUTONOMY_OFF", "key": "off-1"}
-	if code, body := post("/desk/actions", action); code != http.StatusForbidden || autonomyStopped() {
+	s.deskCreateTask = func(o TaskCreateOpts) (Task, error) { return Task{ID: "t-new", Title: o.Title}, nil }
+	action := map[string]any{"verb": "CREATE_TASK", "args": map[string]any{"title": "Write it"}, "key": "off-1"}
+	if code, body := post("/desk/actions", action); code != http.StatusForbidden {
 		t.Fatalf("bare session = %d %s", code, body)
 	}
 	assertFor := func(body map[string]any, count uint32) map[string]any {
@@ -181,7 +160,7 @@ func TestDeskActionsNeedAPasskeyAssertionBoundToTheAction(t *testing.T) {
 	}
 	// An assertion for one action does not carry another.
 	proof := assertFor(action, 2)
-	other := map[string]any{"verb": "AUTONOMY_ON", "key": "off-1"}
+	other := map[string]any{"verb": "CREATE_TASK", "args": map[string]any{"title": "Other"}, "key": "off-1"}
 	for k, v := range proof {
 		other[k] = v
 	}
@@ -189,11 +168,11 @@ func TestDeskActionsNeedAPasskeyAssertionBoundToTheAction(t *testing.T) {
 		t.Fatalf("assertion for another action = %d %s", code, body)
 	}
 	proof = assertFor(action, 3)
-	signed := map[string]any{"verb": "AUTONOMY_OFF", "key": "off-1"}
+	signed := map[string]any{"verb": "CREATE_TASK", "args": map[string]any{"title": "Write it"}, "key": "off-1"}
 	for k, v := range proof {
 		signed[k] = v
 	}
-	if code, body := post("/desk/actions", signed); code != http.StatusOK || !autonomyStopped() || !strings.Contains(body, `"done"`) {
+	if code, body := post("/desk/actions", signed); code != http.StatusOK || !strings.Contains(body, `"done"`) {
 		t.Fatalf("signed action = %d %s", code, body)
 	}
 	if code, _ := post("/desk/actions", signed); code != http.StatusForbidden {
@@ -207,7 +186,6 @@ func TestDeskActionsNeedAPasskeyAssertionBoundToTheAction(t *testing.T) {
 // first attempt is refused rather than repeated.
 func TestDeskActionKeysSurviveARestart(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.Autonomy.Max = 6
 	s := newDeskActionServer(t, cfg)
 	created := 0
 	create := func(o TaskCreateOpts) (Task, error) {
@@ -220,13 +198,6 @@ func TestDeskActionKeysSurviveARestart(t *testing.T) {
 	if code != http.StatusOK || first.Task != "t-new1" || created != 1 {
 		t.Fatalf("create = %d %s created=%d", code, raw, created)
 	}
-	code, off, raw := postDeskAction(t, s, `{"verb":"AUTONOMY_OFF","key":"off1"}`, deskMutationHeaders())
-	if code != http.StatusOK || !autonomyStopped() {
-		t.Fatalf("autonomy off = %d %s", code, raw)
-	}
-	if err := setAutonomyStopped(false, time.Now()); err != nil {
-		t.Fatal(err)
-	}
 
 	// A new server on the same store: nothing in memory.
 	s2 := newTestDeskTapServer(t, cfg, "iphone181", nil)
@@ -234,10 +205,6 @@ func TestDeskActionKeysSurviveARestart(t *testing.T) {
 	code, again, raw := postDeskAction(t, s2, body, deskMutationHeaders())
 	if code != http.StatusOK || !again.Deduped || again.ID != first.ID || again.Task != "t-new1" || created != 1 {
 		t.Fatalf("create retried after restart = %d %s created=%d", code, raw, created)
-	}
-	code, again, raw = postDeskAction(t, s2, `{"verb":"AUTONOMY_OFF","key":"off1"}`, deskMutationHeaders())
-	if code != http.StatusOK || !again.Deduped || again.ID != off.ID || autonomyStopped() {
-		t.Fatalf("autonomy off retried after restart = %d %s stopped=%v", code, raw, autonomyStopped())
 	}
 	if code, _, raw := postDeskAction(t, s2, `{"verb":"CREATE_TASK","args":{"title":"Something else"},"key":"ct1"}`, deskMutationHeaders()); code != http.StatusConflict || created != 1 {
 		t.Fatalf("key reused with other arguments after restart = %d %s", code, raw)

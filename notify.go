@@ -58,7 +58,10 @@ type NotifyItem struct {
 	Reason  string `json:"reason"`
 	Summary string `json:"summary,omitempty"`
 	PR      string `json:"pr,omitempty"`
-	Class   *int   `json:"class,omitempty"`
+	// Stop is the stop line a needs_me item crosses, "" when routine.
+	Stop string `json:"stop,omitempty"`
+	// Class is a dial-era field; recorded events still decode.
+	Class *int `json:"class,omitempty"`
 }
 
 // NotifyRunnerInfo summarizes one outcome of the retired headless inbox
@@ -105,6 +108,7 @@ type notifyPendingItem struct {
 	Reason  string    `json:"reason"`
 	Summary string    `json:"summary,omitempty"`
 	PR      string    `json:"pr,omitempty"`
+	Stop    string    `json:"stop,omitempty"`
 	Class   *int      `json:"class,omitempty"`
 	At      time.Time `json:"at"`
 }
@@ -476,16 +480,12 @@ func sanitizeNotifyEnvelope(ev NotifyEnvelope) NotifyEnvelope {
 	if len(ev.Items) > 0 {
 		clean := make([]NotifyItem, 0, len(ev.Items))
 		for _, it := range ev.Items {
-			var classPtr *int
-			if it.Class != nil && *it.Class >= 0 && *it.Class <= 9 {
-				classPtr = cloneIntPtr(it.Class)
-			}
 			clean = append(clean, NotifyItem{
 				Task:    sanitizeDesktopLine(it.Task, 120),
 				Reason:  sanitizeDesktopLine(it.Reason, 64),
 				Summary: sanitizeDesktopLine(it.Summary, notifyMaxSummaryRunes),
 				PR:      sanitizeDesktopLine(it.PR, 120),
-				Class:   classPtr,
+				Stop:    sanitizeDesktopLine(it.Stop, 120),
 			})
 		}
 		ev.Items = clean
@@ -993,7 +993,7 @@ func buildNotifyEnvelopeForSink(pendingItems []notifyPendingItem, pendingRunner 
 				Reason:  it.Reason,
 				Summary: it.Summary,
 				PR:      it.PR,
-				Class:   cloneIntPtr(it.Class),
+				Stop:    it.Stop,
 			})
 		}
 	}
@@ -1202,9 +1202,9 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 				if th.PR != nil {
 					prRef = prName(*th.PR)
 				}
-				var classPtr *int
+				stop := ""
 				if reason == "needs_me" {
-					classPtr = notifyNeedsMeClass(th)
+					stop = notifyNeedsMeStop(th)
 				}
 				newlyDue = append(newlyDue, notifyPendingItem{
 					Key:     fmt.Sprintf("episode:%s:%s", id, reason),
@@ -1212,7 +1212,7 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 					Reason:  reason,
 					Summary: sanitizeDesktopLine(notifyItemSummaryForThread(th, reason), notifyMaxSummaryRunes),
 					PR:      prRef,
-					Class:   classPtr,
+					Stop:    sanitizeDesktopLine(stop, 120),
 					At:      now,
 				})
 			} else if hash != "" {
@@ -1280,7 +1280,7 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 					if sink.Type == privateDesktopType {
 						// A deferred generic notice needs only the episode identity.
 						pending.Key = privatePendingPrefix + it.Key
-						pending.Summary, pending.PR, pending.Class = "", "", nil
+						pending.Summary, pending.PR, pending.Stop, pending.Class = "", "", "", nil
 					}
 					ss.PendingItems = appendPendingNotifyItem(ss.PendingItems, pending)
 					st.Sinks[sink.Name] = ss

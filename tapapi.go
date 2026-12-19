@@ -1718,7 +1718,6 @@ func (s *tapServer) handleV1EventsSSE(
 type TapV1DecisionOption struct {
 	OptionID    string `json:"option_id"`
 	Number      int    `json:"number"`
-	Class       *int   `json:"class,omitempty"`
 	Recommended bool   `json:"recommended,omitempty"`
 }
 
@@ -1734,7 +1733,7 @@ type TapV1DecisionEnvelope struct {
 	Rev                        int                   `json:"rev"`
 	Task                       string                `json:"bead"` // compat: phase B (#434)
 	WaitKind                   string                `json:"wait_kind"`
-	Class                      *int                  `json:"class,omitempty"`
+	Stop                       string                `json:"stop,omitempty"`
 	Critical                   bool                  `json:"critical"`
 	TargetHash                 string                `json:"target_hash,omitempty"`
 	AuthDigest                 string                `json:"auth_digest,omitempty"`
@@ -1879,7 +1878,7 @@ func (s *tapServer) projectV1QuestionDecision(
 
 	var (
 		targetHash string
-		classPtr   *int
+		stop       string
 		critical   bool
 		opts       = []TapV1DecisionOption{}
 	)
@@ -1891,13 +1890,7 @@ func (s *tapServer) projectV1QuestionDecision(
 		var recOpt int
 		if cardMatches {
 			critical = card.Critical || q.isCritical()
-			if card.Class != nil {
-				classPtr = cloneIntPtr(card.Class)
-			} else if q.ClassN >= 0 {
-				classPtr = inboxIntPtr(q.ClassN)
-			} else if n := extractActiveNoteClass(b.Notes); n >= 0 {
-				classPtr = inboxIntPtr(n)
-			}
+			stop = firstNonEmpty(card.stopReason(), q.stopReason())
 			if card.Recommendation != nil {
 				recOpt = card.Recommendation.Option
 			} else if rec := q.recommendation(); rec != nil {
@@ -1905,28 +1898,15 @@ func (s *tapServer) projectV1QuestionDecision(
 			}
 		} else {
 			critical = q.isCritical()
-			if q.ClassN >= 0 {
-				classPtr = inboxIntPtr(q.ClassN)
-			} else if n := extractActiveNoteClass(b.Notes); n >= 0 {
-				classPtr = inboxIntPtr(n)
-			}
+			stop = q.stopReason()
 			if rec := q.recommendation(); rec != nil {
 				recOpt = *rec
-			}
-		}
-		cardOptClass := map[int]*int{}
-		if cardMatches {
-			for _, co := range card.Options {
-				if co.Class != nil {
-					cardOptClass[co.Number] = cloneIntPtr(co.Class)
-				}
 			}
 		}
 		for _, o := range q.Options {
 			opts = append(opts, TapV1DecisionOption{
 				OptionID:    fmt.Sprintf("o%d", o.Number),
 				Number:      o.Number,
-				Class:       cardOptClass[o.Number],
 				Recommended: recOpt != 0 && recOpt == o.Number,
 			})
 		}
@@ -1937,11 +1917,7 @@ func (s *tapServer) projectV1QuestionDecision(
 			targetHash = sha256Hex([]byte(b.ID + "\x00" + card.Question))[:8]
 		}
 		critical = card.Critical || extractNoteCritical(b.Notes)
-		if card.Class != nil {
-			classPtr = cloneIntPtr(card.Class)
-		} else if _, cn := extractNoteClass(b.Notes); cn >= 0 {
-			classPtr = inboxIntPtr(cn)
-		}
+		stop = firstNonEmpty(card.stopReason(), noteStop(b.Notes))
 		recOpt := 0
 		if card.Recommendation != nil {
 			recOpt = card.Recommendation.Option
@@ -1950,7 +1926,6 @@ func (s *tapServer) projectV1QuestionDecision(
 			opts = append(opts, TapV1DecisionOption{
 				OptionID:    fmt.Sprintf("o%d", co.Number),
 				Number:      co.Number,
-				Class:       cloneIntPtr(co.Class),
 				Recommended: recOpt != 0 && recOpt == co.Number,
 			})
 		}
@@ -1962,11 +1937,7 @@ func (s *tapServer) projectV1QuestionDecision(
 		}
 		targetHash = fq.Hash
 		critical = fq.isCritical()
-		if fq.ClassN >= 0 {
-			classPtr = inboxIntPtr(fq.ClassN)
-		} else if n := extractActiveNoteClass(b.Notes); n >= 0 {
-			classPtr = inboxIntPtr(n)
-		}
+		stop = fq.stopReason()
 	}
 
 	return TapV1DecisionEnvelope{
@@ -1981,7 +1952,7 @@ func (s *tapServer) projectV1QuestionDecision(
 		Rev:                 1,
 		Task:                b.ID,
 		WaitKind:            WorkWaitApprovalRequired,
-		Class:               classPtr,
+		Stop:                stop,
 		Critical:            critical,
 		TargetHash:          targetHash,
 		ReviewURL:           reviewURL,
@@ -2447,7 +2418,7 @@ type TapV1Obligation struct {
 	State         string `json:"state"`
 	Task          string `json:"bead"` // compat: phase B (#434)
 	CommandDigest string `json:"command_digest"`
-	Class         *int   `json:"class,omitempty"`
+	Stop          string `json:"stop,omitempty"`
 	Critical      bool   `json:"critical"`
 	ReviewURL     string `json:"review_url,omitempty"`
 }
@@ -2531,17 +2502,13 @@ func (s *tapServer) handleV1ObligationList(w http.ResponseWriter, r *http.Reques
 			if afterID != "" && oblID <= afterID {
 				continue
 			}
-			var classPtr *int
-			if _, cn := extractNoteClass(b.Notes); cn >= 0 {
-				classPtr = inboxIntPtr(cn)
-			}
 			items = append(items, TapV1Obligation{
 				ObligationID:  oblID,
 				Kind:          "human_command",
 				State:         "pending",
 				Task:          b.ID,
 				CommandDigest: cmdDigest,
-				Class:         classPtr,
+				Stop:          noteStop(b.Notes),
 				Critical:      extractNoteCritical(b.Notes),
 				ReviewURL:     reviewURL,
 			})

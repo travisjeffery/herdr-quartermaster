@@ -95,7 +95,7 @@ func outboxCrashGate() DeskEventItem {
 	return DeskEventItem{
 		DeskEvent: DeskEvent{
 			Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1",
-			Reason: needsMeGateAboveLevel, Class: &class7,
+			Reason: needsMeGateStopLine, Class: &class7,
 			Question:       "QUESTION: Apply plan v1?\nOPTIONS:\n1. Apply\n2. Hold",
 			Options:        []InboxQuestionOption{{N: 1, Label: "Apply"}, {N: 2, Label: "Hold"}},
 			Recommendation: &rec, ExpectHash: "h1", At: t0,
@@ -548,7 +548,7 @@ func TestDeskDeltaHeldAfterCrash(t *testing.T) {
 	class7, rec := 7, 1
 	deskReadStore(t, DeskEvent{
 		Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1",
-		Reason: needsMeGateAboveLevel, Class: &class7,
+		Reason: needsMeGateStopLine, Class: &class7,
 		Question: "Apply staged update?", Options: []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}},
 		Recommendation: &rec, ExpectHash: "h1", At: t0,
 	})

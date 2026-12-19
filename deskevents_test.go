@@ -75,7 +75,7 @@ func TestDeskEventStoreRoundTrip(t *testing.T) {
 	decision := DeskEvent{
 		Kind: DeskDecisionNeeded, Task: "task.one", Class: &class, Question: "Ship it?",
 		Options:        []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}},
-		Recommendation: &rec, ExpectHash: "abc123", Reason: needsMeGateAboveLevel,
+		Recommendation: &rec, ExpectHash: "abc123", Reason: needsMeGateStopLine,
 		TapLinks: []DeskTapLink{{Option: 1, Label: "Yes", URL: "http://100.64.0.1:7777/tap/x", Expires: t0.Add(time.Hour)}},
 		Source:   &DeskEventSource{File: "1-task-one-needs_you.json", Kind: EventNeedsYou, At: t0.Add(-time.Minute)},
 		At:       t0, Clears: &InboxCondition{Kind: "needs_me", Task: "task.one", Key: "k1"},
@@ -199,7 +199,6 @@ func deskByKey(t *testing.T) map[string]DeskEventItem {
 func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
-	cfg.Gates.Mode = gateModeStrict
 	start := t0
 	promptAfter := cfg.promptDebounce() + cfg.escalatePromptAfter()
 	working := needsMeThread("working-1", "RUN: make deploy")
@@ -208,7 +207,7 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	unknown.AgentUnknown = true
 	threads := []Thread{
 		needsMeThread("run-1", "RUN: aws sso login --profile admin"),
-		needsMeThread("dial-1", structuredQuestion(6, true, false)),
+		needsMeThread("dial-1", structuredQuestion(-1, true, false)+"STOP: production delete\n"),
 		needsMeThread("crit-1", structuredQuestion(2, true, true)),
 		needsMeThread("ok-1", structuredQuestion(2, true, false)),
 		promptThread("prompt-1", "h-1", ""),
@@ -231,7 +230,7 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	got := deskByKey(t)
 	want := map[string]string{
 		"needs_me|run-1|" + asked(threads[0].Task):  needsMeGateRunCommand,
-		"needs_me|dial-1|" + asked(threads[1].Task): needsMeGateAboveLevel,
+		"needs_me|dial-1|" + asked(threads[1].Task): needsMeGateStopLine,
 		"needs_me|crit-1|" + asked(threads[2].Task): needsMeGateCritical,
 		"prompt|deny-1|h-deny":                      deskReasonClassifierDenial,
 	}
@@ -249,11 +248,11 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	}
 	dial := got["needs_me|dial-1|"+asked(threads[1].Task)]
 	q, _ := parseNeedsMeQuestion(threads[1].Task.Notes)
-	if dial.Class == nil || *dial.Class != 6 || dial.Recommendation == nil || *dial.Recommendation != 1 || len(dial.Options) != 2 ||
+	if dial.Stop != "production delete" || dial.Class != nil || dial.Recommendation == nil || *dial.Recommendation != 1 || len(dial.Options) != 2 ||
 		dial.ExpectHash != q.Hash || dial.Clears.Kind != "needs_me" || dial.Clears.Key != asked(threads[1].Task) || len(dial.TapLinks) != 1 {
-		t.Errorf("above-dial decision = %+v", dial)
+		t.Errorf("stop-line decision = %+v", dial)
 	}
-	if d := got["prompt|deny-1|h-deny"]; d.Class == nil || *d.Class != deskClassifierDenialClass || d.ExpectHash != "h-deny" || d.Clears.Kind != "prompt" || d.Clears.Key != "h-deny" {
+	if d := got["prompt|deny-1|h-deny"]; d.Stop == "" || d.ExpectHash != "h-deny" || d.Clears.Kind != "prompt" || d.Clears.Key != "h-deny" {
 		t.Errorf("classifier denial = %+v", d)
 	}
 
@@ -281,7 +280,7 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	if err != nil || len(wrote) != 1 || !strings.Contains(wrote[0], "ok-1") {
 		t.Fatalf("after the deadline wrote %v, %v", wrote, err)
 	}
-	if ok := deskByKey(t)["needs_me|ok-1|"+asked(threads[3].Task)]; ok.Reason != deskReasonDeadline || ok.Class == nil || *ok.Class != 2 {
+	if ok := deskByKey(t)["needs_me|ok-1|"+asked(threads[3].Task)]; ok.Reason != deskReasonDeadline || ok.Stop != "" || ok.Class != nil {
 		t.Errorf("deadline decision = %+v", ok)
 	}
 	// Never: a working agent, a busy worker, an unobserved one, and taps
@@ -527,8 +526,7 @@ func keysOf[V any](m map[string]V) []string {
 func TestReconcileDeskEventsClearsResolvedDecisions(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
-	cfg.Gates.Mode = gateModeStrict
-	question := needsMeThread("q-1", structuredQuestion(6, true, false))
+	question := needsMeThread("q-1", structuredQuestion(-1, true, false)+"STOP: money\n")
 	prompt := promptThread("p-1", "h-1", "")
 	run := needsMeThread("r-1", "RUN: make deploy")
 	threads := []Thread{question, prompt, run}

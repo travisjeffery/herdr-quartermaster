@@ -122,21 +122,21 @@ func TestAnswerLayer2(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, by := range []string{"coordinator", "inbox-runner", ""} {
-		if _, err := answerPromptVia(env, layer2Target, "1", d.Hash, by, 3, ""); err == nil || !strings.Contains(err.Error(), "only alice answers") {
+		if _, err := answerPromptVia(env, layer2Target, "1", d.Hash, by, ""); err == nil || !strings.Contains(err.Error(), "only alice answers") {
 			t.Errorf("--by %q: err = %v", by, err)
 		}
 	}
-	if _, err := answerPromptVia(env, layer2Target, "1", "0badc0de", "alice", -1, ""); err == nil || !strings.Contains(err.Error(), "no question [0badc0de]") {
+	if _, err := answerPromptVia(env, layer2Target, "1", "0badc0de", "alice", ""); err == nil || !strings.Contains(err.Error(), "no question [0badc0de]") {
 		t.Errorf("unknown hash: err = %v", err)
 	}
-	if _, err := answerPromptVia(env, layer2Target, "3", d.Hash, "alice", -1, ""); err == nil {
+	if _, err := answerPromptVia(env, layer2Target, "3", d.Hash, "alice", ""); err == nil {
 		t.Error("an option the question lacks was taken")
 	}
-	msg, err := answerPromptVia(env, layer2Target, "yes", d.Hash, "alice", -1, "tap (device iphone)")
+	msg, err := answerPromptVia(env, layer2Target, "yes", d.Hash, "alice", "tap (device iphone)")
 	if err != nil || !strings.Contains(msg, "1. Yes, run it") {
 		t.Fatalf("answer = %q %v", msg, err)
 	}
-	if _, err := answerPromptVia(env, layer2Target, "2", d.Hash, "alice", -1, ""); err == nil || !strings.Contains(err.Error(), "already answered") {
+	if _, err := answerPromptVia(env, layer2Target, "2", d.Hash, "alice", ""); err == nil || !strings.Contains(err.Error(), "already answered") {
 		t.Errorf("second answer: err = %v", err)
 	}
 	if pending, _ := readDeskEvents(); len(pending) != 0 {
@@ -454,7 +454,7 @@ func TestBoardAnswersLayer2Questions(t *testing.T) {
 		return p, err
 	}
 	env.answerPrompt = func(id, choice, expect string) (string, error) {
-		return answerPromptVia(pEnv, id, choice, expect, "human", -1, "board")
+		return answerPromptVia(pEnv, id, choice, expect, "human", "board")
 	}
 	m := newBoard(Config{}, env, boardData{Tasks: f.tasks, Agents: f.agents, TasksAt: t0, Layer2: pending}, func() time.Time { return t0 })
 	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0

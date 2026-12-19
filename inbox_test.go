@@ -219,7 +219,7 @@ func TestLeftActiveClearsOnlyDepartedOutbox(t *testing.T) {
 			if err := queueBriefOn(host, id, "brief"); err != nil {
 				t.Fatal(err)
 			}
-			if err := writeAtomic(noticePath(host, id), []byte("level notice")); err != nil {
+			if err := writeAtomic(filepath.Join(outboxDirOn(host), agentName(id)+".autonomy"), []byte("level notice")); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -247,7 +247,7 @@ func TestTickerDropsDepartedOutboxBeforeDelivery(t *testing.T) {
 	if err := queueBrief("task-one", "obsolete brief"); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeAtomic(noticePath(localHost, "task-one"), []byte("obsolete notice")); err != nil {
+	if err := writeAtomic(filepath.Join(outboxDirOn(localHost), agentName("task-one")+".autonomy"), []byte("obsolete notice")); err != nil {
 		t.Fatal(err)
 	}
 	st.Threads["task-one"] = Snapshot{}

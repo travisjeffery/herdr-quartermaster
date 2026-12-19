@@ -334,10 +334,10 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 	if len(f.tells) != 2 {
 		t.Fatalf("escalation must not tell implementer (got %d tells)", len(f.tells))
 	}
-	// Structured QUESTION/OPTIONS/CLASS note must be parseable for approval taps.
+	// Structured QUESTION/OPTIONS note must be parseable for approval taps, with no class ritual.
 	q, ok := parseNeedsMeQuestion(f.tasks["task-impl"].Notes)
-	if !ok || q.ClassN != 3 || q.recommendation() == nil || *q.recommendation() != 1 {
-		t.Fatalf("escalation note should produce parseable QUESTION/OPTIONS/CLASS(3) rec=1: ok=%v q=%+v\nnotes:\n%s", ok, q, f.tasks["task-impl"].Notes)
+	if !ok || q.ClassN != -1 || q.stopReason() != "" || q.recommendation() == nil || *q.recommendation() != 1 {
+		t.Fatalf("escalation note should produce parseable routine QUESTION/OPTIONS rec=1: ok=%v q=%+v\nnotes:\n%s", ok, q, f.tasks["task-impl"].Notes)
 	}
 
 	// Further requests while escalated fail closed; automated callers cannot --reset.
@@ -384,7 +384,7 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 
 func TestReviewLoopTickerNewHeadTriggerAndTellFailureFallback(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	cfg := strictGateConfig()
+	cfg := defaultConfig()
 	now := time.Date(2026, 11, 26, 15, 0, 0, 0, time.UTC)
 
 	impl := Task{ID: "task-pp", Title: "Refactor cache", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
@@ -752,11 +752,9 @@ func TestReviewGitChangedFilesAndCommitsAheadIntegration(t *testing.T) {
 func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
 
-	t.Run("auto-triggers pre-PR and round-2 heads with autonomy + budget + dedup", func(t *testing.T) {
+	t.Run("auto-triggers pre-PR and round-2 heads with dedup", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
-		cfg.Autonomy.Level = 5
-		cfg.Autonomy.Max = 7
+		cfg := defaultConfig()
 
 		impl := Task{ID: "task-auto", Title: "Add parser", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		f := newFakeReviewEnv(impl)
@@ -821,13 +819,14 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed below class 3 or over dispatch budget and falls back to one review_needed event", func(t *testing.T) {
+	t.Run("a tripped breaker falls back to one review_needed event; dial-era labels spawn normally", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
-		cfg.Autonomy.Level = 5
-		cfg.Autonomy.Max = 7
+		cfg := defaultConfig()
 
-		lowTask := Task{ID: "task-low", Title: "Low autonomy task", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
+		lowTask := Task{ID: "task-low", Title: "Paused task", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		if err := tripBreaker("task-low", "repeated review failures", now); err != nil {
+			t.Fatal(err)
+		}
 		f := newFakeReviewEnv(lowTask)
 		f.enforceFn = func(b Task, action, by string) (string, error) {
 			return cfg.enforce(b, action, by)
@@ -850,33 +849,26 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 		checkReviewLoopsPass(cfg, trigEnv, threads, now)
 		checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(time.Minute))
 		if len(f.created) != 0 || len(f.dispatches) != 0 {
-			t.Fatalf("autonomy:2 task must not spawn reviewer, got created=%d dispatches=%d", len(f.created), len(f.dispatches))
+			t.Fatalf("paused task must not spawn reviewer, got created=%d dispatches=%d", len(f.created), len(f.dispatches))
 		}
 		if len(tickerEvents) != 1 || tickerEvents[0].Kind != EventReviewNeeded || !strings.Contains(tickerEvents[0].Summary, "auto-trigger skipped") {
 			t.Fatalf("expected 1 fallback review_needed event with skip reason, got %+v", tickerEvents)
 		}
 
-		// Exhaust global dispatch budget and verify L5 task also fails closed without spawning.
-		cfg.Autonomy.Budget.Dispatches = 1
-		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalCheck, Task: "other", Class: 3, Action: "dispatch", Pass: true}); err != nil {
-			t.Fatal(err)
-		}
-		budgetTask := Task{ID: "task-budget", Title: "Budgeted task", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
-		f.tasks[budgetTask.ID] = budgetTask
-		threads2 := []Thread{{Task: budgetTask, Agent: &Agent{Name: "task-budget", Status: "idle"}}}
-		checkReviewLoopsPass(cfg, trigEnv, threads2, now.Add(2*time.Minute))
-		if len(f.created) != 0 || len(f.dispatches) != 0 {
-			t.Fatalf("budget-exhausted task must not spawn reviewer, got created=%d", len(f.created))
-		}
-		if len(tickerEvents) != 2 || !strings.Contains(tickerEvents[1].Summary, "budget:") {
-			t.Fatalf("expected budget fallback review_needed event, got %+v", tickerEvents)
+		// A task carrying only dial-era labels spawns its reviewer normally.
+		labelled := Task{ID: "task-labelled", Title: "Old labels", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2", "gate:strict"}}
+		f.tasks[labelled.ID] = labelled
+		f.tellErr["rev-1"] = errors.New("not running")
+		checkReviewLoopsPass(cfg, trigEnv, []Thread{{Task: labelled, Agent: &Agent{Name: "task-labelled", Status: "idle"}}}, now.Add(2*time.Minute))
+		if len(f.created) != 1 || len(f.dispatches) != 1 {
+			t.Fatalf("dial-era labels blocked the reviewer: created=%d dispatches=%d", len(f.created), len(f.dispatches))
 		}
 	})
 
 	t.Run("respects auto_trigger = false and held/headless guards", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		off := false
-		cfg := strictGateConfig()
+		cfg := defaultConfig()
 		cfg.Review.AutoTrigger = &off
 
 		impl := Task{ID: "task-off", Title: "Manual review only", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
@@ -900,7 +892,7 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 	t.Run("manual non-spawned reviewer is not auto-closed", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
+		cfg := defaultConfig()
 		impl := Task{ID: "task-m", Title: "Manual reviewer test", Status: StatusInProgress}
 		manualRev := Task{ID: "rev-manual", Title: "Human-managed reviewer", Status: StatusInProgress, Labels: []string{"role:reviewer"}}
 		f := newFakeReviewEnv(impl, manualRev)
@@ -960,7 +952,7 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 
 	t.Run("defers resolve when reviewer agent is still working and finishes on next ticker pass", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
+		cfg := defaultConfig()
 		impl := Task{ID: "task-def", Title: "Deferred resolve", Status: StatusInProgress}
 		f := newFakeReviewEnv(impl)
 		f.tellErr["rev-1"] = errors.New("not running")
@@ -1005,21 +997,19 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 		}
 	})
 
-	t.Run("skips cleanup when reviewer task is below class 3 without failing verdict", func(t *testing.T) {
+	t.Run("skips cleanup when the reviewer is paused without failing verdict", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
-		cfg.Autonomy.Level = 5
-		impl := Task{ID: "task-lowrev", Title: "Low autonomy reviewer cleanup", Status: StatusInProgress}
+		cfg := defaultConfig()
+		impl := Task{ID: "task-lowrev", Title: "Paused reviewer cleanup", Status: StatusInProgress}
 		f := newFakeReviewEnv(impl)
 		f.tellErr["rev-1"] = errors.New("not running")
 
 		if _, err := requestReview(cfg, f.env(), "task-lowrev", ReviewRequestOpts{HeadSHA: testHeadSHA1, SpawnReviewer: true}); err != nil {
 			t.Fatalf("requestReview: %v", err)
 		}
-		// Lower spawned reviewer task to autonomy:2 before verdict.
-		rb := f.tasks["rev-1"]
-		rb.Labels = append(rb.Labels, "autonomy:2")
-		f.tasks["rev-1"] = rb
+		if err := tripBreaker("rev-1", "repeated cleanup failures", f.now); err != nil {
+			t.Fatal(err)
+		}
 		f.enforceFn = func(b Task, action, by string) (string, error) {
 			return cfg.enforce(b, action, by)
 		}
@@ -1033,26 +1023,28 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 			t.Fatalf("verdict should succeed even when cleanup is skipped: %v", err)
 		}
 		if len(res.ReviewerClosed) != 0 || len(res.ReviewerResolved) != 0 || !strings.Contains(res.ReviewerCleanup, "cleanup skipped") {
-			t.Fatalf("expected cleanup skipped below class 3, got res=%+v", res)
+			t.Fatalf("expected cleanup skipped while paused, got res=%+v", res)
 		}
 		if f.tasks["rev-1"].Status == StatusClosed {
-			t.Fatal("rev-1 at autonomy:2 should remain open")
+			t.Fatal("paused rev-1 should remain open")
 		}
 	})
 
-	t.Run("liveReviewLoopEnv enforces class 3 for active review:required task at L4 without next", func(t *testing.T) {
+	t.Run("liveReviewLoopEnv refuses only a tripped breaker", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
-		cfg.Autonomy.Level = 4
-		impl := Task{ID: "task-l4-rev", Title: "Active impl without next", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		cfg := defaultConfig()
+		impl := Task{ID: "task-l4-rev", Title: "Active impl without next", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
 		liveEnv := liveReviewLoopEnv(cfg, Herdr{})
 		prefix, err := liveEnv.enforce(impl, "dispatch", "ticker")
-		if err != nil || prefix != "AUTO: [ticker L4 C3]" {
-			t.Fatalf("liveReviewLoopEnv enforce(dispatch) at L4 = %q, %v; want AUTO: [ticker L4 C3]", prefix, err)
+		if err != nil || prefix != "AUTO: [ticker]" {
+			t.Fatalf("liveReviewLoopEnv enforce(dispatch) = %q, %v; want AUTO: [ticker]", prefix, err)
 		}
-		lowImpl := Task{ID: "task-l2-rev", Title: "Supervised impl", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
-		if _, err := liveEnv.enforce(lowImpl, "dispatch", "ticker"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 3") {
-			t.Fatalf("liveReviewLoopEnv enforce(dispatch) at L2 = %v, want class 3 errNotAutonomous", err)
+		lowImpl := Task{ID: "task-l2-rev", Title: "Paused impl", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		if err := tripBreaker("task-l2-rev", "repeated failures", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := liveEnv.enforce(lowImpl, "dispatch", "ticker"); !errors.Is(err, errBreaker) {
+			t.Fatalf("liveReviewLoopEnv enforce(dispatch) while paused = %v, want errBreaker", err)
 		}
 	})
 }
@@ -1342,8 +1334,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 
 	t.Run("skips routine PR covered by pending then passing automated review check, and explicit request still overrides", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
-		cfg.Autonomy.Level = 5
+		cfg := defaultConfig()
 		cfg.Review.SecurityPaths = secPatterns
 		cfg.Roles = map[string]RoleConfig{
 			"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
@@ -1440,8 +1431,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 		for _, conclusion := range []string{"SKIPPED", "TIMED_OUT"} {
 			t.Run(conclusion, func(t *testing.T) {
 				t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-				cfg := strictGateConfig()
-				cfg.Autonomy.Level = 5
+				cfg := defaultConfig()
 				impl := Task{ID: "task-fall", Title: "Routine PR", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 				f := newFakeReviewEnv(impl)
 				f.tellErr["rev-1"] = errors.New("not running")
@@ -1477,7 +1467,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 	})
 
 	t.Run("skips on current-head bot review or fresh approval, but never on non-code-review checks, ignored checks, truncated gates, or stale bot reviews", func(t *testing.T) {
-		cfg := strictGateConfig()
+		cfg := defaultConfig()
 		cfg.IgnoreChecks = []string{"PR Review"}
 
 		// Non-code-review checks (Dependency Review, license-review, assign-reviewer,
@@ -1537,7 +1527,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 			"review_problem":         {Head: testHeadSHA2, Author: "alice", Viewer: "alice", At: now, ReviewProblem: "deleted reviewer", Reviews: []Review{baseApproval}},
 		} {
 			th := Thread{PR: &PR{State: "OPEN", HeadSHA: testHeadSHA2, Gate: gate}}
-			if reason, concl := automatedPRReviewGate(strictGateConfig(), th, testHeadSHA2); reason != "" || concl {
+			if reason, concl := automatedPRReviewGate(defaultConfig(), th, testHeadSHA2); reason != "" || concl {
 				t.Fatalf("%s gate must not count as approval coverage: reason=%q concl=%v", name, reason, concl)
 			}
 		}
@@ -1580,7 +1570,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 	})
 
 	t.Run("multi-job PR review workflow does not prematurely conclude on preflight or partial jobs", func(t *testing.T) {
-		cfg := strictGateConfig()
+		cfg := defaultConfig()
 
 		// Preflight job should-run=SUCCESS with actual review job IN_PROGRESS -> pending (not conclusive).
 		wfPending := Thread{
@@ -1675,8 +1665,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 
 	t.Run("security_paths diff always escalates even when automated PR review gate is present, and missing diff fails closed", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
-		cfg.Autonomy.Level = 5
+		cfg := defaultConfig()
 		cfg.Review.SecurityPaths = secPatterns
 		cfg.Roles = map[string]RoleConfig{
 			"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
@@ -1732,7 +1721,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 			t.Fatalf("expected security-review escalation on task-sec-pr, got dispatches=%+v", f.dispatches)
 		}
 		// Even when security-review role is unconfigured (fallback to reviewer), matched security paths stay visible.
-		cfgFallback := strictGateConfig()
+		cfgFallback := defaultConfig()
 		cfgFallback.Review.SecurityPaths = secPatterns
 		implFB := Task{ID: "task-sec-fb", Title: "Update migration", Status: StatusInProgress}
 		fFB := newFakeReviewEnv(implFB)
@@ -1746,8 +1735,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 
 	t.Run("active changes_requested loop is never skipped by an automated PR review gate", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		cfg := strictGateConfig()
-		cfg.Autonomy.Level = 5
+		cfg := defaultConfig()
 		impl := Task{ID: "task-active-cr", Title: "Fix retry bug", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		f := newFakeReviewEnv(impl)
 		f.tellErr["rev-1"] = errors.New("not running")

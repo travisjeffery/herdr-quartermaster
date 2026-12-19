@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
-	"time"
 )
 
 // First-class chained implement -> rollout-to-target workflow.
@@ -24,108 +23,34 @@ import (
 // has OpenChildren == 0, transitions to merged when its PR merges, and closes
 // cleanly — which immediately unblocks the rollout task.
 //
-// Dispatching a targeted role:rollout task (manually, via ticker auto-dispatch
-// on unblock, or via inbox-runner) enforces:
-//   max(dispatchClass(b), cfg.Autonomy.targetClass(target))
-// so a configured [autonomy] dev target is Class 5 (auto-dispatches at L5+),
-// other non-prod targets are Class 6 (L6+), and production or unmatched
-// targets fail closed at Class 7 (L7+).
+// Dispatching the rollout needs no permission check: chaining it was the
+// decision, and the task plus the repo profile say how far it goes. The
+// apply inside it keeps its gate, and a production delete stops there.
 
 var errRolloutChain = errors.New("rollout chain")
 
-// dispatchAutonomyClass computes the impact class for dispatching task b with
-// role. The base dispatch class is 3 (classHousekeeping) when b carries next or
-// a schedule:<name> label, and 5 (classUnselectedDispatch) otherwise. A
-// role:rollout task carrying rollout-target:<target> takes at least the
-// target's rollout class (5 for configured [autonomy] dev, 6 for other
-// non-prod, 7 for prod or when prod patterns are unset).
-func (c Config) dispatchAutonomyClass(b Task, role EffectiveRole) (int, string, error) {
-	base := dispatchClass(b)
-	target, err := rolloutTarget(b)
-	if err != nil {
-		return 0, "", err
-	}
-	if role.Name == roleRollout && target != "" {
-		return max(base, c.Autonomy.targetClass(target)), target, nil
-	}
-	return base, target, nil
-}
-
-// enforceDispatch enforces the autonomy dial and hourly budget for dispatching
-// task b with role.
+// enforceDispatch journals dispatching task b with role, refusing only while
+// the task's circuit breaker is tripped. A rollout target still has to be
+// well-formed.
 func (c Config) enforceDispatch(b Task, role EffectiveRole, by string) (string, error) {
-	cls, target, err := c.dispatchAutonomyClass(b, role)
+	target, err := rolloutTarget(b)
 	if err != nil {
 		return "", err
 	}
-	if c.isOperator(by) {
-		return "", nil
-	}
 	what := "dispatch"
 	if role.Name == roleRollout && target != "" {
-		what = fmt.Sprintf("rollout dispatch (%s)", target)
+		what = fmt.Sprintf("rollout dispatch to %s (%s)", target, c.Targets.targetKind(target))
 	}
-	prefix, _, err := c.enforceAtClass(b, "dispatch", what, cls, by)
-	return prefix, err
+	return c.enforceWhat(b, "dispatch", what, by)
 }
 
-// enforceRolloutDispatch enforces the target-aware autonomy dial and budget for
-// dispatching a chained role:rollout task targeting target.
-func (c Config) enforceRolloutDispatch(b Task, target, by string) (string, int, error) {
+// enforceRolloutDispatch is enforceDispatch for a chained rollout task whose
+// target the caller already knows.
+func (c Config) enforceRolloutDispatch(b Task, target, by string) (string, error) {
 	if err := validateRolloutTarget(target); err != nil {
-		return "", 0, err
+		return "", err
 	}
-	cls := max(dispatchClass(b), c.Autonomy.targetClass(target))
-	if c.isOperator(by) {
-		return "", cls, nil
-	}
-	what := fmt.Sprintf("chained rollout dispatch (%s)", target)
-	return c.enforceAtClass(b, "dispatch", what, cls, by)
-}
-
-func (c Config) enforceAtClass(b Task, action, what string, class int, by string) (string, int, error) {
-	if c.isOperator(by) {
-		return "", class, nil
-	}
-	now := time.Now()
-	lvl, why, state, stopped, stateErr := c.taskAutonomy(b, now)
-	var schedAllow string
-	prefix, err := c.allow(b.ID, by, what, class, lvl, why)
-	if err != nil {
-		// Only grant schedule allow_actions when the effective class was not
-		// elevated above the action's base class (e.g. a rollout target or
-		// autoresearch spend elevating "dispatch" above class 3).
-		if baseClass, known := actionClasses[action]; known && class <= baseClass {
-			if name, ok := c.scheduleAllowsAction(b, action, class, state, stopped, stateErr); ok {
-				schedAllow = name
-				prefix = fmt.Sprintf("AUTO: [%s L%d C%d] [schedule:%s allow_actions]", by, lvl, class, name)
-				err = nil
-			} else if why == "" {
-				if extraWhy := c.scheduleAllowDenyReason(b, action, class, state, stopped, stateErr); extraWhy != "" {
-					_, err = c.allow(b.ID, by, what, class, lvl, extraWhy)
-				}
-			}
-		}
-		if err != nil {
-			return "", class, err
-		}
-	}
-	recs, err := readJournal(now.Add(-budgetWindow))
-	if err != nil {
-		return "", class, err
-	}
-	if spent := budgetSpent(c.Autonomy.Budget, recs, b.ID, class, action); spent != "" {
-		op := c.operatorName()
-		return "", class, fmt.Errorf("%w: %s; ask %s, and on their go rerun with --by %s", errNotAutonomous, spent, op, op)
-	}
-	text := "by " + by
-	if schedAllow != "" {
-		text = fmt.Sprintf("by %s (schedule:%s allow_actions)", by, schedAllow)
-	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Task: b.ID, Class: class, Action: action, Pass: true, Text: text}); err != nil {
-		return "", class, err
-	}
-	return prefix, class, nil
+	return c.enforceWhat(b, "dispatch", fmt.Sprintf("chained rollout dispatch to %s (%s)", target, c.Targets.targetKind(target)), by)
 }
 
 // isChainedRolloutTask reports whether b resolves cleanly to role:rollout and
@@ -155,9 +80,8 @@ type RolloutChainOpts struct {
 	Title      string
 	Acceptance []string
 	By         string
-	// SkipEnforce skips the class-3 task-creation autonomy check when the
-	// caller already enforced and journaled a higher/matching check (e.g.
-	// `dispatch --rollout-target`).
+	// SkipEnforce skips journaling the dispatch when the caller already did
+	// (e.g. `dispatch --rollout-target`).
 	SkipEnforce bool
 }
 
@@ -166,7 +90,7 @@ type RolloutChainResult struct {
 	ImplTask    string `json:"impl_bead"`    // compat: phase B (#434)
 	RolloutTask string `json:"rollout_bead"` // compat: phase B (#434)
 	Target      string `json:"target"`
-	TargetClass int    `json:"target_class"`
+	TargetKind  string `json:"target_kind"`
 	Created     bool   `json:"created"`
 	Message     string `json:"message"`
 }
@@ -187,11 +111,7 @@ func liveRolloutChainEnv(cfg Config) rolloutChainEnv {
 		createTask: bd.Create,
 		note:       bd.Note,
 		enforce: func(b Task, action, by string) (string, error) {
-			// Creating a chained rollout task is Class 3 task-state housekeeping
-			// on the implementer task; the rollout task itself is gated at its
-			// target's class when dispatched.
-			prefix, _, err := cfg.enforceAtClass(b, action, "rollout chain", classHousekeeping, by)
-			return prefix, err
+			return cfg.enforceWhat(b, action, "rollout chain", by)
 		},
 	}
 }
@@ -246,7 +166,7 @@ func chainRolloutTask(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 		return RolloutChainResult{}, fmt.Errorf("%w: %s has role %q; rollout chaining attaches to an implementer task", errRolloutChain, implID, role.Name)
 	}
 
-	targetCls := max(classUnselectedDispatch, cfg.Autonomy.targetClass(target))
+	targetKind := cfg.Targets.targetKind(target)
 	if env.nonClosed != nil {
 		if all, err := env.nonClosed(); err == nil {
 			if existing, ok := findChainedRollout(cfg, all, implID, target); ok {
@@ -254,9 +174,9 @@ func chainRolloutTask(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 					ImplTask:    implID,
 					RolloutTask: existing.ID,
 					Target:      target,
-					TargetClass: targetCls,
+					TargetKind:  targetKind,
 					Created:     false,
-					Message:     fmt.Sprintf("reused existing chained rollout task %s for %s (target %s, class %d)", existing.ID, implID, target, targetCls),
+					Message:     fmt.Sprintf("reused existing chained rollout task %s for %s (target %s, %s)", existing.ID, implID, target, targetKind),
 				}, nil
 			}
 		}
@@ -299,16 +219,16 @@ func chainRolloutTask(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 	}
 
 	if env.note != nil {
-		_ = env.note(impl.ID, fmt.Sprintf("CHAINED ROLLOUT: %s (role:rollout, target=%s, class=%d) blocked on %s; auto-dispatches once %s closes within the autonomy dial",
-			created.ID, target, targetCls, impl.ID, impl.ID))
+		_ = env.note(impl.ID, fmt.Sprintf("CHAINED ROLLOUT: %s (role:rollout, target=%s, %s) blocked on %s; it dispatches itself once %s closes",
+			created.ID, target, targetKind, impl.ID, impl.ID))
 	}
 	return RolloutChainResult{
 		ImplTask:    impl.ID,
 		RolloutTask: created.ID,
 		Target:      target,
-		TargetClass: targetCls,
+		TargetKind:  targetKind,
 		Created:     true,
-		Message:     fmt.Sprintf("chained rollout task %s (target %s, class %d) blocked on %s", created.ID, target, targetCls, impl.ID),
+		Message:     fmt.Sprintf("chained rollout task %s (target %s, %s) blocked on %s", created.ID, target, targetKind, impl.ID),
 	}, nil
 }
 
@@ -318,7 +238,7 @@ func buildChainedRolloutDescription(impl Task, target string, extraAcceptance []
 	s.WriteString("## Steps\n\n")
 	fmt.Fprintf(&s, "1. Confirm `%s` merged and inspect its merged PR / commit SHA from task notes.\n", impl.ID)
 	s.WriteString("2. Add the `rolling-out` label and record all post-merge build/deploy workflow run URLs in `quartermaster task note`.\n")
-	fmt.Fprintf(&s, "3. Run `quartermaster autonomy check <this-task> --action rollout --target %s` (and `quartermaster gate plan --target %s` for any IaC preview) before applying or deploying.\n", target, target)
+	fmt.Fprintf(&s, "3. Gate every infrastructure preview with `quartermaster gate plan <plan.json> --expect create=N,update=N --target %s` before applying or deploying, and park at `needs_me` if the gate blocks.\n", target)
 	fmt.Fprintf(&s, "4. Verify live health and behavior on `%s` against the acceptance criteria below, then close via `quartermaster close`.\n\n", target)
 	s.WriteString("## Acceptance\n\n")
 	if len(extraAcceptance) > 0 {
@@ -337,14 +257,15 @@ func buildChainedRolloutDescription(impl Task, target string, extraAcceptance []
 
 // rolloutChainStatusRow summarizes one chained rollout task for CLI status.
 type rolloutChainStatusRow struct {
-	Task        string   `json:"bead"` // compat: phase B (#434)
-	Status      string   `json:"status"`
-	Target      string   `json:"target"`
-	TargetClass int      `json:"target_class"`
-	Level       int      `json:"level"`
-	AutoAllowed bool     `json:"auto_allowed"`
-	BlockedBy   []string `json:"blocked_by,omitempty"`
-	Title       string   `json:"title"`
+	Task       string `json:"bead"` // compat: phase B (#434)
+	Status     string `json:"status"`
+	Target     string `json:"target"`
+	TargetKind string `json:"target_kind"`
+	// Paused: the task's circuit breaker has tripped, so it won't dispatch
+	// itself when its blocker closes.
+	Paused    bool     `json:"paused,omitempty"`
+	BlockedBy []string `json:"blocked_by,omitempty"`
+	Title     string   `json:"title"`
 }
 
 func buildRolloutStatus(cfg Config, all []Task, filterID string) []rolloutChainStatusRow {
@@ -354,7 +275,6 @@ func buildRolloutStatus(cfg Config, all []Task, filterID string) []rolloutChainS
 			nonClosed[b.ID] = true
 		}
 	}
-	stopped := autonomyStopped()
 	var rows []rolloutChainStatusRow
 	for _, b := range all {
 		if b.Status == StatusClosed {
@@ -374,17 +294,14 @@ func buildRolloutStatus(cfg Config, all []Task, filterID string) []rolloutChainS
 		if filterID != "" && b.ID != filterID && !taskBlockedBy(b, filterID) {
 			continue
 		}
-		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(target))
-		lvl, _ := cfg.taskLevel(b, stopped)
 		rows = append(rows, rolloutChainStatusRow{
-			Task:        b.ID,
-			Status:      b.Status,
-			Target:      target,
-			TargetClass: cls,
-			Level:       lvl,
-			AutoAllowed: cls <= lvl,
-			BlockedBy:   blockers,
-			Title:       b.Title,
+			Task:       b.ID,
+			Status:     b.Status,
+			Target:     target,
+			TargetKind: cfg.Targets.targetKind(target),
+			Paused:     breakerTripped(b.ID),
+			BlockedBy:  blockers,
+			Title:      b.Title,
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Task < rows[j].Task })
@@ -466,18 +383,18 @@ func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) e
 			return nil
 		}
 		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "TASK\tSTATUS\tTARGET\tCLASS\tLEVEL\tAUTO\tBLOCKED_BY\tTITLE")
+		fmt.Fprintln(tw, "TASK\tSTATUS\tTARGET\tKIND\tDISPATCHES\tBLOCKED_BY\tTITLE")
 		for _, r := range rows {
-			auto := "no"
-			if r.AutoAllowed {
-				auto = "yes"
+			auto := "by itself"
+			if r.Paused {
+				auto = "paused (breaker)"
 			}
 			blk := "-"
 			if len(r.BlockedBy) > 0 {
 				blk = strings.Join(r.BlockedBy, ",")
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\tC%d\tL%d\t%s\t%s\t%s\n",
-				r.Task, r.Status, r.Target, r.TargetClass, r.Level, auto, blk, shortTitle(r.Title, 50))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				r.Task, r.Status, r.Target, r.TargetKind, auto, blk, shortTitle(r.Title, 50))
 		}
 		return tw.Flush()
 

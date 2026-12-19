@@ -123,7 +123,7 @@ quartermaster resolve <task-id>
 
 - Overview & documentation index: [README.md](../README.md)
 - Architecture, features in detail, and working-day walkthrough: [docs/how-it-works.md](how-it-works.md)
-- Full `config.toml` reference, autonomy dial, and worker hosts: [docs/configuration.md](configuration.md)
+- Full `config.toml` reference, repository profiles, and worker hosts: [docs/configuration.md](configuration.md)
 - CLI commands, Herdr sidebar/keybindings, and hourly digest: [docs/commands.md](commands.md)
 - Per-agent setup (`claude`, `codex`, `pi`, `muse`, `agy`) and worker roles: [docs/agents.md](agents.md) and [docs/roles.md](roles.md)
 - Interactive board Decision Queue and responsive layouts: [docs/board.md](board.md)
