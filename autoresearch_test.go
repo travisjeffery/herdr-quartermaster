@@ -709,7 +709,7 @@ func TestAutoresearchCleanDiffCloseAndShimGates(t *testing.T) {
 	}
 }
 
-func TestAutoresearchCLIAndInboxRunnerSuppression(t *testing.T) {
+func TestAutoresearchCLI(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	wtDir := t.TempDir()
 	hdir := makeSampleHarnessDir(t)
@@ -747,32 +747,6 @@ func TestAutoresearchCLIAndInboxRunnerSuppression(t *testing.T) {
 	}
 	if err := autoresearchCmd(cfg, []string{"verify", "ar-cli"}, &buf); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
 		t.Fatalf("autoresearch verify after tamper should fail closed: err=%v", err)
-	}
-
-	// Inbox runner suppresses EventReviewNeeded while autoresearch:running is set,
-	// and allows auto-trigger for finalized role:autoresearch once removed.
-	item := InboxItem{
-		Event: Event{
-			Bead:   "ar-cli",
-			Kind:   EventReviewNeeded,
-			Clears: &InboxCondition{Kind: "review_needed", Bead: "ar-cli", Key: strings.Repeat("b", 40)},
-		},
-	}
-	runningEnv := inboxRunnerEnv{
-		showBead: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusInProgress, Labels: []string{"role:autoresearch", reviewRequiredLabel, autoresearchRunningLabel}}, nil
-		},
-	}
-	if el, reason := evaluateReviewItemEligibility(cfg, runningEnv, item); el != nil || reason != "autoresearch_running" {
-		t.Fatalf("running inbox review eligibility = (%+v, %q), want (nil, autoresearch_running)", el, reason)
-	}
-	finalizedEnv := inboxRunnerEnv{
-		showBead: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusInProgress, Labels: []string{"role:autoresearch", reviewRequiredLabel}}, nil
-		},
-	}
-	if el, reason := evaluateReviewItemEligibility(cfg, finalizedEnv, item); el == nil || !el.AutoTrigger || reason != "" {
-		t.Fatalf("finalized inbox review eligibility = (%+v, %q), want AutoTrigger=true", el, reason)
 	}
 }
 

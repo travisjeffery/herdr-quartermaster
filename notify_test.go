@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -832,116 +831,6 @@ func TestNotifyTickerAsyncDoesNotBlockSlowWebhook(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("notifyWG did not finish promptly on context cancel")
-	}
-}
-
-func TestNotifyInboxRunnerIntegrationDesktopDisabled(t *testing.T) {
-	cfg, _ := setupInboxRunnerTestEnv(t)
-	now := time.Date(2026, 11, 24, 19, 0, 0, 0, time.UTC)
-
-	var (
-		mu      sync.Mutex
-		got     []NotifyEnvelope
-		desktop atomic.Int32
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var ev NotifyEnvelope
-		_ = json.NewDecoder(r.Body).Decode(&ev)
-		mu.Lock()
-		got = append(got, ev)
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	cfg.Desktop.Enabled = boolPtr(false)
-	cfg.Notify = NotifyConfig{
-		Webhooks: []NotifyWebhookConfig{{
-			Name:            "runner-hook",
-			URL:             srv.URL + "/runner",
-			Events:          []string{"inbox_runner"},
-			CooldownSeconds: intPtr(0),
-		}},
-	}
-
-	// Case 1: acked > 0 emits inbox_runner event with counts, kinds, and duration.
-	f1 := writeTestInboxEvent(t, Event{Bead: "task-r1", Kind: EventMerged, Summary: "PR merged", At: now.Add(-5 * time.Minute)})
-	curTime := now
-	nEnv := liveNotifyEnv(cfg, nil)
-	nEnv.now = func() time.Time { return curTime }
-	env := inboxRunnerEnv{
-		now: func() time.Time { return curTime },
-		listAgents: func() (map[string]Agent, bool, error) {
-			return map[string]Agent{}, true, nil
-		},
-		readInbox:     readInbox,
-		headlessOwned: func(string) bool { return false },
-		coordDir:      func() string { return filepath.Join(t.TempDir(), "coord") },
-		notify: func(_, _ string) desktopResult {
-			desktop.Add(1)
-			return desktopResult{"submitted", "ok"}
-		},
-		notifyEnv: &nEnv,
-		execCmd: func(_ context.Context, _ Config, _ string, _ []string, _ string) inboxRunnerExecResult {
-			curTime = curTime.Add(250 * time.Millisecond)
-			_, _ = inboxDoneFiles([]string{f1})
-			return inboxRunnerExecResult{ExitCode: 0, Output: "handled"}
-		},
-	}
-	res, err := runInboxRunner(context.Background(), cfg, env, inboxRunnerOpts{Manual: true})
-	if err != nil {
-		t.Fatalf("runInboxRunner ok: %v", err)
-	}
-	if res.Acked != 1 {
-		t.Fatalf("acked = %d, want 1", res.Acked)
-	}
-	if desktop.Load() != 0 {
-		t.Fatalf("desktop notify fired despite [desktop] enabled = false")
-	}
-
-	// Case 2: ok with acked == 0 emits nothing.
-	_ = writeTestInboxEvent(t, Event{Bead: "task-r2", Kind: EventUnblocked, Summary: "unblocked", At: now.Add(-5 * time.Minute)})
-	env.execCmd = func(_ context.Context, _ Config, _ string, _ []string, _ string) inboxRunnerExecResult {
-		curTime = curTime.Add(100 * time.Millisecond)
-		return inboxRunnerExecResult{ExitCode: 0, Output: "nothing acked"}
-	}
-	if _, err := runInboxRunner(context.Background(), cfg, env, inboxRunnerOpts{Manual: true}); err != nil {
-		t.Fatalf("runInboxRunner noop: %v", err)
-	}
-
-	// Case 3: failure emits inbox_runner error event.
-	env.execCmd = func(_ context.Context, _ Config, _ string, _ []string, _ string) inboxRunnerExecResult {
-		curTime = curTime.Add(400 * time.Millisecond)
-		return inboxRunnerExecResult{ExitCode: 1, Err: errors.New("exit status 1")}
-	}
-	if _, err := runInboxRunner(context.Background(), cfg, env, inboxRunnerOpts{Manual: true}); err == nil {
-		t.Fatal("expected error from failing runner")
-	}
-
-	// Case 4: timeout emits inbox_runner timeout event.
-	f3 := writeTestInboxEvent(t, Event{Bead: "task-r3", Kind: EventFailing, Summary: "ci failed", At: now.Add(-5 * time.Minute)})
-	_ = f3
-	env.execCmd = func(_ context.Context, _ Config, _ string, _ []string, _ string) inboxRunnerExecResult {
-		curTime = curTime.Add(time.Second)
-		return inboxRunnerExecResult{ExitCode: -1, TimedOut: true, Err: errors.New("timed out after 300s")}
-	}
-	if _, err := runInboxRunner(context.Background(), cfg, env, inboxRunnerOpts{Manual: true}); err == nil {
-		t.Fatal("expected timeout error from runner")
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(got) != 3 {
-		t.Fatalf("expected 3 inbox_runner events (ok+acked, error, timeout), got %d: %+v", len(got), got)
-	}
-	if got[0].Event != "inbox_runner" || got[0].Runner == nil || got[0].Runner.ExitStatus != "ok" || got[0].Runner.Acked != 1 || got[0].Runner.Eligible != 1 || got[0].Runner.DurationMs != 250 || !slices.Equal(got[0].Runner.Kinds, []string{"merged"}) {
-		t.Fatalf("unexpected first runner event: %+v", got[0])
-	}
-	if got[1].Event != "inbox_runner" || got[1].Runner == nil || got[1].Runner.ExitStatus != "error" || got[1].Runner.DurationMs != 400 {
-		t.Fatalf("unexpected error runner event: %+v", got[1])
-	}
-	if got[2].Event != "inbox_runner" || got[2].Runner == nil || got[2].Runner.ExitStatus != "timeout" || got[2].Runner.DurationMs != 1000 {
-		t.Fatalf("unexpected timeout runner event: %+v", got[2])
 	}
 }
 

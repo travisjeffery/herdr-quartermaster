@@ -128,12 +128,6 @@ How automatic triggering and routing work:
     --by ticker` (gated by autonomy Class 3, rolling-hour budgets, and active-
     cycle head-SHA deduplication), or falling back to one deduplicated
     `review_needed` inbox event when auto-trigger is skipped, disabled, or fails.
-- **Headless `inbox-runner` auto-trigger**: when a `review_needed` inbox item
-  for an active `review:required` implementer bead is processed by
-  `inbox-runner`, it invokes `quartermaster review request <bead> --head <sha>
-  --spawn --by inbox-runner` deterministically (subject to Class 3 autonomy,
-  budget, and head-SHA dedup) and acknowledges the inbox file without spending a
-  headless LLM turn.
 - **Path-based security-review selection**: `review request --spawn` inspects
   changed files with `git diff --name-only <base>...<head>`. If any changed path
   matches `[review] security_paths` (supporting `**` across directories and
@@ -245,8 +239,7 @@ Verdict safety invariants:
   cap, `review:required` beads automatically start the next review round
   (falling back to one deduplicated `review_needed` inbox event if
   gated/disabled), and non-`review:required` active loops emit one deduplicated
-  `review_needed` inbox event for coordinator or `inbox-runner` handling without
-  looping.
+  `review_needed` inbox event for the coordinator without looping.
 
 Inspect review-loop state at any time:
 
@@ -311,7 +304,7 @@ dev = ["dev*", "latest"]
 ```
 
 Dispatching a targeted `role:rollout` bead (via ticker auto-dispatch on unblock,
-manual coordinator `quartermaster dispatch`, or headless `inbox-runner`) enforces
+or manual coordinator `quartermaster dispatch`) enforces
 `max(3, targetClass(target))` plus `[autonomy.budget]`:
 
 | Target example | `[autonomy]` match | Effective dispatch class | Auto-dispatches at L5? |
@@ -320,7 +313,7 @@ manual coordinator `quartermaster dispatch`, or headless `inbox-runner`) enforce
 | `staging`, `qa` | Matches neither `prod` nor `dev` (with `prod` set) | **Class 6** | No — surfaces `unblocked` inbox item (auto-dispatches at L6+) |
 | `prod`, `app/prod` | Matches `prod` (or `prod` is unset) | **Class 7** | No — surfaces `unblocked` inbox item (auto-dispatches at L7+ or `--by TJ`) |
 
-### Unblocked auto-dispatch and `inbox-runner` coordination
+### Unblocked auto-dispatch
 
 When the implementer bead closes (or all remaining `blocks` dependencies and
 referenced upstream PRs clear):
@@ -337,11 +330,7 @@ referenced upstream PRs clear):
    level (for example `staging` C6 or `prod` C7 at L5), the ticker does not
    dispatch; it emits an `unblocked` inbox event (`Clears.Kind =
    "unblocked_dispatch"`).
-3. **Headless `inbox-runner` & idle coordinator coordination**:
-   - `inbox-runner` preflight skips `unblocked_dispatch` items whose bead is
-     already running (`already_dispatched`) or whose target class exceeds the
-     bead's level (`rollout_above_level`), avoiding duplicate dispatches and
-     wasted headless turns.
+3. **Coordinator handling**:
    - Once any actor dispatches or closes the rollout bead, `reconcileInbox`
      automatically archives stale `unblocked_dispatch` inbox items on the next
      tick.

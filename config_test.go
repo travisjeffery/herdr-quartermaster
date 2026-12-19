@@ -1111,36 +1111,6 @@ desk_effort = "inherit"
 		}
 	})
 
-	t.Run("codex coordinator effort survives inboxRunnerCommand without stripping flag", func(t *testing.T) {
-		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-
-		cfg := defaultConfig()
-		cfg.CoordinatorAgent = "codex"
-		cfg.Agents = map[string]AgentConfig{
-			"codex": {CoordinatorEffort: effortHigh},
-		}
-		argv, err := inboxRunnerCommand(cfg, false, now)
-		if err != nil {
-			t.Fatalf("inboxRunnerCommand(codex coordinator_effort): %v", err)
-		}
-		want := []string{"codex", "exec", "--config", "model_reasoning_effort=high", "-"}
-		if !slices.Equal(argv, want) {
-			t.Errorf("inboxRunnerCommand(codex coordinator_effort) = %q, want %q", argv, want)
-		}
-
-		cfg.Agents = map[string]AgentConfig{
-			"codex": {Effort: effortMedium},
-		}
-		argv, err = inboxRunnerCommand(cfg, false, now)
-		if err != nil {
-			t.Fatalf("inboxRunnerCommand(codex worker effort): %v", err)
-		}
-		want = []string{"codex", "exec", "--config", "model_reasoning_effort=medium", "-"}
-		if !slices.Equal(argv, want) {
-			t.Errorf("inboxRunnerCommand(codex worker effort) = %q, want %q", argv, want)
-		}
-	})
-
 	invalid := map[string]struct {
 		toml string
 		want string

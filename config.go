@@ -184,7 +184,7 @@ type Config struct {
 
 	// Notify configures opt-in generic outbound notification sinks
 	// ([[notify.webhooks]] and [[notify.commands]]) for ticker milestones,
-	// blockers, and headless inbox runner updates; see notify.go and
+	// and blockers; see notify.go and
 	// docs/notifications.md. Empty/disabled by default.
 	Notify NotifyConfig `toml:"notify"`
 
@@ -207,11 +207,6 @@ type Config struct {
 	// Workers bounds how much context a worker session carries
 	// (workers.go, pi_compact.go).
 	Workers WorkersConfig `toml:"workers"`
-
-	// InboxRunner configures the opt-in headless inbox runner that drives
-	// autonomous coordinator turns for allowlisted inbox events while the
-	// interactive coordinator is idle or closed (inboxrunner.go, docs/inbox-runner.md).
-	InboxRunner InboxRunnerConfig `toml:"inbox_runner"`
 
 	// CIRerun configures bounded automatic reruns of failed GitHub Actions jobs
 	// when a tracked PR fails solely on transient infrastructure flakes
@@ -1688,7 +1683,9 @@ var notifyKnownEvents = map[string]bool{
 	"needs_me":       true,
 	"blocked":        true,
 	"worker_blocked": true,
-	"inbox_runner":   true,
+	// inbox_runner is the retired headless inbox runner's event: nothing
+	// raises it now, and an older config that subscribes to it still loads.
+	"inbox_runner": true,
 }
 
 // NotifyConfig is [notify] in config.toml: opt-in generic outbound notification
@@ -2685,14 +2682,6 @@ func defaultConfig() Config {
 			GraceSeconds:    defaultOrphanFinishGraceSeconds,
 			MaxPerPass:      defaultOrphanFinishMaxPerPass,
 		},
-		InboxRunner: InboxRunnerConfig{
-			Enabled:         false,
-			IdleSeconds:     defaultInboxRunnerIdleSeconds,
-			CooldownSeconds: defaultInboxRunnerCooldownSeconds,
-			TimeoutSeconds:  defaultInboxRunnerTimeoutSeconds,
-			MaxAttempts:     defaultInboxRunnerMaxAttempts,
-			Kinds:           slices.Clone(defaultInboxRunnerKinds),
-		},
 		CIRerun: CIRerunConfig{
 			MaxReruns: defaultCIRerunMaxReruns,
 		},
@@ -2970,9 +2959,6 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateWorkers(&md); err != nil {
-		return cfg, err
-	}
-	if err := cfg.validateInboxRunner(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateCIRerun(); err != nil {

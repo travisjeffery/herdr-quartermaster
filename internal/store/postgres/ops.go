@@ -2885,7 +2885,7 @@ func (o *OpsStore) ConsumeTapNonce(ctx context.Context, nonce string, expiresAt,
 }
 
 // ---------------------------------------------------------------------------
-// NotifyOps, DesktopOps, InboxRunnerOps, DigestOps (singleton JSON documents)
+// NotifyOps, DesktopOps, DigestOps (singleton JSON documents)
 
 func (o *OpsStore) loadSingleton(ctx context.Context, table, column string) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -3010,32 +3010,6 @@ func (o *OpsStore) SaveDesktopJournal(ctx context.Context, j store.DesktopJourna
 
 func (o *OpsStore) WithDesktopLock(ctx context.Context, fn func() error) error {
 	return o.withSessionLock(ctx, "desktop", true, "desktop notifications already reconciling", fn)
-}
-
-func (o *OpsStore) LoadInboxRunnerState(ctx context.Context) (store.InboxRunnerState, error) {
-	st := store.InboxRunnerState{Version: 1, Attempts: map[string]store.InboxRunnerAttempt{}}
-	raw, ok, err := o.loadSingleton(ctx, "inbox_runner_state", "state_json")
-	if err != nil || !ok {
-		return st, err
-	}
-	if err := opxUnmarshal("inbox runner state", raw, &st); err != nil {
-		return store.InboxRunnerState{}, err
-	}
-	if st.Version == 0 {
-		st.Version = 1
-	}
-	if st.Attempts == nil {
-		st.Attempts = map[string]store.InboxRunnerAttempt{}
-	}
-	return st, nil
-}
-
-func (o *OpsStore) SaveInboxRunnerState(ctx context.Context, st store.InboxRunnerState) error {
-	if st.Version == 0 {
-		st.Version = 1
-	}
-	v := st.Version
-	return o.saveSingleton(ctx, "inbox_runner_state", "state_json", &v, st)
 }
 
 func (o *OpsStore) LoadDigestState(ctx context.Context) (store.DigestState, bool, error) {

@@ -119,7 +119,7 @@ requires the corresponding `custom_message` entry on disk, followed by an fsync:
   occur *before* calling `pi.sendMessage` and still retry with backoff without
   tripping `failedWake`.
 
-## Coordination with headless `inbox-runner`
+## Readiness fields
 
 Every `inbox` and `inbox_status` reply includes two privacy-safe readiness
 fields (no draft text or user input):
@@ -129,21 +129,6 @@ fields (no draft text or user input):
   `overlay`, `switching`, `unfocused`, `session`, `no_model`, `failed`,
   `error`, `closed`).
 - `idle_ms`: milliseconds since the last terminal input or settled turn.
-
-In `Ticker.once()`, `nudgeCoordinator` passes the observed `piCoordinatorStatus`
-directly into `triggerInboxRunnerWithStatus` (and standalone `inbox-runner`
-commands probe `inbox_status` read-only):
-
-- When the live coordinator reports `ready`, `quiet_wait`, `waking`,
-  `preflight`, `busy`, or `compacting`, `inbox-runner` steps aside (`waking` or
-  `busy`) so live wakeups and headless runs never duplicate-execute the same
-  inbox items.
-- When the live coordinator reports recent TUI input (`idle_ms < idle_seconds`),
-  `inbox-runner` skips (`recent_activity`).
-- When the interactive coordinator is closed, or stuck on a non-empty user
-  draft, dialog, overlay, switch pause, or failed wakeup for at least
-  `idle_seconds`, `inbox-runner` proceeds cleanly as the AFK fallback without
-  disturbing the TUI.
 
 ## Session replacement and recovery
 
@@ -224,8 +209,7 @@ submit/input preflight blocking and bounded timeout recovery, at-most-once
 wakeup bounds (no retry/turn loops on failed or un-archived turns), bounded
 coalescing, both intent/ack crash windows, transient journal errors, competing
 listeners and cross-session revalidation. Go tests assert absent/stale sockets
-and unknown identity cannot fall back to terminal input, and verify coordination
-between live pi wakeups and the headless inbox runner. Test-only observer
+and unknown identity cannot fall back to terminal input. Test-only observer
 extensions are never embedded.
 
 For a live rollout, preserve the previous binary and extension files, activate

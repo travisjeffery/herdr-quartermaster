@@ -84,32 +84,10 @@ func TestTickerWakesCoordinatorExecOncePerCursor(t *testing.T) {
 		t.Fatalf("inbox notices = %q, want a second through the newest item", got)
 	}
 
-	// An item the headless inbox runner takes does not wake Layer 2.
-	ticker.cfg.InboxRunner.Enabled, ticker.cfg.InboxRunner.SuppressInteractiveNudges = true, true
-	mustWriteEvent(t, Event{Bead: "b-4", Kind: EventMerged, Summary: "merged", At: time.Now()})
-	for range 3 {
-		pass()
-	}
-	time.Sleep(100 * time.Millisecond)
-	if got := h.inboxNotices(); len(got) != 2 || !st.Exec.LastNudge.Equal(third) {
-		t.Fatalf("a suppressed item woke Layer 2: %q", got)
-	}
-	ticker.cfg.InboxRunner = defaultConfig().InboxRunner
-
-	// While the inbox runner holds its lock, Layer 2 waits for it.
-	lock, err := acquireInboxRunnerLock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	// A later item wakes it again.
 	fourth := time.Now()
 	mustWriteEvent(t, Event{Bead: "b-5", Kind: EventNeedsYou, Summary: "another question", At: fourth})
-	pass()
-	time.Sleep(100 * time.Millisecond)
-	if got := h.inboxNotices(); len(got) != 2 {
-		t.Fatalf("Layer 2 woken while the inbox runner held its lock: %q", got)
-	}
-	lock.Close()
-	execEventually(t, "the wake goes once the runner is done", func() bool {
+	execEventually(t, "the next item wakes Layer 2", func() bool {
 		pass()
 		return st.Exec.LastNudge.Equal(fourth)
 	})
@@ -470,13 +448,6 @@ func TestCoordinatorExecOutageNeedsWaitingWork(t *testing.T) {
 	}
 	if desk, items := outageEvents(t); len(desk) != 0 || len(items) != 0 {
 		t.Fatalf("reported with nothing waiting: %+v %+v", desk, items)
-	}
-	// A suppressed item is the inbox runner's, not Layer 2's.
-	ticker.cfg.InboxRunner.Enabled, ticker.cfg.InboxRunner.SuppressInteractiveNudges = true, true
-	mustWriteEvent(t, Event{Bead: "b-1", Kind: EventMerged, At: base})
-	ticker.superviseCoordinatorExec(st, base.Add(6*time.Minute))
-	if desk, _ := outageEvents(t); len(desk) != 0 {
-		t.Fatalf("reported for a suppressed item: %+v", desk)
 	}
 	mustWriteEvent(t, Event{Bead: "b-2", Kind: EventNeedsYou, At: base.Add(time.Second)})
 	ticker.superviseCoordinatorExec(st, base.Add(7*time.Minute))

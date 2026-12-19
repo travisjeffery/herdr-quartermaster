@@ -201,7 +201,7 @@ cooldown_seconds = 60     # minimum interval between desktop alerts; bursts coal
 # name = "ops-webhook"
 # url_env = "QUARTERMASTER_NOTIFY_URL"          # or url = "https://..." (http/https only)
 # header_envs = { Authorization = "QUARTERMASTER_NOTIFY_AUTH" }
-# events = ["pr_merged", "pr_green", "pr_ready", "needs_me", "blocked", "worker_blocked", "inbox_runner"]
+# events = ["pr_merged", "pr_green", "pr_ready", "needs_me", "blocked", "worker_blocked"]
 # format = "json"         # "json" (default) or "text"
 # timeout_seconds = 5     # default 5, capped at 30
 # cooldown_seconds = 30   # per-sink coalesce cooldown (default 30; 0 disables)
@@ -209,7 +209,7 @@ cooldown_seconds = 60     # minimum interval between desktop alerts; bursts coal
 # [[notify.commands]]     # opt-in outbound command sinks (direct argv, JSON on stdin, Setpgid timeout)
 # name = "bridge-cli"
 # argv = ["/usr/local/bin/notify-bridge", "--stdin"]
-# events = ["needs_me", "pr_merged", "inbox_runner"]
+# events = ["needs_me", "pr_merged"]
 # timeout_seconds = 5
 # cooldown_seconds = 30
 
@@ -243,16 +243,7 @@ idle_close = "10m"        # close a worker pane this long after its session stop
 fresh_context = true      # compact a running worker at the budget, start a fresh session in place of resuming one past it, compact pi-rpc workers between turns; false rolls back
 context_budget_tokens = 0 # 0: 200000; otherwise 100000..16777216
 
-[inbox_runner]            # opt-in headless coordinator turns for allowlisted inbox events (docs/inbox-runner.md)
-enabled = false           # opt-in; set false and restart ticker to roll back
-idle_seconds = 120        # min eligible item age and interactive coordinator idle window
-cooldown_seconds = 120    # min interval between completed ticker-triggered runs
-timeout_seconds = 300     # hard wall-clock deadline (kills child process group on timeout)
-max_attempts = 2          # max runner invocations per inbox filename before capping
-kinds = ["ready_for_review", "review_bump", "orphan_finish", "merged", "closed", "unblocked", "checks_failing", "likely_stale"]
-# command = ["pi", "--no-approve", "--print", "--no-session", ...]  # optional override (prompt on stdin)
-notify = true             # emit privacy-safe desktop summary on handled items or failure
-suppress_interactive_nudges = false  # opt-in: skip routine interactive coordinator nudges for allowlisted kinds while enabled
+[inbox_runner]            # retired with the headless inbox runner; its keys load and are ignored
 
 [ci_rerun]                # bounded ticker auto-rerun for transient CI infrastructure flakes
 enabled = true            # automatically run `gh run rerun <run_id> --failed` on pure infra flakes
@@ -453,8 +444,8 @@ A raise counts only as far as the worker's checks pass; a lower level counts at 
 There is one gate model. Machine verification always runs, and approval by the operator is a separate, higher line:
 
 - **The close verifier always runs.** `quartermaster close` by a worker or the coordinator runs `[verifier]` against the task's acceptance criteria, and a failed verdict keeps the task open and returns the findings to the worker through the existing bounded rounds. A run that could not check the criteria, or could not run at all, never closes the task and spends no round (see [Run outcomes](verifier.md#run-outcomes)). The operator closing a task as the evaluator is the one skip, and it is noted as such.
-- **`review:required` always holds for automated review.** The ticker and the inbox runner start a reviewer and raise `review_needed`; findings and `changes_requested` rounds go back to the worker. The operator is reached only when the configured rounds are exhausted or the evidence cannot settle the call.
-- **Human approval starts at class 8.** For a task with no explicit lower bound, the effective level is raised to 7, so `quartermaster autonomy check`, quartermaster's own enforced steps (dispatch, close, resume, merge, the ticker's auto-close) and the `needs_me` gate the coordinator and inbox runner use pass every step of class 7 or lower, with `AUTO:` notes reading `L7`. Class 7 steps keep their own checks (a production apply still needs a passing `gate plan` preview). Workers record any assumed call on a reversible fork in that `AUTO:` note, and `quartermaster catchup` lists them for course-correction.
+- **`review:required` always holds for automated review.** The ticker starts a reviewer and raise `review_needed`; findings and `changes_requested` rounds go back to the worker. The operator is reached only when the configured rounds are exhausted or the evidence cannot settle the call.
+- **Human approval starts at class 8.** For a task with no explicit lower bound, the effective level is raised to 7, so `quartermaster autonomy check`, quartermaster's own enforced steps (dispatch, close, resume, merge, the ticker's auto-close) and the `needs_me` gate the coordinator uses pass every step of class 7 or lower, with `AUTO:` notes reading `L7`. Class 7 steps keep their own checks (a production apply still needs a passing `gate plan` preview). Workers record any assumed call on a reversible fork in that `AUTO:` note, and `quartermaster catchup` lists them for course-correction.
 
 What still reaches the operator: every class 8–9 step (deletes and replaces, force pushes, unreviewed merges, secrets, messages outside the team, approving a PR, settings and classifier answers), a repo's `merge_class` above 7, human-only input, product or preference calls no run can settle, genuine dead ends, and exhausted verification rounds. So do `quartermaster autonomy off` and `[autonomy] enabled = false` (the approval floor never raises a level while autonomy is off), a capped level, a task's circuit breaker, `[autonomy.budget]`, GitHub's required reviews and checks, the operator-only command fence, passkeys on the web desk, CSRF, task ownership, and `lock:*` resource locks.
 
@@ -511,7 +502,6 @@ infra = ["aws"]
 - Approval taps & Tailnet Web Inbox (`[tap]`): [docs/approval-taps.md](approval-taps.md)
 - Desktop alerts (`[desktop]`): [docs/desktop-alerts.md](desktop-alerts.md)
 - Outbound notifications & event feed (`[notify]`): [docs/notifications.md](notifications.md)
-- Headless inbox runner (`[inbox_runner]`): [docs/inbox-runner.md](inbox-runner.md)
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
 - Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
 - Closed-loop post-mortem distillation (`[distill]`): [docs/distill.md](distill.md)

@@ -688,10 +688,6 @@ func (s *coordinatorExec) routeInbox() {
 	if read == nil {
 		read = readInbox
 	}
-	cfg := defaultConfig()
-	if s.lastPrefs.HasConfig {
-		cfg = s.lastPrefs.Config
-	}
 	s.mu.Unlock()
 	items, err := read()
 	if err != nil {
@@ -700,7 +696,7 @@ func (s *coordinatorExec) routeInbox() {
 	sort.SliceStable(items, func(i, j int) bool { return items[i].At.Before(items[j].At) })
 	routable := func(it InboxItem) (string, bool) {
 		at := fmt.Sprintf("%019d", it.At.UnixNano())
-		return at, at > from && at <= through && it.Bead != "" && it.Kind != EventCoordinatorExecDown && !cfg.suppressInteractiveNudgeFor(it)
+		return at, at > from && at <= through && it.Bead != "" && it.Kind != EventCoordinatorExecDown
 	}
 	var parked map[string]Delegation
 	var res map[string][]string

@@ -790,7 +790,7 @@ type PlanEvent struct {
 }
 
 // ---------------------------------------------------------------------------
-// Notify, Desktop, Inbox Runner, Digest, Layer 2 Decisions
+// Notify, Desktop, Digest, Layer 2 Decisions
 
 // NotifyEnvelope is the sanitized wire payload for outbound notifications and
 // notify.* protocol events.
@@ -885,33 +885,6 @@ type DesktopJournal struct {
 	Version int                       `json:"version"`
 	LastTry time.Time                 `json:"last_attempt,omitempty"`
 	Items   map[string]DesktopReceipt `json:"items"`
-}
-
-type InboxRunnerAttempt struct {
-	Count     int       `json:"count"`
-	LastAt    time.Time `json:"last_at"`
-	LastKind  string    `json:"last_kind,omitempty"`
-	LastBead  string    `json:"last_bead,omitempty"`
-	LastError string    `json:"last_error,omitempty"`
-}
-
-type InboxRunnerState struct {
-	Version        int                           `json:"version"`
-	LastRunAt      time.Time                     `json:"last_run_at,omitempty"`
-	LastFinishedAt time.Time                     `json:"last_finished_at,omitempty"`
-	LastExitStatus string                        `json:"last_exit_status,omitempty"`
-	LastExitCode   *int                          `json:"last_exit_code,omitempty"`
-	LastDurationMs int64                         `json:"last_duration_ms,omitempty"`
-	LastFiles      []string                      `json:"last_files,omitempty"`
-	LastAcked      int                           `json:"last_acked"`
-	LastError      string                        `json:"last_error,omitempty"`
-	LastOutput     string                        `json:"last_output,omitempty"`
-	LastCheckAt    time.Time                     `json:"last_check_at,omitempty"`
-	LastSkipReason string                        `json:"last_skip_reason,omitempty"`
-	Attempts       map[string]InboxRunnerAttempt `json:"attempts"`
-	CoordPane      string                        `json:"coord_pane,omitempty"`
-	CoordSeq       int64                         `json:"coord_seq,omitempty"`
-	CoordIdleSince time.Time                     `json:"coord_idle_since,omitempty"`
 }
 
 type DigestPR struct {

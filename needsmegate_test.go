@@ -1,24 +1,20 @@
 package main
 
 import (
-	"fmt"
 	"testing"
 	"time"
 )
 
-// One predicate decides who may answer a needs_me question: the inbox
-// runner answers exactly the questions the delegated desk leaves to the
-// background coordinator, and keeps the rest for the operator, with the same
-// reason at both call sites.
-func TestNeedsMeGateSharedByInboxRunnerAndDesk(t *testing.T) {
+// One predicate decides who may answer a needs_me question: the delegated
+// desk leaves to the background coordinator exactly the questions the gate
+// passes, and keeps the rest for the operator with the gate's reason.
+func TestNeedsMeGateDecidesTheDesk(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig() // standing level 4
 	cfg.Gates.Mode = gateModeStrict
 	// The desk keeps for the operator what no one else may answer at the
-	// standing maximum; give the inbox runner the same ceiling.
+	// standing maximum.
 	maxClass := maxStanding
-	cfg.InboxRunner.AutoAnswerNeedsMe = true
-	cfg.InboxRunner.AutoAnswerMaxClass = &maxClass
 	cases := []struct {
 		name   string
 		notes  string
@@ -45,28 +41,9 @@ func TestNeedsMeGateSharedByInboxRunnerAndDesk(t *testing.T) {
 				t.Fatalf("evaluateNeedsMeGate = %+v, %q, %q; want %q, %q", g, reason, detail, tc.reason, tc.detail)
 			}
 
-			// Call site 1: the inbox runner.
+			// The desk.
 			th := needsMeThread(b.ID, b.Notes)
-			it := InboxItem{Event: Event{Bead: b.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)}, File: "x.json"}
-			env := inboxRunnerEnv{showBead: func(string) (Bead, error) { return b, nil }}
-			nm, why := evaluateNeedsMeEligibility(cfg, env, it)
-			want := ""
-			if tc.reason != "" {
-				want = "needs_me_" + tc.reason
-				if tc.detail != "" {
-					want = fmt.Sprintf("%s (%s)", want, tc.detail)
-				}
-			}
-			if why != want || (nm == nil) != (tc.reason != "") {
-				t.Fatalf("inbox runner = %+v, %q; want %q", nm, why, want)
-			}
-			if nm != nil && (nm.Rec != g.Rec || nm.Level != g.Level || nm.MaxClass != maxClass || nm.Question.Hash != g.Question.Hash) {
-				t.Fatalf("inbox runner eligibility %+v differs from the gate %+v", nm, g)
-			}
-
-			// Call site 2: the desk.
 			deskCfg := cfg
-			deskCfg.InboxRunner = InboxRunnerConfig{}
 			cands, observed := deskLiveDecisions(deskCfg, &th, SnoozeState{}, t0.Add(time.Minute))
 			if !observed || len(cands) != 1 {
 				t.Fatalf("desk decisions = %+v (observed %v)", cands, observed)

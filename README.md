@@ -164,7 +164,6 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 - [Phone approval taps & Web Inbox](docs/approval-taps.md) — Signed one-time Tailscale approval links and mobile-first `/inbox`.
 - [Desktop alerts](docs/desktop-alerts.md) — Event-driven desktop notifications and delivery receipts.
 - [Outbound notifications & event feed](docs/notifications.md) — Durable ring-buffer event feed (`GET /events`) plus `[notify]` webhook and command sinks.
-- [Headless inbox runner](docs/inbox-runner.md) — Opt-in single-flight headless coordinator turns for routine inbox events.
 
 ### Agent backends
 - [Headless workers and on-demand panes](docs/workers.md) — Claude workers run as `claude -p`; panes open on focus, Desk click, or `needs_me`, capped by `[herdr] max_panes`.

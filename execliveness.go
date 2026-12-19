@@ -174,17 +174,11 @@ func (t Ticker) superviseCoordinatorExec(st *TickerState, now time.Time) {
 
 // wakeCoordinatorExec hands quartermaster-exec the newest pending inbox
 // cursor, as nudgeCoordinator does a direct-mode coordinator (and only when
-// nudge is on): every item the headless inbox runner is not set to take,
-// the human-gated ones included, since Layer 2 gets the first look at an
+// nudge is on): every item, the human-gated ones included, since Layer 2 gets the first look at an
 // approval prompt or needs_me question before the desk hears of it. The
 // supervisor coalesces and tells pi once per cursor; the watermark advances
 // only on its acknowledgement.
 func (t Ticker) wakeCoordinatorExec(w *ExecWakeState, env coordinatorExecWatchEnv, items []InboxItem, now time.Time) {
-	if probeInboxRunnerLocked() {
-		// The headless inbox runner is working the inbox: wake Layer 2
-		// once it is done, rather than have both act on the same items.
-		return
-	}
 	latest := w.LastNudge
 	for _, e := range items {
 		if !t.coordinatorExecWakesFor(e) {
@@ -213,10 +207,10 @@ func (t Ticker) wakeCoordinatorExec(w *ExecWakeState, env coordinatorExecWatchEn
 }
 
 // coordinatorExecWakesFor reports an inbox item that is quartermaster-exec's
-// to hear of: neither the inbox runner's (when it suppresses the nudge) nor
-// the notice of quartermaster-exec's own outage, which is the desk's.
+// to hear of: anything but the notice of quartermaster-exec's own outage,
+// which is the desk's.
 func (t Ticker) coordinatorExecWakesFor(e InboxItem) bool {
-	return e.Kind != EventCoordinatorExecDown && !t.cfg.suppressInteractiveNudgeFor(e)
+	return e.Kind != EventCoordinatorExecDown
 }
 
 // acceptCoordinatorExecAck advances w to ack, the newest cursor pi accepted,

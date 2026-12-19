@@ -1276,7 +1276,6 @@ func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
 		"worker-resume":               resumePrompt(b.ID),
 		"chained-rollout-description": buildChainedRolloutDescription(b, "dev", nil),
 		"shift-brief":                 buildShiftBrief(b, roleFor(roleImplementer, true), h, "/state/handoffs/t-1234.json", "", "", ""),
-		"inbox-runner-prompt":         buildInboxRunnerPrompt(nil, nil, nil, nil, time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)),
 		"blocker-wake-open":           blockerWakePrompt(b, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
 		"blocker-wake-blocked":        blockerWakePrompt(Bead{ID: "t-1234", Status: StatusBlocked}, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
 	}

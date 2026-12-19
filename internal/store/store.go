@@ -33,7 +33,7 @@ type Store interface {
 	Verify() VerifyStore     // verify marks & repo heads
 	Distill() DistillStore   // distillation proposals & scan state
 	Friction() FrictionStore // secret-scrubbed friction reports
-	Ops() OpsStore           // ticker snapshots, inbox, desk, outbox, autonomy, journal, leases, signals, messages, watches, timers, schedules, snoozes, source health, cards, plans, tap nonces, notify, desktop, inbox runner, digest, layer2 decisions
+	Ops() OpsStore           // ticker snapshots, inbox, desk, outbox, autonomy, journal, leases, signals, messages, watches, timers, schedules, snoozes, source health, cards, plans, tap nonces, notify, desktop, digest, layer2 decisions
 	HealthCheck(ctx context.Context) error
 	Close() error
 }

@@ -164,12 +164,6 @@ type DesktopOps interface {
 	WithDesktopLock(ctx context.Context, fn func() error) error
 }
 
-// InboxRunnerOps persists headless inbox runner state and attempt counters.
-type InboxRunnerOps interface {
-	LoadInboxRunnerState(ctx context.Context) (InboxRunnerState, error)
-	SaveInboxRunnerState(ctx context.Context, st InboxRunnerState) error
-}
-
 // DigestOps persists last-delivered digest snapshots.
 type DigestOps interface {
 	LoadDigestState(ctx context.Context) (DigestState, bool, error)
@@ -205,7 +199,6 @@ type OpsStore interface {
 	TapNonceOps
 	NotifyOps
 	DesktopOps
-	InboxRunnerOps
 	DigestOps
 	Layer2DecisionOps
 }

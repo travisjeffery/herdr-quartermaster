@@ -47,10 +47,10 @@ func (s *coordinatorExec) steerInbox() {
 		s.mu.Unlock()
 		return
 	}
-	through, from, prefs, p := s.inboxPending, s.meta.InboxThrough, s.lastPrefs, s.proc
+	through, from, p := s.inboxPending, s.meta.InboxThrough, s.proc
 	s.mu.Unlock()
 
-	text, routedOnly := s.inboxWake(from, through, prefs)
+	text, routedOnly := s.inboxWake(from, through)
 	s.mu.Lock()
 	if routedOnly {
 		// Every new item went to a task coordinator: nothing to steer.

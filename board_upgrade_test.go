@@ -1,13 +1,9 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -689,8 +685,10 @@ func TestBoardCreateTopLevelBeadAndAskCoordinator(t *testing.T) {
 	}
 }
 
-func TestInboxRunnerSuppressInteractiveNudges(t *testing.T) {
-	// 1. Default config keeps suppress_interactive_nudges = false.
+// The headless inbox runner is gone: a config that still has an
+// [inbox_runner] table loads, and its keys no longer change anything, so an
+// event it once took still nudges the coordinator.
+func TestRetiredInboxRunnerConfigIsIgnored(t *testing.T) {
 	dir := t.TempDir()
 	cfgDir := filepath.Join(dir, "config")
 	stDir := filepath.Join(dir, "state")
@@ -702,46 +700,27 @@ func TestInboxRunnerSuppressInteractiveNudges(t *testing.T) {
 	}
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
 	t.Setenv("QUARTERMASTER_STATE_DIR", stDir)
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(fmt.Sprintf("repo = %q\n", repoDir)), 0o644); err != nil {
+	tomlBody := fmt.Sprintf(`repo = %q
+[inbox_runner]
+enabled = true
+suppress_interactive_nudges = true
+auto_answer_needs_me = true
+auto_answer_max_class = 5
+idle_seconds = 60
+cooldown_seconds = 60
+timeout_seconds = 300
+max_attempts = 3
+notify = true
+kinds = ["merged", "ready_for_review", "council_done", "not_a_kind"]
+`, repoDir)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(tomlBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := loadConfig()
 	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.InboxRunner.SuppressInteractiveNudges {
-		t.Fatal("expected suppress_interactive_nudges default false")
+		t.Fatalf("config with a retired [inbox_runner] table: %v", err)
 	}
 
-	// Opt-in config parses and surfaces in inbox-runner status.
-	tomlBody := fmt.Sprintf("repo = %q\n[inbox_runner]\nenabled = true\nsuppress_interactive_nudges = true\n", repoDir)
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(tomlBody), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err = loadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.InboxRunner.Enabled || !cfg.InboxRunner.SuppressInteractiveNudges {
-		t.Fatalf("expected enabled+suppress true, got %+v", cfg.InboxRunner)
-	}
-	rep, err := buildInboxRunnerStatus(cfg, inboxRunnerEnv{
-		now:        func() time.Time { return t0 },
-		listAgents: func() (map[string]Agent, bool, error) { return nil, false, nil },
-		readInbox:  func() ([]InboxItem, error) { return nil, nil },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	if err := writeInboxRunnerStatus(&out, rep, false, t0); err != nil {
-		t.Fatal(err)
-	}
-	if !rep.Config.SuppressInteractiveNudges || !strings.Contains(out.String(), "suppress_nudges=true") {
-		t.Fatalf("status output missing suppress_nudges=true:\n%s", out.String())
-	}
-
-	// 2. Non-pi coordinator nudgeCoordinator: suppresses allowlisted when enabled, still nudges human-gated.
 	toolDir := fakeTools(t)
 	now := time.Now().Truncate(time.Second)
 	cfg.CoordinatorAgent = "claude"
@@ -750,100 +729,16 @@ func TestInboxRunnerSuppressInteractiveNudges(t *testing.T) {
 	ticker := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	coord := Agent{Name: cfg.CoordinatorName, Kind: "claude", PaneID: "w:c1", Status: "idle", Seq: 1}
 	agents := map[string]Agent{coord.Name: coord}
-
 	if err := writeEvent(Event{Bead: "task-1", Kind: EventMerged, Summary: "PR merged", At: now}); err != nil {
 		t.Fatal(err)
 	}
 	st := &TickerState{CoordReady: now.Add(-time.Minute), CoordSeq: 1}
 	ticker.nudgeCoordinator(st, agents, now)
-	if !st.LastNudge.IsZero() {
-		t.Fatal("allowlisted event nudged interactive coordinator despite suppress_interactive_nudges=true")
-	}
-	if lines := logLines(t, toolDir, "herdr"); strings.TrimSpace(strings.Join(lines, "")) != "" {
-		t.Fatalf("unexpected herdr calls for suppressed event: %v", lines)
-	}
-
-	// When inbox_runner is disabled, suppress_interactive_nudges does not drop nudges.
-	disabledCfg := cfg
-	disabledCfg.InboxRunner.Enabled = false
-	Ticker{cfg: disabledCfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}.nudgeCoordinator(st, agents, now)
 	if st.LastNudge.IsZero() {
-		t.Fatal("expected nudge when inbox_runner is disabled")
+		t.Fatal("a merged event did not nudge the coordinator")
 	}
-
-	// Human-gated event (needs_you) still nudges even when enabled + suppressed.
-	st2 := &TickerState{CoordReady: now.Add(-time.Minute), CoordSeq: 1, LastNudge: now}
-	later := now.Add(time.Minute)
-	if err := writeEvent(Event{Bead: "task-2", Kind: EventNeedsYou, Summary: "needs decision", At: later}); err != nil {
-		t.Fatal(err)
-	}
-	ticker.nudgeCoordinator(st2, agents, later)
-	if !st2.LastNudge.Equal(later) {
-		t.Fatalf("expected needs_you to nudge interactive coordinator: lastNudge=%v", st2.LastNudge)
-	}
-
-	// 3. Pi coordinator nudgePiCoordinator: allowlisted-only sends inbox_status, human-gated sends inbox.
-	short, err := os.MkdirTemp("", "qm-quiet-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(short) })
-	t.Setenv("QUARTERMASTER_STATE_DIR", short)
-	if err := os.MkdirAll(piControlDir(), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(piCoordinatorSocket()+".token", []byte("tok"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("unix", piCoordinatorSocket())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	reqs := make(chan piRequest, 4)
-	go func() {
-		for i := 0; i < 2; i++ {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			line, _ := bufio.NewReader(conn).ReadBytes('\n')
-			var req piRequest
-			_ = json.Unmarshal(line, &req)
-			reqs <- req
-			_ = json.NewEncoder(conn).Encode(piResponse{OK: true, Session: req.Session})
-			conn.Close()
-		}
-	}()
-
-	piCfg := cfg
-	piCfg.CoordinatorAgent = "pi"
-	piTicker := Ticker{cfg: piCfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
-	piCoord := Agent{Name: piCfg.CoordinatorName, Kind: "pi", Status: "idle"}
-	piCoord.Session.Agent = "pi"
-	piCoord.Session.Kind = "path"
-	piCoord.Session.Value = filepath.Join(short, "session.jsonl")
-	piAgents := map[string]Agent{piCoord.Name: piCoord}
-
-	t1 := now.Add(2 * time.Minute)
-	if err := writeEvent(Event{Bead: "task-3", Kind: EventReadyForReview, Summary: "ready", At: t1}); err != nil {
-		t.Fatal(err)
-	}
-	piSt := &TickerState{}
-	piTicker.nudgeCoordinator(piSt, piAgents, t1)
-	req1 := <-reqs
-	if req1.Op != "inbox_status" || req1.Through != "" {
-		t.Fatalf("expected inbox_status for suppressed allowlisted event, got %+v", req1)
-	}
-
-	t2 := now.Add(3 * time.Minute)
-	if err := writeEvent(Event{Bead: "task-4", Kind: EventNeedsYou, Summary: "question", At: t2}); err != nil {
-		t.Fatal(err)
-	}
-	piTicker.nudgeCoordinator(piSt, piAgents, t2)
-	req2 := <-reqs
-	if req2.Op != "inbox" || req2.Through != fmt.Sprintf("%019d", t2.UnixNano()) {
-		t.Fatalf("expected inbox op for needs_you event, got %+v", req2)
+	if lines := logLines(t, toolDir, "herdr"); strings.TrimSpace(strings.Join(lines, "")) == "" {
+		t.Fatal("no herdr call nudged the coordinator")
 	}
 }
 
