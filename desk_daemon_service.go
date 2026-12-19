@@ -181,10 +181,10 @@ func serviceSearchPathOn(p platformEnv, qmBin string, lookPath func(string) (str
 	if lookPath == nil {
 		lookPath = p.lookPath
 	}
-	tools := []string{"pi", "node", "bd", "gh", "herdr", "notify-send", "git"}
+	tools := []string{"pi", "node", "gh", "herdr", "notify-send", "git"}
 	defaults := []string{"/usr/local/bin", "/usr/bin", "/bin"}
 	if p.goos == "darwin" {
-		tools = []string{"pi", "node", "bd", "gh", "herdr", "osascript", "git"}
+		tools = []string{"pi", "node", "gh", "herdr", "osascript", "git"}
 		defaults = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
 	}
 	tools = append(tools, extra...)

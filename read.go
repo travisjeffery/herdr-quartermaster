@@ -15,7 +15,7 @@ import (
 const showNotesTailLines = 5
 
 // showOutput is the JSON shape emitted by `quartermaster show <task> --json`.
-// Core field names match `bd show --json` (`id`, `title`, `status`, `notes`,
+// Core field names match `quartermaster task show --json` (`id`, `title`, `status`, `notes`,
 // and metadata); `notes_tail` provides the last few non-empty note lines for
 // compact verification reads.
 type showOutput struct {

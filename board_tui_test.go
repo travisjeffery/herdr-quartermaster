@@ -315,7 +315,7 @@ func TestBoardRunCardCopyAndComplete(t *testing.T) {
 		setStatus: func(id, s string) error { rb.Status = s; return nil },
 		tell:      func(host string, a *Agent, text string) error { told = append(told, text); return nil },
 	}
-	pEnv.runBD = (&fakeRunBD{task: &rb, revision: 1, note: pEnv.note}).run
+	pEnv.runTasks = (&fakeRunTasks{task: &rb, revision: 1, note: pEnv.note}).run
 	if _, err := completeBoardRun(pEnv, rb.ID, pendingBoardRun(rb.Notes).target(rb.ID), "   "); err == nil {
 		t.Fatalf("completeBoardRun unexpectedly accepted blank result")
 	}

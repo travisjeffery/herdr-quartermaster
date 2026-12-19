@@ -133,7 +133,7 @@ func TestRPCOperationAutonomyAndAllowlist(t *testing.T) {
 	source, _ := json.Marshal([]Task{f.source})
 	dest, _ := json.Marshal([]Task{f.dest})
 	script := "#!/bin/sh\nif [ \"$1\" != show ]; then exit 21; fi\ncase \"$2\" in source) printf '%s\\n' " + shellQuote(string(source)) + ";; child) printf '%s\\n' " + shellQuote(string(dest)) + ";; *) exit 22;; esac\n"
-	if err := os.WriteFile(filepath.Join(stateDir(), "bin", "bd"), []byte(script), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(stateDir(), "bin", "tasks-stub"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	for _, action := range []string{"steer", "fork"} {

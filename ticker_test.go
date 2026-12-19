@@ -254,7 +254,7 @@ func TestTickerRelaunchStaysOnHerdrUnderPiRPCDefault(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-			t.Setenv("FAKE_BEADS_LIST", `[{"id":"`+tc.id+`","title":"Relaunch `+tc.id+`","status":"in_progress","assignee":"`+tc.assignee+`"}]`)
+			t.Setenv("FAKE_TASKS_LIST", `[{"id":"`+tc.id+`","title":"Relaunch `+tc.id+`","status":"in_progress","assignee":"`+tc.assignee+`"}]`)
 			t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 
 			var logs bytes.Buffer

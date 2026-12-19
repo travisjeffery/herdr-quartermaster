@@ -1343,7 +1343,7 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	}
 
 	// Build a lookup of known tasks from the ticker's active threads so we do
-	// not issue redundant `bd show` calls for active threads.
+	// not issue redundant task shows for active threads.
 	knownTasks := make(map[string]Task, len(threads))
 	for _, th := range threads {
 		knownTasks[th.Task.ID] = th.Task

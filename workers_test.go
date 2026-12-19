@@ -122,7 +122,7 @@ func TestDispatchHeadlessClaudeWorker(t *testing.T) {
 	cfg.Worktrees.Cow = worktreeCowOff
 	cfg.Worktrees.Directory = t.TempDir()
 	cfg.HerdrWorkers.Workers = herdrWorkersHeadless
-	t.Setenv("FAKE_BEAD", `[{"id":"hw-1","title":"Headless work","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"hw-1","title":"Headless work","status":"open","labels":["next"]}]`)
 
 	msg, err := dispatch(cfg, newHerdr(), "hw-1", DispatchOpts{})
 	if err != nil {
@@ -173,7 +173,7 @@ func TestDispatchHeadlessClaudeWorker(t *testing.T) {
 	}
 
 	// A focus dispatch (someone wants to watch) of another task gets a pane.
-	t.Setenv("FAKE_BEAD", `[{"id":"hw-2","title":"Watched work","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"hw-2","title":"Watched work","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "hw-2", DispatchOpts{Focus: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestDispatchPaneModeKeepsPanes(t *testing.T) {
 	cfg.WorkerAgent = "claude"
 	cfg.Worktrees.Cow = worktreeCowOff
 	cfg.HerdrWorkers.Workers = herdrWorkersPane
-	t.Setenv("FAKE_BEAD", `[{"id":"pm-1","title":"Pane work","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"pm-1","title":"Pane work","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "pm-1", DispatchOpts{}); err != nil {
 		t.Fatal(err)
 	}
@@ -639,7 +639,7 @@ func TestDispatchHeadlessResumesStoppedSession(t *testing.T) {
 	cfg.Worktrees.Cow = worktreeCowOff
 	cfg.Worktrees.Directory = t.TempDir()
 	cfg.HerdrWorkers.Workers = herdrWorkersHeadless
-	t.Setenv("FAKE_BEAD", `[{"id":"rd-1","title":"Again","status":"in_progress","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"rd-1","title":"Again","status":"in_progress","labels":["next"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "rd-1", DispatchOpts{}); err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +693,7 @@ func TestPromptHeadlessWorker(t *testing.T) {
 func TestResolveRefusesRunningHeadlessWorker(t *testing.T) {
 	fakeWorkersHerdr(t)
 	cfg := hostsConfig()
-	t.Setenv("FAKE_BEAD", `[{"id":"rs-1","title":"Done","status":"closed","labels":[]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"rs-1","title":"Done","status":"closed","labels":[]}]`)
 	writeWorkerSession(t, workerSession{Task: "rs-1", Name: "rs-1", Mode: herdrWorkersHeadless, Kind: "claude", PID: os.Getpid(), PIDStart: processStartTime(os.Getpid())})
 	if _, err := resolve(cfg, newHerdr(), "rs-1", false); err == nil || !strings.Contains(err.Error(), "still working") {
 		t.Fatalf("resolve = %v", err)
@@ -965,9 +965,9 @@ func TestPromptHeadlessWorkerRotatesPastBudget(t *testing.T) {
 	dir := fakeWorkersHerdr(t)
 	launches := stubHeadless(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
-	// \u000a, not \n: the fake bd echoes this through /bin/sh, and dash's
+	// \u000a, not \n: the fake tasks command echoes this through /bin/sh, and dash's
 	// echo turns \n into a raw newline, which is not valid JSON.
-	t.Setenv("FAKE_BEAD", `[{"id":"fc-1","title":"Long task","status":"in_progress","description":"Do it.\u000a\u000a## Acceptance\u000a- tests pass","notes":"PR: https://github.com/o/r/pull/7"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"fc-1","title":"Long task","status":"in_progress","description":"Do it.\u000a\u000a## Acceptance\u000a- tests pass","notes":"PR: https://github.com/o/r/pull/7"}]`)
 	wt := t.TempDir()
 	writeCCTranscript(t, wt, "sess-big",
 		ccUser("brief"),
@@ -1002,7 +1002,7 @@ func TestPromptHeadlessWorkerRotatesPastBudget(t *testing.T) {
 	if err != nil || !ok || h.ShiftNumber != 1 || h.PreviousSession != "sess-big" || h.Workdir != wt || h.Branch != "tj/long-task" || !strings.Contains(h.Progress, "PROGRESS-MARKER") {
 		t.Fatalf("handoff = %+v, %v, %v", h, ok, err)
 	}
-	bd := strings.Join(logLines(t, dir, "bd"), "\n")
+	bd := strings.Join(logLines(t, dir, "tasks"), "\n")
 	if !strings.Contains(bd, "note fc-1 HANDOFF: shift #1 (claude)") || !strings.Contains(bd, "reason: context budget") {
 		t.Fatalf("no HANDOFF note:\n%s", bd)
 	}
@@ -1027,7 +1027,7 @@ func TestPromptHeadlessWorkerKeepsSessionWhenWaitingOnAnswer(t *testing.T) {
 	fakeWorkersHerdr(t)
 	launches := stubHeadless(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
-	t.Setenv("FAKE_BEAD", `[{"id":"fc-2","title":"Asked","status":"needs_me"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"fc-2","title":"Asked","status":"needs_me"}]`)
 	wt := t.TempDir()
 	writeCCTranscript(t, wt, "sess-q", ccUser("brief"), ccAssistant("m1", "end_turn", 300000, ccText("QUESTION: which option?")))
 	writeWorkerSession(t, workerSession{Task: "fc-2", Name: "fc-2", Mode: herdrWorkersHeadless, Kind: "claude", Cwd: wt, SessionID: "sess-q", LastKind: store.ActivityStop})
@@ -1054,7 +1054,7 @@ func TestDispatchHeadlessRotatesPastBudget(t *testing.T) {
 	cfg.Worktrees.Cow = worktreeCowOff
 	cfg.Worktrees.Directory = t.TempDir()
 	cfg.HerdrWorkers.Workers = herdrWorkersHeadless
-	t.Setenv("FAKE_BEAD", `[{"id":"rr-1","title":"Again","status":"in_progress","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"rr-1","title":"Again","status":"in_progress","labels":["next"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "rr-1", DispatchOpts{}); err != nil {
 		t.Fatal(err)
 	}

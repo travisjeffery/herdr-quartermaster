@@ -150,7 +150,7 @@ func TestRemotePasskeyCard(t *testing.T) {
 			// Exercise the same conditional writer the real bd-backed tap uses,
 			// including a storage revision conflict after verification.
 			f.task.answerRevision = "1"
-			db := &fakeRunBD{task: &f.task, revision: 1, note: s.env.note}
+			db := &fakeRunTasks{task: &f.task, revision: 1, note: s.env.note}
 			if tc.name == "commit conflict" {
 				db.beforeUpdate = func(string) { db.revision++ }
 			}
@@ -164,7 +164,7 @@ func TestRemotePasskeyCard(t *testing.T) {
 				return show(id)
 			}
 			s.env.commitAnswer = func(b Task, note string) error {
-				if err := commitBDQuestion(db.run, b, note); err != nil {
+				if err := commitTasksQuestion(db.run, b, note); err != nil {
 					return err
 				}
 				committed = true

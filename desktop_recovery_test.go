@@ -124,7 +124,7 @@ func TestDesktopRetentionAndNoTaskWrites(t *testing.T) {
 	if len(j.Items) != 259 {
 		t.Fatalf("retention is not bounded: %d", len(j.Items))
 	}
-	for _, tool := range []string{"bd", "gh", "herdr"} {
+	for _, tool := range []string{"tasks-stub", "gh", "herdr"} {
 		if _, err := os.Stat(filepath.Join(dir, tool+".log")); !os.IsNotExist(err) {
 			t.Fatalf("notification invoked %s", tool)
 		}

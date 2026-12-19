@@ -745,7 +745,7 @@ func blockerWakeupPass(
 		return nil
 	}
 
-	// Cache bd show calls for disappearing dependency tasks across this pass.
+	// Cache task shows for disappearing dependency tasks across this pass.
 	depShowCache := map[string]Task{}
 	depShowErr := map[string]error{}
 	showDep := func(id string) (Task, error) {

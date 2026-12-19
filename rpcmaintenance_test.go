@@ -64,10 +64,10 @@ func maintenanceFixture(t *testing.T) rpcMaintenanceFixture {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_COUNT", "0")
 	bin := filepath.Join(root, "bin")
-	maintenanceWrite(t, filepath.Join(bin, "bd"), "#!/bin/sh\ncase \"$1\" in\n show) printf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"closed\"}]';;\n note) exit 0;;\n *) exit 1;;\nesac\n")
+	maintenanceWrite(t, filepath.Join(bin, "tasks-stub"), "#!/bin/sh\ncase \"$1\" in\n show) printf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"closed\"}]';;\n note) exit 0;;\n *) exit 1;;\nesac\n")
 	maintenanceWrite(t, filepath.Join(bin, "gh"), "#!/bin/sh\nprintf '[]\\n'\n")
 	maintenanceWrite(t, filepath.Join(bin, "herdr"), "#!/bin/sh\nexit 91\n")
-	for _, name := range []string{"bd", "gh", "herdr"} {
+	for _, name := range []string{"tasks-stub", "gh", "herdr"} {
 		if err := os.Chmod(filepath.Join(bin, name), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -479,7 +479,7 @@ func TestRPCMaintenanceAdmissionAndAutonomy(t *testing.T) {
 		t.Fatal(err)
 	}
 	bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
-	maintenanceWrite(t, filepath.Join(bin, "bd"), "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"in_progress\"}]'\n")
+	maintenanceWrite(t, filepath.Join(bin, "tasks-stub"), "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"in_progress\"}]'\n")
 	for _, op := range []string{"retain", "cleanup"} {
 		if err := rpcMaintenanceCmd(f.cfg, []string{op, id}, "TJ", true, 0, io.Discard); err == nil || !strings.Contains(err.Error(), "active task") {
 			t.Fatal("active task permitted", err)
@@ -587,7 +587,7 @@ func TestRPCMaintenanceAuditOnlyAppliedChanges(t *testing.T) {
 	f := maintenanceFixture(t)
 	f.cfg.Autonomy.Level, f.cfg.Autonomy.Max = 3, 3
 	bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
-	maintenanceWrite(t, filepath.Join(bin, "bd"), "#!/bin/sh\ncase \"$1\" in\n show) printf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"closed\"}]';;\n note) printf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/fixture-notes\";;\n *) exit 1;;\nesac\n")
+	maintenanceWrite(t, filepath.Join(bin, "tasks-stub"), "#!/bin/sh\ncase \"$1\" in\n show) printf '%s\\n' '[{\"id\":\"demo-1\",\"status\":\"closed\"}]';;\n note) printf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/fixture-notes\";;\n *) exit 1;;\nesac\n")
 	notes := filepath.Join(stateDir(), "fixture-notes")
 	if err := rpcMaintenanceCmd(f.cfg, []string{"cleanup", f.task.ID}, "worker", true, 4096, io.Discard); err == nil {
 		t.Fatal("invalid cleanup arguments accepted")

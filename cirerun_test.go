@@ -811,9 +811,9 @@ func TestCIRerunTickerEndToEndAndRestartPersistence(t *testing.T) {
 		}
 	}
 
-	writeScript("bd", `echo "$*" >> "$LOG/bd.log"
+	writeScript("tasks-stub", `echo "$*" >> "$LOG/tasks.log"
 if [ "$1" = "list" ]; then
-  printf '%s\n' "$FIXTURE_BEADS"
+  printf '%s\n' "$FIXTURE_TASKS"
   exit 0
 fi
 exit 0
@@ -902,7 +902,7 @@ exit 0
 		Notes:  "PR: https://github.com/acme/app/pull/88",
 	}
 	worker := Agent{Name: "task-1", Kind: "claude", Status: "idle", PaneID: "w1:p1", Seq: 1}
-	setJSONEnv("FIXTURE_BEADS", []Task{task})
+	setJSONEnv("FIXTURE_TASKS", []Task{task})
 	setJSONEnv("FIXTURE_AGENTS", []Agent{worker})
 	setJSONEnv("FIXTURE_ANNOTATIONS", []CheckAnnotation{})
 
@@ -959,9 +959,9 @@ exit 0
 	if prompts := readLines("prompts.log"); len(prompts) != 0 {
 		t.Fatalf("tick 1 flake should suppress worker failing-checks prompt, got %v", prompts)
 	}
-	bdLog := strings.Join(readLines("bd.log"), "\n")
-	if !strings.Contains(bdLog, "AUTO: [ticker L4 C3] reran failed CI jobs for PR #88") || !strings.Contains(bdLog, "(1/2, run 8801)") {
-		t.Fatalf("tick 1 missing AUTO note in bd.log:\n%s", bdLog)
+	tasksLog := strings.Join(readLines("tasks.log"), "\n")
+	if !strings.Contains(tasksLog, "AUTO: [ticker L4 C3] reran failed CI jobs for PR #88") || !strings.Contains(tasksLog, "(1/2, run 8801)") {
+		t.Fatalf("tick 1 missing AUTO note in tasks.log:\n%s", tasksLog)
 	}
 
 	// Simulate ticker restart: fresh Ticker + reload TickerState from state.json.

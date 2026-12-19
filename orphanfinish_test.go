@@ -805,8 +805,8 @@ func TestTickerOnceOrphanFinisherEndToEnd(t *testing.T) {
 	if err := os.WriteFile(tasksFile, rawTasks, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("FIXTURE_BEADS_FILE", tasksFile)
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\nif [ \"$1\" = list ]; then IFS= read -r line < \"$FIXTURE_BEADS_FILE\"; printf '%s\\n' \"$line\"; fi\n"), 0o700); err != nil {
+	t.Setenv("FIXTURE_TASKS_FILE", tasksFile)
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte("#!/bin/sh\nif [ \"$1\" = list ]; then IFS= read -r line < \"$FIXTURE_TASKS_FILE\"; printf '%s\\n' \"$line\"; fi\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

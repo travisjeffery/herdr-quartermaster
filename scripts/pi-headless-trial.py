@@ -66,8 +66,7 @@ threading.Thread(target=http.serve_forever, daemon=True).start()
 (root / "agent/settings.json").write_text(json.dumps({"quietStartup": True, "compaction": {"enabled": False}, "retry": {"enabled": False}}))
 env = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "PI_", "QUARTERMASTER_", "BEADS_"))}
 env.update(PI_CODING_AGENT_DIR=str(root / "agent"), QUARTERMASTER_STATE_DIR=str(root / "state"),
-           QUARTERMASTER_CONFIG_DIR=str(root / "config"), QUARTERMASTER_TASKS_DIR=str(root / "fixture-tasks"), BEADS_DIR=str(root / "fixture-tasks"),
-           QM_HEADLESS_TRIAL=str(root), QM_TRIAL_DIR=str(root), HERDR_BIN_PATH=str(root / "no-herdr"), TERM="xterm-256color")
+           QUARTERMASTER_CONFIG_DIR=str(root / "config"), QUARTERMASTER_TASKS_DIR=str(root / "fixture-tasks"), QUARTERMASTER_TASKS_COMMAND="tasks-stub", QM_HEADLESS_TRIAL=str(root), QM_TRIAL_DIR=str(root), HERDR_BIN_PATH=str(root / "no-herdr"), TERM="xterm-256color")
 env["PATH"] = str(root / "bin") + os.pathsep + env["PATH"]
 # This fixture hook is more restrictive than the normal baseline; no shell tools
 # are used by the trial worker. It demonstrates that configured guards load.
@@ -75,10 +74,10 @@ hook = root / "deny.sh"
 hook.write_text('#!/bin/sh\necho "fixture shell denied" >&2\nexit 2\n')
 env["QUARTERMASTER_PI_BASH_HOOKS"] = str(hook)
 for name, body in {
-    "bd": '''import json, os, sys
+    "tasks-stub": '''import json, os, sys
 from pathlib import Path
 root = Path(os.environ["QM_HEADLESS_TRIAL"])
-with (root / "bd.log").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")
+with (root / "tasks.log").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")
 if sys.argv[1] == "show": print("[" + (root / ("task-"+sys.argv[2]+".json")).read_text() + "]")
 elif sys.argv[1] in ("list", "ready"): print("[]")
 ''',

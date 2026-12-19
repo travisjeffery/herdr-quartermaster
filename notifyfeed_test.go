@@ -363,8 +363,8 @@ func TestNotifyFeedRecordsTickerWithoutDesktopOrSinks(t *testing.T) {
 		{ID: "task-pr", Title: "PR merged", Status: StatusInProgress},
 	}
 	bJSON, _ := json.Marshal(tasks)
-	t.Setenv("FIXTURE_BEADS", string(bJSON))
-	write("bd", "printf '%s\\n' \"$FIXTURE_BEADS\"\n")
+	t.Setenv("FIXTURE_TASKS", string(bJSON))
+	write("tasks-stub", "printf '%s\\n' \"$FIXTURE_TASKS\"\n")
 	write("herdr", `printf '{"result":{"agents":[{"name":"task-wb","agent_status":"blocked","pane_id":"w1:p1"}]}}\n'`)
 
 	cfg := defaultConfig()

@@ -41,21 +41,21 @@ for name in list(env):
     if name.startswith(('HERDR_', 'PI_SESSION_')) or name in ('QUARTERMASTER_EXEC_SOCKET', 'QUARTERMASTER_RPC_PARK_FILE', 'QUARTERMASTER_RPC_HANDOFF_FILE'):
         env.pop(name)
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), BEADS_DIR=str(root / 'fixture-tasks'), HERDR_BIN_PATH=str(root / 'no-herdr'))
+           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), QUARTERMASTER_TASKS_COMMAND="tasks-stub", HERDR_BIN_PATH=str(root / 'no-herdr'))
 env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
 (config / 'config.toml').write_text(f'repo = {json.dumps(str(checkout))}\n')
 task = dict(id='demo-view', title='Example viewer task', status='in_progress', priority=2,
             notes='PR: https://example.test/pull/1', labels=[])
 (root / 'bead.json').write_text(json.dumps(task))
-(root / 'bin' / 'bd').write_text(f'''#!/usr/bin/env python3
+(root / 'bin' / 'tasks-stub').write_text(f'''#!/usr/bin/env python3
 import sys
 from pathlib import Path
 p=Path({str(root)!r})
-with (p/'bd-calls.log').open('a') as f: f.write(' '.join(sys.argv[1:])+'\\n')
+with (p/'tasks-calls.log').open('a') as f: f.write(' '.join(sys.argv[1:])+'\\n')
 if len(sys.argv)>1 and sys.argv[1] in ('show','list'): print('['+(p/'bead.json').read_text()+']')
 else: sys.exit(1)
 ''')
-(root / 'bin' / 'bd').chmod(0o700)
+(root / 'bin' / 'tasks-stub').chmod(0o700)
 provider, model = o.model.split('/', 1)
 session = root / 'adopted' / 'saved.jsonl'
 entries = [dict(type='session', version=3, id='demo-view', timestamp='2026-01-02T03:04:05Z', cwd=str(checkout)),
@@ -154,7 +154,7 @@ try:
     ui(['board'], [b'Vn', b'q', b'q'], 'board-buffered')
     assert fingerprint() == before, 'viewing mutated worker/task files'
     assert 'agent_start' not in (worker / 'events.jsonl').read_text()
-    calls = (root / 'bd-calls.log').read_text().splitlines()
+    calls = (root / 'tasks-calls.log').read_text().splitlines()
     assert all(line.split()[0] in ('show', 'list') for line in calls), calls
     # Only the trial owner stops its own process. A stopped view must not restart it.
     supervisor.send_signal(signal.SIGTERM)

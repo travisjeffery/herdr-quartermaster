@@ -8,7 +8,7 @@ import (
 )
 
 // Small in-memory prompt fixtures supply their own note/status callbacks.
-// Interleaving tests below use the repository's revision-aware fake bd.
+// Interleaving tests below use the repository's revision-aware fake tasks command.
 func fixtureAnswerWriter(env promptEnv) func(Task, string) error {
 	return func(expected Task, note string) error {
 		b, err := env.show(expected.ID)
@@ -51,7 +51,7 @@ func TestQuestionGuardedCommitConflict(t *testing.T) {
 			f, _, env := sampleRunBoard(exampleChoice)
 			db := runDBFor(f)
 			f.tasks[0].answerRevision = "9007199254740993"
-			env.commitAnswer = func(b Task, note string) error { return commitBDQuestion(db.run, b, note) }
+			env.commitAnswer = func(b Task, note string) error { return commitTasksQuestion(db.run, b, note) }
 			const replacement = "QUESTION: New sample?\nTap passkey revision: 0123456789abcdef0123456789abcdef\nOPTIONS:\n1. One\n2. Two\nCLASS: 0"
 			db.beforeUpdate = func(field string) {
 				if (phase == "before append" && field == "--append-notes") || (phase == "before resume" && field == "--status") {

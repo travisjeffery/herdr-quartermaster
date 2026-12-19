@@ -46,11 +46,13 @@ type HostConfig struct {
 	// Enabled defaults to true; false keeps the host in config but out of use.
 	Enabled *bool `toml:"enabled"`
 	// StoreAccess is how the host's workers reach tasks once [store] backend
-	// = "postgres": "bd-proxy" (the default, the forced-command SSH proxy
-	// re-targeted at the Postgres bd shim) or "tailnet-mtls" (straight to the
+	// = "postgres". There's one way now: "tailnet-mtls", straight to the
 	// desktop's Postgres over the Tailnet with TLS 1.3 and a per-host client
-	// certificate that maps to qm_worker; quartermaster store tls). Local
-	// always uses the Unix socket and takes no store_access.
+	// certificate that maps to qm_worker (quartermaster store tls), which is
+	// also what an unset value means. The forced-command SSH proxy went with
+	// the bd shim in step C of issue 434, so "bd-proxy" is refused by name
+	// rather than quietly reinterpreted. Local always uses the Unix socket
+	// and takes no store_access.
 	StoreAccess string `toml:"store_access"`
 	// TailnetNode is the host's Tailscale node name as `tailscale status`
 	// lists it ("server") or its MagicDNS name
@@ -70,10 +72,11 @@ const (
 	hostLabel      = "host:"
 	needsLabel     = "needs:"
 
-	// storeAccessBDProxy and storeAccessTailnetMTLS are the values of
-	// [hosts.<name>] store_access.
-	storeAccessBDProxy     = "bd-proxy"
-	storeAccessTailnetMTLS = "tailnet-mtls"
+	// storeAccessTailnetMTLS is the one value of [hosts.<name>] store_access.
+	// storeAccessRetiredBDProxy is the removed one, kept so a config that
+	// still names it gets told what to do instead of a typo error.
+	storeAccessTailnetMTLS    = "tailnet-mtls"
+	storeAccessRetiredBDProxy = "bd-proxy"
 	// storeHostCNPrefix starts the subject CN of a host's Postgres client
 	// certificate, qm-host-<name>; pg_ident.conf maps that CN to qm_worker.
 	storeHostCNPrefix = "qm-host-"
@@ -126,9 +129,11 @@ func validateRemoteHost(name string, h HostConfig) error {
 		return fmt.Errorf("hosts.%s: runtime = %q: want podman or docker", name, h.Runtime)
 	}
 	switch h.StoreAccess {
-	case "", storeAccessBDProxy, storeAccessTailnetMTLS:
+	case "", storeAccessTailnetMTLS:
+	case storeAccessRetiredBDProxy:
+		return fmt.Errorf("hosts.%s: store_access = %q went with the bd shim (issue 434, step C); give the host direct store access with store_access = %q and `quartermaster store tls issue --host %s --out <dir>`", name, h.StoreAccess, storeAccessTailnetMTLS, name)
 	default:
-		return fmt.Errorf("hosts.%s: store_access = %q: want %q or %q", name, h.StoreAccess, storeAccessBDProxy, storeAccessTailnetMTLS)
+		return fmt.Errorf("hosts.%s: store_access = %q: want %q", name, h.StoreAccess, storeAccessTailnetMTLS)
 	}
 	if h.TailnetNode != "" && !validTailnetNode(h.TailnetNode) {
 		return fmt.Errorf("hosts.%s: tailnet_node = %q: want the host's Tailscale node name as `tailscale status` lists it, or its MagicDNS name (no address, user@, port or scheme)", name, h.TailnetNode)
@@ -226,7 +231,7 @@ func (h HostConfig) runtime() string {
 }
 
 // storeAccess is how a remote host reaches tasks under the Postgres store:
-// bd-proxy unless the host opts into tailnet-mtls. Local has none.
+// tailnet-mtls, set or not. Local has none.
 func (c Config) storeAccess(name string) string {
 	if name == localHost {
 		return ""
@@ -235,7 +240,7 @@ func (c Config) storeAccess(name string) string {
 	if h.StoreAccess != "" {
 		return h.StoreAccess
 	}
-	return storeAccessBDProxy
+	return storeAccessTailnetMTLS
 }
 
 // storeHostCN is the client-certificate subject CN for a worker host's

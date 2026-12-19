@@ -766,7 +766,7 @@ func TestBlockerWakeupEndToEndTickerOnceAndRestart(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", stateRoot)
 
 	// Fake bd supporting list and show via env vars (PATH is restricted to dir).
-	bdScript := `#!/bin/sh
+	tasksScript := `#!/bin/sh
 case "$1" in
   list) printf '%s\n' "${FIXTURE_LIST:-[]}" ;;
   show)
@@ -780,7 +780,7 @@ case "$1" in
   *) exit 0 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte(tasksScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	herdrScript := `#!/bin/sh

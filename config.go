@@ -2282,17 +2282,15 @@ var defaultBypassArgs = map[string][]string{
 }
 
 // agentEnv is the shell command that exports what an agent's pane needs
-// before it starts: the tasks directory, so bd finds the shared database
-// from a worktree, and the actor, so the agent acts as its kind. Both go out
-// under their current names and their old ones (compat_config.go), because
-// bd reads only the old pair and a pane may outlive the build that started
-// it. Claude and Codex also set these in their own configs; Muse has nowhere
-// to, and its hooks and unsandboxed shell inherit the pane's environment.
+// before it starts: the actor, so the agent acts as its kind, and the tasks
+// directory where one still means something. Muse has nowhere of its own to
+// set these, and its hooks and unsandboxed shell inherit the pane's
+// environment.
 //
-// On a remote host the tasks directory stays out: bd-proxy hosts reach the
-// desktop database through their SSH proxy, while tailnet-mtls hosts under
-// the Postgres store export QUARTERMASTER_STORE=postgres and
-// QUARTERMASTER_STORE_BUNDLE=/run/qm-secrets/pg for direct mTLS access.
+// Under Postgres the tasks directory stays out, locally and remotely alike,
+// and a stale one is unset rather than inherited. A remote host exports
+// QUARTERMASTER_STORE=postgres and QUARTERMASTER_STORE_BUNDLE=/run/qm-secrets/pg
+// for direct mTLS access instead.
 func (c Config) agentEnv(kind string) string { return c.agentEnvOn(localHost, kind) }
 
 func (c Config) agentEnvOn(host, kind string) string {
@@ -2301,7 +2299,7 @@ func (c Config) agentEnvOn(host, kind string) string {
 	cmd := "export " + actorEnvShell(kind)
 	switch {
 	case host == localHost && pg:
-		cmd = unsetTasksDirShell + " && " + cmd + bdShimEnvFor(true)
+		cmd = unsetTasksDirShell + " && " + cmd
 	case host != localHost && pg && c.storeAccess(host) == storeAccessTailnetMTLS:
 		cmd = unsetTasksDirShell + " && " + cmd + remoteStoreBundlePaneEnv()
 	case c.TasksDir != "" && host == localHost && err == nil:
@@ -2812,14 +2810,6 @@ func loadConfig() (Config, error) {
 	if err := cfg.reconcileConfigNames(&md); err != nil {
 		return cfg, err
 	}
-	// An environment whose two spellings of the actor or the tasks directory
-	// disagree is refused here, before a command runs, because several of
-	// the readers have nowhere to report an error (compat_config.go). The
-	// check comes after decoding so a caller that tolerates a load error
-	// still has the configured settings rather than bare defaults.
-	if err := checkConfigEnv(os.Getenv); err != nil {
-		return cfg, err
-	}
 	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
 	if cfg.CoordinatorHarness == "" {
 		// A loaded config whose coordinator_agent is claude runs Layer 2 as
@@ -3005,20 +2995,14 @@ func loadConfig() (Config, error) {
 	// Keybindings and plugin actions run in the herdr server's environment,
 	// which names no tasks directory; without this isolated non-Postgres test
 	// setups would look in the wrong workspace. Under Postgres (or any
-	// retired/invalid backend rejected above), leave both spellings unset.
-	//
-	// A directory the environment already names stands, under whichever
-	// spelling it arrived, and the other spelling gets the same value rather
-	// than the config's. Writing the config's directory beside a different
-	// one from the environment would manufacture exactly the disagreement
-	// checkConfigEnv refuses on the next load in this process.
+	// retired/invalid backend rejected above), leave it unset. A directory
+	// the environment already names stands.
 	if storeBackend != storeBackendPG {
-		dir, _ := tasksDirEnv(os.Getenv)
+		dir := tasksDirEnv(os.Getenv)
 		if dir == "" {
 			dir = cfg.TasksDir
 		}
 		os.Setenv(envTasksDir, dir)
-		os.Setenv(compatEnvTasksDir, dir)
 	}
 	setActiveOperator(cfg.Operator)
 	return cfg, nil

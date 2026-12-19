@@ -105,14 +105,14 @@ func TestFindResourceLockConflicts(t *testing.T) {
 
 func TestCheckDispatchResourceLocksFailClosedAndNoExtraQuery(t *testing.T) {
 	dir := t.TempDir()
-	bdScript := `#!/bin/sh
-echo "$*" >> "$LOG/bd.log"
+	tasksScript := `#!/bin/sh
+echo "$*" >> "$LOG/tasks.log"
 if [ "$1" = "list" ]; then
   echo "database unavailable" >&2
   exit 1
 fi
 `
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte(tasksScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("LOG", dir)
@@ -122,7 +122,7 @@ fi
 	if err := checkDispatchResourceLocks(Tasks{}, Task{ID: "task-plain", Status: StatusOpen}, false); err != nil {
 		t.Fatalf("plain task should not fail: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "bd.log")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "tasks.log")); !os.IsNotExist(err) {
 		t.Fatalf("plain task unexpectedly invoked bd list")
 	}
 

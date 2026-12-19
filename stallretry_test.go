@@ -442,9 +442,9 @@ func TestTickerStallRetryEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeScript("bd", `echo "$*" >> "$LOG/bd.log"
+	writeScript("tasks-stub", `echo "$*" >> "$LOG/tasks.log"
 if [ "$1" = "list" ]; then
-  printf '%s\n' "$FIXTURE_BEADS"
+  printf '%s\n' "$FIXTURE_TASKS"
   exit 0
 fi
 exit 0
@@ -466,7 +466,7 @@ fi
 printf '{"result":{}}\n'
 `)
 
-	setTasks := func(list ...Task) { setJSONEnv("FIXTURE_BEADS", list) }
+	setTasks := func(list ...Task) { setJSONEnv("FIXTURE_TASKS", list) }
 	setAgents := func(list ...Agent) { setJSONEnv("FIXTURE_AGENTS", list) }
 	promptLines := func() []string {
 		t.Helper()
@@ -547,9 +547,9 @@ printf '{"result":{}}\n'
 	if st.Threads["task-1"].StallRetries != 1 {
 		t.Fatalf("StallRetries = %d, want 1", st.Threads["task-1"].StallRetries)
 	}
-	bdLog := strings.Join(logLines(t, dir, "bd"), "\n")
-	if !strings.Contains(bdLog, "auto: ACP stall retry 1/2") {
-		t.Fatalf("missing task note for retry 1/2: %s", bdLog)
+	tasksLog := strings.Join(logLines(t, dir, "tasks"), "\n")
+	if !strings.Contains(tasksLog, "auto: ACP stall retry 1/2") {
+		t.Fatalf("missing task note for retry 1/2: %s", tasksLog)
 	}
 	recs, err := readJournal(time.Time{})
 	if err != nil || len(recs) != 1 || recs[0].Kind != journalStallRetry || recs[0].Action != "retry" || !recs[0].Pass {

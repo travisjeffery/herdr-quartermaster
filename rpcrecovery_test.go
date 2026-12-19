@@ -17,7 +17,7 @@ func rpcTestSupervisorState(t *testing.T) *rpcSupervisor {
 	if err := os.Mkdir(binDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/bd.log\"\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "tasks-stub"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/tasks.log\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))

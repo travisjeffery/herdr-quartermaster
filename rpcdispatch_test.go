@@ -318,7 +318,7 @@ func TestRPCDispatchWorktreeBranchesFromResolvedMasterAndKeepsAutoresearchBaseRe
 	cfg.WorkerAgent = "pi"
 	cfg.WorkerBackend = rpcBackend
 	cfg.Autoresearch.ExtensionPath = arExt
-	t.Setenv("FAKE_BEAD", `[{"id":"rpc-m1","title":"Master repo autoresearch","status":"open","labels":["next","role:autoresearch"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"rpc-m1","title":"Master repo autoresearch","status":"open","labels":["next","role:autoresearch"]}]`)
 
 	// Stub supervisor launch so the unit test stops right after worktree,
 	// autoresearch manifest, and worker.json creation without execing go test.
@@ -380,14 +380,14 @@ func TestRPCDispatchExplicitRefusals(t *testing.T) {
 	})
 
 	t.Run("explicit --backend pi-rpc --role browser fails closed", func(t *testing.T) {
-		t.Setenv("FAKE_BEAD", `[{"id":"rpc-r1","title":"Browser task","status":"open","labels":["next"]}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"rpc-r1","title":"Browser task","status":"open","labels":["next"]}]`)
 		if _, err := dispatch(cfg, newHerdr(), "rpc-r1", DispatchOpts{Backend: rpcBackend, Role: "browser"}); err == nil || !strings.Contains(err.Error(), `role "browser" sets agent "claude", but pi-rpc requires pi`) {
 			t.Fatalf("err = %v, want non-pi role refusal", err)
 		}
 	})
 
 	t.Run("explicit --backend pi-rpc with role:browser task label fails closed", func(t *testing.T) {
-		t.Setenv("FAKE_BEAD", `[{"id":"rpc-r2","title":"Browser label task","status":"open","labels":["next","role:browser"]}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"rpc-r2","title":"Browser label task","status":"open","labels":["next","role:browser"]}]`)
 		if _, err := dispatch(cfg, newHerdr(), "rpc-r2", DispatchOpts{Backend: rpcBackend}); err == nil || !strings.Contains(err.Error(), `role "browser" sets agent "claude", but pi-rpc requires pi`) {
 			t.Fatalf("err = %v, want non-pi role refusal", err)
 		}

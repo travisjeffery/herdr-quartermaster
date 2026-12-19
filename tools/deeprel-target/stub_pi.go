@@ -339,12 +339,12 @@ func runStubPi(args []string) int {
 	return 0
 }
 
-// runStubBD provides an isolated local `bd` executable inside the sandbox so
+// runStubTasks provides an isolated local tasks command inside the sandbox so
 // quartermaster commands never touch host Tasks storage.
-func runStubBD(args []string) int {
+func runStubTasks(args []string) int {
 	stateDir := os.Getenv("DEEPREL_STATE_DIR")
 	if stateDir != "" {
-		f, err := os.OpenFile(filepath.Join(stateDir, "stub-bd.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		f, err := os.OpenFile(filepath.Join(stateDir, "stub-tasks.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err == nil {
 			_, _ = fmt.Fprintln(f, strings.Join(args, " "))
 			_ = f.Close()

@@ -27,7 +27,7 @@ for path in (repo, config, state, bins):
 
 env = os.environ.copy()
 env.update(QUARTERMASTER_CONFIG_DIR=str(config), QUARTERMASTER_STATE_DIR=str(state),
-           QUARTERMASTER_TASKS_DIR=str(root / "fixture-tasks"), BEADS_DIR=str(root / "fixture-tasks"), FIXTURE_ROOT=str(root),
+           QUARTERMASTER_TASKS_DIR=str(root / "fixture-tasks"), QUARTERMASTER_TASKS_COMMAND="tasks-stub", FIXTURE_ROOT=str(root),
            FIXTURE_REAL_PI=real_pi, GOMAXPROCS="2")
 env["PATH"] = str(bins) + os.pathsep + env["PATH"]
 config.joinpath("config.toml").write_text(
@@ -35,13 +35,13 @@ config.joinpath("config.toml").write_text(
     'base_branch = "main"\n[autonomy]\nlevel = 4\nmax = 4\n'
     f'[verifier]\nbackend = "pi"\nmodel = {json.dumps(args.model)}\nminutes = 2\n')
 
-# All bd operations are fixture-only. Unexpected calls fail closed.
-bins.joinpath("bd").write_text('''#!/usr/bin/env python3
+# All task operations are fixture-only. Unexpected calls fail closed.
+bins.joinpath("tasks-stub").write_text('''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 root = Path(os.environ["FIXTURE_ROOT"])
 a = sys.argv[1:]
-with (root / "bd-calls.jsonl").open("a") as f:
+with (root / "tasks-calls.jsonl").open("a") as f:
     f.write(json.dumps(a) + "\\n")
 if a[0] == "show":
     name = a[1]
@@ -56,9 +56,9 @@ if a[0] == "show":
 elif a[0] in ("note", "close", "update"):
     pass
 else:
-    raise SystemExit("Unexpected fixture bd operation: " + repr(a))
+    raise SystemExit("Unexpected fixture tasks command operation: " + repr(a))
 ''')
-bins.joinpath("bd").chmod(0o700)
+bins.joinpath("tasks-stub").chmod(0o700)
 
 # Log argv then replace this process. Do not buffer pi's output in a wrapper
 # or leave a child that could survive quartermaster's invocation deadline.
@@ -113,7 +113,7 @@ verdicts = [r for r in records if r["kind"] == "verify"]
 assert [(r["bead"], r.get("pass", False)) for r in verdicts] == [
     ("trial-pass", True), ("trial-fail", False), ("trial-fail", False)]
 assert all(r.get("verifier_context") for r in verdicts)
-calls = [json.loads(line) for line in (root / "bd-calls.jsonl").read_text().splitlines()]
+calls = [json.loads(line) for line in (root / "tasks-calls.jsonl").read_text().splitlines()]
 assert [c for c in calls if c[0] == "close"] == [["close", "trial-pass", "--reason", "isolated trial"]]
 assert ["update", "trial-fail", "--status", "needs_me"] in calls
 pi_calls = [json.loads(line) for line in (root / "pi-calls.jsonl").read_text().splitlines()]

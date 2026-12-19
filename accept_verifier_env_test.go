@@ -42,8 +42,6 @@ func TestVerifierEnvOverridesInheritedEnv(t *testing.T) {
 		"AWS_PROFILE=viewer",
 		"KUBECONFIG=" + filepath.Join(home, ".kube/verifier.config"),
 		"QUARTERMASTER_ACTOR=verifier",
-		"BEADS_ACTOR=verifier",
-		"BD_READONLY=1",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("verifierEnv:\ngot  %v\nwant %v", got, want)
@@ -109,7 +107,7 @@ func TestVerifierEnvReachesEveryAttempt(t *testing.T) {
 // A real run: the child sees the configured env, not the closer's.
 func TestRunVerifierAppliesConfiguredEnv(t *testing.T) {
 	dir := t.TempDir()
-	stub := "#!/bin/sh\nprintf '%s|%s|%s:%s' \"$AWS_PROFILE\" \"$KUBECONFIG\" \"$BEADS_ACTOR\" \"$BD_READONLY\" > \"$FIXTURE/env\"\nprintf '%s\\n' \"$FIXTURE_OUT\"\n"
+	stub := "#!/bin/sh\nprintf '%s|%s|%s:%s' \"$AWS_PROFILE\" \"$KUBECONFIG\" \"$QUARTERMASTER_ACTOR\" \"${BD_READONLY:-unset}\" > \"$FIXTURE/env\"\nprintf '%s\\n' \"$FIXTURE_OUT\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "verifier-stub"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +121,7 @@ func TestRunVerifierAppliesConfiguredEnv(t *testing.T) {
 		t.Fatalf("runVerifier = %q, %v", out, err)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "env"))
-	if err != nil || string(got) != "viewer|/k/verifier.config|verifier:1" {
+	if err != nil || string(got) != "viewer|/k/verifier.config|verifier:unset" {
 		t.Fatalf("child env = %q, %v", got, err)
 	}
 }

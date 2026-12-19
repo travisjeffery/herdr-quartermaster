@@ -39,7 +39,7 @@ func testConfigureEnv(t *testing.T, cfgPath string) configureEnv {
 		gitRemoteURL: func(string) string { return "" },
 		gitUserName:  func(string) string { return "" },
 		osUsername:   func() (string, error) { return "alice", nil },
-		lookPath:     configureLookPath("git", "bd", "herdr", "claude", "gh"),
+		lookPath:     configureLookPath("git", "herdr", "claude", "gh"),
 		selfPath:     func() (string, error) { return self, nil },
 		binDir:       filepath.Join(dir, "bin"),
 		setView:      func() error { return nil },
@@ -103,49 +103,49 @@ func TestConfigureAutoDetectForge(t *testing.T) {
 		{
 			name:        "github ssh origin with gh on PATH",
 			remoteURL:   "git@github.com:org/project.git",
-			clis:        []string{"git", "bd", "herdr", "claude", "gh"},
+			clis:        []string{"git", "herdr", "claude", "gh"},
 			wantForge:   forgeGitHub,
 			wantSummary: "GitHub (forge): on (github",
 		},
 		{
 			name:        "github https origin with gh on PATH",
 			remoteURL:   "https://github.com/org/project.git",
-			clis:        []string{"git", "bd", "herdr", "claude", "gh"},
+			clis:        []string{"git", "herdr", "claude", "gh"},
 			wantForge:   forgeGitHub,
 			wantSummary: "GitHub (forge): on (github",
 		},
 		{
 			name:        "github enterprise cloud origin with gh on PATH",
 			remoteURL:   "https://acme.ghe.com/org/project.git",
-			clis:        []string{"git", "bd", "herdr", "claude", "gh"},
+			clis:        []string{"git", "herdr", "claude", "gh"},
 			wantForge:   forgeGitHub,
 			wantSummary: "GitHub (forge): on (github",
 		},
 		{
 			name:        "github origin without gh on PATH disables forge",
 			remoteURL:   "git@github.com:org/project.git",
-			clis:        []string{"git", "bd", "herdr", "claude"},
+			clis:        []string{"git", "herdr", "claude"},
 			wantForge:   forgeNone,
 			wantSummary: "GitHub (forge): off (none — GitHub origin, but gh not on PATH)",
 		},
 		{
 			name:        "gitlab origin with gh on PATH disables forge",
 			remoteURL:   "git@gitlab.com:org/project.git",
-			clis:        []string{"git", "bd", "herdr", "claude", "gh"},
+			clis:        []string{"git", "herdr", "claude", "gh"},
 			wantForge:   forgeNone,
 			wantSummary: "GitHub (forge): off (none — non-GitHub origin)",
 		},
 		{
 			name:        "bitbucket origin with gh on PATH disables forge",
 			remoteURL:   "https://bitbucket.org/org/project.git",
-			clis:        []string{"git", "bd", "herdr", "claude", "gh"},
+			clis:        []string{"git", "herdr", "claude", "gh"},
 			wantForge:   forgeNone,
 			wantSummary: "GitHub (forge): off (none — non-GitHub origin)",
 		},
 		{
 			name:        "local-only repo without origin disables forge",
 			remoteURL:   "",
-			clis:        []string{"git", "bd", "herdr", "claude", "gh"},
+			clis:        []string{"git", "herdr", "claude", "gh"},
 			wantForge:   forgeNone,
 			wantSummary: "GitHub (forge): off (none — no origin remote)",
 		},
@@ -192,12 +192,12 @@ func TestConfigureAutoDetectAgentCLI(t *testing.T) {
 		wantAgent   string
 		wantWarning bool
 	}{
-		{name: "prefers claude when multiple installed", clis: []string{"git", "bd", "herdr", "agy", "pi", "codex", "claude"}, wantAgent: "claude"},
-		{name: "picks codex when claude absent", clis: []string{"git", "bd", "herdr", "codex", "pi"}, wantAgent: "codex"},
-		{name: "picks pi when claude and codex absent", clis: []string{"git", "bd", "herdr", "pi", "muse", "agy"}, wantAgent: "pi"},
-		{name: "picks muse when earlier CLIs absent", clis: []string{"git", "bd", "herdr", "muse", "agy"}, wantAgent: "muse"},
-		{name: "picks agy when only agy installed", clis: []string{"git", "bd", "herdr", "agy"}, wantAgent: "agy"},
-		{name: "falls back to claude with note when none installed", clis: []string{"git", "bd", "herdr"}, wantAgent: "claude", wantWarning: true},
+		{name: "prefers claude when multiple installed", clis: []string{"git", "herdr", "agy", "pi", "codex", "claude"}, wantAgent: "claude"},
+		{name: "picks codex when claude absent", clis: []string{"git", "herdr", "codex", "pi"}, wantAgent: "codex"},
+		{name: "picks pi when claude and codex absent", clis: []string{"git", "herdr", "pi", "muse", "agy"}, wantAgent: "pi"},
+		{name: "picks muse when earlier CLIs absent", clis: []string{"git", "herdr", "muse", "agy"}, wantAgent: "muse"},
+		{name: "picks agy when only agy installed", clis: []string{"git", "herdr", "agy"}, wantAgent: "agy"},
+		{name: "falls back to claude with note when none installed", clis: []string{"git", "herdr"}, wantAgent: "claude", wantWarning: true},
 	}
 
 	for _, tc := range cases {
@@ -262,7 +262,7 @@ func TestConfigureExplicitFlagOverrides(t *testing.T) {
 		env.workspaceCwd = "/ws/ignored"
 		env.gitTopLevel = func(d string) string { return d }
 		env.gitRemoteURL = func(string) string { return "git@gitlab.com:org/repo.git" }
-		env.lookPath = configureLookPath("git", "bd", "herdr", "claude")
+		env.lookPath = configureLookPath("git", "herdr", "claude")
 
 		opts := configureOpts{
 			Repo:         "/ws/custom",
@@ -308,7 +308,7 @@ func TestConfigureExplicitFlagOverrides(t *testing.T) {
 	t.Run("agent=auto keeps concrete coordinator_agent", func(t *testing.T) {
 		cfgPath := filepath.Join(t.TempDir(), "quartermaster", "config.toml")
 		env := testConfigureEnv(t, cfgPath)
-		env.lookPath = configureLookPath("git", "bd", "herdr", "codex")
+		env.lookPath = configureLookPath("git", "herdr", "codex")
 
 		if _, err := configureWithEnv(Config{}, configureOpts{Repo: "/ws/app", Agent: "auto"}, env); err != nil {
 			t.Fatalf("configureWithEnv: %v", err)
@@ -551,7 +551,7 @@ func TestConfigureLiveGitDetection(t *testing.T) {
 		env.gitTopLevel = gitTopLevel
 		env.gitRemoteURL = gitRemoteOriginURL
 		env.gitUserName = gitUserName
-		env.lookPath = configureLookPath("git", "bd", "herdr", "claude", "gh")
+		env.lookPath = configureLookPath("git", "herdr", "claude", "gh")
 
 		if _, err := configureWithEnv(Config{}, configureOpts{}, env); err != nil {
 			t.Fatalf("configureWithEnv: %v", err)
@@ -576,7 +576,7 @@ func TestConfigureLiveGitDetection(t *testing.T) {
 		env.gitRemoteURL = gitRemoteOriginURL
 		env.gitUserName = gitUserName
 		env.osUsername = func() (string, error) { return "", errors.New("unavailable") }
-		env.lookPath = configureLookPath("git", "bd", "herdr", "codex", "gh")
+		env.lookPath = configureLookPath("git", "herdr", "codex", "gh")
 
 		if _, err := configureWithEnv(Config{}, configureOpts{}, env); err != nil {
 			t.Fatalf("configureWithEnv: %v", err)

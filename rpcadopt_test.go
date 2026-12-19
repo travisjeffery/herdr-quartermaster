@@ -494,7 +494,7 @@ func TestRPCAdoptionIntentIsNotCompletedHandoff(t *testing.T) {
 	b := Task{ID: "b-1", Status: StatusInProgress, Assignee: "pi"}
 	h := adoptionHerdr(t, nil, adoptionProcessInfo{ShellPID: os.Getpid(), Procs: []adoptionProcess{{PID: os.Getpid()}}}, nil)
 	t.Setenv("HERDR_BIN_PATH", h.bin)
-	bd := filepath.Join(stateDir(), "bin", "bd")
+	bd := filepath.Join(stateDir(), "bin", "tasks-stub")
 	data, _ := json.Marshal([]Task{b})
 	os.WriteFile(bd, []byte("#!/bin/sh\nprintf '%s' "+shellQuote(string(data))+"\n"), 0700)
 	shell, err := adoptionIdentity("/proc", os.Getpid())

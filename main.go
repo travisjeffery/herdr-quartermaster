@@ -210,8 +210,6 @@ Usage:
                                                        PUT .../pulls/N/merge, pulumi up and tofu apply go to the
                                                        executor as a plan (applies from a clean checkout of the
                                                        worktree's commit); other subcommands run the real tool
-  quartermaster bd-proxy --host NAME [--bd PATH]       authorized_keys forced command: serve a worker host's
-                                                       compat bd request (SSH_ORIGINAL_COMMAND) against the Postgres store
   quartermaster version
 
 K is the agent kind: claude, codex, muse, pi or agy; dispatch and focus also take auto.
@@ -317,15 +315,6 @@ func run(args []string) error {
 		}
 		return gateCmd(pos, *expect, *target, cfg.Autonomy, os.Stdin, os.Stdout)
 	}
-	// bd-proxy is sshd's forced command: no directory migration and nothing
-	// but bd's own output on stdout.
-	if args[0] == "bd-proxy" {
-		cfg, err := loadConfig()
-		if err != nil {
-			return err
-		}
-		return bdProxy(cfg, args[1:])
-	}
 	// Inert `quartermaster work` invocations (read-only get|list|wait|help and
 	// refused/disabled subcommands) run before migrateDirs() so they never
 	// rename/symlink legacy dirs and work without a configured repo, while still
@@ -349,6 +338,10 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "quartermaster:", msg)
 	}
 	if isDaemonStart(args) {
+		// A bd shim an earlier build wrote would run a command this build
+		// doesn't have, and a pane started before the install still has its
+		// directory first on PATH.
+		_ = removeBDShims()
 		for _, msg := range rewriteTaskNamesOnce() {
 			fmt.Fprintln(os.Stderr, "quartermaster:", msg)
 		}

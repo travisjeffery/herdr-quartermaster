@@ -3462,7 +3462,7 @@ func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (h
 				l := strings.TrimSpace(raw)
 				if strings.Contains(l, "NEEDS_ME ANSWERED:") && strings.Contains(l, needle) {
 					if strings.Contains(l, "via job "+jobTag) {
-						// Complete status flip if crashed between bd note and bd setStatus.
+						// Complete status flip if crashed between the note and the status flip.
 						if b.Status == StatusNeedsMe && env.SetStatus != nil {
 							_ = env.SetStatus(b.ID, StatusInProgress)
 							taskStatus = StatusInProgress

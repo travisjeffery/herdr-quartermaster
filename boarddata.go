@@ -28,7 +28,7 @@ func sectionName(g Group) string {
 	return g.String()
 }
 
-// boardStatuses are what one bd list asks for: every status the board shows.
+// boardStatuses are what one task list asks for: every status the board shows.
 // bd costs a second or more per call whatever it returns, and calls queue on
 // its lock behind every worker's, so the board makes one.
 var boardStatuses = []string{StatusOpen, StatusInProgress, StatusNeedsMe, StatusBlocked}

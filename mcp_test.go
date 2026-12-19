@@ -851,14 +851,14 @@ func TestMCPStartupFailClosedAndEnvCrossCheck(t *testing.T) {
 			getenv: mcpTestEnvMap("QUARTERMASTER_VERIFIER", "1", "QUARTERMASTER_BEAD", "work-0142", "QUARTERMASTER_ROLE", roleInvestigator),
 		},
 		{
-			name:   "BEADS_ACTOR=inbox-runner blocks startup",
+			name:   "QUARTERMASTER_ACTOR=inbox-runner blocks startup",
 			args:   []string{"serve", "--profile", roleImplementer},
-			getenv: mcpTestEnvMap("BEADS_ACTOR", "inbox-runner", "QUARTERMASTER_BEAD", "work-0142"),
+			getenv: mcpTestEnvMap("QUARTERMASTER_ACTOR", "inbox-runner", "QUARTERMASTER_BEAD", "work-0142"),
 		},
 		{
-			name:   "BEADS_ACTOR=verifier blocks startup",
+			name:   "QUARTERMASTER_ACTOR=verifier blocks startup",
 			args:   []string{"serve", "--profile", roleImplementer},
-			getenv: mcpTestEnvMap("BEADS_ACTOR", "verifier", "QUARTERMASTER_BEAD", "work-0142"),
+			getenv: mcpTestEnvMap("QUARTERMASTER_ACTOR", "verifier", "QUARTERMASTER_BEAD", "work-0142"),
 		},
 		{
 			name:   "missing --profile flag",

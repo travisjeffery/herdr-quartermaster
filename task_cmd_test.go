@@ -151,7 +151,10 @@ func (f *fakeTaskStore) Create(_ context.Context, in store.TaskCreateInput) (sto
 	if prefix == "" {
 		prefix = store.FallbackTaskIDPrefix
 	}
-	id := fmt.Sprintf("%s-f%04d", prefix, len(f.created))
+	id := in.ID
+	if id == "" {
+		id = fmt.Sprintf("%s-f%04d", prefix, len(f.created))
+	}
 	typ := in.Type
 	if typ == "" {
 		typ = "task"
@@ -462,11 +465,11 @@ func TestTaskCmdCreateRepoPrefixAndDefaults(t *testing.T) {
 func TestTaskCmdVerbsAndCloseRefusal(t *testing.T) {
 	h := newTaskHarness(storeBackendPG)
 	cfg := Config{}
-	if _, err := h.run(t, cfg, map[string]string{"BEADS_ACTOR": "worker-x"}, "create", "First"); err != nil {
+	if _, err := h.run(t, cfg, map[string]string{"QUARTERMASTER_ACTOR": "worker-x"}, "create", "First"); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	taskID := "t-f0001"
-	if _, err := h.run(t, cfg, map[string]string{"BEADS_ACTOR": "worker-x"}, "claim", taskID); err != nil {
+	if _, err := h.run(t, cfg, map[string]string{"QUARTERMASTER_ACTOR": "worker-x"}, "claim", taskID); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	if h.fs.tasks[taskID].Assignee != "worker-x" || h.opened[len(h.opened)-1] != "postgres as worker-x" {
@@ -652,7 +655,7 @@ func TestMemoryTerms(t *testing.T) {
 
 func TestMemoryCLIBackends(t *testing.T) {
 	h := newTaskHarness(storeBackendPG)
-	env := h.env(Config{}, map[string]string{"BEADS_ACTOR": "w1"})
+	env := h.env(Config{}, map[string]string{"QUARTERMASTER_ACTOR": "w1"})
 	if err := memoryCLI(Config{}, env, []string{"set", "deploy", "always", "verify"}, false); err != nil {
 		t.Fatalf("memory set: %v", err)
 	}
@@ -775,7 +778,7 @@ func TestTaskCmdUpdateClaimValidatesBeforeMutating(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTaskHarness(storeBackendPG)
 			h.fs.tasks["t-1"] = &store.Task{ID: "t-1", Title: "Open task", Status: store.StatusOpen, Priority: 2}
-			_, err := h.run(t, Config{}, map[string]string{"BEADS_ACTOR": "worker-a"}, tc.args...)
+			_, err := h.run(t, Config{}, map[string]string{"QUARTERMASTER_ACTOR": "worker-a"}, tc.args...)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("update %v error = %v, want %v", tc.args, err, tc.wantErr)
 			}
@@ -890,7 +893,8 @@ func TestTaskCmdListClosedAfterAndBrief(t *testing.T) {
 }
 
 func TestRunTaskStoreCommandsWithoutRepo(t *testing.T) {
-	t.Setenv("QUARTERMASTER_CONFIG_DIR", t.TempDir())
+	cfgDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 
@@ -899,7 +903,7 @@ func TestRunTaskStoreCommandsWithoutRepo(t *testing.T) {
 		t.Fatalf("run(task help) without repo = %v", err)
 	}
 
-	// Under Postgres, task, memory, and bd-compat bypass errNoRepo and reach their handlers.
+	// Under Postgres, task and memory bypass errNoRepo and reach their handlers.
 	t.Setenv(storeBackendEnv, storeBackendPG)
 	if err := run([]string{"task", "list"}); !errors.Is(err, store.ErrUnavailable) {
 		t.Fatalf("run(task list) without repo under postgres = %v, want store.ErrUnavailable", err)
@@ -907,22 +911,30 @@ func TestRunTaskStoreCommandsWithoutRepo(t *testing.T) {
 	if err := run([]string{"memory", "set", "k", "v"}); !errors.Is(err, store.ErrUnavailable) {
 		t.Fatalf("run(memory set) without repo under postgres = %v, want store.ErrUnavailable", err)
 	}
-	if err := run([]string{"bd-compat", "close", "t-1"}); !errors.Is(err, store.ErrUnavailable) {
-		t.Fatalf("run(bd-compat close) without repo under postgres = %v, want store.ErrUnavailable", err)
+	// The compatibility command and the proxy are gone, and say so as unknown
+	// commands rather than reaching a store. A configured repo gets past
+	// errNoRepo, which they no longer bypass.
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("repo = \"/tmp/repo\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"bd-compat", "bd-proxy"} {
+		if err := run([]string{gone, "list"}); err == nil || !strings.Contains(err.Error(), "unknown") {
+			t.Fatalf("run(%s list) = %v, want an unknown-command error", gone, err)
+		}
 	}
 
 	// Retired QUARTERMASTER_STORE values fail closed with ErrInvalidInput without returning errNoRepo.
 	t.Setenv(storeBackendEnv, storeBackendLegacy)
 	t.Setenv("PATH", t.TempDir())
-	if err := run([]string{"bd-compat", "list"}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
-		t.Fatalf("run(bd-compat list) with retired QUARTERMASTER_STORE=legacy = %v, want retired ErrInvalidInput", err)
+	if err := run([]string{"task", "list"}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("run(task list) with retired QUARTERMASTER_STORE=legacy = %v, want retired ErrInvalidInput", err)
 	}
 	if err := run([]string{"memory", "get", "k"}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "retired") {
 		t.Fatalf("run(memory get) with retired QUARTERMASTER_STORE=legacy = %v, want retired ErrInvalidInput", err)
 	}
 }
 
-func TestTaskCmdConfigBackendRepoPrefixesAndShims(t *testing.T) {
+func TestTaskCmdConfigBackendRepoPrefixes(t *testing.T) {
 	cfgDir := t.TempDir()
 	stateDir := t.TempDir()
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
@@ -953,20 +965,13 @@ backend = "postgres"
 		t.Fatalf("loadConfig: %v", err)
 	}
 
-	// Config [store] backend = "postgres" activates Postgres without QUARTERMASTER_STORE env var,
-	// and writeShims installs shims/bd.
+	// Config [store] backend = "postgres" activates Postgres without QUARTERMASTER_STORE.
 	if got, err := storeBackend(os.Getenv); err != nil || got != storeBackendPG {
 		t.Fatalf("storeBackend(config postgres) = (%q, %v), want (%q, nil)", got, err, storeBackendPG)
 	}
 	qmBin := filepath.Join(t.TempDir(), "quartermaster")
-	if _, err := writeShims(qmBin); err != nil {
-		t.Fatalf("writeShims(postgres): %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(stateDir, "shims", "bd")); err != nil {
-		t.Fatalf("expected shims/bd under [store] backend=postgres: %v", err)
-	}
 
-	// [repo_prefixes] flows through task create & bd-compat create (top-level, cross-repo child,
+	// [repo_prefixes] flows through task create (top-level, cross-repo child,
 	// default primary repo, explicit --prefix override; dotted same-repo child IDs are covered
 	// against real Postgres in store_cutover_e2e_test.go).
 	h := newTaskHarness(storeBackendPG)
@@ -1018,46 +1023,25 @@ backend = "postgres"
 		t.Fatalf("customTask.ID = %q, want custom-*", customTask.ID)
 	}
 
-	// bd-compat create honors [repo_prefixes] too.
-	h.out.Reset()
-	if err := bdCompatCmd(bdCompatEnv{taskEnv: h.env(cfg, nil)}, []string{"create", "Compat infra task", "--label", "repo:infra", "--json"}); err != nil {
-		t.Fatalf("bd-compat create infra: %v", err)
-	}
-	var compatTask store.Task
-	if err := json.Unmarshal(h.out.Bytes(), &compatTask); err != nil {
-		t.Fatalf("parse compatTask: %v", err)
-	}
-	if !strings.HasPrefix(compatTask.ID, "inf-") {
-		t.Fatalf("compatTask.ID = %q, want inf-*", compatTask.ID)
-	}
-
-	// Retired/invalid QUARTERMASTER_STORE fails closed in both storeBackend and writeShims
-	// without deleting active shims/bd or bd-shims/bd.
+	// Retired/invalid QUARTERMASTER_STORE fails closed in storeBackend. The
+	// shims don't consult the store at all any more: gh, pulumi and tofu route
+	// through the executor whatever the store is, and there's no bd shim.
 	for _, bad := range []string{storeBackendLegacy, "dolt", "mysql", "beads", "sqlite"} {
 		t.Setenv(storeBackendEnv, bad)
 		if _, err := storeBackend(os.Getenv); !errors.Is(err, store.ErrInvalidInput) {
 			t.Fatalf("storeBackend(env %q) err = %v, want ErrInvalidInput", bad, err)
 		}
-		if _, err := writeShims(qmBin); !errors.Is(err, store.ErrInvalidInput) {
-			t.Fatalf("writeShims(env %q) err = %v, want ErrInvalidInput", bad, err)
-		}
-		if _, err := os.Stat(filepath.Join(stateDir, "shims", "bd")); err != nil {
-			t.Fatalf("writeShims(env %q) deleted active shims/bd: %v", bad, err)
-		}
-		if _, err := os.Stat(filepath.Join(stateDir, "bd-shims", "bd")); err != nil {
-			t.Fatalf("writeShims(env %q) deleted active bd-shims/bd: %v", bad, err)
-		}
 	}
-	// Removing [store] from config.toml clears stale shims/bd cleanly.
 	t.Setenv(storeBackendEnv, "")
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("repo = \"/tmp/my-app\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	closeRuntimeStores()
 	if _, err := writeShims(qmBin); err != nil {
-		t.Fatalf("writeShims(omitted store): %v", err)
+		t.Fatalf("writeShims: %v", err)
+	}
+	for _, tool := range shimTools {
+		if _, err := os.Stat(filepath.Join(stateDir, "shims", tool)); err != nil {
+			t.Errorf("writeShims didn't write %s: %v", tool, err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "shims", "bd")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected shims/bd removed when [store] omitted, stat err = %v", err)
+		t.Errorf("writeShims wrote a bd shim, stat err = %v", err)
 	}
 }

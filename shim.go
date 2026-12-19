@@ -35,63 +35,30 @@ const shimMarker = "quartermaster shim"
 // shimTools are the binaries with a shim.
 var shimTools = []string{"gh", "pulumi", "tofu"}
 
-func shimDir() string   { return filepath.Join(stateDir(), "shims") }
+func shimDir() string { return filepath.Join(stateDir(), "shims") }
+
+// bdShimDir is where the bd-only shim lived before step C of issue 434.
+// Nothing writes it any more; writeShims removes a stale one, because a
+// leftover shim on a pane's PATH would run a command this build doesn't have.
 func bdShimDir() string { return filepath.Join(stateDir(), "bd-shims") }
+
+// removeBDShims deletes the bd shims an earlier build wrote, if they're
+// still ours. A file without the shim marker is somebody else's and stays.
+func removeBDShims() error {
+	for _, dir := range []string{shimDir(), bdShimDir()} {
+		path := filepath.Join(dir, "bd")
+		if isShim(path) {
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 // shimScript is the shim for tool, running the quartermaster binary at qm.
 func shimScript(qm, tool string) string {
 	return "#!/bin/sh\n# " + shimMarker + " (docs/design/execution-plan.md): " + tool + "'s argv goes to the executor.\nexec " + shellQuote(qm) + " run -- " + tool + " \"$@\"\n"
-}
-
-// bdShimScript is shims/bd: it runs `quartermaster bd-compat`, serving bd's
-// task commands directly from the Postgres store (bdcompat.go).
-func bdShimScript(qm string) string {
-	return "#!/bin/sh\n# " + shimMarker + " (docs/design/postgres-store-rfc.md): bd runs through bd-compat.\nexec " + shellQuote(qm) + " bd-compat \"$@\"\n"
-}
-
-// writeBDShimFor writes or removes the standalone bd-only shim directory used
-// under Postgres when no executor is running (and in coordinator/desk panes)
-// so `bd` always routes through `quartermaster bd-compat` without forcing
-// gh/pulumi/tofu through an absent executor.
-func writeBDShimFor(qm string, postgresActive bool) (string, error) {
-	dir := bdShimDir()
-	bdPath := filepath.Join(dir, "bd")
-	if !postgresActive {
-		if isShim(bdPath) {
-			if err := os.Remove(bdPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return "", err
-			}
-		}
-		return dir, nil
-	}
-	want := bdShimScript(qm)
-	if b, err := os.ReadFile(bdPath); err == nil && string(b) == want {
-		return dir, nil
-	}
-	if err := writeAtomic(bdPath, []byte(want)); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(bdPath, 0o755); err != nil {
-		return "", err
-	}
-	return dir, nil
-}
-
-// bdShimEnvFor returns a PATH export prepending the bd-only shim directory
-// when postgresActive is true, or "" when no store backend is configured.
-func bdShimEnvFor(postgresActive bool) string {
-	if !postgresActive {
-		return ""
-	}
-	qm, err := shimBinary()
-	if err != nil {
-		return ""
-	}
-	dir, err := writeBDShimFor(qm, true)
-	if err != nil {
-		return ""
-	}
-	return " PATH=" + shellQuote(dir) + `:"$PATH"`
 }
 
 // prependPathEnv returns env with dir placed first on PATH.
@@ -117,32 +84,17 @@ func prependPathEnv(env []string, dir string) []string {
 }
 
 // writeShims writes the shims into shimDir, running the quartermaster binary
-// at qm, and returns the directory. shims/bd (and bd-shims/bd) are written
-// whenever the Postgres store is active; when [store] is omitted in test
-// environments, stale bd shims are removed.
+// at qm, and returns the directory. It also removes the bd shim an earlier
+// build left in either shim directory.
 func writeShims(qm string) (string, error) {
 	dir := shimDir()
-	scripts := make(map[string]string, len(shimTools)+1)
+	if err := removeBDShims(); err != nil {
+		return "", err
+	}
+	scripts := make(map[string]string, len(shimTools))
 	tools := slices.Clone(shimTools)
 	for _, tool := range shimTools {
 		scripts[tool] = shimScript(qm, tool)
-	}
-	bdPath := filepath.Join(dir, "bd")
-	backend, err := storeBackend(os.Getenv)
-	if err != nil {
-		return "", err
-	}
-	pg := backend == storeBackendPG
-	if pg {
-		scripts["bd"] = bdShimScript(qm)
-		tools = append(tools, "bd")
-	} else if isShim(bdPath) {
-		if err := os.Remove(bdPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return "", err
-		}
-	}
-	if _, err := writeBDShimFor(qm, pg); err != nil {
-		return "", err
 	}
 	for _, tool := range tools {
 		path := filepath.Join(dir, tool)
@@ -174,16 +126,12 @@ func shimBinary() (string, error) {
 
 // execEnv is what a local worker's pane exports beyond agentEnv to route
 // through the executor: its task's socket, and the shims first on PATH. With
-// no executor running and no configured Postgres store it is empty (S1: routing
-// is advisory); under Postgres it still prepends the bd-only shim directory so
-// bd routes through quartermaster bd-compat.
+// no executor running it is empty (S1: routing is advisory). Tasks need no
+// routing of their own, since `quartermaster task` talks to the store
+// directly wherever the pane is.
 func execEnv(id string) string {
 	if !execOpen(id) {
-		pg := false
-		if backend, err := storeBackend(os.Getenv); err == nil && backend == storeBackendPG {
-			pg = true
-		}
-		return bdShimEnvFor(pg)
+		return ""
 	}
 	env := " QUARTERMASTER_EXEC_SOCKET=" + shellQuote(taskSocket(id))
 	qm, err := shimBinary()

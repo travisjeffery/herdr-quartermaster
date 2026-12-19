@@ -47,7 +47,7 @@ func TestValidateHosts(t *testing.T) {
 		}, "absolute or ~/"},
 		{"bad name", func(c *Config) { c.Hosts["Server"] = serverHost() }, "host name"},
 		{"local with machine", func(c *Config) { c.Hosts["local"] = HostConfig{Machine: "x"} }, "local takes no machine"},
-		{"bd-proxy store access", func(c *Config) { h := c.Hosts["server"]; h.StoreAccess = "bd-proxy"; c.Hosts["server"] = h }, ""},
+		{"retired bd-proxy store access", func(c *Config) { h := c.Hosts["server"]; h.StoreAccess = "bd-proxy"; c.Hosts["server"] = h }, "went with the bd shim"},
 		{"tailnet-mtls store access", func(c *Config) { h := c.Hosts["server"]; h.StoreAccess = "tailnet-mtls"; c.Hosts["server"] = h }, ""},
 		{"bad store access", func(c *Config) { h := c.Hosts["server"]; h.StoreAccess = "tcp"; c.Hosts["server"] = h }, "store_access"},
 		{"local with store access", func(c *Config) { c.Hosts["local"] = HostConfig{StoreAccess: "tailnet-mtls"} }, "local takes no store_access"},
@@ -135,19 +135,19 @@ func TestHostStoreAccess(t *testing.T) {
 	cfg := hostsConfig()
 	cfg.Hosts["edge"] = HostConfig{Machine: "edge", SSH: "edge", StoreAccess: storeAccessTailnetMTLS}
 	cfg.Hosts["parked"] = HostConfig{Machine: "parked", SSH: "parked", StoreAccess: storeAccessTailnetMTLS, Enabled: &off}
-	for name, want := range map[string]string{"local": "", "server": storeAccessBDProxy, "edge": storeAccessTailnetMTLS, "parked": storeAccessTailnetMTLS} {
+	for name, want := range map[string]string{"local": "", "server": storeAccessTailnetMTLS, "edge": storeAccessTailnetMTLS, "parked": storeAccessTailnetMTLS} {
 		if got := cfg.storeAccess(name); got != want {
 			t.Errorf("storeAccess(%s) = %q, want %q", name, got, want)
 		}
 	}
-	if got := cfg.tailnetStoreHosts(); !slices.Equal(got, []string{"edge"}) {
-		t.Errorf("tailnetStoreHosts = %q, want only the enabled edge", got)
+	if got := cfg.tailnetStoreHosts(); !slices.Equal(got, []string{"edge", "server"}) {
+		t.Errorf("tailnetStoreHosts = %q, want the enabled remotes, unset included", got)
 	}
 	if got := storeHostCN("edge"); got != "qm-host-edge" {
 		t.Errorf("storeHostCN = %q", got)
 	}
 	list := hostList(cfg)
-	for _, want := range []string{"store=socket\n", "server     machine=server", "store=bd-proxy\n", "store=tailnet-mtls\n"} {
+	for _, want := range []string{"store=socket\n", "server     machine=server", "store=tailnet-mtls\n"} {
 		if !strings.Contains(list, want) {
 			t.Errorf("host list lacks %q:\n%s", want, list)
 		}
@@ -176,19 +176,19 @@ func TestRepoOn(t *testing.T) {
 	}
 }
 
-func TestAgentEnvOnRemoteLeavesTasksDirToProxy(t *testing.T) {
+func TestAgentEnvOnRemoteHasNoTasksDir(t *testing.T) {
 	t.Setenv(storeBackendEnv, "")
 	t.Setenv(storeBundleEnv, "")
 	cfg := Config{TasksDir: "/home/u/.beads"}
-	if got := cfg.agentEnvOn("server", "claude"); got != "export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude'" {
+	if got := cfg.agentEnvOn("server", "claude"); got != "export QUARTERMASTER_ACTOR='claude'" {
 		t.Errorf("remote: %q", got)
 	}
-	if got := cfg.agentEnv("claude"); !strings.Contains(got, "BEADS_DIR='/home/u/.beads'") {
+	if got := cfg.agentEnv("claude"); !strings.Contains(got, "QUARTERMASTER_TASKS_DIR='/home/u/.beads'") || strings.Contains(got, "BEADS_") {
 		t.Errorf("local: %q", got)
 	}
 }
 
-func TestAgentEnvOnTailnetMTLSAndBDProxy(t *testing.T) {
+func TestAgentEnvOnTailnetMTLS(t *testing.T) {
 	t.Setenv(storeBundleEnv, "")
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 
@@ -202,55 +202,47 @@ func TestAgentEnvOnTailnetMTLSAndBDProxy(t *testing.T) {
 			StoreAccess: storeAccessTailnetMTLS,
 			Repos:       serverHost().Repos,
 		}
-		cfg.Hosts["proxy"] = HostConfig{
-			Machine:     "proxy",
-			SSH:         "proxy.local",
-			StoreAccess: storeAccessBDProxy,
-			Repos:       serverHost().Repos,
-		}
 		cfg.Agents = map[string]AgentConfig{
 			"claude": {Env: []string{"OTEL_LOGS_EXPORTER=otlp"}},
 		}
 		return cfg
 	}
 
-	// Legacy default: neither tailnet-mtls nor bd-proxy remote hosts get bundle env.
+	// No store configured: remote hosts get no bundle env.
 	t.Setenv(storeBackendEnv, "")
 	legacyCfg := makeCfg("")
-	if got := legacyCfg.agentEnvOn("edge", "codex"); got != "export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex'" {
-		t.Errorf("legacy tailnet-mtls host = %q, want unchanged remote env", got)
+	if got := legacyCfg.agentEnvOn("edge", "codex"); got != "export QUARTERMASTER_ACTOR='codex'" {
+		t.Errorf("no-store tailnet-mtls host = %q, want unchanged remote env", got)
 	}
-	if got := legacyCfg.agentEnvOn("server", "codex"); got != "export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex'" {
-		t.Errorf("legacy bd-proxy host = %q, want unchanged remote env", got)
+	if got := legacyCfg.agentEnvOn("server", "codex"); got != "export QUARTERMASTER_ACTOR='codex'" {
+		t.Errorf("no-store default host = %q, want unchanged remote env", got)
 	}
-	if got := legacyCfg.agentEnv("codex"); !strings.Contains(got, "BEADS_DIR='/home/u/.beads'") || strings.Contains(got, storeBundleEnv) {
-		t.Errorf("legacy local = %q, want BEADS_DIR and no bundle env", got)
+	if got := legacyCfg.agentEnv("codex"); !strings.Contains(got, "QUARTERMASTER_TASKS_DIR='/home/u/.beads'") || strings.Contains(got, storeBundleEnv) {
+		t.Errorf("no-store local = %q, want the tasks directory and no bundle env", got)
 	}
 
-	// Postgres via [store] backend = "postgres": tailnet-mtls hosts get bundle env; bd-proxy unchanged.
+	// Postgres via [store] backend = "postgres": every remote host gets bundle env, set or not.
 	pgCfg := makeCfg(storeBackendPG)
-	wantEdge := "unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg'"
+	wantEdge := "unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='codex' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg'"
 	if got := pgCfg.agentEnvOn("edge", "codex"); got != wantEdge {
 		t.Errorf("postgres tailnet-mtls host:\n got %s\nwant %s", got, wantEdge)
 	}
-	const wantEdgeWithAgentEnv = "unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' OTEL_LOGS_EXPORTER='otlp'"
+	const wantEdgeWithAgentEnv = "unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' OTEL_LOGS_EXPORTER='otlp'"
 	gotEdgeWithAgentEnv := pgCfg.agentEnvOn("edge", "claude")
 	if gotEdgeWithAgentEnv != wantEdgeWithAgentEnv {
 		t.Errorf("postgres tailnet-mtls host with agent env:\n got %s\nwant %s", gotEdgeWithAgentEnv, wantEdgeWithAgentEnv)
 	}
 	shCmd := exec.Command("sh")
-	shCmd.Stdin = strings.NewReader(gotEdgeWithAgentEnv + " QUARTERMASTER_BEAD='t-1'\nprintf '%s|%s|%s|%s|%s|%s|%s' \"${QUARTERMASTER_TASKS_DIR-unset}\" \"${BEADS_DIR-unset}\" \"$BEADS_ACTOR\" \"$QUARTERMASTER_STORE\" \"$QUARTERMASTER_STORE_BUNDLE\" \"$OTEL_LOGS_EXPORTER\" \"$QUARTERMASTER_BEAD\"\n")
+	shCmd.Stdin = strings.NewReader(gotEdgeWithAgentEnv + " QUARTERMASTER_BEAD='t-1'\nprintf '%s|%s|%s|%s|%s|%s|%s' \"${QUARTERMASTER_TASKS_DIR-unset}\" \"${BEADS_DIR-unset}\" \"$QUARTERMASTER_ACTOR\" \"$QUARTERMASTER_STORE\" \"$QUARTERMASTER_STORE_BUNDLE\" \"$OTEL_LOGS_EXPORTER\" \"$QUARTERMASTER_BEAD\"\n")
 	shCmd.Env = append(os.Environ(), "QUARTERMASTER_TASKS_DIR=/stale/.beads", "BEADS_DIR=/stale/.beads")
 	if out, err := shCmd.Output(); err != nil || string(out) != "unset|unset|claude|postgres|/run/qm-secrets/pg|otlp|t-1" {
 		t.Errorf("shell eval of tailnet-mtls agentEnvOn = %q, err=%v", out, err)
 	}
-	for _, host := range []string{"server", "proxy"} {
-		if got := pgCfg.agentEnvOn(host, "codex"); got != "export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex'" {
-			t.Errorf("postgres bd-proxy host %s = %q, want unchanged", host, got)
-		}
+	if got := pgCfg.agentEnvOn("server", "codex"); got != wantEdge {
+		t.Errorf("postgres default host = %q, want the bundle env an unset store_access now means", got)
 	}
-	if got := pgCfg.agentEnv("codex"); !strings.HasPrefix(got, "unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex'") || strings.Contains(got, storeBundleEnv) {
-		t.Errorf("postgres local = %q, want local shim without remote bundle env", got)
+	if got := pgCfg.agentEnv("codex"); !strings.HasPrefix(got, "unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='codex'") || strings.Contains(got, storeBundleEnv) {
+		t.Errorf("postgres local = %q, want local without remote bundle env", got)
 	}
 
 	// Postgres via QUARTERMASTER_STORE=postgres env override exports bundle env on tailnet-mtls hosts too.
@@ -258,13 +250,10 @@ func TestAgentEnvOnTailnetMTLSAndBDProxy(t *testing.T) {
 	if got := legacyCfg.agentEnvOn("edge", "codex"); got != wantEdge {
 		t.Errorf("env postgres tailnet-mtls host:\n got %s\nwant %s", got, wantEdge)
 	}
-	if got := legacyCfg.agentEnvOn("server", "codex"); got != "export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex'" {
-		t.Errorf("env postgres bd-proxy host = %q, want unchanged", got)
-	}
 
 	// Retired QUARTERMASTER_STORE=legacy does not emit remote bundle env.
 	t.Setenv(storeBackendEnv, storeBackendLegacy)
-	if got := pgCfg.agentEnvOn("edge", "codex"); got != "export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex'" {
+	if got := pgCfg.agentEnvOn("edge", "codex"); got != "export QUARTERMASTER_ACTOR='codex'" {
 		t.Errorf("retired store env tailnet-mtls host = %q, want unchanged", got)
 	}
 }
@@ -273,7 +262,7 @@ func TestDispatchToTailnetMTLSHostExportsBundleEnv(t *testing.T) {
 	dir := fakeTools(t)
 	t.Setenv(storeBackendEnv, "")
 	t.Setenv(storeBundleEnv, "")
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 
 	cfg := hostsConfig()
 	cfg.TasksDir = "/home/u/.beads"
@@ -289,29 +278,29 @@ func TestDispatchToTailnetMTLSHostExportsBundleEnv(t *testing.T) {
 		t.Fatalf("dispatch to tailnet-mtls host: %v", err)
 	}
 	herdr := logLines(t, dir, "herdr")
-	wantPane := "--machine edge pane run w9:p1 unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' QUARTERMASTER_TASK='b-1'"
+	wantPane := "--machine edge pane run w9:p1 unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' QUARTERMASTER_TASK='b-1'"
 	if !slices.Contains(herdr, wantPane) {
 		t.Fatalf("missing expected pane env line %q in:\n%s", wantPane, strings.Join(herdr, "\n"))
 	}
 
-	// Dispatch to a bd-proxy host under Postgres leaves its pane env unchanged.
+	// A host with no store_access set gets the same bundle env: there's one way in now.
 	dir2 := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-2","title":"Proxy it","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-2","title":"Default it","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-2", DispatchOpts{Host: "server"}); err != nil {
-		t.Fatalf("dispatch to bd-proxy host: %v", err)
+		t.Fatalf("dispatch to default host: %v", err)
 	}
 	herdr2 := logLines(t, dir2, "herdr")
-	wantProxyPane := "--machine server pane run w9:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_TASK='b-2'"
-	if !slices.Contains(herdr2, wantProxyPane) {
-		t.Fatalf("missing expected bd-proxy pane env line %q in:\n%s", wantProxyPane, strings.Join(herdr2, "\n"))
+	wantDefaultPane := "--machine server pane run w9:p1 unset QUARTERMASTER_TASKS_DIR BEADS_DIR && export QUARTERMASTER_ACTOR='claude' QUARTERMASTER_STORE='postgres' QUARTERMASTER_STORE_BUNDLE='/run/qm-secrets/pg' QUARTERMASTER_TASK='b-2'"
+	if !slices.Contains(herdr2, wantDefaultPane) {
+		t.Fatalf("missing expected default pane env line %q in:\n%s", wantDefaultPane, strings.Join(herdr2, "\n"))
 	}
 }
 
-// fakeTools puts fake herdr, bd and ssh first on PATH. Each logs its argv,
+// fakeTools puts a fake herdr, tasks command and ssh first on PATH. Each logs its argv,
 // one call per line, to <name>.log in the returned dir. herdr answers agent
 // list on a remote machine with $FAKE_REMOTE_AGENTS and locally with
-// $FAKE_LOCAL_AGENTS, and worktree list with $FAKE_WORKTREES; bd show prints
-// $FAKE_BEAD; gh finds no merged PR.
+// $FAKE_LOCAL_AGENTS, and worktree list with $FAKE_WORKTREES; the tasks command prints
+// $FAKE_TASK; gh finds no merged PR.
 func fakeTools(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -327,8 +316,8 @@ case "$1 $2" in
 *) echo '{"result":{}}' ;;
 esac
 `,
-		"bd": `echo "$*" >> "$LOG/bd.log"
-case "$1" in show) echo "$FAKE_BEAD" ;; esac
+		"tasks-stub": `echo "$*" >> "$LOG/tasks.log"
+case "$1" in show) echo "$FAKE_TASK" ;; esac
 `,
 		"ssh": `echo "$*" >> "$LOG/ssh.log"
 `,
@@ -379,7 +368,7 @@ func TestHerdrOnMachine(t *testing.T) {
 
 func TestDispatchToRemoteHost(t *testing.T) {
 	dir := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next","host:old"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"open","labels":["next","host:old"]}]`)
 	cfg := hostsConfig()
 	cfg.TasksDir = "/home/u/.beads"
 	cfg.Hosts["old"] = HostConfig{Machine: "old", SSH: "old", Repos: serverHost().Repos}
@@ -393,7 +382,7 @@ func TestDispatchToRemoteHost(t *testing.T) {
 	herdr := logLines(t, dir, "herdr")
 	for _, want := range []string{
 		"--machine server worktree create --cwd ~/src/herdr-quartermaster --branch tj/b-1-do-it --base main --label b-1",
-		"--machine server pane run w9:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude'",
+		"--machine server pane run w9:p1 export QUARTERMASTER_ACTOR='claude'",
 		"--machine server agent start b-1 --kind claude --pane w9:p1",
 		"--machine server agent prompt b-1 You are the quartermaster worker for task b-1",
 		"--machine server tab rename w9:t1",
@@ -405,14 +394,14 @@ func TestDispatchToRemoteHost(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"QUARTERMASTER_TASKS_DIR", "BEADS_DIR"} {
-		if hasLine(herdr, "--machine server pane run w9:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' "+name) {
+		if hasLine(herdr, "--machine server pane run w9:p1 export QUARTERMASTER_ACTOR='claude' "+name) {
 			t.Errorf("%s exported on a remote host", name)
 		}
 	}
 	if ssh := logLines(t, dir, "ssh"); !hasLine(ssh, "-o BatchMode=yes server.local podman exec -i 'qm-worker' 'git' '-C' ~/'src/herdr-quartermaster' 'fetch' 'origin' 'main'") {
 		t.Errorf("no fetch before worktree create: %q", ssh)
 	}
-	bd := logLines(t, dir, "bd")
+	bd := logLines(t, dir, "tasks")
 	for _, want := range []string{"update b-1 --claim", "label remove b-1 host:old", "label add b-1 host:server"} {
 		if !slices.Contains(bd, want) {
 			t.Errorf("no bd %q in %q", want, bd)
@@ -422,11 +411,11 @@ func TestDispatchToRemoteHost(t *testing.T) {
 
 func TestDispatchLocalAddsNoHostLabel(t *testing.T) {
 	dir := fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"open","labels":["next"]}]`)
 	if _, err := dispatch(hostsConfig(), newHerdr(), "b-1", DispatchOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if bd := logLines(t, dir, "bd"); hasLine(bd, "label") {
+	if bd := logLines(t, dir, "tasks"); hasLine(bd, "label") {
 		t.Errorf("local dispatch labelled the task: %q", bd)
 	}
 	if !hasLine(logLines(t, dir, "herdr"), "worktree create --cwd /home/u/src/herdr-quartermaster") {
@@ -472,14 +461,14 @@ func TestAgentEnvAppendsConfiguredEnv(t *testing.T) {
 	cfg := Config{TasksDir: "/home/u/.beads", Agents: map[string]AgentConfig{
 		"claude": {Env: []string{"OTEL_LOGS_EXPORTER=otlp", "ATTRS=a=1,b='2'"}},
 	}}
-	want := `export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' QUARTERMASTER_TASKS_DIR='/home/u/.beads' BEADS_DIR='/home/u/.beads' OTEL_LOGS_EXPORTER='otlp' ATTRS='a=1,b='\''2'\'''`
+	want := `export QUARTERMASTER_ACTOR='claude' QUARTERMASTER_TASKS_DIR='/home/u/.beads' OTEL_LOGS_EXPORTER='otlp' ATTRS='a=1,b='\''2'\'''`
 	if got := cfg.agentEnv("claude"); got != want {
 		t.Errorf("local:\n got %s\nwant %s", got, want)
 	}
-	if got := cfg.agentEnvOn("server", "claude"); got != `export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude' OTEL_LOGS_EXPORTER='otlp' ATTRS='a=1,b='\''2'\'''` {
+	if got := cfg.agentEnvOn("server", "claude"); got != `export QUARTERMASTER_ACTOR='claude' OTEL_LOGS_EXPORTER='otlp' ATTRS='a=1,b='\''2'\'''` {
 		t.Errorf("remote: %s", got)
 	}
-	if got := cfg.agentEnvOn("server", "codex"); got != "export QUARTERMASTER_ACTOR='codex' BEADS_ACTOR='codex'" {
+	if got := cfg.agentEnvOn("server", "codex"); got != "export QUARTERMASTER_ACTOR='codex'" {
 		t.Errorf("other kind: %s", got)
 	}
 }
@@ -494,7 +483,7 @@ func TestValidateAgentsEnv(t *testing.T) {
 		{[]string{"A;rm -rf ~=1"}, false},
 		{[]string{"1A=x"}, false},
 		{[]string{"BEADS_DIR=/x"}, false},
-		{[]string{"BEADS_ACTOR=x"}, false},
+		{[]string{"QUARTERMASTER_ACTOR=x"}, false},
 		{[]string{"QUARTERMASTER_TASKS_DIR=/x"}, false},
 		{[]string{"QUARTERMASTER_ACTOR=x"}, false},
 	} {
@@ -510,7 +499,7 @@ func TestValidateAgentsEnv(t *testing.T) {
 func TestResolveForwardsForce(t *testing.T) {
 	for _, force := range []bool{false, true} {
 		dir := fakeTools(t)
-		t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"closed"}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"closed"}]`)
 		t.Setenv("FAKE_WORKTREES", `[{"branch":"tj/b-1-do-it","path":"/wt/b-1","is_linked_worktree":true,"open_workspace_id":"w7"}]`)
 		msg, err := resolve(hostsConfig(), newHerdr(), "b-1", force)
 		if err != nil || !strings.HasPrefix(msg, "removed worktree /wt/b-1") {

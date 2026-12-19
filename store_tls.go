@@ -49,8 +49,8 @@ import (
 // other host (`store tls revoke`). Remote hosts can never connect as
 // qm_app, qm_owner or a superuser.
 //
-// The forced-command SSH bd-proxy stays the default for hosts that do not set
-// [hosts.<name>] store_access = "tailnet-mtls" (docs/design/worker-hosts.md).
+// This is the one way a remote host reaches the store, set or not
+// (docs/design/worker-hosts.md describes the retired SSH proxy it replaced).
 
 const (
 	storeTLSStateName      = "tls.json"

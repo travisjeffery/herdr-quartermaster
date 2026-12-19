@@ -219,8 +219,8 @@ func TestTickerForgeSkipsGHAndAutoPollsOnlyGitHubRepos(t *testing.T) {
 		t.Helper()
 		dir := t.TempDir()
 		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-		bdScript := "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  printf '[{\"id\":\"task-gh\",\"title\":\"GH task\",\"status\":\"in_progress\",\"labels\":[\"repo:gh\"]},{\"id\":\"task-gl\",\"title\":\"GL task\",\"status\":\"in_progress\",\"labels\":[\"repo:gl\"]}]\\n'\n  exit 0\nfi\nprintf '{}\\n'\n"
-		if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o700); err != nil {
+		tasksScript := "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  printf '[{\"id\":\"task-gh\",\"title\":\"GH task\",\"status\":\"in_progress\",\"labels\":[\"repo:gh\"]},{\"id\":\"task-gl\",\"title\":\"GL task\",\"status\":\"in_progress\",\"labels\":[\"repo:gl\"]}]\\n'\n  exit 0\nfi\nprintf '{}\\n'\n"
+		if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte(tasksScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		herdrScript := "#!/bin/sh\nprintf '{\"result\":{\"agents\":[]}}\\n'\n"

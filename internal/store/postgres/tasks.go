@@ -614,6 +614,13 @@ func (s *TaskStore) Create(ctx context.Context, in store.TaskCreateInput) (store
 	if err != nil {
 		return store.Task{}, err
 	}
+	explicit := strings.TrimSpace(in.ID)
+	if explicit != "" && !store.ValidTaskID(explicit) {
+		return store.Task{}, fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, explicit)
+	}
+	if explicit != "" && strings.TrimSpace(in.Parent) != "" {
+		return store.Task{}, fmt.Errorf("%w: a child task takes no --id; its id names its parent", store.ErrInvalidInput)
+	}
 	parent := strings.TrimSpace(in.Parent)
 	if parent != "" && !store.ValidTaskID(parent) {
 		return store.Task{}, fmt.Errorf("%w: invalid parent task id %q", store.ErrInvalidInput, parent)
@@ -676,7 +683,9 @@ func (s *TaskStore) Create(ctx context.Context, in store.TaskCreateInput) (store
 				return fmt.Errorf("%w: could not allocate a unique task id after %d attempts", store.ErrConflict, taskIDAttempts)
 			}
 			var cand string
-			if dotted {
+			if explicit != "" {
+				cand = explicit
+			} else if dotted {
 				cand, err = nextChildID(ctx, tx, parent)
 			} else {
 				var short string
@@ -696,6 +705,9 @@ func (s *TaskStore) Create(ctx context.Context, in store.TaskCreateInput) (store
 			ok, err := s.insertTask(ctx, tx, cand, title, issueType, kind, parent, in)
 			if err != nil {
 				return err
+			}
+			if !ok && explicit != "" {
+				return fmt.Errorf("%w: task %s already exists", store.ErrConflict, explicit)
 			}
 			if ok {
 				id = cand

@@ -64,12 +64,12 @@ func TestRelaunchOnLevelChange(t *testing.T) {
 	if gone(Snapshot{AgentStatus: "idle", Relaunch: true}) || !gone(Snapshot{AgentStatus: "idle"}) {
 		t.Fatal("agent_gone events wrong around a relaunch")
 	}
-	// Its agent gone, it is resumed; resume finds nothing in the fake bd,
+	// Its agent gone, it is resumed; resume finds nothing in the fake tasks command,
 	// which the task's notes record.
 	th.Agent = nil
 	tk.relaunch(th, &snap, false, now)
-	if snap.Relaunch || !hasLine(logLines(t, dir, "bd"), "note b-1 quartermaster could not relaunch the worker without") {
-		t.Fatalf("not resumed: %+v %q", snap, logLines(t, dir, "bd"))
+	if snap.Relaunch || !hasLine(logLines(t, dir, "tasks"), "note b-1 quartermaster could not relaunch the worker without") {
+		t.Fatalf("not resumed: %+v %q", snap, logLines(t, dir, "tasks"))
 	}
 
 	// Without bypass args below 9, or with them under a 9 lease, nothing is due.

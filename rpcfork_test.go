@@ -34,7 +34,7 @@ func newForkFixture(t *testing.T) forkFixture {
 	if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/bd.log\"\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "tasks-stub"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$QUARTERMASTER_STATE_DIR/tasks.log\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))

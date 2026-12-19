@@ -130,7 +130,7 @@ func TestInboxArchiveFailureRetainsEvidence(t *testing.T) {
 func TestOutboxCleanupFailureDoesNotHaltInboxReconciliation(t *testing.T) {
 	tk, st, _ := inboxTickerFixture(t)
 	st.Threads["task-one"] = Snapshot{}
-	t.Setenv("FAKE_BEAD", `[{"id":"task-one","status":"closed"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-one","status":"closed"}]`)
 	// A nonempty directory at the notice path is a portable removal failure,
 	// even when the test process can override ordinary file permissions.
 	if err := writeAtomic(filepath.Join(noticePath(localHost, "task-one"), "fixture"), []byte("keep")); err != nil {

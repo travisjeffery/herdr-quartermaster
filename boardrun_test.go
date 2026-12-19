@@ -14,8 +14,8 @@ import (
 const exampleChoice = "QUESTION: Keep the sample?\nRecommendation: 2 — wait for inspection.\nOPTIONS:\n1. Keep\n2. Wait\nCLASS: 2 — sample only\nAUTO: handoff"
 const exampleRun = "RUN: sample-check\nwhy: inspect sample\n" + exampleChoice
 
-// Each fake bd operation is atomic; the read/worker lookup/write sequence isn't.
-type fakeRunBD struct {
+// Each fake tasks command operation is atomic; the read/worker lookup/write sequence isn't.
+type fakeRunTasks struct {
 	mu           sync.Mutex
 	task         *Task
 	revision     int64
@@ -23,7 +23,7 @@ type fakeRunBD struct {
 	beforeUpdate func(field string)
 }
 
-func (f *fakeRunBD) run(args ...string) ([]byte, error) {
+func (f *fakeRunTasks) run(args ...string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	b := f.task
@@ -54,8 +54,8 @@ func (f *fakeRunBD) run(args ...string) ([]byte, error) {
 	return nil, nil
 }
 
-func runDBFor(f *fakeBoard) *fakeRunBD {
-	return &fakeRunBD{task: &f.tasks[0], revision: 9007199254740993, note: f.env().note}
+func runDBFor(f *fakeBoard) *fakeRunTasks {
+	return &fakeRunTasks{task: &f.tasks[0], revision: 9007199254740993, note: f.env().note}
 }
 
 // Exercise the real result handler with only in-memory task/worker operations.
@@ -63,7 +63,7 @@ func sampleRunBoard(notes string) (*fakeBoard, *board, promptEnv) {
 	f := &fakeBoard{tasks: []Task{{ID: "sample", Status: StatusNeedsMe, Notes: notes}}}
 	env := f.env()
 	pe := promptEnv{show: env.show, note: env.note, setStatus: env.setStatus, agent: func(string, string) (*Agent, error) { return &Agent{Name: "sample", Status: "idle"}, nil }, tell: func(string, *Agent, string) error { f.calls = append(f.calls, "wake"); return nil }}
-	pe.runBD = runDBFor(f).run
+	pe.runTasks = runDBFor(f).run
 	env.completeRun = func(id string, r boardRunSelection, result string) (string, error) {
 		return completeBoardRun(pe, id, r, result)
 	}
@@ -230,7 +230,7 @@ func TestBoardRunCompletionPreconditionsAndReplay(t *testing.T) {
 		}
 	}
 	bad := pe
-	bad.runBD = func(...string) ([]byte, error) { return nil, errors.New("unavailable") }
+	bad.runTasks = func(...string) ([]byte, error) { return nil, errors.New("unavailable") }
 	if _, err := completeBoardRun(bad, "sample", r, "failed"); err == nil {
 		t.Fatal("accepted failed lookup")
 	}
@@ -256,7 +256,7 @@ func TestBoardRunCompetingCompletionDuringLookup(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, _, pe := sampleRunBoard(notes)
 			db := runDBFor(f)
-			pe.runBD = db.run
+			pe.runTasks = db.run
 			// This writer does not participate in the Board's submission workflow.
 			const winner = "RAN: sample-check → failed"
 			pe.agent = func(string, string) (*Agent, error) { db.task.Notes += "\n" + winner; db.revision++; return nil, nil }
@@ -272,7 +272,7 @@ func TestBoardRunCompetingCompletionDuringLookup(t *testing.T) {
 func TestBoardRunDoesNotRefreshRevisionAfterWorkerLookup(t *testing.T) {
 	f, _, pe := sampleRunBoard(exampleRun)
 	db := runDBFor(f)
-	pe.runBD = db.run
+	pe.runTasks = db.run
 	pe.agent = func(string, string) (*Agent, error) { db.task.Priority++; db.revision++; return nil, nil }
 	// The command and all notes still match. Only a CAS using the originally
 	// validated revision (not a new token read after lookup) can refuse.
@@ -285,8 +285,8 @@ func TestBoardRunDoesNotRefreshRevisionAfterWorkerLookup(t *testing.T) {
 func TestBoardRunAppendAcknowledgmentLost(t *testing.T) {
 	f, _, pe := sampleRunBoard(exampleRun)
 	selected := pendingBoardRun(exampleRun).target("sample")
-	run := pe.runBD
-	pe.runBD = func(args ...string) ([]byte, error) {
+	run := pe.runTasks
+	pe.runTasks = func(args ...string) ([]byte, error) {
 		data, err := run(args...)
 		if err == nil && slices.Contains(args, "--append-notes") {
 			return nil, errors.New("acknowledgment unavailable")
@@ -331,7 +331,7 @@ func TestBoardRunStandaloneInterleavedSibling(t *testing.T) {
 			db.revision++
 		}
 	}
-	pe.runBD = db.run
+	pe.runTasks = db.run
 	selected := pendingBoardRun(notes).target("sample")
 	if _, err := completeBoardRun(pe, "sample", selected, "failed"); err == nil {
 		t.Fatal("resumed after an intervening append")
@@ -355,7 +355,7 @@ func TestBoardRunStandaloneSiblingAtTransition(t *testing.T) {
 			db.revision++
 		}
 	}
-	pe.runBD = db.run
+	pe.runTasks = db.run
 	pe.setStatus = func(string, string) error { t.Fatal("unguarded status fallback"); return nil }
 	selected := pendingBoardRun(notes).target("sample")
 	_, err := completeBoardRun(pe, "sample", selected, "failed")
@@ -372,8 +372,8 @@ func TestBoardRunResumeVersionMustNameTheValidatedSnapshot(t *testing.T) {
 	const notes = "RUN: sample-check"
 	for _, change := range []func(*Task){func(b *Task) { b.ID = "other" }, func(b *Task) { b.Status = StatusBlocked }, func(b *Task) { b.Notes += "\nRUN: another" }} {
 		f, _, pe := sampleRunBoard(notes)
-		run := pe.runBD
-		pe.runBD = func(args ...string) ([]byte, error) {
+		run := pe.runTasks
+		pe.runTasks = func(args ...string) ([]byte, error) {
 			raw, err := run(args...)
 			if err == nil && args[0] == "show" && len(f.calls) > 0 {
 				var rows []boardRunSnapshot
@@ -404,8 +404,8 @@ func TestBoardRunGuardUnavailable(t *testing.T) {
 			t.Run(phase+"/"+tc.name, func(t *testing.T) {
 				f, _, pe := sampleRunBoard(notes)
 				updates := 0
-				db := pe.runBD
-				pe.runBD = func(args ...string) ([]byte, error) {
+				db := pe.runTasks
+				pe.runTasks = func(args ...string) ([]byte, error) {
 					if phase == "resume" && len(f.calls) == 0 {
 						return db(args...)
 					}
@@ -431,8 +431,8 @@ func TestBoardRunGuardUnavailable(t *testing.T) {
 func TestBoardRunLaterWaitSuppressesWake(t *testing.T) {
 	const notes = "RUN: sample-check"
 	f, _, pe := sampleRunBoard(notes)
-	run := pe.runBD
-	pe.runBD = func(args ...string) ([]byte, error) {
+	run := pe.runTasks
+	pe.runTasks = func(args ...string) ([]byte, error) {
 		data, err := run(args...)
 		if err == nil && slices.Contains(args, "--status") {
 			f.tasks[0].Notes += "\nRUN: another"

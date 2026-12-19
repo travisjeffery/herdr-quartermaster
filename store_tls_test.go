@@ -453,11 +453,12 @@ func TestStoreTLSHostProblems(t *testing.T) {
 	if got := storeTLSHostProblems(cfg, revokedState, now); len(got) != 0 {
 		t.Errorf("revoked certificate for a disabled host: %q", got)
 	}
+	// An unset store_access means tailnet-mtls now, so the same host is healthy.
 	h.Enabled = nil
-	h.StoreAccess = storeAccessBDProxy
+	h.StoreAccess = ""
 	cfg.Hosts["server"] = h
-	if got := storeTLSHostProblems(cfg, st, now); len(got) != 1 || !strings.Contains(got[0], "store tls revoke --host server") {
-		t.Errorf("certificate for a bd-proxy host: %q", got)
+	if got := storeTLSHostProblems(cfg, st, now); len(got) != 0 {
+		t.Errorf("host with unset store_access: %q", got)
 	}
 }
 
@@ -481,7 +482,6 @@ func TestStoreTLSIssueRefusesHostsWithoutTailnetAccess(t *testing.T) {
 		{storeTLSIssueOptions{Host: "server", Out: "/tmp/x", Days: 9999}, "--days"},
 		{storeTLSIssueOptions{Host: "nope", Out: "/tmp/x", Days: 30}, "no [hosts.nope]"},
 		{storeTLSIssueOptions{Host: "parked", Out: "/tmp/x", Days: 30}, "hosts.parked is disabled"},
-		{storeTLSIssueOptions{Host: "server", Out: "/tmp/x", Days: 30}, `store_access = "bd-proxy"`},
 	} {
 		if _, err := storeTLSIssue(e, storePathFlags{}, c.o, tailnetStorePolicy); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%+v: %v, want %q", c.o, err, c.want)
@@ -649,6 +649,9 @@ func TestStoreTLSIntegrationMutualTLS(t *testing.T) {
 	adminDB.Close()
 
 	cfg := hostsConfig()
+	// hostsConfig's server would want a certificate too, now that an unset
+	// store_access means tailnet-mtls.
+	delete(cfg.Hosts, "server")
 	for _, h := range []string{"alpha", "bravo", "charlie"} {
 		hc := serverHost()
 		hc.Machine, hc.SSH, hc.StoreAccess = h, h+".local", storeAccessTailnetMTLS

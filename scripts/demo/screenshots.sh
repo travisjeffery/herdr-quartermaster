@@ -3,7 +3,7 @@
 # demo data (TestDemoScreenshots and TestDemoRecording in demo_test.go): an SVG
 # of each screen, a PNG at twice the size when rsvg-convert (librsvg) is
 # installed, and board.gif from the recording's frames when ImageMagick is too.
-# Nothing is read from bd, herdr or GitHub.
+# Nothing is read from the store, herdr or GitHub.
 set -eu
 cd "$(dirname "$0")/../.."
 REAL_HOME=$HOME

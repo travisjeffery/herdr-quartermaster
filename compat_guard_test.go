@@ -11,35 +11,51 @@ import (
 	"testing"
 )
 
-// The repository calls a task a task (GitHub issue 434, phase A). The old
-// word survives only in the compatibility surfaces phase A keeps for phase
-// B: names that are persisted or cross a process boundary. B2 dropped the
-// old name from every writer and B3 renamed the store schema, so what is
-// left below is exactly what a later step still owns, plus the readers that
-// meet what earlier builds stored:
+// The repository calls a task a task (GitHub issue 434). Phase A renamed the
+// code, B2 dropped the old name from every writer, B3 renamed the store
+// schema, and C removed the bd shim, the SSH proxy, bd-compat and bd's own
+// environment. Issue 434 said this allowlist would be empty after C. It
+// isn't, and the reason is worth stating plainly, because B2 made a
+// deliberate decision that C shouldn't quietly undo: stored things keep
+// their readers.
 //
-//   - the struct tags and wire names a reader keys off, and the fixtures and
-//     design records written in them (the readers go when nothing stored
-//     needs them);
-//   - the migrations that created the old schema names and the upgrade test
-//     that seeds a store at 14, both of which have to say what 14 said;
-//   - bd's own environment, database directory, shim, proxy and fixture
-//     names, which are step C's;
-//   - the old flag names in the test that proves they are gone and in a
-//     historical design record.
+// An environment isn't a file on disk, so BEADS_DIR and BEADS_ACTOR went
+// outright. A config file, a state file, a stored plan and a migration are
+// files on disk, and they outlive the build that wrote them. Emptying this
+// list would mean deleting exactly the reader compatibility B2 kept on
+// purpose, and in one case it would move digests that approvals and
+// idempotency keys are already bound to. So each remainder is here for a
+// reason:
+//
+//   - Reader tags and wire names (JSON keys, TOML keys, event kinds, plan
+//     ops, error codes, MCP names), with the fixtures written in them. A
+//     reader accepts either spelling and the new one wins. The digest view
+//     is the sharp end of this: hashing normalizes back through the old tags,
+//     so a plan stored before the rename keeps its digest.
+//   - The migrations, which are immutable history, and the B3 upgrade test,
+//     which has to seed a store at 14 in 14's own words to prove 0015.
+//   - QUARTERMASTER_BEAD, a reader fallback for a pane an earlier build
+//     started. Nothing writes it.
+//   - bd's variable names where a scrubber, a validator or a test names them
+//     in order to take them out or refuse them, and the verifier's deny rules
+//     for mutating bd subcommands. Nothing reads them as identity. The
+//     fixture names that used to sit here are gone: tests stub tasks-stub now.
+//   - Historical design records, which describe decisions as they were made.
+//     docs/design/worker-hosts.md carries a note saying its proxy phases are
+//     superseded rather than a rewrite that pretends they weren't decided.
+//   - The old flag names in the test that proves they're gone, and the rename
+//     script itself.
 //
 // The DOM attributes and CSS class left with B2, since the server and the
 // page come from the same build. This guard fails when the old word appears
-// anywhere else, so it does not creep back. To
-// rename a file or package from a branch cut before the rename, run
-// scripts/rename-bead-to-task.py on it.
+// anywhere else, so it does not creep back. To rename a file or package from
+// a branch cut before the rename, run scripts/rename-bead-to-task.py on it.
 
 // compatGuardFiles are whole files and directories the guard skips.
 var compatGuardFiles = []string{
 	"compat_guard_test.go",                                 // this guard
 	"compat_wire_test.go",                                  // pins the kept wire names
 	"scripts/rename-bead-to-task.py",                       // the rename itself
-	"scripts/bd-shim",                                      // the legacy bd shim
 	"internal/store/postgres/migrations/",                  // immutable history: 0001 to 0014 say what they created, 0015 renames it
 	"internal/store/postgres/task_names_migration_test.go", // seeds a store at 14 to prove 0015
 	"testdata/protocol/",                                   // persisted state fixtures
@@ -50,9 +66,11 @@ var compatGuardFiles = []string{
 // pattern; every match is removed from a line before the guard looks for
 // the old word in what is left.
 var compatGuardAllowed = []*regexp.Regexp{
-	// Environment variables.
-	regexp.MustCompile(`\b(?:QUARTERMASTER_BEAD|BEADS_DIR|BEADS_ACTOR|BEADS_DB|BEADS_DOLT_SERVER_MODE|QM_BEADS_TARGET|QM_BEADS_KEY|QM_TEST_BEADS_DIR|QM_BEAD|FAKE_BEADS_LIST|FAKE_BEAD|FIXTURE_BEADS_FILE|FIXTURE_BEADS)\b`),
-	regexp.MustCompile(`\bBEADS_(?:\*|\b|")`), // the BEADS_ prefix the legacy bd environment is scrubbed by
+	// Environment variables: the pane fallback a reader still accepts, bd's
+	// own names where something scrubs or refuses them, and QM_BEAD in a
+	// design record.
+	regexp.MustCompile(`\b(?:QUARTERMASTER_BEAD|BEADS_DIR|BEADS_ACTOR|BEADS_DB|BEADS_DOLT_SERVER_MODE|QM_BEAD)\b`),
+	regexp.MustCompile(`\bBEADS_(?:\*|\b|")`), // the BEADS_ prefix a stale legacy environment is scrubbed by
 	// Flag names.
 	regexp.MustCompile(`(?:^|[^\w-])--?beads?\b`),
 	// Struct tags: JSON keys and TOML config keys.

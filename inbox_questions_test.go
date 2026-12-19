@@ -497,8 +497,8 @@ func TestInboxQuestionsEndToEndCLIAndJQ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bdScript := "#!/bin/sh\nif [ \"$1\" = list ]; then cat <<'EOF'\n" + string(tasksJSON) + "\nEOF\nfi\n"
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o700); err != nil {
+	tasksScript := "#!/bin/sh\nif [ \"$1\" = list ]; then cat <<'EOF'\n" + string(tasksJSON) + "\nEOF\nfi\n"
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte(tasksScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	screenFile := filepath.Join(dir, "bash.txt")

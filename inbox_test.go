@@ -37,7 +37,7 @@ func inboxTickerFixture(t *testing.T) (Ticker, *TickerState, string) {
 	// Even if a code path is accidentally added, no real external executable
 	// or notifier can be used by these ticker passes.
 	t.Setenv("PATH", dir)
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\ncase \"$1\" in list) printf '%s\\n' \"${FIXTURE_ACTIVE:-[]}\" ;; show) printf '%s\\n' \"$FAKE_BEAD\" ;; esac\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte("#!/bin/sh\ncase \"$1\" in list) printf '%s\\n' \"${FIXTURE_ACTIVE:-[]}\" ;; show) printf '%s\\n' \"$FAKE_TASK\" ;; esac\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	cfg := defaultConfig()
@@ -199,7 +199,7 @@ func TestInboxRetainsHeadlessOwnedEvidence(t *testing.T) {
 func TestInboxRetainedWhenGatherFails(t *testing.T) {
 	tk, st, dir := inboxTickerFixture(t)
 	it := inboxFixture(t, Event{Task: "task-one", Kind: EventNeedsYou, At: t0})
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := tk.once(st); err == nil {
@@ -213,7 +213,7 @@ func TestInboxRetainedWhenGatherFails(t *testing.T) {
 
 func TestLeftActiveClearsOnlyDepartedOutbox(t *testing.T) {
 	fakeTools(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"task-one","status":"closed"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-one","status":"closed"}]`)
 	for _, host := range []string{localHost, "server", "removed-host"} {
 		for _, id := range []string{"task-one", "task-two"} {
 			if err := queueBriefOn(host, id, "brief"); err != nil {
@@ -242,7 +242,7 @@ func TestLeftActiveClearsOnlyDepartedOutbox(t *testing.T) {
 
 func TestTickerDropsDepartedOutboxBeforeDelivery(t *testing.T) {
 	tk, st, dir := inboxTickerFixture(t)
-	t.Setenv("FAKE_BEAD", `[{"id":"task-one","status":"closed"}]`)
+	t.Setenv("FAKE_TASK", `[{"id":"task-one","status":"closed"}]`)
 	t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"task-one","agent_status":"idle","pane_id":"w1:p1"}]`)
 	if err := queueBrief("task-one", "obsolete brief"); err != nil {
 		t.Fatal(err)

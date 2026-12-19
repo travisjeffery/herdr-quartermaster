@@ -670,8 +670,8 @@ func TestRPCSuspendReviewRegressions(t *testing.T) {
 		}
 
 		// Write fixture bd returning in_progress JSON array so rpcResume reaches its suspend guard even when task left needs_me.
-		bdScript := "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"b-1\",\"status\":\"in_progress\",\"notes\":\"done\"}]'\n"
-		if err := os.WriteFile(filepath.Join(stateDir(), "bin", "bd"), []byte(bdScript), 0700); err != nil {
+		tasksScript := "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"b-1\",\"status\":\"in_progress\",\"notes\":\"done\"}]'\n"
+		if err := os.WriteFile(filepath.Join(stateDir(), "bin", "tasks-stub"), []byte(tasksScript), 0700); err != nil {
 			t.Fatal(err)
 		}
 

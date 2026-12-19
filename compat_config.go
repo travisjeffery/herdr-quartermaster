@@ -9,32 +9,25 @@ import (
 )
 
 // The configuration names step B1 of GitHub issue 434 left for later: the
-// TOML keys tasks_dir and allowed_tasks, and the environment variables
-// below (issue 447). The rule is B1's. A reader accepts either spelling and
-// the new one wins, setting both to different values is an error wherever
-// the read site can report one, and anything written for a process that
-// might be an older build — or might be the legacy bd, whose own environment
-// these two variables also are — carries both spellings with the same value.
-// A site that scrubs or omits one spelling does the same to the other, or a
-// stale value leaks through under the name nobody scrubbed. Nothing is
-// dropped here; that belongs to a later step, and the bd shim to step C.
+// TOML keys tasks_dir and allowed_tasks, and the environment variables below
+// (issue 447).
 //
-// B2's line through this file: BEADS_DIR and BEADS_ACTOR are bd's own
-// environment, not quartermaster spellings of anything, so a writer whose
-// process tree may still run bd — an agent pane, the verifier, the RPC and
-// coordinator and desk builders, the bd subprocess itself, the process
-// environment loadConfig sets — keeps pinning both names until step C takes
-// bd away. What B2 drops is the old name where only quartermaster reads it:
-// the service units and LaunchAgents, which loadConfig covers for any bd
-// they spawn. The TOML writers already named only the current keys.
+// The two halves ended differently in step C, for a reason worth keeping
+// straight. BEADS_DIR and BEADS_ACTOR were bd's own environment, never
+// quartermaster spellings of anything, and an environment isn't a file on
+// disk: every process that carries one was started by a build that could
+// have set the current name instead. So nothing reads or writes them now,
+// and a stale one in a pane or a settings file is simply ignored. The TOML
+// keys stay, because a config file is stored: a reader accepts either
+// spelling, the new one wins, and setting both to different values is an
+// error wherever the read site can report one.
 const (
-	// envTasksDir is the tasks directory, beside compatEnvTasksDir. Only
-	// loadConfig reads it, and only to decide what the process environment
-	// should say: cfg.TasksDir is what quartermaster itself works from, and
-	// the variable exists so bd and older builds find the same directory.
+	// envTasksDir is the tasks directory. Only loadConfig reads it, and only
+	// to decide what the process environment should say: cfg.TasksDir is what
+	// quartermaster itself works from.
 	envTasksDir       = "QUARTERMASTER_TASKS_DIR"
 	envTasksDirAssign = envTasksDir + "="
-	// envActor is who writes, beside compatEnvTasksActor.
+	// envActor is who writes.
 	envActor       = "QUARTERMASTER_ACTOR"
 	envActorAssign = envActor + "="
 )
@@ -48,6 +41,10 @@ const (
 	compatAllowedKey  = "allowed_beads"
 )
 
+// The name checks still take bd's old variables, because every caller is a
+// scrubber or a validator. Nothing reads them, but leaving a stale
+// BEADS_ACTOR=worker in a verifier's environment, or letting a config set
+// one, would be a lie about who that process is.
 func isTasksDirEnvName(name string) bool {
 	return name == envTasksDir || name == compatEnvTasksDir
 }
@@ -56,90 +53,37 @@ func isActorEnvName(name string) bool {
 	return name == envActor || name == compatEnvTasksActor
 }
 
-// isConfigEnvName reports whether name is one of the four variables this
-// file owns, under either spelling.
+// isConfigEnvName reports whether name is one of the variables this file owns,
+// under either spelling.
 func isConfigEnvName(name string) bool {
 	return isTasksDirEnvName(name) || isActorEnvName(name)
 }
 
-// envPair is one setting read from its new and old environment names: the
-// new one when it's set, else the old one, and an error when both are set
-// and disagree. An empty value counts as unset, since getenv can't tell the
-// two apart. trim is for the actor, whose readers have always trimmed it; a
-// directory is compared as written, because a path may end in a space.
-func envPair(getenv func(string) string, newName, oldName string, trim bool) (string, error) {
-	fresh, old := getenv(newName), getenv(oldName)
-	if trim {
-		fresh, old = strings.TrimSpace(fresh), strings.TrimSpace(old)
-	}
-	if fresh != "" && old != "" && fresh != old {
-		return fresh, fmt.Errorf("%s=%q and %s=%q disagree; they name the same setting, so set one (the %s spelling is the current one)", newName, fresh, oldName, old, newName)
-	}
-	if fresh != "" {
-		return fresh, nil
-	}
-	return old, nil
-}
+// tasksDirEnv is the tasks directory the environment names, "" when it isn't
+// set. A directory is taken as written, because a path may end in a space.
+func tasksDirEnv(getenv func(string) string) string { return getenv(envTasksDir) }
 
-// tasksDirEnv is the tasks directory the environment names, "" when neither
-// spelling is set.
-func tasksDirEnv(getenv func(string) string) (string, error) {
-	return envPair(getenv, envTasksDir, compatEnvTasksDir, false)
-}
-
-// actorEnv is the actor the environment names, trimmed, "" when neither
-// spelling is set.
-func actorEnv(getenv func(string) string) (string, error) {
-	return envPair(getenv, envActor, compatEnvTasksActor, true)
-}
-
-// actorEnvValue is actorEnv for the readers that can't report an error:
-// taskEnv.actor and Tasks.effectiveActor, whose callers want a name to write
-// under and have nowhere to put a failure. loadConfig refuses a disagreeing
-// pair before any command runs, so those two only meet one when they're
-// called without a config load, and there the new spelling wins.
+// actorEnvValue is the actor the environment names, trimmed.
 func actorEnvValue(getenv func(string) string) string {
-	v, _ := actorEnv(getenv)
-	return v
+	return strings.TrimSpace(getenv(envActor))
 }
 
-// checkConfigEnv refuses an environment whose two spellings of a setting
-// disagree. loadConfig calls it, which is what makes the conflict an error
-// for every command rather than only for the readers that return one.
-func checkConfigEnv(getenv func(string) string) error {
-	if _, err := tasksDirEnv(getenv); err != nil {
-		return err
-	}
-	_, err := actorEnv(getenv)
-	return err
-}
+// tasksDirEnvAssigns and actorEnvAssigns are the environment entry for one
+// setting.
+func tasksDirEnvAssigns(dir string) []string { return []string{envTasksDirAssign + dir} }
 
-// tasksDirEnvAssigns and actorEnvAssigns are the environment entries for one
-// setting: the new variable and the old one, holding the same value, so an
-// older build and bd both find what they look for.
-func tasksDirEnvAssigns(dir string) []string {
-	return []string{envTasksDirAssign + dir, compatEnvTasksDirAssign + dir}
-}
+func actorEnvAssigns(actor string) []string { return []string{envActorAssign + actor} }
 
-func actorEnvAssigns(actor string) []string {
-	return []string{envActorAssign + actor, compatEnvTasksActorAssign + actor}
-}
+// The same entries for a shell command line, the value quoted.
+func tasksDirEnvShell(dir string) string { return envTasksDirAssign + shellQuote(dir) }
 
-// The same pairs for a shell command line, the value quoted.
-func tasksDirEnvShell(dir string) string {
-	q := shellQuote(dir)
-	return envTasksDirAssign + q + " " + compatEnvTasksDirAssign + q
-}
+func actorEnvShell(actor string) string { return envActorAssign + shellQuote(actor) }
 
-func actorEnvShell(actor string) string {
-	q := shellQuote(actor)
-	return envActorAssign + q + " " + compatEnvTasksActorAssign + q
-}
-
-// unsetTasksDirShell drops both spellings of the tasks directory from a
-// pane's shell. Unsetting only the old one would leave a stale
-// QUARTERMASTER_TASKS_DIR in a Postgres or remote pane, which is exactly the
-// leak the unset exists to prevent.
+// unsetTasksDirShell drops the tasks directory from a pane's shell, so a
+// stale one can't survive into a Postgres or remote pane. BEADS_DIR goes
+// too: nothing here reads it, but a pane that inherited one from an agent's
+// own settings would still show it to everything the agent runs, and the
+// legacy tool is often still installed.
 const unsetTasksDirShell = "unset " + envTasksDir + " " + compatEnvTasksDir
 
 // reconcileConfigNames folds the old TOML spellings onto the new fields and
@@ -206,44 +150,24 @@ func (t *TapConfig) reconcileConfigNames() error {
 	return nil
 }
 
-// envPairIn is one setting read from an environment list rather than from
-// this process, the new spelling winning and the last entry for a name
-// winning within it, the way exec deduplicates. The builders that assemble a
-// child's environment use it to carry an inherited value over under both
-// spellings: a directory that arrived as QUARTERMASTER_TASKS_DIR alone still
-// has to reach bd as BEADS_DIR. A disagreement isn't an error here, because
-// loadConfig already refused one in this process and a builder has nowhere
-// to report it.
-func envPairIn(environ []string, newName, oldName string, trim bool) string {
-	var fresh, old string
+// envIn is one setting read from an environment list rather than from this
+// process, the last entry for the name winning, the way exec deduplicates.
+func envIn(environ []string, name string, trim bool) string {
+	var out string
 	for _, kv := range environ {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		switch k {
-		case newName:
-			fresh = v
-		case oldName:
-			old = v
+		if k, v, ok := strings.Cut(kv, "="); ok && k == name {
+			out = v
 		}
 	}
 	if trim {
-		fresh, old = strings.TrimSpace(fresh), strings.TrimSpace(old)
+		out = strings.TrimSpace(out)
 	}
-	if fresh != "" {
-		return fresh
-	}
-	return old
+	return out
 }
 
-func tasksDirEnvIn(environ []string) string {
-	return envPairIn(environ, envTasksDir, compatEnvTasksDir, false)
-}
+func tasksDirEnvIn(environ []string) string { return envIn(environ, envTasksDir, false) }
 
-func actorEnvIn(environ []string) string {
-	return envPairIn(environ, envActor, compatEnvTasksActor, true)
-}
+func actorEnvIn(environ []string) string { return envIn(environ, envActor, true) }
 
 // withoutConfigEnv drops the entries named by drop from environ.
 func withoutConfigEnv(environ []string, drop func(string) bool) []string {

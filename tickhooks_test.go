@@ -204,7 +204,7 @@ func TestTickHooksSkipFailedPass(t *testing.T) {
 	ran := 0
 	registerTickHook(tickHook{Name: "qmp-test.count", Run: func(Ticker, tickPass) error { ran++; return nil }})
 	tk, st, dir := inboxTickerFixture(t)
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := tk.once(st); err == nil {

@@ -8,7 +8,7 @@ For the overview, see [README.md](../README.md). For setup, see [docs/quickstart
 
 | Piece | What it is | What it owns |
 |---|---|---|
-| **Task store** (`quartermaster task`, `quartermaster memory`) | Dedicated PostgreSQL store (`quartermaster store init`) | All task state: status, notes, questions, lessons. The only record (`quartermaster bd-compat` serves legacy `bd` callers during transition). |
+| **Task store** (`quartermaster task`, `quartermaster memory`) | Dedicated PostgreSQL store (`quartermaster store init`) | All task state: status, notes, questions, lessons. The only record. |
 | **Herdr** | The terminal the agents run in | Panes, agent names and states, worktrees, the sidebar, notifications |
 | **Coordinator** | One agent named `quartermaster`, in `~/.local/state/quartermaster/coordinator` | Talking to you, planning, creating tasks, dispatching. Never does the work. |
 | **Workers** | One agent per task, named after the task, in the task's worktree (or role dir) | Doing the work and keeping their task current |
@@ -85,7 +85,7 @@ For tasks that verify live cloud state, deployments, HTTP endpoints, or observab
 - **No `## Acceptance` section** (tasks from before this): the verifier derives 2-4 criteria from the description, checks those, and its note says the criteria were derived. It doesn't block.
 - A verifier that fails to run (not installed, provider quota, timed out) spends no round and closes nothing. Close tries each backend in `[verifier] fallback`, then reports the error and journals it as `verify_infra`; the third such failure in a row for one task raises a single `verify_unavailable` inbox item. See [run outcomes](verifier.md#run-outcomes).
 
-Two closes stay outside it: the ticker's own auto-close of stale tasks (`verify`), which acts only on strong evidence it gathered itself, and your closes from the board. Under the PostgreSQL store, guarded closes are enforced at the database layer: `quartermaster task` and `quartermaster bd-compat` refuse closing directly, and only `quartermaster close` commits a close proof.
+Two closes stay outside it: the ticker's own auto-close of stale tasks (`verify`), which acts only on strong evidence it gathered itself, and your closes from the board. Under the PostgreSQL store, guarded closes are enforced at the database layer: `quartermaster task close` runs the same checks as `quartermaster close`, which is the one way a close lands.
 
 Workers save what the next worker should know with `quartermaster memory set <key> "<lesson>"` and move their Linear issues as they go (when `tracker = "linear"`), and the coordinator marks inbox items handled. If you close a task by hand, without the coordinator, do these yourself:
 

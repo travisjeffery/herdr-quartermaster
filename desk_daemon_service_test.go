@@ -294,12 +294,12 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 			getenv:  fakeEnv(map[string]string{"QUARTERMASTER_STATE_DIR": state}),
 		}
 		lookPath := fakeLookPath(map[string]string{
-			"pi":    "/opt/pi/bin/pi",
-			"node":  filepath.Join(otherBinDir, "node"),
-			"bd":    filepath.Join(qmBDShims, "bd"),
-			"gh":    fakeGHShim,
-			"herdr": filepath.Join(qmShims, "herdr"),
-			"git":   "/usr/bin/git",
+			"pi":          "/opt/pi/bin/pi",
+			"node":        filepath.Join(otherBinDir, "node"),
+			"notify-send": filepath.Join(qmBDShims, "notify-send"),
+			"gh":          fakeGHShim,
+			"herdr":       filepath.Join(qmShims, "herdr"),
+			"git":         "/usr/bin/git",
 		})
 		got := deskDaemonSearchPathOn(p, filepath.Join(tmp, ".local", "bin", toolName), lookPath, miseDir)
 		want := []string{
@@ -411,7 +411,7 @@ func TestDeskDaemonInstallUninstallLinux(t *testing.T) {
 			calls = append(calls, slices.Clone(args))
 			return nil
 		}
-		lookPath := fakeLookPath(map[string]string{"pi": "/opt/pi/bin/pi", "bd": "/opt/bd/bin/bd"})
+		lookPath := fakeLookPath(map[string]string{"pi": "/opt/pi/bin/pi", "tasks-stub": "/opt/tasks/bin/tasks-stub"})
 		cfg := deskDaemonTestConfig()
 
 		res, err := deskDaemonInstallOn(p, cfg, unitDir, lookPath, ctl, false)
@@ -704,9 +704,9 @@ func TestDeskDaemonInstallUninstallDarwin(t *testing.T) {
 		getuid:  func() int { return 501 },
 	}
 	lookPath := fakeLookPath(map[string]string{
-		"pi":        "/opt/homebrew/bin/pi",
-		"bd":        "/opt/homebrew/bin/bd",
-		"osascript": "/usr/bin/osascript",
+		"pi":         "/opt/homebrew/bin/pi",
+		"tasks-stub": "/opt/homebrew/bin/tasks-stub",
+		"osascript":  "/usr/bin/osascript",
 	})
 	cfg := deskDaemonTestConfig()
 	cfg.TasksDir = filepath.Join(home, "repo <1>", ".beads")

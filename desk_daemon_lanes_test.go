@@ -475,8 +475,6 @@ func TestDeskLaneTaskLocksNameChangedTasks(t *testing.T) {
 		{"task", []string{"dep", "add", "t-12", "t-13"}, []string{"t-12"}},
 		{"task", []string{"note", "t-14", "text"}, nil},
 		{"task", []string{"show", "t-15"}, nil},
-		{"bd-compat", []string{"update", "t-16", "--status", "open"}, []string{"t-16"}},
-		{"bd-compat", []string{"show", "t-17"}, nil},
 	} {
 		lock := deskLaneTaskLocks[tc.cmd]
 		if lock == nil {

@@ -296,12 +296,12 @@ func TestCoordinatorArgs(t *testing.T) {
 
 func TestAgentEnvExportsTasksDirAndActor(t *testing.T) {
 	cfg := Config{TasksDir: "/home/me/it's/.beads"}
-	want := `export QUARTERMASTER_ACTOR='muse' BEADS_ACTOR='muse' QUARTERMASTER_TASKS_DIR='/home/me/it'\''s/.beads' BEADS_DIR='/home/me/it'\''s/.beads'`
+	want := `export QUARTERMASTER_ACTOR='muse' QUARTERMASTER_TASKS_DIR='/home/me/it'\''s/.beads'`
 	if got := cfg.agentEnv("muse"); got != want {
 		t.Fatalf("agentEnv = %s, want %s", got, want)
 	}
-	out, err := exec.Command("sh", "-c", want+`; printf '%s|%s|%s|%s' "$QUARTERMASTER_ACTOR" "$BEADS_ACTOR" "$QUARTERMASTER_TASKS_DIR" "$BEADS_DIR"`).Output()
-	if err != nil || string(out) != "muse|muse|/home/me/it's/.beads|/home/me/it's/.beads" {
+	out, err := exec.Command("sh", "-c", want+`; printf '%s|%s|%s' "$QUARTERMASTER_ACTOR" "$QUARTERMASTER_TASKS_DIR" "${BEADS_DIR:-unset}"`).Output()
+	if err != nil || string(out) != "muse|/home/me/it's/.beads|unset" {
 		t.Fatalf("the shell read it as %q (%v)", out, err)
 	}
 }
@@ -544,8 +544,8 @@ func TestResumeLegacyOntoPiRPCWorktreeSavedAndFreshSession(t *testing.T) {
 
 		startStubPiControl(t, agentName(b.ID))
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-		t.Setenv("FAKE_BEADS_LIST", `[{"id":"leg-1.2","title":"Legacy worktree","status":"in_progress","assignee":"pi"}]`)
-		t.Setenv("FAKE_BEAD", `[{"id":"leg-1.2","title":"Legacy worktree","status":"in_progress","assignee":"pi"}]`)
+		t.Setenv("FAKE_TASKS_LIST", `[{"id":"leg-1.2","title":"Legacy worktree","status":"in_progress","assignee":"pi"}]`)
+		t.Setenv("FAKE_TASK", `[{"id":"leg-1.2","title":"Legacy worktree","status":"in_progress","assignee":"pi"}]`)
 		t.Setenv("FAKE_WORKTREES", `[{"branch":"`+branch+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 
 		lines, err := resumeWithBackend(cfg, newHerdr(), []string{b.ID}, "", "", cfg.operatorName())
@@ -631,7 +631,7 @@ func TestResumeLegacyOntoPiRPCWorktreeSavedAndFreshSession(t *testing.T) {
 
 		startStubPiControl(t, agentName(b.ID))
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-		t.Setenv("FAKE_BEADS_LIST", `[{"id":"leg-fresh","title":"Fresh session fallback","status":"in_progress","assignee":"pi"}]`)
+		t.Setenv("FAKE_TASKS_LIST", `[{"id":"leg-fresh","title":"Fresh session fallback","status":"in_progress","assignee":"pi"}]`)
 		t.Setenv("FAKE_WORKTREES", `[{"branch":"`+branch+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 
 		lines, err := resumeWithBackend(cfg, newHerdr(), []string{b.ID}, "", "", cfg.operatorName())
@@ -676,7 +676,7 @@ func TestResumeLegacyOntoPiRPCRoleDir(t *testing.T) {
 
 	startStubPiControl(t, agentName(id))
 	t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"role-leg-1","title":"Investigate outage","status":"in_progress","assignee":"pi","labels":["role:investigator","repo:uncloned"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"role-leg-1","title":"Investigate outage","status":"in_progress","assignee":"pi","labels":["role:investigator","repo:uncloned"]}]`)
 
 	lines, err := resumeWithBackend(cfg, newHerdr(), []string{id}, "", "", cfg.operatorName())
 	if err != nil {
@@ -735,7 +735,7 @@ func TestResumeLegacyOntoPiRPCExplicitAndFallback(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		cwd, br := makeWT(t, "exp-herdr", "Force herdr")
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-		t.Setenv("FAKE_BEADS_LIST", `[{"id":"exp-herdr","title":"Force herdr","status":"in_progress","assignee":"pi"}]`)
+		t.Setenv("FAKE_TASKS_LIST", `[{"id":"exp-herdr","title":"Force herdr","status":"in_progress","assignee":"pi"}]`)
 		t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 		lines, err := resumeWithBackend(cfg, newHerdr(), []string{"exp-herdr"}, "", "herdr", cfg.operatorName())
 		if err != nil {
@@ -770,7 +770,7 @@ func TestResumeLegacyOntoPiRPCExplicitAndFallback(t *testing.T) {
 				_ = os.Remove(filepath.Join(dir, "herdr.log"))
 				cwd, br := makeWT(t, tc.id, "Fallback "+tc.id)
 				t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-				t.Setenv("FAKE_BEADS_LIST", `[{"id":"`+tc.id+`","title":"Fallback `+tc.id+`","status":"in_progress","assignee":"`+tc.assignee+`","labels":`+tc.labels+`}]`)
+				t.Setenv("FAKE_TASKS_LIST", `[{"id":"`+tc.id+`","title":"Fallback `+tc.id+`","status":"in_progress","assignee":"`+tc.assignee+`","labels":`+tc.labels+`}]`)
 				t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 				lines, err := resumeWithBackend(cfg, newHerdr(), []string{tc.id}, tc.kindFlag, "", cfg.operatorName())
 				if err != nil {
@@ -803,7 +803,7 @@ func TestResumeLegacyOntoPiRPCExplicitAndFallback(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				cwd, br := makeWT(t, tc.id, "Deny "+tc.id)
 				t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-				t.Setenv("FAKE_BEADS_LIST", `[{"id":"`+tc.id+`","title":"Deny `+tc.id+`","status":"in_progress","assignee":"`+tc.assignee+`","labels":`+tc.labels+`}]`)
+				t.Setenv("FAKE_TASKS_LIST", `[{"id":"`+tc.id+`","title":"Deny `+tc.id+`","status":"in_progress","assignee":"`+tc.assignee+`","labels":`+tc.labels+`}]`)
 				t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 				if _, err := resumeWithBackend(cfg, newHerdr(), []string{tc.id}, tc.kindFlag, rpcBackend, cfg.operatorName()); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
@@ -820,7 +820,7 @@ func TestResumeLegacyOntoPiRPCExplicitAndFallback(t *testing.T) {
 		herdrCfg.WorkerBackend = ""
 		cwd, br := makeWT(t, "optin-1", "Opt in")
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-		t.Setenv("FAKE_BEADS_LIST", `[{"id":"optin-1","title":"Opt in","status":"in_progress","assignee":"pi"}]`)
+		t.Setenv("FAKE_TASKS_LIST", `[{"id":"optin-1","title":"Opt in","status":"in_progress","assignee":"pi"}]`)
 		t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 
 		stopSentinel := errors.New("test-stop-before-supervisor")
@@ -844,7 +844,7 @@ func TestResumeLegacyOntoPiRPCExplicitAndFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-		t.Setenv("FAKE_BEADS_LIST", `[{"id":"batch-nat","title":"Reserved native","status":"in_progress","assignee":"pi"}]`)
+		t.Setenv("FAKE_TASKS_LIST", `[{"id":"batch-nat","title":"Reserved native","status":"in_progress","assignee":"pi"}]`)
 		t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 		if _, err := resumeWithBackend(cfg, newHerdr(), nil, "", "", cfg.operatorName()); err == nil || !strings.Contains(err.Error(), "native worker: use quartermaster rpc resume explicitly") {
 			t.Fatalf("batch resume err = %v", err)
@@ -915,7 +915,7 @@ func TestResumeUnattendedFailsClosedWhenHerdrIncomplete(t *testing.T) {
 	}
 	defer func() { _, _ = rpcClient("live-rpc", rpcRequest{Op: "stop"}) }()
 
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"leg-down","title":"Legacy task","status":"in_progress","assignee":"pi","labels":["role:investigator"]}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"leg-down","title":"Legacy task","status":"in_progress","assignee":"pi","labels":["role:investigator"]}]`)
 	if _, err := ensureRoleDir("leg-down"); err != nil {
 		t.Fatal(err)
 	}
@@ -991,7 +991,7 @@ func TestResumeOneRPCFailsClosedOnOrphanedStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
-	t.Setenv("FAKE_BEADS_LIST", `[{"id":"orph-1","title":"Orphaned status","status":"in_progress","assignee":"pi"}]`)
+	t.Setenv("FAKE_TASKS_LIST", `[{"id":"orph-1","title":"Orphaned status","status":"in_progress","assignee":"pi"}]`)
 	t.Setenv("FAKE_WORKTREES", `[{"branch":"`+br+`","path":"`+cwd+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 
 	// Plant an orphaned status.json with non-empty session identity while worker.json is absent.

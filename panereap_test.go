@@ -314,7 +314,7 @@ func TestLeftActiveDoesNotAutoResolveDuringReapGrace(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := fakeTools(t)
-			t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do it","status":"closed"}]`)
+			t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"closed"}]`)
 			t.Setenv("FAKE_WORKTREES", `[{"branch":"tj/b-1-do-it","path":"/wt/b-1","is_linked_worktree":true,"open_workspace_id":"w7"}]`)
 			tk := Ticker{cfg: hostsConfig(), herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 			st := TickerState{Threads: map[string]Snapshot{"b-1": {PRNumber: 7, PRState: "MERGED"}}}
@@ -861,10 +861,10 @@ func TestReapedPaneResumesWithPreservedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Extend fake bd to answer `bd list` with active needs_me task task-idle,
+	// Extend fake tasks command to answer `bd list` with active needs_me task task-idle,
 	// and fake herdr to handle `worktree open` and `pane close`.
 	taskJSON := `[{"id":"task-idle","title":"Wait for decision","status":"needs_me","assignee":"pi"}]`
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\necho \"$*\" >> \"$LOG/bd.log\"\ncase \"$1\" in list) echo '"+taskJSON+"' ;; show) echo '"+taskJSON+"' ;; esac\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "tasks-stub"), []byte("#!/bin/sh\necho \"$*\" >> \"$LOG/tasks.log\"\ncase \"$1\" in list) echo '"+taskJSON+"' ;; show) echo '"+taskJSON+"' ;; esac\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	herdrScript := `#!/bin/sh

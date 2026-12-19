@@ -75,8 +75,8 @@ func TestPiVerifierCommand(t *testing.T) {
 
 func TestPiVerifierEnv(t *testing.T) {
 	t.Parallel()
-	got := piVerifierEnv([]string{"PI_MODEL=worker", "PI_SESSION_FILE=/worker", "PI_SESSION_ID=old", "PI_PROVIDER=p", "PI_REASONING_LEVEL=xhigh", "PI_CODING_AGENT_SESSION_DIR=/old", "HERDR_ENV=1", "HERDR_PANE_ID=p1", "RIPGREP_CONFIG_PATH=/unsafe", "BEADS_ACTOR=verifier", "PATH=/bin", "PI_CODING_AGENT_DIR=/auth-home"})
-	want := []string{"BEADS_ACTOR=verifier", "PATH=/bin", "PI_CODING_AGENT_DIR=/auth-home"}
+	got := piVerifierEnv([]string{"PI_MODEL=worker", "PI_SESSION_FILE=/worker", "PI_SESSION_ID=old", "PI_PROVIDER=p", "PI_REASONING_LEVEL=xhigh", "PI_CODING_AGENT_SESSION_DIR=/old", "HERDR_ENV=1", "HERDR_PANE_ID=p1", "RIPGREP_CONFIG_PATH=/unsafe", "QUARTERMASTER_ACTOR=verifier", "BEADS_ACTOR=worker", "PATH=/bin", "PI_CODING_AGENT_DIR=/auth-home"})
+	want := []string{"QUARTERMASTER_ACTOR=verifier", "PATH=/bin", "PI_CODING_AGENT_DIR=/auth-home"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("environment = %v", got)
 	}
@@ -231,7 +231,7 @@ func TestRunPiVerifier(t *testing.T) {
 	dir := t.TempDir()
 	// Stub the executable, not the verdict path: exercise argv, stdin,
 	// environment, JSON extraction and nonzero exit handling together.
-	stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FIXTURE/argv\"\ncat > \"$FIXTURE/prompt\"\nprintf '%s' \"$BEADS_ACTOR\" > \"$FIXTURE/actor\"\nprintf '%s' \"$FIXTURE_OUT\"\nexit \"$FIXTURE_EXIT\"\n"
+	stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FIXTURE/argv\"\ncat > \"$FIXTURE/prompt\"\nprintf '%s' \"$QUARTERMASTER_ACTOR\" > \"$FIXTURE/actor\"\nprintf '%s' \"$FIXTURE_OUT\"\nexit \"$FIXTURE_EXIT\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "pi"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
