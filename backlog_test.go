@@ -26,11 +26,12 @@ type fakeBacklog struct {
 	agents   map[string]Agent
 	complete bool
 
-	snooze  SnoozeState
-	holds   map[string]bool
-	timers  map[string]bool
-	watches map[string]bool
-	prs     map[string]PR
+	snooze   SnoozeState
+	holds    map[string]bool
+	timers   map[string]bool
+	watches  map[string]bool
+	breakers map[string]autonomyBreaker
+	prs      map[string]PR
 	// touchOnShow, when set, makes a re-read return the task touched just
 	// now: someone noted it during the pass.
 	touchOnShow map[string]bool
@@ -47,7 +48,7 @@ func newFakeBacklog(t *testing.T) *fakeBacklog {
 	return &fakeBacklog{
 		t: t, now: backlogT0, agents: map[string]Agent{}, complete: true,
 		snooze: SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}},
-		holds:  map[string]bool{}, timers: map[string]bool{}, watches: map[string]bool{}, prs: map[string]PR{},
+		holds:  map[string]bool{}, timers: map[string]bool{}, watches: map[string]bool{}, breakers: map[string]autonomyBreaker{}, prs: map[string]PR{},
 		touchOnShow: map[string]bool{}, closeErr: map[string]error{}, closed: map[string]string{},
 	}
 }
@@ -112,14 +113,15 @@ func (f *fakeBacklog) env() BacklogEnv {
 			b.Notes = strings.TrimPrefix(b.Notes+"\nClosed: "+reason, "\n")
 			return nil
 		},
-		event:   func(e Event) error { f.events = append(f.events, e); return nil },
-		journal: func(r journalRecord) error { f.journal = append(f.journal, r); return nil },
-		snoozes: func() SnoozeState { return f.snooze },
-		holds:   func() (map[string]bool, error) { return f.holds, nil },
-		timers:  func() (map[string]bool, error) { return f.timers, nil },
-		watches: func() (map[string]bool, error) { return f.watches, nil },
-		prs:     func() map[string]PR { return f.prs },
-		now:     func() time.Time { return f.now },
+		event:    func(e Event) error { f.events = append(f.events, e); return nil },
+		journal:  func(r journalRecord) error { f.journal = append(f.journal, r); return nil },
+		snoozes:  func() SnoozeState { return f.snooze },
+		holds:    func() (map[string]bool, error) { return f.holds, nil },
+		timers:   func() (map[string]bool, error) { return f.timers, nil },
+		watches:  func() (map[string]bool, error) { return f.watches, nil },
+		breakers: func() (map[string]autonomyBreaker, error) { return f.breakers, nil },
+		prs:      func() map[string]PR { return f.prs },
+		now:      func() time.Time { return f.now },
 	}
 }
 
@@ -238,6 +240,9 @@ func TestBacklogKeepsWhatHoldsTasksOpen(t *testing.T) {
 		{name: "held by the hold label", setup: func(f *fakeBacklog, b *Task) { b.Labels = []string{"hold"} }, want: "held: labelled hold"},
 		{name: "held by a keep_labels label", setup: func(f *fakeBacklog, b *Task) { b.Labels = []string{"someday"} }, want: "held: labelled someday",
 			config: func(c *BacklogConfig) { c.KeepLabels = []string{"someday"} }},
+		{name: "held by a tripped circuit breaker", setup: func(f *fakeBacklog, b *Task) {
+			f.breakers[b.ID] = autonomyBreaker{At: backlogT0, Reason: "3 failed checks"}
+		}, want: "paused by a circuit breaker (3 failed checks)"},
 		{name: "paused", setup: func(f *fakeBacklog, b *Task) { b.Status = "paused" }, want: ""},
 		{name: "snoozed", setup: func(f *fakeBacklog, b *Task) {
 			b.Status = StatusNeedsMe

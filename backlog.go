@@ -32,7 +32,7 @@ import (
 // deleted.
 //
 // What holds a task open: it is held (a HOLD, a hold or keep_labels label,
-// or status paused), snoozed, scheduled (a schedule:* label, a defer_until
+// status paused, or a tripped circuit breaker), snoozed, scheduled (a schedule:* label, a defer_until
 // still ahead, a pending timer, an active watch), blocked (status blocked or
 // an open blocker), blocking open work, a parent with open children, being
 // worked (in_progress, a live worker, rolling-out, an open PR on its
@@ -298,6 +298,9 @@ type BacklogEnv struct {
 	holds   func() (map[string]bool, error)
 	timers  func() (map[string]bool, error)
 	watches func() (map[string]bool, error)
+	// breakers are the tasks whose automated steps a tripped circuit
+	// breaker has paused; an expiry is one of those steps.
+	breakers func() (map[string]autonomyBreaker, error)
 	// prs is the ticker's last view of each task's branch PR.
 	prs  func() map[string]PR
 	now  func() time.Time
@@ -356,8 +359,9 @@ func liveBacklogEnv(cfg Config, h Herdr) BacklogEnv {
 			}
 			return out, nil
 		},
-		prs: func() map[string]PR { return loadState().PRs },
-		now: time.Now,
+		breakers: loadBreakers,
+		prs:      func() map[string]PR { return loadState().PRs },
+		now:      time.Now,
 	}
 }
 
@@ -435,6 +439,7 @@ type backlogView struct {
 	holds    map[string]bool
 	timers   map[string]bool
 	watches  map[string]bool
+	breakers map[string]autonomyBreaker
 	prs      map[string]PR
 }
 
@@ -481,6 +486,11 @@ func newBacklogView(cfg BacklogConfig, env BacklogEnv, tasks []Task, agents map[
 	if v.watches, err = read("watches", env.watches); err != nil {
 		return v, err
 	}
+	if env.breakers != nil {
+		if v.breakers, err = env.breakers(); err != nil {
+			return v, fmt.Errorf("circuit breakers: %w", err)
+		}
+	}
 	if env.prs != nil {
 		v.prs = env.prs()
 	}
@@ -517,6 +527,9 @@ func (v backlogView) keep(b Task) string {
 	}
 	if v.holds[b.ID] {
 		return "held"
+	}
+	if br, ok := v.breakers[b.ID]; ok {
+		return "held: paused by a circuit breaker (" + br.Reason + ")"
 	}
 	if e, ok := v.snoozes.activeFor(b, v.now); ok {
 		return "snoozed until " + e.Until.Local().Format("Jan 2")

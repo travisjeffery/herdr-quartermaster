@@ -25,7 +25,7 @@ A task goes on notice `warn_before` before its expiry. A touch while it is on no
 
 | Held | How |
 |---|---|
-| Held | a `HOLD` job (`quartermaster job submit -- HOLD <task>`), a `hold` label or any label in `keep_labels`, or status `paused` |
+| Held | a `HOLD` job (`quartermaster job submit -- HOLD <task>`), a `hold` label or any label in `keep_labels`, status `paused`, or a tripped circuit breaker |
 | Snoozed | an active `quartermaster snooze` |
 | Scheduled | a `schedule:*` label, a `defer_until` still in the future, a pending `quartermaster timer`, or an active `quartermaster watch` |
 | Blocked | status `blocked`, or an open task it depends on |
@@ -72,6 +72,6 @@ Config load refuses an unknown key, an `expire_after` under 7 days, a `warn_befo
 
 The ticker runs a pass every hour. Expiry closes come from the ticker and go straight to the task store: an expiry finishes no work, so no verifier has anything to check, and a reopen undoes it. The close reason starts with `expired: `. The store records it as a `Closed: expired: …` note that names the reopen command. Expiries leave no `AUTO:` note, so they don't each get a line in the digest.
 
-Every expiry, failed close and notice batch is journaled under kind `backlog`. A pass expires nothing when the worker list is incomplete, or when holds, timers or watches can't be read. A close that fails leaves the task on notice, and the next pass tries again.
+Every expiry, failed close and notice batch is journaled under kind `backlog`. A pass expires nothing when the worker list is incomplete, or when holds, timers, watches or circuit breakers can't be read. A close that fails leaves the task on notice, and the next pass tries again.
 
 State lives in `backlog.json` in the state directory, written under `backlog.lock`. It holds when each task went on notice, the touch the notice started from, and the last pass.
