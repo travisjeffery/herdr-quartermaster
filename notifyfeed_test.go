@@ -939,7 +939,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("GET /events status = %d: %s", rec1.Code, rec1.Body.String())
 	}
-	if rec1.Body.String() != wantFixture {
+	if !compatOldEqual(rec1.Body.Bytes(), []byte(wantFixture)) {
 		t.Fatalf("GET /events mismatch:\ngot:\n%s\nwant:\n%s", rec1.Body.String(), wantFixture)
 	}
 
@@ -952,7 +952,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("GET /events projected from log status = %d: %s", rec2.Code, rec2.Body.String())
 	}
-	if rec2.Body.String() != wantFixture {
+	if !compatOldEqual(rec2.Body.Bytes(), []byte(wantFixture)) {
 		t.Fatalf("GET /events projected from log mismatch:\ngot:\n%s\nwant:\n%s", rec2.Body.String(), wantFixture)
 	}
 

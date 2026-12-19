@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // MCP 2026-07-28 stdio-only adapter with model-independent functional role
@@ -254,7 +255,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		return mcpProfile{}, fmt.Errorf("mcp: %s environment is permanently forbidden from MCP stdio", mcpEnvVerifier)
 	}
 	envRole := strings.TrimSpace(getenv("QUARTERMASTER_ROLE"))
-	envTask := strings.TrimSpace(getenv(compatEnvTask))
+	envTask := workerTaskEnv(getenv)
 	envLayerPrimary := strings.TrimSpace(getenv(layerEnv))
 	envLayerLegacy := strings.TrimSpace(getenv(layerEnvLegacy))
 	envActor := strings.TrimSpace(getenv(compatEnvTasksActor))
@@ -287,7 +288,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s requires %s=%s", mcpProfileCoordinator, layerEnv, layerExec)
 		}
 		if envTask != "" {
-			return mcpProfile{}, fmt.Errorf("mcp: --profile %s cannot run with QUARTERMASTER_BEAD set", mcpProfileCoordinator)
+			return mcpProfile{}, fmt.Errorf("mcp: --profile %s cannot run with QUARTERMASTER_TASK set", mcpProfileCoordinator)
 		}
 		if envRole != "" && envRole != mcpProfileCoordinator {
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s conflicts with QUARTERMASTER_ROLE=%q", mcpProfileCoordinator, envRole)
@@ -307,7 +308,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s requires %s=%s", mcpProfileDesk, layerEnv, layerDesk)
 		}
 		if envTask != "" {
-			return mcpProfile{}, fmt.Errorf("mcp: --profile %s cannot run with QUARTERMASTER_BEAD set", mcpProfileDesk)
+			return mcpProfile{}, fmt.Errorf("mcp: --profile %s cannot run with QUARTERMASTER_TASK set", mcpProfileDesk)
 		}
 		if envRole != "" && envRole != mcpProfileDesk {
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s conflicts with QUARTERMASTER_ROLE=%q", mcpProfileDesk, envRole)
@@ -332,7 +333,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		return mcpProfile{}, fmt.Errorf("mcp: worker profile %q cannot run under %s=%q", profileName, layerEnv, envLayer)
 	}
 	if envTask == "" || !taskName.MatchString(envTask) {
-		return mcpProfile{}, fmt.Errorf("mcp: worker profile %q requires a valid QUARTERMASTER_BEAD", profileName)
+		return mcpProfile{}, fmt.Errorf("mcp: worker profile %q requires a valid QUARTERMASTER_TASK", profileName)
 	}
 	if profileName == roleImplementer {
 		if envRole != "" && envRole != roleImplementer {
@@ -1169,7 +1170,13 @@ func parseMCPToolCallParams(params map[string]json.RawMessage) (string, json.Raw
 		if !isJSONObjectRaw(raw) {
 			return "", nil, nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "arguments must be a JSON object"}
 		}
-		argsRaw = raw
+		// A task under its new name reads as the old key, the new value
+		// winning, before any closed-schema check sees the arguments
+		// (issue 434, B1). The schemas are closed, so the only task keys
+		// that can appear at any depth are the tools' own.
+		argsRaw = compatjson.PreferNewNamed(raw,
+			compatjson.Pair{Old: compatTaskKey, New: taskKey},
+			compatjson.Pair{Old: compatTasksKey, New: tasksKey})
 	}
 
 	var argKeys map[string]json.RawMessage
@@ -4578,8 +4585,38 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 	out := make([]mcpToolDef, 0, len(p.AllowedTools))
 	for _, name := range p.AllowedTools {
 		if def, ok := catalog[name]; ok {
+			addTaskNamesToSchema(def.InputSchema)
 			out = append(out, def)
 		}
 	}
 	return out
+}
+
+// addTaskNamesToSchema gives every task property in a closed MCP schema its
+// new name beside the old one, and takes the old name out of required: the
+// server accepts either and still refuses a call that names no task, so a
+// client that validates against the schema may send only the new name.
+func addTaskNamesToSchema(schema map[string]any) {
+	if props, ok := schema["properties"].(map[string]any); ok {
+		for _, p := range []compatjson.Pair{{Old: compatTaskKey, New: taskKey}, {Old: compatTasksKey, New: tasksKey}} {
+			if v, ok := props[p.Old]; ok {
+				if _, have := props[p.New]; !have {
+					props[p.New] = v
+				}
+			}
+		}
+		for _, v := range props {
+			if m, ok := v.(map[string]any); ok {
+				addTaskNamesToSchema(m)
+			}
+		}
+	}
+	if items, ok := schema["items"].(map[string]any); ok {
+		addTaskNamesToSchema(items)
+	}
+	if req, ok := schema["required"].([]string); ok {
+		schema["required"] = slices.DeleteFunc(slices.Clone(req), func(k string) bool {
+			return k == compatTaskKey || k == compatTasksKey
+		})
+	}
 }

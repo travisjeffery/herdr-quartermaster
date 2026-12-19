@@ -10,7 +10,7 @@ sees them only as Plan A/B/C. You (the coordinator) run it with ordinary task
 and dispatch commands; nothing in quartermaster tracks council state.
 
 The desk never dispatches. From the desk, hand the whole council to the
-coordinator: `quartermaster desk ask "council: <question>" [--bead <target>]`.
+coordinator: `quartermaster desk ask "council: <question>" [--task <target>]`.
 
 ## 1. Frame
 

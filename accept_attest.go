@@ -312,8 +312,8 @@ func attestedClose(cfg Config, env closeEnv, getenv func(string) string, id, rea
 	case strings.TrimSpace(by) != attestingActor:
 		return refuse("--by %s: only the coordinator attests a close; a worker's close runs the verifier", by)
 	}
-	if worker := strings.TrimSpace(getenv(compatEnvTask)); worker != "" {
-		return refuse("this is worker %s's environment (QUARTERMASTER_BEAD); a worker cannot attest a close", worker)
+	if worker := workerTaskEnv(getenv); worker != "" {
+		return refuse("this is worker %s's environment (QUARTERMASTER_TASK); a worker cannot attest a close", worker)
 	}
 	a, err := parseAttestation(data)
 	if err != nil {

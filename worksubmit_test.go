@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 func setupWorkWriteTestState(t *testing.T) string {
@@ -1450,7 +1452,9 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 
 	decodeStrict := func(raw []byte, dst any) {
 		t.Helper()
-		dec := json.NewDecoder(bytes.NewReader(raw))
+		// A prior binary ignores the new names step B1 writes beside the
+		// old ones; everything else must be exactly its schema.
+		dec := json.NewDecoder(bytes.NewReader(compatjson.OldView(raw)))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(dst); err != nil {
 			t.Fatalf("prior-binary strict decode failed for %s: %v", string(raw), err)

@@ -72,7 +72,7 @@ func assertJSONMatchesGolden(t *testing.T, got any, goldenPath string) {
 	if err != nil {
 		t.Fatalf("read golden %s: %v", goldenPath, err)
 	}
-	if !bytes.Equal(gotBytes, wantBytes) {
+	if !compatOldEqual(gotBytes, wantBytes) {
 		t.Fatalf("JSON mismatch vs %s\n--- got ---\n%s\n--- want ---\n%s", goldenPath, gotBytes, wantBytes)
 	}
 }

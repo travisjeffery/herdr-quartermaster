@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 	"golang.org/x/term"
 )
 
@@ -68,7 +69,7 @@ func (e coordCmdEnv) actor(by string) qmpActor {
 	return qmpLocalActor(e.Cfg, e.getenv, by, qmpViaCLI, e.TTY)
 }
 
-// coordTask is the task a signal or lease step acts for: --bead, or the
+// coordTask is the task a signal or lease step acts for: --task, or the
 // worker's own task. A worker acts only for its own task, and so does a
 // worker's process that claims to be the operator (--by human): the task
 // its launcher set is what it is, whatever it says. action says what the
@@ -79,7 +80,7 @@ func (e coordCmdEnv) coordTask(flagTask string, a qmpActor, action string) (stri
 	case a.Kind == qmpKindWorker:
 		own = a.Task
 	case a.Kind == qmpKindOperator && a.Attestation.Layer == "":
-		own = strings.TrimSpace(e.getenv(compatEnvTask))
+		own = workerTaskEnv(e.getenv)
 	}
 	task := strings.TrimSpace(flagTask)
 	if task == "" {
@@ -87,7 +88,7 @@ func (e coordCmdEnv) coordTask(flagTask string, a qmpActor, action string) (stri
 	}
 	if task == "" {
 		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
-			"name the task to %s for with --bead <task> (a worker's own task is the default)", action)
+			"name the task to %s for with --task <task> (a worker's own task is the default)", action)
 	}
 	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return "", err
@@ -177,13 +178,13 @@ func splitValues(raw []string) ([]string, error) {
 }
 
 const signalUsage = `usage:
-  quartermaster signal emit <name> <value> [--bead B] [--evidence URL|commit:SHA]... [--note TEXT] [--key K] [--json]
+  quartermaster signal emit <name> <value> [--task B] [--evidence URL|commit:SHA]... [--note TEXT] [--key K] [--json]
   quartermaster signal get <task>/<name> [--history] [--json]
-  quartermaster signal list [--bead B] [--json]
-  quartermaster signal wait <task>/<name> [--value V[,V...]] [--bead B] [--expires D] [--json]
+  quartermaster signal list [--task B] [--json]
+  quartermaster signal wait <task>/<name> [--value V[,V...]] [--task B] [--expires D] [--json]
 
 A signal is a named fact on a task ("task-11/deploy is verified"), set by
-that task's worker: --bead defaults to $QUARTERMASTER_BEAD, and a worker
+that task's worker: --task defaults to $QUARTERMASTER_TASK, and a worker
 emits only for its own task. Its latest value wins; its history is kept.
 Names and values are lowercase words ([a-z][a-z0-9_.-]*).
 
@@ -221,16 +222,39 @@ type signalOut struct {
 	Deduped bool `json:"deduped,omitempty"`
 }
 
+// signalOutExtra is what signalOut adds to signalRecord.
+type signalOutExtra struct {
+	Deduped bool `json:"deduped,omitempty"`
+}
+
+// MarshalJSON writes the record's members, then deduped: the record's own
+// MarshalJSON would otherwise hide deduped.
+func (v signalOut) MarshalJSON() ([]byte, error) {
+	return compatjson.Merge(v.signalRecord, signalOutExtra{v.Deduped})
+}
+
+func (v *signalOut) UnmarshalJSON(data []byte) error {
+	var extra signalOutExtra
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, &v.signalRecord); err != nil {
+		return err
+	}
+	v.Deduped = extra.Deduped
+	return nil
+}
+
 func signalEmitCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("signal emit")
-	task := f.String(compatTaskKey, "", "the task the signal is on (default $QUARTERMASTER_BEAD)")
+	task := taskFlag(f.FlagSet, "the task the signal is on (default $QUARTERMASTER_TASK)")
 	var evidence stringSliceFlag
 	f.Var(&evidence, "evidence", "an http(s) URL or commit:<sha> a reader can check (repeatable)")
 	note := f.String("note", "", "one line of English for a reader")
 	key := f.String("key", "", "idempotency key")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 2 {
-		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal emit <name> <value> [--bead B] [--evidence URL]... [--note T] [--key K]")
+		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal emit <name> <value> [--task B] [--evidence URL]... [--note T] [--key K]")
 	}
 	if err != nil {
 		return coordFail(e, args, f.json, err)
@@ -315,10 +339,10 @@ func signalGetCmd(e coordCmdEnv, args []string) error {
 
 func signalListCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("signal list")
-	task := f.String(compatTaskKey, "", "only this task's signals")
+	task := taskFlag(f.FlagSet, "only this task's signals")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 0 {
-		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal list [--bead B] [--json]")
+		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal list [--task B] [--json]")
 	}
 	if err == nil && *task != "" {
 		err = checkCoordTask(compatTaskKey, *task)
@@ -365,11 +389,11 @@ func signalWaitCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("signal wait")
 	var rawValues stringSliceFlag
 	f.Var(&rawValues, "value", "a value to wait for (repeatable, or comma-separated); any value when absent")
-	waiterFlag := f.String(compatTaskKey, "", "the task whose worker is woken (default $QUARTERMASTER_BEAD)")
+	waiterFlag := taskFlag(f.FlagSet, "the task whose worker is woken (default $QUARTERMASTER_TASK)")
 	expires := f.String("expires", "", "give up waiting after this long (e.g. 4h, 2d)")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
-		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal wait <task>/<name> [--value V[,V]] [--bead B] [--expires D]")
+		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal wait <task>/<name> [--value V[,V]] [--task B] [--expires D]")
 	}
 	var task, name string
 	if err == nil {

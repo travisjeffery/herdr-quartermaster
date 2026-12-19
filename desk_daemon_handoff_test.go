@@ -277,7 +277,7 @@ func TestDeskGuideEndTurnAtHandoff(t *testing.T) {
 	cfg.Desk = DeskConfig{Daemon: true} // on by default with the daemon
 	g := deskGuide(cfg)
 	for _, want := range []string{
-		"quartermaster desk ask \"<goal>\" [--bead <id>] [--key <k>]`, tell the operator, and end your turn; never wait or poll.",
+		"quartermaster desk ask \"<goal>\" [--task <id>] [--key <k>]`, tell the operator, and end your turn; never wait or poll.",
 		"`" + deskHandoffResultTag + "` turn with the request; answer that. It prints the result",
 		"quartermaster desk ack <delegation-id>",
 	} {

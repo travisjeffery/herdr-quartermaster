@@ -1,8 +1,10 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Shared sentinel errors across store backends so callers can branch using
@@ -41,6 +43,20 @@ type CodedError struct {
 	Retryable bool           `json:"retryable"`
 	Details   map[string]any `json:"details,omitempty"`
 	Err       error          `json:"-"`
+}
+
+// MarshalJSON writes details with each renamed key under both names.
+func (e CodedError) MarshalJSON() ([]byte, error) {
+	type plain CodedError
+	p := plain(e)
+	if p.Details != nil {
+		d := make(map[string]any, len(p.Details)+2)
+		for k, v := range p.Details {
+			d[k] = v
+		}
+		p.Details = compatjson.AddNewToMap(d)
+	}
+	return json.Marshal(p)
 }
 
 func (e *CodedError) Error() string {

@@ -268,15 +268,10 @@ func snoozeCmd(_ Config, env snoozeEnv, args []string, out io.Writer) error {
 			return errors.New("usage: quartermaster snooze <task> <duration> [--reason R] | quartermaster snooze <task> --clear")
 		}
 		st := loadSnoozeState()
-		type row struct {
-			Task   string    `json:"bead"` // compat: phase B (#434)
-			Until  time.Time `json:"until"`
-			Reason string    `json:"reason,omitempty"`
-		}
-		rows := make([]row, 0, len(st.Tasks))
+		rows := make([]snoozeRow, 0, len(st.Tasks))
 		for id, e := range st.Tasks {
 			if now.Before(e.Until) {
-				rows = append(rows, row{Task: id, Until: e.Until, Reason: e.Reason})
+				rows = append(rows, snoozeRow{Task: id, Until: e.Until, Reason: e.Reason})
 			}
 		}
 		sort.Slice(rows, func(i, j int) bool {
@@ -518,4 +513,11 @@ func init() {
 	registerCommand(registeredCommand{Name: "snooze", documented: true, Run: func(env commandEnv, args []string) error {
 		return snoozeCmd(env.Cfg, liveSnoozeEnv(env.Cfg), args, env.Stdout)
 	}})
+}
+
+// snoozeRow is one unexpired snooze as `snooze` lists it.
+type snoozeRow struct {
+	Task   string    `json:"bead"` // compat: phase B (#434)
+	Until  time.Time `json:"until"`
+	Reason string    `json:"reason,omitempty"`
 }

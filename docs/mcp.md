@@ -66,11 +66,11 @@ launcher environment at startup and on every `tools/call`:
 
 | `--profile` | Required launcher environment | Scope | Tools exposed (`tools/list`) |
 | --- | --- | --- | --- |
-| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only (read-only) | `qm_query`, `qm_events_poll`, `qm_ask`, `qm_milestone`, `qm_report_friction` |
-| `implementer` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE` unset or `"implementer"` (no layer env) | Assigned task only | Read-only worker set above + own-task `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` |
-| `rollout`, `autoresearch`, or custom mutating `[roles.<name>]` | `QUARTERMASTER_BEAD=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only | Same mutating worker tool set above (own task only) |
-| `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_BEAD` | Fleet coordination | Fleet-scoped `qm_query`, `qm_events_poll` + `qm_ask`, `qm_report_friction`, `qm_run_cancel` (non-operator queued runs), `qm_run_reply`, `qm_tell`, `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` (no `qm_run_submit`, no `qm_milestone`) |
-| `desk` | `QUARTERMASTER_LAYER=desk`, no `QUARTERMASTER_BEAD` | Fleet read + own run submit/cancel | Fleet-scoped `qm_query`, `qm_events_poll` + `qm_report_friction`, `qm_run_submit` (bounded `goal` + single-target `STATUS`) + `qm_run_cancel` (own queued runs only) |
+| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only (read-only) | `qm_query`, `qm_events_poll`, `qm_ask`, `qm_milestone`, `qm_report_friction` |
+| `implementer` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE` unset or `"implementer"` (no layer env) | Assigned task only | Read-only worker set above + own-task `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` |
+| `rollout`, `autoresearch`, or custom mutating `[roles.<name>]` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only | Same mutating worker tool set above (own task only) |
+| `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_TASK` | Fleet coordination | Fleet-scoped `qm_query`, `qm_events_poll` + `qm_ask`, `qm_report_friction`, `qm_run_cancel` (non-operator queued runs), `qm_run_reply`, `qm_tell`, `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` (no `qm_run_submit`, no `qm_milestone`) |
+| `desk` | `QUARTERMASTER_LAYER=desk`, no `QUARTERMASTER_TASK` | Fleet read + own run submit/cancel | Fleet-scoped `qm_query`, `qm_events_poll` + `qm_report_friction`, `qm_run_submit` (bounded `goal` + single-target `STATUS`) + `qm_run_cancel` (own queued runs only) |
 | `verifier`, `inbox-runner` | **Forbidden** | None | **Fails startup closed** (even if listed in `[roles.<name>]` or when `QUARTERMASTER_INBOX_RUNNER` / `QUARTERMASTER_VERIFIER` is set) |
 
 Built-in `investigator` and `reviewer` remain strictly read-only even if a
@@ -97,15 +97,15 @@ permitted profile: **`qm_query`** for snapshot/entity state lookups and
     - Single run (`run_id`): accepts **canonical `run_id` only**
       (`run-g-<12hex>`, `run-v-<64hex>`, or reserved `run-a-<32hex>`). Bare
       legacy IDs (`dlg-*`, 64-hex) and short prefixes fail with
-      `invalid_request` before consulting any store; list filters (`bead`,
+      `invalid_request` before consulting any store; list filters (`task`,
       `state`, `run_kind`, `active`, `limit`) are rejected when `run_id` is
       present. Cross-task lookups by a worker return uniform `not_found`
       indistinguishable from non-existent runs and journal `SCOPE_DENIED`
       internally.
-    - Run list (`bead`, `state`, `run_kind`, `active`, `limit`): lists runs
+    - Run list (`task`, `state`, `run_kind`, `active`, `limit`): lists runs
       across goal and verb stores under agent redaction. Workers are scoped to
-      their own task (foreign `bead` filters fail with `not_authorized`).
-  - **`kind: "decision"` (`bead` required on fleet profiles; defaults to own
+      their own task (foreign `task` filters fail with `not_authorized`).
+  - **`kind: "decision"` (`task` required on fleet profiles; defaults to own
     task on workers):** read-only view of an open `needs_me` question card (or
     `legacy_note_unverified` note fallback). Fails closed with `unavailable` if
     task liveness cannot be verified, marks orphaned or answered/closed cards as
@@ -113,18 +113,18 @@ permitted profile: **`qm_query`** for snapshot/entity state lookups and
     non-secret `/inbox` `review_url` when open and `[tap]` is enabled (never a
     `/tap/<token>` URL), and never mints confirmation nonces. Cross-task worker
     lookups return uniform `not_found`.
-  - **`kind: "obligation"` (optional `bead`):** read-only projection of pending
+  - **`kind: "obligation"` (optional `task`):** read-only projection of pending
     `RUN:` human command obligations returning SHA-256 `command_digest` hashes
     only (never raw command strings). Worker cross-task filters fail with
     `not_authorized`.
   - **`kind: "signal"` (single signal when `signal`, `name`, or `history` is
     set; signal list otherwise):**
     - Single signal (`signal` as `<task>/<name>`, or `name` with optional/fleet-required
-      `bead`, plus optional `history: true`; `signal` cannot combine with
-      `bead` or `name`): returns the latest value (and optional history) with
+      `task`, plus optional `history: true`; `signal` cannot combine with
+      `task` or `name`): returns the latest value (and optional history) with
       agent redaction and uniform `not_found` for cross-task worker lookups.
-    - Signal list (optional `bead`): lists latest signals within caller scope
-      (foreign `bead` filters on workers fail with `not_authorized`).
+    - Signal list (optional `task`): lists latest signals within caller scope
+      (foreign `task` filters on workers fail with `not_authorized`).
   - **`kind: "lease"` (optional `resource`):** inspects a single step-scoped
     resource lease when `resource` is supplied (empty `resource` fails with
     `invalid_request` rather than falling back to a list), or lists active
@@ -156,11 +156,11 @@ revocation checks, and returns byte-for-byte identical `qmp/1` payloads:
 | Legacy alias (unadvertised) | Canonical `qm_query` call |
 | --- | --- |
 | `qm_run_get` (`run_id`) | `qm_query` with `kind: "run", run_id` |
-| `qm_run_list` (`bead`, `state`, `kind`, `active`, `limit`) | `qm_query` with `kind: "run", task, state, run_kind, active, limit` |
-| `qm_decision_get` (`bead`) | `qm_query` with `kind: "decision", task` |
-| `qm_obligation_list` (`bead`) | `qm_query` with `kind: "obligation", task` |
-| `qm_signal_get` (`signal` / `bead`+`name`, `history`) | `qm_query` with `kind: "signal", signal` or `bead`+`name`, `history` |
-| `qm_signal_list` (`bead`) | `qm_query` with `kind: "signal", task` |
+| `qm_run_list` (`task`, `state`, `kind`, `active`, `limit`) | `qm_query` with `kind: "run", task, state, run_kind, active, limit` |
+| `qm_decision_get` (`task`) | `qm_query` with `kind: "decision", task` |
+| `qm_obligation_list` (`task`) | `qm_query` with `kind: "obligation", task` |
+| `qm_signal_get` (`signal` / `task`+`name`, `history`) | `qm_query` with `kind: "signal", signal` or `task`+`name`, `history` |
+| `qm_signal_list` (`task`) | `qm_query` with `kind: "signal", task` |
 | `qm_lease_show` (`resource`) | `qm_query` with `kind: "lease", resource` |
 
 ### Narrow authority and provenance tools (intentionally separate)
@@ -198,8 +198,8 @@ mutating tool:
 - **`qm_report_friction`** (worker, `coordinator`, and `desk` profiles):
   appends a non-blocking, secret-scrubbed friction record (`category` in
   `env`/`tooling`/`harness`/`docs`/`ci`/`other`, required `summary`, optional
-  `detail`, `tool`, and `bead`) with `0600` permissions and bounded lengths to
-  `<state dir>/friction.jsonl` for the distill skill to review. Worker profiles default `bead` to their assigned task and reject
+  `detail`, `tool`, and `task`) with `0600` permissions and bounded lengths to
+  `<state dir>/friction.jsonl` for the distill skill to review. Worker profiles default `task` to their assigned task and reject
   cross-task reports with `not_authorized` (journaling `SCOPE_DENIED`); `role`
   is always derived from the profile, never caller-supplied. Pure-secret
   summaries fail with `invalid_request` without writing to disk.
@@ -239,12 +239,12 @@ mutating tool:
   `worker_working`, and responses scrub `/tap/` and credentialed URLs without
   exposing internal key hashes or foreign IDs.
 - **`qm_signal_emit`** (mutating workers own task only; `coordinator` with
-  explicit `bead`): records an `asserted` coordination signal with optional
+  explicit `task`): records an `asserted` coordination signal with optional
   safe evidence URLs / `commit:<sha>` and optional principal-scoped
   `idempotency_key`. Cross-task worker emits fail with `not_authorized` and
   journal `SCOPE_DENIED`.
 - **`qm_lease_acquire` / `qm_lease_renew` / `qm_lease_release`** (mutating
-  workers own task only; `coordinator` with explicit `bead`): manages advisory
+  workers own task only; `coordinator` with explicit `task`): manages advisory
   step-scoped resource leases with monotonically rising fencing tokens and
   optional principal-scoped `idempotency_key` on acquire. Contended
   `lease_held` errors strip foreign task free-text `purpose` for worker
@@ -265,7 +265,7 @@ mutating tool:
 - **Read-only worker roles stay strictly read-only:** `investigator`,
   `reviewer`, and read-only custom roles never receive `qm_signal_emit`,
   `qm_lease_*`, `qm_run_submit`, `qm_run_cancel`, `qm_run_reply`, or `qm_tell`.
-- **Same-UID caveat:** launcher environment variables (`QUARTERMASTER_BEAD`,
+- **Same-UID caveat:** launcher environment variables (`QUARTERMASTER_TASK`,
   `QUARTERMASTER_ROLE`, `QUARTERMASTER_LAYER`) provide bounded attribution and
   guardrails on a single Unix user account, not cryptographic isolation between
   same-UID processes.

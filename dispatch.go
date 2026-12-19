@@ -2047,7 +2047,7 @@ func delegationOutcomeLine(d Delegation) string {
 
 // coordinatorAskUsage is ask's usage under cli, coordinatorCLI or deskCLI.
 func coordinatorAskUsage(cli string) string {
-	return fmt.Sprintf(`usage: quartermaster %s ask "<goal>" [--bead <id>] [--key <k>] [--wait[=D]] [--json]`, cli)
+	return fmt.Sprintf(`usage: quartermaster %s ask "<goal>" [--task <id>] [--key <k>] [--wait[=D]] [--json]`, cli)
 }
 
 // coordinatorAskCmd is `quartermaster coordinator ask`, and `desk ask` when
@@ -2058,7 +2058,7 @@ func coordinatorAskUsage(cli string) string {
 func coordinatorAskCmd(cfg Config, env coordinatorCLIEnv, cli string, args []string, out io.Writer) error {
 	start := time.Now()
 	fs := flag.NewFlagSet(cli+" ask", flag.ContinueOnError)
-	task := fs.String(compatTaskKey, "", "the task the delegation is about")
+	task := taskFlag(fs, "the task the delegation is about")
 	key := fs.String("key", "", "idempotency key: asking again with it returns the same delegation")
 	var wait waitFlag
 	fs.Var(&wait, "wait", fmt.Sprintf("block until the delegation parks or finishes, for D (default %s); exit 0 done, 3 blocked, 4 needs_tj, 5 canceled, 6 timeout, 7 parked", delegationWaitDefault))
@@ -2148,7 +2148,7 @@ func writeJSONLine(out io.Writer, v any) error {
 	return err
 }
 
-const coordinatorReplyUsage = `usage: quartermaster coordinator reply <delegation-id> --status parked|done|blocked|needs_tj|canceled --summary "..." [--beads b1,b2] [--error E] [--by WHO] [--json]
+const coordinatorReplyUsage = `usage: quartermaster coordinator reply <delegation-id> --status parked|done|blocked|needs_tj|canceled --summary "..." [--tasks b1,b2] [--error E] [--by WHO] [--json]
        quartermaster coordinator reply <delegation-id> --result -|<file> [--status done|blocked|needs_tj] [--by WHO] [--json]
        quartermaster coordinator reply <delegation-id> --amend --result -|<file> [--by WHO] [--json]`
 
@@ -2168,7 +2168,7 @@ func coordinatorReplyCmd(cfg Config, env coordinatorCLIEnv, args []string, out i
 	fs := flag.NewFlagSet("coordinator reply", flag.ContinueOnError)
 	status := fs.String("status", "", "parked, done, blocked, needs_tj or canceled")
 	summary := fs.String("summary", "", "what happened, why it is blocked, or the one question for the operator")
-	tasksFlag := fs.String(compatTasksKey, "", "comma-separated tasks the work touched")
+	tasksFlag := tasksFlag(fs, "comma-separated tasks the work touched")
 	errText := fs.String("error", "", "what failed, for blocked")
 	by := fs.String("by", "coordinator", "who replies")
 	jsonOut := fs.Bool("json", false, "emit JSON")
@@ -2347,7 +2347,7 @@ func coordinatorReplyResultCmd(cfg Config, env coordinatorCLIEnv, id string, a r
 // fields, which belong inside it, --amend without it, and a --status that
 // carries no result.
 func replyResultFlags(a replyResultArgs, st string) error {
-	for _, f := range []string{"summary", compatTasksKey, "error"} {
+	for _, f := range []string{"summary", tasksKey, compatTasksKey, "error"} {
 		if a.set[f] {
 			return runResultInvalid(f, "--%s goes inside --result as %q, not beside it", f, f)
 		}

@@ -15,14 +15,14 @@ func init() {
 }
 
 const leaseUsage = `usage:
-  quartermaster lease acquire <resource> [--bead B] [--ttl 30m] [--purpose TEXT] [--wait] [--key K] [--json]
-  quartermaster lease renew <lse-id> [--bead B] [--ttl D] [--json]
-  quartermaster lease release <lse-id> [--bead B] [--json]
+  quartermaster lease acquire <resource> [--task B] [--ttl 30m] [--purpose TEXT] [--wait] [--key K] [--json]
+  quartermaster lease renew <lse-id> [--task B] [--ttl D] [--json]
+  quartermaster lease release <lse-id> [--task B] [--json]
   quartermaster lease show [<resource>] [--json]
 
 A lease holds a shared resource (iac:<stack>, deploy:<service>,
 ci:<workflow>) for one step of a task's work: take it before the step, give
-it back after. --bead defaults to $QUARTERMASTER_BEAD; a worker holds,
+it back after. --task defaults to $QUARTERMASTER_TASK; a worker holds,
 renews and releases only for its own task. While another task holds the
 resource, acquire exits 12 (lease_held) naming the holder and its expiry;
 with --wait it also registers a watch that wakes B's worker once, at rest,
@@ -74,14 +74,14 @@ func leaseTTLFlag(raw string) (time.Duration, error) {
 
 func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("lease acquire")
-	task := f.String(compatTaskKey, "", "the task that holds it (default $QUARTERMASTER_BEAD)")
+	task := taskFlag(f.FlagSet, "the task that holds it (default $QUARTERMASTER_TASK)")
 	ttlRaw := f.String("ttl", leaseTTLDefault.String(), "how long it holds before it expires (1m to 24h)")
 	purpose := f.String("purpose", "", "one line of English: the step it is held for")
 	wait := f.Bool("wait", false, "while it is held, also wake this task's worker once when it is free")
 	key := f.String("key", "", "idempotency key")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
-		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster lease acquire <resource> [--bead B] [--ttl 30m] [--purpose P] [--wait] [--key K]")
+		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster lease acquire <resource> [--task B] [--ttl 30m] [--purpose P] [--wait] [--key K]")
 	}
 	var ttl time.Duration
 	if err == nil {
@@ -131,10 +131,10 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 	var line string
 	switch res.Outcome {
 	case "already_held":
-		line = fmt.Sprintf("%s already holds %s: %s, fencing %d, until %s; extend it with `quartermaster lease renew %s --bead %s`",
+		line = fmt.Sprintf("%s already holds %s: %s, fencing %d, until %s; extend it with `quartermaster lease renew %s --task %s`",
 			res.Holder.Task, res.Resource, res.ID, res.Fencing, res.ExpiresAt.UTC().Format(time.RFC3339), res.ID, res.Holder.Task)
 	default:
-		line = fmt.Sprintf("acquired %s for %s: %s, fencing %d, until %s; give it back with `quartermaster lease release %s --bead %s`",
+		line = fmt.Sprintf("acquired %s for %s: %s, fencing %d, until %s; give it back with `quartermaster lease release %s --task %s`",
 			res.Resource, res.Holder.Task, res.ID, res.Fencing, res.ExpiresAt.UTC().Format(time.RFC3339), res.ID, res.Holder.Task)
 	}
 	if res.Deduped {
@@ -150,11 +150,11 @@ func leaseAcquireCmd(e coordCmdEnv, args []string) error {
 
 func leaseRenewCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("lease renew")
-	task := f.String(compatTaskKey, "", "the task that holds it (default $QUARTERMASTER_BEAD)")
+	task := taskFlag(f.FlagSet, "the task that holds it (default $QUARTERMASTER_TASK)")
 	ttlRaw := f.String("ttl", "", "hold it this long from now (default: its own TTL)")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
-		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster lease renew <lse-id> [--bead B] [--ttl D]")
+		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster lease renew <lse-id> [--task B] [--ttl D]")
 	}
 	var ttl time.Duration
 	if err == nil {
@@ -182,10 +182,10 @@ func leaseRenewCmd(e coordCmdEnv, args []string) error {
 
 func leaseReleaseCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("lease release")
-	task := f.String(compatTaskKey, "", "the task that holds it (default $QUARTERMASTER_BEAD)")
+	task := taskFlag(f.FlagSet, "the task that holds it (default $QUARTERMASTER_TASK)")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
-		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster lease release <lse-id> [--bead B]")
+		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster lease release <lse-id> [--task B]")
 	}
 	actor := e.actor(*f.by)
 	var holder string

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Typed delegation results: what a finished goal run reports, beside the
@@ -128,6 +129,25 @@ var runResultFields = []string{"outcome", "summary", compatTasksKey, "changes", 
 type runResultRequest struct {
 	V int `json:"v"`
 	RunResult
+}
+
+// UnmarshalJSON reads v as well as the result: RunResult's own unmarshaler,
+// promoted, would skip v.
+func (r *runResultRequest) UnmarshalJSON(data []byte) error {
+	var v struct {
+		V int `json:"v"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	r.V = v.V
+	return json.Unmarshal(data, &r.RunResult)
+}
+
+func (r runResultRequest) MarshalJSON() ([]byte, error) {
+	return compatjson.Merge(struct {
+		V int `json:"v"`
+	}{r.V}, r.RunResult)
 }
 
 func cloneRunResult(r *RunResult) *RunResult {
@@ -338,7 +358,7 @@ func runResultFloors(r RunResult) []runFloorFailure {
 	case DelegationDone:
 		if len(r.Tasks) == 0 && len(r.Changes) == 0 && len(r.Artifacts) == 0 && !r.NothingChanged {
 			out = append(out, runFloorFailure{runFloorDoneNamesWork, compatTasksKey,
-				`a done result names what it touched: its tasks (--beads, or "beads"), "changes" or "artifacts", or says "nothing_changed": true`})
+				`a done result names what it touched: its tasks (--tasks, or "tasks"), "changes" or "artifacts", or says "nothing_changed": true`})
 		}
 	case DelegationBlocked:
 		if strings.TrimSpace(r.Error) == "" {
@@ -442,6 +462,7 @@ func readRunResultInput(arg string, stdin io.Reader) ([]byte, error) {
 // it is dropped from verified; a patch naming verified is refused, since
 // only checkers write it.
 func amendRunResult(base RunResult, patch map[string]json.RawMessage) (RunResult, []string, error) {
+	compatjson.PreferNewInMap(patch, compatjson.PairsOf[RunResult]()...)
 	if _, ok := patch["verified"]; ok {
 		return RunResult{}, nil, qmpErr(qmpInvalidResult, map[string]any{"floor": runFloorVerified, "floors": []string{runFloorVerified}, "field": "verified"},
 			"verified is written only by the ticker and the verifier, never by the replier: leave it out")
@@ -510,6 +531,7 @@ func runResultFieldMap(r RunResult) (map[string]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	b = compatjson.OldView(b) // fields keep their old names here, so a changed-field list does not double
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err

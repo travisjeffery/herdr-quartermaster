@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Structured ask_user and report_milestone cards.
@@ -511,6 +512,7 @@ type questionCardInput struct {
 
 func parseQuestionCardInput(data []byte) (questionCardInput, error) {
 	var in questionCardInput
+	data, _ = compatjson.Normalize(data, &in)
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&in); err != nil {
@@ -755,6 +757,7 @@ type milestoneInput struct {
 
 func parseMilestoneInput(data []byte) (milestoneInput, error) {
 	var in milestoneInput
+	data, _ = compatjson.Normalize(data, &in)
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&in); err != nil {

@@ -300,17 +300,20 @@
         if (!Array.isArray(list)) continue;
         for (const item of list) {
           if (!item || typeof item !== 'object') continue;
-          if (isValidTaskId(item.bead)) {
-            if (upsertKnown(item.bead, { title: item.title, status: item.status })) added = true;
+          const itemTask = item.task ?? item.bead;
+          if (isValidTaskId(itemTask)) {
+            if (upsertKnown(itemTask, { title: item.title, status: item.status })) added = true;
           }
         }
       }
       if (Array.isArray(snap.delegations)) {
         for (const d of snap.delegations) {
           if (!d || typeof d !== 'object') continue;
-          if (isValidTaskId(d.bead) && upsertKnown(d.bead, null)) added = true;
-          if (Array.isArray(d.beads)) {
-            for (const bid of d.beads) {
+          const dTask = d.task ?? d.bead;
+          if (isValidTaskId(dTask) && upsertKnown(dTask, null)) added = true;
+          const dTasks = d.tasks ?? d.beads;
+          if (Array.isArray(dTasks)) {
+            for (const bid of dTasks) {
               if (isValidTaskId(bid) && upsertKnown(bid, null)) added = true;
             }
           }
@@ -318,13 +321,14 @@
       }
       if (Array.isArray(snap.handoff_results)) {
         for (const hr of snap.handoff_results) {
-          if (hr && isValidTaskId(hr.bead) && upsertKnown(hr.bead, null)) added = true;
+          { const hrTask = hr?.task ?? hr?.bead; if (hr && isValidTaskId(hrTask) && upsertKnown(hrTask, null)) added = true; }
         }
       }
       if (Array.isArray(snap.proposals)) {
         for (const pr of snap.proposals) {
-          if (pr && Array.isArray(pr.source_beads)) {
-            for (const bid of pr.source_beads) {
+          const prTasks = pr?.source_tasks ?? pr?.source_beads;
+          if (pr && Array.isArray(prTasks)) {
+            for (const bid of prTasks) {
               if (isValidTaskId(bid) && upsertKnown(bid, null)) added = true;
             }
           }

@@ -495,7 +495,7 @@ func TestLeaseTickNoopWithoutLeases(t *testing.T) {
 		}
 	}
 	for name, w := range want {
-		if g, ok := got[name]; !ok || !bytes.Equal(g, w) {
+		if g, ok := got[name]; !ok || !compatOldEqual(g, w) {
 			t.Errorf("%s changed or removed:\n got: %s\nwant: %s", name, g, w)
 		}
 	}

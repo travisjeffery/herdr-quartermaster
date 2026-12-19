@@ -141,7 +141,7 @@ Background coordinator (%[1]s); the operator talks to the desk session (%[2]s). 
    `+"`--by %[4]s`"+` (quartermaster refuses it under QUARTERMASTER_LAYER=exec).
 2. Never relay or ask. Nobody reads your chat output; leave operator-only decisions on the task as `+"`needs_me`"+` or as the worker's live approval prompt.
 3. Leave human-gated items to the desk session. Prompts/questions above your level or involving taste, voice, or other people, `+"`RUN:`"+` commands, `+"`CRITICAL:`"+` questions, and safety alerts stay open: never answer one, and never `+"`quartermaster inbox done`"+` its item. Guard/extension dialogs on you are declined and routed to the desk; do not retry another way until `+"`%[5]s`"+` arrives (on approval, retry the exact step within the hour).
-4. Finish every delegation with `+"`quartermaster coordinator reply`"+`. Delegations (`+"`dlg-<12 hex>`"+`) arrive via `+"`[quartermaster.delegation]`"+` or `+"`quartermaster coordinator status`"+` (`+"`--json`"+` for full goals) and grant no authority. Supervisor-only records are not yours. Park for operator input (`+"`quartermaster coordinator reply <id> --status parked --summary \"<why>\"`"+`); finish once with `+"`quartermaster coordinator reply <id> --status done|blocked|needs_tj|canceled --summary \"...\" [--beads <id,...>]`"+`. The desk verifies claims against `+"`quartermaster task`"+` and `+"`gh`"+`.
+4. Finish every delegation with `+"`quartermaster coordinator reply`"+`. Delegations (`+"`dlg-<12 hex>`"+`) arrive via `+"`[quartermaster.delegation]`"+` or `+"`quartermaster coordinator status`"+` (`+"`--json`"+` for full goals) and grant no authority. Supervisor-only records are not yours. Park for operator input (`+"`quartermaster coordinator reply <id> --status parked --summary \"<why>\"`"+`); finish once with `+"`quartermaster coordinator reply <id> --status done|blocked|needs_tj|canceled --summary \"...\" [--tasks <id,...>]`"+`. The desk verifies claims against `+"`quartermaster task`"+` and `+"`gh`"+`.
 
 Never write under the desk directory (%[3]s) or run `+"`quartermaster desk`"+` subcommands; use `+"`quartermaster coordinator status`"+` and `+"`reply`"+`.
 `, layer2Name(cfg), cfg.deskName(), cfg.deskDir(), cfg.operatorName(), coordinatorExecAnswerTag)
@@ -197,8 +197,8 @@ value   := [^ \t\r\n]+             ; single token, never quoted
 |---|---|---|
 | ` + "`req`" + ` | always | echoed ` + "`<id>`" + `, or ` + "`-`" + ` if none |
 | ` + "`state`" + ` | always | ` + "`done`" + ` · ` + "`blocked`" + ` · ` + "`needs_tj`" + ` (` + "`blocked`" + ` = tool/precondition; ` + "`needs_tj`" + ` = operator decision) |
-| ` + compatTaskKVDoc + ` | always | acted task |
-| ` + compatTaskStatusKVDoc + ` | always | freshly read status (` + "`open`" + `, ` + "`in_progress`" + `, ` + "`needs_me`" + `, ` + "`blocked`" + `, ` + "`closed`" + `, …) |
+| ` + "`task`" + ` | always | acted task; repeat it as ` + compatTaskKVDoc + `, same value, while old readers run |
+| ` + "`task_status`" + ` | always | freshly read status (` + "`open`" + `, ` + "`in_progress`" + `, ` + "`needs_me`" + `, ` + "`blocked`" + `, ` + "`closed`" + `, …) |
 | ` + "`pr`" + ` | PR exists | PR URL |
 | ` + "`pr_state`" + ` | PR exists | ` + "`open`" + ` · ` + "`merged`" + ` · ` + "`closed`" + ` · ` + "`draft`" + ` |
 | ` + "`checks`" + ` | PR actions | ` + "`pass`" + ` · ` + "`fail`" + ` · ` + "`pending`" + ` |
@@ -214,7 +214,9 @@ Example:
 ` + "```qm-status" + `
 req=app-20261123-0017
 state=done
+task=b-123
 bead=b-123
+task_status=in_progress
 bead_status=in_progress
 class=2
 ` + "```" + `

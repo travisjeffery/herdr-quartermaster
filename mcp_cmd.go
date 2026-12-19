@@ -27,11 +27,11 @@ const mcpUsage = `usage:
 Run the stateless MCP 2026-07-28 stdio-only server for one functional role
 profile, cross-checked against the launcher environment:
 
-  Read-only worker roles (QUARTERMASTER_BEAD + matching QUARTERMASTER_ROLE):
+  Read-only worker roles (QUARTERMASTER_TASK + matching QUARTERMASTER_ROLE):
     investigator, reviewer, or read-only configured [roles.<name>]
     Tools: qm_query, qm_events_poll, qm_ask, qm_milestone, qm_report_friction
 
-  Mutating worker roles (QUARTERMASTER_BEAD + matching QUARTERMASTER_ROLE; implementer may omit QUARTERMASTER_ROLE):
+  Mutating worker roles (QUARTERMASTER_TASK + matching QUARTERMASTER_ROLE; implementer may omit QUARTERMASTER_ROLE):
     implementer, rollout, autoresearch, or mutating configured [roles.<name>]
     Tools: read-only worker set + own-task qm_signal_emit, qm_lease_acquire,
            qm_lease_renew, qm_lease_release

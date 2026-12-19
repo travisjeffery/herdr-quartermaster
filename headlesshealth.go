@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 type headlessHealth struct {
@@ -108,10 +110,13 @@ func headlessReports(out io.Writer) error {
 			return err
 		}
 		_, err := os.Stat(filepath.Join(headlessPath("acks"), entry.Name()))
-		if err := json.NewEncoder(out).Encode(struct {
-			headlessReport
+		b, err := compatjson.Merge(r, struct {
 			Acknowledged bool `json:"acknowledged"`
-		}{r, err == nil}); err != nil {
+		}{err == nil})
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(out, "%s\n", b); err != nil {
 			return err
 		}
 	}

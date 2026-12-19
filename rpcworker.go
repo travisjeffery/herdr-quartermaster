@@ -888,7 +888,7 @@ func rpcProtectedEnvKey(k string) bool {
 		k == "PI_REASONING_LEVEL" ||
 		k == compatEnvTasksActor ||
 		k == compatEnvTasksDir ||
-		k == compatEnvTask ||
+		isTaskEnvName(k) ||
 		k == "QUARTERMASTER_ROLE" ||
 		k == "QUARTERMASTER_AUTORESEARCH_MANIFEST" ||
 		k == "QUARTERMASTER_EXEC_SOCKET" ||
@@ -958,7 +958,9 @@ func rpcWorkerEnv(cfg Config, id string) []string {
 		}
 		setEnv(k, kv)
 	}
-	env = append(env, compatEnvTasksActorPi, compatEnvTaskAssign+id, "QUARTERMASTER_RPC=1", "QUARTERMASTER_STATE_DIR="+stateDir())
+	env = append(env, compatEnvTasksActorPi)
+	env = append(env, taskEnvAssigns(id)...)
+	env = append(env, "QUARTERMASTER_RPC=1", "QUARTERMASTER_STATE_DIR="+stateDir())
 	if manifestPath, ok := hasAutoresearchManifest(id); ok {
 		env = append(env, "QUARTERMASTER_ROLE="+roleAutoresearch, "QUARTERMASTER_AUTORESEARCH_MANIFEST="+manifestPath)
 	}

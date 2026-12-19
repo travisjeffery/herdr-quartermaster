@@ -28,8 +28,8 @@ func init() {
 }
 
 const eventsUsage = `usage:
-  quartermaster events poll [--since <seq> | --cursor <cur1.*>] [--scoped] [--kinds K] [--audience A] [--bead B] [--limit N] [--json]
-  quartermaster events wait [--since <seq> | --cursor <cur1.*>] [--scoped] [--kinds K] [--audience A] [--bead B] [--limit N] [--timeout D] [--json]
+  quartermaster events poll [--since <seq> | --cursor <cur1.*>] [--scoped] [--kinds K] [--audience A] [--task B] [--limit N] [--json]
+  quartermaster events wait [--since <seq> | --cursor <cur1.*>] [--scoped] [--kinds K] [--audience A] [--task B] [--limit N] [--timeout D] [--json]
 
 Read or long-poll the sequenced event log (<state>/events/log.jsonl).
 
@@ -38,7 +38,7 @@ Read or long-poll the sequenced event log (<state>/events/log.jsonl).
   --scoped        return a confidential scoped page with a cur1.* next_cursor
   --kinds K       comma-separated event kinds (e.g. signal.set,lease.*)
   --audience A    comma-separated audiences (e.g. desk,coordinator,device)
-  --bead B        filter to one task (workers are restricted to their own task)
+  --task B        filter to one task (workers are restricted to their own task)
   --limit N       maximum events per page (default 50; max 500, or 100 scoped)
   --timeout D     wait timeout (wait only; default 25s; exits 6 when no events arrive)
   --json          emit qmp/1 JSON envelopes
@@ -94,7 +94,7 @@ func (e eventsCmdEnv) ctx() context.Context {
 // strictly from environment variables (never from caller-supplied --by or
 // request payloads).
 func (e eventsCmdEnv) callerScope() (CursorScope, bool) {
-	ownTask := strings.TrimSpace(e.getenv(compatEnvTask))
+	ownTask := workerTaskEnv(e.getenv)
 	if ownTask != "" {
 		return CursorScope{
 			PrincipalID: "worker:" + ownTask,
@@ -167,7 +167,7 @@ func eventsPollOrWaitCmd(e eventsCmdEnv, args []string, wait bool) error {
 	scopedFlag := fs.Bool("scoped", false, "return a confidential scoped page with a cur1.* next_cursor")
 	kindsRaw := fs.String("kinds", "", "comma-separated event kinds")
 	audienceRaw := fs.String("audience", "", "comma-separated audiences")
-	taskFlag := fs.String(compatTaskKey, "", "filter to one task")
+	taskFlag := taskFlag(fs, "filter to one task")
 	limitFlag := fs.Int("limit", 0, "maximum events per page")
 	jsonFlag := fs.Bool("json", false, "emit JSON")
 	_ = fs.String("by", "", "caller claim (ignored for principal isolation)")

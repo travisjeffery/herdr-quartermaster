@@ -107,7 +107,7 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 		return false // malformed metadata is not evidence of resolution
 	}
 	t, ok := active[it.Task]
-	if c.Kind == compatEventTaskClosed {
+	if isTaskClosedKind(c.Kind) {
 		return ok && t.Task.Status == StatusClosed
 	}
 	if c.Kind == "unblocked_dispatch" {
@@ -232,7 +232,7 @@ func obsoleteInboxFiles(items []InboxItem, threads []Thread, show func(string) (
 		if c == nil {
 			c = defaultInboxCondition(it.Event)
 		}
-		if _, known := active[it.Task]; !known && (c.Kind == compatEventTaskClosed || c.Kind == "orphan_finish" || c.Kind == "unblocked_dispatch" || c.Kind == "schedule_open" || c.Kind == "review_needed" || c.Kind == "review_feedback") && show != nil && !looked[it.Task] {
+		if _, known := active[it.Task]; !known && (isTaskClosedKind(c.Kind) || c.Kind == "orphan_finish" || c.Kind == "unblocked_dispatch" || c.Kind == "schedule_open" || c.Kind == "review_needed" || c.Kind == "review_feedback") && show != nil && !looked[it.Task] {
 			looked[it.Task] = true
 			if b, err := show(it.Task); err == nil && b.ID == it.Task {
 				active[it.Task] = Thread{Task: b}

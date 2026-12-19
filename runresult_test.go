@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // replyAt is the fixed clock of the reply tests.
@@ -375,7 +377,7 @@ func TestCoordinatorReplyProseLineGolden(t *testing.T) {
 			t.Fatalf("%q: exit %d, %v", tc.args, code, err)
 		}
 		lines := strings.Split(strings.TrimSpace(x.eventsFile(x.d.ID)), "\n")
-		if len(lines) != 4 || lines[2] != tc.golden || !strings.Contains(lines[3], `"notified":true`) {
+		if len(lines) != 4 || string(compatjson.OldView([]byte(lines[2]))) != tc.golden || !strings.Contains(lines[3], `"notified":true`) {
 			t.Fatalf("events.jsonl:\n%s\nwant line 3:\n%s", strings.Join(lines, "\n"), tc.golden)
 		}
 		// The same bytes the record had before results existed.

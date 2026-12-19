@@ -333,7 +333,7 @@ func deskDaemonEnv(cfg Config) []string {
 		}
 		switch k {
 		case "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL",
-			compatEnvTask, "QUARTERMASTER_ROLE",
+			envTask, compatEnvTask, "QUARTERMASTER_ROLE",
 			"QUARTERMASTER_AUTORESEARCH_MANIFEST", "QUARTERMASTER_EXEC_SOCKET",
 			"QUARTERMASTER_RPC", "QUARTERMASTER_RPC_PARK_FILE", "QUARTERMASTER_RPC_HANDOFF_FILE",
 			deskLaneEnv, layerEnv, layerEnvLegacy:

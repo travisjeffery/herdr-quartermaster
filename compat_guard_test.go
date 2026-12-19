@@ -13,7 +13,8 @@ import (
 
 // The repository calls a task a task (GitHub issue 434, phase A). The old
 // word survives only in the compatibility surfaces phase A keeps for phase
-// B: names that are persisted or cross a process boundary. This guard fails
+// B: names that are persisted or cross a process boundary. B1 writes the
+// new names beside these and drops none, so this list only shrinks at B2. This guard fails
 // when the old word appears anywhere else, so it does not creep back. To
 // rename a file or package from a branch cut before the rename, run
 // scripts/rename-bead-to-task.py on it.
@@ -56,6 +57,9 @@ var compatGuardAllowed = []*regexp.Regexp{
 	regexp.MustCompile(`(?:^|[^\w)\]])\.beads\b|\bbeads-cache\b|\bbeads-key\b|\bqm-beads\b|\bbeads?\.(?:json|jsonl|db|role)\b`),
 	// The DOM data attributes and CSS class the server and the web UI share.
 	regexp.MustCompile(`\bdata-[a-z-]*bead\b|class=\\?"bead\b`),
+	// The capitalized old word itself, in the table that maps a key to its
+	// new name (internal/compatjson) and Thread's "Bead" key.
+	regexp.MustCompile(`"Beads?"`),
 	// The rename script's name.
 	regexp.MustCompile(`rename-bead-to-task\.py`),
 }

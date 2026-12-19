@@ -1664,24 +1664,24 @@ func formatScheduleRunResult(r ScheduleRunResult) string {
 		if r.DryRun {
 			return fmt.Sprintf("%s%s  CREATED  %s", prefix, r.Name, r.Reason)
 		}
-		return fmt.Sprintf("%s  CREATED  bead=%s  %s", r.Name, r.TaskID, r.Reason)
+		return fmt.Sprintf("%s  CREATED  task=%s  bead=%s  %s", r.Name, r.TaskID, r.TaskID, r.Reason)
 	case scheduleOutcomeDispatched:
 		if r.DryRun {
 			return fmt.Sprintf("%s%s  DISPATCHED  %s", prefix, r.Name, r.Reason)
 		}
-		return fmt.Sprintf("%s  DISPATCHED  bead=%s  %s", r.Name, r.TaskID, r.Reason)
+		return fmt.Sprintf("%s  DISPATCHED  task=%s  bead=%s  %s", r.Name, r.TaskID, r.TaskID, r.Reason)
 	case scheduleOutcomeSkippedActive:
 		return fmt.Sprintf("%s%s  SKIPPED_ACTIVE  active=%s  %s", prefix, r.Name, r.ActiveTask, r.Reason)
 	case scheduleOutcomeAutonomyDenied:
 		if r.DryRun {
 			return fmt.Sprintf("%s%s  AUTONOMY_DENIED  %s", prefix, r.Name, r.Reason)
 		}
-		return fmt.Sprintf("%s  AUTONOMY_DENIED  bead=%s  %s", r.Name, r.TaskID, r.Reason)
+		return fmt.Sprintf("%s  AUTONOMY_DENIED  task=%s  bead=%s  %s", r.Name, r.TaskID, r.TaskID, r.Reason)
 	case scheduleOutcomeNotDue:
 		return fmt.Sprintf("%s%s  NOT_DUE  %s (pass --force to run now)", prefix, r.Name, r.Reason)
 	case scheduleOutcomeError:
 		if r.TaskID != "" {
-			return fmt.Sprintf("%s%s  ERROR  bead=%s  %s", prefix, r.Name, r.TaskID, r.Error)
+			return fmt.Sprintf("%s%s  ERROR  task=%s  bead=%s  %s", prefix, r.Name, r.TaskID, r.TaskID, r.Error)
 		}
 		return fmt.Sprintf("%s%s  ERROR  %s", prefix, r.Name, r.Error)
 	default:

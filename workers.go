@@ -212,7 +212,7 @@ func headlessWorkerAgents() []Agent {
 // workerEnvLine is the shell line that sets a worker's environment before
 // its agent starts, in a pane or headless.
 func workerEnvLine(cfg Config, host, kind, id, role string) string {
-	env := cfg.agentEnvOn(host, kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
+	env := cfg.agentEnvOn(host, kind) + " " + taskEnvShell(id)
 	if role != "" && role != roleImplementer {
 		env += " QUARTERMASTER_ROLE=" + shellQuote(role)
 	}

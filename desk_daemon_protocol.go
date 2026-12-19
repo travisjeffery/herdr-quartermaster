@@ -21,6 +21,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // Local 0600 Unix socket JSON/NDJSON protocol, Go client, process lifecycle
@@ -1516,7 +1517,12 @@ func decodeDeskHTTPBody(w http.ResponseWriter, r *http.Request, maxBytes int64, 
 		}
 	}
 	body := http.MaxBytesReader(w, r.Body, maxBytes)
-	dec := json.NewDecoder(body)
+	raw, rerr := io.ReadAll(body)
+	if rerr != nil {
+		return &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid JSON body: " + rerr.Error()}
+	}
+	raw, _ = compatjson.Normalize(raw, dst)
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return &DeskDaemonError{Code: DeskDaemonCodeBadRequest, Message: "invalid JSON body: " + err.Error()}

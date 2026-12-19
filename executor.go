@@ -21,6 +21,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // The executor (docs/design/execution-plan.md, "Execution and durability")
@@ -697,6 +698,7 @@ func (x *executor) submit(ctx context.Context, task string, raw json.RawMessage)
 	if err := json.Unmarshal(raw, &loose); err != nil {
 		return fail(fmt.Errorf("%w: not a plan: %v", errPlan, err))
 	}
+	compatjson.PreferNewInMap(loose, compatjson.Pair{Old: compatTaskKey, New: taskKey})
 	var named string
 	_ = json.Unmarshal(loose[compatTaskKey], &named)
 	if named != "" && named != task {
@@ -796,6 +798,7 @@ func planRun(data []byte, w io.Writer) error {
 		var p struct {
 			Task string `json:"Bead"` // compat: phase B (#434)
 		}
+		data = compatjson.PreferNewNamed(data, compatjson.Pair{Old: compatTaskKey, New: taskKey})
 		if err := json.Unmarshal(data, &p); err != nil || p.Task == "" {
 			return fmt.Errorf("%w: no task, and no QUARTERMASTER_EXEC_SOCKET", errPlan)
 		}

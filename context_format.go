@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/compatjson"
 )
 
 // compactContextBudget is the strict upper bound (in bytes) for `context --compact`.
@@ -229,7 +231,7 @@ func (t contextThread) MarshalJSON() ([]byte, error) {
 			Folded bool     `json:"folded"`
 			Tasks  []string `json:"beads,omitempty"` // compat: phase B (#434)
 		}
-		return json.Marshal(foldedThread{
+		return compatjson.Marshal(foldedThread{
 			Group:  t.Group,
 			Status: t.Status,
 			Parked: t.Parked,
@@ -239,7 +241,7 @@ func (t contextThread) MarshalJSON() ([]byte, error) {
 		})
 	}
 	type plain contextThread
-	return json.Marshal(plain(t))
+	return compatjson.Marshal(plain(t))
 }
 
 type contextTask struct {

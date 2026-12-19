@@ -11,7 +11,7 @@ Each event has:
 | field | meaning |
 | --- | --- |
 | `at` | when the hook ran |
-| `task` | `$QUARTERMASTER_BEAD` (set for dispatched workers), else empty |
+| `task` | `$QUARTERMASTER_TASK` (set for dispatched workers), else empty |
 | `pane` | `$HERDR_PANE_ID`, else empty |
 | `session_id` | the harness's session id (Codex: `thread-id`), else `pane:<pane>` |
 | `harness` | `claude`, `codex`, `pi` or `other` |
@@ -110,7 +110,7 @@ any existing `notify` setting:
 quartermaster activity hooks --print --harness codex
 ```
 
-Sessions you start yourself have no `QUARTERMASTER_BEAD`, so their events have no
+Sessions you start yourself have no `QUARTERMASTER_TASK`, so their events have no
 task.
 
 ## Session states

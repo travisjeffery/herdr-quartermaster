@@ -135,7 +135,7 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 			t.Errorf("guide missing %q", want)
 		}
 	}
-	for _, key := range []string{"req", "state", "bead", "bead_status", "pr", "pr_state", "checks", "head", "class", "job"} {
+	for _, key := range []string{"req", "state", "task", "task_status", "pr", "pr_state", "checks", "head", "class", "job"} {
 		if !strings.Contains(g, "| `"+key+"` |") {
 			t.Errorf("guide status-block table missing key %q", key)
 		}
@@ -161,7 +161,9 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 	want := map[string]string{
 		"req":         "app-20261123-0017",
 		"state":       "done",
+		"task":        "b-123",
 		"bead":        "b-123",
+		"task_status": "in_progress",
 		"bead_status": "in_progress",
 		"class":       "2",
 	}

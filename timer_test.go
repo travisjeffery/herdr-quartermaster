@@ -492,7 +492,7 @@ func TestTimerTickHookRegisteredAndNoopWithoutTimers(t *testing.T) {
 		t.Fatalf("noop file count = %d, want %d", len(got), len(want))
 	}
 	for name, w := range want {
-		if g, ok := got[name]; !ok || !bytes.Equal(g, w) {
+		if g, ok := got[name]; !ok || !compatOldEqual(g, w) {
 			t.Errorf("%s changed on noop timers tick", name)
 		}
 	}

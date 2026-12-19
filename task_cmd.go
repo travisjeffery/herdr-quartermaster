@@ -1253,7 +1253,7 @@ func taskCmd(e taskEnv, args []string) error {
 	case "dep":
 		return r.dep(a)
 	case "prime":
-		return r.prime("quartermaster task", e.Getenv(compatEnvTask))
+		return r.prime("quartermaster task", workerTaskEnv(e.Getenv))
 	}
 	return nil
 }

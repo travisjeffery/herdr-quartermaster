@@ -1060,6 +1060,6 @@ func evalLeaseWatch(env WatchEnv, w Watch) (watchEvalResult, error) {
 	default:
 		return watchEvalResult{}, nil
 	}
-	ev += fmt.Sprintf("; take it with `quartermaster lease acquire %s --bead %s`", p.Resource, w.Task)
+	ev += fmt.Sprintf("; take it with `quartermaster lease acquire %s --task %s`", p.Resource, w.Task)
 	return watchEvalResult{Triggered: true, Evidence: ev}, nil
 }

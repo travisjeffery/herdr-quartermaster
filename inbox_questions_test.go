@@ -119,7 +119,7 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &rawRows); err != nil {
 		t.Fatalf("invalid json: %v\n%s", err, rawJSON)
 	}
-	wantKeys := []string{"bead", "bead_status", "class", "expires", "hash", "kind", "options", "question", "recommendation"}
+	wantKeys := []string{"bead", "bead_status", "class", "expires", "hash", "kind", "options", "question", "recommendation", "task", "task_status"}
 	if len(rawRows) != 4 {
 		t.Fatalf("want 4 rows, got %d:\n%s", len(rawRows), rawJSON)
 	}
