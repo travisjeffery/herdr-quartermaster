@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"text/template"
 )
 
 // bakedSkills are the agent skills that ship inside the binary
@@ -16,6 +18,27 @@ import (
 //
 //go:embed skills
 var bakedSkills embed.FS
+
+// promptFiles are the prompt texts that ship inside the binary: the
+// coordinator and desk guides (prompts/*.md) and the worker role briefs
+// (prompts/briefs/*.md), as text/template files. Unlike the skills they are
+// rendered in process, never written to disk.
+//
+//go:embed prompts
+var promptFiles embed.FS
+
+var promptTemplates = template.Must(template.New("prompts").ParseFS(promptFiles, "prompts/*.md", "prompts/briefs/*.md"))
+
+// renderPrompt renders the embedded prompt template name (its file name,
+// such as "coordinator-guide.md") with data. The templates are fixed at
+// build time and tests render each one, so a failure is a programming error.
+func renderPrompt(name string, data any) string {
+	var b strings.Builder
+	if err := promptTemplates.ExecuteTemplate(&b, name, data); err != nil {
+		panic("prompt " + name + ": " + err.Error())
+	}
+	return b.String()
+}
 
 // bakedSkillsDir is where writeBakedSkills writes the embedded skills.
 func bakedSkillsDir() string { return filepath.Join(stateDir(), "skills") }

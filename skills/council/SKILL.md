@@ -18,11 +18,25 @@ coordinator: `quartermaster desk ask "council: <question>" [--bead <target>]`.
   Create one first if there is none.
 - Question: one self-contained brief - goal, constraints, repo(s), what a
   good answer contains. Every seat gets this exact text.
-- Seats: the roles the operator named; otherwise the `council-*` roles in
-  `quartermaster roles --json`; otherwise 2-3 read-only roles (`worktree: false`
-  and `edit,write` in `exclude_tools`). Prefer different `model` values.
-- Chair: a read-only role that is not a seat (the operator's choice, else
-  `investigator`).
+- Seats: the roles the operator named for this council; otherwise follow any
+  council seat preference in the operator's coordinator rules (your guide's
+  Rules list and the operator preferences block): its order, how many seats,
+  and which seat chairs; otherwise the `council-*` roles in
+  `quartermaster roles --json`; otherwise 2-3 read-only roles
+  (`worktree: false` and `edit,write` in `exclude_tools`). Prefer different
+  `model` values.
+- Chair: the operator's choice, else what the seat preference says (often
+  the next available seat), else a read-only role that is not a seat
+  (`investigator`).
+- Quota: before dispatching, run `quartermaster router status --json` and map
+  each candidate role's `model` (`quartermaster roles --json`) to a quota
+  provider name: the mapping the rule gives, else the router's own -
+  `antigravity/...` to `antigravity`, `anthropic/...` to `claude`,
+  `openai/...` and `openai-*/...` to `openai`, anything else to the part
+  before the first `/`. Skip a role whose provider has
+  `"available": false` (a fresh reading at or below its switch threshold) and
+  take the next one in order. A provider with no reading counts as
+  available.
 
 ## 2. Fan out (no cross-talk)
 
@@ -52,7 +66,11 @@ another.
 
 Wait for each seat's finished/idle inbox item, then read its `PLAN:` note
 with `quartermaster task show <seat-task>`. A seat that fails or stalls: close
-it, note it on the target, and go on with at least two plans.
+it, note it on the target, and go on with at least two plans. A seat whose
+dispatch or first turn fails on quota or rate limits: close it
+(`quartermaster close <seat-task> --reason "quota: <provider>"`), dispatch
+the same question to the next seat in the preference order, and note the
+swap on the target.
 
 ## 4. Chair (blind)
 
@@ -85,7 +103,8 @@ quartermaster dispatch <chair-task> --role <chair-role>
 
 ## 5. Record
 
-- Note the synthesis on the target:
+- Note the synthesis on the target, naming which models sat and any seat
+  skipped or swapped for quota:
   `quartermaster task note <target> "COUNCIL: <decision>; seats <role/model per Plan label>; chair <chair-task>"`
   followed by the chair's Comparison, Decision, Attribution (with the labels
   mapped back to seats), and Split.

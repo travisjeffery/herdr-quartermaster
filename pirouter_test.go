@@ -605,6 +605,64 @@ recover = 25
 		}
 	}
 
+	// --json carries the same readings, with each provider's own switch
+	// threshold and whether it is still usable.
+	out.Reset()
+	if err := routerStatusJSON(cfg, now, &out); err != nil {
+		t.Fatal(err)
+	}
+	var doc routerStatusDoc
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("router status --json: %v\n%s", err, out.String())
+	}
+	if doc.RouterJSON.State != "in sync" || doc.Quota.State != "ok" || doc.ThresholdPct != 20 || len(doc.Quota.Providers) != 4 {
+		t.Fatalf("router status --json = %+v", doc)
+	}
+	byName := map[string]routerQuotaProvider{}
+	for _, p := range doc.Quota.Providers {
+		byName[p.Name] = p
+	}
+	if p := byName["antigravity"]; p.State != "fresh" || p.HeadroomPct == nil || *p.HeadroomPct != 88.5 || p.ThresholdPct != 10 || !p.Available || p.TightResetsAt == nil {
+		t.Errorf("antigravity = %+v", p)
+	}
+	if p := byName["claude"]; p.State != "stale" || p.HeadroomPct != nil || !p.Available {
+		t.Errorf("claude = %+v", p)
+	}
+	if p := byName["openai"]; p.State != "no_reading" || !p.Available {
+		t.Errorf("openai = %+v", p)
+	}
+	if p := byName["google"]; p.State != "fresh" || p.ThresholdPct != 20 || !p.Available {
+		t.Errorf("google = %+v", p)
+	}
+	if doc.Quota.Providers[3].Name != "google" {
+		t.Errorf("providers order = %+v", doc.Quota.Providers)
+	}
+
+	// A provider at or below its threshold is not available.
+	low := strings.Replace(quotaBody, `"headroom_pct": 64.0`, `"headroom_pct": 20.0`, 1)
+	if err := os.WriteFile(piQuotaSnapshotPath(), []byte(low), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRouterQuota(cfg.routerConfig(), piQuotaSnapshotPath(), now); got.Providers[3].Available {
+		t.Errorf("google at its 20%% threshold = %+v, want unavailable", got.Providers[3])
+	}
+	if err := os.WriteFile(piQuotaSnapshotPath(), []byte(quotaBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A threshold set under the pi provider name applies to its quota name.
+	aliased := cfg.routerConfig()
+	aliased.Providers = map[string]piRouterProviderConfig{"anthropic": {ThresholdPct: 50, RecoverPct: 60}}
+	fresh := strings.Replace(quotaBody, `"claude": {"headroom_pct": null, "fresh": false, "at": `+strconv.Quote(now.Add(-8*time.Hour).UTC().Format(time.RFC3339)), `"claude": {"headroom_pct": 40.0, "fresh": true, "at": `+strconv.Quote(now.Add(-time.Minute).UTC().Format(time.RFC3339)), 1)
+	if err := os.WriteFile(piQuotaSnapshotPath(), []byte(fresh), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRouterQuota(aliased, piQuotaSnapshotPath(), now); got.Providers[1].Name != "claude" || got.Providers[1].State != "fresh" || got.Providers[1].ThresholdPct != 50 || got.Providers[1].Available {
+		t.Errorf("claude under an anthropic threshold of 50%% = %+v, want unavailable at 40%%", got.Providers[1])
+	}
+	if err := os.WriteFile(piQuotaSnapshotPath(), []byte(quotaBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	// `router set` rejects invalid model without modifying config.toml.
 	out.Reset()
 	if err := routerSet("worker", []string{"anthropic/claude-opus-5-5:bogus"}, now, &out); err == nil {
