@@ -25,6 +25,7 @@ min_age = "24h"
 exclude_labels = ["hold"]
 role = "implementer"
 add_labels = ["review:required"]
+level = 4                 # tasks this rule starts get their own level 4 (never more than the dial gives them)
 ```
 
 Try a rule set before turning it on, and inspect what the ticker did:
@@ -66,8 +67,9 @@ Rules are tried in order and a task takes the first one it matches. A task that 
 | `role` | string | task's `role:` label, else `implementer` | Dispatch role (built-in or `[roles.<name>]`). |
 | `agent` | string | role's agent, else `worker_agent` | Worker agent. |
 | `add_labels` | `[]string` | `[]` | Put on the task before it is dispatched. |
+| `level` | int | *(unset)* | 0 to 7. After a successful dispatch the task gets its own level `autonomy:<n>`, where n is the lower of `level` and the level the dial gives the task then. A rule can lower a level, never raise one: see [A rule's level](#a-rules-level). |
 
-A rule needs at least one of `labels`, `repos`, `types` or `max_priority`: one without would match the whole backlog. Config load refuses a rule with no selector, an empty or duplicate name, an unknown key in `[intake]` or a rule, a bad `interval` or `min_age`, `max_active`, `max_open` or `per_pass` below 1, a `repos` entry that is not a `[repos]` key, an unknown `role` or `agent`, and `add_labels` that would change the task's dial class or level or its dispatcher (`next`, `autonomous`, `supervised`, `autonomy:*`, `schedule:*`, `role:*`, `rollout-target:*`) or that are intake's own (`auto-dispatched`, `intake-failed`, `intake:*`).
+A rule needs at least one of `labels`, `repos`, `types` or `max_priority`: one without would match the whole backlog. Config load refuses a rule with no selector, an empty or duplicate name, an unknown key in `[intake]` or a rule, a bad `interval` or `min_age`, a `level` outside 0 to 7, `max_active`, `max_open` or `per_pass` below 1, a `repos` entry that is not a `[repos]` key, an unknown `role` or `agent`, and `add_labels` that would change the task's dial class or level or its dispatcher (`next`, `autonomous`, `supervised`, `autonomy:*`, `schedule:*`, `role:*`, `rollout-target:*`) or that are intake's own (`auto-dispatched`, `intake-failed`, `intake:*`).
 
 ## Eligibility
 
@@ -94,19 +96,29 @@ Every start is checked the way a non-operator dispatch is, with the ticker as th
 
 A task the dial refuses is skipped and journaled with the reason (once per reason, not every pass). It raises no inbox item.
 
+### A rule's level
+
+A rule with `level` caps the tasks it starts below the dial, for work nobody selected (for example: write code, get reviewed and merge, but stop before any deploy). `add_labels` still refuses `autonomy:*`; `level` is the only way a rule sets one.
+
+- The dispatch is checked against the dial as it stands before the cap: a rule with `level = 4` under a global level of 5 still starts an unselected task (class 5).
+- Only after the dispatch succeeds does intake give the task its own level, `autonomy:<n>`, where n is the lower of the rule's `level` and the level the dial gave the task for the dispatch check. It is set the way `quartermaster autonomy level <n> <task>` sets it (the label replaces any other level label, the task gets an audit note, the worker is told), by `ticker`.
+- A rule never raises a level: with a global level of 3 and `level = 4` the task gets `autonomy:3`. A task that already has its own level keeps it if it is lower (or equal), and is otherwise lowered to the rule's: `autonomy:6` becomes `autonomy:4`.
+- If the label cannot be written after the worker has started, the start still counts as started, and the worker is running at the dial's level. Intake notes this on the task, journals it (action `level_failed`) and raises one `intake_failed` inbox item naming the command that sets the level.
+- The dry run's DIAL column shows the level a task would get (`L5 C5 -> L4`, `given_level` in `--json`). The `AUTO:` note, the `started` journal record and the pass record (`given_level`) say which level the task was given.
+
 ## A pass
 
 - **Order:** rule order, then priority, then oldest created.
 - **Capacity:** the pass starts nothing when the number of tasks whose worker is working is at or above `max_active`, when `max_open` is set and the number of open tasks intake started is at or above it, or when the worker list could not be read in full. Otherwise it starts at most `per_pass` tasks and never more than `max_active` and `max_open` leave room for. A task the dial refuses does not use up `per_pass`. The skip reason names the limit (or both) that was hit.
 - **Working:** a worker counts as working unless it is at rest: idle or done, or blocked at a prompt (a parked native worker shows as blocked). A worker that is still starting up has no settled status yet and counts as working, so a task the last pass started is not taken for free room by the next.
 - **Reporting:** the dry run, `intake run` and `intake status` show both numbers: working of `max_active`, and open intake starts (of `max_open` when it is set). The pass record in `intake.json` keeps the working count under `live`, with `max_active`, `open` and `max_open` beside it.
-- **A start:** the rule's `add_labels`, `auto-dispatched` and `intake:<rule>` go on the task, it is dispatched by `ticker`, and it gets the note `AUTO: [ticker L<n> C<c>] dispatched by intake rule <name> — <why it was eligible>`. That note surfaces in catch-up's "decided without you" and in the digest like any other `AUTO:` step. The coordinator never dispatches an `auto-dispatched` task a second time.
+- **A start:** the rule's `add_labels`, `auto-dispatched` and `intake:<rule>` go on the task, it is dispatched by `ticker`, and it gets the note `AUTO: [ticker L<n> C<c>] dispatched by intake rule <name> — <why it was eligible>` (with `; given level <n> (rule level <l>)` after the rule name when the rule sets `level`). That note surfaces in catch-up's "decided without you" and in the digest like any other `AUTO:` step. The coordinator never dispatches an `auto-dispatched` task a second time.
 - **Failure:** if the labels or the dispatch fail, the labels intake added are taken off again and the task is skipped for an hour. After three failures it is labelled `intake-failed` and one `intake_failed` inbox item is raised for the coordinator; intake leaves the task alone until the label is removed. A dispatch refused by the dial is a denial, not a failure.
 
 ## State and journal
 
 - The pass runs from a ticker hook every `interval`. Its state, the last pass and per-task failure counts, lives in `<state dir>/intake.json`, written atomically under `<state dir>/intake.lock`. It does not use or change the store schema. A corrupt `intake.json` fails closed: no pass runs until it is fixed or removed.
-- Every outcome is journaled in the autonomy journal under kind `intake`, with the action `started`, `skipped` (a pass that started nothing because of capacity), `denied` or `failed`, and the class.
+- Every outcome is journaled in the autonomy journal under kind `intake`, with the action `started`, `skipped` (a pass that started nothing because of capacity), `denied`, `failed` or `level_failed` (a started task whose rule level could not be given), and the class.
 - With `enabled = false` the hook returns at once: no pass, no journal record, no `intake.json` or `intake.lock`.
 
 ## Out of scope
