@@ -57,7 +57,7 @@ func opxCheckDelegationID(id string) error {
 
 func opxNormalizeDelegationRequest(req store.DelegationRequest) (store.DelegationRequest, error) {
 	req.Key = strings.TrimSpace(req.Key)
-	req.Bead = strings.TrimSpace(req.Bead)
+	req.Task = strings.TrimSpace(req.Task)
 	req.Goal = strings.TrimSpace(req.Goal)
 	req.CreatedBy = store.OneLine(req.CreatedBy)
 	if req.Key != "" && (!store.DelegationKeyRE.MatchString(req.Key) || strings.Contains(req.Key, "..")) {
@@ -72,8 +72,8 @@ func opxNormalizeDelegationRequest(req store.DelegationRequest) (store.Delegatio
 	if utf8.RuneCountInString(req.Goal) > opxDelegationMaxGoalRunes {
 		return req, fmt.Errorf("%w: goal exceeds %d characters", store.ErrInvalidInput, opxDelegationMaxGoalRunes)
 	}
-	if req.Bead != "" && !store.ValidTaskID(req.Bead) {
-		return req, fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, req.Bead)
+	if req.Task != "" && !store.ValidTaskID(req.Task) {
+		return req, fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, req.Task)
 	}
 	if req.CreatedBy == "" {
 		req.CreatedBy = "desk"
@@ -117,7 +117,7 @@ func opxScanDelegationSpec(row pgx.Row) (store.DelegationSpec, error) {
 		created  time.Time
 		deadline *time.Time
 	)
-	if err := row.Scan(&spec.ID, &spec.Key, &spec.Goal, &spec.Bead, &spec.CreatedBy, &created, &deadline); err != nil {
+	if err := row.Scan(&spec.ID, &spec.Key, &spec.Goal, &spec.Task, &spec.CreatedBy, &created, &deadline); err != nil {
 		return store.DelegationSpec{}, err
 	}
 	spec.Version = store.DelegationSchemaVersion
@@ -131,15 +131,15 @@ func opxScanDelegationEvent(rows pgx.Rows) (string, store.DelegationEvent, error
 		id     string
 		e      store.DelegationEvent
 		at     time.Time
-		beads  []string
+		tasks  []string
 		result []byte
 	)
-	if err := rows.Scan(&id, &at, &e.State, &e.Canceled, &e.Notified, &e.Amended, &e.Summary, &beads,
+	if err := rows.Scan(&id, &at, &e.State, &e.Canceled, &e.Notified, &e.Amended, &e.Summary, &tasks,
 		&e.Error, &e.By, &result); err != nil {
 		return "", store.DelegationEvent{}, err
 	}
 	e.At = opxScanTime(at)
-	e.Beads = opxNilIfEmpty(beads)
+	e.Tasks = opxNilIfEmpty(tasks)
 	if len(result) > 0 && string(result) != "null" {
 		var res store.RunResult
 		if err := json.Unmarshal(result, &res); err != nil {
@@ -201,7 +201,7 @@ func (r *RunStore) appendDelegationEvent(ctx context.Context, tx pgx.Tx, id stri
 		INSERT INTO qm_core.delegation_events (delegation_id, at, state, canceled, notified, amended, summary,
 			beads, error_text, by_actor, result_json)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-		id, ev.At, ev.State, ev.Canceled, ev.Notified, ev.Amended, ev.Summary, opxStrs(ev.Beads),
+		id, ev.At, ev.State, ev.Canceled, ev.Notified, ev.Amended, ev.Summary, opxStrs(ev.Tasks),
 		ev.Error, ev.By, result); err != nil {
 		return store.Delegation{}, err
 	}
@@ -219,7 +219,7 @@ func (r *RunStore) appendDelegationEvent(ctx context.Context, tx pgx.Tx, id stri
 		UPDATE qm_core.delegations SET state = $2, terminal = $3, canceled = $4, notified = $5, summary = $6,
 			beads = $7, error_text = $8, result_json = $9, updated_at = $10, finished_at = $11
 		WHERE id = $1`,
-		id, d.State, d.Terminal, d.Canceled, d.Notified, d.Summary, opxStrs(d.Beads), d.Error, res,
+		id, d.State, d.Terminal, d.Canceled, d.Notified, d.Summary, opxStrs(d.Tasks), d.Error, res,
 		opxLedgerTime(d.UpdatedAt), opxNullTimePtr(d.FinishedAt)); err != nil {
 		return store.Delegation{}, err
 	}
@@ -252,7 +252,7 @@ func (r *RunStore) CreateDelegation(ctx context.Context, req store.DelegationReq
 		now = r.now()
 	}
 	now = opxTime(now)
-	digest, err := store.DelegationRequestDigest(req.Goal, req.Bead)
+	digest, err := store.DelegationRequestDigest(req.Goal, req.Task)
 	if err != nil {
 		return store.Delegation{}, err
 	}
@@ -262,17 +262,17 @@ func (r *RunStore) CreateDelegation(ctx context.Context, req store.DelegationReq
 			if err := opxXactLock(ctx, tx, "delegation-key:"+req.Key); err != nil {
 				return err
 			}
-			var existingID, goal, bead string
+			var existingID, goal, task string
 			err := tx.QueryRow(ctx, `SELECT id, goal, COALESCE(task_id, '') FROM qm_core.delegations
-				WHERE client_key = $1`, req.Key).Scan(&existingID, &goal, &bead)
+				WHERE client_key = $1`, req.Key).Scan(&existingID, &goal, &task)
 			switch {
 			case err == nil:
-				have, derr := store.DelegationRequestDigest(goal, bead)
+				have, derr := store.DelegationRequestDigest(goal, task)
 				if derr != nil {
 					return derr
 				}
 				if have != digest {
-					return fmt.Errorf("%w: key %q bound to %s with different goal or bead", store.ErrKeyConflict, req.Key, existingID)
+					return fmt.Errorf("%w: key %q bound to %s with different goal or task", store.ErrKeyConflict, req.Key, existingID)
 				}
 				existing, lerr := r.loadDelegation(ctx, tx, existingID, false)
 				if lerr != nil {
@@ -289,7 +289,7 @@ func (r *RunStore) CreateDelegation(ctx context.Context, req store.DelegationReq
 			Version:   store.DelegationSchemaVersion,
 			Key:       req.Key,
 			Goal:      req.Goal,
-			Bead:      req.Bead,
+			Task:      req.Task,
 			CreatedBy: req.CreatedBy,
 			CreatedAt: now,
 			Deadline:  opxNullTimePtr(req.Deadline),
@@ -304,7 +304,7 @@ func (r *RunStore) CreateDelegation(ctx context.Context, req store.DelegationReq
 					created_at, updated_at)
 				VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, $7)
 				ON CONFLICT (id) DO NOTHING`,
-				cand, opxNullText(spec.Key), spec.Goal, opxNullText(spec.Bead), spec.CreatedBy, spec.Deadline, now)
+				cand, opxNullText(spec.Key), spec.Goal, opxNullText(spec.Task), spec.CreatedBy, spec.Deadline, now)
 			if ierr != nil {
 				return ierr
 			}
@@ -486,7 +486,7 @@ func (r *RunStore) ReplyDelegation(ctx context.Context, id string, reply store.D
 		if s := strings.TrimSpace(reply.State); s != "" && s != res.Outcome {
 			return store.Delegation{}, fmt.Errorf("%w: reply state %q differs from its result's outcome %q", store.ErrInvalidInput, s, res.Outcome)
 		}
-		reply.State, reply.Summary, reply.Beads, reply.Error = res.Outcome, res.Summary, slices.Clone(res.Beads), res.Error
+		reply.State, reply.Summary, reply.Tasks, reply.Error = res.Outcome, res.Summary, slices.Clone(res.Tasks), res.Error
 		result = &res
 	}
 	state := strings.TrimSpace(reply.State)
@@ -504,8 +504,8 @@ func (r *RunStore) ReplyDelegation(ctx context.Context, id string, reply store.D
 	if err != nil {
 		return store.Delegation{}, err
 	}
-	var beads []string
-	for _, b := range reply.Beads {
+	var tasks []string
+	for _, b := range reply.Tasks {
 		b = strings.TrimSpace(b)
 		if b == "" {
 			continue
@@ -513,8 +513,8 @@ func (r *RunStore) ReplyDelegation(ctx context.Context, id string, reply store.D
 		if !store.ValidTaskID(b) {
 			return store.Delegation{}, fmt.Errorf("%w: invalid task id %q", store.ErrInvalidInput, b)
 		}
-		if !slices.Contains(beads, b) {
-			beads = append(beads, b)
+		if !slices.Contains(tasks, b) {
+			tasks = append(tasks, b)
 		}
 	}
 	if now.IsZero() {
@@ -541,7 +541,7 @@ func (r *RunStore) ReplyDelegation(ctx context.Context, id string, reply store.D
 			At:      now,
 			State:   state,
 			Summary: summary,
-			Beads:   beads,
+			Tasks:   tasks,
 			Error:   errText,
 			By:      store.OneLine(reply.By),
 			Result:  result,
@@ -661,7 +661,7 @@ func (r *RunStore) AmendDelegation(ctx context.Context, id string, amend store.D
 			At:      now,
 			Amended: true,
 			Summary: merged.Summary,
-			Beads:   merged.Beads,
+			Tasks:   merged.Tasks,
 			Error:   merged.Error,
 			By:      store.OneLine(amend.By),
 			Result:  &merged,
@@ -769,7 +769,7 @@ func (r *RunStore) appendJobEvent(ctx context.Context, tx pgx.Tx, spec store.Job
 			updated_at = $7, finished_at = $8, task_id = COALESCE(task_id, `+opxTaskRefExpr("$9")+`)
 		WHERE id = $1`,
 		spec.ID, view.State, view.Terminal, view.Canceled, max(view.Attempts, 0), status,
-		opxLedgerTime(view.UpdatedAt), opxNullTimePtr(view.FinishedAt), view.Bead); err != nil {
+		opxLedgerTime(view.UpdatedAt), opxNullTimePtr(view.FinishedAt), view.Task); err != nil {
 		return store.JobView{}, err
 	}
 	return view, nil
@@ -845,14 +845,14 @@ func (r *RunStore) CreateJob(ctx context.Context, spec store.JobSpec) (store.Job
 			spec.ID, spec.Key, spec.Request.Verb, spec.Request.Target, reqRaw, spec.CreatedAt); err != nil {
 			return err
 		}
-		bead := ""
+		task := ""
 		if store.ValidTaskID(spec.Request.Target) {
-			bead = spec.Request.Target
+			task = spec.Request.Target
 		}
 		v, aerr := r.appendJobEvent(ctx, tx, spec, nil, store.JobEvent{
 			At:          spec.CreatedAt,
 			Kind:        store.JobEventQueued,
-			Bead:        bead,
+			Task:        task,
 			Class:       -1,
 			Level:       -1,
 			EffectiveBy: spec.Request.By,
@@ -1041,7 +1041,7 @@ func (r *RunStore) queryHolds(ctx context.Context, where string, args ...any) ([
 			h  store.TaskHold
 			at time.Time
 		)
-		if err := rows.Scan(&h.Bead, &h.JobID, &h.By, &h.Why, &at); err != nil {
+		if err := rows.Scan(&h.Task, &h.JobID, &h.By, &h.Why, &at); err != nil {
 			return nil, opxMapErr(err)
 		}
 		h.At = opxScanTime(at)
@@ -1054,7 +1054,7 @@ func (r *RunStore) SetTaskHold(ctx context.Context, hold store.TaskHold) error {
 	if err := r.begin(ctx); err != nil {
 		return err
 	}
-	if err := opxCheckTaskID(hold.Bead); err != nil {
+	if err := opxCheckTaskID(hold.Task); err != nil {
 		return err
 	}
 	if hold.At.IsZero() {
@@ -1069,7 +1069,7 @@ func (r *RunStore) SetTaskHold(ctx context.Context, hold store.TaskHold) error {
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (task_id) DO UPDATE SET job_id = EXCLUDED.job_id, reason = EXCLUDED.reason,
 			by_actor = EXCLUDED.by_actor, created_at = EXCLUDED.created_at`,
-		hold.Bead, opxNullText(hold.JobID), hold.Why, hold.By, opxTime(hold.At))
+		hold.Task, opxNullText(hold.JobID), hold.Why, hold.By, opxTime(hold.At))
 	return opxMapErr(err)
 }
 

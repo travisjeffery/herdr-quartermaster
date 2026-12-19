@@ -23,7 +23,7 @@ func inboxFixture(t *testing.T, e Event) InboxItem {
 		t.Fatal(err)
 	}
 	for _, it := range items {
-		if it.At.Equal(e.At) && it.Bead == e.Bead && it.Kind == e.Kind {
+		if it.At.Equal(e.At) && it.Task == e.Task && it.Kind == e.Kind {
 			return it
 		}
 	}
@@ -54,8 +54,8 @@ func TestInboxTickerArchivesAnsweredNeedsYou(t *testing.T) {
 		t.Run(fmt.Sprint("legacy=", legacy), func(t *testing.T) {
 			tk, st, _ := inboxTickerFixture(t)
 			t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"in_progress"}]`)
-			th := Thread{Bead: Bead{ID: "task-one", Status: StatusNeedsMe, Notes: "Question?"}}
-			it := inboxFixture(t, Event{Bead: th.Bead.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+			th := Thread{Task: Task{ID: "task-one", Status: StatusNeedsMe, Notes: "Question?"}}
+			it := inboxFixture(t, Event{Task: th.Task.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
 			path := filepath.Join(inboxDir(), it.File)
 			if legacy {
 				it.Clears = nil
@@ -67,7 +67,7 @@ func TestInboxTickerArchivesAnsweredNeedsYou(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			st.Threads[th.Bead.ID] = Snapshot{NeedsMe: true, Group: GroupNeedsYou}
+			st.Threads[th.Task.ID] = Snapshot{NeedsMe: true, Group: GroupNeedsYou}
 			if err := tk.once(st); err != nil {
 				t.Fatal(err)
 			}
@@ -90,16 +90,16 @@ func TestInboxTickerArchivesAnsweredNeedsYou(t *testing.T) {
 }
 
 func TestInboxConditionLifecycle(t *testing.T) {
-	base := Thread{Bead: Bead{ID: "task-one", Status: StatusInProgress}, Agent: &Agent{Status: "idle"}}
+	base := Thread{Task: Task{ID: "task-one", Status: StatusInProgress}, Agent: &Agent{Status: "idle"}}
 	cases := []struct {
 		name          string
 		kind          EventKind
 		before, after func(*Thread)
 		obsolete      bool
 	}{
-		{"question answered", EventNeedsYou, func(th *Thread) { th.Bead.Status = StatusNeedsMe }, func(th *Thread) { th.Bead.Status = StatusInProgress }, true},
-		{"same question waking", EventNeedsYou, func(th *Thread) { th.Bead.Status = StatusNeedsMe }, func(th *Thread) { th.Agent.Status = "working"; th.HeldWake = true }, false},
-		{"question replaced", EventNeedsYou, func(th *Thread) { th.Bead.Status = StatusNeedsMe; th.Bead.Notes = "first" }, func(th *Thread) { th.Bead.Notes = "second" }, true},
+		{"question answered", EventNeedsYou, func(th *Thread) { th.Task.Status = StatusNeedsMe }, func(th *Thread) { th.Task.Status = StatusInProgress }, true},
+		{"same question waking", EventNeedsYou, func(th *Thread) { th.Task.Status = StatusNeedsMe }, func(th *Thread) { th.Agent.Status = "working"; th.HeldWake = true }, false},
+		{"question replaced", EventNeedsYou, func(th *Thread) { th.Task.Status = StatusNeedsMe; th.Task.Notes = "first" }, func(th *Thread) { th.Task.Notes = "second" }, true},
 		{"prompt replaced", EventNeedsYou, func(th *Thread) { th.Agent.Status = "blocked"; th.Prompt = &ApprovalPrompt{Hash: "first"} }, func(th *Thread) { th.Prompt = &ApprovalPrompt{Hash: "second"} }, true},
 		{"prompt unreadable", EventNeedsYou, func(th *Thread) { th.Agent.Status = "blocked"; th.Prompt = &ApprovalPrompt{Hash: "first"} }, func(th *Thread) { th.Prompt = nil }, false},
 		{"prompt answered", EventNeedsYou, func(th *Thread) { th.Agent.Status = "blocked"; th.Prompt = &ApprovalPrompt{Hash: "first"} }, func(th *Thread) { th.Agent.Status = "working"; th.Prompt = nil }, true},
@@ -113,16 +113,16 @@ func TestInboxConditionLifecycle(t *testing.T) {
 		{"ready merged", EventReady, func(th *Thread) { th.PR = readyPR() }, func(th *Thread) { th.PR.State = "MERGED" }, true},
 		{"ready transient gate", EventReady, func(th *Thread) { th.PR = readyPR() }, func(th *Thread) { th.PR.MergeState = "UNKNOWN" }, false},
 		{"ready same head", EventReady, func(th *Thread) { th.PR = readyPR() }, func(th *Thread) {}, false},
-		{"ready waiting on user", EventReady, func(th *Thread) { th.PR = readyPR() }, func(th *Thread) { th.Bead.Status = StatusNeedsMe }, true},
+		{"ready waiting on user", EventReady, func(th *Thread) { th.PR = readyPR() }, func(th *Thread) { th.Task.Status = StatusNeedsMe }, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			th := base
 			th.Agent = &Agent{Status: "idle"}
 			tc.before(&th)
-			it := InboxItem{Event: Event{Bead: th.Bead.ID, Kind: tc.kind, Clears: eventCondition(th, tc.kind)}}
+			it := InboxItem{Event: Event{Task: th.Task.ID, Kind: tc.kind, Clears: eventCondition(th, tc.kind)}}
 			tc.after(&th)
-			if got := inboxObsolete(it, map[string]Thread{th.Bead.ID: th}); got != tc.obsolete {
+			if got := inboxObsolete(it, map[string]Thread{th.Task.ID: th}); got != tc.obsolete {
 				t.Fatalf("obsolete=%v want %v, condition=%+v", got, tc.obsolete, it.Clears)
 			}
 		})
@@ -132,14 +132,14 @@ func TestInboxConditionLifecycle(t *testing.T) {
 func TestInboxSupersededConditionsProduceReplacementEvents(t *testing.T) {
 	for _, kind := range []EventKind{EventNeedsYou, EventFailing} {
 		t.Run(string(kind), func(t *testing.T) {
-			th := thread(bead(StatusInProgress), agent("idle", 1), openPR("test"))
+			th := thread(task(StatusInProgress), agent("idle", 1), openPR("test"))
 			th.PR.HeadSHA = "old"
 			if kind == EventNeedsYou {
-				th.Bead.Status, th.Bead.Notes, th.PR = StatusNeedsMe, "first question", nil
+				th.Task.Status, th.Task.Notes, th.PR = StatusNeedsMe, "first question", nil
 			}
 			prev := snapshot(th, Snapshot{}, t0)
 			if kind == EventNeedsYou {
-				th.Bead.Notes = "second question"
+				th.Task.Notes = "second question"
 			} else {
 				th.PR.HeadSHA = "new"
 			}
@@ -156,10 +156,10 @@ func TestInboxSupersededConditionsProduceReplacementEvents(t *testing.T) {
 func TestInboxDepartureAndGlobalDismissal(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	for i, kind := range []EventKind{EventNeedsYou, EventReview, EventMerged, EventReady, EventFinished, EventLikelyStale, EventLeaseExpired, "closed", EventAutoClosed} {
-		inboxFixture(t, Event{Bead: "departed", Kind: kind, At: t0.Add(time.Duration(i))})
+		inboxFixture(t, Event{Task: "departed", Kind: kind, At: t0.Add(time.Duration(i))})
 	}
 	global := inboxFixture(t, Event{Kind: EventLeaseExpired, At: t0.Add(time.Minute)})
-	if err := reconcileInbox(nil, func(id string) (Bead, error) { return Bead{ID: id, Status: StatusClosed}, nil }); err != nil {
+	if err := reconcileInbox(nil, func(id string) (Task, error) { return Task{ID: id, Status: StatusClosed}, nil }); err != nil {
 		t.Fatal(err)
 	}
 	items, _ := readInbox()
@@ -183,7 +183,7 @@ func TestInboxDepartureAndGlobalDismissal(t *testing.T) {
 
 func TestInboxRetainsHeadlessOwnedEvidence(t *testing.T) {
 	f := newHeadlessFixture(t)
-	it := inboxFixture(t, Event{Bead: f.b.ID, Kind: EventNeedsYou, At: f.now})
+	it := inboxFixture(t, Event{Task: f.b.ID, Kind: EventNeedsYou, At: f.now})
 	if err := reconcileInbox(nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestInboxRetainsHeadlessOwnedEvidence(t *testing.T) {
 
 func TestInboxRetainedWhenGatherFails(t *testing.T) {
 	tk, st, dir := inboxTickerFixture(t)
-	it := inboxFixture(t, Event{Bead: "task-one", Kind: EventNeedsYou, At: t0})
+	it := inboxFixture(t, Event{Task: "task-one", Kind: EventNeedsYou, At: t0})
 	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -263,12 +263,12 @@ func TestTickerDropsDepartedOutboxBeforeDelivery(t *testing.T) {
 
 func TestBoardTidyDismissesOnlyDisplayedInboxFiles(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	b := Bead{ID: "task-one", Status: StatusInProgress}
-	inboxFixture(t, Event{Bead: b.ID, Kind: EventLikelyStale, At: t0.Add(-time.Minute)})
-	shown := inboxFixture(t, Event{Bead: b.ID, Kind: EventLikelyStale, At: t0})
-	inboxFixture(t, Event{Bead: b.ID, Kind: EventNeedsYou, At: t0.Add(time.Second)})
+	b := Task{ID: "task-one", Status: StatusInProgress}
+	inboxFixture(t, Event{Task: b.ID, Kind: EventLikelyStale, At: t0.Add(-time.Minute)})
+	shown := inboxFixture(t, Event{Task: b.ID, Kind: EventLikelyStale, At: t0})
+	inboxFixture(t, Event{Task: b.ID, Kind: EventNeedsYou, At: t0.Add(time.Second)})
 	items, _ := readInbox()
-	f := &fakeBoard{gc: gcItems("tj/", gcInputs{active: []Bead{b}, inbox: items}, t0)}
+	f := &fakeBoard{gc: gcItems("tj/", gcInputs{active: []Task{b}, inbox: items}, t0)}
 	if len(f.gc) != 1 || !slices.Equal(f.gc[0].inboxFiles, []string{shown.File}) {
 		t.Fatalf("row did not capture exact displayed event: %+v", f.gc)
 	}
@@ -276,7 +276,7 @@ func TestBoardTidyDismissesOnlyDisplayedInboxFiles(t *testing.T) {
 	m.env.inboxDone = func(files []string) error { _, err := inboxDoneFiles(files); return err }
 	press(t, m, "T")
 	// A newer event arrives while the board still shows the previous flag.
-	inboxFixture(t, Event{Bead: b.ID, Kind: EventLikelyStale, At: t0.Add(time.Minute)})
+	inboxFixture(t, Event{Task: b.ID, Kind: EventLikelyStale, At: t0.Add(time.Minute)})
 	press(t, m, "i")
 	items, _ = readInbox()
 	if len(items) != 3 || slices.ContainsFunc(items, func(it InboxItem) bool { return it.File == shown.File }) {

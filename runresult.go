@@ -18,7 +18,7 @@ import (
 // prose summary every existing reader shows.
 //
 // A terminal reply may carry a RunResult (coordinator reply --result -). It
-// is stored on the terminal DelegationEvent, and that event's summary, beads
+// is stored on the terminal DelegationEvent, and that event's summary, tasks
 // and error are written from it, so the desk inbox, the desk view and older
 // binaries see the same prose they always did. A reply in today's form
 // (--summary) stores no result and writes the same events.jsonl line as
@@ -61,7 +61,7 @@ const (
 
 // runResultPlaceholders are summaries that say nothing, compared after
 // trimming, case-insensitively.
-var runResultPlaceholders = []string{"x", "ok", "done", "n/a", "tbd", "todo", "see bead", "see notes", "-", "."}
+var runResultPlaceholders = []string{"x", "ok", "done", "n/a", "tbd", "todo", "see task", "see notes", "-", "."}
 
 var runResultSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -72,15 +72,15 @@ type RunResult struct {
 	Outcome string `json:"outcome"`
 	// Summary is the prose every reader shows (en).
 	Summary string `json:"summary"`
-	// Beads are the beads the work touched.
-	Beads []string `json:"beads,omitempty"`
+	// Tasks are the tasks the work touched.
+	Tasks []string `json:"beads,omitempty"` // compat: phase B (#434)
 	// Changes are what the work changed elsewhere (a pull request, a
 	// deploy), as the replier asserts them.
 	Changes []RunChange `json:"changes,omitempty"`
 	// Artifacts are files the work produced.
 	Artifacts []RunArtifact `json:"artifacts,omitempty"`
 	// OpenDecisions name what waits on the operator: a decision id, or the
-	// bead whose question is open.
+	// task whose question is open.
 	OpenDecisions []string `json:"open_decisions,omitempty"`
 	// NothingChanged says the work, by design, changed nothing.
 	NothingChanged bool `json:"nothing_changed,omitempty"`
@@ -95,7 +95,7 @@ type RunResult struct {
 
 // RunChange is one change a run reports.
 type RunChange struct {
-	// Kind is what changed: pr, deploy, provision, bead, ...
+	// Kind is what changed: pr, deploy, provision, task, ...
 	Kind  string `json:"kind"`
 	URL   string `json:"url,omitempty"`
 	State string `json:"state,omitempty"`
@@ -121,7 +121,7 @@ type RunVerification struct {
 
 // runResultFields are RunResult's JSON field names: what an amend may
 // replace. TestRunResultFieldsMatchJSONTags keeps the list in step.
-var runResultFields = []string{"outcome", "summary", "beads", "changes", "artifacts", "open_decisions", "nothing_changed", "next", "error", "verified"}
+var runResultFields = []string{"outcome", "summary", compatTasksKey, "changes", "artifacts", "open_decisions", "nothing_changed", "next", "error", "verified"}
 
 // runResultRequest is the --result input: a result with the protocol's
 // version.
@@ -135,7 +135,7 @@ func cloneRunResult(r *RunResult) *RunResult {
 		return nil
 	}
 	c := *r
-	c.Beads = slices.Clone(r.Beads)
+	c.Tasks = slices.Clone(r.Tasks)
 	c.Changes = slices.Clone(r.Changes)
 	c.Artifacts = slices.Clone(r.Artifacts)
 	c.OpenDecisions = slices.Clone(r.OpenDecisions)
@@ -145,13 +145,13 @@ func cloneRunResult(r *RunResult) *RunResult {
 }
 
 // delegationResult is a finished delegation's result: the stored one, or,
-// for a reply in today's prose form, the one its summary, beads and error
+// for a reply in today's prose form, the one its summary, tasks and error
 // make.
 func delegationResult(d Delegation) RunResult {
 	if d.Result != nil {
 		return *cloneRunResult(d.Result)
 	}
-	return RunResult{Outcome: d.State, Summary: d.Summary, Beads: slices.Clone(d.Beads), Error: d.Error}
+	return RunResult{Outcome: d.State, Summary: d.Summary, Tasks: slices.Clone(d.Tasks), Error: d.Error}
 }
 
 // runQuote quotes a caller's value for an error message, cut to 64
@@ -177,7 +177,7 @@ func runResultLine(field, s string, maxRunes int) (string, error) {
 }
 
 // normalizeRunResult checks a result's schema and puts it in its stored
-// form: text trimmed, beads deduplicated, a change's source "asserted". It
+// form: text trimmed, tasks deduplicated, a change's source "asserted". It
 // applies no floor. Its errors are invalid_request naming the field.
 func normalizeRunResult(r RunResult) (RunResult, error) {
 	out := RunResult{NothingChanged: r.NothingChanged}
@@ -196,22 +196,22 @@ func normalizeRunResult(r RunResult) (RunResult, error) {
 	for _, list := range []struct {
 		field string
 		n     int
-	}{{"beads", len(r.Beads)}, {"changes", len(r.Changes)}, {"artifacts", len(r.Artifacts)}, {"open_decisions", len(r.OpenDecisions)}, {"next", len(r.Next)}, {"verified", len(r.Verified)}} {
+	}{{compatTasksKey, len(r.Tasks)}, {"changes", len(r.Changes)}, {"artifacts", len(r.Artifacts)}, {"open_decisions", len(r.OpenDecisions)}, {"next", len(r.Next)}, {"verified", len(r.Verified)}} {
 		if list.n > runResultMaxItems {
 			return RunResult{}, qmpErr(qmpInvalidRequest, map[string]any{"field": list.field, "max": runResultMaxItems},
 				"%s lists %d items; the maximum is %d", list.field, list.n, runResultMaxItems)
 		}
 	}
-	for _, b := range r.Beads {
+	for _, b := range r.Tasks {
 		b = strings.TrimSpace(b)
 		if b == "" {
 			continue
 		}
-		if !beadName.MatchString(b) {
-			return RunResult{}, runResultInvalid("beads", "invalid bead id %s", runQuote(b))
+		if !taskName.MatchString(b) {
+			return RunResult{}, runResultInvalid(compatTasksKey, "invalid task id %s", runQuote(b))
 		}
-		if !slices.Contains(out.Beads, b) {
-			out.Beads = append(out.Beads, b)
+		if !slices.Contains(out.Tasks, b) {
+			out.Tasks = append(out.Tasks, b)
 		}
 	}
 	for i, c := range r.Changes {
@@ -336,9 +336,9 @@ func runResultFloors(r RunResult) []runFloorFailure {
 	}
 	switch r.Outcome {
 	case DelegationDone:
-		if len(r.Beads) == 0 && len(r.Changes) == 0 && len(r.Artifacts) == 0 && !r.NothingChanged {
-			out = append(out, runFloorFailure{runFloorDoneNamesWork, "beads",
-				`a done result names what it touched: its beads (--beads, or "beads"), "changes" or "artifacts", or says "nothing_changed": true`})
+		if len(r.Tasks) == 0 && len(r.Changes) == 0 && len(r.Artifacts) == 0 && !r.NothingChanged {
+			out = append(out, runFloorFailure{runFloorDoneNamesWork, compatTasksKey,
+				`a done result names what it touched: its tasks (--beads, or "beads"), "changes" or "artifacts", or says "nothing_changed": true`})
 		}
 	case DelegationBlocked:
 		if strings.TrimSpace(r.Error) == "" {

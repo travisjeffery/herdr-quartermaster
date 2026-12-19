@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// Clean-context shift handoffs (`quartermaster shift <bead>`).
+// Clean-context shift handoffs (`quartermaster shift <task>`).
 //
 // Long multi-round worker sessions accumulate noisy transcripts and context
 // bloat ("context anxiety"). A shift replaces an at-rest worker pane with a
@@ -23,8 +23,8 @@ import (
 // touching git state (committed or uncommitted changes, branch, or worktree).
 //
 // Each shift writes a durable structured handoff artifact to
-// `<state>/handoffs/<bead>.json` (atomic 0600 inside a 0700 directory),
-// mirrors a concise `HANDOFF:` note on the bead, enforces Class 3 autonomy
+// `<state>/handoffs/<task>.json` (atomic 0600 inside a 0700 directory),
+// mirrors a concise `HANDOFF:` note on the task, enforces Class 3 autonomy
 // (matching dispatch/resume), cleanly stops the current at-rest worker pane
 // (refusing mid-turn workers unless `--force`), and briefs the fresh-context
 // replacement with the handoff artifact.
@@ -46,7 +46,7 @@ var (
 	errShiftActiveTurn = errors.New("worker is actively mid-turn")
 )
 
-// ShiftOpts configures `quartermaster shift <bead>`.
+// ShiftOpts configures `quartermaster shift <task>`.
 type ShiftOpts struct {
 	Reason   string
 	NextStep string
@@ -57,7 +57,7 @@ type ShiftOpts struct {
 	JSON     bool
 }
 
-// ShiftPRSummary captures the bead's PR status at handoff time.
+// ShiftPRSummary captures the task's PR status at handoff time.
 type ShiftPRSummary struct {
 	Number         int    `json:"number,omitempty"`
 	URL            string `json:"url"`
@@ -66,14 +66,14 @@ type ShiftPRSummary struct {
 	HeadSHA        string `json:"head_sha,omitempty"`
 }
 
-// ShiftReviewSummary captures the bead's bounded review-loop state at handoff time.
+// ShiftReviewSummary captures the task's bounded review-loop state at handoff time.
 type ShiftReviewSummary struct {
 	Status       string   `json:"status,omitempty"`
 	CurrentRound int      `json:"current_round,omitempty"`
 	MaxRounds    int      `json:"max_rounds,omitempty"`
 	LastHeadSHA  string   `json:"last_head_sha,omitempty"`
 	LastVerdict  string   `json:"last_verdict,omitempty"`
-	ReviewerBead string   `json:"reviewer_bead,omitempty"`
+	ReviewerTask string   `json:"reviewer_bead,omitempty"` // compat: phase B (#434)
 	LastSummary  string   `json:"last_summary,omitempty"`
 	Findings     []string `json:"findings,omitempty"`
 }
@@ -88,7 +88,7 @@ type ShiftMilestoneEntry struct {
 	SHA     string    `json:"sha,omitempty"`
 }
 
-// ShiftHistoryEntry records a compact summary of an earlier shift on the same bead.
+// ShiftHistoryEntry records a compact summary of an earlier shift on the same task.
 type ShiftHistoryEntry struct {
 	ShiftNumber   int       `json:"shift_number"`
 	CreatedAt     time.Time `json:"created_at"`
@@ -100,10 +100,10 @@ type ShiftHistoryEntry struct {
 }
 
 // ShiftHandoff is the durable structured handoff artifact stored at
-// <state>/handoffs/<bead>.json (mode 0600).
+// <state>/handoffs/<task>.json (mode 0600).
 type ShiftHandoff struct {
 	Version         int                   `json:"version"`
-	Bead            string                `json:"bead"`
+	Task            string                `json:"bead"` // compat: phase B (#434)
 	Title           string                `json:"title"`
 	Role            string                `json:"role"`
 	ShiftNumber     int                   `json:"shift_number"`
@@ -162,9 +162,9 @@ type shiftGitInfo struct {
 }
 
 type shiftEnv struct {
-	show            func(id string) (Bead, error)
+	show            func(id string) (Task, error)
 	note            func(id, text string) error
-	enforce         func(b Bead, by string) (string, error)
+	enforce         func(b Task, by string) (string, error)
 	agents          func(host string) ([]Agent, error)
 	worktrees       func(host, repo string) ([]Worktree, error)
 	workspaces      func(host string) ([]Workspace, error)
@@ -226,11 +226,11 @@ func (h Herdr) PaneSplit(pane, cwd string, focus bool) (string, error) {
 
 func liveShiftEnv(cfg Config, h Herdr) shiftEnv {
 	hh := h.on(cfg.coordSocket())
-	bd := Beads{}
+	bd := Tasks{}
 	return shiftEnv{
 		show: bd.Show,
 		note: bd.Note,
-		enforce: func(b Bead, by string) (string, error) {
+		enforce: func(b Task, by string) (string, error) {
 			prefix, _, err := cfg.enforceAtClass(b, "shift", "shift", classHousekeeping, by)
 			return prefix, err
 		},
@@ -304,15 +304,15 @@ func (e shiftEnv) clock() time.Time {
 func handoffsDir() string { return filepath.Join(stateDir(), "handoffs") }
 
 func handoffPath(id string) (string, error) {
-	if !beadName.MatchString(id) {
-		return "", fmt.Errorf("%w: invalid bead id %q", errShift, id)
+	if !taskName.MatchString(id) {
+		return "", fmt.Errorf("%w: invalid task id %q", errShift, id)
 	}
 	return filepath.Join(handoffsDir(), id+".json"), nil
 }
 
 func lockShift(id string) (func(), error) {
-	if !beadName.MatchString(id) {
-		return nil, fmt.Errorf("%w: invalid bead id %q", errShift, id)
+	if !taskName.MatchString(id) {
+		return nil, fmt.Errorf("%w: invalid task id %q", errShift, id)
 	}
 	dir := filepath.Join(runDir(), "locks")
 	if err := ensurePrivateDir(dir); err != nil {
@@ -355,7 +355,7 @@ func loadShiftHandoff(id string) (ShiftHandoff, bool, error) {
 }
 
 func saveShiftHandoff(h ShiftHandoff) (string, error) {
-	p, err := handoffPath(h.Bead)
+	p, err := handoffPath(h.Task)
 	if err != nil {
 		return "", err
 	}
@@ -433,10 +433,10 @@ func shiftExitCommand(kind string) string {
 }
 
 // freshPiShiftSessionID returns a fresh pi session id for shiftNum that does
-// not collide with the bead's original session or an already-existing shift
+// not collide with the task's original session or an already-existing shift
 // session file on disk.
-func freshPiShiftSessionID(beadID string, shiftNum int, now time.Time) string {
-	cand := fmt.Sprintf("%s-shift-%d", beadID, shiftNum)
+func freshPiShiftSessionID(taskID string, shiftNum int, now time.Time) string {
+	cand := fmt.Sprintf("%s-shift-%d", taskID, shiftNum)
 	if piSessionByID(cand) == "" {
 		return cand
 	}
@@ -467,7 +467,7 @@ func summarizeShiftReview(st ReviewLoopState) *ShiftReviewSummary {
 		CurrentRound: st.CurrentRound,
 		MaxRounds:    st.MaxRounds,
 		LastHeadSHA:  st.LastHeadSHA,
-		ReviewerBead: st.ReviewerBead,
+		ReviewerTask: st.ReviewerTask,
 	}
 	if len(st.Rounds) > 0 {
 		last := st.Rounds[len(st.Rounds)-1]
@@ -558,11 +558,11 @@ func formatHandoffNote(h ShiftHandoff, artifactPath string) string {
 	return strings.Join(parts, " | ")
 }
 
-func buildShiftBrief(b Bead, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string) string {
+func buildShiftBrief(b Task, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string) string {
 	return buildShiftBriefWithForge(b, role, h, artifactPath, linear, globalInstr, roleInstr, true)
 }
 
-func buildShiftBriefWithForge(b Bead, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string, useGitHub bool) string {
+func buildShiftBriefWithForge(b Task, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string, useGitHub bool) string {
 	base := briefForRoleWithForge(b, role, h.Branch, h.Workdir, h.RepoRef, linear, globalInstr, roleInstr, useGitHub)
 	var s strings.Builder
 	s.WriteString(base)
@@ -653,7 +653,7 @@ func buildShiftBriefWithForge(b Bead, role EffectiveRole, h ShiftHandoff, artifa
 		}
 	}
 	if len(h.RecentNotes) > 0 {
-		s.WriteString("\n### Recent bead notes\n")
+		s.WriteString("\n### Recent task notes\n")
 		for _, n := range h.RecentNotes {
 			fmt.Fprintf(&s, "- %s\n", shortTitle(n, 200))
 		}
@@ -691,7 +691,7 @@ func nextShiftNumber(prev ShiftHandoff, hasPrev bool) (int, []ShiftHistoryEntry)
 
 // fillShiftContext adds what the task's records say about where it stands:
 // its pull request, review loop and recent milestones.
-func fillShiftContext(env shiftEnv, h *ShiftHandoff, b Bead, useGitHub bool, knownPR PR, hasPR bool) {
+func fillShiftContext(env shiftEnv, h *ShiftHandoff, b Task, useGitHub bool, knownPR PR, hasPR bool) {
 	if useGitHub {
 		if hasPR && knownPR.URL != "" {
 			h.PR = &ShiftPRSummary{
@@ -732,15 +732,15 @@ func fillShiftContext(env shiftEnv, h *ShiftHandoff, b Bead, useGitHub bool, kno
 	}
 }
 
-// shiftWorker performs a clean-context shift handoff on bead id: validates
+// shiftWorker performs a clean-context shift handoff on task id: validates
 // preconditions and at-rest status, enforces Class 3 autonomy, writes a durable
-// handoff artifact under <state>/handoffs/<bead>.json (0600) plus a concise
+// handoff artifact under <state>/handoffs/<task>.json (0600) plus a concise
 // HANDOFF: note, stops the existing worker pane without touching git state,
 // and spawns a fresh-context worker on the exact same worktree or role dir.
 func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResult, error) {
 	id = strings.TrimSpace(id)
-	if !beadName.MatchString(id) {
-		return ShiftResult{}, fmt.Errorf("%w: invalid bead id %q", errShift, id)
+	if !taskName.MatchString(id) {
+		return ShiftResult{}, fmt.Errorf("%w: invalid task id %q", errShift, id)
 	}
 	if rpcExists(id) {
 		return ShiftResult{}, fmt.Errorf("%w: %s belongs to pi-rpc; quartermaster shift supports Herdr pane workers (use quartermaster rpc for native RPC workers)", errShift, id)
@@ -756,7 +756,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 	defer unlock()
 
 	if env.show == nil {
-		return ShiftResult{}, fmt.Errorf("%w: bead lookup unavailable", errShift)
+		return ShiftResult{}, fmt.Errorf("%w: task lookup unavailable", errShift)
 	}
 	b, err := env.show(id)
 	if err != nil {
@@ -765,12 +765,12 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 	if b.Status == StatusClosed {
 		return ShiftResult{}, fmt.Errorf("%w: %s is closed", errShift, id)
 	}
-	role, err := cfg.resolveRoleForBead(b, "")
+	role, err := cfg.resolveRoleForTask(b, "")
 	if err != nil {
 		return ShiftResult{}, err
 	}
 
-	host := beadHost(b)
+	host := taskHost(b)
 	if host == "" {
 		host = localHost
 	}
@@ -840,10 +840,10 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		if err != nil {
 			return ShiftResult{}, fmt.Errorf("%w: list worktrees for %s%s: %v", errShift, id, onHost(host), err)
 		}
-		wt, found := beadWorktree(cfg, b, prsMap, wts)
+		wt, found := taskWorktree(cfg, b, prsMap, wts)
 		if !found {
 			for _, w := range wts {
-				if w.Linked && onBeadBranch(cfg.BranchPrefix, w.Branch, b) {
+				if w.Linked && onTaskBranch(cfg.BranchPrefix, w.Branch, b) {
 					wt, found = w, true
 					break
 				}
@@ -976,7 +976,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 	// Assemble durable handoff artifact.
 	handoff := ShiftHandoff{
 		Version:       shiftSchemaVersion,
-		Bead:          b.ID,
+		Task:          b.ID,
 		Title:         b.Title,
 		Role:          role.Name,
 		ShiftNumber:   shiftNumber,
@@ -1108,7 +1108,7 @@ func shiftWorker(cfg Config, env shiftEnv, id string, opts ShiftOpts) (ShiftResu
 		_ = env.journal(journalRecord{
 			At:     now,
 			Kind:   journalShift,
-			Bead:   id,
+			Task:   id,
 			Class:  classHousekeeping,
 			Action: "shift",
 			Pass:   true,
@@ -1249,8 +1249,8 @@ func openShiftPane(
 }
 
 const shiftUsage = `usage:
-  quartermaster shift <bead> [--reason R] [--next STEP] [--agent K] [--force] [--focus] [--by WHO] [--json]
-  quartermaster shift show <bead> [--json]`
+  quartermaster shift <task> [--reason R] [--next STEP] [--agent K] [--force] [--focus] [--by WHO] [--json]
+  quartermaster shift show <task> [--json]`
 
 func shiftCmd(cfg Config, env shiftEnv, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("shift", flag.ContinueOnError)

@@ -96,10 +96,10 @@ type deskReadEvent struct {
 type deskReadDelegation struct {
 	ID         string     `json:"id"`
 	State      string     `json:"state"`
-	Bead       string     `json:"bead,omitempty"`
+	Task       string     `json:"bead,omitempty"` // compat: phase B (#434)
 	Goal       string     `json:"goal,omitempty"`
 	Summary    string     `json:"summary,omitempty"`
-	Beads      []string   `json:"beads,omitempty"`
+	Tasks      []string   `json:"beads,omitempty"` // compat: phase B (#434)
 	Error      string     `json:"error,omitempty"`
 	UpdatedAt  time.Time  `json:"updated_at,omitzero"`
 	Result     *RunResult `json:"result,omitempty"`
@@ -407,11 +407,11 @@ func pendingDeskEventsAfter(after int64) (out []DeskEventItem, pending int, issu
 func joinDeskDelegation(e DeskEvent) deskReadDelegation {
 	j := deskReadDelegation{ID: e.DelegationID, Ack: deskAckHint(e.DelegationID)}
 	if d, err := GetDelegation(e.DelegationID); err == nil {
-		j.State, j.Bead, j.Goal, j.Summary = deskDelegationOutcome(d), d.Bead, d.Goal, d.Summary
-		j.Beads, j.Error, j.UpdatedAt, j.Result = d.Beads, d.Error, d.UpdatedAt, d.Result
+		j.State, j.Task, j.Goal, j.Summary = deskDelegationOutcome(d), d.Task, d.Goal, d.Summary
+		j.Tasks, j.Error, j.UpdatedAt, j.Result = d.Tasks, d.Error, d.UpdatedAt, d.Result
 	} else {
-		j.State, j.Bead, j.Goal, j.Summary = e.Reason, e.Bead, e.Question, e.Summary
-		j.Beads, j.UpdatedAt, j.Unreadable = e.Beads, e.At, true
+		j.State, j.Task, j.Goal, j.Summary = e.Reason, e.Task, e.Question, e.Summary
+		j.Tasks, j.UpdatedAt, j.Unreadable = e.Tasks, e.At, true
 		if len(e.Evidence) > 0 {
 			j.Error = e.Evidence[0]
 		}
@@ -433,8 +433,8 @@ func renderDeskDelta(doc deskReadDoc, now time.Time) string {
 			writeDeskDecisionOrRepeat(&b, *e.Decision, now)
 		case e.Delegation != nil:
 			d := e.Delegation
-			writeDeskDelegation(&b, deskDelegationView{ID: d.ID, State: d.State, Bead: d.Bead, Goal: d.Goal, Summary: d.Summary,
-				Beads: d.Beads, Error: d.Error, UpdatedAt: d.UpdatedAt, Result: string(e.Kind), Ack: d.Ack}, now)
+			writeDeskDelegation(&b, deskDelegationView{ID: d.ID, State: d.State, Task: d.Task, Goal: d.Goal, Summary: d.Summary,
+				Tasks: d.Tasks, Error: d.Error, UpdatedAt: d.UpdatedAt, Result: string(e.Kind), Ack: d.Ack}, now)
 		}
 	}
 	for _, n := range doc.PreSurfaceResolved {

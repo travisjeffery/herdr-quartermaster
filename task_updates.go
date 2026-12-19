@@ -87,7 +87,7 @@ func addTaskMilestones(row inboxFleetThread, status string, now time.Time, add f
 				label = phase.subject + ": blocker reported; current block not confirmed"
 			}
 		}
-		add(taskUpdate{ID: updateFingerprint("milestone", row.Bead, m.At, m.Phase, m.Status, m.Summary), Task: row.Bead, Change: label, At: at, Urgent: urgent})
+		add(taskUpdate{ID: updateFingerprint("milestone", row.Task, m.At, m.Phase, m.Status, m.Summary), Task: row.Task, Change: label, At: at, Urgent: urgent})
 	}
 }
 
@@ -113,7 +113,7 @@ func projectTaskUpdates(base *cachedInboxBase, feed notifyFeedFile, now time.Tim
 		u.At = u.At.UTC()
 		v.Updates = append(v.Updates, u)
 	}
-	for _, b := range base.beads {
+	for _, b := range base.tasks {
 		if !isValidDeskTaskID(b.ID) || strings.HasSuffix(b.ID, ".json") {
 			continue
 		}
@@ -123,11 +123,11 @@ func projectTaskUpdates(base *cachedInboxBase, feed notifyFeedFile, now time.Tim
 		}
 	}
 	for _, row := range base.snap.Fleet {
-		if _, ok := visible[row.Bead]; !ok {
+		if _, ok := visible[row.Task]; !ok {
 			continue
 		}
-		workerBlocked[row.Bead] = row.AgentStatus == "blocked"
-		addTaskMilestones(row, visible[row.Bead], now, add)
+		workerBlocked[row.Task] = row.AgentStatus == "blocked"
+		addTaskMilestones(row, visible[row.Task], now, add)
 	}
 	// Only the most recent still-current urgent episode per task belongs in the
 	// attention bucket. Re-observations and answered/closed tasks aren't to-dos.
@@ -142,7 +142,7 @@ func projectTaskUpdates(base *cachedInboxBase, feed notifyFeedFile, now time.Tim
 			continue
 		}
 		for _, item := range e.Items {
-			status, ok := visible[item.Bead]
+			status, ok := visible[item.Task]
 			label := taskUpdateFeedLabels[item.Reason]
 			if !ok || label == "" {
 				continue
@@ -158,20 +158,20 @@ func projectTaskUpdates(base *cachedInboxBase, feed notifyFeedFile, now time.Tim
 					continue
 				}
 			case "worker_blocked":
-				if status == StatusClosed || !workerBlocked[item.Bead] {
+				if status == StatusClosed || !workerBlocked[item.Task] {
 					continue
 				}
 			default:
 				urgent = false
 			}
-			if urgent && urgentSeen[item.Bead] {
+			if urgent && urgentSeen[item.Task] {
 				continue
 			}
 			if urgent {
-				urgentSeen[item.Bead] = true
+				urgentSeen[item.Task] = true
 			}
 			seq := strconv.FormatUint(e.Seq, 10)
-			add(taskUpdate{ID: updateFingerprint("feed", seq, e.At, item.Bead, item.Reason), Task: item.Bead, Change: label, At: at, Urgent: urgent})
+			add(taskUpdate{ID: updateFingerprint("feed", seq, e.At, item.Task, item.Reason), Task: item.Task, Change: label, At: at, Urgent: urgent})
 		}
 	}
 	slices.SortFunc(v.Updates, func(a, b taskUpdate) int {

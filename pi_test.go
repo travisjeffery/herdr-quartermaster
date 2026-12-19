@@ -456,7 +456,7 @@ func TestDispatchPi(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !hasLine(logLines(t, dir, "herdr"), "agent start b-1 --kind pi --pane w9:p1 --timeout 30000 -- --approve --model quartermaster/worker-auto -e "+filepath.Join(stateDir(), "pi", "quartermaster.ts")+" --quartermaster-router "+piRouterConfigPath()+" --quartermaster-control "+piControlSocket("b-1")+" --session-id b-1") {
-		t.Errorf("pi not started on the bead's session: %q", logLines(t, dir, "herdr"))
+		t.Errorf("pi not started on the task's session: %q", logLines(t, dir, "herdr"))
 	}
 }
 
@@ -469,6 +469,6 @@ func TestDispatchPiWithoutModelLeavesNothing(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	if hasLine(logLines(t, dir, "herdr"), "worktree create") || hasLine(logLines(t, dir, "bd"), "--claim") {
-		t.Error("a failed model check still created a worktree or claimed the bead")
+		t.Error("a failed model check still created a worktree or claimed the task")
 	}
 }

@@ -18,11 +18,11 @@ func TestInboxAgentConditionsSurvivePartialDiscovery(t *testing.T) {
 	if err != nil || complete || len(agents) != 1 {
 		t.Fatalf("native fallback did not report partial observation: %v %v %v", agents, complete, err)
 	}
-	th := Thread{Bead: Bead{ID: "unobserved-task", Status: StatusInProgress}, AgentUnknown: !complete}
+	th := Thread{Task: Task{ID: "unobserved-task", Status: StatusInProgress}, AgentUnknown: !complete}
 	for _, kind := range []string{"needs_you", "agent_blocked", "prompt"} {
-		it := InboxItem{Event: Event{Bead: th.Bead.ID, Kind: EventNeedsYou,
-			Clears: &InboxCondition{Kind: kind, Bead: th.Bead.ID, Key: "approval"}}}
-		if inboxObsolete(it, map[string]Thread{th.Bead.ID: th}) {
+		it := InboxItem{Event: Event{Task: th.Task.ID, Kind: EventNeedsYou,
+			Clears: &InboxCondition{Kind: kind, Task: th.Task.ID, Key: "approval"}}}
+		if inboxObsolete(it, map[string]Thread{th.Task.ID: th}) {
 			t.Fatalf("partial list archived %s", kind)
 		}
 	}
@@ -31,16 +31,16 @@ func TestInboxAgentConditionsSurvivePartialDiscovery(t *testing.T) {
 func TestInboxBacklogNoticesWaitForClosedEvidence(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	for i, kind := range []EventKind{EventLikelyStale, EventLeaseExpired, EventBreaker} {
-		inboxFixture(t, Event{Bead: "backlog-task", Kind: kind, At: t0.Add(time.Duration(i))})
+		inboxFixture(t, Event{Task: "backlog-task", Kind: kind, At: t0.Add(time.Duration(i))})
 	}
 	for _, status := range []string{"unavailable", StatusOpen, StatusClosed} {
 		reads := 0
-		err := reconcileInbox(nil, func(id string) (Bead, error) {
+		err := reconcileInbox(nil, func(id string) (Task, error) {
 			reads++
 			if status == "unavailable" {
-				return Bead{}, errors.New("offline")
+				return Task{}, errors.New("offline")
 			}
-			return Bead{ID: id, Status: status}, nil
+			return Task{ID: id, Status: status}, nil
 		})
 		if err != nil || reads != 1 {
 			t.Fatalf("status %s: reads=%d err=%v", status, reads, err)
@@ -58,8 +58,8 @@ func TestInboxBacklogNoticesWaitForClosedEvidence(t *testing.T) {
 
 func TestInboxReadySurvivesGateFlickerAndRearmsAfterDecision(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	th := thread(Bead{ID: "task-one", Status: StatusInProgress}, &Agent{Status: "idle"}, readyPR())
-	inboxFixture(t, Event{Bead: th.Bead.ID, Kind: EventReady, At: t0, Clears: eventCondition(th, EventReady)})
+	th := thread(Task{ID: "task-one", Status: StatusInProgress}, &Agent{Status: "idle"}, readyPR())
+	inboxFixture(t, Event{Task: th.Task.ID, Kind: EventReady, At: t0, Clears: eventCondition(th, EventReady)})
 	prev := snapshot(th, Snapshot{}, t0)
 	th.PR.MergeState = "UNKNOWN"
 	if err := reconcileInbox([]Thread{th}, nil); err != nil {
@@ -74,7 +74,7 @@ func TestInboxReadySurvivesGateFlickerAndRearmsAfterDecision(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatal("flicker lost ready notice without a replacement")
 	}
-	th.Bead.Status = StatusNeedsMe
+	th.Task.Status = StatusNeedsMe
 	if err := reconcileInbox([]Thread{th}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -83,18 +83,18 @@ func TestInboxReadySurvivesGateFlickerAndRearmsAfterDecision(t *testing.T) {
 	if len(items) != 0 {
 		t.Fatal("human decision did not supersede ready notice")
 	}
-	th.Bead.Status = StatusInProgress
+	th.Task.Status = StatusInProgress
 	out := transition(th, prev, false, t0.Add(4*time.Second))
 	if !slices.ContainsFunc(out.Events, func(e Event) bool { return e.Kind == EventReady }) {
 		t.Fatalf("answer did not rearm ready notice: %+v", out)
 	}
 }
 
-func TestInboxAgentPromptResolutionRetainsBeadQuestion(t *testing.T) {
+func TestInboxAgentPromptResolutionRetainsTaskQuestion(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	th := Thread{Bead: Bead{ID: "task-one", Status: StatusNeedsMe, Notes: "Question remains"},
+	th := Thread{Task: Task{ID: "task-one", Status: StatusNeedsMe, Notes: "Question remains"},
 		Agent: &Agent{Status: "blocked"}, Prompt: &ApprovalPrompt{Hash: "approval"}}
-	inboxFixture(t, Event{Bead: th.Bead.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+	inboxFixture(t, Event{Task: th.Task.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
 	prev := snapshot(th, Snapshot{}, t0)
 	th.Agent.Status, th.Prompt = "idle", nil
 	out := transition(th, prev, false, t0.Add(time.Second))
@@ -108,13 +108,13 @@ func TestInboxAgentPromptResolutionRetainsBeadQuestion(t *testing.T) {
 	}
 	items, _ := readInbox()
 	if len(items) != 1 || items[0].Clears.Kind != "needs_me" {
-		t.Fatalf("agent prompt resolution lost still-pending bead question: %+v", items)
+		t.Fatalf("agent prompt resolution lost still-pending task question: %+v", items)
 	}
 }
 
 func TestInboxArchiveFailureRetainsEvidence(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	it := inboxFixture(t, Event{Bead: "task-one", Kind: EventNeedsYou, At: t0})
+	it := inboxFixture(t, Event{Task: "task-one", Kind: EventNeedsYou, At: t0})
 	if err := os.WriteFile(filepath.Join(inboxDir(), "done"), []byte("not a directory"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestOutboxCleanupFailureDoesNotHaltInboxReconciliation(t *testing.T) {
 	if err := writeAtomic(filepath.Join(noticePath(localHost, "task-one"), "fixture"), []byte("keep")); err != nil {
 		t.Fatal(err)
 	}
-	inboxFixture(t, Event{Bead: "task-one", Kind: EventNeedsYou, At: t0})
+	inboxFixture(t, Event{Task: "task-one", Kind: EventNeedsYou, At: t0})
 	if err := tk.once(st); err != nil {
 		t.Fatal(err)
 	}

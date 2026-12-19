@@ -80,10 +80,10 @@ func TestAgentListCarriesTheSession(t *testing.T) {
 }
 
 // A needs_me worker that compacts while idle, or wakes for a finished
-// background task, is not answered: the bead stays needs_me and nothing new
+// background task, is not answered: the task stays needs_me and nothing new
 // reaches the inbox, there and back.
 func TestWakingOnItsOwnAtNeedsMeIsNotAResume(t *testing.T) {
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = "Question: roll to all regions or one first?"
 	settled := thread(b, agent("idle", 5), nil)
 	prev := snapshot(settled, Snapshot{Group: GroupWorking, AgentStatus: "working", AgentSeq: 4}, t0)
@@ -137,12 +137,12 @@ func heldWakeWorker(t *testing.T, status string, seq int64) *Agent {
 
 // A readiness or diagnostic prompt typed into a needs_me worker's pane looks
 // like an answer to the pane and the transcript alike. The ticker holds it:
-// the bead stays needs_me, the question stays live and unannounced again,
-// there and back, and nothing tells the bead to resume.
+// the task stays needs_me, the question stays live and unannounced again,
+// there and back, and nothing tells the task to resume.
 func TestReadinessPromptAtNeedsMeKeepsTheHold(t *testing.T) {
 	var logged bytes.Buffer
 	tk := Ticker{log: log.New(&logged, "", 0)}
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = questionNotes
 	settled := thread(b, agent("idle", 5), nil).derive()
 	prev := snapshot(settled, Snapshot{Group: GroupWorking, AgentStatus: "working", AgentSeq: 4, NeedsMe: true}, t0)
@@ -187,8 +187,8 @@ func TestReadinessPromptAtNeedsMeKeepsTheHold(t *testing.T) {
 	if o := transition(back, snap, false, now.Add(2*time.Minute)); o.Notify || len(o.Events) != 0 {
 		t.Fatalf("settling after the readiness reply re-announced: %+v", o)
 	}
-	if back.Bead.Status != StatusNeedsMe {
-		t.Fatalf("status = %s", back.Bead.Status)
+	if back.Task.Status != StatusNeedsMe {
+		t.Fatalf("status = %s", back.Task.Status)
 	}
 	if _, ok := liveQuestion(back); !ok {
 		t.Fatal("the pending question was lost after the readiness reply")
@@ -196,12 +196,12 @@ func TestReadinessPromptAtNeedsMeKeepsTheHold(t *testing.T) {
 }
 
 // An explicit answer still resumes the intended task after a held wake: a
-// recorded answer (tap, board, `quartermaster answer`) moves the bead to
+// recorded answer (tap, board, `quartermaster answer`) moves the task to
 // in_progress and prompts the worker, and a worker answered in its pane does
 // the same itself. Either way the ticker then sees it working, not waiting.
 func TestExplicitAnswerAfterAHeldWakeResumes(t *testing.T) {
 	tk := Ticker{log: log.New(io.Discard, "", 0)}
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = questionNotes
 	prev := snapshot(thread(b, agent("idle", 5), nil).derive(), Snapshot{Group: GroupWorking, AgentStatus: "working", AgentSeq: 4, NeedsMe: true}, t0)
 	woke := tk.holdWake(thread(b, heldWakeWorker(t, "working", 6), nil), prev).derive()
@@ -215,18 +215,18 @@ func TestExplicitAnswerAfterAHeldWakeResumes(t *testing.T) {
 			t.Fatal("no question")
 		}
 		f := newFakeQuestion("idle")
-		msg, err := answerNeedsMeVia(f.env(), f.bead.ID, "2", q.Hash, "board")
+		msg, err := answerNeedsMeVia(f.env(), f.task.ID, "2", q.Hash, "board")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if f.bead.Status != StatusInProgress || len(f.told) != 1 || !strings.Contains(msg, "worker has been prompted") {
-			t.Fatalf("status %s, told %q, msg %q", f.bead.Status, f.told, msg)
+		if f.task.Status != StatusInProgress || len(f.told) != 1 || !strings.Contains(msg, "worker has been prompted") {
+			t.Fatalf("status %s, told %q, msg %q", f.task.Status, f.told, msg)
 		}
-		answered := thread(f.bead, agent("working", 8), nil)
+		answered := thread(f.task, agent("working", 8), nil)
 		answered = restoreThreadEvidence(answered, prev)
 		answered = tk.holdWake(answered, prev).derive()
 		if answered.HeldWake || classify(answered) != GroupWorking {
-			t.Fatalf("an answered bead is still held: held=%v group=%s", answered.HeldWake, classify(answered))
+			t.Fatalf("an answered task is still held: held=%v group=%s", answered.HeldWake, classify(answered))
 		}
 		if _, ok := liveQuestion(answered); ok {
 			t.Fatal("the answered question is still live")

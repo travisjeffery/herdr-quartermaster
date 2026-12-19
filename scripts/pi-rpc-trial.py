@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated, bounded real-pi trial. Uses a fixture bd, never the user's beads.
+"""Isolated, bounded real-pi trial. Uses a fixture bd, never the user's tasks.
 
 Run after no-model tests: python3 scripts/pi-rpc-trial.py --model PROVIDER/MODEL
 Requires existing pi authentication, Go, Git and Python; installs nothing.
@@ -27,9 +27,9 @@ for d in (repo, config, state, bin_dir):
     d.mkdir(mode=0o700)
 env = os.environ.copy()
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           BEADS_DIR=str(root / "fixture-beads"), HERDR_BIN_PATH=str(root / "no-herdr"))
+           BEADS_DIR=str(root / "fixture-tasks"), HERDR_BIN_PATH=str(root / "no-herdr"))
 env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-# A fake bead for this trial only; all writes are logged to this private dir.
+# A fake task for this trial only; all writes are logged to this private dir.
 bd = bin_dir / "bd"
 bd.write_text("""#!/usr/bin/env python3
 import json, os, sys

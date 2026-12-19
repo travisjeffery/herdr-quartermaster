@@ -1,6 +1,6 @@
 # Shared thread state
 
-`ThreadState` in `threadstate.go` is the read-only projection of a bead, agent,
+`ThreadState` in `threadstate.go` is the read-only projection of a task, agent,
 selected PR and its checks. It is not a lifecycle transition or permission to
 merge. `threadFor` gathers an observation and freezes its derived state; a
 changed observation (prompt evidence, dependencies, or a successful resume)
@@ -15,8 +15,8 @@ existing behavior, including ready-to-merge ahead of optional check failures.
 | --- | --- |
 | Agent blocked at a prompt | Waiting on prompt |
 | `needs_me`, without an active answered/asking turn | Waiting on command if a current `RUN:` exists, otherwise user |
-| Open, unstarted bead with live blocking dependencies | Blocked |
-| Open, unstarted bead | Queued (next or backlog) |
+| Open, unstarted task with live blocking dependencies | Blocked |
+| Open, unstarted task | Queued (next or backlog) |
 | Explicit blocked status | Blocked |
 | Selected PR merged (no open children, unless rolling out) | Merged, with a rolling-out facet |
 | Merge-policy readiness passes | Delivering, ready |
@@ -26,7 +26,7 @@ existing behavior, including ready-to-merge ahead of optional check failures.
 | Any remaining present agent | Idle |
 | No agent | NoAgent |
 
-An open bead's idle agent does not start work. A working or blocked agent does
+An open task's idle agent does not start work. A working or blocked agent does
 surface in the board instead of hiding in its backlog. Unknown agent status is
 not proof that the agent is absent; dead-process reconciliation is separate.
 
@@ -34,7 +34,7 @@ A known background wake does not answer `needs_me`. The ticker's existing
 transcript check supplies `Unprompted`; the snapshot carries that evidence to
 other views for the same question, agent status and sequence. The active turn
 that asks a question (or a working agent without that evidence) still renders
-as working until it settles. Nothing in the projection updates bead status.
+as working until it settles. Nothing in the projection updates task status.
 
 ## Advisory checks (`ignore_checks`)
 
@@ -74,9 +74,9 @@ Fail-closed guarantees:
   sections. An open PR without an agent does not claim somebody is reviewing it.
 - The report shows every active non-waiting thread in flight, including a merged
   PR awaiting close and work with no PR. Waiting threads appear in Needs you,
-  not in two contradictory sections. Closed beads remain in Shipped.
+  not in two contradictory sections. Closed tasks remain in Shipped.
 - Detail uses its row's state, not a second classification from its slower
-  full-bead lookup. That lookup only supplies description and notes.
+  full-task lookup. That lookup only supplies description and notes.
 - Context keeps summarizing no-agent threads, using the same group as the
   other views.
 
@@ -97,12 +97,12 @@ zero-review lifecycle baseline. A known PR belonging to another thread is a
 reference, not this thread's delivery. Detail still exposes reference links.
 
 Display staleness is a `ThreadState` property: waiting over four hours, active
-work/delivery over one day, or blocked over seven days since the bead update.
+work/delivery over one day, or blocked over seven days since the task update.
 Queued work and observations with no timestamp are not called stale. This is
 not the lifecycle policy for releasing claims, verifier evidence, or expiring
 an autonomy lease; none of those policies changes here.
 
-`TestThreadStateMatrixAndViews` enumerates bead status × agent status × PR
+`TestThreadStateMatrixAndViews` enumerates task status × agent status × PR
 state/readiness × rolling-out, and checks the sidebar, context, board, detail,
 digest and report against that one table. Additional tests cover commands,
 background evidence, dependency blocks and selection without losing metadata.
@@ -112,7 +112,7 @@ background evidence, dependency blocks and selection without losing metadata.
 `clocks.go` builds a deterministic, point-in-time `ClockSnapshot` from live
 state without adding synthetic token caps or altering any enforcement gate:
 
-- **Autonomy lease TTLs:** remaining time on active global and per-bead level
+- **Autonomy lease TTLs:** remaining time on active global and per-task level
   8/9 leases (rounded down, e.g. `1h42m`, `12m`, `<1m`, or `expired`), shown
   alongside absolute timestamps in `quartermaster autonomy level` and
   `quartermaster context`.
@@ -129,7 +129,7 @@ state without adding synthetic token caps or altering any enforcement gate:
 - **Rolling-hour autonomy budget headroom:** remaining capacity and next-slot
   rolloff countdown over the 1-hour rolling window read from `journal.jsonl`
   against `[autonomy.budget]` (`dispatches` globally, plus `steps` and
-  `applies` per bead, or `unlimited` when a limit is `0`). When `journal.jsonl`
+  `applies` per task, or `unlimited` when a limit is `0`). When `journal.jsonl`
   cannot be read, budget clocks fail closed as `unavailable` (with `remaining`
   omitted) to match autonomy enforcement rather than advertising synthetic full
   headroom.

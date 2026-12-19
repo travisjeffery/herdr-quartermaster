@@ -619,7 +619,7 @@ func configureSummary(path string, cfg Config, outcome configureOutcome, env con
 		lines = append(lines, "  1. Set repo in "+path+" and initialize the local PostgreSQL store: quartermaster store init && quartermaster store doctor")
 	}
 	lines = append(lines, "  2. Open the coordinator: quartermaster coordinator (or prefix+shift+j in Herdr)")
-	lines = append(lines, "  3. Dispatch or inspect work: quartermaster dispatch <bead> / quartermaster board")
+	lines = append(lines, "  3. Dispatch or inspect work: quartermaster dispatch <task> / quartermaster board")
 	lines = append(lines, fmt.Sprintf("  4. Customize %s anytime (see docs/quickstart.md)", path))
 	return lines
 }

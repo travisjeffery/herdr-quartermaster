@@ -31,7 +31,7 @@ const (
 const (
 	deskQuestionMaxLines = 12
 	deskQuestionLineMax  = 240
-	deskFleetBeadsMax    = 6
+	deskFleetTasksMax    = 6
 )
 
 // resolveContextView picks the context view: an explicit desk or exec, or
@@ -102,7 +102,7 @@ func deskGuideDelegation(cfg Config) (delegate, result string) {
 // deskDecisionView is one Needs Your Decision item. It carries no inbox
 // file: an alert's source stays Layer 2's.
 type deskDecisionView struct {
-	Bead           string                `json:"bead,omitempty"`
+	Task           string                `json:"bead,omitempty"` // compat: phase B (#434)
 	Target         string                `json:"target,omitempty"`
 	Kind           string                `json:"kind"`
 	Reason         string                `json:"reason,omitempty"`
@@ -132,10 +132,10 @@ type deskDecisionView struct {
 type deskDelegationView struct {
 	ID        string    `json:"id"`
 	State     string    `json:"state"`
-	Bead      string    `json:"bead,omitempty"`
+	Task      string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Goal      string    `json:"goal,omitempty"`
 	Summary   string    `json:"summary,omitempty"`
-	Beads     []string  `json:"beads,omitempty"`
+	Tasks     []string  `json:"beads,omitempty"` // compat: phase B (#434)
 	Error     string    `json:"error,omitempty"`
 	CreatedAt time.Time `json:"created_at,omitzero"`
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
@@ -150,7 +150,7 @@ type deskDelegationView struct {
 type deskFleetGroup struct {
 	Group string   `json:"group"`
 	Count int      `json:"count"`
-	Beads []string `json:"beads,omitempty"`
+	Tasks []string `json:"beads,omitempty"` // compat: phase B (#434)
 }
 
 // deskFleetView is the Fleet Snapshot.
@@ -194,7 +194,7 @@ type deskContextInput struct {
 }
 
 // deskDecisionKind is what a decision_needed is about, from its key
-// (deskDecisionKey: kind|bead|key): prompt, agent_blocked, needs_me or alert.
+// (deskDecisionKey: kind|task|key): prompt, agent_blocked, needs_me or alert.
 func deskDecisionKind(e DeskEvent) string {
 	if kind, _, ok := strings.Cut(e.Key, "|"); ok && kind != "" {
 		return kind
@@ -221,17 +221,17 @@ func deskAnswerHint(cfg Config, kind string, e DeskEvent) string {
 		}
 		return fmt.Sprintf("quartermaster answer %s %s --expect %s --by %s", e.Target, choice, e.ExpectHash, op)
 	case kind == "prompt" && e.ExpectHash != "":
-		return fmt.Sprintf("quartermaster answer %s <choice> --expect %s --class %s --by %s", e.Bead, e.ExpectHash, class, op)
+		return fmt.Sprintf("quartermaster answer %s <choice> --expect %s --class %s --by %s", e.Task, e.ExpectHash, class, op)
 	case kind == "needs_me" && strings.HasPrefix(e.Question, "RUN: "):
-		return fmt.Sprintf("the operator runs it; report the result with `quartermaster tell %s \"<result>\"`", e.Bead)
+		return fmt.Sprintf("the operator runs it; report the result with `quartermaster tell %s \"<result>\"`", e.Task)
 	case kind == "needs_me" && e.ExpectHash != "":
-		return fmt.Sprintf("quartermaster answer %s <choice> --question --expect %s --by %s", e.Bead, e.ExpectHash, op)
+		return fmt.Sprintf("quartermaster answer %s <choice> --question --expect %s --by %s", e.Task, e.ExpectHash, op)
 	case kind == "needs_me":
-		return fmt.Sprintf("the operator answers; pass it on with `quartermaster tell %s \"<answer>\"`", e.Bead)
+		return fmt.Sprintf("the operator answers; pass it on with `quartermaster tell %s \"<answer>\"`", e.Task)
 	case kind == "agent_blocked":
-		return fmt.Sprintf("herdr agent read %s --source recent-unwrapped --lines 120", agentName(e.Bead))
-	case e.Bead != "":
-		return fmt.Sprintf("quartermaster show %s", e.Bead)
+		return fmt.Sprintf("herdr agent read %s --source recent-unwrapped --lines 120", agentName(e.Task))
+	case e.Task != "":
+		return fmt.Sprintf("quartermaster show %s", e.Task)
 	}
 	return ""
 }
@@ -246,7 +246,7 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 		case DeskDecisionNeeded:
 			kind := deskDecisionKind(e.DeskEvent)
 			v := deskDecisionView{
-				Bead: e.Bead, Target: e.Target, Kind: kind, Reason: e.Reason, Class: e.Class, Question: e.Question,
+				Task: e.Task, Target: e.Target, Kind: kind, Reason: e.Reason, Class: e.Class, Question: e.Question,
 				Options: e.Options, Recommendation: e.Recommendation, ExpectHash: e.ExpectHash,
 				Answer: deskAnswerHint(cfg, kind, e.DeskEvent), TapLinks: e.TapLinks, Summary: e.Summary, At: e.At,
 				ID: deskEventID(e.File),
@@ -272,8 +272,8 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 		if d.Terminal && !hasResult {
 			continue
 		}
-		v := deskDelegationView{ID: d.ID, State: deskDelegationOutcome(d), Bead: d.Bead, Goal: d.Goal, Summary: d.Summary,
-			Beads: d.Beads, Error: d.Error, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt}
+		v := deskDelegationView{ID: d.ID, State: deskDelegationOutcome(d), Task: d.Task, Goal: d.Goal, Summary: d.Summary,
+			Tasks: d.Tasks, Error: d.Error, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt}
 		if hasResult {
 			v.Result, v.Ack = string(r.Kind), deskAckHint(d.ID)
 		}
@@ -285,8 +285,8 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 			continue
 		}
 		// The delegation itself is unreadable; its result still counts.
-		doc.Delegations = append(doc.Delegations, deskDelegationView{ID: id, State: r.Reason, Bead: r.Bead, Goal: r.Question,
-			Summary: r.Summary, Beads: r.Beads, UpdatedAt: r.At, Result: string(r.Kind), Ack: deskAckHint(id)})
+		doc.Delegations = append(doc.Delegations, deskDelegationView{ID: id, State: r.Reason, Task: r.Task, Goal: r.Question,
+			Summary: r.Summary, Tasks: r.Tasks, UpdatedAt: r.At, Result: string(r.Kind), Ack: deskAckHint(id)})
 	}
 	sort.SliceStable(doc.Delegations, func(i, j int) bool {
 		a, b := doc.Delegations[i], doc.Delegations[j]
@@ -341,7 +341,7 @@ func buildDeskFleet(cfg Config, in deskContextInput) deskFleetView {
 	byGroup := map[Group][]string{}
 	for _, t := range in.threads {
 		g := classify(t)
-		byGroup[g] = append(byGroup[g], t.Bead.ID)
+		byGroup[g] = append(byGroup[g], t.Task.ID)
 		if g == GroupNeedsYou {
 			if parked, _, _ := classifyNeedsYou(cfg, t, in.snoozes, in.now); parked {
 				f.NeedsYouParked++
@@ -355,10 +355,10 @@ func buildDeskFleet(cfg Config, in deskContextInput) deskFleetView {
 		}
 		sort.Strings(ids)
 		shown := ids
-		if len(shown) > deskFleetBeadsMax {
-			shown = shown[:deskFleetBeadsMax]
+		if len(shown) > deskFleetTasksMax {
+			shown = shown[:deskFleetTasksMax]
 		}
-		f.Threads = append(f.Threads, deskFleetGroup{Group: groupKey(g), Count: len(ids), Beads: shown})
+		f.Threads = append(f.Threads, deskFleetGroup{Group: groupKey(g), Count: len(ids), Tasks: shown})
 	}
 	return f
 }
@@ -406,10 +406,10 @@ func renderDeskContext(doc deskContextDoc, now time.Time, asJSON bool) (string, 
 
 func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 	head := []string{}
-	more := "quartermaster show " + d.Bead
+	more := "quartermaster show " + d.Task
 	switch {
-	case d.Bead != "":
-		head = append(head, d.Bead)
+	case d.Task != "":
+		head = append(head, d.Task)
 	case d.Target != "":
 		head = append(head, d.Target)
 		more = "quartermaster prompt " + d.Target
@@ -476,9 +476,9 @@ func writeDeskDecisionRepeat(b *strings.Builder, d deskDecisionView) {
 	head := []string{}
 	more := ""
 	switch {
-	case d.Bead != "":
-		head = append(head, d.Bead)
-		more = "quartermaster show " + d.Bead
+	case d.Task != "":
+		head = append(head, d.Task)
+		more = "quartermaster show " + d.Task
 	case d.Target != "":
 		head = append(head, d.Target)
 		more = "quartermaster prompt " + d.Target
@@ -509,7 +509,7 @@ func writeDeskDecisionRepeat(b *strings.Builder, d deskDecisionView) {
 }
 
 func writePreSurfaceNote(b *strings.Builder, n PreSurfaceNote) {
-	label := n.Bead
+	label := n.Task
 	if label == "" {
 		label = n.ItemID
 	}
@@ -518,8 +518,8 @@ func writePreSurfaceNote(b *strings.Builder, n PreSurfaceNote) {
 
 func writeDeskDelegation(b *strings.Builder, d deskDelegationView, now time.Time) {
 	head := []string{d.ID, d.State}
-	if d.Bead != "" {
-		head = append(head, "bead "+d.Bead)
+	if d.Task != "" {
+		head = append(head, "task "+d.Task)
 	}
 	if !d.UpdatedAt.IsZero() {
 		head = append(head, ago(d.UpdatedAt, now))
@@ -534,8 +534,8 @@ func writeDeskDelegation(b *strings.Builder, d deskDelegationView, now time.Time
 	if d.Summary != "" {
 		fmt.Fprintf(b, "  summary: %s\n", shortTitle(d.Summary, 400))
 	}
-	if len(d.Beads) > 0 {
-		fmt.Fprintf(b, "  beads: %s\n", strings.Join(d.Beads, ", "))
+	if len(d.Tasks) > 0 {
+		fmt.Fprintf(b, "  tasks: %s\n", strings.Join(d.Tasks, ", "))
 	}
 	if d.Error != "" {
 		fmt.Fprintf(b, "  error: %s\n", shortTitle(d.Error, 200))
@@ -559,10 +559,10 @@ func writeDeskFleet(b *strings.Builder, f deskFleetView) {
 			}
 			counts = append(counts, c)
 			more := ""
-			if g.Count > len(g.Beads) {
-				more = fmt.Sprintf(" +%d", g.Count-len(g.Beads))
+			if g.Count > len(g.Tasks) {
+				more = fmt.Sprintf(" +%d", g.Count-len(g.Tasks))
 			}
-			ids = append(ids, name+": "+strings.Join(g.Beads, ", ")+more)
+			ids = append(ids, name+": "+strings.Join(g.Tasks, ", ")+more)
 		}
 		fmt.Fprintf(b, "- threads: %s\n", strings.Join(counts, ", "))
 		fmt.Fprintf(b, "  %s\n", strings.Join(ids, " · "))
@@ -681,7 +681,7 @@ func deskContextCmdWith(cfg Config, in deskContextInput, asJSON bool, out io.Wri
 		in.warnings = slices.Clone(base.warnings)
 		ledger, ledgerErr := loadOutboxLedger()
 		if ledgerErr != nil {
-			in.warnings = append(in.warnings, "outbox ledger: "+ledgerErr.Error()+"; decisions are marked withheld and not announced as new (quartermaster show <bead>)")
+			in.warnings = append(in.warnings, "outbox ledger: "+ledgerErr.Error()+"; decisions are marked withheld and not announced as new (quartermaster show <task>)")
 		} else {
 			in.ledger = &ledger
 		}

@@ -8,12 +8,12 @@ import (
 )
 
 // gcItem is one thing the tidy view offers to clean up, the evidence for it,
-// and which of the bulk actions apply. A bead appears once, its findings merged.
+// and which of the bulk actions apply. A task appears once, its findings merged.
 type gcItem struct {
-	bead     Bead
+	task     Task
 	kinds    []string // stale claim, likely stale, auto-closed, leftover
 	evidence []string
-	// agent is a live agent still named for the bead, which enter focuses.
+	// agent is a live agent still named for the task, which enter focuses.
 	agent string
 	// keep is why its worktree must stay; resolve is refused while it is set.
 	keep string
@@ -29,25 +29,25 @@ type gcItem struct {
 // --brief, which keeps close_reason; candidates are the leftover worktrees
 // classifySweep found, already inspected.
 type gcInputs struct {
-	active     []Bead
-	closed     []Bead
+	active     []Task
+	closed     []Task
 	agents     []Agent
 	prs        map[string]PR
 	inbox      []InboxItem
-	bare       []Bead // active beads with no agent and no worktree
+	bare       []Task // active tasks with no agent and no worktree
 	candidates []sweepCandidate
 }
 
-// gcItems builds the tidy view's list: stale claims first, then beads flagged
-// likely stale, then closed beads still holding a worktree or an agent.
+// gcItems builds the tidy view's list: stale claims first, then tasks flagged
+// likely stale, then closed tasks still holding a worktree or an agent.
 func gcItems(prefix string, in gcInputs, now time.Time) []gcItem {
 	byID := map[string]*gcItem{}
 	var order []string
-	item := func(b Bead) *gcItem {
+	item := func(b Task) *gcItem {
 		if it, ok := byID[b.ID]; ok {
 			return it
 		}
-		it := &gcItem{bead: b, canClose: b.Status != StatusClosed}
+		it := &gcItem{task: b, canClose: b.Status != StatusClosed}
 		byID[b.ID] = it
 		order = append(order, b.ID)
 		return it
@@ -71,21 +71,21 @@ func gcItems(prefix string, in gcInputs, now time.Time) []gcItem {
 		}
 	}
 
-	active := map[string]Bead{}
+	active := map[string]Task{}
 	for _, b := range in.active {
 		active[b.ID] = b
 	}
-	closed := map[string]Bead{}
+	closed := map[string]Task{}
 	for _, b := range in.closed {
 		closed[b.ID] = b
 	}
-	// The latest unhandled item of each kind per bead.
+	// The latest unhandled item of each kind per task.
 	latest := map[string]InboxItem{}
 	for _, it := range in.inbox {
 		if it.Kind != EventLikelyStale && it.Kind != EventAutoClosed {
 			continue
 		}
-		k := it.Bead + "\x00" + string(it.Kind)
+		k := it.Task + "\x00" + string(it.Kind)
 		if prev, ok := latest[k]; !ok || it.At.After(prev.At) {
 			latest[k] = it
 		}
@@ -97,12 +97,12 @@ func gcItems(prefix string, in gcInputs, now time.Time) []gcItem {
 	sort.Strings(keys)
 	for _, k := range keys {
 		ev := latest[k]
-		b, ok := active[ev.Bead]
+		b, ok := active[ev.Task]
 		if !ok {
-			b, ok = closed[ev.Bead]
+			b, ok = closed[ev.Task]
 		}
 		if !ok {
-			b = Bead{ID: ev.Bead, Status: StatusClosed}
+			b = Task{ID: ev.Task, Status: StatusClosed}
 		}
 		item(b).inboxFiles = append(item(b).inboxFiles, ev.File)
 		if ev.Kind == EventLikelyStale && b.Status == StatusClosed {
@@ -125,9 +125,9 @@ func gcItems(prefix string, in gcInputs, now time.Time) []gcItem {
 	}
 
 	for _, c := range in.candidates {
-		b, ok := beadForBranch(prefix, c.Branch, in.closed)
+		b, ok := taskForBranch(prefix, c.Branch, in.closed)
 		if !ok {
-			continue // merged or prunable but not a closed bead's: quartermaster sweep's job
+			continue // merged or prunable but not a closed task's: quartermaster sweep's job
 		}
 		it := item(b)
 		it.kinds = append(it.kinds, "leftover worktree")
@@ -153,7 +153,7 @@ func gcItems(prefix string, in gcInputs, now time.Time) []gcItem {
 		if !containsKind(it.kinds, "leftover worktree") {
 			it.kinds = append(it.kinds, "leftover agent")
 		}
-		it.evidence = append(it.evidence, fmt.Sprintf("agent %s (%s %s) still open on a closed bead", a.Name, a.Kind, a.Status))
+		it.evidence = append(it.evidence, fmt.Sprintf("agent %s (%s %s) still open on a closed task", a.Name, a.Kind, a.Status))
 		if a.Status == "working" {
 			it.canResolve = false
 			if it.keep == "" {
@@ -180,22 +180,22 @@ func containsKind(kinds []string, k string) bool {
 
 // gcSearch is what '/' matches in the tidy view.
 func (it gcItem) search() string {
-	return searchText(it.bead.ID, it.bead.Title, strings.Join(it.kinds, " "), strings.Join(it.evidence, " "))
+	return searchText(it.task.ID, it.task.Title, strings.Join(it.kinds, " "), strings.Join(it.evidence, " "))
 }
 
-// loadGC gathers the tidy view's inputs: closed beads, worktrees and their git
+// loadGC gathers the tidy view's inputs: closed tasks, worktrees and their git
 // state. It is slow (bd, git per worktree) and runs off the UI.
 func loadGC(cfg Config, h Herdr, data boardData) ([]gcItem, error) {
-	closed, err := Beads{}.list("--status", StatusClosed, "--brief")
+	closed, err := Tasks{}.list("--status", StatusClosed, "--brief")
 	if err != nil {
 		return nil, err
 	}
-	var active []Bead
+	var active []Task
 	live := map[string]bool{}
 	for _, a := range data.Agents {
 		live[a.Name] = true
 	}
-	for _, b := range data.Beads {
+	for _, b := range data.Tasks {
 		if b.Status != StatusOpen {
 			active = append(active, b)
 		}
@@ -212,8 +212,8 @@ func loadGC(cfg Config, h Herdr, data boardData) ([]gcItem, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Only closed beads' worktrees: a merged or prunable one with no
-		// closed bead is quartermaster sweep's.
+		// Only closed tasks' worktrees: a merged or prunable one with no
+		// closed task is quartermaster sweep's.
 		for _, c := range classifySweep(repo, cfg.BranchPrefix, wts, nil, closed) {
 			if !c.Prunable || len(c.Reasons) > 1 {
 				cands = append(cands, c)

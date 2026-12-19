@@ -474,7 +474,7 @@ func TestTapV1Auth(t *testing.T) {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 			var storageReads atomic.Int32
 			inbox := &tapInboxEnv{
-				active: func() ([]Bead, error) {
+				active: func() ([]Task, error) {
 					storageReads.Add(1)
 					return nil, nil
 				},
@@ -637,7 +637,7 @@ func TestTapV1InertnessAndZeroNonces(t *testing.T) {
   "options": [{"number": 1, "label": "Approve", "class": 7}]
 }`)
 	if _, _, err := emitSignal(signalEmitRequest{
-		V: qmpVersion, Bead: "work-0142", Name: "ci", Value: "green", Source: signalAsserted,
+		V: qmpVersion, Task: "work-0142", Name: "ci", Value: "green", Source: signalAsserted,
 		Note: "host path /home/alice/secret and /tap/tok123",
 		Evidence: []signalEvidence{
 			{Kind: "pr", URL: "https://github.com/example/service-api/pull/88"},
@@ -647,15 +647,15 @@ func TestTapV1InertnessAndZeroNonces(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := acquireLease(leaseAcquireRequest{
-		V: qmpVersion, Resource: "iac:staging-west", Bead: "work-0142",
+		V: qmpVersion, Resource: "iac:staging-west", Task: "work-0142",
 		TTLSeconds: 600, Purpose: "apply /home/alice/stack with /tap/evil-lease",
 	}, nil, testUnifiedNow); err != nil {
 		t.Fatal(err)
 	}
 
 	inbox := &tapInboxEnv{
-		active: func() ([]Bead, error) {
-			return []Bead{
+		active: func() ([]Task, error) {
+			return []Task{
 				{
 					ID:     "work-0142",
 					Title:  "Deploy service",
@@ -914,7 +914,7 @@ func TestTapV1CrossAdapterGoldenParity(t *testing.T) {
 			httpEnv.State != localEnv.State ||
 			httpEnv.Terminal != localEnv.Terminal ||
 			httpEnv.Canceled != localEnv.Canceled ||
-			httpEnv.Bead != localEnv.Bead ||
+			httpEnv.Task != localEnv.Task ||
 			httpEnv.Authorization.Status != localEnv.Authorization.Status ||
 			httpEnv.Authorization.Mode != localEnv.Authorization.Mode ||
 			httpEnv.Authorization.EvaluationState != localEnv.Authorization.EvaluationState ||
@@ -1148,7 +1148,7 @@ func TestTapV1EventsPollWaitAndCursorSemantics(t *testing.T) {
 		Kind:     qmpEventDecisionOpened,
 		At:       testUnifiedNow,
 		Audience: []string{"desk", "device"},
-		Subject:  qmpSubject{Bead: "work-0142", Run: testGoalParkedNativeID, Decision: "dec-3e4f5a6b7c8d"},
+		Subject:  qmpSubject{Task: "work-0142", Run: testGoalParkedNativeID, Decision: "dec-3e4f5a6b7c8d"},
 		Data:     hostileData,
 		Text:     "operator secret free text /home/alice/private",
 	}); err != nil {
@@ -1158,7 +1158,7 @@ func TestTapV1EventsPollWaitAndCursorSemantics(t *testing.T) {
 		Kind:     qmpEventSignalSet,
 		At:       testUnifiedNow.Add(time.Second),
 		Audience: []string{"coordinator"},
-		Subject:  qmpSubject{Bead: "work-0142", Signal: "sig-112233445566"},
+		Subject:  qmpSubject{Task: "work-0142", Signal: "sig-112233445566"},
 		Data:     json.RawMessage(`{"name":"ci","value":"green"}`),
 	}); err != nil {
 		t.Fatal(err)
@@ -1230,7 +1230,7 @@ func TestTapV1EventsPollWaitAndCursorSemantics(t *testing.T) {
 			Kind:     qmpEventSignalSet,
 			At:       testUnifiedNow.Add(time.Duration(i+2) * time.Second),
 			Audience: []string{"coordinator"},
-			Subject:  qmpSubject{Bead: "work-0142"},
+			Subject:  qmpSubject{Task: "work-0142"},
 			Data:     json.RawMessage(fmt.Sprintf(`{"n":%d,"pad":"%s"}`, i, strings.Repeat("x", 80))),
 		}); err != nil {
 			t.Fatal(err)
@@ -1262,7 +1262,7 @@ func TestTapV1EventsPollWaitAndCursorSemantics(t *testing.T) {
 			Kind:     qmpEventLeaseAcquired,
 			At:       testUnifiedNow.Add(time.Minute),
 			Audience: []string{"coordinator"},
-			Subject:  qmpSubject{Bead: "work-0142", Lease: "lse-abcdef123456"},
+			Subject:  qmpSubject{Task: "work-0142", Lease: "lse-abcdef123456"},
 		})
 	})
 	rec = v1Request(s, http.MethodGet, "/v1/events?kinds=lease.*&wait=2s", testV1PeerAddr, nil)
@@ -1379,7 +1379,7 @@ func TestTapV1SSERevocationAndLastEventID(t *testing.T) {
 		Kind:     qmpEventDecisionOpened,
 		At:       testUnifiedNow,
 		Audience: []string{"desk", "device"},
-		Subject:  qmpSubject{Bead: "work-0142", Decision: "dec-111111111111"},
+		Subject:  qmpSubject{Task: "work-0142", Decision: "dec-111111111111"},
 		Text:     "secret /home/alice/file /tap/tok1",
 	}); err != nil {
 		t.Fatal(err)
@@ -1448,7 +1448,7 @@ func TestTapV1SSERevocationAndLastEventID(t *testing.T) {
 		Kind:     qmpEventSignalSet,
 		At:       testUnifiedNow.Add(time.Second),
 		Audience: []string{"coordinator"},
-		Subject:  qmpSubject{Bead: "work-other"},
+		Subject:  qmpSubject{Task: "work-other"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1456,7 +1456,7 @@ func TestTapV1SSERevocationAndLastEventID(t *testing.T) {
 		Kind:     qmpEventDecisionOpened,
 		At:       testUnifiedNow.Add(2 * time.Second),
 		Audience: []string{"desk", "device"},
-		Subject:  qmpSubject{Bead: "work-0142", Decision: "dec-222222222222"},
+		Subject:  qmpSubject{Task: "work-0142", Decision: "dec-222222222222"},
 		Text:     "must not leak /home/alice/secret /tap/evil",
 	}); err != nil {
 		t.Fatal(err)
@@ -1488,7 +1488,7 @@ func TestTapV1SSERevocationAndLastEventID(t *testing.T) {
 		Kind:     qmpEventDecisionOpened,
 		At:       testUnifiedNow.Add(3 * time.Second),
 		Audience: []string{"desk", "device"},
-		Subject:  qmpSubject{Bead: "work-0142", Decision: "dec-333333333333"},
+		Subject:  qmpSubject{Task: "work-0142", Decision: "dec-333333333333"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1560,8 +1560,8 @@ func TestTapV1DecisionsSignalsLeasesObligations(t *testing.T) {
 	fp := &fakePane{screens: []string{bashPrompt}}
 
 	inbox := &tapInboxEnv{
-		active: func() ([]Bead, error) {
-			return []Bead{
+		active: func() ([]Task, error) {
+			return []Task{
 				{
 					ID:     "work-0142",
 					Title:  "Approve rollout",
@@ -1595,8 +1595,8 @@ func TestTapV1DecisionsSignalsLeasesObligations(t *testing.T) {
 
 	// Seed 2 signals and 2 leases (1 active, 1 expired).
 	for _, sig := range []signalEmitRequest{
-		{V: qmpVersion, Bead: "work-0142", Name: "build", Value: "pass", Source: signalAsserted, Note: "secret /home/alice/build"},
-		{V: qmpVersion, Bead: "work-0142", Name: "tests", Value: "pass", Source: signalAsserted, Evidence: []signalEvidence{
+		{V: qmpVersion, Task: "work-0142", Name: "build", Value: "pass", Source: signalAsserted, Note: "secret /home/alice/build"},
+		{V: qmpVersion, Task: "work-0142", Name: "tests", Value: "pass", Source: signalAsserted, Evidence: []signalEvidence{
 			{Kind: "run", URL: "https://github.com/example/service-api/actions/runs/1"},
 			{Kind: "url", URL: "http://control-host.example.ts.net:8642/tap/bad"},
 		}},
@@ -1606,13 +1606,13 @@ func TestTapV1DecisionsSignalsLeasesObligations(t *testing.T) {
 		}
 	}
 	if _, err := acquireLease(leaseAcquireRequest{
-		V: qmpVersion, Resource: "deploy:api", Bead: "work-0142",
+		V: qmpVersion, Resource: "deploy:api", Task: "work-0142",
 		TTLSeconds: 600, Purpose: "secret purpose /home/alice/deploy",
 	}, nil, testUnifiedNow); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := acquireLease(leaseAcquireRequest{
-		V: qmpVersion, Resource: "deploy:worker", Bead: "work-0143",
+		V: qmpVersion, Resource: "deploy:worker", Task: "work-0143",
 		TTLSeconds: 60, Purpose: "expired lease",
 	}, nil, testUnifiedNow.Add(-5*time.Minute)); err != nil {
 		t.Fatal(err)
@@ -1671,7 +1671,7 @@ func TestTapV1DecisionsSignalsLeasesObligations(t *testing.T) {
 	if err := json.Unmarshal(recObl.Body.Bytes(), &oblEnv); err != nil {
 		t.Fatal(err)
 	}
-	if len(oblEnv.Obligations) != 1 || !strings.HasPrefix(oblEnv.Obligations[0].CommandDigest, "sha256:") || oblEnv.Obligations[0].Bead != "work-0143" {
+	if len(oblEnv.Obligations) != 1 || !strings.HasPrefix(oblEnv.Obligations[0].CommandDigest, "sha256:") || oblEnv.Obligations[0].Task != "work-0143" {
 		t.Fatalf("unexpected obligations: %+v", oblEnv)
 	}
 
@@ -1954,7 +1954,7 @@ func TestTapV1MidWaitIdentitySwapRevocationGenAndEpochChange(t *testing.T) {
 
 	// Restoring gen-1 and changing events/meta.json epoch returns 410 cursor_expired.
 	revGen.Store("gen-1")
-	if _, err := eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: testUnifiedNow, Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142"}}); err != nil {
+	if _, err := eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: testUnifiedNow, Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142"}}); err != nil {
 		t.Fatal(err)
 	}
 	rec = v1Request(s, http.MethodGet, "/v1/runs?limit=1&cursor="+page.NextCursor, testV1PeerAddr, nil)
@@ -1980,7 +1980,7 @@ func TestTapV1AcceptHeaderNegotiation(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	s := newTestV1Server(t, []string{testV1PeerDevice, testV1Peer2Device}, nil)
 	s.now = func() time.Time { return testUnifiedNow }
-	if _, err := eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: testUnifiedNow, Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142"}}); err != nil {
+	if _, err := eventLogAppend(qmpEvent{Kind: qmpEventSignalSet, At: testUnifiedNow, Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2022,8 +2022,8 @@ func TestTapV1AcceptHeaderNegotiation(t *testing.T) {
 func TestTapV1DecisionReadOnlyGolden(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	inbox := &tapInboxEnv{
-		active: func() ([]Bead, error) {
-			return []Bead{{
+		active: func() ([]Task, error) {
+			return []Task{{
 				ID:     "work-0142",
 				Title:  "Approve release",
 				Status: StatusNeedsMe,
@@ -2069,7 +2069,7 @@ func TestTapV1EventsWaitNoSilentSkipTOCTOU(t *testing.T) {
 
 		if _, err := eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: testUnifiedNow,
-			Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000001"},
+			Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000001"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2078,7 +2078,7 @@ func TestTapV1EventsWaitNoSilentSkipTOCTOU(t *testing.T) {
 		s.v1AfterEventsWait = func() {
 			_, _ = eventLogAppend(qmpEvent{
 				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(time.Second),
-				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000002"},
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000002"},
 			})
 		}
 
@@ -2115,7 +2115,7 @@ func TestTapV1EventsWaitNoSilentSkipTOCTOU(t *testing.T) {
 
 		if _, err := eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: testUnifiedNow,
-			Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000001"},
+			Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000001"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2123,13 +2123,13 @@ func TestTapV1EventsWaitNoSilentSkipTOCTOU(t *testing.T) {
 		runAfter(t, 30*time.Millisecond, func() {
 			_, _ = eventLogAppend(qmpEvent{
 				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(time.Second),
-				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000002"},
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000002"},
 			})
 		})
 		s.v1AfterEventsWait = func() {
 			_, _ = eventLogAppend(qmpEvent{
 				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(2 * time.Second),
-				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000003"},
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000003"},
 			})
 		}
 
@@ -2167,13 +2167,13 @@ func TestTapV1EventsWaitNoSilentSkipTOCTOU(t *testing.T) {
 		runAfter(t, 30*time.Millisecond, func() {
 			_, _ = eventLogAppend(qmpEvent{
 				Kind: qmpEventSignalSet, At: testUnifiedNow,
-				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000011"},
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000011"},
 			})
 		})
 		s.v1AfterEventsWait = func() {
 			_, _ = eventLogAppend(qmpEvent{
 				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(time.Second),
-				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000012"},
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000012"},
 			})
 		}
 
@@ -2211,7 +2211,7 @@ func TestTapV1EventsWaitNoSilentSkipTOCTOU(t *testing.T) {
 		s.v1AfterEventsWait = func() {
 			_, _ = eventLogAppend(qmpEvent{
 				Kind: qmpEventSignalSet, At: testUnifiedNow,
-				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000021"},
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000021"},
 			})
 		}
 
@@ -2250,7 +2250,7 @@ func TestTapV1LeasePaginationWithScrubbedResourcePath(t *testing.T) {
 	wantIDs := make([]string, 0, len(wantOrder))
 	for _, res := range wantOrder {
 		lr, err := acquireLease(leaseAcquireRequest{
-			V: qmpVersion, Resource: res, Bead: "work-0142", TTLSeconds: 600,
+			V: qmpVersion, Resource: res, Task: "work-0142", TTLSeconds: 600,
 		}, nil, testUnifiedNow)
 		if err != nil {
 			t.Fatalf("acquireLease(%q): %v", res, err)
@@ -2314,7 +2314,7 @@ func TestTapV1RunEnvelopeScrubsVerifiedAndEffectsHostPaths(t *testing.T) {
 	dlgSpec := DelegationSpec{
 		Version:   delegationSchemaVersion,
 		ID:        dlgID,
-		Bead:      "work-0142",
+		Task:      "work-0142",
 		Goal:      "Verify deployment artifacts",
 		CreatedAt: testUnifiedNow,
 	}
@@ -2329,7 +2329,7 @@ func TestTapV1RunEnvelopeScrubsVerifiedAndEffectsHostPaths(t *testing.T) {
 		Result: &RunResult{
 			Outcome: DelegationDone,
 			Summary: "verified /home/alice/summary",
-			Beads:   []string{"work-0142"},
+			Tasks:   []string{"work-0142"},
 			Verified: []RunVerification{
 				{
 					Field: "/home/alice/secret/report.md",
@@ -2373,7 +2373,7 @@ func TestTapV1RunEnvelopeScrubsVerifiedAndEffectsHostPaths(t *testing.T) {
 	jev3, _ := json.Marshal(jobEvent{At: testUnifiedNow.Add(2 * time.Second), Kind: jobEventIntent, Attempt: 1, Head: "/var/run/herdr.sock", Class: -1, Level: -1})
 	jev4, _ := json.Marshal(jobEvent{
 		At: testUnifiedNow.Add(3 * time.Second), Kind: jobEventOutcome,
-		Result: resultOK, Head: "/Users/alice/head", BeadStatus: "/tmp/bead-status",
+		Result: resultOK, Head: "/Users/alice/head", TaskStatus: "/tmp/bead-status",
 		PRState: "/home/alice/pr", Checks: "/data/worktrees/checks", Class: -1, Level: -1,
 	})
 	jev5, _ := json.Marshal(jobEvent{At: testUnifiedNow.Add(4 * time.Second), Kind: jobEventDone, Class: -1, Level: -1})
@@ -2421,7 +2421,7 @@ func TestTapV1RunEnvelopeScrubsVerifiedAndEffectsHostPaths(t *testing.T) {
 	}
 	if len(jobEnv.Effects) != 1 || jobEnv.Effects[0].Target != "[redacted-path]" ||
 		jobEnv.Effects[0].Head != "[redacted-path]" || jobEnv.Effects[0].Evidence == nil ||
-		jobEnv.Effects[0].Evidence.BeadStatus != "[redacted-path]" ||
+		jobEnv.Effects[0].Evidence.TaskStatus != "[redacted-path]" ||
 		jobEnv.Effects[0].Evidence.PRState != "[redacted-path]" ||
 		jobEnv.Effects[0].Evidence.Checks != "[redacted-path]" ||
 		jobEnv.Effects[0].Evidence.Head != "[redacted-path]" {
@@ -2464,7 +2464,7 @@ func TestTapV1LongPollRecheckCadenceAndPreEmitRevocation(t *testing.T) {
 	runAfter(t, 25*time.Millisecond, func() {
 		_, _ = eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: testUnifiedNow,
-			Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-secret000001"},
+			Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-secret000001"},
 		})
 	})
 	s.v1AfterEventsWait = func() {
@@ -2479,16 +2479,16 @@ func TestTapV1LongPollRecheckCadenceAndPreEmitRevocation(t *testing.T) {
 	}
 }
 
-func TestTapV1SignalPaginationParentChildAndHyphenBeads(t *testing.T) {
+func TestTapV1SignalPaginationParentChildAndHyphenTasks(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	s := newTestV1Server(t, []string{testV1PeerDevice}, nil)
 	s.now = func() time.Time { return testUnifiedNow }
 
 	// '.' (0x2E) and '-' (0x2D) sort before '/' (0x2F), so naive joined-string
 	// filtering ("work-1.1/deploy" <= "work-1/deploy") would drop child and
-	// hyphen-extended beads across page boundaries.
+	// hyphen-extended tasks across page boundaries.
 	inputs := []struct {
-		bead string
+		task string
 		name string
 	}{
 		{"work-2", "alpha"},
@@ -2500,9 +2500,9 @@ func TestTapV1SignalPaginationParentChildAndHyphenBeads(t *testing.T) {
 	}
 	for _, in := range inputs {
 		if _, _, err := emitSignal(signalEmitRequest{
-			V: qmpVersion, Bead: in.bead, Name: in.name, Value: "green", Source: signalAsserted,
+			V: qmpVersion, Task: in.task, Name: in.name, Value: "green", Source: signalAsserted,
 		}, nil, testUnifiedNow); err != nil {
-			t.Fatalf("emitSignal(%s/%s): %v", in.bead, in.name, err)
+			t.Fatalf("emitSignal(%s/%s): %v", in.task, in.name, err)
 		}
 	}
 
@@ -2538,7 +2538,7 @@ func TestTapV1SignalPaginationParentChildAndHyphenBeads(t *testing.T) {
 					t.Fatalf("page %d len = %d, want 1..%d", pageNum, len(page.Signals), pageSize)
 				}
 				for _, sig := range page.Signals {
-					got = append(got, sig.Bead+"/"+sig.Name)
+					got = append(got, sig.Task+"/"+sig.Name)
 				}
 				if !page.HasMore {
 					if page.NextCursor != "" {
@@ -2594,7 +2594,7 @@ func TestTapV1LongPollErrorChecksRevocationFirst(t *testing.T) {
 		sb, _ := json.Marshal(DelegationSpec{
 			Version:   delegationSchemaVersion,
 			ID:        dlgID,
-			Bead:      "work-0142",
+			Task:      "work-0142",
 			Goal:      "Wait on active run",
 			CreatedAt: testUnifiedNow,
 		})
@@ -2642,7 +2642,7 @@ func TestTapV1LongPollErrorChecksRevocationFirst(t *testing.T) {
 
 		if _, err := eventLogAppend(qmpEvent{
 			Kind: qmpEventSignalSet, At: testUnifiedNow,
-			Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000001"},
+			Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000001"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2685,7 +2685,7 @@ func TestTapV1LongPollErrorChecksRevocationFirst(t *testing.T) {
 			_ = os.WriteFile(metaPath, updated, 0o600)
 			_, _ = eventLogAppend(qmpEvent{
 				Kind: qmpEventSignalSet, At: testUnifiedNow.Add(time.Second),
-				Audience: []string{"coordinator"}, Subject: qmpSubject{Bead: "work-0142", Signal: "sig-000000000002"},
+				Audience: []string{"coordinator"}, Subject: qmpSubject{Task: "work-0142", Signal: "sig-000000000002"},
 			})
 		})
 
@@ -2716,13 +2716,13 @@ func TestV2AuthB_T2aLiteralRouteAbsenceAndZeroNonces(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
 
-	b := Bead{
+	b := Task{
 		ID:     "work-0142",
 		Status: StatusNeedsMe,
 		Notes:  "QUESTION: Proceed with rollout? Recommendation: 1 — safe.\nOPTIONS:\n1. Proceed\n2. Hold\nCLASS: 5 — dev rollout",
 	}
 	inbox := &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{b}, nil },
+		active: func() ([]Task, error) { return []Task{b}, nil },
 		agents: func() ([]Agent, error) { return nil, nil },
 	}
 	s := newTestV1Server(t, []string{testV1PeerDevice}, inbox)

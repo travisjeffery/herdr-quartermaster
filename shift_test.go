@@ -65,7 +65,7 @@ func initTestGitWorktree(t *testing.T) (repoDir, wtDir, branch, headSHA string) 
 }
 
 type fakeShiftHarness struct {
-	bead        Bead
+	task        Task
 	agents      []Agent
 	worktrees   []Worktree
 	workspaces  []Workspace
@@ -97,21 +97,21 @@ type fakeShiftHarness struct {
 
 func (f *fakeShiftHarness) env(cfg Config) shiftEnv {
 	return shiftEnv{
-		show: func(id string) (Bead, error) {
-			if f.bead.ID == id {
-				return f.bead, nil
+		show: func(id string) (Task, error) {
+			if f.task.ID == id {
+				return f.task, nil
 			}
-			return Bead{}, errBeadNotFound
+			return Task{}, errTaskNotFound
 		},
 		note: func(id, text string) error {
 			f.notes = append(f.notes, text)
-			if f.bead.Notes != "" {
-				f.bead.Notes += "\n"
+			if f.task.Notes != "" {
+				f.task.Notes += "\n"
 			}
-			f.bead.Notes += text
+			f.task.Notes += text
 			return nil
 		},
-		enforce: func(b Bead, by string) (string, error) {
+		enforce: func(b Task, by string) (string, error) {
 			return allow(b.ID, by, "shift", classHousekeeping, f.level, "")
 		},
 		agents: func(host string) ([]Agent, error) {
@@ -219,7 +219,7 @@ func TestShiftWorktreeHandoffArtifactNoteFreshSessionAndGitPreserved(t *testing.
 	cfg.WorkerAgent = "pi"
 
 	f := &fakeShiftHarness{
-		bead: Bead{
+		task: Task{
 			ID:          "task-1",
 			Title:       "Long multi-round task",
 			Status:      StatusInProgress,
@@ -253,12 +253,12 @@ func TestShiftWorktreeHandoffArtifactNoteFreshSessionAndGitPreserved(t *testing.
 		},
 		review: &ReviewLoopState{
 			Version:      1,
-			Bead:         "task-1",
+			Task:         "task-1",
 			State:        "changes_requested",
 			CurrentRound: 1,
 			MaxRounds:    2,
 			LastHeadSHA:  headSHA,
-			ReviewerBead: "task-rev-1",
+			ReviewerTask: "task-rev-1",
 			Rounds: []ReviewRound{{
 				Round:   1,
 				HeadSHA: headSHA,
@@ -275,7 +275,7 @@ func TestShiftWorktreeHandoffArtifactNoteFreshSessionAndGitPreserved(t *testing.
 		milestones: []MilestoneRecord{{
 			Version: 1,
 			At:      t0,
-			Bead:    "task-1",
+			Task:    "task-1",
 			Phase:   "pr_opened",
 			Status:  "ok",
 			Summary: "Opened PR #55",
@@ -471,7 +471,7 @@ func TestShiftRoleDirWithoutWorktree(t *testing.T) {
 
 	wtCalled := false
 	f := &fakeShiftHarness{
-		bead: Bead{
+		task: Task{
 			ID:       "task-rev",
 			Title:    "Review gateway changes",
 			Status:   StatusInProgress,
@@ -538,7 +538,7 @@ func TestShiftRefusesActiveTurnBlockedAndLowAutonomy(t *testing.T) {
 
 	baseHarness := func(status string, level int) *fakeShiftHarness {
 		return &fakeShiftHarness{
-			bead: Bead{
+			task: Task{
 				ID:       "task-guard",
 				Title:    "Investigate latency",
 				Status:   StatusInProgress,
@@ -638,20 +638,20 @@ func TestShiftExitedWorkerSplitPaneQueuedBriefAndValidation(t *testing.T) {
 
 	// Validation fail-closed cases.
 	fVal := &fakeShiftHarness{
-		bead:  Bead{ID: "task-closed", Status: StatusClosed},
+		task:  Task{ID: "task-closed", Status: StatusClosed},
 		level: 5,
 		now:   t0,
 	}
 	if _, err := shiftWorker(cfg, fVal.env(cfg), "../escape", ShiftOpts{}); !errors.Is(err, errShift) {
-		t.Fatalf("invalid bead id should fail closed: %v", err)
+		t.Fatalf("invalid task id should fail closed: %v", err)
 	}
 	if _, err := shiftWorker(cfg, fVal.env(cfg), "task-closed", ShiftOpts{}); !errors.Is(err, errShift) || !strings.Contains(err.Error(), "closed") {
-		t.Fatalf("closed bead should fail closed: %v", err)
+		t.Fatalf("closed task should fail closed: %v", err)
 	}
 
 	// Exited worker (no live agent) with an existing free pane reuses pane and queues brief on agent_not_ready.
 	fExited := &fakeShiftHarness{
-		bead: Bead{
+		task: Task{
 			ID:       "task-1",
 			Title:    "Resume cleanly",
 			Status:   StatusInProgress,
@@ -680,7 +680,7 @@ func TestShiftExitedWorkerSplitPaneQueuedBriefAndValidation(t *testing.T) {
 
 	// Workspace with a second manual pane splits instead of hijacking the manual pane.
 	fSplit := &fakeShiftHarness{
-		bead: Bead{
+		task: Task{
 			ID:       "task-1",
 			Title:    "Split beside manual pane",
 			Status:   StatusInProgress,
@@ -712,7 +712,7 @@ func TestShiftExitedWorkerSplitPaneQueuedBriefAndValidation(t *testing.T) {
 func TestShiftFormatsUncappedReviewLoopWithoutSlashZero(t *testing.T) {
 	h := ShiftHandoff{
 		ShiftNumber: 1,
-		Bead:        "task-uncap",
+		Task:        "task-uncap",
 		Workdir:     "/wt/task-uncap",
 		Branch:      "topic/uncap",
 		HeadSHA:     testHeadSHA3,
@@ -734,7 +734,7 @@ func TestShiftFormatsUncappedReviewLoopWithoutSlashZero(t *testing.T) {
 	}
 
 	brief := buildShiftBrief(
-		Bead{ID: "task-uncap", Title: "Uncapped shift", Status: StatusInProgress},
+		Task{ID: "task-uncap", Title: "Uncapped shift", Status: StatusInProgress},
 		EffectiveRole{Name: roleImplementer, Worktree: true, Brief: roleImplementer},
 		h,
 		"/state/handoffs/task-uncap.json",

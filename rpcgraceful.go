@@ -54,7 +54,7 @@ func (s *rpcSupervisor) stopGraceful(req rpcRequest) rpcReply {
 	defer s.promptMu.Unlock()
 	validate := func() error { // caller holds s.mu
 		st := s.status
-		if !st.GracefulStop || st.Generation == "" || req.Expected == nil || *req.Expected != rpcStopSelection(st, rpcParked(s.worker.Bead)) {
+		if !st.GracefulStop || st.Generation == "" || req.Expected == nil || *req.Expected != rpcStopSelection(st, rpcParked(s.worker.Task)) {
 			return errors.New("worker identity changed or graceful-stop capability absent; re-inspect")
 		}
 		if s.stopping || st.Phase != "idle" || st.Error != "" || st.SessionID == "" || st.SessionFile == "" || st.ChildPID <= 0 {
@@ -68,7 +68,7 @@ func (s *rpcSupervisor) stopGraceful(req rpcRequest) rpcReply {
 	if err != nil {
 		return fail(err)
 	}
-	if err := rpcSettledReceipts(s.worker.Bead); err != nil {
+	if err := rpcSettledReceipts(s.worker.Task); err != nil {
 		return fail(err)
 	}
 	p := s.proc
@@ -103,7 +103,7 @@ func (s *rpcSupervisor) stopGraceful(req rpcRequest) rpcReply {
 		if arg != "--quartermaster-control" {
 			continue
 		}
-		c, ok := piControlFor(agentName(s.worker.Bead))
+		c, ok := piControlFor(agentName(s.worker.Task))
 		if !ok {
 			return fail(errors.New("pi guard unavailable; graceful stop refused"))
 		}

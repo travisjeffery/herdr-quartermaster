@@ -393,8 +393,8 @@ func pgevReadBounds(ctx context.Context, q pgevQuerier) (pgevSnapshot, error) {
 func pgevQueryEvents(ctx context.Context, q pgevQuerier, after int64, f store.EventFilter, limit int) ([]store.ProtocolEvent, bool, error) {
 	conds := []string{"seq > $1"}
 	args := []any{after}
-	if f.Bead != "" {
-		args = append(args, f.Bead)
+	if f.Task != "" {
+		args = append(args, f.Task)
 		conds = append(conds, fmt.Sprintf("payload->'subject'->>'bead' = $%d", len(args)))
 	}
 	if len(f.Kinds) > 0 {
@@ -542,7 +542,7 @@ func (e *EventStore) Append(ctx context.Context, ev store.ProtocolEvent) (store.
 			$8, $9, $10)
 		RETURNING seq
 	`, ev.ID, meta.lineage, meta.epoch, ev.Kind, strings.Join(audiences, ","), audiences,
-		ev.Subject.Bead, ev.Subject.Run, payload, ev.At).Scan(&seq); err != nil {
+		ev.Subject.Task, ev.Subject.Run, payload, ev.At).Scan(&seq); err != nil {
 		return store.ProtocolEvent{}, fmt.Errorf("insert qm_core.events: %w", err)
 	}
 	if store.IsDeviceNotifyEvent(ev) {
@@ -770,11 +770,11 @@ func (e *EventStore) pollScoped(ctx context.Context, req store.ScopedEventPollRe
 	if !req.GrantExpiresAt.IsZero() && !now.Before(req.GrantExpiresAt.UTC()) {
 		return store.ScopedEventPage{}, store.EventBounds{}, store.NewCodedError("not_authorized", store.ErrUnauthorized, false, nil, "caller grant has expired")
 	}
-	if scope.Bead != "" {
-		if filter.Bead != "" && filter.Bead != scope.Bead {
-			return store.ScopedEventPage{}, store.EventBounds{}, store.NewCodedError("not_authorized", store.ErrUnauthorized, false, nil, "requested bead is outside caller scope")
+	if scope.Task != "" {
+		if filter.Task != "" && filter.Task != scope.Task {
+			return store.ScopedEventPage{}, store.EventBounds{}, store.NewCodedError("not_authorized", store.ErrUnauthorized, false, nil, "requested task is outside caller scope")
 		}
-		filter.Bead = scope.Bead
+		filter.Task = scope.Task
 	}
 	if scope.Audience != "" {
 		if len(filter.Audiences) > 0 {

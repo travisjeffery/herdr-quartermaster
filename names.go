@@ -9,14 +9,14 @@ type rename struct {
 	Pane, From, To string
 }
 
-// nameFixes finds agents working an active bead under the wrong name: the only
-// agent inside the bead's linked worktree, while no agent carries the bead's
-// name. Quartermaster ties an agent to its bead by name alone, so a misnamed
+// nameFixes finds agents working an active task under the wrong name: the only
+// agent inside the task's linked worktree, while no agent carries the task's
+// name. Quartermaster ties an agent to its task by name alone, so a misnamed
 // worker drops out of the sidebar, the prompts and the inbox. An agent already
-// named after another active bead, or the coordinator, is never renamed. A
+// named after another active task, or the coordinator, is never renamed. A
 // coordinator still named flatcircle, kelpie or shepherd, from before a rename,
 // becomes quartermaster's.
-func nameFixes(cfg Config, active []Bead, agents []Agent, prs map[string]PR, wts map[string][]Worktree) []rename {
+func nameFixes(cfg Config, active []Task, agents []Agent, prs map[string]PR, wts map[string][]Worktree) []rename {
 	named := map[string]bool{}
 	for _, a := range agents {
 		named[a.Name] = true
@@ -38,7 +38,7 @@ func nameFixes(cfg Config, active []Bead, agents []Agent, prs map[string]PR, wts
 		if named[want] {
 			continue
 		}
-		wt, ok := beadWorktree(cfg, b, prs, wts[filepath.Clean(cfg.repoFor(b))])
+		wt, ok := taskWorktree(cfg, b, prs, wts[filepath.Clean(cfg.repoFor(b))])
 		if !ok {
 			continue
 		}

@@ -43,7 +43,7 @@ func renderBoard(m *board, w, hgt int) string {
 	if line := filterLine(m.queueFilter); line != "" && m.view == viewQueue {
 		add(ansiCyan, line)
 	}
-	// The bottom three lines: the selected bead's latest note, the status or
+	// The bottom three lines: the selected task's latest note, the status or
 	// question being asked, and the key hint.
 	rowOffset := len(lines)
 	body := max(0, hgt-len(lines)-3)
@@ -76,10 +76,10 @@ func renderBoard(m *board, w, hgt int) string {
 			var detail []styledLine
 			if m.view == viewDetail && m.sel() != nil {
 				r := m.sel()
-				if r.bead.ID != m.scrolledOn {
-					m.scroll, m.scrolledOn = 0, r.bead.ID
+				if r.task.ID != m.scrolledOn {
+					m.scroll, m.scrolledOn = 0, r.task.ID
 				}
-				detail = append(rpcBoardDetail(*r, m.now()), detailLines(*r, m.details[r.bead.ID], w)...)
+				detail = append(rpcBoardDetail(*r, m.now()), detailLines(*r, m.details[r.task.ID], w)...)
 				m.scroll = min(m.scroll, max(0, len(detail)-1))
 				detail = detail[m.scroll:]
 			}
@@ -96,7 +96,7 @@ func renderBoard(m *board, w, hgt int) string {
 			preview = r.pending.bannerLine()
 		} else if r.run != "" {
 			preview = "RUN: " + r.run
-		} else if latest, _ := notesSplit(r.bead.Notes); latest != "" {
+		} else if latest, _ := notesSplit(r.task.Notes); latest != "" {
 			preview = latest
 		}
 	} else if it := m.queueSel(); it != nil && m.view == viewQueue {
@@ -178,7 +178,7 @@ func (m *board) recordConfirmHits(screenRow int, text, keys string) {
 }
 
 // titleLine says how much is open, how much needs the user, and how fresh
-// the beads are: a first paint from the cache says so until bd answers.
+// the tasks are: a first paint from the cache says so until bd answers.
 func (m *board) titleLine() string {
 	total, needs := boardCounts(m.all)
 	parts := []string{"quartermaster", fmt.Sprintf("%d open", total)}
@@ -235,7 +235,7 @@ func (m *board) titleLine() string {
 					parts = append(parts, "/"+m.queueFilter.query)
 				}
 			}
-			parts = append(parts, m.ans.beadID)
+			parts = append(parts, m.ans.taskID)
 			switch m.ans.kind {
 			case answerKindPrompt:
 				parts = append(parts, "approval prompt")
@@ -252,7 +252,7 @@ func (m *board) titleLine() string {
 			}
 			if m.ans.loading {
 				parts = append(parts, "loading…")
-			} else if pa := m.pendingAnswerFor(m.ans.beadID); pa != nil {
+			} else if pa := m.pendingAnswerFor(m.ans.taskID); pa != nil {
 				parts = append(parts, pa.optionTag())
 			}
 		}
@@ -267,14 +267,14 @@ func (m *board) titleLine() string {
 		parts = append(parts, "by "+m.sort.String())
 	}
 	switch {
-	case m.beadsErr != "":
-		parts = append(parts, "bd failed: "+m.beadsErr)
-	case m.data.BeadsAt.IsZero() && m.beadsLoading:
-		parts = append(parts, "loading beads…")
-	case m.beadsLoading:
-		parts = append(parts, "beads "+strings.TrimSuffix(ago(m.data.BeadsAt, m.now()), " ago")+" old, refreshing…")
-	case !m.data.BeadsAt.IsZero():
-		parts = append(parts, "beads "+ago(m.data.BeadsAt, m.now()))
+	case m.tasksErr != "":
+		parts = append(parts, "bd failed: "+m.tasksErr)
+	case m.data.TasksAt.IsZero() && m.tasksLoading:
+		parts = append(parts, "loading tasks…")
+	case m.tasksLoading:
+		parts = append(parts, "tasks "+strings.TrimSuffix(ago(m.data.TasksAt, m.now()), " ago")+" old, refreshing…")
+	case !m.data.TasksAt.IsZero():
+		parts = append(parts, "tasks "+ago(m.data.TasksAt, m.now()))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -308,7 +308,7 @@ func (m *board) hintFor(w int) string {
 		if compact {
 			return "j/k move  ↵ jump  i ack  esc back"
 		}
-		return "j/k move  ↵ jump to bead  i ack inbox  r refresh  E/esc back  ? help"
+		return "j/k move  ↵ jump to task  i ack inbox  r refresh  E/esc back  ? help"
 	case m.view == viewQueue:
 		if it := m.queueSel(); it != nil && it.kind == queueKindRun {
 			return "↵/A inspect RUN  p copy  / find  Q back"
@@ -407,7 +407,7 @@ func listLinesAt(rows []boardRow, cur, start int, marked map[string]bool, detail
 	start = clampListScroll(rows, cur, start, listH)
 	idW := 6
 	for _, r := range rows {
-		idW = max(idW, len([]rune(r.bead.ID)))
+		idW = max(idW, len([]rune(r.task.ID)))
 	}
 	idW = min(idW, 18)
 	// marker, id, priority, agent, age: "  backend-ab12 P1 ● 12m "
@@ -436,9 +436,9 @@ func listLinesAt(rows []boardRow, cur, start int, marked map[string]bool, detail
 					r.line = brief
 				}
 			}
-			r.bead.Title = rpcViewOneLine(r.bead.Title)
-			if r.linear != "" && !strings.Contains(r.bead.Title, r.linear) {
-				r.bead.Title = r.linear + " " + r.bead.Title
+			r.task.Title = rpcViewOneLine(r.task.Title)
+			if r.linear != "" && !strings.Contains(r.task.Title, r.linear) {
+				r.task.Title = r.linear + " " + r.task.Title
 			}
 			glyph, gColor = "○", ansiDim
 			if r.native.State == "running" {
@@ -448,13 +448,13 @@ func listLinesAt(rows []boardRow, cur, start int, marked map[string]bool, detail
 				glyph, gColor = "!", ansiRed
 			}
 		}
-		when := fmt.Sprintf("%3s", age(r.bead.UpdatedAt, now))
+		when := fmt.Sprintf("%3s", age(r.task.UpdatedAt, now))
 		title := ""
 		if titleW > 0 {
-			title = " " + rpcViewFit(r.bead.Title, titleW)
+			title = " " + rpcViewFit(r.task.Title, titleW)
 		}
-		head := fit(r.bead.ID, idW) + " " + fmt.Sprintf("P%d", r.bead.Priority) + " "
-		isMarked := marked[r.bead.ID]
+		head := fit(r.task.ID, idW) + " " + fmt.Sprintf("P%d", r.task.Priority) + " "
+		isMarked := marked[r.task.ID]
 		if i == cur {
 			prefix := "▌ "
 			if isMarked {
@@ -473,7 +473,7 @@ func listLinesAt(rows []boardRow, cur, start int, marked map[string]bool, detail
 		out = append(out, ansiDim+strings.Repeat("─", w)+ansiReset)
 		room := body - len(out)
 		if len(detail) > room && room > 0 {
-			detail = append(detail[:room-1:room-1], styledLine{"… more below (J scrolls, b shows the bead in full)", ansiDim})
+			detail = append(detail[:room-1:room-1], styledLine{"… more below (J scrolls, b shows the task in full)", ansiDim})
 		}
 		for i, l := range detail {
 			if i >= room {
@@ -492,15 +492,15 @@ func (m *board) gcLines(w, body, rowOffset int) []string {
 	case m.gcErr != "":
 		return []string{ansiRed + fit("  "+m.gcErr, w) + ansiReset}
 	case !m.gcLoaded:
-		return []string{ansiDim + fit("  reading closed beads, worktrees and the inbox…", w) + ansiReset}
+		return []string{ansiDim + fit("  reading closed tasks, worktrees and the inbox…", w) + ansiReset}
 	case len(m.gc) == 0:
-		return []string{ansiDim + fit("  nothing to tidy: no stale claims, flagged beads or leftovers", w) + ansiReset}
+		return []string{ansiDim + fit("  nothing to tidy: no stale claims, flagged tasks or leftovers", w) + ansiReset}
 	}
 	type block struct{ lines []string }
 	var blocks []block
 	for i, it := range m.gc {
 		mark := "[ ]"
-		if m.gcMarked[it.bead.ID] {
+		if m.gcMarked[it.task.ID] {
 			mark = "[x]"
 		}
 		var acts []string
@@ -512,7 +512,7 @@ func (m *board) gcLines(w, body, rowOffset int) []string {
 				acts = append(acts, a.name)
 			}
 		}
-		head := fmt.Sprintf("%s %s %s · %s", mark, it.bead.ID, strings.Join(it.kinds, ", "), it.bead.Title)
+		head := fmt.Sprintf("%s %s %s · %s", mark, it.task.ID, strings.Join(it.kinds, ", "), it.task.Title)
 		var b block
 		if i == m.gcCur {
 			b.lines = append(b.lines, ansiInvert+fit(head, w)+ansiReset)
@@ -586,7 +586,7 @@ func helpLinesFor(v boardView) []string {
 			"Events / Inbox: unread inbox/ files and recent notify/events.json + AUTO: steps.",
 			"",
 			"  j/k ↑/↓      move                 ^d/^u   page        g/G  top/bottom",
-			"  ↵            jump to the event's bead on the main board",
+			"  ↵            jump to the event's task on the main board",
 			"  i            acknowledge the selected unread inbox file",
 			"  r            refresh inbox and recent events now",
 			"  esc, q, E    back to the board",
@@ -603,9 +603,9 @@ func helpLinesFor(v boardView) []string {
 			"  ↵, A, space  open full prompt / question / RUN card (auto-advances after answer)",
 			"  z            snooze (2h, 4h, 1d, 3d, 1w, custom, or clear)",
 			"  H            show/hide snoozed items in queue",
-			"  /            filter by bead id or title (every word); while typing, every",
+			"  /            filter by task id or title (every word); while typing, every",
 			"               key edits the query: ↵ keeps it, esc clears it",
-			"  c / p / y    copy RUN command / bead id (OSC 52 works over SSH)",
+			"  c / p / y    copy RUN command / task id (OSC 52 works over SSH)",
 			"  o / l        open PR / Linear (or copy URL over SSH via OSC 52)",
 			"  L            cycle layout: auto, compact (<80), standard, wide (>=130 split)",
 			"  Q, esc       return to full board (esc first clears a kept filter)",
@@ -620,18 +620,18 @@ func helpLinesFor(v boardView) []string {
 			"               needs_me records NEEDS_ME ANSWERED, sets in_progress, prompts worker",
 			"  t            enter a custom free-text answer (needs_me questions only)",
 			"  c / d        on RUN cards: copy command (OSC 52) / record RAN: & resume worker",
-			"  z            snooze this bead       ]/[   next/prev item in Decision Queue",
+			"  z            snooze this task       ]/[   next/prev item in Decision Queue",
 			"  j/k, J/K     scroll                 r     reload live prompt / question",
 			"  esc, q       back",
 		}
 	}
 	return []string{
-		"Every open bead, by what it needs. Agents refresh every 2s, beads every 30s",
-		"and after each action; the first paint is the last board's beads.",
+		"Every open task, by what it needs. Agents refresh every 2s, tasks every 30s",
+		"and after each action; the first paint is the last board's tasks.",
 		"",
 		"  Q         Needs You Decision Queue (or launch `quartermaster board --queue`)",
 		"  j/k ↑/↓   move           ^d/^u  page       g/G   top/bottom",
-		"  ]/[ tab   next/prev section                 :     go to a bead id",
+		"  ]/[ tab   next/prev section                 :     go to a task id",
 		"  /         filter (every word, any field)    s     sort: priority, recent, oldest",
 		"  space v   detail pane    J/K  scroll it     b     bd show in a pager",
 		"  L         cycle layout (auto / compact 2-line / standard / wide split pane)",
@@ -647,9 +647,9 @@ func helpLinesFor(v boardView) []string {
 		"  D         start with a [roles.<name>] role picker (defaults to role: label)",
 		"  R         resume exited agent(s) (confirms; a or c/x/m/i/t overrides agent)",
 		"  a         add a note                        A   answer prompt / needs_me / RUN",
-		"  f         follow ★ recommendation           z   snooze bead (2h/4h/1d/3d/1w)",
+		"  f         follow ★ recommendation           z   snooze task (2h/4h/1d/3d/1w)",
 		"  n         toggle next (single or marked)    S   set status         P  priority",
-		"  N         create top-level bead (repo/role) +   create child task  @  ask coord",
+		"  N         create top-level task (repo/role) +   create child task  @  ask coord",
 		"  U 0-9     autonomy level: U cycles 2 4 7, a digit sets it (confirms; 8 and 9",
 		"            ask how long); the worker is told when idle. L4 on a row is its level",
 		"  C         close --by human (single/marked)  d   resolve worktree (never --force)",

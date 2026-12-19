@@ -21,7 +21,7 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// A message is a relay to one bead's worker: what `tell` sends when it is
+// A message is a relay to one task's worker: what `tell` sends when it is
 // given any of --not-after, --facts-valid-until, --urgency or --key. It is a
 // typed record, messages/<msg-id>/{message.json,events.jsonl}, with an id
 // the store mints, a key that makes a retry safe, and a deadline.
@@ -80,7 +80,7 @@ const messageMaxTextRunes = 64000
 
 // messageTo is who a message is for.
 type messageTo struct {
-	Bead string `json:"bead"`
+	Task string `json:"bead"` // compat: phase B (#434)
 }
 
 // messageAttempt is a send in flight, written before it goes out and
@@ -109,7 +109,7 @@ type messageRecord struct {
 	DeliveredAt     *time.Time `json:"delivered_at,omitempty"`
 	Transport       string     `json:"transport,omitempty"`
 	// Receipt is the native RPC request id the message went under, whose
-	// receipt `quartermaster rpc receipt <bead> <id>` shows.
+	// receipt `quartermaster rpc receipt <task> <id>` shows.
 	Receipt string `json:"receipt,omitempty"`
 	// QueuedInAgent: the worker turned busy as it was sent, so the message
 	// waits behind its running turn, inside the agent.
@@ -369,8 +369,8 @@ func messageFrom(a *qmpActor) string {
 	switch {
 	case a == nil:
 		return "unknown sender"
-	case a.Kind == qmpKindWorker && a.Bead != "":
-		return "worker " + a.Bead
+	case a.Kind == qmpKindWorker && a.Task != "":
+		return "worker " + a.Task
 	case a.Kind == qmpKindOperator && a.Name != "":
 		return a.Name
 	}
@@ -400,19 +400,19 @@ func messageInstant(t, now time.Time) string {
 // Reaching the worker
 
 // messageEnv is what sending and delivering a message use, so tests can
-// stand in for herdr, beads and the autonomy dial.
+// stand in for herdr, tasks and the autonomy dial.
 type messageEnv struct {
 	cfg    Config
 	now    func() time.Time
-	show   func(string) (Bead, error)
+	show   func(string) (Task, error)
 	getenv func(string) string
 	tty    *bool
-	// agentFor finds the bead's herdr worker on host, nil when none runs.
+	// agentFor finds the task's herdr worker on host, nil when none runs.
 	agentFor func(host, name string) (*Agent, error)
 	// typeInto types text into pane on host.
 	typeInto func(host, pane, text string) error
 	// enforce is the autonomy check a step takes for by (Config.enforce).
-	enforce func(b Bead, action, by string) (string, error)
+	enforce func(b Task, action, by string) (string, error)
 	note    func(id, text string) error
 	logf    func(format string, args ...any)
 }
@@ -422,13 +422,13 @@ func liveMessageEnv(cfg Config, h Herdr) messageEnv {
 	return messageEnv{
 		cfg:      cfg,
 		now:      time.Now,
-		show:     Beads{}.Show,
+		show:     Tasks{}.Show,
 		getenv:   os.Getenv,
 		tty:      &tty,
 		agentFor: agentOn(cfg, h),
 		typeInto: func(host, pane, text string) error { return cfg.herdrOn(h, host).Prompt(pane, text) },
 		enforce:  cfg.enforce,
-		note:     Beads{}.Note,
+		note:     Tasks{}.Note,
 		logf:     func(format string, args ...any) { fmt.Fprintf(os.Stderr, "quartermaster: "+format+"\n", args...) },
 	}
 }
@@ -455,7 +455,7 @@ type messagePeer struct {
 // probe finds how b's worker is reached and whether it is at rest: a
 // native-RPC worker by its supervisor's phase, a local pi worker by its
 // control socket's idle probe, any other worker by its herdr status.
-func (env messageEnv) probe(b Bead) (messagePeer, error) {
+func (env messageEnv) probe(b Task) (messagePeer, error) {
 	if rpcExists(b.ID) {
 		p := messagePeer{Transport: messageViaRPC, State: "unreachable"}
 		r, err := rpcClient(b.ID, rpcRequest{Op: "status"})
@@ -473,7 +473,7 @@ func (env messageEnv) probe(b Bead) (messagePeer, error) {
 		}
 		return p, nil
 	}
-	host, name := beadHost(b), agentName(b.ID)
+	host, name := taskHost(b), agentName(b.ID)
 	if host == "" {
 		host = localHost
 	}
@@ -503,7 +503,7 @@ func (env messageEnv) probe(b Bead) (messagePeer, error) {
 // reach probes b's worker holding the delivery admission gate a herdr
 // worker's delivery takes (as tell does), so no delivery crosses the
 // worker's move to native RPC. Call release when done.
-func (env messageEnv) reach(b Bead) (p messagePeer, release func(), err error) {
+func (env messageEnv) reach(b Task) (p messagePeer, release func(), err error) {
 	release = func() {}
 	if !rpcExists(b.ID) {
 		gate, err := adoptionAdmission(false)
@@ -535,7 +535,7 @@ type messageSent struct {
 // send delivers body to p's worker under request m.ID, once. A local pi
 // worker whose socket refuses it is typed into its pane at rest, as tell
 // does.
-func (env messageEnv) send(b Bead, m messageRecord, p messagePeer, body string) messageSent {
+func (env messageEnv) send(b Task, m messageRecord, p messagePeer, body string) messageSent {
 	switch p.Transport {
 	case messageViaRPC:
 		r, err := rpcPromptAs(b.ID, m.ID, body)
@@ -565,9 +565,9 @@ func (env messageEnv) send(b Bead, m messageRecord, p messagePeer, body string) 
 
 // rpcReceiptOf reads the receipt native RPC left for request, nil when it
 // left none (the request never got past admission).
-func rpcReceiptOf(bead, request string) (*rpcReceipt, error) {
+func rpcReceiptOf(task, request string) (*rpcReceipt, error) {
 	var r rpcReceipt
-	err := rpcLoad(filepath.Join(rpcDir(bead), "requests", request+".json"), &r)
+	err := rpcLoad(filepath.Join(rpcDir(task), "requests", request+".json"), &r)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -579,10 +579,10 @@ func rpcReceiptOf(bead, request string) (*rpcReceipt, error) {
 
 // rpcSent is a native RPC send's outcome, from its reply or, when the call
 // failed, from the receipt it left: none means nothing was sent.
-func rpcSent(bead, request, transport string, r rpcReply, err error) messageSent {
+func rpcSent(task, request, transport string, r rpcReply, err error) messageSent {
 	rec := r.Receipt
 	if err != nil || rec == nil {
-		got, rerr := rpcReceiptOf(bead, request)
+		got, rerr := rpcReceiptOf(task, request)
 		switch {
 		case rerr != nil:
 			return messageSent{Outcome: sentUnknown, Transport: transport, Receipt: request, Err: errors.Join(err, rerr)}
@@ -623,7 +623,7 @@ func rpcSent(bead, request, transport string, r rpcReply, err error) messageSent
 type tellResult struct {
 	V       int           `json:"v"`
 	ID      string        `json:"id"`
-	Bead    string        `json:"bead"`
+	Task    string        `json:"bead"`   // compat: phase B (#434)
 	Status  string        `json:"status"` // held, delivered, steered, expired, failed, delivery_unknown, canceled
 	Deduped bool          `json:"deduped,omitempty"`
 	Line    string        `json:"line"`
@@ -636,7 +636,7 @@ func (env messageEnv) logEmit(kind string, m messageRecord, now time.Time, text 
 	if m.From != nil {
 		audience = []string{m.From.Kind}
 	}
-	if _, err := qmpEmit(qmpEvent{Kind: kind, At: now, Audience: audience, Subject: qmpSubject{Bead: m.To.Bead, Message: m.ID}, Data: data, Text: text}); err != nil && env.logf != nil {
+	if _, err := qmpEmit(qmpEvent{Kind: kind, At: now, Audience: audience, Subject: qmpSubject{Task: m.To.Task, Message: m.ID}, Data: data, Text: text}); err != nil && env.logf != nil {
 		env.logf("message %s: record %s: %v", m.ID, kind, err)
 	}
 }
@@ -653,11 +653,11 @@ func (env messageEnv) save(m *messageRecord, ev messageEvent) error {
 // expire ends a queued message whose not_after passed undelivered.
 func (env messageEnv) expire(m *messageRecord, now time.Time) error {
 	m.State, m.Attempt = messageExpired, nil
-	m.Reason = fmt.Sprintf("its not_after %s passed before %s's worker came to rest; it was never delivered", m.NotAfter.UTC().Format(time.RFC3339), m.To.Bead)
+	m.Reason = fmt.Sprintf("its not_after %s passed before %s's worker came to rest; it was never delivered", m.NotAfter.UTC().Format(time.RFC3339), m.To.Task)
 	if err := env.save(m, messageEvent{At: now, State: messageExpired, Reason: m.Reason}); err != nil {
 		return err
 	}
-	env.logEmit(qmpEventMessageExpired, *m, now, fmt.Sprintf("%s to %s expired undelivered", m.ID, m.To.Bead))
+	env.logEmit(qmpEventMessageExpired, *m, now, fmt.Sprintf("%s to %s expired undelivered", m.ID, m.To.Task))
 	return nil
 }
 
@@ -667,7 +667,7 @@ func (env messageEnv) fail(m *messageRecord, now time.Time, reason string) error
 	if err := env.save(m, messageEvent{At: now, State: messageFailed, Reason: reason}); err != nil {
 		return err
 	}
-	env.logEmit(qmpEventMessageFailed, *m, now, fmt.Sprintf("%s to %s failed: %s", m.ID, m.To.Bead, reason))
+	env.logEmit(qmpEventMessageFailed, *m, now, fmt.Sprintf("%s to %s failed: %s", m.ID, m.To.Task, reason))
 	return nil
 }
 
@@ -682,19 +682,19 @@ func (env messageEnv) finish(m *messageRecord, s messageSent, now time.Time) (bo
 		if err := env.save(m, messageEvent{At: now, State: messageDelivered, Transport: s.Transport}); err != nil {
 			return true, err
 		}
-		env.logEmit(qmpEventMessageDelivered, *m, now, fmt.Sprintf("%s delivered to %s", m.ID, m.To.Bead))
+		env.logEmit(qmpEventMessageDelivered, *m, now, fmt.Sprintf("%s delivered to %s", m.ID, m.To.Task))
 		return true, nil
 	case sentUnknown:
 		m.State, m.Transport, m.Receipt = messageDeliveryUnknown, s.Transport, s.Receipt
-		m.Reason = fmt.Sprintf("it may have reached %s's worker, so it is never sent again: %v", m.To.Bead, s.Err)
+		m.Reason = fmt.Sprintf("it may have reached %s's worker, so it is never sent again: %v", m.To.Task, s.Err)
 		if err := env.save(m, messageEvent{At: now, State: messageDeliveryUnknown, Transport: s.Transport, Reason: m.Reason}); err != nil {
 			return true, err
 		}
-		env.logEmit(qmpEventMessageFailed, *m, now, fmt.Sprintf("%s to %s: delivery unknown", m.ID, m.To.Bead))
+		env.logEmit(qmpEventMessageFailed, *m, now, fmt.Sprintf("%s to %s: delivery unknown", m.ID, m.To.Task))
 		return true, nil
 	case sentRejected:
 		m.Transport, m.Receipt = s.Transport, s.Receipt
-		return true, env.fail(m, now, fmt.Sprintf("%s's worker refused it: %v", m.To.Bead, s.Err))
+		return true, env.fail(m, now, fmt.Sprintf("%s's worker refused it: %v", m.To.Task, s.Err))
 	}
 	if s.Err != nil {
 		m.Reason = "not delivered yet: " + s.Err.Error()
@@ -709,12 +709,12 @@ func (env messageEnv) finish(m *messageRecord, s messageSent, now time.Time) (bo
 func (env messageEnv) reconcile(m *messageRecord, now time.Time) (bool, error) {
 	transport := m.Attempt.Transport
 	if transport == messageViaRPC || transport == messageViaSteer {
-		rec, err := rpcReceiptOf(m.To.Bead, m.ID)
+		rec, err := rpcReceiptOf(m.To.Task, m.ID)
 		if err == nil && rec == nil {
 			m.Attempt = nil
 			return false, writeMessage(*m)
 		}
-		return env.finish(m, rpcSent(m.To.Bead, m.ID, transport, rpcReply{Receipt: rec}, err), now)
+		return env.finish(m, rpcSent(m.To.Task, m.ID, transport, rpcReply{Receipt: rec}, err), now)
 	}
 	return env.finish(m, messageSent{Outcome: sentUnknown, Transport: transport,
 		Err: fmt.Errorf("a send over its %s was cut off before its outcome was recorded", transport)}, now)
@@ -735,7 +735,7 @@ type attemptOpts struct {
 
 // attempt makes one delivery attempt for queued message m to b's worker p
 // (perr: why p could not be probed), and reports where it stands.
-func (env messageEnv) attempt(m *messageRecord, b Bead, p messagePeer, perr error, o attemptOpts) (tellResult, error) {
+func (env messageEnv) attempt(m *messageRecord, b Task, p messagePeer, perr error, o attemptOpts) (tellResult, error) {
 	now := env.now().UTC()
 	if m.NotAfter != nil && !now.Before(*m.NotAfter) {
 		if err := env.expire(m, now); err != nil {
@@ -794,7 +794,7 @@ func (env messageEnv) attempt(m *messageRecord, b Bead, p messagePeer, perr erro
 // probed). It reports true once a steer has settled the message (delivered,
 // or of unknown delivery); otherwise nothing was sent, m.Degraded says why,
 // and the caller delivers the message next_turn.
-func (env messageEnv) interrupt(m *messageRecord, b Bead, p messagePeer, perr error, body, by string, now time.Time) (bool, error) {
+func (env messageEnv) interrupt(m *messageRecord, b Task, p messagePeer, perr error, body, by string, now time.Time) (bool, error) {
 	switch {
 	case perr != nil:
 		m.Degraded = "its worker could not be reached to steer: " + perr.Error()
@@ -815,8 +815,8 @@ func (env messageEnv) interrupt(m *messageRecord, b Bead, p messagePeer, perr er
 }
 
 // steerRPC steers a native-RPC worker's running turn (rpcSteerMessage, which
-// runs the bead and autonomy checks), under the message's own request id.
-func (env messageEnv) steerRPC(m *messageRecord, b Bead, p messagePeer, body, by string, now time.Time) (bool, error) {
+// runs the task and autonomy checks), under the message's own request id.
+func (env messageEnv) steerRPC(m *messageRecord, b Task, p messagePeer, body, by string, now time.Time) (bool, error) {
 	m.Attempt = &messageAttempt{At: now, Transport: messageViaSteer}
 	if err := writeMessage(*m); err != nil {
 		return false, err
@@ -837,13 +837,13 @@ func (env messageEnv) steerRPC(m *messageRecord, b Bead, p messagePeer, body, by
 
 // steerSocket steers a local pi worker's running turn over its control
 // socket (prompt mode steer), with the checks rpcSteerMessage makes for a
-// native-RPC worker: its bead is in_progress and by passes the steer
-// autonomy check (class 3), and a note of the attempt goes on the bead
+// native-RPC worker: its task is in_progress and by passes the steer
+// autonomy check (class 3), and a note of the attempt goes on the task
 // before anything is sent. The worker's extension refuses a steer once its
 // turn has ended; then nothing was sent, and the message goes next_turn.
-func (env messageEnv) steerSocket(m *messageRecord, b Bead, p messagePeer, body, by string, now time.Time) (bool, error) {
+func (env messageEnv) steerSocket(m *messageRecord, b Task, p messagePeer, body, by string, now time.Time) (bool, error) {
 	if b.Status != StatusInProgress {
-		m.Degraded = "steering needs an in_progress bead and " + b.ID + " is " + b.Status
+		m.Degraded = "steering needs an in_progress task and " + b.ID + " is " + b.Status
 		return false, nil
 	}
 	auto, err := env.enforce(b, "steer", by)
@@ -891,7 +891,7 @@ func socketSteerSent(res piResponse, err error) messageSent {
 }
 
 // socketSteerNote is the note a control-socket steer attempt leaves on its
-// bead, as rpcSteerNote is for native RPC: a record of the attempt, not
+// task, as rpcSteerNote is for native RPC: a record of the attempt, not
 // proof the model read it, and never the text itself.
 func socketSteerNote(auto, request, by, text string) string {
 	note := fmt.Sprintf("%s pi control-socket steer attempt %s by %s; text hash %s; check quartermaster message get %s, never replay", auto, request, by, rpcMessageHash("steer", text), request)
@@ -899,24 +899,24 @@ func socketSteerNote(auto, request, by, text string) string {
 }
 
 // heldWhy is what keeps a message held, for its log.
-func heldWhy(bead string, p messagePeer, perr error, now time.Time) string {
+func heldWhy(task string, p messagePeer, perr error, now time.Time) string {
 	switch {
 	case perr != nil:
-		return bead + "'s worker could not be reached: " + perr.Error()
+		return task + "'s worker could not be reached: " + perr.Error()
 	case p.Transport == "":
-		return bead + " has no worker running"
+		return task + " has no worker running"
 	case !p.Since.IsZero():
-		return bead + " has been working for " + age(p.Since, now)
+		return task + " has been working for " + age(p.Since, now)
 	case p.State == "":
-		return bead + " is working"
+		return task + " is working"
 	}
-	return bead + " is " + p.State
+	return task + " is " + p.State
 }
 
 func heldResult(m messageRecord, p messagePeer, perr error, now time.Time) tellResult {
 	r := messageResult(m, now)
 	r.Status = "held"
-	line := fmt.Sprintf("held: %s; %s waits outside its worker and goes in when it next comes to rest", heldWhy(m.To.Bead, p, perr, now), m.ID)
+	line := fmt.Sprintf("held: %s; %s waits outside its worker and goes in when it next comes to rest", heldWhy(m.To.Task, p, perr, now), m.ID)
 	if m.NotAfter != nil {
 		line += ", or expires at " + messageInstant(*m.NotAfter, now)
 	}
@@ -933,22 +933,22 @@ func degradedLine(m messageRecord) string {
 
 // messageResult is where m stands, as tell reports it.
 func messageResult(m messageRecord, now time.Time) tellResult {
-	r := tellResult{V: qmpVersion, ID: m.ID, Bead: m.To.Bead, Status: m.State, Message: m}
+	r := tellResult{V: qmpVersion, ID: m.ID, Task: m.To.Task, Status: m.State, Message: m}
 	switch m.State {
 	case messageDelivered:
 		switch m.Transport {
 		case messageViaSteer:
 			r.Status = "steered"
-			r.Line = fmt.Sprintf("steered %s's running turn with %s over native pi RPC; request %s", m.To.Bead, m.ID, m.Receipt)
+			r.Line = fmt.Sprintf("steered %s's running turn with %s over native pi RPC; request %s", m.To.Task, m.ID, m.Receipt)
 		case messageViaRPC:
-			r.Line = fmt.Sprintf("delivered %s to %s over native pi RPC; request %s", m.ID, m.To.Bead, m.Receipt)
+			r.Line = fmt.Sprintf("delivered %s to %s over native pi RPC; request %s", m.ID, m.To.Task, m.Receipt)
 		case messageViaSocketSteer:
 			r.Status = "steered"
-			r.Line = fmt.Sprintf("steered %s's running turn with %s over its control socket", m.To.Bead, m.ID)
+			r.Line = fmt.Sprintf("steered %s's running turn with %s over its control socket", m.To.Task, m.ID)
 		case messageViaSocket:
-			r.Line = fmt.Sprintf("delivered %s to %s over its control socket", m.ID, m.To.Bead)
+			r.Line = fmt.Sprintf("delivered %s to %s over its control socket", m.ID, m.To.Task)
 		default:
-			r.Line = fmt.Sprintf("delivered %s into %s's pane", m.ID, m.To.Bead)
+			r.Line = fmt.Sprintf("delivered %s into %s's pane", m.ID, m.To.Task)
 		}
 		if m.QueuedInAgent {
 			r.Line += ", queued behind its running turn"
@@ -958,7 +958,7 @@ func messageResult(m messageRecord, now time.Time) tellResult {
 		}
 	case messageQueued:
 		r.Status = "held"
-		r.Line = fmt.Sprintf("held: %s waits for %s's worker to come to rest", m.ID, m.To.Bead)
+		r.Line = fmt.Sprintf("held: %s waits for %s's worker to come to rest", m.ID, m.To.Task)
 		if m.NotAfter != nil {
 			r.Line += ", or expires at " + messageInstant(*m.NotAfter, now)
 		}
@@ -980,7 +980,7 @@ func messageResult(m messageRecord, now time.Time) tellResult {
 
 // messageSendOpts is a tell that carries any of the four message flags.
 type messageSendOpts struct {
-	Bead, Text                string
+	Task, Text                string
 	NotAfter, FactsValidUntil string // RFC 3339
 	Urgency, Key, By          string
 }
@@ -1029,11 +1029,11 @@ func sendMessage(env messageEnv, o messageSendOpts) (tellResult, error) {
 		return tellResult{}, qmpErr(qmpMessageExpired, map[string]any{"not_after": req.NotAfter, "now": now},
 			"--not-after %s has already passed (it is %s); nothing was sent", req.NotAfter.Format(time.RFC3339), now.Format(time.RFC3339))
 	}
-	b, err := env.show(o.Bead)
+	b, err := env.show(o.Task)
 	if err != nil {
 		return tellResult{}, err
 	}
-	req.To = messageTo{Bead: b.ID}
+	req.To = messageTo{Task: b.ID}
 	from := qmpLocalActor(env.cfg, env.getenv, o.By, qmpViaCLI, env.tty)
 	res, deduped, err := qmpIdempotent(qmpFamilyMessage, o.Key, req, qmpIDMessage, now, func(id string) (tellResult, error) {
 		return env.post(id, b, req, from, o.By, now)
@@ -1048,7 +1048,7 @@ func sendMessage(env messageEnv, o messageSendOpts) (tellResult, error) {
 	}
 	out := messageResult(*cur, env.now().UTC())
 	out.Deduped = true
-	out.Line = fmt.Sprintf("deduped: key %s already sent %s to %s\n%s", o.Key, cur.ID, cur.To.Bead, out.Line)
+	out.Line = fmt.Sprintf("deduped: key %s already sent %s to %s\n%s", o.Key, cur.ID, cur.To.Task, out.Line)
 	return out, nil
 }
 
@@ -1056,7 +1056,7 @@ func sendMessage(env messageEnv, o messageSendOpts) (tellResult, error) {
 // fast path, before the ticker takes over. A message without not_after
 // that its worker cannot take now (no worker, or a pane worker not at rest)
 // is refused as tell refuses it, before anything is recorded.
-func (env messageEnv) post(id string, b Bead, req messageRequest, from qmpActor, by string, now time.Time) (tellResult, error) {
+func (env messageEnv) post(id string, b Task, req messageRequest, from qmpActor, by string, now time.Time) (tellResult, error) {
 	var out tellResult
 	err := withMessageLock(id, true, func() error {
 		m, err := readMessage(id)
@@ -1109,7 +1109,7 @@ func (env messageEnv) post(id string, b Bead, req messageRequest, from qmpActor,
 
 // immediateRefusal is why tell's immediate path cannot reach b's worker
 // now, in tell's words; nil when it can.
-func immediateRefusal(b Bead, p messagePeer) error {
+func immediateRefusal(b Task, p messagePeer) error {
 	name := agentName(b.ID)
 	switch {
 	case p.Transport == "":
@@ -1126,7 +1126,7 @@ func immediateRefusal(b Bead, p messagePeer) error {
 // messagesTickHook is the ticker's delivery and expiry of queued messages,
 // once per pass.
 var messagesTickHook = tickHook{Name: "messages", Run: func(t Ticker, p tickPass) error {
-	return deliverQueuedMessages(tickerMessageEnv(t, p), p.AllBeads)
+	return deliverQueuedMessages(tickerMessageEnv(t, p), p.AllTasks)
 }}
 
 func init() { registerTickHook(messagesTickHook) }
@@ -1142,7 +1142,7 @@ func tickerMessageEnv(t Ticker, p tickPass) messageEnv {
 	return messageEnv{
 		cfg:    t.cfg,
 		now:    t.clock,
-		show:   t.beads.Show,
+		show:   t.tasks.Show,
 		getenv: os.Getenv,
 		agentFor: func(host, name string) (*Agent, error) {
 			if host == localHost && p.AgentsComplete {
@@ -1155,23 +1155,23 @@ func tickerMessageEnv(t Ticker, p tickPass) messageEnv {
 		},
 		typeInto: func(host, pane, text string) error { return t.cfg.herdrOn(t.herdr, host).Prompt(pane, text) },
 		enforce:  t.cfg.enforce,
-		note:     t.beads.Note,
+		note:     t.tasks.Note,
 		logf:     logf,
 	}
 }
 
 // deliverQueuedMessages is the ticker's one pass over queued messages: each
-// whose not_after has passed expires; each whose bead has closed fails;
+// whose not_after has passed expires; each whose task has closed fails;
 // each whose worker is at rest is delivered, oldest first and at most one
-// per worker per pass; the rest stay held. open is every bead not closed.
-func deliverQueuedMessages(env messageEnv, open []Bead) error {
+// per worker per pass; the rest stay held. open is every task not closed.
+func deliverQueuedMessages(env messageEnv, open []Task) error {
 	queued, err := queuedMessages()
 	if err != nil || len(queued) == 0 {
 		return err
 	}
-	beads := make(map[string]Bead, len(open))
+	tasks := make(map[string]Task, len(open))
 	for _, b := range open {
-		beads[b.ID] = b
+		tasks[b.ID] = b
 	}
 	reached := map[string]bool{}
 	var errs []error
@@ -1190,18 +1190,18 @@ func deliverQueuedMessages(env messageEnv, open []Bead) error {
 			if m.NotAfter != nil && !now.Before(*m.NotAfter) {
 				return env.expire(m, now)
 			}
-			b, ok := beads[m.To.Bead]
+			b, ok := tasks[m.To.Task]
 			if !ok {
-				// Not among the pass's open beads: closed, or in a status the
-				// pass does not list. Only a closed bead ends the message.
-				shown, err := env.show(m.To.Bead)
+				// Not among the pass's open tasks: closed, or in a status the
+				// pass does not list. Only a closed task ends the message.
+				shown, err := env.show(m.To.Task)
 				switch {
-				case errors.Is(err, errBeadNotFound):
-					return env.fail(m, now, m.To.Bead+" no longer exists")
+				case errors.Is(err, errTaskNotFound):
+					return env.fail(m, now, m.To.Task+" no longer exists")
 				case err != nil:
 					return err
 				case shown.Status == StatusClosed:
-					return env.fail(m, now, m.To.Bead+" is closed")
+					return env.fail(m, now, m.To.Task+" is closed")
 				}
 				b = shown
 			}
@@ -1261,7 +1261,7 @@ func cancelMessage(env messageEnv, id, by string) (messageRecord, bool, error) {
 			return fmt.Errorf("%s is already %s; a message cannot be withdrawn once it is sent", id, m.State)
 		}
 		actor := qmpLocalActor(env.cfg, env.getenv, by, qmpViaCLI, env.tty)
-		if actor.Kind != qmpKindOperator && (m.From == nil || m.From.Kind != actor.Kind || m.From.Bead != actor.Bead) {
+		if actor.Kind != qmpKindOperator && (m.From == nil || m.From.Kind != actor.Kind || m.From.Task != actor.Task) {
 			return qmpErr(qmpNotAuthorized, map[string]any{"message": id, "from": messageFrom(m.From)},
 				"only %s's sender (%s) or the operator may cancel it", id, messageFrom(m.From))
 		}
@@ -1279,7 +1279,7 @@ func cancelMessage(env messageEnv, id, by string) (messageRecord, bool, error) {
 		if err := env.save(m, messageEvent{At: now, State: messageCanceled, By: actor.Kind}); err != nil {
 			return err
 		}
-		env.logEmit("message.canceled", *m, now, fmt.Sprintf("%s to %s canceled before delivery", id, m.To.Bead))
+		env.logEmit("message.canceled", *m, now, fmt.Sprintf("%s to %s canceled before delivery", id, m.To.Task))
 		out = *m
 		return nil
 	})

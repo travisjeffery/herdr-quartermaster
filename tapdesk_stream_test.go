@@ -167,9 +167,9 @@ func newDeskStreamServer(t *testing.T) *tapServer {
 
 // emitDeskStreamEvent appends one event to the log and returns it with the
 // seq the log gave it.
-func emitDeskStreamEvent(t *testing.T, kind, bead string) qmpEvent {
+func emitDeskStreamEvent(t *testing.T, kind, task string) qmpEvent {
 	t.Helper()
-	ev, err := qmpEmit(qmpEvent{Kind: kind, Subject: qmpSubject{Bead: bead}})
+	ev, err := qmpEmit(qmpEvent{Kind: kind, Subject: qmpSubject{Task: task}})
 	if err != nil {
 		t.Fatalf("emit %s: %v", kind, err)
 	}
@@ -302,11 +302,11 @@ func TestDeskStreamWaitOnFileStore(t *testing.T) {
 	}
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		_, _ = qmpEmit(qmpEvent{Kind: "run.updated", Subject: qmpSubject{Bead: "task-1"}})
+		_, _ = qmpEmit(qmpEvent{Kind: "run.updated", Subject: qmpSubject{Task: "task-1"}})
 	}()
 	start = time.Now()
 	resp, err = deskStreamWait(context.Background(), req, 10*time.Second)
-	if err != nil || len(resp.Events) != 1 || resp.Events[0].Subject.Bead != "task-1" {
+	if err != nil || len(resp.Events) != 1 || resp.Events[0].Subject.Task != "task-1" {
 		t.Fatalf("a wait woken by an append = %+v, %v", resp.Events, err)
 	}
 	if took := time.Since(start); took > deskStreamFilePoll {
@@ -324,7 +324,7 @@ func TestDeskChangeFrameBounds(t *testing.T) {
 	f := deskChangeFrame{}
 	var events []qmpEvent
 	for i := range deskStreamMaxTasks + 5 {
-		events = append(events, qmpEvent{Kind: "task.note_added", Subject: qmpSubject{Bead: fmt.Sprintf("task-%d", i)}})
+		events = append(events, qmpEvent{Kind: "task.note_added", Subject: qmpSubject{Task: fmt.Sprintf("task-%d", i)}})
 	}
 	f.add(events)
 	if len(f.Tasks) != deskStreamMaxTasks || !f.More || !slices.Equal(f.Kinds, []string{"task.note_added"}) {
@@ -333,10 +333,10 @@ func TestDeskChangeFrameBounds(t *testing.T) {
 	g := deskChangeFrame{}
 	events = nil
 	for i := range deskStreamMaxKinds + 1 {
-		events = append(events, qmpEvent{Kind: fmt.Sprintf("run.k%d", i), Subject: qmpSubject{Bead: "task-1"}})
+		events = append(events, qmpEvent{Kind: fmt.Sprintf("run.k%d", i), Subject: qmpSubject{Task: "task-1"}})
 	}
 	// A subject that is not a task ID, and an empty one, are left out.
-	events = append(events, qmpEvent{Kind: "run.k0", Subject: qmpSubject{Bead: "../etc/passwd"}}, qmpEvent{Kind: "run.k0"})
+	events = append(events, qmpEvent{Kind: "run.k0", Subject: qmpSubject{Task: "../etc/passwd"}}, qmpEvent{Kind: "run.k0"})
 	g.add(events)
 	if len(g.Kinds) != deskStreamMaxKinds || !g.More || !slices.Equal(g.Tasks, []string{"task-1"}) {
 		t.Fatalf("kinds = %d, more = %v, tasks = %v", len(g.Kinds), g.More, g.Tasks)
@@ -419,7 +419,7 @@ func TestDeskStreamTaskChangesOnPostgres(t *testing.T) {
 	if !slices.Contains(f.Kinds, qmpEventTaskCreated) || !slices.Contains(f.Tasks, created) || slices.Contains(f.Tasks, existing) || f.Seq == 0 {
 		t.Fatalf("frame for a created task = %+v (created %s)", f, created)
 	}
-	if err := (Beads{}).Note(existing, "a note the frame must not carry"); err != nil {
+	if err := (Tasks{}).Note(existing, "a note the frame must not carry"); err != nil {
 		t.Fatal(err)
 	}
 	f = c.nextChange(t)

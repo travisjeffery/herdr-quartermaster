@@ -63,7 +63,7 @@ func writePiExtension(name string, content []byte) (string, error) {
 }
 
 // piLaunch checks a pi start's model and adds what every quartermaster pi
-// gets: the extension, on this machine, and the bead's session for a worker
+// gets: the extension, on this machine, and the task's session for a worker
 // (id "" for the coordinator). On this machine the extension and the
 // router/quota files are written before the model check, so the check's
 // `pi --list-models` runs with the extension loaded and sees the virtual
@@ -471,9 +471,9 @@ func (c Config) validatePiRouter() error {
 	return nil
 }
 
-// piSessionArgs pin a pi worker to the session named for its bead: pi opens
+// piSessionArgs pin a pi worker to the session named for its task: pi opens
 // the worktree's session with that id, or creates it. Dispatch and resume
-// pass the same id, so a resume reopens the bead's conversation by id, not
+// pass the same id, so a resume reopens the task's conversation by id, not
 // "the most recent session in this folder", which a manual pi run in the
 // worktree would change.
 func piSessionArgs(id string) []string { return []string{"--session-id", id} }

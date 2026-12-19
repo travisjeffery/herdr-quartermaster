@@ -102,7 +102,7 @@ func TestLowerGH(t *testing.T) {
 				if !strings.HasPrefix(s.Text, "gh ") {
 					t.Errorf("text %q", s.Text)
 				}
-				p := Plan{Bead: "b-1", Steps: []Step{s}}
+				p := Plan{Task: "b-1", Steps: []Step{s}}
 				if _, err := parsePlan(mustJSON(t, p)); err != nil {
 					t.Errorf("an opaque step doesn't parse: %v", err)
 				}
@@ -118,7 +118,7 @@ func TestLowerGH(t *testing.T) {
 				t.Errorf("args %v, want %v", s.Args, c.args)
 			}
 			// What the shim lowers is a plan the executor takes.
-			if _, err := parsePlan(mustJSON(t, Plan{Bead: "b-1", Steps: []Step{s}})); err != nil {
+			if _, err := parsePlan(mustJSON(t, Plan{Task: "b-1", Steps: []Step{s}})); err != nil {
 				t.Errorf("lowered step doesn't parse: %v", err)
 			}
 		})
@@ -241,7 +241,7 @@ func TestRunCmd(t *testing.T) {
 		t.Fatalf("replaced %v, sent %d", f.replaced, len(f.sent))
 	}
 	p := f.sent[0]
-	if p.Source != "shim" || p.Actor != "worker w1:p1" || p.Bead != "" || len(p.Steps) != 1 || p.Steps[0].Op != "github.pr.merge" || p.Steps[0].Pre["head_sha"] != sha {
+	if p.Source != "shim" || p.Actor != "worker w1:p1" || p.Task != "" || len(p.Steps) != 1 || p.Steps[0].Op != "github.pr.merge" || p.Steps[0].Pre["head_sha"] != sha {
 		t.Errorf("plan %+v", p)
 	}
 	if !strings.Contains(f.out.String(), "step 1: merged") {

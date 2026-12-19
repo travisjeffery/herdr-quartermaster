@@ -32,8 +32,8 @@ import (
 // probe, not exactly-once.
 //
 // It runs as `quartermaster executor run` under a systemd user unit and
-// listens on Unix sockets: one control socket, and one per bead that dispatch
-// opens. The socket a plan arrives on names its bead. On one Unix user that
+// listens on Unix sockets: one control socket, and one per task that dispatch
+// opens. The socket a plan arrives on names its task. On one Unix user that
 // identity is still forgeable; it stops being so when the executor runs as
 // its own user (P2).
 
@@ -71,8 +71,8 @@ const maxAttempts = 3
 // executor runs plans. Its fields are what tests replace.
 type executor struct {
 	cfg     Config
-	show    func(id string) (Bead, error)
-	active  func() ([]Bead, error)
+	show    func(id string) (Task, error)
+	active  func() ([]Task, error)
 	needsMe func(id, note string) error
 	runners map[string]opRunner
 	now     func() time.Time
@@ -87,7 +87,7 @@ type executor struct {
 }
 
 func newExecutor(cfg Config, logger *log.Logger) *executor {
-	bd := Beads{actor: "executor"}
+	bd := Tasks{actor: "executor"}
 	return &executor{
 		cfg:    cfg,
 		show:   bd.Show,
@@ -219,12 +219,12 @@ func (x *executor) record(digest string, p Plan, e planEvent) error {
 			text += ": " + s
 		}
 	}
-	rec := journalRecord{At: e.At, Kind: journalExec, Bead: p.Bead, Class: e.Class, Action: "plan", Pass: e.Kind == planDone || e.Result == resultOK, Text: text}
+	rec := journalRecord{At: e.At, Kind: journalExec, Task: p.Task, Class: e.Class, Action: "plan", Pass: e.Kind == planDone || e.Result == resultOK, Text: text}
 	return errors.Join(err, appendJournal(rec))
 }
 
 // end records how a plan ended or stopped and, when it stopped for the operator, puts
-// the bead to needs_me with the question.
+// the task to needs_me with the question.
 func (x *executor) end(digest string, p Plan, class int, kind, why string) (string, error) {
 	err := x.record(digest, p, planEvent{Kind: kind, Class: class, Why: why})
 	if kind == planDone || kind == planFailed {
@@ -233,26 +233,26 @@ func (x *executor) end(digest string, p Plan, class int, kind, why string) (stri
 	if kind == planNeedsMe || kind == planExpired {
 		op := x.cfg.operatorName()
 		note := fmt.Sprintf("EXEC: plan %s stopped: %s. To go on: quartermaster plan approve %s --by %s, then quartermaster plan resume %s\nCLASS: %d — plan %s", short(digest), why, digest, op, digest, class, short(digest))
-		if nerr := x.needsMe(p.Bead, note); nerr != nil {
-			err = errors.Join(err, fmt.Errorf("needs_me on %s: %w", p.Bead, nerr))
+		if nerr := x.needsMe(p.Task, note); nerr != nil {
+			err = errors.Join(err, fmt.Errorf("needs_me on %s: %w", p.Task, nerr))
 		}
 	}
-	x.logf("plan %s (%s): %s %s", short(digest), p.Bead, kind, why)
+	x.logf("plan %s (%s): %s %s", short(digest), p.Task, kind, why)
 	return kind, err
 }
 
 // recheck is what stops plan p before its next step, "" if nothing does: a
-// closed bead; no live approval; and for the dial's approval, a level now
+// closed task; no live approval; and for the dial's approval, a level now
 // below the plan's class or a spent budget. The operator's approval stands above the
 // level until it expires.
 func (x *executor) recheck(p Plan, digest string, class int) (kind, why string) {
 	now := x.now()
-	b, err := x.show(p.Bead)
+	b, err := x.show(p.Task)
 	if err != nil {
-		return planNeedsMe, "can't read " + p.Bead + ": " + err.Error()
+		return planNeedsMe, "can't read " + p.Task + ": " + err.Error()
 	}
 	if b.Status == StatusClosed {
-		return planFailed, p.Bead + " is closed"
+		return planFailed, p.Task + " is closed"
 	}
 	events, err := readPlanEvents(digest)
 	if err != nil {
@@ -265,7 +265,7 @@ func (x *executor) recheck(p Plan, digest string, class int) (kind, why string) 
 	if x.cfg.isOperator(a.By) {
 		return "", ""
 	}
-	if lvl, capped := x.cfg.beadLevel(b, autonomyStopped()); class > lvl {
+	if lvl, capped := x.cfg.taskLevel(b, autonomyStopped()); class > lvl {
 		if capped != "" {
 			capped = ", capped by " + capped
 		}
@@ -283,14 +283,14 @@ func (x *executor) recheck(p Plan, digest string, class int) (kind, why string) 
 
 // execPlan runs the stored plan digest from where its log leaves off, and
 // returns how it ended: done, failed, needs_me or expired, or "" when ctx
-// ended it mid-plan (the next start resumes it). One plan per bead runs at a
+// ended it mid-plan (the next start resumes it). One plan per task runs at a
 // time; another gets errBusy.
 func (x *executor) execPlan(ctx context.Context, digest string) (string, error) {
 	p, digest, err := loadPlan(digest)
 	if err != nil {
 		return "", err
 	}
-	unlock, err := lockBead(p.Bead)
+	unlock, err := lockTask(p.Task)
 	if err != nil {
 		return "", err
 	}
@@ -302,7 +302,7 @@ func (x *executor) execPlan(ctx context.Context, digest string) (string, error) 
 	if e, ok := lastRun(events); ok && (e.Kind == planDone || e.Kind == planFailed) {
 		return e.Kind, nil
 	}
-	b, err := x.show(p.Bead)
+	b, err := x.show(p.Task)
 	if err != nil {
 		return "", err
 	}
@@ -383,7 +383,7 @@ func (x *executor) runStep(ctx context.Context, digest string, p Plan, class, n 
 		}
 		if m, ok := r.(mergeRunner); ok {
 			m.policy = func(pr PR) MergePolicy {
-				b, err := x.show(p.Bead)
+				b, err := x.show(p.Task)
 				if err != nil {
 					return MergePolicy{Reason: "task unavailable: " + err.Error()}
 				}
@@ -461,11 +461,11 @@ func (x *executor) resumeAll(ctx context.Context) {
 	}
 }
 
-// lockBead takes bead id's run lock, an flock held until unlock. It isn't
-// waited for: a second plan on the bead gets errBusy.
-func lockBead(id string) (func(), error) {
-	if !beadName.MatchString(id) {
-		return nil, fmt.Errorf("%w: %q isn't a bead id", errPlan, id)
+// lockTask takes task id's run lock, an flock held until unlock. It isn't
+// waited for: a second plan on the task gets errBusy.
+func lockTask(id string) (func(), error) {
+	if !taskName.MatchString(id) {
+		return nil, fmt.Errorf("%w: %q isn't a task id", errPlan, id)
 	}
 	dir := filepath.Join(runDir(), "locks")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -487,11 +487,11 @@ func lockBead(id string) (func(), error) {
 
 // The socket protocol is one JSON request line and one JSON response line.
 type execRequest struct {
-	// On a bead's socket.
-	Run json.RawMessage `json:"run,omitempty"` // a plan; its bead is the socket's
+	// On a task's socket.
+	Run json.RawMessage `json:"run,omitempty"` // a plan; its task is the socket's
 	// On the control socket.
-	Open   string `json:"open,omitempty"`   // a bead to open a socket for (dispatch)
-	Close  string `json:"close,omitempty"`  // a bead whose socket to remove (resolve)
+	Open   string `json:"open,omitempty"`   // a task to open a socket for (dispatch)
+	Close  string `json:"close,omitempty"`  // a task whose socket to remove (resolve)
 	Resume string `json:"resume,omitempty"` // a plan digest (prefix) to continue
 	Ping   bool   `json:"ping,omitempty"`
 }
@@ -509,10 +509,10 @@ const journalExec = "exec"
 
 func runDir() string              { return filepath.Join(stateDir(), "run") }
 func controlSocket() string       { return filepath.Join(runDir(), "executor.sock") }
-func beadSocket(id string) string { return filepath.Join(runDir(), "beads", id+".sock") }
+func taskSocket(id string) string { return filepath.Join(runDir(), compatTasksKey, id+".sock") }
 
-// beadName is what a bead id must look like to name a socket or lock file.
-var beadName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+// taskName is what a task id must look like to name a socket or lock file.
+var taskName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // maxSocketPath is the longest path a Unix socket address takes (sun_path,
 // less its terminator, on macOS; Linux allows 107).
@@ -561,7 +561,7 @@ func execCall(path string, req execRequest, timeout time.Duration) (execResponse
 }
 
 // serve runs the executor until ctx ends: the control socket, a socket for
-// every active bead, and the resume of unfinished plans. In-flight steps see
+// every active task, and the resume of unfinished plans. In-flight steps see
 // ctx end and are left pending for the next start.
 func (x *executor) serve(ctx context.Context) error {
 	if _, err := execCall(controlSocket(), execRequest{Ping: true}, 2*time.Second); err == nil {
@@ -573,21 +573,21 @@ func (x *executor) serve(ctx context.Context) error {
 	}
 	x.socks = map[string]net.Listener{}
 	open := map[string]bool{}
-	if beads, err := x.active(); err != nil {
-		x.logf("active beads: %v", err)
+	if tasks, err := x.active(); err != nil {
+		x.logf("active tasks: %v", err)
 	} else {
-		for _, b := range beads {
+		for _, b := range tasks {
 			if err := x.open(ctx, b.ID); err != nil {
 				x.logf("open %s: %v", b.ID, err)
 			}
 			open[b.ID+".sock"] = true
 		}
 	}
-	// A socket left by a bead that is no longer active goes.
-	if entries, err := os.ReadDir(filepath.Dir(beadSocket("x"))); err == nil {
+	// A socket left by a task that is no longer active goes.
+	if entries, err := os.ReadDir(filepath.Dir(taskSocket("x"))); err == nil {
 		for _, e := range entries {
 			if !open[e.Name()] {
-				_ = os.Remove(filepath.Join(filepath.Dir(beadSocket("x")), e.Name()))
+				_ = os.Remove(filepath.Join(filepath.Dir(taskSocket("x")), e.Name()))
 			}
 		}
 	}
@@ -607,17 +607,17 @@ func (x *executor) serve(ctx context.Context) error {
 	return nil
 }
 
-// open listens on bead id's socket, once.
+// open listens on task id's socket, once.
 func (x *executor) open(ctx context.Context, id string) error {
-	if !beadName.MatchString(id) {
-		return fmt.Errorf("%q isn't a bead id", id)
+	if !taskName.MatchString(id) {
+		return fmt.Errorf("%q isn't a task id", id)
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if _, ok := x.socks[id]; ok {
 		return nil
 	}
-	l, err := listenUnix(beadSocket(id))
+	l, err := listenUnix(taskSocket(id))
 	if err != nil {
 		return err
 	}
@@ -633,12 +633,12 @@ func (x *executor) close(id string) {
 		l.Close()
 		delete(x.socks, id)
 	}
-	_ = os.Remove(beadSocket(id))
+	_ = os.Remove(taskSocket(id))
 }
 
-// accept serves l until it closes; bead is the socket's bead, "" for the
+// accept serves l until it closes; task is the socket's task, "" for the
 // control socket.
-func (x *executor) accept(ctx context.Context, l net.Listener, bead string) {
+func (x *executor) accept(ctx context.Context, l net.Listener, task string) {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -651,20 +651,20 @@ func (x *executor) accept(ctx context.Context, l net.Listener, bead string) {
 			if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&req); err != nil {
 				resp.Why = "bad request: " + err.Error()
 			} else {
-				resp = x.handle(ctx, bead, req)
+				resp = x.handle(ctx, task, req)
 			}
 			_ = json.NewEncoder(conn).Encode(resp)
 		})
 	}
 }
 
-func (x *executor) handle(ctx context.Context, bead string, req execRequest) execResponse {
+func (x *executor) handle(ctx context.Context, task string, req execRequest) execResponse {
 	fail := func(err error) execResponse { return execResponse{State: "error", Why: err.Error()} }
-	if bead != "" {
+	if task != "" {
 		if req.Run == nil {
-			return fail(errors.New("a bead's socket only takes run"))
+			return fail(errors.New("a task's socket only takes run"))
 		}
-		return x.submit(ctx, bead, req.Run)
+		return x.submit(ctx, task, req.Run)
 	}
 	switch {
 	case req.Ping:
@@ -673,7 +673,7 @@ func (x *executor) handle(ctx context.Context, bead string, req execRequest) exe
 		if err := x.open(ctx, req.Open); err != nil {
 			return fail(err)
 		}
-		return execResponse{State: "ok", Output: beadSocket(req.Open)}
+		return execResponse{State: "ok", Output: taskSocket(req.Open)}
 	case req.Close != "":
 		x.close(req.Close)
 		return execResponse{State: "ok"}
@@ -688,21 +688,21 @@ func (x *executor) handle(ctx context.Context, bead string, req execRequest) exe
 	return fail(errors.New("empty request"))
 }
 
-// submit checks a plan that arrived on bead's socket, unless it already has a
+// submit checks a plan that arrived on task's socket, unless it already has a
 // live approval, and runs it.
-func (x *executor) submit(ctx context.Context, bead string, raw json.RawMessage) execResponse {
+func (x *executor) submit(ctx context.Context, task string, raw json.RawMessage) execResponse {
 	fail := func(err error) execResponse { return execResponse{State: "error", Why: err.Error()} }
-	// The socket names the bead; a plan may leave it out but can't name another.
+	// The socket names the task; a plan may leave it out but can't name another.
 	var loose map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &loose); err != nil {
 		return fail(fmt.Errorf("%w: not a plan: %v", errPlan, err))
 	}
 	var named string
-	_ = json.Unmarshal(loose["bead"], &named)
-	if named != "" && named != bead {
-		return fail(fmt.Errorf("%w: a plan for %s on %s's socket", errPlan, named, bead))
+	_ = json.Unmarshal(loose[compatTaskKey], &named)
+	if named != "" && named != task {
+		return fail(fmt.Errorf("%w: a plan for %s on %s's socket", errPlan, named, task))
 	}
-	loose["bead"], _ = json.Marshal(bead)
+	loose[compatTaskKey], _ = json.Marshal(task)
 	data, _ := json.Marshal(loose)
 	p, err := parsePlan(data)
 	if err != nil {
@@ -776,7 +776,7 @@ func executorRun(cfg Config) error {
 	return newExecutor(cfg, log.New(os.Stderr, "", log.LstdFlags)).serve(ctx)
 }
 
-// execOpen asks a running executor for bead id's socket, and says whether
+// execOpen asks a running executor for task id's socket, and says whether
 // one answered. Without one it does nothing: routing through the executor is
 // advisory (S1).
 func execOpen(id string) bool {
@@ -788,16 +788,18 @@ func execClose(id string) {
 	_, _ = execCall(controlSocket(), execRequest{Close: id}, 5*time.Second)
 }
 
-// planRun is `plan run`: send the plan to its bead's socket
-// ($QUARTERMASTER_EXEC_SOCKET, else the bead's) and wait for its end.
+// planRun is `plan run`: send the plan to its task's socket
+// ($QUARTERMASTER_EXEC_SOCKET, else the task's) and wait for its end.
 func planRun(data []byte, w io.Writer) error {
 	sock := os.Getenv("QUARTERMASTER_EXEC_SOCKET")
 	if sock == "" {
-		var p struct{ Bead string }
-		if err := json.Unmarshal(data, &p); err != nil || p.Bead == "" {
-			return fmt.Errorf("%w: no bead, and no QUARTERMASTER_EXEC_SOCKET", errPlan)
+		var p struct {
+			Task string `json:"Bead"` // compat: phase B (#434)
 		}
-		sock = beadSocket(p.Bead)
+		if err := json.Unmarshal(data, &p); err != nil || p.Task == "" {
+			return fmt.Errorf("%w: no task, and no QUARTERMASTER_EXEC_SOCKET", errPlan)
+		}
+		sock = taskSocket(p.Task)
 	}
 	resp, err := execCall(sock, execRequest{Run: data}, 0)
 	if err != nil {
@@ -887,11 +889,11 @@ func executorInstallOn(p platformEnv, cfg Config, dir string, lookPath func(stri
 		}
 		lines = append(lines, "wrote "+filepath.Join(dir, executorService))
 		dropIn := filepath.Join(dir, executorService+".d", toolName+".conf")
-		beadsDir := ""
+		tasksDir := ""
 		if backend != storeBackendPG {
-			beadsDir = cfg.BeadsDir
+			tasksDir = cfg.TasksDir
 		}
-		if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", beadsDir, executorSearchPathOn(p, lookPath)))); err != nil {
+		if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", tasksDir, executorSearchPathOn(p, lookPath)))); err != nil {
 			return lines, err
 		}
 		lines = append(lines, "wrote "+dropIn)

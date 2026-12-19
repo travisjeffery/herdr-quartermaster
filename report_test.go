@@ -28,14 +28,14 @@ func TestParseSince(t *testing.T) {
 	}
 }
 
-func TestBuildReportGroupsBeadsAndPRs(t *testing.T) {
+func TestBuildReportGroupsTasksAndPRs(t *testing.T) {
 	since := t0.Add(-24 * time.Hour)
-	closed := []Bead{
+	closed := []Task{
 		{ID: "backend-late", Status: StatusClosed, ClosedAt: t0.Add(-time.Hour), Notes: "PR: https://github.com/acme/app/pull/1"},
 		{ID: "backend-early", Status: StatusClosed, ClosedAt: t0.Add(-2 * time.Hour)},
 		{ID: "backend-old", Status: StatusClosed, ClosedAt: since.Add(-time.Minute), Notes: "https://github.com/acme/app/pull/9"},
 	}
-	active := []Bead{
+	active := []Task{
 		{ID: "backend-ask", Status: StatusNeedsMe},
 		{ID: "backend-wip", Status: StatusInProgress},
 	}
@@ -58,29 +58,29 @@ func TestBuildReportGroupsBeadsAndPRs(t *testing.T) {
 
 	var shipped []string
 	for _, s := range r.Shipped {
-		shipped = append(shipped, s.Bead.ID)
+		shipped = append(shipped, s.Task.ID)
 	}
 	if !slices.Equal(shipped, []string{"backend-early", "backend-late"}) {
-		t.Fatalf("shipped = %v, want in-window beads oldest first", shipped)
+		t.Fatalf("shipped = %v, want in-window tasks oldest first", shipped)
 	}
 	if !slices.Equal(r.Shipped[0].PRs, []string{"https://github.com/acme/app/pull/2"}) {
-		t.Errorf("a PR on the bead's branch belongs to it: %v", r.Shipped[0].PRs)
+		t.Errorf("a PR on the task's branch belongs to it: %v", r.Shipped[0].PRs)
 	}
 	if !slices.Equal(r.Shipped[1].PRs, []string{"https://github.com/acme/app/pull/1"}) {
-		t.Errorf("a PR the notes link belongs to the bead: %v", r.Shipped[1].PRs)
+		t.Errorf("a PR the notes link belongs to the task: %v", r.Shipped[1].PRs)
 	}
-	var unbeaded []string
-	for _, pr := range r.Unbeaded {
-		unbeaded = append(unbeaded, pr.URL)
+	var untasked []string
+	for _, pr := range r.Untasked {
+		untasked = append(untasked, pr.URL)
 	}
-	// #3 is on an active bead's branch, #6 is the ticker's PR for one and #5
-	// merged before the window. #4's branch only shares a prefix with a bead id,
-	// and #9's bead closed before the window.
-	if !slices.Equal(unbeaded, []string{"https://github.com/acme/app/pull/9", "https://github.com/acme/app/pull/4"}) {
-		t.Errorf("unbeaded = %v", unbeaded)
+	// #3 is on an active task's branch, #6 is the ticker's PR for one and #5
+	// merged before the window. #4's branch only shares a prefix with a task id,
+	// and #9's task closed before the window.
+	if !slices.Equal(untasked, []string{"https://github.com/acme/app/pull/9", "https://github.com/acme/app/pull/4"}) {
+		t.Errorf("untasked = %v", untasked)
 	}
-	if len(r.InFlight) != 1 || r.InFlight[0].Bead.ID != "backend-wip" {
-		t.Errorf("in flight = %+v, want only the bead with an open PR", r.InFlight)
+	if len(r.InFlight) != 1 || r.InFlight[0].Task.ID != "backend-wip" {
+		t.Errorf("in flight = %+v, want only the task with an open PR", r.InFlight)
 	}
 	if len(r.NeedsYou) != 1 || r.NeedsYou[0].ID != "backend-ask" {
 		t.Errorf("needs you = %+v", r.NeedsYou)
@@ -89,7 +89,7 @@ func TestBuildReportGroupsBeadsAndPRs(t *testing.T) {
 
 func TestInFlightStateLineFromTickerSnapshot(t *testing.T) {
 	pr := PR{Number: 8, URL: "https://github.com/acme/app/pull/8", State: "OPEN", ReviewDecision: "APPROVED"}
-	active := []Bead{{ID: "backend-seen", Status: StatusInProgress}, {ID: "backend-unseen", Status: StatusInProgress}}
+	active := []Task{{ID: "backend-seen", Status: StatusInProgress}, {ID: "backend-unseen", Status: StatusInProgress}}
 	st := TickerState{
 		PRs:     map[string]PR{"backend-seen": pr, "backend-unseen": pr},
 		Threads: map[string]Snapshot{"backend-seen": {AgentStatus: "idle"}},
@@ -104,11 +104,11 @@ func TestRenderReport(t *testing.T) {
 	r := Report{
 		Since: time.Date(2026, 9, 24, 9, 0, 0, 0, time.UTC),
 		Shipped: []Shipped{{
-			Bead: Bead{ID: "backend-ab12", Title: "Fix the thing", CloseReason: "Fixed it.\nVerified in prod."},
+			Task: Task{ID: "backend-ab12", Title: "Fix the thing", CloseReason: "Fixed it.\nVerified in prod."},
 			PRs:  []string{"https://github.com/acme/app/pull/1"},
 		}},
-		Unbeaded: []MergedPR{{Title: "Bump deps", URL: "https://github.com/acme/app/pull/2"}},
-		NeedsYou: []Bead{{ID: "backend-cd34", Title: "Pick a region", Notes: "started\nQuestion: us-east-2 or us-west-2?"}},
+		Untasked: []MergedPR{{Title: "Bump deps", URL: "https://github.com/acme/app/pull/2"}},
+		NeedsYou: []Task{{ID: "backend-cd34", Title: "Pick a region", Notes: "started\nQuestion: us-east-2 or us-west-2?"}},
 		Warnings: []string{"merged PRs in /r: gh pr: boom"},
 	}
 	want := "# Report: 2026-09-24 09:00 to 2026-09-25 09:00 UTC\n" +
@@ -116,7 +116,7 @@ func TestRenderReport(t *testing.T) {
 		"\n## Shipped (1)\n\n" +
 		"- **Fix the thing** (`backend-ab12`): Fixed it. Verified in prod.\n" +
 		"  - https://github.com/acme/app/pull/1\n" +
-		"\n## Merged without a bead (1)\n\n" +
+		"\n## Merged without a task (1)\n\n" +
 		"- Bump deps: https://github.com/acme/app/pull/2\n" +
 		"\n## In flight (0)\n\n_None._\n" +
 		"\n## Needs you (1)\n\n" +

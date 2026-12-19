@@ -40,12 +40,12 @@ func execWorkCaller() WorkCaller {
 	}
 }
 
-func workerWorkCaller(bead string) WorkCaller {
+func workerWorkCaller(task string) WorkCaller {
 	return WorkCaller{
-		PrincipalID: "worker:" + bead,
+		PrincipalID: "worker:" + task,
 		ActorKind:   qmpKindWorker,
 		ActorName:   qmpKindWorker,
-		BeadScope:   bead,
+		TaskScope:   task,
 	}
 }
 
@@ -79,7 +79,7 @@ func TestWorkSubmitDecodeStrictRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeWorkSubmitRequestJSON(validGoal): %v", err)
 	}
-	if req.Kind != WorkRunKindGoal || req.Bead != "work-0142" || req.IdempotencyKey != "k-goal-1" {
+	if req.Kind != WorkRunKindGoal || req.Task != "work-0142" || req.IdempotencyKey != "k-goal-1" {
 		t.Fatalf("decoded goal = %+v", req)
 	}
 
@@ -428,7 +428,7 @@ func TestWorkSubmitConcurrentIdenticalAndConflicting(t *testing.T) {
 					IdempotencyKey: "race-goal-1",
 					CorrelationTag: "req-tag-" + string(rune('a'+idx)),
 					Kind:           WorkRunKindGoal,
-					Bead:           "work-0142",
+					Task:           "work-0142",
 					Goal:           "Verify checks and summarize open blockers.",
 				}, WorkWriteOptions{
 					Caller: deskWorkCaller(),
@@ -583,17 +583,17 @@ func TestWorkSubmitConcurrentIdenticalAndConflicting(t *testing.T) {
 			go func(idx int) {
 				defer wg.Done()
 				<-start
-				bead := "work-0142"
+				task := "work-0142"
 				if idx%2 == 1 {
-					bead = "work-0143"
+					task = "work-0143"
 				}
 				env, err := SubmitWorkRun(WorkSubmitRequest{
 					V:              qmpVersion,
 					Op:             WorkOpRunSubmit,
 					IdempotencyKey: "race-conflict-1",
 					Kind:           WorkRunKindGoal,
-					Bead:           bead,
-					Goal:           "Check status for " + bead,
+					Task:           task,
+					Goal:           "Check status for " + task,
 				}, WorkWriteOptions{
 					Caller: deskWorkCaller(),
 					Now:    func() time.Time { return base.Add(time.Duration(idx) * time.Second) },
@@ -647,21 +647,21 @@ func TestWorkSubmitCrossPrincipalAndFamilyIsolation(t *testing.T) {
 	// 1. Three distinct principals submit the SAME literal key for goal runs.
 	gDesk, err := SubmitWorkRun(WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: literalKey,
-		Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Desk goal",
+		Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Desk goal",
 	}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatalf("desk goal: %v", err)
 	}
 	gExec, err := SubmitWorkRun(WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: literalKey,
-		Kind: WorkRunKindGoal, Bead: "work-0143", Goal: "Exec goal",
+		Kind: WorkRunKindGoal, Task: "work-0143", Goal: "Exec goal",
 	}, WorkWriteOptions{Caller: execWorkCaller(), Now: func() time.Time { return now.Add(time.Second) }})
 	if err != nil {
 		t.Fatalf("exec goal: %v", err)
 	}
 	gWorker, err := SubmitWorkRun(WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: literalKey,
-		Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Worker own-bead goal",
+		Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Worker own-task goal",
 	}, WorkWriteOptions{Caller: workerWorkCaller("work-0142"), Now: func() time.Time { return now.Add(2 * time.Second) }})
 	if err != nil {
 		t.Fatalf("worker goal: %v", err)
@@ -734,7 +734,7 @@ func TestWorkSubmitCaseVariantKeysDistinctOnDisk(t *testing.T) {
 	for _, k := range keys {
 		g, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: k,
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Same goal across case-variant keys",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Same goal across case-variant keys",
 		}, opts)
 		if err != nil {
 			t.Fatalf("goal(%q): %v", k, err)
@@ -801,11 +801,11 @@ func TestWorkSubmitLostReplyAtEveryPersistenceBoundary(t *testing.T) {
 					IdempotencyKey: "lost-reply-" + kind + "-" + boundary,
 					CorrelationTag: "req-attempt-1",
 					Kind:           kind,
-					Bead:           "work-0142",
+					Task:           "work-0142",
 					Goal:           "Check status and draft summary.",
 				}
 				if kind == WorkRunKindVerb {
-					req.Bead = ""
+					req.Task = ""
 					req.Goal = ""
 					req.Verb = JobVerbStatus
 					req.Target = "work-0142"
@@ -849,10 +849,10 @@ func TestWorkSubmitLostReplyAtEveryPersistenceBoundary(t *testing.T) {
 						if err != nil {
 							t.Fatalf("loadJob: %v", err)
 						}
-						if err := appendJobEvent(spec, jobEvent{At: t0.Add(time.Minute), Kind: jobEventClaimed, Bead: "work-0142", Class: 0, Level: -1}); err != nil {
+						if err := appendJobEvent(spec, jobEvent{At: t0.Add(time.Minute), Kind: jobEventClaimed, Task: "work-0142", Class: 0, Level: -1}); err != nil {
 							t.Fatalf("appendJobEvent claimed: %v", err)
 						}
-						if err := appendJobEvent(spec, jobEvent{At: t0.Add(2 * time.Minute), Kind: jobEventDone, Bead: "work-0142", Class: 0, Level: -1, Summary: "ok"}); err != nil {
+						if err := appendJobEvent(spec, jobEvent{At: t0.Add(2 * time.Minute), Kind: jobEventDone, Task: "work-0142", Class: 0, Level: -1, Summary: "ok"}); err != nil {
 							t.Fatalf("appendJobEvent done: %v", err)
 						}
 					}
@@ -923,7 +923,7 @@ func TestWorkRevokedCallerDeniedOnReplay(t *testing.T) {
 
 	req := WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "k-revoke-1",
-		Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Initial work",
+		Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Initial work",
 	}
 	first, err := SubmitWorkRun(req, WorkWriteOptions{
 		Caller:    deskWorkCaller(),
@@ -1010,23 +1010,23 @@ func TestWorkRevokedCallerDeniedOnReplay(t *testing.T) {
 	}
 }
 
-func TestWorkWorkerBeadScopeEnforcement(t *testing.T) {
+func TestWorkWorkerTaskScopeEnforcement(t *testing.T) {
 	setupWorkWriteTestState(t)
 	now := time.Date(2026, 12, 6, 14, 30, 0, 0, time.UTC)
 
 	wA := workerWorkCaller("work-0142")
 	wB := workerWorkCaller("work-0143")
 
-	// Worker A cannot submit goal for foreign bead or fleet (empty bead).
-	for _, bead := range []string{"", "work-0143"} {
+	// Worker A cannot submit goal for foreign task or fleet (empty task).
+	for _, task := range []string{"", "work-0143"} {
 		_, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "w-foreign-goal",
-			Kind: WorkRunKindGoal, Bead: bead, Goal: "Do work",
+			Kind: WorkRunKindGoal, Task: task, Goal: "Do work",
 		}, WorkWriteOptions{Caller: wA, Now: func() time.Time { return now }})
 		assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
 	}
 
-	// Worker A cannot submit STATUS for foreign bead or arbitrary PR URL.
+	// Worker A cannot submit STATUS for foreign task or arbitrary PR URL.
 	for _, target := range []string{"work-0143", "https://github.com/example/repo/pull/99"} {
 		_, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "w-foreign-status",
@@ -1035,10 +1035,10 @@ func TestWorkWorkerBeadScopeEnforcement(t *testing.T) {
 		assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
 	}
 
-	// Worker A CAN submit and cancel within its own bead.
+	// Worker A CAN submit and cancel within its own task.
 	own, err := SubmitWorkRun(WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "w-own-goal",
-		Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Own work",
+		Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Own work",
 	}, WorkWriteOptions{Caller: wA, Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatalf("worker own submit: %v", err)
@@ -1062,7 +1062,7 @@ func TestWorkCancelPreAdmissionAndRefusals(t *testing.T) {
 
 		goalAdm, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-g-1",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Queued goal",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Queued goal",
 		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
 		if err != nil {
 			t.Fatalf("submit goal: %v", err)
@@ -1178,7 +1178,7 @@ func TestWorkCancelPreAdmissionAndRefusals(t *testing.T) {
 		// Running goal -> 409 already_admitted; retrying same cancel key even after goal finishes -> STILL 409 already_admitted!
 		runningGoal, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-run-g",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Running goal",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Running goal",
 		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
 		if err != nil {
 			t.Fatal(err)
@@ -1205,7 +1205,7 @@ func TestWorkCancelPreAdmissionAndRefusals(t *testing.T) {
 		// Parked goal -> 503 unsupported_authority (pre-admission queued only).
 		parkedGoal, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-park-g",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Parked goal",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Parked goal",
 		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
 		if err != nil {
 			t.Fatal(err)
@@ -1234,7 +1234,7 @@ func TestWorkCancelPreAdmissionAndRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := appendJobEvent(vSpec, jobEvent{At: t0.Add(time.Second), Kind: jobEventClaimed, Bead: "work-0142", Class: 0, Level: -1}); err != nil {
+		if err := appendJobEvent(vSpec, jobEvent{At: t0.Add(time.Second), Kind: jobEventClaimed, Task: "work-0142", Class: 0, Level: -1}); err != nil {
 			t.Fatal(err)
 		}
 		_, err = CancelWorkRun(WorkCancelRequest{
@@ -1252,7 +1252,7 @@ func TestWorkCancelPreAdmissionAndRefusals(t *testing.T) {
 
 		g, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-crash-can",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Cancel crash test",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Cancel crash test",
 		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
 		if err != nil {
 			t.Fatal(err)
@@ -1290,7 +1290,7 @@ func TestWorkCancelPreAdmissionAndRefusals(t *testing.T) {
 		for iter := range 12 {
 			g, err := SubmitWorkRun(WorkSubmitRequest{
 				V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-race-tr-" + string(rune('a'+iter)),
-				Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Race cancel vs running",
+				Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Race cancel vs running",
 			}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
 			if err != nil {
 				t.Fatal(err)
@@ -1342,18 +1342,18 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 	// 1. Seed pre-existing prior-binary fixture records into the same state dir.
 	copyFixtureTree(t, testUnifiedStateDir, dir)
 
-	// 2. Write new goal (left queued), new goal (then canceled), new STATUS (bead target), new STATUS (PR URL target, then canceled).
+	// 2. Write new goal (left queued), new goal (then canceled), new STATUS (task target), new STATUS (PR URL target, then canceled).
 	gQueued, err := SubmitWorkRun(WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "mv-goal-1",
 		CorrelationTag: "req-mv-1",
-		Kind:           WorkRunKindGoal, Bead: "work-0200", Goal: "Verify mixed-version read compatibility.",
+		Kind:           WorkRunKindGoal, Task: "work-0200", Goal: "Verify mixed-version read compatibility.",
 	}, opts)
 	if err != nil {
 		t.Fatalf("submit goal queued: %v", err)
 	}
 	gCanceled, err := SubmitWorkRun(WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "mv-goal-2",
-		Kind: WorkRunKindGoal, Bead: "work-0201", Goal: "Cancelable goal.",
+		Kind: WorkRunKindGoal, Task: "work-0201", Goal: "Cancelable goal.",
 	}, opts)
 	if err != nil {
 		t.Fatalf("submit goal cancelable: %v", err)
@@ -1365,12 +1365,12 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 		t.Fatalf("cancel goal: %v", err)
 	}
 
-	vStatusBead, err := SubmitWorkRun(WorkSubmitRequest{
+	vStatusTask, err := SubmitWorkRun(WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "mv-status-1",
-		Kind: WorkRunKindVerb, Verb: JobVerbStatus, Target: "work-0200", Why: "check bead",
+		Kind: WorkRunKindVerb, Verb: JobVerbStatus, Target: "work-0200", Why: "check task",
 	}, opts)
 	if err != nil {
-		t.Fatalf("submit status bead: %v", err)
+		t.Fatalf("submit status task: %v", err)
 	}
 	vStatusPR, err := SubmitWorkRun(WorkSubmitRequest{
 		V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "mv-status-2",
@@ -1392,7 +1392,7 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 		ID        string    `json:"id"`
 		Key       string    `json:"key,omitempty"`
 		Goal      string    `json:"goal"`
-		Bead      string    `json:"bead,omitempty"`
+		Task      string    `json:"bead,omitempty"` // compat: phase B (#434)
 		CreatedBy string    `json:"created_by"`
 		CreatedAt time.Time `json:"created_at"`
 	}
@@ -1403,7 +1403,7 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 		Notified bool       `json:"notified,omitempty"`
 		Amended  bool       `json:"amended,omitempty"`
 		Summary  string     `json:"summary,omitempty"`
-		Beads    []string   `json:"beads,omitempty"`
+		Tasks    []string   `json:"beads,omitempty"` // compat: phase B (#434)
 		Error    string     `json:"error,omitempty"`
 		By       string     `json:"by,omitempty"`
 		Result   *RunResult `json:"result,omitempty"`
@@ -1429,8 +1429,8 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 		At           time.Time `json:"at"`
 		Kind         string    `json:"kind"`
 		Attempt      int       `json:"attempt,omitempty"`
-		Bead         string    `json:"bead,omitempty"`
-		BeadStatus   string    `json:"bead_status,omitempty"`
+		Task         string    `json:"bead,omitempty"`        // compat: phase B (#434)
+		TaskStatus   string    `json:"bead_status,omitempty"` // compat: phase B (#434)
 		PR           string    `json:"pr,omitempty"`
 		PRState      string    `json:"pr_state,omitempty"`
 		Checks       string    `json:"checks,omitempty"`
@@ -1480,7 +1480,7 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 		}
 	}
 
-	for _, id := range []string{vStatusBead.Admission.LegacyRef.ID, vStatusPR.Admission.LegacyRef.ID} {
+	for _, id := range []string{vStatusTask.Admission.LegacyRef.ID, vStatusPR.Admission.LegacyRef.ID} {
 		specBytes, err := os.ReadFile(filepath.Join(jobDir(id), "job.json"))
 		if err != nil {
 			t.Fatalf("read job spec %s: %v", id, err)
@@ -1506,17 +1506,17 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 	// 4. Prior native ticker executor runs the submitted STATUS job cleanly to done.
 	jobEnv := JobEnv{
 		Cfg: defaultConfig(),
-		Show: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusInProgress}, nil
+		Show: func(id string) (Task, error) {
+			return Task{ID: id, Status: StatusInProgress}, nil
 		},
 		Now: func() time.Time { return now.Add(5 * time.Second) },
 	}
-	stepped, err := stepJob(context.Background(), jobEnv, vStatusBead.Admission.LegacyRef.ID)
+	stepped, err := stepJob(context.Background(), jobEnv, vStatusTask.Admission.LegacyRef.ID)
 	if err != nil {
 		t.Fatalf("prior stepJob(STATUS): %v", err)
 	}
-	if stepped.State != JobStateDone || stepped.Bead != "work-0200" {
-		t.Fatalf("stepped STATUS job = (state=%q bead=%q), want done/work-0200", stepped.State, stepped.Bead)
+	if stepped.State != JobStateDone || stepped.Task != "work-0200" {
+		t.Fatalf("stepped STATUS job = (state=%q bead=%q), want done/work-0200", stepped.State, stepped.Task)
 	}
 
 	// 5. Prior strict unified projector reads all 7 pre-existing + 4 newly written runs with ZERO diagnostics!
@@ -1537,7 +1537,7 @@ func TestWorkSubmitMixedVersionPriorBinaryCompatibility(t *testing.T) {
 	for _, want := range []string{
 		gQueued.Admission.RunID,
 		gCanceled.Admission.RunID,
-		vStatusBead.Admission.RunID,
+		vStatusTask.Admission.RunID,
 		vStatusPR.Admission.RunID,
 		testGoalParkedCanonical,
 		testVerbParkedMergeCanonical,
@@ -1612,7 +1612,7 @@ func TestWorkCancelDecodeStrictAndEdgeCases(t *testing.T) {
 		if err := appendJobEvent(spec, jobEvent{
 			At:           now,
 			Kind:         jobEventAnswerApplied,
-			Bead:         "work-0142",
+			Task:         "work-0142",
 			Class:        7,
 			Level:        5,
 			AnswerChoice: 1,
@@ -1635,7 +1635,7 @@ func TestWorkCancelDecodeStrictAndEdgeCases(t *testing.T) {
 		// Conflicting retry against a pending submit record returns key_conflict without poisoning recovery.
 		origReq := WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "k-pend-conflict",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Original pending goal",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Original pending goal",
 		}
 		_, err := SubmitWorkRun(origReq, WorkWriteOptions{
 			Caller:            deskWorkCaller(),
@@ -1725,7 +1725,7 @@ func TestWorkCancelDecodeStrictAndEdgeCases(t *testing.T) {
 		base := time.Date(2026, 12, 6, 18, 40, 0, 0, time.UTC)
 		g, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-can-race",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Concurrent cancel race",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Concurrent cancel race",
 		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return base }})
 		if err != nil {
 			t.Fatal(err)
@@ -1843,7 +1843,7 @@ func TestWorkSubmitAtomicPublicationConcurrentListRuns(t *testing.T) {
 					Op:             WorkOpRunSubmit,
 					IdempotencyKey: "conc-goal-" + string(rune('a'+(idx%26))) + "-" + string(rune('0'+(idx/10))) + string(rune('0'+(idx%10))),
 					Kind:           WorkRunKindGoal,
-					Bead:           "work-0142",
+					Task:           "work-0142",
 					Goal:           "Concurrent goal publication check",
 				}, WorkWriteOptions{
 					Caller: deskWorkCaller(),
@@ -1903,11 +1903,11 @@ func TestWorkSubmitCrashWindowsLeaveZeroCorruptListRuns(t *testing.T) {
 					Op:             WorkOpRunSubmit,
 					IdempotencyKey: "crash-list-" + kind + "-" + boundary,
 					Kind:           kind,
-					Bead:           "work-0142",
+					Task:           "work-0142",
 					Goal:           "Crash-safe publication check",
 				}
 				if kind == WorkRunKindVerb {
-					req.Bead = ""
+					req.Task = ""
 					req.Goal = ""
 					req.Verb = JobVerbStatus
 					req.Target = "work-0142"
@@ -1985,7 +1985,7 @@ func TestWorkSubmitAnchoredPRURLAndEscapedNULRejections(t *testing.T) {
 	}{
 		{"target escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"verb","verb":"STATUS","target":"https://github.com/org/repo/pull/1\u0000evil"}}`},
 		{"goal escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"goal","goal":"hello\u0000world"}}`},
-		{"bead escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"goal","bead":"work-1\u0000","goal":"hi"}}`},
+		{"task escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"goal","bead":"work-1\u0000","goal":"hi"}}`},
 		{"why escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","payload":{"kind":"verb","verb":"STATUS","target":"work-1","why":"bad\u0000why"}}`},
 		{"key escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1\u0000","payload":{"kind":"goal","goal":"hi"}}`},
 		{"object key escaped NUL", `{"v":1,"op":"run.submit","idempotency_key":"k1","x\u0000y":1,"payload":{"kind":"goal","goal":"hi"}}`},
@@ -2039,15 +2039,15 @@ func TestWorkSubmitAnchoredPRURLAndEscapedNULRejections(t *testing.T) {
 		assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
 	}
 
-	// Goal bead traversal or control chars rejected too.
-	for _, badBead := range []string{"work..1", "work-1\n", "work-1\x00"} {
+	// Goal task traversal or control chars rejected too.
+	for _, badTask := range []string{"work..1", "work-1\n", "work-1\x00"} {
 		_, err := SubmitWorkRun(WorkSubmitRequest{
 			V:              qmpVersion,
 			Op:             WorkOpRunSubmit,
 			IdempotencyKey: "k-bad-bead",
 			Kind:           WorkRunKindGoal,
-			Bead:           badBead,
-			Goal:           "Check bead validation",
+			Task:           badTask,
+			Goal:           "Check task validation",
 		}, opts)
 		assertQMPCode(t, err, qmpInvalidRequest, http.StatusBadRequest, qmpExitInvalid)
 	}
@@ -2116,18 +2116,18 @@ func TestWorkReplayHardeningAndNonBlockingRegressions(t *testing.T) {
 		setupWorkWriteTestState(t)
 		now := time.Date(2026, 12, 6, 19, 35, 0, 0, time.UTC)
 
-		callerA := WorkCaller{PrincipalID: "agent:session-1", ActorKind: qmpKindWorker, ActorName: qmpKindWorker, BeadScope: "work-0142"}
-		callerB := WorkCaller{PrincipalID: "agent:session-1", ActorKind: qmpKindWorker, ActorName: qmpKindWorker, BeadScope: "work-0143"}
+		callerA := WorkCaller{PrincipalID: "agent:session-1", ActorKind: qmpKindWorker, ActorName: qmpKindWorker, TaskScope: "work-0142"}
+		callerB := WorkCaller{PrincipalID: "agent:session-1", ActorKind: qmpKindWorker, ActorName: qmpKindWorker, TaskScope: "work-0143"}
 
 		subReq := WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "k-scope-replay",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Scoped work",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Scoped work",
 		}
 		adm, err := SubmitWorkRun(subReq, WorkWriteOptions{Caller: callerA, Now: func() time.Time { return now }})
 		if err != nil {
 			t.Fatalf("submit as scope A: %v", err)
 		}
-		// Same principal narrowed to different BeadScope cannot replay cached submit admission.
+		// Same principal narrowed to different TaskScope cannot replay cached submit admission.
 		_, err = SubmitWorkRun(subReq, WorkWriteOptions{Caller: callerB, Now: func() time.Time { return now.Add(time.Second) }})
 		assertQMPCode(t, err, qmpNotAuthorized, http.StatusForbidden, qmpExitNotPermitted)
 
@@ -2151,7 +2151,7 @@ func TestWorkReplayHardeningAndNonBlockingRegressions(t *testing.T) {
 		// 1. Crash after cancel pending, then run finishes done -> retry returns invalid_transition AND removes pending key.
 		g1, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-can-pend-1",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Goal finishes during cancel crash",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Goal finishes during cancel crash",
 		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
 		if err != nil {
 			t.Fatal(err)
@@ -2183,7 +2183,7 @@ func TestWorkReplayHardeningAndNonBlockingRegressions(t *testing.T) {
 		// 2. Crash after cancel pending, then ANOTHER actor cancels at the exact same timestamp -> retry must NOT falsely claim self-cancel!
 		g2, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "sub-can-pend-2",
-			Kind: WorkRunKindGoal, Bead: "work-0142", Goal: "Canceled by different actor at same instant",
+			Kind: WorkRunKindGoal, Task: "work-0142", Goal: "Canceled by different actor at same instant",
 		}, WorkWriteOptions{Caller: deskWorkCaller(), Now: func() time.Time { return t0 }})
 		if err != nil {
 			t.Fatal(err)

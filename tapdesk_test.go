@@ -490,7 +490,7 @@ func TestTapDeskAckDelegationResult(t *testing.T) {
 
 	dlg, err := CreateDelegation(DelegationRequest{
 		Goal:      "Audit tailnet UI routes",
-		Bead:      "task-ack",
+		Task:      "task-ack",
 		CreatedBy: "operator",
 	}, now)
 	if err != nil {
@@ -506,7 +506,7 @@ func TestTapDeskAckDelegationResult(t *testing.T) {
 	if _, err := writeDeskEvent(DeskEvent{
 		Kind:         DeskDelegationDone,
 		DelegationID: dlg.ID,
-		Bead:         "task-ack",
+		Task:         "task-ack",
 		Summary:      "All routes checked",
 		At:           now,
 	}); err != nil {
@@ -570,11 +570,11 @@ func TestTapDeskGracefulOfflineDegradation(t *testing.T) {
 
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	qBead := Bead{ID: "task-offline-q", Status: StatusNeedsMe, Title: "Approve staging toggle", Notes: questionNotes}
-	wBead := Bead{ID: "task-offline-w", Status: StatusInProgress, Title: "Build feature"}
+	qTask := Task{ID: "task-offline-q", Status: StatusNeedsMe, Title: "Approve staging toggle", Notes: questionNotes}
+	wTask := Task{ID: "task-offline-w", Status: StatusInProgress, Title: "Build feature"}
 
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{qBead, wBead}, nil },
+		active: func() ([]Task, error) { return []Task{qTask, wTask}, nil },
 		agents: func() ([]Agent, error) {
 			return []Agent{{Name: "task-offline-w", Kind: "pi", Status: "working", PaneID: "w1:p1"}}, nil
 		},
@@ -842,16 +842,16 @@ func TestTapDeskVisibilityDerivedActiveSingleQueryAndHermeticReadyStage(t *testi
 	cfg := defaultConfig()
 	cfg.BranchPrefix = "tj/"
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	nonClosed := []Bead{
+	nonClosed := []Task{
 		{ID: "task-ready", Status: StatusInProgress, Priority: 1, Title: "Ready PR task", UpdatedAt: now.Add(-15 * time.Minute)},
 		{ID: "task-old-open", Status: StatusOpen, Priority: 2, Title: "Stale backlog item", CreatedAt: now.Add(-9 * 24 * time.Hour), UpdatedAt: now.Add(-9 * 24 * time.Hour)},
 	}
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active: func() ([]Bead, error) {
+		active: func() ([]Task, error) {
 			activeCalls.Add(1)
 			return nil, errors.New("should not call active when nonClosed succeeds")
 		},
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			nonClosedCalls.Add(1)
 			return nonClosed, nil
 		},
@@ -919,10 +919,10 @@ func TestTapDeskVisibilityDerivedActiveSingleQueryAndHermeticReadyStage(t *testi
 	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.InProgress) != 1 || snap.InProgress[0].Bead != "task-ready" || snap.InProgress[0].Stage != StageReady {
+	if len(snap.InProgress) != 1 || snap.InProgress[0].Task != "task-ready" || snap.InProgress[0].Stage != StageReady {
 		t.Fatalf("in_progress = %+v, want task-ready with stage %q", snap.InProgress, StageReady)
 	}
-	if len(snap.StaleTriage) != 1 || snap.StaleTriage[0].Bead != "task-old-open" || snap.StaleTriage[0].Signal != TriageSignalPrioritize {
+	if len(snap.StaleTriage) != 1 || snap.StaleTriage[0].Task != "task-old-open" || snap.StaleTriage[0].Signal != TriageSignalPrioritize {
 		t.Fatalf("stale_triage = %+v, want task-old-open prioritize", snap.StaleTriage)
 	}
 }
@@ -937,17 +937,17 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 	cfg.Autonomy.Prod = []string{"*prod*"}
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
-	planBead := Bead{ID: "task-desk-plan", Status: StatusNeedsMe, Title: "Apply desk plan"}
+	planTask := Task{ID: "task-desk-plan", Status: StatusNeedsMe, Title: "Apply desk plan"}
 	planDoc := Plan{
-		Bead:  planBead.ID,
+		Task:  planTask.ID,
 		Steps: []Step{{Op: opOpaque, Text: "echo desk-apply", Target: "prod:stack"}},
 	}
-	digest := writeCheckedPlanFixture(t, cfg, planBead, planDoc, []planEvent{
+	digest := writeCheckedPlanFixture(t, cfg, planTask, planDoc, []planEvent{
 		{At: now.Add(-time.Minute), Kind: planChecked, Class: 8, Level: 4, Pass: false, Why: "class 8"},
 		{At: now.Add(-30 * time.Second), Kind: planNeedsMe, Class: 8, Why: "waiting"},
 	}, now)
 
-	dlg, err := CreateDelegation(DelegationRequest{Goal: "Ship /desk UI", Bead: "task-desk-1", CreatedBy: "operator"}, now)
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "Ship /desk UI", Task: "task-desk-1", CreatedBy: "operator"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -957,7 +957,7 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 	if _, err := writeDeskEvent(DeskEvent{
 		Kind:         DeskDelegationDone,
 		DelegationID: dlg.ID,
-		Bead:         "task-desk-1",
+		Task:         "task-desk-1",
 		Reason:       DelegationDone,
 		Summary:      "Mounted cleanly",
 		At:           now,
@@ -967,9 +967,9 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 
 	s, err := newTapServerWithConfig(cfg, promptEnv{
 		cfg:  cfg,
-		show: func(string) (Bead, error) { return planBead, nil },
+		show: func(string) (Task, error) { return planTask, nil },
 	}, &tapInboxEnv{
-		active:          func() ([]Bead, error) { return []Bead{planBead}, nil },
+		active:          func() ([]Task, error) { return []Task{planTask}, nil },
 		agents:          func() ([]Agent, error) { return nil, nil },
 		loadState:       func() TickerState { return TickerState{} },
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },
@@ -1151,7 +1151,7 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	beads := map[string]*Bead{
+	tasks := map[string]*Task{
 		"q-above": {
 			ID:       "q-above",
 			Status:   StatusNeedsMe,
@@ -1216,17 +1216,17 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 		},
 	}
 
-	beadList := func() ([]Bead, error) {
-		out := make([]Bead, 0, len(beads))
+	taskList := func() ([]Task, error) {
+		out := make([]Task, 0, len(tasks))
 		for _, id := range []string{"q-above", "q-run", "q-crit", "q-free", "ready-pay", "ip-leased"} {
-			out = append(out, *beads[id])
+			out = append(out, *tasks[id])
 		}
 		return out, nil
 	}
-	var notesByBead = map[string][]string{}
+	var notesByTask = map[string][]string{}
 	var promptedWorkers []string
 	type coordWake struct {
-		bead     string
+		task     string
 		oldLvl   int
 		newLvl   int
 		reqClass int
@@ -1235,8 +1235,8 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	var coordWakes []coordWake
 
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active:    beadList,
-		nonClosed: beadList,
+		active:    taskList,
+		nonClosed: taskList,
 		agents: func() ([]Agent, error) {
 			return []Agent{
 				{Name: "q-above", Kind: "pi", Status: "idle", PaneID: "p-q-above"},
@@ -1295,15 +1295,15 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	s.autonomy = &tapAutonomyEnv{
 		env: autonomyEnv{
 			cfg: &cfg,
-			show: func(id string) (Bead, error) {
-				b, ok := beads[id]
+			show: func(id string) (Task, error) {
+				b, ok := tasks[id]
 				if !ok {
-					return Bead{}, errors.New("not found")
+					return Task{}, errors.New("not found")
 				}
 				return *b, nil
 			},
 			setLabel: func(id, label string, add bool) error {
-				b := beads[id]
+				b := tasks[id]
 				if add {
 					if !slices.Contains(b.Labels, label) {
 						b.Labels = append(b.Labels, label)
@@ -1314,7 +1314,7 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 				return nil
 			},
 			note: func(id, text string) error {
-				notesByBead[id] = append(notesByBead[id], text)
+				notesByTask[id] = append(notesByTask[id], text)
 				return nil
 			},
 			agent: func(_, name string) (*Agent, error) {
@@ -1332,8 +1332,8 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 			},
 			now: func() time.Time { return now },
 		},
-		notifyCoordinator: func(_ Config, b Bead, oldLevel, newLevel, reqClass int, via string, _ time.Time) (bool, string, error) {
-			coordWakes = append(coordWakes, coordWake{bead: b.ID, oldLvl: oldLevel, newLvl: newLevel, reqClass: reqClass, via: via})
+		notifyCoordinator: func(_ Config, b Task, oldLevel, newLevel, reqClass int, via string, _ time.Time) (bool, string, error) {
+			coordWakes = append(coordWakes, coordWake{task: b.ID, oldLvl: oldLevel, newLvl: newLevel, reqClass: reqClass, via: via})
 			return true, "notified coordinator", nil
 		},
 	}
@@ -1366,17 +1366,17 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 		}
 	}
 
-	qByBead := map[string]inboxQuestion{}
+	qByTask := map[string]inboxQuestion{}
 	for _, q := range snap.Questions {
-		qByBead[q.Bead] = q
+		qByTask[q.Task] = q
 	}
-	if qa := qByBead["q-above"].Autonomy; qa == nil || qa.EffectiveLevel != 5 || !qa.CanResumeWait ||
+	if qa := qByTask["q-above"].Autonomy; qa == nil || qa.EffectiveLevel != 5 || !qa.CanResumeWait ||
 		qa.BlockedReason != needsMeGateAboveLevel || qa.BlockedClass == nil || *qa.BlockedClass != 7 ||
 		qa.UnblockLevel == nil || *qa.UnblockLevel != 7 {
 		t.Fatalf("q-above autonomy = %+v", qa)
 	}
 	for _, id := range []string{"q-run", "q-crit", "q-free"} {
-		if qa := qByBead[id].Autonomy; qa == nil || qa.CanResumeWait {
+		if qa := qByTask[id].Autonomy; qa == nil || qa.CanResumeWait {
 			t.Fatalf("%s must have CanResumeWait=false, got %+v", id, qa)
 		}
 	}
@@ -1387,7 +1387,7 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	}
 	var ipLeased *inboxTaskAutonomy
 	for _, it := range snap.InProgress {
-		if it.Bead == "ip-leased" {
+		if it.Task == "ip-leased" {
 			ipLeased = it.Autonomy
 		}
 	}
@@ -1409,10 +1409,10 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	if rec.Code != http.StatusOK || !resp.OK || resp.EffectiveLevel != 6 || resp.Level != "L6" || resp.Autonomy == nil || resp.Autonomy.LeaseActive {
 		t.Fatalf("set ip-leased to L6 = %d %+v (body=%s)", rec.Code, resp, rec.Body.String())
 	}
-	if !slices.Contains(beads["ip-leased"].Labels, "autonomy:6") {
-		t.Fatalf("ip-leased labels = %v, want autonomy:6", beads["ip-leased"].Labels)
+	if !slices.Contains(tasks["ip-leased"].Labels, "autonomy:6") {
+		t.Fatalf("ip-leased labels = %v, want autonomy:6", tasks["ip-leased"].Labels)
 	}
-	if got := notesByBead["ip-leased"]; len(got) != 1 || !strings.Contains(got[0], "autonomy level 6 set by human via tap (device iphone181)") {
+	if got := notesByTask["ip-leased"]; len(got) != 1 || !strings.Contains(got[0], "autonomy level 6 set by human via tap (device iphone181)") {
 		t.Fatalf("ip-leased audit note = %v", got)
 	}
 	stAfterStanding, err := loadAutonomy()
@@ -1436,7 +1436,7 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	if rec.Code != http.StatusOK || !resp.OK || resp.EffectiveLevel != 8 || resp.Level != "L8 · 4h left" || !resp.Autonomy.LeaseActive {
 		t.Fatalf("set ready-pay L8 4h = %d %+v (body=%s)", rec.Code, resp, rec.Body.String())
 	}
-	if got := notesByBead["ready-pay"]; len(got) != 1 || !strings.Contains(got[0], "until 2026-06-15T16:00:00Z via tap (device iphone181)") {
+	if got := notesByTask["ready-pay"]; len(got) != 1 || !strings.Contains(got[0], "until 2026-06-15T16:00:00Z via tap (device iphone181)") {
 		t.Fatalf("ready-pay L8 note = %v", got)
 	}
 
@@ -1459,8 +1459,8 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 		resp.Autonomy.UnblockLevel == nil || *resp.Autonomy.UnblockLevel != 6 {
 		t.Fatalf("reset ready-pay = %d %+v", rec.Code, resp)
 	}
-	if _, ok := ownLevel(*beads["ready-pay"]); ok {
-		t.Fatalf("ready-pay should have no autonomy label after reset, got %v", beads["ready-pay"].Labels)
+	if _, ok := ownLevel(*tasks["ready-pay"]); ok {
+		t.Fatalf("ready-pay should have no autonomy label after reset, got %v", tasks["ready-pay"].Labels)
 	}
 
 	// 5. Updating q-above WITHOUT resume_coordinator updates level, holds worker notice, and does NOT wake coordinator.
@@ -1475,8 +1475,8 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	}
 
 	// Reset q-above back to L5 to test resume_coordinator=true gating.
-	beads["q-above"].Labels = withLevel(beads["q-above"].Labels, 5)
-	notesBefore := len(notesByBead["q-above"])
+	tasks["q-above"].Labels = withLevel(tasks["q-above"].Labels, 5)
+	notesBefore := len(notesByTask["q-above"])
 
 	// 6. resume_coordinator=true with insufficient level (L6 < C7) FAILS CLOSED 409 with zero mutation.
 	rec, _ = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
@@ -1485,8 +1485,8 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 		"level":              6,
 		"resume_coordinator": true,
 	})
-	if rec.Code != http.StatusConflict || len(notesByBead["q-above"]) != notesBefore || len(coordWakes) != 0 {
-		t.Fatalf("insufficient resume level = %d body=%s notes=%d wakes=%d", rec.Code, rec.Body.String(), len(notesByBead["q-above"]), len(coordWakes))
+	if rec.Code != http.StatusConflict || len(notesByTask["q-above"]) != notesBefore || len(coordWakes) != 0 {
+		t.Fatalf("insufficient resume level = %d body=%s notes=%d wakes=%d", rec.Code, rec.Body.String(), len(notesByTask["q-above"]), len(coordWakes))
 	}
 
 	// 7. resume_coordinator=true with L7 (covers C7) SUCCEEDS 200, wakes coordinator, still holds direct worker prompt.
@@ -1499,7 +1499,7 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	if rec.Code != http.StatusOK || !resp.OK || !resp.CoordinatorNotified || resp.CoordinatorNote != "notified coordinator" {
 		t.Fatalf("eligible resume L7 = %d %+v body=%s", rec.Code, resp, rec.Body.String())
 	}
-	if len(coordWakes) != 1 || coordWakes[0] != (coordWake{bead: "q-above", oldLvl: 5, newLvl: 7, reqClass: 7, via: "tap (device iphone181)"}) {
+	if len(coordWakes) != 1 || coordWakes[0] != (coordWake{task: "q-above", oldLvl: 5, newLvl: 7, reqClass: 7, via: "tap (device iphone181)"}) {
 		t.Fatalf("coordWakes = %+v", coordWakes)
 	}
 	if len(promptedWorkers) != 0 {
@@ -1507,19 +1507,19 @@ func TestTapDeskAutonomySSRJSONAndMutationEndToEnd(t *testing.T) {
 	}
 
 	// 8. When global autonomy is stopped, resume_coordinator=true fails closed 409 (stop cap = L2 < C7) with zero mutation.
-	beads["q-above"].Labels = withLevel(beads["q-above"].Labels, 5)
+	tasks["q-above"].Labels = withLevel(tasks["q-above"].Labels, 5)
 	if err := os.WriteFile(autonomyStopPath(), []byte("stop\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	notesBeforeStop := len(notesByBead["q-above"])
+	notesBeforeStop := len(notesByTask["q-above"])
 	rec, _ = postDeskAutonomyJSON(t, s, "/desk/autonomy", map[string]any{
 		"bead":               "q-above",
 		"action":             "set",
 		"level":              7,
 		"resume_coordinator": true,
 	})
-	if rec.Code != http.StatusConflict || len(notesByBead["q-above"]) != notesBeforeStop || len(coordWakes) != 1 {
-		t.Fatalf("stopped-autonomy resume = %d body=%s notes=%d wakes=%d", rec.Code, rec.Body.String(), len(notesByBead["q-above"]), len(coordWakes))
+	if rec.Code != http.StatusConflict || len(notesByTask["q-above"]) != notesBeforeStop || len(coordWakes) != 1 {
+		t.Fatalf("stopped-autonomy resume = %d body=%s notes=%d wakes=%d", rec.Code, rec.Body.String(), len(notesByTask["q-above"]), len(coordWakes))
 	}
 }
 
@@ -1528,7 +1528,7 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 	stateDir := os.Getenv("QUARTERMASTER_STATE_DIR")
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
-	// Write stale previously-answered CRITICAL/C8 question.json files for two beads.
+	// Write stale previously-answered CRITICAL/C8 question.json files for two tasks.
 	c8 := 8
 	for id, oldHash := range map[string]string{
 		"stale-above": "oldcrit111111",
@@ -1540,7 +1540,7 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 		}
 		raw, _ := json.Marshal(tapQuestionCard{
 			Version:  1,
-			Bead:     id,
+			Task:     id,
 			Hash:     oldHash,
 			Question: "Stale critical deletion question?",
 			Critical: true,
@@ -1558,7 +1558,7 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 	cfg.Autonomy.Max = 5 // lower than maxStanding (7) to exercise minUnblockLevel
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
-	beads := map[string]*Bead{
+	tasks := map[string]*Task{
 		"stale-above": {
 			ID:       "stale-above",
 			Status:   StatusNeedsMe,
@@ -1633,17 +1633,17 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 		},
 	}
 
-	beadList := func() ([]Bead, error) {
-		var out []Bead
+	taskList := func() ([]Task, error) {
+		var out []Task
 		for _, id := range []string{"stale-above", "stale-free", "capped-c6", "live-prompt", "run-hold"} {
-			out = append(out, *beads[id])
+			out = append(out, *tasks[id])
 		}
 		return out, nil
 	}
 	var coordWakes atomic.Int32
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active:    beadList,
-		nonClosed: beadList,
+		active:    taskList,
+		nonClosed: taskList,
 		agents: func() ([]Agent, error) {
 			return []Agent{
 				{Name: "stale-above", Kind: "pi", Status: "idle", PaneID: "w1:p1"},
@@ -1668,15 +1668,15 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 	s.autonomy = &tapAutonomyEnv{
 		env: autonomyEnv{
 			cfg: &cfg,
-			show: func(id string) (Bead, error) {
-				b, ok := beads[id]
+			show: func(id string) (Task, error) {
+				b, ok := tasks[id]
 				if !ok {
-					return Bead{}, errors.New("not found")
+					return Task{}, errors.New("not found")
 				}
 				return *b, nil
 			},
 			setLabel: func(id, label string, add bool) error {
-				b := beads[id]
+				b := tasks[id]
 				if add {
 					if !slices.Contains(b.Labels, label) {
 						b.Labels = append(b.Labels, label)
@@ -1697,7 +1697,7 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 			},
 			now: func() time.Time { return now },
 		},
-		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) {
+		notifyCoordinator: func(Config, Task, int, int, int, string, time.Time) (bool, string, error) {
 			coordWakes.Add(1)
 			return true, "notified coordinator", nil
 		},
@@ -1712,32 +1712,32 @@ func TestTapDeskAutonomyStaleCardMaxCapAndOutboxHold(t *testing.T) {
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	qByBead := map[string]inboxQuestion{}
+	qByTask := map[string]inboxQuestion{}
 	for _, q := range snap.Questions {
-		qByBead[q.Bead] = q
+		qByTask[q.Task] = q
 	}
 
 	// Stale answered CRITICAL/C8 card must NOT misclassify a newer non-critical C5 above_level wait.
-	if sa := qByBead["stale-above"].Autonomy; sa == nil || sa.BlockedReason != needsMeGateAboveLevel ||
+	if sa := qByTask["stale-above"].Autonomy; sa == nil || sa.BlockedReason != needsMeGateAboveLevel ||
 		sa.BlockedClass == nil || *sa.BlockedClass != 5 || !sa.CanResumeWait ||
 		sa.UnblockLevel == nil || *sa.UnblockLevel != 5 {
 		t.Fatalf("stale-above autonomy = %+v, want above_level C5 CanResumeWait=true UnblockLevel=5", sa)
 	}
 
 	// Stale answered card must NOT leak class, critical, or question into a later unstructured wait.
-	if sf := qByBead["stale-free"].Autonomy; sf == nil || sf.BlockedReason != needsMeGateNotStructured ||
+	if sf := qByTask["stale-free"].Autonomy; sf == nil || sf.BlockedReason != needsMeGateNotStructured ||
 		sf.BlockedClass != nil || sf.BlockedSummary != "" || sf.CanResumeWait {
 		t.Fatalf("stale-free autonomy = %+v, want not_structured with nil BlockedClass and empty BlockedSummary", sf)
 	}
 
 	// With config max=5, C6 wait requires an L8 lease to lift above max=5, so UnblockLevel=8 (not 6).
-	if cc := qByBead["capped-c6"].Autonomy; cc == nil || cc.BlockedReason != needsMeGateAboveLevel ||
+	if cc := qByTask["capped-c6"].Autonomy; cc == nil || cc.BlockedReason != needsMeGateAboveLevel ||
 		cc.UnblockLevel == nil || *cc.UnblockLevel != 8 {
 		t.Fatalf("capped-c6 autonomy = %+v, want UnblockLevel=8 under max=5", cc)
 	}
 
 	// Worker blocked at a live approval prompt must omit CanResumeWait in UI to match server-side 409.
-	if lp := qByBead["live-prompt"].Autonomy; lp == nil || lp.CanResumeWait {
+	if lp := qByTask["live-prompt"].Autonomy; lp == nil || lp.CanResumeWait {
 		t.Fatalf("live-prompt autonomy = %+v, want CanResumeWait=false while worker is blocked", lp)
 	}
 
@@ -1789,7 +1789,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := rpcSave(filepath.Join(retryDir, "status.json"), rpcStatus{
-		Bead:       "w-retry",
+		Task:       "w-retry",
 		Phase:      "working",
 		Provider:   "openai-codex",
 		Model:      "gpt-5.4",
@@ -1820,7 +1820,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := rpcSave(filepath.Join(endedDir, "status.json"), rpcStatus{
-		Bead:     "w-ended",
+		Task:     "w-ended",
 		Phase:    "working",
 		Provider: "anthropic",
 		Model:    "claude-sonnet-4-5",
@@ -1879,7 +1879,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := rpcSave(filepath.Join(rpcSessDir, "status.json"), rpcStatus{
-		Bead:        "w-rpc-sess",
+		Task:        "w-rpc-sess",
 		Phase:       "working",
 		Provider:    "quartermaster",
 		Model:       "worker-auto",
@@ -1902,7 +1902,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 	// Seed snooze for q-close so closing it verifies snooze cleanup too.
 	if err := saveSnoozeState(SnoozeState{
 		Version: 1,
-		Beads: map[string]SnoozeEntry{
+		Tasks: map[string]SnoozeEntry{
 			"q-close": {Until: now.Add(2 * time.Hour), CreatedAt: now.Add(-time.Hour)},
 		},
 	}); err != nil {
@@ -1910,7 +1910,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 	}
 
 	var mu sync.Mutex
-	beads := map[string]*Bead{
+	tasks := map[string]*Task{
 		"w-retry": {
 			ID: "w-retry", Status: StatusInProgress, Priority: 1, Title: "Retry worker",
 			UpdatedAt: now.Add(-5 * time.Minute),
@@ -1964,25 +1964,25 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 		},
 	}
 
-	notesByBead := map[string][]string{}
+	notesByTask := map[string][]string{}
 	closedReasons := map[string]string{}
 	archivedInboxFiles := []string{}
 	inboxStore := []InboxItem{
 		{
 			File:  "001-stale-1-likely_stale.json",
-			Event: Event{Bead: "stale-1", Kind: EventLikelyStale, Summary: "likely stale: PR merged", At: now.Add(-2 * time.Hour)},
+			Event: Event{Task: "stale-1", Kind: EventLikelyStale, Summary: "likely stale: PR merged", At: now.Add(-2 * time.Hour)},
 		},
 		{
 			File:  "002-stale-1-needs_you.json",
-			Event: Event{Bead: "stale-1", Kind: EventNeedsYou, Summary: "old wait", At: now.Add(-3 * time.Hour)},
+			Event: Event{Task: "stale-1", Kind: EventNeedsYou, Summary: "old wait", At: now.Add(-3 * time.Hour)},
 		},
 		{
 			File:  "003-stale-1-manual.json",
-			Event: Event{Bead: "stale-1", Kind: "closed", Summary: "manual notice", At: now.Add(-4 * time.Hour)},
+			Event: Event{Task: "stale-1", Kind: "closed", Summary: "manual notice", At: now.Add(-4 * time.Hour)},
 		},
 		{
 			File:  "004-other-likely_stale.json",
-			Event: Event{Bead: "w-bare", Kind: EventLikelyStale, Summary: "other bead", At: now.Add(-1 * time.Hour)},
+			Event: Event{Task: "w-bare", Kind: EventLikelyStale, Summary: "other task", At: now.Add(-1 * time.Hour)},
 		},
 	}
 
@@ -2038,22 +2038,22 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 		},
 	}
 
-	listActive := func() ([]Bead, error) {
+	listActive := func() ([]Task, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		var out []Bead
-		for _, b := range beads {
+		var out []Task
+		for _, b := range tasks {
 			if isActiveStatus(b.Status) {
 				out = append(out, *b)
 			}
 		}
 		return out, nil
 	}
-	listNonClosed := func() ([]Bead, error) {
+	listNonClosed := func() ([]Task, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		var out []Bead
-		for _, b := range beads {
+		var out []Task
+		for _, b := range tasks {
 			if b.Status != StatusClosed {
 				out = append(out, *b)
 			}
@@ -2087,12 +2087,12 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 	}
 	s.deskClose = &tapCloseEnv{
 		env: closeEnv{
-			show: func(id string) (Bead, error) {
+			show: func(id string) (Task, error) {
 				mu.Lock()
 				defer mu.Unlock()
-				b, ok := beads[id]
+				b, ok := tasks[id]
 				if !ok {
-					return Bead{}, errors.New("not found")
+					return Task{}, errors.New("not found")
 				}
 				cp := *b
 				cp.Labels = slices.Clone(b.Labels)
@@ -2101,7 +2101,7 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 			closeWithBy: func(id, reason, by string, _ bool) error {
 				mu.Lock()
 				defer mu.Unlock()
-				b := beads[id]
+				b := tasks[id]
 				b.Status = StatusClosed
 				b.CloseReason = reason
 				closedReasons[id] = by + ":" + reason
@@ -2110,13 +2110,13 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 			note: func(id, text string) error {
 				mu.Lock()
 				defer mu.Unlock()
-				notesByBead[id] = append(notesByBead[id], text)
+				notesByTask[id] = append(notesByTask[id], text)
 				return nil
 			},
 			setLabel: func(id, label string, add bool) error {
 				mu.Lock()
 				defer mu.Unlock()
-				b := beads[id]
+				b := tasks[id]
 				if add {
 					if !slices.Contains(b.Labels, label) {
 						b.Labels = append(b.Labels, label)
@@ -2147,11 +2147,11 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 
 	ipByID := map[string]inboxInProgressItem{}
 	for _, it := range snap.InProgress {
-		ipByID[it.Bead] = it
+		ipByID[it.Task] = it
 	}
 	fleetByID := map[string]inboxFleetThread{}
 	for _, it := range snap.Fleet {
-		fleetByID[it.Bead] = it
+		fleetByID[it.Task] = it
 	}
 
 	// w-retry: RPC model + active 429 auto_retry_start with remaining countdown.
@@ -2228,16 +2228,16 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(closeRec.Body.Bytes(), &closeResp); err != nil {
 		t.Fatal(err)
 	}
-	if !closeResp.OK || closeResp.Bead != "stale-1" || closeResp.Status != StatusClosed || closeResp.ArchivedInbox != 2 {
+	if !closeResp.OK || closeResp.Task != "stale-1" || closeResp.Status != StatusClosed || closeResp.ArchivedInbox != 2 {
 		t.Fatalf("unexpected close response: %+v", closeResp)
 	}
 	if closedReasons["stale-1"] != "human:PR already merged and verified" {
 		t.Fatalf("closedReasons[stale-1] = %q", closedReasons["stale-1"])
 	}
-	if beads["stale-1"].HasLabel(LabelRollingOut) {
-		t.Fatalf("rolling-out label not removed on close: %v", beads["stale-1"].Labels)
+	if tasks["stale-1"].HasLabel(LabelRollingOut) {
+		t.Fatalf("rolling-out label not removed on close: %v", tasks["stale-1"].Labels)
 	}
-	joinedNotes := strings.Join(notesByBead["stale-1"], "\n")
+	joinedNotes := strings.Join(notesByTask["stale-1"], "\n")
 	if !strings.Contains(joinedNotes, "VERIFY: skipped [human]") || !strings.Contains(joinedNotes, "CLOSED [human] via tap (device iphone181)") {
 		t.Fatalf("expected human evaluator + tap provenance notes, got: %q", joinedNotes)
 	}
@@ -2259,11 +2259,11 @@ func TestTapDeskCloseModelQuotaNudgeAndReadyEndToEnd(t *testing.T) {
 	if qRec.Code != http.StatusOK {
 		t.Fatalf("POST /desk/close q-close = %d %s", qRec.Code, qRec.Body.String())
 	}
-	if _, stillSnoozed := loadSnoozeState().Beads["q-close"]; stillSnoozed {
+	if _, stillSnoozed := loadSnoozeState().Tasks["q-close"]; stillSnoozed {
 		t.Fatalf("expected snooze entry cleared on close of q-close")
 	}
 
-	// Missing bead -> 404 Not Found.
+	// Missing task -> 404 Not Found.
 	missBody, _ := json.Marshal(map[string]any{"bead": "missing-99", "reason": "obsolete"})
 	missRec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/close", bytes.NewReader(missBody), closeHeaders, tapPhoneAddr)
 	if missRec.Code != http.StatusNotFound {
@@ -2275,8 +2275,8 @@ func TestTapDeskTaskLinksBootstrapAndDynamicPrefixes(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	s, _, _ := newTestDeskTasksServer(t, nil, &tapInboxEnv{
 		deriveActiveFromNonClosed: true,
-		nonClosed: func() ([]Bead, error) {
-			return []Bead{
+		nonClosed: func() ([]Task, error) {
+			return []Task{
 				{ID: "t-vwxyz", Title: "All-letter ID", Status: StatusInProgress, Priority: 1, UpdatedAt: now},
 				{ID: "demo-k9m2.1", Title: "Dotted child ID", Status: StatusOpen, Priority: 2, UpdatedAt: now},
 			}, nil

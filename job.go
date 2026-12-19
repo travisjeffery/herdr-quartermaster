@@ -38,8 +38,8 @@ import (
 //
 // Supporting indexes under <state dir>/jobs/:
 //   - keys/<key>.json: idempotency-key -> job ID mapping (written atomically under jobs.lock)
-//   - claims/<digest>.json: atomic at-most-once answer claims keyed by (kind, bead, hash)
-//   - holds/<bead>.json: durable HOLD markers cleared by RESUME
+//   - claims/<digest>.json: atomic at-most-once answer claims keyed by (kind, task, hash)
+//   - holds/<task>.json: durable HOLD markers cleared by RESUME
 //   - jobs.lock: cross-process flock guarding fast metadata mutations
 //
 // The ticker is the sole background executor (no second daemon). Status, result,
@@ -170,8 +170,8 @@ type jobEvent struct {
 	At           time.Time `json:"at"`
 	Kind         string    `json:"kind"`
 	Attempt      int       `json:"attempt,omitempty"`
-	Bead         string    `json:"bead,omitempty"`
-	BeadStatus   string    `json:"bead_status,omitempty"`
+	Task         string    `json:"bead,omitempty"`        // compat: phase B (#434)
+	TaskStatus   string    `json:"bead_status,omitempty"` // compat: phase B (#434)
 	PR           string    `json:"pr,omitempty"`
 	PRState      string    `json:"pr_state,omitempty"`
 	Checks       string    `json:"checks,omitempty"`
@@ -193,8 +193,8 @@ type jobEvent struct {
 type QMStatus struct {
 	Req        string `json:"req"`
 	State      string `json:"state"`
-	Bead       string `json:"bead"`
-	BeadStatus string `json:"bead_status,omitempty"`
+	Task       string `json:"bead"`                  // compat: phase B (#434)
+	TaskStatus string `json:"bead_status,omitempty"` // compat: phase B (#434)
 	PR         string `json:"pr,omitempty"`
 	PRState    string `json:"pr_state,omitempty"`
 	Checks     string `json:"checks,omitempty"`
@@ -219,8 +219,8 @@ type JobView struct {
 	RequestWhy  string     `json:"request_why,omitempty"`
 	By          string     `json:"by"`
 	EffectiveBy string     `json:"effective_by,omitempty"`
-	Bead        string     `json:"bead,omitempty"`
-	BeadStatus  string     `json:"bead_status,omitempty"`
+	Task        string     `json:"bead,omitempty"`        // compat: phase B (#434)
+	TaskStatus  string     `json:"bead_status,omitempty"` // compat: phase B (#434)
 	PR          string     `json:"pr,omitempty"`
 	PRState     string     `json:"pr_state,omitempty"`
 	Checks      string     `json:"checks,omitempty"`
@@ -258,14 +258,14 @@ type jobKeyRecord struct {
 
 type jobClaimRecord struct {
 	Kind  string    `json:"kind"`
-	Bead  string    `json:"bead"`
+	Task  string    `json:"bead"` // compat: phase B (#434)
 	Hash  string    `json:"hash"`
 	JobID string    `json:"job_id"`
 	At    time.Time `json:"at"`
 }
 
 type jobHoldRecord struct {
-	Bead  string    `json:"bead"`
+	Task  string    `json:"bead"` // compat: phase B (#434)
 	JobID string    `json:"job_id"`
 	By    string    `json:"by"`
 	Why   string    `json:"why,omitempty"`
@@ -286,16 +286,16 @@ func jobKeyPath(key string) (string, error) {
 	return filepath.Join(jobKeysDir(), key+".json"), nil
 }
 
-func jobClaimPath(kind, bead, hash string) string {
-	d := sha256Hex([]byte(kind + "|" + bead + "|" + hash))
+func jobClaimPath(kind, task, hash string) string {
+	d := sha256Hex([]byte(kind + "|" + task + "|" + hash))
 	return filepath.Join(jobClaimsDir(), d+".json")
 }
 
-func jobHoldPath(bead string) (string, error) {
-	if !beadName.MatchString(bead) {
-		return "", fmt.Errorf("%w: invalid bead id %q", errJob, bead)
+func jobHoldPath(task string) (string, error) {
+	if !taskName.MatchString(task) {
+		return "", fmt.Errorf("%w: invalid task id %q", errJob, task)
 	}
-	return filepath.Join(jobHoldsDir(), bead+".json"), nil
+	return filepath.Join(jobHoldsDir(), task+".json"), nil
 }
 
 // jobStoreMu serializes in-process callers alongside the cross-process flock.
@@ -411,21 +411,21 @@ func appendJobEvent(spec JobSpec, e jobEvent) error {
 }
 
 func emitJobEventTelemetry(spec JobSpec, e jobEvent) error {
-	text := fmt.Sprintf("job %s (%s %s) %s", short(spec.ID), spec.Request.Verb, orDash(e.Bead), e.Kind)
+	text := fmt.Sprintf("job %s (%s %s) %s", short(spec.ID), spec.Request.Verb, orDash(e.Task), e.Kind)
 	for _, s := range []string{e.AuditNote, e.Summary, e.Why} {
 		if s != "" {
 			text += ": " + shortTitle(oneLine(s), 140)
 			break
 		}
 	}
-	bead := e.Bead
-	if bead == "" && beadName.MatchString(spec.Request.Target) {
-		bead = spec.Request.Target
+	task := e.Task
+	if task == "" && taskName.MatchString(spec.Request.Target) {
+		task = spec.Request.Target
 	}
 	rec := journalRecord{
 		At:     e.At,
 		Kind:   journalJob,
-		Bead:   bead,
+		Task:   task,
 		Class:  e.Class,
 		Action: strings.ToLower(spec.Request.Verb),
 		Pass:   e.Kind == jobEventDone || (e.Kind == jobEventOutcome && e.Result == resultOK) || e.Kind == jobEventQueued,
@@ -446,7 +446,7 @@ func emitJobEventTelemetry(spec JobSpec, e jobEvent) error {
 			Kind:     qmpKind,
 			At:       e.At,
 			Audience: []string{qmpKindCoordinator},
-			Subject:  qmpSubject{Bead: bead, Run: spec.ID},
+			Subject:  qmpSubject{Task: task, Run: spec.ID},
 			Data:     data,
 			Text:     text,
 		})
@@ -652,19 +652,19 @@ func listJobSpecs() ([]JobSpec, error) {
 	return specs, nil
 }
 
-// claimJobAnswer atomically binds (kind, bead, hash) to jobID under jobs.lock.
+// claimJobAnswer atomically binds (kind, task, hash) to jobID under jobs.lock.
 // If another job already claimed this target, claimed is false and owner names it.
-func claimJobAnswer(kind, bead, hash, jobID string, now time.Time) (owner string, claimed bool, err error) {
-	if kind == "" || bead == "" || hash == "" || jobID == "" {
+func claimJobAnswer(kind, task, hash, jobID string, now time.Time) (owner string, claimed bool, err error) {
+	if kind == "" || task == "" || hash == "" || jobID == "" {
 		return "", false, fmt.Errorf("%w: incomplete claim key", errJob)
 	}
 	if rt, ok, rerr := openRuntimePG(context.Background()); rerr != nil {
 		return "", false, rerr
 	} else if ok {
-		return rt.runs.ClaimJobAnswer(context.Background(), kind, bead, hash, jobID, now)
+		return rt.runs.ClaimJobAnswer(context.Background(), kind, task, hash, jobID, now)
 	}
 	err = withJobStoreLock(func() error {
-		p := jobClaimPath(kind, bead, hash)
+		p := jobClaimPath(kind, task, hash)
 		if b, rerr := os.ReadFile(p); rerr == nil {
 			var rec jobClaimRecord
 			if jerr := json.Unmarshal(b, &rec); jerr == nil && rec.JobID != "" {
@@ -677,7 +677,7 @@ func claimJobAnswer(kind, bead, hash, jobID string, now time.Time) (owner string
 		}
 		rec := jobClaimRecord{
 			Kind:  kind,
-			Bead:  bead,
+			Task:  task,
 			Hash:  hash,
 			JobID: jobID,
 			At:    now.UTC(),
@@ -696,9 +696,9 @@ func claimJobAnswer(kind, bead, hash, jobID string, now time.Time) (owner string
 	return owner, claimed, err
 }
 
-func isJobHeld(bead string) (jobHoldRecord, bool) {
+func isJobHeld(task string) (jobHoldRecord, bool) {
 	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
-		h, found, herr := rt.runs.GetTaskHold(context.Background(), bead)
+		h, found, herr := rt.runs.GetTaskHold(context.Background(), task)
 		if herr != nil || !found {
 			return jobHoldRecord{}, false
 		}
@@ -710,7 +710,7 @@ func isJobHeld(bead string) (jobHoldRecord, bool) {
 	} else if err != nil {
 		return jobHoldRecord{}, false
 	}
-	p, err := jobHoldPath(bead)
+	p, err := jobHoldPath(task)
 	if err != nil {
 		return jobHoldRecord{}, false
 	}
@@ -735,7 +735,7 @@ func setJobHold(rec jobHoldRecord) error {
 		}
 		return rt.runs.SetTaskHold(context.Background(), h)
 	}
-	p, err := jobHoldPath(rec.Bead)
+	p, err := jobHoldPath(rec.Task)
 	if err != nil {
 		return err
 	}
@@ -748,13 +748,13 @@ func setJobHold(rec jobHoldRecord) error {
 	})
 }
 
-func clearJobHold(bead string) (bool, error) {
+func clearJobHold(task string) (bool, error) {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return false, err
 	} else if ok {
-		return rt.runs.ClearTaskHold(context.Background(), bead)
+		return rt.runs.ClearTaskHold(context.Background(), task)
 	}
-	p, err := jobHoldPath(bead)
+	p, err := jobHoldPath(task)
 	if err != nil {
 		return false, err
 	}
@@ -793,19 +793,19 @@ func reconstructJob(spec JobSpec, events []jobEvent, now time.Time) JobView {
 		CreatedAt:   spec.CreatedAt,
 		UpdatedAt:   spec.CreatedAt,
 	}
-	if beadName.MatchString(spec.Request.Target) {
-		v.Bead = spec.Request.Target
+	if taskName.MatchString(spec.Request.Target) {
+		v.Task = spec.Request.Target
 	}
 	for _, e := range events {
 		v.hasEvent = true
 		if !e.At.IsZero() {
 			v.UpdatedAt = e.At
 		}
-		if e.Bead != "" {
-			v.Bead = e.Bead
+		if e.Task != "" {
+			v.Task = e.Task
 		}
-		if e.BeadStatus != "" {
-			v.BeadStatus = e.BeadStatus
+		if e.TaskStatus != "" {
+			v.TaskStatus = e.TaskStatus
 		}
 		if e.PR != "" {
 			v.PR = e.PR
@@ -937,11 +937,11 @@ func buildQMStatus(v JobView) QMStatus {
 	st := QMStatus{
 		Req:   qmStatusToken(v.Key),
 		State: qmStatusToken(v.State),
-		Bead:  qmStatusToken(v.Bead),
+		Task:  qmStatusToken(v.Task),
 		Job:   qmStatusToken(v.Job),
 	}
-	if v.BeadStatus != "" {
-		st.BeadStatus = qmStatusToken(v.BeadStatus)
+	if v.TaskStatus != "" {
+		st.TaskStatus = qmStatusToken(v.TaskStatus)
 	}
 	if v.PR != "" {
 		st.PR = qmStatusToken(v.PR)
@@ -968,9 +968,9 @@ func formatQMStatus(s QMStatus) string {
 	b.WriteString("```qm-status\n")
 	fmt.Fprintf(&b, "req=%s\n", qmStatusToken(s.Req))
 	fmt.Fprintf(&b, "state=%s\n", qmStatusToken(s.State))
-	fmt.Fprintf(&b, "bead=%s\n", qmStatusToken(s.Bead))
-	if s.BeadStatus != "" {
-		fmt.Fprintf(&b, "bead_status=%s\n", qmStatusToken(s.BeadStatus))
+	fmt.Fprintf(&b, compatTaskKVLine, qmStatusToken(s.Task))
+	if s.TaskStatus != "" {
+		fmt.Fprintf(&b, compatTaskStatusKVLine, qmStatusToken(s.TaskStatus))
 	}
 	if s.PR != "" {
 		fmt.Fprintf(&b, "pr=%s\n", qmStatusToken(s.PR))
@@ -1078,7 +1078,7 @@ func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect
 	switch verb {
 	case JobVerbStatus:
 		if len(rest) > 1 {
-			return JobRequest{}, "", fmt.Errorf("%w: STATUS takes at most one target (<bead> or PR URL)", errJob)
+			return JobRequest{}, "", fmt.Errorf("%w: STATUS takes at most one target (<task> or PR URL)", errJob)
 		}
 		if len(rest) == 1 {
 			if err := validateJobTarget(rest[0], true); err != nil {
@@ -1093,7 +1093,7 @@ func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect
 
 	case JobVerbMerge:
 		if len(rest) != 1 {
-			return JobRequest{}, "", fmt.Errorf("%w: MERGE requires an explicit target (<bead> or PR URL)", errJob)
+			return JobRequest{}, "", fmt.Errorf("%w: MERGE requires an explicit target (<task> or PR URL)", errJob)
 		}
 		if err := validateJobTarget(rest[0], true); err != nil {
 			return JobRequest{}, "", err
@@ -1106,7 +1106,7 @@ func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect
 
 	case JobVerbDispatch, JobVerbHold, JobVerbResume, JobVerbStop:
 		if len(rest) != 1 {
-			return JobRequest{}, "", fmt.Errorf("%w: %s requires an explicit <bead> target", errJob, verb)
+			return JobRequest{}, "", fmt.Errorf("%w: %s requires an explicit <task> target", errJob, verb)
 		}
 		if err := validateJobTarget(rest[0], false); err != nil {
 			return JobRequest{}, "", err
@@ -1119,7 +1119,7 @@ func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect
 
 	case JobVerbClose:
 		if len(rest) != 1 {
-			return JobRequest{}, "", fmt.Errorf("%w: CLOSE requires an explicit <bead> target and a reason (CLOSE <bead> — <reason> or --why)", errJob)
+			return JobRequest{}, "", fmt.Errorf("%w: CLOSE requires an explicit <task> target and a reason (CLOSE <task> — <reason> or --why)", errJob)
 		}
 		if err := validateJobTarget(rest[0], false); err != nil {
 			return JobRequest{}, "", err
@@ -1129,13 +1129,13 @@ func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect
 			why = strings.TrimSpace(dashText)
 		}
 		if why == "" {
-			return JobRequest{}, "", fmt.Errorf("%w: CLOSE requires a reason (CLOSE <bead> — <reason> or --why)", errJob)
+			return JobRequest{}, "", fmt.Errorf("%w: CLOSE requires a reason (CLOSE <task> — <reason> or --why)", errJob)
 		}
 		req.Why = why
 
 	case JobVerbAnswer:
 		if len(rest) < 1 {
-			return JobRequest{}, "", fmt.Errorf("%w: ANSWER requires <bead> and an option or free text (ANSWER <bead> <choice> | ANSWER <bead> — <text>)", errJob)
+			return JobRequest{}, "", fmt.Errorf("%w: ANSWER requires <task> and an option or free text (ANSWER <task> <choice> | ANSWER <task> — <text>)", errJob)
 		}
 		if err := validateJobTarget(rest[0], false); err != nil {
 			return JobRequest{}, "", err
@@ -1147,7 +1147,7 @@ func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect
 				why = strings.TrimSpace(dashText)
 			}
 		} else if hasDash && freeText == "" {
-			// "ANSWER <bead> — <verbatim text>" carries free text verbatim (trim only trailing newline).
+			// "ANSWER <task> — <verbatim text>" carries free text verbatim (trim only trailing newline).
 			freeText = strings.TrimSuffix(dashText, "\n")
 		}
 		if freeText != "" {
@@ -1167,16 +1167,16 @@ func parseJobRequest(tokens []string, flagKey, flagWhy, flagFreeText, flagExpect
 }
 
 func validateJobTarget(target string, allowPRURL bool) error {
-	if beadName.MatchString(target) {
+	if taskName.MatchString(target) {
 		return nil
 	}
 	if allowPRURL && prURLRE.MatchString(target) {
 		return nil
 	}
 	if allowPRURL {
-		return fmt.Errorf("%w: invalid target %q (want bead id or GitHub PR URL)", errJob, target)
+		return fmt.Errorf("%w: invalid target %q (want task id or GitHub PR URL)", errJob, target)
 	}
-	return fmt.Errorf("%w: invalid bead id %q", errJob, target)
+	return fmt.Errorf("%w: invalid task id %q", errJob, target)
 }
 
 // submitJob durably persists a job under its content-addressed ID and binds its
@@ -1232,14 +1232,14 @@ func submitJob(req JobRequest, key string, now time.Time) (JobView, error) {
 			return JobView{}, cerr
 		}
 		if !existed {
-			bead := ""
-			if beadName.MatchString(spec.Request.Target) {
-				bead = spec.Request.Target
+			task := ""
+			if taskName.MatchString(spec.Request.Target) {
+				task = spec.Request.Target
 			}
 			if terr := emitJobEventTelemetry(spec, jobEvent{
 				At:          sv.CreatedAt,
 				Kind:        jobEventQueued,
-				Bead:        bead,
+				Task:        task,
 				Class:       -1,
 				Level:       -1,
 				EffectiveBy: spec.Request.By,
@@ -1301,14 +1301,14 @@ func submitJob(req JobRequest, key string, now time.Time) (JobView, error) {
 			return eerr
 		}
 		if len(events) == 0 {
-			bead := ""
-			if beadName.MatchString(spec.Request.Target) {
-				bead = spec.Request.Target
+			task := ""
+			if taskName.MatchString(spec.Request.Target) {
+				task = spec.Request.Target
 			}
 			ev := jobEvent{
 				At:          now,
 				Kind:        jobEventQueued,
-				Bead:        bead,
+				Task:        task,
 				Class:       -1,
 				Level:       -1,
 				EffectiveBy: spec.Request.By,
@@ -1401,14 +1401,14 @@ func writeQueuedJobWithSpec(spec JobSpec, onAfterEvents func() error) (JobView, 
 			return err
 		}
 
-		bead := ""
-		if beadName.MatchString(spec.Request.Target) {
-			bead = spec.Request.Target
+		task := ""
+		if taskName.MatchString(spec.Request.Target) {
+			task = spec.Request.Target
 		}
 		queuedEv := jobEvent{
 			At:          spec.CreatedAt,
 			Kind:        jobEventQueued,
-			Bead:        bead,
+			Task:        task,
 			Class:       -1,
 			Level:       -1,
 			EffectiveBy: spec.Request.By,
@@ -1511,8 +1511,8 @@ func cancelQueuedJob(id, reason, by string, now time.Time) (JobView, string, boo
 		ev := jobEvent{
 			At:         now,
 			Kind:       jobEventCanceled,
-			Bead:       cur.Bead,
-			BeadStatus: cur.BeadStatus,
+			Task:       cur.Task,
+			TaskStatus: cur.TaskStatus,
 			Class:      -1,
 			Level:      -1,
 			By:         by,
@@ -1554,7 +1554,7 @@ func cancelJob(env JobEnv, ref, reason, by string) (JobView, error) {
 
 	var view JobView
 	var wasParked bool
-	var parkBead, parkHash string
+	var parkTask, parkHash string
 	err = withJobStoreLock(func() error {
 		events, rerr := readJobEvents(spec.ID)
 		if rerr != nil {
@@ -1565,13 +1565,13 @@ func cancelJob(env JobEnv, ref, reason, by string) (JobView, error) {
 			return fmt.Errorf("%w: job %s is already %s", errJobNotCancel, short(spec.ID), cur.State)
 		}
 		wasParked = cur.State == JobStateParked
-		parkBead = cur.Bead
+		parkTask = cur.Task
 		parkHash = cur.ParkHash
 		ev := jobEvent{
 			At:         now,
 			Kind:       jobEventCanceled,
-			Bead:       cur.Bead,
-			BeadStatus: cur.BeadStatus,
+			Task:       cur.Task,
+			TaskStatus: cur.TaskStatus,
 			Class:      -1,
 			Level:      -1,
 			By:         by,
@@ -1587,13 +1587,13 @@ func cancelJob(env JobEnv, ref, reason, by string) (JobView, error) {
 	if err != nil {
 		return JobView{}, err
 	}
-	// If the canceled job had parked a needs_me approval question on its bead,
+	// If the canceled job had parked a needs_me approval question on its task,
 	// note the cancellation so any outstanding tap links immediately go stale.
-	if wasParked && parkBead != "" && parkHash != "" && env.Note != nil {
-		_ = env.Note(parkBead, fmt.Sprintf("JOB CANCELED [%s]: %s (cleared question [%s])", short(spec.ID), oneLine(reason), parkHash))
+	if wasParked && parkTask != "" && parkHash != "" && env.Note != nil {
+		_ = env.Note(parkTask, fmt.Sprintf("JOB CANCELED [%s]: %s (cleared question [%s])", short(spec.ID), oneLine(reason), parkHash))
 		if env.Show != nil && env.SetStatus != nil {
-			if b, serr := env.Show(parkBead); serr == nil && b.Status == StatusNeedsMe {
-				_ = env.SetStatus(parkBead, StatusInProgress)
+			if b, serr := env.Show(parkTask); serr == nil && b.Status == StatusNeedsMe {
+				_ = env.SetStatus(parkTask, StatusInProgress)
 			}
 		}
 	}
@@ -1604,19 +1604,19 @@ func cancelJob(env JobEnv, ref, reason, by string) (JobView, error) {
 // so tests never shell out to real bd/gh/herdr unless explicitly configured.
 type JobEnv struct {
 	Cfg         Config
-	Show        func(id string) (Bead, error)
-	Active      func() ([]Bead, error)
+	Show        func(id string) (Task, error)
+	Active      func() ([]Task, error)
 	Note        func(id, text string) error
 	SetStatus   func(id, status string) error
 	Prompt      promptEnv
 	ViewPR      func(ctx context.Context, url string) (PR, error)
-	PRForBead   func(id string) (PR, bool)
-	BeadForPR   func(url string) (string, bool)
-	MergePR     func(ctx context.Context, b Bead, pr PR, by string) (string, error)
-	Dispatch    func(b Bead, by string) (string, error)
-	Resume      func(b Bead, by string) (string, error)
-	Close       func(b Bead, reason, by string) (string, error)
-	StopWorker  func(b Bead) (string, error)
+	PRForTask   func(id string) (PR, bool)
+	TaskForPR   func(url string) (string, bool)
+	MergePR     func(ctx context.Context, b Task, pr PR, by string) (string, error)
+	Dispatch    func(b Task, by string) (string, error)
+	Resume      func(b Task, by string) (string, error)
+	Close       func(b Task, reason, by string) (string, error)
+	StopWorker  func(b Task) (string, error)
 	FleetStatus func() (string, error)
 	Now         func() time.Time
 	Logf        func(format string, args ...any)
@@ -1640,33 +1640,33 @@ func (e JobEnv) logf(format string, args ...any) {
 }
 
 func liveJobEnv(cfg Config, h Herdr, st *TickerState, threads []Thread, now time.Time, logf func(string, ...any)) JobEnv {
-	bd := Beads{}
+	bd := Tasks{}
 	gh := GH{repo: cfg.Repo}
-	prByBead := map[string]PR{}
-	beadByPR := map[string]string{}
-	byBead := map[string]Bead{}
+	prByTask := map[string]PR{}
+	taskByPR := map[string]string{}
+	byTask := map[string]Task{}
 	for _, th := range threads {
-		byBead[th.Bead.ID] = th.Bead
+		byTask[th.Task.ID] = th.Task
 		if th.PR != nil && th.PR.URL != "" {
-			prByBead[th.Bead.ID] = *th.PR
-			beadByPR[th.PR.URL] = th.Bead.ID
+			prByTask[th.Task.ID] = *th.PR
+			taskByPR[th.PR.URL] = th.Task.ID
 		}
 		for _, m := range th.Merged {
 			if m.URL != "" {
-				if _, ok := beadByPR[m.URL]; !ok {
-					beadByPR[m.URL] = th.Bead.ID
+				if _, ok := taskByPR[m.URL]; !ok {
+					taskByPR[m.URL] = th.Task.ID
 				}
 			}
 		}
 	}
 	if st != nil {
 		for id, pr := range st.PRs {
-			if _, ok := prByBead[id]; !ok && pr.URL != "" {
-				prByBead[id] = pr
+			if _, ok := prByTask[id]; !ok && pr.URL != "" {
+				prByTask[id] = pr
 			}
 			if pr.URL != "" {
-				if _, ok := beadByPR[pr.URL]; !ok {
-					beadByPR[pr.URL] = id
+				if _, ok := taskByPR[pr.URL]; !ok {
+					taskByPR[pr.URL] = id
 				}
 			}
 		}
@@ -1693,8 +1693,8 @@ func liveJobEnv(cfg Config, h Herdr, st *TickerState, threads []Thread, now time
 			}
 			return pr, err
 		},
-		PRForBead: func(id string) (PR, bool) {
-			if pr, ok := prByBead[id]; ok {
+		PRForTask: func(id string) (PR, bool) {
+			if pr, ok := prByTask[id]; ok {
 				return pr, true
 			}
 			b, err := bd.Show(id)
@@ -1707,8 +1707,8 @@ func liveJobEnv(cfg Config, h Herdr, st *TickerState, threads []Thread, now time
 			}
 			return PR{URL: noted[len(noted)-1]}, true
 		},
-		BeadForPR: func(url string) (string, bool) {
-			if id, ok := beadByPR[url]; ok {
+		TaskForPR: func(url string) (string, bool) {
+			if id, ok := taskByPR[url]; ok {
 				return id, true
 			}
 			active, err := bd.Active()
@@ -1722,20 +1722,20 @@ func liveJobEnv(cfg Config, h Herdr, st *TickerState, threads []Thread, now time
 			}
 			return "", false
 		},
-		MergePR: func(ctx context.Context, b Bead, pr PR, by string) (string, error) {
+		MergePR: func(ctx context.Context, b Task, pr PR, by string) (string, error) {
 			return runJobMergePlan(ctx, cfg, b, pr, by, clock())
 		},
-		Dispatch: func(b Bead, by string) (string, error) {
+		Dispatch: func(b Task, by string) (string, error) {
 			return dispatch(cfg, h, b.ID, DispatchOpts{By: by})
 		},
-		Resume: func(b Bead, by string) (string, error) {
+		Resume: func(b Task, by string) (string, error) {
 			lines, err := resume(cfg, h, []string{b.ID}, "", by)
 			return strings.Join(lines, "; "), err
 		},
-		Close: func(b Bead, _, _ string) (string, error) {
-			return "", protocol.NewDelegatedCloseDisabledError(protocol.BeadStatus(b.Status))
+		Close: func(b Task, _, _ string) (string, error) {
+			return "", protocol.NewDelegatedCloseDisabledError(protocol.TaskStatus(b.Status))
 		},
-		StopWorker: func(b Bead) (string, error) {
+		StopWorker: func(b Task) (string, error) {
 			return stopWorkerForJob(cfg, h, b)
 		},
 		FleetStatus: func() (string, error) {
@@ -1754,7 +1754,7 @@ func liveJobEnv(cfg Config, h Herdr, st *TickerState, threads []Thread, now time
 
 // runJobMergePlan executes a checked github.pr.merge plan through the executor
 // (or in-process executor when the daemon is not running), always binding head_sha.
-func runJobMergePlan(ctx context.Context, cfg Config, b Bead, pr PR, by string, now time.Time) (string, error) {
+func runJobMergePlan(ctx context.Context, cfg Config, b Task, pr PR, by string, now time.Time) (string, error) {
 	parsed, err := parsePRURL(pr.URL, pr.HeadSHA)
 	if err != nil {
 		return "", err
@@ -1763,7 +1763,7 @@ func runJobMergePlan(ctx context.Context, cfg Config, b Bead, pr PR, by string, 
 		return "", fmt.Errorf("PR %s has no full 40-char head SHA", pr.URL)
 	}
 	p := Plan{
-		Bead:   b.ID,
+		Task:   b.ID,
 		Actor:  "job:" + by,
 		Source: "job",
 		Steps: []Step{{
@@ -1786,7 +1786,7 @@ func runJobMergePlan(ctx context.Context, cfg Config, b Bead, pr PR, by string, 
 	}
 	if _, ok := liveApproval(events, now); !ok {
 		if cfg.isOperator(by) {
-			class, _ := classifyPlan(cfg, func(string) (Bead, error) { return b, nil }, p)
+			class, _ := classifyPlan(cfg, func(string) (Task, error) { return b, nil }, p)
 			if err := appendPlanEvent(digest, planEvent{At: now, Kind: planChecked, Class: class, Level: -1, Pass: true}); err != nil {
 				return "", err
 			}
@@ -1794,7 +1794,7 @@ func runJobMergePlan(ctx context.Context, cfg Config, b Bead, pr PR, by string, 
 				return "", err
 			}
 		} else {
-			if err := checkPlanFor(cfg, func(string) (Bead, error) { return b, nil }, p, now, io.Discard); err != nil {
+			if err := checkPlanFor(cfg, func(string) (Task, error) { return b, nil }, p, now, io.Discard); err != nil {
 				return "", err
 			}
 		}
@@ -1839,7 +1839,7 @@ func runJobMergePlan(ctx context.Context, cfg Config, b Bead, pr PR, by string, 
 	}
 }
 
-func stopWorkerForJob(cfg Config, h Herdr, b Bead) (string, error) {
+func stopWorkerForJob(cfg Config, h Herdr, b Task) (string, error) {
 	if rpcExists(b.ID) {
 		if _, err := rpcGracefulStop(b.ID, 5*time.Second); err == nil {
 			return "stopped native pi-rpc worker gracefully", nil
@@ -1849,7 +1849,7 @@ func stopWorkerForJob(cfg Config, h Herdr, b Bead) (string, error) {
 		}
 		return "stopped native pi-rpc worker", nil
 	}
-	host := beadHost(b)
+	host := taskHost(b)
 	if host == "" {
 		host = localHost
 	}
@@ -1858,12 +1858,12 @@ func stopWorkerForJob(cfg Config, h Herdr, b Bead) (string, error) {
 		return "", err
 	}
 	if a == nil {
-		return "no worker running; bead stays claimed", nil
+		return "no worker running; task stays claimed", nil
 	}
 	if err := cfg.herdrOn(h, host).Prompt(a.PaneID, "/exit"); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("asked worker %s (%s) to exit; bead stays claimed", a.Name, a.PaneID), nil
+	return fmt.Sprintf("asked worker %s (%s) to exit; task stays claimed", a.Name, a.PaneID), nil
 }
 
 // processJobs runs inside the ticker loop: first crash-reconciling any unfinished
@@ -1999,7 +1999,7 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 
 	// Ensure a crash right after job.json creation still has a queued marker.
 	if !v.hasEvent {
-		if err := record(jobEvent{Kind: jobEventQueued, Bead: v.Bead, Class: -1, Level: -1, EffectiveBy: spec.Request.By}); err != nil {
+		if err := record(jobEvent{Kind: jobEventQueued, Task: v.Task, Class: -1, Level: -1, EffectiveBy: spec.Request.By}); err != nil {
 			return v, err
 		}
 	}
@@ -2008,8 +2008,8 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 	if v.State == JobStateRunning && !v.intentPending && v.lastOutcome == resultOK {
 		if err := record(jobEvent{
 			Kind:       jobEventDone,
-			Bead:       v.Bead,
-			BeadStatus: v.BeadStatus,
+			Task:       v.Task,
+			TaskStatus: v.TaskStatus,
 			PR:         v.PR,
 			PRState:    v.PRState,
 			Checks:     v.Checks,
@@ -2038,8 +2038,8 @@ func stepJob(ctx context.Context, env JobEnv, id string) (JobView, error) {
 	if v.State == JobStateRunning && v.parkedAnswered && v.answerChoice == 2 {
 		if err := record(jobEvent{
 			Kind:       jobEventBlocked,
-			Bead:       v.Bead,
-			BeadStatus: v.BeadStatus,
+			Task:       v.Task,
+			TaskStatus: v.TaskStatus,
 			Class:      v.Class,
 			Level:      v.Level,
 			AuditNote:  v.AuditNote,
@@ -2061,21 +2061,21 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 	if spec.Request.Verb == JobVerbClose {
 		return v, refuseDelegatedCloseJob(env, spec, v)
 	}
-	if v.Bead == "" || v.ParkHash == "" {
+	if v.Task == "" || v.ParkHash == "" {
 		return v, nil
 	}
-	var b Bead
+	var b Task
 	if env.Show != nil {
 		var err error
-		b, err = env.Show(v.Bead)
+		b, err = env.Show(v.Task)
 		if err != nil {
 			return v, nil // transient read error: stay parked
 		}
 		if b.Status == StatusClosed {
 			if err := record(jobEvent{
 				Kind:       jobEventBlocked,
-				Bead:       b.ID,
-				BeadStatus: b.Status,
+				Task:       b.ID,
+				TaskStatus: b.Status,
 				Class:      v.Class,
 				Level:      v.Level,
 				Why:        fmt.Sprintf("%s was closed while job was parked", b.ID),
@@ -2086,21 +2086,21 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 		}
 	}
 
-	choice, actor, answerText, found := findParkedNeedsMeAnswer(env.Cfg, v.Bead, v.ParkHash, b.Notes)
+	choice, actor, answerText, found := findParkedNeedsMeAnswer(env.Cfg, v.Task, v.ParkHash, b.Notes)
 	if !found {
 		return v, nil
 	}
 
 	// Atomically claim the parked-answer application so it applies at most once.
-	owner, claimed, err := claimJobAnswer("parked_answer", v.Bead, v.ParkHash, spec.ID, env.clock().UTC())
+	owner, claimed, err := claimJobAnswer("parked_answer", v.Task, v.ParkHash, spec.ID, env.clock().UTC())
 	if err != nil {
 		return v, err
 	}
 	if !claimed {
 		if err := record(jobEvent{
 			Kind:       jobEventBlocked,
-			Bead:       v.Bead,
-			BeadStatus: b.Status,
+			Task:       v.Task,
+			TaskStatus: b.Status,
 			Class:      v.Class,
 			Level:      v.Level,
 			Why:        fmt.Sprintf("parked needs_me answer [%s] already applied by job %s", v.ParkHash, short(owner)),
@@ -2112,8 +2112,8 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 
 	if err := record(jobEvent{
 		Kind:         jobEventAnswerApplied,
-		Bead:         v.Bead,
-		BeadStatus:   b.Status,
+		Task:         v.Task,
+		TaskStatus:   b.Status,
 		Class:        v.Class,
 		Level:        v.Level,
 		TargetKind:   "needs_me",
@@ -2131,8 +2131,8 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 	case 2:
 		if err := record(jobEvent{
 			Kind:       jobEventBlocked,
-			Bead:       v.Bead,
-			BeadStatus: b.Status,
+			Task:       v.Task,
+			TaskStatus: b.Status,
 			Class:      v.Class,
 			Level:      v.Level,
 			AuditNote:  answerText,
@@ -2146,8 +2146,8 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 	default:
 		if err := record(jobEvent{
 			Kind:       jobEventNeedsTJ,
-			Bead:       v.Bead,
-			BeadStatus: b.Status,
+			Task:       v.Task,
+			TaskStatus: b.Status,
 			Class:      v.Class,
 			Level:      v.Level,
 			AuditNote:  answerText,
@@ -2159,16 +2159,16 @@ func advanceParkedJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, 
 	}
 }
 
-// findParkedNeedsMeAnswer checks journalNeedsMe and bead notes for the operator's answer
+// findParkedNeedsMeAnswer checks journalNeedsMe and task notes for the operator's answer
 // to question hash. Only answers credited directly to the operator ("[<hash>] by <operator>")
 // satisfy a parked approval gate.
-func findParkedNeedsMeAnswer(cfg Config, bead, hash, notes string) (choice int, actor string, text string, ok bool) {
+func findParkedNeedsMeAnswer(cfg Config, task, hash, notes string) (choice int, actor string, text string, ok bool) {
 	if hash == "" {
 		return 0, "", "", false
 	}
 	if recs, err := readJournal(time.Time{}); err == nil {
 		for _, r := range slices.Backward(recs) {
-			if r.Kind != journalNeedsMe || r.Bead != bead {
+			if r.Kind != journalNeedsMe || r.Task != task {
 				continue
 			}
 			who, matchedOp := cfg.answeredByOperatorActor(r.Text, hash)
@@ -2180,7 +2180,7 @@ func findParkedNeedsMeAnswer(cfg Config, bead, hash, notes string) (choice int, 
 			}
 		}
 	}
-	// Also scan bead notes (newest line first) for direct or job-applied operator answers.
+	// Also scan task notes (newest line first) for direct or job-applied operator answers.
 	lines := strings.Split(notes, "\n")
 	for _, raw := range slices.Backward(lines) {
 		l := strings.TrimSpace(raw)
@@ -2218,9 +2218,9 @@ func mustReadJobEvents(id string) []jobEvent {
 	return evs
 }
 
-// hasParkedJobForHash reports whether any currently parked job owns (bead, hash).
-func hasParkedJobForHash(bead, hash string) bool {
-	if bead == "" || hash == "" {
+// hasParkedJobForHash reports whether any currently parked job owns (task, hash).
+func hasParkedJobForHash(task, hash string) bool {
+	if task == "" || hash == "" {
 		return false
 	}
 	specs, err := listJobSpecs()
@@ -2234,7 +2234,7 @@ func hasParkedJobForHash(bead, hash string) bool {
 			continue
 		}
 		v := reconstructJob(spec, events, now)
-		if v.State == JobStateParked && v.Bead == bead && v.ParkHash == hash {
+		if v.State == JobStateParked && v.Task == task && v.ParkHash == hash {
 			return true
 		}
 	}
@@ -2249,7 +2249,7 @@ type jobAutonomyResult struct {
 	failWhy string
 }
 
-func checkJobAutonomy(cfg Config, b Bead, action string, explicitClass int, by string, now time.Time) (jobAutonomyResult, error) {
+func checkJobAutonomy(cfg Config, b Task, action string, explicitClass int, by string, now time.Time) (jobAutonomyResult, error) {
 	class := explicitClass
 	if action != "" {
 		ac, err := cfg.actionClass(b, action, "", "")
@@ -2264,7 +2264,7 @@ func checkJobAutonomy(cfg Config, b Bead, action string, explicitClass int, by s
 	if cfg.isOperator(by) {
 		return jobAutonomyResult{class: class, level: -1}, nil
 	}
-	lvl, capped := cfg.beadLevel(b, autonomyStopped())
+	lvl, capped := cfg.taskLevel(b, autonomyStopped())
 	if class > lvl {
 		why := fmt.Sprintf("%s (class %d) is above %s's level %d", orDash(action), class, b.ID, lvl)
 		if capped != "" {
@@ -2289,15 +2289,15 @@ func checkJobAutonomy(cfg Config, b Bead, action string, explicitClass int, by s
 // parkJobForApproval writes a hash-compatible QUESTION:/OPTIONS:/CLASS: note on
 // b, sets b to needs_me, and transitions the job to parked. If b is already at
 // needs_me, it does not clobber the live question and stops in needs_tj instead.
-func parkJobForApproval(env JobEnv, spec JobSpec, b Bead, ar jobAutonomyResult, record func(jobEvent) error) (JobView, error) {
+func parkJobForApproval(env JobEnv, spec JobSpec, b Task, ar jobAutonomyResult, record func(jobEvent) error) (JobView, error) {
 	if spec.Request.Verb == JobVerbClose {
-		return JobView{}, protocol.NewDelegatedCloseDisabledError(protocol.BeadStatus(b.Status))
+		return JobView{}, protocol.NewDelegatedCloseDisabledError(protocol.TaskStatus(b.Status))
 	}
 	if b.Status == StatusNeedsMe {
 		if err := record(jobEvent{
 			Kind:       jobEventNeedsTJ,
-			Bead:       b.ID,
-			BeadStatus: b.Status,
+			Task:       b.ID,
+			TaskStatus: b.Status,
 			Class:      ar.class,
 			Level:      ar.level,
 			Why:        fmt.Sprintf("%s; %s already has an open needs_me wait", ar.failWhy, b.ID),
@@ -2336,8 +2336,8 @@ func parkJobForApproval(env JobEnv, spec JobSpec, b Bead, ar jobAutonomyResult, 
 	}
 	if err := record(jobEvent{
 		Kind:       jobEventParked,
-		Bead:       b.ID,
-		BeadStatus: StatusNeedsMe,
+		Task:       b.ID,
+		TaskStatus: StatusNeedsMe,
 		Class:      ar.class,
 		Level:      ar.level,
 		TargetKind: "needs_me",
@@ -2363,7 +2363,7 @@ func executeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record
 	if v.State == JobStateQueued {
 		if err := record(jobEvent{
 			Kind:        jobEventClaimed,
-			Bead:        v.Bead,
+			Task:        v.Task,
 			Class:       -1,
 			Level:       -1,
 			EffectiveBy: effectiveBy,
@@ -2391,7 +2391,7 @@ func executeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, record
 	case JobVerbMerge:
 		return execMergeJob(ctx, env, spec, v, effectiveBy, record)
 	default:
-		if err := record(jobEvent{Kind: jobEventBlocked, Bead: v.Bead, Class: -1, Level: -1, Why: "unknown verb " + req.Verb}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: v.Task, Class: -1, Level: -1, Why: "unknown verb " + req.Verb}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2416,11 +2416,11 @@ func checksToken(c Checks) string {
 	}
 }
 
-func freshBeadStatus(env JobEnv, bead, fallback string) string {
-	if bead == "" || env.Show == nil {
+func freshTaskStatus(env JobEnv, task, fallback string) string {
+	if task == "" || env.Show == nil {
 		return fallback
 	}
-	if b, err := env.Show(bead); err == nil && b.Status != "" {
+	if b, err := env.Show(task); err == nil && b.Status != "" {
 		return b.Status
 	}
 	return fallback
@@ -2442,39 +2442,39 @@ func execStatusJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, rec
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
-		if err := record(jobEvent{Kind: jobEventDone, Bead: "-", Class: 0, Level: -1, Summary: strings.TrimSpace(summary)}); err != nil {
+		if err := record(jobEvent{Kind: jobEventDone, Task: "-", Class: 0, Level: -1, Summary: strings.TrimSpace(summary)}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 
-	beadID := target
+	taskID := target
 	prURL := ""
 	if prURLRE.MatchString(target) {
 		prURL = target
-		if env.BeadForPR != nil {
-			if id, ok := env.BeadForPR(prURL); ok {
-				beadID = id
+		if env.TaskForPR != nil {
+			if id, ok := env.TaskForPR(prURL); ok {
+				taskID = id
 			} else {
-				beadID = ""
+				taskID = ""
 			}
 		} else {
-			beadID = ""
+			taskID = ""
 		}
 	}
-	var b Bead
-	if beadID != "" && env.Show != nil {
+	var b Task
+	if taskID != "" && env.Show != nil {
 		var err error
-		b, err = env.Show(beadID)
+		b, err = env.Show(taskID)
 		if err != nil {
-			if rerr := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, Class: 0, Level: -1, Why: err.Error()}); rerr != nil {
+			if rerr := record(jobEvent{Kind: jobEventBlocked, Task: taskID, Class: 0, Level: -1, Why: err.Error()}); rerr != nil {
 				return v, rerr
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 	}
-	if prURL == "" && beadID != "" && env.PRForBead != nil {
-		if pr, ok := env.PRForBead(beadID); ok {
+	if prURL == "" && taskID != "" && env.PRForTask != nil {
+		if pr, ok := env.PRForTask(taskID); ok {
 			prURL = pr.URL
 		}
 	}
@@ -2486,14 +2486,14 @@ func execStatusJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, rec
 			head = pr.HeadSHA
 		}
 	}
-	summary := fmt.Sprintf("%s is %s", orDash(beadID), orDash(b.Status))
+	summary := fmt.Sprintf("%s is %s", orDash(taskID), orDash(b.Status))
 	if prURL != "" {
 		summary += fmt.Sprintf(" (PR %s: %s)", prURL, orDash(prState))
 	}
 	if err := record(jobEvent{
 		Kind:       jobEventDone,
-		Bead:       beadID,
-		BeadStatus: b.Status,
+		Task:       taskID,
+		TaskStatus: b.Status,
 		PR:         prURL,
 		PRState:    prState,
 		Checks:     checks,
@@ -2511,18 +2511,18 @@ func execStatusJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, rec
 // question with strict at-most-once claim semantics.
 func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effectiveBy string, record func(jobEvent) error) (JobView, error) {
 	req := spec.Request
-	beadID := req.Target
+	taskID := req.Target
 	now := env.clock().UTC()
 
 	if env.Show == nil {
-		if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, Class: -1, Level: -1, Why: "bead reader unavailable"}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, Class: -1, Level: -1, Why: "task reader unavailable"}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	b, err := env.Show(beadID)
+	b, err := env.Show(taskID)
 	if err != nil {
-		if rerr := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, Class: -1, Level: -1, Why: err.Error()}); rerr != nil {
+		if rerr := record(jobEvent{Kind: jobEventBlocked, Task: taskID, Class: -1, Level: -1, Why: err.Error()}); rerr != nil {
 			return v, rerr
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2542,51 +2542,51 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	if pEnv.setStatus == nil {
 		pEnv.setStatus = env.SetStatus
 	}
-	if p, _, _, perr := workerPrompt(pEnv, beadID); perr == nil {
+	if p, _, _, perr := workerPrompt(pEnv, taskID); perr == nil {
 		if req.FreeText != "" {
-			if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: -1, Level: -1, Why: "tool approval prompts accept enumerated options only, not free text"}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: "tool approval prompts accept enumerated options only, not free text"}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		if req.Expect != "" && p.Hash != req.Expect {
-			if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: -1, Level: -1, Why: fmt.Sprintf("prompt changed: showing [%s], expected [%s]", p.Hash, req.Expect)}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: fmt.Sprintf("prompt changed: showing [%s], expected [%s]", p.Hash, req.Expect)}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		opt, oerr := p.choose(req.Choice)
 		if oerr != nil {
-			if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: -1, Level: -1, Why: oerr.Error()}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: oerr.Error()}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		cls := answerClass(p, opt, req.Class)
 		if !env.Cfg.isOperator(effectiveBy) {
-			lvl, why := env.Cfg.beadLevel(b, autonomyStopped())
+			lvl, why := env.Cfg.taskLevel(b, autonomyStopped())
 			if pEnv.level != nil {
-				lvl, why = pEnv.level(beadID)
+				lvl, why = pEnv.level(taskID)
 			}
-			if _, aerr := env.Cfg.allow(beadID, effectiveBy, fmt.Sprintf("answering prompt [%s] option %d", p.Hash, opt.Number), cls, lvl, why); aerr != nil {
-				if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, BeadStatus: b.Status, Class: cls, Level: lvl, TargetKind: "prompt", TargetHash: p.Hash, Why: aerr.Error()}); rerr != nil {
+			if _, aerr := env.Cfg.allow(taskID, effectiveBy, fmt.Sprintf("answering prompt [%s] option %d", p.Hash, opt.Number), cls, lvl, why); aerr != nil {
+				if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: cls, Level: lvl, TargetKind: "prompt", TargetHash: p.Hash, Why: aerr.Error()}); rerr != nil {
 					return v, rerr
 				}
 				return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 			}
 		}
-		if alreadyAnsweredInJournal(journalPrompt, beadID, p.Hash) || noteHasAnswer(b.Notes, "PROMPT ANSWERED:", p.Hash) {
-			if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: cls, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: "already answered"}); err != nil {
+		if alreadyAnsweredInJournal(journalPrompt, taskID, p.Hash) || noteHasAnswer(b.Notes, "PROMPT ANSWERED:", p.Hash) {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: cls, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: "already answered"}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
-		owner, claimed, cerr := claimJobAnswer("prompt", beadID, p.Hash, spec.ID, now)
+		owner, claimed, cerr := claimJobAnswer("prompt", taskID, p.Hash, spec.ID, now)
 		if cerr != nil {
 			return v, cerr
 		}
 		if !claimed {
-			if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: cls, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: fmt.Sprintf("already answered by job %s", short(owner))}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: cls, Level: -1, TargetKind: "prompt", TargetHash: p.Hash, Why: fmt.Sprintf("already answered by job %s", short(owner))}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2595,8 +2595,8 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		if err := record(jobEvent{
 			Kind:        jobEventIntent,
 			Attempt:     attempt,
-			Bead:        beadID,
-			BeadStatus:  b.Status,
+			Task:        taskID,
+			TaskStatus:  b.Status,
 			Class:       cls,
 			Level:       -1,
 			TargetKind:  "prompt",
@@ -2614,10 +2614,10 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		if req.Why != "" {
 			via += " — " + oneLine(req.Why)
 		}
-		msg, aerr := answerPromptVia(pEnv, beadID, req.Choice, p.Hash, effectiveBy, req.Class, via)
+		msg, aerr := answerPromptVia(pEnv, taskID, req.Choice, p.Hash, effectiveBy, req.Class, via)
 		if aerr != nil {
-			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, Class: cls, Level: -1, Result: resultFailed, Why: aerr.Error()})
-			_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: freshBeadStatus(env, beadID, b.Status), Class: cls, Level: -1, Why: aerr.Error()})
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, Class: cls, Level: -1, Result: resultFailed, Why: aerr.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: freshTaskStatus(env, taskID, b.Status), Class: cls, Level: -1, Why: aerr.Error()})
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		if env.OnAfterEffect != nil {
@@ -2626,11 +2626,11 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 			}
 		}
 		noteLine := fmt.Sprintf("PROMPT ANSWERED: %d %s to %s [%s] by %s via %s", opt.Number, shortTitle(opt.Label, 60), p.Summary(), p.Hash, effectiveBy, via)
-		bs := freshBeadStatus(env, beadID, b.Status)
-		if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, BeadStatus: bs, Class: cls, Level: -1, Result: resultOK, AuditNote: noteLine, Summary: msg}); err != nil {
+		bs := freshTaskStatus(env, taskID, b.Status)
+		if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, TaskStatus: bs, Class: cls, Level: -1, Result: resultOK, AuditNote: noteLine, Summary: msg}); err != nil {
 			return v, err
 		}
-		if err := record(jobEvent{Kind: jobEventDone, Bead: beadID, BeadStatus: bs, Class: cls, Level: -1, AuditNote: noteLine, Summary: msg}); err != nil {
+		if err := record(jobEvent{Kind: jobEventDone, Task: taskID, TaskStatus: bs, Class: cls, Level: -1, AuditNote: noteLine, Summary: msg}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2638,19 +2638,19 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 
 	// 2. Otherwise target a live needs_me question (with or without OPTIONS).
 	if b.Status != StatusNeedsMe {
-		why := fmt.Sprintf("no live prompt or needs_me question on %s (status=%s)", beadID, b.Status)
-		if req.Expect != "" && (alreadyAnsweredInJournal(journalNeedsMe, beadID, req.Expect) || noteHasAnswer(b.Notes, "NEEDS_ME ANSWERED:", req.Expect)) {
+		why := fmt.Sprintf("no live prompt or needs_me question on %s (status=%s)", taskID, b.Status)
+		if req.Expect != "" && (alreadyAnsweredInJournal(journalNeedsMe, taskID, req.Expect) || noteHasAnswer(b.Notes, "NEEDS_ME ANSWERED:", req.Expect)) {
 			why = "already answered"
 		} else if strings.Contains(b.Notes, "NEEDS_ME ANSWERED:") {
-			why = "already answered (bead is " + b.Status + ")"
+			why = "already answered (task is " + b.Status + ")"
 		}
-		if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: -1, Level: -1, Why: why}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: why}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if pendingCommand(b.Notes) != "" {
-		if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: -1, Level: -1, Why: "bead is waiting on a RUN: command, not an answerable question"}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: "task is waiting on a RUN: command, not an answerable question"}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2658,13 +2658,13 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 
 	q, ok := parseTappableNeedsMeQuestion(b.Notes)
 	if !ok {
-		if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: -1, Level: -1, Why: "no live question found on " + beadID}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: -1, Level: -1, Why: "no live question found on " + taskID}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	if err := q.checkAnswerProof(beadID, req.Choice, req.FreeText, nil); err != nil {
-		if rerr := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: q.ClassN, Level: -1, TargetKind: "needs_me", TargetHash: q.Hash, Why: err.Error()}); rerr != nil {
+	if err := q.checkAnswerProof(taskID, req.Choice, req.FreeText, nil); err != nil {
+		if rerr := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: q.ClassN, Level: -1, TargetKind: "needs_me", TargetHash: q.Hash, Why: err.Error()}); rerr != nil {
 			return v, rerr
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2676,14 +2676,14 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	var chosenOpt *PromptOption
 	if req.Choice != "" {
 		if len(q.Options) == 0 {
-			if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: max(qClass, -1), Level: -1, Why: "question has no OPTIONS block; answer with free text"}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: max(qClass, -1), Level: -1, Why: "question has no OPTIONS block; answer with free text"}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		o, oerr := q.choose(req.Choice)
 		if oerr != nil {
-			if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: max(qClass, -1), Level: -1, Why: oerr.Error()}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: max(qClass, -1), Level: -1, Why: oerr.Error()}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2692,7 +2692,7 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	}
 
 	if req.Expect != "" && qHash != req.Expect {
-		if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: max(qClass, -1), Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: fmt.Sprintf("question changed: [%s] != expected [%s]", qHash, req.Expect)}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: max(qClass, -1), Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: fmt.Sprintf("question changed: [%s] != expected [%s]", qHash, req.Expect)}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2708,16 +2708,16 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		if effClass < 0 {
 			effClass = 9
 		}
-		lvl, why := env.Cfg.beadLevel(b, autonomyStopped())
+		lvl, why := env.Cfg.taskLevel(b, autonomyStopped())
 		if qCritical {
-			if err := record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: "CRITICAL question requires " + env.Cfg.operatorName()}); err != nil {
+			if err := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: "CRITICAL question requires " + env.Cfg.operatorName()}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		var aerr error
-		if autoPrefix, aerr = env.Cfg.allow(beadID, effectiveBy, "answering needs_me question ["+qHash+"]", effClass, lvl, why); aerr != nil {
-			if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: aerr.Error()}); rerr != nil {
+		if autoPrefix, aerr = env.Cfg.allow(taskID, effectiveBy, "answering needs_me question ["+qHash+"]", effClass, lvl, why); aerr != nil {
+			if rerr := record(jobEvent{Kind: jobEventNeedsTJ, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: lvl, TargetKind: "needs_me", TargetHash: qHash, Why: aerr.Error()}); rerr != nil {
 				return v, rerr
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2729,26 +2729,26 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	if pEnv.agent != nil {
 		host, worker = questionWorker(pEnv, b)
 		if worker != nil && worker.Status == "working" {
-			if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: errWorkerWorking.Error()}); err != nil {
+			if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: errWorkerWorking.Error()}); err != nil {
 				return v, err
 			}
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 	}
 
-	// At-most-once guard: check journal/notes AND atomically claim (needs_me, bead, qHash).
-	if alreadyAnsweredInJournal(journalNeedsMe, beadID, qHash) || noteHasAnswer(b.Notes, "NEEDS_ME ANSWERED:", qHash) {
-		if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: "already answered"}); err != nil {
+	// At-most-once guard: check journal/notes AND atomically claim (needs_me, task, qHash).
+	if alreadyAnsweredInJournal(journalNeedsMe, taskID, qHash) || noteHasAnswer(b.Notes, "NEEDS_ME ANSWERED:", qHash) {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: "already answered"}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
-	owner, claimed, cerr := claimJobAnswer("needs_me", beadID, qHash, spec.ID, now)
+	owner, claimed, cerr := claimJobAnswer("needs_me", taskID, qHash, spec.ID, now)
 	if cerr != nil {
 		return v, cerr
 	}
 	if !claimed {
-		if err := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: fmt.Sprintf("already answered by job %s", short(owner))}); err != nil {
+		if err := record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: -1, TargetKind: "needs_me", TargetHash: qHash, Why: fmt.Sprintf("already answered by job %s", short(owner))}); err != nil {
 			return v, err
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2758,8 +2758,8 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	if err := record(jobEvent{
 		Kind:        jobEventIntent,
 		Attempt:     attempt,
-		Bead:        beadID,
-		BeadStatus:  b.Status,
+		Task:        taskID,
+		TaskStatus:  b.Status,
 		Class:       effClass,
 		Level:       -1,
 		TargetKind:  "needs_me",
@@ -2777,10 +2777,10 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	via := "job " + short(spec.ID)
 	// Intent persistence and worker checks can outlive the original read.
 	// Never apply that intent to a replacement card.
-	_, liveQ, err := beadQuestion(pEnv, beadID)
+	_, liveQ, err := taskQuestion(pEnv, taskID)
 	if err != nil || liveQ.Hash != qHash {
 		const why = "question changed before the answer could be recorded"
-		if rerr := record(jobEvent{Kind: jobEventBlocked, Bead: beadID, Class: effClass, Level: -1, Why: why}); rerr != nil {
+		if rerr := record(jobEvent{Kind: jobEventBlocked, Task: taskID, Class: effClass, Level: -1, Why: why}); rerr != nil {
 			return v, rerr
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2788,16 +2788,16 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	note := formatJobNeedsMeAnswerNote(chosenOpt, req.FreeText, req.Why, qSummary, qHash, effectiveBy, via, autoPrefix)
 	warning, err := pEnv.recordQuestion(b, note, journalRecord{At: env.clock().UTC(), Class: effClass, Text: note})
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, Class: effClass, Level: -1, Result: resultFailed, Why: err.Error()})
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, BeadStatus: b.Status, Class: effClass, Level: -1, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, Class: effClass, Level: -1, Result: resultFailed, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: taskID, TaskStatus: b.Status, Class: effClass, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 
 	// Prompt idle worker unless this question belongs to a parked job on the ticker.
-	summary := fmt.Sprintf("answered %s [%s]; bead is in_progress", beadID, qHash)
+	summary := fmt.Sprintf("answered %s [%s]; task is in_progress", taskID, qHash)
 	if warning != "" {
-		summary = fmt.Sprintf("answered %s [%s]; %s", beadID, qHash, warning)
-	} else if hasParkedJobForHash(beadID, qHash) {
+		summary = fmt.Sprintf("answered %s [%s]; %s", taskID, qHash, warning)
+	} else if hasParkedJobForHash(taskID, qHash) {
 		summary += "; parked job will resume"
 	} else if worker != nil && agentReady(worker) && pEnv.tell != nil {
 		promptText := formatJobNeedsMeWorkerPrompt(chosenOpt, req.FreeText, qSummary, effectiveBy, via)
@@ -2814,11 +2814,11 @@ func execAnswerJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		}
 	}
 
-	bs := freshBeadStatus(env, beadID, StatusInProgress)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: beadID, BeadStatus: bs, Class: effClass, Level: -1, Result: resultOK, AuditNote: note, Summary: summary}); err != nil {
+	bs := freshTaskStatus(env, taskID, StatusInProgress)
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: taskID, TaskStatus: bs, Class: effClass, Level: -1, Result: resultOK, AuditNote: note, Summary: summary}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Bead: beadID, BeadStatus: bs, Class: effClass, Level: -1, AuditNote: note, Summary: summary}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: taskID, TaskStatus: bs, Class: effClass, Level: -1, AuditNote: note, Summary: summary}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2856,7 +2856,7 @@ func formatJobNeedsMeWorkerPrompt(opt *PromptOption, freeText, qSummary, by, via
 	default:
 		choice = freeText
 	}
-	return fmt.Sprintf("%s answered your needs_me question (via %s): %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", by, via, choice, qSummary)
+	return fmt.Sprintf("%s answered your needs_me question (via %s): %s\nThe question was: %s\nThe task is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", by, via, choice, qSummary)
 }
 
 func noteHasAnswer(notes, prefix, hash string) bool {
@@ -2872,7 +2872,7 @@ func noteHasAnswer(notes, prefix, hash string) bool {
 	return false
 }
 
-func alreadyAnsweredInJournal(kind, bead, hash string) bool {
+func alreadyAnsweredInJournal(kind, task, hash string) bool {
 	if hash == "" {
 		return false
 	}
@@ -2882,7 +2882,7 @@ func alreadyAnsweredInJournal(kind, bead, hash string) bool {
 	}
 	needle := "[" + hash + "]"
 	for _, r := range slices.Backward(recs) {
-		if r.Kind == kind && r.Bead == bead && strings.Contains(r.Text, needle) {
+		if r.Kind == kind && r.Task == task && strings.Contains(r.Text, needle) {
 			return true
 		}
 	}
@@ -2893,11 +2893,11 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	req := spec.Request
 	b, err := env.Show(req.Target)
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: req.Target, Class: -1, Level: -1, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: req.Target, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if b.Status == StatusClosed {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: -1, Level: -1, Why: b.ID + " is closed"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: b.ID + " is closed"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	ar, err := checkJobAutonomy(env.Cfg, b, "", max(3, req.Class), effectiveBy, env.clock().UTC())
@@ -2908,7 +2908,7 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
 		return v, err
 	}
 	if env.OnAfterIntent != nil {
@@ -2916,9 +2916,9 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 			return v, herr
 		}
 	}
-	if err := setJobHold(jobHoldRecord{Bead: b.ID, JobID: spec.ID, By: effectiveBy, Why: req.Why, At: env.clock().UTC()}); err != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
+	if err := setJobHold(jobHoldRecord{Task: b.ID, JobID: spec.ID, By: effectiveBy, Why: req.Why, At: env.clock().UTC()}); err != nil {
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	note := fmt.Sprintf("HOLD [job:%s]: parked by %s", short(spec.ID), effectiveBy)
@@ -2930,8 +2930,8 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	}
 	if env.Note != nil {
 		if err := env.Note(b.ID, note); err != nil {
-			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
-			_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
+			_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 	}
@@ -2940,12 +2940,12 @@ func execHoldJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 			return v, herr
 		}
 	}
-	bs := freshBeadStatus(env, b.ID, b.Status)
+	bs := freshTaskStatus(env, b.ID, b.Status)
 	summary := fmt.Sprintf("held %s; no dispatch/resume until RESUME", b.ID)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: summary}); err != nil {
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: summary}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: summary}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: summary}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -2955,15 +2955,15 @@ func execDispatchJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, e
 	req := spec.Request
 	b, err := env.Show(req.Target)
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: req.Target, Class: -1, Level: -1, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: req.Target, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if b.Status == StatusClosed {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: -1, Level: -1, Why: b.ID + " is closed"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: b.ID + " is closed"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if hrec, held := isJobHeld(b.ID); held {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: -1, Level: -1, Why: fmt.Sprintf("%s is on hold (job %s); submit RESUME first", b.ID, short(hrec.JobID))})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: fmt.Sprintf("%s is on hold (job %s); submit RESUME first", b.ID, short(hrec.JobID))})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	ar, err := checkJobAutonomy(env.Cfg, b, "dispatch", req.Class, effectiveBy, env.clock().UTC())
@@ -2974,7 +2974,7 @@ func execDispatchJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, e
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
 		return v, err
 	}
 	if env.OnAfterIntent != nil {
@@ -2983,17 +2983,17 @@ func execDispatchJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, e
 		}
 	}
 	if env.Dispatch == nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "dispatch handler unavailable"})
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, Why: "dispatch handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "dispatch handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: "dispatch handler unavailable"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	msg, derr := env.Dispatch(b, effectiveBy)
 	if derr != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: derr.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: derr.Error()})
 		if errors.Is(derr, errNotAutonomous) {
-			_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: b.ID, BeadStatus: freshBeadStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: derr.Error()})
+			_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: derr.Error()})
 		} else {
-			_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: freshBeadStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: derr.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: derr.Error()})
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
@@ -3012,11 +3012,11 @@ func execDispatchJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, e
 			return v, herr
 		}
 	}
-	bs := freshBeadStatus(env, b.ID, StatusInProgress)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
+	bs := freshTaskStatus(env, b.ID, StatusInProgress)
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3026,11 +3026,11 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	req := spec.Request
 	b, err := env.Show(req.Target)
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: req.Target, Class: -1, Level: -1, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: req.Target, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if b.Status == StatusClosed {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: -1, Level: -1, Why: b.ID + " is closed"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: b.ID + " is closed"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	ar, err := checkJobAutonomy(env.Cfg, b, "resume", req.Class, effectiveBy, env.clock().UTC())
@@ -3041,7 +3041,7 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
 		return v, err
 	}
 	if env.OnAfterIntent != nil {
@@ -3051,8 +3051,8 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 	}
 	wasHeld, err := clearJobHold(b.ID)
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	var msg string
@@ -3063,11 +3063,11 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 			if wasHeld && strings.Contains(rerr.Error(), "nothing to resume") {
 				msg = "cleared hold on " + b.ID
 			} else {
-				_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: rerr.Error()})
+				_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: rerr.Error()})
 				if errors.Is(rerr, errNotAutonomous) {
-					_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: b.ID, BeadStatus: freshBeadStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: rerr.Error()})
+					_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: rerr.Error()})
 				} else {
-					_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: freshBeadStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: rerr.Error()})
+					_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: rerr.Error()})
 				}
 				return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 			}
@@ -3090,11 +3090,11 @@ func execResumeJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effec
 			return v, herr
 		}
 	}
-	bs := freshBeadStatus(env, b.ID, b.Status)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
+	bs := freshTaskStatus(env, b.ID, b.Status)
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3104,7 +3104,7 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 	req := spec.Request
 	b, err := env.Show(req.Target)
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: req.Target, Class: -1, Level: -1, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: req.Target, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	ar, err := checkJobAutonomy(env.Cfg, b, "resume", req.Class, effectiveBy, env.clock().UTC())
@@ -3115,7 +3115,7 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	attempt := v.Attempts + 1
-	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
+	if err := record(jobEvent{Kind: jobEventIntent, Attempt: attempt, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, EffectiveBy: effectiveBy}); err != nil {
 		return v, err
 	}
 	if env.OnAfterIntent != nil {
@@ -3124,14 +3124,14 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 		}
 	}
 	if env.StopWorker == nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "stop handler unavailable"})
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: ar.class, Level: ar.level, Why: "stop handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "stop handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: ar.class, Level: ar.level, Why: "stop handler unavailable"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	msg, serr := env.StopWorker(b)
 	if serr != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: serr.Error()})
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: freshBeadStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: serr.Error()})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, Class: ar.class, Level: ar.level, Result: resultFailed, Why: serr.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: freshTaskStatus(env, b.ID, b.Status), Class: ar.class, Level: ar.level, Why: serr.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	note := fmt.Sprintf("STOP [job:%s]: %s", short(spec.ID), oneLine(msg))
@@ -3149,28 +3149,28 @@ func execStopJob(_ context.Context, env JobEnv, spec JobSpec, v JobView, effecti
 			return v, herr
 		}
 	}
-	bs := freshBeadStatus(env, b.ID, b.Status)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
+	bs := freshTaskStatus(env, b.ID, b.Status)
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Bead: b.ID, BeadStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, Class: ar.class, Level: ar.level, AuditNote: note, Summary: msg}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 }
 
 func refuseDelegatedCloseJob(env JobEnv, spec JobSpec, v JobView) *protocol.ProtocolError {
-	taskState := protocol.BeadStatusOpen
-	beadID := v.Bead
-	if beadID == "" && beadName.MatchString(spec.Request.Target) {
-		beadID = spec.Request.Target
+	taskState := protocol.TaskStatusOpen
+	taskID := v.Task
+	if taskID == "" && taskName.MatchString(spec.Request.Target) {
+		taskID = spec.Request.Target
 	}
-	if env.Show != nil && beadID != "" {
-		if b, err := env.Show(beadID); err == nil && b.Status != "" {
-			taskState = protocol.BeadStatus(b.Status)
+	if env.Show != nil && taskID != "" {
+		if b, err := env.Show(taskID); err == nil && b.Status != "" {
+			taskState = protocol.TaskStatus(b.Status)
 		}
 	}
-	return protocol.RefuseDelegatedClose(beadID, "run-v-"+spec.ID, taskState)
+	return protocol.RefuseDelegatedClose(taskID, "run-v-"+spec.ID, taskState)
 }
 
 func execCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, _ string, _ func(jobEvent) error) (JobView, error) {
@@ -3182,38 +3182,38 @@ func execCloseJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, _ st
 
 func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effectiveBy string, record func(jobEvent) error) (JobView, error) {
 	req := spec.Request
-	beadID := req.Target
+	taskID := req.Target
 	prURL := ""
 	if prURLRE.MatchString(req.Target) {
 		prURL = req.Target
-		if env.BeadForPR == nil {
-			_ = record(jobEvent{Kind: jobEventBlocked, PR: prURL, Class: -1, Level: -1, Why: "PR-to-bead lookup unavailable"})
+		if env.TaskForPR == nil {
+			_ = record(jobEvent{Kind: jobEventBlocked, PR: prURL, Class: -1, Level: -1, Why: "PR-to-task lookup unavailable"})
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 		var ok bool
-		beadID, ok = env.BeadForPR(prURL)
-		if !ok || beadID == "" {
-			_ = record(jobEvent{Kind: jobEventBlocked, PR: prURL, Class: -1, Level: -1, Why: fmt.Sprintf("no bead found for %s", prURL)})
+		taskID, ok = env.TaskForPR(prURL)
+		if !ok || taskID == "" {
+			_ = record(jobEvent{Kind: jobEventBlocked, PR: prURL, Class: -1, Level: -1, Why: fmt.Sprintf("no task found for %s", prURL)})
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 	}
-	b, err := env.Show(beadID)
+	b, err := env.Show(taskID)
 	if err != nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: beadID, PR: prURL, Class: -1, Level: -1, Why: err.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: taskID, PR: prURL, Class: -1, Level: -1, Why: err.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if b.Status == StatusClosed {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, PR: prURL, Class: -1, Level: -1, Why: b.ID + " is closed"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: prURL, Class: -1, Level: -1, Why: b.ID + " is closed"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if prURL == "" {
-		if env.PRForBead != nil {
-			if pr, ok := env.PRForBead(b.ID); ok {
+		if env.PRForTask != nil {
+			if pr, ok := env.PRForTask(b.ID); ok {
 				prURL = pr.URL
 			}
 		}
 		if prURL == "" {
-			_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, Class: -1, Level: -1, Why: "no PR found for " + b.ID})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, Class: -1, Level: -1, Why: "no PR found for " + b.ID})
 			return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 		}
 	}
@@ -3225,12 +3225,12 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 		return parkJobForApproval(env, spec, b, ar, record)
 	}
 	if env.ViewPR == nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, PR: prURL, Class: ar.class, Level: ar.level, Why: "PR reader unavailable"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: prURL, Class: ar.class, Level: ar.level, Why: "PR reader unavailable"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	pr, perr := env.ViewPR(ctx, prURL)
 	if perr != nil {
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, PR: prURL, Class: ar.class, Level: ar.level, Why: perr.Error()})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: prURL, Class: ar.class, Level: ar.level, Why: perr.Error()})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	if pr.URL == "" {
@@ -3240,8 +3240,8 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 	if pr.State == "MERGED" {
 		_ = record(jobEvent{
 			Kind:       jobEventDone,
-			Bead:       b.ID,
-			BeadStatus: b.Status,
+			Task:       b.ID,
+			TaskStatus: b.Status,
 			PR:         pr.URL,
 			PRState:    "merged",
 			Checks:     checks,
@@ -3255,8 +3255,8 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 	if pr.State != "OPEN" || pr.IsDraft {
 		_ = record(jobEvent{
 			Kind:       jobEventBlocked,
-			Bead:       b.ID,
-			BeadStatus: b.Status,
+			Task:       b.ID,
+			TaskStatus: b.Status,
 			PR:         pr.URL,
 			PRState:    prStateToken(pr),
 			Checks:     checks,
@@ -3272,8 +3272,8 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 	if err := record(jobEvent{
 		Kind:        jobEventIntent,
 		Attempt:     attempt,
-		Bead:        b.ID,
-		BeadStatus:  b.Status,
+		Task:        b.ID,
+		TaskStatus:  b.Status,
 		PR:          pr.URL,
 		PRState:     prStateToken(pr),
 		Checks:      checks,
@@ -3290,18 +3290,18 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 		}
 	}
 	if env.MergePR == nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, PR: pr.URL, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "merge handler unavailable"})
-		_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: b.Status, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: "merge handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, PR: pr.URL, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultFailed, Why: "merge handler unavailable"})
+		_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: b.Status, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: "merge handler unavailable"})
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
 	evidence, merr := env.MergePR(ctx, b, pr, effectiveBy)
 	if merr != nil {
-		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, PR: pr.URL, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultFailed, Why: merr.Error()})
-		bs := freshBeadStatus(env, b.ID, b.Status)
+		_ = record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, PR: pr.URL, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultFailed, Why: merr.Error()})
+		bs := freshTaskStatus(env, b.ID, b.Status)
 		if errors.Is(merr, errNotAutonomous) {
-			_ = record(jobEvent{Kind: jobEventNeedsTJ, Bead: b.ID, BeadStatus: bs, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: merr.Error()})
+			_ = record(jobEvent{Kind: jobEventNeedsTJ, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: merr.Error()})
 		} else {
-			_ = record(jobEvent{Kind: jobEventBlocked, Bead: b.ID, BeadStatus: bs, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: merr.Error()})
+			_ = record(jobEvent{Kind: jobEventBlocked, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: prStateToken(pr), Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Why: merr.Error()})
 		}
 		return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
 	}
@@ -3320,11 +3320,11 @@ func execMergeJob(ctx context.Context, env JobEnv, spec JobSpec, v JobView, effe
 			return v, herr
 		}
 	}
-	bs := freshBeadStatus(env, b.ID, b.Status)
-	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Bead: b.ID, BeadStatus: bs, PR: pr.URL, PRState: "merged", Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: evidence}); err != nil {
+	bs := freshTaskStatus(env, b.ID, b.Status)
+	if err := record(jobEvent{Kind: jobEventOutcome, Attempt: attempt, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: "merged", Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, Result: resultOK, AuditNote: note, Summary: evidence}); err != nil {
 		return v, err
 	}
-	if err := record(jobEvent{Kind: jobEventDone, Bead: b.ID, BeadStatus: bs, PR: pr.URL, PRState: "merged", Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, AuditNote: note, Summary: evidence}); err != nil {
+	if err := record(jobEvent{Kind: jobEventDone, Task: b.ID, TaskStatus: bs, PR: pr.URL, PRState: "merged", Checks: checks, Head: pr.HeadSHA, Class: ar.class, Level: ar.level, AuditNote: note, Summary: evidence}); err != nil {
 		return v, err
 	}
 	return reconstructJob(spec, mustReadJobEvents(spec.ID), env.clock().UTC()), nil
@@ -3338,13 +3338,13 @@ func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobVie
 	if spec.Request.Verb == JobVerbClose {
 		return v, refuseDelegatedCloseJob(env, spec, v)
 	}
-	happened, known, retrySafe, evText, prState, beadStatus, otherAnswered := probeJobEffect(ctx, env, spec, v)
+	happened, known, retrySafe, evText, prState, taskStatus, otherAnswered := probeJobEffect(ctx, env, spec, v)
 	if otherAnswered {
 		if err := record(jobEvent{
 			Kind:       jobEventOutcome,
 			Attempt:    v.Attempts,
-			Bead:       v.Bead,
-			BeadStatus: beadStatus,
+			Task:       v.Task,
+			TaskStatus: taskStatus,
 			Class:      v.Class,
 			Level:      v.Level,
 			Result:     resultFailed,
@@ -3354,8 +3354,8 @@ func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobVie
 		}
 		if err := record(jobEvent{
 			Kind:       jobEventBlocked,
-			Bead:       v.Bead,
-			BeadStatus: beadStatus,
+			Task:       v.Task,
+			TaskStatus: taskStatus,
 			Class:      v.Class,
 			Level:      v.Level,
 			Why:        "already answered",
@@ -3368,8 +3368,8 @@ func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobVie
 		if err := record(jobEvent{
 			Kind:       jobEventOutcome,
 			Attempt:    v.Attempts,
-			Bead:       v.Bead,
-			BeadStatus: beadStatus,
+			Task:       v.Task,
+			TaskStatus: taskStatus,
 			PR:         v.PR,
 			PRState:    prState,
 			Checks:     v.Checks,
@@ -3384,8 +3384,8 @@ func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobVie
 		}
 		if err := record(jobEvent{
 			Kind:       jobEventDone,
-			Bead:       v.Bead,
-			BeadStatus: beadStatus,
+			Task:       v.Task,
+			TaskStatus: taskStatus,
 			PR:         v.PR,
 			PRState:    prState,
 			Checks:     v.Checks,
@@ -3402,8 +3402,8 @@ func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobVie
 	if !known {
 		if err := record(jobEvent{
 			Kind:       jobEventNeedsTJ,
-			Bead:       v.Bead,
-			BeadStatus: beadStatus,
+			Task:       v.Task,
+			TaskStatus: taskStatus,
 			PR:         v.PR,
 			PRState:    prState,
 			Head:       v.Head,
@@ -3422,8 +3422,8 @@ func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobVie
 		}
 		if err := record(jobEvent{
 			Kind:       jobEventNeedsTJ,
-			Bead:       v.Bead,
-			BeadStatus: beadStatus,
+			Task:       v.Task,
+			TaskStatus: taskStatus,
 			PR:         v.PR,
 			PRState:    prState,
 			Head:       v.Head,
@@ -3439,24 +3439,24 @@ func reconcilePendingJob(ctx context.Context, env JobEnv, spec JobSpec, v JobVie
 	return executeJob(ctx, env, spec, v, record)
 }
 
-func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (happened, known, retrySafe bool, evidence, prState, beadStatus string, otherAnswered bool) {
+func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (happened, known, retrySafe bool, evidence, prState, taskStatus string, otherAnswered bool) {
 	jobTag := short(spec.ID)
 	switch spec.Request.Verb {
 	case JobVerbStatus:
 		return false, true, true, "", "", "", false
 
 	case JobVerbAnswer:
-		if env.Show == nil || v.Bead == "" {
+		if env.Show == nil || v.Task == "" {
 			return false, false, false, "", "", "", false
 		}
-		b, err := env.Show(v.Bead)
+		b, err := env.Show(v.Task)
 		if err != nil {
 			return false, false, false, "", "", "", false
 		}
-		beadStatus = b.Status
+		taskStatus = b.Status
 		if v.TargetKind == "needs_me" && v.TargetHash != "" {
 			needle := "[" + v.TargetHash + "]"
-			// Search bead notes for NEEDS_ME ANSWERED for this exact hash.
+			// Search task notes for NEEDS_ME ANSWERED for this exact hash.
 			for _, raw := range slices.Backward(strings.Split(b.Notes, "\n")) {
 				l := strings.TrimSpace(raw)
 				if strings.Contains(l, "NEEDS_ME ANSWERED:") && strings.Contains(l, needle) {
@@ -3464,29 +3464,29 @@ func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (h
 						// Complete status flip if crashed between bd note and bd setStatus.
 						if b.Status == StatusNeedsMe && env.SetStatus != nil {
 							_ = env.SetStatus(b.ID, StatusInProgress)
-							beadStatus = StatusInProgress
+							taskStatus = StatusInProgress
 						}
 						if !alreadyAnsweredInJournal(journalNeedsMe, b.ID, v.TargetHash) {
-							_ = appendJournal(journalRecord{At: env.clock().UTC(), Kind: journalNeedsMe, Bead: b.ID, Class: v.Class, Text: l})
+							_ = appendJournal(journalRecord{At: env.clock().UTC(), Kind: journalNeedsMe, Task: b.ID, Class: v.Class, Text: l})
 						}
-						return true, true, false, l, "", beadStatus, false
+						return true, true, false, l, "", taskStatus, false
 					}
-					return false, true, false, l, "", beadStatus, true
+					return false, true, false, l, "", taskStatus, true
 				}
 			}
 			// Also check journalNeedsMe.
 			if recs, rerr := readJournal(time.Time{}); rerr == nil {
 				for _, r := range slices.Backward(recs) {
-					if r.Kind == journalNeedsMe && r.Bead == b.ID && strings.Contains(r.Text, needle) {
+					if r.Kind == journalNeedsMe && r.Task == b.ID && strings.Contains(r.Text, needle) {
 						if strings.Contains(r.Text, "via job "+jobTag) {
-							return true, true, false, r.Text, "", beadStatus, false
+							return true, true, false, r.Text, "", taskStatus, false
 						}
-						return false, true, false, r.Text, "", beadStatus, true
+						return false, true, false, r.Text, "", taskStatus, true
 					}
 				}
 			}
 			// Not noted: strictly at-most-once -> never blind-retry after intent.
-			return false, true, false, "", "", beadStatus, false
+			return false, true, false, "", "", taskStatus, false
 		}
 		if v.TargetKind == "prompt" && v.TargetHash != "" {
 			needle := "[" + v.TargetHash + "]"
@@ -3494,24 +3494,24 @@ func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (h
 				l := strings.TrimSpace(raw)
 				if strings.Contains(l, "PROMPT ANSWERED:") && strings.Contains(l, needle) {
 					if strings.Contains(l, "via job "+jobTag) {
-						return true, true, false, l, "", beadStatus, false
+						return true, true, false, l, "", taskStatus, false
 					}
-					return false, true, false, l, "", beadStatus, true
+					return false, true, false, l, "", taskStatus, true
 				}
 			}
-			return false, false, false, "", "", beadStatus, false
+			return false, false, false, "", "", taskStatus, false
 		}
-		return false, false, false, "", "", beadStatus, false
+		return false, false, false, "", "", taskStatus, false
 
 	case JobVerbMerge:
 		if v.PR == "" || env.ViewPR == nil {
-			return false, false, false, "", "", freshBeadStatus(env, v.Bead, v.BeadStatus), false
+			return false, false, false, "", "", freshTaskStatus(env, v.Task, v.TaskStatus), false
 		}
 		pr, err := env.ViewPR(ctx, v.PR)
 		if err != nil {
-			return false, false, false, "", "", freshBeadStatus(env, v.Bead, v.BeadStatus), false
+			return false, false, false, "", "", freshTaskStatus(env, v.Task, v.TaskStatus), false
 		}
-		bs := freshBeadStatus(env, v.Bead, v.BeadStatus)
+		bs := freshTaskStatus(env, v.Task, v.TaskStatus)
 		if pr.State == "MERGED" && (v.Head == "" || pr.HeadSHA == v.Head) {
 			return true, true, true, fmt.Sprintf("merged %s at %s", v.PR, short(pr.HeadSHA)), "merged", bs, false
 		}
@@ -3519,15 +3519,15 @@ func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (h
 
 	case JobVerbClose:
 		// D1 Option 2: the baseline "already closed" synthetic success probe is
-		// deleted. External bead closure never produces a synthetic succeeded
+		// deleted. External task closure never produces a synthetic succeeded
 		// outcome for a delegated CLOSE job.
-		return false, false, false, "", "", freshBeadStatus(env, v.Bead, v.BeadStatus), false
+		return false, false, false, "", "", freshTaskStatus(env, v.Task, v.TaskStatus), false
 
 	case JobVerbHold:
-		if env.Show == nil || v.Bead == "" {
+		if env.Show == nil || v.Task == "" {
 			return false, false, false, "", "", "", false
 		}
-		b, err := env.Show(v.Bead)
+		b, err := env.Show(v.Task)
 		if err != nil {
 			return false, false, false, "", "", "", false
 		}
@@ -3540,10 +3540,10 @@ func probeJobEffect(ctx context.Context, env JobEnv, spec JobSpec, v JobView) (h
 		return false, true, true, "", "", b.Status, false
 
 	case JobVerbDispatch, JobVerbResume, JobVerbStop:
-		if env.Show == nil || v.Bead == "" {
+		if env.Show == nil || v.Task == "" {
 			return false, false, false, "", "", "", false
 		}
-		b, err := env.Show(v.Bead)
+		b, err := env.Show(v.Task)
 		if err != nil {
 			return false, false, false, "", "", "", false
 		}
@@ -3630,7 +3630,7 @@ func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 	// (503 / exit 15 unsupported_authority) after auth & syntax validation,
 	// creating 0 job records, 0 parked Q, 0 R, and 0 close admissions.
 	if req.Verb == JobVerbClose {
-		perr := protocol.NewDelegatedCloseDisabledError(protocol.BeadStatusOpen)
+		perr := protocol.NewDelegatedCloseDisabledError(protocol.TaskStatusOpen)
 		return qmpExit(perr, *jsonFlag, w)
 	}
 	now := time.Now()
@@ -3681,11 +3681,11 @@ func jobStatusCmd(args []string, clock func() time.Time, w io.Writer) error {
 	if v.Target != "" {
 		fmt.Fprintf(w, "target=%s\n", v.Target)
 	}
-	if v.Bead != "" {
-		fmt.Fprintf(w, "bead=%s\n", v.Bead)
+	if v.Task != "" {
+		fmt.Fprintf(w, compatTaskKVLine, v.Task)
 	}
-	if v.BeadStatus != "" {
-		fmt.Fprintf(w, "bead_status=%s\n", v.BeadStatus)
+	if v.TaskStatus != "" {
+		fmt.Fprintf(w, compatTaskStatusKVLine, v.TaskStatus)
 	}
 	if v.Age != "" {
 		fmt.Fprintf(w, "age=%s\n", v.Age)
@@ -3772,7 +3772,7 @@ func jobResultCmd(args []string, clock func() time.Time, w io.Writer) error {
 func jobListCmd(args []string, clock func() time.Time, w io.Writer) error {
 	fs := flag.NewFlagSet("job list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	beadFlag := fs.String("bead", "", "filter to jobs for bead B")
+	taskFlag := fs.String(compatTaskKey, "", "filter to jobs for task B")
 	stateFlag := fs.String("state", "", "filter to comma-separated states (queued,running,parked,done,blocked,needs_tj)")
 	limitFlag := fs.Int("limit", 0, "maximum jobs to print (0 = all)")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
@@ -3819,7 +3819,7 @@ func jobListCmd(args []string, clock func() time.Time, w io.Writer) error {
 			continue
 		}
 		v := reconstructJob(spec, events, now)
-		if *beadFlag != "" && v.Bead != *beadFlag {
+		if *taskFlag != "" && v.Task != *taskFlag {
 			continue
 		}
 		if len(wantStates) > 0 && !wantStates[v.State] {

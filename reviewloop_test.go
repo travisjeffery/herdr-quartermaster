@@ -25,7 +25,7 @@ const (
 )
 
 type fakeReviewEnv struct {
-	beads          map[string]Bead
+	tasks          map[string]Task
 	headInfo       map[string]reviewHeadInfo
 	changedFiles   map[string][]string
 	changedErr     error
@@ -34,29 +34,29 @@ type fakeReviewEnv struct {
 	resolveErr     map[string]error
 	dispatchErr    error
 	enforceErr     error
-	enforceFn      func(b Bead, action, by string) (string, error)
+	enforceFn      func(b Task, action, by string) (string, error)
 	now            time.Time
 	nextCreatedSeq int
 
-	created      []BeadCreateOpts
-	closed       []struct{ Bead, Reason string }
+	created      []TaskCreateOpts
+	closed       []struct{ Task, Reason string }
 	resolved     []string
 	notes        []string
 	statuses     map[string]string
-	tells        []struct{ Bead, Text string }
-	dispatches   []struct{ Bead, Role, Agent, By string }
-	enforceCalls []struct{ Bead, Action, By string }
+	tells        []struct{ Task, Text string }
+	dispatches   []struct{ Task, Role, Agent, By string }
+	enforceCalls []struct{ Task, Action, By string }
 	events       []Event
 	journal      []journalRecord
 }
 
-func newFakeReviewEnv(beads ...Bead) *fakeReviewEnv {
-	m := make(map[string]Bead, len(beads))
-	for _, b := range beads {
+func newFakeReviewEnv(tasks ...Task) *fakeReviewEnv {
+	m := make(map[string]Task, len(tasks))
+	for _, b := range tasks {
 		m[b.ID] = b
 	}
 	return &fakeReviewEnv{
-		beads:        m,
+		tasks:        m,
 		headInfo:     map[string]reviewHeadInfo{},
 		changedFiles: map[string][]string{},
 		tellErr:      map[string]error{},
@@ -69,37 +69,37 @@ func newFakeReviewEnv(beads ...Bead) *fakeReviewEnv {
 
 func (f *fakeReviewEnv) env() reviewLoopEnv {
 	return reviewLoopEnv{
-		show: func(id string) (Bead, error) {
-			b, ok := f.beads[id]
+		show: func(id string) (Task, error) {
+			b, ok := f.tasks[id]
 			if !ok {
-				return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
 			return b, nil
 		},
 		note: func(id, text string) error {
 			f.notes = append(f.notes, id+": "+text)
-			if b, ok := f.beads[id]; ok {
+			if b, ok := f.tasks[id]; ok {
 				if b.Notes != "" {
 					b.Notes += "\n"
 				}
 				b.Notes += text
-				f.beads[id] = b
+				f.tasks[id] = b
 			}
 			return nil
 		},
 		setStatus: func(id, status string) error {
 			f.statuses[id] = status
-			if b, ok := f.beads[id]; ok {
+			if b, ok := f.tasks[id]; ok {
 				b.Status = status
-				f.beads[id] = b
+				f.tasks[id] = b
 			}
 			return nil
 		},
-		createBead: func(opts BeadCreateOpts) (Bead, error) {
+		createTask: func(opts TaskCreateOpts) (Task, error) {
 			f.nextCreatedSeq++
 			f.created = append(f.created, opts)
 			id := fmt.Sprintf("rev-%d", f.nextCreatedSeq)
-			created := Bead{
+			created := Task{
 				ID:          id,
 				Title:       opts.Title,
 				Type:        opts.Type,
@@ -109,18 +109,18 @@ func (f *fakeReviewEnv) env() reviewLoopEnv {
 				Description: opts.Description,
 				Status:      StatusOpen,
 			}
-			f.beads[id] = created
+			f.tasks[id] = created
 			return created, nil
 		},
-		closeBead: func(id, reason string) error {
+		closeTask: func(id, reason string) error {
 			if err := f.closeErr[id]; err != nil {
 				return err
 			}
-			f.closed = append(f.closed, struct{ Bead, Reason string }{id, reason})
-			if b, ok := f.beads[id]; ok {
+			f.closed = append(f.closed, struct{ Task, Reason string }{id, reason})
+			if b, ok := f.tasks[id]; ok {
 				b.Status = StatusClosed
 				b.CloseReason = reason
-				f.beads[id] = b
+				f.tasks[id] = b
 			}
 			return nil
 		},
@@ -131,13 +131,13 @@ func (f *fakeReviewEnv) env() reviewLoopEnv {
 			f.resolved = append(f.resolved, id)
 			return "removed role directory /state/roles/" + id, nil
 		},
-		resolveHead: func(b Bead) (reviewHeadInfo, error) {
+		resolveHead: func(b Task) (reviewHeadInfo, error) {
 			if info, ok := f.headInfo[b.ID]; ok {
 				return info, nil
 			}
 			return reviewHeadInfo{}, errors.New("no head resolved")
 		},
-		changedFiles: func(b Bead, info reviewHeadInfo) ([]string, error) {
+		changedFiles: func(b Task, info reviewHeadInfo) ([]string, error) {
 			if f.changedErr != nil {
 				return nil, f.changedErr
 			}
@@ -153,18 +153,18 @@ func (f *fakeReviewEnv) env() reviewLoopEnv {
 			if err := f.tellErr[id]; err != nil {
 				return "", err
 			}
-			f.tells = append(f.tells, struct{ Bead, Text string }{id, text})
+			f.tells = append(f.tells, struct{ Task, Text string }{id, text})
 			return "sent to " + id, nil
 		},
 		dispatchReviewer: func(id, role, agent, by string) (string, error) {
 			if f.dispatchErr != nil {
 				return "", f.dispatchErr
 			}
-			f.dispatches = append(f.dispatches, struct{ Bead, Role, Agent, By string }{id, role, agent, by})
+			f.dispatches = append(f.dispatches, struct{ Task, Role, Agent, By string }{id, role, agent, by})
 			return "started reviewer " + id, nil
 		},
-		enforce: func(b Bead, action, by string) (string, error) {
-			f.enforceCalls = append(f.enforceCalls, struct{ Bead, Action, By string }{b.ID, action, by})
+		enforce: func(b Task, action, by string) (string, error) {
+			f.enforceCalls = append(f.enforceCalls, struct{ Task, Action, By string }{b.ID, action, by})
 			if f.enforceFn != nil {
 				return f.enforceFn(b, action, by)
 			}
@@ -191,7 +191,7 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 	cfg.Repo = "/src/app"
 	cfg.Repos = map[string]string{"svc": "/src/svc"}
 
-	impl := Bead{
+	impl := Task{
 		ID:          "task-impl",
 		Title:       "Add rate limiter middleware",
 		Status:      StatusInProgress,
@@ -210,7 +210,7 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 	// Newly spawned reviewer has no running agent yet, so tell fails and dispatch runs.
 	f.tellErr["rev-1"] = errors.New("rev-1 has no worker running")
 
-	// Round 1 request with --spawn creates a worktree-free sibling reviewer bead (never parented under impl).
+	// Round 1 request with --spawn creates a worktree-free sibling reviewer task (never parented under impl).
 	res1, err := requestReview(cfg, f.env(), "task-impl", ReviewRequestOpts{
 		SpawnReviewer: true,
 		MaxRounds:     2,
@@ -219,22 +219,22 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("round 1 requestReview: %v", err)
 	}
-	if res1.Deduplicated || res1.SpawnedBead != "rev-1" || res1.State.CurrentRound != 1 || res1.State.State != reviewStatePending {
+	if res1.Deduplicated || res1.SpawnedTask != "rev-1" || res1.State.CurrentRound != 1 || res1.State.State != reviewStatePending {
 		t.Fatalf("unexpected round 1 result: %+v", res1)
 	}
 	if len(f.created) != 1 {
-		t.Fatalf("expected 1 created reviewer bead, got %d", len(f.created))
+		t.Fatalf("expected 1 created reviewer task, got %d", len(f.created))
 	}
 	if f.created[0].Parent != "epic-1" {
-		t.Errorf("reviewer bead parent = %q, want sibling parent epic-1 (never task-impl)", f.created[0].Parent)
+		t.Errorf("reviewer task parent = %q, want sibling parent epic-1 (never task-impl)", f.created[0].Parent)
 	}
 	if !strings.Contains(strings.Join(f.created[0].Labels, ","), "role:reviewer") || !strings.Contains(strings.Join(f.created[0].Labels, ","), "repo:svc") {
-		t.Errorf("reviewer bead labels = %v, want role:reviewer and repo:svc", f.created[0].Labels)
+		t.Errorf("reviewer task labels = %v, want role:reviewer and repo:svc", f.created[0].Labels)
 	}
 	if !strings.Contains(res1.Prompt, "Enforces burst limit") || !strings.Contains(res1.Prompt, "quartermaster review verdict task-impl --head "+testHeadSHA1) {
 		t.Errorf("round 1 prompt missing acceptance criteria or verdict command:\n%s", res1.Prompt)
 	}
-	if len(f.dispatches) != 1 || f.dispatches[0].Bead != "rev-1" {
+	if len(f.dispatches) != 1 || f.dispatches[0].Task != "rev-1" {
 		t.Fatalf("expected reviewer dispatch for rev-1, got %+v", f.dispatches)
 	}
 
@@ -284,7 +284,7 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 	if v1.Escalated || !v1.Routed || v1.State.State != reviewStateChanges {
 		t.Fatalf("unexpected round 1 verdict result: %+v", v1)
 	}
-	if len(f.tells) != 1 || f.tells[0].Bead != "task-impl" ||
+	if len(f.tells) != 1 || f.tells[0].Task != "task-impl" ||
 		!strings.Contains(f.tells[0].Text, "limiter.go:42: unsynchronized bucket map write — panics under concurrent requests") ||
 		!strings.Contains(f.tells[0].Text, "round 2/2") {
 		t.Fatalf("unexpected implementer tell feedback: %+v", f.tells)
@@ -305,10 +305,10 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("round 2 requestReview: %v", err)
 	}
-	if res2.State.CurrentRound != 2 || res2.State.State != reviewStatePending || res2.State.ReviewerBead != "rev-1" {
+	if res2.State.CurrentRound != 2 || res2.State.State != reviewStatePending || res2.State.ReviewerTask != "rev-1" {
 		t.Fatalf("unexpected round 2 state: %+v", res2)
 	}
-	if len(f.tells) != 2 || f.tells[1].Bead != "rev-1" || !strings.Contains(f.tells[1].Text, "Prior round 1/2") {
+	if len(f.tells) != 2 || f.tells[1].Task != "rev-1" || !strings.Contains(f.tells[1].Text, "Prior round 1/2") {
 		t.Fatalf("round 2 should tell existing reviewer rev-1 with prior findings: %+v", f.tells)
 	}
 
@@ -329,15 +329,15 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 		t.Fatalf("round 2 cap should escalate without routing: %+v", v2)
 	}
 	if f.statuses["task-impl"] != StatusNeedsMe {
-		t.Fatalf("bead status = %q, want needs_me", f.statuses["task-impl"])
+		t.Fatalf("task status = %q, want needs_me", f.statuses["task-impl"])
 	}
 	if len(f.tells) != 2 {
 		t.Fatalf("escalation must not tell implementer (got %d tells)", len(f.tells))
 	}
 	// Structured QUESTION/OPTIONS/CLASS note must be parseable for approval taps.
-	q, ok := parseNeedsMeQuestion(f.beads["task-impl"].Notes)
+	q, ok := parseNeedsMeQuestion(f.tasks["task-impl"].Notes)
 	if !ok || q.ClassN != 3 || q.recommendation() == nil || *q.recommendation() != 1 {
-		t.Fatalf("escalation note should produce parseable QUESTION/OPTIONS/CLASS(3) rec=1: ok=%v q=%+v\nnotes:\n%s", ok, q, f.beads["task-impl"].Notes)
+		t.Fatalf("escalation note should produce parseable QUESTION/OPTIONS/CLASS(3) rec=1: ok=%v q=%+v\nnotes:\n%s", ok, q, f.tasks["task-impl"].Notes)
 	}
 
 	// Further requests while escalated fail closed; automated callers cannot --reset.
@@ -349,7 +349,7 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 	}
 
 	// TJ can explicitly --reset --by TJ and pass on head SHA3.
-	f.beads["task-impl"] = func() Bead { b := f.beads["task-impl"]; b.Status = StatusInProgress; return b }()
+	f.tasks["task-impl"] = func() Task { b := f.tasks["task-impl"]; b.Status = StatusInProgress; return b }()
 	res3, err := requestReview(cfg, f.env(), "task-impl", ReviewRequestOpts{HeadSHA: testHeadSHA3, Reset: true, By: "TJ"})
 	if err != nil || res3.State.CurrentRound != 1 || res3.State.State != reviewStatePending {
 		t.Fatalf("TJ reset failed: res=%+v err=%v", res3, err)
@@ -363,16 +363,16 @@ func TestReviewPingPongLifecycleHeadDedupAndEscalation(t *testing.T) {
 		t.Fatalf("round 3 can_merge failed: res=%+v err=%v", v3, err)
 	}
 	// Passing verdict must auto-close and resolve the spawned sibling reviewer,
-	// while leaving the implementer bead untouched.
+	// while leaving the implementer task untouched.
 	if !slices.Equal(v3.ReviewerClosed, []string{"rev-1"}) || !slices.Equal(v3.ReviewerResolved, []string{"rev-1"}) {
 		t.Fatalf("expected rev-1 closed & resolved on can_merge, got closed=%v resolved=%v cleanup=%q",
 			v3.ReviewerClosed, v3.ReviewerResolved, v3.ReviewerCleanup)
 	}
-	if f.beads["rev-1"].Status != StatusClosed || !strings.Contains(f.beads["rev-1"].CloseReason, "All blockers resolved and race tests pass") {
-		t.Fatalf("rev-1 should be closed with verdict summary, got status=%q reason=%q", f.beads["rev-1"].Status, f.beads["rev-1"].CloseReason)
+	if f.tasks["rev-1"].Status != StatusClosed || !strings.Contains(f.tasks["rev-1"].CloseReason, "All blockers resolved and race tests pass") {
+		t.Fatalf("rev-1 should be closed with verdict summary, got status=%q reason=%q", f.tasks["rev-1"].Status, f.tasks["rev-1"].CloseReason)
 	}
-	if f.beads["task-impl"].Status != StatusInProgress {
-		t.Fatalf("implementer bead must never be closed by reviewer cleanup, got status=%q", f.beads["task-impl"].Status)
+	if f.tasks["task-impl"].Status != StatusInProgress {
+		t.Fatalf("implementer task must never be closed by reviewer cleanup, got status=%q", f.tasks["task-impl"].Status)
 	}
 
 	// Repeating request on already-passed head deduplicates cleanly.
@@ -387,18 +387,18 @@ func TestReviewLoopTickerNewHeadTriggerAndTellFailureFallback(t *testing.T) {
 	cfg := strictGateConfig()
 	now := time.Date(2026, 11, 26, 15, 0, 0, 0, time.UTC)
 
-	impl := Bead{ID: "task-pp", Title: "Refactor cache", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+	impl := Task{ID: "task-pp", Title: "Refactor cache", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 	f := newFakeReviewEnv(impl)
 	f.tellErr["task-pp"] = errors.New("task-pp has no worker running")
 
-	// Ticker detects first clean head on review:required bead -> emits exactly one review_needed event.
+	// Ticker detects first clean head on review:required task -> emits exactly one review_needed event.
 	curHead := testHeadSHA1
 	var tickerEvents []Event
 	trigEnv := reviewLoopTriggerEnv{
 		resolveHead: func(th Thread) (string, bool) { return curHead, true },
 		event:       func(e Event) error { tickerEvents = append(tickerEvents, e); return nil },
 	}
-	threads := []Thread{{Bead: impl, Agent: &Agent{Name: "task-pp", Status: "idle"}}}
+	threads := []Thread{{Task: impl, Agent: &Agent{Name: "task-pp", Status: "idle"}}}
 	checkReviewLoopsPass(cfg, trigEnv, threads, now)
 	checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(time.Minute))
 	if len(tickerEvents) != 1 || tickerEvents[0].Kind != EventReviewNeeded || tickerEvents[0].Clears.Key != testHeadSHA1 {
@@ -445,7 +445,7 @@ func TestReviewLoopTickerNewHeadTriggerAndTellFailureFallback(t *testing.T) {
 func TestReviewCLIAndContextRendering(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
-	impl := Bead{ID: "task-cli", Title: "Add metrics exporter", Status: StatusInProgress}
+	impl := Task{ID: "task-cli", Title: "Add metrics exporter", Status: StatusInProgress}
 	f := newFakeReviewEnv(impl)
 
 	// Request via CLI (--json).
@@ -469,7 +469,7 @@ func TestReviewCLIAndContextRendering(t *testing.T) {
 		t.Fatalf("unexpected verdict JSON: %v\n%s", err, buf.String())
 	}
 
-	// Status CLI (single bead + list).
+	// Status CLI (single task + list).
 	buf.Reset()
 	if err := reviewCmd(cfg, f.env(), []string{"status", "task-cli"}, strings.NewReader(""), &buf); err != nil {
 		t.Fatalf("reviewCmd status: %v", err)
@@ -480,7 +480,7 @@ func TestReviewCLIAndContextRendering(t *testing.T) {
 
 	// Context rendering surfaces review_loop in both text and JSON.
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	threads := []Thread{{Bead: impl, Agent: &Agent{Name: "task-cli", Kind: "pi", Status: "idle"}}}
+	threads := []Thread{{Task: impl, Agent: &Agent{Name: "task-cli", Kind: "pi", Status: "idle"}}}
 	txt := renderContext(cfg, threads, nil, nil, nil, TickerState{}, nil, now)
 	if !strings.Contains(txt, "review: round 1/3 changes_requested @1111111") {
 		t.Errorf("context text missing review loop line:\n%s", txt)
@@ -491,7 +491,7 @@ func TestReviewCLIAndContextRendering(t *testing.T) {
 	}
 	var doc struct {
 		Threads []struct {
-			Bead       string `json:"bead"`
+			Task       string `json:"bead"` // compat: phase B (#434)
 			ReviewLoop string `json:"review_loop"`
 		} `json:"threads"`
 	}
@@ -518,7 +518,7 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 			"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
 		}
 
-		impl := Bead{ID: "task-sec", Title: "Add OIDC token check", Status: StatusInProgress, Priority: 2, Parent: "epic-sec"}
+		impl := Task{ID: "task-sec", Title: "Add OIDC token check", Status: StatusInProgress, Priority: 2, Parent: "epic-sec"}
 		f := newFakeReviewEnv(impl)
 		f.changedFiles[testHeadSHA1] = []string{"pkg/auth/oidc.go", "pkg/http/server.go"}
 		f.tellErr["rev-1"] = errors.New("not running")
@@ -538,7 +538,7 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 			t.Fatalf("MatchedSecurityPaths = %v, want [pkg/auth/oidc.go]", res.MatchedSecurityPaths)
 		}
 		if len(f.created) != 1 || !slices.Contains(f.created[0].Labels, "role:security-review") {
-			t.Fatalf("created bead labels = %+v, want role:security-review", f.created)
+			t.Fatalf("created task labels = %+v, want role:security-review", f.created)
 		}
 		if len(f.dispatches) != 1 || f.dispatches[0].Role != "security-review" {
 			t.Fatalf("dispatches = %+v, want role=security-review", f.dispatches)
@@ -558,7 +558,7 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 		cfg.Review.SecurityPaths = secPatterns
 		// Intentionally omit cfg.Roles["security-review"].
 
-		impl := Bead{ID: "task-fallback", Title: "Update CI workflow", Status: StatusInProgress, Priority: 2}
+		impl := Task{ID: "task-fallback", Title: "Update CI workflow", Status: StatusInProgress, Priority: 2}
 		f := newFakeReviewEnv(impl)
 		f.changedFiles[testHeadSHA1] = []string{".github/workflows/ci.yml"}
 		f.tellErr["rev-1"] = errors.New("not running")
@@ -575,7 +575,7 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 			t.Fatalf("ReviewerRole = %q, want fallback %q", res.ReviewerRole, roleReviewer)
 		}
 		if len(f.created) != 1 || !slices.Contains(f.created[0].Labels, "role:reviewer") {
-			t.Fatalf("created bead labels = %+v, want role:reviewer", f.created)
+			t.Fatalf("created task labels = %+v, want role:reviewer", f.created)
 		}
 		if len(f.dispatches) != 1 || f.dispatches[0].Role != roleReviewer {
 			t.Fatalf("dispatches = %+v, want role=reviewer", f.dispatches)
@@ -592,7 +592,7 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 			"custom-sec": {Worktree: &noWorktree, Brief: roleReviewer},
 		}
 
-		impl := Bead{ID: "task-normal", Title: "Tune cache size", Status: StatusInProgress, Priority: 2}
+		impl := Task{ID: "task-normal", Title: "Tune cache size", Status: StatusInProgress, Priority: 2}
 		f := newFakeReviewEnv(impl)
 		f.changedFiles[testHeadSHA1] = []string{"pkg/cache/lru.go", "pkg/authz/helper.go"}
 		f.tellErr["rev-1"] = errors.New("not running")
@@ -622,7 +622,7 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 			"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
 		}
 
-		impl := Bead{ID: "task-esc", Title: "Add tenant filter", Status: StatusInProgress, Priority: 2}
+		impl := Task{ID: "task-esc", Title: "Add tenant filter", Status: StatusInProgress, Priority: 2}
 		f := newFakeReviewEnv(impl)
 		f.changedFiles[testHeadSHA1] = []string{"pkg/query/filter.go"}
 		f.changedFiles[testHeadSHA2] = []string{"pkg/query/filter.go", "db/migrations/002_tenant.sql"}
@@ -630,7 +630,7 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 		f.tellErr["rev-2"] = errors.New("not running")
 
 		r1, err := requestReview(cfg, f.env(), "task-esc", ReviewRequestOpts{HeadSHA: testHeadSHA1, SpawnReviewer: true})
-		if err != nil || r1.SpawnedBead != "rev-1" || r1.ReviewerRole != roleReviewer {
+		if err != nil || r1.SpawnedTask != "rev-1" || r1.ReviewerRole != roleReviewer {
 			t.Fatalf("round 1 unexpected: res=%+v err=%v", r1, err)
 		}
 		if _, err := recordReviewVerdict(f.env(), "task-esc", ReviewVerdictInput{
@@ -644,7 +644,7 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 
 		// Round 2 touches migrations/** -> spawns a fresh role:security-review sibling instead of reusing plain rev-1.
 		r2, err := requestReview(cfg, f.env(), "task-esc", ReviewRequestOpts{HeadSHA: testHeadSHA2, SpawnReviewer: true})
-		if err != nil || r2.SpawnedBead != "rev-2" || r2.ReviewerRole != "security-review" {
+		if err != nil || r2.SpawnedTask != "rev-2" || r2.ReviewerRole != "security-review" {
 			t.Fatalf("round 2 should escalate to security-review rev-2: res=%+v err=%v", r2, err)
 		}
 
@@ -659,8 +659,8 @@ func TestReviewRiskPathSecurityRoleSelectionAndFallback(t *testing.T) {
 		if !slices.Equal(v2.ReviewerClosed, []string{"rev-1", "rev-2"}) || !slices.Equal(v2.ReviewerResolved, []string{"rev-1", "rev-2"}) {
 			t.Fatalf("expected both rev-1 and rev-2 cleaned up, got closed=%v resolved=%v", v2.ReviewerClosed, v2.ReviewerResolved)
 		}
-		if f.beads["task-esc"].Status != StatusInProgress {
-			t.Fatalf("implementer status = %q, want in_progress", f.beads["task-esc"].Status)
+		if f.tasks["task-esc"].Status != StatusInProgress {
+			t.Fatalf("implementer status = %q, want in_progress", f.tasks["task-esc"].Status)
 		}
 	})
 }
@@ -731,12 +731,12 @@ func TestReviewGitChangedFilesAndCommitsAheadIntegration(t *testing.T) {
 		"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
 	}
 
-	impl := Bead{ID: "task-git", Title: "Verify tokens", Status: StatusInProgress, Priority: 2}
+	impl := Task{ID: "task-git", Title: "Verify tokens", Status: StatusInProgress, Priority: 2}
 	f := newFakeReviewEnv(impl)
 	f.headInfo["task-git"] = reviewHeadInfo{HeadSHA: headSHA, Workdir: repo, Branch: "topic/auth-update"}
 	f.tellErr["rev-1"] = errors.New("not running")
 	env := f.env()
-	env.changedFiles = func(b Bead, info reviewHeadInfo) ([]string, error) {
+	env.changedFiles = func(b Task, info reviewHeadInfo) ([]string, error) {
 		return liveChangedFiles(cfg, b, info)
 	}
 
@@ -758,10 +758,10 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 		cfg.Autonomy.Level = 5
 		cfg.Autonomy.Max = 7
 
-		impl := Bead{ID: "task-auto", Title: "Add parser", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		impl := Task{ID: "task-auto", Title: "Add parser", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		f := newFakeReviewEnv(impl)
 		f.tellErr["rev-1"] = errors.New("not running")
-		f.enforceFn = func(b Bead, action, by string) (string, error) {
+		f.enforceFn = func(b Task, action, by string) (string, error) {
 			return cfg.enforce(b, action, by)
 		}
 
@@ -769,7 +769,7 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 		var tickerEvents []Event
 		trigEnv := reviewLoopTriggerEnv{
 			resolveHead: func(th Thread) (string, bool) { return curHead, true },
-			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+			autoRequest: func(b Task, headSHA, prURL string) (ReviewRequestResult, error) {
 				return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{
 					HeadSHA:       headSHA,
 					PRURL:         prURL,
@@ -780,7 +780,7 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 			event: func(e Event) error { tickerEvents = append(tickerEvents, e); return nil },
 		}
 
-		threads := []Thread{{Bead: impl, Agent: &Agent{Name: "task-auto", Status: "idle"}}}
+		threads := []Thread{{Task: impl, Agent: &Agent{Name: "task-auto", Status: "idle"}}}
 		lines1 := checkReviewLoopsPass(cfg, trigEnv, threads, now)
 		if len(lines1) != 1 || !strings.Contains(lines1[0], "auto-triggered:") {
 			t.Fatalf("expected auto-triggered line on round 1, got %v", lines1)
@@ -827,16 +827,16 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 		cfg.Autonomy.Level = 5
 		cfg.Autonomy.Max = 7
 
-		lowBead := Bead{ID: "task-low", Title: "Low autonomy bead", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
-		f := newFakeReviewEnv(lowBead)
-		f.enforceFn = func(b Bead, action, by string) (string, error) {
+		lowTask := Task{ID: "task-low", Title: "Low autonomy task", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
+		f := newFakeReviewEnv(lowTask)
+		f.enforceFn = func(b Task, action, by string) (string, error) {
 			return cfg.enforce(b, action, by)
 		}
 
 		var tickerEvents []Event
 		trigEnv := reviewLoopTriggerEnv{
 			resolveHead: func(th Thread) (string, bool) { return testHeadSHA1, true },
-			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+			autoRequest: func(b Task, headSHA, prURL string) (ReviewRequestResult, error) {
 				return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{
 					HeadSHA:       headSHA,
 					PRURL:         prURL,
@@ -846,27 +846,27 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 			},
 			event: func(e Event) error { tickerEvents = append(tickerEvents, e); return nil },
 		}
-		threads := []Thread{{Bead: lowBead, Agent: &Agent{Name: "task-low", Status: "idle"}}}
+		threads := []Thread{{Task: lowTask, Agent: &Agent{Name: "task-low", Status: "idle"}}}
 		checkReviewLoopsPass(cfg, trigEnv, threads, now)
 		checkReviewLoopsPass(cfg, trigEnv, threads, now.Add(time.Minute))
 		if len(f.created) != 0 || len(f.dispatches) != 0 {
-			t.Fatalf("autonomy:2 bead must not spawn reviewer, got created=%d dispatches=%d", len(f.created), len(f.dispatches))
+			t.Fatalf("autonomy:2 task must not spawn reviewer, got created=%d dispatches=%d", len(f.created), len(f.dispatches))
 		}
 		if len(tickerEvents) != 1 || tickerEvents[0].Kind != EventReviewNeeded || !strings.Contains(tickerEvents[0].Summary, "auto-trigger skipped") {
 			t.Fatalf("expected 1 fallback review_needed event with skip reason, got %+v", tickerEvents)
 		}
 
-		// Exhaust global dispatch budget and verify L5 bead also fails closed without spawning.
+		// Exhaust global dispatch budget and verify L5 task also fails closed without spawning.
 		cfg.Autonomy.Budget.Dispatches = 1
-		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalCheck, Bead: "other", Class: 3, Action: "dispatch", Pass: true}); err != nil {
+		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalCheck, Task: "other", Class: 3, Action: "dispatch", Pass: true}); err != nil {
 			t.Fatal(err)
 		}
-		budgetBead := Bead{ID: "task-budget", Title: "Budgeted bead", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
-		f.beads[budgetBead.ID] = budgetBead
-		threads2 := []Thread{{Bead: budgetBead, Agent: &Agent{Name: "task-budget", Status: "idle"}}}
+		budgetTask := Task{ID: "task-budget", Title: "Budgeted task", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		f.tasks[budgetTask.ID] = budgetTask
+		threads2 := []Thread{{Task: budgetTask, Agent: &Agent{Name: "task-budget", Status: "idle"}}}
 		checkReviewLoopsPass(cfg, trigEnv, threads2, now.Add(2*time.Minute))
 		if len(f.created) != 0 || len(f.dispatches) != 0 {
-			t.Fatalf("budget-exhausted bead must not spawn reviewer, got created=%d", len(f.created))
+			t.Fatalf("budget-exhausted task must not spawn reviewer, got created=%d", len(f.created))
 		}
 		if len(tickerEvents) != 2 || !strings.Contains(tickerEvents[1].Summary, "budget:") {
 			t.Fatalf("expected budget fallback review_needed event, got %+v", tickerEvents)
@@ -879,18 +879,18 @@ func TestReviewAutoTriggerOnTickerAndFallbackGates(t *testing.T) {
 		cfg := strictGateConfig()
 		cfg.Review.AutoTrigger = &off
 
-		impl := Bead{ID: "task-off", Title: "Manual review only", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		impl := Task{ID: "task-off", Title: "Manual review only", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		autoCalls := 0
 		var events []Event
 		trigEnv := reviewLoopTriggerEnv{
 			resolveHead: func(th Thread) (string, bool) { return testHeadSHA1, true },
-			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+			autoRequest: func(b Task, headSHA, prURL string) (ReviewRequestResult, error) {
 				autoCalls++
 				return ReviewRequestResult{}, nil
 			},
 			event: func(e Event) error { events = append(events, e); return nil },
 		}
-		checkReviewLoopsPass(cfg, trigEnv, []Thread{{Bead: impl}}, now)
+		checkReviewLoopsPass(cfg, trigEnv, []Thread{{Task: impl}}, now)
 		if autoCalls != 0 || len(events) != 1 || events[0].Kind != EventReviewNeeded {
 			t.Fatalf("auto_trigger=false should emit review_needed without autoRequest: calls=%d events=%+v", autoCalls, events)
 		}
@@ -901,11 +901,11 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 	t.Run("manual non-spawned reviewer is not auto-closed", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := strictGateConfig()
-		impl := Bead{ID: "task-m", Title: "Manual reviewer test", Status: StatusInProgress}
-		manualRev := Bead{ID: "rev-manual", Title: "Human-managed reviewer", Status: StatusInProgress, Labels: []string{"role:reviewer"}}
+		impl := Task{ID: "task-m", Title: "Manual reviewer test", Status: StatusInProgress}
+		manualRev := Task{ID: "rev-manual", Title: "Human-managed reviewer", Status: StatusInProgress, Labels: []string{"role:reviewer"}}
 		f := newFakeReviewEnv(impl, manualRev)
 
-		if _, err := requestReview(cfg, f.env(), "task-m", ReviewRequestOpts{HeadSHA: testHeadSHA1, ReviewerBead: "rev-manual"}); err != nil {
+		if _, err := requestReview(cfg, f.env(), "task-m", ReviewRequestOpts{HeadSHA: testHeadSHA1, ReviewerTask: "rev-manual"}); err != nil {
 			t.Fatalf("requestReview: %v", err)
 		}
 		res, err := recordReviewVerdict(f.env(), "task-m", ReviewVerdictInput{
@@ -921,16 +921,16 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 		}
 	})
 
-	t.Run("never closes or resolves implementer bead even on corrupted state", func(t *testing.T) {
+	t.Run("never closes or resolves implementer task even on corrupted state", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		impl := Bead{ID: "task-safe", Title: "Must stay open", Status: StatusInProgress}
-		otherImpl := Bead{ID: "task-other-impl", Title: "Another implementer", Status: StatusInProgress}
+		impl := Task{ID: "task-safe", Title: "Must stay open", Status: StatusInProgress}
+		otherImpl := Task{ID: "task-other-impl", Title: "Another implementer", Status: StatusInProgress}
 		f := newFakeReviewEnv(impl, otherImpl)
 
 		if err := saveReviewLoop(ReviewLoopState{
 			Version:          reviewLoopSchemaVersion,
-			Bead:             "task-safe",
-			ReviewerBead:     "task-safe",
+			Task:             "task-safe",
+			ReviewerTask:     "task-safe",
 			ReviewerSpawned:  true,
 			SpawnedReviewers: []string{"task-safe", "task-other-impl"},
 			MaxRounds:        2,
@@ -951,17 +951,17 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 			t.Fatalf("recordReviewVerdict: %v", err)
 		}
 		if len(f.closed) != 0 || len(f.resolved) != 0 || len(res.ReviewerClosed) != 0 {
-			t.Fatalf("must never close or resolve implementer beads: closed=%v resolved=%v", f.closed, f.resolved)
+			t.Fatalf("must never close or resolve implementer tasks: closed=%v resolved=%v", f.closed, f.resolved)
 		}
-		if f.beads["task-safe"].Status != StatusInProgress || f.beads["task-other-impl"].Status != StatusInProgress {
-			t.Fatalf("implementer statuses modified: %+v", f.beads)
+		if f.tasks["task-safe"].Status != StatusInProgress || f.tasks["task-other-impl"].Status != StatusInProgress {
+			t.Fatalf("implementer statuses modified: %+v", f.tasks)
 		}
 	})
 
 	t.Run("defers resolve when reviewer agent is still working and finishes on next ticker pass", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := strictGateConfig()
-		impl := Bead{ID: "task-def", Title: "Deferred resolve", Status: StatusInProgress}
+		impl := Task{ID: "task-def", Title: "Deferred resolve", Status: StatusInProgress}
 		f := newFakeReviewEnv(impl)
 		f.tellErr["rev-1"] = errors.New("not running")
 
@@ -982,11 +982,11 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 		if !slices.Equal(res.ReviewerClosed, []string{"rev-1"}) || len(res.ReviewerResolved) != 0 {
 			t.Fatalf("expected rev-1 closed and resolve deferred: closed=%v resolved=%v", res.ReviewerClosed, res.ReviewerResolved)
 		}
-		if !slices.Equal(res.State.PendingResolveBeads, []string{"rev-1"}) {
-			t.Fatalf("PendingResolveBeads = %v, want [rev-1]", res.State.PendingResolveBeads)
+		if !slices.Equal(res.State.PendingResolveTasks, []string{"rev-1"}) {
+			t.Fatalf("PendingResolveTasks = %v, want [rev-1]", res.State.PendingResolveTasks)
 		}
 
-		// Reviewer finishes its turn -> next ticker pass resolves rev-1 and clears PendingResolveBeads.
+		// Reviewer finishes its turn -> next ticker pass resolves rev-1 and clears PendingResolveTasks.
 		delete(f.resolveErr, "rev-1")
 		trigEnv := reviewLoopTriggerEnv{
 			show:            f.env().show,
@@ -1000,27 +1000,27 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 			t.Fatalf("resolved = %v, want [rev-1]", f.resolved)
 		}
 		st, ok, err := loadReviewLoop("task-def")
-		if err != nil || !ok || len(st.PendingResolveBeads) != 0 {
-			t.Fatalf("PendingResolveBeads should be empty after deferred resolve: ok=%v err=%v pending=%v", ok, err, st.PendingResolveBeads)
+		if err != nil || !ok || len(st.PendingResolveTasks) != 0 {
+			t.Fatalf("PendingResolveTasks should be empty after deferred resolve: ok=%v err=%v pending=%v", ok, err, st.PendingResolveTasks)
 		}
 	})
 
-	t.Run("skips cleanup when reviewer bead is below class 3 without failing verdict", func(t *testing.T) {
+	t.Run("skips cleanup when reviewer task is below class 3 without failing verdict", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := strictGateConfig()
 		cfg.Autonomy.Level = 5
-		impl := Bead{ID: "task-lowrev", Title: "Low autonomy reviewer cleanup", Status: StatusInProgress}
+		impl := Task{ID: "task-lowrev", Title: "Low autonomy reviewer cleanup", Status: StatusInProgress}
 		f := newFakeReviewEnv(impl)
 		f.tellErr["rev-1"] = errors.New("not running")
 
 		if _, err := requestReview(cfg, f.env(), "task-lowrev", ReviewRequestOpts{HeadSHA: testHeadSHA1, SpawnReviewer: true}); err != nil {
 			t.Fatalf("requestReview: %v", err)
 		}
-		// Lower spawned reviewer bead to autonomy:2 before verdict.
-		rb := f.beads["rev-1"]
+		// Lower spawned reviewer task to autonomy:2 before verdict.
+		rb := f.tasks["rev-1"]
 		rb.Labels = append(rb.Labels, "autonomy:2")
-		f.beads["rev-1"] = rb
-		f.enforceFn = func(b Bead, action, by string) (string, error) {
+		f.tasks["rev-1"] = rb
+		f.enforceFn = func(b Task, action, by string) (string, error) {
 			return cfg.enforce(b, action, by)
 		}
 
@@ -1035,22 +1035,22 @@ func TestReviewCanMergeCleanupGuardsAndDeferredResolve(t *testing.T) {
 		if len(res.ReviewerClosed) != 0 || len(res.ReviewerResolved) != 0 || !strings.Contains(res.ReviewerCleanup, "cleanup skipped") {
 			t.Fatalf("expected cleanup skipped below class 3, got res=%+v", res)
 		}
-		if f.beads["rev-1"].Status == StatusClosed {
+		if f.tasks["rev-1"].Status == StatusClosed {
 			t.Fatal("rev-1 at autonomy:2 should remain open")
 		}
 	})
 
-	t.Run("liveReviewLoopEnv enforces class 3 for active review:required bead at L4 without next", func(t *testing.T) {
+	t.Run("liveReviewLoopEnv enforces class 3 for active review:required task at L4 without next", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := strictGateConfig()
 		cfg.Autonomy.Level = 4
-		impl := Bead{ID: "task-l4-rev", Title: "Active impl without next", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		impl := Task{ID: "task-l4-rev", Title: "Active impl without next", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		liveEnv := liveReviewLoopEnv(cfg, Herdr{})
 		prefix, err := liveEnv.enforce(impl, "dispatch", "ticker")
 		if err != nil || prefix != "AUTO: [ticker L4 C3]" {
 			t.Fatalf("liveReviewLoopEnv enforce(dispatch) at L4 = %q, %v; want AUTO: [ticker L4 C3]", prefix, err)
 		}
-		lowImpl := Bead{ID: "task-l2-rev", Title: "Supervised impl", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
+		lowImpl := Task{ID: "task-l2-rev", Title: "Supervised impl", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, "autonomy:2"}}
 		if _, err := liveEnv.enforce(lowImpl, "dispatch", "ticker"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 3") {
 			t.Fatalf("liveReviewLoopEnv enforce(dispatch) at L2 = %v, want class 3 errNotAutonomous", err)
 		}
@@ -1061,7 +1061,7 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 	t.Run("default uncapped runs 4 distinct-head rounds without escalating, rejects duplicate heads, and never renders /0", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
-		impl := Bead{
+		impl := Task{
 			ID:          "task-uncap",
 			Title:       "Uncapped review loop",
 			Status:      StatusInProgress,
@@ -1147,7 +1147,7 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 			t.Fatalf("review status table: %v", err)
 		}
 		if strings.Contains(statusBuf.String(), "/0") || !strings.Contains(statusBuf.String(), "task-uncap") {
-			t.Fatalf("review status table rendered /0 or missed bead:\n%s", statusBuf.String())
+			t.Fatalf("review status table rendered /0 or missed task:\n%s", statusBuf.String())
 		}
 
 		// Ticker detects 4th head and formats round 4 cleanly without hitting a cap.
@@ -1159,7 +1159,7 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 		off := false
 		cfgNoAuto := cfg
 		cfgNoAuto.Review.AutoTrigger = &off
-		checkReviewLoopsPass(cfgNoAuto, trigEnv, []Thread{{Bead: impl, Agent: &Agent{Name: "task-uncap", Status: "idle"}}}, f.now.Add(time.Minute))
+		checkReviewLoopsPass(cfgNoAuto, trigEnv, []Thread{{Task: impl, Agent: &Agent{Name: "task-uncap", Status: "idle"}}}, f.now.Add(time.Minute))
 		if len(tickerEvents) != 1 || !strings.Contains(tickerEvents[0].Summary, "round 4 (reviewer rev-1)") || strings.Contains(tickerEvents[0].Summary, "/0") {
 			t.Fatalf("ticker round 4 event unexpected: %+v", tickerEvents)
 		}
@@ -1185,7 +1185,7 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 		}
 		for _, n := range f.notes {
 			if strings.Contains(n, "/0") {
-				t.Errorf("bead note rendered /0: %q", n)
+				t.Errorf("task note rendered /0: %q", n)
 			}
 		}
 		for _, tl := range f.tells {
@@ -1204,7 +1204,7 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
 		cfg.Review.MaxRounds = 2
-		impl := Bead{ID: "task-cfgcap", Title: "Config capped loop", Status: StatusInProgress}
+		impl := Task{ID: "task-cfgcap", Title: "Config capped loop", Status: StatusInProgress}
 		f := newFakeReviewEnv(impl)
 
 		// Omit --max-rounds: inherits [review] max_rounds = 2.
@@ -1246,9 +1246,9 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 		}
 
 		// Operator --reset without --max-rounds preserves cap 2; --reset with --max-rounds 0 uncaps it.
-		b := f.beads["task-cfgcap"]
+		b := f.tasks["task-cfgcap"]
 		b.Status = StatusInProgress
-		f.beads["task-cfgcap"] = b
+		f.tasks["task-cfgcap"] = b
 		resReset, err := requestReview(cfg, f.env(), "task-cfgcap", ReviewRequestOpts{HeadSHA: testHeadSHA3, Reset: true, MaxRounds: 0, MaxRoundsSet: true, By: "human"})
 		if err != nil || resReset.State.CurrentRound != 1 || resReset.State.MaxRounds != 0 || resReset.State.State != reviewStatePending {
 			t.Fatalf("operator --reset --max-rounds 0 failed: res=%+v err=%v", resReset, err)
@@ -1259,8 +1259,8 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
 		cfg.Review.MaxRounds = 2
-		impl := Bead{ID: "task-cli-cap", Title: "CLI flag precedence", Status: StatusInProgress}
-		implHigh := Bead{ID: "task-cli-high", Title: "High cap", Status: StatusInProgress}
+		impl := Task{ID: "task-cli-cap", Title: "CLI flag precedence", Status: StatusInProgress}
+		implHigh := Task{ID: "task-cli-high", Title: "High cap", Status: StatusInProgress}
 		f := newFakeReviewEnv(impl, implHigh)
 
 		// Negative --max-rounds rejected via CLI and direct API.
@@ -1272,7 +1272,7 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 			t.Fatalf("negative direct MaxRounds should fail, got %v", err)
 		}
 
-		// Explicit --max-rounds 0 overrides [review] max_rounds = 2 (both before and after positional bead ID).
+		// Explicit --max-rounds 0 overrides [review] max_rounds = 2 (both before and after positional task ID).
 		buf.Reset()
 		if err := reviewCmd(cfg, f.env(), []string{"request", "--max-rounds", "0", "task-cli-cap", "--head", testHeadSHA1, "--json"}, strings.NewReader(""), &buf); err != nil {
 			t.Fatalf("CLI --max-rounds 0 failed: %v", err)
@@ -1295,8 +1295,8 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 
 	t.Run("direct recordReviewVerdict without prior request respects uncapped default and config cap", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		implUncap := Bead{ID: "task-direct-uncap", Title: "Direct uncapped", Status: StatusInProgress}
-		implCap := Bead{ID: "task-direct-cap", Title: "Direct capped", Status: StatusInProgress}
+		implUncap := Task{ID: "task-direct-uncap", Title: "Direct uncapped", Status: StatusInProgress}
+		implCap := Task{ID: "task-direct-cap", Title: "Direct capped", Status: StatusInProgress}
 		f := newFakeReviewEnv(implUncap, implCap)
 
 		for i, sha := range []string{testHeadSHA1, testHeadSHA2, testHeadSHA3} {
@@ -1326,12 +1326,12 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 }
 
 func TestV2AuthC_ReviewLoopHelperOnlyViaApplyWait(t *testing.T) {
-	// 1. liveReviewLoopEnv.closeBead refuses unconditionally without ApplyWait (503).
+	// 1. liveReviewLoopEnv.closeTask refuses unconditionally without ApplyWait (503).
 	liveEnv := liveReviewLoopEnv(defaultConfig(), Herdr{})
-	errLive := liveEnv.closeBead("rev-helper-1", "done")
+	errLive := liveEnv.closeTask("rev-helper-1", "done")
 	var perrLive *protocol.ProtocolError
 	if !errors.As(errLive, &perrLive) || perrLive.Code != protocol.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
-		t.Fatalf("liveReviewLoopEnv.closeBead without ApplyWait must refuse 503, got %v", errLive)
+		t.Fatalf("liveReviewLoopEnv.closeTask without ApplyWait must refuse 503, got %v", errLive)
 	}
 }
 
@@ -1349,7 +1349,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 			"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
 		}
 
-		impl := Bead{ID: "task-routine", Title: "Polish cache metrics", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		impl := Task{ID: "task-routine", Title: "Polish cache metrics", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		f := newFakeReviewEnv(impl)
 		f.changedFiles[testHeadSHA1] = []string{"pkg/cache/metrics.go"}
 		f.tellErr["rev-1"] = errors.New("not running")
@@ -1363,7 +1363,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 				diffCalls++
 				return []string{"pkg/cache/metrics.go"}, nil
 			},
-			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+			autoRequest: func(b Task, headSHA, prURL string) (ReviewRequestResult, error) {
 				autoCalls++
 				return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{HeadSHA: headSHA, PRURL: prURL, SpawnReviewer: true, By: "ticker"})
 			},
@@ -1379,7 +1379,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 				{Name: "PR Review", Status: "IN_PROGRESS"},
 			},
 		}
-		threads := []Thread{{Bead: impl, PR: pr, Agent: &Agent{Name: "task-routine", Status: "idle"}}}
+		threads := []Thread{{Task: impl, PR: pr, Agent: &Agent{Name: "task-routine", Status: "idle"}}}
 
 		// Tick 1: pending automated review check defers without spawning or emitting review_needed.
 		lines1 := checkReviewLoopsPass(cfg, trigEnv, threads, now)
@@ -1442,14 +1442,14 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 				t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 				cfg := strictGateConfig()
 				cfg.Autonomy.Level = 5
-				impl := Bead{ID: "task-fall", Title: "Routine PR", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+				impl := Task{ID: "task-fall", Title: "Routine PR", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 				f := newFakeReviewEnv(impl)
 				f.tellErr["rev-1"] = errors.New("not running")
 
 				autoCalls := 0
 				trigEnv := reviewLoopTriggerEnv{
 					resolveHead: resolveOpenPRReviewHead,
-					autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+					autoRequest: func(b Task, headSHA, prURL string) (ReviewRequestResult, error) {
 						autoCalls++
 						return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{HeadSHA: headSHA, PRURL: prURL, SpawnReviewer: true, By: "ticker"})
 					},
@@ -1460,7 +1460,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 					URL:     "https://github.com/example/repo/pull/102",
 					Checks:  []Check{{Name: "PR Review", Status: "IN_PROGRESS"}},
 				}
-				threads := []Thread{{Bead: impl, PR: pr, Agent: &Agent{Name: "task-fall", Status: "idle"}}}
+				threads := []Thread{{Task: impl, PR: pr, Agent: &Agent{Name: "task-fall", Status: "idle"}}}
 
 				checkReviewLoopsPass(cfg, trigEnv, threads, now)
 				if autoCalls != 0 {
@@ -1682,8 +1682,8 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 			"security-review": {Worktree: &noWorktree, Brief: roleReviewer},
 		}
 
-		implSec := Bead{ID: "task-sec-pr", Title: "Harden OIDC check", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
-		implFailClosed := Bead{ID: "task-fail-closed", Title: "Unknown diff PR", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		implSec := Task{ID: "task-sec-pr", Title: "Harden OIDC check", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		implFailClosed := Task{ID: "task-fail-closed", Title: "Unknown diff PR", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		f := newFakeReviewEnv(implSec, implFailClosed)
 		f.changedFiles[testHeadSHA1] = []string{"pkg/auth/oidc.go"}
 		f.tellErr["rev-1"] = errors.New("not running")
@@ -1711,19 +1711,19 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 		trigEnv := reviewLoopTriggerEnv{
 			resolveHead: resolveOpenPRReviewHead,
 			changedFiles: func(th Thread, headSHA string) ([]string, error) {
-				if th.Bead.ID == "task-fail-closed" {
+				if th.Task.ID == "task-fail-closed" {
 					return nil, errors.New("git diff unavailable")
 				}
 				return []string{"pkg/auth/oidc.go"}, nil
 			},
-			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+			autoRequest: func(b Task, headSHA, prURL string) (ReviewRequestResult, error) {
 				return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{HeadSHA: headSHA, PRURL: prURL, SpawnReviewer: true, By: "ticker"})
 			},
 		}
 
 		lines := checkReviewLoopsPass(cfg, trigEnv, []Thread{
-			{Bead: implSec, PR: prGate(testHeadSHA1), Agent: &Agent{Name: "task-sec-pr", Status: "idle"}},
-			{Bead: implFailClosed, PR: prGate(testHeadSHA2), Agent: &Agent{Name: "task-fail-closed", Status: "idle"}},
+			{Task: implSec, PR: prGate(testHeadSHA1), Agent: &Agent{Name: "task-sec-pr", Status: "idle"}},
+			{Task: implFailClosed, PR: prGate(testHeadSHA2), Agent: &Agent{Name: "task-fail-closed", Status: "idle"}},
 		}, now)
 		if len(lines) != 2 || !strings.Contains(lines[0], "auto-triggered:") || !strings.Contains(lines[1], "auto-triggered:") {
 			t.Fatalf("security_paths and fail-closed diff error must both trigger review: lines=%v", lines)
@@ -1734,7 +1734,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 		// Even when security-review role is unconfigured (fallback to reviewer), matched security paths stay visible.
 		cfgFallback := strictGateConfig()
 		cfgFallback.Review.SecurityPaths = secPatterns
-		implFB := Bead{ID: "task-sec-fb", Title: "Update migration", Status: StatusInProgress}
+		implFB := Task{ID: "task-sec-fb", Title: "Update migration", Status: StatusInProgress}
 		fFB := newFakeReviewEnv(implFB)
 		fFB.changedFiles[testHeadSHA3] = []string{"db/migrations/004_idx.sql"}
 		fFB.tellErr["rev-1"] = errors.New("not running")
@@ -1748,7 +1748,7 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := strictGateConfig()
 		cfg.Autonomy.Level = 5
-		impl := Bead{ID: "task-active-cr", Title: "Fix retry bug", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		impl := Task{ID: "task-active-cr", Title: "Fix retry bug", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		f := newFakeReviewEnv(impl)
 		f.tellErr["rev-1"] = errors.New("not running")
 
@@ -1773,11 +1773,11 @@ func TestReviewRoutinePRAutomatedGateSkipAndSecurityPathsEscalation(t *testing.T
 		}
 		trigEnv := reviewLoopTriggerEnv{
 			resolveHead: resolveOpenPRReviewHead,
-			autoRequest: func(b Bead, headSHA, prURL string) (ReviewRequestResult, error) {
+			autoRequest: func(b Task, headSHA, prURL string) (ReviewRequestResult, error) {
 				return requestReview(cfg, f.env(), b.ID, ReviewRequestOpts{HeadSHA: headSHA, PRURL: prURL, SpawnReviewer: true, By: "ticker"})
 			},
 		}
-		lines := checkReviewLoopsPass(cfg, trigEnv, []Thread{{Bead: impl, PR: pr, Agent: &Agent{Name: "task-active-cr", Status: "idle"}}}, now)
+		lines := checkReviewLoopsPass(cfg, trigEnv, []Thread{{Task: impl, PR: pr, Agent: &Agent{Name: "task-active-cr", Status: "idle"}}}, now)
 		if len(lines) != 1 || !strings.Contains(lines[0], "auto-triggered:") {
 			t.Fatalf("active changes_requested round 2 must not be skipped: lines=%v", lines)
 		}
@@ -1812,7 +1812,7 @@ func TestReviewActiveCycleDedupAndMidLoopCapSafety(t *testing.T) {
 	t.Run("rejects reverted cannot_merge head and deduplicates reverted can_merge head within active cycle", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
-		impl := Bead{ID: "task-dedup", Title: "Cycle head dedup", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		impl := Task{ID: "task-dedup", Title: "Cycle head dedup", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		f := newFakeReviewEnv(impl)
 
 		// Round 1 on sha1 -> cannot_merge; Round 2 on sha2 -> cannot_merge.
@@ -1849,7 +1849,7 @@ func TestReviewActiveCycleDedupAndMidLoopCapSafety(t *testing.T) {
 			resolveHead: func(th Thread) (string, bool) { return testHeadSHA1, true },
 			event:       func(e Event) error { tickerEvents = append(tickerEvents, e); return nil },
 		}
-		lines := checkReviewLoopsPass(cfg, trigEnv, []Thread{{Bead: impl}}, f.now.Add(time.Minute))
+		lines := checkReviewLoopsPass(cfg, trigEnv, []Thread{{Task: impl}}, f.now.Add(time.Minute))
 		if len(lines) != 0 || len(tickerEvents) != 0 {
 			t.Fatalf("ticker on already-reviewed active-cycle sha1 should no-op: lines=%v events=%+v", lines, tickerEvents)
 		}
@@ -1897,7 +1897,7 @@ func TestReviewActiveCycleDedupAndMidLoopCapSafety(t *testing.T) {
 	t.Run("superseded verdict-less head is never treated as pending when branch reverts to it", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
-		impl := Bead{ID: "task-superseded", Title: "Superseded unreviewed head", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
+		impl := Task{ID: "task-superseded", Title: "Superseded unreviewed head", Status: StatusInProgress, Labels: []string{reviewRequiredLabel}}
 		f := newFakeReviewEnv(impl)
 
 		// Round 1 starts on sha1 with no verdict recorded, then round 2 supersedes on sha2 and fails.
@@ -1926,7 +1926,7 @@ func TestReviewActiveCycleDedupAndMidLoopCapSafety(t *testing.T) {
 			resolveHead: func(th Thread) (string, bool) { return testHeadSHA1, true },
 			event:       func(e Event) error { events = append(events, e); return nil },
 		}
-		lines := checkReviewLoopsPass(cfgNoAuto, trigEnv, []Thread{{Bead: impl}}, f.now.Add(time.Minute))
+		lines := checkReviewLoopsPass(cfgNoAuto, trigEnv, []Thread{{Task: impl}}, f.now.Add(time.Minute))
 		if len(lines) != 1 || len(events) != 1 || events[0].Kind != EventReviewNeeded || events[0].Clears.Key != testHeadSHA1 {
 			t.Fatalf("reverted unreviewed sha1 must trigger review_needed: lines=%v events=%+v", lines, events)
 		}
@@ -1939,7 +1939,7 @@ func TestReviewActiveCycleDedupAndMidLoopCapSafety(t *testing.T) {
 	t.Run("automated callers cannot raise or uncap an active positive cap mid-loop, while tightening and operator overrides work", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := defaultConfig()
-		impl := Bead{ID: "task-cap-guard", Title: "Mid-loop cap guard", Status: StatusInProgress}
+		impl := Task{ID: "task-cap-guard", Title: "Mid-loop cap guard", Status: StatusInProgress}
 		f := newFakeReviewEnv(impl)
 
 		r1, err := requestReview(cfg, f.env(), "task-cap-guard", ReviewRequestOpts{HeadSHA: testHeadSHA1, MaxRounds: 3, MaxRoundsSet: true, By: "coordinator"})
@@ -1996,9 +1996,9 @@ func TestReviewActiveCycleDedupAndMidLoopCapSafety(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("round 2 escalate verdict: %v", err)
 		}
-		b := f.beads["task-cap-guard"]
+		b := f.tasks["task-cap-guard"]
 		b.Status = StatusInProgress
-		f.beads["task-cap-guard"] = b
+		f.tasks["task-cap-guard"] = b
 		rReset, err := requestReview(cfg, f.env(), "task-cap-guard", ReviewRequestOpts{HeadSHA: testHeadSHA3, Reset: true, MaxRounds: 4, MaxRoundsSet: true, By: "human"})
 		if err != nil || rReset.State.MaxRounds != 4 || rReset.State.CurrentRound != 1 {
 			t.Fatalf("operator reset with MaxRounds=4 failed: res=%+v err=%v", rReset, err)

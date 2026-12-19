@@ -46,23 +46,23 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 	r := e.runs
 
 	// Delegations: create, dedupe, conflict, transition-if, reply, amend, notified.
-	d1, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "dlg-key-1", Goal: "Implement store interfaces", Bead: "task-10", CreatedBy: "desk"}, now)
+	d1, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "dlg-key-1", Goal: "Implement store interfaces", Task: "task-10", CreatedBy: "desk"}, now)
 	if err != nil || d1.Deduped || d1.State != store.RunStateQueued || !store.DelegationIDRE.MatchString(d1.ID) ||
 		len(d1.Events) != 1 || d1.Key != "dlg-key-1" {
 		t.Fatalf("CreateDelegation 1: %+v, err=%v", d1, err)
 	}
-	d1Dup, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "dlg-key-1", Goal: "Implement store interfaces", Bead: "task-10", CreatedBy: "desk"}, now.Add(time.Second))
+	d1Dup, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "dlg-key-1", Goal: "Implement store interfaces", Task: "task-10", CreatedBy: "desk"}, now.Add(time.Second))
 	if err != nil || !d1Dup.Deduped || d1Dup.ID != d1.ID || !d1Dup.CreatedAt.Equal(now) {
 		t.Fatalf("CreateDelegation dedupe: %+v, err=%v", d1Dup, err)
 	}
-	if _, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "dlg-key-1", Goal: "Different goal", Bead: "task-10"}, now); !errors.Is(err, store.ErrKeyConflict) {
+	if _, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "dlg-key-1", Goal: "Different goal", Task: "task-10"}, now); !errors.Is(err, store.ErrKeyConflict) {
 		t.Fatalf("expected ErrKeyConflict on mismatched key reuse, got %v", err)
 	}
 	if _, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "../bad", Goal: "x"}, now); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("invalid key = %v, want ErrInvalidInput", err)
 	}
-	if _, err := r.CreateDelegation(ctx, store.DelegationRequest{Goal: "x", Bead: "no-such-task"}, now); !errors.Is(err, store.ErrTaskNotFound) {
-		t.Fatalf("unknown bead = %v, want ErrTaskNotFound", err)
+	if _, err := r.CreateDelegation(ctx, store.DelegationRequest{Goal: "x", Task: "no-such-task"}, now); !errors.Is(err, store.ErrTaskNotFound) {
+		t.Fatalf("unknown task = %v, want ErrTaskNotFound", err)
 	}
 	if got, err := r.GetDelegation(ctx, " "+d1.ID+" "); err != nil || got.ID != d1.ID || got.CreatedBy != "desk" {
 		t.Fatalf("GetDelegation: %+v err=%v", got, err)
@@ -89,7 +89,7 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 		t.Fatalf("ListDelegations active: %+v err=%v", active, err)
 	}
 	dDone, err := r.ReplyDelegation(ctx, d1.ID, store.DelegationReply{By: "coord", Result: &store.RunResult{
-		Outcome: store.RunStateDone, Summary: "shipped", Beads: []string{"task-10"},
+		Outcome: store.RunStateDone, Summary: "shipped", Tasks: []string{"task-10"},
 	}}, now.Add(3*time.Minute))
 	if err != nil || !dDone.Terminal || dDone.State != store.RunStateDone || dDone.FinishedAt == nil || !dDone.FinishedAt.Equal(now.Add(3*time.Minute)) {
 		t.Fatalf("ReplyDelegation: %+v err=%v", dDone, err)
@@ -128,7 +128,7 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 		t.Fatalf("AppendDelegationEvent bogus: %+v err=%v", got, err)
 	}
 	d2, err := r.CreateDelegation(ctx, store.DelegationRequest{Goal: "Second", CreatedBy: "  coord  bot "}, now.Add(time.Hour))
-	if err != nil || d2.CreatedBy != "coord bot" || d2.Bead != "" {
+	if err != nil || d2.CreatedBy != "coord bot" || d2.Task != "" {
 		t.Fatalf("CreateDelegation 2: %+v err=%v", d2, err)
 	}
 	if all, err := r.ListDelegations(ctx, false); err != nil || len(all) != 2 || all[0].ID != d2.ID {
@@ -138,7 +138,7 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 	// Jobs: create, dedupe, key conflict, prefix lookup, append event.
 	js := store.JobSpec{Key: "job-merge-10", Request: store.JobRequest{Verb: store.JobVerbMerge, Target: "task-10", Class: 4, By: "coord"}, CreatedAt: now}
 	jv, existed, err := r.CreateJob(ctx, js)
-	if err != nil || existed || jv.State != store.RunStateQueued || jv.Bead != "task-10" || jv.Class != -1 {
+	if err != nil || existed || jv.State != store.RunStateQueued || jv.Task != "task-10" || jv.Class != -1 {
 		t.Fatalf("CreateJob: %+v existed=%v err=%v", jv, existed, err)
 	}
 	jv2, existed, err := r.CreateJob(ctx, js)
@@ -151,11 +151,11 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 		t.Fatalf("expected ErrKeyConflict on job key reuse with different request, got %v", err)
 	}
 	other, _, err := r.CreateJob(ctx, store.JobSpec{Key: "job-status", Request: store.JobRequest{Verb: store.JobVerbStatus, Target: "not a task", By: "coord"}, CreatedAt: now.Add(time.Second)})
-	if err != nil || other.Bead != "" {
+	if err != nil || other.Task != "" {
 		t.Fatalf("CreateJob non-task target: %+v err=%v", other, err)
 	}
 	// Backfill jobs.task_id when a non-task-targeted job later resolves a known task.
-	if err := r.AppendJobEvent(ctx, store.JobSpec{ID: other.Job}, store.JobEvent{At: now.Add(2 * time.Second), Kind: store.JobEventClaimed, Bead: "task-10"}); err != nil {
+	if err := r.AppendJobEvent(ctx, store.JobSpec{ID: other.Job}, store.JobEvent{At: now.Add(2 * time.Second), Kind: store.JobEventClaimed, Task: "task-10"}); err != nil {
 		t.Fatalf("AppendJobEvent backfill task_id: %v", err)
 	}
 	var backfilledTask string
@@ -178,7 +178,7 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 	if err := r.AppendJobEvent(ctx, gotSpec, store.JobEvent{At: now.Add(time.Second), Kind: store.JobEventIntent, Attempt: 2, Class: 4, Level: 5}); err != nil {
 		t.Fatalf("AppendJobEvent intent: %v", err)
 	}
-	if err := r.AppendJobEvent(ctx, gotSpec, store.JobEvent{At: now.Add(2 * time.Second), Kind: store.JobEventDone, Bead: "task-10", Class: 4, Level: 5, Summary: "merged"}); err != nil {
+	if err := r.AppendJobEvent(ctx, gotSpec, store.JobEvent{At: now.Add(2 * time.Second), Kind: store.JobEventDone, Task: "task-10", Class: 4, Level: 5, Summary: "merged"}); err != nil {
 		t.Fatalf("AppendJobEvent: %v", err)
 	}
 	_, evs, doneView, err := r.GetJob(ctx, jv.Job)
@@ -231,7 +231,7 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 	}
 
 	// Holds.
-	if err := r.SetTaskHold(ctx, store.TaskHold{Bead: "task-10", JobID: jv.Job, By: "operator", Why: "wait", At: now}); err != nil {
+	if err := r.SetTaskHold(ctx, store.TaskHold{Task: "task-10", JobID: jv.Job, By: "operator", Why: "wait", At: now}); err != nil {
 		t.Fatalf("SetTaskHold: %v", err)
 	}
 	if hold, ok, err := r.GetTaskHold(ctx, "task-10"); err != nil || !ok || hold.Why != "wait" || hold.JobID != jv.Job || !hold.At.Equal(now) {
@@ -246,7 +246,7 @@ func opxTestRunStoreDelegationsJobsClaimsHoldsAndKeys(t *testing.T, e *opxEnv) {
 	if had, err := r.ClearTaskHold(ctx, "task-10"); err != nil || had {
 		t.Fatalf("ClearTaskHold again: had=%v err=%v", had, err)
 	}
-	if err := r.SetTaskHold(ctx, store.TaskHold{Bead: "no-such-task"}); !errors.Is(err, store.ErrTaskNotFound) {
+	if err := r.SetTaskHold(ctx, store.TaskHold{Task: "no-such-task"}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("SetTaskHold unknown task = %v, want ErrTaskNotFound", err)
 	}
 	if _, _, err := r.GetTaskHold(ctx, "../evil"); !errors.Is(err, store.ErrInvalidInput) {
@@ -307,8 +307,8 @@ func opxTestRunStoreReplyAndAmendParity(t *testing.T, e *opxEnv) {
 	e.tasks(t, "task-1", "task-2", "task-3")
 	r := e.runs
 
-	newDlg := func(goal, bead string) store.Delegation {
-		d, err := r.CreateDelegation(ctx, store.DelegationRequest{Goal: goal, Bead: bead}, now)
+	newDlg := func(goal, task string) store.Delegation {
+		d, err := r.CreateDelegation(ctx, store.DelegationRequest{Goal: goal, Task: task}, now)
 		if err != nil {
 			t.Fatalf("CreateDelegation: %v", err)
 		}
@@ -322,7 +322,7 @@ func opxTestRunStoreReplyAndAmendParity(t *testing.T, e *opxEnv) {
 		reply store.DelegationReply
 	}{
 		{"empty summary", store.DelegationReply{State: store.RunStateDone, Summary: "   "}},
-		{"invalid bead", store.DelegationReply{State: store.RunStateDone, Summary: "done work here", Beads: []string{"../evil"}}},
+		{"invalid task", store.DelegationReply{State: store.RunStateDone, Summary: "done work here", Tasks: []string{"../evil"}}},
 		{"forged change source", store.DelegationReply{Result: &store.RunResult{Outcome: store.RunStateDone, Summary: "shipped the change",
 			Changes: []store.RunChange{{Kind: "pr", Source: "verified"}}}}},
 		{"malformed sha256", store.DelegationReply{Result: &store.RunResult{Outcome: store.RunStateDone, Summary: "shipped the change",
@@ -341,14 +341,14 @@ func opxTestRunStoreReplyAndAmendParity(t *testing.T, e *opxEnv) {
 	}
 	done, err := r.ReplyDelegation(ctx, d.ID, store.DelegationReply{By: "coord", Result: &store.RunResult{
 		Outcome: " DONE ", Summary: "  shipped the change  ",
-		Beads:   []string{" task-1 ", "task-1", "task-2"},
+		Tasks:   []string{" task-1 ", "task-1", "task-2"},
 		Changes: []store.RunChange{{Kind: "pr", URL: "https://example.com/pr/1"}},
 	}}, now.Add(2*time.Minute))
 	if err != nil || !done.Terminal || done.State != store.RunStateDone || done.Deduped {
 		t.Fatalf("ReplyDelegation typed: %+v err=%v", done, err)
 	}
-	if done.Summary != "shipped the change" || len(done.Beads) != 2 || done.Result == nil || done.Result.Changes[0].Source != "asserted" {
-		t.Fatalf("typed reply not normalized: summary=%q beads=%v result=%+v", done.Summary, done.Beads, done.Result)
+	if done.Summary != "shipped the change" || len(done.Tasks) != 2 || done.Result == nil || done.Result.Changes[0].Source != "asserted" {
+		t.Fatalf("typed reply not normalized: summary=%q beads=%v result=%+v", done.Summary, done.Tasks, done.Result)
 	}
 	afterDone := opxDelegationEventCount(t, e, d.ID)
 	retry, err := r.ReplyDelegation(ctx, d.ID, store.DelegationReply{State: store.RunStateDone, Summary: "retry after crash"}, now.Add(3*time.Minute))
@@ -383,17 +383,17 @@ func opxTestRunStoreReplyAndAmendParity(t *testing.T, e *opxEnv) {
 		t.Fatalf("notify queued = %v, want ErrInvalidTransition", err)
 	}
 
-	// Legacy prose-only delegation can be amended; the event carries summary/beads.
+	// Legacy prose-only delegation can be amended; the event carries summary/tasks.
 	dLegacy := newDlg("Legacy prose reply", "task-1")
-	if _, err := r.ReplyDelegation(ctx, dLegacy.ID, store.DelegationReply{State: store.RunStateDone, Summary: "Initial prose finish", Beads: []string{"task-1"}, By: "coord"}, now.Add(time.Minute)); err != nil {
+	if _, err := r.ReplyDelegation(ctx, dLegacy.ID, store.DelegationReply{State: store.RunStateDone, Summary: "Initial prose finish", Tasks: []string{"task-1"}, By: "coord"}, now.Add(time.Minute)); err != nil {
 		t.Fatalf("ReplyDelegation legacy: %v", err)
 	}
 	amended, _, err := r.AmendDelegation(ctx, dLegacy.ID, store.DelegationAmend{By: "coord",
 		Patch: map[string]json.RawMessage{"summary": json.RawMessage(`"Amended prose finish"`), "beads": json.RawMessage(`["task-1","task-2"]`)}}, now.Add(2*time.Minute))
-	if err != nil || amended.Summary != "Amended prose finish" || len(amended.Beads) != 2 {
+	if err != nil || amended.Summary != "Amended prose finish" || len(amended.Tasks) != 2 {
 		t.Fatalf("AmendDelegation legacy prose: %+v err=%v", amended, err)
 	}
-	if last := amended.Events[len(amended.Events)-1]; !last.Amended || last.Summary != "Amended prose finish" || len(last.Beads) != 2 {
+	if last := amended.Events[len(amended.Events)-1]; !last.Amended || last.Summary != "Amended prose finish" || len(last.Tasks) != 2 {
 		t.Fatalf("amended DelegationEvent = %+v", last)
 	}
 
@@ -401,7 +401,7 @@ func opxTestRunStoreReplyAndAmendParity(t *testing.T, e *opxEnv) {
 	verifiedAt := now.Add(123456789 * time.Nanosecond)
 	dTyped := newDlg("Typed verified", "task-3")
 	if _, err := r.ReplyDelegation(ctx, dTyped.ID, store.DelegationReply{By: "coord", Result: &store.RunResult{
-		Outcome: store.RunStateDone, Summary: "Shipped PR", Beads: []string{"task-3"},
+		Outcome: store.RunStateDone, Summary: "Shipped PR", Tasks: []string{"task-3"},
 		Changes:   []store.RunChange{{Kind: "pr", State: "open", Source: "asserted"}},
 		Artifacts: []store.RunArtifact{{Path: "report.txt", SHA256: strings.Repeat("b", 64)}},
 		Verified: []store.RunVerification{
@@ -467,7 +467,7 @@ func opxTestRunStoreConcurrentKeyedCreates(t *testing.T, e *opxEnv) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "shared-key", Goal: "concurrent create", Bead: "task-race"}, now)
+			d, err := r.CreateDelegation(ctx, store.DelegationRequest{Key: "shared-key", Goal: "concurrent create", Task: "task-race"}, now)
 			if err != nil {
 				t.Errorf("CreateDelegation: %v", err)
 				return

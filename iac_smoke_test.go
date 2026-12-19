@@ -61,11 +61,11 @@ resource "terraform_data" "x" {
 	run(repo, nil, "git", "commit", "--quiet", "-m", "smoke")
 	rev := run(repo, nil, "git", "rev-parse", "HEAD")
 
-	bead := Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:9"}}
+	task := Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:9"}}
 	x := &executor{
 		cfg:     defaultConfig(),
-		show:    func(string) (Bead, error) { return bead, nil },
-		active:  func() ([]Bead, error) { return nil, nil },
+		show:    func(string) (Task, error) { return task, nil },
+		active:  func() ([]Task, error) { return nil, nil },
 		needsMe: func(id, note string) error { t.Errorf("needs_me: %s", note); return nil },
 		runners: map[string]opRunner{"iac.apply": iacRunner{run: toolExec}},
 		now:     time.Now,

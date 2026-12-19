@@ -1,7 +1,7 @@
 # Approval taps: answering a worker's prompt from your phone
 
 A worker stopped at an approval prompt used to mean typing an answer into the
-coordinator session ("bead: 1"), which meant being at a keyboard with that
+coordinator session ("task: 1"), which meant being at a keyboard with that
 session open. Approval taps make the same decision one tap per option on a
 phone, with the guards of `quartermaster answer` unchanged. The same links
 also answer a worker's `needs_me` question when it is written with
@@ -43,16 +43,16 @@ When a worker's parsed approval prompt reaches the inbox — after
 `prompt_debounce_seconds` (default 90) of it continuously showing, unless
 that knob is 0 — the event carries
 the prompt's own lines — the actual command, not only the agent's description
-of it — and one signed link per option. `quartermaster tap links <bead>`
+of it — and one signed link per option. `quartermaster tap links <task>`
 mints the same links at any time. The coordinator relays the event as it
 already relays prompts, so the links reach the phone through the chat app
 already in use; nothing new pushes.
 
 Following a link shows a confirm page with the prompt **re-read live from the
 worker** and one large button for the linked option. Pressing it answers
-through the same code as `quartermaster answer <bead> <choice> --expect
+through the same code as `quartermaster answer <task> <choice> --expect
 <hash> --by TJ`: the prompt is read again, a changed prompt is refused, the
-keys are sent, the wait-for-clear runs, and the bead gets the usual audit
+keys are sent, the wait-for-clear runs, and the task gets the usual audit
 note, extended with the transport and its identity evidence:
 
 ```
@@ -98,7 +98,7 @@ HTML, CSS, JS, PWA manifest, and icon assets are embedded in the binary; see
 
 Every route (`/`, `/inbox`, `/inbox.json`, `/inbox/desk/*`,
 `/inbox/manifest.webmanifest`, `/inbox/icon.svg`, `/inbox/plan/<digest>`,
-`/tap-links/<bead>`, `/events`, and
+`/tap-links/<task>`, `/events`, and
 `/tap/<token>`) enforces the exact same fail-closed auth guard: tailnet source
 IP, non-self-host exclusion, `tailscale whois` lookup, explicit membership in
 `[tap] devices`, and worker-host exclusion. Any non-tailnet source, failed
@@ -110,23 +110,23 @@ same-origin checks (`tapbrowserguard.go`) after authentication and before
 reading request bodies or mutating state. `GET` requests never mutate state,
 spend nonces, answer prompts, or approve plans.
 
-### On-demand tap links (`GET /tap-links/<bead>`)
+### On-demand tap links (`GET /tap-links/<task>`)
 
 Clients on an allowed tailnet device can mint fresh, 15-minute one-time
-`/tap/<token>` links on demand for one bead at a live approval prompt or live
+`/tap/<token>` links on demand for one task at a live approval prompt or live
 `needs_me` question (with or without an `OPTIONS:` block):
 
-- **`GET /tap-links/<bead>`** returns JSON (`bead`, `kind`, `question`,
+- **`GET /tap-links/<task>`** returns JSON (`bead`, `kind`, `question`,
   `expires`, `links`, plus `free_text: {url, max_chars}` for `needs_me`
   questions) with `Cache-Control: no-store`.
 - Every call mints fresh nonces without invalidating earlier sets; the one-use
   nonce spend and live re-read keep answering at-most-once.
-- Non-live targets (missing or closed bead, `RUN:` bead, worker already working
+- Non-live targets (missing or closed task, `RUN:` task, worker already working
   again, answered question, or no parseable prompt/question) return `404` JSON
   `{"error": …}` and mint nothing. There is no listing route.
 - Minted URLs are bearer credentials returned only in the HTTP response — never
-  written to the inbox, logs, bead notes, or `journal.jsonl` (the journal
-  records `TAP MINTED:` with bead, device, and link count only, and refusals as
+  written to the inbox, logs, task notes, or `journal.jsonl` (the journal
+  records `TAP MINTED:` with task, device, and link count only, and refusals as
   `TAP REFUSED:`).
 
 ### Cursor-based notification feed (`GET /events`)
@@ -205,24 +205,24 @@ managing shared bearer tokens:
 The inbox shows four live queues:
 
 1. **Approval prompts:** blocked workers with a parsed prompt (or pi control
-   ask), displaying bead id/title, autonomy level, prompt hash, the **actual
+   ask), displaying task id/title, autonomy level, prompt hash, the **actual
    command/prompt lines**, and fresh server-minted one-time `/tap/<token>`
    links per option (opening the standard confirm+POST page).
 2. **`needs_me` questions and structured cards:** split into **Active** (shown
    first: live unparked agent, recent activity within `needs_me_parked_days`
    default 7d, or unsnoozed `CRITICAL:`) vs **Parked / Dormant** (collapsed
    disclosure section with summary count for agentless threads past the
-   threshold or explicitly snoozed via `quartermaster snooze <bead> <duration>`;
+   threshold or explicitly snoozed via `quartermaster snooze <task> <duration>`;
    emitted under `parked_questions` in `/inbox.json`). Trailing housekeeping
    notes (`AUTO:` handoffs, `likely_stale rejected`, etc.) never hide the real
    question or command:
-   - **Structured cards** from `<state dir>/cards/<bead>/question.json` (plus
-     optional recent timeline from `<state dir>/cards/<bead>/milestones.jsonl`),
+   - **Structured cards** from `<state dir>/cards/<task>/question.json` (plus
+     optional recent timeline from `<state dir>/cards/<task>/milestones.jsonl`),
      rendering class badges (`C0`–`C9`, highlighting `C7`–`C9` and `CRITICAL`),
      recommendation callouts, option descriptions, and review cards (IaC
      create/update/replace/delete counts and preview excerpt, PR link, cost
      estimate, plan digest, and workflow run links). Missing, malformed, or
-     stale card files fall back cleanly to bead notes.
+     stale card files fall back cleanly to task notes.
    - **`QUESTION:` / `OPTIONS:` / `CLASS:` / `CRITICAL:` notes**, minting
      fresh `/tap/<token>` confirm links per option plus a free-text reply link,
      and highlighting detected plan digests or gate plan counts.
@@ -232,11 +232,11 @@ The inbox shows four live queues:
      command block, never tappable).
 3. **Pending checked execution plans (`plans/<digest>/`):** checked plans
    waiting for TJ approval (`needs_me`, `expired`, or `checked` with
-   `pass == false`, excluding `done`/`failed` runs and closed beads), showing
+   `pass == false`, excluding `done`/`failed` runs and closed tasks), showing
    steps, classes, and IaC preview counts when readable. Clicking **Review &
    Approve Plan** opens `GET /inbox/plan/<digest>` (a read-only review page
    carrying a freshly minted, HMAC-signed, one-time token bound to the exact
-   digest, bead, and `tailscale whois` device); submitting `POST
+   digest, task, and `tailscale whois` device); submitting `POST
    /inbox/plan/<digest>` verifies signature, expiry, digest, device, and
    atomic one-time nonce consumption before approving the plan via the same
    `--by TJ` path and journalling the approval with device identity.
@@ -245,7 +245,7 @@ The inbox shows four live queues:
    review state, autonomy level, and merge class (no unconfirmed merge
    buttons).
 
-All existing `/tap/<token>` links and `quartermaster tap links <bead>`
+All existing `/tap/<token>` links and `quartermaster tap links <task>`
 behavior stay unchanged.
 
 ### Read-only unified JSON API (`/v1/*`) and SSE wakeup hints
@@ -342,7 +342,7 @@ A tap changes something only when all of these hold, checked in this order —
 a failure at any step spends nothing and is journalled (`TAP REFUSED: …` in
 `journal.jsonl`):
 
-1. **Signature.** The link is `kind | bead | prompt-or-question hash |
+1. **Signature.** The link is `kind | task | prompt-or-question hash |
    option | expiry | nonce`, HMAC-signed with a key quartermaster generated
    into the state dir (`tap/secret`, mode 0600). Deleting that file revokes
    every link. Links live 15 minutes.
@@ -362,11 +362,11 @@ a failure at any step spends nothing and is journalled (`TAP REFUSED: …` in
 5. **Same prompt.** The answer path re-reads the worker's screen and refuses
    when the prompt's hash differs from the link's, exactly as `--expect`
    does. A tap for a prompt that changed, cleared, or was answered another
-   way changes nothing. A question tap re-reads the bead instead: it must
+   way changes nothing. A question tap re-reads the task instead: it must
    still be `needs_me`, still end in the same question hash, and its worker
    must not already be working again.
 
-A tap answers as TJ (`--by TJ` semantics): it is not gated by the bead's
+A tap answers as TJ (`--by TJ` semantics): it is not gated by the task's
 autonomy level or the class of the command it releases, because it *is* TJ
 deciding, with the command in front of him. Coordinator answers keep their
 class gate; nothing about `quartermaster answer` changes.
@@ -471,7 +471,7 @@ prompt screen as a parser fixture; once `parsePrompt` returns the prompt,
 taps cover it for free, since they key off the parsed prompt and its hash.
 
 `needs_me` questions are covered both with and without an `OPTIONS:` block
-(see below); `RUN:` command beads stay read-only and never get taps. Tool
+(see below); `RUN:` command tasks stay read-only and never get taps. Tool
 approval prompts keep enumerated answers only.
 
 Prompts on remote worker hosts work the same as local ones: the answer path
@@ -497,16 +497,16 @@ sit among the question lines instead of after the options; a `CRITICAL:`
 line immediately before `QUESTION:` stays part of the question. The ticker
 parses only the **last** such block, and only while nothing but an optional
 `CLASS:` line follows it — any later note is the thread moving on, and the
-block is history. `RUN:` beads never get question taps. When the block is
-live, the bead's needs-you inbox item carries the question and one signed
-link per option, like a prompt's; `quartermaster tap links <bead>` mints
+block is history. `RUN:` tasks never get question taps. When the block is
+live, the task's needs-you inbox item carries the question and one signed
+link per option, like a prompt's; `quartermaster tap links <task>` mints
 the same links when no approval prompt is showing. The coordinator's
 context shows the question and its options.
 
 A question tap goes through the same endpoint and the same five checks; the
 link's hash is taken over the question's lines, its options (empty when there
 is no `OPTIONS:` block) and its class, and binds it to that question instance.
-The confirm page shows the question re-read from the bead alongside a free-text
+The confirm page shows the question re-read from the task alongside a free-text
 field (up to 2,000 characters, counted in runes). Three submissions are valid
 for a question with options — an option alone, free text alone, or an option
 with free text — and free-text-only questions show a single text area and
@@ -516,25 +516,25 @@ recorded verbatim (stripping at most a single trailing newline added by form
 submission). Pressing the button does what the coordinator does when TJ answers
 in the coordinator session, in this order:
 
-1. Notes the answer on the bead —
+1. Notes the answer on the task —
    `NEEDS_ME ANSWERED: 2 One region first… to Ship to all regions… [hash] by TJ via tap (device iphone181)`
    (or with `: <text>` appended for option+text, or `NEEDS_ME ANSWERED: free text to … [hash] by TJ via tap (device iphone181): <text>` for free text alone) —
    and journals it.
-2. Returns the bead to `in_progress`.
+2. Returns the task to `in_progress`.
 3. Prompts the worker with the answer — option and verbatim text together —
    (over its control socket when it has one), so the tap, not a later
    coordinator message, unblocks it.
 
 The stale guards are the needs_me analogues of a changed prompt: the tap is
-refused when the bead has left `needs_me`, when the question's hash has
+refused when the task has left `needs_me`, when the question's hash has
 changed (the worker edited or re-asked it), or when the worker is already
 working again — it may have its answer another way, and that is the state
 in which the ticker resumes it on its own. A worker at rest is prompted; a
 worker blocked at an approval prompt, or one that is no longer running, is
-never typed into — the answer stands on the bead, a follow-up note says it
+never typed into — the answer stands on the task, a follow-up note says it
 was not prompted, and the result page says so too.
 
-As with prompts, a tap is TJ deciding, so it is not gated by the bead's
+As with prompts, a tap is TJ deciding, so it is not gated by the task's
 autonomy class; the `CLASS:` line is shown on the confirm page (as part of
 the question) so the decision is made with the class of what each option
 authorizes in view. That includes `CRITICAL:` questions: they are reserved
@@ -577,7 +577,7 @@ tls = true
   fetched, loaded, or matched to `tls_domain`, the tap server refuses to start
   and never falls back to plaintext HTTP.
 - **Consistent `https://` URLs:** With `tls = true`, `quartermaster tap url`,
-  `quartermaster tap links`, `/tap-links/<bead>`, `/desk`, and `/events`
+  `quartermaster tap links`, `/tap-links/<task>`, `/desk`, and `/events`
   (`inbox_url`) all emit `https://<tls_domain>:<port>/...`.
 - **Same-port HTTP-to-HTTPS redirect:** When `tls = true`, the listener peeks
   the first byte of each accepted TCP connection off the accept loop with
@@ -774,14 +774,14 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   `/inbox/*` aliases) requires a fresh, single-use, session-bound,
   target-bound WebAuthn assertion minted via `POST
   /desk/auth/assertion/options`. The signed
-  challenge binds the exact target (bead, prompt/question hash, selected option,
+  challenge binds the exact target (task, prompt/question hash, selected option,
   normalized free-text SHA-256, or plan digest), and the server verifies RP ID, exact `https://` origin,
   `clientDataJSON.type == "webauthn.get"`, `crossOrigin == false`, `UP` (and
   `UV` when `self_host_webauthn_require_uv = true`), cryptographic signature,
   and monotonic `signCount` for hardware/counter authenticators before spending
   any tap nonce.
 - **Audit notes:** Self-host approvals include both device and passkey identity
-  in bead notes and `journal.jsonl`, for example:
+  in task notes and `journal.jsonl`, for example:
   `PROMPT ANSWERED: 1 Yes ... by TJ via tap (device workstation, passkey Bitwarden [a1b2c3d4e5])`.
 
 ## Running the web server as its own service
@@ -904,7 +904,7 @@ server's sake.
   (`http://<tailscale-ip>:<port>/…`): the host is not signed, so the link
   still verifies there.
 - **Audit:** answered taps are journalled like every prompt answer; refused
-  taps are journalled as `TAP REFUSED` with the bead (when the signature
+  taps are journalled as `TAP REFUSED` with the task (when the signature
   verified) and the reason. `tap/used.json` holds spent nonces until their
   links would have expired.
 

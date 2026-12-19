@@ -383,9 +383,9 @@ func withIntakeLock(fn func(*IntakeState) (dirty bool, err error)) error {
 
 // IntakeEnv is what a pass reads and changes, so tests run it on fakes.
 type IntakeEnv struct {
-	nonClosed func() ([]Bead, error)
+	nonClosed func() ([]Task, error)
 	agents    func() (map[string]Agent, bool, error)
-	show      func(id string) (Bead, error)
+	show      func(id string) (Task, error)
 	setLabel  func(id, label string, on bool) error
 	note      func(id, text string) error
 	dispatch  func(id string, opts DispatchOpts) (string, error)
@@ -398,10 +398,10 @@ type IntakeEnv struct {
 	logf      func(string, ...any)
 }
 
-func liveIntakeEnv(cfg Config, h Herdr, bd Beads) IntakeEnv {
+func liveIntakeEnv(cfg Config, h Herdr, bd Tasks) IntakeEnv {
 	hh := h.on(cfg.coordSocket())
 	return IntakeEnv{
-		nonClosed: cfg.readBeads().NonClosed,
+		nonClosed: cfg.readTasks().NonClosed,
 		agents: func() (map[string]Agent, bool, error) {
 			list, complete, err := hh.observedAgents()
 			if err != nil {
@@ -465,7 +465,7 @@ type IntakeDecision struct {
 	Class   *int   `json:"class,omitempty"`
 
 	ruleIdx int
-	bead    Bead
+	task    Task
 	why     string
 }
 
@@ -475,15 +475,15 @@ type intakeView struct {
 	env      IntakeEnv
 	live     map[string]bool
 	children map[string]int
-	holders  []Bead
+	holders  []Task
 	snoozes  SnoozeState
 	state    IntakeState
 	now      time.Time
 }
 
-func newIntakeView(cfg Config, env IntakeEnv, beads []Bead, st IntakeState, now time.Time) intakeView {
-	v := intakeView{cfg: cfg, env: env, live: map[string]bool{}, children: openChildCounts(beads), state: st, now: now}
-	for _, b := range beads {
+func newIntakeView(cfg Config, env IntakeEnv, tasks []Task, st IntakeState, now time.Time) intakeView {
+	v := intakeView{cfg: cfg, env: env, live: map[string]bool{}, children: openChildCounts(tasks), state: st, now: now}
+	for _, b := range tasks {
 		if b.Status == StatusClosed {
 			continue
 		}
@@ -499,14 +499,14 @@ func newIntakeView(cfg Config, env IntakeEnv, beads []Bead, st IntakeState, now 
 }
 
 // considered reports whether intake looks at b at all: open and unassigned.
-func intakeConsidered(b Bead) bool {
+func intakeConsidered(b Task) bool {
 	return b.Status == StatusOpen && strings.TrimSpace(b.Assignee) == ""
 }
 
 // guard is the first always-on guard b fails, "" when it passes them all
 // except the acceptance section, which needs the description (see
 // acceptance).
-func (v intakeView) guard(b Bead) string {
+func (v intakeView) guard(b Task) string {
 	if !intakeConsidered(b) {
 		if b.Status != StatusOpen {
 			return "status is " + b.Status
@@ -524,7 +524,7 @@ func (v intakeView) guard(b Bead) string {
 			return "has " + l + " (schedules dispatch their own tasks)"
 		}
 	}
-	if _, chained, err := isChainedRolloutBead(v.cfg, b); err != nil {
+	if _, chained, err := isChainedRolloutTask(v.cfg, b); err != nil {
 		return "role: " + err.Error()
 	} else if chained {
 		return "a chained role:rollout task (the blocker wakeup dispatches it)"
@@ -555,7 +555,7 @@ func (v intakeView) guard(b Bead) string {
 }
 
 // match is the index of the first rule b matches, -1 for none, and why.
-func (v intakeView) match(b Bead) (int, string) {
+func (v intakeView) match(b Task) (int, string) {
 	for i, r := range v.cfg.Intake.Rules {
 		if why, ok := v.matchRule(r, b); ok {
 			return i, why
@@ -564,7 +564,7 @@ func (v intakeView) match(b Bead) (int, string) {
 	return -1, ""
 }
 
-func (v intakeView) matchRule(r IntakeRule, b Bead) (string, bool) {
+func (v intakeView) matchRule(r IntakeRule, b Task) (string, bool) {
 	var why []string
 	for _, l := range r.Labels {
 		if !b.HasLabel(l) {
@@ -620,7 +620,7 @@ func (v intakeView) matchRule(r IntakeRule, b Bead) (string, bool) {
 
 // acceptance is how many criteria b's "## Acceptance" section has, reading
 // the description from the store when the listing left it out.
-func (v intakeView) acceptance(b Bead) (Bead, int, error) {
+func (v intakeView) acceptance(b Task) (Task, int, error) {
 	if strings.TrimSpace(b.Description) == "" && v.env.show != nil {
 		full, err := v.env.show(b.ID)
 		if err != nil {
@@ -632,8 +632,8 @@ func (v intakeView) acceptance(b Bead) (Bead, int, error) {
 }
 
 // decide runs every guard and the rules on b.
-func (v intakeView) decide(b Bead) IntakeDecision {
-	d := IntakeDecision{Task: b.ID, Title: b.Title, Priority: b.Priority, Outcome: intakeSkipped, ruleIdx: -1, bead: b}
+func (v intakeView) decide(b Task) IntakeDecision {
+	d := IntakeDecision{Task: b.ID, Title: b.Title, Priority: b.Priority, Outcome: intakeSkipped, ruleIdx: -1, task: b}
 	if why := v.guard(b); why != "" {
 		d.Reason = why
 		return d
@@ -649,7 +649,7 @@ func (v intakeView) decide(b Bead) IntakeDecision {
 		d.Reason = "cannot read the task: " + err.Error()
 		return d
 	}
-	d.bead = full
+	d.task = full
 	if n == 0 {
 		d.Reason = "no " + acceptHeading + " section with criteria (nothing to verify)"
 		return d
@@ -665,9 +665,9 @@ func (v intakeView) decide(b Bead) IntakeDecision {
 
 // plan decides every open, unassigned task: eligible ones first in start
 // order (rule order, priority, oldest created), then the rest by priority.
-func (v intakeView) plan(beads []Bead) []IntakeDecision {
+func (v intakeView) plan(tasks []Task) []IntakeDecision {
 	var out []IntakeDecision
-	for _, b := range beads {
+	for _, b := range tasks {
 		if !intakeConsidered(b) {
 			continue
 		}
@@ -685,8 +685,8 @@ func (v intakeView) plan(beads []Bead) []IntakeDecision {
 		if a.Priority != b.Priority {
 			return a.Priority < b.Priority
 		}
-		if !a.bead.CreatedAt.Equal(b.bead.CreatedAt) {
-			return a.bead.CreatedAt.Before(b.bead.CreatedAt)
+		if !a.task.CreatedAt.Equal(b.task.CreatedAt) {
+			return a.task.CreatedAt.Before(b.task.CreatedAt)
 		}
 		return a.Task < b.Task
 	})
@@ -695,7 +695,7 @@ func (v intakeView) plan(beads []Bead) []IntakeDecision {
 
 // intakeLabelsFor is b as it will be dispatched: with the rule's labels,
 // auto-dispatched and intake:<rule>. It returns the labels it adds.
-func intakeLabelsFor(b Bead, r IntakeRule) (Bead, []string) {
+func intakeLabelsFor(b Task, r IntakeRule) (Task, []string) {
 	var added []string
 	want := append(slices.Clone(r.AddLabels), intakeAutoLabel, intakeRuleLabel+r.Name)
 	labels := slices.Clone(b.Labels)
@@ -719,8 +719,8 @@ func intakeLabelsFor(b Bead, r IntakeRule) (Bead, []string) {
 // floor that raises an unbounded task's level for approval checks: an
 // unselected task needs the dial at 5 before the ticker starts it on its own,
 // as a scheduled dispatch reads the standing dial too.
-func intakeDial(cfg Config, env IntakeEnv, b Bead, r IntakeRule, now time.Time) (bool, int, int, string) {
-	role, err := cfg.resolveRoleForBead(b, r.Role)
+func intakeDial(cfg Config, env IntakeEnv, b Task, r IntakeRule, now time.Time) (bool, int, int, string) {
+	role, err := cfg.resolveRoleForTask(b, r.Role)
 	if err != nil {
 		return false, 0, maxStanding, err.Error()
 	}
@@ -776,9 +776,9 @@ func intakeWorkerWorking(a *Agent) bool {
 }
 
 // intakeWorking counts the non-closed tasks whose worker is working.
-func intakeWorking(beads []Bead, agents map[string]Agent) int {
+func intakeWorking(tasks []Task, agents map[string]Agent) int {
 	n := 0
-	for _, b := range beads {
+	for _, b := range tasks {
 		if b.Status == StatusClosed {
 			continue
 		}
@@ -791,9 +791,9 @@ func intakeWorking(beads []Bead, agents map[string]Agent) int {
 
 // intakeOpen counts the non-closed tasks intake started: those carrying its
 // auto-dispatched label.
-func intakeOpen(beads []Bead) int {
+func intakeOpen(tasks []Task) int {
 	n := 0
-	for _, b := range beads {
+	for _, b := range tasks {
 		if b.Status != StatusClosed && b.HasLabel(intakeAutoLabel) {
 			n++
 		}
@@ -859,7 +859,7 @@ func intakeDryRun(cfg Config, env IntakeEnv) (IntakeReport, error) {
 	if env.nonClosed == nil {
 		return rep, errors.New("task reader unavailable")
 	}
-	beads, err := env.nonClosed()
+	tasks, err := env.nonClosed()
 	if err != nil {
 		return rep, err
 	}
@@ -867,12 +867,12 @@ func intakeDryRun(cfg Config, env IntakeEnv) (IntakeReport, error) {
 	if err != nil {
 		return rep, err
 	}
-	v := newIntakeView(cfg, env, beads, st, now)
-	rep.Tasks = v.plan(beads)
-	rep.Open = intakeOpen(beads)
+	v := newIntakeView(cfg, env, tasks, st, now)
+	rep.Tasks = v.plan(tasks)
+	rep.Open = intakeOpen(tasks)
 	if env.agents != nil {
 		if agents, complete, err := env.agents(); err == nil && complete {
-			rep.Live, rep.LiveKnown = intakeWorking(beads, agents), true
+			rep.Live, rep.LiveKnown = intakeWorking(tasks, agents), true
 		}
 	}
 	if !rep.LiveKnown {
@@ -890,7 +890,7 @@ func intakeDryRun(cfg Config, env IntakeEnv) (IntakeReport, error) {
 			continue
 		}
 		r := cfg.Intake.Rules[d.ruleIdx]
-		cand, _ := intakeLabelsFor(d.bead, r)
+		cand, _ := intakeLabelsFor(d.task, r)
 		ok, lvl, cls, reason := intakeDial(cfg, env, cand, r, now)
 		d.Level, d.Class = &lvl, &cls
 		switch {
@@ -913,9 +913,9 @@ type intakeOpts struct {
 	respectInterval bool
 }
 
-// runIntakePass runs one pass over beads (the non-closed tasks) with agents
+// runIntakePass runs one pass over tasks (the non-closed tasks) with agents
 // (the live workers by name). It does nothing while intake is off.
-func runIntakePass(cfg Config, env IntakeEnv, beads []Bead, agents map[string]Agent, agentsComplete bool, o intakeOpts) (IntakeReport, error) {
+func runIntakePass(cfg Config, env IntakeEnv, tasks []Task, agents map[string]Agent, agentsComplete bool, o intakeOpts) (IntakeReport, error) {
 	ic := cfg.Intake
 	now := env.clock()
 	rep := IntakeReport{Enabled: ic.Enabled, At: now, MaxActive: ic.maxActive(), MaxOpen: ic.MaxOpen, PerPass: ic.perPass(), Started: []IntakeStart{}}
@@ -929,20 +929,20 @@ func runIntakePass(cfg Config, env IntakeEnv, beads []Bead, agents map[string]Ag
 			return false, nil
 		}
 		rep.lastPass = now
-		rep.Open = intakeOpen(beads)
+		rep.Open = intakeOpen(tasks)
 		pass := &IntakePassRecord{At: now, MaxActive: rep.MaxActive, Open: rep.Open, MaxOpen: rep.MaxOpen}
 		prevSkip := ""
 		if st.LastPass != nil {
 			prevSkip = st.LastPass.Skipped
 		}
 		st.LastPass = pass
-		v := newIntakeView(cfg, env, beads, *st, now)
+		v := newIntakeView(cfg, env, tasks, *st, now)
 		pruneIntakeState(st, v)
 		if !agentsComplete {
 			pass.Skipped = "the worker list is incomplete"
 		} else {
 			rep.LiveKnown = true
-			rep.Live = intakeWorking(beads, agents)
+			rep.Live = intakeWorking(tasks, agents)
 			pass.Live = rep.Live
 			pass.Skipped = intakeCapacitySkip(rep.Live, rep.MaxActive, rep.Open, rep.MaxOpen)
 		}
@@ -953,7 +953,7 @@ func runIntakePass(cfg Config, env IntakeEnv, beads []Bead, agents map[string]Ag
 			}
 			return true, nil
 		}
-		rep.Tasks = v.plan(beads)
+		rep.Tasks = v.plan(tasks)
 		room := intakeRoom(rep.PerPass, rep.Live, rep.MaxActive, rep.Open, rep.MaxOpen)
 		started := 0
 		for i := range rep.Tasks {
@@ -1007,9 +1007,9 @@ func intakeStart(cfg Config, env IntakeEnv, st *IntakeState, v intakeView, d *In
 			}
 			return false
 		}
-		d.bead, d.why = again.bead, again.why
+		d.task, d.why = again.task, again.why
 	}
-	cand, added := intakeLabelsFor(d.bead, r)
+	cand, added := intakeLabelsFor(d.task, r)
 	ok, lvl, cls, reason := intakeDial(cfg, env, cand, r, now)
 	d.Level, d.Class = &lvl, &cls
 	if !ok {
@@ -1069,7 +1069,7 @@ func intakeStart(cfg Config, env IntakeEnv, st *IntakeState, v intakeView, d *In
 	if msg != "" {
 		text += " — " + shortTitle(msg, 100)
 	}
-	env.record(journalRecord{At: now, Kind: journalIntake, Bead: d.Task, Class: cls, Action: intakeStarted, Pass: true, Text: text})
+	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: cls, Action: intakeStarted, Pass: true, Text: text})
 	return true
 }
 
@@ -1083,7 +1083,7 @@ func intakeDeny(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, reas
 	}
 	ts.Denied = reason
 	st.Tasks[d.Task] = ts
-	env.record(journalRecord{At: now, Kind: journalIntake, Bead: d.Task, Class: cls, Action: intakeDenied, Text: fmt.Sprintf("intake rule %s held %s: %s", d.Rule, d.Task, reason)})
+	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: cls, Action: intakeDenied, Text: fmt.Sprintf("intake rule %s held %s: %s", d.Rule, d.Task, reason)})
 }
 
 // intakeFail counts a failed start: an hour's backoff, and at
@@ -1097,7 +1097,7 @@ func intakeFail(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, err 
 	ts.Denied = ""
 	d.Outcome = intakeFailed
 	d.Reason = fmt.Sprintf("dispatch failed (%d of %d): %v", ts.Failures, intakeMaxFailures, err)
-	env.record(journalRecord{At: now, Kind: journalIntake, Bead: d.Task, Class: cls, Action: intakeFailed, Text: fmt.Sprintf("intake rule %s could not start %s (failure %d of %d): %v", d.Rule, d.Task, ts.Failures, intakeMaxFailures, err)})
+	env.record(journalRecord{At: now, Kind: journalIntake, Task: d.Task, Class: cls, Action: intakeFailed, Text: fmt.Sprintf("intake rule %s could not start %s (failure %d of %d): %v", d.Rule, d.Task, ts.Failures, intakeMaxFailures, err)})
 	if ts.Failures >= intakeMaxFailures && !ts.Alerted {
 		if env.setLabel != nil {
 			if lerr := env.setLabel(d.Task, intakeFailedLabel, true); lerr != nil && env.logf != nil {
@@ -1107,7 +1107,7 @@ func intakeFail(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, err 
 		if env.event != nil {
 			summary := fmt.Sprintf("intake could not start %s (%s) after %d tries; labelled %s, so intake leaves it alone until the label is removed. Last error: %s",
 				d.Task, shortTitle(d.Title, 60), ts.Failures, intakeFailedLabel, shortTitle(err.Error(), 200))
-			if eerr := env.event(Event{Bead: d.Task, Kind: EventIntakeFailed, Summary: summary, At: now, Clears: &InboxCondition{Kind: "bead_closed", Bead: d.Task}}); eerr != nil && env.logf != nil {
+			if eerr := env.event(Event{Task: d.Task, Kind: EventIntakeFailed, Summary: summary, At: now, Clears: &InboxCondition{Kind: compatEventTaskClosed, Task: d.Task}}); eerr != nil && env.logf != nil {
 				env.logf("intake: %s: inbox: %v", d.Task, eerr)
 			}
 		}
@@ -1123,11 +1123,11 @@ var intakeLast atomic.Int64
 // readIntakeInputs reads the tasks and the worker list a pass counts
 // capacity from, as they are now. `quartermaster intake run` and the
 // ticker's pass share it.
-func readIntakeInputs(env IntakeEnv) ([]Bead, map[string]Agent, bool, error) {
+func readIntakeInputs(env IntakeEnv) ([]Task, map[string]Agent, bool, error) {
 	if env.nonClosed == nil || env.agents == nil {
 		return nil, nil, false, errors.New("task or worker reader unavailable")
 	}
-	beads, err := env.nonClosed()
+	tasks, err := env.nonClosed()
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -1135,12 +1135,12 @@ func readIntakeInputs(env IntakeEnv) ([]Bead, map[string]Agent, bool, error) {
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("list workers: %w", err)
 	}
-	return beads, agents, complete, nil
+	return tasks, agents, complete, nil
 }
 
 // intakeTickerEnv builds a pass's env from the ticker; tests replace it.
 var intakeTickerEnv = func(t Ticker) IntakeEnv {
-	env := liveIntakeEnv(t.cfg, t.herdr, t.beads)
+	env := liveIntakeEnv(t.cfg, t.herdr, t.tasks)
 	if t.log != nil {
 		env.logf = t.log.Printf
 	}
@@ -1167,10 +1167,10 @@ func intakeTickHook(t Ticker, p tickPass) error {
 	// Capacity is counted from a fresh read, not the pass's opening
 	// snapshot: schedules and rollouts dispatch earlier in the same pass,
 	// and a task a schedule just created is not in the snapshot at all.
-	beads, agents, complete, err := readIntakeInputs(env)
+	tasks, agents, complete, err := readIntakeInputs(env)
 	var rep IntakeReport
 	if err == nil {
-		rep, err = runIntakePass(t.cfg, env, beads, agents, complete, intakeOpts{respectInterval: true})
+		rep, err = runIntakePass(t.cfg, env, tasks, agents, complete, intakeOpts{respectInterval: true})
 	}
 	if err != nil {
 		// Try again next interval, not every tick.

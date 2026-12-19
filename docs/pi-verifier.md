@@ -213,7 +213,7 @@ python3 scripts/pi-verifier-trial.py --model PROVIDER/MODEL
 ```
 
 The trial builds a scratch binary and runs the real pi process using existing
-authentication. All beads, configuration, journal and close effects are fixtures
+authentication. All tasks, configuration, journal and close effects are fixtures
 under a fresh private temporary directory. It checks a live-file pass, an unmet
 criterion and two-round escalation, forbidden project resources, fixed launch
 arguments and fresh process invocation. It retains evidence locally, never closes a live task,

@@ -60,13 +60,13 @@ func pgevCtx(t *testing.T, d time.Duration) context.Context {
 	return ctx
 }
 
-func pgevAppend(t *testing.T, es *EventStore, kind, bead string, audience ...string) store.ProtocolEvent {
+func pgevAppend(t *testing.T, es *EventStore, kind, task string, audience ...string) store.ProtocolEvent {
 	t.Helper()
 	ev, err := es.Append(pgevCtx(t, 10*time.Second), store.ProtocolEvent{
 		Kind:     kind,
-		Subject:  store.EventSubject{Bead: bead},
+		Subject:  store.EventSubject{Task: task},
 		Audience: audience,
-		Text:     kind + " " + bead,
+		Text:     kind + " " + task,
 	})
 	if err != nil {
 		t.Fatalf("Append %s: %v", kind, err)
@@ -135,7 +135,7 @@ func TestPGEventsAppendPollRoundTrip(t *testing.T) {
 	if len(all.Events) != 5 || all.NextSince != notify.Seq || all.LatestSeq != notify.Seq || all.HasMore || all.Truncated {
 		t.Fatalf("Poll all = %+v", all)
 	}
-	if all.Events[0].ID != e1.ID || all.Events[0].Seq != e1.Seq || all.Events[0].Subject.Bead != "task-1" {
+	if all.Events[0].ID != e1.ID || all.Events[0].Seq != e1.Seq || all.Events[0].Subject.Task != "task-1" {
 		t.Fatalf("round trip mismatch: %+v vs %+v", all.Events[0], e1)
 	}
 
@@ -153,12 +153,12 @@ func TestPGEventsAppendPollRoundTrip(t *testing.T) {
 	if len(exact.Events) != 1 || exact.Events[0].Seq != e2.Seq {
 		t.Fatalf("exact = %+v", exact.Events)
 	}
-	bead, err := es.Poll(ctx, store.EventPollRequest{Filter: store.EventFilter{Bead: "task-1"}})
+	task, err := es.Poll(ctx, store.EventPollRequest{Filter: store.EventFilter{Task: "task-1"}})
 	if err != nil {
-		t.Fatalf("Poll bead: %v", err)
+		t.Fatalf("Poll task: %v", err)
 	}
-	if len(bead.Events) != 2 {
-		t.Fatalf("bead = %+v", bead.Events)
+	if len(task.Events) != 2 {
+		t.Fatalf("task = %+v", task.Events)
 	}
 	// "run_" must not be treated as a LIKE wildcard: a run_x.* filter matches nothing.
 	if under, err := es.Poll(ctx, store.EventPollRequest{Filter: store.EventFilter{Kinds: []string{"ru_.*"}}}); err != nil || len(under.Events) != 0 {
@@ -516,8 +516,8 @@ func TestPGEventsWaitTimesOutAndHonorsRecheck(t *testing.T) {
 	}
 }
 
-func pgevScope(principal, bead string) store.CursorScope {
-	return store.CursorScope{PrincipalID: principal, RevocationGen: "g1", Bead: bead}
+func pgevScope(principal, task string) store.CursorScope {
+	return store.CursorScope{PrincipalID: principal, RevocationGen: "g1", Task: task}
 }
 
 func TestPGEventsScopedCursorConfidentiality(t *testing.T) {
@@ -572,8 +572,8 @@ func TestPGEventsScopedCursorConfidentiality(t *testing.T) {
 	if _, _, err := es.PollScoped(ctx, store.ScopedEventPollRequest{Scope: revoked, Cursor: page3.NextCursor, Now: now}); pgevCode(err) != "not_authorized" {
 		t.Fatalf("revoked generation err = %v", err)
 	}
-	if _, _, err := es.PollScoped(ctx, store.ScopedEventPollRequest{Scope: scopeA, Filter: store.EventFilter{Bead: "task-b"}, Now: now}); pgevCode(err) != "not_authorized" {
-		t.Fatalf("out-of-scope bead err = %v", err)
+	if _, _, err := es.PollScoped(ctx, store.ScopedEventPollRequest{Scope: scopeA, Filter: store.EventFilter{Task: "task-b"}, Now: now}); pgevCode(err) != "not_authorized" {
+		t.Fatalf("out-of-scope task err = %v", err)
 	}
 	tampered := page3.NextCursor[:len(page3.NextCursor)-2] + "AA"
 	if tampered == page3.NextCursor {
@@ -1048,7 +1048,7 @@ func TestPGEventsConcurrentCursorKeyCreationAndExternalRotation(t *testing.T) {
 	openScope.StreamKind = store.CursorStreamEvents
 	openScope.Sort = "seq_asc"
 	openScope.Projection = "minimal"
-	openScope.FilterHash = store.EventFilter{Bead: "task-a"}.FilterHash()
+	openScope.FilterHash = store.EventFilter{Task: "task-a"}.FilterHash()
 	if _, err := store.OpenEventCursor(rotatedKey, p2.NextCursor, openScope, bounds, now); err != nil {
 		t.Fatalf("cursor after rotation was not sealed with rotated key: %v", err)
 	}
@@ -1208,7 +1208,7 @@ func TestPGEventsTaskIDPopulatedAndNotified(t *testing.T) {
 		t.Fatalf("notify 1 = (%q, %q), want (%q, %q)", n1.Channel, n1.Payload, ChannelEvents, want1)
 	}
 
-	// Non-existent bead leaves FK task_id NULL while preserving subject.bead in payload.
+	// Non-existent task leaves FK task_id NULL while preserving subject.task in payload.
 	ev2 := pgevAppend(t, es, store.EventKindRunUpdated, "task-missing")
 	taskID = nil
 	if err := f.app.Pool().QueryRow(ctx, `SELECT task_id FROM qm_core.events WHERE seq = $1`, ev2.Seq).Scan(&taskID); err != nil {
@@ -1225,8 +1225,8 @@ func TestPGEventsTaskIDPopulatedAndNotified(t *testing.T) {
 	if n2.Channel != ChannelEvents || n2.Payload != want2 {
 		t.Fatalf("notify 2 = (%q, %q), want (%q, %q)", n2.Channel, n2.Payload, ChannelEvents, want2)
 	}
-	got, err := es.Poll(ctx, store.EventPollRequest{Filter: store.EventFilter{Bead: "task-missing"}})
+	got, err := es.Poll(ctx, store.EventPollRequest{Filter: store.EventFilter{Task: "task-missing"}})
 	if err != nil || len(got.Events) != 1 || got.Events[0].Seq != ev2.Seq {
-		t.Fatalf("Poll for non-FK bead = %+v err=%v", got, err)
+		t.Fatalf("Poll for non-FK task = %+v err=%v", got, err)
 	}
 }

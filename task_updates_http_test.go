@@ -9,9 +9,9 @@ import (
 )
 
 func TestTaskUpdatesSnapshotRechecksDeskAccess(t *testing.T) {
-	inbox := &tapInboxEnv{deriveActiveFromNonClosed: true, nonClosed: func() ([]Bead, error) {
-		return []Bead{{ID: "demo-choice", Status: StatusNeedsMe, Notes: "QUESTION: private prompt"}}, nil
-	}, closed: func() ([]Bead, error) { return nil, nil }, agents: func() ([]Agent, error) { return nil, nil }, loadState: func() TickerState { return TickerState{} }}
+	inbox := &tapInboxEnv{deriveActiveFromNonClosed: true, nonClosed: func() ([]Task, error) {
+		return []Task{{ID: "demo-choice", Status: StatusNeedsMe, Notes: "QUESTION: private prompt"}}, nil
+	}, closed: func() ([]Task, error) { return nil, nil }, agents: func() ([]Agent, error) { return nil, nil }, loadState: func() TickerState { return TickerState{} }}
 	allowed := true
 	s, clock := newDeskCacheTestServer(t, []string{"phone"}, inbox, func(string) (tapIdentity, error) {
 		if allowed {
@@ -20,7 +20,7 @@ func TestTaskUpdatesSnapshotRechecksDeskAccess(t *testing.T) {
 		return tapIdentity{Device: "other"}, nil
 	})
 	at := clock.Load().Add(-time.Minute).Format(time.RFC3339Nano)
-	if err := appendNotifyFeedEvents([]NotifyEnvelope{{Event: "needs_me", At: at, Items: []NotifyItem{{Bead: "demo-choice", Reason: "needs_me", Summary: "private prompt"}, {Bead: "hidden-task", Reason: "needs_me"}}}}); err != nil {
+	if err := appendNotifyFeedEvents([]NotifyEnvelope{{Event: "needs_me", At: at, Items: []NotifyItem{{Task: "demo-choice", Reason: "needs_me", Summary: "private prompt"}, {Task: "hidden-task", Reason: "needs_me"}}}}); err != nil {
 		t.Fatal(err)
 	}
 	url := tapGuardName + "/desk.json?view=task-updates"

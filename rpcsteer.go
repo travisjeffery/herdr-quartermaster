@@ -37,7 +37,7 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 	if (req.Op != "prompt" && req.Op != "steer") || !rpcIDRE.MatchString(req.ID) || strings.TrimSpace(req.Text) == "" || len(req.Text) > 1<<20 {
 		return fail(errors.New("message requires a supported operation, id and 1..1MiB text"))
 	}
-	gate, err := headlessAdmission(s.worker.Bead, req.Owner)
+	gate, err := headlessAdmission(s.worker.Task, req.Owner)
 	if err != nil {
 		return fail(err)
 	}
@@ -47,7 +47,7 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 	s.promptMu.Lock()
 	defer s.promptMu.Unlock()
 	hash := rpcMessageHash(req.Op, req.Text)
-	path := filepath.Join(rpcDir(s.worker.Bead), "requests", req.ID+".json")
+	path := filepath.Join(rpcDir(s.worker.Task), "requests", req.ID+".json")
 	var old rpcReceipt
 	if err := rpcLoad(path, &old); err == nil {
 		if old.Hash != hash || old.operation() != req.Op {
@@ -58,8 +58,8 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 		return fail(err)
 	}
 	validate := func() error { // caller holds s.mu
-		if s.stopping || s.status.Error != "" || s.status.Phase == "blocked" || rpcParked(s.worker.Bead) {
-			return errors.New("worker blocked/stopping; inspect status and bead before continuing")
+		if s.stopping || s.status.Error != "" || s.status.Phase == "blocked" || rpcParked(s.worker.Task) {
+			return errors.New("worker blocked/stopping; inspect status and task before continuing")
 		}
 		if s.compacting {
 			// pi refuses prompts mid-compaction; nothing is recorded, so the
@@ -127,7 +127,7 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 	}
 	_, err = s.proc.call(req.ID, req.Op, fields, rpcCommandTimeout)
 	if err != nil {
-		return fail(fmt.Errorf("%w; reconcile with quartermaster rpc receipt %s %s (never retry with a new id blindly)", err, s.worker.Bead, req.ID))
+		return fail(fmt.Errorf("%w; reconcile with quartermaster rpc receipt %s %s (never retry with a new id blindly)", err, s.worker.Task, req.ID))
 	}
 	if err := rpcLoad(path, &receipt); err != nil {
 		return fail(err)
@@ -139,24 +139,24 @@ func rpcSteerCmd(cfg Config, id, request, text, by string) (rpcReply, error) {
 	if !rpcIDRE.MatchString(request) || strings.TrimSpace(text) == "" || len(text) > 1<<20 {
 		return rpcReply{}, errors.New("steer requires request-id and 1..1MiB text")
 	}
-	b, err := (Beads{}).Show(id)
+	b, err := (Tasks{}).Show(id)
 	if err != nil {
 		return rpcReply{}, err
 	}
 	if b.Status != StatusInProgress {
-		return rpcReply{}, errors.New("steering requires an in_progress bead; it cannot answer a blocker")
+		return rpcReply{}, errors.New("steering requires an in_progress task; it cannot answer a blocker")
 	}
 	auto, err := cfg.enforce(b, "steer", by)
 	if err != nil {
 		return rpcReply{}, err
 	}
-	if err := (Beads{}).Note(id, rpcSteerNote(auto, request, by, text)); err != nil {
+	if err := (Tasks{}).Note(id, rpcSteerNote(auto, request, by, text)); err != nil {
 		return rpcReply{}, err
 	}
 	return rpcClient(id, rpcRequest{Op: "steer", ID: request, Text: text})
 }
 
-// rpcSteerNote is the note a steer attempt leaves on its bead. This is an
+// rpcSteerNote is the note a steer attempt leaves on its task. This is an
 // attempted operation, not proof of model consumption. Even a human
 // invocation has a durable note; never put prompt text in the note.
 func rpcSteerNote(auto, request, by, text string) string {
@@ -166,13 +166,13 @@ func rpcSteerNote(auto, request, by, text string) string {
 
 // rpcSteerMessage routes a message sent with urgency interrupt
 // (messages.go): it steers the native-RPC worker's running turn with text
-// only when the worker is running a turn it can be steered in, its bead is
+// only when the worker is running a turn it can be steered in, its task is
 // in_progress, and by passes the steer autonomy check (class 3, the check
 // rpc steer runs). Otherwise it sends nothing and returns why, and the
 // caller delivers the message next_turn instead. st is the worker's status
 // as just read, nil when its supervisor did not answer. The steer goes out
 // under request, so the receipt it leaves is the message's.
-func rpcSteerMessage(b Bead, st *rpcStatus, request, text, by string, enforce func(Bead, string, string) (string, error), note func(id, text string) error) (rpcReply, string, error) {
+func rpcSteerMessage(b Task, st *rpcStatus, request, text, by string, enforce func(Task, string, string) (string, error), note func(id, text string) error) (rpcReply, string, error) {
 	switch {
 	case st == nil:
 		return rpcReply{}, "its native RPC supervisor did not answer", nil
@@ -181,7 +181,7 @@ func rpcSteerMessage(b Bead, st *rpcStatus, request, text, by string, enforce fu
 	case !st.Steering:
 		return rpcReply{}, "its pi cannot be steered", nil
 	case b.Status != StatusInProgress:
-		return rpcReply{}, "steering needs an in_progress bead and " + b.ID + " is " + b.Status, nil
+		return rpcReply{}, "steering needs an in_progress task and " + b.ID + " is " + b.Status, nil
 	}
 	auto, err := enforce(b, "steer", by)
 	if err != nil {

@@ -26,7 +26,7 @@ type boardRow struct {
 	// count is a header's number of rows.
 	count int
 	group Group
-	bead  Bead
+	task  Task
 	agent *Agent
 	line  string
 	color string
@@ -34,7 +34,7 @@ type boardRow struct {
 	// search is the lowercased text '/' matches: id, title, status, agent,
 	// state, PR, Linear key, labels and the section the row sits in.
 	search string
-	// prs, linear, moves and runs are for the detail pane: the bead's PRs as
+	// prs, linear, moves and runs are for the detail pane: the task's PRs as
 	// the ticker last saw them, its Linear key, where that issue should be,
 	// and its workflow runs.
 	prs     []PR
@@ -79,24 +79,24 @@ func groupColor(g Group) string {
 }
 
 // How often the board refreshes on its own. Agents are one cheap herdr call;
-// beads are a bd call that costs a second or more and queues behind every
+// tasks are a bd call that costs a second or more and queues behind every
 // worker's, so they refresh rarely and after each action.
 const (
 	agentsEvery = 2 * time.Second
 	localEvery  = 5 * time.Second
-	beadsEvery  = 30 * time.Second
+	tasksEvery  = 30 * time.Second
 )
 
 // boardEnv is everything the board reads or changes, so the model is testable
 // without bd, herdr, git or a terminal.
 type boardEnv struct {
-	beads  func() ([]Bead, error)
-	closed func() ([]Bead, error)
+	tasks  func() ([]Task, error)
+	closed func() ([]Task, error)
 	agents func() ([]Agent, error)
 	// local is the ticker's last state and the unhandled inbox, both files.
 	local  func() (TickerState, []InboxItem)
 	events func() ([]NotifyFeedEvent, []journalRecord, error)
-	show   func(id string) (Bead, error)
+	show   func(id string) (Task, error)
 	read   func(pane string) (string, error)
 	gc     func(data boardData) ([]gcItem, error)
 	// Native viewing is independent of focus/dispatch and of live agents.
@@ -124,14 +124,14 @@ type boardEnv struct {
 	setLabel       func(id, label string, on bool) error
 	setPriority    func(id string, p int) error
 	close          func(id, reason string) error
-	child          func(parent Bead, title string) (string, error)
+	child          func(parent Task, title string) (string, error)
 	create         func(title, repo, role string) (string, error)
 	prompt         func(agent, text string) error
 	askCoordinator func(text string) (string, error)
 	dispatch       func(id, kind, role string, focus bool) (string, error)
 	resume         func(id, kind string) (string, error)
 	resolve        func(id string) (string, error)
-	release        func(b Bead, days int) error
+	release        func(b Task, days int) error
 	autonomy       func(id string, n int, d time.Duration) (string, error)
 	focus          func(agent string) error
 	inboxDone      func(files []string) error
@@ -170,25 +170,25 @@ func askBoardCoordinator(cfg Config, listAgents func() ([]Agent, error), send fu
 }
 
 func liveBoardEnv(cfg Config, h Herdr) boardEnv {
-	bd := Beads{}
+	bd := Tasks{}
 	cache := boardCachePath()
 	pEnv := livePromptEnv(cfg, h)
 	pEnv.runBD = func(args ...string) ([]byte, error) {
 		out, err := bd.run(args...)
 		if err == nil && args[0] == "update" {
-			invalidateBeadsCache(bd.resolvedDir())
+			invalidateTasksCache(bd.resolvedDir())
 		}
 		return out, err
 	}
 	return boardEnv{
-		beads: func() ([]Bead, error) {
-			beads, err := bd.list("--status", strings.Join(boardStatuses, ","))
+		tasks: func() ([]Task, error) {
+			tasks, err := bd.list("--status", strings.Join(boardStatuses, ","))
 			if err == nil {
-				_ = saveBoardCache(cache, beads, time.Now())
+				_ = saveBoardCache(cache, tasks, time.Now())
 			}
-			return beads, err
+			return tasks, err
 		},
-		closed: func() ([]Bead, error) {
+		closed: func() ([]Task, error) {
 			return bd.list("--status", StatusClosed, "--brief")
 		},
 		agents: h.Agents,
@@ -255,10 +255,10 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 		setLabel:    bd.SetLabel,
 		setPriority: bd.SetPriority,
 		close: func(id, reason string) error {
-			return closeBead(cfg, liveCloseEnv(cfg), id, reason, cfg.operatorName(), io.Discard)
+			return closeTask(cfg, liveCloseEnv(cfg), id, reason, cfg.operatorName(), io.Discard)
 		},
-		child: func(parent Bead, title string) (string, error) {
-			created, err := bd.Create(BeadCreateOpts{
+		child: func(parent Task, title string) (string, error) {
+			created, err := bd.Create(TaskCreateOpts{
 				Title:    title,
 				Type:     "task",
 				Priority: parent.Priority,
@@ -274,7 +274,7 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			if role != "" && role != roleImplementer {
 				labels = append(labels, roleLabel+role)
 			}
-			created, err := bd.Create(BeadCreateOpts{
+			created, err := bd.Create(TaskCreateOpts{
 				Title:    title,
 				Type:     "task",
 				Priority: 2,
@@ -297,7 +297,7 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 			return strings.Join(lines, "; "), err
 		},
 		resolve: func(id string) (string, error) { return resolve(cfg, h, id, false) },
-		release: func(b Bead, days int) error {
+		release: func(b Task, days int) error {
 			if err := bd.Note(b.ID, fmt.Sprintf("released by quartermaster board: no agent or worktree for %dd", days)); err != nil {
 				return err
 			}
@@ -318,14 +318,14 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 type (
 	msg      any
 	cmd      func() msg
-	beadsMsg struct {
-		beads []Bead
+	tasksMsg struct {
+		tasks []Task
 		at    time.Time
 		err   error
 		seq   int
 	}
-	closedBeadsMsg struct {
-		beads []Bead
+	closedTasksMsg struct {
+		tasks []Task
 		at    time.Time
 		err   error
 	}
@@ -395,13 +395,13 @@ type board struct {
 	now func() time.Time
 
 	data boardData
-	// all is every canonical row (one per bead, used by title counts and Q);
+	// all is every canonical row (one per task, used by title counts and Q);
 	// staleRows is the optional Stale / Triage section appended for display;
 	// rows is what's shown and what selection indexes: viewRows narrowed by '/'.
 	all         []boardRow
 	staleRows   []boardRow
 	rows        []boardRow
-	closedBeads []Bead
+	closedTasks []Task
 	cur         int
 	listScroll  int
 	listHeight  int
@@ -414,27 +414,27 @@ type board struct {
 	status string
 	ask    *ask
 
-	beadsLoading, agentsLoading, localLoading bool
+	tasksLoading, agentsLoading, localLoading bool
 	closedLoading                             bool
 	closedReloadAgain                         bool
 	nativeLoading                             bool
 	nativeAt                                  time.Time
-	// reloadAgain asks for another bead load once the running one returns,
+	// reloadAgain asks for another task load once the running one returns,
 	// because an action wrote after it started.
 	reloadAgain       bool
-	beadsSeq          int
-	beadsErr          string
+	tasksSeq          int
+	tasksErr          string
 	agentsAt, localAt time.Time
-	beadsTried        time.Time
+	tasksTried        time.Time
 	closedTried       time.Time
 
-	// details caches each bead's slow lookups until a bead reload; scroll is
-	// how far the pane is scrolled, starting over on each bead.
-	details    map[string]*beadDetail
+	// details caches each task's slow lookups until a task reload; scroll is
+	// how far the pane is scrolled, starting over on each task.
+	details    map[string]*taskDetail
 	scroll     int
 	scrolledOn string
 
-	// marked tracks main-board multi-selected bead IDs for bulk actions.
+	// marked tracks main-board multi-selected task IDs for bulk actions.
 	marked map[string]bool
 
 	// ans holds the live approval prompt, structured needs_me question, or RUN
@@ -443,9 +443,9 @@ type board struct {
 	// pendingOpt tracks a numbered option (1-9) currently awaiting y/↵
 	// confirmation so viewAnswer and wide split previews highlight it inline.
 	pendingOpt     int
-	pendingOptBead string
+	pendingOptTask string
 	// pendingAnswers tracks optimistic in-flight and recently-submitted answers
-	// keyed by bead ID so row and detail/answer views reflect submission at once.
+	// keyed by task ID so row and detail/answer views reflect submission at once.
 	pendingAnswers map[string]*pendingAnswer
 
 	// Responsive layout mode and hit targets for SGR mouse/touch interaction.
@@ -500,7 +500,7 @@ func newBoard(cfg Config, env boardEnv, data boardData, now func() time.Time) *b
 		env:            env,
 		now:            now,
 		data:           data,
-		details:        map[string]*beadDetail{},
+		details:        map[string]*taskDetail{},
 		marked:         map[string]bool{},
 		gcMarked:       map[string]bool{},
 		pendingAnswers: map[string]*pendingAnswer{},
@@ -512,8 +512,8 @@ func newBoard(cfg Config, env boardEnv, data boardData, now func() time.Time) *b
 }
 
 // rowAnchor captures the user's position before rebuild() so cursor selection
-// stays in place within the same section when a bead moves sections or leaves
-// the current view, while tracking the same bead ID when it stays in section.
+// stays in place within the same section when a task moves sections or leaves
+// the current view, while tracking the same task ID when it stays in section.
 type rowAnchor struct {
 	valid      bool
 	cur        int
@@ -531,17 +531,17 @@ func captureRowAnchor(rows []boardRow, cur int) rowAnchor {
 	a := rowAnchor{
 		valid: true,
 		cur:   cur,
-		id:    rows[cur].bead.ID,
+		id:    rows[cur].task.ID,
 		group: rows[cur].group,
 	}
 	for i := cur - 1; i >= 0 && rows[i].header == ""; i-- {
 		if a.prevInSec == "" {
-			a.prevInSec = rows[i].bead.ID
+			a.prevInSec = rows[i].task.ID
 		}
 		a.sectionPos++
 	}
 	if cur+1 < len(rows) && rows[cur+1].header == "" {
-		a.nextInSec = rows[cur+1].bead.ID
+		a.nextInSec = rows[cur+1].task.ID
 	}
 	return a
 }
@@ -560,14 +560,14 @@ func restoreCursor(rows []boardRow, a rowAnchor) int {
 		if r.header != "" || r.group != a.group {
 			continue
 		}
-		if r.bead.ID == a.id {
+		if r.task.ID == a.id {
 			return i
 		}
 		secIndices = append(secIndices, i)
-		if a.nextInSec != "" && r.bead.ID == a.nextInSec {
+		if a.nextInSec != "" && r.task.ID == a.nextInSec {
 			nextIdx = i
 		}
-		if a.prevInSec != "" && r.bead.ID == a.prevInSec {
+		if a.prevInSec != "" && r.task.ID == a.prevInSec {
 			prevIdx = i
 		}
 	}
@@ -608,7 +608,7 @@ func captureScrollAnchor(rows []boardRow, scroll int) scrollAnchor {
 	if r.header != "" {
 		return scrollAnchor{valid: true, scroll: scroll, isHdr: true, group: r.group}
 	}
-	return scrollAnchor{valid: true, scroll: scroll, id: r.bead.ID, group: r.group}
+	return scrollAnchor{valid: true, scroll: scroll, id: r.task.ID, group: r.group}
 }
 
 func restoreListScroll(rows []boardRow, cur int, sa scrollAnchor, listH int, compact bool) int {
@@ -624,7 +624,7 @@ func restoreListScroll(rows []boardRow, cur int, sa scrollAnchor, listH int, com
 					found = i
 					break
 				}
-			} else if r.header == "" && r.bead.ID == sa.id && r.group == sa.group {
+			} else if r.header == "" && r.task.ID == sa.id && r.group == sa.group {
 				found = i
 				break
 			}
@@ -680,7 +680,7 @@ func clampListScroll(rows []boardRow, cur, scroll, listH int) int {
 }
 
 // clampCompactScroll is clampListScroll for 2-line compact cards (headers = 1 line,
-// bead rows = 2 lines).
+// task rows = 2 lines).
 func clampCompactScroll(rows []boardRow, cur, scroll, body int) int {
 	if len(rows) == 0 || body <= 0 {
 		return 0
@@ -757,7 +757,7 @@ func (m *board) viewRows() []boardRow {
 }
 
 // rebuild lays the rows out again from data, keeping the selection on the
-// same bead when it stays in its section, or at the user's place in that
+// same task when it stays in its section, or at the user's place in that
 // section (or nearest row) if it moved sections or left the view.
 func (m *board) rebuild() {
 	anchor := captureRowAnchor(m.rows, m.cur)
@@ -768,7 +768,7 @@ func (m *board) rebuild() {
 			if m.all[i].header != "" {
 				continue
 			}
-			if pa := m.pendingAnswers[m.all[i].bead.ID]; pa != nil {
+			if pa := m.pendingAnswers[m.all[i].task.ID]; pa != nil {
 				cp := *pa
 				m.all[i].pending = &cp
 				m.all[i].line = cp.rowLine()
@@ -776,11 +776,11 @@ func (m *board) rebuild() {
 			}
 		}
 	}
-	m.all, m.staleRows = applyBoardVisibility(m.cfg, m.data, m.closedBeads, m.all, m.sort, m.now())
+	m.all, m.staleRows = applyBoardVisibility(m.cfg, m.data, m.closedTasks, m.all, m.sort, m.now())
 	present := make(map[string]bool, len(m.all))
 	for _, r := range m.all {
 		if r.header == "" {
-			present[r.bead.ID] = true
+			present[r.task.ID] = true
 		}
 	}
 	for mid := range m.marked {
@@ -836,11 +836,11 @@ func (m *board) tick() []cmd {
 			return localMsg{st: st, inbox: inbox, snooze: sn, layer2: l2, health: health}
 		})
 	}
-	if !m.beadsLoading && now.Sub(m.beadsTried) >= beadsEvery {
-		cmds = append(cmds, m.loadBeads())
+	if !m.tasksLoading && now.Sub(m.tasksTried) >= tasksEvery {
+		cmds = append(cmds, m.loadTasks())
 	}
-	if m.env.closed != nil && !m.closedLoading && now.Sub(m.closedTried) >= beadsEvery {
-		cmds = append(cmds, m.loadClosedBeads())
+	if m.env.closed != nil && !m.closedLoading && now.Sub(m.closedTried) >= tasksEvery {
+		cmds = append(cmds, m.loadClosedTasks())
 	}
 	if m.view == viewDetail {
 		cmds = append(cmds, m.loadDetail()...)
@@ -858,23 +858,23 @@ func (m *board) tick() []cmd {
 	return cmds
 }
 
-// loadBeads starts a bead load, or asks for one after the running one.
-func (m *board) loadBeads() cmd {
-	if m.beadsLoading {
+// loadTasks starts a task load, or asks for one after the running one.
+func (m *board) loadTasks() cmd {
+	if m.tasksLoading {
 		m.reloadAgain = true
 		return nil
 	}
-	m.beadsLoading = true
-	m.beadsTried = m.now()
-	m.beadsSeq++
-	seq := m.beadsSeq
+	m.tasksLoading = true
+	m.tasksTried = m.now()
+	m.tasksSeq++
+	seq := m.tasksSeq
 	return func() msg {
-		b, err := m.env.beads()
-		return beadsMsg{beads: b, at: time.Now(), err: err, seq: seq}
+		b, err := m.env.tasks()
+		return tasksMsg{tasks: b, at: time.Now(), err: err, seq: seq}
 	}
 }
 
-func (m *board) loadClosedBeads() cmd {
+func (m *board) loadClosedTasks() cmd {
 	if m.env.closed == nil {
 		return nil
 	}
@@ -886,7 +886,7 @@ func (m *board) loadClosedBeads() cmd {
 	m.closedTried = m.now()
 	return func() msg {
 		b, err := m.env.closed()
-		return closedBeadsMsg{beads: b, at: time.Now(), err: err}
+		return closedTasksMsg{tasks: b, at: time.Now(), err: err}
 	}
 }
 
@@ -900,7 +900,7 @@ func (m *board) loadGC() cmd {
 	}
 }
 
-// loadDetail starts the selected bead's slow lookups once: bd show for its
+// loadDetail starts the selected task's slow lookups once: bd show for its
 // description, and the end of its agent's screen.
 func (m *board) loadDetail() []cmd {
 	r := m.sel()
@@ -911,20 +911,20 @@ func (m *board) loadDetail() []cmd {
 }
 
 func (m *board) loadDetailFor(r boardRow) []cmd {
-	id := r.bead.ID
+	id := r.task.ID
 	if _, ok := m.details[id]; ok {
 		return nil
 	}
 	var inbox []InboxItem
 	for _, it := range m.data.Inbox {
-		if it.Bead == id {
+		if it.Task == id {
 			inbox = append(inbox, it)
 		}
 	}
-	m.details[id] = &beadDetail{inbox: inbox}
+	m.details[id] = &taskDetail{inbox: inbox}
 	cmds := []cmd{func() msg {
 		b, err := m.env.show(id)
-		return detailResult{id, func(d *beadDetail) {
+		return detailResult{id, func(d *taskDetail) {
 			if err != nil {
 				d.fullErr = err.Error()
 				return
@@ -936,7 +936,7 @@ func (m *board) loadDetailFor(r boardRow) []cmd {
 		pane, working := r.agent.PaneID, r.agent.Status == "working"
 		cmds = append(cmds, func() msg {
 			text, err := m.env.read(pane)
-			return detailResult{id, func(d *beadDetail) {
+			return detailResult{id, func(d *taskDetail) {
 				d.tailDone = true
 				switch {
 				case err == nil:
@@ -960,19 +960,19 @@ func (m *board) apply(x msg) []cmd {
 		m.nativeAt = m.now()
 		m.data.Native = x.workers
 		m.rebuild()
-	case beadsMsg:
-		m.beadsLoading = false
+	case tasksMsg:
+		m.tasksLoading = false
 		var cmds []cmd
 		if m.reloadAgain {
 			m.reloadAgain = false
-			cmds = append(cmds, m.loadBeads())
+			cmds = append(cmds, m.loadTasks())
 		}
 		if x.err != nil {
-			m.beadsErr = x.err.Error()
+			m.tasksErr = x.err.Error()
 			return cmds
 		}
-		m.beadsErr = ""
-		m.data.Beads, m.data.BeadsAt = x.beads, x.at
+		m.tasksErr = ""
+		m.data.Tasks, m.data.TasksAt = x.tasks, x.at
 		for id, clearAfter := range m.queueDone {
 			if x.seq == 0 || x.seq > clearAfter {
 				delete(m.queueDone, id)
@@ -984,18 +984,18 @@ func (m *board) apply(x msg) []cmd {
 			}
 		}
 		// Notes and status may have moved: look the details up again.
-		m.details = map[string]*beadDetail{}
+		m.details = map[string]*taskDetail{}
 		m.rebuild()
 		return cmds
-	case closedBeadsMsg:
+	case closedTasksMsg:
 		m.closedLoading = false
 		var cmds []cmd
 		if m.closedReloadAgain {
 			m.closedReloadAgain = false
-			cmds = append(cmds, m.loadClosedBeads())
+			cmds = append(cmds, m.loadClosedTasks())
 		}
 		if x.err == nil {
-			m.closedBeads = x.beads
+			m.closedTasks = x.tasks
 			m.rebuild()
 		}
 		return cmds
@@ -1025,7 +1025,7 @@ func (m *board) apply(x msg) []cmd {
 		m.localLoading = false
 		m.localAt = m.now()
 		m.data.State, m.data.Inbox = x.st, x.inbox
-		if x.snooze.Beads != nil || m.env.snoozes != nil {
+		if x.snooze.Tasks != nil || m.env.snoozes != nil {
 			m.data.Snooze = x.snooze
 		}
 		m.data.Layer2 = x.layer2
@@ -1078,12 +1078,12 @@ func (m *board) apply(x msg) []cmd {
 					delete(m.pendingAnswers, x.answeredID)
 				} else {
 					pa.phase = pendingAnswerSent
-					pa.clearAfterSeq = m.beadsSeq
+					pa.clearAfterSeq = m.tasksSeq
 				}
 				needRebuild = true
 			}
 		}
-		if x.closeAnswer && x.err == nil && m.view == viewAnswer && m.ans != nil && (x.answeredID == "" || m.ans.beadID == x.answeredID) {
+		if x.closeAnswer && x.err == nil && m.view == viewAnswer && m.ans != nil && (x.answeredID == "" || m.ans.taskID == x.answeredID) {
 			m.view = m.ans.back
 			m.ans = nil
 		}
@@ -1093,7 +1093,7 @@ func (m *board) apply(x msg) []cmd {
 				if m.queueDone == nil {
 					m.queueDone = map[string]int{}
 				}
-				m.queueDone[x.answeredID] = m.beadsSeq
+				m.queueDone[x.answeredID] = m.tasksSeq
 			}
 			if needRebuild {
 				m.rebuild()
@@ -1101,7 +1101,7 @@ func (m *board) apply(x msg) []cmd {
 			} else {
 				m.rebuildQueue()
 			}
-			if m.view == viewAnswer && m.ans != nil && m.ans.fromQueue && (x.answeredID == "" || m.ans.beadID == x.answeredID) {
+			if m.view == viewAnswer && m.ans != nil && m.ans.fromQueue && (x.answeredID == "" || m.ans.taskID == x.answeredID) {
 				cmds = append(cmds, m.openQueueStep(min(m.queueCur, max(0, len(m.queue)-1)))...)
 			}
 		}
@@ -1112,10 +1112,10 @@ func (m *board) apply(x msg) []cmd {
 			m.quit = true
 		}
 		if x.reload {
-			cmds = append(cmds, m.loadBeads())
+			cmds = append(cmds, m.loadTasks())
 			if m.env.closed != nil {
 				m.closedTried = time.Time{}
-				if c := m.loadClosedBeads(); c != nil {
+				if c := m.loadClosedTasks(); c != nil {
 					cmds = append(cmds, c)
 				}
 			}
@@ -1139,7 +1139,7 @@ func (m *board) apply(x msg) []cmd {
 
 func (m *board) gcHas(id string) bool {
 	for _, it := range m.gc {
-		if it.bead.ID == id {
+		if it.task.ID == id {
 			return true
 		}
 	}
@@ -1186,19 +1186,19 @@ func (m *board) key(k string) []cmd {
 			switch {
 			case cancel:
 				m.ask, m.status = nil, "cancelled"
-				m.pendingOpt, m.pendingOptBead = 0, ""
+				m.pendingOpt, m.pendingOptTask = 0, ""
 			case submit && strings.TrimSpace(a.buf) == "" && !a.allowEmpty:
 				m.ask, m.status = nil, "cancelled: nothing typed"
-				m.pendingOpt, m.pendingOptBead = 0, ""
+				m.pendingOpt, m.pendingOptTask = 0, ""
 			case submit:
 				m.ask = nil
-				m.pendingOpt, m.pendingOptBead = 0, ""
+				m.pendingOpt, m.pendingOptTask = 0, ""
 				return a.then(strings.TrimSpace(a.buf))
 			}
 			return nil
 		}
 		m.ask = nil
-		m.pendingOpt, m.pendingOptBead = 0, ""
+		m.pendingOpt, m.pendingOptTask = 0, ""
 		if k == "\n" && strings.Contains(a.keys, "\r") {
 			k = "\r"
 		}
@@ -1373,7 +1373,7 @@ func (m *board) listKey(k string) []cmd {
 		m.filter.typing = true
 		return nil
 	case ":":
-		m.ask = &ask{prompt: "go to bead: ", text: true, then: func(id string) []cmd { m.jump(id); return nil }}
+		m.ask = &ask{prompt: "go to task: ", text: true, then: func(id string) []cmd { m.jump(id); return nil }}
 		return nil
 	case "s":
 		m.sort = (m.sort + 1) % 3
@@ -1390,7 +1390,7 @@ func (m *board) listKey(k string) []cmd {
 	case "r":
 		m.status = "refreshing…"
 		m.agentsAt, m.localAt, m.nativeAt, m.closedTried = time.Time{}, time.Time{}, time.Time{}, time.Time{}
-		return append(m.tick(), m.loadBeads())
+		return append(m.tick(), m.loadTasks())
 	case "T":
 		m.view = viewGC
 		return m.tick()
@@ -1408,7 +1408,7 @@ func (m *board) listKey(k string) []cmd {
 		return nil
 	case ";", "M":
 		if r := m.sel(); r != nil {
-			id := r.bead.ID
+			id := r.task.ID
 			if m.marked[id] {
 				delete(m.marked, id)
 			} else {
@@ -1428,12 +1428,12 @@ func (m *board) listKey(k string) []cmd {
 		return nil
 	}
 	if r := m.sel(); r != nil {
-		return m.beadKey(k, *r)
+		return m.taskKey(k, *r)
 	}
 	return nil
 }
 
-// jump selects the bead whose id is id, else ends with it, else contains it,
+// jump selects the task whose id is id, else ends with it, else contains it,
 // clearing a filter that hides it.
 func (m *board) jump(id string) {
 	id = strings.ToLower(id)
@@ -1444,7 +1444,7 @@ func (m *board) jump(id string) {
 			func(s string) bool { return strings.Contains(s, id) },
 		} {
 			for i, r := range rows {
-				if r.header == "" && match(strings.ToLower(r.bead.ID)) {
+				if r.header == "" && match(strings.ToLower(r.task.ID)) {
 					return i
 				}
 			}
@@ -1462,12 +1462,12 @@ func (m *board) jump(id string) {
 		m.cur = i
 		return
 	}
-	m.status = "no open bead matches " + id
+	m.status = "no open task matches " + id
 }
 
-// beadKey is the keys that act on the selected bead (or marked beads for bulk actions).
-func (m *board) beadKey(k string, r boardRow) []cmd {
-	id := r.bead.ID
+// taskKey is the keys that act on the selected task (or marked tasks for bulk actions).
+func (m *board) taskKey(k string, r boardRow) []cmd {
+	id := r.task.ID
 	switch k {
 	case "V":
 		m.openNative(r)
@@ -1532,7 +1532,7 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 		m.resumeAsk([]boardRow{r}, "")
 	case "a":
 		m.ask = &ask{prompt: "note on " + id + ": ", text: true, then: func(text string) []cmd {
-			m.local(id, func(b *Bead) { b.Notes = strings.TrimLeft(b.Notes+"\n"+text, "\n") })
+			m.local(id, func(b *Task) { b.Notes = strings.TrimLeft(b.Notes+"\n"+text, "\n") })
 			return []cmd{func() msg {
 				return doneMsg{text: "noted on " + id, err: m.env.note(id, text), reload: true}
 			}}
@@ -1552,17 +1552,17 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 			}
 			on := false
 			for _, t := range targets {
-				if !t.bead.HasLabel(LabelNext) {
+				if !t.task.HasLabel(LabelNext) {
 					on = true
 					break
 				}
 			}
 			for _, t := range targets {
-				for i := range m.data.Beads {
-					if m.data.Beads[i].ID == t.bead.ID {
-						m.data.Beads[i].Labels = without(m.data.Beads[i].Labels, LabelNext)
+				for i := range m.data.Tasks {
+					if m.data.Tasks[i].ID == t.task.ID {
+						m.data.Tasks[i].Labels = without(m.data.Tasks[i].Labels, LabelNext)
 						if on {
-							m.data.Beads[i].Labels = append(m.data.Beads[i].Labels, LabelNext)
+							m.data.Tasks[i].Labels = append(m.data.Tasks[i].Labels, LabelNext)
 						}
 					}
 				}
@@ -1570,11 +1570,11 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 			m.rebuild()
 			word := map[bool]string{true: "labelled next", false: "unlabelled next"}[on]
 			return m.bulkRun(word, targets, func(t boardRow) (string, error) {
-				return "", m.env.setLabel(t.bead.ID, LabelNext, on)
+				return "", m.env.setLabel(t.task.ID, LabelNext, on)
 			})
 		}
-		on := !r.bead.HasLabel(LabelNext)
-		m.local(id, func(b *Bead) {
+		on := !r.task.HasLabel(LabelNext)
+		m.local(id, func(b *Task) {
 			if on {
 				b.Labels = append(b.Labels, LabelNext)
 			} else {
@@ -1587,10 +1587,10 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 		}}
 	case "U", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9":
 		// When a structured needs_me question with numbered OPTIONS is visible on
-		// the selected bead, digits 1-9 answer that question directly instead of
+		// the selected task, digits 1-9 answer that question directly instead of
 		// changing its autonomy level (U and 0 still manage autonomy).
 		if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
-			if r.bead.Status == StatusNeedsMe && hasPendingRun(r.bead.Notes) {
+			if r.task.Status == StatusNeedsMe && hasPendingRun(r.task.Notes) {
 				m.status = "RUN pending: press A to inspect"
 				return nil
 			}
@@ -1606,7 +1606,7 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 				return m.pickNeedsMeOption(id, q, n, false)
 			}
 		}
-		lvl, _ := m.cfg.dialLevel(r.bead, autonomyStopped()) // the level the keys set, before the automated approval floor
+		lvl, _ := m.cfg.dialLevel(r.task, autonomyStopped()) // the level the keys set, before the automated approval floor
 		n, _ := strconv.Atoi(k)
 		if k == "U" {
 			// The usual stops: supervised, the default, autonomous, then round.
@@ -1619,7 +1619,7 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 			}
 		}
 		set := func(d time.Duration) []cmd {
-			m.local(id, func(b *Bead) { b.Labels = withLevel(b.Labels, n) })
+			m.local(id, func(b *Task) { b.Labels = withLevel(b.Labels, n) })
 			return []cmd{func() msg {
 				text, err := m.env.autonomy(id, n, d)
 				return doneMsg{text: text, err: err, reload: true}
@@ -1648,28 +1648,28 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 		statuses := map[string]string{"o": StatusOpen, "i": StatusInProgress, "b": StatusBlocked, "m": StatusNeedsMe}
 		m.ask = &ask{prompt: id + " status: o open · i in_progress · b blocked · m needs_me", keys: "oibm", then: func(a string) []cmd {
 			status := statuses[a]
-			if status == r.bead.Status {
+			if status == r.task.Status {
 				m.status = id + " is already " + status
 				return nil
 			}
-			m.local(id, func(b *Bead) { b.Status = status })
+			m.local(id, func(b *Task) { b.Status = status })
 			return []cmd{func() msg {
 				return doneMsg{text: id + " → " + status, err: m.env.setStatus(id, status), reload: true}
 			}}
 		}}
 	case "P":
-		m.ask = &ask{prompt: fmt.Sprintf("%s priority (now P%d): 0-4", id, r.bead.Priority), keys: "01234", then: func(a string) []cmd {
+		m.ask = &ask{prompt: fmt.Sprintf("%s priority (now P%d): 0-4", id, r.task.Priority), keys: "01234", then: func(a string) []cmd {
 			p := int(a[0] - '0')
-			m.local(id, func(b *Bead) { b.Priority = p })
+			m.local(id, func(b *Task) { b.Priority = p })
 			return []cmd{func() msg {
 				return doneMsg{text: fmt.Sprintf("%s → P%d", id, p), err: m.env.setPriority(id, p), reload: true}
 			}}
 		}}
 	case "+":
 		m.ask = &ask{prompt: "child task of " + id + ", title: ", text: true, then: func(title string) []cmd {
-			m.ask = confirm(fmt.Sprintf("create task %q under %s (P%d)?", title, id, r.bead.Priority), func() []cmd {
+			m.ask = confirm(fmt.Sprintf("create task %q under %s (P%d)?", title, id, r.task.Priority), func() []cmd {
 				return []cmd{func() msg {
-					child, err := m.env.child(r.bead, title)
+					child, err := m.env.child(r.task, title)
 					return doneMsg{text: "created " + child + " under " + id, err: err, reload: true}
 				}}
 			})
@@ -1684,7 +1684,7 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 			m.ask = &ask{prompt: "close " + rowIDs(targets) + ", reason: ", text: true, then: func(reason string) []cmd {
 				m.ask = confirm(fmt.Sprintf("close %s: %q?", rowIDs(targets), reason), func() []cmd {
 					return m.bulkRun("closed", targets, func(t boardRow) (string, error) {
-						return "", m.env.close(t.bead.ID, reason)
+						return "", m.env.close(t.task.ID, reason)
 					})
 				})
 				return nil
@@ -1706,7 +1706,7 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 		}
 		m.ask = confirm("quartermaster resolve "+rowIDs(targets)+" (remove worktree/role dir, never --force)?", func() []cmd {
 			if len(targets) == 1 && len(m.marked) == 0 {
-				tid := targets[0].bead.ID
+				tid := targets[0].task.ID
 				m.status = "resolving " + tid + "…"
 				return []cmd{func() msg {
 					text, err := m.env.resolve(tid)
@@ -1714,7 +1714,7 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 				}}
 			}
 			return m.bulkRun("resolved", targets, func(t boardRow) (string, error) {
-				return m.env.resolve(t.bead.ID)
+				return m.env.resolve(t.task.ID)
 			})
 		})
 	case "o":
@@ -1732,7 +1732,7 @@ func (m *board) beadKey(k string, r boardRow) []cmd {
 			m.status = m.copied(r.run, "copied the command")
 		}
 	case "b":
-		m.handoff = func() error { return pageBead(id) }
+		m.handoff = func() error { return pageTask(id) }
 	}
 	return nil
 }
@@ -1761,13 +1761,13 @@ func (m *board) boardTargets() ([]boardRow, bool) {
 	var out []boardRow
 	seen := make(map[string]bool, len(m.marked))
 	for _, r := range m.rows {
-		if r.header == "" && m.marked[r.bead.ID] && !seen[r.bead.ID] {
-			seen[r.bead.ID] = true
+		if r.header == "" && m.marked[r.task.ID] && !seen[r.task.ID] {
+			seen[r.task.ID] = true
 			out = append(out, r)
 		}
 	}
 	if len(out) == 0 {
-		m.status = "no marked beads match current filter (esc clears filter)"
+		m.status = "no marked tasks match current filter (esc clears filter)"
 		return nil, false
 	}
 	return out, true
@@ -1786,7 +1786,7 @@ func filterRowsWithoutAgent(rows []boardRow) []boardRow {
 func rowIDs(rows []boardRow) string {
 	s := make([]string, 0, len(rows))
 	for _, r := range rows {
-		s = append(s, r.bead.ID)
+		s = append(s, r.task.ID)
 	}
 	if len(s) > 3 {
 		return fmt.Sprintf("%s and %d more", strings.Join(s[:3], ", "), len(s)-3)
@@ -1803,20 +1803,20 @@ func (m *board) toggleSectionMarks() {
 	}
 	anyMarked := false
 	for _, r := range sec {
-		if m.marked[r.bead.ID] {
+		if m.marked[r.task.ID] {
 			anyMarked = true
 			break
 		}
 	}
 	if anyMarked {
 		for _, r := range sec {
-			delete(m.marked, r.bead.ID)
+			delete(m.marked, r.task.ID)
 		}
 		m.status = fmt.Sprintf("unmarked %d in section", len(sec))
 		return
 	}
 	for _, r := range sec {
-		m.marked[r.bead.ID] = true
+		m.marked[r.task.ID] = true
 	}
 	m.status = fmt.Sprintf("marked %d in section", len(sec))
 }
@@ -1840,17 +1840,17 @@ func (m *board) sectionRows() []boardRow {
 // acted row and summarizing successes and errors.
 func (m *board) bulkRun(done string, rows []boardRow, do func(boardRow) (string, error)) []cmd {
 	for _, r := range rows {
-		delete(m.marked, r.bead.ID)
+		delete(m.marked, r.task.ID)
 	}
 	m.status = fmt.Sprintf("%s: working on %d…", done, len(rows))
 	return []cmd{func() msg {
 		var ok, errs []string
 		for _, r := range rows {
 			if _, err := do(r); err != nil {
-				errs = append(errs, r.bead.ID+": "+err.Error())
+				errs = append(errs, r.task.ID+": "+err.Error())
 				continue
 			}
-			ok = append(ok, r.bead.ID)
+			ok = append(ok, r.task.ID)
 		}
 		text := fmt.Sprintf("%s %d", done, len(ok))
 		if len(ok) > 0 && len(ok) <= 3 {
@@ -1865,8 +1865,8 @@ func (m *board) bulkRun(done string, rows []boardRow, do func(boardRow) (string,
 }
 
 // dispatchAsk confirms, then starts a worker (or bulk workers) on rows. When
-// role is empty and not explicitly chosen, a single bead defaults to any
-// role:<name> label on the bead; pressing r on the confirmation lets the user
+// role is empty and not explicitly chosen, a single task defaults to any
+// role:<name> label on the task; pressing r on the confirmation lets the user
 // pick any built-in or configured [roles.<name>] role before starting.
 func (m *board) dispatchAsk(rows []boardRow, kind, role string, roleChosen bool) {
 	if len(rows) == 0 {
@@ -1875,7 +1875,7 @@ func (m *board) dispatchAsk(rows []boardRow, kind, role string, roleChosen bool)
 	single := len(rows) == 1 && len(m.marked) == 0
 	effectiveName := role
 	if !roleChosen && effectiveName == "" && len(rows) == 1 {
-		labelRole, err := beadRole(rows[0].bead)
+		labelRole, err := taskRole(rows[0].task)
 		if err != nil {
 			m.status = err.Error()
 			return
@@ -1909,7 +1909,7 @@ func (m *board) dispatchAsk(rows []boardRow, kind, role string, roleChosen bool)
 		if !eff.Worktree {
 			where = "in an isolated role dir (no worktree)"
 		}
-		prompt = fmt.Sprintf("start %s on %s%s %s?  y/n · r role", who, rows[0].bead.ID, roleNote, where)
+		prompt = fmt.Sprintf("start %s on %s%s %s?  y/n · r role", who, rows[0].task.ID, roleNote, where)
 	} else {
 		prompt = fmt.Sprintf("start %s on %s%s?  y/n · r role", who, rowIDs(rows), roleNote)
 	}
@@ -1922,7 +1922,7 @@ func (m *board) dispatchAsk(rows []boardRow, kind, role string, roleChosen bool)
 			return nil
 		}
 		if single {
-			id := rows[0].bead.ID
+			id := rows[0].task.ID
 			useRPC := m.cfg.implicitRPCBackend(kind, eff)
 			m.status = "starting " + id + "…"
 			return []cmd{func() msg {
@@ -1931,20 +1931,20 @@ func (m *board) dispatchAsk(rows []boardRow, kind, role string, roleChosen bool)
 			}}
 		}
 		return m.bulkRun("started", rows, func(r boardRow) (string, error) {
-			return m.env.dispatch(r.bead.ID, kind, dispatchRole, false)
+			return m.env.dispatch(r.task.ID, kind, dispatchRole, false)
 		})
 	}}
 }
 
 // dispatchRolePick opens the [roles.<name>] role picker directly (D key),
-// defaulting to any role:<name> label on the bead, then confirms dispatch.
+// defaulting to any role:<name> label on the task, then confirms dispatch.
 func (m *board) dispatchRolePick(rows []boardRow, kind string) {
 	if len(rows) == 0 {
 		return
 	}
 	defRole := roleImplementer
 	if len(rows) == 1 {
-		labelRole, err := beadRole(rows[0].bead)
+		labelRole, err := taskRole(rows[0].task)
 		if err != nil {
 			m.status = err.Error()
 			return
@@ -2021,9 +2021,9 @@ func (m *board) resumeAsk(rows []boardRow, kind string) {
 	var prompt string
 	switch {
 	case single && kind == "":
-		prompt = fmt.Sprintf("resume %s's last agent conversation in its worktree?  y/n · a agent (c/x/m/i/t)", rows[0].bead.ID)
+		prompt = fmt.Sprintf("resume %s's last agent conversation in its worktree?  y/n · a agent (c/x/m/i/t)", rows[0].task.ID)
 	case single:
-		prompt = fmt.Sprintf("resume %s with %s?  y/n · a agent (d/c/x/m/i/t)", rows[0].bead.ID, kind)
+		prompt = fmt.Sprintf("resume %s with %s?  y/n · a agent (d/c/x/m/i/t)", rows[0].task.ID, kind)
 	case kind == "":
 		prompt = fmt.Sprintf("resume %s?  y/n · a agent (c/x/m/i/t)", rowIDs(rows))
 	default:
@@ -2042,7 +2042,7 @@ func (m *board) resumeAsk(rows []boardRow, kind string) {
 			return nil
 		}
 		if single {
-			id := rows[0].bead.ID
+			id := rows[0].task.ID
 			m.status = "resuming " + id + "…"
 			return []cmd{func() msg {
 				text, err := m.env.resume(id, kind)
@@ -2050,7 +2050,7 @@ func (m *board) resumeAsk(rows []boardRow, kind string) {
 			}}
 		}
 		return m.bulkRun("resumed", rows, func(r boardRow) (string, error) {
-			return m.env.resume(r.bead.ID, kind)
+			return m.env.resume(r.task.ID, kind)
 		})
 	}}
 }
@@ -2067,10 +2067,10 @@ func (m *board) pickResumeAgentAsk(rows []boardRow) {
 	}}
 }
 
-// createAsk drives top-level bead creation (N): title, optional repo label
+// createAsk drives top-level task creation (N): title, optional repo label
 // (when [repos] is configured), optional role, and create vs create+dispatch.
 func (m *board) createAsk() {
-	m.ask = &ask{prompt: "new bead title: ", text: true, then: func(title string) []cmd {
+	m.ask = &ask{prompt: "new task title: ", text: true, then: func(title string) []cmd {
 		if len(m.cfg.Repos) > 0 {
 			m.pickCreateRepo(title)
 			return nil
@@ -2145,7 +2145,7 @@ func (m *board) confirmCreate(title, repo, role string) {
 	prompt := fmt.Sprintf("create %q%s?  y create · d create+dispatch · n cancel", shortTitle(title, 36), suffix)
 	m.ask = &ask{prompt: prompt, keys: "yd", then: func(k string) []cmd {
 		if m.env.create == nil {
-			m.status = "bead creation unavailable"
+			m.status = "task creation unavailable"
 			return nil
 		}
 		dispatchNow := k == "d"
@@ -2155,7 +2155,7 @@ func (m *board) confirmCreate(title, repo, role string) {
 				useRPC = m.cfg.implicitRPCBackend("", eff)
 			}
 		}
-		m.status = "creating bead…"
+		m.status = "creating task…"
 		return []cmd{func() msg {
 			id, err := m.env.create(title, repo, role)
 			if err != nil {
@@ -2189,12 +2189,12 @@ func (m *board) askCoordinatorBar() {
 	}}
 }
 
-// answer prompts the bead's worker with the user's reply. Only an idle (or
+// answer prompts the task's worker with the user's reply. Only an idle (or
 // done) agent is prompted with free text: a working one is mid-turn, and a
 // blocked one at a tool-approval prompt goes through openAnswer's hash-verified
 // option path instead of raw pane text.
 func (m *board) answer(r boardRow) {
-	id := r.bead.ID
+	id := r.task.ID
 	if m.guardAnswerInFlight(id) {
 		return
 	}
@@ -2248,12 +2248,12 @@ func unanswerable(a *Agent) string {
 	return ""
 }
 
-// local changes the bead in place so the board shows an action at once; the
+// local changes the task in place so the board shows an action at once; the
 // reload that follows replaces it with what bd has.
-func (m *board) local(id string, f func(*Bead)) {
-	for i := range m.data.Beads {
-		if m.data.Beads[i].ID == id {
-			f(&m.data.Beads[i])
+func (m *board) local(id string, f func(*Task)) {
+	for i := range m.data.Tasks {
+		if m.data.Tasks[i].ID == id {
+			f(&m.data.Tasks[i])
 		}
 	}
 	m.rebuild()
@@ -2273,7 +2273,7 @@ func without(list []string, x string) []string {
 func (m *board) gcTargets() []gcItem {
 	var out []gcItem
 	for _, it := range m.gc {
-		if m.gcMarked[it.bead.ID] {
+		if m.gcMarked[it.task.ID] {
 			out = append(out, it)
 		}
 	}
@@ -2299,7 +2299,7 @@ func (m *board) gcKey(k string) []cmd {
 		m.gcCur = max(0, len(m.gc)-1)
 	case " ":
 		if m.gcCur < len(m.gc) {
-			id := m.gc[m.gcCur].bead.ID
+			id := m.gc[m.gcCur].task.ID
 			if m.gcMarked[id] {
 				delete(m.gcMarked, id)
 			} else {
@@ -2312,7 +2312,7 @@ func (m *board) gcKey(k string) []cmd {
 			m.gcMarked = map[string]bool{}
 		} else {
 			for _, it := range m.gc {
-				m.gcMarked[it.bead.ID] = true
+				m.gcMarked[it.task.ID] = true
 			}
 		}
 	case "r":
@@ -2330,7 +2330,7 @@ func (m *board) gcKey(k string) []cmd {
 		}
 		m.ask = &ask{prompt: "close " + itemIDs(items) + ", reason: ", text: true, then: func(reason string) []cmd {
 			m.ask = confirm(fmt.Sprintf("close %s: %q?", itemIDs(items), reason), func() []cmd {
-				return m.gcRun("closed", items, func(it gcItem) (string, error) { return "", m.env.close(it.bead.ID, reason) })
+				return m.gcRun("closed", items, func(it gcItem) (string, error) { return "", m.env.close(it.task.ID, reason) })
 			})
 			return nil
 		}}
@@ -2342,7 +2342,7 @@ func (m *board) gcKey(k string) []cmd {
 		now := m.now()
 		m.ask = confirm("release "+itemIDs(items)+" back to open (a note, then status open)?", func() []cmd {
 			return m.gcRun("released", items, func(it gcItem) (string, error) {
-				return "", m.env.release(it.bead, daysSince(it.bead.UpdatedAt, now))
+				return "", m.env.release(it.task, daysSince(it.task.UpdatedAt, now))
 			})
 		})
 	case "d":
@@ -2351,7 +2351,7 @@ func (m *board) gcKey(k string) []cmd {
 			return nil
 		}
 		m.ask = confirm("quartermaster resolve "+itemIDs(items)+" (remove the worktree, and the branch once merged)?", func() []cmd {
-			return m.gcRun("resolved", items, func(it gcItem) (string, error) { return m.env.resolve(it.bead.ID) })
+			return m.gcRun("resolved", items, func(it gcItem) (string, error) { return m.env.resolve(it.task.ID) })
 		})
 	case "i":
 		items := pick(m.gcTargets(), func(it gcItem) bool { return it.canDismiss })
@@ -2375,17 +2375,17 @@ func (m *board) none(items []gcItem, what string) bool {
 // reports what it did and what failed.
 func (m *board) gcRun(done string, items []gcItem, do func(gcItem) (string, error)) []cmd {
 	for _, it := range items {
-		delete(m.gcMarked, it.bead.ID)
+		delete(m.gcMarked, it.task.ID)
 	}
 	m.status = fmt.Sprintf("%s: working on %d…", done, len(items))
 	return []cmd{func() msg {
 		var ok, errs []string
 		for _, it := range items {
 			if _, err := do(it); err != nil {
-				errs = append(errs, it.bead.ID+": "+err.Error())
+				errs = append(errs, it.task.ID+": "+err.Error())
 				continue
 			}
-			ok = append(ok, it.bead.ID)
+			ok = append(ok, it.task.ID)
 		}
 		text := fmt.Sprintf("%s %d", done, len(ok))
 		if len(ok) > 0 && len(ok) <= 3 {
@@ -2412,7 +2412,7 @@ func pick(items []gcItem, ok func(gcItem) bool) []gcItem {
 func itemIDs(items []gcItem) string {
 	var s []string
 	for _, it := range items {
-		s = append(s, it.bead.ID)
+		s = append(s, it.task.ID)
 	}
 	if len(s) > 3 {
 		return fmt.Sprintf("%s and %d more", strings.Join(s[:3], ", "), len(s)-3)
@@ -2643,11 +2643,11 @@ type boardRunOpts struct {
 	Decision string
 }
 
-// startBoard is the board's first state: beads from the last board's cache,
+// startBoard is the board's first state: tasks from the last board's cache,
 // so the first paint waits on nothing slow, and agents and ticker state read
-// now, since both are cheap. The first tick loads beads from bd.
+// now, since both are cheap. The first tick loads tasks from bd.
 func startBoard(cfg Config, env boardEnv, cache string, now func() time.Time) *board {
-	beads, at := loadBoardCache(cache)
+	tasks, at := loadBoardCache(cache)
 	st, inbox := env.local()
 	var sn SnoozeState
 	if env.snoozes != nil {
@@ -2657,7 +2657,7 @@ func startBoard(cfg Config, env boardEnv, cache string, now func() time.Time) *b
 	if env.health != nil {
 		health = env.health()
 	}
-	m := newBoard(cfg, env, boardData{Beads: beads, BeadsAt: at, State: st, Inbox: inbox, Snooze: sn, Health: health}, now)
+	m := newBoard(cfg, env, boardData{Tasks: tasks, TasksAt: at, State: st, Inbox: inbox, Snooze: sn, Health: health}, now)
 	m.localAt = now()
 	if agents, err := env.agents(); err == nil {
 		m.data.Agents = agents

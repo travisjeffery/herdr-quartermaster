@@ -144,9 +144,9 @@ func rpcID() string {
 }
 
 // Each record is a backend reservation, including when stopped. Dispatching
-// the same bead through Herdr must not open a second writer to its worktree.
+// the same task through Herdr must not open a second writer to its worktree.
 type rpcWorker struct {
-	Bead     string       `json:"bead"`
+	Task     string       `json:"bead"` // compat: phase B (#434)
 	Cwd      string       `json:"cwd"`
 	Branch   string       `json:"branch"`
 	Args     []string     `json:"args"`
@@ -155,7 +155,7 @@ type rpcWorker struct {
 	Fork     *rpcFork     `json:"fork,omitempty"`
 }
 type rpcStatus struct {
-	Bead        string    `json:"bead"`
+	Task        string    `json:"bead"` // compat: phase B (#434)
 	Phase       string    `json:"phase"`
 	PID         int       `json:"supervisor_pid"`
 	ChildPID    int       `json:"pi_pid"`
@@ -214,7 +214,7 @@ func rpcExists(id string) bool {
 }
 func rpcLease(id string) (*os.File, error) {
 	if !rpcIDRE.MatchString(id) {
-		return nil, errors.New("invalid bead id")
+		return nil, errors.New("invalid task id")
 	}
 	if err := rpcPrivateDir(rpcRoot()); err != nil {
 		return nil, err
@@ -234,7 +234,7 @@ func rpcLease(id string) (*os.File, error) {
 }
 func rpcClient(id string, req rpcRequest) (rpcReply, error) {
 	if !rpcIDRE.MatchString(id) {
-		return rpcReply{}, errors.New("invalid bead id")
+		return rpcReply{}, errors.New("invalid task id")
 	}
 	c, err := net.DialTimeout("unix", rpcSocket(id), time.Second)
 	if err != nil {
@@ -282,7 +282,7 @@ type rpcSupervisor struct {
 
 func (s *rpcSupervisor) saveLocked() error {
 	s.status.Updated = time.Now()
-	return rpcSave(filepath.Join(rpcDir(s.worker.Bead), "status.json"), s.status)
+	return rpcSave(filepath.Join(rpcDir(s.worker.Task), "status.json"), s.status)
 }
 func (s *rpcSupervisor) phaseLocked(phase string) {
 	if !s.stopping {
@@ -344,7 +344,7 @@ func (s *rpcSupervisor) event(raw []byte, rec rpcRecord) error {
 		}
 		// Persist late prompt responses even after the request/client timed out.
 		if (rec.Command == "prompt" || rec.Command == "steer") && rpcIDRE.MatchString(rec.ID) {
-			path := filepath.Join(rpcDir(s.worker.Bead), "requests", rec.ID+".json")
+			path := filepath.Join(rpcDir(s.worker.Task), "requests", rec.ID+".json")
 			var receipt rpcReceipt
 			if err := rpcLoad(path, &receipt); err != nil {
 				return err
@@ -426,9 +426,9 @@ func (s *rpcSupervisor) blockDialog(rec rpcRecord) {
 	}
 	_, _ = p.call("block-"+rpcID(), "clear_queue", nil, rpcCommandTimeout)
 	_, _ = p.call("block-"+rpcID(), "abort", nil, rpcCommandTimeout)
-	bd := Beads{actor: "quartermaster"}
-	_ = bd.Note(s.worker.Bead, "RPC worker needs a human: unsupported extension dialog "+rec.Method+": "+rec.Title+". Inspect quartermaster rpc events "+s.worker.Bead+"; stop before an explicit TUI fallback. No approval was granted.")
-	_ = bd.SetStatus(s.worker.Bead, StatusNeedsMe)
+	bd := Tasks{actor: "quartermaster"}
+	_ = bd.Note(s.worker.Task, "RPC worker needs a human: unsupported extension dialog "+rec.Method+": "+rec.Title+". Inspect quartermaster rpc events "+s.worker.Task+"; stop before an explicit TUI fallback. No approval was granted.")
+	_ = bd.SetStatus(s.worker.Task, StatusNeedsMe)
 }
 func (s *rpcSupervisor) handle(req rpcRequest) rpcReply {
 	fail := func(err error) rpcReply { return rpcReply{Error: err.Error()} }
@@ -438,7 +438,7 @@ func (s *rpcSupervisor) handle(req rpcRequest) rpcReply {
 		st := s.status
 		stopping := s.stopping
 		s.mu.Unlock()
-		if rpcParked(s.worker.Bead) && !stopping {
+		if rpcParked(s.worker.Task) && !stopping {
 			st.Phase = "parked"
 		}
 		return rpcReply{OK: true, Status: &st}
@@ -447,7 +447,7 @@ func (s *rpcSupervisor) handle(req rpcRequest) rpcReply {
 			return fail(errors.New("invalid request id"))
 		}
 		var r rpcReceipt
-		if err := rpcLoad(filepath.Join(rpcDir(s.worker.Bead), "requests", req.ID+".json"), &r); err != nil {
+		if err := rpcLoad(filepath.Join(rpcDir(s.worker.Task), "requests", req.ID+".json"), &r); err != nil {
 			return fail(err)
 		}
 		return rpcReply{OK: true, Receipt: &r}
@@ -461,14 +461,14 @@ func (s *rpcSupervisor) handle(req rpcRequest) rpcReply {
 		if s.stopping || s.status.Error != "" || s.status.Phase != "idle" || (s.worker.Adoption == nil && s.worker.Handoff == nil && s.worker.Fork == nil) {
 			return fail(errors.New("only an idle, healthy adopted, handed-off or forked worker can leave parking"))
 		}
-		b, err := (Beads{}).Show(s.worker.Bead)
+		b, err := (Tasks{}).Show(s.worker.Task)
 		if err != nil {
 			return fail(err)
 		}
 		if b.Status != StatusInProgress {
-			return fail(errors.New("resolve the bead blocker explicitly first; migration never grants approval"))
+			return fail(errors.New("resolve the task blocker explicitly first; migration never grants approval"))
 		}
-		if err := os.Remove(rpcParkPath(s.worker.Bead)); err != nil {
+		if err := os.Remove(rpcParkPath(s.worker.Task)); err != nil {
 			return fail(err)
 		}
 		return rpcReply{OK: true}
@@ -555,7 +555,7 @@ func rpcServe(cfg Config, id string) error {
 			return errors.New("adoption prepared but not verified; use rpc adopt after old owner exits")
 		}
 		if !w.Adoption.Completed {
-			b, err := (Beads{}).Show(id)
+			b, err := (Tasks{}).Show(id)
 			if err != nil {
 				return err
 			}
@@ -576,7 +576,7 @@ func rpcServe(cfg Config, id string) error {
 			return errors.New("handoff guard environment changed")
 		}
 		if !a.Completed {
-			b, err := (Beads{}).Show(id)
+			b, err := (Tasks{}).Show(id)
 			if err != nil {
 				return err
 			}
@@ -634,7 +634,7 @@ func rpcServe(cfg Config, id string) error {
 		return err
 	}
 	defer stderr.Close()
-	s := &rpcSupervisor{worker: w, status: rpcStatus{Steering: true, CoordinatorFence: true, GracefulStop: true, Generation: rpcID(), Bead: id, Phase: "starting", PID: os.Getpid(), Seq: prev.Seq + 1, SessionID: prev.SessionID, SessionFile: prev.SessionFile}, log: log, stop: make(chan struct{})}
+	s := &rpcSupervisor{worker: w, status: rpcStatus{Steering: true, CoordinatorFence: true, GracefulStop: true, Generation: rpcID(), Task: id, Phase: "starting", PID: os.Getpid(), Seq: prev.Seq + 1, SessionID: prev.SessionID, SessionFile: prev.SessionFile}, log: log, stop: make(chan struct{})}
 	s.compactor.budget = cfg.Workers.contextBudget()
 	s.status.RunStarted, s.status.RunEnded = prev.RunStarted, prev.RunEnded
 	s.status.Activity, s.status.ActivityAt = prev.Activity, prev.ActivityAt
@@ -886,9 +886,9 @@ func rpcProtectedEnvKey(k string) bool {
 		k == "PI_MODEL" ||
 		k == "PI_PROVIDER" ||
 		k == "PI_REASONING_LEVEL" ||
-		k == "BEADS_ACTOR" ||
-		k == "BEADS_DIR" ||
-		k == "QUARTERMASTER_BEAD" ||
+		k == compatEnvTasksActor ||
+		k == compatEnvTasksDir ||
+		k == compatEnvTask ||
 		k == "QUARTERMASTER_ROLE" ||
 		k == "QUARTERMASTER_AUTORESEARCH_MANIFEST" ||
 		k == "QUARTERMASTER_EXEC_SOCKET" ||
@@ -916,14 +916,14 @@ func validateRPCAgentEnv(env []string) error {
 	return nil
 }
 
-// Preserve the same Beads attribution and executor shims as TUI workers.
+// Preserve the same Tasks attribution and executor shims as TUI workers.
 // Clear inherited pane/session identity, so neither pi nor tools attribute
 // this worker to the coordinator's terminal or session, and the coordinator
 // layer a delegated Layer 2 dispatching it runs under: a worker is no layer.
 func rpcWorkerEnv(cfg Config, id string) []string {
 	backend, backendErr := cfg.resolvedStoreBackend(os.Getenv)
 	pg := backendErr == nil && backend == storeBackendPG
-	omitBeadsDir := pg || backendErr != nil
+	omitTasksDir := pg || backendErr != nil
 	env := []string{}
 	indexByKey := map[string]int{}
 	setEnv := func(k, kv string) {
@@ -939,8 +939,8 @@ func rpcWorkerEnv(cfg Config, id string) []string {
 		if !ok {
 			continue
 		}
-		if k == "BEADS_DIR" {
-			if omitBeadsDir || cfg.BeadsDir != "" {
+		if k == compatEnvTasksDir {
+			if omitTasksDir || cfg.TasksDir != "" {
 				continue
 			}
 			setEnv(k, kv)
@@ -958,15 +958,15 @@ func rpcWorkerEnv(cfg Config, id string) []string {
 		}
 		setEnv(k, kv)
 	}
-	env = append(env, "BEADS_ACTOR=pi", "QUARTERMASTER_BEAD="+id, "QUARTERMASTER_RPC=1", "QUARTERMASTER_STATE_DIR="+stateDir())
+	env = append(env, compatEnvTasksActorPi, compatEnvTaskAssign+id, "QUARTERMASTER_RPC=1", "QUARTERMASTER_STATE_DIR="+stateDir())
 	if manifestPath, ok := hasAutoresearchManifest(id); ok {
 		env = append(env, "QUARTERMASTER_ROLE="+roleAutoresearch, "QUARTERMASTER_AUTORESEARCH_MANIFEST="+manifestPath)
 	}
-	if !omitBeadsDir && cfg.BeadsDir != "" {
-		env = append(env, "BEADS_DIR="+cfg.BeadsDir)
+	if !omitTasksDir && cfg.TasksDir != "" {
+		env = append(env, compatEnvTasksDirAssign+cfg.TasksDir)
 	}
 	if execOpen(id) {
-		env = append(env, "QUARTERMASTER_EXEC_SOCKET="+beadSocket(id))
+		env = append(env, "QUARTERMASTER_EXEC_SOCKET="+taskSocket(id))
 		if qm, err := shimBinary(); err == nil {
 			if dir, err := writeShims(qm); err == nil {
 				env = prependPathEnv(env, dir)

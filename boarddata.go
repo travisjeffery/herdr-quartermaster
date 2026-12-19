@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// The board shows every bead that isn't closed. Threads (in_progress,
-// needs_me, blocked) sit in their Group; open beads follow, those labelled
+// The board shows every task that isn't closed. Threads (in_progress,
+// needs_me, blocked) sit in their Group; open tasks follow, those labelled
 // next first, then the backlog.
 const (
 	sectionNext    = GroupNoAgent + 1
@@ -33,12 +33,12 @@ func sectionName(g Group) string {
 // its lock behind every worker's, so the board makes one.
 var boardStatuses = []string{StatusOpen, StatusInProgress, StatusNeedsMe, StatusBlocked}
 
-// boardData is what the rows are built from. Beads come from bd, slowly and
+// boardData is what the rows are built from. Tasks come from bd, slowly and
 // rarely; agents, ticker state and inbox from herdr and local files, cheaply
 // and often.
 type boardData struct {
-	Beads   []Bead    `json:"beads"`
-	BeadsAt time.Time `json:"beads_at"`
+	Tasks   []Task    `json:"beads"`    // compat: phase B (#434)
+	TasksAt time.Time `json:"beads_at"` // compat: phase B (#434)
 	Agents  []Agent   `json:"-"`
 	State   TickerState
 	Inbox   []InboxItem
@@ -54,19 +54,19 @@ type boardData struct {
 
 func boardCachePath() string { return filepath.Join(stateDir(), "board.json") }
 
-// loadBoardCache is the beads the last board saw, for a first paint that
+// loadBoardCache is the tasks the last board saw, for a first paint that
 // doesn't wait on bd. A missing or unreadable cache is an empty board.
-func loadBoardCache(path string) ([]Bead, time.Time) {
+func loadBoardCache(path string) ([]Task, time.Time) {
 	var c boardData
 	b, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(b, &c) != nil {
 		return nil, time.Time{}
 	}
-	return c.Beads, c.BeadsAt
+	return c.Tasks, c.TasksAt
 }
 
-func saveBoardCache(path string, beads []Bead, at time.Time) error {
-	b, err := json.Marshal(boardData{Beads: beads, BeadsAt: at})
+func saveBoardCache(path string, tasks []Task, at time.Time) error {
+	b, err := json.Marshal(boardData{Tasks: tasks, TasksAt: at})
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func (s sortMode) String() string {
 	return [...]string{"priority", "recent", "oldest"}[s]
 }
 
-// buildRows lays out every bead in data as sections of rows, in Group order
+// buildRows lays out every task in data as sections of rows, in Group order
 // and then next and backlog, each sorted by mode. Empty sections are left out.
 func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 	byName := map[string]Agent{}
@@ -96,14 +96,14 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 		}
 	}
 	live := map[string]bool{}
-	for _, b := range data.Beads {
+	for _, b := range data.Tasks {
 		live[b.ID] = true
 	}
 	now := time.Now()
 	auto := loadAutonomySnapshot(now)
-	children := openChildCounts(data.Beads)
+	children := openChildCounts(data.Tasks)
 	sections := map[Group][]boardRow{}
-	for _, b := range data.Beads {
+	for _, b := range data.Tasks {
 		if b.Status != StatusOpen && b.Status != StatusInProgress && b.Status != StatusNeedsMe && b.Status != StatusBlocked {
 			continue
 		}
@@ -126,7 +126,7 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 	if len(data.Layer2) > 0 {
 		sections[GroupNeedsYou] = append(sections[GroupNeedsYou], layer2Row(data.Layer2))
 	}
-	rows := make([]boardRow, 0, len(data.Beads)+len(sections))
+	rows := make([]boardRow, 0, len(data.Tasks)+len(sections))
 	for g := GroupNeedsYou; g <= sectionBacklog; g++ {
 		list := sections[g]
 		if len(list) == 0 {
@@ -140,15 +140,15 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 }
 
 // layer2Row is the one row standing for the questions Layer 2's own pi
-// raised: its target in place of a bead, blocked at the oldest, which A
+// raised: its target in place of a task, blocked at the oldest, which A
 // answers like a worker's prompt (workerPrompt, answerPromptVia).
 func layer2Row(ds []layer2Decision) boardRow {
 	line := "Layer 2 asks: " + ds[0].prompt().Summary()
 	if len(ds) > 1 {
 		line += fmt.Sprintf(" (+%d more)", len(ds)-1)
 	}
-	b := Bead{ID: layer2Target, Title: "the background coordinator (Layer 2) asks the operator", Status: StatusNeedsMe, UpdatedAt: ds[0].RaisedAt}
-	r := boardRow{bead: b, agent: layer2Agent(), group: GroupNeedsYou, line: line, color: groupColor(GroupNeedsYou)}
+	b := Task{ID: layer2Target, Title: "the background coordinator (Layer 2) asks the operator", Status: StatusNeedsMe, UpdatedAt: ds[0].RaisedAt}
+	r := boardRow{task: b, agent: layer2Agent(), group: GroupNeedsYou, line: line, color: groupColor(GroupNeedsYou)}
 	r.search = searchText(sectionName(GroupNeedsYou), layer2Target, b.Title, line)
 	return r
 }
@@ -157,13 +157,13 @@ func threadRow(st TickerState, th Thread) boardRow {
 	state := th.derived()
 	g := state.group()
 	line := stateLine(th)
-	if role, err := beadRole(th.Bead); err == nil && role != "" && role != roleImplementer {
+	if role, err := taskRole(th.Task); err == nil && role != "" && role != roleImplementer {
 		line += " · role:" + role
 	}
-	r := boardRow{state: &state, bead: th.Bead, agent: th.Agent, group: g, line: line, color: groupColor(g), run: runCommand(th),
-		prs: linkedPRs(st, th.Bead), linear: th.Linear, moves: linearMoves([]Thread{th}), runs: th.Runs}
-	if th.Bead.Status == StatusNeedsMe && state.Kind == ThreadWaiting && state.Waiting != WaitPrompt {
-		run := pendingBoardRun(th.Bead.Notes)
+	r := boardRow{state: &state, task: th.Task, agent: th.Agent, group: g, line: line, color: groupColor(g), run: runCommand(th),
+		prs: linkedPRs(st, th.Task), linear: th.Linear, moves: linearMoves([]Thread{th}), runs: th.Runs}
+	if th.Task.Status == StatusNeedsMe && state.Kind == ThreadWaiting && state.Waiting != WaitPrompt {
+		run := pendingBoardRun(th.Task.Notes)
 		r.run = run.command
 		if run.problem != "" {
 			r.line = run.problem
@@ -178,20 +178,20 @@ func threadRow(st TickerState, th Thread) boardRow {
 	if th.PR != nil {
 		pr = fmt.Sprintf("#%d %s", th.PR.Number, th.PR.URL)
 	}
-	r.search = searchText(sectionName(g), th.Bead.ID, th.Bead.Title, th.Bead.Status, agent, r.line, pr, th.Linear, labelText(th.Bead))
+	r.search = searchText(sectionName(g), th.Task.ID, th.Task.Title, th.Task.Status, agent, r.line, pr, th.Linear, labelText(th.Task))
 	return r
 }
 
-// openRow is an open bead: what kind it is, what it waits on, and what PR or
+// openRow is an open task: what kind it is, what it waits on, and what PR or
 // Linear issue its notes already link.
-func openRow(cfg Config, st TickerState, b Bead, live map[string]bool) boardRow {
+func openRow(cfg Config, st TickerState, b Task, live map[string]bool) boardRow {
 	th := threadFor(cfg, st, b, nil)
 	th.Blockers = waitsOn(b, live)
 	return queuedRow(st, th.derive())
 }
 
 func queuedRow(st TickerState, th Thread) boardRow {
-	b, state := th.Bead, th.derived()
+	b, state := th.Task, th.derived()
 	g, color := state.group(), ansiDim
 	if g == sectionNext {
 		color = ansiCyan
@@ -213,7 +213,7 @@ func queuedRow(st TickerState, th Thread) boardRow {
 	if key != "" {
 		parts = append(parts, key)
 	}
-	if role, err := beadRole(b); err == nil && role != "" && role != roleImplementer {
+	if role, err := taskRole(b); err == nil && role != "" && role != roleImplementer {
 		parts = append(parts, "role:"+role)
 	}
 	parts = append(parts, th.Level)
@@ -222,13 +222,13 @@ func queuedRow(st TickerState, th Thread) boardRow {
 	for _, pr := range prs {
 		urls = append(urls, pr.URL)
 	}
-	return boardRow{state: &state, bead: b, agent: th.Agent, group: g, line: line, color: color, prs: prs, linear: key,
+	return boardRow{state: &state, task: b, agent: th.Agent, group: g, line: line, color: color, prs: prs, linear: key,
 		search: searchText(sectionName(g), b.ID, b.Title, b.Status, line, strings.Join(urls, " "), labelText(b))}
 }
 
-// waitsOn is the beads b's "blocks" dependencies name that aren't closed yet:
+// waitsOn is the tasks b's "blocks" dependencies name that aren't closed yet:
 // what keeps it out of bd ready. A dependency outside live is closed.
-func waitsOn(b Bead, live map[string]bool) []string {
+func waitsOn(b Task, live map[string]bool) []string {
 	var out []string
 	for _, d := range b.Dependencies {
 		if d.Type == "blocks" && live[d.DependsOn] {
@@ -238,11 +238,11 @@ func waitsOn(b Bead, live map[string]bool) []string {
 	return out
 }
 
-func labelText(b Bead) string { return strings.Join(b.Labels, " ") }
+func labelText(b Task) string { return strings.Join(b.Labels, " ") }
 
 func sortRows(rows []boardRow, mode sortMode) {
 	sort.SliceStable(rows, func(i, j int) bool {
-		a, b := rows[i].bead, rows[j].bead
+		a, b := rows[i].task, rows[j].task
 		switch mode {
 		case sortPriority:
 			if a.Priority != b.Priority {
@@ -284,7 +284,7 @@ func age(t, now time.Time) string {
 	}
 }
 
-// boardCounts is the title bar's tally: open beads and how many need the user.
+// boardCounts is the title bar's tally: open tasks and how many need the user.
 func boardCounts(rows []boardRow) (total, needsYou int) {
 	for _, r := range rows {
 		if r.header != "" {

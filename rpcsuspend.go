@@ -32,13 +32,13 @@ const (
 )
 
 // rpcSuspendRecord persists hibernation metadata for a headless pi-rpc worker
-// stopped at a needs_me wait boundary. It never mutates bead status, bead
+// stopped at a needs_me wait boundary. It never mutates task status, task
 // notes, RUN: obligations, parking barriers, or authority records.
 type rpcSuspendRecord struct {
 	Version int    `json:"version"`
 	State   string `json:"state"`
 
-	BeadID           string    `json:"bead_id"`
+	TaskID           string    `json:"bead_id"` // compat: phase B (#434)
 	SessionID        string    `json:"session_id"`
 	SessionPath      string    `json:"session_path"`
 	WaitQuestionHash string    `json:"wait_question_hash"`
@@ -53,7 +53,7 @@ type rpcSuspendRecord struct {
 	PendingRun        bool     `json:"pending_run,omitempty"`
 	RunCommand        string   `json:"run_command,omitempty"`
 	ObligationIDs     []string `json:"obligation_ids,omitempty"`
-	BeadIncarnation   int      `json:"bead_incarnation,omitempty"`
+	TaskIncarnation   int      `json:"bead_incarnation,omitempty"` // compat: phase B (#434)
 	WaitNoteLineCount int      `json:"wait_note_line_count,omitempty"`
 
 	DecisionID     string `json:"decision_id,omitempty"`
@@ -109,7 +109,7 @@ func (r rpcSuspendRecord) summary() *rpcSuspendSummary {
 // rpcSuspendInspection reports the durable hibernation record alongside live
 // lease state for read-only CLI inspection.
 type rpcSuspendInspection struct {
-	Bead      string            `json:"bead"`
+	Task      string            `json:"bead"` // compat: phase B (#434)
 	Exists    bool              `json:"exists"`
 	LeaseFree bool              `json:"lease_free"`
 	Record    *rpcSuspendRecord `json:"record,omitempty"`
@@ -119,14 +119,14 @@ type rpcSuspendInspection struct {
 // obligation resolution receipts dropped into inbox/receipts/.
 type rpcInboxReceiptEnvelope struct {
 	Kind   string `json:"kind,omitempty"`
-	BeadID string `json:"bead_id,omitempty"`
+	TaskID string `json:"bead_id,omitempty"` // compat: phase B (#434)
 	// Receipt and Obligation held receipt records of the retired
 	// authoritative_v2 authority. They are only detected, so a file carrying
 	// one is refused rather than read as a legacy receipt.
 	Receipt    json.RawMessage `json:"receipt,omitempty"`
 	Obligation json.RawMessage `json:"obligation,omitempty"`
 
-	// Legacy Beads-only fields (never accepted for V2-Auth DecisionID waits).
+	// Legacy Tasks-only fields (never accepted for V2-Auth DecisionID waits).
 	WaitQuestionHash string    `json:"wait_question_hash,omitempty"`
 	ReceiptID        string    `json:"receipt_id,omitempty"`
 	AnswerText       string    `json:"answer_text,omitempty"`
@@ -137,7 +137,7 @@ type rpcInboxReceiptEnvelope struct {
 }
 
 // rpcWaitReceipt normalizes a candidate wait-resolution receipt from an
-// inbox receipt file, sequenced event log, journal, or bead note before
+// inbox receipt file, sequenced event log, journal, or task note before
 // strict validation.
 type rpcWaitReceipt struct {
 	Source string `json:"source,omitempty"`
@@ -145,9 +145,9 @@ type rpcWaitReceipt struct {
 	// AuthorityRecord marks a receipt or obligation record of the retired
 	// authoritative_v2 authority, which no wait accepts.
 	AuthorityRecord bool   `json:"-"`
-	authorityBeadID string `json:"-"`
+	authorityTaskID string `json:"-"`
 
-	BeadID           string    `json:"bead_id,omitempty"`
+	TaskID           string    `json:"bead_id,omitempty"` // compat: phase B (#434)
 	WaitQuestionHash string    `json:"wait_question_hash,omitempty"`
 	ReceiptID        string    `json:"receipt_id,omitempty"`
 	AnswerText       string    `json:"answer_text,omitempty"`
@@ -179,23 +179,23 @@ type rpcWaitBoundary struct {
 }
 
 // rpcSuspendEnv holds read-only and lifecycle dependencies for hibernation and
-// receipt-driven wake. It intentionally exposes no bead-mutation callbacks so
+// receipt-driven wake. It intentionally exposes no task-mutation callbacks so
 // suspend/resume cannot drop, clear, or alter human gates or RUN: obligations.
 type rpcSuspendEnv struct {
 	Cfg                Config
-	Show               func(id string) (Bead, error)
+	Show               func(id string) (Task, error)
 	Start              func(id string) error
 	Now                func() time.Time
 	Timeout            time.Duration
 	InboxReceiptsDir   string
 	ReadJournal        func(since time.Time) ([]journalRecord, error)
-	ReadDecisionEvents func(beadID string) ([]qmpEvent, error)
+	ReadDecisionEvents func(taskID string) ([]qmpEvent, error)
 }
 
 func defaultRPCSuspendEnv(cfg Config) rpcSuspendEnv {
 	return rpcSuspendEnv{
 		Cfg:                cfg,
-		Show:               (Beads{}).Show,
+		Show:               (Tasks{}).Show,
 		Start:              rpcStart,
 		Now:                time.Now,
 		Timeout:            rpcDefaultSuspendTimeout,
@@ -205,15 +205,15 @@ func defaultRPCSuspendEnv(cfg Config) rpcSuspendEnv {
 }
 
 // readDecisionAnsweredEvents returns the decision.answered events about
-// beadID, in seq order. Only those are read from the log, not all of it.
-func readDecisionAnsweredEvents(beadID string) ([]qmpEvent, error) {
-	snap, err := readEventLogSnapshotMatching(0, EventFilter{Kinds: []string{qmpEventDecisionAnswered}, Bead: beadID}, false, 0)
+// taskID, in seq order. Only those are read from the log, not all of it.
+func readDecisionAnsweredEvents(taskID string) ([]qmpEvent, error) {
+	snap, err := readEventLogSnapshotMatching(0, EventFilter{Kinds: []string{qmpEventDecisionAnswered}, Task: taskID}, false, 0)
 	if err != nil {
 		return nil, err
 	}
-	// An empty beadID is no filter to EventFilter; here it means events
-	// about no bead, as it always has.
-	return slices.DeleteFunc(snap.Events, func(ev qmpEvent) bool { return ev.Subject.Bead != beadID }), nil
+	// An empty taskID is no filter to EventFilter; here it means events
+	// about no task, as it always has.
+	return slices.DeleteFunc(snap.Events, func(ev qmpEvent) bool { return ev.Subject.Task != taskID }), nil
 }
 
 func (e rpcSuspendEnv) now() time.Time {
@@ -230,11 +230,11 @@ func (e rpcSuspendEnv) timeout() time.Duration {
 	return rpcDefaultSuspendTimeout
 }
 
-func (e rpcSuspendEnv) showBead(id string) (Bead, error) {
+func (e rpcSuspendEnv) showTask(id string) (Task, error) {
 	if e.Show != nil {
 		return e.Show(id)
 	}
-	return (Beads{}).Show(id)
+	return (Tasks{}).Show(id)
 }
 
 func (e rpcSuspendEnv) startSupervisor(id string) error {
@@ -256,7 +256,7 @@ func rpcSuspendLockPath(id string) string { return filepath.Join(rpcDir(id), "su
 
 func rpcLoadSuspend(id string) (rpcSuspendRecord, bool, error) {
 	if !rpcIDRE.MatchString(id) {
-		return rpcSuspendRecord{}, false, errors.New("invalid bead id")
+		return rpcSuspendRecord{}, false, errors.New("invalid task id")
 	}
 	var rec rpcSuspendRecord
 	err := rpcLoad(rpcSuspendPath(id), &rec)
@@ -271,7 +271,7 @@ func rpcLoadSuspend(id string) (rpcSuspendRecord, bool, error) {
 
 func rpcAcquireSuspendLock(id string) (*os.File, error) {
 	if !rpcIDRE.MatchString(id) {
-		return nil, errors.New("invalid bead id")
+		return nil, errors.New("invalid task id")
 	}
 	if err := rpcPrivateDir(rpcDir(id)); err != nil {
 		return nil, err
@@ -304,14 +304,14 @@ func rpcLeaseFree(id string) bool {
 
 func rpcSuspendStatus(id string) (rpcSuspendInspection, error) {
 	if !rpcIDRE.MatchString(id) {
-		return rpcSuspendInspection{}, errors.New("invalid bead id")
+		return rpcSuspendInspection{}, errors.New("invalid task id")
 	}
 	rec, ok, err := rpcLoadSuspend(id)
 	if err != nil {
 		return rpcSuspendInspection{}, err
 	}
 	out := rpcSuspendInspection{
-		Bead:      id,
+		Task:      id,
 		Exists:    ok,
 		LeaseFree: rpcLeaseFree(id),
 	}
@@ -322,7 +322,7 @@ func rpcSuspendStatus(id string) (rpcSuspendInspection, error) {
 }
 
 func rpcValidateSuspendedIdentity(id string, susp rpcSuspendRecord, prev rpcStatus) error {
-	if susp.Version != rpcSuspendVersion || susp.BeadID != id || susp.SessionID == "" || susp.SessionPath == "" || susp.WaitQuestionHash == "" || susp.StopGeneration == "" {
+	if susp.Version != rpcSuspendVersion || susp.TaskID != id || susp.SessionID == "" || susp.SessionPath == "" || susp.WaitQuestionHash == "" || susp.StopGeneration == "" {
 		return errors.New("corrupt or incomplete suspend metadata; inspect suspend.json before resuming")
 	}
 	if prev.SessionID != susp.SessionID || prev.SessionFile != susp.SessionPath {
@@ -370,11 +370,11 @@ func rpcValidateSuspendForServe(id string, prev rpcStatus) error {
 	}
 }
 
-// rpcExtractWaitBoundary inspects a live needs_me bead to derive an
+// rpcExtractWaitBoundary inspects a live needs_me task to derive an
 // immutable wait fingerprint without mutating any state.
-func rpcExtractWaitBoundary(b Bead) (rpcWaitBoundary, error) {
+func rpcExtractWaitBoundary(b Task) (rpcWaitBoundary, error) {
 	if b.Status != StatusNeedsMe {
-		return rpcWaitBoundary{}, fmt.Errorf("bead %s is %s, not needs_me; hibernation requires a needs_me wait boundary", b.ID, b.Status)
+		return rpcWaitBoundary{}, fmt.Errorf("task %s is %s, not needs_me; hibernation requires a needs_me wait boundary", b.ID, b.Status)
 	}
 
 	afterLines := linesAfterAnswer(noteLines(b.Notes))
@@ -450,7 +450,7 @@ func rpcExtractWaitBoundary(b Bead) (rpcWaitBoundary, error) {
 	}
 
 	if waitQuestionHash == "" {
-		return rpcWaitBoundary{}, fmt.Errorf("needs_me bead %s has no identifiable wait question, decision, or RUN: obligation", b.ID)
+		return rpcWaitBoundary{}, fmt.Errorf("needs_me task %s has no identifiable wait question, decision, or RUN: obligation", b.ID)
 	}
 
 	return rpcWaitBoundary{
@@ -466,13 +466,13 @@ func rpcExtractWaitBoundary(b Bead) (rpcWaitBoundary, error) {
 	}, nil
 }
 
-// rpcSuspend hibernates an idle headless pi-rpc worker once its bead is in
+// rpcSuspend hibernates an idle headless pi-rpc worker once its task is in
 // needs_me and its turn is at rest. It writes durable hibernation metadata,
 // shuts down the pi-rpc supervisor/child via guarded graceful stop without
 // force-killing, and verifies the process lease is released.
 func rpcSuspend(env rpcSuspendEnv, id string) (*rpcSuspendRecord, error) {
 	if !rpcIDRE.MatchString(id) {
-		return nil, errors.New("invalid bead id")
+		return nil, errors.New("invalid task id")
 	}
 	if !rpcExists(id) {
 		return nil, errors.New("no native RPC worker reservation")
@@ -486,7 +486,7 @@ func rpcSuspend(env rpcSuspendEnv, id string) (*rpcSuspendRecord, error) {
 	}
 	defer lock.Close()
 
-	b, err := env.showBead(id)
+	b, err := env.showTask(id)
 	if err != nil {
 		return nil, err
 	}
@@ -546,7 +546,7 @@ func rpcSuspend(env rpcSuspendEnv, id string) (*rpcSuspendRecord, error) {
 	rec := rpcSuspendRecord{
 		Version:           rpcSuspendVersion,
 		State:             rpcSuspendStateSuspending,
-		BeadID:            id,
+		TaskID:            id,
 		SessionID:         st.SessionID,
 		SessionPath:       st.SessionFile,
 		WaitQuestionHash:  wb.WaitQuestionHash,
@@ -610,8 +610,8 @@ func rpcSuspend(env rpcSuspendEnv, id string) (*rpcSuspendRecord, error) {
 	}
 }
 
-func rpcWakeRequestID(beadID, stopGeneration, waitHash, receiptID string) string {
-	sum := sha256.Sum256([]byte(beadID + "\x00" + stopGeneration + "\x00" + waitHash + "\x00" + receiptID))
+func rpcWakeRequestID(taskID, stopGeneration, waitHash, receiptID string) string {
+	sum := sha256.Sum256([]byte(taskID + "\x00" + stopGeneration + "\x00" + waitHash + "\x00" + receiptID))
 	return "wake-" + hex.EncodeToString(sum[:])[:24]
 }
 
@@ -709,43 +709,43 @@ func rpcNotesHaveValidPairedAnswer(cfg Config, notes, hash string, minLine int, 
 }
 
 // rpcValidateWaitReceipt verifies a candidate receipt against the suspended
-// wait record and live bead state.
+// wait record and live task state.
 func rpcValidateWaitReceipt(
 	env rpcSuspendEnv,
 	susp rpcSuspendRecord,
-	liveBead Bead,
+	liveTask Task,
 	rcpt rpcWaitReceipt,
 ) (rpcVerifiedReceipt, error) {
-	if susp.Version != rpcSuspendVersion || !rpcIDRE.MatchString(susp.BeadID) || susp.SessionID == "" || susp.SessionPath == "" || susp.WaitQuestionHash == "" || susp.StopGeneration == "" {
+	if susp.Version != rpcSuspendVersion || !rpcIDRE.MatchString(susp.TaskID) || susp.SessionID == "" || susp.SessionPath == "" || susp.WaitQuestionHash == "" || susp.StopGeneration == "" {
 		return rpcVerifiedReceipt{}, errors.New("invalid or incomplete suspend record")
 	}
-	if liveBead.ID != susp.BeadID {
-		return rpcVerifiedReceipt{}, fmt.Errorf("live bead %q does not match suspended bead %q", liveBead.ID, susp.BeadID)
+	if liveTask.ID != susp.TaskID {
+		return rpcVerifiedReceipt{}, fmt.Errorf("live task %q does not match suspended task %q", liveTask.ID, susp.TaskID)
 	}
-	if liveBead.Status == StatusClosed {
-		return rpcVerifiedReceipt{}, fmt.Errorf("bead %s is closed; refusing to wake suspended worker", liveBead.ID)
+	if liveTask.Status == StatusClosed {
+		return rpcVerifiedReceipt{}, fmt.Errorf("task %s is closed; refusing to wake suspended worker", liveTask.ID)
 	}
-	if liveBead.Status == StatusBlocked {
-		return rpcVerifiedReceipt{}, fmt.Errorf("bead %s is blocked; refusing to wake suspended worker", liveBead.ID)
+	if liveTask.Status == StatusBlocked {
+		return rpcVerifiedReceipt{}, fmt.Errorf("task %s is blocked; refusing to wake suspended worker", liveTask.ID)
 	}
-	if liveBead.Status != StatusInProgress && liveBead.Status != StatusNeedsMe {
-		return rpcVerifiedReceipt{}, fmt.Errorf("bead %s has status %s; refusing to wake suspended worker", liveBead.ID, liveBead.Status)
+	if liveTask.Status != StatusInProgress && liveTask.Status != StatusNeedsMe {
+		return rpcVerifiedReceipt{}, fmt.Errorf("task %s has status %s; refusing to wake suspended worker", liveTask.ID, liveTask.Status)
 	}
-	if rpcParked(susp.BeadID) {
+	if rpcParked(susp.TaskID) {
 		return rpcVerifiedReceipt{}, errors.New("worker is parked; preserve parking barrier and activate explicitly")
 	}
 	// Never bypass or drop a pending RUN: command obligation.
-	if hasPendingRun(liveBead.Notes) {
-		return rpcVerifiedReceipt{}, fmt.Errorf("bead %s still has an unresolved RUN: obligation; refusing resume", liveBead.ID)
+	if hasPendingRun(liveTask.Notes) {
+		return rpcVerifiedReceipt{}, fmt.Errorf("task %s still has an unresolved RUN: obligation; refusing resume", liveTask.ID)
 	}
 
-	// Detect any newer unanswered question on the bead that supersedes this wait.
-	if liveQ, ok := parseTappableNeedsMeQuestion(liveBead.Notes); ok {
+	// Detect any newer unanswered question on the task that supersedes this wait.
+	if liveQ, ok := parseTappableNeedsMeQuestion(liveTask.Notes); ok {
 		if susp.DecisionID == "" {
-			return rpcVerifiedReceipt{}, fmt.Errorf("bead %s still has an unanswered question [%s]; refusing resume", liveBead.ID, liveQ.Hash)
+			return rpcVerifiedReceipt{}, fmt.Errorf("task %s still has an unanswered question [%s]; refusing resume", liveTask.ID, liveQ.Hash)
 		}
 		if liveQ.Hash != susp.QuestionHash {
-			return rpcVerifiedReceipt{}, fmt.Errorf("bead %s has newer unanswered question [%s] superseding [%s]", liveBead.ID, liveQ.Hash, susp.QuestionHash)
+			return rpcVerifiedReceipt{}, fmt.Errorf("task %s has newer unanswered question [%s] superseding [%s]", liveTask.ID, liveQ.Hash, susp.QuestionHash)
 		}
 	}
 
@@ -753,7 +753,7 @@ func rpcValidateWaitReceipt(
 	// one of its decisions or obligations) can no longer be verified, and no
 	// wait accepts one of its receipt records.
 	if susp.DecisionID != "" || len(susp.ObligationIDs) > 0 {
-		return rpcVerifiedReceipt{}, fmt.Errorf("wait [%s] on %s was bound to the retired authoritative_v2 authority and cannot be resumed from a receipt", susp.WaitQuestionHash, susp.BeadID)
+		return rpcVerifiedReceipt{}, fmt.Errorf("wait [%s] on %s was bound to the retired authoritative_v2 authority and cannot be resumed from a receipt", susp.WaitQuestionHash, susp.TaskID)
 	}
 	if rcpt.AuthorityRecord {
 		return rpcVerifiedReceipt{}, errors.New("authoritative_v2 receipt records are retired and cannot satisfy a wait")
@@ -764,29 +764,29 @@ func rpcValidateWaitReceipt(
 		// If a structured question was also paired with RUN:, require a verified
 		// operator/valid answer recorded after the wait as well (never bypass paired gates).
 		if susp.QuestionHash != "" {
-			if !rpcNotesHaveValidPairedAnswer(env.Cfg, liveBead.Notes, susp.QuestionHash, susp.WaitNoteLineCount, susp.HumanOnly || susp.Critical || susp.ClassN > maxStanding || susp.ClassN < 0) {
-				return rpcVerifiedReceipt{}, fmt.Errorf("paired question [%s] on %s lacks a verified answer", susp.QuestionHash, liveBead.ID)
+			if !rpcNotesHaveValidPairedAnswer(env.Cfg, liveTask.Notes, susp.QuestionHash, susp.WaitNoteLineCount, susp.HumanOnly || susp.Critical || susp.ClassN > maxStanding || susp.ClassN < 0) {
+				return rpcVerifiedReceipt{}, fmt.Errorf("paired question [%s] on %s lacks a verified answer", susp.QuestionHash, liveTask.ID)
 			}
 		}
-		// Legacy Beads-only RUN: wait requires in_progress + RAN: recorded after this wait.
-		if liveBead.Status != StatusInProgress {
-			return rpcVerifiedReceipt{}, fmt.Errorf("legacy RUN: wait requires bead %s to be in_progress, got %s", liveBead.ID, liveBead.Status)
+		// Legacy Tasks-only RUN: wait requires in_progress + RAN: recorded after this wait.
+		if liveTask.Status != StatusInProgress {
+			return rpcVerifiedReceipt{}, fmt.Errorf("legacy RUN: wait requires task %s to be in_progress, got %s", liveTask.ID, liveTask.Status)
 		}
-		ranLine, ok := rpcFindMatchingRanLine(liveBead.Notes, susp.RunCommand, susp.WaitNoteLineCount)
+		ranLine, ok := rpcFindMatchingRanLine(liveTask.Notes, susp.RunCommand, susp.WaitNoteLineCount)
 		if !ok {
-			return rpcVerifiedReceipt{}, fmt.Errorf("bead %s has no RAN: completion note after wait for RUN: %q", liveBead.ID, susp.RunCommand)
+			return rpcVerifiedReceipt{}, fmt.Errorf("task %s has no RAN: completion note after wait for RUN: %q", liveTask.ID, susp.RunCommand)
 		}
 		if rcpt.RanLine != "" && strings.TrimSpace(rcpt.RanLine) != ranLine {
-			return rpcVerifiedReceipt{}, fmt.Errorf("receipt RAN: line does not match bead note")
+			return rpcVerifiedReceipt{}, fmt.Errorf("receipt RAN: line does not match task note")
 		}
-		rcptHash := fmt.Sprintf("%x", sha256.Sum256([]byte("ran|"+susp.BeadID+"|"+susp.StopGeneration+"|"+susp.WaitQuestionHash+"|"+ranLine)))
+		rcptHash := fmt.Sprintf("%x", sha256.Sum256([]byte("ran|"+susp.TaskID+"|"+susp.StopGeneration+"|"+susp.WaitQuestionHash+"|"+ranLine)))
 		receiptID := "ran-" + rcptHash[:16]
-		prompt := fmt.Sprintf("[quartermaster: wait receipt resumed saved session]\nWait-Hash: %s\nCommand: %s\nReceipt: %s\nYour saved session was resumed from a needs_me wait boundary without replaying prior turns. Inspect your bead and workspace state and continue with this recorded command result.",
+		prompt := fmt.Sprintf("[quartermaster: wait receipt resumed saved session]\nWait-Hash: %s\nCommand: %s\nReceipt: %s\nYour saved session was resumed from a needs_me wait boundary without replaying prior turns. Inspect your task and workspace state and continue with this recorded command result.",
 			susp.WaitQuestionHash, susp.RunCommand, ranLine)
 		return rpcVerifiedReceipt{
 			ReceiptID:   receiptID,
 			ReceiptHash: rcptHash,
-			RequestID:   rpcWakeRequestID(susp.BeadID, susp.StopGeneration, susp.WaitQuestionHash, receiptID),
+			RequestID:   rpcWakeRequestID(susp.TaskID, susp.StopGeneration, susp.WaitQuestionHash, receiptID),
 			PromptText:  prompt,
 			Source:      rcpt.Source,
 			File:        rcpt.File,
@@ -794,11 +794,11 @@ func rpcValidateWaitReceipt(
 	}
 
 	// Branch C: Legacy question wait.
-	if liveBead.Status != StatusInProgress {
-		return rpcVerifiedReceipt{}, fmt.Errorf("legacy question wait requires bead %s to be in_progress, got %s", liveBead.ID, liveBead.Status)
+	if liveTask.Status != StatusInProgress {
+		return rpcVerifiedReceipt{}, fmt.Errorf("legacy question wait requires task %s to be in_progress, got %s", liveTask.ID, liveTask.Status)
 	}
-	if rcpt.BeadID != "" && rcpt.BeadID != susp.BeadID {
-		return rpcVerifiedReceipt{}, fmt.Errorf("receipt bead %q does not match suspended bead %q", rcpt.BeadID, susp.BeadID)
+	if rcpt.TaskID != "" && rcpt.TaskID != susp.TaskID {
+		return rpcVerifiedReceipt{}, fmt.Errorf("receipt task %q does not match suspended task %q", rcpt.TaskID, susp.TaskID)
 	}
 	answerText := strings.TrimSpace(rcpt.AnswerText)
 	if answerText == "" || !strings.HasPrefix(answerText, "NEEDS_ME ANSWERED:") {
@@ -810,15 +810,15 @@ func rpcValidateWaitReceipt(
 	if !strings.Contains(answerText, "["+susp.WaitQuestionHash+"]") {
 		return rpcVerifiedReceipt{}, fmt.Errorf("answer receipt does not reference suspended wait_question_hash [%s]", susp.WaitQuestionHash)
 	}
-	// Corroborate against the live answer line recorded on liveBead.Notes strictly
+	// Corroborate against the live answer line recorded on liveTask.Notes strictly
 	// after this wait boundary so stale/spoofed inbox or journal files cannot
-	// override live bead state or bypass CRITICAL: / operator gates.
-	corroboratedLine, ok := rpcFindLegacyAnswerLineAfterWait(liveBead.Notes, susp.WaitQuestionHash, susp.WaitNoteLineCount)
+	// override live task state or bypass CRITICAL: / operator gates.
+	corroboratedLine, ok := rpcFindLegacyAnswerLineAfterWait(liveTask.Notes, susp.WaitQuestionHash, susp.WaitNoteLineCount)
 	if !ok {
-		return rpcVerifiedReceipt{}, fmt.Errorf("live bead %s has no NEEDS_ME ANSWERED: note matching [%s] recorded after wait", liveBead.ID, susp.WaitQuestionHash)
+		return rpcVerifiedReceipt{}, fmt.Errorf("live task %s has no NEEDS_ME ANSWERED: note matching [%s] recorded after wait", liveTask.ID, susp.WaitQuestionHash)
 	}
 	if corroboratedLine != answerText {
-		return rpcVerifiedReceipt{}, fmt.Errorf("answer receipt does not match live bead answer recorded after wait [%s]", susp.WaitQuestionHash)
+		return rpcVerifiedReceipt{}, fmt.Errorf("answer receipt does not match live task answer recorded after wait [%s]", susp.WaitQuestionHash)
 	}
 	requireHuman := susp.HumanOnly || susp.Critical || susp.ClassN > maxStanding || susp.ClassN < 0 ||
 		susp.WaitKind == rpcWaitKindFreeText || susp.WaitKind == rpcWaitKindUnstructured
@@ -833,17 +833,17 @@ func rpcValidateWaitReceipt(
 		}
 	}
 
-	rcptHash := fmt.Sprintf("%x", sha256.Sum256([]byte("legacy|"+susp.BeadID+"|"+susp.StopGeneration+"|"+susp.WaitQuestionHash+"|"+answerText)))
+	rcptHash := fmt.Sprintf("%x", sha256.Sum256([]byte("legacy|"+susp.TaskID+"|"+susp.StopGeneration+"|"+susp.WaitQuestionHash+"|"+answerText)))
 	receiptID := strings.TrimSpace(rcpt.ReceiptID)
 	if receiptID == "" {
 		receiptID = "ans-" + rcptHash[:16]
 	}
-	prompt := fmt.Sprintf("[quartermaster: wait receipt resumed saved session]\nWait-Hash: %s\nReceipt: %s\nYour saved session was resumed from a needs_me wait boundary without replaying prior turns. Inspect your bead and workspace state and continue with this recorded answer.",
+	prompt := fmt.Sprintf("[quartermaster: wait receipt resumed saved session]\nWait-Hash: %s\nReceipt: %s\nYour saved session was resumed from a needs_me wait boundary without replaying prior turns. Inspect your task and workspace state and continue with this recorded answer.",
 		susp.WaitQuestionHash, answerText)
 	return rpcVerifiedReceipt{
 		ReceiptID:   receiptID,
 		ReceiptHash: rcptHash,
-		RequestID:   rpcWakeRequestID(susp.BeadID, susp.StopGeneration, susp.WaitQuestionHash, receiptID),
+		RequestID:   rpcWakeRequestID(susp.TaskID, susp.StopGeneration, susp.WaitQuestionHash, receiptID),
 		PromptText:  prompt,
 		Source:      rcpt.Source,
 		File:        rcpt.File,
@@ -865,7 +865,7 @@ func rpcParseInboxReceiptBytes(file string, raw []byte) (rpcWaitReceipt, bool) {
 		cand := rpcWaitReceipt{
 			Source:           "inbox_receipt",
 			File:             file,
-			BeadID:           env.BeadID,
+			TaskID:           env.TaskID,
 			WaitQuestionHash: env.WaitQuestionHash,
 			ReceiptID:        env.ReceiptID,
 			AnswerText:       env.AnswerText,
@@ -876,28 +876,28 @@ func rpcParseInboxReceiptBytes(file string, raw []byte) (rpcWaitReceipt, bool) {
 		}
 		if rec, ok := rpcAuthorityRecordIn(env.Receipt, env.Obligation); ok {
 			cand.AuthorityRecord = true
-			cand.authorityBeadID = rec
+			cand.authorityTaskID = rec
 		}
 		return cand, true
 	}
 
 	// A bare receipt or obligation record of the retired authority.
 	var rec rpcAuthorityRecordShape
-	if json.Unmarshal(raw, &rec) == nil && ((rec.ReceiptID != "" && rec.DecisionID != "") || (rec.ObligationID != "" && rec.BeadID != "")) {
+	if json.Unmarshal(raw, &rec) == nil && ((rec.ReceiptID != "" && rec.DecisionID != "") || (rec.ObligationID != "" && rec.TaskID != "")) {
 		return rpcWaitReceipt{
 			Source:          "inbox_receipt",
 			File:            file,
-			BeadID:          rec.BeadID,
+			TaskID:          rec.TaskID,
 			AuthorityRecord: true,
-			authorityBeadID: rec.BeadID,
+			authorityTaskID: rec.TaskID,
 		}, true
 	}
 
 	var ev qmpEvent
 	if json.Unmarshal(raw, &ev) == nil && ev.Kind == qmpEventDecisionAnswered && len(ev.Data) > 0 {
 		if parsed, ok := rpcParseInboxReceiptBytes(file, ev.Data); ok {
-			if parsed.BeadID == "" {
-				parsed.BeadID = ev.Subject.Bead
+			if parsed.TaskID == "" {
+				parsed.TaskID = ev.Subject.Task
 			}
 			parsed.Source = "inbox_event"
 			return parsed, true
@@ -913,7 +913,7 @@ type rpcAuthorityRecordShape struct {
 	ReceiptID    string `json:"receipt_id"`
 	DecisionID   string `json:"decision_id"`
 	ObligationID string `json:"obligation_id"`
-	BeadID       string `json:"bead_id"`
+	TaskID       string `json:"bead_id"` // compat: phase B (#434)
 }
 
 // rpcRawPresent reports whether a JSON member was present and not null.
@@ -922,7 +922,7 @@ func rpcRawPresent(raw json.RawMessage) bool {
 }
 
 // rpcAuthorityRecordIn reports whether an envelope's receipt or obligation
-// member holds an authority record, and the bead it names (the receipt's
+// member holds an authority record, and the task it names (the receipt's
 // first).
 func rpcAuthorityRecordIn(receipt, obligation json.RawMessage) (string, bool) {
 	for _, raw := range []json.RawMessage{receipt, obligation} {
@@ -931,28 +931,28 @@ func rpcAuthorityRecordIn(receipt, obligation json.RawMessage) (string, bool) {
 		}
 		var rec rpcAuthorityRecordShape
 		_ = json.Unmarshal(raw, &rec)
-		return rec.BeadID, true
+		return rec.TaskID, true
 	}
 	return "", false
 }
 
 func rpcReceiptTargetsWait(susp rpcSuspendRecord, cand rpcWaitReceipt) bool {
 	if cand.AuthorityRecord {
-		return cand.authorityBeadID == susp.BeadID
+		return cand.authorityTaskID == susp.TaskID
 	}
-	if cand.BeadID != "" && cand.BeadID != susp.BeadID {
+	if cand.TaskID != "" && cand.TaskID != susp.TaskID {
 		return false
 	}
-	return cand.BeadID == susp.BeadID || (cand.WaitQuestionHash != "" && cand.WaitQuestionHash == susp.WaitQuestionHash)
+	return cand.TaskID == susp.TaskID || (cand.WaitQuestionHash != "" && cand.WaitQuestionHash == susp.WaitQuestionHash)
 }
 
 // rpcFindMatchingReceipt scans inbox/receipts/, decision.answered event-log
-// entries, and journal and bead notes to find a verified answered receipt
+// entries, and journal and task notes to find a verified answered receipt
 // matching susp.
 func rpcFindMatchingReceipt(
 	env rpcSuspendEnv,
 	susp rpcSuspendRecord,
-	liveBead Bead,
+	liveTask Task,
 ) (rpcWaitReceipt, rpcVerifiedReceipt, bool, error) {
 	var candidates []rpcWaitReceipt
 
@@ -975,15 +975,15 @@ func rpcFindMatchingReceipt(
 
 	// 2. Sequenced event log decision.answered events carrying receipt payloads.
 	if env.ReadDecisionEvents != nil {
-		if evs, err := env.ReadDecisionEvents(susp.BeadID); err == nil {
+		if evs, err := env.ReadDecisionEvents(susp.TaskID); err == nil {
 			for _, ev := range slices.Backward(evs) {
 				if ev.Kind != qmpEventDecisionAnswered || len(ev.Data) == 0 {
 					continue
 				}
 				if cand, ok := rpcParseInboxReceiptBytes("", ev.Data); ok {
 					cand.Source = "event_log"
-					if cand.BeadID == "" {
-						cand.BeadID = ev.Subject.Bead
+					if cand.TaskID == "" {
+						cand.TaskID = ev.Subject.Task
 					}
 					if rpcReceiptTargetsWait(susp, cand) {
 						candidates = append(candidates, cand)
@@ -993,33 +993,33 @@ func rpcFindMatchingReceipt(
 		}
 	}
 
-	// 3. Legacy bead notes and post-suspension journalNeedsMe (ONLY for non-V2 waits).
+	// 3. Legacy task notes and post-suspension journalNeedsMe (ONLY for non-V2 waits).
 	if susp.DecisionID == "" {
 		if susp.WaitKind == rpcWaitKindRunCommand && len(susp.ObligationIDs) == 0 {
-			if ranLine, ok := rpcFindMatchingRanLine(liveBead.Notes, susp.RunCommand, susp.WaitNoteLineCount); ok {
+			if ranLine, ok := rpcFindMatchingRanLine(liveTask.Notes, susp.RunCommand, susp.WaitNoteLineCount); ok {
 				candidates = append(candidates, rpcWaitReceipt{
-					Source:           "bead_note",
-					BeadID:           susp.BeadID,
+					Source:           compatKindTaskNote,
+					TaskID:           susp.TaskID,
 					WaitQuestionHash: susp.WaitQuestionHash,
 					RanLine:          ranLine,
 				})
 			}
 		} else if susp.WaitKind != rpcWaitKindRunCommand {
-			// Scan live bead notes recorded strictly after this wait first, then post-suspension journal entries.
-			if ansLine, ok := rpcFindLegacyAnswerLineAfterWait(liveBead.Notes, susp.WaitQuestionHash, susp.WaitNoteLineCount); ok {
+			// Scan live task notes recorded strictly after this wait first, then post-suspension journal entries.
+			if ansLine, ok := rpcFindLegacyAnswerLineAfterWait(liveTask.Notes, susp.WaitQuestionHash, susp.WaitNoteLineCount); ok {
 				candidates = append(candidates, rpcWaitReceipt{
-					Source:     "bead_note",
-					BeadID:     susp.BeadID,
+					Source:     compatKindTaskNote,
+					TaskID:     susp.TaskID,
 					AnswerText: ansLine,
 				})
 			} else {
-				lines := noteLines(liveBead.Notes)
+				lines := noteLines(liveTask.Notes)
 				start := min(susp.WaitNoteLineCount, len(lines))
 				for i := len(lines) - 1; i >= start; i-- {
 					if strings.HasPrefix(lines[i], "NEEDS_ME ANSWERED:") {
 						candidates = append(candidates, rpcWaitReceipt{
-							Source:     "bead_note",
-							BeadID:     susp.BeadID,
+							Source:     compatKindTaskNote,
+							TaskID:     susp.TaskID,
 							AnswerText: lines[i],
 						})
 					}
@@ -1031,10 +1031,10 @@ func rpcFindMatchingReceipt(
 						if !susp.SuspendedAt.IsZero() && r.At.Before(susp.SuspendedAt) {
 							continue
 						}
-						if r.Kind == journalNeedsMe && r.Bead == susp.BeadID && strings.HasPrefix(strings.TrimSpace(r.Text), "NEEDS_ME ANSWERED:") {
+						if r.Kind == journalNeedsMe && r.Task == susp.TaskID && strings.HasPrefix(strings.TrimSpace(r.Text), "NEEDS_ME ANSWERED:") {
 							candidates = append(candidates, rpcWaitReceipt{
 								Source:     "journal",
-								BeadID:     r.Bead,
+								TaskID:     r.Task,
 								AnswerText: strings.TrimSpace(r.Text),
 								AcceptedAt: r.At,
 							})
@@ -1047,7 +1047,7 @@ func rpcFindMatchingReceipt(
 
 	var firstReject error
 	for _, cand := range candidates {
-		verified, err := rpcValidateWaitReceipt(env, susp, liveBead, cand)
+		verified, err := rpcValidateWaitReceipt(env, susp, liveTask, cand)
 		if err == nil {
 			return cand, verified, true, nil
 		}
@@ -1075,7 +1075,7 @@ func rpcArchiveInboxReceipt(dir, file string) error {
 
 // rpcArchiveMatchingInboxReceipts archives the consumed inbox receipt file (and
 // any duplicate inbox receipt files matching the exact consumed receipt/obligation
-// for this bead) into inbox/receipts/done/ without touching unrelated files.
+// for this task) into inbox/receipts/done/ without touching unrelated files.
 func rpcArchiveMatchingInboxReceipts(dir string, susp rpcSuspendRecord, verified rpcVerifiedReceipt) {
 	if verified.File != "" {
 		_ = rpcArchiveInboxReceipt(dir, verified.File)
@@ -1097,7 +1097,7 @@ func rpcArchiveMatchingInboxReceipts(dir string, susp rpcSuspendRecord, verified
 			continue
 		}
 		matched := false
-		if !cand.AuthorityRecord && cand.BeadID == susp.BeadID && cand.ReceiptID != "" {
+		if !cand.AuthorityRecord && cand.TaskID == susp.TaskID && cand.ReceiptID != "" {
 			matched = cand.ReceiptID == verified.ReceiptID
 		}
 		if matched {
@@ -1106,12 +1106,12 @@ func rpcArchiveMatchingInboxReceipts(dir string, susp rpcSuspendRecord, verified
 	}
 }
 
-// rpcWakeFromInbox scans inbox/receipts/, the event log, and journal/bead
+// rpcWakeFromInbox scans inbox/receipts/, the event log, and journal/task
 // notes for a matching answered
 // receipt and wakes the suspended pi-rpc worker once.
 func rpcWakeFromInbox(env rpcSuspendEnv, id string) (*rpcSuspendRecord, bool, error) {
 	if !rpcIDRE.MatchString(id) {
-		return nil, false, errors.New("invalid bead id")
+		return nil, false, errors.New("invalid task id")
 	}
 	if !rpcExists(id) {
 		return nil, false, errors.New("no native RPC worker reservation")
@@ -1136,11 +1136,11 @@ func rpcWakeFromInbox(env rpcSuspendEnv, id string) (*rpcSuspendRecord, bool, er
 		return nil, false, errors.New("hibernation did not complete; inspect suspend.json and status.json before waking")
 	}
 
-	liveBead, err := env.showBead(id)
+	liveTask, err := env.showTask(id)
 	if err != nil {
 		return nil, false, err
 	}
-	_, verified, found, rejectErr := rpcFindMatchingReceipt(env, susp, liveBead)
+	_, verified, found, rejectErr := rpcFindMatchingReceipt(env, susp, liveTask)
 	if !found {
 		if rejectErr != nil {
 			return nil, false, rejectErr
@@ -1176,7 +1176,7 @@ func rpcExecuteWakeLocked(env rpcSuspendEnv, id string, susp rpcSuspendRecord, v
 		if err := rpcLoad(filepath.Join(rpcDir(id), "status.json"), &saved); err != nil {
 			return nil, false, fmt.Errorf("read saved status before wake: %w", err)
 		}
-		if saved.Bead != id || saved.Phase != "stopped" || saved.ChildPID != 0 || !saved.GracefulStopRequested ||
+		if saved.Task != id || saved.Phase != "stopped" || saved.ChildPID != 0 || !saved.GracefulStopRequested ||
 			saved.SessionID != susp.SessionID || saved.SessionFile != susp.SessionPath {
 			return nil, false, errors.New("saved status does not match confirmed suspended session identity; refusing wake")
 		}
@@ -1310,7 +1310,7 @@ func rpcExecuteWakeLocked(env rpcSuspendEnv, id string, susp rpcSuspendRecord, v
 	return &susp, true, nil
 }
 
-// rpcSuspendEligible hibernates all live, idle pi-rpc workers whose beads are
+// rpcSuspendEligible hibernates all live, idle pi-rpc workers whose tasks are
 // currently in needs_me at an identifiable wait boundary. Non-needs_me, busy, or
 // already-suspended workers are skipped cleanly.
 func rpcSuspendEligible(env rpcSuspendEnv) ([]string, map[string]error) {
@@ -1335,7 +1335,7 @@ func rpcSuspendEligible(env rpcSuspendEnv) ([]string, map[string]error) {
 		if err != nil || r.Status == nil || (r.Status.Phase != "idle" && r.Status.Phase != "parked") || r.Status.Error != "" {
 			continue
 		}
-		b, err := env.showBead(id)
+		b, err := env.showTask(id)
 		if err != nil || b.Status != StatusNeedsMe {
 			continue
 		}
@@ -1349,7 +1349,7 @@ func rpcSuspendEligible(env rpcSuspendEnv) ([]string, map[string]error) {
 }
 
 // rpcWakeEligible wakes every suspended pi-rpc worker that has a verified
-// matching answered receipt in inbox receipts, the event log, or journal/bead
+// matching answered receipt in inbox receipts, the event log, or journal/task
 // notes.
 func rpcWakeEligible(env rpcSuspendEnv) ([]string, map[string]error) {
 	entries, err := os.ReadDir(rpcRoot())
@@ -1374,12 +1374,12 @@ func rpcWakeEligible(env rpcSuspendEnv) ([]string, map[string]error) {
 		if !ok || (susp.State != rpcSuspendStateSuspended && susp.State != rpcSuspendStateResuming) {
 			continue
 		}
-		liveBead, err := env.showBead(id)
+		liveTask, err := env.showTask(id)
 		if err != nil {
 			errs[id] = err
 			continue
 		}
-		_, _, found, rejectErr := rpcFindMatchingReceipt(env, susp, liveBead)
+		_, _, found, rejectErr := rpcFindMatchingReceipt(env, susp, liveTask)
 		if !found {
 			if rejectErr != nil {
 				errs[id] = rejectErr

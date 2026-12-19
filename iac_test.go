@@ -162,7 +162,7 @@ func TestLowerIAC(t *testing.T) {
 				t.Errorf("args %v\nwant %v", s.Args, c.args)
 			}
 			// What the shim lowers is a plan the executor takes.
-			if _, err := parsePlan(mustJSON(t, Plan{Bead: "b-1", Steps: []Step{s}})); err != nil {
+			if _, err := parsePlan(mustJSON(t, Plan{Task: "b-1", Steps: []Step{s}})); err != nil {
 				t.Errorf("lowered step doesn't parse: %v", err)
 			}
 		})
@@ -333,21 +333,21 @@ func TestIACRunner(t *testing.T) {
 				}
 			}
 			// parsePlan binds the preview's digest, and the class is gate's.
-			p, err := parsePlan(mustJSON(t, Plan{Bead: "b-1", Steps: []Step{s}}))
+			p, err := parsePlan(mustJSON(t, Plan{Task: "b-1", Steps: []Step{s}}))
 			if err != nil {
 				t.Fatal(err)
 			}
 			s = p.Steps[0]
 			cfg := defaultConfig()
 			cfg.Autonomy.Prod = []string{"prod"}
-			if c, why := cfg.stepClass(Bead{ID: "b-1"}, s); c != 6 || !strings.Contains(why, "as expected") {
+			if c, why := cfg.stepClass(Task{ID: "b-1"}, s); c != 6 || !strings.Contains(why, "as expected") {
 				t.Errorf("class %d (%s), want 6 as expected", c, why)
 			}
 			// A production selector makes it production, whatever the target says.
 			prodProfile := s
 			prodProfile.Args = maps.Clone(s.Args)
 			prodProfile.Args["env"] = `{"AWS_PROFILE":"prod"}`
-			if c, why := cfg.stepClass(Bead{ID: "b-1"}, prodProfile); c != 7 || !strings.Contains(why, "AWS_PROFILE=prod") {
+			if c, why := cfg.stepClass(Task{ID: "b-1"}, prodProfile); c != 7 || !strings.Contains(why, "AWS_PROFILE=prod") {
 				t.Errorf("prod profile: class %d (%s), want 7", c, why)
 			}
 			if err := r.pre(ctx, s); err != nil {
@@ -424,7 +424,7 @@ func TestIACRunner(t *testing.T) {
 		if s.Args["cas"] != "re-preview" || s.Args["planfile"] != "" || s.Pre["planfile_digest"] != "" {
 			t.Fatalf("prepared %v %v", s.Args, s.Pre)
 		}
-		p, err := parsePlan(mustJSON(t, Plan{Bead: "b-1", Steps: []Step{s}}))
+		p, err := parsePlan(mustJSON(t, Plan{Task: "b-1", Steps: []Step{s}}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -485,14 +485,14 @@ func TestExecutorIACApply(t *testing.T) {
 	tools := &fakeIACTools{t: t, planCode: 2}
 	// gate:strict keeps this at its own level 6: fast mode now covers C7 by
 	// default, and this test covers the wait-for-approval path itself.
-	bead := Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:6", LabelGateStrict}}
+	task := Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:6", LabelGateStrict}}
 	cfg := defaultConfig()
 	cfg.Autonomy.Prod = []string{"prod"}
 	var asked []string
 	x := &executor{
 		cfg:     cfg,
-		show:    func(string) (Bead, error) { return bead, nil },
-		active:  func() ([]Bead, error) { return []Bead{bead}, nil },
+		show:    func(string) (Task, error) { return task, nil },
+		active:  func() ([]Task, error) { return []Task{task}, nil },
 		needsMe: func(id, note string) error { asked = append(asked, note); return nil },
 		runners: map[string]opRunner{"iac.apply": iacRunner{run: tools.run}},
 		now:     time.Now,
@@ -538,7 +538,7 @@ func TestExecutorIACApply(t *testing.T) {
 	if _, err := os.Stat(iacProj(p.Steps[0])); err != nil {
 		t.Errorf("a waiting apply lost its checkout: %v", err)
 	}
-	if _, err := (&planCLI{t: t, cfg: cfg, bead: bead}).run("TJ", 0, "approve", digest); err != nil {
+	if _, err := (&planCLI{t: t, cfg: cfg, task: task}).run("TJ", 0, "approve", digest); err != nil {
 		t.Fatal(err)
 	}
 	tools.planCode = 2
@@ -643,7 +643,7 @@ func TestIACProvenance(t *testing.T) {
 	if err := r.prepare(ctx, &s); err != nil {
 		t.Fatal(err)
 	}
-	p, err := parsePlan(mustJSON(t, Plan{Bead: "b-1", Steps: []Step{s}}))
+	p, err := parsePlan(mustJSON(t, Plan{Task: "b-1", Steps: []Step{s}}))
 	if err != nil {
 		t.Fatal(err)
 	}

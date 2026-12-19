@@ -143,7 +143,7 @@ type viewSpec struct {
 	Sort   []viewSort `json:"sort"`
 }
 
-// quartermasterView sorts threads by the ticker's sh_rank token ("<group>-<bead>",
+// quartermasterView sorts threads by the ticker's sh_rank token ("<group>-<task>",
 // needs you first). Herdr orders an agent without the token after every agent
 // with it, so non-thread agents follow the threads and nothing is hidden. A
 // view's sort replaces agent_panel_sort, so attention and recency come back as

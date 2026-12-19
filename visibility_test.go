@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestVisibilityFormatAgeAndBeadAges(t *testing.T) {
+func TestVisibilityFormatAgeAndTaskAges(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
 	cases := []struct {
@@ -33,36 +33,36 @@ func TestVisibilityFormatAgeAndBeadAges(t *testing.T) {
 	}
 
 	// UpdatedAt present + older CreatedAt.
-	ages := computeBeadAges(Bead{
+	ages := computeTaskAges(Task{
 		CreatedAt: now.Add(-9 * 24 * time.Hour),
 		UpdatedAt: now.Add(-2 * time.Hour),
 	}, now)
 	if ages.Waiting != "2h" || ages.Open != "9d" || ages.WaitingDays != 0 || ages.OpenDays != 9 || ages.WaitingHours != 2 {
-		t.Fatalf("computeBeadAges(both) = %+v", ages)
+		t.Fatalf("computeTaskAges(both) = %+v", ages)
 	}
 
 	// Zero UpdatedAt falls back to CreatedAt for waiting age.
-	agesFallback := computeBeadAges(Bead{
+	agesFallback := computeTaskAges(Task{
 		CreatedAt: now.Add(-8 * 24 * time.Hour),
 	}, now)
 	if agesFallback.Waiting != "8d" || agesFallback.Open != "8d" || agesFallback.WaitingDays != 8 {
-		t.Fatalf("computeBeadAges(fallback) = %+v", agesFallback)
+		t.Fatalf("computeTaskAges(fallback) = %+v", agesFallback)
 	}
 
 	// Future timestamps clamp cleanly without negative days/hours.
-	agesFuture := computeBeadAges(Bead{
+	agesFuture := computeTaskAges(Task{
 		CreatedAt: now.Add(3 * 24 * time.Hour),
 		UpdatedAt: now.Add(2 * time.Hour),
 	}, now)
 	if agesFuture.Waiting != "0s" || agesFuture.Open != "0s" || agesFuture.WaitingDays != 0 || agesFuture.OpenDays != 0 {
-		t.Fatalf("computeBeadAges(future) = %+v", agesFuture)
+		t.Fatalf("computeTaskAges(future) = %+v", agesFuture)
 	}
 }
 
 func TestVisibilityChildProgressAndBars(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
-	nonClosed := []Bead{
+	nonClosed := []Task{
 		{ID: "parent-1", Status: StatusInProgress},
 		{ID: "parent-empty", Status: StatusInProgress},
 		{ID: "child-open", Status: StatusOpen, Parent: "parent-1", UpdatedAt: now},
@@ -72,7 +72,7 @@ func TestVisibilityChildProgressAndBars(t *testing.T) {
 		// Stale open copy of child-done that also appears closed in the closed slice.
 		{ID: "child-done-1", Status: StatusOpen, Parent: "parent-1", UpdatedAt: now.Add(-time.Hour)},
 	}
-	closed := []Bead{
+	closed := []Task{
 		{ID: "child-done-1", Status: StatusClosed, Parent: "parent-1", UpdatedAt: now, ClosedAt: now},
 		{ID: "child-done-2", Status: StatusClosed, Dependencies: []Dependency{{DependsOn: "parent-1", Type: "parent-child"}}, ClosedAt: now},
 	}
@@ -125,14 +125,14 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		want string
 	}{
 		{
-			name: "open bead has no in-progress stage",
-			th:   Thread{Bead: Bead{ID: "t-open", Status: StatusOpen}},
+			name: "open task has no in-progress stage",
+			th:   Thread{Task: Task{ID: "t-open", Status: StatusOpen}},
 			want: "",
 		},
 		{
 			name: "working agent with no PR is coding",
 			th: Thread{
-				Bead:  Bead{ID: "t-code", Status: StatusInProgress},
+				Task:  Task{ID: "t-code", Status: StatusInProgress},
 				Agent: &Agent{Name: "t-code", Status: "working"},
 			},
 			want: StageCoding,
@@ -140,7 +140,7 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		{
 			name: "draft PR while agent working is coding",
 			th: Thread{
-				Bead:  Bead{ID: "t-draft", Status: StatusInProgress},
+				Task:  Task{ID: "t-draft", Status: StatusInProgress},
 				Agent: &Agent{Name: "t-draft", Status: "working"},
 				PR:    &PR{Number: 10, State: "OPEN", IsDraft: true},
 			},
@@ -149,7 +149,7 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		{
 			name: "open PR with pending checks is CI",
 			th: Thread{
-				Bead:   Bead{ID: "t-ci", Status: StatusInProgress},
+				Task:   Task{ID: "t-ci", Status: StatusInProgress},
 				Agent:  &Agent{Name: "t-ci", Status: "idle"},
 				PR:     &PR{Number: 11, State: "OPEN"},
 				Checks: Checks{Pending: 2, Passing: 3},
@@ -159,7 +159,7 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		{
 			name: "open PR with failing checks is failing",
 			th: Thread{
-				Bead:   Bead{ID: "t-fail", Status: StatusInProgress},
+				Task:   Task{ID: "t-fail", Status: StatusInProgress},
 				Agent:  &Agent{Name: "t-fail", Status: "idle"},
 				PR:     &PR{Number: 12, State: "OPEN"},
 				Checks: Checks{Failing: []string{"unit"}},
@@ -169,7 +169,7 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		{
 			name: "open non-draft PR waiting for review is review",
 			th: Thread{
-				Bead:   Bead{ID: "t-rev", Status: StatusInProgress},
+				Task:   Task{ID: "t-rev", Status: StatusInProgress},
 				Agent:  &Agent{Name: "t-rev", Status: "idle"},
 				PR:     &PR{Number: 13, State: "OPEN", ReviewDecision: "REVIEW_REQUIRED"},
 				Checks: Checks{Passing: 4},
@@ -179,7 +179,7 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		{
 			name: "approved green PR ready to merge is ready",
 			th: Thread{
-				Bead:  Bead{ID: "t-ready", Status: StatusInProgress},
+				Task:  Task{ID: "t-ready", Status: StatusInProgress},
 				Agent: &Agent{Name: "t-ready", Status: "idle"},
 				PR: &PR{
 					Number:         14,
@@ -214,7 +214,7 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		{
 			name: "merged PR with rolling-out label is rollout",
 			th: Thread{
-				Bead: Bead{ID: "t-roll", Status: StatusInProgress, Labels: []string{LabelRollingOut}},
+				Task: Task{ID: "t-roll", Status: StatusInProgress, Labels: []string{LabelRollingOut}},
 				PR:   &PR{Number: 15, State: "MERGED"},
 			},
 			want: StageRollout,
@@ -222,7 +222,7 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		{
 			name: "active workflow run without label is rollout",
 			th: Thread{
-				Bead: Bead{ID: "t-run", Status: StatusInProgress},
+				Task: Task{ID: "t-run", Status: StatusInProgress},
 				Runs: []Run{{Workflow: "deploy", Status: "in_progress"}},
 			},
 			want: StageRollout,
@@ -230,7 +230,7 @@ func TestVisibilityLifecycleStages(t *testing.T) {
 		{
 			name: "merged PR without rolling-out label is merged",
 			th: Thread{
-				Bead: Bead{ID: "t-merged", Status: StatusInProgress},
+				Task: Task{ID: "t-merged", Status: StatusInProgress},
 				PR:   &PR{Number: 16, State: "MERGED"},
 			},
 			want: StageMerged,
@@ -248,20 +248,20 @@ func TestVisibilityNeedsYouSorting(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
 	rows := []boardRow{
-		{bead: Bead{ID: "n-p2-new", Status: StatusNeedsMe, Priority: 2, UpdatedAt: now.Add(-5 * time.Minute)}},
-		{bead: Bead{ID: "n-p1-old", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-3 * time.Hour)}},
-		{bead: Bead{ID: "n-p1-new", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-15 * time.Minute)}},
-		{bead: Bead{ID: "n-p1-zero", Status: StatusNeedsMe, Priority: 1}},
-		{bead: Bead{ID: "n-crit-p3", Status: StatusNeedsMe, Priority: 3, UpdatedAt: now.Add(-2 * time.Hour), Notes: "CRITICAL: confirm action"}},
-		{bead: Bead{ID: "n-p0-mid", Status: StatusNeedsMe, Priority: 0, UpdatedAt: now.Add(-1 * time.Hour)}},
-		{bead: Bead{ID: "n-p1-tie-b", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-15 * time.Minute)}},
-		{bead: Bead{ID: "n-p1-tie-a", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-15 * time.Minute)}},
+		{task: Task{ID: "n-p2-new", Status: StatusNeedsMe, Priority: 2, UpdatedAt: now.Add(-5 * time.Minute)}},
+		{task: Task{ID: "n-p1-old", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-3 * time.Hour)}},
+		{task: Task{ID: "n-p1-new", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-15 * time.Minute)}},
+		{task: Task{ID: "n-p1-zero", Status: StatusNeedsMe, Priority: 1}},
+		{task: Task{ID: "n-crit-p3", Status: StatusNeedsMe, Priority: 3, UpdatedAt: now.Add(-2 * time.Hour), Notes: "CRITICAL: confirm action"}},
+		{task: Task{ID: "n-p0-mid", Status: StatusNeedsMe, Priority: 0, UpdatedAt: now.Add(-1 * time.Hour)}},
+		{task: Task{ID: "n-p1-tie-b", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-15 * time.Minute)}},
+		{task: Task{ID: "n-p1-tie-a", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-15 * time.Minute)}},
 	}
 
 	sortNeedsYouBoardRows(rows)
 	got := make([]string, len(rows))
 	for i, r := range rows {
-		got[i] = r.bead.ID
+		got[i] = r.task.ID
 	}
 	want := []string{
 		"n-crit-p3",
@@ -286,7 +286,7 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 	d12 := now.Add(-12 * 24 * time.Hour)
 	exact7 := now.Add(-7 * 24 * time.Hour)
 
-	beads := []Bead{
+	tasks := []Task{
 		// Exactly 7d is NOT stale (>7d required).
 		{ID: "t-exact7", Status: StatusOpen, Priority: 2, UpdatedAt: exact7, CreatedAt: exact7},
 		// Fresh item is NOT stale.
@@ -336,31 +336,31 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 	}
 
 	verifyFlagLine := (verdict{
-		Bead:     Bead{ID: "t-verify", Title: "Duplicate cleanup"},
+		Task:     Task{ID: "t-verify", Title: "Duplicate cleanup"},
 		Action:   "flag",
 		Evidence: []evidence{{Class: evDuplicate, Detail: "duplicate of closed task"}},
 	}).line()
 	verifyCloseLine := (verdict{
-		Bead:     Bead{ID: "t-verify-close", Title: "Already landed"},
+		Task:     Task{ID: "t-verify-close", Title: "Already landed"},
 		Action:   "close",
 		Evidence: []evidence{{Class: evPR, Strong: true, Detail: "PR #99 merged"}},
 	}).line()
 	verifyNoneLine := (verdict{
-		Bead:   Bead{ID: "t-verify-none", Title: "Checked no evidence"},
+		Task:   Task{ID: "t-verify-none", Title: "Checked no evidence"},
 		Action: "none",
 	}).line()
 	verifyReEvidLine := (verdict{
-		Bead:     Bead{ID: "t-verify-re-evid", Title: "New evidence after reject"},
+		Task:     Task{ID: "t-verify-re-evid", Title: "New evidence after reject"},
 		Action:   "flag",
 		Evidence: []evidence{{Class: evPR, Detail: "new merged PR #105"}},
 	}).line()
 	verifyNewRejLine := (verdict{
-		Bead:     Bead{ID: "t-verify-new-rej", Title: "Rejected after pass"},
+		Task:     Task{ID: "t-verify-new-rej", Title: "Rejected after pass"},
 		Action:   "flag",
 		Evidence: []evidence{{Class: evDuplicate, Detail: "duplicate"}},
 	}).line()
 	verifyRejectedLabelLine := (verdict{
-		Bead:     Bead{ID: "t-rejected", Title: "Kept open"},
+		Task:     Task{ID: "t-rejected", Title: "Kept open"},
 		Action:   "close",
 		Evidence: []evidence{{Class: evPR, Strong: true, Detail: "merged"}},
 	}).line()
@@ -381,20 +381,20 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 		},
 	}
 	inbox := []InboxItem{
-		{Event: Event{Bead: "t-likely", Kind: EventLikelyStale, Summary: "likely stale"}},
-		{Event: Event{Bead: "t-verify-new-rej", Kind: EventLikelyStale, Summary: "older flag before rejection"}},
+		{Event: Event{Task: "t-likely", Kind: EventLikelyStale, Summary: "likely stale"}},
+		{Event: Event{Task: "t-verify-new-rej", Kind: EventLikelyStale, Summary: "older flag before rejection"}},
 	}
 	agents := map[string]Agent{
 		"t-review":        {Name: "t-review", Status: "idle"},
 		"t-all-done-pr":   {Name: "t-all-done-pr", Status: "idle"},
 		"t-all-done-work": {Name: "t-all-done-work", Status: "working"},
 	}
-	progress := computeChildProgress(beads)
+	progress := computeChildProgress(tasks)
 
-	items := collectStaleTriage(defaultConfig(), beads, agents, st, inbox, progress, now)
+	items := collectStaleTriage(defaultConfig(), tasks, agents, st, inbox, progress, now)
 	byID := make(map[string]StaleTriageItem, len(items))
 	for _, it := range items {
-		byID[it.Bead.ID] = it
+		byID[it.Task.ID] = it
 	}
 
 	for _, excluded := range []string{"t-exact7", "t-fresh", "t-closed", "t-all-done.1", "t-all-done-pr.1", "t-all-done-work.1", "t-all-done-needs.1"} {
@@ -450,23 +450,23 @@ func TestVisibilityStaleTriageClassification(t *testing.T) {
 		if it.Signal == TriageSignalPrioritize {
 			seenPrioritize = true
 		} else if seenPrioritize {
-			t.Fatalf("close? item %s appeared after prioritize item in %+v", it.Bead.ID, items)
+			t.Fatalf("close? item %s appeared after prioritize item in %+v", it.Task.ID, items)
 		}
 	}
 
-	// Custom >N days threshold (e.g. 3 days) includes the 7-day bead while still excluding fresh beads.
-	custom := collectStaleTriageWithThreshold(defaultConfig(), beads, agents, st, inbox, progress, now, 3*24*time.Hour)
+	// Custom >N days threshold (e.g. 3 days) includes the 7-day task while still excluding fresh tasks.
+	custom := collectStaleTriageWithThreshold(defaultConfig(), tasks, agents, st, inbox, progress, now, 3*24*time.Hour)
 	foundExact7 := false
 	for _, it := range custom {
-		if it.Bead.ID == "t-exact7" {
+		if it.Task.ID == "t-exact7" {
 			foundExact7 = true
 		}
-		if it.Bead.ID == "t-fresh" {
-			t.Fatalf("custom 3d threshold unexpectedly included fresh bead: %+v", it)
+		if it.Task.ID == "t-fresh" {
+			t.Fatalf("custom 3d threshold unexpectedly included fresh task: %+v", it)
 		}
 	}
 	if !foundExact7 {
-		t.Fatal("custom 3d threshold should include 7d-old bead t-exact7")
+		t.Fatal("custom 3d threshold should include 7d-old task t-exact7")
 	}
 }
 
@@ -475,7 +475,7 @@ func d9(now time.Time) time.Time { return now.Add(-9 * 24 * time.Hour) }
 func TestVisibilityBlockedInProgressZeroUpdatedAtDoesNotDuplicateOpenAge(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	b := Bead{
+	b := Task{
 		ID:        "t-prompt-zero",
 		Title:     "Prompted worker",
 		Status:    StatusInProgress,
@@ -483,13 +483,13 @@ func TestVisibilityBlockedInProgressZeroUpdatedAtDoesNotDuplicateOpenAge(t *test
 		CreatedAt: now.Add(-3 * time.Hour),
 	}
 	data := boardData{
-		Beads:  []Bead{b},
+		Tasks:  []Task{b},
 		Agents: []Agent{{Name: b.ID, Kind: "pi", Status: "blocked", PaneID: "w:p1"}},
 	}
 	base := buildRows(defaultConfig(), data, sortPriority)
 	enriched, _ := applyBoardVisibility(defaultConfig(), data, nil, base, sortPriority, now)
 	for _, r := range enriched {
-		if r.header == "" && r.bead.ID == b.ID {
+		if r.header == "" && r.task.ID == b.ID {
 			if n := strings.Count(r.line, "3h"); n != 1 {
 				t.Fatalf("line = %q, want 3h exactly once, got %d", r.line, n)
 			}
@@ -499,21 +499,21 @@ func TestVisibilityBlockedInProgressZeroUpdatedAtDoesNotDuplicateOpenAge(t *test
 	t.Fatalf("missing row for %s", b.ID)
 }
 
-func TestComputeChildProgressForParentsPreservesMergeBeadSetsSemantics(t *testing.T) {
+func TestComputeChildProgressForParentsPreservesMergeTaskSetsSemantics(t *testing.T) {
 	t1 := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Hour)
 
 	// Slice 1 contains newer versions whose parent metadata is missing,
 	// reparented to an unwanted parent, or has non-parent dependencies.
-	slice1 := []Bead{
+	slice1 := []Task{
 		// Newer open record missing Parent; older closed record in slice2 has Parent=epic-a.
-		// mergeBeadSets keeps StatusInProgress (open) and inherits Parent=epic-a.
+		// mergeTaskSets keeps StatusInProgress (open) and inherits Parent=epic-a.
 		{ID: "child-a", Status: StatusInProgress, UpdatedAt: t2},
 		// Newer record reparented to epic-other; older record in slice2 had Parent=epic-a.
-		// mergeBeadSets keeps Parent=epic-other, so epic-a must NOT count child-b.
+		// mergeTaskSets keeps Parent=epic-other, so epic-a must NOT count child-b.
 		{ID: "child-b", Status: StatusClosed, Parent: "epic-other", UpdatedAt: t2},
 		// Newer record has a non-parent dep (len(Dependencies)>0); older record has parent-child dep on epic-a.
-		// mergeBeadSets keeps pick.Dependencies (blocks), so epic-a must NOT count child-c.
+		// mergeTaskSets keeps pick.Dependencies (blocks), so epic-a must NOT count child-c.
 		{
 			ID:           "child-c",
 			Status:       StatusClosed,
@@ -522,12 +522,12 @@ func TestComputeChildProgressForParentsPreservesMergeBeadSetsSemantics(t *testin
 			Dependencies: []Dependency{{Type: "blocks", DependsOn: "other-item"}},
 		},
 		// Newer record has Parent=epic-other and empty Dependencies; older record has Parent=epic-a AND
-		// parent-child dep on epic-a. mergeBeadSets inherits Dependencies, so epic-a DOES count child-d as open.
+		// parent-child dep on epic-a. mergeTaskSets inherits Dependencies, so epic-a DOES count child-d as open.
 		{ID: "child-d", Status: StatusOpen, Parent: "epic-other", UpdatedAt: t2},
 		// Normal closed child of epic-a for baseline count.
 		{ID: "child-e", Status: StatusClosed, Parent: "epic-a", UpdatedAt: t2},
 	}
-	slice2 := []Bead{
+	slice2 := []Task{
 		{ID: "child-a", Status: StatusClosed, Parent: "epic-a", UpdatedAt: t1},
 		{ID: "child-b", Status: StatusOpen, Parent: "epic-a", UpdatedAt: t1},
 		{
@@ -549,8 +549,8 @@ func TestComputeChildProgressForParentsPreservesMergeBeadSetsSemantics(t *testin
 	wantParents := map[string]bool{"epic-a": true}
 	got := computeChildProgressForParents(wantParents, slice1, slice2)
 
-	// Reference calculation directly from mergeBeadSets.
-	merged := mergeBeadSets(slice1, slice2)
+	// Reference calculation directly from mergeTaskSets.
+	merged := mergeTaskSets(slice1, slice2)
 	var refDone, refTotal int
 	for _, b := range merged {
 		counted := false
@@ -575,7 +575,7 @@ func TestComputeChildProgressForParentsPreservesMergeBeadSetsSemantics(t *testin
 
 	// Expected for epic-a: child-a (open), child-d (open), child-e (closed) => 1/3.
 	if refDone != 1 || refTotal != 3 {
-		t.Fatalf("reference mergeBeadSets got %d/%d, want 1/3", refDone, refTotal)
+		t.Fatalf("reference mergeTaskSets got %d/%d, want 1/3", refDone, refTotal)
 	}
 	p, ok := got["epic-a"]
 	if !ok {

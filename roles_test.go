@@ -205,46 +205,46 @@ func TestValidateRolesFailClosed(t *testing.T) {
 	}
 }
 
-func TestResolveRoleForBeadPrecedenceAndFailClosed(t *testing.T) {
+func TestResolveRoleForTaskPrecedenceAndFailClosed(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Roles = map[string]RoleConfig{"audit": {Worktree: boolPtr(false), Brief: roleInvestigator}}
 
 	// Default -> implementer.
-	r, err := cfg.resolveRoleForBead(Bead{ID: "b-1"}, "")
+	r, err := cfg.resolveRoleForTask(Task{ID: "b-1"}, "")
 	if err != nil || r.Name != roleImplementer {
 		t.Fatalf("default: %+v, %v", r, err)
 	}
 	// Label selects role when flag omitted.
-	r, err = cfg.resolveRoleForBead(Bead{ID: "b-1", Labels: []string{"next", "role:reviewer"}}, "")
+	r, err = cfg.resolveRoleForTask(Task{ID: "b-1", Labels: []string{"next", "role:reviewer"}}, "")
 	if err != nil || r.Name != roleReviewer || r.Worktree {
 		t.Fatalf("label: %+v, %v", r, err)
 	}
 	// --role flag overrides role:<name> label.
-	r, err = cfg.resolveRoleForBead(Bead{ID: "b-1", Labels: []string{"role:reviewer"}}, "audit")
+	r, err = cfg.resolveRoleForTask(Task{ID: "b-1", Labels: []string{"role:reviewer"}}, "audit")
 	if err != nil || r.Name != "audit" || r.Brief != roleInvestigator {
 		t.Fatalf("flag override: %+v, %v", r, err)
 	}
 	// Multiple role:* labels fail closed even when --role is supplied.
 	for _, flag := range []string{"", "reviewer"} {
-		if _, err := cfg.resolveRoleForBead(Bead{ID: "b-1", Labels: []string{"role:reviewer", "role:investigator"}}, flag); err == nil || !strings.Contains(err.Error(), "multiple role labels") {
+		if _, err := cfg.resolveRoleForTask(Task{ID: "b-1", Labels: []string{"role:reviewer", "role:investigator"}}, flag); err == nil || !strings.Contains(err.Error(), "multiple role labels") {
 			t.Errorf("multiple labels (flag=%q): err = %v", flag, err)
 		}
 	}
 	// Empty role: label fails closed.
-	if _, err := cfg.resolveRoleForBead(Bead{ID: "b-1", Labels: []string{"role:"}}, ""); err == nil || !strings.Contains(err.Error(), "empty role:") {
+	if _, err := cfg.resolveRoleForTask(Task{ID: "b-1", Labels: []string{"role:"}}, ""); err == nil || !strings.Contains(err.Error(), "empty role:") {
 		t.Errorf("empty role label: err = %v", err)
 	}
 	// Unknown --role or unknown role:<name> label fails closed.
-	if _, err := cfg.resolveRoleForBead(Bead{ID: "b-1"}, "nonexistent"); err == nil || !strings.Contains(err.Error(), "unknown role") {
+	if _, err := cfg.resolveRoleForTask(Task{ID: "b-1"}, "nonexistent"); err == nil || !strings.Contains(err.Error(), "unknown role") {
 		t.Errorf("unknown flag role: err = %v", err)
 	}
-	if _, err := cfg.resolveRoleForBead(Bead{ID: "b-1", Labels: []string{"role:nonexistent"}}, ""); err == nil || !strings.Contains(err.Error(), "unknown role") {
+	if _, err := cfg.resolveRoleForTask(Task{ID: "b-1", Labels: []string{"role:nonexistent"}}, ""); err == nil || !strings.Contains(err.Error(), "unknown role") {
 		t.Errorf("unknown label role: err = %v", err)
 	}
 }
 
 func TestBriefGenerationInvariants(t *testing.T) {
-	b := Bead{ID: "task-42", Title: "Review gateway retry logic", Status: StatusInProgress}
+	b := Task{ID: "task-42", Title: "Review gateway retry logic", Status: StatusInProgress}
 	instrDir := t.TempDir()
 	instrPath := filepath.Join(instrDir, "role-extra.md")
 	if err := os.WriteFile(instrPath, []byte("Always verify timeout bounds."), 0o644); err != nil {
@@ -301,7 +301,7 @@ func TestBriefGenerationInvariants(t *testing.T) {
 
 	// Role-specific semantic requirements.
 	revText := briefForRole(b, builtinRolePreset(roleReviewer), "", "/state/roles/task-42", "/src/app", "", "", "")
-	for _, must := range []string{"skeptical", "head commit SHA", "needs_me", "file/line", "never include bead IDs", "only when"} {
+	for _, must := range []string{"skeptical", "head commit SHA", "needs_me", "file/line", "never include task IDs", "only when"} {
 		if !strings.Contains(strings.ToLower(revText), strings.ToLower(must)) {
 			t.Errorf("reviewer brief missing %q", must)
 		}
@@ -310,7 +310,7 @@ func TestBriefGenerationInvariants(t *testing.T) {
 		t.Errorf("reviewer brief still contains shouted prose booster ONLY")
 	}
 	invText := briefForRole(b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-42", "/src/app", "", "", "")
-	for _, must := range []string{"strictly read-only", "Make no mutations", "follow-up beads"} {
+	for _, must := range []string{"strictly read-only", "Make no mutations", "follow-up tasks"} {
 		if !strings.Contains(invText, must) {
 			t.Errorf("investigator brief missing %q", must)
 		}
@@ -536,7 +536,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 		},
 	}
 
-	// Bead references an uncloned repo label: worktree = false must still dispatch cleanly!
+	// Task references an uncloned repo label: worktree = false must still dispatch cleanly!
 	t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Review PR #99","status":"open","labels":["next","repo:uncloned"]}]`)
 	msg, err := dispatch(cfg, newHerdr(), "task-7", DispatchOpts{Role: roleReviewer})
 	if err != nil {
@@ -580,12 +580,12 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 	}
 	// Brief uses reviewer template (no auto-merge) and appends role instructions.
 	fullHerdrLog := strings.Join(herdrLog, "\n")
-	if !strings.Contains(fullHerdrLog, "agent prompt task-7 You are the quartermaster reviewer worker (role: reviewer) for bead task-7") ||
+	if !strings.Contains(fullHerdrLog, "agent prompt task-7 You are the quartermaster reviewer worker (role: reviewer) for task task-7") ||
 		!strings.Contains(fullHerdrLog, "Role instructions (reviewer):\nCheck edge cases.") ||
 		strings.Contains(fullHerdrLog, "auto-merge") {
 		t.Errorf("reviewer brief not sent properly:\n%s", fullHerdrLog)
 	}
-	// Persists role:reviewer label on the bead.
+	// Persists role:reviewer label on the task.
 	bdLog := logLines(t, dir, "bd")
 	if !slices.Contains(bdLog, "label add task-7 role:reviewer") {
 		t.Errorf("role:reviewer label not persisted: %q", bdLog)
@@ -597,7 +597,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 
 	// orphans must discover task-7 via <state>/roles/task-7 without calling worktree list!
 	wtListCalls := 0
-	resList, bareList, err := orphans(cfg, []Bead{{
+	resList, bareList, err := orphans(cfg, []Task{{
 		ID:       "task-7",
 		Title:    "Review PR #99",
 		Status:   StatusInProgress,
@@ -611,7 +611,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 		t.Fatalf("orphans: %v", err)
 	}
 	if wtListCalls != 0 {
-		t.Errorf("orphans called worktree list %d times for worktree=false bead", wtListCalls)
+		t.Errorf("orphans called worktree list %d times for worktree=false task", wtListCalls)
 	}
 	if len(bareList) != 0 || len(resList) != 1 || resList[0].RoleDir != rdir {
 		t.Fatalf("orphans got res=%+v bare=%+v", resList, bareList)
@@ -627,24 +627,24 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 	}
 	herdrLog = logLines(t, dir, "herdr")
 	if hasLine(herdrLog, "worktree open") || hasLine(herdrLog, "worktree list") {
-		t.Errorf("resume touched git worktrees for worktree=false bead:\n%s", strings.Join(herdrLog, "\n"))
+		t.Errorf("resume touched git worktrees for worktree=false task:\n%s", strings.Join(herdrLog, "\n"))
 	}
 	if !hasLine(herdrLog, wantStart) {
 		t.Errorf("resume did not preserve role args:\nwant prefix: %s\ngot:\n%s", wantStart, strings.Join(herdrLog, "\n"))
 	}
 
-	// resolve refuses while bead is still open/in_progress without --force.
+	// resolve refuses while task is still open/in_progress without --force.
 	t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Review PR #99","status":"in_progress","labels":["role:reviewer","repo:uncloned"]}]`)
 	if _, err := resolve(cfg, newHerdr(), "task-7", false); err == nil {
-		t.Fatal("resolve should refuse open worktree=false bead without --force")
+		t.Fatal("resolve should refuse open worktree=false task without --force")
 	}
 
-	// Close bead and resolve: closes non-worktree workspace and deletes <state>/roles/task-7 cleanly without touching git.
+	// Close task and resolve: closes non-worktree workspace and deletes <state>/roles/task-7 cleanly without touching git.
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
 	t.Setenv("FAKE_BEAD", `[{"id":"task-7","title":"Review PR #99","status":"closed","labels":["role:reviewer","repo:uncloned"]}]`)
 	resMsg, err := resolve(cfg, newHerdr(), "task-7", false)
 	if err != nil {
-		t.Fatalf("resolve closed role bead: %v", err)
+		t.Fatalf("resolve closed role task: %v", err)
 	}
 	if !strings.Contains(resMsg, "removed role directory "+rdir) {
 		t.Errorf("resolve msg = %q", resMsg)
@@ -657,7 +657,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 		t.Errorf("resolve did not close role workspace:\n%s", strings.Join(herdrLog, "\n"))
 	}
 	if hasLine(herdrLog, "worktree list") || hasLine(herdrLog, "worktree remove") {
-		t.Errorf("resolve touched git worktrees for worktree=false bead:\n%s", strings.Join(herdrLog, "\n"))
+		t.Errorf("resolve touched git worktrees for worktree=false task:\n%s", strings.Join(herdrLog, "\n"))
 	}
 
 	// Second resolve is clean and idempotent.
@@ -686,7 +686,7 @@ func TestWorktreeFalseDispatchResumeResolveLifecycle(t *testing.T) {
 		t.Errorf("resume did not apply investigator calibrated effort (--thinking medium):\n%s", strings.Join(herdrLog, "\n"))
 	}
 	if hasLine(herdrLog, "worktree open") {
-		t.Errorf("resume called worktree open for worktree=false bead:\n%s", strings.Join(herdrLog, "\n"))
+		t.Errorf("resume called worktree open for worktree=false task:\n%s", strings.Join(herdrLog, "\n"))
 	}
 }
 
@@ -717,7 +717,7 @@ func TestWorktreeFalseConfiguredRepoRefAndMissingInstructionsFile(t *testing.T) 
 		t.Error("failed dispatch still created role dir")
 	}
 	if hasLine(logLines(t, dir, "bd"), "update b-miss --claim") {
-		t.Error("failed dispatch still claimed bead")
+		t.Error("failed dispatch still claimed task")
 	}
 }
 
@@ -744,10 +744,10 @@ func TestDispatchRoleFailClosedAndLabelReplacement(t *testing.T) {
 		t.Fatalf("unknown --role: err=%v", err)
 	}
 	if hasLine(logLines(t, dir, "bd"), "update b-1 --claim") {
-		t.Error("failed unknown --role still claimed bead")
+		t.Error("failed unknown --role still claimed task")
 	}
 
-	// Multiple role:* labels on bead fail closed.
+	// Multiple role:* labels on task fail closed.
 	t.Setenv("FAKE_BEAD", `[{"id":"b-2","title":"T","status":"open","labels":["role:reviewer","role:rollout"]}]`)
 	if _, err := dispatch(cfg, newHerdr(), "b-2", DispatchOpts{}); err == nil || !strings.Contains(err.Error(), "multiple role labels") {
 		t.Fatalf("multiple role labels: err=%v", err)
@@ -842,11 +842,11 @@ func TestContextAndCoordinatorGuideRoles(t *testing.T) {
 
 	threads := []Thread{
 		{
-			Bead:  Bead{ID: "b-rev", Title: "Review auth PR", Status: StatusInProgress, Labels: []string{"role:reviewer"}, UpdatedAt: now},
+			Task:  Task{ID: "b-rev", Title: "Review auth PR", Status: StatusInProgress, Labels: []string{"role:reviewer"}, UpdatedAt: now},
 			Agent: &Agent{Name: "b-rev", Kind: "pi", Status: "working"},
 		},
 		{
-			Bead:  Bead{ID: "b-bad", Title: "Conflicting roles", Status: StatusInProgress, Labels: []string{"role:reviewer", "role:rollout"}, UpdatedAt: now},
+			Task:  Task{ID: "b-bad", Title: "Conflicting roles", Status: StatusInProgress, Labels: []string{"role:reviewer", "role:rollout"}, UpdatedAt: now},
 			Agent: &Agent{Name: "b-bad", Kind: "pi", Status: "idle"},
 		},
 	}
@@ -866,7 +866,7 @@ func TestContextAndCoordinatorGuideRoles(t *testing.T) {
 	}
 	var doc struct {
 		Threads []struct {
-			Bead string `json:"bead"`
+			Task string `json:"bead"` // compat: phase B (#434)
 			Role string `json:"role"`
 		} `json:"threads"`
 	}
@@ -875,7 +875,7 @@ func TestContextAndCoordinatorGuideRoles(t *testing.T) {
 	}
 	foundRev := false
 	for _, th := range doc.Threads {
-		if th.Bead == "b-rev" && th.Role == roleReviewer {
+		if th.Task == "b-rev" && th.Role == roleReviewer {
 			foundRev = true
 		}
 	}
@@ -907,7 +907,7 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
 	// Valid target parsing.
-	b := Bead{ID: "roll-1", Title: "Deploy to dev", Status: StatusInProgress, Labels: []string{"role:rollout", "rollout-target:dev"}}
+	b := Task{ID: "roll-1", Title: "Deploy to dev", Status: StatusInProgress, Labels: []string{"role:rollout", "rollout-target:dev"}}
 	if got, err := rolloutTarget(b); err != nil || got != "dev" {
 		t.Fatalf("rolloutTarget = %q, %v; want dev", got, err)
 	}
@@ -919,7 +919,7 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 		}
 	}
 	// Reviewer brief surfaces ping-pong verdict handoff command and --action approve check without PR-authoring boilerplate.
-	revText := briefForRole(Bead{ID: "rev-1", Title: "Review change"}, builtinRolePreset(roleReviewer), "", "/state/roles/rev-1", "/r", "", "", "")
+	revText := briefForRole(Task{ID: "rev-1", Title: "Review change"}, builtinRolePreset(roleReviewer), "", "/state/roles/rev-1", "/r", "", "", "")
 	if !strings.Contains(revText, "quartermaster review verdict") || !strings.Contains(revText, "quartermaster autonomy check rev-1 --action approve") || strings.Contains(revText, "auto-merge") {
 		t.Errorf("reviewerBrief missing verdict/approve command or leaked auto-merge:\n%s", revText)
 	}
@@ -934,16 +934,16 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 		{"bad whitespace target", []string{"rollout-target:dev east"}, "invalid rollout target"},
 		{"multiple targets", []string{"rollout-target:dev", "rollout-target:staging"}, "multiple rollout target labels"},
 	} {
-		if _, err := rolloutTarget(Bead{ID: "b-x", Labels: tc.labels}); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := rolloutTarget(Task{ID: "b-x", Labels: tc.labels}); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err=%v, want %q", tc.name, err, tc.want)
 		}
 	}
 
 	// Context renders [target:dev] tag and JSON rollout_target field, plus warnings for duplicate target labels.
-	bad := Bead{ID: "roll-bad", Title: "Bad targets", Status: StatusInProgress, Labels: []string{"role:rollout", "rollout-target:dev", "rollout-target:prod"}}
+	bad := Task{ID: "roll-bad", Title: "Bad targets", Status: StatusInProgress, Labels: []string{"role:rollout", "rollout-target:dev", "rollout-target:prod"}}
 	threads := []Thread{
-		{Bead: b, Agent: &Agent{Name: "roll-1", Kind: "pi", Status: "working"}},
-		{Bead: bad, Agent: &Agent{Name: "roll-bad", Kind: "pi", Status: "idle"}},
+		{Task: b, Agent: &Agent{Name: "roll-1", Kind: "pi", Status: "working"}},
+		{Task: bad, Agent: &Agent{Name: "roll-bad", Kind: "pi", Status: "idle"}},
 	}
 	out := renderContext(cfg, threads, nil, nil, nil, TickerState{}, nil, now)
 	if !strings.Contains(out, "- roll-1 [role:rollout] [target:dev] · ") {
@@ -958,7 +958,7 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 	}
 	var doc struct {
 		Threads []struct {
-			Bead          string `json:"bead"`
+			Task          string `json:"bead"` // compat: phase B (#434)
 			RolloutTarget string `json:"rollout_target"`
 		} `json:"threads"`
 	}
@@ -967,7 +967,7 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 	}
 	found := false
 	for _, th := range doc.Threads {
-		if th.Bead == "roll-1" && th.RolloutTarget == "dev" {
+		if th.Task == "roll-1" && th.RolloutTarget == "dev" {
 			found = true
 		}
 	}
@@ -982,7 +982,7 @@ func TestRoleUnknownErrorHintAndAutoresearchForgeAgnosticBrief(t *testing.T) {
 		t.Errorf("unknown role err = %v, want quartermaster roles hint", err)
 	}
 	ar := briefForRoleWithForge(
-		Bead{ID: "ar-2", Title: "Tune parser"},
+		Task{ID: "ar-2", Title: "Tune parser"},
 		builtinRolePreset(roleAutoresearch),
 		"alice/ar-2-tune", "/wt/ar-2", "", "", "", "", false,
 	)
@@ -1022,7 +1022,7 @@ func TestStreamlinedRoleGuidanceAndNoMandatoryHandoffs(t *testing.T) {
 		}
 	}
 
-	b := Bead{ID: "task-stream", Title: "Diagnose and fix cache race", Status: StatusInProgress}
+	b := Task{ID: "task-stream", Title: "Diagnose and fix cache race", Status: StatusInProgress}
 	inv := briefForRole(b, builtinRolePreset(roleInvestigator), "", "/state/roles/task-stream", "/r", "", "", "")
 	for _, want := range []string{
 		"strict read-only isolation boundary",

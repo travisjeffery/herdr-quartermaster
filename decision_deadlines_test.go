@@ -58,9 +58,9 @@ func newDeadlineFixture(t *testing.T, notes string) *deadlineFixture {
 		t.Fatalf("openRuntimePG = %v, %v", ok, err)
 	}
 	fx := &deadlineFixture{rt: rt, f: newFakeQuestion("idle"), snoozed: map[string]SnoozeEntry{}, now: time.Now().UTC()}
-	fx.f.bead.ID = store.create(t, "Flaky job")
-	fx.f.agent.Name = fx.f.bead.ID
-	fx.f.bead.Notes = notes
+	fx.f.task.ID = store.create(t, "Flaky job")
+	fx.f.agent.Name = fx.f.task.ID
+	fx.f.task.Notes = notes
 	q, ok := parseNeedsMeQuestion(notes)
 	if !ok {
 		t.Fatal("fixture question does not parse")
@@ -69,8 +69,8 @@ func newDeadlineFixture(t *testing.T, notes string) *deadlineFixture {
 	if q.isCritical() {
 		kind = decisionKindCritical
 	}
-	fx.id = decisionID(decisionLineage(), kind, fx.f.bead.ID, q.Hash)
-	if _, _, err := reconcileDecisions(context.Background(), rt, []openDecision{{ID: fx.id, Kind: kind, Task: fx.f.bead.ID, Subject: q.Hash, Class: q.ClassN, Question: "Retry?"}}, false, fx.now.Add(-25*time.Hour)); err != nil {
+	fx.id = decisionID(decisionLineage(), kind, fx.f.task.ID, q.Hash)
+	if _, _, err := reconcileDecisions(context.Background(), rt, []openDecision{{ID: fx.id, Kind: kind, Task: fx.f.task.ID, Subject: q.Hash, Class: q.ClassN, Question: "Retry?"}}, false, fx.now.Add(-25*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	return fx
@@ -85,7 +85,7 @@ func (fx *deadlineFixture) env(onTimeout string) deadlineEnv {
 	return deadlineEnv{
 		cfg:    cfg,
 		prompt: penv,
-		show:   func(string) (Bead, error) { return fx.f.bead, nil },
+		show:   func(string) (Task, error) { return fx.f.task, nil },
 		snooze: func(id string, e SnoozeEntry, _ time.Time) error { fx.snoozed[id] = e; return nil },
 	}
 }
@@ -114,18 +114,18 @@ func TestDecisionDeadlineParks(t *testing.T) {
 	if n := fx.run(t, env); n != 1 {
 		t.Fatalf("fired %d", n)
 	}
-	e, ok := fx.snoozed[fx.f.bead.ID]
+	e, ok := fx.snoozed[fx.f.task.ID]
 	if !ok || !strings.Contains(e.Reason, "decision deadline") || !e.Until.After(fx.now.Add(23*time.Hour)) {
 		t.Fatalf("snooze = %+v %v", e, ok)
 	}
-	if len(fx.f.notes) != 0 || fx.f.bead.Status != StatusNeedsMe {
+	if len(fx.f.notes) != 0 || fx.f.task.Status != StatusNeedsMe {
 		t.Fatalf("parking answered: %q", fx.f.notes)
 	}
 	if !strings.HasPrefix(fx.outcome(t), "parked until") {
 		t.Fatalf("outcome = %q", fx.outcome(t))
 	}
 	// Once per opening.
-	delete(fx.snoozed, fx.f.bead.ID)
+	delete(fx.snoozed, fx.f.task.ID)
 	if n := fx.run(t, env); n != 0 || len(fx.snoozed) != 0 {
 		t.Fatalf("fired again: %d", n)
 	}
@@ -136,8 +136,8 @@ func TestDecisionDeadlineTakesTheRecommendationOnlyThroughTheGate(t *testing.T) 
 	if n := fx.run(t, fx.env(decisionTimeoutRecommend)); n != 1 {
 		t.Fatalf("fired %d", n)
 	}
-	if fx.f.bead.Status != StatusInProgress || len(fx.f.notes) != 1 {
-		t.Fatalf("not answered: status %s notes %q", fx.f.bead.Status, fx.f.notes)
+	if fx.f.task.Status != StatusInProgress || len(fx.f.notes) != 1 {
+		t.Fatalf("not answered: status %s notes %q", fx.f.task.Status, fx.f.notes)
 	}
 	note := fx.f.notes[0]
 	if !strings.Contains(note, "NEEDS_ME ANSWERED: 1 Retry it") || !strings.Contains(note, "by coordinator via decision deadline") || !strings.Contains(note, "AUTO: [coordinator") || !strings.Contains(note, "fired on a decision deadline") {
@@ -162,7 +162,7 @@ func TestDecisionDeadlineLeavesWhatTheGateRefuses(t *testing.T) {
 			if n := fx.run(t, fx.env(decisionTimeoutRecommend)); n != 1 {
 				t.Fatalf("fired %d", n)
 			}
-			if len(fx.f.notes) != 0 || fx.f.bead.Status != StatusNeedsMe {
+			if len(fx.f.notes) != 0 || fx.f.task.Status != StatusNeedsMe {
 				t.Fatalf("answered what the gate refuses: %q", fx.f.notes)
 			}
 			if !strings.HasPrefix(fx.outcome(t), "skipped:") {
@@ -239,7 +239,7 @@ func TestDecisionDeadlineCanceledOrChangedDoesNothing(t *testing.T) {
 	}
 
 	fx = newDeadlineFixture(t, deadlineQuestion)
-	fx.f.bead.Notes = strings.Replace(deadlineQuestion, "Retry the flaky job?", "Retry the flaky job now?", 1)
+	fx.f.task.Notes = strings.Replace(deadlineQuestion, "Retry the flaky job?", "Retry the flaky job now?", 1)
 	if n := fx.run(t, fx.env(decisionTimeoutRecommend)); n != 1 || len(fx.f.notes) != 0 || fx.outcome(t) != "skipped: the question changed" {
 		t.Fatalf("a changed question: %d %q %q", n, fx.f.notes, fx.outcome(t))
 	}
@@ -249,7 +249,7 @@ func TestDecisionDeadlineShowsInTheSnapshot(t *testing.T) {
 	fx := newDeadlineFixture(t, deadlineQuestion)
 	for _, mode := range []string{decisionTimeoutPark, decisionTimeoutRecommend} {
 		s := &tapServer{fullCfg: fx.env(mode).cfg, env: fx.env(mode).prompt}
-		c := &Catchup{Actions: []CatchupAction{{ID: fx.id, Task: fx.f.bead.ID, Kind: decisionKindDecide, Recommendation: 1, RecommendationLabel: "Retry it"}, {ID: "dec-000000000000", Kind: decisionKindPlan}}}
+		c := &Catchup{Actions: []CatchupAction{{ID: fx.id, Task: fx.f.task.ID, Kind: decisionKindDecide, Recommendation: 1, RecommendationLabel: "Retry it"}, {ID: "dec-000000000000", Kind: decisionKindPlan}}}
 		s.attachDecisionDeadlines(context.Background(), c)
 		dl := c.Actions[0].Deadline
 		if dl == nil || dl.OnTimeout != mode || dl.At.After(fx.now) || c.Actions[1].Deadline != nil {
@@ -261,15 +261,15 @@ func TestDecisionDeadlineShowsInTheSnapshot(t *testing.T) {
 	}
 	// A question the gate would refuse shows no default under recommend,
 	// and still parks under park.
-	fx.f.bead.Notes = strings.Replace(deadlineQuestion, "CLASS: 1 — rerun CI", "CLASS: 8 — production", 1)
-	q8, _ := parseNeedsMeQuestion(fx.f.bead.Notes)
-	id8 := decisionID(decisionLineage(), decisionKindDecide, fx.f.bead.ID, q8.Hash)
-	if _, _, err := reconcileDecisions(context.Background(), fx.rt, []openDecision{{ID: id8, Kind: decisionKindDecide, Task: fx.f.bead.ID, Subject: q8.Hash, Class: 8}}, false, fx.now.Add(-time.Hour)); err != nil {
+	fx.f.task.Notes = strings.Replace(deadlineQuestion, "CLASS: 1 — rerun CI", "CLASS: 8 — production", 1)
+	q8, _ := parseNeedsMeQuestion(fx.f.task.Notes)
+	id8 := decisionID(decisionLineage(), decisionKindDecide, fx.f.task.ID, q8.Hash)
+	if _, _, err := reconcileDecisions(context.Background(), fx.rt, []openDecision{{ID: id8, Kind: decisionKindDecide, Task: fx.f.task.ID, Subject: q8.Hash, Class: 8}}, false, fx.now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	for mode, want := range map[string]bool{decisionTimeoutRecommend: false, decisionTimeoutPark: true} {
 		s := &tapServer{fullCfg: fx.env(mode).cfg, env: fx.env(mode).prompt}
-		c := &Catchup{Actions: []CatchupAction{{ID: id8, Task: fx.f.bead.ID, Kind: decisionKindDecide, Recommendation: 1}}}
+		c := &Catchup{Actions: []CatchupAction{{ID: id8, Task: fx.f.task.ID, Kind: decisionKindDecide, Recommendation: 1}}}
 		s.attachDecisionDeadlines(context.Background(), c)
 		if (c.Actions[0].Deadline != nil) != want {
 			t.Fatalf("%s on a class 8 question: deadline %+v", mode, c.Actions[0].Deadline)
@@ -277,7 +277,7 @@ func TestDecisionDeadlineShowsInTheSnapshot(t *testing.T) {
 	}
 	// Off: nothing.
 	s := &tapServer{fullCfg: defaultConfig()}
-	c := &Catchup{Actions: []CatchupAction{{ID: fx.id, Task: fx.f.bead.ID, Kind: decisionKindDecide}}}
+	c := &Catchup{Actions: []CatchupAction{{ID: fx.id, Task: fx.f.task.ID, Kind: decisionKindDecide}}}
 	s.attachDecisionDeadlines(context.Background(), c)
 	if c.Actions[0].Deadline != nil {
 		t.Fatal("a deadline with deadlines off")
@@ -317,7 +317,7 @@ func TestDecisionDeadlineFiresOncePerDecision(t *testing.T) {
 		t.Fatalf("fired %d", n)
 	}
 	q, _ := parseNeedsMeQuestion(deadlineQuestion)
-	open := []openDecision{{ID: fx.id, Kind: decisionKindDecide, Task: fx.f.bead.ID, Subject: q.Hash, Class: 1}}
+	open := []openDecision{{ID: fx.id, Kind: decisionKindDecide, Task: fx.f.task.ID, Subject: q.Hash, Class: 1}}
 	ctx := context.Background()
 	if _, w, err := reconcileDecisions(ctx, fx.rt, nil, true, fx.now.Add(-25*time.Hour)); err != nil || w != 1 {
 		t.Fatalf("withdraw: %d %v", w, err)
@@ -325,7 +325,7 @@ func TestDecisionDeadlineFiresOncePerDecision(t *testing.T) {
 	if o, _, err := reconcileDecisions(ctx, fx.rt, open, true, fx.now.Add(-25*time.Hour)); err != nil || o != 1 {
 		t.Fatalf("reopen: %d %v", o, err)
 	}
-	delete(fx.snoozed, fx.f.bead.ID)
+	delete(fx.snoozed, fx.f.task.ID)
 	if n := fx.run(t, env); n != 0 || len(fx.snoozed) != 0 {
 		t.Fatalf("fired again after reopening: %d", n)
 	}

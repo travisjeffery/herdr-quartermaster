@@ -68,7 +68,7 @@ type ReviewRound struct {
 	Round                int             `json:"round"`
 	HeadSHA              string          `json:"head_sha"`
 	PRURL                string          `json:"pr_url,omitempty"`
-	Reviewer             string          `json:"reviewer_bead,omitempty"`
+	Reviewer             string          `json:"reviewer_bead,omitempty"` // compat: phase B (#434)
 	ReviewerRole         string          `json:"reviewer_role,omitempty"`
 	MatchedSecurityPaths []string        `json:"matched_security_paths,omitempty"`
 	RequestedAt          time.Time       `json:"requested_at"`
@@ -86,12 +86,12 @@ type ReviewRound struct {
 // ReviewLoopState is the durable ping-pong review loop record for one task.
 type ReviewLoopState struct {
 	Version             int           `json:"version"`
-	Bead                string        `json:"bead"`
-	ReviewerBead        string        `json:"reviewer_bead,omitempty"`
+	Task                string        `json:"bead"`                    // compat: phase B (#434)
+	ReviewerTask        string        `json:"reviewer_bead,omitempty"` // compat: phase B (#434)
 	ReviewerRole        string        `json:"reviewer_role,omitempty"`
 	ReviewerSpawned     bool          `json:"reviewer_spawned,omitempty"`
 	SpawnedReviewers    []string      `json:"spawned_reviewers,omitempty"`
-	PendingResolveBeads []string      `json:"pending_resolve_beads,omitempty"`
+	PendingResolveTasks []string      `json:"pending_resolve_beads,omitempty"` // compat: phase B (#434)
 	MaxRounds           int           `json:"max_rounds"`
 	State               string        `json:"state"`
 	CurrentRound        int           `json:"current_round"`

@@ -97,7 +97,7 @@ port = %d
 
 func (e *storePGTestEnv) create(t *testing.T, title string) string {
 	t.Helper()
-	b, err := Beads{}.Create(BeadCreateOpts{Title: title, Type: "task", Labels: []string{"repo:app"}})
+	b, err := Tasks{}.Create(TaskCreateOpts{Title: title, Type: "task", Labels: []string{"repo:app"}})
 	if err != nil {
 		t.Fatalf("Create %q: %v", title, err)
 	}

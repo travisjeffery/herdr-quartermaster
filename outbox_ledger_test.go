@@ -254,15 +254,15 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 	pr43 := "https://github.com/acme/app/pull/43"
 	run99 := "https://github.com/acme/app/actions/runs/99"
 
-	t.Run("closed bead clears stale non-RUN non-CRITICAL item", func(t *testing.T) {
+	t.Run("closed task clears stale non-RUN non-CRITICAL item", func(t *testing.T) {
 		checker := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusClosed, CloseReason: "merged PR #42"}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusClosed, CloseReason: "merged PR #42"}, nil
 			},
 		}
 		res := evaluatePreSurface(PreSurfaceTarget{
 			ItemID:   "task-closed",
-			BeadID:   "task-closed",
+			TaskID:   "task-closed",
 			Kind:     "needs_me",
 			Reason:   deskReasonDeadline,
 			Question: "Waiting on PR #42 merge",
@@ -271,14 +271,14 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 			t.Fatalf("want resolved, got %+v", res)
 		}
 		if !strings.Contains(res.Evidence, "already closed") {
-			t.Errorf("evidence = %q, want mention of closed bead", res.Evidence)
+			t.Errorf("evidence = %q, want mention of closed task", res.Evidence)
 		}
 	})
 
 	t.Run("merged PR clears non-RUN non-CRITICAL waiting item", func(t *testing.T) {
 		checker := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nWaiting on PR #42 merge"}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nWaiting on PR #42 merge"}, nil
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{
@@ -288,7 +288,7 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 		}
 		res := evaluatePreSurface(PreSurfaceTarget{
 			ItemID:   "task-merged",
-			BeadID:   "task-merged",
+			TaskID:   "task-merged",
 			Kind:     "needs_me",
 			Question: "Waiting on PR #42 merge",
 			PRURLs:   []string{pr42},
@@ -303,8 +303,8 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 
 	t.Run("closed PR clears non-RUN non-CRITICAL waiting item", func(t *testing.T) {
 		checker := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nWaiting on PR #42"}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nWaiting on PR #42"}, nil
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{
@@ -314,7 +314,7 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 		}
 		res := evaluatePreSurface(PreSurfaceTarget{
 			ItemID:   "task-pr-closed",
-			BeadID:   "task-pr-closed",
+			TaskID:   "task-pr-closed",
 			Kind:     "needs_me",
 			Question: "Waiting on PR #42",
 			PRURLs:   []string{pr42},
@@ -327,8 +327,8 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 	t.Run("blocking check passed with no remaining wait clears item", func(t *testing.T) {
 		for _, mergeState := range []string{"CLEAN", "HAS_HOOKS"} {
 			checker := &PreSurfaceChecker{
-				ShowBead: func(id string) (Bead, error) {
-					return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nChecks failing on PR #42"}, nil
+				ShowTask: func(id string) (Task, error) {
+					return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nChecks failing on PR #42"}, nil
 				},
 				LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 					return map[string]DigestPR{
@@ -338,7 +338,7 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 			}
 			res := evaluatePreSurface(PreSurfaceTarget{
 				ItemID:   "task-ci",
-				BeadID:   "task-ci",
+				TaskID:   "task-ci",
 				Kind:     "needs_me",
 				Question: "Checks failing on PR #42",
 				PRURLs:   []string{pr42},
@@ -351,8 +351,8 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 
 	t.Run("actions run passed with no remaining wait clears item", func(t *testing.T) {
 		checker := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "Waiting on deploy " + run99}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "Waiting on deploy " + run99}, nil
 			},
 			LookupRun: func(repo, id string) (Run, error) {
 				return Run{ID: 99, Repo: repo, Status: "completed", Conclusion: "success"}, nil
@@ -360,7 +360,7 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 		}
 		res := evaluatePreSurface(PreSurfaceTarget{
 			ItemID:   "task-run-ok",
-			BeadID:   "task-run-ok",
+			TaskID:   "task-run-ok",
 			Kind:     "needs_me",
 			Question: "Waiting on deploy " + run99,
 		}, checker)
@@ -372,8 +372,8 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 	t.Run("partial resolution still has remaining wait so never clears", func(t *testing.T) {
 		// 1. One PR merged, second PR still open.
 		checkerTwoPRs := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nPR: " + pr43}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nPR: " + pr43}, nil
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{
@@ -382,14 +382,14 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 				}, 1, nil
 			},
 		}
-		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-2pr", BeadID: "task-2pr", Kind: "needs_me"}, checkerTwoPRs); res.Resolved {
+		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-2pr", TaskID: "task-2pr", Kind: "needs_me"}, checkerTwoPRs); res.Resolved {
 			t.Fatalf("cleared despite second open PR: %+v", res)
 		}
 
 		// 2. Checks green, but review still required.
 		checkerReviewWait := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{
@@ -397,14 +397,14 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 				}, 1, nil
 			},
 		}
-		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-rev", BeadID: "task-rev", Kind: "needs_me"}, checkerReviewWait); res.Resolved {
+		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-rev", TaskID: "task-rev", Kind: "needs_me"}, checkerReviewWait); res.Resolved {
 			t.Fatalf("cleared despite REVIEW_REQUIRED: %+v", res)
 		}
 
-		// 3. Merged PR, but bead still has rolling-out label.
+		// 3. Merged PR, but task still has rolling-out label.
 		checkerRolling := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Labels: []string{LabelRollingOut}, Notes: "PR: " + pr42}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Labels: []string{LabelRollingOut}, Notes: "PR: " + pr42}, nil
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{
@@ -412,14 +412,14 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 				}, 1, nil
 			},
 		}
-		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-roll", BeadID: "task-roll", Kind: "needs_me"}, checkerRolling); res.Resolved {
+		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-roll", TaskID: "task-roll", Kind: "needs_me"}, checkerRolling); res.Resolved {
 			t.Fatalf("cleared despite rolling-out label: %+v", res)
 		}
 
 		// 4. Merged PR, but noted Actions run failed.
 		checkerFailedRun := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nRun: " + run99}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nRun: " + run99}, nil
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{
@@ -430,7 +430,7 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 				return Run{ID: 99, Repo: repo, Status: "completed", Conclusion: "failure"}, nil
 			},
 		}
-		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-failrun", BeadID: "task-failrun", Kind: "needs_me"}, checkerFailedRun); res.Resolved {
+		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-failrun", TaskID: "task-failrun", Kind: "needs_me"}, checkerFailedRun); res.Resolved {
 			t.Fatalf("cleared despite failed Actions run: %+v", res)
 		}
 
@@ -447,33 +447,33 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 			{"Mergeable UNKNOWN", DigestPR{Number: 42, URL: pr42, State: "OPEN", Checks: "SUCCESS", ReviewDecision: "APPROVED", Mergeable: "UNKNOWN", MergeState: "CLEAN"}},
 		} {
 			checkerBad := &PreSurfaceChecker{
-				ShowBead: func(id string) (Bead, error) {
-					return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil
+				ShowTask: func(id string) (Task, error) {
+					return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil
 				},
 				LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 					return map[string]DigestPR{pr42: badPR.pr}, 1, nil
 				},
 			}
-			if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-bad-pr", BeadID: "task-bad-pr", Kind: "needs_me"}, checkerBad); res.Resolved {
+			if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-bad-pr", TaskID: "task-bad-pr", Kind: "needs_me"}, checkerBad); res.Resolved {
 				t.Fatalf("%s: cleared despite unsettled merge state: %+v", badPR.name, res)
 			}
 		}
 
-		// 6. Foreign bead's branch PR referenced in notes never clears this bead.
+		// 6. Foreign task's branch PR referenced in notes never clears this task.
 		checkerForeign := &PreSurfaceChecker{
 			BranchPR: map[string]string{"task-other": pr42},
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "Related PR: " + pr42 + "\nWaiting on my own follow-up"}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "Related PR: " + pr42 + "\nWaiting on my own follow-up"}, nil
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
 			},
 		}
-		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-me", BeadID: "task-me", Kind: "needs_me", PRURLs: []string{pr42}}, checkerForeign); res.Resolved {
-			t.Fatalf("foreign bead's branch PR cleared unrelated bead: %+v", res)
+		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-me", TaskID: "task-me", Kind: "needs_me", PRURLs: []string{pr42}}, checkerForeign); res.Resolved {
+			t.Fatalf("foreign task's branch PR cleared unrelated task: %+v", res)
 		}
 		digestTarget := preSurfaceTargetFromDigestItem(DigestItem{
-			Bead: Bead{ID: "task-me", Status: StatusNeedsMe, Notes: "Related PR: " + pr42},
+			Task: Task{ID: "task-me", Status: StatusNeedsMe, Notes: "Related PR: " + pr42},
 		}, map[string]string{"task-other": pr42})
 		if len(digestTarget.PRURLs) != 0 {
 			t.Fatalf("preSurfaceTargetFromDigestItem kept foreign branch PR: %v", digestTarget.PRURLs)
@@ -481,53 +481,53 @@ func TestPreSurfaceRecheckDemonstrablyResolvedNonGuarded(t *testing.T) {
 
 		// 7. Unrecognized Actions run URL fails closed instead of skipping.
 		checkerBadRun := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "Waiting on run"}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "Waiting on run"}, nil
 			},
 			LookupRun: func(repo, id string) (Run, error) {
 				return Run{ID: 99, Status: "completed", Conclusion: "success"}, nil
 			},
 		}
 		if res := evaluatePreSurface(PreSurfaceTarget{
-			ItemID: "task-bad-run", BeadID: "task-bad-run", Kind: "needs_me",
+			ItemID: "task-bad-run", TaskID: "task-bad-run", Kind: "needs_me",
 			RunURLs: []string{"https://github.com/acme/app/actions/not-a-run"},
 		}, checkerBadRun); res.Resolved || res.LookupErr == "" {
 			t.Fatalf("unrecognized run URL must fail closed: %+v", res)
 		}
 
-		// 8. Open blocking bead dependency or blocker lookup failure fails closed.
+		// 8. Open blocking task dependency or blocker lookup failure fails closed.
 		checkerOpenDep := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
+			ShowTask: func(id string) (Task, error) {
 				if id == "task-dep-open" {
-					return Bead{
+					return Task{
 						ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42,
 						Dependencies: []Dependency{{DependsOn: "task-blk-1", Type: "blocks"}},
 					}, nil
 				}
-				return Bead{ID: id, Status: StatusInProgress}, nil
+				return Task{ID: id, Status: StatusInProgress}, nil
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
 			},
 		}
-		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-dep-open", BeadID: "task-dep-open", Kind: "needs_me"}, checkerOpenDep); res.Resolved {
+		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-dep-open", TaskID: "task-dep-open", Kind: "needs_me"}, checkerOpenDep); res.Resolved {
 			t.Fatalf("cleared despite open blocking dependency: %+v", res)
 		}
 		checkerDepErr := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
+			ShowTask: func(id string) (Task, error) {
 				if id == "task-dep-err" {
-					return Bead{
+					return Task{
 						ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42,
 						Dependencies: []Dependency{{DependsOn: "task-blk-err", Type: "blocks"}},
 					}, nil
 				}
-				return Bead{}, errors.New("bd lookup error")
+				return Task{}, errors.New("bd lookup error")
 			},
 			LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
 			},
 		}
-		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-dep-err", BeadID: "task-dep-err", Kind: "needs_me"}, checkerDepErr); res.Resolved || res.LookupErr == "" {
+		if res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-dep-err", TaskID: "task-dep-err", Kind: "needs_me"}, checkerDepErr); res.Resolved || res.LookupErr == "" {
 			t.Fatalf("blocker lookup error must fail closed: %+v", res)
 		}
 	})
@@ -542,8 +542,8 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 
 	// Checker that reports EVERYTHING closed/merged/green so any bypass of a hard guard fails immediately.
 	allResolvedChecker := &PreSurfaceChecker{
-		ShowBead: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusClosed, CloseReason: "done", Notes: "PR: " + pr42}, nil
+		ShowTask: func(id string) (Task, error) {
+			return Task{ID: id, Status: StatusClosed, CloseReason: "done", Notes: "PR: " + pr42}, nil
 		},
 		LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 			return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED", Checks: "SUCCESS"}}, 1, nil
@@ -561,7 +561,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "RUN command reason",
 			target: PreSurfaceTarget{
-				ItemID: "task-run", BeadID: "task-run", Kind: "needs_me",
+				ItemID: "task-run", TaskID: "task-run", Kind: "needs_me",
 				Reason: needsMeGateRunCommand, Question: "RUN: aws sso login --profile admin",
 			},
 			wantGuard: "run_obligation",
@@ -569,7 +569,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "RUN command wait state",
 			target: PreSurfaceTarget{
-				ItemID: "task-run2", BeadID: "task-run2", Kind: "needs_me",
+				ItemID: "task-run2", TaskID: "task-run2", Kind: "needs_me",
 				Waiting: WaitCommand, Command: "make deploy",
 			},
 			wantGuard: "run_obligation",
@@ -577,7 +577,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "CRITICAL reason",
 			target: PreSurfaceTarget{
-				ItemID: "task-crit", BeadID: "task-crit", Kind: "needs_me",
+				ItemID: "task-crit", TaskID: "task-crit", Kind: "needs_me",
 				Reason: needsMeGateCritical, Question: "CRITICAL: drop production table?",
 			},
 			wantGuard: "critical",
@@ -585,7 +585,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "CRITICAL class 8",
 			target: PreSurfaceTarget{
-				ItemID: "task-c8", BeadID: "task-c8", Kind: "needs_me",
+				ItemID: "task-c8", TaskID: "task-c8", Kind: "needs_me",
 				Class: &class8, Question: "Replace stateful cluster?",
 			},
 			wantGuard: "critical",
@@ -593,7 +593,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "CRITICAL class 9",
 			target: PreSurfaceTarget{
-				ItemID: "task-c9", BeadID: "task-c9", Kind: "needs_me",
+				ItemID: "task-c9", TaskID: "task-c9", Kind: "needs_me",
 				Class: &class9, Question: "Loosen hook policy?",
 			},
 			wantGuard: "critical",
@@ -601,7 +601,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "live approval prompt kind",
 			target: PreSurfaceTarget{
-				ItemID: "task-prompt", BeadID: "task-prompt", Kind: "prompt",
+				ItemID: "task-prompt", TaskID: "task-prompt", Kind: "prompt",
 				Reason: deskReasonPrompt, Question: "Allow bash command?", ExpectHash: "h1",
 			},
 			wantGuard: "approval_prompt",
@@ -609,7 +609,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "classifier denial prompt",
 			target: PreSurfaceTarget{
-				ItemID: "task-deny", BeadID: "task-deny", Kind: "prompt",
+				ItemID: "task-deny", TaskID: "task-deny", Kind: "prompt",
 				Reason: deskReasonClassifierDenial, Class: &class9, Question: "Allow rm?",
 			},
 			wantGuard: "critical",
@@ -617,7 +617,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "agent blocked waiting on prompt",
 			target: PreSurfaceTarget{
-				ItemID: "task-blk", BeadID: "task-blk", Kind: "agent_blocked",
+				ItemID: "task-blk", TaskID: "task-blk", Kind: "agent_blocked",
 				Reason: deskReasonAgentBlocked, Waiting: WaitPrompt, Agent: "blocked",
 			},
 			wantGuard: "approval_prompt",
@@ -633,7 +633,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "safety alert human gate",
 			target: PreSurfaceTarget{
-				ItemID: "alert-1", BeadID: "task-alert", Kind: "alert",
+				ItemID: "alert-1", TaskID: "task-alert", Kind: "alert",
 				Reason: string(EventBreaker), Question: "Breaker tripped",
 				Source: &DeskEventSource{File: "1-task-alert-breaker.json", Kind: EventBreaker, At: t0},
 			},
@@ -642,7 +642,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "autonomy above_level human gate",
 			target: PreSurfaceTarget{
-				ItemID: "task-lvl", BeadID: "task-lvl", Kind: "needs_me",
+				ItemID: "task-lvl", TaskID: "task-lvl", Kind: "needs_me",
 				Reason: needsMeGateAboveLevel, Class: &class7, Question: "Apply production plan?",
 				ExpectHash: "abcd1234",
 			},
@@ -651,7 +651,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "autonomy above_max_class human gate",
 			target: PreSurfaceTarget{
-				ItemID: "task-max", BeadID: "task-max", Kind: "needs_me",
+				ItemID: "task-max", TaskID: "task-max", Kind: "needs_me",
 				Reason: needsMeGateAboveMaxClass, Class: &class7, Question: "Apply shared infra plan?",
 			},
 			wantGuard: "human_gate",
@@ -659,7 +659,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "unstructured free-text human gate reason",
 			target: PreSurfaceTarget{
-				ItemID: "task-free", BeadID: "task-free", Kind: "needs_me",
+				ItemID: "task-free", TaskID: "task-free", Kind: "needs_me",
 				Reason: needsMeGateNotStructured, Question: "Should we proceed?",
 			},
 			wantGuard: "human_gate",
@@ -667,7 +667,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "unstructured CLASS 8 note without OPTIONS",
 			target: PreSurfaceTarget{
-				ItemID: "task-u8", BeadID: "task-u8", Kind: "needs_me",
+				ItemID: "task-u8", TaskID: "task-u8", Kind: "needs_me",
 				Question: "Delete production bucket?\nCLASS: 8 — prod delete",
 			},
 			wantGuard: "critical",
@@ -675,7 +675,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		{
 			name: "lowercase unstructured class 9 note without OPTIONS",
 			target: PreSurfaceTarget{
-				ItemID: "task-u9", BeadID: "task-u9", Kind: "needs_me",
+				ItemID: "task-u9", TaskID: "task-u9", Kind: "needs_me",
 				Question: "Loosen hook policy\nclass: 9 — settings change",
 			},
 			wantGuard: "critical",
@@ -694,44 +694,44 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		})
 	}
 
-	t.Run("live bead with newly added RUN note is never cleared", func(t *testing.T) {
+	t.Run("live task with newly added RUN note is never cleared", func(t *testing.T) {
 		checker := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusClosed, Notes: "RUN: aws sso login"}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusClosed, Notes: "RUN: aws sso login"}, nil
 			},
 		}
-		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-late-run", BeadID: "task-late-run", Kind: "needs_me"}, checker)
+		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-late-run", TaskID: "task-late-run", Kind: "needs_me"}, checker)
 		if res.Resolved || !res.Guarded || res.GuardKind != "run_obligation" {
-			t.Fatalf("expected run_obligation guard from live bead, got %+v", res)
+			t.Fatalf("expected run_obligation guard from live task, got %+v", res)
 		}
 	})
 
-	t.Run("live bead with newly added CRITICAL note is never cleared", func(t *testing.T) {
+	t.Run("live task with newly added CRITICAL note is never cleared", func(t *testing.T) {
 		checker := &PreSurfaceChecker{
-			ShowBead: func(id string) (Bead, error) {
-				return Bead{ID: id, Status: StatusClosed, Notes: "CRITICAL: confirm delete"}, nil
+			ShowTask: func(id string) (Task, error) {
+				return Task{ID: id, Status: StatusClosed, Notes: "CRITICAL: confirm delete"}, nil
 			},
 		}
-		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-late-crit", BeadID: "task-late-crit", Kind: "needs_me"}, checker)
+		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-late-crit", TaskID: "task-late-crit", Kind: "needs_me"}, checker)
 		if res.Resolved || !res.Guarded || res.GuardKind != "critical" {
-			t.Fatalf("expected critical guard from live bead, got %+v", res)
+			t.Fatalf("expected critical guard from live task, got %+v", res)
 		}
 	})
 
 	t.Run("CLASS 8 structured note without CRITICAL prefix is hard-guarded", func(t *testing.T) {
-		b := Bead{
+		b := Task{
 			ID:     "task-c8-note",
 			Status: StatusNeedsMe,
 			Notes:  "QUESTION: Delete cluster?\nOPTIONS:\n1. Delete\n2. Keep\nCLASS: 8 — prod delete",
 		}
-		res := evaluatePreSurface(preSurfaceTargetFromDigestItem(DigestItem{Bead: b}, nil), allResolvedChecker)
+		res := evaluatePreSurface(preSurfaceTargetFromDigestItem(DigestItem{Task: b}, nil), allResolvedChecker)
 		if res.Resolved || !res.Guarded || res.GuardKind != "critical" {
 			t.Fatalf("expected critical guard for CLASS 8 digest note, got %+v", res)
 		}
 	})
 
-	t.Run("unanswered critical question card is hard-guarded even if bead closed", func(t *testing.T) {
-		cardDir := tapBeadCardDir("task-card-crit")
+	t.Run("unanswered critical question card is hard-guarded even if task closed", func(t *testing.T) {
+		cardDir := tapTaskCardDir("task-card-crit")
 		if err := os.MkdirAll(cardDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -739,13 +739,13 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(cardDir, "question.json"), []byte(cardJSON), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-card-crit", BeadID: "task-card-crit", Kind: "needs_me"}, allResolvedChecker)
+		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-card-crit", TaskID: "task-card-crit", Kind: "needs_me"}, allResolvedChecker)
 		if res.Resolved || !res.Guarded || res.GuardKind != "critical" {
 			t.Fatalf("expected critical guard from question card, got %+v", res)
 		}
 	})
 
-	t.Run("open bead with unstructured human questions is never cleared by merged PR", func(t *testing.T) {
+	t.Run("open task with unstructured human questions is never cleared by merged PR", func(t *testing.T) {
 		for _, tc := range []struct {
 			name  string
 			notes string
@@ -758,15 +758,15 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				checker := &PreSurfaceChecker{
-					ShowBead: func(id string) (Bead, error) {
-						return Bead{ID: id, Status: StatusNeedsMe, Notes: tc.notes}, nil
+					ShowTask: func(id string) (Task, error) {
+						return Task{ID: id, Status: StatusNeedsMe, Notes: tc.notes}, nil
 					},
 					LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 						return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
 					},
 				}
 				res := evaluatePreSurface(PreSurfaceTarget{
-					ItemID: "app-ask", BeadID: "app-ask", Kind: "needs_me",
+					ItemID: "app-ask", TaskID: "app-ask", Kind: "needs_me",
 					Question: tc.notes, PRURLs: []string{pr42},
 				}, checker)
 				if res.Resolved || !res.Guarded || res.GuardKind != "human_gate" {
@@ -783,8 +783,8 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 			},
 		}
 		checker := livePreSurfaceChecker(Config{Repo: "/r"}, st, nil)
-		checker.ShowBead = allResolvedChecker.ShowBead
-		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-snap-blk", BeadID: "task-snap-blk", Kind: "needs_me"}, checker)
+		checker.ShowTask = allResolvedChecker.ShowTask
+		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-snap-blk", TaskID: "task-snap-blk", Kind: "needs_me"}, checker)
 		if res.Resolved || !res.Guarded || res.GuardKind != "approval_prompt" {
 			t.Fatalf("ticker snapshot blocked worker was cleared: %+v", res)
 		}
@@ -794,31 +794,31 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		checker := &PreSurfaceChecker{
 			Threads: map[string]Thread{
 				"task-live-prompt": {
-					Bead:   Bead{ID: "task-live-prompt", Status: StatusNeedsMe},
+					Task:   Task{ID: "task-live-prompt", Status: StatusNeedsMe},
 					Agent:  &Agent{Name: "task-live-prompt", Status: "blocked"},
 					Prompt: &ApprovalPrompt{Hash: "deadbeef", Lines: []string{"Approve write?"}},
 				},
 			},
-			ShowBead: allResolvedChecker.ShowBead,
+			ShowTask: allResolvedChecker.ShowTask,
 		}
-		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-live-prompt", BeadID: "task-live-prompt", Kind: "needs_me"}, checker)
+		res := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-live-prompt", TaskID: "task-live-prompt", Kind: "needs_me"}, checker)
 		if res.Resolved || !res.Guarded || res.GuardKind != "approval_prompt" {
 			t.Fatalf("live approval prompt was cleared: %+v", res)
 		}
 	})
 
 	t.Run("live lookup errors fail closed and keep item intact", func(t *testing.T) {
-		// 1. ShowBead error.
-		res1 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e1", BeadID: "task-e1", Kind: "needs_me"}, &PreSurfaceChecker{
-			ShowBead: func(string) (Bead, error) { return Bead{}, errors.New("bd timeout") },
+		// 1. ShowTask error.
+		res1 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e1", TaskID: "task-e1", Kind: "needs_me"}, &PreSurfaceChecker{
+			ShowTask: func(string) (Task, error) { return Task{}, errors.New("bd timeout") },
 		})
 		if res1.Resolved || res1.LookupErr == "" {
-			t.Fatalf("ShowBead error must fail closed: %+v", res1)
+			t.Fatalf("ShowTask error must fail closed: %+v", res1)
 		}
 
 		// 2. LookupPRs error.
-		res2 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e2", BeadID: "task-e2", Kind: "needs_me", PRURLs: []string{pr42}}, &PreSurfaceChecker{
-			ShowBead:  func(id string) (Bead, error) { return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil },
+		res2 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e2", TaskID: "task-e2", Kind: "needs_me", PRURLs: []string{pr42}}, &PreSurfaceChecker{
+			ShowTask:  func(id string) (Task, error) { return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil },
 			LookupPRs: func([]string) (map[string]DigestPR, int, error) { return nil, 1, errors.New("gh rate limit") },
 		})
 		if res2.Resolved || res2.LookupErr == "" {
@@ -826,8 +826,8 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		}
 
 		// 3. LookupPRs omits requested PR.
-		res3 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e3", BeadID: "task-e3", Kind: "needs_me", PRURLs: []string{pr42}}, &PreSurfaceChecker{
-			ShowBead:  func(id string) (Bead, error) { return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil },
+		res3 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e3", TaskID: "task-e3", Kind: "needs_me", PRURLs: []string{pr42}}, &PreSurfaceChecker{
+			ShowTask:  func(id string) (Task, error) { return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42}, nil },
 			LookupPRs: func([]string) (map[string]DigestPR, int, error) { return map[string]DigestPR{}, 1, nil },
 		})
 		if res3.Resolved || res3.LookupErr == "" {
@@ -835,8 +835,8 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		}
 
 		// 4. LookupRun error.
-		res4 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e4", BeadID: "task-e4", Kind: "needs_me"}, &PreSurfaceChecker{
-			ShowBead:  func(id string) (Bead, error) { return Bead{ID: id, Status: StatusNeedsMe, Notes: "Run: " + run99}, nil },
+		res4 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e4", TaskID: "task-e4", Kind: "needs_me"}, &PreSurfaceChecker{
+			ShowTask:  func(id string) (Task, error) { return Task{ID: id, Status: StatusNeedsMe, Notes: "Run: " + run99}, nil },
 			LookupRun: func(string, string) (Run, error) { return Run{}, errors.New("gh 500") },
 		})
 		if res4.Resolved || res4.LookupErr == "" {
@@ -844,7 +844,7 @@ func TestPreSurfaceRecheckHardGuardsFailClosed(t *testing.T) {
 		}
 
 		// 5. Nil checker fails closed.
-		res5 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e5", BeadID: "task-e5", Kind: "needs_me"}, nil)
+		res5 := evaluatePreSurface(PreSurfaceTarget{ItemID: "task-e5", TaskID: "task-e5", Kind: "needs_me"}, nil)
 		if res5.Resolved {
 			t.Fatalf("nil checker must fail closed: %+v", res5)
 		}
@@ -860,14 +860,14 @@ func TestDigestOutboxLedgerAndPreSurfaceEndToEnd(t *testing.T) {
 	livePRState := "OPEN"
 
 	makeEnv := func() digestEnv {
-		beads := []Bead{
+		tasks := []Task{
 			{ID: "task-ask", Title: "Pick rollout order", Status: StatusNeedsMe, Priority: 1, Notes: askNote, UpdatedAt: t0.Add(-2 * time.Hour)},
 			{ID: "task-run", Title: "Refresh credentials", Status: StatusNeedsMe, Priority: 1, Notes: "RUN: aws sso login", UpdatedAt: t0.Add(-time.Hour)},
 			{ID: "task-stale", Title: "Wait on PR 42", Status: StatusNeedsMe, Priority: 2, Notes: "PR: " + pr42 + "\nWaiting on PR #42 merge", UpdatedAt: t0.Add(-time.Hour)},
 		}
 		return digestEnv{
-			open:    func() ([]Bead, error) { return beads, nil },
-			closed:  func(time.Time) ([]Bead, error) { return nil, nil },
+			open:    func() ([]Task, error) { return tasks, nil },
+			closed:  func(time.Time) ([]Task, error) { return nil, nil },
 			agents:  func() ([]Agent, error) { return nil, nil },
 			ticker:  func() TickerState { return TickerState{} },
 			snoozes: func() SnoozeState { return SnoozeState{} },
@@ -880,16 +880,16 @@ func TestDigestOutboxLedgerAndPreSurfaceEndToEnd(t *testing.T) {
 				}
 				return out, 1, nil
 			},
-			show: func(id string) (Bead, error) {
+			show: func(id string) (Task, error) {
 				if id == "task-stale" && staleResolved {
-					return Bead{ID: id, Title: "Wait on PR 42", Status: StatusClosed, CloseReason: "PR #42 merged"}, nil
+					return Task{ID: id, Title: "Wait on PR 42", Status: StatusClosed, CloseReason: "PR #42 merged"}, nil
 				}
-				for _, b := range beads {
+				for _, b := range tasks {
 					if b.ID == id {
 						return b, nil
 					}
 				}
-				return Bead{}, errors.New("not found")
+				return Task{}, errors.New("not found")
 			},
 		}
 	}
@@ -983,14 +983,14 @@ func TestDigestOutboxLedgerAndPreSurfaceEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
 		t.Fatalf("day 2 digest JSON invalid: %v\n%s", err, buf.String())
 	}
-	if len(parsed.PreSurfaceResolved) != 1 || parsed.PreSurfaceResolved[0].Bead != "task-stale" {
+	if len(parsed.PreSurfaceResolved) != 1 || parsed.PreSurfaceResolved[0].Task != "task-stale" {
 		t.Fatalf("JSON presurface_resolved = %+v", parsed.PreSurfaceResolved)
 	}
 	for _, it := range parsed.NeedsYou {
-		if it.Bead == "task-stale" {
+		if it.Task == "task-stale" {
 			t.Fatalf("resolved task-stale still in JSON needs_you: %+v", parsed.NeedsYou)
 		}
-		if it.Bead == "task-ask" && (it.OutboxDelta != OutboxDeltaRepeat || it.DayCount != 2 || it.StillWaiting != "still waiting, day 2") {
+		if it.Task == "task-ask" && (it.OutboxDelta != OutboxDeltaRepeat || it.DayCount != 2 || it.StillWaiting != "still waiting, day 2") {
 			t.Fatalf("task-ask JSON outbox metadata = %+v", it)
 		}
 	}
@@ -1024,7 +1024,7 @@ func TestDigestPreSurfaceClearedOnlyDoesNotPageOperator(t *testing.T) {
 	// subsequent hourly cycles.
 	if err := saveDigestState(digestState{
 		At:    t0.Add(-time.Hour),
-		Beads: map[string]Section{"task-wip": SecInProgress},
+		Tasks: map[string]Section{"task-wip": SecInProgress},
 		PRs:   map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}},
 	}); err != nil {
 		t.Fatal(err)
@@ -1033,24 +1033,24 @@ func TestDigestPreSurfaceClearedOnlyDoesNotPageOperator(t *testing.T) {
 	staleNotes := "PR: " + pr42 + "\nWaiting on PR #42 merge"
 	makeEnv := func() digestEnv {
 		return digestEnv{
-			open: func() ([]Bead, error) {
-				return []Bead{
+			open: func() ([]Task, error) {
+				return []Task{
 					{ID: "task-wip", Title: "Background work", Status: StatusInProgress, Priority: 2, UpdatedAt: t0.Add(-time.Hour)},
 					{ID: "task-stale", Title: "Wait on PR 42", Status: StatusNeedsMe, Priority: 2, Notes: staleNotes, UpdatedAt: t0.Add(-time.Hour)},
 				}, nil
 			},
-			closed:  func(time.Time) ([]Bead, error) { return nil, nil },
+			closed:  func(time.Time) ([]Task, error) { return nil, nil },
 			agents:  func() ([]Agent, error) { return nil, nil },
 			ticker:  func() TickerState { return TickerState{} },
 			snoozes: func() SnoozeState { return SnoozeState{} },
 			lookup: func(urls []string) (map[string]DigestPR, int, error) {
 				return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
 			},
-			show: func(id string) (Bead, error) {
+			show: func(id string) (Task, error) {
 				if id == "task-stale" {
-					return Bead{ID: id, Title: "Wait on PR 42", Status: StatusNeedsMe, Notes: staleNotes}, nil
+					return Task{ID: id, Title: "Wait on PR 42", Status: StatusNeedsMe, Notes: staleNotes}, nil
 				}
-				return Bead{ID: id, Status: StatusInProgress}, nil
+				return Task{ID: id, Status: StatusInProgress}, nil
 			},
 		}
 	}
@@ -1078,13 +1078,13 @@ func TestDigestPreSurfaceClearedOnlyDoesNotPageOperator(t *testing.T) {
 		t.Fatalf("cycle 1 digest did not clear stale item cleanly:\n%s", md1)
 	}
 
-	// Cycle 2 (1h later): still-open cleared bead must NOT re-emit "needs you:"
+	// Cycle 2 (1h later): still-open cleared task must NOT re-emit "needs you:"
 	// or re-page hourly.
 	if err := runDigestWith(Config{Repo: "/r"}, makeEnv(), deliv, "desktop", false, false, t0.Add(time.Hour), &buf); err != nil {
 		t.Fatalf("cycle 2 runDigestWith: %v", err)
 	}
 	if pages != 0 {
-		t.Fatalf("cycle 2 re-paged desktop (%d times) for still-open cleared bead", pages)
+		t.Fatalf("cycle 2 re-paged desktop (%d times) for still-open cleared task", pages)
 	}
 
 	// Cycle 3 (2h later): a real human QUESTION arrives on task-stale ->
@@ -1149,7 +1149,7 @@ func TestDeskContextOutboxLedgerPreSurfaceAndCommitAfterDelivery(t *testing.T) {
 
 	gateEvent := DeskEventItem{
 		DeskEvent: DeskEvent{
-			Kind: DeskDecisionNeeded, Bead: "task-gate", Key: "needs_me|task-gate|h1",
+			Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1",
 			Reason: needsMeGateAboveLevel, Class: &class7,
 			Question:       "QUESTION: Apply plan v1?\nOPTIONS:\n1. Apply\n2. Hold",
 			Options:        []InboxQuestionOption{{N: 1, Label: "Apply"}, {N: 2, Label: "Hold"}},
@@ -1159,25 +1159,25 @@ func TestDeskContextOutboxLedgerPreSurfaceAndCommitAfterDelivery(t *testing.T) {
 	}
 	runEvent := DeskEventItem{
 		DeskEvent: DeskEvent{
-			Kind: DeskDecisionNeeded, Bead: "task-run", Key: "needs_me|task-run|r1",
+			Kind: DeskDecisionNeeded, Task: "task-run", Key: "needs_me|task-run|r1",
 			Reason: needsMeGateRunCommand, Question: "RUN: make migrate", At: t0.Add(time.Second),
 		},
 		File: "200-task-run-decision_needed.json",
 	}
 	staleEvent := DeskEventItem{
 		DeskEvent: DeskEvent{
-			Kind: DeskDecisionNeeded, Bead: "task-stale", Key: "needs_me|task-stale|s1",
+			Kind: DeskDecisionNeeded, Task: "task-stale", Key: "needs_me|task-stale|s1",
 			Reason: deskReasonDeadline, Question: "Waiting on PR #42 merge", At: t0.Add(2 * time.Second),
 		},
 		File: "300-task-stale-decision_needed.json",
 	}
 
 	checker := &PreSurfaceChecker{
-		ShowBead: func(id string) (Bead, error) {
+		ShowTask: func(id string) (Task, error) {
 			if id == "task-stale" {
-				return Bead{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nWaiting on PR #42 merge"}, nil
+				return Task{ID: id, Status: StatusNeedsMe, Notes: "PR: " + pr42 + "\nWaiting on PR #42 merge"}, nil
 			}
-			return Bead{ID: id, Status: StatusClosed}, nil // tries to clear gate/run — hard guard MUST block!
+			return Task{ID: id, Status: StatusClosed}, nil // tries to clear gate/run — hard guard MUST block!
 		},
 		LookupPRs: func(urls []string) (map[string]DigestPR, int, error) {
 			return map[string]DigestPR{pr42: {Number: 42, URL: pr42, State: "MERGED"}}, 1, nil
@@ -1272,22 +1272,22 @@ func TestDeskDeltaDeliveryCommitAfterDeliveryAndPreSurface(t *testing.T) {
 	class7, rec := 7, 1
 
 	_, gateID := deskReadStore(t, DeskEvent{
-		Kind: DeskDecisionNeeded, Bead: "task-gate", Key: "needs_me|task-gate|h1",
+		Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1",
 		Reason: needsMeGateAboveLevel, Class: &class7,
 		Question: "Apply staged update?", Options: []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}},
 		Recommendation: &rec, ExpectHash: "h1", At: t0,
 	})
 	_, staleID := deskReadStore(t, DeskEvent{
-		Kind: DeskDecisionNeeded, Bead: "task-closed", Key: "needs_me|task-closed|s1",
+		Kind: DeskDecisionNeeded, Task: "task-closed", Key: "needs_me|task-closed|s1",
 		Reason: deskReasonDeadline, Question: "Waiting for review", At: t0.Add(time.Second),
 	})
 
 	checker := &PreSurfaceChecker{
-		ShowBead: func(id string) (Bead, error) {
+		ShowTask: func(id string) (Task, error) {
 			if id == "task-closed" {
-				return Bead{ID: id, Status: StatusClosed, CloseReason: "shipped"}, nil
+				return Task{ID: id, Status: StatusClosed, CloseReason: "shipped"}, nil
 			}
-			return Bead{ID: id, Status: StatusNeedsMe}, nil
+			return Task{ID: id, Status: StatusNeedsMe}, nil
 		},
 	}
 
@@ -1302,7 +1302,7 @@ func TestDeskDeltaDeliveryCommitAfterDeliveryAndPreSurface(t *testing.T) {
 		t.Fatalf("failed desk delta delivery created outbox ledger: %v", statErr)
 	}
 
-	// Successful delivery clears stale closed bead and commits gate decision + cursor.
+	// Successful delivery clears stale closed task and commits gate decision + cursor.
 	doc1, err := deliverDeskDelta(cfg, 0, deskReadDefaultLimit, checker, t0, func(doc deskReadDoc) error {
 		return nil
 	})
@@ -1312,7 +1312,7 @@ func TestDeskDeltaDeliveryCommitAfterDeliveryAndPreSurface(t *testing.T) {
 	if len(doc1.Events) != 1 || doc1.Events[0].ID != gateID {
 		t.Fatalf("want only gate event %s (stale %s cleared), got %+v", gateID, staleID, doc1.Events)
 	}
-	if len(doc1.PreSurfaceResolved) != 1 || doc1.PreSurfaceResolved[0].Bead != "task-closed" {
+	if len(doc1.PreSurfaceResolved) != 1 || doc1.PreSurfaceResolved[0].Task != "task-closed" {
 		t.Fatalf("want presurface note for task-closed, got %+v", doc1.PreSurfaceResolved)
 	}
 	ledger, err := loadOutboxLedger()

@@ -39,8 +39,8 @@ const (
 	sectionStaleTriage Group = sectionBacklog + 1
 )
 
-// BeadAges summarizes waiting/idle and open ages for a bead.
-type BeadAges struct {
+// TaskAges summarizes waiting/idle and open ages for a task.
+type TaskAges struct {
 	Waiting      string `json:"waiting,omitempty"`
 	Open         string `json:"open,omitempty"`
 	WaitingDays  int    `json:"waiting_days,omitempty"`
@@ -48,7 +48,7 @@ type BeadAges struct {
 	WaitingHours int    `json:"waiting_hours,omitempty"`
 }
 
-// ChildProgress tracks completion across direct child beads of a parent bead.
+// ChildProgress tracks completion across direct child tasks of a parent task.
 // WidthBucket is quantized to multiples of 10 (0..100) so the Web UI can render
 // progress bars via static CSS classes without inline style attributes.
 type ChildProgress struct {
@@ -61,10 +61,10 @@ type ChildProgress struct {
 	Bar         string `json:"bar,omitempty"`
 }
 
-// StaleTriageItem describes a non-closed bead open or waiting longer than the
+// StaleTriageItem describes a non-closed task open or waiting longer than the
 // stale threshold (default 7 days) together with an evidence-backed triage signal.
 type StaleTriageItem struct {
-	Bead      Bead
+	Task      Task
 	Thread    Thread
 	Group     Group
 	Signal    string
@@ -100,8 +100,8 @@ func formatVisibilityAge(t, now time.Time) string {
 	}
 }
 
-// effectiveBeadTime returns the bead's UpdatedAt when set, falling back to CreatedAt.
-func effectiveBeadTime(b Bead) time.Time {
+// effectiveTaskTime returns the task's UpdatedAt when set, falling back to CreatedAt.
+func effectiveTaskTime(b Task) time.Time {
 	if !b.UpdatedAt.IsZero() {
 		return b.UpdatedAt
 	}
@@ -120,12 +120,12 @@ func nonNegDuration(t, now time.Time) time.Duration {
 	return d
 }
 
-// computeBeadAges computes compact waiting/idle and open ages for b as of now.
-func computeBeadAges(b Bead, now time.Time) BeadAges {
-	waitTS := effectiveBeadTime(b)
+// computeTaskAges computes compact waiting/idle and open ages for b as of now.
+func computeTaskAges(b Task, now time.Time) TaskAges {
+	waitTS := effectiveTaskTime(b)
 	waitDur := nonNegDuration(waitTS, now)
 	openDur := nonNegDuration(b.CreatedAt, now)
-	return BeadAges{
+	return TaskAges{
 		Waiting:      formatVisibilityAge(waitTS, now),
 		Open:         formatVisibilityAge(b.CreatedAt, now),
 		WaitingDays:  int(waitDur / (24 * time.Hour)),
@@ -207,10 +207,10 @@ func progressWidthBucket(done, total int) int {
 	return bucket
 }
 
-// mergeBeadSets deduplicates beads across slices by ID, preserving parent/dependency
+// mergeTaskSets deduplicates tasks across slices by ID, preserving parent/dependency
 // links and preferring the freshest or closed status on ties.
-func mergeBeadSets(sets ...[]Bead) map[string]Bead {
-	merged := make(map[string]Bead)
+func mergeTaskSets(sets ...[]Task) map[string]Task {
+	merged := make(map[string]Task)
 	for _, list := range sets {
 		for _, b := range list {
 			if b.ID == "" {
@@ -221,16 +221,16 @@ func mergeBeadSets(sets ...[]Bead) map[string]Bead {
 				merged[b.ID] = b
 				continue
 			}
-			merged[b.ID] = mergeBeadEntry(prev, b)
+			merged[b.ID] = mergeTaskEntry(prev, b)
 		}
 	}
 	return merged
 }
 
-// dedupeBeads merges one or more bead slices into a deduplicated slice in
+// dedupeTasks merges one or more task slices into a deduplicated slice in
 // deterministic first-seen ID order so overlapping active/nonClosed inputs
 // never double-count open children or stale candidates.
-func dedupeBeads(sets ...[]Bead) []Bead {
+func dedupeTasks(sets ...[]Task) []Task {
 	if len(sets) == 1 {
 		list := sets[0]
 		if len(list) == 0 {
@@ -254,12 +254,12 @@ func dedupeBeads(sets ...[]Bead) []Bead {
 			return list
 		}
 	}
-	merged := mergeBeadSets(sets...)
+	merged := mergeTaskSets(sets...)
 	if len(merged) == 0 {
 		return nil
 	}
 	seen := make(map[string]bool, len(merged))
-	out := make([]Bead, 0, len(merged))
+	out := make([]Task, 0, len(merged))
 	for _, list := range sets {
 		for _, b := range list {
 			if b.ID == "" || seen[b.ID] {
@@ -272,9 +272,9 @@ func dedupeBeads(sets ...[]Bead) []Bead {
 	return out
 }
 
-func mergeBeadEntry(a, b Bead) Bead {
-	aAt := beadRecency(a)
-	bAt := beadRecency(b)
+func mergeTaskEntry(a, b Task) Task {
+	aAt := taskRecency(a)
+	bAt := taskRecency(b)
 	pick, other := a, b
 	if bAt.After(aAt) || (bAt.Equal(aAt) && b.Status == StatusClosed && a.Status != StatusClosed) {
 		pick, other = b, a
@@ -288,7 +288,7 @@ func mergeBeadEntry(a, b Bead) Bead {
 	return pick
 }
 
-func beadRecency(b Bead) time.Time {
+func taskRecency(b Task) time.Time {
 	best := b.UpdatedAt
 	if b.ClosedAt.After(best) {
 		best = b.ClosedAt
@@ -299,17 +299,17 @@ func beadRecency(b Bead) time.Time {
 	return best
 }
 
-// computeChildProgress counts closed and total direct children per parent bead
-// across one or more bead slices (deduplicated by child bead ID).
-func computeChildProgress(sets ...[]Bead) map[string]ChildProgress {
+// computeChildProgress counts closed and total direct children per parent task
+// across one or more task slices (deduplicated by child task ID).
+func computeChildProgress(sets ...[]Task) map[string]ChildProgress {
 	return computeChildProgressForParents(nil, sets...)
 }
 
 // computeChildProgressForParents counts closed and total direct children per
-// parent bead across one or more bead slices without copying full Bead structs.
+// parent task across one or more task slices without copying full Task structs.
 // When wantParents is non-nil, parents outside wantParents are skipped while
-// preserving exact mergeBeadSets semantics when cross-slice metadata diverges.
-func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead) map[string]ChildProgress {
+// preserving exact mergeTaskSets semantics when cross-slice metadata diverges.
+func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Task) map[string]ChildProgress {
 	type childInfo struct {
 		closed     bool
 		recency    time.Time
@@ -317,7 +317,7 @@ func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead)
 		hasDeps    bool
 		depParents []string
 	}
-	hasWantedParent := func(b *Bead) bool {
+	hasWantedParent := func(b *Task) bool {
 		if wantParents == nil {
 			if b.Parent != "" && b.Parent != b.ID {
 				return true
@@ -339,7 +339,7 @@ func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead)
 		}
 		return false
 	}
-	extractDepParents := func(b *Bead) []string {
+	extractDepParents := func(b *Task) []string {
 		if len(b.Dependencies) == 0 {
 			return nil
 		}
@@ -354,9 +354,9 @@ func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead)
 		return deps
 	}
 
-	// Pass 1: identify every bead ID that references a wanted parent in ANY
+	// Pass 1: identify every task ID that references a wanted parent in ANY
 	// slice so earlier slices lacking that parent are never dropped before
-	// merging across slices (exact mergeBeadSets equivalence).
+	// merging across slices (exact mergeTaskSets equivalence).
 	var candidates map[string]struct{}
 	for _, list := range sets {
 		for i := range list {
@@ -376,7 +376,7 @@ func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead)
 
 	// Pass 2: merge all occurrences of candidate IDs across all slices using
 	// the exact same recency, status, Parent, and Dependencies rules as
-	// mergeBeadEntry.
+	// mergeTaskEntry.
 	seen := make(map[string]childInfo, len(candidates))
 	for _, list := range sets {
 		for i := range list {
@@ -386,7 +386,7 @@ func computeChildProgressForParents(wantParents map[string]bool, sets ...[]Bead)
 			}
 			cur := childInfo{
 				closed:     b.Status == StatusClosed,
-				recency:    beadRecency(*b),
+				recency:    taskRecency(*b),
 				parent:     b.Parent,
 				hasDeps:    len(b.Dependencies) > 0,
 				depParents: extractDepParents(b),
@@ -477,7 +477,7 @@ func visibilityHasActiveRun(runs []Run) bool {
 // lifecycleStage returns a crisp lifecycle stage badge for an in-progress thread
 // when it has no child tasks: coding, CI, review, ready, failing, rollout, or merged.
 func lifecycleStage(th Thread) string {
-	if th.Bead.Status != StatusInProgress {
+	if th.Task.Status != StatusInProgress {
 		return ""
 	}
 	ds := th.derived()
@@ -568,14 +568,14 @@ func compareNeedsYouKeys(a, b needsYouSortKey) int {
 }
 
 func needsYouBoardRowKey(r boardRow) needsYouSortKey {
-	crit := (r.agent != nil && r.agent.Status == "blocked") || extractNoteCritical(r.bead.Notes)
-	_, cn := extractNoteClass(r.bead.Notes)
+	crit := (r.agent != nil && r.agent.Status == "blocked") || extractNoteCritical(r.task.Notes)
+	_, cn := extractNoteClass(r.task.Notes)
 	return needsYouSortKey{
 		Critical: crit,
-		Priority: r.bead.Priority,
-		At:       effectiveBeadTime(r.bead),
+		Priority: r.task.Priority,
+		At:       effectiveTaskTime(r.task),
 		Class:    cn,
-		ID:       r.bead.ID,
+		ID:       r.task.ID,
 	}
 }
 
@@ -631,15 +631,15 @@ func formatBoardInProgressLine(baseLine string, prog *ChildProgress, stage strin
 	return badge + " " + base
 }
 
-func verifyLineIsStaleVerdict(beadID, raw string) bool {
+func verifyLineIsStaleVerdict(taskID, raw string) bool {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return false
 	}
 	if rest, ok := strings.CutPrefix(s, "- "); ok {
 		s = strings.TrimSpace(rest)
-		if beadID != "" {
-			if afterID, ok := strings.CutPrefix(s, beadID); ok && len(afterID) > 0 && afterID[0] == ' ' {
+		if taskID != "" {
+			if afterID, ok := strings.CutPrefix(s, taskID); ok && len(afterID) > 0 && afterID[0] == ' ' {
 				s = strings.TrimSpace(afterID)
 			}
 		}
@@ -648,11 +648,11 @@ func verifyLineIsStaleVerdict(beadID, raw string) bool {
 	return strings.HasPrefix(low, "close:") || strings.HasPrefix(low, "flag:")
 }
 
-func hasLikelyStaleEvidence(b Bead, st TickerState, inbox []InboxItem) bool {
+func hasLikelyStaleEvidence(b Task, st TickerState, inbox []InboxItem) bool {
 	return hasLikelyStaleEvidenceSet(b, st, inbox, nil)
 }
 
-func hasLikelyStaleEvidenceSet(b Bead, st TickerState, inbox []InboxItem, likelyStaleSet map[string]bool) bool {
+func hasLikelyStaleEvidenceSet(b Task, st TickerState, inbox []InboxItem, likelyStaleSet map[string]bool) bool {
 	if b.HasLabel(LabelStaleRejected) {
 		return false
 	}
@@ -674,7 +674,7 @@ func hasLikelyStaleEvidenceSet(b Bead, st TickerState, inbox []InboxItem, likely
 		return likelyStaleSet[b.ID]
 	}
 	for _, it := range inbox {
-		if it.Bead == b.ID && it.Kind == EventLikelyStale {
+		if it.Task == b.ID && it.Kind == EventLikelyStale {
 			return true
 		}
 	}
@@ -734,8 +734,8 @@ func hasFinishedNoteEvidence(notes string) (string, bool) {
 	return "", false
 }
 
-func beadStaleDuration(b Bead, now time.Time) (staleDur time.Duration, displayTS time.Time) {
-	waitTS := effectiveBeadTime(b)
+func taskStaleDuration(b Task, now time.Time) (staleDur time.Duration, displayTS time.Time) {
+	waitTS := effectiveTaskTime(b)
 	staleDur = nonNegDuration(waitTS, now)
 	displayTS = waitTS
 	if b.Status == StatusOpen {
@@ -756,7 +756,7 @@ func classifyStaleTriageItem(th Thread, st TickerState, inbox []InboxItem, prog 
 }
 
 func classifyStaleTriageItemFast(th Thread, st TickerState, inbox []InboxItem, likelyStaleSet map[string]bool, prog *ChildProgress, now time.Time, threshold time.Duration) (StaleTriageItem, bool) {
-	b := th.Bead
+	b := th.Task
 	if b.ID == "" || b.ID == layer2Target || b.Status == StatusClosed {
 		return StaleTriageItem{}, false
 	}
@@ -764,7 +764,7 @@ func classifyStaleTriageItemFast(th Thread, st TickerState, inbox []InboxItem, l
 		threshold = staleAge
 	}
 
-	staleDur, displayTS := beadStaleDuration(b, now)
+	staleDur, displayTS := taskStaleDuration(b, now)
 	if staleDur <= threshold {
 		return StaleTriageItem{}, false
 	}
@@ -853,7 +853,7 @@ func classifyStaleTriageItemFast(th Thread, st TickerState, inbox []InboxItem, l
 	}
 
 	return StaleTriageItem{
-		Bead:      b,
+		Task:      b,
 		Thread:    th,
 		Group:     grp,
 		Signal:    signal,
@@ -869,7 +869,7 @@ func classifyStaleTriageItemFast(th Thread, st TickerState, inbox []InboxItem, l
 
 // sortStaleTriageItems sorts triage items deterministically: close? candidates
 // first, then prioritize items; within each signal, higher priority first,
-// longest stale duration first, then bead ID ascending.
+// longest stale duration first, then task ID ascending.
 func sortStaleTriageItems(items []StaleTriageItem) {
 	signalRank := func(s string) int {
 		if s == TriageSignalClose {
@@ -882,35 +882,35 @@ func sortStaleTriageItems(items []StaleTriageItem) {
 		if ra, rb := signalRank(a.Signal), signalRank(b.Signal); ra != rb {
 			return ra < rb
 		}
-		if pa, pb := normalizePriority(a.Bead.Priority), normalizePriority(b.Bead.Priority); pa != pb {
+		if pa, pb := normalizePriority(a.Task.Priority), normalizePriority(b.Task.Priority); pa != pb {
 			return pa < pb
 		}
 		if a.StaleDur != b.StaleDur {
 			return a.StaleDur > b.StaleDur
 		}
-		return a.Bead.ID < b.Bead.ID
+		return a.Task.ID < b.Task.ID
 	})
 }
 
-// collectStaleTriage classifies every non-closed bead in beads against the
+// collectStaleTriage classifies every non-closed task in tasks against the
 // default 7-day stale threshold and returns the sorted Stale / Triage list.
 func collectStaleTriage(
 	cfg Config,
-	beads []Bead,
+	tasks []Task,
 	byName map[string]Agent,
 	st TickerState,
 	inbox []InboxItem,
 	progress map[string]ChildProgress,
 	now time.Time,
 ) []StaleTriageItem {
-	return collectStaleTriageWithThreshold(cfg, beads, byName, st, inbox, progress, now, staleAge)
+	return collectStaleTriageWithThreshold(cfg, tasks, byName, st, inbox, progress, now, staleAge)
 }
 
-// collectStaleTriageWithThreshold classifies every non-closed bead in beads
+// collectStaleTriageWithThreshold classifies every non-closed task in tasks
 // against an explicit stale threshold (>N days, defaulting to 7d when <= 0).
 func collectStaleTriageWithThreshold(
 	cfg Config,
-	beads []Bead,
+	tasks []Task,
 	byName map[string]Agent,
 	st TickerState,
 	inbox []InboxItem,
@@ -918,7 +918,7 @@ func collectStaleTriageWithThreshold(
 	now time.Time,
 	threshold time.Duration,
 ) []StaleTriageItem {
-	deduped := dedupeBeads(beads)
+	deduped := dedupeTasks(tasks)
 	live := make(map[string]bool, len(deduped))
 	for _, b := range deduped {
 		if b.Status != StatusClosed {
@@ -932,7 +932,7 @@ func collectStaleTriageWithThreshold(
 
 func collectStaleTriagePrepared(
 	cfg Config,
-	deduped []Bead,
+	deduped []Task,
 	live map[string]bool,
 	openChildren map[string]int,
 	auto autonomySnapshot,
@@ -946,8 +946,8 @@ func collectStaleTriagePrepared(
 	threshold = staleTriageThreshold(threshold)
 	likelyStaleSet := make(map[string]bool, len(inbox))
 	for _, it := range inbox {
-		if it.Kind == EventLikelyStale && it.Bead != "" {
-			likelyStaleSet[it.Bead] = true
+		if it.Kind == EventLikelyStale && it.Task != "" {
+			likelyStaleSet[it.Task] = true
 		}
 	}
 	if len(deduped) >= 64 {
@@ -976,7 +976,7 @@ func collectStaleTriagePrepared(
 					if b.ID == "" || b.ID == layer2Target || b.Status == StatusClosed {
 						continue
 					}
-					if staleDur, _ := beadStaleDuration(b, now); staleDur <= threshold {
+					if staleDur, _ := taskStaleDuration(b, now); staleDur <= threshold {
 						continue
 					}
 					th := threadForAtRaw(cfg, st, b, byName, now, auto)
@@ -1008,7 +1008,7 @@ func collectStaleTriagePrepared(
 		if b.ID == "" || b.ID == layer2Target || b.Status == StatusClosed {
 			continue
 		}
-		if staleDur, _ := beadStaleDuration(b, now); staleDur <= threshold {
+		if staleDur, _ := taskStaleDuration(b, now); staleDur <= threshold {
 			continue
 		}
 		th := threadForAtRaw(cfg, st, b, byName, now, auto)
@@ -1035,25 +1035,25 @@ func collectStaleTriagePrepared(
 func applyBoardVisibility(
 	cfg Config,
 	data boardData,
-	closed []Bead,
+	closed []Task,
 	canonical []boardRow,
 	mode sortMode,
 	now time.Time,
 ) ([]boardRow, []boardRow) {
-	progress := computeChildProgress(data.Beads, closed)
+	progress := computeChildProgress(data.Tasks, closed)
 	byName := make(map[string]Agent, len(data.Agents))
 	for _, a := range data.Agents {
 		if a.Name != "" {
 			byName[a.Name] = a
 		}
 	}
-	live := make(map[string]bool, len(data.Beads))
-	for _, b := range data.Beads {
+	live := make(map[string]bool, len(data.Tasks))
+	for _, b := range data.Tasks {
 		if b.Status != StatusClosed {
 			live[b.ID] = true
 		}
 	}
-	openChildren := openChildCounts(data.Beads)
+	openChildren := openChildCounts(data.Tasks)
 	auto := loadAutonomySnapshot(now)
 
 	out := slices.Clone(canonical)
@@ -1081,29 +1081,29 @@ func applyBoardVisibility(
 		if r.header != "" {
 			continue
 		}
-		if r.bead.ID != "" {
-			rowByID[r.bead.ID] = *r
+		if r.task.ID != "" {
+			rowByID[r.task.ID] = *r
 		}
 		if r.pending != nil {
 			continue
 		}
-		if r.group == GroupNeedsYou && r.bead.UpdatedAt.IsZero() && !r.bead.CreatedAt.IsZero() {
-			if openAge := formatVisibilityAge(r.bead.CreatedAt, now); openAge != "" {
+		if r.group == GroupNeedsYou && r.task.UpdatedAt.IsZero() && !r.task.CreatedAt.IsZero() {
+			if openAge := formatVisibilityAge(r.task.CreatedAt, now); openAge != "" {
 				r.line = openAge + " · " + r.line
 				r.search += " " + searchText(openAge)
 			}
 		}
-		if r.bead.Status == StatusInProgress {
+		if r.task.Status == StatusInProgress {
 			var prog *ChildProgress
-			if p, ok := progress[r.bead.ID]; ok && p.Total > 0 {
+			if p, ok := progress[r.task.ID]; ok && p.Total > 0 {
 				cp := p
 				prog = &cp
 			}
 			stage := ""
 			if prog == nil {
-				th := threadForAtRaw(cfg, data.State, r.bead, byName, now, auto)
-				th.Blockers = waitsOn(r.bead, live)
-				th.OpenChildren = openChildren[r.bead.ID]
+				th := threadForAtRaw(cfg, data.State, r.task, byName, now, auto)
+				th.Blockers = waitsOn(r.task, live)
+				th.OpenChildren = openChildren[r.task.ID]
 				th = th.derive()
 				stage = lifecycleStage(th)
 			}
@@ -1115,19 +1115,19 @@ func applyBoardVisibility(
 				r.visPrefix = "[" + stage + "]"
 				r.search += " " + searchText(stage)
 			}
-			if r.group != GroupNeedsYou && r.bead.UpdatedAt.IsZero() && !r.bead.CreatedAt.IsZero() {
-				if openAge := formatVisibilityAge(r.bead.CreatedAt, now); openAge != "" {
+			if r.group != GroupNeedsYou && r.task.UpdatedAt.IsZero() && !r.task.CreatedAt.IsZero() {
+				if openAge := formatVisibilityAge(r.task.CreatedAt, now); openAge != "" {
 					r.line += " · " + openAge
 				}
 			}
 		}
-		if r.bead.ID != "" {
-			rowByID[r.bead.ID] = *r
+		if r.task.ID != "" {
+			rowByID[r.task.ID] = *r
 		}
 	}
 
 	// 3. Build Stale / Triage section rows for items open or waiting >N days.
-	staleItems := collectStaleTriage(cfg, data.Beads, byName, data.State, data.Inbox, progress, now)
+	staleItems := collectStaleTriage(cfg, data.Tasks, byName, data.State, data.Inbox, progress, now)
 	if len(staleItems) == 0 {
 		return out, nil
 	}
@@ -1138,12 +1138,12 @@ func applyBoardVisibility(
 		count:  len(staleItems),
 	})
 	for _, it := range staleItems {
-		base, ok := rowByID[it.Bead.ID]
+		base, ok := rowByID[it.Task.ID]
 		if !ok {
 			continue
 		}
 		color := ansiYellow
-		if it.Signal == TriageSignalPrioritize && (normalizePriority(it.Bead.Priority) <= 1 || it.Group == GroupNeedsYou || it.Group == GroupBlocked) {
+		if it.Signal == TriageSignalPrioritize && (normalizePriority(it.Task.Priority) <= 1 || it.Group == GroupNeedsYou || it.Group == GroupBlocked) {
 			color = ansiRed
 		} else if it.Signal == TriageSignalPrioritize {
 			color = ansiCyan

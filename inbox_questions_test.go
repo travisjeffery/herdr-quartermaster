@@ -37,12 +37,12 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	}
 
 	// Keep an unhandled inbox item around to prove --questions marks nothing done.
-	existing := inboxFixture(t, Event{Bead: "task-ask", Kind: EventNeedsYou, Summary: "waiting", At: t0})
+	existing := inboxFixture(t, Event{Task: "task-ask", Kind: EventNeedsYou, Summary: "waiting", At: t0})
 
 	readCalled := map[string]int{}
 	env := inboxQuestionsEnv{
-		active: func() ([]Bead, error) {
-			return []Bead{
+		active: func() ([]Task, error) {
+			return []Task{
 				{ID: "task-ask", Status: StatusNeedsMe, Notes: questionNotes},
 				{ID: "task-bash", Status: StatusInProgress},
 				{ID: "task-muse", Status: StatusBlocked},
@@ -141,17 +141,17 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	byBead := map[string]InboxQuestion{}
+	byTask := map[string]InboxQuestion{}
 	for _, q := range got {
-		if _, dup := byBead[q.Bead]; dup {
-			t.Fatalf("duplicate bead %s in %+v", q.Bead, got)
+		if _, dup := byTask[q.Task]; dup {
+			t.Fatalf("duplicate task %s in %+v", q.Task, got)
 		}
-		byBead[q.Bead] = q
+		byTask[q.Task] = q
 	}
 
 	// 1. needs_me OPTIONS question
-	ask := byBead["task-ask"]
-	if ask.Kind != questionKindNeedsMe || ask.BeadStatus != StatusNeedsMe {
+	ask := byTask["task-ask"]
+	if ask.Kind != questionKindNeedsMe || ask.TaskStatus != StatusNeedsMe {
 		t.Fatalf("task-ask kind/status = %+v", ask)
 	}
 	if ask.Hash != nil || ask.Expires != nil {
@@ -175,8 +175,8 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	}
 
 	// 2. Claude Bash prompt
-	bash := byBead["task-bash"]
-	if bash.Kind != questionKindPrompt || bash.BeadStatus != StatusInProgress {
+	bash := byTask["task-bash"]
+	if bash.Kind != questionKindPrompt || bash.TaskStatus != StatusInProgress {
 		t.Fatalf("task-bash kind/status = %+v", bash)
 	}
 	if bash.Hash == nil || *bash.Hash != wantBash.Hash {
@@ -196,8 +196,8 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	}
 
 	// 3. Muse approval prompt
-	muse := byBead["task-muse"]
-	if muse.Kind != questionKindPrompt || muse.BeadStatus != StatusBlocked || muse.Hash == nil || *muse.Hash != wantMuse.Hash {
+	muse := byTask["task-muse"]
+	if muse.Kind != questionKindPrompt || muse.TaskStatus != StatusBlocked || muse.Hash == nil || *muse.Hash != wantMuse.Hash {
 		t.Fatalf("task-muse = %+v, want hash %q", muse, wantMuse.Hash)
 	}
 	if len(muse.Options) != 2 || muse.Options[0].Label != "Yes, proceed (y)" {
@@ -205,8 +205,8 @@ func TestInboxQuestionsJSONBothKindsAndHashSeparation(t *testing.T) {
 	}
 
 	// 4. Pi control-socket ask prompt
-	piRow := byBead["task-pi"]
-	if piRow.Kind != questionKindPrompt || piRow.BeadStatus != StatusInProgress || piRow.Hash == nil || *piRow.Hash != wantPi.Hash {
+	piRow := byTask["task-pi"]
+	if piRow.Kind != questionKindPrompt || piRow.TaskStatus != StatusInProgress || piRow.Hash == nil || *piRow.Hash != wantPi.Hash {
 		t.Fatalf("task-pi = %+v, want hash %q", piRow, wantPi.Hash)
 	}
 	if !strings.Contains(piRow.Question, "git push origin feat/demo") {
@@ -222,12 +222,12 @@ func TestInboxQuestionsExcludesRunAnsweredFreeTextAndUnparseable(t *testing.T) {
 	idleScreen := screen(t, "claude-idle.txt")
 	bashScreen := screen(t, "claude-bash-4.txt")
 	wantBash, _ := parsePrompt(bashScreen)
-	unpromptedBead := Bead{ID: "task-unprompted", Status: StatusNeedsMe, Notes: questionNotes}
+	unpromptedTask := Task{ID: "task-unprompted", Status: StatusNeedsMe, Notes: questionNotes}
 
 	env := inboxQuestionsEnv{
-		active: func() ([]Bead, error) {
-			return []Bead{
-				// RUN: beads must never appear (idle or blocked).
+		active: func() ([]Task, error) {
+			return []Task{
+				// RUN: tasks must never appear (idle or blocked).
 				{ID: "task-run-idle", Status: StatusNeedsMe, Notes: "RUN: aws sso login\nwhy: session expired"},
 				{ID: "task-run-blocked", Status: StatusNeedsMe, Notes: "RUN: aws sso login\nwhy: session expired"},
 				// Already answered: status returned to in_progress.
@@ -239,7 +239,7 @@ func TestInboxQuestionsExcludesRunAnsweredFreeTextAndUnparseable(t *testing.T) {
 				// Already answered: worker is actively working again.
 				{ID: "task-working", Status: StatusNeedsMe, Notes: questionNotes},
 				// HeldWake wake on needs_me is NOT answered: must still appear.
-				unpromptedBead,
+				unpromptedTask,
 				// Superseded earlier question followed by a new OPTIONS block: appears once with new question.
 				{ID: "task-superseded", Status: StatusNeedsMe, Notes: "QUESTION: First?\nOPTIONS:\n1. A\n2. B\nNEEDS_ME ANSWERED: 1 A [11111111] by TJ via tap\nQUESTION: Second? Recommendation: option 2 — better\nOPTIONS:\n1. C\n2. D\nCLASS: 0 — read-only"},
 				// Free-text needs_me without OPTIONS never appears.
@@ -292,7 +292,7 @@ func TestInboxQuestionsExcludesRunAnsweredFreeTextAndUnparseable(t *testing.T) {
 						HeldWake:    true,
 						AgentStatus: "working",
 						AgentSeq:    7,
-						Asked:       asked(unpromptedBead),
+						Asked:       asked(unpromptedTask),
 					},
 				},
 			}
@@ -306,16 +306,16 @@ func TestInboxQuestionsExcludesRunAnsweredFreeTextAndUnparseable(t *testing.T) {
 	gotIDs := make([]string, len(qs))
 	byID := map[string]InboxQuestion{}
 	for i, q := range qs {
-		gotIDs[i] = q.Bead
-		byID[q.Bead] = q
+		gotIDs[i] = q.Task
+		byID[q.Task] = q
 	}
 	wantIDs := []string{"task-both", "task-fallback-needs-me", "task-superseded", "task-unprompted"}
 	if !slices.Equal(gotIDs, wantIDs) {
-		t.Fatalf("beads = %v, want %v", gotIDs, wantIDs)
+		t.Fatalf("tasks = %v, want %v", gotIDs, wantIDs)
 	}
 
 	both := byID["task-both"]
-	if both.Kind != questionKindPrompt || both.BeadStatus != StatusNeedsMe || both.Hash == nil || *both.Hash != wantBash.Hash {
+	if both.Kind != questionKindPrompt || both.TaskStatus != StatusNeedsMe || both.Hash == nil || *both.Hash != wantBash.Hash {
 		t.Errorf("task-both = %+v", both)
 	}
 
@@ -380,8 +380,8 @@ func TestInboxQuestionsRemoteHostAndAgentErrorDegradation(t *testing.T) {
 	var warned []string
 
 	env := inboxQuestionsEnv{
-		active: func() ([]Bead, error) {
-			return []Bead{
+		active: func() ([]Task, error) {
+			return []Task{
 				{ID: "task-remote", Status: StatusInProgress, Labels: []string{"host:server"}},
 				{ID: "task-local-ask", Status: StatusNeedsMe, Notes: questionNotes},
 			}, nil
@@ -415,7 +415,7 @@ func TestInboxQuestionsRemoteHostAndAgentErrorDegradation(t *testing.T) {
 	if len(warned) != 1 {
 		t.Fatalf("expected 1 warning for local herdr failure, got %v", warned)
 	}
-	if len(qs) != 2 || qs[0].Bead != "task-local-ask" || qs[0].Kind != questionKindNeedsMe || qs[1].Bead != "task-remote" || qs[1].Kind != questionKindPrompt || qs[1].Hash == nil || *qs[1].Hash != wantBash.Hash {
+	if len(qs) != 2 || qs[0].Task != "task-local-ask" || qs[0].Kind != questionKindNeedsMe || qs[1].Task != "task-remote" || qs[1].Kind != questionKindPrompt || qs[1].Hash == nil || *qs[1].Hash != wantBash.Hash {
 		t.Fatalf("qs = %+v", qs)
 	}
 }
@@ -443,20 +443,20 @@ func TestWriteInboxQuestionsEmptyAndTextAndCmdErrors(t *testing.T) {
 	textBuf.Reset()
 	err := writeInboxQuestions(&textBuf, []InboxQuestion{
 		{
-			Bead:           "task-ask",
+			Task:           "task-ask",
 			Kind:           questionKindNeedsMe,
 			Question:       "Ship now?",
 			Recommendation: &r,
 			Class:          &c,
 			Options:        []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "Later"}},
-			BeadStatus:     StatusNeedsMe,
+			TaskStatus:     StatusNeedsMe,
 		},
 		{
-			Bead:       "task-cmd",
+			Task:       "task-cmd",
 			Kind:       questionKindPrompt,
 			Question:   "Bash command\nrm -f tmp",
 			Options:    []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}},
-			BeadStatus: StatusInProgress,
+			TaskStatus: StatusInProgress,
 			Hash:       &h,
 		},
 	}, false)
@@ -488,7 +488,7 @@ func TestInboxQuestionsEndToEndCLIAndJQ(t *testing.T) {
 	wantBash, _ := parsePrompt(bashScreen)
 	wantAsk, _ := parseNeedsMeQuestion(questionNotes)
 
-	beadsJSON, err := json.Marshal([]Bead{
+	tasksJSON, err := json.Marshal([]Task{
 		{ID: "task-ask", Status: StatusNeedsMe, Notes: questionNotes},
 		{ID: "task-bash", Status: StatusInProgress},
 		{ID: "task-run", Status: StatusNeedsMe, Notes: "RUN: aws sso login\nwhy: expired"},
@@ -497,7 +497,7 @@ func TestInboxQuestionsEndToEndCLIAndJQ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bdScript := "#!/bin/sh\nif [ \"$1\" = list ]; then cat <<'EOF'\n" + string(beadsJSON) + "\nEOF\nfi\n"
+	bdScript := "#!/bin/sh\nif [ \"$1\" = list ]; then cat <<'EOF'\n" + string(tasksJSON) + "\nEOF\nfi\n"
 	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -529,10 +529,10 @@ func TestInboxQuestionsEndToEndCLIAndJQ(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("want 2 questions, got %d:\n%s", len(got), out.String())
 	}
-	if got[0].Bead != "task-ask" || got[0].Kind != questionKindNeedsMe || got[0].Hash != nil || got[0].Class == nil || *got[0].Class != 7 || got[0].Recommendation == nil || *got[0].Recommendation != 2 {
+	if got[0].Task != "task-ask" || got[0].Kind != questionKindNeedsMe || got[0].Hash != nil || got[0].Class == nil || *got[0].Class != 7 || got[0].Recommendation == nil || *got[0].Recommendation != 2 {
 		t.Fatalf("got[0] = %+v", got[0])
 	}
-	if got[1].Bead != "task-bash" || got[1].Kind != questionKindPrompt || got[1].Hash == nil || *got[1].Hash != wantBash.Hash || got[1].Class != nil || got[1].Recommendation != nil {
+	if got[1].Task != "task-bash" || got[1].Kind != questionKindPrompt || got[1].Hash == nil || *got[1].Hash != wantBash.Hash || got[1].Class != nil || got[1].Recommendation != nil {
 		t.Fatalf("got[1] = %+v", got[1])
 	}
 	if strings.Contains(out.String(), wantAsk.Hash) {

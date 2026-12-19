@@ -96,12 +96,12 @@ type boardHits struct {
 	height     int
 	splitCol   int // >0 when side-by-side wide split is active
 	rowTargets map[int]int
-	// rowIDs names the bead drawn on each queue row, so a tap acts on what
+	// rowIDs names the task drawn on each queue row, so a tap acts on what
 	// was drawn even if the queue was rebuilt or refiltered since.
 	rowIDs     map[int]string
 	optionRows map[int]int
-	// optionBead is the bead whose options the preview pane drew.
-	optionBead  string
+	// optionTask is the task whose options the preview pane drew.
+	optionTask  string
 	reportForm  *answerState
 	reportRow   int
 	confirmRow  int
@@ -115,7 +115,7 @@ func (h *boardHits) reset(w, hgt int) {
 	h.rowTargets = map[int]int{}
 	h.rowIDs = map[int]string{}
 	h.optionRows = map[int]int{}
-	h.optionBead = ""
+	h.optionTask = ""
 	h.reportForm = nil
 	h.reportRow = -1
 	h.confirmRow = -1
@@ -130,7 +130,7 @@ func (h *boardHits) recordRow(screenRow, idx int) {
 }
 
 // recordQueueRow records a Decision Queue card row: its index in the visible
-// queue and the bead drawn there.
+// queue and the task drawn there.
 func (h *boardHits) recordQueueRow(screenRow, idx int, id string) {
 	h.recordRow(screenRow, idx)
 	if h.rowIDs == nil {
@@ -139,20 +139,20 @@ func (h *boardHits) recordQueueRow(screenRow, idx int, id string) {
 	h.rowIDs[screenRow] = id
 }
 
-// queueHit resolves a tap on screen row to the index of the bead drawn there
+// queueHit resolves a tap on screen row to the index of the task drawn there
 // in the visible queue now, wherever a rebuild has moved it. ok is false when
-// nothing was drawn there or that bead is no longer visible.
+// nothing was drawn there or that task is no longer visible.
 func (m *board) queueHit(row int) (int, bool) {
 	idx, ok := m.hits.rowTargets[row]
 	id := m.hits.rowIDs[row]
 	if !ok || id == "" {
 		return 0, false
 	}
-	if idx >= 0 && idx < len(m.queue) && m.queue[idx].row.bead.ID == id {
+	if idx >= 0 && idx < len(m.queue) && m.queue[idx].row.task.ID == id {
 		return idx, true
 	}
 	for i, it := range m.queue {
-		if it.row.bead.ID == id {
+		if it.row.task.ID == id {
 			return i, true
 		}
 	}
@@ -247,9 +247,9 @@ func (m *board) handleMouse(ev mouseEvent) []cmd {
 	case viewQueue:
 		if inRightPane {
 			if opt, ok := m.hits.optionRows[ev.row]; ok && opt >= 1 && opt <= 9 {
-				// The options drawn belong to optionBead: never send the
+				// The options drawn belong to optionTask: never send the
 				// digit to a different selection.
-				if it := m.queueSel(); it == nil || it.row.bead.ID != m.hits.optionBead {
+				if it := m.queueSel(); it == nil || it.row.task.ID != m.hits.optionTask {
 					m.status = "queue changed since it was drawn; tap again"
 					return nil
 				}
@@ -377,7 +377,7 @@ func openLinearWith(cfg Config, r boardRow, opener func(string) string) string {
 	if r.linear == "" {
 		return "no Linear issue known"
 	}
-	u := cfg.linearURL(r.linear, r.bead.Notes)
+	u := cfg.linearURL(r.linear, r.task.Notes)
 	if u == "" {
 		return "set linear_workspace in config.toml to open " + r.linear
 	}
@@ -442,11 +442,11 @@ func (m *board) compactListLines(w, body, rowOffset int) []string {
 				glyph, gColor = "!", ansiRed
 			}
 		}
-		when := age(r.bead.UpdatedAt, now)
+		when := age(r.task.UpdatedAt, now)
 		badge := compactRowBadge(r)
-		isMarked := m.marked[r.bead.ID]
-		headPlain := fmt.Sprintf("%s %s P%d %s%s", glyph, r.bead.ID, r.bead.Priority, when, badge)
-		subPlain := strings.TrimSpace(rpcViewOneLine(r.bead.Title))
+		isMarked := m.marked[r.task.ID]
+		headPlain := fmt.Sprintf("%s %s P%d %s%s", glyph, r.task.ID, r.task.Priority, when, badge)
+		subPlain := strings.TrimSpace(rpcViewOneLine(r.task.Title))
 		if state := strings.TrimSpace(rpcViewOneLine(r.line)); state != "" {
 			subPlain = shortTitle(subPlain, max(14, w-18)) + " · " + state
 		}
@@ -463,7 +463,7 @@ func (m *board) compactListLines(w, body, rowOffset int) []string {
 			if isMarked {
 				prefix = ansiYellow + ansiBold + "* " + ansiReset
 			}
-			styled := prefix + gColor + glyph + ansiReset + " " + ansiBold + r.bead.ID + ansiReset + " " + ansiDim + fmt.Sprintf("P%d %s", r.bead.Priority, when) + ansiReset + badge
+			styled := prefix + gColor + glyph + ansiReset + " " + ansiBold + r.task.ID + ansiReset + " " + ansiDim + fmt.Sprintf("P%d %s", r.task.Priority, when) + ansiReset + badge
 			out = append(out, clampStyledLine(styled, "  "+headPlain, w))
 		}
 		if len(out) < body {
@@ -485,11 +485,11 @@ func compactRowBadge(r boardRow) string {
 	if r.agent != nil && r.agent.Status == "blocked" {
 		return " [PROMPT]"
 	}
-	if r.bead.Status == StatusNeedsMe {
-		if hasPendingRun(r.bead.Notes) {
+	if r.task.Status == StatusNeedsMe {
+		if hasPendingRun(r.task.Notes) {
 			return " [RUN]"
 		}
-		if q, ok := parseNeedsMeQuestion(boardQuestionNotes(r.bead.Notes)); ok {
+		if q, ok := parseNeedsMeQuestion(boardQuestionNotes(r.task.Notes)); ok {
 			var parts []string
 			if q.isCritical() {
 				parts = append(parts, "CRIT")
@@ -517,7 +517,7 @@ type previewLine struct {
 }
 
 // wideSplitLines renders a side-by-side desktop split pane: left pane holds the
-// main list or Decision Queue, right pane shows the selected bead's live
+// main list or Decision Queue, right pane shows the selected task's live
 // decision card (if needs_me/RUN, without duplicating Waiting in detailLines)
 // followed by Done milestones, PRs, compact Description, and scannable History.
 func (m *board) wideSplitLines(w, body, rowOffset int, forQueue bool) []string {
@@ -540,19 +540,19 @@ func (m *board) wideSplitLines(w, body, rowOffset int, forQueue bool) []string {
 
 	var right []string
 	if selRow == nil {
-		right = []string{ansiDim + fit("  select a bead to inspect", rightW) + ansiReset}
+		right = []string{ansiDim + fit("  select a task to inspect", rightW) + ansiReset}
 	} else {
-		if selRow.bead.ID != m.scrolledOn {
-			m.scroll, m.scrolledOn = 0, selRow.bead.ID
+		if selRow.task.ID != m.scrolledOn {
+			m.scroll, m.scrolledOn = 0, selRow.task.ID
 		}
-		m.hits.optionBead = selRow.bead.ID
+		m.hits.optionTask = selRow.task.ID
 		dec := m.decisionPreviewLines(*selRow, rightW)
 		detail := make([]previewLine, 0, len(dec)+32)
 		detail = append(detail, dec...)
 		for _, l := range rpcBoardDetail(*selRow, m.now()) {
 			detail = append(detail, previewLine{styledLine: l})
 		}
-		for _, l := range detailLinesWithOpts(*selRow, m.details[selRow.bead.ID], rightW, detailOpts{
+		for _, l := range detailLinesWithOpts(*selRow, m.details[selRow.task.ID], rightW, detailOpts{
 			omitWaiting:   len(dec) > 0,
 			decisionFirst: true,
 			compactDesc:   5,
@@ -615,7 +615,7 @@ func (m *board) decisionPreviewLines(r boardRow, w int) []previewLine {
 
 	pa := r.pending
 	if pa == nil {
-		pa = m.pendingAnswerFor(r.bead.ID)
+		pa = m.pendingAnswerFor(r.task.ID)
 	}
 
 	if r.agent != nil && r.agent.Status == "blocked" {
@@ -626,10 +626,10 @@ func (m *board) decisionPreviewLines(r boardRow, w int) []previewLine {
 		add("", "")
 		return out
 	}
-	if r.bead.Status != StatusNeedsMe {
+	if r.task.Status != StatusNeedsMe {
 		return nil
 	}
-	notes := r.bead.Notes
+	notes := r.task.Notes
 	if run := pendingBoardRun(notes); run.pending() {
 		if run.problem != "" {
 			para(ansiYellow, "", run.problem)
@@ -680,7 +680,7 @@ func (m *board) decisionPreviewLines(r boardRow, w int) []previewLine {
 		}
 		add("", "")
 		pending := 0
-		if pa == nil && m.pendingOptBead == r.bead.ID && m.pendingOpt > 0 {
+		if pa == nil && m.pendingOptTask == r.task.ID && m.pendingOpt > 0 {
 			pending = m.pendingOpt
 		}
 		for _, o := range q.Options {

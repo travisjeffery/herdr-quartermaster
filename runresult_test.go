@@ -28,7 +28,7 @@ type resultFixture struct {
 func newResultFixture(t *testing.T) *resultFixture {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	d, err := CreateDelegation(DelegationRequest{Goal: "Open a pull request that bumps the example chart.", Bead: "task-12"}, replyAt.Add(-time.Hour))
+	d, err := CreateDelegation(DelegationRequest{Goal: "Open a pull request that bumps the example chart.", Task: "task-12"}, replyAt.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestCoordinatorReplyRefusesPlaceholderSummary(t *testing.T) {
 		t.Fatalf("desk status after the refusal = %s", raw)
 	}
 	rej := qmpEvents(t, qmpEventRunReplyRejected)
-	if len(rej) != 1 || rej[0].Subject.Run != x.d.ID || rej[0].Subject.Bead != "task-12" || !slices.Equal(rej[0].Audience, []string{qmpKindDesk}) {
+	if len(rej) != 1 || rej[0].Subject.Run != x.d.ID || rej[0].Subject.Task != "task-12" || !slices.Equal(rej[0].Audience, []string{qmpKindDesk}) {
 		t.Fatalf("journaled refusals = %+v", rej)
 	}
 	if data := eventData(t, rej[0]); data["floor"] != runFloorSummary || data["code"] != string(qmpInvalidResult) || data["status"] != DelegationDone || data["amend"] != false {
@@ -251,7 +251,7 @@ func TestCoordinatorReplyRecordsResult(t *testing.T) {
 	if got.Result == nil || !reflect.DeepEqual(*got.Result, want) {
 		t.Fatalf("desk status result = %s\nwant %+v", raw, want)
 	}
-	if got.Summary != got.Result.Summary || got.State != DelegationDone || !slices.Equal(got.Beads, want.Beads) || !got.Notified {
+	if got.Summary != got.Result.Summary || got.State != DelegationDone || !slices.Equal(got.Tasks, want.Tasks) || !got.Notified {
 		t.Fatalf("desk status = %s", raw)
 	}
 	// The result is what was sent, field for field (less "v").
@@ -264,7 +264,7 @@ func TestCoordinatorReplyRecordsResult(t *testing.T) {
 		t.Fatalf("stored result %s differs from the one sent", b)
 	}
 	e, ok := findDeskDelegationEvent(x.d.ID, DeskDelegationDone)
-	if !ok || e.Summary != want.Summary || !slices.Equal(e.Beads, want.Beads) || len(x.f.woke) != 1 {
+	if !ok || e.Summary != want.Summary || !slices.Equal(e.Tasks, want.Tasks) || len(x.f.woke) != 1 {
 		t.Fatalf("desk event %+v (%v), woke %v", e, ok, x.f.woke)
 	}
 	events, _ := readDelegationEvents(x.d.ID)
@@ -313,8 +313,8 @@ func TestCoordinatorReplyResultRefusals(t *testing.T) {
 		"status parked":    {validResult, []string{"--status", "parked"}, qmpInvalidRequest, "--result is for done, blocked or needs_tj"},
 		"status canceled":  {validResult, []string{"--status", "canceled"}, qmpInvalidRequest, "--result is for done, blocked or needs_tj"},
 		"summary beside":   {validResult, []string{"--summary", "Shipped it, more or less, today."}, qmpInvalidRequest, "--summary goes inside --result"},
-		"beads beside":     {validResult, []string{"--beads", "b-1"}, qmpInvalidRequest, "--beads goes inside --result"},
-		"bad bead":         {`{"v":1,"outcome":"done","summary":"Opened the pull request; checks are green.","beads":["bad bead"]}`, nil, qmpInvalidRequest, `invalid bead id "bad bead"`},
+		"tasks beside":     {validResult, []string{"--beads", "b-1"}, qmpInvalidRequest, "--beads goes inside --result"},
+		"bad task":         {`{"v":1,"outcome":"done","summary":"Opened the pull request; checks are green.","beads":["bad task"]}`, nil, qmpInvalidRequest, `invalid task id "bad task"`},
 		"verified":         {`{"v":1,"outcome":"done","summary":"Opened the pull request; checks are green.","beads":["b-1"],"verified":[{"field":"beads","by":"ticker","at":"2027-01-05T00:00:00Z"}]}`, nil, qmpInvalidResult, "verified is written only by the ticker and the verifier"},
 		"asserted only":    {`{"v":1,"outcome":"done","summary":"Opened the pull request; checks are green.","changes":[{"kind":"pr","source":"verified"}]}`, nil, qmpInvalidRequest, `a replier only asserts`},
 		"blocked no error": {`{"v":1,"outcome":"blocked","summary":"The remote refused the push twice."}`, nil, qmpInvalidResult, "a blocked result says what failed"},
@@ -389,10 +389,10 @@ func TestCoordinatorReplyProseLineGolden(t *testing.T) {
 			Canceled bool      `json:"canceled,omitempty"`
 			Notified bool      `json:"notified,omitempty"`
 			Summary  string    `json:"summary,omitempty"`
-			Beads    []string  `json:"beads,omitempty"`
+			Tasks    []string  `json:"beads,omitempty"` // compat: phase B (#434)
 			Error    string    `json:"error,omitempty"`
 			By       string    `json:"by,omitempty"`
-		}{ev.At, ev.State, ev.Canceled, ev.Notified, ev.Summary, ev.Beads, ev.Error, ev.By})
+		}{ev.At, ev.State, ev.Canceled, ev.Notified, ev.Summary, ev.Tasks, ev.Error, ev.By})
 		if string(legacy) != tc.golden {
 			t.Fatalf("legacy encoding %s differs from the golden", legacy)
 		}
@@ -436,7 +436,7 @@ func TestCoordinatorReplyAmend(t *testing.T) {
 	}
 	if got.Result == nil || got.Summary != got.Result.Summary || got.Result.Summary != "The PR is open, green and approved; nothing is merged." ||
 		got.Result.Next != nil || got.Result.Changes[0].State != "approved" || got.Result.Changes[0].Source != runResultSourceAsserted ||
-		!slices.Equal(got.Result.Beads, []string{"task-12"}) || len(got.Result.Artifacts) != 1 {
+		!slices.Equal(got.Result.Tasks, []string{"task-12"}) || len(got.Result.Artifacts) != 1 {
 		t.Fatalf("amended result = %s", raw)
 	}
 	if len(x.f.woke) != 0 {
@@ -501,10 +501,10 @@ func TestCoordinatorReplyAmend(t *testing.T) {
 
 // The incident's correction path: a delegation finished by a prose reply
 // (here recorded straight through the store, as an old binary did) is
-// amended from the result its summary and beads make.
+// amended from the result its summary and tasks make.
 func TestCoordinatorReplyAmendsProseResult(t *testing.T) {
 	x := newResultFixture(t)
-	if _, err := ReplyDelegation(x.d.ID, DelegationReply{State: DelegationDone, Summary: "x", Beads: []string{"task-12"}, By: "coordinator"}, replyAt, nil); err != nil {
+	if _, err := ReplyDelegation(x.d.ID, DelegationReply{State: DelegationDone, Summary: "x", Tasks: []string{"task-12"}, By: "coordinator"}, replyAt, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, code, err := x.run(`{"v":1,"summary":"x"}`, "reply", x.d.ID, "--amend", "--result", "-"); code != qmpExitInvalid {
@@ -516,7 +516,7 @@ func TestCoordinatorReplyAmendsProseResult(t *testing.T) {
 	}
 	got, raw := x.statusJSON(x.d.ID)
 	if got.Summary != "Merged the chart bump; the deploy is the next step." || got.Result == nil || got.Result.Outcome != DelegationDone ||
-		!slices.Equal(got.Result.Beads, []string{"task-12"}) || !slices.Equal(got.Beads, []string{"task-12"}) || !slices.Equal(got.Result.Next, []string{"Deploy it."}) {
+		!slices.Equal(got.Result.Tasks, []string{"task-12"}) || !slices.Equal(got.Tasks, []string{"task-12"}) || !slices.Equal(got.Result.Next, []string{"Deploy it."}) {
 		t.Fatalf("after amending a prose result = %s", raw)
 	}
 	events, _ := readDelegationEvents(x.d.ID)
@@ -524,7 +524,7 @@ func TestCoordinatorReplyAmendsProseResult(t *testing.T) {
 		t.Fatalf("the prose reply's record changed: %+v", events[2])
 	}
 	// A repeated prose reply on a finished delegation says how to correct it.
-	out, code, err := x.run("", "reply", x.d.ID, "--status", "done", "--summary", "Merged the chart bump and closed the bead.", "--beads", "task-12")
+	out, code, err := x.run("", "reply", x.d.ID, "--status", "done", "--summary", "Merged the chart bump and closed the task.", "--beads", "task-12")
 	if err != nil || code != 0 || !strings.Contains(out, "already done: this reply recorded nothing new") || !strings.Contains(out, "--amend --result -") {
 		t.Fatalf("repeat reply: %q, %v", out, err)
 	}
@@ -593,7 +593,7 @@ func TestAmendDelegationConcurrentOnce(t *testing.T) {
 func TestDelegationStatusOne(t *testing.T) {
 	x := newResultFixture(t)
 	out, _, err := x.run("", "desk", "status", x.d.ID)
-	if err != nil || !strings.Contains(out, x.d.ID+" running") || !strings.Contains(out, "bead task-12") {
+	if err != nil || !strings.Contains(out, x.d.ID+" running") || !strings.Contains(out, "task task-12") {
 		t.Fatalf("open status = %q, %v", out, err)
 	}
 	if _, code, err := x.run(validResult, "reply", x.d.ID, "--result", "-"); err != nil || code != 0 {
@@ -634,7 +634,7 @@ func TestRunResultFloors(t *testing.T) {
 		floors []string
 	}{
 		"x":                     {RunResult{Outcome: "done", Summary: "x"}, []string{runFloorSummary, runFloorDoneNamesWork}},
-		"done with beads":       {RunResult{Outcome: "done", Summary: long, Beads: []string{"b-1"}}, nil},
+		"done with tasks":       {RunResult{Outcome: "done", Summary: long, Tasks: []string{"b-1"}}, nil},
 		"done with changes":     {RunResult{Outcome: "done", Summary: long, Changes: []RunChange{{Kind: "pr"}}}, nil},
 		"done with artifacts":   {RunResult{Outcome: "done", Summary: long, Artifacts: []RunArtifact{{Path: "a.md"}}}, nil},
 		"done nothing changed":  {RunResult{Outcome: "done", Summary: long, NothingChanged: true}, nil},
@@ -676,7 +676,7 @@ func TestRunResultFloors(t *testing.T) {
 
 func TestNormalizeRunResult(t *testing.T) {
 	r, err := normalizeRunResult(RunResult{
-		Outcome: " Done ", Summary: "  Opened it.  ", Beads: []string{" b-1", "", "b-1", "b-2"},
+		Outcome: " Done ", Summary: "  Opened it.  ", Tasks: []string{" b-1", "", "b-1", "b-2"},
 		Changes:       []RunChange{{Kind: " pr ", URL: " https://example.com/pull/1 ", State: "open"}},
 		Artifacts:     []RunArtifact{{Path: "a.md", SHA256: strings.Repeat("AB", 32)}},
 		OpenDecisions: []string{" dec-7f3a9c0b1d2e ", "", "dec-7f3a9c0b1d2e"},
@@ -686,7 +686,7 @@ func TestNormalizeRunResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := RunResult{
-		Outcome: "done", Summary: "Opened it.", Beads: []string{"b-1", "b-2"},
+		Outcome: "done", Summary: "Opened it.", Tasks: []string{"b-1", "b-2"},
 		Changes:       []RunChange{{Kind: "pr", URL: "https://example.com/pull/1", State: "open", Source: runResultSourceAsserted}},
 		Artifacts:     []RunArtifact{{Path: "a.md", SHA256: strings.Repeat("ab", 32)}},
 		OpenDecisions: []string{"dec-7f3a9c0b1d2e"},
@@ -708,14 +708,14 @@ func TestNormalizeRunResult(t *testing.T) {
 		field string
 	}{
 		"outcome":     {RunResult{Outcome: "running", Summary: "s"}, "outcome"},
-		"bead":        {RunResult{Outcome: "done", Beads: []string{"no spaces"}}, "beads"},
+		"bead":        {RunResult{Outcome: "done", Tasks: []string{"no spaces"}}, "beads"},
 		"kind":        {RunResult{Outcome: "done", Changes: []RunChange{{URL: "u"}}}, "changes[0].kind"},
 		"source":      {RunResult{Outcome: "done", Changes: []RunChange{{Kind: "pr", Source: "checked"}}}, "changes[0].source"},
 		"path":        {RunResult{Outcome: "done", Artifacts: []RunArtifact{{SHA256: "x"}}}, "artifacts[0].path"},
 		"sha256":      {RunResult{Outcome: "done", Artifacts: []RunArtifact{{Path: "a", SHA256: "abc"}}}, "artifacts[0].sha256"},
 		"nul":         {RunResult{Outcome: "done", Summary: "a\x00b"}, "summary"},
 		"long":        {RunResult{Outcome: "done", Summary: strings.Repeat("s", delegationMaxTextRunes+1)}, "summary"},
-		"too many":    {RunResult{Outcome: "done", Beads: many}, "beads"},
+		"too many":    {RunResult{Outcome: "done", Tasks: many}, "beads"},
 		"oversize":    {RunResult{Outcome: "done", Next: slices.Repeat([]string{strings.Repeat("n", 1000)}, 70)}, "result"},
 		"verify none": {RunResult{Outcome: "done", Verified: []RunVerification{{Field: "beads"}}}, "verified[0]"},
 	} {
@@ -729,7 +729,7 @@ func TestNormalizeRunResult(t *testing.T) {
 // An amend's patch: fields replace, null clears, unknown fields are
 // ignored, and a checker's confirmation of a changed field is dropped.
 func TestAmendRunResult(t *testing.T) {
-	base := RunResult{Outcome: "done", Summary: "Opened the pull request; checks are green.", Beads: []string{"b-1"},
+	base := RunResult{Outcome: "done", Summary: "Opened the pull request; checks are green.", Tasks: []string{"b-1"},
 		Changes: []RunChange{{Kind: "pr", State: "open", Source: runResultSourceAsserted}}, Next: []string{"merge"},
 		Verified: []RunVerification{{Field: "changes[0].state", By: "ticker", At: t0}, {Field: "beads", By: "verifier", At: t0}}}
 	got, changed, err := amendRunResult(base, map[string]json.RawMessage{
@@ -753,7 +753,7 @@ func TestAmendRunResult(t *testing.T) {
 func TestReplyDelegationWithResult(t *testing.T) {
 	delegationStateDir(t)
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "bump the chart"})
-	res := RunResult{Outcome: "blocked", Summary: " The remote refused the push. ", Error: "protected", Beads: []string{"b-1", "b-1"}}
+	res := RunResult{Outcome: "blocked", Summary: " The remote refused the push. ", Error: "protected", Tasks: []string{"b-1", "b-1"}}
 	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Result: &res}, time.Time{}, nil); !errors.Is(err, errDelegation) {
 		t.Fatalf("state differing from the outcome: %v", err)
 	}
@@ -761,7 +761,7 @@ func TestReplyDelegationWithResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != DelegationBlocked || got.Summary != "The remote refused the push." || got.Error != "protected" || !slices.Equal(got.Beads, []string{"b-1"}) ||
+	if got.State != DelegationBlocked || got.Summary != "The remote refused the push." || got.Error != "protected" || !slices.Equal(got.Tasks, []string{"b-1"}) ||
 		got.Result == nil || got.Result.Summary != got.Summary {
 		t.Fatalf("reply = %+v", got)
 	}
@@ -773,17 +773,17 @@ func TestReplyDelegationWithResult(t *testing.T) {
 
 	spec := DelegationSpec{ID: "dlg-aaaaaaaaaaaa", Goal: "g", CreatedAt: time.Unix(0, 0).UTC()}
 	at := time.Unix(100, 0).UTC()
-	r := &RunResult{Outcome: "done", Summary: "first result, long enough", Beads: []string{"b-1"}}
+	r := &RunResult{Outcome: "done", Summary: "first result, long enough", Tasks: []string{"b-1"}}
 	amended := &RunResult{Outcome: "done", Summary: "amended result, long enough", NothingChanged: true}
 	fold := foldDelegation(spec, []DelegationEvent{
 		{At: at, State: DelegationQueued},
 		{At: at.Add(time.Second), Amended: true, Summary: "too early", Result: amended},
-		{At: at.Add(2 * time.Second), State: DelegationDone, Summary: r.Summary, Beads: r.Beads, Result: r},
+		{At: at.Add(2 * time.Second), State: DelegationDone, Summary: r.Summary, Tasks: r.Tasks, Result: r},
 		{At: at.Add(3 * time.Second), Amended: true, Summary: "wrong outcome", Result: &RunResult{Outcome: "blocked", Summary: "wrong outcome"}},
 		{At: at.Add(4 * time.Second), Amended: true, Summary: amended.Summary, Result: amended},
 		{At: at.Add(5 * time.Second), Notified: true},
 	})
-	if fold.Summary != amended.Summary || fold.Beads != nil || !fold.Result.NothingChanged || !fold.FinishedAt.Equal(at.Add(2*time.Second)) ||
+	if fold.Summary != amended.Summary || fold.Tasks != nil || !fold.Result.NothingChanged || !fold.FinishedAt.Equal(at.Add(2*time.Second)) ||
 		!fold.UpdatedAt.Equal(at.Add(4*time.Second)) || fold.State != DelegationDone || !fold.Notified {
 		t.Fatalf("fold = %+v", fold)
 	}
@@ -802,7 +802,7 @@ func TestReplyDelegationWithResult(t *testing.T) {
 func TestAmendedRecordsReadCompatibly(t *testing.T) {
 	delegationStateDir(t)
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "g"})
-	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "first", Beads: []string{"b-1"}}, time.Time{}, nil); err != nil {
+	if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Summary: "first", Tasks: []string{"b-1"}}, time.Time{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	f, err := os.OpenFile(delegationEventsPath(d.ID), os.O_WRONLY|os.O_APPEND, 0o600)

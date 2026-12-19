@@ -88,7 +88,7 @@ func TestTimerAddInAndAt(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &t1); err != nil {
 		t.Fatalf("decode t1: %v (raw: %q)", err, out.String())
 	}
-	if t1.V != qmpVersion || !validTimerID(t1.ID) || t1.Bead != "task-1" ||
+	if t1.V != qmpVersion || !validTimerID(t1.ID) || t1.Task != "task-1" ||
 		!t1.DueAt.Equal(baseNow.Add(30*time.Minute)) || !t1.CreatedAt.Equal(baseNow) ||
 		t1.CreatedBy != defaultConfig().CoordinatorName || t1.Reason != "check canary rollout" ||
 		t1.Status != TimerStatusPending || t1.FiredAt != nil || t1.CanceledAt != nil {
@@ -147,9 +147,9 @@ func TestTimerAddValidation(t *testing.T) {
 		name string
 		args []string
 	}{
-		{"missing bead", []string{"add", "--in", "10m", "--reason", "check"}},
-		{"invalid bead traversal", []string{"add", "--bead", "../escape", "--in", "10m", "--reason", "check"}},
-		{"invalid bead spaces", []string{"add", "--bead", "task 1", "--in", "10m", "--reason", "check"}},
+		{"missing task", []string{"add", "--in", "10m", "--reason", "check"}},
+		{"invalid task traversal", []string{"add", "--bead", "../escape", "--in", "10m", "--reason", "check"}},
+		{"invalid task spaces", []string{"add", "--bead", "task 1", "--in", "10m", "--reason", "check"}},
 		{"missing reason", []string{"add", "--bead", "task-1", "--in", "10m"}},
 		{"whitespace reason", []string{"add", "--bead", "task-1", "--in", "10m", "--reason", "   \t\n  "}},
 		{"nul in reason", []string{"add", "--bead", "task-1", "--in", "10m", "--reason", "bad\x00reason"}},
@@ -192,7 +192,7 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 	cmdRegistryConfig(t)
 	baseNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 
-	// Layer 2 (QUARTERMASTER_LAYER=exec) can add, list, cancel for any bead.
+	// Layer 2 (QUARTERMASTER_LAYER=exec) can add, list, cancel for any task.
 	l2Env, l2Out := timerTestEnv(t, baseNow, map[string]string{layerEnv: layerExec})
 	if err := timerCmd(l2Env, []string{"add", "--bead", "task-a", "--in", "15m", "--reason", "layer2 follow-up", "--json"}); err != nil {
 		t.Fatalf("layer2 add: %v", err)
@@ -213,23 +213,23 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 	}
 	t.Setenv(layerEnv, "")
 
-	// Worker can add for its own bead (explicit --bead or omitted default).
+	// Worker can add for its own task (explicit --bead or omitted default).
 	wEnv, wOut := timerTestEnv(t, baseNow, map[string]string{"QUARTERMASTER_BEAD": "task-w1"})
 	if err := timerCmd(wEnv, []string{"add", "--in", "20m", "--reason", "worker self follow-up", "--json"}); err != nil {
-		t.Fatalf("worker default-bead add: %v", err)
+		t.Fatalf("worker default-task add: %v", err)
 	}
 	var wTimer Timer
 	if err := json.Unmarshal(wOut.Bytes(), &wTimer); err != nil {
 		t.Fatalf("decode wTimer: %v", err)
 	}
-	if wTimer.Bead != "task-w1" || wTimer.CreatedBy != "worker:task-w1" {
+	if wTimer.Task != "task-w1" || wTimer.CreatedBy != "worker:task-w1" {
 		t.Fatalf("worker timer = %+v", wTimer)
 	}
 
-	// Worker passing --by operator for its own bead cannot spoof created_by.
+	// Worker passing --by operator for its own task cannot spoof created_by.
 	wSpoofEnv, wSpoofOut := timerTestEnv(t, baseNow, map[string]string{"QUARTERMASTER_BEAD": "task-w1"})
-	if err := timerCmd(wSpoofEnv, []string{"add", "--bead", "task-w1", "--by", "operator", "--in", "25m", "--reason", "own bead check", "--json"}); err != nil {
-		t.Fatalf("worker own-bead --by operator: %v", err)
+	if err := timerCmd(wSpoofEnv, []string{"add", "--bead", "task-w1", "--by", "operator", "--in", "25m", "--reason", "own task check", "--json"}); err != nil {
+		t.Fatalf("worker own-task --by operator: %v", err)
 	}
 	var wSpoof Timer
 	if err := json.Unmarshal(wSpoofOut.Bytes(), &wSpoof); err != nil {
@@ -247,7 +247,7 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 		}
 	})
 	var e2eTimer Timer
-	if err := json.Unmarshal([]byte(addOut), &e2eTimer); err != nil || !validTimerID(e2eTimer.ID) || e2eTimer.Bead != "task-e2e" {
+	if err := json.Unmarshal([]byte(addOut), &e2eTimer); err != nil || !validTimerID(e2eTimer.ID) || e2eTimer.Task != "task-e2e" {
 		t.Fatalf("run timer add output = %q (%v)", addOut, err)
 	}
 	listOut := captureStdout(t, func() {
@@ -272,20 +272,20 @@ func TestTimerLayer2AndWorkerAccess(t *testing.T) {
 		t.Fatalf("run timer cancel output = %q (%v)", cancelOut, err)
 	}
 
-	// Worker cannot add for another bead, even if claiming --by operator.
+	// Worker cannot add for another task, even if claiming --by operator.
 	for _, extra := range [][]string{nil, {"--by", "operator"}} {
 		env, _ := timerTestEnv(t, baseNow, map[string]string{"QUARTERMASTER_BEAD": "task-w1"})
 		args := append([]string{"add", "--bead", "task-a", "--in", "10m", "--reason", "cross-bead"}, extra...)
 		err := timerCmd(env, args)
 		if exitCodeOf(err) != qmpExitNotPermitted {
-			t.Fatalf("worker cross-bead add (%v): exit=%d (%v), want %d", extra, exitCodeOf(err), err, qmpExitNotPermitted)
+			t.Fatalf("worker cross-task add (%v): exit=%d (%v), want %d", extra, exitCodeOf(err), err, qmpExitNotPermitted)
 		}
 	}
 
-	// Worker cannot cancel another bead's timer, even with --by operator.
+	// Worker cannot cancel another task's timer, even with --by operator.
 	wCancelOther, _ := timerTestEnv(t, baseNow, map[string]string{"QUARTERMASTER_BEAD": "task-w1"})
 	if err := timerCmd(wCancelOther, []string{"cancel", l2Timer.ID}); exitCodeOf(err) != qmpExitNotPermitted {
-		t.Fatalf("worker cross-bead cancel: exit=%d (%v), want %d", exitCodeOf(err), err, qmpExitNotPermitted)
+		t.Fatalf("worker cross-task cancel: exit=%d (%v), want %d", exitCodeOf(err), err, qmpExitNotPermitted)
 	}
 
 	// Worker can cancel its own timer; Layer 2 can cancel task-a's timer.
@@ -322,7 +322,7 @@ func TestTimerListAndCancel(t *testing.T) {
 	// Invalid --bead filter on list returns invalid_request.
 	envBadFilter, _ := timerTestEnv(t, baseNow, nil)
 	if err := timerCmd(envBadFilter, []string{"list", "--bead", "../bad"}); exitCodeOf(err) != qmpExitInvalid {
-		t.Fatalf("list bad bead: exit=%d (%v), want %d", exitCodeOf(err), err, qmpExitInvalid)
+		t.Fatalf("list bad task: exit=%d (%v), want %d", exitCodeOf(err), err, qmpExitInvalid)
 	}
 
 	// Empty plain-text list output for pending and --all.
@@ -350,16 +350,16 @@ func TestTimerListAndCancel(t *testing.T) {
 		t.Fatalf("cancel bad id: exit=%d (%v), want %d", exitCodeOf(err), err, qmpExitInvalid)
 	}
 
-	// Add three timers out of due_at order across two beads.
-	tLate, err := addTimer(timerAddRequest{Bead: "task-b", DueAt: baseNow.Add(3 * time.Hour), Reason: "late check", CreatedBy: "coordinator", Now: baseNow})
+	// Add three timers out of due_at order across two tasks.
+	tLate, err := addTimer(timerAddRequest{Task: "task-b", DueAt: baseNow.Add(3 * time.Hour), Reason: "late check", CreatedBy: "coordinator", Now: baseNow})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tEarly, err := addTimer(timerAddRequest{Bead: "task-a", DueAt: baseNow.Add(15 * time.Minute), Reason: "early check", CreatedBy: "coordinator", Now: baseNow})
+	tEarly, err := addTimer(timerAddRequest{Task: "task-a", DueAt: baseNow.Add(15 * time.Minute), Reason: "early check", CreatedBy: "coordinator", Now: baseNow})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tMid, err := addTimer(timerAddRequest{Bead: "task-a", DueAt: baseNow.Add(1 * time.Hour), Reason: "mid check", CreatedBy: "coordinator", Now: baseNow})
+	tMid, err := addTimer(timerAddRequest{Task: "task-a", DueAt: baseNow.Add(1 * time.Hour), Reason: "mid check", CreatedBy: "coordinator", Now: baseNow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,15 +381,15 @@ func TestTimerListAndCancel(t *testing.T) {
 	}
 
 	// Filter by --bead.
-	envBead, outBead := timerTestEnv(t, baseNow, nil)
-	if err := timerCmd(envBead, []string{"list", "--bead", "task-b", "--json"}); err != nil {
+	envTask, outTask := timerTestEnv(t, baseNow, nil)
+	if err := timerCmd(envTask, []string{"list", "--bead", "task-b", "--json"}); err != nil {
 		t.Fatal(err)
 	}
-	var beadRes struct {
+	var taskRes struct {
 		Timers []Timer `json:"timers"`
 	}
-	if err := json.Unmarshal(outBead.Bytes(), &beadRes); err != nil || len(beadRes.Timers) != 1 || beadRes.Timers[0].ID != tLate.ID {
-		t.Fatalf("bead filter = %q (%v)", outBead.String(), err)
+	if err := json.Unmarshal(outTask.Bytes(), &taskRes); err != nil || len(taskRes.Timers) != 1 || taskRes.Timers[0].ID != tLate.ID {
+		t.Fatalf("task filter = %q (%v)", outTask.String(), err)
 	}
 
 	// Cancel tMid; verify canceled_at set and idempotent repeat cancel.
@@ -511,7 +511,7 @@ func TestTimerTickHookLifecycleAndIdempotency(t *testing.T) {
 
 	dueAt := baseNow.Add(10 * time.Minute)
 	tmDue, err := addTimer(timerAddRequest{
-		Bead:      "task-1",
+		Task:      "task-1",
 		DueAt:     dueAt,
 		Reason:    "verify post-deploy metrics",
 		CreatedBy: "coordinator",
@@ -521,7 +521,7 @@ func TestTimerTickHookLifecycleAndIdempotency(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmCanceled, err := addTimer(timerAddRequest{
-		Bead:      "task-1",
+		Task:      "task-1",
 		DueAt:     dueAt,
 		Reason:    "canceled check",
 		CreatedBy: "coordinator",
@@ -534,7 +534,7 @@ func TestTimerTickHookLifecycleAndIdempotency(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmFuture, err := addTimer(timerAddRequest{
-		Bead:      "task-1",
+		Task:      "task-1",
 		DueAt:     baseNow.Add(30 * time.Minute),
 		Reason:    "later check",
 		CreatedBy: "coordinator",
@@ -563,10 +563,10 @@ func TestTimerTickHookLifecycleAndIdempotency(t *testing.T) {
 		t.Fatalf("at due_at inbox = %+v, err=%v", items, err)
 	}
 	ev := items[0]
-	if ev.Kind != EventTimerDue || ev.Bead != "task-1" || !ev.At.Equal(dueAt) {
+	if ev.Kind != EventTimerDue || ev.Task != "task-1" || !ev.At.Equal(dueAt) {
 		t.Fatalf("unexpected inbox event: %+v", ev)
 	}
-	if ev.Clears == nil || ev.Clears.Kind != "manual" || ev.Clears.Bead != "task-1" || ev.Clears.Key != tmDue.ID {
+	if ev.Clears == nil || ev.Clears.Kind != "manual" || ev.Clears.Task != "task-1" || ev.Clears.Key != tmDue.ID {
 		t.Fatalf("unexpected Clears: %+v", ev.Clears)
 	}
 	for _, want := range []string{tmDue.ID, "task-1", dueAt.Format(time.RFC3339), "verify post-deploy metrics"} {
@@ -629,16 +629,16 @@ func TestTimerTickHookLifecycleAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestTimerSameBeadSameTickNoCollision(t *testing.T) {
+func TestTimerSameTaskSameTickNoCollision(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	baseNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	dueAt := baseNow.Add(5 * time.Minute)
 
-	tm1, err := addTimer(timerAddRequest{Bead: "task-same", DueAt: dueAt, Reason: "first check", CreatedBy: "coordinator", Now: baseNow})
+	tm1, err := addTimer(timerAddRequest{Task: "task-same", DueAt: dueAt, Reason: "first check", CreatedBy: "coordinator", Now: baseNow})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tm2, err := addTimer(timerAddRequest{Bead: "task-same", DueAt: dueAt, Reason: "second check", CreatedBy: "coordinator", Now: baseNow})
+	tm2, err := addTimer(timerAddRequest{Task: "task-same", DueAt: dueAt, Reason: "second check", CreatedBy: "coordinator", Now: baseNow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,7 +655,7 @@ func TestTimerSameBeadSameTickNoCollision(t *testing.T) {
 	}
 	seenIDs := map[string]bool{}
 	for _, it := range items {
-		if it.Kind != EventTimerDue || it.Bead != "task-same" {
+		if it.Kind != EventTimerDue || it.Task != "task-same" {
 			t.Fatalf("unexpected item: %+v", it)
 		}
 		if it.At.After(tickNow) {
@@ -685,7 +685,7 @@ func TestTimerCrashRecoveryDoesNotDoubleFire(t *testing.T) {
 			dueAt := baseNow.Add(5 * time.Minute)
 
 			tm, err := addTimer(timerAddRequest{
-				Bead:      "task-crash",
+				Task:      "task-crash",
 				DueAt:     dueAt,
 				Reason:    "crash recovery test",
 				CreatedBy: "coordinator",
@@ -697,17 +697,17 @@ func TestTimerCrashRecoveryDoesNotDoubleFire(t *testing.T) {
 
 			// Simulate crash right after writeEvent succeeded, before timer file was marked fired.
 			priorEvent := Event{
-				Bead:    tm.Bead,
+				Task:    tm.Task,
 				Kind:    EventTimerDue,
 				Summary: formatTimerDueSummary(tm),
 				At:      dueAt,
-				Clears:  &InboxCondition{Kind: "manual", Bead: tm.Bead, Key: tm.ID},
+				Clears:  &InboxCondition{Kind: "manual", Task: tm.Task, Key: tm.ID},
 			}
 			if err := writeEvent(priorEvent); err != nil {
 				t.Fatal(err)
 			}
 			if archived {
-				if n, err := inboxDone([]string{tm.Bead}); err != nil || n != 1 {
+				if n, err := inboxDone([]string{tm.Task}); err != nil || n != 1 {
 					t.Fatalf("archive prior event: n=%d, err=%v", n, err)
 				}
 			}
@@ -742,7 +742,7 @@ func TestTimerWriteEventFailureRetriesNextTick(t *testing.T) {
 	dueAt := baseNow.Add(5 * time.Minute)
 
 	tm, err := addTimer(timerAddRequest{
-		Bead:      "task-retry",
+		Task:      "task-retry",
 		DueAt:     dueAt,
 		Reason:    "retry after write failure",
 		CreatedBy: "coordinator",
@@ -781,7 +781,7 @@ func TestTimerCorruptFileDoesNotBlockValidTimers(t *testing.T) {
 	dueAt := baseNow.Add(5 * time.Minute)
 
 	tm, err := addTimer(timerAddRequest{
-		Bead:      "task-good",
+		Task:      "task-good",
 		DueAt:     dueAt,
 		Reason:    "valid timer",
 		CreatedBy: "coordinator",
@@ -802,7 +802,7 @@ func TestTimerCorruptFileDoesNotBlockValidTimers(t *testing.T) {
 	if len(fired) != 1 || fired[0].ID != tm.ID {
 		t.Fatalf("valid timer did not fire alongside corrupt file: %+v", fired)
 	}
-	if items, err := readInbox(); err != nil || len(items) != 1 || items[0].Bead != "task-good" {
+	if items, err := readInbox(); err != nil || len(items) != 1 || items[0].Task != "task-good" {
 		t.Fatalf("inbox = %+v, err=%v", items, err)
 	}
 }
@@ -833,7 +833,7 @@ func TestTimerConcurrentAddCancelAndTickRace(t *testing.T) {
 			for i := range perWorker {
 				due := baseNow.Add(time.Duration(i+1) * time.Minute)
 				tm, err := addTimer(timerAddRequest{
-					Bead:      fmt.Sprintf("task-%d", worker%3),
+					Task:      fmt.Sprintf("task-%d", worker%3),
 					DueAt:     due,
 					Reason:    fmt.Sprintf("worker %d check %d", worker, i),
 					CreatedBy: fmt.Sprintf("worker:task-%d", worker%3),

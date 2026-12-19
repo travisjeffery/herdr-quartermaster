@@ -1,8 +1,8 @@
 # One-shot agent follow-up timers
 
 `quartermaster timer` schedules durable, single-fire follow-up reminders attached
-to a bead. It is strictly separate from recurring `[schedules.*]` (which create
-new beads on a cadence) and declarative `quartermaster watch` rules (which poll
+to a task. It is strictly separate from recurring `[schedules.*]` (which create
+new tasks on a cadence) and declarative `quartermaster watch` rules (which poll
 external conditions).
 
 Typical uses:
@@ -43,10 +43,10 @@ quartermaster timer cancel tmr-0123456789ab --json
 - Exactly one of `--in` or `--at` is required. Deadlines must be strictly in the
   future and at most 365 days ahead. `--in` accepts Go durations and day
   prefixes (`30s`, `15m`, `2h`, `7d`, `1d12h`).
-- `--bead` must be a valid bead identifier.
+- `--bead` must be a valid task identifier.
 - Both the coordinator (Layer 2) and workers can add, list, and cancel timers.
   Inside a worker (`$QUARTERMASTER_BEAD`), `--bead` defaults to the worker's own
-  bead, and the worker may only add or cancel timers for its own bead.
+  task, and the worker may only add or cancel timers for its own task.
   Canceling an already-canceled timer is idempotent; canceling an already-fired
   timer is refused.
 
@@ -54,13 +54,13 @@ quartermaster timer cancel tmr-0123456789ab --json
 
 - **Durable store:** each timer is stored at `<state dir>/timers/<id>.json`
   (mode `0600` in a `0700` directory) using atomic writes under an exclusive
-  `flock` (`<state dir>/timers/lock`). Each record stores `{v, id, bead, due_at,
+  `flock` (`<state dir>/timers/lock`). Each record stores `{v, id, task, due_at,
   created_at, created_by, reason, status, fired_at, canceled_at}`.
 - **Ticker integration:** on each tick pass (`p.Now`), any `pending` timer with
   `due_at <= p.Now` emits one idempotent `timer_due` inbox event naming the
-  timer ID, bead, due timestamp, and reason, and atomically marks the timer
+  timer ID, task, due timestamp, and reason, and atomically marks the timer
   `fired` with `fired_at`. Crash recovery checks both unread inbox items and
   `inbox/done` by timer ID so restarts and concurrent ticks never double-fire.
   Canceled timers never fire.
 - **Pure wakeup:** firing a timer never auto-answers a `needs_me` question,
-  never auto-approves anything, and never mutates bead autonomy or guards.
+  never auto-approves anything, and never mutates task autonomy or guards.

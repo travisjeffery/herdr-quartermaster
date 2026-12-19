@@ -207,10 +207,10 @@ func checkTapBrowserPost(h http.Header, expected []string) (string, bool) {
 // state-changing POST that fails checkTapBrowserPost. Callers run it after
 // authentication and before reading the form, spending a nonce or writing
 // anything, so a refusal changes nothing.
-func (s *tapServer) requireSameOriginPost(w http.ResponseWriter, r *http.Request, bead string) bool {
+func (s *tapServer) requireSameOriginPost(w http.ResponseWriter, r *http.Request, task string) bool {
 	reason, ok := checkTapBrowserPost(r.Header, s.tapBrowserOrigins())
 	if !ok {
-		s.refuse(w, http.StatusForbidden, bead, reason+" (nothing was spent)")
+		s.refuse(w, http.StatusForbidden, task, reason+" (nothing was spent)")
 	}
 	return ok
 }

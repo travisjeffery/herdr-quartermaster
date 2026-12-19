@@ -24,8 +24,8 @@ with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
 
 - **One conversation while workers run in parallel.** Paste incident notes, a
   bug report, or a feature spec into the coordinator. It splits the work into
-  beads with dependencies and acceptance criteria, dispatches workers into
-  isolated git worktrees (one bead, one branch, one worktree, one named agent),
+  tasks with dependencies and acceptance criteria, dispatches workers into
+  isolated git worktrees (one task, one branch, one worktree, one named agent),
   and stays free to answer you while they execute.
 - **No babysitting CI, reviews, or merges.** A background ticker checks every
   thread on a schedule: failing checks, review comments, finished workflow
@@ -66,8 +66,8 @@ for a full working-day walkthrough.
 |---|---|---|
 | **Task store** (`quartermaster task`, `quartermaster memory`) | Dedicated PostgreSQL store (`quartermaster store init`) | All task state: status, notes, questions, memories. The only record. |
 | **Herdr** | Terminal multiplexer for agents | Panes, agent names and states, worktrees, sidebar, notifications. |
-| **Coordinator** | One agent named `quartermaster` | Talking to you, planning, creating beads, dispatching. Never does the work. |
-| **Workers** | One agent per bead (in its worktree or role dir) | Doing the work, updating the bead, opening PRs, running rollouts. |
+| **Coordinator** | One agent named `quartermaster` | Talking to you, planning, creating tasks, dispatching. Never does the work. |
+| **Workers** | One agent per task (in its worktree or role dir) | Doing the work, updating the task, opening PRs, running rollouts. |
 | **Ticker** | Background loop (`quartermaster ticker`) | Watching threads, polling PRs/runs, prompting idle workers, inbox, sidebar. |
 
 The coordinator and ticker never talk directly: the ticker writes events to
@@ -85,17 +85,17 @@ via `quartermaster context`.
 ```
 
 1. **Plan with the coordinator.** Ask for a change; it runs
-   `quartermaster context`, creates beads (`quartermaster task create`) with `## Acceptance`
+   `quartermaster context`, creates tasks (`quartermaster task create`) with `## Acceptance`
    criteria and dependencies, and waits for your go-ahead.
-2. **Dispatch.** `quartermaster dispatch <bead>` claims the bead, creates
-   `<branch_prefix><bead>-<slug>` (or a private `<state>/roles/<bead>` dir for
+2. **Dispatch.** `quartermaster dispatch <task>` claims the task, creates
+   `<branch_prefix><task>-<slug>` (or a private `<state>/roles/<task>` dir for
    `worktree = false` roles), starts the worker, and sends its brief (queuing
    in `outbox/` if the agent opens on a trust prompt).
 3. **Workers execute against the task store.** Workers log progress with `quartermaster task note`, link
    `PR: <url>` and Actions runs, set `needs_me` (with
    `QUESTION:`/`OPTIONS:`/`CLASS:` or `RUN: <cmd>`) when blocked on you, and
    label post-merge work `rolling-out`.
-4. **The ticker watches.** Every 15s it joins active beads with live Herdr
+4. **The ticker watches.** Every 15s it joins active tasks with live Herdr
    agents; every 60s (when GitHub forge is enabled) it polls linked PRs,
    checks, reviews, and workflow runs.
 5. **The ticker routes changes.** It updates the Herdr sidebar, prompts idle
@@ -107,7 +107,7 @@ via `quartermaster context`.
    inbox items handled (`quartermaster inbox done`).
 7. **Verify, merge, and clean up.** After merge (or completion without a PR),
    the worker runs `quartermaster close` — invoking an independent read-only
-   verifier for `rolling-out` and no-PR beads — and `quartermaster resolve`
+   verifier for `rolling-out` and no-PR tasks — and `quartermaster resolve`
    removes the finished worktree and merged branch.
 
 For full lifecycle details, merge policies, verifier mechanics, message
@@ -133,7 +133,7 @@ quartermaster configure
 quartermaster coordinator
 ```
 
-To swap a long-running coordinator for a fresh one, have it run `quartermaster coordinator --handoff --notes-file -`, exit it, then run `quartermaster coordinator`: the new session reads the handoff bead first.
+To swap a long-running coordinator for a fresh one, have it run `quartermaster coordinator --handoff --notes-file -`, exit it, then run `quartermaster coordinator`: the new session reads the handoff task first.
 
 ## Documentation
 
@@ -155,8 +155,8 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 - [Shift handoffs & resource locks](docs/shift-handoff.md) — Fresh-context `quartermaster shift` handoffs and `lock:<name>` shared-resource mutexes.
 - [Structured cards](docs/cards.md) — Structured `ask_user` / milestone cards (`quartermaster card`).
 - [End-to-end delivery loop](docs/workflow-delivery-loop.md) — Bounded pre-PR `quartermaster review` ping-pong, security-path routing, and auto-chained `quartermaster rollout`.
-- [Watches](docs/watches.md) — Declarative per-bead external condition watches (`gh-release`, `gh-pr`, `gh-run`, `http`, `cmd`).
-- [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-bead deduplication, autonomy-gated `auto_dispatch`, and `quartermaster schedule`.
+- [Watches](docs/watches.md) — Declarative per-task external condition watches (`gh-release`, `gh-pr`, `gh-run`, `http`, `cmd`).
+- [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-task deduplication, autonomy-gated `auto_dispatch`, and `quartermaster schedule`.
 - [Backlog intake](docs/intake.md) — Opt-in `[intake]` rules that let the ticker start eligible open tasks (with an `## Acceptance` section) through the autonomy dial, with a capacity cap, failure backoff, and `quartermaster intake`.
 - [Distill](docs/distill.md) — A baked skill that reads the journal, review loops, verifier results and friction reports and proposes follow-up tasks and config edits.
 - [Async coordinator jobs](docs/jobs.md) — Durable state-dir-backed job queue (`quartermaster job`) for coordinator gate verbs.

@@ -17,9 +17,9 @@ import (
 type fakeScheduleHarness struct {
 	t          *testing.T
 	now        time.Time
-	nonClosed  []Bead
+	nonClosed  []Task
 	nextID     int
-	created    []BeadCreateOpts
+	created    []TaskCreateOpts
 	dispatched []struct {
 		id   string
 		opts DispatchOpts
@@ -48,17 +48,17 @@ func newFakeScheduleHarness(t *testing.T, now time.Time) *fakeScheduleHarness {
 
 func (f *fakeScheduleHarness) env() ScheduleEnv {
 	return ScheduleEnv{
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			f.nonClosedN++
 			return slices.Clone(f.nonClosed), nil
 		},
-		create: func(opts BeadCreateOpts) (Bead, error) {
+		create: func(opts TaskCreateOpts) (Task, error) {
 			if f.createErr != nil {
-				return Bead{}, f.createErr
+				return Task{}, f.createErr
 			}
 			f.created = append(f.created, opts)
 			f.nextID++
-			b := Bead{
+			b := Task{
 				ID:          fmt.Sprintf("sched-%d", f.nextID),
 				Title:       opts.Title,
 				Description: opts.Description,
@@ -748,11 +748,11 @@ func TestEveryIntervalEvaluation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first pass error: %v", err)
 	}
-	if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated || res[0].BeadID != "sched-1" {
+	if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated || res[0].TaskID != "sched-1" {
 		t.Fatalf("first pass results = %+v, want 1 created sched-1", res)
 	}
 
-	// Close the created bead so dedup does not interfere with interval check.
+	// Close the created task so dedup does not interfere with interval check.
 	h.nonClosed = nil
 	prevCalls := h.nonClosedN
 	info1, err := os.Stat(scheduleStatePath())
@@ -783,7 +783,7 @@ func TestEveryIntervalEvaluation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("6h pass error: %v", err)
 	}
-	if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated || res[0].BeadID != "sched-2" {
+	if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated || res[0].TaskID != "sched-2" {
 		t.Fatalf("6h pass results = %+v, want 1 created sched-2", res)
 	}
 
@@ -801,7 +801,7 @@ func TestEveryIntervalEvaluation(t *testing.T) {
 	st.Schedules["nightly"] = ScheduleStateEntry{
 		Spec:        cfg.Schedules["nightly"].specKey(),
 		LastFiredAt: time.Date(2026, 6, 15, 2, 0, 0, 0, time.UTC),
-		LastBeadID:  "old-1",
+		LastTaskID:  "old-1",
 		LastOutcome: scheduleOutcomeCreated,
 		NextDueAt:   time.Date(2026, 6, 16, 2, 0, 0, 0, time.UTC),
 	}
@@ -822,13 +822,13 @@ func TestEveryIntervalEvaluation(t *testing.T) {
 	}
 }
 
-func TestScheduleActiveBeadDeduplication(t *testing.T) {
+func TestScheduleActiveTaskDeduplication(t *testing.T) {
 	statuses := []string{StatusOpen, StatusInProgress, StatusNeedsMe, StatusBlocked}
 	for _, status := range statuses {
 		t.Run("active_"+status, func(t *testing.T) {
 			t0 := time.Date(2026, 6, 15, 2, 0, 10, 0, time.UTC)
 			h := newFakeScheduleHarness(t, t0)
-			h.nonClosed = []Bead{
+			h.nonClosed = []Task{
 				{ID: "existing-1", Title: "Prior run", Status: status, Labels: []string{"schedule:nightly"}},
 			}
 			cfg := baseScheduleConfig(t)
@@ -845,7 +845,7 @@ func TestScheduleActiveBeadDeduplication(t *testing.T) {
 			if err != nil {
 				t.Fatalf("evaluateSchedulePass: %v", err)
 			}
-			if len(res) != 1 || res[0].Outcome != scheduleOutcomeSkippedActive || res[0].ActiveBead != "existing-1" {
+			if len(res) != 1 || res[0].Outcome != scheduleOutcomeSkippedActive || res[0].ActiveTask != "existing-1" {
 				t.Fatalf("results = %+v, want skipped_active for existing-1", res)
 			}
 			if len(h.created) != 0 || len(h.dispatched) != 0 || len(h.events) != 0 {
@@ -859,7 +859,7 @@ func TestScheduleActiveBeadDeduplication(t *testing.T) {
 				t.Fatalf("loadScheduleState: %v", err)
 			}
 			entry := st.Schedules["nightly"]
-			if entry.LastOutcome != scheduleOutcomeSkippedActive || entry.LastBeadID != "existing-1" {
+			if entry.LastOutcome != scheduleOutcomeSkippedActive || entry.LastTaskID != "existing-1" {
 				t.Fatalf("state entry = %+v, want skipped_active / existing-1", entry)
 			}
 			wantNext := time.Date(2026, 6, 16, 2, 0, 0, 0, time.UTC)
@@ -867,24 +867,24 @@ func TestScheduleActiveBeadDeduplication(t *testing.T) {
 				t.Fatalf("NextDueAt = %s, want %s", entry.NextDueAt.Format(time.RFC3339), wantNext.Format(time.RFC3339))
 			}
 
-			// Even --force must still respect active-bead deduplication!
+			// Even --force must still respect active-task deduplication!
 			res, err = evaluateSchedulePass(cfg, h.env(), nil, false, "nightly", false, true, "human", time.Time{})
 			if err != nil {
 				t.Fatalf("forced run: %v", err)
 			}
 			if len(res) != 1 || res[0].Outcome != scheduleOutcomeSkippedActive || len(h.created) != 0 {
-				t.Fatalf("forced run should still skip active bead, got %+v (created=%d)", res, len(h.created))
+				t.Fatalf("forced run should still skip active task, got %+v (created=%d)", res, len(h.created))
 			}
 
-			// Once the prior bead closes, the schedule can spawn a fresh bead.
-			h.nonClosed = []Bead{
+			// Once the prior task closes, the schedule can spawn a fresh task.
+			h.nonClosed = []Task{
 				{ID: "existing-1", Title: "Prior run", Status: StatusClosed, Labels: []string{"schedule:nightly"}},
 			}
 			res, err = evaluateSchedulePass(cfg, h.env(), nil, false, "nightly", false, true, "ticker", time.Time{})
 			if err != nil {
 				t.Fatalf("post-close run: %v", err)
 			}
-			if len(res) != 1 || res[0].Outcome != scheduleOutcomeDispatched || res[0].BeadID != "sched-1" {
+			if len(res) != 1 || res[0].Outcome != scheduleOutcomeDispatched || res[0].TaskID != "sched-1" {
 				t.Fatalf("post-close run = %+v, want dispatched sched-1", res)
 			}
 		})
@@ -894,7 +894,7 @@ func TestScheduleActiveBeadDeduplication(t *testing.T) {
 func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 	t0 := time.Date(2026, 6, 15, 2, 0, 5, 0, time.UTC)
 
-	t.Run("auto_dispatch false creates open bead and emits schedule_created", func(t *testing.T) {
+	t.Run("auto_dispatch false creates open task and emits schedule_created", func(t *testing.T) {
 		h := newFakeScheduleHarness(t, t0)
 		descPath := filepath.Join(t.TempDir(), "mission.md")
 		if err := os.WriteFile(descPath, []byte("## Acceptance\n- Sweep passes\n"), 0o600); err != nil {
@@ -923,7 +923,7 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		if err != nil {
 			t.Fatalf("evaluateSchedulePass: %v", err)
 		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated || res[0].BeadID != "sched-1" {
+		if len(res) != 1 || res[0].Outcome != scheduleOutcomeCreated || res[0].TaskID != "sched-1" {
 			t.Fatalf("results = %+v", res)
 		}
 		if len(h.dispatched) != 0 {
@@ -944,7 +944,7 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 				t.Errorf("created labels %v missing %q", c.Labels, wantLabel)
 			}
 		}
-		if len(h.events) != 1 || h.events[0].Kind != EventScheduleCreated || h.events[0].Bead != "sched-1" {
+		if len(h.events) != 1 || h.events[0].Kind != EventScheduleCreated || h.events[0].Task != "sched-1" {
 			t.Fatalf("events = %+v, want 1 schedule_created for sched-1", h.events)
 		}
 	})
@@ -968,7 +968,7 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		if err != nil {
 			t.Fatalf("evaluateSchedulePass: %v", err)
 		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeDispatched || res[0].BeadID != "sched-1" {
+		if len(res) != 1 || res[0].Outcome != scheduleOutcomeDispatched || res[0].TaskID != "sched-1" {
 			t.Fatalf("results = %+v, want dispatched sched-1", res)
 		}
 		if len(h.dispatched) != 1 || h.dispatched[0].id != "sched-1" || h.dispatched[0].opts.Kind != "codex" || h.dispatched[0].opts.Role != "investigator" || h.dispatched[0].opts.By != "ticker" {
@@ -979,7 +979,7 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		}
 	})
 
-	t.Run("auto_dispatch denied at global L2 creates open bead and emits schedule_due", func(t *testing.T) {
+	t.Run("auto_dispatch denied at global L2 creates open task and emits schedule_due", func(t *testing.T) {
 		h := newFakeScheduleHarness(t, t0)
 		cfg := baseScheduleConfig(t)
 		cfg.Autonomy.Level = 2
@@ -996,13 +996,13 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		if err != nil {
 			t.Fatalf("evaluateSchedulePass: %v", err)
 		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || res[0].BeadID != "sched-1" {
+		if len(res) != 1 || res[0].Outcome != scheduleOutcomeAutonomyDenied || res[0].TaskID != "sched-1" {
 			t.Fatalf("results = %+v, want autonomy_denied sched-1", res)
 		}
 		if len(h.dispatched) != 0 {
 			t.Fatalf("dispatch must not run when denied: %+v", h.dispatched)
 		}
-		if len(h.events) != 1 || h.events[0].Kind != EventScheduleDue || h.events[0].Bead != "sched-1" {
+		if len(h.events) != 1 || h.events[0].Kind != EventScheduleDue || h.events[0].Task != "sched-1" {
 			t.Fatalf("events = %+v, want 1 schedule_due for sched-1", h.events)
 		}
 	})
@@ -1065,10 +1065,10 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 			t.Fatalf("dispatch must not bypass global L2 via schedule.autonomy=5")
 		}
 		if slices.Contains(h.created[0].Labels, "autonomy:5") {
-			t.Fatalf("bead must NOT be labeled autonomy:5 when global dial is L2: %v", h.created[0].Labels)
+			t.Fatalf("task must NOT be labeled autonomy:5 when global dial is L2: %v", h.created[0].Labels)
 		}
 		if !slices.Contains(h.created[0].Labels, "autonomy:2") {
-			t.Fatalf("bead should be clamped to autonomy:2, got %v", h.created[0].Labels)
+			t.Fatalf("task should be clamped to autonomy:2, got %v", h.created[0].Labels)
 		}
 	})
 
@@ -1101,10 +1101,10 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 			t.Fatalf("results = %+v", res)
 		}
 		if slices.Contains(h.created[0].Labels, "autonomy:7") || slices.Contains(h.created[0].Labels, "autonomy:8") {
-			t.Fatalf("bead must NOT escalate to autonomy:7 or autonomy:8 under global L8 lease: %v", h.created[0].Labels)
+			t.Fatalf("task must NOT escalate to autonomy:7 or autonomy:8 under global L8 lease: %v", h.created[0].Labels)
 		}
 		if !slices.Contains(h.created[0].Labels, "autonomy:4") {
-			t.Fatalf("expected bead to be pinned to pre-lease standing level autonomy:4, got %v", h.created[0].Labels)
+			t.Fatalf("expected task to be pinned to pre-lease standing level autonomy:4, got %v", h.created[0].Labels)
 		}
 	})
 
@@ -1165,7 +1165,7 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 				}
 				for _, c := range h.created {
 					if !slices.Contains(c.Labels, "autonomy:2") {
-						t.Errorf("bead %q labels = %v, want autonomy:2 (never L7/L5/L4)", c.Title, c.Labels)
+						t.Errorf("task %q labels = %v, want autonomy:2 (never L7/L5/L4)", c.Title, c.Labels)
 					}
 				}
 			})
@@ -1204,7 +1204,7 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		cfg.Autonomy.Level = 5
 		cfg.Autonomy.Budget.Dispatches = 1
 		h.jrnRecords = []journalRecord{
-			{At: t0.Add(-5 * time.Minute), Kind: journalCheck, Bead: "other-1", Class: 3, Action: "dispatch", Pass: true},
+			{At: t0.Add(-5 * time.Minute), Kind: journalCheck, Task: "other-1", Class: 3, Action: "dispatch", Pass: true},
 		}
 		cfg.Schedules = map[string]ScheduleConfig{
 			"nightly": {
@@ -1250,7 +1250,7 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		}
 	})
 
-	t.Run("dispatch failure leaves open bead, emits schedule_due, records error", func(t *testing.T) {
+	t.Run("dispatch failure leaves open task, emits schedule_due, records error", func(t *testing.T) {
 		h := newFakeScheduleHarness(t, t0)
 		h.dispatchErr = fmt.Errorf("%w: lock:ci held by task-9", errResourceLocked)
 		cfg := baseScheduleConfig(t)
@@ -1268,19 +1268,19 @@ func TestScheduleAutoDispatchAndAutonomyGating(t *testing.T) {
 		if err != nil {
 			t.Fatalf("evaluateSchedulePass: %v", err)
 		}
-		if len(res) != 1 || res[0].Outcome != scheduleOutcomeError || res[0].BeadID != "sched-1" {
-			t.Fatalf("results = %+v, want error with BeadID sched-1", res)
+		if len(res) != 1 || res[0].Outcome != scheduleOutcomeError || res[0].TaskID != "sched-1" {
+			t.Fatalf("results = %+v, want error with TaskID sched-1", res)
 		}
 		if len(h.events) != 1 || h.events[0].Kind != EventScheduleDue {
 			t.Fatalf("events = %+v, want schedule_due on dispatch failure", h.events)
 		}
 		st, _ := loadScheduleState()
-		if st.Schedules["nightly"].LastOutcome != scheduleOutcomeError || st.Schedules["nightly"].LastBeadID != "sched-1" {
+		if st.Schedules["nightly"].LastOutcome != scheduleOutcomeError || st.Schedules["nightly"].LastTaskID != "sched-1" {
 			t.Fatalf("state = %+v", st.Schedules["nightly"])
 		}
 	})
 
-	t.Run("missing description_file fails closed without creating bead", func(t *testing.T) {
+	t.Run("missing description_file fails closed without creating task", func(t *testing.T) {
 		h := newFakeScheduleHarness(t, t0)
 		cfg := baseScheduleConfig(t)
 		cfg.Schedules = map[string]ScheduleConfig{
@@ -1307,7 +1307,7 @@ func TestScheduleInboxReconciliation(t *testing.T) {
 	now := time.Date(2026, 6, 15, 2, 0, 5, 0, time.UTC)
 
 	if err := writeEvent(Event{
-		Bead:    "sched-open",
+		Task:    "sched-open",
 		Kind:    EventScheduleCreated,
 		Summary: "schedule nightly created sched-open",
 		At:      now,
@@ -1315,7 +1315,7 @@ func TestScheduleInboxReconciliation(t *testing.T) {
 		t.Fatalf("writeEvent schedule_created: %v", err)
 	}
 	if err := writeEvent(Event{
-		Bead:    "sched-due",
+		Task:    "sched-due",
 		Kind:    EventScheduleDue,
 		Summary: "schedule nightly created sched-due (auto_dispatch denied)",
 		At:      now.Add(time.Second),
@@ -1323,9 +1323,9 @@ func TestScheduleInboxReconciliation(t *testing.T) {
 		t.Fatalf("writeEvent schedule_due: %v", err)
 	}
 
-	// While both beads remain open, reconcileInbox must preserve both events.
-	openShow := func(id string) (Bead, error) {
-		return Bead{ID: id, Status: StatusOpen}, nil
+	// While both tasks remain open, reconcileInbox must preserve both events.
+	openShow := func(id string) (Task, error) {
+		return Task{ID: id, Status: StatusOpen}, nil
 	}
 	if err := reconcileInbox(nil, openShow); err != nil {
 		t.Fatalf("reconcileInbox open: %v", err)
@@ -1338,13 +1338,13 @@ func TestScheduleInboxReconciliation(t *testing.T) {
 	// Once sched-open is dispatched (in_progress) and sched-due is closed,
 	// both events are archived cleanly.
 	threads := []Thread{
-		{Bead: Bead{ID: "sched-open", Status: StatusInProgress}, Agent: &Agent{Name: "sched-open", Status: "working"}},
+		{Task: Task{ID: "sched-open", Status: StatusInProgress}, Agent: &Agent{Name: "sched-open", Status: "working"}},
 	}
-	closedShow := func(id string) (Bead, error) {
+	closedShow := func(id string) (Task, error) {
 		if id == "sched-due" {
-			return Bead{ID: id, Status: StatusClosed}, nil
+			return Task{ID: id, Status: StatusClosed}, nil
 		}
-		return Bead{}, errBeadNotFound
+		return Task{}, errTaskNotFound
 	}
 	if err := reconcileInbox(threads, closedShow); err != nil {
 		t.Fatalf("reconcileInbox resolved: %v", err)
@@ -1394,7 +1394,7 @@ func TestScheduleDurableStateAndZeroChurnTicker(t *testing.T) {
 		}
 
 		// Tick 1 at 01:59:10 -> not due; zero disk writes, zero subprocesses.
-		tk.checkSchedules([]Bead{}, t0)
+		tk.checkSchedules([]Task{}, t0)
 		if _, err := os.Stat(scheduleStatePath()); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("schedules.json must not be created when nothing is due")
 		}
@@ -1407,7 +1407,7 @@ func TestScheduleDurableStateAndZeroChurnTicker(t *testing.T) {
 
 		// Tick 2 at 01:59:40 (30s later) -> throttled (< 1m).
 		h.now = t0.Add(30 * time.Second)
-		tk.checkSchedules([]Bead{}, h.now)
+		tk.checkSchedules([]Task{}, h.now)
 		if len(h.created) != 0 {
 			t.Fatalf("expected throttled tick to do nothing")
 		}
@@ -1415,13 +1415,13 @@ func TestScheduleDurableStateAndZeroChurnTicker(t *testing.T) {
 		// Tick 3 at 02:01:05 (even though 02:00 minute was crossed between ticks!)
 		// The in-memory anchor (01:59:10) catches 02:00:00 and fires once!
 		h.now = time.Date(2026, 6, 15, 2, 1, 5, 0, time.UTC)
-		tk.checkSchedules([]Bead{}, h.now)
+		tk.checkSchedules([]Task{}, h.now)
 		if len(h.created) != 1 {
-			t.Fatalf("expected 1 created bead after crossing 02:00 boundary, got %d", len(h.created))
+			t.Fatalf("expected 1 created task after crossing 02:00 boundary, got %d", len(h.created))
 		}
-		// Ticker reuses allBeads passed into checkSchedules -> zero extra nonClosed() spawns!
+		// Ticker reuses allTasks passed into checkSchedules -> zero extra nonClosed() spawns!
 		if h.nonClosedN != 0 {
-			t.Fatalf("ticker should reuse allBeads instead of calling nonClosed(), got %d calls", h.nonClosedN)
+			t.Fatalf("ticker should reuse allTasks instead of calling nonClosed(), got %d calls", h.nonClosedN)
 		}
 
 		// Subsequent tick at 02:02:10 -> zero churn, schedules.json mtime unchanged.
@@ -1460,7 +1460,7 @@ func TestScheduleDurableStateAndZeroChurnTicker(t *testing.T) {
 		}
 
 		// Tick 1 at 01:59:10 succeeds (nothing due) -> sets lastSuccess = 01:59:10.
-		tk.checkSchedules([]Bead{}, t0)
+		tk.checkSchedules([]Task{}, t0)
 		if len(h.created) != 0 {
 			t.Fatalf("tick 1 unexpected create")
 		}
@@ -1470,9 +1470,9 @@ func TestScheduleDurableStateAndZeroChurnTicker(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.now = time.Date(2026, 6, 15, 2, 0, 10, 0, time.UTC)
-		tk.checkSchedules([]Bead{}, h.now)
+		tk.checkSchedules([]Task{}, h.now)
 		if len(h.created) != 0 {
-			t.Fatalf("corrupt schedules.json must fail closed without creating beads")
+			t.Fatalf("corrupt schedules.json must fail closed without creating tasks")
 		}
 
 		// Direct evaluateSchedulePass also returns an error while corrupt.
@@ -1486,7 +1486,7 @@ func TestScheduleDurableStateAndZeroChurnTicker(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.now = time.Date(2026, 6, 15, 2, 1, 15, 0, time.UTC)
-		tk.checkSchedules([]Bead{}, h.now)
+		tk.checkSchedules([]Task{}, h.now)
 		if len(h.created) != 1 {
 			t.Fatalf("expected preserved anchor to catch missed 02:00 boundary after transient error cleared, got created=%d", len(h.created))
 		}
@@ -1587,7 +1587,7 @@ func TestScheduleCLI(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &checkRes); err != nil {
 		t.Fatalf("unmarshal check --json: %v", err)
 	}
-	if len(checkRes) != 1 || checkRes[0].Name != "due-now" || checkRes[0].Outcome != scheduleOutcomeCreated || checkRes[0].BeadID != "sched-1" {
+	if len(checkRes) != 1 || checkRes[0].Name != "due-now" || checkRes[0].Outcome != scheduleOutcomeCreated || checkRes[0].TaskID != "sched-1" {
 		t.Fatalf("checkRes = %+v, want created sched-1", checkRes)
 	}
 
@@ -1635,11 +1635,11 @@ func TestScheduleCLI(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &forceRun); err != nil {
 		t.Fatalf("unmarshal forceRun: %v", err)
 	}
-	if forceRun.Outcome != scheduleOutcomeDispatched || forceRun.BeadID != "sched-2" {
+	if forceRun.Outcome != scheduleOutcomeDispatched || forceRun.TaskID != "sched-2" {
 		t.Fatalf("forceRun = %+v, want dispatched sched-2", forceRun)
 	}
 
-	// 10. run later-cron --force again hits active-bead dedup
+	// 10. run later-cron --force again hits active-task dedup
 	out.Reset()
 	if err := scheduleCmd(cfg, h.env(), []string{"run", "later-cron", "--force", "--json"}, &out); err != nil {
 		t.Fatalf("second forced run: %v", err)
@@ -1648,11 +1648,11 @@ func TestScheduleCLI(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &dedupRun); err != nil {
 		t.Fatalf("unmarshal dedupRun: %v", err)
 	}
-	if dedupRun.Outcome != scheduleOutcomeSkippedActive || dedupRun.ActiveBead != "sched-2" {
+	if dedupRun.Outcome != scheduleOutcomeSkippedActive || dedupRun.ActiveTask != "sched-2" {
 		t.Fatalf("dedupRun = %+v, want skipped_active sched-2", dedupRun)
 	}
 
-	// 11. list --json now reflects active beads and last outcomes
+	// 11. list --json now reflects active tasks and last outcomes
 	out.Reset()
 	if err := scheduleCmd(cfg, h.env(), []string{"list", "--json"}, &out); err != nil {
 		t.Fatalf("list after runs: %v", err)
@@ -1661,10 +1661,10 @@ func TestScheduleCLI(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &summaries); err != nil {
 		t.Fatalf("unmarshal post-run list: %v", err)
 	}
-	if summaries[0].ActiveBead != "sched-1" || summaries[0].LastOutcome != scheduleOutcomeCreated {
+	if summaries[0].ActiveTask != "sched-1" || summaries[0].LastOutcome != scheduleOutcomeCreated {
 		t.Errorf("post-run summaries[0] = %+v", summaries[0])
 	}
-	if summaries[1].ActiveBead != "sched-2" || summaries[1].ActiveStatus != StatusInProgress || summaries[1].LastOutcome != scheduleOutcomeSkippedActive {
+	if summaries[1].ActiveTask != "sched-2" || summaries[1].ActiveStatus != StatusInProgress || summaries[1].LastOutcome != scheduleOutcomeSkippedActive {
 		t.Errorf("post-run summaries[1] = %+v", summaries[1])
 	}
 
@@ -1771,16 +1771,16 @@ func TestScheduleTickerOnceIntegration(t *testing.T) {
 		},
 	}
 
-	var created []BeadCreateOpts
+	var created []TaskCreateOpts
 	var nonClosedCalls int
 	env := ScheduleEnv{
-		nonClosed: func() ([]Bead, error) {
+		nonClosed: func() ([]Task, error) {
 			nonClosedCalls++
 			return nil, nil
 		},
-		create: func(opts BeadCreateOpts) (Bead, error) {
+		create: func(opts TaskCreateOpts) (Task, error) {
 			created = append(created, opts)
-			return Bead{
+			return Task{
 				ID:     "sched-tick-1",
 				Title:  opts.Title,
 				Status: StatusOpen,
@@ -1806,7 +1806,7 @@ func TestScheduleTickerOnceIntegration(t *testing.T) {
 		t.Fatalf("tick 1 should not write schedules.json")
 	}
 
-	// Tick 2 (02:00:20): crosses 02:00 -> creates bead and writes schedule_created to inbox.
+	// Tick 2 (02:00:20): crosses 02:00 -> creates task and writes schedule_created to inbox.
 	now = time.Date(2026, 6, 15, 2, 0, 20, 0, time.UTC)
 	if err := tk.once(st); err != nil {
 		t.Fatalf("tick 2: %v", err)
@@ -1815,18 +1815,18 @@ func TestScheduleTickerOnceIntegration(t *testing.T) {
 		t.Fatalf("tick 2: created=%d (want 1) nonClosed=%d (want 0)", len(created), nonClosedCalls)
 	}
 	items, err := readInbox()
-	if err != nil || len(items) != 1 || items[0].Kind != EventScheduleCreated || items[0].Bead != "sched-tick-1" {
+	if err != nil || len(items) != 1 || items[0].Kind != EventScheduleCreated || items[0].Task != "sched-tick-1" {
 		t.Fatalf("inbox after tick 2 = %+v (err=%v), want 1 schedule_created for sched-tick-1", items, err)
 	}
 
-	// Tick 3 (02:00:35): bead is open, throttled -> schedule_created stays in inbox and no duplicate bead.
+	// Tick 3 (02:00:35): task is open, throttled -> schedule_created stays in inbox and no duplicate task.
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"sched-tick-1","title":"Nightly flaky-test sweep","status":"open","labels":["schedule:nightly"]}]`)
 	now = time.Date(2026, 6, 15, 2, 0, 35, 0, time.UTC)
 	if err := tk.once(st); err != nil {
 		t.Fatalf("tick 3: %v", err)
 	}
 	if len(created) != 1 {
-		t.Fatalf("tick 3 double-created bead: %d", len(created))
+		t.Fatalf("tick 3 double-created task: %d", len(created))
 	}
 	items, err = readInbox()
 	if err != nil || len(items) != 1 || items[0].Kind != EventScheduleCreated {
@@ -1834,7 +1834,7 @@ func TestScheduleTickerOnceIntegration(t *testing.T) {
 	}
 }
 
-func TestBeadScheduleLabelParsing(t *testing.T) {
+func TestTaskScheduleLabelParsing(t *testing.T) {
 	cases := []struct {
 		name    string
 		labels  []string
@@ -1849,9 +1849,9 @@ func TestBeadScheduleLabelParsing(t *testing.T) {
 		{"multiple distinct schedules", []string{"schedule:pr-review", "schedule:other"}, "", true},
 	}
 	for _, tc := range cases {
-		got, err := beadSchedule(Bead{ID: "b-1", Labels: tc.labels})
+		got, err := taskSchedule(Task{ID: "b-1", Labels: tc.labels})
 		if (err != nil) != tc.wantErr || got != tc.want {
-			t.Errorf("%s: beadSchedule(%v) = (%q, %v), want (%q, err=%v)", tc.name, tc.labels, got, err, tc.want, tc.wantErr)
+			t.Errorf("%s: taskSchedule(%v) = (%q, %v), want (%q, err=%v)", tc.name, tc.labels, got, err, tc.want, tc.wantErr)
 		}
 	}
 }
@@ -1859,7 +1859,7 @@ func TestBeadScheduleLabelParsing(t *testing.T) {
 func TestScheduleAllowActionsCreationAndAutoDispatch(t *testing.T) {
 	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 
-	t.Run("created schedule bead matches allow_actions and appears in summary JSON", func(t *testing.T) {
+	t.Run("created schedule task matches allow_actions and appears in summary JSON", func(t *testing.T) {
 		f := newFakeScheduleHarness(t, now)
 		cfg := baseScheduleConfig(t)
 		cfg.Autonomy.Level = 5
@@ -1881,7 +1881,7 @@ func TestScheduleAllowActionsCreationAndAutoDispatch(t *testing.T) {
 			t.Fatalf("res = %+v", res)
 		}
 		if len(f.nonClosed) != 1 {
-			t.Fatalf("created beads = %d, want 1", len(f.nonClosed))
+			t.Fatalf("created tasks = %d, want 1", len(f.nonClosed))
 		}
 		created := f.nonClosed[0]
 		if schedName, ok := cfg.scheduleAllowsAction(created, "approve", actionClasses["approve"], autonomyState{}, false, nil); !ok || schedName != "pr-review" {

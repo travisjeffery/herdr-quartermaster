@@ -84,14 +84,14 @@ func TestPiCoordinatorArchivedAcknowledgement(t *testing.T) {
 				return piResponse{OK: true, Session: req.Session, Ack: cursor}
 			})
 			writeCoordinatorReceipt(t, coord.Session.Value, cursor)
-			if err := writeEvent(Event{At: ack, Bead: "task-new", Kind: EventNeedsYou}); err != nil {
+			if err := writeEvent(Event{At: ack, Task: "task-new", Kind: EventNeedsYou}); err != nil {
 				t.Fatal(err)
 			}
 			if n, err := inboxDone(nil); err != nil || n != 1 {
 				t.Fatalf("archive: %d %v", n, err)
 			}
 			if remaining == "older" {
-				writeEvent(Event{At: ack.Add(-time.Minute), Bead: "task-old", Kind: EventNeedsYou})
+				writeEvent(Event{At: ack.Add(-time.Minute), Task: "task-old", Kind: EventNeedsYou})
 			}
 			st := TickerState{LastNudge: ack.Add(-time.Hour), CoordReady: now.Add(-time.Hour)}
 			if remaining == "lost-state" {
@@ -158,7 +158,7 @@ func TestPiCoordinatorRejectsUnverifiedAcknowledgement(t *testing.T) {
 				return res
 			})
 			writeCoordinatorReceipt(t, coord.Session.Value, cursor)
-			e := Event{At: at, Bead: "task-one", Kind: EventNeedsYou}
+			e := Event{At: at, Task: "task-one", Kind: EventNeedsYou}
 			if kind != "missing-event" {
 				if err := writeEvent(e); err != nil {
 					t.Fatal(err)

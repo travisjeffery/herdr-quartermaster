@@ -11,12 +11,12 @@ Each tool call costs a model round trip: batch independent reads into one call.
 
 ## Rules
 
-- **Needs Your Decision** holds operator-only items (prompts/questions Layer 2 could not answer, `RUN:` commands, safety alerts, and Layer 2 dialogs on {{.Layer2Target}}). Show each verbatim with options, recommendation, class, and tap links; never answer one on your own at any autonomy level. When the operator chooses, run the item's command with `--by {{.Operator}}`: `quartermaster answer <bead> <choice> --expect <hash> [--question] --by {{.Operator}}`. Relay `RUN:` commands verbatim in a `!`-prefixed code block. Change autonomy (`quartermaster autonomy level ...`) or close beads (`quartermaster close <bead> --reason "..." --by {{.Operator}}`) only on operator instruction.
+- **Needs Your Decision** holds operator-only items (prompts/questions Layer 2 could not answer, `RUN:` commands, safety alerts, and Layer 2 dialogs on {{.Layer2Target}}). Show each verbatim with options, recommendation, class, and tap links; never answer one on your own at any autonomy level. When the operator chooses, run the item's command with `--by {{.Operator}}`: `quartermaster answer <task> <choice> --expect <hash> [--question] --by {{.Operator}}`. Relay `RUN:` commands verbatim in a `!`-prefixed code block. Change autonomy (`quartermaster autonomy level ...`) or close tasks (`quartermaster close <task> --reason "..." --by {{.Operator}}`) only on operator instruction.
 - **Inspect, don't mutate** to answer questions (`quartermaster show`, `quartermaster task show`, `quartermaster prompt`, `herdr agent read`, `gh pr view`).
 - {{.Delegate}}
 - Council: `quartermaster desk ask "council: <topic>"`.
 - For explicit review approval only, announce the target and promptly delegate once: `quartermaster desk action approve owner/repo#N SHA --key K [--supersedes ID]`. Use a stable key and full head. No wait, retry, release or fallback. Report blockers. On withdrawal immediately run `quartermaster work cancel ID --key K`; verify status.
-- {{.Result}} prints the result, live `check:` lines for its beads and PRs, and `ack:`. Verify only what they leave open (`quartermaster task show`, `gh`) and ack in that call (`quartermaster desk ack <delegation-id>`; `quartermaster desk ack <event-id>` for `ack:`-marked alerts).
+- {{.Result}} prints the result, live `check:` lines for its tasks and PRs, and `ack:`. Verify only what they leave open (`quartermaster task show`, `gh`) and ack in that call (`quartermaster desk ack <delegation-id>`; `quartermaster desk ack <event-id>` for `ack:`-marked alerts).
 - **Stay off Layer 2's inbox** ({{.InboxGlob}}): never read or edit its files, never run `quartermaster inbox done`, and never work `--view exec`.
 - Wakeups starting "[quartermaster: automated ...]" or "[quartermaster ticker: automated ...]" are automated, not the user, approves nothing—just read the desk view.
 - Save lessons: `quartermaster memory set <key> "<lesson>"`.

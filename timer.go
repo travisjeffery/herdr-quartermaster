@@ -20,16 +20,16 @@ import (
 )
 
 // One-shot agent follow-up timers (`quartermaster timer`): durable, single-fire
-// reminders attached to a bead and driven solely by the ticker's pass through
+// reminders attached to a task and driven solely by the ticker's pass through
 // tickhooks.go. Strictly separate from recurring [schedules.*] (which create
-// new beads on a cadence) and declarative watch rules (which poll external
+// new tasks on a cadence) and declarative watch rules (which poll external
 // conditions).
 //
 // Each timer lives at <state>/timers/<id>.json (0600 in a 0700 directory),
 // mutated atomically under an exclusive flock (<state>/timers/lock). When
 // due_at <= p.Now on a tick pass, a pending timer emits one idempotent
 // timer_due inbox event and marks itself fired with fired_at. A timer never
-// auto-answers, auto-approves, or mutates bead autonomy or guards.
+// auto-answers, auto-approves, or mutates task autonomy or guards.
 
 const (
 	// EventTimerDue is the inbox event emitted when a one-shot follow-up timer
@@ -58,7 +58,7 @@ const (
 type Timer struct {
 	V          int         `json:"v"`
 	ID         string      `json:"id"`
-	Bead       string      `json:"bead"`
+	Task       string      `json:"bead"` // compat: phase B (#434)
 	DueAt      time.Time   `json:"due_at"`
 	CreatedAt  time.Time   `json:"created_at"`
 	CreatedBy  string      `json:"created_by"`
@@ -69,7 +69,7 @@ type Timer struct {
 }
 
 type timerAddRequest struct {
-	Bead      string
+	Task      string
 	DueAt     time.Time
 	Reason    string
 	CreatedBy string
@@ -78,7 +78,7 @@ type timerAddRequest struct {
 
 type timerListFilter struct {
 	All  bool
-	Bead string
+	Task string
 }
 
 type timerTickEnv struct {
@@ -178,7 +178,7 @@ func readTimerFile(path, expectedID string) (Timer, error) {
 		rec.ID != expectedID ||
 		!validTimerID(rec.ID) ||
 		!validTimerStatus(rec.Status) ||
-		checkCoordBead("bead", rec.Bead) != nil ||
+		checkCoordTask(compatTaskKey, rec.Task) != nil ||
 		rec.DueAt.IsZero() ||
 		strings.TrimSpace(rec.Reason) == "" {
 		return Timer{}, fmt.Errorf("timer record %s is corrupt", path)
@@ -232,8 +232,8 @@ func sortTimers(ts []Timer) {
 }
 
 func addTimer(req timerAddRequest) (Timer, error) {
-	bead := strings.TrimSpace(req.Bead)
-	if err := checkCoordBead("bead", bead); err != nil {
+	task := strings.TrimSpace(req.Task)
+	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return Timer{}, err
 	}
 	reason, err := validateTimerReason(req.Reason)
@@ -299,7 +299,7 @@ func addTimer(req timerAddRequest) (Timer, error) {
 		rec = Timer{
 			V:         qmpVersion,
 			ID:        id,
-			Bead:      bead,
+			Task:      task,
 			DueAt:     req.DueAt.UTC(),
 			CreatedAt: now,
 			CreatedBy: createdBy,
@@ -315,9 +315,9 @@ func addTimer(req timerAddRequest) (Timer, error) {
 }
 
 func listTimers(filter timerListFilter) ([]Timer, error) {
-	filterBead := strings.TrimSpace(filter.Bead)
-	if filterBead != "" {
-		if err := checkCoordBead("bead", filterBead); err != nil {
+	filterTask := strings.TrimSpace(filter.Task)
+	if filterTask != "" {
+		if err := checkCoordTask(compatTaskKey, filterTask); err != nil {
 			return nil, err
 		}
 	}
@@ -337,7 +337,7 @@ func listTimers(filter timerListFilter) ([]Timer, error) {
 			if !filter.All && rec.Status != TimerStatusPending {
 				continue
 			}
-			if filterBead != "" && rec.Bead != filterBead {
+			if filterTask != "" && rec.Task != filterTask {
 				continue
 			}
 			out = append(out, rec)
@@ -380,7 +380,7 @@ func listTimers(filter timerListFilter) ([]Timer, error) {
 			if !filter.All && rec.Status != TimerStatusPending {
 				continue
 			}
-			if filterBead != "" && rec.Bead != filterBead {
+			if filterTask != "" && rec.Task != filterTask {
 				continue
 			}
 			out = append(out, rec)
@@ -394,7 +394,7 @@ func listTimers(filter timerListFilter) ([]Timer, error) {
 	return out, nil
 }
 
-func cancelTimer(id, ownBead string, now time.Time) (Timer, bool, error) {
+func cancelTimer(id, ownTask string, now time.Time) (Timer, bool, error) {
 	p, err := timerPath(id)
 	if err != nil {
 		return Timer{}, false, err
@@ -441,9 +441,9 @@ func cancelTimer(id, ownBead string, now time.Time) (Timer, bool, error) {
 		if rerr != nil {
 			return rerr
 		}
-		if ownBead != "" && rec.Bead != ownBead {
-			return qmpErr(qmpNotAuthorized, map[string]any{"timer": id, "bead": rec.Bead, "own_bead": ownBead},
-				"a worker may cancel a timer only for its own bead (%s), not for %s", ownBead, rec.Bead)
+		if ownTask != "" && rec.Task != ownTask {
+			return qmpErr(qmpNotAuthorized, map[string]any{"timer": id, compatTaskKey: rec.Task, compatScopeOwnTask: ownTask},
+				"a worker may cancel a timer only for its own task (%s), not for %s", ownTask, rec.Task)
 		}
 		switch rec.Status {
 		case TimerStatusCanceled:
@@ -477,12 +477,12 @@ func cancelTimer(id, ownBead string, now time.Time) (Timer, bool, error) {
 
 func formatTimerDueSummary(t Timer) string {
 	return fmt.Sprintf("timer %s due for %s (due %s): %s",
-		t.ID, t.Bead, t.DueAt.UTC().Format(time.RFC3339), plainText(t.Reason, 240))
+		t.ID, t.Task, t.DueAt.UTC().Format(time.RFC3339), plainText(t.Reason, 240))
 }
 
 // scanTimerInbox scans unread and archived inbox files to support both
 // crash-recovery deduplication (by timer ID in Clears.Key) and filename
-// collision avoidance when multiple timers for one bead fire on the same tick.
+// collision avoidance when multiple timers for one task fire on the same tick.
 func scanTimerInbox() (emitted map[string]time.Time, usedNames map[string]bool) {
 	emitted = map[string]time.Time{}
 	usedNames = map[string]bool{}
@@ -643,15 +643,15 @@ func fireDueTimers(env timerTickEnv) ([]Timer, error) {
 			}
 
 			eventAt := now
-			for usedNames[inboxEventFileName(Event{Bead: rec.Bead, Kind: EventTimerDue, At: eventAt})] {
+			for usedNames[inboxEventFileName(Event{Task: rec.Task, Kind: EventTimerDue, At: eventAt})] {
 				eventAt = eventAt.Add(-time.Nanosecond)
 			}
 			ev := Event{
-				Bead:    rec.Bead,
+				Task:    rec.Task,
 				Kind:    EventTimerDue,
 				Summary: formatTimerDueSummary(rec),
 				At:      eventAt,
-				Clears:  &InboxCondition{Kind: "manual", Bead: rec.Bead, Key: rec.ID},
+				Clears:  &InboxCondition{Kind: "manual", Task: rec.Task, Key: rec.ID},
 			}
 			if werr := emit(ev); werr != nil {
 				errs = append(errs, fmt.Errorf("timer %s inbox: %w", rec.ID, werr))
@@ -672,7 +672,7 @@ func fireDueTimers(env timerTickEnv) ([]Timer, error) {
 			if jerr := journal(journalRecord{
 				At:     now,
 				Kind:   journalTimer,
-				Bead:   rec.Bead,
+				Task:   rec.Task,
 				Class:  -1,
 				Action: "fired",
 				Pass:   true,
@@ -712,7 +712,7 @@ func timerTickHook(t Ticker, p tickPass) error {
 	})
 	if logf != nil {
 		for _, tm := range fired {
-			logf("timer %s fired for %s (due %s): %s", tm.ID, tm.Bead, tm.DueAt.UTC().Format(time.RFC3339), plainText(tm.Reason, 120))
+			logf("timer %s fired for %s (due %s): %s", tm.ID, tm.Task, tm.DueAt.UTC().Format(time.RFC3339), plainText(tm.Reason, 120))
 		}
 	}
 	return err

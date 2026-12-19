@@ -3,7 +3,7 @@
 
 Builds a scratch quartermaster binary inside a fresh 0700 temp directory and
 exercises a bounded optimization campaign end-to-end with zero live network,
-zero live LLM calls, and zero modifications to user configuration or beads:
+zero live LLM calls, and zero modifications to user configuration or tasks:
 
   1. Fail-closed dispatch gates (missing spend bound, over-cap maxIterations,
      held lock:bench-cpu mutex) and passing dispatch creating the worktree,
@@ -124,7 +124,7 @@ def main():
             json.dumps({"maxIterations": 6, "compactAtPercent": 70}, indent=2) + "\n"
         )
 
-        # 5. Fixture bead store + shims (bd, herdr, pi, gh, verifier).
+        # 5. Fixture task store + shims (bd, herdr, pi, gh, verifier).
         beads_file = root / "beads.json"
         beads_file.write_text(json.dumps({
             "trial-ar": {
@@ -137,7 +137,7 @@ def main():
             },
             "trial-ar-2": {
                 "id": "trial-ar-2",
-                "title": "Second concurrent autoresearch bead",
+                "title": "Second concurrent autoresearch task",
                 "status": "open",
                 "labels": ["role:autoresearch"],
                 "description": "## Acceptance\n- Serialized behind lock:bench-cpu.\n",

@@ -788,8 +788,8 @@ func (rt *pgRuntime) readEventSnapshotMatching(ctx context.Context, minSeq int64
 		conds []string
 		args  []any
 	)
-	if f.Bead != "" {
-		args = append(args, f.Bead)
+	if f.Task != "" {
+		args = append(args, f.Task)
 		conds = append(conds, fmt.Sprintf("payload->'subject'->>'bead' = $%d", len(args)+1))
 	}
 	if len(f.Kinds) > 0 {
@@ -1060,23 +1060,23 @@ func (rt *pgRuntime) writeDelegationAtReservedID(ctx context.Context, spec Deleg
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	var existingGoal, existingBy string
-	var existingBead *string
+	var existingTask *string
 	var existingCreated time.Time
 	err = tx.QueryRow(ctx, `SELECT goal, task_id, created_by, created_at FROM qm_core.delegations WHERE id = $1 FOR UPDATE`, spec.ID).
-		Scan(&existingGoal, &existingBead, &existingBy, &existingCreated)
+		Scan(&existingGoal, &existingTask, &existingBy, &existingCreated)
 	if err == nil {
 		eb := ""
-		if existingBead != nil {
-			eb = *existingBead
+		if existingTask != nil {
+			eb = *existingTask
 		}
-		wantBead := ""
-		if spec.Bead != "" {
+		wantTask := ""
+		if spec.Task != "" {
 			var resolved *string
-			if rerr := tx.QueryRow(ctx, `SELECT t.id FROM qm_core.tasks t WHERE t.id = $1`, spec.Bead).Scan(&resolved); rerr == nil && resolved != nil {
-				wantBead = *resolved
+			if rerr := tx.QueryRow(ctx, `SELECT t.id FROM qm_core.tasks t WHERE t.id = $1`, spec.Task).Scan(&resolved); rerr == nil && resolved != nil {
+				wantTask = *resolved
 			}
 		}
-		if existingGoal == spec.Goal && (eb == spec.Bead || eb == wantBead) && existingBy == spec.CreatedBy &&
+		if existingGoal == spec.Goal && (eb == spec.Task || eb == wantTask) && existingBy == spec.CreatedBy &&
 			existingCreated.UTC().Truncate(time.Microsecond).Equal(spec.CreatedAt) {
 			_ = tx.Commit(ctx)
 			d, gerr := rt.runs.GetDelegation(ctx, spec.ID)
@@ -1099,7 +1099,7 @@ func (rt *pgRuntime) writeDelegationAtReservedID(ctx context.Context, spec Deleg
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO qm_core.delegations (id, client_key, goal, task_id, created_by, state, created_at, updated_at, deadline)
 		VALUES ($1, $2, $3, (SELECT t.id FROM qm_core.tasks t WHERE t.id = NULLIF($4, '')), $5, 'queued', $6, $6, $7)`,
-		spec.ID, keyPtr, spec.Goal, spec.Bead, spec.CreatedBy, spec.CreatedAt, spec.Deadline); err != nil {
+		spec.ID, keyPtr, spec.Goal, spec.Task, spec.CreatedBy, spec.CreatedAt, spec.Deadline); err != nil {
 		return Delegation{}, false, err
 	}
 	ev := DelegationEvent{At: spec.CreatedAt, State: DelegationQueued, By: spec.CreatedBy}
@@ -1166,14 +1166,14 @@ func (rt *pgRuntime) writeQueuedJobWithSpec(ctx context.Context, spec JobSpec, o
 		spec.ID, spec.Key, spec.Request.Verb, spec.Request.Target, reqRaw, spec.CreatedAt); err != nil {
 		return JobView{}, false, err
 	}
-	bead := ""
-	if beadName.MatchString(spec.Request.Target) {
-		bead = spec.Request.Target
+	task := ""
+	if taskName.MatchString(spec.Request.Target) {
+		task = spec.Request.Target
 	}
 	queuedEv := jobEvent{
 		At:          spec.CreatedAt,
 		Kind:        jobEventQueued,
-		Bead:        bead,
+		Task:        task,
 		Class:       -1,
 		Level:       -1,
 		EffectiveBy: spec.Request.By,
@@ -1293,7 +1293,7 @@ func (rt *pgRuntime) deskEventExists(ctx context.Context, cursor string, at time
 	return false, rows.Err()
 }
 
-func (rt *pgRuntime) listCardBeads(ctx context.Context) ([]string, error) {
+func (rt *pgRuntime) listCardTasks(ctx context.Context) ([]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1317,7 +1317,7 @@ func (rt *pgRuntime) listCardBeads(ctx context.Context) ([]string, error) {
 	return ids, rows.Err()
 }
 
-func (rt *pgRuntime) listLatestSignals(ctx context.Context, bead string) ([]signalRecord, error) {
+func (rt *pgRuntime) listLatestSignals(ctx context.Context, task string) ([]signalRecord, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1325,13 +1325,13 @@ func (rt *pgRuntime) listLatestSignals(ctx context.Context, bead string) ([]sign
 		rows pgx.Rows
 		err  error
 	)
-	if bead != "" {
+	if task != "" {
 		rows, err = rt.appDB.Pool().Query(ctx, `
 			SELECT DISTINCT ON (task_id, name)
 				signal_id, task_id, name, seq, value, source, by_json, evidence_json, note, created_at
 			FROM qm_core.signals
 			WHERE task_id = $1
-			ORDER BY task_id, name, id DESC`, bead)
+			ORDER BY task_id, name, id DESC`, task)
 	} else {
 		rows, err = rt.appDB.Pool().Query(ctx, `
 			SELECT DISTINCT ON (task_id, name)
@@ -1351,7 +1351,7 @@ func (rt *pgRuntime) listLatestSignals(ctx context.Context, bead string) ([]sign
 			at     time.Time
 		)
 		r.V = qmpVersion
-		if err := rows.Scan(&r.ID, &r.Bead, &r.Name, &r.Seq, &r.Value, &r.Source, &by, &ev, &r.Note, &at); err != nil {
+		if err := rows.Scan(&r.ID, &r.Task, &r.Name, &r.Seq, &r.Value, &r.Source, &by, &ev, &r.Note, &at); err != nil {
 			return nil, err
 		}
 		r.At = at.UTC()
@@ -1443,10 +1443,10 @@ func (rt *pgRuntime) inboxEventExists(ctx context.Context, cursor string, at tim
 	wantMicro := at.UTC().Truncate(time.Microsecond)
 	for rows.Next() {
 		var (
-			id, bead, kind string
+			id, task, kind string
 			createdAt      time.Time
 		)
-		if err := rows.Scan(&id, &bead, &kind, &createdAt); err != nil {
+		if err := rows.Scan(&id, &task, &kind, &createdAt); err != nil {
 			return false, err
 		}
 		if !strings.HasPrefix(id, wantPrefix) || !strings.HasSuffix(id, "-"+kind+".json") {
@@ -1455,7 +1455,7 @@ func (rt *pgRuntime) inboxEventExists(ctx context.Context, cursor string, at tim
 		if !createdAt.UTC().Truncate(time.Microsecond).Equal(wantMicro) {
 			continue
 		}
-		if bead == "" || id == fmt.Sprintf("%d-%s-%s.json", at.UnixNano(), agentName(bead), kind) {
+		if task == "" || id == fmt.Sprintf("%d-%s-%s.json", at.UnixNano(), agentName(task), kind) {
 			return true, nil
 		}
 	}
@@ -1489,7 +1489,7 @@ func (rt *pgRuntime) readDelegationSpec(ctx context.Context, id string) (Delegat
 	var (
 		spec     DelegationSpec
 		key      string
-		bead     string
+		task     string
 		created  time.Time
 		deadline *time.Time
 	)
@@ -1498,7 +1498,7 @@ func (rt *pgRuntime) readDelegationSpec(ctx context.Context, id string) (Delegat
 		SELECT id, COALESCE(client_key, ''), goal, COALESCE(task_id, ''), created_by, created_at, deadline
 		FROM qm_core.delegations
 		WHERE id = $1`, id).
-		Scan(&spec.ID, &key, &spec.Goal, &bead, &spec.CreatedBy, &created, &deadline)
+		Scan(&spec.ID, &key, &spec.Goal, &task, &spec.CreatedBy, &created, &deadline)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DelegationSpec{}, false, nil
 	}
@@ -1506,7 +1506,7 @@ func (rt *pgRuntime) readDelegationSpec(ctx context.Context, id string) (Delegat
 		return DelegationSpec{}, false, err
 	}
 	spec.Key = key
-	spec.Bead = bead
+	spec.Task = task
 	spec.CreatedAt = created.UTC()
 	if deadline != nil {
 		d := deadline.UTC()
@@ -1538,15 +1538,15 @@ func (rt *pgRuntime) readDelegationSpecAndEvents(ctx context.Context, id string)
 		var (
 			ev     DelegationEvent
 			at     time.Time
-			beads  []string
+			tasks  []string
 			resRaw []byte
 		)
-		if err := rows.Scan(&at, &ev.State, &ev.Canceled, &ev.Notified, &ev.Amended, &ev.Summary, &beads, &ev.Error, &ev.By, &resRaw); err != nil {
+		if err := rows.Scan(&at, &ev.State, &ev.Canceled, &ev.Notified, &ev.Amended, &ev.Summary, &tasks, &ev.Error, &ev.By, &resRaw); err != nil {
 			return DelegationSpec{}, nil, false, err
 		}
 		ev.At = at.UTC()
-		if len(beads) > 0 {
-			ev.Beads = beads
+		if len(tasks) > 0 {
+			ev.Tasks = tasks
 		}
 		if len(resRaw) > 0 {
 			var res RunResult

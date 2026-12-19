@@ -18,12 +18,12 @@ import (
 func taskUpdatesFixture(now time.Time) (*cachedInboxBase, notifyFeedFile) {
 	at := now.Add(-time.Minute)
 	b := &cachedInboxBase{}
-	b.beads = []Bead{{ID: "demo-check", Status: StatusInProgress}, {ID: "demo-choice", Status: StatusNeedsMe}, {ID: "demo-finish", Status: StatusClosed, ClosedAt: at}, {ID: "demo-noise", Status: StatusInProgress, UpdatedAt: now}, {ID: "demo-old", Status: StatusClosed, ClosedAt: now.Add(-25 * time.Hour)}, {ID: "../private", Status: StatusNeedsMe}}
-	b.snap.Fleet = []inboxFleetThread{{Bead: "demo-check", Milestones: []inboxRowMilestone{{Phase: "verified", At: at.Format(time.RFC3339Nano), Summary: "not for display"}, {Phase: "heartbeat", At: now.Format(time.RFC3339Nano)}}}}
+	b.tasks = []Task{{ID: "demo-check", Status: StatusInProgress}, {ID: "demo-choice", Status: StatusNeedsMe}, {ID: "demo-finish", Status: StatusClosed, ClosedAt: at}, {ID: "demo-noise", Status: StatusInProgress, UpdatedAt: now}, {ID: "demo-old", Status: StatusClosed, ClosedAt: now.Add(-25 * time.Hour)}, {ID: "../private", Status: StatusNeedsMe}}
+	b.snap.Fleet = []inboxFleetThread{{Task: "demo-check", Milestones: []inboxRowMilestone{{Phase: "verified", At: at.Format(time.RFC3339Nano), Summary: "not for display"}, {Phase: "heartbeat", At: now.Format(time.RFC3339Nano)}}}}
 	f := notifyFeedFile{}
 	for _, it := range [][2]string{{"demo-finish", "needs_me"}, {"demo-check", "pr_green"}, {"demo-choice", "needs_me"}, {"hidden-task", "blocked"}, {"../private", "needs_me"}, {"demo-noise", "inbox_runner"}, {"demo-noise", "token"}, {"demo-noise", "wake"}, {"demo-choice", "needs_me"}} {
 		f.LatestSeq++
-		f.Events = append(f.Events, NotifyFeedEvent{Seq: f.LatestSeq, NotifyEnvelope: NotifyEnvelope{At: at.Format(time.RFC3339Nano), Event: it[1], Title: "private title", Body: "private prompt", Items: []NotifyItem{{Bead: it[0], Reason: it[1], Summary: "private summary"}}}})
+		f.Events = append(f.Events, NotifyFeedEvent{Seq: f.LatestSeq, NotifyEnvelope: NotifyEnvelope{At: at.Format(time.RFC3339Nano), Event: it[1], Title: "private title", Body: "private prompt", Items: []NotifyItem{{Task: it[0], Reason: it[1], Summary: "private summary"}}}})
 	}
 	return b, f
 }
@@ -65,7 +65,7 @@ func TestTaskUpdatesProjectVisibleFactsOnly(t *testing.T) {
 	}
 	for i := range 60 {
 		id := fmt.Sprintf("sample-%d", i)
-		b.beads = append(b.beads, Bead{ID: id, Status: StatusClosed, ClosedAt: now})
+		b.tasks = append(b.tasks, Task{ID: id, Status: StatusClosed, ClosedAt: now})
 	}
 	bounded := projectTaskUpdates(b, f, now)
 	if !bounded.Limited || len(bounded.Updates) != taskUpdateLaneLimit+1 {
@@ -108,7 +108,7 @@ func TestTaskUpdatesPrivateDelivery(t *testing.T) {
 	// No enabled sink; existing episodes must not replay when later enabled.
 	off := cfg
 	off.Notify.Enabled = boolPtr(false)
-	old := Thread{Bead: Bead{ID: "demo-old", Status: StatusBlocked}}
+	old := Thread{Task: Task{ID: "demo-old", Status: StatusBlocked}}
 	tick(off, []Thread{old}, nil)
 	if privateDesktopStatus(off.Notify) != "off" || calls != 0 {
 		t.Fatal("disabled sink sent")
@@ -116,19 +116,19 @@ func TestTaskUpdatesPrivateDelivery(t *testing.T) {
 	if err := runNotifyTest(context.Background(), off, notifyEnv{}, privateDesktopSinkName, &bytes.Buffer{}, true); err == nil || calls != 0 {
 		t.Fatal("paused diagnostic dispatched")
 	}
-	ms := []desktopMilestone{{Key: "sample-merge", Reason: "pr_merged", Bead: "demo-check", Summary: "private milestone"}}
+	ms := []desktopMilestone{{Key: "sample-merge", Reason: "pr_merged", Task: "demo-check", Summary: "private milestone"}}
 	tick(cfg, []Thread{old}, ms)
 	if calls != 0 || privateDesktopStatus(cfg.Notify) != "configured" {
 		t.Fatal("routine or replayed toast")
 	}
-	threads := []Thread{old, {Bead: Bead{ID: "demo-choice", Title: "private title", Notes: "QUESTION: private prompt", Status: StatusNeedsMe}}, {Bead: Bead{ID: "demo-blocked", Status: StatusBlocked}}}
+	threads := []Thread{old, {Task: Task{ID: "demo-choice", Title: "private title", Notes: "QUESTION: private prompt", Status: StatusNeedsMe}}, {Task: Task{ID: "demo-blocked", Status: StatusBlocked}}}
 	tick(cfg, threads, ms)
 	tick(cfg, threads, ms)
 	if calls != 1 || privateDesktopStatus(cfg.Notify) != "submitted" {
 		t.Fatal("missing or duplicate attention batch", calls)
 	}
 	deny = true
-	threads = append(threads, Thread{Bead: Bead{ID: "demo-other", Status: StatusBlocked}})
+	threads = append(threads, Thread{Task: Task{ID: "demo-other", Status: StatusBlocked}})
 	tick(cfg, threads, nil)
 	tick(cfg, threads, nil)
 	if calls != 2 || privateDesktopStatus(cfg.Notify) != "unconfirmed" {
@@ -140,15 +140,15 @@ func TestTaskUpdatesPostgresFeed(t *testing.T) {
 	env := newStorePGTestEnv(t)
 	id := env.create(t, "Synthetic task")
 	now := time.Now().UTC()
-	if err := appendNotifyFeedEvents([]NotifyEnvelope{{Event: "pr_green", At: now.Format(time.RFC3339Nano), Title: "private title", Items: []NotifyItem{{Bead: id, Reason: "pr_green", Summary: "private prompt"}, {Bead: "invisible", Reason: "blocked"}}}}); err != nil {
+	if err := appendNotifyFeedEvents([]NotifyEnvelope{{Event: "pr_green", At: now.Format(time.RFC3339Nano), Title: "private title", Items: []NotifyItem{{Task: id, Reason: "pr_green", Summary: "private prompt"}, {Task: "invisible", Reason: "blocked"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	base := &cachedInboxBase{beads: []Bead{{ID: id, Status: StatusInProgress}}, cards: newInboxCardReader(context.Background())}
+	base := &cachedInboxBase{tasks: []Task{{ID: id, Status: StatusInProgress}}, cards: newInboxCardReader(context.Background())}
 	f, err := taskUpdatesFeed(context.Background(), base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Events) != 1 || len(f.Events[0].Items) != 1 || f.Events[0].Items[0].Bead != id || f.Events[0].Items[0].Summary != "" || f.Events[0].Title != "" {
+	if len(f.Events) != 1 || len(f.Events[0].Items) != 1 || f.Events[0].Items[0].Task != id || f.Events[0].Items[0].Summary != "" || f.Events[0].Title != "" {
 		t.Fatalf("unexpected PG headers: %+v", f)
 	}
 	got := projectTaskUpdates(base, f, now)

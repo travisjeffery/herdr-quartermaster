@@ -386,7 +386,7 @@ func TestRPCDispatchExplicitRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit --backend pi-rpc with role:browser bead label fails closed", func(t *testing.T) {
+	t.Run("explicit --backend pi-rpc with role:browser task label fails closed", func(t *testing.T) {
 		t.Setenv("FAKE_BEAD", `[{"id":"rpc-r2","title":"Browser label task","status":"open","labels":["next","role:browser"]}]`)
 		if _, err := dispatch(cfg, newHerdr(), "rpc-r2", DispatchOpts{Backend: rpcBackend}); err == nil || !strings.Contains(err.Error(), `role "browser" sets agent "claude", but pi-rpc requires pi`) {
 			t.Fatalf("err = %v, want non-pi role refusal", err)

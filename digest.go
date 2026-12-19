@@ -15,7 +15,7 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// Section is where a bead sits in the digest. The order is the digest's order:
+// Section is where a task sits in the digest. The order is the digest's order:
 // what needs the user first, the backlog last.
 type Section int
 
@@ -43,17 +43,17 @@ var sectionNames = map[Section]string{
 
 func (s Section) String() string { return sectionNames[s] }
 
-// How long a bead may go without an update before the digest calls it stale.
+// How long a task may go without an update before the digest calls it stale.
 const (
 	staleNeedsYou   = 4 * time.Hour
 	staleInProgress = 24 * time.Hour
 	staleBlocked    = 7 * 24 * time.Hour
 )
 
-// backlogTop is how many backlog beads the digest lists; the rest are a count.
+// backlogTop is how many backlog tasks the digest lists; the rest are a count.
 const backlogTop = 5
 
-// notedPRCap caps the PRs looked up per bead: the latest ones its notes link.
+// notedPRCap caps the PRs looked up per task: the latest ones its notes link.
 const notedPRCap = 5
 
 // DigestPR is a PR as the digest needs it: one GraphQL query answers all of
@@ -71,14 +71,14 @@ type DigestPR struct {
 	Checks         string    `json:"checks,omitempty"` // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED or ""
 }
 
-// DigestItem is one bead's line in the digest.
+// DigestItem is one task's line in the digest.
 type DigestItem struct {
 	State        ThreadState
-	Bead         Bead
+	Task         Task
 	Section      Section
 	PR           *DigestPR
 	OpenPRs      int
-	Blockers     []string // non-closed beads blocking this one, "id (status)"
+	Blockers     []string // non-closed tasks blocking this one, "id (status)"
 	Agent        string   // its herdr agent's status, "" without one
 	Linear       string
 	Stale        bool
@@ -111,17 +111,17 @@ type Digest struct {
 	HeldChanges []string
 }
 
-// digestState is what the digest remembers between runs: each bead's section,
+// digestState is what the digest remembers between runs: each task's section,
 // to tell what moved, and each PR, to tell what went green, got approved or
 // merged. A merged PR never changes again, so it is not looked up again.
 type digestState struct {
 	At    time.Time           `json:"at"`
-	Beads map[string]Section  `json:"beads"`
+	Tasks map[string]Section  `json:"beads"` // compat: phase B (#434)
 	PRs   map[string]DigestPR `json:"prs"`
-	// Auto is how many AUTO: notes each open bead had, to tell which steps
+	// Auto is how many AUTO: notes each open task had, to tell which steps
 	// its worker took without the operator since.
 	Auto map[string]int `json:"auto,omitempty"`
-	// PreSurfaceCleared tracks still-open beads cleared by pre-surface live
+	// PreSurfaceCleared tracks still-open tasks cleared by pre-surface live
 	// re-check so subsequent digests do not re-emit "needs you:" changes while
 	// still re-alerting if a real human wait later appears.
 	PreSurfaceCleared map[string]bool `json:"presurface_cleared,omitempty"`
@@ -171,11 +171,11 @@ type digestInputs struct {
 	ticker  TickerState
 	snoozes SnoozeState
 	cfg     Config
-	open    []Bead // every bead that isn't closed
-	closed  []Bead // beads closed since the last digest
+	open    []Task // every task that isn't closed
+	closed  []Task // tasks closed since the last digest
 	agents  map[string]Agent
 	prs     map[string]DigestPR // by URL
-	branch  map[string]string   // bead id → the PR URL the ticker found on its branch
+	branch  map[string]string   // task id → the PR URL the ticker found on its branch
 
 	asked, queries int // PRs looked up on GitHub, and the GraphQL queries that took
 }
@@ -183,13 +183,13 @@ type digestInputs struct {
 // digestEnv is the outside world, so a test can build a digest from fixtures.
 type digestEnv struct {
 	cfg       Config
-	open      func() ([]Bead, error)
-	closed    func(since time.Time) ([]Bead, error)
+	open      func() ([]Task, error)
+	closed    func(since time.Time) ([]Task, error)
 	agents    func() ([]Agent, error)
 	ticker    func() TickerState
 	snoozes   func() SnoozeState
 	lookup    func(urls []string) (map[string]DigestPR, int, error)
-	show      func(id string) (Bead, error)
+	show      func(id string) (Task, error)
 	lookupRun func(repo, id string) (Run, error)
 }
 
@@ -197,21 +197,21 @@ func liveDigestEnv(cfg Config) digestEnv {
 	gh := GH{repo: cfg.Repo}
 	return digestEnv{
 		cfg:  cfg,
-		open: func() ([]Bead, error) { return Beads{}.list() },
-		closed: func(since time.Time) ([]Bead, error) {
-			return Beads{}.list("--status", StatusClosed, "--closed-after", since.UTC().Format(time.RFC3339))
+		open: func() ([]Task, error) { return Tasks{}.list() },
+		closed: func(since time.Time) ([]Task, error) {
+			return Tasks{}.list("--status", StatusClosed, "--closed-after", since.UTC().Format(time.RFC3339))
 		},
 		agents:    newHerdr().on(cfg.coordSocket()).Agents,
 		ticker:    loadState,
 		snoozes:   loadSnoozeState,
 		lookup:    gh.DigestPRs,
-		show:      Beads{}.Show,
+		show:      Tasks{}.Show,
 		lookupRun: gh.RunView,
 	}
 }
 
-// gatherDigest reads beads, agents and the ticker's state at once, then asks
-// GitHub about the PRs that active beads link and that aren't already known to
+// gatherDigest reads tasks, agents and the ticker's state at once, then asks
+// GitHub about the PRs that active tasks link and that aren't already known to
 // have merged or closed.
 func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, error) {
 	var in digestInputs
@@ -237,7 +237,7 @@ func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, erro
 		return in, nil, openErr
 	}
 	if closedErr != nil {
-		warnings = append(warnings, "closed beads: "+closedErr.Error())
+		warnings = append(warnings, "closed tasks: "+closedErr.Error())
 	}
 	if agentErr != nil {
 		warnings = append(warnings, "herdr agents: "+agentErr.Error())
@@ -284,9 +284,9 @@ func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, erro
 	return in, warnings, nil
 }
 
-// beadPRURLs are the PRs a bead may be delivered through, best guess first:
+// taskPRURLs are the PRs a task may be delivered through, best guess first:
 // the one on its branch, then the ones its notes link, latest first.
-func beadPRURLs(b Bead, branch map[string]string) []string {
+func taskPRURLs(b Task, branch map[string]string) []string {
 	var out []string
 	if u := branch[b.ID]; u != "" {
 		out = append(out, u)
@@ -298,13 +298,13 @@ func beadPRURLs(b Bead, branch map[string]string) []string {
 	return dedupe(out)
 }
 
-// digestPRURLs are the PRs worth asking GitHub about: only an active bead's
+// digestPRURLs are the PRs worth asking GitHub about: only an active task's
 // PR changes which section it is in.
-func digestPRURLs(beads []Bead, branch map[string]string) []string {
+func digestPRURLs(tasks []Task, branch map[string]string) []string {
 	var out []string
-	for _, b := range beads {
+	for _, b := range tasks {
 		if b.Status == StatusInProgress || b.Status == StatusNeedsMe || b.Status == StatusBlocked {
-			out = append(out, beadPRURLs(b, branch)...)
+			out = append(out, taskPRURLs(b, branch)...)
 		}
 	}
 	return dedupe(out)
@@ -388,7 +388,7 @@ func sectionFor(s ThreadState) Section {
 	}
 }
 
-// buildDigest sorts every open bead into its section and notes what changed
+// buildDigest sorts every open task into its section and notes what changed
 // since prev. It returns the state to remember for the next run.
 func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.Time) (Digest, digestState) {
 	cfg := in.cfg
@@ -400,12 +400,12 @@ func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.
 
 func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time) (Digest, digestState) {
 	d := Digest{At: now, Sections: map[Section][]DigestItem{}, Total: len(in.open)}
-	byID := map[string]Bead{}
+	byID := map[string]Task{}
 	for _, b := range in.open {
 		byID[b.ID] = b
 	}
 	children := openChildCounts(in.open)
-	next := digestState{At: now, Beads: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
+	next := digestState{At: now, Tasks: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
 	prOwner := map[string]string{}
 	for _, b := range in.open {
 		var blockers []string
@@ -417,7 +417,7 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 		th := threadFor(in.cfg, in.ticker, b, in.agents)
 		th.Blockers = blockers
 		th.OpenChildren = children[b.ID]
-		urls := beadPRURLs(b, in.branch)
+		urls := taskPRURLs(b, in.branch)
 		// References to another thread's selected branch are not delivery.
 		urls = slices.DeleteFunc(urls, func(u string) bool {
 			for id, branch := range in.branch {
@@ -461,12 +461,12 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 		th = th.derive()
 		state := th.derived()
 		s := sectionFor(state)
-		next.Beads[b.ID] = s
+		next.Tasks[b.ID] = s
 		if n := len(autoNotes(b.Notes)); n > 0 {
 			next.Auto[b.ID] = n
 		}
 		item := DigestItem{
-			State: state, Bead: b, Section: s, PR: pr, OpenPRs: open, Blockers: blockers, Agent: state.Agent,
+			State: state, Task: b, Section: s, PR: pr, OpenPRs: open, Blockers: blockers, Agent: state.Agent,
 			Linear: cfg.linearKey(b), Stale: state.stale(now),
 		}
 		if s == SecNeedsYou {
@@ -484,7 +484,7 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 			if s == SecNeedsYou && items[i].Parked != items[j].Parked {
 				return !items[i].Parked
 			}
-			a, b := items[i].Bead, items[j].Bead
+			a, b := items[i].Task, items[j].Task
 			if a.Priority != b.Priority {
 				return a.Priority < b.Priority
 			}
@@ -504,16 +504,16 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 // a worker took without the operator is in front of them once. Notes have no
 // timestamps: what is new is what lies past the last count. The first digest
 // has nothing to compare with, so it reports nothing.
-func autoChanges(prev digestState, beads []Bead) []autoStep {
+func autoChanges(prev digestState, tasks []Task) []autoStep {
 	if prev.At.IsZero() {
 		return nil
 	}
 	var out []autoStep
-	for _, b := range beads {
+	for _, b := range tasks {
 		notes := autoNotes(b.Notes)
 		if seen := prev.Auto[b.ID]; seen < len(notes) {
 			for _, n := range notes[seen:] {
-				out = append(out, autoStep{Bead: b.ID, Note: n})
+				out = append(out, autoStep{Task: b.ID, Note: n})
 			}
 		}
 	}
@@ -545,11 +545,11 @@ func digestChangeLines(items []digestChange) []string {
 	return out
 }
 
-func digestChanges(prev, next digestState, byID map[string]Bead, prOwner map[string]string, closed []Bead) []string {
+func digestChanges(prev, next digestState, byID map[string]Task, prOwner map[string]string, closed []Task) []string {
 	return digestChangeLines(digestChangeItems(prev, next, byID, prOwner, closed))
 }
 
-func digestChangeItems(prev, next digestState, byID map[string]Bead, prOwner map[string]string, closed []Bead) []digestChange {
+func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map[string]string, closed []Task) []digestChange {
 	if prev.At.IsZero() {
 		return nil
 	}
@@ -559,15 +559,15 @@ func digestChangeItems(prev, next digestState, byID map[string]Bead, prOwner map
 	}
 	label := func(id string) string { return fmt.Sprintf("%s %s", id, shortTitle(byID[id].Title, 60)) }
 	ids := slices.Sorted(func(yield func(string) bool) {
-		for id := range next.Beads {
+		for id := range next.Tasks {
 			if !yield(id) {
 				return
 			}
 		}
 	})
 	for _, id := range ids {
-		s, was := next.Beads[id], prev.Beads[id]
-		_, seen := prev.Beads[id]
+		s, was := next.Tasks[id], prev.Tasks[id]
+		_, seen := prev.Tasks[id]
 		switch {
 		case s == SecNeedsYou && (!seen || was != SecNeedsYou):
 			add("needs_you", id, "needs you", label(id))
@@ -660,9 +660,9 @@ func prLine(pr *DigestPR, open int) string {
 	return strings.Join(parts, " · ")
 }
 
-// itemLine is a bead's first line: id, priority, title, assignee, age, Linear key.
+// itemLine is a task's first line: id, priority, title, assignee, age, Linear key.
 func itemLine(it DigestItem, now time.Time) string {
-	b := it.Bead
+	b := it.Task
 	parts := []string{fmt.Sprintf("**%s** P%d %s", b.ID, b.Priority, shortTitle(b.Title, 90))}
 	if b.Assignee != "" {
 		parts = append(parts, "@"+b.Assignee)
@@ -681,9 +681,9 @@ func itemLine(it DigestItem, now time.Time) string {
 	return strings.Join(parts, " · ")
 }
 
-// itemDetail is the second line: why the bead is where it is.
+// itemDetail is the second line: why the task is where it is.
 func itemDetail(it DigestItem) string {
-	b := it.Bead
+	b := it.Task
 	var parts []string
 	switch it.State.Kind {
 	case ThreadWaiting:
@@ -802,7 +802,7 @@ func (d Digest) quiet() string {
 
 func renderDigest(d Digest) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "# Beads digest: %s\n\n%s (%d open)\n\n%s\n", d.At.Format("2006-01-02 15:04 MST"), d.headline(), d.Total, d.quiet())
+	fmt.Fprintf(&s, "# Tasks digest: %s\n\n%s (%d open)\n\n%s\n", d.At.Format("2006-01-02 15:04 MST"), d.headline(), d.Total, d.quiet())
 	for _, w := range d.Warnings {
 		fmt.Fprintf(&s, "\n> WARNING: %s\n", w)
 	}
@@ -863,7 +863,7 @@ type digestSummaryJSON struct {
 }
 
 type digestItemJSON struct {
-	Bead         string     `json:"bead"`
+	Task         string     `json:"bead"` // compat: phase B (#434)
 	Title        string     `json:"title"`
 	Status       string     `json:"status"`
 	Priority     int        `json:"priority"`
@@ -930,7 +930,7 @@ func writeDigestPreSurfaceResolved(s *strings.Builder, notes []PreSurfaceNote) {
 	}
 	fmt.Fprintf(s, "\n## Cleared on live re-check (%d)\n\n", len(notes))
 	for _, n := range notes {
-		label := n.Bead
+		label := n.Task
 		if label == "" {
 			label = n.ItemID
 		}
@@ -965,7 +965,7 @@ func writeDigestNeedsYou(s *strings.Builder, d Digest, writeItem func(DigestItem
 			if wait == "" {
 				wait = fmt.Sprintf("still waiting, day %d", max(1, it.DayCount))
 			}
-			fmt.Fprintf(s, "- **%s** P%d %s · %s\n", it.Bead.ID, it.Bead.Priority, shortTitle(it.Bead.Title, 90), wait)
+			fmt.Fprintf(s, "- **%s** P%d %s · %s\n", it.Task.ID, it.Task.Priority, shortTitle(it.Task.Title, 90), wait)
 		}
 	}
 	if len(parked) > 0 {
@@ -988,12 +988,12 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 				snoozed = &u
 			}
 			out = append(out, digestItemJSON{
-				Bead:         it.Bead.ID,
-				Title:        it.Bead.Title,
-				Status:       it.Bead.Status,
-				Priority:     it.Bead.Priority,
-				Assignee:     it.Bead.Assignee,
-				UpdatedAt:    it.Bead.UpdatedAt,
+				Task:         it.Task.ID,
+				Title:        it.Task.Title,
+				Status:       it.Task.Status,
+				Priority:     it.Task.Priority,
+				Assignee:     it.Task.Assignee,
+				UpdatedAt:    it.Task.UpdatedAt,
 				Agent:        it.Agent,
 				Linear:       it.Linear,
 				Stale:        it.Stale,
@@ -1062,7 +1062,7 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 // and the top of active needs-you (with a summary count for parked items).
 // top caps both lists.
 func (d Digest) summary(top int) (string, string) {
-	title := "Beads: " + d.headline()
+	title := "Tasks: " + d.headline()
 	body := []string{d.quiet()}
 	for i, c := range d.Changes {
 		if i == top {
@@ -1083,9 +1083,9 @@ func (d Digest) summary(top int) (string, string) {
 				body = append(body, fmt.Sprintf("…and %d more", len(prominent)-top))
 				break
 			}
-			line := fmt.Sprintf("%s P%d %s", it.Bead.ID, it.Bead.Priority, shortTitle(it.Bead.Title, 70))
+			line := fmt.Sprintf("%s P%d %s", it.Task.ID, it.Task.Priority, shortTitle(it.Task.Title, 70))
 			if it.Stale {
-				line += " (stale " + ago(it.Bead.UpdatedAt, d.At) + ")"
+				line += " (stale " + ago(it.Task.UpdatedAt, d.At) + ")"
 			}
 			body = append(body, line)
 		}
@@ -1101,7 +1101,7 @@ func (d Digest) summary(top int) (string, string) {
 			if wait == "" {
 				wait = fmt.Sprintf("still waiting, day %d", max(1, it.DayCount))
 			}
-			body = append(body, fmt.Sprintf("%s P%d %s (%s)", it.Bead.ID, it.Bead.Priority, shortTitle(it.Bead.Title, 70), wait))
+			body = append(body, fmt.Sprintf("%s P%d %s (%s)", it.Task.ID, it.Task.Priority, shortTitle(it.Task.Title, 70), wait))
 		}
 	}
 	if len(parked) > 0 {

@@ -179,8 +179,8 @@ func (h boardHealth) stripLines() (main, detail string) {
 
 func stalledDelegationLabel(sd stalledDelegation) string {
 	label := sd.Delegation.ID
-	if sd.Delegation.Bead != "" {
-		label += " (" + sd.Delegation.Bead + ")"
+	if sd.Delegation.Task != "" {
+		label += " (" + sd.Delegation.Task + ")"
 	}
 	return label + " " + oneLine(sd.Reason)
 }
@@ -513,8 +513,8 @@ func flipStalledDelegations(stalled []stalledDelegation, now time.Time, logf fun
 			logf("delegation %s parked: %s", d.ID, sd.Reason)
 		}
 		out = append(out, desktopMilestone{
-			Key:     desktopMilestoneKey(desktopReasonDelegationStalled, flipped.Bead, flipped.ID+"@"+flipped.UpdatedAt.UTC().Format(time.RFC3339Nano)),
-			Bead:    flipped.Bead,
+			Key:     desktopMilestoneKey(desktopReasonDelegationStalled, flipped.Task, flipped.ID+"@"+flipped.UpdatedAt.UTC().Format(time.RFC3339Nano)),
+			Task:    flipped.Task,
 			Reason:  desktopReasonDelegationStalled,
 			Summary: delegationStalledSummary(flipped, sd.Reason),
 		})
@@ -524,8 +524,8 @@ func flipStalledDelegations(stalled []stalledDelegation, now time.Time, logf fun
 
 func delegationStalledSummary(d Delegation, reason string) string {
 	text := fmt.Sprintf("delegation %s parked: %s", d.ID, reason)
-	if d.Bead != "" {
-		text = fmt.Sprintf("%s: delegation %s parked: %s", d.Bead, d.ID, reason)
+	if d.Task != "" {
+		text = fmt.Sprintf("%s: delegation %s parked: %s", d.Task, d.ID, reason)
 	}
 	return sanitizeDesktopLine(text, desktopMaxSummaryRunes)
 }

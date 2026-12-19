@@ -15,8 +15,8 @@ func autoMergePR() *PR {
 }
 
 func TestBriefTurnsOnAutoMerge(t *testing.T) {
-	s := brief(bead(StatusInProgress), "tj/x", "/w/x", "", "")
-	for _, want := range []string{"`gh pr merge <url> --auto --squash`", "Leave auto-merge off on drafts", "`gh pr merge <url> --disable-auto`", "note that on the bead and carry on"} {
+	s := brief(task(StatusInProgress), "tj/x", "/w/x", "", "")
+	for _, want := range []string{"`gh pr merge <url> --auto --squash`", "Leave auto-merge off on drafts", "`gh pr merge <url> --disable-auto`", "note that on the task and carry on"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("brief lacks %q:\n%s", want, s)
 		}
@@ -24,13 +24,13 @@ func TestBriefTurnsOnAutoMerge(t *testing.T) {
 }
 
 func TestAutoMergeTurnedOffPromptsOnce(t *testing.T) {
-	prev := snapshot(thread(bead(StatusInProgress), agent("idle", 1), autoMergePR()), Snapshot{}, t0)
+	prev := snapshot(thread(task(StatusInProgress), agent("idle", 1), autoMergePR()), Snapshot{}, t0)
 	if prev.AutoMerge != "https://github.com/o/r/pull/7" {
 		t.Fatalf("AutoMerge = %q", prev.AutoMerge)
 	}
 	off := autoMergePR()
 	off.AutoMerge = nil
-	th := thread(bead(StatusInProgress), agent("idle", 1), off)
+	th := thread(task(StatusInProgress), agent("idle", 1), off)
 	o := transition(th, prev, false, t0.Add(time.Minute))
 	if len(o.Events) != 1 || o.Events[0].Kind != EventAutoMergeOff {
 		t.Fatalf("want one auto_merge_off event, got %+v", o.Events)
@@ -45,7 +45,7 @@ func TestAutoMergeTurnedOffPromptsOnce(t *testing.T) {
 }
 
 func TestAutoMergeOffQuiet(t *testing.T) {
-	prev := snapshot(thread(bead(StatusInProgress), agent("idle", 1), autoMergePR()), Snapshot{}, t0)
+	prev := snapshot(thread(task(StatusInProgress), agent("idle", 1), autoMergePR()), Snapshot{}, t0)
 	cases := []struct {
 		name   string
 		status string
@@ -61,7 +61,7 @@ func TestAutoMergeOffQuiet(t *testing.T) {
 	for _, c := range cases {
 		pr := autoMergePR()
 		c.edit(pr)
-		o := transition(thread(bead(c.status), agent("idle", 1), pr), prev, false, t0.Add(time.Minute))
+		o := transition(thread(task(c.status), agent("idle", 1), pr), prev, false, t0.Add(time.Minute))
 		for _, e := range o.Events {
 			if e.Kind == EventAutoMergeOff {
 				t.Errorf("%s: got %+v", c.name, e)
@@ -71,7 +71,7 @@ func TestAutoMergeOffQuiet(t *testing.T) {
 	// A PR never seen with auto-merge on, as after upgrading, stays quiet.
 	off := autoMergePR()
 	off.AutoMerge = nil
-	if o := transition(thread(bead(StatusInProgress), agent("idle", 1), off), Snapshot{PRNumber: 7, PRState: "OPEN"}, false, t0); len(o.Events) != 0 {
+	if o := transition(thread(task(StatusInProgress), agent("idle", 1), off), Snapshot{PRNumber: 7, PRState: "OPEN"}, false, t0); len(o.Events) != 0 {
 		t.Fatalf("got %+v", o)
 	}
 }
@@ -79,7 +79,7 @@ func TestAutoMergeOffQuiet(t *testing.T) {
 func TestReadyPromptWithAutoMerge(t *testing.T) {
 	pr := readyPR()
 	pr.AutoMerge = &AutoMerge{Method: "SQUASH"}
-	th := thread(bead(StatusInProgress), agent("idle", 1), pr)
+	th := thread(task(StatusInProgress), agent("idle", 1), pr)
 	o := transition(th, Snapshot{Group: GroupReview, PRNumber: 7, PRState: "OPEN", ReviewsSplit: true}, false, t0)
 	if len(o.Prompts) != 1 || !strings.Contains(o.Prompts[0], "Auto-merge is on, so GitHub merges it; don't merge it yourself.") || strings.Contains(o.Prompts[0], "--match-head-commit") {
 		t.Fatalf("got %+v", o.Prompts)
@@ -88,7 +88,7 @@ func TestReadyPromptWithAutoMerge(t *testing.T) {
 	if got := freshPending(th, o.Prompts); len(got) != 1 {
 		t.Fatalf("a still-ready head dropped its prompt: %+v", got)
 	}
-	pushed := thread(bead(StatusInProgress), agent("idle", 1), readyPR())
+	pushed := thread(task(StatusInProgress), agent("idle", 1), readyPR())
 	pushed.PR.HeadSHA = "bbb"
 	if got := freshPending(pushed, o.Prompts); len(got) != 0 {
 		t.Fatalf("kept a ready prompt for an old head: %+v", got)
@@ -101,7 +101,7 @@ func TestUnsafeNativeAutoMergePolicyBAndInboxClear(t *testing.T) {
 	pr.URL = "https://github.com/o/r/pull/7"
 	pr.AutoMerge = &AutoMerge{Method: "SQUASH"}
 	pr.ReviewDecision, pr.Gate.Reviews = "", nil
-	th := thread(bead(StatusInProgress), agent("idle", 1), pr)
+	th := thread(task(StatusInProgress), agent("idle", 1), pr)
 
 	// First sight is a baseline: no warning on first pass.
 	if o := transition(th, Snapshot{}, true, t0); len(o.Events) != 0 || o.Notify || len(o.Prompts) != 0 {
@@ -118,7 +118,7 @@ func TestUnsafeNativeAutoMergePolicyBAndInboxClear(t *testing.T) {
 	reviewReq.URL = pr.URL
 	reviewReq.ReviewDecision, reviewReq.Gate.Reviews = "REVIEW_REQUIRED", nil
 	reviewReq.AutoMerge = &AutoMerge{Method: "SQUASH"}
-	if o := transition(thread(bead(StatusInProgress), agent("idle", 1), reviewReq), Snapshot{PRNumber: 7, PRState: "OPEN"}, false, t0); len(o.Events) != 0 || o.Notify {
+	if o := transition(thread(task(StatusInProgress), agent("idle", 1), reviewReq), Snapshot{PRNumber: 7, PRState: "OPEN"}, false, t0); len(o.Events) != 0 || o.Notify {
 		t.Fatalf("review-required PR must not warn: %+v", o)
 	}
 
@@ -164,7 +164,7 @@ func TestUnsafeNativeAutoMergePolicyBAndInboxClear(t *testing.T) {
 }
 
 func TestBriefStartsWithTaskPrime(t *testing.T) {
-	s := brief(bead(StatusInProgress), "tj/x", "/w/x", "", "")
+	s := brief(task(StatusInProgress), "tj/x", "/w/x", "", "")
 	prime, show := strings.Index(s, "`quartermaster task prime`"), strings.Index(s, "`quartermaster task show ")
 	if prime < 0 || show < 0 || prime > show {
 		t.Fatalf("the brief should ask for quartermaster task prime before quartermaster task show:\n%s", s)

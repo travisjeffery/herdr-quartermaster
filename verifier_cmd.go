@@ -10,24 +10,24 @@ import (
 	"time"
 )
 
-// `quartermaster verifier dry-run <bead>` runs the close verifier chain on a
-// bead exactly as `quartermaster close` would: the same prompts, backends,
+// `quartermaster verifier dry-run <task>` runs the close verifier chain on a
+// task exactly as `quartermaster close` would: the same prompts, backends,
 // fallbacks, boundaries and [verifier] env. It records nothing. There is no
 // journal record (so no round spent and no pass a later close could reuse),
 // no note, status, label or inbox item, and no close. Use it to check a
-// [verifier] change against a real bead's acceptance criteria.
+// [verifier] change against a real task's acceptance criteria.
 
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "verifier",
-		Usage: "dry-run <bead>   run the close verifier on a bead without recording or closing anything",
+		Usage: "dry-run <task>   run the close verifier on a task without recording or closing anything",
 		Run: func(env commandEnv, args []string) error {
-			return verifierCmd(env.Cfg, Beads{}.Show, liveVerifierDryRunEnv(env.Cfg), args, env.Stdout)
+			return verifierCmd(env.Cfg, Tasks{}.Show, liveVerifierDryRunEnv(env.Cfg), args, env.Stdout)
 		},
 	})
 }
 
-const verifierUsage = "usage: quartermaster verifier dry-run <bead>"
+const verifierUsage = "usage: quartermaster verifier dry-run <task>"
 
 // errVerifierDryRunNotPassed is a dry run that ended without a pass; the
 // output says how.
@@ -44,7 +44,7 @@ func liveVerifierDryRunEnv(cfg Config) closeEnv {
 	}
 }
 
-func verifierCmd(cfg Config, show func(string) (Bead, error), env closeEnv, args []string, w io.Writer) error {
+func verifierCmd(cfg Config, show func(string) (Task, error), env closeEnv, args []string, w io.Writer) error {
 	if len(args) != 2 || args[0] != "dry-run" || strings.HasPrefix(args[1], "-") {
 		return errors.New(verifierUsage)
 	}
@@ -57,7 +57,7 @@ func verifierCmd(cfg Config, show func(string) (Bead, error), env closeEnv, args
 
 // verifierDryRun runs the chain on b and prints each attempt and the outcome
 // a close would have recorded. It returns nil only on a pass.
-func verifierDryRun(cfg Config, env closeEnv, b Bead, w io.Writer) error {
+func verifierDryRun(cfg Config, env closeEnv, b Task, w io.Writer) error {
 	if _, err := cfg.Verifier.command(); err != nil {
 		return err
 	}

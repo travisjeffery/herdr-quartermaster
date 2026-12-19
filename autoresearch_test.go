@@ -202,7 +202,7 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 		t.Fatalf("missing maxIterations: err = %v", err)
 	}
 
-	// 4. Fails closed when spend-dial bound is missing (class 7) or exceeds bead level.
+	// 4. Fails closed when spend-dial bound is missing (class 7) or exceeds task level.
 	if _, err := dispatch(cfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "--action spend") {
 		t.Fatalf("missing spend bound: err = %v", err)
 	}
@@ -214,14 +214,14 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 	if _, err := dispatch(lowCfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, SpendUSD: "20", HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) {
 		t.Fatalf("spend $20 (class 4) at level 3 should fail closed: err = %v", err)
 	}
-	// Unselected autoresearch bead (no next/schedule:*) requires Class 5 even when spend <= $500 (Class 4).
+	// Unselected autoresearch task (no next/schedule:*) requires Class 5 even when spend <= $500 (Class 4).
 	l4Cfg := cfg
 	l4Cfg.Autonomy.Level = 4
 	if _, err := dispatch(l4Cfg, newHerdr(), "ar-1", DispatchOpts{MaxIterations: 10, SpendUSD: "20", HarnessDir: harnessDir, By: "coordinator"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
 		t.Fatalf("unselected autoresearch at level 4 should fail closed as class 5: err = %v", err)
 	}
-	// Selecting the autoresearch bead with next lowers dispatch base to Class 3, so spend $20 (Class 4) passes at L4.
-	if prefix, spend, err := l4Cfg.enforceAutoresearchDispatch(Bead{ID: "ar-next", Status: StatusOpen, Labels: []string{LabelNext, "role:autoresearch"}}, "20", "coordinator"); err != nil || spend != "20" || prefix != "AUTO: [coordinator L4 C4]" {
+	// Selecting the autoresearch task with next lowers dispatch base to Class 3, so spend $20 (Class 4) passes at L4.
+	if prefix, spend, err := l4Cfg.enforceAutoresearchDispatch(Task{ID: "ar-next", Status: StatusOpen, Labels: []string{LabelNext, "role:autoresearch"}}, "20", "coordinator"); err != nil || spend != "20" || prefix != "AUTO: [coordinator L4 C4]" {
 		t.Fatalf("next autoresearch enforce at level 4: prefix=%q spend=%q err=%v", prefix, spend, err)
 	}
 
@@ -235,15 +235,15 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 	// 6. Prior passing `autonomy check --action spend --amount 20` satisfies spend-dial gate!
 	var checkOut bytes.Buffer
 	env := autonomyEnv{
-		show: func(id string) (Bead, error) {
-			return Bead{ID: id, Title: "Optimize parser", Status: StatusOpen, Labels: []string{"role:autoresearch"}}, nil
+		show: func(id string) (Task, error) {
+			return Task{ID: id, Title: "Optimize parser", Status: StatusOpen, Labels: []string{"role:autoresearch"}}, nil
 		},
 	}
 	if err := autonomyCmd(cfg, env, []string{"check", "ar-1"}, autonomyOpts{Class: -1, Action: "spend", Amount: "20"}, &checkOut); err != nil {
 		t.Fatalf("autonomy check spend: %v", err)
 	}
 
-	// 7. Dispatch succeeds, writes 0600 manifest, pins both extensions, exports env, and labels bead.
+	// 7. Dispatch succeeds, writes 0600 manifest, pins both extensions, exports env, and labels task.
 	msg, err := dispatch(cfg, newHerdr(), "ar-1", DispatchOpts{
 		MaxIterations: 15,
 		HarnessDir:    harnessDir,
@@ -317,7 +317,7 @@ func TestAutoresearchDispatchGatesManifestLockAndResume(t *testing.T) {
 
 	// 8. Verify resume preserves pinned extension and QUARTERMASTER_AUTORESEARCH_MANIFEST.
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
-	branch := branchFor(cfg.BranchPrefix, Bead{ID: "ar-1", Title: "Optimize parser"})
+	branch := branchFor(cfg.BranchPrefix, Task{ID: "ar-1", Title: "Optimize parser"})
 	t.Setenv("FAKE_BEADS_LIST", `[{"id":"ar-1","title":"Optimize parser","status":"in_progress","assignee":"pi","labels":["role:autoresearch","autoresearch:running","lock:bench-cpu"]}]`)
 	t.Setenv("FAKE_WORKTREES", `[{"branch":"`+branch+`","path":"`+wtDir+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 	if _, err := resume(cfg, newHerdr(), []string{"ar-1"}, "", "human"); err != nil {
@@ -346,7 +346,7 @@ func TestAutoresearchReviewLoopSuppressionAndResumption(t *testing.T) {
 	var events []Event
 	env := reviewLoopTriggerEnv{
 		resolveHead: func(th Thread) (string, bool) { return headSHA, true },
-		autoRequest: func(b Bead, sha, prURL string) (ReviewRequestResult, error) {
+		autoRequest: func(b Task, sha, prURL string) (ReviewRequestResult, error) {
 			autoCalls = append(autoCalls, b.ID+"@"+sha[:7])
 			return ReviewRequestResult{Message: "requested " + b.ID}, nil
 		},
@@ -358,8 +358,8 @@ func TestAutoresearchReviewLoopSuppressionAndResumption(t *testing.T) {
 
 	// Active campaign with autoresearch:running MUST NOT trigger review rounds or review_needed events.
 	runningThreads := []Thread{
-		{Bead: Bead{ID: "ar-run", Title: "Opt test speed", Status: StatusInProgress, Labels: []string{"role:autoresearch", reviewRequiredLabel, autoresearchRunningLabel}}},
-		{Bead: Bead{ID: "impl-run", Title: "Impl running opt", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, autoresearchRunningLabel}}},
+		{Task: Task{ID: "ar-run", Title: "Opt test speed", Status: StatusInProgress, Labels: []string{"role:autoresearch", reviewRequiredLabel, autoresearchRunningLabel}}},
+		{Task: Task{ID: "impl-run", Title: "Impl running opt", Status: StatusInProgress, Labels: []string{reviewRequiredLabel, autoresearchRunningLabel}}},
 	}
 	lines := checkReviewLoopsPass(cfg, env, runningThreads, now)
 	if len(lines) != 0 || len(autoCalls) != 0 || len(events) != 0 {
@@ -369,13 +369,13 @@ func TestAutoresearchReviewLoopSuppressionAndResumption(t *testing.T) {
 	// Explicit requestReview also fails closed while autoresearch:running is present or .auto/ is in diff.
 	revEnv := reviewLoopEnv{
 		cfg: cfg,
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			if id == "ar-run" {
-				return Bead{ID: id, Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch", autoresearchRunningLabel}}, nil
+				return Task{ID: id, Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch", autoresearchRunningLabel}}, nil
 			}
-			return Bead{ID: id, Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch"}}, nil
+			return Task{ID: id, Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch"}}, nil
 		},
-		changedFiles: func(b Bead, info reviewHeadInfo) ([]string, error) {
+		changedFiles: func(b Task, info reviewHeadInfo) ([]string, error) {
 			return []string{"work.go", ".auto/log.jsonl"}, nil
 		},
 	}
@@ -388,7 +388,7 @@ func TestAutoresearchReviewLoopSuppressionAndResumption(t *testing.T) {
 
 	// Once autoresearch:running is removed, finalized role:autoresearch + review:required triggers review cleanly!
 	finalizedThreads := []Thread{
-		{Bead: Bead{ID: "ar-done", Title: "Opt finalized", Status: StatusInProgress, Labels: []string{"role:autoresearch", reviewRequiredLabel}}},
+		{Task: Task{ID: "ar-done", Title: "Opt finalized", Status: StatusInProgress, Labels: []string{"role:autoresearch", reviewRequiredLabel}}},
 	}
 	lines = checkReviewLoopsPass(cfg, env, finalizedThreads, now)
 	if len(autoCalls) != 1 || autoCalls[0] != "ar-done@aaaaaaa" || len(lines) != 1 {
@@ -587,7 +587,7 @@ func TestAutoresearchCleanDiffCloseAndShimGates(t *testing.T) {
 
 	// Prepare manifest pointing at repo.
 	if _, _, err := prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
-		Bead:          "ar-clean",
+		Task:          "ar-clean",
 		Workdir:       repo,
 		MaxIterations: 5,
 		SpendUSD:      "10",
@@ -638,15 +638,15 @@ func TestAutoresearchCleanDiffCloseAndShimGates(t *testing.T) {
 		t.Fatal("gh pr create shim must not exec real gh when artifacts remain")
 	}
 
-	// 3. closeBead fails closed before running verifier or closing.
+	// 3. closeTask fails closed before running verifier or closing.
 	closed := false
 	verified := false
 	removedLabels := []string{}
 	cEnv := closeEnv{
-		show: func(id string) (Bead, error) {
-			return Bead{ID: id, Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch", autoresearchRunningLabel}}, nil
+		show: func(id string) (Task, error) {
+			return Task{ID: id, Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch", autoresearchRunningLabel}}, nil
 		},
-		enforce: func(b Bead, by string) (string, error) { return "", nil },
+		enforce: func(b Task, by string) (string, error) { return "", nil },
 		verify: func(dir, prompt string) (string, error) {
 			verified = true
 			return `VERDICT {"verdict":"pass","criteria":[{"criterion":"ok","pass":true,"evidence":"verified"}]}`, nil
@@ -663,14 +663,14 @@ func TestAutoresearchCleanDiffCloseAndShimGates(t *testing.T) {
 		journal:                readJournal,
 		record:                 appendJournal,
 		now:                    time.Now,
-		checkAutoresearchClean: func(b Bead) error { return checkBeadAutoresearchClean(cfg, b) },
+		checkAutoresearchClean: func(b Task) error { return checkTaskAutoresearchClean(cfg, b) },
 	}
 	var closeOut bytes.Buffer
-	if err := closeBead(cfg, cEnv, "ar-clean", "done", "worker", &closeOut); err == nil || !strings.Contains(err.Error(), "unfinalized autoresearch artifacts") {
-		t.Fatalf("closeBead should fail closed on dirty branch: err=%v", err)
+	if err := closeTask(cfg, cEnv, "ar-clean", "done", "worker", &closeOut); err == nil || !strings.Contains(err.Error(), "unfinalized autoresearch artifacts") {
+		t.Fatalf("closeTask should fail closed on dirty branch: err=%v", err)
 	}
 	if closed || verified {
-		t.Fatalf("dirty closeBead should not verify (%v) or close (%v)", verified, closed)
+		t.Fatalf("dirty closeTask should not verify (%v) or close (%v)", verified, closed)
 	}
 
 	// 4. Finalize cleanly: strip .auto/ and autoresearch.md from history & tree, keep only app.txt v2.
@@ -700,12 +700,12 @@ func TestAutoresearchCleanDiffCloseAndShimGates(t *testing.T) {
 	if !replaced {
 		t.Fatal("clean gh pr create shim should pass through to real gh")
 	}
-	// closeBead now passes clean check, removes autoresearch:running, and closes!
-	if err := closeBead(cfg, cEnv, "ar-clean", "verified clean diff", "human", &closeOut); err != nil {
-		t.Fatalf("clean closeBead failed: %v", err)
+	// closeTask now passes clean check, removes autoresearch:running, and closes!
+	if err := closeTask(cfg, cEnv, "ar-clean", "verified clean diff", "human", &closeOut); err != nil {
+		t.Fatalf("clean closeTask failed: %v", err)
 	}
 	if !closed || !slices.Contains(removedLabels, autoresearchRunningLabel) {
-		t.Fatalf("clean closeBead: closed=%v removedLabels=%v", closed, removedLabels)
+		t.Fatalf("clean closeTask: closed=%v removedLabels=%v", closed, removedLabels)
 	}
 }
 
@@ -888,7 +888,7 @@ func TestAutoresearchMultiFileExtensionTreeAndHashCLI(t *testing.T) {
 	wtDir := t.TempDir()
 	hdir := makeSampleHarnessDir(t)
 	m, _, err := prepareAutoresearchCampaign(cfgSingle, AutoresearchPrepareOpts{
-		Bead:          "ar-tree",
+		Task:          "ar-tree",
 		Workdir:       wtDir,
 		HarnessDir:    hdir,
 		MaxIterations: 10,
@@ -1098,7 +1098,7 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 
 	// Verify resume preserves --skill <skillsDir>.
 	_ = os.Remove(filepath.Join(dir, "herdr.log"))
-	branch := branchFor(cfg.BranchPrefix, Bead{ID: "ar-skill", Title: "Optimize parser"})
+	branch := branchFor(cfg.BranchPrefix, Task{ID: "ar-skill", Title: "Optimize parser"})
 	t.Setenv("FAKE_BEADS_LIST", `[{"id":"ar-skill","title":"Optimize parser","status":"in_progress","assignee":"pi","labels":["role:autoresearch","autoresearch:running","lock:bench-cpu"]}]`)
 	t.Setenv("FAKE_WORKTREES", `[{"branch":"`+branch+`","path":"`+wtDir+`","is_linked_worktree":true,"open_workspace_id":""}]`)
 	if _, err := resume(cfg, newHerdr(), []string{"ar-skill"}, "", "human"); err != nil {
@@ -1117,7 +1117,7 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 	shiftCfg.Repo = shiftRepo
 	shiftCfg.BaseBranch = "main"
 	if _, _, err := prepareAutoresearchCampaign(shiftCfg, AutoresearchPrepareOpts{
-		Bead:                "ar-shift",
+		Task:                "ar-shift",
 		Workdir:             shiftWT,
 		HarnessDir:          harnessDir,
 		MaxIterations:       10,
@@ -1130,7 +1130,7 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 		t.Fatalf("prepareAutoresearchCampaign for shift: %v", err)
 	}
 	sh := &fakeShiftHarness{
-		bead: Bead{ID: "ar-shift", Title: "Optimize parser", Status: StatusInProgress, Assignee: "pi", Labels: []string{"role:autoresearch", autoresearchRunningLabel}},
+		task: Task{ID: "ar-shift", Title: "Optimize parser", Status: StatusInProgress, Assignee: "pi", Labels: []string{"role:autoresearch", autoresearchRunningLabel}},
 		agents: []Agent{{
 			Name:        "ar-shift",
 			Kind:        "pi",
@@ -1157,7 +1157,7 @@ func TestAutoresearchBundledSkillsAndFinalizeBrief(t *testing.T) {
 
 	// 3. Verify role:autoresearch brief mentions /autoresearch finalize and autoresearch-finalize.
 	bText := briefForRole(
-		Bead{ID: "ar-skill", Title: "Optimize parser"},
+		Task{ID: "ar-skill", Title: "Optimize parser"},
 		builtinRolePreset(roleAutoresearch),
 		branch, wtDir, "", "", "", "",
 	)
@@ -1668,7 +1668,7 @@ func TestCheckAutoresearchCleanRepoSourceFilesAndBaseRef(t *testing.T) {
 			t.Fatal("non-git directory should fail closed")
 		}
 
-		// Post-merge fallback in checkBeadAutoresearchClean (no workdir, branch already deleted):
+		// Post-merge fallback in checkTaskAutoresearchClean (no workdir, branch already deleted):
 		// accidental merge of .auto/ onto main fails closed; repo source files on main pass.
 		mergedRepo, runMerged := initGitRepo(t, "main")
 		writeRepoFile(t, mergedRepo, "autoresearch.go", "package main\n")
@@ -1679,15 +1679,15 @@ func TestCheckAutoresearchCleanRepoSourceFilesAndBaseRef(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Repo = mergedRepo
 		cfg.BaseBranch = "main"
-		bead := Bead{ID: "ar-merged", Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch"}}
-		if err := checkBeadAutoresearchClean(cfg, bead); err != nil {
+		task := Task{ID: "ar-merged", Title: "Opt", Status: StatusInProgress, Labels: []string{"role:autoresearch"}}
+		if err := checkTaskAutoresearchClean(cfg, task); err != nil {
 			t.Fatalf("post-merge fallback on clean main with source files should pass: %v", err)
 		}
 
 		writeRepoFile(t, mergedRepo, ".auto/measure.sh", "#!/bin/sh\necho METRIC x=1\n")
 		runMerged("add", ".auto/measure.sh")
 		runMerged("commit", "-m", "accidental merge of .auto")
-		if err := checkBeadAutoresearchClean(cfg, bead); err == nil || !strings.Contains(err.Error(), ".auto/measure.sh") {
+		if err := checkTaskAutoresearchClean(cfg, task); err == nil || !strings.Contains(err.Error(), ".auto/measure.sh") {
 			t.Fatalf("post-merge fallback must fail closed when .auto/ is merged into main: err=%v", err)
 		}
 	})

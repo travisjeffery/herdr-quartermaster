@@ -19,7 +19,7 @@ func headlessArchive(en headlessEnrollment, e *headlessEvent) error {
 	} else if ok {
 		var ids []string
 		for _, it := range items {
-			if it.Bead != en.Bead || it.Kind != e.Kind || it.At.Before(en.Since) {
+			if it.Task != en.Task || it.Kind != e.Kind || it.At.Before(en.Since) {
 				continue
 			}
 			ids = append(ids, it.File)
@@ -35,7 +35,7 @@ func headlessArchive(en headlessEnrollment, e *headlessEvent) error {
 		return err
 	}
 	for _, it := range items {
-		if it.Bead != en.Bead || it.Kind != e.Kind || it.At.Before(en.Since) {
+		if it.Task != en.Task || it.Kind != e.Kind || it.At.Before(en.Since) {
 			continue
 		}
 		if err = os.Rename(filepath.Join(inboxDir(), it.File), filepath.Join(done, it.File)); err != nil && !os.IsNotExist(err) {

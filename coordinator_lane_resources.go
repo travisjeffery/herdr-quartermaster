@@ -22,16 +22,16 @@ type laneResources struct {
 	at    time.Time
 }
 
-// taskResources reads task's resources from its bead. A task that can't be
+// taskResources reads task's resources from its task. A task that can't be
 // read has none: the dispatch check still holds for its workers, and
 // failing closed here would leave the task waiting for good.
 func taskResources(task string) ([]string, error) {
-	b, err := (Beads{}).Show(task)
+	b, err := (Tasks{}).Show(task)
 	if err != nil {
 		return nil, err
 	}
 	var out []string
-	for name := range validBeadResourceLocks(b) {
+	for name := range validTaskResourceLocks(b) {
 		out = append(out, "lock:"+name)
 	}
 	if target, err := rolloutTarget(b); err == nil && target != "" {

@@ -33,7 +33,7 @@ exports (`*.schema1.json`):
 | --- | --- | --- | --- |
 | `rpc-sigkill-lease-recovery` | `pi-rpc` | `SIGKILL` + lease handoff | Inherited lease fences concurrent `rpc serve`; restart preserves session identity |
 | `rpc-epipe-stdout-close` | `pi-rpc` | `EPIPE` / stdout EOF | Unexpected child pipe closure transitions to `failed` without replaying intent receipts |
-| `rpc-partial-write-events` | `pi-rpc` | Partial write | Torn trailing line in `rpc/<bead>/events.jsonl` is trimmed before `O_APPEND` on restart so `rpc output` stays valid JSONL |
+| `rpc-partial-write-events` | `pi-rpc` | Partial write | Torn trailing line in `rpc/<task>/events.jsonl` is trimmed before `O_APPEND` on restart so `rpc output` stays valid JSONL |
 | `rpc-duplicate-request-id` | `pi-rpc` | Duplicate `request_id` | Replayed `rpc tell` reconciles durable receipt across restart with at-most-once execution |
 | `rpc-stale-socket-recovery` | `pi-rpc` | Stale Unix socket | Orphaned `control.sock` degrades `rpc status` to `disconnected` and is cleaned on restart |
 | `desk-sigkill-stale-socket-recovery` | `desk` + `/inbox/desk/*` | `SIGKILL` + stale socket | Mid-turn crash leaves stale `desk-daemon.sock` (`status` reports stale, `POST /inbox/desk/messages` returns 503), restart surfaces `uncertain` input and reconciles without resending |

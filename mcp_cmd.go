@@ -33,7 +33,7 @@ profile, cross-checked against the launcher environment:
 
   Mutating worker roles (QUARTERMASTER_BEAD + matching QUARTERMASTER_ROLE; implementer may omit QUARTERMASTER_ROLE):
     implementer, rollout, autoresearch, or mutating configured [roles.<name>]
-    Tools: read-only worker set + own-bead qm_signal_emit, qm_lease_acquire,
+    Tools: read-only worker set + own-task qm_signal_emit, qm_lease_acquire,
            qm_lease_renew, qm_lease_release
 
   Coordinator (QUARTERMASTER_LAYER=exec):
@@ -69,8 +69,8 @@ type mcpCmdEnv struct {
 	Now      func() time.Time
 	InboxURL func(Config) (string, error)
 	CardEnv  *cardEnv
-	BeadShow func(id string) (Bead, error)
-	BeadList func() ([]Bead, error)
+	TaskShow func(id string) (Task, error)
+	TaskList func() ([]Task, error)
 	Recheck  func(ctx context.Context, p mcpProfile) error
 }
 
@@ -86,8 +86,8 @@ func liveMCPCmdEnv(env commandEnv) mcpCmdEnv {
 		Now:      time.Now,
 		InboxURL: tapInboxURL,
 		CardEnv:  &ce,
-		BeadShow: Beads{readonly: true}.Show,
-		BeadList: Beads{readonly: true}.Active,
+		TaskShow: Tasks{readonly: true}.Show,
+		TaskList: Tasks{readonly: true}.Active,
 	}
 }
 
@@ -169,8 +169,8 @@ func mcpServeCmd(e mcpCmdEnv, args []string) error {
 		Getenv:   e.Getenv,
 		InboxURL: e.InboxURL,
 		CardEnv:  ce,
-		BeadShow: e.BeadShow,
-		BeadList: e.BeadList,
+		TaskShow: e.TaskShow,
+		TaskList: e.TaskList,
 		Recheck:  e.Recheck,
 	})
 	if err != nil {

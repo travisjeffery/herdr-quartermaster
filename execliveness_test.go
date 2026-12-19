@@ -52,7 +52,7 @@ func TestTickerWakesCoordinatorExecOncePerCursor(t *testing.T) {
 	pass := func() { ticker.superviseCoordinatorExec(st, time.Now()) }
 
 	first := time.Now().Add(-2 * time.Minute)
-	mustWriteEvent(t, Event{Bead: "b-1", Kind: EventMerged, Summary: "merged", At: first})
+	mustWriteEvent(t, Event{Task: "b-1", Kind: EventMerged, Summary: "merged", At: first})
 	execEventually(t, "the exec watermark reaches the first item", func() bool {
 		pass()
 		return st.Exec != nil && st.Exec.LastNudge.Equal(first)
@@ -71,8 +71,8 @@ func TestTickerWakesCoordinatorExecOncePerCursor(t *testing.T) {
 	// Two items between passes coalesce into one notice, through the newer.
 	second := time.Now().Add(-time.Minute)
 	third := second.Add(time.Second)
-	mustWriteEvent(t, Event{Bead: "b-2", Kind: EventNeedsYou, Summary: "question", At: second})
-	mustWriteEvent(t, Event{Bead: "b-3", Kind: EventFailing, Summary: "red", At: third})
+	mustWriteEvent(t, Event{Task: "b-2", Kind: EventNeedsYou, Summary: "question", At: second})
+	mustWriteEvent(t, Event{Task: "b-3", Kind: EventFailing, Summary: "red", At: third})
 	execEventually(t, "the exec watermark reaches the newest item", func() bool {
 		pass()
 		return st.Exec.LastNudge.Equal(third)
@@ -86,7 +86,7 @@ func TestTickerWakesCoordinatorExecOncePerCursor(t *testing.T) {
 
 	// A later item wakes it again.
 	fourth := time.Now()
-	mustWriteEvent(t, Event{Bead: "b-5", Kind: EventNeedsYou, Summary: "another question", At: fourth})
+	mustWriteEvent(t, Event{Task: "b-5", Kind: EventNeedsYou, Summary: "another question", At: fourth})
 	execEventually(t, "the next item wakes Layer 2", func() bool {
 		pass()
 		return st.Exec.LastNudge.Equal(fourth)
@@ -107,7 +107,7 @@ func TestTickerOnceWakesCoordinatorExec(t *testing.T) {
 	tk.cfg.CoordinatorMode, tk.cfg.CoordinatorAgent, tk.cfg.Nudge = coordinatorModeDelegated, "pi", true
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-two","status":"in_progress"}]`)
 	at := time.Now().Add(-time.Minute)
-	mustWriteEvent(t, Event{Bead: "task-two", Kind: EventMerged, Summary: "merged", At: at})
+	mustWriteEvent(t, Event{Task: "task-two", Kind: EventMerged, Summary: "merged", At: at})
 	execEventually(t, "a tick wakes Layer 2 and records its acknowledgement", func() bool {
 		if err := tk.once(st); err != nil {
 			t.Fatal(err)
@@ -126,8 +126,8 @@ func TestCoordinatorExecAckVerification(t *testing.T) {
 	delegationStateDir(t)
 	now := time.Now()
 	pendingAt, archivedAt := now.Add(-2*time.Minute), now.Add(-time.Minute)
-	mustWriteEvent(t, Event{Bead: "b-1", Kind: EventMerged, At: pendingAt})
-	mustWriteEvent(t, Event{Bead: "b-2", Kind: EventMerged, At: archivedAt})
+	mustWriteEvent(t, Event{Task: "b-1", Kind: EventMerged, At: pendingAt})
+	mustWriteEvent(t, Event{Task: "b-2", Kind: EventMerged, At: archivedAt})
 	if n, err := inboxDone([]string{"b-2"}); err != nil || n != 1 {
 		t.Fatalf("archive = %d, %v", n, err)
 	}
@@ -207,7 +207,7 @@ func TestCoordinatorExecAckVerification(t *testing.T) {
 	}
 	// nudge = false: Layer 2 is not prompted.
 	ticker.cfg.Nudge = false
-	mustWriteEvent(t, Event{Bead: "b-3", Kind: EventMerged, At: now.Add(-time.Second)})
+	mustWriteEvent(t, Event{Task: "b-3", Kind: EventMerged, At: now.Add(-time.Second)})
 	ticker.superviseCoordinatorExec(st, now)
 	if len(sent) != 5 {
 		t.Fatalf("nudge = false still woke Layer 2: %v", sent)
@@ -287,7 +287,7 @@ func TestCoordinatorExecOutageReportedOnce(t *testing.T) {
 		t.Fatalf("outage reported as %d desk event(s), %d inbox notice(s); want one each", len(desk), len(items))
 	}
 	e := desk[0]
-	if e.Kind != DeskDecisionNeeded || e.Bead != "" || !strings.Contains(e.Question, "quartermaster-exec") || !strings.Contains(e.Question, "failed: pi exited") ||
+	if e.Kind != DeskDecisionNeeded || e.Task != "" || !strings.Contains(e.Question, "quartermaster-exec") || !strings.Contains(e.Question, "failed: pi exited") ||
 		!strings.Contains(e.Question, "1 open delegation(s)") || !strings.Contains(e.Question, "`quartermaster coordinator`") ||
 		e.Source == nil || e.Source.File != items[0].File || e.Source.Kind != EventCoordinatorExecDown || !e.Source.At.Equal(items[0].At) {
 		t.Fatalf("desk event = %+v (inbox notice %+v)", e, items[0])
@@ -449,7 +449,7 @@ func TestCoordinatorExecOutageNeedsWaitingWork(t *testing.T) {
 	if desk, items := outageEvents(t); len(desk) != 0 || len(items) != 0 {
 		t.Fatalf("reported with nothing waiting: %+v %+v", desk, items)
 	}
-	mustWriteEvent(t, Event{Bead: "b-2", Kind: EventNeedsYou, At: base.Add(time.Second)})
+	mustWriteEvent(t, Event{Task: "b-2", Kind: EventNeedsYou, At: base.Add(time.Second)})
 	ticker.superviseCoordinatorExec(st, base.Add(7*time.Minute))
 	desk, _ := outageEvents(t)
 	if len(desk) != 1 || !strings.Contains(desk[0].Question, "failed: pi exited on its own") || !strings.Contains(desk[0].Question, "1 inbox item(s) wait") {
@@ -483,7 +483,7 @@ func TestCoordinatorExecRelapseReportedAtOnce(t *testing.T) {
 
 func TestCoordinatorExecWatchInertOutsideDelegatedPiRPC(t *testing.T) {
 	delegationStateDir(t)
-	mustWriteEvent(t, Event{Bead: "b-1", Kind: EventNeedsYou, At: time.Now().Add(-time.Hour)})
+	mustWriteEvent(t, Event{Task: "b-1", Kind: EventNeedsYou, At: time.Now().Add(-time.Hour)})
 	direct := execTicker()
 	direct.cfg.CoordinatorMode = coordinatorModeDirect
 	herdrBackend := execTicker()

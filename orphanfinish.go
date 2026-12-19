@@ -17,15 +17,15 @@ const (
 )
 
 // OrphanFinishConfig is [orphan_finish] in config.toml: bounded periodic
-// finisher sweep for agentless merged and completed rolling-out beads.
+// finisher sweep for agentless merged and completed rolling-out tasks.
 type OrphanFinishConfig struct {
 	// IntervalSeconds is how often the ticker runs the orphan finisher sweep;
 	// 0 disables it. Default: 300 (5m).
 	IntervalSeconds int `toml:"interval_seconds"`
 	// GraceSeconds is how long an agentless merged or completed rolling-out
-	// bead must remain untouched before the sweep acts on it. Default: 600 (10m).
+	// task must remain untouched before the sweep acts on it. Default: 600 (10m).
 	GraceSeconds int `toml:"grace_seconds"`
-	// MaxPerPass caps how many orphan beads one sweep pass acts on; 0 disables
+	// MaxPerPass caps how many orphan tasks one sweep pass acts on; 0 disables
 	// the sweep. Default: 5.
 	MaxPerPass int `toml:"max_per_pass"`
 }
@@ -68,7 +68,7 @@ func (c Config) validateOrphanFinish() error {
 	return nil
 }
 
-// OrphanMark records the last orphan-finisher action taken for a bead's
+// OrphanMark records the last orphan-finisher action taken for a task's
 // observed state fingerprint so neither notifications nor failed closes loop.
 type OrphanMark struct {
 	Key    string    `json:"key"`
@@ -91,7 +91,7 @@ const (
 )
 
 type orphanCandidate struct {
-	Bead         Bead
+	Task         Task
 	Kind         orphanKind
 	PR           *PR
 	Runs         []Run
@@ -103,13 +103,13 @@ type orphanCandidate struct {
 // orphanFinishEnv is everything the orphan finisher sweep reads or changes,
 // kept injectable for deterministic unit tests.
 type orphanFinishEnv struct {
-	show          func(id string) (Bead, error)
+	show          func(id string) (Task, error)
 	agents        func() ([]Agent, bool, error)
 	lookupPRs     func(urls []string) (map[string]PR, error)
 	runView       func(repo, id string) (Run, error)
-	canCloseLevel func(b Bead) bool
-	enforce       func(b Bead, action, by string) (string, error)
-	closeBead     func(id, reason string) error
+	canCloseLevel func(b Task) bool
+	enforce       func(b Task, action, by string) (string, error)
+	closeTask     func(id, reason string) error
 	note          func(id, text string) error
 	resolve       func(id string) (string, error)
 	event         func(Event) error
@@ -122,21 +122,21 @@ type orphanFinishEnv struct {
 
 func (t Ticker) liveOrphanFinishEnv() orphanFinishEnv {
 	return orphanFinishEnv{
-		show:      t.beads.Show,
+		show:      t.tasks.Show,
 		agents:    t.herdr.observedAgents,
 		lookupPRs: t.gh.Lookup,
 		runView:   t.gh.RunView,
-		canCloseLevel: func(b Bead) bool {
-			lvl, _ := t.cfg.beadLevel(b, autonomyStopped())
+		canCloseLevel: func(b Task) bool {
+			lvl, _ := t.cfg.taskLevel(b, autonomyStopped())
 			return lvl >= classHousekeeping
 		},
-		enforce: func(b Bead, action, by string) (string, error) {
+		enforce: func(b Task, action, by string) (string, error) {
 			return t.cfg.enforce(b, action, by)
 		},
-		closeBead: func(id, reason string) error {
+		closeTask: func(id, reason string) error {
 			return protocol.RefuseExcludedCloseWriter("orphanfinish")
 		},
-		note: t.beads.Note,
+		note: t.tasks.Note,
 		resolve: func(id string) (string, error) {
 			return resolve(t.cfg, t.herdr, id, false)
 		},
@@ -157,7 +157,7 @@ func orphanFinishDue(cfg Config, st TickerState, now time.Time) bool {
 	return cfg.OrphanFinish.enabled() && every > 0 && (st.LastOrphanFinish.IsZero() || now.Sub(st.LastOrphanFinish) >= every)
 }
 
-func (t Ticker) orphanFinish(st *TickerState, all []Bead, agents map[string]Agent, agentsComplete bool, now time.Time) {
+func (t Ticker) orphanFinish(st *TickerState, all []Task, agents map[string]Agent, agentsComplete bool, now time.Time) {
 	var env orphanFinishEnv
 	if t.orphanEnv != nil {
 		env = *t.orphanEnv
@@ -176,7 +176,7 @@ func hasNotedOwnPR(notes string) bool {
 	return notedOwnPR.MatchString(notes)
 }
 
-func beadOwnsPR(b Bead, pr PR, branchPrefix string) bool {
+func taskOwnsPR(b Task, pr PR, branchPrefix string) bool {
 	return ownsPR(b, prRef{URL: pr.URL, Branch: pr.Head}, branchPrefix)
 }
 
@@ -207,7 +207,7 @@ func matchedCompletedRuns(notes string, runs []Run) ([]Run, bool) {
 	return matched, true
 }
 
-func orphanStateKey(kind orphanKind, b Bead, pr *PR, runs []Run) string {
+func orphanStateKey(kind orphanKind, b Task, pr *PR, runs []Run) string {
 	parts := []string{string(kind), b.Status, b.UpdatedAt.UTC().Format(time.RFC3339Nano)}
 	if b.HasLabel(LabelRollingOut) {
 		parts = append(parts, LabelRollingOut)
@@ -226,17 +226,17 @@ func orphanStateKey(kind orphanKind, b Bead, pr *PR, runs []Run) string {
 	return strings.Join(parts, "|")
 }
 
-func orphanPRFor(cfg Config, st *TickerState, noted map[string]PR, b Bead, all []Bead) (PR, bool, bool) {
+func orphanPRFor(cfg Config, st *TickerState, noted map[string]PR, b Task, all []Task) (PR, bool, bool) {
 	owner := func(pr PR) string {
 		if pr.Head == "" {
 			return ""
 		}
-		if ob, ok := beadForBranch(cfg.BranchPrefix, pr.Head, all); ok {
+		if ob, ok := taskForBranch(cfg.BranchPrefix, pr.Head, all); ok {
 			return ob.ID
 		}
 		return ""
 	}
-	// If any noted PR belonging to this bead is known to be OPEN, it is not finished.
+	// If any noted PR belonging to this task is known to be OPEN, it is not finished.
 	for _, u := range NotedPRs(b.Notes) {
 		if p, ok := noted[u]; ok && p.State == "OPEN" {
 			if oid := owner(p); oid == "" || oid == b.ID {
@@ -260,13 +260,13 @@ func orphanPRFor(cfg Config, st *TickerState, noted map[string]PR, b Bead, all [
 			allResolved = false
 		}
 	}
-	pr, merged, ok := prForBead(b, cfg.BranchPrefix, nil, byURL, owner)
-	if ok && pr.State == "MERGED" && !beadOwnsPR(b, pr, cfg.BranchPrefix) {
-		// Prefer the bead's own latest merged PR if a casually cited PR merged later.
+	pr, merged, ok := prForTask(b, cfg.BranchPrefix, nil, byURL, owner)
+	if ok && pr.State == "MERGED" && !taskOwnsPR(b, pr, cfg.BranchPrefix) {
+		// Prefer the task's own latest merged PR if a casually cited PR merged later.
 		var own *PR
 		for i := range merged {
 			m := merged[i]
-			if beadOwnsPR(b, m, cfg.BranchPrefix) && (own == nil || m.MergedAt.After(own.MergedAt)) {
+			if taskOwnsPR(b, m, cfg.BranchPrefix) && (own == nil || m.MergedAt.After(own.MergedAt)) {
 				cp := m
 				own = &cp
 			}
@@ -278,7 +278,7 @@ func orphanPRFor(cfg Config, st *TickerState, noted map[string]PR, b Bead, all [
 	return pr, ok, allResolved
 }
 
-func classifyOrphanCandidate(cfg Config, b Bead, pr PR, hasPR, allPRsResolved bool, runs []Run, now time.Time, grace time.Duration) (orphanCandidate, bool) {
+func classifyOrphanCandidate(cfg Config, b Task, pr PR, hasPR, allPRsResolved bool, runs []Run, now time.Time, grace time.Duration) (orphanCandidate, bool) {
 	if b.UpdatedAt.IsZero() || now.Sub(b.UpdatedAt) < grace {
 		return orphanCandidate{}, false
 	}
@@ -312,7 +312,7 @@ func classifyOrphanCandidate(cfg Config, b Bead, pr PR, hasPR, allPRsResolved bo
 			prPtr = &p
 		}
 		return orphanCandidate{
-			Bead:         b,
+			Task:         b,
 			Kind:         orphanKindRollingOut,
 			PR:           prPtr,
 			Runs:         matched,
@@ -322,14 +322,14 @@ func classifyOrphanCandidate(cfg Config, b Bead, pr PR, hasPR, allPRsResolved bo
 		}, true
 	}
 
-	// Non-rolling-out bead: must be in merged state with no open PRs.
+	// Non-rolling-out task: must be in merged state with no open PRs.
 	if !hasPR || pr.State != "MERGED" {
 		return orphanCandidate{}, false
 	}
-	if b.Status == StatusOpen && (!allPRsResolved || !beadOwnsPR(b, pr, cfg.BranchPrefix)) {
+	if b.Status == StatusOpen && (!allPRsResolved || !taskOwnsPR(b, pr, cfg.BranchPrefix)) {
 		return orphanCandidate{}, false
 	}
-	if b.Status == StatusInProgress && !beadOwnsPR(b, pr, cfg.BranchPrefix) &&
+	if b.Status == StatusInProgress && !taskOwnsPR(b, pr, cfg.BranchPrefix) &&
 		citedBefore(b, prRef{URL: pr.URL, State: pr.State, MergedAt: pr.MergedAt, Branch: pr.Head}, cfg.BranchPrefix) {
 		return orphanCandidate{}, false
 	}
@@ -353,7 +353,7 @@ func classifyOrphanCandidate(cfg Config, b Bead, pr PR, hasPR, allPRsResolved bo
 
 	p := pr
 	cand := orphanCandidate{
-		Bead: b,
+		Task: b,
 		Kind: orphanKindMerged,
 		PR:   &p,
 		Runs: matchedRuns,
@@ -365,12 +365,12 @@ func classifyOrphanCandidate(cfg Config, b Bead, pr PR, hasPR, allPRsResolved bo
 	// admits 0 direct closes outside ApplyWait.
 	cand.CanAutoClose = false
 	switch {
-	case !beadOwnsPR(b, pr, cfg.BranchPrefix):
-		cand.AutoCloseWhy = "merged PR is not noted as this bead's own PR"
+	case !taskOwnsPR(b, pr, cfg.BranchPrefix):
+		cand.AutoCloseWhy = "merged PR is not noted as this task's own PR"
 	case workRemains(b) != "":
 		cand.AutoCloseWhy = workRemains(b)
 	case rejections(b) > 0:
-		cand.AutoCloseWhy = "bead has a prior close rejection or keep-open note"
+		cand.AutoCloseWhy = "task has a prior close rejection or keep-open note"
 	default:
 		cand.AutoCloseWhy = "ticker has zero close authority; close via standalone verifier or operator evaluation"
 	}
@@ -420,7 +420,7 @@ func formatOrphanRuns(runs []Run) (text string, anyFailed bool) {
 }
 
 func orphanFinishSummary(c orphanCandidate, extraWhy string) string {
-	id := c.Bead.ID
+	id := c.Task.ID
 	var details []string
 	if c.PR != nil {
 		details = append(details, formatOrphanPR(c.PR)+" merged")
@@ -450,25 +450,25 @@ func orphanFinishSummary(c orphanCandidate, extraWhy string) string {
 
 	switch {
 	case c.Kind == orphanKindRollingOut && anyFailed:
-		return fmt.Sprintf("orphan rolling-out bead %s has no live agent (%s); run `%s` to investigate or `%s` if superseded",
+		return fmt.Sprintf("orphan rolling-out task %s has no live agent (%s); run `%s` to investigate or `%s` if superseded",
 			id, strings.Join(details, "; "), resumeCmd, closeCmd)
 	case c.Kind == orphanKindRollingOut:
-		return fmt.Sprintf("orphan rolling-out bead %s has no live agent (%s); run `%s` to verify and close or `%s`",
+		return fmt.Sprintf("orphan rolling-out task %s has no live agent (%s); run `%s` to verify and close or `%s`",
 			id, strings.Join(details, "; "), closeCmd, resumeCmd)
-	case workRemains(c.Bead) != "" || rejections(c.Bead) > 0:
-		return fmt.Sprintf("orphan merged bead %s has no live agent (%s); run `%s` to finish remaining work or `%s`",
+	case workRemains(c.Task) != "" || rejections(c.Task) > 0:
+		return fmt.Sprintf("orphan merged task %s has no live agent (%s); run `%s` to finish remaining work or `%s`",
 			id, strings.Join(details, "; "), resumeCmd, closeCmd)
 	default:
-		return fmt.Sprintf("orphan merged bead %s has no live agent (%s); run `%s` or `%s`",
+		return fmt.Sprintf("orphan merged task %s has no live agent (%s); run `%s` or `%s`",
 			id, strings.Join(details, "; "), closeCmd, resumeCmd)
 	}
 }
 
-// orphanFinishPass runs one bounded sweep over non-closed beads, auto-closing
-// eligible PR-only agentless beads at autonomy level 3+ and emitting
+// orphanFinishPass runs one bounded sweep over non-closed tasks, auto-closing
+// eligible PR-only agentless tasks at autonomy level 3+ and emitting
 // deduplicated orphan_finish inbox items for rolling-out, verifier-scoped,
-// below-L3, or failed-close beads.
-func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Bead, agents map[string]Agent, agentsComplete bool, now time.Time) []string {
+// below-L3, or failed-close tasks.
+func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Task, agents map[string]Agent, agentsComplete bool, now time.Time) []string {
 	if !cfg.OrphanFinish.enabled() || !cfg.forgeEnabled() {
 		return nil
 	}
@@ -512,7 +512,7 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 	}
 
 	grace := cfg.OrphanFinish.grace()
-	var eligible []Bead
+	var eligible []Task
 	for _, b := range all {
 		if b.Status != StatusOpen && b.Status != StatusInProgress {
 			continue
@@ -589,9 +589,9 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 		}
 	}
 
-	// Refresh runs for open candidates with noted runs (active beads' runs are
+	// Refresh runs for open candidates with noted runs (active tasks' runs are
 	// already refreshed by refreshRuns).
-	var needRuns []Bead
+	var needRuns []Task
 	for _, b := range eligible {
 		if b.Status != StatusOpen || len(NotedRuns(b.Notes)) == 0 {
 			continue
@@ -628,10 +628,10 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 	}
 
 	sort.SliceStable(cands, func(i, j int) bool {
-		if !cands[i].Bead.UpdatedAt.Equal(cands[j].Bead.UpdatedAt) {
-			return cands[i].Bead.UpdatedAt.Before(cands[j].Bead.UpdatedAt)
+		if !cands[i].Task.UpdatedAt.Equal(cands[j].Task.UpdatedAt) {
+			return cands[i].Task.UpdatedAt.Before(cands[j].Task.UpdatedAt)
 		}
-		return cands[i].Bead.ID < cands[j].Bead.ID
+		return cands[i].Task.ID < cands[j].Task.ID
 	})
 
 	maxPerPass := cfg.OrphanFinish.maxPerPass()
@@ -641,7 +641,7 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 		if acted >= maxPerPass {
 			break
 		}
-		id := c.Bead.ID
+		id := c.Task.ID
 		prev, seen := st.Orphans[id]
 		if seen && prev.Key == c.Key {
 			switch prev.Action {
@@ -651,7 +651,7 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 				if !c.CanAutoClose {
 					continue
 				}
-				if env.canCloseLevel != nil && !env.canCloseLevel(c.Bead) {
+				if env.canCloseLevel != nil && !env.canCloseLevel(c.Task) {
 					continue
 				}
 			}
@@ -659,14 +659,14 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 
 		summary := orphanFinishSummary(c, "")
 		if env.event != nil {
-			if err := env.event(Event{Bead: id, Kind: EventOrphanFinish, Summary: summary, At: now}); err != nil {
+			if err := env.event(Event{Task: id, Kind: EventOrphanFinish, Summary: summary, At: now}); err != nil {
 				lines = append(lines, fmt.Sprintf("%s: write orphan_finish event: %v", id, err))
 				continue
 			}
 		}
 		st.Orphans[id] = OrphanMark{Key: c.Key, Action: orphanActionNotified, At: now}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalOrphanFinish, Bead: id, Class: -1, Action: orphanActionNotified, Pass: true, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalOrphanFinish, Task: id, Class: -1, Action: orphanActionNotified, Pass: true, Text: summary})
 		}
 		lines = append(lines, summary)
 		acted++

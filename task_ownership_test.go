@@ -95,7 +95,7 @@ func TestTaskOwnershipFence(t *testing.T) {
 
 func TestCoordinatorReplyRefusedOnAnotherTaskCoordinatorsDelegation(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "ship a", Bead: "t-a"})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "ship a", Task: "t-a"})
 	pid := os.Getpid()
 	if err := saveTaskLease(execTaskLease{Task: "t-a", DelegationID: d.ID, PID: pid, PIDStart: processStartTime(pid), StartedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)

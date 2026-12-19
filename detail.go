@@ -12,12 +12,12 @@ import (
 	"unicode/utf8"
 )
 
-// beadDetail is what the board's detail pane shows beyond its row: the
-// slower lookups, loaded once the pane opens on a bead.
-type beadDetail struct {
-	// full is the task from Beads.Show, which alone carries the description and
+// taskDetail is what the board's detail pane shows beyond its row: the
+// slower lookups, loaded once the pane opens on a task.
+type taskDetail struct {
+	// full is the task from Tasks.Show, which alone carries the description and
 	// parent; nil until it loads.
-	full    *Bead
+	full    *Task
 	fullErr string
 	// tail is the end of the agent's screen; tailDone once the read returned.
 	tail     []string
@@ -26,10 +26,10 @@ type beadDetail struct {
 	inbox    []InboxItem
 }
 
-// detailResult is one lazy lookup finishing, applied to the bead's detail.
+// detailResult is one lazy lookup finishing, applied to the task's detail.
 type detailResult struct {
 	id    string
-	apply func(*beadDetail)
+	apply func(*taskDetail)
 }
 
 const (
@@ -42,11 +42,11 @@ const (
 	detailTimeout             = 5 * time.Second
 )
 
-// linkedPRs is every PR the ticker's last pass knows a bead by: the one it is
+// linkedPRs is every PR the ticker's last pass knows a task by: the one it is
 // delivered through, its merged ones, and those its notes link. A linked PR
 // the ticker never looked up still comes back, by URL alone, so it can be
 // opened. Nothing here asks GitHub.
-func linkedPRs(st TickerState, b Bead) []PR {
+func linkedPRs(st TickerState, b Task) []PR {
 	var out []PR
 	seen := map[string]bool{}
 	add := func(pr PR) {
@@ -141,7 +141,7 @@ func checkSummary(c Checks) string {
 	return "checks " + strings.Join(s, ", ")
 }
 
-// noteLines is a bead's notes, oldest first (one note per line).
+// noteLines is a task's notes, oldest first (one note per line).
 func noteLines(notes string) []string {
 	var lines []string
 	for _, l := range strings.Split(notes, "\n") {
@@ -152,7 +152,7 @@ func noteLines(notes string) []string {
 	return lines
 }
 
-// waitingNotes is how many of a needs_me bead's last notes say what it
+// waitingNotes is how many of a needs_me task's last notes say what it
 // waits on: a full structured QUESTION:/Details:/Evidence:/OPTIONS:/CLASS:
 // block (never chopping it across Waiting and History), a RUN: and its why,
 // or the last two notes reaching back up to four for the latest note that
@@ -274,7 +274,7 @@ func splitQuestionParts(q NeedsMeQuestion) questionParts {
 }
 
 // extractDoneHighlights picks high-signal completed milestones from earlier
-// bead notes and merged PRs so you can scan what has already been accomplished
+// task notes and merged PRs so you can scan what has already been accomplished
 // without reading raw agent logs.
 func extractDoneHighlights(r boardRow, earlier []string) []string {
 	var out []string
@@ -404,7 +404,7 @@ var asksRE = regexp.MustCompile(`\?|(?i)\bquestion\b|\boptions?\b|\(a\)|^RUN:`)
 
 func asks(note string) bool { return asksRE.MatchString(note) }
 
-// notesSplit is a bead's latest note and how many came before it.
+// notesSplit is a task's latest note and how many came before it.
 func notesSplit(notes string) (latest string, earlier int) {
 	lines := noteLines(notes)
 	if len(lines) == 0 {
@@ -434,7 +434,7 @@ func tailLines(screen string, n int) []string {
 
 var linearURLs = regexp.MustCompile(`https://linear\.app/[\w-]+/issue/([A-Z][A-Z0-9]*-\d+)`)
 
-// linearURL is where a bead's Linear issue lives: a link its notes already
+// linearURL is where a task's Linear issue lives: a link its notes already
 // carry, else one built from the configured workspace; "" when neither.
 func linearURL(key, notes, workspace string) string {
 	if key == "" {
@@ -465,15 +465,15 @@ type detailOpts struct {
 
 // detailLines renders the pane for row r in width w. d holds whatever of the
 // slow lookups has finished.
-func detailLines(r boardRow, d *beadDetail, w int) []styledLine {
+func detailLines(r boardRow, d *taskDetail, w int) []styledLine {
 	return detailLinesWithOpts(r, d, w, detailOpts{})
 }
 
-func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []styledLine {
+func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []styledLine {
 	if d == nil {
-		d = &beadDetail{}
+		d = &taskDetail{}
 	}
-	b := r.bead
+	b := r.task
 	if d.full != nil {
 		b = *d.full
 	}
@@ -524,7 +524,7 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 	shown := 1
 	state := r.state
 	if state == nil {
-		derived := deriveThreadState(Thread{Bead: r.bead, Agent: r.agent})
+		derived := deriveThreadState(Thread{Task: r.task, Agent: r.agent})
 		state = &derived
 	}
 	if state.Kind == ThreadWaiting {
@@ -566,7 +566,7 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 			if r.pending != nil {
 				para(ansiGreen+ansiBold, "  ", r.pending.bannerLine())
 			}
-			if run := pendingBoardRun(r.bead.Notes); run.pending() && state.Waiting != WaitPrompt {
+			if run := pendingBoardRun(r.task.Notes); run.pending() && state.Waiting != WaitPrompt {
 				if run.problem != "" {
 					para(ansiYellow, "  ", run.problem)
 					return
@@ -577,7 +577,7 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 				}
 				return
 			}
-			questionNotes := boardQuestionNotes(r.bead.Notes)
+			questionNotes := boardQuestionNotes(r.task.Notes)
 			if q, ok := parseNeedsMeQuestion(questionNotes); ok && r.run == "" {
 				parts := splitQuestionParts(q)
 				if parts.critical != "" {
@@ -614,7 +614,7 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 				para(ansiDim, "  ", fmt.Sprintf("1-%d pick · f ★rec · t text · A opens the structured question", len(q.Options)))
 				return
 			}
-			if questionNotes != r.bead.Notes && state.Waiting != WaitPrompt {
+			if questionNotes != r.task.Notes && state.Waiting != WaitPrompt {
 				if q, ok := parseFreeTextNeedsMeQuestion(questionNotes); ok {
 					para(ansiBold, "  ", q.Summary())
 					para(ansiDim, "  ", "A opens the free-text question")
@@ -828,15 +828,15 @@ func openURL(u string) string {
 	return "opened " + u
 }
 
-// pageBead shows `quartermaster show` for id in $PAGER (less by default). The
+// pageTask shows `quartermaster show` for id in $PAGER (less by default). The
 // caller has left raw mode and the alternate screen.
-func pageBead(id string) error {
+func pageTask(id string) error {
 	cfg, err := loadConfig()
 	if err != nil && !errors.Is(err, errNoRepo) {
 		return err
 	}
 	var buf bytes.Buffer
-	if err := showCmd(cfg.readBeads().Show, []string{id}, false, &buf); err != nil {
+	if err := showCmd(cfg.readTasks().Show, []string{id}, false, &buf); err != nil {
 		return err
 	}
 	var pager []string

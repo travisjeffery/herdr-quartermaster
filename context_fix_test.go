@@ -10,14 +10,14 @@ import (
 
 func TestContextStaleNeedsAgeAndNoPR(t *testing.T) {
 	now := t0
-	fresh := Bead{ID: "b-fresh", Status: StatusInProgress, UpdatedAt: now.Add(-2 * time.Hour)}
-	old := Bead{ID: "b-old", Status: StatusInProgress, UpdatedAt: now.Add(-10 * 24 * time.Hour)}
-	oldPR := Bead{ID: "b-oldpr", Status: StatusInProgress, UpdatedAt: now.Add(-10 * 24 * time.Hour)}
-	threads := []Thread{{Bead: fresh}, {Bead: old}, {Bead: oldPR}}
+	fresh := Task{ID: "b-fresh", Status: StatusInProgress, UpdatedAt: now.Add(-2 * time.Hour)}
+	old := Task{ID: "b-old", Status: StatusInProgress, UpdatedAt: now.Add(-10 * 24 * time.Hour)}
+	oldPR := Task{ID: "b-oldpr", Status: StatusInProgress, UpdatedAt: now.Add(-10 * 24 * time.Hour)}
+	threads := []Thread{{Task: fresh}, {Task: old}, {Task: oldPR}}
 	st := TickerState{PRs: map[string]PR{"b-oldpr": {Number: 9, State: "MERGED"}}}
 	out := renderContext(Config{Repo: "/r"}, threads, nil, nil, nil, st, map[string]bool{}, now)
 	if !strings.Contains(out, "- stale claims (1): b-old ") {
-		t.Fatalf("only the old bead without a PR is stale:\n%s", out)
+		t.Fatalf("only the old task without a PR is stale:\n%s", out)
 	}
 	if !strings.Contains(out, "- claimed, no agent (2): b-fresh, b-oldpr") {
 		t.Fatalf("fresh and PR-carrying claims are not stale:\n%s", out)
@@ -25,7 +25,7 @@ func TestContextStaleNeedsAgeAndNoPR(t *testing.T) {
 }
 
 func TestLinearTitleCheckWaitsForTitle(t *testing.T) {
-	th := Thread{Bead: Bead{ID: "b1", Status: StatusInProgress}, Linear: "ENG-1", PR: &PR{Number: 3, State: "OPEN"}}
+	th := Thread{Task: Task{ID: "b1", Status: StatusInProgress}, Linear: "ENG-1", PR: &PR{Number: 3, State: "OPEN"}}
 	for _, m := range linearMoves([]Thread{th}) {
 		if strings.Contains(m, "title lacks") {
 			t.Fatalf("flagged a PR whose title is not fetched yet: %v", m)
@@ -77,8 +77,8 @@ func TestReportingMode(t *testing.T) {
 func TestCoordinatorGuidePointsAtCheck(t *testing.T) {
 	g := coordinatorGuide(Config{Repo: "/r"})
 	for _, want := range []string{
-		"quartermaster autonomy check <bead> --action A [--target T]",
-		"3 operator's machine/bead state (`next`/`schedule:*` dispatch, resume, stale release, verified close)",
+		"quartermaster autonomy check <task> --action A [--target T]",
+		"3 operator's machine/task state (`next`/`schedule:*` dispatch, resume, stale release, verified close)",
 		"4 main (approved, green PR merge) & spend ≤ $500 (one charge, or per month for a recurring cost)",
 		"5 internal messages, configured `[autonomy] dev` targets (when `prod` is set and doesn't match) passing `gate plan`, unselected dispatch (no `next`/`schedule:*`)",
 		"6 other non-prod infra passing `gate plan`",
@@ -96,7 +96,7 @@ func TestCoordinatorGuidePointsAtCheck(t *testing.T) {
 		}
 	}
 	for _, gone := range []string{
-		"6 other non-prod infra and\n  dispatching a bead the operator didn't select",
+		"6 other non-prod infra and\n  dispatching a task the operator didn't select",
 		"outside messages, money or approving a PR",
 		"wait for TJ's go-ahead",
 		"only on TJ's go-ahead",
@@ -125,7 +125,7 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 		"quartermaster context --compact",
 		"[req:<id>] <VERB> <target> — <one-line why>",
 		"[a-z0-9-]{1,64}",
-		"answered: <bead> option <n>",
+		"answered: <task> option <n>",
 		"block   := \"```qm-status\" NL field+ \"```\"",
 		"field   := key \"=\" value NL",
 		"value   := [^ \\t\\r\\n]+",
@@ -169,7 +169,7 @@ func TestCoordinatorGuideAppConventionsAndStatusBlock(t *testing.T) {
 		t.Fatalf("parsed status block = %v, want %v", fields, want)
 	}
 	if !strings.Contains(g, "[req:"+want["req"]+"] Answered with option 2; "+want["bead"]) {
-		t.Errorf("worked example first line does not echo [req:%s] and bead %s", want["req"], want["bead"])
+		t.Errorf("worked example first line does not echo [req:%s] and task %s", want["req"], want["bead"])
 	}
 }
 
@@ -179,8 +179,8 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 	delegatedCfg := directCfg
 	delegatedCfg.CoordinatorMode = coordinatorModeDelegated
 
-	b := Bead{ID: "task-42", Title: "Improve retry handling", Status: StatusInProgress}
-	bRoll := Bead{ID: "roll-42", Title: "Roll out retry handling", Status: StatusInProgress, Labels: []string{"role:rollout", "rollout-target:dev"}}
+	b := Task{ID: "task-42", Title: "Improve retry handling", Status: StatusInProgress}
+	bRoll := Task{ID: "roll-42", Title: "Roll out retry handling", Status: StatusInProgress, Labels: []string{"role:rollout", "rollout-target:dev"}}
 
 	directGuide := coordinatorGuide(directCfg)
 	delegatedGuide := coordinatorGuide(delegatedCfg)
@@ -193,7 +193,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 	roll := briefForRole(bRoll, builtinRolePreset(roleRollout), "", "/state/roles/roll-42", "/r", "", "", "")
 	ar := briefForRole(b, builtinRolePreset(roleAutoresearch), "alice/task-42-opt", "/wt/task-42", "", "", "", "")
 
-	noLinearDial := strings.ReplaceAll(dialBrief(b.ID), " When the bead has an issue in Linear, comment there for a decision, an apply or a merge.", "")
+	noLinearDial := strings.ReplaceAll(dialBrief(b.ID), " When the task has an issue in Linear, comment there for a decision, an apply or a merge.", "")
 	// Size budgets guard against re-bloating generated prompts.
 	budgets := []struct {
 		name     string
@@ -262,7 +262,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			"coordinatorGuide(direct)",
 			directGuide,
 			[]string{
-				"Autonomy dial (0–9)", "gate plan", "answer <bead> <choice> --expect <hash>",
+				"Autonomy dial (0–9)", "gate plan", "answer <task> <choice> --expect <hash>",
 				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
 				"NEEDS_ME ANSWERED:", "read-only verifier", "quartermaster close", "## Acceptance",
 				"SHA-256", "lock:bench-cpu", "calibrated effort levels",
@@ -273,7 +273,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			"coordinatorGuide(delegated)",
 			delegatedGuide,
 			[]string{
-				"Autonomy dial (0–9)", "gate plan", "answer <bead> <choice> --expect <hash>",
+				"Autonomy dial (0–9)", "gate plan", "answer <task> <choice> --expect <hash>",
 				"CRITICAL:", "RUN:", "AUTO:", "QUESTION:", "OPTIONS:", "CLASS:", "VERIFY:",
 				"NEEDS_ME ANSWERED:", "[quartermaster.delegation]", "[quartermaster.dialog-answer]",
 				"QUARTERMASTER_LAYER=exec", "Never write under the desk directory", "never `quartermaster inbox done` its item",
@@ -285,7 +285,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 			"deskGuide",
 			desk,
 			[]string{
-				"quartermaster answer <bead> <choice> --expect <hash>", "RUN:",
+				"quartermaster answer <task> <choice> --expect <hash>", "RUN:",
 				"never answer one on your own", "never read or edit its files", "never run `quartermaster inbox done`",
 				"automated, not the user, approves nothing",
 			},

@@ -51,7 +51,7 @@ func newTestInboxServer(t *testing.T, cfg Config, penv promptEnv, ienv *tapInbox
 	return s
 }
 
-func writeCheckedPlanFixture(t *testing.T, cfg Config, b Bead, p Plan, extraEvents []planEvent, now time.Time) string {
+func writeCheckedPlanFixture(t *testing.T, cfg Config, b Task, p Plan, extraEvents []planEvent, now time.Time) string {
 	t.Helper()
 	digest, err := p.digest()
 	if err != nil {
@@ -60,7 +60,7 @@ func writeCheckedPlanFixture(t *testing.T, cfg Config, b Bead, p Plan, extraEven
 	if err := storePlan(p, digest); err != nil {
 		t.Fatal(err)
 	}
-	show := func(string) (Bead, error) { return b, nil }
+	show := func(string) (Task, error) { return b, nil }
 	class, _ := classifyPlan(cfg, show, p)
 	if len(extraEvents) == 0 {
 		if err := appendPlanEvent(digest, planEvent{
@@ -69,7 +69,7 @@ func writeCheckedPlanFixture(t *testing.T, cfg Config, b Bead, p Plan, extraEven
 			Class: class,
 			Level: 4,
 			Pass:  false,
-			Why:   "class above bead level",
+			Why:   "class above task level",
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -102,9 +102,9 @@ func writePulumiPreviewFile(t *testing.T, dir string) string {
 	return path
 }
 
-func writeCardFile(t *testing.T, bead, name, content string) {
+func writeCardFile(t *testing.T, task, name, content string) {
 	t.Helper()
-	dir := tapBeadCardDir(bead)
+	dir := tapTaskCardDir(task)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -129,16 +129,16 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	planBead := Bead{ID: "task-plan", Status: StatusNeedsMe, Title: "Deploy stack"}
+	planTask := Task{ID: "task-plan", Status: StatusNeedsMe, Title: "Deploy stack"}
 	p := Plan{
-		Bead: planBead.ID,
+		Task: planTask.ID,
 		Steps: []Step{{
 			Op:     opOpaque,
 			Text:   "pulumi up --stack prod",
 			Target: "pulumi:prod",
 		}},
 	}
-	digest := writeCheckedPlanFixture(t, cfg, planBead, p, nil, now)
+	digest := writeCheckedPlanFixture(t, cfg, planTask, p, nil, now)
 
 	routes := []struct {
 		method string
@@ -159,7 +159,7 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 
 	t.Run("non-tailnet IP refused without calling whois", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		digest := writeCheckedPlanFixture(t, cfg, planBead, p, nil, now)
+		digest := writeCheckedPlanFixture(t, cfg, planTask, p, nil, now)
 		whoisCalled := false
 		s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{}, "iphone181")
 		s.whois = func(string) (tapIdentity, error) {
@@ -199,7 +199,7 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 
 	t.Run("whois error refused and journaled", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		digest := writeCheckedPlanFixture(t, cfg, planBead, p, nil, now)
+		digest := writeCheckedPlanFixture(t, cfg, planTask, p, nil, now)
 		s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{}, "iphone181")
 		s.whois = func(string) (tapIdentity, error) { return tapIdentity{}, errors.New("tailscaled down") }
 		for _, rt := range routes {
@@ -223,7 +223,7 @@ func TestTapInboxFailClosedAuth(t *testing.T) {
 
 	t.Run("disallowed device including local host refused and journaled", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		digest := writeCheckedPlanFixture(t, cfg, planBead, p, nil, now)
+		digest := writeCheckedPlanFixture(t, cfg, planTask, p, nil, now)
 		s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{}, "desktop")
 		for _, rt := range routes {
 			path := rt.path
@@ -277,7 +277,7 @@ func TestTapInboxJSONCarriesAllFourSections(t *testing.T) {
 		t.Fatal("failed to parse bash fixture")
 	}
 
-	// Structured question bead with matching question.json + milestones.jsonl.
+	// Structured question task with matching question.json + milestones.jsonl.
 	structuredNotes := `QUESTION: Roll out the production database index now?
 OPTIONS:
 1. Wait for maintenance window
@@ -291,7 +291,7 @@ CLASS: 7 — production rollout`
 	optClass4 := 4
 	cardJSON, err := json.Marshal(tapQuestionCard{
 		Version:     1,
-		Bead:        "task-2",
+		Task:        "task-2",
 		CreatedAt:   now.Format(time.RFC3339),
 		Hash:        structuredQ.Hash,
 		Question:    "Roll out the production index now?",
@@ -347,14 +347,14 @@ OPTIONS:
 2. Keep for 7 more days
 CLASS: 8 — one prod delete`
 
-	// RUN: command bead (RUN: sits within the last two lines per pendingCommand).
+	// RUN: command task (RUN: sits within the last two lines per pendingCommand).
 	runNotes := "CLASS: 6 — non-prod auth\nRUN: aws sso login --profile dev-admin\nSSO token expired while previewing stack"
 
-	// Free-text needs_me bead (with malformed question.json to verify graceful fallback).
+	// Free-text needs_me task (with malformed question.json to verify graceful fallback).
 	freeNotes := "Should we rename the CLI subcommand before tagging v1.2?"
 	writeCardFile(t, "task-5", "question.json", "{malformed json")
 
-	// Ready-to-merge bead.
+	// Ready-to-merge task.
 	readySHA := "0123456789abcdef0123456789abcdef01234567"
 	readyPR := PR{
 		Number:         42,
@@ -408,46 +408,46 @@ CLASS: 8 — one prod delete`
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
 	previewPath := writePulumiPreviewFile(t, tmp)
-	planBead := Bead{ID: "task-8", Status: StatusNeedsMe, Title: "Apply prod network change", Notes: "EXEC: stopped for TJ"}
+	planTask := Task{ID: "task-8", Status: StatusNeedsMe, Title: "Apply prod network change", Notes: "EXEC: stopped for TJ"}
 	iacPlan := Plan{
-		Bead: planBead.ID,
+		Task: planTask.ID,
 		Steps: []Step{{
 			Op:     "iac.apply",
 			Target: "pulumi:org/net/prod",
 			Args:   map[string]string{"preview": previewPath, "expect": "create=1,update=1,delete=1"},
 		}},
 	}
-	pendingDigest := writeCheckedPlanFixture(t, cfg, planBead, iacPlan, nil, now)
+	pendingDigest := writeCheckedPlanFixture(t, cfg, planTask, iacPlan, nil, now)
 
 	// Stopped needs_me plan (must appear).
 	stoppedPlan := Plan{
-		Bead:  "task-9",
+		Task:  "task-9",
 		Steps: []Step{{Op: opOpaque, Text: "tofu apply -auto-approve", Target: "tofu:prod"}},
 	}
-	stoppedDigest := writeCheckedPlanFixture(t, cfg, Bead{ID: "task-9", Status: StatusNeedsMe}, stoppedPlan, []planEvent{
+	stoppedDigest := writeCheckedPlanFixture(t, cfg, Task{ID: "task-9", Status: StatusNeedsMe}, stoppedPlan, []planEvent{
 		{At: now.Add(-10 * time.Minute), Kind: planChecked, Class: 9, Level: 4, Pass: true},
 		{At: now.Add(-5 * time.Minute), Kind: planNeedsMe, Class: 9, Why: "probe could not confirm"},
 	}, now)
 
 	// Done plan (must NOT appear).
 	donePlan := Plan{
-		Bead:  "task-done",
+		Task:  "task-done",
 		Steps: []Step{{Op: opOpaque, Text: "echo done"}},
 	}
-	_ = writeCheckedPlanFixture(t, cfg, Bead{ID: "task-done", Status: StatusInProgress}, donePlan, []planEvent{
+	_ = writeCheckedPlanFixture(t, cfg, Task{ID: "task-done", Status: StatusInProgress}, donePlan, []planEvent{
 		{At: now.Add(-10 * time.Minute), Kind: planChecked, Class: 9, Pass: true},
 		{At: now.Add(-5 * time.Minute), Kind: planDone, Class: 9},
 	}, now)
 
-	// Closed bead plan (must NOT appear).
-	closedBead := Bead{ID: "task-closed", Status: StatusClosed, Title: "Already closed"}
+	// Closed task plan (must NOT appear).
+	closedTask := Task{ID: "task-closed", Status: StatusClosed, Title: "Already closed"}
 	closedPlan := Plan{
-		Bead:  closedBead.ID,
+		Task:  closedTask.ID,
 		Steps: []Step{{Op: opOpaque, Text: "echo old"}},
 	}
-	_ = writeCheckedPlanFixture(t, cfg, closedBead, closedPlan, nil, now)
+	_ = writeCheckedPlanFixture(t, cfg, closedTask, closedPlan, nil, now)
 
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "task-1", Status: StatusInProgress, Title: "Run setup command"},
 		{ID: "task-2", Status: StatusNeedsMe, Title: "Prod index rollout", Notes: structuredNotes},
 		{ID: "task-3", Status: StatusNeedsMe, Title: "Bucket cleanup", Notes: optionsNotesHeader + "\nplan approve " + pendingDigest + "\n" + optionsNotesBody},
@@ -455,20 +455,20 @@ CLASS: 8 — one prod delete`
 		{ID: "task-5", Status: StatusNeedsMe, Title: "CLI naming check", Notes: freeNotes},
 		{ID: "task-6", Status: StatusInProgress, Title: "Ship Web Inbox"},
 		{ID: "task-7", Status: StatusInProgress, Title: "WIP refactor"},
-		planBead,
+		planTask,
 	}
-	byID := map[string]Bead{closedBead.ID: closedBead}
-	for _, b := range beads {
+	byID := map[string]Task{closedTask.ID: closedTask}
+	for _, b := range tasks {
 		byID[b.ID] = b
 	}
 
 	var sentKeys [][]string
 	penv := promptEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			if b, ok := byID[id]; ok {
 				return b, nil
 			}
-			return Bead{}, errors.New("not found")
+			return Task{}, errors.New("not found")
 		},
 		agent: func(_, name string) (*Agent, error) {
 			if name == "task-1" {
@@ -492,7 +492,7 @@ CLASS: 8 — one prod delete`
 		level:     func(string) (int, string) { return 4, "" },
 	}
 	ienv := &tapInboxEnv{
-		active: func() ([]Bead, error) { return beads, nil },
+		active: func() ([]Task, error) { return tasks, nil },
 		agents: func() ([]Agent, error) {
 			return []Agent{
 				{Name: "task-1", Kind: "claude", Status: "blocked", PaneID: "w1:p1"},
@@ -547,7 +547,7 @@ CLASS: 8 — one prod delete`
 
 	// Verify Section 1: Approval prompt includes actual command lines and valid tap tokens.
 	prItem := snap.Prompts[0]
-	if prItem.Bead != "task-1" || prItem.Hash != bashPrompt.Hash || len(prItem.Options) != len(bashPrompt.Options) {
+	if prItem.Task != "task-1" || prItem.Hash != bashPrompt.Hash || len(prItem.Options) != len(bashPrompt.Options) {
 		t.Fatalf("prompt item = %+v", prItem)
 	}
 	if !strings.Contains(strings.Join(prItem.Lines, "\n"), "mkdir -p out2 && touch out2/hello.txt") {
@@ -555,7 +555,7 @@ CLASS: 8 — one prod delete`
 	}
 	if tok := strings.TrimPrefix(prItem.Options[0].Path, "/tap/"); tok == prItem.Options[0].Path {
 		t.Errorf("prompt option path = %q", prItem.Options[0].Path)
-	} else if c, err := parseTapToken(s.secret, tok, now); err != nil || c.Kind != tapKindPrompt || c.Bead != "task-1" || c.Hash != bashPrompt.Hash {
+	} else if c, err := parseTapToken(s.secret, tok, now); err != nil || c.Kind != tapKindPrompt || c.Task != "task-1" || c.Hash != bashPrompt.Hash {
 		t.Errorf("minted prompt token invalid: claims=%+v err=%v", c, err)
 	}
 
@@ -572,14 +572,14 @@ CLASS: 8 — one prod delete`
 	}
 
 	// Verify questions sorted critical first, then highest class descending.
-	qByBead := map[string]inboxQuestion{}
+	qByTask := map[string]inboxQuestion{}
 	for _, q := range snap.Questions {
-		qByBead[q.Bead] = q
+		qByTask[q.Task] = q
 	}
-	if snap.Questions[0].Bead != "task-3" || !snap.Questions[0].Critical {
+	if snap.Questions[0].Task != "task-3" || !snap.Questions[0].Critical {
 		t.Errorf("expected CRITICAL task-3 first, got %+v", snap.Questions[0])
 	}
-	if q2 := qByBead["task-2"]; q2.Kind != "structured" || !q2.Tappable || q2.FreeText == nil || q2.FreeText.MaxChars != tapMaxFreeTextRunes || q2.Class == nil || *q2.Class != 7 ||
+	if q2 := qByTask["task-2"]; q2.Kind != "structured" || !q2.Tappable || q2.FreeText == nil || q2.FreeText.MaxChars != tapMaxFreeTextRunes || q2.Class == nil || *q2.Class != 7 ||
 		q2.Recommendation == nil || q2.Recommendation.Option != 2 ||
 		q2.Evidence == nil || q2.Evidence.IaC == nil || q2.Evidence.IaC.Create != 1 || q2.Evidence.IaC.Update != 2 ||
 		q2.Evidence.CostEstimate != "$25/month" || len(q2.Milestones) != 2 {
@@ -590,15 +590,15 @@ CLASS: 8 — one prod delete`
 			t.Errorf("expected unsafe link stripped, got %+v", q2.Evidence.Links)
 		}
 	}
-	if q3 := qByBead["task-3"]; q3.Kind != "options" || !q3.Tappable || q3.FreeText == nil || q3.FreeText.MaxChars != tapMaxFreeTextRunes || q3.Class == nil || *q3.Class != 8 ||
+	if q3 := qByTask["task-3"]; q3.Kind != "options" || !q3.Tappable || q3.FreeText == nil || q3.FreeText.MaxChars != tapMaxFreeTextRunes || q3.Class == nil || *q3.Class != 8 ||
 		q3.Evidence == nil || q3.Evidence.PlanDigest != pendingDigest || q3.Evidence.PlanApprovePath != "/desk/plan/"+pendingDigest ||
 		q3.Evidence.IaC == nil || q3.Evidence.IaC.Delete != 1 {
 		t.Fatalf("options question task-3 = %+v", q3)
 	}
-	if q4 := qByBead["task-4"]; q4.Kind != "run" || q4.Tappable || q4.FreeText != nil || q4.RunCommand != "aws sso login --profile dev-admin" {
+	if q4 := qByTask["task-4"]; q4.Kind != "run" || q4.Tappable || q4.FreeText != nil || q4.RunCommand != "aws sso login --profile dev-admin" {
 		t.Fatalf("run question task-4 = %+v", q4)
 	}
-	if q5 := qByBead["task-5"]; q5.Kind != "free_text" || !q5.Tappable || q5.FreeText == nil || q5.FreeText.MaxChars != tapMaxFreeTextRunes || !strings.HasPrefix(q5.FreeText.Path, "/tap/") || !strings.Contains(q5.Question, "rename the CLI subcommand") {
+	if q5 := qByTask["task-5"]; q5.Kind != "free_text" || !q5.Tappable || q5.FreeText == nil || q5.FreeText.MaxChars != tapMaxFreeTextRunes || !strings.HasPrefix(q5.FreeText.Path, "/tap/") || !strings.Contains(q5.Question, "rename the CLI subcommand") {
 		t.Fatalf("free_text task-5 = %+v", q5)
 	}
 
@@ -615,7 +615,7 @@ CLASS: 8 — one prod delete`
 	}
 
 	// Verify Section 4: Ready-to-merge PRs (task-6 only).
-	if len(snap.ReadyToMerge) != 1 || snap.ReadyToMerge[0].Bead != "task-6" || snap.ReadyToMerge[0].PRNumber != 42 || snap.ReadyToMerge[0].ShortSHA != short(readySHA) || snap.ReadyToMerge[0].MergeClass != 4 {
+	if len(snap.ReadyToMerge) != 1 || snap.ReadyToMerge[0].Task != "task-6" || snap.ReadyToMerge[0].PRNumber != 42 || snap.ReadyToMerge[0].ShortSHA != short(readySHA) || snap.ReadyToMerge[0].MergeClass != 4 {
 		t.Fatalf("ready_to_merge = %+v", snap.ReadyToMerge)
 	}
 
@@ -659,7 +659,7 @@ CLASS: 6 — non-prod deploy`
 	}
 	// Stale question.json with an outdated hash must be ignored in favor of live bd notes.
 	writeCardFile(t, "task-stale", "question.json", `{"version":1,"bead":"task-stale","hash":"deadbeef","question":"Old stale question"}`)
-	// Already-answered card on a bead now holding a free-text note must also fall back.
+	// Already-answered card on a task now holding a free-text note must also fall back.
 	answeredNotes := "NEEDS_ME ANSWERED: 1 Yes to Old [11223344] by TJ via tap (device iphone181)\nCan you confirm the rollout window?"
 	writeCardFile(t, "task-ans", "question.json", `{"version":1,"bead":"task-ans","hash":"11223344","question":"Old answered question"}`)
 	// Fresh card with no OPTIONS note renders read-only structured card (no broken tap links).
@@ -667,13 +667,13 @@ CLASS: 6 — non-prod deploy`
 
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "task-stale", Status: StatusNeedsMe, Title: "Stale card test", Notes: notes},
 		{ID: "task-ans", Status: StatusNeedsMe, Title: "Answered card test", Notes: answeredNotes},
 		{ID: "task-ro", Status: StatusNeedsMe, Title: "Read-only card test", Notes: "Waiting on review"},
 	}
 	s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{
-		active: func() ([]Bead, error) { return beads, nil },
+		active: func() ([]Task, error) { return tasks, nil },
 	}, "iphone181")
 	s.now = func() time.Time { return now }
 
@@ -685,22 +685,22 @@ CLASS: 6 — non-prod deploy`
 	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	byBead := map[string]inboxQuestion{}
+	byTask := map[string]inboxQuestion{}
 	for _, item := range snap.Questions {
-		byBead[item.Bead] = item
+		byTask[item.Task] = item
 	}
-	if st := byBead["task-stale"]; st.Kind != "options" || !st.Tappable || !strings.Contains(st.Question, "Deploy to eu-west?") {
+	if st := byTask["task-stale"]; st.Kind != "options" || !st.Tappable || !strings.Contains(st.Question, "Deploy to eu-west?") {
 		t.Errorf("stale card should fall back to live OPTIONS note: %+v", st)
 	}
 	// Verify minted link still carries live q.Hash.
-	tok := strings.TrimPrefix(byBead["task-stale"].Options[0].Path, "/tap/")
+	tok := strings.TrimPrefix(byTask["task-stale"].Options[0].Path, "/tap/")
 	if c, err := parseTapToken(s.secret, tok, now); err != nil || c.Hash != q.Hash {
 		t.Errorf("fallback token hash = %q, want %q (err=%v)", c.Hash, q.Hash, err)
 	}
-	if ans := byBead["task-ans"]; ans.Kind != "free_text" || !strings.Contains(ans.Question, "confirm the rollout window") {
+	if ans := byTask["task-ans"]; ans.Kind != "free_text" || !strings.Contains(ans.Question, "confirm the rollout window") {
 		t.Errorf("already-answered card should fall back to free text: %+v", ans)
 	}
-	if ro := byBead["task-ro"]; ro.Kind != "structured" || ro.Tappable || len(ro.Options) != 2 || ro.Options[0].Path != "" {
+	if ro := byTask["task-ro"]; ro.Kind != "structured" || ro.Tappable || len(ro.Options) != 2 || ro.Options[0].Path != "" {
 		t.Errorf("card without OPTIONS note should be read-only structured: %+v", ro)
 	}
 }
@@ -716,10 +716,10 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 	cfg.Autonomy.Prod = []string{"*prod*"}
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181", "ipad"}}
 
-	b := Bead{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply production change"}
+	b := Task{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply production change"}
 	previewPath := writePulumiPreviewFile(t, tmp)
 	p := Plan{
-		Bead: b.ID,
+		Task: b.ID,
 		Steps: []Step{{
 			Op:     "iac.apply",
 			Target: "pulumi:org/app/prod",
@@ -731,19 +731,19 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 		{At: now.Add(-2 * time.Minute), Kind: planNeedsMe, Class: 8, Why: "waiting for TJ"},
 	}, now)
 
-	otherPlan := Plan{Bead: "task-other", Steps: []Step{{Op: opOpaque, Text: "echo other"}}}
-	otherDigest := writeCheckedPlanFixture(t, cfg, Bead{ID: "task-other", Status: StatusNeedsMe}, otherPlan, nil, now)
+	otherPlan := Plan{Task: "task-other", Steps: []Step{{Op: opOpaque, Text: "echo other"}}}
+	otherDigest := writeCheckedPlanFixture(t, cfg, Task{ID: "task-other", Status: StatusNeedsMe}, otherPlan, nil, now)
 
 	penv := promptEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			if id == b.ID {
 				return b, nil
 			}
-			return Bead{ID: id, Status: StatusNeedsMe}, nil
+			return Task{ID: id, Status: StatusNeedsMe}, nil
 		},
 	}
 	s := newTestInboxServer(t, cfg, penv, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{b}, nil },
+		active: func() ([]Task, error) { return []Task{b}, nil },
 	}, "iphone181")
 	curNow := now
 	s.now = func() time.Time { return curNow }
@@ -812,7 +812,7 @@ func TestTapInboxPlanConfirmAndPostApproval(t *testing.T) {
 	}
 	foundApproval := false
 	for _, r := range recs {
-		if r.Kind == journalCheck && r.Action == "plan" && r.Pass && r.Bead == b.ID && strings.Contains(r.Text, "approved by human via tap (device iphone181)") {
+		if r.Kind == journalCheck && r.Action == "plan" && r.Pass && r.Task == b.ID && strings.Contains(r.Text, "approved by human via tap (device iphone181)") {
 			foundApproval = true
 		}
 	}
@@ -879,14 +879,14 @@ func TestTapInboxPiAskExpiredPlanAndEndToEndTap(t *testing.T) {
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
 	// Expired plan (never ran, prior approval lapsed): must appear in Section 3.
-	expPlan := Plan{Bead: "task-exp", Steps: []Step{{Op: opOpaque, Text: "deploy staging"}}}
-	expDigest := writeCheckedPlanFixture(t, cfg, Bead{ID: "task-exp", Status: StatusInProgress}, expPlan, []planEvent{
+	expPlan := Plan{Task: "task-exp", Steps: []Step{{Op: opOpaque, Text: "deploy staging"}}}
+	expDigest := writeCheckedPlanFixture(t, cfg, Task{ID: "task-exp", Status: StatusInProgress}, expPlan, []planEvent{
 		{At: now.Add(-2 * time.Hour), Kind: planChecked, Class: 9, Pass: false, Why: "above level"},
 		{At: now.Add(-2 * time.Hour), Kind: planApproved, Class: 9, Pass: true, By: "TJ", Expires: now.Add(-1 * time.Hour)},
 	}, now)
 
 	// Blocked pi worker waiting on a control-socket ask.
-	piBead := Bead{ID: "task-pi", Status: StatusInProgress, Title: "Pi ask worker"}
+	piTask := Task{ID: "task-pi", Status: StatusInProgress, Title: "Pi ask worker"}
 	piAgent := Agent{Name: "task-pi", Kind: "pi", Status: "blocked", PaneID: "w9:p1"}
 	ask := &piAsk{
 		ID:      "ask-42",
@@ -899,11 +899,11 @@ func TestTapInboxPiAskExpiredPlanAndEndToEndTap(t *testing.T) {
 	var notes []string
 
 	penv := promptEnv{
-		show: func(id string) (Bead, error) {
-			if id == piBead.ID {
-				return piBead, nil
+		show: func(id string) (Task, error) {
+			if id == piTask.ID {
+				return piTask, nil
 			}
-			return Bead{ID: id, Status: StatusInProgress}, nil
+			return Task{ID: id, Status: StatusInProgress}, nil
 		},
 		agent: func(_, name string) (*Agent, error) {
 			if name == piAgent.Name {
@@ -929,7 +929,7 @@ func TestTapInboxPiAskExpiredPlanAndEndToEndTap(t *testing.T) {
 		level: func(string) (int, string) { return 4, "" },
 	}
 	s := newTestInboxServer(t, cfg, penv, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{piBead}, nil },
+		active: func() ([]Task, error) { return []Task{piTask}, nil },
 		agents: func() ([]Agent, error) { return []Agent{piAgent}, nil },
 	}, "iphone181")
 	s.now = func() time.Time { return now }
@@ -942,7 +942,7 @@ func TestTapInboxPiAskExpiredPlanAndEndToEndTap(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Prompts) != 1 || snap.Prompts[0].Bead != "task-pi" || !strings.Contains(strings.Join(snap.Prompts[0].Lines, "\n"), "git push origin feat/demo") {
+	if len(snap.Prompts) != 1 || snap.Prompts[0].Task != "task-pi" || !strings.Contains(strings.Join(snap.Prompts[0].Lines, "\n"), "git push origin feat/demo") {
 		t.Fatalf("pi ask prompt = %+v", snap.Prompts)
 	}
 	if len(snap.Plans) != 1 || snap.Plans[0].Digest != expDigest || snap.Plans[0].Status != planExpired {
@@ -971,56 +971,56 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
-	freeBead := Bead{
+	freeTask := Task{
 		ID:     "task-free",
 		Status: StatusNeedsMe,
 		Title:  "Clarify naming",
 		Notes:  "Should we keep the existing subcommand name?\nCLASS: 2 — cli naming",
 	}
-	optsBead := Bead{
+	optsTask := Task{
 		ID:     "task-opts",
 		Status: StatusNeedsMe,
 		Title:  "Choose rollout order",
 		Notes:  questionNotes,
 	}
-	emptyBead := Bead{
+	emptyTask := Task{
 		ID:     "task-empty",
 		Status: StatusNeedsMe,
 		Title:  "No notes yet",
 		Notes:  "",
 	}
-	runBead := Bead{
+	runTask := Task{
 		ID:     "task-run",
 		Status: StatusNeedsMe,
 		Title:  "Login needed",
 		Notes:  "RUN: aws sso login\nwhy: token expired",
 	}
 
-	byID := map[string]*Bead{
-		freeBead.ID:  &freeBead,
-		optsBead.ID:  &optsBead,
-		emptyBead.ID: &emptyBead,
-		runBead.ID:   &runBead,
+	byID := map[string]*Task{
+		freeTask.ID:  &freeTask,
+		optsTask.ID:  &optsTask,
+		emptyTask.ID: &emptyTask,
+		runTask.ID:   &runTask,
 	}
 	agents := map[string]*Agent{
 		"task-free": {Name: "task-free", Kind: "pi", Status: "idle", PaneID: "w1:p1"},
 		"task-opts": {Name: "task-opts", Kind: "pi", Status: "idle", PaneID: "w1:p2"},
 	}
-	notesByBead := map[string][]string{}
-	toldByBead := map[string][]string{}
+	notesByTask := map[string][]string{}
+	toldByTask := map[string][]string{}
 
 	penv := promptEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			if b, ok := byID[id]; ok {
 				return *b, nil
 			}
-			return Bead{}, errors.New("not found")
+			return Task{}, errors.New("not found")
 		},
 		agent: func(_, name string) (*Agent, error) {
 			return agents[name], nil
 		},
 		note: func(id, text string) error {
-			notesByBead[id] = append(notesByBead[id], text)
+			notesByTask[id] = append(notesByTask[id], text)
 			if b, ok := byID[id]; ok {
 				b.Notes += "\n" + text
 			}
@@ -1033,7 +1033,7 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 			return nil
 		},
 		tell: func(_ string, a *Agent, text string) error {
-			toldByBead[a.Name] = append(toldByBead[a.Name], text)
+			toldByTask[a.Name] = append(toldByTask[a.Name], text)
 			return nil
 		},
 		sleep: func(time.Duration) {},
@@ -1041,8 +1041,8 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 	}
 	penv.commitAnswer = fixtureAnswerWriter(penv)
 	ienv := &tapInboxEnv{
-		active: func() ([]Bead, error) {
-			return []Bead{*byID["task-free"], *byID["task-opts"], *byID["task-empty"], *byID["task-run"]}, nil
+		active: func() ([]Task, error) {
+			return []Task{*byID["task-free"], *byID["task-opts"], *byID["task-empty"], *byID["task-run"]}, nil
 		},
 		agents: func() ([]Agent, error) {
 			return []Agent{*agents["task-free"], *agents["task-opts"]}, nil
@@ -1060,19 +1060,19 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	qByBead := map[string]inboxQuestion{}
+	qByTask := map[string]inboxQuestion{}
 	for _, q := range snap.Questions {
-		qByBead[q.Bead] = q
+		qByTask[q.Task] = q
 	}
-	if qEmpty := qByBead["task-empty"]; qEmpty.Kind != "free_text" || qEmpty.Tappable || qEmpty.FreeText != nil {
-		t.Fatalf("empty needs_me bead should stay read-only: %+v", qEmpty)
+	if qEmpty := qByTask["task-empty"]; qEmpty.Kind != "free_text" || qEmpty.Tappable || qEmpty.FreeText != nil {
+		t.Fatalf("empty needs_me task should stay read-only: %+v", qEmpty)
 	}
-	if qRun := qByBead["task-run"]; qRun.Kind != "run" || qRun.Tappable || qRun.FreeText != nil {
-		t.Fatalf("RUN bead must never be tappable: %+v", qRun)
+	if qRun := qByTask["task-run"]; qRun.Kind != "run" || qRun.Tappable || qRun.FreeText != nil {
+		t.Fatalf("RUN task must never be tappable: %+v", qRun)
 	}
 
-	// 1. Free-text-only bead: follow /inbox free_text.path -> GET confirm -> over-limit refusal -> valid POST -> replay refused.
-	ftPath := qByBead["task-free"].FreeText.Path
+	// 1. Free-text-only task: follow /inbox free_text.path -> GET confirm -> over-limit refusal -> valid POST -> replay refused.
+	ftPath := qByTask["task-free"].FreeText.Path
 	confirmRec := inboxRequest(s, http.MethodGet, ftPath, "", tapPhoneAddr)
 	if confirmRec.Code != http.StatusOK || !strings.Contains(confirmRec.Body.String(), "Should we keep the existing subcommand name?") || !strings.Contains(confirmRec.Body.String(), `maxlength="2000"`) {
 		t.Fatalf("free-text confirm = %d %q", confirmRec.Code, confirmRec.Body.String())
@@ -1091,18 +1091,18 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 	if byID["task-free"].Status != StatusInProgress {
 		t.Fatalf("task-free status = %s, want in_progress", byID["task-free"].Status)
 	}
-	if len(notesByBead["task-free"]) != 1 || !strings.HasPrefix(notesByBead["task-free"][0], "NEEDS_ME ANSWERED: free text to ") || !strings.HasSuffix(notesByBead["task-free"][0], ": "+verbatim) {
-		t.Fatalf("task-free notes = %q", notesByBead["task-free"])
+	if len(notesByTask["task-free"]) != 1 || !strings.HasPrefix(notesByTask["task-free"][0], "NEEDS_ME ANSWERED: free text to ") || !strings.HasSuffix(notesByTask["task-free"][0], ": "+verbatim) {
+		t.Fatalf("task-free notes = %q", notesByTask["task-free"])
 	}
-	if len(toldByBead["task-free"]) != 1 || !strings.Contains(toldByBead["task-free"][0], verbatim) {
-		t.Fatalf("task-free told = %q", toldByBead["task-free"])
+	if len(toldByTask["task-free"]) != 1 || !strings.Contains(toldByTask["task-free"][0], verbatim) {
+		t.Fatalf("task-free told = %q", toldByTask["task-free"])
 	}
 	if replayRec := inboxRequest(s, http.MethodPost, ftPath, url.Values{"text": {"again"}}.Encode(), tapPhoneAddr); replayRec.Code != http.StatusConflict {
 		t.Fatalf("replay POST = %d, want 409", replayRec.Code)
 	}
 
-	// 2. OPTIONS bead: follow option 2 link -> GET confirm -> POST option 2 + verbatim text.
-	opt2Path := qByBead["task-opts"].Options[1].Path
+	// 2. OPTIONS task: follow option 2 link -> GET confirm -> POST option 2 + verbatim text.
+	opt2Path := qByTask["task-opts"].Options[1].Path
 	confirm2 := inboxRequest(s, http.MethodGet, opt2Path, "", tapPhoneAddr)
 	if confirm2.Code != http.StatusOK || !strings.Contains(confirm2.Body.String(), "Answer 2. One region first, then the rest") || !strings.Contains(confirm2.Body.String(), `<textarea`) {
 		t.Fatalf("option 2 confirm = %d %q", confirm2.Code, confirm2.Body.String())
@@ -1115,11 +1115,11 @@ func TestTapInboxFreeTextAndOptionPlusTextEndToEnd(t *testing.T) {
 	if byID["task-opts"].Status != StatusInProgress {
 		t.Fatalf("task-opts status = %s", byID["task-opts"].Status)
 	}
-	if len(notesByBead["task-opts"]) != 1 || !strings.HasPrefix(notesByBead["task-opts"][0], "NEEDS_ME ANSWERED: 2 ") || !strings.HasSuffix(notesByBead["task-opts"][0], ": "+extra) {
-		t.Fatalf("task-opts notes = %q", notesByBead["task-opts"])
+	if len(notesByTask["task-opts"]) != 1 || !strings.HasPrefix(notesByTask["task-opts"][0], "NEEDS_ME ANSWERED: 2 ") || !strings.HasSuffix(notesByTask["task-opts"][0], ": "+extra) {
+		t.Fatalf("task-opts notes = %q", notesByTask["task-opts"])
 	}
-	if len(toldByBead["task-opts"]) != 1 || !strings.Contains(toldByBead["task-opts"][0], "2. One region first, then the rest") || !strings.Contains(toldByBead["task-opts"][0], extra) {
-		t.Fatalf("task-opts told = %q", toldByBead["task-opts"])
+	if len(toldByTask["task-opts"]) != 1 || !strings.Contains(toldByTask["task-opts"][0], "2. One region first, then the rest") || !strings.Contains(toldByTask["task-opts"][0], extra) {
+		t.Fatalf("task-opts told = %q", toldByTask["task-opts"])
 	}
 }
 
@@ -1162,7 +1162,7 @@ func parseInboxEvidenceLinkBlocks(t *testing.T, html string) []parsedEvLinksDiv 
 	return blocks
 }
 
-func renderSingleQuestionInbox(t *testing.T, b Bead, card *tapQuestionCard) (inboxSnapshot, string) {
+func renderSingleQuestionInbox(t *testing.T, b Task, card *tapQuestionCard) (inboxSnapshot, string) {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -1177,11 +1177,11 @@ func renderSingleQuestionInbox(t *testing.T, b Bead, card *tapQuestionCard) (inb
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 	penv := promptEnv{
 		cfg:   cfg,
-		show:  func(string) (Bead, error) { return b, nil },
+		show:  func(string) (Task, error) { return b, nil },
 		level: func(string) (int, string) { return 4, "" },
 	}
 	ienv := &tapInboxEnv{
-		active:    func() ([]Bead, error) { return []Bead{b}, nil },
+		active:    func() ([]Task, error) { return []Task{b}, nil },
 		agents:    func() ([]Agent, error) { return nil, nil },
 		loadState: func() TickerState { return TickerState{} },
 	}

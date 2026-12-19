@@ -45,7 +45,7 @@ const (
 	frictionMaxSummaryRunes  = 240
 	frictionMaxDetailRunes   = 600
 	frictionMaxToolRunes     = 120
-	frictionMaxBeadRunes     = 64
+	frictionMaxTaskRunes     = 64
 	frictionMaxRoleRunes     = 64
 	frictionMaxLineBytes     = 1 << 20
 	frictionDefaultListLimit = 50
@@ -94,7 +94,7 @@ type FrictionRecord struct {
 	Summary     string    `json:"summary"`
 	Detail      string    `json:"detail,omitempty"`
 	Tool        string    `json:"tool,omitempty"`
-	Bead        string    `json:"bead,omitempty"`
+	Task        string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Role        string    `json:"role,omitempty"`
 	Source      string    `json:"source,omitempty"`
 	Fingerprint string    `json:"fingerprint"`
@@ -107,7 +107,7 @@ type FrictionInput struct {
 	Summary  string
 	Detail   string
 	Tool     string
-	Bead     string
+	Task     string
 	Role     string
 	Source   string
 	At       time.Time
@@ -243,11 +243,11 @@ func sanitizeFrictionLine(raw string, maxRunes int) (string, bool) {
 	return truncateDesktopLine(s, maxRunes), redacted
 }
 
-func frictionNormalizedSummary(summary, tool, bead string) string {
-	if norm := normalizeEvidencePhrase(summary, bead); norm != "" {
+func frictionNormalizedSummary(summary, tool, task string) string {
+	if norm := normalizeEvidencePhrase(summary, task); norm != "" {
 		return norm
 	}
-	if norm := normalizeEvidencePhrase(tool, bead); norm != "" {
+	if norm := normalizeEvidencePhrase(tool, task); norm != "" {
 		return norm
 	}
 	return evidenceSlug(summary, 64)
@@ -279,11 +279,11 @@ func recordFrictionInDir(stateRoot string, in FrictionInput) (FrictionRecord, bo
 		}
 	}
 
-	bead := strings.TrimSpace(in.Bead)
-	if bead != "" && (len(bead) > frictionMaxBeadRunes || !beadName.MatchString(bead)) {
+	task := strings.TrimSpace(in.Task)
+	if task != "" && (len(task) > frictionMaxTaskRunes || !taskName.MatchString(task)) {
 		return FrictionRecord{}, false, &frictionValidationError{
-			Field:   "bead",
-			Message: fmt.Sprintf("invalid bead id %q", in.Bead),
+			Field:   compatTaskKey,
+			Message: fmt.Sprintf("invalid task id %q", in.Task),
 		}
 	}
 
@@ -319,7 +319,7 @@ func recordFrictionInDir(stateRoot string, in FrictionInput) (FrictionRecord, bo
 	}
 	at = at.UTC()
 
-	norm := frictionNormalizedSummary(summary, tool, bead)
+	norm := frictionNormalizedSummary(summary, tool, task)
 	rec := FrictionRecord{
 		Version:     frictionSchemaVersion,
 		At:          at,
@@ -327,7 +327,7 @@ func recordFrictionInDir(stateRoot string, in FrictionInput) (FrictionRecord, bo
 		Summary:     summary,
 		Detail:      detail,
 		Tool:        tool,
-		Bead:        bead,
+		Task:        task,
 		Role:        role,
 		Source:      strings.TrimSpace(in.Source),
 		Fingerprint: frictionPatternFingerprint(cat, norm),
@@ -453,15 +453,15 @@ func inferFrictionRoleFromEnv(getenv func(string) string) string {
 	case layerDesk:
 		return mcpProfileDesk
 	}
-	if bead := strings.TrimSpace(getenv("QUARTERMASTER_BEAD")); bead != "" && beadName.MatchString(bead) {
+	if task := strings.TrimSpace(getenv(compatEnvTask)); task != "" && taskName.MatchString(task) {
 		return roleImplementer
 	}
 	return ""
 }
 
-func inferFrictionBeadFromEnv(getenv func(string) string) string {
-	if bead := strings.TrimSpace(getenv("QUARTERMASTER_BEAD")); bead != "" && len(bead) <= frictionMaxBeadRunes && beadName.MatchString(bead) {
-		return bead
+func inferFrictionTaskFromEnv(getenv func(string) string) string {
+	if task := strings.TrimSpace(getenv(compatEnvTask)); task != "" && len(task) <= frictionMaxTaskRunes && taskName.MatchString(task) {
+		return task
 	}
 	return ""
 }
@@ -494,7 +494,7 @@ func frictionReportCmd(e frictionCmdEnv, args []string) error {
 	detailFlag := fs.String("detail", "", "optional additional context or error excerpt")
 	toolFlag := fs.String("tool", "", "optional tool or command name involved")
 	commandFlag := fs.String("command", "", "alias for --tool")
-	beadFlag := fs.String("bead", "", "optional bead id (defaults to QUARTERMASTER_BEAD when set)")
+	taskFlag := fs.String(compatTaskKey, "", "optional task id (defaults to QUARTERMASTER_BEAD when set)")
 	roleFlag := fs.String("role", "", "optional role name (defaults to launcher env role when set)")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
 
@@ -530,9 +530,9 @@ func frictionReportCmd(e frictionCmdEnv, args []string) error {
 		return errors.New(strings.TrimSpace(frictionUsage))
 	}
 
-	bead := strings.TrimSpace(*beadFlag)
-	if bead == "" {
-		bead = inferFrictionBeadFromEnv(e.getenv)
+	task := strings.TrimSpace(*taskFlag)
+	if task == "" {
+		task = inferFrictionTaskFromEnv(e.getenv)
 	}
 	role := strings.TrimSpace(*roleFlag)
 	if role == "" {
@@ -544,7 +544,7 @@ func frictionReportCmd(e frictionCmdEnv, args []string) error {
 		Summary:  summary,
 		Detail:   *detailFlag,
 		Tool:     tool,
-		Bead:     bead,
+		Task:     task,
 		Role:     role,
 		Source:   "cli",
 		At:       e.clock().UTC(),
@@ -568,7 +568,7 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 	fs.SetOutput(io.Discard)
 	sinceFlag := fs.String("since", "", "lookback window (Nh, Nd, or YYYY-MM-DD)")
 	categoryFlag := fs.String("category", "", "filter by category: env, tooling, harness, docs, ci, or other")
-	beadFlag := fs.String("bead", "", "filter by bead id")
+	taskFlag := fs.String(compatTaskKey, "", "filter by task id")
 	limitFlag := fs.Int("limit", frictionDefaultListLimit, "maximum entries to show (0 for all)")
 	jsonFlag := fs.Bool("json", false, "emit JSON output")
 
@@ -594,9 +594,9 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 	if catFilter != "" && !isValidFrictionCategory(catFilter) {
 		return fmt.Errorf("invalid friction category %q (allowed: %s)", *categoryFlag, strings.Join(frictionCategories, ", "))
 	}
-	beadFilter := strings.TrimSpace(*beadFlag)
-	if beadFilter != "" && !beadName.MatchString(beadFilter) {
-		return fmt.Errorf("invalid bead id %q", *beadFlag)
+	taskFilter := strings.TrimSpace(*taskFlag)
+	if taskFilter != "" && !taskName.MatchString(taskFilter) {
+		return fmt.Errorf("invalid task id %q", *taskFlag)
 	}
 
 	var since time.Time
@@ -618,11 +618,11 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 		if catFilter != "" && cat != catFilter {
 			continue
 		}
-		bead := strings.TrimSpace(r.Bead)
-		if !beadName.MatchString(bead) {
-			bead = ""
+		task := strings.TrimSpace(r.Task)
+		if !taskName.MatchString(task) {
+			task = ""
 		}
-		if beadFilter != "" && bead != beadFilter {
+		if taskFilter != "" && task != taskFilter {
 			continue
 		}
 		summary, _ := sanitizeFrictionLine(r.Summary, frictionMaxSummaryRunes)
@@ -643,7 +643,7 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 		}
 		fp := strings.TrimSpace(r.Fingerprint)
 		if fp == "" {
-			fp = frictionPatternFingerprint(cat, frictionNormalizedSummary(summary, tool, bead))
+			fp = frictionPatternFingerprint(cat, frictionNormalizedSummary(summary, tool, task))
 		}
 		filtered = append(filtered, FrictionRecord{
 			Version:     r.Version,
@@ -652,7 +652,7 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 			Summary:     summary,
 			Detail:      detail,
 			Tool:        tool,
-			Bead:        bead,
+			Task:        task,
 			Role:        role,
 			Source:      strings.TrimSpace(r.Source),
 			Fingerprint: fp,
@@ -673,12 +673,12 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(e.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "AT\tCATEGORY\tBEAD\tROLE\tTOOL\tFINGERPRINT\tSUMMARY")
+	fmt.Fprintln(tw, "AT\tCATEGORY\tTASK\tROLE\tTOOL\tFINGERPRINT\tSUMMARY")
 	for _, r := range filtered {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			r.At.UTC().Format("2006-01-02 15:04Z"),
 			r.Category,
-			orDefault(r.Bead, "-"),
+			orDefault(r.Task, "-"),
 			orDefault(r.Role, "-"),
 			orDefault(r.Tool, "-"),
 			r.Fingerprint,

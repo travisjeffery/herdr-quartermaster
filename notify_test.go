@@ -38,7 +38,7 @@ func setupNotifyTestEnv(t *testing.T) (Config, string, string) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", stDir)
 	cfg := defaultConfig()
 	cfg.Repo = repoDir
-	cfg.BeadsDir = filepath.Join(repoDir, ".beads")
+	cfg.TasksDir = filepath.Join(repoDir, ".beads")
 	return cfg, cfgDir, stDir
 }
 
@@ -347,7 +347,7 @@ func TestNotifyWebhookJSONTextAndRedaction(t *testing.T) {
 
 	milestone := desktopMilestone{
 		Key:     desktopMilestoneKey("pr_merged", "task-42", "https://github.com/acme/app/pull/42"),
-		Bead:    "task-42",
+		Task:    "task-42",
 		Reason:  "pr_merged",
 		Summary: "task-42: acme/app#42 merged — Add caching",
 		PR:      "acme/app#42",
@@ -363,7 +363,7 @@ func TestNotifyWebhookJSONTextAndRedaction(t *testing.T) {
 	if gotJSON.Title != "Quartermaster: PR merged" || !strings.Contains(gotJSON.Body, "acme/app#42 merged") {
 		t.Fatalf("unexpected JSON title/body: %q / %q", gotJSON.Title, gotJSON.Body)
 	}
-	if len(gotJSON.Items) != 1 || gotJSON.Items[0].Bead != "task-42" || gotJSON.Items[0].PR != "acme/app#42" {
+	if len(gotJSON.Items) != 1 || gotJSON.Items[0].Task != "task-42" || gotJSON.Items[0].PR != "acme/app#42" {
 		t.Fatalf("unexpected JSON items: %+v", gotJSON.Items)
 	}
 	if !strings.HasPrefix(gotJSONCT, "application/json") || gotAuth != secretToken || gotSource != "qm-test" {
@@ -471,7 +471,7 @@ func TestNotifyCommandSinkStdinExitAndTimeoutCleanup(t *testing.T) {
 		Title:    "Quartermaster: PR ready to merge",
 		Body:     "task-9: acme/app#9 ready to merge (approved)",
 		InboxURL: "http://100.64.0.5:8642/inbox",
-		Items:    []NotifyItem{{Bead: "task-9", Reason: "pr_ready", Summary: "task-9: acme/app#9 ready to merge (approved)", PR: "acme/app#9"}},
+		Items:    []NotifyItem{{Task: "task-9", Reason: "pr_ready", Summary: "task-9: acme/app#9 ready to merge (approved)", PR: "acme/app#9"}},
 	}
 	res := deliverCommand(context.Background(), NotifyCommandConfig{
 		Name: "ok-cmd",
@@ -593,7 +593,7 @@ func TestNotifySanitizationStripsSecretsAndTapTokensPreservesInboxURL(t *testing
 	}, "\n")
 
 	th := Thread{
-		Bead: Bead{
+		Task: Task{
 			ID:     "task-sec",
 			Title:  "Rotate credentials",
 			Status: StatusNeedsMe,
@@ -687,8 +687,8 @@ func TestNotifyEventFilteringCooldownRestartAndDesktopDisabled(t *testing.T) {
 	openPR := &PR{Number: 10, Title: "Ship parser", URL: "https://github.com/acme/app/pull/10", State: "OPEN", HeadSHA: "s1"}
 	mergedPR := *openPR
 	mergedPR.State = "MERGED"
-	prev := snapshot(thread(Bead{ID: "task-10", Status: StatusInProgress}, agent("idle", 1), openPR), Snapshot{}, now)
-	thMerged := thread(Bead{ID: "task-10", Status: StatusInProgress}, agent("idle", 1), &mergedPR)
+	prev := snapshot(thread(Task{ID: "task-10", Status: StatusInProgress}, agent("idle", 1), openPR), Snapshot{}, now)
+	thMerged := thread(Task{ID: "task-10", Status: StatusInProgress}, agent("idle", 1), &mergedPR)
 
 	if dm := desktopMilestonesForTransition(thMerged, prev, false, cfg.Desktop); len(dm) != 0 {
 		t.Fatalf("expected desktopMilestonesForTransition empty when [desktop] disabled, got %+v", dm)
@@ -697,7 +697,7 @@ func TestNotifyEventFilteringCooldownRestartAndDesktopDisabled(t *testing.T) {
 	if len(ms1) != 1 || ms1[0].Reason != "pr_merged" {
 		t.Fatalf("expected 1 pr_merged milestone, got %+v", ms1)
 	}
-	blockedTh := Thread{Bead: Bead{ID: "task-blk", Title: "Waiting on vendor", Status: StatusBlocked}}
+	blockedTh := Thread{Task: Task{ID: "task-blk", Title: "Waiting on vendor", Status: StatusBlocked}}
 
 	// Tick 1: desktop stays untouched; merged-only gets pr_merged; blockers-and-green gets blocked.
 	if err := reconcileDesktopWith([]Thread{thMerged, blockedTh}, ms1, cfg.Desktop, now, func(_, _ string) desktopResult {
@@ -737,7 +737,7 @@ func TestNotifyEventFilteringCooldownRestartAndDesktopDisabled(t *testing.T) {
 	env.now = func() time.Time { return t2 }
 	m2 := desktopMilestone{
 		Key:     desktopMilestoneKey("pr_merged", "task-11", "https://github.com/acme/app/pull/11"),
-		Bead:    "task-11",
+		Task:    "task-11",
 		Reason:  "pr_merged",
 		Summary: "task-11: acme/app#11 merged — Fix race",
 		PR:      "acme/app#11",
@@ -766,7 +766,7 @@ func TestNotifyEventFilteringCooldownRestartAndDesktopDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	mu.Lock()
-	if len(mergedEv) != 2 || len(mergedEv[1].Items) != 1 || mergedEv[1].Items[0].Bead != "task-11" {
+	if len(mergedEv) != 2 || len(mergedEv[1].Items) != 1 || mergedEv[1].Items[0].Task != "task-11" {
 		t.Fatalf("pending item not flushed after cooldown/restart: %+v", mergedEv)
 	}
 	mu.Unlock()
@@ -807,7 +807,7 @@ func TestNotifyTickerAsyncDoesNotBlockSlowWebhook(t *testing.T) {
 	env := liveNotifyEnv(cfg, nil)
 	env.now = func() time.Time { return now }
 
-	th := Thread{Bead: Bead{ID: "task-async", Title: "Slow hook test", Status: StatusBlocked}}
+	th := Thread{Task: Task{ID: "task-async", Title: "Slow hook test", Status: StatusBlocked}}
 	t0 := time.Now()
 	if err := reconcileNotifyWith(ctx, cfg, env, []Thread{th}, nil, now, &wg); err != nil {
 		t.Fatal(err)
@@ -974,10 +974,10 @@ func TestNotifyTickerOnceEndToEndDesktopDisabled(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "task-ticker-1", Title: "Deploy API", Status: StatusNeedsMe, Notes: "QUESTION: Approve deploy?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 7 — prod"},
 	}
-	data, _ := json.Marshal(beads)
+	data, _ := json.Marshal(tasks)
 	t.Setenv("FIXTURE_BEADS", string(data))
 	write("bd", "printf '%s\\n' \"$FIXTURE_BEADS\"\n")
 	write("herdr", "printf '{\"result\":{\"agents\":[]}}\\n'\n")
@@ -1008,7 +1008,7 @@ func TestNotifyTickerOnceEndToEndDesktopDisabled(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(received) != 1 || received[0].Event != "needs_me" || len(received[0].Items) != 1 || received[0].Items[0].Bead != "task-ticker-1" {
+	if len(received) != 1 || received[0].Event != "needs_me" || len(received[0].Items) != 1 || received[0].Items[0].Task != "task-ticker-1" {
 		t.Fatalf("unexpected ticker.once notify payloads: %+v (logs: %s)", received, logs.String())
 	}
 }

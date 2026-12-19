@@ -106,7 +106,7 @@ func TestPlanBDRefuses(t *testing.T) {
 	}
 }
 
-func TestBDProxyPostgresGetenvStripsBeadsVars(t *testing.T) {
+func TestBDProxyPostgresGetenvStripsTasksVars(t *testing.T) {
 	base := map[string]string{
 		"PATH":        "/bin",
 		"BEADS_DIR":   "/elsewhere",
@@ -154,7 +154,7 @@ func TestBDProxyHelper(t *testing.T) {
 
 func TestBDProxyRejectsBadHost(t *testing.T) {
 	for _, host := range []string{"", "Server", "a b", "../x", "-x"} {
-		if err := bdProxy(Config{BeadsDir: "/b"}, []string{"--host", host}); err == nil || !strings.Contains(err.Error(), "not a host name") {
+		if err := bdProxy(Config{TasksDir: "/b"}, []string{"--host", host}); err == nil || !strings.Contains(err.Error(), "not a host name") {
 			t.Errorf("bdProxy(--host %q) = %v, want a host-name error", host, err)
 		}
 	}
@@ -200,7 +200,7 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 
 	fs := newFakeTaskStore()
 	cfg := Config{
-		BeadsDir: "/frozen/legacy/.beads",
+		TasksDir: "/frozen/legacy/.beads",
 		Store:    StoreConfig{Backend: storeBackendPG},
 	}
 
@@ -226,8 +226,8 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 				if backend != storeBackendPG {
 					t.Errorf("openTask backend = %q, want %q", backend, storeBackendPG)
 				}
-				if openCfg.BeadsDir != "" {
-					t.Errorf("openTask saw non-empty BeadsDir = %q", openCfg.BeadsDir)
+				if openCfg.TasksDir != "" {
+					t.Errorf("openTask saw non-empty TasksDir = %q", openCfg.TasksDir)
 				}
 				if got := getenv("BEADS_DIR"); got != "" {
 					t.Errorf("openTask getenv(BEADS_DIR) = %q, want empty", got)
@@ -252,7 +252,7 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bd-proxy create under postgres: %v", err)
 	}
-	var created Bead
+	var created Task
 	if err := json.Unmarshal([]byte(out), &created); err != nil || created.ID == "" || created.Title != "PG proxied task" {
 		t.Fatalf("bd-proxy create --json = %q, err=%v", out, err)
 	}
@@ -273,14 +273,14 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 		t.Fatalf("bd-proxy show with blank actor: %v", err)
 	}
 
-	// Works when BeadsDir is empty (no legacy .beads configured).
-	noBeadsCfg := Config{Store: StoreConfig{Backend: storeBackendPG}}
-	out, err = runProxy(t, noBeadsCfg, nil, []string{"--host", "server"},
+	// Works when TasksDir is empty (no legacy .beads configured).
+	noTasksCfg := Config{Store: StoreConfig{Backend: storeBackendPG}}
+	out, err = runProxy(t, noTasksCfg, nil, []string{"--host", "server"},
 		fmt.Sprintf(`'--json' 'show' '%s'`, created.ID))
 	if err != nil {
-		t.Fatalf("bd-proxy show without BeadsDir: %v", err)
+		t.Fatalf("bd-proxy show without TasksDir: %v", err)
 	}
-	var shown []Bead
+	var shown []Task
 	if err := json.Unmarshal([]byte(out), &shown); err != nil || len(shown) != 1 || shown[0].ID != created.ID {
 		t.Fatalf("bd-proxy show --json = %q, err=%v", out, err)
 	}
@@ -288,8 +288,8 @@ func TestBDProxyPostgresRoutesToCompatNeverLegacy(t *testing.T) {
 		t.Fatalf("note missing from task: %+v", shown[0])
 	}
 
-	// Omitting [store] still routes directly to Postgres compat without touching BeadsDir.
-	omittedCfg := Config{BeadsDir: "/frozen/legacy/.beads"}
+	// Omitting [store] still routes directly to Postgres compat without touching TasksDir.
+	omittedCfg := Config{TasksDir: "/frozen/legacy/.beads"}
 	if _, err := runProxy(t, omittedCfg, nil,
 		[]string{"--host", "server", "--bd", "/trap/legacy/bd"},
 		fmt.Sprintf(`'show' '%s'`, created.ID)); err != nil {
@@ -369,12 +369,12 @@ func TestBDProxyRefusesRetiredLegacyBackends(t *testing.T) {
 		cfg   Config
 		store string
 	}{
-		{"config_legacy", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendLegacy}}, ""},
-		{"config_dolt", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: "dolt"}}, ""},
-		{"config_mysql", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: "mysql"}}, ""},
-		{"config_beads", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: "beads"}}, ""},
-		{"env_legacy", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendPG}}, storeBackendLegacy},
-		{"env_dolt", Config{BeadsDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendPG}}, "dolt"},
+		{"config_legacy", Config{TasksDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendLegacy}}, ""},
+		{"config_dolt", Config{TasksDir: "/repo/.beads", Store: StoreConfig{Backend: "dolt"}}, ""},
+		{"config_mysql", Config{TasksDir: "/repo/.beads", Store: StoreConfig{Backend: "mysql"}}, ""},
+		{"config_beads", Config{TasksDir: "/repo/.beads", Store: StoreConfig{Backend: "beads"}}, ""},
+		{"env_legacy", Config{TasksDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendPG}}, storeBackendLegacy},
+		{"env_dolt", Config{TasksDir: "/repo/.beads", Store: StoreConfig{Backend: storeBackendPG}}, "dolt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := bdProxyWith(tc.cfg, []string{"--host", "server", "--bd", "/custom/bd"}, bdProxyRuntime{
@@ -416,9 +416,9 @@ func TestBDProxyPostgresSubprocessNeverExecsLegacyBD(t *testing.T) {
 	cfgDir := filepath.Join(dir, "config")
 	stateDir := filepath.Join(dir, "state")
 	binDir := filepath.Join(dir, "bin")
-	frozenBeads := filepath.Join(dir, "frozen-beads")
+	frozenTasks := filepath.Join(dir, "frozen-beads")
 	uninitStoreCfg := filepath.Join(dir, "pg-cfg-empty")
-	for _, d := range []string{cfgDir, stateDir, binDir, frozenBeads, uninitStoreCfg} {
+	for _, d := range []string{cfgDir, stateDir, binDir, frozenTasks, uninitStoreCfg} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -427,7 +427,7 @@ func TestBDProxyPostgresSubprocessNeverExecsLegacyBD(t *testing.T) {
 	trapBD := filepath.Join(binDir, "bd")
 	writeFile(t, trapBD, fmt.Sprintf("#!/bin/sh\necho TRAP > %s\nexit 99\n", shellQuote(trapSentinel)), 0o755)
 	cfgBody := fmt.Sprintf("repo = %q\nbeads_dir = %q\n\n[store]\nbackend = \"postgres\"\nconfig_dir = %q\n",
-		dir, frozenBeads, uninitStoreCfg)
+		dir, frozenTasks, uninitStoreCfg)
 	writeFile(t, filepath.Join(cfgDir, "config.toml"), cfgBody, 0o600)
 	key := filepath.Join(dir, "beads-key")
 	writeFile(t, key, "not a key\n", 0o600)
@@ -450,11 +450,11 @@ SSH_ORIGINAL_COMMAND="$*" exec "$QM_TEST_BIN" -test.run='^TestBDProxyHelper$'
 			"QM_BDPROXY_ARGS="+proxyArgs,
 			"QM_TEST_CONFIG_DIR="+cfgDir,
 			"QM_TEST_STATE_DIR="+stateDir,
-			"QM_TEST_BEADS_DIR="+frozenBeads,
+			"QM_TEST_BEADS_DIR="+frozenTasks,
 			"QM_BEADS_TARGET=desktop.example",
 			"QM_BEADS_KEY="+key,
 			"BEADS_ACTOR=worker-a",
-			"BEADS_DIR="+frozenBeads,
+			"BEADS_DIR="+frozenTasks,
 		)
 		var out, errb strings.Builder
 		cmd.Stdout, cmd.Stderr = &out, &errb
@@ -470,9 +470,9 @@ SSH_ORIGINAL_COMMAND="$*" exec "$QM_TEST_BIN" -test.run='^TestBDProxyHelper$'
 	if _, err := os.Stat(trapSentinel); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy trap bd was executed under postgres!")
 	}
-	entries, err := os.ReadDir(frozenBeads)
+	entries, err := os.ReadDir(frozenTasks)
 	if err != nil || len(entries) != 0 {
-		t.Fatalf("frozen beads dir modified: entries=%v err=%v", entries, err)
+		t.Fatalf("frozen tasks dir modified: entries=%v err=%v", entries, err)
 	}
 }
 
@@ -522,8 +522,8 @@ func TestBDProxyPostgresEndToEndNeverReachesLegacyBD(t *testing.T) {
 
 	cfgDir := filepath.Join(fx.root, "qm-cfg")
 	binDir := filepath.Join(fx.root, "bin")
-	frozenBeads := filepath.Join(fx.root, "frozen-beads")
-	for _, d := range []string{cfgDir, binDir, frozenBeads} {
+	frozenTasks := filepath.Join(fx.root, "frozen-beads")
+	for _, d := range []string{cfgDir, binDir, frozenTasks} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -553,7 +553,7 @@ backup_dir = %q
 socket_dir = %q
 database = %q
 port = %d
-`, fx.root, frozenBeads, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+`, fx.root, frozenTasks, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
 	writeFile(t, filepath.Join(cfgDir, "config.toml"), cfgBody, 0o600)
 
 	shimRun := func(proxyArgs, actor string, args ...string) (string, string, int) {
@@ -566,11 +566,11 @@ port = %d
 			"QM_BDPROXY_ARGS="+proxyArgs,
 			"QM_TEST_CONFIG_DIR="+cfgDir,
 			"QM_TEST_STATE_DIR="+fx.stateDir,
-			"QM_TEST_BEADS_DIR="+frozenBeads,
+			"QM_TEST_BEADS_DIR="+frozenTasks,
 			"QM_BEADS_TARGET=desktop.example",
 			"QM_BEADS_KEY="+key,
 			"BEADS_ACTOR="+actor,
-			"BEADS_DIR="+frozenBeads,
+			"BEADS_DIR="+frozenTasks,
 		)
 		var out, errb strings.Builder
 		cmd.Stdout, cmd.Stderr = &out, &errb
@@ -589,7 +589,7 @@ port = %d
 	if code != 0 {
 		t.Fatalf("create failed (exit %d): stdout=%q stderr=%q", code, out, errOut)
 	}
-	var created Bead
+	var created Task
 	if err := json.Unmarshal([]byte(out), &created); err != nil || created.ID == "" || created.Title != "Proxied PG task" {
 		t.Fatalf("create --json = %q, err=%v", out, err)
 	}
@@ -607,7 +607,7 @@ port = %d
 	if code != 0 {
 		t.Fatalf("show failed (exit %d): stdout=%q stderr=%q", code, out, errOut)
 	}
-	var shown []Bead
+	var shown []Task
 	if err := json.Unmarshal([]byte(out), &shown); err != nil || len(shown) != 1 || shown[0].ID != created.ID {
 		t.Fatalf("show --json = %q, err=%v", out, err)
 	}
@@ -634,7 +634,7 @@ port = %d
 	if code != 0 {
 		t.Fatalf("post-refusal show failed (exit %d): stdout=%q stderr=%q", code, out, errOut)
 	}
-	var after []Bead
+	var after []Task
 	if err := json.Unmarshal([]byte(out), &after); err != nil || len(after) != 1 || after[0].Status != store.StatusOpen {
 		t.Fatalf("task status after refused closes = %+v, err=%v; want open", after, err)
 	}
@@ -643,9 +643,9 @@ port = %d
 	if _, err := os.Stat(trapSentinel); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy trap bd was executed under postgres!")
 	}
-	entries, err := os.ReadDir(frozenBeads)
+	entries, err := os.ReadDir(frozenTasks)
 	if err != nil || len(entries) != 0 {
-		t.Fatalf("frozen beads dir modified: entries=%v err=%v", entries, err)
+		t.Fatalf("frozen tasks dir modified: entries=%v err=%v", entries, err)
 	}
 
 	// Verify bd-proxy.log recorded the requests without leaking arguments.

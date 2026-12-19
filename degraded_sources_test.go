@@ -205,7 +205,7 @@ echo "[]"
 	tk := Ticker{
 		cfg:   cfg,
 		herdr: newHerdr(),
-		beads: Beads{},
+		tasks: Tasks{},
 		gh:    GH{repo: cfg.Repo},
 		log:   log.New(io.Discard, "", 0),
 		now:   func() time.Time { return now },
@@ -377,7 +377,7 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 
 	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
 	prevLinearAt := now.Add(-2 * time.Hour)
-	existingBead := Bead{
+	existingTask := Task{
 		ID:        "b-lin-1",
 		Title:     "ENG-77 Stale task",
 		Status:    StatusOpen,
@@ -385,7 +385,7 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 		CreatedAt: now.Add(-10 * 24 * time.Hour),
 		UpdatedAt: now.Add(-5 * 24 * time.Hour),
 	}
-	newBead := Bead{
+	newTask := Task{
 		ID:        "b-lin-2",
 		Title:     "ENG-78 Newly stale task",
 		Status:    StatusOpen,
@@ -402,8 +402,8 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 		PRs:        map[string]PR{},
 		LastLinear: prevLinearAt,
 		Verified: map[string]VerifyMark{
-			existingBead.ID: {
-				Updated:  existingBead.UpdatedAt,
+			existingTask.ID: {
+				Updated:  existingTask.UpdatedAt,
 				Linear:   priorSig,
 				Evidence: map[string]evidence{evLinear: priorEv},
 				Line:     priorLine,
@@ -420,13 +420,13 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 	var events []Event
 	failLinear := true
 	env := verifyEnv{
-		beads:  func() ([]Bead, error) { return []Bead{existingBead, newBead}, nil },
-		closed: func() ([]Bead, error) { return nil, nil },
-		show: func(id string) (Bead, error) {
-			if id == newBead.ID {
-				return newBead, nil
+		tasks:  func() ([]Task, error) { return []Task{existingTask, newTask}, nil },
+		closed: func() ([]Task, error) { return nil, nil },
+		show: func(id string) (Task, error) {
+			if id == newTask.ID {
+				return newTask, nil
 			}
-			return existingBead, nil
+			return existingTask, nil
 		},
 		agents: func() ([]Agent, error) { return nil, nil },
 		linear: func(keys []string) (map[string]linearIssue, error) {
@@ -446,13 +446,13 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 	tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0), now: func() time.Time { return now }}
 	tk.verifyWithEnv(&st, env, now)
 
-	// 1. Outage pass: st.LastLinear frozen, existing bead's Linear mark/evidence/Line/Acted
-	// preserved, and newly seen bead's Linear mark cleared so recovery re-verifies it.
+	// 1. Outage pass: st.LastLinear frozen, existing task's Linear mark/evidence/Line/Acted
+	// preserved, and newly seen task's Linear mark cleared so recovery re-verifies it.
 	if !st.LastLinear.Equal(prevLinearAt) {
 		t.Fatalf("st.LastLinear advanced on error: got %v, want frozen %v", st.LastLinear, prevLinearAt)
 	}
 	loadVerifyStateInto(&st)
-	m1 := st.Verified[existingBead.ID]
+	m1 := st.Verified[existingTask.ID]
 	if m1.Linear != priorSig {
 		t.Fatalf("existing VerifyMark.Linear = %q, want preserved %q", m1.Linear, priorSig)
 	}
@@ -462,8 +462,8 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 	if m1.Line != priorLine || m1.Acted != priorLine {
 		t.Fatalf("existing VerifyMark Line/Acted = %q/%q, want preserved %q", m1.Line, m1.Acted, priorLine)
 	}
-	if m2 := st.Verified[newBead.ID]; m2.Linear != "" {
-		t.Fatalf("newly seen bead VerifyMark.Linear = %q, want empty during Linear outage", m2.Linear)
+	if m2 := st.Verified[newTask.ID]; m2.Linear != "" {
+		t.Fatalf("newly seen task VerifyMark.Linear = %q, want empty during Linear outage", m2.Linear)
 	}
 	store, err := loadSourceHealth()
 	if err != nil {
@@ -477,8 +477,8 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 		t.Fatalf("leaked linear oauth token: %q", lin.LastError)
 	}
 
-	// 2. Recovery pass: st.LastLinear advances, SourceLinear clears, existing bead keeps
-	// its evLinear evidence without emitting a duplicate flag, and newly seen bead gets verified.
+	// 2. Recovery pass: st.LastLinear advances, SourceLinear clears, existing task keeps
+	// its evLinear evidence without emitting a duplicate flag, and newly seen task gets verified.
 	failLinear = false
 	recoverAt := now.Add(time.Hour)
 	tk.now = func() time.Time { return recoverAt }
@@ -488,27 +488,27 @@ func TestVerifyWithEnvFreezesLinearMarkOnLinearError(t *testing.T) {
 		t.Fatalf("st.LastLinear after recovery = %v, want %v", st.LastLinear, recoverAt)
 	}
 	loadVerifyStateInto(&st)
-	m1 = st.Verified[existingBead.ID]
+	m1 = st.Verified[existingTask.ID]
 	if m1.Evidence[evLinear] != priorEv || m1.Acted != priorLine {
-		t.Fatalf("existing bead lost evLinear or Acted after recovery: %+v", m1)
+		t.Fatalf("existing task lost evLinear or Acted after recovery: %+v", m1)
 	}
-	m2 := st.Verified[newBead.ID]
+	m2 := st.Verified[newTask.ID]
 	if m2.Linear != "ENG-78=completed@2026-12-06T12:00:00Z" || m2.Evidence[evLinear].Class != evLinear {
-		t.Fatalf("newly seen bead was not verified on Linear recovery: %+v", m2)
+		t.Fatalf("newly seen task was not verified on Linear recovery: %+v", m2)
 	}
 	for _, ev := range events {
-		if ev.Bead == existingBead.ID {
-			t.Fatalf("existing bead emitted duplicate likely_stale event on Linear recovery: %+v", ev)
+		if ev.Task == existingTask.ID {
+			t.Fatalf("existing task emitted duplicate likely_stale event on Linear recovery: %+v", ev)
 		}
 	}
 	flaggedNew := false
 	for _, ev := range events {
-		if ev.Bead == newBead.ID {
+		if ev.Task == newTask.ID {
 			flaggedNew = true
 		}
 	}
 	if !flaggedNew {
-		t.Fatalf("newly seen bead did not emit likely_stale event on Linear recovery; events=%+v", events)
+		t.Fatalf("newly seen task did not emit likely_stale event on Linear recovery; events=%+v", events)
 	}
 	store, err = loadSourceHealth()
 	if err != nil {
@@ -528,8 +528,8 @@ func TestWatchPollFailureFreezesLastCheckedAndClearsOnRecovery(t *testing.T) {
 	env := WatchEnv{
 		Now:  func() time.Time { return now },
 		Logf: func(string, ...any) {},
-		Show: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusInProgress}, nil
+		Show: func(id string) (Task, error) {
+			return Task{ID: id, Status: StatusInProgress}, nil
 		},
 		RunGH: func(ctx context.Context, args ...string) ([]byte, error) {
 			if failProbe {
@@ -783,8 +783,8 @@ func TestWatchDegradationPersistsWhileAnotherWatchFails(t *testing.T) {
 	env := WatchEnv{
 		Now:  func() time.Time { return now },
 		Logf: func(string, ...any) {},
-		Show: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusInProgress}, nil
+		Show: func(id string) (Task, error) {
+			return Task{ID: id, Status: StatusInProgress}, nil
 		},
 		RunGH: func(ctx context.Context, args ...string) ([]byte, error) {
 			if strings.Contains(strings.Join(args, " "), "acme/broken") && failA {
@@ -951,11 +951,11 @@ func TestWatchDegradationClearsOnRetireWithLocalWatchAndAfterStoreError(t *testi
 		env := WatchEnv{
 			Now:  func() time.Time { return now },
 			Logf: func(string, ...any) {},
-			Show: func(id string) (Bead, error) {
+			Show: func(id string) (Task, error) {
 				if id == "task-fail" && closedFailing {
-					return Bead{ID: id, Status: StatusClosed}, nil
+					return Task{ID: id, Status: StatusClosed}, nil
 				}
-				return Bead{ID: id, Status: StatusInProgress}, nil
+				return Task{ID: id, Status: StatusInProgress}, nil
 			},
 			RunGH: func(ctx context.Context, args ...string) ([]byte, error) {
 				return nil, errors.New("gh api 503 unavailable")
@@ -967,9 +967,9 @@ func TestWatchDegradationClearsOnRetireWithLocalWatchAndAfterStoreError(t *testi
 			t.Fatal(err)
 		}
 		if _, _, err := addLocalWatch(cfg, env, Watch{
-			Bead:   "task-local",
+			Task:   "task-local",
 			Kind:   WatchKindSignal,
-			Params: WatchParams{Signal: &SignalWatchParams{Bead: "task-local", Name: "deploy"}},
+			Params: WatchParams{Signal: &SignalWatchParams{Task: "task-local", Name: "deploy"}},
 		}, func(w Watch) bool { return w.Params.Signal != nil && w.Params.Signal.Name == "deploy" }, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -986,7 +986,7 @@ func TestWatchDegradationClearsOnRetireWithLocalWatchAndAfterStoreError(t *testi
 			t.Fatalf("expected degraded watch after task-fail error, got %+v", store.Sources[SourceWatch])
 		}
 
-		// Pass 2: task-fail bead closes and retires while task-local (signal watch,
+		// Pass 2: task-fail task closes and retires while task-local (signal watch,
 		// ConsecutiveErrors==0) remains active and runs as a healthy no-op ->
 		// SourceWatch MUST clear instead of staying stuck degraded.
 		closedFailing = true

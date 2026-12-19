@@ -468,12 +468,12 @@ func sha256FileHex(p string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// AutoresearchManifest is written to <state>/autoresearch/<bead>/manifest.json
+// AutoresearchManifest is written to <state>/autoresearch/<task>/manifest.json
 // (mode 0600 inside a 0700 directory) and passed to Pi via
 // QUARTERMASTER_AUTORESEARCH_MANIFEST.
 type AutoresearchManifest struct {
 	Version             int               `json:"version"`
-	Bead                string            `json:"bead"`
+	Task                string            `json:"bead"` // compat: phase B (#434)
 	CreatedAt           time.Time         `json:"created_at"`
 	Workdir             string            `json:"workdir"`
 	BaseRef             string            `json:"base_ref,omitempty"`
@@ -491,8 +491,8 @@ type AutoresearchManifest struct {
 func autoresearchStateDir() string { return filepath.Join(stateDir(), "autoresearch") }
 
 func autoresearchManifestPath(id string) (string, error) {
-	if !beadName.MatchString(id) {
-		return "", fmt.Errorf("%w: invalid bead id %q", errAutoresearch, id)
+	if !taskName.MatchString(id) {
+		return "", fmt.Errorf("%w: invalid task id %q", errAutoresearch, id)
 	}
 	return filepath.Join(autoresearchStateDir(), id, "manifest.json"), nil
 }
@@ -532,7 +532,7 @@ func saveAutoresearchManifest(m AutoresearchManifest) (string, error) {
 	if err := validateAutoresearchManifestStruct(m); err != nil {
 		return "", err
 	}
-	p, err := autoresearchManifestPath(m.Bead)
+	p, err := autoresearchManifestPath(m.Task)
 	if err != nil {
 		return "", err
 	}
@@ -576,8 +576,8 @@ func validateAutoresearchManifestStruct(m AutoresearchManifest) error {
 	if m.Version != autoresearchManifestVersion {
 		return fmt.Errorf("%w: unsupported manifest version %d", errAutoresearch, m.Version)
 	}
-	if !beadName.MatchString(m.Bead) {
-		return fmt.Errorf("%w: invalid manifest bead id %q", errAutoresearch, m.Bead)
+	if !taskName.MatchString(m.Task) {
+		return fmt.Errorf("%w: invalid manifest task id %q", errAutoresearch, m.Task)
 	}
 	if strings.TrimSpace(m.Workdir) == "" {
 		return fmt.Errorf("%w: manifest workdir is required", errAutoresearch)
@@ -708,10 +708,10 @@ func (c Config) resolveAutoresearchMaxIterations(explicit int, harnessDir, workd
 	return 0, fmt.Errorf("%w: role:autoresearch requires a positive maxIterations bound (--max-iterations N, .auto/config.json maxIterations, or [autoresearch] default_max_iterations); unbounded campaigns fail closed (class %d)", errAutoresearch, classSpendUnknown)
 }
 
-func freshAutoresearchSpendCheck(recs []journalRecord, beadID string, since time.Time) (string, bool) {
+func freshAutoresearchSpendCheck(recs []journalRecord, taskID string, since time.Time) (string, bool) {
 	for i := len(recs) - 1; i >= 0; i-- {
 		r := recs[i]
-		if r.Kind != journalCheck || r.Bead != beadID || r.Action != "spend" || !r.Pass {
+		if r.Kind != journalCheck || r.Task != taskID || r.Action != "spend" || !r.Pass {
 			continue
 		}
 		if strings.TrimSpace(r.Amount) == "" || r.At.Before(since) {
@@ -724,8 +724,8 @@ func freshAutoresearchSpendCheck(recs []journalRecord, beadID string, since time
 
 // enforceAutoresearchDispatch enforces both mandatory spend-dial gating
 // (--action spend --amount <USD>) and dispatch autonomy class + hourly budget
-// for role:autoresearch beads. Missing spend bounds fail closed as class 7.
-func (c Config) enforceAutoresearchDispatch(b Bead, spendFlag, by string) (prefix string, spendUSD string, err error) {
+// for role:autoresearch tasks. Missing spend bounds fail closed as class 7.
+func (c Config) enforceAutoresearchDispatch(b Task, spendFlag, by string) (prefix string, spendUSD string, err error) {
 	now := time.Now()
 	spendUSD = strings.TrimSpace(spendFlag)
 	fromJournal := false
@@ -762,7 +762,7 @@ func (c Config) enforceAutoresearchDispatch(b Bead, spendFlag, by string) (prefi
 		_ = appendJournal(journalRecord{
 			At:     now,
 			Kind:   journalCheck,
-			Bead:   b.ID,
+			Task:   b.ID,
 			Class:  spendCls,
 			Action: "spend",
 			Amount: spendUSD,
@@ -773,9 +773,9 @@ func (c Config) enforceAutoresearchDispatch(b Bead, spendFlag, by string) (prefi
 	return prefix, spendUSD, nil
 }
 
-// effectiveBeadForAutoresearchLocks returns b augmented with lock:bench-cpu
+// effectiveTaskForAutoresearchLocks returns b augmented with lock:bench-cpu
 // when role is autoresearch and [autoresearch] require_bench_lock is enabled.
-func effectiveBeadForAutoresearchLocks(cfg Config, b Bead, role EffectiveRole) Bead {
+func effectiveTaskForAutoresearchLocks(cfg Config, b Task, role EffectiveRole) Task {
 	if role.Name != roleAutoresearch || !cfg.Autoresearch.requireBenchLock() {
 		return b
 	}
@@ -833,7 +833,7 @@ func copyRegularFile(src, dst string, mode os.FileMode) error {
 
 // AutoresearchPrepareOpts configures manifest preparation for one campaign.
 type AutoresearchPrepareOpts struct {
-	Bead                 string
+	Task                 string
 	Workdir              string
 	HarnessDir           string
 	BaseRef              string
@@ -850,10 +850,10 @@ type AutoresearchPrepareOpts struct {
 // prepareAutoresearchCampaign stages pinned .auto/ harness files into workdir
 // (when HarnessDir is set), installs the default .auto/hooks/after.sh if absent,
 // writes bounded maxIterations into .auto/config.json, hashes harness and frozen
-// files, and atomically persists <state>/autoresearch/<bead>/manifest.json (0600).
+// files, and atomically persists <state>/autoresearch/<task>/manifest.json (0600).
 func prepareAutoresearchCampaign(cfg Config, opts AutoresearchPrepareOpts) (AutoresearchManifest, string, error) {
-	if !beadName.MatchString(opts.Bead) {
-		return AutoresearchManifest{}, "", fmt.Errorf("%w: invalid bead id %q", errAutoresearch, opts.Bead)
+	if !taskName.MatchString(opts.Task) {
+		return AutoresearchManifest{}, "", fmt.Errorf("%w: invalid task id %q", errAutoresearch, opts.Task)
 	}
 	workdir := strings.TrimSpace(opts.Workdir)
 	if workdir == "" {
@@ -1114,7 +1114,7 @@ func prepareAutoresearchCampaign(cfg Config, opts AutoresearchPrepareOpts) (Auto
 
 	m := AutoresearchManifest{
 		Version:             autoresearchManifestVersion,
-		Bead:                opts.Bead,
+		Task:                opts.Task,
 		CreatedAt:           time.Now().UTC(),
 		Workdir:             absWorkdir,
 		BaseRef:             baseRef,
@@ -1365,26 +1365,26 @@ func checkAutoresearchCleanRefWithBase(dir, baseBranch, headRef string, includeS
 	return nil, nil
 }
 
-// isAutoresearchBead reports whether bead b belongs to an autoresearch campaign
+// isAutoresearchTask reports whether task b belongs to an autoresearch campaign
 // (by role:autoresearch label, autoresearch:running label, or manifest presence).
-func isAutoresearchBead(cfg Config, b Bead) bool {
+func isAutoresearchTask(cfg Config, b Task) bool {
 	if b.HasLabel(autoresearchRunningLabel) || b.HasLabel(roleLabel+roleAutoresearch) {
 		return true
 	}
 	if _, ok := hasAutoresearchManifest(b.ID); ok {
 		return true
 	}
-	if role, err := cfg.resolveRoleForBead(b, ""); err == nil && role.Name == roleAutoresearch {
+	if role, err := cfg.resolveRoleForTask(b, ""); err == nil && role.Name == roleAutoresearch {
 		return true
 	}
 	return false
 }
 
-// checkBeadAutoresearchClean verifies that an autoresearch bead has zero .auto/
+// checkTaskAutoresearchClean verifies that an autoresearch task has zero .auto/
 // or autoresearch.* artifacts remaining in its branch diff or HEAD tree before
-// closing. Non-autoresearch beads pass immediately.
-func checkBeadAutoresearchClean(cfg Config, b Bead) error {
-	if !isAutoresearchBead(cfg, b) {
+// closing. Non-autoresearch tasks pass immediately.
+func checkTaskAutoresearchClean(cfg Config, b Task) error {
+	if !isAutoresearchTask(cfg, b) {
 		return nil
 	}
 	baseBranch := cfg.BaseBranch
@@ -1401,7 +1401,7 @@ func checkBeadAutoresearchClean(cfg Config, b Bead) error {
 	if repo == "" {
 		return fmt.Errorf("%w: cannot verify clean finalized diff for %s (no workdir or repository configured)", errAutoresearch, b.ID)
 	}
-	// Check candidate branch refs in repo (bead branch or PR head branch).
+	// Check candidate branch refs in repo (task branch or PR head branch).
 	candidates := []string{branchFor(cfg.BranchPrefix, b)}
 	if pr, ok := loadState().PRs[b.ID]; ok && pr.Head != "" && !slices.Contains(candidates, pr.Head) {
 		candidates = append(candidates, pr.Head)
@@ -1430,7 +1430,7 @@ func isAutoresearchShimContext(getenv func(string) string) bool {
 	if strings.TrimSpace(getenv("QUARTERMASTER_AUTORESEARCH_MANIFEST")) != "" {
 		return true
 	}
-	if id := strings.TrimSpace(getenv("QUARTERMASTER_BEAD")); id != "" {
+	if id := strings.TrimSpace(getenv(compatEnvTask)); id != "" {
 		if _, ok := hasAutoresearchManifest(id); ok {
 			return true
 		}
@@ -1458,10 +1458,10 @@ func checkAutoresearchPRCreateShim(dir string, getenv func(string) string) error
 }
 
 const autoresearchUsage = `usage:
-  quartermaster autoresearch prepare <bead> --workdir <dir> [--harness-dir <dir>] [--max-iterations N] [--spend USD] [--freeze PATH]... [--base REF] [--json]
-  quartermaster autoresearch verify <bead> [--json]
+  quartermaster autoresearch prepare <task> --workdir <dir> [--harness-dir <dir>] [--max-iterations N] [--spend USD] [--freeze PATH]... [--base REF] [--json]
+  quartermaster autoresearch verify <task> [--json]
   quartermaster autoresearch check-clean <dir> [--base REF] [--json]
-  quartermaster autoresearch status <bead> [--json]
+  quartermaster autoresearch status <task> [--json]
   quartermaster autoresearch hash [<extension-path>] [--json]`
 
 func autoresearchCmd(cfg Config, args []string, out io.Writer) error {
@@ -1496,7 +1496,7 @@ func autoresearchCmd(cfg Config, args []string, out io.Writer) error {
 			}
 		}
 		m, path, err := prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
-			Bead:                pos[0],
+			Task:                pos[0],
 			Workdir:             *workdir,
 			HarnessDir:          *harnessDir,
 			BaseRef:             *baseRef,
@@ -1613,7 +1613,7 @@ func autoresearchCmd(cfg Config, args []string, out io.Writer) error {
 				Manifest     AutoresearchManifest `json:"manifest"`
 			}{ManifestPath: path, Manifest: m})
 		}
-		fmt.Fprintf(out, "bead:           %s\n", m.Bead)
+		fmt.Fprintf(out, "task:           %s\n", m.Task)
 		fmt.Fprintf(out, "manifest:       %s\n", path)
 		fmt.Fprintf(out, "workdir:        %s\n", m.Workdir)
 		fmt.Fprintf(out, "max_iterations: %d\n", m.MaxIterations)

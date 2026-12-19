@@ -896,7 +896,7 @@ func TestDeskDaemonModelFreeWakeupsAndAckFilteredHandoff(t *testing.T) {
 
 	// Create one completed delegation + one pending decision_needed with private fields
 	// (options, tap links, goal/command body) that must NEVER leak into handoff refs.
-	doneDlg, err := CreateDelegation(DelegationRequest{Goal: "secret command body do not copy", Bead: "task-1"}, t0)
+	doneDlg, err := CreateDelegation(DelegationRequest{Goal: "secret command body do not copy", Task: "task-1"}, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -910,7 +910,7 @@ func TestDeskDaemonModelFreeWakeupsAndAckFilteredHandoff(t *testing.T) {
 	}
 	evDec, _, err := storeDeskEvent(DeskEvent{
 		Kind:       DeskDecisionNeeded,
-		Bead:       "task-2",
+		Task:       "task-2",
 		Question:   "Apply the production plan? quartermaster answer task-2 1",
 		ExpectHash: "deadbeef",
 		Options:    []InboxQuestionOption{{N: 1, Label: "Approve"}},

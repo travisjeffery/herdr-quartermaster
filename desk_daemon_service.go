@@ -33,7 +33,7 @@ type deskDaemonServiceResult struct {
 type deskDaemonLaunchdPlistData struct {
 	Label     string
 	Binary    string
-	BeadsDir  string
+	TasksDir  string
 	ConfigEnv string
 	StateEnv  string
 	StoreEnv  string
@@ -246,8 +246,8 @@ func serviceDropIn(p platformEnv, cfg Config, by, qmBin, args string, searchPath
 	s.WriteString("[Service]\n")
 
 	if backend != storeBackendPG {
-		if beadsDir := strings.TrimSpace(cfg.BeadsDir); beadsDir != "" {
-			v, err := systemdEscapeEnvLiteral("BEADS_DIR", "BEADS_DIR="+beadsDir)
+		if tasksDir := strings.TrimSpace(cfg.TasksDir); tasksDir != "" {
+			v, err := systemdEscapeEnvLiteral(compatEnvTasksDir, compatEnvTasksDirAssign+tasksDir)
 			if err != nil {
 				return "", err
 			}
@@ -302,14 +302,14 @@ func renderServiceLaunchAgentPlist(p platformEnv, cfg Config, tmplName, label, q
 	if err != nil {
 		return nil, err
 	}
-	beadsDir := ""
+	tasksDir := ""
 	if backend != storeBackendPG {
-		beadsDir = strings.TrimSpace(cfg.BeadsDir)
+		tasksDir = strings.TrimSpace(cfg.TasksDir)
 	}
 	data := deskDaemonLaunchdPlistData{
 		Label:     label,
 		Binary:    qmBin,
-		BeadsDir:  beadsDir,
+		TasksDir:  tasksDir,
 		ConfigEnv: strings.TrimSpace(p.getenv("QUARTERMASTER_CONFIG_DIR")),
 		StateEnv:  strings.TrimSpace(p.getenv("QUARTERMASTER_STATE_DIR")),
 		StoreEnv:  strings.TrimSpace(p.getenv(storeBackendEnv)),
@@ -318,7 +318,7 @@ func renderServiceLaunchAgentPlist(p platformEnv, cfg Config, tmplName, label, q
 	}
 	for _, check := range []struct{ field, val string }{
 		{"quartermaster binary", data.Binary},
-		{"BEADS_DIR", data.BeadsDir},
+		{compatEnvTasksDir, data.TasksDir},
 		{"QUARTERMASTER_CONFIG_DIR", data.ConfigEnv},
 		{"QUARTERMASTER_STATE_DIR", data.StateEnv},
 		{storeBackendEnv, data.StoreEnv},

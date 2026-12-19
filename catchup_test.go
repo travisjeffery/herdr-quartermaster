@@ -12,30 +12,30 @@ func catchupFixtureDigest() Digest {
 	decide := DigestItem{
 		Section: SecNeedsYou,
 		State:   ThreadState{Kind: ThreadWaiting, Waiting: WaitUser},
-		Bead:    Bead{ID: "t-decide", Title: "Roll out retry policy", Status: StatusNeedsMe, Notes: notes, Priority: 1, UpdatedAt: t0.Add(-time.Hour)},
+		Task:    Task{ID: "t-decide", Title: "Roll out retry policy", Status: StatusNeedsMe, Notes: notes, Priority: 1, UpdatedAt: t0.Add(-time.Hour)},
 		PR:      &DigestPR{Number: 7, URL: pr + "7", State: "OPEN", Checks: "SUCCESS"},
 	}
 	run := DigestItem{
 		Section: SecNeedsYou,
 		State:   ThreadState{Kind: ThreadWaiting, Waiting: WaitCommand, Command: "kubectl rollout restart deploy/api"},
-		Bead:    Bead{ID: "t-run", Title: "Restart api", Status: StatusNeedsMe, Notes: "RUN: kubectl rollout restart deploy/api", Priority: 2, UpdatedAt: t0.Add(-30 * time.Minute)},
+		Task:    Task{ID: "t-run", Title: "Restart api", Status: StatusNeedsMe, Notes: "RUN: kubectl rollout restart deploy/api", Priority: 2, UpdatedAt: t0.Add(-30 * time.Minute)},
 	}
 	parked := DigestItem{
 		Section: SecNeedsYou,
 		State:   ThreadState{Kind: ThreadWaiting, Waiting: WaitUser},
-		Bead:    Bead{ID: "t-parked", Title: "Old question", Status: StatusNeedsMe, Notes: "QUESTION: Later?", Priority: 3, UpdatedAt: t0.Add(-72 * time.Hour)},
+		Task:    Task{ID: "t-parked", Title: "Old question", Status: StatusNeedsMe, Notes: "QUESTION: Later?", Priority: 3, UpdatedAt: t0.Add(-72 * time.Hour)},
 		Parked:  true,
 	}
 	working := DigestItem{
 		Section: SecInProgress,
 		State:   ThreadState{Kind: ThreadWorking, Agent: "working"},
-		Bead:    Bead{ID: "t-work", Title: "Migrate parser callers", Status: StatusInProgress, Priority: 1, UpdatedAt: t0.Add(-10 * time.Minute)},
+		Task:    Task{ID: "t-work", Title: "Migrate parser callers", Status: StatusInProgress, Priority: 1, UpdatedAt: t0.Add(-10 * time.Minute)},
 		Agent:   "working",
 	}
 	review := DigestItem{
 		Section: SecWaiting,
 		State:   ThreadState{Kind: ThreadDelivering, Gate: GateReview, Agent: "idle"},
-		Bead:    Bead{ID: "t-review", Title: "Add export flag", Status: StatusInProgress, Priority: 2, UpdatedAt: t0.Add(-20 * time.Minute)},
+		Task:    Task{ID: "t-review", Title: "Add export flag", Status: StatusInProgress, Priority: 2, UpdatedAt: t0.Add(-20 * time.Minute)},
 		PR:      &DigestPR{Number: 9, URL: pr + "9", State: "OPEN", Checks: "SUCCESS", ReviewDecision: "REVIEW_REQUIRED"},
 	}
 	return Digest{
@@ -47,7 +47,7 @@ func catchupFixtureDigest() Digest {
 			SecWaiting:    {review},
 		},
 		Changes: []string{"t-work: PR #8 checks went green"},
-		Auto:    []autoStep{{Bead: "t-work", Note: "AUTO: [worker L6 C2] pushed branch — tests pass"}},
+		Auto:    []autoStep{{Task: "t-work", Note: "AUTO: [worker L6 C2] pushed branch — tests pass"}},
 	}
 }
 
@@ -148,9 +148,9 @@ func TestCatchupBoardLine(t *testing.T) {
 	notes := "QUESTION: Roll to all regions or one first? Recommendation: 2 — limit blast radius\nOPTIONS:\n1. All regions at once\n2. One region first\nCLASS: 7 — production rollout"
 	rows := []boardRow{
 		{header: "needs you"},
-		{group: GroupNeedsYou, bead: Bead{ID: "t-decide", Title: "Roll out", Status: StatusNeedsMe, Notes: notes, Priority: 1}},
-		{group: GroupWorking, bead: Bead{ID: "t-work", Title: "Migrate", Status: StatusInProgress}},
-		{group: GroupReview, bead: Bead{ID: "t-review", Title: "Flag", Status: StatusInProgress}},
+		{group: GroupNeedsYou, task: Task{ID: "t-decide", Title: "Roll out", Status: StatusNeedsMe, Notes: notes, Priority: 1}},
+		{group: GroupWorking, task: Task{ID: "t-work", Title: "Migrate", Status: StatusInProgress}},
+		{group: GroupReview, task: Task{ID: "t-review", Title: "Flag", Status: StatusInProgress}},
 	}
 	line := catchupBoardLine(rows, SnoozeState{}, t0)
 	for _, want := range []string{"catch-up: 1 need you", "t-decide", "pick 2", "2 running", "1 worker", "1 reviewer"} {
@@ -176,7 +176,7 @@ func TestBuildCatchupFirstRunEstablishesBaseline(t *testing.T) {
 	blank := DigestItem{
 		Section: SecNeedsYou,
 		State:   ThreadState{Kind: ThreadWaiting, Waiting: WaitUser},
-		Bead:    Bead{ID: "t-blank", Title: "Plan step", Status: StatusNeedsMe},
+		Task:    Task{ID: "t-blank", Title: "Plan step", Status: StatusNeedsMe},
 	}
 	d.Sections[SecNeedsYou] = append(d.Sections[SecNeedsYou], blank)
 	c = buildCatchup(d, t0.Add(-time.Hour))
@@ -196,9 +196,9 @@ func TestBuildCatchupFirstRunEstablishesBaseline(t *testing.T) {
 
 func TestCatchupFromThreads(t *testing.T) {
 	notes := "QUESTION: Roll to all regions or one first? Recommendation: 2 — limit blast radius\nOPTIONS:\n1. All regions at once\n2. One region first\nCLASS: 7 — production rollout"
-	taskWait := Bead{ID: "t-decide", Title: "Roll out", Status: StatusNeedsMe, Notes: notes, Priority: 1, UpdatedAt: t0.Add(-time.Hour)}
-	waiting := Thread{Bead: taskWait}.derive()
-	working := Thread{Bead: Bead{ID: "t-work", Title: "Migrate", Status: StatusInProgress}, Agent: &Agent{Name: "t-work", Status: "working"}}.derive()
+	taskWait := Task{ID: "t-decide", Title: "Roll out", Status: StatusNeedsMe, Notes: notes, Priority: 1, UpdatedAt: t0.Add(-time.Hour)}
+	waiting := Thread{Task: taskWait}.derive()
+	working := Thread{Task: Task{ID: "t-work", Title: "Migrate", Status: StatusInProgress}, Agent: &Agent{Name: "t-work", Status: "working"}}.derive()
 	c := catchupFromThreads(Config{}, []Thread{waiting, working}, SnoozeState{}, t0)
 	if len(c.Actions) != 1 || c.Actions[0].Task != "t-decide" || c.Actions[0].Recommendation != 2 {
 		t.Fatalf("actions = %+v, want t-decide with pick 2", c.Actions)

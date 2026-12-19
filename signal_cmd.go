@@ -29,7 +29,7 @@ func init() {
 }
 
 // coordCmdEnv is what the signal and lease commands run with. Tests build
-// one with fakes; the live one reads beads and reaches workers as `watch`
+// one with fakes; the live one reads tasks and reaches workers as `watch`
 // does.
 type coordCmdEnv struct {
 	Cfg    Config
@@ -68,35 +68,35 @@ func (e coordCmdEnv) actor(by string) qmpActor {
 	return qmpLocalActor(e.Cfg, e.getenv, by, qmpViaCLI, e.TTY)
 }
 
-// coordBead is the bead a signal or lease step acts for: --bead, or the
-// worker's own bead. A worker acts only for its own bead, and so does a
-// worker's process that claims to be the operator (--by human): the bead
+// coordTask is the task a signal or lease step acts for: --bead, or the
+// worker's own task. A worker acts only for its own task, and so does a
+// worker's process that claims to be the operator (--by human): the task
 // its launcher set is what it is, whatever it says. action says what the
 // step does ("emit a signal"), for the refusals.
-func (e coordCmdEnv) coordBead(flagBead string, a qmpActor, action string) (string, error) {
+func (e coordCmdEnv) coordTask(flagTask string, a qmpActor, action string) (string, error) {
 	own := ""
 	switch {
 	case a.Kind == qmpKindWorker:
-		own = a.Bead
+		own = a.Task
 	case a.Kind == qmpKindOperator && a.Attestation.Layer == "":
-		own = strings.TrimSpace(e.getenv("QUARTERMASTER_BEAD"))
+		own = strings.TrimSpace(e.getenv(compatEnvTask))
 	}
-	bead := strings.TrimSpace(flagBead)
-	if bead == "" {
-		bead = own
+	task := strings.TrimSpace(flagTask)
+	if task == "" {
+		task = own
 	}
-	if bead == "" {
-		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"},
-			"name the bead to %s for with --bead <bead> (a worker's own bead is the default)", action)
+	if task == "" {
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
+			"name the task to %s for with --bead <task> (a worker's own task is the default)", action)
 	}
-	if err := checkCoordBead("bead", bead); err != nil {
+	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return "", err
 	}
-	if own != "" && bead != own {
-		return "", qmpErr(qmpNotAuthorized, map[string]any{"bead": bead, "own_bead": own},
-			"a worker may %s only for its own bead (%s), not for %s", action, own, bead)
+	if own != "" && task != own {
+		return "", qmpErr(qmpNotAuthorized, map[string]any{compatTaskKey: task, compatScopeOwnTask: own},
+			"a worker may %s only for its own task (%s), not for %s", action, own, task)
 	}
-	return bead, nil
+	return task, nil
 }
 
 // coordFlags is a subcommand's flag set; --json and --by are on every one.
@@ -178,13 +178,13 @@ func splitValues(raw []string) ([]string, error) {
 
 const signalUsage = `usage:
   quartermaster signal emit <name> <value> [--bead B] [--evidence URL|commit:SHA]... [--note TEXT] [--key K] [--json]
-  quartermaster signal get <bead>/<name> [--history] [--json]
+  quartermaster signal get <task>/<name> [--history] [--json]
   quartermaster signal list [--bead B] [--json]
-  quartermaster signal wait <bead>/<name> [--value V[,V...]] [--bead B] [--expires D] [--json]
+  quartermaster signal wait <task>/<name> [--value V[,V...]] [--bead B] [--expires D] [--json]
 
-A signal is a named fact on a bead ("task-11/deploy is verified"), set by
-that bead's worker: --bead defaults to $QUARTERMASTER_BEAD, and a worker
-emits only for its own bead. Its latest value wins; its history is kept.
+A signal is a named fact on a task ("task-11/deploy is verified"), set by
+that task's worker: --bead defaults to $QUARTERMASTER_BEAD, and a worker
+emits only for its own task. Its latest value wins; its history is kept.
 Names and values are lowercase words ([a-z][a-z0-9_.-]*).
 
 wait registers a watch that wakes B's worker once, when it is next at rest,
@@ -223,7 +223,7 @@ type signalOut struct {
 
 func signalEmitCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("signal emit")
-	bead := f.String("bead", "", "the bead the signal is on (default $QUARTERMASTER_BEAD)")
+	task := f.String(compatTaskKey, "", "the task the signal is on (default $QUARTERMASTER_BEAD)")
 	var evidence stringSliceFlag
 	f.Var(&evidence, "evidence", "an http(s) URL or commit:<sha> a reader can check (repeatable)")
 	note := f.String("note", "", "one line of English for a reader")
@@ -236,7 +236,7 @@ func signalEmitCmd(e coordCmdEnv, args []string) error {
 		return coordFail(e, args, f.json, err)
 	}
 	actor := e.actor(*f.by)
-	b, err := e.coordBead(*bead, actor, "emit a signal")
+	b, err := e.coordTask(*task, actor, "emit a signal")
 	if err != nil {
 		return coordFail(e, args, f.json, err)
 	}
@@ -248,7 +248,7 @@ func signalEmitCmd(e coordCmdEnv, args []string) error {
 		}
 		evs = append(evs, ev)
 	}
-	req := signalEmitRequest{V: qmpVersion, Bead: b, Name: pos[0], Value: pos[1], Source: signalAsserted, Evidence: evs, Note: *note, Key: *key}
+	req := signalEmitRequest{V: qmpVersion, Task: b, Name: pos[0], Value: pos[1], Source: signalAsserted, Evidence: evs, Note: *note, Key: *key}
 	rec, deduped, err := emitSignal(req, &actor, e.now())
 	if err != nil {
 		return coordFail(e, args, f.json, err)
@@ -274,25 +274,25 @@ func signalGetCmd(e coordCmdEnv, args []string) error {
 	history := f.Bool("history", false, "every value, oldest first")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
-		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal get <bead>/<name> [--history] [--json]")
+		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal get <task>/<name> [--history] [--json]")
 	}
-	var bead, name string
+	var task, name string
 	if err == nil {
-		bead, name, err = parseSignalAddr(pos[0])
+		task, name, err = parseSignalAddr(pos[0])
 	}
 	var hist []signalRecord
 	if err == nil {
-		hist, err = readSignalHistory(bead, name)
+		hist, err = readSignalHistory(task, name)
 	}
 	if err == nil && len(hist) == 0 {
-		err = qmpErr(qmpNotFound, map[string]any{"signal": bead + "/" + name}, "%s/%s has never been set", bead, name)
+		err = qmpErr(qmpNotFound, map[string]any{"signal": task + "/" + name}, "%s/%s has never been set", task, name)
 	}
 	if err != nil {
 		return coordFail(e, args, f.json, err)
 	}
 	if *f.json {
 		if *history {
-			return printJSON(e.Stdout, map[string]any{"v": qmpVersion, "signal": bead + "/" + name, "history": hist})
+			return printJSON(e.Stdout, map[string]any{"v": qmpVersion, "signal": task + "/" + name, "history": hist})
 		}
 		return printJSON(e.Stdout, hist[len(hist)-1])
 	}
@@ -315,17 +315,17 @@ func signalGetCmd(e coordCmdEnv, args []string) error {
 
 func signalListCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("signal list")
-	bead := f.String("bead", "", "only this bead's signals")
+	task := f.String(compatTaskKey, "", "only this task's signals")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 0 {
 		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal list [--bead B] [--json]")
 	}
-	if err == nil && *bead != "" {
-		err = checkCoordBead("bead", *bead)
+	if err == nil && *task != "" {
+		err = checkCoordTask(compatTaskKey, *task)
 	}
 	var sigs []signalRecord
 	if err == nil {
-		sigs, err = listSignals(*bead)
+		sigs, err = listSignals(*task)
 	}
 	if err != nil {
 		return coordFail(e, args, f.json, err)
@@ -365,15 +365,15 @@ func signalWaitCmd(e coordCmdEnv, args []string) error {
 	f := newCoordFlags("signal wait")
 	var rawValues stringSliceFlag
 	f.Var(&rawValues, "value", "a value to wait for (repeatable, or comma-separated); any value when absent")
-	waiterFlag := f.String("bead", "", "the bead whose worker is woken (default $QUARTERMASTER_BEAD)")
+	waiterFlag := f.String(compatTaskKey, "", "the task whose worker is woken (default $QUARTERMASTER_BEAD)")
 	expires := f.String("expires", "", "give up waiting after this long (e.g. 4h, 2d)")
 	pos, err := f.parse(args)
 	if err == nil && len(pos) != 1 {
-		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal wait <bead>/<name> [--value V[,V]] [--bead B] [--expires D]")
+		err = qmpErr(qmpInvalidRequest, nil, "usage: quartermaster signal wait <task>/<name> [--value V[,V]] [--bead B] [--expires D]")
 	}
-	var bead, name string
+	var task, name string
 	if err == nil {
-		bead, name, err = parseSignalAddr(pos[0])
+		task, name, err = parseSignalAddr(pos[0])
 	}
 	var values []string
 	if err == nil {
@@ -381,7 +381,7 @@ func signalWaitCmd(e coordCmdEnv, args []string) error {
 	}
 	var waiter string
 	if err == nil {
-		waiter, err = e.coordBead(*waiterFlag, e.actor(*f.by), "wait on a signal")
+		waiter, err = e.coordTask(*waiterFlag, e.actor(*f.by), "wait on a signal")
 	}
 	var expiresAt *time.Time
 	if err == nil && *expires != "" {
@@ -395,12 +395,12 @@ func signalWaitCmd(e coordCmdEnv, args []string) error {
 	}
 	var cur *signalRecord
 	if err == nil {
-		cur, err = latestSignal(bead, name)
+		cur, err = latestSignal(task, name)
 	}
 	if err != nil {
 		return coordFail(e, args, f.json, err)
 	}
-	out := signalWaitOut{V: qmpVersion, Signal: bead + "/" + name, Values: values, Waiter: waiter, Current: cur}
+	out := signalWaitOut{V: qmpVersion, Signal: task + "/" + name, Values: values, Waiter: waiter, Current: cur}
 	if cur != nil && len(values) > 0 && slices.Contains(values, cur.Value) {
 		out.State = "satisfied"
 		if *f.json {
@@ -409,14 +409,14 @@ func signalWaitCmd(e coordCmdEnv, args []string) error {
 		_, err := fmt.Fprintf(e.Stdout, "%s is already %s (%s, seq %d); nothing to wait for\n", out.Signal, cur.Value, cur.ID, cur.Seq)
 		return err
 	}
-	p := SignalWatchParams{Bead: bead, Name: name, Values: values}
+	p := SignalWatchParams{Task: task, Name: name, Values: values}
 	if cur != nil {
 		p.AfterSeq = cur.Seq
 	}
-	w, existing, err := addLocalWatch(e.Cfg, e.Watch, Watch{Bead: waiter, Kind: WatchKindSignal, Params: WatchParams{Signal: &p}, ExpiresAt: expiresAt},
+	w, existing, err := addLocalWatch(e.Cfg, e.Watch, Watch{Task: waiter, Kind: WatchKindSignal, Params: WatchParams{Signal: &p}, ExpiresAt: expiresAt},
 		func(x Watch) bool {
 			s := x.Params.Signal
-			return s != nil && s.Bead == p.Bead && s.Name == p.Name && slices.Equal(s.Values, p.Values)
+			return s != nil && s.Task == p.Task && s.Name == p.Name && slices.Equal(s.Values, p.Values)
 		},
 		// Waiting again waits from now: a value set before this wait,
 		// which the wait just found does not hold, wakes nobody.
@@ -447,17 +447,17 @@ func signalWaitCmd(e coordCmdEnv, args []string) error {
 }
 
 // coordWatchErr gives a failed watch registration its protocol code where
-// it has one: the waiter's bead missing is not_found, a closed one
+// it has one: the waiter's task missing is not_found, a closed one
 // invalid_request.
-func coordWatchErr(bead string, err error) error {
+func coordWatchErr(task string, err error) error {
 	if _, ok := asQMPError(err); ok {
 		return err
 	}
 	switch {
-	case errors.Is(err, errBeadNotFound):
-		return qmpErr(qmpNotFound, map[string]any{"bead": bead}, "%v", err)
-	case errors.Is(err, errWatchBeadClosed):
-		return qmpErr(qmpInvalidRequest, map[string]any{"bead": bead}, "%v", err)
+	case errors.Is(err, errTaskNotFound):
+		return qmpErr(qmpNotFound, map[string]any{compatTaskKey: task}, "%v", err)
+	case errors.Is(err, errWatchTaskClosed):
+		return qmpErr(qmpInvalidRequest, map[string]any{compatTaskKey: task}, "%v", err)
 	}
 	return err
 }

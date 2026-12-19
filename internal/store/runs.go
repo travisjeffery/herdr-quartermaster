@@ -93,7 +93,7 @@ func IsValidJobVerb(verb string) bool {
 type RunResult struct {
 	Outcome        string            `json:"outcome"`
 	Summary        string            `json:"summary"`
-	Beads          []string          `json:"beads,omitempty"`
+	Tasks          []string          `json:"beads,omitempty"` // compat: phase B (#434)
 	Changes        []RunChange       `json:"changes,omitempty"`
 	Artifacts      []RunArtifact     `json:"artifacts,omitempty"`
 	OpenDecisions  []string          `json:"open_decisions,omitempty"`
@@ -131,7 +131,7 @@ func CloneRunResult(r *RunResult) *RunResult {
 		return nil
 	}
 	cp := *r
-	cp.Beads = slices.Clone(r.Beads)
+	cp.Tasks = slices.Clone(r.Tasks)
 	cp.Changes = slices.Clone(r.Changes)
 	cp.Artifacts = slices.Clone(r.Artifacts)
 	cp.OpenDecisions = slices.Clone(r.OpenDecisions)
@@ -151,13 +151,13 @@ const (
 var (
 	runResultSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	runResultFields   = []string{
-		"outcome", "summary", "beads", "changes", "artifacts",
+		"outcome", "summary", compatTasksKey, "changes", "artifacts",
 		"open_decisions", "nothing_changed", "next", "error", "verified",
 	}
 )
 
 // DelegationResult returns a finished delegation's typed RunResult, or
-// synthesizes one from its legacy prose summary, beads, and error fields.
+// synthesizes one from its legacy prose summary, tasks, and error fields.
 func DelegationResult(d Delegation) RunResult {
 	if d.Result != nil {
 		return *CloneRunResult(d.Result)
@@ -165,7 +165,7 @@ func DelegationResult(d Delegation) RunResult {
 	return RunResult{
 		Outcome: d.State,
 		Summary: d.Summary,
-		Beads:   slices.Clone(d.Beads),
+		Tasks:   slices.Clone(d.Tasks),
 		Error:   d.Error,
 	}
 }
@@ -217,7 +217,7 @@ func NormalizeRunResult(r RunResult) (RunResult, error) {
 		field string
 		n     int
 	}{
-		{"beads", len(r.Beads)},
+		{compatTasksKey, len(r.Tasks)},
 		{"changes", len(r.Changes)},
 		{"artifacts", len(r.Artifacts)},
 		{"open_decisions", len(r.OpenDecisions)},
@@ -230,17 +230,17 @@ func NormalizeRunResult(r RunResult) (RunResult, error) {
 				"%s lists %d items; the maximum is %d", list.field, list.n, runResultMaxItems)
 		}
 	}
-	for _, b := range r.Beads {
+	for _, b := range r.Tasks {
 		b = strings.TrimSpace(b)
 		if b == "" {
 			continue
 		}
 		if !ValidTaskID(b) {
 			return RunResult{}, NewCodedError("invalid_request", ErrInvalidInput, false,
-				map[string]any{"field": "beads"}, "invalid task id %s", runQuote(b))
+				map[string]any{"field": compatTasksKey}, "invalid task id %s", runQuote(b))
 		}
-		if !slices.Contains(out.Beads, b) {
-			out.Beads = append(out.Beads, b)
+		if !slices.Contains(out.Tasks, b) {
+			out.Tasks = append(out.Tasks, b)
 		}
 	}
 	for i, c := range r.Changes {
@@ -447,7 +447,7 @@ type DelegationSpec struct {
 	ID        string     `json:"id"`
 	Key       string     `json:"key,omitempty"`
 	Goal      string     `json:"goal"`
-	Bead      string     `json:"bead,omitempty"`
+	Task      string     `json:"bead,omitempty"` // compat: phase B (#434)
 	CreatedBy string     `json:"created_by"`
 	CreatedAt time.Time  `json:"created_at"`
 	Deadline  *time.Time `json:"deadline,omitempty"`
@@ -462,7 +462,7 @@ type DelegationEvent struct {
 	Notified bool       `json:"notified,omitempty"`
 	Amended  bool       `json:"amended,omitempty"`
 	Summary  string     `json:"summary,omitempty"`
-	Beads    []string   `json:"beads,omitempty"`
+	Tasks    []string   `json:"beads,omitempty"` // compat: phase B (#434)
 	Error    string     `json:"error,omitempty"`
 	By       string     `json:"by,omitempty"`
 	Result   *RunResult `json:"result,omitempty"`
@@ -472,7 +472,7 @@ type DelegationEvent struct {
 type DelegationRequest struct {
 	Key       string
 	Goal      string
-	Bead      string
+	Task      string
 	CreatedBy string
 	Deadline  *time.Time
 }
@@ -481,7 +481,7 @@ type DelegationRequest struct {
 type DelegationReply struct {
 	State   string
 	Summary string
-	Beads   []string
+	Tasks   []string
 	Error   string
 	By      string
 	Result  *RunResult
@@ -499,7 +499,7 @@ type Delegation struct {
 	ID         string            `json:"id"`
 	Key        string            `json:"key,omitempty"`
 	Goal       string            `json:"goal"`
-	Bead       string            `json:"bead,omitempty"`
+	Task       string            `json:"bead,omitempty"` // compat: phase B (#434)
 	CreatedBy  string            `json:"created_by"`
 	CreatedAt  time.Time         `json:"created_at"`
 	Deadline   *time.Time        `json:"deadline,omitempty"`
@@ -507,7 +507,7 @@ type Delegation struct {
 	Terminal   bool              `json:"terminal"`
 	Canceled   bool              `json:"canceled,omitempty"`
 	Summary    string            `json:"summary,omitempty"`
-	Beads      []string          `json:"beads,omitempty"`
+	Tasks      []string          `json:"beads,omitempty"` // compat: phase B (#434)
 	Error      string            `json:"error,omitempty"`
 	Result     *RunResult        `json:"result,omitempty"`
 	UpdatedAt  time.Time         `json:"updated_at"`
@@ -517,12 +517,12 @@ type Delegation struct {
 	Events     []DelegationEvent `json:"events,omitempty"`
 }
 
-// DelegationRequestDigest hashes (goal, bead) canonically to bind an idempotency key.
-func DelegationRequestDigest(goal, bead string) (string, error) {
+// DelegationRequestDigest hashes (goal, task) canonically to bind an idempotency key.
+func DelegationRequestDigest(goal, task string) (string, error) {
 	return CanonicalSHA256(struct {
 		Goal string `json:"goal"`
-		Bead string `json:"bead"`
-	}{Goal: goal, Bead: bead})
+		Task string `json:"bead"` // compat: phase B (#434)
+	}{Goal: goal, Task: task})
 }
 
 func utcTimePtr(t *time.Time) *time.Time {
@@ -540,7 +540,7 @@ func FoldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 		ID:        spec.ID,
 		Key:       spec.Key,
 		Goal:      spec.Goal,
-		Bead:      spec.Bead,
+		Task:      spec.Task,
 		CreatedBy: spec.CreatedBy,
 		CreatedAt: spec.CreatedAt,
 		Deadline:  utcTimePtr(spec.Deadline),
@@ -556,7 +556,7 @@ func FoldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 					continue
 				}
 				r := CloneRunResult(e.Result)
-				d.Result, d.Summary, d.Beads, d.Error = r, r.Summary, slices.Clone(r.Beads), r.Error
+				d.Result, d.Summary, d.Tasks, d.Error = r, r.Summary, slices.Clone(r.Tasks), r.Error
 				if !e.At.IsZero() {
 					d.UpdatedAt = e.At
 				}
@@ -575,8 +575,8 @@ func FoldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 		if e.Summary != "" {
 			d.Summary = e.Summary
 		}
-		if len(e.Beads) > 0 {
-			d.Beads = slices.Clone(e.Beads)
+		if len(e.Tasks) > 0 {
+			d.Tasks = slices.Clone(e.Tasks)
 		}
 		d.Error = e.Error
 		if IsTerminalRunState(e.State) {
@@ -637,8 +637,8 @@ type JobEvent struct {
 	At           time.Time `json:"at"`
 	Kind         string    `json:"kind"`
 	Attempt      int       `json:"attempt,omitempty"`
-	Bead         string    `json:"bead,omitempty"`
-	BeadStatus   string    `json:"bead_status,omitempty"`
+	Task         string    `json:"bead,omitempty"`        // compat: phase B (#434)
+	TaskStatus   string    `json:"bead_status,omitempty"` // compat: phase B (#434)
 	PR           string    `json:"pr,omitempty"`
 	PRState      string    `json:"pr_state,omitempty"`
 	Checks       string    `json:"checks,omitempty"`
@@ -660,8 +660,8 @@ type JobEvent struct {
 type QMStatus struct {
 	Req        string `json:"req"`
 	State      string `json:"state"`
-	Bead       string `json:"bead"`
-	BeadStatus string `json:"bead_status,omitempty"`
+	Task       string `json:"bead"`                  // compat: phase B (#434)
+	TaskStatus string `json:"bead_status,omitempty"` // compat: phase B (#434)
 	PR         string `json:"pr,omitempty"`
 	PRState    string `json:"pr_state,omitempty"`
 	Checks     string `json:"checks,omitempty"`
@@ -686,8 +686,8 @@ type JobView struct {
 	RequestWhy  string     `json:"request_why,omitempty"`
 	By          string     `json:"by"`
 	EffectiveBy string     `json:"effective_by,omitempty"`
-	Bead        string     `json:"bead,omitempty"`
-	BeadStatus  string     `json:"bead_status,omitempty"`
+	Task        string     `json:"bead,omitempty"`        // compat: phase B (#434)
+	TaskStatus  string     `json:"bead_status,omitempty"` // compat: phase B (#434)
 	PR          string     `json:"pr,omitempty"`
 	PRState     string     `json:"pr_state,omitempty"`
 	Checks      string     `json:"checks,omitempty"`
@@ -710,10 +710,10 @@ type JobView struct {
 	QMStatus    *QMStatus  `json:"qm_status,omitempty"`
 }
 
-// JobClaim records an atomic answer claim binding (kind, bead, hash) to one job.
+// JobClaim records an atomic answer claim binding (kind, task, hash) to one job.
 type JobClaim struct {
 	Kind  string    `json:"kind"`
-	Bead  string    `json:"bead"`
+	Task  string    `json:"bead"` // compat: phase B (#434)
 	Hash  string    `json:"hash"`
 	JobID string    `json:"job_id"`
 	At    time.Time `json:"at"`
@@ -721,7 +721,7 @@ type JobClaim struct {
 
 // TaskHold records an active coordinator hold on a task.
 type TaskHold struct {
-	Bead  string    `json:"bead"`
+	Task  string    `json:"bead"` // compat: phase B (#434)
 	JobID string    `json:"job_id"`
 	By    string    `json:"by"`
 	Why   string    `json:"why,omitempty"`
@@ -759,11 +759,11 @@ func BuildQMStatus(v JobView) QMStatus {
 	st := QMStatus{
 		Req:   qmStatusToken(v.Key),
 		State: qmStatusToken(v.State),
-		Bead:  qmStatusToken(v.Bead),
+		Task:  qmStatusToken(v.Task),
 		Job:   qmStatusToken(v.Job),
 	}
-	if v.BeadStatus != "" {
-		st.BeadStatus = qmStatusToken(v.BeadStatus)
+	if v.TaskStatus != "" {
+		st.TaskStatus = qmStatusToken(v.TaskStatus)
 	}
 	if v.PR != "" {
 		st.PR = qmStatusToken(v.PR)
@@ -803,17 +803,17 @@ func ReconstructJob(spec JobSpec, events []JobEvent) JobView {
 		UpdatedAt:   spec.CreatedAt,
 	}
 	if ValidTaskID(spec.Request.Target) {
-		v.Bead = spec.Request.Target
+		v.Task = spec.Request.Target
 	}
 	for _, e := range events {
 		if !e.At.IsZero() {
 			v.UpdatedAt = e.At
 		}
-		if e.Bead != "" {
-			v.Bead = e.Bead
+		if e.Task != "" {
+			v.Task = e.Task
 		}
-		if e.BeadStatus != "" {
-			v.BeadStatus = e.BeadStatus
+		if e.TaskStatus != "" {
+			v.TaskStatus = e.TaskStatus
 		}
 		if e.PR != "" {
 			v.PR = e.PR

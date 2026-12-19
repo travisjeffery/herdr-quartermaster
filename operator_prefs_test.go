@@ -301,7 +301,7 @@ func TestPiCoordinatorOperatorPrefsReloadAndFailClosed(t *testing.T) {
 
 	t1 := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	c1 := fmt.Sprintf("%019d", t1.UnixNano())
-	if err := writeEvent(Event{At: t1, Bead: "task-1", Kind: EventNeedsYou}); err != nil {
+	if err := writeEvent(Event{At: t1, Task: "task-1", Kind: EventNeedsYou}); err != nil {
 		t.Fatal(err)
 	}
 	writeCoordinatorReceipt(t, coord.Session.Value, c1)
@@ -321,7 +321,7 @@ func TestPiCoordinatorOperatorPrefsReloadAndFailClosed(t *testing.T) {
 	// freeze LastNudge, send zero socket calls, and report degraded_sources.
 	t2 := t1.Add(time.Minute)
 	c2 := fmt.Sprintf("%019d", t2.UnixNano())
-	if err := writeEvent(Event{At: t2, Bead: "task-2", Kind: EventNeedsYou}); err != nil {
+	if err := writeEvent(Event{At: t2, Task: "task-2", Kind: EventNeedsYou}); err != nil {
 		t.Fatal(err)
 	}
 	writeCoordinatorReceipt(t, coord.Session.Value, c2)
@@ -383,7 +383,7 @@ func TestPiCoordinatorOperatorPrefsReloadAndFailClosed(t *testing.T) {
 	// Setting nudge = false in config.toml takes effect live on the next wakeup
 	// without restarting the ticker.
 	t4 := t3.Add(time.Minute)
-	if err := writeEvent(Event{At: t4, Bead: "task-3", Kind: EventNeedsYou}); err != nil {
+	if err := writeEvent(Event{At: t4, Task: "task-3", Kind: EventNeedsYou}); err != nil {
 		t.Fatal(err)
 	}
 	writeCfg(fmt.Sprintf("repo = %s\nnudge = false\ncoordinator_rules = [\"Rule v2.\"]\n", strconv.Quote(repoDir)))
@@ -412,7 +412,7 @@ func TestPiCoordinatorFirstWakeupCorruptThenRemovedFailsClosed(t *testing.T) {
 
 	t1 := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
 	c1 := fmt.Sprintf("%019d", t1.UnixNano())
-	if err := writeEvent(Event{At: t1, Bead: "task-1", Kind: EventNeedsYou}); err != nil {
+	if err := writeEvent(Event{At: t1, Task: "task-1", Kind: EventNeedsYou}); err != nil {
 		t.Fatal(err)
 	}
 	writeCoordinatorReceipt(t, coord.Session.Value, c1)

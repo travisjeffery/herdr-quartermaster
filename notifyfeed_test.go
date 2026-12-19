@@ -182,7 +182,7 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 
 	// Write a structured question card for task-card with class 8 (overriding unclassed note)
 	// and a stale answered card for task-stale-card that must NOT bleed its old class.
-	cardDir := tapBeadCardDir("task-card")
+	cardDir := tapTaskCardDir("task-card")
 	if err := os.MkdirAll(cardDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	staleDir := tapBeadCardDir("task-stale-card")
+	staleDir := tapTaskCardDir("task-stale-card")
 	if err := os.MkdirAll(staleDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 
 	threads := []Thread{
 		{
-			Bead: Bead{
+			Task: Task{
 				ID:     "task-opts-c7",
 				Title:  "Rollout decision",
 				Status: StatusNeedsMe,
@@ -226,7 +226,7 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 			},
 		},
 		{
-			Bead: Bead{
+			Task: Task{
 				ID:     "task-c0",
 				Title:  "Read-only check",
 				Status: StatusNeedsMe,
@@ -234,7 +234,7 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 			},
 		},
 		{
-			Bead: Bead{
+			Task: Task{
 				ID:     "task-run-c8",
 				Title:  "Run admin command",
 				Status: StatusNeedsMe,
@@ -242,15 +242,15 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 			},
 		},
 		{
-			Bead: Bead{
+			Task: Task{
 				ID:     "task-card",
-				Title:  "Structured card bead",
+				Title:  "Structured card task",
 				Status: StatusNeedsMe,
 				Notes:  "Waiting for migration review",
 			},
 		},
 		{
-			Bead: Bead{
+			Task: Task{
 				ID:     "task-stale-card",
 				Title:  "New unclassed question after answered class 9",
 				Status: StatusNeedsMe,
@@ -263,9 +263,9 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 			},
 		},
 		{
-			Bead: Bead{
+			Task: Task{
 				ID:     "task-blk",
-				Title:  "Blocked bead",
+				Title:  "Blocked task",
 				Status: StatusBlocked,
 			},
 		},
@@ -299,7 +299,7 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 		t.Fatalf("expected 6 feed events, got %d: %+v", len(feed.Events), feed.Events)
 	}
 
-	byBead := map[string]NotifyFeedEvent{}
+	byTask := map[string]NotifyFeedEvent{}
 	for _, ev := range feed.Events {
 		if ev.InboxURL != "http://100.64.2.9:8642/inbox" {
 			t.Errorf("seq %d inbox_url = %q, want non-secret /inbox URL", ev.Seq, ev.InboxURL)
@@ -307,34 +307,34 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 		if len(ev.Items) != 1 {
 			t.Fatalf("seq %d items = %+v, want 1", ev.Seq, ev.Items)
 		}
-		byBead[ev.Items[0].Bead] = ev
+		byTask[ev.Items[0].Task] = ev
 	}
 
-	checkClass := func(bead string, want *int) {
+	checkClass := func(task string, want *int) {
 		t.Helper()
-		ev, ok := byBead[bead]
+		ev, ok := byTask[task]
 		if !ok {
-			t.Fatalf("missing feed event for %s", bead)
+			t.Fatalf("missing feed event for %s", task)
 		}
 		got := ev.Items[0].Class
 		if want == nil {
 			if got != nil {
-				t.Errorf("%s: class = %d, want nil", bead, *got)
+				t.Errorf("%s: class = %d, want nil", task, *got)
 			}
 			// Also confirm "class" key is omitted from JSON when nil.
 			b, _ := json.Marshal(ev.Items[0])
 			if strings.Contains(string(b), `"class"`) {
-				t.Errorf("%s: nil class should be omitted from JSON: %s", bead, string(b))
+				t.Errorf("%s: nil class should be omitted from JSON: %s", task, string(b))
 			}
 			return
 		}
 		if got == nil || *got != *want {
-			t.Errorf("%s: class = %v, want %d", bead, got, *want)
+			t.Errorf("%s: class = %v, want %d", task, got, *want)
 			return
 		}
 		b, _ := json.Marshal(ev.Items[0])
 		if !strings.Contains(string(b), fmt.Sprintf(`"class":%d`, *want)) {
-			t.Errorf("%s: expected serialized class %d in %s", bead, *want, string(b))
+			t.Errorf("%s: expected serialized class %d in %s", task, *want, string(b))
 		}
 	}
 
@@ -357,12 +357,12 @@ func TestNotifyFeedRecordsTickerWithoutDesktopOrSinks(t *testing.T) {
 		}
 	}
 
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "task-nm", Title: "Needs review", Status: StatusNeedsMe, Notes: "QUESTION: Proceed?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 7 — prod"},
 		{ID: "task-wb", Title: "Worker blocked", Status: StatusInProgress},
 		{ID: "task-pr", Title: "PR merged", Status: StatusInProgress},
 	}
-	bJSON, _ := json.Marshal(beads)
+	bJSON, _ := json.Marshal(tasks)
 	t.Setenv("FIXTURE_BEADS", string(bJSON))
 	write("bd", "printf '%s\\n' \"$FIXTURE_BEADS\"\n")
 	write("herdr", `printf '{"result":{"agents":[{"name":"task-wb","agent_status":"blocked","pane_id":"w1:p1"}]}}\n'`)
@@ -387,7 +387,7 @@ func TestNotifyFeedRecordsTickerWithoutDesktopOrSinks(t *testing.T) {
 	st.LastGH = now // skip gh CLI calls
 	st.PRs["task-pr"] = mergedPR
 	st.MergedPRs = map[string][]PR{"task-pr": {mergedPR}}
-	st.Threads["task-pr"] = snapshot(thread(beads[2], nil, openPR), Snapshot{}, now.Add(-time.Minute))
+	st.Threads["task-pr"] = snapshot(thread(tasks[2], nil, openPR), Snapshot{}, now.Add(-time.Minute))
 
 	if err := ticker.once(&st); err != nil {
 		t.Fatalf("ticker.once: %v (logs: %s)", err, logs.String())
@@ -589,7 +589,7 @@ func TestTapEventsHTTPEndpointAuthValidationReplayAndConcurrency(t *testing.T) {
 				Title:    "Quartermaster: needs_me",
 				Body:     "task-1: Approve prod deploy?",
 				InboxURL: "http://100.78.70.17:8642/inbox",
-				Items:    []NotifyItem{{Bead: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Class: &c7}},
+				Items:    []NotifyItem{{Task: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Class: &c7}},
 			},
 			{
 				Version: 1,
@@ -597,7 +597,7 @@ func TestTapEventsHTTPEndpointAuthValidationReplayAndConcurrency(t *testing.T) {
 				At:      "2026-11-25T04:01:00Z",
 				Title:   "Quartermaster: PR merged",
 				Body:    "task-2: acme/app#2 merged",
-				Items:   []NotifyItem{{Bead: "task-2", Reason: "pr_merged", Summary: "task-2: acme/app#2 merged", PR: "acme/app#2"}},
+				Items:   []NotifyItem{{Task: "task-2", Reason: "pr_merged", Summary: "task-2: acme/app#2 merged", PR: "acme/app#2"}},
 			},
 			{
 				Version: 1,
@@ -613,7 +613,7 @@ func TestTapEventsHTTPEndpointAuthValidationReplayAndConcurrency(t *testing.T) {
 				At:      "2026-11-25T04:03:00Z",
 				Title:   "Quartermaster: PR ready to merge",
 				Body:    "task-3: acme/app#3 ready to merge (approved)",
-				Items:   []NotifyItem{{Bead: "task-3", Reason: "pr_ready", Summary: "task-3: acme/app#3 ready to merge (approved)", PR: "acme/app#3"}},
+				Items:   []NotifyItem{{Task: "task-3", Reason: "pr_ready", Summary: "task-3: acme/app#3 ready to merge (approved)", PR: "acme/app#3"}},
 			},
 		}); err != nil {
 			t.Fatalf("appendNotifyFeedEvents: %v", err)
@@ -749,7 +749,7 @@ func TestNotifyCLIEventsCommand(t *testing.T) {
 			At:      "2026-11-25T05:00:00Z",
 			Title:   "Quartermaster: needs_me",
 			Body:    "task-cli-1: Rotate token?",
-			Items:   []NotifyItem{{Bead: "task-cli-1", Reason: "needs_me", Summary: "Rotate token?", Class: &c8}},
+			Items:   []NotifyItem{{Task: "task-cli-1", Reason: "needs_me", Summary: "Rotate token?", Class: &c8}},
 		},
 		{
 			Version: 1,
@@ -757,7 +757,7 @@ func TestNotifyCLIEventsCommand(t *testing.T) {
 			At:      "2026-11-25T05:01:00Z",
 			Title:   "Quartermaster: PR merged",
 			Body:    "task-cli-2: acme/app#12 merged",
-			Items:   []NotifyItem{{Bead: "task-cli-2", Reason: "pr_merged", Summary: "task-cli-2: acme/app#12 merged", PR: "acme/app#12"}},
+			Items:   []NotifyItem{{Task: "task-cli-2", Reason: "pr_merged", Summary: "task-cli-2: acme/app#12 merged", PR: "acme/app#12"}},
 		},
 	}); err != nil {
 		t.Fatalf("appendNotifyFeedEvents: %v", err)
@@ -879,7 +879,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 	// Interleave non-device protocol events before, between, and after notify writes.
 	if _, err := qmpEmit(qmpEvent{
 		Kind: qmpEventSignalSet, At: time.Date(2026, 11, 25, 3, 59, 0, 0, time.UTC),
-		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden before",
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-hidden"}, Text: "hidden before",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +893,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 			Title:    "Quartermaster: needs_me",
 			Body:     "task-1: Approve prod deploy? http://100.78.70.17:8642/tap/YWJjZGVmZ2hpamtsbW5vcA.0123456789abcdef0123456789abcdef0123456789ab sk_live_1234567890abcdef",
 			InboxURL: "http://100.78.70.17:8642/inbox",
-			Items:    []NotifyItem{{Bead: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Class: &c7}},
+			Items:    []NotifyItem{{Task: "task-1", Reason: "needs_me", Summary: "Approve prod deploy?", Class: &c7}},
 		},
 	}); err != nil {
 		t.Fatalf("append notify 1: %v", err)
@@ -901,7 +901,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 
 	if _, err := qmpEmit(qmpEvent{
 		Kind: qmpEventLeaseAcquired, At: time.Date(2026, 11, 25, 4, 0, 30, 0, time.UTC),
-		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden middle",
+		Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: "task-hidden"}, Text: "hidden middle",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -913,7 +913,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 			At:      "2026-11-25T04:01:00Z",
 			Title:   "Quartermaster: PR merged",
 			Body:    "task-2: example/app#2 merged",
-			Items:   []NotifyItem{{Bead: "task-2", Reason: "pr_merged", Summary: "task-2: example/app#2 merged", PR: "example/app#2"}},
+			Items:   []NotifyItem{{Task: "task-2", Reason: "pr_merged", Summary: "task-2: example/app#2 merged", PR: "example/app#2"}},
 		},
 		{
 			Version: 1,
@@ -929,7 +929,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 
 	if _, err := qmpEmit(qmpEvent{
 		Kind: qmpEventRunFinished, At: time.Date(2026, 11, 25, 4, 3, 0, 0, time.UTC),
-		Audience: []string{qmpKindDesk}, Subject: qmpSubject{Bead: "task-hidden"}, Text: "hidden after",
+		Audience: []string{qmpKindDesk}, Subject: qmpSubject{Task: "task-hidden"}, Text: "hidden after",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -979,7 +979,7 @@ func TestNotifyFeedByteIdenticalProjectionFromEventLog(t *testing.T) {
 		At:      "2026-11-25T04:04:00Z",
 		Title:   "Quartermaster: PR ready to merge",
 		Body:    "task-4: example/app#4 ready",
-		Items:   []NotifyItem{{Bead: "task-4", Reason: "pr_ready", Summary: "ready", PR: "example/app#4"}},
+		Items:   []NotifyItem{{Task: "task-4", Reason: "pr_ready", Summary: "ready", PR: "example/app#4"}},
 	})
 	if _, err := qmpEmit(notifyEnvelopeToQMPEvent(env4)); err != nil {
 		t.Fatalf("qmpEmit notify.pr_ready: %v", err)

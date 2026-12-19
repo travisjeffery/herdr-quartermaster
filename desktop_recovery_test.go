@@ -35,7 +35,7 @@ func TestDesktopMissingWorkerObservationDoesNotResetEpisode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := j.Items[th.Bead.ID]
+			r := j.Items[th.Task.ID]
 			if calls != want || r.Attempts != want || !r.Active || !r.Detected.Equal(now) || r.State != outcome {
 				t.Fatalf("missing status reset episode: calls=%d receipt=%+v", calls, r)
 			}

@@ -14,14 +14,14 @@ var multi = Config{
 	Repos:        map[string]string{"infra": "/src/infra/", "model": "/src/model", "app": "/src/app"},
 }
 
-func labelled(id string, labels ...string) Bead {
-	return Bead{ID: id, Title: "Fix the thing", Status: StatusInProgress, Labels: labels}
+func labelled(id string, labels ...string) Task {
+	return Task{ID: id, Title: "Fix the thing", Status: StatusInProgress, Labels: labels}
 }
 
 func TestRepoFor(t *testing.T) {
 	cases := []struct {
 		name string
-		b    Bead
+		b    Task
 		want string
 	}{
 		{"no label is the default", labelled("b-1", "next"), "/src/app"},
@@ -40,7 +40,7 @@ func TestRepoNameReportsUnknownLabels(t *testing.T) {
 		t.Errorf("repoName = %q, %v; want web, false", name, ok)
 	}
 	if name, ok := multi.repoName(labelled("b-1")); name != "" || !ok {
-		t.Errorf("repoName of an unlabelled bead = %q, %v; want \"\", true", name, ok)
+		t.Errorf("repoName of an unlabelled task = %q, %v; want \"\", true", name, ok)
 	}
 }
 
@@ -51,7 +51,7 @@ func TestAllReposDefaultFirstDeduped(t *testing.T) {
 	}
 }
 
-func TestRepoPRsMatchesOnlyTheBeadsRepo(t *testing.T) {
+func TestRepoPRsMatchesOnlyTheTasksRepo(t *testing.T) {
 	b := labelled("b-1", "repo:infra")
 	onBranch := PR{Number: 3, URL: "https://github.com/o/app/pull/3", Head: "tj/b-1-fix"}
 	mine := map[string][]PR{"/src/app": {onBranch}, "/src/infra": nil}
@@ -59,7 +59,7 @@ func TestRepoPRsMatchesOnlyTheBeadsRepo(t *testing.T) {
 	if !listed {
 		t.Fatal("infra was listed but repoPRs reports it failed")
 	}
-	if pr, _, ok := prForBead(b, multi.BranchPrefix, own, nil, nil); ok {
+	if pr, _, ok := prForTask(b, multi.BranchPrefix, own, nil, nil); ok {
 		t.Errorf("matched %s from another repo's listing", pr.URL)
 	}
 	if _, listed := repoPRs(multi, b, map[string][]PR{"/src/app": {onBranch}}); listed {
@@ -67,15 +67,15 @@ func TestRepoPRsMatchesOnlyTheBeadsRepo(t *testing.T) {
 	}
 }
 
-func TestPROwnerIsScopedToTheBeadsRepo(t *testing.T) {
+func TestPROwnerIsScopedToTheTasksRepo(t *testing.T) {
 	b := labelled("b-1", "repo:infra")
 	pr := PR{Number: 3, URL: "https://github.com/o/app/pull/3", Head: "tj/b-1-fix"}
-	owner := prOwner(multi, []Bead{b}, map[string][]PR{"/src/app": {pr}, "/src/infra": nil})
+	owner := prOwner(multi, []Task{b}, map[string][]PR{"/src/app": {pr}, "/src/infra": nil})
 	if id := owner(pr); id != "" {
-		t.Errorf("an app PR on infra bead b-1's branch name went to %s", id)
+		t.Errorf("an app PR on infra task b-1's branch name went to %s", id)
 	}
 	pr.URL = "https://github.com/o/infra/pull/3"
-	owner = prOwner(multi, []Bead{b}, map[string][]PR{"/src/infra": {pr}})
+	owner = prOwner(multi, []Task{b}, map[string][]PR{"/src/infra": {pr}})
 	if id := owner(pr); id != "b-1" {
 		t.Errorf("owner = %q, want b-1", id)
 	}
@@ -84,14 +84,14 @@ func TestPROwnerIsScopedToTheBeadsRepo(t *testing.T) {
 func TestContextTagsNonDefaultRepoAndWarnsOnUnknown(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	threads := []Thread{
-		{Bead: labelled("b-1")},
-		{Bead: labelled("b-2", "repo:infra")},
+		{Task: labelled("b-1")},
+		{Task: labelled("b-2", "repo:infra")},
 	}
 	agentOn := &Agent{Kind: "claude", Status: "working"}
 	for i := range threads {
 		threads[i].Agent = agentOn
 	}
-	ready := []Bead{{ID: "b-3", Status: StatusOpen, Labels: []string{"repo:web"}}}
+	ready := []Task{{ID: "b-3", Status: StatusOpen, Labels: []string{"repo:web"}}}
 	out := renderContext(multi, threads, nil, ready, nil, TickerState{}, nil, t0)
 	for _, want := range []string{
 		"- b-1 · ",

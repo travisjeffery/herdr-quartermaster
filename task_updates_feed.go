@@ -23,8 +23,8 @@ func taskUpdatesFeed(ctx context.Context, base *cachedInboxBase) (notifyFeedFile
 			kinds = append(kinds, "notify."+kind)
 		}
 	}
-	ids := make([]string, 0, len(base.beads))
-	for _, b := range base.beads {
+	ids := make([]string, 0, len(base.tasks))
+	for _, b := range base.tasks {
 		if isValidDeskTaskID(b.ID) {
 			ids = append(ids, b.ID)
 		}
@@ -47,7 +47,7 @@ func taskUpdatesFeed(ctx context.Context, base *cachedInboxBase) (notifyFeedFile
 	for rows.Next() {
 		var ev NotifyFeedEvent
 		var i NotifyItem
-		if err := rows.Scan(&ev.Seq, &ev.At, &ev.Event, &i.Bead, &i.Reason); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.At, &ev.Event, &i.Task, &i.Reason); err != nil {
 			return notifyFeedFile{}, err
 		}
 		ev.Items = []NotifyItem{i}

@@ -1,4 +1,4 @@
-quartermaster — one coordinator, a worktree and agent per bead, beads as the only record.
+quartermaster — one coordinator, a worktree and agent per task, tasks as the only record.
 qm is a short alias: qm context is quartermaster context.
 
 Usage:
@@ -8,7 +8,7 @@ Usage:
                                                        transcript tail; never the desk session (quartermaster desk)
   quartermaster coordinator --handoff [--json]         record a coordinator handoff (live state + the outgoing
                 [--notes-file F|-] [--reason R]        coordinator's notes) in <state>/handoffs/coordinator.json
-                                                       and a needs_me bead the next coordinator reads first
+                                                       and a needs_me task the next coordinator reads first
   quartermaster coordinator --handoff-show [--json]    print the latest coordinator handoff record
   quartermaster coordinator --direct|--exec            delegated mode: open the coordinator in its home directly,
                                                        or focus a running Layer 2 (quartermaster-exec: status +
@@ -35,79 +35,79 @@ Usage:
   quartermaster desk ack <id>... [--json]              the desk session acknowledges what it relayed: a delegation's
                                                        results (its dlg- id) or a desk item nothing else clears
                                                        (its event id); never reads or writes the inbox
-  quartermaster dispatch <bead> [--agent K] [--role R] [--focus]  start a worker on a bead (worktree or role dir)
-                [--host H] [--force] [--by WHO]        on host H (default: the bead's host: label, else
+  quartermaster dispatch <task> [--agent K] [--role R] [--focus]  start a worker on a task (worktree or role dir)
+                [--host H] [--force] [--by WHO]        on host H (default: the task's host: label, else
                                                        local); --force ignores needs: and held lock: labels;
                                                        --role selects a built-in or [roles.<name>] role
-                [--rollout-target T]                   attach (or reuse) a dependent role:rollout bead for target T
+                [--rollout-target T]                   attach (or reuse) a dependent role:rollout task for target T
                 [--max-iterations N] [--spend USD]     role:autoresearch campaign bounds, pinned harness dir, and
                 [--harness-dir DIR] [--freeze PATH]    frozen paths (repeatable)
                 [--backend herdr|pi-rpc]               opt in to native pi RPC; no default or live sessions change
   quartermaster autoresearch prepare|verify|check-clean|status|hash ...
                                                        prepare/verify pinned SHA-256 harness manifests and clean diffs
-  quartermaster shift <bead> [--reason R] [--next S]   clean-context shift handoff: record <state>/handoffs/<bead>.json
+  quartermaster shift <task> [--reason R] [--next S]   clean-context shift handoff: record <state>/handoffs/<task>.json
                 [--agent K] [--force] [--focus]        and HANDOFF: note, stop at-rest worker pane (preserving git
                 [--by WHO] [--json]                    state), and spawn a fresh-context worker on the same dir
-  quartermaster shift show <bead> [--json]             inspect the latest handoff artifact recorded for a bead
+  quartermaster shift show <task> [--json]             inspect the latest handoff artifact recorded for a task
   quartermaster roles [--json]                         list built-in and configured [roles.<name>] presets
   quartermaster review request|verdict|status ...      bounded implementer-reviewer ping-pong loop (head-SHA dedup, round cap)
-  quartermaster rollout chain|status ...               attach or inspect dependent role:rollout beads for target environments
-  quartermaster rpc status|output|events <bead>        inspect a native worker (no Herdr needed)
-  quartermaster rpc tell <bead> <request-id> <text>     idempotent submission/reconciliation; never replays intent
-  quartermaster rpc steer <bead> <request-id> <text>    explicit running-turn steering (class 3); never tell fallback
+  quartermaster rollout chain|status ...               attach or inspect dependent role:rollout tasks for target environments
+  quartermaster rpc status|output|events <task>        inspect a native worker (no Herdr needed)
+  quartermaster rpc tell <task> <request-id> <text>     idempotent submission/reconciliation; never replays intent
+  quartermaster rpc steer <task> <request-id> <text>    explicit running-turn steering (class 3); never tell fallback
   quartermaster rpc fork <source> <dest> <entry-id>    prepare a parked independent checkpoint copy; source stopped
   quartermaster rpc fork-status <dest>                inspect durable fork intent/completion; never retry it
-  quartermaster rpc receipt <bead> <request-id>        reconcile a possibly delivered message, even after exit
-  quartermaster rpc cancel|stop|resume <bead>          abort queued work; stop (legacy may kill); restore session
-  quartermaster rpc stop-graceful <bead>              guarded idle-only EOF shutdown; bounded wait, never kill
-  quartermaster rpc retain <bead> [--max-bytes N] [--yes] preview/apply offline event-log retention
-  quartermaster rpc cleanup <bead> [--yes]            preview/remove a closed, stopped, clean merged native worktree
-  quartermaster rpc prepare <bead> <exact-pane>        reserve an idle local pi TUI worker for migration
-  quartermaster rpc adopt <bead>                      verify old owner exited; start same session parked
-  quartermaster rpc handoff-prepare <bead> <pane> <json> checkpoint non-pi worker and durable fresh-session context
-  quartermaster rpc handoff <bead>                    verify source exit; start a fresh pi session parked
-  quartermaster rpc activate <bead>                   explicitly unpark an adopted/forked, unblocked worker (no prompt)
+  quartermaster rpc receipt <task> <request-id>        reconcile a possibly delivered message, even after exit
+  quartermaster rpc cancel|stop|resume <task>          abort queued work; stop (legacy may kill); restore session
+  quartermaster rpc stop-graceful <task>              guarded idle-only EOF shutdown; bounded wait, never kill
+  quartermaster rpc retain <task> [--max-bytes N] [--yes] preview/apply offline event-log retention
+  quartermaster rpc cleanup <task> [--yes]            preview/remove a closed, stopped, clean merged native worktree
+  quartermaster rpc prepare <task> <exact-pane>        reserve an idle local pi TUI worker for migration
+  quartermaster rpc adopt <task>                      verify old owner exited; start same session parked
+  quartermaster rpc handoff-prepare <task> <pane> <json> checkpoint non-pi worker and durable fresh-session context
+  quartermaster rpc handoff <task>                    verify source exit; start a fresh pi session parked
+  quartermaster rpc activate <task>                   explicitly unpark an adopted/forked, unblocked worker (no prompt)
   quartermaster host list                              the worker hosts: machine, slots, labels, repos
-  quartermaster focus [<bead>] [--agent K]             focus the bead's worker, else dispatch it
-                                                       (no bead: read it from the clipboard)
+  quartermaster focus [<task>] [--agent K]             focus the task's worker, else dispatch it
+                                                       (no task: read it from the clipboard)
   quartermaster headless enroll|run|pause|takeover|resume|status|watch|reports|ack
                                                        opt-in fenced native coordinator (docs/pi-headless.md)
   quartermaster context [--compact] [--section S,...] [--json]  the coordinator's per-turn digest
                 [--view desk|exec|auto]                (S: summary,autonomy,inbox,threads,linear,next,ready);
                                                        --view desk is the delegated desk session's three sections
-  quartermaster show <bead> [--json]                   show one task from the store (read-only)
+  quartermaster show <task> [--json]                   show one task from the store (read-only)
   quartermaster memory get <key> [--json]              read one stored memory by key (read-only)
   quartermaster memory set <key> <value>|list|delete <key> [--json]
                                                        write, list, or delete memories in the Postgres store
   quartermaster catchup [--peek] [--json]              what needs you (decidable in place), what was decided
                                                        without you, what changed since your last check, what runs
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you
-  quartermaster digest [--deliver T,...] [--always] [--json]    every open bead by state, what changed since the last run;
+  quartermaster digest [--deliver T,...] [--always] [--json]    every open task by state, what changed since the last run;
                                                        writes digest.md, notifies when something changed or needs you
                                                        (T: desktop, slack, stdout, none; default desktop; --json writes JSON to stdout)
   quartermaster digest show|install|uninstall          page the last digest; set up or remove the hourly timer
-  quartermaster inbox done [<bead>|<file>...]          mark inbox items handled (all if none given)
+  quartermaster inbox done [<task>|<file>...]          mark inbox items handled (all if none given)
   quartermaster inbox --questions [--json]             list live approval prompts and needs_me OPTIONS questions
   quartermaster notify status [--json]                 inspect configured outbound notification sinks (redacted) and delivery status
   quartermaster notify test [--sink <name>] [--json]   send a synthetic test notification to all configured sinks (or one named sink)
   quartermaster notify events [--since N] [--limit N] [--event K,...] [--json]
                                                        inspect the durable notification event feed (read-only)
-  quartermaster snooze <bead> <duration> [--reason R]  park a needs_me bead until duration expires or fresh activity
-  quartermaster snooze <bead> --clear                  clear an active snooze on a bead
-  quartermaster snooze [--json]                        list active snoozed beads
-  quartermaster resolve <bead> [--force]               remove a finished bead's worktree and merged branch;
+  quartermaster snooze <task> <duration> [--reason R]  park a needs_me task until duration expires or fresh activity
+  quartermaster snooze <task> --clear                  clear an active snooze on a task
+  quartermaster snooze [--json]                        list active snoozed tasks
+  quartermaster resolve <task> [--force]               remove a finished task's worktree and merged branch;
                                                        --force also removes an open or dirty one
-  quartermaster close <bead> --reason R [--by WHO]     close a bead; one with steps after its merge (rolling-out,
+  quartermaster close <task> --reason R [--by WHO]     close a task; one with steps after its merge (rolling-out,
                                                        runs noted) or no PR must first pass a read-only verifier
                                                        against its ## Acceptance criteria; the operator's close skips it
   quartermaster sweep [--yes]                          list finished linked worktrees; --yes removes the safe ones
-  quartermaster resume [<bead>...] [--agent K]         restart exited agents in their worktrees, continuing
+  quartermaster resume [<task>...] [--agent K]         restart exited agents in their worktrees, continuing
                 [--backend herdr|pi-rpc] [--by WHO]    their last conversation (all resumable if none given)
   quartermaster stale [--days N] [--release]           claims with no agent or worktree untouched N days
                 [--by WHO]                             (default 7); --release reopens them
-  quartermaster verify [<bead>...] [--yes]             stale beads with evidence they are already done; --yes
+  quartermaster verify [<task>...] [--yes]             stale tasks with evidence they are already done; --yes
                                                        closes (at autonomy level 3+) or flags them like the ticker
-  quartermaster board [--queue]                        every open bead by state (or --queue for the Needs You
+  quartermaster board [--queue]                        every open task by state (or --queue for the Needs You
                 [--decision <dec-id>]                  decision queue): act on them, tidy up finished work;
                                                        --decision puts the queue cursor on one exact question
   quartermaster ticker run|start|stop|status|notifications  background loop and desktop delivery receipts
@@ -115,7 +115,7 @@ Usage:
   quartermaster router [status|sync]                   inspect Pi virtual-model router chains, thresholds, sync state
                                                        and provider headroom; sync router.json from config.toml
   quartermaster router set worker|coordinator M...     update ordered Pi router models in config.toml and sync router.json
-  quartermaster watch add|list|remove|check ...        manage declarative read-only per-bead watches evaluated by the ticker
+  quartermaster watch add|list|remove|check ...        manage declarative read-only per-task watches evaluated by the ticker
   quartermaster schedule list|check|run ...            manage standing recurring scheduled missions ([schedules.<name>])
   quartermaster intake [run|status] [--json]           preview, run or inspect the ticker's backlog intake ([intake])
   quartermaster configure [--repo PATH] [--forge M]    first-time setup: auto-detect config, ~/.local/bin link,
@@ -123,18 +123,18 @@ Usage:
                 [--branch-prefix P] [--operator WHO]   never overwrites an existing config.toml)
   quartermaster unconfigure                            stop the ticker, remove the view and sidebar tokens
   quartermaster autonomy level                         the dial: global level, max, leases, each active
-                                                       bead's effective level (advisory)
-  quartermaster autonomy level N|- [<bead>...]         set the global level, or beads' own and tell their
+                                                       task's effective level (advisory)
+  quartermaster autonomy level N|- [<task>...]         set the global level, or tasks' own and tell their
                 [--for D]                              workers; - goes back to the global/config level;
-                                                       8 needs --for (default 4h), 9 only on beads with --for
-  quartermaster autonomy check <bead> [--class N]      exit 0 only if the bead may take a step of class N
+                                                       8 needs --for (default 4h), 9 only on tasks with --for
+  quartermaster autonomy check <task> [--class N]      exit 0 only if the task may take a step of class N
                 [--action A [--target T]] [--probe]    (or action A, on target T) without the operator right now;
                 [--amount USD[/month]]                 --action spend is class 4 up to $500, one charge or
                                                        per month, else 7 (7 too with no --amount); --probe
                                                        is read-only (never journals or trips the breaker)
-  quartermaster autonomy on|off                        off caps every bead at level 2 until on
-  quartermaster autonomy grant|revoke <bead>           level 7 or 2 on a bead (the old autonomous/supervised)
-  quartermaster tell <bead> <text>                     prompt the bead's worker: a pi worker over its control
+  quartermaster autonomy on|off                        off caps every task at level 2 until on
+  quartermaster autonomy grant|revoke <task>           level 7 or 2 on a task (the old autonomous/supervised)
+  quartermaster tell <task> <text>                     prompt the task's worker: a pi worker over its control
                                                        socket, queued behind a running turn; others typed into
                                                        the pane, only when at rest
                 [--not-after T] [--facts-valid-until T] any of these sends a message (msg- id, typed header):
@@ -142,15 +142,15 @@ Usage:
                 [--key K] [--json]                     it undelivered after T; interrupt steers a native-RPC
                                                        worker, or a pi worker whose control socket offers it, if
                                                        the steer check passes; message get|cancel <id>
-  quartermaster prompt <bead>                          the approval prompt the bead's worker is showing, with
-                                                       its options and a hash that names it; <bead> quartermaster-exec
+  quartermaster prompt <task>                          the approval prompt the task's worker is showing, with
+                                                       its options and a hash that names it; <task> quartermaster-exec
                                                        lists the questions the delegated background coordinator's
                                                        own pi raised, which only the operator answers
-  quartermaster answer <bead> <choice> --expect HASH   answer a live approval prompt (or a bead's structured
+  quartermaster answer <task> <choice> --expect HASH   answer a live approval prompt (or a task's structured
                 [--question] [--by WHO] [--class N]    needs_me question with --question) only if it still
                 [--reason R]                           has HASH; enforces the autonomy dial when --by is not the operator
-  quartermaster tap links <bead>                       signed one-time links (options + free text) that answer
-                                                       the bead's prompt or needs_me question as the operator when tapped
+  quartermaster tap links <task>                       signed one-time links (options + free text) that answer
+                                                       the task's prompt or needs_me question as the operator when tapped
                                                        from an allowed phone (needs [tap] enabled; the ticker
                                                        serves them, and adds them to the prompt's or question's
                                                        inbox event)
@@ -166,23 +166,23 @@ Usage:
                                                        delete/replace in prod or stateful, 9 widespread or
                                                        unknown op); exit 0 only for no delete, replace or
                                                        unknown op (and, with --expect, exactly those changes)
-  quartermaster plan check <file|->                    classify an execution plan (JSON: bead, steps of op, target,
+  quartermaster plan check <file|->                    classify an execution plan (JSON: task, steps of op, target,
                                                        args, pre) by its highest step, store it under its SHA-256
-                                                       digest and approve it for 1h if the bead's level reaches it;
+                                                       digest and approve it for 1h if the task's level reaches it;
                                                        else exit nonzero naming the digest for the operator
   quartermaster plan approve <digest> --by <op> [--for D]
                                                        operator's approval of a checked plan (default 1h)
   quartermaster plan status <digest>                   a checked plan, its classes, its approval and its run
-  quartermaster plan run <file|->                      send a plan to the executor on its bead's socket
+  quartermaster plan run <file|->                      send a plan to the executor on its task's socket
                                                        ($QUARTERMASTER_EXEC_SOCKET): checked unless approved, then
                                                        run step by step; exit 0 only when every step is done
   quartermaster plan resume <digest>                   the executor continues a stopped plan (after the operator approves it)
-  quartermaster card ask <bead> (--file F | --question Q --option A --option B --class N [...])
+  quartermaster card ask <task> (--file F | --question Q --option A --option B --class N [...])
                                                        write a structured question card, mirror QUESTION:/OPTIONS:/CLASS:, set needs_me
-  quartermaster card milestone <bead> --phase P --summary S [--status info|ok|warn|blocked] [...]
+  quartermaster card milestone <task> --phase P --summary S [--status info|ok|warn|blocked] [...]
                                                        append a structured milestone record and MILESTONE note
-  quartermaster card show <bead> [--json]              inspect a bead's active/stale question card and milestones
-  quartermaster card list [--json]                     list beads with structured question cards or milestones
+  quartermaster card show <task> [--json]              inspect a task's active/stale question card and milestones
+  quartermaster card list [--json]                     list tasks with structured question cards or milestones
   quartermaster job submit [--key K] [--by WHO] [--why W] [--json] -- <VERB> [<target> ...]
                                                        durably enqueue an async coordinator request; returns job ID immediately
   quartermaster job status|result|cancel <id> [--json] inspect a job's state, fetch its qm-status result, or cancel before execution
@@ -200,7 +200,7 @@ Usage:
 
 K is the agent kind: claude, codex, muse, pi or agy; dispatch and focus also take auto.
 WHO is who decided: coordinator (the default), worker (close) or human (or configured operator). Without --by human, dispatch, resume,
-stale --release and answer refuse a step above the bead's autonomy level and note
+stale --release and answer refuse a step above the task's autonomy level and note
 the ones they take ("AUTO: [coordinator L4 C3] ..."). The delegated background
 coordinator (QUARTERMASTER_LAYER=exec) can never pass the operator as WHO, run
 focus or board, or change the autonomy dial: every goal reaches it relayed.

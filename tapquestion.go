@@ -12,7 +12,7 @@ import (
 )
 
 // A needs_me question with enumerated options, written by a worker as one
-// note at the tail of its bead:
+// note at the tail of its task:
 //
 //	QUESTION: Ship to all regions or one first? Recommendation: 2 — one
 //	region first, because the new alerts are unproven.
@@ -24,8 +24,8 @@ import (
 // The CLASS line may sit in the question lines instead of after the options,
 // and a CRITICAL: line right before QUESTION: is part of the question.
 // Anything else — a free-text question, a RUN: command, a block the thread
-// has since written past — parses to nothing, and the bead behaves exactly
-// as a needs_me bead always has. A parsed question is what approval taps
+// has since written past — parses to nothing, and the task behaves exactly
+// as a needs_me task always has. A parsed question is what approval taps
 // mint one link per option from (tap.go): its hash binds each link to this
 // question instance, as a prompt's hash binds a prompt tap.
 
@@ -134,7 +134,7 @@ func isAnswerBoundaryLine(l string) bool {
 	return false
 }
 
-// parseFreeTextNeedsMeQuestion reads a needs_me bead's live free-text question
+// parseFreeTextNeedsMeQuestion reads a needs_me task's live free-text question
 // when it has no valid OPTIONS block. RUN: commands, empty notes, and notes
 // already answered return false. The hash is taken over the question lines
 // (and CLASS when present) with an empty option set.
@@ -218,9 +218,9 @@ func parseFreeTextNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	return q, true
 }
 
-// parseTappableNeedsMeQuestion parses a needs_me bead's live question for
+// parseTappableNeedsMeQuestion parses a needs_me task's live question for
 // approval taps: an OPTIONS block when present, otherwise a free-text question.
-// RUN: beads never parse as tappable questions.
+// RUN: tasks never parse as tappable questions.
 func parseTappableNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	if pendingCommand(notes) != "" {
 		return NeedsMeQuestion{}, false
@@ -231,7 +231,7 @@ func parseTappableNeedsMeQuestion(notes string) (NeedsMeQuestion, bool) {
 	return parseFreeTextNeedsMeQuestion(notes)
 }
 
-// parseNeedsMeQuestion reads the question a needs_me bead's notes end with.
+// parseNeedsMeQuestion reads the question a needs_me task's notes end with.
 // Only the last OPTIONS block can be live, and only while nothing but an
 // optional CLASS line follows it: a later note — an answer included — is
 // the thread moving on, and the block is history.
@@ -424,43 +424,43 @@ func (q NeedsMeQuestion) choose(choice string) (PromptOption, error) {
 	return q.Options[n-1], nil
 }
 
-// liveQuestion is the enumerated OPTIONS question of a thread: a needs_me bead
+// liveQuestion is the enumerated OPTIONS question of a thread: a needs_me task
 // whose notes end in the OPTIONS convention, not a RUN: command and not a
 // worker already working again.
 func liveQuestion(t Thread) (NeedsMeQuestion, bool) {
-	if t.Bead.Status != StatusNeedsMe || answered(t) || hasPendingRun(t.Bead.Notes) {
+	if t.Task.Status != StatusNeedsMe || answered(t) || hasPendingRun(t.Task.Notes) {
 		return NeedsMeQuestion{}, false
 	}
-	return parseNeedsMeQuestion(t.Bead.Notes)
+	return parseNeedsMeQuestion(t.Task.Notes)
 }
 
 // liveTapQuestion is any tappable question of a thread (with or without an
 // OPTIONS block), excluding RUN: commands and workers already working again.
 func liveTapQuestion(t Thread) (NeedsMeQuestion, bool) {
-	if t.Bead.Status != StatusNeedsMe || answered(t) || hasPendingRun(t.Bead.Notes) {
+	if t.Task.Status != StatusNeedsMe || answered(t) || hasPendingRun(t.Task.Notes) {
 		return NeedsMeQuestion{}, false
 	}
-	return parseTappableNeedsMeQuestion(t.Bead.Notes)
+	return parseTappableNeedsMeQuestion(t.Task.Notes)
 }
 
-// beadQuestion re-reads a bead and its live question, the tap handler's
-// view: the bead must still be needs_me and still end in the same question
+// taskQuestion re-reads a task and its live question, the tap handler's
+// view: the task must still be needs_me and still end in the same question
 // a link was minted for (with or without OPTIONS; never RUN:).
-func beadQuestion(env promptEnv, id string) (Bead, NeedsMeQuestion, error) {
-	return readBeadQuestion(env, id, nil)
+func taskQuestion(env promptEnv, id string) (Task, NeedsMeQuestion, error) {
+	return readTaskQuestion(env, id, nil)
 }
 
-func readBeadQuestion(env promptEnv, id string, project func(string) string) (Bead, NeedsMeQuestion, error) {
+func readTaskQuestion(env promptEnv, id string, project func(string) string) (Task, NeedsMeQuestion, error) {
 	b, err := env.show(id)
 	if err != nil {
-		return Bead{}, NeedsMeQuestion{}, err
+		return Task{}, NeedsMeQuestion{}, err
 	}
 	if b.Status != StatusNeedsMe {
 		return b, NeedsMeQuestion{}, fmt.Errorf("the question is gone: %s is %s, not needs_me", id, b.Status)
 	}
 	if hasPendingRun(b.Notes) {
 		return b, NeedsMeQuestion{}, qmpErr(qmpPendingObligation, map[string]any{
-			"bead":              id,
+			compatTaskKey:       id,
 			"receipt_count":     0,
 			"effect_admissions": 0,
 		}, "cannot confirm question on %s while a same-task RUN: obligation is pending; zero receipts committed", id)
@@ -476,11 +476,11 @@ func readBeadQuestion(env promptEnv, id string, project func(string) string) (Be
 	return b, q, nil
 }
 
-// questionWorker is a question bead's worker, nil when it has none running.
+// questionWorker is a question task's worker, nil when it has none running.
 // A lookup failure reads as none: the answer is still the operator's to record, and
 // the caller says the worker was not prompted.
-func questionWorker(env promptEnv, b Bead) (string, *Agent) {
-	host := beadHost(b)
+func questionWorker(env promptEnv, b Task) (string, *Agent) {
+	host := taskHost(b)
 	if host == "" {
 		host = localHost
 	}
@@ -493,21 +493,21 @@ func questionWorker(env promptEnv, b Bead) (string, *Agent) {
 
 var errWorkerWorking = errors.New("the worker is working again; it may already have its answer")
 
-// answerNeedsMeVia records the operator's tap answer to a bead's question, mirroring
+// answerNeedsMeVia records the operator's tap answer to a task's question, mirroring
 // what the coordinator does when the operator answers in the coordinator session: the
-// answer goes on the bead as NEEDS_ME ANSWERED (by the operator, via naming how it
-// arrived), the bead returns to in_progress, and the worker is prompted
+// answer goes on the task as NEEDS_ME ANSWERED (by the operator, via naming how it
+// arrived), the task returns to in_progress, and the worker is prompted
 // with the answer. The question is re-read first and must still hash to
 // expect, and a worker that is working again refuses the tap — it may
 // already have its answer another way, and typing into it either way would
 // land mid-turn. A worker that is at rest is prompted; one that is blocked
-// at a prompt, or gone, is not typed into — the answer stands on the bead
+// at a prompt, or gone, is not typed into — the answer stands on the task
 // and a follow-up note says it was not prompted.
 func answerNeedsMeVia(env promptEnv, id, choice, expect, via string) (string, error) {
 	return answerNeedsMeTextVia(env, id, choice, "", expect, via)
 }
 
-// answerNeedsMeTextVia records the operator's tap answer to a bead's needs_me question:
+// answerNeedsMeTextVia records the operator's tap answer to a task's needs_me question:
 // an option alone, free text alone (choice == "" or tapChoiceFreeText), or an
 // option with verbatim free text. Text is assumed already form-normalized and
 // is recorded verbatim without trimming or paraphrasing.
@@ -534,7 +534,7 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 	} else if strings.TrimSpace(text) == "" {
 		text = ""
 	}
-	b, q, err := readBeadQuestion(env, id, project)
+	b, q, err := readTaskQuestion(env, id, project)
 	if err != nil {
 		return "", err
 	}
@@ -564,15 +564,15 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 	case freeTextOnly:
 		note = fmt.Sprintf("NEEDS_ME ANSWERED: free text to %s [%s] by %s via %s: %s", shortTitle(q.Summary(), 80), q.Hash, op, via, text)
 		msg = fmt.Sprintf("answered %s: free text (%s)", id, shortTitle(text, 80))
-		prompt = fmt.Sprintf("%s answered your needs_me question (via %s) with free text:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, text, q.Summary())
+		prompt = fmt.Sprintf("%s answered your needs_me question (via %s) with free text:\n%s\nThe question was: %s\nThe task is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, text, q.Summary())
 	case text != "":
 		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s: %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via, text)
 		msg = fmt.Sprintf("answered %s: %d %s (%s)", id, o.Number, o.Label, shortTitle(text, 80))
-		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nNote from %s:\n%s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, o.Number, o.Label, op, text, q.Summary())
+		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nNote from %s:\n%s\nThe question was: %s\nThe task is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that answer.", op, via, o.Number, o.Label, op, text, q.Summary())
 	default:
 		note = fmt.Sprintf("NEEDS_ME ANSWERED: %d %s to %s [%s] by %s via %s", o.Number, shortTitle(o.Label, 60), shortTitle(q.Summary(), 80), q.Hash, op, via)
 		msg = fmt.Sprintf("answered %s: %d %s", id, o.Number, o.Label)
-		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.Number, o.Label, q.Summary())
+		prompt = fmt.Sprintf("%s answered your needs_me question (via %s): %d. %s\nThe question was: %s\nThe task is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED. Carry on with that choice.", op, via, o.Number, o.Label, q.Summary())
 	}
 	warning, err := env.recordQuestion(b, note, journalRecord{At: time.Now(), Class: -1, Text: note})
 	if err != nil {
@@ -586,7 +586,7 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 	if warning != "" {
 		return msg + " [" + q.Hash + "]; " + warning, nil
 	}
-	msg += "; the bead is in_progress"
+	msg += "; the task is in_progress"
 	switch {
 	case a == nil:
 		return msg + notPrompted(env, id, "no worker is running"), nil
@@ -601,14 +601,14 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 	return msg + "; its worker has been prompted with the answer", nil
 }
 
-// answerNeedsMeBy records an answer to a bead's structured needs_me question.
+// answerNeedsMeBy records an answer to a task's structured needs_me question.
 // When by is "" or identifies the operator, it preserves the human tap/board/CLI path verbatim.
 // When by is another actor (such as "coordinator" or "inbox-runner"), it fails
 // closed on non-structured questions, free-text-only answers, RUN: commands,
 // CRITICAL: lines, missing CLASS or --class, classes above maxStanding (7), or
-// classes above the bead's effective autonomy level (never lowering below the
+// classes above the task's effective autonomy level (never lowering below the
 // worker's stated CLASS), records both NEEDS_ME ANSWERED and AUTO notes,
-// returns the bead to in_progress, journals the decision, and prompts the idle
+// returns the task to in_progress, journals the decision, and prompts the idle
 // worker.
 func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason string, class int) (string, error) {
 	if by == "" || env.cfg.isOperator(by) {
@@ -686,8 +686,8 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	if warning != "" {
 		return msg + " [" + q.Hash + "]; " + warning, nil
 	}
-	msg += "; the bead is in_progress"
-	prompt := fmt.Sprintf("%s answered your needs_me question within autonomy level %d (class %d, via %s): %d. %s\nReason: %s\nThe question was: %s\nThe bead is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED / AUTO. Carry on with that choice.", by, lvl, effectiveClass, via, o.Number, o.Label, reasonText, q.Summary())
+	msg += "; the task is in_progress"
+	prompt := fmt.Sprintf("%s answered your needs_me question within autonomy level %d (class %d, via %s): %d. %s\nReason: %s\nThe question was: %s\nThe task is back to in_progress and the answer is noted on it as NEEDS_ME ANSWERED / AUTO. Carry on with that choice.", by, lvl, effectiveClass, via, o.Number, o.Label, reasonText, q.Summary())
 	switch {
 	case a == nil:
 		return msg + notPrompted(env, id, "no worker is running"), nil
@@ -706,6 +706,5 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 // not be prompted, and is the tail of the tap's result saying so.
 func notPrompted(env promptEnv, id, why string) string {
 	_ = env.note(id, "the tap answer above was recorded but the worker was not prompted ("+why+"); prompt it with the answer")
-	return "; its worker was not prompted (" + why + ") — the answer is on the bead"
+	return "; its worker was not prompted (" + why + ") — the answer is on the task"
 }
-

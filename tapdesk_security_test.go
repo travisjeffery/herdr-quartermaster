@@ -61,7 +61,7 @@ func newTestDeskTapServer(t *testing.T, cfg Config, device string, dial func() (
 	}
 	cfg.Tap.Enabled = true
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active:          func() ([]Bead, error) { return nil, nil },
+		active:          func() ([]Task, error) { return nil, nil },
 		agents:          func() ([]Agent, error) { return nil, nil },
 		loadState:       func() TickerState { return TickerState{} },
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },
@@ -655,34 +655,34 @@ func TestTapDeskSecurityHardAuthorityWall(t *testing.T) {
 	cfg.Autonomy.Prod = []string{"*prod*"}
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
-	// 1. Live approval prompt bead.
-	promptBead := Bead{ID: "task-1", Status: StatusInProgress, Title: "Run bash command"}
-	// 2. Live needs_me question bead.
-	qBead := Bead{ID: "task-2", Status: StatusNeedsMe, Title: "Choose rollout", Notes: questionNotes}
+	// 1. Live approval prompt task.
+	promptTask := Task{ID: "task-1", Status: StatusInProgress, Title: "Run bash command"}
+	// 2. Live needs_me question task.
+	qTask := Task{ID: "task-2", Status: StatusNeedsMe, Title: "Choose rollout", Notes: questionNotes}
 	// 3. Pending checked execution plan.
-	planBead := Bead{ID: "task-plan", Status: StatusNeedsMe, Title: "Apply stack"}
-	planDoc := Plan{Bead: planBead.ID, Steps: []Step{{Op: opOpaque, Text: "tofu apply", Target: "tofu:prod"}}}
-	digest := writeCheckedPlanFixture(t, cfg, planBead, planDoc, nil, now)
+	planTask := Task{ID: "task-plan", Status: StatusNeedsMe, Title: "Apply stack"}
+	planDoc := Plan{Task: planTask.ID, Steps: []Step{{Op: opOpaque, Text: "tofu apply", Target: "tofu:prod"}}}
+	digest := writeCheckedPlanFixture(t, cfg, planTask, planDoc, nil, now)
 	var sentKeys [][]string
-	var beadNotes []string
+	var taskNotes []string
 	var spentNonces atomic.Int32
 
 	penv := promptEnv{
 		cfg: cfg,
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			switch id {
-			case promptBead.ID:
-				return promptBead, nil
-			case qBead.ID:
-				return qBead, nil
-			case planBead.ID:
-				return planBead, nil
+			case promptTask.ID:
+				return promptTask, nil
+			case qTask.ID:
+				return qTask, nil
+			case planTask.ID:
+				return planTask, nil
 			}
-			return Bead{}, errors.New("not found")
+			return Task{}, errors.New("not found")
 		},
 		agent: func(_, name string) (*Agent, error) {
-			if name == promptBead.ID {
-				return &Agent{Name: promptBead.ID, Kind: "claude", Status: "blocked", PaneID: "w1:p1"}, nil
+			if name == promptTask.ID {
+				return &Agent{Name: promptTask.ID, Kind: "claude", Status: "blocked", PaneID: "w1:p1"}, nil
 			}
 			return nil, nil
 		},
@@ -697,7 +697,7 @@ func TestTapDeskSecurityHardAuthorityWall(t *testing.T) {
 			return nil
 		},
 		note: func(_ string, text string) error {
-			beadNotes = append(beadNotes, text)
+			taskNotes = append(taskNotes, text)
 			return nil
 		},
 		setStatus: func(string, string) error { return nil },
@@ -705,9 +705,9 @@ func TestTapDeskSecurityHardAuthorityWall(t *testing.T) {
 		level:     func(string) (int, string) { return 4, "" },
 	}
 	s, err := newTapServerWithConfig(cfg, penv, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{promptBead, qBead, planBead}, nil },
+		active: func() ([]Task, error) { return []Task{promptTask, qTask, planTask}, nil },
 		agents: func() ([]Agent, error) {
-			return []Agent{{Name: promptBead.ID, Kind: "claude", Status: "blocked", PaneID: "w1:p1"}}, nil
+			return []Agent{{Name: promptTask.ID, Kind: "claude", Status: "blocked", PaneID: "w1:p1"}}, nil
 		},
 		loadState:       func() TickerState { return TickerState{} },
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },
@@ -770,8 +770,8 @@ func TestTapDeskSecurityHardAuthorityWall(t *testing.T) {
 	if len(sentKeys) != 0 {
 		t.Fatalf("desk chat sent approval keys to worker: %v", sentKeys)
 	}
-	if len(beadNotes) != 0 {
-		t.Fatalf("desk chat recorded bead answer notes: %v", beadNotes)
+	if len(taskNotes) != 0 {
+		t.Fatalf("desk chat recorded task answer notes: %v", taskNotes)
 	}
 	if spentNonces.Load() != 0 {
 		t.Fatalf("desk chat spent %d tap nonces", spentNonces.Load())
@@ -793,7 +793,7 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 
 	dlg, err := CreateDelegation(DelegationRequest{
 		Goal:      xssGoal,
-		Bead:      "task-xss",
+		Task:      "task-xss",
 		CreatedBy: "operator",
 	}, now)
 	if err != nil {
@@ -810,8 +810,8 @@ func TestTapDeskSecurityXSSEscapingAndNoSecretLeak(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active: func() ([]Bead, error) {
-			return []Bead{{
+		active: func() ([]Task, error) {
+			return []Task{{
 				ID:     "task-xss",
 				Status: StatusNeedsMe,
 				Title:  xssTitle,
@@ -1247,7 +1247,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 	critClass := 7
 	critCardJSON, _ := json.Marshal(tapQuestionCard{
 		Version:        1,
-		Bead:           "b-card-crit",
+		Task:           "b-card-crit",
 		Question:       "Apply destructive migration?",
 		Critical:       true,
 		Class:          &critClass,
@@ -1262,7 +1262,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 	if _, err := writeDeskEvent(DeskEvent{
 		Kind:     DeskDecisionNeeded,
 		At:       now.Add(-2 * time.Minute),
-		Bead:     "b-l2",
+		Task:     "b-l2",
 		Reason:   deskReasonLayer2Dialog,
 		Question: "Confirm Layer 2 host action",
 	}); err != nil {
@@ -1273,7 +1273,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 	secretGH := "ghp_" + "FakeSecretToken1234567890"
 	secretBearer := "Bearer " + "fake-autonomy-bearer-999"
 
-	beads := map[string]*Bead{
+	tasks := map[string]*Task{
 		"b-ok": {
 			ID: "b-ok", Status: StatusInProgress, Priority: 1, Title: "Normal task",
 			Labels: []string{"autonomy:4"}, UpdatedAt: now,
@@ -1337,17 +1337,17 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 	}
 
 	var mutations, coordNotifies, workerPrompts atomic.Int32
-	listBeads := func() ([]Bead, error) {
-		out := make([]Bead, 0, len(beads))
-		for _, b := range beads {
+	listTasks := func() ([]Task, error) {
+		out := make([]Task, 0, len(tasks))
+		for _, b := range tasks {
 			out = append(out, *b)
 		}
 		return out, nil
 	}
 
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active:          listBeads,
-		nonClosed:       listBeads,
+		active:          listTasks,
+		nonClosed:       listTasks,
 		agents:          func() ([]Agent, error) { return nil, nil },
 		loadState:       func() TickerState { return TickerState{} },
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },
@@ -1366,16 +1366,16 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 	s.autonomy = &tapAutonomyEnv{
 		env: autonomyEnv{
 			cfg: &cfg,
-			show: func(id string) (Bead, error) {
-				b, ok := beads[id]
+			show: func(id string) (Task, error) {
+				b, ok := tasks[id]
 				if !ok {
-					return Bead{}, errors.New("not found")
+					return Task{}, errors.New("not found")
 				}
 				return *b, nil
 			},
 			setLabel: func(id, label string, add bool) error {
 				mutations.Add(1)
-				b := beads[id]
+				b := tasks[id]
 				if add {
 					if !slices.Contains(b.Labels, label) {
 						b.Labels = append(b.Labels, label)
@@ -1405,7 +1405,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 			},
 			now: func() time.Time { return now },
 		},
-		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) {
+		notifyCoordinator: func(Config, Task, int, int, int, string, time.Time) (bool, string, error) {
 			coordNotifies.Add(1)
 			return true, "notified", nil
 		},
@@ -1470,15 +1470,15 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 		payload  map[string]any
 		wantCode int
 	}{
-		{"empty bead", map[string]any{"bead": "", "action": "set", "level": 5}, http.StatusBadRequest},
-		{"path traversal bead", map[string]any{"bead": "../etc", "action": "set", "level": 5}, http.StatusBadRequest},
-		{"global bead", map[string]any{"bead": "global", "action": "set", "level": 5}, http.StatusBadRequest},
-		{"dash bead", map[string]any{"bead": "-", "action": "set", "level": 5}, http.StatusBadRequest},
-		{"wildcard bead", map[string]any{"bead": "*", "action": "set", "level": 5}, http.StatusBadRequest},
-		{"whitespace bead", map[string]any{"bead": " b-ok ", "action": "set", "level": 5}, http.StatusBadRequest},
-		{"layer2Target bead", map[string]any{"bead": layer2Target, "action": "set", "level": 5}, http.StatusForbidden},
-		{"nonexistent bead", map[string]any{"bead": "does-not-exist", "action": "set", "level": 5}, http.StatusNotFound},
-		{"closed bead", map[string]any{"bead": "b-closed", "action": "set", "level": 5}, http.StatusConflict},
+		{"empty task", map[string]any{"bead": "", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"path traversal task", map[string]any{"bead": "../etc", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"global task", map[string]any{"bead": "global", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"dash task", map[string]any{"bead": "-", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"wildcard task", map[string]any{"bead": "*", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"whitespace task", map[string]any{"bead": " b-ok ", "action": "set", "level": 5}, http.StatusBadRequest},
+		{"layer2Target task", map[string]any{"bead": layer2Target, "action": "set", "level": 5}, http.StatusForbidden},
+		{"nonexistent task", map[string]any{"bead": "does-not-exist", "action": "set", "level": 5}, http.StatusNotFound},
+		{"closed task", map[string]any{"bead": "b-closed", "action": "set", "level": 5}, http.StatusConflict},
 		{"bad action", map[string]any{"bead": "b-ok", "action": "delete", "level": 5}, http.StatusBadRequest},
 		{"level -1", map[string]any{"bead": "b-ok", "action": "set", "level": -1}, http.StatusBadRequest},
 		{"level 10", map[string]any{"bead": "b-ok", "action": "set", "level": 10}, http.StatusBadRequest},
@@ -1506,7 +1506,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 	// 4. Strict non-bypass: resume_coordinator=true MUST fail closed on RUN:, CRITICAL, question.json critical,
 	//    layer2_dialog, unstructured, no-rec, no-class, C8 above_max_class, working, and live-prompt blocked.
 	for _, tc := range []struct {
-		bead     string
+		task     string
 		level    int
 		lease    string
 		wantCode int
@@ -1524,7 +1524,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 		{"b-prompt", 7, "", http.StatusConflict},
 	} {
 		payload := map[string]any{
-			"bead":               tc.bead,
+			"bead":               tc.task,
 			"action":             "set",
 			"level":              tc.level,
 			"resume_coordinator": true,
@@ -1535,7 +1535,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 		raw, _ := json.Marshal(payload)
 		rec := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/autonomy", bytes.NewReader(raw), validHeaders(), tapPhoneAddr)
 		if rec.Code != tc.wantCode {
-			t.Errorf("resume_coordinator=true on %s = %d %q, want %d", tc.bead, rec.Code, rec.Body.String(), tc.wantCode)
+			t.Errorf("resume_coordinator=true on %s = %d %q, want %d", tc.task, rec.Code, rec.Body.String(), tc.wantCode)
 		}
 	}
 	if mutations.Load() != 0 || coordNotifies.Load() != 0 || workerPrompts.Load() != 0 {
@@ -1573,7 +1573,7 @@ func TestTapDeskSecurityAutonomyFailClosedGates(t *testing.T) {
 	}
 	var xssAuto *inboxTaskAutonomy
 	for _, q := range snap.Questions {
-		if q.Bead == "b-xss" {
+		if q.Task == "b-xss" {
 			xssAuto = q.Autonomy
 		}
 	}
@@ -1633,7 +1633,7 @@ func TestTapDeskSecurityAutonomyLayer2ReadErrorFailsClosed(t *testing.T) {
 	cfg.Autonomy.Max = 7
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
-	b := Bead{
+	b := Task{
 		ID:       "b-eligible",
 		Status:   StatusNeedsMe,
 		Priority: 1,
@@ -1650,8 +1650,8 @@ func TestTapDeskSecurityAutonomyLayer2ReadErrorFailsClosed(t *testing.T) {
 	}
 	var mutations, coordNotifies, workerPrompts atomic.Int32
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active:          func() ([]Bead, error) { return []Bead{b}, nil },
-		nonClosed:       func() ([]Bead, error) { return []Bead{b}, nil },
+		active:          func() ([]Task, error) { return []Task{b}, nil },
+		nonClosed:       func() ([]Task, error) { return []Task{b}, nil },
 		agents:          func() ([]Agent, error) { return nil, nil },
 		loadState:       func() TickerState { return TickerState{} },
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },
@@ -1670,9 +1670,9 @@ func TestTapDeskSecurityAutonomyLayer2ReadErrorFailsClosed(t *testing.T) {
 	s.autonomy = &tapAutonomyEnv{
 		env: autonomyEnv{
 			cfg: &cfg,
-			show: func(id string) (Bead, error) {
+			show: func(id string) (Task, error) {
 				if id != b.ID {
-					return Bead{}, errors.New("not found")
+					return Task{}, errors.New("not found")
 				}
 				return b, nil
 			},
@@ -1700,7 +1700,7 @@ func TestTapDeskSecurityAutonomyLayer2ReadErrorFailsClosed(t *testing.T) {
 			},
 			now: func() time.Time { return now },
 		},
-		notifyCoordinator: func(Config, Bead, int, int, int, string, time.Time) (bool, string, error) {
+		notifyCoordinator: func(Config, Task, int, int, int, string, time.Time) (bool, string, error) {
 			coordNotifies.Add(1)
 			return true, "notified", nil
 		},
@@ -1779,7 +1779,7 @@ func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
 	secretBearer := "Bearer " + "secret-close-bearer-999"
 	secretTapPath := "/tap/AbCdEfGh1234.ZyXwVuTs9876"
 
-	beads := map[string]*Bead{
+	tasks := map[string]*Task{
 		"open-1": {
 			ID: "open-1", Status: StatusOpen, Priority: 2, Title: "Open task " + xss,
 			CreatedAt: now.Add(-12 * 24 * time.Hour),
@@ -1796,17 +1796,17 @@ func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
 	}
 
 	var closeCalls, noteCalls, archiveCalls atomic.Int32
-	listBeads := func() ([]Bead, error) {
-		out := make([]Bead, 0, len(beads))
-		for _, b := range beads {
+	listTasks := func() ([]Task, error) {
+		out := make([]Task, 0, len(tasks))
+		for _, b := range tasks {
 			out = append(out, *b)
 		}
 		return out, nil
 	}
 
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active:    listBeads,
-		nonClosed: listBeads,
+		active:    listTasks,
+		nonClosed: listTasks,
 		agents: func() ([]Agent, error) {
 			return []Agent{{Name: "active-xss", Kind: "pi", Status: "idle", PaneID: "p-1"}}, nil
 		},
@@ -1814,7 +1814,7 @@ func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },
 		listDelegations: func() ([]Delegation, error) { return nil, nil },
 		workerRuntime: func(th Thread, _ Snapshot, _ time.Time) inboxWorkerRuntime {
-			if th.Bead.ID != "active-xss" {
+			if th.Task.ID != "active-xss" {
 				return inboxWorkerRuntime{}
 			}
 			return inboxWorkerRuntime{
@@ -1846,10 +1846,10 @@ func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
 	}
 	s.deskClose = &tapCloseEnv{
 		env: closeEnv{
-			show: func(id string) (Bead, error) {
-				b, ok := beads[id]
+			show: func(id string) (Task, error) {
+				b, ok := tasks[id]
 				if !ok {
-					return Bead{}, errors.New("not found")
+					return Task{}, errors.New("not found")
 				}
 				return *b, nil
 			},
@@ -1941,10 +1941,10 @@ func TestTapDeskSecurityCloseFailClosedAndXSSRedaction(t *testing.T) {
 		body     string
 		wantCode int
 	}{
-		{"empty bead", `{"bead":"","reason":"done"}`, http.StatusBadRequest},
-		{"global bead", `{"bead":"global","reason":"done"}`, http.StatusBadRequest},
-		{"wildcard bead", `{"bead":"*","reason":"done"}`, http.StatusBadRequest},
-		{"traversal bead", `{"bead":"../etc/passwd","reason":"done"}`, http.StatusBadRequest},
+		{"empty task", `{"bead":"","reason":"done"}`, http.StatusBadRequest},
+		{"global task", `{"bead":"global","reason":"done"}`, http.StatusBadRequest},
+		{"wildcard task", `{"bead":"*","reason":"done"}`, http.StatusBadRequest},
+		{"traversal task", `{"bead":"../etc/passwd","reason":"done"}`, http.StatusBadRequest},
 		{"layer2 target", fmt.Sprintf(`{"bead":%q,"reason":"done"}`, layer2Target), http.StatusForbidden},
 		{"empty reason", `{"bead":"open-1","reason":""}`, http.StatusBadRequest},
 		{"whitespace reason", `{"bead":"open-1","reason":"   \t\n  "}`, http.StatusBadRequest},
@@ -2013,7 +2013,7 @@ func TestTapDeskSecurityTaskDetailResolveAndNoteBoundaries(t *testing.T) {
 	}
 
 	taskRec := tapTaskRecord{
-		Bead: Bead{
+		Task: Task{
 			ID:          "task-sec1",
 			Title:       "Sec task " + xss,
 			Status:      StatusNeedsMe,
@@ -2073,10 +2073,10 @@ func TestTapDeskSecurityTaskDetailResolveAndNoteBoundaries(t *testing.T) {
 			if id == "task-sec1" {
 				return taskRec, nil
 			}
-			return tapTaskRecord{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+			return tapTaskRecord{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 		},
-		listAll: func(_ context.Context) ([]Bead, error) {
-			return []Bead{taskRec.Bead}, nil
+		listAll: func(_ context.Context) ([]Task, error) {
+			return []Task{taskRec.Task}, nil
 		},
 		addNote: func(_ context.Context, id, actor, body string) error {
 			noteCalls.Add(1)

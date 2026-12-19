@@ -643,7 +643,7 @@ func (o *OpsStore) SaveTickerState(ctx context.Context, st store.TickerState) er
 // InboxOps (inbox_items; ids keep the legacy <unixnano>-<agent>-<kind>.json shape)
 
 func opxInboxID(ev store.InboxEvent) string {
-	return fmt.Sprintf("%d-%s-%s.json", ev.At.UnixNano(), opxAgentName(ev.Bead), ev.Kind)
+	return fmt.Sprintf("%d-%s-%s.json", ev.At.UnixNano(), opxAgentName(ev.Task), ev.Kind)
 }
 
 // opxIDTime recovers the nanosecond timestamp encoded in a legacy-shaped id.
@@ -666,8 +666,8 @@ func (o *OpsStore) WriteInboxEvent(ctx context.Context, ev store.InboxEvent) (st
 	if err := opxSafeSegment(ev.Kind); err != nil {
 		return "", err
 	}
-	if ev.Bead != "" {
-		if err := opxSafeSegment(opxAgentName(ev.Bead)); err != nil {
+	if ev.Task != "" {
+		if err := opxSafeSegment(opxAgentName(ev.Task)); err != nil {
 			return "", err
 		}
 	}
@@ -696,7 +696,7 @@ func (o *OpsStore) WriteInboxEvent(ctx context.Context, ev store.InboxEvent) (st
 		ON CONFLICT (id) DO UPDATE SET task_id = EXCLUDED.task_id, kind = EXCLUDED.kind,
 			summary = EXCLUDED.summary, clears_json = EXCLUDED.clears_json,
 			created_at = EXCLUDED.created_at, archived_at = NULL`,
-		id, opxNullText(ev.Bead), ev.Kind, ev.Summary, clears, opxTime(ev.At))
+		id, opxNullText(ev.Task), ev.Kind, ev.Summary, clears, opxTime(ev.At))
 	if err != nil {
 		return "", opxMapErr(err)
 	}
@@ -728,7 +728,7 @@ func (o *OpsStore) listInbox(ctx context.Context, archived bool, since time.Time
 			clears  []byte
 			created time.Time
 		)
-		if err := rows.Scan(&it.ID, &it.Bead, &it.Kind, &it.Summary, &clears, &created); err != nil {
+		if err := rows.Scan(&it.ID, &it.Task, &it.Kind, &it.Summary, &clears, &created); err != nil {
 			return nil, opxMapErr(err)
 		}
 		it.At = opxIDTime(it.ID, created)
@@ -795,8 +795,8 @@ func opxDeskSlug(e store.DeskEvent) string {
 	switch {
 	case isDlg && e.DelegationID != "":
 		raw = e.DelegationID
-	case e.Bead != "":
-		raw = opxAgentName(e.Bead)
+	case e.Task != "":
+		raw = opxAgentName(e.Task)
 	case e.Target != "":
 		raw = e.Target
 	case e.DelegationID != "":
@@ -865,7 +865,7 @@ func (o *OpsStore) WriteDeskEvent(ctx context.Context, ev store.DeskEvent) (stor
 			ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, task_id = EXCLUDED.task_id,
 				delegation_id = EXCLUDED.delegation_id, payload_json = EXCLUDED.payload_json,
 				created_at = EXCLUDED.created_at, archived_at = NULL`,
-			name, ev.Kind, ev.Bead, ev.DelegationID, payload, opxTime(ev.At))
+			name, ev.Kind, ev.Task, ev.DelegationID, payload, opxTime(ev.At))
 		return err
 	})
 	if err != nil {
@@ -1557,7 +1557,7 @@ func (o *OpsStore) AppendJournal(ctx context.Context, rec store.JournalRecord) e
 	_, err = q.Exec(ctx, `
 		INSERT INTO qm_core.journal_entries (at, kind, task_id, class, action, amount, pass, text, verifier_context)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		opxTime(rec.At), rec.Kind, opxNullText(rec.Bead), rec.Class, rec.Action, rec.Amount, rec.Pass, rec.Text, rec.VerifierContext)
+		opxTime(rec.At), rec.Kind, opxNullText(rec.Task), rec.Class, rec.Action, rec.Amount, rec.Pass, rec.Text, rec.VerifierContext)
 	return opxMapErr(err)
 }
 
@@ -1581,7 +1581,7 @@ func (o *OpsStore) ReadJournal(ctx context.Context, since time.Time) ([]store.Jo
 			r  store.JournalRecord
 			at time.Time
 		)
-		if err := rows.Scan(&at, &r.Kind, &r.Bead, &r.Class, &r.Action, &r.Amount, &r.Pass, &r.Text, &r.VerifierContext); err != nil {
+		if err := rows.Scan(&at, &r.Kind, &r.Task, &r.Class, &r.Action, &r.Amount, &r.Pass, &r.Text, &r.VerifierContext); err != nil {
 			return nil, opxMapErr(err)
 		}
 		r.At = opxScanTime(at)
@@ -1636,7 +1636,7 @@ func (o *OpsStore) SaveQuestionCard(ctx context.Context, card store.QuestionCard
 	if err := o.begin(ctx); err != nil {
 		return err
 	}
-	if err := opxCheckTaskID(card.Bead); err != nil {
+	if err := opxCheckTaskID(card.Task); err != nil {
 		return err
 	}
 	if card.Version == 0 {
@@ -1661,7 +1661,7 @@ func (o *OpsStore) SaveQuestionCard(ctx context.Context, card store.QuestionCard
 			question = EXCLUDED.question, details = EXCLUDED.details, critical = EXCLUDED.critical,
 			class = EXCLUDED.class, class_reason = EXCLUDED.class_reason, card_json = EXCLUDED.card_json,
 			created_at = EXCLUDED.created_at, updated_at = now()`,
-		card.Bead, card.Version, card.Hash, card.Question, card.Details, card.Critical, card.Class,
+		card.Task, card.Version, card.Hash, card.Question, card.Details, card.Critical, card.Class,
 		card.ClassReason, raw, opxLedgerTime(card.CreatedAt))
 	return opxMapErr(err)
 }
@@ -1708,7 +1708,7 @@ func (o *OpsStore) ListQuestionCards(ctx context.Context) ([]store.QuestionCard,
 	if err := rows.Err(); err != nil {
 		return nil, opxMapErr(err)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Bead < out[j].Bead })
+	sort.Slice(out, func(i, j int) bool { return out[i].Task < out[j].Task })
 	return out, nil
 }
 
@@ -1716,7 +1716,7 @@ func (o *OpsStore) AppendMilestone(ctx context.Context, rec store.MilestoneRecor
 	if err := o.begin(ctx); err != nil {
 		return err
 	}
-	if err := opxCheckTaskID(rec.Bead); err != nil {
+	if err := opxCheckTaskID(rec.Task); err != nil {
 		return err
 	}
 	if rec.Version == 0 {
@@ -1739,7 +1739,7 @@ func (o *OpsStore) AppendMilestone(ctx context.Context, rec store.MilestoneRecor
 	_, err = q.Exec(ctx, `
 		INSERT INTO qm_core.task_milestones (task_id, version, phase, status, summary, evidence_json, at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		rec.Bead, rec.Version, rec.Phase, rec.Status, rec.Summary, ev, opxTime(rec.At))
+		rec.Task, rec.Version, rec.Phase, rec.Status, rec.Summary, ev, opxTime(rec.At))
 	return opxMapErr(err)
 }
 
@@ -1762,7 +1762,7 @@ func (o *OpsStore) ListMilestones(ctx context.Context, taskID string) ([]store.M
 	defer rows.Close()
 	var out []store.MilestoneRecord
 	for rows.Next() {
-		m := store.MilestoneRecord{Bead: taskID}
+		m := store.MilestoneRecord{Task: taskID}
 		var (
 			ev []byte
 			at time.Time
@@ -1810,7 +1810,7 @@ func (o *OpsStore) SaveMessage(ctx context.Context, msg store.WorkerMessage) err
 		ON CONFLICT (id) DO UPDATE SET client_key = EXCLUDED.client_key, to_task_id = EXCLUDED.to_task_id,
 			urgency = EXCLUDED.urgency, state = EXCLUDED.state, message_json = EXCLUDED.message_json,
 			created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, delivered_at = EXCLUDED.delivered_at`,
-		msg.ID, opxNullText(msg.Key), msg.To.Bead, msg.Urgency, msg.State, raw,
+		msg.ID, opxNullText(msg.Key), msg.To.Task, msg.Urgency, msg.State, raw,
 		opxLedgerTime(msg.CreatedAt), opxLedgerTime(msg.UpdatedAt), opxNullTimePtr(msg.DeliveredAt))
 	return opxMapErr(err)
 }
@@ -1943,7 +1943,7 @@ func (o *OpsStore) AppendSignal(ctx context.Context, rec store.SignalRecord) (st
 	if err := o.begin(ctx); err != nil {
 		return store.SignalRecord{}, err
 	}
-	if err := opxCheckSignalKey(rec.Bead, rec.Name); err != nil {
+	if err := opxCheckSignalKey(rec.Task, rec.Name); err != nil {
 		return store.SignalRecord{}, err
 	}
 	if rec.V == 0 {
@@ -1970,12 +1970,12 @@ func (o *OpsStore) AppendSignal(ctx context.Context, rec store.SignalRecord) (st
 		return store.SignalRecord{}, err
 	}
 	err = o.inTx(ctx, func(tx pgx.Tx) error {
-		if err := opxXactLock(ctx, tx, "signal:"+rec.Bead+"/"+rec.Name); err != nil {
+		if err := opxXactLock(ctx, tx, "signal:"+rec.Task+"/"+rec.Name); err != nil {
 			return err
 		}
 		if rec.Seq <= 0 {
 			if err := tx.QueryRow(ctx, `SELECT COALESCE(max(seq), 0) + 1 FROM qm_core.signals
-				WHERE task_id = $1 AND name = $2`, rec.Bead, rec.Name).Scan(&rec.Seq); err != nil {
+				WHERE task_id = $1 AND name = $2`, rec.Task, rec.Name).Scan(&rec.Seq); err != nil {
 				return err
 			}
 		}
@@ -1983,7 +1983,7 @@ func (o *OpsStore) AppendSignal(ctx context.Context, rec store.SignalRecord) (st
 			INSERT INTO qm_core.signals (signal_id, task_id, name, seq, value, source, by_json,
 				evidence_json, note, expires_at, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-			rec.ID, rec.Bead, rec.Name, rec.Seq, rec.Value, rec.Source, by, evRaw, rec.Note,
+			rec.ID, rec.Task, rec.Name, rec.Seq, rec.Value, rec.Source, by, evRaw, rec.Note,
 			rec.ExpiresAt, rec.At)
 		return err
 	})
@@ -2012,7 +2012,7 @@ func (o *OpsStore) querySignals(ctx context.Context, taskID, name, suffix string
 	defer rows.Close()
 	var out []store.SignalRecord
 	for rows.Next() {
-		r := store.SignalRecord{V: store.ProtocolVersion, Bead: taskID, Name: name}
+		r := store.SignalRecord{V: store.ProtocolVersion, Task: taskID, Name: name}
 		var (
 			by, ev  []byte
 			expires *time.Time
@@ -2112,7 +2112,7 @@ func (o *OpsStore) SaveLease(ctx context.Context, lease store.ResourceLease) err
 		VALUES ($1, $2, `+opxTaskRefExpr("$3")+`, 0, $4, $5, $6, now())
 		ON CONFLICT (resource) DO UPDATE SET lease_id = EXCLUDED.lease_id, holder_task_id = EXCLUDED.holder_task_id,
 			state = EXCLUDED.state, expires_at = EXCLUDED.expires_at, lease_json = EXCLUDED.lease_json, updated_at = now()`,
-		lease.Resource, lease.ID, lease.Holder.Bead, lease.State, opxNullTime(lease.ExpiresAt), raw)
+		lease.Resource, lease.ID, lease.Holder.Task, lease.State, opxNullTime(lease.ExpiresAt), raw)
 	return opxMapErr(err)
 }
 
@@ -2320,7 +2320,7 @@ func (o *OpsStore) SaveWatches(ctx context.Context, watches []store.Watch) error
 				ON CONFLICT (id) DO UPDATE SET task_id = EXCLUDED.task_id, kind = EXCLUDED.kind,
 					status = EXCLUDED.status, config_json = EXCLUDED.config_json,
 					next_check_at = EXCLUDED.next_check_at, created_at = EXCLUDED.created_at, updated_at = now()`,
-				w.ID, w.Bead, w.Kind, w.Status, raw, opxLedgerTime(w.NextCheck), opxLedgerTime(w.CreatedAt)); err != nil {
+				w.ID, w.Task, w.Kind, w.Status, raw, opxLedgerTime(w.NextCheck), opxLedgerTime(w.CreatedAt)); err != nil {
 				return err
 			}
 		}
@@ -2368,7 +2368,7 @@ func (o *OpsStore) queryTimers(ctx context.Context, where string, args ...any) (
 			due, created    time.Time
 			fired, canceled *time.Time
 		)
-		if err := rows.Scan(&t.ID, &t.Bead, &due, &created, &t.CreatedBy, &t.Reason, &t.Status, &fired, &canceled); err != nil {
+		if err := rows.Scan(&t.ID, &t.Task, &due, &created, &t.CreatedBy, &t.Reason, &t.Status, &fired, &canceled); err != nil {
 			return nil, opxMapErr(err)
 		}
 		t.DueAt, t.CreatedAt = opxScanTime(due), opxScanTime(created)
@@ -2398,7 +2398,7 @@ func (o *OpsStore) SaveTimer(ctx context.Context, t store.Timer) error {
 		ON CONFLICT (id) DO UPDATE SET task_id = EXCLUDED.task_id, due_at = EXCLUDED.due_at,
 			status = EXCLUDED.status, reason = EXCLUDED.reason, created_by = EXCLUDED.created_by,
 			created_at = EXCLUDED.created_at, fired_at = EXCLUDED.fired_at, canceled_at = EXCLUDED.canceled_at`,
-		t.ID, opxNullText(t.Bead), opxLedgerTime(t.DueAt), t.Status, t.Reason, t.CreatedBy,
+		t.ID, opxNullText(t.Task), opxLedgerTime(t.DueAt), t.Status, t.Reason, t.CreatedBy,
 		opxLedgerTime(t.CreatedAt), opxNullTimePtr(t.FiredAt), opxNullTimePtr(t.CanceledAt))
 	return opxMapErr(err)
 }
@@ -2490,7 +2490,7 @@ func (o *OpsStore) saveSchedules(ctx context.Context, tx pgx.Tx, st store.Schedu
 			VALUES ($1, $2, $3, `+opxTaskRefExpr("$4")+`, $5, now())
 			ON CONFLICT (name) DO UPDATE SET last_eval_at = EXCLUDED.last_eval_at, last_outcome = EXCLUDED.last_outcome,
 				last_task_id = EXCLUDED.last_task_id, state_json = EXCLUDED.state_json, updated_at = now()`,
-			name, opxNullTime(e.LastFiredAt), e.LastOutcome, e.LastBeadID, raw); err != nil {
+			name, opxNullTime(e.LastFiredAt), e.LastOutcome, e.LastTaskID, raw); err != nil {
 			return err
 		}
 	}
@@ -2544,7 +2544,7 @@ func (o *OpsStore) LoadSnoozeState(ctx context.Context) (store.SnoozeState, erro
 }
 
 func (o *OpsStore) loadSnoozes(ctx context.Context, q opxQuerier) (store.SnoozeState, error) {
-	st := store.SnoozeState{Version: 1, Beads: map[string]store.SnoozeEntry{}}
+	st := store.SnoozeState{Version: 1, Tasks: map[string]store.SnoozeEntry{}}
 	rows, err := q.Query(ctx, `SELECT task_id, until_at, created_at, task_updated_at, asked_hash, reason FROM qm_core.task_snoozes`)
 	if err != nil {
 		return store.SnoozeState{}, opxMapErr(err)
@@ -2560,22 +2560,22 @@ func (o *OpsStore) loadSnoozes(ctx context.Context, q opxQuerier) (store.SnoozeS
 		if err := rows.Scan(&id, &until, &created, &updated, &e.Asked, &e.Reason); err != nil {
 			return store.SnoozeState{}, opxMapErr(err)
 		}
-		e.Until, e.CreatedAt, e.BeadUpdated = opxScanTime(until), opxScanTime(created), opxFromNull(updated)
-		st.Beads[id] = e
+		e.Until, e.CreatedAt, e.TaskUpdated = opxScanTime(until), opxScanTime(created), opxFromNull(updated)
+		st.Tasks[id] = e
 	}
 	return st, opxMapErr(rows.Err())
 }
 
 func (o *OpsStore) saveSnoozes(ctx context.Context, tx pgx.Tx, st store.SnoozeState) error {
-	ids := slices.Sorted(maps.Keys(st.Beads))
+	ids := slices.Sorted(maps.Keys(st.Tasks))
 	for _, id := range ids {
-		e := st.Beads[id]
+		e := st.Tasks[id]
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO qm_core.task_snoozes (task_id, until_at, created_at, task_updated_at, asked_hash, reason)
 			VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (task_id) DO UPDATE SET until_at = EXCLUDED.until_at, created_at = EXCLUDED.created_at,
 				task_updated_at = EXCLUDED.task_updated_at, asked_hash = EXCLUDED.asked_hash, reason = EXCLUDED.reason`,
-			id, opxLedgerTime(e.Until), opxLedgerTime(e.CreatedAt), opxNullTime(e.BeadUpdated), e.Asked, e.Reason); err != nil {
+			id, opxLedgerTime(e.Until), opxLedgerTime(e.CreatedAt), opxNullTime(e.TaskUpdated), e.Asked, e.Reason); err != nil {
 			return err
 		}
 	}
@@ -2604,9 +2604,9 @@ func (o *OpsStore) MutateSnoozeState(ctx context.Context, now time.Time, fn func
 		if err != nil {
 			return err
 		}
-		for id, e := range st.Beads {
+		for id, e := range st.Tasks {
 			if !now.Before(e.Until) {
-				delete(st.Beads, id)
+				delete(st.Tasks, id)
 			}
 		}
 		if err := fn(&st); err != nil {
@@ -2734,7 +2734,7 @@ func (o *OpsStore) SavePlan(ctx context.Context, digest string, plan store.Execu
 	_, err = q.Exec(ctx, `
 		INSERT INTO qm_core.execution_plans (digest, task_id, actor, source, plan_json)
 		VALUES ($1, `+opxTaskRefExpr("$2")+`, $3, $4, $5)
-		ON CONFLICT (digest) DO NOTHING`, digest, plan.Bead, plan.Actor, plan.Source, raw)
+		ON CONFLICT (digest) DO NOTHING`, digest, plan.Task, plan.Actor, plan.Source, raw)
 	return opxMapErr(err)
 }
 

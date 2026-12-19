@@ -11,20 +11,20 @@ import (
 )
 
 func testBoard() []boardRow {
-	th := thread(bead(StatusInProgress), agent("working", 1), openPR())
+	th := thread(task(StatusInProgress), agent("working", 1), openPR())
 	th.PR.URL = "https://github.com/acme/widgets/pull/7"
 	th.Linear = "INF-42"
-	r := boardRow{bead: th.Bead, agent: th.Agent, line: stateLine(th)}
-	r.search = searchText("threads", th.Bead.ID, th.Bead.Title, th.Agent.Name, r.line, "#7 "+th.PR.URL, th.Linear)
-	next := Bead{ID: "backend-cd34", Title: "Rotate the keys", Priority: 1, Type: "task"}
-	ready := Bead{ID: "backend-ef56", Title: "Tidy the docs", Priority: 3, Type: "chore"}
+	r := boardRow{task: th.Task, agent: th.Agent, line: stateLine(th)}
+	r.search = searchText("threads", th.Task.ID, th.Task.Title, th.Agent.Name, r.line, "#7 "+th.PR.URL, th.Linear)
+	next := Task{ID: "backend-cd34", Title: "Rotate the keys", Priority: 1, Type: "task"}
+	ready := Task{ID: "backend-ef56", Title: "Tidy the docs", Priority: 3, Type: "chore"}
 	return []boardRow{
 		{header: "threads"},
 		r,
 		{header: "next"},
-		{bead: next, search: searchText("next", next.ID, next.Title, "P1 task")},
+		{task: next, search: searchText("next", next.ID, next.Title, "P1 task")},
 		{header: "ready"},
-		{bead: ready, search: searchText("ready", ready.ID, ready.Title, "P3 chore")},
+		{task: ready, search: searchText("ready", ready.ID, ready.Title, "P3 chore")},
 	}
 }
 
@@ -34,7 +34,7 @@ func shown(rows []boardRow) []string {
 		if r.header != "" {
 			out = append(out, "["+r.header+"]")
 		} else {
-			out = append(out, r.bead.ID)
+			out = append(out, r.task.ID)
 		}
 	}
 	return out
@@ -65,7 +65,7 @@ func TestFilterRows(t *testing.T) {
 
 func TestFilteredSelectionSkipsHeaders(t *testing.T) {
 	rows := filterRows(testBoard(), "tidy")
-	if cur := nextSelectable(rows, 0, 1); cur != 1 || rows[cur].bead.ID != "backend-ef56" {
+	if cur := nextSelectable(rows, 0, 1); cur != 1 || rows[cur].task.ID != "backend-ef56" {
 		t.Fatalf("selection = %d, want the only match", cur)
 	}
 	if cur := nextSelectable(filterRows(testBoard(), "nomatch"), 0, 1); cur != -1 {
@@ -126,28 +126,28 @@ func TestPastedFilterIsTypedAndKept(t *testing.T) {
 // testDetailRow is the first thread of testBoard as loadBoard builds it from a
 // ticker state: a picked PR with checks, a merged one, and a noted PR the
 // ticker never looked up.
-func testDetailRow() (boardRow, *beadDetail) {
+func testDetailRow() (boardRow, *taskDetail) {
 	r := testBoard()[1]
-	r.bead.Notes = "started\nPR: https://github.com/acme/widgets/pull/7\nRUN: make deploy\nwhy: needs prod creds\nPR: https://github.com/acme/other/pull/3"
+	r.task.Notes = "started\nPR: https://github.com/acme/widgets/pull/7\nRUN: make deploy\nwhy: needs prod creds\nPR: https://github.com/acme/other/pull/3"
 	r.run = "make deploy"
 	r.linear = "INF-42"
 	st := TickerState{
-		PRs: map[string]PR{r.bead.ID: {Number: 7, Title: "INF-42: Fix the thing", URL: "https://github.com/acme/widgets/pull/7", State: "OPEN", IsDraft: true,
+		PRs: map[string]PR{r.task.ID: {Number: 7, Title: "INF-42: Fix the thing", URL: "https://github.com/acme/widgets/pull/7", State: "OPEN", IsDraft: true,
 			MergeState: "BLOCKED", ReviewDecision: "REVIEW_REQUIRED",
 			Checks: []Check{{Name: "lint", Status: "COMPLETED", Conclusion: "FAILURE"}, {Name: "test", Status: "IN_PROGRESS"}, {Name: "build", Status: "COMPLETED", Conclusion: "SUCCESS"}}}},
-		MergedPRs: map[string][]PR{r.bead.ID: {{Number: 5, URL: "https://github.com/acme/widgets/pull/5", State: "MERGED", Title: "First half"}}},
+		MergedPRs: map[string][]PR{r.task.ID: {{Number: 5, URL: "https://github.com/acme/widgets/pull/5", State: "MERGED", Title: "First half"}}},
 	}
-	r.prs = linkedPRs(st, r.bead)
+	r.prs = linkedPRs(st, r.task)
 	r.moves = []string{"INF-42 → In Review (PR #7 open)"}
-	full := r.bead
+	full := r.task
 	full.Description = strings.Repeat("A long description line that wraps. ", 40)
 	full.Parent = "backend-ab"
 	full.Labels = []string{"repo:widgets"}
-	d := &beadDetail{
+	d := &taskDetail{
 		full:     &full,
 		tail:     tailLines("output one\n─────\n> prompt\n\n\n", detailTailLines),
 		tailDone: true,
-		inbox:    []InboxItem{{Event: Event{Bead: r.bead.ID, Kind: EventFailing, Summary: "PR #7 checks failing: lint", At: t0}}},
+		inbox:    []InboxItem{{Event: Event{Task: r.task.ID, Kind: EventFailing, Summary: "PR #7 checks failing: lint", At: t0}}},
 	}
 	return r, d
 }
@@ -176,7 +176,7 @@ func TestLinkedPRs(t *testing.T) {
 	}
 	// A noted PR the ticker did look up comes from noted_prs.
 	st := TickerState{Noted: map[string]PR{"https://github.com/acme/other/pull/3": {Number: 3, URL: "https://github.com/acme/other/pull/3", State: "CLOSED"}}}
-	if prs := linkedPRs(st, r.bead); len(prs) != 2 || prs[1].State != "CLOSED" {
+	if prs := linkedPRs(st, r.task); len(prs) != 2 || prs[1].State != "CLOSED" {
 		t.Fatalf("noted lookup = %+v", prs)
 	}
 }
@@ -216,7 +216,7 @@ func TestDetailLinesLoading(t *testing.T) {
 		}
 	}
 	// A working agent whose read failed shows nothing rather than an error.
-	got = strings.Join(texts(detailLines(r, &beadDetail{tailDone: true}, 80)), "\n")
+	got = strings.Join(texts(detailLines(r, &taskDetail{tailDone: true}, 80)), "\n")
 	if !strings.HasSuffix(got, "claude working") {
 		t.Errorf("failed read of a working agent:\n%s", got)
 	}
@@ -243,7 +243,7 @@ func TestRenderBoardWithDetail(t *testing.T) {
 	m.rows[1] = r
 	m.cur = 1
 	m.view = viewDetail
-	m.details[r.bead.ID] = d
+	m.details[r.task.ID] = d
 	const w, hgt = 60, 18
 	lines := screenLines(renderBoard(m, w, hgt))
 	if len(lines) != hgt {
@@ -254,7 +254,7 @@ func TestRenderBoardWithDetail(t *testing.T) {
 		t.Fatalf("list then rule, got:\n%s", strings.Join(lines[:6], "\n"))
 	}
 	screen := strings.Join(lines, "\n")
-	if !strings.Contains(screen, "… more below (J scrolls, b shows the bead in full)") {
+	if !strings.Contains(screen, "… more below (J scrolls, b shows the task in full)") {
 		t.Error("an overflowing pane doesn't say it was cut")
 	}
 	if !strings.Contains(screen, "J/K scroll") {
@@ -327,20 +327,20 @@ func TestWrap(t *testing.T) {
 	}
 }
 
-func TestRebuildKeepsCursorInSectionWhenBeadMovesOrLeaves(t *testing.T) {
+func TestRebuildKeepsCursorInSectionWhenTaskMovesOrLeaves(t *testing.T) {
 	question := func(label string) string {
 		return "QUESTION: " + label + "? Recommendation: 1 — proceed.\nOPTIONS:\n1. Proceed\n2. Hold\nCLASS: 3 — routine"
 	}
 	makeFleet := func() *fakeBoard {
 		return &fakeBoard{
-			beads: []Bead{
+			tasks: []Task{
 				{ID: "bk-n1", Title: "Need 1", Status: StatusNeedsMe, Priority: 1, Notes: question("First"), UpdatedAt: t0},
 				{ID: "bk-n2", Title: "Need 2", Status: StatusNeedsMe, Priority: 2, Notes: question("Second"), UpdatedAt: t0},
 				{ID: "bk-n3", Title: "Need 3", Status: StatusNeedsMe, Priority: 3, Notes: question("Third"), UpdatedAt: t0},
-				boardBead("bk-w1", StatusInProgress, 1),
-				boardBead("bk-w2", StatusInProgress, 2),
-				boardBead("bk-b1", StatusOpen, 1),
-				boardBead("bk-b2", StatusOpen, 2),
+				boardTask("bk-w1", StatusInProgress, 1),
+				boardTask("bk-w2", StatusInProgress, 2),
+				boardTask("bk-b1", StatusOpen, 1),
+				boardTask("bk-b2", StatusOpen, 2),
 			},
 			agents: []Agent{
 				{Name: "bk-n1", Kind: "pi", Status: "idle", PaneID: "w:p1"},
@@ -356,16 +356,16 @@ func TestRebuildKeepsCursorInSectionWhenBeadMovesOrLeaves(t *testing.T) {
 	// needs you on the next item (bk-n3), never following bk-n2 down to idle.
 	f := makeFleet()
 	m := testModel(t, f)
-	selectBead(t, m, "bk-n2")
+	selectTask(t, m, "bk-n2")
 	press(t, m, "1", "y")
-	if r := m.sel(); r == nil || r.bead.ID != "bk-n3" || r.group != GroupNeedsYou {
+	if r := m.sel(); r == nil || r.task.ID != "bk-n3" || r.group != GroupNeedsYou {
 		t.Fatalf("after answering middle needs_me item, selected %+v, want bk-n3 in needs you", r)
 	}
 
 	// 2. Answering the last remaining item in needs you (bk-n3) moves cursor to
 	// the previous item in needs you (bk-n1), never following bk-n3 or resetting.
 	press(t, m, "1", "y")
-	if r := m.sel(); r == nil || r.bead.ID != "bk-n1" || r.group != GroupNeedsYou {
+	if r := m.sel(); r == nil || r.task.ID != "bk-n1" || r.group != GroupNeedsYou {
 		t.Fatalf("after answering last needs_me item, selected %+v, want bk-n1 in needs you", r)
 	}
 
@@ -374,16 +374,16 @@ func TestRebuildKeepsCursorInSectionWhenBeadMovesOrLeaves(t *testing.T) {
 	f = makeFleet()
 	env := f.env()
 	env.close = func(id, reason string) error {
-		f.beads = slices.DeleteFunc(f.beads, func(b Bead) bool { return b.ID == id })
+		f.tasks = slices.DeleteFunc(f.tasks, func(b Task) bool { return b.ID == id })
 		return nil
 	}
-	m = newBoard(Config{}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, "bk-b2")
+	m = newBoard(Config{}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, "bk-b2")
 	press(t, m, "C")
 	typeText(t, m, "done\r")
 	press(t, m, "y")
-	if r := m.sel(); r == nil || r.bead.ID != "bk-b1" || r.group != sectionBacklog {
+	if r := m.sel(); r == nil || r.task.ID != "bk-b1" || r.group != sectionBacklog {
 		t.Fatalf("after closing last backlog item, selected %+v, want bk-b1 in backlog", r)
 	}
 
@@ -392,7 +392,7 @@ func TestRebuildKeepsCursorInSectionWhenBeadMovesOrLeaves(t *testing.T) {
 	press(t, m, "C")
 	typeText(t, m, "done\r")
 	press(t, m, "y")
-	if r := m.sel(); r == nil || r.bead.ID != "bk-w2" {
+	if r := m.sel(); r == nil || r.task.ID != "bk-w2" {
 		t.Fatalf("after emptying bottom section, selected %+v, want nearest row bk-w2 (not top)", r)
 	}
 
@@ -402,36 +402,36 @@ func TestRebuildKeepsCursorInSectionWhenBeadMovesOrLeaves(t *testing.T) {
 	m = testModel(t, f)
 	press(t, m, "/")
 	typeText(t, m, "needs_me\r")
-	selectBead(t, m, "bk-n2")
+	selectTask(t, m, "bk-n2")
 	press(t, m, "1", "y")
-	if r := m.sel(); r == nil || r.bead.ID != "bk-n3" {
+	if r := m.sel(); r == nil || r.task.ID != "bk-n3" {
 		t.Fatalf("filtered needs_me after answering bk-n2: selected %+v, want bk-n3", r)
 	}
 	press(t, m, "1", "y")
-	if r := m.sel(); r == nil || r.bead.ID != "bk-n1" {
+	if r := m.sel(); r == nil || r.task.ID != "bk-n1" {
 		t.Fatalf("filtered needs_me after answering last bk-n3: selected %+v, want bk-n1", r)
 	}
 
-	// 6. Normal background refresh where the selected bead stays in its section
-	// keeps tracking that exact bead ID even when another item appears above it.
+	// 6. Normal background refresh where the selected task stays in its section
+	// keeps tracking that exact task ID even when another item appears above it.
 	f = makeFleet()
 	m = testModel(t, f)
-	selectBead(t, m, "bk-n2")
-	f.beads = append([]Bead{{ID: "bk-n0", Title: "Urgent", Status: StatusNeedsMe, Priority: 0, Notes: question("Zero"), UpdatedAt: t0}}, f.beads...)
-	drive(t, m, []cmd{m.loadBeads()})
-	if r := m.sel(); r == nil || r.bead.ID != "bk-n2" {
-		t.Fatalf("background refresh lost tracked bead bk-n2: got %+v", r)
+	selectTask(t, m, "bk-n2")
+	f.tasks = append([]Task{{ID: "bk-n0", Title: "Urgent", Status: StatusNeedsMe, Priority: 0, Notes: question("Zero"), UpdatedAt: t0}}, f.tasks...)
+	drive(t, m, []cmd{m.loadTasks()})
+	if r := m.sel(); r == nil || r.task.ID != "bk-n2" {
+		t.Fatalf("background refresh lost tracked task bk-n2: got %+v", r)
 	}
 }
 
 func TestRebuildDoesNotYankCursorIfUserMovedBeforeAsyncReload(t *testing.T) {
 	qNote := "QUESTION: Ship it? Recommendation: 1 — ready.\nOPTIONS:\n1. Ship\n2. Wait\nCLASS: 3 — routine"
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-n1", Title: "Need 1", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0},
 			{ID: "bk-n2", Title: "Need 2", Status: StatusNeedsMe, Priority: 2, Notes: qNote, UpdatedAt: t0},
 			{ID: "bk-n3", Title: "Need 3", Status: StatusNeedsMe, Priority: 3, Notes: qNote, UpdatedAt: t0},
-			boardBead("bk-w1", StatusInProgress, 1),
+			boardTask("bk-w1", StatusInProgress, 1),
 		},
 		agents: []Agent{
 			{Name: "bk-n1", Kind: "pi", Status: "idle", PaneID: "w:p1"},
@@ -439,7 +439,7 @@ func TestRebuildDoesNotYankCursorIfUserMovedBeforeAsyncReload(t *testing.T) {
 		},
 	}
 	m := testModel(t, f)
-	selectBead(t, m, "bk-n1")
+	selectTask(t, m, "bk-n1")
 
 	// Start answering bk-n1 without running its async command yet.
 	press(t, m, "1")
@@ -450,42 +450,42 @@ func TestRebuildDoesNotYankCursorIfUserMovedBeforeAsyncReload(t *testing.T) {
 
 	// User navigates away to bk-n3 while bk-n1's answer is still in flight.
 	press(t, m, "j", "j")
-	if r := m.sel(); r == nil || r.bead.ID != "bk-n3" {
+	if r := m.sel(); r == nil || r.task.ID != "bk-n3" {
 		t.Fatalf("expected cursor on bk-n3 before async completion, got %+v", r)
 	}
 
-	// Async doneMsg + beadsMsg reload now complete (moving bk-n1 out of needs you).
+	// Async doneMsg + tasksMsg reload now complete (moving bk-n1 out of needs you).
 	drive(t, m, inFlight)
-	if r := m.sel(); r == nil || r.bead.ID != "bk-n3" {
+	if r := m.sel(); r == nil || r.task.ID != "bk-n3" {
 		t.Fatalf("async answer completion yanked cursor from bk-n3 to %+v", r)
 	}
 
 	// Also test moving across sections (onto bk-w1) while bk-n2's answer is in flight.
-	selectBead(t, m, "bk-n2")
+	selectTask(t, m, "bk-n2")
 	press(t, m, "1")
 	inFlight = m.key("y")
-	selectBead(t, m, "bk-w1")
+	selectTask(t, m, "bk-w1")
 	drive(t, m, inFlight)
-	if r := m.sel(); r == nil || r.bead.ID != "bk-w1" {
+	if r := m.sel(); r == nil || r.task.ID != "bk-w1" {
 		t.Fatalf("async answer completion yanked cursor from bk-w1 to %+v", r)
 	}
 }
 
 func TestRebuildPreservesScrollOffsetSmoothly(t *testing.T) {
 	qNote := "QUESTION: Approve? Recommendation: 1 — yes.\nOPTIONS:\n1. Yes\n2. No\nCLASS: 3 — routine"
-	var beads []Bead
-	beads = append(beads,
-		Bead{ID: "bk-a1", Title: "Need 1", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0},
-		Bead{ID: "bk-a2", Title: "Need 2", Status: StatusNeedsMe, Priority: 2, Notes: qNote, UpdatedAt: t0},
+	var tasks []Task
+	tasks = append(tasks,
+		Task{ID: "bk-a1", Title: "Need 1", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0},
+		Task{ID: "bk-a2", Title: "Need 2", Status: StatusNeedsMe, Priority: 2, Notes: qNote, UpdatedAt: t0},
 	)
 	for i := range 20 {
-		beads = append(beads, boardBead(fmt.Sprintf("bk-z%02d", i), StatusOpen, 2))
+		tasks = append(tasks, boardTask(fmt.Sprintf("bk-z%02d", i), StatusOpen, 2))
 	}
-	f := &fakeBoard{beads: beads}
+	f := &fakeBoard{tasks: tasks}
 	m := testModel(t, f)
 
 	// Render a compact viewport (height 12 -> body 8) and scroll deep into backlog.
-	selectBead(t, m, "bk-z10")
+	selectTask(t, m, "bk-z10")
 	_ = renderBoard(m, 90, 12)
 	if m.listScroll == 0 {
 		t.Fatalf("expected non-zero listScroll when viewing bk-z10, got %d", m.listScroll)
@@ -497,10 +497,10 @@ func TestRebuildPreservesScrollOffsetSmoothly(t *testing.T) {
 	beforeRel := m.cur - m.listScroll
 
 	// Background refresh removes bk-a1 above the viewport (moves it out of needs you).
-	f.beads[0].Status = StatusClosed
-	drive(t, m, []cmd{m.loadBeads()})
-	if r := m.sel(); r == nil || r.bead.ID != "bk-z08" {
-		t.Fatalf("selected bead changed across refresh: %+v", r)
+	f.tasks[0].Status = StatusClosed
+	drive(t, m, []cmd{m.loadTasks()})
+	if r := m.sel(); r == nil || r.task.ID != "bk-z08" {
+		t.Fatalf("selected task changed across refresh: %+v", r)
 	}
 	if gotRel := m.cur - m.listScroll; gotRel != beforeRel {
 		t.Fatalf("viewport jumped: relative cursor row changed from %d to %d (scroll %d -> %d)", beforeRel, gotRel, beforeScroll, m.listScroll)
@@ -509,9 +509,9 @@ func TestRebuildPreservesScrollOffsetSmoothly(t *testing.T) {
 	// Closing the selected item in the scrolled backlog keeps both cursor and
 	// scroll offset anchored cleanly at the user's place.
 	scrollBeforeClose := m.listScroll
-	f.beads = slices.DeleteFunc(f.beads, func(b Bead) bool { return b.ID == "bk-z08" })
-	drive(t, m, []cmd{m.loadBeads()})
-	if r := m.sel(); r == nil || r.bead.ID != "bk-z09" {
+	f.tasks = slices.DeleteFunc(f.tasks, func(b Task) bool { return b.ID == "bk-z08" })
+	drive(t, m, []cmd{m.loadTasks()})
+	if r := m.sel(); r == nil || r.task.ID != "bk-z09" {
 		t.Fatalf("after bk-z08 left backlog, selected %+v, want bk-z09", r)
 	}
 	if m.listScroll != scrollBeforeClose {
@@ -522,32 +522,32 @@ func TestRebuildPreservesScrollOffsetSmoothly(t *testing.T) {
 func TestQueuePreservesCursorPositionOnAnswerAndSnooze(t *testing.T) {
 	qNote := "QUESTION: Decide? Recommendation: 1 — ok.\nOPTIONS:\n1. Ok\n2. Skip\nCLASS: 3 — routine"
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-q1", Title: "Q1", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0.Add(-40 * time.Minute)},
 			{ID: "bk-q2", Title: "Q2", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0.Add(-30 * time.Minute)},
 			{ID: "bk-q3", Title: "Q3", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0.Add(-20 * time.Minute)},
 			{ID: "bk-q4", Title: "Q4", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0.Add(-10 * time.Minute)},
 		},
 	}
-	sn := &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}}
+	sn := &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}
 	env := wireExtendedFakeEnv(f, f.env(), sn)
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: slices.Clone(f.beads), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: slices.Clone(f.tasks), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
 
 	press(t, m, "Q", "j", "j") // select bk-q3 (index 2)
-	if it := m.queueSel(); it == nil || it.row.bead.ID != "bk-q3" {
+	if it := m.queueSel(); it == nil || it.row.task.ID != "bk-q3" {
 		t.Fatalf("expected bk-q3 selected, got %+v", it)
 	}
 
 	// Answering bk-q3 keeps cursor at index 2 (bk-q4), not jumping back to index 0 (bk-q1).
 	press(t, m, "1", "y")
-	if it := m.queueSel(); it == nil || it.row.bead.ID != "bk-q4" {
+	if it := m.queueSel(); it == nil || it.row.task.ID != "bk-q4" {
 		t.Fatalf("after answering bk-q3 in queue, selected %+v, want bk-q4", it)
 	}
 
 	// Snoozing the last item (bk-q4) keeps cursor on the previous item (bk-q2), not index 0.
 	press(t, m, "z", "1")
-	if it := m.queueSel(); it == nil || it.row.bead.ID != "bk-q2" {
+	if it := m.queueSel(); it == nil || it.row.task.ID != "bk-q2" {
 		t.Fatalf("after snoozing last queue item bk-q4, selected %+v, want bk-q2", it)
 	}
 
@@ -557,12 +557,12 @@ func TestQueuePreservesCursorPositionOnAnswerAndSnooze(t *testing.T) {
 	inFlight := m.key("y")
 	press(t, m, "j") // move to bk-q2 while bk-q1 is in flight
 	drive(t, m, inFlight)
-	if it := m.queueSel(); it == nil || it.row.bead.ID != "bk-q2" {
+	if it := m.queueSel(); it == nil || it.row.task.ID != "bk-q2" {
 		t.Fatalf("async queue completion yanked cursor from bk-q2 to %+v", it)
 	}
 }
 
-func TestV2AuthB_BoardCompleteRunNoBlankOkAndBulkGCPerBeadCapabilities(t *testing.T) {
+func TestV2AuthB_BoardCompleteRunNoBlankOkAndBulkGCPerTaskCapabilities(t *testing.T) {
 	// completeBoardRun rejects a blank result rather than defaulting to ok.
 	if _, err := completeBoardRun(promptEnv{cfg: Config{}}, "work-0142", boardRunSelection{}, ""); err == nil {
 		t.Fatalf("completeBoardRun accepted blank result")
@@ -606,25 +606,25 @@ func TestBoardDispatchUnderPiRPCDefault(t *testing.T) {
 			f.calls = append(f.calls, "view-native "+id)
 			return nil
 		}
-		m := newBoard(cfg, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-		m.agentsAt, m.localAt, m.nativeAt, m.beadsTried = t0, t0, t0, t0
+		m := newBoard(cfg, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+		m.agentsAt, m.localAt, m.nativeAt, m.tasksTried = t0, t0, t0, t0
 		return m
 	}
 
-	t.Run("Enter single-bead dispatch uses focus=false, stays in board, refreshes native view, and Enter opens viewer", func(t *testing.T) {
+	t.Run("Enter single-task dispatch uses focus=false, stays in board, refreshes native view, and Enter opens viewer", func(t *testing.T) {
 		f := testFleet()
 		nativeWorkers := map[string]rpcVisibility{}
 		nativeLoads := 0
 		m := makeBoard(f, nativeWorkers, &nativeLoads)
 
-		selectBead(t, m, "bk-nx1")
+		selectTask(t, m, "bk-nx1")
 		press(t, m, "\r", "y")
 
 		if !slices.Equal(f.calls, []string{"dispatch bk-nx1 kind= role= focus=false"}) {
 			t.Fatalf("calls = %v", f.calls)
 		}
 		if m.quit {
-			t.Fatal("board quit on single-bead pi-rpc dispatch; want board to stay open")
+			t.Fatal("board quit on single-task pi-rpc dispatch; want board to stay open")
 		}
 		if !strings.Contains(m.status, "started pi-rpc on bk-nx1") {
 			t.Fatalf("status = %q, want started pi-rpc on bk-nx1", m.status)
@@ -634,7 +634,7 @@ func TestBoardDispatchUnderPiRPCDefault(t *testing.T) {
 		}
 
 		// Pressing Enter on the now-native row opens the read-only conversation viewer.
-		selectBead(t, m, "bk-nx1")
+		selectTask(t, m, "bk-nx1")
 		press(t, m, "\r")
 		if m.handoff == nil {
 			t.Fatal("expected Enter on native row to set handoff to native viewer")
@@ -649,13 +649,13 @@ func TestBoardDispatchUnderPiRPCDefault(t *testing.T) {
 
 	t.Run("explicit pi key stays on pi-rpc while claude key and browser role focus herdr and quit", func(t *testing.T) {
 		f := testFleet()
-		f.beads = append(f.beads, boardBead("bk-br", StatusOpen, 1, "next", "role:browser"))
+		f.tasks = append(f.tasks, boardTask("bk-br", StatusOpen, 1, "next", "role:browser"))
 		nativeWorkers := map[string]rpcVisibility{}
 		nativeLoads := 0
 
 		// Pressing 'i' (pi) dispatches pi-rpc without focus and keeps board open.
 		m := makeBoard(f, nativeWorkers, &nativeLoads)
-		selectBead(t, m, "bk-nx1")
+		selectTask(t, m, "bk-nx1")
 		press(t, m, "i", "y")
 		if !slices.Equal(f.calls, []string{"dispatch bk-nx1 kind=pi role= focus=false"}) || m.quit {
 			t.Fatalf("pi key: calls=%v quit=%v", f.calls, m.quit)
@@ -664,16 +664,16 @@ func TestBoardDispatchUnderPiRPCDefault(t *testing.T) {
 		// Pressing 'c' (claude) routes to herdr with focus=true and quits board.
 		f.calls = nil
 		m = makeBoard(f, nativeWorkers, &nativeLoads)
-		selectBead(t, m, "bk-nx2")
+		selectTask(t, m, "bk-nx2")
 		press(t, m, "c", "y")
 		if !slices.Equal(f.calls, []string{"dispatch bk-nx2 kind=claude role= focus=true"}) || !m.quit {
 			t.Fatalf("claude key: calls=%v quit=%v", f.calls, m.quit)
 		}
 
-		// Bead labelled role:browser (agent = claude) dispatches via herdr with focus=true and quits.
+		// Task labelled role:browser (agent = claude) dispatches via herdr with focus=true and quits.
 		f.calls = nil
 		m = makeBoard(f, nativeWorkers, &nativeLoads)
-		selectBead(t, m, "bk-br")
+		selectTask(t, m, "bk-br")
 		press(t, m, "\r", "y")
 		if !slices.Equal(f.calls, []string{"dispatch bk-br kind= role=browser focus=true"}) || !m.quit {
 			t.Fatalf("browser role: calls=%v quit=%v", f.calls, m.quit)
@@ -727,7 +727,7 @@ func TestBoardVisibilityNeedsYouSortAndAge(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-p2", Title: "Lower priority fresh", Status: StatusNeedsMe, Priority: 2, UpdatedAt: now.Add(-5 * time.Minute), Notes: "QUESTION: Defer?\nOPTIONS:\n1. Yes\n2. No"},
 			{ID: "bk-p1-old", Title: "P1 older", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-2 * time.Hour), Notes: "QUESTION: Old P1?\nOPTIONS:\n1. Yes\n2. No"},
 			{ID: "bk-p1-new", Title: "P1 fresher", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-15 * time.Minute), Notes: "QUESTION: Fresh P1?\nOPTIONS:\n1. Yes\n2. No"},
@@ -738,7 +738,7 @@ func TestBoardVisibilityNeedsYouSortAndAge(t *testing.T) {
 	var order []string
 	for _, r := range m.all {
 		if r.header == "" && r.group == GroupNeedsYou {
-			order = append(order, r.bead.ID)
+			order = append(order, r.task.ID)
 		}
 	}
 	wantOrder := []string{"bk-crit", "bk-p1-new", "bk-p1-old", "bk-p2"}
@@ -758,7 +758,7 @@ func TestBoardVisibilityInProgressChildProgressAndStages(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-parent", Title: "Parent feature", Status: StatusInProgress, Priority: 1, UpdatedAt: now.Add(-30 * time.Minute)},
 			{ID: "bk-c1", Title: "Open child 1", Status: StatusOpen, Priority: 1, Parent: "bk-parent", UpdatedAt: now.Add(-20 * time.Minute)},
 			{ID: "bk-c2", Title: "Active child 2", Status: StatusInProgress, Priority: 1, Parent: "bk-parent", UpdatedAt: now.Add(-10 * time.Minute)},
@@ -775,8 +775,8 @@ func TestBoardVisibilityInProgressChildProgressAndStages(t *testing.T) {
 		},
 	}
 	env := f.env()
-	env.closed = func() ([]Bead, error) {
-		return []Bead{
+	env.closed = func() ([]Task, error) {
+		return []Task{
 			{ID: "bk-c3", Title: "Done child 3", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now.Add(-time.Hour)},
 			{ID: "bk-c4", Title: "Done child 4", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now.Add(-2 * time.Hour)},
 		}, nil
@@ -788,9 +788,9 @@ func TestBoardVisibilityInProgressChildProgressAndStages(t *testing.T) {
 			"bk-roll": {Number: 13, State: "MERGED"},
 		},
 	}
-	m := newBoard(Config{}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), State: st, BeadsAt: now}, func() time.Time { return now })
-	m.agentsAt, m.localAt, m.beadsTried = now, now, now
-	// Trigger async closed-bead fetch via tick.
+	m := newBoard(Config{}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), State: st, TasksAt: now}, func() time.Time { return now })
+	m.agentsAt, m.localAt, m.tasksTried = now, now, now
+	// Trigger async closed-task fetch via tick.
 	drive(t, m, m.tick())
 
 	screen := strings.Join(screenLines(renderBoard(m, 120, 26)), "\n")
@@ -813,7 +813,7 @@ func TestBoardVisibilityStaleTriageSectionAndTidyIntact(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-fresh", Title: "Active fresh task", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-20 * time.Minute)},
 			{ID: "bk-merged", Title: "Old merged work", Status: StatusInProgress, Priority: 2, UpdatedAt: now.Add(-10 * 24 * time.Hour)},
 			{ID: "bk-needs-old", Title: "Waiting decision", Status: StatusNeedsMe, Priority: 1, UpdatedAt: now.Add(-9 * 24 * time.Hour), Notes: "QUESTION: Ship?\nOPTIONS:\n1. Yes\n2. No"},
@@ -823,7 +823,7 @@ func TestBoardVisibilityStaleTriageSectionAndTidyIntact(t *testing.T) {
 			{Name: "bk-fresh", Kind: "pi", Status: "working", PaneID: "w:p1"},
 		},
 		gc: []gcItem{{
-			bead:     Bead{ID: "bk-merged", Title: "Old merged work", Status: StatusInProgress},
+			task:     Task{ID: "bk-merged", Title: "Old merged work", Status: StatusInProgress},
 			kinds:    []string{"likely stale"},
 			evidence: []string{"PR #42 merged"},
 			canClose: true,
@@ -834,10 +834,10 @@ func TestBoardVisibilityStaleTriageSectionAndTidyIntact(t *testing.T) {
 			"bk-merged": {Number: 42, State: "MERGED"},
 		},
 	}
-	m := newBoard(Config{}, f.env(), boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), State: st, BeadsAt: now}, func() time.Time { return now })
-	m.agentsAt, m.localAt, m.beadsTried = now, now, now
+	m := newBoard(Config{}, f.env(), boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), State: st, TasksAt: now}, func() time.Time { return now })
+	m.agentsAt, m.localAt, m.tasksTried = now, now, now
 
-	// Title counts reflect canonical open beads (4 open, 1 need you) without double-counting stale rows.
+	// Title counts reflect canonical open tasks (4 open, 1 need you) without double-counting stale rows.
 	if title := m.titleLine(); !strings.Contains(title, "4 open") || !strings.Contains(title, "1 need you") {
 		t.Fatalf("titleLine = %q, want 4 open and 1 need you", title)
 	}
@@ -862,10 +862,10 @@ func TestBoardVisibilityStaleTriageSectionAndTidyIntact(t *testing.T) {
 	}
 	press(t, m, "\x1b")
 
-	// Bulk mark deduplicates a bead appearing in both primary and stale / triage sections.
+	// Bulk mark deduplicates a task appearing in both primary and stale / triage sections.
 	m.marked["bk-merged"] = true
 	targets, ok := m.boardTargets()
-	if !ok || len(targets) != 1 || targets[0].bead.ID != "bk-merged" {
+	if !ok || len(targets) != 1 || targets[0].task.ID != "bk-merged" {
 		t.Fatalf("boardTargets = %+v (ok=%v), want 1 deduplicated target", targets, ok)
 	}
 
@@ -888,7 +888,7 @@ func TestBoardVisibilityNativePiRPCRowsPreserveProgressAndStage(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-parent", Title: "Native parent feature", Status: StatusInProgress, Priority: 1, UpdatedAt: now.Add(-20 * time.Minute)},
 			{ID: "bk-c1", Title: "Open child 1", Status: StatusOpen, Priority: 1, Parent: "bk-parent", UpdatedAt: now.Add(-15 * time.Minute)},
 			{ID: "bk-c2", Title: "Active child 2", Status: StatusInProgress, Priority: 1, Parent: "bk-parent", UpdatedAt: now.Add(-10 * time.Minute)},
@@ -901,12 +901,12 @@ func TestBoardVisibilityNativePiRPCRowsPreserveProgressAndStage(t *testing.T) {
 			{Name: "bk-ci", Kind: "pi", Status: "idle", PaneID: "w:p3"},
 		},
 	}
-	closedList := []Bead{
+	closedList := []Task{
 		{ID: "bk-c3", Title: "Done child 3", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now.Add(-time.Hour)},
 		{ID: "bk-c4", Title: "Done child 4", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now.Add(-2 * time.Hour)},
 	}
 	env := f.env()
-	env.closed = func() ([]Bead, error) { return slices.Clone(closedList), nil }
+	env.closed = func() ([]Task, error) { return slices.Clone(closedList), nil }
 	st := TickerState{
 		PRs: map[string]PR{
 			"bk-ci": {Number: 88, State: "OPEN", Checks: []Check{{Name: "test", Status: "IN_PROGRESS"}}},
@@ -918,13 +918,13 @@ func TestBoardVisibilityNativePiRPCRowsPreserveProgressAndStage(t *testing.T) {
 		"bk-ci":     {State: "idle", Activity: "waiting on checks", Observed: now, Connected: true},
 	}
 	m := newBoard(Config{}, env, boardData{
-		Beads:   slices.Clone(f.beads),
+		Tasks:   slices.Clone(f.tasks),
 		Agents:  slices.Clone(f.agents),
 		State:   st,
 		Native:  native,
-		BeadsAt: now,
+		TasksAt: now,
 	}, func() time.Time { return now })
-	m.agentsAt, m.localAt, m.beadsTried, m.nativeAt = now, now, now, now
+	m.agentsAt, m.localAt, m.tasksTried, m.nativeAt = now, now, now, now
 	drive(t, m, m.tick())
 
 	for _, layout := range []struct {
@@ -942,9 +942,9 @@ func TestBoardVisibilityNativePiRPCRowsPreserveProgressAndStage(t *testing.T) {
 		}
 	}
 
-	// Closing a child (doneMsg{reload: true}) immediately reloads closedBeads without waiting 30s.
-	f.beads = slices.DeleteFunc(f.beads, func(b Bead) bool { return b.ID == "bk-c1" })
-	closedList = append(closedList, Bead{ID: "bk-c1", Title: "Open child 1", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now})
+	// Closing a child (doneMsg{reload: true}) immediately reloads closedTasks without waiting 30s.
+	f.tasks = slices.DeleteFunc(f.tasks, func(b Task) bool { return b.ID == "bk-c1" })
+	closedList = append(closedList, Task{ID: "bk-c1", Title: "Open child 1", Status: StatusClosed, Parent: "bk-parent", ClosedAt: now})
 	drive(t, m, m.apply(doneMsg{text: "closed bk-c1", reload: true}))
 
 	updatedScreen := strings.Join(screenLines(renderBoard(m, 120, 24)), "\n")
@@ -981,10 +981,10 @@ func TestBoardResumeUnderPiRPCDefaultRefreshesNative(t *testing.T) {
 		f.calls = append(f.calls, "view-native "+id)
 		return nil
 	}
-	m := newBoard(cfg, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.nativeAt, m.beadsTried = t0, t0, t0, t0
+	m := newBoard(cfg, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.nativeAt, m.tasksTried = t0, t0, t0, t0
 
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "R", "y")
 
 	if !slices.Equal(f.calls, []string{"resume bk-gone kind="}) {
@@ -999,7 +999,7 @@ func TestBoardResumeUnderPiRPCDefaultRefreshesNative(t *testing.T) {
 	if nativeLoads == 0 {
 		t.Fatal("expected native visibility refresh after pi-rpc resume")
 	}
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "V")
 	if m.handoff == nil {
 		t.Fatal("expected V on resumed native row to set handoff to native viewer")

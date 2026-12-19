@@ -210,9 +210,9 @@ func TestDeskActionKeysSurviveARestart(t *testing.T) {
 	cfg.Autonomy.Max = 6
 	s := newDeskActionServer(t, cfg)
 	created := 0
-	create := func(o BeadCreateOpts) (Bead, error) {
+	create := func(o TaskCreateOpts) (Task, error) {
 		created++
-		return Bead{ID: fmt.Sprintf("t-new%d", created), Title: o.Title}, nil
+		return Task{ID: fmt.Sprintf("t-new%d", created), Title: o.Title}, nil
 	}
 	s.deskCreateTask = create
 	body := `{"verb":"CREATE_TASK","args":{"title":"Write the runbook"},"key":"ct1"}`

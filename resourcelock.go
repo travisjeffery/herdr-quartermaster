@@ -8,15 +8,15 @@ import (
 	"strings"
 )
 
-// Shared-resource mutex labels (lock:<name>) prevent concurrent beads from
+// Shared-resource mutex labels (lock:<name>) prevent concurrent tasks from
 // racing on a shared live mutable resource (for example a staging cluster or
 // a CI workflow toggle).
 //
-// Any non-closed in_progress bead carrying lock:<name> holds that mutex until
+// Any non-closed in_progress task carrying lock:<name> holds that mutex until
 // it closes, leaves in_progress, or removes the label. Both manual dispatch
 // (`quartermaster dispatch`, unless overridden with `--force`) and automatic
 // ticker dispatch/wakeup (`blockerWakeupPass`) fail closed / defer cleanly
-// while another in_progress bead holds a conflicting lock.
+// while another in_progress task holds a conflicting lock.
 
 const resourceLockLabel = "lock:"
 
@@ -26,10 +26,10 @@ var (
 )
 
 // ResourceLockConflict identifies one shared resource lock held by another
-// active in_progress bead.
+// active in_progress task.
 type ResourceLockConflict struct {
 	Lock        string `json:"lock"`
-	HolderBead  string `json:"holder_bead"`
+	HolderTask  string `json:"holder_bead"` // compat: phase B (#434)
 	HolderTitle string `json:"holder_title,omitempty"`
 }
 
@@ -42,10 +42,10 @@ func validateResourceLockName(name string) error {
 	return nil
 }
 
-// beadResourceLocks extracts and validates all lock:<name> labels on b.
+// taskResourceLocks extracts and validates all lock:<name> labels on b.
 // Returns sorted, case-insensitively deduplicated lock names. Fails closed on
 // an empty or malformed lock:* label.
-func beadResourceLocks(b Bead) ([]string, error) {
+func taskResourceLocks(b Task) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
 	for _, l := range b.Labels {
@@ -74,10 +74,10 @@ func beadResourceLocks(b Bead) ([]string, error) {
 	return out, nil
 }
 
-// validBeadResourceLocks returns the lowercase set of valid lock:<name> tokens
-// on a peer bead, ignoring malformed labels on unrelated beads so a typo
+// validTaskResourceLocks returns the lowercase set of valid lock:<name> tokens
+// on a peer task, ignoring malformed labels on unrelated tasks so a typo
 // elsewhere never blocks unrelated dispatches.
-func validBeadResourceLocks(b Bead) map[string]string {
+func validTaskResourceLocks(b Task) map[string]string {
 	var out map[string]string
 	for _, l := range b.Labels {
 		name, ok := strings.CutPrefix(l, resourceLockLabel)
@@ -96,11 +96,11 @@ func validBeadResourceLocks(b Bead) map[string]string {
 }
 
 // findResourceLockConflicts checks whether any other non-closed in_progress
-// bead in candidates holds one or more lock:<name> labels carried by b.
+// task in candidates holds one or more lock:<name> labels carried by b.
 // Comparison is case-insensitive on the resource name and never conflicts with
-// b itself. Results are sorted deterministically by (lock, holder bead ID).
-func findResourceLockConflicts(b Bead, candidates []Bead) ([]ResourceLockConflict, error) {
-	want, err := beadResourceLocks(b)
+// b itself. Results are sorted deterministically by (lock, holder task ID).
+func findResourceLockConflicts(b Task, candidates []Task) ([]ResourceLockConflict, error) {
+	want, err := taskResourceLocks(b)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +117,7 @@ func findResourceLockConflicts(b Bead, candidates []Bead) ([]ResourceLockConflic
 		if other.ID == "" || other.ID == b.ID || other.Status != StatusInProgress {
 			continue
 		}
-		held := validBeadResourceLocks(other)
+		held := validTaskResourceLocks(other)
 		for key := range held {
 			lockName, needed := wantByKey[key]
 			if !needed {
@@ -130,7 +130,7 @@ func findResourceLockConflicts(b Bead, candidates []Bead) ([]ResourceLockConflic
 			seen[dedupe] = true
 			conflicts = append(conflicts, ResourceLockConflict{
 				Lock:        lockName,
-				HolderBead:  other.ID,
+				HolderTask:  other.ID,
 				HolderTitle: other.Title,
 			})
 		}
@@ -139,7 +139,7 @@ func findResourceLockConflicts(b Bead, candidates []Bead) ([]ResourceLockConflic
 		if c := strings.Compare(strings.ToLower(a.Lock), strings.ToLower(b.Lock)); c != 0 {
 			return c
 		}
-		return strings.Compare(a.HolderBead, b.HolderBead)
+		return strings.Compare(a.HolderTask, b.HolderTask)
 	})
 	return conflicts, nil
 }
@@ -156,24 +156,24 @@ func formatResourceLockConflicts(conflicts []ResourceLockConflict) string {
 	parts := make([]string, len(conflicts))
 	for i, c := range conflicts {
 		if c.HolderTitle != "" {
-			parts[i] = fmt.Sprintf("%s%s held by %s (%s)", resourceLockLabel, c.Lock, c.HolderBead, shortTitle(c.HolderTitle, 50))
+			parts[i] = fmt.Sprintf("%s%s held by %s (%s)", resourceLockLabel, c.Lock, c.HolderTask, shortTitle(c.HolderTitle, 50))
 		} else {
-			parts[i] = fmt.Sprintf("%s%s held by %s", resourceLockLabel, c.Lock, c.HolderBead)
+			parts[i] = fmt.Sprintf("%s%s held by %s", resourceLockLabel, c.Lock, c.HolderTask)
 		}
 	}
 	return strings.Join(parts, "; ")
 }
 
-func resourceLockConflictError(beadID string, conflicts []ResourceLockConflict) error {
+func resourceLockConflictError(taskID string, conflicts []ResourceLockConflict) error {
 	return fmt.Errorf("%w: cannot dispatch %s: %s (pass --force to override)",
-		errResourceLocked, beadID, formatResourceLockConflicts(conflicts))
+		errResourceLocked, taskID, formatResourceLockConflicts(conflicts))
 }
 
 // checkDispatchResourceLocks enforces lock:<name> mutual exclusion before a
 // dispatch proceeds. Malformed lock:* labels on b fail closed even with force.
 // When b carries no lock:* labels, no extra bd query is issued.
-func checkDispatchResourceLocks(bd Beads, b Bead, force bool) error {
-	locks, err := beadResourceLocks(b)
+func checkDispatchResourceLocks(bd Tasks, b Task, force bool) error {
+	locks, err := taskResourceLocks(b)
 	if err != nil {
 		return err
 	}

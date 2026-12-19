@@ -15,7 +15,7 @@ Usage of action:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -39,7 +39,7 @@ Usage of action:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -73,7 +73,7 @@ Usage of action:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -87,7 +87,7 @@ Usage of action:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -123,7 +123,7 @@ Usage of answer:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -147,7 +147,7 @@ Usage of answer:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -181,7 +181,7 @@ Usage of answer:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -195,7 +195,7 @@ Usage of answer:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -231,7 +231,7 @@ Usage of autonomy:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -255,7 +255,7 @@ Usage of autonomy:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -289,7 +289,7 @@ Usage of autonomy:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -303,7 +303,7 @@ Usage of autonomy:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -339,7 +339,7 @@ Usage of board:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -363,7 +363,7 @@ Usage of board:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -397,7 +397,7 @@ Usage of board:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -411,7 +411,7 @@ Usage of board:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -447,7 +447,7 @@ Usage of catchup:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -471,7 +471,7 @@ Usage of catchup:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -505,7 +505,7 @@ Usage of catchup:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -519,7 +519,7 @@ Usage of catchup:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -555,7 +555,7 @@ Usage of close:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -579,7 +579,7 @@ Usage of close:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -613,7 +613,7 @@ Usage of close:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -627,7 +627,7 @@ Usage of close:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -663,7 +663,7 @@ Usage of configure:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -687,7 +687,7 @@ Usage of configure:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -721,7 +721,7 @@ Usage of configure:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -735,7 +735,7 @@ Usage of configure:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -771,7 +771,7 @@ Usage of context:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -795,7 +795,7 @@ Usage of context:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -829,7 +829,7 @@ Usage of context:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -843,7 +843,7 @@ Usage of context:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -879,7 +879,7 @@ Usage of coordinator:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -903,7 +903,7 @@ Usage of coordinator:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -937,7 +937,7 @@ Usage of coordinator:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -951,7 +951,7 @@ Usage of coordinator:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -987,7 +987,7 @@ Usage of desk:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1011,7 +1011,7 @@ Usage of desk:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1045,7 +1045,7 @@ Usage of desk:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1059,7 +1059,7 @@ Usage of desk:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1095,7 +1095,7 @@ Usage of digest:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1119,7 +1119,7 @@ Usage of digest:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1153,7 +1153,7 @@ Usage of digest:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1167,7 +1167,7 @@ Usage of digest:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1203,7 +1203,7 @@ Usage of dispatch:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1227,7 +1227,7 @@ Usage of dispatch:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1261,7 +1261,7 @@ Usage of dispatch:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1275,7 +1275,7 @@ Usage of dispatch:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1311,7 +1311,7 @@ Usage of executor:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1335,7 +1335,7 @@ Usage of executor:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1369,7 +1369,7 @@ Usage of executor:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1383,7 +1383,7 @@ Usage of executor:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1419,7 +1419,7 @@ Usage of focus:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1443,7 +1443,7 @@ Usage of focus:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1477,7 +1477,7 @@ Usage of focus:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1491,7 +1491,7 @@ Usage of focus:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1527,7 +1527,7 @@ Usage of headless:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1551,7 +1551,7 @@ Usage of headless:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1585,7 +1585,7 @@ Usage of headless:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1599,7 +1599,7 @@ Usage of headless:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1635,7 +1635,7 @@ Usage of host:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1659,7 +1659,7 @@ Usage of host:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1693,7 +1693,7 @@ Usage of host:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1707,7 +1707,7 @@ Usage of host:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1743,7 +1743,7 @@ Usage of inbox:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1767,7 +1767,7 @@ Usage of inbox:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1801,7 +1801,7 @@ Usage of inbox:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1815,7 +1815,7 @@ Usage of inbox:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1851,7 +1851,7 @@ Usage of memory:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1875,7 +1875,7 @@ Usage of memory:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -1909,7 +1909,7 @@ Usage of memory:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -1923,7 +1923,7 @@ Usage of memory:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -1959,7 +1959,7 @@ Usage of plan:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -1983,7 +1983,7 @@ Usage of plan:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2017,7 +2017,7 @@ Usage of plan:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2031,7 +2031,7 @@ Usage of plan:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2067,7 +2067,7 @@ Usage of prompt:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2091,7 +2091,7 @@ Usage of prompt:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2125,7 +2125,7 @@ Usage of prompt:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2139,7 +2139,7 @@ Usage of prompt:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2175,7 +2175,7 @@ Usage of report:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2199,7 +2199,7 @@ Usage of report:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2233,7 +2233,7 @@ Usage of report:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2247,7 +2247,7 @@ Usage of report:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2283,7 +2283,7 @@ Usage of resolve:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2307,7 +2307,7 @@ Usage of resolve:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2341,7 +2341,7 @@ Usage of resolve:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2355,7 +2355,7 @@ Usage of resolve:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2391,7 +2391,7 @@ Usage of resume:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2415,7 +2415,7 @@ Usage of resume:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2449,7 +2449,7 @@ Usage of resume:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2463,7 +2463,7 @@ Usage of resume:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2499,7 +2499,7 @@ Usage of roles:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2523,7 +2523,7 @@ Usage of roles:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2557,7 +2557,7 @@ Usage of roles:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2571,7 +2571,7 @@ Usage of roles:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2607,7 +2607,7 @@ Usage of router:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2631,7 +2631,7 @@ Usage of router:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2665,7 +2665,7 @@ Usage of router:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2679,7 +2679,7 @@ Usage of router:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2715,7 +2715,7 @@ Usage of rpc:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2739,7 +2739,7 @@ Usage of rpc:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2773,7 +2773,7 @@ Usage of rpc:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2787,7 +2787,7 @@ Usage of rpc:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2823,7 +2823,7 @@ Usage of show:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2847,7 +2847,7 @@ Usage of show:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2881,7 +2881,7 @@ Usage of show:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -2895,7 +2895,7 @@ Usage of show:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -2931,7 +2931,7 @@ Usage of stale:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -2955,7 +2955,7 @@ Usage of stale:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -2989,7 +2989,7 @@ Usage of stale:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3003,7 +3003,7 @@ Usage of stale:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3039,7 +3039,7 @@ Usage of startup:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3063,7 +3063,7 @@ Usage of startup:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -3097,7 +3097,7 @@ Usage of startup:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3111,7 +3111,7 @@ Usage of startup:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3147,7 +3147,7 @@ Usage of sweep:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3171,7 +3171,7 @@ Usage of sweep:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -3205,7 +3205,7 @@ Usage of sweep:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3219,7 +3219,7 @@ Usage of sweep:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3255,7 +3255,7 @@ Usage of tell:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3279,7 +3279,7 @@ Usage of tell:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -3313,7 +3313,7 @@ Usage of tell:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3327,7 +3327,7 @@ Usage of tell:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3363,7 +3363,7 @@ Usage of tick:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3387,7 +3387,7 @@ Usage of tick:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -3421,7 +3421,7 @@ Usage of tick:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3435,7 +3435,7 @@ Usage of tick:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3471,7 +3471,7 @@ Usage of ticker:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3495,7 +3495,7 @@ Usage of ticker:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -3529,7 +3529,7 @@ Usage of ticker:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3543,7 +3543,7 @@ Usage of ticker:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3579,7 +3579,7 @@ Usage of unconfigure:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3603,7 +3603,7 @@ Usage of unconfigure:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -3637,7 +3637,7 @@ Usage of unconfigure:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3651,7 +3651,7 @@ Usage of unconfigure:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3687,7 +3687,7 @@ Usage of verify:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3711,7 +3711,7 @@ Usage of verify:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -3745,7 +3745,7 @@ Usage of verify:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3759,7 +3759,7 @@ Usage of verify:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3779,7 +3779,7 @@ Usage of verify:
 error: flag: help requested
 
 $ quartermaster dispatch
-error: usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]
+error: usage: quartermaster dispatch <task> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]
 
 $ quartermaster host
 error: usage: quartermaster host list
@@ -3797,22 +3797,22 @@ $ quartermaster digest bogus
 error: usage: quartermaster digest [show|install|uninstall] [--deliver desktop,slack,stdout,none] [--always] [--json]
 
 $ quartermaster resolve
-error: usage: quartermaster resolve <bead> [--force]
+error: usage: quartermaster resolve <task> [--force]
 
 $ quartermaster close
-error: usage: quartermaster close <bead> --reason "..." [--by worker|coordinator|human] | close <bead> --by coordinator --attest <file|->
+error: usage: quartermaster close <task> --reason "..." [--by worker|coordinator|human] | close <task> --by coordinator --attest <file|->
 
 $ quartermaster executor
 error: usage: quartermaster executor run|install|uninstall|status
 
 $ quartermaster prompt
-error: usage: quartermaster prompt <bead>
+error: usage: quartermaster prompt <task>
 
 $ quartermaster tell x
-error: usage: quartermaster tell <bead> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]
+error: usage: quartermaster tell <task> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]
 
 $ quartermaster answer x
-error: usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|human] [--class N] [--reason R]
+error: usage: quartermaster answer <task> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|human] [--class N] [--reason R]
 
 $ quartermaster action
 error: usage: quartermaster action board|digest
@@ -3844,7 +3844,7 @@ Usage of dispatch:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3868,7 +3868,7 @@ Usage of dispatch:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -3902,7 +3902,7 @@ Usage of dispatch:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -3916,7 +3916,7 @@ Usage of dispatch:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string
@@ -3953,7 +3953,7 @@ Usage of report:
   -branch-prefix string
     	configure: worker branch prefix (e.g. alice/); auto-detected from OS/git user when omitted
   -by string
-    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class (default "coordinator")
+    	dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the task's autonomy level to reach the step's class (default "coordinator")
   -class int
     	autonomy check: the step's impact class, 0-9; answer: the class of the command the answer releases (default -1)
   -compact
@@ -3977,7 +3977,7 @@ Usage of report:
   -for duration
     	autonomy level: how long a level 8 or 9 lease lasts (8 defaults to 4h); plan approve: how long the approval lasts (default 1h)
   -force
-    	resolve even if the bead is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
+    	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
     	configure: git forge mode (github, auto, or none); auto-detected when omitted
   -freeze value
@@ -4011,7 +4011,7 @@ Usage of report:
   -probe
     	autonomy check: read-only check that never journals or counts toward the circuit breaker
   -question
-    	answer: answer a bead's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
+    	answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt
   -questions
     	inbox: list live approval prompts and needs_me OPTIONS questions
   -queue
@@ -4025,7 +4025,7 @@ Usage of report:
   -role string
     	dispatch, focus: worker role (implementer, reviewer, investigator, rollout, autoresearch, or configured [roles.<name>])
   -rollout-target string
-    	dispatch: attach (or reuse) a dependent role:rollout bead targeting this environment or stack
+    	dispatch: attach (or reuse) a dependent role:rollout task targeting this environment or stack
   -section value
     	context: sections to render: summary,autonomy,inbox,threads,linear,next,ready (comma-separated, repeatable)
   -since string

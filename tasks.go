@@ -19,7 +19,7 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store/postgres"
 )
 
-type Bead struct {
+type Task struct {
 	// Opaque legacy store CAS token captured on Show, never exposed in projections.
 	answerRevision string
 	ID             string `json:"id"`
@@ -38,13 +38,13 @@ type Bead struct {
 
 	ClosedAt    time.Time `json:"closed_at"`
 	CloseReason string    `json:"close_reason"`
-	// DeferUntil hides an open bead from ready work until it passes.
+	// DeferUntil hides an open task from ready work until it passes.
 	DeferUntil *time.Time `json:"defer_until,omitempty"`
 
 	Dependencies []Dependency `json:"dependencies"`
 }
 
-// Dependency is one edge out of a bead: DependsOn blocks it when Type is
+// Dependency is one edge out of a task: DependsOn blocks it when Type is
 // "blocks"; parent-child and related edges never do.
 type Dependency struct {
 	DependsOn string `json:"depends_on_id"`
@@ -74,7 +74,7 @@ func (d *Dependency) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (b Bead) HasLabel(l string) bool {
+func (b Task) HasLabel(l string) bool {
 	for _, x := range b.Labels {
 		if x == l {
 			return true
@@ -83,9 +83,9 @@ func (b Bead) HasLabel(l string) bool {
 	return false
 }
 
-// parentIDs returns the unique parent bead IDs of b: its Parent field plus
+// parentIDs returns the unique parent task IDs of b: its Parent field plus
 // any "parent-child" dependency edge.
-func (b Bead) parentIDs() []string {
+func (b Task) parentIDs() []string {
 	var out []string
 	if b.Parent != "" {
 		out = append(out, b.Parent)
@@ -98,10 +98,10 @@ func (b Bead) parentIDs() []string {
 	return out
 }
 
-// openChildCounts counts non-closed child beads per parent bead ID.
-func openChildCounts(beads []Bead) map[string]int {
+// openChildCounts counts non-closed child tasks per parent task ID.
+func openChildCounts(tasks []Task) map[string]int {
 	counts := map[string]int{}
-	for _, b := range beads {
+	for _, b := range tasks {
 		if b.Status == StatusClosed {
 			continue
 		}
@@ -118,7 +118,7 @@ func openChildCounts(beads []Bead) map[string]int {
 	return counts
 }
 
-// ChildCounts holds a parent bead's direct open (non-closed) and closed child
+// ChildCounts holds a parent task's direct open (non-closed) and closed child
 // counts.
 type ChildCounts struct {
 	Open   int
@@ -128,11 +128,11 @@ type ChildCounts struct {
 // Total returns the total number of direct children counted.
 func (c ChildCounts) Total() int { return c.Open + c.Closed }
 
-// childCounts counts direct open (non-closed) and closed child beads per
-// parent bead ID.
-func childCounts(beads []Bead) map[string]ChildCounts {
+// childCounts counts direct open (non-closed) and closed child tasks per
+// parent task ID.
+func childCounts(tasks []Task) map[string]ChildCounts {
 	counts := map[string]ChildCounts{}
-	for _, b := range beads {
+	for _, b := range tasks {
 		for _, p := range b.parentIDs() {
 			c := counts[p]
 			if b.Status == StatusClosed {
@@ -161,11 +161,11 @@ const (
 )
 
 var (
-	errBeadNotFound   = errors.New("bead not found")
+	errTaskNotFound   = errors.New("task not found")
 	errMemoryNotFound = errors.New("memory not found")
 )
 
-type Beads struct {
+type Tasks struct {
 	// actor is recorded as the claimer: the agent being started, not whoever
 	// pressed the key.
 	actor string
@@ -177,35 +177,35 @@ type Beads struct {
 	readonly bool
 }
 
-// beadsDir is the configured Beads database directory for c: beads_dir when
+// tasksDir is the configured Tasks database directory for c: beads_dir when
 // set, else repo/.beads.
-func (c Config) beadsDir() string {
-	if c.BeadsDir != "" {
-		return c.BeadsDir
+func (c Config) tasksDir() string {
+	if c.TasksDir != "" {
+		return c.TasksDir
 	}
 	if c.Repo != "" {
-		return filepath.Join(c.Repo, ".beads")
+		return filepath.Join(c.Repo, compatTasksDirName)
 	}
 	return ""
 }
 
-// readBeads returns a read-only Beads handle pinned to c's configured database.
-func (c Config) readBeads() Beads {
-	return Beads{dir: c.beadsDir(), readonly: true}
+// readTasks returns a read-only Tasks handle pinned to c's configured database.
+func (c Config) readTasks() Tasks {
+	return Tasks{dir: c.tasksDir(), readonly: true}
 }
 
-// beadsEnv returns environ with BD_JSON_ENVELOPE removed and, when beadsDir is
+// tasksEnv returns environ with BD_JSON_ENVELOPE removed and, when tasksDir is
 // set, every BEADS_* variable replaced by the pinned BEADS_DIR (plus
 // BEADS_ACTOR when actor is set).
-func beadsEnv(environ []string, beadsDir, actor string) []string {
+func tasksEnv(environ []string, tasksDir, actor string) []string {
 	env := slices.Clone(environ)
-	if beadsDir != "" {
+	if tasksDir != "" {
 		env = slices.DeleteFunc(env, func(kv string) bool {
-			return strings.HasPrefix(kv, "BEADS_") || strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
+			return strings.HasPrefix(kv, compatEnvTasksPrefix) || strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
 		})
-		env = append(env, "BEADS_DIR="+beadsDir)
+		env = append(env, compatEnvTasksDirAssign+tasksDir)
 		if actor != "" {
-			env = append(env, "BEADS_ACTOR="+actor)
+			env = append(env, compatEnvTasksActorAssign+actor)
 		}
 		return env
 	}
@@ -213,23 +213,23 @@ func beadsEnv(environ []string, beadsDir, actor string) []string {
 		return strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
 	})
 	if actor != "" {
-		env = append(env, "BEADS_ACTOR="+actor)
+		env = append(env, compatEnvTasksActorAssign+actor)
 	}
 	return env
 }
 
-func (b Beads) runRaw(args ...string) ([]byte, []byte, error) {
+func (b Tasks) runRaw(args ...string) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bd", args...)
-	cmd.Env = beadsEnv(os.Environ(), b.dir, b.actor)
+	cmd.Env = tasksEnv(os.Environ(), b.dir, b.actor)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
-func (b Beads) run(args ...string) ([]byte, error) {
+func (b Tasks) run(args ...string) ([]byte, error) {
 	stdout, stderr, err := b.runRaw(args...)
 	if err != nil {
 		return nil, fmt.Errorf("bd %s: %v: %s", args[0], err, strings.TrimSpace(string(stderr)))
@@ -237,23 +237,23 @@ func (b Beads) run(args ...string) ([]byte, error) {
 	return stdout, nil
 }
 
-func (b Beads) effectiveActor() string {
+func (b Tasks) effectiveActor() string {
 	if a := strings.TrimSpace(b.actor); a != "" {
 		return a
 	}
-	if a := strings.TrimSpace(os.Getenv("BEADS_ACTOR")); a != "" {
+	if a := strings.TrimSpace(os.Getenv(compatEnvTasksActor)); a != "" {
 		return a
 	}
 	return toolName
 }
 
-func tasksToBeads(tasks []store.Task) []Bead {
+func tasksFromStore(tasks []store.Task) []Task {
 	if len(tasks) == 0 {
 		return nil
 	}
-	out := make([]Bead, 0, len(tasks))
+	out := make([]Task, 0, len(tasks))
 	for _, t := range tasks {
-		out = append(out, taskToBead(t))
+		out = append(out, taskFromStore(t))
 	}
 	return out
 }
@@ -266,12 +266,12 @@ func taskFilterFromBDListArgs(args []string) (store.TaskFilter, error) {
 	return filterFrom(a)
 }
 
-// resolvedDir and invalidateBeadsCache are retired no-op compatibility shims
+// resolvedDir and invalidateTasksCache are retired no-op compatibility shims
 // retained until untouched board.go removes its cache invalidation call.
-func (b Beads) resolvedDir() string { return "" }
-func invalidateBeadsCache(string)   {}
+func (b Tasks) resolvedDir() string { return "" }
+func invalidateTasksCache(string)   {}
 
-func (b Beads) list(args ...string) ([]Bead, error) {
+func (b Tasks) list(args ...string) ([]Task, error) {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return nil, err
@@ -284,23 +284,23 @@ func (b Beads) list(args ...string) ([]Bead, error) {
 		if terr != nil {
 			return nil, terr
 		}
-		return tasksToBeads(tasks), nil
+		return tasksFromStore(tasks), nil
 	}
 	out, err := b.run(append([]string{"list", "--json", "--limit", "0"}, args...)...)
 	if err != nil {
 		return nil, err
 	}
-	var beads []Bead
+	var tasks []Task
 	if len(bytes.TrimSpace(out)) > 0 {
-		if err := json.Unmarshal(out, &beads); err != nil {
+		if err := json.Unmarshal(out, &tasks); err != nil {
 			return nil, err
 		}
 	}
-	return beads, nil
+	return tasks, nil
 }
 
-// Active is every bead a worker could be on or a human could be owed.
-func (b Beads) Active() ([]Bead, error) {
+// Active is every task a worker could be on or a human could be owed.
+func (b Tasks) Active() ([]Task, error) {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return nil, err
@@ -309,13 +309,13 @@ func (b Beads) Active() ([]Bead, error) {
 		if terr != nil {
 			return nil, terr
 		}
-		return tasksToBeads(tasks), nil
+		return tasksFromStore(tasks), nil
 	}
 	return b.list("--status", strings.Join([]string{StatusInProgress, StatusNeedsMe, StatusBlocked}, ","))
 }
 
-// NonClosed is every open, in_progress, needs_me, or blocked bead.
-func (b Beads) NonClosed() ([]Bead, error) {
+// NonClosed is every open, in_progress, needs_me, or blocked task.
+func (b Tasks) NonClosed() ([]Task, error) {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return nil, err
@@ -324,12 +324,12 @@ func (b Beads) NonClosed() ([]Bead, error) {
 		if terr != nil {
 			return nil, terr
 		}
-		return tasksToBeads(tasks), nil
+		return tasksFromStore(tasks), nil
 	}
 	return b.list("--status", strings.Join(boardStatuses, ","))
 }
 
-func (b Beads) Next() ([]Bead, error) {
+func (b Tasks) Next() ([]Task, error) {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return nil, err
@@ -338,12 +338,12 @@ func (b Beads) Next() ([]Bead, error) {
 		if terr != nil {
 			return nil, terr
 		}
-		return tasksToBeads(tasks), nil
+		return tasksFromStore(tasks), nil
 	}
 	return b.list("--status", StatusOpen, "--label", LabelNext)
 }
 
-func (b Beads) Ready() ([]Bead, error) {
+func (b Tasks) Ready() ([]Task, error) {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return nil, err
@@ -352,37 +352,37 @@ func (b Beads) Ready() ([]Bead, error) {
 		if terr != nil {
 			return nil, terr
 		}
-		return tasksToBeads(tasks), nil
+		return tasksFromStore(tasks), nil
 	}
 	out, err := b.run("ready", "--json", "--limit", "30")
 	if err != nil {
 		return nil, err
 	}
-	var beads []Bead
+	var tasks []Task
 	if len(bytes.TrimSpace(out)) > 0 {
-		if err := json.Unmarshal(out, &beads); err != nil {
+		if err := json.Unmarshal(out, &tasks); err != nil {
 			return nil, err
 		}
 	}
-	return beads, nil
+	return tasks, nil
 }
 
-func (b Beads) Show(id string) (Bead, error) {
+func (b Tasks) Show(id string) (Task, error) {
 	if strings.TrimSpace(id) == "" {
-		return Bead{}, errors.New("bead id is required")
+		return Task{}, errors.New("task id is required")
 	}
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
-			return Bead{}, err
+			return Task{}, err
 		}
 		t, terr := rt.tasks.Get(context.Background(), id)
 		if terr != nil {
 			if errors.Is(terr, store.ErrTaskNotFound) {
-				return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
-			return Bead{}, terr
+			return Task{}, terr
 		}
-		return taskToBead(t), nil
+		return taskFromStore(t), nil
 	}
 	args := []string{"show", id, "--json"}
 	if b.readonly {
@@ -390,28 +390,28 @@ func (b Beads) Show(id string) (Bead, error) {
 	}
 	out, stderr, err := b.runRaw(args...)
 	if err != nil {
-		if isBeadNotFound(out, stderr) {
-			return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+		if isTaskNotFound(out, stderr) {
+			return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 		}
-		return Bead{}, fmt.Errorf("bd show: %v: %s", err, strings.TrimSpace(string(stderr)))
+		return Task{}, fmt.Errorf("bd show: %v: %s", err, strings.TrimSpace(string(stderr)))
 	}
 	var rows []struct {
-		Bead
+		Task
 		Revision json.RawMessage `json:"revision"`
 	}
 	if err := json.Unmarshal(out, &rows); err != nil {
-		return Bead{}, err
+		return Task{}, err
 	}
 	if len(rows) == 0 {
-		return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+		return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 	}
 	row := rows[0]
 	// Older readers may omit revision; reads still work, guarded writes don't.
-	_ = json.Unmarshal(row.Revision, &row.Bead.answerRevision)
-	return row.Bead, nil
+	_ = json.Unmarshal(row.Revision, &row.Task.answerRevision)
+	return row.Task, nil
 }
 
-func isBeadNotFound(stdout, stderr []byte) bool {
+func isTaskNotFound(stdout, stderr []byte) bool {
 	var payload struct {
 		Error string `json:"error"`
 	}
@@ -427,7 +427,7 @@ func isBeadNotFound(stdout, stderr []byte) bool {
 }
 
 // Recall retrieves a stored memory by exact key without writing any state.
-func (b Beads) Recall(key string) (string, error) {
+func (b Tasks) Recall(key string) (string, error) {
 	if strings.TrimSpace(key) == "" {
 		return "", errors.New("memory key is required")
 	}
@@ -475,7 +475,7 @@ func (b Beads) Recall(key string) (string, error) {
 }
 
 // Remember stores a durable memory in the configured store.
-func (b Beads) Remember(key, value string) error {
+func (b Tasks) Remember(key, value string) error {
 	key = strings.TrimSpace(key)
 	value = strings.TrimSpace(value)
 	if key == "" {
@@ -494,7 +494,7 @@ func (b Beads) Remember(key, value string) error {
 	return err
 }
 
-func (b Beads) Claim(id string) error {
+func (b Tasks) Claim(id string) error {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return err
@@ -505,7 +505,7 @@ func (b Beads) Claim(id string) error {
 	return err
 }
 
-func (b Beads) SetStatus(id, status string) error {
+func (b Tasks) SetStatus(id, status string) error {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return err
@@ -516,7 +516,7 @@ func (b Beads) SetStatus(id, status string) error {
 	return err
 }
 
-func (b Beads) SetPriority(id string, priority int) error {
+func (b Tasks) SetPriority(id string, priority int) error {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return err
@@ -528,7 +528,7 @@ func (b Beads) SetPriority(id string, priority int) error {
 	return err
 }
 
-func (b Beads) Note(id, text string) error {
+func (b Tasks) Note(id, text string) error {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return err
@@ -540,7 +540,7 @@ func (b Beads) Note(id, text string) error {
 	return err
 }
 
-func (b Beads) SetLabel(id, label string, on bool) error {
+func (b Tasks) SetLabel(id, label string, on bool) error {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return err
@@ -555,9 +555,9 @@ func (b Beads) SetLabel(id, label string, on bool) error {
 	return err
 }
 
-// BeadCreateOpts configures `bd create --json` for helper commands such as
-// chained rollout beads and spawned reviewer beads.
-type BeadCreateOpts struct {
+// TaskCreateOpts configures `bd create --json` for helper commands such as
+// chained rollout tasks and spawned reviewer tasks.
+type TaskCreateOpts struct {
 	Title       string
 	Type        string
 	Priority    int
@@ -567,10 +567,10 @@ type BeadCreateOpts struct {
 	BlockedBy   []string
 }
 
-func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
+func (b Tasks) Create(opts TaskCreateOpts) (Task, error) {
 	title := strings.TrimSpace(opts.Title)
 	if title == "" {
-		return Bead{}, errors.New("bead title is required")
+		return Task{}, errors.New("task title is required")
 	}
 	issueType := opts.Type
 	if issueType == "" {
@@ -578,7 +578,7 @@ func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
 	}
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
-			return Bead{}, err
+			return Task{}, err
 		}
 		in := store.TaskCreateInput{
 			Title:       title,
@@ -592,9 +592,9 @@ func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
 		}
 		t, terr := rt.tasks.Create(context.Background(), in)
 		if terr != nil {
-			return Bead{}, terr
+			return Task{}, terr
 		}
-		return taskToBead(t), nil
+		return taskFromStore(t), nil
 	}
 	args := []string{"create", title, "--json", "-t", issueType, "-p", strconv.Itoa(opts.Priority)}
 	if opts.Description != "" {
@@ -619,21 +619,21 @@ func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
 	}
 	out, err := b.run(args...)
 	if err != nil {
-		return Bead{}, err
+		return Task{}, err
 	}
 	trimmed := bytes.TrimSpace(out)
-	var single Bead
+	var single Task
 	if err := json.Unmarshal(trimmed, &single); err == nil && single.ID != "" {
 		return single, nil
 	}
-	var list []Bead
+	var list []Task
 	if err := json.Unmarshal(trimmed, &list); err == nil && len(list) > 0 && list[0].ID != "" {
 		return list[0], nil
 	}
-	return Bead{}, fmt.Errorf("bd create: unexpected JSON output: %s", shortTitle(string(trimmed), 120))
+	return Task{}, fmt.Errorf("bd create: unexpected JSON output: %s", shortTitle(string(trimmed), 120))
 }
 
-func (b Beads) AddDep(id, dependsOn string) error {
+func (b Tasks) AddDep(id, dependsOn string) error {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return err
@@ -646,7 +646,7 @@ func (b Beads) AddDep(id, dependsOn string) error {
 
 var prURL = regexp.MustCompile(`https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)`)
 
-// NotedPRs returns the PR URLs a bead's notes mention, most recent last.
+// NotedPRs returns the PR URLs a task's notes mention, most recent last.
 func NotedPRs(notes string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -661,9 +661,9 @@ func NotedPRs(notes string) []string {
 
 var slugNonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
 
-// branchFor names a bead's branch: the id keeps it unique and traceable, the
+// branchFor names a task's branch: the id keeps it unique and traceable, the
 // slug keeps it readable.
-func branchFor(prefix string, b Bead) string {
+func branchFor(prefix string, b Task) string {
 	slug := strings.Trim(slugNonAlnum.ReplaceAllString(strings.ToLower(b.Title), "-"), "-")
 	if len(slug) > 28 {
 		slug = slug[:28]
@@ -678,11 +678,11 @@ func branchFor(prefix string, b Bead) string {
 	return name
 }
 
-// onBeadBranch reports whether head is a branch cut for b. Branches are
-// <prefix><id>-<slug> and a sub-bead's id gains a digit segment (backend-x.7
+// onTaskBranch reports whether head is a branch cut for b. Branches are
+// <prefix><id>-<slug> and a sub-task's id gains a digit segment (backend-x.7
 // is tj/backend-x-7-…), so after b's own stem a digit segment belongs to a
 // child and only counts when head is exactly the branch quartermaster names for b.
-func onBeadBranch(prefix, head string, b Bead) bool {
+func onTaskBranch(prefix, head string, b Task) bool {
 	want := prefix + agentName(b.ID)
 	if head == want || head == branchFor(prefix, b) {
 		return true

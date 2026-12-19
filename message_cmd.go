@@ -102,7 +102,7 @@ func messageCmd(env messageEnv, args []string, w io.Writer) error {
 			fmt.Fprintf(w, "%s was already canceled\n", id)
 			return nil
 		}
-		fmt.Fprintf(w, "canceled %s to %s; it was never delivered\n", id, m.To.Bead)
+		fmt.Fprintf(w, "canceled %s to %s; it was never delivered\n", id, m.To.Task)
 		return nil
 	}
 }
@@ -110,7 +110,7 @@ func messageCmd(env messageEnv, args []string, w io.Writer) error {
 // formatMessage is message get's text form.
 func formatMessage(m messageRecord) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s to %s from %s: %s\n", m.ID, m.To.Bead, messageFrom(m.From), m.State)
+	fmt.Fprintf(&b, "%s to %s from %s: %s\n", m.ID, m.To.Task, messageFrom(m.From), m.State)
 	stamp := func(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 	fmt.Fprintf(&b, "  urgency %s", m.Urgency)
 	if !m.CreatedAt.IsZero() {

@@ -32,17 +32,17 @@ func TestWorkerEventStreamExcludesOperatorEvents(t *testing.T) {
 	setupEventLogTestEnv(t)
 	now := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
 	for _, ev := range []qmpEvent{
-		{V: qmpVersion, Kind: qmpEventSignalSet, At: now, Audience: []string{"coordinator", "worker"}, Subject: qmpSubject{Bead: "work-0142"}},
-		{V: qmpVersion, Kind: qmpEventTaskNoteAdded, At: now, Audience: []string{qmpKindOperator}, Subject: qmpSubject{Bead: "work-0142"}, Data: json.RawMessage(`{"seq":3,"actor":"worker-a"}`)},
-		{V: qmpVersion, Kind: qmpEventTaskStatusChanged, At: now, Audience: []string{qmpKindOperator}, Subject: qmpSubject{Bead: "work-0142"}},
-		{V: qmpVersion, Kind: qmpEventDecisionOpened, At: now, Audience: []string{qmpKindOperator}, Subject: qmpSubject{Bead: "work-0142"}},
-		{V: qmpVersion, Kind: qmpEventRunUpdated, At: now, Subject: qmpSubject{Bead: "work-0142"}},
+		{V: qmpVersion, Kind: qmpEventSignalSet, At: now, Audience: []string{"coordinator", "worker"}, Subject: qmpSubject{Task: "work-0142"}},
+		{V: qmpVersion, Kind: qmpEventTaskNoteAdded, At: now, Audience: []string{qmpKindOperator}, Subject: qmpSubject{Task: "work-0142"}, Data: json.RawMessage(`{"seq":3,"actor":"worker-a"}`)},
+		{V: qmpVersion, Kind: qmpEventTaskStatusChanged, At: now, Audience: []string{qmpKindOperator}, Subject: qmpSubject{Task: "work-0142"}},
+		{V: qmpVersion, Kind: qmpEventDecisionOpened, At: now, Audience: []string{qmpKindOperator}, Subject: qmpSubject{Task: "work-0142"}},
+		{V: qmpVersion, Kind: qmpEventRunUpdated, At: now, Subject: qmpSubject{Task: "work-0142"}},
 	} {
 		if _, err := eventLogAppend(ev); err != nil {
 			t.Fatal(err)
 		}
 	}
-	scope := CursorScope{PrincipalID: "worker:work-0142", Bead: "work-0142"}
+	scope := CursorScope{PrincipalID: "worker:work-0142", Task: "work-0142"}
 	page, err := pollWorkerEventLogScoped(ScopedEventPollRequest{Scope: scope, Now: now})
 	if err != nil {
 		t.Fatal(err)
@@ -73,23 +73,23 @@ func TestFilteredEventReadsMatchWholeLogOnPostgres(t *testing.T) {
 	first := env.create(t, "First task")
 	second := env.create(t, "Second task")
 	for _, id := range []string{first, second, first} {
-		if err := (Beads{}).Note(id, "progress"); err != nil {
+		if err := (Tasks{}).Note(id, "progress"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := appendNotifyFeedEvents([]NotifyEnvelope{
-		{Event: "pr_green", At: now.Format(time.RFC3339Nano), Title: "Checks passed", Items: []NotifyItem{{Bead: first, Reason: "pr_green"}}},
-		{Event: "needs_me", At: now.Format(time.RFC3339Nano), Title: "Needs you", Items: []NotifyItem{{Bead: second, Reason: "needs_me"}}},
+		{Event: "pr_green", At: now.Format(time.RFC3339Nano), Title: "Checks passed", Items: []NotifyItem{{Task: first, Reason: "pr_green"}}},
+		{Event: "needs_me", At: now.Format(time.RFC3339Nano), Title: "Needs you", Items: []NotifyItem{{Task: second, Reason: "needs_me"}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, ev := range []qmpEvent{
-		{Kind: qmpEventDecisionAnswered, Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: first}, Data: json.RawMessage(`{"wait_question_hash":"abc"}`)},
-		{Kind: qmpEventDecisionAnswered, Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Bead: second}},
-		{Kind: qmpEventDecisionOpened, Subject: qmpSubject{Bead: first}},
-		{Kind: qmpEventRunUpdated, Audience: []string{qmpKindDesk}, Subject: qmpSubject{Bead: first}},
-		{Kind: qmpEventSignalSet, Audience: []string{"coordinator", "worker"}, Subject: qmpSubject{Bead: first}},
-		{Kind: qmpEventRunFinished, Subject: qmpSubject{Bead: second}},
+		{Kind: qmpEventDecisionAnswered, Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: first}, Data: json.RawMessage(`{"wait_question_hash":"abc"}`)},
+		{Kind: qmpEventDecisionAnswered, Audience: []string{qmpKindCoordinator}, Subject: qmpSubject{Task: second}},
+		{Kind: qmpEventDecisionOpened, Subject: qmpSubject{Task: first}},
+		{Kind: qmpEventRunUpdated, Audience: []string{qmpKindDesk}, Subject: qmpSubject{Task: first}},
+		{Kind: qmpEventSignalSet, Audience: []string{"coordinator", "worker"}, Subject: qmpSubject{Task: first}},
+		{Kind: qmpEventRunFinished, Subject: qmpSubject{Task: second}},
 	} {
 		if _, err := qmpEmit(ev); err != nil {
 			t.Fatal(err)
@@ -138,7 +138,7 @@ func TestFilteredEventReadsMatchWholeLogOnPostgres(t *testing.T) {
 		}
 		var want []qmpEvent
 		for _, ev := range whole.Events {
-			if ev.Kind == qmpEventDecisionAnswered && ev.Subject.Bead == id {
+			if ev.Kind == qmpEventDecisionAnswered && ev.Subject.Task == id {
 				want = append(want, ev)
 			}
 		}
@@ -150,14 +150,14 @@ func TestFilteredEventReadsMatchWholeLogOnPostgres(t *testing.T) {
 		t.Fatalf("decision events for the first task = %d, want 1", len(got))
 	}
 
-	// A worker's stream: its own bead, nothing for the operator.
-	page, err := pollWorkerEventLogScoped(ScopedEventPollRequest{Scope: CursorScope{PrincipalID: "worker:" + first, Bead: first}, Now: now})
+	// A worker's stream: its own task, nothing for the operator.
+	page, err := pollWorkerEventLogScoped(ScopedEventPollRequest{Scope: CursorScope{PrincipalID: "worker:" + first, Task: first}, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var workerWant []string
 	for _, ev := range whole.Events {
-		if ev.Subject.Bead == first && isWorkerSafeEvent(ev) {
+		if ev.Subject.Task == first && isWorkerSafeEvent(ev) {
 			workerWant = append(workerWant, ev.ID)
 		}
 	}
@@ -176,7 +176,7 @@ func TestFilteredEventReadsMatchWholeLogOnPostgres(t *testing.T) {
 	for _, tc := range []struct {
 		filter EventFilter
 		limit  int
-	}{{EventFilter{}, 3}, {EventFilter{}, 100}, {EventFilter{Kinds: []string{"task.*"}}, 2}, {EventFilter{Bead: first, Kinds: []string{"run.*", "signal.*"}}, 1}, {EventFilter{Bead: "no-such-task"}, 5}} {
+	}{{EventFilter{}, 3}, {EventFilter{}, 100}, {EventFilter{Kinds: []string{"task.*"}}, 2}, {EventFilter{Task: first, Kinds: []string{"run.*", "signal.*"}}, 1}, {EventFilter{Task: "no-such-task"}, 5}} {
 		page, err := pollEventLogScoped(ScopedEventPollRequest{Scope: CursorScope{PrincipalID: "device:phone"}, Filter: tc.filter, Limit: tc.limit, Now: now})
 		if err != nil {
 			t.Fatal(err)
@@ -215,9 +215,9 @@ func TestFilteredEventReadsMatchWholeLogOnPostgres(t *testing.T) {
 		{Kinds: []string{"notify.*"}, Audiences: []string{"device"}},
 		{Audiences: []string{qmpKindOperator}},
 		{Audiences: []string{qmpKindDesk, qmpKindCoordinator}},
-		{Bead: first},
-		{Bead: second, Kinds: []string{"decision.*", "task.created"}},
-		{Bead: "no-such-task"},
+		{Task: first},
+		{Task: second, Kinds: []string{"decision.*", "task.created"}},
+		{Task: "no-such-task"},
 	} {
 		for _, workerSafe := range []bool{false, true} {
 			for _, minSeq := range []int64{0, whole.Events[len(whole.Events)/2].Seq} {
@@ -254,17 +254,17 @@ func TestFilteredEventReadsOnFileStore(t *testing.T) {
 	setupEventLogTestEnv(t)
 	now := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
 	for _, ev := range []qmpEvent{
-		{V: qmpVersion, Kind: qmpEventDecisionAnswered, At: now, Subject: qmpSubject{Bead: "work-1"}},
-		{V: qmpVersion, Kind: qmpEventDecisionAnswered, At: now, Subject: qmpSubject{Bead: "work-2"}},
-		{V: qmpVersion, Kind: qmpEventDecisionOpened, At: now, Subject: qmpSubject{Bead: "work-1"}},
-		{V: qmpVersion, Kind: qmpEventRunUpdated, At: now, Subject: qmpSubject{Bead: "work-1"}},
+		{V: qmpVersion, Kind: qmpEventDecisionAnswered, At: now, Subject: qmpSubject{Task: "work-1"}},
+		{V: qmpVersion, Kind: qmpEventDecisionAnswered, At: now, Subject: qmpSubject{Task: "work-2"}},
+		{V: qmpVersion, Kind: qmpEventDecisionOpened, At: now, Subject: qmpSubject{Task: "work-1"}},
+		{V: qmpVersion, Kind: qmpEventRunUpdated, At: now, Subject: qmpSubject{Task: "work-1"}},
 	} {
 		if _, err := eventLogAppend(ev); err != nil {
 			t.Fatal(err)
 		}
 	}
 	got, err := readDecisionAnsweredEvents("work-1")
-	if err != nil || len(got) != 1 || got[0].Kind != qmpEventDecisionAnswered || got[0].Subject.Bead != "work-1" {
+	if err != nil || len(got) != 1 || got[0].Kind != qmpEventDecisionAnswered || got[0].Subject.Task != "work-1" {
 		t.Fatalf("decision events for work-1 = %+v, %v", got, err)
 	}
 	snap, err := readEventLogSnapshotMatching(0, EventFilter{Kinds: []string{"run.*"}}, false, 0)

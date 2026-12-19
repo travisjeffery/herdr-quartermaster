@@ -25,7 +25,7 @@ import (
 // unchanged /tap/ route and passkey binding. Plans are answered on a route
 // that is not signed (/desk/plan/<digest>), and the snapshot keeps that path.
 //
-// /inbox.json, /tap-links/<bead>, notifications and inbox event files keep
+// /inbox.json, /tap-links/<task>, notifications and inbox event files keep
 // their links as before.
 
 // deskDecisionLinkMaxBytes bounds the link request body.

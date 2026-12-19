@@ -640,13 +640,13 @@ func parseTapV1Bool(field, raw string) (bool, error) {
 	}
 }
 
-func parseTapV1BeadFilter(raw string) (string, error) {
+func parseTapV1TaskFilter(raw string) (string, error) {
 	b := strings.TrimSpace(raw)
 	if b == "" {
 		return "", nil
 	}
-	if !beadName.MatchString(b) {
-		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id")
+	if !taskName.MatchString(b) {
+		return "", qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id")
 	}
 	return b, nil
 }
@@ -845,7 +845,7 @@ func sanitizeV1RunEnvelope(env *WorkRunEnvelope) {
 		scrubV1FieldPtr(&env.Effects[i].Target, &redacted)
 		scrubV1FieldPtr(&env.Effects[i].Head, &redacted)
 		if ev := env.Effects[i].Evidence; ev != nil {
-			scrubV1FieldPtr(&ev.BeadStatus, &redacted)
+			scrubV1FieldPtr(&ev.TaskStatus, &redacted)
 			scrubV1FieldPtr(&ev.PRState, &redacted)
 			scrubV1FieldPtr(&ev.Checks, &redacted)
 			scrubV1FieldPtr(&ev.Head, &redacted)
@@ -979,12 +979,12 @@ func runIsAfterKeyset(r WorkRunEnvelope, curNano int64, curRunID string) bool {
 }
 
 func (s *tapServer) handleV1RunList(w http.ResponseWriter, r *http.Request, ident tapIdentity, tapCfg TapConfig) {
-	params, err := parseTapV1Query(r.URL.RawQuery, "bead", "state", "kind", "active", "limit", "cursor")
+	params, err := parseTapV1Query(r.URL.RawQuery, compatTaskKey, "state", "kind", "active", "limit", "cursor")
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
 	}
-	bead, err := parseTapV1BeadFilter(params["bead"])
+	task, err := parseTapV1TaskFilter(params[compatTaskKey])
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -1003,7 +1003,7 @@ func (s *tapServer) handleV1RunList(w http.ResponseWriter, r *http.Request, iden
 		Kind:       strings.TrimSpace(params["kind"]),
 		State:      strings.TrimSpace(params["state"]),
 		ActiveOnly: activeOnly,
-		Bead:       bead,
+		Task:       task,
 		Limit:      0, // paginate after keyset cursor filtering
 	}
 	if err := validateWorkRunListFilter(filter); err != nil {
@@ -1025,7 +1025,7 @@ func (s *tapServer) handleV1RunList(w http.ResponseWriter, r *http.Request, iden
 	filterHash := v1FilterHash(
 		"kind="+filter.Kind,
 		"state="+filter.State,
-		"bead="+filter.Bead,
+		compatTaskKV+filter.Task,
 		"active="+strconv.FormatBool(filter.ActiveOnly),
 	)
 	scope := s.v1CursorScope(ident, tapCfg, cursorStreamRuns, "created_at_desc", filterHash)
@@ -1097,7 +1097,7 @@ func (s *tapServer) handleV1RunList(w http.ResponseWriter, r *http.Request, iden
 // GET /v1/events (confidential cur1.* poll, long-poll ?wait=, SSE wakeup hint)
 
 type TapV1EventSubject struct {
-	Bead       string `json:"bead,omitempty"`
+	Task       string `json:"bead,omitempty"` // compat: phase B (#434)
 	RunID      string `json:"run_id,omitempty"`
 	DecisionID string `json:"decision_id,omitempty"`
 	MessageID  string `json:"message_id,omitempty"`
@@ -1249,7 +1249,7 @@ func (s *tapServer) projectV1Event(ev ScopedEvent, scope CursorScope, bounds Eve
 		Position: pos,
 		Source:   v1EventSource(ev.Kind),
 		Subject: TapV1EventSubject{
-			Bead:       ev.Subject.Bead,
+			Task:       ev.Subject.Task,
 			RunID:      runID,
 			DecisionID: ev.Subject.Decision,
 			MessageID:  ev.Subject.Message,
@@ -1302,7 +1302,7 @@ func (s *tapServer) projectV1EventBatch(events []ScopedEvent, scope CursorScope,
 }
 
 func (s *tapServer) handleV1Events(w http.ResponseWriter, r *http.Request, ident tapIdentity, tapCfg TapConfig) {
-	params, err := parseTapV1Query(r.URL.RawQuery, "cursor", "kinds", "audience", "bead", "limit", "wait")
+	params, err := parseTapV1Query(r.URL.RawQuery, "cursor", "kinds", "audience", compatTaskKey, "limit", "wait")
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -1320,7 +1320,7 @@ func (s *tapServer) handleV1Events(w http.ResponseWriter, r *http.Request, ident
 	filter, err := validateEventFilter(EventFilter{
 		Kinds:     eventsSplitCSV(params["kinds"]),
 		Audiences: eventsSplitCSV(params["audience"]),
-		Bead:      strings.TrimSpace(params["bead"]),
+		Task:      strings.TrimSpace(params[compatTaskKey]),
 	})
 	if err != nil {
 		writeTapV1Error(w, err)
@@ -1722,7 +1722,7 @@ type TapV1DecisionEnvelope struct {
 	DecisionKind               string                `json:"decision_kind"`
 	State                      string                `json:"state"`
 	Rev                        int                   `json:"rev"`
-	Bead                       string                `json:"bead"`
+	Task                       string                `json:"bead"` // compat: phase B (#434)
 	WaitKind                   string                `json:"wait_kind"`
 	Class                      *int                  `json:"class,omitempty"`
 	Critical                   bool                  `json:"critical"`
@@ -1751,13 +1751,13 @@ type TapV1DecisionListEnvelope struct {
 	Redactions          []string                `json:"redactions"`
 }
 
-func legacyDecisionID(lineage, decisionKind, bead, targetHash string) string {
-	sum := sha256Hex([]byte("qm-legacy-decision-v1\x00" + lineage + "\x00" + decisionKind + "\x00" + bead + "\x00" + targetHash))
+func legacyDecisionID(lineage, decisionKind, task, targetHash string) string {
+	sum := sha256Hex([]byte("qm-legacy-decision-v1\x00" + lineage + "\x00" + decisionKind + "\x00" + task + "\x00" + targetHash))
 	return qmpIDDecision + "-" + sum[:12]
 }
 
-func legacyObligationID(lineage, bead, cmdDigest string) string {
-	sum := sha256Hex([]byte("qm-legacy-obligation-v1\x00" + lineage + "\x00" + bead + "\x00" + cmdDigest))
+func legacyObligationID(lineage, task, cmdDigest string) string {
+	sum := sha256Hex([]byte("qm-legacy-obligation-v1\x00" + lineage + "\x00" + task + "\x00" + cmdDigest))
 	return "obl-" + sum[:12]
 }
 
@@ -1829,7 +1829,7 @@ func (s *tapServer) collectV1DecisionsReadOnly(lineage string, now time.Time) ([
 					DecisionKind:        "approval_prompt",
 					State:               "open",
 					Rev:                 1,
-					Bead:                b.ID,
+					Task:                b.ID,
 					WaitKind:            WorkWaitApprovalRequired,
 					Critical:            false,
 					TargetHash:          p.Hash,
@@ -1859,7 +1859,7 @@ func (s *tapServer) collectV1DecisionsReadOnly(lineage string, now time.Time) ([
 }
 
 func (s *tapServer) projectV1QuestionDecision(
-	b Bead,
+	b Task,
 	lineage, reviewURL string,
 	asOf WorkAsOf,
 	redactions []string,
@@ -1969,7 +1969,7 @@ func (s *tapServer) projectV1QuestionDecision(
 		DecisionKind:        "question",
 		State:               "open",
 		Rev:                 1,
-		Bead:                b.ID,
+		Task:                b.ID,
 		WaitKind:            WorkWaitApprovalRequired,
 		Class:               classPtr,
 		Critical:            critical,
@@ -1983,12 +1983,12 @@ func (s *tapServer) projectV1QuestionDecision(
 }
 
 func (s *tapServer) handleV1DecisionList(w http.ResponseWriter, r *http.Request, ident tapIdentity, tapCfg TapConfig) {
-	params, err := parseTapV1Query(r.URL.RawQuery, "bead", "state", "limit", "cursor")
+	params, err := parseTapV1Query(r.URL.RawQuery, compatTaskKey, "state", "limit", "cursor")
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
 	}
-	bead, err := parseTapV1BeadFilter(params["bead"])
+	task, err := parseTapV1TaskFilter(params[compatTaskKey])
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -2017,7 +2017,7 @@ func (s *tapServer) handleV1DecisionList(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	scope := s.v1CursorScope(ident, tapCfg, cursorStreamDecisions, "decision_id_asc",
-		v1FilterHash("bead="+bead, "state="+state))
+		v1FilterHash(compatTaskKV+task, "state="+state))
 
 	var afterID string
 	if curTok := strings.TrimSpace(params["cursor"]); curTok != "" {
@@ -2041,7 +2041,7 @@ func (s *tapServer) handleV1DecisionList(w http.ResponseWriter, r *http.Request,
 	}
 	filtered := make([]TapV1DecisionEnvelope, 0, len(all))
 	for _, d := range all {
-		if bead != "" && d.Bead != bead {
+		if task != "" && d.Task != task {
 			continue
 		}
 		if state != "" && d.State != state {
@@ -2124,7 +2124,7 @@ func (s *tapServer) handleV1DecisionGet(w http.ResponseWriter, r *http.Request, 
 type TapV1Signal struct {
 	V         int              `json:"v"`
 	ID        string           `json:"id"`
-	Bead      string           `json:"bead"`
+	Task      string           `json:"bead"` // compat: phase B (#434)
 	Name      string           `json:"name"`
 	Value     string           `json:"value"`
 	Source    string           `json:"source"`
@@ -2167,12 +2167,12 @@ func sanitizeV1SignalEvidence(in []signalEvidence) []signalEvidence {
 }
 
 func (s *tapServer) handleV1SignalList(w http.ResponseWriter, r *http.Request, ident tapIdentity, tapCfg TapConfig) {
-	params, err := parseTapV1Query(r.URL.RawQuery, "bead", "limit", "cursor")
+	params, err := parseTapV1Query(r.URL.RawQuery, compatTaskKey, "limit", "cursor")
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
 	}
-	bead, err := parseTapV1BeadFilter(params["bead"])
+	task, err := parseTapV1TaskFilter(params[compatTaskKey])
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -2194,11 +2194,11 @@ func (s *tapServer) handleV1SignalList(w http.ResponseWriter, r *http.Request, i
 		writeTapV1Error(w, err)
 		return
 	}
-	scope := s.v1CursorScope(ident, tapCfg, cursorStreamSignals, "addr_asc", v1FilterHash("bead="+bead))
+	scope := s.v1CursorScope(ident, tapCfg, cursorStreamSignals, "addr_asc", v1FilterHash(compatTaskKV+task))
 
 	var (
 		hasAfter  bool
-		afterBead string
+		afterTask string
 		afterName string
 	)
 	if curTok := strings.TrimSpace(params["cursor"]); curTok != "" {
@@ -2214,24 +2214,24 @@ func (s *tapServer) handleV1SignalList(w http.ResponseWriter, r *http.Request, i
 			return
 		}
 		hasAfter = true
-		afterBead = b
+		afterTask = b
 		afterName = n
 	}
 
-	records, err := listSignals(bead)
+	records, err := listSignals(task)
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
 	}
 	items := make([]TapV1Signal, 0, len(records))
 	for _, rec := range records {
-		if hasAfter && cmp.Or(strings.Compare(rec.Bead, afterBead), strings.Compare(rec.Name, afterName)) <= 0 {
+		if hasAfter && cmp.Or(strings.Compare(rec.Task, afterTask), strings.Compare(rec.Name, afterName)) <= 0 {
 			continue
 		}
 		items = append(items, TapV1Signal{
 			V:         rec.V,
 			ID:        rec.ID,
-			Bead:      rec.Bead,
+			Task:      rec.Task,
 			Name:      rec.Name,
 			Value:     rec.Value,
 			Source:    rec.Source,
@@ -2248,7 +2248,7 @@ func (s *tapServer) handleV1SignalList(w http.ResponseWriter, r *http.Request, i
 	var nextCursor string
 	if hasMore && len(items) > 0 {
 		last := items[len(items)-1]
-		tok, _, serr := s.sealTapV1Cursor(scope, bounds, 0, last.Bead+"/"+last.Name, now)
+		tok, _, serr := s.sealTapV1Cursor(scope, bounds, 0, last.Task+"/"+last.Name, now)
 		if serr != nil {
 			writeTapV1Error(w, serr)
 			return
@@ -2302,7 +2302,7 @@ type TapV1LeaseListEnvelope struct {
 }
 
 func (s *tapServer) handleV1LeaseList(w http.ResponseWriter, r *http.Request, ident tapIdentity, tapCfg TapConfig) {
-	params, err := parseTapV1Query(r.URL.RawQuery, "resource", "bead", "limit", "cursor")
+	params, err := parseTapV1Query(r.URL.RawQuery, "resource", compatTaskKey, "limit", "cursor")
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -2314,7 +2314,7 @@ func (s *tapServer) handleV1LeaseList(w http.ResponseWriter, r *http.Request, id
 			return
 		}
 	}
-	bead, err := parseTapV1BeadFilter(params["bead"])
+	task, err := parseTapV1TaskFilter(params[compatTaskKey])
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -2337,7 +2337,7 @@ func (s *tapServer) handleV1LeaseList(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	scope := s.v1CursorScope(ident, tapCfg, cursorStreamLeases, "resource_asc",
-		v1FilterHash("resource="+resource, "bead="+bead))
+		v1FilterHash("resource="+resource, compatTaskKV+task))
 
 	var afterResource string
 	if curTok := strings.TrimSpace(params["cursor"]); curTok != "" {
@@ -2365,7 +2365,7 @@ func (s *tapServer) handleV1LeaseList(w http.ResponseWriter, r *http.Request, id
 		if resource != "" && rec.Resource != resource {
 			continue
 		}
-		if bead != "" && rec.Holder.Bead != bead {
+		if task != "" && rec.Holder.Task != task {
 			continue
 		}
 		if afterResource != "" && rec.Resource <= afterResource {
@@ -2435,7 +2435,7 @@ type TapV1Obligation struct {
 	ObligationID  string `json:"obligation_id"`
 	Kind          string `json:"kind"`
 	State         string `json:"state"`
-	Bead          string `json:"bead"`
+	Task          string `json:"bead"` // compat: phase B (#434)
 	CommandDigest string `json:"command_digest"`
 	Class         *int   `json:"class,omitempty"`
 	Critical      bool   `json:"critical"`
@@ -2456,12 +2456,12 @@ type TapV1ObligationListEnvelope struct {
 }
 
 func (s *tapServer) handleV1ObligationList(w http.ResponseWriter, r *http.Request, ident tapIdentity, tapCfg TapConfig) {
-	params, err := parseTapV1Query(r.URL.RawQuery, "bead", "limit", "cursor")
+	params, err := parseTapV1Query(r.URL.RawQuery, compatTaskKey, "limit", "cursor")
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
 	}
-	bead, err := parseTapV1BeadFilter(params["bead"])
+	task, err := parseTapV1TaskFilter(params[compatTaskKey])
 	if err != nil {
 		writeTapV1Error(w, err)
 		return
@@ -2483,7 +2483,7 @@ func (s *tapServer) handleV1ObligationList(w http.ResponseWriter, r *http.Reques
 		writeTapV1Error(w, err)
 		return
 	}
-	scope := s.v1CursorScope(ident, tapCfg, cursorStreamObligations, "obligation_id_asc", v1FilterHash("bead="+bead))
+	scope := s.v1CursorScope(ident, tapCfg, cursorStreamObligations, "obligation_id_asc", v1FilterHash(compatTaskKV+task))
 
 	var afterID string
 	if curTok := strings.TrimSpace(params["cursor"]); curTok != "" {
@@ -2509,7 +2509,7 @@ func (s *tapServer) handleV1ObligationList(w http.ResponseWriter, r *http.Reques
 		}
 		reviewURL := s.v1ResolveInboxURL()
 		for _, b := range active {
-			if bead != "" && b.ID != bead {
+			if task != "" && b.ID != task {
 				continue
 			}
 			cmd := pendingCommand(b.Notes)
@@ -2529,7 +2529,7 @@ func (s *tapServer) handleV1ObligationList(w http.ResponseWriter, r *http.Reques
 				ObligationID:  oblID,
 				Kind:          "human_command",
 				State:         "pending",
-				Bead:          b.ID,
+				Task:          b.ID,
 				CommandDigest: cmdDigest,
 				Class:         classPtr,
 				Critical:      extractNoteCritical(b.Notes),

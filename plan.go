@@ -33,7 +33,7 @@ import (
 // authoritative ApplyWait parent receipt, target occurrence, attempt, slot(s),
 // non-reusable child_instance_id, and finite use_until deadline.
 type PlanAuthorityBinding struct {
-	BeadIncarnation  int       `json:"bead_incarnation,omitempty"`
+	TaskIncarnation  int       `json:"bead_incarnation,omitempty"` // compat: phase B (#434)
 	ChildInstanceID  string    `json:"child_instance_id,omitempty"`
 	ChildInstanceIDs []string  `json:"child_instance_ids,omitempty"`
 	DecisionID       string    `json:"decision_id,omitempty"`
@@ -52,7 +52,7 @@ type PlanAuthorityBinding struct {
 
 // A Plan is what a worker proposes and quartermaster checks and approves.
 type Plan struct {
-	Bead      string                `json:"bead"`                // the bead it serves; the level comes from it
+	Task      string                `json:"bead"`                // compat: phase B (#434); the task it serves; the level comes from it
 	Actor     string                `json:"actor,omitempty"`     // worker or coordinator, and its pane
 	Source    string                `json:"source,omitempty"`    // how it arrived: shim, mcp, hook, cli
 	Authority *PlanAuthorityBinding `json:"authority,omitempty"` // authoritative H1 parent receipt & slot lineage
@@ -106,8 +106,8 @@ func parsePlan(data []byte) (Plan, error) {
 	if err := dec.Decode(&p); err != nil {
 		return p, fmt.Errorf("%w: not a plan: %v", errPlan, err)
 	}
-	if p.Bead == "" {
-		return p, fmt.Errorf("%w: no bead", errPlan)
+	if p.Task == "" {
+		return p, fmt.Errorf("%w: no task", errPlan)
 	}
 	if len(p.Steps) == 0 {
 		return p, fmt.Errorf("%w: no steps", errPlan)
@@ -120,8 +120,8 @@ func parsePlan(data []byte) (Plan, error) {
 		if s.Op == "" {
 			return p, bad("no op")
 		}
-		if s.Op == "bead.close" || strings.EqualFold(s.Op, "close") {
-			return p, protocol.NewDelegatedCloseDisabledError(protocol.BeadStatusOpen)
+		if s.Op == compatOpTaskClose || strings.EqualFold(s.Op, "close") {
+			return p, protocol.NewDelegatedCloseDisabledError(protocol.TaskStatusOpen)
 		}
 		if s.Class < 0 || s.Class > 9 {
 			return p, bad("class must be 0-9")
@@ -210,10 +210,10 @@ func sha256Hex(b []byte) string {
 // short is a digest as status lines show it.
 func short(d string) string { return d[:min(12, len(d))] }
 
-// stepClass is one step's class on bead b and why: the highest of the op
+// stepClass is one step's class on task b and why: the highest of the op
 // table's (through actionClass and targetClass), gate's classification of an
 // apply's preview, and the class the step states.
-func (c Config) stepClass(b Bead, s Step) (int, string) {
+func (c Config) stepClass(b Task, s Step) (int, string) {
 	class, why := c.opClass(b, s)
 	if s.Class > class {
 		class, why = s.Class, why+fmt.Sprintf("; raised to %d as stated", s.Class)
@@ -221,7 +221,7 @@ func (c Config) stepClass(b Bead, s Step) (int, string) {
 	return class, why
 }
 
-func (c Config) opClass(b Bead, s Step) (int, string) {
+func (c Config) opClass(b Task, s Step) (int, string) {
 	switch s.Op {
 	case "github.pr.merge", "github.pr.automerge":
 		class, _ := c.actionClass(b, "merge", "", "")
@@ -550,9 +550,9 @@ const planUsage = "usage: quartermaster plan check <file|-> | approve <digest> -
 
 // planCmd is `quartermaster plan`. check classifies a plan, stores it under
 // its digest and approves it by the dial when its class is at most the
-// bead's level and the budgets allow; otherwise it exits nonzero, naming the
+// task's level and the budgets allow; otherwise it exits nonzero, naming the
 // digest the operator approves. approve is for the operator. status shows a plan and its approval.
-func planCmd(cfg Config, show func(string) (Bead, error), pos []string, by string, ttl time.Duration, stdin io.Reader, w io.Writer) error {
+func planCmd(cfg Config, show func(string) (Task, error), pos []string, by string, ttl time.Duration, stdin io.Reader, w io.Writer) error {
 	if len(pos) != 2 {
 		return errors.New(planUsage)
 	}
@@ -594,7 +594,7 @@ func planCmd(cfg Config, show func(string) (Bead, error), pos []string, by strin
 		if err != nil {
 			return err
 		}
-		b, err := show(p.Bead)
+		b, err := show(p.Task)
 		if err != nil {
 			return err
 		}
@@ -610,7 +610,7 @@ func planCmd(cfg Config, show func(string) (Bead, error), pos []string, by strin
 // decision. via, when set (for example "tap (device iphone181)"), records the
 // approval transport and device identity in both the event evidence and the
 // journal.
-func approvePlan(cfg Config, show func(string) (Bead, error), ref, by string, ttl time.Duration, via string, now time.Time) (string, error) {
+func approvePlan(cfg Config, show func(string) (Task, error), ref, by string, ttl time.Duration, via string, now time.Time) (string, error) {
 	if !cfg.isOperator(by) {
 		op := cfg.operatorName()
 		return "", fmt.Errorf("%w: plan approve is for the operator (--by %s); the dial approves with plan check", errNotAutonomous, op)
@@ -635,9 +635,9 @@ func approvePlan(cfg Config, show func(string) (Bead, error), ref, by string, tt
 	if err := appendPlanEvent(digest, e); err != nil {
 		return "", err
 	}
-	noteDecisionAnswered(decisionOutcome{Kind: decisionKindPlan, Task: p.Bead, Subject: digest, Answer: "approved", By: by, Via: via})
+	noteDecisionAnswered(decisionOutcome{Kind: decisionKindPlan, Task: p.Task, Subject: digest, Answer: "approved", By: by, Via: via})
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "plan %s (%s, class %d) approved by %s", short(digest), p.Bead, class, by)
+	fmt.Fprintf(&sb, "plan %s (%s, class %d) approved by %s", short(digest), p.Task, class, by)
 	if via != "" {
 		fmt.Fprintf(&sb, " via %s", via)
 	}
@@ -651,7 +651,7 @@ func approvePlan(cfg Config, show func(string) (Bead, error), ref, by string, tt
 	if via != "" {
 		text += " via " + via
 	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: p.Bead, Class: class, Action: "plan", Pass: true, Text: text}); err != nil {
+	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Task: p.Task, Class: class, Action: "plan", Pass: true, Text: text}); err != nil {
 		return sb.String(), err
 	}
 	return sb.String(), nil
@@ -664,9 +664,9 @@ func readPlanArg(arg string, stdin io.Reader) ([]byte, error) {
 	return os.ReadFile(arg)
 }
 
-// classifyPlan is p's class, the highest of its steps', on its bead.
-func classifyPlan(cfg Config, show func(string) (Bead, error), p Plan) (int, error) {
-	b, err := show(p.Bead)
+// classifyPlan is p's class, the highest of its steps', on its task.
+func classifyPlan(cfg Config, show func(string) (Task, error), p Plan) (int, error) {
+	b, err := show(p.Task)
 	if err != nil {
 		return 9, err
 	}
@@ -679,17 +679,17 @@ func classifyPlan(cfg Config, show func(string) (Bead, error), p Plan) (int, err
 }
 
 // checkPlanFor is plan check on a parsed plan.
-func checkPlanFor(cfg Config, show func(string) (Bead, error), p Plan, now time.Time, w io.Writer) error {
+func checkPlanFor(cfg Config, show func(string) (Task, error), p Plan, now time.Time, w io.Writer) error {
 	digest, err := p.digest()
 	if err != nil {
 		return err
 	}
-	b, err := show(p.Bead)
+	b, err := show(p.Task)
 	if err != nil {
 		return err
 	}
-	class, _ := classifyPlan(cfg, func(string) (Bead, error) { return b, nil }, p)
-	lvl, why := cfg.beadLevel(b, autonomyStopped())
+	class, _ := classifyPlan(cfg, func(string) (Task, error) { return b, nil }, p)
+	lvl, why := cfg.taskLevel(b, autonomyStopped())
 	var fail error
 	switch {
 	case b.Status == StatusClosed:
@@ -718,7 +718,7 @@ func checkPlanFor(cfg Config, show func(string) (Bead, error), p Plan, now time.
 	if fail == nil {
 		errs = append(errs, appendPlanEvent(digest, planEvent{At: now, Kind: planApproved, Class: class, Level: lvl, Pass: true, By: "dial", Expires: now.Add(approvalTTL)}))
 	}
-	rec := journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: "plan", Pass: fail == nil, Text: "plan " + short(digest)}
+	rec := journalRecord{At: now, Kind: journalCheck, Task: b.ID, Class: class, Action: "plan", Pass: fail == nil, Text: "plan " + short(digest)}
 	if fail != nil {
 		rec.Text = fail.Error()
 	}
@@ -740,7 +740,7 @@ func checkPlanFor(cfg Config, show func(string) (Bead, error), p Plan, now time.
 }
 
 // renderPlan is p, step by step with each step's class and why.
-func renderPlan(cfg Config, b Bead, p Plan, digest string) string {
+func renderPlan(cfg Config, b Task, p Plan, digest string) string {
 	var sb strings.Builder
 	top := 0
 	var lines []string
@@ -753,7 +753,7 @@ func renderPlan(cfg Config, b Bead, p Plan, digest string) string {
 		}
 		lines = append(lines, fmt.Sprintf("  %d. %s %s: class %d (%s)", i+1, s.Op, what, c, why))
 	}
-	fmt.Fprintf(&sb, "plan %s for %s: class %d, %d step(s)\n", short(digest), p.Bead, top, len(p.Steps))
+	fmt.Fprintf(&sb, "plan %s for %s: class %d, %d step(s)\n", short(digest), p.Task, top, len(p.Steps))
 	for _, l := range lines {
 		sb.WriteString(l + "\n")
 	}
@@ -795,6 +795,6 @@ func init() {
 		if err != nil {
 			return err
 		}
-		return planCmd(cfg, Beads{}.Show, pos, *g.by, *g.forFlag, os.Stdin, os.Stdout)
+		return planCmd(cfg, Tasks{}.Show, pos, *g.by, *g.forFlag, os.Stdin, os.Stdout)
 	}})
 }

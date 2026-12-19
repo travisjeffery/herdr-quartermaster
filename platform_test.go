@@ -650,7 +650,7 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 		"pulumi":        "/opt/homebrew/bin/pulumi",
 		"osascript":     "/usr/bin/osascript",
 	})
-	cfg := Config{BeadsDir: filepath.Join(home, "repo <1>", ".beads")}
+	cfg := Config{TasksDir: filepath.Join(home, "repo <1>", ".beads")}
 
 	t.Run("executor launchd install and uninstall", func(t *testing.T) {
 		var calls [][]string
@@ -697,8 +697,8 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 			t.Errorf("ThrottleInterval=%v ExitTimeOut=%v", dict["ThrottleInterval"], dict["ExitTimeOut"])
 		}
 		envVars, _ := dict["EnvironmentVariables"].(map[string]any)
-		if envVars["BEADS_DIR"] != cfg.BeadsDir {
-			t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.BeadsDir)
+		if envVars["BEADS_DIR"] != cfg.TasksDir {
+			t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.TasksDir)
 		}
 		if pathVal, _ := envVars["PATH"].(string); !strings.Contains(pathVal, "/opt/homebrew/bin") || !strings.Contains(pathVal, "/usr/bin") {
 			t.Errorf("PATH = %q", pathVal)
@@ -768,8 +768,8 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 			t.Errorf("Nice = %v", dict["Nice"])
 		}
 		envVars, _ := dict["EnvironmentVariables"].(map[string]any)
-		if envVars["BEADS_DIR"] != cfg.BeadsDir {
-			t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.BeadsDir)
+		if envVars["BEADS_DIR"] != cfg.TasksDir {
+			t.Errorf("BEADS_DIR = %q, want %q", envVars["BEADS_DIR"], cfg.TasksDir)
 		}
 		if _, hasRunAtLoad := dict["RunAtLoad"]; hasRunAtLoad {
 			t.Errorf("digest plist should not set RunAtLoad")
@@ -831,9 +831,9 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 	})
 
 	t.Run("darwin plist omits BEADS_DIR when empty and propagates bootstrap error", func(t *testing.T) {
-		noBeads := Config{}
+		noTasks := Config{}
 		errBoom := errors.New("bootstrap failed")
-		_, err := digestInstallOn(darwin, noBeads, dir, lookPath, func(args ...string) error {
+		_, err := digestInstallOn(darwin, noTasks, dir, lookPath, func(args ...string) error {
 			if len(args) > 0 && args[0] == "bootstrap" {
 				return errBoom
 			}
@@ -856,7 +856,7 @@ func TestLaunchdServiceInstallUninstall(t *testing.T) {
 		}
 	})
 
-	t.Run("darwin plist omits BEADS_DIR under postgres store even when BeadsDir is set", func(t *testing.T) {
+	t.Run("darwin plist omits BEADS_DIR under postgres store even when TasksDir is set", func(t *testing.T) {
 		pgCfg := cfg
 		pgCfg.Store.Backend = storeBackendPG
 		if _, err := digestInstallOn(darwin, pgCfg, dir, lookPath, func(...string) error { return nil }); err != nil {

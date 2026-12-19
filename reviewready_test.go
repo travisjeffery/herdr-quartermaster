@@ -95,7 +95,7 @@ func TestReadyForReviewPredicate(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("readyForReview = %v, want %v (pr=%+v)", got, tc.want, pr)
 			}
-			th := thread(Bead{ID: "task-1", Status: StatusInProgress}, agent("idle", 1), pr)
+			th := thread(Task{ID: "task-1", Status: StatusInProgress}, agent("idle", 1), pr)
 			key := reviewReadyKey(th)
 			if tc.want && key != "17@sha1" {
 				t.Fatalf("reviewReadyKey = %q, want 17@sha1", key)
@@ -109,7 +109,7 @@ func TestReadyForReviewPredicate(t *testing.T) {
 
 func TestReadyForReviewTransitionDedupAndNewHead(t *testing.T) {
 	opts := transitionOpts{reviewBump: 4 * time.Hour}
-	b := Bead{ID: "task-1", Status: StatusInProgress, Title: "Queue worker"}
+	b := Task{ID: "task-1", Status: StatusInProgress, Title: "Queue worker"}
 
 	// First sight of an already-ready PR baselines without firing.
 	ready := reviewReadyPR("sha1", t0)
@@ -206,11 +206,11 @@ func TestReadyForReviewRespectsNeedsMe(t *testing.T) {
 	opts := transitionOpts{reviewBump: 4 * time.Hour}
 	pending := reviewReadyPR("sha1", t0)
 	pending.Checks = []Check{{Name: "test", Status: "IN_PROGRESS"}}
-	prev := snapshotWith(thread(Bead{ID: "task-1", Status: StatusNeedsMe}, agent("idle", 1), pending), Snapshot{}, t0, opts, true)
+	prev := snapshotWith(thread(Task{ID: "task-1", Status: StatusNeedsMe}, agent("idle", 1), pending), Snapshot{}, t0, opts, true)
 
 	// While needs_me, becoming green must not emit ready_for_review or baseline it away.
 	t1 := t0.Add(time.Minute)
-	held := thread(Bead{ID: "task-1", Status: StatusNeedsMe}, agent("idle", 1), reviewReadyPR("sha1", t1))
+	held := thread(Task{ID: "task-1", Status: StatusNeedsMe}, agent("idle", 1), reviewReadyPR("sha1", t1))
 	if o := transitionWith(held, prev, false, t1, opts); len(reviewEventsOfKind(o.Events, EventReadyForReview)) != 0 {
 		t.Fatalf("emitted ready_for_review while needs_me: %+v", o.Events)
 	}
@@ -221,7 +221,7 @@ func TestReadyForReviewRespectsNeedsMe(t *testing.T) {
 
 	// Once answered, ready_for_review fires once.
 	t2 := t1.Add(time.Minute)
-	answered := thread(Bead{ID: "task-1", Status: StatusInProgress}, agent("idle", 2), reviewReadyPR("sha1", t2))
+	answered := thread(Task{ID: "task-1", Status: StatusInProgress}, agent("idle", 2), reviewReadyPR("sha1", t2))
 	if o := transitionWith(answered, prev, false, t2, opts); len(reviewEventsOfKind(o.Events, EventReadyForReview)) != 1 {
 		t.Fatalf("want ready_for_review once answered, got %+v", o.Events)
 	}
@@ -230,16 +230,16 @@ func TestReadyForReviewRespectsNeedsMe(t *testing.T) {
 	// Entering needs_me AFTER ready_for_review fired and returning on the same
 	// head must not re-emit ready_for_review.
 	t3 := t2.Add(time.Minute)
-	prev = snapshotWith(thread(Bead{ID: "task-1", Status: StatusNeedsMe}, agent("idle", 2), reviewReadyPR("sha1", t3)), prev, t3, opts, false)
+	prev = snapshotWith(thread(Task{ID: "task-1", Status: StatusNeedsMe}, agent("idle", 2), reviewReadyPR("sha1", t3)), prev, t3, opts, false)
 	t4 := t3.Add(time.Minute)
-	if o := transitionWith(thread(Bead{ID: "task-1", Status: StatusInProgress}, agent("idle", 3), reviewReadyPR("sha1", t4)), prev, false, t4, opts); len(reviewEventsOfKind(o.Events, EventReadyForReview)) != 0 {
+	if o := transitionWith(thread(Task{ID: "task-1", Status: StatusInProgress}, agent("idle", 3), reviewReadyPR("sha1", t4)), prev, false, t4, opts); len(reviewEventsOfKind(o.Events, EventReadyForReview)) != 0 {
 		t.Fatalf("re-emitted ready_for_review for already-announced head after needs_me: %+v", o.Events)
 	}
 }
 
 func TestReviewBumpBoundedLoop(t *testing.T) {
 	opts := transitionOpts{reviewBump: 4 * time.Hour}
-	b := Bead{ID: "task-1", Status: StatusInProgress, Title: "Queue worker"}
+	b := Task{ID: "task-1", Status: StatusInProgress, Title: "Queue worker"}
 
 	// Baseline pending, then transition to ready_for_review at t1.
 	pending := reviewReadyPR("sha1", t0)
@@ -320,7 +320,7 @@ func TestReviewBumpBoundedLoop(t *testing.T) {
 }
 
 func TestReviewBumpSuppressions(t *testing.T) {
-	b := Bead{ID: "task-1", Status: StatusInProgress}
+	b := Task{ID: "task-1", Status: StatusInProgress}
 	opts := transitionOpts{reviewBump: 4 * time.Hour}
 
 	startReady := func(at time.Time, initialReviews int) Snapshot {
@@ -590,14 +590,14 @@ func TestReadyForReviewAndBumpInboxLifecycle(t *testing.T) {
 				{"mergeable CONFLICTING", func(th *Thread) { th.PR.Mergeable = "CONFLICTING" }, true},
 				{"unresolved review thread", func(th *Thread) { th.PR.Gate.OpenThreads = 1 }, true},
 				{"more than 100 threads", func(th *Thread) { th.PR.Gate.MoreThreads = true }, true},
-				{"bead entered needs_me", func(th *Thread) { th.Bead.Status = StatusNeedsMe }, true},
+				{"task entered needs_me", func(th *Thread) { th.Task.Status = StatusNeedsMe }, true},
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					th := thread(Bead{ID: "task-1", Status: StatusInProgress}, agent("idle", 1), reviewReadyPR("sha1", t0))
-					it := InboxItem{Event: Event{Bead: th.Bead.ID, Kind: kind, Clears: eventCondition(th, kind)}}
+					th := thread(Task{ID: "task-1", Status: StatusInProgress}, agent("idle", 1), reviewReadyPR("sha1", t0))
+					it := InboxItem{Event: Event{Task: th.Task.ID, Kind: kind, Clears: eventCondition(th, kind)}}
 					tc.mutate(&th)
-					if got := inboxObsolete(it, map[string]Thread{th.Bead.ID: th}); got != tc.obsolete {
+					if got := inboxObsolete(it, map[string]Thread{th.Task.ID: th}); got != tc.obsolete {
 						t.Fatalf("obsolete=%v, want %v (clears=%+v)", got, tc.obsolete, it.Clears)
 					}
 				})
@@ -666,10 +666,10 @@ func TestCoordinatorGuideDocumentsReadyForReviewAndBump(t *testing.T) {
 			t.Errorf("coordinatorGuide missing %q", want)
 		}
 	}
-	// Verify review_bump and ready_for_review events clear cleanly on departed beads.
+	// Verify review_bump and ready_for_review events clear cleanly on departed tasks.
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	for i, kind := range []EventKind{EventReadyForReview, EventReviewBump} {
-		inboxFixture(t, Event{Bead: "departed", Kind: kind, At: t0.Add(time.Duration(i))})
+		inboxFixture(t, Event{Task: "departed", Kind: kind, At: t0.Add(time.Duration(i))})
 	}
 	if err := reconcileInbox(nil, nil); err != nil {
 		t.Fatal(err)

@@ -67,7 +67,7 @@ func TestContextCLISectionFlagValidation(t *testing.T) {
 	}
 }
 
-func contextFixture(t *testing.T) (Config, []Thread, []Bead, []Bead, []InboxItem, TickerState, map[string]bool) {
+func contextFixture(t *testing.T) (Config, []Thread, []Task, []Task, []InboxItem, TickerState, map[string]bool) {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := Config{Repo: "/r", Tracker: trackerLinear, Autonomy: AutonomyConfig{Level: 4, Max: 7}}
@@ -77,31 +77,31 @@ func contextFixture(t *testing.T) (Config, []Thread, []Bead, []Bead, []InboxItem
 		t.Fatal(err)
 	}
 
-	askBead := Bead{
+	askTask := Task{
 		ID:     "app-ask",
 		Title:  "Pick rollout strategy for regional deployment",
 		Status: StatusNeedsMe,
 		Notes:  "QUESTION: Roll out one region first?\nOPTIONS:\n1. One region\n2. All regions\nCLASS: 7",
 	}
-	revBead := Bead{ID: "app-rev", Title: "Raise client timeout", Status: StatusInProgress}
+	revTask := Task{ID: "app-rev", Title: "Raise client timeout", Status: StatusInProgress}
 	revPR := &PR{Number: 42, State: "OPEN", Title: "ENG-101: Raise client timeout", URL: "https://github.com/acme/app/pull/42"}
-	revThread := thread(revBead, agent("idle", 1), revPR)
+	revThread := thread(revTask, agent("idle", 1), revPR)
 	revThread.Linear = "ENG-101"
 
-	noAgentBead := Bead{ID: "app-wt", Title: "Resumable task", Status: StatusInProgress, UpdatedAt: t0.Add(-time.Hour)}
+	noAgentTask := Task{ID: "app-wt", Title: "Resumable task", Status: StatusInProgress, UpdatedAt: t0.Add(-time.Hour)}
 	threads := []Thread{
-		thread(askBead, agent("idle", 1), nil),
+		thread(askTask, agent("idle", 1), nil),
 		revThread,
-		{Bead: noAgentBead},
+		{Task: noAgentTask},
 	}
-	next := []Bead{{ID: "app-next", Priority: 1, Type: "task", Status: StatusOpen, Title: "Next priority task"}}
-	ready := []Bead{
+	next := []Task{{ID: "app-next", Priority: 1, Type: "task", Status: StatusOpen, Title: "Next priority task"}}
+	ready := []Task{
 		next[0],
 		{ID: "app-r1", Priority: 2, Type: "task", Status: StatusOpen, Title: "Ready backlog task"},
 	}
 	inbox := []InboxItem{
 		{
-			Event: Event{Bead: "app-wt", Kind: EventAgentGone, Summary: "worker exited", At: t0.Add(-5 * time.Minute)},
+			Event: Event{Task: "app-wt", Kind: EventAgentGone, Summary: "worker exited", At: t0.Add(-5 * time.Minute)},
 			File:  "100-app-wt-agent_gone.json",
 		},
 	}
@@ -251,7 +251,7 @@ func TestContextJSONSpecShape(t *testing.T) {
 	var parsed struct {
 		Summary map[string]int `json:"summary"`
 		Inbox   []struct {
-			Bead    string    `json:"bead"`
+			Task    string    `json:"bead"` // compat: phase B (#434)
 			Kind    EventKind `json:"kind"`
 			Summary string    `json:"summary"`
 			At      time.Time `json:"at"`
@@ -265,7 +265,7 @@ func TestContextJSONSpecShape(t *testing.T) {
 	if parsed.Summary["needs_you"] != 1 || parsed.Summary["review"] != 1 || parsed.Summary["no_agent"] != 1 {
 		t.Errorf("summary = %v", parsed.Summary)
 	}
-	if len(parsed.Inbox) != 1 || parsed.Inbox[0].Bead != "app-wt" || parsed.Inbox[0].Kind != EventAgentGone || parsed.Inbox[0].At.IsZero() {
+	if len(parsed.Inbox) != 1 || parsed.Inbox[0].Task != "app-wt" || parsed.Inbox[0].Kind != EventAgentGone || parsed.Inbox[0].At.IsZero() {
 		t.Errorf("inbox = %+v", parsed.Inbox)
 	}
 	if parsed.Inbox[0].Summary != "" || parsed.Inbox[0].File != "" {
@@ -295,7 +295,7 @@ func TestContextJSONSpecShape(t *testing.T) {
 	}
 }
 
-func largeFleetFixture(t *testing.T, needsMeCount, otherCount int) (Config, []Thread, []Bead, []Bead, []InboxItem, []string) {
+func largeFleetFixture(t *testing.T, needsMeCount, otherCount int) (Config, []Thread, []Task, []Task, []InboxItem, []string) {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := Config{Repo: "/r", Tracker: trackerLinear, Autonomy: AutonomyConfig{Level: 4, Max: 7}}
@@ -305,13 +305,13 @@ func largeFleetFixture(t *testing.T, needsMeCount, otherCount int) (Config, []Th
 	for i := range needsMeCount {
 		id := fmt.Sprintf("app-need-%03d", i)
 		needsMeIDs = append(needsMeIDs, id)
-		b := Bead{
+		b := Task{
 			ID:     id,
 			Title:  fmt.Sprintf("Decision required on rollout step %d with a verbose descriptive title", i),
 			Status: StatusNeedsMe,
 			Notes:  fmt.Sprintf("QUESTION: Should we proceed with rollout phase %d across all active clusters?\nOPTIONS:\n1. Proceed\n2. Pause\nCLASS: 7", i),
 		}
-		// Include one needs_me bead whose agent is working to verify it is still never dropped.
+		// Include one needs_me task whose agent is working to verify it is still never dropped.
 		st := "idle"
 		if i == needsMeCount-1 && needsMeCount > 1 {
 			st = "working"
@@ -328,52 +328,52 @@ func largeFleetFixture(t *testing.T, needsMeCount, otherCount int) (Config, []Th
 		mk   func(i int) Thread
 	}{
 		{"merged", func(i int) Thread {
-			b := Bead{ID: fmt.Sprintf("app-mrg-%03d", i), Title: "Merged change awaiting cleanup and verification", Status: StatusInProgress}
+			b := Task{ID: fmt.Sprintf("app-mrg-%03d", i), Title: "Merged change awaiting cleanup and verification", Status: StatusInProgress}
 			th := thread(b, agent("idle", 1), &PR{Number: 2000 + i, State: "MERGED", URL: fmt.Sprintf("https://github.com/acme/app/pull/%d", 2000+i)})
 			th.Linear = fmt.Sprintf("ENG-%d", 2000+i)
 			return th
 		}},
 		{"review", func(i int) Thread {
-			b := Bead{ID: fmt.Sprintf("app-rev-%03d", i), Title: "Open pull request awaiting review from maintainers", Status: StatusInProgress}
+			b := Task{ID: fmt.Sprintf("app-rev-%03d", i), Title: "Open pull request awaiting review from maintainers", Status: StatusInProgress}
 			th := thread(b, agent("idle", 1), &PR{Number: 3000 + i, State: "OPEN", Title: "Review item", URL: fmt.Sprintf("https://github.com/acme/app/pull/%d", 3000+i)})
 			th.Linear = fmt.Sprintf("ENG-%d", 3000+i)
 			return th
 		}},
 		{"rolling", func(i int) Thread {
-			b := Bead{ID: fmt.Sprintf("app-rol-%03d", i), Title: "Rolling out deployment across environments", Status: StatusInProgress, Labels: []string{LabelRollingOut}}
+			b := Task{ID: fmt.Sprintf("app-rol-%03d", i), Title: "Rolling out deployment across environments", Status: StatusInProgress, Labels: []string{LabelRollingOut}}
 			return thread(b, agent("idle", 1), &PR{Number: 4000 + i, State: "MERGED", URL: fmt.Sprintf("https://github.com/acme/app/pull/%d", 4000+i)})
 		}},
 		{"failing", func(i int) Thread {
-			b := Bead{ID: fmt.Sprintf("app-fai-%03d", i), Title: "Fix failing integration checks on branch", Status: StatusInProgress}
+			b := Task{ID: fmt.Sprintf("app-fai-%03d", i), Title: "Fix failing integration checks on branch", Status: StatusInProgress}
 			return thread(b, agent("idle", 1), &PR{Number: 5000 + i, State: "OPEN", URL: fmt.Sprintf("https://github.com/acme/app/pull/%d", 5000+i), Checks: []Check{{Name: "test", Conclusion: "FAILURE"}}})
 		}},
 		{"idle", func(i int) Thread {
-			b := Bead{ID: fmt.Sprintf("app-idl-%03d", i), Title: "Idle worker awaiting next instructions", Status: StatusInProgress}
+			b := Task{ID: fmt.Sprintf("app-idl-%03d", i), Title: "Idle worker awaiting next instructions", Status: StatusInProgress}
 			return thread(b, agent("idle", 1), nil)
 		}},
 		{"working", func(i int) Thread {
-			b := Bead{ID: fmt.Sprintf("app-wrk-%03d", i), Title: "Actively working on refactoring subsystem", Status: StatusInProgress}
+			b := Task{ID: fmt.Sprintf("app-wrk-%03d", i), Title: "Actively working on refactoring subsystem", Status: StatusInProgress}
 			return thread(b, agent("working", 1), nil)
 		}},
 		{"blocked", func(i int) Thread {
-			b := Bead{ID: fmt.Sprintf("app-blk-%03d", i), Title: "Blocked on upstream dependency release", Status: StatusBlocked}
+			b := Task{ID: fmt.Sprintf("app-blk-%03d", i), Title: "Blocked on upstream dependency release", Status: StatusBlocked}
 			return thread(b, nil, nil)
 		}},
 		{"no_agent", func(i int) Thread {
-			b := Bead{ID: fmt.Sprintf("app-nag-%03d", i), Title: "Claimed bead with no live worker process", Status: StatusInProgress}
-			return Thread{Bead: b}
+			b := Task{ID: fmt.Sprintf("app-nag-%03d", i), Title: "Claimed task with no live worker process", Status: StatusInProgress}
+			return Thread{Task: b}
 		}},
 	}
 	for i := range otherCount {
 		threads = append(threads, kinds[i%len(kinds)].mk(i))
 	}
 
-	var next, ready []Bead
+	var next, ready []Task
 	for i := range 8 {
-		next = append(next, Bead{ID: fmt.Sprintf("app-nxt-%02d", i), Priority: 1, Type: "task", Status: StatusOpen, Title: "Selected next work item with a long descriptive title"})
+		next = append(next, Task{ID: fmt.Sprintf("app-nxt-%02d", i), Priority: 1, Type: "task", Status: StatusOpen, Title: "Selected next work item with a long descriptive title"})
 	}
 	for i := range 15 {
-		ready = append(ready, Bead{ID: fmt.Sprintf("app-rdy-%02d", i), Priority: 2, Type: "task", Status: StatusOpen, Title: "Ready backlog work item with a long descriptive title"})
+		ready = append(ready, Task{ID: fmt.Sprintf("app-rdy-%02d", i), Priority: 2, Type: "task", Status: StatusOpen, Title: "Ready backlog work item with a long descriptive title"})
 	}
 	var inbox []InboxItem
 	for i := range 25 {
@@ -383,7 +383,7 @@ func largeFleetFixture(t *testing.T, needsMeCount, otherCount int) (Config, []Th
 		}
 		inbox = append(inbox, InboxItem{
 			Event: Event{
-				Bead:    fmt.Sprintf("app-ibx-%02d", i),
+				Task:    fmt.Sprintf("app-ibx-%02d", i),
 				Kind:    kind,
 				Summary: "Detailed inbox notification summary text that explains what happened on the worker thread",
 				At:      t0.Add(time.Duration(i) * time.Minute),
@@ -394,12 +394,12 @@ func largeFleetFixture(t *testing.T, needsMeCount, otherCount int) (Config, []Th
 	return cfg, threads, next, ready, inbox, needsMeIDs
 }
 
-func jsonNamedBeads(t *testing.T, raw string) map[string]bool {
+func jsonNamedTasks(t *testing.T, raw string) map[string]bool {
 	t.Helper()
 	var doc struct {
 		Threads []struct {
-			Bead  string   `json:"bead"`
-			Beads []string `json:"beads"`
+			Task  string   `json:"bead"`  // compat: phase B (#434)
+			Tasks []string `json:"beads"` // compat: phase B (#434)
 		} `json:"threads"`
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
@@ -407,10 +407,10 @@ func jsonNamedBeads(t *testing.T, raw string) map[string]bool {
 	}
 	out := map[string]bool{}
 	for _, th := range doc.Threads {
-		if th.Bead != "" {
-			out[th.Bead] = true
+		if th.Task != "" {
+			out[th.Task] = true
 		}
-		for _, id := range th.Beads {
+		for _, id := range th.Tasks {
 			out[id] = true
 		}
 	}
@@ -442,7 +442,7 @@ func TestContextCompactLargeFixtureBudgetAndNeedsMe(t *testing.T) {
 			}
 			for _, id := range needsMeIDs {
 				if !strings.Contains(compactText, id) {
-					t.Errorf("compact text dropped needs_me bead %s", id)
+					t.Errorf("compact text dropped needs_me task %s", id)
 				}
 			}
 			if strings.Contains(compactText, "Decision required on rollout step") || strings.Contains(compactText, "Should we proceed") {
@@ -456,16 +456,16 @@ func TestContextCompactLargeFixtureBudgetAndNeedsMe(t *testing.T) {
 			if len(compactJSON) >= compactContextBudget {
 				t.Errorf("compact json size = %d bytes, want < %d\n%s", len(compactJSON), compactContextBudget, compactJSON)
 			}
-			named := jsonNamedBeads(t, compactJSON)
+			named := jsonNamedTasks(t, compactJSON)
 			for _, id := range needsMeIDs {
 				if !named[id] {
-					t.Errorf("compact json dropped needs_me bead %s", id)
+					t.Errorf("compact json dropped needs_me task %s", id)
 				}
 			}
 			if tc.needsMeCount <= 20 {
 				var doc struct {
 					Threads []struct {
-						Bead   string `json:"bead"`
+						Task   string `json:"bead"` // compat: phase B (#434)
 						Status string `json:"status"`
 						Folded bool   `json:"folded"`
 					} `json:"threads"`
@@ -475,7 +475,7 @@ func TestContextCompactLargeFixtureBudgetAndNeedsMe(t *testing.T) {
 				}
 				individual := 0
 				for _, th := range doc.Threads {
-					if !th.Folded && th.Status == StatusNeedsMe && th.Bead != "" {
+					if !th.Folded && th.Status == StatusNeedsMe && th.Task != "" {
 						individual++
 					}
 				}
@@ -498,24 +498,24 @@ func TestContextCompactTruncationOrder(t *testing.T) {
 	// Ready must be truncated while non-live threads and inbox survive.
 	var threads1 []Thread
 	for i := range 90 {
-		threads1 = append(threads1, thread(Bead{ID: fmt.Sprintf("app-idl-%03d", i), Status: StatusInProgress}, agent("idle", 1), nil))
+		threads1 = append(threads1, thread(Task{ID: fmt.Sprintf("app-idl-%03d", i), Status: StatusInProgress}, agent("idle", 1), nil))
 	}
 	for i := range 10 {
-		threads1 = append(threads1, thread(Bead{ID: fmt.Sprintf("app-blk-%03d", i), Status: StatusBlocked}, nil, nil))
+		threads1 = append(threads1, thread(Task{ID: fmt.Sprintf("app-blk-%03d", i), Status: StatusBlocked}, nil, nil))
 	}
-	var ready1 []Bead
+	var ready1 []Task
 	for i := range 15 {
-		ready1 = append(ready1, Bead{ID: fmt.Sprintf("app-rdy-%02d", i), Priority: 2, Type: "task", Status: StatusOpen})
+		ready1 = append(ready1, Task{ID: fmt.Sprintf("app-rdy-%02d", i), Priority: 2, Type: "task", Status: StatusOpen})
 	}
 	inbox1 := []InboxItem{
-		{Event: Event{Bead: "app-ibx-keep", Kind: EventAgentGone, At: t0}},
+		{Event: Event{Task: "app-ibx-keep", Kind: EventAgentGone, At: t0}},
 	}
 	// Verify initial size is just over 4KB before truncation and drops below 4KB after ready alone.
 	doc1 := buildContextDoc(cfg, threads1, nil, ready1, inbox1, TickerState{}, nil, t0, ContextOptions{Compact: true})
 	// Adjust idle count dynamically if needed so ready alone puts us over budget.
 	for len(renderContextText(&doc1)) < compactContextBudget {
 		n := len(threads1)
-		threads1 = append(threads1, thread(Bead{ID: fmt.Sprintf("app-idl-%03d", n), Status: StatusInProgress}, agent("idle", 1), nil))
+		threads1 = append(threads1, thread(Task{ID: fmt.Sprintf("app-idl-%03d", n), Status: StatusInProgress}, agent("idle", 1), nil))
 		doc1 = buildContextDoc(cfg, threads1, nil, ready1, inbox1, TickerState{}, nil, t0, ContextOptions{Compact: true})
 	}
 	// Trim one ready item's worth if we overshot so dropping ready alone fits.
@@ -535,16 +535,16 @@ func TestContextCompactTruncationOrder(t *testing.T) {
 
 	// Stage 2: over 4KB even without ready; non-live groups fold before inbox is touched.
 	var threads2 []Thread
-	threads2 = append(threads2, thread(Bead{ID: "app-need-001", Status: StatusNeedsMe}, agent("idle", 1), nil))
+	threads2 = append(threads2, thread(Task{ID: "app-need-001", Status: StatusNeedsMe}, agent("idle", 1), nil))
 	for i := range 80 {
-		threads2 = append(threads2, thread(Bead{ID: fmt.Sprintf("app-blk-%03d", i), Status: StatusBlocked}, nil, nil))
+		threads2 = append(threads2, thread(Task{ID: fmt.Sprintf("app-blk-%03d", i), Status: StatusBlocked}, nil, nil))
 	}
 	for i := range 80 {
-		threads2 = append(threads2, thread(Bead{ID: fmt.Sprintf("app-idl-%03d", i), Status: StatusInProgress}, agent("idle", 1), nil))
+		threads2 = append(threads2, thread(Task{ID: fmt.Sprintf("app-idl-%03d", i), Status: StatusInProgress}, agent("idle", 1), nil))
 	}
 	var inbox2 []InboxItem
 	for i := range 10 {
-		inbox2 = append(inbox2, InboxItem{Event: Event{Bead: fmt.Sprintf("app-ibx-%02d", i), Kind: EventAgentGone, At: t0.Add(time.Duration(i) * time.Minute)}})
+		inbox2 = append(inbox2, InboxItem{Event: Event{Task: fmt.Sprintf("app-ibx-%02d", i), Kind: EventAgentGone, At: t0.Add(time.Duration(i) * time.Minute)}})
 	}
 	out2, err := renderContextWith(cfg, threads2, nil, ready1, inbox2, TickerState{}, nil, t0, ContextOptions{Compact: true})
 	if err != nil {
@@ -562,7 +562,7 @@ func TestContextCompactTruncationOrder(t *testing.T) {
 		}
 	}
 	if !strings.Contains(out2, "app-need-001") {
-		t.Errorf("needs_me bead dropped:\n%s", out2)
+		t.Errorf("needs_me task dropped:\n%s", out2)
 	}
 
 	// Stage 4: huge inbox after non-live threads fold -> inbox is trimmed, preferring needs_you.
@@ -572,7 +572,7 @@ func TestContextCompactTruncationOrder(t *testing.T) {
 		if i >= 175 {
 			kind = EventNeedsYou
 		}
-		inbox3 = append(inbox3, InboxItem{Event: Event{Bead: fmt.Sprintf("app-ibx-%03d", i), Kind: kind, At: t0.Add(time.Duration(i) * time.Minute)}})
+		inbox3 = append(inbox3, InboxItem{Event: Event{Task: fmt.Sprintf("app-ibx-%03d", i), Kind: kind, At: t0.Add(time.Duration(i) * time.Minute)}})
 	}
 	out3, err := renderContextWith(cfg, threads2, nil, ready1, inbox3, TickerState{}, nil, t0, ContextOptions{Compact: true})
 	if err != nil {
@@ -582,7 +582,7 @@ func TestContextCompactTruncationOrder(t *testing.T) {
 		t.Fatalf("stage 3 output = %d bytes, want < %d", len(out3), compactContextBudget)
 	}
 	if !strings.Contains(out3, "app-need-001") {
-		t.Errorf("needs_me bead dropped under inbox pressure:\n%s", out3)
+		t.Errorf("needs_me task dropped under inbox pressure:\n%s", out3)
 	}
 	if !strings.Contains(out3, "omitted)") {
 		t.Errorf("expected inbox omitted footer:\n%s", out3)
@@ -736,7 +736,7 @@ func TestContextDegradedSourcesTextAndJSON(t *testing.T) {
 	}
 	for _, id := range needsMeIDs {
 		if !strings.Contains(compactTxt, id) {
-			t.Errorf("compact text dropped needs_me bead %s", id)
+			t.Errorf("compact text dropped needs_me task %s", id)
 		}
 	}
 	compactJS, err := renderContextWith(bigCfg, bigThreads, bigNext, bigReady, bigInbox, TickerState{}, nil, t0, ContextOptions{Compact: true, JSON: true})
@@ -804,29 +804,29 @@ func TestContextResourceClocksTextCompactAndJSON(t *testing.T) {
 	if err := appendJournal(journalRecord{At: now.Add(-15 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalAuto, Bead: "app-ask", Class: 6}); err != nil {
+	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalAuto, Task: "app-ask", Class: 6}); err != nil {
 		t.Fatal(err)
 	}
 	dl := now.Add(12 * time.Minute)
-	dlg, err := CreateDelegation(DelegationRequest{Goal: "ship verification", Bead: "app-ask", Deadline: &dl}, now.Add(-2*time.Minute))
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "ship verification", Task: "app-ask", Deadline: &dl}, now.Add(-2*time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	askBead := Bead{
+	askTask := Task{
 		ID:     "app-ask",
 		Title:  "Verify regional rollout",
 		Status: StatusInProgress,
 		Labels: []string{"autonomy:8"},
 	}
-	quietBead := Bead{
+	quietTask := Task{
 		ID:     "app-quiet",
 		Title:  "Routine cleanup",
 		Status: StatusInProgress,
 	}
 	threads := []Thread{
-		thread(askBead, agent("working", 1), nil),
-		thread(quietBead, agent("idle", 1), nil),
+		thread(askTask, agent("working", 1), nil),
+		thread(quietTask, agent("idle", 1), nil),
 	}
 
 	fullText, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{})
@@ -836,7 +836,7 @@ func TestContextResourceClocksTextCompactAndJSON(t *testing.T) {
 	for _, want := range []string{
 		"lease: app-ask at 8 until ",
 		"(expires in 1h42m), then 4",
-		"budget (rolling 1h): dispatches 4/5 left (next in 45m) · steps 20/hr per bead · applies 3/hr per bead",
+		"budget (rolling 1h): dispatches 4/5 left (next in 45m) · steps 20/hr per task · applies 3/hr per task",
 		"verifier: 22m/run (max 3 rounds)",
 		"delegation waits: " + dlg.ID + " (app-ask, queued) deadline 12m",
 		"  clocks: lease L8 expires in 1h42m · delegation " + dlg.ID + " deadline 12m · budget steps 19/20 left/hr (next in 50m), applies 2/3 left/hr (next in 50m)",
@@ -875,7 +875,7 @@ func TestContextResourceClocksTextCompactAndJSON(t *testing.T) {
 			Clocks *ClockSnapshot         `json:"clocks"`
 		} `json:"autonomy"`
 		Threads []struct {
-			Bead   string `json:"bead"`
+			Task   string `json:"bead"` // compat: phase B (#434)
 			Clocks string `json:"clocks"`
 		} `json:"threads"`
 	}
@@ -891,10 +891,10 @@ func TestContextResourceClocksTextCompactAndJSON(t *testing.T) {
 		t.Errorf("JSON autonomy.clocks = %+v", parsed.Autonomy.Clocks)
 	}
 	for _, th := range parsed.Threads {
-		if th.Bead == "app-ask" && !strings.Contains(th.Clocks, "lease L8 expires in 1h42m") {
+		if th.Task == "app-ask" && !strings.Contains(th.Clocks, "lease L8 expires in 1h42m") {
 			t.Errorf("app-ask thread clocks = %q", th.Clocks)
 		}
-		if th.Bead == "app-quiet" && th.Clocks != "" {
+		if th.Task == "app-quiet" && th.Clocks != "" {
 			t.Errorf("app-quiet thread should have empty clocks, got %q", th.Clocks)
 		}
 	}
@@ -913,10 +913,10 @@ func TestContextResourceClocksTextCompactAndJSON(t *testing.T) {
 	}
 	dl2 := now.Add(25 * time.Minute)
 	dl3 := now.Add(35 * time.Minute)
-	if _, err := CreateDelegation(DelegationRequest{Goal: "second", Bead: "app-2", Deadline: &dl2}, now.Add(-time.Minute)); err != nil {
+	if _, err := CreateDelegation(DelegationRequest{Goal: "second", Task: "app-2", Deadline: &dl2}, now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CreateDelegation(DelegationRequest{Goal: "third", Bead: "app-3", Deadline: &dl3}, now.Add(-time.Minute)); err != nil {
+	if _, err := CreateDelegation(DelegationRequest{Goal: "third", Task: "app-3", Deadline: &dl3}, now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	multiText, err := renderContextWith(cfg, threads, nil, nil, nil, TickerState{}, nil, now, ContextOptions{Compact: true})

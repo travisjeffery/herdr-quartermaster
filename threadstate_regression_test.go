@@ -11,8 +11,8 @@ func TestDependenciesDoNotReclassifyActiveThreads(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	for _, status := range []string{StatusOpen, StatusInProgress} {
 		for _, agentStatus := range []string{"", "idle"} {
-			b := Bead{ID: "task-1", Status: status, Dependencies: []Dependency{{DependsOn: "task-2", Type: "blocks"}}}
-			blocker := Bead{ID: "task-2", Status: StatusOpen}
+			b := Task{ID: "task-1", Status: status, Dependencies: []Dependency{{DependsOn: "task-2", Type: "blocks"}}}
+			blocker := Task{ID: "task-2", Status: StatusOpen}
 			var agents []Agent
 			byName := map[string]Agent{}
 			st := TickerState{Threads: map[string]Snapshot{}}
@@ -26,13 +26,13 @@ func TestDependenciesDoNotReclassifyActiveThreads(t *testing.T) {
 			if status == StatusOpen {
 				want = GroupBlocked
 			}
-			rows := buildRows(Config{}, boardData{Beads: []Bead{b, blocker}, Agents: agents, State: st}, sortPriority)
+			rows := buildRows(Config{}, boardData{Tasks: []Task{b, blocker}, Agents: agents, State: st}, sortPriority)
 			for _, r := range rows {
-				if r.bead.ID == b.ID && r.group != want {
+				if r.task.ID == b.ID && r.group != want {
 					t.Fatalf("%s/%s board = %s, want %s", status, agentStatus, r.group, want)
 				}
 			}
-			d, _ := buildDigest(digestInputs{open: []Bead{b, blocker}, agents: byName, ticker: st}, digestState{}, nil, t0)
+			d, _ := buildDigest(digestInputs{open: []Task{b, blocker}, agents: byName, ticker: st}, digestState{}, nil, t0)
 			if it := item(t, d, b.ID); it.State.group() != want || len(it.Blockers) != 1 {
 				t.Fatalf("digest = %+v, want %s with dependency", it, want)
 			}
@@ -41,7 +41,7 @@ func TestDependenciesDoNotReclassifyActiveThreads(t *testing.T) {
 				if classify(th) != want {
 					t.Fatalf("ticker/context = %s, want %s", classify(th), want)
 				}
-				r := buildReport(t0, nil, []Bead{b, blocker}, nil, st, "")
+				r := buildReport(t0, nil, []Task{b, blocker}, nil, st, "")
 				if len(r.InFlight) != 1 || r.InFlight[0].Derived.group() != want {
 					t.Fatalf("report = %+v, want %s", r.InFlight, want)
 				}
@@ -52,7 +52,7 @@ func TestDependenciesDoNotReclassifyActiveThreads(t *testing.T) {
 
 func TestLightNotedPRCannotEstablishReviewBaseline(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	b := Bead{ID: "task-1", Status: StatusInProgress, Notes: "PR: https://github.com/example/app/pull/7"}
+	b := Task{ID: "task-1", Status: StatusInProgress, Notes: "PR: https://github.com/example/app/pull/7"}
 	light := PR{Number: 7, URL: "https://github.com/example/app/pull/7", State: "OPEN"}
 	st := TickerState{Noted: map[string]PR{light.URL: light}}
 	agents := map[string]Agent{b.ID: {Name: b.ID, Status: "idle", Seq: 1}}
@@ -76,12 +76,12 @@ func TestLightNotedPRCannotEstablishReviewBaseline(t *testing.T) {
 }
 
 func TestUnrelatedNoteDoesNotRenotifyWaitingThread(t *testing.T) {
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = "Question: which option?"
 	th := thread(b, agent("idle", 1), nil)
 	prev := snapshot(th, Snapshot{}, t0)
 	for _, note := range []string{"coordinator checked the worktree", "AUTO: [worker L4 C2] verified tests"} {
-		th.Bead.Notes += "\n" + note
+		th.Task.Notes += "\n" + note
 		if out := transition(th, prev, false, t0); out.Notify || len(out.Events) != 0 {
 			t.Fatalf("unrelated note re-notified: %+v", out)
 		}
@@ -92,10 +92,10 @@ func TestUnrelatedNoteDoesNotRenotifyWaitingThread(t *testing.T) {
 func TestDigestShowsCachedPRWhenLookupHasNoObservation(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	for _, state := range []string{"OPEN", "MERGED", "CLOSED"} {
-		b := Bead{ID: "task-1", Status: StatusInProgress}
+		b := Task{ID: "task-1", Status: StatusInProgress}
 		p := PR{Number: 7, URL: "https://github.com/example/app/pull/7", State: state}
 		st := TickerState{PRs: map[string]PR{b.ID: p}}
-		d, next := buildDigest(digestInputs{open: []Bead{b}, ticker: st, branch: map[string]string{b.ID: p.URL}}, digestState{}, nil, t0)
+		d, next := buildDigest(digestInputs{open: []Task{b}, ticker: st, branch: map[string]string{b.ID: p.URL}}, digestState{}, nil, t0)
 		it := item(t, d, b.ID)
 		if it.PR == nil || it.PR.URL != p.URL || it.State.PR.URL != p.URL || next.PRs[p.URL].State != state {
 			t.Fatalf("fallback not shown/remembered: %+v / %+v", it, next.PRs)
@@ -107,7 +107,7 @@ func TestDigestShowsCachedPRWhenLookupHasNoObservation(t *testing.T) {
 }
 
 func TestPromptKeepsPendingCommandVisible(t *testing.T) {
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = "RUN: login"
 	th := thread(b, agent("blocked", 1), nil)
 	if s := th.derived(); s.Waiting != WaitPrompt || s.Command != "login" || stateLine(th) != "needs you · run command" {
@@ -131,7 +131,7 @@ func TestExplicitBlockedOutranksPRAndWorkingAgent(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			b := Bead{ID: "task-held", Status: StatusBlocked, UpdatedAt: t0, Notes: "BLOCKED until soak ends."}
+			b := Task{ID: "task-held", Status: StatusBlocked, UpdatedAt: t0, Notes: "BLOCKED until soak ends."}
 			if tc.pr != nil {
 				tc.pr.Number = 7
 				tc.pr.URL = "https://github.com/example/app/pull/7"
@@ -144,7 +144,7 @@ func TestExplicitBlockedOutranksPRAndWorkingAgent(t *testing.T) {
 			if s := th.derived(); s.Kind != ThreadBlocked || classify(th) != GroupBlocked || sectionFor(s) != SecBlocked {
 				t.Fatalf("explicit blocked misclassified: state=%+v group=%s", s, classify(th))
 			}
-			in := digestInputs{open: []Bead{b}, agents: map[string]Agent{}, branch: map[string]string{}, prs: map[string]DigestPR{}}
+			in := digestInputs{open: []Task{b}, agents: map[string]Agent{}, branch: map[string]string{}, prs: map[string]DigestPR{}}
 			st := TickerState{PRs: map[string]PR{}, Threads: map[string]Snapshot{}}
 			if tc.agent != nil {
 				in.agents[b.ID] = *tc.agent
@@ -177,7 +177,7 @@ func TestIgnoreChecksFailClosedRegressions(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.IgnoreChecks = []string{"* (report-only)", "advisory/*"}
 	now := time.Now()
-	b := Bead{ID: "task-1", Status: StatusInProgress, Notes: "PR: https://github.com/example/app/pull/7"}
+	b := Task{ID: "task-1", Status: StatusInProgress, Notes: "PR: https://github.com/example/app/pull/7"}
 	agents := map[string]Agent{b.ID: {Name: b.ID, Status: "idle", Seq: 1}}
 
 	basePR := func(checks ...Check) PR {

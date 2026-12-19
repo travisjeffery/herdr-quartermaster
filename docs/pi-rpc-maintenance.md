@@ -2,21 +2,21 @@
 
 Maintenance is **off by default**, per worker, and never run by the ticker,
 `resolve`, `sweep`, startup or shutdown. It does not stop a worker or change a
-bead's state. Development/installation does not authorize live cleanup.
+task's state. Development/installation does not authorize live cleanup.
 
 ```sh
 # Both commands preview by default. Select one closed, stopped native worker.
-quartermaster rpc retain <bead> --max-bytes 8388608
-quartermaster rpc cleanup <bead>
+quartermaster rpc retain <task> --max-bytes 8388608
+quartermaster rpc cleanup <task>
 
 # Only after reviewing the preview and obtaining lifecycle authorization:
-quartermaster rpc retain <bead> --max-bytes 8388608 --yes
-quartermaster rpc cleanup <bead> --yes
+quartermaster rpc retain <task> --max-bytes 8388608 --yes
+quartermaster rpc cleanup <task> --yes
 ```
 
 `--yes` applies the operation under the existing class-3 `resolve` autonomy
 gate. It is not a force flag. `--by TJ` is only for a decision actually made by
-the operator. There is no override for active beads, live leases, missing or
+the operator. There is no override for active tasks, live leases, missing or
 ambiguous owner/session evidence, dirty or unmerged work, or adopted/TUI paths.
 A future exceptional transition needs a separately reviewed recovery policy.
 
@@ -36,12 +36,12 @@ setting does **not** schedule work or cap a running worker's disk use.
 Both operations acquire the **existing** native session lease, nonblocking,
 and hold it until the operation finishes. The lease inode is never replaced
 or removed. A supervisor/resume cannot acquire it concurrently. A dry run also
-checks the lease, but creates no files and does not claim/release the bead.
+checks the lease, but creates no files and does not claim/release the task.
 
 Maintenance requires:
 
 - A native-dispatch or completed-fork reservation with the exact private
-  `rpc/<bead>/worktree` path and task branch. Adopted, fresh-handoff,
+  `rpc/<task>/worktree` path and task branch. Adopted, fresh-handoff,
   incomplete-fork, and worktree-free role reservations are deliberately
   excluded, even when a source pane is gone. No Herdr operation is invoked.
 - Saved healthy `stopped` state (empty `error`), no child PID, no live saved
@@ -49,7 +49,7 @@ Maintenance requires:
   saved session ID and worktree (and fork metadata when forked). `failed`,
   `stopping`, errored, missing/corrupt status, or a disconnected socket alone
   do not qualify.
-- A closed bead and complete accepted/rejected request receipts. Ambiguous
+- A closed task and complete accepted/rejected request receipts. Ambiguous
   intents, malformed/missing receipt storage and unknown artifacts refuse
   maintenance; reconciliation is never replaced with replay.
 - Canonical, regular private artifacts, not symlinks or hard links.
@@ -107,7 +107,7 @@ Cleanup does not fetch or mutate base refs: stale evidence requires a separate
 fetch/review before retrying. Git/GitHub lookup errors fail closed.
 
 After verification it durably writes `cleanup.json` with the selected head,
-repository and path, rechecks the closed bead, worktree status (including
+repository and path, rechecks the closed task, worktree status (including
 ignored files), head and branch, then calls Git's non-force `worktree remove`
 on that one path and saves completion. Git status uses `--no-optional-locks`
 so previews do not refresh the index. **The branch is never deleted.** Sessions
@@ -138,7 +138,7 @@ worktree add <recorded-path> <recorded-branch>`, verify `git -C <recorded-path>
 rev-parse HEAD` equals the checkpoint's `head`, and verify the unchanged saved
 session before explicitly archiving the checkpoint outside the active
 `cleanup.json` name (for example `cleanup.restored.json`). Reopen the
-bead separately if appropriate, then authorize `rpc resume`. Do not remove the
+task separately if appropriate, then authorize `rpc resume`. Do not remove the
 lease or reservation. There is deliberately no force-restore or automatic
 resume path.
 
@@ -149,6 +149,6 @@ GOMAXPROCS=2 go test -p 2 . -run 'TestRPCRetention|TestRPCMaintenance|TestRPCCle
 GOMAXPROCS=2 go test -race -p 2 . -run 'TestRPC|TestPi'
 ```
 
-Fixtures use scratch HOME/XDG/state/config/Beads/session paths, private Git
-repositories and stub GitHub/Beads/Herdr executables. No live worker, real task,
+Fixtures use scratch HOME/XDG/state/config/Tasks/session paths, private Git
+repositories and stub GitHub/Tasks/Herdr executables. No live worker, real task,
 model, credentials, installation, service restart or cleanup is used.

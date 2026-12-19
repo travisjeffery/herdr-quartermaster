@@ -26,7 +26,7 @@ type Config struct {
 	RPCRetention RPCRetentionConfig `toml:"rpc_retention"`
 
 	Repo     string `toml:"repo"`
-	BeadsDir string `toml:"beads_dir"`
+	TasksDir string `toml:"beads_dir"` // compat: phase B (#434)
 	// Operator names the human operator in user-facing messages, audit notes,
 	// and --by authorization checks (defaults to "human"). "human", "operator",
 	// and legacy "TJ" are always accepted as operator aliases.
@@ -94,15 +94,15 @@ type Config struct {
 	// tracking is enabled; empty accepts any key outside a small denylist.
 	LinearPrefixes []string `toml:"linear_prefixes"`
 	// LinearWorkspace is the workspace in Linear's URLs (linear.app/<it>/...),
-	// for opening an issue from the board when its bead links none.
+	// for opening an issue from the board when its task links none.
 	LinearWorkspace string `toml:"linear_workspace"`
-	// VerifyMinutes is how often the ticker re-checks stale beads for work
+	// VerifyMinutes is how often the ticker re-checks stale tasks for work
 	// that is already done; 0 turns it off. Each pass rebuilds only what
-	// changed since the last, and each bead in full once a day.
+	// changed since the last, and each task in full once a day.
 	VerifyMinutes int `toml:"verify_minutes"`
-	// StaleDays is how long a bead goes untouched before verify checks it.
+	// StaleDays is how long a task goes untouched before verify checks it.
 	StaleDays int `toml:"stale_days"`
-	// NeedsMeParkedDays is how long an agentless, non-critical needs_me bead
+	// NeedsMeParkedDays is how long an agentless, non-critical needs_me task
 	// may go untouched before views group it under Parked / Dormant instead of
 	// Active (default 7; 0 disables age-based parking).
 	NeedsMeParkedDays *int `toml:"needs_me_parked_days"`
@@ -115,7 +115,7 @@ type Config struct {
 	// always talks to it, whichever server's plugin startup launched it.
 	HerdrSocket string `toml:"herdr_socket"`
 
-	// Repos are named repositories a bead selects with a repo:<name> label;
+	// Repos are named repositories a task selects with a repo:<name> label;
 	// Repo is the default.
 	Repos map[string]string `toml:"repos"`
 
@@ -133,7 +133,7 @@ type Config struct {
 	// Hosts are the machines workers run on ([hosts.<name>]); local is
 	// implicit.
 	Hosts map[string]HostConfig `toml:"hosts"`
-	// RepoNeeds are host labels every bead in a repo needs, by repo name.
+	// RepoNeeds are host labels every task in a repo needs, by repo name.
 	RepoNeeds map[string][]string `toml:"repo_needs"`
 	// Slot derivation defaults for every host; see Config.slots.
 	CoresPerWorker  int `toml:"cores_per_worker"`
@@ -154,7 +154,7 @@ type Config struct {
 	// here (roles.go, docs/roles.md).
 	Roles map[string]RoleConfig `toml:"roles"`
 
-	// Autonomy is the dial: how far beads go without the operator; see
+	// Autonomy is the dial: how far tasks go without the operator; see
 	// docs/design/autonomy-dial.md. It also decides what auto_close and
 	// auto_resolve did: the ticker closes and resolves at level 3 and above.
 	Autonomy AutonomyConfig `toml:"autonomy"`
@@ -164,7 +164,7 @@ type Config struct {
 	// is read only as an explicit human bound. See gates.go.
 	Gates GatesConfig `toml:"gates"`
 
-	// Verifier checks in-scope beads before `quartermaster close` closes
+	// Verifier checks in-scope tasks before `quartermaster close` closes
 	// them; see accept.go.
 	Verifier VerifierConfig `toml:"verifier"`
 
@@ -173,7 +173,7 @@ type Config struct {
 	// docs/approval-taps.md. Off unless [tap] enabled is set.
 	Tap TapConfig `toml:"tap"`
 
-	// Watches configures declarative per-bead watches (`quartermaster watch`);
+	// Watches configures declarative per-task watches (`quartermaster watch`);
 	// see watch.go and docs/watches.md. Command probes fail closed unless
 	// [watches] allow_cmd = true is set.
 	Watches WatchesConfig `toml:"watches"`
@@ -193,7 +193,7 @@ type Config struct {
 	StallRetry StallRetryConfig `toml:"stall_retry"`
 
 	// OrphanFinish configures the bounded periodic finisher sweep for agentless
-	// merged and completed rolling-out beads (orphanfinish.go).
+	// merged and completed rolling-out tasks (orphanfinish.go).
 	OrphanFinish OrphanFinishConfig `toml:"orphan_finish"`
 
 	// Reaper configures automatic closing of finished and long-idle Herdr
@@ -257,7 +257,7 @@ type Config struct {
 
 // StoreConfig is [store] in config.toml. Setting backend = "postgres" routes
 // Quartermaster persistence through the dedicated local PostgreSQL cluster
-// created by `quartermaster store init`. Legacy Dolt/MySQL Beads backends
+// created by `quartermaster store init`. Legacy Dolt/MySQL Tasks backends
 // ("legacy", "dolt", "mysql", "beads") are retired and rejected fail-closed.
 type StoreConfig struct {
 	Backend   string `toml:"backend"`
@@ -274,10 +274,10 @@ type StoreConfig struct {
 }
 
 // isRetiredStoreBackend reports whether v names a retired legacy Dolt/MySQL
-// Beads store backend.
+// Tasks store backend.
 func isRetiredStoreBackend(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case storeBackendLegacy, "dolt", "mysql", "beads":
+	case storeBackendLegacy, "dolt", "mysql", compatTasksKey:
 		return true
 	default:
 		return false
@@ -285,7 +285,7 @@ func isRetiredStoreBackend(v string) bool {
 }
 
 func retiredStoreBackendErr(source, raw string) error {
-	return fmt.Errorf("%w: %s=%q has been retired (legacy Dolt/MySQL Beads backend removed); use %q", store.ErrInvalidInput, source, raw, storeBackendPG)
+	return fmt.Errorf("%w: %s=%q has been retired (legacy Dolt/MySQL `bd` backend removed); use %q", store.ErrInvalidInput, source, raw, storeBackendPG)
 }
 
 // effectiveBackend returns "postgres" when configured, or "" when unset.
@@ -920,38 +920,38 @@ type ScheduleConfig struct {
 	Timezone string `toml:"timezone"`
 	// Repo is an optional repository key from [repos]; adds repo:<name> label.
 	Repo string `toml:"repo"`
-	// Title is the bead title created when this schedule fires (required).
+	// Title is the task title created when this schedule fires (required).
 	Title string `toml:"title"`
-	// Description is optional inline bead description text.
+	// Description is optional inline task description text.
 	Description string `toml:"description"`
 	// DescriptionFile is an optional ~-expanded file path whose contents are
-	// added to the bead description.
+	// added to the task description.
 	DescriptionFile string `toml:"description_file"`
 	// Role is an optional built-in or configured [roles.<name>] role; adds
 	// role:<name> label.
 	Role string `toml:"role"`
 	// Agent is an optional worker agent override (claude, codex, muse, pi, agy, auto).
 	Agent string `toml:"agent"`
-	// Priority is the bead priority 0-4 (defaults to 2).
+	// Priority is the task priority 0-4 (defaults to 2).
 	Priority *int `toml:"priority"`
-	// Labels are optional extra bead labels; Quartermaster always adds
+	// Labels are optional extra task labels; Quartermaster always adds
 	// schedule:<name>.
 	Labels []string `toml:"labels"`
-	// Autonomy is an optional per-bead autonomy:N cap (0..[autonomy] max,
+	// Autonomy is an optional per-task autonomy:N cap (0..[autonomy] max,
 	// never permitting unattended L8/L9).
 	Autonomy *int `toml:"autonomy"`
 	// AllowActions lists specific actions from actionClasses (excluding
 	// class-9 meta/settings actions such as classifier and loosen-settings)
-	// that beads carrying schedule:<name> may take via explicit --action checks
+	// that tasks carrying schedule:<name> may take via explicit --action checks
 	// even above their standing autonomy level. Respects autonomy-off, circuit
 	// breakers, and [autonomy.budget], and never grants generic --class checks.
 	AllowActions []string `toml:"allow_actions"`
 	// Lock is an optional shared resource lock name; adds lock:<name> label.
 	Lock string `toml:"lock"`
-	// AutoDispatch controls whether firing also dispatches the created bead.
-	// Default false creates an open bead and emits schedule_created; true
-	// dispatches only when Class 3 passes against the effective bead level,
-	// otherwise leaves the bead open and emits schedule_due.
+	// AutoDispatch controls whether firing also dispatches the created task.
+	// Default false creates an open task and emits schedule_created; true
+	// dispatches only when Class 3 passes against the effective task level,
+	// otherwise leaves the task open and emits schedule_due.
 	AutoDispatch bool `toml:"auto_dispatch"`
 }
 
@@ -1152,14 +1152,14 @@ type DesktopConfig struct {
 	PRGreen *bool `toml:"pr_green"`
 	// PRReady notifies when an open PR becomes ready to merge (default true).
 	PRReady *bool `toml:"pr_ready"`
-	// NeedsMe notifies when a bead enters needs_me or a worker hits an
+	// NeedsMe notifies when a task enters needs_me or a worker hits an
 	// approval prompt (default true).
 	NeedsMe *bool `toml:"needs_me"`
-	// Blocked notifies when a bead enters blocked status (default true).
+	// Blocked notifies when a task enters blocked status (default true).
 	Blocked *bool `toml:"blocked"`
-	// NeedsMeSummary includes the bead ID and a concise 1-line sanitized
+	// NeedsMeSummary includes the task ID and a concise 1-line sanitized
 	// summary on needs_me notifications (default true). Set false for fixed
-	// generic wording with no bead ID or note summary.
+	// generic wording with no task ID or note summary.
 	NeedsMeSummary *bool `toml:"needs_me_summary"`
 	// CooldownSeconds is the minimum interval between desktop notifications
 	// so bursts coalesce into one alert (default 60; 0 disables cooldown).
@@ -1225,23 +1225,23 @@ const (
 type ReaperConfig struct {
 	// Enabled turns automatic pane and sidecar reaping on or off (default true).
 	Enabled *bool `toml:"enabled"`
-	// FinishedGrace is how long a finished pane (closed bead, merged PR, or
-	// completed/superseded helper/review bead) stays open before the ticker
+	// FinishedGrace is how long a finished pane (closed task, merged PR, or
+	// completed/superseded helper/review task) stays open before the ticker
 	// closes it (default "10m"; "0s" closes on the next eligible sweep).
 	FinishedGrace string `toml:"finished_grace"`
-	// IdleTTL is how long an idle/done pane belonging to an open bead
+	// IdleTTL is how long an idle/done pane belonging to an open task
 	// (needs_me, blocked, or idle/done in_progress/open) may sit at rest
 	// before the ticker closes it (default "30m"; "0s" disables idle-TTL
 	// reaping while keeping finished-pane reaping active).
 	IdleTTL string `toml:"idle_ttl"`
-	// ReapNeedsMe enables idle-TTL reaping of idle panes for needs_me beads
+	// ReapNeedsMe enables idle-TTL reaping of idle panes for needs_me tasks
 	// (default true).
 	ReapNeedsMe *bool `toml:"reap_needs_me"`
-	// ReapBlocked enables idle-TTL reaping of idle panes for blocked beads
+	// ReapBlocked enables idle-TTL reaping of idle panes for blocked tasks
 	// (default true).
 	ReapBlocked *bool `toml:"reap_blocked"`
 	// ReapIdle enables idle-TTL reaping of idle/done panes for in_progress
-	// and open beads with no active delivery/prompt (default true).
+	// and open tasks with no active delivery/prompt (default true).
 	ReapIdle *bool `toml:"reap_idle"`
 	// ReapOnClose closes eligible unfocused idle/done Herdr panes during
 	// `quartermaster close` and `quartermaster resolve` (default true).
@@ -1489,7 +1489,7 @@ type ReviewConfig struct {
 	// and that role is configured (default "security-review"). Falls back to
 	// "reviewer" when the role is not configured.
 	SecurityRole string `toml:"security_role"`
-	// AutoTrigger controls whether review:required implementer beads
+	// AutoTrigger controls whether review:required implementer tasks
 	// automatically invoke `review request --spawn` on a new clean head commit
 	// (default true when unset).
 	AutoTrigger *bool `toml:"auto_trigger"`
@@ -1869,9 +1869,9 @@ type TapRemoteRunPolicy struct {
 	// "message_delivery"). Defaults to ["run", "effect_slot"] when AllowCancel
 	// is true. Human-answer / decision_presentation cancellation is never allowed.
 	CancelTargetKinds []string `toml:"cancel_target_kinds"`
-	// AllowedBeads optionally restricts run submissions and cancellations to an
-	// explicit set of bead IDs. Empty allows any bead within the device's role.
-	AllowedBeads []string `toml:"allowed_beads"`
+	// AllowedTasks optionally restricts run submissions and cancellations to an
+	// explicit set of task IDs. Empty allows any task within the device's role.
+	AllowedTasks []string `toml:"allowed_beads"` // compat: phase B (#434)
 	// CancelOwnOnly restricts POST /v1/runs/{id}/cancel to runs submitted by
 	// this same device principal.
 	CancelOwnOnly bool `toml:"cancel_own_only"`
@@ -2286,8 +2286,8 @@ func (c Config) agentEnvOn(host, kind string) string {
 		cmd = "unset BEADS_DIR && " + cmd + bdShimEnvFor(true)
 	case host != localHost && pg && c.storeAccess(host) == storeAccessTailnetMTLS:
 		cmd = "unset BEADS_DIR && " + cmd + remoteStoreBundlePaneEnv()
-	case c.BeadsDir != "" && host == localHost && err == nil:
-		cmd += " BEADS_DIR=" + shellQuote(c.BeadsDir)
+	case c.TasksDir != "" && host == localHost && err == nil:
+		cmd += " BEADS_DIR=" + shellQuote(c.TasksDir)
 	}
 	for _, e := range c.Agents[kind].Env {
 		k, v, _ := strings.Cut(e, "=")
@@ -2343,7 +2343,7 @@ func (c Config) validateAgents() error {
 			if !ok || !envNameRE.MatchString(k) {
 				return fmt.Errorf("[agents.%s] env: %q is not NAME=value", kind, e)
 			}
-			if k == "BEADS_ACTOR" || k == "BEADS_DIR" {
+			if k == compatEnvTasksActor || k == compatEnvTasksDir {
 				return fmt.Errorf("[agents.%s] env: quartermaster sets %s itself", kind, k)
 			}
 		}
@@ -2437,8 +2437,8 @@ func (c Config) bypassArgs(kind string) []string {
 // launchBypass reports whether b's worker starts with bypass args: only
 // under a 9 lease, the stop file counted, and only on this machine, since the
 // ticker can restart a worker only through resume, which is local.
-func (c Config) launchBypass(b Bead, host string) bool {
-	lvl, _ := c.beadLevel(b, autonomyStopped())
+func (c Config) launchBypass(b Task, host string) bool {
+	lvl, _ := c.taskLevel(b, autonomyStopped())
 	return lvl == 9 && host == localHost
 }
 
@@ -2598,7 +2598,7 @@ func activeOperatorName() string {
 	return ""
 }
 
-// hasOperatorNotePrefix reports whether a bead note starts with an operator
+// hasOperatorNotePrefix reports whether a task note starts with an operator
 // prefix ("HUMAN ", "OPERATOR ", the configured operator, or legacy "TJ ").
 func (c Config) hasOperatorNotePrefix(note string) bool {
 	if strings.HasPrefix(note, "HUMAN ") || strings.HasPrefix(note, "human ") ||
@@ -2822,7 +2822,7 @@ func loadConfig() (Config, error) {
 	if err := cfg.Autonomy.validate(); err != nil {
 		return cfg, err
 	}
-	cfg.Repo, cfg.BeadsDir = expandHome(cfg.Repo), expandHome(cfg.BeadsDir)
+	cfg.Repo, cfg.TasksDir = expandHome(cfg.Repo), expandHome(cfg.TasksDir)
 	cfg.HerdrSocket = expandHome(cfg.HerdrSocket)
 	for name, path := range cfg.Repos {
 		cfg.Repos[name] = expandHome(path)
@@ -2962,15 +2962,15 @@ func loadConfig() (Config, error) {
 	if cfg.Repo == "" {
 		return cfg, errNoRepo
 	}
-	if cfg.BeadsDir == "" {
-		cfg.BeadsDir = filepath.Join(cfg.Repo, ".beads")
+	if cfg.TasksDir == "" {
+		cfg.TasksDir = filepath.Join(cfg.Repo, compatTasksDirName)
 	}
 	// Keybindings and plugin actions run in the herdr server's environment,
 	// which has no BEADS_DIR; without this isolated non-Postgres test setups
 	// would look in the wrong workspace. Under Postgres (or any retired/invalid
 	// backend rejected above), leave BEADS_DIR unset.
-	if storeBackend != storeBackendPG && os.Getenv("BEADS_DIR") == "" {
-		os.Setenv("BEADS_DIR", cfg.BeadsDir)
+	if storeBackend != storeBackendPG && os.Getenv(compatEnvTasksDir) == "" {
+		os.Setenv(compatEnvTasksDir, cfg.TasksDir)
 	}
 	setActiveOperator(cfg.Operator)
 	return cfg, nil
@@ -2988,9 +2988,9 @@ func expandHome(p string) string {
 
 const repoLabel = "repo:"
 
-// repoName is the name a bead's repo: label selects, "" for the default repo,
+// repoName is the name a task's repo: label selects, "" for the default repo,
 // and whether that name is configured.
-func (c Config) repoName(b Bead) (string, bool) {
+func (c Config) repoName(b Task) (string, bool) {
 	for _, l := range b.Labels {
 		if name, ok := strings.CutPrefix(l, repoLabel); ok {
 			_, known := c.Repos[name]
@@ -3000,9 +3000,9 @@ func (c Config) repoName(b Bead) (string, bool) {
 	return "", true
 }
 
-// repoFor is the repository a bead's worktree, branch and PRs live in. Every
-// per-bead repo lookup goes through here so multi-repo support has one seam.
-func (c Config) repoFor(b Bead) string {
+// repoFor is the repository a task's worktree, branch and PRs live in. Every
+// per-task repo lookup goes through here so multi-repo support has one seam.
+func (c Config) repoFor(b Task) string {
 	if name, ok := c.repoName(b); ok && name != "" {
 		return c.Repos[name]
 	}
@@ -3010,7 +3010,7 @@ func (c Config) repoFor(b Bead) string {
 }
 
 // allRepos is every repository quartermaster follows, for passes that are not about
-// one bead (PR listing, worktree sweeps).
+// one task (PR listing, worktree sweeps).
 func (c Config) allRepos() []string {
 	repos := []string{filepath.Clean(c.Repo)}
 	for _, name := range slices.Sorted(maps.Keys(c.Repos)) {
@@ -3198,7 +3198,7 @@ func (c Config) verifyEvery() time.Duration {
 }
 func (c Config) staleAge() time.Duration { return time.Duration(max(c.StaleDays, 0)) * 24 * time.Hour }
 
-// needsMeParkedAfter is how long an agentless, non-critical needs_me bead may
+// needsMeParkedAfter is how long an agentless, non-critical needs_me task may
 // go untouched before views classify it as Parked / Dormant. Unset defaults to
 // defaultNeedsMeParkedDays (7d); 0 disables age-based parking.
 func (c Config) needsMeParkedAfter() time.Duration {

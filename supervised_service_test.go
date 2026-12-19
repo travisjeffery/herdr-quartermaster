@@ -43,7 +43,7 @@ func recordingCtl(calls *[][]string, fail string) func(args ...string) error {
 
 func standaloneTapConfig() Config {
 	cfg := defaultConfig()
-	cfg.BeadsDir = "/home/user/.beads"
+	cfg.TasksDir = "/home/user/.beads"
 	cfg.Tap.Enabled = true
 	cfg.Tap.Standalone = true
 	cfg.Tap.Devices = []string{"phone"}
@@ -188,7 +188,7 @@ func TestSupervisedServiceInstallUninstallLinux(t *testing.T) {
 			// The desk daemon's environment capture, plus the agent CLIs and
 			// tailscale on PATH.
 			wantEnv := []string{
-				"BEADS_DIR=" + cfg.BeadsDir,
+				"BEADS_DIR=" + cfg.TasksDir,
 				"PATH=" + strings.Join([]string{filepath.Dir(bin), "/opt/pi/bin", "/opt/claude/bin", "/opt/ts/bin", "/usr/local/bin", "/usr/bin", "/bin"}, ":"),
 			}
 			if !slices.Equal(drop["Environment"], wantEnv) {
@@ -349,7 +349,7 @@ func TestSupervisedServiceInstallUninstallDarwin(t *testing.T) {
 				t.Errorf("Label, RunAtLoad, ExitTimeOut = %v, %v, %v", plist["Label"], plist["RunAtLoad"], plist["ExitTimeOut"])
 			}
 			env, _ := plist["EnvironmentVariables"].(map[string]any)
-			if env["BEADS_DIR"] != cfg.BeadsDir || env["QUARTERMASTER_STATE_DIR"] != "/tmp/qm state" || !strings.Contains(fmt.Sprint(env["PATH"]), "/opt/claude/bin") {
+			if env["BEADS_DIR"] != cfg.TasksDir || env["QUARTERMASTER_STATE_DIR"] != "/tmp/qm state" || !strings.Contains(fmt.Sprint(env["PATH"]), "/opt/claude/bin") {
 				t.Errorf("EnvironmentVariables = %v", env)
 			}
 			if _, marked := env[tapSupervisedEnv]; marked != (tc.svc.cmd == "tap") {

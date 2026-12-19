@@ -12,8 +12,8 @@ import (
 
 var t0 = time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
 
-func bead(status string) Bead {
-	return Bead{ID: "backend-ab12", Title: "Fix the thing", Status: status}
+func task(status string) Task {
+	return Task{ID: "backend-ab12", Title: "Fix the thing", Status: status}
 }
 func agent(status string, seq int64) *Agent {
 	return &Agent{Name: "backend-ab12", Kind: "claude", Status: status, PaneID: "w1:p1", Seq: seq}
@@ -25,8 +25,8 @@ func openPR(failing ...string) *PR {
 	}
 	return pr
 }
-func thread(b Bead, a *Agent, pr *PR) Thread {
-	t := Thread{Bead: b, Agent: a, PR: pr}
+func thread(b Task, a *Agent, pr *PR) Thread {
+	t := Thread{Task: b, Agent: a, PR: pr}
 	if pr != nil {
 		t.Checks = summarizeChecks(pr.Checks)
 	}
@@ -39,16 +39,16 @@ func TestClassifyPrecedence(t *testing.T) {
 		th   Thread
 		want Group
 	}{
-		{"needs_me beats a failing PR", thread(bead(StatusNeedsMe), agent("idle", 1), openPR("build")), GroupNeedsYou},
-		{"blocked agent needs you", thread(bead(StatusInProgress), agent("blocked", 1), nil), GroupNeedsYou},
-		{"merged beats review", thread(bead(StatusInProgress), agent("idle", 1), &PR{Number: 7, State: "MERGED"}), GroupMerged},
-		{"failing checks while working", thread(bead(StatusInProgress), agent("working", 1), openPR("build")), GroupFailing},
-		{"working with green PR", thread(bead(StatusInProgress), agent("working", 1), openPR()), GroupWorking},
-		{"idle with open PR is review", thread(bead(StatusInProgress), agent("done", 1), openPR()), GroupReview},
-		{"dependency blocked", thread(bead(StatusBlocked), nil, nil), GroupBlocked},
-		{"idle without PR", thread(bead(StatusInProgress), agent("idle", 1), nil), GroupIdle},
-		{"unknown agent state is idle, not missing", thread(bead(StatusInProgress), agent("unknown", 1), nil), GroupIdle},
-		{"claimed but nobody on it", thread(bead(StatusInProgress), nil, nil), GroupNoAgent},
+		{"needs_me beats a failing PR", thread(task(StatusNeedsMe), agent("idle", 1), openPR("build")), GroupNeedsYou},
+		{"blocked agent needs you", thread(task(StatusInProgress), agent("blocked", 1), nil), GroupNeedsYou},
+		{"merged beats review", thread(task(StatusInProgress), agent("idle", 1), &PR{Number: 7, State: "MERGED"}), GroupMerged},
+		{"failing checks while working", thread(task(StatusInProgress), agent("working", 1), openPR("build")), GroupFailing},
+		{"working with green PR", thread(task(StatusInProgress), agent("working", 1), openPR()), GroupWorking},
+		{"idle with open PR is review", thread(task(StatusInProgress), agent("done", 1), openPR()), GroupReview},
+		{"dependency blocked", thread(task(StatusBlocked), nil, nil), GroupBlocked},
+		{"idle without PR", thread(task(StatusInProgress), agent("idle", 1), nil), GroupIdle},
+		{"unknown agent state is idle, not missing", thread(task(StatusInProgress), agent("unknown", 1), nil), GroupIdle},
+		{"claimed but nobody on it", thread(task(StatusInProgress), nil, nil), GroupNoAgent},
 	}
 	for _, c := range cases {
 		if got := classify(c.th); got != c.want {
@@ -58,25 +58,25 @@ func TestClassifyPrecedence(t *testing.T) {
 }
 
 func TestStateLine(t *testing.T) {
-	if got := stateLine(thread(bead(StatusInProgress), agent("working", 1), openPR("lint", "build"))); got != "checks failing · PR #7 (build, lint)" {
+	if got := stateLine(thread(task(StatusInProgress), agent("working", 1), openPR("lint", "build"))); got != "checks failing · PR #7 (build, lint)" {
 		t.Errorf("got %q", got)
 	}
 	pr := openPR()
 	pr.ReviewDecision = "CHANGES_REQUESTED"
-	if got := stateLine(thread(bead(StatusInProgress), agent("idle", 1), pr)); got != "review · PR #7 changes requested" {
+	if got := stateLine(thread(task(StatusInProgress), agent("idle", 1), pr)); got != "review · PR #7 changes requested" {
 		t.Errorf("got %q", got)
 	}
 }
 
 func TestFirstSightIsNotAChange(t *testing.T) {
-	o := transition(thread(bead(StatusNeedsMe), agent("idle", 1), openPR("build")), Snapshot{}, true, t0)
+	o := transition(thread(task(StatusNeedsMe), agent("idle", 1), openPR("build")), Snapshot{}, true, t0)
 	if len(o.Events) != 0 || len(o.Prompts) != 0 || o.Notify {
 		t.Fatalf("first sight produced %+v", o)
 	}
 }
 
 func TestFailingChecksPromptOncePerSet(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("idle", 1), openPR("build"))
+	th := thread(task(StatusInProgress), agent("idle", 1), openPR("build"))
 	prev := Snapshot{Group: GroupReview, PRNumber: 7, PRState: "OPEN"}
 	o := transition(th, prev, false, t0)
 	if len(o.Prompts) != 1 || !strings.Contains(o.Prompts[0], "build") {
@@ -86,14 +86,14 @@ func TestFailingChecksPromptOncePerSet(t *testing.T) {
 	if o := transition(th, prev, false, t0.Add(time.Minute)); len(o.Prompts) != 0 {
 		t.Fatalf("same failing set re-prompted: %+v", o.Prompts)
 	}
-	th2 := thread(bead(StatusInProgress), agent("idle", 1), openPR("build", "test"))
+	th2 := thread(task(StatusInProgress), agent("idle", 1), openPR("build", "test"))
 	if o := transition(th2, prev, false, t0.Add(2*time.Minute)); len(o.Prompts) != 1 {
 		t.Fatalf("a new failure should prompt again: %+v", o.Prompts)
 	}
 }
 
 func TestNewReviewPromptsOnlyOnSamePR(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("idle", 1), openPR())
+	th := thread(task(StatusInProgress), agent("idle", 1), openPR())
 	th.Reviews = 2
 	if o := transition(th, Snapshot{PRNumber: 0, Reviews: 0}, false, t0); len(o.Prompts) != 0 {
 		t.Fatalf("reviews on a newly found PR are not new: %+v", o.Prompts)
@@ -104,7 +104,7 @@ func TestNewReviewPromptsOnlyOnSamePR(t *testing.T) {
 }
 
 func TestMergedAsksWorkerToClose(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("idle", 1), &PR{Number: 7, State: "MERGED"})
+	th := thread(task(StatusInProgress), agent("idle", 1), &PR{Number: 7, State: "MERGED"})
 	o := transition(th, Snapshot{PRNumber: 7, PRState: "OPEN"}, false, t0)
 	if !o.Notify || len(o.Prompts) != 1 || !strings.Contains(o.Prompts[0], "quartermaster close backend-ab12") {
 		t.Fatalf("got %+v", o)
@@ -115,7 +115,7 @@ func TestMergedAsksWorkerToClose(t *testing.T) {
 }
 
 func TestNeedsYouNotifiesOnEntryOnly(t *testing.T) {
-	th := thread(bead(StatusNeedsMe), agent("idle", 1), nil)
+	th := thread(task(StatusNeedsMe), agent("idle", 1), nil)
 	if o := transition(th, Snapshot{Group: GroupWorking, AgentStatus: "working"}, false, t0); !o.Notify {
 		t.Fatal("entering needs you should notify")
 	}
@@ -125,7 +125,7 @@ func TestNeedsYouNotifiesOnEntryOnly(t *testing.T) {
 }
 
 func TestFinishedEvenWhenTheTurnFitBetweenTicks(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("done", 9), nil)
+	th := thread(task(StatusInProgress), agent("done", 9), nil)
 	o := transition(th, Snapshot{Group: GroupIdle, AgentStatus: "idle", AgentSeq: 5}, false, t0)
 	if len(o.Events) != 1 || o.Events[0].Kind != EventFinished {
 		t.Fatalf("want a finished event, got %+v", o.Events)
@@ -136,7 +136,7 @@ func TestFinishedEvenWhenTheTurnFitBetweenTicks(t *testing.T) {
 }
 
 func TestReadySinceTracksUntouchedIdle(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("idle", 5), nil)
+	th := thread(task(StatusInProgress), agent("idle", 5), nil)
 	s1 := snapshot(th, Snapshot{AgentStatus: "working", AgentSeq: 4}, t0)
 	if !s1.ReadySince.Equal(t0) {
 		t.Fatalf("becoming idle starts the clock: %v", s1.ReadySince)
@@ -151,17 +151,17 @@ func TestReadySinceTracksUntouchedIdle(t *testing.T) {
 	if !deliverable(s2, t0.Add(61*time.Second), time.Minute) {
 		t.Fatal("not deliverable after the idle window")
 	}
-	touched := thread(bead(StatusInProgress), agent("idle", 6), nil)
+	touched := thread(task(StatusInProgress), agent("idle", 6), nil)
 	if s3 := snapshot(touched, s2, t0.Add(90*time.Second)); !s3.ReadySince.Equal(t0.Add(90 * time.Second)) {
 		t.Fatalf("a state change (user typing, new turn) restarts the clock: %v", s3.ReadySince)
 	}
-	if s4 := snapshot(thread(bead(StatusInProgress), agent("working", 7), nil), s2, t0); !s4.ReadySince.IsZero() {
+	if s4 := snapshot(thread(task(StatusInProgress), agent("working", 7), nil), s2, t0); !s4.ReadySince.IsZero() {
 		t.Fatal("a working agent is never ready")
 	}
 }
 
 func TestBranchFor(t *testing.T) {
-	cases := map[string]Bead{
+	cases := map[string]Task{
 		"tj/backend-ab12-fix-the-thing":           {ID: "backend-ab12", Title: "Fix the thing"},
 		"tj/backend-qw12-3-raise-the-worker-pool": {ID: "backend-qw12.3", Title: "Raise the worker pool timeout on every node"},
 		"tj/backend-zz99":                         {ID: "backend-zz99", Title: "!!!"},
@@ -173,22 +173,22 @@ func TestBranchFor(t *testing.T) {
 	}
 }
 
-func TestPRForBead(t *testing.T) {
-	b := Bead{ID: "backend-ab12", Notes: "PR: https://github.com/acme/app/pull/1\nlater PR https://github.com/acme/infra/pull/2"}
+func TestPRForTask(t *testing.T) {
+	b := Task{ID: "backend-ab12", Notes: "PR: https://github.com/acme/app/pull/1\nlater PR https://github.com/acme/infra/pull/2"}
 	mine := []PR{{Number: 9, Head: "tj/backend-ab12x-other"}, {Number: 3, Head: "tj/backend-ab12-fix"}}
-	if pr, _, ok := prForBead(b, "tj/", mine, nil, nil); !ok || pr.Number != 3 {
+	if pr, _, ok := prForTask(b, "tj/", mine, nil, nil); !ok || pr.Number != 3 {
 		t.Fatalf("own branch should win and not match a longer id: %+v", pr)
 	}
 	byURL := map[string]PR{
 		"https://github.com/acme/app/pull/1":   {Number: 1},
 		"https://github.com/acme/infra/pull/2": {Number: 2},
 	}
-	if pr, _, ok := prForBead(b, "tj/", nil, byURL, nil); !ok || pr.Number != 2 {
+	if pr, _, ok := prForTask(b, "tj/", nil, byURL, nil); !ok || pr.Number != 2 {
 		t.Fatalf("latest noted PR should win: %+v", pr)
 	}
 }
 
-func TestPRForBeadSkipsChildBranches(t *testing.T) {
+func TestPRForTaskSkipsChildBranches(t *testing.T) {
 	mine := []PR{
 		{Number: 2, Head: "tj/backend-qkvu-2-inf-1247-radar-rules"},
 		{Number: 10, Head: "tj/backend-qkvu-10-follow-up"},
@@ -208,45 +208,45 @@ func TestPRForBeadSkipsChildBranches(t *testing.T) {
 		{"backend-cw9f.7.1", "nested", 71},
 	}
 	for _, c := range cases {
-		pr, _, ok := prForBead(Bead{ID: c.id, Title: c.title}, "tj/", mine, nil, nil)
+		pr, _, ok := prForTask(Task{ID: c.id, Title: c.title}, "tj/", mine, nil, nil)
 		if !ok || pr.Number != c.want {
 			t.Errorf("%s: got #%d (%v), want #%d", c.id, pr.Number, ok, c.want)
 		}
 	}
 	// A parent with no PR of its own matches none of its children's.
-	if pr, _, ok := prForBead(Bead{ID: "backend-qkvu"}, "tj/", mine[:2], nil, nil); ok {
+	if pr, _, ok := prForTask(Task{ID: "backend-qkvu"}, "tj/", mine[:2], nil, nil); ok {
 		t.Errorf("parent matched child PR #%d", pr.Number)
 	}
-	// The exact branch quartermaster names for a bead counts even when its slug
+	// The exact branch quartermaster names for a task counts even when its slug
 	// starts with digits.
-	b := Bead{ID: "backend-qkvu", Title: "2 things"}
-	if pr, _, ok := prForBead(b, "tj/", []PR{{Number: 5, Head: "tj/backend-qkvu-2-things"}}, nil, nil); !ok || pr.Number != 5 {
+	b := Task{ID: "backend-qkvu", Title: "2 things"}
+	if pr, _, ok := prForTask(b, "tj/", []PR{{Number: 5, Head: "tj/backend-qkvu-2-things"}}, nil, nil); !ok || pr.Number != 5 {
 		t.Errorf("exact branch: got #%d (%v)", pr.Number, ok)
 	}
 }
 
-func TestPRForBeadLeavesAnotherBeadsBranch(t *testing.T) {
-	owner := Bead{ID: "backend-qkvu"}
-	linker := Bead{ID: "backend-72s4", Notes: "see https://github.com/o/backend/pull/14776"}
+func TestPRForTaskLeavesAnotherTasksBranch(t *testing.T) {
+	owner := Task{ID: "backend-qkvu"}
+	linker := Task{ID: "backend-72s4", Notes: "see https://github.com/o/backend/pull/14776"}
 	byURL := map[string]PR{"https://github.com/o/backend/pull/14776": {Number: 14776, State: "OPEN", Head: "tj/backend-qkvu-radar"}}
 	ownedBy := func(id string) func(PR) string { return func(PR) string { return id } }
-	if pr, _, ok := prForBead(linker, "tj/", nil, byURL, ownedBy(owner.ID)); ok {
-		t.Errorf("72s4 took #%d from the bead whose branch it is on", pr.Number)
+	if pr, _, ok := prForTask(linker, "tj/", nil, byURL, ownedBy(owner.ID)); ok {
+		t.Errorf("72s4 took #%d from the task whose branch it is on", pr.Number)
 	}
 	// With no other owner (inactive, or the PR is in another repo), the link stands.
-	if _, _, ok := prForBead(linker, "tj/", nil, byURL, ownedBy("")); !ok {
+	if _, _, ok := prForTask(linker, "tj/", nil, byURL, ownedBy("")); !ok {
 		t.Error("noted PR nobody else owns should still count")
 	}
 }
 
-func TestPRForBeadPrefersOpenThenLatestMerge(t *testing.T) {
-	b := Bead{ID: "backend-wlri", Notes: "PR: https://github.com/o/a/pull/273\nPR: https://github.com/o/b/pull/151"}
+func TestPRForTaskPrefersOpenThenLatestMerge(t *testing.T) {
+	b := Task{ID: "backend-wlri", Notes: "PR: https://github.com/o/a/pull/273\nPR: https://github.com/o/b/pull/151"}
 	at := func(h int) time.Time { return t0.Add(time.Duration(h) * time.Hour) }
 	byURL := map[string]PR{
 		"https://github.com/o/a/pull/273": {Number: 273, URL: "https://github.com/o/a/pull/273", State: "OPEN"},
 		"https://github.com/o/b/pull/151": {Number: 151, URL: "https://github.com/o/b/pull/151", State: "MERGED", MergedAt: at(1)},
 	}
-	pr, merged, _ := prForBead(b, "tj/", nil, byURL, nil)
+	pr, merged, _ := prForTask(b, "tj/", nil, byURL, nil)
 	if pr.Number != 273 {
 		t.Fatalf("open PR should win over the later-noted merged one, got #%d", pr.Number)
 	}
@@ -254,11 +254,11 @@ func TestPRForBeadPrefersOpenThenLatestMerge(t *testing.T) {
 		t.Fatalf("merged = %+v, want #151", merged)
 	}
 	byURL["https://github.com/o/a/pull/273"] = PR{Number: 273, State: "MERGED", MergedAt: at(2)}
-	if pr, _, _ := prForBead(b, "tj/", nil, byURL, nil); pr.Number != 273 {
+	if pr, _, _ := prForTask(b, "tj/", nil, byURL, nil); pr.Number != 273 {
 		t.Fatalf("last merge should win, got #%d", pr.Number)
 	}
 	byURL["https://github.com/o/b/pull/151"] = PR{Number: 151, State: "CLOSED"}
-	if pr, _, _ := prForBead(b, "tj/", nil, byURL, nil); pr.Number != 273 {
+	if pr, _, _ := prForTask(b, "tj/", nil, byURL, nil); pr.Number != 273 {
 		t.Fatalf("merged should win over closed, got #%d", pr.Number)
 	}
 }
@@ -266,15 +266,15 @@ func TestPRForBeadPrefersOpenThenLatestMerge(t *testing.T) {
 func TestMergedOncePerPR(t *testing.T) {
 	a := &PR{Number: 151, URL: "https://github.com/o/b/pull/151", State: "MERGED"}
 	b := &PR{Number: 273, URL: "https://github.com/o/a/pull/273", State: "OPEN"}
-	prev := snapshot(thread(bead(StatusInProgress), agent("idle", 1), a), Snapshot{PRNumber: 151, PRState: "OPEN"}, t0)
+	prev := snapshot(thread(task(StatusInProgress), agent("idle", 1), a), Snapshot{PRNumber: 151, PRState: "OPEN"}, t0)
 	// The pick moves to the open PR and back: the first merge is not news.
-	prev = snapshot(thread(bead(StatusInProgress), agent("idle", 1), b), prev, t0)
-	th := thread(bead(StatusInProgress), agent("idle", 1), a)
+	prev = snapshot(thread(task(StatusInProgress), agent("idle", 1), b), prev, t0)
+	th := thread(task(StatusInProgress), agent("idle", 1), a)
 	if o := transition(th, prev, false, t0); len(o.Events) != 0 || len(o.Prompts) != 0 {
 		t.Fatalf("#151 merge re-announced: %+v", o)
 	}
 	b.State = "MERGED"
-	th = thread(bead(StatusInProgress), agent("idle", 1), b)
+	th = thread(task(StatusInProgress), agent("idle", 1), b)
 	if o := transition(th, prev, false, t0); len(o.Prompts) != 1 || !strings.Contains(o.Prompts[0], "PR #273 merged") {
 		t.Fatalf("#273 merge not announced: %+v", o)
 	}
@@ -283,10 +283,10 @@ func TestMergedOncePerPR(t *testing.T) {
 func TestMergedBehindAnotherOpenPR(t *testing.T) {
 	a := PR{Number: 1, URL: "https://github.com/o/a/pull/1", State: "OPEN"}
 	b := PR{Number: 2, URL: "https://github.com/o/a/pull/2", State: "OPEN"}
-	prev := snapshot(thread(bead(StatusInProgress), agent("idle", 1), &a), Snapshot{}, t0)
+	prev := snapshot(thread(task(StatusInProgress), agent("idle", 1), &a), Snapshot{}, t0)
 	// #1 merges, but #2 is still open and becomes the pick.
 	a.State = "MERGED"
-	th := thread(bead(StatusInProgress), agent("idle", 1), &b)
+	th := thread(task(StatusInProgress), agent("idle", 1), &b)
 	th.Merged = []PR{a}
 	o := transition(th, prev, false, t0)
 	if len(o.Events) != 1 || o.Events[0].Summary != "PR #1 merged" {
@@ -298,7 +298,7 @@ func TestMergedBehindAnotherOpenPR(t *testing.T) {
 	prev = snapshot(th, prev, t0)
 	// #2 merges later and wins the pick; #1 is not announced again.
 	b.State = "MERGED"
-	th = thread(bead(StatusInProgress), agent("idle", 1), &b)
+	th = thread(task(StatusInProgress), agent("idle", 1), &b)
 	th.Merged = []PR{a, b}
 	o = transition(th, prev, false, t0)
 	if len(o.Events) != 1 || o.Events[0].Summary != "PR #2 merged" || len(o.Prompts) != 1 || !strings.Contains(o.Prompts[0], "quartermaster close") {
@@ -308,8 +308,8 @@ func TestMergedBehindAnotherOpenPR(t *testing.T) {
 
 func TestMergedLegacySnapshotByNumberOnlyOnce(t *testing.T) {
 	// After the upgrade pass, a same-numbered PR from another repo is news.
-	prev := snapshot(thread(bead(StatusInProgress), agent("idle", 1), &PR{Number: 42, URL: "https://github.com/o/a/pull/42", State: "MERGED"}), Snapshot{PRNumber: 42, PRState: "MERGED"}, t0)
-	th := thread(bead(StatusInProgress), agent("idle", 1), &PR{Number: 42, URL: "https://github.com/o/b/pull/42", State: "MERGED"})
+	prev := snapshot(thread(task(StatusInProgress), agent("idle", 1), &PR{Number: 42, URL: "https://github.com/o/a/pull/42", State: "MERGED"}), Snapshot{PRNumber: 42, PRState: "MERGED"}, t0)
+	th := thread(task(StatusInProgress), agent("idle", 1), &PR{Number: 42, URL: "https://github.com/o/b/pull/42", State: "MERGED"})
 	if o := transition(th, prev, false, t0); len(o.Events) != 1 {
 		t.Fatalf("o/b#42 merge suppressed by o/a#42: %+v", o)
 	}
@@ -336,7 +336,7 @@ func TestInterspersedFlags(t *testing.T) {
 	if err != nil || !slices.Equal(pos, []string{"backend-ab12"}) || *kind != "codex" {
 		t.Fatalf("pos=%v kind=%q err=%v", pos, *kind, err)
 	}
-	// A bool flag after the bead id, as in resolve <bead> --force.
+	// A bool flag after the task id, as in resolve <task> --force.
 	force := fs.Bool("force", false, "")
 	pos, err = interspersed(fs, []string{"backend-ab12", "--force"})
 	if err != nil || !slices.Equal(pos, []string{"backend-ab12"}) || !*force {
@@ -380,7 +380,7 @@ func deployRun(status, conclusion string) Run {
 }
 
 func runThread(r Run) Thread {
-	th := thread(bead(StatusInProgress), agent("idle", 1), &PR{Number: 7, State: "MERGED"})
+	th := thread(task(StatusInProgress), agent("idle", 1), &PR{Number: 7, State: "MERGED"})
 	th.Runs = []Run{r}
 	return th
 }
@@ -433,14 +433,14 @@ func TestStateLineShowsRunningWorkflow(t *testing.T) {
 }
 
 func TestRollingOutAfterMerge(t *testing.T) {
-	b := bead(StatusInProgress)
+	b := task(StatusInProgress)
 	b.Labels = []string{LabelRollingOut}
 	th := thread(b, agent("idle", 1), &PR{Number: 7, State: "MERGED"})
 	if got := classify(th); got != GroupRollingOut {
 		t.Fatalf("got %s, want %s", got, GroupRollingOut)
 	}
 	if got := classify(thread(b, agent("idle", 1), openPR())); got != GroupReview {
-		t.Fatalf("an unmerged rolling-out bead is still in review, got %s", got)
+		t.Fatalf("an unmerged rolling-out task is still in review, got %s", got)
 	}
 	if !(GroupReview < GroupRollingOut && GroupRollingOut < GroupFailing) {
 		t.Fatal("rolling out sorts right after review")
@@ -458,7 +458,7 @@ func TestRollingOutAfterMerge(t *testing.T) {
 
 func TestBotAndHumanReviews(t *testing.T) {
 	prev := Snapshot{PRNumber: 7, PRState: "OPEN", Reviews: 1, BotReviews: 1, ReviewsSplit: true}
-	bot := thread(bead(StatusInProgress), agent("idle", 1), openPR())
+	bot := thread(task(StatusInProgress), agent("idle", 1), openPR())
 	bot.Reviews, bot.BotReviews = 1, []string{"chatgpt-codex-connector", "coderabbitai"}
 	o := transition(bot, prev, false, t0)
 	if o.Notify || len(o.Events) != 1 || o.Events[0].Summary != "PR #7 has a new review from coderabbitai" {
@@ -467,7 +467,7 @@ func TestBotAndHumanReviews(t *testing.T) {
 	if len(o.Prompts) != 1 || !strings.Contains(o.Prompts[0], "new review from coderabbitai") {
 		t.Fatalf("got prompts %q", o.Prompts)
 	}
-	human := thread(bead(StatusInProgress), agent("idle", 1), openPR())
+	human := thread(task(StatusInProgress), agent("idle", 1), openPR())
 	human.Reviews, human.BotReviews = 2, []string{"chatgpt-codex-connector"}
 	o = transition(human, prev, false, t0)
 	if !o.Notify || len(o.Events) != 1 || o.Events[0].Summary != "PR #7 has new human review feedback" {
@@ -495,7 +495,7 @@ func TestBotReviewsSplitFromHumans(t *testing.T) {
 func TestFirstPassAfterUpgradeOnlySetsReviewBaseline(t *testing.T) {
 	// Before bots were told apart, 2 humans + 1 bot were saved as Reviews=3.
 	// Now there are 3 humans and 1 bot: nothing is attributed on this pass.
-	th := thread(bead(StatusInProgress), agent("idle", 1), openPR())
+	th := thread(task(StatusInProgress), agent("idle", 1), openPR())
 	th.Reviews, th.BotReviews = 3, []string{"codex-connector"}
 	legacy := Snapshot{PRNumber: 7, PRState: "OPEN", Reviews: 3}
 	if o := transition(th, legacy, false, t0); len(o.Prompts) != 0 || o.Notify {
@@ -515,9 +515,9 @@ func TestCoordinatorSortsFirstAndSummarises(t *testing.T) {
 		}
 	}
 	threads := []Thread{
-		thread(bead(StatusNeedsMe), agent("idle", 1), nil),
-		thread(bead(StatusNeedsMe), agent("idle", 1), nil),
-		thread(bead(StatusInProgress), agent("working", 1), nil),
+		thread(task(StatusNeedsMe), agent("idle", 1), nil),
+		thread(task(StatusNeedsMe), agent("idle", 1), nil),
+		thread(task(StatusInProgress), agent("working", 1), nil),
 	}
 	if got := coordinatorLine(threads, 3); got != "coordinator · 2 need you · 1 working · 3 inbox" {
 		t.Fatalf("got %q", got)
@@ -598,7 +598,7 @@ func TestReadyToMergeClassifiesAboveOptionalFailures(t *testing.T) {
 	pr := readyPR()
 	pr.MergeState = "UNSTABLE"
 	pr.Checks = append(pr.Checks, Check{Name: "lint", Status: "COMPLETED", Conclusion: "FAILURE"})
-	th := thread(bead(StatusInProgress), agent("idle", 1), pr)
+	th := thread(task(StatusInProgress), agent("idle", 1), pr)
 	if g := classify(th); g != GroupReady {
 		t.Fatalf("got %s, want %s", g, GroupReady)
 	}
@@ -614,7 +614,7 @@ func TestApprovedButBlocked(t *testing.T) {
 	pr.Number = 14388
 	pr.Reviews = []Review{approvalOf("903ed41", time.Date(2026, 9, 23, 4, 50, 32, 0, time.UTC))}
 	pr.Gate = &MergeGate{Head: "aaa", OpenThreads: 3, At: time.Date(2026, 10, 1, 20, 0, 0, 0, time.UTC), Author: "owner", Viewer: "owner", Reviews: pr.Reviews}
-	th := thread(bead(StatusInProgress), agent("idle", 1), pr)
+	th := thread(task(StatusInProgress), agent("idle", 1), pr)
 	if g := classify(th); g == GroupReady {
 		t.Fatalf("classified %s", g)
 	}
@@ -670,7 +670,7 @@ func TestApplyGatesDropsCachedApproval(t *testing.T) {
 }
 
 func TestReadyToMergeOncePerHead(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("idle", 1), readyPR())
+	th := thread(task(StatusInProgress), agent("idle", 1), readyPR())
 	prev := Snapshot{Group: GroupReview, PRNumber: 7, PRState: "OPEN", ReviewsSplit: true}
 	o := transition(th, prev, false, t0)
 	if len(o.Events) != 1 || o.Events[0].Kind != EventReady || !o.Notify {
@@ -686,7 +686,7 @@ func TestReadyToMergeOncePerHead(t *testing.T) {
 	// Losing readiness and getting it back on the same head stays quiet.
 	blocked := readyPR()
 	blocked.MergeState = "BLOCKED"
-	prev = snapshot(thread(bead(StatusInProgress), agent("idle", 1), blocked), prev, t0.Add(2*time.Minute))
+	prev = snapshot(thread(task(StatusInProgress), agent("idle", 1), blocked), prev, t0.Add(2*time.Minute))
 	if o := transition(th, prev, false, t0.Add(3*time.Minute)); len(o.Events) != 0 {
 		t.Fatalf("same head re-announced after a blip: %+v", o)
 	}
@@ -694,14 +694,14 @@ func TestReadyToMergeOncePerHead(t *testing.T) {
 	pushed.HeadSHA, pushed.Gate.Head = "bbb", "bbb"
 	pushed.Reviews = []Review{approvalOf("bbb", t0)}
 	pushed.Gate.Reviews = pushed.Reviews
-	if o := transition(thread(bead(StatusInProgress), agent("idle", 1), pushed), prev, false, t0.Add(4*time.Minute)); len(o.Events) != 1 || o.Events[0].Kind != EventReady {
+	if o := transition(thread(task(StatusInProgress), agent("idle", 1), pushed), prev, false, t0.Add(4*time.Minute)); len(o.Events) != 1 || o.Events[0].Kind != EventReady {
 		t.Fatalf("a new head ready to merge should announce again: %+v", o)
 	}
 }
 
 func TestReadyToMergeWaitsForTheNeedsMeAnswer(t *testing.T) {
 	// The worker left auto-merge off and asked TJ: ready isn't news yet.
-	held := thread(bead(StatusNeedsMe), agent("idle", 1), readyPR())
+	held := thread(task(StatusNeedsMe), agent("idle", 1), readyPR())
 	prev := Snapshot{Group: GroupNeedsYou, AgentStatus: "idle", AgentSeq: 1, PRNumber: 7, PRState: "OPEN", ReviewsSplit: true, NeedsMe: true}
 	o := transition(held, prev, false, t0)
 	for _, e := range o.Events {
@@ -717,7 +717,7 @@ func TestReadyToMergeWaitsForTheNeedsMeAnswer(t *testing.T) {
 		t.Fatalf("recorded ReadyKey %q while needs_me", prev.ReadyKey)
 	}
 	// Once answered, the same head is announced.
-	answered := thread(bead(StatusInProgress), agent("idle", 2), readyPR())
+	answered := thread(task(StatusInProgress), agent("idle", 2), readyPR())
 	o = transition(answered, prev, false, t0.Add(time.Minute))
 	if !slices.ContainsFunc(o.Events, func(e Event) bool { return e.Kind == EventReady }) || len(o.Prompts) != 1 {
 		t.Fatalf("want ready_to_merge and its prompt once answered, got %+v", o)
@@ -725,7 +725,7 @@ func TestReadyToMergeWaitsForTheNeedsMeAnswer(t *testing.T) {
 }
 
 func TestReadyToMergeFirstSightIsBaseline(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("idle", 1), readyPR())
+	th := thread(task(StatusInProgress), agent("idle", 1), readyPR())
 	if o := transition(th, Snapshot{}, true, t0); len(o.Events) != 0 {
 		t.Fatalf("first sight produced %+v", o)
 	}
@@ -735,16 +735,16 @@ func TestReadyToMergeFirstSightIsBaseline(t *testing.T) {
 }
 
 func TestReadyToMergeReplacementPRSameHead(t *testing.T) {
-	prev := snapshot(thread(bead(StatusInProgress), agent("idle", 1), readyPR()), Snapshot{}, t0)
+	prev := snapshot(thread(task(StatusInProgress), agent("idle", 1), readyPR()), Snapshot{}, t0)
 	pr := readyPR()
 	pr.Number = 8
-	if o := transition(thread(bead(StatusInProgress), agent("idle", 1), pr), prev, false, t0.Add(time.Minute)); len(o.Events) != 1 || o.Events[0].Kind != EventReady {
+	if o := transition(thread(task(StatusInProgress), agent("idle", 1), pr), prev, false, t0.Add(time.Minute)); len(o.Events) != 1 || o.Events[0].Kind != EventReady {
 		t.Fatalf("a replacement PR on the same head should announce: %+v", o)
 	}
 }
 
 func TestQueuedReadyPromptDroppedWhenHeadMoves(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("working", 1), readyPR())
+	th := thread(task(StatusInProgress), agent("working", 1), readyPR())
 	prev := Snapshot{Group: GroupWorking, AgentStatus: "working", PRNumber: 7, PRState: "OPEN", ReviewsSplit: true}
 	o := transition(th, prev, false, t0)
 	prev = snapshot(th, prev, t0)
@@ -757,7 +757,7 @@ func TestQueuedReadyPromptDroppedWhenHeadMoves(t *testing.T) {
 	pushed.Checks = append(pushed.Checks, Check{Name: "e2e", Status: "IN_PROGRESS"})
 	// One queued by the kelpie ticker, before the rename, is dropped too.
 	prev.Pending = append(prev.Pending, strings.Replace(o.Prompts[0], "[quartermaster:", "[kelpie:", 1), "other prompt")
-	s := snapshot(thread(bead(StatusInProgress), agent("working", 1), pushed), prev, t0.Add(2*time.Minute))
+	s := snapshot(thread(task(StatusInProgress), agent("working", 1), pushed), prev, t0.Add(2*time.Minute))
 	if !slices.Equal(s.Pending, []string{"other prompt"}) {
 		t.Fatalf("stale ready prompt kept: %+v", s.Pending)
 	}
@@ -765,8 +765,8 @@ func TestQueuedReadyPromptDroppedWhenHeadMoves(t *testing.T) {
 
 func TestNextRunsStopsFollowingFinishedRuns(t *testing.T) {
 	const base = "https://github.com/acme/app/actions/runs/"
-	b := Bead{ID: "backend-ab12", Notes: "deploy " + base + "1\ncanary " + base + "2\nretry " + base + "3"}
-	other := Bead{ID: "backend-cd34", Notes: "new " + base + "4"}
+	b := Task{ID: "backend-ab12", Notes: "deploy " + base + "1\ncanary " + base + "2\nretry " + base + "3"}
+	other := Task{ID: "backend-cd34", Notes: "new " + base + "4"}
 	prev := map[string][]Run{b.ID: {
 		{ID: 1, Status: "completed", Conclusion: "success", Workflow: "Deploy", Repo: "acme/app"},
 		{ID: 2, Status: "in_progress", Workflow: "Canary", Repo: "acme/app"},
@@ -783,7 +783,7 @@ func TestNextRunsStopsFollowingFinishedRuns(t *testing.T) {
 		}
 		return Run{}, fmt.Errorf("gh run view: exit status 1: HTTP 404: Not Found")
 	}
-	all := nextRuns(prev, []Bead{b, other}, view, func(string, ...any) {})
+	all := nextRuns(prev, []Task{b, other}, view, func(string, ...any) {})
 	got := append(all[b.ID], all[other.ID]...)
 	slices.Sort(viewed)
 	if !slices.Equal(viewed, []string{"2", "3", "4"}) {
@@ -801,7 +801,7 @@ func TestNextRunsStopsFollowingFinishedRuns(t *testing.T) {
 		t.Fatalf("gone runs keep what was known: %+v %+v", got[1], got[3])
 	}
 	viewed = nil
-	nextRuns(all, []Bead{b, other}, view, func(string, ...any) {})
+	nextRuns(all, []Task{b, other}, view, func(string, ...any) {})
 	if !slices.Equal(viewed, []string{"3"}) {
 		t.Fatalf("gone runs must not be polled again, viewed %v", viewed)
 	}
@@ -831,8 +831,8 @@ func TestParseLookupKeepsPartialAnswer(t *testing.T) {
 func TestNextNotedLooksUpOnlyWhatCanChange(t *testing.T) {
 	cfg := Config{Repo: "/src/app"}
 	const gh = "https://github.com/o/"
-	b := Bead{ID: "backend-ab12", Notes: "PR: " + gh + "app/pull/1\nPR: " + gh + "other/pull/2\nPR: " + gh + "other/pull/3\nagain " + gh + "other/pull/3"}
-	c := Bead{ID: "backend-cd34", Notes: "PR: " + gh + "other/pull/3\nPR: " + gh + "other/pull/4"}
+	b := Task{ID: "backend-ab12", Notes: "PR: " + gh + "app/pull/1\nPR: " + gh + "other/pull/2\nPR: " + gh + "other/pull/3\nagain " + gh + "other/pull/3"}
+	c := Task{ID: "backend-cd34", Notes: "PR: " + gh + "other/pull/3\nPR: " + gh + "other/pull/4"}
 	mine := map[string][]PR{"/src/app": {{URL: gh + "app/pull/1", State: "OPEN"}}}
 	inList := map[string]PR{gh + "app/pull/1": mine["/src/app"][0]}
 	prev := map[string]PR{
@@ -845,7 +845,7 @@ func TestNextNotedLooksUpOnlyWhatCanChange(t *testing.T) {
 		calls = append(calls, urls)
 		return map[string]PR{gh + "other/pull/3": {URL: gh + "other/pull/3", State: "OPEN"}}, nil
 	}
-	got := nextNoted(cfg, prev, []Bead{b, c}, mine, inList, lookup, func(string, ...any) {})
+	got := nextNoted(cfg, prev, []Task{b, c}, mine, inList, lookup, func(string, ...any) {})
 	if len(calls) != 1 || !slices.Equal(calls[0], []string{gh + "other/pull/3", gh + "other/pull/4"}) {
 		t.Fatalf("lookups %v; want one batch of the PRs not listed and not merged", calls)
 	}
@@ -856,19 +856,19 @@ func TestNextNotedLooksUpOnlyWhatCanChange(t *testing.T) {
 		t.Fatal("a PR the lookup no longer resolves must be dropped")
 	}
 	if _, ok := got[gh+"other/pull/9"]; ok || len(got) != 2 {
-		t.Fatalf("PRs no bead links any more must be dropped, got %+v", got)
+		t.Fatalf("PRs no task links any more must be dropped, got %+v", got)
 	}
 
 	// A failed lookup keeps what the last pass found.
 	failing := func([]string) (map[string]PR, error) { return nil, fmt.Errorf("rate limited") }
-	got = nextNoted(cfg, prev, []Bead{c}, mine, inList, failing, func(string, ...any) {})
+	got = nextNoted(cfg, prev, []Task{c}, mine, inList, failing, func(string, ...any) {})
 	if got[gh+"other/pull/4"].State != "OPEN" {
 		t.Fatalf("got %+v", got)
 	}
 
-	// A bead whose repo listing failed this pass looks nothing up.
+	// A task whose repo listing failed this pass looks nothing up.
 	calls = nil
-	nextNoted(cfg, prev, []Bead{b}, map[string][]PR{}, nil, lookup, func(string, ...any) {})
+	nextNoted(cfg, prev, []Task{b}, map[string][]PR{}, nil, lookup, func(string, ...any) {})
 	if len(calls) != 0 {
 		t.Fatalf("lookups %v", calls)
 	}

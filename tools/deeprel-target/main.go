@@ -61,7 +61,7 @@ func main() {
 		internalGuard = flag.Bool("internal-guard", false, "internal sandbox watchdog")
 		mode          = flag.String("mode", "fixed", "execution mode: buggy or fixed")
 		op            = flag.String("op", "", "scenario operation")
-		key           = flag.String("key", "", "operation key (bead id, request id, or input id)")
+		key           = flag.String("key", "", "operation key (task id, request id, or input id)")
 		value         = flag.String("value", "", "operation value (prompt text, decision, or payload)")
 		generation    = flag.Int64("generation", 0, "optional generation value")
 		pathFlag      = flag.String("path", "", "optional path argument")

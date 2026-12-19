@@ -13,13 +13,13 @@ import (
 // Decision locators let `quartermaster board --decision <dec-id>` open the
 // Decision Queue on one exact pending needs_me question. The locator is the
 // opaque legacy decision id GET /v1/decisions already reports
-// (legacyDecisionID over the installation lineage, the bead and the
+// (legacyDecisionID over the installation lineage, the task and the
 // question's hash), so it names a question without carrying its text,
 // options, class or any answer.
 //
 // It is navigation only. Holding a locator authorizes nothing: it moves the
 // queue cursor and nothing else. No option is picked, no text is filled in,
-// nothing is sent to a worker or written to the bead, and no tap link is
+// nothing is sent to a worker or written to the task, and no tap link is
 // minted or spent. Answering still takes the board's own keys and confirm
 // step, which answers the question as it reads then, exactly as without a
 // locator. This adds no HTTP route and no way to answer: the board is a
@@ -27,17 +27,17 @@ import (
 // other board answer.
 //
 // A locator that does not name exactly one live question refuses before the
-// board opens, and never falls back to the bead's current question: one that
+// board opens, and never falls back to the task's current question: one that
 // is unknown, answered, edited (its hash changed), waiting behind a RUN:
-// command, or on a bead whose worker is working again or also waits at an
+// command, or on a task whose worker is working again or also waits at an
 // approval prompt. Approval prompts themselves are not located; their hash
 // lives on the worker's screen.
 
 // decisionPin is the question a locator named when the board opened: the
-// bead, and the hash its notes had then.
+// task, and the hash its notes had then.
 type decisionPin struct {
 	locator string
-	bead    string
+	task    string
 	hash    string
 }
 
@@ -47,10 +47,10 @@ var errDecisionHeadless = errors.New("board --decision needs an interactive term
 // name, with the reason it cannot when r has one that is not open to answer.
 // ok is false and reason empty when r has no question at all.
 func locatableQuestion(r boardRow) (q NeedsMeQuestion, reason string, ok bool) {
-	if r.header != "" || r.bead.Status != StatusNeedsMe {
+	if r.header != "" || r.task.Status != StatusNeedsMe {
 		return NeedsMeQuestion{}, "", false
 	}
-	notes := r.bead.Notes
+	notes := r.task.Notes
 	q, ok = parseTappableNeedsMeQuestion(boardQuestionNotes(notes))
 	if !ok {
 		return NeedsMeQuestion{}, "", false
@@ -76,13 +76,13 @@ func resolveDecisionLocator(rows []boardRow, lineage, locator string) (decisionP
 		if !ok && reason == "" {
 			continue
 		}
-		if legacyDecisionID(lineage, "question", r.bead.ID, q.Hash) != locator {
+		if legacyDecisionID(lineage, "question", r.task.ID, q.Hash) != locator {
 			continue
 		}
 		if !ok {
-			return decisionPin{}, fmt.Errorf("decision %s on %s: %s; nothing opened", locator, r.bead.ID, reason)
+			return decisionPin{}, fmt.Errorf("decision %s on %s: %s; nothing opened", locator, r.task.ID, reason)
 		}
-		hits = append(hits, decisionPin{locator: locator, bead: r.bead.ID, hash: q.Hash})
+		hits = append(hits, decisionPin{locator: locator, task: r.task.ID, hash: q.Hash})
 	}
 	switch len(hits) {
 	case 0:
@@ -107,7 +107,7 @@ func liveDecisionBoard(cfg Config, h Herdr, locator string) (*board, error) {
 }
 
 // openDecisionBoard builds the board for `board --decision`. It checks the
-// locator and the terminal before reading anything, loads beads, agents and
+// locator and the terminal before reading anything, loads tasks, agents and
 // local state fresh (never the board cache), and returns the board on its
 // Decision Queue with the cursor on the located question, or an error and no
 // board.
@@ -122,9 +122,9 @@ func openDecisionBoard(cfg Config, env boardEnv, locator string, interactive boo
 	if err != nil {
 		return nil, fmt.Errorf("board --decision: installation lineage unavailable: %w; nothing opened", err)
 	}
-	beads, err := env.beads()
+	tasks, err := env.tasks()
 	if err != nil {
-		return nil, fmt.Errorf("board --decision: beads unavailable: %w; nothing opened", err)
+		return nil, fmt.Errorf("board --decision: tasks unavailable: %w; nothing opened", err)
 	}
 	// Without agents a worker already working again would look idle.
 	agents, err := env.agents()
@@ -137,8 +137,8 @@ func openDecisionBoard(cfg Config, env boardEnv, locator string, interactive boo
 		sn = env.snoozes()
 	}
 	at := now()
-	m := newBoard(cfg, env, boardData{Beads: beads, BeadsAt: at, Agents: agents, State: st, Inbox: inbox, Snooze: sn}, now)
-	m.agentsAt, m.localAt, m.beadsTried = at, at, at
+	m := newBoard(cfg, env, boardData{Tasks: tasks, TasksAt: at, Agents: agents, State: st, Inbox: inbox, Snooze: sn}, now)
+	m.agentsAt, m.localAt, m.tasksTried = at, at, at
 	pin, err := resolveDecisionLocator(m.all, lin, locator)
 	if err != nil {
 		return nil, err
@@ -157,27 +157,27 @@ func (m *board) focusDecision(pin decisionPin) error {
 	m.view = viewQueue
 	m.queueFilter = boardFilter{}
 	m.rebuildQueue()
-	idx := m.queueIndex(pin.bead)
+	idx := m.queueIndex(pin.task)
 	if idx < 0 && !m.queueShowSnoozed {
 		// A snoozed question is still the one the locator names.
 		m.queueShowSnoozed = true
 		m.rebuildQueue()
-		idx = m.queueIndex(pin.bead)
+		idx = m.queueIndex(pin.task)
 	}
 	if idx < 0 {
-		return fmt.Errorf("decision %s on %s is not in the Decision Queue; nothing opened", pin.locator, pin.bead)
+		return fmt.Errorf("decision %s on %s is not in the Decision Queue; nothing opened", pin.locator, pin.task)
 	}
 	m.queueCur = idx
 	m.queueScroll = min(m.queueScroll, idx)
 	p := pin
 	m.located = &p
-	m.status = fmt.Sprintf("%s → %s: located for review only; nothing is selected or sent", pin.locator, pin.bead)
+	m.status = fmt.Sprintf("%s → %s: located for review only; nothing is selected or sent", pin.locator, pin.task)
 	return nil
 }
 
 func (m *board) queueIndex(id string) int {
 	for i, it := range m.queue {
-		if it.row.bead.ID == id {
+		if it.row.task.ID == id {
 			return i
 		}
 	}
@@ -192,12 +192,12 @@ func (m *board) checkLocated() {
 	if p == nil {
 		return
 	}
-	if m.pendingAnswerFor(p.bead) != nil {
+	if m.pendingAnswerFor(p.task) != nil {
 		m.located = nil
 		return
 	}
 	for _, r := range m.all {
-		if r.header != "" || r.bead.ID != p.bead {
+		if r.header != "" || r.task.ID != p.task {
 			continue
 		}
 		if q, _, ok := locatableQuestion(r); ok && q.Hash == p.hash {
@@ -206,5 +206,5 @@ func (m *board) checkLocated() {
 		break
 	}
 	m.located = nil
-	m.status = fmt.Sprintf("%s changed or is no longer pending on %s; it is no longer located (nothing was selected or sent)", p.locator, p.bead)
+	m.status = fmt.Sprintf("%s changed or is no longer pending on %s; it is no longer located (nothing was selected or sent)", p.locator, p.task)
 }

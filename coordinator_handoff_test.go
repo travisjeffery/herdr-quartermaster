@@ -14,9 +14,9 @@ import (
 	"time"
 )
 
-// fakeHandoffStore is a scratch Beads database for handoff tests.
+// fakeHandoffStore is a scratch Tasks database for handoff tests.
 type fakeHandoffStore struct {
-	beads   map[string]*Bead
+	tasks   map[string]*Task
 	order   []string
 	creates int
 	updates int
@@ -24,44 +24,44 @@ type fakeHandoffStore struct {
 }
 
 func newFakeHandoffStore() *fakeHandoffStore {
-	return &fakeHandoffStore{beads: map[string]*Bead{}, notes: map[string][]string{}}
+	return &fakeHandoffStore{tasks: map[string]*Task{}, notes: map[string][]string{}}
 }
 
-func (f *fakeHandoffStore) add(b Bead) {
-	f.beads[b.ID] = &b
+func (f *fakeHandoffStore) add(b Task) {
+	f.tasks[b.ID] = &b
 	f.order = append(f.order, b.ID)
 }
 
 func (f *fakeHandoffStore) env(obs handoffObservation, now time.Time) coordinatorHandoffEnv {
 	return coordinatorHandoffEnv{
 		observe: func(time.Time) handoffObservation { return obs },
-		open: func() ([]Bead, error) {
-			var all []Bead
+		open: func() ([]Task, error) {
+			var all []Task
 			for _, id := range f.order {
-				all = append(all, *f.beads[id])
+				all = append(all, *f.tasks[id])
 			}
-			return newestHandoffBeads(all), nil
+			return newestHandoffTasks(all), nil
 		},
-		create: func(o BeadCreateOpts) (Bead, error) {
+		create: func(o TaskCreateOpts) (Task, error) {
 			f.creates++
-			b := Bead{ID: fmt.Sprintf("qm-h%d", f.creates), Title: o.Title, Description: o.Description,
+			b := Task{ID: fmt.Sprintf("qm-h%d", f.creates), Title: o.Title, Description: o.Description,
 				Status: StatusOpen, Priority: o.Priority, Type: o.Type, Labels: o.Labels, CreatedAt: now, UpdatedAt: now}
 			f.add(b)
 			return b, nil
 		},
 		update: func(id, title, desc string) error {
-			b, ok := f.beads[id]
+			b, ok := f.tasks[id]
 			if !ok {
-				return errBeadNotFound
+				return errTaskNotFound
 			}
 			f.updates++
 			b.Title, b.Description, b.UpdatedAt = title, desc, now
 			return nil
 		},
 		setStatus: func(id, status string) error {
-			b, ok := f.beads[id]
+			b, ok := f.tasks[id]
 			if !ok {
-				return errBeadNotFound
+				return errTaskNotFound
 			}
 			b.Status = status
 			return nil
@@ -86,35 +86,35 @@ func handoffObservationFixture() handoffObservation {
 	due := handoffNow.Add(6 * time.Hour)
 	return handoffObservation{
 		Threads: []Thread{
-			{Bead: Bead{ID: "qm-n1", Title: "Pick a cache size", Status: StatusNeedsMe,
+			{Task: Task{ID: "qm-n1", Title: "Pick a cache size", Status: StatusNeedsMe,
 				Notes: "started on the cache\nQUESTION: Which cache size? Recommendation: 2 — fits the budget\nOPTIONS:\n1. 64 MiB\n2. 128 MiB\nCLASS: 3 — config change"},
 				Agent: &Agent{Name: "qm-n1", Kind: "claude", Status: "idle"}},
-			{Bead: Bead{ID: "qm-r1", Title: "Rotate a test key", Status: StatusNeedsMe,
+			{Task: Task{ID: "qm-r1", Title: "Rotate a test key", Status: StatusNeedsMe,
 				Notes: "RUN: make rotate-test-key\nneeds a hardware token"}},
-			{Bead: Bead{ID: "qm-p1", Title: "Add retries", Status: StatusInProgress},
+			{Task: Task{ID: "qm-p1", Title: "Add retries", Status: StatusInProgress},
 				Agent: &Agent{Name: "qm-p1", Kind: "pi", Status: "idle"},
 				PR:    &PR{Number: 12, Title: "Add retries to the fetcher", URL: "https://example.test/o/r/pull/12", State: "OPEN", ReviewDecision: "APPROVED", MergeState: "BLOCKED"}},
-			{Bead: Bead{ID: "qm-c1", Title: "Tidy logging", Status: StatusInProgress},
+			{Task: Task{ID: "qm-c1", Title: "Tidy logging", Status: StatusInProgress},
 				PR: &PR{Number: 13, Title: "Tidy logging", URL: "https://example.test/o/r/pull/13", State: "OPEN", ReviewDecision: "CHANGES_REQUESTED"}},
-			{Bead: Bead{ID: "qm-d1", Title: "Draft idea", Status: StatusInProgress},
+			{Task: Task{ID: "qm-d1", Title: "Draft idea", Status: StatusInProgress},
 				PR: &PR{Number: 14, URL: "https://example.test/o/r/pull/14", State: "OPEN", IsDraft: true, ReviewDecision: "APPROVED"}},
-			{Bead: Bead{ID: "qm-o1", Title: "Unreviewed change", Status: StatusInProgress},
+			{Task: Task{ID: "qm-o1", Title: "Unreviewed change", Status: StatusInProgress},
 				PR: &PR{Number: 15, URL: "https://example.test/o/r/pull/15", State: "OPEN", ReviewDecision: "REVIEW_REQUIRED"}},
-			{Bead: Bead{ID: "qm-w1", Title: "Write the parser", Status: StatusInProgress},
+			{Task: Task{ID: "qm-w1", Title: "Write the parser", Status: StatusInProgress},
 				Agent: &Agent{Name: "qm-w1", Kind: "codex", Status: "working"}},
-			{Bead: Bead{ID: "qm-h9", Title: "Coordinator handoff 2026-03-03", Status: StatusNeedsMe, Labels: []string{labelCoordinatorHandoff}}},
+			{Task: Task{ID: "qm-h9", Title: "Coordinator handoff 2026-03-03", Status: StatusNeedsMe, Labels: []string{labelCoordinatorHandoff}}},
 		},
 		Agents: map[string]Agent{"quartermaster": {Name: "quartermaster", Kind: "pi", Status: "idle"}},
 		Inbox: []InboxItem{
-			{Event: Event{Bead: "qm-p1", Kind: EventReady, Summary: "PR #12 is ready to merge", At: handoffNow.Add(-2 * time.Hour)}, File: "1-qm-p1-ready_to_merge.json"},
-			{Event: Event{Bead: "qm-h9", Kind: EventNeedsYou, Summary: "handoff waiting", At: handoffNow.Add(-time.Hour)}, File: "2-qm-h9-needs_you.json"},
+			{Event: Event{Task: "qm-p1", Kind: EventReady, Summary: "PR #12 is ready to merge", At: handoffNow.Add(-2 * time.Hour)}, File: "1-qm-p1-ready_to_merge.json"},
+			{Event: Event{Task: "qm-h9", Kind: EventNeedsYou, Summary: "handoff waiting", At: handoffNow.Add(-time.Hour)}, File: "2-qm-h9-needs_you.json"},
 		},
 		Schedules: []ScheduleSummary{
-			{Name: "weekly-deps", Enabled: true, Cadence: "every 168h", NextDueAt: &due, ActiveBead: "qm-s1", ActiveStatus: StatusInProgress},
-			{Name: "paused-sweep", Enabled: false, Cadence: "every 24h", ActiveBead: "qm-s2", ActiveStatus: StatusOpen},
+			{Name: "weekly-deps", Enabled: true, Cadence: "every 168h", NextDueAt: &due, ActiveTask: "qm-s1", ActiveStatus: StatusInProgress},
+			{Name: "paused-sweep", Enabled: false, Cadence: "every 24h", ActiveTask: "qm-s2", ActiveStatus: StatusOpen},
 			{Name: "daily-report", Enabled: true, Cadence: "cron 0 9 * * *"},
 		},
-		Worktrees: []HandoffWorktree{{Repo: "/src/app", Path: "/src/wt/qm-old1", Branch: "qm/qm-old1-done-thing", Bead: "qm-old1"}},
+		Worktrees: []HandoffWorktree{{Repo: "/src/app", Path: "/src/wt/qm-old1", Branch: "qm/qm-old1-done-thing", Task: "qm-old1"}},
 	}
 }
 
@@ -124,7 +124,7 @@ func TestBuildCoordinatorHandoffState(t *testing.T) {
 
 	var needs []string
 	for _, n := range st.NeedsMe {
-		needs = append(needs, n.Bead+": "+n.Question)
+		needs = append(needs, n.Task+": "+n.Question)
 	}
 	want := []string{
 		"qm-n1: QUESTION: Which cache size? Recommendation: 2 — fits the budget",
@@ -133,19 +133,19 @@ func TestBuildCoordinatorHandoffState(t *testing.T) {
 	if !slices.Equal(needs, want) {
 		t.Errorf("needs_me = %q, want %q", needs, want)
 	}
-	if len(st.Inbox) != 1 || st.Inbox[0].Bead != "qm-p1" {
-		t.Errorf("inbox = %+v, want only qm-p1 (the handoff bead's own item is left out)", st.Inbox)
+	if len(st.Inbox) != 1 || st.Inbox[0].Task != "qm-p1" {
+		t.Errorf("inbox = %+v, want only qm-p1 (the handoff task's own item is left out)", st.Inbox)
 	}
 	var prs []string
 	for _, p := range st.PRs {
-		prs = append(prs, fmt.Sprintf("%s #%d %s", p.Bead, p.Number, p.Status))
+		prs = append(prs, fmt.Sprintf("%s #%d %s", p.Task, p.Number, p.Status))
 	}
 	if want := []string{"qm-p1 #12 approved", "qm-c1 #13 changes requested"}; !slices.Equal(prs, want) {
 		t.Errorf("PRs = %q, want %q (drafts and unreviewed PRs are left out)", prs, want)
 	}
 	var workers []string
 	for _, w := range st.Workers {
-		workers = append(workers, w.Bead+" "+w.Kind+" "+w.Status+": "+w.WaitingOn)
+		workers = append(workers, w.Task+" "+w.Kind+" "+w.Status+": "+w.WaitingOn)
 	}
 	wantWorkers := []string{
 		"qm-n1 claude idle: the operator's answer",
@@ -155,15 +155,15 @@ func TestBuildCoordinatorHandoffState(t *testing.T) {
 	if !slices.Equal(workers, wantWorkers) {
 		t.Errorf("workers = %q, want %q", workers, wantWorkers)
 	}
-	if len(st.Schedules) != 1 || st.Schedules[0].Name != "weekly-deps" || st.Schedules[0].ActiveBead != "qm-s1" {
-		t.Errorf("schedules = %+v, want only weekly-deps (paused or without an active bead are left out)", st.Schedules)
+	if len(st.Schedules) != 1 || st.Schedules[0].Name != "weekly-deps" || st.Schedules[0].ActiveTask != "qm-s1" {
+		t.Errorf("schedules = %+v, want only weekly-deps (paused or without an active task are left out)", st.Schedules)
 	}
-	if len(st.Worktrees) != 1 || st.Worktrees[0].Bead != "qm-old1" {
+	if len(st.Worktrees) != 1 || st.Worktrees[0].Task != "qm-old1" {
 		t.Errorf("worktrees = %+v", st.Worktrees)
 	}
 	for _, w := range st.Workers {
-		if w.Bead == "qm-h9" {
-			t.Error("the handoff bead itself is listed as a worker")
+		if w.Task == "qm-h9" {
+			t.Error("the handoff task itself is listed as a worker")
 		}
 	}
 
@@ -191,9 +191,9 @@ func TestHandoffQuestion(t *testing.T) {
 	}
 }
 
-func TestNewestHandoffBeads(t *testing.T) {
+func TestNewestHandoffTasks(t *testing.T) {
 	t0 := handoffNow
-	got := newestHandoffBeads([]Bead{
+	got := newestHandoffTasks([]Task{
 		{ID: "qm-a", Status: StatusNeedsMe, Labels: []string{labelCoordinatorHandoff}, UpdatedAt: t0},
 		{ID: "qm-b", Status: StatusInProgress, Labels: []string{labelCoordinatorHandoff}, UpdatedAt: t0.Add(time.Hour)},
 		{ID: "qm-c", Status: StatusClosed, Labels: []string{labelCoordinatorHandoff}, UpdatedAt: t0.Add(2 * time.Hour)},
@@ -204,13 +204,13 @@ func TestNewestHandoffBeads(t *testing.T) {
 		ids = append(ids, b.ID)
 	}
 	if !slices.Equal(ids, []string{"qm-b", "qm-a"}) {
-		t.Fatalf("open handoff beads = %v, want [qm-b qm-a]", ids)
+		t.Fatalf("open handoff tasks = %v, want [qm-b qm-a]", ids)
 	}
 }
 
-func TestClosedBeadWorktrees(t *testing.T) {
-	closed := []Bead{{ID: "qm-old1", Title: "Done thing", Status: StatusClosed}, {ID: "qm-old2", Title: "Reopened later", Status: StatusClosed}}
-	active := []Bead{{ID: "qm-live", Title: "Live work", Status: StatusInProgress}}
+func TestClosedTaskWorktrees(t *testing.T) {
+	closed := []Task{{ID: "qm-old1", Title: "Done thing", Status: StatusClosed}, {ID: "qm-old2", Title: "Reopened later", Status: StatusClosed}}
+	active := []Task{{ID: "qm-live", Title: "Live work", Status: StatusInProgress}}
 	gone := branchFor("qm/", closed[0])
 	wts := []Worktree{
 		{Branch: "main", Path: "/src/app", Linked: false},
@@ -219,15 +219,15 @@ func TestClosedBeadWorktrees(t *testing.T) {
 		{Branch: branchFor("qm/", closed[1]), Path: "/src/wt/old2", Linked: true},
 		{Branch: "qm/unrelated", Path: "/src/wt/other", Linked: true},
 	}
-	// qm-old2's branch is the PR head the ticker recorded for an active bead.
+	// qm-old2's branch is the PR head the ticker recorded for an active task.
 	heads := map[string]string{branchFor("qm/", closed[1]): "qm-live"}
-	got := closedBeadWorktrees("qm/", "/src/app", wts, closed, active, heads)
-	if len(got) != 1 || got[0].Bead != "qm-old1" || got[0].Path != "/src/wt/old1" || got[0].Branch != gone {
+	got := closedTaskWorktrees("qm/", "/src/app", wts, closed, active, heads)
+	if len(got) != 1 || got[0].Task != "qm-old1" || got[0].Path != "/src/wt/old1" || got[0].Branch != gone {
 		t.Fatalf("leftover worktrees = %+v, want only /src/wt/old1 for qm-old1", got)
 	}
 }
 
-const handoffNotesV1 = `### Asked the operator, not on any bead
+const handoffNotesV1 = `### Asked the operator, not on any task
 1. Whether to rotate the staging signing key this week; no answer yet.
 2. Offered to draft release notes for the next tag; not answered.
 
@@ -237,9 +237,9 @@ const handoffNotesV1 = `### Asked the operator, not on any bead
 
 const handoffNotesV2 = "Only one thing left: the release notes offer still stands.\n"
 
-// The first handoff creates one needs_me bead and the record; the second
+// The first handoff creates one needs_me task and the record; the second
 // updates both instead of creating more.
-func TestCoordinatorHandoffCreatesThenUpdatesOneBead(t *testing.T) {
+func TestCoordinatorHandoffCreatesThenUpdatesOneTask(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	store := newFakeHandoffStore()
 	cfg := handoffCfg()
@@ -248,12 +248,12 @@ func TestCoordinatorHandoffCreatesThenUpdatesOneBead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Created || res.Revision != 1 || store.creates != 1 || len(store.beads) != 1 {
-		t.Fatalf("first handoff: created=%v revision=%d creates=%d beads=%d", res.Created, res.Revision, store.creates, len(store.beads))
+	if !res.Created || res.Revision != 1 || store.creates != 1 || len(store.tasks) != 1 {
+		t.Fatalf("first handoff: created=%v revision=%d creates=%d beads=%d", res.Created, res.Revision, store.creates, len(store.tasks))
 	}
-	b := *store.beads[res.Bead]
+	b := *store.tasks[res.Task]
 	if b.Status != StatusNeedsMe || !b.HasLabel(labelCoordinatorHandoff) || b.Title != "Coordinator handoff 2026-03-04" {
-		t.Fatalf("bead = %+v", b)
+		t.Fatalf("task = %+v", b)
 	}
 	for _, want := range []string{
 		"## Part A: live state",
@@ -267,9 +267,9 @@ func TestCoordinatorHandoffCreatesThenUpdatesOneBead(t *testing.T) {
 		"- qm-c1 PR #13 changes requested",
 		"### Active workers",
 		"- qm-w1 (codex working) Write the parser: waiting on nothing: it is working",
-		"### Schedules skipped by an active bead",
+		"### Schedules skipped by an active task",
 		"- weekly-deps (every 168h): its run due 2026-03-04T21:00:00Z is skipped while qm-s1 is in_progress",
-		"### Worktrees left behind by closed beads",
+		"### Worktrees left behind by closed tasks",
 		"- /src/wt/qm-old1 (qm/qm-old1-done-thing): qm-old1 is closed",
 		"Reason: context is long",
 		"## Part B: from the outgoing coordinator\n\n" + handoffNotesV1,
@@ -280,13 +280,13 @@ func TestCoordinatorHandoffCreatesThenUpdatesOneBead(t *testing.T) {
 		}
 	}
 	if strings.Contains(b.Description, "qm-h9") {
-		t.Errorf("description lists another handoff bead:\n%s", b.Description)
+		t.Errorf("description lists another handoff task:\n%s", b.Description)
 	}
 	if got := acceptanceCriteria(b.Description); len(got) != 3 {
 		t.Errorf("acceptance criteria = %q, want 3", got)
 	}
-	if len(store.notes[res.Bead]) != 1 || !strings.Contains(store.notes[res.Bead][0], "/quit") {
-		t.Errorf("notes = %q, want one naming the pi coordinator's /quit", store.notes[res.Bead])
+	if len(store.notes[res.Task]) != 1 || !strings.Contains(store.notes[res.Task][0], "/quit") {
+		t.Errorf("notes = %q, want one naming the pi coordinator's /quit", store.notes[res.Task])
 	}
 
 	path := coordinatorHandoffPath()
@@ -304,44 +304,44 @@ func TestCoordinatorHandoffCreatesThenUpdatesOneBead(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("load: %v %v", ok, err)
 	}
-	if rec.Version != coordinatorHandoffSchemaVersion || rec.Bead != res.Bead || rec.Revision != 1 || rec.Notes != handoffNotesV1 || rec.Kind != "pi" {
+	if rec.Version != coordinatorHandoffSchemaVersion || rec.Task != res.Task || rec.Revision != 1 || rec.Notes != handoffNotesV1 || rec.Kind != "pi" {
 		t.Fatalf("record = %+v", rec)
 	}
 	if !slices.Equal(rec.NextCommands, []string{"/quit", "quartermaster coordinator"}) {
 		t.Errorf("next commands = %q", rec.NextCommands)
 	}
 
-	// The ticker now sees the handoff bead itself as a needs_me thread.
+	// The ticker now sees the handoff task itself as a needs_me thread.
 	obs := handoffObservationFixture()
-	obs.Threads = append(obs.Threads, Thread{Bead: b})
-	obs.Inbox = append(obs.Inbox, InboxItem{Event: Event{Bead: b.ID, Kind: EventNeedsYou, Summary: "handoff", At: handoffNow}, File: "3.json"})
+	obs.Threads = append(obs.Threads, Thread{Task: b})
+	obs.Inbox = append(obs.Inbox, InboxItem{Event: Event{Task: b.ID, Kind: EventNeedsYou, Summary: "handoff", At: handoffNow}, File: "3.json"})
 	later := handoffNow.Add(26 * time.Hour)
 	res2, err := recordCoordinatorHandoff(cfg, store.env(obs, later), handoffNotesV2, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res2.Created || res2.Bead != res.Bead || res2.Revision != 2 {
-		t.Fatalf("second handoff: created=%v bead=%s revision=%d", res2.Created, res2.Bead, res2.Revision)
+	if res2.Created || res2.Task != res.Task || res2.Revision != 2 {
+		t.Fatalf("second handoff: created=%v bead=%s revision=%d", res2.Created, res2.Task, res2.Revision)
 	}
-	if store.creates != 1 || store.updates != 1 || len(store.beads) != 1 {
-		t.Fatalf("second handoff made beads: creates=%d updates=%d beads=%d", store.creates, store.updates, len(store.beads))
+	if store.creates != 1 || store.updates != 1 || len(store.tasks) != 1 {
+		t.Fatalf("second handoff made tasks: creates=%d updates=%d beads=%d", store.creates, store.updates, len(store.tasks))
 	}
-	b = *store.beads[res.Bead]
+	b = *store.tasks[res.Task]
 	if b.Title != "Coordinator handoff 2026-03-05" || !strings.Contains(b.Description, handoffNotesV2) || strings.Contains(b.Description, "rotate the staging") {
-		t.Fatalf("updated bead:\n%s\n%s", b.Title, b.Description)
+		t.Fatalf("updated task:\n%s\n%s", b.Title, b.Description)
 	}
 	for _, n := range res2.Handoff.State.NeedsMe {
-		if n.Bead == res.Bead {
-			t.Error("the handoff lists its own bead as waiting on the operator")
+		if n.Task == res.Task {
+			t.Error("the handoff lists its own task as waiting on the operator")
 		}
 	}
 	for _, it := range res2.Handoff.State.Inbox {
-		if it.Bead == res.Bead {
-			t.Error("the handoff lists its own bead's inbox item")
+		if it.Task == res.Task {
+			t.Error("the handoff lists its own task's inbox item")
 		}
 	}
 	rec, _, _ = loadCoordinatorHandoff()
-	if rec.Revision != 2 || rec.Bead != res.Bead || !rec.CreatedAt.Equal(handoffNow) || !rec.UpdatedAt.Equal(later) {
+	if rec.Revision != 2 || rec.Task != res.Task || !rec.CreatedAt.Equal(handoffNow) || !rec.UpdatedAt.Equal(later) {
 		t.Fatalf("updated record = %+v", rec)
 	}
 	if len(rec.History) != 1 || rec.History[0].Revision != 1 || rec.History[0].Notes != handoffNotesV1 || rec.History[0].Reason != "context is long" {
@@ -353,22 +353,22 @@ func TestCoordinatorHandoffCreatesThenUpdatesOneBead(t *testing.T) {
 	}
 }
 
-func TestCoordinatorHandoffEmptyNotesAndReopenedBead(t *testing.T) {
+func TestCoordinatorHandoffEmptyNotesAndReopenedTask(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	store := newFakeHandoffStore()
-	// A handoff bead the incoming coordinator already picked up, and an older
+	// A handoff task the incoming coordinator already picked up, and an older
 	// stray one: the newest is updated and put back to needs_me.
-	store.add(Bead{ID: "qm-h1", Title: "Coordinator handoff 2026-03-01", Status: StatusNeedsMe, Labels: []string{labelCoordinatorHandoff}, UpdatedAt: handoffNow.Add(-72 * time.Hour)})
-	store.add(Bead{ID: "qm-h2", Title: "Coordinator handoff 2026-03-03", Status: StatusInProgress, Labels: []string{labelCoordinatorHandoff}, UpdatedAt: handoffNow.Add(-time.Hour)})
+	store.add(Task{ID: "qm-h1", Title: "Coordinator handoff 2026-03-01", Status: StatusNeedsMe, Labels: []string{labelCoordinatorHandoff}, UpdatedAt: handoffNow.Add(-72 * time.Hour)})
+	store.add(Task{ID: "qm-h2", Title: "Coordinator handoff 2026-03-03", Status: StatusInProgress, Labels: []string{labelCoordinatorHandoff}, UpdatedAt: handoffNow.Add(-time.Hour)})
 
 	res, err := recordCoordinatorHandoff(handoffCfg(), store.env(handoffObservation{}, handoffNow), " \n", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Created || res.Bead != "qm-h2" || store.creates != 0 {
-		t.Fatalf("got bead %s created=%v creates=%d, want qm-h2 updated", res.Bead, res.Created, store.creates)
+	if res.Created || res.Task != "qm-h2" || store.creates != 0 {
+		t.Fatalf("got task %s created=%v creates=%d, want qm-h2 updated", res.Task, res.Created, store.creates)
 	}
-	b := store.beads["qm-h2"]
+	b := store.tasks["qm-h2"]
 	if b.Status != StatusNeedsMe {
 		t.Errorf("status %s, want needs_me", b.Status)
 	}
@@ -379,7 +379,7 @@ func TestCoordinatorHandoffEmptyNotesAndReopenedBead(t *testing.T) {
 		t.Errorf("empty section not marked none:\n%s", b.Description)
 	}
 	if res.Handoff.Revision != 1 {
-		t.Errorf("revision %d: a record for another bead does not carry over", res.Handoff.Revision)
+		t.Errorf("revision %d: a record for another task does not carry over", res.Handoff.Revision)
 	}
 	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "also open: qm-h1") {
 		t.Errorf("warnings = %q", res.Warnings)
@@ -398,8 +398,8 @@ func TestCoordinatorHandoffKeepsGoingWhenStateIsPartial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(store.beads[res.Bead].Description, "### Gather warnings (Part A may be incomplete)\n\n- threads: herdr agent list: connection refused\n") {
-		t.Errorf("warning not in the description:\n%s", store.beads[res.Bead].Description)
+	if !strings.Contains(store.tasks[res.Task].Description, "### Gather warnings (Part A may be incomplete)\n\n- threads: herdr agent list: connection refused\n") {
+		t.Errorf("warning not in the description:\n%s", store.tasks[res.Task].Description)
 	}
 }
 
@@ -424,7 +424,7 @@ func TestCoordinatorHandoffCmd(t *testing.T) {
 		t.Errorf("show with no record: %v", err)
 	}
 	if store.creates != 0 {
-		t.Fatal("a usage error created a bead")
+		t.Fatal("a usage error created a task")
 	}
 
 	// Notes from stdin, text output.
@@ -437,7 +437,7 @@ func TestCoordinatorHandoffCmd(t *testing.T) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
 	}
-	if !strings.Contains(store.beads["qm-h1"].Description, "from stdin\n") {
+	if !strings.Contains(store.tasks["qm-h1"].Description, "from stdin\n") {
 		t.Error("stdin notes not in the description")
 	}
 
@@ -454,7 +454,7 @@ func TestCoordinatorHandoffCmd(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
 		t.Fatalf("%v:\n%s", err, out.String())
 	}
-	if res.Bead != "qm-h1" || res.Created || res.Revision != 2 || res.Handoff.Notes != handoffNotesV1 || res.Handoff.Reason != "fresh start" {
+	if res.Task != "qm-h1" || res.Created || res.Revision != 2 || res.Handoff.Notes != handoffNotesV1 || res.Handoff.Reason != "fresh start" {
 		t.Fatalf("result = %+v", res)
 	}
 
@@ -473,7 +473,7 @@ func TestCoordinatorHandoffCmd(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rec CoordinatorHandoff
-	if err := json.Unmarshal(out.Bytes(), &rec); err != nil || rec.Bead != "qm-h1" || rec.Revision != 2 {
+	if err := json.Unmarshal(out.Bytes(), &rec); err != nil || rec.Task != "qm-h1" || rec.Revision != 2 {
 		t.Fatalf("show --json = %+v, %v", rec, err)
 	}
 }
@@ -486,12 +486,12 @@ func TestCoordinatorHandoffDescriptionIsBounded(t *testing.T) {
 	var st CoordinatorHandoffState
 	for i := range 200 {
 		id := fmt.Sprintf("qm-%d", i)
-		st.NeedsMe = append(st.NeedsMe, HandoffNeedsMe{Bead: id, Title: long, Question: shortTitle(long, handoffLineLimit)})
-		st.Inbox = append(st.Inbox, HandoffInboxItem{Bead: id, Kind: "needs_you", Summary: long, At: handoffNow})
-		st.PRs = append(st.PRs, HandoffPR{Bead: id, Number: i, Title: long, URL: "https://example.test/o/r/pull/" + strconv.Itoa(i), Status: "approved"})
-		st.Workers = append(st.Workers, HandoffWorker{Bead: id, Title: long, Kind: "claude", Status: "idle", WaitingOn: "review on PR #1", State: "review · PR #1 approved · L4"})
-		st.Schedules = append(st.Schedules, HandoffSchedule{Name: id, Cadence: "every 1h", NextDueAt: &due, ActiveBead: id, ActiveStatus: StatusOpen})
-		st.Worktrees = append(st.Worktrees, HandoffWorktree{Path: "/src/wt/" + id, Branch: "qm/" + id, Bead: id})
+		st.NeedsMe = append(st.NeedsMe, HandoffNeedsMe{Task: id, Title: long, Question: shortTitle(long, handoffLineLimit)})
+		st.Inbox = append(st.Inbox, HandoffInboxItem{Task: id, Kind: "needs_you", Summary: long, At: handoffNow})
+		st.PRs = append(st.PRs, HandoffPR{Task: id, Number: i, Title: long, URL: "https://example.test/o/r/pull/" + strconv.Itoa(i), Status: "approved"})
+		st.Workers = append(st.Workers, HandoffWorker{Task: id, Title: long, Kind: "claude", Status: "idle", WaitingOn: "review on PR #1", State: "review · PR #1 approved · L4"})
+		st.Schedules = append(st.Schedules, HandoffSchedule{Name: id, Cadence: "every 1h", NextDueAt: &due, ActiveTask: id, ActiveStatus: StatusOpen})
+		st.Worktrees = append(st.Worktrees, HandoffWorktree{Path: "/src/wt/" + id, Branch: "qm/" + id, Task: id})
 	}
 	rec := CoordinatorHandoff{Revision: 1, UpdatedAt: handoffNow, Coordinator: "quartermaster", State: st,
 		Notes: strings.Repeat("n", handoffMaxNotes), Warnings: []string{long, long}}
@@ -523,20 +523,20 @@ func TestReadHandoffNotes(t *testing.T) {
 }
 
 // fakeHandoffTools puts a herdr and a bd that log their calls on PATH. herdr
-// lists a running coordinator and one worker; bd lists one needs_me bead, one
-// in-progress bead and a closed bead whose worktree is left behind.
+// lists a running coordinator and one worker; bd lists one needs_me task, one
+// in-progress task and a closed task whose worktree is left behind.
 func fakeHandoffTools(t *testing.T) (dir string, cfg Config) {
 	t.Helper()
 	dir = t.TempDir()
 	repo := filepath.Join(dir, "repo")
-	cfg = Config{Repo: repo, BeadsDir: filepath.Join(dir, "beads"), BranchPrefix: "qm/", CoordinatorName: "quartermaster",
+	cfg = Config{Repo: repo, TasksDir: filepath.Join(dir, "beads"), BranchPrefix: "qm/", CoordinatorName: "quartermaster",
 		CoordinatorAgent: "claude", Forge: forgeNone, HerdrSocket: filepath.Join(dir, "herdr.sock")}
-	for _, d := range []string{repo, cfg.BeadsDir} {
+	for _, d := range []string{repo, cfg.TasksDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	old := Bead{ID: "qm-old1", Title: "Done thing", Status: StatusClosed}
+	old := Task{ID: "qm-old1", Title: "Done thing", Status: StatusClosed}
 	herdr := `#!/bin/sh
 echo "$*" >> "` + filepath.Join(dir, "herdr.log") + `"
 case "$1 $2" in
@@ -615,10 +615,10 @@ func TestCoordinatorHandoffNeverTouchesRunningCoordinator(t *testing.T) {
 	if len(st.NeedsMe) != 1 || st.NeedsMe[0].Question != "QUESTION: Which size?" {
 		t.Errorf("needs_me = %+v", st.NeedsMe)
 	}
-	if len(st.Workers) != 1 || st.Workers[0].Bead != "qm-w1" || st.Workers[0].Status != "working" {
+	if len(st.Workers) != 1 || st.Workers[0].Task != "qm-w1" || st.Workers[0].Status != "working" {
 		t.Errorf("workers = %+v", st.Workers)
 	}
-	if len(st.Worktrees) != 1 || st.Worktrees[0].Bead != "qm-old1" || st.Worktrees[0].Path != filepath.Join(dir, "wt-old1") {
+	if len(st.Worktrees) != 1 || st.Worktrees[0].Task != "qm-old1" || st.Worktrees[0].Path != filepath.Join(dir, "wt-old1") {
 		t.Errorf("worktrees = %+v", st.Worktrees)
 	}
 	if res.Handoff.Kind != "pi" || res.NextCommands[0] != "/quit" {
@@ -677,11 +677,11 @@ func withHandoffLookup(t *testing.T, id string) {
 	t.Helper()
 	old := coordinatorHandoffLookup
 	t.Cleanup(func() { coordinatorHandoffLookup = old })
-	coordinatorHandoffLookup = func(Config) (Bead, bool) {
+	coordinatorHandoffLookup = func(Config) (Task, bool) {
 		if id == "" {
-			return Bead{}, false
+			return Task{}, false
 		}
-		return Bead{ID: id, Status: StatusNeedsMe, Labels: []string{labelCoordinatorHandoff}}, true
+		return Task{ID: id, Status: StatusNeedsMe, Labels: []string{labelCoordinatorHandoff}}, true
 	}
 }
 
@@ -724,7 +724,7 @@ func TestOpenCoordinatorStartReadsHandoffFirst(t *testing.T) {
 	if want := startCalls(prompt); string(got) != want {
 		t.Fatalf("herdr calls:\n%s\nwant:\n%s", got, want)
 	}
-	for _, want := range []string{"Before answering anything, read bead qm-h7", "`quartermaster show qm-h7`", coordinatorFirstPrompt} {
+	for _, want := range []string{"Before answering anything, read task qm-h7", "`quartermaster show qm-h7`", coordinatorFirstPrompt} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("first prompt lacks %q: %s", want, prompt)
 		}
@@ -757,9 +757,9 @@ func TestOpenCoordinatorFocusSkipsHandoff(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
 	old := coordinatorHandoffLookup
 	t.Cleanup(func() { coordinatorHandoffLookup = old })
-	coordinatorHandoffLookup = func(Config) (Bead, bool) {
+	coordinatorHandoffLookup = func(Config) (Task, bool) {
 		t.Error("looked for a handoff while focusing a running coordinator")
-		return Bead{}, false
+		return Task{}, false
 	}
 	bin, calls := fakeHerdrBin(t, dir, `[{"name":"quartermaster","pane_id":"w1:p1","workspace_id":"w1"}]`, "quartermaster")
 	msg, err := openCoordinator(Config{CoordinatorName: "quartermaster", CoordinatorAgent: "claude"}, Herdr{bin: bin}, "")

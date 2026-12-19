@@ -6,10 +6,10 @@ to ask the operator a question and to report milestones.
 
 ## Storage and versioned JSON schema
 
-Each bead's cards live in a private directory (`0700` dir, `0600` files) under the state directory:
+Each task's cards live in a private directory (`0700` dir, `0600` files) under the state directory:
 
-- `<state dir>/cards/<bead>/question.json` — atomically written active question card (schema `version: 1`)
-- `<state dir>/cards/<bead>/milestones.jsonl` — append-only, fsynced milestone records (schema `version: 1`)
+- `<state dir>/cards/<task>/question.json` — atomically written active question card (schema `version: 1`)
+- `<state dir>/cards/<task>/milestones.jsonl` — append-only, fsynced milestone records (schema `version: 1`)
 
 ### `QuestionCard` (`question.json`)
 
@@ -72,8 +72,8 @@ Each bead's cards live in a private directory (`0700` dir, `0600` files) under t
 ## Compatibility and safety guarantees
 
 - **Hash parity with approval taps (`tapquestion.go`).** When `card ask` records a question,
-  it formats the matching `QUESTION:` / `OPTIONS:` / `CLASS:` (and optional `CRITICAL:`) bead
-  note, computes `QuestionCard.Hash` through `parseNeedsMeQuestion`, sets bead status to
+  it formats the matching `QUESTION:` / `OPTIONS:` / `CLASS:` (and optional `CRITICAL:`) task
+  note, computes `QuestionCard.Hash` through `parseNeedsMeQuestion`, sets task status to
   `needs_me`, and appends a journal record. Signed `/tap/<token>` links and web inbox actions
   target that exact hash.
 - **Class elevation (never lowering).** Options must be 2–9 items, and `class` must be 0–9.
@@ -81,7 +81,7 @@ Each bead's cards live in a private directory (`0700` dir, `0600` files) under t
   (`checkPlan` + `classify`) and elevates `class` to at least the preview's computed class
   (and class 9 on parse/expect problems). Raw JSON `evidence.iac` counts enforce a conservative
   minimum class as well. Class 8 and 9 questions are automatically marked `critical: true`.
-- **Stale detection.** Readers verify `question.json` against the live bead: if the bead leaves
+- **Stale detection.** Readers verify `question.json` against the live task: if the task leaves
   `needs_me`, waits on a `RUN:` command, or its notes no longer end in an `OPTIONS:` question
   hashing to `QuestionCard.Hash`, the card is treated as stale/superseded.
 
@@ -89,10 +89,10 @@ Each bead's cards live in a private directory (`0700` dir, `0600` files) under t
 
 ```sh
 # Ask via JSON on stdin or file
-quartermaster card ask <bead> --file <json|-> [--iac-preview preview.json --iac-target org/app/prod] [--json]
+quartermaster card ask <task> --file <json|-> [--iac-preview preview.json --iac-target org/app/prod] [--json]
 
 # Ask via flags
-quartermaster card ask <bead> \
+quartermaster card ask <task> \
   --question "Apply stack change?" \
   --option "Approve apply" --option "Abort" \
   --class 7 --class-reason "production apply" \
@@ -100,10 +100,10 @@ quartermaster card ask <bead> \
   --iac-preview preview.json --iac-target org/app/prod --iac-expect create=1,update=1
 
 # Append a structured milestone
-quartermaster card milestone <bead> --phase merged --status ok --summary "Merged PR #42" \
+quartermaster card milestone <task> --phase merged --status ok --summary "Merged PR #42" \
   --pr-url https://github.com/acme/app/pull/42 --sha <40-char-sha>
 
 # Inspect or list cards
-quartermaster card show <bead> [--json]
+quartermaster card show <task> [--json]
 quartermaster card list [--json]
 ```

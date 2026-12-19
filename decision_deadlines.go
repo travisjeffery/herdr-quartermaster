@@ -275,7 +275,7 @@ func cancelDecisionDeadline(ctx context.Context, rt *pgRuntime, id, by string, n
 type deadlineEnv struct {
 	cfg    Config
 	prompt promptEnv
-	show   func(id string) (Bead, error)
+	show   func(id string) (Task, error)
 	snooze func(id string, entry SnoozeEntry, now time.Time) error
 	logf   func(string, ...any)
 }
@@ -309,11 +309,11 @@ func fireDecisionDeadline(env deadlineEnv, dd dueDecision, lineage string, now t
 	switch dc.onTimeout() {
 	case decisionTimeoutPark:
 		reason := fmt.Sprintf("decision deadline: unanswered after %dh, parked for %dh", hours, hours)
-		entry := SnoozeEntry{Until: now.Add(dc.deadline()), CreatedAt: now, BeadUpdated: b.UpdatedAt, Asked: asked(b), Reason: reason}
+		entry := SnoozeEntry{Until: now.Add(dc.deadline()), CreatedAt: now, TaskUpdated: b.UpdatedAt, Asked: asked(b), Reason: reason}
 		if err := env.snooze(dd.Task, entry, now); err != nil {
 			return ""
 		}
-		_ = appendJournal(journalRecord{At: now, Kind: journalNeedsMe, Bead: dd.Task, Class: -1, Text: reason})
+		_ = appendJournal(journalRecord{At: now, Kind: journalNeedsMe, Task: dd.Task, Class: -1, Text: reason})
 		return "parked until " + entry.Until.UTC().Format(time.RFC3339)
 	case decisionTimeoutRecommend:
 		gate, why, detail := evaluateNeedsMeGate(env.cfg, b, decisionDeadlineMaxClass)
@@ -364,10 +364,10 @@ func decisionDeadlineTickHook(t Ticker, p tickPass) error {
 	env := deadlineEnv{
 		cfg:    t.cfg,
 		prompt: livePromptEnv(t.cfg, t.herdr),
-		show:   Beads{}.Show,
+		show:   Tasks{}.Show,
 		snooze: func(id string, entry SnoozeEntry, now time.Time) error {
 			return mutateSnoozeState(now, func(st *SnoozeState) error {
-				st.Beads[id] = entry
+				st.Tasks[id] = entry
 				return nil
 			})
 		},

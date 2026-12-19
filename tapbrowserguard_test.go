@@ -191,7 +191,7 @@ func TestTapBrowserGuardRefusesWithoutSpending(t *testing.T) {
 				t.Fatalf("a refused POST acted: sent %q, notes %q, spent %d", f.sent, f.notes, *spent)
 			}
 			refused := tapGuardRefusals(t)
-			if len(refused) != 1 || refused[0].Bead != "backend-ab12" || !strings.Contains(refused[0].Text, tc.want) {
+			if len(refused) != 1 || refused[0].Task != "backend-ab12" || !strings.Contains(refused[0].Text, tc.want) {
 				t.Fatalf("journalled refusals = %+v", refused)
 			}
 			// The nonce stayed unspent: the real page's POST still answers.
@@ -218,8 +218,8 @@ func TestTapBrowserGuardQuestionAnswer(t *testing.T) {
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "Origin is not this tap endpoint") {
 		t.Fatalf("cross-site POST = %d %q", rec.Code, rec.Body.String())
 	}
-	if len(f.notes) != 0 || len(f.told) != 0 || f.bead.Status != StatusNeedsMe || *spent != 0 {
-		t.Fatalf("a refused answer acted: notes %q, told %q, status %s, spent %d", f.notes, f.told, f.bead.Status, *spent)
+	if len(f.notes) != 0 || len(f.told) != 0 || f.task.Status != StatusNeedsMe || *spent != 0 {
+		t.Fatalf("a refused answer acted: notes %q, told %q, status %s, spent %d", f.notes, f.told, f.task.Status, *spent)
 	}
 	rec = tapGuardDo(s, http.MethodPost, tapGuardName+"/tap/"+tok, form, tapGuardHeaders("Origin", tapGuardName), tapPhoneAddr)
 	if rec.Code != http.StatusOK || len(f.notes) != 1 || !strings.Contains(f.notes[0], "hold until the window opens") || *spent != 1 {
@@ -236,12 +236,12 @@ func TestTapBrowserGuardPlanApproval(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Autonomy.Level = 4
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	b := Bead{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply a change"}
-	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Bead: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
+	b := Task{ID: "task-apply", Status: StatusNeedsMe, Title: "Apply a change"}
+	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Task: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
 		{At: now.Add(-time.Minute), Kind: planNeedsMe, Class: 8, Why: "waiting"},
 	}, now)
-	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Bead, error) { return b, nil }}, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{b}, nil },
+	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Task, error) { return b, nil }}, &tapInboxEnv{
+		active: func() ([]Task, error) { return []Task{b}, nil },
 	}, "iphone181")
 	s.now = func() time.Time { return now }
 	spent := tapGuardCountSpends(s)
@@ -375,7 +375,7 @@ func TestTapBrowserGuardDeniesFraming(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 	s := newTestInboxServer(t, cfg, f.env(), &tapInboxEnv{
-		active:     func() ([]Bead, error) { return nil, nil },
+		active:     func() ([]Task, error) { return nil, nil },
 		agents:     func() ([]Agent, error) { return nil, nil },
 		loadState:  func() TickerState { return TickerState{} },
 		loadSnooze: func() SnoozeState { return SnoozeState{} },
@@ -405,7 +405,7 @@ func TestTapBrowserGuardDeniesFraming(t *testing.T) {
 		{"off-tailnet refusal", http.MethodGet, "/inbox", "192.168.4.8:49152", s, http.StatusForbidden, "Not answered"},
 		{"refused POST", http.MethodPost, "/tap/" + tok, tapPhoneAddr, s, http.StatusForbidden, "Not answered"},
 		{"wrong method", http.MethodPut, "/tap/" + tok, tapPhoneAddr, s, http.StatusMethodNotAllowed, "Not answered"},
-		{"tap-links", http.MethodGet, "/tap-links/", tapPhoneAddr, s, http.StatusNotFound, "bead id is required"},
+		{"tap-links", http.MethodGet, "/tap-links/", tapPhoneAddr, s, http.StatusNotFound, "task id is required"},
 		{"events", http.MethodPost, "/events", tapPhoneAddr, s, http.StatusMethodNotAllowed, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

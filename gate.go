@@ -17,7 +17,7 @@ import (
 // creates, updates or reads: any delete, any replace, any operation it does
 // not know, a plan that does not parse, and a plan that differs from the
 // change the worker expected all fail. Failing means stop for the operator, unless
-// `quartermaster autonomy check <bead> --class N` passes for the class it
+// `quartermaster autonomy check <task> --class N` passes for the class it
 // prints (docs/design/autonomy-dial.md, D3). A plan it can't parse, or one
 // that differs from --expect, gets no class: stop for the operator.
 
@@ -286,7 +286,7 @@ func renderPlanCheck(c PlanCheck) string {
 		return s.String()
 	default:
 		fmt.Fprintf(&s, "class: %d (%s)\n", c.Class, targetWord(c))
-		fmt.Fprintf(&s, "BLOCKED: go ahead only if `quartermaster autonomy check <bead> --class %d` passes, else stop for the operator (CRITICAL: delete/replace)\n", c.Class)
+		fmt.Fprintf(&s, "BLOCKED: go ahead only if `quartermaster autonomy check <task> --class %d` passes, else stop for the operator (CRITICAL: delete/replace)\n", c.Class)
 	}
 	for _, p := range c.Problems {
 		fmt.Fprintf(&s, "- %s\n", p)

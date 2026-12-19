@@ -55,11 +55,11 @@ func TestAutoLines(t *testing.T) {
 func TestBudgetSpent(t *testing.T) {
 	b := BudgetConfig{Steps: 3, Applies: 1, Dispatches: 2}
 	recs := []journalRecord{
-		{Kind: journalAuto, Bead: "a-1", Class: 6},
-		{Kind: journalAuto, Bead: "a-1", Class: 2},
-		{Kind: journalAuto, Bead: "a-2", Class: 2},
-		{Kind: journalCheck, Bead: "x", Action: "dispatch", Pass: true},
-		{Kind: journalCheck, Bead: "y", Action: "dispatch", Pass: false},
+		{Kind: journalAuto, Task: "a-1", Class: 6},
+		{Kind: journalAuto, Task: "a-1", Class: 2},
+		{Kind: journalAuto, Task: "a-2", Class: 2},
+		{Kind: journalCheck, Task: "x", Action: "dispatch", Pass: true},
+		{Kind: journalCheck, Task: "y", Action: "dispatch", Pass: false},
 	}
 	if got := budgetSpent(b, recs, "a-1", 2, "push"); got != "" {
 		t.Errorf("under budget: %q", got)
@@ -67,7 +67,7 @@ func TestBudgetSpent(t *testing.T) {
 	if got := budgetSpent(b, recs, "a-1", 6, "apply"); !strings.Contains(got, "applies = 1") {
 		t.Errorf("applies: %q", got)
 	}
-	if got := budgetSpent(b, append(recs, journalRecord{Kind: journalAuto, Bead: "a-1", Class: 1}), "a-1", 1, ""); !strings.Contains(got, "steps = 3") {
+	if got := budgetSpent(b, append(recs, journalRecord{Kind: journalAuto, Task: "a-1", Class: 1}), "a-1", 1, ""); !strings.Contains(got, "steps = 3") {
 		t.Errorf("steps: %q", got)
 	}
 	if got := budgetSpent(b, append(recs, journalRecord{Kind: journalCheck, Action: "dispatch", Pass: true}), "z", 3, "dispatch"); !strings.Contains(got, "dispatches = 2") {
@@ -83,7 +83,7 @@ func TestCheckBudgetAndBreaker(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Gates.Mode = gateModeStrict
 	cfg.Autonomy.Budget = BudgetConfig{Applies: 1}
-	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:7"}}}
+	f := &fakeAutonomy{task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:7"}}}
 	check := func(o autonomyOpts) error {
 		return autonomyCmd(cfg, f.env(), []string{"check", "b-1"}, o, io.Discard)
 	}
@@ -92,7 +92,7 @@ func TestCheckBudgetAndBreaker(t *testing.T) {
 		t.Fatalf("first apply: %v", err)
 	}
 	now := time.Now()
-	if err := appendJournal(journalRecord{At: now, Kind: journalAuto, Bead: "b-1", Class: 7, Text: "AUTO: [worker L7 C7] applied"}); err != nil {
+	if err := appendJournal(journalRecord{At: now, Kind: journalAuto, Task: "b-1", Class: 7, Text: "AUTO: [worker L7 C7] applied"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := check(apply); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "budget") {
@@ -119,7 +119,7 @@ func TestCheckBudgetAndBreaker(t *testing.T) {
 	if want := []string{"check", "auto", "check", "check", "check", "breaker"}; !slices.Equal(kinds, want) {
 		t.Errorf("journal kinds %q, want %q", kinds, want)
 	}
-	if lvl, why := cfg.beadLevel(f.bead, false); lvl != breakerCap || !strings.Contains(why, "circuit breaker") {
+	if lvl, why := cfg.taskLevel(f.task, false); lvl != breakerCap || !strings.Contains(why, "circuit breaker") {
 		t.Errorf("after the breaker: level %d (%s)", lvl, why)
 	}
 	items, err := readInbox()
@@ -130,13 +130,13 @@ func TestCheckBudgetAndBreaker(t *testing.T) {
 	if _, err := setLevel(cfg, f.env(), "b-1", 5, 0, "the ticker (lease expired)", now); err != nil {
 		t.Fatal(err)
 	}
-	if lvl, _ := cfg.beadLevel(f.bead, false); lvl != breakerCap {
+	if lvl, _ := cfg.taskLevel(f.task, false); lvl != breakerCap {
 		t.Errorf("a non-TJ level change lifted the breaker: %d", lvl)
 	}
 	if _, err := setLevel(cfg, f.env(), "b-1", 5, 0, "TJ", now); err != nil {
 		t.Fatal(err)
 	}
-	if lvl, _ := cfg.beadLevel(f.bead, false); lvl != 5 {
+	if lvl, _ := cfg.taskLevel(f.task, false); lvl != 5 {
 		t.Errorf("after TJ set 5: %d", lvl)
 	}
 }
@@ -145,14 +145,14 @@ func TestJournalAuto(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	tk := Ticker{cfg: defaultConfig(), herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	now := time.Now()
-	th := Thread{Bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:5"}, Notes: "AUTO: [worker L5 C2] retried — x"}}
+	th := Thread{Task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:5"}, Notes: "AUTO: [worker L5 C2] retried — x"}}
 	var snap Snapshot
 	tk.journalAuto(th, Snapshot{}, false, &snap, now)
 	if recs, _ := readJournal(time.Time{}); len(recs) != 0 || snap.Auto != 1 {
 		t.Fatalf("first sight journaled %d records, count %d", len(recs), snap.Auto)
 	}
 	prev := snap
-	th.Bead.Notes += "\nAUTO: [worker L5 C2] retried — y\nAUTO: [worker L5 C2] retried — z"
+	th.Task.Notes += "\nAUTO: [worker L5 C2] retried — y\nAUTO: [worker L5 C2] retried — z"
 	tk.journalAuto(th, prev, true, &snap, now)
 	recs, err := readJournal(time.Time{})
 	if err != nil {
@@ -164,7 +164,7 @@ func TestJournalAuto(t *testing.T) {
 	if snap.Auto != 3 {
 		t.Errorf("count %d", snap.Auto)
 	}
-	if lvl, _ := tk.cfg.beadLevel(th.Bead, false); lvl != breakerCap {
+	if lvl, _ := tk.cfg.taskLevel(th.Task, false); lvl != breakerCap {
 		t.Errorf("repeated step: level %d, want %d", lvl, breakerCap)
 	}
 }
@@ -182,7 +182,7 @@ func TestJournalAutoScheduleAllowActionsRespectsAutonomyOff(t *testing.T) {
 	}
 	tk := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	now := time.Now()
-	th := Thread{Bead: Bead{
+	th := Thread{Task: Task{
 		ID:     "sched-j1",
 		Status: StatusInProgress,
 		Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:5"},
@@ -196,25 +196,25 @@ func TestJournalAutoScheduleAllowActionsRespectsAutonomyOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	prev := snap
-	th.Bead.Notes += "\nAUTO: [worker L5 C8] approved — b\nAUTO: [worker L5 C8] approved — c"
+	th.Task.Notes += "\nAUTO: [worker L5 C8] approved — b\nAUTO: [worker L5 C8] approved — c"
 	tk.journalAuto(th, prev, true, &snap, now)
 	if s, err := loadAutonomy(); err != nil {
 		t.Fatalf("loadAutonomy: %v", err)
-	} else if _, tripped := s.Breakers[th.Bead.ID]; tripped {
+	} else if _, tripped := s.Breakers[th.Task.ID]; tripped {
 		t.Fatalf("journalAuto tripped breaker while autonomy is off: %+v", s.Breakers)
 	}
 
-	// Once autonomy is back on, repeated AUTO notes on a low-level schedule bead DO trip the breaker.
+	// Once autonomy is back on, repeated AUTO notes on a low-level schedule task DO trip the breaker.
 	if err := os.Remove(autonomyStopPath()); err != nil {
 		t.Fatal(err)
 	}
-	th.Bead.Labels = []string{"schedule:pr-review", "role:reviewer", "autonomy:2"}
+	th.Task.Labels = []string{"schedule:pr-review", "role:reviewer", "autonomy:2"}
 	prev = snap
-	th.Bead.Notes += "\nAUTO: [worker L2 C8] approved — d"
+	th.Task.Notes += "\nAUTO: [worker L2 C8] approved — d"
 	tk.journalAuto(th, prev, true, &snap, now)
 	if s, err := loadAutonomy(); err != nil {
 		t.Fatalf("loadAutonomy: %v", err)
-	} else if _, tripped := s.Breakers[th.Bead.ID]; !tripped {
+	} else if _, tripped := s.Breakers[th.Task.ID]; !tripped {
 		t.Fatalf("journalAuto did not trip breaker when autonomy is on")
 	}
 }
@@ -223,7 +223,7 @@ func TestEnforceDispatchBudget(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
 	cfg.Autonomy.Budget = BudgetConfig{Dispatches: 1}
-	b := Bead{ID: "b-1", Status: StatusOpen, Labels: []string{LabelNext}}
+	b := Task{ID: "b-1", Status: StatusOpen, Labels: []string{LabelNext}}
 	if _, err := cfg.enforce(b, "dispatch", "coordinator"); err != nil {
 		t.Fatalf("first dispatch: %v", err)
 	}
@@ -265,9 +265,9 @@ func TestFailedRunDistinctProbesVsRepeatedStepAndProbeFlag(t *testing.T) {
 
 	// 3 distinct candidate actions/classes (class=6, deploy, rollout) must NOT trip at 3.
 	distinct := []journalRecord{
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 6, Action: "", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 6, Action: "deploy", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 6, Action: "rollout", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 6, Action: "", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 6, Action: "deploy", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 6, Action: "rollout", Pass: false},
 	}
 	if failedRun(distinct, "b-1") {
 		t.Error("3 distinct classification failures should not trip failedRun")
@@ -275,9 +275,9 @@ func TestFailedRunDistinctProbesVsRepeatedStepAndProbeFlag(t *testing.T) {
 
 	// Interleaved rollout(7), class(6), rollout(7) is only 1 identical trailing retry -> must NOT trip.
 	interleaved := []journalRecord{
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 7, Action: "rollout", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 6, Action: "", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 7, Action: "rollout", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 7, Action: "rollout", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 6, Action: "", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 7, Action: "rollout", Pass: false},
 	}
 	if failedRun(interleaved, "b-1") {
 		t.Error("interleaved distinct failures should not trip failedRun")
@@ -285,9 +285,9 @@ func TestFailedRunDistinctProbesVsRepeatedStepAndProbeFlag(t *testing.T) {
 
 	// 3 consecutive identical (action, class) failures DO trip.
 	same := []journalRecord{
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 7, Action: "rollout", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 7, Action: "rollout", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 7, Action: "rollout", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 7, Action: "rollout", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 7, Action: "rollout", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 7, Action: "rollout", Pass: false},
 	}
 	if !failedRun(same, "b-1") {
 		t.Error("3 consecutive identical failures must trip failedRun")
@@ -295,12 +295,12 @@ func TestFailedRunDistinctProbesVsRepeatedStepAndProbeFlag(t *testing.T) {
 
 	// 6 consecutive failures across mixed actions trip the total backstop.
 	mixedSix := []journalRecord{
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 6, Action: "", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 6, Action: "deploy", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 7, Action: "rollout", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 8, Action: "delete", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 8, Action: "secret", Pass: false},
-		{At: now, Kind: journalCheck, Bead: "b-1", Class: 7, Action: "apply", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 6, Action: "", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 6, Action: "deploy", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 7, Action: "rollout", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 8, Action: "delete", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 8, Action: "secret", Pass: false},
+		{At: now, Kind: journalCheck, Task: "b-1", Class: 7, Action: "apply", Pass: false},
 	}
 	if !failedRun(mixedSix, "b-1") {
 		t.Error("6 consecutive mixed failures must trip failedRun backstop")
@@ -309,7 +309,7 @@ func TestFailedRunDistinctProbesVsRepeatedStepAndProbeFlag(t *testing.T) {
 	// --probe checks fail closed at level 5 without journaling or tripping the breaker.
 	cfg := strictGateConfig() // fast mode would report level 6
 	cfg.Autonomy.Level = 5
-	f := &fakeAutonomy{bead: Bead{ID: "b-probe", Status: StatusInProgress}}
+	f := &fakeAutonomy{task: Task{ID: "b-probe", Status: StatusInProgress}}
 	for range 5 {
 		err := autonomyCmd(cfg, f.env(), []string{"check", "b-probe"}, autonomyOpts{Class: 7, Probe: true}, io.Discard)
 		if !errors.Is(err, errNotAutonomous) {
@@ -319,7 +319,7 @@ func TestFailedRunDistinctProbesVsRepeatedStepAndProbeFlag(t *testing.T) {
 	if recs, err := readJournal(time.Time{}); err != nil || len(recs) != 0 {
 		t.Fatalf("--probe must not write journal entries: recs=%+v err=%v", recs, err)
 	}
-	if lvl, why := cfg.beadLevel(f.bead, false); lvl != 5 || why != "" {
+	if lvl, why := cfg.taskLevel(f.task, false); lvl != 5 || why != "" {
 		t.Fatalf("--probe must not trip circuit breaker: level=%d why=%q", lvl, why)
 	}
 }

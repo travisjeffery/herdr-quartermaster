@@ -38,7 +38,7 @@ Read or long-poll the sequenced event log (<state>/events/log.jsonl).
   --scoped        return a confidential scoped page with a cur1.* next_cursor
   --kinds K       comma-separated event kinds (e.g. signal.set,lease.*)
   --audience A    comma-separated audiences (e.g. desk,coordinator,device)
-  --bead B        filter to one bead (workers are restricted to their own bead)
+  --bead B        filter to one task (workers are restricted to their own task)
   --limit N       maximum events per page (default 50; max 500, or 100 scoped)
   --timeout D     wait timeout (wait only; default 25s; exits 6 when no events arrive)
   --json          emit qmp/1 JSON envelopes
@@ -90,15 +90,15 @@ func (e eventsCmdEnv) ctx() context.Context {
 	return context.Background()
 }
 
-// callerScope derives the launcher-trusted caller principal and bead scope
+// callerScope derives the launcher-trusted caller principal and task scope
 // strictly from environment variables (never from caller-supplied --by or
 // request payloads).
 func (e eventsCmdEnv) callerScope() (CursorScope, bool) {
-	ownBead := strings.TrimSpace(e.getenv("QUARTERMASTER_BEAD"))
-	if ownBead != "" {
+	ownTask := strings.TrimSpace(e.getenv(compatEnvTask))
+	if ownTask != "" {
 		return CursorScope{
-			PrincipalID: "worker:" + ownBead,
-			Bead:        ownBead,
+			PrincipalID: "worker:" + ownTask,
+			Task:        ownTask,
 			Projection:  "worker",
 			StreamKind:  cursorStreamEvents,
 			Sort:        "seq_asc",
@@ -167,7 +167,7 @@ func eventsPollOrWaitCmd(e eventsCmdEnv, args []string, wait bool) error {
 	scopedFlag := fs.Bool("scoped", false, "return a confidential scoped page with a cur1.* next_cursor")
 	kindsRaw := fs.String("kinds", "", "comma-separated event kinds")
 	audienceRaw := fs.String("audience", "", "comma-separated audiences")
-	beadFlag := fs.String("bead", "", "filter to one bead")
+	taskFlag := fs.String(compatTaskKey, "", "filter to one task")
 	limitFlag := fs.Int("limit", 0, "maximum events per page")
 	jsonFlag := fs.Bool("json", false, "emit JSON")
 	_ = fs.String("by", "", "caller claim (ignored for principal isolation)")
@@ -214,14 +214,14 @@ func eventsPollOrWaitCmd(e eventsCmdEnv, args []string, wait bool) error {
 	filter := EventFilter{
 		Kinds:     eventsSplitCSV(*kindsRaw),
 		Audiences: eventsSplitCSV(*audienceRaw),
-		Bead:      strings.TrimSpace(*beadFlag),
+		Task:      strings.TrimSpace(*taskFlag),
 	}
 	if isWorker {
-		if filter.Bead != "" && filter.Bead != scope.Bead {
+		if filter.Task != "" && filter.Task != scope.Task {
 			return qmpExit(qmpErr(qmpNotAuthorized, nil,
-				"worker %s may not read events for another bead", scope.Bead), asJSON, e.Stdout)
+				"worker %s may not read events for another task", scope.Task), asJSON, e.Stdout)
 		}
-		filter.Bead = scope.Bead
+		filter.Task = scope.Task
 	}
 
 	useScoped := cursorStr != "" || *scopedFlag || (isWorker && !sinceSet)
@@ -265,7 +265,7 @@ func eventsPollOrWaitCmd(e eventsCmdEnv, args []string, wait bool) error {
 		since = v
 	}
 
-	// Workers using --since still stay pinned to their own bead and receive
+	// Workers using --since still stay pinned to their own task and receive
 	// scoped output without global sequence-gap disclosure if requested via
 	// --scoped/--cursor; for explicit --since, validate non-worker scope.
 	if isWorker {
@@ -307,11 +307,11 @@ func writeEventPollResponse(w io.Writer, resp EventPollResponse, asJSON bool) er
 	fmt.Fprintf(w, "events: %d %s (next_since=%d, latest_seq=%d, has_more=%t, truncated=%t)\n",
 		len(resp.Events), plural(len(resp.Events), "event"), resp.NextSince, resp.LatestSeq, resp.HasMore, resp.Truncated)
 	for _, ev := range resp.Events {
-		bead := ev.Subject.Bead
-		if bead == "" {
-			bead = "-"
+		task := ev.Subject.Task
+		if task == "" {
+			task = "-"
 		}
-		fmt.Fprintf(w, "#%d  %s  %s  %s  %s\n", ev.Seq, ev.At.UTC().Format(time.RFC3339), ev.Kind, bead, ev.Text)
+		fmt.Fprintf(w, "#%d  %s  %s  %s  %s\n", ev.Seq, ev.At.UTC().Format(time.RFC3339), ev.Kind, task, ev.Text)
 	}
 	return nil
 }
@@ -325,11 +325,11 @@ func writeScopedEventPage(w io.Writer, page ScopedEventPage, asJSON bool) error 
 	fmt.Fprintf(w, "events: %d %s (has_more=%t, next_cursor=%s)\n",
 		len(page.Events), plural(len(page.Events), "event"), page.HasMore, page.NextCursor)
 	for _, ev := range page.Events {
-		bead := ev.Subject.Bead
-		if bead == "" {
-			bead = "-"
+		task := ev.Subject.Task
+		if task == "" {
+			task = "-"
 		}
-		fmt.Fprintf(w, "%s  %s  %s  %s\n", ev.At.UTC().Format(time.RFC3339), ev.Kind, bead, ev.Text)
+		fmt.Fprintf(w, "%s  %s  %s  %s\n", ev.At.UTC().Format(time.RFC3339), ev.Kind, task, ev.Text)
 	}
 	return nil
 }

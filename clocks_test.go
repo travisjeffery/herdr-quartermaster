@@ -95,42 +95,42 @@ func TestBuildClockSnapshotLeaseTTLs(t *testing.T) {
 		}
 	}
 
-	// Bead with its own standing level must NOT inherit the global L8 lease.
-	ownStanding := Bead{ID: "task-own", Labels: []string{"autonomy:4"}}
-	ownSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Bead: &ownStanding}, now)
+	// Task with its own standing level must NOT inherit the global L8 lease.
+	ownStanding := Task{ID: "task-own", Labels: []string{"autonomy:4"}}
+	ownSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Task: &ownStanding}, now)
 	if len(ownSnap.Leases) != 0 {
-		t.Errorf("bead with own standing level inherited global lease: %+v", ownSnap.Leases)
+		t.Errorf("task with own standing level inherited global lease: %+v", ownSnap.Leases)
 	}
 
-	// Bead without an own-level label inherits the global lease.
-	inherit := Bead{ID: "task-global"}
-	inhSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Bead: &inherit}, now)
+	// Task without an own-level label inherits the global lease.
+	inherit := Task{ID: "task-global"}
+	inhSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Task: &inherit}, now)
 	if len(inhSnap.Leases) != 1 || inhSnap.Leases[0].Target != "global" || inhSnap.Leases[0].Remaining != "1h42m" {
-		t.Errorf("inheriting bead lease = %+v, want global 1h42m", inhSnap.Leases)
+		t.Errorf("inheriting task lease = %+v, want global 1h42m", inhSnap.Leases)
 	}
 
-	// Bead with its own lease gets its per-bead lease.
-	ownLeased := Bead{ID: "task-1", Labels: []string{"autonomy:9"}}
-	leasedSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Bead: &ownLeased}, now)
+	// Task with its own lease gets its per-task lease.
+	ownLeased := Task{ID: "task-1", Labels: []string{"autonomy:9"}}
+	leasedSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Task: &ownLeased}, now)
 	if len(leasedSnap.Leases) != 1 || leasedSnap.Leases[0].Target != "task-1" || leasedSnap.Leases[0].Remaining != "12m" {
-		t.Errorf("leased bead = %+v, want task-1 12m", leasedSnap.Leases)
+		t.Errorf("leased task = %+v, want task-1 12m", leasedSnap.Leases)
 	}
 
-	// Bead without an own-level label follows AutonomyConfig.level: ignores a
-	// stray per-bead lease entry and uses the global lease (or none if no global lease).
-	strayNoOwn := Bead{ID: "task-1"}
-	straySnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Bead: &strayNoOwn}, now)
+	// Task without an own-level label follows AutonomyConfig.level: ignores a
+	// stray per-task lease entry and uses the global lease (or none if no global lease).
+	strayNoOwn := Task{ID: "task-1"}
+	straySnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: state, Task: &strayNoOwn}, now)
 	if len(straySnap.Leases) != 1 || straySnap.Leases[0].Target != "global" || straySnap.Leases[0].Remaining != "1h42m" {
-		t.Errorf("bead without ownLevel with stray per-bead lease = %+v, want global 1h42m", straySnap.Leases)
+		t.Errorf("task without ownLevel with stray per-task lease = %+v, want global 1h42m", straySnap.Leases)
 	}
-	onlyPerBead := autonomyState{
+	onlyPerTask := autonomyState{
 		Leases: map[string]autonomyLease{
 			"task-1": {Level: 9, Until: now.Add(12 * time.Minute)},
 		},
 	}
-	noGlobalSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: onlyPerBead, Bead: &strayNoOwn}, now)
+	noGlobalSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Autonomy: onlyPerTask, Task: &strayNoOwn}, now)
 	if len(noGlobalSnap.Leases) != 0 {
-		t.Errorf("bead without ownLevel matched per-bead lease without global lease: %+v", noGlobalSnap.Leases)
+		t.Errorf("task without ownLevel matched per-task lease without global lease: %+v", noGlobalSnap.Leases)
 	}
 
 	// Corrupt autonomy state fails safe with zero leases.
@@ -146,13 +146,13 @@ func TestBuildClockSnapshotDelegationWaits(t *testing.T) {
 	dl8 := now.Add(8*time.Minute + 50*time.Second)
 	dlPast := now.Add(-2 * time.Minute)
 	ds := []Delegation{
-		{ID: "dlg-111111111111", Bead: "task-1", State: DelegationRunning, Deadline: &dl45},
-		{ID: "dlg-222222222222", Bead: "task-2", State: DelegationQueued},
-		{ID: "dlg-333333333333", Bead: "task-1", State: DelegationDone, Terminal: true, Deadline: &dl8},
-		{ID: "dlg-444444444444", Bead: "task-3", State: DelegationRunning, Deadline: &dlPast},
-		{ID: "dlg-555555555555", Bead: "task-4", State: DelegationQueued}, // no wait or deadline
-		{ID: "dlg-666666666666", Bead: "task-5", State: DelegationRunning, Deadline: &dl45},
-		{ID: "dlg-777777777777", Bead: "task-6", State: DelegationQueued},
+		{ID: "dlg-111111111111", Task: "task-1", State: DelegationRunning, Deadline: &dl45},
+		{ID: "dlg-222222222222", Task: "task-2", State: DelegationQueued},
+		{ID: "dlg-333333333333", Task: "task-1", State: DelegationDone, Terminal: true, Deadline: &dl8},
+		{ID: "dlg-444444444444", Task: "task-3", State: DelegationRunning, Deadline: &dlPast},
+		{ID: "dlg-555555555555", Task: "task-4", State: DelegationQueued}, // no wait or deadline
+		{ID: "dlg-666666666666", Task: "task-5", State: DelegationRunning, Deadline: &dl45},
+		{ID: "dlg-777777777777", Task: "task-6", State: DelegationQueued},
 	}
 	waits := map[string]delegationWaitState{
 		"dlg-111111111111": {Deadline: dl8},                        // earlier than persisted 45m deadline
@@ -179,11 +179,11 @@ func TestBuildClockSnapshotDelegationWaits(t *testing.T) {
 		t.Errorf("delegation[3] = %+v, want dlg-444444444444 expired", snap.Delegations[3])
 	}
 
-	// Bead-scoped snapshot includes only delegations for that bead.
-	b := Bead{ID: "task-1"}
-	beadSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Delegations: ds, WaitByID: waits, Bead: &b}, now)
-	if len(beadSnap.Delegations) != 1 || beadSnap.Delegations[0].ID != "dlg-111111111111" {
-		t.Errorf("bead-scoped delegations = %+v, want only dlg-111111111111", beadSnap.Delegations)
+	// Task-scoped snapshot includes only delegations for that task.
+	b := Task{ID: "task-1"}
+	taskSnap := buildClockSnapshot(clockInputs{Cfg: defaultConfig(), Delegations: ds, WaitByID: waits, Task: &b}, now)
+	if len(taskSnap.Delegations) != 1 || taskSnap.Delegations[0].ID != "dlg-111111111111" {
+		t.Errorf("task-scoped delegations = %+v, want only dlg-111111111111", taskSnap.Delegations)
 	}
 }
 
@@ -216,7 +216,7 @@ func TestBuildClockSnapshotRollingBudgetHeadroom(t *testing.T) {
 	recs := []journalRecord{
 		// Outside rolling 1h window -> ignored.
 		{At: now.Add(-budgetWindow - time.Second), Kind: journalCheck, Action: "dispatch", Pass: true},
-		{At: now.Add(-budgetWindow - time.Second), Kind: journalAuto, Bead: "task-1", Class: 7},
+		{At: now.Add(-budgetWindow - time.Second), Kind: journalAuto, Task: "task-1", Class: 7},
 		// Future entry relative to both now and now+19m -> ignored.
 		{At: now.Add(time.Hour), Kind: journalCheck, Action: "dispatch", Pass: true},
 		// Failed dispatch check -> ignored (only passed checks spend dispatch budget).
@@ -225,15 +225,15 @@ func TestBuildClockSnapshotRollingBudgetHeadroom(t *testing.T) {
 		{At: now.Add(-42 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true},
 		{At: now.Add(-20 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true},
 		{At: now.Add(-5 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true},
-		// Valid per-bead steps & applies for task-1 (oldest exactly at boundary -60m -> next in <1m).
-		{At: now.Add(-budgetWindow), Kind: journalAuto, Bead: "task-1", Class: 3},
-		{At: now.Add(-15 * time.Minute), Kind: journalAuto, Bead: "task-1", Class: 6},
-		// Different bead -> ignored for task-1.
-		{At: now.Add(-5 * time.Minute), Kind: journalAuto, Bead: "task-other", Class: 7},
+		// Valid per-task steps & applies for task-1 (oldest exactly at boundary -60m -> next in <1m).
+		{At: now.Add(-budgetWindow), Kind: journalAuto, Task: "task-1", Class: 3},
+		{At: now.Add(-15 * time.Minute), Kind: journalAuto, Task: "task-1", Class: 6},
+		// Different task -> ignored for task-1.
+		{At: now.Add(-5 * time.Minute), Kind: journalAuto, Task: "task-other", Class: 7},
 	}
 
-	b := Bead{ID: "task-1"}
-	snap := buildClockSnapshot(clockInputs{Cfg: cfg, Journal: recs, Bead: &b}, now)
+	b := Task{ID: "task-1"}
+	snap := buildClockSnapshot(clockInputs{Cfg: cfg, Journal: recs, Task: &b}, now)
 	if snap.Budget.Dispatches.Used != 3 || snap.Budget.Dispatches.Remaining == nil || *snap.Budget.Dispatches.Remaining != 0 || snap.Budget.Dispatches.NextResetIn != "18m" {
 		t.Fatalf("dispatches budget = %+v, want used=3 remaining=0 next=18m", snap.Budget.Dispatches)
 	}
@@ -245,7 +245,7 @@ func TestBuildClockSnapshotRollingBudgetHeadroom(t *testing.T) {
 	}
 
 	// Advancing clock by 19 minutes rolls off the oldest dispatch and the boundary step.
-	later := buildClockSnapshot(clockInputs{Cfg: cfg, Journal: recs, Bead: &b}, now.Add(19*time.Minute))
+	later := buildClockSnapshot(clockInputs{Cfg: cfg, Journal: recs, Task: &b}, now.Add(19*time.Minute))
 	if later.Budget.Dispatches.Used != 2 || *later.Budget.Dispatches.Remaining != 1 || later.Budget.Dispatches.NextResetIn != "21m" {
 		t.Fatalf("later dispatches = %+v, want used=2 remaining=1 next=21m", later.Budget.Dispatches)
 	}
@@ -256,7 +256,7 @@ func TestBuildClockSnapshotRollingBudgetHeadroom(t *testing.T) {
 	// Zero limits report unlimited cleanly.
 	unlimCfg := defaultConfig()
 	unlimCfg.Autonomy.Budget = BudgetConfig{}
-	unlim := buildClockSnapshot(clockInputs{Cfg: unlimCfg, Journal: recs, Bead: &b}, now)
+	unlim := buildClockSnapshot(clockInputs{Cfg: unlimCfg, Journal: recs, Task: &b}, now)
 	if !unlim.Budget.Dispatches.Unlimited || !unlim.Budget.Steps.Unlimited || !unlim.Budget.Applies.Unlimited {
 		t.Fatalf("zero budget limits should be unlimited: %+v", unlim.Budget)
 	}
@@ -348,11 +348,11 @@ func TestLoadClockSnapshotEndToEnd(t *testing.T) {
 	if err := appendJournal(journalRecord{At: now.Add(-15 * time.Minute), Kind: journalCheck, Action: "dispatch", Pass: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalAuto, Bead: "task-1", Class: 4}); err != nil {
+	if err := appendJournal(journalRecord{At: now.Add(-10 * time.Minute), Kind: journalAuto, Task: "task-1", Class: 4}); err != nil {
 		t.Fatal(err)
 	}
 	dl := now.Add(12 * time.Minute)
-	d, err := CreateDelegation(DelegationRequest{Goal: "verify rollout", Bead: "task-1", Deadline: &dl}, now.Add(-time.Minute))
+	d, err := CreateDelegation(DelegationRequest{Goal: "verify rollout", Task: "task-1", Deadline: &dl}, now.Add(-time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,12 +381,12 @@ func TestBuildClockSnapshotBudgetFailsClosedOnJournalError(t *testing.T) {
 	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
 	cfg := defaultConfig()
 	cfg.Autonomy.Budget = BudgetConfig{Steps: 10, Applies: 2, Dispatches: 5}
-	b := Bead{ID: "task-1"}
+	b := Task{ID: "task-1"}
 
 	snap := buildClockSnapshot(clockInputs{
 		Cfg:        cfg,
 		JournalErr: errors.New("read journal: permission denied"),
-		Bead:       &b,
+		Task:       &b,
 	}, now)
 	if !snap.Budget.Unavailable {
 		t.Fatalf("Budget.Unavailable = false, want true: %+v", snap.Budget)
@@ -448,9 +448,9 @@ func TestCompactClockSnapshotAndWorkerHeaderUntil(t *testing.T) {
 			},
 		},
 		Delegations: []Delegation{
-			{ID: "dlg-111111111111", Bead: "b-1", State: DelegationRunning, Deadline: &dl1},
-			{ID: "dlg-222222222222", Bead: "b-2", State: DelegationRunning, Deadline: &dl2},
-			{ID: "dlg-333333333333", Bead: "b-3", State: DelegationRunning, Deadline: &dl3},
+			{ID: "dlg-111111111111", Task: "b-1", State: DelegationRunning, Deadline: &dl1},
+			{ID: "dlg-222222222222", Task: "b-2", State: DelegationRunning, Deadline: &dl2},
+			{ID: "dlg-333333333333", Task: "b-3", State: DelegationRunning, Deadline: &dl3},
 		},
 	}, now)
 	comp := compactClockSnapshot(snap)
@@ -463,8 +463,8 @@ func TestCompactClockSnapshotAndWorkerHeaderUntil(t *testing.T) {
 
 	// Worker headers include absolute UTC until timestamps so delayed outbox
 	// delivery cannot overstate remaining TTL.
-	b := Bead{ID: "b-1", Labels: []string{"autonomy:8"}}
-	beadSnap := buildClockSnapshot(clockInputs{
+	b := Task{ID: "b-1", Labels: []string{"autonomy:8"}}
+	taskSnap := buildClockSnapshot(clockInputs{
 		Cfg: defaultConfig(),
 		Autonomy: autonomyState{
 			Leases: map[string]autonomyLease{
@@ -472,11 +472,11 @@ func TestCompactClockSnapshotAndWorkerHeaderUntil(t *testing.T) {
 			},
 		},
 		Delegations: []Delegation{
-			{ID: "dlg-111111111111", Bead: "b-1", State: DelegationRunning, Deadline: &dl1},
+			{ID: "dlg-111111111111", Task: "b-1", State: DelegationRunning, Deadline: &dl1},
 		},
-		Bead: &b,
+		Task: &b,
 	}, now)
-	hdr := formatWorkerClocksHeader(beadSnap, false)
+	hdr := formatWorkerClocksHeader(taskSnap, false)
 	for _, want := range []string{
 		"lease L8 expires in 1d (until 2026-12-10 15:00Z)",
 		"delegation dlg-111111111111 deadline 5m (until 15:05Z)",

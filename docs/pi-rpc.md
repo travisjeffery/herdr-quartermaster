@@ -56,11 +56,11 @@ and parked native-adopted/fresh-handoff workers do not need a live agent row.
 The board lists open tasks; use the CLI for a closed task's retained history:
 
 ```sh
-quartermaster rpc view <bead>
-quartermaster rpc inspect <bead>          # normalized visibility JSON
-quartermaster rpc history <bead>         # one saved-session page
-quartermaster rpc feed <bead>            # one execution-log page
-quartermaster rpc history <bead> <cursor> # reconnect after a returned cursor
+quartermaster rpc view <task>
+quartermaster rpc inspect <task>          # normalized visibility JSON
+quartermaster rpc history <task>         # one saved-session page
+quartermaster rpc feed <task>            # one execution-log page
+quartermaster rpc history <task> <cursor> # reconnect after a returned cursor
 ```
 
 These entrypoints never dispatch, activate, resume, prompt, cancel, stop, fork,
@@ -176,10 +176,10 @@ separate coordinator-owned step; no worker needs `HERDR_ENV` or a pane.
 For one **explicitly selected, authorized** native worker:
 
 ```sh
-quartermaster rpc status <bead>          # inspect live capability and identity
-quartermaster rpc stop-graceful <bead>  # existing class-3 lifecycle gate
+quartermaster rpc status <task>          # inspect live capability and identity
+quartermaster rpc stop-graceful <task>  # existing class-3 lifecycle gate
 # Only after confirmed exit and separate authorization to resume:
-quartermaster rpc resume <bead>
+quartermaster rpc resume <task>
 ```
 
 `stop-graceful` is a distinct supervisor operation, not an extra field on
@@ -274,24 +274,24 @@ exact session, preserved conversation prefix and unchanged receipts, parking and
 worktree. Pi may append normal model/thinking metadata on opening a session;
 prefix preservation does not require whole-session byte equality.
 
-## Dispatch an actual bead
+## Dispatch an actual task
 
-Use a fresh bead whose branch/worktree does not already exist:
+Use a fresh task whose branch/worktree does not already exist:
 
 ```sh
-quartermaster dispatch <bead> --backend pi-rpc --agent pi
-quartermaster rpc status <bead>
-quartermaster tell <bead> 'Inspect the tests next.'
-quartermaster rpc output <bead>
-quartermaster rpc events <bead>
-quartermaster rpc cancel <bead>
-quartermaster rpc stop <bead>
-quartermaster rpc resume <bead>
-quartermaster tell <bead> 'Read the bead and continue from the saved work.'
+quartermaster dispatch <task> --backend pi-rpc --agent pi
+quartermaster rpc status <task>
+quartermaster tell <task> 'Inspect the tests next.'
+quartermaster rpc output <task>
+quartermaster rpc events <task>
+quartermaster rpc cancel <task>
+quartermaster rpc stop <task>
+quartermaster rpc resume <task>
+quartermaster tell <task> 'Read the task and continue from the saved work.'
 ```
 
 `dispatch` uses the standard dispatch autonomy check (class 3 for `next` or
-`schedule:*` beads, class 5 for unselected beads, or higher for targeted
+`schedule:*` tasks, class 5 for unselected tasks, or higher for targeted
 rollout / autoresearch spend), while `resume`, `cancel` and `stop` use the
 existing class-3 autonomy check. `--by <operator>` is only for a decision
 **actually made by the operator**, not a way for an agent to override the dial.
@@ -306,28 +306,28 @@ omitted):
 
 - An explicit non-`pi` `--agent` (`claude`, `codex`, `muse`, `agy`, `auto`) or
   a role configured with a non-`pi` `agent` routes to `herdr` instead of
-  failing, while still refusing to create a duplicate Herdr worker if the bead
+  failing, while still refusing to create a duplicate Herdr worker if the task
   already has a `pi-rpc` reservation.
 - Plain default dispatches ignore `worker_agent` and run `pi` under `pi-rpc`.
-- Single-bead board dispatch (`Enter`, `i`, `D`, and `N` create+dispatch)
-  dispatches implicit `pi-rpc` beads without pane focus, stays in the board to
+- Single-task board dispatch (`Enter`, `i`, `D`, and `N` create+dispatch)
+  dispatches implicit `pi-rpc` tasks without pane focus, stays in the board to
   show the started status, and refreshes native visibility so `Enter` or `V`
   can open the read-only conversation view; non-`pi` agent keys and non-`pi`
   roles continue to dispatch on Herdr with pane focus.
-- `quartermaster focus <bead>` refuses an existing `pi-rpc` reservation without
+- `quartermaster focus <task>` refuses an existing `pi-rpc` reservation without
   touching Herdr (never creating a duplicate pane), focuses an already-running
   Herdr worker even when `worker_backend = "pi-rpc"`, dispatches a fresh
-  implicit `pi-rpc` bead without pane focus, and focuses a fresh Herdr worker
+  implicit `pi-rpc` task without pane focus, and focuses a fresh Herdr worker
   for non-`pi` `--agent` or roles.
-- `quartermaster resume [<bead>...] [--agent K] [--backend herdr|pi-rpc]`
+- `quartermaster resume [<task>...] [--agent K] [--backend herdr|pi-rpc]`
   resumes unreserved legacy tasks (with an existing verified linked worktree or
-  role directory and no `rpc/<bead>/worker.json`) onto native `pi-rpc` when
+  role directory and no `rpc/<task>/worker.json`) onto native `pi-rpc` when
   `worker_backend = "pi-rpc"` is the effective backend (or `--backend pi-rpc`
   is passed explicitly) and the task is local and `pi`-eligible (`kind == "pi"`
   and resolved role agent compatible with `pi`). Under `rpcLease`, it creates
-  the native `rpc/<bead>/worker.json` reservation in the verified existing
+  the native `rpc/<task>/worker.json` reservation in the verified existing
   worktree or role directory without recreating or clobbering files or
-  branches, reuses an exact unambiguous saved v3 `pi` session for that bead and
+  branches, reuses an exact unambiguous saved v3 `pi` session for that task and
   directory if cleanly discoverable (honoring recorded `pi` shift-handoff
   session IDs) or otherwise starts a fresh guarded `pi-rpc` session, and sends
   the standard resume prompt. Explicit `--backend herdr` keeps legacy tasks on
@@ -335,7 +335,7 @@ omitted):
   remote hosts; under implicit `worker_backend = "pi-rpc"`, explicit non-`pi`
   `--agent` values (`claude`, `codex`, `muse`, `agy`), non-`pi` assignees/roles,
   and remote hosts fall back to Herdr automatically. Already-reserved native
-  beads (`rpcExists`) keep their existing behavior: single-bead `resume <bead>`
+  tasks (`rpcExists`) keep their existing behavior: single-task `resume <task>`
   calls `rpcResume` with no replay (and refuses `--backend herdr` or non-`pi`
   `--agent`), never creating a duplicate Herdr pane.
 
@@ -370,7 +370,7 @@ conflicting CLI arguments are refused. All configured/global extensions still
 load normally; the quartermaster guard is always loaded explicitly.
 
 Live native workers join `quartermaster context`, ticker messaging and the
-normal `prompt`/`answer` ask-gate flow. Their `rpc:<bead>` handle is not a pane.
+normal `prompt`/`answer` ask-gate flow. Their `rpc:<task>` handle is not a pane.
 `rpc status`, `output`, `events`, `tell`, `receipt`, `cancel`, `stop` and `resume`
 work with no Herdr installed. The existing coordinator UI still requires Herdr; the separate opt-in
 [headless post-merge coordinator](pi-headless.md) does not. If Herdr
@@ -381,7 +381,7 @@ not absence from that combined list as proof a TUI worker died.
 ## Explicit adoption of existing pi TUI workers
 
 Adoption is **Linux/local, pi-to-pi only**. It never stops a process, closes a
-pane, claims a bead, changes task status, sends a prompt, or changes defaults.
+pane, claims a task, changes task status, sends a prompt, or changes defaults.
 Claude/Codex/Muse classifiers, sandboxes and transcripts are not equivalent:
 keep those workers intact as named exceptions. A later cross-harness path
 needs an explicit durable handoff into a fresh session and verified guard
@@ -395,9 +395,9 @@ python3 scripts/pi-adoption-trial.py --model openai-codex/gpt-6-astra
 ```
 
 The isolated trial starts one tools-disabled real pi TUI on a private PTY,
-using fixture Herdr/Beads and a scratch linked checkout; then adopts its exact
+using fixture Herdr/Tasks and a scratch linked checkout; then adopts its exact
 session. It verifies history, parking, refusal while the old owner lives,
-refusal to activate a needs_me bead, explicit tell after activation, and
+refusal to activate a needs_me task, explicit tell after activation, and
 untracked-file preservation. It retains private evidence and stops its own
 processes. Use `--binary /absolute/installed/quartermaster` to test an installed
 build; run from the matching source checkout so the TUI guard matches.
@@ -416,20 +416,20 @@ compatibility: argv parity does not certify a TUI-only approval extension.
 
 For each eligible idle code-only pi worker, one at a time:
 
-1. Save a private before inventory: bead/status/blocker, exact pane, process
+1. Save a private before inventory: task/status/blocker, exact pane, process
    tree, worktree/branch, dirty/untracked files and transcript pointer.
-2. `quartermaster rpc prepare <bead> <exact-pane>` atomically reserves it.
+2. `quartermaster rpc prepare <task> <exact-pane>` atomically reserves it.
    This requires idle/done Herdr state plus an idle guard socket and no pending
-   ask, a linked bead-owned worktree whose branch matches the bead
-   (`onBeadBranch`, including dash-normalized dot task IDs such as
+   ask, a linked task-owned worktree whose branch matches the task
+   (`onTaskBranch`, including dash-normalized dot task IDs such as
    `tj/task-1-2-...` for `task-1.2`), matching presence-and-value guard
    environment parity against `append(os.Environ(), cfg.Agents["pi"].Env...)`
    across `prepare`, `adopt`, and `rpcServe` (including `QUARTERMASTER_BIN` and
    unset-vs-empty `QUARTERMASTER_PI_BASH_HOOKS`, while allowing configured
    non-guard `[agents.pi] env` entries and rejecting protected layer/runtime
    overrides such as `QUARTERMASTER_LAYER`), and a v3 session for the exact worktree
-   cwd whose session ID matches either `<bead>` or a shift-handoff ID
-   `<bead>-shift-<N>` (preserved end-to-end through `rpc adopt`, `rpcServe`,
+   cwd whose session ID matches either `<task>` or a shift-handoff ID
+   `<task>-shift-<N>` (preserved end-to-end through `rpc adopt`, `rpcServe`,
    and `rpc status`). Full launch argv must match the configured guarded launch
    when present; when Linux Node.js rewrites `/proc/<pid>/cmdline` to bare
    `["pi"]`, `prepare` still requires all live guard and identity proofs (sole
@@ -439,7 +439,7 @@ For each eligible idle code-only pi worker, one at a time:
    idle ping with no pending ask, matching optional guard session metadata when
    reported, guard environment parity, and exact v3 session file/cwd match),
    while continuing to fail closed whenever full argv is present and differs.
-   The checkpoint in `worker.json` includes bead context, original descendants,
+   The checkpoint in `worker.json` includes task context, original descendants,
    git status/content digest (including initialized git submodules up to
    bounded depth 16, failing closed on invalid submodule entries, nesting limit
    overflow, or submodule HEAD/dirty drift between `prepare` and `adopt`), and
@@ -449,10 +449,10 @@ For each eligible idle code-only pi worker, one at a time:
    gracefully stop **that exact process only**. Pi handles SIGTERM with an
    orderly session shutdown. Wait for it and its recorded descendants to exit;
    never force-kill to pass an adoption check. Keep its pane.
-4. `quartermaster rpc adopt <bead>` requires proof of exit, a fresh successful
+4. `quartermaster rpc adopt <task>` requires proof of exit, a fresh successful
    Herdr listing, the original pane back at its original shell, unchanged
    branch/HEAD/index/working/untracked state, preserved session prefix and
-   unchanged bead status/assignee. It starts the exact saved session **parked**.
+   unchanged task status/assignee. It starts the exact saved session **parked**.
    `rpc resume` cannot bypass an unfinished prepare.
 5. Verify live `rpc status` says `parked` with the exact session file/ID,
    inspect `events` (no `agent_start`) and the preserved session history,
@@ -460,7 +460,7 @@ For each eligible idle code-only pi worker, one at a time:
    coordinator can see it as blocked. Only then close that one original pane
    after freshly verifying it is still the original idle shell.
 6. Keep blocked/needs_me workers parked on their exact unanswered question.
-   Migration is not approval. `rpc activate <bead>` is a separate class-3
+   Migration is not approval. `rpc activate <task>` is a separate class-3
    action, refuses anything other than a healthy idle in_progress worker,
    and sends no prompt. Use it only after verification and when substantive
    continuation is separately authorized; then `tell` works normally.
@@ -498,13 +498,13 @@ above is unchanged, including its full process-census refusal cases.
    Inspect the source transcript and process tree; independently detached jobs
    or ambiguous worktree ownership remain exceptions, not a reason to kill
    another process. Preserve all original transcripts and files.
-2. Write a private JSON file with absolute `cwd` (the bead's linked worktree),
+2. Write a private JSON file with absolute `cwd` (the task's linked worktree),
    absolute `transcript` (the original harness's exact transcript file), and
    `context` (current progress, the unanswered question **verbatim**, relevant
    evidence/PRs and the next separately authorized step). When a legacy pane
    reports a stale home-directory cwd, establish the actual worktree from its
-   transcript and bead rather than guessing from the current pane directory.
-3. `quartermaster rpc handoff-prepare <bead> <exact-pane> <handoff.json>`
+   transcript and task rather than guessing from the current pane directory.
+3. `quartermaster rpc handoff-prepare <task> <exact-pane> <handoff.json>`
    reserves the existing checkout under the usual lease/admission locks. It
    saves task context, transcript prefix, source process identities and a raw
    checkout fingerprint (including initialized submodules). It neither stops
@@ -512,7 +512,7 @@ above is unchanged, including its full process-census refusal cases.
 4. Reconfirm the exact source identity and safe checkpoint; gracefully stop
    only that source process. Wait for its recorded descendants and remaining
    source-session processes to exit. No force-kill or blanket process command.
-   `quartermaster rpc handoff <bead>` checks those exits, the original idle
+   `quartermaster rpc handoff <task>` checks those exits, the original idle
    shell, fresh Herdr ownership, unchanged files/history and task status, then
    starts a bounded, **parked** pi replacement. Its new v3 session contains
    only a freshly authored handoff custom message (no converted source entries
@@ -564,7 +564,7 @@ A detached supervisor process owns pi's stdin/stdout for the worker's lifetime.
 Short-lived CLI/coordinator exits do not interrupt it. Each client reconnects
 to the same private Unix socket; no request is replayed on reconnect.
 
-After pi exits, `rpc resume` (or `resume <bead>` for one explicitly named native
+After pi exits, `rpc resume` (or `resume <task>` for one explicitly named native
 worker) opens **the exact session file returned by pi's `get_state`**. This
 restores conversation history, not an interrupted tool, running shell, pending
 queue or automatic continuation. It sends **no resume prompt**: inspect the
@@ -595,8 +595,8 @@ For scripts, give the prompt a stable ID and reuse **that same ID and text**
 when reconnecting:
 
 ```sh
-quartermaster rpc tell <bead> review-001 'Review the changed tests.'
-quartermaster rpc receipt <bead> review-001
+quartermaster rpc tell <task> review-001 'Review the changed tests.'
+quartermaster rpc receipt <task> review-001
 ```
 
 Receipts are atomically persisted and fsynced **before** writing to pi:
@@ -651,7 +651,7 @@ worker run.
 
 ## Files, limits and recovery
 
-All native data is under `<state dir>/rpc/<bead>/`:
+All native data is under `<state dir>/rpc/<task>/`:
 
 - `worker.json`: backend reservation, argv, worktree and branch; adoption or fresh-handoff checkpoint/context when applicable.
 - `parked`: durable migration barrier, removed only by explicit activation.
@@ -721,16 +721,16 @@ still applies either way.
 ## Rollout and rollback
 
 1. Build/test the branch and run the isolated trial above.
-2. After review, try a fresh, code-only bead with explicit `--backend pi-rpc`.
+2. After review, try a fresh, code-only task with explicit `--backend pi-rpc`.
 3. Inspect guard behavior, status, receipts and saved-session resume before
    optionally selecting a default for **future** dispatches. Never migrate
    active sessions implicitly.
 
-Rollback: `quartermaster rpc stop <bead>`, verify the socket is gone and the
+Rollback: `quartermaster rpc stop <task>`, verify the socket is gone and the
 saved status says stopped (disconnected CLI status is only cached evidence),
 and remove `worker_backend = "pi-rpc"` if you set it. Use
-`dispatch <different-fresh-bead> --backend herdr --agent pi` for the explicit
-TUI fallback. Stopping does not release the bead or delete history/worktrees.
+`dispatch <different-fresh-task> --backend herdr --agent pi` for the explicit
+TUI fallback. Stopping does not release the task or delete history/worktrees.
 Do not delete a lease or reservation to force a second writer.
 
 `resolve` refuses native reservations and `sweep` skips their worktrees. Use

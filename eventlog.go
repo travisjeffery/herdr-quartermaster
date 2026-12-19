@@ -219,7 +219,7 @@ func (s eventLogSink) Emit(e qmpEvent) error {
 func sanitizeEventLogEvent(e qmpEvent) qmpEvent {
 	e.Text = sanitizeDesktopText(e.Text)
 	e.Subject = qmpSubject{
-		Bead:     sanitizeDesktopText(e.Subject.Bead),
+		Task:     sanitizeDesktopText(e.Subject.Task),
 		Run:      sanitizeDesktopText(e.Subject.Run),
 		Decision: sanitizeDesktopText(e.Subject.Decision),
 		Message:  sanitizeDesktopText(e.Subject.Message),
@@ -541,7 +541,7 @@ func toStoreProtocolEvent(e qmpEvent) store.ProtocolEvent {
 		At:       e.At,
 		Audience: slices.Clone(e.Audience),
 		Subject: store.EventSubject{
-			Bead:     e.Subject.Bead,
+			Task:     e.Subject.Task,
 			Run:      e.Subject.Run,
 			Decision: e.Subject.Decision,
 			Message:  e.Subject.Message,
@@ -562,7 +562,7 @@ func fromStoreProtocolEvent(e store.ProtocolEvent) qmpEvent {
 		At:       e.At,
 		Audience: slices.Clone(e.Audience),
 		Subject: qmpSubject{
-			Bead:     e.Subject.Bead,
+			Task:     e.Subject.Task,
 			Run:      e.Subject.Run,
 			Decision: e.Subject.Decision,
 			Message:  e.Subject.Message,
@@ -581,7 +581,7 @@ func toStoreEventPollRequest(req EventPollRequest) store.EventPollRequest {
 		Filter: store.EventFilter{
 			Kinds:     slices.Clone(req.Filter.Kinds),
 			Audiences: slices.Clone(req.Filter.Audiences),
-			Bead:      req.Filter.Bead,
+			Task:      req.Filter.Task,
 		},
 	}
 }
@@ -608,7 +608,7 @@ func toStoreScopedPollRequest(req ScopedEventPollRequest) store.ScopedEventPollR
 			PrincipalID:   req.Scope.PrincipalID,
 			RevocationGen: req.Scope.RevocationGen,
 			Audience:      req.Scope.Audience,
-			Bead:          req.Scope.Bead,
+			Task:          req.Scope.Task,
 			Projection:    req.Scope.Projection,
 			StreamKind:    req.Scope.StreamKind,
 			Sort:          req.Scope.Sort,
@@ -617,7 +617,7 @@ func toStoreScopedPollRequest(req ScopedEventPollRequest) store.ScopedEventPollR
 		Filter: store.EventFilter{
 			Kinds:     slices.Clone(req.Filter.Kinds),
 			Audiences: slices.Clone(req.Filter.Audiences),
-			Bead:      req.Filter.Bead,
+			Task:      req.Filter.Task,
 		},
 		Cursor:         req.Cursor,
 		Limit:          req.Limit,
@@ -641,7 +641,7 @@ func fromStoreScopedPage(p store.ScopedEventPage) ScopedEventPage {
 			At:       se.At,
 			Audience: slices.Clone(se.Audience),
 			Subject: qmpSubject{
-				Bead:     se.Subject.Bead,
+				Task:     se.Subject.Task,
 				Run:      se.Subject.Run,
 				Decision: se.Subject.Decision,
 				Message:  se.Subject.Message,
@@ -1044,19 +1044,19 @@ func readEventLogSnapshotLocked(minSeq int64) (eventLogSnapshot, error) {
 // ---------------------------------------------------------------------------
 // Filtering & local CLI poll/wait
 
-// EventFilter filters events by kind, audience, and/or subject bead.
+// EventFilter filters events by kind, audience, and/or subject task.
 type EventFilter struct {
 	Kinds     []string
 	Audiences []string
-	Bead      string
+	Task      string
 }
 
 func validateEventFilter(f EventFilter) (EventFilter, error) {
 	var out EventFilter
-	out.Bead = strings.TrimSpace(f.Bead)
-	if out.Bead != "" && !beadName.MatchString(out.Bead) {
-		return EventFilter{}, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"},
-			"bead %q is not a valid bead id", out.Bead)
+	out.Task = strings.TrimSpace(f.Task)
+	if out.Task != "" && !taskName.MatchString(out.Task) {
+		return EventFilter{}, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey},
+			"task %q is not a valid task id", out.Task)
 	}
 	for _, k := range f.Kinds {
 		k = strings.TrimSpace(k)
@@ -1090,7 +1090,7 @@ func validateEventFilter(f EventFilter) (EventFilter, error) {
 }
 
 func (f EventFilter) matches(e qmpEvent) bool {
-	if f.Bead != "" && e.Subject.Bead != f.Bead {
+	if f.Task != "" && e.Subject.Task != f.Task {
 		return false
 	}
 	if len(f.Kinds) > 0 {
@@ -1130,11 +1130,11 @@ func (f EventFilter) matches(e qmpEvent) bool {
 func (f EventFilter) filterHash() string {
 	norm := struct {
 		Audiences []string `json:"audiences"`
-		Bead      string   `json:"bead"`
+		Task      string   `json:"bead"` // compat: phase B (#434)
 		Kinds     []string `json:"kinds"`
 	}{
 		Audiences: f.Audiences,
-		Bead:      f.Bead,
+		Task:      f.Task,
 		Kinds:     f.Kinds,
 	}
 	if norm.Audiences == nil {
@@ -1337,7 +1337,7 @@ type CursorScope struct {
 	PrincipalID   string // backend-derived principal (e.g. "device:handheld-1", "worker:task-14", "local:operator")
 	RevocationGen string // principal/allowlist generation; changes invalidate cursors with 403 not_authorized
 	Audience      string // caller-bound audience scope ("" for fleet)
-	Bead          string // caller-bound bead scope ("" for fleet)
+	Task          string // caller-bound task scope ("" for fleet)
 	Projection    string // projection profile (e.g. "minimal", "full", "worker", "device")
 	StreamKind    string // "events", "runs", or "decisions"
 	Sort          string // stable sort key (e.g. "seq_asc", "created_at_asc")
@@ -1350,7 +1350,7 @@ func (s CursorScope) principalScopeHash() string {
 	_, _ = h.Write([]byte{0})
 	_, _ = io.WriteString(h, s.Audience)
 	_, _ = h.Write([]byte{0})
-	_, _ = io.WriteString(h, s.Bead)
+	_, _ = io.WriteString(h, s.Task)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -1728,12 +1728,12 @@ func pollEventLogScopedWithBounds(req ScopedEventPollRequest) (ScopedEventPage, 
 	if !req.GrantExpiresAt.IsZero() && !now.Before(req.GrantExpiresAt.UTC()) {
 		return ScopedEventPage{}, EventCursorBounds{}, qmpErr(qmpNotAuthorized, nil, "caller grant has expired")
 	}
-	// Enforce scope-level bead & audience constraints into the effective filter.
-	if scope.Bead != "" {
-		if filter.Bead != "" && filter.Bead != scope.Bead {
-			return ScopedEventPage{}, EventCursorBounds{}, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
+	// Enforce scope-level task & audience constraints into the effective filter.
+	if scope.Task != "" {
+		if filter.Task != "" && filter.Task != scope.Task {
+			return ScopedEventPage{}, EventCursorBounds{}, qmpErr(qmpNotAuthorized, nil, "requested task is outside caller scope")
 		}
-		filter.Bead = scope.Bead
+		filter.Task = scope.Task
 	}
 	if scope.Audience != "" {
 		if len(filter.Audiences) > 0 {

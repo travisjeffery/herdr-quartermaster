@@ -173,7 +173,7 @@ func shimBinary() (string, error) {
 }
 
 // execEnv is what a local worker's pane exports beyond agentEnv to route
-// through the executor: its bead's socket, and the shims first on PATH. With
+// through the executor: its task's socket, and the shims first on PATH. With
 // no executor running and no configured Postgres store it is empty (S1: routing
 // is advisory); under Postgres it still prepends the bd-only shim directory so
 // bd routes through quartermaster bd-compat.
@@ -185,7 +185,7 @@ func execEnv(id string) string {
 		}
 		return bdShimEnvFor(pg)
 	}
-	env := " QUARTERMASTER_EXEC_SOCKET=" + shellQuote(beadSocket(id))
+	env := " QUARTERMASTER_EXEC_SOCKET=" + shellQuote(taskSocket(id))
 	qm, err := shimBinary()
 	if err != nil {
 		return env
@@ -691,7 +691,7 @@ func liveShimRun() shimRun {
 }
 
 // runCmd is `quartermaster run -- <tool> <argv>`, what a shim runs: lower the
-// argv and send it to the executor on the bead's socket, or run the real tool
+// argv and send it to the executor on the task's socket, or run the real tool
 // when the argv is outside the table. Recognized GitHub mutations fail
 // closed without an executor; other tools retain their advisory fallback.
 func runCmd(args []string, r shimRun) error {

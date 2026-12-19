@@ -97,7 +97,7 @@ func (s *rpcSupervisor) compactWorkerIfDue(epoch int64) {
 	ready := s.compactReadyLocked(epoch)
 	p, id, file := s.proc, s.status.SessionID, s.status.SessionFile
 	s.mu.Unlock()
-	if !ready || p == nil || rpcParked(s.worker.Bead) {
+	if !ready || p == nil || rpcParked(s.worker.Task) {
 		return
 	}
 	u, ok := piContextTokens(p, id, file)
@@ -155,17 +155,17 @@ func (s *rpcSupervisor) compactReadyLocked(epoch int64) bool {
 
 func (s *rpcSupervisor) workerTaskStatus() (string, error) {
 	if s.taskStatus != nil {
-		return s.taskStatus(s.worker.Bead)
+		return s.taskStatus(s.worker.Task)
 	}
-	b, err := (Beads{}).Show(s.worker.Bead)
+	b, err := (Tasks{}).Show(s.worker.Task)
 	return b.Status, err
 }
 
 func (s *rpcSupervisor) noteWorkerTask(text string) error {
 	if s.noteTask != nil {
-		return s.noteTask(s.worker.Bead, text)
+		return s.noteTask(s.worker.Task, text)
 	}
-	return (Beads{actor: "quartermaster"}).Note(s.worker.Bead, text)
+	return (Tasks{actor: "quartermaster"}).Note(s.worker.Task, text)
 }
 
 // requestPiCompact asks pi to compact its session, steering the summary with

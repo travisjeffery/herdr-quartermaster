@@ -24,7 +24,7 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 
 	cases := []struct {
 		name      string
-		beadJSON  string
+		taskJSON  string
 		role      string
 		level     int
 		by        string
@@ -33,7 +33,7 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 	}{
 		{
 			name:      "dev target class 5 blocked at L4",
-			beadJSON:  `[{"id":"roll-dev-4","title":"Rollout to dev","status":"open","labels":["role:rollout","rollout-target:dev"]}]`,
+			taskJSON:  `[{"id":"roll-dev-4","title":"Rollout to dev","status":"open","labels":["role:rollout","rollout-target:dev"]}]`,
 			level:     4,
 			by:        "coordinator",
 			wantAllow: false,
@@ -41,21 +41,21 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 		},
 		{
 			name:      "dev target class 5 allowed at L5",
-			beadJSON:  `[{"id":"roll-dev-5","title":"Rollout to dev","status":"open","labels":["role:rollout","rollout-target:dev"]}]`,
+			taskJSON:  `[{"id":"roll-dev-5","title":"Rollout to dev","status":"open","labels":["role:rollout","rollout-target:dev"]}]`,
 			level:     5,
 			by:        "coordinator",
 			wantAllow: true,
 		},
 		{
 			name:      "latest dev target class 5 allowed at L5",
-			beadJSON:  `[{"id":"roll-latest-5","title":"Rollout to latest","status":"open","labels":["role:rollout","rollout-target:latest"]}]`,
+			taskJSON:  `[{"id":"roll-latest-5","title":"Rollout to latest","status":"open","labels":["role:rollout","rollout-target:latest"]}]`,
 			level:     5,
 			by:        "coordinator",
 			wantAllow: true,
 		},
 		{
 			name:      "staging target class 6 blocked at L5",
-			beadJSON:  `[{"id":"roll-stg-5","title":"Rollout to staging","status":"open","labels":["role:rollout","rollout-target:staging"]}]`,
+			taskJSON:  `[{"id":"roll-stg-5","title":"Rollout to staging","status":"open","labels":["role:rollout","rollout-target:staging"]}]`,
 			level:     5,
 			by:        "coordinator",
 			wantAllow: false,
@@ -63,14 +63,14 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 		},
 		{
 			name:      "staging target class 6 allowed at L6",
-			beadJSON:  `[{"id":"roll-stg-6","title":"Rollout to staging","status":"open","labels":["role:rollout","rollout-target:staging"]}]`,
+			taskJSON:  `[{"id":"roll-stg-6","title":"Rollout to staging","status":"open","labels":["role:rollout","rollout-target:staging"]}]`,
 			level:     6,
 			by:        "coordinator",
 			wantAllow: true,
 		},
 		{
 			name:      "prod target class 7 blocked at L6",
-			beadJSON:  `[{"id":"roll-prod-6","title":"Rollout to prod","status":"open","labels":["role:rollout","rollout-target:prod"]}]`,
+			taskJSON:  `[{"id":"roll-prod-6","title":"Rollout to prod","status":"open","labels":["role:rollout","rollout-target:prod"]}]`,
 			level:     6,
 			by:        "coordinator",
 			wantAllow: false,
@@ -78,21 +78,21 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 		},
 		{
 			name:      "prod target class 7 allowed by TJ",
-			beadJSON:  `[{"id":"roll-prod-tj","title":"Rollout to prod","status":"open","labels":["role:rollout","rollout-target:prod"]}]`,
+			taskJSON:  `[{"id":"roll-prod-tj","title":"Rollout to prod","status":"open","labels":["role:rollout","rollout-target:prod"]}]`,
 			level:     4,
 			by:        "TJ",
 			wantAllow: true,
 		},
 		{
 			name:      "untargeted rollout with next remains class 3 at L4",
-			beadJSON:  `[{"id":"roll-plain-next","title":"Rollout check","status":"open","labels":["next","role:rollout"]}]`,
+			taskJSON:  `[{"id":"roll-plain-next","title":"Rollout check","status":"open","labels":["next","role:rollout"]}]`,
 			level:     4,
 			by:        "coordinator",
 			wantAllow: true,
 		},
 		{
 			name:      "untargeted rollout without next is class 5 blocked at L4",
-			beadJSON:  `[{"id":"roll-plain-4","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
+			taskJSON:  `[{"id":"roll-plain-4","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
 			level:     4,
 			by:        "coordinator",
 			wantAllow: false,
@@ -100,7 +100,7 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 		},
 		{
 			name:      "untargeted rollout without next is class 5 allowed at L5",
-			beadJSON:  `[{"id":"roll-plain-5","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
+			taskJSON:  `[{"id":"roll-plain-5","title":"Rollout check","status":"open","labels":["role:rollout"]}]`,
 			level:     5,
 			by:        "coordinator",
 			wantAllow: true,
@@ -113,9 +113,9 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 			_ = os.Remove(filepath.Join(dir, "herdr.log"))
 			c := cfg
 			c.Autonomy.Level = tc.level
-			t.Setenv("FAKE_BEAD", tc.beadJSON)
-			var raw []Bead
-			if err := json.Unmarshal([]byte(tc.beadJSON), &raw); err != nil {
+			t.Setenv("FAKE_BEAD", tc.taskJSON)
+			var raw []Task
+			if err := json.Unmarshal([]byte(tc.taskJSON), &raw); err != nil {
 				t.Fatal(err)
 			}
 			msg, err := dispatch(c, newHerdr(), raw[0].ID, DispatchOpts{Role: tc.role, By: tc.by})
@@ -132,13 +132,13 @@ func TestDispatchAutonomyClassGatingForRolloutTargets(t *testing.T) {
 				t.Fatalf("expected error containing %q, got err=%v msg=%q", tc.wantErr, err, msg)
 			}
 			if hasLine(logLines(t, dir, "bd"), "update "+raw[0].ID+" --claim") {
-				t.Error("denied rollout dispatch should not claim bead")
+				t.Error("denied rollout dispatch should not claim task")
 			}
 		})
 	}
 }
 
-func TestDispatchAutonomyClassForSelectedVsUnselectedBeads(t *testing.T) {
+func TestDispatchAutonomyClassForSelectedVsUnselectedTasks(t *testing.T) {
 	dir := fakeRoleTools(t)
 	cfg := hostsConfig()
 	cfg.Gates.Mode = gateModeStrict
@@ -146,7 +146,7 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedBeads(t *testing.T) {
 
 	cases := []struct {
 		name      string
-		beadJSON  string
+		taskJSON  string
 		level     int
 		by        string
 		wantAllow bool
@@ -154,55 +154,55 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedBeads(t *testing.T) {
 		wantErr   string
 	}{
 		{
-			name:      "unselected open bead blocked at L3 as class 5",
-			beadJSON:  `[{"id":"unsel-3","title":"Backlog task","status":"open"}]`,
+			name:      "unselected open task blocked at L3 as class 5",
+			taskJSON:  `[{"id":"unsel-3","title":"Backlog task","status":"open"}]`,
 			level:     3,
 			by:        "coordinator",
 			wantAllow: false,
 			wantErr:   "class 5",
 		},
 		{
-			name:      "unselected open bead blocked at L4 as class 5",
-			beadJSON:  `[{"id":"unsel-4","title":"Backlog task","status":"open"}]`,
+			name:      "unselected open task blocked at L4 as class 5",
+			taskJSON:  `[{"id":"unsel-4","title":"Backlog task","status":"open"}]`,
 			level:     4,
 			by:        "coordinator",
 			wantAllow: false,
 			wantErr:   "class 5",
 		},
 		{
-			name:      "unselected open bead allowed at L5 as class 5",
-			beadJSON:  `[{"id":"unsel-5","title":"Backlog task","status":"open"}]`,
+			name:      "unselected open task allowed at L5 as class 5",
+			taskJSON:  `[{"id":"unsel-5","title":"Backlog task","status":"open"}]`,
 			level:     5,
 			by:        "coordinator",
 			wantAllow: true,
 			wantNote:  "AUTO: [coordinator L5 C5]",
 		},
 		{
-			name:      "unselected open bead allowed by operator at L2",
-			beadJSON:  `[{"id":"unsel-op","title":"Backlog task","status":"open"}]`,
+			name:      "unselected open task allowed by operator at L2",
+			taskJSON:  `[{"id":"unsel-op","title":"Backlog task","status":"open"}]`,
 			level:     2,
 			by:        "human",
 			wantAllow: true,
 		},
 		{
-			name:      "next bead blocked at L2 as class 3",
-			beadJSON:  `[{"id":"next-2","title":"Selected task","status":"open","labels":["next"]}]`,
+			name:      "next task blocked at L2 as class 3",
+			taskJSON:  `[{"id":"next-2","title":"Selected task","status":"open","labels":["next"]}]`,
 			level:     2,
 			by:        "coordinator",
 			wantAllow: false,
 			wantErr:   "class 3",
 		},
 		{
-			name:      "next bead allowed at L3 as class 3",
-			beadJSON:  `[{"id":"next-3","title":"Selected task","status":"open","labels":["next"]}]`,
+			name:      "next task allowed at L3 as class 3",
+			taskJSON:  `[{"id":"next-3","title":"Selected task","status":"open","labels":["next"]}]`,
 			level:     3,
 			by:        "coordinator",
 			wantAllow: true,
 			wantNote:  "AUTO: [coordinator L3 C3]",
 		},
 		{
-			name:      "schedule bead allowed at L3 as class 3",
-			beadJSON:  `[{"id":"sched-3","title":"Daily distill","status":"open","labels":["schedule:daily-distill"]}]`,
+			name:      "schedule task allowed at L3 as class 3",
+			taskJSON:  `[{"id":"sched-3","title":"Daily distill","status":"open","labels":["schedule:daily-distill"]}]`,
 			level:     3,
 			by:        "coordinator",
 			wantAllow: true,
@@ -210,7 +210,7 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedBeads(t *testing.T) {
 		},
 		{
 			name:      "empty schedule label fails closed as class 5 at L4",
-			beadJSON:  `[{"id":"sched-empty","title":"Malformed schedule","status":"open","labels":["schedule:"]}]`,
+			taskJSON:  `[{"id":"sched-empty","title":"Malformed schedule","status":"open","labels":["schedule:"]}]`,
 			level:     4,
 			by:        "coordinator",
 			wantAllow: false,
@@ -224,9 +224,9 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedBeads(t *testing.T) {
 			_ = os.Remove(filepath.Join(dir, "herdr.log"))
 			c := cfg
 			c.Autonomy.Level = tc.level
-			t.Setenv("FAKE_BEAD", tc.beadJSON)
-			var raw []Bead
-			if err := json.Unmarshal([]byte(tc.beadJSON), &raw); err != nil {
+			t.Setenv("FAKE_BEAD", tc.taskJSON)
+			var raw []Task
+			if err := json.Unmarshal([]byte(tc.taskJSON), &raw); err != nil {
 				t.Fatal(err)
 			}
 			msg, err := dispatch(c, newHerdr(), raw[0].ID, DispatchOpts{By: tc.by})
@@ -243,13 +243,13 @@ func TestDispatchAutonomyClassForSelectedVsUnselectedBeads(t *testing.T) {
 				t.Fatalf("expected errNotAutonomous containing %q, got err=%v msg=%q", tc.wantErr, err, msg)
 			}
 			if hasLine(logLines(t, dir, "bd"), "update "+raw[0].ID+" --claim") {
-				t.Error("denied dispatch should not claim bead")
+				t.Error("denied dispatch should not claim task")
 			}
 		})
 	}
 
-	// Verify pi-rpc backend enforces the same Class 5 gate for unselected beads at L4.
-	t.Run("pi-rpc unselected open bead blocked at L4 as class 5", func(t *testing.T) {
+	// Verify pi-rpc backend enforces the same Class 5 gate for unselected tasks at L4.
+	t.Run("pi-rpc unselected open task blocked at L4 as class 5", func(t *testing.T) {
 		shortState, err := os.MkdirTemp("", "qm-rpc-*")
 		if err != nil {
 			t.Fatal(err)
@@ -296,14 +296,14 @@ esac
 		t.Fatalf("expected non-implementer --rollout-target error, got %v", err)
 	}
 
-	// Happy path: dispatch implementer with --rollout-target dev creates sibling rollout bead blocked on impl-1.
+	// Happy path: dispatch implementer with --rollout-target dev creates sibling rollout task blocked on impl-1.
 	t.Setenv("FAKE_BEAD", `[{"id":"impl-1","title":"Ship cache","status":"open","priority":2,"parent":"epic-7","labels":["repo:infra"]}]`)
 	t.Setenv("FAKE_BEADS_LIST", `[]`)
 	msg, err := dispatch(cfg, newHerdr(), "impl-1", DispatchOpts{RolloutTarget: "dev", By: "coordinator"})
 	if err != nil {
 		t.Fatalf("dispatch --rollout-target dev: %v", err)
 	}
-	if !strings.Contains(msg, "chained rollout bead roll-99 (target dev, class 5) blocked on impl-1") {
+	if !strings.Contains(msg, "chained rollout task roll-99 (target dev, class 5) blocked on impl-1") {
 		t.Fatalf("dispatch msg missing chained rollout summary: %q", msg)
 	}
 	fullBDLog := strings.Join(logLines(t, dir, "bd"), "\n")
@@ -316,7 +316,7 @@ esac
 		}
 	}
 	if strings.Contains(fullBDLog, "--parent impl-1") {
-		t.Errorf("rollout bead must not be parented under impl-1:\n%s", fullBDLog)
+		t.Errorf("rollout task must not be parented under impl-1:\n%s", fullBDLog)
 	}
 }
 
@@ -328,24 +328,24 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	cfg.Autonomy.Prod = []string{"*prod*"}
 	cfg.Autonomy.Dev = []string{"dev*", "latest"}
 
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "impl-10", Title: "Add queue worker", Status: StatusInProgress, Priority: 1, Parent: "epic-2"},
 	}
-	var created []BeadCreateOpts
+	var created []TaskCreateOpts
 	var notes []string
 	env := rolloutChainEnv{
-		show: func(id string) (Bead, error) {
-			for _, b := range beads {
+		show: func(id string) (Task, error) {
+			for _, b := range tasks {
 				if b.ID == id {
 					return b, nil
 				}
 			}
-			return Bead{}, errBeadNotFound
+			return Task{}, errTaskNotFound
 		},
-		nonClosed: func() ([]Bead, error) { return slices.Clone(beads), nil },
-		createBead: func(opts BeadCreateOpts) (Bead, error) {
+		nonClosed: func() ([]Task, error) { return slices.Clone(tasks), nil },
+		createTask: func(opts TaskCreateOpts) (Task, error) {
 			created = append(created, opts)
-			b := Bead{
+			b := Task{
 				ID:           "roll-10",
 				Title:        opts.Title,
 				Status:       StatusOpen,
@@ -355,14 +355,14 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 				Description:  opts.Description,
 				Dependencies: []Dependency{{DependsOn: opts.BlockedBy[0], Type: "blocks"}},
 			}
-			beads = append(beads, b)
+			tasks = append(tasks, b)
 			return b, nil
 		},
 		note: func(id, text string) error {
 			notes = append(notes, id+": "+text)
 			return nil
 		},
-		enforce: func(b Bead, action, by string) (string, error) {
+		enforce: func(b Task, action, by string) (string, error) {
 			return allow(b.ID, by, action, classHousekeeping, 5, "")
 		},
 	}
@@ -376,7 +376,7 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &res1); err != nil {
 		t.Fatalf("unmarshal chain JSON: %v", err)
 	}
-	if !res1.Created || res1.RolloutBead != "roll-10" || res1.TargetClass != 5 {
+	if !res1.Created || res1.RolloutTask != "roll-10" || res1.TargetClass != 5 {
 		t.Fatalf("unexpected first chain result: %+v", res1)
 	}
 	if len(created) != 1 || created[0].Parent != "epic-2" {
@@ -392,7 +392,7 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &res2); err != nil {
 		t.Fatalf("unmarshal second chain JSON: %v", err)
 	}
-	if res2.Created || res2.RolloutBead != "roll-10" || len(created) != 1 {
+	if res2.Created || res2.RolloutTask != "roll-10" || len(created) != 1 {
 		t.Fatalf("second chain should reuse roll-10: res=%+v created=%d", res2, len(created))
 	}
 
@@ -405,15 +405,15 @@ func TestRolloutChainCLIIdempotentAndStatus(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &rows); err != nil || len(rows) != 1 {
 		t.Fatalf("unexpected rollout status JSON: %v\n%s", err, buf.String())
 	}
-	if rows[0].Bead != "roll-10" || rows[0].Target != "dev" || rows[0].TargetClass != 5 || !rows[0].AutoAllowed || !slices.Equal(rows[0].BlockedBy, []string{"impl-10"}) {
+	if rows[0].Task != "roll-10" || rows[0].Target != "dev" || rows[0].TargetClass != 5 || !rows[0].AutoAllowed || !slices.Equal(rows[0].BlockedBy, []string{"impl-10"}) {
 		t.Fatalf("unexpected status row: %+v", rows[0])
 	}
 
-	// liveRolloutChainEnv enforces Class 3 bead creation even when impl lacks next at L4.
+	// liveRolloutChainEnv enforces Class 3 task creation even when impl lacks next at L4.
 	cfgL4 := cfg
 	cfgL4.Autonomy.Level = 4
 	liveEnv := liveRolloutChainEnv(cfgL4)
-	if prefix, err := liveEnv.enforce(Bead{ID: "impl-10", Status: StatusInProgress}, "dispatch", "coordinator"); err != nil || prefix != "AUTO: [coordinator L4 C3]" {
+	if prefix, err := liveEnv.enforce(Task{ID: "impl-10", Status: StatusInProgress}, "dispatch", "coordinator"); err != nil || prefix != "AUTO: [coordinator L4 C3]" {
 		t.Fatalf("liveRolloutChainEnv enforce at L4 = %q, %v; want AUTO: [coordinator L4 C3]", prefix, err)
 	}
 }
@@ -436,7 +436,7 @@ func TestDispatchResourceLockBlocksConcurrentAndAllowsForceOrRelease(t *testing.
 		}
 	}
 	if hasLine(logLines(t, dir, "bd"), "update task-2 --claim") {
-		t.Error("locked dispatch must not claim bead")
+		t.Error("locked dispatch must not claim task")
 	}
 	if hasLine(logLines(t, dir, "herdr"), "worktree create") || hasLine(logLines(t, dir, "herdr"), "agent start") {
 		t.Error("locked dispatch must not create worktree or start agent")
@@ -462,7 +462,7 @@ func TestDispatchResourceLockBlocksConcurrentAndAllowsForceOrRelease(t *testing.
 		t.Fatalf("dispatch --force should override held lock: %v", err)
 	}
 	if !hasLine(logLines(t, dir, "bd"), "update task-2 --claim") {
-		t.Error("forced dispatch should claim bead")
+		t.Error("forced dispatch should claim task")
 	}
 
 	// 5. Once holder-1 closes (or removes the lock label), dispatch succeeds without --force.
@@ -831,7 +831,7 @@ func TestOpenCoordinatorDelegatedGuardsLayer2(t *testing.T) {
 func TestOpenCoordinatorDirectRetiresStaleDeskDecisions(t *testing.T) {
 	cfg, bin, calls := startCoordinatorHarness(t, "")
 	withHandoffLookup(t, "")
-	decision, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-one", Key: "needs_me|task-one|fp", Question: "RUN: make deploy", At: t0})
+	decision, err := writeDeskEvent(DeskEvent{Kind: DeskDecisionNeeded, Task: "task-one", Key: "needs_me|task-one|fp", Question: "RUN: make deploy", At: t0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -898,7 +898,7 @@ func TestDispatchAndCoordinatorActionableCLIErrors(t *testing.T) {
 }
 
 func TestBriefSingleWorkerDiagnosisToFixGuidance(t *testing.T) {
-	b := Bead{ID: "task-77", Title: "Diagnose and fix flaky retry", Status: StatusInProgress}
+	b := Task{ID: "task-77", Title: "Diagnose and fix flaky retry", Status: StatusInProgress}
 	for name, useGitHub := range map[string]bool{"github": true, "forge-agnostic": false} {
 		got := briefWithForge(b, "alice/task-77-retry", "/wt/task-77", "", "", useGitHub)
 		for _, want := range []string{
@@ -966,14 +966,14 @@ func TestDispatchCalibratedRoleEffortWiring(t *testing.T) {
 			cfg := hostsConfig()
 			cfg.WorkerAgent = tc.kind
 			cfg.Roles = tc.rolesCfg
-			beadID := "eff-" + strconv.Itoa(i+1)
-			t.Setenv("FAKE_BEAD", `[{"id":"`+beadID+`","title":"Calibrated effort test","status":"open","labels":["next"]}]`)
-			if _, err := dispatch(cfg, newHerdr(), beadID, DispatchOpts{Role: tc.role}); err != nil {
+			taskID := "eff-" + strconv.Itoa(i+1)
+			t.Setenv("FAKE_BEAD", `[{"id":"`+taskID+`","title":"Calibrated effort test","status":"open","labels":["next"]}]`)
+			if _, err := dispatch(cfg, newHerdr(), taskID, DispatchOpts{Role: tc.role}); err != nil {
 				t.Fatalf("dispatch(%s, %s): %v", tc.kind, tc.role, err)
 			}
 			var startLine string
 			for _, l := range logLines(t, dir, "herdr") {
-				if strings.HasPrefix(l, "agent start "+beadID+" ") {
+				if strings.HasPrefix(l, "agent start "+taskID+" ") {
 					startLine = l
 					break
 				}
@@ -1103,7 +1103,7 @@ func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
 		}
 	})
 
-	t.Run("implicit worker_backend=pi-rpc routes bead role:browser label to herdr", func(t *testing.T) {
+	t.Run("implicit worker_backend=pi-rpc routes task role:browser label to herdr", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		t.Setenv("FAKE_BEAD", `[{"id":"fb-role2","title":"Browser label","status":"open","labels":["next","role:browser"]}]`)
 		msg, err := dispatch(cfg, newHerdr(), "fb-role2", DispatchOpts{By: cfg.operatorName()})
@@ -1114,13 +1114,13 @@ func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
 			t.Fatalf("msg = %q, want started claude on fb-role2", msg)
 		}
 		if rpcExists("fb-role2") {
-			t.Fatal("role:browser bead unexpectedly created pi-rpc reservation")
+			t.Fatal("role:browser task unexpectedly created pi-rpc reservation")
 		}
 	})
 
 	t.Run("implicit worker_backend=pi-rpc still protects existing pi-rpc reservation on fallback", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
-		if err := writeTestJSON(filepath.Join(rpcDir("fb-res"), "worker.json"), rpcWorker{Bead: "fb-res", Cwd: t.TempDir()}); err != nil {
+		if err := writeTestJSON(filepath.Join(rpcDir("fb-res"), "worker.json"), rpcWorker{Task: "fb-res", Cwd: t.TempDir()}); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("FAKE_BEAD", `[{"id":"fb-res","title":"Reserved native","status":"in_progress","labels":["next","role:browser"]}]`)
@@ -1152,7 +1152,7 @@ func TestDispatchImplicitPiRPCFallbackAndReservations(t *testing.T) {
 	})
 }
 
-func TestFocusBeadUnderPiRPCDefault(t *testing.T) {
+func TestFocusTaskUnderPiRPCDefault(t *testing.T) {
 	dir := fakeRoleTools(t)
 	fakePiTool(t, dir, piAutoListing, 0)
 	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
@@ -1170,14 +1170,14 @@ func TestFocusBeadUnderPiRPCDefault(t *testing.T) {
 
 	t.Run("existing pi-rpc reservation fails closed without touching herdr", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
-		if err := writeTestJSON(filepath.Join(rpcDir("foc-rpc"), "worker.json"), rpcWorker{Bead: "foc-rpc", Cwd: t.TempDir()}); err != nil {
+		if err := writeTestJSON(filepath.Join(rpcDir("foc-rpc"), "worker.json"), rpcWorker{Task: "foc-rpc", Cwd: t.TempDir()}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := focusBead(cfg, newHerdr(), "foc-rpc", "", ""); err == nil || !strings.Contains(err.Error(), "belongs to pi-rpc and has no pane") {
-			t.Fatalf("focusBead(existing pi-rpc) err = %v, want belongs to pi-rpc and has no pane", err)
+		if _, err := focusTask(cfg, newHerdr(), "foc-rpc", "", ""); err == nil || !strings.Contains(err.Error(), "belongs to pi-rpc and has no pane") {
+			t.Fatalf("focusTask(existing pi-rpc) err = %v, want belongs to pi-rpc and has no pane", err)
 		}
-		if _, err := focusBead(cfg, newHerdr(), "foc-rpc", "claude", ""); err == nil || !strings.Contains(err.Error(), "belongs to pi-rpc and has no pane") {
-			t.Fatalf("focusBead(existing pi-rpc, claude) err = %v, want belongs to pi-rpc and has no pane", err)
+		if _, err := focusTask(cfg, newHerdr(), "foc-rpc", "claude", ""); err == nil || !strings.Contains(err.Error(), "belongs to pi-rpc and has no pane") {
+			t.Fatalf("focusTask(existing pi-rpc, claude) err = %v, want belongs to pi-rpc and has no pane", err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "herdr.log")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("herdr called for existing pi-rpc reservation:\n%s", strings.Join(logLines(t, dir, "herdr"), "\n"))
@@ -1187,9 +1187,9 @@ func TestFocusBeadUnderPiRPCDefault(t *testing.T) {
 	t.Run("existing herdr worker is focused even when worker_backend=pi-rpc", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"foc-herdr","kind":"claude","status":"idle","pane_id":"w2:p1"}]`)
-		msg, err := focusBead(cfg, newHerdr(), "foc-herdr", "", "")
+		msg, err := focusTask(cfg, newHerdr(), "foc-herdr", "", "")
 		if err != nil {
-			t.Fatalf("focusBead(existing herdr): %v", err)
+			t.Fatalf("focusTask(existing herdr): %v", err)
 		}
 		if !strings.Contains(msg, "focused the agent already on foc-herdr") {
 			t.Fatalf("msg = %q, want focused the agent already on foc-herdr", msg)
@@ -1203,9 +1203,9 @@ func TestFocusBeadUnderPiRPCDefault(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
 		t.Setenv("FAKE_BEAD", `[{"id":"foc-br","title":"Browser focus","status":"open","labels":["next","role:browser"]}]`)
-		msg, err := focusBead(cfg, newHerdr(), "foc-br", "", "")
+		msg, err := focusTask(cfg, newHerdr(), "foc-br", "", "")
 		if err != nil {
-			t.Fatalf("focusBead(browser): %v", err)
+			t.Fatalf("focusTask(browser): %v", err)
 		}
 		if !strings.Contains(msg, "started claude on foc-br") {
 			t.Fatalf("msg = %q, want started claude on foc-br", msg)
@@ -1215,7 +1215,7 @@ func TestFocusBeadUnderPiRPCDefault(t *testing.T) {
 		}
 	})
 
-	t.Run("fresh implementer bead dispatches pi-rpc without failing on Focus: true", func(t *testing.T) {
+	t.Run("fresh implementer task dispatches pi-rpc without failing on Focus: true", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		t.Setenv("FAKE_LOCAL_AGENTS", `[]`)
 		t.Setenv("FAKE_BEAD", `[{"id":"foc-new","title":"Fresh native focus","status":"open","labels":["next"]}]`)
@@ -1224,19 +1224,19 @@ func TestFocusBeadUnderPiRPCDefault(t *testing.T) {
 		startRPCSupervisor = func(string) error { return stopSentinel }
 		t.Cleanup(func() { startRPCSupervisor = prevStart })
 
-		_, err := focusBead(cfg, newHerdr(), "foc-new", "", "")
+		_, err := focusTask(cfg, newHerdr(), "foc-new", "", "")
 		if !errors.Is(err, stopSentinel) {
-			t.Fatalf("focusBead err = %v, want %v (must not fail on Focus: true)", err, stopSentinel)
+			t.Fatalf("focusTask err = %v, want %v (must not fail on Focus: true)", err, stopSentinel)
 		}
 		if !rpcExists("foc-new") {
-			t.Fatalf("expected focusBead to create pi-rpc worker reservation for foc-new")
+			t.Fatalf("expected focusTask to create pi-rpc worker reservation for foc-new")
 		}
 	})
 }
 
 func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	b := Bead{ID: "t-1234", Title: "Migrate task guidance", Status: StatusInProgress, Labels: []string{"rollout-target:dev"}}
+	b := Task{ID: "t-1234", Title: "Migrate task guidance", Status: StatusInProgress, Labels: []string{"rollout-target:dev"}}
 	directCfg := Config{
 		Repo:            "/r",
 		Repos:           map[string]string{"infra": "/infra"},
@@ -1253,7 +1253,7 @@ func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
 	h := ShiftHandoff{ShiftNumber: 2, Workdir: "/w/t-1234", Branch: "alice/t-1234", Worktree: true, Role: roleImplementer}
 	dlg := Delegation{
 		ID:        "dlg-0123456789ab",
-		Bead:      b.ID,
+		Task:      b.ID,
 		Goal:      "Check rollout status",
 		State:     DelegationRunning,
 		CreatedAt: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
@@ -1276,8 +1276,8 @@ func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
 		"worker-resume":               resumePrompt(b.ID),
 		"chained-rollout-description": buildChainedRolloutDescription(b, "dev", nil),
 		"shift-brief":                 buildShiftBrief(b, roleFor(roleImplementer, true), h, "/state/handoffs/t-1234.json", "", "", ""),
-		"blocker-wake-open":           blockerWakePrompt(b, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
-		"blocker-wake-blocked":        blockerWakePrompt(Bead{ID: "t-1234", Status: StatusBlocked}, []clearedBlocker{{Kind: clearedBlockerDep, BeadID: "t-0001"}}, nil),
+		"blocker-wake-open":           blockerWakePrompt(b, []clearedBlocker{{Kind: clearedBlockerDep, TaskID: "t-0001"}}, nil),
+		"blocker-wake-blocked":        blockerWakePrompt(Task{ID: "t-1234", Status: StatusBlocked}, []clearedBlocker{{Kind: clearedBlockerDep, TaskID: "t-0001"}}, nil),
 	}
 
 	forbidden := []string{
@@ -1291,7 +1291,7 @@ func TestBriefsAndGuidesUseQuartermasterTaskAndMemory(t *testing.T) {
 		"bd remember",
 		"bd close",
 		"`bd`",
-		"Beads (bd)",
+		"Tasks (bd)",
 		"BEADS_DIR",
 	}
 	for name, text := range samples {

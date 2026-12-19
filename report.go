@@ -20,29 +20,29 @@ type MergedPR struct {
 }
 
 type Shipped struct {
-	Bead Bead
+	Task Task
 	PRs  []string
 }
 
 type InFlight struct {
 	Derived ThreadState
-	Bead    Bead
+	Task    Task
 	PR      PR
 	State   string
 }
 
-// AutoSteps are the steps a bead's worker took without the operator: its AUTO: notes.
+// AutoSteps are the steps a task's worker took without the operator: its AUTO: notes.
 type AutoSteps struct {
-	Bead  Bead
+	Task  Task
 	Notes []string
 }
 
 type Report struct {
 	Since    time.Time
 	Shipped  []Shipped
-	Unbeaded []MergedPR
+	Untasked []MergedPR
 	InFlight []InFlight
-	NeedsYou []Bead
+	NeedsYou []Task
 	Auto     []AutoSteps
 	Warnings []string
 }
@@ -81,14 +81,14 @@ func (g GH) MergedSince(since time.Time) ([]MergedPR, error) {
 	return prs, json.Unmarshal(out, &prs)
 }
 
-// gatherReport reads what the report needs: closed and active beads, the
+// gatherReport reads what the report needs: closed and active tasks, the
 // ticker's last PR pass, and merged PRs in every followed repository.
 func gatherReport(cfg Config, since time.Time) (Report, error) {
-	closed, err := Beads{}.list("--status", StatusClosed, "--closed-after", since.UTC().Format(time.RFC3339))
+	closed, err := Tasks{}.list("--status", StatusClosed, "--closed-after", since.UTC().Format(time.RFC3339))
 	if err != nil {
 		return Report{}, err
 	}
-	active, err := Beads{}.list()
+	active, err := Tasks{}.list()
 	if err != nil {
 		return Report{}, err
 	}
@@ -107,16 +107,16 @@ func gatherReport(cfg Config, since time.Time) (Report, error) {
 	return r, nil
 }
 
-// buildReport sorts beads and PRs into the report's sections. A merged PR
-// belongs to a bead when the bead's notes link it, the ticker last saw it as
-// the bead's PR, or it is on the bead's branch.
-func buildReport(since time.Time, closed, active []Bead, merged []MergedPR, st TickerState, branchPrefix string) Report {
+// buildReport sorts tasks and PRs into the report's sections. A merged PR
+// belongs to a task when the task's notes link it, the ticker last saw it as
+// the task's PR, or it is on the task's branch.
+func buildReport(since time.Time, closed, active []Task, merged []MergedPR, st TickerState, branchPrefix string) Report {
 	return buildReportFor(Config{BranchPrefix: branchPrefix}, since, closed, active, merged, st)
 }
 
-func buildReportFor(cfg Config, since time.Time, closed, active []Bead, merged []MergedPR, st TickerState) Report {
+func buildReportFor(cfg Config, since time.Time, closed, active []Task, merged []MergedPR, st TickerState) Report {
 	r := Report{Since: since}
-	links := func(b Bead) []string {
+	links := func(b Task) []string {
 		var urls []string
 		for _, pr := range linkedPRs(st, b) {
 			if pr.URL != "" {
@@ -125,16 +125,16 @@ func buildReportFor(cfg Config, since time.Time, closed, active []Bead, merged [
 		}
 		return urls
 	}
-	var shipped []Bead
+	var shipped []Task
 	for _, b := range closed {
 		if !b.ClosedAt.Before(since) {
 			shipped = append(shipped, b)
 		}
 	}
 	sort.SliceStable(shipped, func(i, j int) bool { return shipped[i].ClosedAt.Before(shipped[j].ClosedAt) })
-	beads := append(append([]Bead{}, shipped...), active...)
+	tasks := append(append([]Task{}, shipped...), active...)
 	linked := map[string]bool{}
-	for _, b := range beads {
+	for _, b := range tasks {
 		for _, u := range links(b) {
 			linked[u] = true
 		}
@@ -148,14 +148,14 @@ func buildReportFor(cfg Config, since time.Time, closed, active []Bead, merged [
 			continue
 		}
 		seen[pr.URL] = true
-		if b, ok := beadForBranch(cfg.BranchPrefix, pr.Head, beads); ok {
+		if b, ok := taskForBranch(cfg.BranchPrefix, pr.Head, tasks); ok {
 			onBranch[b.ID] = append(onBranch[b.ID], pr.URL)
 		} else {
-			r.Unbeaded = append(r.Unbeaded, pr)
+			r.Untasked = append(r.Untasked, pr)
 		}
 	}
 	for _, b := range shipped {
-		r.Shipped = append(r.Shipped, Shipped{Bead: b, PRs: dedupe(append(links(b), onBranch[b.ID]...))})
+		r.Shipped = append(r.Shipped, Shipped{Task: b, PRs: dedupe(append(links(b), onBranch[b.ID]...))})
 	}
 
 	agents := map[string]Agent{}
@@ -181,20 +181,20 @@ func buildReportFor(cfg Config, since time.Time, closed, active []Bead, merged [
 		if state.Kind == ThreadQueued || b.Status == StatusClosed || b.Status == StatusOpen && state.Kind == ThreadBlocked {
 			continue
 		}
-		f := InFlight{Bead: b, Derived: state, State: stateLine(th)}
+		f := InFlight{Task: b, Derived: state, State: stateLine(th)}
 		if state.PR != nil {
 			f.PR = *state.PR
 		}
 		r.InFlight = append(r.InFlight, f)
 	}
-	// Notes carry no time, so a bead touched in the window shows all of its
+	// Notes carry no time, so a task touched in the window shows all of its
 	// AUTO: notes.
-	for _, b := range beads {
+	for _, b := range tasks {
 		if notes := autoNotes(b.Notes); len(notes) > 0 && !b.UpdatedAt.Before(since) {
-			r.Auto = append(r.Auto, AutoSteps{Bead: b, Notes: notes})
+			r.Auto = append(r.Auto, AutoSteps{Task: b, Notes: notes})
 		}
 	}
-	sort.SliceStable(r.InFlight, func(i, j int) bool { return r.InFlight[i].Bead.ID < r.InFlight[j].Bead.ID })
+	sort.SliceStable(r.InFlight, func(i, j int) bool { return r.InFlight[i].Task.ID < r.InFlight[j].Task.ID })
 	sort.SliceStable(r.NeedsYou, func(i, j int) bool { return r.NeedsYou[i].ID < r.NeedsYou[j].ID })
 	return r
 }
@@ -225,8 +225,8 @@ func renderReport(r Report, now time.Time) string {
 		s.WriteString("_None._\n")
 	}
 	for _, it := range r.Shipped {
-		fmt.Fprintf(&s, "- **%s** (`%s`)", oneLine(it.Bead.Title), it.Bead.ID)
-		if reason := oneLine(it.Bead.CloseReason); reason != "" {
+		fmt.Fprintf(&s, "- **%s** (`%s`)", oneLine(it.Task.Title), it.Task.ID)
+		if reason := oneLine(it.Task.CloseReason); reason != "" {
 			fmt.Fprintf(&s, ": %s", reason)
 		}
 		s.WriteString("\n")
@@ -235,11 +235,11 @@ func renderReport(r Report, now time.Time) string {
 		}
 	}
 
-	fmt.Fprintf(&s, "\n## Merged without a bead (%d)\n\n", len(r.Unbeaded))
-	if len(r.Unbeaded) == 0 {
+	fmt.Fprintf(&s, "\n## Merged without a task (%d)\n\n", len(r.Untasked))
+	if len(r.Untasked) == 0 {
 		s.WriteString("_None._\n")
 	}
-	for _, pr := range r.Unbeaded {
+	for _, pr := range r.Untasked {
 		fmt.Fprintf(&s, "- %s: %s\n", oneLine(pr.Title), pr.URL)
 	}
 
@@ -248,7 +248,7 @@ func renderReport(r Report, now time.Time) string {
 		s.WriteString("_None._\n")
 	}
 	for _, f := range r.InFlight {
-		fmt.Fprintf(&s, "- **%s** (`%s`)", oneLine(f.Bead.Title), f.Bead.ID)
+		fmt.Fprintf(&s, "- **%s** (`%s`)", oneLine(f.Task.Title), f.Task.ID)
 		sep := ": "
 		if f.PR.URL != "" {
 			fmt.Fprintf(&s, "%s%s", sep, f.PR.URL)
@@ -268,13 +268,13 @@ func renderReport(r Report, now time.Time) string {
 		fmt.Fprintf(&s, "- **%s** (`%s`): %s\n", oneLine(b.Title), b.ID, needsMeSummaryNote(b.Notes, 300))
 	}
 
-	// Only beads that took steps without the operator have these, so the section shows
+	// Only tasks that took steps without the operator have these, so the section shows
 	// only when there are some. Steps are grouped by class, highest first.
 	if len(r.Auto) > 0 {
 		var steps []autoStep
 		for _, a := range r.Auto {
 			for _, n := range a.Notes {
-				steps = append(steps, autoStep{Bead: a.Bead.ID, Note: n})
+				steps = append(steps, autoStep{Task: a.Task.ID, Note: n})
 			}
 		}
 		fmt.Fprintf(&s, "\n## Done without you (%d)\n\n", len(steps))

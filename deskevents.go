@@ -80,8 +80,8 @@ type DeskEventSource struct {
 // a question with no CLASS line has no class, not class 0.
 type DeskEvent struct {
 	Kind DeskEventKind `json:"kind"`
-	Bead string        `json:"bead,omitempty"`
-	// Target names what a decision with no bead is answered on: the
+	Task string        `json:"bead,omitempty"` // compat: phase B (#434)
+	// Target names what a decision with no task is answered on: the
 	// background coordinator itself (layer2Target) for a question its own pi
 	// raised (layer2decisions.go).
 	Target string `json:"target,omitempty"`
@@ -94,18 +94,18 @@ type DeskEvent struct {
 	Options        []InboxQuestionOption `json:"options,omitempty"`
 	Recommendation *int                  `json:"recommendation,omitempty"`
 	// ExpectHash names the prompt or question instance an answer must
-	// match: quartermaster answer <bead> <choice> --expect <hash> (with
+	// match: quartermaster answer <task> <choice> --expect <hash> (with
 	// --question for a needs_me question).
 	ExpectHash string        `json:"expect_hash,omitempty"`
 	TapLinks   []DeskTapLink `json:"tap_links,omitempty"`
 	// Reason is why a decision reached the operator (deskReason*, or the
 	// needs_me gate's reason, or the alert's inbox kind).
 	Reason string `json:"reason,omitempty"`
-	// Key names the live decision a decision_needed escalates (kind, bead,
+	// Key names the live decision a decision_needed escalates (kind, task,
 	// and prompt hash or question fingerprint), so it escalates once.
 	Key          string   `json:"key,omitempty"`
 	DelegationID string   `json:"delegation_id,omitempty"`
-	Beads        []string `json:"beads,omitempty"`
+	Tasks        []string `json:"beads,omitempty"` // compat: phase B (#434)
 	Evidence     []string `json:"evidence,omitempty"`
 	Summary      string   `json:"summary,omitempty"`
 	// Source is the inbox item an alert escalates; nil otherwise.
@@ -144,7 +144,7 @@ func knownDeskEventKind(k DeskEventKind) bool {
 var deskSlugUnsafe = regexp.MustCompile(`[^a-z0-9_-]+`)
 
 // deskEventSlug names an event's subject in its file name: a delegation
-// result's delegation, else the bead's agent name, else the target, else
+// result's delegation, else the task's agent name, else the target, else
 // the fleet. Never a path separator. A delegation result is named for its
 // delegation and outcome (<stamp>-<delegation id>-<kind>.json), so the
 // one written for a delegation is found by name.
@@ -153,8 +153,8 @@ func deskEventSlug(e DeskEvent) string {
 	switch {
 	case deskDelegationResult(e.Kind) && e.DelegationID != "":
 		raw = e.DelegationID
-	case e.Bead != "":
-		raw = agentName(e.Bead)
+	case e.Task != "":
+		raw = agentName(e.Task)
 	case e.Target != "":
 		raw = e.Target
 	case e.DelegationID != "":
@@ -172,7 +172,7 @@ func deskEventFileName(e DeskEvent) string {
 }
 
 // deskEventNamed reports whether name is a name e is stored under: its own,
-// or for a delegation result about a bead, the bead's, which results were
+// or for a delegation result about a task, the task's, which results were
 // named for before they were named for their delegation.
 func deskEventNamed(name string, e DeskEvent) bool {
 	if name == deskEventFileName(e) {
@@ -180,7 +180,7 @@ func deskEventNamed(name string, e DeskEvent) bool {
 	}
 	legacy := e
 	legacy.DelegationID = ""
-	return deskDelegationResult(e.Kind) && e.Bead != "" && name == deskEventFileName(legacy)
+	return deskDelegationResult(e.Kind) && e.Task != "" && name == deskEventFileName(legacy)
 }
 
 func validateDeskEvent(e DeskEvent) error {
@@ -192,19 +192,19 @@ func validateDeskEvent(e DeskEvent) error {
 	}
 	switch e.Kind {
 	case DeskDecisionNeeded:
-		if e.Bead == "" && e.Source == nil && e.Target == "" {
-			return errors.New("decision_needed needs a bead, a source inbox item or a target")
+		if e.Task == "" && e.Source == nil && e.Target == "" {
+			return errors.New("decision_needed needs a task, a source inbox item or a target")
 		}
-		if e.Target != "" && (e.Bead != "" || e.Target != layer2Target) {
-			return fmt.Errorf("decision_needed's target must be %s, with no bead", layer2Target)
+		if e.Target != "" && (e.Task != "" || e.Target != layer2Target) {
+			return fmt.Errorf("decision_needed's target must be %s, with no task", layer2Target)
 		}
 	case DeskDelegationDone, DeskDelegationFailed:
 		if e.DelegationID == "" || len(e.DelegationID) > deskEventMaxDelegationIDLen || strings.ContainsAny(e.DelegationID, "/\\\x00 \t\r\n") {
 			return fmt.Errorf("%s needs a delegation id without spaces or path separators (at most %d chars)", e.Kind, deskEventMaxDelegationIDLen)
 		}
 	}
-	if e.Clears != nil && e.Clears.Bead != e.Bead {
-		return errors.New("desk event clears a different bead than it names")
+	if e.Clears != nil && e.Clears.Task != e.Task {
+		return errors.New("desk event clears a different task than it names")
 	}
 	return nil
 }
@@ -295,7 +295,7 @@ func loadDeskCursor() time.Time {
 // directories.
 func prepareDeskEvent(e *DeskEvent) error {
 	if e.Clears == nil {
-		e.Clears = &InboxCondition{Kind: "manual", Bead: e.Bead}
+		e.Clears = &InboxCondition{Kind: "manual", Task: e.Task}
 	}
 	if err := validateDeskEvent(*e); err != nil {
 		return err
@@ -619,11 +619,11 @@ type deskRouteInput struct {
 	// alerts are the inbox's pending and recently archived alert items.
 	alerts  []InboxItem
 	snoozes SnoozeState
-	show    func(string) (Bead, error)
+	show    func(string) (Task, error)
 	tap     func(Thread, DeskEvent) []DeskTapLink
 }
 
-func deskDecisionKey(kind, bead, key string) string { return kind + "|" + bead + "|" + key }
+func deskDecisionKey(kind, task, key string) string { return kind + "|" + task + "|" + key }
 
 // deskLiveDecisions lists th's decisions live now, and whether th could be
 // observed at all: a worker that partial discovery missed proves nothing.
@@ -631,20 +631,20 @@ func deskLiveDecisions(cfg Config, th *Thread, snoozes SnoozeState, now time.Tim
 	if th.AgentUnknown {
 		return nil, false
 	}
-	id := th.Bead.ID
+	id := th.Task.ID
 	base := func(kind, key string, c InboxCondition) DeskEvent {
-		return DeskEvent{Kind: DeskDecisionNeeded, Bead: id, Key: deskDecisionKey(kind, id, key), Summary: th.Bead.Title, Clears: &c}
+		return DeskEvent{Kind: DeskDecisionNeeded, Task: id, Key: deskDecisionKey(kind, id, key), Summary: th.Task.Title, Clears: &c}
 	}
 	if th.Agent != nil && th.Agent.Status == "blocked" {
 		promptAfter := cfg.promptDebounce() + cfg.escalatePromptAfter()
 		p := th.Prompt
 		if p == nil {
-			e := base("agent_blocked", "", InboxCondition{Kind: "agent_blocked", Bead: id})
+			e := base("agent_blocked", "", InboxCondition{Kind: "agent_blocked", Task: id})
 			e.Reason = deskReasonAgentBlocked
 			e.Question = "The worker is blocked at a prompt quartermaster cannot read; look at its pane."
 			return []deskCandidate{{event: e, thread: th, after: promptAfter}}, true
 		}
-		e := base("prompt", p.Hash, InboxCondition{Kind: "prompt", Bead: id, Key: p.Hash})
+		e := base("prompt", p.Hash, InboxCondition{Kind: "prompt", Task: id, Key: p.Hash})
 		e.Question = promptQuestionText(*p)
 		e.Options = questionOptions(p.Options)
 		e.ExpectHash = p.Hash
@@ -658,16 +658,16 @@ func deskLiveDecisions(cfg Config, th *Thread, snoozes SnoozeState, now time.Tim
 		}
 		return []deskCandidate{{event: e, thread: th, after: promptAfter}}, true
 	}
-	if th.Bead.Status != StatusNeedsMe || answered(*th) {
+	if th.Task.Status != StatusNeedsMe || answered(*th) {
 		return nil, true
 	}
 	if parked, _, _ := classifyNeedsYou(cfg, *th, snoozes, now); parked {
 		return nil, true // snoozed or dormant: the operator set it aside
 	}
-	fp := asked(th.Bead)
-	e := base("needs_me", fp, InboxCondition{Kind: "needs_me", Bead: id, Key: fp})
+	fp := asked(th.Task)
+	e := base("needs_me", fp, InboxCondition{Kind: "needs_me", Task: id, Key: fp})
 	after := time.Duration(0)
-	if g, reason, _ := evaluateNeedsMeGate(cfg, th.Bead, maxStanding); g != nil {
+	if g, reason, _ := evaluateNeedsMeGate(cfg, th.Task, maxStanding); g != nil {
 		// The background coordinator may answer it; past the deadline the
 		// operator hears anyway.
 		e.Reason, after = deskReasonDeadline, cfg.escalateNeedsMeAfter()
@@ -687,7 +687,7 @@ func fillDeskQuestion(e *DeskEvent, th Thread) {
 	}
 	q, ok := liveTapQuestion(th)
 	if !ok {
-		e.Question = activeQuestionText(th.Bead.Notes)
+		e.Question = activeQuestionText(th.Task.Notes)
 		return
 	}
 	e.Question = strings.Join(q.Lines, "\n")
@@ -702,7 +702,7 @@ func fillDeskQuestion(e *DeskEvent, th Thread) {
 
 // deskAlertDecisions turns alert inbox items whose cause still stands into
 // decisions due at once, keyed by their inbox file.
-func deskAlertDecisions(items []InboxItem, threads []Thread, show func(string) (Bead, error)) []deskCandidate {
+func deskAlertDecisions(items []InboxItem, threads []Thread, show func(string) (Task, error)) []deskCandidate {
 	gone := map[string]bool{}
 	for _, f := range obsoleteInboxFiles(items, threads, show) {
 		gone[f] = true
@@ -719,8 +719,8 @@ func deskAlertDecisions(items []InboxItem, threads []Thread, show func(string) (
 		clears := *c
 		out = append(out, deskCandidate{event: DeskEvent{
 			Kind:     DeskDecisionNeeded,
-			Bead:     it.Bead,
-			Key:      deskDecisionKey("alert", it.Bead, it.File),
+			Task:     it.Task,
+			Key:      deskDecisionKey("alert", it.Task, it.File),
 			Reason:   string(it.Kind),
 			Question: it.Summary,
 			Summary:  it.Summary,
@@ -819,7 +819,7 @@ func routeDeskEvents(cfg Config, in deskRouteInput, now time.Time) ([]string, er
 	for i := range in.threads {
 		c, observed := deskLiveDecisions(cfg, &in.threads[i], in.snoozes, now)
 		if !observed {
-			unobserved[in.threads[i].Bead.ID] = true
+			unobserved[in.threads[i].Task.ID] = true
 		}
 		cands = append(cands, c...)
 	}
@@ -875,13 +875,13 @@ func (r *deskEscalations) forget(live []deskCandidate, unobserved map[string]boo
 	}
 	changed := false
 	for key := range r.Seen {
-		if !keep[key] && !unobserved[deskKeyBead(key)] {
+		if !keep[key] && !unobserved[deskKeyTask(key)] {
 			delete(r.Seen, key)
 			changed = true
 		}
 	}
 	for key := range r.Routed {
-		if !keep[key] && !unobserved[deskKeyBead(key)] {
+		if !keep[key] && !unobserved[deskKeyTask(key)] {
 			delete(r.Routed, key)
 			changed = true
 		}
@@ -889,7 +889,7 @@ func (r *deskEscalations) forget(live []deskCandidate, unobserved map[string]boo
 	return changed
 }
 
-func deskKeyBead(key string) string {
+func deskKeyTask(key string) string {
 	parts := strings.SplitN(key, "|", 3)
 	if len(parts) < 2 {
 		return ""
@@ -917,7 +917,7 @@ func openDeskDecisions() (map[string]string, error) {
 // answer or a job resolving the question resolves its desk item too. A
 // question Layer 2's own pi raised goes once it is answered
 // (layer2decisions.go). Delegation results wait to be acknowledged.
-func reconcileDeskEvents(threads []Thread, show func(string) (Bead, error)) (int, error) {
+func reconcileDeskEvents(threads []Thread, show func(string) (Task, error)) (int, error) {
 	items, err := readDeskEvents()
 	if err != nil || len(items) == 0 {
 		return 0, err
@@ -928,7 +928,7 @@ func reconcileDeskEvents(threads []Thread, show func(string) (Bead, error)) (int
 		if it.Kind != DeskDecisionNeeded || it.Clears == nil {
 			continue
 		}
-		ev := Event{Bead: it.Bead, Summary: it.Summary, At: it.At, Clears: it.Clears}
+		ev := Event{Task: it.Task, Summary: it.Summary, At: it.At, Clears: it.Clears}
 		if it.Source != nil {
 			ev.Kind, ev.At = it.Source.Kind, it.Source.At
 		}
@@ -943,7 +943,7 @@ func reconcileDeskEvents(threads []Thread, show func(string) (Bead, error)) (int
 // inbox, so it retires every pending decision and the router's memory
 // (retireDeskDecisions); a later switch back escalates whatever is still live
 // afresh. Neither wakes anyone.
-func reconcileDeskEventsFor(cfg Config, threads []Thread, show func(string) (Bead, error)) (int, error) {
+func reconcileDeskEventsFor(cfg Config, threads []Thread, show func(string) (Task, error)) (int, error) {
 	if !cfg.Delegated() {
 		return retireDeskDecisions()
 	}
@@ -1015,11 +1015,11 @@ func emitDeskDelegationEvent(d Delegation, now time.Time) (DeskEvent, bool, erro
 	}
 	e := DeskEvent{
 		Kind:         kind,
-		Bead:         d.Bead,
+		Task:         d.Task,
 		Question:     d.Goal,
 		Reason:       deskDelegationOutcome(d),
 		DelegationID: d.ID,
-		Beads:        slices.Clone(d.Beads),
+		Tasks:        slices.Clone(d.Tasks),
 		Summary:      d.Summary,
 		At:           now.UTC(),
 	}
@@ -1052,7 +1052,7 @@ func emitDeskDelegationEvent(d Delegation, now time.Time) (DeskEvent, bool, erro
 // delegation, pending or archived. File names end in the kind, so only
 // result files are read; a result named for its delegation
 // (<stamp>-<id>-<kind>.json) is found by name first, and one named for its
-// bead, as results were before, by reading the rest.
+// task, as results were before, by reading the rest.
 func findDeskDelegationEvent(id string, kind DeskEventKind) (DeskEvent, bool) {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return DeskEvent{}, false
@@ -1102,7 +1102,7 @@ func deskEventID(file string) string { return strings.TrimSuffix(file, deskEvent
 // deskAckRefusal says why the desk session may not acknowledge a pending
 // desk event, or "" when it may: a delegation result, or a decision that
 // nothing else clears and nothing answers (an alert or notice on a manual
-// condition, or tied to no bead). A decision waiting on an answer (an
+// condition, or tied to no task). A decision waiting on an answer (an
 // approval prompt, a needs_me question, Layer 2's own dialog) or on a live
 // cause clears itself once that is resolved.
 func deskAckRefusal(e DeskEvent) string {
@@ -1112,9 +1112,9 @@ func deskAckRefusal(e DeskEvent) string {
 	case e.ExpectHash != "" || e.Target != "":
 		return "it waits on the operator's answer and clears once answered"
 	case slices.Contains([]string{"prompt", "needs_me", "agent_blocked"}, deskDecisionKind(e)):
-		return fmt.Sprintf("it is %s's live %s, and clears itself once it is answered or resolved", e.Bead, deskDecisionKind(e))
-	case e.Bead != "" && e.Clears != nil && e.Clears.Kind != "manual":
-		return fmt.Sprintf("it clears itself once its cause (%s on %s) is resolved", e.Clears.Kind, e.Bead)
+		return fmt.Sprintf("it is %s's live %s, and clears itself once it is answered or resolved", e.Task, deskDecisionKind(e))
+	case e.Task != "" && e.Clears != nil && e.Clears.Kind != "manual":
+		return fmt.Sprintf("it clears itself once its cause (%s on %s) is resolved", e.Clears.Kind, e.Task)
 	}
 	return ""
 }
@@ -1265,16 +1265,16 @@ func deskTapLinks(cfg Config, th Thread, e DeskEvent, now time.Time, logf func(s
 		if e.Reason == deskReasonClassifierDenial {
 			return nil // class 9: answered deliberately, never by a stray tap
 		}
-		links, err = mintTapLinks(secret, base, th.Bead.ID, *th.Prompt, now)
+		links, err = mintTapLinks(secret, base, th.Task.ID, *th.Prompt, now)
 	default:
 		q, ok := liveTapQuestion(th)
 		if !ok || q.Hash != e.ExpectHash {
 			return nil
 		}
-		links, err = mintQuestionTapLinks(secret, base, th.Bead.ID, q, now)
+		links, err = mintQuestionTapLinks(secret, base, th.Task.ID, q, now)
 		if err == nil {
 			var ft tapLink
-			if ft, err = mintQuestionFreeTextTapLink(secret, base, th.Bead.ID, q, now); err == nil {
+			if ft, err = mintQuestionFreeTextTapLink(secret, base, th.Task.ID, q, now); err == nil {
 				links = append(links, ft)
 			}
 		}
