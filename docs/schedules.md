@@ -39,11 +39,11 @@ cron = "0 9 * * MON"
 timezone = "UTC"
 title = "Weekly post-mortem distillation review"
 description = """
-Run `quartermaster distill scan --since 7d` to refresh pending compounding proposals, summarize newly surfaced items in bead notes, and leave any Class 9 verifier_allow proposals for operator review in /inbox.
+Follow the distill skill (`~/.local/state/quartermaster/skills/distill/SKILL.md`) over the last 7 days.
 
 ## Acceptance
-- `quartermaster distill scan --since 7d` completed and its output is summarized in bead notes.
-- No Class 9 verifier_allow proposal was applied without explicit operator approval.
+- A `DISTILL:` note lists the patterns kept and dropped, with evidence.
+- Nothing was applied: config, rule and memory changes are proposed in the note for the operator.
 """
 role = "investigator"
 priority = 3

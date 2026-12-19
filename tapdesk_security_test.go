@@ -663,24 +663,6 @@ func TestTapDeskSecurityHardAuthorityWall(t *testing.T) {
 	planBead := Bead{ID: "task-plan", Status: StatusNeedsMe, Title: "Apply stack"}
 	planDoc := Plan{Bead: planBead.ID, Steps: []Step{{Op: opOpaque, Text: "tofu apply", Target: "tofu:prod"}}}
 	digest := writeCheckedPlanFixture(t, cfg, planBead, planDoc, nil, now)
-	// 4. Pending distill proposal.
-	prop := DistillProposal{
-		ID:            distillProposalID(distillKindMemory, "lesson:wall"),
-		Kind:          distillKindMemory,
-		Status:        distillStatusPending,
-		Class:         3,
-		Signal:        "lesson",
-		NormalizedKey: "lesson:wall",
-		Summary:       "Remember wall test",
-		Occurrences:   1,
-		FirstSeen:     now,
-		LastSeen:      now,
-		Action:        DistillAction{MemoryKey: "lesson-wall", MemoryValue: "keep wall"},
-	}
-	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{prop}}); err != nil {
-		t.Fatal(err)
-	}
-
 	var sentKeys [][]string
 	var beadNotes []string
 	var spentNonces atomic.Int32
@@ -753,7 +735,6 @@ func TestTapDeskSecurityHardAuthorityWall(t *testing.T) {
 		"1",
 		"approve plan " + digest,
 		"NEEDS_ME ANSWERED: 1 Yes to task-2",
-		"approve distill proposal " + prop.ID,
 	} {
 		payload, _ := json.Marshal(DeskSubmitInput{
 			InputID:  "wall-" + string(rune('a'+i)),
@@ -798,10 +779,6 @@ func TestTapDeskSecurityHardAuthorityWall(t *testing.T) {
 	planEvents, _ := readPlanEvents(digest)
 	if _, approved := liveApproval(planEvents, now); approved {
 		t.Fatal("desk chat approved a checked execution plan")
-	}
-	store, _, err := loadDistillStore()
-	if err != nil || len(store.Proposals) != 1 || store.Proposals[0].Status != distillStatusPending {
-		t.Fatalf("desk chat mutated distill proposal: %+v (err=%v)", store, err)
 	}
 }
 

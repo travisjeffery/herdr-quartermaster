@@ -24,8 +24,8 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Shared plumbing for the operational stores (runs, reviews, verify, distill,
-// friction, ops).
+// Shared plumbing for the operational stores (runs, reviews, verify, friction,
+// ops).
 //
 // Conventions shared by every operational store:
 //

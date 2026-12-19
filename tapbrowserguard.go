@@ -10,8 +10,7 @@ import (
 )
 
 // Browser request guards for the tap endpoint's legacy routes (/tap/<token>,
-// /tap-links, /inbox, /inbox.json, /inbox/plan/<digest>,
-// /inbox/distill/<id>/<action>, /events and /). They sit on top of the
+// /tap-links, /inbox, /inbox.json, /inbox/plan/<digest>, /events and /). They sit on top of the
 // tailnet identity checks, which they never replace or reorder: a request
 // still has to come over the tailnet, from a node other than this host, that
 // `tailscale whois` names and [tap] devices lists. What those checks cannot
@@ -23,9 +22,8 @@ import (
 // Content-Security-Policy: frame-ancestors 'none' and X-Frame-Options: DENY,
 // so no page can embed a confirm page or the inbox and steer a tap on it.
 //
-// Same-origin state-changing POSTs. A POST to /tap/<token>,
-// /inbox/plan/<digest> or /inbox/distill/<id>/<action> must provably come
-// from a page of this endpoint. It is checked after the identity checks and
+// Same-origin state-changing POSTs. A POST to /tap/<token> or
+// /inbox/plan/<digest> must provably come from a page of this endpoint. It is checked after the identity checks and
 // before the form is read, a nonce is spent or anything is written, so a
 // refusal spends nothing and the same link still works from the real page.
 // The policy, header by header:

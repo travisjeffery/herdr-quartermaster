@@ -995,7 +995,7 @@ func TestWebAuthnFreshPerApprovalHardWallAllAlgorithmsAndTargets(t *testing.T) {
 	}
 }
 
-func TestWebAuthnUVRequirementAndQuestionPlanDistillAndRemoteCompat(t *testing.T) {
+func TestWebAuthnUVRequirementAndQuestionPlanAndRemoteCompat(t *testing.T) {
 	// Test UV flag enforcement, question free-text binding, plan approval,
 	// distill approval/dismissal, AND remote non-agent iPhone compatibility!
 	f := newWebAuthnTapFixture(t)
@@ -1007,9 +1007,6 @@ func TestWebAuthnUVRequirementAndQuestionPlanDistillAndRemoteCompat(t *testing.T
 		SelfHostWebAuthnRequireUV: true,
 		Devices:                   []string{"iphone181"},
 	}, f.env(), nil)
-	distillOn := true
-	s.fullCfg.Distill.Enabled = &distillOn
-
 	va := newVirtualAuthenticator(t, coseAlgES256)
 	enrollPasskeyViaHTTP(t, s, va, "YubiKey-UV")
 
@@ -1126,49 +1123,6 @@ func TestWebAuthnUVRequirementAndQuestionPlanDistillAndRemoteCompat(t *testing.T
 	planForm := url.Values{"token": {planTok}, "webauthn_challenge_id": {cidP}, "webauthn_assertion": {string(asP)}}
 	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/plan/"+digest, strings.NewReader(planForm.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusOK {
 		t.Fatalf("signed plan POST = %d %s", rec.Code, rec.Body.String())
-	}
-
-	// C. Distill proposal (/desk/distill/<id>/dismiss): requires fresh WebAuthn assertion bound to reason!
-	const propID = "dp-a1b2c3d4e5f6"
-	dStore := DistillStore{
-		Version: distillSchemaVersion,
-		Proposals: []DistillProposal{{
-			ID:      propID,
-			Kind:    distillKindMemory,
-			Status:  distillStatusPending,
-			Class:   3,
-			Summary: "Test memory proposal",
-			Action:  DistillAction{MemoryKey: "k1", MemoryValue: "v1"},
-		}},
-	}
-	if err := saveDistillStore(dStore); err != nil {
-		t.Fatal(err)
-	}
-	dGet := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/distill/"+propID+"/dismiss", nil, nil, testWebAuthnSelfAddr, cookie)
-	if dGet.Code != http.StatusOK {
-		t.Fatalf("GET /desk/distill confirm = %d %s", dGet.Code, dGet.Body.String())
-	}
-	assertStrictHTMLNonceCSP(t, "GET /desk/distill confirm", dGet)
-	dm := tokRe.FindStringSubmatch(dGet.Body.String())
-	if dm == nil {
-		t.Fatal("distill confirm page missing hidden token")
-	}
-	dTok := dm[1]
-	// Bare POST without assertion -> 403!
-	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/distill/"+propID+"/dismiss", strings.NewReader(url.Values{"token": {dTok}, "reason": {"not needed"}}.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusForbidden {
-		t.Fatalf("bare distill POST = %d, want 403", rec.Code)
-	}
-	// Tampered dismiss reason -> 403!
-	cidD, cb64D, rpD := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "distill", "id": propID, "action": "dismiss", "token": dTok, "reason": "duplicate"})
-	asD, _ := json.Marshal(va.makeAssertion(t, cb64D, testAssertOpts{rpID: rpD, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV}))
-	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/distill/"+propID+"/dismiss", strings.NewReader(url.Values{"token": {dTok}, "reason": {"different"}, "webauthn_challenge_id": {cidD}, "webauthn_assertion": {string(asD)}}.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusForbidden {
-		t.Fatalf("tampered distill reason POST = %d, want 403", rec.Code)
-	}
-	// Valid target-bound assertion -> 200 dismissed!
-	cidD2, cb64D2, rpD2 := requestApprovalChallenge(t, s, cookie, map[string]any{"kind": "distill", "id": propID, "action": "dismiss", "token": dTok, "reason": "duplicate"})
-	asD2, _ := json.Marshal(va.makeAssertion(t, cb64D2, testAssertOpts{rpID: rpD2, origin: testWebAuthnOrigin, flags: webAuthnFlagUP | webAuthnFlagUV}))
-	if rec := doWebAuthnReq(s, http.MethodPost, testWebAuthnOrigin+"/desk/distill/"+propID+"/dismiss", strings.NewReader(url.Values{"token": {dTok}, "reason": {"duplicate"}, "webauthn_challenge_id": {cidD2}, "webauthn_assertion": {string(asD2)}}.Encode()), postHeaders, testWebAuthnSelfAddr, cookie); rec.Code != http.StatusOK {
-		t.Fatalf("signed distill dismiss POST = %d %s", rec.Code, rec.Body.String())
 	}
 
 	// D. Remote non-agent device (iphone181) over HTTPS keeps working cleanly WITHOUT WebAuthn!

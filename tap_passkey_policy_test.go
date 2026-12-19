@@ -21,8 +21,6 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 	if s.passkeyEveryDecision() {
 		t.Fatal("the default policy asks for a passkey on every decision")
 	}
-	distillOn := true
-	s.fullCfg.Distill.Enabled = &distillOn
 	va := newVirtualAuthenticator(t, coseAlgES256)
 	enrollPasskeyViaHTTP(t, s, va, "Desk-Key")
 	cookie := loginPasskeyViaHTTP(t, s, va, 1)
@@ -119,29 +117,6 @@ func TestSessionPasskeyCriticalPolicy(t *testing.T) {
 	digest, ptok = planFor("task-lp", 5)
 	if code := post("/desk/plan/"+digest, url.Values{"token": {ptok}}); code != http.StatusOK {
 		t.Fatalf("class 5 plan with the session only = %d", code)
-	}
-
-	// 4. Distill proposals: class 8 and above sign.
-	dStore := DistillStore{Version: distillSchemaVersion, Proposals: []DistillProposal{
-		{ID: "dp-aaaaaaaaaaaa", Kind: distillKindMemory, Status: distillStatusPending, Class: 3, Summary: "low", Action: DistillAction{MemoryKey: "k1", MemoryValue: "v1"}},
-		{ID: "dp-bbbbbbbbbbbb", Kind: distillKindMemory, Status: distillStatusPending, Class: 9, Summary: "high", Action: DistillAction{MemoryKey: "k2", MemoryValue: "v2"}},
-	}}
-	if err := saveDistillStore(dStore); err != nil {
-		t.Fatal(err)
-	}
-	dtok := func(id string) string {
-		page := doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/distill/"+id+"/dismiss", nil, nil, testWebAuthnSelfAddr, cookie)
-		m := regexp.MustCompile(`name="token" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
-		if m == nil {
-			t.Fatalf("distill page: %d", page.Code)
-		}
-		return m[1]
-	}
-	if code := post("/desk/distill/dp-bbbbbbbbbbbb/dismiss", url.Values{"token": {dtok("dp-bbbbbbbbbbbb")}, "reason": {"no"}}); code != http.StatusForbidden {
-		t.Fatalf("class 9 proposal without assertion = %d, want 403", code)
-	}
-	if code := post("/desk/distill/dp-aaaaaaaaaaaa/dismiss", url.Values{"token": {dtok("dp-aaaaaaaaaaaa")}, "reason": {"no"}}); code != http.StatusOK {
-		t.Fatalf("class 3 proposal with the session only = %d", code)
 	}
 
 	// 5. JSON desk mutations.
@@ -336,8 +311,6 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 	if !s.selfHostMustVerify(tapIdentity{SelfHost: true}, func() bool { return false }, true) {
 		t.Fatal("session mode skips verifying a supplied assertion")
 	}
-	distillOn := true
-	s.fullCfg.Distill.Enabled = &distillOn
 	va := newVirtualAuthenticator(t, coseAlgES256)
 	enrollPasskeyViaHTTP(t, s, va, "Desk-Key")
 	cookie := loginPasskeyViaHTTP(t, s, va, 1)
@@ -405,7 +378,7 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 		t.Fatalf("require-passkey card without assertion under session = %d, want 403", code)
 	}
 
-	// 4. A class 9 plan and a class 9 distill proposal go through.
+	// 4. A class 9 plan goes through.
 	setBead(Bead{ID: "task-hp", Status: StatusNeedsMe})
 	plan := Plan{Bead: "task-hp", Steps: []Step{{Op: "github.pr.merge", Target: "github:acme/app#1", Pre: map[string]string{"head_sha": strings.Repeat("a", 40)}, Class: 9}}}
 	digest, err := plan.digest()
@@ -426,20 +399,6 @@ func TestSessionPasskeySessionPolicy(t *testing.T) {
 	if code := post("/desk/plan/"+digest, url.Values{"token": {m[1]}}); code != http.StatusOK {
 		t.Fatalf("class 9 plan with the session only = %d", code)
 	}
-	if err := saveDistillStore(DistillStore{Version: distillSchemaVersion, Proposals: []DistillProposal{
-		{ID: "dp-bbbbbbbbbbbb", Kind: distillKindMemory, Status: distillStatusPending, Class: 9, Summary: "high", Action: DistillAction{MemoryKey: "k2", MemoryValue: "v2"}},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	page = doWebAuthnReq(s, http.MethodGet, testWebAuthnOrigin+"/desk/distill/dp-bbbbbbbbbbbb/dismiss", nil, nil, testWebAuthnSelfAddr, cookie)
-	m = regexp.MustCompile(`name="token" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
-	if m == nil {
-		t.Fatalf("distill page: %d", page.Code)
-	}
-	if code := post("/desk/distill/dp-bbbbbbbbbbbb/dismiss", url.Values{"token": {m[1]}, "reason": {"no"}}); code != http.StatusOK {
-		t.Fatalf("class 9 proposal with the session only = %d", code)
-	}
-
 	// 5. JSON desk mutations: level 8 with a lease, the gated
 	// /desk/actions verbs and close.
 	jsonHeaders := func() http.Header {

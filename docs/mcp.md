@@ -199,8 +199,7 @@ mutating tool:
   appends a non-blocking, secret-scrubbed friction record (`category` in
   `env`/`tooling`/`harness`/`docs`/`ci`/`other`, required `summary`, optional
   `detail`, `tool`, and `bead`) with `0600` permissions and bounded lengths to
-  `<state dir>/friction.jsonl` for downstream `quartermaster distill scan`
-  aggregation. Worker profiles default `bead` to their assigned bead and reject
+  `<state dir>/friction.jsonl` for the distill skill to review. Worker profiles default `bead` to their assigned bead and reject
   cross-bead reports with `not_authorized` (journaling `SCOPE_DENIED`); `role`
   is always derived from the profile, never caller-supplied. Pure-secret
   summaries fail with `invalid_request` without writing to disk.

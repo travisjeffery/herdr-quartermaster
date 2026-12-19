@@ -64,7 +64,8 @@ const (
 	journalReview = "review"
 	// journalSchedule is a standing scheduled mission evaluation event (schedule.go).
 	journalSchedule = "schedule"
-	// journalDistill is a closed-loop post-mortem distillation approval, apply, or dismissal event (distill.go).
+	// journalDistill is an approval, apply, or dismissal by the retired distill
+	// command; nothing records new ones, and old records still read.
 	journalDistill = "distill"
 )
 

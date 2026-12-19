@@ -16,7 +16,7 @@ import (
 // calls, and these keep the fresh target-bound assertion:
 //
 //   - a CRITICAL question, or any decision of class 8 or 9 (a question's
-//     CLASS, a plan's class, a distill proposal's class, an approval
+//     CLASS, a plan's class, an approval
 //     prompt's standing or countdown grant);
 //   - a question card created with --require-passkey (never relaxed: it
 //     needs the assertion from every device, as before);
@@ -188,20 +188,6 @@ func deskActionIsHigh(verb string) bool {
 		return true
 	}
 	return false
-}
-
-// distillProposalIsHigh reads proposal id and reports whether acting on it
-// always needs an assertion. A proposal it cannot read is high.
-func (s *tapServer) distillProposalIsHigh(id string) bool {
-	store, _, err := loadDistillStore()
-	if err != nil {
-		return true
-	}
-	idx, err := resolveDistillProposalIndex(store.Proposals, id)
-	if err != nil {
-		return true
-	}
-	return store.Proposals[idx].Class >= passkeyHighClass
 }
 
 // writeNoAssertionNeeded answers an assertion-options request for a call

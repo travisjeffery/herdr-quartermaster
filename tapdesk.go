@@ -29,8 +29,8 @@ import (
 //   - Hard authority wall: desk chat routes ONLY project or submit to the
 //     supervised desk daemon (desk-daemon.sock). They never grant, answer,
 //     sign, mint, spend nonces for, or substitute for per-card human decision
-//     confirmations (/tap/<token>, /desk/plan/<digest>, /desk/distill/*, and
-//     legacy /inbox/plan/*, /inbox/distill/*).
+//     confirmations (/tap/<token>, /desk/plan/<digest>, and legacy
+//     /inbox/plan/*).
 
 const (
 	tapDeskAPICSP     = "default-src 'none'; script-src 'none'; style-src 'none'; connect-src 'self'; img-src 'self' data:; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"

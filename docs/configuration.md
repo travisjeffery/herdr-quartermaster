@@ -269,11 +269,7 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 # lock = "flake-sweep"    # optional shared resource lock -> adds lock:<name> label
 # auto_dispatch = false   # default false (creates open bead + schedule_created); true gates Class 3
 
-[distill]                 # closed-loop post-mortem distillation (docs/distill.md)
-enabled = true            # default true; false disables scan, digest surfacing, and /inbox proposals
-window_days = 7           # default lookback window in days when --since is omitted (1..365)
-min_occurrences = 2       # minimum repeated occurrences for pattern-grouped friction signals (>= 1)
-decisions = false         # default false: proposals stay out of the desk's decision queue and count; true puts them in it
+[distill]                 # retired: distill is a baked skill (docs/distill.md); its keys load and are ignored
 
 [decisions]               # optional decision deadlines (docs/desk.md, "Decision deadlines"); PostgreSQL store only
 deadline_hours = 0        # default 0 = off; 1..720 acts once on a needs_me question (not CRITICAL, not RUN:) open this long in the decision ledger
@@ -323,7 +319,7 @@ cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fa
 
 Quartermaster persists all task, operational, and governance state in a local managed PostgreSQL cluster configured with `[store] backend = "postgres"` (the sole supported backend; `quartermaster configure` writes it by default):
 
-- **`"postgres"`:** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, distillation, friction, and tap replay nonces through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed.
+- **`"postgres"`:** Routes task CRUD, memory, event log (`LISTEN/NOTIFY`), ticker state, inbox/desk/outbox, autonomy dial/leases/breakers, journal, review loops, delegations, jobs, plans, workflows, councils, cards/milestones, messages, signals, leases, watches, timers, schedules, snoozes, source health, friction, and tap replay nonces through the local managed PostgreSQL cluster. Failures (missing cluster, durability mismatch, or unreachable socket) fail closed.
 - **Retired legacy Dolt/MySQL backends:** Setting `[store] backend` or `QUARTERMASTER_STORE` to `"legacy"`, `"dolt"`, `"mysql"`, or `"beads"` fails closed with an explicit retirement error. `quartermaster task`, `quartermaster memory`, `quartermaster bd-compat`, and `quartermaster bd-proxy` always operate against PostgreSQL.
 
 Optional `[store]` overrides (`data_dir`, `pgdata`, `config_dir`, `backup_dir`, `socket_dir`, `database`, `port`) let non-default or test clusters live outside the standard XDG paths (`~/.local/share/quartermaster/pg` by default). `authority_witness_dir` is deprecated and ignored; it is still accepted so older configs load. Daemon, CLI, and `quartermaster query` commands inherit these `[store]` overrides from `config.toml`, and so do the lifecycle subcommands (`store init|doctor|backup|basebackup|recover|restore|restore-verify|wal|migrate|install|tls`): each `[store]` key is the default of its flag (`--data-dir`, `--pgdata`, `--config-dir`, `--backup-dir`, `--socket-dir`, `--database`, `--port`), and a flag passed explicitly still wins. Retired `store import`, `store export-legacy` and `store rollback-check` subcommands fail closed. Cryptographic signing and cursor keys (`<state>/tap/secret` and `<state>/events/cursor.key`) always remain local `0600` files strictly outside `PGDATA` so `pg_dump` backups never carry key material.
@@ -504,6 +500,6 @@ infra = ["aws"]
 - Outbound notifications & event feed (`[notify]`): [docs/notifications.md](notifications.md)
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
 - Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
-- Closed-loop post-mortem distillation (`[distill]`): [docs/distill.md](distill.md)
+- Distill skill (post-mortems; `[distill]` is retired): [docs/distill.md](distill.md)
 - PostgreSQL live restore & backup row-parity verification (`[store]`): [docs/store-live-restore.md](store-live-restore.md)
 - Agent backends: [docs/agents.md](agents.md), [docs/pi.md](pi.md), [docs/agy.md](agy.md)

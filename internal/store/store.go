@@ -31,7 +31,6 @@ type Store interface {
 	Runs() RunStore          // delegations, jobs, holds, answer claims, idempotency keys
 	Reviews() ReviewStore    // review loops & rounds
 	Verify() VerifyStore     // verify marks & repo heads
-	Distill() DistillStore   // distillation proposals & scan state
 	Friction() FrictionStore // secret-scrubbed friction reports
 	Ops() OpsStore           // ticker snapshots, inbox, desk, outbox, autonomy, journal, leases, signals, messages, watches, timers, schedules, snoozes, source health, cards, plans, tap nonces, notify, desktop, digest, layer2 decisions
 	HealthCheck(ctx context.Context) error

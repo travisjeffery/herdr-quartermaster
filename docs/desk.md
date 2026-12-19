@@ -15,7 +15,7 @@ It renders no task data on the server. It reads `/desk.json` (with an ETag), the
 
 One selection drives all three: the focus pane shows it and your next message is about it. On screens narrower than 1180px the focus pane and the chat share the right side; under 760px the page shows one zone at a time, with **Queue**, **Detail** and **Desk** tabs at the bottom.
 
-**Needs you** holds what work is waiting on: approval prompts, questions, plans to approve, pull requests ready to merge and delegation results to acknowledge. Distillation proposals are suggestions nothing waits on, so they are not in it unless `[distill] decisions = true` ([docs/distill.md](distill.md#proposals-and-the-decision-queue)).
+**Needs you** holds what work is waiting on: approval prompts, questions, plans to approve, pull requests ready to merge and delegation results to acknowledge.
 
 ## Clearing a decision
 
@@ -41,7 +41,7 @@ Picking an answer only highlights it. Only `Enter`, or **Confirm**, sends anythi
 
 ### The decision ledger
 
-Every decision has a stable ID (`dec-<12hex>`), derived from the installation, its kind, its task and what it is about, so the same decision has the same ID on the page, in `/v1/decisions` and in `quartermaster board --decision`. On the PostgreSQL store each one is also a row in `qm_core.decisions` (migration 13): the ticker opens a row when a decision starts waiting and marks it withdrawn when it goes away unanswered, and every answer path (a tap or the page, the board, `quartermaster answer`, the coordinator's answer within its level, plan approval, distill approve and dismiss when proposals are decisions, acknowledging a delegation result, and the operator closing the task) records it answered, by whom and how. The ledger records outcomes; it never decides whether an answer is allowed. On the file store IDs are the same and nothing is recorded.
+Every decision has a stable ID (`dec-<12hex>`), derived from the installation, its kind, its task and what it is about, so the same decision has the same ID on the page, in `/v1/decisions` and in `quartermaster board --decision`. On the PostgreSQL store each one is also a row in `qm_core.decisions` (migration 13): the ticker opens a row when a decision starts waiting and marks it withdrawn when it goes away unanswered, and every answer path (a tap or the page, the board, `quartermaster answer`, the coordinator's answer within its level, plan approval, acknowledging a delegation result, and the operator closing the task) records it answered, by whom and how. The ledger records outcomes; it never decides whether an answer is allowed. On the file store IDs are the same and nothing is recorded.
 
 ### Decision deadlines
 

@@ -86,7 +86,6 @@ type pgRuntime struct {
 	runs     *postgres.RunStore
 	reviews  *postgres.ReviewStore
 	verify   *postgres.VerifyStore
-	distill  *postgres.DistillStore
 	friction *postgres.FrictionStore
 	ops      *postgres.OpsStore
 	activity *postgres.ActivityStore
@@ -381,7 +380,6 @@ func openRuntimePG(ctx context.Context) (*pgRuntime, bool, error) {
 		runs:     postgres.NewRunStore(appDB, opOpts),
 		reviews:  postgres.NewReviewStore(appDB, opOpts),
 		verify:   postgres.NewVerifyStore(appDB, opOpts),
-		distill:  postgres.NewDistillStore(appDB, opOpts),
 		friction: postgres.NewFrictionStore(appDB, opOpts),
 		ops:      postgres.NewOpsStore(appDB, opOpts),
 		activity: postgres.NewActivityStore(appDB, opOpts),
@@ -477,7 +475,6 @@ func openRemoteRuntimePG(ctx context.Context, bundleDir string, repoCfg Config) 
 		runs:     postgres.NewRunStore(workerDB, opOpts),
 		reviews:  postgres.NewReviewStore(workerDB, opOpts),
 		verify:   postgres.NewVerifyStore(workerDB, opOpts),
-		distill:  postgres.NewDistillStore(workerDB, opOpts),
 		friction: postgres.NewFrictionStore(workerDB, opOpts),
 		ops:      postgres.NewOpsStore(workerDB, opOpts),
 		activity: postgres.NewActivityStore(workerDB, opOpts),

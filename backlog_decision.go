@@ -107,30 +107,6 @@ func backlogPlanForm(item inboxPlan, token string, ident tapIdentity) backlogDec
 	}
 }
 
-func backlogDistillForm(item inboxDistillProposal, bindingHash, action, token string, ident tapIdentity) backlogDecisionForm {
-	var text strings.Builder
-	fmt.Fprintf(&text, "%s\nSignal: %s\nOccurrences: %d", item.Summary, item.Signal, item.Occurrences)
-	for _, evidence := range item.Evidence {
-		fmt.Fprintf(&text, "\n- %s", evidence)
-	}
-	if item.ActionPreview != "" {
-		fmt.Fprintf(&text, "\n\nWould apply: %s", item.ActionPreview)
-	}
-	if item.AllowCommand != "" {
-		fmt.Fprintf(&text, "\nAllow command: %s", item.AllowCommand)
-	}
-	label := "Approve proposal"
-	if action == "dismiss" {
-		label = "Dismiss proposal"
-	}
-	return backlogDecisionForm{
-		Kind: "proposal", Task: firstString(item.SourceBeads), Target: item.ID, Revision: bindingHash, Action: action,
-		Title: "Distillation proposal", Text: text.String(), Summary: item.Summary,
-		Choice: action, ChoiceLocked: true, MaxChars: distillMaxReasonRunes, Reason: action == "dismiss",
-		Options: []backlogDecisionOption{{Number: action, Label: label}}, Token: token, Passkey: ident.SelfHost,
-	}
-}
-
 // handleInboxCatchupClear persists the current web catch-up cursor. It
 // changes presentation state only: needs-you items remain until answered.
 func (s *tapServer) handleInboxCatchupClear(w http.ResponseWriter, r *http.Request) {
@@ -177,10 +153,7 @@ func firstString(values []string) string {
 // enrichCatchupBacklog turns the read-only catch-up actions into the web
 // desk's actionable queue, and gives each one its identity as a decision. It
 // copies only the signed paths already present in this authenticated
-// snapshot; opening one still re-reads live state. Distill proposals join
-// the queue only with proposalsAreDecisions ([distill] decisions): by
-// default nothing waits on one, so it is not a call the operator has to
-// make.
+// snapshot; opening one still re-reads live state.
 //
 // It is the one producer of the set of open decisions: the page reads the
 // actions it leaves, and the ticker reconciles the decision ledger from the
@@ -188,9 +161,9 @@ func firstString(values []string) string {
 // derived from; with none, actions carry no ID.
 //
 // A task holds one prompt or question at a time, so those merge with the
-// catch-up's own action for the task. A plan, a proposal and a delegation
-// result are each their own item, whatever else the task has.
-func enrichCatchupBacklog(snap *inboxSnapshot, lineage string, proposalsAreDecisions bool) {
+// catch-up's own action for the task. A plan and a delegation result are
+// each their own item, whatever else the task has.
+func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 	if snap == nil || snap.Catchup == nil {
 		return
 	}
@@ -300,23 +273,6 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string, proposalsAreDecis
 		if hasAction(a.Task) {
 			a.Title = firstNonEmpty(p.Title, a.Title)
 			a.Evidence = "task " + p.Bead
-		}
-		c.Actions = append(c.Actions, a)
-	}
-	for _, p := range snap.Proposals {
-		if !proposalsAreDecisions {
-			break
-		}
-		a := CatchupAction{
-			Title: "Distillation proposal", Kind: "proposal", Question: p.Summary,
-			Details: p.Signal, Class: p.Class, Subject: p.ID,
-			Choices: []CatchupChoice{
-				{Number: "approve", Label: "Approve", Path: p.ApprovePath},
-				{Number: "dismiss", Label: "Dismiss", Path: p.DismissPath},
-			},
-		}
-		if src := firstString(p.SourceBeads); src != "" {
-			a.Evidence = "from " + src
 		}
 		c.Actions = append(c.Actions, a)
 	}

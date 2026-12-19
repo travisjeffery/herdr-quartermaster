@@ -98,7 +98,7 @@ HTML, CSS, JS, PWA manifest, and icon assets are embedded in the binary; see
 
 Every route (`/`, `/inbox`, `/inbox.json`, `/inbox/desk/*`,
 `/inbox/manifest.webmanifest`, `/inbox/icon.svg`, `/inbox/plan/<digest>`,
-`/inbox/distill/<id>/<action>`, `/tap-links/<bead>`, `/events`, and
+`/tap-links/<bead>`, `/events`, and
 `/tap/<token>`) enforces the exact same fail-closed auth guard: tailnet source
 IP, non-self-host exclusion, `tailscale whois` lookup, explicit membership in
 `[tap] devices`, and worker-host exclusion. Any non-tailnet source, failed
@@ -734,11 +734,11 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   a deliberate loosening of the old hard wall, made at the operator's
   request. With `"critical"` (the default) the unlocked session alone
   answers routine decisions from this machine: an ordinary prompt answer or
-  needs_me answer, a plan or distill proposal below class 8, an
+  needs_me answer, a plan below class 8, an
   acknowledgement, a note, an autonomy change below level 8 without a lease,
   and the `/desk/actions` verbs DISPATCH, HOLD, RESUME, STOP, STATUS and
   CREATE_TASK. These still need a fresh assertion: a CRITICAL question, a question with no class (unknown impact counts as
-  class 9), or any class 8 or 9 decision (a question's CLASS, a plan's or proposal's class, a
+  class 9), or any class 8 or 9 decision (a question's CLASS, a plan's class, a
   standing or countdown prompt grant), a card created with
   `--require-passkey` (from every device, never relaxed), an autonomy change
   to level 8 or 9 or any lease, the `/desk/actions` verbs MERGE, SET_LEVEL,
@@ -770,13 +770,12 @@ quartermaster tap passkey revoke <credential-id-or-prefix>
   without a restart.
 - **Fresh per-approval hard wall (`"all"`):** A session cookie **never**
   authorizes an approval on its own. Every self-host approval POST
-  (`/tap/<token>`, `/desk/plan/<digest>`, `/desk/distill/<id>/<action>`, and
+  (`/tap/<token>`, `/desk/plan/<digest>`, and
   `/inbox/*` aliases) requires a fresh, single-use, session-bound,
   target-bound WebAuthn assertion minted via `POST
   /desk/auth/assertion/options`. The signed
   challenge binds the exact target (bead, prompt/question hash, selected option,
-  normalized free-text SHA-256, plan digest, or distill proposal ID/action/reason
-  hash), and the server verifies RP ID, exact `https://` origin,
+  normalized free-text SHA-256, or plan digest), and the server verifies RP ID, exact `https://` origin,
   `clientDataJSON.type == "webauthn.get"`, `crossOrigin == false`, `UP` (and
   `UV` when `self_host_webauthn_require_uv = true`), cryptographic signature,
   and monotonic `signCount` for hardware/counter authenticators before spending
