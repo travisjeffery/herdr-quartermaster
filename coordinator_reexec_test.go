@@ -191,6 +191,25 @@ func TestRestartCoordinatorSupervisorInPlace(t *testing.T) {
 	}
 }
 
+// A new image that exits before it answers is reported at once, not
+// waited on as a restart still under way.
+func TestRestartCoordinatorSupervisorReportsAnImageThatDied(t *testing.T) {
+	newExecHarness(t)
+	if err := rpcPrivateDir(coordinatorExecDir()); err != nil {
+		t.Fatal(err)
+	}
+	pid := deadPID(t)
+	if err := saveCoordinatorExecMeta(coordinatorExecMeta{Backend: rpcBackend, PID: pid, PIDStart: "proc:1", Phase: execPhaseStopped, Generation: "g-old"}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	res := supervisorRestart{Method: supervisorRestartReexec}
+	_, err := awaitSupervisorRestart(res, coordinatorExecStatus{Generation: "g-old", PID: pid}, time.Now().Add(time.Minute))
+	if err == nil || !strings.Contains(err.Error(), "exited during its restart") || time.Since(start) > 10*time.Second {
+		t.Fatalf("await after the new image died = %v (after %s)", err, time.Since(start))
+	}
+}
+
 func TestRestartCoordinatorSupervisorCmdRefuses(t *testing.T) {
 	env := coordinatorCLIEnv{getenv: func(string) string { return "" }}
 	direct := Config{}

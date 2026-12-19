@@ -291,6 +291,12 @@ func awaitSupervisorRestart(res supervisorRestart, before coordinatorExecStatus,
 		if err == nil && st.Generation != before.Generation && st.Phase == execPhaseFailed {
 			return res, fmt.Errorf("quartermaster-exec failed to start: %s (see `quartermaster coordinator status`)", st.Error)
 		}
+		// The supervisor exec.json names is gone without answering: the new
+		// image exited before it got going (a config it refused, say).
+		// Nothing will bring it back by itself.
+		if m, merr := loadCoordinatorExecMeta(); err == nil && !st.Alive && merr == nil && m.PID > 0 && !sameProcess(m.PID, m.PIDStart) {
+			return res, fmt.Errorf("quartermaster-exec (pid %d) exited during its restart without coming back; see %s and `quartermaster coordinator status`, then start it with `quartermaster coordinator restart --supervisor`", m.PID, filepath.Join(coordinatorExecDir(), "supervisor.log"))
+		}
 		if time.Now().After(deadline) {
 			if res.Method == supervisorRestartReexec {
 				res.Pending = true
