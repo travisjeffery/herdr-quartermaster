@@ -281,6 +281,20 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 # labels = ["next"]       # all must be present; also repos, types, max_priority, min_age, exclude_labels
 # role = "implementer"    # optional; default the task's role: label, else implementer; also agent, add_labels
 
+# [login]                 # a helper task completes a recognised login RUN: (docs/logins.md); validated on load
+# enabled = false         # the one switch; off, nothing happens whatever else is set
+# class = 5               # impact class, checked against each waiting task's level
+# retry_hours = 6         # no new attempt sooner than this after a blocked helper
+# hosts = []              # optional; when set, the helper also stops if the sign-in flow leaves them
+# browser = ["omarchy", "agent", "browser"]  # optional argv prefix the helper drives the browser through
+# passkey = "auto"        # password-manager mode: auto (default), passkey or never
+# vault = "agents"        # optional vault the helper may take credentials from
+# [[logins]]              # optional: custom login commands and overrides; wins over a built-in recogniser
+# name = "portal"
+# run = "portal-cli login --env dev"         # matched exactly after whitespace is collapsed
+# verify = ["portal-cli", "whoami"]          # argv, no shell; exits 0 when signed in, prints no credential
+# enabled = true          # false keeps this command with the operator; also hosts, class, retry_hours, passkey, vault, role
+
 [distill]                 # retired: distill is a baked skill (docs/distill.md); its keys load and are ignored
 
 [decisions]               # optional decision deadlines (docs/desk.md, "Decision deadlines"); PostgreSQL store only
@@ -518,6 +532,7 @@ infra = ["aws"]
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
 - Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
 - Backlog intake (`[intake]`): [docs/intake.md](intake.md)
+- Login helper (`[login]`, `[[logins]]`): [docs/logins.md](logins.md)
 - Distill skill (post-mortems; `[distill]` is retired): [docs/distill.md](distill.md)
 - PostgreSQL live restore & backup row-parity verification (`[store]`): [docs/store-live-restore.md](store-live-restore.md)
 - Agent backends: [docs/agents.md](agents.md), [docs/pi.md](pi.md), [docs/agy.md](agy.md)

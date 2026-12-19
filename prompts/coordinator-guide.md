@@ -28,7 +28,7 @@
 {{.PromptElse}}
 - **`needs_me` & `RUN:`:** latest note holds the question, recommendation, and `CLASS: <n>`. Decide routine choices yourself when you independently verify evidence and `quartermaster autonomy check <bead> --class <c>` passes (never lower than the worker's `CLASS:`): prefer `quartermaster answer <bead> <choice> --question --expect <hash> --class <c> --reason "<evidence>"` for `QUESTION:`/`OPTIONS:` notes (notes `NEEDS_ME ANSWERED:` + `AUTO:`, resumes worker); else tell the worker and note `AUTO: [coordinator L<n> C<c>] answered "<question>": <answer> — <evidence>`.
 {{.NeedsMeElse}}
-  - `RUN:` note (operator-only command): {{.Run}}
+  - `RUN:` note (operator-only command): {{.Run}}{{.Logins}}
 - **Autonomy levels:** workers check the dial and leave `AUTO:` notes. {{.Levels}}
 - **Inbox items:**
   - `ready to merge`: worker merges when `autonomy check <bead> --action merge` passes; else {{.ReadyToMerge}}.

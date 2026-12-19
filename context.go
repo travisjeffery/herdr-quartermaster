@@ -59,7 +59,7 @@ func coordinatorGuide(cfg Config) string {
 		RepoGuide: repoGuide(cfg), BranchPrefix: cfg.BranchPrefix, App: v.app,
 		ExtraRules: extraRules(cfg.CoordinatorRules), Operator: op, Layer2Guide: layer2Guide(cfg),
 		Intro: v.intro, EveryTurn: v.everyTurn, DialFails: v.dialFails, ByOperator: v.byOperator,
-		PromptElse: v.promptElse, NeedsMeElse: v.needsMeElse, Levels: v.levels, Run: v.run,
+		PromptElse: v.promptElse, NeedsMeElse: v.needsMeElse, Levels: v.levels, Run: v.run, Logins: loginsGuide(cfg),
 		ReadyToMerge: v.readyToMerge, ReadyForReview: v.readyForReview, Stale: v.stale, Linear: v.linear,
 		CouncilSkill: bakedSkillPath("council"), DistillSkill: bakedSkillPath("distill"),
 		SpendLimit: spendLimitText,
@@ -70,7 +70,7 @@ func coordinatorGuide(cfg Config) string {
 type coordinatorGuideData struct {
 	RepoGuide, BranchPrefix, App, ExtraRules, Operator, Layer2Guide string
 	Intro, EveryTurn, DialFails, ByOperator                         string
-	PromptElse, NeedsMeElse, Levels, Run                            string
+	PromptElse, NeedsMeElse, Levels, Run, Logins                    string
 	ReadyToMerge, ReadyForReview, Stale, Linear                     string
 	CouncilSkill, DistillSkill, SpendLimit                          string
 }

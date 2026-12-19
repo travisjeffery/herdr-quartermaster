@@ -304,6 +304,8 @@ const (
 	EventScheduleDue     EventKind = "schedule_due"
 	EventVerifierDown    EventKind = "verify_unavailable"
 	EventIntakeFailed    EventKind = "intake_failed"
+	// EventLoginBlocked is a login helper that could not finish (logins.go).
+	EventLoginBlocked EventKind = "login_blocked"
 	// EventVerifyUnverifiable hands a close the verifier could not check to
 	// the coordinator ([verifier] on_unverifiable = "coordinator").
 	EventVerifyUnverifiable EventKind = "verify_unverifiable"
