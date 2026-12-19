@@ -82,16 +82,9 @@ func intakeRunCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) error
 	if !cfg.Intake.Enabled {
 		return errors.New("intake is off ([intake] enabled = false); `quartermaster intake` shows what a pass would start")
 	}
-	if env.nonClosed == nil || env.agents == nil {
-		return errors.New("task or worker reader unavailable")
-	}
-	beads, err := env.nonClosed()
+	beads, agents, complete, err := readIntakeInputs(env)
 	if err != nil {
 		return err
-	}
-	agents, complete, err := env.agents()
-	if err != nil {
-		return fmt.Errorf("list workers: %w", err)
 	}
 	rep, err := runIntakePass(cfg, env, beads, agents, complete, intakeOpts{})
 	if err != nil {

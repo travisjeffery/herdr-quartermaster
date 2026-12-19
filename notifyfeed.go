@@ -175,7 +175,7 @@ func qmpEventToNotifyEnvelope(ev qmpEvent) (NotifyEnvelope, bool) {
 	if err := json.Unmarshal(ev.Data, &env); err != nil {
 		return NotifyEnvelope{}, false
 	}
-	if !notifyKnownEvents[env.Event] {
+	if !isNotifyFeedEvent(env.Event) {
 		return NotifyEnvelope{}, false
 	}
 	return sanitizeNotifyEnvelopeForFeed(env), true
@@ -491,7 +491,7 @@ func parseNotifyEventFilter(raw string) (map[string]bool, error) {
 		if kind == "" {
 			return nil, errors.New("invalid event parameter: event kind must not be empty")
 		}
-		if !notifyKnownEvents[kind] {
+		if !isNotifyFeedEvent(kind) {
 			return nil, fmt.Errorf("invalid event parameter: unknown event kind %q", kind)
 		}
 		out[kind] = true

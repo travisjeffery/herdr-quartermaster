@@ -1634,6 +1634,20 @@ var notifyKnownEvents = map[string]bool{
 	"inbox_runner": true,
 }
 
+// notifyFeedOnlyEvents are kinds the event feed records that a sink cannot
+// subscribe to by name: a decision batch goes to every sink subscribed to
+// needs_me (decision_batch.go). Kept out of notifyKnownEvents so sink
+// subscriptions and `quartermaster notify status` are unchanged.
+var notifyFeedOnlyEvents = map[string]bool{
+	decisionBatchEvent: true,
+}
+
+// isNotifyFeedEvent reports whether kind is one the event feed keeps: a
+// subscribable notify event or a feed-only one.
+func isNotifyFeedEvent(kind string) bool {
+	return notifyKnownEvents[kind] || notifyFeedOnlyEvents[kind]
+}
+
 // NotifyConfig is [notify] in config.toml: opt-in generic outbound notification
 // sinks (webhooks and commands). Empty/disabled by default so upgrading changes
 // nothing until configured.
