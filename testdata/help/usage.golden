@@ -50,7 +50,6 @@ Usage:
                 [--by WHO] [--json]                    state), and spawn a fresh-context worker on the same dir
   quartermaster shift show <bead> [--json]             inspect the latest handoff artifact recorded for a bead
   quartermaster roles [--json]                         list built-in and configured [roles.<name>] presets
-  quartermaster council start|submit|status|cancel ... multi-model planning council (isolated fan-out, blind fact-checked chair synthesis)
   quartermaster review request|verdict|status ...      bounded implementer-reviewer ping-pong loop (head-SHA dedup, round cap)
   quartermaster rollout chain|status ...               attach or inspect dependent role:rollout beads for target environments
   quartermaster rpc status|output|events <bead>        inspect a native worker (no Herdr needed)
@@ -187,14 +186,6 @@ Usage:
                                                        append a structured milestone record and MILESTONE note
   quartermaster card show <bead> [--json]              inspect a bead's active/stale question card and milestones
   quartermaster card list [--json]                     list beads with structured question cards or milestones
-  quartermaster workflow list-templates [--json]       list built-in durable rollout workflow templates
-  quartermaster workflow start <bead> (--template NAME [--var k=v ...] | --file <spec.json|->)
-                                                       start a durable rollout workflow (pr-merge-verify, iac-rollout, or custom spec)
-  quartermaster workflow status [<id|bead>] [--json]   show workflow status and step history
-  quartermaster workflow advance|resume <id> [--json]  idempotently advance or crash-resume a workflow
-  quartermaster workflow approve <id> --step N --by <op> [--for 1h]
-                                                       record a digest-bound operator approval for a waiting step and resume
-  quartermaster workflow cancel <id> [--reason R]      cancel an active workflow
   quartermaster job submit [--key K] [--by WHO] [--why W] [--json] -- <VERB> [<target> ...]
                                                        durably enqueue an async coordinator request; returns job ID immediately
   quartermaster job status|result|cancel <id> [--json] inspect a job's state, fetch its qm-status result, or cancel before execution

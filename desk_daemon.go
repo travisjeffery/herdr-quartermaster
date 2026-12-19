@@ -292,6 +292,9 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(deskGuide(cfg)), 0o644); err != nil {
 		return deskDaemonOptions{}, err
 	}
+	if err := writeBakedSkills(); err != nil {
+		return deskDaemonOptions{}, err
+	}
 	env := deskDaemonEnv(cfg)
 	lanes := cfg.Desk.parallelLanes()
 	if lanes > 0 {

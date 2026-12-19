@@ -96,16 +96,16 @@ func RefuseExcludedCloseWriter(writerKind string) *ProtocolError {
 	}
 }
 
-// RefuseHelperClose is the refusal a review-loop or council helper close
+// RefuseHelperClose is the refusal a review-loop helper close
 // gets: helper sub-tasks are never closed by a raw close.
 func RefuseHelperClose(writerKind string) *ProtocolError {
-	if writerKind != "reviewloop" && writerKind != "council" {
+	if writerKind != "reviewloop" {
 		return NewError(CodeNotAuthorized, map[string]any{
 			"reason":            "excluded_close_writer",
 			"writer":            writerKind,
 			"exempt_admissions": 0,
 			"close_admissions":  0,
-		}, "Helper cleanup accepts only reviewloop or council writers, got %q.", writerKind)
+		}, "Helper cleanup accepts only the reviewloop writer, got %q.", writerKind)
 	}
 	return NewError(CodeUnsupportedAuthority, map[string]any{
 		"reason":            "helper_close_requires_apply_wait",

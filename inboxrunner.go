@@ -69,8 +69,6 @@ var inboxRunnerKnownKinds = map[string]bool{
 	string(EventReviewNeeded):    true,
 	string(EventReviewFeedback):  true,
 	string(EventReviewPassed):    true,
-	string(EventCouncilDone):     true,
-	string(EventCouncilFailed):   true,
 	string(EventOrphanFinish):    true,
 	string(EventMerged):          true,
 	"closed":                     true,
@@ -1589,7 +1587,7 @@ func ensureCoordinatorDir(cfg Config, dir string) error {
 			return err
 		}
 	}
-	return nil
+	return writeBakedSkills()
 }
 
 func execInboxRunnerCommand(parentCtx context.Context, cfg Config, dir string, argv []string, prompt string) inboxRunnerExecResult {

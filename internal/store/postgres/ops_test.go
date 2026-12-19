@@ -634,7 +634,7 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 		t.Fatalf("LoadSourceHealth empty: %+v err=%v", sh, err)
 	}
 
-	// Plans, workflows, councils.
+	// Plans.
 	plan := store.ExecutionPlan{Bead: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge", Args: map[string]string{"pr": "1"}}}}
 	planDigest, err := plan.Digest()
 	if err != nil {
@@ -653,41 +653,6 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}
 	if ds, err := o.ListPlanDigests(ctx); err != nil || len(ds) != 1 || ds[0] != planDigest {
 		t.Fatalf("ListPlanDigests: %v err=%v", ds, err)
-	}
-	wfCreated := now.Add(-time.Hour)
-	if err := o.SaveWorkflow(ctx, store.WorkflowSpec{ID: "wf-1", Bead: "task-1", Created: wfCreated, Steps: []store.WorkflowStep{{Name: "s1", Kind: "milestone"}}}); err != nil {
-		t.Fatalf("SaveWorkflow: %v", err)
-	}
-	var wfRowCreated time.Time
-	if err := e.admin.Pool().QueryRow(ctx, `SELECT created_at FROM qm_core.workflows WHERE id = 'wf-1'`).Scan(&wfRowCreated); err != nil || !wfRowCreated.UTC().Equal(wfCreated) {
-		t.Fatalf("workflows.created_at = %v (err=%v), want %v", wfRowCreated, err, wfCreated)
-	}
-	if err := o.AppendWorkflowEvent(ctx, "wf-1", store.WorkflowEvent{At: now, Kind: "started"}); err != nil {
-		t.Fatalf("AppendWorkflowEvent: %v", err)
-	}
-	if wfs, err := o.ListWorkflows(ctx); err != nil || len(wfs) != 1 || wfs[0].Version != 1 {
-		t.Fatalf("ListWorkflows: %+v err=%v", wfs, err)
-	}
-	if evs, err := o.ListWorkflowEvents(ctx, "wf-1"); err != nil || len(evs) != 1 {
-		t.Fatalf("ListWorkflowEvents: %+v err=%v", evs, err)
-	}
-	if err := o.AppendWorkflowEvent(ctx, "wf-missing", store.WorkflowEvent{Kind: "started"}); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("AppendWorkflowEvent missing workflow = %v, want ErrNotFound", err)
-	}
-	council := store.CouncilState{Bead: "task-1", Phase: "deliberating", StartedAt: now, Deadline: now.Add(time.Hour), UpdatedAt: now,
-		Members: []store.CouncilMemberRun{{Role: "skeptic", Label: "A", HelperBead: "task-2", Status: "running"}}}
-	if err := o.SaveCouncil(ctx, council); err != nil {
-		t.Fatalf("SaveCouncil: %v", err)
-	}
-	council.Phase = "chairing"
-	if err := o.SaveCouncil(ctx, council); err != nil {
-		t.Fatalf("SaveCouncil update: %v", err)
-	}
-	if c, ok, err := o.GetCouncil(ctx, "task-1"); err != nil || !ok || c.Phase != "chairing" || c.Version != 1 || len(c.Members) != 1 {
-		t.Fatalf("GetCouncil: %+v ok=%v err=%v", c, ok, err)
-	}
-	if cs, err := o.ListCouncils(ctx); err != nil || len(cs) != 1 {
-		t.Fatalf("ListCouncils: %+v err=%v", cs, err)
 	}
 
 	// Tap nonce replay protection & expiry pruning.
@@ -862,7 +827,7 @@ func opxTestOpsStoreTaskReferencesAndValidation(t *testing.T, e *opxEnv) {
 		}
 	}
 
-	// Plan & workflow immutability and digest verification.
+	// Plan immutability and digest verification.
 	plan := store.ExecutionPlan{Bead: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge"}}}
 	digest, err := plan.Digest()
 	if err != nil {
@@ -880,25 +845,6 @@ func opxTestOpsStoreTaskReferencesAndValidation(t *testing.T, e *opxEnv) {
 	e.exec(t, `UPDATE qm_core.execution_plans SET plan_json = '{"bead":"tampered","steps":[]}' WHERE digest = $1`, digest)
 	if _, _, err := o.GetPlan(ctx, digest); !errors.Is(err, store.ErrCorrupt) {
 		t.Fatalf("GetPlan tampered = %v, want ErrCorrupt", err)
-	}
-	wf := store.WorkflowSpec{ID: "wf-immut", Bead: "task-1", Steps: []store.WorkflowStep{{Name: "s1", Kind: "milestone"}}}
-	if err := o.SaveWorkflow(ctx, wf); err != nil {
-		t.Fatalf("SaveWorkflow: %v", err)
-	}
-	if err := o.SaveWorkflow(ctx, wf); !errors.Is(err, store.ErrAlreadyExists) {
-		t.Fatalf("SaveWorkflow duplicate = %v, want ErrAlreadyExists", err)
-	}
-	wfBad := wf
-	wfBad.ID, wfBad.Digest = "wf-bad", "nope"
-	if err := o.SaveWorkflow(ctx, wfBad); !errors.Is(err, store.ErrInvalidInput) {
-		t.Fatalf("SaveWorkflow digest mismatch = %v, want ErrInvalidInput", err)
-	}
-	e.exec(t, `UPDATE qm_core.workflows SET spec_json = '{"version":1,"id":"wf-immut","bead":"tampered","digest":"bad","steps":[]}' WHERE id = 'wf-immut'`)
-	if _, _, err := o.GetWorkflow(ctx, "wf-immut"); !errors.Is(err, store.ErrCorrupt) {
-		t.Fatalf("GetWorkflow tampered = %v, want ErrCorrupt", err)
-	}
-	if wfs, err := o.ListWorkflows(ctx); err != nil || len(wfs) != 0 {
-		t.Fatalf("ListWorkflows skips tampered: %+v err=%v", wfs, err)
 	}
 	e.exec(t, `UPDATE qm_core.resource_leases SET lease_json = '{"resource":"r"}' WHERE resource = 'r'`)
 	if _, err := o.GetLease(ctx, "r"); !errors.Is(err, store.ErrCorrupt) {

@@ -27,7 +27,7 @@ import (
 // Panes become eligible under two configurable windows ([reaper]):
 //   - finished_grace (default 10m): closed beads, merged PRs (with no open or
 //     unmerged replacement PR, open children, rolling-out label, or human
-//     wait), completed reviewer/verifier roles, and superseded review/council
+//     wait), completed reviewer/verifier roles, and superseded review
 //     helper beads.
 //   - idle_ttl (default 30m): open worker panes sitting affirmatively at rest
 //     (idle/done) on needs_me, blocked, or idle in_progress/open beads, with
@@ -154,9 +154,7 @@ type paneReapEnv struct {
 	hasLiveAsk      func(a *Agent) bool
 	listClosed      func() ([]Bead, error)
 	listReviewLoops func() ([]ReviewLoopState, error)
-	listCouncils    func() ([]CouncilState, error)
 	loadReviewLoop  func(id string) (ReviewLoopState, bool, error)
-	loadCouncil     func(id string) (CouncilState, bool, error)
 	selfPaneID      func() string
 	sidecar         *sidecarReapEnv
 }
@@ -487,78 +485,6 @@ func allReviewHelperBeads(rl ReviewLoopState) []string {
 	return out
 }
 
-func councilRunTerminal(status string) bool {
-	return status == councilRunSubmitted || status == councilRunFailed || status == councilRunTimedOut || status == councilRunCanceled
-}
-
-// supersededCouncilBeads returns council member/chair helper bead IDs whose
-// work is terminal, pending deferred resolve, or whose council is no longer
-// active.
-func supersededCouncilBeads(cs CouncilState) []string {
-	active := cs.isActive()
-	activeHelpers := map[string]bool{}
-	if active {
-		for _, m := range cs.Members {
-			if !councilRunTerminal(m.Status) {
-				if id := strings.TrimSpace(m.HelperBead); id != "" {
-					activeHelpers[id] = true
-				}
-			}
-		}
-		if id := strings.TrimSpace(cs.Chair.HelperBead); id != "" {
-			activeHelpers[id] = true
-		}
-	}
-	seen := map[string]bool{}
-	var out []string
-	add := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" || id == cs.Bead || seen[id] || activeHelpers[id] {
-			return
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	for _, m := range cs.Members {
-		if !active || councilRunTerminal(m.Status) {
-			add(m.HelperBead)
-		}
-	}
-	if !active {
-		add(cs.Chair.HelperBead)
-	}
-	for _, rb := range cs.PendingResolveBeads {
-		add(rb)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// allCouncilHelperBeads returns every member, chair, and pending-resolve helper
-// bead ID created for a council (used when the target bead itself is
-// closed/resolved).
-func allCouncilHelperBeads(cs CouncilState) []string {
-	seen := map[string]bool{}
-	var out []string
-	add := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" || id == cs.Bead || seen[id] {
-			return
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	for _, m := range cs.Members {
-		add(m.HelperBead)
-	}
-	add(cs.Chair.HelperBead)
-	for _, rb := range cs.PendingResolveBeads {
-		add(rb)
-	}
-	sort.Strings(out)
-	return out
-}
-
 func preserveMarkSince(prev paneReapMark, prevSeen bool, next paneReapMark) paneReapMark {
 	if !prevSeen || !prev.Since.Before(next.Since) {
 		return next
@@ -615,7 +541,7 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 		}
 	}
 
-	// Collect superseded review/council helper beads up front so a superseded
+	// Collect superseded review helper beads up front so a superseded
 	// helper still present in active threads keeps its finished mark cleanly
 	// across ticks instead of oscillating with idleReapMark.
 	var supersededHelpers map[string]string
@@ -682,7 +608,7 @@ func (t Ticker) reapPanesWithAll(st *TickerState, threads []Thread, allBeads []B
 		}
 	}
 
-	// 3. Apply superseded reviewer/council helper marks for helpers outside active threads.
+	// 3. Apply superseded reviewer helper marks for helpers outside active threads.
 	for hid, reason := range supersededHelpers {
 		if activeIDs[hid] {
 			continue
@@ -787,13 +713,6 @@ func (t Ticker) loadReviewLoopForReap(id string) (ReviewLoopState, bool, error) 
 	return loadReviewLoop(id)
 }
 
-func (t Ticker) loadCouncilForReap(id string) (CouncilState, bool, error) {
-	if t.paneReapEnv != nil && t.paneReapEnv.loadCouncil != nil {
-		return t.paneReapEnv.loadCouncil(id)
-	}
-	return loadCouncil(id)
-}
-
 func (t Ticker) listClosedForReap() ([]Bead, error) {
 	if t.paneReapEnv != nil && t.paneReapEnv.listClosed != nil {
 		return t.paneReapEnv.listClosed()
@@ -827,35 +746,8 @@ func (t Ticker) listReviewLoopsForReap(threads []Thread) []ReviewLoopState {
 	return list
 }
 
-func (t Ticker) listCouncilsForReap(threads []Thread) []CouncilState {
-	if t.paneReapEnv != nil && t.paneReapEnv.listCouncils != nil {
-		list, err := t.paneReapEnv.listCouncils()
-		if err != nil {
-			t.logf("reap list councils: %v", err)
-			return nil
-		}
-		return list
-	}
-	if t.paneReapEnv != nil && t.paneReapEnv.loadCouncil != nil {
-		var list []CouncilState
-		for _, th := range threads {
-			if cs, ok, err := t.paneReapEnv.loadCouncil(th.Bead.ID); err == nil && ok {
-				list = append(list, cs)
-			}
-		}
-		return list
-	}
-	list, err := listCouncils()
-	if err != nil {
-		t.logf("reap list councils: %v", err)
-		return nil
-	}
-	return list
-}
-
 func (t Ticker) collectSupersededHelpers(threads []Thread, agents map[string]Agent, protected, prompted map[string]bool) map[string]string {
 	loops := t.listReviewLoopsForReap(threads)
-	councils := t.listCouncilsForReap(threads)
 
 	activeHelpers := map[string]bool{}
 	for _, rl := range loops {
@@ -863,21 +755,6 @@ func (t Ticker) collectSupersededHelpers(threads []Thread, agents map[string]Age
 			if id := strings.TrimSpace(rl.ReviewerBead); id != "" {
 				activeHelpers[id] = true
 			}
-		}
-	}
-	for _, cs := range councils {
-		if !cs.isActive() {
-			continue
-		}
-		for _, m := range cs.Members {
-			if !councilRunTerminal(m.Status) {
-				if id := strings.TrimSpace(m.HelperBead); id != "" {
-					activeHelpers[id] = true
-				}
-			}
-		}
-		if id := strings.TrimSpace(cs.Chair.HelperBead); id != "" {
-			activeHelpers[id] = true
 		}
 	}
 
@@ -901,11 +778,6 @@ func (t Ticker) collectSupersededHelpers(threads []Thread, agents map[string]Age
 	for _, rl := range loops {
 		for _, hid := range supersededReviewBeads(rl) {
 			record(hid, "superseded review")
-		}
-	}
-	for _, cs := range councils {
-		for _, hid := range supersededCouncilBeads(cs) {
-			record(hid, "superseded helper")
 		}
 	}
 	return out
@@ -1039,7 +911,7 @@ func (t Ticker) closeReapedPane(act paneReapAction) error {
 }
 
 // reapClosedBeadPanes immediately closes eligible unfocused idle/done Herdr
-// panes belonging to beadID and any review/council helper beads spawned for
+// panes belonging to beadID and any review helper beads spawned for
 // it, plus any leaked agy ACP sidecars for those beads. Called best-effort
 // after `quartermaster close` and `quartermaster resolve` when
 // [reaper] reap_on_close is enabled. Never closes the caller's own pane,
@@ -1077,11 +949,6 @@ func reapClosedBeadPanesWithEnv(cfg Config, h Herdr, env *paneReapEnv, beadID st
 	if rl, ok, err := tk.loadReviewLoopForReap(beadID); err == nil && ok {
 		for _, hid := range allReviewHelperBeads(rl) {
 			add(hid, "superseded review")
-		}
-	}
-	if cs, ok, err := tk.loadCouncilForReap(beadID); err == nil && ok {
-		for _, hid := range allCouncilHelperBeads(cs) {
-			add(hid, "superseded helper")
 		}
 	}
 

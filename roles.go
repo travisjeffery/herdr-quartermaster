@@ -412,9 +412,6 @@ func (c Config) resolveRoleForBead(b Bead, explicit string) (EffectiveRole, erro
 	if err != nil {
 		return EffectiveRole{}, err
 	}
-	if isCouncilHelperBead(b) {
-		eff.Worktree = false
-	}
 	return eff, nil
 }
 
@@ -842,9 +839,6 @@ func briefForRole(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, 
 
 func briefForRoleWithForge(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	briefKind := role.Brief
-	if isCouncilHelperBead(b) && briefKind == roleImplementer {
-		briefKind = roleInvestigator
-	}
 	switch briefKind {
 	case roleReviewer:
 		return reviewerBrief(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)

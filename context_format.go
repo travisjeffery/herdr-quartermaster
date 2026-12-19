@@ -191,7 +191,6 @@ type contextThread struct {
 	Role          string     `json:"role,omitempty"`
 	RolloutTarget string     `json:"rollout_target,omitempty"`
 	ReviewLoop    string     `json:"review_loop,omitempty"`
-	Council       string     `json:"council,omitempty"`
 	State         string     `json:"state,omitempty"`
 	Agent         string     `json:"agent,omitempty"`
 	Title         string     `json:"title,omitempty"`
@@ -273,7 +272,6 @@ type contextDoc struct {
 	noAgentStale        []string
 	noAgentBare         []string
 	extraWatches        []watchLine
-	workflowsText       string
 	inboxOmitted        int
 	linearOmitted       int
 	nextOmitted         int
@@ -554,9 +552,6 @@ func buildContextDoc(cfg Config, rawThreads []Thread, next, ready []Bead, inbox 
 			})
 		}
 		doc.Threads = &items
-		if !opts.Compact {
-			doc.workflowsText = workflowContextSection()
-		}
 	}
 
 	if opts.Sections.has(ctxLinear) {
@@ -759,7 +754,6 @@ func buildContextThread(cfg Config, t Thread, g Group, noAgentKind string, compa
 		ct.RolloutTarget = target
 	}
 	ct.ReviewLoop = reviewLoopContextLine(t.Bead.ID)
-	ct.Council = councilContextLine(t.Bead.ID)
 	ct.State = stateLine(t)
 	agent := "no agent"
 	if t.Agent != nil {
@@ -1069,9 +1063,6 @@ func renderContextText(doc *contextDoc) string {
 	if doc.Threads != nil {
 		parts = append(parts, renderThreadsText(doc))
 	}
-	if doc.workflowsText != "" {
-		parts = append(parts, strings.TrimPrefix(doc.workflowsText, "\n"))
-	}
 	if doc.Linear != nil {
 		parts = append(parts, renderLinearText(doc))
 	}
@@ -1270,9 +1261,6 @@ func renderThreadsText(doc *contextDoc) string {
 		}
 		if t.ReviewLoop != "" {
 			fmt.Fprintf(&s, "  review: %s\n", t.ReviewLoop)
-		}
-		if t.Council != "" {
-			fmt.Fprintf(&s, "  council: %s\n", t.Council)
 		}
 		if t.Watches != "" {
 			fmt.Fprintf(&s, "  watches: %s\n", t.Watches)

@@ -36,10 +36,10 @@ isolation boundaries (see [docs/roles.md](roles.md#choosing-when-to-split-roles-
 
 Start with an implementer bead whose description states the design, scope
 boundaries (for parallel lanes), and 2–4 checkable bullets under
-`## Acceptance`. For high-stakes or ambiguous designs, you can first run a
-multi-model planning council (`quartermaster council start <bead> --panel <name>`)
-to fan out independent read-only planning roles and synthesize a fact-checked
-canonical plan + file-disjoint bead DAG; see [docs/council.md](council.md).
+`## Acceptance`. For high-stakes or ambiguous designs, you can first ask the
+coordinator to council the question: independent read-only seats plan in
+isolation and a blind chair synthesizes a fact-checked plan and a
+file-disjoint task split; see [docs/agents.md](agents.md).
 
 ```sh
 quartermaster task create "Add token-bucket rate limiter" -t task -p 2 -d "$(cat <<'EOF'

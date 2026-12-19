@@ -258,8 +258,8 @@ Guardrails enforced fail-closed:
   or HEAD tree.
 
 See [docs/workflow-delivery-loop.md](workflow-delivery-loop.md) for the full
-end-to-end guide, [docs/council.md](council.md) for multi-model planning
-councils (`quartermaster council` and `[councils.<name>]`), and
+end-to-end guide, [docs/agents.md](agents.md) for prompt-run planning
+councils (seat roles such as `council-*`), and
 [docs/shift-handoff.md](shift-handoff.md) for clean-context shift handoffs
 (`quartermaster shift`, preserving both git worktrees and `worktree = false`
 role directories) and shared-resource mutex labels (`lock:<name>`).

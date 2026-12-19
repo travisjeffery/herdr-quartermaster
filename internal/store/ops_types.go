@@ -731,7 +731,7 @@ type SourceHealthState struct {
 }
 
 // ---------------------------------------------------------------------------
-// Plans, Workflows, Councils
+// Plans
 
 type PlanAuthorityBinding struct {
 	BeadIncarnation  int       `json:"bead_incarnation,omitempty"`
@@ -787,123 +787,6 @@ type PlanEvent struct {
 	Attempt  int       `json:"attempt,omitempty"`
 	Result   string    `json:"result,omitempty"`
 	Evidence string    `json:"evidence,omitempty"`
-}
-
-type WorkflowStep struct {
-	Name        string    `json:"name"`
-	Kind        string    `json:"kind"`
-	Class       int       `json:"class,omitempty"`
-	Plan        *PlanStep `json:"plan,omitempty"`
-	Preview     string    `json:"preview,omitempty"`
-	Target      string    `json:"target,omitempty"`
-	Expect      string    `json:"expect,omitempty"`
-	Action      string    `json:"action,omitempty"`
-	AlwaysAsk   bool      `json:"always_ask,omitempty"`
-	Question    string    `json:"question,omitempty"`
-	ClassReason string    `json:"class_reason,omitempty"`
-	GateStep    string    `json:"gate_step,omitempty"`
-	For         string    `json:"for,omitempty"`
-	WaitKind    string    `json:"wait_kind,omitempty"`
-	PRURL       string    `json:"pr_url,omitempty"`
-	RunURL      string    `json:"run_url,omitempty"`
-	HeadSHA     string    `json:"head_sha,omitempty"`
-	Optional    bool      `json:"optional,omitempty"`
-	Phase       string    `json:"phase,omitempty"`
-	Status      string    `json:"status,omitempty"`
-	Summary     string    `json:"summary,omitempty"`
-	VerifyKind  string    `json:"verify_kind,omitempty"`
-}
-
-type WorkflowSpec struct {
-	Version  int               `json:"version"`
-	ID       string            `json:"id,omitempty"`
-	Bead     string            `json:"bead"`
-	Template string            `json:"template,omitempty"`
-	Vars     map[string]string `json:"vars,omitempty"`
-	Created  time.Time         `json:"created_at,omitzero"`
-	Digest   string            `json:"digest,omitempty"`
-	Steps    []WorkflowStep    `json:"steps"`
-}
-
-// ComputeDigest hashes the immutable definition of s (excluding runtime ID,
-// Created, and Digest), matching root workflow.go:WorkflowSpec.digest().
-func (s WorkflowSpec) ComputeDigest() (string, error) {
-	body := struct {
-		Version  int               `json:"version"`
-		Bead     string            `json:"bead"`
-		Template string            `json:"template,omitempty"`
-		Vars     map[string]string `json:"vars,omitempty"`
-		Steps    []WorkflowStep    `json:"steps"`
-	}{
-		Version:  s.Version,
-		Bead:     s.Bead,
-		Template: s.Template,
-		Vars:     s.Vars,
-		Steps:    s.Steps,
-	}
-	return CanonicalSHA256(body)
-}
-
-type WorkflowEvent struct {
-	At         time.Time `json:"at"`
-	Kind       string    `json:"kind"`
-	Step       int       `json:"step,omitempty"`
-	StepName   string    `json:"step_name,omitempty"`
-	Class      int       `json:"class,omitempty"`
-	Level      int       `json:"level,omitempty"`
-	By         string    `json:"by,omitempty"`
-	Digest     string    `json:"digest,omitempty"`
-	PlanDigest string    `json:"plan_digest,omitempty"`
-	CardHash   string    `json:"card_hash,omitempty"`
-	Expires    time.Time `json:"expires,omitzero"`
-	Summary    string    `json:"summary,omitempty"`
-	Evidence   string    `json:"evidence,omitempty"`
-	Why        string    `json:"why,omitempty"`
-}
-
-type CouncilMemberRun struct {
-	Role           string    `json:"role"`
-	Label          string    `json:"label"`
-	HelperBead     string    `json:"helper_bead,omitempty"`
-	ArtifactPath   string    `json:"artifact_path,omitempty"`
-	ChairInputPath string    `json:"chair_input_path,omitempty"`
-	Status         string    `json:"status"`
-	StartedAt      time.Time `json:"started_at,omitzero"`
-	SubmittedAt    time.Time `json:"submitted_at,omitzero"`
-	Error          string    `json:"error,omitempty"`
-}
-
-type CouncilChairRun struct {
-	Role          string    `json:"role"`
-	HelperBead    string    `json:"helper_bead,omitempty"`
-	SynthesisPath string    `json:"synthesis_path,omitempty"`
-	Status        string    `json:"status"`
-	StartedAt     time.Time `json:"started_at,omitzero"`
-	SubmittedAt   time.Time `json:"submitted_at,omitzero"`
-	Error         string    `json:"error,omitempty"`
-}
-
-type CouncilState struct {
-	Version             int                `json:"version"`
-	Bead                string             `json:"bead"`
-	Panel               string             `json:"panel,omitempty"`
-	Phase               string             `json:"phase"`
-	Anonymize           bool               `json:"anonymize"`
-	AutoCleanup         bool               `json:"auto_cleanup"`
-	MinQuorum           int                `json:"min_quorum"`
-	TimeoutMinutes      int                `json:"timeout_minutes"`
-	StartedAt           time.Time          `json:"started_at"`
-	Deadline            time.Time          `json:"deadline"`
-	ChairStartedAt      time.Time          `json:"chair_started_at,omitzero"`
-	CompletedAt         time.Time          `json:"completed_at,omitzero"`
-	UpdatedAt           time.Time          `json:"updated_at"`
-	StartedBy           string             `json:"started_by,omitempty"`
-	FailureReason       string             `json:"failure_reason,omitempty"`
-	TargetNoted         bool               `json:"target_noted,omitempty"`
-	DoneEventEmitted    bool               `json:"done_event_emitted,omitempty"`
-	Members             []CouncilMemberRun `json:"members,omitempty"`
-	Chair               CouncilChairRun    `json:"chair"`
-	PendingResolveBeads []string           `json:"pending_resolve_beads,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

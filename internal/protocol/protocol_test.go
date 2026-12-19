@@ -40,7 +40,7 @@ func TestCloseWriterRefusals(t *testing.T) {
 			t.Fatalf("%s: %+v", writer, got)
 		}
 	}
-	for writer, want := range map[string]Code{"reviewloop": CodeUnsupportedAuthority, "council": CodeUnsupportedAuthority, "verify": CodeNotAuthorized} {
+	for writer, want := range map[string]Code{"reviewloop": CodeUnsupportedAuthority, "council": CodeNotAuthorized, "verify": CodeNotAuthorized} {
 		if got := RefuseHelperClose(writer); got.Code != want {
 			t.Fatalf("helper %s: %+v", writer, got)
 		}

@@ -1,0 +1,44 @@
+package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestWriteBakedSkillsWritesCouncilAndGuidesPointAtIt(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	if err := writeBakedSkills(); err != nil {
+		t.Fatal(err)
+	}
+	path := bakedSkillPath("council")
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := bakedSkills.ReadFile("skills/council/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) || !strings.HasPrefix(string(got), "---\nname: council\n") {
+		t.Fatalf("written council skill does not match the embedded one:\n%s", got)
+	}
+	// A stale file is brought back to the binary's copy.
+	if err := os.WriteFile(path, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBakedSkills(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(want) {
+		t.Fatal("writeBakedSkills left a stale skill file")
+	}
+
+	cfg := defaultConfig()
+	if g := coordinatorGuide(cfg); !strings.Contains(g, path) {
+		t.Errorf("coordinator guide does not reference %s", path)
+	}
+	if g := deskGuide(cfg); !strings.Contains(g, `quartermaster desk ask "council: <topic>"`) {
+		t.Errorf("desk guide does not delegate councils:\n%s", g)
+	}
+}

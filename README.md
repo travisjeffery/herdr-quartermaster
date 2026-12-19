@@ -35,8 +35,8 @@ with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
 - **Specialized roles and planning councils.** Mix coding `implementer`s with
   worktree-free `reviewer`, `investigator`, and `rollout` workers, run bounded
   pre-PR implementer ↔ skeptical reviewer ping-pong (`quartermaster review`),
-  or fan out a multi-model planning council (`quartermaster council`) before
-  touching code.
+  or ask the coordinator to council a question (read-only seats on different
+  models, then a blind chair) before touching code.
 - **0–9 autonomy dial — step in only for real decisions.** Choose how far
   workers can go on their own: from read-only (`L0`) and branch/PR work (`L2`)
   to merging reviewed PRs (`L4`), dev rollouts (`L5`), or time-boxed `L8`–`L9`
@@ -152,9 +152,8 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 ### Autonomy, verification & delivery
 - [Read-only verifier](docs/verifier.md) — Independent acceptance-criteria verification on `quartermaster close` (`strict` and `live-readonly`).
 - [Worker roles](docs/roles.md) — Built-in (`implementer`, `reviewer`, `investigator`, `rollout`) and custom `[roles.<name>]` presets.
-- [Planning councils](docs/council.md) — Multi-model parallel planning with blind Chair synthesis (`quartermaster council`).
 - [Shift handoffs & resource locks](docs/shift-handoff.md) — Fresh-context `quartermaster shift` handoffs and `lock:<name>` shared-resource mutexes.
-- [Durable workflows & cards](docs/workflows.md) — Code-defined rollout workflows (`quartermaster workflow`) and structured `ask_user` / milestone cards (`quartermaster card`).
+- [Structured cards](docs/cards.md) — Structured `ask_user` / milestone cards (`quartermaster card`).
 - [End-to-end delivery loop](docs/workflow-delivery-loop.md) — Bounded pre-PR `quartermaster review` ping-pong, security-path routing, and auto-chained `quartermaster rollout`.
 - [Watches](docs/watches.md) — Declarative per-bead external condition watches (`gh-release`, `gh-pr`, `gh-run`, `http`, `cmd`).
 - [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-bead deduplication, autonomy-gated `auto_dispatch`, and `quartermaster schedule`.

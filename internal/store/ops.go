@@ -144,22 +144,6 @@ type PlanOps interface {
 	ListPlanEvents(ctx context.Context, digest string) ([]PlanEvent, error)
 }
 
-// WorkflowOps persists workflow specs and their append-only event logs.
-type WorkflowOps interface {
-	SaveWorkflow(ctx context.Context, spec WorkflowSpec) error
-	GetWorkflow(ctx context.Context, id string) (WorkflowSpec, bool, error)
-	ListWorkflows(ctx context.Context) ([]WorkflowSpec, error)
-	AppendWorkflowEvent(ctx context.Context, id string, ev WorkflowEvent) error
-	ListWorkflowEvents(ctx context.Context, id string) ([]WorkflowEvent, error)
-}
-
-// CouncilOps persists multi-agent council states.
-type CouncilOps interface {
-	SaveCouncil(ctx context.Context, st CouncilState) error
-	GetCouncil(ctx context.Context, id string) (CouncilState, bool, error)
-	ListCouncils(ctx context.Context) ([]CouncilState, error)
-}
-
 // TapNonceOps enforces single-use replay protection for signed tap tokens.
 // Cryptographic signing keys remain strictly outside the store (local 0600 files).
 type TapNonceOps interface {
@@ -218,8 +202,6 @@ type OpsStore interface {
 	SnoozeOps
 	SourceHealthOps
 	PlanOps
-	WorkflowOps
-	CouncilOps
 	TapNonceOps
 	NotifyOps
 	DesktopOps
