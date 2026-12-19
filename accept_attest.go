@@ -1,0 +1,430 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Attested close (GitHub issue 424). When every verifier backend ends a close
+// as unverifiable, [verifier] on_unverifiable = "coordinator" hands the close
+// to the coordinator instead of setting needs_me: the task keeps its status,
+// the run is journaled as verify_unverifiable with the blocked criteria, and
+// one verify_unverifiable inbox item asks the coordinator to check them. The
+// coordinator then closes with
+//
+//	quartermaster close <task> --by coordinator --attest <file|->
+//
+// on per-criterion evidence it observed itself. The attestation answers
+// exactly the run on record: anything that changes the verifier's question
+// (criteria, evidence pointers, the chain, the fallbacks installed here) or a
+// later verdict voids it. The default ("operator") changes nothing.
+
+const (
+	onUnverifiableOperator    = "operator"
+	onUnverifiableCoordinator = "coordinator"
+
+	// attestingActor is the only --by an attested close takes.
+	attestingActor = "coordinator"
+
+	// unverifiableHandoffAction is the Action of a verify_unverifiable record
+	// whose close was handed to the coordinator. Only such a record, which
+	// carries the blocked criteria, can be answered by an attestation.
+	unverifiableHandoffAction = "handoff"
+
+	// blockedCriteriaTag starts the last line of a hand-off record's Text:
+	// the blocked criteria as JSON. The journal has no structured column for
+	// them, and JSON escapes newlines, so the line the tag starts is always
+	// the record's own.
+	blockedCriteriaTag = "\nblocked_criteria: "
+
+	// maxAttestationBytes bounds an attestation file; its evidence goes into
+	// notes and the journal.
+	maxAttestationBytes = 64 << 10
+
+	// catchupKindAttestedClose is the catch-up event kind of a close made on
+	// the coordinator's attestation.
+	catchupKindAttestedClose = "attested_close"
+)
+
+// errAttestRefused is every refused attested close. Nothing changes on a
+// refusal.
+var errAttestRefused = errors.New("attested close refused")
+
+func (v VerifierConfig) validateOnUnverifiable() error {
+	switch v.OnUnverifiable {
+	case "", onUnverifiableOperator, onUnverifiableCoordinator:
+		return nil
+	}
+	return fmt.Errorf("[verifier] on_unverifiable %q: want %q (the default) or %q", v.OnUnverifiable, onUnverifiableOperator, onUnverifiableCoordinator)
+}
+
+// handsUnverifiableToCoordinator reports whether an unverifiable close goes
+// to the coordinator instead of the operator.
+func (v VerifierConfig) handsUnverifiableToCoordinator() bool {
+	return v.OnUnverifiable == onUnverifiableCoordinator
+}
+
+// blockedCriterion is one criterion an unverifiable run could not check, and
+// what blocked it.
+type blockedCriterion struct {
+	Criterion string `json:"criterion"`
+	BlockedBy string `json:"blocked_by"`
+}
+
+// attestableBlocked is the policy-blocked criteria of res when the coordinator
+// may settle them: the task has explicit acceptance criteria, the verdict
+// covers each exactly once, in order, with its exact text, and every one of
+// them either passed or was policy-blocked. Anything else (derived criteria,
+// a verdict that left a criterion out, a blocked "the verifier returns a
+// verdict") stays with the operator, since an attestation could not stand
+// for the criteria the verifier never reported on.
+func attestableBlocked(res verifierResult, criteria []string) ([]blockedCriterion, bool) {
+	if len(criteria) == 0 || res.Derived || len(res.Criteria) != len(criteria) {
+		return nil, false
+	}
+	var out []blockedCriterion
+	for i, c := range res.Criteria {
+		if c.Criterion != criteria[i] {
+			return nil, false
+		}
+		if c.Pass {
+			continue
+		}
+		status, by := c.effectiveStatus()
+		if status != criterionStatusPolicyBlocked {
+			return nil, false
+		}
+		by = oneLine(sanitizeVerifierDiagnostic(by))
+		if by == "" {
+			by = "verifier policy"
+		}
+		out = append(out, blockedCriterion{Criterion: c.Criterion, BlockedBy: by})
+	}
+	return out, len(out) > 0
+}
+
+// withBlockedCriteria is a hand-off record's Text: the run's summary, then
+// the blocked criteria on a line of their own.
+func withBlockedCriteria(summary string, blocked []blockedCriterion) string {
+	b, _ := json.Marshal(blocked)
+	return summary + blockedCriteriaTag + string(b)
+}
+
+// recordedBlockedCriteria reads back the blocked criteria withBlockedCriteria
+// stored.
+func recordedBlockedCriteria(text string) ([]blockedCriterion, bool) {
+	i := strings.LastIndex(text, blockedCriteriaTag)
+	if i < 0 {
+		return nil, false
+	}
+	var out []blockedCriterion
+	if err := json.Unmarshal([]byte(text[i+len(blockedCriteriaTag):]), &out); err != nil || len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// latestVerifierRecord is bead id's latest verdict-bearing verifier record:
+// a verify, a verify_unverifiable or a verify_attested. Infrastructure
+// failures reach no verdict and are passed over.
+func latestVerifierRecord(recs []journalRecord, id string) (journalRecord, bool) {
+	for i := len(recs) - 1; i >= 0; i-- {
+		r := recs[i]
+		if r.Bead != id {
+			continue
+		}
+		switch r.Kind {
+		case journalVerify, journalVerifyUnverifiable, journalVerifyAttested:
+			return r, true
+		}
+	}
+	return journalRecord{}, false
+}
+
+// handoffPending reports whether bead id's latest verdict is a hand-off to
+// the coordinator under guard: the coordinator holds the close, and running
+// the chain again could only end the same way.
+func handoffPending(cfg Config, recs []journalRecord, id, guard string) bool {
+	if !cfg.Verifier.handsUnverifiableToCoordinator() {
+		return false
+	}
+	r, ok := latestVerifierRecord(recs, id)
+	return ok && r.Kind == journalVerifyUnverifiable && r.Action == unverifiableHandoffAction && r.VerifierContext == guard
+}
+
+// blockedLines is blocked one criterion per line, for notes and the inbox.
+func blockedLines(blocked []blockedCriterion) string {
+	lines := make([]string, 0, len(blocked))
+	for _, c := range blocked {
+		lines = append(lines, fmt.Sprintf("- %s [blocked by: %s]", c.Criterion, c.BlockedBy))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// attestCommand is how the coordinator closes id on attestation.
+func attestCommand(id string) string {
+	return fmt.Sprintf("`quartermaster close %s --by %s --attest <file|->`", id, attestingActor)
+}
+
+// handUnverifiableToCoordinator is verify's unverifiable outcome in
+// coordinator mode: a note, one inbox item and one journal record; the
+// task's status is left as it is.
+func handUnverifiableToCoordinator(cfg Config, env closeEnv, b Bead, attempts []verifierAttempt, summary, reason string, blocked []blockedCriterion, note func(string), now time.Time, w io.Writer) error {
+	// The reason is the worker's text; on one line it cannot start a line of
+	// its own in the note.
+	reason = strings.Join(strings.Fields(reason), " ")
+	note(fmt.Sprintf("VERIFY: unverifiable [verifier], handed to the coordinator. The verifier could not check these criteria (verifier policy blocked the checks; none failed on live evidence): %s\nBlocked criteria:\n%s\nWorker's close reason: %s\nThe coordinator checks each blocked criterion from live evidence and closes with %s, or sets needs_me with a question.",
+		summary, blockedLines(blocked), reason, attestCommand(b.ID)))
+	// As in the operator path: the note can add pointers to the prompt, so
+	// the guard is taken from the bead as it now reads.
+	chainContext := chainVerifierContext(verifierChain(cfg, env, b))
+	if noted, err := env.show(b.ID); err == nil {
+		chainContext = chainVerifierContext(verifierChain(cfg, env, noted))
+	}
+	guard := verifierGuardContext(chainContext, absentAttempts(attempts))
+	// The item is written before the record: a failed write leaves no record,
+	// so the next close runs the chain again and retries it, instead of being
+	// refused by a hand-off nobody heard about.
+	if env.event != nil {
+		ev := Event{Bead: b.ID, Kind: EventVerifyUnverifiable, At: now, Summary: fmt.Sprintf(
+			"%s: the close verifier could not check %d criteria (policy-blocked, none failed on live evidence); the close is yours. Check each from live evidence within the dial, never from the worker's summary, and close with %s, or set needs_me with a question:\n%s",
+			b.ID, len(blocked), attestCommand(b.ID), blockedLines(blocked))}
+		if err := env.event(ev); err != nil {
+			return fmt.Errorf("%w: handing the close to the coordinator: %w", errVerifyUnverifiable, err)
+		}
+	}
+	if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Bead: b.ID, Class: -1, Action: unverifiableHandoffAction, Text: withBlockedCriteria(summary, blocked), VerifierContext: guard}); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "%s: the verifier could not check these criteria. None failed on live evidence and no round was spent; fixing the work will not change this, so do not retry. The close is handed to the coordinator, which checks them and closes the bead:\n%s\n", b.ID, blockedLines(blocked))
+	return errVerifyUnverifiable
+}
+
+// attestation is the JSON --attest reads.
+type attestation struct {
+	Criteria []attestedCriterion `json:"criteria"`
+}
+
+type attestedCriterion struct {
+	Criterion string `json:"criterion"`
+	Evidence  string `json:"evidence"`
+	Source    string `json:"source"`
+}
+
+// parseAttestation decodes data strictly: one object, known fields only.
+func parseAttestation(data []byte) (attestation, error) {
+	var a attestation
+	if len(data) > maxAttestationBytes {
+		return a, fmt.Errorf("the attestation is %d bytes, over the %d-byte limit", len(data), maxAttestationBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
+		return a, fmt.Errorf(`the attestation is not {"criteria":[{"criterion","evidence","source"}]}: %w`, err)
+	}
+	if dec.More() {
+		return a, errors.New("the attestation has more than one JSON value")
+	}
+	if len(a.Criteria) == 0 {
+		return a, errors.New("the attestation names no criteria")
+	}
+	return a, nil
+}
+
+// readAttestation reads --attest: a file, or stdin for "-".
+func readAttestation(path string, stdin io.Reader, readFile func(string) ([]byte, error)) ([]byte, error) {
+	if path == "-" {
+		return io.ReadAll(io.LimitReader(stdin, maxAttestationBytes+1))
+	}
+	return readFile(path)
+}
+
+// matchAttestation checks a against the run's blocked criteria: every one
+// named exactly once by its exact text, with evidence and a source, and
+// nothing else. It returns the criteria in the run's order, each on one line.
+func matchAttestation(a attestation, blocked []blockedCriterion) ([]attestedCriterion, error) {
+	given := map[string]attestedCriterion{}
+	want := map[string]bool{}
+	for _, c := range blocked {
+		want[c.Criterion] = true
+	}
+	for _, c := range a.Criteria {
+		if !want[c.Criterion] {
+			return nil, fmt.Errorf("it names %q, which the run did not report as policy-blocked; attest exactly the blocked criteria, by their exact text", c.Criterion)
+		}
+		if _, dup := given[c.Criterion]; dup {
+			return nil, fmt.Errorf("it names %q more than once", c.Criterion)
+		}
+		c.Evidence = strings.Join(strings.Fields(c.Evidence), " ")
+		c.Source = strings.Join(strings.Fields(c.Source), " ")
+		if c.Evidence == "" || c.Source == "" {
+			return nil, fmt.Errorf("%q needs both evidence (what you observed) and a source (the command, URL or tool that produced it)", c.Criterion)
+		}
+		given[c.Criterion] = c
+	}
+	var missing []string
+	out := make([]attestedCriterion, 0, len(blocked))
+	for _, c := range blocked {
+		g, ok := given[c.Criterion]
+		if !ok {
+			missing = append(missing, fmt.Sprintf("%q", c.Criterion))
+			continue
+		}
+		out = append(out, g)
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("it leaves out %s, which the run reported as policy-blocked", strings.Join(missing, ", "))
+	}
+	return out, nil
+}
+
+// attestedClose is `quartermaster close <task> --by coordinator --attest
+// <file|->`. Each guard below refuses with its reason and changes nothing;
+// the dial is checked last, since a passing check is journaled.
+func attestedClose(cfg Config, env closeEnv, getenv func(string) string, id, reason, by string, data []byte, w io.Writer) error {
+	refuse := func(format string, args ...any) error {
+		return fmt.Errorf("%w: %s", errAttestRefused, fmt.Sprintf(format, args...))
+	}
+	op := cfg.operatorName()
+	// 1. Opt-in.
+	if !cfg.Verifier.handsUnverifiableToCoordinator() {
+		mode := cfg.Verifier.OnUnverifiable
+		if mode == "" {
+			mode = onUnverifiableOperator
+		}
+		return refuse("[verifier] on_unverifiable is %q, so a close the verifier could not check is %s's (`quartermaster close %s --by %s --reason \"...\"`)", mode, op, id, op)
+	}
+	// 2. The coordinator, and only the coordinator, attests.
+	switch {
+	case cfg.isOperator(by):
+		return refuse("%s closes without --attest: `quartermaster close %s --by %s --reason \"...\"`", op, id, op)
+	case strings.TrimSpace(by) != attestingActor:
+		return refuse("--by %s: only the coordinator attests a close; a worker's close runs the verifier", by)
+	}
+	if worker := strings.TrimSpace(getenv("QUARTERMASTER_BEAD")); worker != "" {
+		return refuse("this is worker %s's environment (QUARTERMASTER_BEAD); a worker cannot attest a close", worker)
+	}
+	a, err := parseAttestation(data)
+	if err != nil {
+		return refuse("%v", err)
+	}
+	b, err := env.show(id)
+	if err != nil {
+		return err
+	}
+	// 6. A task the operator holds, or a closed one, is not the coordinator's.
+	switch b.Status {
+	case StatusOpen, StatusInProgress:
+	case StatusClosed:
+		return fmt.Errorf("%s is already closed", id)
+	default:
+		return refuse("%s is %s; the coordinator attests only an open or in_progress task", id, b.Status)
+	}
+	if env.checkAutoresearchClean != nil {
+		if err := env.checkAutoresearchClean(b); err != nil {
+			return err
+		}
+	}
+	// 3. The latest verdict is a hand-off of this same question.
+	recs, err := env.journal(time.Time{})
+	if err != nil {
+		return err
+	}
+	rec, ok := latestVerifierRecord(recs, id)
+	switch {
+	case !ok:
+		return refuse("%s has no verifier run on record; run `quartermaster close %s` first", id, id)
+	case rec.Kind == journalVerify && rec.Pass:
+		return refuse("%s's latest verifier record is a pass, not an unverifiable run; close it without --attest", id)
+	case rec.Kind == journalVerify:
+		return refuse("%s's latest verifier record is a fail on live evidence, which voids any attestation; the work goes back to its worker", id)
+	case rec.Kind == journalVerifyAttested:
+		return refuse("%s's latest verifier record is an attestation already; run `quartermaster close %s` so the verifier checks it again", id, id)
+	case rec.Action != unverifiableHandoffAction:
+		return refuse("%s's unverifiable run was escalated to %s, not handed to the coordinator", id, op)
+	}
+	blocked, ok := recordedBlockedCriteria(rec.Text)
+	if !ok {
+		return refuse("%s's unverifiable run on record lists no blocked criteria", id)
+	}
+	if _, err := cfg.Verifier.command(); err != nil {
+		return err
+	}
+	chain := verifierChain(cfg, env, b)
+	if verifierGuardContext(chainVerifierContext(chain), absentFallbacks(env, chain)) != rec.VerifierContext {
+		return refuse("%s changed since the verifier's run (its criteria, evidence pointers such as a PR, Actions run or RAN: note, the verifier chain, or the fallbacks installed here); run `quartermaster close %s` so the verifier checks it as it is now", id, id)
+	}
+	// 4. Exactly the blocked criteria, each with evidence and a source.
+	attested, err := matchAttestation(a, blocked)
+	if err != nil {
+		return refuse("%v", err)
+	}
+	if env.preflightClose != nil {
+		if err := env.preflightClose(b, by); err != nil {
+			return err
+		}
+	}
+	// 5. The dial: a close is class 3, under the same check, budget and
+	// breaker as every other coordinator step.
+	prefix, err := env.enforce(b, by)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errAttestRefused, err)
+	}
+
+	if strings.TrimSpace(reason) == "" {
+		reason = fmt.Sprintf("closed on the coordinator's attestation of %d criteria the verifier could not check", len(attested))
+	}
+	lines := make([]string, 0, len(attested))
+	for _, c := range attested {
+		lines = append(lines, fmt.Sprintf("✓ (attested) %s — %s [%s]", c.Criterion, c.Evidence, c.Source))
+	}
+	could := make([]string, 0, len(blocked))
+	for _, c := range blocked {
+		could = append(could, fmt.Sprintf("%s [blocked by: %s]", c.Criterion, c.BlockedBy))
+	}
+	body := strings.Join(lines, "\n") + "\nThe verifier could not check: " + strings.Join(could, "; ")
+	if err := env.note(id, "VERIFY: attested [coordinator]\n"+body); err != nil {
+		fmt.Fprintf(w, "note %s: %v\n", id, err)
+	}
+	if err := finishClose(env, b, reason, by, false); err != nil {
+		return err
+	}
+	// Recorded once the task is closed, so a close that failed can be
+	// attested again; the notes carry it either way.
+	recErr := env.record(journalRecord{At: env.now(), Kind: journalVerifyAttested, Bead: id, Class: 3, Action: "close", Pass: true, Text: body, VerifierContext: rec.VerifierContext})
+	if prefix != "" {
+		if err := env.note(id, fmt.Sprintf("%s closed %s on attestation — %d criteria the verifier could not check", prefix, id, len(attested))); err != nil {
+			fmt.Fprintf(w, "note %s: %v\n", id, err)
+		}
+	}
+	if recErr != nil {
+		return fmt.Errorf("%s closed on attestation, but its %s journal record failed: %w", id, journalVerifyAttested, recErr)
+	}
+	fmt.Fprintf(w, "closed %s on attestation (%d criteria the verifier could not check)\n", id, len(attested))
+	return nil
+}
+
+// attestedCloseWhat is what an attested close's AUTO: note did, as autoWhat
+// reads it.
+var attestedCloseWhat = regexp.MustCompile(`^closed \S+ on attestation$`)
+
+// isAttestedCloseNote reports whether note is an attested close's AUTO: note.
+func isAttestedCloseNote(note string) bool {
+	return autoTag.MatchString(note) && attestedCloseWhat.MatchString(autoWhat(note))
+}
+
+// attestedCloseLine is an attested close as its own kind in the digest,
+// report and catch-up: "<task> C3 closed on attestation by <actor>: <what>".
+func attestedCloseLine(s autoStep) (string, bool) {
+	if !isAttestedCloseNote(s.Note) {
+		return "", false
+	}
+	_, detail, _ := strings.Cut(s.Note, " — ")
+	return fmt.Sprintf("%s C%d closed on attestation by %s: %s", s.Bead, autoClass(s.Note), autoActor(s.Note), oneLine(detail)), true
+}

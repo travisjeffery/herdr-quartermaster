@@ -43,7 +43,7 @@ fail spends a round toward `max_rounds`.
 |---|---|---|
 | **pass** | Every criterion was confirmed from live evidence. | Records the pass and closes. A pass in the last hour is reused by a retried close. |
 | **fail** | At least one criterion failed on live evidence (or the output was malformed). A fail that also has policy-blocked criteria is still a fail. | Records a failed round and returns the findings to the worker; `max_rounds` fails in a row set `needs_me`. |
-| **unverifiable** | Every non-passing criterion is `policy_blocked`: the verifier could not check it, and nothing failed. | Spends no round. Tries the next `fallback` backend; with none left, escalates to the operator at once (below). |
+| **unverifiable** | Every non-passing criterion is `policy_blocked`: the verifier could not check it, and nothing failed. | Spends no round. Tries the next `fallback` backend; with none left, escalates to the operator at once, or with `on_unverifiable = "coordinator"` hands the close to the coordinator (below). |
 | **infra** | The verifier produced no verdict: it could not be launched, its provider failed (for example 429 or quota), or it timed out. | Spends no round. Tries the next `fallback` backend; with none left, journals the failure and leaves the task as it was (below). |
 
 ### Fallback chain (`fallback`)
@@ -212,7 +212,9 @@ task.
   has close run again. Once the operator hands the task back (or it is
   reopened after a close), the next close runs the chain again, so a task is
   never refused by an escalation nobody is holding. A recorded pass is not
-  reused after a later run could not check the task.
+  reused after a later run could not check the task. With
+  `on_unverifiable = "coordinator"` the close goes to the coordinator instead
+  ([Attested close](#attested-close-on_unverifiable)).
 - **Infra** (at least one backend could not run and none reached a verdict on
   the evidence): the close fails with the first infrastructure error, the
   failure is journaled as `verify_infra` with each backend's reason, and the
@@ -225,6 +227,94 @@ task.
 
 Both kinds are separate from `verify` in the journal, so they can be counted
 without ever being read as a failed round.
+
+### Attested close (`on_unverifiable`)
+
+An unverifiable close escalates to the operator by default
+(`on_unverifiable = "operator"`), so a routine class 3 close the verifier
+cannot reach waits for them. With
+
+```toml
+[verifier]
+on_unverifiable = "coordinator"
+```
+
+it goes to the coordinator instead, which checks the blocked criteria itself
+and closes on what it observed. Config load rejects any other value.
+
+When the chain ends unverifiable in this mode:
+
+- The task's status is left as it was; it does not go to `needs_me`.
+- The note is `VERIFY: unverifiable [verifier], handed to the coordinator`,
+  with the verifier's verdict, each blocked criterion and what blocked it, the
+  worker's close reason, and the command below.
+- The run is journaled as `verify_unverifiable` with the action `handoff`.
+  Its text ends with a `blocked_criteria:` line holding the blocked criteria
+  as JSON (exact criterion text and `blocked_by`), so an attestation can be
+  checked against the run. The journal schema is unchanged.
+- One `verify_unverifiable` inbox item asks the coordinator to check them. It
+  clears when the task closes.
+- The worker is told what it is told today: the work did not fail, do not
+  retry.
+- A repeated close is refused without running the chain, whatever the task's
+  status, while the latest verifier record is that hand-off under the same
+  guard context (chain, criteria, evidence pointers, installed fallbacks). It
+  writes no second note, record or inbox item. Any change to those runs the
+  chain again.
+
+The hand-off needs a verdict the coordinator can answer: explicit
+`## Acceptance` criteria, each reported exactly once in order, and each
+either passed or policy-blocked. A run on derived criteria, one that left a
+criterion out, or one whose only verdict is a policy-denied run still goes to
+the operator.
+
+The coordinator then closes with
+
+```sh
+quartermaster close <task> --by coordinator --attest <file|->
+```
+
+where the file (or stdin for `-`) is
+
+```json
+{"criteria": [{"criterion": "<exact criterion text>", "evidence": "<what was observed>", "source": "<command, URL or tool that produced it>"}]}
+```
+
+It is accepted only when all of these hold; otherwise it is refused with the
+reason and nothing changes:
+
+1. `on_unverifiable = "coordinator"`.
+2. `--by coordinator`. `--by worker` is refused, so is a caller whose
+   environment is a worker's (`QUARTERMASTER_BEAD` set), and the task
+   ownership fence still applies. The operator closes without `--attest`,
+   as before.
+3. The task's latest verifier record is that hand-off, and its guard context
+   equals the current one. A later `verify` record, or any change to the
+   criteria, evidence pointers (a PR, Actions run or `RAN:` note), chain or
+   installed fallbacks, voids it.
+4. The attestation names every criterion the run reported as policy-blocked,
+   by exact text, once, each with non-empty `evidence` and `source`, and
+   nothing else.
+5. The dial allows the coordinator a class 3 step on the task now (the same
+   check as every coordinator close: `autonomy off`, budgets and the breaker
+   apply). It is checked last.
+6. The task is `open` or `in_progress`.
+
+On accept it notes `VERIFY: attested [coordinator]`, one line per criterion
+(`✓ (attested) <criterion> — <evidence> [<source>]`, whitespace collapsed to
+one line) and what the verifier could not check; closes the task exactly as a
+verified close does (labels, `rolling-out` cleared); journals `verify_attested`
+(class 3, action `close`, pass true); and notes `AUTO: [coordinator L<n> C3]
+closed <task> on attestation — <k> criteria the verifier could not check`. A
+`verify_attested` record is never reused as a verifier pass, and after one a
+reopened task's next close runs the verifier again.
+
+When the coordinator cannot confirm a criterion (checking it needs a step
+above the task's level, or the evidence contradicts it), it does not attest:
+it sets `needs_me` with a question. Attested closes are listed as their own
+kind ("closed on attestation") in catch-up's "decided without you" and in the
+digest and report; `quartermaster query` shows `verify_attested` in the
+journal view.
 
 ---
 
