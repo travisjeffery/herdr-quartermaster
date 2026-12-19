@@ -45,15 +45,23 @@ lists them and their columns; `--json` for machine output, `--limit` up to
   quartermaster review status <task> --json    # the findings of one loop
   ```
 - Verifier results - `VERIFY: fail` and `VERIFY: unverifiable` notes, with
-  the criteria and any `policy-blocked` command they name:
+  the criteria and any `policy-blocked` command they name. Window these by
+  when the note was written (`created_at`), never by when the task closed:
+  a failure from weeks ago on a task closed today is not this window's
+  evidence, and a bulk administrative close makes that mistake easy.
   ```
   quartermaster query "select task_id, created_at, body_redacted from qm_views.task_notes_v where created_at > now() - interval '7 days' and (body_redacted like 'VERIFY: fail%' or body_redacted like 'VERIFY: unverifiable%')" --limit 500
   ```
 - Friction reports workers filed (`quartermaster friction`):
   `quartermaster friction list --since 7d --limit 0 --json`
-- Lessons - `Remember:` and `LESSON:` notes on tasks closed in the window:
+- Lessons - `Remember:` and `LESSON:` notes on tasks closed in the window.
+  This is the one read windowed by close time, since a lesson is ripe when
+  its task finishes, so check `created_at` before keeping one: when many
+  tasks closed at once for housekeeping rather than because they finished,
+  their old lessons are not new either, and only notes from the window
+  count.
   ```
-  quartermaster query "select n.task_id, n.body_redacted from qm_views.task_notes_v n join qm_views.tasks_v t on t.id = n.task_id where t.closed_at > now() - interval '7 days' and (n.body_redacted ilike 'remember:%' or n.body_redacted ilike 'lesson:%')"
+  quartermaster query "select n.task_id, n.created_at, t.closed_at, n.body_redacted from qm_views.task_notes_v n join qm_views.tasks_v t on t.id = n.task_id where t.closed_at > now() - interval '7 days' and (n.body_redacted ilike 'remember:%' or n.body_redacted ilike 'lesson:%')"
   ```
 - Context as needed: `quartermaster show <task>`, `quartermaster report --since 7d`.
 
