@@ -182,9 +182,14 @@ func handUnverifiableToCoordinator(cfg Config, env closeEnv, b Bead, attempts []
 	note(fmt.Sprintf("VERIFY: unverifiable [verifier], handed to the coordinator. The verifier could not check these criteria (verifier policy blocked the checks; none failed on live evidence): %s\nBlocked criteria:\n%s\nWorker's close reason: %s\nThe coordinator checks each blocked criterion from live evidence and closes with %s, or sets needs_me with a question.",
 		summary, blockedLines(blocked), reason, attestCommand(b.ID)))
 	// As in the operator path: the note can add pointers to the prompt, so
-	// the guard is taken from the bead as it now reads.
+	// the guard is taken from the bead as it now reads. But the description
+	// is the one the verifier checked: an attestation answers the blocked
+	// criteria of that run, so a criterion edited in during the run must
+	// make the guard differ, refusing the attestation and running the chain
+	// again on the next close.
 	chainContext := chainVerifierContext(verifierChain(cfg, env, b))
 	if noted, err := env.show(b.ID); err == nil {
+		noted.Description = b.Description
 		chainContext = chainVerifierContext(verifierChain(cfg, env, noted))
 	}
 	guard := verifierGuardContext(chainContext, absentAttempts(attempts))

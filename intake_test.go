@@ -949,6 +949,85 @@ func TestIntakeTickHookRunsEveryInterval(t *testing.T) {
 	}
 }
 
+// The pass counts capacity from a fresh read, not the ticker's opening
+// snapshot: a task a schedule created and dispatched earlier in the same
+// pass is not in the snapshot, but its worker counts toward max_active.
+func TestIntakeTickHookCountsCapacityFromAFreshRead(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	cfg.Intake.MaxActive = 1
+	intakeTickerEnv = func(Ticker) IntakeEnv { return f.env() }
+	intakeLast.Store(0)
+	t.Cleanup(func() {
+		intakeTickerEnv = func(t Ticker) IntakeEnv { return liveIntakeEnv(t.cfg, t.herdr, t.beads) }
+		intakeLast.Store(0)
+	})
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	snapshot := tickPass{Now: intakeT0, AllBeads: slices.Clone(f.beads), Agents: map[string]Agent{}, AgentsComplete: true}
+
+	// What a schedule dispatch earlier in the pass leaves behind: a new
+	// task, in progress, with a live worker.
+	scheduled := intakeTask("sched-1")
+	scheduled.Status = StatusInProgress
+	f.beads = append(f.beads, scheduled)
+	f.agents = map[string]Agent{agentName(scheduled.ID): {Name: agentName(scheduled.ID)}}
+	if err := intakeTickHook(Ticker{cfg: cfg}, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.dispatched) != 0 {
+		t.Fatalf("intake started %v past max_active 1", f.dispatched)
+	}
+	st, err := intakeStatusOf(cfg, intakeT0)
+	if err != nil || st.LastPass == nil || st.LastPass.Live != 1 || !strings.Contains(st.LastPass.Skipped, "at capacity") {
+		t.Fatalf("status = %+v (err %v)", st, err)
+	}
+
+	// With no worker in the fresh read either, the next pass starts one.
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	f.agents = map[string]Agent{}
+	next := intakeT0.Add(cfg.Intake.interval() + time.Minute)
+	f.now = next
+	snapshot.Now = next
+	if err := intakeTickHook(Ticker{cfg: cfg}, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.dispatched, []string{"t-1"}) {
+		t.Fatalf("dispatched %v, want [t-1]", f.dispatched)
+	}
+}
+
+// A failed fresh read, or an incomplete worker list, starts nothing.
+func TestIntakeTickHookStartsNothingWithoutAFreshRead(t *testing.T) {
+	f := newFakeIntake(t)
+	cfg := intakeConfig(t, 7, selectedRule())
+	f.beads = []Bead{intakeTask("t-1", LabelNext)}
+	snapshot := tickPass{Now: intakeT0, AllBeads: slices.Clone(f.beads), Agents: map[string]Agent{}, AgentsComplete: true}
+	t.Cleanup(func() {
+		intakeTickerEnv = func(t Ticker) IntakeEnv { return liveIntakeEnv(t.cfg, t.herdr, t.beads) }
+		intakeLast.Store(0)
+	})
+
+	intakeLast.Store(0)
+	intakeTickerEnv = func(Ticker) IntakeEnv {
+		env := f.env()
+		env.agents = func() (map[string]Agent, bool, error) { return nil, false, errors.New("herdr down") }
+		return env
+	}
+	if err := intakeTickHook(Ticker{cfg: cfg}, snapshot); err == nil || !strings.Contains(err.Error(), "herdr down") {
+		t.Fatalf("failed read: %v", err)
+	}
+
+	intakeLast.Store(0)
+	f.complete = false
+	intakeTickerEnv = func(Ticker) IntakeEnv { return f.env() }
+	if err := intakeTickHook(Ticker{cfg: cfg}, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.dispatched) != 0 {
+		t.Fatalf("started %v without a fresh, complete read", f.dispatched)
+	}
+}
+
 func TestIntakeRunAndStatusCommands(t *testing.T) {
 	f := newFakeIntake(t)
 	cfg := intakeConfig(t, 7, selectedRule())

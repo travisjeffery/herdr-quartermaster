@@ -1050,6 +1050,24 @@ func intakeFail(env IntakeEnv, st *IntakeState, d *IntakeDecision, cls int, err 
 // read nothing.
 var intakeLast atomic.Int64
 
+// readIntakeInputs reads the tasks and the worker list a pass counts
+// capacity from, as they are now. `quartermaster intake run` and the
+// ticker's pass share it.
+func readIntakeInputs(env IntakeEnv) ([]Bead, map[string]Agent, bool, error) {
+	if env.nonClosed == nil || env.agents == nil {
+		return nil, nil, false, errors.New("task or worker reader unavailable")
+	}
+	beads, err := env.nonClosed()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	agents, complete, err := env.agents()
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("list workers: %w", err)
+	}
+	return beads, agents, complete, nil
+}
+
 // intakeTickerEnv builds a pass's env from the ticker; tests replace it.
 var intakeTickerEnv = func(t Ticker) IntakeEnv {
 	env := liveIntakeEnv(t.cfg, t.herdr, t.beads)
@@ -1076,7 +1094,14 @@ func intakeTickHook(t Ticker, p tickPass) error {
 	env := intakeTickerEnv(t)
 	now := p.Now
 	env.now = func() time.Time { return now }
-	rep, err := runIntakePass(t.cfg, env, p.AllBeads, p.Agents, p.AgentsComplete, intakeOpts{respectInterval: true})
+	// Capacity is counted from a fresh read, not the pass's opening
+	// snapshot: schedules and rollouts dispatch earlier in the same pass,
+	// and a task a schedule just created is not in the snapshot at all.
+	beads, agents, complete, err := readIntakeInputs(env)
+	var rep IntakeReport
+	if err == nil {
+		rep, err = runIntakePass(t.cfg, env, beads, agents, complete, intakeOpts{respectInterval: true})
+	}
 	if err != nil {
 		// Try again next interval, not every tick.
 		intakeLast.Store(now.UnixNano())

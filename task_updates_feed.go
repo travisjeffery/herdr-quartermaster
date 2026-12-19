@@ -17,9 +17,11 @@ func taskUpdatesFeed(ctx context.Context, base *cachedInboxBase) (notifyFeedFile
 	if cards.pgErr != nil {
 		return notifyFeedFile{}, cards.pgErr
 	}
-	kinds := make([]string, 0, len(notifyKnownEvents))
-	for kind := range notifyKnownEvents {
-		kinds = append(kinds, "notify."+kind)
+	kinds := make([]string, 0, len(notifyKnownEvents)+len(notifyFeedOnlyEvents))
+	for _, set := range []map[string]bool{notifyKnownEvents, notifyFeedOnlyEvents} {
+		for kind := range set {
+			kinds = append(kinds, "notify."+kind)
+		}
 	}
 	ids := make([]string, 0, len(base.beads))
 	for _, b := range base.beads {

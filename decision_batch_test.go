@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -738,5 +739,69 @@ func TestDecisionBatchUnreadableStateHoldsNothing(t *testing.T) {
 	}
 	if got := decisionBatchPushable(cfg, threads); len(got) != 0 {
 		t.Fatal("holding did not resume once the state was readable")
+	}
+}
+
+// On the PostgreSQL store the feed is read back through a projection of the
+// event log: the batch event survives it, as GET /events and
+// `quartermaster notify events` read it, without becoming an event a sink
+// can subscribe to.
+func TestDecisionBatchEventInTheFeedOnPostgresStore(t *testing.T) {
+	pg := newStorePGTestEnv(t)
+	sinks := newBatchSinks(t)
+	cfg := pg.cfg
+	sinks.configure(&cfg)
+
+	// With batch_at empty, the subscribable events and notify status are
+	// as they were before decision batches.
+	wantAll := []string{"pr_merged", "pr_green", "pr_ready", "needs_me", "blocked", "worker_blocked", "inbox_runner"}
+	if !slices.Equal(notifyAllEvents, wantAll) || len(notifyKnownEvents) != len(wantAll) || notifyKnownEvents[decisionBatchEvent] {
+		t.Fatalf("subscribable events changed: all %v, known %v", notifyAllEvents, notifyKnownEvents)
+	}
+	if err := validateNotifySinkCommon("webhooks", "batch", []string{decisionBatchEvent}, nil, nil, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "unknown event") {
+		t.Fatalf("a sink subscribed to %s: %v", decisionBatchEvent, err)
+	}
+	var status bytes.Buffer
+	if err := notifyCmd(cfg, liveNotifyEnv(cfg, nil), []string{"status", "--json"}, &status); err != nil {
+		t.Fatal(err)
+	}
+	var rep NotifyStatusReport
+	if err := json.Unmarshal(status.Bytes(), &rep); err != nil {
+		t.Fatalf("%v\n%s", err, status.String())
+	}
+	if len(rep.Sinks) != 2 || !slices.Equal(rep.Sinks[0].Events, wantAll) || !slices.Equal(rep.Sinks[1].Events, []string{"pr_merged"}) {
+		t.Fatalf("notify status sinks = %+v", rep.Sinks)
+	}
+	status.Reset()
+	if err := notifyCmd(cfg, liveNotifyEnv(cfg, nil), []string{"status"}, &status); err != nil || strings.Contains(status.String(), decisionBatchEvent) {
+		t.Fatalf("notify status mentions %s (%v):\n%s", decisionBatchEvent, err, status.String())
+	}
+
+	cfg.Decisions.BatchAt = []string{"07:30"}
+	r := &batchRunner{t: t, cfg: cfg}
+	threads := []Thread{idleThread(needsMeBead("t-held", batchQuestion))}
+	now := time.Date(2026, 12, 19, 6, 0, 0, 0, time.UTC)
+	if r.pass(threads, nil, now) {
+		t.Fatal("first sight sent a batch")
+	}
+	if !r.pass(threads, nil, now.Add(90*time.Minute)) {
+		t.Fatal("no batch at 07:30")
+	}
+	if n := len(sinks.events("/all")); n != 1 {
+		t.Fatalf("batches delivered to the all sink = %d, want 1", n)
+	}
+
+	for _, args := range [][]string{{"events", "--json"}, {"events", "--event", decisionBatchEvent, "--json"}} {
+		var out bytes.Buffer
+		if err := notifyCmd(cfg, liveNotifyEnv(cfg, nil), args, &out); err != nil {
+			t.Fatalf("notify %v: %v", args, err)
+		}
+		var resp NotifyEventsResponse
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatalf("%v\n%s", err, out.String())
+		}
+		if len(resp.Events) != 1 || resp.Events[0].Event != decisionBatchEvent || len(resp.Events[0].Items) != 1 || resp.Events[0].Items[0].Bead != "t-held" {
+			t.Fatalf("notify %v: feed = %+v", args, resp.Events)
+		}
 	}
 }
