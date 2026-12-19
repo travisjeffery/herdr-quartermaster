@@ -133,6 +133,7 @@ Usage:
   quartermaster watch add|list|remove|check ...        manage declarative read-only per-bead watches evaluated by the ticker
   quartermaster schedule list|check|run ...            manage standing recurring scheduled missions ([schedules.<name>])
   quartermaster intake [run|status] [--json]           preview, run or inspect the ticker's backlog intake ([intake])
+  quartermaster login [list|check <cmd|name>] [--json] show which RUN: logins a helper completes ([login])
   quartermaster configure [--repo PATH] [--forge M]    first-time setup: auto-detect config, ~/.local/bin link,
                 [--tracker T] [--agent K]              agent view, and summary (M: github|auto|none; T: none|linear;
                 [--branch-prefix P] [--operator WHO]   never overwrites an existing config.toml)

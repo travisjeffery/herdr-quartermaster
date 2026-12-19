@@ -241,6 +241,13 @@ type Config struct {
 	// ([intake]; intake.go, docs/intake.md). Off by default.
 	Intake IntakeConfig `toml:"intake"`
 
+	// Logins lists logins a helper task may complete when a task's RUN:
+	// note matches one exactly ([[logins]]; logins.go, docs/logins.md).
+	// None by default: every RUN: stays with the operator.
+	Logins []LoginConfig `toml:"logins"`
+	// Login holds settings shared by every [[logins]] entry ([login]).
+	Login LoginSettings `toml:"login"`
+
 	// Worktrees configures local copy-on-write (CoW) worktree creation via
 	// git-coworktree and safe CoW-reflink cloning of gitignored dependency
 	// directories ([worktrees]; coworktree.go, docs/configuration.md).
@@ -2858,6 +2865,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateIntake(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateLogins(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateWorktrees(); err != nil {

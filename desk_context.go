@@ -71,13 +71,13 @@ func deskGuide(cfg Config) string {
 	return renderPrompt("desk-guide.md", deskGuideData{
 		Layer2: layer2Name(cfg), Operator: cfg.operatorName(),
 		InboxGlob: filepath.Join(inboxDir(), "*.json"), Layer2Target: layer2Target,
-		Delegate: delegate, Result: result,
+		Delegate: delegate, Result: result, Logins: loginsGuide(cfg),
 	})
 }
 
 // deskGuideData is what prompts/desk-guide.md reads.
 type deskGuideData struct {
-	Layer2, Operator, InboxGlob, Layer2Target, Delegate, Result string
+	Layer2, Operator, InboxGlob, Layer2Target, Delegate, Result, Logins string
 }
 
 // The desk guide's delegate and result lines: blocking in `desk ask --wait`,

@@ -158,6 +158,7 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 - [Watches](docs/watches.md) — Declarative per-bead external condition watches (`gh-release`, `gh-pr`, `gh-run`, `http`, `cmd`).
 - [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-bead deduplication, autonomy-gated `auto_dispatch`, and `quartermaster schedule`.
 - [Backlog intake](docs/intake.md) — Opt-in `[intake]` rules that let the ticker start eligible open tasks (with an `## Acceptance` section) through the autonomy dial, with a capacity cap, failure backoff, and `quartermaster intake`.
+- [Login helper](docs/logins.md) — Opt-in `[login] enabled = true` lets a helper task complete a recognised login command a task is waiting on (`RUN:`), within the autonomy dial, a password-manager mode and vault, and fixed browser rules; `[[logins]]` adds custom commands and overrides; `quartermaster login`.
 - [Distill](docs/distill.md) — A baked skill that reads the journal, review loops, verifier results and friction reports and proposes follow-up tasks and config edits.
 - [Async coordinator jobs](docs/jobs.md) — Durable state-dir-backed job queue (`quartermaster job`) for coordinator gate verbs.
 
