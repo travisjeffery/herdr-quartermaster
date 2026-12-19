@@ -346,7 +346,7 @@ func TestNotifyFeedClassExtractionAndSanitization(t *testing.T) {
 	checkClass("task-blk", nil)
 }
 
-func TestNotifyFeedRecordsTickerAndInboxRunnerWithoutDesktopOrSinks(t *testing.T) {
+func TestNotifyFeedRecordsTickerWithoutDesktopOrSinks(t *testing.T) {
 	// 1. Ticker milestones + blockers recorded with [desktop] enabled = false and zero [notify] sinks.
 	dir := fakeTools(t)
 	t.Setenv("PATH", dir)
@@ -425,75 +425,7 @@ func TestNotifyFeedRecordsTickerAndInboxRunnerWithoutDesktopOrSinks(t *testing.T
 		t.Fatalf("duplicate tick appended feed events: latest=%d len=%d", feed2.LatestSeq, len(feed2.Events))
 	}
 
-	// 2. Headless Inbox Runner outcomes recorded into the SAME feed even when [desktop] and sinks are off.
-	f1 := writeTestInboxEvent(t, Event{Bead: "task-ir1", Kind: EventMerged, Summary: "PR merged", At: now.Add(-5 * time.Minute)})
-	curTime := now.Add(time.Minute)
-	irEnv := inboxRunnerEnv{
-		now: func() time.Time { return curTime },
-		listAgents: func() (map[string]Agent, bool, error) {
-			return map[string]Agent{}, true, nil
-		},
-		readInbox:     readInbox,
-		headlessOwned: func(string) bool { return false },
-		coordDir:      func() string { return filepath.Join(t.TempDir(), "coord") },
-		notify: func(_, _ string) desktopResult {
-			t.Fatal("desktop notify must not run when [desktop] enabled = false")
-			return desktopResult{}
-		},
-		execCmd: func(_ context.Context, _ Config, _ string, _ []string, _ string) inboxRunnerExecResult {
-			curTime = curTime.Add(300 * time.Millisecond)
-			_, _ = inboxDoneFiles([]string{f1})
-			return inboxRunnerExecResult{ExitCode: 0, Output: "handled"}
-		},
-	}
-	if _, err := runInboxRunner(context.Background(), cfg, irEnv, inboxRunnerOpts{Manual: true}); err != nil {
-		t.Fatalf("runInboxRunner ok: %v", err)
-	}
-
-	// No-op (acked == 0, ok) must NOT append to feed.
-	_ = writeTestInboxEvent(t, Event{Bead: "task-ir2", Kind: EventUnblocked, Summary: "unblocked", At: now.Add(-5 * time.Minute)})
-	irEnv.execCmd = func(_ context.Context, _ Config, _ string, _ []string, _ string) inboxRunnerExecResult {
-		curTime = curTime.Add(50 * time.Millisecond)
-		return inboxRunnerExecResult{ExitCode: 0, Output: "noop"}
-	}
-	if _, err := runInboxRunner(context.Background(), cfg, irEnv, inboxRunnerOpts{Manual: true}); err != nil {
-		t.Fatalf("runInboxRunner noop: %v", err)
-	}
-
-	// Failure MUST append.
-	irEnv.execCmd = func(_ context.Context, _ Config, _ string, _ []string, _ string) inboxRunnerExecResult {
-		curTime = curTime.Add(200 * time.Millisecond)
-		return inboxRunnerExecResult{ExitCode: 1, Err: errors.New("exit status 1")}
-	}
-	if _, err := runInboxRunner(context.Background(), cfg, irEnv, inboxRunnerOpts{Manual: true}); err == nil {
-		t.Fatal("expected error from failing inbox runner")
-	}
-
-	// Timeout MUST append.
-	_ = writeTestInboxEvent(t, Event{Bead: "task-ir3", Kind: EventFailing, Summary: "ci failed", At: now.Add(-5 * time.Minute)})
-	irEnv.execCmd = func(_ context.Context, _ Config, _ string, _ []string, _ string) inboxRunnerExecResult {
-		curTime = curTime.Add(time.Second)
-		return inboxRunnerExecResult{ExitCode: -1, TimedOut: true, Err: errors.New("timed out after 300s")}
-	}
-	if _, err := runInboxRunner(context.Background(), cfg, irEnv, inboxRunnerOpts{Manual: true}); err == nil {
-		t.Fatal("expected timeout error from inbox runner")
-	}
-
-	feed3, err := loadNotifyFeed()
-	if err != nil {
-		t.Fatalf("loadNotifyFeed after inbox runner: %v", err)
-	}
-	if feed3.LatestSeq != 6 || len(feed3.Events) != 6 {
-		t.Fatalf("expected 6 total feed events (3 ticker + 3 inbox_runner), got latest=%d len=%d", feed3.LatestSeq, len(feed3.Events))
-	}
-	for i, wantStatus := range []string{"ok", "error", "timeout"} {
-		ev := feed3.Events[3+i]
-		if ev.Seq != uint64(4+i) || ev.Event != "inbox_runner" || ev.Runner == nil || ev.Runner.ExitStatus != wantStatus {
-			t.Fatalf("runner event[%d] = %+v, want seq=%d exit_status=%q", i, ev, 4+i, wantStatus)
-		}
-	}
-
-	// 3. `quartermaster notify test` must NOT pollute the durable feed.
+	// 2. `quartermaster notify test` must NOT pollute the durable feed.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -509,7 +441,7 @@ func TestNotifyFeedRecordsTickerAndInboxRunnerWithoutDesktopOrSinks(t *testing.T
 	if err != nil {
 		t.Fatalf("loadNotifyFeed after notify test: %v", err)
 	}
-	if feed4.LatestSeq != 6 || len(feed4.Events) != 6 {
+	if feed4.LatestSeq != 3 || len(feed4.Events) != 3 {
 		t.Fatalf("notify test polluted events feed: latest=%d len=%d", feed4.LatestSeq, len(feed4.Events))
 	}
 }

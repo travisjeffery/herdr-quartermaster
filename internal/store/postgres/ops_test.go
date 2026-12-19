@@ -673,7 +673,7 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 		t.Fatalf("ConsumeTapNonce after expiry prune: spent=%v err=%v", spent, err)
 	}
 
-	// Notify, desktop, inbox runner, digest, layer2 decisions.
+	// Notify, desktop, digest, layer2 decisions.
 	if st, err := o.LoadNotifyStatus(ctx); err != nil || st.Version != 1 || st.Sinks == nil || st.Episodes == nil {
 		t.Fatalf("LoadNotifyStatus empty: %+v err=%v", st, err)
 	}
@@ -690,15 +690,6 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}
 	if j, err := o.LoadDesktopJournal(ctx); err != nil || j.Items["k"].State != "submitted" {
 		t.Fatalf("LoadDesktopJournal: %+v err=%v", j, err)
-	}
-	if st, err := o.LoadInboxRunnerState(ctx); err != nil || st.Version != 1 || st.Attempts == nil {
-		t.Fatalf("LoadInboxRunnerState empty: %+v err=%v", st, err)
-	}
-	if err := o.SaveInboxRunnerState(ctx, store.InboxRunnerState{LastAcked: 2}); err != nil {
-		t.Fatalf("SaveInboxRunnerState: %v", err)
-	}
-	if st, err := o.LoadInboxRunnerState(ctx); err != nil || st.LastAcked != 2 || st.Attempts == nil {
-		t.Fatalf("LoadInboxRunnerState: %+v err=%v", st, err)
 	}
 	if _, ok, err := o.LoadDigestState(ctx); err != nil || ok {
 		t.Fatalf("LoadDigestState empty: ok=%v err=%v", ok, err)

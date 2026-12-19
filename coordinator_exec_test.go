@@ -2183,7 +2183,7 @@ func TestCoordinatorExecInboxWakeListsDelta(t *testing.T) {
 		{Event: Event{Bead: "b-1", Kind: EventNeedsYou, Summary: "which option?", At: at(2)}, File: "f2.json"},
 		{Event: Event{Bead: "b-late", Kind: EventNeedsYou, Summary: "after the cursor", At: at(9)}, File: "f9.json"},
 	}
-	got, omitted := coordinatorExecInboxDelta(items, cur(1), cur(5), defaultConfig())
+	got, omitted := coordinatorExecInboxDelta(items, cur(1), cur(5))
 	if omitted != 0 || len(got) != 2 || got[0].File != "f2.json" || got[1].File != "f3.json" {
 		t.Fatalf("delta = %+v (+%d)", got, omitted)
 	}
@@ -2201,7 +2201,7 @@ func TestCoordinatorExecInboxWakeListsDelta(t *testing.T) {
 	for i := range coordinatorExecInboxLimit + 3 {
 		many = append(many, InboxItem{Event: Event{Bead: fmt.Sprintf("b-%02d", i), Kind: EventNeedsYou, At: at(10).Add(time.Duration(i) * time.Second)}, File: fmt.Sprintf("m%02d.json", i)})
 	}
-	got, omitted = coordinatorExecInboxDelta(many, "", cur(30), defaultConfig())
+	got, omitted = coordinatorExecInboxDelta(many, "", cur(30))
 	if omitted != 3 || len(got) != coordinatorExecInboxLimit || got[0].Bead != "b-03" {
 		t.Fatalf("capped delta = %d items, first %s, +%d", len(got), got[0].Bead, omitted)
 	}
@@ -2211,11 +2211,11 @@ func TestCoordinatorExecInboxWakeListsDelta(t *testing.T) {
 
 	// No readable items: the wake falls back to pointing at context.
 	s := &coordinatorExec{opts: coordinatorExecOptions{ReadInbox: func() ([]InboxItem, error) { return nil, errors.New("store down") }}}
-	if text := s.inboxWakePrompt(cur(1), cur(5), OperatorPrefs{}); text != coordinatorExecInboxPrompt(cur(5)) {
+	if text := s.inboxWakePrompt(cur(1), cur(5)); text != coordinatorExecInboxPrompt(cur(5)) {
 		t.Fatalf("fallback wake = %q", text)
 	}
 	s.opts.ReadInbox = func() ([]InboxItem, error) { return items, nil }
-	if text := s.inboxWakePrompt(cur(1), cur(5), OperatorPrefs{}); !strings.Contains(text, "file: f2.json") {
+	if text := s.inboxWakePrompt(cur(1), cur(5)); !strings.Contains(text, "file: f2.json") {
 		t.Fatalf("live wake = %q", text)
 	}
 }

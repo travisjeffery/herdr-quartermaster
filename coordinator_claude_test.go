@@ -355,7 +355,6 @@ func TestReviveClaudeLayer2(t *testing.T) {
 }
 
 func TestClaudeLayer2Wake(t *testing.T) {
-	cfg := claudeLayer2Config()
 	base := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	events := []InboxItem{
 		{Event: Event{At: base.Add(-time.Hour), Bead: "old-1", Kind: "ci_failed", Summary: "already told"}},
@@ -363,7 +362,7 @@ func TestClaudeLayer2Wake(t *testing.T) {
 		{Event: Event{At: base.Add(2 * time.Minute), Bead: "new-2", Kind: "pr_merged", Summary: "second"}},
 		{Event: Event{At: base.Add(3 * time.Minute), Kind: EventCoordinatorExecDown, Summary: "not a wake"}},
 	}
-	wake := claudeLayer2Wake(events, base, base.Add(5*time.Minute), cfg)
+	wake := claudeLayer2Wake(events, base, base.Add(5*time.Minute))
 	for _, want := range []string{coordinatorExecInboxTag, "new-1 [ci_failed] first", "file: /inbox/1.json", "new-2 [pr_merged] second", "automated, not the user"} {
 		if !strings.Contains(wake, want) {
 			t.Fatalf("missing %q in:\n%s", want, wake)
@@ -372,10 +371,10 @@ func TestClaudeLayer2Wake(t *testing.T) {
 	if strings.Contains(wake, "old-1") || strings.Contains(wake, "not a wake") {
 		t.Fatalf("wake lists old or excluded items:\n%s", wake)
 	}
-	if got := claudeLayer2Wake(events, base.Add(10*time.Minute), base.Add(11*time.Minute), cfg); got != "" {
+	if got := claudeLayer2Wake(events, base.Add(10*time.Minute), base.Add(11*time.Minute)); got != "" {
 		t.Fatalf("nothing new, wake = %q", got)
 	}
-	if got := claudeLayer2Wake(events, time.Time{}, base.Add(5*time.Minute), cfg); !strings.Contains(got, "old-1") {
+	if got := claudeLayer2Wake(events, time.Time{}, base.Add(5*time.Minute)); !strings.Contains(got, "old-1") {
 		t.Fatalf("first wake should list everything:\n%s", got)
 	}
 }

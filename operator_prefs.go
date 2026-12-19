@@ -421,9 +421,6 @@ func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error)
 	if err := cfg.validateOrphanFinish(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
-	if err := cfg.validateInboxRunner(); err != nil {
-		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
-	}
 	if err := cfg.validateCIRerun(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}

@@ -63,13 +63,6 @@ func TestTaskUpdatesBusyDispatch(t *testing.T) {
 					t.Fatalf("capacity loss: %+v, calls=%d", ss, calls)
 				}
 			}
-			// An unrelated inbox runner must not dispatch the pending alert.
-			if err := dispatchNotifyInboxRunner(context.Background(), cfg, notifyEnv{}, "synthetic", "synthetic", NotifyRunnerInfo{Acked: 1}, now); err != nil {
-				t.Fatal(err)
-			}
-			if calls != 0 {
-				t.Fatal("runner drained ticker queue")
-			}
 			notifySem = make(chan struct{}, notifyMaxConcurrent) // process restart
 			want := 1
 			if tc.resolve {

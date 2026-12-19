@@ -61,8 +61,10 @@ type NotifyItem struct {
 	Class   *int   `json:"class,omitempty"`
 }
 
-// NotifyRunnerInfo summarizes one headless inbox runner outcome inside an
-// inbox_runner NotifyEnvelope.
+// NotifyRunnerInfo summarizes one outcome of the retired headless inbox
+// runner inside an inbox_runner NotifyEnvelope. Nothing records new ones; it
+// stays so recorded feed events and runs still queued for a sink decode and
+// deliver.
 type NotifyRunnerInfo struct {
 	ExitStatus string   `json:"exit_status"`
 	Acked      int      `json:"acked"`
@@ -818,14 +820,6 @@ func appendPendingNotifyItem(list []notifyPendingItem, it notifyPendingItem) []n
 	return list
 }
 
-func appendPendingNotifyRunner(list []notifyPendingRunner, r notifyPendingRunner) []notifyPendingRunner {
-	list = append(list, r)
-	if len(list) > notifyMaxPendingPerSink {
-		list = list[len(list)-notifyMaxPendingPerSink:]
-	}
-	return list
-}
-
 func notifyItemSummaryForThread(th Thread, reason string) string {
 	switch reason {
 	case "needs_me":
@@ -1319,63 +1313,6 @@ func reconcileNotifyWith(ctx context.Context, cfg Config, env notifyEnv, threads
 	return feedErr
 }
 
-// dispatchNotifyInboxRunner records a sanitized inbox_runner event into the
-// durable notification feed (<state>/notify/events.json) — even when [desktop]
-// and outbound sinks are off — and enqueues/delivers to any subscribed
-// outbound sinks in <state>/notify/status.json.
-func dispatchNotifyInboxRunner(ctx context.Context, cfg Config, env notifyEnv, title, body string, runner NotifyRunnerInfo, now time.Time) error {
-	inboxURL := resolveSafeTapInboxURL(cfg, env)
-	cleanEnv := sanitizeNotifyEnvelope(NotifyEnvelope{
-		Version:  notifyEnvelopeVersion,
-		Event:    "inbox_runner",
-		At:       now.UTC().Format(time.RFC3339),
-		Title:    title,
-		Body:     body,
-		InboxURL: inboxURL,
-		Runner:   &runner,
-	})
-	feedErr := appendNotifyFeedEvents([]NotifyEnvelope{cleanEnv})
-
-	if !cfg.Notify.enabled() {
-		return feedErr
-	}
-	// Only the ticker has a fresh view of private attention episodes and
-	// owns their local desktop session. A runner must not drain its queue.
-	sinks := slices.DeleteFunc(configuredNotifySinks(cfg), func(s notifySink) bool { return s.Type == privateDesktopType })
-	if len(sinks) == 0 {
-		return feedErr
-	}
-	entry := notifyPendingRunner{
-		Title:  cleanEnv.Title,
-		Body:   cleanEnv.Body,
-		Runner: *cleanEnv.Runner,
-		At:     now,
-	}
-
-	var jobs []notifyJob
-	err := withNotifyLock(func() error {
-		st, err := loadNotifyStatus()
-		if err != nil {
-			return err
-		}
-		for _, sink := range sinks {
-			if !sink.subscribes("inbox_runner") {
-				continue
-			}
-			ss := st.Sinks[sink.Name]
-			ss.PendingRunner = appendPendingNotifyRunner(ss.PendingRunner, entry)
-			st.Sinks[sink.Name] = ss
-		}
-		jobs, err = stageDueNotifyJobs(&st, sinks, now, false)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	runStagedNotifyJobs(ctx, env, jobs, inboxURL, nil)
-	return feedErr
-}
-
 // NotifyStatusReport is emitted by `quartermaster notify status [--json]`.
 type NotifyStatusReport struct {
 	Enabled bool               `json:"enabled"`
@@ -1667,3 +1604,28 @@ func init() {
 		return notifyCmd(env.Cfg, liveNotifyEnv(env.Cfg, nil), args, env.Stdout)
 	}})
 }
+
+// boundedBuffer keeps the first limit bytes written to it and notes whether
+// more were dropped.
+type boundedBuffer struct {
+	limit    int
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		b.overflow = true
+		return n, nil
+	}
+	if len(p) > rem {
+		b.overflow = true
+		p = p[:rem]
+	}
+	_, _ = b.buf.Write(p)
+	return n, nil
+}
+
+func (b *boundedBuffer) String() string { return b.buf.String() }

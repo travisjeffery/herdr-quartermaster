@@ -528,9 +528,6 @@ type coordinatorExec struct {
 	// steer is the inbox update steered into the running turn and not yet
 	// seen delivered (coordinator_steer.go).
 	steer execSteer
-	// lastPrefs is the operator preferences the last wake was built with,
-	// for filtering the inbox items a steer lists.
-	lastPrefs OperatorPrefs
 	// recovery is the delegations the recovery notice names, as reconcile
 	// found them, until pi accepts it. Its text is rebuilt at each send.
 	recovery      []Delegation
@@ -1585,7 +1582,6 @@ func (s *coordinatorExec) pump() {
 			s.mu.Unlock()
 			return
 		}
-		s.lastPrefs = prefs
 		now = time.Now()
 		reqID, text, held := s.takeRecoveryLocked(now)
 		if held {
@@ -1642,7 +1638,7 @@ func (s *coordinatorExec) pump() {
 			through, from := s.inboxPending, s.meta.InboxThrough
 			reqID := "inbox-" + through
 			s.mu.Unlock()
-			text, routedOnly := s.inboxWake(from, through, prefs)
+			text, routedOnly := s.inboxWake(from, through)
 			if routedOnly {
 				// Every new item went to a task coordinator.
 				s.mu.Lock()
@@ -2315,8 +2311,8 @@ const coordinatorExecInboxLimit = 12
 // through, listed in the wake itself: a wake that only says the inbox changed
 // costs pi a model call to look, and every call re-reads the whole session.
 // Without readable items it falls back to pointing at quartermaster context.
-func (s *coordinatorExec) inboxWakePrompt(from, through string, prefs OperatorPrefs) string {
-	text, _ := s.inboxWake(from, through, prefs)
+func (s *coordinatorExec) inboxWakePrompt(from, through string) string {
+	text, _ := s.inboxWake(from, through)
 	if text == "" {
 		return coordinatorExecInboxPrompt(through)
 	}
@@ -2326,7 +2322,7 @@ func (s *coordinatorExec) inboxWakePrompt(from, through string, prefs OperatorPr
 // inboxWake is inboxWakePrompt, less the items routed to task
 // coordinators; routedOnly reports that they were all of them, so the wake
 // has nothing to say and text is "".
-func (s *coordinatorExec) inboxWake(from, through string, prefs OperatorPrefs) (text string, routedOnly bool) {
+func (s *coordinatorExec) inboxWake(from, through string) (text string, routedOnly bool) {
 	read := s.opts.ReadInbox
 	if read == nil {
 		read = readInbox
@@ -2335,11 +2331,7 @@ func (s *coordinatorExec) inboxWake(from, through string, prefs OperatorPrefs) (
 	if err != nil {
 		return coordinatorExecInboxPrompt(through), false
 	}
-	cfg := defaultConfig()
-	if prefs.HasConfig {
-		cfg = prefs.Config
-	}
-	wake, omitted := coordinatorExecInboxDelta(items, from, through, cfg)
+	wake, omitted := coordinatorExecInboxDelta(items, from, through)
 	s.mu.Lock()
 	wake, routed := s.filterRoutedLocked(wake)
 	owners := s.laneOwnersLocked()
@@ -2356,11 +2348,11 @@ func (s *coordinatorExec) inboxWake(from, through string, prefs OperatorPrefs) (
 // coordinatorExecInboxDelta picks the pending items a wake covers: those
 // after from, at or before through, that wake the coordinator. It keeps the
 // newest coordinatorExecInboxLimit, oldest first, and counts the rest.
-func coordinatorExecInboxDelta(items []InboxItem, from, through string, cfg Config) ([]InboxItem, int) {
+func coordinatorExecInboxDelta(items []InboxItem, from, through string) ([]InboxItem, int) {
 	var out []InboxItem
 	for _, it := range items {
 		at := fmt.Sprintf("%019d", it.At.UnixNano())
-		if at <= from || at > through || it.Kind == EventCoordinatorExecDown || cfg.suppressInteractiveNudgeFor(it) {
+		if at <= from || at > through || it.Kind == EventCoordinatorExecDown {
 			continue
 		}
 		out = append(out, it)

@@ -26,7 +26,7 @@ For opt-in **local-only** generic attention notices and the bounded, auto-updati
 | `needs_me` | Ticker | A bead enters `needs_me` or posts a new question/`RUN:` request |
 | `blocked` | Ticker | A bead enters `blocked` status |
 | `worker_blocked` | Ticker | A worker stops at an approval/question prompt |
-| `inbox_runner` | Headless inbox runner | Items are handled (`acked > 0`) or a headless run fails/times out |
+| `inbox_runner` | Retired headless inbox runner | Never fires now; still accepted in `events` so older configs load, and runs already queued for a sink still deliver |
 | `test` | `quartermaster notify test` | Synthetic diagnostic event sent only by the CLI test command |
 
 ## Configuration
@@ -46,7 +46,7 @@ name = "ops-webhook"
 url_env = "QUARTERMASTER_NOTIFY_URL"
 headers = { X-Source = "quartermaster" }
 header_envs = { Authorization = "QUARTERMASTER_NOTIFY_AUTH" }
-events = ["pr_merged", "pr_ready", "needs_me", "inbox_runner"]
+events = ["pr_merged", "pr_ready", "needs_me"]
 format = "json"            # "json" (default) or "text"
 timeout_seconds = 5        # default 5, capped at 30
 cooldown_seconds = 30      # per-sink coalesce window (default 30; 0 disables)
@@ -113,24 +113,9 @@ unavailable) is extracted from live `CLASS: N` notes or structured question
 cards so consumers can distinguish urgent (`class >= 7`) from batched items
 without an extra round trip.
 
-For `inbox_runner` events, the envelope includes `runner`:
-
-```json
-{
-  "version": 1,
-  "event": "inbox_runner",
-  "at": "2026-11-24T20:05:00Z",
-  "title": "Quartermaster: headless inbox runner",
-  "body": "Handled 2/2 inbox items (merged, ready_for_review).",
-  "runner": {
-    "exit_status": "ok",
-    "acked": 2,
-    "eligible": 2,
-    "kinds": ["merged", "ready_for_review"],
-    "duration_ms": 4820
-  }
-}
-```
+Events recorded by the retired headless inbox runner (`inbox_runner`) carry a
+`runner` object (`exit_status`, `acked`, `eligible`, `kinds`, `duration_ms`);
+nothing records new ones.
 
 Plain-text webhooks (`format = "text"`) receive `Content-Type: text/plain; charset=utf-8`
 with body:
@@ -162,8 +147,7 @@ Quartermaster maintains a bounded, durable notification feed in
 atomic rename + `fsync`):
 
 - **Always recorded:** Sanitized ticker milestones/blockers (`pr_merged`,
-  `pr_green`, `pr_ready`, `needs_me`, `blocked`, `worker_blocked`) and headless
-  inbox runner outcomes (`inbox_runner` on `acked > 0`, failure, or timeout) are
+  `pr_green`, `pr_ready`, `needs_me`, `blocked`, `worker_blocked`) are
   appended automatically — even when `[desktop] enabled = false` and no
   `[[notify.webhooks]]` or `[[notify.commands]]` sinks are configured. Synthetic
   events from `quartermaster notify test` are never written to the feed.

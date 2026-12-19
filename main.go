@@ -103,8 +103,6 @@ Usage:
   quartermaster digest show|install|uninstall          page the last digest; set up or remove the hourly timer
   quartermaster inbox done [<bead>|<file>...]          mark inbox items handled (all if none given)
   quartermaster inbox --questions [--json]             list live approval prompts and needs_me OPTIONS questions
-  quartermaster inbox-runner run [--dry-run]           run one headless coordinator turn for allowlisted inbox items
-  quartermaster inbox-runner status [--json]           inspect headless inbox runner status, lock, cooldown, and attempts
   quartermaster notify status [--json]                 inspect configured outbound notification sinks (redacted) and delivery status
   quartermaster notify test [--sink <name>] [--json]   send a synthetic test notification to all configured sinks (or one named sink)
   quartermaster notify events [--since N] [--limit N] [--event K,...] [--json]

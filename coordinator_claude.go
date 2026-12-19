@@ -387,13 +387,13 @@ func (t Ticker) reviveLayer2(st *TickerState, agents map[string]Agent, complete 
 // claudeLayer2Wake is the inbox wake a Claude Layer 2 gets: the items since
 // the last wake, listed as the pi-rpc supervisor lists them, all in one
 // prompt however many arrived while it worked. "" when none is new.
-func claudeLayer2Wake(events []InboxItem, since, now time.Time, cfg Config) string {
+func claudeLayer2Wake(events []InboxItem, since, now time.Time) string {
 	from := strings.Repeat("0", 19)
 	if !since.IsZero() {
 		from = fmt.Sprintf("%019d", since.UnixNano())
 	}
 	through := fmt.Sprintf("%019d", now.UnixNano())
-	items, omitted := coordinatorExecInboxDelta(events, from, through, cfg)
+	items, omitted := coordinatorExecInboxDelta(events, from, through)
 	if len(items) == 0 {
 		return ""
 	}

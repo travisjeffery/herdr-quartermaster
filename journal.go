@@ -321,9 +321,9 @@ func failedRun(recs []journalRecord, id string) bool {
 }
 
 // repeatedRun says whether the last breakerRun non-inbox-runner AUTO: notes
-// did the same thing. Headless inbox-runner triage notes are bounded separately
-// by [inbox_runner] max_attempts and must not trip a worker's circuit breaker
-// when distinct CI failures trigger routine triage on the same bead.
+// did the same thing. Notes left by the retired headless inbox runner were
+// routine triage of distinct CI failures and must not trip a worker's circuit
+// breaker.
 func repeatedRun(notes []string) bool {
 	var filtered []string
 	for _, n := range notes {

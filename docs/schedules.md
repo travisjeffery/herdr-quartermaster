@@ -125,7 +125,7 @@ Standing schedules never bypass the autonomy dial or silently raise autonomy:
 
 ### Inbox lifecycle
 
-Both `schedule_created` and `schedule_due` inbox items stay visible in the coordinator inbox while the scheduled bead remains `open`, and are archived automatically by `reconcileInbox` once the bead is dispatched or closed. Both event kinds are also recognized in `[inbox_runner] kinds` if you explicitly opt in (they are not enabled by default).
+Both `schedule_created` and `schedule_due` inbox items stay visible in the coordinator inbox while the scheduled bead remains `open`, and are archived automatically by `reconcileInbox` once the bead is dispatched or closed.
 
 ### Durable state and zero-churn ticker integration
 

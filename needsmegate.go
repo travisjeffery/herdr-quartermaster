@@ -3,10 +3,8 @@ package main
 import "fmt"
 
 // The one rule for whether a needs_me question may be answered by someone
-// other than the operator — a coordinator or the inbox runner — within the
-// autonomy dial. The inbox runner uses it to pick questions it may answer;
-// the delegated desk uses it to decide which questions are the operator's
-// alone. Both see the same question the same way.
+// other than the operator — a coordinator — within the autonomy dial. The
+// delegated desk uses it to decide which questions are the operator's alone.
 
 const (
 	needsMeGateRunCommand       = "run_command"

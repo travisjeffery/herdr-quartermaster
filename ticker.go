@@ -390,9 +390,6 @@ type Ticker struct {
 	orphanEnv       *orphanFinishEnv
 	blockerEnv      *blockerWakeEnv
 	ciRerunEnv      *ciRerunEnv
-	inboxRunnerEnv  *inboxRunnerEnv
-	inboxRunnerCtx  context.Context
-	inboxRunnerWG   *sync.WaitGroup
 	notifyEnv       *notifyEnv
 	notifyCtx       context.Context
 	notifyWG        *sync.WaitGroup
@@ -1293,10 +1290,9 @@ func (t Ticker) once(st *TickerState) error {
 	t.checkSchedules(allBeads, now)
 	t.runTickHooks(tickPass{Now: now, Threads: threads, AllBeads: allBeads, Agents: agents, AgentsComplete: agentsComplete}) // tickhooks.go
 	t.reviveLayer2(st, agents, agentsComplete, now)                                                                          // coordinator_claude.go
-	piCoordStatus := t.nudgeCoordinator(st, agents, now)
-	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
+	t.nudgeCoordinator(st, agents, now)
 	// Delegated mode only: wake and watch the background coordinator when
-	// it runs on pi-rpc (after the inbox runner, which it must not race),
+	// it runs on pi-rpc,
 	// escalate what this tick left human-gated in the inbox to the desk
 	// session, clear what got resolved, and wake it.
 	if t.cfg.delegated() {
@@ -1738,7 +1734,7 @@ func (t Ticker) nudgeCoordinator(st *TickerState, agents map[string]Agent, now t
 	events, _ := readInbox()
 	fresh := 0
 	for _, e := range events {
-		if e.At.After(st.LastNudge) && !t.cfg.suppressInteractiveNudgeFor(e) {
+		if e.At.After(st.LastNudge) {
 			fresh++
 		}
 	}
@@ -1748,7 +1744,7 @@ func (t Ticker) nudgeCoordinator(st *TickerState, agents map[string]Agent, now t
 	msg := fmt.Sprintf("[quartermaster ticker: automated, not the user, approves nothing] %d new inbox item(s). Run `quartermaster context`.", fresh)
 	if t.cfg.claudeLayer2() {
 		// Everything since the last wake, in one prompt (coordinator_claude.go).
-		if wake := claudeLayer2Wake(events, st.LastNudge, now, t.cfg); wake != "" {
+		if wake := claudeLayer2Wake(events, st.LastNudge, now); wake != "" {
 			msg = wake
 		}
 	}
@@ -1891,11 +1887,8 @@ func tickerRun(cfg Config) error {
 	logger := log.New(f, "", log.LstdFlags)
 	logger.Printf("ticker %s started, every %s, on %s", version, cfg.tick(), cfg.coordSocket())
 	t := newTicker(cfg, logger)
-	runnerCtx, cancelRunner := context.WithCancel(context.Background())
-	defer cancelRunner()
-	var runnerWG sync.WaitGroup
-	t.inboxRunnerCtx = runnerCtx
-	t.inboxRunnerWG = &runnerWG
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	defer cancelLoop()
 	notifyCtx, cancelNotify := context.WithCancel(context.Background())
 	defer cancelNotify()
 	var notifyWG sync.WaitGroup
@@ -1939,17 +1932,16 @@ func tickerRun(cfg Config) error {
 			}
 		}
 		var pgWake <-chan struct{}
-		if rt, ok, err := openRuntimePG(runnerCtx); err == nil && ok {
+		if rt, ok, err := openRuntimePG(loopCtx); err == nil && ok {
 			if ln, lerr := rt.tickerListener(); lerr == nil {
-				pgWake, _ = ln.Subscribe(runnerCtx)
+				pgWake, _ = ln.Subscribe(loopCtx)
 			}
 		}
 		select {
 		case <-sig:
 			logger.Printf("ticker stopping")
-			cancelRunner()
+			cancelLoop()
 			cancelNotify()
-			runnerWG.Wait()
 			notifyWG.Wait()
 			return nil
 		case <-pgWake:
@@ -1959,9 +1951,8 @@ func tickerRun(cfg Config) error {
 			case <-sig:
 				coalesce.Stop()
 				logger.Printf("ticker stopping")
-				cancelRunner()
+				cancelLoop()
 				cancelNotify()
-				runnerWG.Wait()
 				notifyWG.Wait()
 				return nil
 			case <-coalesce.C:
