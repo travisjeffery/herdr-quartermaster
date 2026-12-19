@@ -1,14 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -58,21 +61,35 @@ func TestCheckProcessBuildCurrent(t *testing.T) {
 	}
 }
 
-// startCopy runs a copy of sleep from dir, as a unit runs the installed
-// binary, until the test ends.
+// TestUnitBuildSleeper is not a test: re-run with QM_UNITBUILD_SLEEPER=1 it
+// stands for a long-running unit, until SIGTERM or a minute passes.
+func TestUnitBuildSleeper(t *testing.T) {
+	if os.Getenv("QM_UNITBUILD_SLEEPER") != "1" {
+		return
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Minute):
+	}
+	stop()
+	removeChildTestHome()
+	os.Exit(0)
+}
+
+// startCopy runs a copy of this test binary from dir, as a unit runs the
+// installed binary, until the test ends. (Not a copy of sleep: a multi-call
+// coreutils binary named quartermaster exits at once.)
 func startCopy(t *testing.T, dir string) (string, *exec.Cmd) {
 	t.Helper()
-	src, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("no sleep")
-	}
 	bin := filepath.Join(dir, "quartermaster")
-	copyFile(t, src, bin)
-	cmd := exec.Command(bin, "30")
+	copyFile(t, selfBinary(t), bin)
+	cmd := exec.Command(bin, "-test.run=^TestUnitBuildSleeper$")
+	cmd.Env = append(os.Environ(), "QM_UNITBUILD_SLEEPER=1")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	t.Cleanup(func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() })
 	// Wait for the exec, so /proc/<pid>/exe is the copy and not the test.
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if exe, _, _, err := processExe(cmd.Process.Pid); err == nil && exe == bin {
