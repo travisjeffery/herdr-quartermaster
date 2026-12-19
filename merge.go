@@ -55,8 +55,9 @@ func (m mergeRunner) view(ctx context.Context, s Step) (PR, string, error) {
 }
 
 // pre requires task policy and live current-head evidence before merging.
-// Direct merges always require a fresh independent approval of the exact head
-// and complete resolved threads. Auto-merge requests keep native --auto where
+// Direct merges require a fresh independent approval of the exact head (waived
+// only for the operator's own green PR in a [merge] self_merge_repos repository
+// whose base requires no approving review) and complete resolved threads. Auto-merge requests keep native --auto where
 // GitHub enforces an approving review on the base branch, and refuse --auto
 // where no approving review is required (or where an already-APPROVED PR fails
 // the current-head review/thread gate).

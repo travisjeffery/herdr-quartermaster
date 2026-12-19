@@ -228,6 +228,9 @@ type Config struct {
 	// docs/workflow-delivery-loop.md).
 	Review ReviewConfig `toml:"review"`
 
+	// Merge configures merge readiness exceptions (merge_policy.go).
+	Merge MergeConfig `toml:"merge"`
+
 	// Autoresearch configures constraint-gated pi-autoresearch campaigns
 	// (role:autoresearch, pinned extension path, iteration bounds, and
 	// bench-cpu lock defaults; autoresearch.go, docs/roles.md).
@@ -3077,6 +3080,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateCIRerun(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateMerge(); err != nil {
 		return cfg, err
 	}
 	if cfg.Autoresearch.ExtensionPath != "" {

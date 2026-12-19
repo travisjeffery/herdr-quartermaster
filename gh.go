@@ -415,8 +415,15 @@ func mergeBlockers(pr *PR) []string {
 	if g.ReviewProblem != "" {
 		out = append(out, g.ReviewProblem)
 	}
-	if !freshApproval(g.Reviews, g) {
+	switch {
+	case freshApproval(g.Reviews, g):
+	case !selfMergeExempt(pr, g):
 		out = append(out, "missing or stale current-head approval")
+	case !selfMergeGreen(pr):
+		// Without an approval, nobody looked at a red or check-less head:
+		// mergeable alone accepts UNSTABLE (non-required failures) and CLEAN
+		// with no checks at all.
+		out = append(out, "self_merge_repos needs passing checks and none failing")
 	}
 	for _, r := range latestOpinions(g.Reviews) {
 		if r.State == "CHANGES_REQUESTED" {
@@ -444,6 +451,28 @@ func latestOpinions(reviews []Review) []Review {
 		out = append(out, latest[key])
 	}
 	return out
+}
+
+// selfMergeExempt reports whether pr may go without an independent
+// current-head approval: its repository is in [merge] self_merge_repos (via
+// the locally computed policy), GitHub requires no approving review on its
+// base, and current-head evidence shows the authenticated user wrote it. It
+// waives only the approval; every other blocker and mergeable still apply.
+func selfMergeExempt(pr *PR, g *MergeGate) bool {
+	return pr != nil && pr.Policy != nil && pr.Policy.SelfMerge &&
+		pr.ReviewDecision == "" && selfMergeOwned(pr, g)
+}
+
+// selfMergeGreen requires at least one passing check and no failing or pending
+// one, counting advisory (ignore_checks) failures too.
+func selfMergeGreen(pr *PR) bool {
+	c := summarizeChecks(pr.Checks)
+	return c.Passing > 0 && len(c.Failing) == 0 && c.Pending == 0
+}
+
+func selfMergeOwned(pr *PR, g *MergeGate) bool {
+	return g != nil && g.Head != "" && g.Head == pr.HeadSHA &&
+		g.Author != "" && g.Viewer != "" && strings.EqualFold(g.Author, g.Viewer)
 }
 
 func freshApproval(reviews []Review, g *MergeGate) bool {

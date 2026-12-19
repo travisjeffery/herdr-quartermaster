@@ -2257,7 +2257,10 @@ func evaluateWaitStep(ctx context.Context, env workflowEnv, step WorkflowStep, s
 					return false, "", "changes requested by " + r.Author.Login, pr.HeadSHA, ""
 				}
 			}
-			if !freshApproval(g.Reviews, &g) {
+			// Same waiver as mergeBlockers: an exempt repo, no GitHub-required
+			// review, the authenticated user's own PR at this head, green checks.
+			exempt := env.cfg.selfMergeRepo(pr.URL) && pr.ReviewDecision == "" && selfMergeOwned(&pr, &g) && selfMergeGreen(&pr)
+			if !freshApproval(g.Reviews, &g) && !exempt {
 				return false, "", "waiting for current-head approval", pr.HeadSHA, ""
 			}
 		}

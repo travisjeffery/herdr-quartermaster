@@ -135,6 +135,11 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # mode = "strict"         # legacy only: read as an explicit human bound at the dial as written.
                           # "fast" is accepted and unchanged from the automated model.
 
+# [merge]                 # merge readiness exceptions; omitted = an independent current-head approval is always required
+# self_merge_repos = ["owner/name"]  # your own PRs here merge on green without an approval, only where GitHub
+                          # requires no approving review on the base; threads, checks, ownership and task
+                          # permission still gate (see "Merging without an approval" below)
+
 [autonomy]                # the 0-9 dial (docs/design/autonomy-dial.md; these are the defaults)
 level = 4                 # the global level for beads without an autonomy:N label; 3+ also auto-closes
                           # and auto-resolves (was auto_close/auto_resolve)
@@ -460,6 +465,10 @@ There is one gate model. Machine verification always runs, and approval by the o
 What still reaches the operator: every class 8–9 step (deletes and replaces, force pushes, unreviewed merges, secrets, messages outside the team, approving a PR, settings and classifier answers), a repo's `merge_class` above 7, human-only input, product or preference calls no run can settle, genuine dead ends, and exhausted verification rounds. So do `quartermaster autonomy off` and `[autonomy] enabled = false` (the approval floor never raises a level while autonomy is off), a capped level, a task's circuit breaker, `[autonomy.budget]`, GitHub's required reviews and checks, the operator-only command fence, passkeys on the web desk, CSRF, task ownership, and `lock:*` resource locks.
 
 To tighten one task below the class-8 line, give it its own level: `quartermaster autonomy level <n> <task>`. The old fast/strict gate modes are gone as a choice. For migration, an existing `[gates] mode = "strict"` and the `gate:strict` label are still read as an explicit human bound at the dial as written, and `"fast"` is accepted as the automated model; neither changes whether verification runs, because it always does. Prefer `autonomy:N` for new tightening.
+
+### Merging without an approval (`[merge] self_merge_repos`)
+
+By default a direct merge (and the ticker's `ready to merge`) needs an independent, write-capable reviewer's approval of the exact head, even where GitHub requires no review. In a personal repository nobody else approves, so that floor blocks every merge. `[merge] self_merge_repos = ["owner/name", ...]` (matched case-insensitively against the PR's canonical URL; entries must be `owner/name`) waives only that approval, and only when all of these hold: the repository is listed, GitHub requires no approving review on the base branch (an empty review decision), and the PR's author is the authenticated user. Everything else still blocks: task permission and the dial, fresh current-head evidence, open or unpaged threads, incomplete review history, any change request, and GitHub mergeability (merge state `CLEAN`, `UNSTABLE` or `HAS_HOOKS`). On top of that the waiver needs at least one passing check and none failing or pending, counting advisory `ignore_checks` failures, so a red or check-less head is never merged unreviewed. Native `--auto` stays refused on such bases. The board and notifications show `approval not required (self_merge_repos)` where an approval would otherwise be named. Leave it empty (the default) to keep the floor everywhere.
 
 ### Live time and resource clocks
 
