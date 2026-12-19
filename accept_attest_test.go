@@ -494,6 +494,58 @@ func TestReadAttestation(t *testing.T) {
 
 // Catch-up, the digest and the report list an attested close as its own
 // kind, at any class, never folded into a count of low-class steps.
+// A criterion added while the verifier runs is not bound to its verdict: the
+// hand-off record's guard is the guard of the description it checked, the
+// coordinator cannot attest the edited task with the old blocked list, and
+// the next close runs the chain again instead of waiting on the hand-off.
+func TestHandOffGuardBindsTheCheckedDescription(t *testing.T) {
+	cfg := coordinatorModeConfig()
+	f := &fakeClose{bead: attestBead(), outs: []string{blockedTwoOut}}
+	checked := f.bead
+	env := f.env()
+	run := env.verify
+	env.verify = func(dir, prompt string) (string, error) {
+		out, err := run(dir, prompt)
+		f.bead.Description += "- alerts routed to the new channel\n"
+		return out, err
+	}
+	if err := closeBead(cfg, env, f.bead.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatalf("worker close: %v", err)
+	}
+	if len(f.journal) != 1 || f.journal[0].Action != unverifiableHandoffAction {
+		t.Fatalf("journal: %+v", f.journal)
+	}
+	chain := verifierChain(cfg, f.env(), checked)
+	if want := verifierGuardContext(chainVerifierContext(chain), absentFallbacks(f.env(), chain)); f.journal[0].VerifierContext != want {
+		t.Fatalf("hand-off guard is not the checked description's: %q, want %q", f.journal[0].VerifierContext, want)
+	}
+	edited := verifierChain(cfg, f.env(), f.bead)
+	if f.journal[0].VerifierContext == verifierGuardContext(chainVerifierContext(edited), absentFallbacks(f.env(), edited)) {
+		t.Fatal("hand-off guard matches the edited description")
+	}
+
+	// The attestation of the old blocked list is refused, and nothing changes.
+	notes := len(f.notes)
+	err := attestedClose(cfg, f.env(), noEnv, f.bead.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
+	if !errors.Is(err, errAttestRefused) || !strings.Contains(err.Error(), "changed since the verifier's run") {
+		t.Fatalf("attest on the edited task: %v", err)
+	}
+	if f.closed != "" || f.status != "" || len(f.journal) != 1 || len(f.notes) != notes || len(f.events) != 1 || len(f.labels) != 0 {
+		t.Fatalf("refused attestation wrote: closed=%q status=%q journal=%d notes=%d events=%d labels=%+v", f.closed, f.status, len(f.journal), len(f.notes), len(f.events), f.labels)
+	}
+
+	// The next close runs the chain again on the edited task.
+	f.outs = []string{blockedTwoOut}
+	var out strings.Builder
+	_ = closeBead(cfg, f.env(), f.bead.ID, "shipped", "worker", &out)
+	if len(f.prompts) != 2 || strings.Contains(out.String(), "was not run again") {
+		t.Fatalf("repeat close did not run the chain: prompts=%d out=%s", len(f.prompts), out.String())
+	}
+	if !strings.Contains(f.prompts[1], "alerts routed to the new channel") {
+		t.Fatalf("second run did not check the edited criteria: %s", f.prompts[1])
+	}
+}
+
 func TestAttestedCloseIsItsOwnKind(t *testing.T) {
 	attested := autoStep{Bead: "backend-ab12", Note: "AUTO: [coordinator L4 C3] closed backend-ab12 on attestation — 2 criteria the verifier could not check"}
 	other := autoStep{Bead: "backend-ab12", Note: "AUTO: [coordinator L4 C3] close — shipped"}

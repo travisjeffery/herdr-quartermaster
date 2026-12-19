@@ -522,6 +522,12 @@ var knownDeviceNotifyEvents = map[string]bool{
 	"inbox_runner":   true,
 }
 
+// Feed-only device notify event subtypes matching config.go:notifyFeedOnlyEvents:
+// recorded in the feed, not subscribable by a sink on their own.
+var feedOnlyDeviceNotifyEvents = map[string]bool{
+	"decision_batch": true,
+}
+
 // IsDeviceNotifyEvent reports whether e is a device-audience notification event
 // counted in EventLogMeta.NotifyCount (matching eventlog.go:isDeviceNotifyEvent).
 func IsDeviceNotifyEvent(e ProtocolEvent) bool {
@@ -529,7 +535,7 @@ func IsDeviceNotifyEvent(e ProtocolEvent) bool {
 		return false
 	}
 	kind, ok := strings.CutPrefix(e.Kind, "notify.")
-	return ok && knownDeviceNotifyEvents[kind]
+	return ok && (knownDeviceNotifyEvents[kind] || feedOnlyDeviceNotifyEvents[kind])
 }
 
 const (

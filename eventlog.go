@@ -327,7 +327,7 @@ func isDeviceNotifyEvent(e qmpEvent) bool {
 		return false
 	}
 	kind, ok := strings.CutPrefix(e.Kind, "notify.")
-	return ok && notifyKnownEvents[kind]
+	return ok && isNotifyFeedEvent(kind)
 }
 
 // ---------------------------------------------------------------------------
