@@ -237,6 +237,10 @@ type Config struct {
 	// Decisions holds optional deadlines on decisions (decision_deadlines.go).
 	Decisions DecisionsConfig `toml:"decisions"`
 
+	// Intake lets the ticker start eligible backlog tasks by rule
+	// ([intake]; intake.go, docs/intake.md). Off by default.
+	Intake IntakeConfig `toml:"intake"`
+
 	// Worktrees configures local copy-on-write (CoW) worktree creation via
 	// git-coworktree and safe CoW-reflink cloning of gitignored dependency
 	// directories ([worktrees]; coworktree.go, docs/configuration.md).
@@ -2837,6 +2841,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.Decisions.validate(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateIntake(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateWorktrees(); err != nil {

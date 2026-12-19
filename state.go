@@ -303,6 +303,7 @@ const (
 	EventScheduleCreated EventKind = "schedule_created"
 	EventScheduleDue     EventKind = "schedule_due"
 	EventVerifierDown    EventKind = "verify_unavailable"
+	EventIntakeFailed    EventKind = "intake_failed"
 )
 
 type Event struct {

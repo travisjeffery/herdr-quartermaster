@@ -370,6 +370,7 @@ func taskToBead(t store.Task) Bead {
 		CreatedAt: t.CreatedAt, Status: t.Status, Priority: t.Priority, Type: t.Type,
 		Assignee: t.Assignee, Labels: t.Labels, Parent: t.Parent, UpdatedAt: t.UpdatedAt,
 		ClosedAt: t.ClosedAt, CloseReason: t.CloseReason, Dependencies: deps,
+		DeferUntil: t.DeferUntil,
 	}
 }
 

@@ -38,6 +38,8 @@ type Bead struct {
 
 	ClosedAt    time.Time `json:"closed_at"`
 	CloseReason string    `json:"close_reason"`
+	// DeferUntil hides an open bead from ready work until it passes.
+	DeferUntil *time.Time `json:"defer_until,omitempty"`
 
 	Dependencies []Dependency `json:"dependencies"`
 }

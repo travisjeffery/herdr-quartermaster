@@ -269,6 +269,16 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 # lock = "flake-sweep"    # optional shared resource lock -> adds lock:<name> label
 # auto_dispatch = false   # default false (creates open bead + schedule_created); true gates Class 3
 
+# [intake]                # the ticker starts eligible open backlog tasks by rule (docs/intake.md); validated on load
+# enabled = false         # default false: no pass runs, no state is written; `quartermaster intake` still dry-runs
+# max_active = 4          # start nothing while this many tasks have a live worker (>= 1)
+# per_pass = 1            # tasks started per pass (>= 1)
+# interval = "5m"         # how often the ticker runs a pass (>= 1m)
+# [[intake.rules]]        # tried in order, first match; needs a name and one of labels, repos, types, max_priority
+# name = "selected"
+# labels = ["next"]       # all must be present; also repos, types, max_priority, min_age, exclude_labels
+# role = "implementer"    # optional; default the task's role: label, else implementer; also agent, add_labels
+
 [distill]                 # retired: distill is a baked skill (docs/distill.md); its keys load and are ignored
 
 [decisions]               # optional decision deadlines (docs/desk.md, "Decision deadlines"); PostgreSQL store only
@@ -500,6 +510,7 @@ infra = ["aws"]
 - Outbound notifications & event feed (`[notify]`): [docs/notifications.md](notifications.md)
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
 - Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
+- Backlog intake (`[intake]`): [docs/intake.md](intake.md)
 - Distill skill (post-mortems; `[distill]` is retired): [docs/distill.md](distill.md)
 - PostgreSQL live restore & backup row-parity verification (`[store]`): [docs/store-live-restore.md](store-live-restore.md)
 - Agent backends: [docs/agents.md](agents.md), [docs/pi.md](pi.md), [docs/agy.md](agy.md)
