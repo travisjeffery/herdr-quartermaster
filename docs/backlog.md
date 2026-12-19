@@ -34,7 +34,9 @@ A task goes on notice `warn_before` before its expiry. A touch while it is on no
 | Being worked | status `in_progress`, a live worker, the `rolling-out` label, or an open PR on its branch |
 | Touched recently | updated within `expire_after` |
 
-Every pass re-reads a task just before closing it. If someone touched, claimed or held the task while the pass ran, it stays open.
+Every pass re-reads a task just before closing it. If someone touched, claimed or held the task while the pass ran, it stays open. The close itself is guarded too: it only goes through if the task still has the status and update time the pass read. A note added in between keeps the task open.
+
+A `needs_me` task can expire like any other. The warning inbox item counts the tasks on notice that are still waiting on you, so their questions don't close without notice.
 
 ## The first pass warns
 

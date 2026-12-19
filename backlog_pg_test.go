@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 // TestBacklogExpiryAndReopenOnPostgres expires a task through the real
@@ -96,5 +99,28 @@ func TestBacklogExpiryAndReopenOnPostgres(t *testing.T) {
 	clock = clock.Add(time.Hour)
 	if rep := pass(); rep.Expired != 0 || rep.OnNotice != 0 {
 		t.Fatalf("pass after reopen = %+v; a reopened task is freshly touched", rep)
+	}
+
+	// The guarded close refuses a task touched since it was read.
+	read, err := rt.tasks.Get(ctx, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.tasks.AddNote(ctx, other, "alice", "still thinking about it"); err != nil {
+		t.Fatal(err)
+	}
+	err = rt.tasks.CloseIfUntouched(ctx, other, read.Status, read.UpdatedAt, backlogActor, backlogExpiredPrefix+"test")
+	if !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("guarded close of a touched task = %v, want ErrConflict", err)
+	}
+	if now, err := rt.tasks.Get(ctx, other); err != nil || now.Status != StatusOpen || strings.Contains(now.Notes, "Closed:") {
+		t.Fatalf("touched task = %s (err %v), notes:\n%s", now.Status, err, now.Notes)
+	}
+	fresh, err := rt.tasks.Get(ctx, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.tasks.CloseIfUntouched(ctx, other, fresh.Status, fresh.UpdatedAt, backlogActor, backlogExpiredPrefix+"test"); err != nil {
+		t.Fatalf("guarded close as read = %v", err)
 	}
 }

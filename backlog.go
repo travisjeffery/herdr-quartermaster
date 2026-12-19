@@ -286,10 +286,12 @@ func withBacklogLock(fn func(*BacklogState) (dirty bool, err error)) error {
 type BacklogEnv struct {
 	nonClosed func() ([]Task, error)
 	// closed lists tasks closed since a time, for status.
-	closed  func(since time.Time) ([]Task, error)
-	agents  func() (map[string]Agent, bool, error)
-	show    func(id string) (Task, error)
-	close   func(id, reason string) error
+	closed func(since time.Time) ([]Task, error)
+	agents func() (map[string]Agent, bool, error)
+	show   func(id string) (Task, error)
+	// close closes b with reason only while it is still as read: a task
+	// touched since fails with store.ErrConflict.
+	close   func(b Task, reason string) error
 	event   func(Event) error
 	journal func(journalRecord) error
 	snoozes func() SnoozeState
@@ -330,7 +332,7 @@ func liveBacklogEnv(cfg Config, h Herdr) BacklogEnv {
 			return out, complete, nil
 		},
 		show:    read.Show,
-		close:   func(id, reason string) error { return closeExpiredTask(writer, id, reason) },
+		close:   func(b Task, reason string) error { return closeExpiredTask(writer, b, reason) },
 		event:   writeEvent,
 		journal: appendJournal,
 		snoozes: loadSnoozeState,
@@ -365,19 +367,21 @@ func liveBacklogEnv(cfg Config, h Herdr) BacklogEnv {
 	}
 }
 
-// closeExpiredTask closes id as the ticker with reason, which the store
-// records as a "Closed: <reason>" note. It is not `quartermaster close`: an
-// expiry says nothing was finished, so there is nothing for a verifier to
-// check, and reopening undoes it.
-func closeExpiredTask(writer Tasks, id, reason string) error {
+// closeExpiredTask closes b as the ticker with reason, which the store
+// records as a "Closed: <reason>" note, and only while b is still in the
+// status and at the updated_at it was read with: a touch since keeps it
+// open (store.ErrConflict). It is not `quartermaster close`: an expiry says
+// nothing was finished, so there is nothing for a verifier to check, and
+// reopening undoes it.
+func closeExpiredTask(writer Tasks, b Task, reason string) error {
 	rt, pg, err := openRuntimePG(context.Background())
 	if err != nil {
 		return err
 	}
 	if pg {
-		return rt.tasks.Close(context.Background(), id, backlogActor, reason)
+		return rt.tasks.CloseIfUntouched(context.Background(), b.ID, b.Status, b.UpdatedAt, backlogActor, reason)
 	}
-	_, err = writer.run("close", id, "--reason", reason)
+	_, err = writer.run("close", b.ID, "--reason", reason)
 	return err
 }
 
@@ -843,7 +847,13 @@ func backlogExpire(env BacklogEnv, v backlogView, st *BacklogState, d *BacklogDe
 		return
 	}
 	reason := backlogExpiredReason(b, now)
-	if err := env.close(b.ID, reason); err != nil {
+	if err := env.close(b, reason); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			// Touched between the re-read and the close.
+			delete(st.Notices, b.ID)
+			d.Outcome, d.Reason, d.ExpiresAt = backlogKept, "touched during the pass", nil
+			return
+		}
 		d.Outcome, d.Reason = backlogFailed, err.Error()
 		env.record(journalRecord{At: now, Kind: journalBacklog, Task: b.ID, Class: -1, Action: backlogFailed, Text: fmt.Sprintf("could not expire %s: %v", b.ID, err)})
 		return
@@ -891,11 +901,34 @@ func backlogAnnounce(cfg BacklogConfig, env BacklogEnv, rep BacklogReport, st *B
 	if rep.Warning {
 		why = "Backlog expiry is on and this was its first pass (or the first in more than " + rep.WarnBefore + "), so nothing expired yet"
 	}
-	summary := fmt.Sprintf("%s: %d %s untouched for %s or more went on notice. Nothing closes before %s; each expires unless touched. `quartermaster backlog` lists them. A note keeps one; so does a %q label or a snooze. [backlog] expire = false turns expiry off.",
-		why, rep.Noticed, plural(rep.Noticed, "task"), durationWords(cfg.expireAfter()-cfg.warnBefore()), first.Local().Format("Mon Jan 2"), backlogHoldLabel)
+	waiting := ""
+	if n := backlogWaitingOnOperator(rep); n > 0 {
+		// A question nobody answered closes too: say so, so it isn't silent.
+		waiting = fmt.Sprintf(" %d of them %s needs_me, waiting on the operator; those questions close with them.", n, pluralVerbWord(n, "is", "are"))
+	}
+	summary := fmt.Sprintf("%s: %d %s untouched for %s or more went on notice.%s Nothing closes before %s; each expires unless touched. `quartermaster backlog` lists them. A note keeps one; so does a %q label or a snooze. [backlog] expire = false turns expiry off.",
+		why, rep.Noticed, plural(rep.Noticed, "task"), durationWords(cfg.expireAfter()-cfg.warnBefore()), waiting, first.Local().Format("Mon Jan 2"), backlogHoldLabel)
 	if err := env.event(Event{Kind: EventBacklogNotice, Summary: summary, At: now}); err != nil && env.logf != nil {
 		env.logf("backlog: inbox: %v", err)
 	}
+}
+
+// backlogWaitingOnOperator counts the tasks on notice that are needs_me.
+func backlogWaitingOnOperator(rep BacklogReport) int {
+	n := 0
+	for _, d := range rep.Tasks {
+		if d.Outcome == backlogOnNotice && d.Status == StatusNeedsMe {
+			n++
+		}
+	}
+	return n
+}
+
+func pluralVerbWord(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 // backlogLast is when the ticker last ran a pass, so ticks between passes

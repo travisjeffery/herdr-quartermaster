@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
 var backlogT0 = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
@@ -35,7 +37,10 @@ type fakeBacklog struct {
 	// touchOnShow, when set, makes a re-read return the task touched just
 	// now: someone noted it during the pass.
 	touchOnShow map[string]bool
-	closeErr    map[string]error
+	// touchBeforeClose touches the task after the re-read and before the
+	// close: the guarded close must see it.
+	touchBeforeClose map[string]bool
+	closeErr         map[string]error
 
 	closed  map[string]string // id → reason
 	events  []Event
@@ -49,7 +54,7 @@ func newFakeBacklog(t *testing.T) *fakeBacklog {
 		t: t, now: backlogT0, agents: map[string]Agent{}, complete: true,
 		snooze: SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}},
 		holds:  map[string]bool{}, timers: map[string]bool{}, watches: map[string]bool{}, breakers: map[string]autonomyBreaker{}, prs: map[string]PR{},
-		touchOnShow: map[string]bool{}, closeErr: map[string]error{}, closed: map[string]string{},
+		touchOnShow: map[string]bool{}, touchBeforeClose: map[string]bool{}, closeErr: map[string]error{}, closed: map[string]string{},
 	}
 }
 
@@ -97,7 +102,8 @@ func (f *fakeBacklog) env() BacklogEnv {
 			}
 			return *b, nil
 		},
-		close: func(id, reason string) error {
+		close: func(read Task, reason string) error {
+			id := read.ID
 			if err := f.closeErr[id]; err != nil {
 				return err
 			}
@@ -105,8 +111,12 @@ func (f *fakeBacklog) env() BacklogEnv {
 			if b == nil {
 				return fmt.Errorf("no task %s", id)
 			}
-			if b.Status == StatusClosed {
-				return fmt.Errorf("task %s is already closed", id)
+			if f.touchBeforeClose[id] {
+				b.UpdatedAt = f.now
+			}
+			// As the store's guarded close: only while it is as read.
+			if b.Status != read.Status || !b.UpdatedAt.Equal(read.UpdatedAt) {
+				return fmt.Errorf("%w: task %s changed since it was read", store.ErrConflict, id)
 			}
 			f.closed[id] = reason
 			b.Status, b.ClosedAt, b.CloseReason, b.UpdatedAt = StatusClosed, f.now, reason, f.now
@@ -341,6 +351,36 @@ func TestBacklogRereadsBeforeClosing(t *testing.T) {
 	}
 	if d := outcomeOf(t, rep, "t-1"); d.Outcome != backlogKept || d.Reason != "touched during the pass" {
 		t.Fatalf("t-1 = %+v", d)
+	}
+}
+
+func TestBacklogGuardedCloseKeepsATaskTouchedAtTheLastMoment(t *testing.T) {
+	f := newFakeBacklog(t)
+	cfg := backlogCfg()
+	f.untouched("t-1", 70*backlogDay)
+	f.pass(cfg)
+	f.now = backlogT0.Add(7 * backlogDay)
+	f.touchBeforeClose["t-1"] = true
+	rep := f.pass(cfg)
+	if len(f.closed) != 0 {
+		t.Fatalf("closed %v; the task was touched between the re-read and the close", f.closed)
+	}
+	if d := outcomeOf(t, rep, "t-1"); d.Outcome != backlogKept || d.Reason != "touched during the pass" {
+		t.Fatalf("t-1 = %+v", d)
+	}
+	if st, _ := loadBacklogState(); len(st.Notices) != 0 {
+		t.Fatalf("notices = %+v; the touch ends the notice", st.Notices)
+	}
+}
+
+func TestBacklogWarningNamesQuestionsWaitingOnTheOperator(t *testing.T) {
+	f := newFakeBacklog(t)
+	cfg := backlogCfg()
+	f.untouched("t-1", 70*backlogDay)
+	f.untouched("t-ask", 70*backlogDay).Status = StatusNeedsMe
+	f.pass(cfg)
+	if len(f.events) != 1 || !strings.Contains(f.events[0].Summary, "2 tasks untouched") || !strings.Contains(f.events[0].Summary, "1 of them is needs_me, waiting on the operator") {
+		t.Fatalf("events = %+v; want the warning to name the question waiting on the operator", f.events)
 	}
 }
 
