@@ -1138,6 +1138,9 @@ func approval(pr *PR) string {
 	if pr.Gate != nil && freshApproval(pr.Gate.Reviews, pr.Gate) {
 		return "current-head approved"
 	}
+	if selfMergeExempt(pr, pr.Gate) && selfMergeGreen(pr) {
+		return "approval not required (self_merge_repos)"
+	}
 	return "approval required by policy"
 }
 
