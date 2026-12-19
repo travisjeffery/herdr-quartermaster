@@ -40,10 +40,15 @@ func isolatedGitEnv() []string {
 		}
 		env = append(env, kv)
 	}
+	// maintenance.auto=false: commit and friends otherwise start a detached
+	// `git maintenance run --auto`, which creates and removes
+	// .git/objects/maintenance.lock while snapshotTestTree walks the template.
 	return append(env,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
-		"GIT_CONFIG_COUNT=0",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=maintenance.auto",
+		"GIT_CONFIG_VALUE_0=false",
 	)
 }
 

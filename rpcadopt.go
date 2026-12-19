@@ -534,6 +534,9 @@ func adoptionRemaining(root string, w rpcWorker, ignore map[int]bool) error {
 			continue
 		}
 		fi, err := e.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue // exited since ReadDir: it no longer remains
+		}
 		if err != nil {
 			return err
 		}
