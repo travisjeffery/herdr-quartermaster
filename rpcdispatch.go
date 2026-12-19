@@ -174,8 +174,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if role.Worktree {
 		repo := cfg.repoFor(b)
 		branch = branchFor(cfg.BranchPrefix, b)
-		cwd = filepath.Join(rpcDir(id), "worktree")
-		cwd, err = filepath.Abs(cwd)
+		cwd, err = rpcWorktreePath(id)
 		if err != nil {
 			return "", err
 		}
@@ -190,13 +189,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 		if err != nil {
 			return "", fmt.Errorf("role dir for %s: %w", id, err)
 		}
-		if rn, ok := cfg.repoName(b); ok {
-			if rn != "" {
-				repoRef = cfg.Repos[rn]
-			} else {
-				repoRef = cfg.Repo
-			}
-		}
+		repoRef = cfg.roleRepoRef(b)
 	}
 	if role.Name == roleAutoresearch {
 		if _, _, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
@@ -247,8 +240,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if err = startRPCSupervisor(id); err != nil {
 		return "", err
 	}
-	text := briefForRoleWithForge(cfg, b, role, branch, cwd, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
-	text += "\nTransport: native pi RPC, no Herdr pane. Do not run herdr commands. Inspect with quartermaster rpc status/output/events; use quartermaster tell for follow-ups.\n"
+	text := workerBrief(cfg, b, role, roleInstr, briefPlan{Branch: branch, Workdir: cwd, RepoRef: repoRef, RPC: true})
 	reqID := "brief-" + rpcID()
 	if _, err = rpcClient(id, rpcRequest{Op: "prompt", ID: reqID, Text: text}); err != nil {
 		return "", fmt.Errorf("worker started; brief request %s may have been delivered: %w", reqID, err)
@@ -731,7 +723,7 @@ func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, le
 	if err := startRPCSupervisor(id); err != nil {
 		return "", err
 	}
-	text := resumePrompt(id) + "\nTransport: native pi RPC, no Herdr pane. Do not run herdr commands. Inspect with quartermaster rpc status/output/events; use quartermaster tell for follow-ups.\n"
+	text := resumePrompt(id) + rpcTransportBrief
 	reqID := "resume-" + rpcID()
 	if _, err := rpcClient(id, rpcRequest{Op: "prompt", ID: reqID, Text: text}); err != nil {
 		return "", fmt.Errorf("worker started; resume prompt request %s may have been delivered: %w", reqID, err)
