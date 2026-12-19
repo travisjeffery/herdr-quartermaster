@@ -150,7 +150,7 @@ func (s *TaskStore) withTx(ctx context.Context, fn func(pgx.Tx) error) error {
 // ---------------------------------------------------------------------------
 
 const taskColumns = `t.id, t.title, t.description, t.design, t.acceptance_criteria, t.status,
-	t.priority, t.issue_type, t.bead_kind, t.assignee, COALESCE(t.parent_id, ''),
+	t.priority, t.issue_type, t.task_kind, t.assignee, COALESCE(t.parent_id, ''),
 	t.incarnation, t.wait_gen, t.criteria_rev, t.criteria_digest, t.deliverable_digest,
 	t.evidence_bundle_digest, t.verifier_context_digest, t.defer_until, t.pinned,
 	t.ephemeral, t.is_template, t.close_admissions, t.exempt_admissions,
@@ -745,8 +745,8 @@ func (s *TaskStore) insertTask(ctx context.Context, tx pgx.Tx, id, title, issueT
 	vals := `$1, $2, $3, $4, $5, 'open', $6, $7, $8, $9, $10`
 	args := []any{id, title, in.Description, in.Design, in.AcceptanceCriteria, in.Priority, issueType, strings.TrimSpace(in.Assignee), parentArg, deferArg}
 	if kind != store.TaskKindDefault {
-		// qm_worker holds no INSERT grant on bead_kind; only qm_app may create helpers.
-		cols += `, bead_kind`
+		// Only qm_app creates helpers, so a worker's insert never names task_kind.
+		cols += `, task_kind`
 		vals += `, $11`
 		args = append(args, kind)
 	}

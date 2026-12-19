@@ -150,7 +150,7 @@ func opxScanDelegationEvent(rows pgx.Rows) (string, store.DelegationEvent, error
 	return id, e, nil
 }
 
-const opxDelegationEventCols = `delegation_id, at, state, canceled, notified, amended, summary, beads, error_text, by_actor, result_json`
+const opxDelegationEventCols = `delegation_id, at, state, canceled, notified, amended, summary, tasks, error_text, by_actor, result_json`
 
 func (r *RunStore) loadDelegation(ctx context.Context, q opxQuerier, id string, forUpdate bool) (store.Delegation, error) {
 	sql := `SELECT ` + opxDelegationSpecCols + ` FROM qm_core.delegations WHERE id = $1`
@@ -199,7 +199,7 @@ func (r *RunStore) appendDelegationEvent(ctx context.Context, tx pgx.Tx, id stri
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO qm_core.delegation_events (delegation_id, at, state, canceled, notified, amended, summary,
-			beads, error_text, by_actor, result_json)
+			tasks, error_text, by_actor, result_json)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 		id, ev.At, ev.State, ev.Canceled, ev.Notified, ev.Amended, ev.Summary, opxStrs(ev.Tasks),
 		ev.Error, ev.By, result); err != nil {
@@ -217,7 +217,7 @@ func (r *RunStore) appendDelegationEvent(ctx context.Context, tx pgx.Tx, id stri
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE qm_core.delegations SET state = $2, terminal = $3, canceled = $4, notified = $5, summary = $6,
-			beads = $7, error_text = $8, result_json = $9, updated_at = $10, finished_at = $11
+			tasks = $7, error_text = $8, result_json = $9, updated_at = $10, finished_at = $11
 		WHERE id = $1`,
 		id, d.State, d.Terminal, d.Canceled, d.Notified, d.Summary, opxStrs(d.Tasks), d.Error, res,
 		opxLedgerTime(d.UpdatedAt), opxNullTimePtr(d.FinishedAt)); err != nil {

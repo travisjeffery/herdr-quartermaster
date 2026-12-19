@@ -392,6 +392,7 @@ infra = "inf"
    quartermaster store backup --tag pre-migrate
    quartermaster store migrate
    ```
+   Migrations 11 and 15 need that backup: `store migrate` refuses them unless the backup directory holds a complete backup from the last day, or you pass `--i-have-a-backup`. Migration 15 renames the task columns, so it can't run beside an older build. Stop the units, the coordinator and any desk client, install the new binary, migrate, then start everything again. Rolling back means restoring the backup and the older binary together.
 3. **Take and verify a backup restore point:**
    ```bash
    quartermaster store backup --tag baseline
