@@ -666,16 +666,13 @@ func TestReapPanesSweepsUntrackedClosedBeadsAndIgnoresManualPanes(t *testing.T) 
 	}
 }
 
-func TestReapPanesSupersededReviewAndCouncilHelpers(t *testing.T) {
+func TestReapPanesSupersededReviewHelpers(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	agents := map[string]Agent{
 		"impl-1":  reapAgent("impl-1", "working", false),
 		"rev-1":   reapAgent("rev-1", "idle", false),   // superseded round-1 reviewer, still open in threads
 		"rev-2":   reapAgent("rev-2", "idle", false),   // active pending round-2 reviewer -> must stay
 		"rev-ext": reapAgent("rev-ext", "idle", false), // externally attached non-spawned reviewer -> must stay
-		"mem-1":   reapAgent("mem-1", "done", false),   // submitted council member -> superseded
-		"mem-2":   reapAgent("mem-2", "idle", false),   // running council member -> must stay
-		"chair-1": reapAgent("chair-1", "idle", false), // active council chair -> must stay
 	}
 	mkTh := func(id string) Thread {
 		a := agents[id]
@@ -686,9 +683,6 @@ func TestReapPanesSupersededReviewAndCouncilHelpers(t *testing.T) {
 		mkTh("rev-1"), // explicitly present in active threads to prove zero idle/finished oscillation
 		mkTh("rev-2"),
 		mkTh("rev-ext"),
-		mkTh("mem-1"),
-		mkTh("mem-2"),
-		mkTh("chair-1"),
 	}
 
 	var closed []string
@@ -722,35 +716,18 @@ func TestReapPanesSupersededReviewAndCouncilHelpers(t *testing.T) {
 				}
 				return ReviewLoopState{}, false, nil
 			},
-			loadCouncil: func(id string) (CouncilState, bool, error) {
-				if id == "impl-1" {
-					return CouncilState{
-						Bead:  "impl-1",
-						Phase: councilPhaseFanout,
-						Members: []CouncilMemberRun{
-							{Role: "a", HelperBead: "mem-1", Status: councilRunSubmitted},
-							{Role: "b", HelperBead: "mem-2", Status: councilRunRunning},
-						},
-						Chair: CouncilChairRun{Role: "chair", HelperBead: "chair-1", Status: councilRunPending},
-					}, true, nil
-				}
-				return CouncilState{}, false, nil
-			},
 			selfPaneID: func() string { return "" },
 		},
 	}
 	st := &TickerState{}
 
-	// Tick 1 at t0: marks rev-1 and mem-1 as finished superseded helpers.
+	// Tick 1 at t0: marks rev-1 as a finished superseded helper.
 	tk.reapPanes(st, threads, agents, true, nil, now)
 	if len(closed) != 0 {
 		t.Fatalf("tick 1 closed early: %v", closed)
 	}
 	if m := st.PaneReaps["rev-1"]; m.isIdle() || m.Reason != "superseded review" || !m.Since.Equal(now) {
 		t.Fatalf("rev-1 mark = %+v, want finished superseded review since %v", m, now)
-	}
-	if m := st.PaneReaps["mem-1"]; m.isIdle() || m.Reason != "superseded helper" || !m.Since.Equal(now) {
-		t.Fatalf("mem-1 mark = %+v, want finished superseded helper since %v", m, now)
 	}
 
 	// Tick 2 at t0+5m: rev-1's Since must NOT oscillate/reset!
@@ -759,11 +736,11 @@ func TestReapPanesSupersededReviewAndCouncilHelpers(t *testing.T) {
 		t.Fatalf("rev-1 mark oscillated on tick 2: Since=%v, want %v", st.PaneReaps["rev-1"].Since, now)
 	}
 
-	// Tick 3 at t0+11m: rev-1 and mem-1 cross finished_grace (10m) and close;
-	// active rev-2, external rev-ext, active mem-2, chair-1, and working impl-1 all survive.
+	// Tick 3 at t0+11m: rev-1 crosses finished_grace (10m) and closes;
+	// active rev-2, external rev-ext, and working impl-1 all survive.
 	tk.reapPanes(st, threads, agents, true, nil, now.Add(11*time.Minute))
 	slices.Sort(closed)
-	want := []string{"w1:p-mem-1", "w1:p-rev-1"}
+	want := []string{"w1:p-rev-1"}
 	if !slices.Equal(closed, want) {
 		t.Fatalf("closed = %v, want %v", closed, want)
 	}
@@ -780,7 +757,6 @@ func TestReapClosedBeadPanesOnCloseAndResolve(t *testing.T) {
 			"task-rev-focused":   reapAgent("task-rev-focused", "idle", true),
 			"task-rev-liveask":   reapAgent("task-rev-liveask", "idle", false),
 			"task-rev-self":      reapAgent("task-rev-self", "idle", false),
-			"task-council":       reapAgent("task-council", "done", false),
 			"task-ext-rev":       reapAgent("task-ext-rev", "idle", false),
 			"task-other":         reapAgent("task-other", "idle", false),
 			"quartermaster-desk": reapAgent("quartermaster-desk", "idle", false),
@@ -811,16 +787,6 @@ func TestReapClosedBeadPanesOnCloseAndResolve(t *testing.T) {
 					SpawnedReviewers: []string{"task-rev", "task-rev-working", "task-rev-focused", "task-rev-liveask", "task-rev-self"},
 				}, true, nil
 			},
-			loadCouncil: func(id string) (CouncilState, bool, error) {
-				if id != "task-close" {
-					return CouncilState{}, false, nil
-				}
-				return CouncilState{
-					Bead:    "task-close",
-					Phase:   councilPhaseDone,
-					Members: []CouncilMemberRun{{Role: "a", HelperBead: "task-council", Status: councilRunSubmitted}},
-				}, true, nil
-			},
 			sidecar: &sidecarReapEnv{
 				listSidecars: func(time.Time) ([]agySidecarProc, error) {
 					return []agySidecarProc{
@@ -839,11 +805,11 @@ func TestReapClosedBeadPanesOnCloseAndResolve(t *testing.T) {
 
 		var out bytes.Buffer
 		n := reapClosedBeadPanesWithEnv(defaultConfig(), Herdr{}, env, "task-close", now, &out)
-		if n != 3 {
-			t.Fatalf("reaped count = %d, want 3 (closed=%v, out=%s)", n, closed, out.String())
+		if n != 2 {
+			t.Fatalf("reaped count = %d, want 2 (closed=%v, out=%s)", n, closed, out.String())
 		}
 		slices.Sort(closed)
-		wantClosed := []string{"w1:p-task-close", "w1:p-task-council", "w1:p-task-rev"}
+		wantClosed := []string{"w1:p-task-close", "w1:p-task-rev"}
 		if !slices.Equal(closed, wantClosed) {
 			t.Fatalf("closed = %v, want %v", closed, wantClosed)
 		}
@@ -1779,8 +1745,7 @@ func TestSupersededReviewKeepsActiveReviewerDuringChangesRequested(t *testing.T)
 			listReviewLoops: func() ([]ReviewLoopState, error) {
 				return []ReviewLoopState{rlUncapped}, nil
 			},
-			listCouncils: func() ([]CouncilState, error) { return nil, nil },
-			selfPaneID:   func() string { return "" },
+			selfPaneID: func() string { return "" },
 			sidecar: &sidecarReapEnv{
 				listSidecars: func(time.Time) ([]agySidecarProc, error) {
 					return []agySidecarProc{
@@ -1805,24 +1770,6 @@ func TestSupersededReviewKeepsActiveReviewerDuringChangesRequested(t *testing.T)
 		t.Fatalf("killedSidecars = %v, want only [8401] (rev-2 sidecar 8402 must survive)", killedSidecars)
 	}
 
-	// CouncilState.PendingResolveBeads are included in both supersededCouncilBeads and allCouncilHelperBeads,
-	// while still protecting active members/chair and target bead.
-	cs := CouncilState{
-		Bead:  "impl-1",
-		Phase: councilPhaseFanout,
-		Members: []CouncilMemberRun{
-			{Role: "a", HelperBead: "mem-active", Status: councilRunRunning},
-			{Role: "b", HelperBead: "mem-done", Status: councilRunSubmitted},
-		},
-		Chair:               CouncilChairRun{Role: "chair", HelperBead: "chair-active", Status: councilRunPending},
-		PendingResolveBeads: []string{"old-helper", "mem-active", "impl-1"},
-	}
-	if got := supersededCouncilBeads(cs); !slices.Equal(got, []string{"mem-done", "old-helper"}) {
-		t.Fatalf("supersededCouncilBeads = %v, want [mem-done old-helper]", got)
-	}
-	if got := allCouncilHelperBeads(cs); !slices.Equal(got, []string{"chair-active", "mem-active", "mem-done", "old-helper"}) {
-		t.Fatalf("allCouncilHelperBeads = %v, want [chair-active mem-active mem-done old-helper]", got)
-	}
 }
 
 func TestCollectSupersededHelpersUsesBatchListers(t *testing.T) {
@@ -1834,7 +1781,6 @@ func TestCollectSupersededHelpersUsesBatchListers(t *testing.T) {
 		"t4":    reapAgent("t4", "working", false),
 		"t5":    reapAgent("t5", "working", false),
 		"rev-o": reapAgent("rev-o", "done", false),
-		"mem-o": reapAgent("mem-o", "done", false),
 	}
 	var threads []Thread
 	for _, id := range []string{"t1", "t2", "t3", "t4", "t5"} {
@@ -1842,7 +1788,6 @@ func TestCollectSupersededHelpersUsesBatchListers(t *testing.T) {
 		threads = append(threads, Thread{Bead: Bead{ID: id, Status: StatusInProgress}, Agent: &a}.derive())
 	}
 	reviewCalls := 0
-	councilCalls := 0
 	tk := Ticker{
 		log: log.New(io.Discard, "", 0),
 		cfg: defaultConfig(),
@@ -1859,24 +1804,16 @@ func TestCollectSupersededHelpersUsesBatchListers(t *testing.T) {
 					SpawnedReviewers: []string{"rev-o"},
 				}}, nil
 			},
-			listCouncils: func() ([]CouncilState, error) {
-				councilCalls++
-				return []CouncilState{{
-					Bead:                "t2",
-					Phase:               councilPhaseDone,
-					PendingResolveBeads: []string{"mem-o"},
-				}}, nil
-			},
 			selfPaneID: func() string { return "" },
 		},
 	}
 	st := &TickerState{}
 	tk.reapPanes(st, threads, agents, true, nil, now)
-	if reviewCalls != 1 || councilCalls != 1 {
-		t.Fatalf("batch lister calls = (reviews:%d, councils:%d), want (1, 1) across 5 threads", reviewCalls, councilCalls)
+	if reviewCalls != 1 {
+		t.Fatalf("review loop lister calls = %d, want 1 across 5 threads", reviewCalls)
 	}
-	if st.PaneReaps["rev-o"].Reason != "superseded review" || st.PaneReaps["mem-o"].Reason != "superseded helper" {
-		t.Fatalf("unexpected marks: rev-o=%+v mem-o=%+v", st.PaneReaps["rev-o"], st.PaneReaps["mem-o"])
+	if st.PaneReaps["rev-o"].Reason != "superseded review" {
+		t.Fatalf("unexpected mark: rev-o=%+v", st.PaneReaps["rev-o"])
 	}
 }
 

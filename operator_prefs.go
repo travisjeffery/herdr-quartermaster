@@ -388,9 +388,6 @@ func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error)
 	if cfg.Worktrees.Directory != "" {
 		cfg.Worktrees.Directory = expandHome(cfg.Worktrees.Directory)
 	}
-	if err := cfg.validateCouncils(&md); err != nil {
-		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
-	}
 	if err := cfg.validateTap(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}

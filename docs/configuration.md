@@ -117,14 +117,6 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 # default_spend_usd = ""  # optional default USD spend bound when --spend is omitted
 # require_bench_lock = true  # default true; enforces lock:bench-cpu serialization
 
-# [councils.default]      # multi-model planning council panels (docs/council.md)
-# members = ["planner-a", "planner-b", "planner-chair"]  # at least 2 unique role names
-# chair = "planner-chair" # blind fact-checking Chair role that synthesizes candidate plans
-# anonymize = true        # default true; shuffles plans into Plan A, Plan B, ... with authorship stripped
-# min_quorum = 2          # minimum submitted member plans needed to advance at deadline (default len(members))
-# timeout_minutes = 20    # fan-out deadline in minutes (default 20)
-# auto_cleanup = true     # default true; close and resolve helper beads after synthesis
-
 # [review]                # pre-PR / new-head implementer <-> reviewer ping-pong (docs/workflow-delivery-loop.md)
 # max_rounds = 0          # default 0 (uncapped); set a positive integer to cap review rounds and escalate to needs_me
 # auto_trigger = true     # default true; auto-spawn reviewer when a review:required bead hits a new clean head
@@ -514,7 +506,6 @@ infra = ["aws"]
 ## Feature-specific configuration guides
 
 - Worker roles (`[roles.<name>]`): [docs/roles.md](roles.md)
-- Multi-model planning councils (`[councils.<name>]`): [docs/council.md](council.md)
 - Pre-PR review loop (`[review]`) & chained rollouts: [docs/workflow-delivery-loop.md](workflow-delivery-loop.md)
 - Read-only verifier (`[verifier]`): [docs/verifier.md](verifier.md) and [docs/pi-verifier.md](pi-verifier.md)
 - Approval taps & Tailnet Web Inbox (`[tap]`): [docs/approval-taps.md](approval-taps.md)

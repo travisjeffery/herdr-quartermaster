@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1734,4 +1735,36 @@ func TestJobSubmitCloseCLIExitCode(t *testing.T) {
 			assertJobsDirEmpty(t, stateDir)
 		})
 	}
+}
+
+// tapAnswerForCard searches the journal for an operator needs_me answer
+// matching cardHash and returns its choice (1 or 2), actor, time and text.
+func tapAnswerForCard(cfg Config, bead, cardHash string) (int, string, time.Time, string, bool) {
+	if cardHash == "" {
+		return 0, "", time.Time{}, "", false
+	}
+	recs, err := readJournal(time.Time{})
+	if err != nil {
+		return 0, "", time.Time{}, "", false
+	}
+	for _, r := range slices.Backward(recs) {
+		if r.Kind != journalNeedsMe || r.Bead != bead {
+			continue
+		}
+		actor, matchedOp := cfg.answeredByOperatorActor(r.Text, cardHash)
+		if !matchedOp {
+			continue
+		}
+		rest, ok := strings.CutPrefix(r.Text, "NEEDS_ME ANSWERED: ")
+		if !ok {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(rest, "1 "):
+			return 1, actor, r.At, r.Text, true
+		case strings.HasPrefix(rest, "2 "):
+			return 2, actor, r.At, r.Text, true
+		}
+	}
+	return 0, "", time.Time{}, "", false
 }

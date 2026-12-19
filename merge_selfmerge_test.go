@@ -215,38 +215,3 @@ func TestExecutorSelfMergeRepos(t *testing.T) {
 		})
 	}
 }
-
-func TestWorkflowPRReadySelfMerge(t *testing.T) {
-	now := time.Now()
-	for _, tc := range []struct {
-		name  string
-		repos []string
-		edit  func(*PR, *MergeGate)
-		ready bool
-	}{
-		{"listed", []string{"acme/app"}, func(*PR, *MergeGate) {}, true},
-		{"unlisted", nil, func(*PR, *MergeGate) {}, false},
-		{"not owned", []string{"acme/app"}, func(_ *PR, g *MergeGate) { g.Author = "other" }, false},
-		{"review required", []string{"acme/app"}, func(p *PR, _ *MergeGate) { p.ReviewDecision = "REVIEW_REQUIRED" }, false},
-		{"open thread", []string{"acme/app"}, func(_ *PR, g *MergeGate) { g.OpenThreads = 1 }, false},
-		{"no checks", []string{"acme/app"}, func(p *PR, _ *MergeGate) { p.Checks = nil }, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pr, gate := readyPRFixture(now)
-			pr.ReviewDecision, gate.Reviews = "", nil
-			tc.edit(&pr, &gate)
-			env := workflowEnv{
-				cfg:    Config{Merge: MergeConfig{SelfMergeRepos: tc.repos}},
-				viewPR: func(context.Context, string) (PR, error) { return pr, nil },
-				viewPRGate: func(context.Context, PR, time.Time) (MergeGate, bool, error) {
-					return gate, true, nil
-				},
-			}
-			step := WorkflowStep{Name: "w", WaitKind: wfWaitPRReady, PRURL: pr.URL}
-			done, failed, why, _, _ := evaluateWaitStep(context.Background(), env, step, wfStepState{}, now)
-			if done != tc.ready || failed != "" {
-				t.Fatalf("done=%v failed=%q why=%q, want ready %v", done, failed, why, tc.ready)
-			}
-		})
-	}
-}

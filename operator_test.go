@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -347,35 +346,10 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		}
 	})
 
-	t.Run("workflow approve and tapAnswerForCard accept every operator alias", func(t *testing.T) {
+	t.Run("tapAnswerForCard accepts every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
 		cfg.Gates.Mode = gateModeStrict
-		for _, by := range operators {
-			f := newWFFixture(t, Bead{ID: "task-wf", Status: StatusInProgress, Labels: []string{"autonomy:2"}})
-			f.cfg = cfg
-			f.exec.cfg = cfg
-			spec := WorkflowSpec{
-				Version: workflowSchemaVersion,
-				Bead:    "task-wf",
-				Steps: []WorkflowStep{
-					{Name: "approve", Kind: wfStepApproval, Class: 4, Question: "Proceed?"},
-					{Name: "merge", Kind: wfStepPlan, Class: 4, Plan: &Step{Op: "github.pr.merge", Target: "github:acme/app#42", Args: map[string]string{"method": "squash"}, Pre: map[string]string{"head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}},
-				},
-			}
-			st, err := startWorkflow(context.Background(), f.env(), spec)
-			if err != nil || st.Status != wfStatusWaiting {
-				t.Fatalf("startWorkflow(%q): status=%s err=%v", by, st.Status, err)
-			}
-			if _, err := approveWorkflow(context.Background(), f.env(), st.ID, 1, "coordinator", approvalTTL); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "--by alice") {
-				t.Fatalf("coordinator workflow approve err = %v", err)
-			}
-			st, err = approveWorkflow(context.Background(), f.env(), st.ID, 1, by, approvalTTL)
-			if err != nil || st.Status != wfStatusCompleted {
-				t.Fatalf("approveWorkflow(--by %q): status=%s why=%q err=%v", by, st.Status, st.Why, err)
-			}
-		}
-
 		// tapAnswerForCard accepts operator aliases and rejects coordinator spoofing.
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		_ = appendJournal(journalRecord{
@@ -435,7 +409,7 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 		}
 	})
 
-	t.Run("review reset, rollout dispatch, and council start/cancel accept every operator alias", func(t *testing.T) {
+	t.Run("review reset and rollout dispatch accept every operator alias", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Operator = "alice"
 		// Strict gates keep the C7 prod dispatch operator-only here; fast
@@ -482,24 +456,6 @@ func TestOperatorAuthorizationAcrossSubsystems(t *testing.T) {
 			}
 		}
 
-		// Council start and cancel bypass enforce for every operator alias.
-		for _, by := range operators {
-			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-			ccfg := testCouncilConfig()
-			ccfg.Operator = "alice"
-			f := newFakeCouncilEnv(Bead{ID: "task-c", Status: StatusOpen, Title: "Plan", Labels: []string{"autonomy:2"}})
-			env := f.env()
-			env.cfg = ccfg
-			env.enforce = func(b Bead, action, who string) (string, error) {
-				return ccfg.enforce(b, action, who)
-			}
-			if _, err := startCouncil(ccfg, env, "task-c", CouncilStartOpts{Panel: "default", By: by}); err != nil {
-				t.Fatalf("startCouncil(--by %q): %v", by, err)
-			}
-			if _, err := cancelCouncil(env, "task-c", by); err != nil {
-				t.Fatalf("cancelCouncil(--by %q): %v", by, err)
-			}
-		}
 	})
 }
 

@@ -869,6 +869,9 @@ func openDirectCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 			return "", err
 		}
 	}
+	if err := writeBakedSkills(); err != nil {
+		return "", err
+	}
 	opened, err := h.WorkspaceCreate(home, toolName, true)
 	if err != nil {
 		return "", err
@@ -1192,6 +1195,9 @@ func startHerdrLayer2(cfg Config, h Herdr, kind string, focus bool) (string, err
 			return "", err
 		}
 	}
+	if err := writeBakedSkills(); err != nil {
+		return "", err
+	}
 	if kind == "claude" && cfg.claudeLayer2() {
 		// A Claude Code session in the workers workspace that resumes its
 		// recorded session (coordinator_claude.go).
@@ -1298,6 +1304,9 @@ func openDesk(cfg Config, h Herdr, kind string, byName map[string]Agent) (string
 		if err := os.WriteFile(filepath.Join(dir, f), []byte(deskGuide(cfg)), 0o644); err != nil {
 			return "", err
 		}
+	}
+	if err := writeBakedSkills(); err != nil {
+		return "", err
 	}
 	args := cfg.deskArgs(kind)
 	if kind == "pi" {

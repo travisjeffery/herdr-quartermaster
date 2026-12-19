@@ -49,8 +49,6 @@ const (
 	journalWatch = "watch"
 	// journalCard is a structured question card or milestone (cards.go).
 	journalCard = "card"
-	// journalWorkflow is a durable rollout workflow transition (workflow.go).
-	journalWorkflow = "workflow"
 	// journalJob is a durable async coordinator job event (job.go).
 	journalJob = "job"
 	// journalStallRetry is a bounded ticker auto-retry or escalation after a
@@ -64,8 +62,6 @@ const (
 	journalCIRerun = "ci_rerun"
 	// journalReview is an implementer-reviewer ping-pong request, verdict, or escalation (reviewloop.go).
 	journalReview = "review"
-	// journalCouncil is a multi-model planning council lifecycle event (council.go).
-	journalCouncil = "council"
 	// journalSchedule is a standing scheduled mission evaluation event (schedule.go).
 	journalSchedule = "schedule"
 	// journalDistill is a closed-loop post-mortem distillation approval, apply, or dismissal event (distill.go).

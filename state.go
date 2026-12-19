@@ -300,8 +300,6 @@ const (
 	EventReviewNeeded    EventKind = "review_needed"
 	EventReviewFeedback  EventKind = "review_feedback"
 	EventReviewPassed    EventKind = "review_passed"
-	EventCouncilDone     EventKind = "council_done"
-	EventCouncilFailed   EventKind = "council_failed"
 	EventScheduleCreated EventKind = "schedule_created"
 	EventScheduleDue     EventKind = "schedule_due"
 	EventVerifierDown    EventKind = "verify_unavailable"

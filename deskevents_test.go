@@ -445,7 +445,7 @@ func TestRouteDeskEventsAlertsIncludingArchived(t *testing.T) {
 	inboxFixture(t, Event{Bead: "pr-1", Kind: EventBreaker, Summary: "old breaker", At: now.Add(-48 * time.Hour)})
 	inboxFixture(t, Event{Bead: "gone-1", Kind: EventBreaker, Summary: "closed bead", At: now.Add(-time.Minute)})
 	// Routine churn never reaches the desk, archived or not.
-	for i, kind := range []EventKind{EventMerged, "closed", EventReadyForReview, EventReviewBump, EventOrphanFinish, EventReviewPassed, EventUnblocked, EventFailing, EventReady, EventFinished, EventAgentGone, EventReviewNeeded, EventReviewFeedback, EventCouncilDone, EventLikelyStale, EventAutoClosed, EventScheduleDue, EventNeedsYou} {
+	for i, kind := range []EventKind{EventMerged, "closed", EventReadyForReview, EventReviewBump, EventOrphanFinish, EventReviewPassed, EventUnblocked, EventFailing, EventReady, EventFinished, EventAgentGone, EventReviewNeeded, EventReviewFeedback, EventLikelyStale, EventAutoClosed, EventScheduleDue, EventNeedsYou} {
 		inboxFixture(t, Event{Bead: "pr-1", Kind: kind, At: now.Add(-time.Duration(10+i) * time.Second)})
 	}
 	pending, _ := readInbox()
