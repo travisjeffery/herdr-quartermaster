@@ -14,7 +14,7 @@ import (
 // surfaces in notes_tail alongside the full notes field.
 const showNotesTailLines = 5
 
-// showOutput is the JSON shape emitted by `quartermaster show <bead> --json`.
+// showOutput is the JSON shape emitted by `quartermaster show <task> --json`.
 // Core field names match `bd show --json` (`id`, `title`, `status`, `notes`,
 // and metadata); `notes_tail` provides the last few non-empty note lines for
 // compact verification reads.
@@ -43,9 +43,9 @@ type memoryOutput struct {
 	Value string `json:"value"`
 }
 
-func showCmd(show func(string) (Bead, error), pos []string, asJSON bool, out io.Writer) error {
+func showCmd(show func(string) (Task, error), pos []string, asJSON bool, out io.Writer) error {
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
-		return errors.New("usage: quartermaster show <bead> [--json]")
+		return errors.New("usage: quartermaster show <task> [--json]")
 	}
 	b, err := show(pos[0])
 	if err != nil {
@@ -60,7 +60,7 @@ func showCmd(show func(string) (Bead, error), pos []string, asJSON bool, out io.
 		_, err = fmt.Fprintf(out, "%s\n", data)
 		return err
 	}
-	_, err = io.WriteString(out, formatBeadShow(b))
+	_, err = io.WriteString(out, formatTaskShow(b))
 	return err
 }
 
@@ -91,7 +91,7 @@ func memoryCmd(recall func(string) (string, error), pos []string, asJSON bool, o
 	return err
 }
 
-func buildShowOutput(b Bead) showOutput {
+func buildShowOutput(b Task) showOutput {
 	lines := noteLines(b.Notes)
 	var tail []string
 	if len(lines) > 0 {
@@ -127,7 +127,7 @@ func nonEmptyDeps(deps []Dependency) []Dependency {
 	return out
 }
 
-func formatBeadShow(b Bead) string {
+func formatTaskShow(b Task) string {
 	var s strings.Builder
 	head := []string{b.ID, b.Status, fmt.Sprintf("P%d", b.Priority)}
 	if b.Type != "" {
@@ -193,6 +193,6 @@ func init() {
 		if err != nil {
 			return err
 		}
-		return showCmd(cfg.readBeads().Show, pos, *g.jsonFlag, os.Stdout)
+		return showCmd(cfg.readTasks().Show, pos, *g.jsonFlag, os.Stdout)
 	}})
 }

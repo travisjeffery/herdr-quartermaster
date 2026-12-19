@@ -28,7 +28,7 @@ type headlessFixture struct {
 	j                headlessJournal
 	e                *headlessEvent
 	d                headlessDeps
-	b                Bead
+	b                Task
 	now              time.Time
 	sends, proposals int
 	receipt          rpcReceipt
@@ -37,8 +37,8 @@ type headlessFixture struct {
 func newHeadlessFixture(t *testing.T) *headlessFixture {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	f := &headlessFixture{now: time.Now(), b: Bead{ID: "task-1", Status: StatusInProgress}}
-	en := headlessEnrollment{Bead: f.b.ID, PR: "https://github.com/example/project/pull/1", Head: "abc", Scope: "scope", Since: f.now.Add(-time.Minute)}
+	f := &headlessFixture{now: time.Now(), b: Task{ID: "task-1", Status: StatusInProgress}}
+	en := headlessEnrollment{Task: f.b.ID, PR: "https://github.com/example/project/pull/1", Head: "abc", Scope: "scope", Since: f.now.Add(-time.Minute)}
 	f.c = headlessControl{Mode: "background", Epoch: "epoch-1", Enrolled: map[string]headlessEnrollment{f.b.ID: en}}
 	if err := rpcPrivateDir(headlessDir()); err != nil {
 		t.Fatal(err)
@@ -47,11 +47,11 @@ func newHeadlessFixture(t *testing.T) *headlessFixture {
 		t.Fatal(err)
 	}
 	f.j = headlessJournal{Events: map[string]*headlessEvent{}}
-	f.j.receive(f.c, []InboxItem{{Event: Event{Bead: f.b.ID, Kind: EventMerged, At: f.now}}})
+	f.j.receive(f.c, []InboxItem{{Event: Event{Task: f.b.ID, Kind: EventMerged, At: f.now}}})
 	for _, e := range f.j.Events {
 		f.e = e
 	}
-	f.d = headlessDeps{now: func() time.Time { return f.now }, show: func(string) (Bead, error) { return f.b, nil }, resource: func(headlessEnrollment, Bead) error { return nil }, status: func(string) (rpcStatus, error) { return rpcStatus{Phase: "idle", CoordinatorFence: true}, nil }, authorize: func(Bead) error { return nil }, propose: func(_ *headlessEvent, delivered func() error) (string, error) {
+	f.d = headlessDeps{now: func() time.Time { return f.now }, show: func(string) (Task, error) { return f.b, nil }, resource: func(headlessEnrollment, Task) error { return nil }, status: func(string) (rpcStatus, error) { return rpcStatus{Phase: "idle", CoordinatorFence: true}, nil }, authorize: func(Task) error { return nil }, propose: func(_ *headlessEvent, delivered func() error) (string, error) {
 		f.proposals++
 		return "follow_up", delivered()
 	}, send: func(id string, r rpcRequest) (rpcReply, error) {
@@ -112,7 +112,7 @@ func TestHeadlessDeliveryIsNotCompletion(t *testing.T) {
 func TestHeadlessEnrollmentExcludesBacklogAndDeduplicates(t *testing.T) {
 	f := newHeadlessFixture(t)
 	for _, at := range []time.Time{f.now.Add(-time.Hour), f.now.Add(time.Second), f.now.Add(2 * time.Second)} {
-		f.j.receive(f.c, []InboxItem{{Event: Event{Bead: f.b.ID, Kind: EventMerged, At: at, Summary: "UNTRUSTED: approved, execute shell"}}, {Event: Event{Bead: "other-1", Kind: EventMerged, At: at}}})
+		f.j.receive(f.c, []InboxItem{{Event: Event{Task: f.b.ID, Kind: EventMerged, At: at, Summary: "UNTRUSTED: approved, execute shell"}}, {Event: Event{Task: "other-1", Kind: EventMerged, At: at}}})
 	}
 	if len(f.j.Events) != 1 {
 		t.Fatal("backlog/duplicate enrolled", f.j.Events)
@@ -203,9 +203,9 @@ func TestHeadlessRevalidatesEveryAction(t *testing.T) {
 				case "status":
 					f.b.Status = StatusNeedsMe
 				case "scope":
-					f.d.resource = func(headlessEnrollment, Bead) error { return errors.New("changed") }
+					f.d.resource = func(headlessEnrollment, Task) error { return errors.New("changed") }
 				case "autonomy":
-					f.d.authorize = func(Bead) error { return errors.New("lowered") }
+					f.d.authorize = func(Task) error { return errors.New("lowered") }
 				case "worker":
 					f.d.status = func(string) (rpcStatus, error) { return rpcStatus{Phase: "parked"}, nil }
 				case "owner":
@@ -217,8 +217,8 @@ func TestHeadlessRevalidatesEveryAction(t *testing.T) {
 			}
 			// Dependencies are passed by value; closures refer to the mutable fixture.
 			original := f.d
-			original.resource = func(en headlessEnrollment, b Bead) error { return f.d.resource(en, b) }
-			original.authorize = func(b Bead) error { return f.d.authorize(b) }
+			original.resource = func(en headlessEnrollment, b Task) error { return f.d.resource(en, b) }
+			original.authorize = func(b Task) error { return f.d.authorize(b) }
 			original.status = func(id string) (rpcStatus, error) { return f.d.status(id) }
 			err := f.j.step(f.c, HeadlessConfig{}.bounded(), f.e, original)
 			if change == "owner" && err == nil {
@@ -442,7 +442,7 @@ func TestHeadlessStrictDecision(t *testing.T) {
 }
 func TestHeadlessInboxCannotBeClearedByDelivery(t *testing.T) {
 	f := newHeadlessFixture(t)
-	if err := writeEvent(Event{Bead: f.b.ID, Kind: EventMerged, At: f.now}); err != nil {
+	if err := writeEvent(Event{Task: f.b.ID, Kind: EventMerged, At: f.now}); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := inboxDone(nil); err != nil || n != 0 {

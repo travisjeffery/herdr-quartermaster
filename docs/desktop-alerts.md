@@ -2,7 +2,7 @@
 
 The ticker sends local desktop notifications (`notify-send`) for both:
 
-1. **Current blockers:** `needs_me` beads, `blocked` beads, and workers waiting
+1. **Current blockers:** `needs_me` tasks, `blocked` tasks, and workers waiting
    at an approval/question prompt, including native pi RPC workers.
 2. **Event-driven PR milestones:**
    - **PR merged** (`pr_merged`)
@@ -32,9 +32,9 @@ enabled = true             # master switch for ticker notify-send alerts
 pr_merged = true           # notify when a tracked PR merges
 pr_green = true            # notify when an open non-draft PR is green & awaiting review
 pr_ready = true            # notify when an open PR is ready to merge
-needs_me = true            # notify when a bead enters needs_me or a worker hits an approval prompt
-blocked = true             # notify when a bead enters blocked status
-needs_me_summary = true    # include bead ID + concise 1-line sanitized question/reason on needs_me
+needs_me = true            # notify when a task enters needs_me or a worker hits an approval prompt
+blocked = true             # notify when a task enters blocked status
+needs_me_summary = true    # include task ID + concise 1-line sanitized question/reason on needs_me
 cooldown_seconds = 60      # minimum interval between desktop notifications (coalesces bursts; 0 disables)
 ```
 
@@ -70,7 +70,7 @@ atomic rename and file/directory fsync. The journal is independent of
 journal fails closed with an error in the ticker log rather than silently
 starting over. Missing worker status does not reset a previously observed
 worker blocker; confirmed state changes end the episode. If all agent discovery
-fails but the task-store read succeeds, bead-level blockers and safe retries still
+fails but the task-store read succeeds, task-level blockers and safe retries still
 reconcile; ordinary transitions are skipped and the discovery error remains
 visible. If the task store itself is unreadable, reconciliation waits rather than
 inventing task state.
@@ -104,7 +104,7 @@ must find the notifier and reach the desktop user session. It has a three-second
 timeout, passes `--` before title and body, uses no shell evaluation, and has
 no Slack/email fallback.
 
-- **`needs_me` alerts** include the bead ID and a concise, single-line sanitized
+- **`needs_me` alerts** include the task ID and a concise, single-line sanitized
   summary of the live question or `RUN:` reason. Complete values are sanitized
   before truncation: tap URLs (`/tap/...`, `/tap-links/...`, `/inbox/...`,
   tailnet addresses and `.ts.net` links), generic URLs, signed tokens, bearer
@@ -115,7 +115,7 @@ no Slack/email fallback.
 - **`blocked` and `worker_blocked` alerts** keep fixed generic wording: commands
   awaiting approval, subprocess output, and transcripts never appear on the
   desktop.
-- **PR milestone alerts** show the bead ID, `owner/repo#N`, milestone status,
+- **PR milestone alerts** show the task ID, `owner/repo#N`, milestone status,
   and (for merged/green PRs) a sanitized short PR title.
 
 The ticker log records failed/unknown outcomes and storage errors with the

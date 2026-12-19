@@ -14,9 +14,9 @@ import (
 
 func desktopThreads() []Thread {
 	return []Thread{
-		{Bead: Bead{ID: "task-one", Status: StatusNeedsMe, Title: "private title", Notes: "private question"}},
-		{Bead: Bead{ID: "task-two", Status: StatusBlocked}},
-		{Bead: Bead{ID: "task-three", Status: StatusInProgress}, Agent: &Agent{Backend: rpcBackend, Status: "blocked"}},
+		{Task: Task{ID: "task-one", Status: StatusNeedsMe, Title: "private title", Notes: "private question"}},
+		{Task: Task{ID: "task-two", Status: StatusBlocked}},
+		{Task: Task{ID: "task-three", Status: StatusInProgress}, Agent: &Agent{Backend: rpcBackend, Status: "blocked"}},
 	}
 }
 
@@ -155,9 +155,9 @@ func TestDesktopCurrentEpisodesNotBacklog(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Now()
 	for i := 0; i < 100; i++ {
-		ev := Event{Bead: "old-task", Kind: EventNeedsYou, At: now.Add(-time.Duration(i+1) * time.Hour)}
+		ev := Event{Task: "old-task", Kind: EventNeedsYou, At: now.Add(-time.Duration(i+1) * time.Hour)}
 		ev.Clears = defaultInboxCondition(ev)
-		name := fmt.Sprintf("%d-%s-%s.json", ev.At.UnixNano(), agentName(ev.Bead), ev.Kind)
+		name := fmt.Sprintf("%d-%s-%s.json", ev.At.UnixNano(), agentName(ev.Task), ev.Kind)
 		if err := writeTestJSON(filepath.Join(inboxDir(), name), ev); err != nil {
 			t.Fatal(err)
 		}
@@ -212,10 +212,10 @@ func TestDesktopCurrentEpisodesNotBacklog(t *testing.T) {
 func TestDesktopParkingAndCorruptionFailClosed(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	th := desktopThreads()[2]
-	if err := os.MkdirAll(rpcDir(th.Bead.ID), 0700); err != nil {
+	if err := os.MkdirAll(rpcDir(th.Task.ID), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(rpcParkPath(th.Bead.ID), []byte("parked"), 0600); err != nil {
+	if err := os.WriteFile(rpcParkPath(th.Task.ID), []byte("parked"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -226,7 +226,7 @@ func TestDesktopParkingAndCorruptionFailClosed(t *testing.T) {
 	if calls != 0 {
 		t.Fatal("migration parking treated as an approval")
 	}
-	if !rpcParked(th.Bead.ID) {
+	if !rpcParked(th.Task.ID) {
 		t.Fatal("notification changed parking")
 	}
 	for _, broken := range []string{"broken", "null", "{}", `{"version":1,"items":null}`, `{"version":2,"items":{}}`} {

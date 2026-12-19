@@ -1034,15 +1034,15 @@ func parseGates(out []byte, alias map[string]string, now time.Time) (map[string]
 	return gates, nil
 }
 
-// prForBead picks the PR a bead is being delivered through, from the PRs on its
+// prForTask picks the PR a task is being delivered through, from the PRs on its
 // own branch and the PRs its notes link to, and returns the merged ones among
-// them. A bead worked on a branch named for its Linear key (tj/eng-1102-…) is
-// found through its notes, but a noted PR that owner gives to another bead is
-// that bead's. An open PR wins, own branch first, then the latest noted; with
-// none open, the last to merge, so a bead with several PRs settles on one pick
+// them. A task worked on a branch named for its Linear key (tj/eng-1102-…) is
+// found through its notes, but a noted PR that owner gives to another task is
+// that task's. An open PR wins, own branch first, then the latest noted; with
+// none open, the last to merge, so a task with several PRs settles on one pick
 // instead of flipping between them and is only told to close once none is
 // open.
-func prForBead(b Bead, branchPrefix string, mine []PR, byURL map[string]PR, owner func(PR) string) (PR, []PR, bool) {
+func prForTask(b Task, branchPrefix string, mine []PR, byURL map[string]PR, owner func(PR) string) (PR, []PR, bool) {
 	var cands []PR
 	seen := map[string]bool{}
 	add := func(pr PR) {
@@ -1052,7 +1052,7 @@ func prForBead(b Bead, branchPrefix string, mine []PR, byURL map[string]PR, owne
 		}
 	}
 	for _, pr := range mine {
-		if onBeadBranch(branchPrefix, pr.Head, b) {
+		if onTaskBranch(branchPrefix, pr.Head, b) {
 			add(pr)
 		}
 	}
@@ -1076,7 +1076,7 @@ func prForBead(b Bead, branchPrefix string, mine []PR, byURL map[string]PR, owne
 	return *s.PR, s.Merged, true
 }
 
-// prRank reports whether a outranks b as a bead's PR: open beats merged beats
+// prRank reports whether a outranks b as a task's PR: open beats merged beats
 // closed, and between merged PRs the later merge wins. Ties keep b, the
 // earlier candidate.
 func prRank(a, b PR) bool {

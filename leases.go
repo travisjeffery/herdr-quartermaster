@@ -19,9 +19,9 @@ import (
 )
 
 // Leases are step-scoped holds on a shared resource ("iac:example-stack"),
-// taken by a worker for its bead before a step that must not run twice at
+// taken by a worker for its task before a step that must not run twice at
 // once, and given back after it. They are advisory, like the autonomy dial:
-// nothing refuses a step for want of a lease, and the bead-lifetime
+// nothing refuses a step for want of a lease, and the task-lifetime
 // lock:<name> label (resourcelock.go) stays what dispatch checks.
 //
 // Each resource has one directory, leases/<sha256(resource)>/, holding:
@@ -34,7 +34,7 @@ import (
 // The fencing token only rises, across release, expiry and re-acquire, so
 // a step that records the token it acted under shows a stale holder after
 // the fact. The ticker is the only driver of time: a tick hook expires a
-// lease at its TTL, releases it early when its holder's bead closes or its
+// lease at its TTL, releases it early when its holder's task closes or its
 // worker, once seen, has been gone past a grace period, and wakes the
 // workers waiting on it (a watch of kind lease) in the same pass.
 
@@ -49,8 +49,8 @@ const (
 const (
 	leaseEndReleased      = "released"       // its holder gave it back
 	leaseEndTTL           = "ttl"            // its TTL passed
-	leaseEndHolderClosed  = "holder_closed"  // its holder's bead closed
-	leaseEndHolderMissing = "holder_missing" // its holder's bead does not exist
+	leaseEndHolderClosed  = "holder_closed"  // its holder's task closed
+	leaseEndHolderMissing = "holder_missing" // its holder's task does not exist
 	leaseEndHolderGone    = "holder_gone"    // its holder's worker, once seen, was gone past the grace period
 )
 
@@ -68,7 +68,7 @@ var leaseResourceRE = regexp.MustCompile(`^[a-z][a-z0-9_.:/-]{0,95}$`)
 
 // leaseHolder is who holds a lease.
 type leaseHolder struct {
-	Bead string `json:"bead"`
+	Task string `json:"bead"` // compat: phase B (#434)
 }
 
 // leaseRecord is a lease as stored in lease.json and returned.
@@ -133,7 +133,7 @@ type leaseResult struct {
 type leaseAcquireRequest struct {
 	V          int    `json:"v"`
 	Resource   string `json:"resource"`
-	Bead       string `json:"bead"`
+	Task       string `json:"bead"` // compat: phase B (#434)
 	TTLSeconds int64  `json:"ttl_seconds"`
 	Purpose    string `json:"purpose,omitempty"`
 	Key        string `json:"key,omitempty"`
@@ -329,7 +329,7 @@ func emitLeaseEvent(e leaseEvent, text string) {
 	data, _ := json.Marshal(map[string]any{"resource": e.Resource, "fencing": e.Fencing, "reason": e.Reason, "expires_at": e.ExpiresAt})
 	_, _ = qmpEmit(qmpEvent{
 		Kind: leaseQMPKind(e.Event), At: e.At, Audience: []string{"coordinator"},
-		Subject: qmpSubject{Bead: e.Holder, Lease: e.Lease},
+		Subject: qmpSubject{Task: e.Holder, Lease: e.Lease},
 		Data:    data,
 		Text:    text,
 	})
@@ -343,7 +343,7 @@ func endLeaseLocked(dir string, l *leaseRecord, state, reason string, by *qmpAct
 	if err := writeLeaseFor(l.Resource, dir, *l); err != nil {
 		return leaseEvent{}, err
 	}
-	e := leaseEvent{At: now, Event: state, Lease: l.ID, Resource: l.Resource, Holder: l.Holder.Bead, Fencing: l.Fencing, Reason: reason, By: by}
+	e := leaseEvent{At: now, Event: state, Lease: l.ID, Resource: l.Resource, Holder: l.Holder.Task, Fencing: l.Fencing, Reason: reason, By: by}
 	return e, appendLeaseEventFor(l.Resource, dir, e)
 }
 
@@ -357,10 +357,10 @@ func leaseHeldError(l leaseRecord) *qmpError {
 		details["purpose"] = l.Purpose
 	}
 	return qmpErr(qmpLeaseHeld, details, "%s is held by %s until %s (%s); wait with --wait, or stop",
-		l.Resource, l.Holder.Bead, l.ExpiresAt.UTC().Format(time.RFC3339), l.ID)
+		l.Resource, l.Holder.Task, l.ExpiresAt.UTC().Format(time.RFC3339), l.ID)
 }
 
-// acquireLease takes req.Resource for req.Bead, or returns lease_held
+// acquireLease takes req.Resource for req.Task, or returns lease_held
 // naming the holder and its expiry. A holder asking again gets its lease
 // back unchanged (already_held); renew extends it. A held lease past its
 // expiry is marked expired and taken. With a key it runs once per key.
@@ -374,7 +374,7 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 	if err := checkLeaseResource(req.Resource); err != nil {
 		return leaseResult{}, err
 	}
-	if err := checkCoordBead("bead", req.Bead); err != nil {
+	if err := checkCoordTask(compatTaskKey, req.Task); err != nil {
 		return leaseResult{}, err
 	}
 	if req.TTLSeconds == 0 {
@@ -408,7 +408,7 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 			}
 			if cur != nil && cur.State == leaseHeld {
 				if cur.heldAt(now) {
-					if cur.Holder.Bead == req.Bead {
+					if cur.Holder.Task == req.Task {
 						res = leaseResult{leaseRecord: *cur, Outcome: "already_held"}
 						return nil
 					}
@@ -429,11 +429,11 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 				fence = max(fence, cur.Fencing)
 			}
 			l := leaseRecord{
-				V: qmpVersion, ID: id, Resource: req.Resource, Holder: leaseHolder{Bead: req.Bead},
+				V: qmpVersion, ID: id, Resource: req.Resource, Holder: leaseHolder{Task: req.Task},
 				Purpose: req.Purpose, Fencing: fence + 1, State: leaseHeld, TTLSeconds: req.TTLSeconds,
 				AcquiredAt: now, ExpiresAt: now.Add(ttl), By: by,
 			}
-			if leaseByHolder(by, req.Bead) {
+			if leaseByHolder(by, req.Task) {
 				seen := now
 				l.HolderSeenAt = &seen
 			}
@@ -446,7 +446,7 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 				return err
 			}
 			exp := l.ExpiresAt
-			e := leaseEvent{At: now, Event: "acquired", Lease: l.ID, Resource: l.Resource, Holder: l.Holder.Bead, Fencing: l.Fencing, ExpiresAt: &exp, By: by}
+			e := leaseEvent{At: now, Event: "acquired", Lease: l.ID, Resource: l.Resource, Holder: l.Holder.Task, Fencing: l.Fencing, ExpiresAt: &exp, By: by}
 			if err := appendLeaseEventFor(req.Resource, dir, e); err != nil {
 				return err
 			}
@@ -467,8 +467,8 @@ func acquireLease(req leaseAcquireRequest, by *qmpActor, now time.Time) (leaseRe
 }
 
 // leaseByHolder reports an actor that is the holder's own worker.
-func leaseByHolder(by *qmpActor, bead string) bool {
-	return by != nil && by.Kind == qmpKindWorker && by.Bead == bead
+func leaseByHolder(by *qmpActor, task string) bool {
+	return by != nil && by.Kind == qmpKindWorker && by.Task == task
 }
 
 // leaseNow is l as it stands now: a keyed repeat returns the lease its key
@@ -566,18 +566,18 @@ func leaseNotFound(id string) *qmpError {
 	return qmpErr(qmpNotFound, map[string]any{"lease": id}, "no lease %s; `quartermaster lease show <resource>` shows a resource's lease", id)
 }
 
-func leaseNotYours(l leaseRecord, bead string) *qmpError {
+func leaseNotYours(l leaseRecord, task string) *qmpError {
 	return qmpErr(qmpNotAuthorized, map[string]any{"lease": l.ID, "resource": l.Resource, "holder": l.Holder},
-		"%s on %s is held by %s, not %s; only its holder renews or releases it", l.ID, l.Resource, l.Holder.Bead, bead)
+		"%s on %s is held by %s, not %s; only its holder renews or releases it", l.ID, l.Resource, l.Holder.Task, task)
 }
 
-// releaseLease gives back lease id held by bead. Releasing a lease that
+// releaseLease gives back lease id held by task. Releasing a lease that
 // already ended changes nothing and says so.
-func releaseLease(id, bead string, by *qmpActor, now time.Time) (leaseResult, error) {
+func releaseLease(id, task string, by *qmpActor, now time.Time) (leaseResult, error) {
 	if err := checkLeaseID(id); err != nil {
 		return leaseResult{}, err
 	}
-	if err := checkCoordBead("bead", bead); err != nil {
+	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return leaseResult{}, err
 	}
 	if now.IsZero() {
@@ -606,14 +606,14 @@ func releaseLease(id, bead string, by *qmpActor, now time.Time) (leaseResult, er
 		}
 		if cur == nil || cur.ID != id {
 			// It ended and the resource moved on.
-			if found.Last != nil && found.Last.Holder != bead {
-				return qmpErr(qmpNotAuthorized, map[string]any{"lease": id, "holder": leaseHolder{Bead: found.Last.Holder}},
-					"%s was held by %s, not %s", id, found.Last.Holder, bead)
+			if found.Last != nil && found.Last.Holder != task {
+				return qmpErr(qmpNotAuthorized, map[string]any{"lease": id, "holder": leaseHolder{Task: found.Last.Holder}},
+					"%s was held by %s, not %s", id, found.Last.Holder, task)
 			}
 			res = leaseResult{Outcome: "already_ended"}
 			res.V, res.ID, res.State = qmpVersion, id, leaseReleased
 			if found.Last != nil {
-				res.Resource, res.Holder, res.Fencing = found.Last.Resource, leaseHolder{Bead: found.Last.Holder}, found.Last.Fencing
+				res.Resource, res.Holder, res.Fencing = found.Last.Resource, leaseHolder{Task: found.Last.Holder}, found.Last.Fencing
 				if found.Last.Event == leaseExpired {
 					res.State, res.EndReason = leaseExpired, found.Last.Reason
 				} else if found.Last.Event == leaseReleased {
@@ -622,8 +622,8 @@ func releaseLease(id, bead string, by *qmpActor, now time.Time) (leaseResult, er
 			}
 			return nil
 		}
-		if cur.Holder.Bead != bead {
-			return leaseNotYours(*cur, bead)
+		if cur.Holder.Task != task {
+			return leaseNotYours(*cur, task)
 		}
 		if cur.State != leaseHeld {
 			res = leaseResult{leaseRecord: *cur, Outcome: "already_ended"}
@@ -643,14 +643,14 @@ func releaseLease(id, bead string, by *qmpActor, now time.Time) (leaseResult, er
 	return res, err
 }
 
-// renewLease extends lease id, held by bead, to now+ttl (its own TTL when
+// renewLease extends lease id, held by task, to now+ttl (its own TTL when
 // ttl is 0). A lease past its expiry is not renewed: it is marked expired
 // and the holder acquires the resource again, under a new fencing token.
-func renewLease(id, bead string, ttl time.Duration, by *qmpActor, now time.Time) (leaseResult, error) {
+func renewLease(id, task string, ttl time.Duration, by *qmpActor, now time.Time) (leaseResult, error) {
 	if err := checkLeaseID(id); err != nil {
 		return leaseResult{}, err
 	}
-	if err := checkCoordBead("bead", bead); err != nil {
+	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return leaseResult{}, err
 	}
 	if ttl != 0 {
@@ -689,8 +689,8 @@ func renewLease(id, bead string, ttl time.Duration, by *qmpActor, now time.Time)
 			}
 			return qmpErr(qmpNotFound, details, "%s has ended; acquire the resource again", id)
 		}
-		if cur.Holder.Bead != bead {
-			return leaseNotYours(*cur, bead)
+		if cur.Holder.Task != task {
+			return leaseNotYours(*cur, task)
 		}
 		if cur.State == leaseHeld && !cur.heldAt(now) {
 			sys := qmpSystemActor("lease.ttl")
@@ -713,14 +713,14 @@ func renewLease(id, bead string, ttl time.Duration, by *qmpActor, now time.Time)
 		}
 		renewed := now
 		cur.ExpiresAt, cur.RenewedAt, cur.TTLSeconds, cur.HolderMissingSince = now.Add(d), &renewed, int64(d/time.Second), nil
-		if cur.HolderSeenAt == nil && leaseByHolder(by, bead) {
+		if cur.HolderSeenAt == nil && leaseByHolder(by, task) {
 			cur.HolderSeenAt = &renewed
 		}
 		if err := writeLeaseFor(cur.Resource, found.Dir, *cur); err != nil {
 			return err
 		}
 		exp := cur.ExpiresAt
-		e := leaseEvent{At: now, Event: "renewed", Lease: cur.ID, Resource: cur.Resource, Holder: cur.Holder.Bead, Fencing: cur.Fencing, ExpiresAt: &exp, By: by}
+		e := leaseEvent{At: now, Event: "renewed", Lease: cur.ID, Resource: cur.Resource, Holder: cur.Holder.Task, Fencing: cur.Fencing, ExpiresAt: &exp, By: by}
 		if err := appendLeaseEventFor(cur.Resource, found.Dir, e); err != nil {
 			return err
 		}
@@ -822,7 +822,7 @@ func leaseTickHook(t Ticker, p tickPass) error {
 		outcomes, werr := runWatchesPassOf(t.cfg, env, p.Threads, p.Agents, watchFilter{Kinds: []WatchKind{WatchKindLease}}, false)
 		for _, o := range outcomes {
 			if o.Action == "triggered" {
-				t.log.Printf("watch %s (%s) triggered: %s", o.Watch.ID, o.Watch.Bead, o.Watch.Evidence)
+				t.log.Printf("watch %s (%s) triggered: %s", o.Watch.ID, o.Watch.Task, o.Watch.Evidence)
 			}
 		}
 		err = errors.Join(err, werr)
@@ -851,24 +851,24 @@ func (t Ticker) leaseWatchEnv(now time.Time) WatchEnv {
 const (
 	holderPresent = "present" // its worker is running
 	holderAbsent  = "absent"  // no worker, and every local agent was listed
-	holderClosed  = "closed"  // its bead is closed
-	holderMissing = "missing" // its bead does not exist
+	holderClosed  = "closed"  // its task is closed
+	holderMissing = "missing" // its task does not exist
 	holderUnknown = "unknown" // this pass cannot tell
 )
 
-// leaseHolderState is what pass p knows of bead's liveness. A bead on
+// leaseHolderState is what pass p knows of task's liveness. A task on
 // another host, or owned by the headless coordinator, has no worker this
-// machine lists, so its worker is never judged gone; its bead closing still
+// machine lists, so its worker is never judged gone; its task closing still
 // counts.
-func leaseHolderState(p tickPass, bead string, nonClosed map[string]Bead, threads map[string]Thread, show func(string) (Bead, error)) string {
-	b, ok := nonClosed[bead]
+func leaseHolderState(p tickPass, task string, nonClosed map[string]Task, threads map[string]Thread, show func(string) (Task, error)) string {
+	b, ok := nonClosed[task]
 	if !ok {
 		if show == nil {
 			return holderUnknown
 		}
-		got, err := show(bead)
+		got, err := show(task)
 		switch {
-		case errors.Is(err, errBeadNotFound):
+		case errors.Is(err, errTaskNotFound):
 			return holderMissing
 		case err != nil:
 			return holderUnknown
@@ -877,10 +877,10 @@ func leaseHolderState(p tickPass, bead string, nonClosed map[string]Bead, thread
 		}
 		b = got
 	}
-	if h := beadHost(b); (h != "" && h != localHost) || headlessOwned(bead) {
+	if h := taskHost(b); (h != "" && h != localHost) || headlessOwned(task) {
 		return holderUnknown
 	}
-	if th, ok := threads[bead]; ok {
+	if th, ok := threads[task]; ok {
 		if th.Agent != nil {
 			return holderPresent
 		}
@@ -888,7 +888,7 @@ func leaseHolderState(p tickPass, bead string, nonClosed map[string]Bead, thread
 			return holderUnknown
 		}
 	}
-	if _, ok := p.Agents[agentName(bead)]; ok {
+	if _, ok := p.Agents[agentName(task)]; ok {
 		return holderPresent
 	}
 	if !p.AgentsComplete {
@@ -898,12 +898,12 @@ func leaseHolderState(p tickPass, bead string, nonClosed map[string]Bead, thread
 }
 
 // reapLeases ends every held lease that pass p finds past its expiry
-// (expired), whose holder's bead closed or does not exist, or whose
+// (expired), whose holder's task closed or does not exist, or whose
 // holder's worker, once seen, has been gone for leaseHolderGrace
 // (released), and
 // returns the leases it ended. Each decision is re-checked under the
 // resource's lock against the lease it was made for.
-func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, error) {
+func reapLeases(p tickPass, show func(string) (Task, error)) ([]leaseRecord, error) {
 	var (
 		candidates []leaseRecord
 		errs       []error
@@ -940,13 +940,13 @@ func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, err
 		}
 	}
 	now := p.Now.UTC()
-	nonClosed := make(map[string]Bead, len(p.AllBeads))
-	for _, b := range p.AllBeads {
+	nonClosed := make(map[string]Task, len(p.AllTasks))
+	for _, b := range p.AllTasks {
 		nonClosed[b.ID] = b
 	}
 	threads := make(map[string]Thread, len(p.Threads))
 	for _, th := range p.Threads {
-		threads[th.Bead.ID] = th
+		threads[th.Task.ID] = th
 	}
 	var ended []leaseRecord
 	for i := range candidates {
@@ -959,7 +959,7 @@ func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, err
 		if !now.Before(l.ExpiresAt) {
 			reason = leaseEndTTL
 		} else {
-			holder = leaseHolderState(p, l.Holder.Bead, nonClosed, threads, show)
+			holder = leaseHolderState(p, l.Holder.Task, nonClosed, threads, show)
 			switch holder {
 			case holderClosed:
 				state, reason = leaseReleased, leaseEndHolderClosed
@@ -987,9 +987,9 @@ func reapLeases(p tickPass, show func(string) (Bead, error)) ([]leaseRecord, err
 				ended = append(ended, *cur)
 				return nil
 			}
-			// A worker never seen (the lease was taken for its bead by
+			// A worker never seen (the lease was taken for its task by
 			// someone else, before it started) is not judged gone: its TTL
-			// and its bead closing bound the lease.
+			// and its task closing bound the lease.
 			switch {
 			case holder == holderAbsent && cur.HolderSeenAt != nil && cur.HolderMissingSince == nil:
 				since := now
@@ -1052,14 +1052,14 @@ func evalLeaseWatch(env WatchEnv, w Watch) (watchEvalResult, error) {
 		if l.EndedAt != nil {
 			at = " at " + l.EndedAt.UTC().Format(time.RFC3339)
 		}
-		ev = fmt.Sprintf("%s is free: %s held by %s was %s%s (%s)", p.Resource, l.ID, l.Holder.Bead, l.State, at, l.EndReason)
+		ev = fmt.Sprintf("%s is free: %s held by %s was %s%s (%s)", p.Resource, l.ID, l.Holder.Task, l.State, at, l.EndReason)
 	case !l.heldAt(now):
-		ev = fmt.Sprintf("%s is free: %s held by %s expired at %s", p.Resource, l.ID, l.Holder.Bead, l.ExpiresAt.UTC().Format(time.RFC3339))
-	case l.Holder.Bead == w.Bead:
-		return watchEvalResult{Triggered: true, Evidence: fmt.Sprintf("%s is held by %s itself (%s, fencing %d)", p.Resource, w.Bead, l.ID, l.Fencing)}, nil
+		ev = fmt.Sprintf("%s is free: %s held by %s expired at %s", p.Resource, l.ID, l.Holder.Task, l.ExpiresAt.UTC().Format(time.RFC3339))
+	case l.Holder.Task == w.Task:
+		return watchEvalResult{Triggered: true, Evidence: fmt.Sprintf("%s is held by %s itself (%s, fencing %d)", p.Resource, w.Task, l.ID, l.Fencing)}, nil
 	default:
 		return watchEvalResult{}, nil
 	}
-	ev += fmt.Sprintf("; take it with `quartermaster lease acquire %s --bead %s`", p.Resource, w.Bead)
+	ev += fmt.Sprintf("; take it with `quartermaster lease acquire %s --bead %s`", p.Resource, w.Task)
 	return watchEvalResult{Triggered: true, Evidence: ev}, nil
 }

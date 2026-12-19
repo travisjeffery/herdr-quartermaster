@@ -182,7 +182,7 @@ func coordinatorEventExists(cursor string, at time.Time) bool {
 			}
 			var e Event
 			if rpcLoad(filepath.Join(dir, entry.Name()), &e) == nil && e.At.Equal(at) &&
-				entry.Name() == fmt.Sprintf("%d-%s-%s.json", e.At.UnixNano(), agentName(e.Bead), e.Kind) {
+				entry.Name() == fmt.Sprintf("%d-%s-%s.json", e.At.UnixNano(), agentName(e.Task), e.Kind) {
 				return true
 			}
 		}

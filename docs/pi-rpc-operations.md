@@ -8,8 +8,8 @@ model/provider/permission change or approval-response endpoint.
 ## Steer a running worker
 
 ```sh
-quartermaster rpc steer <bead> <request-id> 'Change direction after this turn.'
-quartermaster rpc receipt <bead> <request-id>
+quartermaster rpc steer <task> <request-id> 'Change direction after this turn.'
+quartermaster rpc receipt <task> <request-id>
 ```
 
 `steer` sends pi's **`steer`** operation. Pi consumes steering after the current
@@ -18,7 +18,7 @@ interrupt a tool already executing. By contrast, `tell` still uses
 `prompt(streamingBehavior=followUp)`: idle work starts immediately; busy work
 waits for the run's pending tools and steering to finish.
 
-Steering requires an in_progress bead and a new capable, healthy **running**
+Steering requires an in_progress task and a new capable, healthy **running**
 supervisor. The supervisor also asks pi for its exact session and streaming,
 non-compacting state before admission. Known idle, parked, stopping, blocked,
 errored, differently owned headless, and legacy supervisors refuse it. No
@@ -48,7 +48,7 @@ no `operation` remain follow-up/prompt receipts. Re-invoking `steer` still passe
 its command-level autonomy/audit gate; use read-only `receipt` to reconcile
 without another budgeted check or attempt note. An `intent` is ambiguous,
 including after client timeout or crash; late responses still update it. Use
-`receipt` for read-only reconciliation after the bead or worker stops.
+`receipt` for read-only reconciliation after the task or worker stops.
 
 Steering uses the same submission lock, headless-ownership fence, parking and
 monotonic stop barrier as follow-ups. `rpc cancel` serializes behind admitted
@@ -85,7 +85,7 @@ or resubmit an old user prompt.
 Requirements:
 
 - Source is a local native-owned reservation, not TUI adoption or cross-harness
-  handoff. Its bead is in_progress or closed, not blocked/needs_me; it is not
+  handoff. Its task is in_progress or closed, not blocked/needs_me; it is not
   parked. Its capable supervisor recorded successful guarded graceful shutdown,
   no error or live child, and its lease is free. A disconnected socket, failed
   supervisor or legacy stop is insufficient.
@@ -94,7 +94,7 @@ Requirements:
   chains; the selected ancestry has no unfinished tool calls. Source input is
   bounded to 64 MiB, with the existing 16 MiB per-record limit. No partial copy
   or model-generated history repair is performed.
-- Destination is a **different, unclaimed open bead** in the same configured
+- Destination is a **different, unclaimed open task** in the same configured
   repository on the local host. It has no reservation, session artifacts,
   checkout or existing task branch. Fork never adopts/reuses an existing branch.
 - The source checkout is the exact registered native worktree/branch, clean
@@ -103,7 +103,7 @@ Requirements:
   Selecting an older conversation entry does **not** rewind Git to that time.
 
 Preparation holds exclusive migration admission and both nonblocking worker
-leases. It rechecks bead status/assignee/identity under those leases and again
+leases. It rechecks task status/assignee/identity under those leases and again
 before publishing intent. Existing current/legacy task branches or a pi control
 endpoint refuse before a reservation is written; expected precondition failures
 do not capture an old destination. The per-worker lease also fences resume (which does not take migration
@@ -119,18 +119,18 @@ third-party extension's approval behavior; review such extensions separately.
 The destination owns a new branch, worktree, physical session file and backend
 reservation. Preparation writes a durable **incomplete intent first**, the seed,
 parking marker and saved session identity next, and publishes `ready: true`
-last. It does not claim the bead, start pi, enroll a coordinator, activate,
+last. It does not claim the task, start pi, enroll a coordinator, activate,
 answer a blocker, or send a brief/user prompt. Source files are unchanged.
 
 ### Explicit continuation
 
-After separately authorizing the new task, claim its bead, then:
+After separately authorizing the new task, claim its task, then:
 
 ```sh
 quartermaster rpc resume <destination>   # exact new session; still parked
 quartermaster rpc status <destination>   # verify identity and parking
 quartermaster rpc activate <destination> # requires in_progress; no prompt
-quartermaster tell <destination> 'Read your bead and work only on this new task.'
+quartermaster tell <destination> 'Read your task and work only on this new task.'
 ```
 
 Resume verifies the seed's immutable prefix and exact identity before launching.
@@ -139,12 +139,12 @@ until activation. Runtime session-fork/switch guards remain unchanged. Source
 and destination can subsequently run independently under their own leases.
 Activation permits normal ticker deliveries, so it is substantive continuation,
 not a harmless live transport test. No source autonomy grant, claim or pending
-queue is transferred; both beads' class-3 fork gates must pass independently.
+queue is transferred; both tasks' class-3 fork gates must pass independently.
 The destination's current configuration/guard baseline applies on launch.
 
 ### Interruption, retention and rollback
 
-The destination bead ID is the fork operation identity. Repeating `fork` refuses
+The destination task ID is the fork operation identity. Repeating `fork` refuses
 any existing artifacts, whether complete or incomplete. **Inspect `fork-status`
 instead of retrying.** A failed checkout creation, interrupted seed write or
 failed final publication leaves an explicit reservation that cannot launch.
@@ -167,7 +167,7 @@ independently authorized cleanup procedure. Do not downgrade to binaries that
 ignore fork metadata while fork reservations remain: old launch paths do not
 understand this new parking/validation contract.
 
-Fork attempts and completion are noted on the destination bead; `fork-status`
+Fork attempts and completion are noted on the destination task; `fork-status`
 reports source session/hash, selected entry, Git HEAD, destination identity,
 seed hash/size and readiness. No session text is put in notes. Metadata and
 sessions are private artifacts, not safe public PR attachments.
@@ -185,7 +185,7 @@ steer/follow-up distinction, cancellation ordering, refusal gates, separate
 ownership, incomplete preparation, corrupted seeds, ancestry/compaction, and
 parked exact-session reopen without replay. The real-pi trial first checks native steer queue/disposition/clear-queue
 responses at idle without ever prompting. It then uses a synthetic source and
-an isolated HOME/XDG/config/Beads environment, opens its destination
+an isolated HOME/XDG/config/Tasks environment, opens its destination
 twice with the normal guard while its parent transcript is absent at the
 recorded path, accepts a retained label pointing off the copied path, and makes
 **no model calls**. It copies no live

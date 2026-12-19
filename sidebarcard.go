@@ -20,17 +20,17 @@ const (
 	sidebarStateMax = 64
 
 	// sidebarStaleReview is how long an open PR waiting in review may sit
-	// without bead updates or recent PR review/check activity before the
+	// without task updates or recent PR review/check activity before the
 	// sidebar adds the conservative "stale?" triage hint.
 	sidebarStaleReview = staleBlocked
 )
 
-// sidebarTitle is the card's first row: a concise bead title plus the PR
+// sidebarTitle is the card's first row: a concise task title plus the PR
 // and repo when known, e.g. "Fix login redirect · web#128".
 func sidebarTitle(t Thread) string {
-	title := shortTitle(t.Bead.Title, sidebarTitleMax)
+	title := shortTitle(t.Task.Title, sidebarTitleMax)
 	if title == "" {
-		title = t.Bead.ID
+		title = t.Task.ID
 	}
 	if suffix := prRepoSuffix(t); suffix != "" {
 		// Reserve the suffix's room before truncating the combined
@@ -43,11 +43,11 @@ func sidebarTitle(t Thread) string {
 }
 
 // prRepoSuffix names the delivering PR as repo#number when the repo is
-// known from the PR URL or the bead's repo label, else plain PR #number.
+// known from the PR URL or the task's repo label, else plain PR #number.
 func prRepoSuffix(t Thread) string {
 	repo := repoFromPRURL(cardPRURL(t))
 	if repo == "" {
-		repo = repoShortName(beadRepoLabel(t.Bead))
+		repo = repoShortName(taskRepoLabel(t.Task))
 	}
 	if pr := displayPR(t); pr != nil && pr.Number > 0 {
 		if repo != "" {
@@ -89,7 +89,7 @@ func repoFromPRURL(raw string) string {
 	return ""
 }
 
-func beadRepoLabel(b Bead) string {
+func taskRepoLabel(b Task) string {
 	for _, l := range b.Labels {
 		if name, ok := strings.CutPrefix(l, repoLabel); ok {
 			return strings.TrimSpace(name)
@@ -231,7 +231,7 @@ func sidebarAge(updatedAt, now time.Time) string {
 }
 
 func sidebarStaleEligible(t Thread, state ThreadState) bool {
-	if t.Bead.HasLabel(LabelStaleRejected) {
+	if t.Task.HasLabel(LabelStaleRejected) {
 		return false
 	}
 	switch state.Kind {
@@ -243,8 +243,8 @@ func sidebarStaleEligible(t Thread, state ThreadState) bool {
 
 // sidebarStale reports whether a thread warrants the conservative "stale?"
 // triage hint on its sidebar card. Active working threads, freshly updated
-// PRs, running checks/workflows, merged/rolling-out threads, queued beads,
-// and beads marked stale-rejected are never flagged.
+// PRs, running checks/workflows, merged/rolling-out threads, queued tasks,
+// and tasks marked stale-rejected are never flagged.
 func sidebarStale(t Thread, state ThreadState, now time.Time) bool {
 	if !sidebarStaleEligible(t, state) {
 		return false

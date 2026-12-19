@@ -28,9 +28,9 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// Declarative per-bead watches (`quartermaster watch`).
+// Declarative per-task watches (`quartermaster watch`).
 //
-// A watch attaches a read-only external condition to an open or active bead so
+// A watch attaches a read-only external condition to an open or active task so
 // the ticker can notify the coordinator (and optionally wake an idle worker)
 // once the condition is met, without hardcoding custom pollers. State lives in
 // <state dir>/watches/watches.json (0600 inside a 0700 directory) guarded by a
@@ -149,10 +149,10 @@ type CmdWatchParams struct {
 	Timeout      string   `json:"timeout,omitempty"`
 }
 
-// Watch is one persisted declarative watch attached to a bead.
+// Watch is one persisted declarative watch attached to a task.
 type Watch struct {
 	ID                string             `json:"id"`
-	Bead              string             `json:"bead"`
+	Task              string             `json:"bead"` // compat: phase B (#434)
 	Kind              WatchKind          `json:"kind"`
 	Label             string             `json:"label"`
 	Params            WatchParams        `json:"params"`
@@ -348,26 +348,26 @@ func loadWatches() ([]Watch, error) {
 	return out, err
 }
 
-// activeWatchesByBead loads active watches grouped by bead ID for read-only
+// activeWatchesByTask loads active watches grouped by task ID for read-only
 // views such as `quartermaster context`. Missing or unreadable stores return nil.
-func activeWatchesByBead() map[string][]Watch {
+func activeWatchesByTask() map[string][]Watch {
 	ws, err := loadWatches()
 	if err != nil || len(ws) == 0 {
 		return nil
 	}
-	byBead := map[string][]Watch{}
+	byTask := map[string][]Watch{}
 	for _, w := range ws {
 		if w.Status == WatchStatusActive {
-			byBead[w.Bead] = append(byBead[w.Bead], w)
+			byTask[w.Task] = append(byTask[w.Task], w)
 		}
 	}
-	if len(byBead) == 0 {
+	if len(byTask) == 0 {
 		return nil
 	}
-	for id := range byBead {
-		slices.SortFunc(byBead[id], compareWatches)
+	for id := range byTask {
+		slices.SortFunc(byTask[id], compareWatches)
 	}
-	return byBead
+	return byTask
 }
 
 func compareWatches(a, b Watch) int {
@@ -417,38 +417,38 @@ func newWatchID(existing []Watch) (string, error) {
 // evaluation so unit tests never run real gh/bd/herdr/network calls unless
 // explicitly configured.
 type WatchEnv struct {
-	Show       func(id string) (Bead, error)
+	Show       func(id string) (Task, error)
 	Note       func(id, text string) error
 	RunGH      func(ctx context.Context, args ...string) ([]byte, error)
 	RunCmd     func(ctx context.Context, prog string, args []string) (exitCode int, stdout string, err error)
 	HTTPClient *http.Client
-	AgentFor   func(b Bead) (*Agent, error)
-	Tell       func(b Bead, a Agent, text string) error
+	AgentFor   func(b Task) (*Agent, error)
+	Tell       func(b Task, a Agent, text string) error
 	Now        func() time.Time
 	Logf       func(format string, args ...any)
 }
 
 func liveWatchEnv(cfg Config, h Herdr) WatchEnv {
 	return WatchEnv{
-		Show: Beads{}.Show,
-		Note: Beads{}.Note,
+		Show: Tasks{}.Show,
+		Note: Tasks{}.Note,
 		RunGH: func(ctx context.Context, args ...string) ([]byte, error) {
 			return runWatchGH(ctx, cfg.Repo, args...)
 		},
 		RunCmd: runWatchCmd,
-		AgentFor: func(b Bead) (*Agent, error) {
-			host := beadHost(b)
+		AgentFor: func(b Task) (*Agent, error) {
+			host := taskHost(b)
 			if host == "" {
 				host = localHost
 			}
 			return agentOn(cfg, h)(host, agentName(b.ID))
 		},
-		Tell: func(b Bead, a Agent, text string) error {
-			_, err := tellCmd(cfg, h, func(id string) (Bead, error) {
+		Tell: func(b Task, a Agent, text string) error {
+			_, err := tellCmd(cfg, h, func(id string) (Task, error) {
 				if id == b.ID {
 					return b, nil
 				}
-				return Beads{}.Show(id)
+				return Tasks{}.Show(id)
 			}, b.ID, text)
 			return err
 		},
@@ -639,8 +639,8 @@ func sanitizeURLForDisplay(raw string) string {
 }
 
 func validateWatch(cfg Config, w *Watch) error {
-	if strings.TrimSpace(w.Bead) == "" {
-		return errors.New("bead id is required")
+	if strings.TrimSpace(w.Task) == "" {
+		return errors.New("task id is required")
 	}
 	if w.Every == "" {
 		w.Every = "5m"
@@ -1290,26 +1290,26 @@ type watchCheckOutcome struct {
 	Err        error
 }
 
-// runWatchesPass retires watches on closed beads, expires watches past their
+// runWatchesPass retires watches on closed tasks, expires watches past their
 // TTL, evaluates due active watches with bounded concurrency, commits state
 // changes atomically BEFORE notifying, and dispatches notes/inbox/journal/wake
 // side effects.
 //
-// If filterBead is non-empty, only watches for that bead are considered.
+// If filterTask is non-empty, only watches for that task are considered.
 // If force is true, active watches are evaluated regardless of NextCheck.
-func runWatchesPass(cfg Config, env WatchEnv, threads []Thread, agents map[string]Agent, filterBead string, force bool) ([]watchCheckOutcome, error) {
-	return runWatchesPassOf(cfg, env, threads, agents, watchFilter{Bead: filterBead}, force)
+func runWatchesPass(cfg Config, env WatchEnv, threads []Thread, agents map[string]Agent, filterTask string, force bool) ([]watchCheckOutcome, error) {
+	return runWatchesPassOf(cfg, env, threads, agents, watchFilter{Task: filterTask}, force)
 }
 
-// watchFilter narrows a watch pass: to one bead's watches, to some kinds,
+// watchFilter narrows a watch pass: to one task's watches, to some kinds,
 // or both. The zero filter takes every watch.
 type watchFilter struct {
-	Bead  string
+	Task  string
 	Kinds []WatchKind
 }
 
 func (f watchFilter) takes(w Watch) bool {
-	return (f.Bead == "" || w.Bead == f.Bead) && (len(f.Kinds) == 0 || slices.Contains(f.Kinds, w.Kind))
+	return (f.Task == "" || w.Task == f.Task) && (len(f.Kinds) == 0 || slices.Contains(f.Kinds, w.Kind))
 }
 
 func watchStoreExists() (bool, error) {
@@ -1342,11 +1342,11 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 		return nil, nil
 	}
 
-	// Build a lookup of known beads from the ticker's active threads so we do
+	// Build a lookup of known tasks from the ticker's active threads so we do
 	// not issue redundant `bd show` calls for active threads.
-	knownBeads := make(map[string]Bead, len(threads))
+	knownTasks := make(map[string]Task, len(threads))
 	for _, th := range threads {
-		knownBeads[th.Bead.ID] = th.Bead
+		knownTasks[th.Task.ID] = th.Task
 	}
 
 	// Step 1: Read active watches under lock (without running probes).
@@ -1377,25 +1377,25 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 		return nil, nil
 	}
 
-	// Look up bead state for any candidate bead not already in knownBeads.
-	beadLookupErr := map[string]bool{}
+	// Look up task state for any candidate task not already in knownTasks.
+	taskLookupErr := map[string]bool{}
 	for _, w := range candidates {
-		if _, ok := knownBeads[w.Bead]; ok || beadLookupErr[w.Bead] {
+		if _, ok := knownTasks[w.Task]; ok || taskLookupErr[w.Task] {
 			continue
 		}
 		if env.Show == nil {
 			continue
 		}
-		b, err := env.Show(w.Bead)
+		b, err := env.Show(w.Task)
 		if err != nil {
-			env.logf("watch show %s: %v", w.Bead, err)
-			beadLookupErr[w.Bead] = true
+			env.logf("watch show %s: %v", w.Task, err)
+			taskLookupErr[w.Task] = true
 			continue
 		}
-		knownBeads[w.Bead] = b
+		knownTasks[w.Task] = b
 	}
 
-	// Step 2: Atomically retire closed-bead watches and expire past-TTL watches,
+	// Step 2: Atomically retire closed-task watches and expire past-TTL watches,
 	// collecting the remaining due watches to probe outside the lock.
 	var (
 		retired               []Watch
@@ -1416,9 +1416,9 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 				}
 				continue
 			}
-			if b, ok := knownBeads[w.Bead]; ok && b.Status == StatusClosed {
+			if b, ok := knownTasks[w.Task]; ok && b.Status == StatusClosed {
 				w.Status = WatchStatusRemoved
-				w.Evidence = "retired: bead closed"
+				w.Evidence = "retired: task closed"
 				w.LastError = ""
 				w.ConsecutiveErrors = 0
 				retired = append(retired, *w)
@@ -1452,7 +1452,7 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 	var outcomes []watchCheckOutcome
 	for _, w := range retired {
 		_ = appendJournal(journalRecord{
-			At: now, Kind: journalWatch, Bead: w.Bead, Class: -1, Action: "retired",
+			At: now, Kind: journalWatch, Task: w.Task, Class: -1, Action: "retired",
 			Text: fmt.Sprintf("[%s] %s — %s", w.ID, w.Label, w.Evidence),
 		})
 		outcomes = append(outcomes, watchCheckOutcome{Watch: w, Action: "retired"})
@@ -1480,8 +1480,8 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 		w := due[i]
 		res, err := evaluateWatch(context.Background(), cfg, env, w)
 		if err == nil && res.Triggered && w.Kind.local() && w.OnTrigger == WatchOnTriggerWake {
-			b, hasBead := knownBeads[w.Bead]
-			if reason := watchWakeDeferred(env, w, b, hasBead, agents); reason != "" {
+			b, hasTask := knownTasks[w.Task]
+			if reason := watchWakeDeferred(env, w, b, hasTask, agents); reason != "" {
 				res = watchEvalResult{Evidence: res.Evidence, Deferred: reason}
 			}
 		}
@@ -1582,13 +1582,13 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 
 	// Step 5: Emit side effects only for watches durably committed as triggered.
 	for _, w := range newlyTriggered {
-		b, hasBead := knownBeads[w.Bead]
-		if !hasBead && env.Show != nil {
-			if fetched, err := env.Show(w.Bead); err == nil {
-				b, hasBead = fetched, true
+		b, hasTask := knownTasks[w.Task]
+		if !hasTask && env.Show != nil {
+			if fetched, err := env.Show(w.Task); err == nil {
+				b, hasTask = fetched, true
 			}
 		}
-		wakeResult := notifyWatchTriggered(env, w, b, hasBead, agents, now)
+		wakeResult := notifyWatchTriggered(env, w, b, hasTask, agents, now)
 		outcomes = append(outcomes, watchCheckOutcome{Watch: w, Action: "triggered", WakeResult: wakeResult})
 	}
 	outcomes = append(outcomes, pendingOrErr...)
@@ -1598,32 +1598,32 @@ func runWatchesPassOf(cfg Config, env WatchEnv, threads []Thread, agents map[str
 func notifyWatchExpired(env WatchEnv, w Watch, now time.Time) {
 	note := fmt.Sprintf("WATCH EXPIRED [%s]: %s — %s", w.ID, w.Label, w.Evidence)
 	if env.Note != nil {
-		if err := env.Note(w.Bead, note); err != nil {
-			env.logf("watch note %s: %v", w.Bead, err)
+		if err := env.Note(w.Task, note); err != nil {
+			env.logf("watch note %s: %v", w.Task, err)
 		}
 	}
 	if err := appendJournal(journalRecord{
-		At: now, Kind: journalWatch, Bead: w.Bead, Class: -1, Action: "expired",
+		At: now, Kind: journalWatch, Task: w.Task, Class: -1, Action: "expired",
 		Text: fmt.Sprintf("[%s] %s — %s", w.ID, w.Label, w.Evidence),
 	}); err != nil {
-		env.logf("watch journal %s: %v", w.Bead, err)
+		env.logf("watch journal %s: %v", w.Task, err)
 	}
 	if err := writeEvent(Event{
-		Bead:    w.Bead,
+		Task:    w.Task,
 		Kind:    EventWatchExpired,
 		Summary: fmt.Sprintf("watch [%s] expired (%s): %s", w.ID, w.Label, w.Evidence),
 		At:      now,
-		Clears:  &InboxCondition{Kind: "bead_closed", Bead: w.Bead, Key: w.ID},
+		Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: w.Task, Key: w.ID},
 	}); err != nil {
-		env.logf("watch inbox %s: %v", w.Bead, err)
+		env.logf("watch inbox %s: %v", w.Task, err)
 	}
 }
 
-func notifyWatchTriggered(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent, now time.Time) string {
+func notifyWatchTriggered(env WatchEnv, w Watch, b Task, hasTask bool, agents map[string]Agent, now time.Time) string {
 	wakeResult := ""
 	wakeSkipReason := ""
 	if w.OnTrigger == WatchOnTriggerWake {
-		woken, reason := tryWakeWatchWorker(env, w, b, hasBead, agents)
+		woken, reason := tryWakeWatchWorker(env, w, b, hasTask, agents)
 		if woken {
 			wakeResult = "woken"
 		} else {
@@ -1637,8 +1637,8 @@ func notifyWatchTriggered(env WatchEnv, w Watch, b Bead, hasBead bool, agents ma
 		note += fmt.Sprintf(" (worker not prompted: %s)", wakeSkipReason)
 	}
 	if env.Note != nil {
-		if err := env.Note(w.Bead, note); err != nil {
-			env.logf("watch note %s: %v", w.Bead, err)
+		if err := env.Note(w.Task, note); err != nil {
+			env.logf("watch note %s: %v", w.Task, err)
 		}
 	}
 
@@ -1647,9 +1647,9 @@ func notifyWatchTriggered(env WatchEnv, w Watch, b Bead, hasBead bool, agents ma
 		journalText += " (wake: " + wakeResult + ")"
 	}
 	if err := appendJournal(journalRecord{
-		At: now, Kind: journalWatch, Bead: w.Bead, Class: -1, Action: "triggered", Pass: true, Text: journalText,
+		At: now, Kind: journalWatch, Task: w.Task, Class: -1, Action: "triggered", Pass: true, Text: journalText,
 	}); err != nil {
-		env.logf("watch journal %s: %v", w.Bead, err)
+		env.logf("watch journal %s: %v", w.Task, err)
 	}
 
 	if w.Kind.local() && wakeResult == "woken" {
@@ -1664,27 +1664,27 @@ func notifyWatchTriggered(env WatchEnv, w Watch, b Bead, hasBead bool, agents ma
 		summary += fmt.Sprintf("; worker not prompted (%s)", wakeSkipReason)
 	}
 	if err := writeEvent(Event{
-		Bead:    w.Bead,
+		Task:    w.Task,
 		Kind:    EventWatchTriggered,
 		Summary: summary,
 		At:      now,
-		Clears:  &InboxCondition{Kind: "bead_closed", Bead: w.Bead, Key: w.ID},
+		Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: w.Task, Key: w.ID},
 	}); err != nil {
-		env.logf("watch inbox %s: %v", w.Bead, err)
+		env.logf("watch inbox %s: %v", w.Task, err)
 	}
 	return wakeResult
 }
 
-// tryWakeWatchWorker wakes the bead's worker ONLY when strictly safe:
-//   - bead is known, not needs_me, not closed, not open
-//   - bead is not owned by the headless coordinator
+// tryWakeWatchWorker wakes the task's worker ONLY when strictly safe:
+//   - task is known, not needs_me, not closed, not open
+//   - task is not owned by the headless coordinator
 //   - an alive worker exists and is at rest/idle (never working, never blocked,
 //     never parked)
 //
 // Delivered via the existing worker tell path with a clear automated
 // non-approving header.
-func tryWakeWatchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) (bool, string) {
-	a, reason := watchWorker(env, w, b, hasBead, agents)
+func tryWakeWatchWorker(env WatchEnv, w Watch, b Task, hasTask bool, agents map[string]Agent) (bool, string) {
+	a, reason := watchWorker(env, w, b, hasTask, agents)
 	if a == nil {
 		return false, reason
 	}
@@ -1694,35 +1694,35 @@ func tryWakeWatchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[
 	if env.Tell == nil {
 		return false, "worker tell unavailable"
 	}
-	msg := fmt.Sprintf("%s Watch [%s] (%s) triggered: %s. Inspect the bead (`quartermaster task show %s`) and continue your work.",
-		watchWakeHeaderPrefix, w.ID, w.Label, w.Evidence, w.Bead)
+	msg := fmt.Sprintf("%s Watch [%s] (%s) triggered: %s. Inspect the task (`quartermaster task show %s`) and continue your work.",
+		watchWakeHeaderPrefix, w.ID, w.Label, w.Evidence, w.Task)
 	if err := env.Tell(b, *a, msg); err != nil {
 		return false, "tell failed: " + err.Error()
 	}
 	return true, ""
 }
 
-// watchWorker is the bead's running worker a wake would go to, or why
-// there is none: the bead's state forbids a wake, no worker runs, it is
+// watchWorker is the task's running worker a wake would go to, or why
+// there is none: the task's state forbids a wake, no worker runs, it is
 // parked, or the lookup failed.
-func watchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) (*Agent, string) {
-	if !hasBead {
-		return nil, "bead state unavailable"
+func watchWorker(env WatchEnv, w Watch, b Task, hasTask bool, agents map[string]Agent) (*Agent, string) {
+	if !hasTask {
+		return nil, "task state unavailable"
 	}
 	switch b.Status {
 	case StatusNeedsMe:
-		return nil, "bead is needs_me"
+		return nil, "task is needs_me"
 	case StatusClosed:
-		return nil, "bead is closed"
+		return nil, "task is closed"
 	case StatusOpen:
-		return nil, "bead is open"
+		return nil, "task is open"
 	}
-	if headlessOwned(w.Bead) {
-		return nil, "headless-owned bead"
+	if headlessOwned(w.Task) {
+		return nil, "headless-owned task"
 	}
 	var a *Agent
-	if agents != nil && (beadHost(b) == "" || beadHost(b) == localHost) {
-		if found, ok := agents[agentName(w.Bead)]; ok {
+	if agents != nil && (taskHost(b) == "" || taskHost(b) == localHost) {
+		if found, ok := agents[agentName(w.Task)]; ok {
 			cp := found
 			a = &cp
 		}
@@ -1737,7 +1737,7 @@ func watchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]
 	if a == nil {
 		return nil, "no worker running"
 	}
-	if a.Backend == rpcBackend && rpcParked(w.Bead) {
+	if a.Backend == rpcBackend && rpcParked(w.Task) {
 		return nil, "worker is parked"
 	}
 	return a, ""
@@ -1749,9 +1749,9 @@ func watchWorker(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]
 // spent while it cannot take it. "" when the wake should go now, or can
 // never go (no worker, needs_me, a failed lookup), which the trigger then
 // records for the coordinator as any watch does. A worker busy for good
-// is bounded by the wait's --expires and its bead closing.
-func watchWakeDeferred(env WatchEnv, w Watch, b Bead, hasBead bool, agents map[string]Agent) string {
-	if a, _ := watchWorker(env, w, b, hasBead, agents); a != nil && !agentReady(a) {
+// is bounded by the wait's --expires and its task closing.
+func watchWakeDeferred(env WatchEnv, w Watch, b Task, hasTask bool, agents map[string]Agent) string {
+	if a, _ := watchWorker(env, w, b, hasTask, agents); a != nil && !agentReady(a) {
 		return "worker is " + a.Status
 	}
 	return ""
@@ -1767,11 +1767,11 @@ func (s *stringSliceFlag) Set(v string) error {
 }
 
 const watchUsage = `usage:
-  quartermaster watch add <bead> --kind <gh-release|gh-pr|gh-run|http|cmd> [flags...]
+  quartermaster watch add <task> --kind <gh-release|gh-pr|gh-run|http|cmd> [flags...]
                           [--every 5m] [--expires 7d] [--on-trigger inbox|wake] [--label "..."]
-  quartermaster watch list [<bead>] [--all] [--json]
-  quartermaster watch remove <bead> <watch-id|--all>
-  quartermaster watch check [<bead>] [--force]
+  quartermaster watch list [<task>] [--all] [--json]
+  quartermaster watch remove <task> <watch-id|--all>
+  quartermaster watch check [<task>] [--force]
 
 Kind flags:
   gh-release: --repo owner/repo [--after <tag>] [--match <prefix-or-glob>]
@@ -1837,9 +1837,9 @@ func watchAddCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("usage: quartermaster watch add <bead> --kind <gh-release|gh-pr|gh-run|http|cmd> [flags...]")
+		return errors.New("usage: quartermaster watch add <task> --kind <gh-release|gh-pr|gh-run|http|cmd> [flags...]")
 	}
-	beadID := strings.TrimSpace(pos[0])
+	taskID := strings.TrimSpace(pos[0])
 
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
@@ -1850,7 +1850,7 @@ func watchAddCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error {
 
 	now := env.now().UTC()
 	w := Watch{
-		Bead:      beadID,
+		Task:      taskID,
 		Kind:      WatchKind(strings.TrimSpace(*kind)),
 		Label:     *label,
 		Every:     *every,
@@ -1885,18 +1885,18 @@ func watchAddCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error {
 		return err
 	}
 
-	// Verify the bead exists and is not closed before persisting.
+	// Verify the task exists and is not closed before persisting.
 	if env.Show == nil {
-		return errors.New("beads reader unavailable")
+		return errors.New("tasks reader unavailable")
 	}
-	b, err := env.Show(beadID)
+	b, err := env.Show(taskID)
 	if err != nil {
-		return fmt.Errorf("bead %s: %w", beadID, err)
+		return fmt.Errorf("task %s: %w", taskID, err)
 	}
 	if b.Status == StatusClosed {
-		return fmt.Errorf("bead %s is already closed", beadID)
+		return fmt.Errorf("task %s is already closed", taskID)
 	}
-	w.Bead = b.ID
+	w.Task = b.ID
 
 	if err := withWatchStoreLock(func(s *watchStore) (bool, error) {
 		id, err := newWatchID(s.Watches)
@@ -1915,15 +1915,15 @@ func watchAddCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error {
 		expText = fmt.Sprintf(", expires %s", w.ExpiresAt.Format(time.RFC3339))
 	}
 	fmt.Fprintf(out, "added watch %s for %s: %s (kind=%s, every=%s, on_trigger=%s%s)\n",
-		w.ID, w.Bead, w.Label, w.Kind, w.Every, w.OnTrigger, expText)
+		w.ID, w.Task, w.Label, w.Kind, w.Every, w.OnTrigger, expText)
 	return nil
 }
 
-// errWatchBeadClosed is a wait refused because its bead is closed.
-var errWatchBeadClosed = errors.New("the bead is already closed")
+// errWatchTaskClosed is a wait refused because its task is closed.
+var errWatchTaskClosed = errors.New("the task is already closed")
 
 // addLocalWatch registers w, a signal or lease wait, for an open or active
-// bead, unless an active watch the same holds for that bead already: then
+// task, unless an active watch the same holds for that task already: then
 // it returns that one, with existing set, so waiting twice wakes once.
 // update, when set, may bring that watch up to date with w (and reports
 // whether it changed it).
@@ -1943,21 +1943,21 @@ func addLocalWatch(cfg Config, env WatchEnv, w Watch, same func(Watch) bool, upd
 		return Watch{}, false, err
 	}
 	if env.Show == nil {
-		return Watch{}, false, errors.New("beads reader unavailable")
+		return Watch{}, false, errors.New("tasks reader unavailable")
 	}
-	b, err := env.Show(w.Bead)
+	b, err := env.Show(w.Task)
 	if err != nil {
-		return Watch{}, false, fmt.Errorf("bead %s: %w", w.Bead, err)
+		return Watch{}, false, fmt.Errorf("task %s: %w", w.Task, err)
 	}
 	if b.Status == StatusClosed {
-		return Watch{}, false, fmt.Errorf("%w: %s", errWatchBeadClosed, w.Bead)
+		return Watch{}, false, fmt.Errorf("%w: %s", errWatchTaskClosed, w.Task)
 	}
-	w.Bead = b.ID
+	w.Task = b.ID
 	existing := false
 	err = withWatchStoreLock(func(s *watchStore) (bool, error) {
 		for i := range s.Watches {
 			x := &s.Watches[i]
-			if x.Status == WatchStatusActive && x.Kind == w.Kind && x.Bead == w.Bead && same(*x) {
+			if x.Status == WatchStatusActive && x.Kind == w.Kind && x.Task == w.Task && same(*x) {
 				dirty := update != nil && update(x)
 				w, existing = *x, true
 				return dirty, nil
@@ -1974,11 +1974,11 @@ func addLocalWatch(cfg Config, env WatchEnv, w Watch, same func(Watch) bool, upd
 	return w, existing, err
 }
 
-// settleLocalWatches retires bead's active waits of kind that match: what
+// settleLocalWatches retires task's active waits of kind that match: what
 // they waited for came about another way (the waiter took the lease
 // itself), so none of them wakes it later. It returns how many it retired,
 // and never creates the watch store.
-func settleLocalWatches(bead string, kind WatchKind, match func(Watch) bool, evidence string) (int, error) {
+func settleLocalWatches(task string, kind WatchKind, match func(Watch) bool, evidence string) (int, error) {
 	if exists, err := watchStoreExists(); err != nil {
 		return 0, err
 	} else if !exists {
@@ -1988,7 +1988,7 @@ func settleLocalWatches(bead string, kind WatchKind, match func(Watch) bool, evi
 	err := withWatchStoreLock(func(s *watchStore) (bool, error) {
 		for i := range s.Watches {
 			w := &s.Watches[i]
-			if w.Status == WatchStatusActive && w.Kind == kind && w.Bead == bead && match(*w) {
+			if w.Status == WatchStatusActive && w.Kind == kind && w.Task == task && match(*w) {
 				w.Status, w.Evidence, w.LastError = WatchStatusRemoved, evidence, ""
 				n++
 			}
@@ -2029,11 +2029,11 @@ func watchListCmd(args []string, out io.Writer) error {
 		return err
 	}
 	if len(pos) > 1 {
-		return errors.New("usage: quartermaster watch list [<bead>] [--all] [--json]")
+		return errors.New("usage: quartermaster watch list [<task>] [--all] [--json]")
 	}
-	filterBead := ""
+	filterTask := ""
 	if len(pos) == 1 {
-		filterBead = pos[0]
+		filterTask = pos[0]
 	}
 
 	ws, err := loadWatches()
@@ -2042,7 +2042,7 @@ func watchListCmd(args []string, out io.Writer) error {
 	}
 	filtered := make([]Watch, 0, len(ws))
 	for _, w := range ws {
-		if filterBead != "" && w.Bead != filterBead {
+		if filterTask != "" && w.Task != filterTask {
 			continue
 		}
 		if !*all && w.Status != WatchStatusActive {
@@ -2066,7 +2066,7 @@ func watchListCmd(args []string, out io.Writer) error {
 	}
 	for _, w := range filtered {
 		line := fmt.Sprintf("%s  %-14s  %-9s  %-10s  every=%-4s  on=%-5s  %s",
-			w.ID, w.Bead, w.Status, w.Kind, w.Every, w.OnTrigger, w.Label)
+			w.ID, w.Task, w.Status, w.Kind, w.Every, w.OnTrigger, w.Label)
 		switch {
 		case w.Status == WatchStatusTriggered && w.Evidence != "":
 			line += "  (" + w.Evidence + ")"
@@ -2083,21 +2083,21 @@ func watchListCmd(args []string, out io.Writer) error {
 func watchRemoveCmd(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("watch remove", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	all := fs.Bool("all", false, "remove all active watches for the bead")
+	all := fs.Bool("all", false, "remove all active watches for the task")
 	pos, err := interspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if *all {
 		if len(pos) != 1 {
-			return errors.New("usage: quartermaster watch remove <bead> --all")
+			return errors.New("usage: quartermaster watch remove <task> --all")
 		}
 	} else {
 		if len(pos) != 2 {
-			return errors.New("usage: quartermaster watch remove <bead> <watch-id|--all>")
+			return errors.New("usage: quartermaster watch remove <task> <watch-id|--all>")
 		}
 	}
-	beadID := pos[0]
+	taskID := pos[0]
 	watchID := ""
 	if len(pos) == 2 {
 		watchID = pos[1]
@@ -2111,7 +2111,7 @@ func watchRemoveCmd(args []string, out io.Writer) error {
 		found := false
 		for i := range s.Watches {
 			w := &s.Watches[i]
-			if w.Bead != beadID {
+			if w.Task != taskID {
 				continue
 			}
 			if *all {
@@ -2140,7 +2140,7 @@ func watchRemoveCmd(args []string, out io.Writer) error {
 			}
 		}
 		if !*all && !found {
-			return false, fmt.Errorf("watch %q not found for bead %s", watchID, beadID)
+			return false, fmt.Errorf("watch %q not found for task %s", watchID, taskID)
 		}
 		for _, w := range s.Watches {
 			if w.Status == WatchStatusActive && w.ConsecutiveErrors > 0 {
@@ -2156,14 +2156,14 @@ func watchRemoveCmd(args []string, out io.Writer) error {
 		_ = clearSourceHealthIfDegraded(SourceWatch)
 	}
 	if *all {
-		fmt.Fprintf(out, "removed %d active watch(es) for %s\n", removed, beadID)
+		fmt.Fprintf(out, "removed %d active watch(es) for %s\n", removed, taskID)
 		return nil
 	}
 	if removed == 0 {
-		fmt.Fprintf(out, "watch %s for %s was already removed\n", watchID, beadID)
+		fmt.Fprintf(out, "watch %s for %s was already removed\n", watchID, taskID)
 		return nil
 	}
-	fmt.Fprintf(out, "removed watch %s (%s) for %s\n", watchID, removedLabel, beadID)
+	fmt.Fprintf(out, "removed watch %s (%s) for %s\n", watchID, removedLabel, taskID)
 	return nil
 }
 
@@ -2176,14 +2176,14 @@ func watchCheckCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error
 		return err
 	}
 	if len(pos) > 1 {
-		return errors.New("usage: quartermaster watch check [<bead>] [--force]")
+		return errors.New("usage: quartermaster watch check [<task>] [--force]")
 	}
-	filterBead := ""
+	filterTask := ""
 	if len(pos) == 1 {
-		filterBead = pos[0]
+		filterTask = pos[0]
 	}
 
-	outcomes, err := runWatchesPass(cfg, env, nil, nil, filterBead, *force)
+	outcomes, err := runWatchesPass(cfg, env, nil, nil, filterTask, *force)
 	if err != nil {
 		return err
 	}
@@ -2198,19 +2198,19 @@ func watchCheckCmd(cfg Config, env WatchEnv, args []string, out io.Writer) error
 			if o.WakeResult != "" {
 				extra = " [wake: " + o.WakeResult + "]"
 			}
-			fmt.Fprintf(out, "%s  %s  TRIGGERED  %s — %s%s\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, o.Watch.Evidence, extra)
+			fmt.Fprintf(out, "%s  %s  TRIGGERED  %s — %s%s\n", o.Watch.ID, o.Watch.Task, o.Watch.Label, o.Watch.Evidence, extra)
 		case "expired":
-			fmt.Fprintf(out, "%s  %s  EXPIRED    %s — %s\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, o.Watch.Evidence)
+			fmt.Fprintf(out, "%s  %s  EXPIRED    %s — %s\n", o.Watch.ID, o.Watch.Task, o.Watch.Label, o.Watch.Evidence)
 		case "retired":
-			fmt.Fprintf(out, "%s  %s  RETIRED    %s — %s\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, o.Watch.Evidence)
+			fmt.Fprintf(out, "%s  %s  RETIRED    %s — %s\n", o.Watch.ID, o.Watch.Task, o.Watch.Label, o.Watch.Evidence)
 		case "error":
 			errText := o.Watch.LastError
 			if errText == "" && o.Err != nil {
 				errText = sanitizeSourceError(o.Err.Error())
 			}
-			fmt.Fprintf(out, "%s  %s  ERROR      %s — %s (retry %s)\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, errText, o.Watch.NextCheck.Format(time.RFC3339))
+			fmt.Fprintf(out, "%s  %s  ERROR      %s — %s (retry %s)\n", o.Watch.ID, o.Watch.Task, o.Watch.Label, errText, o.Watch.NextCheck.Format(time.RFC3339))
 		default:
-			fmt.Fprintf(out, "%s  %s  PENDING    %s (next %s)\n", o.Watch.ID, o.Watch.Bead, o.Watch.Label, o.Watch.NextCheck.Format(time.RFC3339))
+			fmt.Fprintf(out, "%s  %s  PENDING    %s (next %s)\n", o.Watch.ID, o.Watch.Task, o.Watch.Label, o.Watch.NextCheck.Format(time.RFC3339))
 		}
 	}
 	return nil

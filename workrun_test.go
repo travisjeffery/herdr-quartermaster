@@ -966,7 +966,7 @@ func TestWorkRunOfflineInertnessReadOnlyTree(t *testing.T) {
 		t.Fatalf("filtered ListRuns: %v", err)
 	}
 	scoped := opts
-	scoped.BeadScope = "work-0142"
+	scoped.TaskScope = "work-0142"
 	if list, err := ListRuns(WorkRunListFilter{}, scoped); err != nil || len(list.Runs) != 2 {
 		t.Fatalf("scoped ListRuns = (%d runs, %v), want 2", len(list.Runs), err)
 	}
@@ -996,10 +996,10 @@ func TestWorkRunOfflineInertnessReadOnlyTree(t *testing.T) {
 
 func TestWorkRunScopeFiltersAndRedaction(t *testing.T) {
 	opts := testUnifiedOpts(testUnifiedStateDir)
-	opts.BeadScope = "work-0142"
+	opts.TaskScope = "work-0142"
 
 	// In-scope run succeeds.
-	if env, err := GetRunCanonical(testGoalParkedCanonical, opts); err != nil || env.Bead != "work-0142" {
+	if env, err := GetRunCanonical(testGoalParkedCanonical, opts); err != nil || env.Task != "work-0142" {
 		t.Fatalf("in-scope GetRunCanonical = (%+v, %v)", env, err)
 	}
 
@@ -1015,7 +1015,7 @@ func TestWorkRunScopeFiltersAndRedaction(t *testing.T) {
 		t.Fatalf("not_found details leaked scope oracle: foreign=%#v absent=%#v", fqe.Details, aqe.Details)
 	}
 
-	// ListRuns with BeadScope filters before sorting/limiting and excludes foreign runs.
+	// ListRuns with TaskScope filters before sorting/limiting and excludes foreign runs.
 	list, err := ListRuns(WorkRunListFilter{}, opts)
 	if err != nil {
 		t.Fatalf("scoped ListRuns: %v", err)
@@ -1024,8 +1024,8 @@ func TestWorkRunScopeFiltersAndRedaction(t *testing.T) {
 		t.Fatalf("scoped ListRuns count = %d, want 2", len(list.Runs))
 	}
 	for _, r := range list.Runs {
-		if r.Bead != "work-0142" {
-			t.Fatalf("scoped list leaked foreign bead %q", r.Bead)
+		if r.Task != "work-0142" {
+			t.Fatalf("scoped list leaked foreign task %q", r.Task)
 		}
 	}
 
@@ -1049,7 +1049,7 @@ func TestWorkRunScopeFiltersAndRedaction(t *testing.T) {
 	for _, badFilter := range []WorkRunListFilter{
 		{Kind: "bogus"},
 		{State: "approved"},
-		{Bead: "../bad"},
+		{Task: "../bad"},
 		{Limit: -1},
 	} {
 		_, err := ListRuns(badFilter, testUnifiedOpts(testUnifiedStateDir))
@@ -1095,7 +1095,7 @@ func TestWorkRunRealStoreRoundTripCompatibility(t *testing.T) {
 	tickState := "testdata/protocol/tick-noop/state"
 	if env, err := GetRunCanonical("run-g-0123456789ab", testUnifiedOpts(tickState)); err != nil {
 		t.Fatalf("project existing tick-noop delegation: %v", err)
-	} else if env.State != DelegationQueued || env.Bead != "task-one" || env.AuthorityGrade != WorkAuthorityLocalStore {
+	} else if env.State != DelegationQueued || env.Task != "task-one" || env.AuthorityGrade != WorkAuthorityLocalStore {
 		t.Fatalf("unexpected tick-noop projection: %+v", env)
 	}
 
@@ -1109,7 +1109,7 @@ func TestWorkRunRealStoreRoundTripCompatibility(t *testing.T) {
 	d1, err := CreateDelegation(DelegationRequest{
 		Key:       "rt-goal-1",
 		Goal:      "Verify release checklist for work-0201",
-		Bead:      "work-0201",
+		Task:      "work-0201",
 		CreatedBy: "desk",
 	}, now)
 	if err != nil {
@@ -1124,7 +1124,7 @@ func TestWorkRunRealStoreRoundTripCompatibility(t *testing.T) {
 		Result: &RunResult{
 			Outcome: DelegationDone,
 			Summary: "Verified checklist and opened pull request.",
-			Beads:   []string{"work-0201"},
+			Tasks:   []string{"work-0201"},
 			Changes: []RunChange{{Kind: "pr", URL: "https://github.com/example/service-api/pull/91", State: "open", Source: "asserted"}},
 		},
 	}, now.Add(2*time.Second), nil); err != nil {
@@ -1141,7 +1141,7 @@ func TestWorkRunRealStoreRoundTripCompatibility(t *testing.T) {
 	d2, err := CreateDelegation(DelegationRequest{
 		Key:       "rt-goal-2",
 		Goal:      "Cancelable delegation",
-		Bead:      "work-0202",
+		Task:      "work-0202",
 		CreatedBy: "desk",
 	}, now.Add(4*time.Second))
 	if err != nil {
@@ -1153,10 +1153,10 @@ func TestWorkRunRealStoreRoundTripCompatibility(t *testing.T) {
 
 	// Jobs: STATUS done, MERGE crash-after-intent retry (2 attempts -> done), and queued -> canceled.
 	prURL := "https://github.com/example/service-api/pull/92"
-	h.beads["work-0201"] = Bead{ID: "work-0201", Status: StatusInProgress}
-	h.beads["work-0202"] = Bead{ID: "work-0202", Status: StatusInProgress}
+	h.tasks["work-0201"] = Task{ID: "work-0201", Status: StatusInProgress}
+	h.tasks["work-0202"] = Task{ID: "work-0202", Status: StatusInProgress}
 	h.prs[prURL] = PR{URL: prURL, Number: 92, State: "OPEN", HeadSHA: jobTestSHA}
-	h.beadToPR["work-0201"] = prURL
+	h.taskToPR["work-0201"] = prURL
 
 	jStatus, err := submitJob(JobRequest{Verb: JobVerbStatus, Target: "work-0201", By: "coordinator", Class: -1}, "rt-status", now.Add(6*time.Second))
 	if err != nil {
@@ -1415,9 +1415,9 @@ func TestWorkRunOrthogonalEdgeCases(t *testing.T) {
 		}
 
 		optsA := testUnifiedOpts(stateA)
-		optsA.BeadScope = "work-0142"
+		optsA.TaskScope = "work-0142"
 		optsB := testUnifiedOpts(stateB)
-		optsB.BeadScope = "work-0142"
+		optsB.TaskScope = "work-0142"
 
 		// Strict mode: wire error and *WorkCorruptRecordError must be indistinguishable between 1 and 3 foreign corruptions.
 		_, errA := ListRuns(WorkRunListFilter{}, optsA)
@@ -2236,7 +2236,7 @@ func TestV2AuthB_FiveStrictLegacyHistoriesImmutableAndParserStrictness(t *testin
 	}
 
 	// A delegated CLOSE refusal must mutate 0 bytes and 0 projected fields on all 5 legacy histories.
-	if perr := protocol.RefuseDelegatedClose("work-0142", "", protocol.BeadStatusOpen); perr == nil || perr.Code != protocol.CodeUnsupportedAuthority {
+	if perr := protocol.RefuseDelegatedClose("work-0142", "", protocol.TaskStatusOpen); perr == nil || perr.Code != protocol.CodeUnsupportedAuthority {
 		t.Fatalf("delegated close refusal = %+v, want unsupported_authority", perr)
 	}
 

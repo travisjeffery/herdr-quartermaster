@@ -63,12 +63,12 @@ func scrubEvidenceText(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func normalizeEvidencePhrase(raw, beadID string) string {
+func normalizeEvidencePhrase(raw, taskID string) string {
 	s := strings.ToLower(scrubEvidenceText(raw))
 	if s == "" || isOnlyRedacted(s) {
 		return ""
 	}
-	if b := strings.ToLower(strings.TrimSpace(beadID)); b != "" {
+	if b := strings.ToLower(strings.TrimSpace(taskID)); b != "" {
 		s = strings.ReplaceAll(s, b, "")
 	}
 	s = evidenceTimestampRE.ReplaceAllString(s, "")

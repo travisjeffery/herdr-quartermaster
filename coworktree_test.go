@@ -446,7 +446,7 @@ func TestDispatchCowAlwaysFailsClosedWhenMissingOrFailing(t *testing.T) {
 			t.Fatal("cow=always must never fall back to herdr worktree create")
 		}
 		if hasLine(logLines(t, binDir, "bd"), "update task-4 --claim") {
-			t.Fatal("failed cow=always dispatch must not claim bead")
+			t.Fatal("failed cow=always dispatch must not claim task")
 		}
 	})
 

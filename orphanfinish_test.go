@@ -19,7 +19,7 @@ import (
 )
 
 type fakeOrphanEnv struct {
-	beads      map[string]Bead
+	tasks      map[string]Task
 	agents     []Agent
 	complete   bool
 	notedPRs   map[string]PR
@@ -42,13 +42,13 @@ type fakeOrphanEnv struct {
 	prLookups int
 }
 
-func newFakeOrphanEnv(level int, beads ...Bead) *fakeOrphanEnv {
-	m := make(map[string]Bead, len(beads))
-	for _, b := range beads {
+func newFakeOrphanEnv(level int, tasks ...Task) *fakeOrphanEnv {
+	m := make(map[string]Task, len(tasks))
+	for _, b := range tasks {
 		m[b.ID] = b
 	}
 	return &fakeOrphanEnv{
-		beads:      m,
+		tasks:      m,
 		complete:   true,
 		notedPRs:   map[string]PR{},
 		runs:       map[string]Run{},
@@ -61,11 +61,11 @@ func newFakeOrphanEnv(level int, beads ...Bead) *fakeOrphanEnv {
 
 func (f *fakeOrphanEnv) env() orphanFinishEnv {
 	return orphanFinishEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			f.showCalls++
-			b, ok := f.beads[id]
+			b, ok := f.tasks[id]
 			if !ok {
-				return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
 			return b, nil
 		},
@@ -88,34 +88,34 @@ func (f *fakeOrphanEnv) env() orphanFinishEnv {
 			}
 			return Run{}, fmt.Errorf("run %s not found", id)
 		},
-		canCloseLevel: func(b Bead) bool {
+		canCloseLevel: func(b Task) bool {
 			return f.level >= classHousekeeping
 		},
-		enforce: func(b Bead, action, by string) (string, error) {
+		enforce: func(b Task, action, by string) (string, error) {
 			if f.enforceErr != nil {
 				return "", f.enforceErr
 			}
 			return allow(b.ID, by, action, classHousekeeping, f.level, "")
 		},
-		closeBead: func(id, reason string) error {
+		closeTask: func(id, reason string) error {
 			if f.closeErr != nil {
 				return f.closeErr
 			}
 			f.closed = append(f.closed, id+": "+reason)
-			if b, ok := f.beads[id]; ok {
+			if b, ok := f.tasks[id]; ok {
 				b.Status = StatusClosed
-				f.beads[id] = b
+				f.tasks[id] = b
 			}
 			return nil
 		},
 		note: func(id, text string) error {
 			f.notes = append(f.notes, id+": "+text)
-			if b, ok := f.beads[id]; ok {
+			if b, ok := f.tasks[id]; ok {
 				if b.Notes != "" {
 					b.Notes += "\n"
 				}
 				b.Notes += text
-				f.beads[id] = b
+				f.tasks[id] = b
 			}
 			return nil
 		},
@@ -199,7 +199,7 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 		Head:     "topic/epic-1-groundwork",
 		MergedAt: now.Add(-30 * time.Minute),
 	}
-	epicParent := Bead{
+	epicParent := Task{
 		ID:        "epic-1",
 		Title:     "ENG-500: Platform rollout epic",
 		Type:      "epic",
@@ -207,7 +207,7 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 		Notes:     "PR: " + pr.URL,
 		UpdatedAt: now.Add(-30 * time.Minute),
 	}
-	openChild := Bead{
+	openChild := Task{
 		ID:        "epic-1.1",
 		Title:     "Remaining child work",
 		Type:      "task",
@@ -215,7 +215,7 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 		Parent:    "epic-1",
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
-	taskParent := Bead{
+	taskParent := Task{
 		ID:        "task-parent",
 		Title:     "Parent task with dependency child",
 		Type:      "task",
@@ -223,7 +223,7 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 		Notes:     "PR: https://github.com/acme/app/pull/43",
 		UpdatedAt: now.Add(-30 * time.Minute),
 	}
-	depChild := Bead{
+	depChild := Task{
 		ID:           "task-parent.1",
 		Title:        "Child linked via parent-child dependency",
 		Type:         "task",
@@ -231,7 +231,7 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 		Dependencies: []Dependency{{DependsOn: "task-parent", Type: "parent-child"}},
 		UpdatedAt:    now.Add(-15 * time.Minute),
 	}
-	closedChild := Bead{
+	closedChild := Task{
 		ID:        "epic-1.0",
 		Title:     "Finished child",
 		Type:      "task",
@@ -240,7 +240,7 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 		UpdatedAt: now.Add(-40 * time.Minute),
 	}
 
-	counts := openChildCounts([]Bead{epicParent, openChild, taskParent, depChild, closedChild})
+	counts := openChildCounts([]Task{epicParent, openChild, taskParent, depChild, closedChild})
 	if counts["epic-1"] != 1 || counts["task-parent"] != 1 {
 		t.Fatalf("openChildCounts = %+v, want epic-1=1, task-parent=1", counts)
 	}
@@ -299,7 +299,7 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 	rawEpicTh := threadFor(cfg, st, epicParent, nil) // OpenChildren intentionally unset
 	rawTaskParentTh := threadFor(cfg, st, taskParent, nil)
 	rawDepChildTh := threadFor(cfg, st, depChild, nil)
-	ctxOut := renderContext(cfg, []Thread{rawEpicTh, rawTaskParentTh, rawDepChildTh}, nil, []Bead{openChild}, nil, st, map[string]bool{}, now)
+	ctxOut := renderContext(cfg, []Thread{rawEpicTh, rawTaskParentTh, rawDepChildTh}, nil, []Task{openChild}, nil, st, map[string]bool{}, now)
 	if strings.Contains(ctxOut, "merged · PR #42") || strings.Contains(ctxOut, "merged · PR #43") || strings.Contains(ctxOut, "1 merged") || strings.Contains(ctxOut, "2 merged") {
 		t.Fatalf("context classified parent with open children as merged:\n%s", ctxOut)
 	}
@@ -309,19 +309,19 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 
 	// Board excludes parent with open children from merged section.
 	rows := buildRows(cfg, boardData{
-		Beads: []Bead{epicParent, openChild, taskParent, depChild},
+		Tasks: []Task{epicParent, openChild, taskParent, depChild},
 		State: st,
 	}, sortPriority)
 	for _, r := range rows {
-		if r.header == "" && (r.bead.ID == "epic-1" || r.bead.ID == "task-parent") && r.group == GroupMerged {
-			t.Fatalf("board placed parent %s in merged group", r.bead.ID)
+		if r.header == "" && (r.task.ID == "epic-1" || r.task.ID == "task-parent") && r.group == GroupMerged {
+			t.Fatalf("board placed parent %s in merged group", r.task.ID)
 		}
 	}
 
 	// Digest excludes parent with open children from SecMerged.
 	d, _ := buildDigest(digestInputs{
 		cfg:    cfg,
-		open:   []Bead{epicParent, openChild, taskParent, depChild},
+		open:   []Task{epicParent, openChild, taskParent, depChild},
 		ticker: st,
 		branch: map[string]string{"epic-1": pr.URL, "task-parent": pr2.URL},
 		prs: map[string]DigestPR{
@@ -336,10 +336,10 @@ func TestParentWithOpenChildrenExcludedFromMergedAcrossViews(t *testing.T) {
 	}
 
 	// Report excludes parent with open children from ThreadMerged.
-	rep := buildReportFor(cfg, now.Add(-time.Hour), nil, []Bead{epicParent, openChild, taskParent, depChild}, nil, st)
+	rep := buildReportFor(cfg, now.Add(-time.Hour), nil, []Task{epicParent, openChild, taskParent, depChild}, nil, st)
 	for _, inf := range rep.InFlight {
-		if (inf.Bead.ID == "epic-1" || inf.Bead.ID == "task-parent") && inf.Derived.Kind == ThreadMerged {
-			t.Fatalf("report classified parent %s as ThreadMerged: %+v", inf.Bead.ID, inf)
+		if (inf.Task.ID == "epic-1" || inf.Task.ID == "task-parent") && inf.Derived.Kind == ThreadMerged {
+			t.Fatalf("report classified parent %s as ThreadMerged: %+v", inf.Task.ID, inf)
 		}
 	}
 
@@ -357,7 +357,7 @@ func TestOrphanSweepExcludesParentsWithOpenChildrenAndEpics(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.BranchPrefix = "topic/"
 
-	epicNoChildren := Bead{
+	epicNoChildren := Task{
 		ID:        "epic-empty",
 		Title:     "Standalone epic",
 		Type:      "epic",
@@ -365,7 +365,7 @@ func TestOrphanSweepExcludesParentsWithOpenChildrenAndEpics(t *testing.T) {
 		Notes:     "PR: https://github.com/acme/app/pull/10",
 		UpdatedAt: now.Add(-30 * time.Minute),
 	}
-	parentTask := Bead{
+	parentTask := Task{
 		ID:        "task-parent",
 		Title:     "Parent task",
 		Type:      "task",
@@ -373,7 +373,7 @@ func TestOrphanSweepExcludesParentsWithOpenChildrenAndEpics(t *testing.T) {
 		Notes:     "PR: https://github.com/acme/app/pull/11",
 		UpdatedAt: now.Add(-30 * time.Minute),
 	}
-	openChild := Bead{
+	openChild := Task{
 		ID:        "task-parent.1",
 		Title:     "Open follow-up child",
 		Type:      "task",
@@ -381,7 +381,7 @@ func TestOrphanSweepExcludesParentsWithOpenChildrenAndEpics(t *testing.T) {
 		Parent:    "task-parent",
 		UpdatedAt: now.Add(-25 * time.Minute),
 	}
-	parentViaDep := Bead{
+	parentViaDep := Task{
 		ID:        "task-dep-parent",
 		Title:     "Parent via dep",
 		Type:      "task",
@@ -389,7 +389,7 @@ func TestOrphanSweepExcludesParentsWithOpenChildrenAndEpics(t *testing.T) {
 		Notes:     "PR: https://github.com/acme/app/pull/12",
 		UpdatedAt: now.Add(-30 * time.Minute),
 	}
-	depChild := Bead{
+	depChild := Task{
 		ID:           "task-dep-child",
 		Title:        "Open dep child",
 		Type:         "task",
@@ -398,7 +398,7 @@ func TestOrphanSweepExcludesParentsWithOpenChildrenAndEpics(t *testing.T) {
 		UpdatedAt:    now.Add(-25 * time.Minute),
 	}
 
-	all := []Bead{epicNoChildren, parentTask, openChild, parentViaDep, depChild}
+	all := []Task{epicNoChildren, parentTask, openChild, parentViaDep, depChild}
 	f := newFakeOrphanEnv(5, all...)
 	st := TickerState{
 		PRs: map[string]PR{
@@ -420,7 +420,7 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 	cfg.BranchPrefix = "topic/"
 	prURL := "https://github.com/acme/app/pull/77"
 	pr := PR{Number: 77, URL: prURL, Head: "topic/task-1-cleanup", State: "MERGED", HeadSHA: "abc123", MergedAt: now.Add(-20 * time.Minute)}
-	b := Bead{
+	b := Task{
 		ID:        "task-1",
 		Title:     "Clean up unused flag",
 		Type:      "task",
@@ -435,7 +435,7 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 			PRs:     map[string]PR{"task-1": pr},
 			Threads: map[string]Snapshot{"task-1": {Group: GroupMerged, PRNumber: 77, PRState: "MERGED"}},
 		}
-		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now)
+		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now)
 		if len(f.closed) != 0 || len(f.resolved) != 0 {
 			t.Fatalf("orphan finisher must admit 0 direct closes: closed=%v resolved=%v", f.closed, f.resolved)
 		}
@@ -447,7 +447,7 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 		}
 
 		// Re-running with the same stale slice before bd catches up must not duplicate.
-		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(6*time.Minute))
+		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now.Add(6*time.Minute))
 		if len(f.closed) != 0 || len(f.events) != 1 {
 			t.Fatalf("second sweep duplicated action: closed=%v events=%+v", f.closed, f.events)
 		}
@@ -457,7 +457,7 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 		f := newFakeOrphanEnv(2, b)
 		st := TickerState{PRs: map[string]PR{"task-1": pr}}
 
-		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now)
+		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now)
 		if len(f.closed) != 0 || len(f.resolved) != 0 {
 			t.Fatalf("should not close or resolve below L3: closed=%v resolved=%v", f.closed, f.resolved)
 		}
@@ -472,14 +472,14 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 		}
 
 		// Second pass still at L2: strictly deduplicated.
-		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(6*time.Minute))
+		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now.Add(6*time.Minute))
 		if len(f.events) != 1 || len(f.closed) != 0 {
 			t.Fatalf("second L2 pass duplicated event: events=%+v closed=%v", f.events, f.closed)
 		}
 
 		// Raising autonomy to L3+ STILL never direct-closes from ticker (zero close authority).
 		f.level = 3
-		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(12*time.Minute))
+		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now.Add(12*time.Minute))
 		if len(f.closed) != 0 || len(f.events) != 1 {
 			t.Fatalf("ticker must stay flag-only even at L3+: closed=%v events=%+v", f.closed, f.events)
 		}
@@ -489,7 +489,7 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 		f := newFakeOrphanEnv(4, b)
 		st := TickerState{PRs: map[string]PR{"task-1": pr}}
 
-		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now)
+		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now)
 		if len(f.closed) != 0 || len(f.resolved) != 0 {
 			t.Fatalf("unexpected close/resolve: closed=%v resolved=%v", f.closed, f.resolved)
 		}
@@ -501,20 +501,20 @@ func TestOrphanSweepMergedAutoCloseAtL3AndSurfaceBelowL3(t *testing.T) {
 		}
 
 		showsBefore := f.showCalls
-		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(6*time.Minute))
-		orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, now.Add(12*time.Minute))
+		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now.Add(6*time.Minute))
+		orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, now.Add(12*time.Minute))
 		if len(f.events) != 1 || f.showCalls != showsBefore {
 			t.Fatalf("sweep looped: events=%d showCalls=%d->%d", len(f.events), showsBefore, f.showCalls)
 		}
 	})
 }
 
-func TestOrphanSweepOpenBeadWithMergedPR(t *testing.T) {
+func TestOrphanSweepOpenTaskWithMergedPR(t *testing.T) {
 	now := t0
 	cfg := defaultConfig()
 	cfg.BranchPrefix = "topic/"
 	prURL := "https://github.com/acme/app/pull/88"
-	openOwn := Bead{
+	openOwn := Task{
 		ID:        "task-open",
 		Title:     "Fix parser edge case",
 		Type:      "task",
@@ -522,7 +522,7 @@ func TestOrphanSweepOpenBeadWithMergedPR(t *testing.T) {
 		Notes:     "PR: " + prURL,
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
-	openCited := Bead{
+	openCited := Task{
 		ID:        "task-cited",
 		Title:     "Follow-up after another PR",
 		Type:      "task",
@@ -535,11 +535,11 @@ func TestOrphanSweepOpenBeadWithMergedPR(t *testing.T) {
 	f.notedPRs["https://github.com/acme/app/pull/89"] = PR{Number: 89, URL: "https://github.com/acme/app/pull/89", State: "MERGED", MergedAt: now.Add(-30 * time.Minute)}
 
 	st := TickerState{}
-	orphanFinishPass(cfg, f.env(), &st, []Bead{openOwn, openCited}, nil, true, now)
+	orphanFinishPass(cfg, f.env(), &st, []Task{openOwn, openCited}, nil, true, now)
 	if len(f.closed) != 0 {
 		t.Fatalf("orphan finisher must admit 0 direct closes, got %v", f.closed)
 	}
-	if len(f.events) != 1 || f.events[0].Bead != "task-open" || f.events[0].Kind != EventOrphanFinish {
+	if len(f.events) != 1 || f.events[0].Task != "task-open" || f.events[0].Kind != EventOrphanFinish {
 		t.Fatalf("events = %+v, want only task-open orphan_finish", f.events)
 	}
 }
@@ -552,7 +552,7 @@ func TestOrphanSweepRollingOutCompletedRunsAndGuards(t *testing.T) {
 	run1URL := "https://github.com/acme/app/actions/runs/5001"
 	run2URL := "https://github.com/acme/app/actions/runs/5002"
 
-	rollingDone := Bead{
+	rollingDone := Task{
 		ID:        "task-roll-done",
 		Title:     "Roll out config update",
 		Type:      "task",
@@ -561,7 +561,7 @@ func TestOrphanSweepRollingOutCompletedRunsAndGuards(t *testing.T) {
 		Notes:     "PR: " + prURL + "\nDeploy: " + run1URL + "\nVerify: " + run2URL,
 		UpdatedAt: now.Add(-25 * time.Minute),
 	}
-	rollingInProgress := Bead{
+	rollingInProgress := Task{
 		ID:        "task-roll-running",
 		Title:     "Still deploying",
 		Type:      "task",
@@ -570,7 +570,7 @@ func TestOrphanSweepRollingOutCompletedRunsAndGuards(t *testing.T) {
 		Notes:     "PR: " + prURL + "\nDeploy: https://github.com/acme/app/actions/runs/5003",
 		UpdatedAt: now.Add(-25 * time.Minute),
 	}
-	rollingNoRuns := Bead{
+	rollingNoRuns := Task{
 		ID:        "task-roll-noruns",
 		Title:     "Manual soak rollout",
 		Type:      "task",
@@ -579,7 +579,7 @@ func TestOrphanSweepRollingOutCompletedRunsAndGuards(t *testing.T) {
 		Notes:     "PR: " + prURL,
 		UpdatedAt: now.Add(-25 * time.Minute),
 	}
-	rollingFailed := Bead{
+	rollingFailed := Task{
 		ID:        "task-roll-failed",
 		Title:     "Deploy failed",
 		Type:      "task",
@@ -589,7 +589,7 @@ func TestOrphanSweepRollingOutCompletedRunsAndGuards(t *testing.T) {
 		UpdatedAt: now.Add(-25 * time.Minute),
 	}
 
-	all := []Bead{rollingDone, rollingInProgress, rollingNoRuns, rollingFailed}
+	all := []Task{rollingDone, rollingInProgress, rollingNoRuns, rollingFailed}
 	f := newFakeOrphanEnv(5, all...)
 	mergedPR := PR{Number: 91, URL: prURL, State: "MERGED", MergedAt: now.Add(-30 * time.Minute)}
 	st := TickerState{
@@ -615,19 +615,19 @@ func TestOrphanSweepRollingOutCompletedRunsAndGuards(t *testing.T) {
 
 	orphanFinishPass(cfg, f.env(), &st, all, nil, true, now)
 	if len(f.closed) != 0 {
-		t.Fatalf("rolling-out beads must never auto-close without verifier: %v", f.closed)
+		t.Fatalf("rolling-out tasks must never auto-close without verifier: %v", f.closed)
 	}
 	if len(f.events) != 2 {
 		t.Fatalf("events = %+v, want exactly 2 orphan_finish events (done + failed)", f.events)
 	}
-	byBead := map[string]Event{}
+	byTask := map[string]Event{}
 	for _, ev := range f.events {
 		if ev.Kind != EventOrphanFinish {
 			t.Fatalf("unexpected event kind %s: %+v", ev.Kind, ev)
 		}
-		byBead[ev.Bead] = ev
+		byTask[ev.Task] = ev
 	}
-	doneEv, ok := byBead["task-roll-done"]
+	doneEv, ok := byTask["task-roll-done"]
 	if !ok {
 		t.Fatalf("missing orphan_finish for task-roll-done: %+v", f.events)
 	}
@@ -636,7 +636,7 @@ func TestOrphanSweepRollingOutCompletedRunsAndGuards(t *testing.T) {
 			t.Errorf("task-roll-done summary missing %q: %s", want, doneEv.Summary)
 		}
 	}
-	failEv, ok := byBead["task-roll-failed"]
+	failEv, ok := byTask["task-roll-failed"]
 	if !ok {
 		t.Fatalf("missing orphan_finish for task-roll-failed: %+v", f.events)
 	}
@@ -659,9 +659,9 @@ func TestOrphanSweepSkipsLiveAgentsGraceWindowAndRespectsMaxPerPass(t *testing.T
 	cfg.BranchPrefix = "topic/"
 	cfg.OrphanFinish.MaxPerPass = 2
 
-	mkMerged := func(id string, age time.Duration) (Bead, PR) {
+	mkMerged := func(id string, age time.Duration) (Task, PR) {
 		u := fmt.Sprintf("https://github.com/acme/app/pull/%s", id[len(id)-1:])
-		return Bead{
+		return Task{
 			ID:        id,
 			Title:     "Small fix " + id,
 			Type:      "task",
@@ -671,18 +671,18 @@ func TestOrphanSweepSkipsLiveAgentsGraceWindowAndRespectsMaxPerPass(t *testing.T
 		}, PR{Number: 1, URL: u, State: "MERGED", MergedAt: now.Add(-age)}
 	}
 
-	liveBead, livePR := mkMerged("task-1", 30*time.Minute)
-	freshBead, freshPR := mkMerged("task-2", 5*time.Minute) // under 10m grace
-	recentMergeBead, recentMergePR := mkMerged("task-3", 30*time.Minute)
+	liveTask, livePR := mkMerged("task-1", 30*time.Minute)
+	freshTask, freshPR := mkMerged("task-2", 5*time.Minute) // under 10m grace
+	recentMergeTask, recentMergePR := mkMerged("task-3", 30*time.Minute)
 	recentMergePR.MergedAt = now.Add(-3 * time.Minute) // PR merged only 3m ago
 	b4, p4 := mkMerged("task-4", 40*time.Minute)
 	b5, p5 := mkMerged("task-5", 35*time.Minute)
 	b6, p6 := mkMerged("task-6", 20*time.Minute)
-	heldBead, heldPR := mkMerged("task-7", 45*time.Minute)
-	notesRemainBead, notesRemainPR := mkMerged("task-8", 42*time.Minute)
-	notesRemainBead.Notes += "\nRemaining: update dashboard"
+	heldTask, heldPR := mkMerged("task-7", 45*time.Minute)
+	notesRemainTask, notesRemainPR := mkMerged("task-8", 42*time.Minute)
+	notesRemainTask.Notes += "\nRemaining: update dashboard"
 
-	all := []Bead{liveBead, freshBead, recentMergeBead, b4, b5, b6, heldBead, notesRemainBead}
+	all := []Task{liveTask, freshTask, recentMergeTask, b4, b5, b6, heldTask, notesRemainTask}
 	f := newFakeOrphanEnv(5, all...)
 	f.held["task-7"] = true
 	agents := map[string]Agent{"task-1": {Name: "task-1", Status: "idle"}}
@@ -705,47 +705,47 @@ func TestOrphanSweepSkipsLiveAgentsGraceWindowAndRespectsMaxPerPass(t *testing.T
 		t.Fatalf("incomplete agent discovery must skip sweep: closed=%v events=%+v last=%v", f.closed, f.events, st.LastOrphanFinish)
 	}
 
-	// Complete pass 1: acts on at most MaxPerPass=2 oldest eligible beads (task-8 notify + task-4 close).
+	// Complete pass 1: acts on at most MaxPerPass=2 oldest eligible tasks (task-8 notify + task-4 close).
 	orphanFinishPass(cfg, f.env(), &st, all, agents, true, now)
 	if len(f.events) != 2 {
 		t.Fatalf("pass 1 events = %+v, want 2 bounded by max_per_pass", f.events)
 	}
 	// task-8 (42m old, work remains) must be orphan_finish, NOT auto-closed.
-	if f.events[0].Bead != "task-8" || f.events[0].Kind != EventOrphanFinish {
+	if f.events[0].Task != "task-8" || f.events[0].Kind != EventOrphanFinish {
 		t.Fatalf("expected task-8 orphan_finish first, got %+v", f.events[0])
 	}
 	// task-4 (40m old) notified via orphan_finish (0 direct closes).
-	if f.events[1].Bead != "task-4" || f.events[1].Kind != EventOrphanFinish {
+	if f.events[1].Task != "task-4" || f.events[1].Kind != EventOrphanFinish {
 		t.Fatalf("expected task-4 orphan_finish second, got %+v", f.events[1])
 	}
-	// Live agent, grace-window, recent-merge, and held beads were all skipped.
+	// Live agent, grace-window, recent-merge, and held tasks were all skipped.
 	for _, ev := range f.events {
-		if slices.Contains([]string{"task-1", "task-2", "task-3", "task-7"}, ev.Bead) {
-			t.Fatalf("guarded bead %s should not have been acted on: %+v", ev.Bead, ev)
+		if slices.Contains([]string{"task-1", "task-2", "task-3", "task-7"}, ev.Task) {
+			t.Fatalf("guarded task %s should not have been acted on: %+v", ev.Task, ev)
 		}
 	}
 
-	// Pass 2 picks up the remaining eligible beads (task-5 and task-6) without repeating task-8 or task-4.
+	// Pass 2 picks up the remaining eligible tasks (task-5 and task-6) without repeating task-8 or task-4.
 	orphanFinishPass(cfg, f.env(), &st, all, agents, true, now.Add(6*time.Minute))
 	if len(f.events) != 4 || len(f.closed) != 0 {
 		t.Fatalf("pass 2 events = %+v closed=%v, want 4 orphan_finish and 0 closes", f.events, f.closed)
 	}
-	if f.events[2].Bead != "task-5" || f.events[2].Kind != EventOrphanFinish || f.events[3].Bead != "task-6" || f.events[3].Kind != EventOrphanFinish {
-		t.Fatalf("pass 2 acted on unexpected beads: %+v", f.events[2:])
+	if f.events[2].Task != "task-5" || f.events[2].Kind != EventOrphanFinish || f.events[3].Task != "task-6" || f.events[3].Kind != EventOrphanFinish {
+		t.Fatalf("pass 2 acted on unexpected tasks: %+v", f.events[2:])
 	}
 }
 
 func TestOrphanFinishInboxReconciliation(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	ev := Event{Bead: "task-1", Kind: EventOrphanFinish, Summary: "orphan merged bead task-1", At: t0}
+	ev := Event{Task: "task-1", Kind: EventOrphanFinish, Summary: "orphan merged task task-1", At: t0}
 	it := inboxFixture(t, ev)
 	if it.Clears == nil || it.Clears.Kind != "orphan_finish" {
 		t.Fatalf("orphan_finish clears condition = %+v, want kind=orphan_finish", it.Clears)
 	}
 
 	// Still open & agentless -> stays unread.
-	if err := reconcileInbox(nil, func(id string) (Bead, error) {
-		return Bead{ID: id, Status: StatusOpen}, nil
+	if err := reconcileInbox(nil, func(id string) (Task, error) {
+		return Task{ID: id, Status: StatusOpen}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -754,7 +754,7 @@ func TestOrphanFinishInboxReconciliation(t *testing.T) {
 	}
 
 	// Still in_progress & agentless -> stays unread.
-	if err := reconcileInbox([]Thread{{Bead: Bead{ID: "task-1", Status: StatusInProgress}}}, nil); err != nil {
+	if err := reconcileInbox([]Thread{{Task: Task{ID: "task-1", Status: StatusInProgress}}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if items, _ := readInbox(); len(items) != 1 {
@@ -762,17 +762,17 @@ func TestOrphanFinishInboxReconciliation(t *testing.T) {
 	}
 
 	// Once a live agent picks it up -> auto-archived.
-	if err := reconcileInbox([]Thread{{Bead: Bead{ID: "task-1", Status: StatusInProgress}, Agent: &Agent{Name: "task-1", Status: "working"}}}, nil); err != nil {
+	if err := reconcileInbox([]Thread{{Task: Task{ID: "task-1", Status: StatusInProgress}, Agent: &Agent{Name: "task-1", Status: "working"}}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if items, _ := readInbox(); len(items) != 0 {
 		t.Fatalf("orphan_finish should archive once a live agent starts, got %+v", items)
 	}
 
-	// Also auto-archives when the bead closes.
-	inboxFixture(t, Event{Bead: "task-2", Kind: EventOrphanFinish, Summary: "orphan task-2", At: t0.Add(time.Second)})
-	if err := reconcileInbox(nil, func(id string) (Bead, error) {
-		return Bead{ID: id, Status: StatusClosed}, nil
+	// Also auto-archives when the task closes.
+	inboxFixture(t, Event{Task: "task-2", Kind: EventOrphanFinish, Summary: "orphan task-2", At: t0.Add(time.Second)})
+	if err := reconcileInbox(nil, func(id string) (Task, error) {
+		return Task{ID: id, Status: StatusClosed}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -791,21 +791,21 @@ func TestTickerOnceOrphanFinisherEndToEnd(t *testing.T) {
 	runURL := "https://github.com/acme/app/actions/runs/9001"
 	prRoll := PR{Number: 103, URL: "https://github.com/acme/app/pull/103", Head: "topic/task-roll-deploy", State: "MERGED", MergedAt: now.Add(-25 * time.Minute)}
 
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "task-done", Title: "Simple fix", Type: "task", Status: StatusInProgress, Notes: "PR: " + prMerged.URL, UpdatedAt: now.Add(-20 * time.Minute)},
 		{ID: "epic-1", Title: "Parent epic", Type: "epic", Status: StatusInProgress, Notes: "PR: " + prEpic.URL, UpdatedAt: now.Add(-20 * time.Minute)},
 		{ID: "epic-1.1", Title: "Open child", Type: "task", Status: StatusOpen, Parent: "epic-1", UpdatedAt: now.Add(-15 * time.Minute)},
 		{ID: "task-roll", Title: "Deploy rollout", Type: "task", Status: StatusInProgress, Labels: []string{LabelRollingOut}, Notes: "PR: " + prRoll.URL + "\nRun: " + runURL, UpdatedAt: now.Add(-20 * time.Minute)},
 	}
-	rawBeads, err := json.Marshal(beads)
+	rawTasks, err := json.Marshal(tasks)
 	if err != nil {
 		t.Fatal(err)
 	}
-	beadsFile := filepath.Join(dir, "beads.json")
-	if err := os.WriteFile(beadsFile, rawBeads, 0o600); err != nil {
+	tasksFile := filepath.Join(dir, "beads.json")
+	if err := os.WriteFile(tasksFile, rawTasks, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("FIXTURE_BEADS_FILE", beadsFile)
+	t.Setenv("FIXTURE_BEADS_FILE", tasksFile)
 	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\nif [ \"$1\" = list ]; then IFS= read -r line < \"$FIXTURE_BEADS_FILE\"; printf '%s\\n' \"$line\"; fi\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -815,7 +815,7 @@ func TestTickerOnceOrphanFinisherEndToEnd(t *testing.T) {
 	cfg.BranchPrefix = "topic/"
 	cfg.Nudge, cfg.VerifyMinutes = false, 0
 	cfg.Autonomy.Level = 4
-	f := newFakeOrphanEnv(4, beads...)
+	f := newFakeOrphanEnv(4, tasks...)
 	fEnv := f.env()
 	fEnv.event = writeEvent
 
@@ -850,13 +850,13 @@ func TestTickerOnceOrphanFinisherEndToEnd(t *testing.T) {
 	}
 	var gotDoneOrphan, gotRollOrphan bool
 	for _, it := range items {
-		if it.Bead == "task-done" && it.Kind == EventOrphanFinish {
+		if it.Task == "task-done" && it.Kind == EventOrphanFinish {
 			gotDoneOrphan = true
 		}
-		if it.Bead == "task-roll" && it.Kind == EventOrphanFinish {
+		if it.Task == "task-roll" && it.Kind == EventOrphanFinish {
 			gotRollOrphan = true
 		}
-		if it.Bead == "epic-1" && (it.Kind == EventAutoClosed || it.Kind == EventOrphanFinish) {
+		if it.Task == "epic-1" && (it.Kind == EventAutoClosed || it.Kind == EventOrphanFinish) {
 			t.Fatalf("epic-1 should not appear in orphan sweep events: %+v", it)
 		}
 	}
@@ -879,7 +879,7 @@ func TestTickerOnceOrphanFinisherEndToEnd(t *testing.T) {
 	items2, _ := readInbox()
 	orphanCount := 0
 	for _, it := range items2 {
-		if it.Bead == "task-roll" && it.Kind == EventOrphanFinish {
+		if it.Task == "task-roll" && it.Kind == EventOrphanFinish {
 			orphanCount++
 		}
 	}
@@ -888,15 +888,15 @@ func TestTickerOnceOrphanFinisherEndToEnd(t *testing.T) {
 	}
 }
 
-func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T) {
+func TestOrphanSweepReopenedTaskAndNotedRunsWithoutRollingOutLabel(t *testing.T) {
 	now := t0
 	cfg := defaultConfig()
 	cfg.BranchPrefix = "topic/"
 	prURL := "https://github.com/acme/app/pull/120"
 	runURL := "https://github.com/acme/app/actions/runs/7701"
 
-	// A bead previously auto-closed by the orphan finisher and reopened must NOT be auto-closed again.
-	reopened := Bead{
+	// A task previously auto-closed by the orphan finisher and reopened must NOT be auto-closed again.
+	reopened := Task{
 		ID:        "task-reopened",
 		Title:     "Reopened task",
 		Type:      "task",
@@ -904,8 +904,8 @@ func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 		Notes:     "PR: " + prURL + "\nAUTO: [ticker L4 C3] orphan finisher closed after PR #120 (" + prURL + ") merged",
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
-	// A non-rolling-out bead with a noted post-merge run still in progress waits; once completed it surfaces orphan_finish (never auto-closes).
-	withRun := Bead{
+	// A non-rolling-out task with a noted post-merge run still in progress waits; once completed it surfaces orphan_finish (never auto-closes).
+	withRun := Task{
 		ID:        "task-with-run",
 		Title:     "Post-merge job",
 		Type:      "task",
@@ -913,8 +913,8 @@ func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 		Notes:     "PR: " + prURL + "\nRun: " + runURL,
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
-	// An open rolling-out bead fetches its PR and run on demand and caches them.
-	openRoll := Bead{
+	// An open rolling-out task fetches its PR and run on demand and caches them.
+	openRoll := Task{
 		ID:        "task-open-roll",
 		Title:     "Open rolling-out task",
 		Type:      "task",
@@ -924,7 +924,7 @@ func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 		UpdatedAt: now.Add(-20 * time.Minute),
 	}
 
-	all := []Bead{reopened, withRun, openRoll}
+	all := []Task{reopened, withRun, openRoll}
 	f := newFakeOrphanEnv(5, all...)
 	mergedPR := PR{Number: 120, URL: prURL, State: "MERGED", MergedAt: now.Add(-25 * time.Minute)}
 	f.notedPRs[prURL] = mergedPR
@@ -941,7 +941,7 @@ func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 
 	orphanFinishPass(cfg, f.env(), &st, all, nil, true, now)
 	if len(f.closed) != 0 {
-		t.Fatalf("none of these beads should auto-close: %v", f.closed)
+		t.Fatalf("none of these tasks should auto-close: %v", f.closed)
 	}
 	if len(f.events) != 2 {
 		t.Fatalf("events = %+v, want 2 (task-reopened + task-open-roll; task-with-run still running)", f.events)
@@ -950,7 +950,7 @@ func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 		if ev.Kind != EventOrphanFinish {
 			t.Fatalf("expected orphan_finish, got %+v", ev)
 		}
-		if ev.Bead == "task-with-run" {
+		if ev.Task == "task-with-run" {
 			t.Fatalf("task-with-run should wait while run is in_progress: %+v", ev)
 		}
 	}
@@ -962,9 +962,9 @@ func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 	st.Runs["task-with-run"] = []Run{{ID: 7701, Workflow: "PostMerge", Status: "completed", Conclusion: "success", URL: runURL, CreatedAt: now.Add(-15 * time.Minute)}}
 	orphanFinishPass(cfg, f.env(), &st, all, nil, true, now.Add(6*time.Minute))
 	if len(f.closed) != 0 {
-		t.Fatalf("verifier-scoped bead should not auto-close: %v", f.closed)
+		t.Fatalf("verifier-scoped task should not auto-close: %v", f.closed)
 	}
-	if len(f.events) != 3 || f.events[2].Bead != "task-with-run" || f.events[2].Kind != EventOrphanFinish {
+	if len(f.events) != 3 || f.events[2].Task != "task-with-run" || f.events[2].Kind != EventOrphanFinish {
 		t.Fatalf("expected orphan_finish for task-with-run after run completed, got %+v", f.events)
 	}
 	if f.prLookups != 1 {
@@ -975,26 +975,26 @@ func TestOrphanSweepReopenedBeadAndNotedRunsWithoutRollingOutLabel(t *testing.T)
 func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 	base := time.Date(2026, 12, 6, 2, 32, 0, 0, time.UTC)
 
-	// 1. liveOrphanFinishEnv.closeBead unconditionally refuses with 403 not_authorized.
+	// 1. liveOrphanFinishEnv.closeTask unconditionally refuses with 403 not_authorized.
 	liveEnv := Ticker{cfg: defaultConfig(), log: log.New(io.Discard, "", 0)}.liveOrphanFinishEnv()
-	errLive := liveEnv.closeBead("work-0142", "merged")
+	errLive := liveEnv.closeTask("work-0142", "merged")
 	var perrLive *protocol.ProtocolError
 	if !errors.As(errLive, &perrLive) || perrLive.Code != protocol.CodeNotAuthorized || perrLive.HTTPStatus() != http.StatusForbidden {
-		t.Fatalf("liveOrphanFinishEnv.closeBead must refuse 403 not_authorized, got %v", errLive)
+		t.Fatalf("liveOrphanFinishEnv.closeTask must refuse 403 not_authorized, got %v", errLive)
 	}
 
 	// 2. Across all 5 active statuses (open, in_progress, blocked, needs_me, paused),
 	//    orphanFinishPass with L5 + merged PR admits 0 closes (flags/notifies only),
 	//    and ApplyWait via RefuseExcludedCloseWriter refuses 503 unsupported_authority.
 	statuses := []struct {
-		beadStatus string
-		authStatus protocol.BeadStatus
+		taskStatus string
+		authStatus protocol.TaskStatus
 	}{
-		{StatusOpen, protocol.BeadStatusOpen},
-		{StatusInProgress, protocol.BeadStatusInProgress},
-		{StatusBlocked, protocol.BeadStatusBlocked},
-		{StatusNeedsMe, protocol.BeadStatusNeedsMe},
-		{"paused", protocol.BeadStatusPaused},
+		{StatusOpen, protocol.TaskStatusOpen},
+		{StatusInProgress, protocol.TaskStatusInProgress},
+		{StatusBlocked, protocol.TaskStatusBlocked},
+		{StatusNeedsMe, protocol.TaskStatusNeedsMe},
+		{"paused", protocol.TaskStatusPaused},
 	}
 
 	cfg := defaultConfig()
@@ -1002,14 +1002,14 @@ func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) 
 	prURL := "https://github.com/acme/app/pull/71"
 
 	for _, stCase := range statuses {
-		t.Run("status_"+stCase.beadStatus, func(t *testing.T) {
-			bid := "work-orphan-" + stCase.beadStatus
+		t.Run("status_"+stCase.taskStatus, func(t *testing.T) {
+			bid := "work-orphan-" + stCase.taskStatus
 
-			b := Bead{
+			b := Task{
 				ID:        bid,
 				Title:     "Orphan direct-close exclusion",
 				Type:      "task",
-				Status:    stCase.beadStatus,
+				Status:    stCase.taskStatus,
 				Notes:     "PR: " + prURL,
 				UpdatedAt: base.Add(-20 * time.Minute),
 			}
@@ -1020,14 +1020,14 @@ func TestV2AuthC_OrphanFinishDirectCloseExcludedAllActiveStatuses(t *testing.T) 
 				PRs: map[string]PR{bid: mergedPR},
 			}
 
-			orphanFinishPass(cfg, f.env(), &st, []Bead{b}, nil, true, base)
+			orphanFinishPass(cfg, f.env(), &st, []Task{b}, nil, true, base)
 			if len(f.closed) != 0 {
-				t.Fatalf("status=%s: orphanFinishPass must admit 0 closes, closed=%v", stCase.beadStatus, f.closed)
+				t.Fatalf("status=%s: orphanFinishPass must admit 0 closes, closed=%v", stCase.taskStatus, f.closed)
 			}
 
 			perr := protocol.RefuseExcludedCloseWriter("orphanfinish")
 			if perr == nil || perr.Code != protocol.CodeNotAuthorized || perr.HTTPStatus() != http.StatusForbidden {
-				t.Fatalf("status=%s: RefuseExcludedCloseWriter(orphanfinish) expected 403 not_authorized, got %v", stCase.beadStatus, perr)
+				t.Fatalf("status=%s: RefuseExcludedCloseWriter(orphanfinish) expected 403 not_authorized, got %v", stCase.taskStatus, perr)
 			}
 		})
 	}

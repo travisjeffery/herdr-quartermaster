@@ -786,7 +786,7 @@ func TestDeskAttachEndToEndLiveDaemonRotateReconcileAckAndDetach(t *testing.T) {
 
 	// 5. Handoff wake + /ack via attach client.
 	now := time.Now().UTC()
-	d, err := CreateDelegation(DelegationRequest{Goal: "ship attach", Bead: "b-attach-1"}, now)
+	d, err := CreateDelegation(DelegationRequest{Goal: "ship attach", Task: "b-attach-1"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}

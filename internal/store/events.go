@@ -92,7 +92,7 @@ var (
 
 // EventSubject identifies the entity references carried by a protocol event.
 type EventSubject struct {
-	Bead     string `json:"bead,omitempty"`
+	Task     string `json:"bead,omitempty"` // compat: phase B (#434)
 	Run      string `json:"run,omitempty"`
 	Decision string `json:"decision,omitempty"`
 	Message  string `json:"message,omitempty"`
@@ -140,17 +140,17 @@ type EventBounds struct {
 type EventFilter struct {
 	Kinds     []string
 	Audiences []string
-	Bead      string
+	Task      string
 }
 
 // Validate normalizes and validates f, returning a deterministic copy or an
 // invalid_request CodedError.
 func (f EventFilter) Validate() (EventFilter, error) {
 	var out EventFilter
-	out.Bead = strings.TrimSpace(f.Bead)
-	if out.Bead != "" && !ValidTaskID(out.Bead) {
+	out.Task = strings.TrimSpace(f.Task)
+	if out.Task != "" && !ValidTaskID(out.Task) {
 		return EventFilter{}, NewCodedError("invalid_request", ErrInvalidInput, false,
-			map[string]any{"field": "bead"}, "bead %q is not a valid task id", out.Bead)
+			map[string]any{"field": compatTaskKey}, "task %q is not a valid task id", out.Task)
 	}
 	for _, k := range f.Kinds {
 		k = strings.TrimSpace(k)
@@ -185,7 +185,7 @@ func (f EventFilter) Validate() (EventFilter, error) {
 
 // Matches reports whether e satisfies f.
 func (f EventFilter) Matches(e ProtocolEvent) bool {
-	if f.Bead != "" && e.Subject.Bead != f.Bead {
+	if f.Task != "" && e.Subject.Task != f.Task {
 		return false
 	}
 	if len(f.Kinds) > 0 {
@@ -225,11 +225,11 @@ func (f EventFilter) Matches(e ProtocolEvent) bool {
 func (f EventFilter) FilterHash() string {
 	norm := struct {
 		Audiences []string `json:"audiences"`
-		Bead      string   `json:"bead"`
+		Task      string   `json:"bead"` // compat: phase B (#434)
 		Kinds     []string `json:"kinds"`
 	}{
 		Audiences: f.Audiences,
-		Bead:      f.Bead,
+		Task:      f.Task,
 		Kinds:     f.Kinds,
 	}
 	if norm.Audiences == nil {
@@ -267,7 +267,7 @@ type CursorScope struct {
 	PrincipalID   string
 	RevocationGen string
 	Audience      string
-	Bead          string
+	Task          string
 	Projection    string
 	StreamKind    string
 	Sort          string
@@ -281,7 +281,7 @@ func (s CursorScope) PrincipalScopeHash() string {
 	_, _ = h.Write([]byte{0})
 	_, _ = io.WriteString(h, s.Audience)
 	_, _ = h.Write([]byte{0})
-	_, _ = io.WriteString(h, s.Bead)
+	_, _ = io.WriteString(h, s.Task)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -662,7 +662,7 @@ func SanitizeNotifyEnvelope(ev NotifyEnvelope) NotifyEnvelope {
 				classPtr = &v
 			}
 			clean = append(clean, NotifyItem{
-				Bead:    SanitizeDesktopLine(it.Bead, 120),
+				Task:    SanitizeDesktopLine(it.Task, 120),
 				Reason:  SanitizeDesktopLine(it.Reason, 64),
 				Summary: SanitizeDesktopLine(it.Summary, notifyMaxSummaryRunes),
 				PR:      SanitizeDesktopLine(it.PR, 120),
@@ -760,7 +760,7 @@ func sanitizeEventJSONValue(key string, v any) any {
 func SanitizeProtocolEvent(e ProtocolEvent) ProtocolEvent {
 	e.Text = SanitizeDesktopText(e.Text)
 	e.Subject = EventSubject{
-		Bead:     SanitizeDesktopText(e.Subject.Bead),
+		Task:     SanitizeDesktopText(e.Subject.Task),
 		Run:      SanitizeDesktopText(e.Subject.Run),
 		Decision: SanitizeDesktopText(e.Subject.Decision),
 		Message:  SanitizeDesktopText(e.Subject.Message),

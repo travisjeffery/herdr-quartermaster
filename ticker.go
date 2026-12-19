@@ -32,9 +32,9 @@ type TickerState struct {
 	LastGHAttempt     time.Time             `json:"last_gh_attempt,omitempty"`
 	LastLinear        time.Time             `json:"last_linear,omitempty"`
 	LastLinearAttempt time.Time             `json:"last_linear_attempt,omitempty"`
-	PRs               map[string]PR         `json:"prs"`                   // by bead id, from the last gh pass
-	MergedPRs         map[string][]PR       `json:"merged_prs,omitempty"`  // each bead's merged PRs, from the last gh pass
-	Runs              map[string][]Run      `json:"runs"`                  // by bead id, from the last gh pass
+	PRs               map[string]PR         `json:"prs"`                   // by task id, from the last gh pass
+	MergedPRs         map[string][]PR       `json:"merged_prs,omitempty"`  // each task's merged PRs, from the last gh pass
+	Runs              map[string][]Run      `json:"runs"`                  // by task id, from the last gh pass
 	RunBackoff        map[string]RunBackoff `json:"run_backoff,omitempty"` // backoff for erroring noted runs without a prior snapshot
 	Noted             map[string]PR         `json:"noted_prs,omitempty"`   // by URL: linked PRs outside the listings, from the last gh pass
 	LastNudge         time.Time             `json:"last_nudge"`
@@ -54,7 +54,7 @@ type TickerState struct {
 	VerifyRepos          map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
 	LastOrphanFinish     time.Time             `json:"last_orphan_finish,omitempty"`
 	// PaneReaps holds finished panes waiting out the reaper's grace
-	// period (panereap.go), by bead id.
+	// period (panereap.go), by task id.
 	PaneReaps map[string]paneReapMark `json:"pane_reaps,omitempty"`
 	Orphans   map[string]OrphanMark   `json:"orphans,omitempty"`
 	Blockers  BlockerState            `json:"blockers,omitempty"`
@@ -379,7 +379,7 @@ func (s *tickerStateStore) save(st TickerState) (wroteState bool, err error) {
 type Ticker struct {
 	cfg             Config
 	herdr           Herdr
-	beads           Beads
+	tasks           Tasks
 	gh              GH
 	log             *log.Logger
 	side            *sidebar
@@ -411,25 +411,25 @@ func (t Ticker) clock() time.Time {
 
 func newTicker(cfg Config, logger *log.Logger) Ticker {
 	h := newHerdr().on(cfg.coordSocket())
-	return Ticker{cfg: cfg, herdr: h, beads: Beads{}, gh: GH{repo: cfg.Repo}, log: logger, side: newSidebar(h, cfg.tick(), logger), scheduleGate: &scheduleTickerGate{}, reapGate: &paneReapGate{}}
+	return Ticker{cfg: cfg, herdr: h, tasks: Tasks{}, gh: GH{repo: cfg.Repo}, log: logger, side: newSidebar(h, cfg.tick(), logger), scheduleGate: &scheduleTickerGate{}, reapGate: &paneReapGate{}}
 }
 
-// gather joins beads, agents and PRs into threads. Only beads a worker could
-// be on (in_progress, needs_me, blocked) are threads, while open child beads
-// are still counted so parent beads with open children are not classified as
+// gather joins tasks, agents and PRs into threads. Only tasks a worker could
+// be on (in_progress, needs_me, blocked) are threads, while open child tasks
+// are still counted so parent tasks with open children are not classified as
 // merged.
 func (t Ticker) gather(st *TickerState, now time.Time) ([]Thread, map[string]Agent, error) {
 	threads, _, agents, _, _, _, _, err := t.gatherAll(st, now)
 	return threads, agents, err
 }
 
-func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map[string]Agent, bool, map[string]PR, map[string]PR, bool, error) {
-	all, err := t.beads.NonClosed()
+func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Task, map[string]Agent, bool, map[string]PR, map[string]PR, bool, error) {
+	all, err := t.tasks.NonClosed()
 	if err != nil {
 		return nil, nil, nil, false, nil, nil, false, err
 	}
 	children := openChildCounts(all)
-	var active []Bead
+	var active []Task
 	for _, b := range all {
 		if isActiveStatus(b.Status) {
 			active = append(active, b)
@@ -437,12 +437,12 @@ func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map
 	}
 	agents, agentsComplete, err := t.herdr.observedAgents()
 	if err != nil {
-		// Bead truth is available even if worker transport is not. Return
+		// Task truth is available even if worker transport is not. Return
 		// those observations for desktop alerts only; do not run ordinary
 		// transitions against missing agents or treat them as gone.
 		threads := make([]Thread, len(active))
 		for i, b := range active {
-			threads[i] = Thread{Bead: b, OpenChildren: children[b.ID]}
+			threads[i] = Thread{Task: b, OpenChildren: children[b.ID]}
 		}
 		return threads, all, nil, false, nil, nil, false, err
 	}
@@ -475,7 +475,7 @@ func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map
 				for _, r := range ghRepos {
 					ghSet[r] = true
 				}
-				var ghActive []Bead
+				var ghActive []Task
 				for _, b := range active {
 					if ghSet[filepath.Clean(t.cfg.repoFor(b))] {
 						ghActive = append(ghActive, b)
@@ -512,19 +512,19 @@ func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map
 	return threads, all, byName, agentsComplete, freshPRs, knownPRs, ghRefreshed, nil
 }
 
-// threadFor joins one bead with its agent, by name, and what the last gh pass
+// threadFor joins one task with its agent, by name, and what the last gh pass
 // knows of its PRs and runs.
-func threadFor(cfg Config, st TickerState, b Bead, byName map[string]Agent) Thread {
+func threadFor(cfg Config, st TickerState, b Task, byName map[string]Agent) Thread {
 	return threadForAt(cfg, st, b, byName, time.Now())
 }
 
-func threadForAt(cfg Config, st TickerState, b Bead, byName map[string]Agent, now time.Time) Thread {
+func threadForAt(cfg Config, st TickerState, b Task, byName map[string]Agent, now time.Time) Thread {
 	return threadForAtRaw(cfg, st, b, byName, now, loadAutonomySnapshot(time.Now())).derive()
 }
 
-func threadForAtRaw(cfg Config, st TickerState, b Bead, byName map[string]Agent, now time.Time, auto autonomySnapshot) Thread {
-	th := Thread{Bead: b, Linear: cfg.linearKey(b)}
-	th.Level = auto.beadMark(cfg, b)
+func threadForAtRaw(cfg Config, st TickerState, b Task, byName map[string]Agent, now time.Time, auto autonomySnapshot) Thread {
+	th := Thread{Task: b, Linear: cfg.linearKey(b)}
+	th.Level = auto.taskMark(cfg, b)
 	if a, ok := byName[agentName(b.ID)]; ok {
 		th.Agent = &a
 	}
@@ -555,17 +555,17 @@ func threadForAtRaw(cfg Config, st TickerState, b Bead, byName map[string]Agent,
 	return restoreThreadEvidence(th, st.Threads[b.ID])
 }
 
-func tickerMergePolicyWithAutonomy(cfg Config, b Bead, pr PR, auto autonomySnapshot) MergePolicy {
+func tickerMergePolicyWithAutonomy(cfg Config, b Task, pr PR, auto autonomySnapshot) MergePolicy {
 	class, err := cfg.actionClass(b, "merge", "", "")
 	if m := prURL.FindStringSubmatch(pr.URL); m != nil {
 		_, name, _ := strings.Cut(m[1], "/")
 		class = max(class, cfg.Autonomy.MergeClass[name])
 	}
-	level, _ := auto.beadLevel(cfg, b)
+	level, _ := auto.taskLevel(cfg, b)
 	return mergeTaskPolicy(cfg, b, pr, err == nil && level >= class)
 }
 
-func (t Ticker) refreshPRs(st *TickerState, active []Bead) (map[string]PR, map[string]PR) {
+func (t Ticker) refreshPRs(st *TickerState, active []Task) (map[string]PR, map[string]PR) {
 	if !t.cfg.forgeEnabled() {
 		st.GHFailingIn = nil
 		st.GHFailingFor = time.Time{}
@@ -581,7 +581,7 @@ func (t Ticker) refreshPRs(st *TickerState, active []Bead) (map[string]PR, map[s
 	for _, r := range ghRepos {
 		ghSet[r] = true
 	}
-	var ghActive []Bead
+	var ghActive []Task
 	for _, b := range active {
 		if ghSet[filepath.Clean(t.cfg.repoFor(b))] {
 			ghActive = append(ghActive, b)
@@ -590,12 +590,12 @@ func (t Ticker) refreshPRs(st *TickerState, active []Bead) (map[string]PR, map[s
 	return t.refreshPRsFor(st, ghActive, ghRepos)
 }
 
-func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) (map[string]PR, map[string]PR) {
+func (t Ticker) refreshPRsFor(st *TickerState, active []Task, ghRepos []string) (map[string]PR, map[string]PR) {
 	fresh, known, _ := t.refreshPRsForChecked(st, active, ghRepos)
 	return fresh, known
 }
 
-func (t Ticker) refreshPRsForChecked(st *TickerState, active []Bead, ghRepos []string) (map[string]PR, map[string]PR, error) {
+func (t Ticker) refreshPRsForChecked(st *TickerState, active []Task, ghRepos []string) (map[string]PR, map[string]PR, error) {
 	if len(ghRepos) == 0 {
 		st.GHFailingIn = nil
 		st.GHFailingFor = time.Time{}
@@ -661,7 +661,7 @@ func (t Ticker) refreshPRsForChecked(st *TickerState, active []Bead, ghRepos []s
 					byURL[u] = pr
 				}
 			}
-			pr, m, ok := prForBead(b, t.cfg.BranchPrefix, own, byURL, owner)
+			pr, m, ok := prForTask(b, t.cfg.BranchPrefix, own, byURL, owner)
 			merged[i] = m
 			sels[i] = selection{pr: pr, ok: ok, listed: true, needDetail: ok && pr.State == "OPEN"}
 			if sels[i].needDetail && !seenURL[pr.URL] {
@@ -706,11 +706,11 @@ func (t Ticker) refreshPRsForChecked(st *TickerState, active []Bead, ghRepos []s
 			found[i] = &old
 		}
 	} else {
-		// CLI fallback: each bead costs a gh pr view or two; run them a few at a
-		// time so a pass over dozens of beads doesn't take a minute.
+		// CLI fallback: each task costs a gh pr view or two; run them a few at a
+		// time so a pass over dozens of tasks doesn't take a minute.
 		detailErrs := make([]error, len(active))
 		eachLimit(len(active), ghParallel, func(i int) {
-			pr, m, ok, derr := t.beadPRWithErr(st, active[i], mine, inList, noted, owner)
+			pr, m, ok, derr := t.taskPRWithErr(st, active[i], mine, inList, noted, owner)
 			if ok {
 				found[i] = &pr
 			}
@@ -860,15 +860,15 @@ func (t Ticker) mineReposWithErr(ghRepos []string) (map[string][]PR, []string, m
 	return mine, failingIn, failingErrs
 }
 
-// beadPR is the PR b is delivered through, in full detail when open, and b's
+// taskPR is the PR b is delivered through, in full detail when open, and b's
 // merged PRs; false when it has none or its detail can't be fetched and
 // nothing older stands in.
-func (t Ticker) beadPR(st *TickerState, b Bead, mine map[string][]PR, inList, noted map[string]PR, owner func(PR) string) (PR, []PR, bool) {
-	pr, merged, ok, _ := t.beadPRWithErr(st, b, mine, inList, noted, owner)
+func (t Ticker) taskPR(st *TickerState, b Task, mine map[string][]PR, inList, noted map[string]PR, owner func(PR) string) (PR, []PR, bool) {
+	pr, merged, ok, _ := t.taskPRWithErr(st, b, mine, inList, noted, owner)
 	return pr, merged, ok
 }
 
-func (t Ticker) beadPRWithErr(st *TickerState, b Bead, mine map[string][]PR, inList, noted map[string]PR, owner func(PR) string) (PR, []PR, bool, error) {
+func (t Ticker) taskPRWithErr(st *TickerState, b Task, mine map[string][]PR, inList, noted map[string]PR, owner func(PR) string) (PR, []PR, bool, error) {
 	own, listed := repoPRs(t.cfg, b, mine)
 	if !listed {
 		old, ok := st.PRs[b.ID]
@@ -883,7 +883,7 @@ func (t Ticker) beadPRWithErr(st *TickerState, b Bead, mine map[string][]PR, inL
 			byURL[u] = pr
 		}
 	}
-	pr, merged, ok := prForBead(b, t.cfg.BranchPrefix, own, byURL, owner)
+	pr, merged, ok := prForTask(b, t.cfg.BranchPrefix, own, byURL, owner)
 	if !ok || pr.State != "OPEN" {
 		return pr, merged, ok, nil
 	}
@@ -907,30 +907,30 @@ func (t Ticker) beadPRWithErr(st *TickerState, b Bead, mine map[string][]PR, inL
 	return old, merged, true, detailErr
 }
 
-// notedPRs looks up, by URL, the PRs active beads' notes link that no repo
+// notedPRs looks up, by URL, the PRs active tasks' notes link that no repo
 // listing holds: another repository's, or one past the listing's 100.
-func (t Ticker) notedPRs(st *TickerState, active []Bead, mine map[string][]PR, inList map[string]PR) map[string]PR {
+func (t Ticker) notedPRs(st *TickerState, active []Task, mine map[string][]PR, inList map[string]PR) map[string]PR {
 	noted, _ := t.notedPRsWithErr(st, active, mine, inList)
 	return noted
 }
 
-func (t Ticker) notedPRsWithErr(st *TickerState, active []Bead, mine map[string][]PR, inList map[string]PR) (map[string]PR, error) {
+func (t Ticker) notedPRsWithErr(st *TickerState, active []Task, mine map[string][]PR, inList map[string]PR) (map[string]PR, error) {
 	noted, err := nextNotedWithErr(t.cfg, st.Noted, active, mine, inList, t.gh.Lookup, t.log.Printf)
 	st.Noted = noted
 	return st.Noted, err
 }
 
-// nextNoted is notedPRs given the last pass's. Beads link dozens of PRs, and a
+// nextNoted is notedPRs given the last pass's. Tasks link dozens of PRs, and a
 // gh pr view each every pass spent most of the hourly GraphQL budget, so they
 // come in one batched lookup, and a PR already seen merged, which can't
 // change, isn't asked for again. When the lookup fails a PR keeps what the
 // last pass found.
-func nextNoted(cfg Config, prev map[string]PR, active []Bead, mine map[string][]PR, inList map[string]PR, lookup func([]string) (map[string]PR, error), logf func(string, ...any)) map[string]PR {
+func nextNoted(cfg Config, prev map[string]PR, active []Task, mine map[string][]PR, inList map[string]PR, lookup func([]string) (map[string]PR, error), logf func(string, ...any)) map[string]PR {
 	known, _ := nextNotedWithErr(cfg, prev, active, mine, inList, lookup, logf)
 	return known
 }
 
-func nextNotedWithErr(cfg Config, prev map[string]PR, active []Bead, mine map[string][]PR, inList map[string]PR, lookup func([]string) (map[string]PR, error), logf func(string, ...any)) (map[string]PR, error) {
+func nextNotedWithErr(cfg Config, prev map[string]PR, active []Task, mine map[string][]PR, inList map[string]PR, lookup func([]string) (map[string]PR, error), logf func(string, ...any)) (map[string]PR, error) {
 	known := map[string]PR{}
 	var want []string
 	for _, b := range active {
@@ -1031,19 +1031,19 @@ func applyGates(prs map[string]PR, gates map[string]MergeGate) {
 	}
 }
 
-// repoPRs is the PR listing of the bead's own repository, or false when
+// repoPRs is the PR listing of the task's own repository, or false when
 // listing it failed this pass.
-func repoPRs(cfg Config, b Bead, mine map[string][]PR) ([]PR, bool) {
+func repoPRs(cfg Config, b Task, mine map[string][]PR) ([]PR, bool) {
 	prs, ok := mine[filepath.Clean(cfg.repoFor(b))]
 	return prs, ok
 }
 
-// prOwner names the active bead whose branch a PR is on, or "". Branch names
-// are per repository, so the PR must also be listed in that bead's own
-// repository, where the bead itself finds it.
-func prOwner(cfg Config, active []Bead, mine map[string][]PR) func(PR) string {
+// prOwner names the active task whose branch a PR is on, or "". Branch names
+// are per repository, so the PR must also be listed in that task's own
+// repository, where the task itself finds it.
+func prOwner(cfg Config, active []Task, mine map[string][]PR) func(PR) string {
 	return func(pr PR) string {
-		b, ok := beadForBranch(cfg.BranchPrefix, pr.Head, active)
+		b, ok := taskForBranch(cfg.BranchPrefix, pr.Head, active)
 		if !ok {
 			return ""
 		}
@@ -1082,12 +1082,12 @@ func deskHealthRow(cfg Config, h boardHealth, agents map[string]Agent) (sidebarR
 }
 
 // once runs one pass: sidebar rows, events, prompts to threads, a nudge to the
-// coordinator, and closing up beads that left the active set.
+// coordinator, and closing up tasks that left the active set.
 func (t Ticker) once(st *TickerState) error {
 	now := t.clock()
-	threads, allBeads, agents, agentsComplete, freshPRs, knownPRs, ghRefreshed, err := t.gatherAll(st, now)
+	threads, allTasks, agents, agentsComplete, freshPRs, knownPRs, ghRefreshed, err := t.gatherAll(st, now)
 	if err != nil {
-		if threads != nil { // canonical Beads read succeeded; agents are unknown
+		if threads != nil { // canonical Tasks read succeeded; agents are unknown
 			pushThreads := decisionBatchPushable(t.cfg, threads) // decision_batch.go: held questions wait for their batch
 			if notifyErr := reconcileDesktopWith(pushThreads, nil, t.cfg.Desktop, now, submitDesktopMessage); notifyErr != nil {
 				t.log.Printf("desktop notifications: %v", notifyErr)
@@ -1107,14 +1107,14 @@ func (t Ticker) once(st *TickerState) error {
 	}
 	needsMe := map[string]bool{}
 	for _, th := range threads {
-		needsMe[agentName(th.Bead.ID)] = th.Bead.Status == StatusNeedsMe
+		needsMe[agentName(th.Task.ID)] = th.Task.Status == StatusNeedsMe
 	}
 	events, err := expireLeases(t.cfg, liveAutonomyEnv(t.cfg, t.herdr), now)
 	if err != nil {
 		t.log.Printf("autonomy leases: %v", err)
 	}
 	for _, e := range events {
-		t.log.Printf("%s: %s", orDash(e.Bead), e.Summary)
+		t.log.Printf("%s: %s", orDash(e.Task), e.Summary)
 		if err := writeEvent(e); err != nil {
 			t.log.Printf("inbox: %v", err)
 		}
@@ -1149,7 +1149,7 @@ func (t Ticker) once(st *TickerState) error {
 	current := map[string]bool{}
 	promptedThisTick := map[string]bool{}
 	for i, th := range threads {
-		id := th.Bead.ID
+		id := th.Task.ID
 		current[id] = true
 		prev, seen := st.Threads[id]
 		if th.Agent != nil && th.Agent.Status == "blocked" {
@@ -1213,7 +1213,7 @@ func (t Ticker) once(st *TickerState) error {
 		alertThreads = append(alertThreads, th)
 		desktopMilestones = append(desktopMilestones, transitionMilestones(th, prev, !seen)...)
 		if out.Notify && desktopReason(th) == "" && classify(th) != GroupNeedsYou {
-			if err := t.herdr.Notify(fmt.Sprintf("%s: %s", id, classify(th)), shortTitle(th.Bead.Title, 60)); err != nil {
+			if err := t.herdr.Notify(fmt.Sprintf("%s: %s", id, classify(th)), shortTitle(th.Task.Title, 60)); err != nil {
 				t.log.Printf("desktop notification submission failed: %v", err)
 			}
 		}
@@ -1222,7 +1222,7 @@ func (t Ticker) once(st *TickerState) error {
 			// A needs_me thread waits on the user; typing into it would land
 			// in the middle of that wait. Its prompts wait until it is answered.
 			// A worker due a relaunch gets nothing else first (D8).
-			if len(snap.Pending) > 0 && !headlessOwned(id) && th.Bead.Status != StatusNeedsMe && !relaunch[agentName(id)] && deliverable(snap, now, t.cfg.idle()) {
+			if len(snap.Pending) > 0 && !headlessOwned(id) && th.Task.Status != StatusNeedsMe && !relaunch[agentName(id)] && deliverable(snap, now, t.cfg.idle()) {
 				text := strings.Join(snap.Pending, "\n\n")
 				if _, err := promptPiAgent(t.herdr, *th.Agent, text); err != nil {
 					t.log.Printf("prompt %s: %v", id, err)
@@ -1252,7 +1252,7 @@ func (t Ticker) once(st *TickerState) error {
 		health = computeBoardHealth(t.cfg, now, agents)
 		desktopMilestones = append(desktopMilestones, flipStalledDelegations(health.Stalled, now, t.log.Printf)...)
 	}
-	if err := reconcileInbox(alertThreads, t.beads.Show); err != nil {
+	if err := reconcileInbox(alertThreads, t.tasks.Show); err != nil {
 		t.log.Printf("inbox reconciliation: %v", err)
 	}
 	pushThreads := decisionBatchPushable(t.cfg, alertThreads) // decision_batch.go: held questions wait for their batch
@@ -1278,19 +1278,19 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		t.leftActive(st, id, prev, agents, now)
 	}
-	t.reapPanesWithAll(st, threads, allBeads, true, agents, agentsComplete, promptedThisTick, now)
-	t.workerPanes(allBeads, agents, agentsComplete, now) // workers.go
+	t.reapPanesWithAll(st, threads, allTasks, true, agents, agentsComplete, promptedThisTick, now)
+	t.workerPanes(allTasks, agents, agentsComplete, now) // workers.go
 	if verifyDue(t.cfg, *st, now) {
 		t.verifyWithHealth(st, now)
 	}
 	if orphanFinishDue(t.cfg, *st, now) {
-		t.orphanFinish(st, allBeads, agents, agentsComplete, now)
+		t.orphanFinish(st, allTasks, agents, agentsComplete, now)
 	}
-	t.checkBlockers(st, allBeads, threads, agents, agentsComplete, freshPRs, knownPRs, ghRefreshed, promptedThisTick, relaunch, watchOutcomes, now)
+	t.checkBlockers(st, allTasks, threads, agents, agentsComplete, freshPRs, knownPRs, ghRefreshed, promptedThisTick, relaunch, watchOutcomes, now)
 	t.checkReviewLoops(threads, now)
 	t.processJobs(st, threads, agents, now)
-	t.checkSchedules(allBeads, now)
-	t.runTickHooks(tickPass{Now: now, Threads: threads, AllBeads: allBeads, Agents: agents, AgentsComplete: agentsComplete}) // tickhooks.go
+	t.checkSchedules(allTasks, now)
+	t.runTickHooks(tickPass{Now: now, Threads: threads, AllTasks: allTasks, Agents: agents, AgentsComplete: agentsComplete}) // tickhooks.go
 	t.reviveLayer2(st, agents, agentsComplete, now)                                                                          // coordinator_claude.go
 	t.nudgeCoordinator(st, agents, now)
 	// Delegated mode only: wake and watch the background coordinator when
@@ -1336,7 +1336,7 @@ func (t Ticker) verifyWithEnv(st *TickerState, env verifyEnv, now time.Time) {
 			prev, hadPrev := prevMarks[id]
 			if !hadPrev {
 				// First seen during a Linear outage: leave Linear watermark
-				// empty so recovery re-verifies this bead immediately.
+				// empty so recovery re-verifies this task immediately.
 				m.Linear = ""
 				st.Verified[id] = m
 				continue
@@ -1430,7 +1430,7 @@ func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 		// A needs_me worker waits on the operator, and typing /exit into it would read as
 		// an answer; it relaunches once answered and idle again. Native pi-rpc workers
 		// have no Herdr pane or bypass args and are never relaunched through Herdr.
-		if a == nil || a.Backend == rpcBackend || !agentReady(a) || th.Bead.Status == StatusNeedsMe {
+		if a == nil || a.Backend == rpcBackend || !agentReady(a) || th.Task.Status == StatusNeedsMe {
 			continue
 		}
 		args := t.cfg.bypassArgs(a.Kind)
@@ -1439,14 +1439,14 @@ func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 		}
 		argv, err := t.herdr.ForegroundArgv(a.PaneID)
 		if err != nil {
-			t.log.Printf("launch mode of %s: %v", th.Bead.ID, err)
+			t.log.Printf("launch mode of %s: %v", th.Task.ID, err)
 			continue
 		}
 		if !haveAuto {
 			auto = loadAutonomySnapshot(time.Now())
 			haveAuto = true
 		}
-		lvl, _ := auto.beadLevel(t.cfg, th.Bead)
+		lvl, _ := auto.taskLevel(t.cfg, th.Task)
 		if launchedWith(argv, args) != (lvl == 9) {
 			out[a.Name] = true
 		}
@@ -1472,12 +1472,12 @@ func launchedWith(argv [][]string, args []string) bool {
 // later pass, its agent gone, it is resumed with the right args, keeping the
 // conversation.
 func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
-	id := th.Bead.ID
+	id := th.Task.ID
 	switch {
 	case th.Agent == nil && snap.Relaunch:
 		snap.Relaunch = false
 		mode := "without"
-		if t.cfg.launchBypass(th.Bead, localHost) {
+		if t.cfg.launchBypass(th.Task, localHost) {
 			mode = "with"
 		}
 		// The relaunch carries out a level change already made, so a lowered
@@ -1486,11 +1486,11 @@ func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
 		// not implicitly migrate from a legacy pane.
 		if _, err := resumeWithBackend(t.cfg, t.herdr, []string{id}, "", "herdr", t.cfg.operatorName()); err != nil {
 			t.log.Printf("relaunch %s: %v", id, err)
-			_ = t.beads.Note(id, "quartermaster could not relaunch the worker "+mode+" bypass args after it exited: "+err.Error()+"; `quartermaster resume "+id+"`")
+			_ = t.tasks.Note(id, "quartermaster could not relaunch the worker "+mode+" bypass args after it exited: "+err.Error()+"; `quartermaster resume "+id+"`")
 			return
 		}
 		t.log.Printf("relaunched %s %s bypass args", id, mode)
-		_ = t.beads.Note(id, "quartermaster relaunched the worker "+mode+" its kind's bypass args, to match its autonomy level")
+		_ = t.tasks.Note(id, "quartermaster relaunched the worker "+mode+" its kind's bypass args, to match its autonomy level")
 	case due && th.Agent != nil && th.Agent.Backend != rpcBackend && deliverable(*snap, now, t.cfg.idle()):
 		if err := t.herdr.Prompt(th.Agent.PaneID, "/exit"); err != nil {
 			t.log.Printf("relaunch %s: exit: %v", id, err)
@@ -1532,7 +1532,7 @@ func (t Ticker) readPrompt(a *Agent) *ApprovalPrompt {
 
 // holdWake holds a needs_me thread whose agent woke after its question
 // settled (holdNeedsMeWake) and logs what the transcript says woke it. The
-// bead's status is left alone either way: a prompt in the pane may be an
+// task's status is left alone either way: a prompt in the pane may be an
 // answer or only a readiness check, and only the worker or an answer path
 // can say which.
 func (t Ticker) holdWake(th Thread, prev Snapshot) Thread {
@@ -1540,7 +1540,7 @@ func (t Ticker) holdWake(th Thread, prev Snapshot) Thread {
 	if !held.HeldWake || th.HeldWake {
 		return held
 	}
-	id, since := th.Bead.ID, prev.ReadySince.Format(time.RFC3339)
+	id, since := th.Task.ID, prev.ReadySince.Format(time.RFC3339)
 	switch prompted, known := promptedSince(th.Agent, prev.ReadySince); {
 	case known && !prompted:
 		t.log.Printf("%s woke at needs_me with no prompt since %s; holding needs_me", id, since)
@@ -1552,14 +1552,14 @@ func (t Ticker) holdWake(th Thread, prev Snapshot) Thread {
 	return held
 }
 
-// leftActive handles a bead that is no longer in_progress/needs_me/blocked:
+// leftActive handles a task that is no longer in_progress/needs_me/blocked:
 // usually closed by its thread after the PR merged.
 func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map[string]Agent, now time.Time) {
 	if err := clearQueuedOutbox(agentName(id)); err != nil {
 		t.log.Printf("outbox %s: %v", id, err)
 		return // keep the snapshot so the next pass retries cleanup
 	}
-	b, err := t.beads.Show(id)
+	b, err := t.tasks.Show(id)
 	if err != nil {
 		t.log.Printf("show %s: %v", id, err)
 		delete(st.Threads, id)
@@ -1591,7 +1591,7 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 			summary += fmt.Sprintf(" after PR #%d merged", prev.PRNumber)
 		}
 		// The coordinator may have resolved it before this pass saw it close.
-		if role, rerr := t.cfg.resolveRoleForBead(b, ""); rerr == nil && !role.Worktree {
+		if role, rerr := t.cfg.resolveRoleForTask(b, ""); rerr == nil && !role.Worktree {
 			if _, ok := hasRoleDir(id); ok {
 				summary += fmt.Sprintf("; run `quartermaster resolve %s` to remove its role directory", id)
 			} else {
@@ -1599,7 +1599,7 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 			}
 		} else {
 			wt, _, werr := linkedWorktree(t.cfg, t.herdr, b)
-			if lvl, _ := t.cfg.beadLevel(b, autonomyStopped()); werr == nil && wt == nil {
+			if lvl, _ := t.cfg.taskLevel(b, autonomyStopped()); werr == nil && wt == nil {
 				summary += "; its worktree is already removed"
 			} else if reapPending || (hasAgent && a.Focused) {
 				// The finished pane is still inside its reap grace (or
@@ -1619,7 +1619,7 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 				summary += fmt.Sprintf("; run `quartermaster resolve %s` to remove its worktree", id)
 			}
 		}
-		_ = writeEvent(Event{Bead: id, Kind: "closed", Summary: summary, At: now})
+		_ = writeEvent(Event{Task: id, Kind: "closed", Summary: summary, At: now})
 	}
 	delete(st.Threads, id)
 }
@@ -1645,19 +1645,19 @@ func (t Ticker) checkWatches(threads []Thread, agents map[string]Agent, now time
 	for _, o := range outcomes {
 		switch o.Action {
 		case "triggered":
-			t.log.Printf("watch %s (%s) triggered: %s", o.Watch.ID, o.Watch.Bead, o.Watch.Evidence)
+			t.log.Printf("watch %s (%s) triggered: %s", o.Watch.ID, o.Watch.Task, o.Watch.Evidence)
 		case "expired":
-			t.log.Printf("watch %s (%s) expired", o.Watch.ID, o.Watch.Bead)
+			t.log.Printf("watch %s (%s) expired", o.Watch.ID, o.Watch.Task)
 		case "retired":
-			t.log.Printf("watch %s (%s) retired: %s", o.Watch.ID, o.Watch.Bead, o.Watch.Evidence)
+			t.log.Printf("watch %s (%s) retired: %s", o.Watch.ID, o.Watch.Task, o.Watch.Evidence)
 		case "error":
-			t.log.Printf("watch %s (%s) error (%d): %v", o.Watch.ID, o.Watch.Bead, o.Watch.ConsecutiveErrors, o.Err)
+			t.log.Printf("watch %s (%s) error (%d): %v", o.Watch.ID, o.Watch.Task, o.Watch.ConsecutiveErrors, o.Err)
 		}
 	}
 	return outcomes
 }
 
-func (t Ticker) checkSchedules(allBeads []Bead, now time.Time) {
+func (t Ticker) checkSchedules(allTasks []Task, now time.Time) {
 	if len(t.cfg.Schedules) == 0 {
 		return
 	}
@@ -1681,7 +1681,7 @@ func (t Ticker) checkSchedules(allBeads []Bead, now time.Time) {
 	if env.logf == nil && t.log != nil {
 		env.logf = t.log.Printf
 	}
-	results, err := evaluateSchedulePass(t.cfg, env, allBeads, true, "", false, false, "ticker", anchor)
+	results, err := evaluateSchedulePass(t.cfg, env, allTasks, true, "", false, false, "ticker", anchor)
 	if err != nil {
 		if t.log != nil {
 			t.log.Printf("schedules: %v", err)
@@ -1697,13 +1697,13 @@ func (t Ticker) checkSchedules(allBeads []Bead, now time.Time) {
 	for _, r := range results {
 		switch r.Outcome {
 		case scheduleOutcomeCreated:
-			t.log.Printf("schedule %s created %s", r.Name, r.BeadID)
+			t.log.Printf("schedule %s created %s", r.Name, r.TaskID)
 		case scheduleOutcomeDispatched:
-			t.log.Printf("schedule %s dispatched %s", r.Name, r.BeadID)
+			t.log.Printf("schedule %s dispatched %s", r.Name, r.TaskID)
 		case scheduleOutcomeSkippedActive:
-			t.log.Printf("schedule %s skipped (active %s)", r.Name, r.ActiveBead)
+			t.log.Printf("schedule %s skipped (active %s)", r.Name, r.ActiveTask)
 		case scheduleOutcomeAutonomyDenied:
-			t.log.Printf("schedule %s created %s (auto_dispatch denied: %s)", r.Name, r.BeadID, r.Reason)
+			t.log.Printf("schedule %s created %s (auto_dispatch denied: %s)", r.Name, r.TaskID, r.Reason)
 		case scheduleOutcomeError:
 			t.log.Printf("schedule %s error: %s", r.Name, r.Error)
 		}
@@ -2244,7 +2244,7 @@ func writeEvent(e Event) error {
 
 // inboxEventFileName is the file writeEvent stores e in.
 func inboxEventFileName(e Event) string {
-	return fmt.Sprintf("%d-%s-%s.json", e.At.UnixNano(), agentName(e.Bead), e.Kind)
+	return fmt.Sprintf("%d-%s-%s.json", e.At.UnixNano(), agentName(e.Task), e.Kind)
 }
 
 type InboxItem struct {
@@ -2297,20 +2297,20 @@ func readInbox() ([]InboxItem, error) {
 	return items, nil
 }
 
-// inboxDone retains the bulk CLI: all items, or matching bead IDs/filenames.
+// inboxDone retains the bulk CLI: all items, or matching task IDs/filenames.
 // Interactive views use inboxDoneFiles instead, with the files they displayed.
-func inboxDone(beads []string) (int, error) {
+func inboxDone(tasks []string) (int, error) {
 	items, err := readInbox()
 	if err != nil {
 		return 0, err
 	}
 	want := map[string]bool{}
-	for _, b := range beads {
+	for _, b := range tasks {
 		want[b] = true
 	}
 	var files []string
 	for _, it := range items {
-		if len(want) == 0 || want[it.Bead] || want[it.File] {
+		if len(want) == 0 || want[it.Task] || want[it.File] {
 			files = append(files, it.File)
 		}
 	}
@@ -2318,7 +2318,7 @@ func inboxDone(beads []string) (int, error) {
 }
 
 func (t Ticker) fixNames(st *TickerState) {
-	active, err := t.beads.Active()
+	active, err := t.tasks.Active()
 	if err != nil {
 		return
 	}
@@ -2344,7 +2344,7 @@ func (t Ticker) fixNames(st *TickerState) {
 			t.log.Printf("rename %s: %v", r.Pane, err)
 			continue
 		}
-		why := "it is the only agent in that bead's worktree"
+		why := "it is the only agent in that task's worktree"
 		if isLegacyName(r.From) && r.To == t.cfg.CoordinatorName {
 			why = "the coordinator's name before the rename to " + toolName
 			moveQueuedBrief(r.From, r.To)

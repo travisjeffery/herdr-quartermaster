@@ -101,8 +101,8 @@ func TestTapLinksPromptFreshMintAndEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
 		t.Fatalf("unmarshal resp1: %v", err)
 	}
-	if resp1.Bead != "task-prompt" || resp1.Kind != questionKindPrompt {
-		t.Fatalf("resp1 bead/kind = %+v", resp1)
+	if resp1.Task != "task-prompt" || resp1.Kind != questionKindPrompt {
+		t.Fatalf("resp1 task/kind = %+v", resp1)
 	}
 	if !strings.Contains(resp1.Question, "mkdir -p out2 && touch out2/hello.txt") {
 		t.Fatalf("resp1 question omitted command: %q", resp1.Question)
@@ -119,7 +119,7 @@ func TestTapLinksPromptFreshMintAndEndToEnd(t *testing.T) {
 		}
 		tok := tokenFromTapURL(t, l.URL)
 		claims, err := parseTapToken(s.secret, tok, now)
-		if err != nil || claims.Kind != tapKindPrompt || claims.Bead != "task-prompt" || claims.Hash != wantPrompt.Hash {
+		if err != nil || claims.Kind != tapKindPrompt || claims.Task != "task-prompt" || claims.Hash != wantPrompt.Hash {
 			t.Errorf("link[%d] claims = %+v, err %v", i, claims, err)
 		}
 	}
@@ -180,8 +180,8 @@ func TestTapLinksPiControlAskPrompt(t *testing.T) {
 		Options: []string{"Yes, run it", "No, block it"},
 	}
 	env := promptEnv{
-		show: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusInProgress}, nil
+		show: func(id string) (Task, error) {
+			return Task{ID: id, Status: StatusInProgress}, nil
 		},
 		agent: func(host, name string) (*Agent, error) {
 			return &Agent{Name: name, Status: "blocked", PaneID: "w1:p2", Session: AgentSession{Agent: "pi"}}, nil
@@ -233,9 +233,9 @@ func TestTapLinksNeedsMeQuestionFreshMintAndEndToEnd(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeQuestion(tc.agentStatus)
-			f.bead.ID = "task-42.1"
+			f.task.ID = "task-42.1"
 			if f.agent != nil {
-				f.agent.Name = agentName(f.bead.ID)
+				f.agent.Name = agentName(f.task.ID)
 			}
 			env := f.env()
 			if tc.agentErr != nil {
@@ -258,7 +258,7 @@ func TestTapLinksNeedsMeQuestionFreshMintAndEndToEnd(t *testing.T) {
 			if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
 				t.Fatal(err)
 			}
-			if resp1.Bead != "task-42.1" || resp1.Kind != questionKindNeedsMe {
+			if resp1.Task != "task-42.1" || resp1.Kind != questionKindNeedsMe {
 				t.Fatalf("resp1 = %+v", resp1)
 			}
 			if !strings.Contains(resp1.Question, "Ship to all regions or one first?") {
@@ -297,14 +297,14 @@ func TestTapLinksNeedsMeQuestionFreshMintAndEndToEnd(t *testing.T) {
 			if code, body := tapRequest(s, http.MethodGet, tok1, tapPhoneAddr); code != http.StatusOK || !strings.Contains(body, "Answer 2. One region first, then the rest") {
 				t.Fatalf("confirm with first set = %d %q", code, body)
 			}
-			if f.bead.Status != StatusNeedsMe || len(f.notes) != 0 {
-				t.Fatalf("confirm GET mutated state: status=%s notes=%q", f.bead.Status, f.notes)
+			if f.task.Status != StatusNeedsMe || len(f.notes) != 0 {
+				t.Fatalf("confirm GET mutated state: status=%s notes=%q", f.task.Status, f.notes)
 			}
 			if code, body := tapRequest(s, http.MethodPost, tok1, tapPhoneAddr); code != http.StatusOK || !strings.Contains(body, "Answered") {
 				t.Fatalf("answer with first set = %d %q", code, body)
 			}
-			if f.bead.Status != StatusInProgress {
-				t.Fatalf("status = %s, want in_progress", f.bead.Status)
+			if f.task.Status != StatusInProgress {
+				t.Fatalf("status = %s, want in_progress", f.task.Status)
 			}
 
 			// Second set is now refused because the question was answered.
@@ -335,7 +335,7 @@ func TestTapLinksExpiryBelongsToLinksNotEndpoint(t *testing.T) {
 	tok1 := tokenFromTapURL(t, resp1.Links[0].URL)
 
 	// Past the 15-minute TTL, the minted link returns 410 Gone, while
-	// /tap-links/<bead> mints a fresh working set (never 410).
+	// /tap-links/<task> mints a fresh working set (never 410).
 	now = now.Add(tapTTL + time.Second)
 	if code, _ := tapRequest(s, http.MethodGet, tok1, tapPhoneAddr); code != http.StatusGone {
 		t.Fatalf("expired link GET = %d, want 410", code)
@@ -374,7 +374,7 @@ func TestTapLinksRefusalsAuthAndDisabled(t *testing.T) {
 			t.Fatalf("refused response minted a link: %s", rec.Body.String())
 		}
 		recs, err := readJournal(time.Time{})
-		if err != nil || len(recs) != 1 || recs[0].Kind != journalTap || recs[0].Bead != "task-1" || !strings.HasPrefix(recs[0].Text, "TAP REFUSED:") {
+		if err != nil || len(recs) != 1 || recs[0].Kind != journalTap || recs[0].Task != "task-1" || !strings.HasPrefix(recs[0].Text, "TAP REFUSED:") {
 			t.Fatalf("journal = %+v, err %v", recs, err)
 		}
 	})
@@ -458,7 +458,7 @@ func TestTapLinksRefusalsAuthAndDisabled(t *testing.T) {
 			t.Fatalf("disabled response minted a link: %s", rec.Body.String())
 		}
 		recs, err := readJournal(time.Time{})
-		if err != nil || len(recs) != 1 || recs[0].Kind != journalTap || recs[0].Bead != "task-1" || !strings.HasPrefix(recs[0].Text, "TAP REFUSED:") {
+		if err != nil || len(recs) != 1 || recs[0].Kind != journalTap || recs[0].Task != "task-1" || !strings.HasPrefix(recs[0].Text, "TAP REFUSED:") {
 			t.Fatalf("journal = %+v, err %v", recs, err)
 		}
 	})
@@ -520,21 +520,21 @@ func TestTapLinksNonLiveTargetsReturn404(t *testing.T) {
 		wantPart string
 	}{
 		{
-			name: "bead not found",
+			name: "task not found",
 			env: func() promptEnv {
 				return promptEnv{
-					show: func(id string) (Bead, error) {
-						return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+					show: func(id string) (Task, error) {
+						return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 					},
 				}
 			},
 			wantPart: "not found",
 		},
 		{
-			name: "closed bead",
+			name: "closed task",
 			env: func() promptEnv {
 				return promptEnv{
-					show: func(id string) (Bead, error) { return Bead{ID: id, Status: StatusClosed}, nil },
+					show: func(id string) (Task, error) { return Task{ID: id, Status: StatusClosed}, nil },
 					agent: func(string, string) (*Agent, error) {
 						return &Agent{Name: "task-1", Status: "blocked", PaneID: "w1:p1"}, nil
 					},
@@ -544,21 +544,21 @@ func TestTapLinksNonLiveTargetsReturn404(t *testing.T) {
 			wantPart: "closed",
 		},
 		{
-			name: "RUN bead idle",
+			name: "RUN task idle",
 			env: func() promptEnv {
 				f := newFakeQuestion("idle")
-				f.bead.ID = "task-1"
-				f.bead.Notes = "RUN: aws sso login\nwhy: token expired"
+				f.task.ID = "task-1"
+				f.task.Notes = "RUN: aws sso login\nwhy: token expired"
 				return f.env()
 			},
 			wantPart: "RUN:",
 		},
 		{
-			name: "RUN bead even with blocked pane",
+			name: "RUN task even with blocked pane",
 			env: func() promptEnv {
 				return promptEnv{
-					show: func(id string) (Bead, error) {
-						return Bead{ID: id, Status: StatusNeedsMe, Notes: "RUN: aws sso login\nwhy: expired"}, nil
+					show: func(id string) (Task, error) {
+						return Task{ID: id, Status: StatusNeedsMe, Notes: "RUN: aws sso login\nwhy: expired"}, nil
 					},
 					agent: func(string, string) (*Agent, error) {
 						return &Agent{Name: "task-1", Status: "blocked", PaneID: "w1:p1"}, nil
@@ -572,7 +572,7 @@ func TestTapLinksNonLiveTargetsReturn404(t *testing.T) {
 			name: "needs_me worker working again",
 			env: func() promptEnv {
 				f := newFakeQuestion("working")
-				f.bead.ID = "task-1"
+				f.task.ID = "task-1"
 				return f.env()
 			},
 			wantPart: "working again",
@@ -581,8 +581,8 @@ func TestTapLinksNonLiveTargetsReturn404(t *testing.T) {
 			name: "needs_me already answered",
 			env: func() promptEnv {
 				f := newFakeQuestion("idle")
-				f.bead.ID = "task-1"
-				f.bead.Notes = questionNotes + "\nNEEDS_ME ANSWERED: 1 All regions at once [abcd1234] by TJ via tap"
+				f.task.ID = "task-1"
+				f.task.Notes = questionNotes + "\nNEEDS_ME ANSWERED: 1 All regions at once [abcd1234] by TJ via tap"
 				return f.env()
 			},
 			wantPart: "gone",
@@ -591,8 +591,8 @@ func TestTapLinksNonLiveTargetsReturn404(t *testing.T) {
 			name: "needs_me empty notes",
 			env: func() promptEnv {
 				f := newFakeQuestion("idle")
-				f.bead.ID = "task-1"
-				f.bead.Notes = ""
+				f.task.ID = "task-1"
+				f.task.Notes = ""
 				return f.env()
 			},
 			wantPart: "no live prompt or question",
@@ -606,10 +606,10 @@ func TestTapLinksNonLiveTargetsReturn404(t *testing.T) {
 			wantPart: "no prompt showing",
 		},
 		{
-			name: "in_progress bead with no worker running",
+			name: "in_progress task with no worker running",
 			env: func() promptEnv {
 				return promptEnv{
-					show:  func(id string) (Bead, error) { return Bead{ID: id, Status: StatusInProgress}, nil },
+					show:  func(id string) (Task, error) { return Task{ID: id, Status: StatusInProgress}, nil },
 					agent: func(string, string) (*Agent, error) { return nil, nil },
 				}
 			},
@@ -647,8 +647,8 @@ func TestTapLinksPromptPrecedenceOverNeedsMe(t *testing.T) {
 	wantBash, _ := parsePrompt(bash)
 
 	env := promptEnv{
-		show: func(id string) (Bead, error) {
-			return Bead{ID: id, Status: StatusNeedsMe, Notes: questionNotes}, nil
+		show: func(id string) (Task, error) {
+			return Task{ID: id, Status: StatusNeedsMe, Notes: questionNotes}, nil
 		},
 		agent: func(string, string) (*Agent, error) {
 			return &Agent{Name: "task-both", Status: "blocked", PaneID: "w1:p1"}, nil
@@ -681,27 +681,27 @@ func TestTapLinksMintedURLsNeverPersistedOrLogged(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", stateRoot)
 
 	bash := screen(t, "claude-bash-4.txt")
-	qBead := Bead{ID: "task-q", Status: StatusNeedsMe, Notes: questionNotes}
-	pBead := Bead{ID: "task-p", Status: StatusInProgress}
+	qTask := Task{ID: "task-q", Status: StatusNeedsMe, Notes: questionNotes}
+	pTask := Task{ID: "task-p", Status: StatusInProgress}
 	var notesWritten []string
 	var logLines []string
 
 	env := promptEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			switch id {
-			case pBead.ID:
-				return pBead, nil
-			case qBead.ID:
-				return qBead, nil
+			case pTask.ID:
+				return pTask, nil
+			case qTask.ID:
+				return qTask, nil
 			default:
-				return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
 		},
 		agent: func(host, name string) (*Agent, error) {
 			switch name {
-			case agentName(pBead.ID):
+			case agentName(pTask.ID):
 				return &Agent{Name: name, Status: "blocked", PaneID: "w1:p1"}, nil
-			case agentName(qBead.ID):
+			case agentName(qTask.ID):
 				return &Agent{Name: name, Status: "idle", PaneID: "w1:p2"}, nil
 			default:
 				return nil, nil
@@ -729,7 +729,7 @@ func TestTapLinksMintedURLsNeverPersistedOrLogged(t *testing.T) {
 	}
 
 	var secretsToCheck []string
-	for _, id := range []string{pBead.ID, pBead.ID, qBead.ID, qBead.ID} {
+	for _, id := range []string{pTask.ID, pTask.ID, qTask.ID, qTask.ID} {
 		rec := tapLinksRequest(s, http.MethodGet, "/tap-links/"+id, tapPhoneAddr)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /tap-links/%s = %d %s", id, rec.Code, rec.Body.String())
@@ -781,9 +781,9 @@ func TestTapLinksMintedURLsNeverPersistedOrLogged(t *testing.T) {
 		t.Fatalf("inbox items = %+v, err %v; minting must not write inbox events", items, err)
 	}
 
-	// No bead notes written.
+	// No task notes written.
 	if len(notesWritten) != 0 {
-		t.Fatalf("minting wrote bead notes: %q", notesWritten)
+		t.Fatalf("minting wrote task notes: %q", notesWritten)
 	}
 
 	// No minted URL, token, nonce, or "/tap/" appears in ANY file under stateDir.
@@ -920,9 +920,9 @@ func TestTapLinksBaseURLHandlingAndChangedPrompt(t *testing.T) {
 func TestTapLinksFreeTextOnlyNeedsMeEndToEnd(t *testing.T) {
 	testTapOwnIP(t)
 	f := newFakeQuestion("idle")
-	f.bead.ID = "task-ft"
-	f.bead.Notes = "Should we rename this flag before shipping?\nCLASS: 2 — cli naming"
-	f.agent.Name = agentName(f.bead.ID)
+	f.task.ID = "task-ft"
+	f.task.Notes = "Should we rename this flag before shipping?\nCLASS: 2 — cli naming"
+	f.agent.Name = agentName(f.task.ID)
 
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	s, err := newTapServer(TapConfig{Enabled: true, Devices: []string{"iphone181"}}, f.env())
@@ -941,7 +941,7 @@ func TestTapLinksFreeTextOnlyNeedsMeEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
 		t.Fatal(err)
 	}
-	if resp1.Bead != "task-ft" || resp1.Kind != questionKindNeedsMe || len(resp1.Links) != 0 {
+	if resp1.Task != "task-ft" || resp1.Kind != questionKindNeedsMe || len(resp1.Links) != 0 {
 		t.Fatalf("resp1 = %+v, want needs_me with 0 option links", resp1)
 	}
 	if resp1.FreeText == nil || resp1.FreeText.MaxChars != tapMaxFreeTextRunes {
@@ -970,8 +970,8 @@ func TestTapLinksFreeTextOnlyNeedsMeEndToEnd(t *testing.T) {
 	if code, body := tapFormRequest(s, http.MethodPost, tok1, url.Values{"text": {answerText}}, tapPhoneAddr); code != http.StatusOK || !strings.Contains(body, "Answered") {
 		t.Fatalf("POST answer = %d %q", code, body)
 	}
-	if f.bead.Status != StatusInProgress || len(f.notes) != 1 || !strings.HasSuffix(f.notes[0], ": "+answerText) || len(f.told) != 1 {
-		t.Fatalf("after answer: status=%s notes=%q told=%q", f.bead.Status, f.notes, f.told)
+	if f.task.Status != StatusInProgress || len(f.notes) != 1 || !strings.HasSuffix(f.notes[0], ": "+answerText) || len(f.told) != 1 {
+		t.Fatalf("after answer: status=%s notes=%q told=%q", f.task.Status, f.notes, f.told)
 	}
 
 	// Second link is now refused.

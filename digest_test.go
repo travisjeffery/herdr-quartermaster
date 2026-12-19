@@ -15,17 +15,17 @@ import (
 
 const pr = "https://github.com/acme/app/pull/"
 
-func fixtureBeads(t *testing.T) []Bead {
+func fixtureTasks(t *testing.T) []Task {
 	t.Helper()
-	b, err := os.ReadFile("testdata/digest-beads.json")
+	b, err := os.ReadFile("testdata/digest-tasks.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var beads []Bead
-	if err := json.Unmarshal(b, &beads); err != nil {
+	var tasks []Task
+	if err := json.Unmarshal(b, &tasks); err != nil {
 		t.Fatal(err)
 	}
-	return beads
+	return tasks
 }
 
 func fixturePRs() map[string]DigestPR {
@@ -42,7 +42,7 @@ func fixturePRs() map[string]DigestPR {
 func fixtureInputs(t *testing.T) digestInputs {
 	return digestInputs{
 		cfg:  Config{Tracker: trackerLinear},
-		open: fixtureBeads(t),
+		open: fixtureTasks(t),
 		agents: map[string]Agent{
 			"app-answered": {Name: "app-answered", Status: "working"},
 			"app-prompt":   {Name: "app-prompt", Status: "blocked"},
@@ -57,7 +57,7 @@ func sectionOf(d Digest) map[string]Section {
 	out := map[string]Section{}
 	for s, items := range d.Sections {
 		for _, it := range items {
-			out[it.Bead.ID] = s
+			out[it.Task.ID] = s
 		}
 	}
 	return out
@@ -67,7 +67,7 @@ func item(t *testing.T, d Digest, id string) DigestItem {
 	t.Helper()
 	for _, items := range d.Sections {
 		for _, it := range items {
-			if it.Bead.ID == id {
+			if it.Task.ID == id {
 				return it
 			}
 		}
@@ -85,7 +85,7 @@ func TestDigestSections(t *testing.T) {
 		"app-answered": SecInProgress, // needs_me, but answered: its agent is working again
 		"app-review":   SecInProgress, // the PR is open, but the agent is missing
 		"app-held":     SecBlocked,    // blocked status outranks its open PR
-		"app-dep":      SecBlocked,    // marked next, but an open bead blocks it
+		"app-dep":      SecBlocked,    // marked next, but an open task blocks it
 		"app-wip":      SecRollingOut, // merged, rolling out; its blocker is closed
 		"app-next":     SecReady,
 		"app-epic":     SecBacklog,
@@ -96,16 +96,16 @@ func TestDigestSections(t *testing.T) {
 		if got[id] != s {
 			t.Errorf("%s in %q, want %q", id, got[id], s)
 		}
-		if next.Beads[id] != s {
-			t.Errorf("state remembers %s in %q, want %q", id, next.Beads[id], s)
+		if next.Tasks[id] != s {
+			t.Errorf("state remembers %s in %q, want %q", id, next.Tasks[id], s)
 		}
 	}
 	if len(got) != len(want) || d.Total != len(want) {
-		t.Errorf("sections hold %d beads (total %d), want %d", len(got), d.Total, len(want))
+		t.Errorf("sections hold %d tasks (total %d), want %d", len(got), d.Total, len(want))
 	}
 
 	needs := d.Sections[SecNeedsYou]
-	if ids := []string{needs[0].Bead.ID, needs[1].Bead.ID, needs[2].Bead.ID}; !slices.Equal(ids, []string{"app-ask", "app-run", "app-prompt"}) {
+	if ids := []string{needs[0].Task.ID, needs[1].Task.ID, needs[2].Task.ID}; !slices.Equal(ids, []string{"app-ask", "app-run", "app-prompt"}) {
 		t.Errorf("needs you in order %v, want priority first, then the longest waiting", ids)
 	}
 	if it := item(t, d, "app-review"); it.PR == nil || it.PR.Number != 2 || it.OpenPRs != 1 || it.Linear != "ENG-1024" {
@@ -115,7 +115,7 @@ func TestDigestSections(t *testing.T) {
 		t.Errorf("app-dep blockers = %v", it.Blockers)
 	}
 	if it := item(t, d, "app-next"); it.PR != nil {
-		t.Errorf("an open bead's PR is never looked up, got %+v", it.PR)
+		t.Errorf("an open task's PR is never looked up, got %+v", it.PR)
 	}
 }
 
@@ -166,10 +166,10 @@ func TestDigestDetailLines(t *testing.T) {
 func TestDigestChanges(t *testing.T) {
 	in := fixtureInputs(t)
 	in.prs[pr+"3"] = DigestPR{Number: 3, URL: pr + "3", State: "OPEN", Checks: "PENDING", ReviewDecision: "APPROVED"}
-	in.closed = []Bead{{ID: "app-gone", Title: "Fix the flaky test", Status: StatusClosed, ClosedAt: t0.Add(-30 * time.Minute), CloseReason: "PR #9 merged, CI green"}}
+	in.closed = []Task{{ID: "app-gone", Title: "Fix the flaky test", Status: StatusClosed, ClosedAt: t0.Add(-30 * time.Minute), CloseReason: "PR #9 merged, CI green"}}
 	prev := digestState{
 		At: t0.Add(-time.Hour),
-		Beads: map[string]Section{
+		Tasks: map[string]Section{
 			"app-ask": SecNeedsYou, "app-run": SecInProgress, "app-prompt": SecInProgress,
 			"app-answered": SecNeedsYou, "app-review": SecWaiting, "app-held": SecBlocked,
 			"app-dep": SecReady, "app-wip": SecWaiting, "app-next": SecReady,
@@ -218,8 +218,8 @@ func TestGatherDigestAsksOnlyForUnsettledPRs(t *testing.T) {
 	var asked []string
 	var closedSince time.Time
 	env := digestEnv{
-		open:   func() ([]Bead, error) { return fixtureBeads(t), nil },
-		closed: func(since time.Time) ([]Bead, error) { closedSince = since; return nil, nil },
+		open:   func() ([]Task, error) { return fixtureTasks(t), nil },
+		closed: func(since time.Time) ([]Task, error) { closedSince = since; return nil, nil },
 		agents: func() ([]Agent, error) { return nil, nil },
 		ticker: func() TickerState {
 			return TickerState{PRs: map[string]PR{"app-run": {URL: pr + "6"}, "app-next": {URL: pr + "7"}}}
@@ -237,7 +237,7 @@ func TestGatherDigestAsksOnlyForUnsettledPRs(t *testing.T) {
 	if err != nil || len(warnings) > 0 {
 		t.Fatal(err, warnings)
 	}
-	// #1 merged and #4 closed last time; #7 belongs to an open bead.
+	// #1 merged and #4 closed last time; #7 belongs to an open task.
 	if want := []string{pr + "10", pr + "2", pr + "3", pr + "6"}; !slices.Equal(asked, want) {
 		t.Errorf("asked GitHub about %v, want %v", asked, want)
 	}
@@ -245,7 +245,7 @@ func TestGatherDigestAsksOnlyForUnsettledPRs(t *testing.T) {
 		t.Errorf("settled PR %+v, asked %d in %d queries", in.prs[pr+"1"], in.asked, in.queries)
 	}
 	if !closedSince.Equal(prev.At) {
-		t.Errorf("closed beads since %v, want the last digest %v", closedSince, prev.At)
+		t.Errorf("closed tasks since %v, want the last digest %v", closedSince, prev.At)
 	}
 
 	env.lookup = func([]string) (map[string]DigestPR, int, error) { return nil, 1, errors.New("rate limited") }
@@ -257,7 +257,7 @@ func TestGatherDigestAsksOnlyForUnsettledPRs(t *testing.T) {
 		t.Errorf("a failed lookup keeps the last digest's PRs, got %+v", in.prs)
 	}
 
-	env.open = func() ([]Bead, error) { return nil, errors.New("bd: no database") }
+	env.open = func() ([]Task, error) { return nil, errors.New("bd: no database") }
 	if _, _, err := gatherDigest(env, prev); err == nil {
 		t.Error("a failed bd list is an error")
 	}
@@ -288,12 +288,12 @@ func TestParseDigestPRs(t *testing.T) {
 func TestRenderDigestAndSummary(t *testing.T) {
 	in := fixtureInputs(t)
 	for i := range 7 {
-		in.open = append(in.open, Bead{ID: "app-b" + string(rune('a'+i)), Title: "Backlog item", Status: StatusOpen, Priority: 4})
+		in.open = append(in.open, Task{ID: "app-b" + string(rune('a'+i)), Title: "Backlog item", Status: StatusOpen, Priority: 4})
 	}
 	d, _ := buildDigest(in, digestState{}, nil, t0)
 	out := renderDigest(d)
 	for _, want := range []string{
-		"# Beads digest: 2026-09-24 12:00 UTC",
+		"# Tasks digest: 2026-09-24 12:00 UTC",
 		"3 need you · 0 waiting · 2 blocked · 2 in progress · 0 merged · 1 rolling out · 1 next · 9 backlog · 3 stale (18 open)",
 		"## Changed since the last digest (0)\n\n_Nothing._",
 		"## Needs you (3)\n\n- **app-ask** P1 Pick a rollout order · @claude · STALE since 6h ago\n  - QUESTION:",
@@ -305,10 +305,10 @@ func TestRenderDigestAndSummary(t *testing.T) {
 		}
 	}
 	if !d.worthNotifying() {
-		t.Error("a digest with beads needing the user should notify")
+		t.Error("a digest with tasks needing the user should notify")
 	}
 	title, body := d.summary(2)
-	if title != "Beads: "+d.headline() {
+	if title != "Tasks: "+d.headline() {
 		t.Errorf("title %q", title)
 	}
 	if want := "3 need you; no steps without you\n\nNeeds you:\napp-ask P1 Pick a rollout order (stale 6h ago)\napp-run P2 Rotate the deploy key\n…and 1 more"; body != want {
@@ -386,7 +386,7 @@ func TestDigestInstall(t *testing.T) {
 		}
 		return "", errors.New("not found")
 	}
-	cfg := Config{BeadsDir: "/home/me/src/app/.beads"}
+	cfg := Config{TasksDir: "/home/me/src/app/.beads"}
 	linux := platformEnv{goos: "linux"}
 
 	if _, err := digestInstallOn(linux, cfg, dir, lookPath, systemctl); err == nil {
@@ -417,7 +417,7 @@ func TestDigestInstall(t *testing.T) {
 		!strings.Contains(string(drop), "Environment=PATH=/opt/mise/qm:/usr/local/bin:/usr/bin:/bin\n") {
 		t.Errorf("drop-in:\n%s", drop)
 	}
-	// Postgres store omits BEADS_DIR from the drop-in even when cfg.BeadsDir is populated.
+	// Postgres store omits BEADS_DIR from the drop-in even when cfg.TasksDir is populated.
 	pgCfg := cfg
 	pgCfg.Store.Backend = storeBackendPG
 	if _, err := digestInstallOn(linux, pgCfg, dir, lookPath, systemctl); err != nil {
@@ -480,7 +480,7 @@ func TestSystemdQuote(t *testing.T) {
 func TestRenderDigestJSON(t *testing.T) {
 	in := fixtureInputs(t)
 	for i := range 7 {
-		in.open = append(in.open, Bead{ID: "app-b" + string(rune('a'+i)), Title: "Backlog item", Status: StatusOpen, Priority: 4})
+		in.open = append(in.open, Task{ID: "app-b" + string(rune('a'+i)), Title: "Backlog item", Status: StatusOpen, Priority: 4})
 	}
 	d, _ := buildDigest(in, digestState{}, nil, t0)
 	d.Warnings = []string{"GitHub: rate limited"}
@@ -537,13 +537,13 @@ func TestRenderDigestJSON(t *testing.T) {
 	if got.Waiting == nil || len(got.Waiting) != 0 || got.Merged == nil || len(got.Merged) != 0 {
 		t.Errorf("empty sections should decode as [] not null: waiting=%#v merged=%#v", got.Waiting, got.Merged)
 	}
-	if len(got.NeedsYou) != 3 || got.NeedsYou[0].Bead != "app-ask" || !got.NeedsYou[0].Stale || got.NeedsYou[0].PR == nil || got.NeedsYou[0].PR.Number != 10 {
+	if len(got.NeedsYou) != 3 || got.NeedsYou[0].Task != "app-ask" || !got.NeedsYou[0].Stale || got.NeedsYou[0].PR == nil || got.NeedsYou[0].PR.Number != 10 {
 		t.Errorf("needs_you = %+v", got.NeedsYou)
 	}
 	if len(got.Backlog) != 9 {
 		t.Errorf("backlog len = %d, want all 9 items", len(got.Backlog))
 	}
-	if len(got.Ready) != 1 || got.Ready[0].Bead != "app-next" || got.Ready[0].PR != nil {
+	if len(got.Ready) != 1 || got.Ready[0].Task != "app-next" || got.Ready[0].PR != nil {
 		t.Errorf("ready = %+v", got.Ready)
 	}
 }
@@ -554,7 +554,7 @@ func TestRunDigestJSONPreservesMarkdownAndDelivery(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		in := fixtureInputs(t)
 		env := digestEnv{
-			open: func() ([]Bead, error) { return in.open, nil },
+			open: func() ([]Task, error) { return in.open, nil },
 			agents: func() ([]Agent, error) {
 				var out []Agent
 				for _, a := range in.agents {
@@ -670,8 +670,8 @@ func TestDigestOptInLinearTracking(t *testing.T) {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 			env := digestEnv{
 				cfg:     tc.cfg,
-				open:    func() ([]Bead, error) { return in.open, nil },
-				closed:  func(time.Time) ([]Bead, error) { return nil, nil },
+				open:    func() ([]Task, error) { return in.open, nil },
+				closed:  func(time.Time) ([]Task, error) { return nil, nil },
 				agents:  func() ([]Agent, error) { return nil, nil },
 				ticker:  func() TickerState { return TickerState{} },
 				snoozes: func() SnoozeState { return SnoozeState{} },
@@ -691,7 +691,7 @@ func TestDigestOptInLinearTracking(t *testing.T) {
 			}
 			var parsed struct {
 				InProgress []struct {
-					Bead   string `json:"bead"`
+					Task   string `json:"bead"` // compat: phase B (#434)
 					Linear string `json:"linear"`
 				} `json:"in_progress"`
 			}
@@ -700,7 +700,7 @@ func TestDigestOptInLinearTracking(t *testing.T) {
 			}
 			found := false
 			for _, it := range parsed.InProgress {
-				if it.Bead == "app-review" {
+				if it.Task == "app-review" {
 					found = true
 					if it.Linear != tc.wantLinear {
 						t.Errorf("app-review Linear = %q, want %q", it.Linear, tc.wantLinear)

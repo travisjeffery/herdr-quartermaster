@@ -18,18 +18,18 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
-// verify re-checks stale open beads for evidence that their work is already
+// verify re-checks stale open tasks for evidence that their work is already
 // done, closing the ones the evidence settles and flagging the rest to the
 // coordinator. Nothing is closed on weak evidence, and nothing is closed at
 // all unless auto_close is on.
 
 // Evidence classes, cheapest first.
 const (
-	evLinear    = "linear"    // the bead's Linear issue is Done or Canceled
-	evPR        = "pr"        // every PR the bead links is merged
+	evLinear    = "linear"    // the task's Linear issue is Done or Canceled
+	evPR        = "pr"        // every PR the task links is merged
 	evRefs      = "refs"      // merged PRs since its creation mention its key or id
-	evGone      = "gone"      // the code a bug bead quotes is no longer on main
-	evDuplicate = "duplicate" // a closed bead has the same title or Linear key
+	evGone      = "gone"      // the code a bug task quotes is no longer on main
+	evDuplicate = "duplicate" // a closed task has the same title or Linear key
 )
 
 type evidence struct {
@@ -39,13 +39,13 @@ type evidence struct {
 }
 
 type verdict struct {
-	Bead     Bead
+	Task     Task
 	Evidence []evidence
 	// Action is close, flag or none.
 	Action string
 	// Why is what kept a strong verdict from closing.
 	Why string
-	// Level is the bead's autonomy level the verdict was reached at.
+	// Level is the task's autonomy level the verdict was reached at.
 	Level int
 }
 
@@ -68,15 +68,15 @@ type prRef struct {
 	MergedAt time.Time `json:"mergedAt"`
 	Head     string    `json:"headRefOid"`
 	Branch   string    `json:"headRefName"`
-	// Body is fetched only by the per-repo search, to match beads locally.
+	// Body is fetched only by the per-repo search, to match tasks locally.
 	Body string `json:"body,omitempty"`
 }
 
 // verifyEnv is everything a verify pass reads or changes.
 type verifyEnv struct {
-	beads       func() ([]Bead, error) // every bead not closed
-	closed      func() ([]Bead, error)
-	show        func(id string) (Bead, error)
+	tasks       func() ([]Task, error) // every task not closed
+	closed      func() ([]Task, error)
+	show        func(id string) (Task, error)
 	agents      func() ([]Agent, error)
 	graphqlLeft func() (int, error)
 	linear      func(keys []string) (map[string]linearIssue, error)
@@ -102,11 +102,11 @@ func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
 	gh := GH{repo: cfg.Repo}
 	slugs := map[string]string{}
 	return verifyEnv{
-		beads: func() ([]Bead, error) {
-			return Beads{}.list("--status", strings.Join([]string{StatusOpen, StatusInProgress, StatusBlocked, StatusNeedsMe}, ","))
+		tasks: func() ([]Task, error) {
+			return Tasks{}.list("--status", strings.Join([]string{StatusOpen, StatusInProgress, StatusBlocked, StatusNeedsMe}, ","))
 		},
-		closed:      func() ([]Bead, error) { return Beads{}.list("--status", StatusClosed) },
-		show:        Beads{}.Show,
+		closed:      func() ([]Task, error) { return Tasks{}.list("--status", StatusClosed) },
+		show:        Tasks{}.Show,
 		agents:      h.Agents,
 		graphqlLeft: gh.GraphQLLeft,
 		linear:      linearIssues,
@@ -150,7 +150,7 @@ func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
 		close: func(id, reason string) error {
 			return protocol.RefuseExcludedCloseWriter("verify")
 		},
-		note:  Beads{}.Note,
+		note:  Tasks{}.Note,
 		event: writeEvent,
 	}
 }
@@ -165,9 +165,9 @@ func repoSlug(remote string) string {
 	return ""
 }
 
-// closable is why a bead must not be closed automatically, "" if it may be.
+// closable is why a task must not be closed automatically, "" if it may be.
 // Open children are follow-ups its own evidence says nothing about.
-func closable(b Bead, openChildren int) string {
+func closable(b Task, openChildren int) string {
 	switch {
 	case openChildren > 0:
 		if openChildren == 1 {
@@ -186,10 +186,10 @@ func closable(b Bead, openChildren int) string {
 	return ""
 }
 
-// decide turns a bead's evidence into an action: close only on strong
-// evidence, with auto-close on, for a bead that may be closed.
-func decide(b Bead, ev []evidence, openChildren int, autoClose bool) verdict {
-	v := verdict{Bead: b, Evidence: ev, Action: "none"}
+// decide turns a task's evidence into an action: close only on strong
+// evidence, with auto-close on, for a task that may be closed.
+func decide(b Task, ev []evidence, openChildren int, autoClose bool) verdict {
+	v := verdict{Task: b, Evidence: ev, Action: "none"}
 	if len(ev) == 0 {
 		return v
 	}
@@ -219,7 +219,7 @@ func (v verdict) summary() string {
 }
 
 func (v verdict) line() string {
-	s := fmt.Sprintf("- %s %s: %s", v.Bead.ID, v.Action, shortTitle(v.Bead.Title, 60))
+	s := fmt.Sprintf("- %s %s: %s", v.Task.ID, v.Action, shortTitle(v.Task.Title, 60))
 	if len(v.Evidence) > 0 {
 		s += " — " + v.summary()
 	}
@@ -229,8 +229,8 @@ func (v verdict) line() string {
 	return s
 }
 
-// linearEvidence is (a): the bead's Linear issue is finished. It is never
-// strong: an issue often spans more than the bead's own part of the work.
+// linearEvidence is (a): the task's Linear issue is finished. It is never
+// strong: an issue often spans more than the task's own part of the work.
 func linearEvidence(key string, issues map[string]linearIssue) []evidence {
 	is, ok := issues[key]
 	if !ok || (is.State != "completed" && is.State != "canceled") {
@@ -239,12 +239,12 @@ func linearEvidence(key string, issues map[string]linearIssue) []evidence {
 	return []evidence{{Class: evLinear, Detail: fmt.Sprintf("%s is %s %s", key, is.Name, is.URL)}}
 }
 
-// prEvidence is (b): the bead links PRs, at least one merged and none still
+// prEvidence is (b): the task links PRs, at least one merged and none still
 // open. It is strong only when every linked PR merged, one of them is the
-// bead's own, and the bead doesn't say work remains after the merge; a closed,
-// unmerged one leaves it a flag. A PR that merged before the bead was created
+// task's own, and the task doesn't say work remains after the merge; a closed,
+// unmerged one leaves it a flag. A PR that merged before the task was created
 // and isn't its own is where a follow-up starts, not evidence it is done.
-func prEvidence(b Bead, urls []string, prs map[string]prRef, branchPrefix string) []evidence {
+func prEvidence(b Task, urls []string, prs map[string]prRef, branchPrefix string) []evidence {
 	var merged, unmerged []string
 	owned := false
 	for _, u := range urls {
@@ -282,21 +282,21 @@ func prEvidence(b Bead, urls []string, prs map[string]prRef, branchPrefix string
 	return []evidence{e}
 }
 
-// citedBefore reports a merged PR, not the bead's own, that merged before the
-// bead was created: a follow-up names the PR it builds on.
-func citedBefore(b Bead, pr prRef, branchPrefix string) bool {
+// citedBefore reports a merged PR, not the task's own, that merged before the
+// task was created: a follow-up names the PR it builds on.
+func citedBefore(b Task, pr prRef, branchPrefix string) bool {
 	return pr.State == "MERGED" && !b.CreatedAt.IsZero() && !pr.MergedAt.IsZero() &&
 		pr.MergedAt.Before(b.CreatedAt) && !ownsPR(b, pr, branchPrefix)
 }
 
-// notedOwnPR is a PR a bead's notes record as its own: the "PR: <url>" every
+// notedOwnPR is a PR a task's notes record as its own: the "PR: <url>" every
 // worker notes when it opens one.
 var notedOwnPR = regexp.MustCompile(`(?i)\bPR:\s*(https://github\.com/[\w.-]+/[\w.-]+/pull/\d+)`)
 
-// ownsPR reports whether pr is the bead's own work: noted as its PR, or cut
+// ownsPR reports whether pr is the task's own work: noted as its PR, or cut
 // from its branch. A PR it only mentions may be anyone's.
-func ownsPR(b Bead, pr prRef, branchPrefix string) bool {
-	if pr.Branch != "" && onBeadBranch(branchPrefix, pr.Branch, b) {
+func ownsPR(b Task, pr prRef, branchPrefix string) bool {
+	if pr.Branch != "" && onTaskBranch(branchPrefix, pr.Branch, b) {
 		return true
 	}
 	for _, m := range notedOwnPR.FindAllStringSubmatch(b.Notes, -1) {
@@ -313,13 +313,13 @@ var (
 	// Notes that say something is still to do.
 	openWork = regexp.MustCompile(`(?i:\b(remaining|still (on|to|need|open|fail|broken|pending)|not (yet|done)|todo|follow[- ]up|next step|pending|waiting|deferred|blocked|keep open)\b)|\bOPEN\b`)
 	// verify's own close notes, which quote the PRs it saw and so would hide
-	// the notes before them once the bead is reopened.
+	// the notes before them once the task is reopened.
 	verifyNote = regexp.MustCompile(`(?m)^.*AUTO: \[verify\b.*$`)
 )
 
-// workRemains is why a bead's merged PRs may not finish it: rollout-shaped
+// workRemains is why a task's merged PRs may not finish it: rollout-shaped
 // work, or notes after its last PR link that say work remains. "" if neither.
-func workRemains(b Bead) string {
+func workRemains(b Task) string {
 	if m := rolloutTitle.FindString(b.Title); m != "" {
 		return fmt.Sprintf("its title says %q", strings.ToLower(m))
 	}
@@ -333,12 +333,12 @@ func workRemains(b Bead) string {
 	return ""
 }
 
-// maxSharers is how many beads a merged PR may mention and still be evidence
+// maxSharers is how many tasks a merged PR may mention and still be evidence
 // about one of them; past it, it is an umbrella PR for a whole family.
 const maxSharers = 3
 
-// refEvidence is (c): merged PRs since the bead was created that mention its
-// Linear key or id, other than the ones it links, and few other beads.
+// refEvidence is (c): merged PRs since the task was created that mention its
+// Linear key or id, other than the ones it links, and few other tasks.
 func refEvidence(refs []string, sharers map[string]int) []evidence {
 	var urls []string
 	for _, u := range refs {
@@ -363,7 +363,7 @@ var (
 
 const maxNeedles = 8
 
-// needles are the strings a bug bead quotes or names, and the files it names
+// needles are the strings a bug task quotes or names, and the files it names
 // to look for them in.
 func needles(text string) ([]string, []string) {
 	text = urlSpan.ReplaceAllString(text, " ")
@@ -394,7 +394,7 @@ func needles(text string) ([]string, []string) {
 	return out, files
 }
 
-// pathspecs scopes a grep to the files a bead names, wherever they live.
+// pathspecs scopes a grep to the files a task names, wherever they live.
 func pathspecs(files []string) []string {
 	var out []string
 	for _, f := range files {
@@ -413,10 +413,10 @@ func normTitle(t string) string {
 	return strings.Trim(titleNoise.ReplaceAllString(strings.ToLower(t), " "), " ")
 }
 
-// duplicateEvidence is (e): a closed bead with the same title or Linear key.
-// Beads in one family often share a Linear issue, so a key alone doesn't make
-// a sibling, parent, child or any bead under the same root id a duplicate.
-func duplicateEvidence(cfg Config, b Bead, key string, closed []Bead) []evidence {
+// duplicateEvidence is (e): a closed task with the same title or Linear key.
+// Tasks in one family often share a Linear issue, so a key alone doesn't make
+// a sibling, parent, child or any task under the same root id a duplicate.
+func duplicateEvidence(cfg Config, b Task, key string, closed []Task) []evidence {
 	title := normTitle(b.Title)
 	for _, c := range closed {
 		if c.ID == b.ID {
@@ -434,15 +434,15 @@ func duplicateEvidence(cfg Config, b Bead, key string, closed []Bead) []evidence
 	return nil
 }
 
-// idRoot is the top of a bead's id hierarchy: backend-x for backend-x.20.1.
+// idRoot is the top of a task's id hierarchy: backend-x for backend-x.20.1.
 func idRoot(id string) string {
 	root, _, _ := strings.Cut(id, ".")
 	return root
 }
 
-// verifySearch finds merged PRs in the bead's repo, since it was created, that
+// verifySearch finds merged PRs in the task's repo, since it was created, that
 // mention its Linear key or its id.
-func verifySearch(slug string, b Bead, key string) string {
+func verifySearch(slug string, b Task, key string) string {
 	terms := strconv.Quote(b.ID)
 	if key != "" {
 		terms = strconv.Quote(key) + " OR " + terms
@@ -465,7 +465,7 @@ func applyVerdict(env verifyEnv, v verdict, now time.Time) error {
 		if v.Why != "" {
 			summary += " (strong evidence, not closed: " + v.Why + ")"
 		}
-		return env.event(Event{Bead: v.Bead.ID, Kind: EventLikelyStale, Summary: summary, At: now})
+		return env.event(Event{Task: v.Task.ID, Kind: EventLikelyStale, Summary: summary, At: now})
 	}
 	return nil
 }
@@ -664,19 +664,19 @@ func gitGrep(repo, rev, needle string, paths []string) (bool, error) {
 	return false, fmt.Errorf("git grep: %v: %s", err, strings.TrimSpace(stderr.String()))
 }
 
-// VerifyMark is what a pass knows about a bead: the inputs its evidence was
+// VerifyMark is what a pass knows about a task: the inputs its evidence was
 // built from and the evidence itself. A later pass rebuilds only the classes
 // whose inputs changed, and every class once fullEvery has passed.
 type VerifyMark struct {
-	Updated time.Time `json:"updated"` // the bead's updated_at
+	Updated time.Time `json:"updated"` // the task's updated_at
 	Linear  string    `json:"linear,omitempty"`
 	PRs     string    `json:"prs,omitempty"`  // linked PRs' state and head
 	Main    string    `json:"main,omitempty"` // the default branch head (d) last looked at
-	// Desc is the bead's description, which bd list leaves out.
+	// Desc is the task's description, which bd list leaves out.
 	Desc string `json:"desc,omitempty"`
-	// Refs are the merged PRs (c) found mentioning the bead.
+	// Refs are the merged PRs (c) found mentioning the task.
 	Refs []string `json:"refs,omitempty"`
-	// Present is the code (d) found on main when the bead was opened, Gone the
+	// Present is the code (d) found on main when the task was opened, Gone the
 	// part of it missing at Main, FailedRun the linked run that failed, whose
 	// workflow is watched for a later pass.
 	Present   []string            `json:"present,omitempty"`
@@ -689,7 +689,7 @@ type VerifyMark struct {
 	// last one written to the inbox.
 	Line  string `json:"line,omitempty"`
 	Acted string `json:"acted,omitempty"`
-	// Rejected is the evidence present when the bead's verdict was turned
+	// Rejected is the evidence present when the task's verdict was turned
 	// down, RejectedN the rejections seen; only evidence since then counts.
 	Rejected  []string `json:"rejected,omitempty"`
 	RejectedN int      `json:"rejected_n,omitempty"`
@@ -702,7 +702,7 @@ type VerifyRepo struct {
 	Searched time.Time `json:"searched"`
 }
 
-// fullEvery is how often a bead is re-checked from scratch even when nothing
+// fullEvery is how often a task is re-checked from scratch even when nothing
 // it depends on changed.
 const fullEvery = 24 * time.Hour
 
@@ -710,12 +710,12 @@ const fullEvery = 24 * time.Hour
 // it ran is not missed.
 const searchOverlap = 10 * time.Minute
 
-// verifyCandidates are the beads a pass looks at: not closed, no live agent,
-// untouched for age. Never-checked beads come first, then the least recently
+// verifyCandidates are the tasks a pass looks at: not closed, no live agent,
+// untouched for age. Never-checked tasks come first, then the least recently
 // fully checked.
-func verifyCandidates(beads []Bead, live map[string]bool, marks map[string]VerifyMark, now time.Time, age time.Duration) []Bead {
-	var out []Bead
-	for _, b := range beads {
+func verifyCandidates(tasks []Task, live map[string]bool, marks map[string]VerifyMark, now time.Time, age time.Duration) []Task {
+	var out []Task
+	for _, b := range tasks {
 		if b.Status != StatusClosed && !live[agentName(b.ID)] && now.Sub(b.UpdatedAt) >= age {
 			out = append(out, b)
 		}
@@ -730,10 +730,10 @@ func verifyCandidates(beads []Bead, live map[string]bool, marks map[string]Verif
 	return out
 }
 
-// verifyWork is one bead's place in a pass: what changed and what that costs
+// verifyWork is one task's place in a pass: what changed and what that costs
 // in GitHub calls.
 type verifyWork struct {
-	b      Bead
+	b      Task
 	m      VerifyMark
 	repo   string
 	key    string
@@ -760,7 +760,7 @@ func linearSig(key string, issues map[string]linearIssue) string {
 	return key + "=" + issues[key].State + "@" + issues[key].Updated
 }
 
-// cost is the GitHub calls a bead's work needs beyond the pass's own query: a
+// cost is the GitHub calls a task's work needs beyond the pass's own query: a
 // full check searches for its mentions and looks up its failed run.
 func (w verifyWork) cost() int {
 	if w.skipGH {
@@ -779,7 +779,7 @@ func (w verifyWork) cost() int {
 	return n
 }
 
-// mentions reports whether a merged PR names the bead's id or Linear key.
+// mentions reports whether a merged PR names the task's id or Linear key.
 func mentions(pr prRef, id, key string) bool {
 	text := pr.Title + "\n" + pr.Body
 	for _, t := range []string{id, key} {
@@ -800,12 +800,12 @@ func mentions(pr prRef, id, key string) bool {
 	return false
 }
 
-// plan decides what each bead needs this pass. Linear, linked PRs and newly
+// plan decides what each task needs this pass. Linear, linked PRs and newly
 // merged PRs come from the pass's own queries, so a change there costs
 // nothing more; a moved default branch re-greps a bug's code, which is local;
-// a bug whose quoted code is gone keeps watching its failed workflow. Beads
+// a bug whose quoted code is gone keeps watching its failed workflow. Tasks
 // past the per-pass cap of GitHub calls wait for the next pass, unless named.
-func plan(cfg Config, cands []Bead, marks map[string]VerifyMark, mains map[string]string, issues map[string]linearIssue, prs map[string]prRef, merged map[string][]prRef, usesGH func(string) bool, named bool, now time.Time) (work, deferred []verifyWork) {
+func plan(cfg Config, cands []Task, marks map[string]VerifyMark, mains map[string]string, issues map[string]linearIssue, prs map[string]prRef, merged map[string][]prRef, usesGH func(string) bool, named bool, now time.Time) (work, deferred []verifyWork) {
 	used := 0
 	for _, b := range cands {
 		m := marks[b.ID]
@@ -843,7 +843,7 @@ func plan(cfg Config, cands []Bead, marks map[string]VerifyMark, mains map[strin
 	return work, deferred
 }
 
-// verifyPass checks the stale beads, or the named ones, and with act closes or
+// verifyPass checks the stale tasks, or the named ones, and with act closes or
 // flags them and caches what it found in st. Without act it changes nothing
 // and returns every verdict; with act, only the verdicts that changed.
 func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bool, now time.Time) ([]string, error) {
@@ -858,7 +858,7 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 	cands, children, err := listVerify(cfg, env, marks, ids, now)
 	if err != nil || len(cands) == 0 {
 		if err == nil {
-			return []string{"verify: no stale beads"}, nil
+			return []string{"verify: no stale tasks"}, nil
 		}
 		return nil, err
 	}
@@ -986,14 +986,14 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 		maps.Copy(prs, extra)
 		found = f
 	}
-	var closed []Bead
+	var closed []Task
 	if len(work) > 0 {
 		if closed, err = env.closed(); err != nil {
 			return lines, err
 		}
 	}
 
-	// How many beads each merged PR mentions, this pass's finds included.
+	// How many tasks each merged PR mentions, this pass's finds included.
 	sharers := map[string]int{}
 	seen := map[string]bool{}
 	count := func(id, u string) {
@@ -1069,7 +1069,7 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 		if w.full {
 			m.FullAt = now
 		}
-		lvl, _ := cfg.beadLevel(w.b, autonomyStopped())
+		lvl, _ := cfg.taskLevel(w.b, autonomyStopped())
 		ev := orderedEvidence(m.Evidence)
 		// shortcut: a rejection is dated by the pass that first sees it, so
 		// evidence that arrived between the note and that pass counts as seen.
@@ -1119,7 +1119,7 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 		lines = append(lines, fmt.Sprintf("verify: %d stale, %d checked, %d deferred", len(cands), len(work), len(deferred)))
 	}
 	// A repo's window moves on only once its search ran: the first pass just
-	// records where it is, and the beads' own full checks cover the past.
+	// records where it is, and the tasks' own full checks cover the past.
 	for repo, head := range mains {
 		if head == "" {
 			continue
@@ -1139,10 +1139,10 @@ func verifyPass(cfg Config, env verifyEnv, st *TickerState, ids []string, act bo
 
 var errBudget = errors.New("GitHub budget too low")
 
-// stillClosable re-reads a bead just before it is closed, since a pass's
+// stillClosable re-reads a task just before it is closed, since a pass's
 // lookups take long enough for it to be claimed, noted, given a child or an
 // agent. "" if it may still be closed.
-func stillClosable(env verifyEnv, b Bead) string {
+func stillClosable(env verifyEnv, b Task) string {
 	cur, err := env.show(b.ID)
 	switch {
 	case err != nil:
@@ -1157,9 +1157,9 @@ func stillClosable(env verifyEnv, b Bead) string {
 	if slices.ContainsFunc(agents, func(a Agent) bool { return a.Name == agentName(b.ID) }) {
 		return "an agent started on it during the pass"
 	}
-	all, err := env.beads()
+	all, err := env.tasks()
 	if err != nil {
-		return "could not list beads: " + err.Error()
+		return "could not list tasks: " + err.Error()
 	}
 	children := openChildCounts(all)[b.ID]
 	if why := closable(cur, children); why != "" {
@@ -1169,14 +1169,14 @@ func stillClosable(env verifyEnv, b Bead) string {
 }
 
 // rejectedNote is a note turning a verdict down: the coordinator's or operator's, or
-// verify's or the orphan finisher's own close note on a bead that was reopened since.
+// verify's or the orphan finisher's own close note on a task that was reopened since.
 var rejectedNote = regexp.MustCompile(`(?i)likely[_ -]stale( flag)? rejected|\bkeep open\b|AUTO: \[(?:verify\b[^\]]*\] closed as already done|ticker\b[^\]]*\] orphan finisher closed)`)
 
-// LabelStaleRejected marks a bead whose likely_stale verdict was turned down.
+// LabelStaleRejected marks a task whose likely_stale verdict was turned down.
 const LabelStaleRejected = "stale-rejected"
 
-// rejections counts the times a bead's verdict was turned down.
-func rejections(b Bead) int {
+// rejections counts the times a task's verdict was turned down.
+func rejections(b Task) int {
 	n := len(rejectedNote.FindAllStringIndex(b.Notes, -1))
 	if b.HasLabel(LabelStaleRejected) {
 		n++
@@ -1204,17 +1204,17 @@ func orderedEvidence(m map[string]evidence) []evidence {
 	return out
 }
 
-// listVerify is the stale candidates, or the named beads, with the count of
-// open children of each, and forgets the cache of beads that closed or went
+// listVerify is the stale candidates, or the named tasks, with the count of
+// open children of each, and forgets the cache of tasks that closed or went
 // away.
-func listVerify(cfg Config, env verifyEnv, marks map[string]VerifyMark, ids []string, now time.Time) ([]Bead, map[string]int, error) {
-	all, err := env.beads()
+func listVerify(cfg Config, env verifyEnv, marks map[string]VerifyMark, ids []string, now time.Time) ([]Task, map[string]int, error) {
+	all, err := env.tasks()
 	if err != nil {
 		return nil, nil, err
 	}
 	children := openChildCounts(all)
 	if len(ids) > 0 {
-		var out []Bead
+		var out []Task
 		for _, id := range ids {
 			b, err := env.show(id)
 			if err != nil {
@@ -1233,14 +1233,14 @@ func listVerify(cfg Config, env verifyEnv, marks map[string]VerifyMark, ids []st
 		live[a.Name] = true
 	}
 	for id := range marks {
-		if !slices.ContainsFunc(all, func(b Bead) bool { return b.ID == id }) {
+		if !slices.ContainsFunc(all, func(b Task) bool { return b.ID == id }) {
 			delete(marks, id)
 		}
 	}
 	return verifyCandidates(all, live, marks, now, cfg.staleAge()), children, nil
 }
 
-// updateGone is (d): the code a bug bead quotes was on main when it was opened
+// updateGone is (d): the code a bug task quotes was on main when it was opened
 // and none of it is now. A run it links that failed, followed by a passing run
 // of the same workflow, makes it strong. A full check finds what was there at
 // creation; after that only those strings are looked for, at each new head.
@@ -1297,14 +1297,14 @@ func updateGone(env verifyEnv, m *VerifyMark, w verifyWork, head string) ([]evid
 	return []evidence{e}, nil
 }
 
-func filesIn(b Bead) []string {
+func filesIn(b Task) []string {
 	_, files := needles(b.Title + "\n" + b.Description)
 	return files
 }
 
-// presentCode is the needles of a bug bead that were on main when it was
+// presentCode is the needles of a bug task that were on main when it was
 // opened.
-func presentCode(env verifyEnv, repo string, b Bead) ([]string, error) {
+func presentCode(env verifyEnv, repo string, b Task) ([]string, error) {
 	words, files := needles(b.Title + "\n" + b.Description)
 	if len(words) == 0 || b.CreatedAt.IsZero() {
 		return nil, nil
@@ -1380,7 +1380,7 @@ func init() {
 		st := loadState()
 		loadVerifyStateInto(&st)
 		// The ticker's server: a worker running elsewhere isn't seen otherwise,
-		// and its bead would look unattended.
+		// and its task would look unattended.
 		lines, err := verifyPass(cfg, liveVerifyEnv(cfg, h.on(cfg.coordSocket())), &st, pos, *g.yes, time.Now())
 		fmt.Print(strings.Join(append(lines, ""), "\n"))
 		if *g.yes && !errors.Is(err, errBudget) {

@@ -7,10 +7,10 @@ import (
 
 func TestNameFixes(t *testing.T) {
 	cfg := Config{Repo: "/r", BranchPrefix: "tj/", CoordinatorName: "quartermaster"}
-	a := Bead{ID: "backend-ab12", Title: "Fix the thing", Status: StatusInProgress}
-	b := Bead{ID: "backend-cd34.2", Title: "Other", Status: StatusInProgress}
-	c := Bead{ID: "backend-ef56", Title: "Shared", Status: StatusInProgress}
-	d := Bead{ID: "backend-gh78", Title: "Coordinated", Status: StatusInProgress}
+	a := Task{ID: "backend-ab12", Title: "Fix the thing", Status: StatusInProgress}
+	b := Task{ID: "backend-cd34.2", Title: "Other", Status: StatusInProgress}
+	c := Task{ID: "backend-ef56", Title: "Shared", Status: StatusInProgress}
+	d := Task{ID: "backend-gh78", Title: "Coordinated", Status: StatusInProgress}
 	wts := map[string][]Worktree{"/r": {
 		{Branch: "tj/backend-ab12-fix-the-thing", Path: "/w/ab12", Linked: true},
 		{Branch: "tj/eng-900-renamed-branch", Path: "/w/cd34", Linked: true},
@@ -25,20 +25,20 @@ func TestNameFixes(t *testing.T) {
 		{PaneID: "w3:p2", Name: "y", Cwd: "/w/ef56"},
 		{PaneID: "w4:p1", Name: "quartermaster", Cwd: "/w/gh78"}, // the coordinator is never renamed
 	}
-	got := nameFixes(cfg, []Bead{a, b, c, d}, agents, prs, wts)
+	got := nameFixes(cfg, []Task{a, b, c, d}, agents, prs, wts)
 	want := []rename{{Pane: "w1:p1", From: "herdr-quartermaster", To: "backend-ab12"}, {Pane: "w2:p1", From: "", To: "backend-cd34-2"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
 
 	correct := []Agent{{PaneID: "w1:p1", Name: "backend-ab12", Cwd: "/w/ab12"}}
-	if got := nameFixes(cfg, []Bead{a}, correct, nil, wts); len(got) != 0 {
+	if got := nameFixes(cfg, []Task{a}, correct, nil, wts); len(got) != 0 {
 		t.Fatalf("a correctly named agent was renamed: %+v", got)
 	}
-	// An agent named after another active bead is working that bead; leave it.
+	// An agent named after another active task is working that task; leave it.
 	other := []Agent{{PaneID: "w1:p1", Name: "backend-ef56", Cwd: "/w/ab12"}}
-	if got := nameFixes(cfg, []Bead{a, c}, other, nil, wts); len(got) != 0 {
-		t.Fatalf("stole another bead's agent: %+v", got)
+	if got := nameFixes(cfg, []Task{a, c}, other, nil, wts); len(got) != 0 {
+		t.Fatalf("stole another task's agent: %+v", got)
 	}
 }
 

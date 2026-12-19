@@ -179,7 +179,7 @@ func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error)
 	if err := cfg.Autonomy.validate(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
-	cfg.Repo, cfg.BeadsDir = expandHome(cfg.Repo), expandHome(cfg.BeadsDir)
+	cfg.Repo, cfg.TasksDir = expandHome(cfg.Repo), expandHome(cfg.TasksDir)
 	cfg.HerdrSocket = expandHome(cfg.HerdrSocket)
 	for name, path := range cfg.Repos {
 		cfg.Repos[name] = expandHome(path)
@@ -268,8 +268,8 @@ func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error)
 	if err := cfg.Verifier.validate(); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
-	if cfg.BeadsDir == "" && cfg.Repo != "" {
-		cfg.BeadsDir = filepath.Join(cfg.Repo, ".beads")
+	if cfg.TasksDir == "" && cfg.Repo != "" {
+		cfg.TasksDir = filepath.Join(cfg.Repo, compatTasksDirName)
 	}
 	return cfg, nil
 }

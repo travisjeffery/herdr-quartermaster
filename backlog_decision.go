@@ -54,7 +54,7 @@ func writeBacklogResult(w http.ResponseWriter, outcome, message string) {
 
 func backlogPromptForm(c tapClaims, p ApprovalPrompt, ident tapIdentity) backlogDecisionForm {
 	form := backlogDecisionForm{
-		Kind: tapKindPrompt, Task: c.Bead, Revision: c.Hash, Title: "Approval prompt", Text: p.String(),
+		Kind: tapKindPrompt, Task: c.Task, Revision: c.Hash, Title: "Approval prompt", Text: p.String(),
 		Choice: c.Choice, ChoiceLocked: true, Passkey: ident.SelfHost,
 	}
 	for _, o := range p.Options {
@@ -70,7 +70,7 @@ func backlogQuestionForm(c tapClaims, q NeedsMeQuestion, ident tapIdentity) back
 		text = goalMarkedQuestionText(q)
 	}
 	form := backlogDecisionForm{
-		Kind: tapKindQuestion, Task: c.Bead, Revision: c.Hash, Title: "Needs-you question", Text: text,
+		Kind: tapKindQuestion, Task: c.Task, Revision: c.Hash, Title: "Needs-you question", Text: text,
 		Summary: q.Summary(), Choice: c.Choice, ChoiceLocked: c.Choice != tapChoiceFreeText,
 		MaxChars: tapMaxFreeTextRunes, FreeText: true, Passkey: ident.SelfHost || card, PasskeyCard: card,
 	}
@@ -82,7 +82,7 @@ func backlogQuestionForm(c tapClaims, q NeedsMeQuestion, ident tapIdentity) back
 
 func backlogPlanForm(item inboxPlan, token string, ident tapIdentity) backlogDecisionForm {
 	var text strings.Builder
-	fmt.Fprintf(&text, "Plan %s for %s\nClass %d — level %s\nWhy: %s\n", item.Digest, item.Bead, item.Class, item.Level, item.Why)
+	fmt.Fprintf(&text, "Plan %s for %s\nClass %d — level %s\nWhy: %s\n", item.Digest, item.Task, item.Class, item.Level, item.Why)
 	for i, step := range item.Steps {
 		fmt.Fprintf(&text, "\n%d. %s", i+1, step.Op)
 		if step.Target != "" {
@@ -99,7 +99,7 @@ func backlogPlanForm(item inboxPlan, token string, ident tapIdentity) backlogDec
 		}
 	}
 	return backlogDecisionForm{
-		Kind: "plan", Task: item.Bead, Target: item.Digest, Revision: item.Digest,
+		Kind: "plan", Task: item.Task, Target: item.Digest, Revision: item.Digest,
 		Title: firstNonEmpty(item.Title, "Approve plan "+item.ShortDigest), Text: text.String(),
 		Summary: item.Why, Choice: "approve", ChoiceLocked: true,
 		Options: []backlogDecisionOption{{Number: "approve", Label: "Approve plan " + item.ShortDigest + " as human"}},
@@ -203,7 +203,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 	}
 
 	for _, p := range snap.Prompts {
-		a := CatchupAction{Task: p.Bead, Title: p.Title, Kind: "prompt", Question: strings.Join(p.Lines, "\n"), Class: -1, Hash: p.Hash, Expires: p.Expires, UpdatedAt: p.UpdatedAt}
+		a := CatchupAction{Task: p.Task, Title: p.Title, Kind: "prompt", Question: strings.Join(p.Lines, "\n"), Class: -1, Hash: p.Hash, Expires: p.Expires, UpdatedAt: p.UpdatedAt}
 		if a.Question == "" {
 			a.Question = p.Summary
 		}
@@ -226,7 +226,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 		case q.Kind == "free_text":
 			kind = "question"
 		}
-		a := CatchupAction{Task: q.Bead, Title: q.Title, Kind: kind, Question: q.Question, Details: q.Details, Command: q.RunCommand, Class: -1, Hash: q.decisionHash, UpdatedAt: q.UpdatedAt}
+		a := CatchupAction{Task: q.Task, Title: q.Title, Kind: kind, Question: q.Question, Details: q.Details, Command: q.RunCommand, Class: -1, Hash: q.decisionHash, UpdatedAt: q.UpdatedAt}
 		if q.Class != nil {
 			a.Class = *q.Class
 		}
@@ -256,7 +256,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 	}
 	for _, p := range snap.Plans {
 		a := CatchupAction{
-			Task: p.Bead, Title: firstNonEmpty(p.Title, "Approve plan "+p.ShortDigest), Kind: "plan",
+			Task: p.Task, Title: firstNonEmpty(p.Title, "Approve plan "+p.ShortDigest), Kind: "plan",
 			Question: "Approve checked plan " + p.ShortDigest + "?", Details: p.Why, Class: p.Class,
 			Subject: p.Digest, Path: p.ApprovePath, UpdatedAt: p.UpdatedAt,
 		}
@@ -272,7 +272,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 		// the task.
 		if hasAction(a.Task) {
 			a.Title = firstNonEmpty(p.Title, a.Title)
-			a.Evidence = "task " + p.Bead
+			a.Evidence = "task " + p.Task
 		}
 		c.Actions = append(c.Actions, a)
 	}
@@ -280,11 +280,11 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 	// They join the queue without displacing a task's decision: a task that
 	// already has one keeps it, and the PR stays under its own scope.
 	for _, r := range snap.ReadyToMerge {
-		if hasAction(r.Bead) {
+		if hasAction(r.Task) {
 			continue
 		}
 		a := CatchupAction{
-			Task: r.Bead, Title: firstNonEmpty(r.PRTitle, r.Title), Kind: "merge", Class: r.MergeClass,
+			Task: r.Task, Title: firstNonEmpty(r.PRTitle, r.Title), Kind: "merge", Class: r.MergeClass,
 			Question: fmt.Sprintf("PR #%d is ready to merge.", r.PRNumber), PRNumber: r.PRNumber, PRURL: r.PRURL,
 			Subject: mergeDecisionSubject(r.PRURL, r.HeadSHA),
 		}
@@ -297,7 +297,7 @@ func enrichCatchupBacklog(snap *inboxSnapshot, lineage string) {
 	}
 	for _, r := range snap.HandoffResults {
 		c.Actions = append(c.Actions, CatchupAction{
-			Task: r.Bead, Title: firstNonEmpty(r.Title, "Delegation "+r.ID), Kind: "result", Class: -1,
+			Task: r.Task, Title: firstNonEmpty(r.Title, "Delegation "+r.ID), Kind: "result", Class: -1,
 			Question: "Delegation " + r.State + ".", Details: strings.TrimSpace(strings.Join(nonEmpty(r.Summary, r.Error), "\n\n")), ResultID: r.ID,
 			Subject: r.ID,
 		})

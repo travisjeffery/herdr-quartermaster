@@ -72,7 +72,7 @@ func taskEventData(t *testing.T, r taskEventRow) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r.Kind + " " + ev.Subject.Bead + " " + string(b)
+	return r.Kind + " " + ev.Subject.Task + " " + string(b)
 }
 
 func pgCode(err error) string {
@@ -197,7 +197,7 @@ func TestTaskEvents(t *testing.T) {
 				!slices.Equal(ev.Audience, []string{"operator"}) || ev.Seq != 0 || ev.Text != "" {
 				t.Fatalf("seq %d payload %s does not match its row %+v", r.Seq, r.Payload, r)
 			}
-			if r.Audience != "operator" || !slices.Equal(r.Audiences, []string{"operator"}) || r.TaskID == nil || *r.TaskID != ev.Subject.Bead {
+			if r.Audience != "operator" || !slices.Equal(r.Audiences, []string{"operator"}) || r.TaskID == nil || *r.TaskID != ev.Subject.Task {
 				t.Fatalf("seq %d columns: %+v", r.Seq, r)
 			}
 			if r.Lineage != metaLineage || r.Epoch != metaEpoch || !taskEventLineageRE.MatchString(r.Lineage) || !taskEventEpochRE.MatchString(r.Epoch) {
@@ -212,7 +212,7 @@ func TestTaskEvents(t *testing.T) {
 		}
 
 		// The reader the rest of the system uses sees them, by kind and task.
-		resp, err := es.Poll(ctx, store.EventPollRequest{Since: start, Filter: store.EventFilter{Kinds: []string{"task.*"}, Bead: task.ID, Audiences: []string{"operator"}}, Limit: 100})
+		resp, err := es.Poll(ctx, store.EventPollRequest{Since: start, Filter: store.EventFilter{Kinds: []string{"task.*"}, Task: task.ID, Audiences: []string{"operator"}}, Limit: 100})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -582,7 +582,7 @@ func TestTaskEvents(t *testing.T) {
 					case 1:
 						err = ts.SetLabel(ctx, tasks[w], fmt.Sprintf("l%d", i), true)
 					default:
-						_, err = es.Append(ctx, store.ProtocolEvent{Kind: "run.updated", Subject: store.EventSubject{Bead: tasks[w]}})
+						_, err = es.Append(ctx, store.ProtocolEvent{Kind: "run.updated", Subject: store.EventSubject{Task: tasks[w]}})
 					}
 					if err != nil {
 						errCh <- err
@@ -631,7 +631,7 @@ func TestTaskEvents(t *testing.T) {
 		if _, err := app.AddNote(ctx, task.ID, "a", "old"); err != nil {
 			t.Fatal(err)
 		}
-		oldRun, err := es.Append(ctx, store.ProtocolEvent{Kind: "run.updated", Subject: store.EventSubject{Bead: task.ID}})
+		oldRun, err := es.Append(ctx, store.ProtocolEvent{Kind: "run.updated", Subject: store.EventSubject{Task: task.ID}})
 		if err != nil {
 			t.Fatal(err)
 		}

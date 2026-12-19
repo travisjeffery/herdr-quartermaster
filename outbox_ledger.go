@@ -448,10 +448,10 @@ func digestItemOutboxCandidate(it DigestItem) OutboxCandidate {
 		}
 	}
 	payload := struct {
-		BeadID     string    `json:"bead_id"`
+		TaskID     string    `json:"bead_id"` // compat: phase B (#434)
 		Title      string    `json:"title"`
 		Priority   int       `json:"priority"`
-		BeadStatus string    `json:"bead_status"`
+		TaskStatus string    `json:"bead_status"` // compat: phase B (#434)
 		Section    string    `json:"section"`
 		ThreadKind string    `json:"thread_kind"`
 		Waiting    string    `json:"waiting"`
@@ -464,16 +464,16 @@ func digestItemOutboxCandidate(it DigestItem) OutboxCandidate {
 		OpenPRs    int       `json:"open_prs"`
 		Blockers   []string  `json:"blockers,omitempty"`
 	}{
-		BeadID:     it.Bead.ID,
-		Title:      it.Bead.Title,
-		Priority:   it.Bead.Priority,
-		BeadStatus: it.Bead.Status,
+		TaskID:     it.Task.ID,
+		Title:      it.Task.Title,
+		Priority:   it.Task.Priority,
+		TaskStatus: it.Task.Status,
 		Section:    it.Section.String(),
 		ThreadKind: string(it.State.Kind),
 		Waiting:    string(it.State.Waiting),
 		Command:    it.State.Command,
 		Detail:     itemDetail(it),
-		Asked:      asked(it.Bead),
+		Asked:      asked(it.Task),
 		Parked:     it.Parked,
 		ParkedKind: it.parkedKind,
 		PR:         prd,
@@ -481,7 +481,7 @@ func digestItemOutboxCandidate(it DigestItem) OutboxCandidate {
 		Blockers:   it.Blockers,
 	}
 	return OutboxCandidate{
-		ItemID:      it.Bead.ID,
+		ItemID:      it.Task.ID,
 		Status:      status,
 		ContentHash: outboxContentHash(payload),
 	}
@@ -610,8 +610,8 @@ func deskDecisionOutboxBaseID(d deskDecisionView) string {
 		if d.ID != "" {
 			return "alert:" + d.ID
 		}
-		if d.Bead != "" {
-			return "alert:" + d.Bead
+		if d.Task != "" {
+			return "alert:" + d.Task
 		}
 	case d.Kind == layer2DecisionKind || d.Target != "":
 		target := d.Target
@@ -625,8 +625,8 @@ func deskDecisionOutboxBaseID(d deskDecisionView) string {
 			return d.Kind + ":" + d.ID
 		}
 		return d.Kind + ":" + target
-	case d.Bead != "":
-		return d.Kind + ":" + d.Bead
+	case d.Task != "":
+		return d.Kind + ":" + d.Task
 	}
 	return d.ID
 }
@@ -652,7 +652,7 @@ func deskDecisionOutboxCandidates(decisions []deskDecisionView) []OutboxCandidat
 			status += ":" + d.Reason
 		}
 		payload := struct {
-			Bead           string                `json:"bead"`
+			Task           string                `json:"bead"` // compat: phase B (#434)
 			Target         string                `json:"target"`
 			Kind           string                `json:"kind"`
 			Reason         string                `json:"reason"`
@@ -664,7 +664,7 @@ func deskDecisionOutboxCandidates(decisions []deskDecisionView) []OutboxCandidat
 			Answer         string                `json:"answer"`
 			Summary        string                `json:"summary"`
 		}{
-			Bead:           d.Bead,
+			Task:           d.Task,
 			Target:         d.Target,
 			Kind:           d.Kind,
 			Reason:         d.Reason,
@@ -709,7 +709,7 @@ func applyDeskOutboxLedger(decisions []deskDecisionView, ledger OutboxLedger, no
 // surfacing pending decisions. Any nil callback or lookup error fails closed
 // and keeps the item surfaced intact.
 type PreSurfaceChecker struct {
-	ShowBead  func(id string) (Bead, error)
+	ShowTask  func(id string) (Task, error)
 	LookupPRs func(urls []string) (map[string]DigestPR, int, error)
 	LookupRun func(repo, id string) (Run, error)
 	BranchPR  map[string]string
@@ -720,7 +720,7 @@ type PreSurfaceChecker struct {
 // surfaced on Desk or Digest.
 type PreSurfaceTarget struct {
 	ItemID     string
-	BeadID     string
+	TaskID     string
 	Target     string
 	Kind       string
 	Reason     string
@@ -731,7 +731,7 @@ type PreSurfaceTarget struct {
 	HasTapLink bool
 	Source     *DeskEventSource
 	Clears     *InboxCondition
-	Bead       *Bead
+	Task       *Task
 	Waiting    WaitOn
 	Command    string
 	Agent      string
@@ -744,9 +744,9 @@ type PreSurfaceTarget struct {
 // surfacing it.
 type PreSurfaceResolution struct {
 	ItemID     string `json:"item_id"`
-	Bead       string `json:"bead,omitempty"`
+	Task       string `json:"bead,omitempty"` // compat: phase B (#434)
 	Resolved   bool   `json:"resolved"`
-	BeadClosed bool   `json:"bead_closed,omitempty"`
+	TaskClosed bool   `json:"bead_closed,omitempty"` // compat: phase B (#434)
 	Guarded    bool   `json:"guarded,omitempty"`
 	GuardKind  string `json:"guard_kind,omitempty"`
 	Evidence   string `json:"evidence,omitempty"`
@@ -757,7 +757,7 @@ type PreSurfaceResolution struct {
 // non-CRITICAL:, non-human-gate item is cleared on live re-check.
 type PreSurfaceNote struct {
 	ItemID   string `json:"item_id"`
-	Bead     string `json:"bead,omitempty"`
+	Task     string `json:"bead,omitempty"` // compat: phase B (#434)
 	Evidence string `json:"evidence"`
 }
 
@@ -774,8 +774,8 @@ func livePreSurfaceChecker(cfg Config, st TickerState, threads []Thread) *PreSur
 	}
 	thMap := make(map[string]Thread, len(threads))
 	for _, th := range threads {
-		if th.Bead.ID != "" {
-			thMap[th.Bead.ID] = th
+		if th.Task.ID != "" {
+			thMap[th.Task.ID] = th
 		}
 	}
 	for id, snap := range st.Threads {
@@ -785,7 +785,7 @@ func livePreSurfaceChecker(cfg Config, st TickerState, threads []Thread) *PreSur
 		if snap.AgentStatus != "blocked" && len(snap.Pending) == 0 {
 			continue
 		}
-		th := Thread{Bead: Bead{ID: id}}
+		th := Thread{Task: Task{ID: id}}
 		if snap.AgentStatus != "" {
 			th.Agent = &Agent{Name: agentName(id), Status: snap.AgentStatus}
 		}
@@ -796,7 +796,7 @@ func livePreSurfaceChecker(cfg Config, st TickerState, threads []Thread) *PreSur
 	}
 	gh := GH{repo: cfg.Repo}
 	return &PreSurfaceChecker{
-		ShowBead:  Beads{}.Show,
+		ShowTask:  Tasks{}.Show,
 		LookupPRs: gh.DigestPRs,
 		LookupRun: gh.RunView,
 		BranchPR:  branch,
@@ -817,7 +817,7 @@ func digestPreSurfaceChecker(env digestEnv, in digestInputs) *PreSurfaceChecker 
 		thMap[b.ID] = th
 	}
 	return &PreSurfaceChecker{
-		ShowBead:  env.show,
+		ShowTask:  env.show,
 		LookupPRs: env.lookup,
 		LookupRun: env.lookupRun,
 		BranchPR:  in.branch,
@@ -826,7 +826,7 @@ func digestPreSurfaceChecker(env digestEnv, in digestInputs) *PreSurfaceChecker 
 }
 
 // cachedPreSurfaceChecker memoizes read-only live lookups within one surfacing
-// pass so repeated references to the same bead, PR, or run avoid duplicate
+// pass so repeated references to the same task, PR, or run avoid duplicate
 // subprocess/API calls.
 func (c *PreSurfaceChecker) cached() *PreSurfaceChecker {
 	if c == nil {
@@ -836,18 +836,18 @@ func (c *PreSurfaceChecker) cached() *PreSurfaceChecker {
 		BranchPR: c.BranchPR,
 		Threads:  c.Threads,
 	}
-	if c.ShowBead != nil {
-		type beadRes struct {
-			b   Bead
+	if c.ShowTask != nil {
+		type taskRes struct {
+			b   Task
 			err error
 		}
-		beads := map[string]beadRes{}
-		out.ShowBead = func(id string) (Bead, error) {
-			if r, ok := beads[id]; ok {
+		tasks := map[string]taskRes{}
+		out.ShowTask = func(id string) (Task, error) {
+			if r, ok := tasks[id]; ok {
 				return r.b, r.err
 			}
-			b, err := c.ShowBead(id)
-			beads[id] = beadRes{b: b, err: err}
+			b, err := c.ShowTask(id)
+			tasks[id] = taskRes{b: b, err: err}
 			return b, err
 		}
 	}
@@ -936,11 +936,11 @@ func hasCriticalSignal(notes string) bool {
 	return false
 }
 
-func isRunObligationTarget(t PreSurfaceTarget, liveBead *Bead, th *Thread) bool {
+func isRunObligationTarget(t PreSurfaceTarget, liveTask *Task, th *Thread) bool {
 	if t.Reason == needsMeGateRunCommand || t.Waiting == WaitCommand || strings.TrimSpace(t.Command) != "" {
 		return true
 	}
-	for _, notes := range targetNotes(t, liveBead, th) {
+	for _, notes := range targetNotes(t, liveTask, th) {
 		if hasPendingRun(notes) || pendingCommand(notes) != "" {
 			return true
 		}
@@ -948,32 +948,32 @@ func isRunObligationTarget(t PreSurfaceTarget, liveBead *Bead, th *Thread) bool 
 	return false
 }
 
-func isCriticalTarget(t PreSurfaceTarget, liveBead *Bead, th *Thread) bool {
+func isCriticalTarget(t PreSurfaceTarget, liveTask *Task, th *Thread) bool {
 	if t.Reason == needsMeGateCritical || (t.Class != nil && *t.Class >= 8) {
 		return true
 	}
-	for _, notes := range targetNotes(t, liveBead, th) {
+	for _, notes := range targetNotes(t, liveTask, th) {
 		if hasCriticalSignal(notes) {
 			return true
 		}
 	}
-	if (t.Bead != nil && isCriticalNeedsMe(*t.Bead)) ||
-		(liveBead != nil && isCriticalNeedsMe(*liveBead)) ||
-		(th != nil && isCriticalNeedsMe(th.Bead)) {
+	if (t.Task != nil && isCriticalNeedsMe(*t.Task)) ||
+		(liveTask != nil && isCriticalNeedsMe(*liveTask)) ||
+		(th != nil && isCriticalNeedsMe(th.Task)) {
 		return true
 	}
-	if t.BeadID == "" {
+	if t.TaskID == "" {
 		return false
 	}
-	card, ok := loadQuestionCard(t.BeadID)
+	card, ok := loadQuestionCard(t.TaskID)
 	if !ok || (!card.Critical && (card.Class == nil || *card.Class < 8)) {
 		return false
 	}
 	notes := ""
-	if liveBead != nil {
-		notes = liveBead.Notes
-	} else if t.Bead != nil {
-		notes = t.Bead.Notes
+	if liveTask != nil {
+		notes = liveTask.Notes
+	} else if t.Task != nil {
+		notes = t.Task.Notes
 	}
 	return card.Hash == "" || !questionCardAnswered(notes, card.Hash)
 }
@@ -1003,19 +1003,19 @@ func isHumanGateTarget(t PreSurfaceTarget) bool {
 	}, t.Reason)
 }
 
-func targetNotes(t PreSurfaceTarget, liveBead *Bead, th *Thread) []string {
+func targetNotes(t PreSurfaceTarget, liveTask *Task, th *Thread) []string {
 	var out []string
 	if t.Question != "" {
 		out = append(out, t.Question)
 	}
-	if t.Bead != nil && t.Bead.Notes != "" {
-		out = append(out, t.Bead.Notes)
+	if t.Task != nil && t.Task.Notes != "" {
+		out = append(out, t.Task.Notes)
 	}
-	if liveBead != nil && liveBead.Notes != "" {
-		out = append(out, liveBead.Notes)
+	if liveTask != nil && liveTask.Notes != "" {
+		out = append(out, liveTask.Notes)
 	}
-	if th != nil && th.Bead.Notes != "" {
-		out = append(out, th.Bead.Notes)
+	if th != nil && th.Task.Notes != "" {
+		out = append(out, th.Task.Notes)
 	}
 	return out
 }
@@ -1023,11 +1023,11 @@ func targetNotes(t PreSurfaceTarget, liveBead *Bead, th *Thread) []string {
 // preSurfaceHardGuard enforces the fail-closed hard guard: NEVER auto-clear,
 // downgrade, or bypass ANY outstanding RUN: obligation, ANY CRITICAL: item,
 // ANY active approval prompt, or ANY human gate.
-func preSurfaceHardGuard(t PreSurfaceTarget, liveBead *Bead, th *Thread) (bool, string) {
+func preSurfaceHardGuard(t PreSurfaceTarget, liveTask *Task, th *Thread) (bool, string) {
 	switch {
-	case isRunObligationTarget(t, liveBead, th):
+	case isRunObligationTarget(t, liveTask, th):
 		return true, "run_obligation"
-	case isCriticalTarget(t, liveBead, th):
+	case isCriticalTarget(t, liveTask, th):
 		return true, "critical"
 	case isApprovalPromptTarget(t, th):
 		return true, "approval_prompt"
@@ -1066,120 +1066,120 @@ func hasExplicitQuestionNote(notes string) bool {
 	return false
 }
 
-// hasOpenHumanQuestionGate reports whether an open bead carries an unanswered
+// hasOpenHumanQuestionGate reports whether an open task carries an unanswered
 // human decision question/options gate that a merged PR or passing CI check
 // must never bypass.
-func hasOpenHumanQuestionGate(t PreSurfaceTarget, liveBead Bead) bool {
+func hasOpenHumanQuestionGate(t PreSurfaceTarget, liveTask Task) bool {
 	if t.ExpectHash != "" || len(t.Options) > 0 || t.HasTapLink {
 		return true
 	}
-	if hasExplicitQuestionNote(t.Question) || hasExplicitQuestionNote(liveBead.Notes) {
+	if hasExplicitQuestionNote(t.Question) || hasExplicitQuestionNote(liveTask.Notes) {
 		return true
 	}
-	if liveBead.ID != "" {
-		if card, ok := loadQuestionCard(liveBead.ID); ok && (card.Hash == "" || !questionCardAnswered(liveBead.Notes, card.Hash)) {
+	if liveTask.ID != "" {
+		if card, ok := loadQuestionCard(liveTask.ID); ok && (card.Hash == "" || !questionCardAnswered(liveTask.Notes, card.Hash)) {
 			return true
 		}
 	}
 	return false
 }
 
-// evaluatePreSurface re-verifies live read-only bead, PR, and Actions run
+// evaluatePreSurface re-verifies live read-only task, PR, and Actions run
 // state for t right before surfacing. It is strictly fail-closed: any hard
 // guard, open human question gate, remaining wait, missing checker, or lookup
 // error keeps the item surfaced intact.
 func evaluatePreSurface(t PreSurfaceTarget, checker *PreSurfaceChecker) PreSurfaceResolution {
 	var th *Thread
-	if checker != nil && t.BeadID != "" {
-		if found, ok := checker.Threads[t.BeadID]; ok {
+	if checker != nil && t.TaskID != "" {
+		if found, ok := checker.Threads[t.TaskID]; ok {
 			th = &found
 		}
 	}
 	if guarded, kind := preSurfaceHardGuard(t, nil, th); guarded {
 		return PreSurfaceResolution{
 			ItemID:    t.ItemID,
-			Bead:      t.BeadID,
+			Task:      t.TaskID,
 			Resolved:  false,
 			Guarded:   true,
 			GuardKind: kind,
 		}
 	}
-	if checker == nil || t.BeadID == "" || checker.ShowBead == nil {
-		return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false}
+	if checker == nil || t.TaskID == "" || checker.ShowTask == nil {
+		return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false}
 	}
 
-	liveBead, err := checker.ShowBead(t.BeadID)
+	liveTask, err := checker.ShowTask(t.TaskID)
 	if err != nil {
 		return PreSurfaceResolution{
 			ItemID:    t.ItemID,
-			Bead:      t.BeadID,
+			Task:      t.TaskID,
 			Resolved:  false,
-			LookupErr: fmt.Sprintf("bead %s: %v", t.BeadID, err),
+			LookupErr: fmt.Sprintf("task %s: %v", t.TaskID, err),
 		}
 	}
-	if liveBead.ID != t.BeadID {
+	if liveTask.ID != t.TaskID {
 		return PreSurfaceResolution{
 			ItemID:    t.ItemID,
-			Bead:      t.BeadID,
+			Task:      t.TaskID,
 			Resolved:  false,
-			LookupErr: fmt.Sprintf("bead %s: unexpected live id %q", t.BeadID, liveBead.ID),
+			LookupErr: fmt.Sprintf("task %s: unexpected live id %q", t.TaskID, liveTask.ID),
 		}
 	}
 
-	// Re-check hard guards against live bead state (e.g. newly added RUN:/CRITICAL:).
-	if guarded, kind := preSurfaceHardGuard(t, &liveBead, th); guarded {
+	// Re-check hard guards against live task state (e.g. newly added RUN:/CRITICAL:).
+	if guarded, kind := preSurfaceHardGuard(t, &liveTask, th); guarded {
 		return PreSurfaceResolution{
 			ItemID:    t.ItemID,
-			Bead:      t.BeadID,
+			Task:      t.TaskID,
 			Resolved:  false,
 			Guarded:   true,
 			GuardKind: kind,
 		}
 	}
 
-	// 1. Live bead already closed.
-	if liveBead.Status == StatusClosed {
-		evidence := fmt.Sprintf("bead %s already closed", liveBead.ID)
-		if r := oneLine(liveBead.CloseReason); r != "" {
+	// 1. Live task already closed.
+	if liveTask.Status == StatusClosed {
+		evidence := fmt.Sprintf("task %s already closed", liveTask.ID)
+		if r := oneLine(liveTask.CloseReason); r != "" {
 			evidence += fmt.Sprintf(" (%s)", shortTitle(r, 80))
 		}
 		return PreSurfaceResolution{
 			ItemID:     t.ItemID,
-			Bead:       t.BeadID,
+			Task:       t.TaskID,
 			Resolved:   true,
-			BeadClosed: true,
+			TaskClosed: true,
 			Evidence:   evidence,
 		}
 	}
 
-	// Open bead with an unanswered human question/choice gate must never be
+	// Open task with an unanswered human question/choice gate must never be
 	// bypassed by a merged PR or passing CI check.
-	if hasOpenHumanQuestionGate(t, liveBead) {
+	if hasOpenHumanQuestionGate(t, liveTask) {
 		return PreSurfaceResolution{
 			ItemID:    t.ItemID,
-			Bead:      t.BeadID,
+			Task:      t.TaskID,
 			Resolved:  false,
 			Guarded:   true,
 			GuardKind: "human_gate",
 		}
 	}
 
-	// Rolling-out beads or beads with open blockers still have remaining waits.
-	if liveBead.HasLabel(LabelRollingOut) || len(t.Blockers) > 0 || (th != nil && len(th.Blockers) > 0) {
-		return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false}
+	// Rolling-out tasks or tasks with open blockers still have remaining waits.
+	if liveTask.HasLabel(LabelRollingOut) || len(t.Blockers) > 0 || (th != nil && len(th.Blockers) > 0) {
+		return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false}
 	}
-	if blocked, lookupErr := checkPreSurfaceBlockers(liveBead, checker.ShowBead); blocked || lookupErr != "" {
-		return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false, LookupErr: lookupErr}
+	if blocked, lookupErr := checkPreSurfaceBlockers(liveTask, checker.ShowTask); blocked || lookupErr != "" {
+		return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false, LookupErr: lookupErr}
 	}
 
-	prURLs, runURLs := collectPreSurfaceURLs(t, liveBead, checker.BranchPR)
+	prURLs, runURLs := collectPreSurfaceURLs(t, liveTask, checker.BranchPR)
 	if len(prURLs) == 0 && len(runURLs) == 0 {
-		return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false}
+		return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false}
 	}
 
 	verifiedRuns, runsOK, runErr := verifyPreSurfaceRuns(runURLs, checker.LookupRun)
 	if !runsOK {
-		return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false, LookupErr: runErr}
+		return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false, LookupErr: runErr}
 	}
 	if len(prURLs) > 0 {
 		return verifyPreSurfacePRs(t, prURLs, checker.LookupPRs)
@@ -1188,17 +1188,17 @@ func evaluatePreSurface(t PreSurfaceTarget, checker *PreSurfaceChecker) PreSurfa
 		primary := verifiedRuns[len(verifiedRuns)-1]
 		return PreSurfaceResolution{
 			ItemID:   t.ItemID,
-			Bead:     t.BeadID,
+			Task:     t.TaskID,
 			Resolved: true,
 			Evidence: fmt.Sprintf("Actions run #%d passed with no remaining wait", primary.ID),
 		}
 	}
-	return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false}
+	return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false}
 }
 
-func checkPreSurfaceBlockers(liveBead Bead, show func(string) (Bead, error)) (blocked bool, lookupErr string) {
-	for _, dep := range liveBead.Dependencies {
-		if dep.Type != "blocks" || dep.DependsOn == "" || dep.DependsOn == liveBead.ID {
+func checkPreSurfaceBlockers(liveTask Task, show func(string) (Task, error)) (blocked bool, lookupErr string) {
+	for _, dep := range liveTask.Dependencies {
+		if dep.Type != "blocks" || dep.DependsOn == "" || dep.DependsOn == liveTask.ID {
 			continue
 		}
 		blk, err := show(dep.DependsOn)
@@ -1212,17 +1212,17 @@ func checkPreSurfaceBlockers(liveBead Bead, show func(string) (Bead, error)) (bl
 	return false, ""
 }
 
-func filterForeignBranchPRs(urls []string, beadID string, branch map[string]string) []string {
+func filterForeignBranchPRs(urls []string, taskID string, branch map[string]string) []string {
 	if len(urls) == 0 || len(branch) == 0 {
 		return urls
 	}
-	own := branch[beadID]
+	own := branch[taskID]
 	return slices.DeleteFunc(slices.Clone(urls), func(u string) bool {
 		if u == own {
 			return false
 		}
 		for id, br := range branch {
-			if id != beadID && br == u {
+			if id != taskID && br == u {
 				return true
 			}
 		}
@@ -1230,23 +1230,23 @@ func filterForeignBranchPRs(urls []string, beadID string, branch map[string]stri
 	})
 }
 
-func collectPreSurfaceURLs(t PreSurfaceTarget, liveBead Bead, branch map[string]string) (prURLs, runURLs []string) {
+func collectPreSurfaceURLs(t PreSurfaceTarget, liveTask Task, branch map[string]string) (prURLs, runURLs []string) {
 	prURLs = append(prURLs, t.PRURLs...)
-	if u := branch[t.BeadID]; u != "" {
+	if u := branch[t.TaskID]; u != "" {
 		prURLs = append(prURLs, u)
 	}
-	prURLs = append(prURLs, NotedPRs(liveBead.Notes)...)
+	prURLs = append(prURLs, NotedPRs(liveTask.Notes)...)
 	prURLs = append(prURLs, NotedPRs(t.Question)...)
-	if t.Bead != nil {
-		prURLs = append(prURLs, NotedPRs(t.Bead.Notes)...)
+	if t.Task != nil {
+		prURLs = append(prURLs, NotedPRs(t.Task.Notes)...)
 	}
-	prURLs = filterForeignBranchPRs(dedupe(prURLs), t.BeadID, branch)
+	prURLs = filterForeignBranchPRs(dedupe(prURLs), t.TaskID, branch)
 
 	runURLs = append(runURLs, t.RunURLs...)
-	runURLs = append(runURLs, NotedRuns(liveBead.Notes)...)
+	runURLs = append(runURLs, NotedRuns(liveTask.Notes)...)
 	runURLs = append(runURLs, NotedRuns(t.Question)...)
-	if t.Bead != nil {
-		runURLs = append(runURLs, NotedRuns(t.Bead.Notes)...)
+	if t.Task != nil {
+		runURLs = append(runURLs, NotedRuns(t.Task.Notes)...)
 	}
 	runURLs = dedupe(runURLs)
 	return prURLs, runURLs
@@ -1295,13 +1295,13 @@ func prHasNoRemainingWait(pr DigestPR) bool {
 
 func verifyPreSurfacePRs(t PreSurfaceTarget, prURLs []string, lookupPRs func([]string) (map[string]DigestPR, int, error)) PreSurfaceResolution {
 	if lookupPRs == nil {
-		return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false}
+		return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false}
 	}
 	prs, _, err := lookupPRs(prURLs)
 	if err != nil {
 		return PreSurfaceResolution{
 			ItemID:    t.ItemID,
-			Bead:      t.BeadID,
+			Task:      t.TaskID,
 			Resolved:  false,
 			LookupErr: fmt.Sprintf("PR lookup: %v", err),
 		}
@@ -1312,7 +1312,7 @@ func verifyPreSurfacePRs(t PreSurfaceTarget, prURLs []string, lookupPRs func([]s
 		if !ok || pr.State == "" {
 			return PreSurfaceResolution{
 				ItemID:    t.ItemID,
-				Bead:      t.BeadID,
+				Task:      t.TaskID,
 				Resolved:  false,
 				LookupErr: fmt.Sprintf("PR %s missing from live lookup", u),
 			}
@@ -1323,7 +1323,7 @@ func verifyPreSurfacePRs(t PreSurfaceTarget, prURLs []string, lookupPRs func([]s
 		case "OPEN":
 			openPRs = append(openPRs, pr)
 		default:
-			return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false}
+			return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false}
 		}
 	}
 	if len(openPRs) == 0 && len(settled) > 0 {
@@ -1332,27 +1332,27 @@ func verifyPreSurfacePRs(t PreSurfaceTarget, prURLs []string, lookupPRs func([]s
 		if len(settled) > 1 {
 			evidence += fmt.Sprintf(" (%d PRs settled)", len(settled))
 		}
-		return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: true, Evidence: evidence}
+		return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: true, Evidence: evidence}
 	}
 	if len(openPRs) > 0 {
 		for _, pr := range openPRs {
 			if !prHasNoRemainingWait(pr) {
-				return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false}
+				return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false}
 			}
 		}
 		primary := openPRs[len(openPRs)-1]
 		return PreSurfaceResolution{
 			ItemID:   t.ItemID,
-			Bead:     t.BeadID,
+			Task:     t.TaskID,
 			Resolved: true,
 			Evidence: fmt.Sprintf("blocking checks passed on %s with no remaining wait", primary.name()),
 		}
 	}
-	return PreSurfaceResolution{ItemID: t.ItemID, Bead: t.BeadID, Resolved: false}
+	return PreSurfaceResolution{ItemID: t.ItemID, Task: t.TaskID, Resolved: false}
 }
 
 func preSurfaceTargetFromDigestItem(it DigestItem, branch map[string]string) PreSurfaceTarget {
-	b := it.Bead
+	b := it.Task
 	var prURLs []string
 	if it.PR != nil && it.PR.URL != "" {
 		prURLs = append(prURLs, it.PR.URL)
@@ -1363,10 +1363,10 @@ func preSurfaceTargetFromDigestItem(it DigestItem, branch map[string]string) Pre
 	prURLs = filterForeignBranchPRs(dedupe(append(prURLs, NotedPRs(b.Notes)...)), b.ID, branch)
 	return PreSurfaceTarget{
 		ItemID:   b.ID,
-		BeadID:   b.ID,
+		TaskID:   b.ID,
 		Kind:     "needs_me",
 		Question: activeQuestionText(b.Notes),
-		Bead:     &b,
+		Task:     &b,
 		Waiting:  it.State.Waiting,
 		Command:  it.State.Command,
 		Agent:    it.Agent,
@@ -1379,7 +1379,7 @@ func preSurfaceTargetFromDigestItem(it DigestItem, branch map[string]string) Pre
 func preSurfaceTargetFromDeskDecision(e DeskEventItem, v deskDecisionView) PreSurfaceTarget {
 	return PreSurfaceTarget{
 		ItemID:     v.ID,
-		BeadID:     v.Bead,
+		TaskID:     v.Task,
 		Target:     v.Target,
 		Kind:       v.Kind,
 		Reason:     v.Reason,
@@ -1415,8 +1415,8 @@ func pruneClearedNeedsYouChanges(changes []string, cleared map[string]bool) []st
 // applyDigestPreSurfaceRecheck re-verifies active SecNeedsYou items on d before
 // surfacing. Demonstrably resolved non-guarded items are removed from
 // SecNeedsYou, pruned from stale "needs you:" changes, and recorded as concise
-// factual notes in d.PreSurfaceResolved. Still-open cleared beads remain in
-// next.Beads (and next.PreSurfaceCleared) so subsequent digests do not re-page
+// factual notes in d.PreSurfaceResolved. Still-open cleared tasks remain in
+// next.Tasks (and next.PreSurfaceCleared) so subsequent digests do not re-page
 // every cycle, while a newly appearing real human wait re-surfaces cleanly.
 func applyDigestPreSurfaceRecheck(d *Digest, prev digestState, next *digestState, branch map[string]string, checker *PreSurfaceChecker) {
 	if checker == nil || len(d.Sections[SecNeedsYou]) == 0 {
@@ -1434,23 +1434,23 @@ func applyDigestPreSurfaceRecheck(d *Digest, prev digestState, next *digestState
 		res := evaluatePreSurface(preSurfaceTargetFromDigestItem(it, branch), cached)
 		if !res.Resolved {
 			kept = append(kept, it)
-			if prev.PreSurfaceCleared[it.Bead.ID] && !prev.At.IsZero() {
-				change := fmt.Sprintf("needs you: %s %s", it.Bead.ID, shortTitle(it.Bead.Title, 60))
+			if prev.PreSurfaceCleared[it.Task.ID] && !prev.At.IsZero() {
+				change := fmt.Sprintf("needs you: %s %s", it.Task.ID, shortTitle(it.Task.Title, 60))
 				if !slices.Contains(d.Changes, change) {
 					d.Changes = append(d.Changes, change)
 				}
 			}
 			continue
 		}
-		cleared[it.Bead.ID] = true
+		cleared[it.Task.ID] = true
 		d.PreSurfaceResolved = append(d.PreSurfaceResolved, PreSurfaceNote{
-			ItemID:   it.Bead.ID,
-			Bead:     it.Bead.ID,
+			ItemID:   it.Task.ID,
+			Task:     it.Task.ID,
 			Evidence: res.Evidence,
 		})
-		if res.BeadClosed {
+		if res.TaskClosed {
 			if next != nil {
-				delete(next.Beads, it.Bead.ID)
+				delete(next.Tasks, it.Task.ID)
 			}
 			if d.Total > 0 {
 				d.Total--
@@ -1459,7 +1459,7 @@ func applyDigestPreSurfaceRecheck(d *Digest, prev digestState, next *digestState
 			if next.PreSurfaceCleared == nil {
 				next.PreSurfaceCleared = map[string]bool{}
 			}
-			next.PreSurfaceCleared[it.Bead.ID] = true
+			next.PreSurfaceCleared[it.Task.ID] = true
 		}
 	}
 	d.Sections[SecNeedsYou] = kept
@@ -1489,7 +1489,7 @@ func applyDeskPreSurfaceRecheck(events []DeskEventItem, decisions []deskDecision
 		}
 		resolved = append(resolved, PreSurfaceNote{
 			ItemID:   v.ID,
-			Bead:     v.Bead,
+			Task:     v.Task,
 			Evidence: res.Evidence,
 		})
 	}

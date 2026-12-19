@@ -455,7 +455,7 @@ type fakePane struct {
 
 func (f *fakePane) env() promptEnv {
 	return promptEnv{
-		show: func(id string) (Bead, error) { return Bead{ID: id, Status: StatusInProgress}, nil },
+		show: func(id string) (Task, error) { return Task{ID: id, Status: StatusInProgress}, nil },
 		agent: func(host, name string) (*Agent, error) {
 			return &Agent{Name: name, Status: "blocked", PaneID: "w1:p1"}, nil
 		},
@@ -609,7 +609,7 @@ func TestShowPrompt(t *testing.T) {
 
 func TestBlockedPromptReachesInboxOncePerPrompt(t *testing.T) {
 	bash, _ := parsePrompt(screen(t, "claude-autodeny.txt"))
-	th := thread(bead(StatusInProgress), agent("blocked", 2), nil)
+	th := thread(task(StatusInProgress), agent("blocked", 2), nil)
 	th.Prompt = &bash
 	prev := Snapshot{Group: GroupWorking, AgentStatus: "working"}
 	o := transition(th, prev, false, t0)
@@ -636,7 +636,7 @@ func TestBlockedPromptReachesInboxOncePerPrompt(t *testing.T) {
 	}
 }
 
-// The coordinator answers only within the bead's level, by the class of what
+// The coordinator answers only within the task's level, by the class of what
 // the answer releases; classifier denials, standing options and answers it
 // didn't classify are 9.
 func TestAnswerPromptEnforcesLevel(t *testing.T) {

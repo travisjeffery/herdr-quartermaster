@@ -37,12 +37,12 @@ func structuredQuestion(class int, rec bool, critical bool) string {
 }
 
 func needsMeThread(id, notes string) Thread {
-	return Thread{Bead: Bead{ID: id, Status: StatusNeedsMe, Notes: notes}}.derive()
+	return Thread{Task: Task{ID: id, Status: StatusNeedsMe, Notes: notes}}.derive()
 }
 
 func promptThread(id, hash, countdown string) Thread {
 	p := &ApprovalPrompt{Lines: []string{"Bash command", "rm -rf build", "Do you want to proceed?"}, Options: []PromptOption{{Number: 1, Label: "Yes"}, {Number: 2, Label: "No"}}, Hash: hash, Countdown: countdown}
-	return Thread{Bead: Bead{ID: id, Status: StatusInProgress}, Agent: &Agent{Name: agentName(id), Status: "blocked"}, Prompt: p}.derive()
+	return Thread{Task: Task{ID: id, Status: StatusInProgress}, Agent: &Agent{Name: agentName(id), Status: "blocked"}, Prompt: p}.derive()
 }
 
 func deskFiles(t *testing.T, dir string) []string {
@@ -73,14 +73,14 @@ func TestDeskEventStoreRoundTrip(t *testing.T) {
 	}
 	class, rec := 7, 1
 	decision := DeskEvent{
-		Kind: DeskDecisionNeeded, Bead: "task.one", Class: &class, Question: "Ship it?",
+		Kind: DeskDecisionNeeded, Task: "task.one", Class: &class, Question: "Ship it?",
 		Options:        []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}},
 		Recommendation: &rec, ExpectHash: "abc123", Reason: needsMeGateAboveLevel,
 		TapLinks: []DeskTapLink{{Option: 1, Label: "Yes", URL: "http://100.64.0.1:7777/tap/x", Expires: t0.Add(time.Hour)}},
 		Source:   &DeskEventSource{File: "1-task-one-needs_you.json", Kind: EventNeedsYou, At: t0.Add(-time.Minute)},
-		At:       t0, Clears: &InboxCondition{Kind: "needs_me", Bead: "task.one", Key: "k1"},
+		At:       t0, Clears: &InboxCondition{Kind: "needs_me", Task: "task.one", Key: "k1"},
 	}
-	done := DeskEvent{Kind: DeskDelegationDone, DelegationID: "d-42", Beads: []string{"task.one", "task.two"}, Summary: "shipped", Evidence: []string{"https://example.test/pr/1"}, At: t0}
+	done := DeskEvent{Kind: DeskDelegationDone, DelegationID: "d-42", Tasks: []string{"task.one", "task.two"}, Summary: "shipped", Evidence: []string{"https://example.test/pr/1"}, At: t0}
 	failed := DeskEvent{Kind: DeskDelegationFailed, DelegationID: "d-43", Summary: "could not reproduce", At: t0}
 	var files []string
 	for _, e := range []DeskEvent{decision, done, failed} {
@@ -120,7 +120,7 @@ func TestDeskEventStoreRoundTrip(t *testing.T) {
 		len(got.TapLinks) != 1 || got.Source.Kind != EventNeedsYou || got.Clears.Key != "k1" || !got.At.Equal(t0) {
 		t.Fatalf("decision round trip = %+v", got)
 	}
-	if d := byFile[files[1]]; d.DelegationID != "d-42" || !slices.Equal(d.Beads, []string{"task.one", "task.two"}) || d.Clears == nil || d.Clears.Kind != "manual" {
+	if d := byFile[files[1]]; d.DelegationID != "d-42" || !slices.Equal(d.Tasks, []string{"task.one", "task.two"}) || d.Clears == nil || d.Clears.Kind != "manual" {
 		t.Fatalf("delegation round trip = %+v", d)
 	}
 
@@ -156,12 +156,12 @@ func TestDeskEventStoreRoundTrip(t *testing.T) {
 func TestDeskEventValidation(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cases := map[string]DeskEvent{
-		"unknown kind":           {Kind: "merged", Bead: "b-1", At: t0},
-		"no time":                {Kind: DeskDecisionNeeded, Bead: "b-1"},
+		"unknown kind":           {Kind: "merged", Task: "b-1", At: t0},
+		"no time":                {Kind: DeskDecisionNeeded, Task: "b-1"},
 		"decision with no cause": {Kind: DeskDecisionNeeded, At: t0},
 		"delegation without id":  {Kind: DeskDelegationDone, At: t0},
 		"delegation id path":     {Kind: DeskDelegationFailed, DelegationID: "../../x", At: t0},
-		"mismatched clears":      {Kind: DeskDecisionNeeded, Bead: "b-1", At: t0, Clears: &InboxCondition{Kind: "needs_me", Bead: "b-2"}},
+		"mismatched clears":      {Kind: DeskDecisionNeeded, Task: "b-1", At: t0, Clears: &InboxCondition{Kind: "needs_me", Task: "b-2"}},
 	}
 	for name, e := range cases {
 		if _, err := writeDeskEvent(e); err == nil {
@@ -213,16 +213,16 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 		needsMeThread("ok-1", structuredQuestion(2, true, false)),
 		promptThread("prompt-1", "h-1", ""),
 		promptThread("deny-1", "h-deny", "29 seconds"),
-		{Bead: Bead{ID: "blocked-1", Status: StatusInProgress}, Agent: &Agent{Status: "blocked"}},
-		{Bead: Bead{ID: "busy-1", Status: StatusInProgress}, Agent: &Agent{Status: "working"}},
+		{Task: Task{ID: "blocked-1", Status: StatusInProgress}, Agent: &Agent{Status: "blocked"}},
+		{Task: Task{ID: "busy-1", Status: StatusInProgress}, Agent: &Agent{Status: "working"}},
 		working,
 		unknown,
 	}
 	var tapped []string
 	in := liveInput(threads...)
 	in.tap = func(th Thread, e DeskEvent) []DeskTapLink {
-		tapped = append(tapped, th.Bead.ID)
-		return []DeskTapLink{{Option: 1, Label: "Yes", URL: "http://tap/" + th.Bead.ID}}
+		tapped = append(tapped, th.Task.ID)
+		return []DeskTapLink{{Option: 1, Label: "Yes", URL: "http://tap/" + th.Task.ID}}
 	}
 	// No inbox item exists for any of these: decisions come from live state.
 	if _, err := routeDeskEvents(cfg, in, start); err != nil {
@@ -230,9 +230,9 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	}
 	got := deskByKey(t)
 	want := map[string]string{
-		"needs_me|run-1|" + asked(threads[0].Bead):  needsMeGateRunCommand,
-		"needs_me|dial-1|" + asked(threads[1].Bead): needsMeGateAboveLevel,
-		"needs_me|crit-1|" + asked(threads[2].Bead): needsMeGateCritical,
+		"needs_me|run-1|" + asked(threads[0].Task):  needsMeGateRunCommand,
+		"needs_me|dial-1|" + asked(threads[1].Task): needsMeGateAboveLevel,
+		"needs_me|crit-1|" + asked(threads[2].Task): needsMeGateCritical,
 		"prompt|deny-1|h-deny":                      deskReasonClassifierDenial,
 	}
 	if !slices.Equal(keysOf(got), keysOf(want)) {
@@ -240,17 +240,17 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	}
 	for key, reason := range want {
 		// Stamped now, each a nanosecond past the one before it.
-		if it := got[key]; it.Reason != reason || it.At.Before(start) || it.At.Sub(start) >= time.Microsecond || it.Clears == nil || it.Clears.Bead != it.Bead || it.Source != nil {
+		if it := got[key]; it.Reason != reason || it.At.Before(start) || it.At.Sub(start) >= time.Microsecond || it.Clears == nil || it.Clears.Task != it.Task || it.Source != nil {
 			t.Errorf("%s = %+v, want reason %q stamped %v", key, it, reason, start)
 		}
 	}
-	if q := got["needs_me|run-1|"+asked(threads[0].Bead)]; q.Question != "RUN: aws sso login --profile admin" || q.Class != nil {
+	if q := got["needs_me|run-1|"+asked(threads[0].Task)]; q.Question != "RUN: aws sso login --profile admin" || q.Class != nil {
 		t.Errorf("RUN decision = %+v", q)
 	}
-	dial := got["needs_me|dial-1|"+asked(threads[1].Bead)]
-	q, _ := parseNeedsMeQuestion(threads[1].Bead.Notes)
+	dial := got["needs_me|dial-1|"+asked(threads[1].Task)]
+	q, _ := parseNeedsMeQuestion(threads[1].Task.Notes)
 	if dial.Class == nil || *dial.Class != 6 || dial.Recommendation == nil || *dial.Recommendation != 1 || len(dial.Options) != 2 ||
-		dial.ExpectHash != q.Hash || dial.Clears.Kind != "needs_me" || dial.Clears.Key != asked(threads[1].Bead) || len(dial.TapLinks) != 1 {
+		dial.ExpectHash != q.Hash || dial.Clears.Kind != "needs_me" || dial.Clears.Key != asked(threads[1].Task) || len(dial.TapLinks) != 1 {
 		t.Errorf("above-dial decision = %+v", dial)
 	}
 	if d := got["prompt|deny-1|h-deny"]; d.Class == nil || *d.Class != deskClassifierDenialClass || d.ExpectHash != "h-deny" || d.Clears.Kind != "prompt" || d.Clears.Key != "h-deny" {
@@ -281,7 +281,7 @@ func TestRouteDeskEventsFromLiveState(t *testing.T) {
 	if err != nil || len(wrote) != 1 || !strings.Contains(wrote[0], "ok-1") {
 		t.Fatalf("after the deadline wrote %v, %v", wrote, err)
 	}
-	if ok := deskByKey(t)["needs_me|ok-1|"+asked(threads[3].Bead)]; ok.Reason != deskReasonDeadline || ok.Class == nil || *ok.Class != 2 {
+	if ok := deskByKey(t)["needs_me|ok-1|"+asked(threads[3].Task)]; ok.Reason != deskReasonDeadline || ok.Class == nil || *ok.Class != 2 {
 		t.Errorf("deadline decision = %+v", ok)
 	}
 	// Never: a working agent, a busy worker, an unobserved one, and taps
@@ -308,7 +308,7 @@ func TestRouteDeskEventsPromptSurvivesArchivedInboxItem(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
 	th := promptThread("p-1", "h-1", "")
-	inboxFixture(t, Event{Bead: "p-1", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+	inboxFixture(t, Event{Task: "p-1", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
 	if wrote, err := routeDeskEvents(cfg, liveInput(th), t0); err != nil || len(wrote) != 0 {
 		t.Fatalf("inside the grace wrote %v, %v", wrote, err)
 	}
@@ -353,7 +353,7 @@ func TestRouteDeskEventsClocksSurviveRestartAndReset(t *testing.T) {
 	// Answered in time: the clock is forgotten, and a new question starts
 	// its own.
 	answered := th
-	answered.Bead.Status = StatusInProgress
+	answered.Task.Status = StatusInProgress
 	if _, err := routeDeskEvents(cfg, liveInput(answered), t0.Add(4*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestRouteDeskEventsSkipsSnoozedAndUnobserved(t *testing.T) {
 	cfg := delegatedConfig()
 	snoozed := needsMeThread("s-1", "RUN: make deploy")
 	in := liveInput(snoozed)
-	in.snoozes = SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{"s-1": {Until: t0.Add(time.Hour), CreatedAt: t0}}}
+	in.snoozes = SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{"s-1": {Until: t0.Add(time.Hour), CreatedAt: t0}}}
 	if wrote, err := routeDeskEvents(cfg, in, t0); err != nil || len(wrote) != 0 {
 		t.Fatalf("snoozed question escalated: %v, %v", wrote, err)
 	}
@@ -411,7 +411,7 @@ func TestRouteDeskEventsSkipsSnoozedAndUnobserved(t *testing.T) {
 func TestRouteDeskEventsDeduplicatesAcrossLostMemory(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
-	blocked := Thread{Bead: Bead{ID: "b-1", Status: StatusInProgress}, Agent: &Agent{Status: "blocked"}}
+	blocked := Thread{Task: Task{ID: "b-1", Status: StatusInProgress}, Agent: &Agent{Status: "blocked"}}
 	run := needsMeThread("r-1", "RUN: make deploy")
 	in := liveInput(blocked, run)
 	if _, err := routeDeskEvents(cfg, in, t0); err != nil {
@@ -438,15 +438,15 @@ func TestRouteDeskEventsAlertsIncludingArchived(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := delegatedConfig()
 	now := t0.Add(time.Hour)
-	open := Thread{Bead: Bead{ID: "pr-1", Status: StatusInProgress}}
-	inboxFixture(t, Event{Bead: "pr-1", Kind: EventBreaker, Summary: "breaker tripped", At: now.Add(-time.Minute)})
-	inboxFixture(t, Event{Bead: "", Kind: EventLeaseExpired, Summary: "lease expired", At: now.Add(-2 * time.Minute)})
-	unsafe := inboxFixture(t, Event{Bead: "pr-1", Kind: EventUnsafeAutoMerge, Summary: "unsafe auto-merge", At: now.Add(-3 * time.Minute)})
-	inboxFixture(t, Event{Bead: "pr-1", Kind: EventBreaker, Summary: "old breaker", At: now.Add(-48 * time.Hour)})
-	inboxFixture(t, Event{Bead: "gone-1", Kind: EventBreaker, Summary: "closed bead", At: now.Add(-time.Minute)})
+	open := Thread{Task: Task{ID: "pr-1", Status: StatusInProgress}}
+	inboxFixture(t, Event{Task: "pr-1", Kind: EventBreaker, Summary: "breaker tripped", At: now.Add(-time.Minute)})
+	inboxFixture(t, Event{Task: "", Kind: EventLeaseExpired, Summary: "lease expired", At: now.Add(-2 * time.Minute)})
+	unsafe := inboxFixture(t, Event{Task: "pr-1", Kind: EventUnsafeAutoMerge, Summary: "unsafe auto-merge", At: now.Add(-3 * time.Minute)})
+	inboxFixture(t, Event{Task: "pr-1", Kind: EventBreaker, Summary: "old breaker", At: now.Add(-48 * time.Hour)})
+	inboxFixture(t, Event{Task: "gone-1", Kind: EventBreaker, Summary: "closed task", At: now.Add(-time.Minute)})
 	// Routine churn never reaches the desk, archived or not.
 	for i, kind := range []EventKind{EventMerged, "closed", EventReadyForReview, EventReviewBump, EventOrphanFinish, EventReviewPassed, EventUnblocked, EventFailing, EventReady, EventFinished, EventAgentGone, EventReviewNeeded, EventReviewFeedback, EventLikelyStale, EventAutoClosed, EventScheduleDue, EventNeedsYou} {
-		inboxFixture(t, Event{Bead: "pr-1", Kind: kind, At: now.Add(-time.Duration(10+i) * time.Second)})
+		inboxFixture(t, Event{Task: "pr-1", Kind: kind, At: now.Add(-time.Duration(10+i) * time.Second)})
 	}
 	pending, _ := readInbox()
 	// The background coordinator archives everything before the desk looks.
@@ -465,11 +465,11 @@ func TestRouteDeskEventsAlertsIncludingArchived(t *testing.T) {
 	if got := deskAlertItems(pending, now); len(got) != 5 {
 		t.Fatalf("pending plus archived alerts counted %d, want 5", len(got))
 	}
-	show := func(id string) (Bead, error) {
+	show := func(id string) (Task, error) {
 		if id == "gone-1" {
-			return Bead{ID: id, Status: StatusClosed}, nil
+			return Task{ID: id, Status: StatusClosed}, nil
 		}
-		return Bead{}, errors.New("unexpected show " + id)
+		return Task{}, errors.New("unexpected show " + id)
 	}
 	in := deskRouteInput{threads: []Thread{open}, alerts: alerts, show: show}
 	wrote, err := routeDeskEvents(cfg, in, now)
@@ -482,7 +482,7 @@ func TestRouteDeskEventsAlertsIncludingArchived(t *testing.T) {
 		if it.Source == nil || it.Question == "" || !strings.HasPrefix(it.Key, "alert|") {
 			t.Errorf("alert decision = %+v", it)
 		}
-		if it.Source.File == unsafe.File && (it.Clears.Kind != "unsafe_auto_merge" || it.Clears.Bead != "pr-1") {
+		if it.Source.File == unsafe.File && (it.Clears.Kind != "unsafe_auto_merge" || it.Clears.Task != "pr-1") {
 			t.Errorf("unsafe auto-merge clears = %+v", it.Clears)
 		}
 	}
@@ -548,19 +548,19 @@ func TestReconcileDeskEventsClearsResolvedDecisions(t *testing.T) {
 	if n, err := reconcileDeskEvents(threads, nil); err != nil || n != 0 {
 		t.Fatalf("live decisions archived: %d, %v", n, err)
 	}
-	// A tap / board / quartermaster answer resolves the question (the bead
+	// A tap / board / quartermaster answer resolves the question (the task
 	// returns to in_progress), the coordinator or operator answers the
-	// prompt (the worker runs again), and a job closes the RUN bead.
+	// prompt (the worker runs again), and a job closes the RUN task.
 	answered := question
-	answered.Bead.Status = StatusInProgress
+	answered.Task.Status = StatusInProgress
 	resumed := prompt
 	resumed.Agent = &Agent{Name: prompt.Agent.Name, Status: "working"}
 	resumed.Prompt = nil
-	show := func(id string) (Bead, error) {
+	show := func(id string) (Task, error) {
 		if id == "r-1" {
-			return Bead{ID: "r-1", Status: StatusClosed}, nil
+			return Task{ID: "r-1", Status: StatusClosed}, nil
 		}
-		return Bead{}, errors.New("unexpected show " + id)
+		return Task{}, errors.New("unexpected show " + id)
 	}
 	n, err := reconcileDeskEvents([]Thread{answered.derive(), resumed.derive()}, show)
 	if err != nil || n != 3 {
@@ -579,8 +579,8 @@ func TestDeskEventsDirectModeHasNoSideEffects(t *testing.T) {
 	tk, st, dir := inboxTickerFixture(t)
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"needs_me","notes":"RUN: make deploy"}]`)
 	th := needsMeThread("task-one", "RUN: make deploy")
-	inboxFixture(t, Event{Bead: "task-one", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
-	inboxFixture(t, Event{Bead: "task-one", Kind: EventBreaker, At: t0.Add(time.Second)})
+	inboxFixture(t, Event{Task: "task-one", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+	inboxFixture(t, Event{Task: "task-one", Kind: EventBreaker, At: t0.Add(time.Second)})
 	st.Threads["task-one"] = Snapshot{NeedsMe: true, Group: GroupNeedsYou}
 	for range 2 {
 		if err := tk.once(st); err != nil {
@@ -610,11 +610,11 @@ func TestDeskEventsDelegatedTickerLifecycle(t *testing.T) {
 	tk.cfg.CoordinatorMode = coordinatorModeDelegated
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"needs_me","notes":"RUN: make deploy"},{"id":"task-two","status":"in_progress"}]`)
 	th := needsMeThread("task-one", "RUN: make deploy")
-	asked := inboxFixture(t, Event{Bead: "task-one", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
-	inboxFixture(t, Event{Bead: "task-two", Kind: EventMerged, At: t0.Add(time.Second)})
-	inboxFixture(t, Event{Bead: "task-two", Kind: EventReadyForReview, At: t0.Add(2 * time.Second)})
+	asked := inboxFixture(t, Event{Task: "task-one", Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+	inboxFixture(t, Event{Task: "task-two", Kind: EventMerged, At: t0.Add(time.Second)})
+	inboxFixture(t, Event{Task: "task-two", Kind: EventReadyForReview, At: t0.Add(2 * time.Second)})
 	// The background coordinator archived the question's inbox item before
-	// the desk router ran: the live needs_me bead still reaches the desk.
+	// the desk router ran: the live needs_me task still reaches the desk.
 	if n, err := inboxDone([]string{asked.File}); err != nil || n != 1 {
 		t.Fatalf("archive = %d, %v", n, err)
 	}
@@ -623,7 +623,7 @@ func TestDeskEventsDelegatedTickerLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	desk, err := readDeskEvents()
-	if err != nil || len(desk) != 1 || desk[0].Bead != "task-one" || desk[0].Reason != needsMeGateRunCommand || desk[0].Question != "RUN: make deploy" {
+	if err != nil || len(desk) != 1 || desk[0].Task != "task-one" || desk[0].Reason != needsMeGateRunCommand || desk[0].Question != "RUN: make deploy" {
 		t.Fatalf("desk inbox = %+v, %v", desk, err)
 	}
 	// The inbox itself is untouched: the background coordinator still sees
@@ -634,7 +634,7 @@ func TestDeskEventsDelegatedTickerLifecycle(t *testing.T) {
 	if st.Desk == nil {
 		t.Fatal("delegated mode recorded no desk wake state")
 	}
-	// The operator ran it and answered: the bead is back in progress, and
+	// The operator ran it and answered: the task is back in progress, and
 	// the next tick clears the decision from the desk inbox.
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"in_progress","notes":"RUN: make deploy\nRAN: make deploy -> ok"},{"id":"task-two","status":"in_progress"}]`)
 	if err := tk.once(st); err != nil {

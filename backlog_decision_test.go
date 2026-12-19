@@ -62,8 +62,8 @@ func TestBacklogTapQuestionFormAndResult(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Header().Get("X-Quartermaster-Tap-Outcome") != "answered" || !strings.HasPrefix(rec.Header().Get("Content-Type"), backlogResultMedia) {
 		t.Fatalf("backlog question result = %d outcome=%q type=%q body=%q", rec.Code, rec.Header().Get("X-Quartermaster-Tap-Outcome"), rec.Header().Get("Content-Type"), rec.Body.String())
 	}
-	if f.bead.Status != StatusInProgress || len(f.notes) != 1 || len(f.told) != 1 {
-		t.Fatalf("answer did not apply once: status=%s notes=%q told=%q", f.bead.Status, f.notes, f.told)
+	if f.task.Status != StatusInProgress || len(f.notes) != 1 || len(f.told) != 1 {
+		t.Fatalf("answer did not apply once: status=%s notes=%q told=%q", f.task.Status, f.notes, f.told)
 	}
 }
 
@@ -100,12 +100,12 @@ func TestBacklogPlanFormAndResult(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	b := Bead{ID: "task-plan", Status: StatusNeedsMe, Title: "Apply checked change"}
-	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Bead: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
+	b := Task{ID: "task-plan", Status: StatusNeedsMe, Title: "Apply checked change"}
+	digest := writeCheckedPlanFixture(t, cfg, b, Plan{Task: b.ID, Steps: []Step{{Op: opOpaque, Text: "echo change"}}}, []planEvent{
 		{At: now.Add(-time.Minute), Kind: planNeedsMe, Class: 8, Why: "waiting"},
 	}, now)
-	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Bead, error) { return b, nil }}, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{b}, nil },
+	s := newTestInboxServer(t, cfg, promptEnv{show: func(string) (Task, error) { return b, nil }}, &tapInboxEnv{
+		active: func() ([]Task, error) { return []Task{b}, nil },
 	}, "iphone181")
 	s.now = func() time.Time { return now }
 
@@ -136,15 +136,15 @@ func TestBacklogPlanFormAndResult(t *testing.T) {
 func TestBacklogCatchupClearPersistsWebCursor(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
-	prev := digestState{At: now.Add(-time.Hour), Beads: map[string]Section{"t-work": SecInProgress}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
+	prev := digestState{At: now.Add(-time.Hour), Tasks: map[string]Section{"t-work": SecInProgress}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
 	if err := saveCatchupWebState(prev); err != nil {
 		t.Fatal(err)
 	}
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	work := Bead{ID: "t-work", Title: "Migrate", Status: StatusInProgress, Notes: "AUTO: [worker L6 C2] pushed branch", UpdatedAt: now.Add(-time.Minute)}
+	work := Task{ID: "t-work", Title: "Migrate", Status: StatusInProgress, Notes: "AUTO: [worker L6 C2] pushed branch", UpdatedAt: now.Add(-time.Minute)}
 	s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{
-		active: func() ([]Bead, error) { return []Bead{work}, nil }, agents: func() ([]Agent, error) { return []Agent{{Name: "t-work", Status: "working"}}, nil },
+		active: func() ([]Task, error) { return []Task{work}, nil }, agents: func() ([]Agent, error) { return []Agent{{Name: "t-work", Status: "working"}}, nil },
 		loadState: func() TickerState { return TickerState{} }, loadSnooze: func() SnoozeState { return SnoozeState{} },
 	}, "iphone181")
 	s.now = func() time.Time { return now }
@@ -173,10 +173,10 @@ func TestBacklogCatchupClearPersistsWebCursor(t *testing.T) {
 func TestCatchupFromThreadsAtUsesCursorAndGroups(t *testing.T) {
 	prevAt := t0.Add(-2 * time.Hour)
 	notes := "QUESTION: Roll out now? Recommendation: 1\nOPTIONS:\n1. Ship\n2. Wait\nCLASS: 8 — prod"
-	waiting := Thread{Bead: Bead{ID: "t-decide", Title: "Roll out", Status: StatusNeedsMe, Notes: notes, Priority: 1, UpdatedAt: t0.Add(-time.Hour)}}.derive()
-	working := Thread{Bead: Bead{ID: "t-work", Title: "Migrate", Status: StatusInProgress, Notes: "AUTO: [worker L6 C2] pushed branch", Priority: 1, UpdatedAt: t0.Add(-time.Minute)}, Agent: &Agent{Name: "t-work", Status: "working"}}.derive()
-	closed := []Bead{{ID: "t-done", Title: "Shipped work", Status: StatusClosed, ClosedAt: t0.Add(-30 * time.Minute), CloseReason: "merged"}}
-	prev := digestState{At: prevAt, Beads: map[string]Section{"t-work": SecInProgress}, PRs: map[string]DigestPR{}, Auto: map[string]int{"t-work": 0}}
+	waiting := Thread{Task: Task{ID: "t-decide", Title: "Roll out", Status: StatusNeedsMe, Notes: notes, Priority: 1, UpdatedAt: t0.Add(-time.Hour)}}.derive()
+	working := Thread{Task: Task{ID: "t-work", Title: "Migrate", Status: StatusInProgress, Notes: "AUTO: [worker L6 C2] pushed branch", Priority: 1, UpdatedAt: t0.Add(-time.Minute)}, Agent: &Agent{Name: "t-work", Status: "working"}}.derive()
+	closed := []Task{{ID: "t-done", Title: "Shipped work", Status: StatusClosed, ClosedAt: t0.Add(-30 * time.Minute), CloseReason: "merged"}}
+	prev := digestState{At: prevAt, Tasks: map[string]Section{"t-work": SecInProgress}, PRs: map[string]DigestPR{}, Auto: map[string]int{"t-work": 0}}
 
 	c, next := catchupFromThreadsAt(Config{}, []Thread{waiting, working}, closed, SnoozeState{}, prev, t0)
 	if !c.Since.Equal(prevAt) || c.ClearPath != "/desk/catchup/clear" {
@@ -188,7 +188,7 @@ func TestCatchupFromThreadsAtUsesCursorAndGroups(t *testing.T) {
 			t.Fatalf("catchup changes/decided missing %q:\n%s", want, joined)
 		}
 	}
-	if next.Beads["t-decide"] != SecNeedsYou || next.Auto["t-work"] != 1 || !next.At.Equal(t0) {
+	if next.Tasks["t-decide"] != SecNeedsYou || next.Auto["t-work"] != 1 || !next.At.Equal(t0) {
 		t.Fatalf("next cursor = %+v", next)
 	}
 	if len(c.RunningGroups) != 1 || c.RunningGroups[0].Next != "worker" || c.RunningGroups[0].Count != 1 || len(c.RunningGroups[0].Tasks) != 1 {
@@ -199,7 +199,7 @@ func TestCatchupFromThreadsAtUsesCursorAndGroups(t *testing.T) {
 func TestCatchupWebStateRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
-	want := digestState{At: t0, Beads: map[string]Section{"t-a": SecNeedsYou}, PRs: map[string]DigestPR{}, Auto: map[string]int{"t-a": 2}}
+	want := digestState{At: t0, Tasks: map[string]Section{"t-a": SecNeedsYou}, PRs: map[string]DigestPR{}, Auto: map[string]int{"t-a": 2}}
 	if err := saveCatchupWebState(want); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestCatchupWebStateRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.At.Equal(want.At) || got.Beads["t-a"] != SecNeedsYou || got.Auto["t-a"] != 2 {
+	if !got.At.Equal(want.At) || got.Tasks["t-a"] != SecNeedsYou || got.Auto["t-a"] != 2 {
 		t.Fatalf("web state = %+v, want %+v", got, want)
 	}
 }
@@ -220,7 +220,7 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 	snap := inboxSnapshot{
 		Catchup: &c,
 		Questions: []inboxQuestion{{
-			Bead: "t-decide", Title: "Roll out retry policy", Question: "Roll to all regions or one first?",
+			Task: "t-decide", Title: "Roll out retry policy", Question: "Roll to all regions or one first?",
 			Options: []inboxQuestionOption{
 				{Number: 1, Label: "All regions at once", Path: "/tap/one"},
 				{Number: 2, Label: "One region first", Path: "/tap/two", Recommended: true},
@@ -228,7 +228,7 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 			FreeText: &inboxFreeTextLink{Path: "/tap/free", MaxChars: tapMaxFreeTextRunes},
 			Details:  "checks are green",
 		}},
-		Plans: []inboxPlan{{Bead: "t-plan", Digest: "abc123", ShortDigest: "abc123", Title: "Apply prod change", ApprovePath: "/desk/plan/abc123", Class: 8, Why: "waiting for approval"}},
+		Plans: []inboxPlan{{Task: "t-plan", Digest: "abc123", ShortDigest: "abc123", Title: "Apply prod change", ApprovePath: "/desk/plan/abc123", Class: 8, Why: "waiting for approval"}},
 	}
 	enrichCatchupBacklog(&snap, "lin-test")
 	byTask := map[string]CatchupAction{}
@@ -267,10 +267,10 @@ func TestEnrichCatchupBacklogAddsReadyPRsAndResultsWithoutDisplacingDecisions(t 
 	snap := inboxSnapshot{
 		Catchup: &Catchup{Actions: []CatchupAction{{Task: "t-decide", Kind: "decide", Class: 3, Question: "Ship?"}}},
 		ReadyToMerge: []inboxReadyPR{
-			{Bead: "t-ready", PRNumber: 42, PRTitle: "Add inbox", PRURL: "https://github.com/o/r/pull/42", ShortSHA: "abc1234", ChecksSummary: "checks green", ReviewState: "approved", MergeClass: 4},
-			{Bead: "t-decide", PRNumber: 7},
+			{Task: "t-ready", PRNumber: 42, PRTitle: "Add inbox", PRURL: "https://github.com/o/r/pull/42", ShortSHA: "abc1234", ChecksSummary: "checks green", ReviewState: "approved", MergeClass: 4},
+			{Task: "t-decide", PRNumber: 7},
 		},
-		HandoffResults: []inboxHandoffResult{{ID: "dlg-1", State: "completed", Bead: "t-dlg", Title: "Port the tests", Summary: "All green"}},
+		HandoffResults: []inboxHandoffResult{{ID: "dlg-1", State: "completed", Task: "t-dlg", Title: "Port the tests", Summary: "All green"}},
 	}
 	enrichCatchupBacklog(&snap, "lin-test")
 	byKind := map[string]CatchupAction{}

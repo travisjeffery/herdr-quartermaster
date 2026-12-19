@@ -41,10 +41,10 @@ func TestQuestionExtractionPrefersRealQuestionOverHousekeeping(t *testing.T) {
 		if len(gotQ.Options) != 2 || gotQ.ClassN != 8 {
 			t.Errorf("got question = %+v", gotQ)
 		}
-		if asked(Bead{Status: StatusNeedsMe, Notes: base}) != asked(Bead{Status: StatusNeedsMe, Notes: withHousekeeping}) {
+		if asked(Task{Status: StatusNeedsMe, Notes: base}) != asked(Task{Status: StatusNeedsMe, Notes: withHousekeeping}) {
 			t.Error("asked() fingerprint changed after housekeeping notes")
 		}
-		if !isCriticalNeedsMe(Bead{ID: "task-1", Status: StatusNeedsMe, Notes: withHousekeeping}) {
+		if !isCriticalNeedsMe(Task{ID: "task-1", Status: StatusNeedsMe, Notes: withHousekeeping}) {
 			t.Error("expected CRITICAL to remain detected past housekeeping notes")
 		}
 		summary := needsMeSummaryNote(withHousekeeping, 200)
@@ -72,7 +72,7 @@ func TestQuestionExtractionPrefersRealQuestionOverHousekeeping(t *testing.T) {
 		if strings.Contains(summary, "handoff") || strings.Contains(summary, "likely_stale") {
 			t.Fatalf("summary leaked housekeeping: %q", summary)
 		}
-		if !isCriticalNeedsMe(Bead{ID: "task-2", Status: StatusNeedsMe, Notes: notes}) {
+		if !isCriticalNeedsMe(Task{ID: "task-2", Status: StatusNeedsMe, Notes: notes}) {
 			t.Error("expected CRITICAL to remain true")
 		}
 	})
@@ -100,7 +100,7 @@ func TestQuestionExtractionPrefersRealQuestionOverHousekeeping(t *testing.T) {
 		if got := pendingCommandReason(bareRun); got != "" {
 			t.Fatalf("bare pendingCommandReason = %q, want empty", got)
 		}
-		b := Bead{ID: "task-3b", Status: StatusNeedsMe, Title: "Auth refresh", Notes: bareRun}
+		b := Task{ID: "task-3b", Status: StatusNeedsMe, Title: "Auth refresh", Notes: bareRun}
 		ctxOut := renderContext(Config{Repo: "/r"}, []Thread{thread(b, agent("idle", 1), nil)}, nil, nil, nil, TickerState{}, nil, t0)
 		if !strings.Contains(ctxOut, "  run: gh auth login\n") || strings.Contains(ctxOut, "question:") || strings.Contains(ctxOut, "handoff") {
 			t.Fatalf("context should show bare run without handoff question:\n%s", ctxOut)
@@ -132,7 +132,7 @@ func TestQuestionExtractionPrefersRealQuestionOverHousekeeping(t *testing.T) {
 			"QUESTION: New routine question?",
 			"AUTO: [coordinator L4 C3] handoff task-5",
 		}, "\n")
-		if isCriticalNeedsMe(Bead{ID: "task-5", Status: StatusNeedsMe, Notes: answered}) {
+		if isCriticalNeedsMe(Task{ID: "task-5", Status: StatusNeedsMe, Notes: answered}) {
 			t.Error("old CRITICAL before NEEDS_ME ANSWERED leaked into new non-critical question")
 		}
 		summary := needsMeSummaryNote(answered, 200)
@@ -161,7 +161,7 @@ func TestQuestionExtractionPrefersRealQuestionOverHousekeeping(t *testing.T) {
 		}
 	})
 
-	t.Run("housekeeping-only bead falls back to lastNote for display", func(t *testing.T) {
+	t.Run("housekeeping-only task falls back to lastNote for display", func(t *testing.T) {
 		notes := "PR: https://github.com/example/repo/pull/1\nAUTO: [coordinator L4 C3] dispatched worker"
 		if got := activeQuestionText(notes); got != "" {
 			t.Errorf("activeQuestionText = %q, want empty", got)
@@ -181,22 +181,22 @@ func TestClassifyNeedsYouActiveVsParked(t *testing.T) {
 	recent := now.Add(-2 * 24 * time.Hour)
 	snoozeActive := SnoozeState{
 		Version: 1,
-		Beads: map[string]SnoozeEntry{
+		Tasks: map[string]SnoozeEntry{
 			"task-snoozed": {
 				Until:       now.Add(24 * time.Hour),
 				CreatedAt:   now.Add(-time.Hour),
-				BeadUpdated: recent,
-				Asked:       asked(Bead{Status: StatusNeedsMe, Notes: "QUESTION: Defer me?"}),
+				TaskUpdated: recent,
+				Asked:       asked(Task{Status: StatusNeedsMe, Notes: "QUESTION: Defer me?"}),
 			},
 			"task-snoozed-crit": {
 				Until:       now.Add(24 * time.Hour),
 				CreatedAt:   now.Add(-time.Hour),
-				BeadUpdated: recent,
+				TaskUpdated: recent,
 			},
 			"task-snoozed-prompt": {
 				Until:       now.Add(24 * time.Hour),
 				CreatedAt:   now.Add(-time.Hour),
-				BeadUpdated: recent,
+				TaskUpdated: recent,
 			},
 		},
 	}
@@ -220,66 +220,66 @@ func TestClassifyNeedsYouActiveVsParked(t *testing.T) {
 		{
 			name:       "live idle agent stays active even when old",
 			cfg:        cfg,
-			th:         thread(Bead{ID: "task-live", Status: StatusNeedsMe, UpdatedAt: old, Notes: "QUESTION: Proceed?"}, agent("idle", 1), nil),
+			th:         thread(Task{ID: "task-live", Status: StatusNeedsMe, UpdatedAt: old, Notes: "QUESTION: Proceed?"}, agent("idle", 1), nil),
 			wantParked: false,
 		},
 		{
 			name:       "active approval prompt overrides snooze",
 			cfg:        cfg,
-			th:         thread(Bead{ID: "task-snoozed-prompt", Status: StatusNeedsMe, UpdatedAt: recent, Notes: "QUESTION: Proceed?"}, agent("blocked", 1), nil),
+			th:         thread(Task{ID: "task-snoozed-prompt", Status: StatusNeedsMe, UpdatedAt: recent, Notes: "QUESTION: Proceed?"}, agent("blocked", 1), nil),
 			wantParked: false,
 		},
 		{
 			name:       "recent agentless needs_me within 7d stays active",
 			cfg:        cfg,
-			th:         Thread{Bead: Bead{ID: "task-recent", Status: StatusNeedsMe, UpdatedAt: recent, Notes: "QUESTION: Proceed?"}},
+			th:         Thread{Task: Task{ID: "task-recent", Status: StatusNeedsMe, UpdatedAt: recent, Notes: "QUESTION: Proceed?"}},
 			wantParked: false,
 		},
 		{
 			name:       "old agentless non-critical needs_me is dormant parked",
 			cfg:        cfg,
-			th:         Thread{Bead: Bead{ID: "task-old", Status: StatusNeedsMe, UpdatedAt: old, Notes: "QUESTION: Proceed?"}},
+			th:         Thread{Task: Task{ID: "task-old", Status: StatusNeedsMe, UpdatedAt: old, Notes: "QUESTION: Proceed?"}},
 			wantParked: true,
 			wantReason: parkedReasonDormant,
 		},
 		{
 			name:       "migration-parked pi-rpc agent older than threshold is dormant parked",
 			cfg:        cfg,
-			th:         Thread{Bead: Bead{ID: "task-rpc-parked", Status: StatusNeedsMe, UpdatedAt: old, Notes: "QUESTION: Proceed?"}, Agent: &Agent{Name: "task-rpc-parked", Kind: "pi", Backend: rpcBackend, Status: "blocked"}},
+			th:         Thread{Task: Task{ID: "task-rpc-parked", Status: StatusNeedsMe, UpdatedAt: old, Notes: "QUESTION: Proceed?"}, Agent: &Agent{Name: "task-rpc-parked", Kind: "pi", Backend: rpcBackend, Status: "blocked"}},
 			wantParked: true,
 			wantReason: parkedReasonDormant,
 		},
 		{
 			name:       "unsnoozed CRITICAL stays active even when old and agentless",
 			cfg:        cfg,
-			th:         Thread{Bead: Bead{ID: "task-crit", Status: StatusNeedsMe, UpdatedAt: old, Notes: "CRITICAL: prod delete\nQUESTION: Confirm?"}},
+			th:         Thread{Task: Task{ID: "task-crit", Status: StatusNeedsMe, UpdatedAt: old, Notes: "CRITICAL: prod delete\nQUESTION: Confirm?"}},
 			wantParked: false,
 		},
 		{
 			name:       "explicitly snoozed CRITICAL moves to parked",
 			cfg:        cfg,
-			th:         Thread{Bead: Bead{ID: "task-snoozed-crit", Status: StatusNeedsMe, UpdatedAt: recent, Notes: "CRITICAL: prod delete\nQUESTION: Confirm?"}},
+			th:         Thread{Task: Task{ID: "task-snoozed-crit", Status: StatusNeedsMe, UpdatedAt: recent, Notes: "CRITICAL: prod delete\nQUESTION: Confirm?"}},
 			wantParked: true,
 			wantReason: parkedReasonSnoozed,
 		},
 		{
-			name:       "explicitly snoozed bead with idle agent moves to parked",
+			name:       "explicitly snoozed task with idle agent moves to parked",
 			cfg:        cfg,
-			th:         thread(Bead{ID: "task-snoozed", Status: StatusNeedsMe, UpdatedAt: recent, Notes: "QUESTION: Defer me?"}, agent("idle", 1), nil),
+			th:         thread(Task{ID: "task-snoozed", Status: StatusNeedsMe, UpdatedAt: recent, Notes: "QUESTION: Defer me?"}, agent("idle", 1), nil),
 			wantParked: true,
 			wantReason: parkedReasonSnoozed,
 		},
 		{
-			name:       "custom needs_me_parked_days = 2 parks 3-day-old agentless bead",
+			name:       "custom needs_me_parked_days = 2 parks 3-day-old agentless task",
 			cfg:        Config{NeedsMeParkedDays: intPtr(2)},
-			th:         Thread{Bead: Bead{ID: "task-3d", Status: StatusNeedsMe, UpdatedAt: now.Add(-3 * 24 * time.Hour), Notes: "QUESTION: Proceed?"}},
+			th:         Thread{Task: Task{ID: "task-3d", Status: StatusNeedsMe, UpdatedAt: now.Add(-3 * 24 * time.Hour), Notes: "QUESTION: Proceed?"}},
 			wantParked: true,
 			wantReason: parkedReasonDormant,
 		},
 		{
 			name:       "needs_me_parked_days = 0 disables age-based parking",
 			cfg:        Config{NeedsMeParkedDays: intPtr(0)},
-			th:         Thread{Bead: Bead{ID: "task-old-disabled", Status: StatusNeedsMe, UpdatedAt: old, Notes: "QUESTION: Proceed?"}},
+			th:         Thread{Task: Task{ID: "task-old-disabled", Status: StatusNeedsMe, UpdatedAt: old, Notes: "QUESTION: Proceed?"}},
 			wantParked: false,
 		},
 	}
@@ -298,7 +298,7 @@ func TestSnoozeCLIDurationExpiryWakeAndClear(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	curNow := t0
 
-	b := Bead{
+	b := Task{
 		ID:        "task-defer",
 		Title:     "Deferred rollout decision",
 		Status:    StatusNeedsMe,
@@ -306,14 +306,14 @@ func TestSnoozeCLIDurationExpiryWakeAndClear(t *testing.T) {
 		Notes:     "QUESTION: Ship next week?\nOPTIONS:\n1. Yes\n2. No",
 	}
 	env := snoozeEnv{
-		show: func(id string) (Bead, error) {
+		show: func(id string) (Task, error) {
 			if id == "task-closed" {
-				return Bead{ID: id, Status: StatusClosed}, nil
+				return Task{ID: id, Status: StatusClosed}, nil
 			}
 			if id == b.ID {
 				return b, nil
 			}
-			return Bead{}, errBeadNotFound
+			return Task{}, errTaskNotFound
 		},
 		now: func() time.Time { return curNow },
 	}
@@ -337,9 +337,9 @@ func TestSnoozeCLIDurationExpiryWakeAndClear(t *testing.T) {
 		}
 	}
 
-	// Closed bead refused.
+	// Closed task refused.
 	if err := snoozeCmd(defaultConfig(), env, []string{"task-closed", "2d"}, &bytes.Buffer{}); err == nil {
-		t.Fatal("snoozing closed bead succeeded")
+		t.Fatal("snoozing closed task succeeded")
 	}
 
 	// Snooze for 2d with reason.
@@ -371,11 +371,11 @@ func TestSnoozeCLIDurationExpiryWakeAndClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	var listed []struct {
-		Bead   string    `json:"bead"`
+		Task   string    `json:"bead"` // compat: phase B (#434)
 		Until  time.Time `json:"until"`
 		Reason string    `json:"reason"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &listed); err != nil || len(listed) != 1 || listed[0].Bead != "task-defer" {
+	if err := json.Unmarshal(out.Bytes(), &listed); err != nil || len(listed) != 1 || listed[0].Task != "task-defer" {
 		t.Fatalf("list json = %q (err=%v)", out.String(), err)
 	}
 
@@ -387,17 +387,17 @@ func TestSnoozeCLIDurationExpiryWakeAndClear(t *testing.T) {
 		t.Error("snooze remained active past expiry")
 	}
 
-	// Fresh activity wake 1: bead UpdatedAt advances past snoozed BeadUpdated.
-	updatedBead := b
-	updatedBead.UpdatedAt = curNow.Add(5 * time.Minute)
-	if _, ok := st.activeFor(updatedBead, curNow.Add(time.Hour)); ok {
-		t.Error("snooze did not wake when bead UpdatedAt advanced")
+	// Fresh activity wake 1: task UpdatedAt advances past snoozed TaskUpdated.
+	updatedTask := b
+	updatedTask.UpdatedAt = curNow.Add(5 * time.Minute)
+	if _, ok := st.activeFor(updatedTask, curNow.Add(time.Hour)); ok {
+		t.Error("snooze did not wake when task UpdatedAt advanced")
 	}
 
 	// Fresh activity wake 2: new question asked even if UpdatedAt is unchanged.
-	newQuestionBead := b
-	newQuestionBead.Notes += "\nNEEDS_ME ANSWERED: 1 Yes [11223344] by TJ\nQUESTION: New urgent question?"
-	if _, ok := st.activeFor(newQuestionBead, curNow.Add(time.Hour)); ok {
+	newQuestionTask := b
+	newQuestionTask.Notes += "\nNEEDS_ME ANSWERED: 1 Yes [11223344] by TJ\nQUESTION: New urgent question?"
+	if _, ok := st.activeFor(newQuestionTask, curNow.Add(time.Hour)); ok {
 		t.Error("snooze did not wake when active question changed")
 	}
 
@@ -459,51 +459,51 @@ func TestContextSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.
 	now := t0
 	cfg := Config{Repo: "/r", Autonomy: AutonomyConfig{Level: 4, Max: 7}}
 
-	activeHot := Bead{
+	activeHot := Task{
 		ID:        "app-active",
 		Title:     "Hot rollout decision",
 		Status:    StatusNeedsMe,
 		UpdatedAt: now.Add(-2 * time.Hour),
 		Notes:     "QUESTION: Enable canary in us-east?\nOPTIONS:\n1. Yes\n2. Wait\nCLASS: 7\nAUTO: [coordinator L4 C3] handoff app-active",
 	}
-	activeCrit := Bead{
+	activeCrit := Task{
 		ID:        "app-crit",
 		Title:     "Old critical decision",
 		Status:    StatusNeedsMe,
 		UpdatedAt: now.Add(-12 * 24 * time.Hour),
 		Notes:     "CRITICAL: prod bucket deletion\nQUESTION: Delete legacy archive?\nAUTO: [coordinator L4 C3] likely_stale rejected",
 	}
-	parkedDormant := Bead{
+	parkedDormant := Task{
 		ID:        "app-dormant",
 		Title:     "Old dormant thread",
 		Status:    StatusNeedsMe,
 		UpdatedAt: now.Add(-15 * 24 * time.Hour),
 		Notes:     "QUESTION: Should we switch logging format?\nAUTO: [coordinator L4 C3] handoff app-dormant",
 	}
-	parkedSnoozed := Bead{
+	parkedSnoozed := Task{
 		ID:        "app-snoozed",
 		Title:     "Deferred thread",
 		Status:    StatusNeedsMe,
 		UpdatedAt: now.Add(-time.Hour),
 		Notes:     "QUESTION: Upgrade client library next sprint?\nlikely_stale rejected: deferred by user",
 	}
-	workingBead := Bead{ID: "app-work", Title: "Active worker", Status: StatusInProgress}
+	workingTask := Task{ID: "app-work", Title: "Active worker", Status: StatusInProgress}
 
 	if err := saveSnoozeState(SnoozeState{
 		Version: 1,
-		Beads: map[string]SnoozeEntry{
-			"app-snoozed": {Until: now.Add(48 * time.Hour), CreatedAt: now.Add(-10 * time.Minute), BeadUpdated: parkedSnoozed.UpdatedAt},
+		Tasks: map[string]SnoozeEntry{
+			"app-snoozed": {Until: now.Add(48 * time.Hour), CreatedAt: now.Add(-10 * time.Minute), TaskUpdated: parkedSnoozed.UpdatedAt},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	threads := []Thread{
-		{Bead: parkedDormant},
+		{Task: parkedDormant},
 		thread(activeHot, agent("idle", 1), nil),
-		{Bead: parkedSnoozed},
-		{Bead: activeCrit},
-		thread(workingBead, agent("working", 1), nil),
+		{Task: parkedSnoozed},
+		{Task: activeCrit},
+		thread(workingTask, agent("working", 1), nil),
 	}
 
 	full := renderContext(cfg, threads, nil, nil, nil, TickerState{}, nil, now)
@@ -528,7 +528,7 @@ func TestContextSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.
 		t.Errorf("active section must appear before parked section:\n%s", full)
 	}
 	if strings.Index(full, "app-active") >= strings.Index(full, "app-dormant") {
-		t.Errorf("active bead must appear before dormant bead:\n%s", full)
+		t.Errorf("active task must appear before dormant task:\n%s", full)
 	}
 
 	// JSON output exposes active/parked summary counts and per-thread parked metadata.
@@ -543,7 +543,7 @@ func TestContextSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.
 			NeedsYouParked int `json:"needs_you_parked"`
 		} `json:"summary"`
 		Threads []struct {
-			Bead         string     `json:"bead"`
+			Task         string     `json:"bead"` // compat: phase B (#434)
 			Group        string     `json:"group"`
 			Parked       bool       `json:"parked"`
 			ParkedReason string     `json:"parked_reason"`
@@ -557,8 +557,8 @@ func TestContextSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.
 	if doc.Summary.NeedsYou != 4 || doc.Summary.NeedsYouActive != 2 || doc.Summary.NeedsYouParked != 2 {
 		t.Fatalf("summary = %+v", doc.Summary)
 	}
-	// First two threads must be the two active needs_you beads, followed by the two parked ones.
-	gotOrder := []string{doc.Threads[0].Bead, doc.Threads[1].Bead, doc.Threads[2].Bead, doc.Threads[3].Bead}
+	// First two threads must be the two active needs_you tasks, followed by the two parked ones.
+	gotOrder := []string{doc.Threads[0].Task, doc.Threads[1].Task, doc.Threads[2].Task, doc.Threads[3].Task}
 	if !slices.Equal(gotOrder, []string{"app-active", "app-crit", "app-dormant", "app-snoozed"}) {
 		t.Fatalf("thread order = %v, want active before parked", gotOrder)
 	}
@@ -574,7 +574,7 @@ func TestDigestSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.T
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
 
-	activeBead := Bead{
+	activeTask := Task{
 		ID:        "app-hot",
 		Title:     "Active question",
 		Status:    StatusNeedsMe,
@@ -582,7 +582,7 @@ func TestDigestSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.T
 		UpdatedAt: now.Add(-3 * time.Hour),
 		Notes:     "QUESTION: Proceed with regional rollout?\nAUTO: [coordinator L4 C3] handoff app-hot",
 	}
-	dormantBead := Bead{
+	dormantTask := Task{
 		ID:        "app-old",
 		Title:     "Dormant P1 question",
 		Status:    StatusNeedsMe,
@@ -590,7 +590,7 @@ func TestDigestSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.T
 		UpdatedAt: now.Add(-10 * 24 * time.Hour),
 		Notes:     "QUESTION: Archive old dashboard?\nlikely_stale rejected: keeping around",
 	}
-	snoozedBead := Bead{
+	snoozedTask := Task{
 		ID:        "app-snz",
 		Title:     "Snoozed P1 question",
 		Status:    StatusNeedsMe,
@@ -603,11 +603,11 @@ func TestDigestSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.T
 		cfg: defaultConfig(),
 		snoozes: SnoozeState{
 			Version: 1,
-			Beads: map[string]SnoozeEntry{
-				"app-snz": {Until: now.Add(24 * time.Hour), CreatedAt: now.Add(-10 * time.Minute), BeadUpdated: snoozedBead.UpdatedAt},
+			Tasks: map[string]SnoozeEntry{
+				"app-snz": {Until: now.Add(24 * time.Hour), CreatedAt: now.Add(-10 * time.Minute), TaskUpdated: snoozedTask.UpdatedAt},
 			},
 		},
-		open: []Bead{dormantBead, snoozedBead, activeBead},
+		open: []Task{dormantTask, snoozedTask, activeTask},
 	}
 
 	d, _ := buildDigest(in, digestState{}, nil, now)
@@ -650,16 +650,16 @@ func TestDigestSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.T
 	if dj.Summary.NeedsYou != 3 || dj.Summary.NeedsYouActive != 1 || dj.Summary.NeedsYouParked != 2 {
 		t.Errorf("digest JSON summary = %+v", dj.Summary)
 	}
-	if len(dj.NeedsYou) != 1 || dj.NeedsYou[0].Bead != "app-hot" || dj.NeedsYou[0].Parked {
+	if len(dj.NeedsYou) != 1 || dj.NeedsYou[0].Task != "app-hot" || dj.NeedsYou[0].Parked {
 		t.Errorf("digest JSON needs_you = %+v", dj.NeedsYou)
 	}
 	if len(dj.NeedsYouParked) != 2 || !dj.NeedsYouParked[0].Parked || !dj.NeedsYouParked[1].Parked {
 		t.Errorf("digest JSON needs_you_parked = %+v", dj.NeedsYouParked)
 	}
 
-	// When ONLY parked beads remain and nothing changed, digest stays quiet.
+	// When ONLY parked tasks remain and nothing changed, digest stays quiet.
 	inParkedOnly := in
-	inParkedOnly.open = []Bead{dormantBead, snoozedBead}
+	inParkedOnly.open = []Task{dormantTask, snoozedTask}
 	dQuiet, _ := buildDigest(inParkedOnly, digestState{}, nil, now)
 	if dQuiet.worthNotifying() {
 		t.Error("digest with only parked needs_me and no changes should not interrupt")
@@ -675,28 +675,28 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
 
-	activeBead := Bead{
+	activeTask := Task{
 		ID:        "task-active",
 		Status:    StatusNeedsMe,
 		Title:     "Active rollout choice",
 		UpdatedAt: now.Add(-time.Hour),
 		Notes:     "QUESTION: Ship canary now?\nOPTIONS:\n1. Ship\n2. Wait\nCLASS: 7 — prod\nAUTO: [coordinator L4 C3] handoff task-active",
 	}
-	critBead := Bead{
+	critTask := Task{
 		ID:        "task-crit",
 		Status:    StatusNeedsMe,
 		Title:     "Old critical decision",
 		UpdatedAt: now.Add(-14 * 24 * time.Hour),
 		Notes:     "CRITICAL: prod delete\nQUESTION: Delete legacy bucket?\nOPTIONS:\n1. Delete\n2. Keep\nCLASS: 8 — prod delete\nlikely_stale rejected: waiting",
 	}
-	dormantBead := Bead{
+	dormantTask := Task{
 		ID:        "task-dormant",
 		Status:    StatusNeedsMe,
 		Title:     "Dormant question",
 		UpdatedAt: now.Add(-12 * 24 * time.Hour),
 		Notes:     "QUESTION: Refactor old tool?\nOPTIONS:\n1. Yes\n2. No\nAUTO: [coordinator L4 C3] handoff task-dormant",
 	}
-	snoozedBead := Bead{
+	snoozedTask := Task{
 		ID:        "task-snoozed",
 		Status:    StatusNeedsMe,
 		Title:     "Snoozed question",
@@ -706,14 +706,14 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 
 	snoozes := SnoozeState{
 		Version: 1,
-		Beads: map[string]SnoozeEntry{
-			"task-snoozed": {Until: now.Add(24 * time.Hour), CreatedAt: now.Add(-5 * time.Minute), BeadUpdated: snoozedBead.UpdatedAt},
+		Tasks: map[string]SnoozeEntry{
+			"task-snoozed": {Until: now.Add(24 * time.Hour), CreatedAt: now.Add(-5 * time.Minute), TaskUpdated: snoozedTask.UpdatedAt},
 		},
 	}
-	beads := []Bead{activeBead, critBead, dormantBead, snoozedBead}
+	tasks := []Task{activeTask, critTask, dormantTask, snoozedTask}
 
 	s := newTestInboxServer(t, cfg, promptEnv{}, &tapInboxEnv{
-		active:     func() ([]Bead, error) { return beads, nil },
+		active:     func() ([]Task, error) { return tasks, nil },
 		loadSnooze: func() SnoozeState { return snoozes },
 	}, "iphone181")
 	s.now = func() time.Time { return now }
@@ -730,14 +730,14 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 	if snap.Counts.Questions != 2 || snap.Counts.ParkedQuestions != 2 || snap.Counts.Total() != 2 {
 		t.Fatalf("counts = %+v, want 2 active and 2 parked", snap.Counts)
 	}
-	activeIDs := []string{snap.Questions[0].Bead, snap.Questions[1].Bead}
+	activeIDs := []string{snap.Questions[0].Task, snap.Questions[1].Task}
 	if !slices.Equal(activeIDs, []string{"task-crit", "task-active"}) {
 		t.Fatalf("active questions = %v, want [task-crit task-active]", activeIDs)
 	}
 	if snap.Questions[1].Kind != "options" || !snap.Questions[1].Tappable || !strings.Contains(snap.Questions[1].Question, "Ship canary now?") {
 		t.Errorf("active question lost real OPTIONS past handoff: %+v", snap.Questions[1])
 	}
-	parkedIDs := []string{snap.ParkedQuestions[0].Bead, snap.ParkedQuestions[1].Bead}
+	parkedIDs := []string{snap.ParkedQuestions[0].Task, snap.ParkedQuestions[1].Task}
 	if !slices.Equal(parkedIDs, []string{"task-dormant", "task-snoozed"}) {
 		t.Fatalf("parked questions = %v, want [task-dormant task-snoozed]", parkedIDs)
 	}
@@ -750,14 +750,14 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 
 	for _, q := range append(append([]inboxQuestion{}, snap.Questions...), snap.ParkedQuestions...) {
 		if strings.Contains(q.Question, "handoff ") {
-			t.Errorf("question %s leaked handoff housekeeping note: %q", q.Bead, q.Question)
+			t.Errorf("question %s leaked handoff housekeeping note: %q", q.Task, q.Question)
 		}
 	}
 
-	// 2. `quartermaster inbox --questions` excludes parked/snoozed beads and keeps active ones.
+	// 2. `quartermaster inbox --questions` excludes parked/snoozed tasks and keeps active ones.
 	qs, err := inboxQuestions(inboxQuestionsEnv{
 		cfg:     cfg,
-		active:  func() ([]Bead, error) { return beads, nil },
+		active:  func() ([]Task, error) { return tasks, nil },
 		snoozes: func() SnoozeState { return snoozes },
 		now:     func() time.Time { return now },
 	})
@@ -766,7 +766,7 @@ func TestTapInboxAndCLIQuestionsSeparateActiveAndParked(t *testing.T) {
 	}
 	gotCLI := make([]string, len(qs))
 	for i, q := range qs {
-		gotCLI[i] = q.Bead
+		gotCLI[i] = q.Task
 	}
 	if !slices.Equal(gotCLI, []string{"task-active", "task-crit"}) {
 		t.Fatalf("inbox --questions = %v, want only active [task-active task-crit]", gotCLI)
@@ -780,7 +780,7 @@ func TestCompactContextPacksParkedNeedsMeBeforeActive(t *testing.T) {
 
 	var threads []Thread
 	for i := 0; i < 3; i++ {
-		threads = append(threads, thread(Bead{
+		threads = append(threads, thread(Task{
 			ID:        "app-active-" + string(rune('a'+i)),
 			Title:     "Active thread",
 			Status:    StatusNeedsMe,
@@ -788,10 +788,10 @@ func TestCompactContextPacksParkedNeedsMeBeforeActive(t *testing.T) {
 			Notes:     "QUESTION: Proceed now?",
 		}, agent("idle", 1), nil))
 	}
-	// Many dormant parked needs_me beads to push compact context past the 4 KB budget.
+	// Many dormant parked needs_me tasks to push compact context past the 4 KB budget.
 	for i := 0; i < 120; i++ {
 		id := "app-parked-" + strings.Repeat("x", 10) + "-" + time.Duration(i).String()
-		threads = append(threads, Thread{Bead: Bead{
+		threads = append(threads, Thread{Task: Task{
 			ID:        id,
 			Title:     "Dormant parked thread",
 			Status:    StatusNeedsMe,
@@ -822,7 +822,7 @@ func TestCompactContextPacksParkedNeedsMeBeforeActive(t *testing.T) {
 
 func TestReportPreservesRealQuestionOverHousekeeping(t *testing.T) {
 	now := t0
-	r := buildReport(now.Add(-24*time.Hour), nil, []Bead{
+	r := buildReport(now.Add(-24*time.Hour), nil, []Task{
 		{
 			ID:        "task-rpt",
 			Title:     "Retention choice",

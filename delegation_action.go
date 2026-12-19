@@ -41,7 +41,7 @@ func (a delegationAction) goal() string {
 }
 
 func (a delegationAction) matches(d Delegation) bool {
-	return a.valid() && d.CreatedBy == actionCreator && d.Key != "" && d.Bead == "" && d.Goal == a.goal()
+	return a.valid() && d.CreatedBy == actionCreator && d.Key != "" && d.Task == "" && d.Goal == a.goal()
 }
 
 // deskActionCmd reserves a keyed request, not an approval. Only the creator
@@ -73,7 +73,7 @@ func deskActionCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.Writ
 	if err != nil {
 		return err
 	}
-	if !cfg.Delegated() || cfg.execBackend() != rpcBackend || layer2Caller(env.getenv) || caller.BeadScope != "" {
+	if !cfg.Delegated() || cfg.execBackend() != rpcBackend || layer2Caller(env.getenv) || caller.TaskScope != "" {
 		return errors.New("desk action requires a delegated pi-rpc desk or local CLI")
 	}
 	if err := checkWorkCallerBaseAuth(caller, WorkOpRunSubmit, env.now()); err != nil {
@@ -147,7 +147,7 @@ const uncertainReview = "review outcome unknown; inspect the exact review before
 // A dedicated supervisor path: no main turn, task lane, model prompt or
 // restart replay. The connection handler already belongs to s.wg.
 func (s *coordinatorExec) enqueueAction(req coordinatorExecRequest, d Delegation) coordinatorExecReply {
-	if req.Op != "enqueue_action" || req.Action == nil || !req.Action.matches(d) || req.Goal != "" || req.Bead != "" {
+	if req.Op != "enqueue_action" || req.Action == nil || !req.Action.matches(d) || req.Goal != "" || req.Task != "" {
 		return coordinatorExecReply{Error: "invalid scoped delegation"}
 	}
 	a := *req.Action

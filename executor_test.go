@@ -58,32 +58,32 @@ type execFixture struct {
 	t      *testing.T
 	x      *executor
 	r      *fakeRunner
-	bead   Bead
+	task   Task
 	asked  []string
 	digest string
 }
 
-// newExecFixture is an executor over a fresh state dir with bead b-1 at
+// newExecFixture is an executor over a fresh state dir with task b-1 at
 // autonomy level 4, where a merge (class 4) is approved by the dial.
 func newExecFixture(t *testing.T) *execFixture {
 	t.Helper()
 	if os.Getenv("QM_CRASH_HELPER") == "" && os.Getenv("QM_KEEP_STATE") == "" {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	}
-	f := &execFixture{t: t, bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:4"}}}
+	f := &execFixture{t: t, task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:4"}}}
 	f.r = &fakeRunner{dir: filepath.Join(stateDir(), "effects"), safe: true}
 	if err := os.MkdirAll(f.r.dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	f.x = &executor{
 		cfg: strictGateConfig(),
-		show: func(id string) (Bead, error) {
-			if id != f.bead.ID {
-				return Bead{}, errors.New("no bead " + id)
+		show: func(id string) (Task, error) {
+			if id != f.task.ID {
+				return Task{}, errors.New("no task " + id)
 			}
-			return f.bead, nil
+			return f.task, nil
 		},
-		active:  func() ([]Bead, error) { return []Bead{f.bead}, nil },
+		active:  func() ([]Task, error) { return []Task{f.task}, nil },
 		needsMe: func(id, note string) error { f.asked = append(f.asked, id+": "+note); return nil },
 		runners: map[string]opRunner{"github.pr.merge": f.r},
 		now:     time.Now,
@@ -93,12 +93,12 @@ func newExecFixture(t *testing.T) *execFixture {
 	return f
 }
 
-// twoMerges is a plan of two merges on bead.
-func twoMerges(bead string) string {
+// twoMerges is a plan of two merges on task.
+func twoMerges(task string) string {
 	step := func(n int) string {
 		return fmt.Sprintf(`{"op":"github.pr.merge","target":"github:acme/app#%d","pre":{"head_sha":"%s"}}`, n, sha)
 	}
-	return `{"bead":"` + bead + `","steps":[` + step(55) + `,` + step(56) + `]}`
+	return `{"bead":"` + task + `","steps":[` + step(55) + `,` + step(56) + `]}`
 }
 
 // check stores and approves plan by the dial, as plan check does.
@@ -338,7 +338,7 @@ func TestExecutorRechecksBeforeEachStep(t *testing.T) {
 		t.Errorf("asked %q", f.asked)
 	}
 	// TJ approves it: it goes on from step 2, above the level.
-	out, err := (&planCLI{t: t, cfg: f.x.cfg, bead: f.bead}).run("TJ", 0, "approve", f.digest)
+	out, err := (&planCLI{t: t, cfg: f.x.cfg, task: f.task}).run("TJ", 0, "approve", f.digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,10 +349,10 @@ func TestExecutorRechecksBeforeEachStep(t *testing.T) {
 		t.Errorf("after TJ: %s, %d calls: %v", kind, f.r.calls(), f.kinds())
 	}
 
-	// A closed bead stops it.
+	// A closed task stops it.
 	f = newExecFixture(t)
 	f.check(mergePlan("b-1"))
-	f.bead.Status = StatusClosed
+	f.task.Status = StatusClosed
 	if kind := f.runPlan(); kind != planFailed || f.r.calls() != 0 {
 		t.Errorf("closed: %s", kind)
 	}
@@ -369,7 +369,7 @@ func TestExecutorRechecksBeforeEachStep(t *testing.T) {
 	}
 }
 
-// lowerAfter lowers the bead's level to 3 once a step has run.
+// lowerAfter lowers the task's level to 3 once a step has run.
 type lowerAfter struct {
 	*fakeRunner
 	f *execFixture
@@ -377,7 +377,7 @@ type lowerAfter struct {
 
 func (l *lowerAfter) do(ctx context.Context, s Step, tag string) (string, error) {
 	ev, err := l.fakeRunner.do(ctx, s, tag)
-	l.f.bead.Labels = []string{"autonomy:3"}
+	l.f.task.Labels = []string{"autonomy:3"}
 	return ev, err
 }
 
@@ -393,22 +393,22 @@ func TestExecutorNeedsRunnerForEveryStep(t *testing.T) {
 	}
 }
 
-func TestExecutorOnePlanPerBead(t *testing.T) {
+func TestExecutorOnePlanPerTask(t *testing.T) {
 	f := newExecFixture(t)
 	f.check(mergePlan("b-1"))
-	unlock, err := lockBead("b-1")
+	unlock, err := lockTask("b-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.x.execPlan(context.Background(), f.digest); !errors.Is(err, errBusy) {
-		t.Errorf("second plan on the bead: %v", err)
+		t.Errorf("second plan on the task: %v", err)
 	}
 	unlock()
 	if kind := f.runPlan(); kind != planDone {
 		t.Errorf("after unlock: %s", kind)
 	}
-	if _, err := lockBead("../x"); err == nil {
-		t.Error("a bead id with a path in it took a lock")
+	if _, err := lockTask("../x"); err == nil {
+		t.Error("a task id with a path in it took a lock")
 	}
 }
 
@@ -421,7 +421,7 @@ func shortStateDir(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
 	t.Setenv("QM_KEEP_STATE", "1")
-	if len(beadSocket("b-1")) > maxSocketPath {
+	if len(taskSocket("b-1")) > maxSocketPath {
 		t.Skipf("temp dir %s is too long for a socket path", dir)
 	}
 }
@@ -441,10 +441,10 @@ func TestExecutorSockets(t *testing.T) {
 	if err := newExecFixture(t).x.serve(context.Background()); err == nil || !strings.Contains(err.Error(), "already listening") {
 		t.Errorf("second executor: %v", err)
 	}
-	// The active bead's socket is open: a plan on it runs, and its bead may
+	// The active task's socket is open: a plan on it runs, and its task may
 	// be left out.
 	var out strings.Builder
-	t.Setenv("QUARTERMASTER_EXEC_SOCKET", beadSocket("b-1"))
+	t.Setenv("QUARTERMASTER_EXEC_SOCKET", taskSocket("b-1"))
 	plan := strings.Replace(mergePlan("b-1"), `"bead": "b-1", `, "", 1)
 	if err := planRun([]byte(plan), &out); err != nil {
 		t.Fatalf("plan run: %v\n%s", err, out.String())
@@ -452,19 +452,19 @@ func TestExecutorSockets(t *testing.T) {
 	if !strings.Contains(out.String(), "approved by the dial") || !strings.Contains(out.String(), "done") {
 		t.Errorf("output:\n%s", out.String())
 	}
-	// The socket names the bead: a plan for another is refused.
+	// The socket names the task: a plan for another is refused.
 	if err := planRun([]byte(mergePlan("b-2")), io.Discard); err == nil || !strings.Contains(err.Error(), "on b-1's socket") {
 		t.Errorf("plan for b-2 on b-1's socket: %v", err)
 	}
 	// Above the level: waiting for TJ, nothing run.
-	f.bead.Labels = []string{"autonomy:3"}
+	f.task.Labels = []string{"autonomy:3"}
 	calls := f.r.calls()
 	if err := planRun([]byte(twoMerges("b-1")), io.Discard); err == nil || !strings.Contains(err.Error(), "above b-1's level 3") || f.r.calls() != calls {
 		t.Errorf("above the level: %v", err)
 	}
 	// TJ approves; plan resume runs it through the control socket.
 	f.digest = mustDigest(t, mustParse(t, twoMerges("b-1")))
-	if _, err := (&planCLI{t: t, cfg: f.x.cfg, bead: f.bead}).run("TJ", 0, "approve", f.digest); err != nil {
+	if _, err := (&planCLI{t: t, cfg: f.x.cfg, task: f.task}).run("TJ", 0, "approve", f.digest); err != nil {
 		t.Fatal(err)
 	}
 	if err := planResume(f.digest[:12], io.Discard); err != nil {
@@ -473,21 +473,21 @@ func TestExecutorSockets(t *testing.T) {
 	if f.r.calls() != calls+2 {
 		t.Errorf("resume ran %d steps", f.r.calls()-calls)
 	}
-	// dispatch opens a socket for a new bead; resolve removes it.
+	// dispatch opens a socket for a new task; resolve removes it.
 	execOpen("b-9")
-	if _, err := os.Stat(beadSocket("b-9")); err != nil {
+	if _, err := os.Stat(taskSocket("b-9")); err != nil {
 		t.Errorf("open: %v", err)
 	}
 	// dispatch exports the socket and puts the shims first on PATH.
 	env := execEnv("b-9")
-	if !strings.Contains(env, "QUARTERMASTER_EXEC_SOCKET="+shellQuote(beadSocket("b-9"))) || !strings.Contains(env, " PATH="+shellQuote(shimDir())+`:"$PATH"`) {
+	if !strings.Contains(env, "QUARTERMASTER_EXEC_SOCKET="+shellQuote(taskSocket("b-9"))) || !strings.Contains(env, " PATH="+shellQuote(shimDir())+`:"$PATH"`) {
 		t.Errorf("execEnv = %q", env)
 	}
 	if !isShim(filepath.Join(shimDir(), "gh")) {
 		t.Error("execEnv wrote no gh shim")
 	}
 	execClose("b-9")
-	if _, err := os.Stat(beadSocket("b-9")); !os.IsNotExist(err) {
+	if _, err := os.Stat(taskSocket("b-9")); !os.IsNotExist(err) {
 		t.Errorf("close left %v", err)
 	}
 	if _, err := execCall(controlSocket(), execRequest{Open: "../evil"}, time.Second); err == nil {
@@ -546,7 +546,7 @@ func TestExecutorInstall(t *testing.T) {
 	systemctl := func(args ...string) error { calls = append(calls, strings.Join(args, " ")); return nil }
 	lookPath := func(tool string) (string, error) { return "/opt/bin/" + tool, nil }
 	cfg := defaultConfig()
-	cfg.BeadsDir = "/home/me/.beads"
+	cfg.TasksDir = "/home/me/.beads"
 	linux := platformEnv{goos: "linux"}
 	if _, err := executorInstallOn(linux, cfg, dir, lookPath, systemctl); err == nil {
 		t.Error("installed without ~/.local/bin/quartermaster")

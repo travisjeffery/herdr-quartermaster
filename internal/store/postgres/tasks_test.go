@@ -354,7 +354,7 @@ func testPostgresTaskStoreRoundTripNotesLabelsDepsMemories(t *testing.T, pg *eph
 		}
 	}
 
-	// Bead wire JSON parity: core keys always present, decodes back losslessly.
+	// Task wire JSON parity: core keys always present, decodes back losslessly.
 	raw, err := json.Marshal(got)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)

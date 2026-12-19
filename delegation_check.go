@@ -8,7 +8,7 @@ import (
 )
 
 // A finished delegation's check is what `desk ask --wait` and `desk wait`
-// print after the delegation itself: the live state of the beads and pull
+// print after the delegation itself: the live state of the tasks and pull
 // requests it names, read as the wait ends, and the command that
 // acknowledges its result. The desk session verifies a result before
 // reporting it and acknowledges it after; each of those reads was a tool
@@ -17,9 +17,9 @@ import (
 // writes nothing, and what it can't read it reports, never hides.
 
 const (
-	// delegationCheckBeadsMax and delegationCheckPRsMax bound how much one
+	// delegationCheckTasksMax and delegationCheckPRsMax bound how much one
 	// check reads.
-	delegationCheckBeadsMax = 6
+	delegationCheckTasksMax = 6
 	delegationCheckPRsMax   = 4
 	// delegationCheckPRBudget bounds the pull request reads together, run
 	// side by side, so a slow GitHub can't hold the wait's answer.
@@ -34,15 +34,15 @@ const (
 // under "check".
 type delegationCheck struct {
 	At        time.Time             `json:"at"`
-	Beads     []delegationBeadCheck `json:"beads,omitempty"`
-	BeadsMore int                   `json:"beads_more,omitempty"`
+	Tasks     []delegationTaskCheck `json:"beads,omitempty"`      // compat: phase B (#434)
+	TasksMore int                   `json:"beads_more,omitempty"` // compat: phase B (#434)
 	PRs       []delegationPRCheck   `json:"prs,omitempty"`
 	// Ack acknowledges the result once the operator has been told; empty
 	// when no result waits in the desk inbox.
 	Ack string `json:"ack,omitempty"`
 }
 
-type delegationBeadCheck struct {
+type delegationTaskCheck struct {
 	ID     string `json:"id"`
 	Status string `json:"status,omitempty"`
 	Title  string `json:"title,omitempty"`
@@ -63,7 +63,7 @@ type delegationPRCheck struct {
 
 // delegationCheckDeps are what a check reads; tests replace them.
 type delegationCheckDeps struct {
-	bead func(id string) (Bead, error)
+	task func(id string) (Task, error)
 	pr   func(url string) (PR, error)
 	// resultWaiting reports whether d's result waits in the desk inbox.
 	resultWaiting func(d Delegation) bool
@@ -74,7 +74,7 @@ type delegationCheckDeps struct {
 // the desk inbox.
 func liveDelegationCheck(cfg Config) func(Delegation) *delegationCheck {
 	deps := delegationCheckDeps{
-		bead:          cfg.readBeads().Show,
+		task:          cfg.readTasks().Show,
 		pr:            func(u string) (PR, error) { return GH{repo: cfg.Repo}.View(u, true) },
 		resultWaiting: func(d Delegation) bool { return deskResultPending(d, delegationCheckAckGrace) },
 		now:           time.Now,
@@ -104,8 +104,8 @@ func deskResultPending(d Delegation, grace time.Duration) bool {
 
 // delegationCheckPRs are the pull requests a check reads, in order: those
 // the typed result reports, those the summary links, then each named
-// bead's latest noted one.
-func delegationCheckPRs(d Delegation, beadPRs []string) []string {
+// task's latest noted one.
+func delegationCheckPRs(d Delegation, taskPRs []string) []string {
 	var urls []string
 	if d.Result != nil {
 		for _, c := range d.Result.Changes {
@@ -115,38 +115,38 @@ func delegationCheckPRs(d Delegation, beadPRs []string) []string {
 		}
 	}
 	urls = append(urls, NotedPRs(d.Summary)...)
-	return dedupe(append(urls, beadPRs...))
+	return dedupe(append(urls, taskPRs...))
 }
 
-// checkDelegation reads d's beads, then its pull requests side by side,
+// checkDelegation reads d's tasks, then its pull requests side by side,
 // then whether its result waits to be acknowledged.
 func checkDelegation(d Delegation, deps delegationCheckDeps) *delegationCheck {
 	c := &delegationCheck{At: deps.now().UTC()}
 	var ids []string
-	for _, id := range append([]string{d.Bead}, d.Beads...) {
+	for _, id := range append([]string{d.Task}, d.Tasks...) {
 		if id = strings.TrimSpace(id); id != "" {
 			ids = append(ids, id)
 		}
 	}
 	ids = dedupe(ids)
-	if len(ids) > delegationCheckBeadsMax {
-		c.BeadsMore = len(ids) - delegationCheckBeadsMax
-		ids = ids[:delegationCheckBeadsMax]
+	if len(ids) > delegationCheckTasksMax {
+		c.TasksMore = len(ids) - delegationCheckTasksMax
+		ids = ids[:delegationCheckTasksMax]
 	}
-	var beadPRs []string
+	var taskPRs []string
 	for _, id := range ids {
-		bc := delegationBeadCheck{ID: id}
-		if b, err := deps.bead(id); err != nil {
+		bc := delegationTaskCheck{ID: id}
+		if b, err := deps.task(id); err != nil {
 			bc.Error = oneLine(err.Error())
 		} else {
 			bc.Status, bc.Title = b.Status, b.Title
 			if noted := NotedPRs(b.Notes); len(noted) > 0 {
-				beadPRs = append(beadPRs, noted[len(noted)-1])
+				taskPRs = append(taskPRs, noted[len(noted)-1])
 			}
 		}
-		c.Beads = append(c.Beads, bc)
+		c.Tasks = append(c.Tasks, bc)
 	}
-	urls := delegationCheckPRs(d, beadPRs)
+	urls := delegationCheckPRs(d, taskPRs)
 	if len(urls) > delegationCheckPRsMax {
 		urls = urls[:delegationCheckPRsMax]
 	}
@@ -215,15 +215,15 @@ func delegationPRCheckOf(url string, pr PR, err error) delegationPRCheck {
 // the delegation's status.
 func writeDelegationCheck(out io.Writer, c *delegationCheck, now time.Time) error {
 	var b strings.Builder
-	for _, bc := range c.Beads {
+	for _, bc := range c.Tasks {
 		if bc.Error != "" {
-			fmt.Fprintf(&b, "  check: bead %s unreadable: %s\n", bc.ID, shortTitle(bc.Error, 200))
+			fmt.Fprintf(&b, "  check: task %s unreadable: %s\n", bc.ID, shortTitle(bc.Error, 200))
 			continue
 		}
-		fmt.Fprintf(&b, "  check: bead %s %s · %s\n", bc.ID, bc.Status, shortTitle(bc.Title, 100))
+		fmt.Fprintf(&b, "  check: task %s %s · %s\n", bc.ID, bc.Status, shortTitle(bc.Title, 100))
 	}
-	if c.BeadsMore > 0 {
-		fmt.Fprintf(&b, "  check: %d more beads not read\n", c.BeadsMore)
+	if c.TasksMore > 0 {
+		fmt.Fprintf(&b, "  check: %d more tasks not read\n", c.TasksMore)
 	}
 	for _, pc := range c.PRs {
 		if pc.Error != "" {

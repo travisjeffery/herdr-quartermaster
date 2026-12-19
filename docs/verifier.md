@@ -1,7 +1,7 @@
 # Read-only live verification (`[verifier]`)
 
 `quartermaster close` runs an independent read-only verifier before closing
-beads that have post-merge rollout steps (`rolling-out` or Actions runs noted)
+tasks that have post-merge rollout steps (`rolling-out` or Actions runs noted)
 or no authored PR.
 
 The verifier runs only for strict-gated tasks: with the default `[gates] mode
@@ -15,7 +15,7 @@ through `quartermaster bd-compat` under the PostgreSQL store), and `kubectl
 get`/`describe`, while blocking cloud CLIs, HTTP requests, and MCP tools. That
 default never weakens automatically.
 
-When beads verify live infrastructure, deployments, HTTP endpoints, or
+When tasks verify live infrastructure, deployments, HTTP endpoints, or
 observability metrics/logs, you can explicitly opt into **`mode =
 "live-readonly"`**. This enables narrowly allowlisted read-only live inspection
 while **failing closed** on all file writes, mutating CLI subcommands,
@@ -600,11 +600,11 @@ VERDICT {"verdict":"fail","derived":false,"criteria":[{"criterion":"Live endpoin
   verifier could not inspect live state because verifier policy or sandbox
   rules blocked a command, MCP tool, or network call.
 
-`policy_blocked` **always fails closed** (a bead never closes on a policy
+`policy_blocked` **always fails closed** (a task never closes on a policy
 block), and contradictory verdicts (`pass: true` with `status: "policy_blocked"`
 or non-empty `blocked_by`) are rejected.
 
-Quartermaster surfaces the distinction clearly in stdout, `VERIFY:` bead
+Quartermaster surfaces the distinction clearly in stdout, `VERIFY:` task
 notes, and `needs_me` escalations:
 
 - **Pure policy block:** the run is **unverifiable**, not a fail (see

@@ -11,7 +11,7 @@ import (
 
 // `quartermaster bd-compat` is what the shims/bd wrapper runs (shim.go). It
 // serves the bd subcommands workers and hooks use directly against PostgreSQL
-// qm_core as qm_worker, emitting bd's Bead wire JSON, and refuses bd close
+// qm_core as qm_worker, emitting bd's Task wire JSON, and refuses bd close
 // (closing stays on `quartermaster close`) as well as raw SQL, Dolt, and bulk
 // admin commands fail-closed.
 
@@ -212,7 +212,7 @@ func bdCompatCmd(e bdCompatEnv, args []string) error {
 		}
 		return r.forget(a.pos[0])
 	case "prime":
-		return r.prime("bd", e.Getenv("QUARTERMASTER_BEAD"))
+		return r.prime("bd", e.Getenv(compatEnvTask))
 	}
 	return nil
 }

@@ -29,7 +29,7 @@ import (
 
 // Approval taps: the operator answers a worker's approval prompt — or its needs_me
 // question (with or without enumerated options, tapquestion.go) — from a
-// phone by tapping a signed, one-time link. The link is bound to one bead, one
+// phone by tapping a signed, one-time link. The link is bound to one task, one
 // prompt or question instance (its --expect hash) and an option (or free-text
 // choice for needs_me questions); the handler runs on this machine's Tailscale
 // address only, checks the tapping device with `tailscale whois` against
@@ -95,10 +95,10 @@ const (
 )
 
 // tapClaims is what a link carries, signed: one prompt or question instance
-// of one bead, one option, an expiry and a nonce spent on first use.
+// of one task, one option, an expiry and a nonce spent on first use.
 type tapClaims struct {
 	Kind   string // tapKindPrompt or tapKindQuestion
-	Bead   string
+	Task   string
 	Hash   string
 	Choice string // the option's number, as answerPrompt takes it
 	Exp    time.Time
@@ -106,7 +106,7 @@ type tapClaims struct {
 }
 
 func (c tapClaims) payload() string {
-	return strings.Join([]string{c.Kind, c.Bead, c.Hash, c.Choice, strconv.FormatInt(c.Exp.Unix(), 10), c.Nonce}, "|")
+	return strings.Join([]string{c.Kind, c.Task, c.Hash, c.Choice, strconv.FormatInt(c.Exp.Unix(), 10), c.Nonce}, "|")
 }
 
 func tapSign(secret []byte, payload string) string {
@@ -115,18 +115,18 @@ func tapSign(secret []byte, payload string) string {
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
-func mintTapToken(secret []byte, bead, hash, choice string, now time.Time) (string, tapClaims, error) {
-	return mintTapTokenKind(secret, tapKindPrompt, bead, hash, choice, now)
+func mintTapToken(secret []byte, task, hash, choice string, now time.Time) (string, tapClaims, error) {
+	return mintTapTokenKind(secret, tapKindPrompt, task, hash, choice, now)
 }
 
-func mintTapTokenKind(secret []byte, kind, bead, hash, choice string, now time.Time) (string, tapClaims, error) {
+func mintTapTokenKind(secret []byte, kind, task, hash, choice string, now time.Time) (string, tapClaims, error) {
 	if kind != tapKindPrompt && kind != tapKindQuestion {
 		return "", tapClaims{}, fmt.Errorf("tap link kind %q is not usable", kind)
 	}
 	if kind == tapKindPrompt && choice == tapChoiceFreeText {
 		return "", tapClaims{}, errors.New("approval prompt tap links do not allow free text")
 	}
-	for _, f := range []string{bead, hash, choice} {
+	for _, f := range []string{task, hash, choice} {
 		if f == "" || strings.Contains(f, "|") {
 			return "", tapClaims{}, fmt.Errorf("tap link field %q is not usable", f)
 		}
@@ -135,7 +135,7 @@ func mintTapTokenKind(secret []byte, kind, bead, hash, choice string, now time.T
 	if _, err := rand.Read(n[:]); err != nil {
 		return "", tapClaims{}, err
 	}
-	c := tapClaims{Kind: kind, Bead: bead, Hash: hash, Choice: choice, Exp: now.Add(tapTTL), Nonce: hex.EncodeToString(n[:])}
+	c := tapClaims{Kind: kind, Task: task, Hash: hash, Choice: choice, Exp: now.Add(tapTTL), Nonce: hex.EncodeToString(n[:])}
 	p := c.payload()
 	return base64.RawURLEncoding.EncodeToString([]byte(p)) + "." + tapSign(secret, p), c, nil
 }
@@ -169,7 +169,7 @@ func parseTapToken(secret []byte, token string, now time.Time) (tapClaims, error
 	if err != nil {
 		return tapClaims{}, errors.New("not a tap link")
 	}
-	c := tapClaims{Kind: f[0], Bead: f[1], Hash: f[2], Choice: f[3], Exp: time.Unix(exp, 0), Nonce: f[5]}
+	c := tapClaims{Kind: f[0], Task: f[1], Hash: f[2], Choice: f[3], Exp: time.Unix(exp, 0), Nonce: f[5]}
 	if now.After(c.Exp) {
 		return c, errTapExpired
 	}
@@ -656,9 +656,9 @@ type tapServer struct {
 	// itself is durable (deskActionOnce).
 	deskActions  deskActionLog
 	deskActionMu sync.Mutex
-	// deskCreateTask creates CREATE_TASK's task; nil is Beads{}.Create
+	// deskCreateTask creates CREATE_TASK's task; nil is Tasks{}.Create
 	// (tests count calls with it).
-	deskCreateTask func(BeadCreateOpts) (Bead, error)
+	deskCreateTask func(TaskCreateOpts) (Task, error)
 	// noLinks builds snapshots without signed answer links: for a reader
 	// that only wants what is waiting (the ticker's decision reconcile),
 	// which then needs no tap secret.
@@ -965,8 +965,8 @@ func (s *tapServer) authenticate(r *http.Request) (tapIdentity, string, bool) {
 	return s.authenticatePeer(r, tapCfg.Devices, true, false)
 }
 
-func (s *tapServer) journalRefusal(bead, reason string) {
-	rec := journalRecord{At: s.now(), Kind: journalTap, Bead: bead, Class: -1, Text: "TAP REFUSED: " + reason}
+func (s *tapServer) journalRefusal(task, reason string) {
+	rec := journalRecord{At: s.now(), Kind: journalTap, Task: task, Class: -1, Text: "TAP REFUSED: " + reason}
 	if err := appendJournal(rec); err != nil {
 		s.logf("tap: journal a refusal: %v", err)
 	}
@@ -974,15 +974,15 @@ func (s *tapServer) journalRefusal(bead, reason string) {
 }
 
 // refuse journals why a tap changed nothing, then says so. A refusal after
-// the signature checked out names its bead; a forged or garbled link has no
-// bead to name.
-func (s *tapServer) refuse(w http.ResponseWriter, status int, bead, reason string) {
-	s.journalRefusal(bead, reason)
+// the signature checked out names its task; a forged or garbled link has no
+// task to name.
+func (s *tapServer) refuse(w http.ResponseWriter, status int, task, reason string) {
+	s.journalRefusal(task, reason)
 	tapPage(w, status, "Not answered", reason+".")
 }
 
-func (s *tapServer) refuseJSON(w http.ResponseWriter, status int, bead, reason string) {
-	s.journalRefusal(bead, reason)
+func (s *tapServer) refuseJSON(w http.ResponseWriter, status int, task, reason string) {
+	s.journalRefusal(task, reason)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
@@ -992,13 +992,13 @@ func (s *tapServer) refuseJSON(w http.ResponseWriter, status int, bead, reason s
 }
 
 // requireAuth runs authenticate and writes + journals a 403 refusal on failure.
-func (s *tapServer) requireAuth(w http.ResponseWriter, r *http.Request, bead string, jsonResp bool) (tapIdentity, bool) {
+func (s *tapServer) requireAuth(w http.ResponseWriter, r *http.Request, task string, jsonResp bool) (tapIdentity, bool) {
 	ident, reason, ok := s.authenticate(r)
 	if !ok {
 		if jsonResp {
-			s.refuseJSON(w, http.StatusForbidden, bead, reason)
+			s.refuseJSON(w, http.StatusForbidden, task, reason)
 		} else {
-			s.refuse(w, http.StatusForbidden, bead, reason)
+			s.refuse(w, http.StatusForbidden, task, reason)
 		}
 		return tapIdentity{}, false
 	}
@@ -1008,7 +1008,7 @@ func (s *tapServer) requireAuth(w http.ResponseWriter, r *http.Request, bead str
 func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 	// Authenticate before inspecting the opaque token: an unauthorized,
 	// off-tailnet or self-host peer gets the same non-disclosing refusal
-	// whether the token is valid, forged or expired, and no bead from an
+	// whether the token is valid, forged or expired, and no task from an
 	// unverified token reaches the response or the journal.
 	ident, ok := s.requireDeskAuth(w, r, false)
 	if !ok {
@@ -1031,7 +1031,7 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errTapExpired) {
 			status = http.StatusGone
 		}
-		s.refuse(w, status, claims.Bead, err.Error())
+		s.refuse(w, status, claims.Task, err.Error())
 		return
 	}
 	switch r.Method {
@@ -1044,12 +1044,12 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 		}
 	case http.MethodPost:
 		// Same-origin before the form is read or the nonce spent.
-		if !s.requireSameOriginPost(w, r, claims.Bead) {
+		if !s.requireSameOriginPost(w, r, claims.Task) {
 			return
 		}
 		s.answer(w, r, claims, ident)
 	default:
-		s.refuse(w, http.StatusMethodNotAllowed, claims.Bead, "taps are GET to review, POST to answer")
+		s.refuse(w, http.StatusMethodNotAllowed, claims.Task, "taps are GET to review, POST to answer")
 	}
 }
 
@@ -1058,18 +1058,18 @@ func (s *tapServer) handleTap(w http.ResponseWriter, r *http.Request) {
 // a link unfurled or prefetched by a chat client answers nothing, and a
 // stale link is refused here before the operator can confirm it.
 func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity, backlog bool) {
-	p, _, _, err := promptFor(s.env, c.Bead, c.Hash)
+	p, _, _, err := promptFor(s.env, c.Task, c.Hash)
 	if err != nil {
-		s.refuse(w, http.StatusConflict, c.Bead, "the prompt is gone: "+err.Error())
+		s.refuse(w, http.StatusConflict, c.Task, "the prompt is gone: "+err.Error())
 		return
 	}
 	if p.Hash != c.Hash {
-		s.refuse(w, http.StatusConflict, c.Bead, fmt.Sprintf("the prompt changed: the worker now shows [%s] %s, not [%s]", p.Hash, p.Summary(), c.Hash))
+		s.refuse(w, http.StatusConflict, c.Task, fmt.Sprintf("the prompt changed: the worker now shows [%s] %s, not [%s]", p.Hash, p.Summary(), c.Hash))
 		return
 	}
 	o, err := p.choose(c.Choice)
 	if err != nil {
-		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
+		s.refuse(w, http.StatusConflict, c.Task, err.Error())
 		return
 	}
 	if backlog {
@@ -1090,14 +1090,14 @@ func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, id
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", tapReferrerPolicy)
 	data := struct {
-		Bead, Summary, Text, Option, Operator, Device string
+		Task, Summary, Text, Option, Operator, Device string
 		Number                                        int
 		Token, Choice                                 string
 		SelfHost                                      bool
 		CSPNonce, MetaCSP                             string
 		WebAuthnJS                                    template.JS
 	}{
-		Bead: c.Bead, Summary: p.Summary(), Text: p.String(), Option: o.Label,
+		Task: c.Task, Summary: p.Summary(), Text: p.String(), Option: o.Label,
 		Operator: s.fullCfg.operatorName(), Device: ident.Device, Number: o.Number,
 		Token: token, Choice: c.Choice, SelfHost: signs,
 		CSPNonce: nonce, MetaCSP: tapConfirmMetaCSP(nonce), WebAuthnJS: webAuthnJS,
@@ -1107,27 +1107,27 @@ func (s *tapServer) confirm(w http.ResponseWriter, token string, c tapClaims, id
 	}
 }
 
-// confirmQuestion shows the bead's question as it stands now, re-read from
+// confirmQuestion shows the task's question as it stands now, re-read from
 // its notes, with a free-text field and option button(s) when the question has
 // options. Like a prompt's confirm page, a GET spends nothing, and a stale
-// link — the bead answered, the question changed, the worker working again —
+// link — the task answered, the question changed, the worker working again —
 // is refused here first.
 func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapClaims, ident tapIdentity, panel bool, backlog bool) {
-	b, q, err := beadQuestion(s.env, c.Bead)
+	b, q, err := taskQuestion(s.env, c.Task)
 	if err != nil {
-		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
+		s.refuse(w, http.StatusConflict, c.Task, err.Error())
 		return
 	}
 	if q.Hash != c.Hash {
-		s.refuse(w, http.StatusConflict, c.Bead, fmt.Sprintf("the question changed: the bead now asks [%s] %s, not [%s]", q.Hash, q.Summary(), c.Hash))
+		s.refuse(w, http.StatusConflict, c.Task, fmt.Sprintf("the question changed: the task now asks [%s] %s, not [%s]", q.Hash, q.Summary(), c.Hash))
 		return
 	}
 	if _, a := questionWorker(s.env, b); a != nil && a.Status == "working" {
-		s.refuse(w, http.StatusConflict, c.Bead, errWorkerWorking.Error())
+		s.refuse(w, http.StatusConflict, c.Task, errWorkerWorking.Error())
 		return
 	}
 	type questionConfirmData struct {
-		Bead          string
+		Task          string
 		Summary       string
 		Text          string
 		Operator      string
@@ -1153,7 +1153,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 		webAuthnJS = template.JS(tapWebAuthnEmbeddedJS)
 	}
 	data := questionConfirmData{
-		Bead:          c.Bead,
+		Task:          c.Task,
 		Summary:       q.Summary(),
 		Text:          q.String(),
 		Operator:      s.fullCfg.operatorName(),
@@ -1171,16 +1171,16 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 	}
 	if panel {
 		if !passkeyCard || !data.FreeTextLink || !s.tlsEnabled {
-			s.refuseJSON(w, http.StatusConflict, c.Bead, "No exact marked-card confirmation is available here.")
+			s.refuseJSON(w, http.StatusConflict, c.Task, "No exact marked-card confirmation is available here.")
 			return
 		}
-		writeGoalForm(w, c.Bead, q)
+		writeGoalForm(w, c.Task, q)
 		return
 	}
 	if !data.FreeTextLink {
 		o, err := q.choose(c.Choice)
 		if err != nil {
-			s.refuse(w, http.StatusConflict, c.Bead, err.Error())
+			s.refuse(w, http.StatusConflict, c.Task, err.Error())
 			return
 		}
 		data.Number = o.Number
@@ -1206,7 +1206,7 @@ func (s *tapServer) confirmQuestion(w http.ResponseWriter, token string, c tapCl
 // atomically, then hands over to the same guarded paths as
 // `quartermaster answer ... --by <operator>` for a prompt and a coordinator's
 // relayed answer for a question: each re-reads its target, refuses a
-// changed one, and notes the answer on the bead with the tapping device as
+// changed one, and notes the answer on the task with the tapping device as
 // the identity evidence.
 func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, ident tapIdentity) {
 	if r.Body != nil {
@@ -1215,29 +1215,29 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	if err := r.ParseForm(); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			s.refuse(w, http.StatusBadRequest, c.Bead, fmt.Sprintf("free-text answer exceeds the %d-character limit (this link was not spent — shorten it and submit again)", tapMaxFreeTextRunes))
+			s.refuse(w, http.StatusBadRequest, c.Task, fmt.Sprintf("free-text answer exceeds the %d-character limit (this link was not spent — shorten it and submit again)", tapMaxFreeTextRunes))
 			return
 		}
-		s.refuse(w, http.StatusBadRequest, c.Bead, "could not read tap form: "+err.Error())
+		s.refuse(w, http.StatusBadRequest, c.Task, "could not read tap form: "+err.Error())
 		return
 	}
 	choice, text, errMsg := validateTapAnswerInput(c, r.PostFormValue("choice"), r.PostFormValue("text"))
 	if errMsg != "" {
-		s.refuse(w, http.StatusBadRequest, c.Bead, errMsg)
+		s.refuse(w, http.StatusBadRequest, c.Task, errMsg)
 		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.now().After(c.Exp) {
-		s.refuse(w, http.StatusGone, c.Bead, errTapExpired.Error())
+		s.refuse(w, http.StatusGone, c.Task, errTapExpired.Error())
 		return
 	}
 	// Re-apply live revocation at the side-effect boundary: a device,
 	// policy, secret, or passkey revoked since this request authenticated
 	// spends nothing.
 	if reason, ok := s.recheckLiveTapIdentity(ident); !ok {
-		s.refuse(w, http.StatusForbidden, c.Bead, reason)
+		s.refuse(w, http.StatusForbidden, c.Task, reason)
 		return
 	}
 
@@ -1245,7 +1245,7 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	// final live-question reread must match this same revision.
 	target := buildTapApprovalTarget(c, choice, text)
 	if err := s.checkLivePasskeyCard(target); err != nil {
-		s.refuse(w, http.StatusConflict, c.Bead, err.Error())
+		s.refuse(w, http.StatusConflict, c.Task, err.Error())
 		return
 	}
 	var proof *verifiedTapApproval
@@ -1253,7 +1253,7 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 	// A passkey card always signs; a self-host session signs what
 	// tap_passkey_policy.go says, read from the live decision.
 	if target.passkeyCard() || s.selfHostMustVerify(ident, func() bool { return s.tapDecisionIsHigh(c, choice) }, formAssertionSupplied(r)) {
-		proof = s.verifyTapApprovalAssertion(w, r, ident, c.Bead, target)
+		proof = s.verifyTapApprovalAssertion(w, r, ident, c.Task, target)
 		if proof == nil {
 			return
 		}
@@ -1262,24 +1262,24 @@ func (s *tapServer) answer(w http.ResponseWriter, r *http.Request, c tapClaims, 
 
 	replay, err := s.consume(c.Nonce, c.Exp, s.now())
 	if err != nil {
-		s.refuse(w, http.StatusInternalServerError, c.Bead, "the tap could not be recorded: "+err.Error())
+		s.refuse(w, http.StatusInternalServerError, c.Task, "the tap could not be recorded: "+err.Error())
 		return
 	}
 	if replay {
-		s.refuse(w, http.StatusConflict, c.Bead, "this tap link was already used")
+		s.refuse(w, http.StatusConflict, c.Task, "this tap link was already used")
 		return
 	}
 	var msg string
 	if c.Kind == tapKindQuestion {
-		msg, err = recordNeedsMeAnswer(s.env, c.Bead, choice, text, c.Hash, via, nil, proof)
+		msg, err = recordNeedsMeAnswer(s.env, c.Task, choice, text, c.Hash, via, nil, proof)
 		if err != nil {
-			s.refuse(w, http.StatusConflict, c.Bead, "the tap was recorded but the question was not answered: "+err.Error())
+			s.refuse(w, http.StatusConflict, c.Task, "the tap was recorded but the question was not answered: "+err.Error())
 			return
 		}
 	} else {
-		msg, err = answerPromptVia(s.env, c.Bead, c.Choice, c.Hash, s.fullCfg.operatorName(), -1, via)
+		msg, err = answerPromptVia(s.env, c.Task, c.Choice, c.Hash, s.fullCfg.operatorName(), -1, via)
 		if err != nil {
-			s.refuse(w, http.StatusConflict, c.Bead, "the tap was recorded but the prompt was not answered: "+err.Error())
+			s.refuse(w, http.StatusConflict, c.Task, "the tap was recorded but the prompt was not answered: "+err.Error())
 			return
 		}
 	}
@@ -1301,10 +1301,10 @@ var tapConfirmTmpl = template.Must(template.New("confirm").Parse(`<!DOCTYPE html
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
-<title>Answer {{.Bead}}?</title>
+<title>Answer {{.Task}}?</title>
 <style nonce="{{.CSPNonce}}">body{font-family:system-ui;margin:1.2em;max-width:44rem}pre{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:.8em;border-radius:.5em}button{font-size:1.15em;padding:.75em 1.2em;width:100%;cursor:pointer}.nav{margin-top:1em;font-size:.95em}.wa-note{font-size:.9em;color:#59636e;margin:.6em 0}.wa-status{font-size:.9em;margin:.5em 0;color:#59636e}.wa-status.err{color:#cf222e}@media (prefers-color-scheme:dark){body{background:#111418;color:#e6edf3}pre{background:#1b2129;color:#e6edf3}a{color:#79c0ff}.wa-note,.wa-status{color:#8b949e}.wa-status.err{color:#f85149}}</style>
 </head><body>
-<h1>{{.Bead}}: {{.Summary}}</h1>
+<h1>{{.Task}}: {{.Summary}}</h1>
 <pre>{{.Text}}</pre>
 <form method="post"{{if .SelfHost}} data-webauthn-approval="tap" data-webauthn-token="{{.Token}}" data-webauthn-choice="{{.Choice}}"{{end}}>
 {{if .SelfHost}}<input type="hidden" name="webauthn_challenge_id"><input type="hidden" name="webauthn_assertion">{{end}}
@@ -1320,7 +1320,7 @@ var tapQuestionConfirmTmpl = template.Must(template.New("question-confirm").Pars
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{{.MetaCSP}}">
-<title>Answer {{.Bead}}?</title>
+<title>Answer {{.Task}}?</title>
 <style nonce="{{.CSPNonce}}">
 *{box-sizing:border-box}
 body{font-family:system-ui,-apple-system,sans-serif;margin:1.2em auto;max-width:44rem;padding:0 12px;line-height:1.45}
@@ -1346,7 +1346,7 @@ button.primary{background:#0969da;border-color:#0969da;color:#fff}
 }
 </style>
 </head><body>
-<h1>{{.Bead}}: {{.Summary}}</h1>
+<h1>{{.Task}}: {{.Summary}}</h1>
 <pre>{{.Text}}</pre>
 <form method="post"{{if .PasskeyCard}} data-passkey-card{{end}}{{if .Passkey}} data-webauthn-approval="tap" data-webauthn-token="{{.Token}}" data-webauthn-choice="{{.DefaultChoice}}"{{end}}>
   {{if .Passkey}}<input type="hidden" name="webauthn_challenge_id"><input type="hidden" name="webauthn_assertion">{{end}}
@@ -1428,26 +1428,26 @@ type tapLink struct {
 	Exp    time.Time
 }
 
-func mintTapLinks(secret []byte, base, bead string, p ApprovalPrompt, now time.Time) ([]tapLink, error) {
-	return mintTapLinksFor(secret, base, tapKindPrompt, bead, p.Hash, p.Options, now)
+func mintTapLinks(secret []byte, base, task string, p ApprovalPrompt, now time.Time) ([]tapLink, error) {
+	return mintTapLinksFor(secret, base, tapKindPrompt, task, p.Hash, p.Options, now)
 }
 
-func mintQuestionTapLinks(secret []byte, base, bead string, q NeedsMeQuestion, now time.Time) ([]tapLink, error) {
-	return mintTapLinksFor(secret, base, tapKindQuestion, bead, q.Hash, q.Options, now)
+func mintQuestionTapLinks(secret []byte, base, task string, q NeedsMeQuestion, now time.Time) ([]tapLink, error) {
+	return mintTapLinksFor(secret, base, tapKindQuestion, task, q.Hash, q.Options, now)
 }
 
-func mintQuestionFreeTextTapLink(secret []byte, base, bead string, q NeedsMeQuestion, now time.Time) (tapLink, error) {
-	tok, c, err := mintTapTokenKind(secret, tapKindQuestion, bead, q.Hash, tapChoiceFreeText, now)
+func mintQuestionFreeTextTapLink(secret []byte, base, task string, q NeedsMeQuestion, now time.Time) (tapLink, error) {
+	tok, c, err := mintTapTokenKind(secret, tapKindQuestion, task, q.Hash, tapChoiceFreeText, now)
 	if err != nil {
 		return tapLink{}, err
 	}
 	return tapLink{Option: PromptOption{Label: "Free text"}, URL: base + "/tap/" + tok, Exp: c.Exp}, nil
 }
 
-func mintTapLinksFor(secret []byte, base, kind, bead, hash string, opts []PromptOption, now time.Time) ([]tapLink, error) {
+func mintTapLinksFor(secret []byte, base, kind, task, hash string, opts []PromptOption, now time.Time) ([]tapLink, error) {
 	var links []tapLink
 	for _, o := range opts {
-		tok, c, err := mintTapTokenKind(secret, kind, bead, hash, strconv.Itoa(o.Number), now)
+		tok, c, err := mintTapTokenKind(secret, kind, task, hash, strconv.Itoa(o.Number), now)
 		if err != nil {
 			return nil, err
 		}
@@ -1456,9 +1456,9 @@ func mintTapLinksFor(secret []byte, base, kind, bead, hash string, opts []Prompt
 	return links, nil
 }
 
-// tapLinksText is `quartermaster tap links <bead>`: one signed link per
+// tapLinksText is `quartermaster tap links <task>`: one signed link per
 // option of the prompt the worker is showing now — or, when it shows none,
-// of the OPTIONS question its needs_me bead ends with — for the coordinator
+// of the OPTIONS question its needs_me task ends with — for the coordinator
 // to relay verbatim or the operator to open directly. It mints nothing when taps are
 // off, when neither is waiting, or when this machine has no tailnet address
 // for the links to point at.
@@ -1474,10 +1474,10 @@ func tapLinksText(cfg Config, env promptEnv, id string, now time.Time) (string, 
 	}
 	p, _, a, perr := workerPrompt(env, id)
 	if perr != nil {
-		// No prompt waiting: a needs_me bead's OPTIONS question is the
+		// No prompt waiting: a needs_me task's OPTIONS question is the
 		// other thing a tap can answer. Without one the prompt error is
 		// the answer, exactly as before questions could be tapped.
-		if _, _, qerr := beadQuestion(env, id); qerr != nil {
+		if _, _, qerr := taskQuestion(env, id); qerr != nil {
 			return "", perr
 		}
 		return questionLinksText(cfg, env, id, now)
@@ -1503,10 +1503,10 @@ func tapLinksText(cfg Config, env promptEnv, id string, now time.Time) (string, 
 	return s.String(), nil
 }
 
-// questionLinksText is tapLinksText for a bead's needs_me question (with or
+// questionLinksText is tapLinksText for a task's needs_me question (with or
 // without an OPTIONS block).
 func questionLinksText(cfg Config, env promptEnv, id string, now time.Time) (string, error) {
-	_, q, err := beadQuestion(env, id)
+	_, q, err := taskQuestion(env, id)
 	if err != nil {
 		return "", err
 	}
@@ -1557,7 +1557,7 @@ func (t Ticker) tapEventSuffix(th Thread) string {
 		t.log.Printf("tap: %v", err)
 		return ""
 	}
-	links, err := mintTapLinks(secret, base, th.Bead.ID, *th.Prompt, time.Now())
+	links, err := mintTapLinks(secret, base, th.Task.ID, *th.Prompt, time.Now())
 	if err != nil {
 		t.log.Printf("tap: %v", err)
 		return ""
@@ -1577,7 +1577,7 @@ func (t Ticker) tapEventSuffix(th Thread) string {
 // tapQuestionEventSuffix is tapEventSuffix for a needs_me thread's question
 // (with or without an OPTIONS block): the question and signed tap links ride
 // its needs_you inbox event, so what the coordinator relays is tappable as it
-// stands. "" for RUN: beads, answered threads, or empty notes.
+// stands. "" for RUN: tasks, answered threads, or empty notes.
 func (t Ticker) tapQuestionEventSuffix(th Thread) string {
 	if !t.cfg.Tap.Enabled {
 		return ""
@@ -1597,12 +1597,12 @@ func (t Ticker) tapQuestionEventSuffix(th Thread) string {
 		return ""
 	}
 	now := time.Now()
-	links, err := mintQuestionTapLinks(secret, base, th.Bead.ID, q, now)
+	links, err := mintQuestionTapLinks(secret, base, th.Task.ID, q, now)
 	if err != nil {
 		t.log.Printf("tap: %v", err)
 		return ""
 	}
-	ft, err := mintQuestionFreeTextTapLink(secret, base, th.Bead.ID, q, now)
+	ft, err := mintQuestionFreeTextTapLink(secret, base, th.Task.ID, q, now)
 	if err != nil {
 		t.log.Printf("tap: %v", err)
 		return ""
@@ -1742,12 +1742,12 @@ var tapSubcommands = map[string]bool{"links": true, "url": true, "serve": true, 
 // tapCmd is `quartermaster tap links|url|serve|passkey`.
 func tapCmd(cfg Config, env promptEnv, pos []string) error {
 	if len(pos) == 0 {
-		return errors.New("usage: quartermaster tap links <bead> | quartermaster tap url | quartermaster tap serve | quartermaster tap passkey <enroll|list|revoke> | quartermaster tap service <install|uninstall|status>")
+		return errors.New("usage: quartermaster tap links <task> | quartermaster tap url | quartermaster tap serve | quartermaster tap passkey <enroll|list|revoke> | quartermaster tap service <install|uninstall|status>")
 	}
 	switch pos[0] {
 	case "links":
 		if len(pos) != 2 {
-			return errors.New("usage: quartermaster tap links <bead>")
+			return errors.New("usage: quartermaster tap links <task>")
 		}
 		out, err := tapLinksText(cfg, env, pos[1], time.Now())
 		if err != nil {

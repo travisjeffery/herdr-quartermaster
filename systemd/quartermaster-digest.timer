@@ -1,5 +1,5 @@
 [Unit]
-Description=quartermaster: hourly digest of every open bead
+Description=quartermaster: hourly digest of every open task
 
 [Timer]
 OnCalendar=hourly

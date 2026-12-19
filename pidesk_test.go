@@ -160,7 +160,7 @@ func TestPiDeskIgnoresCoordinatorInbox(t *testing.T) {
 	})
 	now := time.Now()
 	// Raw inbox churn is the background coordinator's, not the desk's.
-	if err := writeEvent(Event{At: now.Add(-time.Minute), Bead: "task-1", Kind: EventMerged}); err != nil {
+	if err := writeEvent(Event{At: now.Add(-time.Minute), Task: "task-1", Kind: EventMerged}); err != nil {
 		t.Fatal(err)
 	}
 	st := &TickerState{}
@@ -348,7 +348,7 @@ func TestDeskAndLayer2WakeStateIsolated(t *testing.T) {
 		t.Fatalf("the desk nudge moved Layer 2's state: last %v ready %v seq %d", st.LastNudge, st.CoordReady, st.CoordSeq)
 	}
 	desk0 := *st.Desk
-	inboxFixture(t, Event{Bead: "task-one", Kind: EventMerged, At: now.Add(3 * cfg.idle())})
+	inboxFixture(t, Event{Task: "task-one", Kind: EventMerged, At: now.Add(3 * cfg.idle())})
 	tk.nudgeCoordinator(st, agents, now.Add(3*cfg.idle()))
 	tk.nudgeCoordinator(st, agents, now.Add(5*cfg.idle()))
 	if st.CoordSeq != layer2.Seq || st.LastNudge.IsZero() {

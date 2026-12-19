@@ -26,11 +26,11 @@ import (
 //   - Hard wall on self-host WebAuthn: bare session cookie is always refused
 //     with 403; every self-host autonomy change requires a fresh, single-use,
 //     session-bound WebAuthn assertion cryptographically bound to the exact
-//     (bead, action, level, lease_duration, resume_coordinator) tuple.
-//   - Task-scoped only: strictly validates bead ID, refuses empty/wildcard/
+//     (task, action, level, lease_duration, resume_coordinator) tuple.
+//   - Task-scoped only: strictly validates task ID, refuses empty/wildcard/
 //     Layer 2 targets, and never modifies global autonomy level or global max.
 //   - Safe coordinator resume: resume_coordinator=true is verified server-side
-//     against the live bead wait and only fires when the wait is strictly an
+//     against the live task wait and only fires when the wait is strictly an
 //     above_level structured non-critical wait whose required class is covered
 //     by the new effective level (never bypassing RUN:, CRITICAL, layer2_dialog,
 //     or unstructured cards).
@@ -40,15 +40,15 @@ const (
 	tapDeskCSRFValue     = "1"
 	tapKindAutonomy      = "autonomy"
 	autonomyPostMaxBytes = 32 * 1024
-	autonomyMaxBeadRunes = 128
+	autonomyMaxTaskRunes = 128
 )
 
-// tapAutonomyEnv supplies the bead mutation and coordinator wake hooks used by
+// tapAutonomyEnv supplies the task mutation and coordinator wake hooks used by
 // POST /desk/autonomy. Production falls back to liveAutonomyEnv and durable
 // inbox+Layer 2 notification; tests inject deterministic fakes.
 type tapAutonomyEnv struct {
 	env               autonomyEnv
-	notifyCoordinator func(cfg Config, b Bead, oldLevel, newLevel, reqClass int, via string, now time.Time) (bool, string, error)
+	notifyCoordinator func(cfg Config, b Task, oldLevel, newLevel, reqClass int, via string, now time.Time) (bool, string, error)
 }
 
 // inboxAutonomyCatalog carries the single authoritative Levels 0–9 ladder plus
@@ -100,7 +100,7 @@ type inboxTaskAutonomy struct {
 }
 
 type deskAutonomyAssertionOptionsRequest struct {
-	Bead              string `json:"bead"`
+	Task              string `json:"bead"` // compat: phase B (#434)
 	Action            string `json:"action,omitempty"`
 	Level             *int   `json:"level,omitempty"`
 	LeaseDuration     string `json:"lease_duration,omitempty"`
@@ -108,7 +108,7 @@ type deskAutonomyAssertionOptionsRequest struct {
 }
 
 type deskAutonomyRequest struct {
-	Bead                string                    `json:"bead"`
+	Task                string                    `json:"bead"` // compat: phase B (#434)
 	Action              string                    `json:"action,omitempty"`
 	Level               *int                      `json:"level,omitempty"`
 	LeaseDuration       string                    `json:"lease_duration,omitempty"`
@@ -119,7 +119,7 @@ type deskAutonomyRequest struct {
 
 type deskAutonomyResponse struct {
 	OK                  bool               `json:"ok"`
-	Bead                string             `json:"bead"`
+	Task                string             `json:"bead"` // compat: phase B (#434)
 	Action              string             `json:"action"`
 	Level               string             `json:"level"`
 	EffectiveLevel      int                `json:"effective_level"`
@@ -131,7 +131,7 @@ type deskAutonomyResponse struct {
 }
 
 type validatedDeskAutonomy struct {
-	Bead              string
+	Task              string
 	Action            string // "set" | "reset"
 	TargetLevel       int    // 0..9 for set, -1 for reset
 	LeaseLabel        string
@@ -182,7 +182,7 @@ func formatAutonomyBadgeMark(effectiveLevel int, leaseActive bool, leaseRemainin
 
 // evaluateNeedsMeGateWithSnap evaluates the canonical needs_me gate rule using
 // a pre-loaded autonomySnapshot so batch projections do not re-read disk.
-func evaluateNeedsMeGateWithSnap(cfg Config, b Bead, maxClass int, auto autonomySnapshot) (*needsMeGate, string, int) {
+func evaluateNeedsMeGateWithSnap(cfg Config, b Task, maxClass int, auto autonomySnapshot) (*needsMeGate, string, int) {
 	if hasPendingRun(b.Notes) || pendingCommand(b.Notes) != "" {
 		_, cn := extractNoteClass(b.Notes)
 		return nil, needsMeGateRunCommand, cn
@@ -208,22 +208,22 @@ func evaluateNeedsMeGateWithSnap(cfg Config, b Bead, maxClass int, auto autonomy
 	if q.ClassN > maxClass {
 		return nil, needsMeGateAboveMaxClass, q.ClassN
 	}
-	lvl, _ := auto.beadLevel(cfg, b)
+	lvl, _ := auto.taskLevel(cfg, b)
 	if q.ClassN > lvl {
 		return nil, needsMeGateAboveLevel, q.ClassN
 	}
 	return &needsMeGate{Question: q, Rec: *rec, Level: lvl, MaxClass: maxClass}, "", q.ClassN
 }
 
-// matchingQuestionCardForBead loads the bead's structured question.json card
+// matchingQuestionCardForTask loads the task's structured question.json card
 // only when it matches the live needs_me wait: a hashed card that has already
 // been answered in notes, or whose hash does not match the live OPTIONS: block,
 // is treated as stale and ignored (mirroring tapinbox.go and snooze.go).
-func matchingQuestionCardForBead(b Bead, q NeedsMeQuestion, hasLiveOpts bool) (*tapQuestionCard, bool) {
-	return matchingQuestionCardForBeadWithCards(b, q, hasLiveOpts, nil)
+func matchingQuestionCardForTask(b Task, q NeedsMeQuestion, hasLiveOpts bool) (*tapQuestionCard, bool) {
+	return matchingQuestionCardForTaskWithCards(b, q, hasLiveOpts, nil)
 }
 
-func matchingQuestionCardForBeadWithCards(b Bead, q NeedsMeQuestion, hasLiveOpts bool, cards *inboxCardReader) (*tapQuestionCard, bool) {
+func matchingQuestionCardForTaskWithCards(b Task, q NeedsMeQuestion, hasLiveOpts bool, cards *inboxCardReader) (*tapQuestionCard, bool) {
 	card, ok := cards.loadQuestionCard(b.ID)
 	if !ok {
 		return nil, false
@@ -239,11 +239,11 @@ func matchingQuestionCardForBeadWithCards(b Bead, q NeedsMeQuestion, hasLiveOpts
 	return card, true
 }
 
-func evaluateTaskAutonomyWait(cfg Config, b Bead, auto autonomySnapshot, layer2Blocked bool) taskAutonomyWait {
+func evaluateTaskAutonomyWait(cfg Config, b Task, auto autonomySnapshot, layer2Blocked bool) taskAutonomyWait {
 	return evaluateTaskAutonomyWaitWithCards(cfg, b, auto, layer2Blocked, nil)
 }
 
-func evaluateTaskAutonomyWaitWithCards(cfg Config, b Bead, auto autonomySnapshot, layer2Blocked bool, cards *inboxCardReader) taskAutonomyWait {
+func evaluateTaskAutonomyWaitWithCards(cfg Config, b Task, auto autonomySnapshot, layer2Blocked bool, cards *inboxCardReader) taskAutonomyWait {
 	out := taskAutonomyWait{Class: -1, ResumeClass: -1}
 	if b.ID == layer2Target || layer2Blocked {
 		out.Reason = deskReasonLayer2Dialog
@@ -260,7 +260,7 @@ func evaluateTaskAutonomyWaitWithCards(cfg Config, b Bead, auto autonomySnapshot
 		return out
 	}
 	q, hasLiveOpts := parseNeedsMeQuestion(b.Notes)
-	card, hasCard := matchingQuestionCardForBeadWithCards(b, q, hasLiveOpts, cards)
+	card, hasCard := matchingQuestionCardForTaskWithCards(b, q, hasLiveOpts, cards)
 	if (hasCard && card.Critical) || extractNoteCritical(b.Notes) {
 		out.Reason = needsMeGateCritical
 		if hasCard && card.Class != nil {
@@ -326,7 +326,7 @@ func resolvedMergeClassForThread(cfg Config, th Thread) int {
 	if th.PR == nil {
 		return 0
 	}
-	cls, _ := cfg.actionClass(th.Bead, "merge", "", "")
+	cls, _ := cfg.actionClass(th.Task, "merge", "", "")
 	if m := prURL.FindStringSubmatch(th.PR.URL); m != nil {
 		_, name, _ := strings.Cut(m[1], "/")
 		cls = max(cls, cfg.Autonomy.MergeClass[name])
@@ -334,7 +334,7 @@ func resolvedMergeClassForThread(cfg Config, th Thread) int {
 	return cls
 }
 
-func populateTaskLeaseInfo(info *inboxTaskAutonomy, cfg Config, auto autonomySnapshot, b Bead, hasOwn bool, now time.Time) {
+func populateTaskLeaseInfo(info *inboxTaskAutonomy, cfg Config, auto autonomySnapshot, b Task, hasOwn bool, now time.Time) {
 	if auto.err != nil {
 		return
 	}
@@ -359,8 +359,8 @@ func populateTaskLeaseInfo(info *inboxTaskAutonomy, cfg Config, auto autonomySna
 }
 
 func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked, deskEventsErr bool, cards *inboxCardReader) {
-	if th.Bead.Status == StatusNeedsMe && !answered(th) {
-		wait := evaluateTaskAutonomyWaitWithCards(cfg, th.Bead, auto, layer2Blocked, cards)
+	if th.Task.Status == StatusNeedsMe && !answered(th) {
+		wait := evaluateTaskAutonomyWaitWithCards(cfg, th.Task, auto, layer2Blocked, cards)
 		info.BlockedReason = wait.Reason
 		info.BlockedSummary = wait.Summary
 		if wait.Class >= 0 {
@@ -378,7 +378,7 @@ func populateTaskBlockAndUnblock(info *inboxTaskAutonomy, cfg Config, th Thread,
 		}
 		return
 	}
-	if layer2Blocked || th.Bead.ID == layer2Target {
+	if layer2Blocked || th.Task.ID == layer2Target {
 		info.BlockedReason = deskReasonLayer2Dialog
 		return
 	}
@@ -403,7 +403,7 @@ func buildInboxTaskAutonomy(cfg Config, th Thread, auto autonomySnapshot, pendin
 }
 
 func buildInboxTaskAutonomyWithCards(cfg Config, th Thread, auto autonomySnapshot, pendingPlan *inboxPlan, layer2Blocked, deskEventsErr bool, now time.Time, cards *inboxCardReader) *inboxTaskAutonomy {
-	effLvl, cappedBy := auto.beadLevel(cfg, th.Bead)
+	effLvl, cappedBy := auto.taskLevel(cfg, th.Task)
 	globalEff, _ := cfg.Autonomy.capped(auto.state, "", cfg.Autonomy.global(auto.state), auto.stopped, now)
 	if auto.err != nil {
 		globalEff = 0
@@ -414,18 +414,18 @@ func buildInboxTaskAutonomyWithCards(cfg Config, th Thread, auto autonomySnapsho
 		CappedBy:       sanitizeDeskSnippet(cappedBy, 120),
 		Stopped:        auto.stopped,
 		Repo:           sanitizeDeskSnippet(threadRepoName(th), 80),
-		Status:         th.Bead.Status,
+		Status:         th.Task.Status,
 	}
-	if th.Bead.Status == StatusInProgress {
+	if th.Task.Status == StatusInProgress {
 		info.Stage = lifecycleStage(th)
 	}
-	ownLvl, hasOwn := ownLevel(th.Bead)
+	ownLvl, hasOwn := ownLevel(th.Task)
 	if hasOwn {
 		info.OwnLevel = inboxIntPtr(ownLvl)
 	}
-	populateTaskLeaseInfo(info, cfg, auto, th.Bead, hasOwn, now)
+	populateTaskLeaseInfo(info, cfg, auto, th.Task, hasOwn, now)
 	info.Mark = formatAutonomyBadgeMark(info.EffectiveLevel, info.LeaseActive, info.LeaseRemaining)
-	if br, ok := auto.state.Breakers[th.Bead.ID]; ok {
+	if br, ok := auto.state.Breakers[th.Task.ID]; ok {
 		info.BreakerReason = sanitizeDeskSnippet(br.Reason, 120)
 	}
 	if th.PR != nil {
@@ -434,15 +434,15 @@ func buildInboxTaskAutonomyWithCards(cfg Config, th Thread, auto autonomySnapsho
 		info.MergeClass = resolvedMergeClassForThread(cfg, th)
 		info.ReadyToMerge = classify(th) == GroupReady
 	}
-	if target, ok, err := isChainedRolloutBead(cfg, th.Bead); err == nil && ok {
+	if target, ok, err := isChainedRolloutTask(cfg, th.Task); err == nil && ok {
 		info.RolloutTarget = sanitizeDeskSnippet(target, 80)
-		info.RolloutClass = max(dispatchClass(th.Bead), cfg.Autonomy.targetClass(target))
+		info.RolloutClass = max(dispatchClass(th.Task), cfg.Autonomy.targetClass(target))
 	}
 	populateTaskBlockAndUnblock(info, cfg, th, auto, pendingPlan, layer2Blocked, deskEventsErr, cards)
 	return info
 }
 
-func simulateEffectiveLevelAfterSet(cfg Config, s autonomyState, b Bead, stopped bool, targetLevel int, leaseDur time.Duration, by string, now time.Time) (int, string) {
+func simulateEffectiveLevelAfterSet(cfg Config, s autonomyState, b Task, stopped bool, targetLevel int, leaseDur time.Duration, by string, now time.Time) (int, string) {
 	sim := autonomyState{
 		Level:    s.Level,
 		Leases:   maps.Clone(s.Leases),
@@ -461,14 +461,14 @@ func simulateEffectiveLevelAfterSet(cfg Config, s autonomyState, b Bead, stopped
 	return cfg.effectiveLevel(sim, bCopy, stopped, now)
 }
 
-func collectLayer2BlockedBeads(deskEvs []DeskEventItem) map[string]bool {
+func collectLayer2BlockedTasks(deskEvs []DeskEventItem) map[string]bool {
 	out := map[string]bool{}
 	for _, e := range deskEvs {
 		if e.Reason != deskReasonLayer2Dialog && e.Reason != deskReasonLayer2GuardAsk && e.Target != layer2Target {
 			continue
 		}
-		if e.Bead != "" {
-			out[e.Bead] = true
+		if e.Task != "" {
+			out[e.Task] = true
 		}
 		if e.Target != "" {
 			out[e.Target] = true
@@ -477,22 +477,22 @@ func collectLayer2BlockedBeads(deskEvs []DeskEventItem) map[string]bool {
 	return out
 }
 
-func hasPendingLayer2DialogForBead(bead string) (bool, error) {
-	if bead == layer2Target {
+func hasPendingLayer2DialogForTask(task string) (bool, error) {
+	if task == layer2Target {
 		return true, nil
 	}
 	evs, err := readDeskEvents()
 	if err != nil {
 		return false, err
 	}
-	return collectLayer2BlockedBeads(evs)[bead], nil
+	return collectLayer2BlockedTasks(evs)[task], nil
 }
 
-func isValidDeskAutonomyBeadID(raw string) bool {
-	if raw == "" || raw != strings.TrimSpace(raw) || len(raw) > autonomyMaxBeadRunes {
+func isValidDeskAutonomyTaskID(raw string) bool {
+	if raw == "" || raw != strings.TrimSpace(raw) || len(raw) > autonomyMaxTaskRunes {
 		return false
 	}
-	if strings.Contains(raw, "..") || !beadName.MatchString(raw) {
+	if strings.Contains(raw, "..") || !taskName.MatchString(raw) {
 		return false
 	}
 	switch strings.ToLower(raw) {
@@ -502,11 +502,11 @@ func isValidDeskAutonomyBeadID(raw string) bool {
 	return true
 }
 
-func validateDeskAutonomyParams(rawBead, rawAction string, level *int, rawLease string, resume bool) (validatedDeskAutonomy, int, string) {
-	if rawBead == layer2Target {
+func validateDeskAutonomyParams(rawTask, rawAction string, level *int, rawLease string, resume bool) (validatedDeskAutonomy, int, string) {
+	if rawTask == layer2Target {
 		return validatedDeskAutonomy{}, http.StatusForbidden, "Layer 2 coordinator dialogs cannot be modified via task autonomy"
 	}
-	if !isValidDeskAutonomyBeadID(rawBead) {
+	if !isValidDeskAutonomyTaskID(rawTask) {
 		return validatedDeskAutonomy{}, http.StatusBadRequest, "invalid task ID"
 	}
 	action := strings.TrimSpace(rawAction)
@@ -526,12 +526,12 @@ func validateDeskAutonomyParams(rawBead, rawAction string, level *int, rawLease 
 			return validatedDeskAutonomy{}, http.StatusConflict, "resume_coordinator is not allowed when resetting autonomy"
 		}
 		return validatedDeskAutonomy{
-			Bead:        rawBead,
+			Task:        rawTask,
 			Action:      "reset",
 			TargetLevel: -1,
 			Target: webAuthnApprovalTarget{
 				Kind:   tapKindAutonomy,
-				Task:   rawBead,
+				Task:   rawTask,
 				Action: "reset",
 				Ref:    "reset|resume=false",
 			},
@@ -556,7 +556,7 @@ func validateDeskAutonomyParams(rawBead, rawAction string, level *int, rawLease 
 			return validatedDeskAutonomy{}, http.StatusBadRequest, "lease_duration is only allowed for levels 8 and 9"
 		}
 		return validatedDeskAutonomy{
-			Bead:              rawBead,
+			Task:              rawTask,
 			Action:            "set",
 			TargetLevel:       lvl,
 			LeaseLabel:        leaseLabel,
@@ -564,7 +564,7 @@ func validateDeskAutonomyParams(rawBead, rawAction string, level *int, rawLease 
 			ResumeCoordinator: resume,
 			Target: webAuthnApprovalTarget{
 				Kind:   tapKindAutonomy,
-				Task:   rawBead,
+				Task:   rawTask,
 				Action: "set",
 				Ref:    fmt.Sprintf("level=%d|lease=%s|resume=%t", lvl, leaseLabel, resume),
 			},
@@ -577,20 +577,20 @@ func validateDeskAutonomyParams(rawBead, rawAction string, level *int, rawLease 
 
 // requireDeskMutationHeaders enforces the custom CSRF header and JSON
 // Content-Type before reading request bodies or mutating state.
-func (s *tapServer) requireDeskMutationHeaders(w http.ResponseWriter, r *http.Request, bead string) bool {
+func (s *tapServer) requireDeskMutationHeaders(w http.ResponseWriter, r *http.Request, task string) bool {
 	csrfVals := r.Header.Values(tapDeskCSRFHeader)
 	if len(csrfVals) != 1 || strings.TrimSpace(csrfVals[0]) != tapDeskCSRFValue {
-		s.refuseJSON(w, http.StatusForbidden, bead, "missing or invalid CSRF header ("+tapDeskCSRFHeader+": "+tapDeskCSRFValue+" required)")
+		s.refuseJSON(w, http.StatusForbidden, task, "missing or invalid CSRF header ("+tapDeskCSRFHeader+": "+tapDeskCSRFValue+" required)")
 		return false
 	}
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if ct == "" {
-		s.refuseJSON(w, http.StatusUnsupportedMediaType, bead, "Content-Type must be application/json")
+		s.refuseJSON(w, http.StatusUnsupportedMediaType, task, "Content-Type must be application/json")
 		return false
 	}
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil || !strings.EqualFold(mediaType, "application/json") {
-		s.refuseJSON(w, http.StatusUnsupportedMediaType, bead, "Content-Type must be application/json")
+		s.refuseJSON(w, http.StatusUnsupportedMediaType, task, "Content-Type must be application/json")
 		return false
 	}
 	return true
@@ -617,7 +617,7 @@ func (s *tapServer) verifySelfHostAutonomyAssertion(
 	w http.ResponseWriter,
 	r *http.Request,
 	ident tapIdentity,
-	bead string,
+	task string,
 	target webAuthnApprovalTarget,
 	challengeID string,
 	assertion *webAuthnAssertionPayload,
@@ -627,44 +627,44 @@ func (s *tapServer) verifySelfHostAutonomyAssertion(
 	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, "self-host WebAuthn passkey mode is not active")
+		s.refuseJSON(w, http.StatusForbidden, task, "self-host WebAuthn passkey mode is not active")
 		return tapPasskey{}, false
 	}
 	challengeID = strings.TrimSpace(challengeID)
 	if challengeID == "" || assertion == nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, "a fresh WebAuthn passkey assertion is required for self-host autonomy changes")
+		s.refuseJSON(w, http.StatusForbidden, task, "a fresh WebAuthn passkey assertion is required for self-host autonomy changes")
 		return tapPasskey{}, false
 	}
 	now := s.now()
 	ch, err := s.consumeWebAuthnChallenge(challengeID, webAuthnPurposeApproval, ident.SessionID, "", &target, now)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	origin, err := s.webAuthnOrigin()
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	rpID, err := s.webAuthnRPID(tapCfg)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	activePasskeys, _, err := loadActiveTapPasskeys()
 	if err != nil || len(activePasskeys) == 0 {
-		s.refuseJSON(w, http.StatusForbidden, bead, "no active operator passkeys enrolled")
+		s.refuseJSON(w, http.StatusForbidden, task, "no active operator passkeys enrolled")
 		return tapPasskey{}, false
 	}
 	pk, err := verifyWebAuthnAssertion(*assertion, activePasskeys, ch.Challenge, rpID, origin, tapCfg.SelfHostWebAuthnRequireUV, now)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	return pk, true
 }
 
-func (s *tapServer) autonomyEnvForTap() (autonomyEnv, func(Config, Bead, int, int, int, string, time.Time) (bool, string, error)) {
+func (s *tapServer) autonomyEnvForTap() (autonomyEnv, func(Config, Task, int, int, int, string, time.Time) (bool, string, error)) {
 	var env autonomyEnv
 	notify := liveNotifyCoordinatorForAutonomy
 	if s.autonomy != nil {
@@ -686,14 +686,14 @@ func (s *tapServer) autonomyEnvForTap() (autonomyEnv, func(Config, Bead, int, in
 	return env, notify
 }
 
-func liveNotifyCoordinatorForAutonomy(cfg Config, b Bead, oldLevel, newLevel, reqClass int, via string, now time.Time) (bool, string, error) {
+func liveNotifyCoordinatorForAutonomy(cfg Config, b Task, oldLevel, newLevel, reqClass int, via string, now time.Time) (bool, string, error) {
 	summary := fmt.Sprintf("%s autonomy raised from L%d to L%d (covers C%d) via %s; operator requested coordinator resume", b.ID, oldLevel, newLevel, reqClass, via)
 	ev := Event{
-		Bead:    b.ID,
+		Task:    b.ID,
 		Kind:    EventNeedsYou,
 		At:      now,
 		Summary: summary,
-		Clears:  &InboxCondition{Kind: "needs_me", Bead: b.ID, Key: asked(b)},
+		Clears:  &InboxCondition{Kind: "needs_me", Task: b.ID, Key: asked(b)},
 	}
 	if err := writeEvent(ev); err != nil {
 		return false, "", err
@@ -758,17 +758,17 @@ func (s *tapServer) handleInboxDeskAutonomyAssertionOptions(w http.ResponseWrite
 		s.refuseJSON(w, http.StatusBadRequest, "", "invalid autonomy assertion options payload")
 		return
 	}
-	parsed, status, errMsg := validateDeskAutonomyParams(req.Bead, req.Action, req.Level, req.LeaseDuration, req.ResumeCoordinator)
+	parsed, status, errMsg := validateDeskAutonomyParams(req.Task, req.Action, req.Level, req.LeaseDuration, req.ResumeCoordinator)
 	if errMsg != "" {
-		safeBead := ""
-		if isValidDeskAutonomyBeadID(req.Bead) {
-			safeBead = req.Bead
+		safeTask := ""
+		if isValidDeskAutonomyTaskID(req.Task) {
+			safeTask = req.Task
 		}
-		s.refuseJSON(w, status, safeBead, errMsg)
+		s.refuseJSON(w, status, safeTask, errMsg)
 		return
 	}
 	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
-		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, reason)
+		s.refuseJSON(w, http.StatusForbidden, parsed.Task, reason)
 		return
 	}
 	if !s.selfHostNeedsAssertion(ident, autonomyChangeIsHigh(parsed.TargetLevel, parsed.LeaseLabel)) {
@@ -777,22 +777,22 @@ func (s *tapServer) handleInboxDeskAutonomyAssertionOptions(w http.ResponseWrite
 	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
-		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, "self-host WebAuthn mode is not active")
+		s.refuseJSON(w, http.StatusForbidden, parsed.Task, "self-host WebAuthn mode is not active")
 		return
 	}
 	activePasskeys, _, err := loadActiveTapPasskeys()
 	if err != nil || len(activePasskeys) == 0 {
-		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, "no active operator passkeys are enrolled")
+		s.refuseJSON(w, http.StatusForbidden, parsed.Task, "no active operator passkeys are enrolled")
 		return
 	}
 	rpID, err := s.webAuthnRPID(tapCfg)
 	if err != nil {
-		s.refuseJSON(w, http.StatusInternalServerError, parsed.Bead, err.Error())
+		s.refuseJSON(w, http.StatusInternalServerError, parsed.Task, err.Error())
 		return
 	}
 	ch, err := s.mintWebAuthnChallenge(webAuthnPurposeApproval, ident.SessionID, "", &parsed.Target, s.now())
 	if err != nil {
-		s.refuseJSON(w, http.StatusInternalServerError, parsed.Bead, "could not mint autonomy approval challenge")
+		s.refuseJSON(w, http.StatusInternalServerError, parsed.Task, "could not mint autonomy approval challenge")
 		return
 	}
 	writeWebAuthnJSON(w, http.StatusOK, map[string]any{
@@ -807,13 +807,13 @@ func (s *tapServer) handleInboxDeskAutonomyAssertionOptions(w http.ResponseWrite
 	})
 }
 
-func (s *tapServer) verifyResumeEligibilityLocked(aEnv autonomyEnv, b Bead, beforeSnap autonomySnapshot, parsed validatedDeskAutonomy, now time.Time) (int, string, int) {
-	layer2Blocked, l2Err := hasPendingLayer2DialogForBead(b.ID)
+func (s *tapServer) verifyResumeEligibilityLocked(aEnv autonomyEnv, b Task, beforeSnap autonomySnapshot, parsed validatedDeskAutonomy, now time.Time) (int, string, int) {
+	layer2Blocked, l2Err := hasPendingLayer2DialogForTask(b.ID)
 	if l2Err != nil {
 		return -1, "cannot verify Layer 2 dialog state — refusing coordinator resume", http.StatusServiceUnavailable
 	}
 	if aEnv.agent != nil {
-		host := beadHost(b)
+		host := taskHost(b)
 		if host == "" {
 			host = localHost
 		}
@@ -867,22 +867,22 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 		s.refuseJSON(w, http.StatusBadRequest, "", "invalid autonomy update payload: "+err.Error())
 		return
 	}
-	parsed, status, errMsg := validateDeskAutonomyParams(req.Bead, req.Action, req.Level, req.LeaseDuration, req.ResumeCoordinator)
+	parsed, status, errMsg := validateDeskAutonomyParams(req.Task, req.Action, req.Level, req.LeaseDuration, req.ResumeCoordinator)
 	if errMsg != "" {
-		safeBead := ""
-		if isValidDeskAutonomyBeadID(req.Bead) {
-			safeBead = req.Bead
+		safeTask := ""
+		if isValidDeskAutonomyTaskID(req.Task) {
+			safeTask = req.Task
 		}
-		s.refuseJSON(w, status, safeBead, errMsg)
+		s.refuseJSON(w, status, safeTask, errMsg)
 		return
 	}
 	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
-		s.refuseJSON(w, http.StatusForbidden, parsed.Bead, reason)
+		s.refuseJSON(w, http.StatusForbidden, parsed.Task, reason)
 		return
 	}
 	var approvedBy *tapPasskey
 	if s.selfHostMustVerify(ident, func() bool { return autonomyChangeIsHigh(parsed.TargetLevel, parsed.LeaseLabel) }, req.WebAuthnChallengeID != "" || req.WebAuthnAssertion != nil) {
-		pk, assertOK := s.verifySelfHostAutonomyAssertion(w, r, ident, parsed.Bead, parsed.Target, req.WebAuthnChallengeID, req.WebAuthnAssertion)
+		pk, assertOK := s.verifySelfHostAutonomyAssertion(w, r, ident, parsed.Task, parsed.Target, req.WebAuthnChallengeID, req.WebAuthnAssertion)
 		if !assertOK {
 			return
 		}
@@ -894,69 +894,69 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 
 	now := s.now()
 	aEnv, notifyFn := s.autonomyEnvForTap()
-	b, err := aEnv.show(parsed.Bead)
+	b, err := aEnv.show(parsed.Task)
 	if err != nil {
-		s.refuseJSON(w, http.StatusNotFound, parsed.Bead, "task not found: "+parsed.Bead)
+		s.refuseJSON(w, http.StatusNotFound, parsed.Task, "task not found: "+parsed.Task)
 		return
 	}
 	if b.Status == StatusClosed {
-		s.refuseJSON(w, http.StatusConflict, parsed.Bead, parsed.Bead+" is closed")
+		s.refuseJSON(w, http.StatusConflict, parsed.Task, parsed.Task+" is closed")
 		return
 	}
 
 	beforeSnap := loadAutonomySnapshot(now)
 	if beforeSnap.err != nil {
-		s.refuseJSON(w, http.StatusInternalServerError, parsed.Bead, "autonomy state unavailable")
+		s.refuseJSON(w, http.StatusInternalServerError, parsed.Task, "autonomy state unavailable")
 		return
 	}
-	beforeLvl, _ := beforeSnap.beadLevel(s.fullCfg, b)
+	beforeLvl, _ := beforeSnap.taskLevel(s.fullCfg, b)
 	reqClass := -1
 	if parsed.ResumeCoordinator {
 		var rErr string
 		var rStatus int
 		reqClass, rErr, rStatus = s.verifyResumeEligibilityLocked(aEnv, b, beforeSnap, parsed, now)
 		if rErr != "" {
-			s.refuseJSON(w, rStatus, parsed.Bead, rErr)
+			s.refuseJSON(w, rStatus, parsed.Task, rErr)
 			return
 		}
 	}
 
 	via := formatTapVia(ident, approvedBy)
-	msg, err := setLevelVia(s.fullCfg, aEnv, parsed.Bead, parsed.TargetLevel, parsed.LeaseDur, s.fullCfg.operatorName(), via, now)
+	msg, err := setLevelVia(s.fullCfg, aEnv, parsed.Task, parsed.TargetLevel, parsed.LeaseDur, s.fullCfg.operatorName(), via, now)
 	if err != nil {
-		s.refuseJSON(w, http.StatusInternalServerError, parsed.Bead, "could not update task autonomy: "+err.Error())
+		s.refuseJSON(w, http.StatusInternalServerError, parsed.Task, "could not update task autonomy: "+err.Error())
 		return
 	}
 
-	updatedBead := b
-	updatedBead.Labels = withLevel(b.Labels, parsed.TargetLevel)
-	if fresh, ferr := aEnv.show(parsed.Bead); ferr == nil {
-		updatedBead = fresh
+	updatedTask := b
+	updatedTask.Labels = withLevel(b.Labels, parsed.TargetLevel)
+	if fresh, ferr := aEnv.show(parsed.Task); ferr == nil {
+		updatedTask = fresh
 	}
 	afterSnap := loadAutonomySnapshot(now)
-	th := Thread{Bead: updatedBead, Level: afterSnap.beadMark(s.fullCfg, updatedBead)}
+	th := Thread{Task: updatedTask, Level: afterSnap.taskMark(s.fullCfg, updatedTask)}
 	if aEnv.agent != nil {
-		host := beadHost(updatedBead)
+		host := taskHost(updatedTask)
 		if host == "" {
 			host = localHost
 		}
-		if a, aerr := aEnv.agent(host, agentName(updatedBead.ID)); aerr == nil && a != nil {
+		if a, aerr := aEnv.agent(host, agentName(updatedTask.ID)); aerr == nil && a != nil {
 			th.Agent = a
 		}
 	}
 	if s.inbox != nil && s.inbox.loadState != nil {
 		st := s.inbox.loadState()
-		if pr, ok := st.PRs[updatedBead.ID]; ok {
+		if pr, ok := st.PRs[updatedTask.ID]; ok {
 			prCopy := pr
 			th.PR = &prCopy
 		}
 	}
-	afterL2Blocked, afterL2Err := hasPendingLayer2DialogForBead(updatedBead.ID)
+	afterL2Blocked, afterL2Err := hasPendingLayer2DialogForTask(updatedTask.ID)
 	afterAutonomy := buildInboxTaskAutonomy(s.fullCfg, th, afterSnap, nil, afterL2Blocked, afterL2Err != nil, now)
 
 	resp := deskAutonomyResponse{
 		OK:             true,
-		Bead:           parsed.Bead,
+		Task:           parsed.Task,
 		Action:         parsed.Action,
 		Level:          afterAutonomy.Mark,
 		EffectiveLevel: afterAutonomy.EffectiveLevel,
@@ -964,7 +964,7 @@ func (s *tapServer) handleInboxDeskAutonomy(w http.ResponseWriter, r *http.Reque
 		Message:        strings.TrimSpace(msg),
 	}
 	if parsed.ResumeCoordinator && notifyFn != nil {
-		notified, note, nerr := notifyFn(s.fullCfg, updatedBead, beforeLvl, afterAutonomy.EffectiveLevel, reqClass, via, now)
+		notified, note, nerr := notifyFn(s.fullCfg, updatedTask, beforeLvl, afterAutonomy.EffectiveLevel, reqClass, via, now)
 		if nerr != nil {
 			resp.Warning = "autonomy updated, but coordinator notification failed: " + nerr.Error()
 		} else {
@@ -986,7 +986,7 @@ func autonomyBadgeLabel(level string, info *inboxTaskAutonomy) string {
 
 type autonomyBadgeView struct {
 	Section  string
-	Bead     string
+	Task     string
 	Level    string
 	Label    string
 	Class    string
@@ -994,16 +994,16 @@ type autonomyBadgeView struct {
 	HasBadge bool
 }
 
-func autonomyBadgeFor(section, bead, level string, info *inboxTaskAutonomy) autonomyBadgeView {
+func autonomyBadgeFor(section, task, level string, info *inboxTaskAutonomy) autonomyBadgeView {
 	lbl := autonomyBadgeLabel(level, info)
 	return autonomyBadgeView{
 		Section:  section,
-		Bead:     bead,
+		Task:     task,
 		Level:    level,
 		Label:    lbl,
 		Class:    autonomyBadgeClass(info),
 		CtxJSON:  encodeAutonomyJSONAttr(info),
-		HasBadge: bead != "" && bead != layer2Target && lbl != "",
+		HasBadge: task != "" && task != layer2Target && lbl != "",
 	}
 }
 
@@ -1035,16 +1035,16 @@ func encodeAutonomyJSONAttr(v any) string {
 	return string(b)
 }
 
-func pendingPlansByBead(plans []inboxPlan) map[string]*inboxPlan {
+func pendingPlansByTask(plans []inboxPlan) map[string]*inboxPlan {
 	if len(plans) == 0 {
 		return nil
 	}
 	out := make(map[string]*inboxPlan, len(plans))
 	for i := range plans {
 		pl := &plans[i]
-		prev, exists := out[pl.Bead]
+		prev, exists := out[pl.Task]
 		if !exists || pl.Class > prev.Class {
-			out[pl.Bead] = pl
+			out[pl.Task] = pl
 		}
 	}
 	return out

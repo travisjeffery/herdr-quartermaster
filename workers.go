@@ -217,7 +217,7 @@ func workerEnvLine(cfg Config, host, kind, id, role string) string {
 		env += " QUARTERMASTER_ROLE=" + shellQuote(role)
 	}
 	if host == localHost {
-		// The bead's own socket to the executor and the shims, if one is
+		// The task's own socket to the executor and the shims, if one is
 		// running (S1: advisory routing).
 		if ex := execEnv(id); ex != "" && !strings.Contains(env, ex) {
 			env += ex
@@ -542,9 +542,9 @@ func makeRoomForPane(cfg Config, h Herdr, agents []Agent, status func(string) st
 	return len(closed) >= over, closed
 }
 
-// beadStatus is a task's status, "" when it can't be read.
-func beadStatus(id string) string {
-	b, err := (Beads{}).Show(id)
+// taskStatus is a task's status, "" when it can't be read.
+func taskStatus(id string) string {
+	b, err := (Tasks{}).Show(id)
 	if err != nil {
 		return ""
 	}
@@ -607,7 +607,7 @@ func openWorkerPane(cfg Config, h Herdr, rec workerSession, status func(string) 
 		return "", err
 	}
 	title := rec.Task
-	if b, err := (Beads{}).Show(rec.Task); err == nil && b.Title != "" {
+	if b, err := (Tasks{}).Show(rec.Task); err == nil && b.Title != "" {
 		title = shortTitle(b.Title, 34)
 	}
 	pane, ws, err := newWorkerTab(cfg, h, rec.Cwd, title, focus)
@@ -657,7 +657,7 @@ func focusWorkerSession(cfg Config, h Herdr, id string) (string, bool, error) {
 	if rec.SessionID == "" {
 		return "", false, nil
 	}
-	msg, err := openWorkerPane(cfg, h, rec, beadStatus, true, true, true)
+	msg, err := openWorkerPane(cfg, h, rec, taskStatus, true, true, true)
 	return msg, true, err
 }
 
@@ -697,12 +697,12 @@ func promptHeadlessWorker(target, text string) (bool, error) {
 	// later check (no repo, say) still has them.
 	cfg, _ := loadConfig()
 	env := workerEnvLine(cfg, localHost, rec.Kind, rec.Task, rec.Role) + claudeCompactWindowEnv(cfg)
-	brief, fresh := freshHeadlessBrief(cfg, rec, text, func() (Bead, EffectiveRole, error) {
-		b, err := (Beads{}).Show(rec.Task)
+	brief, fresh := freshHeadlessBrief(cfg, rec, text, func() (Task, EffectiveRole, error) {
+		b, err := (Tasks{}).Show(rec.Task)
 		if err != nil {
-			return Bead{}, EffectiveRole{}, err
+			return Task{}, EffectiveRole{}, err
 		}
-		role, err := cfg.resolveRoleForBead(b, rec.Role)
+		role, err := cfg.resolveRoleForTask(b, rec.Role)
 		return b, role, err
 	})
 	if fresh {
@@ -887,7 +887,7 @@ func headlessRotationDue(rec workerSession, budget int) (claudeSessionTail, bool
 // up, only once the transcript says the session is past the budget. A task
 // waiting on the operator (needs_me) keeps its session: a question is
 // waiting on an answer. Any failure keeps the resume.
-func freshHeadlessBrief(cfg Config, rec workerSession, message string, task func() (Bead, EffectiveRole, error)) (string, bool) {
+func freshHeadlessBrief(cfg Config, rec workerSession, message string, task func() (Task, EffectiveRole, error)) (string, bool) {
 	budget := cfg.Workers.contextBudget()
 	tail, due := headlessRotationDue(rec, budget)
 	if !due {
@@ -907,7 +907,7 @@ func freshHeadlessBrief(cfg Config, rec workerSession, message string, task func
 // freshContextEnv is the slice of the shift environment a rotation uses:
 // the task's records and the worktree's git state, no panes.
 func freshContextEnv(cfg Config) shiftEnv {
-	bd := Beads{}
+	bd := Tasks{}
 	return shiftEnv{
 		note: bd.Note,
 		inspectGit: func(host, dir string) (shiftGitInfo, error) {
@@ -927,7 +927,7 @@ func freshContextEnv(cfg Config) shiftEnv {
 // writeFreshHandoff saves the shift handoff for a fresh session replacing
 // prev, notes it on the task (no session text), and returns the brief: the
 // task's brief, the handoff with prev's progress note, and message.
-func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claudeSessionTail, b Bead, role EffectiveRole, budget int, message string) (string, error) {
+func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claudeSessionTail, b Task, role EffectiveRole, budget int, message string) (string, error) {
 	unlock, err := lockShift(b.ID)
 	if err != nil {
 		return "", err
@@ -965,7 +965,7 @@ func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claude
 	}
 	h := ShiftHandoff{
 		Version:         shiftSchemaVersion,
-		Bead:            b.ID,
+		Task:            b.ID,
 		Title:           b.Title,
 		Role:            role.Name,
 		ShiftNumber:     num,
@@ -1008,7 +1008,7 @@ func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claude
 		_ = env.journal(journalRecord{
 			At:     h.CreatedAt,
 			Kind:   journalShift,
-			Bead:   b.ID,
+			Task:   b.ID,
 			Class:  classHousekeeping,
 			Action: "fresh-context",
 			Pass:   true,
@@ -1165,9 +1165,9 @@ func workerPanesPass(env workerPaneEnv, agents []Agent, complete bool, now time.
 }
 
 // workerPanes is the ticker's pass over worker panes.
-func (t Ticker) workerPanes(allBeads []Bead, agents map[string]Agent, complete bool, now time.Time) {
+func (t Ticker) workerPanes(allTasks []Task, agents map[string]Agent, complete bool, now time.Time) {
 	status := map[string]string{}
-	for _, b := range allBeads {
+	for _, b := range allTasks {
 		status[b.ID] = b.Status
 	}
 	list := make([]Agent, 0, len(agents))

@@ -14,7 +14,7 @@ const (
 )
 
 func blockedPromptThread(hash string) Thread {
-	th := thread(bead(StatusInProgress), agent("blocked", 1), nil)
+	th := thread(task(StatusInProgress), agent("blocked", 1), nil)
 	if hash != "" {
 		th.Prompt = &ApprovalPrompt{
 			Lines:    []string{"Bash command", "make thing"},
@@ -44,7 +44,7 @@ type debounceRun struct {
 }
 
 func newDebounceRun() *debounceRun {
-	working := thread(bead(StatusInProgress), agent("working", 1), nil)
+	working := thread(task(StatusInProgress), agent("working", 1), nil)
 	return &debounceRun{prev: snapshotDebounced(working, Snapshot{}, t0.Add(-15*time.Second), debounceWindow, debounceFlap, false)}
 }
 
@@ -65,7 +65,7 @@ func TestPromptDebounceTransientNeverSurfaces(t *testing.T) {
 	r := newDebounceRun()
 	r.tickEvery(blockedPromptThread("aaaa1111"), t0, t0.Add(75*time.Second))
 	// The judge answers it before the window expires.
-	r.tickEvery(thread(bead(StatusInProgress), agent("working", 2), nil), t0.Add(90*time.Second), t0.Add(180*time.Second))
+	r.tickEvery(thread(task(StatusInProgress), agent("working", 2), nil), t0.Add(90*time.Second), t0.Add(180*time.Second))
 	if len(r.surfaced) != 0 {
 		t.Fatalf("a prompt cleared inside the window surfaced: %+v", r.surfaced)
 	}
@@ -117,7 +117,7 @@ func TestPromptDebounceHashChangeStartsFreshWindow(t *testing.T) {
 func TestPromptDebounceFlapToleranceKeepsClock(t *testing.T) {
 	a := blockedPromptThread("aaaa1111")
 	for _, flapThread := range []Thread{
-		thread(bead(StatusInProgress), agent("working", 2), nil), // briefly not blocked
+		thread(task(StatusInProgress), agent("working", 2), nil), // briefly not blocked
 		blockedPromptThread(""),                                  // blocked, screen unreadable
 	} {
 		r := newDebounceRun()
@@ -137,7 +137,7 @@ func TestPromptDebounceFlapToleranceKeepsClock(t *testing.T) {
 	// showing again is a new instance with a fresh window.
 	r := newDebounceRun()
 	r.tickEvery(a, t0, t0.Add(15*time.Second))
-	r.tickEvery(thread(bead(StatusInProgress), agent("working", 2), nil), t0.Add(30*time.Second), t0.Add(60*time.Second))
+	r.tickEvery(thread(task(StatusInProgress), agent("working", 2), nil), t0.Add(30*time.Second), t0.Add(60*time.Second))
 	r.tickEvery(a, t0.Add(75*time.Second), t0.Add(150*time.Second))
 	if len(r.surfaced) != 0 {
 		t.Fatalf("a prompt gone past the flap tolerance kept its clock: %+v", r.surfaced)
@@ -155,7 +155,7 @@ func TestPromptDebounceSurfacedPromptFlapDoesNotRepeat(t *testing.T) {
 	if len(r.surfaced) != 1 {
 		t.Fatalf("setup: %+v", r.surfaced)
 	}
-	r.tick(thread(bead(StatusInProgress), agent("working", 2), nil), t0.Add(105*time.Second))
+	r.tick(thread(task(StatusInProgress), agent("working", 2), nil), t0.Add(105*time.Second))
 	r.tickEvery(a, t0.Add(120*time.Second), t0.Add(180*time.Second))
 	if len(r.surfaced) != 1 {
 		t.Fatalf("the same prompt flapping back in re-surfaced: %+v", r.surfaced)
@@ -195,7 +195,7 @@ func TestPromptDebounceRestartMidWindow(t *testing.T) {
 }
 
 func TestPromptDebounceDisabledMatchesToday(t *testing.T) {
-	working := thread(bead(StatusInProgress), agent("working", 1), nil)
+	working := thread(task(StatusInProgress), agent("working", 1), nil)
 	oldPrev := snapshot(working, Snapshot{}, t0.Add(-15*time.Second))
 	newPrev := snapshotDebounced(working, Snapshot{}, t0.Add(-15*time.Second), 0, debounceFlap, false)
 	steps := []Thread{
@@ -203,7 +203,7 @@ func TestPromptDebounceDisabledMatchesToday(t *testing.T) {
 		blockedPromptThread("aaaa1111"),
 		blockedPromptThread("bbbb2222"),
 		blockedPromptThread(""),
-		thread(bead(StatusInProgress), agent("working", 2), nil),
+		thread(task(StatusInProgress), agent("working", 2), nil),
 		blockedPromptThread(""),
 	}
 	for i, th := range steps {
@@ -286,25 +286,25 @@ func TestPromptDebounceFirstSightBaselinesAsBefore(t *testing.T) {
 func TestPromptDebounceLeavesNonPromptEventsAlone(t *testing.T) {
 	// A needs_me question surfaces at once.
 	prev := Snapshot{Group: GroupWorking, AgentStatus: "working"}
-	question := thread(bead(StatusNeedsMe), agent("idle", 1), nil)
+	question := thread(task(StatusNeedsMe), agent("idle", 1), nil)
 	if o := transitionDebounced(question, prev, false, t0, debounceWindow, debounceFlap); !o.Notify || len(needsYouEvents(o)) != 1 {
 		t.Fatalf("needs_me question was debounced: %+v", o)
 	}
-	// A prompt on a needs_me bead is the question surfacing: also at once.
+	// A prompt on a needs_me task is the question surfacing: also at once.
 	atPrompt := blockedPromptThread("aaaa1111")
-	atPrompt.Bead.Status = StatusNeedsMe
+	atPrompt.Task.Status = StatusNeedsMe
 	if o := transitionDebounced(atPrompt, prev, false, t0, debounceWindow, debounceFlap); len(needsYouEvents(o)) != 1 {
 		t.Fatalf("a needs_me prompt was debounced: %+v", o)
 	}
 	// Failing checks prompt the worker and reach the inbox at once.
-	th := thread(bead(StatusInProgress), agent("idle", 1), openPR("build"))
+	th := thread(task(StatusInProgress), agent("idle", 1), openPR("build"))
 	o := transitionDebounced(th, Snapshot{Group: GroupReview, PRNumber: 7, PRState: "OPEN"}, false, t0, debounceWindow, debounceFlap)
 	if len(o.Events) != 1 || o.Events[0].Kind != EventFailing || len(o.Prompts) != 1 {
 		t.Fatalf("checks_failing was debounced: %+v", o)
 	}
 	// A merge lands at once even on the tick a prompt starts pending, and
 	// that prompt still surfaces at its own expiry.
-	open := thread(bead(StatusInProgress), agent("working", 1), &PR{Number: 7, State: "OPEN", URL: "https://github.com/o/a/pull/7"})
+	open := thread(task(StatusInProgress), agent("working", 1), &PR{Number: 7, State: "OPEN", URL: "https://github.com/o/a/pull/7"})
 	r := &debounceRun{prev: snapshotDebounced(open, Snapshot{}, t0.Add(-15*time.Second), debounceWindow, debounceFlap, false)}
 	merged := blockedPromptThread("aaaa1111")
 	merged.PR = &PR{Number: 7, State: "MERGED", URL: "https://github.com/o/a/pull/7"}

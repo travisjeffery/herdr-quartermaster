@@ -34,7 +34,7 @@ type handoffInput struct {
 // parking survives a restart without a model turn. Never translate old entries,
 // fake an assistant response, or overwrite an existing native session.
 func handoffSeed(w rpcWorker) (string, error) {
-	dir := filepath.Join(rpcDir(w.Bead), "sessions")
+	dir := filepath.Join(rpcDir(w.Task), "sessions")
 	if err := rpcPrivateDir(dir); err != nil {
 		return "", err
 	}
@@ -46,7 +46,7 @@ func handoffSeed(w rpcWorker) (string, error) {
 	defer f.Close()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	enc := json.NewEncoder(f)
-	if err := enc.Encode(map[string]any{"type": "session", "version": 3, "id": w.Bead, "timestamp": now, "cwd": w.Cwd}); err != nil {
+	if err := enc.Encode(map[string]any{"type": "session", "version": 3, "id": w.Task, "timestamp": now, "cwd": w.Cwd}); err != nil {
 		return "", err
 	}
 	if err := enc.Encode(map[string]any{"type": "custom_message", "id": rpcID(), "parentId": nil, "timestamp": now, "customType": "quartermaster.handoff", "content": w.Handoff.Context, "display": true}); err != nil {
@@ -63,8 +63,8 @@ func handoffSeed(w rpcWorker) (string, error) {
 	return path, d.Sync()
 }
 
-func handoffPrepare(cfg Config, h Herdr, b Bead, pane, input string) error {
-	if beadHost(b) != "" && beadHost(b) != localHost {
+func handoffPrepare(cfg Config, h Herdr, b Task, pane, input string) error {
+	if taskHost(b) != "" && taskHost(b) != localHost {
 		return errors.New("fresh handoff is local only")
 	}
 	if b.Status != StatusOpen && b.Status != StatusInProgress && b.Status != StatusBlocked && b.Status != StatusNeedsMe {
@@ -139,14 +139,14 @@ func handoffPrepare(cfg Config, h Herdr, b Bead, pane, input string) error {
 		}
 	}
 	if !found {
-		return errors.New("handoff cwd must be a linked worktree of the bead repository")
+		return errors.New("handoff cwd must be a linked worktree of the task repository")
 	}
 	branch, digest, err := handoffDigest(cwd)
 	if err != nil {
 		return err
 	}
-	if !onBeadBranch(cfg.BranchPrefix, branch, b) {
-		return errors.New("worktree branch does not belong to bead")
+	if !onTaskBranch(cfg.BranchPrefix, branch, b) {
+		return errors.New("worktree branch does not belong to task")
 	}
 	for _, a := range agents {
 		if a.Kind != "" && a.PaneID != pane && a.Cwd == cwd {
@@ -173,7 +173,7 @@ func handoffPrepare(cfg Config, h Herdr, b Bead, pane, input string) error {
 	if len(transcript) == 0 {
 		return errors.New("empty original transcript")
 	}
-	a := rpcAdoption{Source: *source, Bead: b, PIDs: pids, ShellPID: info.ShellPID, Digest: digest, SessionFile: in.Transcript, SessionSize: int64(len(transcript)), SessionHash: fmt.Sprintf("%x", sha256.Sum256(transcript)), Prepared: time.Now()}
+	a := rpcAdoption{Source: *source, Task: b, PIDs: pids, ShellPID: info.ShellPID, Digest: digest, SessionFile: in.Transcript, SessionSize: int64(len(transcript)), SessionHash: fmt.Sprintf("%x", sha256.Sum256(transcript)), Prepared: time.Now()}
 	for _, pid := range pids {
 		owner, err := adoptionIdentity("/proc", pid)
 		if err != nil {
@@ -228,7 +228,7 @@ func handoffPrepare(cfg Config, h Herdr, b Bead, pane, input string) error {
 	if err := rpcSave(rpcParkPath(b.ID), map[string]string{"reason": "fresh harness handoff; no continuation or approval"}); err != nil {
 		return err
 	}
-	return rpcSave(filepath.Join(rpcDir(b.ID), "worker.json"), rpcWorker{Bead: b.ID, Cwd: cwd, Branch: branch, Args: args, Handoff: &rpcHandoff{Checkpoint: a, Context: context}})
+	return rpcSave(filepath.Join(rpcDir(b.ID), "worker.json"), rpcWorker{Task: b.ID, Cwd: cwd, Branch: branch, Args: args, Handoff: &rpcHandoff{Checkpoint: a, Context: context}})
 }
 
 // Some harnesses place their MCP children in the foreground process group.
@@ -332,10 +332,10 @@ func handoffRemaining(root string, a *rpcAdoption) error {
 	return nil
 }
 
-func handoffValidate(h Herdr, b Bead, w rpcWorker) error {
+func handoffValidate(h Herdr, b Task, w rpcWorker) error {
 	a := &w.Handoff.Checkpoint
-	if b.Status == StatusClosed || b.Status != a.Bead.Status || b.Assignee != a.Bead.Assignee {
-		return errors.New("bead status/owner changed; preserve reservation and inspect")
+	if b.Status == StatusClosed || b.Status != a.Task.Status || b.Assignee != a.Task.Assignee {
+		return errors.New("task status/owner changed; preserve reservation and inspect")
 	}
 	if err := handoffRemaining("/proc", a); err != nil {
 		return err
@@ -359,13 +359,13 @@ func handoffValidate(h Herdr, b Bead, w rpcWorker) error {
 	if err := adoptionPrefix(a); err != nil {
 		return err
 	}
-	if !rpcParked(w.Bead) {
+	if !rpcParked(w.Task) {
 		return errors.New("handoff parking barrier missing")
 	}
 	return nil
 }
 
-func handoffStart(cfg Config, h Herdr, b Bead) error {
+func handoffStart(cfg Config, h Herdr, b Task) error {
 	lease, err := rpcLease(b.ID)
 	if err != nil {
 		return err
@@ -396,7 +396,7 @@ func handoffStart(cfg Config, h Herdr, b Bead) error {
 }
 
 func rpcHandoffCmd(cfg Config, h Herdr, pos []string, by string) (string, error) {
-	b, err := (Beads{}).Show(pos[1])
+	b, err := (Tasks{}).Show(pos[1])
 	if err != nil {
 		return "", err
 	}
@@ -410,14 +410,14 @@ func rpcHandoffCmd(cfg Config, h Herdr, pos []string, by string) (string, error)
 	case pos[0] == "handoff" && len(pos) == 2:
 		err = handoffStart(cfg, h, b)
 	default:
-		return "", errors.New("usage: rpc handoff-prepare <bead> <exact-pane> <handoff.json> | rpc handoff <bead>")
+		return "", errors.New("usage: rpc handoff-prepare <task> <exact-pane> <handoff.json> | rpc handoff <task>")
 	}
 	if err != nil {
 		return "", err
 	}
 	msg := pos[0] + " " + b.ID + "; fresh handoff parked, no model turn or approval; retain original pane until verified"
 	if auto != "" {
-		_ = (Beads{}).Note(b.ID, auto+" "+msg)
+		_ = (Tasks{}).Note(b.ID, auto+" "+msg)
 	}
 	return msg, nil
 }

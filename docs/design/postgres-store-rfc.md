@@ -25,7 +25,7 @@ Quartermaster's durable state is currently split across three incompatible
 persistence layers:
 
 1. An external **Dolt** task database owned by `bd` (accessed through CLI
-   subprocesses in `beads.go`, a 715-line hand-rolled MySQL protocol 41 read
+   subprocesses in `tasks.go`, a 715-line hand-rolled MySQL protocol 41 read
    client in `beads_mysql.go` + `beads_dolt.go`, and a stamp-invalidated JSON
    file cache in `beads_cache.go`).
 2. A **single-authority JSON aggregate** (`internal/waitauthority/`) bolted
@@ -90,7 +90,7 @@ index. Today's persistence is actually split across three layers:
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ Layer A: External Dolt DB (owned by `bd`, under BEADS_DIR / .beads/)      │
-│   Writes: exec.Command("bd", ...) in beads.go + invalidateBeadsCache()    │
+│   Writes: exec.Command("bd", ...) in tasks.go + invalidateTasksCache()    │
 │   Reads:  beads_dolt.go -> beads_mysql.go (715 LOC custom MySQL 4.1 wire) │
 │           fallback -> beads_cache.go (last-touched + noms manifest stamp) │
 │           remote   -> scripts/bd-shim -> SSH -> bdproxy.go (40-cmd list)  │
@@ -109,22 +109,22 @@ index. Today's persistence is actually split across three layers:
 
 | Domain | Current storage location | Owning code & key symbols | Concurrency / invalidation | Primary pain points |
 |---|---|---|---|---|
-| Tasks, labels, deps, memories | `.beads/` Dolt DB (`issues`, `labels`, `dependencies`, `ready_issues`, `config`) | `beads.go` (`Beads`), `beads_dolt.go` (`doltQueryList/Ready/Show/Recall`), `beads_mysql.go` (`dialMySQL`, `sqlQuote`), `beads_cache.go` (`beadsCacheStamp`, `readEmbeddedDoltManifest`), `boarddata.go` (`board.json`) | Embedded file lock or server TCP; `last-touched` + `noms/manifest` cache stamp; 60s `readyCacheMaxAge` | Writes fork `bd`; reads open new MySQL conn per call with string-quoted SQL; notes are one un-timestamped `TEXT` column; silent CLI fallback masks SQL drift |
+| Tasks, labels, deps, memories | `.beads/` Dolt DB (`issues`, `labels`, `dependencies`, `ready_issues`, `config`) | `tasks.go` (`Tasks`), `beads_dolt.go` (`doltQueryList/Ready/Show/Recall`), `beads_mysql.go` (`dialMySQL`, `sqlQuote`), `beads_cache.go` (`tasksCacheStamp`, `readEmbeddedDoltManifest`), `boarddata.go` (`board.json`) | Embedded file lock or server TCP; `last-touched` + `noms/manifest` cache stamp; 60s `readyCacheMaxAge` | Writes fork `bd`; reads open new MySQL conn per call with string-quoted SQL; notes are one un-timestamped `TEXT` column; silent CLI fallback masks SQL drift |
 | Remote task access | SSH forced command + `bd-proxy.log` | `bdproxy.go` (`bdProxy`, `planBD`, `splitCommand`, `bdProxyCommands`, `bdProxyDenied`), `scripts/bd-shim` | SSH ControlMaster per remote host | Custom shell parser and 40-subcommand allowlist required because Dolt has no per-worker least-privilege role over the network |
 | Wait authority (V2-Auth) | Dolt tables `wait_authority_state`, `wait_authority_commits`, `wait_authority_close_guard` + 2 triggers on `issues` | `internal/waitauthority/store.go` (`StateSnapshot`, `StorageBackend`, `StoreTx`), `beads_authority.go` (`DoltAuthorityStore`, `DoltAuthoritySchemaStatements`) | `txMu` + MySQL `GET_LOCK("wa:<sha256>")` + `SELECT ... FOR UPDATE` + `commit_pos` CAS | Monolithic `LONGTEXT state_json` rewrite per tx; triggers bolted onto `bd`-owned `issues` under shared `root` creds; embedded Dolt fails closed (`503 unsupported_authority`) |
 | Sequenced protocol events & cursors | `<state>/events/{log.jsonl,seg-*.jsonl,meta.json,lock,cursor.key}` | `eventlog.go` (`eventLogMeta`, `withEventLogWriteLock`, `waitEventLog`, `waitEventLogScoped`, `cur1.*`) | In-process `RWMutex` + cross-process `flock`; `eventLogWaitPollInterval = 15ms` busy poll | Cross-process waiters poll every 15ms because `eventLogWakeChans` is in-process only; 4 MiB file rotation + manual archive pruning |
 | Delegations & async jobs | `<state>/delegations/<id>/{spec.json,events.jsonl,lock}`, `delegations/keys/`; `<state>/jobs/<id>/{job.json,events.jsonl}`, `jobs/{keys,claims,holds}/` | `delegations.go` (`DelegationSpec`, `DelegationEvent`), `job.go` (`JobSpec`, `JobRequest`), `workrun.go`, `worksubmit.go`, `qmp.go` (`keys/<family>/`), `tapapi.go` (`keys/t3/`) | Store-level + per-run `flock`s + atomic directory staging | Four separate idempotency-key directory layouts (`keys/`, `keys/t3/`, `delegations/keys/`, `jobs/keys/`); list queries scan directories and replay every `events.jsonl` |
 | Ticker snapshots, verify & autonomy | `<state>/{state.json,ticker-heartbeat.json,verify-state.json,autonomy.json,autonomy-off,source-health.json,snooze.json,schedules.json}` | `ticker.go` (`TickerState`), `state.go` (`Snapshot`), `verify.go` (`VerifyMark`, `VerifyRepo`), `autonomy.go` (`autonomyState`), `degraded_sources.go`, `snooze.go`, `schedule.go` | Mixed: `source-health.lock`, `snooze.lock`, `schedules.lock`; **`saveAutonomy` has no lock** | Whole-blob JSON rewrites; `autonomy.go` explicitly documents a lost-write race between ticker lease expiry and operator level changes |
 | Inbox, desk & outbox delivery | `<state>/inbox/*.json`, `<state>/desk/{events/*.json,escalations.json,cursor.json}`, `<state>/outbox/<host>/<agent>.md`, `<state>/outbox-ledger.json` | `ticker.go` (`writeEvent`, `readInbox`), `deskevents.go` (`DeskEvent`), `dispatch.go` (`outboxDir`, `deliverOutbox`), `outbox_ledger.go` (`OutboxLedger`) | Directory-per-file + `desk/cursor.lock` + `outbox-ledger.lock` | No transactional coupling between emitting a task state change, enqueueing an inbox/desk event, and updating delivery cursors |
-| Review loops, councils & workflows | `<state>/review-loops/<bead>.json`, `<state>/councils/`, `<state>/plans/<digest>/`, `<state>/workflows/<id>/`, `<state>/cards/<bead>/` | `reviewloop.go` (`ReviewLoopState`), `council.go`, `plan.go`, `executor.go`, `workflow.go`, `cards.go` (`QuestionCard`) | Per-bead non-blocking `flock`s (`run/locks/review-<id>.lock`, etc.) | State duplicated across JSON files, bead notes (`REVIEW REQUEST`/`REVIEW VERDICT`), and `journal.jsonl` with no atomic commit across them |
-| Signals, leases, messages, watches, timers | `<state>/signals/<bead>/<name>.jsonl`, `<state>/leases/<hash>/{lease.json,events.jsonl,fence,lock}`, `<state>/messages/<id>/`, `<state>/watches/watches.json`, `<state>/timers/<id>.json` | `signals.go`, `leases.go`, `messages.go`, `watch.go`, `timer.go` | Independent `flock` per subsystem; `leases/<hash>/fence` text file counter | Fencing tokens, TTL expiries, and wake watches rely on ticker polling + separate file locks instead of relational indexes and atomic transitions |
+| Review loops, councils & workflows | `<state>/review-loops/<task>.json`, `<state>/councils/`, `<state>/plans/<digest>/`, `<state>/workflows/<id>/`, `<state>/cards/<task>/` | `reviewloop.go` (`ReviewLoopState`), `council.go`, `plan.go`, `executor.go`, `workflow.go`, `cards.go` (`QuestionCard`) | Per-task non-blocking `flock`s (`run/locks/review-<id>.lock`, etc.) | State duplicated across JSON files, task notes (`REVIEW REQUEST`/`REVIEW VERDICT`), and `journal.jsonl` with no atomic commit across them |
+| Signals, leases, messages, watches, timers | `<state>/signals/<task>/<name>.jsonl`, `<state>/leases/<hash>/{lease.json,events.jsonl,fence,lock}`, `<state>/messages/<id>/`, `<state>/watches/watches.json`, `<state>/timers/<id>.json` | `signals.go`, `leases.go`, `messages.go`, `watch.go`, `timer.go` | Independent `flock` per subsystem; `leases/<hash>/fence` text file counter | Fencing tokens, TTL expiries, and wake watches rely on ticker polling + separate file locks instead of relational indexes and atomic transitions |
 | Audit journal, distill & friction | `<state>/journal.jsonl`, `<state>/distill/proposals.json`, `<state>/friction.jsonl` | `journal.go` (`appendJournal`, `readJournal`), `distill.go` (`DistillStore`), `friction.go` (`FrictionRecord`, `sanitizeFrictionText`) | `O_APPEND` (journal/friction); `distill` flock | `readJournal` scans the entire unindexed `journal.jsonl` on every check/distill pass; `distill/proposals.json` rewrites all proposals atomically |
 | Notification & tap replay state | `<state>/tap/used.json`, `<state>/notify/`, `<state>/desktop/notifications.json`, `<state>/inbox-runner.json`, `<state>/digest-state.json`, `<state>/coordinator/exec/decisions/` | `tap.go` (`consumeTapNonce`), `notify.go`, `desktop.go`, `inboxrunner.go`, `digest.go`, `layer2decisions.go` | Separate `lease`/lock files per directory | Replay protection (`tap/used.json`) sits next to HMAC secret (`tap/secret`) and cannot participate in the same transaction as the decision answer |
 
 ### 1.2 Why unifying in one ACID Postgres database solves these failure modes
 
 1. **Eliminates cross-store split-brain.** Today, transitioning a task to
-   `needs_me` (`beads.go`), writing its `QuestionCard` (`cards.go`), recording
+   `needs_me` (`tasks.go`), writing its `QuestionCard` (`cards.go`), recording
    an inbox/desk event (`ticker.go`, `deskevents.go`), advancing a delegation
    or review loop (`delegations.go`, `reviewloop.go`), emitting a `qmp/1`
    event (`eventlog.go`), and appending an audit entry (`journal.go`) touch up
@@ -169,7 +169,7 @@ Postgres unifies **durable logical state**, not host-local OS runtime
 artifacts. The following stay on local disk:
 
 - **Unix domain sockets & IPC endpoints:** `run/executor.sock`,
-  `run/beads/<id>.sock`, `rpc/`, worker control sockets, and the Postgres
+  `run/tasks/<id>.sock`, `rpc/`, worker control sockets, and the Postgres
   socket itself.
 - **Process-liveness artifacts & local daemon logs:** `ticker.pid`,
   `ticker.log`, `ticker.socket`, single-instance supervisor locks tied to a
@@ -610,7 +610,7 @@ in the codebase: `journal.go` notes that `bd` notes carry no timestamp and can
 be overwritten, and `state.go` (`activeQuestionText`, `pendingCommand`,
 `isHousekeepingNote`) must heuristically split a single newline-delimited
 string blob. A deterministic compatibility projection
-(`string_agg(body, E'\n' ORDER BY seq)`) preserves exact `Bead.Notes` shape for
+(`string_agg(body, E'\n' ORDER BY seq)`) preserves exact `Task.Notes` shape for
 existing parsers and the `bd` compatibility shim.
 
 **Addendum (Option 1): repo-prefixed immutable task IDs.** Tasks created in
@@ -995,7 +995,7 @@ CREATE TABLE qm_core.delegations (
     canceled    BOOLEAN NOT NULL DEFAULT FALSE,
     notified    BOOLEAN NOT NULL DEFAULT FALSE,
     summary     TEXT NOT NULL DEFAULT '',
-    beads       TEXT[] NOT NULL DEFAULT '{}',
+    tasks       TEXT[] NOT NULL DEFAULT '{}',
     error_text  TEXT NOT NULL DEFAULT '',
     result_json JSONB,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1012,7 +1012,7 @@ CREATE TABLE qm_core.delegation_events (
     notified      BOOLEAN NOT NULL DEFAULT FALSE,
     amended       BOOLEAN NOT NULL DEFAULT FALSE,
     summary       TEXT NOT NULL DEFAULT '',
-    beads         TEXT[] NOT NULL DEFAULT '{}',
+    tasks         TEXT[] NOT NULL DEFAULT '{}',
     error_text    TEXT NOT NULL DEFAULT '',
     by_actor      TEXT NOT NULL DEFAULT '',
     result_json   JSONB
@@ -1095,7 +1095,7 @@ CREATE TABLE qm_core.outbox_ledger_entries (
     PRIMARY KEY (channel, item_id)
 ) WITH (fillfactor = 80);
 
--- Review loops (replaces review-loops/<bead>.json; enforces head-SHA dedup natively)
+-- Review loops (replaces review-loops/<task>.json; enforces head-SHA dedup natively)
 CREATE TABLE qm_core.review_loops (
     task_id               TEXT PRIMARY KEY REFERENCES qm_core.tasks(id) ON DELETE CASCADE,
     reviewer_task_id      TEXT REFERENCES qm_core.tasks(id) ON DELETE SET NULL,
@@ -1223,9 +1223,9 @@ after retirement):
 | `state.json`, `ticker-heartbeat.json` | `ticker.go`, `state.go` | `ticker_meta (singleton)` + `ticker_snapshots (task_id PK, snapshot_json, updated_at) WITH (fillfactor=80)` |
 | `autonomy.json`, `autonomy-off` | `autonomy.go` | `autonomy_config (singleton: level, stopped)`, `autonomy_leases`, `autonomy_breakers` (fixes `saveAutonomy` lost-write race!) |
 | `journal.jsonl` | `journal.go` | `journal_entries (id BIGSERIAL, at, kind, task_id, class, action, amount, pass, text, verifier_context)` |
-| `cards/<bead>/{question.json,milestones.jsonl}` | `cards.go` | `question_cards (task_id PK, ...)`, `task_milestones (id BIGSERIAL, task_id, ...)` |
+| `cards/<task>/{question.json,milestones.jsonl}` | `cards.go` | `question_cards (task_id PK, ...)`, `task_milestones (id BIGSERIAL, task_id, ...)` |
 | `messages/<id>/{message.json,events.jsonl}` | `messages.go` | `worker_messages`, `worker_message_events` |
-| `signals/<bead>/<name>.jsonl` | `signals.go` | `signals (id BIGSERIAL, task_id, name, seq, value, source, evidence_json, note, created_at)` |
+| `signals/<task>/<name>.jsonl` | `signals.go` | `signals (id BIGSERIAL, task_id, name, seq, value, source, evidence_json, note, created_at)` |
 | `leases/<hash>/{lease.json,events.jsonl,fence}` | `leases.go` | `resource_leases (resource PK, fencing BIGINT, ...)` + `resource_lease_events` (atomic monotonic fencing via `UPDATE ... SET fencing = fencing + 1`) |
 | `watches/watches.json` | `watch.go` | `watches (id PK, task_id, kind, status, config_json, next_check_at, ...)` |
 | `timers/<id>.json` | `timer.go` | `timers (id PK, task_id, due_at, status, reason, created_by, fired_at, canceled_at)` |
@@ -1459,7 +1459,7 @@ places a tiny `bd` wrapper in `$STATE_DIR/shims/bd` (reusing the exact PATH
 shim mechanism already implemented in `shim.go` for `gh`, `pulumi`, and `tofu`):
 - When `[store] backend = "postgres"` is active, `shims/bd` invokes
   `quartermaster bd-compat "$@"` which executes directly against Postgres as
-  `qm_worker` and emits `bd`-compatible JSON/text output (`Bead` field names
+  `qm_worker` and emits `bd`-compatible JSON/text output (`Task` field names
   `id`, `title`, `notes`, `description`, `status`, `priority`, `issue_type`,
   `assignee`, `labels`, `parent`, `dependencies`, `created_at`, `updated_at`,
   `closed_at`, `close_reason`).
@@ -1524,7 +1524,7 @@ deterministic, repeatable, fail-closed one-shot command:
 
 ```sh
 quartermaster store import \
-  --from-beads /path/to/.beads \
+  --from-tasks /path/to/.beads \
   --from-state ~/.local/state/quartermaster \
   [--dry-run] [--verify-only]
 ```
@@ -1565,7 +1565,7 @@ quartermaster store import \
      & repos; distill proposals; friction records; event log rows; journal
      entries; inbox/desk items; outbox entries; watches; timers; leases;
      signals; messages; plans; workflows; councils; authority records).
-   - **Canonical content checksums:** reconstructs Go domain structs (`Bead`,
+   - **Canonical content checksums:** reconstructs Go domain structs (`Task`,
      `Delegation`, `Job`, `ReviewLoopState`, `DistillProposal`,
      `FrictionRecord`, `TickerState`, `OutboxLedger`, `waitauthority.StateSnapshot`)
      from both the source and Postgres, computes canonical sorted-JSON SHA-256
@@ -1581,7 +1581,7 @@ quartermaster store import \
        audit so the table `CHECK` constraint holds uniformly without
        fabricating V2-Auth verifier proofs).
      - Zero duplicate `(task_id, head_sha)` review rounds or dangling active
-       FKs (historical references to purged/deleted beads are reported
+       FKs (historical references to purged/deleted tasks are reported
        explicitly in the import report rather than silently dropped).
      - `qm_auth.commits` hash chain continuity verified end-to-end.
 
@@ -1839,7 +1839,7 @@ accepted with Option 1 (recommended defaults):
 | **D3** | **Local Postgres OS user & auth model** | **1.** Single-UID `systemd --user` with Unix socket + `peer`/`pg_ident` by default; optional dedicated service UID / SCRAM for separate-UID `authoritative_v2` custody<br>**2.** Require dedicated OS service UID + SCRAM passwords on every install | **Accepted — Option 1: Single-UID `systemd --user` `peer`/`pg_ident` default + optional dedicated UID/SCRAM for `authoritative_v2`** | Keeps local workstation setup zero-password and frictionless while preserving strict OS-level privilege separation when `[authority] configured_operator_uid` is provisioned. |
 | **D4** | **Remote worker host DB access** | **1.** Direct Tailnet TLS 1.3 + mTLS (`clientcert=verify-full`, per-host cert → `qm_worker`), keeping re-targeted `bd-proxy` as opt-in fallback<br>**2.** Keep SSH `bd-proxy` (re-targeted to Postgres) as the only remote path | **Accepted — Option 1: Tailnet TLS 1.3 mTLS with `bd-proxy` opt-in fallback** | Eliminates custom shell splitting (`splitCommand`) and 40-subcommand allowlist drift; Postgres roles + RLS enforce boundaries natively with per-host cert revocation and ~2–5 ms latency. |
 | **D5** | **Task CLI surface & `bd` compatibility lifecycle** | **1.** Add first-class `quartermaster task` / `quartermaster memory` AND ship a thin `shims/bd` (`quartermaster bd-compat`) during cutover, deprecating the shim after burn-in<br>**2.** Flag-day switch to `quartermaster task` only (no `bd` shim) | **Accepted — Option 1: `quartermaster task`/`memory` CLI + thin `shims/bd` compat shim during cutover** | Prevents breaking existing hooks (`bd prime`), scripts, and worker prompts on cutover day while keeping `bd close` fail-closed. |
-| **D6** | **Task notes schema** | **1.** Normalized `qm_core.task_notes (task_id, seq, actor, body, created_at)` rows with compatibility newline serializer<br>**2.** Single `notes TEXT` column mirroring Dolt `issues.notes` | **Accepted — Option 1: Normalized `qm_core.task_notes` rows** | Gives every note an immutable timestamp, actor, and sequence number; eliminates concurrent string-concatenation races while preserving full `Bead.Notes` read compatibility. |
+| **D6** | **Task notes schema** | **1.** Normalized `qm_core.task_notes (task_id, seq, actor, body, created_at)` rows with compatibility newline serializer<br>**2.** Single `notes TEXT` column mirroring Dolt `issues.notes` | **Accepted — Option 1: Normalized `qm_core.task_notes` rows** | Gives every note an immutable timestamp, actor, and sequence number; eliminates concurrent string-concatenation races while preserving full `Task.Notes` read compatibility. |
 | **D7** | **H2 rollback-independent Witness placement (`authoritative_v2`)** | **1.** Keep `waitauthority.Witness` outside PGDATA (separate append-only witness log/failure domain)<br>**2.** Store witness commits inside Postgres only | **Accepted — Option 1: External `waitauthority.Witness` outside PGDATA** | A table inside PGDATA cannot detect a filesystem snapshot rollback of PGDATA itself; keeping `Witness` external preserves H2 restore-continuity proofs (`internal/waitauthority/restore.go`). |
 | **D8** | **Cutover & rollback strategy** | **1.** Quiesced one-shot verified import (`store import --verify`) + dry-run rehearsal + config flip + 7–14 day burn-in keeping frozen legacy archives intact (+ `store export-legacy` escape hatch)<br>**2.** Live dual-write shadow mode writing both Dolt/state-dir and Postgres | **Accepted — Option 1: Quiesced verified one-shot import + 7–14d burn-in with frozen legacy archives** | Live dual-write reintroduces split-brain on partial failures; quiesced verified import with frozen legacy archives gives deterministic parity proof and clean rollback. |
 | **D9** | **Cryptographic key storage (`tap/secret`, `events/cursor.key`)** | **1.** Keep local `0600` files outside PGDATA (never in `pg_dump` backups)<br>**2.** Store keys inside a Postgres table | **Accepted — Option 1: Local `0600` tap/cursor keys outside PGDATA** | Ensures `pg_dump` archives never contain live HMAC tap-signing or AEAD cursor-decryption keys. |
@@ -1880,7 +1880,7 @@ PR 2 (Store interface) ┘         │
 | **PR 1** | Dedicated `systemd --user` Postgres unit, backup & restore-verify timers, `quartermaster store init\|doctor\|backup\|restore-verify` | `systemd/quartermaster-postgres.service`, `systemd/quartermaster-pg-backup.{service,timer}`, `systemd/quartermaster-pg-restore-verify.{service,timer}`, `launchd/*postgres*`, `store_ops.go`, `store_ops_test.go` | Accepted (D1–D9) | Integration test spinning up ephemeral `initdb --data-checksums` + `postgres`, verifying `fsync=on` fail-closed preflight, `pg_dump` + `restore-verify`, and `SIGINT` fast shutdown |
 | **PR 2** | `internal/store/` interfaces + thin `internal/store/legacy/` wrapper over current Dolt/state-dir code (zero behavior change) | `internal/store/*.go`, `internal/store/legacy/*.go` | Accepted (D1) | `go test ./...` green with zero behavioral diff |
 | **PR 3** | Add `pgx/v5` to `go.mod`, embedded SQL migration runner (`qm_core`, `qm_auth`, `qm_views`), 6-role bootstrap, RLS & close-guard DDL, durability preflight on open | `go.mod`, `go.sum`, `internal/store/postgres/db.go`, `internal/store/postgres/migrations/*.sql`, `internal/store/postgres/migrate_test.go` | PR 1, PR 2 (D2, D3) | Ephemeral Postgres test: migrations apply cleanly, idempotent re-run, `fsync=off` rejected fail-closed, role privilege & RLS negative tests pass |
-| **PR 4** | Postgres `TaskStore` (`tasks`, `task_notes`, `task_labels`, `task_dependencies`, `memories`, `ready_tasks`), `quartermaster task` + `quartermaster memory` write commands, and `shims/bd` (`quartermaster bd-compat`) | `internal/store/postgres/tasks.go`, `task_cmd.go`, `bdcompat.go`, `shim.go` (bd shim entry), tests | PR 3 (D5, D6) | Round-trip JSON parity tests against `Bead` wire shape; `bd close` / `bd sql` refused; `qm_worker` cannot close or drop triggers |
+| **PR 4** | Postgres `TaskStore` (`tasks`, `task_notes`, `task_labels`, `task_dependencies`, `memories`, `ready_tasks`), `quartermaster task` + `quartermaster memory` write commands, and `shims/bd` (`quartermaster bd-compat`) | `internal/store/postgres/tasks.go`, `task_cmd.go`, `bdcompat.go`, `shim.go` (bd shim entry), tests | PR 3 (D5, D6) | Round-trip JSON parity tests against `Task` wire shape; `bd close` / `bd sql` refused; `qm_worker` cannot close or drop triggers |
 | **PR 5** | Postgres `waitauthority.StorageBackend` replacing monolithic `state_json` with normalized `qm_auth.*` tables + storage-level close gate | `internal/store/postgres/authority.go`, `internal/store/postgres/authority_test.go`, `tests/waitcutover/` adapter | PR 3 (D7) | Full `internal/waitauthority` + `tests/waitcutover` qualification suite passes against ephemeral Postgres (all 5 active statuses, G0–G8 goldens, raw SQL close/insert bypass rejected) |
 | **PR 6** | Postgres `EventStore` (`qm_core.events`) + `LISTEN/NOTIFY` reactive wakeups + subscribe-then-catch-up + `cur1.*` AEAD cursor continuity | `internal/store/postgres/events.go`, `internal/store/postgres/listen.go`, `eventlog.go` adapter, tests | PR 3 | Cross-process wakeup latency <50 ms without 15 ms polling; missed-notification recovery after forced disconnect; scoped `cur1.*` confidentiality tests pass |
 | **PR 7** | Postgres `RunStore`, `ReviewStore`, `VerifyStore`, `DistillStore`, `FrictionStore`, and `OpsStore` (all remaining operational tables) | `internal/store/postgres/{runs,reviews,verify,distill,friction,ops}.go`, tests | PR 3 | Per-store behavioral parity suite against existing unit tests (`delegations_test.go`, `job_test.go`, `reviewloop_test.go`, `verify_test.go`, `distill_test.go`, `friction_test.go`, `outbox_ledger_test.go`, `leases_test.go`, `autonomy_test.go`) |

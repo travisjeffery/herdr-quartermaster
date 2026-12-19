@@ -49,7 +49,7 @@ func TestDeskAskWaitReturnsOnReply(t *testing.T) {
 	var replied <-chan time.Time
 	f := &fakeCoordinatorEnv{execAlive: true}
 	f.onEnqueue = func(d Delegation) {
-		replied = replyOnceWaiting(t, d.ID, DelegationReply{State: DelegationDone, Summary: "shipped the thing", Beads: []string{"b-1"}})
+		replied = replyOnceWaiting(t, d.ID, DelegationReply{State: DelegationDone, Summary: "shipped the thing", Tasks: []string{"b-1"}})
 	}
 	cli := f.cli()
 	cli.poll = delegationDefaultPoll
@@ -63,7 +63,7 @@ func TestDeskAskWaitReturnsOnReply(t *testing.T) {
 		t.Fatalf("returned %s after the reply; want under 2s", lag)
 	}
 	id := f.enqueued[0]
-	for _, want := range []string{"delegated " + id, "waiting up to 1m40s", id + " done", "done: shipped the thing [beads b-1]"} {
+	for _, want := range []string{"delegated " + id, "waiting up to 1m40s", id + " done", "done: shipped the thing [tasks b-1]"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("out lacks %q:\n%s", want, out.String())
 		}

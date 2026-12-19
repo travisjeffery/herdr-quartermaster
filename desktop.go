@@ -19,7 +19,7 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// Operational delivery receipts only. Beads/worker state remains task truth;
+// Operational delivery receipts only. Tasks/worker state remains task truth;
 // neither desktop submission nor reading this file answers a question.
 const (
 	desktopMaxAttempts     = 3
@@ -32,7 +32,7 @@ const desktopTitle = "Quartermaster: worker attention required"
 const desktopBody = "Workers are blocked or need a decision. Run quartermaster context and quartermaster ticker notifications. Desktop submission is not human readback."
 
 type desktopReceipt struct {
-	Bead       string    `json:"bead,omitempty"`
+	Task       string    `json:"bead,omitempty"` // compat: phase B (#434)
 	Reason     string    `json:"reason"`
 	PromptHash string    `json:"prompt_hash,omitempty"`
 	Summary    string    `json:"summary,omitempty"` // sanitized 1-line text, never secrets/tap URLs
@@ -56,7 +56,7 @@ type desktopResult struct{ State, Reason string }
 
 type desktopMilestone struct {
 	Key     string
-	Bead    string
+	Task    string
 	Reason  string // pr_merged, pr_green, pr_ready
 	Summary string
 	PR      string
@@ -111,14 +111,14 @@ func loadDesktop() (desktopJournal, error) {
 
 func desktopReason(th Thread) string {
 	switch {
-	case th.Bead.Status == StatusNeedsMe:
+	case th.Task.Status == StatusNeedsMe:
 		return "needs_me"
-	case th.Bead.Status == StatusBlocked:
+	case th.Task.Status == StatusBlocked:
 		return "blocked"
 	case th.Agent != nil && th.Agent.Status == "blocked":
 		// Migration parking is not a new approval question. A real task
 		// blocker above still counts; never unpark or probe the worker.
-		if th.Agent.Backend == rpcBackend && rpcParked(th.Bead.ID) {
+		if th.Agent.Backend == rpcBackend && rpcParked(th.Task.ID) {
 			return ""
 		}
 		return "worker_blocked"
@@ -160,13 +160,13 @@ func desktopEpisodeHash(th Thread, reason string) string {
 		return th.Prompt.Hash
 	}
 	if reason == "needs_me" {
-		return asked(th.Bead)
+		return asked(th.Task)
 	}
 	return ""
 }
 
-func desktopMilestoneKey(reason, beadID, identity string) string {
-	return "milestone:" + reason + ":" + beadID + ":" + identity
+func desktopMilestoneKey(reason, taskID, identity string) string {
+	return "milestone:" + reason + ":" + taskID + ":" + identity
 }
 
 func desktopPRIdentity(pr PR) string {
@@ -187,33 +187,33 @@ func transitionMilestones(th Thread, prev Snapshot, first bool) []desktopMilesto
 	var out []desktopMilestone
 	for _, pr := range newlyMerged(th, prev) {
 		out = append(out, desktopMilestone{
-			Key:     desktopMilestoneKey("pr_merged", th.Bead.ID, desktopPRIdentity(pr)),
-			Bead:    th.Bead.ID,
+			Key:     desktopMilestoneKey("pr_merged", th.Task.ID, desktopPRIdentity(pr)),
+			Task:    th.Task.ID,
 			Reason:  "pr_merged",
-			Summary: formatPRMergedSummary(th.Bead.ID, pr),
+			Summary: formatPRMergedSummary(th.Task.ID, pr),
 			PR:      prName(pr),
 		})
 	}
-	if th.PR != nil && th.PR.State == "OPEN" && th.Bead.Status != StatusNeedsMe {
+	if th.PR != nil && th.PR.State == "OPEN" && th.Task.Status != StatusNeedsMe {
 		rk := readyKey(th)
 		gk := greenKey(th)
 		readyFired := false
 		if rk != "" && rk != prev.ReadyKey {
 			readyFired = true
 			out = append(out, desktopMilestone{
-				Key:     desktopMilestoneKey("pr_ready", th.Bead.ID, rk),
-				Bead:    th.Bead.ID,
+				Key:     desktopMilestoneKey("pr_ready", th.Task.ID, rk),
+				Task:    th.Task.ID,
 				Reason:  "pr_ready",
-				Summary: formatPRReadySummary(th.Bead.ID, *th.PR),
+				Summary: formatPRReadySummary(th.Task.ID, *th.PR),
 				PR:      prName(*th.PR),
 			})
 		}
 		if !readyFired && rk == "" && gk != "" && prev.GreenTracked && gk != prev.GreenKey {
 			out = append(out, desktopMilestone{
-				Key:     desktopMilestoneKey("pr_green", th.Bead.ID, gk),
-				Bead:    th.Bead.ID,
+				Key:     desktopMilestoneKey("pr_green", th.Task.ID, gk),
+				Task:    th.Task.ID,
 				Reason:  "pr_green",
-				Summary: formatPRGreenSummary(th.Bead.ID, *th.PR, th.Checks),
+				Summary: formatPRGreenSummary(th.Task.ID, *th.PR, th.Checks),
 				PR:      prName(*th.PR),
 			})
 		}
@@ -237,33 +237,33 @@ func desktopMilestonesForTransition(th Thread, prev Snapshot, first bool, cfg De
 	return out
 }
 
-func formatPRMergedSummary(beadID string, pr PR) string {
+func formatPRMergedSummary(taskID string, pr PR) string {
 	ref := prName(pr)
 	if title := sanitizeDesktopLine(pr.Title, desktopMaxPRTitleRunes); title != "" && !isOnlyRedacted(title) {
-		return fmt.Sprintf("%s: %s merged — %s", beadID, ref, title)
+		return fmt.Sprintf("%s: %s merged — %s", taskID, ref, title)
 	}
-	return fmt.Sprintf("%s: %s merged", beadID, ref)
+	return fmt.Sprintf("%s: %s merged", taskID, ref)
 }
 
-func formatPRReadySummary(beadID string, pr PR) string {
+func formatPRReadySummary(taskID string, pr PR) string {
 	ref := prName(pr)
 	detail := approval(&pr)
 	if pr.AutoMerge != nil {
 		detail = "auto-merge on"
 	}
-	return fmt.Sprintf("%s: %s ready to merge (%s)", beadID, ref, detail)
+	return fmt.Sprintf("%s: %s ready to merge (%s)", taskID, ref, detail)
 }
 
-func formatPRGreenSummary(beadID string, pr PR, checks Checks) string {
+func formatPRGreenSummary(taskID string, pr PR, checks Checks) string {
 	ref := prName(pr)
 	status := "green, awaiting review"
 	if pr.ReviewDecision == "" && mergeable(&pr, checks) {
 		status = "green, ready for review"
 	}
 	if title := sanitizeDesktopLine(pr.Title, desktopMaxPRTitleRunes); title != "" && !isOnlyRedacted(title) {
-		return fmt.Sprintf("%s: %s %s — %s", beadID, ref, status, title)
+		return fmt.Sprintf("%s: %s %s — %s", taskID, ref, status, title)
 	}
-	return fmt.Sprintf("%s: %s %s", beadID, ref, status)
+	return fmt.Sprintf("%s: %s %s", taskID, ref, status)
 }
 
 var (
@@ -353,9 +353,9 @@ func isOnlyRedacted(s string) bool {
 }
 
 // desktopNeedsMeSummary extracts a concise, sanitized 1-line summary of why a
-// bead is in needs_me. Never emits tap URLs, tokens, or secrets.
+// task is in needs_me. Never emits tap URLs, tokens, or secrets.
 func desktopNeedsMeSummary(th Thread) string {
-	notes := th.Bead.Notes
+	notes := th.Task.Notes
 	if cmd := pendingCommand(notes); cmd != "" {
 		const runReqPrefix = "RUN requested — "
 		if reason := pendingCommandReason(notes); reason != "" {
@@ -383,7 +383,7 @@ func desktopNeedsMeSummary(th Thread) string {
 			return s
 		}
 	}
-	if title := sanitizeDesktopLine(th.Bead.Title, desktopMaxSummaryRunes); title != "" && !isOnlyRedacted(title) {
+	if title := sanitizeDesktopLine(th.Task.Title, desktopMaxSummaryRunes); title != "" && !isOnlyRedacted(title) {
 		return title
 	}
 	return "needs decision"
@@ -476,9 +476,9 @@ func formatDesktopNotification(due []string, items map[string]desktopReceipt, cf
 	if len(ordered) == 1 {
 		id := ordered[0]
 		r := items[id]
-		bead := r.Bead
-		if bead == "" {
-			bead = id
+		task := r.Task
+		if task == "" {
+			task = id
 		}
 		switch r.Reason {
 		case "needs_me":
@@ -486,7 +486,7 @@ func formatDesktopNotification(due []string, items map[string]desktopReceipt, cf
 			if summary == "" {
 				summary = "needs decision"
 			}
-			return "Quartermaster: needs_me", fmt.Sprintf("%s: %s", bead, summary)
+			return "Quartermaster: needs_me", fmt.Sprintf("%s: %s", task, summary)
 		case "pr_merged":
 			return "Quartermaster: PR merged", r.Summary
 		case "pr_ready":
@@ -506,9 +506,9 @@ func formatDesktopNotification(due []string, items map[string]desktopReceipt, cf
 	genericCount := 0
 	for _, id := range ordered {
 		r := items[id]
-		bead := r.Bead
-		if bead == "" {
-			bead = id
+		task := r.Task
+		if task == "" {
+			task = id
 		}
 		switch {
 		case isGeneric(r):
@@ -519,7 +519,7 @@ func formatDesktopNotification(due []string, items map[string]desktopReceipt, cf
 			if summary == "" {
 				summary = "needs decision"
 			}
-			lines = append(lines, fmt.Sprintf("needs_me %s: %s", bead, summary))
+			lines = append(lines, fmt.Sprintf("needs_me %s: %s", task, summary))
 		case r.Reason == "pr_merged":
 			prCount++
 			lines = append(lines, "merged "+r.Summary)
@@ -544,7 +544,7 @@ func formatDesktopNotification(due []string, items map[string]desktopReceipt, cf
 	var title string
 	switch {
 	case needsMeCount == len(ordered):
-		title = fmt.Sprintf("Quartermaster: %d beads need you", needsMeCount)
+		title = fmt.Sprintf("Quartermaster: %d tasks need you", needsMeCount)
 	case prCount == len(ordered):
 		title = fmt.Sprintf("Quartermaster: %d PR updates", prCount)
 	case needsMeCount > 0:
@@ -638,13 +638,13 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 			// A missing worker observation is not proof its question was
 			// answered. Keep the episode through a transient status failure.
 			if cfg.notifyNeedsMe() {
-				if r, ok := j.Items[th.Bead.ID]; ok && r.Active && r.Reason == "worker_blocked" && th.Agent == nil && th.Bead.Status == StatusInProgress {
-					active[th.Bead.ID] = true
+				if r, ok := j.Items[th.Task.ID]; ok && r.Active && r.Reason == "worker_blocked" && th.Agent == nil && th.Task.Status == StatusInProgress {
+					active[th.Task.ID] = true
 				}
 			}
 			continue
 		}
-		id := th.Bead.ID
+		id := th.Task.ID
 		hash := desktopEpisodeHash(th, reason)
 		summary := ""
 		if reason == "needs_me" && cfg.includeNeedsMeSummary() {
@@ -654,7 +654,7 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 		// A temporarily unreadable prompt (or pre-upgrade receipt without hash)
 		// must not turn the same blocker into a new episode, nor reset its retry budget.
 		if !exists || !r.Active || r.Reason != reason || (hash != "" && r.PromptHash != "" && hash != r.PromptHash) {
-			r = desktopReceipt{Bead: id, Reason: reason, PromptHash: hash, Summary: summary, Detected: now, Active: true, State: "detected"}
+			r = desktopReceipt{Task: id, Reason: reason, PromptHash: hash, Summary: summary, Detected: now, Active: true, State: "detected"}
 		} else {
 			if hash != "" {
 				r.PromptHash = hash
@@ -675,7 +675,7 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 			continue
 		}
 		j.Items[m.Key] = desktopReceipt{
-			Bead:     m.Bead,
+			Task:     m.Task,
 			Reason:   m.Reason,
 			Summary:  m.Summary,
 			Detected: now,

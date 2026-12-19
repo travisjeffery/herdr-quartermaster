@@ -94,7 +94,7 @@ func outboxCrashGate() DeskEventItem {
 	class7, rec := 7, 1
 	return DeskEventItem{
 		DeskEvent: DeskEvent{
-			Kind: DeskDecisionNeeded, Bead: "task-gate", Key: "needs_me|task-gate|h1",
+			Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1",
 			Reason: needsMeGateAboveLevel, Class: &class7,
 			Question:       "QUESTION: Apply plan v1?\nOPTIONS:\n1. Apply\n2. Hold",
 			Options:        []InboxQuestionOption{{N: 1, Label: "Apply"}, {N: 2, Label: "Hold"}},
@@ -547,7 +547,7 @@ func TestDeskDeltaHeldAfterCrash(t *testing.T) {
 	cfg := outboxCrashDeskCfg()
 	class7, rec := 7, 1
 	deskReadStore(t, DeskEvent{
-		Kind: DeskDecisionNeeded, Bead: "task-gate", Key: "needs_me|task-gate|h1",
+		Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1",
 		Reason: needsMeGateAboveLevel, Class: &class7,
 		Question: "Apply staged update?", Options: []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}},
 		Recommendation: &rec, ExpectHash: "h1", At: t0,
@@ -1123,7 +1123,7 @@ func TestDeskDeltaHeldThenRedeliveredViaDeskView(t *testing.T) {
 
 func TestDeskEventsUnreadableLedgerWithholds(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-gate", Key: "needs_me|task-gate|h1", Question: "Apply?", At: t0})
+	deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Task: "task-gate", Key: "needs_me|task-gate|h1", Question: "Apply?", At: t0})
 	if err := os.WriteFile(outboxLedgerPath(), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1620,8 +1620,8 @@ func TestOutboxBackwardClockStepDoesNotWedge(t *testing.T) {
 		}
 		clock = t0.Add(time.Hour) // stepped back, question changed
 		changedEnv := outboxDigestEnv()
-		changedEnv.open = func() ([]Bead, error) {
-			return []Bead{{ID: "task-ask", Title: "Pick rollout order", Status: StatusNeedsMe, Priority: 1,
+		changedEnv.open = func() ([]Task, error) {
+			return []Task{{ID: "task-ask", Title: "Pick rollout order", Status: StatusNeedsMe, Priority: 1,
 				Notes: "QUESTION: ship region B instead?", UpdatedAt: clock}}, nil
 		}
 		if err := runDigestWith(Config{Repo: "/r"}, changedEnv, deliv, "slack", false, false, clock, &out); err != nil {

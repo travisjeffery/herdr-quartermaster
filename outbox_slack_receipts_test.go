@@ -1409,8 +1409,8 @@ func TestOutboxSlackReceiptsOnPostgres(t *testing.T) {
 	adminDB.Close()
 
 	cfgDir := filepath.Join(fx.root, "qm-cfg")
-	beadsDir := filepath.Join(fx.root, "legacy-beads")
-	for _, d := range []string{cfgDir, beadsDir} {
+	tasksDir := filepath.Join(fx.root, "legacy-beads")
+	for _, d := range []string{cfgDir, tasksDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1428,7 +1428,7 @@ backup_dir = %q
 socket_dir = %q
 database = %q
 port = %d
-`, fx.root, beadsDir, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+`, fx.root, tasksDir, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
 		t.Fatal(err)
 	}

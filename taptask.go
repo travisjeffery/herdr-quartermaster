@@ -53,7 +53,7 @@ const (
 )
 
 type tapTaskRecord struct {
-	Bead               Bead
+	Task               Task
 	Design             string
 	AcceptanceCriteria string
 	StructuredNotes    []store.TaskNote
@@ -63,7 +63,7 @@ type tapTaskRecord struct {
 // Production falls back to liveTapInboxEnv and live promptEnv/store hooks.
 type tapTaskEnv struct {
 	show    func(ctx context.Context, id string) (tapTaskRecord, error)
-	listAll func(ctx context.Context) ([]Bead, error)
+	listAll func(ctx context.Context) ([]Task, error)
 	resolve func(ctx context.Context, ids []string) (map[string]deskResolvedTask, error)
 	addNote func(ctx context.Context, id, actor, body string) error
 }
@@ -101,7 +101,7 @@ type deskTaskNoteRequest struct {
 
 type deskTaskNoteResponse struct {
 	OK      bool   `json:"ok"`
-	Bead    string `json:"bead"`
+	Task    string `json:"bead"` // compat: phase B (#434)
 	Note    string `json:"note"`
 	Message string `json:"message"`
 }
@@ -230,7 +230,7 @@ func isValidDeskTaskID(raw string) bool {
 	if strings.Contains(raw, "..") || strings.HasSuffix(raw, ".") {
 		return false
 	}
-	if !beadName.MatchString(raw) {
+	if !taskName.MatchString(raw) {
 		return false
 	}
 	switch strings.ToLower(raw) {
@@ -325,7 +325,7 @@ func taskIDPrefix(id string) string {
 // /desk bootstrap and /desk.json so active and recent tasks linkify with zero
 // extra round trips while older or newly created tasks resolve via
 // POST /desk/tasks/resolve.
-func buildInboxTaskLinkIndex(nonClosed, closed []Bead, dlgs []inboxDelegation) *inboxTaskLinkIndex {
+func buildInboxTaskLinkIndex(nonClosed, closed []Task, dlgs []inboxDelegation) *inboxTaskLinkIndex {
 	seenIDs := make(map[string]bool)
 	seenPrefixes := make(map[string]bool)
 	var ids []string
@@ -351,8 +351,8 @@ func buildInboxTaskLinkIndex(nonClosed, closed []Bead, dlgs []inboxDelegation) *
 		addID(b.ID)
 	}
 	for _, d := range dlgs {
-		addID(d.Bead)
-		for _, bid := range d.Beads {
+		addID(d.Task)
+		for _, bid := range d.Tasks {
 			addID(bid)
 		}
 	}
@@ -369,8 +369,8 @@ func buildInboxTaskLinkIndex(nonClosed, closed []Bead, dlgs []inboxDelegation) *
 		} else {
 			orderedClosed := slices.Clone(closed)
 			sort.SliceStable(orderedClosed, func(i, j int) bool {
-				ti := effectiveBeadTime(orderedClosed[i])
-				tj := effectiveBeadTime(orderedClosed[j])
+				ti := effectiveTaskTime(orderedClosed[i])
+				tj := effectiveTaskTime(orderedClosed[j])
 				if !ti.Equal(tj) {
 					return ti.After(tj)
 				}
@@ -407,23 +407,23 @@ func liveShowTaskRecord(ctx context.Context, cfg Config, id string) (tapTaskReco
 		t, terr := rt.tasks.Get(ctx, id)
 		if terr != nil {
 			if errors.Is(terr, store.ErrTaskNotFound) {
-				return tapTaskRecord{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+				return tapTaskRecord{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 			}
 			return tapTaskRecord{}, terr
 		}
 		notes, _ := rt.tasks.ListNotes(ctx, id)
 		return tapTaskRecord{
-			Bead:               taskToBead(t),
+			Task:               taskFromStore(t),
 			Design:             t.Design,
 			AcceptanceCriteria: t.AcceptanceCriteria,
 			StructuredNotes:    notes,
 		}, nil
 	}
-	b, err := cfg.readBeads().Show(id)
+	b, err := cfg.readTasks().Show(id)
 	if err != nil {
 		return tapTaskRecord{}, err
 	}
-	return tapTaskRecord{Bead: b}, nil
+	return tapTaskRecord{Task: b}, nil
 }
 
 func liveResolveTasks(ctx context.Context, cfg Config, ids []string) (map[string]deskResolvedTask, error) {
@@ -455,13 +455,13 @@ func liveResolveTasks(ctx context.Context, cfg Config, ids []string) (map[string
 		}
 		return out, nil
 	}
-	bd := cfg.readBeads()
+	bd := cfg.readTasks()
 	want := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		want[id] = true
 	}
-	matchList := func(beads []Bead) {
-		for _, b := range beads {
+	matchList := func(tasks []Task) {
+		for _, b := range tasks {
 			if want[b.ID] {
 				out[b.ID] = deskResolvedTask{
 					ID:     b.ID,
@@ -495,14 +495,14 @@ func liveAddTaskNote(ctx context.Context, cfg Config, id, actor, body string) er
 		_, terr := rt.tasks.AddNote(ctx, id, actor, body)
 		return terr
 	}
-	return Beads{actor: actor, dir: cfg.beadsDir()}.Note(id, body)
+	return Tasks{actor: actor, dir: cfg.tasksDir()}.Note(id, body)
 }
 
 func isTaskNotFoundError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, errBeadNotFound) || errors.Is(err, store.ErrTaskNotFound) {
+	if errors.Is(err, errTaskNotFound) || errors.Is(err, store.ErrTaskNotFound) {
 		return true
 	}
 	low := strings.ToLower(err.Error())
@@ -533,7 +533,7 @@ func (s *tapServer) loadTaskRecord(ctx context.Context, id string) (tapTaskRecor
 	if s.env.show != nil {
 		b, err := s.env.show(id)
 		if err == nil {
-			return tapTaskRecord{Bead: b}, true, nil
+			return tapTaskRecord{Task: b}, true, nil
 		}
 		if !isTaskNotFoundError(err) {
 			return tapTaskRecord{}, false, err
@@ -541,13 +541,13 @@ func (s *tapServer) loadTaskRecord(ctx context.Context, id string) (tapTaskRecor
 		// Fall through to check inbox fixture lists if present in tests.
 	}
 	if s.inbox != nil {
-		all, err := s.loadAllTaskBeads(ctx)
+		all, err := s.loadAllTasks(ctx)
 		if err != nil {
 			return tapTaskRecord{}, false, err
 		}
 		for _, b := range all {
 			if b.ID == id {
-				return tapTaskRecord{Bead: b}, true, nil
+				return tapTaskRecord{Task: b}, true, nil
 			}
 		}
 		return tapTaskRecord{}, false, nil
@@ -562,14 +562,14 @@ func (s *tapServer) loadTaskRecord(ctx context.Context, id string) (tapTaskRecor
 	return rec, true, nil
 }
 
-func (s *tapServer) loadAllTaskBeads(ctx context.Context) ([]Bead, error) {
+func (s *tapServer) loadAllTasks(ctx context.Context) ([]Task, error) {
 	if s.deskTasks != nil && s.deskTasks.listAll != nil {
 		return s.deskTasks.listAll(ctx)
 	}
 	if s.inbox == nil {
 		return nil, nil
 	}
-	var sets [][]Bead
+	var sets [][]Task
 	var firstErr error
 	if s.inbox.nonClosed != nil {
 		if nc, err := s.inbox.nonClosed(); err == nil {
@@ -593,7 +593,7 @@ func (s *tapServer) loadAllTaskBeads(ctx context.Context) ([]Bead, error) {
 	if len(sets) == 0 && firstErr != nil {
 		return nil, firstErr
 	}
-	return dedupeBeads(sets...), nil
+	return dedupeTasks(sets...), nil
 }
 
 func (s *tapServer) resolveTaskBatch(ctx context.Context, ids []string) (map[string]deskResolvedTask, error) {
@@ -612,7 +612,7 @@ func (s *tapServer) resolveTaskBatch(ctx context.Context, ids []string) (map[str
 	for _, id := range ids {
 		want[id] = true
 	}
-	if all, err := s.loadAllTaskBeads(ctx); err == nil {
+	if all, err := s.loadAllTasks(ctx); err == nil {
 		for _, b := range all {
 			if want[b.ID] {
 				out[b.ID] = deskResolvedTask{
@@ -631,11 +631,11 @@ func (s *tapServer) resolveTaskBatch(ctx context.Context, ids []string) (map[str
 			if err != nil || !found {
 				continue
 			}
-			out[rec.Bead.ID] = deskResolvedTask{
-				ID:     rec.Bead.ID,
-				Title:  sanitizeDeskSnippet(rec.Bead.Title, 160),
-				Status: rec.Bead.Status,
-				Path:   deskTaskPath(rec.Bead.ID),
+			out[rec.Task.ID] = deskResolvedTask{
+				ID:     rec.Task.ID,
+				Title:  sanitizeDeskSnippet(rec.Task.Title, 160),
+				Status: rec.Task.Status,
+				Path:   deskTaskPath(rec.Task.ID),
 			}
 		}
 	}
@@ -661,7 +661,7 @@ func (s *tapServer) writeDeskTaskNote(ctx context.Context, id, actor, body strin
 	return liveAddTaskNote(ctx, s.fullCfg, id, actor, body)
 }
 
-func makeDeskTaskRef(id, relType string, byID map[string]Bead) deskTaskRef {
+func makeDeskTaskRef(id, relType string, byID map[string]Task) deskTaskRef {
 	ref := deskTaskRef{
 		ID:   id,
 		Type: relType,
@@ -677,9 +677,9 @@ func makeDeskTaskRef(id, relType string, byID map[string]Bead) deskTaskRef {
 	return ref
 }
 
-func buildDeskTaskRelations(b Bead, allBeads []Bead) (deskTaskRelations, *ChildProgress) {
-	byID := make(map[string]Bead, len(allBeads)+1)
-	for _, x := range allBeads {
+func buildDeskTaskRelations(b Task, allTasks []Task) (deskTaskRelations, *ChildProgress) {
+	byID := make(map[string]Task, len(allTasks)+1)
+	for _, x := range allTasks {
 		if x.ID != "" {
 			byID[x.ID] = x
 		}
@@ -729,7 +729,7 @@ func buildDeskTaskRelations(b Bead, allBeads []Bead) (deskTaskRelations, *ChildP
 	seenChildren := map[string]bool{}
 	seenBlocks := map[string]bool{}
 	var openChildren, closedChildren int
-	for _, other := range allBeads {
+	for _, other := range allTasks {
 		if other.ID == "" || other.ID == b.ID {
 			continue
 		}
@@ -795,7 +795,7 @@ func buildDeskTaskRelations(b Bead, allBeads []Bead) (deskTaskRelations, *ChildP
 }
 
 func buildDeskTaskPRs(th Thread, st TickerState) []deskTaskPR {
-	rawPRs := linkedPRs(st, th.Bead)
+	rawPRs := linkedPRs(st, th.Task)
 	seen := map[string]bool{}
 	var ordered []PR
 	add := func(pr PR) {
@@ -893,7 +893,7 @@ func buildDeskTaskNotes(rec tapTaskRecord) []deskTaskNote {
 		}
 		return out
 	}
-	lines := noteLines(rec.Bead.Notes)
+	lines := noteLines(rec.Task.Notes)
 	out := make([]deskTaskNote, 0, len(lines))
 	for i, line := range lines {
 		body := redactDeskFullText(line)
@@ -916,10 +916,10 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 	if !found {
 		return deskTaskDetailSnapshot{}, false, nil
 	}
-	b := rec.Bead
+	b := rec.Task
 
-	allBeads, _ := s.loadAllTaskBeads(ctx)
-	relations, childProg := buildDeskTaskRelations(b, allBeads)
+	allTasks, _ := s.loadAllTasks(ctx)
+	relations, childProg := buildDeskTaskRelations(b, allTasks)
 
 	var st TickerState
 	var snoozes SnoozeState
@@ -951,7 +951,7 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		snoozes = loadSnoozeState()
 	}
 	if _, ok := byName[agentName(b.ID)]; !ok && s.env.agent != nil {
-		host := beadHost(b)
+		host := taskHost(b)
 		if host == "" {
 			host = localHost
 		}
@@ -967,28 +967,28 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		th = th.derive()
 	}
 
-	activeByID := map[string]Bead{b.ID: b}
+	activeByID := map[string]Task{b.ID: b}
 	allPlans := s.collectPendingPlans(activeByID, now)
 	var taskPlans []inboxPlan
 	pendingPlans := map[string]string{}
 	for _, pl := range allPlans {
-		if pl.Bead == b.ID {
+		if pl.Task == b.ID {
 			taskPlans = append(taskPlans, pl)
 		}
 		pendingPlans[pl.Digest] = pl.ApprovePath
 		pendingPlans[pl.ShortDigest] = pl.ApprovePath
 	}
-	plansByBead := pendingPlansByBead(taskPlans)
+	plansByTask := pendingPlansByTask(taskPlans)
 
 	deskEvs, deskEvsErr := readDeskEvents()
-	layer2Blocked := collectLayer2BlockedBeads(deskEvs)
+	layer2Blocked := collectLayer2BlockedTasks(deskEvs)
 
 	runtimeFn := inspectWorkerRuntime
 	if s.inbox != nil && s.inbox.workerRuntime != nil {
 		runtimeFn = s.inbox.workerRuntime
 	}
 	rowDetails := buildInboxRowDetailsWithRuntime(th, runtimeFn(th, st.Threads[b.ID], now))
-	taskAuto := buildInboxTaskAutonomy(s.fullCfg, th, auto, plansByBead[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now)
+	taskAuto := buildInboxTaskAutonomy(s.fullCfg, th, auto, plansByTask[b.ID], layer2Blocked[b.ID], deskEvsErr != nil, now)
 
 	var promptItem *inboxPrompt
 	if th.Agent != nil && th.Agent.Status == "blocked" {
@@ -1019,7 +1019,7 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 	var taskDlgs []inboxDelegation
 	if dlgs, _, _, _, derr := s.collectInboxDelegations(deskEvs); derr == nil {
 		for _, d := range dlgs {
-			if d.Bead == b.ID || slices.Contains(d.Beads, b.ID) {
+			if d.Task == b.ID || slices.Contains(d.Tasks, b.ID) {
 				taskDlgs = append(taskDlgs, d)
 			}
 		}
@@ -1036,14 +1036,14 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		milestones = append(milestones, tapMilestoneCard{
 			Version: m.Version,
 			At:      sanitizeDeskSnippet(m.At, 40),
-			Bead:    b.ID,
+			Task:    b.ID,
 			Phase:   phase,
 			Status:  sanitizeDeskSnippet(m.Status, 24),
 			Summary: summary,
 		})
 	}
 
-	ages := computeBeadAges(b, now)
+	ages := computeTaskAges(b, now)
 	ds := th.derived()
 	grp := ds.group()
 	stage := ""
@@ -1104,12 +1104,12 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		addKnown(r.ID)
 	}
 	for _, d := range taskDlgs {
-		addKnown(d.Bead)
-		for _, bid := range d.Beads {
+		addKnown(d.Task)
+		for _, bid := range d.Tasks {
 			addKnown(bid)
 		}
 	}
-	for _, other := range allBeads {
+	for _, other := range allTasks {
 		addKnown(other.ID)
 	}
 
@@ -1161,7 +1161,7 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		Milestones:      milestones,
 		Notes:           buildDeskTaskNotes(rec),
 		KnownTaskIDs:    knownIDs,
-		CanClose:        b.Status != StatusClosed && b.ID != layer2Target && isValidDeskAutonomyBeadID(b.ID),
+		CanClose:        b.Status != StatusClosed && b.ID != layer2Target && isValidDeskAutonomyTaskID(b.ID),
 		CanAddNote:      b.ID != layer2Target && isValidDeskTaskID(b.ID),
 		Warnings:        warnings,
 	}
@@ -1424,7 +1424,7 @@ func (s *tapServer) verifySelfHostNoteAssertion(
 	w http.ResponseWriter,
 	r *http.Request,
 	ident tapIdentity,
-	bead string,
+	task string,
 	target webAuthnApprovalTarget,
 	challengeID string,
 	assertion *webAuthnAssertionPayload,
@@ -1434,38 +1434,38 @@ func (s *tapServer) verifySelfHostNoteAssertion(
 	}
 	tapCfg, err := s.currentTapConfig()
 	if err != nil || !tapCfg.SelfHostWebAuthn || !tapCfg.TLS || !s.tlsEnabled || r.TLS == nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, "self-host WebAuthn passkey mode is not active")
+		s.refuseJSON(w, http.StatusForbidden, task, "self-host WebAuthn passkey mode is not active")
 		return tapPasskey{}, false
 	}
 	challengeID = strings.TrimSpace(challengeID)
 	if challengeID == "" || assertion == nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, "a fresh WebAuthn passkey assertion is required for self-host task notes")
+		s.refuseJSON(w, http.StatusForbidden, task, "a fresh WebAuthn passkey assertion is required for self-host task notes")
 		return tapPasskey{}, false
 	}
 	now := s.now()
 	ch, err := s.consumeWebAuthnChallenge(challengeID, webAuthnPurposeApproval, ident.SessionID, "", &target, now)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	origin, err := s.webAuthnOrigin()
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	rpID, err := s.webAuthnRPID(tapCfg)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	activePasskeys, _, err := loadActiveTapPasskeys()
 	if err != nil || len(activePasskeys) == 0 {
-		s.refuseJSON(w, http.StatusForbidden, bead, "no active operator passkeys enrolled")
+		s.refuseJSON(w, http.StatusForbidden, task, "no active operator passkeys enrolled")
 		return tapPasskey{}, false
 	}
 	pk, err := verifyWebAuthnAssertion(*assertion, activePasskeys, ch.Challenge, rpID, origin, tapCfg.SelfHostWebAuthnRequireUV, now)
 	if err != nil {
-		s.refuseJSON(w, http.StatusForbidden, bead, err.Error())
+		s.refuseJSON(w, http.StatusForbidden, task, err.Error())
 		return tapPasskey{}, false
 	}
 	return pk, true
@@ -1521,11 +1521,11 @@ func (s *tapServer) handleDeskTaskNoteAssertionOptions(w http.ResponseWriter, r 
 	}
 	_, target, status, errMsg := validateDeskTaskNoteTarget(rawID, req.Text)
 	if errMsg != "" {
-		safeBead := ""
+		safeTask := ""
 		if isValidDeskTaskID(rawID) {
-			safeBead = rawID
+			safeTask = rawID
 		}
-		s.refuseJSON(w, status, safeBead, errMsg)
+		s.refuseJSON(w, status, safeTask, errMsg)
 		return
 	}
 	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
@@ -1593,11 +1593,11 @@ func (s *tapServer) handleDeskTaskNote(w http.ResponseWriter, r *http.Request, r
 	}
 	normalized, target, status, errMsg := validateDeskTaskNoteTarget(rawID, req.Text)
 	if errMsg != "" {
-		safeBead := ""
+		safeTask := ""
 		if isValidDeskTaskID(rawID) {
-			safeBead = rawID
+			safeTask = rawID
 		}
-		s.refuseJSON(w, status, safeBead, errMsg)
+		s.refuseJSON(w, status, safeTask, errMsg)
 		return
 	}
 	if reason, liveOK := s.recheckLiveTapIdentity(ident); !liveOK {
@@ -1640,7 +1640,7 @@ func (s *tapServer) handleDeskTaskNote(w http.ResponseWriter, r *http.Request, r
 	s.logf("tap: %s", msg)
 	writeWebAuthnJSON(w, http.StatusOK, deskTaskNoteResponse{
 		OK:      true,
-		Bead:    rawID,
+		Task:    rawID,
 		Note:    redactDeskFullText(formattedNote),
 		Message: msg,
 	})
@@ -1859,7 +1859,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
       {{if $q.Details}}<div class="details">{{$q.Details}}</div>{{end}}
       {{if $q.RunCommand}}
       <div class="run-box">
-        <pre id="run-{{$q.Bead}}">{{$q.RunCommand}}</pre>
+        <pre id="run-{{$q.Task}}">{{$q.RunCommand}}</pre>
         <div class="actions">
           <button type="button" class="btn copy-btn" data-copy="{{$q.RunCommand}}">Copy command</button>
         </div>
@@ -2167,7 +2167,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
     </aside>
   </div>
 {{define "autonomyBadge"}}
-{{- if .HasBadge}}<button type="button" class="{{.Class}}" data-autonomy-bead="{{.Bead}}" data-autonomy-section="{{.Section}}"{{if .CtxJSON}} data-autonomy-ctx="{{.CtxJSON}}"{{end}} aria-haspopup="dialog" aria-expanded="false" aria-label="Autonomy {{.Label}} for {{.Bead}} — click to adjust"><span class="autonomy-badge-text">{{.Label}}</span><span class="autonomy-caret" aria-hidden="true">▾</span></button>{{end -}}
+{{- if .HasBadge}}<button type="button" class="{{.Class}}" data-autonomy-bead="{{.Task}}" data-autonomy-section="{{.Section}}"{{if .CtxJSON}} data-autonomy-ctx="{{.CtxJSON}}"{{end}} aria-haspopup="dialog" aria-expanded="false" aria-label="Autonomy {{.Label}} for {{.Task}} — click to adjust"><span class="autonomy-badge-text">{{.Label}}</span><span class="autonomy-caret" aria-hidden="true">▾</span></button>{{end -}}
 {{end}}
 {{define "taskRefRow"}}
 <div class="task-rel-item">

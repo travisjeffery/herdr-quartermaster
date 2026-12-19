@@ -29,7 +29,7 @@ func TestBoardAnswerApprovalPrompt(t *testing.T) {
 	f.prompts = map[string]ApprovalPrompt{"bk-ask": p}
 
 	m := testModel(t, f)
-	selectBead(t, m, "bk-ask")
+	selectTask(t, m, "bk-ask")
 	press(t, m, "A")
 	if m.view != viewAnswer || m.ans == nil || m.ans.prompt == nil {
 		t.Fatalf("expected viewAnswer with prompt, got view=%v ans=%+v status=%q", m.view, m.ans, m.status)
@@ -116,7 +116,7 @@ func TestBoardAnswerApprovalPromptEndToEnd(t *testing.T) {
 	var notes []string
 	curScreen := screenPrompt
 	pEnv := promptEnv{
-		show: func(id string) (Bead, error) { return Bead{ID: id, Status: StatusInProgress}, nil },
+		show: func(id string) (Task, error) { return Task{ID: id, Status: StatusInProgress}, nil },
 		agent: func(host, name string) (*Agent, error) {
 			return &Agent{Name: name, PaneID: "w:p1", Status: "blocked"}, nil
 		},
@@ -141,9 +141,9 @@ func TestBoardAnswerApprovalPromptEndToEnd(t *testing.T) {
 		return answerPromptVia(pEnv, id, choice, expect, "TJ", -1, "board")
 	}
 
-	m := newBoard(Config{}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, "bk-ask")
+	m := newBoard(Config{}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, "bk-ask")
 
 	// Open answer view, then mutate the pane before confirming -> must refuse.
 	press(t, m, "A")
@@ -182,22 +182,22 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 		t.Fatal("fixture question did not parse")
 	}
 
-	beadState := boardBead("bk-ask", StatusNeedsMe, 1)
-	beadState.Notes = questionNote
+	taskState := boardTask("bk-ask", StatusNeedsMe, 1)
+	taskState.Notes = questionNote
 	var noted []string
 	var told string
 	pEnv := promptEnv{
-		show: func(id string) (Bead, error) { return beadState, nil },
+		show: func(id string) (Task, error) { return taskState, nil },
 		agent: func(host, name string) (*Agent, error) {
 			return &Agent{Name: name, PaneID: "w:p1", Status: "idle"}, nil
 		},
 		note: func(id, text string) error {
 			noted = append(noted, text)
-			beadState.Notes += "\n" + text
+			taskState.Notes += "\n" + text
 			return nil
 		},
 		setStatus: func(id, status string) error {
-			beadState.Status = status
+			taskState.Status = status
 			return nil
 		},
 		tell: func(host string, a *Agent, text string) error {
@@ -208,16 +208,16 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 
 	pEnv.commitAnswer = fixtureAnswerWriter(pEnv)
 	f := testFleet()
-	f.beads[0] = beadState
+	f.tasks[0] = taskState
 	env := f.env()
 	env.show = pEnv.show
 	env.answerNeedsMe = func(id, choice, text, expect string) (string, error) {
 		return answerNeedsMeTextVia(pEnv, id, choice, text, expect, "board")
 	}
 
-	m := newBoard(Config{}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, "bk-ask")
+	m := newBoard(Config{}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, "bk-ask")
 	press(t, m, "A")
 	if m.view != viewAnswer || m.ans == nil || m.ans.question == nil || m.ans.question.Hash != parsed.Hash {
 		t.Fatalf("expected structured needs_me answer view, got view=%v ans=%+v", m.view, m.ans)
@@ -238,12 +238,12 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 
 	// Pick option 2, decline first, then confirm.
 	press(t, m, "2", "n")
-	if len(noted) != 0 || beadState.Status != StatusNeedsMe {
-		t.Fatalf("declined answer mutated bead: notes=%v status=%s", noted, beadState.Status)
+	if len(noted) != 0 || taskState.Status != StatusNeedsMe {
+		t.Fatalf("declined answer mutated task: notes=%v status=%s", noted, taskState.Status)
 	}
 	press(t, m, "2", "y")
-	if beadState.Status != StatusInProgress {
-		t.Fatalf("bead status = %s, want in_progress", beadState.Status)
+	if taskState.Status != StatusInProgress {
+		t.Fatalf("task status = %s, want in_progress", taskState.Status)
 	}
 	if len(noted) != 1 || !strings.Contains(noted[0], "NEEDS_ME ANSWERED: 2 One region first") || !strings.Contains(noted[0], "by human via board") {
 		t.Fatalf("unexpected note: %v", noted)
@@ -255,19 +255,19 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 		t.Fatalf("expected viewList after answering, got %v", m.view)
 	}
 
-	// Custom free-text answer on an agentless structured needs_me bead.
-	beadState = boardBead("bk-ask", StatusNeedsMe, 1)
-	beadState.Notes = questionNote
+	// Custom free-text answer on an agentless structured needs_me task.
+	taskState = boardTask("bk-ask", StatusNeedsMe, 1)
+	taskState.Notes = questionNote
 	pEnv.agent = func(host, name string) (*Agent, error) { return nil, nil }
 	noted, told = nil, ""
-	f.beads[0] = beadState
+	f.tasks[0] = taskState
 	f.agents = nil
-	m = newBoard(Config{}, env, boardData{Beads: slices.Clone(f.beads), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, "bk-ask")
+	m = newBoard(Config{}, env, boardData{Tasks: slices.Clone(f.tasks), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, "bk-ask")
 	press(t, m, "A")
-	// Mutate the bead's question while the answer view is open -> hash mismatch must refuse.
-	beadState.Notes = strings.ReplaceAll(questionNote, "One region first", "Canary only")
+	// Mutate the task's question while the answer view is open -> hash mismatch must refuse.
+	taskState.Notes = strings.ReplaceAll(questionNote, "One region first", "Canary only")
 	press(t, m, "1", "y")
 	if len(noted) != 0 || !strings.Contains(m.status, "question changed") || m.view != viewAnswer {
 		t.Fatalf("expected needs_me hash-mismatch refusal: notes=%v status=%q view=%v", noted, m.status, m.view)
@@ -276,21 +276,21 @@ func TestBoardAnswerStructuredNeedsMeEndToEnd(t *testing.T) {
 	press(t, m, "r", "t")
 	typeText(t, m, "wait for canary metrics first\r")
 	press(t, m, "y")
-	if beadState.Status != StatusInProgress {
-		t.Fatalf("custom text status = %s, want in_progress", beadState.Status)
+	if taskState.Status != StatusInProgress {
+		t.Fatalf("custom text status = %s, want in_progress", taskState.Status)
 	}
 	if len(noted) < 1 || !strings.Contains(noted[0], "NEEDS_ME ANSWERED: free text") || !strings.Contains(noted[0], "by human via board: wait for canary metrics first") {
 		t.Fatalf("custom text note = %v", noted)
 	}
 
-	// Structured needs_me bead whose worker is currently working refuses A upfront.
-	beadState = boardBead("bk-ask", StatusNeedsMe, 1)
-	beadState.Notes = questionNote
-	f.beads[0] = beadState
+	// Structured needs_me task whose worker is currently working refuses A upfront.
+	taskState = boardTask("bk-ask", StatusNeedsMe, 1)
+	taskState.Notes = questionNote
+	f.tasks[0] = taskState
 	f.agents = []Agent{{Name: "bk-ask", Kind: "claude", Status: "working", PaneID: "w:p1"}}
-	m = newBoard(Config{}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, "bk-ask")
+	m = newBoard(Config{}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, "bk-ask")
 	press(t, m, "A")
 	if m.view != viewList || !strings.Contains(m.status, "working; answer once it stops") {
 		t.Fatalf("expected working agent refusal upfront: view=%v status=%q", m.view, m.status)
@@ -305,12 +305,12 @@ func TestBoardDispatchWithRolesAndResumeOverride(t *testing.T) {
 	}
 
 	f := testFleet()
-	f.beads = append(f.beads, boardBead("bk-rev", StatusOpen, 1, "role:reviewer"))
-	m := newBoard(cfg, f.env(), boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
+	f.tasks = append(f.tasks, boardTask("bk-rev", StatusOpen, 1, "role:reviewer"))
+	m := newBoard(cfg, f.env(), boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
 
-	// Bead with role:reviewer label defaults to reviewer (no worktree).
-	selectBead(t, m, "bk-rev")
+	// Task with role:reviewer label defaults to reviewer (no worktree).
+	selectTask(t, m, "bk-rev")
 	press(t, m, "\r")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "(role reviewer)") || !strings.Contains(m.ask.prompt, "no worktree") {
 		t.Fatalf("expected role:reviewer default prompt, got %+v", m.ask)
@@ -322,9 +322,9 @@ func TestBoardDispatchWithRolesAndResumeOverride(t *testing.T) {
 
 	// Agent key + r role picker selects a built-in role.
 	f.calls = nil
-	m = newBoard(cfg, f.env(), boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, "bk-nx1")
+	m = newBoard(cfg, f.env(), boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, "bk-nx1")
 	press(t, m, "i", "r")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "3 investigator") || !strings.Contains(m.ask.prompt, "5 autoresearch") || !strings.Contains(m.ask.prompt, "6 security-audit") {
 		t.Fatalf("role picker prompt = %+v", m.ask)
@@ -336,9 +336,9 @@ func TestBoardDispatchWithRolesAndResumeOverride(t *testing.T) {
 
 	// D opens role picker directly and supports custom [roles.<name>].
 	f.calls = nil
-	m = newBoard(cfg, f.env(), boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, "bk-nx2")
+	m = newBoard(cfg, f.env(), boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, "bk-nx2")
 	press(t, m, "D", "6")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "start pi on bk-nx2 (role security-audit)") {
 		t.Fatalf("custom role confirm prompt = %+v", m.ask)
@@ -350,9 +350,9 @@ func TestBoardDispatchWithRolesAndResumeOverride(t *testing.T) {
 
 	// R resume supports overriding the agent kind (e.g. legacy session onto pi).
 	f.calls = nil
-	m = newBoard(cfg, f.env(), boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, "bk-gone")
+	m = newBoard(cfg, f.env(), boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, "bk-gone")
 	press(t, m, "R", "a", "i")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "resume bk-gone with pi?") {
 		t.Fatalf("resume override prompt = %+v", m.ask)
@@ -365,11 +365,11 @@ func TestBoardDispatchWithRolesAndResumeOverride(t *testing.T) {
 
 func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 	f := testFleet()
-	f.beads = append(f.beads, boardBead("bk-gone2", StatusInProgress, 3))
+	f.tasks = append(f.tasks, boardTask("bk-gone2", StatusInProgress, 3))
 	m := testModel(t, f)
 
 	// Existing space/v detail pane and m (Muse) bindings stay intact.
-	selectBead(t, m, "bk-nx1")
+	selectTask(t, m, "bk-nx1")
 	press(t, m, " ")
 	if m.view != viewDetail || len(m.marked) != 0 {
 		t.Fatalf("space broke detail pane: view=%v marked=%v", m.view, m.marked)
@@ -385,7 +385,7 @@ func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 	press(t, m, "n")
 
 	// ; and M toggle row marks and render within 80 columns.
-	selectBead(t, m, "bk-nx1")
+	selectTask(t, m, "bk-nx1")
 	press(t, m, ";", "M")
 	if !m.marked["bk-nx1"] || !m.marked["bk-nx2"] || len(m.marked) != 2 {
 		t.Fatalf("marks = %v, want bk-nx1 and bk-nx2", m.marked)
@@ -408,7 +408,7 @@ func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 	}
 
 	// * toggles section marks on, then off.
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "*")
 	if !m.marked["bk-gone"] || !m.marked["bk-gone2"] || len(m.marked) != 2 {
 		t.Fatalf("section mark = %v", m.marked)
@@ -418,18 +418,18 @@ func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 		t.Fatalf("section unmark left %v", m.marked)
 	}
 
-	// Bulk R skips beads with running agents and supports agent override.
+	// Bulk R skips tasks with running agents and supports agent override.
 	f.calls = nil
-	selectBead(t, m, "bk-work")
+	selectTask(t, m, "bk-work")
 	press(t, m, ";")
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, ";", ";") // marks bk-gone and bk-gone2
 	press(t, m, "R", "i", "y")
 	wantResume := []string{"resume bk-gone pi", "resume bk-gone2 pi"}
 	if !slices.Equal(f.calls, wantResume) {
 		t.Fatalf("bulk resume calls = %v, want %v", f.calls, wantResume)
 	}
-	// Unacted running bead stayed marked; clear with Esc without quitting.
+	// Unacted running task stayed marked; clear with Esc without quitting.
 	if !m.marked["bk-work"] {
 		t.Fatalf("expected unacted bk-work to remain marked: %v", m.marked)
 	}
@@ -438,9 +438,9 @@ func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 		t.Fatalf("esc should clear marks without quitting: marked=%v quit=%v", m.marked, m.quit)
 	}
 
-	// Bulk C closes all marked beads with one reason + confirm.
+	// Bulk C closes all marked tasks with one reason + confirm.
 	f.calls = nil
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "*")
 	press(t, m, "C")
 	typeText(t, m, "obsolete\r")
@@ -453,9 +453,9 @@ func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 		t.Fatalf("bulk close calls = %v, want %v", f.calls, wantClose)
 	}
 
-	// Bulk d resolves marked beads (never --force) with confirmation.
+	// Bulk d resolves marked tasks (never --force) with confirmation.
 	f.calls = nil
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "*", "d")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "never --force") {
 		t.Fatalf("bulk resolve confirm = %+v", m.ask)
@@ -466,9 +466,9 @@ func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 		t.Fatalf("bulk resolve calls = %v, want %v", f.calls, wantResolve)
 	}
 
-	// Bulk dispatch (D) starts marked agentless beads with a chosen role without quitting.
+	// Bulk dispatch (D) starts marked agentless tasks with a chosen role without quitting.
 	f.calls = nil
-	selectBead(t, m, "bk-gone")
+	selectTask(t, m, "bk-gone")
 	press(t, m, "*", "D", "2", "y")
 	wantBulkDispatch := []string{"dispatch bk-gone  role=reviewer focus=false", "dispatch bk-gone2  role=reviewer focus=false"}
 	if !slices.Equal(f.calls, wantBulkDispatch) || m.quit {
@@ -477,12 +477,12 @@ func TestBoardMainMultiSelectBulkActions(t *testing.T) {
 
 	// Filter safety: marked rows hidden by filter are never silently acted on.
 	f.calls = nil
-	selectBead(t, m, "bk-old")
+	selectTask(t, m, "bk-old")
 	press(t, m, ";")
 	press(t, m, "/")
 	typeText(t, m, "bk-ask\r")
 	press(t, m, "C")
-	if m.ask != nil || !strings.Contains(m.status, "no marked beads match current filter") {
+	if m.ask != nil || !strings.Contains(m.status, "no marked tasks match current filter") {
 		t.Fatalf("expected filter-hidden mark refusal, got ask=%+v status=%q", m.ask, m.status)
 	}
 }
@@ -498,7 +498,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 			At:      t0.Add(-2 * time.Minute).UTC().Format(time.RFC3339),
 			Title:   "Decision needed",
 			Body:    "bk-ask needs decision",
-			Items:   []NotifyItem{{Bead: "bk-ask", Reason: "needs_me", Class: &class7}},
+			Items:   []NotifyItem{{Task: "bk-ask", Reason: "needs_me", Class: &class7}},
 		},
 		{
 			Version: notifyEnvelopeVersion,
@@ -506,7 +506,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 			At:      t0.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
 			Title:   "PR merged",
 			Body:    "PR #42 merged",
-			Items:   []NotifyItem{{Bead: "bk-old", Reason: "pr_merged"}},
+			Items:   []NotifyItem{{Task: "bk-old", Reason: "pr_merged"}},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -514,7 +514,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 	if err := appendJournal(journalRecord{
 		At:    t0.Add(-30 * time.Second),
 		Kind:  journalAuto,
-		Bead:  "bk-work",
+		Task:  "bk-work",
 		Class: 4,
 		Text:  "AUTO: [worker L5 C4] merged PR #41 — checks green",
 	}); err != nil {
@@ -532,17 +532,17 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 	f.inbox = []InboxItem{
 		{
 			Event: Event{
-				Bead:    "bk-ask",
+				Task:    "bk-ask",
 				Kind:    EventNeedsYou,
 				Summary: "worker at approval prompt",
 				At:      t0.Add(-10 * time.Second),
-				Clears:  &InboxCondition{Kind: "prompt", Bead: "bk-ask", Key: "abcd1234"},
+				Clears:  &InboxCondition{Kind: "prompt", Task: "bk-ask", Key: "abcd1234"},
 			},
 			File: "100-bk-ask-needs_you.json",
 		},
 		{
 			Event: Event{
-				Bead:    "bk-old",
+				Task:    "bk-old",
 				Kind:    EventReadyForReview,
 				Summary: "PR #55 ready for review",
 				At:      t0.Add(-5 * time.Minute),
@@ -591,7 +591,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 
 	// Move down into recent events (bk-work AUTO) and verify i refuses non-inbox rows.
 	press(t, m, "j")
-	if r := m.evSel(); r == nil || r.source != "auto" || r.bead != "bk-work" {
+	if r := m.evSel(); r == nil || r.source != "auto" || r.task != "bk-work" {
 		t.Fatalf("expected AUTO row selected, got %+v", r)
 	}
 	f.calls = nil
@@ -604,7 +604,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 	m.filter.query = "bk-old"
 	m.rebuild()
 	press(t, m, "\r")
-	if m.view != viewList || m.sel() == nil || m.sel().bead.ID != "bk-work" || m.filter.query != "" {
+	if m.view != viewList || m.sel() == nil || m.sel().task.ID != "bk-work" || m.filter.query != "" {
 		t.Fatalf("jump from events failed: view=%v sel=%+v filter=%q", m.view, m.sel(), m.filter.query)
 	}
 
@@ -615,7 +615,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 	}
 }
 
-func TestBoardCreateTopLevelBeadAndAskCoordinator(t *testing.T) {
+func TestBoardCreateTopLevelTaskAndAskCoordinator(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Repos = map[string]string{
 		"app":   "/tmp/app",
@@ -624,8 +624,8 @@ func TestBoardCreateTopLevelBeadAndAskCoordinator(t *testing.T) {
 
 	// N works even on an empty board.
 	f := &fakeBoard{}
-	m := newBoard(cfg, f.env(), boardData{BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
+	m := newBoard(cfg, f.env(), boardData{TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
 
 	press(t, m, "N")
 	typeText(t, m, "Audit rollout alerts\r")
@@ -662,8 +662,8 @@ func TestBoardCreateTopLevelBeadAndAskCoordinator(t *testing.T) {
 
 	// @ Ask-coordinator bar: fails cleanly when absent, working, and sends when idle without quitting.
 	f.calls = nil
-	m = newBoard(cfg, f.env(), boardData{Beads: slices.Clone(f.beads), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
+	m = newBoard(cfg, f.env(), boardData{Tasks: slices.Clone(f.tasks), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
 	press(t, m, "@")
 	typeText(t, m, "summarize open PRs\r")
 	if len(f.calls) != 0 || !strings.Contains(m.status, "coordinator is not running") || m.quit {
@@ -729,7 +729,7 @@ kinds = ["merged", "ready_for_review", "council_done", "not_a_kind"]
 	ticker := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	coord := Agent{Name: cfg.CoordinatorName, Kind: "claude", PaneID: "w:c1", Status: "idle", Seq: 1}
 	agents := map[string]Agent{coord.Name: coord}
-	if err := writeEvent(Event{Bead: "task-1", Kind: EventMerged, Summary: "PR merged", At: now}); err != nil {
+	if err := writeEvent(Event{Task: "task-1", Kind: EventMerged, Summary: "PR merged", At: now}); err != nil {
 		t.Fatal(err)
 	}
 	st := &TickerState{CoordReady: now.Add(-time.Minute), CoordSeq: 1}
@@ -755,7 +755,7 @@ func TestBoardHelpAndDetailHintsForNewViews(t *testing.T) {
 		}
 	}
 	mainHelp := strings.Join(helpLinesFor(viewList), "\n")
-	for _, want := range []string{"E     live events", "N         create top-level bead", "@  ask coord", "D         start with a [roles.<name>]", "; M       mark/unmark row"} {
+	for _, want := range []string{"E     live events", "N         create top-level task", "@  ask coord", "D         start with a [roles.<name>]", "; M       mark/unmark row"} {
 		if !strings.Contains(mainHelp, want) {
 			t.Errorf("main help missing %q", want)
 		}
@@ -763,18 +763,18 @@ func TestBoardHelpAndDetailHintsForNewViews(t *testing.T) {
 
 	// Detail pane hints reflect live approval prompt and structured needs_me answering.
 	blockedRow := boardRow{
-		bead:  boardBead("bk-b", StatusInProgress, 1),
+		task:  boardTask("bk-b", StatusInProgress, 1),
 		agent: &Agent{Name: "bk-b", Kind: "claude", Status: "blocked"},
 	}
-	blockedDetail := strings.Join(texts(detailLines(blockedRow, &beadDetail{full: &blockedRow.bead, tailDone: true}, 80)), "\n")
+	blockedDetail := strings.Join(texts(detailLines(blockedRow, &taskDetail{full: &blockedRow.task, tailDone: true}, 80)), "\n")
 	if !strings.Contains(blockedDetail, "A opens the approval prompt") {
 		t.Errorf("blocked detail missing prompt hint:\n%s", blockedDetail)
 	}
 
-	qBead := boardBead("bk-q", StatusNeedsMe, 1)
-	qBead.Notes = "QUESTION: Pick one\nOPTIONS:\n1. Alpha\n2. Beta"
-	qRow := boardRow{bead: qBead}
-	qDetail := strings.Join(texts(detailLines(qRow, &beadDetail{full: &qBead}, 80)), "\n")
+	qTask := boardTask("bk-q", StatusNeedsMe, 1)
+	qTask.Notes = "QUESTION: Pick one\nOPTIONS:\n1. Alpha\n2. Beta"
+	qRow := boardRow{task: qTask}
+	qDetail := strings.Join(texts(detailLines(qRow, &taskDetail{full: &qTask}, 80)), "\n")
 	if !strings.Contains(qDetail, "A opens the structured question") {
 		t.Errorf("structured needs_me detail missing question hint:\n%s", qDetail)
 	}

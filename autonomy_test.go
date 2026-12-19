@@ -26,12 +26,12 @@ func TestInstallsSelf(t *testing.T) {
 		{[]string{"repo:unknown"}, false},
 	}
 	for _, c := range cases {
-		if got := cfg.installsSelf(Bead{Labels: c.labels}); got != c.want {
+		if got := cfg.installsSelf(Task{Labels: c.labels}); got != c.want {
 			t.Errorf("%v: got %v, want %v", c.labels, got, c.want)
 		}
 	}
 	cfg.Repo = "/home/x/herdr-quartermaster"
-	if !cfg.installsSelf(Bead{}) {
+	if !cfg.installsSelf(Task{}) {
 		t.Error("default repo herdr-quartermaster does not install")
 	}
 }
@@ -45,7 +45,7 @@ func TestAutoNotes(t *testing.T) {
 }
 
 func TestBriefDial(t *testing.T) {
-	s := brief(bead(StatusInProgress), "tj/x", "/w/x", "", "")
+	s := brief(task(StatusInProgress), "tj/x", "/w/x", "", "")
 	for _, want := range []string{
 		"and then run `quartermaster autonomy check backend-ab12 --action merge`",
 		"independent approval of the exact current head",
@@ -55,7 +55,7 @@ func TestBriefDial(t *testing.T) {
 		"quartermaster autonomy check backend-ab12 --class N",
 		"quartermaster autonomy check backend-ab12 --action apply --target <stack>",
 		"quartermaster autonomy check backend-ab12 --action install",
-		"only for a bead in herdr-quartermaster",
+		"only for a task in herdr-quartermaster",
 		"quartermaster ticker stop && quartermaster ticker start",
 		"quartermaster gate plan plan.json",
 		"--match-head-commit",
@@ -84,7 +84,7 @@ func TestBriefDial(t *testing.T) {
 }
 
 func TestStateLineLevel(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("working", 1), nil)
+	th := thread(task(StatusInProgress), agent("working", 1), nil)
 	th.Level = "L4"
 	if got := stateLine(th); !strings.HasSuffix(got, " · L4") {
 		t.Errorf("state line %q has no level marker", got)
@@ -94,22 +94,22 @@ func TestStateLineLevel(t *testing.T) {
 func TestLevelMark(t *testing.T) {
 	now := time.Now()
 	a := AutonomyConfig{Level: 4, Max: maxStanding}
-	own := Bead{ID: "a-1", Labels: []string{"autonomy:8"}}
+	own := Task{ID: "a-1", Labels: []string{"autonomy:8"}}
 	leased := autonomyState{Leases: map[string]autonomyLease{"a-1": {Level: 8, Until: now.Add(3*time.Hour + time.Minute)}}}
 	for _, c := range []struct {
 		name string
 		s    autonomyState
-		b    Bead
+		b    Task
 		stop bool
 		want string
 	}{
-		{"global", autonomyState{}, Bead{ID: "a-2"}, false, "L4"},
-		{"own", autonomyState{}, Bead{ID: "a-2", Labels: []string{LabelSupervised}}, false, "L2"},
+		{"global", autonomyState{}, Task{ID: "a-2"}, false, "L4"},
+		{"own", autonomyState{}, Task{ID: "a-2", Labels: []string{LabelSupervised}}, false, "L2"},
 		{"lease", leased, own, false, "L8 3h left"},
 		{"no lease is capped at max", autonomyState{}, own, false, "L7"},
 		{"expired lease", autonomyState{Leases: map[string]autonomyLease{"a-1": {Level: 8, Until: now.Add(-time.Minute)}}}, own, false, "L7"},
 		{"stopped", leased, own, true, "L2"},
-		{"global lease", autonomyState{Level: new(8), Leases: map[string]autonomyLease{"": {Level: 8, Until: now.Add(90 * time.Minute)}}}, Bead{ID: "a-2"}, false, "L8 1h left"},
+		{"global lease", autonomyState{Level: new(8), Leases: map[string]autonomyLease{"": {Level: 8, Until: now.Add(90 * time.Minute)}}}, Task{ID: "a-2"}, false, "L8 1h left"},
 	} {
 		if got := a.levelMark(c.s, c.b, c.stop, now); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
@@ -118,29 +118,29 @@ func TestLevelMark(t *testing.T) {
 }
 
 func TestAutoChanges(t *testing.T) {
-	b := Bead{ID: "a-1", Notes: "AUTO: one\nAUTO: two\nAUTO: three"}
-	if got := autoChanges(digestState{}, []Bead{b}); got != nil {
+	b := Task{ID: "a-1", Notes: "AUTO: one\nAUTO: two\nAUTO: three"}
+	if got := autoChanges(digestState{}, []Task{b}); got != nil {
 		t.Errorf("first digest: %q", got)
 	}
 	prev := digestState{At: time.Now(), Auto: map[string]int{"a-1": 1}}
 	want := []autoStep{{"a-1", "AUTO: two"}, {"a-1", "AUTO: three"}}
-	if got := autoChanges(prev, []Bead{b}); !slices.Equal(got, want) {
+	if got := autoChanges(prev, []Task{b}); !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	if got := autoChanges(digestState{At: time.Now(), Auto: map[string]int{"a-1": 3}}, []Bead{b}); got != nil {
+	if got := autoChanges(digestState{At: time.Now(), Auto: map[string]int{"a-1": 3}}, []Task{b}); got != nil {
 		t.Errorf("nothing new: %q", got)
 	}
 }
 
 func TestReportAuto(t *testing.T) {
 	since := time.Date(2026, 10, 28, 0, 0, 0, 0, time.UTC)
-	active := []Bead{
+	active := []Task{
 		{ID: "a-1", Title: "Roll out", Status: StatusInProgress, UpdatedAt: since.Add(time.Hour), Notes: "AUTO: applied stack x — 2 update, gate ok"},
 		{ID: "a-2", Title: "Old", Status: StatusInProgress, UpdatedAt: since.Add(-time.Hour), Notes: "AUTO: earlier"},
 		{ID: "a-3", Title: "Supervised", Status: StatusInProgress, UpdatedAt: since.Add(time.Hour)},
 	}
 	r := buildReport(since, nil, active, nil, TickerState{}, "tj/")
-	if len(r.Auto) != 1 || r.Auto[0].Bead.ID != "a-1" {
+	if len(r.Auto) != 1 || r.Auto[0].Task.ID != "a-1" {
 		t.Fatalf("auto: %+v", r.Auto)
 	}
 	out := renderReport(r, since.Add(2*time.Hour))
@@ -152,21 +152,21 @@ func TestReportAuto(t *testing.T) {
 	}
 }
 
-// fakeAutonomy is bd and herdr for setAutonomy: one bead, its agent, and a
+// fakeAutonomy is bd and herdr for setAutonomy: one task, its agent, and a
 // log of every write.
 type fakeAutonomy struct {
-	bead  Bead
+	task  Task
 	agent *Agent
 	calls []string
 }
 
 func (f *fakeAutonomy) env() autonomyEnv {
 	return autonomyEnv{
-		show: func(string) (Bead, error) { return f.bead, nil },
+		show: func(string) (Task, error) { return f.task, nil },
 		setLabel: func(id, l string, on bool) error {
 			f.calls = append(f.calls, fmt.Sprintf("label %s %s %v", id, l, on))
-			if f.bead.Labels = without(f.bead.Labels, l); on {
-				f.bead.Labels = append(f.bead.Labels, l)
+			if f.task.Labels = without(f.task.Labels, l); on {
+				f.task.Labels = append(f.task.Labels, l)
 			}
 			return nil
 		},
@@ -196,14 +196,14 @@ func ptr[T any](v T) *T { return &v }
 func TestLevel(t *testing.T) {
 	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 	a := defaultConfig().Autonomy
-	b := func(labels ...string) Bead { return Bead{ID: "b-1", Labels: labels} }
+	b := func(labels ...string) Task { return Task{ID: "b-1", Labels: labels} }
 	lease := func(key string, n int, left time.Duration) autonomyState {
 		return autonomyState{Leases: map[string]autonomyLease{key: {Level: n, Until: now.Add(left)}}}
 	}
 	cases := []struct {
 		name    string
 		s       autonomyState
-		b       Bead
+		b       Task
 		stopped bool
 		want    int
 		why     string
@@ -221,7 +221,7 @@ func TestLevel(t *testing.T) {
 		{"8 under lease", lease("b-1", 8, time.Hour), b("autonomy:8"), false, 8, ""},
 		{"9 under an 8 lease", lease("b-1", 8, time.Hour), b("autonomy:9"), false, 8, "its lease"},
 		{"expired lease", lease("b-1", 9, -time.Second), b("autonomy:9"), false, 7, "max = 7"},
-		{"another bead's lease", lease("b-2", 9, time.Hour), b("autonomy:9"), false, 7, "max"},
+		{"another task's lease", lease("b-2", 9, time.Hour), b("autonomy:9"), false, 7, "max"},
 		{"global lease", autonomyState{Level: ptr(8), Leases: lease("", 8, time.Hour).Leases}, b(), false, 8, ""},
 		{"global lease doesn't lift an own level", lease("", 8, time.Hour), b("autonomy:8"), false, 7, "max"},
 		{"stop caps", autonomyState{}, b("autonomy:6"), true, 2, "autonomy is off"},
@@ -328,30 +328,30 @@ func TestActionClass(t *testing.T) {
 	cfg.Autonomy.Prod = []string{"*prod*", "*-production"}
 	cfg.Autonomy.Dev = []string{"dev*"}
 	cfg.Autonomy.MergeClass = map[string]int{"infra": 7, "docs": 1}
-	app, infra, self, docs := Bead{}, labelled("b", "repo:infra"), labelled("b", "repo:herdr-quartermaster"), labelled("b", "repo:docs")
-	nextBead := labelled("b", LabelNext)
-	schedBead := labelled("b", "schedule:daily-distill")
-	emptySchedBead := labelled("b", "schedule:")
+	app, infra, self, docs := Task{}, labelled("b", "repo:infra"), labelled("b", "repo:herdr-quartermaster"), labelled("b", "repo:docs")
+	nextTask := labelled("b", LabelNext)
+	schedTask := labelled("b", "schedule:daily-distill")
+	emptySchedTask := labelled("b", "schedule:")
 	rollDev := labelled("b", "role:rollout", "rollout-target:dev-east")
 	rollStg := labelled("b", "role:rollout", "rollout-target:staging")
 	rollProd := labelled("b", LabelNext, "role:rollout", "rollout-target:prod")
 	cases := []struct {
-		b      Bead
+		b      Task
 		action string
 		target string
 		want   int
 	}{
 		{app, "push", "", 2},
-		{nextBead, "dispatch", "", 3},
-		{schedBead, "dispatch", "", 3},
+		{nextTask, "dispatch", "", 3},
+		{schedTask, "dispatch", "", 3},
 		{app, "dispatch", "", 5},
-		{emptySchedBead, "dispatch", "", 5},
+		{emptySchedTask, "dispatch", "", 5},
 		{rollDev, "dispatch", "", 5},
 		{rollDev, "dispatch", "acme/app/staging", 6},
 		{rollStg, "dispatch", "", 6},
 		{rollProd, "dispatch", "", 7},
 		{rollProd, "dispatch", "dev-east", 7}, // explicit dev target cannot downgrade rollout-target:prod
-		{nextBead, "dispatch", "acme/app/staging", 6},
+		{nextTask, "dispatch", "acme/app/staging", 6},
 		{app, "resolve", "", 3},
 		{self, "install", "", 3},
 		{app, "merge", "", 4},
@@ -469,13 +469,13 @@ func TestAutonomyCheckDevTargets(t *testing.T) {
 	cfg := strictGateConfig()
 	cfg.Autonomy.Prod = []string{"*prod*", "*-production"}
 	cfg.Autonomy.Dev = []string{"dev", "*-dev", "dev-*"}
-	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress}}
+	f := &fakeAutonomy{task: Task{ID: "b-1", Status: StatusInProgress}}
 
 	check := func(aCfg AutonomyConfig, level int, action, target string) error {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		c := cfg
 		c.Autonomy = aCfg
-		f.bead.Labels = []string{levelLabel + strconv.Itoa(level)}
+		f.task.Labels = []string{levelLabel + strconv.Itoa(level)}
 		var out strings.Builder
 		return autonomyCmd(c, f.env(), []string{"check", "b-1"}, autonomyOpts{Class: -1, Action: action, Target: target}, &out)
 	}
@@ -548,11 +548,11 @@ func TestSpendClass(t *testing.T) {
 func TestSpendCheck(t *testing.T) {
 	// The spend thresholds are the strict ladder; fast mode is at the end.
 	cfg := strictGateConfig()
-	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress}}
+	f := &fakeAutonomy{task: Task{ID: "b-1", Status: StatusInProgress}}
 	spend := func(level int, amount string) error {
 		// A fresh state dir each time, so failed checks don't trip the breaker.
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		f.bead.Labels = []string{levelLabel + strconv.Itoa(level)}
+		f.task.Labels = []string{levelLabel + strconv.Itoa(level)}
 		var out strings.Builder
 		return autonomyCmd(cfg, f.env(), []string{"check", "b-1"}, autonomyOpts{Class: -1, Action: "spend", Amount: amount}, &out)
 	}
@@ -607,7 +607,7 @@ func TestSpendCheck(t *testing.T) {
 	// With no explicit task level, the automated human line passes spends
 	// through class 7; an explicit level 3 keeps its tighter bound.
 	cfg = defaultConfig()
-	f.bead.Labels = nil
+	f.task.Labels = nil
 	for _, amount := range []string{"1", "501", ""} {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		var plainOut strings.Builder
@@ -623,7 +623,7 @@ func TestSpendCheck(t *testing.T) {
 func TestAutonomyCheck(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := strictGateConfig()
-	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress}}
+	f := &fakeAutonomy{task: Task{ID: "b-1", Status: StatusInProgress}}
 	check := func(o autonomyOpts) error {
 		var out strings.Builder
 		return autonomyCmd(cfg, f.env(), []string{"check", "b-1"}, o, &out)
@@ -648,7 +648,7 @@ func TestAutonomyCheck(t *testing.T) {
 	if err := check(none); err == nil {
 		t.Error("bare check passed at level 4")
 	}
-	f.bead.Labels = []string{LabelAutonomous}
+	f.task.Labels = []string{LabelAutonomous}
 	if err := check(none); err != nil {
 		t.Errorf("bare check on autonomous: %v", err)
 	}
@@ -671,7 +671,7 @@ func TestAutonomyCheck(t *testing.T) {
 	if err := autonomyCmd(cfg, f.env(), []string{"on"}, none, &out); err != nil {
 		t.Fatal(err)
 	}
-	f.bead.Status = StatusClosed
+	f.task.Status = StatusClosed
 	if err := check(cls(0)); err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Errorf("closed: %v", err)
 	}
@@ -691,20 +691,20 @@ func TestAutonomyCheckDispatchClass(t *testing.T) {
 		wantClass string
 		wantAllow bool
 	}{
-		{name: "next bead at L2 denied as class 3", labels: []string{LabelNext}, level: 2, wantClass: "dispatch (class 3)", wantAllow: false},
-		{name: "next bead at L3 allowed as class 3", labels: []string{LabelNext}, level: 3, wantClass: "dispatch (class 3)", wantAllow: true},
-		{name: "schedule bead at L2 denied as class 3", labels: []string{"schedule:daily-distill"}, level: 2, wantClass: "dispatch (class 3)", wantAllow: false},
-		{name: "schedule bead at L3 allowed as class 3", labels: []string{"schedule:daily-distill"}, level: 3, wantClass: "dispatch (class 3)", wantAllow: true},
-		{name: "unselected open bead at L3 denied as class 5", labels: nil, level: 3, wantClass: "dispatch (class 5)", wantAllow: false},
-		{name: "unselected open bead at L4 denied as class 5", labels: nil, level: 4, wantClass: "dispatch (class 5)", wantAllow: false},
-		{name: "unselected open bead at L5 allowed as class 5", labels: nil, level: 5, wantClass: "dispatch (class 5)", wantAllow: true},
+		{name: "next task at L2 denied as class 3", labels: []string{LabelNext}, level: 2, wantClass: "dispatch (class 3)", wantAllow: false},
+		{name: "next task at L3 allowed as class 3", labels: []string{LabelNext}, level: 3, wantClass: "dispatch (class 3)", wantAllow: true},
+		{name: "schedule task at L2 denied as class 3", labels: []string{"schedule:daily-distill"}, level: 2, wantClass: "dispatch (class 3)", wantAllow: false},
+		{name: "schedule task at L3 allowed as class 3", labels: []string{"schedule:daily-distill"}, level: 3, wantClass: "dispatch (class 3)", wantAllow: true},
+		{name: "unselected open task at L3 denied as class 5", labels: nil, level: 3, wantClass: "dispatch (class 5)", wantAllow: false},
+		{name: "unselected open task at L4 denied as class 5", labels: nil, level: 4, wantClass: "dispatch (class 5)", wantAllow: false},
+		{name: "unselected open task at L5 allowed as class 5", labels: nil, level: 5, wantClass: "dispatch (class 5)", wantAllow: true},
 		{name: "empty schedule label fails closed as class 5", labels: []string{"schedule:"}, level: 4, wantClass: "dispatch (class 5)", wantAllow: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := strictGateConfig()
 			cfg.Autonomy.Level = tc.level
-			f := &fakeAutonomy{bead: Bead{ID: "b-disp", Status: StatusOpen, Labels: tc.labels}}
+			f := &fakeAutonomy{task: Task{ID: "b-disp", Status: StatusOpen, Labels: tc.labels}}
 			var out strings.Builder
 			err := autonomyCmd(cfg, f.env(), []string{"check", "b-disp"}, autonomyOpts{Class: -1, Action: "dispatch", Probe: true}, &out)
 			if tc.wantAllow {
@@ -764,8 +764,8 @@ func TestGlobalLevel(t *testing.T) {
 	if l := s.Leases[""]; l.Level != 8 || !l.Until.Equal(now.Add(leaseDefault)) || l.Prev == nil || *l.Prev != 5 {
 		t.Fatalf("global lease %+v", l)
 	}
-	if got, _ := cfg.Autonomy.level(s, Bead{ID: "b"}, false, now); got != 8 {
-		t.Fatalf("bead on the global level: %d", got)
+	if got, _ := cfg.Autonomy.level(s, Task{ID: "b"}, false, now); got != 8 {
+		t.Fatalf("task on the global level: %d", got)
 	}
 	events, err := expireLeases(cfg, autonomyEnv{}, now.Add(leaseDefault))
 	if err != nil || len(events) != 1 || events[0].Kind != EventLeaseExpired {
@@ -785,7 +785,7 @@ func TestGlobalLevel(t *testing.T) {
 func TestGrantTellsIdleWorker(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	f := &fakeAutonomy{
-		bead:  Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"repo:x", LabelSupervised}},
+		task:  Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"repo:x", LabelSupervised}},
 		agent: &Agent{Name: "b-1", PaneID: "w1:p1", Status: "idle"},
 	}
 	var out strings.Builder
@@ -813,7 +813,7 @@ func TestLevelQueuesForBusyWorkerAndALowerOneReplacesIt(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Now()
 	f := &fakeAutonomy{
-		bead:  Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"host:server"}},
+		task:  Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"host:server"}},
 		agent: &Agent{Name: "b-1", PaneID: "w1:p1", Status: "working"},
 	}
 	msg, err := setLevel(defaultConfig(), f.env(), "b-1", 7, 0, "TJ", now)
@@ -821,7 +821,7 @@ func TestLevelQueuesForBusyWorkerAndALowerOneReplacesIt(t *testing.T) {
 		t.Fatalf("%q, %v", msg, err)
 	}
 	if !strings.HasPrefix(queuedNotice(t, "server", "b-1"), levelTag+"7") {
-		t.Fatal("level not queued on the bead's host")
+		t.Fatal("level not queued on the task's host")
 	}
 	f.agent.Status = "blocked"
 	if _, err := setLevel(defaultConfig(), f.env(), "b-1", levelSupervised, 0, "TJ", now); err != nil {
@@ -833,21 +833,21 @@ func TestLevelQueuesForBusyWorkerAndALowerOneReplacesIt(t *testing.T) {
 	if slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "prompt") }) {
 		t.Fatalf("prompted a busy worker: %q", f.calls)
 	}
-	if !slices.Equal(f.bead.Labels, []string{"host:server", "autonomy:2"}) {
-		t.Fatalf("labels: %q", f.bead.Labels)
+	if !slices.Equal(f.task.Labels, []string{"host:server", "autonomy:2"}) {
+		t.Fatalf("labels: %q", f.task.Labels)
 	}
 	if _, err := setLevel(defaultConfig(), f.env(), "b-1", -1, 0, "TJ", now); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(f.bead.Labels, []string{"host:server"}) {
-		t.Fatalf("- left labels %q", f.bead.Labels)
+	if !slices.Equal(f.task.Labels, []string{"host:server"}) {
+		t.Fatalf("- left labels %q", f.task.Labels)
 	}
 }
 
 func TestLowerLevelWaitsOutNeedsMe(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	f := &fakeAutonomy{
-		bead:  Bead{ID: "b-1", Status: StatusNeedsMe, Labels: []string{LabelAutonomous}},
+		task:  Task{ID: "b-1", Status: StatusNeedsMe, Labels: []string{LabelAutonomous}},
 		agent: &Agent{Name: "b-1", PaneID: "w1:p1", Status: "idle"},
 	}
 	msg, err := setLevel(defaultConfig(), f.env(), "b-1", 4, 0, "TJ", time.Now())
@@ -864,9 +864,9 @@ func TestLowerLevelWaitsOutNeedsMe(t *testing.T) {
 	}
 }
 
-func TestLevelOnOpenBeadLeavesItToTheBrief(t *testing.T) {
+func TestLevelOnOpenTaskLeavesItToTheBrief(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusOpen}}
+	f := &fakeAutonomy{task: Task{ID: "b-1", Status: StatusOpen}}
 	cfg := defaultConfig()
 	cfg.Autonomy.Max = 2
 	msg, err := setLevel(cfg, f.env(), "b-1", 7, 0, "TJ", time.Now())
@@ -877,18 +877,18 @@ func TestLevelOnOpenBeadLeavesItToTheBrief(t *testing.T) {
 		t.Fatalf("message %q", msg)
 	}
 	if queuedNotice(t, localHost, "b-1") != "" {
-		t.Fatal("queued a notice for a bead with no worker")
+		t.Fatal("queued a notice for a task with no worker")
 	}
-	if _, err := setLevel(cfg, autonomyEnv{show: func(string) (Bead, error) { return Bead{ID: "b-1", Status: StatusClosed}, nil }}, "b-1", 7, 0, "TJ", time.Now()); err == nil {
-		t.Fatal("set a closed bead")
+	if _, err := setLevel(cfg, autonomyEnv{show: func(string) (Task, error) { return Task{ID: "b-1", Status: StatusClosed}, nil }}, "b-1", 7, 0, "TJ", time.Now()); err == nil {
+		t.Fatal("set a closed task")
 	}
 }
 
-func TestBeadLeaseExpires(t *testing.T) {
+func TestTaskLeaseExpires(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
 	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
-	f := &fakeAutonomy{bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:5"}}}
+	f := &fakeAutonomy{task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"autonomy:5"}}}
 	if _, err := setLevel(cfg, f.env(), "b-1", 9, 0, "TJ", now); err == nil {
 		t.Fatal("9 without --for")
 	}
@@ -900,21 +900,21 @@ func TestBeadLeaseExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _ := loadAutonomy()
-	if got, _ := cfg.Autonomy.level(s, f.bead, false, now.Add(time.Hour)); got != 8 {
+	if got, _ := cfg.Autonomy.level(s, f.task, false, now.Add(time.Hour)); got != 8 {
 		t.Fatalf("under lease: %d", got)
 	}
-	if got, _ := cfg.Autonomy.level(s, f.bead, false, now.Add(3*time.Hour)); got != 7 {
+	if got, _ := cfg.Autonomy.level(s, f.task, false, now.Add(3*time.Hour)); got != 7 {
 		t.Fatalf("lapsed, before the ticker: %d", got)
 	}
 	if events, err := expireLeases(cfg, f.env(), now.Add(time.Hour)); err != nil || len(events) != 0 {
 		t.Fatalf("expired early: %+v, %v", events, err)
 	}
 	events, err := expireLeases(cfg, f.env(), now.Add(2*time.Hour))
-	if err != nil || len(events) != 1 || events[0].Bead != "b-1" || !strings.Contains(events[0].Summary, "lease at 8 expired") {
+	if err != nil || len(events) != 1 || events[0].Task != "b-1" || !strings.Contains(events[0].Summary, "lease at 8 expired") {
 		t.Fatalf("%+v, %v", events, err)
 	}
-	if !slices.Equal(f.bead.Labels, []string{"autonomy:5"}) {
-		t.Fatalf("labels after expiry: %q", f.bead.Labels)
+	if !slices.Equal(f.task.Labels, []string{"autonomy:5"}) {
+		t.Fatalf("labels after expiry: %q", f.task.Labels)
 	}
 	if !slices.Contains(f.calls, "note b-1 autonomy level 5 set by the ticker (lease expired)") {
 		t.Fatalf("calls %q", f.calls)
@@ -922,16 +922,16 @@ func TestBeadLeaseExpires(t *testing.T) {
 	if s, _ = loadAutonomy(); len(s.Leases) != 0 {
 		t.Fatalf("leases left: %+v", s.Leases)
 	}
-	// A closed bead's lapsed lease is dropped.
+	// A closed task's lapsed lease is dropped.
 	if _, err := setLevel(cfg, f.env(), "b-1", 8, time.Hour, "TJ", now); err != nil {
 		t.Fatal(err)
 	}
-	f.bead.Status = StatusClosed
+	f.task.Status = StatusClosed
 	if events, err = expireLeases(cfg, f.env(), now.Add(2*time.Hour)); err != nil || len(events) != 1 || !strings.Contains(events[0].Summary, "lease dropped") {
 		t.Fatalf("%+v, %v", events, err)
 	}
 	if s, _ = loadAutonomy(); len(s.Leases) != 0 {
-		t.Fatalf("closed bead's lease left: %+v", s.Leases)
+		t.Fatalf("closed task's lease left: %+v", s.Leases)
 	}
 }
 
@@ -939,7 +939,7 @@ func TestAutonomyStatus(t *testing.T) {
 	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 	a := defaultConfig().Autonomy
 	s := autonomyState{Leases: map[string]autonomyLease{"a-1": {Level: 9, Until: now.Add(time.Hour), Prev: ptr(5)}}}
-	active := []Bead{{ID: "a-1", Labels: []string{"autonomy:9"}}, {ID: "a-2"}, {ID: "a-3", Labels: []string{LabelSupervised}}}
+	active := []Task{{ID: "a-1", Labels: []string{"autonomy:9"}}, {ID: "a-2"}, {ID: "a-3", Labels: []string{LabelSupervised}}}
 	got := autonomyStatus(a, s, false, active, now)
 	for _, want := range []string{"level: 4 (global, from [autonomy] level), max 7\n", "advisory", "lease: a-1 at 9 until", "then 5\n", "a-1 9 (own)\n", "a-2 4\n", "a-3 2 (own)\n"} {
 		if !strings.Contains(got, want) {
@@ -1006,31 +1006,31 @@ func TestHeldNotice(t *testing.T) {
 }
 
 func TestBriefNamesMidFlightLevel(t *testing.T) {
-	b := brief(Bead{ID: "b-1", Title: "T"}, "br", "/p", "", "")
+	b := brief(Task{ID: "b-1", Title: "T"}, "br", "/p", "", "")
 	if !strings.Contains(b, "[quartermaster autonomy: level N, set by <operator>]") || !strings.Contains(b, "`quartermaster autonomy check b-1` calls pass") {
 		t.Fatalf("brief does not explain a mid-flight level change:\n%s", b)
 	}
 }
 
-// Owned commands go ahead for the operator, and for anyone else only up to the bead's
+// Owned commands go ahead for the operator, and for anyone else only up to the task's
 // level, with the AUTO: prefix to note it by.
 func TestEnforce(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	// The level ladder below is strict mode; fast mode is checked at the end.
 	cfg := strictGateConfig()
-	b := Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{LabelNext}}
+	b := Task{ID: "b-1", Status: StatusInProgress, Labels: []string{LabelNext}}
 	if auto, err := cfg.enforce(b, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L4 C3]" {
 		t.Errorf("next dispatch at 4: %q, %v", auto, err)
 	}
-	sched := Bead{ID: "b-sched", Status: StatusOpen, Labels: []string{"schedule:daily-distill"}}
+	sched := Task{ID: "b-sched", Status: StatusOpen, Labels: []string{"schedule:daily-distill"}}
 	if auto, err := cfg.enforce(sched, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L4 C3]" {
 		t.Errorf("schedule dispatch at 4: %q, %v", auto, err)
 	}
-	unselected := Bead{ID: "b-unsel", Status: StatusOpen}
+	unselected := Task{ID: "b-unsel", Status: StatusOpen}
 	if _, err := cfg.enforce(unselected, "dispatch", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
 		t.Errorf("unselected dispatch at 4: %v, want class 5 not autonomous", err)
 	}
-	unselectedL5 := Bead{ID: "b-unsel-5", Status: StatusOpen, Labels: []string{"autonomy:5"}}
+	unselectedL5 := Task{ID: "b-unsel-5", Status: StatusOpen, Labels: []string{"autonomy:5"}}
 	if auto, err := cfg.enforce(unselectedL5, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L5 C5]" {
 		t.Errorf("unselected dispatch at 5: %q, %v", auto, err)
 	}
@@ -1061,7 +1061,7 @@ func TestEnforce(t *testing.T) {
 	if auto, err := fast.enforce(unselected, "dispatch", "coordinator"); err != nil || auto != "AUTO: [coordinator L7 C5]" {
 		t.Errorf("fast unselected dispatch: %q, %v", auto, err)
 	}
-	strictTask := Bead{ID: "b-unsel-strict", Status: StatusOpen, Labels: []string{LabelGateStrict}}
+	strictTask := Task{ID: "b-unsel-strict", Status: StatusOpen, Labels: []string{LabelGateStrict}}
 	if _, err := fast.enforce(strictTask, "dispatch", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 5") {
 		t.Errorf("fast gate:strict dispatch: %v, want class 5 not autonomous", err)
 	}
@@ -1123,9 +1123,9 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 		return cfg
 	}
 
-	runCheck := func(t *testing.T, cfg Config, b Bead, o autonomyOpts) (string, error) {
+	runCheck := func(t *testing.T, cfg Config, b Task, o autonomyOpts) (string, error) {
 		t.Helper()
-		f := &fakeAutonomy{bead: b}
+		f := &fakeAutonomy{task: b}
 		var out strings.Builder
 		err := autonomyCmd(cfg, f.env(), []string{"check", b.ID}, o, &out)
 		return out.String(), err
@@ -1134,7 +1134,7 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 	t.Run("allowed action passes and audits cleanly while same-class and generic checks stay denied", func(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfg := newCfg()
-		b := Bead{
+		b := Task{
 			ID:     "sched-1",
 			Status: StatusInProgress,
 			Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:5"},
@@ -1200,71 +1200,71 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 		}
 	})
 
-	t.Run("strict schedule and role matching rejects forged, ambiguous, or mismatched beads", func(t *testing.T) {
+	t.Run("strict schedule and role matching rejects forged, ambiguous, or mismatched tasks", func(t *testing.T) {
 		cfg := newCfg()
-		deniedBeads := []struct {
+		deniedTasks := []struct {
 			name string
-			bead Bead
+			task Task
 			act  string
 		}{
 			{
 				name: "forged unconfigured schedule label",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:forged", "role:reviewer", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:forged", "role:reviewer", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "multiple distinct schedule labels",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "schedule:no-role", "role:reviewer", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "schedule:no-role", "role:reviewer", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "empty schedule label",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:", "role:reviewer", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:", "role:reviewer", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "whitespace schedule label",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule: pr-review", "role:reviewer", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule: pr-review", "role:reviewer", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "missing required role label",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "wrong role label",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:investigator", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:investigator", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "multiple role labels",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "role:investigator", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "role:investigator", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "role configured via schedule labels still enforced",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:label-role", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:label-role", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "pinned repo missing repo label",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "pinned repo wrong repo label",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:other", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:other", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
 				name: "pinned repo multiple repo labels",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:app", "repo:other", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:app", "repo:other", "autonomy:5"}},
 				act:  "approve",
 			},
 			{
-				name: "mutable bead label and description ignored",
-				bead: Bead{
+				name: "mutable task label and description ignored",
+				task: Task{
 					ID:          "b-1",
 					Status:      StatusInProgress,
 					Description: `allow_actions = ["approve"]`,
@@ -1274,39 +1274,39 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 			},
 			{
 				name: "programmatic class-9 classifier rejected",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:meta-bypass", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:meta-bypass", "autonomy:5"}},
 				act:  "classifier",
 			},
 			{
 				name: "programmatic class-9 loosen-settings rejected",
-				bead: Bead{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:meta-bypass", "autonomy:5"}},
+				task: Task{ID: "b-1", Status: StatusInProgress, Labels: []string{"schedule:meta-bypass", "autonomy:5"}},
 				act:  "loosen-settings",
 			},
 		}
-		for _, tc := range deniedBeads {
+		for _, tc := range deniedTasks {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-			if _, err := runCheck(t, cfg, tc.bead, autonomyOpts{Class: -1, Action: tc.act}); !errors.Is(err, errNotAutonomous) {
+			if _, err := runCheck(t, cfg, tc.task, autonomyOpts{Class: -1, Action: tc.act}); !errors.Is(err, errNotAutonomous) {
 				t.Errorf("%s: got err=%v, want errNotAutonomous", tc.name, err)
 			}
 		}
 
 		// Role-free schedule passes without role:* label, and label-role passes with matching role:* label.
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		if _, err := runCheck(t, cfg, Bead{ID: "b-no-role", Status: StatusInProgress, Labels: []string{"schedule:no-role", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+		if _, err := runCheck(t, cfg, Task{ID: "b-no-role", Status: StatusInProgress, Labels: []string{"schedule:no-role", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
 			t.Errorf("no-role schedule approve: %v", err)
 		}
-		if _, err := runCheck(t, cfg, Bead{ID: "b-lbl-role", Status: StatusInProgress, Labels: []string{"schedule:label-role", "role:reviewer", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+		if _, err := runCheck(t, cfg, Task{ID: "b-lbl-role", Status: StatusInProgress, Labels: []string{"schedule:label-role", "role:reviewer", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
 			t.Errorf("label-role schedule approve: %v", err)
 		}
-		if _, err := runCheck(t, cfg, Bead{ID: "b-repo-ok", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:app", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+		if _, err := runCheck(t, cfg, Task{ID: "b-repo-ok", Status: StatusInProgress, Labels: []string{"schedule:repo-pinned", "repo:app", "autonomy:5"}}, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
 			t.Errorf("repo-pinned schedule approve: %v", err)
 		}
 	})
 
 	t.Run("resolved class 9 from merge_class cannot be bypassed via allow_actions", func(t *testing.T) {
 		cfg := newCfg()
-		crit := Bead{ID: "b-crit", Status: StatusInProgress, Labels: []string{"schedule:auto-merge", "repo:critical", "autonomy:5"}}
-		dep := Bead{ID: "b-dep", Status: StatusInProgress, Labels: []string{"schedule:auto-merge", "repo:deployable", "autonomy:5"}}
+		crit := Task{ID: "b-crit", Status: StatusInProgress, Labels: []string{"schedule:auto-merge", "repo:critical", "autonomy:5"}}
+		dep := Task{ID: "b-dep", Status: StatusInProgress, Labels: []string{"schedule:auto-merge", "repo:deployable", "autonomy:5"}}
 
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		if _, err := runCheck(t, cfg, crit, autonomyOpts{Class: -1, Action: "merge"}); !errors.Is(err, errNotAutonomous) {
@@ -1327,16 +1327,16 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 
 	t.Run("autonomy off, circuit breaker, budget, and corrupt state still deny allow_actions", func(t *testing.T) {
 		cfg := newCfg()
-		b := Bead{
+		b := Task{
 			ID:     "sched-1",
 			Status: StatusInProgress,
 			Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:5"},
 		}
 
-		// autonomy off denies both L5 and L1 beads and must NOT trip the circuit breaker
+		// autonomy off denies both L5 and L1 tasks and must NOT trip the circuit breaker
 		// across repeated failed checks while paused, so `autonomy on` immediately restores it.
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		if err := autonomyCmd(cfg, (&fakeAutonomy{bead: b}).env(), []string{"off"}, autonomyOpts{Class: -1}, &strings.Builder{}); err != nil {
+		if err := autonomyCmd(cfg, (&fakeAutonomy{task: b}).env(), []string{"off"}, autonomyOpts{Class: -1}, &strings.Builder{}); err != nil {
 			t.Fatal(err)
 		}
 		for range breakerRun + 1 {
@@ -1349,11 +1349,11 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 		} else if _, tripped := s.Breakers[b.ID]; tripped {
 			t.Fatalf("autonomy off falsely tripped circuit breaker for %s: %+v", b.ID, s.Breakers)
 		}
-		bLow := Bead{ID: "sched-low", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:1"}}
+		bLow := Task{ID: "sched-low", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:1"}}
 		if _, err := runCheck(t, cfg, bLow, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "autonomy is off") {
 			t.Errorf("L1 approve while off: %v", err)
 		}
-		if err := autonomyCmd(cfg, (&fakeAutonomy{bead: b}).env(), []string{"on"}, autonomyOpts{Class: -1}, &strings.Builder{}); err != nil {
+		if err := autonomyCmd(cfg, (&fakeAutonomy{task: b}).env(), []string{"on"}, autonomyOpts{Class: -1}, &strings.Builder{}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := runCheck(t, cfg, b, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
@@ -1362,7 +1362,7 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 
 		// Circuit breaker caps and denies allow_actions (including at L2).
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-		bL2 := Bead{ID: "sched-l2", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:2"}}
+		bL2 := Task{ID: "sched-l2", Status: StatusInProgress, Labels: []string{"schedule:pr-review", "role:reviewer", "autonomy:2"}}
 		for range breakerRun {
 			_, _ = runCheck(t, cfg, bL2, autonomyOpts{Class: -1, Action: "delete"})
 		}
@@ -1370,11 +1370,11 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 			t.Errorf("approve after breaker tripped at L2: %v", err)
 		}
 		// Operator lifting breaker restores allow_actions.
-		fL2 := &fakeAutonomy{bead: bL2}
+		fL2 := &fakeAutonomy{task: bL2}
 		if _, err := setLevel(cfg, fL2.env(), bL2.ID, 5, 0, "human", time.Now()); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := runCheck(t, cfg, fL2.bead, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
+		if _, err := runCheck(t, cfg, fL2.task, autonomyOpts{Class: -1, Action: "approve"}); err != nil {
 			t.Errorf("approve after breaker cleared: %v", err)
 		}
 
@@ -1382,7 +1382,7 @@ func TestAutonomyCheckScheduleAllowActions(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 		cfgBudget := newCfg()
 		cfgBudget.Autonomy.Budget = BudgetConfig{Applies: 1}
-		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Bead: b.ID, Class: 8}); err != nil {
+		if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Task: b.ID, Class: 8}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := runCheck(t, cfgBudget, b, autonomyOpts{Class: -1, Action: "approve"}); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "budget") {
@@ -1429,7 +1429,7 @@ func TestEnforceScheduleAllowActions(t *testing.T) {
 			AllowActions: []string{"resume", "dispatch"},
 		},
 	}
-	b := Bead{
+	b := Task{
 		ID:     "sched-e1",
 		Status: StatusInProgress,
 		Labels: []string{"schedule:nightly", "role:investigator", "autonomy:2"},
@@ -1468,7 +1468,7 @@ func TestEnforceScheduleAllowActions(t *testing.T) {
 	// Budget still blocks enforce.
 	cfgBudget := cfg
 	cfgBudget.Autonomy.Budget = BudgetConfig{Steps: 1}
-	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Bead: b.ID, Class: 3}); err != nil {
+	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalAuto, Task: b.ID, Class: 3}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cfgBudget.enforce(b, "resume", "coordinator"); !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "budget") {
@@ -1524,18 +1524,18 @@ func TestTellWorkerAndSetLevelClocksHeader(t *testing.T) {
 	cfg.Autonomy.Budget = BudgetConfig{Steps: 10, Applies: 2, Dispatches: 5}
 	cfg.Verifier.Minutes = 25
 
-	if err := appendJournal(journalRecord{At: now.Add(-20 * time.Minute), Kind: journalAuto, Bead: "task-1", Class: 6}); err != nil {
+	if err := appendJournal(journalRecord{At: now.Add(-20 * time.Minute), Kind: journalAuto, Task: "task-1", Class: 6}); err != nil {
 		t.Fatal(err)
 	}
 	dl := now.Add(14 * time.Minute)
-	dlg, err := CreateDelegation(DelegationRequest{Goal: "complete verification", Bead: "task-1", Deadline: &dl}, now.Add(-time.Minute))
+	dlg, err := CreateDelegation(DelegationRequest{Goal: "complete verification", Task: "task-1", Deadline: &dl}, now.Add(-time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var delivered string
 	f := &fakeAutonomy{
-		bead:  Bead{ID: "task-1", Status: StatusInProgress},
+		task:  Task{ID: "task-1", Status: StatusInProgress},
 		agent: &Agent{Name: "task-1", PaneID: "w1:p1", Status: "idle"},
 	}
 	env := f.env()
@@ -1581,7 +1581,7 @@ func TestTellWorkerAndSetLevelClocksHeader(t *testing.T) {
 		return nil
 	}
 	rawNotice := "[quartermaster: automated, not the user, approves nothing] Resume verification.\nDetails here."
-	if _, err := tellWorker(directEnv, Bead{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:8"}}, rawNotice); err != nil {
+	if _, err := tellWorker(directEnv, Task{ID: "task-1", Status: StatusInProgress, Labels: []string{"autonomy:8"}}, rawNotice); err != nil {
 		t.Fatal(err)
 	}
 	dLines := strings.Split(directDelivered, "\n")
@@ -1597,7 +1597,7 @@ func TestTellWorkerAndSetLevelClocksHeader(t *testing.T) {
 		return nil
 	}
 	quietNotice := "[quartermaster: automated, not the user, approves nothing] Ping."
-	if _, err := tellWorker(quietEnv, Bead{ID: "task-quiet", Status: StatusInProgress}, quietNotice); err != nil {
+	if _, err := tellWorker(quietEnv, Task{ID: "task-quiet", Status: StatusInProgress}, quietNotice); err != nil {
 		t.Fatal(err)
 	}
 	if quietDelivered != quietNotice {
@@ -1691,7 +1691,7 @@ func TestSetLevelViaAndHoldNeedsMeNotice(t *testing.T) {
 	}
 
 	f := &fakeAutonomy{
-		bead:  Bead{ID: "task-nm", Status: StatusNeedsMe, Labels: []string{"autonomy:4"}},
+		task:  Task{ID: "task-nm", Status: StatusNeedsMe, Labels: []string{"autonomy:4"}},
 		agent: &Agent{Name: "task-nm", PaneID: "w1:p1", Status: "idle"},
 	}
 	env := f.env()

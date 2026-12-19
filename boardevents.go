@@ -16,7 +16,7 @@ type eventRow struct {
 	source    string // "inbox", "notify", "auto"
 	at        time.Time
 	kind      string
-	bead      string
+	task      string
 	class     int // -1 when none
 	seq       uint64
 	inboxFile string
@@ -71,7 +71,7 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 			source:    "inbox",
 			at:        it.At,
 			kind:      kind,
-			bead:      it.Bead,
+			task:      it.Task,
 			class:     -1,
 			inboxFile: it.File,
 			summary:   oneLine(it.Summary),
@@ -90,11 +90,11 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 		if at.IsZero() {
 			at, _ = time.Parse(time.RFC3339, ev.At)
 		}
-		bead := ""
+		task := ""
 		class := -1
 		for _, it := range ev.Items {
-			if bead == "" && it.Bead != "" {
-				bead = it.Bead
+			if task == "" && it.Task != "" {
+				task = it.Task
 			}
 			if class < 0 && it.Class != nil {
 				class = *it.Class
@@ -108,7 +108,7 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 			source:  "notify",
 			at:      at,
 			kind:    ev.Event,
-			bead:    bead,
+			task:    task,
 			class:   class,
 			seq:     ev.Seq,
 			summary: oneLine(summary),
@@ -126,7 +126,7 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 			source:  "auto",
 			at:      r.At,
 			kind:    "AUTO",
-			bead:    r.Bead,
+			task:    r.Task,
 			class:   r.Class,
 			summary: summary,
 		})
@@ -153,10 +153,10 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 func (m *board) rebuildEvents() {
 	var prevFile string
 	var prevSeq uint64
-	var prevBead string
+	var prevTask string
 	var prevKind string
 	if r := m.evSel(); r != nil {
-		prevFile, prevSeq, prevBead, prevKind = r.inboxFile, r.seq, r.bead, r.kind
+		prevFile, prevSeq, prevTask, prevKind = r.inboxFile, r.seq, r.task, r.kind
 	}
 	m.evRows = buildEventRows(m.data.Inbox, m.feed, m.autoRecs)
 	m.evCur = -1
@@ -172,7 +172,7 @@ func (m *board) rebuildEvents() {
 			m.evCur = i
 			break
 		}
-		if prevFile == "" && prevSeq == 0 && prevBead != "" && r.bead == prevBead && r.kind == prevKind {
+		if prevFile == "" && prevSeq == 0 && prevTask != "" && r.task == prevTask && r.kind == prevKind {
 			m.evCur = i
 			break
 		}
@@ -255,12 +255,12 @@ func (m *board) eventsKey(k string) []cmd {
 		if r == nil {
 			return nil
 		}
-		if r.bead == "" {
-			m.status = "event has no bead id"
+		if r.task == "" {
+			m.status = "event has no task id"
 			return nil
 		}
 		m.view = viewList
-		m.jump(r.bead)
+		m.jump(r.task)
 	case "i":
 		r := m.evSel()
 		if r == nil {
@@ -320,20 +320,20 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 	}
 
 	now := m.now()
-	beadW := 6
+	taskW := 6
 	kindW := 8
 	for _, r := range m.evRows {
 		if r.header != "" {
 			continue
 		}
-		if n := len([]rune(r.bead)); n > beadW {
-			beadW = n
+		if n := len([]rune(r.task)); n > taskW {
+			taskW = n
 		}
 		if n := len([]rune(r.kind)); n > kindW {
 			kindW = n
 		}
 	}
-	beadW = min(beadW, 18)
+	taskW = min(taskW, 18)
 	kindW = min(kindW, 16)
 
 	var out []string
@@ -348,9 +348,9 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 			continue
 		}
 		when := fmt.Sprintf("%3s", age(r.at, now))
-		bead := r.bead
-		if bead == "" {
-			bead = "-"
+		task := r.task
+		if task == "" {
+			task = "-"
 		}
 		tag := ""
 		if r.class >= 0 {
@@ -360,12 +360,12 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 			tag = fmt.Sprintf(" #%d%s", r.seq, tag)
 		}
 		summary := r.summary + tag
-		// Fixed width: marker(2) + age(3) + " " + kind(kindW) + " " + bead(beadW) + " "
-		fixed := 2 + 3 + 1 + kindW + 1 + beadW + 1
+		// Fixed width: marker(2) + age(3) + " " + kind(kindW) + " " + task(taskW) + " "
+		fixed := 2 + 3 + 1 + kindW + 1 + taskW + 1
 		sumW := max(0, w-fixed)
 		m.hits.recordRow(rowOffset+len(out), i)
 		if i == m.evCur {
-			line := "▌ " + when + " " + fit(r.kind, kindW) + " " + fit(bead, beadW)
+			line := "▌ " + when + " " + fit(r.kind, kindW) + " " + fit(task, taskW)
 			if sumW > 0 {
 				line += " " + rpcViewFit(summary, sumW)
 			}
@@ -373,7 +373,7 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 			continue
 		}
 		kColor := eventKindColor(r.kind)
-		line := "  " + ansiDim + when + ansiReset + " " + kColor + fit(r.kind, kindW) + ansiReset + " " + fit(bead, beadW)
+		line := "  " + ansiDim + when + ansiReset + " " + kColor + fit(r.kind, kindW) + ansiReset + " " + fit(task, taskW)
 		if sumW > 0 {
 			line += " " + rpcViewFit(summary, sumW)
 		}

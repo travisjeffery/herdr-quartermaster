@@ -246,7 +246,7 @@ func TestFocusWorkerSession(t *testing.T) {
 
 	t.Run("running headless asks for a pane when it stops", func(t *testing.T) {
 		writeWorkerSession(t, workerSession{Task: "fw-run", Name: "fw-run", Mode: herdrWorkersHeadless, Kind: "claude", Cwd: wt, PID: os.Getpid(), PIDStart: processStartTime(os.Getpid())})
-		msg, err := focusBead(cfg, newHerdr(), "fw-run", "", "")
+		msg, err := focusTask(cfg, newHerdr(), "fw-run", "", "")
 		if err != nil || !strings.Contains(msg, "running headless") || !strings.Contains(msg, "a pane opens when it stops") {
 			t.Fatalf("focus = %q, %v", msg, err)
 		}
@@ -258,7 +258,7 @@ func TestFocusWorkerSession(t *testing.T) {
 	t.Run("stopped session resumes in a new workers workspace", func(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		writeWorkerSession(t, workerSession{Task: "fw-stop", Name: "fw-stop", Mode: herdrWorkersHeadless, Kind: "claude", Cwd: wt, SessionID: "sess-1", Args: []string{"--model", "opus"}})
-		msg, err := focusBead(cfg, newHerdr(), "fw-stop", "", "")
+		msg, err := focusTask(cfg, newHerdr(), "fw-stop", "", "")
 		if err != nil || !strings.Contains(msg, "resumed fw-stop's session sess-1 in w5:p1") {
 			t.Fatalf("focus = %q, %v", msg, err)
 		}
@@ -277,7 +277,7 @@ func TestFocusWorkerSession(t *testing.T) {
 		_ = os.Remove(filepath.Join(dir, "herdr.log"))
 		t.Setenv("FAKE_WORKSPACES", `[{"workspace_id":"w5","label":"quartermaster workers"}]`)
 		writeWorkerSession(t, workerSession{Task: "fw-tab", Name: "fw-tab", Mode: herdrWorkersHeadless, Kind: "claude", Cwd: wt, SessionID: "sess-2"})
-		if _, err := focusBead(cfg, newHerdr(), "fw-tab", "", ""); err != nil {
+		if _, err := focusTask(cfg, newHerdr(), "fw-tab", "", ""); err != nil {
 			t.Fatal(err)
 		}
 		if !hasLine(logLines(t, dir, "herdr"), "tab create --workspace w5 --cwd "+wt) {

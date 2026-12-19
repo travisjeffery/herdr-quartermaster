@@ -196,7 +196,7 @@ func TestTapURLsUseMagicDNSNameWithIPFallback(t *testing.T) {
 				t.Errorf("%d links on %s for %d options:\n%s", got, tc.wantBase, len(p.Options), out)
 			}
 			tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0)}
-			if suffix := tk.tapEventSuffix(Thread{Bead: Bead{ID: "backend-ab12"}, Prompt: &p}); strings.Count(suffix, tc.wantBase+"/tap/") != len(p.Options) {
+			if suffix := tk.tapEventSuffix(Thread{Task: Task{ID: "backend-ab12"}, Prompt: &p}); strings.Count(suffix, tc.wantBase+"/tap/") != len(p.Options) {
 				t.Errorf("event suffix = %q, want links on %s", suffix, tc.wantBase)
 			}
 		})
@@ -276,7 +276,7 @@ func TestTapTokenRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := parseTapToken(secret, tok, now)
-	if err != nil || got.Bead != "backend-ab12" || got.Hash != "abcd1234" || got.Choice != "2" || got.Nonce != minted.Nonce {
+	if err != nil || got.Task != "backend-ab12" || got.Hash != "abcd1234" || got.Choice != "2" || got.Nonce != minted.Nonce {
 		t.Fatalf("claims = %+v, err %v", got, err)
 	}
 	if _, err := parseTapToken(secret, tok, now.Add(tapTTL+time.Second)); !errors.Is(err, errTapExpired) {
@@ -380,7 +380,7 @@ func TestTapStalePromptRefused(t *testing.T) {
 			}
 			var refused []journalRecord
 			for _, r := range recs {
-				if r.Kind == journalTap && strings.HasPrefix(r.Text, "TAP REFUSED:") && r.Bead == "backend-ab12" {
+				if r.Kind == journalTap && strings.HasPrefix(r.Text, "TAP REFUSED:") && r.Task == "backend-ab12" {
 					refused = append(refused, r)
 				}
 			}
@@ -512,7 +512,7 @@ func TestTapLinksAndEventSuffix(t *testing.T) {
 	for _, line := range strings.Split(out, "\n") {
 		if i := strings.Index(line, "/tap/"); i >= 0 {
 			c, err := parseTapToken(secret, strings.TrimSpace(line[i+5:]), time.Now())
-			if err != nil || c.Bead != "backend-ab12" || c.Hash != p.Hash {
+			if err != nil || c.Task != "backend-ab12" || c.Hash != p.Hash {
 				t.Errorf("link in %q: claims %+v, err %v", line, c, err)
 			}
 		}
@@ -522,7 +522,7 @@ func TestTapLinksAndEventSuffix(t *testing.T) {
 	// nothing when taps are off or the prompt could not be parsed, which is
 	// where muse workers stand today.
 	tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0)}
-	th := Thread{Bead: Bead{ID: "backend-ab12"}, Prompt: &p}
+	th := Thread{Task: Task{ID: "backend-ab12"}, Prompt: &p}
 	suffix := tk.tapEventSuffix(th)
 	if strings.Count(suffix, "/tap/") != len(p.Options) || !strings.Contains(suffix, "tap to answer as human") {
 		t.Errorf("event suffix = %q", suffix)
@@ -761,7 +761,7 @@ func TestV2AuthB_FC2SelfHostExcludedBothV1AndLegacyTap(t *testing.T) {
 			}
 
 			if len(f.sent) != 0 || len(f.notes) != 0 {
-				t.Fatalf("self-host request mutated worker/bead state: sent=%v notes=%v", f.sent, f.notes)
+				t.Fatalf("self-host request mutated worker/task state: sent=%v notes=%v", f.sent, f.notes)
 			}
 			recs, err := readJournal(time.Time{})
 			if err != nil {

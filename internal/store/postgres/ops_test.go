@@ -156,8 +156,8 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 
 	// Inbox write, list, archive; ids keep the legacy shape and nanoseconds.
 	at := now.Add(123 * time.Nanosecond)
-	inboxID, err := o.WriteInboxEvent(ctx, store.InboxEvent{Bead: "task-1", Kind: "needs_you", Summary: "check", At: at,
-		Clears: &store.InboxCondition{Kind: "needs_you", Bead: "task-1"}})
+	inboxID, err := o.WriteInboxEvent(ctx, store.InboxEvent{Task: "task-1", Kind: "needs_you", Summary: "check", At: at,
+		Clears: &store.InboxCondition{Kind: "needs_you", Task: "task-1"}})
 	if err != nil || inboxID == "" || !strings.HasSuffix(inboxID, "-task-1-needs_you.json") {
 		t.Fatalf("WriteInboxEvent: %q err=%v", inboxID, err)
 	}
@@ -179,11 +179,11 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}
 
 	// Desk monotonic cursor, events, archive, escalations.
-	de1, id1, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Bead: "task-1", At: now})
+	de1, id1, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Task: "task-1", At: now})
 	if err != nil || id1 == "" {
 		t.Fatalf("WriteDeskEvent 1: %v", err)
 	}
-	de2, id2, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Bead: "task-1", At: now.Add(-time.Hour)})
+	de2, id2, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Task: "task-1", At: now.Add(-time.Hour)})
 	if err != nil || !de2.At.After(de1.At) || id2 == id1 {
 		t.Fatalf("WriteDeskEvent monotonic cursor failed: de1=%v de2=%v err=%v", de1.At, de2.At, err)
 	}
@@ -206,7 +206,7 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if err := o.SaveDeskCursor(ctx, store.DeskCursor{Last: 1}); err != nil {
 		t.Fatalf("SaveDeskCursor rewind 2: %v", err)
 	}
-	de4, id4, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Bead: "task-1", At: now})
+	de4, id4, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Task: "task-1", At: now})
 	if err != nil || !de4.At.After(de3.At) || id4 == id3 {
 		t.Fatalf("WriteDeskEvent with non-numeric/out-of-range prefix rows: %v %q err=%v", de4.At, id4, err)
 	}
@@ -382,16 +382,16 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 
 	// Journal: real task IDs, non-task subjects (Layer 2 and refused tap targets),
 	// and empty subjects all persist and round-trip verbatim.
-	if err := o.AppendJournal(ctx, store.JournalRecord{At: now.Add(-time.Hour), Kind: "check", Bead: "task-1", Class: 2, Text: "old"}); err != nil {
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now.Add(-time.Hour), Kind: "check", Task: "task-1", Class: 2, Text: "old"}); err != nil {
 		t.Fatalf("AppendJournal old: %v", err)
 	}
-	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "check", Bead: "task-1", Class: 2, Pass: true, Text: "ok", Action: "merge", Amount: "10"}); err != nil {
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "check", Task: "task-1", Class: 2, Pass: true, Text: "ok", Action: "merge", Amount: "10"}); err != nil {
 		t.Fatalf("AppendJournal: %v", err)
 	}
-	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "prompt", Bead: "quartermaster-exec", Class: -1, Text: "layer2 answered"}); err != nil {
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "prompt", Task: "quartermaster-exec", Class: -1, Text: "layer2 answered"}); err != nil {
 		t.Fatalf("AppendJournal non-task subject: %v", err)
 	}
-	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "tap", Bead: "unknown-refused-target", Class: -1, Text: "TAP REFUSED: expired"}); err != nil {
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "tap", Task: "unknown-refused-target", Class: -1, Text: "TAP REFUSED: expired"}); err != nil {
 		t.Fatalf("AppendJournal refused tap target: %v", err)
 	}
 	if err := o.AppendJournal(ctx, store.JournalRecord{Kind: "fleet"}); err != nil {
@@ -399,7 +399,7 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}
 	if jrecs, err := o.ReadJournal(ctx, now.Add(-time.Second)); err != nil || len(jrecs) != 4 ||
 		!jrecs[0].Pass || jrecs[0].Amount != "10" ||
-		jrecs[1].Bead != "quartermaster-exec" || jrecs[2].Bead != "unknown-refused-target" || jrecs[3].Bead != "" {
+		jrecs[1].Task != "quartermaster-exec" || jrecs[2].Task != "unknown-refused-target" || jrecs[3].Task != "" {
 		t.Fatalf("ReadJournal: %+v err=%v", jrecs, err)
 	}
 	if jrecs, err := o.ReadJournal(ctx, time.Time{}); err != nil || len(jrecs) != 5 || jrecs[0].Text != "old" {
@@ -411,7 +411,7 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 
 	// Cards and milestones.
 	cls := 4
-	card := store.QuestionCard{Bead: "task-1", Hash: "h1", Question: "Proceed?", Class: 3, CreatedAt: now,
+	card := store.QuestionCard{Task: "task-1", Hash: "h1", Question: "Proceed?", Class: 3, CreatedAt: now,
 		Options: []store.CardOption{{Number: 1, Label: "yes", Class: &cls}}, Recommendation: &store.CardRecommendation{Option: 1}}
 	if err := o.SaveQuestionCard(ctx, card); err != nil {
 		t.Fatalf("SaveQuestionCard: %v", err)
@@ -429,11 +429,11 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if _, ok, err := o.GetQuestionCard(ctx, "task-1"); err != nil || ok {
 		t.Fatalf("GetQuestionCard after clear: ok=%v err=%v", ok, err)
 	}
-	if err := o.AppendMilestone(ctx, store.MilestoneRecord{Bead: "task-1", Phase: "pr_opened", Status: "done", Summary: "opened", At: now,
+	if err := o.AppendMilestone(ctx, store.MilestoneRecord{Task: "task-1", Phase: "pr_opened", Status: "done", Summary: "opened", At: now,
 		Evidence: &store.MilestoneEvidence{PRURL: "https://example.com/pr/1"}}); err != nil {
 		t.Fatalf("AppendMilestone: %v", err)
 	}
-	if err := o.AppendMilestone(ctx, store.MilestoneRecord{Bead: "task-1", Summary: "no phase"}); err != nil {
+	if err := o.AppendMilestone(ctx, store.MilestoneRecord{Task: "task-1", Summary: "no phase"}); err != nil {
 		t.Fatalf("AppendMilestone no phase: %v", err)
 	}
 	if ms, err := o.ListMilestones(ctx, "task-1"); err != nil || len(ms) != 1 || ms[0].Evidence == nil || ms[0].Version != 1 || !ms[0].At.Equal(now) {
@@ -441,13 +441,13 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}
 
 	// Messages.
-	if err := o.SaveMessage(ctx, store.WorkerMessage{ID: "msg-1", To: store.WorkerMessageTo{Bead: "task-1"}, Urgency: "next_turn", Text: "hi", State: "queued", CreatedAt: now}); err != nil {
+	if err := o.SaveMessage(ctx, store.WorkerMessage{ID: "msg-1", To: store.WorkerMessageTo{Task: "task-1"}, Urgency: "next_turn", Text: "hi", State: "queued", CreatedAt: now}); err != nil {
 		t.Fatalf("SaveMessage: %v", err)
 	}
-	if err := o.SaveMessage(ctx, store.WorkerMessage{ID: "msg-2", To: store.WorkerMessageTo{Bead: "unknown-task"}, Text: "later", State: "queued", CreatedAt: now.Add(time.Second)}); err != nil {
+	if err := o.SaveMessage(ctx, store.WorkerMessage{ID: "msg-2", To: store.WorkerMessageTo{Task: "unknown-task"}, Text: "later", State: "queued", CreatedAt: now.Add(time.Second)}); err != nil {
 		t.Fatalf("SaveMessage unknown task: %v", err)
 	}
-	if m, ok, err := o.GetMessage(ctx, "msg-2"); err != nil || !ok || m.To.Bead != "unknown-task" || m.V != store.ProtocolVersion {
+	if m, ok, err := o.GetMessage(ctx, "msg-2"); err != nil || !ok || m.To.Task != "unknown-task" || m.V != store.ProtocolVersion {
 		t.Fatalf("GetMessage: %+v ok=%v err=%v", m, ok, err)
 	}
 	if ms, err := o.ListMessages(ctx); err != nil || len(ms) != 2 || ms[0].ID != "msg-2" {
@@ -464,12 +464,12 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}
 
 	// Signals.
-	sig1, err := o.AppendSignal(ctx, store.SignalRecord{ID: "sg-1", Bead: "task-1", Name: "deploy", Value: "ready", Source: "observed", At: now,
+	sig1, err := o.AppendSignal(ctx, store.SignalRecord{ID: "sg-1", Task: "task-1", Name: "deploy", Value: "ready", Source: "observed", At: now,
 		Evidence: []store.SignalEvidence{{Kind: "run", URL: "https://example.com/run/1"}}})
 	if err != nil || sig1.Seq != 1 || sig1.V != store.ProtocolVersion {
 		t.Fatalf("AppendSignal 1: %+v err=%v", sig1, err)
 	}
-	sig2, err := o.AppendSignal(ctx, store.SignalRecord{ID: "sg-2", Bead: "task-1", Name: "deploy", Value: "done", Source: "observed",
+	sig2, err := o.AppendSignal(ctx, store.SignalRecord{ID: "sg-2", Task: "task-1", Name: "deploy", Value: "done", Source: "observed",
 		By: &store.Actor{Kind: "worker", Name: "w1"}})
 	if err != nil || sig2.Seq != 2 || !sig2.At.Equal(now) {
 		t.Fatalf("AppendSignal 2: %+v err=%v", sig2, err)
@@ -499,7 +499,7 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if l, err := o.GetLease(ctx, "deploy:svc-a"); err != nil || l != nil {
 		t.Fatalf("GetLease before save: %+v err=%v", l, err)
 	}
-	if err := o.SaveLease(ctx, store.ResourceLease{ID: "ls-1", Resource: "deploy:svc-a", Holder: store.LeaseHolder{Bead: "task-1"}, Fencing: f2, State: "held", AcquiredAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+	if err := o.SaveLease(ctx, store.ResourceLease{ID: "ls-1", Resource: "deploy:svc-a", Holder: store.LeaseHolder{Task: "task-1"}, Fencing: f2, State: "held", AcquiredAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
 		t.Fatalf("SaveLease: %v", err)
 	}
 	if l, err := o.GetLease(ctx, "deploy:svc-a"); err != nil || l == nil || l.Fencing != 2 || l.V != store.ProtocolVersion {
@@ -520,9 +520,9 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 
 	// Watches (order preserved by creation time), timers.
 	ws := []store.Watch{
-		{ID: "w-2", Bead: "task-1", Kind: "signal", Status: "active", CreatedAt: now.Add(time.Second), NextCheck: now,
-			Params: store.WatchParams{Signal: &store.SignalWatchParams{Bead: "task-1", Name: "deploy"}}},
-		{ID: "w-1", Bead: "ghost", Kind: "http", Status: "active", CreatedAt: now, NextCheck: now},
+		{ID: "w-2", Task: "task-1", Kind: "signal", Status: "active", CreatedAt: now.Add(time.Second), NextCheck: now,
+			Params: store.WatchParams{Signal: &store.SignalWatchParams{Task: "task-1", Name: "deploy"}}},
+		{ID: "w-1", Task: "ghost", Kind: "http", Status: "active", CreatedAt: now, NextCheck: now},
 	}
 	if err := o.WithWatchesLock(ctx, func() error { return o.SaveWatches(ctx, ws) }); err != nil {
 		t.Fatalf("SaveWatches: %v", err)
@@ -544,10 +544,10 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}
 	fired := now.Add(2 * time.Minute)
 	if err := o.WithTimersLock(ctx, func() error {
-		if err := o.SaveTimer(ctx, store.Timer{ID: "tm-2", Bead: "task-1", DueAt: now.Add(2 * time.Minute), CreatedAt: now, Status: "fired", FiredAt: &fired}); err != nil {
+		if err := o.SaveTimer(ctx, store.Timer{ID: "tm-2", Task: "task-1", DueAt: now.Add(2 * time.Minute), CreatedAt: now, Status: "fired", FiredAt: &fired}); err != nil {
 			return err
 		}
-		return o.SaveTimer(ctx, store.Timer{ID: "tm-1", Bead: "task-1", DueAt: now.Add(time.Minute), CreatedAt: now, Status: "pending", CreatedBy: "coord"})
+		return o.SaveTimer(ctx, store.Timer{ID: "tm-1", Task: "task-1", DueAt: now.Add(time.Minute), CreatedAt: now, Status: "pending", CreatedBy: "coord"})
 	}); err != nil {
 		t.Fatalf("SaveTimer: %v", err)
 	}
@@ -563,8 +563,8 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 
 	// Schedules, snoozes, source health.
 	if err := o.WithScheduleLock(ctx, func(st *store.ScheduleState) (bool, error) {
-		st.Schedules["nightly"] = store.ScheduleStateEntry{LastOutcome: "created", LastBeadID: "task-1", LastFiredAt: now}
-		st.Schedules["weekly"] = store.ScheduleStateEntry{LastOutcome: "created", LastBeadID: "not-a-task"}
+		st.Schedules["nightly"] = store.ScheduleStateEntry{LastOutcome: "created", LastTaskID: "task-1", LastFiredAt: now}
+		st.Schedules["weekly"] = store.ScheduleStateEntry{LastOutcome: "created", LastTaskID: "not-a-task"}
 		return true, nil
 	}); err != nil {
 		t.Fatalf("WithScheduleLock: %v", err)
@@ -576,29 +576,29 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}); !errors.Is(err, failErr) {
 		t.Fatalf("WithScheduleLock dirty failure = %v", err)
 	}
-	if sst, err := o.LoadScheduleState(ctx); err != nil || len(sst.Schedules) != 1 || sst.Schedules["nightly"].LastBeadID != "task-1" {
+	if sst, err := o.LoadScheduleState(ctx); err != nil || len(sst.Schedules) != 1 || sst.Schedules["nightly"].LastTaskID != "task-1" {
 		t.Fatalf("LoadScheduleState: %+v err=%v", sst, err)
 	}
 	if err := o.MutateSnoozeState(ctx, now, func(st *store.SnoozeState) error {
-		st.Beads["task-1"] = store.SnoozeEntry{Until: now.Add(time.Hour), CreatedAt: now, Asked: "a1"}
-		st.Beads["task-2"] = store.SnoozeEntry{Until: now.Add(time.Minute), CreatedAt: now, BeadUpdated: now}
+		st.Tasks["task-1"] = store.SnoozeEntry{Until: now.Add(time.Hour), CreatedAt: now, Asked: "a1"}
+		st.Tasks["task-2"] = store.SnoozeEntry{Until: now.Add(time.Minute), CreatedAt: now, TaskUpdated: now}
 		return nil
 	}); err != nil {
 		t.Fatalf("MutateSnoozeState: %v", err)
 	}
 	if err := o.MutateSnoozeState(ctx, now.Add(2*time.Minute), func(st *store.SnoozeState) error {
-		if _, ok := st.Beads["task-2"]; ok {
+		if _, ok := st.Tasks["task-2"]; ok {
 			return errors.New("expired snooze not pruned")
 		}
 		return nil
 	}); err != nil {
 		t.Fatalf("MutateSnoozeState prune: %v", err)
 	}
-	if sn, err := o.LoadSnoozeState(ctx); err != nil || len(sn.Beads) != 1 || sn.Beads["task-1"].Asked != "a1" || !sn.Beads["task-1"].BeadUpdated.IsZero() {
+	if sn, err := o.LoadSnoozeState(ctx); err != nil || len(sn.Tasks) != 1 || sn.Tasks["task-1"].Asked != "a1" || !sn.Tasks["task-1"].TaskUpdated.IsZero() {
 		t.Fatalf("LoadSnoozeState: %+v err=%v", sn, err)
 	}
 	if err := o.MutateSnoozeState(ctx, now, func(st *store.SnoozeState) error {
-		st.Beads["no-such-task"] = store.SnoozeEntry{Until: now.Add(time.Hour)}
+		st.Tasks["no-such-task"] = store.SnoozeEntry{Until: now.Add(time.Hour)}
 		return nil
 	}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("MutateSnoozeState unknown task = %v, want ErrTaskNotFound", err)
@@ -622,7 +622,7 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if err := o.SaveSnoozeState(ctx, store.SnoozeState{}); err != nil {
 		t.Fatalf("SaveSnoozeState empty: %v", err)
 	}
-	if sn, err := o.LoadSnoozeState(ctx); err != nil || len(sn.Beads) != 0 {
+	if sn, err := o.LoadSnoozeState(ctx); err != nil || len(sn.Tasks) != 0 {
 		t.Fatalf("LoadSnoozeState empty: %+v err=%v", sn, err)
 	}
 	if err := o.SaveSourceHealth(ctx, store.SourceHealthState{}); err != nil {
@@ -633,7 +633,7 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	}
 
 	// Plans.
-	plan := store.ExecutionPlan{Bead: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge", Args: map[string]string{"pr": "1"}}}}
+	plan := store.ExecutionPlan{Task: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge", Args: map[string]string{"pr": "1"}}}}
 	planDigest, err := plan.Digest()
 	if err != nil {
 		t.Fatalf("plan.Digest: %v", err)
@@ -692,10 +692,10 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if _, ok, err := o.LoadDigestState(ctx); err != nil || ok {
 		t.Fatalf("LoadDigestState empty: ok=%v err=%v", ok, err)
 	}
-	if err := o.SaveDigestState(ctx, store.DigestState{At: now, Beads: map[string]int{"task-1": 1}, PRs: map[string]store.DigestPR{}}); err != nil {
+	if err := o.SaveDigestState(ctx, store.DigestState{At: now, Tasks: map[string]int{"task-1": 1}, PRs: map[string]store.DigestPR{}}); err != nil {
 		t.Fatalf("SaveDigestState: %v", err)
 	}
-	if d, ok, err := o.LoadDigestState(ctx); err != nil || !ok || d.Beads["task-1"] != 1 || !d.At.Equal(now) {
+	if d, ok, err := o.LoadDigestState(ctx); err != nil || !ok || d.Tasks["task-1"] != 1 || !d.At.Equal(now) {
 		t.Fatalf("LoadDigestState: %+v ok=%v err=%v", d, ok, err)
 	}
 	if err := o.SaveLayer2Decision(ctx, store.Layer2Decision{Hash: "0123abcd", Dialog: store.Layer2Dialog{Method: "confirm", Title: "Run?"}, RaisedAt: now, LastRaisedAt: now, Raised: 1}); err != nil {
@@ -726,43 +726,43 @@ func opxTestOpsStoreTaskReferencesAndValidation(t *testing.T, e *opxEnv) {
 	o := e.ops
 
 	// Columns that are the only copy of a task reference require the task.
-	if _, err := o.WriteInboxEvent(ctx, store.InboxEvent{Bead: "no-such-task", Kind: "needs_you", At: now}); !errors.Is(err, store.ErrTaskNotFound) {
+	if _, err := o.WriteInboxEvent(ctx, store.InboxEvent{Task: "no-such-task", Kind: "needs_you", At: now}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("WriteInboxEvent unknown task = %v, want ErrTaskNotFound", err)
 	}
-	if err := o.SaveTimer(ctx, store.Timer{ID: "tm-x", Bead: "no-such-task", DueAt: now}); !errors.Is(err, store.ErrTaskNotFound) {
+	if err := o.SaveTimer(ctx, store.Timer{ID: "tm-x", Task: "no-such-task", DueAt: now}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("SaveTimer unknown task = %v, want ErrTaskNotFound", err)
 	}
-	if _, err := o.AppendSignal(ctx, store.SignalRecord{Bead: "no-such-task", Name: "x", Value: "v"}); !errors.Is(err, store.ErrTaskNotFound) {
+	if _, err := o.AppendSignal(ctx, store.SignalRecord{Task: "no-such-task", Name: "x", Value: "v"}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("AppendSignal unknown task = %v, want ErrTaskNotFound", err)
 	}
-	if err := o.SaveQuestionCard(ctx, store.QuestionCard{Bead: "no-such-task", Hash: "h", Question: "q"}); !errors.Is(err, store.ErrTaskNotFound) {
+	if err := o.SaveQuestionCard(ctx, store.QuestionCard{Task: "no-such-task", Hash: "h", Question: "q"}); !errors.Is(err, store.ErrTaskNotFound) {
 		t.Fatalf("SaveQuestionCard unknown task = %v, want ErrTaskNotFound", err)
 	}
 	// The append-only audit journal accepts and preserves non-task subjects
 	// (such as "quartermaster-exec" and refused tap targets) verbatim.
-	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "prompt", Bead: "quartermaster-exec", Class: -1, Text: "answered"}); err != nil {
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "prompt", Task: "quartermaster-exec", Class: -1, Text: "answered"}); err != nil {
 		t.Fatalf("AppendJournal quartermaster-exec: %v", err)
 	}
-	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "tap", Bead: "no-such-task", Class: -1, Text: "refused"}); err != nil {
+	if err := o.AppendJournal(ctx, store.JournalRecord{At: now, Kind: "tap", Task: "no-such-task", Class: -1, Text: "refused"}); err != nil {
 		t.Fatalf("AppendJournal unknown task refusal: %v", err)
 	}
-	if jrecs, err := o.ReadJournal(ctx, now); err != nil || len(jrecs) != 2 || jrecs[0].Bead != "quartermaster-exec" || jrecs[1].Bead != "no-such-task" {
+	if jrecs, err := o.ReadJournal(ctx, now); err != nil || len(jrecs) != 2 || jrecs[0].Task != "quartermaster-exec" || jrecs[1].Task != "no-such-task" {
 		t.Fatalf("ReadJournal non-task subjects: %+v err=%v", jrecs, err)
 	}
 	// Columns that only index a lossless JSON copy accept unknown tasks.
-	if _, _, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Bead: "no-such-task", At: now}); err != nil {
+	if _, _, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Task: "no-such-task", At: now}); err != nil {
 		t.Fatalf("WriteDeskEvent unknown task: %v", err)
 	}
-	if err := o.SaveLease(ctx, store.ResourceLease{ID: "ls-x", Resource: "r", Holder: store.LeaseHolder{Bead: "no-such-task"}}); err != nil {
+	if err := o.SaveLease(ctx, store.ResourceLease{ID: "ls-x", Resource: "r", Holder: store.LeaseHolder{Task: "no-such-task"}}); err != nil {
 		t.Fatalf("SaveLease unknown holder: %v", err)
 	}
 
 	// Identifier and path guards.
-	if _, err := o.WriteInboxEvent(ctx, store.InboxEvent{Bead: "task-1", Kind: "../escape"}); !errors.Is(err, store.ErrInvalidInput) {
+	if _, err := o.WriteInboxEvent(ctx, store.InboxEvent{Task: "task-1", Kind: "../escape"}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("WriteInboxEvent kind traversal = %v, want ErrInvalidInput", err)
 	}
-	if _, err := o.WriteInboxEvent(ctx, store.InboxEvent{Bead: "../escape", Kind: "needs_you"}); !errors.Is(err, store.ErrInvalidInput) {
-		t.Fatalf("WriteInboxEvent bead traversal = %v, want ErrInvalidInput", err)
+	if _, err := o.WriteInboxEvent(ctx, store.InboxEvent{Task: "../escape", Kind: "needs_you"}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("WriteInboxEvent task traversal = %v, want ErrInvalidInput", err)
 	}
 	if err := o.QueueOutbox(ctx, store.OutboxMessage{Host: "../escape", Agent: "a"}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("QueueOutbox host traversal = %v, want ErrInvalidInput", err)
@@ -779,10 +779,10 @@ func opxTestOpsStoreTaskReferencesAndValidation(t *testing.T, e *opxEnv) {
 	if _, err := o.ListMilestones(ctx, "../evil"); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("ListMilestones invalid task = %v, want ErrInvalidInput", err)
 	}
-	if err := o.SaveQuestionCard(ctx, store.QuestionCard{Version: 2, Bead: "task-1"}); !errors.Is(err, store.ErrInvalidInput) {
+	if err := o.SaveQuestionCard(ctx, store.QuestionCard{Version: 2, Task: "task-1"}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("SaveQuestionCard version 2 = %v, want ErrInvalidInput", err)
 	}
-	if err := o.SaveQuestionCard(ctx, store.QuestionCard{Bead: "task-1", Class: 11}); !errors.Is(err, store.ErrInvalidInput) {
+	if err := o.SaveQuestionCard(ctx, store.QuestionCard{Task: "task-1", Class: 11}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("SaveQuestionCard class 11 = %v, want ErrInvalidInput", err)
 	}
 	if err := o.UpdateSourceHealth(ctx, func(st *store.SourceHealthState) (bool, error) {
@@ -817,7 +817,7 @@ func opxTestOpsStoreTaskReferencesAndValidation(t *testing.T, e *opxEnv) {
 	}
 
 	// Plan immutability and digest verification.
-	plan := store.ExecutionPlan{Bead: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge"}}}
+	plan := store.ExecutionPlan{Task: "task-1", Steps: []store.PlanStep{{Op: "github.pr.merge"}}}
 	digest, err := plan.Digest()
 	if err != nil {
 		t.Fatalf("plan.Digest: %v", err)
@@ -1083,7 +1083,7 @@ func opxTestOpsStoreReadOnlyAndLocks(t *testing.T, e *opxEnv) {
 				if err := assertNoIdleInTx("MutateSnoozeState"); err != nil {
 					return err
 				}
-				st.Beads[fmt.Sprintf("sn-%d", idx)] = store.SnoozeEntry{Until: now.Add(time.Hour), CreatedAt: now}
+				st.Tasks[fmt.Sprintf("sn-%d", idx)] = store.SnoozeEntry{Until: now.Add(time.Hour), CreatedAt: now}
 				return nil
 			}); err != nil {
 				t.Errorf("small pool MutateSnoozeState %d: %v", idx, err)
@@ -1091,8 +1091,8 @@ func opxTestOpsStoreReadOnlyAndLocks(t *testing.T, e *opxEnv) {
 		}(i)
 	}
 	cbWG.Wait()
-	if sn, err := smallOps.LoadSnoozeState(ctx); err != nil || len(sn.Beads) != cbWorkers {
-		t.Fatalf("small pool MutateSnoozeState persisted %d snoozes (err=%v), want %d", len(sn.Beads), err, cbWorkers)
+	if sn, err := smallOps.LoadSnoozeState(ctx); err != nil || len(sn.Tasks) != cbWorkers {
+		t.Fatalf("small pool MutateSnoozeState persisted %d snoozes (err=%v), want %d", len(sn.Tasks), err, cbWorkers)
 	}
 	for i := range cbWorkers {
 		cbWG.Add(1)
@@ -1191,7 +1191,7 @@ func opxTestOpsStoreConcurrencyInvariants(t *testing.T, e *opxEnv) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := o.AppendSignal(ctx, store.SignalRecord{Bead: "task-race", Name: "tick", Value: "v"}); err != nil {
+			if _, err := o.AppendSignal(ctx, store.SignalRecord{Task: "task-race", Name: "tick", Value: "v"}); err != nil {
 				t.Errorf("AppendSignal: %v", err)
 			}
 		}()
@@ -1213,7 +1213,7 @@ func opxTestOpsStoreConcurrencyInvariants(t *testing.T, e *opxEnv) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, id, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Bead: "task-race", At: now})
+			_, id, err := o.WriteDeskEvent(ctx, store.DeskEvent{Kind: store.DeskKindDecisionNeeded, Task: "task-race", At: now})
 			if err != nil {
 				t.Errorf("WriteDeskEvent: %v", err)
 				return
@@ -1412,14 +1412,14 @@ func opxTestOperationalStoresRoleBoundaries(t *testing.T, e *opxEnv) {
 
 	// Worker-permitted surfaces succeed end-to-end under qm_worker.
 	if rec, _, err := wFriction.Record(ctx, store.FrictionInput{
-		Category: store.FrictionCategoryTooling, Summary: "worker friction", Bead: "task-w1", Source: "worker", At: now,
-	}); err != nil || rec.Bead != "task-w1" {
+		Category: store.FrictionCategoryTooling, Summary: "worker friction", Task: "task-w1", Source: "worker", At: now,
+	}); err != nil || rec.Task != "task-w1" {
 		t.Fatalf("worker Friction.Record: %+v err=%v", rec, err)
 	}
-	if list, err := wFriction.List(ctx, store.FrictionFilter{Bead: "task-w1"}); err != nil || len(list) != 1 {
+	if list, err := wFriction.List(ctx, store.FrictionFilter{Task: "task-w1"}); err != nil || len(list) != 1 {
 		t.Fatalf("worker Friction.List: %+v err=%v", list, err)
 	}
-	if sig, err := wOps.AppendSignal(ctx, store.SignalRecord{Bead: "task-w1", Name: "ready", Value: "yes", At: now}); err != nil || sig.Seq != 1 {
+	if sig, err := wOps.AppendSignal(ctx, store.SignalRecord{Task: "task-w1", Name: "ready", Value: "yes", At: now}); err != nil || sig.Seq != 1 {
 		t.Fatalf("worker AppendSignal: %+v err=%v", sig, err)
 	}
 	if _, ok, err := wOps.LatestSignal(ctx, "task-w1", "ready"); err != nil || !ok {
@@ -1431,7 +1431,7 @@ func opxTestOperationalStoresRoleBoundaries(t *testing.T, e *opxEnv) {
 			return err
 		}
 		if err := wOps.SaveLease(ctx, store.ResourceLease{
-			ID: "ls-w1", Resource: "deploy:worker", Holder: store.LeaseHolder{Bead: "task-w1"},
+			ID: "ls-w1", Resource: "deploy:worker", Holder: store.LeaseHolder{Task: "task-w1"},
 			Fencing: f, State: "held", AcquiredAt: now, ExpiresAt: now.Add(time.Hour),
 		}); err != nil {
 			return err
@@ -1446,7 +1446,7 @@ func opxTestOperationalStoresRoleBoundaries(t *testing.T, e *opxEnv) {
 		t.Fatalf("worker GetLease: %+v err=%v", l, err)
 	}
 	if err := wOps.SaveQuestionCard(ctx, store.QuestionCard{
-		Bead: "task-w1", Hash: "hw1", Question: "Proceed?", Class: 3, CreatedAt: now,
+		Task: "task-w1", Hash: "hw1", Question: "Proceed?", Class: 3, CreatedAt: now,
 		Options: []store.CardOption{{Number: 1, Label: "Yes"}},
 	}); err != nil {
 		t.Fatalf("worker SaveQuestionCard: %v", err)
@@ -1458,7 +1458,7 @@ func opxTestOperationalStoresRoleBoundaries(t *testing.T, e *opxEnv) {
 		t.Fatalf("worker ClearQuestionCard: %v", err)
 	}
 	if err := wOps.AppendMilestone(ctx, store.MilestoneRecord{
-		Bead: "task-w1", Phase: "verified", Status: "ok", Summary: "tests green", At: now,
+		Task: "task-w1", Phase: "verified", Status: "ok", Summary: "tests green", At: now,
 	}); err != nil {
 		t.Fatalf("worker AppendMilestone: %v", err)
 	}

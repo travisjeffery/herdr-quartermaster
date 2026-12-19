@@ -14,48 +14,48 @@ import (
 )
 
 type fakeCardStore struct {
-	beads map[string]Bead
+	tasks map[string]Task
 	notes map[string][]string
 	now   time.Time
 }
 
-func newFakeCardStore(beads ...Bead) *fakeCardStore {
+func newFakeCardStore(tasks ...Task) *fakeCardStore {
 	s := &fakeCardStore{
-		beads: map[string]Bead{},
+		tasks: map[string]Task{},
 		notes: map[string][]string{},
 		now:   time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC),
 	}
-	for _, b := range beads {
-		s.beads[b.ID] = b
+	for _, b := range tasks {
+		s.tasks[b.ID] = b
 	}
 	return s
 }
 
 func (s *fakeCardStore) env() cardEnv {
 	return cardEnv{
-		show: func(id string) (Bead, error) {
-			b, ok := s.beads[id]
+		show: func(id string) (Task, error) {
+			b, ok := s.tasks[id]
 			if !ok {
-				return Bead{}, os.ErrNotExist
+				return Task{}, os.ErrNotExist
 			}
 			return b, nil
 		},
 		note: func(id, text string) error {
-			b := s.beads[id]
+			b := s.tasks[id]
 			if b.Notes == "" {
 				b.Notes = text
 			} else {
 				b.Notes += "\n" + text
 			}
-			s.beads[id] = b
+			s.tasks[id] = b
 			s.notes[id] = append(s.notes[id], text)
 			return nil
 		},
 		setStatus: func(id, status string) error {
-			b := s.beads[id]
+			b := s.tasks[id]
 			b.Status = status
 			b.UpdatedAt = s.now
-			s.beads[id] = b
+			s.tasks[id] = b
 			return nil
 		},
 		now: func() time.Time { return s.now },
@@ -65,7 +65,7 @@ func (s *fakeCardStore) env() cardEnv {
 func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
-	store := newFakeCardStore(Bead{
+	store := newFakeCardStore(Task{
 		ID:     "b-1",
 		Title:  "Roll out feature",
 		Status: StatusInProgress,
@@ -97,7 +97,7 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 	if err := json.Unmarshal([]byte(out.String()), &got); err != nil {
 		t.Fatalf("decode output JSON: %v\n%s", err, out.String())
 	}
-	if got.Version != 1 || got.Bead != "b-1" || got.Class != 7 || got.Critical {
+	if got.Version != 1 || got.Task != "b-1" || got.Class != 7 || got.Critical {
 		t.Fatalf("unexpected card header: %+v", got)
 	}
 	if len(got.Hash) != 8 {
@@ -135,10 +135,10 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 		t.Fatalf("disk card mismatch: %+v", disk)
 	}
 
-	// Verify bead status and exact hash parity with tapquestion.go.
-	b := store.beads["b-1"]
+	// Verify task status and exact hash parity with tapquestion.go.
+	b := store.tasks["b-1"]
 	if b.Status != StatusNeedsMe {
-		t.Fatalf("bead status = %q, want %q", b.Status, StatusNeedsMe)
+		t.Fatalf("task status = %q, want %q", b.Status, StatusNeedsMe)
 	}
 	parsed, ok := parseNeedsMeQuestion(b.Notes)
 	if !ok {
@@ -162,7 +162,7 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 
 	// End-to-end tap answer using the card's Hash.
 	fq := &fakeQuestion{
-		bead:  b,
+		task:  b,
 		agent: &Agent{Name: "b-1", Status: "idle", PaneID: "w1:p1"},
 	}
 	s, err := newTapServer(TapConfig{Enabled: true, Devices: []string{"iphone181"}}, fq.env())
@@ -178,11 +178,11 @@ func TestQuestionCardHashParityAndTapCompat(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(body, "Answered") {
 		t.Fatalf("tap answer failed: %d %q", code, body)
 	}
-	if fq.bead.Status != StatusInProgress {
-		t.Fatalf("after tap, status = %s", fq.bead.Status)
+	if fq.task.Status != StatusInProgress {
+		t.Fatalf("after tap, status = %s", fq.task.Status)
 	}
 	// After answering, the card is treated as stale.
-	if live, why := questionCardLive(disk, fq.bead); live {
+	if live, why := questionCardLive(disk, fq.task); live {
 		t.Fatalf("card should be stale after tap answer")
 	} else if !strings.Contains(why, "in_progress") {
 		t.Errorf("unexpected stale reason: %q", why)
@@ -262,7 +262,7 @@ func TestQuestionCardIACPreviewClassElevation(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store := newFakeCardStore(Bead{ID: "b-iac", Status: StatusInProgress})
+			store := newFakeCardStore(Task{ID: "b-iac", Status: StatusInProgress})
 			args := []string{
 				"ask", "b-iac",
 				"--question", "Apply infrastructure change?",
@@ -297,7 +297,7 @@ func TestQuestionCardIACPreviewClassElevation(t *testing.T) {
 			if got.Evidence.PlanDigest != sha256Hex(rawPreview) {
 				t.Errorf("plan_digest = %q, want %q", got.Evidence.PlanDigest, sha256Hex(rawPreview))
 			}
-			parsed, ok := parseNeedsMeQuestion(store.beads["b-iac"].Notes)
+			parsed, ok := parseNeedsMeQuestion(store.tasks["b-iac"].Notes)
 			if !ok || parsed.Hash != got.Hash || parsed.ClassN != tc.wantClass {
 				t.Fatalf("mirrored note mismatch: ok=%v parsed=%+v card=%+v", ok, parsed, got)
 			}
@@ -305,7 +305,7 @@ func TestQuestionCardIACPreviewClassElevation(t *testing.T) {
 	}
 
 	// Raw JSON evidence.iac with prod delete also cannot be lowered below 8.
-	store := newFakeCardStore(Bead{ID: "b-raw", Status: StatusInProgress})
+	store := newFakeCardStore(Task{ID: "b-raw", Status: StatusInProgress})
 	rawIn := `{
 		"question": "Apply raw IaC?",
 		"class": 2,
@@ -329,13 +329,13 @@ func TestQuestionCardValidationAndStaleDetection(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
 	store := newFakeCardStore(
-		Bead{ID: "b-1", Status: StatusInProgress},
-		Bead{ID: "b-closed", Status: StatusClosed},
+		Task{ID: "b-1", Status: StatusInProgress},
+		Task{ID: "b-closed", Status: StatusClosed},
 	)
 
 	badCases := []struct {
 		name string
-		bead string
+		task string
 		json string
 	}{
 		{"unknown field", "b-1", `{"question":"Q?","class":2,"options":[{"label":"A"},{"label":"B"}],"extra":1}`},
@@ -344,13 +344,13 @@ func TestQuestionCardValidationAndStaleDetection(t *testing.T) {
 		{"missing class", "b-1", `{"question":"Q?","options":[{"label":"A"},{"label":"B"}]}`},
 		{"class out of range", "b-1", `{"question":"Q?","class":10,"options":[{"label":"A"},{"label":"B"}]}`},
 		{"bad recommendation", "b-1", `{"question":"Q?","class":2,"recommendation":{"option":5},"options":[{"label":"A"},{"label":"B"}]}`},
-		{"closed bead", "b-closed", `{"question":"Q?","class":2,"options":[{"label":"A"},{"label":"B"}]}`},
-		{"path traversal bead", "../bad", `{"question":"Q?","class":2,"options":[{"label":"A"},{"label":"B"}]}`},
+		{"closed task", "b-closed", `{"question":"Q?","class":2,"options":[{"label":"A"},{"label":"B"}]}`},
+		{"path traversal task", "../bad", `{"question":"Q?","class":2,"options":[{"label":"A"},{"label":"B"}]}`},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var out strings.Builder
-			if err := cardCmd(cfg, store.env(), []string{"ask", tc.bead, "--file", "-"}, strings.NewReader(tc.json), &out); err == nil {
+			if err := cardCmd(cfg, store.env(), []string{"ask", tc.task, "--file", "-"}, strings.NewReader(tc.json), &out); err == nil {
 				t.Errorf("%s unexpectedly succeeded: %s", tc.name, out.String())
 			}
 		})
@@ -365,26 +365,26 @@ func TestQuestionCardValidationAndStaleDetection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if live, _ := questionCardLive(card, store.beads["b-1"]); !live {
+	if live, _ := questionCardLive(card, store.tasks["b-1"]); !live {
 		t.Fatal("fresh card should be live")
 	}
 	// Appending an unrelated trailing note supersedes the OPTIONS block.
-	bTrail := store.beads["b-1"]
+	bTrail := store.tasks["b-1"]
 	bTrail.Notes += "\nactually never mind"
 	if live, _ := questionCardLive(card, bTrail); live {
 		t.Error("card with trailing note should be stale")
 	}
 	// Replacing with a different question mismatches hash.
-	bReplaced := store.beads["b-1"]
+	bReplaced := store.tasks["b-1"]
 	bReplaced.Notes = "QUESTION: Different?\nOPTIONS:\n1. X\n2. Y\nCLASS: 3"
 	if live, why := questionCardLive(card, bReplaced); live || !strings.Contains(why, "does not match") {
 		t.Errorf("replaced question: live=%v why=%q", live, why)
 	}
 	// Leaving needs_me makes it stale.
-	bProg := store.beads["b-1"]
+	bProg := store.tasks["b-1"]
 	bProg.Status = StatusInProgress
 	if live, _ := questionCardLive(card, bProg); live {
-		t.Error("in_progress bead should mark card stale")
+		t.Error("in_progress task should mark card stale")
 	}
 	// clearQuestionCard deletes question.json cleanly.
 	if err := clearQuestionCard("b-1"); err != nil {
@@ -399,8 +399,8 @@ func TestMilestonesPersistenceAndCLIShowList(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
 	store := newFakeCardStore(
-		Bead{ID: "b-1", Status: StatusInProgress},
-		Bead{ID: "b-2", Status: StatusInProgress},
+		Task{ID: "b-1", Status: StatusInProgress},
+		Task{ID: "b-2", Status: StatusInProgress},
 	)
 
 	var out strings.Builder
@@ -453,7 +453,7 @@ func TestMilestonesPersistenceAndCLIShowList(t *testing.T) {
 		t.Errorf("milestones.jsonl perm = %v, err=%v", fi, err)
 	}
 	if notes := store.notes["b-1"]; len(notes) != 2 || notes[0] != "MILESTONE [pr_opened]: Opened PR #10" || notes[1] != "MILESTONE [deploy_check]: Canary latency elevated" {
-		t.Errorf("bead notes = %q", notes)
+		t.Errorf("task notes = %q", notes)
 	}
 
 	// card show --json
@@ -465,7 +465,7 @@ func TestMilestonesPersistenceAndCLIShowList(t *testing.T) {
 	if err := json.Unmarshal([]byte(out.String()), &view); err != nil {
 		t.Fatalf("decode show json: %v", err)
 	}
-	if view.Bead != "b-1" || len(view.Milestones) != 2 || view.Question != nil {
+	if view.Task != "b-1" || len(view.Milestones) != 2 || view.Question != nil {
 		t.Errorf("unexpected view: %+v", view)
 	}
 
@@ -478,7 +478,7 @@ func TestMilestonesPersistenceAndCLIShowList(t *testing.T) {
 	if err := json.Unmarshal([]byte(out.String()), &list); err != nil {
 		t.Fatalf("decode list json: %v", err)
 	}
-	if len(list) != 2 || list[0].Bead != "b-1" || list[1].Bead != "b-2" || !list[1].Live {
+	if len(list) != 2 || list[0].Task != "b-1" || list[1].Task != "b-2" || !list[1].Live {
 		t.Errorf("unexpected list: %+v", list)
 	}
 }
@@ -687,15 +687,15 @@ func TestV2AuthB_CardsConflictingPrefilledDigestAndReadInertness(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("QUARTERMASTER_STATE_DIR", readDir)
-	b := Bead{
+	b := Task{
 		ID:     "work-0142",
 		Status: StatusNeedsMe,
 		Notes:  "QUESTION: Proceed? Recommendation: 1 — safe.\nOPTIONS:\n1. Yes\n2. No\nCLASS: 3 — check",
 	}
 	_, _, _ = evaluateNeedsMeGate(cfg, b, 5)
-	_ = deriveThreadState(Thread{Bead: b})
+	_ = deriveThreadState(Thread{Task: b})
 	_, _ = loadOutboxLedger()
-	_, _ = loadCardView(cardEnv{show: func(string) (Bead, error) { return b, nil }}, b.ID)
+	_, _ = loadCardView(cardEnv{show: func(string) (Task, error) { return b, nil }}, b.ID)
 	entries, err := os.ReadDir(readDir)
 	if err != nil {
 		t.Fatal(err)
@@ -708,7 +708,7 @@ func TestV2AuthB_CardsConflictingPrefilledDigestAndReadInertness(t *testing.T) {
 func TestCardRunURLNormalizationAndDedupe(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := defaultConfig()
-	store := newFakeCardStore(Bead{ID: "b-run", Status: StatusInProgress})
+	store := newFakeCardStore(Task{ID: "b-run", Status: StatusInProgress})
 
 	var out strings.Builder
 	err := cardCmd(cfg, store.env(), []string{
@@ -738,7 +738,7 @@ func TestCardRunURLNormalizationAndDedupe(t *testing.T) {
 		t.Fatalf("card evidence.run_urls = %+v, want %v", got.Evidence, wantRuns)
 	}
 
-	b := store.beads["b-run"]
+	b := store.tasks["b-run"]
 	if strings.Contains(b.Notes, "runs/901.") || strings.Contains(b.Notes, "runs/902),") {
 		t.Errorf("mirrored notes kept trailing punctuation:\n%s", b.Notes)
 	}

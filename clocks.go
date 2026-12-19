@@ -27,7 +27,7 @@ type LeaseClock struct {
 // deadline countdown at a point in time.
 type DelegationWaitClock struct {
 	ID               string    `json:"id"`
-	Bead             string    `json:"bead,omitempty"`
+	Task             string    `json:"bead,omitempty"` // compat: phase B (#434)
 	State            string    `json:"state"`
 	Deadline         time.Time `json:"deadline"`
 	Source           string    `json:"source,omitempty"`
@@ -63,7 +63,7 @@ type BudgetClock struct {
 	Dispatches    BudgetBucketClock  `json:"dispatches"`
 	StepsLimit    int                `json:"steps_limit"`
 	AppliesLimit  int                `json:"applies_limit"`
-	Bead          string             `json:"bead,omitempty"`
+	Task          string             `json:"bead,omitempty"` // compat: phase B (#434)
 	Steps         *BudgetBucketClock `json:"steps,omitempty"`
 	Applies       *BudgetBucketClock `json:"applies,omitempty"`
 }
@@ -87,7 +87,7 @@ type clockInputs struct {
 	JournalErr  error
 	Delegations []Delegation
 	WaitByID    map[string]delegationWaitState
-	Bead        *Bead
+	Task        *Task
 }
 
 // formatClockCountdown formats a remaining TTL or deadline duration, rounding
@@ -164,17 +164,17 @@ func makeLeaseClock(key string, l autonomyLease, now time.Time) LeaseClock {
 	}
 }
 
-func buildLeaseClocks(s autonomyState, bead *Bead, now time.Time) []LeaseClock {
+func buildLeaseClocks(s autonomyState, task *Task, now time.Time) []LeaseClock {
 	if len(s.Leases) == 0 {
 		return nil
 	}
-	if bead != nil {
-		// Match AutonomyConfig.level / levelMark: per-bead leases only apply
-		// when the bead carries an own-level label; otherwise the global lease
+	if task != nil {
+		// Match AutonomyConfig.level / levelMark: per-task leases only apply
+		// when the task carries an own-level label; otherwise the global lease
 		// applies.
 		key := ""
-		if _, own := ownLevel(*bead); own {
-			key = bead.ID
+		if _, own := ownLevel(*task); own {
+			key = task.ID
 		}
 		l, ok := s.Leases[key]
 		if !ok {
@@ -198,13 +198,13 @@ func buildLeaseClocks(s autonomyState, bead *Bead, now time.Time) []LeaseClock {
 	return out
 }
 
-func buildDelegationWaitClocks(ds []Delegation, waits map[string]delegationWaitState, bead *Bead, now time.Time) []DelegationWaitClock {
+func buildDelegationWaitClocks(ds []Delegation, waits map[string]delegationWaitState, task *Task, now time.Time) []DelegationWaitClock {
 	var out []DelegationWaitClock
 	for _, d := range ds {
 		if d.Terminal {
 			continue
 		}
-		if bead != nil && bead.ID != "" && d.Bead != bead.ID {
+		if task != nil && task.ID != "" && d.Task != task.ID {
 			continue
 		}
 		var w *delegationWaitState
@@ -224,7 +224,7 @@ func buildDelegationWaitClocks(ds []Delegation, waits map[string]delegationWaitS
 		}
 		out = append(out, DelegationWaitClock{
 			ID:               d.ID,
-			Bead:             d.Bead,
+			Task:             d.Task,
 			State:            d.State,
 			Deadline:         dl,
 			Source:           src,
@@ -296,7 +296,7 @@ func trackOldestTime(cur *time.Time, at time.Time) {
 	}
 }
 
-func countBudgetJournal(recs []journalRecord, beadID string, now time.Time) budgetCounts {
+func countBudgetJournal(recs []journalRecord, taskID string, now time.Time) budgetCounts {
 	var c budgetCounts
 	windowStart := now.Add(-budgetWindow)
 	for _, r := range recs {
@@ -308,7 +308,7 @@ func countBudgetJournal(recs []journalRecord, beadID string, now time.Time) budg
 			trackOldestTime(&c.oldestDispatch, r.At)
 			continue
 		}
-		if beadID != "" && r.Kind == journalAuto && r.Bead == beadID {
+		if taskID != "" && r.Kind == journalAuto && r.Task == taskID {
 			c.steps++
 			trackOldestTime(&c.oldestStep, r.At)
 			if r.Class >= 6 {
@@ -320,7 +320,7 @@ func countBudgetJournal(recs []journalRecord, beadID string, now time.Time) budg
 	return c
 }
 
-func buildBudgetClock(cfg BudgetConfig, recs []journalRecord, journalErr error, beadID string, now time.Time) BudgetClock {
+func buildBudgetClock(cfg BudgetConfig, recs []journalRecord, journalErr error, taskID string, now time.Time) BudgetClock {
 	if journalErr != nil {
 		// Fail closed: autonomy check/enforce refuse steps when journal.jsonl
 		// cannot be read, so never advertise synthetic full headroom.
@@ -331,8 +331,8 @@ func buildBudgetClock(cfg BudgetConfig, recs []journalRecord, journalErr error, 
 			StepsLimit:    cfg.Steps,
 			AppliesLimit:  cfg.Applies,
 		}
-		if beadID != "" {
-			bc.Bead = beadID
+		if taskID != "" {
+			bc.Task = taskID
 			sBucket := buildUnavailableBudgetBucket(cfg.Steps)
 			aBucket := buildUnavailableBudgetBucket(cfg.Applies)
 			bc.Steps = &sBucket
@@ -340,15 +340,15 @@ func buildBudgetClock(cfg BudgetConfig, recs []journalRecord, journalErr error, 
 		}
 		return bc
 	}
-	c := countBudgetJournal(recs, beadID, now)
+	c := countBudgetJournal(recs, taskID, now)
 	bc := BudgetClock{
 		WindowSeconds: int64(budgetWindow / time.Second),
 		Dispatches:    buildBudgetBucket(c.dispatches, cfg.Dispatches, c.oldestDispatch, now),
 		StepsLimit:    cfg.Steps,
 		AppliesLimit:  cfg.Applies,
 	}
-	if beadID != "" {
-		bc.Bead = beadID
+	if taskID != "" {
+		bc.Task = taskID
 		sBucket := buildBudgetBucket(c.steps, cfg.Steps, c.oldestStep, now)
 		aBucket := buildBudgetBucket(c.applies, cfg.Applies, c.oldestApply, now)
 		bc.Steps = &sBucket
@@ -360,31 +360,31 @@ func buildBudgetClock(cfg BudgetConfig, recs []journalRecord, journalErr error, 
 // buildClockSnapshot builds a deterministic ClockSnapshot from explicit inputs
 // and an injected timestamp now.
 func buildClockSnapshot(in clockInputs, now time.Time) ClockSnapshot {
-	beadID := ""
-	if in.Bead != nil {
-		beadID = in.Bead.ID
+	taskID := ""
+	if in.Task != nil {
+		taskID = in.Task.ID
 	}
 	var leases []LeaseClock
 	if in.AutonomyErr == nil {
-		leases = buildLeaseClocks(in.Autonomy, in.Bead, now)
+		leases = buildLeaseClocks(in.Autonomy, in.Task, now)
 	}
 	vLimit := verifierTimeLimit(in.Cfg)
 	return ClockSnapshot{
 		Now:         now,
 		Leases:      leases,
-		Delegations: buildDelegationWaitClocks(in.Delegations, in.WaitByID, in.Bead, now),
+		Delegations: buildDelegationWaitClocks(in.Delegations, in.WaitByID, in.Task, now),
 		Verifier: VerifierClock{
 			Timeout:        formatClockDuration(vLimit),
 			TimeoutSeconds: int64(vLimit / time.Second),
 			MaxRounds:      verifierMaxRounds(in.Cfg),
 		},
-		Budget: buildBudgetClock(in.Cfg.Autonomy.Budget, in.Journal, in.JournalErr, beadID, now),
+		Budget: buildBudgetClock(in.Cfg.Autonomy.Budget, in.Journal, in.JournalErr, taskID, now),
 	}
 }
 
 // loadClockSnapshot loads live autonomy state, rolling-hour journal records,
 // and active delegation waits from disk and returns a ClockSnapshot at now.
-func loadClockSnapshot(cfg Config, bead *Bead, now time.Time) ClockSnapshot {
+func loadClockSnapshot(cfg Config, task *Task, now time.Time) ClockSnapshot {
 	s, sErr := loadAutonomy()
 	recs, jErr := readJournal(now.Add(-budgetWindow))
 	ds, _ := ActiveDelegations()
@@ -397,7 +397,7 @@ func loadClockSnapshot(cfg Config, bead *Bead, now time.Time) ClockSnapshot {
 		JournalErr:  jErr,
 		Delegations: ds,
 		WaitByID:    waits,
-		Bead:        bead,
+		Task:        task,
 	}, now)
 }
 
@@ -433,11 +433,11 @@ func formatBudgetBucketText(name string, b BudgetBucketClock, suffix string) str
 	return out
 }
 
-func formatPerBeadLimitText(name string, limit int) string {
+func formatPerTaskLimitText(name string, limit int) string {
 	if limit <= 0 {
 		return name + " unlimited"
 	}
-	return fmt.Sprintf("%s %d/hr per bead", name, limit)
+	return fmt.Sprintf("%s %d/hr per task", name, limit)
 }
 
 func formatLeaseClockShort(l LeaseClock, includeTarget bool) string {
@@ -451,10 +451,10 @@ func formatLeaseClockShort(l LeaseClock, includeTarget bool) string {
 	return fmt.Sprintf("%s expires in %s", prefix, l.Remaining)
 }
 
-func formatDelegationWaitText(d DelegationWaitClock, includeBead, includeState bool) string {
+func formatDelegationWaitText(d DelegationWaitClock, includeTask, includeState bool) string {
 	var meta []string
-	if includeBead && d.Bead != "" {
-		meta = append(meta, d.Bead)
+	if includeTask && d.Task != "" {
+		meta = append(meta, d.Task)
 	}
 	if includeState && d.State != "" {
 		meta = append(meta, d.State)
@@ -501,8 +501,8 @@ func renderContextClocksText(snap ClockSnapshot, compact bool) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "budget (rolling 1h): %s · %s · %s\n",
 		formatBudgetBucketText("dispatches", snap.Budget.Dispatches, ""),
-		formatPerBeadLimitText("steps", snap.Budget.StepsLimit),
-		formatPerBeadLimitText("applies", snap.Budget.AppliesLimit),
+		formatPerTaskLimitText("steps", snap.Budget.StepsLimit),
+		formatPerTaskLimitText("applies", snap.Budget.AppliesLimit),
 	)
 	fmt.Fprintf(&s, "verifier: %s/run (max %d rounds)\n", snap.Verifier.Timeout, snap.Verifier.MaxRounds)
 	if len(snap.Delegations) > 0 {
@@ -516,9 +516,9 @@ func renderContextClocksText(snap ClockSnapshot, compact bool) string {
 }
 
 // formatThreadClocksLine renders a concise per-thread clock summary when the
-// bead has an active lease TTL, active delegation wait/deadline, or rolling-hour
+// task has an active lease TTL, active delegation wait/deadline, or rolling-hour
 // budget usage; returns "" otherwise so quiet threads stay uncluttered.
-func formatThreadClocksLine(cfg Config, s autonomyState, sErr error, recs []journalRecord, jErr error, ds []Delegation, waits map[string]delegationWaitState, b Bead, now time.Time) string {
+func formatThreadClocksLine(cfg Config, s autonomyState, sErr error, recs []journalRecord, jErr error, ds []Delegation, waits map[string]delegationWaitState, b Task, now time.Time) string {
 	bCopy := b
 	snap := buildClockSnapshot(clockInputs{
 		Cfg:         cfg,
@@ -528,7 +528,7 @@ func formatThreadClocksLine(cfg Config, s autonomyState, sErr error, recs []jour
 		JournalErr:  jErr,
 		Delegations: ds,
 		WaitByID:    waits,
-		Bead:        &bCopy,
+		Task:        &bCopy,
 	}, now)
 	var parts []string
 	for _, l := range snap.Leases {
@@ -558,8 +558,8 @@ func formatLeaseClockWithUntil(l LeaseClock, includeTarget bool, now time.Time) 
 	return fmt.Sprintf("%s (until %s)", base, messageClock(l.Until, now))
 }
 
-func formatDelegationWaitWithUntil(d DelegationWaitClock, includeBead, includeState bool, now time.Time) string {
-	base := formatDelegationWaitText(d, includeBead, includeState)
+func formatDelegationWaitWithUntil(d DelegationWaitClock, includeTask, includeState bool, now time.Time) string {
+	base := formatDelegationWaitText(d, includeTask, includeState)
 	if d.Expired || d.Deadline.IsZero() {
 		return base
 	}
@@ -569,7 +569,7 @@ func formatDelegationWaitWithUntil(d DelegationWaitClock, includeBead, includeSt
 // formatWorkerClocksHeader builds a compact single-line metadata header for a
 // worker notice. Active lease and delegation countdowns include their absolute
 // UTC deadline so delayed outbox delivery never overstates remaining time. When
-// includeConfigured is false, only active bead-specific clocks (lease TTL or
+// includeConfigured is false, only active task-specific clocks (lease TTL or
 // delegation deadline) are emitted; returns "" when none are active.
 func formatWorkerClocksHeader(snap ClockSnapshot, includeConfigured bool) string {
 	var parts []string

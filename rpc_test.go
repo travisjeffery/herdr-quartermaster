@@ -325,7 +325,7 @@ func fixtureSupervisor(t *testing.T) func() *exec.Cmd {
 		t.Fatal(err)
 	}
 	lease.Close()
-	if err = writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), rpcWorker{Bead: "b-1", Cwd: dir, Args: []string{"--mode", "rpc"}}); err != nil {
+	if err = writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), rpcWorker{Task: "b-1", Cwd: dir, Args: []string{"--mode", "rpc"}}); err != nil {
 		t.Fatal(err)
 	}
 	return func() *exec.Cmd {

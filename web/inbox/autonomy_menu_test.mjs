@@ -327,9 +327,9 @@ const createMockDOM = (catalogObj) => {
   dlgSec.appendChild(reg('div', 'delegations-list'));
   shell.appendChild(dlgSec);
 
-  const makeSSRBadge = (section, bead, ctx) => {
+  const makeSSRBadge = (section, task, ctx) => {
     const btn = new MockEl('button', '', 'tag autonomy-badge-btn', doc);
-    btn.setAttribute('data-autonomy-bead', bead);
+    btn.setAttribute('data-autonomy-bead', task);
     btn.setAttribute('data-autonomy-section', section);
     btn.setAttribute('data-autonomy-ctx', JSON.stringify(ctx));
     btn.setAttribute('aria-haspopup', 'dialog');

@@ -46,7 +46,7 @@ func TestPlanPaneReapsGraceFocusedAndWorking(t *testing.T) {
 
 	actions, keep := planPaneReaps(marks, agents, map[string]bool{"coordinator-bead": true}, true, now, paneReapGrace)
 
-	if len(actions) != 1 || actions[0].Bead != "task-done" || actions[0].Pane != "w1:p-task-done" {
+	if len(actions) != 1 || actions[0].Task != "task-done" || actions[0].Pane != "w1:p-task-done" {
 		t.Fatalf("actions = %+v, want only task-done after grace", actions)
 	}
 	for _, kept := range []string{"task-grace", "task-focused", "task-working", "task-blocked", "task-unseen"} {
@@ -65,37 +65,37 @@ func TestClosedReapMarkReasons(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	closedAt := now.Add(-time.Hour)
 
-	rev := Bead{ID: "task-rev", Status: StatusClosed, ClosedAt: closedAt, Labels: []string{"role:reviewer"}}
+	rev := Task{ID: "task-rev", Status: StatusClosed, ClosedAt: closedAt, Labels: []string{"role:reviewer"}}
 	if mark, ok := closedReapMark(rev, Snapshot{}, now); !ok || mark.Reason != "role done" || !mark.Since.Equal(now) {
 		t.Errorf("reviewer mark = %+v, %v; want role done with grace from first observation, not the old ClosedAt", mark, ok)
 	}
-	ver := Bead{ID: "task-ver", Status: StatusClosed, Labels: []string{"role:verifier"}}
+	ver := Task{ID: "task-ver", Status: StatusClosed, Labels: []string{"role:verifier"}}
 	if mark, ok := closedReapMark(ver, Snapshot{}, now); !ok || mark.Reason != "role done" || !mark.Since.Equal(now) {
 		t.Errorf("verifier mark = %+v, %v; want role done since now (no ClosedAt)", mark, ok)
 	}
-	impl := Bead{ID: "task-impl", Status: StatusClosed, ClosedAt: closedAt}
+	impl := Task{ID: "task-impl", Status: StatusClosed, ClosedAt: closedAt}
 	if mark, ok := closedReapMark(impl, Snapshot{PRState: "MERGED"}, now); !ok || mark.Reason != "merged" {
 		t.Errorf("merged mark = %+v, %v; want merged", mark, ok)
 	}
-	if _, ok := closedReapMark(Bead{ID: "task-open", Status: StatusInProgress}, Snapshot{}, now); ok {
-		t.Error("open bead got a reap mark")
+	if _, ok := closedReapMark(Task{ID: "task-open", Status: StatusInProgress}, Snapshot{}, now); ok {
+		t.Error("open task got a reap mark")
 	}
 }
 
 func TestMergedReapMarkFromThread(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	mergedAt := now.Add(-2 * time.Hour)
-	th := thread(bead(StatusInProgress), agent("done", 1), nil)
+	th := thread(task(StatusInProgress), agent("done", 1), nil)
 	th.Merged = []PR{{Number: 7, State: "MERGED", MergedAt: mergedAt}}
 	if mark, ok := mergedReapMark(th, now); !ok || mark.Reason != "merged" || !mark.Since.Equal(now) {
 		t.Errorf("merged mark = %+v, %v; want merged with grace from first observation, not the old MergedAt", mark, ok)
 	}
-	if _, ok := mergedReapMark(thread(bead(StatusInProgress), agent("working", 1), openPR()), now); ok {
+	if _, ok := mergedReapMark(thread(task(StatusInProgress), agent("working", 1), openPR()), now); ok {
 		t.Error("open PR thread got a merged reap mark")
 	}
 	// An earlier PR merged behind a still-open picked PR: the worker is
 	// mid-delivery and its pane must survive idle gaps between turns.
-	behind := thread(bead(StatusInProgress), agent("idle", 1), openPR())
+	behind := thread(task(StatusInProgress), agent("idle", 1), openPR())
 	behind.Merged = []PR{{Number: 3, State: "MERGED", MergedAt: mergedAt}}
 	if _, ok := mergedReapMark(behind, now); ok {
 		t.Error("merged-behind-open-PR thread got a reap mark; its live pane would close between turns")
@@ -108,7 +108,7 @@ func TestMergedReapMarkFromThread(t *testing.T) {
 		t.Error("thread with open children got a merged reap mark")
 	}
 	rolling := th
-	rolling.Bead.Labels = []string{LabelRollingOut}
+	rolling.Task.Labels = []string{LabelRollingOut}
 	rolling.state = nil // re-derive with the rolling-out facet
 	if _, ok := mergedReapMark(rolling, now); ok {
 		t.Error("rolling-out thread got a merged reap mark; its idle pane must survive between rollout steps")
@@ -147,7 +147,7 @@ func TestReapPanesClosesOnlyReleasedPane(t *testing.T) {
 	}}
 	// task-live is back in the active threads with an open PR: its stale
 	// merged mark must clear so its pane is never reaped.
-	live := thread(Bead{ID: "task-live", Title: "Live", Status: StatusInProgress}, agent("working", 1), openPR())
+	live := thread(Task{ID: "task-live", Title: "Live", Status: StatusInProgress}, agent("working", 1), openPR())
 	tk.reapPanes(st, []Thread{live}, agents, true, nil, now)
 
 	if len(closed) != 1 || closed[0] != "w1:p-task-done" {
@@ -218,7 +218,7 @@ func TestPlanPaneReapsUnknownStatusAndReplacement(t *testing.T) {
 
 func TestMergedReapMarkSkipsHumanWait(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
-	th := thread(bead(StatusNeedsMe), agent("idle", 1), nil)
+	th := thread(task(StatusNeedsMe), agent("idle", 1), nil)
 	th.Merged = []PR{{Number: 7, State: "MERGED", MergedAt: now.Add(-time.Hour)}}
 	if _, ok := mergedReapMark(th, now); ok {
 		t.Error("needs_me thread with a merged PR got a reap mark; it is waiting on a human, not finished")
@@ -285,7 +285,7 @@ func TestReapPanesPromptedThreadKeepsPane(t *testing.T) {
 		paneReapObserve: observeAgents(agents),
 	}
 	st := &TickerState{PaneReaps: map[string]paneReapMark{}}
-	th := thread(Bead{ID: "task-done", Title: "Done", Status: StatusInProgress}, agent("done", 1), nil)
+	th := thread(Task{ID: "task-done", Title: "Done", Status: StatusInProgress}, agent("done", 1), nil)
 	th.Merged = []PR{{Number: 7, State: "MERGED", MergedAt: now.Add(-2 * time.Hour)}}
 	// The ticker prompted this thread earlier in the same pass: a new
 	// turn is starting in its pane, so no mark may form at all.
@@ -297,7 +297,7 @@ func TestReapPanesPromptedThreadKeepsPane(t *testing.T) {
 
 func TestMergedReapMarkSkipsClosedUnmergedPickedPR(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
-	th := thread(bead(StatusInProgress), agent("idle", 1), &PR{Number: 9, State: "CLOSED"})
+	th := thread(task(StatusInProgress), agent("idle", 1), &PR{Number: 9, State: "CLOSED"})
 	th.Merged = []PR{{Number: 3, State: "MERGED", MergedAt: now.Add(-2 * time.Hour)}}
 	if _, ok := mergedReapMark(th, now); ok {
 		t.Fatal("thread with a CLOSED unmerged picked PR behind an earlier merged PR must not get a merged reap mark")
@@ -395,7 +395,7 @@ func TestIdleTTLReapingAndProtections(t *testing.T) {
 	mkThread := func(id, status string, labels []string, runs []Run) Thread {
 		a := agents[id]
 		return Thread{
-			Bead:  Bead{ID: id, Title: id, Status: status, Labels: labels},
+			Task:  Task{ID: id, Title: id, Status: status, Labels: labels},
 			Agent: &a,
 			Runs:  runs,
 		}.derive()
@@ -413,11 +413,11 @@ func TestIdleTTLReapingAndProtections(t *testing.T) {
 		mkThread("task-rollout", StatusInProgress, []string{LabelRollingOut}, []Run{{Workflow: "deploy", Status: "in_progress"}}),
 		mkThread("task-rpc", StatusNeedsMe, nil, nil),
 	}
-	allBeads := make([]Bead, 0, len(threads)+1)
+	allTasks := make([]Task, 0, len(threads)+1)
 	for _, th := range threads {
-		allBeads = append(allBeads, th.Bead)
+		allTasks = append(allTasks, th.Task)
 	}
-	allBeads = append(allBeads, Bead{ID: "task-open", Title: "Open idle", Status: StatusOpen})
+	allTasks = append(allTasks, Task{ID: "task-open", Title: "Open idle", Status: StatusOpen})
 
 	var closed []string
 	cfg := defaultConfig()
@@ -453,7 +453,7 @@ func TestIdleTTLReapingAndProtections(t *testing.T) {
 	}
 
 	// Pass 1 at t0: marks idle-eligible panes, closes nothing yet.
-	tk.reapPanesWithAll(st, threads, allBeads, true, agents, true, nil, now)
+	tk.reapPanesWithAll(st, threads, allTasks, true, agents, true, nil, now)
 	if len(closed) != 0 {
 		t.Fatalf("pass 1 closed panes before idle_ttl elapsed: %v", closed)
 	}
@@ -474,7 +474,7 @@ func TestIdleTTLReapingAndProtections(t *testing.T) {
 	openA := agents["task-open"]
 	openA.Seq = 99
 	agents["task-open"] = openA
-	tk.reapPanesWithAll(st, threads, allBeads, true, agents, true, nil, t2)
+	tk.reapPanesWithAll(st, threads, allTasks, true, agents, true, nil, t2)
 	if len(closed) != 0 {
 		t.Fatalf("pass 2 (20m < 30m) closed panes early: %v", closed)
 	}
@@ -488,7 +488,7 @@ func TestIdleTTLReapingAndProtections(t *testing.T) {
 	// Pass 3 at t0+31m: task-needs, task-blocked, task-done cross 30m idle_ttl and close;
 	// task-open (reset at t0+20m) is only 11m idle and must survive; all protected/working/ask panes survive.
 	t3 := now.Add(31 * time.Minute)
-	tk.reapPanesWithAll(st, threads, allBeads, true, agents, true, nil, t3)
+	tk.reapPanesWithAll(st, threads, allTasks, true, agents, true, nil, t3)
 	wantClosed := []string{"w1:p-task-blocked", "w1:p-task-done", "w1:p-task-needs"}
 	slices.Sort(closed)
 	if !slices.Equal(closed, wantClosed) {
@@ -567,22 +567,22 @@ func TestIdleTTLCategoryTogglesAndDisabledReaper(t *testing.T) {
 
 	cfg := defaultConfig()
 	cfg.Reaper.ReapNeedsMe = &off
-	if _, ok := idleReapMark(cfg.Reaper, Thread{Bead: Bead{ID: "task-1", Status: StatusNeedsMe}, Agent: &a}.derive(), Snapshot{}, false, now); ok {
+	if _, ok := idleReapMark(cfg.Reaper, Thread{Task: Task{ID: "task-1", Status: StatusNeedsMe}, Agent: &a}.derive(), Snapshot{}, false, now); ok {
 		t.Fatal("reap_needs_me=false must suppress idle mark for needs_me")
 	}
 	cfg = defaultConfig()
 	cfg.Reaper.ReapBlocked = &off
-	if _, ok := idleReapMark(cfg.Reaper, Thread{Bead: Bead{ID: "task-1", Status: StatusBlocked}, Agent: &a}.derive(), Snapshot{}, false, now); ok {
+	if _, ok := idleReapMark(cfg.Reaper, Thread{Task: Task{ID: "task-1", Status: StatusBlocked}, Agent: &a}.derive(), Snapshot{}, false, now); ok {
 		t.Fatal("reap_blocked=false must suppress idle mark for blocked")
 	}
 	cfg = defaultConfig()
 	cfg.Reaper.ReapIdle = &off
-	if _, ok := idleReapMark(cfg.Reaper, Thread{Bead: Bead{ID: "task-1", Status: StatusInProgress}, Agent: &a}.derive(), Snapshot{}, false, now); ok {
+	if _, ok := idleReapMark(cfg.Reaper, Thread{Task: Task{ID: "task-1", Status: StatusInProgress}, Agent: &a}.derive(), Snapshot{}, false, now); ok {
 		t.Fatal("reap_idle=false must suppress idle mark for in_progress")
 	}
 	cfg = defaultConfig()
 	cfg.Reaper.IdleTTL = "0s"
-	if _, ok := idleReapMark(cfg.Reaper, Thread{Bead: Bead{ID: "task-1", Status: StatusNeedsMe}, Agent: &a}.derive(), Snapshot{}, false, now); ok {
+	if _, ok := idleReapMark(cfg.Reaper, Thread{Task: Task{ID: "task-1", Status: StatusNeedsMe}, Agent: &a}.derive(), Snapshot{}, false, now); ok {
 		t.Fatal("idle_ttl=0s must disable idle reaping")
 	}
 
@@ -608,7 +608,7 @@ func TestIdleTTLCategoryTogglesAndDisabledReaper(t *testing.T) {
 	}
 }
 
-func TestReapPanesSweepsUntrackedClosedBeadsAndIgnoresManualPanes(t *testing.T) {
+func TestReapPanesSweepsUntrackedClosedTasksAndIgnoresManualPanes(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	agents := map[string]Agent{
 		"task-sub-1": reapAgent("task-sub-1", "done", false),
@@ -630,10 +630,10 @@ func TestReapPanesSweepsUntrackedClosedBeadsAndIgnoresManualPanes(t *testing.T) 
 				closed = append(closed, pane)
 				return nil
 			},
-			listClosed: func() ([]Bead, error) {
+			listClosed: func() ([]Task, error) {
 				listClosedCalls++
-				return []Bead{
-					{ID: "task-sub.1", Title: "Dotted sub-bead", Status: StatusClosed, ClosedAt: now.Add(-time.Hour)},
+				return []Task{
+					{ID: "task-sub.1", Title: "Dotted sub-task", Status: StatusClosed, ClosedAt: now.Add(-time.Hour)},
 				}, nil
 			},
 			selfPaneID: func() string { return "" },
@@ -641,8 +641,8 @@ func TestReapPanesSweepsUntrackedClosedBeadsAndIgnoresManualPanes(t *testing.T) 
 	}
 	st := &TickerState{}
 
-	// Pass 1: discovers dotted closed bead task-sub.1 -> agent task-sub-1, caches non-bead "notes".
-	tk.reapPanesWithAll(st, nil, []Bead{}, true, agents, true, nil, now)
+	// Pass 1: discovers dotted closed task task-sub.1 -> agent task-sub-1, caches non-task "notes".
+	tk.reapPanesWithAll(st, nil, []Task{}, true, agents, true, nil, now)
 	if listClosedCalls != 1 {
 		t.Fatalf("pass 1 listClosedCalls = %d, want 1", listClosedCalls)
 	}
@@ -653,14 +653,14 @@ func TestReapPanesSweepsUntrackedClosedBeadsAndIgnoresManualPanes(t *testing.T) 
 		t.Fatalf("unrelated manual pane 'notes' must never be marked: %+v", st.PaneReaps)
 	}
 
-	// Pass 2 (1m later): "notes" is cached as non-bead and task-sub.1 is already marked -> 0 listClosed calls!
-	tk.reapPanesWithAll(st, nil, []Bead{}, true, agents, true, nil, now.Add(time.Minute))
+	// Pass 2 (1m later): "notes" is cached as non-task and task-sub.1 is already marked -> 0 listClosed calls!
+	tk.reapPanesWithAll(st, nil, []Task{}, true, agents, true, nil, now.Add(time.Minute))
 	if listClosedCalls != 1 {
 		t.Fatalf("pass 2 listClosedCalls = %d, want 1 (throttled for cached manual pane)", listClosedCalls)
 	}
 
 	// Pass 3 (11m later): task-sub.1 crosses finished_grace and closes; "notes" survives untouched.
-	tk.reapPanesWithAll(st, nil, []Bead{}, true, agents, true, nil, now.Add(11*time.Minute))
+	tk.reapPanesWithAll(st, nil, []Task{}, true, agents, true, nil, now.Add(11*time.Minute))
 	if !slices.Equal(closed, []string{"w1:p-task-sub-1"}) {
 		t.Fatalf("closed = %v, want [w1:p-task-sub-1]", closed)
 	}
@@ -676,7 +676,7 @@ func TestReapPanesSupersededReviewHelpers(t *testing.T) {
 	}
 	mkTh := func(id string) Thread {
 		a := agents[id]
-		return Thread{Bead: Bead{ID: id, Status: StatusInProgress}, Agent: &a}.derive()
+		return Thread{Task: Task{ID: id, Status: StatusInProgress}, Agent: &a}.derive()
 	}
 	threads := []Thread{
 		mkTh("impl-1"),
@@ -699,18 +699,18 @@ func TestReapPanesSupersededReviewHelpers(t *testing.T) {
 			loadReviewLoop: func(id string) (ReviewLoopState, bool, error) {
 				if id == "impl-1" {
 					return ReviewLoopState{
-						Bead:             "impl-1",
+						Task:             "impl-1",
 						State:            reviewStatePending,
-						ReviewerBead:     "rev-2",
+						ReviewerTask:     "rev-2",
 						ReviewerSpawned:  true,
 						SpawnedReviewers: []string{"rev-1", "rev-2"},
 					}, true, nil
 				}
 				if id == "rev-ext" {
 					return ReviewLoopState{
-						Bead:            "rev-ext",
+						Task:            "rev-ext",
 						State:           reviewStateApproved,
-						ReviewerBead:    "rev-ext",
+						ReviewerTask:    "rev-ext",
 						ReviewerSpawned: false,
 					}, true, nil
 				}
@@ -746,7 +746,7 @@ func TestReapPanesSupersededReviewHelpers(t *testing.T) {
 	}
 }
 
-func TestReapClosedBeadPanesOnCloseAndResolve(t *testing.T) {
+func TestReapClosedTaskPanesOnCloseAndResolve(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 
 	t.Run("closes target and spawned helpers while skipping self, working, focused, live-ask, protected, and external reviewer", func(t *testing.T) {
@@ -781,8 +781,8 @@ func TestReapClosedBeadPanesOnCloseAndResolve(t *testing.T) {
 					return ReviewLoopState{}, false, nil
 				}
 				return ReviewLoopState{
-					Bead:             "task-close",
-					ReviewerBead:     "task-ext-rev",
+					Task:             "task-close",
+					ReviewerTask:     "task-ext-rev",
 					ReviewerSpawned:  false, // external: must NOT be closed
 					SpawnedReviewers: []string{"task-rev", "task-rev-working", "task-rev-focused", "task-rev-liveask", "task-rev-self"},
 				}, true, nil
@@ -790,8 +790,8 @@ func TestReapClosedBeadPanesOnCloseAndResolve(t *testing.T) {
 			sidecar: &sidecarReapEnv{
 				listSidecars: func(time.Time) ([]agySidecarProc, error) {
 					return []agySidecarProc{
-						{PID: 5001, PPID: 4001, GeminiDir: "/tmp/acp-home-4001-a", Bead: "task-close", PaneID: "w1:p-task-close", Age: time.Minute},
-						{PID: 5002, PPID: 4002, GeminiDir: "/tmp/acp-home-4002-b", Bead: "task-other", PaneID: "w1:p-task-other", Age: 10 * time.Hour},
+						{PID: 5001, PPID: 4001, GeminiDir: "/tmp/acp-home-4001-a", Task: "task-close", PaneID: "w1:p-task-close", Age: time.Minute},
+						{PID: 5002, PPID: 4002, GeminiDir: "/tmp/acp-home-4002-b", Task: "task-other", PaneID: "w1:p-task-other", Age: 10 * time.Hour},
 					}, nil
 				},
 				verifySidecar: func(act sidecarReapAction) bool { return true },
@@ -804,7 +804,7 @@ func TestReapClosedBeadPanesOnCloseAndResolve(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		n := reapClosedBeadPanesWithEnv(defaultConfig(), Herdr{}, env, "task-close", now, &out)
+		n := reapClosedTaskPanesWithEnv(defaultConfig(), Herdr{}, env, "task-close", now, &out)
 		if n != 2 {
 			t.Fatalf("reaped count = %d, want 2 (closed=%v, out=%s)", n, closed, out.String())
 		}
@@ -831,7 +831,7 @@ func TestReapClosedBeadPanesOnCloseAndResolve(t *testing.T) {
 			observe:   observeAgents(agents),
 			closePane: func(host, pane string) error { closed = append(closed, pane); return nil },
 		}
-		if n := reapClosedBeadPanesWithEnv(cfg, Herdr{}, env, "task-close", now, nil); n != 0 || len(closed) != 0 {
+		if n := reapClosedTaskPanesWithEnv(cfg, Herdr{}, env, "task-close", now, nil); n != 0 || len(closed) != 0 {
 			t.Fatalf("reap_on_close=false closed %v (%d)", closed, n)
 		}
 	})
@@ -861,10 +861,10 @@ func TestReapedPaneResumesWithPreservedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Extend fake bd to answer `bd list` with active needs_me bead task-idle,
+	// Extend fake bd to answer `bd list` with active needs_me task task-idle,
 	// and fake herdr to handle `worktree open` and `pane close`.
-	beadJSON := `[{"id":"task-idle","title":"Wait for decision","status":"needs_me","assignee":"pi"}]`
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\necho \"$*\" >> \"$LOG/bd.log\"\ncase \"$1\" in list) echo '"+beadJSON+"' ;; show) echo '"+beadJSON+"' ;; esac\n"), 0o755); err != nil {
+	taskJSON := `[{"id":"task-idle","title":"Wait for decision","status":"needs_me","assignee":"pi"}]`
+	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte("#!/bin/sh\necho \"$*\" >> \"$LOG/bd.log\"\ncase \"$1\" in list) echo '"+taskJSON+"' ;; show) echo '"+taskJSON+"' ;; esac\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	herdrScript := `#!/bin/sh
@@ -903,7 +903,7 @@ esac
 	}
 	agents := map[string]Agent{agentsList[0].Name: agentsList[0]}
 	a := agentsList[0]
-	th := Thread{Bead: Bead{ID: "task-idle", Title: "Wait for decision", Status: StatusNeedsMe, Assignee: "pi"}, Agent: &a}.derive()
+	th := Thread{Task: Task{ID: "task-idle", Title: "Wait for decision", Status: StatusNeedsMe, Assignee: "pi"}, Agent: &a}.derive()
 	st := &TickerState{}
 
 	// Mark at t0, reap at t0+31m via real Herdr.PaneClose (fake herdr script).
@@ -1005,7 +1005,7 @@ func TestProcAgySidecarParserAndVerify(t *testing.T) {
 	if len(procs) != 2 || procs[0].PID != 2001 || procs[1].PID != 2002 {
 		t.Fatalf("procs = %+v, want only PIDs 2001 and 2002", procs)
 	}
-	if procs[0].OwnerPID != 1900 || procs[0].Bead != "task-1" || procs[0].PaneID != "w1:p1" || procs[0].Age != 30000*time.Second || procs[0].Cwd != wtDir {
+	if procs[0].OwnerPID != 1900 || procs[0].Task != "task-1" || procs[0].PaneID != "w1:p1" || procs[0].Age != 30000*time.Second || procs[0].Cwd != wtDir {
 		t.Fatalf("proc[0] = %+v", procs[0])
 	}
 	if procs[1].OwnerPID != 1901 || procs[1].PPID != 1 || procs[1].CoordinatorLayer != "exec" {
@@ -1013,7 +1013,7 @@ func TestProcAgySidecarParserAndVerify(t *testing.T) {
 	}
 
 	// Verify TOCTOU identity check catches PID reuse / changed StartTicks / changed cmdline.
-	act := sidecarReapAction{PID: 2001, Bead: "task-1", GeminiDir: procs[0].GeminiDir, StartTicks: 1000000}
+	act := sidecarReapAction{PID: 2001, Task: "task-1", GeminiDir: procs[0].GeminiDir, StartTicks: 1000000}
 	if !verifyProcAgySidecar(procRoot, os.Getuid(), act) {
 		t.Fatal("verifyProcAgySidecar should pass for exact matching process")
 	}
@@ -1022,9 +1022,9 @@ func TestProcAgySidecarParserAndVerify(t *testing.T) {
 	if verifyProcAgySidecar(procRoot, os.Getuid(), badTicks) {
 		t.Fatal("verifyProcAgySidecar must reject mismatched StartTicks (PID reuse)")
 	}
-	badBead := act
-	badBead.Bead = "task-other"
-	if verifyProcAgySidecar(procRoot, os.Getuid(), badBead) {
+	badTask := act
+	badTask.Task = "task-other"
+	if verifyProcAgySidecar(procRoot, os.Getuid(), badTask) {
 		t.Fatal("verifyProcAgySidecar must reject mismatched QUARTERMASTER_BEAD")
 	}
 }
@@ -1056,37 +1056,37 @@ func TestPlanAndSweepAgySidecarsAndKeyringSentinel(t *testing.T) {
 	failPR := openPR()
 	failPR.Checks = []Check{{Name: "test", Status: "COMPLETED", Conclusion: "FAILURE"}}
 	threads := []Thread{
-		thread(Bead{ID: "task-idle-old", Status: StatusNeedsMe}, agent("done", 1), nil),
-		thread(Bead{ID: "task-idle-fresh", Status: StatusNeedsMe}, agent("done", 1), nil),
-		thread(Bead{ID: "task-working", Status: StatusInProgress}, agent("working", 1), nil),
-		thread(Bead{ID: "task-focused", Status: StatusNeedsMe}, agent("done", 1), nil),
-		thread(Bead{ID: "task-review", Status: StatusInProgress}, agent("idle", 1), openPR()),
-		thread(Bead{ID: "task-failing", Status: StatusInProgress}, agent("idle", 1), failPR),
-		thread(Bead{ID: "task-rollout", Status: StatusInProgress, Labels: []string{LabelRollingOut}}, agent("idle", 1), nil),
-		thread(Bead{ID: "task-liveask", Status: StatusNeedsMe}, agent("idle", 1), nil),
+		thread(Task{ID: "task-idle-old", Status: StatusNeedsMe}, agent("done", 1), nil),
+		thread(Task{ID: "task-idle-fresh", Status: StatusNeedsMe}, agent("done", 1), nil),
+		thread(Task{ID: "task-working", Status: StatusInProgress}, agent("working", 1), nil),
+		thread(Task{ID: "task-focused", Status: StatusNeedsMe}, agent("done", 1), nil),
+		thread(Task{ID: "task-review", Status: StatusInProgress}, agent("idle", 1), openPR()),
+		thread(Task{ID: "task-failing", Status: StatusInProgress}, agent("idle", 1), failPR),
+		thread(Task{ID: "task-rollout", Status: StatusInProgress, Labels: []string{LabelRollingOut}}, agent("idle", 1), nil),
+		thread(Task{ID: "task-liveask", Status: StatusNeedsMe}, agent("idle", 1), nil),
 	}
 
 	procs := []agySidecarProc{
-		// Eligible: orphaned (dead owner PID), closed bead, just-reaped pane, detached past grace, long-idle >6h.
-		{PID: 101, PPID: 9001, OwnerPID: 9001, GeminiDir: "/h/acp-home-9001-a", Bead: "task-orphan", Age: 2 * time.Minute, Cwd: wtDir},
-		{PID: 102, PPID: 9002, OwnerPID: 9002, GeminiDir: "/h/acp-home-9002-b", Bead: "task-closed", PaneID: "w1:p-task-closed", Age: 20 * time.Minute, Cwd: wtDir},
-		{PID: 103, PPID: 9003, OwnerPID: 9003, GeminiDir: "/h/acp-home-9003-c", Bead: "task-just-reaped", Age: time.Minute, Cwd: wtDir},
-		{PID: 104, PPID: 9004, OwnerPID: 9004, GeminiDir: "/h/acp-home-9004-d", Bead: "task-detached", Age: 15 * time.Minute, Cwd: wtDir},
-		{PID: 105, PPID: 9005, OwnerPID: 9005, GeminiDir: "/h/acp-home-9005-e", Bead: "task-idle-old", PaneID: "w1:p-task-idle-old", Age: 7 * time.Hour, Cwd: wtDir},
+		// Eligible: orphaned (dead owner PID), closed task, just-reaped pane, detached past grace, long-idle >6h.
+		{PID: 101, PPID: 9001, OwnerPID: 9001, GeminiDir: "/h/acp-home-9001-a", Task: "task-orphan", Age: 2 * time.Minute, Cwd: wtDir},
+		{PID: 102, PPID: 9002, OwnerPID: 9002, GeminiDir: "/h/acp-home-9002-b", Task: "task-closed", PaneID: "w1:p-task-closed", Age: 20 * time.Minute, Cwd: wtDir},
+		{PID: 103, PPID: 9003, OwnerPID: 9003, GeminiDir: "/h/acp-home-9003-c", Task: "task-just-reaped", Age: time.Minute, Cwd: wtDir},
+		{PID: 104, PPID: 9004, OwnerPID: 9004, GeminiDir: "/h/acp-home-9004-d", Task: "task-detached", Age: 15 * time.Minute, Cwd: wtDir},
+		{PID: 105, PPID: 9005, OwnerPID: 9005, GeminiDir: "/h/acp-home-9005-e", Task: "task-idle-old", PaneID: "w1:p-task-idle-old", Age: 7 * time.Hour, Cwd: wtDir},
 		// Strictly protected: coordinator, desk, exec, interactive/non-QM, self PID/pane, active workers.
-		{PID: 201, PPID: 8001, OwnerPID: 8001, GeminiDir: "/h/acp-home-8001-a", Bead: "", Age: 10 * time.Hour, Cwd: coordDir},
-		{PID: 202, PPID: 8002, OwnerPID: 8002, GeminiDir: "/h/acp-home-8002-b", Bead: "", PaneID: "w1:p-quartermaster-desk", Age: 10 * time.Hour, Cwd: deskDir},
-		{PID: 203, PPID: 8003, OwnerPID: 8003, GeminiDir: "/h/acp-home-8003-c", Bead: "task-exec", CoordinatorLayer: "exec", Age: 10 * time.Hour, Cwd: coordDir},
-		{PID: 204, PPID: 8004, OwnerPID: 8004, GeminiDir: "/h/acp-home-8004-d", Bead: "task-self-cwd", Age: 10 * time.Hour, Cwd: deskDir},
-		{PID: 205, PPID: 8005, OwnerPID: 8005, GeminiDir: "/h/acp-home-8005-e", Bead: "task-idle-fresh", PaneID: "w1:p-task-idle-fresh", Age: 2 * time.Hour, Cwd: wtDir},
-		{PID: 206, PPID: 8006, OwnerPID: 8006, GeminiDir: "/h/acp-home-8006-f", Bead: "task-working", PaneID: "w1:p-task-working", Age: 10 * time.Hour, Cwd: wtDir},
-		{PID: 207, PPID: 8007, OwnerPID: 8007, GeminiDir: "/h/acp-home-8007-g", Bead: "task-focused", PaneID: "w1:p-task-focused", Age: 10 * time.Hour, Cwd: wtDir},
-		{PID: 208, PPID: 8008, OwnerPID: 8008, GeminiDir: "/h/acp-home-8008-h", Bead: "task-review", PaneID: "w1:p-task-review", Age: 10 * time.Hour, Cwd: wtDir},
-		{PID: 209, PPID: 8009, OwnerPID: 8009, GeminiDir: "/h/acp-home-8009-i", Bead: "task-failing", PaneID: "w1:p-task-failing", Age: 10 * time.Hour, Cwd: wtDir},
-		{PID: 210, PPID: 8010, OwnerPID: 8010, GeminiDir: "/h/acp-home-8010-j", Bead: "task-rollout", PaneID: "w1:p-task-rollout", Age: 10 * time.Hour, Cwd: wtDir},
-		{PID: 211, PPID: 8011, OwnerPID: 8011, GeminiDir: "/h/acp-home-8011-k", Bead: "task-liveask", PaneID: "w1:p-task-liveask", Age: 10 * time.Hour, Cwd: wtDir},
-		{PID: 212, PPID: 8012, OwnerPID: 8012, GeminiDir: "/h/acp-home-8012-l", Bead: "task-rpc", PaneID: "w1:p-task-rpc", Age: 10 * time.Hour, Cwd: wtDir},
-		{PID: 213, PPID: 8013, OwnerPID: 8013, GeminiDir: "/h/acp-home-8013-m", Bead: "task-self-pane", PaneID: "w1:p-self", Age: 10 * time.Hour, Cwd: wtDir},
+		{PID: 201, PPID: 8001, OwnerPID: 8001, GeminiDir: "/h/acp-home-8001-a", Task: "", Age: 10 * time.Hour, Cwd: coordDir},
+		{PID: 202, PPID: 8002, OwnerPID: 8002, GeminiDir: "/h/acp-home-8002-b", Task: "", PaneID: "w1:p-quartermaster-desk", Age: 10 * time.Hour, Cwd: deskDir},
+		{PID: 203, PPID: 8003, OwnerPID: 8003, GeminiDir: "/h/acp-home-8003-c", Task: "task-exec", CoordinatorLayer: "exec", Age: 10 * time.Hour, Cwd: coordDir},
+		{PID: 204, PPID: 8004, OwnerPID: 8004, GeminiDir: "/h/acp-home-8004-d", Task: "task-self-cwd", Age: 10 * time.Hour, Cwd: deskDir},
+		{PID: 205, PPID: 8005, OwnerPID: 8005, GeminiDir: "/h/acp-home-8005-e", Task: "task-idle-fresh", PaneID: "w1:p-task-idle-fresh", Age: 2 * time.Hour, Cwd: wtDir},
+		{PID: 206, PPID: 8006, OwnerPID: 8006, GeminiDir: "/h/acp-home-8006-f", Task: "task-working", PaneID: "w1:p-task-working", Age: 10 * time.Hour, Cwd: wtDir},
+		{PID: 207, PPID: 8007, OwnerPID: 8007, GeminiDir: "/h/acp-home-8007-g", Task: "task-focused", PaneID: "w1:p-task-focused", Age: 10 * time.Hour, Cwd: wtDir},
+		{PID: 208, PPID: 8008, OwnerPID: 8008, GeminiDir: "/h/acp-home-8008-h", Task: "task-review", PaneID: "w1:p-task-review", Age: 10 * time.Hour, Cwd: wtDir},
+		{PID: 209, PPID: 8009, OwnerPID: 8009, GeminiDir: "/h/acp-home-8009-i", Task: "task-failing", PaneID: "w1:p-task-failing", Age: 10 * time.Hour, Cwd: wtDir},
+		{PID: 210, PPID: 8010, OwnerPID: 8010, GeminiDir: "/h/acp-home-8010-j", Task: "task-rollout", PaneID: "w1:p-task-rollout", Age: 10 * time.Hour, Cwd: wtDir},
+		{PID: 211, PPID: 8011, OwnerPID: 8011, GeminiDir: "/h/acp-home-8011-k", Task: "task-liveask", PaneID: "w1:p-task-liveask", Age: 10 * time.Hour, Cwd: wtDir},
+		{PID: 212, PPID: 8012, OwnerPID: 8012, GeminiDir: "/h/acp-home-8012-l", Task: "task-rpc", PaneID: "w1:p-task-rpc", Age: 10 * time.Hour, Cwd: wtDir},
+		{PID: 213, PPID: 8013, OwnerPID: 8013, GeminiDir: "/h/acp-home-8013-m", Task: "task-self-pane", PaneID: "w1:p-self", Age: 10 * time.Hour, Cwd: wtDir},
 	}
 
 	acts := planSidecarReaps(sidecarPlanInput{
@@ -1103,7 +1103,7 @@ func TestPlanAndSweepAgySidecarsAndKeyringSentinel(t *testing.T) {
 		Agents:         agents,
 		AgentsComplete: true,
 		Protected:      reaperProtectedAgents(defaultConfig()),
-		ClosedBeads:    map[string]bool{"task-closed": true},
+		ClosedTasks:    map[string]bool{"task-closed": true},
 		JustReaped:     map[string]bool{"task-just-reaped": true},
 		HasLiveAsk:     func(a *Agent) bool { return a != nil && a.Name == "task-liveask" },
 		PIDAlive:       func(pid int) bool { return pid != 9001 },
@@ -1123,20 +1123,20 @@ func TestPlanAndSweepAgySidecarsAndKeyringSentinel(t *testing.T) {
 		t.Fatalf("planned sidecar PIDs = %v, want %v (actions=%+v)", gotPIDs, wantPIDs, acts)
 	}
 
-	// Incomplete listing fails closed for closed-bead (non-justReaped) sidecars.
+	// Incomplete listing fails closed for closed-task (non-justReaped) sidecars.
 	incompleteActs := planSidecarReaps(sidecarPlanInput{
-		Procs:          []agySidecarProc{{PID: 102, PPID: 9002, OwnerPID: 9002, GeminiDir: "/h/acp-home-9002-b", Bead: "task-closed", Age: 20 * time.Minute}},
+		Procs:          []agySidecarProc{{PID: 102, PPID: 9002, OwnerPID: 9002, GeminiDir: "/h/acp-home-9002-b", Task: "task-closed", Age: 20 * time.Minute}},
 		Agents:         map[string]Agent{},
 		AgentsComplete: false,
 		Protected:      reaperProtectedAgents(defaultConfig()),
-		ClosedBeads:    map[string]bool{"task-closed": true},
+		ClosedTasks:    map[string]bool{"task-closed": true},
 		PIDAlive:       func(int) bool { return true },
 		FinishedGrace:  10 * time.Minute,
 		SidecarTTL:     6 * time.Hour,
 		Now:            now,
 	})
 	if len(incompleteActs) != 0 {
-		t.Fatalf("incomplete listing must fail closed for closed-bead sidecars: %+v", incompleteActs)
+		t.Fatalf("incomplete listing must fail closed for closed-task sidecars: %+v", incompleteActs)
 	}
 
 	// Keyring sentinel cleanup: fresh kept when force=false, stale removed, symlink refused fail-closed.
@@ -1213,9 +1213,9 @@ func TestSweepAgySidecarsIntegrationAndTOCTOU(t *testing.T) {
 				listSidecars: func(time.Time) ([]agySidecarProc, error) {
 					listCalls++
 					return []agySidecarProc{
-						{PID: 7000, PPID: 6000, OwnerPID: 6000, GeminiDir: "/h/acp-home-6000-g", Bead: "task-grace", PaneID: "w1:p-task-grace", Age: 2 * time.Minute},
-						{PID: 7001, PPID: 6001, OwnerPID: 6001, GeminiDir: "/h/acp-home-6001-r", Bead: "task-reaped", PaneID: "w1:p-task-reaped", Age: 20 * time.Minute},
-						{PID: 7002, PPID: 1, OwnerPID: 6002, GeminiDir: "/h/acp-home-6002-o", Bead: "task-orphan", Age: 30 * time.Minute},
+						{PID: 7000, PPID: 6000, OwnerPID: 6000, GeminiDir: "/h/acp-home-6000-g", Task: "task-grace", PaneID: "w1:p-task-grace", Age: 2 * time.Minute},
+						{PID: 7001, PPID: 6001, OwnerPID: 6001, GeminiDir: "/h/acp-home-6001-r", Task: "task-reaped", PaneID: "w1:p-task-reaped", Age: 20 * time.Minute},
+						{PID: 7002, PPID: 1, OwnerPID: 6002, GeminiDir: "/h/acp-home-6002-o", Task: "task-orphan", Age: 30 * time.Minute},
 					}, nil
 				},
 				verifySidecar: func(act sidecarReapAction) bool { return verifyOK[act.PID] },
@@ -1281,7 +1281,7 @@ func TestEffectiveSidecarEnvAcceptsRealHerdrBinPath(t *testing.T) {
 		name      string
 		h         Herdr
 		statePath string
-		beadsDir  string
+		tasksDir  string
 		look      func(string) (string, error)
 		want      bool
 	}{
@@ -1290,7 +1290,7 @@ func TestEffectiveSidecarEnvAcceptsRealHerdrBinPath(t *testing.T) {
 		{"bare herdr resolving into temp dir", Herdr{bin: "herdr"}, liveState, "", lookTemp, false},
 		{"temp HERDR_BIN_PATH stub", Herdr{bin: filepath.Join(tmp, "herdr")}, liveState, "", lookSystem, false},
 		{"temp state dir rejects live bin", Herdr{bin: "/usr/bin/herdr"}, tmp, "", lookSystem, false},
-		{"temp beads dir rejects live bin", Herdr{bin: "/usr/bin/herdr"}, liveState, tmp, lookSystem, false},
+		{"temp tasks dir rejects live bin", Herdr{bin: "/usr/bin/herdr"}, liveState, tmp, lookSystem, false},
 		{"temp socket rejects live bin", Herdr{bin: "/usr/bin/herdr", socket: filepath.Join(tmp, "herdr.sock")}, liveState, "", lookSystem, false},
 		{"remote machine rejected", Herdr{bin: "/usr/bin/herdr", machine: "remote-box"}, liveState, "", lookSystem, false},
 		{"remote host rejected", Herdr{bin: "/usr/bin/herdr", host: "remote-box"}, liveState, "", lookSystem, false},
@@ -1298,8 +1298,8 @@ func TestEffectiveSidecarEnvAcceptsRealHerdrBinPath(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := liveSidecarAllowedWith(tc.h, tc.statePath, tc.beadsDir, tempDirs, tc.look); got != tc.want {
-				t.Fatalf("liveSidecarAllowedWith(%+v, %q, %q) = %v, want %v", tc.h, tc.statePath, tc.beadsDir, got, tc.want)
+			if got := liveSidecarAllowedWith(tc.h, tc.statePath, tc.tasksDir, tempDirs, tc.look); got != tc.want {
+				t.Fatalf("liveSidecarAllowedWith(%+v, %q, %q) = %v, want %v", tc.h, tc.statePath, tc.tasksDir, got, tc.want)
 			}
 		})
 	}
@@ -1312,7 +1312,7 @@ func TestEffectiveSidecarEnvAcceptsRealHerdrBinPath(t *testing.T) {
 	if !ok {
 		t.Fatal("effectiveSidecarEnv must allow real HERDR_BIN_PATH=/usr/bin/herdr with non-temp stateDir")
 	}
-	if senv.listSidecars == nil || senv.verifySidecar == nil || senv.terminate == nil || senv.isRPCBead == nil {
+	if senv.listSidecars == nil || senv.verifySidecar == nil || senv.terminate == nil || senv.isRPCTask == nil {
 		t.Fatalf("effectiveSidecarEnv returned incomplete callbacks: %+v", senv)
 	}
 
@@ -1380,10 +1380,10 @@ func TestSidecarReapRefusesAfterGuardRefusalAndReobservesFreshHerdr(t *testing.T
 				sidecar: &sidecarReapEnv{
 					listSidecars: func(time.Time) ([]agySidecarProc, error) {
 						return []agySidecarProc{
-							{PID: 8101, PPID: 7101, OwnerPID: 7101, GeminiDir: "/h/acp-home-7101-a", Bead: "task-wake", PaneID: "w1:p-task-wake", Age: 20 * time.Minute},
-							{PID: 8102, PPID: 7102, OwnerPID: 7102, GeminiDir: "/h/acp-home-7102-b", Bead: "task-focus", PaneID: "w1:p-task-focus", Age: 20 * time.Minute},
-							{PID: 8103, PPID: 7103, OwnerPID: 7103, GeminiDir: "/h/acp-home-7103-c", Bead: "task-ask", PaneID: "w1:p-task-ask", Age: 20 * time.Minute},
-							{PID: 8104, PPID: 7104, OwnerPID: 7104, GeminiDir: "/h/acp-home-7104-d", Bead: "task-failclose", PaneID: "w1:p-task-failclose", Age: 20 * time.Minute},
+							{PID: 8101, PPID: 7101, OwnerPID: 7101, GeminiDir: "/h/acp-home-7101-a", Task: "task-wake", PaneID: "w1:p-task-wake", Age: 20 * time.Minute},
+							{PID: 8102, PPID: 7102, OwnerPID: 7102, GeminiDir: "/h/acp-home-7102-b", Task: "task-focus", PaneID: "w1:p-task-focus", Age: 20 * time.Minute},
+							{PID: 8103, PPID: 7103, OwnerPID: 7103, GeminiDir: "/h/acp-home-7103-c", Task: "task-ask", PaneID: "w1:p-task-ask", Age: 20 * time.Minute},
+							{PID: 8104, PPID: 7104, OwnerPID: 7104, GeminiDir: "/h/acp-home-7104-d", Task: "task-failclose", PaneID: "w1:p-task-failclose", Age: 20 * time.Minute},
 						}, nil
 					},
 					verifySidecar: func(sidecarReapAction) bool { return true },
@@ -1449,9 +1449,9 @@ func TestSidecarReapRefusesAfterGuardRefusalAndReobservesFreshHerdr(t *testing.T
 				sidecar: &sidecarReapEnv{
 					listSidecars: func(time.Time) ([]agySidecarProc, error) {
 						return []agySidecarProc{
-							{PID: 8201, PPID: 7201, OwnerPID: 7201, GeminiDir: "/h/acp-home-7201-a", Bead: "task-midtick-wake", PaneID: "w1:p-wake", Age: 8 * time.Hour},
-							{PID: 8202, PPID: 7202, OwnerPID: 7202, GeminiDir: "/h/acp-home-7202-b", Bead: "task-midtick-focus", PaneID: "w1:p-focus", Age: 8 * time.Hour},
-							{PID: 8203, PPID: 7203, OwnerPID: 7203, GeminiDir: "/h/acp-home-7203-c", Bead: "task-midtick-seq", PaneID: "w1:p-seq", Age: 8 * time.Hour},
+							{PID: 8201, PPID: 7201, OwnerPID: 7201, GeminiDir: "/h/acp-home-7201-a", Task: "task-midtick-wake", PaneID: "w1:p-wake", Age: 8 * time.Hour},
+							{PID: 8202, PPID: 7202, OwnerPID: 7202, GeminiDir: "/h/acp-home-7202-b", Task: "task-midtick-focus", PaneID: "w1:p-focus", Age: 8 * time.Hour},
+							{PID: 8203, PPID: 7203, OwnerPID: 7203, GeminiDir: "/h/acp-home-7203-c", Task: "task-midtick-seq", PaneID: "w1:p-seq", Age: 8 * time.Hour},
 						}, nil
 					},
 					verifySidecar: func(sidecarReapAction) bool { return true },
@@ -1475,7 +1475,7 @@ func TestSidecarReapRefusesAfterGuardRefusalAndReobservesFreshHerdr(t *testing.T
 		}
 	})
 
-	t.Run("reapClosedBeadPanesWithEnv skips sidecar kill after guard refusal or mid-run pane start", func(t *testing.T) {
+	t.Run("reapClosedTaskPanesWithEnv skips sidecar kill after guard refusal or mid-run pane start", func(t *testing.T) {
 		// Case 1: initial observe sees done unfocused pane, guard observe sees working -> neither pane nor sidecar reaped.
 		obsCall := 0
 		var terminated []int
@@ -1492,7 +1492,7 @@ func TestSidecarReapRefusesAfterGuardRefusalAndReobservesFreshHerdr(t *testing.T
 			sidecar: &sidecarReapEnv{
 				listSidecars: func(time.Time) ([]agySidecarProc, error) {
 					return []agySidecarProc{
-						{PID: 8301, PPID: 7301, OwnerPID: 7301, GeminiDir: "/h/acp-home-7301-a", Bead: "task-close", PaneID: "w1:p-task-close", Age: 20 * time.Minute},
+						{PID: 8301, PPID: 7301, OwnerPID: 7301, GeminiDir: "/h/acp-home-7301-a", Task: "task-close", PaneID: "w1:p-task-close", Age: 20 * time.Minute},
 					}, nil
 				},
 				verifySidecar: func(sidecarReapAction) bool { return true },
@@ -1501,7 +1501,7 @@ func TestSidecarReapRefusesAfterGuardRefusalAndReobservesFreshHerdr(t *testing.T
 				selfPID:       9999,
 			},
 		}
-		if n := reapClosedBeadPanesWithEnv(defaultConfig(), Herdr{}, env, "task-close", now, nil); n != 0 || len(terminated) != 0 {
+		if n := reapClosedTaskPanesWithEnv(defaultConfig(), Herdr{}, env, "task-close", now, nil); n != 0 || len(terminated) != 0 {
 			t.Fatalf("guard refusal: reaped=%d terminated=%v, want 0/none", n, terminated)
 		}
 
@@ -1521,7 +1521,7 @@ func TestSidecarReapRefusesAfterGuardRefusalAndReobservesFreshHerdr(t *testing.T
 			sidecar: &sidecarReapEnv{
 				listSidecars: func(time.Time) ([]agySidecarProc, error) {
 					return []agySidecarProc{
-						{PID: 8302, PPID: 7302, OwnerPID: 7302, GeminiDir: "/h/acp-home-7302-b", Bead: "task-close", PaneID: "w1:p-task-close", Age: 20 * time.Minute},
+						{PID: 8302, PPID: 7302, OwnerPID: 7302, GeminiDir: "/h/acp-home-7302-b", Task: "task-close", PaneID: "w1:p-task-close", Age: 20 * time.Minute},
 					}, nil
 				},
 				verifySidecar: func(sidecarReapAction) bool { return true },
@@ -1530,7 +1530,7 @@ func TestSidecarReapRefusesAfterGuardRefusalAndReobservesFreshHerdr(t *testing.T
 				selfPID:       9999,
 			},
 		}
-		if n := reapClosedBeadPanesWithEnv(defaultConfig(), Herdr{}, env2, "task-close", now, nil); n != 0 || len(terminated2) != 0 {
+		if n := reapClosedTaskPanesWithEnv(defaultConfig(), Herdr{}, env2, "task-close", now, nil); n != 0 || len(terminated2) != 0 {
 			t.Fatalf("mid-run wakeup: reaped=%d terminated=%v, want 0/none", n, terminated2)
 		}
 	})
@@ -1598,9 +1598,9 @@ func TestSidecarProtectsPrimaryLayerRPCRunnerVerifierAndZombies(t *testing.T) {
 	// verifyProcAgySidecar also rejects protected env and zombie processes fail-closed.
 	for _, pid := range []int{3001, 3002, 3003, 3004, 3005, 3006, 3007} {
 		p := byPID[pid]
-		act := sidecarReapAction{PID: pid, Bead: p.Bead, GeminiDir: p.GeminiDir, StartTicks: 1000000}
+		act := sidecarReapAction{PID: pid, Task: p.Task, GeminiDir: p.GeminiDir, StartTicks: 1000000}
 		if pid == 3007 {
-			act = sidecarReapAction{PID: 3007, Bead: "task-zombie", GeminiDir: "/h/acp-home-2907-x", StartTicks: 1000000}
+			act = sidecarReapAction{PID: 3007, Task: "task-zombie", GeminiDir: "/h/acp-home-2907-x", StartTicks: 1000000}
 		}
 		if verifyProcAgySidecar(procRoot, os.Getuid(), act) {
 			t.Fatalf("verifyProcAgySidecar must reject protected/zombie pid %d", pid)
@@ -1614,8 +1614,8 @@ func TestSidecarProtectsPrimaryLayerRPCRunnerVerifierAndZombies(t *testing.T) {
 		Agents:         map[string]Agent{},
 		AgentsComplete: true,
 		Protected:      reaperProtectedAgents(defaultConfig()),
-		ClosedBeads:    map[string]bool{"task-rpc-env": true, "task-rpc-disk": true, "task-layer-exec": true},
-		IsRPCBead:      func(id string) bool { return id == "task-rpc-disk" },
+		ClosedTasks:    map[string]bool{"task-rpc-env": true, "task-rpc-disk": true, "task-layer-exec": true},
+		IsRPCTask:      func(id string) bool { return id == "task-rpc-disk" },
 		PIDAlive:       func(int) bool { return true },
 		FinishedGrace:  10 * time.Minute,
 		SidecarTTL:     6 * time.Hour,
@@ -1626,10 +1626,10 @@ func TestSidecarProtectsPrimaryLayerRPCRunnerVerifierAndZombies(t *testing.T) {
 		gotPIDs = append(gotPIDs, a.PID)
 	}
 	if !slices.Equal(gotPIDs, []int{3009}) {
-		t.Fatalf("planned sidecar PIDs = %v, want only [3009] (all layer/rpc/inbox/verifier/isRPCBead protected)", gotPIDs)
+		t.Fatalf("planned sidecar PIDs = %v, want only [3009] (all layer/rpc/inbox/verifier/isRPCTask protected)", gotPIDs)
 	}
 
-	// Fail-closed when verifySidecar == nil in both sweepAgySidecars and reapClosedBeadPanesWithEnv.
+	// Fail-closed when verifySidecar == nil in both sweepAgySidecars and reapClosedTaskPanesWithEnv.
 	sentinel := filepath.Join(t.TempDir(), antigravityKeyringSentinelName)
 	if err := os.WriteFile(sentinel, []byte("timeout"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1640,7 +1640,7 @@ func TestSidecarProtectsPrimaryLayerRPCRunnerVerifierAndZombies(t *testing.T) {
 	var killed []int
 	nilVerifySidecar := &sidecarReapEnv{
 		listSidecars: func(time.Time) ([]agySidecarProc, error) {
-			return []agySidecarProc{{PID: 3009, PPID: 1, OwnerPID: 2909, GeminiDir: "/h/acp-home-2909-x", Bead: "task-close", Age: time.Hour}}, nil
+			return []agySidecarProc{{PID: 3009, PPID: 1, OwnerPID: 2909, GeminiDir: "/h/acp-home-2909-x", Task: "task-close", Age: time.Hour}}, nil
 		},
 		verifySidecar: nil,
 		terminate:     func(pid int) error { killed = append(killed, pid); return nil },
@@ -1663,14 +1663,14 @@ func TestSidecarProtectsPrimaryLayerRPCRunnerVerifierAndZombies(t *testing.T) {
 	if len(killed) != 0 {
 		t.Fatalf("sweepAgySidecars with verifySidecar==nil killed %v, want none", killed)
 	}
-	reapClosedBeadPanesWithEnv(defaultConfig(), Herdr{}, &paneReapEnv{
+	reapClosedTaskPanesWithEnv(defaultConfig(), Herdr{}, &paneReapEnv{
 		observe:    observeAgents(nil),
 		closePane:  func(string, string) error { return nil },
 		selfPaneID: func() string { return "" },
 		sidecar:    nilVerifySidecar,
 	}, "task-close", now, nil)
 	if len(killed) != 0 {
-		t.Fatalf("reapClosedBeadPanesWithEnv with verifySidecar==nil killed %v, want none", killed)
+		t.Fatalf("reapClosedTaskPanesWithEnv with verifySidecar==nil killed %v, want none", killed)
 	}
 	if _, err := os.Stat(sentinel); err != nil {
 		t.Fatalf("fresh sentinel should survive when verifySidecar==nil failed closed: %v", err)
@@ -1678,48 +1678,48 @@ func TestSidecarProtectsPrimaryLayerRPCRunnerVerifierAndZombies(t *testing.T) {
 }
 
 func TestSupersededReviewKeepsActiveReviewerDuringChangesRequested(t *testing.T) {
-	// Uncapped changes_requested (MaxRounds=0): active round-1/2 ReviewerBead stays alive for next round; prior rev-1 is superseded.
+	// Uncapped changes_requested (MaxRounds=0): active round-1/2 ReviewerTask stays alive for next round; prior rev-1 is superseded.
 	rlUncapped := ReviewLoopState{
-		Bead:             "impl-1",
+		Task:             "impl-1",
 		State:            reviewStateChanges,
 		CurrentRound:     1,
 		MaxRounds:        0,
-		ReviewerBead:     "rev-2",
+		ReviewerTask:     "rev-2",
 		ReviewerSpawned:  true,
 		SpawnedReviewers: []string{"rev-1", "rev-2"},
 	}
-	if got := supersededReviewBeads(rlUncapped); !slices.Equal(got, []string{"rev-1"}) {
+	if got := supersededReviewTasks(rlUncapped); !slices.Equal(got, []string{"rev-1"}) {
 		t.Fatalf("uncapped changes_requested superseded = %v, want [rev-1] (rev-2 must stay alive)", got)
 	}
 
-	// Below explicit round cap (round 1 of 3): active ReviewerBead stays alive.
+	// Below explicit round cap (round 1 of 3): active ReviewerTask stays alive.
 	rlBelowCap := rlUncapped
 	rlBelowCap.MaxRounds = 3
-	if got := supersededReviewBeads(rlBelowCap); !slices.Equal(got, []string{"rev-1"}) {
+	if got := supersededReviewTasks(rlBelowCap); !slices.Equal(got, []string{"rev-1"}) {
 		t.Fatalf("below-cap changes_requested superseded = %v, want [rev-1]", got)
 	}
 
-	// At explicit round cap (round 2 of 2): active ReviewerBead becomes superseded.
+	// At explicit round cap (round 2 of 2): active ReviewerTask becomes superseded.
 	rlAtCap := rlUncapped
 	rlAtCap.CurrentRound = 2
 	rlAtCap.MaxRounds = 2
-	if got := supersededReviewBeads(rlAtCap); !slices.Equal(got, []string{"rev-1", "rev-2"}) {
+	if got := supersededReviewTasks(rlAtCap); !slices.Equal(got, []string{"rev-1", "rev-2"}) {
 		t.Fatalf("at-cap changes_requested superseded = %v, want [rev-1 rev-2]", got)
 	}
 
-	// Approved and escalated mark spawned ReviewerBead superseded, but never an externally attached reviewer.
+	// Approved and escalated mark spawned ReviewerTask superseded, but never an externally attached reviewer.
 	rlApproved := rlUncapped
 	rlApproved.State = reviewStateApproved
-	if got := supersededReviewBeads(rlApproved); !slices.Equal(got, []string{"rev-1", "rev-2"}) {
+	if got := supersededReviewTasks(rlApproved); !slices.Equal(got, []string{"rev-1", "rev-2"}) {
 		t.Fatalf("approved superseded = %v, want [rev-1 rev-2]", got)
 	}
 	rlExternal := ReviewLoopState{
-		Bead:            "impl-1",
+		Task:            "impl-1",
 		State:           reviewStateApproved,
-		ReviewerBead:    "rev-ext",
+		ReviewerTask:    "rev-ext",
 		ReviewerSpawned: false,
 	}
-	if got := supersededReviewBeads(rlExternal); len(got) != 0 {
+	if got := supersededReviewTasks(rlExternal); len(got) != 0 {
 		t.Fatalf("externally attached reviewer should not be superseded: %v", got)
 	}
 
@@ -1749,8 +1749,8 @@ func TestSupersededReviewKeepsActiveReviewerDuringChangesRequested(t *testing.T)
 			sidecar: &sidecarReapEnv{
 				listSidecars: func(time.Time) ([]agySidecarProc, error) {
 					return []agySidecarProc{
-						{PID: 8401, PPID: 7401, OwnerPID: 7401, GeminiDir: "/h/acp-home-7401-a", Bead: "rev-1", PaneID: "w1:p-rev-1", Age: 20 * time.Minute},
-						{PID: 8402, PPID: 7402, OwnerPID: 7402, GeminiDir: "/h/acp-home-7402-b", Bead: "rev-2", PaneID: "w1:p-rev-2", Age: 20 * time.Minute},
+						{PID: 8401, PPID: 7401, OwnerPID: 7401, GeminiDir: "/h/acp-home-7401-a", Task: "rev-1", PaneID: "w1:p-rev-1", Age: 20 * time.Minute},
+						{PID: 8402, PPID: 7402, OwnerPID: 7402, GeminiDir: "/h/acp-home-7402-b", Task: "rev-2", PaneID: "w1:p-rev-2", Age: 20 * time.Minute},
 					}, nil
 				},
 				verifySidecar: func(sidecarReapAction) bool { return true },
@@ -1785,7 +1785,7 @@ func TestCollectSupersededHelpersUsesBatchListers(t *testing.T) {
 	var threads []Thread
 	for _, id := range []string{"t1", "t2", "t3", "t4", "t5"} {
 		a := agents[id]
-		threads = append(threads, Thread{Bead: Bead{ID: id, Status: StatusInProgress}, Agent: &a}.derive())
+		threads = append(threads, Thread{Task: Task{ID: id, Status: StatusInProgress}, Agent: &a}.derive())
 	}
 	reviewCalls := 0
 	tk := Ticker{
@@ -1797,9 +1797,9 @@ func TestCollectSupersededHelpersUsesBatchListers(t *testing.T) {
 			listReviewLoops: func() ([]ReviewLoopState, error) {
 				reviewCalls++
 				return []ReviewLoopState{{
-					Bead:             "t1",
+					Task:             "t1",
 					State:            reviewStateApproved,
-					ReviewerBead:     "rev-o",
+					ReviewerTask:     "rev-o",
 					ReviewerSpawned:  true,
 					SpawnedReviewers: []string{"rev-o"},
 				}}, nil

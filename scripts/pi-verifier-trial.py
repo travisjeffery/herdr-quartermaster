@@ -27,7 +27,7 @@ for path in (repo, config, state, bins):
 
 env = os.environ.copy()
 env.update(QUARTERMASTER_CONFIG_DIR=str(config), QUARTERMASTER_STATE_DIR=str(state),
-           BEADS_DIR=str(root / "fixture-beads"), FIXTURE_ROOT=str(root),
+           BEADS_DIR=str(root / "fixture-tasks"), FIXTURE_ROOT=str(root),
            FIXTURE_REAL_PI=real_pi, GOMAXPROCS="2")
 env["PATH"] = str(bins) + os.pathsep + env["PATH"]
 config.joinpath("config.toml").write_text(

@@ -35,7 +35,7 @@ func TestFreshHandoffCheckpointAndExit(t *testing.T) {
 			info := adoptionProcessInfo{ShellPID: os.Getpid(), Procs: []adoptionProcess{{PID: child.Process.Pid, Cwd: cwd}}}
 			h := adoptionHerdr(t, []Agent{a}, info, []Worktree{{Linked: true, Path: cwd}})
 			cfg := Config{Repo: cwd, BranchPrefix: "tj/", Agents: map[string]AgentConfig{"pi": {Args: []string{}}}}
-			b := Bead{ID: "b-1", Status: StatusNeedsMe, Assignee: kind, Notes: "Pending permission remains unanswered"}
+			b := Task{ID: "b-1", Status: StatusNeedsMe, Assignee: kind, Notes: "Pending permission remains unanswered"}
 			if err := handoffPrepare(cfg, h, b, a.PaneID, input); err != nil {
 				t.Fatal(err)
 			}
@@ -89,13 +89,13 @@ func TestFreshHandoffCheckpointAndExit(t *testing.T) {
 
 func TestFreshHandoffSeedIsDurableAndNeverOverwritten(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
-	w := rpcWorker{Bead: "b-1", Cwd: t.TempDir(), Handoff: &rpcHandoff{Context: "Unanswered question; no approval"}}
+	w := rpcWorker{Task: "b-1", Cwd: t.TempDir(), Handoff: &rpcHandoff{Context: "Unanswered question; no approval"}}
 	file, err := handoffSeed(w)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id, _, _, err := adoptionSession(file, w.Cwd)
-	if err != nil || id != w.Bead {
+	if err != nil || id != w.Task {
 		t.Fatalf("fresh v3 session: %s %v", id, err)
 	}
 	before, _ := os.ReadFile(file)
@@ -109,14 +109,14 @@ func TestFreshHandoffSeedIsDurableAndNeverOverwritten(t *testing.T) {
 	if string(before) != string(after) {
 		t.Fatal("seed changed")
 	}
-	if _, err := rpcPreviousStatus(w.Bead); err == nil {
+	if _, err := rpcPreviousStatus(w.Task); err == nil {
 		t.Fatal("interrupted seed mistaken for new launch")
 	}
 }
 
 func TestFreshHandoffAdmissionAndExclusions(t *testing.T) {
 	for _, status := range []string{"unknown", StatusClosed} {
-		if err := handoffPrepare(Config{}, Herdr{}, Bead{ID: "b-1", Status: status}, "p", "absent"); err == nil {
+		if err := handoffPrepare(Config{}, Herdr{}, Task{ID: "b-1", Status: status}, "p", "absent"); err == nil {
 			t.Fatal("unknown/closed task accepted")
 		}
 	}
@@ -128,7 +128,7 @@ func TestFreshHandoffAdmissionAndExclusions(t *testing.T) {
 			_ = writeTestJSON(file, handoffInput{Cwd: "/checkout", Transcript: "/session", Context: "Waiting"})
 			source := Agent{Name: "b-1", Kind: kind, PaneID: "old:p1", Status: "working"}
 			h := adoptionHerdr(t, []Agent{source}, adoptionProcessInfo{}, nil)
-			b := Bead{ID: "b-1", Status: StatusInProgress}
+			b := Task{ID: "b-1", Status: StatusInProgress}
 			if err := handoffPrepare(Config{}, h, b, source.PaneID, file); err == nil {
 				t.Fatal("busy/pi accepted")
 			}

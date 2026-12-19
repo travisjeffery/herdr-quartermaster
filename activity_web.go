@@ -197,7 +197,7 @@ func (s *tapServer) handleActivitySessionOpen(w http.ResponseWriter, r *http.Req
 		s.refuseJSON(w, http.StatusBadRequest, "", "invalid open payload: "+err.Error())
 		return
 	}
-	if !isValidDeskAutonomyBeadID(req.Task) {
+	if !isValidDeskAutonomyTaskID(req.Task) {
 		s.refuseJSON(w, http.StatusBadRequest, "", "invalid task id")
 		return
 	}

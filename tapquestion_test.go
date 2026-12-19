@@ -94,29 +94,29 @@ func TestParseNeedsMeQuestionRejectsFreeText(t *testing.T) {
 }
 
 func TestLiveQuestion(t *testing.T) {
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = questionNotes
 	if _, ok := liveQuestion(thread(b, agent("idle", 1), nil)); !ok {
-		t.Fatal("a settled needs_me OPTIONS bead has no live question")
+		t.Fatal("a settled needs_me OPTIONS task has no live question")
 	}
 	if _, ok := liveQuestion(thread(b, agent("working", 1), nil)); ok {
 		t.Error("a worker working again still has a live question")
 	}
-	run := bead(StatusNeedsMe)
+	run := task(StatusNeedsMe)
 	run.Notes = "RUN: aws sso login\nwhy: expired"
 	if _, ok := liveQuestion(thread(run, agent("idle", 1), nil)); ok {
-		t.Error("a RUN bead has a live question")
+		t.Error("a RUN task has a live question")
 	}
-	open := bead(StatusInProgress)
+	open := task(StatusInProgress)
 	open.Notes = questionNotes
 	if _, ok := liveQuestion(thread(open, agent("idle", 1), nil)); ok {
-		t.Error("an in_progress bead has a live question")
+		t.Error("an in_progress task has a live question")
 	}
 }
 
-// fakeQuestion is a needs_me bead, its worker and what a tap did to both.
+// fakeQuestion is a needs_me task, its worker and what a tap did to both.
 type fakeQuestion struct {
-	bead    Bead
+	task    Task
 	agent   *Agent // nil: no worker running
 	notes   []string
 	told    []string
@@ -124,7 +124,7 @@ type fakeQuestion struct {
 }
 
 func newFakeQuestion(agentStatus string) *fakeQuestion {
-	f := &fakeQuestion{bead: Bead{ID: "backend-ab12", Status: StatusNeedsMe, Notes: questionNotes}}
+	f := &fakeQuestion{task: Task{ID: "backend-ab12", Status: StatusNeedsMe, Notes: questionNotes}}
 	if agentStatus != "" {
 		f.agent = &Agent{Name: "backend-ab12", Status: agentStatus, PaneID: "w1:p1"}
 	}
@@ -133,16 +133,16 @@ func newFakeQuestion(agentStatus string) *fakeQuestion {
 
 func (f *fakeQuestion) env() promptEnv {
 	e := promptEnv{
-		show:  func(string) (Bead, error) { return f.bead, nil },
+		show:  func(string) (Task, error) { return f.task, nil },
 		agent: func(string, string) (*Agent, error) { return f.agent, nil },
 		read:  func(string, string) (string, error) { return "nothing on screen", nil },
 		keys:  func(string, string, ...string) error { return nil },
 		note: func(_ string, text string) error {
 			f.notes = append(f.notes, text)
-			f.bead.Notes += "\n" + text
+			f.task.Notes += "\n" + text
 			return nil
 		},
-		setStatus: func(_ string, status string) error { f.bead.Status = status; return nil },
+		setStatus: func(_ string, status string) error { f.task.Status = status; return nil },
 		tell:      func(_ string, _ *Agent, text string) error { f.told = append(f.told, text); return f.tellErr },
 		sleep:     func(time.Duration) {},
 		level:     func(string) (int, string) { return 0, "" },
@@ -186,7 +186,7 @@ func TestTapQuestionTokenKinds(t *testing.T) {
 	old := strings.Join([]string{"backend-ab12", "abcd1234", "1", strconv.FormatInt(now.Add(time.Minute).Unix(), 10), "cafe"}, "|")
 	oldTok := base64.RawURLEncoding.EncodeToString([]byte(old)) + "." + tapSign(secret, old)
 	got, err = parseTapToken(secret, oldTok, now)
-	if err != nil || got.Kind != tapKindPrompt || got.Bead != "backend-ab12" {
+	if err != nil || got.Kind != tapKindPrompt || got.Task != "backend-ab12" {
 		t.Fatalf("legacy claims = %+v, err %v", got, err)
 	}
 	if _, _, err := mintTapTokenKind(secret, "x", "backend-ab12", "abcd1234", "1", now); err == nil {
@@ -205,16 +205,16 @@ func TestTapAnswersQuestionEndToEnd(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(body, "Ship to all regions or one first?") || !strings.Contains(body, "Answer 2. One region first, then the rest") || !strings.Contains(body, "CLASS: 7") {
 		t.Fatalf("confirm page = %d %q", code, body)
 	}
-	if len(f.notes) != 0 || len(f.told) != 0 || f.bead.Status != StatusNeedsMe {
-		t.Fatalf("a GET changed something: notes %q, told %q, status %s", f.notes, f.told, f.bead.Status)
+	if len(f.notes) != 0 || len(f.told) != 0 || f.task.Status != StatusNeedsMe {
+		t.Fatalf("a GET changed something: notes %q, told %q, status %s", f.notes, f.told, f.task.Status)
 	}
 
 	code, body = tapRequest(s, http.MethodPost, tok, tapPhoneAddr)
 	if code != http.StatusOK || !strings.Contains(body, "Answered") || !strings.Contains(body, "worker has been prompted") {
 		t.Fatalf("answer = %d %q", code, body)
 	}
-	if f.bead.Status != StatusInProgress {
-		t.Fatalf("status = %s", f.bead.Status)
+	if f.task.Status != StatusInProgress {
+		t.Fatalf("status = %s", f.task.Status)
 	}
 	want := "NEEDS_ME ANSWERED: 2 One region first, then the rest to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by human via tap (device iphone181)"
 	if !slices.Equal(f.notes, []string{want}) {
@@ -231,10 +231,10 @@ func TestTapAnswersQuestionEndToEnd(t *testing.T) {
 		t.Fatalf("journal = %+v, err %v", recs, err)
 	}
 	// The answered block is history now: it no longer parses as live.
-	if _, ok := parseNeedsMeQuestion(f.bead.Notes); ok {
+	if _, ok := parseNeedsMeQuestion(f.task.Notes); ok {
 		t.Error("the answered question still parses")
 	}
-	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: questionDecisionKind(q), Task: f.bead.ID, Subject: q.Hash, Answer: "2 One region first, then the rest", By: "human", Via: "tap (device iphone181)"})
+	wantDecisionAnswer(t, *answers, decisionOutcome{Kind: questionDecisionKind(q), Task: f.task.ID, Subject: q.Hash, Answer: "2 One region first, then the rest", By: "human", Via: "tap (device iphone181)"})
 }
 
 func TestTapQuestionStaleRefused(t *testing.T) {
@@ -245,10 +245,10 @@ func TestTapQuestionStaleRefused(t *testing.T) {
 		mutate func(f *fakeQuestion)
 	}{
 		{"question changed", "idle", func(f *fakeQuestion) {
-			f.bead.Notes = strings.Replace(questionNotes, "All regions at once", "Every region now", 1)
+			f.task.Notes = strings.Replace(questionNotes, "All regions at once", "Every region now", 1)
 		}},
-		{"bead answered", "idle", func(f *fakeQuestion) { f.bead.Status = StatusInProgress }},
-		{"question replaced by notes", "idle", func(f *fakeQuestion) { f.bead.Notes += "\nnever mind, decided in the pane" }},
+		{"task answered", "idle", func(f *fakeQuestion) { f.task.Status = StatusInProgress }},
+		{"question replaced by notes", "idle", func(f *fakeQuestion) { f.task.Notes += "\nnever mind, decided in the pane" }},
 		{"worker working again", "working", func(f *fakeQuestion) {}},
 	}
 	for _, c := range cases {
@@ -269,8 +269,8 @@ func TestTapQuestionStaleRefused(t *testing.T) {
 					t.Fatalf("%s = %d %q", method, code, body)
 				}
 			}
-			if len(f.notes) != 0 || len(f.told) != 0 || f.bead.Status == StatusInProgress && c.name != "bead answered" {
-				t.Fatalf("a stale tap changed something: notes %q, told %q, status %s", f.notes, f.told, f.bead.Status)
+			if len(f.notes) != 0 || len(f.told) != 0 || f.task.Status == StatusInProgress && c.name != "task answered" {
+				t.Fatalf("a stale tap changed something: notes %q, told %q, status %s", f.notes, f.told, f.task.Status)
 			}
 			recs, err := readJournal(time.Time{})
 			if err != nil {
@@ -278,7 +278,7 @@ func TestTapQuestionStaleRefused(t *testing.T) {
 			}
 			found := false
 			for _, r := range recs {
-				if r.Kind == journalTap && strings.HasPrefix(r.Text, "TAP REFUSED:") && r.Bead == "backend-ab12" {
+				if r.Kind == journalTap && strings.HasPrefix(r.Text, "TAP REFUSED:") && r.Task == "backend-ab12" {
 					found = true
 				}
 			}
@@ -317,8 +317,8 @@ func TestTapQuestionWorkerNotPrompted(t *testing.T) {
 			if code != http.StatusOK || !strings.Contains(body, "was not prompted") {
 				t.Fatalf("answer = %d %q", code, body)
 			}
-			if f.bead.Status != StatusInProgress || len(f.told) != 0 {
-				t.Fatalf("status %s, told %q", f.bead.Status, f.told)
+			if f.task.Status != StatusInProgress || len(f.told) != 0 {
+				t.Fatalf("status %s, told %q", f.task.Status, f.told)
 			}
 			if len(f.notes) != 2 || !strings.Contains(f.notes[1], "was not prompted") {
 				t.Fatalf("notes = %q", f.notes)
@@ -361,8 +361,8 @@ func TestTapQuestionLinksAndEventSuffix(t *testing.T) {
 
 	// A free-text needs_me question (no OPTIONS) mints a single free-text tap link.
 	free := newFakeQuestion("idle")
-	free.bead.Notes = "Should we ship everywhere at once? I recommend not."
-	fq, ok := parseTappableNeedsMeQuestion(free.bead.Notes)
+	free.task.Notes = "Should we ship everywhere at once? I recommend not."
+	fq, ok := parseTappableNeedsMeQuestion(free.task.Notes)
 	if !ok {
 		t.Fatal("free-text question did not parse")
 	}
@@ -385,14 +385,14 @@ func TestTapQuestionLinksAndEventSuffix(t *testing.T) {
 		}
 	}
 
-	// A RUN: bead gets no tap links and returns the prompt error.
+	// A RUN: task gets no tap links and returns the prompt error.
 	runFake := newFakeQuestion("idle")
-	runFake.bead.Notes = "RUN: aws sso login\nwhy: expired"
+	runFake.task.Notes = "RUN: aws sso login\nwhy: expired"
 	if _, err := tapLinksText(cfg, runFake.env(), "backend-ab12", time.Now()); err == nil || !strings.Contains(err.Error(), "no prompt") {
-		t.Errorf("RUN bead links: err = %v", err)
+		t.Errorf("RUN task links: err = %v", err)
 	}
 
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = questionNotes
 	th := thread(b, agent("idle", 1), nil)
 	tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0)}
@@ -400,14 +400,14 @@ func TestTapQuestionLinksAndEventSuffix(t *testing.T) {
 	if strings.Count(suffix, "/tap/") != len(q.Options)+1 || !strings.Contains(suffix, "question: Ship to all regions") || !strings.Contains(suffix, "free text http://") {
 		t.Errorf("event suffix = %q", suffix)
 	}
-	freeTh := thread(bead(StatusNeedsMe), agent("idle", 1), nil)
-	freeTh.Bead.Notes = "Should we ship everywhere at once?"
+	freeTh := thread(task(StatusNeedsMe), agent("idle", 1), nil)
+	freeTh.Task.Notes = "Should we ship everywhere at once?"
 	freeSuffix := tk.tapQuestionEventSuffix(freeTh)
 	if strings.Count(freeSuffix, "/tap/") != 1 || !strings.Contains(freeSuffix, "question: Should we ship everywhere at once?") || !strings.Contains(freeSuffix, "free text http://") {
 		t.Errorf("free-text suffix = %q", freeSuffix)
 	}
-	runTh := thread(bead(StatusNeedsMe), agent("idle", 1), nil)
-	runTh.Bead.Notes = "RUN: aws sso login"
+	runTh := thread(task(StatusNeedsMe), agent("idle", 1), nil)
+	runTh.Task.Notes = "RUN: aws sso login"
 	if got := tk.tapQuestionEventSuffix(runTh); got != "" {
 		t.Errorf("RUN suffix = %q", got)
 	}
@@ -418,7 +418,7 @@ func TestTapQuestionLinksAndEventSuffix(t *testing.T) {
 }
 
 func TestContextShowsQuestionOptions(t *testing.T) {
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = questionNotes
 	out := renderContext(Config{Repo: "/r"}, []Thread{thread(b, agent("idle", 1), nil)}, nil, nil, nil, TickerState{}, nil, t0)
 	if !strings.Contains(out, "question: Ship to all regions or one first?") || !strings.Contains(out, "options: 1 All regions at once · 2 One region first, then the rest") {
@@ -433,7 +433,7 @@ func TestContextShowsQuestionOptions(t *testing.T) {
 }
 
 func TestBriefAsksForOptionsConvention(t *testing.T) {
-	s := brief(bead(StatusInProgress), "tj/x", "/w/x", "", "")
+	s := brief(task(StatusInProgress), "tj/x", "/w/x", "", "")
 	for _, want := range []string{"QUESTION: <question> Recommendation: <n> — <why>", "OPTIONS:", "NEEDS_ME ANSWERED:", "Free text still works"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("brief lacks %q:\n%s", want, s)
@@ -530,8 +530,8 @@ func TestTapFreeTextOnlyNoOptionsEndToEnd(t *testing.T) {
 		t.Fatalf("parse failed: %+v ok=%v", q, ok)
 	}
 	f := newFakeQuestion("idle")
-	f.bead.ID = "task-free"
-	f.bead.Notes = freeNotes
+	f.task.ID = "task-free"
+	f.task.Notes = freeNotes
 	f.agent.Name = "task-free"
 	s := testQuestionTapServer(t, f, "iphone181")
 	tok, _, err := mintTapTokenKind(s.secret, tapKindQuestion, "task-free", q.Hash, tapChoiceFreeText, time.Now())
@@ -561,8 +561,8 @@ func TestTapFreeTextOnlyNoOptionsEndToEnd(t *testing.T) {
 	if strings.Contains(body, "OPTIONS:") || strings.Count(body, "<button ") != 1 {
 		t.Errorf("no-OPTIONS confirm page should have no OPTIONS and exactly 1 button:\n%s", body)
 	}
-	if len(f.notes) != 0 || len(f.told) != 0 || f.bead.Status != StatusNeedsMe {
-		t.Fatalf("GET mutated state: notes=%q told=%q status=%s", f.notes, f.told, f.bead.Status)
+	if len(f.notes) != 0 || len(f.told) != 0 || f.task.Status != StatusNeedsMe {
+		t.Fatalf("GET mutated state: notes=%q told=%q status=%s", f.notes, f.told, f.task.Status)
 	}
 
 	// Empty and whitespace-only submissions are refused BEFORE spending the nonce.
@@ -581,8 +581,8 @@ func TestTapFreeTextOnlyNoOptionsEndToEnd(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(body, "Answered") || !strings.Contains(body, "worker has been prompted") {
 		t.Fatalf("POST answer = %d %q", code, body)
 	}
-	if f.bead.Status != StatusInProgress {
-		t.Fatalf("status = %s, want in_progress", f.bead.Status)
+	if f.task.Status != StatusInProgress {
+		t.Fatalf("status = %s, want in_progress", f.task.Status)
 	}
 	wantNote := "NEEDS_ME ANSWERED: free text to " + shortTitle(q.Summary(), 80) + " [" + q.Hash + "] by human via tap (device iphone181): " + wantVerbatim
 	if !slices.Equal(f.notes, []string{wantNote}) {
@@ -597,7 +597,7 @@ func TestTapFreeTextOnlyNoOptionsEndToEnd(t *testing.T) {
 	}
 	foundJournal := false
 	for _, r := range recs {
-		if r.Kind == journalNeedsMe && r.Bead == "task-free" && r.Text == wantNote {
+		if r.Kind == journalNeedsMe && r.Task == "task-free" && r.Text == wantNote {
 			foundJournal = true
 		}
 	}
@@ -657,8 +657,8 @@ func TestTapOptionPlusTextAndOverLimitRefusedBeforeSpend(t *testing.T) {
 		if code != http.StatusBadRequest || !strings.Contains(body, "not spent") {
 			t.Fatalf("oversized body = %d %q", code, body)
 		}
-		if len(f.notes) != 0 || len(f.told) != 0 || f.bead.Status != StatusNeedsMe {
-			t.Fatalf("refused submissions mutated state: notes=%q told=%q status=%s", f.notes, f.told, f.bead.Status)
+		if len(f.notes) != 0 || len(f.told) != 0 || f.task.Status != StatusNeedsMe {
+			t.Fatalf("refused submissions mutated state: notes=%q told=%q status=%s", f.notes, f.told, f.task.Status)
 		}
 
 		// Same token STILL works after pre-spend refusals! Submit option 2 + verbatim text
@@ -677,8 +677,8 @@ func TestTapOptionPlusTextAndOverLimitRefusedBeforeSpend(t *testing.T) {
 		if len(f.told) != 1 || !strings.Contains(f.told[0], "2. One region first, then the rest") || !strings.Contains(f.told[0], wantText) {
 			t.Fatalf("told = %q", f.told)
 		}
-		if f.bead.Status != StatusInProgress {
-			t.Fatalf("status = %s", f.bead.Status)
+		if f.task.Status != StatusInProgress {
+			t.Fatalf("status = %s", f.task.Status)
 		}
 	})
 
@@ -771,29 +771,29 @@ func TestTapFreeTextStaleGuardsAndRunExclusion(t *testing.T) {
 		mutate func(f *fakeQuestion)
 	}{
 		{"question text changed", "idle", func(f *fakeQuestion) {
-			f.bead.Notes = "Should we rename both the CLI subcommand and config key?\nCLASS: 2 — cli naming"
+			f.task.Notes = "Should we rename both the CLI subcommand and config key?\nCLASS: 2 — cli naming"
 		}},
 		{"class changed", "idle", func(f *fakeQuestion) {
-			f.bead.Notes = "Should we rename the CLI subcommand before tagging v1.2?\nCLASS: 4 — breaking change"
+			f.task.Notes = "Should we rename the CLI subcommand before tagging v1.2?\nCLASS: 4 — breaking change"
 		}},
-		{"bead left needs_me", "idle", func(f *fakeQuestion) {
-			f.bead.Status = StatusInProgress
+		{"task left needs_me", "idle", func(f *fakeQuestion) {
+			f.task.Status = StatusInProgress
 		}},
 		{"later note appended", "idle", func(f *fakeQuestion) {
-			f.bead.Notes += "\nnever mind, decided in pane"
+			f.task.Notes += "\nnever mind, decided in pane"
 		}},
 		{"already answered", "idle", func(f *fakeQuestion) {
-			f.bead.Notes += "\nNEEDS_ME ANSWERED: free text to Should we rename... [" + q.Hash + "] by TJ via tap (device iphone181): keep it"
+			f.task.Notes += "\nNEEDS_ME ANSWERED: free text to Should we rename... [" + q.Hash + "] by TJ via tap (device iphone181): keep it"
 		}},
 		{"worker already working", "working", func(f *fakeQuestion) {}},
 		{"became RUN command", "idle", func(f *fakeQuestion) {
-			f.bead.Notes = "RUN: aws sso login\nwhy: session expired"
+			f.task.Notes = "RUN: aws sso login\nwhy: session expired"
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeQuestion(tc.agent)
-			f.bead.Notes = baseNotes
+			f.task.Notes = baseNotes
 			tc.mutate(f)
 			s := testQuestionTapServer(t, f, "iphone181")
 			tok := questionTokenFor(t, s, q, tapChoiceFreeText)
@@ -806,8 +806,8 @@ func TestTapFreeTextStaleGuardsAndRunExclusion(t *testing.T) {
 			if code, body := tapFormRequest(s, http.MethodPost, tok, url.Values{"text": {"keep current name"}}, tapPhoneAddr); code != http.StatusConflict || !strings.Contains(body, "Not answered") {
 				t.Fatalf("POST = %d %q, want 409", code, body)
 			}
-			if len(f.notes) != 0 || len(f.told) != 0 || (f.bead.Status == StatusInProgress && tc.name != "bead left needs_me") {
-				t.Fatalf("stale free-text tap mutated state: notes=%q told=%q status=%s", f.notes, f.told, f.bead.Status)
+			if len(f.notes) != 0 || len(f.told) != 0 || (f.task.Status == StatusInProgress && tc.name != "task left needs_me") {
+				t.Fatalf("stale free-text tap mutated state: notes=%q told=%q status=%s", f.notes, f.told, f.task.Status)
 			}
 			recs, err := readJournal(time.Time{})
 			if err != nil {
@@ -815,7 +815,7 @@ func TestTapFreeTextStaleGuardsAndRunExclusion(t *testing.T) {
 			}
 			found := false
 			for _, r := range recs {
-				if r.Kind == journalTap && strings.HasPrefix(r.Text, "TAP REFUSED:") && r.Bead == "backend-ab12" {
+				if r.Kind == journalTap && strings.HasPrefix(r.Text, "TAP REFUSED:") && r.Task == "backend-ab12" {
 					found = true
 				}
 			}
@@ -835,15 +835,15 @@ func TestTapFreeTextStaleGuardsAndRunExclusion(t *testing.T) {
 	for name, agentStatus := range map[string]string{"no worker": "", "blocked at prompt": "blocked"} {
 		t.Run("not prompted "+name, func(t *testing.T) {
 			f := newFakeQuestion(agentStatus)
-			f.bead.Notes = baseNotes
+			f.task.Notes = baseNotes
 			s := testQuestionTapServer(t, f, "iphone181")
 			tok := questionTokenFor(t, s, q, tapChoiceFreeText)
 			code, body := tapFormRequest(s, http.MethodPost, tok, url.Values{"text": {"keep it as-is"}}, tapPhoneAddr)
 			if code != http.StatusOK || !strings.Contains(body, "was not prompted") {
 				t.Fatalf("answer = %d %q", code, body)
 			}
-			if f.bead.Status != StatusInProgress || len(f.told) != 0 || len(f.notes) != 2 || !strings.HasSuffix(f.notes[0], ": keep it as-is") {
-				t.Fatalf("status=%s told=%q notes=%q", f.bead.Status, f.told, f.notes)
+			if f.task.Status != StatusInProgress || len(f.told) != 0 || len(f.notes) != 2 || !strings.HasSuffix(f.notes[0], ": keep it as-is") {
+				t.Fatalf("status=%s told=%q notes=%q", f.task.Status, f.told, f.notes)
 			}
 		})
 	}
@@ -852,13 +852,13 @@ func TestTapFreeTextStaleGuardsAndRunExclusion(t *testing.T) {
 func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 
-	makeEnv := func(b *Bead, agentStatus string, lvl int, why string) (promptEnv, *[]string, *[]string) {
+	makeEnv := func(b *Task, agentStatus string, lvl int, why string) (promptEnv, *[]string, *[]string) {
 		var notes []string
 		var told []string
 		env := promptEnv{
-			show: func(id string) (Bead, error) {
+			show: func(id string) (Task, error) {
 				if id != b.ID {
-					return Bead{}, errors.New("not found")
+					return Task{}, errors.New("not found")
 				}
 				return *b, nil
 			},
@@ -890,10 +890,10 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 	}
 
 	// Happy path: structured C3 question answered autonomously at L5 by inbox-runner.
-	b := Bead{
+	b := Task{
 		ID:     "task-auto-1",
 		Status: StatusNeedsMe,
-		Notes:  "QUESTION: Close superseded 0-diff PR? Recommendation: 1 — already landed.\nOPTIONS:\n1. Close superseded PR and bead\n2. Keep PR open\nCLASS: 3 — close superseded PR",
+		Notes:  "QUESTION: Close superseded 0-diff PR? Recommendation: 1 — already landed.\nOPTIONS:\n1. Close superseded PR and task\n2. Keep PR open\nCLASS: 3 — close superseded PR",
 	}
 	q, ok := parseNeedsMeQuestion(b.Notes)
 	if !ok {
@@ -907,7 +907,7 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 	if !strings.Contains(msg, "inbox-runner L5 C3") || b.Status != StatusInProgress {
 		t.Fatalf("unexpected result: msg=%q status=%s", msg, b.Status)
 	}
-	if len(*notes) != 1 || !strings.Contains((*notes)[0], "NEEDS_ME ANSWERED: 1 Close superseded PR and bead") ||
+	if len(*notes) != 1 || !strings.Contains((*notes)[0], "NEEDS_ME ANSWERED: 1 Close superseded PR and task") ||
 		!strings.Contains((*notes)[0], "AUTO: [inbox-runner L5 C3] answered") ||
 		!strings.Contains((*notes)[0], "verified 0 unique diff against main") {
 		t.Fatalf("unexpected notes: %q", *notes)
@@ -966,7 +966,7 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 	}
 	for _, tc := range refusals {
 		t.Run(tc.name, func(t *testing.T) {
-			rb := Bead{ID: "task-refuse", Status: StatusNeedsMe, Notes: tc.notes}
+			rb := Task{ID: "task-refuse", Status: StatusNeedsMe, Notes: tc.notes}
 			rq, ok := parseNeedsMeQuestion(rb.Notes)
 			hash := "deadbeef"
 			if ok {
@@ -978,7 +978,7 @@ func TestAnswerNeedsMeByAutonomyDial(t *testing.T) {
 				t.Fatalf("err = %v, want substring %q", err, tc.want)
 			}
 			if rb.Status != StatusNeedsMe || len(*rnotes) != 0 || len(*rtold) != 0 {
-				t.Fatalf("refused answer mutated bead: status=%s notes=%q told=%q", rb.Status, *rnotes, *rtold)
+				t.Fatalf("refused answer mutated task: status=%s notes=%q told=%q", rb.Status, *rnotes, *rtold)
 			}
 		})
 	}

@@ -84,21 +84,21 @@ func deskReadAppendLog(t *testing.T, id string, line map[string]any) {
 func deskReadFixture(t *testing.T) (cursor string, want []string, newest string, typed, plain Delegation) {
 	t.Helper()
 	class7, rec := 7, 1
-	first, _ := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-one", Key: "needs_me|task-one|fp1",
+	first, _ := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Task: "task-one", Key: "needs_me|task-one|fp1",
 		Reason: needsMeGateAboveLevel, Class: &class7, Question: "Apply the plan with its riders?",
 		Options: []InboxQuestionOption{{N: 1, Label: "Apply"}, {N: 2, Label: "Hold"}}, Recommendation: &rec, ExpectHash: "aaaa1111", At: t0})
 	cursor = deskStamp(first.At.UnixNano())
 
-	_, alert := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-two", Key: "alert|task-two|111-task-two-breaker.json",
+	_, alert := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Task: "task-two", Key: "alert|task-two|111-task-two-breaker.json",
 		Reason: string(EventBreaker), Question: "Breaker tripped on task-two",
 		Source: &DeskEventSource{File: "111-task-two-breaker.json", Kind: EventBreaker, At: t0}, At: t0.Add(time.Second)})
 
 	var err error
-	typed, err = CreateDelegation(DelegationRequest{Goal: "Open a PR that moves the ingress controller to the next chart", Bead: "task-one"}, t0)
+	typed, err = CreateDelegation(DelegationRequest{Goal: "Open a PR that moves the ingress controller to the next chart", Task: "task-one"}, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply := RunResult{Outcome: DelegationDone, Summary: "The PR is open and green; nothing is merged or deployed.", Beads: []string{"task-one"}}
+	reply := RunResult{Outcome: DelegationDone, Summary: "The PR is open and green; nothing is merged or deployed.", Tasks: []string{"task-one"}}
 	if _, err := ReplyDelegation(typed.ID, DelegationReply{State: DelegationDone, By: "coordinator", Result: &reply}, t0.Add(2*time.Minute), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func deskReadFixture(t *testing.T) (cursor string, want []string, newest string,
 	_, failed := deskReadStore(t, DeskEvent{Kind: DeskDelegationFailed, DelegationID: plain.ID, Question: plain.Goal, Reason: DelegationBlocked,
 		Summary: "RECORDED-OLDER-SUMMARY", At: t0.Add(4 * time.Minute)})
 
-	archived, archivedID := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-three", Key: "alert|task-three|222-task-three-breaker.json",
+	archived, archivedID := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Task: "task-three", Key: "alert|task-three|222-task-three-breaker.json",
 		Reason: string(EventBreaker), Question: "Breaker tripped on task-three",
 		Source: &DeskEventSource{File: "222-task-three-breaker.json", Kind: EventBreaker, At: t0}, At: t0.Add(5 * time.Minute)})
 	if _, err := deskEventsDoneFiles([]string{archivedID + deskEventFileSuffix}); err != nil {
@@ -183,7 +183,7 @@ func TestDeskEventsCursorRead(t *testing.T) {
 	if alert.Kind != DeskDecisionNeeded || alert.Decision == nil || alert.Delegation != nil {
 		t.Fatalf("alert = %+v", alert)
 	}
-	if d := alert.Decision; d.Bead != "task-two" || d.Kind != "alert" || d.Question != "Breaker tripped on task-two" ||
+	if d := alert.Decision; d.Task != "task-two" || d.Kind != "alert" || d.Question != "Breaker tripped on task-two" ||
 		d.ID != alert.ID || d.Ack != "quartermaster desk ack "+alert.ID {
 		t.Errorf("alert decision = %+v", d)
 	}
@@ -192,8 +192,8 @@ func TestDeskEventsCursorRead(t *testing.T) {
 		t.Fatalf("delegation_done = %+v", done)
 	}
 	j := done.Delegation
-	if j.ID != typed.ID || j.State != DelegationDone || j.Summary != typed.Summary || j.Bead != "task-one" ||
-		!slices.Equal(j.Beads, []string{"task-one"}) || j.Ack != "quartermaster desk ack "+typed.ID || j.Unreadable {
+	if j.ID != typed.ID || j.State != DelegationDone || j.Summary != typed.Summary || j.Task != "task-one" ||
+		!slices.Equal(j.Tasks, []string{"task-one"}) || j.Ack != "quartermaster desk ack "+typed.ID || j.Unreadable {
 		t.Errorf("joined delegation = %+v", j)
 	}
 	if r := j.Result; r == nil || r.Outcome != DelegationDone || r.Summary != typed.Summary || len(r.Changes) != 1 || r.Changes[0].Source != "asserted" {
@@ -226,7 +226,7 @@ func TestDeskEventsCursorRead(t *testing.T) {
 	}
 	// The next event stored lands after next_since, and the next read lists
 	// exactly it.
-	_, later := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-four", Key: "alert|task-four|333-task-four-breaker.json",
+	_, later := deskReadStore(t, DeskEvent{Kind: DeskDecisionNeeded, Task: "task-four", Key: "alert|task-four|333-task-four-breaker.json",
 		Reason: string(EventBreaker), Question: "Breaker tripped on task-four",
 		Source: &DeskEventSource{File: "333-task-four-breaker.json", Kind: EventBreaker, At: t0}, At: t0})
 	out, _ = deskReadRun(t, "--since", doc.NextSince, "--json")
@@ -368,10 +368,10 @@ func TestDeskEventsJSONFlag(t *testing.T) {
 
 // deskReadSameStamp stores a decision at exactly at, as the desk inbox
 // stored events before stamps were monotonic, and returns its id.
-func deskReadSameStamp(t *testing.T, bead string, at time.Time) string {
+func deskReadSameStamp(t *testing.T, task string, at time.Time) string {
 	t.Helper()
-	e := DeskEvent{Kind: DeskDecisionNeeded, Bead: bead, Key: "alert|" + bead + "|444-" + bead + "-breaker.json", Reason: string(EventBreaker),
-		Question: "Breaker tripped on " + bead, Source: &DeskEventSource{File: "444-" + bead + "-breaker.json", Kind: EventBreaker, At: t0}, At: at}
+	e := DeskEvent{Kind: DeskDecisionNeeded, Task: task, Key: "alert|" + task + "|444-" + task + "-breaker.json", Reason: string(EventBreaker),
+		Question: "Breaker tripped on " + task, Source: &DeskEventSource{File: "444-" + task + "-breaker.json", Kind: EventBreaker, At: t0}, At: at}
 	if err := os.MkdirAll(deskEventsDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +447,7 @@ func TestDeskEventsPageKeepsSameStampTogether(t *testing.T) {
 // marked unreadable, as the desk view does.
 func TestDeskEventsUnreadableDelegation(t *testing.T) {
 	cmdRegistryConfig(t)
-	_, id := deskReadStore(t, DeskEvent{Kind: DeskDelegationFailed, DelegationID: "dlg-0123456789ab", Bead: "task-one", Question: "Check the fleet",
+	_, id := deskReadStore(t, DeskEvent{Kind: DeskDelegationFailed, DelegationID: "dlg-0123456789ab", Task: "task-one", Question: "Check the fleet",
 		Reason: "canceled", Summary: "Canceled before it started.", Evidence: []string{"canceled by desk"}, At: t0})
 	out, err := deskReadRun(t, "--json")
 	if err != nil {
@@ -465,7 +465,7 @@ func TestDeskEventsUnreadableDelegation(t *testing.T) {
 
 // deskReadTapLinks mints answer links for a decision the way the router
 // does, so the fixture's decisions are the size of real ones.
-func deskReadTapLinks(t *testing.T, bead, hash string, opts []InboxQuestionOption) []DeskTapLink {
+func deskReadTapLinks(t *testing.T, task, hash string, opts []InboxQuestionOption) []DeskTapLink {
 	t.Helper()
 	secret := bytes.Repeat([]byte{7}, 32)
 	base := "https://desk-host.example-tailnet.ts.net:8765"
@@ -473,11 +473,11 @@ func deskReadTapLinks(t *testing.T, bead, hash string, opts []InboxQuestionOptio
 	for _, o := range opts {
 		prompt = append(prompt, PromptOption{Number: o.N, Label: o.Label})
 	}
-	links, err := mintTapLinksFor(secret, base, tapKindQuestion, bead, hash, prompt, t0)
+	links, err := mintTapLinksFor(secret, base, tapKindQuestion, task, hash, prompt, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ft, err := mintQuestionFreeTextTapLink(secret, base, bead, NeedsMeQuestion{Hash: hash, Options: prompt}, t0)
+	ft, err := mintQuestionFreeTextTapLink(secret, base, task, NeedsMeQuestion{Hash: hash, Options: prompt}, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,24 +493,24 @@ func deskReadTapLinks(t *testing.T, bead, hash string, opts []InboxQuestionOptio
 // class, and its tap links.
 func deskReadDecision(t *testing.T, n int) DeskEvent {
 	t.Helper()
-	bead := fmt.Sprintf("task-%02d", n)
-	sum := sha256.Sum256([]byte(bead))
+	task := fmt.Sprintf("task-%02d", n)
+	sum := sha256.Sum256([]byte(task))
 	hash := hex.EncodeToString(sum[:4])
 	class, rec := 7, 1
 	opts := []InboxQuestionOption{
 		{N: 1, Label: "Apply the reviewed plan now, with the riders noted in the plan digest"},
 		{N: 2, Label: "Hold until the maintenance window and re-run the preview first"},
-		{N: 3, Label: "Drop the change and close the bead as superseded"},
+		{N: 3, Label: "Drop the change and close the task as superseded"},
 	}
 	q := fmt.Sprintf("QUESTION: Apply the %s infrastructure plan to the staging stack? Recommendation: 1 — the preview matches the change noted beforehand, "+
 		"three resources update in place and nothing is replaced or deleted.\n"+
 		"The preview was taken at the PR head after the review loop recorded can_merge; the gate classified it class 7 because the stack is shared.\n"+
 		"Rollback is the previous release tag, and the change is additive, so a revert is one deploy.\n"+
 		"OPTIONS:\n1. %s\n2. %s\n3. %s\n"+
-		"CLASS: 7 — an in-place update to a shared stack that passes the plan gate with its counts noted beforehand.", bead, opts[0].Label, opts[1].Label, opts[2].Label)
-	return DeskEvent{Kind: DeskDecisionNeeded, Bead: bead, Key: "needs_me|" + bead + "|" + hash, Reason: needsMeGateAboveLevel,
+		"CLASS: 7 — an in-place update to a shared stack that passes the plan gate with its counts noted beforehand.", task, opts[0].Label, opts[1].Label, opts[2].Label)
+	return DeskEvent{Kind: DeskDecisionNeeded, Task: task, Key: "needs_me|" + task + "|" + hash, Reason: needsMeGateAboveLevel,
 		Class: &class, Question: q, Options: opts, Recommendation: &rec, ExpectHash: hash,
-		TapLinks: deskReadTapLinks(t, bead, hash, opts), At: t0.Add(time.Duration(n) * time.Second)}
+		TapLinks: deskReadTapLinks(t, task, hash, opts), At: t0.Add(time.Duration(n) * time.Second)}
 }
 
 // With 40 decisions waiting and one new event, the cursor read stays within
@@ -529,11 +529,11 @@ func TestDeskEventsSmallBesideTheDeskView(t *testing.T) {
 			if newKind == DeskDecisionNeeded {
 				deskReadStore(t, deskReadDecision(t, 41))
 			} else {
-				d, err := CreateDelegation(DelegationRequest{Goal: "Open a PR that moves the ingress controller to the next chart and report the preview", Bead: "task-07"}, t0)
+				d, err := CreateDelegation(DelegationRequest{Goal: "Open a PR that moves the ingress controller to the next chart and report the preview", Task: "task-07"}, t0)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Beads: []string{"task-07", "task-12"},
+				if _, err := ReplyDelegation(d.ID, DelegationReply{State: DelegationDone, Tasks: []string{"task-07", "task-12"},
 					Summary: "The PR is open and green at its head; the preview shows three in-place updates and nothing replaced. Nothing is merged or deployed."},
 					t0.Add(time.Hour), func(d Delegation) error {
 						_, _, err := emitDeskDelegationEvent(d, t0.Add(time.Hour))
@@ -699,7 +699,7 @@ func TestDeskEventsText(t *testing.T) {
 	}
 	for _, want := range []string{
 		"- task-two · alert (breaker_tripped)", "Breaker tripped on task-two",
-		"- " + typed.ID + " · done · bead task-one", "result waiting (delegation_done)", "ack: quartermaster desk ack " + typed.ID,
+		"- " + typed.ID + " · done · task task-one", "result waiting (delegation_done)", "ack: quartermaster desk ack " + typed.ID,
 		"summary: The runner has no access to the cache bucket.",
 		"4 pending in the desk inbox · next_since " + newest,
 	} {

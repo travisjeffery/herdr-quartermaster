@@ -9,7 +9,7 @@ before unless a particular native worker is explicitly enrolled.
 The initial action allowlist is intentionally small: ask an already active,
 claimed, idle native worker to inspect and finish its **already-authorized
 post-merge scope**. The service does not install, merge, deploy, approve, close
-beads, start/restart workers, change providers, or dispatch backlog. Those
+tasks, start/restart workers, change providers, or dispatch backlog. Those
 substantive actions remain the worker's responsibility under the existing
 scope, autonomy, executor and verification gates. Pre-merge work stays on the
 existing ticker path; enrolling an open PR is refused.
@@ -74,8 +74,8 @@ Normal pi extension trust/security limitations still apply.
 The task store remains task truth. These files store operational receipts, not a second
 task board. A model response, RPC `accepted`, `agent_end`, `agent_settled`, or an
 idle worker does **not** handle an event. The service observes the canonical
-bead outcome; workers must still use the existing `quartermaster close` verifier.
-Only a closed bead marks follow-through verified and archives the corresponding
+task outcome; workers must still use the existing `quartermaster close` verifier.
+Only a closed task marks follow-through verified and archives the corresponding
 inbox files. `inbox done` cannot clear background-owned events on mere delivery.
 Coordination failures do not falsely change an active worker's task status.
 
@@ -115,7 +115,7 @@ python3 scripts/pi-coordinator-trial.py --pi /path/to/pi-1.5.2
 
 The headless trial uses real pi processes: a restricted RPC coordinator, native
 workers, and an interactive TUI on a private PTY. Its loopback model and fixture
-Beads/GitHub need no credentials or external model. A fixed test-only tool
+Tasks/GitHub need no credentials or external model. A fixed test-only tool
 installs and reads back an isolated artifact before setting the fixture task
 closed. It tests accepted-but-unfinished work, crash/restart without duplicate
 action, duplicate/out-of-order events, blocked foreground delivery, bounded real
@@ -135,15 +135,15 @@ workers and the interactive coordinator intact. Do not reload the TUI, submit a
 draft, or reactivate parked workers as part of this procedure.
 
 ```sh
-quartermaster rpc status <bead> # require idle and coordinator_fence: true
-quartermaster headless enroll <bead> https://github.com/owner/repo/pull/123
+quartermaster rpc status <task> # require idle and coordinator_fence: true
+quartermaster headless enroll <task> https://github.com/owner/repo/pull/123
 quartermaster headless status  # enrollment starts paused
 quartermaster headless reports
 quartermaster headless resume  # enable background admission; not permission for new work
 quartermaster headless run     # foreground supervisor, normally run by a user service
 ```
 
-Enrollment and enabling/takeover check every enrolled bead's class-3 authority.
+Enrollment and enabling/takeover check every enrolled task's class-3 authority.
 `--by TJ` is only for commands the human actually decided to run, never an agent
 workaround. Pausing always works without permission to resume a task or a live
 task database. There is no implicit default switch, batch enrollment, or automatic
@@ -191,9 +191,9 @@ max_attempts = 3        # 1..5
 ```sh
 quartermaster headless pause    # immediately fence new background AND foreground prompts
 quartermaster headless status
-quartermaster rpc status <bead>
-quartermaster rpc receipt <bead> <request-id-from-headless-journal>
-quartermaster rpc view <bead>    # read-only retained history
+quartermaster rpc status <task>
+quartermaster rpc receipt <task> <request-id-from-headless-journal>
+quartermaster rpc view <task>    # read-only retained history
 ```
 
 Inspect task truth and any in-flight worker action. Do not replay a mutation

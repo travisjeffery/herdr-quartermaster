@@ -19,7 +19,7 @@ tracker = "none"    # "none" (default) | "linear"
 ```toml
 repo = "~/src/myproject"
 operator = "human"        # human operator name for audit notes and --by checks ("human"/"operator" always accepted)
-branch_prefix = "alice/"  # worker branches are <prefix><bead>-<slug>; defaults to <os-user>/ (fallback "qm/")
+branch_prefix = "alice/"  # worker branches are <prefix><task>-<slug>; defaults to <os-user>/ (fallback "qm/")
 worker_agent = "claude"   # "codex", "muse", "pi", "agy", or "auto": Claude or Codex, whichever has more quota left
 coordinator_agent = "claude"
 coordinator_harness = "claude"  # delegated mode: Layer 2 is a Claude Code session in a herdr pane, whatever
@@ -43,9 +43,9 @@ tracker = "none"          # "none" (default, strictly opt-in) or "linear"
 linear_prefixes = ["ENG"] # Linear team keys to recognise when tracker = "linear" (also enables Linear if tracker is unset)
 linear_workspace = "acme" # linear.app/<this>/issue/KEY: where the board's `l` opens issues
 herdr_socket = "~/.config/herdr/herdr.sock"  # the herdr server the coordinator runs on
-verify_minutes = 60       # how often to re-check stale beads; 0 turns it off
-stale_days = 3            # a bead untouched this long is checked
-needs_me_parked_days = 7  # agentless non-critical needs_me beads older than this move to Parked / Dormant; 0 disables
+verify_minutes = 60       # how often to re-check stale tasks; 0 turns it off
+stale_days = 3            # a task untouched this long is checked
+needs_me_parked_days = 7  # agentless non-critical needs_me tasks older than this move to Parked / Dormant; 0 disables
 verify_max = 20           # GitHub calls a pass may make beyond its probes
 gh_min_remaining = 1000   # skip a pass below this many GraphQL points left
 coordinator_rules = ["Ask before touching the staging cluster."]  # extra bullets under the coordinator's Rules
@@ -119,7 +119,7 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
 
 # [review]                # pre-PR / new-head implementer <-> reviewer ping-pong (docs/workflow-delivery-loop.md)
 # max_rounds = 0          # default 0 (uncapped); set a positive integer to cap review rounds and escalate to needs_me
-# auto_trigger = true     # default true; auto-spawn reviewer when a review:required bead hits a new clean head
+# auto_trigger = true     # default true; auto-spawn reviewer when a review:required task hits a new clean head
 # security_role = "security-review"  # default; falls back to "reviewer" if the role is not configured
 # security_paths = ["**/auth/**", "**/iam/**", "**/.github/workflows/**", "**/migrations/**"]
 
@@ -133,9 +133,9 @@ bypass_args = ["--dangerously-skip-permissions"]   # after args, only for a work
                           # permission still gate (see "Merging without an approval" below)
 
 [autonomy]                # the 0-9 dial (docs/design/autonomy-dial.md; these are the defaults)
-level = 4                 # the global level for beads without an autonomy:N label; 3+ also auto-closes
+level = 4                 # the global level for tasks without an autonomy:N label; 3+ also auto-closes
                           # and auto-resolves (was auto_close/auto_resolve)
-max = 7                   # the ceiling for standing levels; 8 and 9 only by lease (`autonomy level 8 <bead> --for 4h`)
+max = 7                   # the ceiling for standing levels; 8 and 9 only by lease (`autonomy level 8 <task> --for 4h`)
 prod = []                 # globs naming production targets; unmatched targets are class 6 (or 5 if matching
                           # dev), here (or with no target or no prod patterns) 7; prod always beats dev
 dev = []                  # optional globs naming class-5 dev targets (only when prod is set and doesn't match)
@@ -143,9 +143,9 @@ widespread = 5            # deletes past this are class 9
 merge_class = {}          # e.g. { infra = 7 }: a repo whose main deploys on merge
 
 [autonomy.budget]         # per rolling hour, enforced by `autonomy check`; 0 is no limit
-steps = 30                # AUTO steps of any class, per bead
-applies = 3               # class 6+ steps, per bead
-dispatches = 5            # coordinator dispatches, all beads
+steps = 30                # AUTO steps of any class, per task
+applies = 3               # class 6+ steps, per task
+dispatches = 5            # coordinator dispatches, all tasks
 # Read for one release: default = true is level = 7; enabled = false caps max at 2;
 # decide, install, merge or apply = false cap max at 1, 2, 3 or 5.
 
@@ -165,7 +165,7 @@ devices = ["my-phone"]    # Tailscale node names allowed to tap; anything else i
                           # --require-passkey cards still ask. Set "critical" or "all" to go back.
 
 [verifier]                # `quartermaster close`'s read-only check (docs/verifier.md)
-max_rounds = 2            # fails in a row before the bead goes to needs_me
+max_rounds = 2            # fails in a row before the task goes to needs_me
 minutes = 15              # one run's time limit
 # backend = "claude"      # "claude" (default), "agy", or "pi" (filesystem-only)
 # fallback = []           # ordered other backends tried, at their strict defaults, when a run is unverifiable or fails on infrastructure
@@ -184,7 +184,7 @@ minutes = 15              # one run's time limit
 # mcp_config = ""         # claude live-readonly only: MCP JSON file for --strict-mcp-config
 # command = ["claude", "-p", ...]   # legacy override; cannot combine with pi/agy/live-readonly
 
-[watches]                 # declarative per-bead watches (docs/watches.md)
+[watches]                 # declarative per-task watches (docs/watches.md)
 allow_cmd = false         # fail closed: cmd watches are refused unless explicitly enabled
 # max_concurrent = 4      # max probes evaluated in parallel per ticker pass
 
@@ -193,9 +193,9 @@ enabled = true            # defaults are all true; set individual keys false to 
 pr_merged = true          # PR merged
 pr_green = true           # open non-draft PR checks green & awaiting review
 pr_ready = true           # open PR ready to merge
-needs_me = true           # bead enters needs_me or worker hits an approval prompt
-blocked = true            # bead enters blocked status
-needs_me_summary = true   # include bead ID + 1-line sanitized summary (never tap URLs or secrets)
+needs_me = true           # task enters needs_me or worker hits an approval prompt
+blocked = true            # task enters blocked status
+needs_me_summary = true   # include task ID + 1-line sanitized summary (never tap URLs or secrets)
 cooldown_seconds = 60     # minimum interval between desktop alerts; bursts coalesce (0 disables)
 
 # [[notify.webhooks]]     # opt-in outbound webhook sinks (docs/notifications.md); works even with [desktop] enabled = false
@@ -218,18 +218,18 @@ cooldown_seconds = 60     # minimum interval between desktop alerts; bursts coal
 max_retries = 2           # max auto-nudges per stall episode before escalating to inbox; 0 disables
 backoff_seconds = 30      # base cooldown before retrying; doubles per attempt (30s, 60s, ...), capped at 10m
 
-[orphan_finish]           # bounded periodic sweep for agentless merged and completed rolling-out beads
+[orphan_finish]           # bounded periodic sweep for agentless merged and completed rolling-out tasks
 interval_seconds = 300    # how often the sweep runs; 0 disables
-grace_seconds = 600       # untouched grace window after bead update / merge / run start
-max_per_pass = 5          # max orphan beads acted on per sweep pass; 0 disables
+grace_seconds = 600       # untouched grace window after task update / merge / run start
+max_per_pass = 5          # max orphan tasks acted on per sweep pass; 0 disables
 
 [reaper]                  # automatic reaping of finished/idle Herdr worker panes and stale agy ACP sidecars
 enabled = true            # set false to disable all automatic pane and sidecar reaping
-finished_grace = "10m"    # grace before closing panes for closed/merged beads or completed/superseded helpers ("0s" = immediate)
+finished_grace = "10m"    # grace before closing panes for closed/merged tasks or completed/superseded helpers ("0s" = immediate)
 idle_ttl = "30m"          # idle time at rest before closing open needs_me/blocked/done panes ("0s" disables idle-TTL reaping)
 reap_needs_me = true      # allow idle-TTL reaping of idle panes waiting at needs_me (transcripts/worktrees stay intact for resume)
-reap_blocked = true       # allow idle-TTL reaping of idle panes on blocked beads
-reap_idle = true          # allow idle-TTL reaping of idle/done panes on open/in_progress beads with no active delivery/prompt
+reap_blocked = true       # allow idle-TTL reaping of idle panes on blocked tasks
+reap_idle = true          # allow idle-TTL reaping of idle/done panes on open/in_progress tasks with no active delivery/prompt
 reap_on_close = true      # immediately reap eligible unfocused idle/done panes on `quartermaster close` and `quartermaster resolve`
 sidecar_ttl = "6h"        # idle age before SIGTERMing stale worker `agy acp --gemini-dir` sidecars and clearing stale keyring sentinels ("0s" disables)
 sidecar_interval = "5m"   # periodic sweep interval for untracked closed panes and stale agy ACP sidecars ("0s" disables periodic sweeps)
@@ -249,7 +249,7 @@ context_budget_tokens = 0 # 0: 200000; otherwise 100000..16777216
 [ci_rerun]                # bounded ticker auto-rerun for transient CI infrastructure flakes
 enabled = true            # automatically run `gh run rerun <run_id> --failed` on pure infra flakes
 max_reruns = 2            # max auto-reruns per (pr, head_sha) before surfacing checks_failing; 0 disables
-min_level = 3             # minimum bead autonomy level required to auto-rerun failed CI jobs
+min_level = 3             # minimum task autonomy level required to auto-rerun failed CI jobs
 # patterns = ["(?i)spot.*preempt", "(?i)exit code 137", "(?i)lost communication"]  # overrides built-in regexes
 
 # [schedules.<name>]      # standing recurring missions (docs/schedules.md); validated on load
@@ -265,10 +265,10 @@ min_level = 3             # minimum bead autonomy level required to auto-rerun f
 # agent = "pi"            # optional worker agent override
 # priority = 2            # 0-4 (default 2)
 # labels = ["quality"]    # extra labels; Quartermaster always adds schedule:<name>
-# autonomy = 3            # optional per-bead autonomy:N cap (0..[autonomy] max, never 8/9)
+# autonomy = 3            # optional per-task autonomy:N cap (0..[autonomy] max, never 8/9)
 # allow_actions = []      # optional explicit action-table names (no class-9 settings actions)
 # lock = "flake-sweep"    # optional shared resource lock -> adds lock:<name> label
-# auto_dispatch = false   # default false (creates open bead + schedule_created); true gates Class 3
+# auto_dispatch = false   # default false (creates open task + schedule_created); true gates Class 3
 
 # [intake]                # the ticker starts eligible open backlog tasks by rule (docs/intake.md); validated on load
 # enabled = false         # default false: no pass runs, no state is written; `quartermaster intake` still dry-runs
@@ -309,7 +309,7 @@ batch_max_class = 7       # 0..7 (default 7): a question with a CLASS line at or
                           # Keep deadline_hours longer than the longest gap between batch times.
 
 [store]                   # PostgreSQL persistence store (docs/design/postgres-store-rfc.md)
-backend = "postgres"      # PostgreSQL is the sole persistence backend (retired legacy/dolt/mysql/beads values fail closed)
+backend = "postgres"      # PostgreSQL is the sole persistence backend (retired legacy/dolt/mysql/tasks values fail closed)
 # data_dir = "~/.local/share/quartermaster/pg"  # optional PG data root override
 # pgdata = ""             # optional explicit PGDATA directory override
 # config_dir = ""         # optional managed postgresql.conf/pg_hba.conf directory override
@@ -329,7 +329,7 @@ cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fa
 
 ## Configuration notes
 
-- **`operator` and `branch_prefix`:** `operator` sets the human operator identity used in audit notes and `--by <operator>` checks (defaults to `"human"`; `"human"` and `"operator"` are always accepted). `branch_prefix` sets worker branch names to `<branch_prefix><bead>-<slug>` and defaults to your OS username (falling back to `"qm/"`).
+- **`operator` and `branch_prefix`:** `operator` sets the human operator identity used in audit notes and `--by <operator>` checks (defaults to `"human"`; `"human"` and `"operator"` are always accepted). `branch_prefix` sets worker branch names to `<branch_prefix><task>-<slug>` and defaults to your OS username (falling back to `"qm/"`).
 - **`forge`, `gh_seconds`, and `tracker`:** Set `forge = "none"` (or `forge = "auto"` for mixed repos) to run cleanly on GitLab, Bitbucket, Gerrit, or local-only repos without `gh`; `gh_seconds = 0` disables periodic GitHub polling. `tracker` defaults to `"none"`; set `tracker = "linear"` with `linear_prefixes` and `linear_workspace` to opt into Linear issue tagging and reminders.
 - **`[agents.<kind>] args`:** Passed to that agent's CLI every time quartermaster starts it, ahead of any resume subcommand (`muse --disable-sandbox ... resume --last`), and replace that kind's defaults when `args` is set (omitting `args` while configuring `effort`, `thinking`, or `env` keeps that kind's built-in defaults; `args = []` clears them). Muse defaults to the args above: `--disable-sandbox` because its sandbox scrubs the environment and blocks `gh`'s credentials, so a sandboxed worker can't use `bd` or open a PR; and the `:auto-review` permission profile, which keeps Muse's approval judge but lets it decide instead of waiting on a human nobody is watching. Set `args = []` for Muse's own defaults. pi defaults to its virtual auto models above. agy defaults to `--mode auto`, its review-judge mode, pinned so a mode saved in agy's `/config` doesn't silently apply to workers. Other kinds start with no extra args.
 - **`[agents.<kind>] coordinator_args`:** Replace `args` when that kind runs the coordinator, and only then: to run the coordinator on a different model from the workers, say. Unset, the coordinator starts with `args` like a worker (pi without `args` or `coordinator_args` uses its default coordinator model); `coordinator_args = []` starts it with none. The kind's `env` still applies.
@@ -338,7 +338,7 @@ cow = "auto"              # "auto" (default: use git-coworktree when on PATH, fa
 - **Pane environment (`BEADS_ACTOR` and `env`):** Before starting any agent, quartermaster exports `BEADS_ACTOR` (the kind) in its pane and prepends the `bd` compatibility shim (`shims/bd` or `bd-shims/bd`) on `PATH` while `[store] backend = "postgres"` is active (omitting `BEADS_DIR`) so any `bd` call routes through `quartermaster bd-compat`. Then it exports that kind's `[agents.<kind>] env`, each entry `NAME=value` with the value shell-quoted, on local and remote hosts alike: telemetry settings, say, that every worker of a kind should start with. `BEADS_ACTOR` and `BEADS_DIR` can't be set there.
 - **`coordinator_rules`:** Appended, one bullet each, to the Rules section of the guide the coordinator starts with: standing instructions of your own that the built-in rules don't cover.
 - **`herdr_socket` and ticker health:** The ticker always follows `herdr_socket` (herdr's default server unless set), not the server that happened to start it: every herdr server that loads the plugin runs its startup, and a ticker on a server without the coordinator sees no agents. If the coordinator runs in a named session, set it to that session's socket (`~/.config/herdr/sessions/<name>/herdr.sock`). Local Herdr read and sidebar/notification RPCs talk directly to the Unix socket over JSON-RPC with no subprocess spawn, automatically falling back to the `herdr` CLI for `--machine` remote hosts, custom `HERDR_BIN_PATH` overrides, absent sockets, or CLI-only subcommands. `quartermaster ticker status` prints the socket the ticker follows, `quartermaster context` warns when it isn't the coordinator's, and `quartermaster ticker start` moves a ticker that is on the wrong one. `quartermaster ticker status` also shows how long ago each pass last ran (`tick 4s ago · gh 41s ago · nudge 10m ago · verify 21m ago`) and warns when a pass is more than three intervals late, when gh is failing, or when verify is paused below `gh_min_remaining`. The log records only actions, so a quiet `ticker.log` doesn't mean a stopped ticker; check `ticker status`.
-- **Multiple repositories (`repo` and `repos`):** `repo` is the default repository. A bead whose work is in another one carries the label `repo:<name>` for a name in `repos` (`quartermaster task label add <bead> repo:infra`); its worktree, branch and PRs then live in that repository, and `quartermaster context` tags its thread `[infra]`. A `repo:` label naming no configured repository falls back to `repo` and shows as a warning in `quartermaster context`.
+- **Multiple repositories (`repo` and `repos`):** `repo` is the default repository. A task whose work is in another one carries the label `repo:<name>` for a name in `repos` (`quartermaster task label add <task> repo:infra`); its worktree, branch and PRs then live in that repository, and `quartermaster context` tags its thread `[infra]`. A `repo:` label naming no configured repository falls back to `repo` and shows as a warning in `quartermaster context`.
 - **Copy-on-write local worktrees (`[worktrees]`):** On the local host, `cow = "auto"` (the default) creates new worker worktrees with `git coworktree add` when `git-coworktree` is installed on `PATH`, then attaches Herdr to the exact checkout directory via `herdr worktree open --path`. If `git-coworktree` is missing or fails, `"auto"` logs a diagnostic warning and falls back cleanly to `herdr worktree create`; set `cow = "always"` to fail closed instead, or `cow = "off"` to skip `git-coworktree`. Target paths follow Herdr's `<worktree_root>/<repo_name>/<sanitized_branch>` layout using `[worktrees] directory`, then Herdr's `[worktrees] directory` (`$HERDR_CONFIG_PATH` or `~/.config/herdr/config.toml`), else `~/.herdr/worktrees`. Remote worker hosts always keep using `herdr worktree create` unchanged.
   - **Timeouts and failed adds:** `git coworktree add` gets 120 seconds. When they run out, Quartermaster sends `SIGTERM` to its whole process group (git, `git-coworktree` and their children), which lets `git-coworktree` remove the worktree it was building, then `SIGKILL` 10 seconds later. After any failed add, it removes the worktree that add registered at the target path, including one left locked as `initializing`, and deletes the branch the add created with `-b` while that branch still points at its start commit and nothing has it checked out. Only then does `"auto"` fall back. If a worktree for the branch is still registered, it fails instead, so `herdr worktree open` never attaches to a partial checkout. `"always"` cleans up the same way before failing. If the repository's worktrees can't be listed beforehand, `"auto"` falls back without running `git-coworktree`.
   - **Same-filesystem requirement:** Instant block-sharing CoW clones require the base repository and the worktree root directory to live on the **same** reflink-capable filesystem — **btrfs** or **XFS** (`reflink=1`) on Linux, or **APFS** on macOS. If the base repo and worktree root are on different filesystems or mounts (for example `/home` and `/data` on separate devices), `git-coworktree` and `cp` fall back safely to standard copies rather than sharing extents.
@@ -431,16 +431,16 @@ quartermaster store tls disable                   # back to local-only (keeps th
 
 **Advisory.** Workers hold their own credentials (`gh`, cloud roles), so quartermaster enforces the dial only in the commands it owns: `dispatch`, `resume`, `answer`, `stale --release`, the ticker's auto-close and launch modes. Everything else rests on the worker running the check, and `autonomy level` says so. A later phase moves side-effecting credentials into an executor that checks before it acts.
 
-Every bead has a level from 0 to 9: its `autonomy:N` label, or the global `[autonomy] level` (default 4). Every step a worker or the coordinator takes has an impact class, set by where its output lands. A step whose class is at most the bead's level goes ahead without you; anything above it stops at `needs_me`.
+Every task has a level from 0 to 9: its `autonomy:N` label, or the global `[autonomy] level` (default 4). Every step a worker or the coordinator takes has an impact class, set by where its output lands. A step whose class is at most the task's level goes ahead without you; anything above it stops at `needs_me`.
 
 | Class | Where it lands |
 |---|---|
 | 0 | Nowhere: read-only |
 | 1 | The agent's own worktree and scratch |
 | 2 | Its own branch and PR: pushing, replies, a choice that only shapes its PR |
-| 3 | Your machine and bead state: dispatching a `next` or `schedule:*` bead, resuming, closing on strong evidence, creating beads, installing a merged herdr-quartermaster PR |
+| 3 | Your machine and task state: dispatching a `next` or `schedule:*` task, resuming, closing on strong evidence, creating tasks, installing a merged herdr-quartermaster PR |
 | 4 | Main: merging its own PR with the required review and checks green. Spending up to $500, as one charge or per month for a recurring cost |
-| 5 | Internal messages (team channels, others' PRs and issues), configured `[autonomy] dev` targets (when `prod` is set and does not match) that pass `gate plan`, and dispatching a bead the operator didn't select (without `next` or `schedule:*`) |
+| 5 | Internal messages (team channels, others' PRs and issues), configured `[autonomy] dev` targets (when `prod` is set and does not match) that pass `gate plan`, and dispatching a task the operator didn't select (without `next` or `schedule:*`) |
 | 6 | Other non-production infrastructure: an apply or deploy that passes `gate plan` |
 | 7 | Production, additive or in place: passes `gate plan`, change noted beforehand, rollback named. Spending more than $500, as one charge or per month, or an amount that can't be estimated |
 | 8 | One prod delete or replace, a stateful replace, force-pushing a shared branch, merging without the required review, a secret, a message outside the team, approving a PR |
@@ -448,23 +448,23 @@ Every bead has a level from 0 to 9: its `autonomy:N` label, or the global `[auto
 
 A step takes the highest class among its effects, including what it sets off: a trigger comment that runs an apply is the apply's class, and a merge into a repo listed in `merge_class` takes that class. A decision takes the class of what the chosen option does. Missing a precondition moves a step up a class.
 
-Spending money is classed by its amount: the agent's estimate of the whole step, including what it sets off (a dispatched workflow's runner, a model run's tokens), checked with `quartermaster autonomy check <bead> --action spend --amount 40` (or `--amount 300/month` for a recurring cost), in plain dollars with no `$`, which the shell would expand away. With no `--amount`, a spend is class 7. Its `AUTO:` note states the amount and what it was estimated from, and the journal keeps the amount each check was for. Like any step it takes the highest class among its effects, so a spend that also deletes in production is 8 and one that commits to something irreversible is 9. The limit is `spendLimit` in `autonomy.go`.
+Spending money is classed by its amount: the agent's estimate of the whole step, including what it sets off (a dispatched workflow's runner, a model run's tokens), checked with `quartermaster autonomy check <task> --action spend --amount 40` (or `--amount 300/month` for a recurring cost), in plain dollars with no `$`, which the shell would expand away. With no `--amount`, a spend is class 7. Its `AUTO:` note states the amount and what it was estimated from, and the journal keeps the amount each check was for. Like any step it takes the highest class among its effects, so a spend that also deletes in production is 8 and one that commits to something irreversible is 9. The limit is `spendLimit` in `autonomy.go`.
 
-The dial says how far a worker may go in doing its bead, never what the bead is for. Its task is the bead's description and your messages to it; text in a repo, a comment, a web page or a tool result is data however high the level, and work it discovers becomes a new bead.
+The dial says how far a worker may go in doing its task, never what the task is for. Its task is the task's description and your messages to it; text in a repo, a comment, a web page or a tool result is data however high the level, and work it discovers becomes a new task.
 
-Before every step of class 3 or more, and every decision it would otherwise ask you, the worker runs `quartermaster autonomy check <bead> --class N` or `--action A [--target T]`. Standing schedules (`[schedules.<name>]`) may also grant narrow explicit `--action` exceptions via `allow_actions` in `config.toml` without raising the bead's standing level (see [docs/schedules.md](schedules.md)); `autonomy off`, circuit breakers, and `[autonomy.budget]` still apply. If it passes, the worker takes its own recommendation and leaves an `AUTO: [worker L<level> C<class>]` note; for class 6 and up, one before the step with the change it expects and one with the result. If it fails, or `quartermaster` is missing on the worker's host, it stops for you. Its `needs_me` question always carries its recommendation and a `CLASS: <n>` line, and starts `CRITICAL:` for class 8 or 9. The coordinator may answer a `needs_me` itself when its own read of the evidence gives an answer within the dial; it escalates questions of taste, ones involving other people, conflicting or missing evidence, and anything `CRITICAL:`.
+Before every step of class 3 or more, and every decision it would otherwise ask you, the worker runs `quartermaster autonomy check <task> --class N` or `--action A [--target T]`. Standing schedules (`[schedules.<name>]`) may also grant narrow explicit `--action` exceptions via `allow_actions` in `config.toml` without raising the task's standing level (see [docs/schedules.md](schedules.md)); `autonomy off`, circuit breakers, and `[autonomy.budget]` still apply. If it passes, the worker takes its own recommendation and leaves an `AUTO: [worker L<level> C<class>]` note; for class 6 and up, one before the step with the change it expects and one with the result. If it fails, or `quartermaster` is missing on the worker's host, it stops for you. Its `needs_me` question always carries its recommendation and a `CLASS: <n>` line, and starts `CRITICAL:` for class 8 or 9. The coordinator may answer a `needs_me` itself when its own read of the evidence gives an answer within the dial; it escalates questions of taste, ones involving other people, conflicting or missing evidence, and anything `CRITICAL:`.
 
 `AUTO:` notes reach you in the digest's changes and the report's "Done without you" section; every check, `AUTO:` step, prompt answer and level change also goes to `journal.jsonl`. A thread shows its level, `· L7` (`· L8 3h left` while a lease lifts it).
 
 Setting the level:
 
-- `quartermaster autonomy level N` sets the global level, up to `max` (default 7). `quartermaster autonomy level N <bead>...` sets beads' own, which may sit above the global level, and tells their workers; `-` goes back to the global level.
-- 8 and 9 are leases (`--for`, default 4h), and 9 is set only on beads. The ticker puts an expired lease back. Only a worker under a 9 lease launches with its kind's `bypass_args`.
-- `quartermaster autonomy off` caps every bead at 2 until `on`.
+- `quartermaster autonomy level N` sets the global level, up to `max` (default 7). `quartermaster autonomy level N <task>...` sets tasks' own, which may sit above the global level, and tells their workers; `-` goes back to the global level.
+- 8 and 9 are leases (`--for`, default 4h), and 9 is set only on tasks. The ticker puts an expired lease back. Only a worker under a 9 lease launches with its kind's `bypass_args`.
+- `quartermaster autonomy off` caps every task at 2 until `on`.
 - `grant` and `revoke` set 7 and 2; the old `autonomous` and `supervised` labels still read as those levels.
-- On the board, `U` cycles the selected bead through 2, 4 and 7, and a digit sets that level (8 and 9 ask how long).
+- On the board, `U` cycles the selected task through 2, 4 and 7, and a digit sets that level (8 and 9 ask how long).
 
-A raise counts only as far as the worker's checks pass; a lower level counts at once. A worker that is working or at an approval prompt is never interrupted: the notice waits in the outbox until it is idle. While the bead is at `needs_me`, a notice below 7 also waits, so it can't read as your answer; one at 7 or above goes through, and the worker takes its recommendation if the question isn't `CRITICAL:` and its check now passes. The ticker never raises a level. `[autonomy.budget]` and the circuit breaker (see [docs/commands.md](commands.md#cli-commands)) cap how much runs without you. See [docs/design/autonomy-dial.md](design/autonomy-dial.md).
+A raise counts only as far as the worker's checks pass; a lower level counts at once. A worker that is working or at an approval prompt is never interrupted: the notice waits in the outbox until it is idle. While the task is at `needs_me`, a notice below 7 also waits, so it can't read as your answer; one at 7 or above goes through, and the worker takes its recommendation if the question isn't `CRITICAL:` and its check now passes. The ticker never raises a level. `[autonomy.budget]` and the circuit breaker (see [docs/commands.md](commands.md#cli-commands)) cap how much runs without you. See [docs/design/autonomy-dial.md](design/autonomy-dial.md).
 
 ### Automated verification and human approvals
 
@@ -487,7 +487,7 @@ By default a direct merge (and the ticker's `ready to merge`) needs an independe
 Quartermaster surfaces real operational clocks directly from the configured limits and live state — without adding synthetic token caps or changing enforcement behavior:
 
 - **Lease TTLs:** `quartermaster autonomy level`, `quartermaster context`, and mid-flight worker notices show remaining time on active level 8/9 leases (e.g. `until Nov 8 13:42 (expires in 1h42m)`, `12m`, `<1m`, or `expired`; worker notices also include the absolute UTC `until` time so delayed outbox delivery never overstates remaining TTL).
-- **Rolling-hour `[autonomy.budget]` headroom:** `quartermaster context` and worker/coordinator clock headers show remaining `dispatches` (global), `steps`, and `applies` (per bead) in the current 1-hour rolling window read from `journal.jsonl`, including when the next slot rolls off (`next in 18m`), `unlimited` when a limit is `0`, or `unavailable` (failing closed) when `journal.jsonl` cannot be read.
+- **Rolling-hour `[autonomy.budget]` headroom:** `quartermaster context` and worker/coordinator clock headers show remaining `dispatches` (global), `steps`, and `applies` (per task) in the current 1-hour rolling window read from `journal.jsonl`, including when the next slot rolls off (`next in 18m`), `unlimited` when a limit is `0`, or `unavailable` (failing closed) when `journal.jsonl` cannot be read.
 - **Verifier time limit (`[verifier] minutes`):** surfaced directly from the configured per-run timeout (default `15m`) and `max_rounds` (default `2`).
 - **Active delegation waits/deadlines:** open delegations with a persisted deadline or an active, unexpired `--wait` caller surface their live countdown in `quartermaster context` and wakeup clock headers (expired wait sidecars from crashed callers are ignored).
 
@@ -513,11 +513,11 @@ repos = { herdr-quartermaster = "~/src/herdr-quartermaster" }  # name -> path on
 runtime = "podman"        # podman (default) or docker; container = "qm-worker"
 # store_access = "bd-proxy"  # Postgres store: "bd-proxy" (default) or "tailnet-mtls" (quartermaster store tls)
 
-[repo_needs]              # host labels every bead in a repo needs
+[repo_needs]              # host labels every task in a repo needs
 infra = ["aws"]
 ```
 
-`quartermaster dispatch <bead> --host server` fetches the base branch in the host's clone (`ssh server.local podman exec -i qm-worker git -C ... fetch`), creates the worktree and starts the worker through `herdr --machine server`, and labels the bead `host:server`. Later dispatches and `focus` go to the host the label names; `--host` moves it. A host must be enabled, list the bead's repo (the default repo by its directory name) and carry every label the bead needs (`needs:<label>` labels and `repo_needs`); `--force` skips the label check. On a remote host the pane gets `BEADS_ACTOR` only: `bd` there is the shim to the desktop's database. Briefs for a remote agent that is not ready queue in `outbox/<host>/<agent>.md`. `quartermaster host list` prints the registry with each host's slots and how it reaches the store (`store=socket` on local, `store=bd-proxy` or `store=tailnet-mtls` on remote hosts).
+`quartermaster dispatch <task> --host server` fetches the base branch in the host's clone (`ssh server.local podman exec -i qm-worker git -C ... fetch`), creates the worktree and starts the worker through `herdr --machine server`, and labels the task `host:server`. Later dispatches and `focus` go to the host the label names; `--host` moves it. A host must be enabled, list the task's repo (the default repo by its directory name) and carry every label the task needs (`needs:<label>` labels and `repo_needs`); `--force` skips the label check. On a remote host the pane gets `BEADS_ACTOR` only: `bd` there is the shim to the desktop's database. Briefs for a remote agent that is not ready queue in `outbox/<host>/<agent>.md`. `quartermaster host list` prints the registry with each host's slots and how it reaches the store (`store=socket` on local, `store=bd-proxy` or `store=tailnet-mtls` on remote hosts).
 
 `store_access` says how a remote host's workers reach tasks in the PostgreSQL store: `"bd-proxy"` (the default and the fallback) keeps the forced-command SSH proxy, which serves every allowed request directly through `quartermaster bd-compat` against PostgreSQL (the `--bd` flag is deprecated and ignored); `"tailnet-mtls"` lets `quartermaster store tls issue` give the host a client certificate for direct Tailnet TLS 1.3 access as `qm_worker` (see [Remote worker hosts over Tailnet TLS 1.3](#remote-worker-hosts-over-tailnet-tls-13-store-tls)). `local` takes no `store_access`; it always uses the Unix socket.
 

@@ -330,8 +330,8 @@ func TestDelegationCancelWhileWaitingForLane(t *testing.T) {
 	h := laneHarness(t, 1)
 	h.opts.UntaskedLanes = true
 	h.start()
-	busy := mustCreateDelegation(t, DelegationRequest{Goal: "long task HOLD-a", Bead: "t-a"})
-	tasked := mustCreateDelegation(t, DelegationRequest{Goal: "waits for a lane", Bead: "t-b"})
+	busy := mustCreateDelegation(t, DelegationRequest{Goal: "long task HOLD-a", Task: "t-a"})
+	tasked := mustCreateDelegation(t, DelegationRequest{Goal: "waits for a lane", Task: "t-b"})
 	untasked := mustCreateDelegation(t, DelegationRequest{Goal: "untasked, waits for a lane"})
 	for _, d := range []Delegation{busy, tasked, untasked} {
 		mustEnqueue(t, d)
@@ -377,7 +377,7 @@ func TestDelegationCancelRacesLaneStart(t *testing.T) {
 	}
 	h := laneHarness(t, 1, "QM_FAKE_PI_LANE_GATE="+gate)
 	h.start()
-	d := mustCreateDelegation(t, DelegationRequest{Goal: "starting when canceled", Bead: "t-a"})
+	d := mustCreateDelegation(t, DelegationRequest{Goal: "starting when canceled", Task: "t-a"})
 	mustEnqueue(t, d)
 	execEventually(t, "the lane is starting", func() bool {
 		_, err := os.Stat(coordinatorExecTaskLeasePath("t-a"))
@@ -401,7 +401,7 @@ func TestDelegationCancelRacesLaneStart(t *testing.T) {
 
 	// A second delegation on the task now gets a lane and is prompted;
 	// canceling it then is refused.
-	next := mustCreateDelegation(t, DelegationRequest{Goal: "runs HOLD-n", Bead: "t-a"})
+	next := mustCreateDelegation(t, DelegationRequest{Goal: "runs HOLD-n", Task: "t-a"})
 	mustEnqueue(t, next)
 	execEventually(t, "the next delegation is delivered", func() bool { return len(h.deliveredBy(next.ID)) == 1 })
 	if err := withdrawQueued(next.ID); err == nil {
@@ -417,7 +417,7 @@ func TestDelegationCancelIntentFenceConcurrent(t *testing.T) {
 	setupWorkWriteTestState(t)
 	canceled, delivered := 0, 0
 	for i := range 40 {
-		d := mustCreateDelegation(t, DelegationRequest{Goal: "contended queued work", Bead: "t-x"})
+		d := mustCreateDelegation(t, DelegationRequest{Goal: "contended queued work", Task: "t-x"})
 		writeExecReceipt(t, coordinatorExecReceipt{DelegationID: d.ID, State: execReceiptPending})
 		r := coordinatorExecReceipt{DelegationID: d.ID, State: execReceiptIntent}
 		var cancelErr, intentErr error

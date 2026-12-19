@@ -29,7 +29,7 @@ func rpcTestSupervisorState(t *testing.T) *rpcSupervisor {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { log.Close() })
-	return &rpcSupervisor{worker: rpcWorker{Bead: "b-1"}, status: rpcStatus{Phase: "idle"}, log: log, stop: make(chan struct{})}
+	return &rpcSupervisor{worker: rpcWorker{Task: "b-1"}, status: rpcStatus{Phase: "idle"}, log: log, stop: make(chan struct{})}
 }
 
 func TestRPCStopBarrierSurvivesLifecycleEvents(t *testing.T) {
@@ -152,7 +152,7 @@ func TestRPCResumeRefusesSuspendingAndMismatchedSuspendMetadata(t *testing.T) {
 		if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
 			Version:          rpcSuspendVersion,
 			State:            rpcSuspendStateSuspended,
-			BeadID:           "b-1",
+			TaskID:           "b-1",
 			SessionID:        "actual-pi-id",
 			SessionPath:      filepath.Join(rpcDir("b-1"), "sessions", "actual-session.jsonl"),
 			WaitQuestionHash: "abcd1234",
@@ -178,7 +178,7 @@ func TestRPCResumeRefusesSuspendingAndMismatchedSuspendMetadata(t *testing.T) {
 				if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
 					Version:          rpcSuspendVersion,
 					State:            rpcSuspendStateSuspending,
-					BeadID:           "b-1",
+					TaskID:           "b-1",
 					SessionID:        "actual-pi-id",
 					SessionPath:      sessionPath,
 					WaitQuestionHash: "abcd1234",
@@ -203,7 +203,7 @@ func TestRPCResumeRefusesSuspendingAndMismatchedSuspendMetadata(t *testing.T) {
 				if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
 					Version:          rpcSuspendVersion,
 					State:            rpcSuspendStateSuspended,
-					BeadID:           "b-1",
+					TaskID:           "b-1",
 					SessionID:        "actual-pi-id",
 					SessionPath:      filepath.Join(rpcDir("b-1"), "sessions", "other-session.jsonl"),
 					WaitQuestionHash: "abcd1234",
@@ -220,7 +220,7 @@ func TestRPCResumeRefusesSuspendingAndMismatchedSuspendMetadata(t *testing.T) {
 				if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
 					Version:          rpcSuspendVersion,
 					State:            rpcSuspendStateSuspended,
-					BeadID:           "b-1",
+					TaskID:           "b-1",
 					SessionID:        "actual-pi-id",
 					SessionPath:      sessionPath,
 					WaitQuestionHash: "abcd1234",
@@ -244,7 +244,7 @@ func TestRPCResumeRefusesSuspendingAndMismatchedSuspendMetadata(t *testing.T) {
 				if err := writeTestJSON(rpcSuspendPath("b-1"), rpcSuspendRecord{
 					Version:          rpcSuspendVersion,
 					State:            rpcSuspendStateSuspended,
-					BeadID:           "b-1",
+					TaskID:           "b-1",
 					SessionID:        "actual-pi-id",
 					SessionPath:      sessionPath,
 					WaitQuestionHash: "abcd1234",

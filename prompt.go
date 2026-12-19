@@ -428,21 +428,21 @@ func (p ApprovalPrompt) keys(o PromptOption) []string {
 // promptEnv is what the prompt and answer commands read and change.
 type promptEnv struct {
 	cfg   Config
-	show  func(id string) (Bead, error)
+	show  func(id string) (Task, error)
 	agent func(host, name string) (*Agent, error)
 	read  func(host, pane string) (string, error)
 	keys  func(host, pane string, keys ...string) error
 	note  func(id, text string) error
-	// setStatus returns an answered needs_me bead to in_progress (tapquestion.go).
+	// setStatus returns an answered needs_me task to in_progress (tapquestion.go).
 	setStatus    func(id, status string) error
-	commitAnswer func(expected Bead, note string) error
+	commitAnswer func(expected Task, note string) error
 	// runBD reads revision-bearing snapshots and performs guarded Board writes.
 	runBD boardRunBD
 	// tell delivers text to a worker at rest, over its control socket when
 	// it has one: how a tap answer reaches the worker it unblocks.
 	tell  func(host string, a *Agent, text string) error
 	sleep func(time.Duration)
-	// level is the bead's effective autonomy level and the cap that lowered it.
+	// level is the task's effective autonomy level and the cap that lowered it.
 	level func(id string) (int, string)
 	// piAsk reads the ask a pi worker is waiting on over its control socket:
 	// ok false when it has no socket, so its screen is read instead.
@@ -452,7 +452,7 @@ type promptEnv struct {
 }
 
 func livePromptEnv(cfg Config, h Herdr) promptEnv {
-	bd := Beads{}
+	bd := Tasks{}
 	return promptEnv{
 		cfg:   cfg,
 		show:  bd.Show,
@@ -484,7 +484,7 @@ func livePromptEnv(cfg Config, h Herdr) promptEnv {
 			if err != nil {
 				return 0, err.Error()
 			}
-			return cfg.beadLevel(b, autonomyStopped())
+			return cfg.taskLevel(b, autonomyStopped())
 		},
 	}
 }
@@ -544,7 +544,7 @@ func readAgentPrompt(env promptEnv, host string, a *Agent) (ApprovalPrompt, erro
 	return p, nil
 }
 
-// workerPrompt reads the prompt a bead's worker is showing. For Layer 2
+// workerPrompt reads the prompt a task's worker is showing. For Layer 2
 // (layer2Target) it is the oldest question its own pi raised that still
 // waits on the operator (layer2decisions.go).
 func workerPrompt(env promptEnv, id string) (ApprovalPrompt, string, *Agent, error) {
@@ -556,7 +556,7 @@ func workerPrompt(env promptEnv, id string) (ApprovalPrompt, string, *Agent, err
 	if err != nil {
 		return ApprovalPrompt{}, "", nil, err
 	}
-	host, name := beadHost(b), agentName(b.ID)
+	host, name := taskHost(b), agentName(b.ID)
 	if host == "" {
 		host = localHost
 	}
@@ -604,9 +604,9 @@ const answerWait = 5 * time.Second
 // answerPrompt is the answer command. It re-reads the worker's screen and
 // presses the keys only if the prompt with hash expect is still the one
 // showing, so an answer never lands on a prompt it wasn't meant for. It then
-// waits for that prompt to go and notes the answer on the bead.
+// waits for that prompt to go and notes the answer on the task.
 //
-// Anyone other than the operator answers only within the bead's autonomy level, by the class
+// Anyone other than the operator answers only within the task's autonomy level, by the class
 // of what the answer releases, and the note starts AUTO:.
 func answerPrompt(env promptEnv, id, choice, expect, by string, class int) (string, error) {
 	return answerPromptVia(env, id, choice, expect, by, class, "")
@@ -689,7 +689,7 @@ func answerPromptVia(env promptEnv, id, choice, expect, by string, class int, vi
 	if err := env.note(id, note); err != nil {
 		return msg, fmt.Errorf("answered, but noting it on %s failed: %w", id, err)
 	}
-	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalPrompt, Bead: id, Class: -1, Text: note}); err != nil {
+	if err := appendJournal(journalRecord{At: time.Now(), Kind: journalPrompt, Task: id, Class: -1, Text: note}); err != nil {
 		return msg, fmt.Errorf("answered, but journaling it failed: %w", err)
 	}
 	return msg, nil
@@ -705,7 +705,7 @@ func init() {
 			return err
 		}
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster prompt <bead>")
+			return fmt.Errorf("usage: quartermaster prompt <task>")
 		}
 		out, err := showPrompt(livePromptEnv(cfg, h.on(cfg.coordSocket())), pos[0])
 		if err != nil {
@@ -726,7 +726,7 @@ func init() {
 			return perr
 		}
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: quartermaster answer <bead> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
+			return fmt.Errorf("usage: quartermaster answer <task> <choice> --expect <hash> [--question] [--by coordinator|inbox-runner|%s] [--class N] [--reason R]", cfg.operatorName())
 		}
 		var (
 			msg string

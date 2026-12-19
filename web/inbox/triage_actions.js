@@ -53,9 +53,9 @@
     return { ok: true, reason: normalized, error: '' };
   };
 
-  const buildCloseRequestPayload = ({ bead, reason, challengeId, assertion } = {}) => {
+  const buildCloseRequestPayload = ({ bead: task, reason, challengeId, assertion } = {}) => {
     const payload = {
-      bead: cleanText(bead),
+      bead: cleanText(task),
       reason: typeof reason === 'string' ? reason : '',
     };
     if (cleanText(challengeId)) {
@@ -248,7 +248,7 @@
     return false;
   };
 
-  const draftKey = (section, bead) => `${cleanText(section)}:${cleanText(bead)}`;
+  const draftKey = (section, task) => `${cleanText(section)}:${cleanText(task)}`;
 
   const createTriageActionsController = (options = {}) => {
     const doc = options.document || (typeof document === 'undefined' ? null : document);
@@ -265,8 +265,8 @@
     const closeDrafts = new Map();
     const closed = new Set();
     // Drafts belong to presentations; a confirmation is exclusive to the task.
-    const isSubmitting = (bead) =>
-      [...closeDrafts.values()].some((d) => d.bead === bead && d.submitting);
+    const isSubmitting = (task) =>
+      [...closeDrafts.values()].some((d) => d.bead === task && d.submitting);
     const syncOtherDrafts = (entry) => {
       for (const draft of closeDrafts.values()) {
         if (draft !== entry && draft.bead === entry.bead) draft.syncPanel?.();
@@ -306,11 +306,11 @@
       return found;
     };
 
-    const findCardFor = (section, bead, container) => {
+    const findCardFor = (section, task, container) => {
       // An answered question or filtered row may retain only its editor.
       // Keep that exact panel, even if the active list has been cleared.
-      const mounted = closeDrafts.get(draftKey(section, bead))?.card;
-      if (mounted?.dataset?.activityCloseDraft === bead &&
+      const mounted = closeDrafts.get(draftKey(section, task))?.card;
+      if (mounted?.dataset?.activityCloseDraft === task &&
           isDescendant(mounted, container || doc.getElementById('activity')) &&
           findDirectInlinePanel(mounted)) return mounted;
       // Each goal can present the same task. Never remount on a sibling
@@ -320,7 +320,7 @@
         const activity = container || doc.getElementById('activity');
         const attr = section === 'activity-find' ? 'data-find-task' : 'data-goal-row';
         return findDescendantsByAttr(activity, attr).find((row) =>
-          row.getAttribute(attr) === bead && findCloseButtonOnCard(row, section, bead));
+          row.getAttribute(attr) === task && findCloseButtonOnCard(row, section, task));
       }
       const scope =
         container ||
@@ -331,25 +331,25 @@
       if (!scope) return null;
       // Activity can retire a question without retiring its independent Close
       // draft. Prefer that exact mounted panel, even over a newer question.
-      const retained = closeDrafts.get(draftKey(section, bead))?.card;
+      const retained = closeDrafts.get(draftKey(section, task))?.card;
       if (isDraftOnly(retained) && isDescendant(retained, scope) && findDirectInlinePanel(retained)) {
         return retained;
       }
       const attr = section === 'stale-triage' ? 'data-triage-bead' : 'data-question-bead';
       for (const node of findDescendantsByAttr(scope, attr)) {
-        if (cleanText(node.getAttribute(attr)) === bead) {
+        if (cleanText(node.getAttribute(attr)) === task) {
           return node;
         }
       }
       return null;
     };
 
-    const findCloseButtonOnCard = (card, section, bead) => {
+    const findCloseButtonOnCard = (card, section, task) => {
       if (!card) return null;
       for (const btn of findDescendantsByAttr(card, 'data-close-bead')) {
         if (
           btn.tagName === 'BUTTON' &&
-          cleanText(btn.getAttribute('data-close-bead')) === bead &&
+          cleanText(btn.getAttribute('data-close-bead')) === task &&
           cleanText(btn.getAttribute('data-close-section')) === section
         ) {
           return btn;
@@ -358,15 +358,15 @@
       return null;
     };
 
-    const setTriggerExpanded = (card, section, bead, expanded) => {
-      const btn = findCloseButtonOnCard(card, section, bead);
+    const setTriggerExpanded = (card, section, task, expanded) => {
+      const btn = findCloseButtonOnCard(card, section, task);
       if (!btn) return;
       btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
       btn.classList?.toggle?.('active', expanded);
     };
 
-    const removePanelFromCard = (card, section, bead) => {
-      if (card.dataset?.activityCloseDraft === bead) {
+    const removePanelFromCard = (card, section, task) => {
+      if (card.dataset?.activityCloseDraft === task) {
         const focused = card.contains(doc.activeElement);
         card.remove();
         if (focused) doc.getElementById('activity')?.focus({ preventScroll: true });
@@ -380,14 +380,14 @@
         card.parentNode?.removeChild(card);
         return;
       }
-      setTriggerExpanded(card, section, bead, false);
+      setTriggerExpanded(card, section, task, false);
     };
 
-    const retireCloseDrafts = (bead) => {
+    const retireCloseDrafts = (task) => {
       for (const [key, draft] of closeDrafts) {
-        if (draft.bead !== bead) continue;
-        const card = findCardFor(draft.section, bead) || draft.card;
-        if (card) removePanelFromCard(card, draft.section, bead);
+        if (draft.bead !== task) continue;
+        const card = findCardFor(draft.section, task) || draft.card;
+        if (card) removePanelFromCard(card, draft.section, task);
         draft.open = false;
         draft.card = null;
         draft.syncPanel = null;
@@ -397,10 +397,10 @@
 
     // A row reread can observe another actor's Close. Clear the controller
     // as well as the DOM so no ghost draft can suppress automatic refresh.
-    const markClosed = (bead) => {
-      if (!bead || closed.has(bead)) return;
-      closed.add(bead);
-      retireCloseDrafts(bead);
+    const markClosed = (task) => {
+      if (!task || closed.has(task)) return;
+      closed.add(task);
+      retireCloseDrafts(task);
     };
     doc?.addEventListener?.('qm-task-closed', (event) => markClosed(event.detail), true);
 
@@ -446,11 +446,11 @@
       }
     };
 
-    const cancelInlineClose = (section, bead, restoreFocus) => {
-      const key = draftKey(section, bead);
+    const cancelInlineClose = (section, task, restoreFocus) => {
+      const key = draftKey(section, task);
       const entry = closeDrafts.get(key);
       if (entry?.submitting) return;
-      const card = findCardFor(section, bead) || entry?.card;
+      const card = findCardFor(section, task) || entry?.card;
       if (entry) {
         entry.open = false;
         entry.card = null;
@@ -458,10 +458,10 @@
       }
       closeDrafts.delete(key);
       if (!card) return;
-      removePanelFromCard(card, section, bead);
+      removePanelFromCard(card, section, task);
       if (!restoreFocus) return;
       if (!isDraftOnly(card)) {
-        findCloseButtonOnCard(card, section, bead)?.focus?.();
+        findCloseButtonOnCard(card, section, task)?.focus?.();
         return;
       }
       // The original Close trigger left with the answered question.
@@ -472,13 +472,13 @@
       }
     };
 
-    const requestSelfHostCloseAssertion = async (bead, reason, entry) => {
+    const requestSelfHostCloseAssertion = async (task, reason, entry) => {
       const nav = win?.navigator || globalThis.navigator;
       entry.statusMsg = 'Checking whether close needs a passkey…';
       entry.statusTone = '';
       syncEntry(entry);
 
-      const optRes = await postJSON('/desk/close/assertion/options', { bead, reason });
+      const optRes = await postJSON('/desk/close/assertion/options', { bead: task, reason });
       if (optRes.status === 401) {
         const err = new Error('Passkey session locked (401) — reload to unlock.');
         err.unauthorized = true;
@@ -733,9 +733,9 @@
       return panel;
     };
 
-    const toggleInlineClose = (section, bead, opts = {}) => {
+    const toggleInlineClose = (section, task, opts = {}) => {
       const sec = cleanText(section);
-      const id = cleanText(bead);
+      const id = cleanText(task);
       if (!sec || !id || closed.has(id)) return;
       const key = draftKey(sec, id);
       const existing = closeDrafts.get(key);
@@ -828,25 +828,25 @@
       if (!btn || btn.getAttribute('data-close-bound') === '1') return;
       btn.setAttribute('data-close-bound', '1');
       btn.addEventListener('click', () => {
-        const bead = cleanText(btn.getAttribute('data-close-bead'));
+        const task = cleanText(btn.getAttribute('data-close-bead'));
         const section = cleanText(btn.getAttribute('data-close-section'));
         const signal = cleanText(btn.getAttribute('data-close-signal'));
         const reason = cleanText(btn.getAttribute('data-close-reason'));
-        if (bead && section) {
+        if (task && section) {
           let card = btn.parentNode;
           while (card && card.tagName !== 'ARTICLE') {
             card = card.parentNode;
           }
-          toggleInlineClose(section, bead, { signal, reason, card });
+          toggleInlineClose(section, task, { signal, reason, card });
         }
       });
     };
 
-    const buildCloseButton = (section, bead, opts = {}) => {
+    const buildCloseButton = (section, task, opts = {}) => {
       if (!doc) return null;
-      const id = cleanText(bead);
+      const id = cleanText(task);
       const sec = cleanText(section);
-      if (!id || !sec || closed.has(id) || win?.qmDeskTaskLinks?.isValidTaskId?.(bead) === false) return null;
+      if (!id || !sec || closed.has(id) || win?.qmDeskTaskLinks?.isValidTaskId?.(task) === false) return null;
       const btn = el(doc, 'button', 'btn btn-xs row-close-btn', 'Close');
       btn.type = 'button';
       btn.setAttribute('data-close-bead', id);
@@ -865,19 +865,19 @@
       if (!btn || btn.getAttribute('data-nudge-bound') === '1') return;
       btn.setAttribute('data-nudge-bound', '1');
       btn.addEventListener('click', () => {
-        const bead = cleanText(btn.getAttribute('data-nudge-bead'));
-        if (!bead) return;
+        const task = cleanText(btn.getAttribute('data-nudge-bead'));
+        if (!task) return;
         const quotaWaitLabel = cleanText(btn.getAttribute('data-nudge-wait'));
         onComposeDraft(
-          (currentText) => composeNudgeDraft(currentText, bead, { quotaWaitLabel }),
-          `Drafted nudge for ${bead} — review and send when ready.`,
+          (currentText) => composeNudgeDraft(currentText, task, { quotaWaitLabel }),
+          `Drafted nudge for ${task} — review and send when ready.`,
         );
       });
     };
 
-    const buildNudgeButton = (bead, opts = {}) => {
+    const buildNudgeButton = (task, opts = {}) => {
       if (!doc) return null;
-      const id = cleanText(bead);
+      const id = cleanText(task);
       if (!id) return null;
       const btn = el(doc, 'button', 'btn btn-xs row-nudge-btn', 'Nudge');
       btn.type = 'button';
@@ -894,20 +894,20 @@
       if (!btn || btn.getAttribute('data-ready-merge-bound') === '1') return;
       btn.setAttribute('data-ready-merge-bound', '1');
       btn.addEventListener('click', () => {
-        const bead = cleanText(btn.getAttribute('data-ready-merge-bead'));
+        const task = cleanText(btn.getAttribute('data-ready-merge-bead'));
         const prNum = Number(btn.getAttribute('data-ready-merge-pr'));
-        if (!bead) return;
+        if (!task) return;
         const prSuffix = Number.isFinite(prNum) && prNum > 0 ? ` (PR #${Math.floor(prNum)})` : '';
         onComposeDraft(
-          (currentText) => composeReadyMergeDraft(currentText, bead, prNum),
-          `Drafted merge / rollout request for ${bead}${prSuffix} — review and send when ready.`,
+          (currentText) => composeReadyMergeDraft(currentText, task, prNum),
+          `Drafted merge / rollout request for ${task}${prSuffix} — review and send when ready.`,
         );
       });
     };
 
-    const buildReadyMergeButton = (bead, prNumber) => {
+    const buildReadyMergeButton = (task, prNumber) => {
       if (!doc) return null;
-      const id = cleanText(bead);
+      const id = cleanText(task);
       if (!id) return null;
       const prNum = Number(prNumber);
       const btn = el(doc, 'button', 'btn btn-primary ready-merge-btn', 'Ask Desk to merge / roll out');
@@ -968,8 +968,8 @@
       bindReadyMergeButton,
       buildReadyMergeButton,
       hasOpenClose,
-      getOpenDraft: (section, bead) => {
-        const e = closeDrafts.get(draftKey(section, bead));
+      getOpenDraft: (section, task) => {
+        const e = closeDrafts.get(draftKey(section, task));
         if (!e) return null;
         return {
           section: e.section,

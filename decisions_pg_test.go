@@ -120,7 +120,7 @@ func TestDecisionLedgerReconcilesAndRecordsOutcomes(t *testing.T) {
 	// Each state change is one event, in the transaction that made it.
 	var kinds []string
 	for _, ev := range decisionEventsOf(t, rt) {
-		kinds = append(kinds, ev.Kind+":"+ev.Subject.Bead)
+		kinds = append(kinds, ev.Kind+":"+ev.Subject.Task)
 	}
 	want := []string{
 		"decision.opened:" + task, "decision.opened:", "decision.opened:" + other,
@@ -173,9 +173,9 @@ func TestDecisionLedgerEventsAreNotResumeReceipts(t *testing.T) {
 		}
 	}
 	// And the suspended-wait search finds nothing in it.
-	susp := rpcSuspendRecord{BeadID: task, WaitQuestionHash: "feedbeef", WaitKind: rpcWaitKindQuestion}
+	susp := rpcSuspendRecord{TaskID: task, WaitQuestionHash: "feedbeef", WaitKind: rpcWaitKindQuestion}
 	senv := rpcSuspendEnv{ReadDecisionEvents: readDecisionAnsweredEvents, InboxReceiptsDir: t.TempDir()}
-	if cand, _, found, err := rpcFindMatchingReceipt(senv, susp, Bead{ID: task, Status: StatusNeedsMe}); err != nil || found {
+	if cand, _, found, err := rpcFindMatchingReceipt(senv, susp, Task{ID: task, Status: StatusNeedsMe}); err != nil || found {
 		t.Fatalf("a ledger event resumed a suspended wait: %+v found=%v err=%v", cand, found, err)
 	}
 }
@@ -190,14 +190,14 @@ func TestDecisionReconcileFromTheDeskSnapshot(t *testing.T) {
 		t.Fatalf("openRuntimePG = %v, %v", ok, err)
 	}
 	f := newFakeQuestion("idle")
-	f.bead.ID = storeEnv.create(t, "Roll out the change")
-	f.bead.Title = "Roll out the change"
-	f.agent.Name = f.bead.ID
+	f.task.ID = storeEnv.create(t, "Roll out the change")
+	f.task.Title = "Roll out the change"
+	f.agent.Name = f.task.ID
 	penv := f.env()
 	s := &tapServer{
 		env: penv,
 		inbox: &tapInboxEnv{
-			active:          func() ([]Bead, error) { return []Bead{f.bead}, nil },
+			active:          func() ([]Task, error) { return []Task{f.task}, nil },
 			agents:          func() ([]Agent, error) { return []Agent{*f.agent}, nil },
 			loadState:       func() TickerState { return TickerState{} },
 			loadSnooze:      func() SnoozeState { return SnoozeState{} },
@@ -208,7 +208,7 @@ func TestDecisionReconcileFromTheDeskSnapshot(t *testing.T) {
 		noLinks: true,
 	}
 	q, _ := parseNeedsMeQuestion(questionNotes)
-	id := decisionID(decisionLineage(), decisionKindDecide, f.bead.ID, q.Hash)
+	id := decisionID(decisionLineage(), decisionKindDecide, f.task.ID, q.Hash)
 
 	opened, withdrawn, err := reconcileDecisionsFrom(ctx, rt, s, time.Now())
 	if err != nil || opened != 1 || withdrawn != 0 {
@@ -219,13 +219,13 @@ func TestDecisionReconcileFromTheDeskSnapshot(t *testing.T) {
 	if err := rt.appDB.Pool().QueryRow(ctx, `SELECT kind, COALESCE(task_id, ''), class, question FROM qm_core.decisions WHERE id = $1`, id).Scan(&kind, &taskID, &class, &question); err != nil {
 		t.Fatal(err)
 	}
-	if kind != decisionKindDecide || taskID != f.bead.ID || class != 7 || !strings.Contains(question, "Ship to all regions") {
+	if kind != decisionKindDecide || taskID != f.task.ID || class != 7 || !strings.Contains(question, "Ship to all regions") {
 		t.Fatalf("opened row = kind %q task %q class %d question %q", kind, taskID, class, question)
 	}
 	// A blocked worker whose prompt cannot be read makes the snapshot
 	// partial: the question looks gone, but nothing is withdrawn.
-	f.bead.Status = StatusInProgress
-	f.bead.Notes = "carrying on"
+	f.task.Status = StatusInProgress
+	f.task.Notes = "carrying on"
 	f.agent.Status = "blocked"
 	opened, withdrawn, err = reconcileDecisionsFrom(ctx, rt, s, time.Now())
 	if err != nil || opened != 0 || withdrawn != 0 || decisionStateOf(t, rt, id) != decisionOpen {
@@ -233,8 +233,8 @@ func TestDecisionReconcileFromTheDeskSnapshot(t *testing.T) {
 	}
 	f.agent.Status = "idle"
 	// The worker took the question back: the decision went away unanswered.
-	f.bead.Status = StatusInProgress
-	f.bead.Notes = "carrying on"
+	f.task.Status = StatusInProgress
+	f.task.Notes = "carrying on"
 	opened, withdrawn, err = reconcileDecisionsFrom(ctx, rt, s, time.Now())
 	if err != nil || opened != 0 || withdrawn != 1 || decisionStateOf(t, rt, id) != decisionWithdrawn {
 		t.Fatalf("second reconcile: opened %d withdrawn %d err %v", opened, withdrawn, err)

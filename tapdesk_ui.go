@@ -202,7 +202,7 @@ type inboxDelegation struct {
 	ID         string     `json:"id"`
 	Key        string     `json:"key,omitempty"`
 	Goal       string     `json:"goal"`
-	Bead       string     `json:"bead,omitempty"`
+	Task       string     `json:"bead,omitempty"` // compat: phase B (#434)
 	Repo       string     `json:"repo,omitempty"`
 	PRNumber   int        `json:"pr_number,omitempty"`
 	PRURL      string     `json:"pr_url,omitempty"`
@@ -211,7 +211,7 @@ type inboxDelegation struct {
 	Canceled   bool       `json:"canceled,omitempty"`
 	Summary    string     `json:"summary,omitempty"`
 	Error      string     `json:"error,omitempty"`
-	Beads      []string   `json:"beads,omitempty"`
+	Tasks      []string   `json:"beads,omitempty"` // compat: phase B (#434)
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
@@ -224,14 +224,14 @@ type inboxHandoffResult struct {
 	Kind    string `json:"kind"`
 	State   string `json:"state"`
 	Tone    string `json:"tone,omitempty"`
-	Bead    string `json:"bead,omitempty"`
+	Task    string `json:"bead,omitempty"` // compat: phase B (#434)
 	Title   string `json:"title,omitempty"`
 	Summary string `json:"summary,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
 
 type inboxFleetThread struct {
-	Bead           string                `json:"bead"`
+	Task           string                `json:"bead"` // compat: phase B (#434)
 	Title          string                `json:"title"`
 	Priority       int                   `json:"priority"`
 	Status         string                `json:"status"`
@@ -267,7 +267,7 @@ type inboxFleetThread struct {
 }
 
 type inboxInProgressItem struct {
-	Bead           string                `json:"bead"`
+	Task           string                `json:"bead"` // compat: phase B (#434)
 	Title          string                `json:"title"`
 	Priority       int                   `json:"priority"`
 	Status         string                `json:"status"`
@@ -298,7 +298,7 @@ type inboxInProgressItem struct {
 }
 
 type inboxStaleTriageItem struct {
-	Bead      string    `json:"bead"`
+	Task      string    `json:"bead"` // compat: phase B (#434)
 	Title     string    `json:"title"`
 	Priority  int       `json:"priority"`
 	Status    string    `json:"status"`
@@ -361,13 +361,13 @@ func projectInboxDelegations(all []Delegation, deskEvs []DeskEventItem) ([]inbox
 			ID:         d.ID,
 			Key:        d.Key,
 			Goal:       d.Goal,
-			Bead:       d.Bead,
+			Task:       d.Task,
 			State:      d.State,
 			Terminal:   d.Terminal,
 			Canceled:   d.Canceled,
 			Summary:    d.Summary,
 			Error:      d.Error,
-			Beads:      slices.Clone(d.Beads),
+			Tasks:      slices.Clone(d.Tasks),
 			CreatedAt:  d.CreatedAt,
 			UpdatedAt:  d.UpdatedAt,
 			FinishedAt: d.FinishedAt,
@@ -451,11 +451,11 @@ func firstTrimmedText(vals ...string) string {
 
 func buildInboxHandoffResult(e DeskEventItem, d *inboxDelegation) inboxHandoffResult {
 	state, tone := delegationResultDisplay(e.Kind, d, e.Reason)
-	var dBead, dGoal, dSummary, dErr string
+	var dTask, dGoal, dSummary, dErr string
 	if d != nil {
-		dBead, dGoal, dSummary, dErr = d.Bead, d.Goal, d.Summary, d.Error
+		dTask, dGoal, dSummary, dErr = d.Task, d.Goal, d.Summary, d.Error
 	}
-	bead := firstTrimmedText(e.Bead, dBead)
+	task := firstTrimmedText(e.Task, dTask)
 	title := firstTrimmedText(dGoal, e.Question)
 	summary := firstTrimmedText(dSummary, e.Summary)
 	errText := firstTrimmedText(append([]string{dErr}, e.Evidence...)...)
@@ -484,7 +484,7 @@ func buildInboxHandoffResult(e DeskEventItem, d *inboxDelegation) inboxHandoffRe
 		Kind:    string(e.Kind),
 		State:   state,
 		Tone:    tone,
-		Bead:    bead,
+		Task:    task,
 		Title:   title,
 		Summary: summary,
 		Error:   errText,
@@ -607,7 +607,7 @@ func extractPRNumberFromURL(rawURL string) int {
 }
 
 func threadRepoName(th Thread) string {
-	repo := repoShortName(beadRepoLabel(th.Bead))
+	repo := repoShortName(taskRepoLabel(th.Task))
 	if repo == "" && th.PR != nil {
 		repo = repoFromPRURL(th.PR.URL)
 	}
@@ -633,7 +633,7 @@ func formatWorkerAgentPart(th Thread) string {
 		return agentPart
 	case th.AgentUnknown:
 		return "worker status unavailable"
-	case th.Bead.Status == StatusInProgress || th.Bead.Status == StatusBlocked || th.Bead.Status == StatusNeedsMe:
+	case th.Task.Status == StatusInProgress || th.Task.Status == StatusBlocked || th.Task.Status == StatusNeedsMe:
 		return "no active worker"
 	default:
 		return ""
@@ -707,8 +707,8 @@ func buildRecentNoteSnippets(notes string, limit int) []string {
 	return filtered
 }
 
-func buildRowMilestones(beadID string, limit int) []inboxRowMilestone {
-	return buildRowMilestonesFromRaw(loadMilestones(beadID, limit), limit)
+func buildRowMilestones(taskID string, limit int) []inboxRowMilestone {
+	return buildRowMilestonesFromRaw(loadMilestones(taskID, limit), limit)
 }
 
 func buildRowMilestonesFromRaw(raw []tapMilestoneCard, limit int) []inboxRowMilestone {
@@ -1317,7 +1317,7 @@ func buildTurnQuotaWait(errText string, turnAt, now time.Time) *inboxWorkerQuota
 // and quota/cooldown wait indicator. Never fabricates values when absent.
 func inspectWorkerRuntime(th Thread, snap Snapshot, now time.Time) inboxWorkerRuntime {
 	if th.Agent == nil {
-		if th.Bead.Status == StatusInProgress {
+		if th.Task.Status == StatusInProgress {
 			if qw := buildStallBackoffQuotaWait(snap, now); qw != nil {
 				return sanitizeWorkerRuntime(inboxWorkerRuntime{QuotaWait: qw})
 			}
@@ -1329,8 +1329,8 @@ func inspectWorkerRuntime(th Thread, snap Snapshot, now time.Time) inboxWorkerRu
 	var rpcID string
 	if id, ok := rpcAgentID(th.Agent.PaneID); ok {
 		rpcID = id
-	} else if th.Agent.Backend == rpcBackend && rpcExists(th.Bead.ID) {
-		rpcID = th.Bead.ID
+	} else if th.Agent.Backend == rpcBackend && rpcExists(th.Task.ID) {
+		rpcID = th.Task.ID
 	}
 	hasRPC := false
 	if rpcID != "" {
@@ -1403,7 +1403,7 @@ func buildInboxRowDetails(th Thread) inboxRowDetails {
 }
 
 func buildInboxRowDetailsWithRuntime(th Thread, rawRT inboxWorkerRuntime) inboxRowDetails {
-	return buildInboxRowDetailsWithRuntimeAndMilestones(th, rawRT, loadMilestones(th.Bead.ID, inboxRowMaxMilestones))
+	return buildInboxRowDetailsWithRuntimeAndMilestones(th, rawRT, loadMilestones(th.Task.ID, inboxRowMaxMilestones))
 }
 
 func buildInboxRowDetailsWithRuntimeAndMilestones(th Thread, rawRT inboxWorkerRuntime, rawMilestones []tapMilestoneCard) inboxRowDetails {
@@ -1414,14 +1414,14 @@ func buildInboxRowDetailsWithRuntimeAndMilestones(th Thread, rawRT inboxWorkerRu
 		WorkerProvider: rt.Provider,
 		WorkerModel:    rt.Model,
 		QuotaWait:      rt.QuotaWait,
-		RecentNotes:    buildRecentNoteSnippets(th.Bead.Notes, inboxRowMaxNotes),
+		RecentNotes:    buildRecentNoteSnippets(th.Task.Notes, inboxRowMaxNotes),
 		Milestones:     buildRowMilestonesFromRaw(rawMilestones, inboxRowMaxMilestones),
 		PRChecks:       buildPRChecksSummary(th),
 	}
 }
 
 func questionRepoName(th Thread, ev *inboxEvidence) string {
-	repo := repoShortName(beadRepoLabel(th.Bead))
+	repo := repoShortName(taskRepoLabel(th.Task))
 	if repo == "" && ev != nil && ev.PRURL != "" {
 		repo = repoFromPRURL(ev.PRURL)
 	}
@@ -1431,22 +1431,22 @@ func questionRepoName(th Thread, ev *inboxEvidence) string {
 	return sanitizeDeskSnippet(repo, 64)
 }
 
-func enrichDelegationContext(dlgs []inboxDelegation, repoByBead map[string]string, prByBead map[string]PR) {
+func enrichDelegationContext(dlgs []inboxDelegation, repoByTask map[string]string, prByTask map[string]PR) {
 	if len(dlgs) == 0 {
 		return
 	}
 	for i := range dlgs {
-		candidates := make([]string, 0, 1+len(dlgs[i].Beads))
-		if dlgs[i].Bead != "" {
-			candidates = append(candidates, dlgs[i].Bead)
+		candidates := make([]string, 0, 1+len(dlgs[i].Tasks))
+		if dlgs[i].Task != "" {
+			candidates = append(candidates, dlgs[i].Task)
 		}
-		candidates = append(candidates, dlgs[i].Beads...)
+		candidates = append(candidates, dlgs[i].Tasks...)
 		for _, bid := range candidates {
-			if dlgs[i].Repo == "" && repoByBead[bid] != "" {
-				dlgs[i].Repo = repoByBead[bid]
+			if dlgs[i].Repo == "" && repoByTask[bid] != "" {
+				dlgs[i].Repo = repoByTask[bid]
 			}
 			if dlgs[i].PRNumber == 0 && dlgs[i].PRURL == "" {
-				if pr, ok := prByBead[bid]; ok {
+				if pr, ok := prByTask[bid]; ok {
 					dlgs[i].PRNumber = pr.Number
 					if isSafeHTTPURL(pr.URL) {
 						dlgs[i].PRURL = pr.URL
@@ -1526,20 +1526,20 @@ func buildInboxFleetThreadWithProgress(th Thread, prog *ChildProgress, now time.
 func buildInboxFleetThreadWithDetails(th Thread, prog *ChildProgress, details inboxRowDetails, now time.Time) (inboxFleetThread, Group) {
 	ds := th.derived()
 	grp := ds.group()
-	ages := computeBeadAges(th.Bead, now)
+	ages := computeTaskAges(th.Task, now)
 	stage := ""
 	var childProg *ChildProgress
 	if prog != nil && prog.Total > 0 {
 		cp := *prog
 		childProg = &cp
-	} else if th.Bead.Status == StatusInProgress {
+	} else if th.Task.Status == StatusInProgress {
 		stage = lifecycleStage(th)
 	}
 	item := inboxFleetThread{
-		Bead:           th.Bead.ID,
-		Title:          th.Bead.Title,
-		Priority:       th.Bead.Priority,
-		Status:         th.Bead.Status,
+		Task:           th.Task.ID,
+		Title:          th.Task.Title,
+		Priority:       th.Task.Priority,
+		Status:         th.Task.Status,
 		Group:          sectionName(grp),
 		StateKind:      string(ds.Kind),
 		Waiting:        string(ds.Waiting),
@@ -1547,7 +1547,7 @@ func buildInboxFleetThreadWithDetails(th Thread, prog *ChildProgress, details in
 		Stage:          stage,
 		Age:            ages.Waiting,
 		OpenAge:        ages.Open,
-		UpdatedAt:      th.Bead.UpdatedAt,
+		UpdatedAt:      th.Task.UpdatedAt,
 		Level:          th.Level,
 		WorkerProvider: details.WorkerProvider,
 		WorkerModel:    details.WorkerModel,
@@ -1584,7 +1584,7 @@ func buildInboxInProgressItem(th Thread, prog *ChildProgress, now time.Time) inb
 func buildInboxInProgressItemWithDetails(th Thread, prog *ChildProgress, details inboxRowDetails, now time.Time) inboxInProgressItem {
 	ds := th.derived()
 	grp := ds.group()
-	ages := computeBeadAges(th.Bead, now)
+	ages := computeTaskAges(th.Task, now)
 	stage := ""
 	var childProg *ChildProgress
 	if prog != nil && prog.Total > 0 {
@@ -1594,15 +1594,15 @@ func buildInboxInProgressItemWithDetails(th Thread, prog *ChildProgress, details
 		stage = lifecycleStage(th)
 	}
 	item := inboxInProgressItem{
-		Bead:           th.Bead.ID,
-		Title:          th.Bead.Title,
-		Priority:       th.Bead.Priority,
-		Status:         th.Bead.Status,
+		Task:           th.Task.ID,
+		Title:          th.Task.Title,
+		Priority:       th.Task.Priority,
+		Status:         th.Task.Status,
 		Group:          sectionName(grp),
 		Stage:          stage,
 		Age:            ages.Waiting,
 		OpenAge:        ages.Open,
-		UpdatedAt:      th.Bead.UpdatedAt,
+		UpdatedAt:      th.Task.UpdatedAt,
 		Level:          th.Level,
 		WorkerProvider: details.WorkerProvider,
 		WorkerModel:    details.WorkerModel,
@@ -1613,7 +1613,7 @@ func buildInboxInProgressItemWithDetails(th Thread, prog *ChildProgress, details
 		Milestones:     slices.Clone(details.Milestones),
 		PRChecks:       details.PRChecks,
 		ChildProgress:  childProg,
-		effectiveAt:    effectiveBeadTime(th.Bead),
+		effectiveAt:    effectiveTaskTime(th.Task),
 	}
 	if th.Agent != nil {
 		item.AgentKind = th.Agent.Kind
@@ -1645,7 +1645,7 @@ func sortInboxInProgress(items []inboxInProgressItem) {
 			}
 			return a.effectiveAt.After(b.effectiveAt)
 		}
-		return a.Bead < b.Bead
+		return a.Task < b.Task
 	})
 }
 
@@ -1656,10 +1656,10 @@ func buildInboxStaleTriageItems(items []StaleTriageItem) []inboxStaleTriageItem 
 	out := make([]inboxStaleTriageItem, 0, len(items))
 	for _, it := range items {
 		row := inboxStaleTriageItem{
-			Bead:      it.Bead.ID,
-			Title:     it.Bead.Title,
-			Priority:  it.Bead.Priority,
-			Status:    it.Bead.Status,
+			Task:      it.Task.ID,
+			Title:     it.Task.Title,
+			Priority:  it.Task.Priority,
+			Status:    it.Task.Status,
 			Group:     sectionName(it.Group),
 			Signal:    it.Signal,
 			Reason:    it.Reason,
@@ -1710,7 +1710,7 @@ func sortInboxFleet(items []inboxFleetThread) {
 		if items[i].groupRank != items[j].groupRank {
 			return items[i].groupRank < items[j].groupRank
 		}
-		return items[i].Bead < items[j].Bead
+		return items[i].Task < items[j].Task
 	})
 }
 

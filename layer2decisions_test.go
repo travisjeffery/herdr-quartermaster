@@ -143,7 +143,7 @@ func TestAnswerLayer2(t *testing.T) {
 		t.Errorf("the desk event was not retired: %+v", pending)
 	}
 	recs, err := readJournal(time.Time{})
-	if err != nil || len(recs) != 1 || recs[0].Bead != layer2Target || recs[0].Kind != journalPrompt ||
+	if err != nil || len(recs) != 1 || recs[0].Task != layer2Target || recs[0].Kind != journalPrompt ||
 		!strings.Contains(recs[0].Text, "LAYER2 ANSWERED: 1. Yes, run it to pi guard asks: Bash command: kubectl delete ns scratch ["+d.Hash+"] by alice via tap (device iphone)") {
 		t.Fatalf("journal = %+v %v", recs, err)
 	}
@@ -164,7 +164,7 @@ func TestAnswerLayer2(t *testing.T) {
 }
 
 // A decision reaches the desk once, bound to its hash, with how to answer
-// it, and only Layer 2's target may stand in for a bead.
+// it, and only Layer 2's target may stand in for a task.
 func TestRaiseLayer2DecisionAndDeskView(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Now().UTC()
@@ -186,7 +186,7 @@ func TestRaiseLayer2DecisionAndDeskView(t *testing.T) {
 		t.Fatalf("desk events = %+v", items)
 	}
 	e := items[0]
-	if e.Kind != DeskDecisionNeeded || e.Target != layer2Target || e.Bead != "" || e.ExpectHash != d.Hash || e.Key != "layer2|quartermaster-exec|"+d.Hash ||
+	if e.Kind != DeskDecisionNeeded || e.Target != layer2Target || e.Task != "" || e.ExpectHash != d.Hash || e.Key != "layer2|quartermaster-exec|"+d.Hash ||
 		e.Reason != deskReasonLayer2GuardAsk || len(e.Options) != 2 || len(e.TapLinks) != 1 || !strings.HasPrefix(e.Question, "pi guard asks: Bash command\nkubectl delete") {
 		t.Fatalf("desk event = %+v", e)
 	}
@@ -207,7 +207,7 @@ func TestRaiseLayer2DecisionAndDeskView(t *testing.T) {
 	}
 	for _, bad := range []DeskEvent{
 		{Kind: DeskDecisionNeeded, Target: "someone-else", At: now},
-		{Kind: DeskDecisionNeeded, Target: layer2Target, Bead: "b-1", At: now},
+		{Kind: DeskDecisionNeeded, Target: layer2Target, Task: "b-1", At: now},
 	} {
 		if _, err := writeDeskEvent(bad); err == nil {
 			t.Errorf("wrote %+v", bad)
@@ -217,7 +217,7 @@ func TestRaiseLayer2DecisionAndDeskView(t *testing.T) {
 
 // The prompt and answer commands, the board and a tap reach Layer 2's
 // questions through its target, as they reach a worker's prompt through its
-// bead.
+// task.
 func TestLayer2PromptRouting(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	env := promptEnv{cfg: Config{Operator: "alice"}}
@@ -434,7 +434,7 @@ func TestBoardAnswersLayer2Questions(t *testing.T) {
 	rows := buildRows(Config{}, boardData{Layer2: pending}, sortPriority)
 	var row *boardRow
 	for i := range rows {
-		if rows[i].header == "" && rows[i].bead.ID == layer2Target {
+		if rows[i].header == "" && rows[i].task.ID == layer2Target {
 			row = &rows[i]
 		}
 	}
@@ -456,9 +456,9 @@ func TestBoardAnswersLayer2Questions(t *testing.T) {
 	env.answerPrompt = func(id, choice, expect string) (string, error) {
 		return answerPromptVia(pEnv, id, choice, expect, "human", -1, "board")
 	}
-	m := newBoard(Config{}, env, boardData{Beads: f.beads, Agents: f.agents, BeadsAt: t0, Layer2: pending}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
-	selectBead(t, m, layer2Target)
+	m := newBoard(Config{}, env, boardData{Tasks: f.tasks, Agents: f.agents, TasksAt: t0, Layer2: pending}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
+	selectTask(t, m, layer2Target)
 	press(t, m, "A", "1", "y")
 	got, _ := loadLayer2Decision(first.Hash)
 	if got.Answer == nil || got.Answer.Choice != 1 || got.Answer.By != "human" || got.Answer.Via != "board" {

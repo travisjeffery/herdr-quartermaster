@@ -13,18 +13,18 @@ import (
 func TestLinearKey(t *testing.T) {
 	cases := []struct {
 		name     string
-		b        Bead
+		b        Task
 		prefixes []string
 		want     string
 	}{
-		{"title beats notes", Bead{Title: "ENG-1102: root the hosts", Notes: "Linear ENG-900"}, nil, "ENG-1102"},
-		{"a Linear: note when the title has none", Bead{Title: "Root the hosts", Notes: "blocked by ENG-900\nLinear: OPS-3"}, nil, "OPS-3"},
-		{"passing mentions in notes are not the bead's issue", Bead{Title: "Root the hosts", Notes: "blocked by ENG-900"}, nil, ""},
-		{"prefixes skip other teams", Bead{Title: "OPS-3 follow-up", Notes: "Linear ENG-900"}, []string{"ENG"}, "ENG-900"},
-		{"prefixes reject everything else", Bead{Title: "P0-1 outage"}, []string{"ENG"}, ""},
-		{"denylist without prefixes", Bead{Title: "Pin SHA-256 and UTF-8 handling", Notes: "Linear: RFC-9110 then WEB-12"}, nil, "WEB-12"},
-		{"parts of longer tokens", Bead{Title: "us-west US-EAST-2 RSA-OAEP-256 [a-zA-Z0-9] GLM-5.3", Notes: "tj/eng-1102-fix"}, nil, ""},
-		{"none", Bead{Title: "Fix the thing"}, nil, ""},
+		{"title beats notes", Task{Title: "ENG-1102: root the hosts", Notes: "Linear ENG-900"}, nil, "ENG-1102"},
+		{"a Linear: note when the title has none", Task{Title: "Root the hosts", Notes: "blocked by ENG-900\nLinear: OPS-3"}, nil, "OPS-3"},
+		{"passing mentions in notes are not the task's issue", Task{Title: "Root the hosts", Notes: "blocked by ENG-900"}, nil, ""},
+		{"prefixes skip other teams", Task{Title: "OPS-3 follow-up", Notes: "Linear ENG-900"}, []string{"ENG"}, "ENG-900"},
+		{"prefixes reject everything else", Task{Title: "P0-1 outage"}, []string{"ENG"}, ""},
+		{"denylist without prefixes", Task{Title: "Pin SHA-256 and UTF-8 handling", Notes: "Linear: RFC-9110 then WEB-12"}, nil, "WEB-12"},
+		{"parts of longer tokens", Task{Title: "us-west US-EAST-2 RSA-OAEP-256 [a-zA-Z0-9] GLM-5.3", Notes: "tj/eng-1102-fix"}, nil, ""},
+		{"none", Task{Title: "Fix the thing"}, nil, ""},
 	}
 	for _, c := range cases {
 		if got := linearKey(c.b, c.prefixes); got != c.want {
@@ -36,7 +36,7 @@ func TestLinearKey(t *testing.T) {
 func TestStateLineEndsWithLinearKey(t *testing.T) {
 	pr := openPR()
 	pr.ReviewDecision = "APPROVED"
-	th := thread(bead(StatusInProgress), agent("idle", 1), pr)
+	th := thread(task(StatusInProgress), agent("idle", 1), pr)
 	th.Linear = "ENG-1102"
 	if got := stateLine(th); got != "review · PR #7 approved · ENG-1102" {
 		t.Errorf("got %q", got)
@@ -54,11 +54,11 @@ func linearSection(threads []Thread) string {
 }
 
 func TestContextLinearSection(t *testing.T) {
-	open := thread(Bead{ID: "backend-a1", Status: StatusInProgress}, agent("idle", 1), &PR{Number: 7, State: "OPEN", Title: "ENG-1102: root the hosts"})
+	open := thread(Task{ID: "backend-a1", Status: StatusInProgress}, agent("idle", 1), &PR{Number: 7, State: "OPEN", Title: "ENG-1102: root the hosts"})
 	open.Linear = "ENG-1102"
-	merged := thread(Bead{ID: "backend-a2", Status: StatusInProgress}, agent("idle", 1), &PR{Number: 8, State: "MERGED", Title: "ENG-900: pin it", MergedAt: t0.Add(-time.Hour)})
+	merged := thread(Task{ID: "backend-a2", Status: StatusInProgress}, agent("idle", 1), &PR{Number: 8, State: "MERGED", Title: "ENG-900: pin it", MergedAt: t0.Add(-time.Hour)})
 	merged.Linear = "ENG-900"
-	untitled := thread(Bead{ID: "backend-a3", Status: StatusInProgress}, agent("idle", 1), &PR{Number: 9, State: "OPEN", IsDraft: true, Title: "Tune retries"})
+	untitled := thread(Task{ID: "backend-a3", Status: StatusInProgress}, agent("idle", 1), &PR{Number: 9, State: "OPEN", IsDraft: true, Title: "Tune retries"})
 	untitled.Linear = "ENG-11"
 	sec := linearSection([]Thread{open, merged, untitled})
 	for _, want := range []string{"- ENG-1102 → In Review (PR #7 open)\n", "- ENG-900 → Done (PR #8 merged)\n", "- PR #9 title lacks ENG-11\n"} {
@@ -72,14 +72,14 @@ func TestContextLinearSection(t *testing.T) {
 }
 
 func TestContextLinearSectionOmittedWithoutKeys(t *testing.T) {
-	th := thread(bead(StatusInProgress), agent("idle", 1), openPR())
+	th := thread(task(StatusInProgress), agent("idle", 1), openPR())
 	if out := renderContext(Config{Repo: "/r"}, []Thread{th}, nil, nil, nil, TickerState{}, nil, t0); strings.Contains(out, "## Linear") {
 		t.Errorf("got a Linear section:\n%s", out)
 	}
 }
 
 func TestBriefNamesLinearIssue(t *testing.T) {
-	b := Bead{ID: "backend-a1", Title: "ENG-1102: root the hosts"}
+	b := Task{ID: "backend-a1", Title: "ENG-1102: root the hosts"}
 	if got := brief(b, "tj/x", "/w", "ENG-1102", ""); !strings.Contains(got, "Linear issue: ENG-1102. Prefix the PR title with `ENG-1102: `") {
 		t.Errorf("got %q", got)
 	}
@@ -179,7 +179,7 @@ func TestTrackerConfigValidation(t *testing.T) {
 }
 
 func TestConfigLinearEnabledKeyAndURL(t *testing.T) {
-	jiraBead := Bead{
+	jiraTask := Task{
 		ID:    "app-1",
 		Title: "PROJ-123: Migrate billing webhooks",
 		Notes: "Linear: ENG-42\nLinear: https://linear.app/acme/issue/ENG-42",
@@ -266,16 +266,16 @@ func TestConfigLinearEnabledKeyAndURL(t *testing.T) {
 			if got := tc.cfg.linearEnabled(); got != tc.wantEnabled {
 				t.Errorf("linearEnabled() = %v, want %v", got, tc.wantEnabled)
 			}
-			key := tc.cfg.linearKey(jiraBead)
+			key := tc.cfg.linearKey(jiraTask)
 			if key != tc.wantKey {
 				t.Errorf("linearKey() = %q, want %q", key, tc.wantKey)
 			}
-			if gotURL := tc.cfg.linearURL(key, jiraBead.Notes); gotURL != tc.wantURL {
+			if gotURL := tc.cfg.linearURL(key, jiraTask.Notes); gotURL != tc.wantURL {
 				t.Errorf("linearURL(%q) = %q, want %q", key, gotURL, tc.wantURL)
 			}
 			if !tc.wantEnabled {
 				// Even with an explicit key passed in, linearURL must never fabricate a link when disabled.
-				if gotURL := tc.cfg.linearURL("PROJ-123", jiraBead.Notes); gotURL != "" {
+				if gotURL := tc.cfg.linearURL("PROJ-123", jiraTask.Notes); gotURL != "" {
 					t.Errorf("disabled linearURL(PROJ-123) = %q, want empty", gotURL)
 				}
 			}
@@ -286,7 +286,7 @@ func TestConfigLinearEnabledKeyAndURL(t *testing.T) {
 func TestLinearDisabledAcrossCallSites(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 
-	b := Bead{
+	b := Task{
 		ID:        "app-42",
 		Title:     "PROJ-123: Migrate billing service",
 		Status:    StatusInProgress,
@@ -351,7 +351,7 @@ func TestLinearDisabledAcrossCallSites(t *testing.T) {
 				}
 			}
 			shiftText := buildShiftBrief(b, roles[0], ShiftHandoff{
-				Bead:    b.ID,
+				Task:    b.ID,
 				Branch:  "user/app-42",
 				Workdir: "/wt/app-42",
 				Reason:  "context limit",
@@ -377,7 +377,7 @@ func TestLinearDisabledAcrossCallSites(t *testing.T) {
 			var doc struct {
 				Linear  any `json:"linear"`
 				Threads []struct {
-					Bead   string `json:"bead"`
+					Task   string `json:"bead"` // compat: phase B (#434)
 					State  string `json:"state"`
 					Linear string `json:"linear"`
 				} `json:"threads"`
@@ -413,7 +413,7 @@ func TestLinearDisabledAcrossCallSites(t *testing.T) {
 			// 4. Digest omits Linear key.
 			d, _ := buildDigestFor(digestInputs{
 				cfg:    cfg,
-				open:   []Bead{b},
+				open:   []Task{b},
 				agents: map[string]Agent{ag.Name: ag},
 				ticker: st,
 			}, digestState{}, cfg, t0)
@@ -422,32 +422,32 @@ func TestLinearDisabledAcrossCallSites(t *testing.T) {
 			}
 
 			// 5. Board rows, detail lines, openLinear/openLinearWith, and openNative never fabricate linear.app links.
-			rows := buildRows(cfg, boardData{Beads: []Bead{b}, Agents: []Agent{ag}, State: st}, sortPriority)
+			rows := buildRows(cfg, boardData{Tasks: []Task{b}, Agents: []Agent{ag}, State: st}, sortPriority)
 			var row boardRow
 			for _, r := range rows {
-				if r.bead.ID == b.ID {
+				if r.task.ID == b.ID {
 					row = r
 					break
 				}
 			}
-			if row.bead.ID == "" {
+			if row.task.ID == "" {
 				t.Fatalf("board row for %s missing", b.ID)
 			}
 			if row.linear != "" || len(row.moves) != 0 {
 				t.Errorf("board row leaked linear=%q moves=%v", row.linear, row.moves)
 			}
-			detailText := strings.Join(texts(detailLines(row, &beadDetail{full: &b}, 100)), "\n")
+			detailText := strings.Join(texts(detailLines(row, &taskDetail{full: &b}, 100)), "\n")
 			if strings.Contains(detailText, "\nLinear\n") || strings.Contains(detailText, "expected:") {
 				t.Errorf("detail pane leaked Linear section:\n%s", detailText)
 			}
-			// A Jira-titled bead with no Linear notes must never fabricate a linear.app URL anywhere in detail.
+			// A Jira-titled task with no Linear notes must never fabricate a linear.app URL anywhere in detail.
 			jiraOnly := b
 			jiraOnly.Notes = "PR: https://github.com/acme/app/pull/7"
-			jiraRows := buildRows(cfg, boardData{Beads: []Bead{jiraOnly}, Agents: []Agent{ag}, State: st}, sortPriority)
+			jiraRows := buildRows(cfg, boardData{Tasks: []Task{jiraOnly}, Agents: []Agent{ag}, State: st}, sortPriority)
 			for _, r := range jiraRows {
-				if r.bead.ID == jiraOnly.ID {
-					if dt := strings.Join(texts(detailLines(r, &beadDetail{full: &jiraOnly}, 100)), "\n"); strings.Contains(dt, "linear.app") || strings.Contains(dt, "\nLinear\n") {
-						t.Errorf("detail pane fabricated Linear content for Jira bead:\n%s", dt)
+				if r.task.ID == jiraOnly.ID {
+					if dt := strings.Join(texts(detailLines(r, &taskDetail{full: &jiraOnly}, 100)), "\n"); strings.Contains(dt, "linear.app") || strings.Contains(dt, "\nLinear\n") {
+						t.Errorf("detail pane fabricated Linear content for Jira task:\n%s", dt)
 					}
 				}
 			}
@@ -493,7 +493,7 @@ func TestLinearDisabledAcrossCallSites(t *testing.T) {
 func TestLinearEnabledBackwardsCompatCallSites(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 
-	b := Bead{
+	b := Task{
 		ID:        "app-99",
 		Title:     "ENG-42: Tighten retry budget",
 		Status:    StatusInProgress,
@@ -540,7 +540,7 @@ func TestLinearEnabledBackwardsCompatCallSites(t *testing.T) {
 			}
 
 			gotBrief := brief(b, "user/app-99", "/wt/app-99", cfg.linearKey(b), "")
-			if !strings.Contains(gotBrief, "Linear issue: ENG-42") || !strings.Contains(gotBrief, "When the bead has an issue in Linear") {
+			if !strings.Contains(gotBrief, "Linear issue: ENG-42") || !strings.Contains(gotBrief, "When the task has an issue in Linear") {
 				t.Errorf("enabled brief missing Linear guidance:\n%s", gotBrief)
 			}
 
@@ -549,15 +549,15 @@ func TestLinearEnabledBackwardsCompatCallSites(t *testing.T) {
 				t.Errorf("enabled context missing Linear moves:\n%s", ctxOut)
 			}
 
-			d, _ := buildDigestFor(digestInputs{cfg: cfg, open: []Bead{b}, agents: map[string]Agent{ag.Name: ag}, ticker: st}, digestState{}, cfg, t0)
+			d, _ := buildDigestFor(digestInputs{cfg: cfg, open: []Task{b}, agents: map[string]Agent{ag.Name: ag}, ticker: st}, digestState{}, cfg, t0)
 			if it := item(t, d, b.ID); it.Linear != "ENG-42" {
 				t.Errorf("enabled digest item Linear = %q, want ENG-42", it.Linear)
 			}
 
-			rows := buildRows(cfg, boardData{Beads: []Bead{b}, Agents: []Agent{ag}, State: st}, sortPriority)
+			rows := buildRows(cfg, boardData{Tasks: []Task{b}, Agents: []Agent{ag}, State: st}, sortPriority)
 			var row boardRow
 			for _, r := range rows {
-				if r.bead.ID == b.ID {
+				if r.task.ID == b.ID {
 					row = r
 					break
 				}

@@ -62,7 +62,7 @@ func rpcLaunchArgsForRole(cfg Config, id string, role EffectiveRole) ([]string, 
 
 func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if !rpcIDRE.MatchString(id) {
-		return "", errors.New("invalid bead id")
+		return "", errors.New("invalid task id")
 	}
 	if !filepath.IsAbs(stateDir()) {
 		return "", errors.New("pi-rpc requires an absolute state directory")
@@ -76,12 +76,12 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if o.Focus {
 		return "", errors.New("pi-rpc has no pane; use quartermaster rpc status/output/events")
 	}
-	bd := Beads{actor: "pi"}
+	bd := Tasks{actor: "pi"}
 	b, err := bd.Show(id)
 	if err != nil {
 		return "", err
 	}
-	role, err := cfg.resolveRoleForBead(b, o.Role)
+	role, err := cfg.resolveRoleForTask(b, o.Role)
 	if err != nil {
 		return "", err
 	}
@@ -137,7 +137,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if rpcExists(id) {
 		return "", fmt.Errorf("%s already has a pi-rpc reservation; use rpc status or rpc resume (no implicit replay)", id)
 	}
-	// Beads plus git's branch/worktree ownership protect existing TUI workers,
+	// Tasks plus git's branch/worktree ownership protect existing TUI workers,
 	// even when Herdr is absent. Do not adopt or migrate another checkout.
 	listed, _ := agentsOnHosts(cfg, h)
 	for _, agents := range listed {
@@ -200,7 +200,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	}
 	if role.Name == roleAutoresearch {
 		if _, _, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
-			Bead:                id,
+			Task:                id,
 			Workdir:             cwd,
 			HarnessDir:          o.HarnessDir,
 			BaseRef:             baseBranch,
@@ -215,7 +215,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 			return "", fmt.Errorf("prepare autoresearch manifest for %s: %w", id, err)
 		}
 	}
-	w := rpcWorker{Bead: id, Cwd: cwd, Branch: branch, Args: args}
+	w := rpcWorker{Task: id, Cwd: cwd, Branch: branch, Args: args}
 	if err = rpcSave(filepath.Join(rpcDir(id), "worker.json"), w); err != nil {
 		return "", err
 	}
@@ -445,7 +445,7 @@ func canonicalGitPath(dir string, args ...string) (string, error) {
 // verifyResumeRPCTarget verifies that an unreserved legacy task's existing
 // role directory or linked git worktree is intact and unreserved without
 // creating, checking out, or modifying any git state or files.
-func verifyResumeRPCTarget(cfg Config, b Bead, role EffectiveRole, r Resumable) (cwd, branch string, err error) {
+func verifyResumeRPCTarget(cfg Config, b Task, role EffectiveRole, r Resumable) (cwd, branch string, err error) {
 	if r.RoleDir != "" {
 		wantDir, err := roleDir(b.ID)
 		if err != nil {
@@ -460,7 +460,7 @@ func verifyResumeRPCTarget(cfg Config, b Bead, role EffectiveRole, r Resumable) 
 			return "", "", fmt.Errorf("role directory %s: %w", r.RoleDir, err)
 		}
 		if cwd != canonWant {
-			return "", "", errors.New("role directory does not match bead")
+			return "", "", errors.New("role directory does not match task")
 		}
 		fi, err := os.Stat(cwd)
 		if err != nil || !fi.IsDir() {
@@ -472,7 +472,7 @@ func verifyResumeRPCTarget(cfg Config, b Bead, role EffectiveRole, r Resumable) 
 		return cwd, "", nil
 	}
 	if !role.Worktree {
-		return "", "", errors.New("role directory missing for worktree=false bead")
+		return "", "", errors.New("role directory missing for worktree=false task")
 	}
 	if !r.Worktree.Linked || r.Worktree.Prunable || r.Worktree.Path == "" {
 		return "", "", errors.New("resume target is not an existing linked worktree")
@@ -516,7 +516,7 @@ func verifyResumeRPCTarget(cfg Config, b Bead, role EffectiveRole, r Resumable) 
 		return "", "", err
 	}
 	if commonDir != repoCommon {
-		return "", "", errors.New("worktree does not belong to the bead repository")
+		return "", "", errors.New("worktree does not belong to the task repository")
 	}
 	branchOut, err := adoptionGit(cwd, "symbolic-ref", "--short", "HEAD")
 	if err != nil {
@@ -530,8 +530,8 @@ func verifyResumeRPCTarget(cfg Config, b Bead, role EffectiveRole, r Resumable) 
 		if branch != r.Worktree.Branch {
 			return "", "", fmt.Errorf("worktree branch %q does not match expected %q", branch, r.Worktree.Branch)
 		}
-	} else if !onBeadBranch(cfg.BranchPrefix, branch, b) {
-		return "", "", errors.New("worktree branch does not belong to bead")
+	} else if !onTaskBranch(cfg.BranchPrefix, branch, b) {
+		return "", "", errors.New("worktree branch does not belong to task")
 	}
 	if rpcReservedPath(cwd) {
 		return "", "", errors.New("worktree already reserved by another pi-rpc worker")
@@ -571,7 +571,7 @@ func rpcSessionFileReserved(path string) bool {
 	return false
 }
 
-// discoverResumePiSession finds an unambiguous v3 pi session file for bead id
+// discoverResumePiSession finds an unambiguous v3 pi session file for task id
 // in canonical directory cwd (honoring a recorded pi shift-handoff session id
 // when present). Ambiguous, non-regular, symlinked, or already-reserved files
 // return ok=false so resume falls back to a fresh guarded pi-rpc session.
@@ -637,9 +637,9 @@ func discoverResumePiSession(id, cwd string) (sessionID, sessionFile string, ok 
 // pi-rpc inside its verified existing worktree or role directory. Caller holds
 // lease and defers lease.Close().
 func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, lease *os.File) (string, error) {
-	id := r.Bead.ID
+	id := r.Task.ID
 	if !rpcIDRE.MatchString(id) {
-		return "", errors.New("invalid bead id")
+		return "", errors.New("invalid task id")
 	}
 	if !filepath.IsAbs(stateDir()) {
 		return "", errors.New("pi-rpc requires an absolute state directory")
@@ -647,7 +647,7 @@ func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, le
 	if len(rpcSocket(id)) > 100 {
 		return "", errors.New("RPC socket path too long; use a shorter QUARTERMASTER_STATE_DIR")
 	}
-	if r.Bead.Status == StatusClosed {
+	if r.Task.Status == StatusClosed {
 		return "", fmt.Errorf("%s is closed", id)
 	}
 	if roleUsesNonPiAgent(role) {
@@ -663,7 +663,7 @@ func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, le
 	if prev.SessionFile != "" || prev.SessionID != "" {
 		return "", errors.New("orphaned saved status exists without worker.json; inspect before resuming")
 	}
-	cwd, branch, err := verifyResumeRPCTarget(cfg, r.Bead, role, r)
+	cwd, branch, err := verifyResumeRPCTarget(cfg, r.Task, role, r)
 	if err != nil {
 		return "", err
 	}
@@ -702,7 +702,7 @@ func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, le
 	statusPath := filepath.Join(rpcDir(id), "status.json")
 	if reusedSession {
 		seed := rpcStatus{
-			Bead:        id,
+			Task:        id,
 			Phase:       "stopped",
 			SessionID:   sessionID,
 			SessionFile: sessionFile,
@@ -712,7 +712,7 @@ func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, le
 			return "", err
 		}
 	}
-	w := rpcWorker{Bead: id, Cwd: cwd, Branch: branch, Args: args}
+	w := rpcWorker{Task: id, Cwd: cwd, Branch: branch, Args: args}
 	if err := rpcSave(filepath.Join(rpcDir(id), "worker.json"), w); err != nil {
 		if reusedSession {
 			_ = os.Remove(statusPath)
@@ -748,12 +748,12 @@ func rpcResume(cfg Config, id, by string) (string, error) {
 		}
 		return fmt.Sprintf("reconnected to %s (%s); no prompt sent", id, r.Status.Phase), nil
 	}
-	b, err := (Beads{}).Show(id)
+	b, err := (Tasks{}).Show(id)
 	if err != nil {
 		return "", err
 	}
 	if b.Status == StatusClosed {
-		return "", errors.New("bead is closed")
+		return "", errors.New("task is closed")
 	}
 	if err = rpcCleanupBarrier(id); err != nil {
 		return "", err
@@ -783,7 +783,7 @@ func rpcResume(cfg Config, id, by string) (string, error) {
 		return "", err
 	}
 	if auto != "" {
-		_ = (Beads{}).Note(id, auto+" resumed saved pi-rpc conversation; in-flight work and queued prompts not replayed")
+		_ = (Tasks{}).Note(id, auto+" resumed saved pi-rpc conversation; in-flight work and queued prompts not replayed")
 	}
 	return "resumed " + id + " from saved session; inspect receipts/events, then tell it explicitly what to continue", nil
 }
@@ -815,11 +815,11 @@ func rpcAssistantText(raw []byte) string {
 // switching, arbitrary shell execution, or approval responses.
 func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 	if len(pos) < 2 {
-		return errors.New("usage: quartermaster rpc view|inspect|history|feed|status|output|events|receipt|tell|steer|fork|fork-status|cancel|stop|stop-graceful|suspend|suspend-status|wake|resume|retain|cleanup <bead> [arguments]")
+		return errors.New("usage: quartermaster rpc view|inspect|history|feed|status|output|events|receipt|tell|steer|fork|fork-status|cancel|stop|stop-graceful|suspend|suspend-status|wake|resume|retain|cleanup <task> [arguments]")
 	}
 	op, id := pos[0], pos[1]
 	if !rpcIDRE.MatchString(id) {
-		return errors.New("invalid bead id")
+		return errors.New("invalid task id")
 	}
 	switch op {
 	case "view":
@@ -832,7 +832,7 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		return json.NewEncoder(out).Encode(v)
 	case "history", "feed":
 		if len(pos) > 3 {
-			return errors.New("usage: rpc history|feed <bead> [cursor]")
+			return errors.New("usage: rpc history|feed <task> [cursor]")
 		}
 		cursor := ""
 		if len(pos) == 3 {
@@ -914,7 +914,7 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		return json.NewEncoder(out).Encode(r)
 	case "suspend-status":
 		if len(pos) != 2 {
-			return errors.New("usage: rpc suspend-status <bead>")
+			return errors.New("usage: rpc suspend-status <task>")
 		}
 		info, err := rpcSuspendStatus(id)
 		if err != nil {
@@ -923,9 +923,9 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		return json.NewEncoder(out).Encode(info)
 	case "suspend":
 		if len(pos) != 2 {
-			return errors.New("usage: rpc suspend <bead>")
+			return errors.New("usage: rpc suspend <task>")
 		}
-		b, err := (Beads{}).Show(id)
+		b, err := (Tasks{}).Show(id)
 		if err != nil {
 			return err
 		}
@@ -939,9 +939,9 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		return json.NewEncoder(out).Encode(rec)
 	case "wake":
 		if len(pos) != 2 {
-			return errors.New("usage: rpc wake <bead>")
+			return errors.New("usage: rpc wake <task>")
 		}
-		b, err := (Beads{}).Show(id)
+		b, err := (Tasks{}).Show(id)
 		if err != nil {
 			return err
 		}
@@ -968,7 +968,7 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		return json.NewEncoder(out).Encode(r)
 	case "tell", "steer":
 		if len(pos) != 4 {
-			return errors.New("usage: quartermaster rpc tell|steer <bead> <request-id> <text>")
+			return errors.New("usage: quartermaster rpc tell|steer <task> <request-id> <text>")
 		}
 		var r rpcReply
 		var err error
@@ -989,9 +989,9 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		return nil
 	case "activate", "cancel", "stop", "stop-graceful":
 		if len(pos) != 2 {
-			return errors.New("usage: rpc activate|cancel|stop|stop-graceful <bead>")
+			return errors.New("usage: rpc activate|cancel|stop|stop-graceful <task>")
 		}
-		b, err := (Beads{}).Show(id)
+		b, err := (Tasks{}).Show(id)
 		if err != nil {
 			return err
 		}
@@ -1002,7 +1002,7 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		var r rpcReply
 		if op == "stop-graceful" {
 			if auto != "" {
-				_ = (Beads{}).Note(id, auto+" pi-rpc stop-graceful attempt; timeout/disconnection is not proof of refusal or exit, inspect status")
+				_ = (Tasks{}).Note(id, auto+" pi-rpc stop-graceful attempt; timeout/disconnection is not proof of refusal or exit, inspect status")
 			}
 			r, err = rpcGracefulStop(id, 5*time.Second)
 		} else {
@@ -1012,7 +1012,7 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 			return err
 		}
 		if auto != "" {
-			_ = (Beads{}).Note(id, auto+" pi-rpc "+op)
+			_ = (Tasks{}).Note(id, auto+" pi-rpc "+op)
 		}
 		return json.NewEncoder(out).Encode(r)
 	}

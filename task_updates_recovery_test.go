@@ -41,7 +41,7 @@ func TestTaskUpdatesBusyDispatch(t *testing.T) {
 				notifySem <- struct{}{}
 			}
 			now := time.Now().UTC()
-			threads := []Thread{{Bead: Bead{ID: id, Status: StatusNeedsMe, Notes: "QUESTION: synthetic private text"}}}
+			threads := []Thread{{Task: Task{ID: id, Status: StatusNeedsMe, Notes: "QUESTION: synthetic private text"}}}
 			tick := func() notifySinkState {
 				t.Helper()
 				var wg sync.WaitGroup
@@ -66,7 +66,7 @@ func TestTaskUpdatesBusyDispatch(t *testing.T) {
 			notifySem = make(chan struct{}, notifyMaxConcurrent) // process restart
 			want := 1
 			if tc.resolve {
-				threads[0].Bead.Status = StatusInProgress
+				threads[0].Task.Status = StatusInProgress
 				want = 0
 			}
 			for range 2 {
@@ -98,9 +98,9 @@ func TestTaskUpdatesInterruptedAttempt(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		st.Episodes[id] = notifyEpisode{Active: true, Reason: "blocked", Bead: id, Detected: now}
+		st.Episodes[id] = notifyEpisode{Active: true, Reason: "blocked", Task: id, Detected: now}
 		ss := st.Sinks[privateDesktopSinkName]
-		ss.PendingItems = []notifyPendingItem{{Key: privatePendingPrefix + "episode:demo-review:blocked", Bead: id, Reason: "blocked", At: now}}
+		ss.PendingItems = []notifyPendingItem{{Key: privatePendingPrefix + "episode:demo-review:blocked", Task: id, Reason: "blocked", At: now}}
 		st.Sinks[privateDesktopSinkName] = ss
 		jobs, err := stageDueNotifyJobs(&st, configuredNotifySinks(cfg), now, false)
 		if err == nil && len(jobs) != 1 {
@@ -113,7 +113,7 @@ func TestTaskUpdatesInterruptedAttempt(t *testing.T) {
 	prev := defaultPlatform
 	t.Cleanup(func() { defaultPlatform = prev })
 	defaultPlatform = platformEnv{goos: "linux", lookPath: func(string) (string, error) { t.Error("ambiguous intent was replayed"); return "", context.Canceled }}
-	if err := reconcileNotifyWith(context.Background(), cfg, notifyEnv{}, []Thread{{Bead: Bead{ID: id, Status: StatusBlocked}}}, nil, now.Add(time.Minute), nil); err != nil {
+	if err := reconcileNotifyWith(context.Background(), cfg, notifyEnv{}, []Thread{{Task: Task{ID: id, Status: StatusBlocked}}}, nil, now.Add(time.Minute), nil); err != nil {
 		t.Fatal(err)
 	}
 	st, err := loadNotifyStatus()
@@ -142,12 +142,12 @@ func TestTaskUpdatesPrivateQueueOwnership(t *testing.T) {
 		"resolved":   {Active: false, Reason: "blocked", Detected: detected},
 	}
 	ss = notifySinkState{PendingRunner: []notifyPendingRunner{{Title: "runner"}}}
-	for _, bead := range []string{"current", "superseded", "reason", "resolved", "missing"} {
-		ss.PendingItems = append(ss.PendingItems, notifyPendingItem{Key: privatePendingPrefix + "episode:" + bead + ":blocked", Bead: bead, Reason: "blocked", At: detected})
+	for _, task := range []string{"current", "superseded", "reason", "resolved", "missing"} {
+		ss.PendingItems = append(ss.PendingItems, notifyPendingItem{Key: privatePendingPrefix + "episode:" + task + ":blocked", Task: task, Reason: "blocked", At: detected})
 	}
-	ss.PendingItems = append(ss.PendingItems, notifyPendingItem{Key: "episode:current:blocked", Bead: "current", Reason: "blocked", At: detected})
+	ss.PendingItems = append(ss.PendingItems, notifyPendingItem{Key: "episode:current:blocked", Task: "current", Reason: "blocked", At: detected})
 	filterPrivatePending(&ss, privateDesktopSink(), episodes)
-	if len(ss.PendingRunner) != 0 || len(ss.PendingItems) != 1 || ss.PendingItems[0].Bead != "current" || ss.PendingItems[0].Key != privatePendingPrefix+"episode:current:blocked" {
+	if len(ss.PendingRunner) != 0 || len(ss.PendingItems) != 1 || ss.PendingItems[0].Task != "current" || ss.PendingItems[0].Key != privatePendingPrefix+"episode:current:blocked" {
 		t.Fatalf("private queue: %+v", ss)
 	}
 }
@@ -186,12 +186,12 @@ func TestTaskUpdatesMilestoneOutcomes(t *testing.T) {
 		{"ok", StatusInProgress, "", "Change applied", "", false},
 	} {
 		b := &cachedInboxBase{}
-		b.beads = []Bead{{ID: "demo", Status: tc.status}}
+		b.tasks = []Task{{ID: "demo", Status: tc.status}}
 		ms := []inboxRowMilestone{{At: now.Add(-time.Minute).Format(time.RFC3339Nano), Phase: "applied", Status: tc.outcome}}
 		if tc.later != "" {
 			ms = append(ms, inboxRowMilestone{At: now.Format(time.RFC3339Nano), Phase: "applied", Status: tc.later})
 		}
-		b.snap.Fleet = []inboxFleetThread{{Bead: "demo", AgentStatus: tc.agent, Milestones: ms}}
+		b.snap.Fleet = []inboxFleetThread{{Task: "demo", AgentStatus: tc.agent, Milestones: ms}}
 		v := projectTaskUpdates(b, notifyFeedFile{}, now)
 		if len(v.Updates) != len(ms) {
 			t.Fatalf("missing milestone: %+v", v)

@@ -117,7 +117,7 @@ var mcpForbiddenArgvFields = map[string]bool{
 type mcpProfile struct {
 	Name         string
 	Kind         string // worker, coordinator, desk
-	BeadScope    string // non-empty for worker profiles
+	TaskScope    string // non-empty for worker profiles
 	PrincipalID  string
 	Projection   WorkProjectionMode
 	AllowedTools []string // sorted deterministic tool names
@@ -155,11 +155,11 @@ var (
 	// though those aliases are omitted from tools/list.
 	mcpReadOnlyLookupAliasAllowedKeys = map[string]map[string]bool{
 		"qm_run_get":         {"v": true, "run_id": true},
-		"qm_run_list":        {"v": true, "bead": true, "state": true, "kind": true, "active": true, "limit": true},
-		"qm_decision_get":    {"v": true, "bead": true},
-		"qm_obligation_list": {"v": true, "bead": true},
-		"qm_signal_get":      {"v": true, "signal": true, "bead": true, "name": true, "history": true},
-		"qm_signal_list":     {"v": true, "bead": true},
+		"qm_run_list":        {"v": true, compatTaskKey: true, "state": true, "kind": true, "active": true, "limit": true},
+		"qm_decision_get":    {"v": true, compatTaskKey: true},
+		"qm_obligation_list": {"v": true, compatTaskKey: true},
+		"qm_signal_get":      {"v": true, "signal": true, compatTaskKey: true, "name": true, "history": true},
+		"qm_signal_list":     {"v": true, compatTaskKey: true},
 		"qm_lease_show":      {"v": true, "resource": true},
 	}
 
@@ -254,10 +254,10 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		return mcpProfile{}, fmt.Errorf("mcp: %s environment is permanently forbidden from MCP stdio", mcpEnvVerifier)
 	}
 	envRole := strings.TrimSpace(getenv("QUARTERMASTER_ROLE"))
-	envBead := strings.TrimSpace(getenv("QUARTERMASTER_BEAD"))
+	envTask := strings.TrimSpace(getenv(compatEnvTask))
 	envLayerPrimary := strings.TrimSpace(getenv(layerEnv))
 	envLayerLegacy := strings.TrimSpace(getenv(layerEnvLegacy))
-	envActor := strings.TrimSpace(getenv("BEADS_ACTOR"))
+	envActor := strings.TrimSpace(getenv(compatEnvTasksActor))
 
 	for _, kv := range []struct {
 		name string
@@ -266,7 +266,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		{"QUARTERMASTER_ROLE", envRole},
 		{layerEnv, envLayerPrimary},
 		{layerEnvLegacy, envLayerLegacy},
-		{"BEADS_ACTOR", envActor},
+		{compatEnvTasksActor, envActor},
 	} {
 		if kv.val != "" && mcpForbiddenRoles[strings.ToLower(kv.val)] {
 			return mcpProfile{}, fmt.Errorf("mcp: %s=%q is permanently forbidden from MCP stdio", kv.name, kv.val)
@@ -286,7 +286,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		if envLayer != layerExec {
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s requires %s=%s", mcpProfileCoordinator, layerEnv, layerExec)
 		}
-		if envBead != "" {
+		if envTask != "" {
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s cannot run with QUARTERMASTER_BEAD set", mcpProfileCoordinator)
 		}
 		if envRole != "" && envRole != mcpProfileCoordinator {
@@ -306,7 +306,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 		if envLayer != layerDesk {
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s requires %s=%s", mcpProfileDesk, layerEnv, layerDesk)
 		}
-		if envBead != "" {
+		if envTask != "" {
 			return mcpProfile{}, fmt.Errorf("mcp: --profile %s cannot run with QUARTERMASTER_BEAD set", mcpProfileDesk)
 		}
 		if envRole != "" && envRole != mcpProfileDesk {
@@ -331,7 +331,7 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 	if envLayer != "" {
 		return mcpProfile{}, fmt.Errorf("mcp: worker profile %q cannot run under %s=%q", profileName, layerEnv, envLayer)
 	}
-	if envBead == "" || !beadName.MatchString(envBead) {
+	if envTask == "" || !taskName.MatchString(envTask) {
 		return mcpProfile{}, fmt.Errorf("mcp: worker profile %q requires a valid QUARTERMASTER_BEAD", profileName)
 	}
 	if profileName == roleImplementer {
@@ -351,8 +351,8 @@ func resolveMCPProfile(cfg Config, profileName string, getenv func(string) strin
 	return mcpProfile{
 		Name:         profileName,
 		Kind:         mcpProfileKindWorker,
-		BeadScope:    envBead,
-		PrincipalID:  "mcp:worker:" + profileName + ":" + envBead,
+		TaskScope:    envTask,
+		PrincipalID:  "mcp:worker:" + profileName + ":" + envTask,
 		Projection:   WorkProjectionAgent,
 		AllowedTools: tools,
 		allowedSet:   makeMCPAllowedSet(tools),
@@ -581,11 +581,11 @@ type mcpServerConfig struct {
 	Getenv              func(string) string
 	InboxURL            func(Config) (string, error)
 	CardEnv             cardEnv
-	BeadShow            func(id string) (Bead, error)
-	BeadList            func() ([]Bead, error)
+	TaskShow            func(id string) (Task, error)
+	TaskList            func() ([]Task, error)
 	MessageEnv          *messageEnv
 	WakeDesk            func(at time.Time) bool
-	JournalScopeDenied  func(bead, tool, detail string)
+	JournalScopeDenied  func(task, tool, detail string)
 	Recheck             func(ctx context.Context, p mcpProfile) error
 }
 
@@ -599,11 +599,11 @@ type mcpServer struct {
 	getenv              func(string) string
 	inboxURLFn          func(Config) (string, error)
 	cardEnv             cardEnv
-	beadShow            func(id string) (Bead, error)
-	beadList            func() ([]Bead, error)
+	taskShow            func(id string) (Task, error)
+	taskList            func() ([]Task, error)
 	messageEnv          messageEnv
 	wakeDesk            func(at time.Time) bool
-	journalScopeDenied  func(bead, tool, detail string)
+	journalScopeDenied  func(task, tool, detail string)
 	recheck             func(ctx context.Context, p mcpProfile) error
 	toolDefs            []mcpToolDef
 	toolAllowedKeys     map[string]map[string]bool
@@ -644,25 +644,25 @@ func newMCPServer(sc mcpServerConfig) (*mcpServer, error) {
 	if ce.now == nil {
 		ce.now = nowFn
 	}
-	beadShow := sc.BeadShow
-	if beadShow == nil {
+	taskShow := sc.TaskShow
+	if taskShow == nil {
 		if ce.show != nil {
-			beadShow = ce.show
+			taskShow = ce.show
 		} else {
-			beadShow = Beads{readonly: true}.Show
+			taskShow = Tasks{readonly: true}.Show
 		}
 	}
-	beadList := sc.BeadList
-	if beadList == nil {
-		beadList = Beads{readonly: true}.Active
+	taskList := sc.TaskList
+	if taskList == nil {
+		taskList = Tasks{readonly: true}.Active
 	}
 	journalDenied := sc.JournalScopeDenied
 	if journalDenied == nil {
-		journalDenied = func(bead, tool, detail string) {
+		journalDenied = func(task, tool, detail string) {
 			_ = appendJournal(journalRecord{
 				At:     nowFn().UTC(),
 				Kind:   journalQMP,
-				Bead:   bead,
+				Task:   task,
 				Class:  -1,
 				Action: "scope_denied",
 				Pass:   false,
@@ -684,7 +684,7 @@ func newMCPServer(sc mcpServerConfig) (*mcpServer, error) {
 			msgEnv.now = nowFn
 		}
 		if msgEnv.show == nil {
-			msgEnv.show = beadShow
+			msgEnv.show = taskShow
 		}
 		if msgEnv.getenv == nil {
 			msgEnv.getenv = getenv
@@ -697,12 +697,12 @@ func newMCPServer(sc mcpServerConfig) (*mcpServer, error) {
 		msgEnv = messageEnv{
 			cfg:      sc.Cfg,
 			now:      nowFn,
-			show:     beadShow,
+			show:     taskShow,
 			getenv:   getenv,
 			agentFor: agentOn(sc.Cfg, h),
 			typeInto: func(host, pane, text string) error { return sc.Cfg.herdrOn(h, host).Prompt(pane, text) },
 			enforce:  sc.Cfg.enforce,
-			note:     Beads{}.Note,
+			note:     Tasks{}.Note,
 			logf:     func(string, ...any) {},
 		}
 	}
@@ -729,8 +729,8 @@ func newMCPServer(sc mcpServerConfig) (*mcpServer, error) {
 		getenv:              getenv,
 		inboxURLFn:          inboxFn,
 		cardEnv:             ce,
-		beadShow:            beadShow,
-		beadList:            beadList,
+		taskShow:            taskShow,
+		taskList:            taskList,
 		messageEnv:          msgEnv,
 		wakeDesk:            wakeDesk,
 		journalScopeDenied:  journalDenied,
@@ -796,7 +796,7 @@ func (s *mcpServer) workRunOptions() WorkRunOptions {
 		Now:                 s.now(),
 		InstallationLineage: s.installationLineage,
 		Projection:          WorkProjectionAgent,
-		BeadScope:           s.profile.BeadScope,
+		TaskScope:           s.profile.TaskScope,
 		InboxURL:            s.safeInboxURL(),
 	}
 }
@@ -1214,7 +1214,7 @@ func (s *mcpServer) recheckCallAuthorization(ctx context.Context) *qmpError {
 		return qmpErr(qmpNotAuthorized, map[string]any{"reason": "launcher_profile_revoked"}, "caller authorization failed")
 	}
 	if rechecked.PrincipalID != s.profile.PrincipalID ||
-		rechecked.BeadScope != s.profile.BeadScope ||
+		rechecked.TaskScope != s.profile.TaskScope ||
 		rechecked.Kind != s.profile.Kind ||
 		!slices.Equal(rechecked.AllowedTools, s.profile.AllowedTools) {
 		return qmpErr(qmpNotAuthorized, map[string]any{"reason": "launcher_scope_changed"}, "caller scope changed; restart session")
@@ -1401,7 +1401,7 @@ func (s *mcpServer) toolQuery(raw json.RawMessage, keys map[string]json.RawMessa
 	var in struct {
 		V        *int   `json:"v"`
 		Kind     string `json:"kind"`
-		Bead     string `json:"bead"`
+		Task     string `json:"bead"` // compat: phase B (#434)
 		RunID    string `json:"run_id"`
 		State    string `json:"state"`
 		RunKind  string `json:"run_kind"`
@@ -1431,39 +1431,39 @@ func (s *mcpServer) toolQuery(raw json.RawMessage, keys map[string]json.RawMessa
 			}
 			return s.execRunGet("qm_query", in.RunID)
 		}
-		if err := checkMCPQueryAllowedKeys("kind=run", keys, "bead", "state", "run_kind", "active", "limit"); err != nil {
+		if err := checkMCPQueryAllowedKeys("kind=run", keys, compatTaskKey, "state", "run_kind", "active", "limit"); err != nil {
 			return nil, nil, err
 		}
-		return s.execRunList("qm_query", in.Bead, in.State, in.RunKind, in.Active, in.Limit)
+		return s.execRunList("qm_query", in.Task, in.State, in.RunKind, in.Active, in.Limit)
 
 	case mcpQueryKindDecision:
-		if err := checkMCPQueryAllowedKeys("kind=decision", keys, "bead"); err != nil {
+		if err := checkMCPQueryAllowedKeys("kind=decision", keys, compatTaskKey); err != nil {
 			return nil, nil, err
 		}
-		_, hasBead := keys["bead"]
-		return s.execDecisionGet("qm_query", in.Bead, hasBead)
+		_, hasTask := keys[compatTaskKey]
+		return s.execDecisionGet("qm_query", in.Task, hasTask)
 
 	case mcpQueryKindObligation:
-		if err := checkMCPQueryAllowedKeys("kind=obligation", keys, "bead"); err != nil {
+		if err := checkMCPQueryAllowedKeys("kind=obligation", keys, compatTaskKey); err != nil {
 			return nil, nil, err
 		}
-		return s.execObligationList("qm_query", in.Bead)
+		return s.execObligationList("qm_query", in.Task)
 
 	case mcpQueryKindSignal:
 		_, hasSignal := keys["signal"]
 		_, hasName := keys["name"]
-		_, hasBead := keys["bead"]
+		_, hasTask := keys[compatTaskKey]
 		_, hasHistory := keys["history"]
 		if hasSignal || hasName || hasHistory {
-			if err := checkMCPQueryAllowedKeys("kind=signal", keys, "signal", "bead", "name", "history"); err != nil {
+			if err := checkMCPQueryAllowedKeys("kind=signal", keys, "signal", compatTaskKey, "name", "history"); err != nil {
 				return nil, nil, err
 			}
-			return s.execSignalGet("qm_query", in.Signal, in.Bead, in.Name, in.History, hasSignal, hasBead, hasName)
+			return s.execSignalGet("qm_query", in.Signal, in.Task, in.Name, in.History, hasSignal, hasTask, hasName)
 		}
-		if err := checkMCPQueryAllowedKeys("kind=signal", keys, "bead"); err != nil {
+		if err := checkMCPQueryAllowedKeys("kind=signal", keys, compatTaskKey); err != nil {
 			return nil, nil, err
 		}
-		return s.execSignalList("qm_query", in.Bead)
+		return s.execSignalList("qm_query", in.Task)
 
 	case mcpQueryKindLease:
 		if err := checkMCPQueryAllowedKeys("kind=lease", keys, "resource"); err != nil {
@@ -1499,14 +1499,14 @@ func (s *mcpServer) toolRunGet(raw json.RawMessage, keys map[string]json.RawMess
 
 func (s *mcpServer) execRunGet(auditTool, runID string) (any, *mcpRPCError, error) {
 	opts := s.workRunOptions()
-	// Canonical run_id ONLY with opts.BeadScope intact so workrun.go enforces
+	// Canonical run_id ONLY with opts.TaskScope intact so workrun.go enforces
 	// scope BEFORE reading foreign events.jsonl or holds (zero corruption oracle).
 	env, err := GetRunCanonical(runID, opts)
 	if err != nil {
-		if opts.BeadScope != "" {
+		if opts.TaskScope != "" {
 			if qe, ok := asQMPError(err); ok && qe.Code == qmpNotFound {
-				if ref, perr := ParseCanonicalRunID(runID); perr == nil && isForeignRunSpec(opts.StateDir, ref, opts.BeadScope) {
-					s.journalScopeDenied(opts.BeadScope, auditTool, "cross-bead run access refused")
+				if ref, perr := ParseCanonicalRunID(runID); perr == nil && isForeignRunSpec(opts.StateDir, ref, opts.TaskScope) {
+					s.journalScopeDenied(opts.TaskScope, auditTool, "cross-task run access refused")
 				}
 			}
 		}
@@ -1517,9 +1517,9 @@ func (s *mcpServer) execRunGet(auditTool, runID string) (any, *mcpRPCError, erro
 
 // isForeignRunSpec performs a best-effort spec-only check (never reading
 // events.jsonl or holds, never following symlinks, and never overriding
-// not_found) solely to journal internal SCOPE_DENIED on cross-bead qm_run_get.
-func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownBead string) bool {
-	if ownBead == "" {
+// not_found) solely to journal internal SCOPE_DENIED on cross-task qm_run_get.
+func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownTask string) bool {
+	if ownTask == "" {
 		return false
 	}
 	if stateRoot == "" {
@@ -1534,13 +1534,13 @@ func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownBead string) bool {
 			if rerr != nil || !found {
 				return false
 			}
-			return spec.ID == ref.NativeID && spec.Bead != ownBead
+			return spec.ID == ref.NativeID && spec.Task != ownTask
 		case WorkRunStoreJobs:
 			spec, found, rerr := rt.readJobSpec(context.Background(), ref.NativeID)
 			if rerr != nil || !found {
 				return false
 			}
-			return spec.ID == ref.NativeID && spec.Request.Target != ownBead
+			return spec.ID == ref.NativeID && spec.Request.Target != ownTask
 		default:
 			return false
 		}
@@ -1556,7 +1556,7 @@ func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownBead string) bool {
 		if json.Unmarshal(bytes.TrimSpace(raw), &spec) != nil {
 			return false
 		}
-		return spec.ID == ref.NativeID && spec.Bead != ownBead
+		return spec.ID == ref.NativeID && spec.Task != ownTask
 	case WorkRunStoreJobs:
 		path := filepath.Join(stateRoot, "jobs", ref.NativeID, "job.json")
 		raw, exists, err := readRegularFileStrict(path, workRunMaxSpecBytes, WorkRunStoreJobs, ref.CanonicalID, ref.NativeID, "job.json")
@@ -1567,7 +1567,7 @@ func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownBead string) bool {
 		if json.Unmarshal(bytes.TrimSpace(raw), &spec) != nil {
 			return false
 		}
-		return spec.ID == ref.NativeID && spec.Request.Target != ownBead
+		return spec.ID == ref.NativeID && spec.Request.Target != ownTask
 	default:
 		return false
 	}
@@ -1577,7 +1577,7 @@ func isForeignRunSpec(stateRoot string, ref WorkRunRef, ownBead string) bool {
 func (s *mcpServer) toolRunList(raw json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V      *int   `json:"v"`
-		Bead   string `json:"bead"`
+		Task   string `json:"bead"` // compat: phase B (#434)
 		State  string `json:"state"`
 		Kind   string `json:"kind"`
 		Active bool   `json:"active"`
@@ -1589,31 +1589,31 @@ func (s *mcpServer) toolRunList(raw json.RawMessage) (any, *mcpRPCError, error) 
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	return s.execRunList("qm_run_list", in.Bead, in.State, in.Kind, in.Active, in.Limit)
+	return s.execRunList("qm_run_list", in.Task, in.State, in.Kind, in.Active, in.Limit)
 }
 
-func (s *mcpServer) execRunList(auditTool, rawBead, rawState, rawKind string, active bool, limit int) (any, *mcpRPCError, error) {
+func (s *mcpServer) execRunList(auditTool, rawTask, rawState, rawKind string, active bool, limit int) (any, *mcpRPCError, error) {
 	if limit < 0 || limit > mcpRunListMaxLimit {
 		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "limit", "max": mcpRunListMaxLimit},
 			"limit %d: want 0 to %d", limit, mcpRunListMaxLimit)
 	}
-	beadFilter := strings.TrimSpace(rawBead)
-	if beadFilter != "" && !beadName.MatchString(beadFilter) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead filter %q", beadFilter)
+	taskFilter := strings.TrimSpace(rawTask)
+	if taskFilter != "" && !taskName.MatchString(taskFilter) {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task filter %q", taskFilter)
 	}
 	opts := s.workRunOptions()
-	if opts.BeadScope != "" {
-		if beadFilter != "" && beadFilter != opts.BeadScope {
-			s.journalScopeDenied(opts.BeadScope, auditTool, "cross-bead list filter refused")
-			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
+	if opts.TaskScope != "" {
+		if taskFilter != "" && taskFilter != opts.TaskScope {
+			s.journalScopeDenied(opts.TaskScope, auditTool, "cross-task list filter refused")
+			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested task is outside caller scope")
 		}
-		beadFilter = opts.BeadScope
+		taskFilter = opts.TaskScope
 	}
 	list, err := ListRuns(WorkRunListFilter{
 		Kind:       strings.TrimSpace(rawKind),
 		State:      strings.TrimSpace(rawState),
 		ActiveOnly: active,
-		Bead:       beadFilter,
+		Task:       taskFilter,
 		Limit:      limit,
 	}, opts)
 	if err != nil {
@@ -1629,7 +1629,7 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 		Cursor    string   `json:"cursor"`
 		Kinds     []string `json:"kinds"`
 		Audiences []string `json:"audiences"`
-		Bead      string   `json:"bead"`
+		Task      string   `json:"bead"` // compat: phase B (#434)
 		Limit     *int     `json:"limit"`
 	}
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
@@ -1647,33 +1647,33 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 		limit = *in.Limit
 	}
 
-	// Validate filter syntax before authorization checks so invalid bead/kind/audience
+	// Validate filter syntax before authorization checks so invalid task/kind/audience
 	// syntax consistently returns invalid_request across all MCP tools.
 	filter, err := validateEventFilter(EventFilter{
 		Kinds:     in.Kinds,
 		Audiences: in.Audiences,
-		Bead:      in.Bead,
+		Task:      in.Task,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if s.profile.BeadScope != "" {
-		if filter.Bead != "" && filter.Bead != s.profile.BeadScope {
-			s.journalScopeDenied(s.profile.BeadScope, "qm_events_poll", "cross-bead event poll refused")
-			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
+	if s.profile.TaskScope != "" {
+		if filter.Task != "" && filter.Task != s.profile.TaskScope {
+			s.journalScopeDenied(s.profile.TaskScope, "qm_events_poll", "cross-task event poll refused")
+			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested task is outside caller scope")
 		}
 		if slices.Contains(filter.Audiences, "device") {
-			s.journalScopeDenied(s.profile.BeadScope, "qm_events_poll", "device audience event poll refused")
+			s.journalScopeDenied(s.profile.TaskScope, "qm_events_poll", "device audience event poll refused")
 			return nil, nil, qmpErr(qmpNotAuthorized, nil, "device audience is not authorized for worker profiles")
 		}
 		for _, k := range filter.Kinds {
 			if strings.HasPrefix(k, "notify.") {
-				s.journalScopeDenied(s.profile.BeadScope, "qm_events_poll", "notify.* event poll refused")
+				s.journalScopeDenied(s.profile.TaskScope, "qm_events_poll", "notify.* event poll refused")
 				return nil, nil, qmpErr(qmpNotAuthorized, nil, "notify.* events are not authorized for worker profiles")
 			}
 		}
-		filter.Bead = s.profile.BeadScope
+		filter.Task = s.profile.TaskScope
 	}
 
 	proj := "worker"
@@ -1685,7 +1685,7 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 	}
 	scope := CursorScope{
 		PrincipalID: s.profile.PrincipalID,
-		Bead:        s.profile.BeadScope,
+		Task:        s.profile.TaskScope,
 		Projection:  proj,
 		StreamKind:  cursorStreamEvents,
 		Sort:        "seq_asc",
@@ -1699,7 +1699,7 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 		Now:    s.now(),
 	}
 	var page ScopedEventPage
-	if s.profile.BeadScope != "" {
+	if s.profile.TaskScope != "" {
 		page, err = pollWorkerEventLogScoped(pollReq)
 	} else {
 		page, err = pollEventLogScoped(pollReq)
@@ -1718,9 +1718,9 @@ func (s *mcpServer) toolEventsPoll(raw json.RawMessage) (any, *mcpRPCError, erro
 	return page, nil, nil
 }
 
-// isWorkerSafeEvent reports whether ev may be disclosed to a single-bead worker
+// isWorkerSafeEvent reports whether ev may be disclosed to a single-task worker
 // profile. Fleet device notifications (audience "device" or kind "notify.*")
-// may carry multi-bead NotifyEnvelope payloads under Subject.Bead=Items[0].Bead
+// may carry multi-task NotifyEnvelope payloads under Subject.Task=Items[0].Task
 // and are always excluded from worker streams. So are events for the
 // operator audience (task.* changes, decisions): they exist for the
 // operator's view, and a worker's stream is what it was before they did.
@@ -1736,7 +1736,7 @@ func isWorkerSafeEvent(ev qmpEvent) bool {
 
 // pollWorkerEventLogScoped mirrors pollEventLogScopedWithBounds using the
 // existing eventlog.go cursor primitives while filtering out device/notify.*
-// events inside the pagination loop so worker pages never leak multi-bead
+// events inside the pagination loop so worker pages never leak multi-task
 // notifications or break cursor pagination.
 func pollWorkerEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, error) {
 	now := req.Now
@@ -1758,13 +1758,13 @@ func pollWorkerEventLogScoped(req ScopedEventPollRequest) (ScopedEventPage, erro
 		return ScopedEventPage{}, err
 	}
 	scope := req.Scope
-	if scope.PrincipalID == "" || scope.Bead == "" {
+	if scope.PrincipalID == "" || scope.Task == "" {
 		return ScopedEventPage{}, qmpErr(qmpNotAuthorized, nil, "missing worker caller scope")
 	}
-	if filter.Bead != "" && filter.Bead != scope.Bead {
-		return ScopedEventPage{}, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
+	if filter.Task != "" && filter.Task != scope.Task {
+		return ScopedEventPage{}, qmpErr(qmpNotAuthorized, nil, "requested task is outside caller scope")
 	}
-	filter.Bead = scope.Bead
+	filter.Task = scope.Task
 	if scope.StreamKind == "" {
 		scope.StreamKind = cursorStreamEvents
 	}
@@ -1896,7 +1896,7 @@ type mcpDecisionEnvelope struct {
 	Kind           string              `json:"kind"`
 	AuthorityGrade string              `json:"authority_grade"`
 	Source         string              `json:"source"`
-	Bead           string              `json:"bead"`
+	Task           string              `json:"bead"` // compat: phase B (#434)
 	State          string              `json:"state"`
 	StaleReason    string              `json:"stale_reason,omitempty"`
 	Hash           string              `json:"hash,omitempty"`
@@ -1917,57 +1917,57 @@ type mcpDecisionEnvelope struct {
 func (s *mcpServer) toolDecisionGet(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V    *int   `json:"v"`
-		Bead string `json:"bead"`
+		Task string `json:"bead"` // compat: phase B (#434)
 	}
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
 		return nil, rpcErr, nil
 	}
-	_, hasBead := keys["bead"]
-	if s.profile.BeadScope == "" && !hasBead {
+	_, hasTask := keys[compatTaskKey]
+	if s.profile.TaskScope == "" && !hasTask {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 	}
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	return s.execDecisionGet("qm_decision_get", in.Bead, hasBead)
+	return s.execDecisionGet("qm_decision_get", in.Task, hasTask)
 }
 
-func (s *mcpServer) execDecisionGet(auditTool, rawBead string, hasBeadArg bool) (any, *mcpRPCError, error) {
-	if s.profile.BeadScope == "" && !hasBeadArg {
+func (s *mcpServer) execDecisionGet(auditTool, rawTask string, hasTaskArg bool) (any, *mcpRPCError, error) {
+	if s.profile.TaskScope == "" && !hasTaskArg {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 	}
 
-	targetBead := strings.TrimSpace(rawBead)
-	if targetBead == "" {
-		targetBead = s.profile.BeadScope
+	targetTask := strings.TrimSpace(rawTask)
+	if targetTask == "" {
+		targetTask = s.profile.TaskScope
 	}
-	if !beadName.MatchString(targetBead) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", targetBead)
+	if !taskName.MatchString(targetTask) {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", targetTask)
 	}
-	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead decision lookup refused")
+	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
+		s.journalScopeDenied(s.profile.TaskScope, auditTool, "cross-task decision lookup refused")
 		return nil, nil, qmpErr(qmpNotFound, nil, "decision not found")
 	}
 
-	card, cardErr := readQuestionCard(targetBead)
+	card, cardErr := readQuestionCard(targetTask)
 	hasCard := cardErr == nil
 	if cardErr != nil && !errors.Is(cardErr, fs.ErrNotExist) {
 		return nil, nil, qmpErr(qmpUnavailable, nil, "question card record unreadable")
 	}
 
-	if s.beadShow == nil {
-		return nil, nil, qmpErr(qmpUnavailable, nil, "bead lookup unavailable")
+	if s.taskShow == nil {
+		return nil, nil, qmpErr(qmpUnavailable, nil, "task lookup unavailable")
 	}
-	bead, berr := s.beadShow(targetBead)
-	var hasBead bool
+	task, berr := s.taskShow(targetTask)
+	var hasTask bool
 	switch {
 	case berr == nil:
-		hasBead = true
-	case errors.Is(berr, errBeadNotFound) || errors.Is(berr, fs.ErrNotExist):
-		// Bead absent: orphaned card becomes stale below; no card returns not_found.
+		hasTask = true
+	case errors.Is(berr, errTaskNotFound) || errors.Is(berr, fs.ErrNotExist):
+		// Task absent: orphaned card becomes stale below; no card returns not_found.
 	default:
 		// Fail closed: never report an unverifiable question.json as state: "open".
-		return nil, nil, qmpErr(qmpUnavailable, nil, "bead lookup unavailable")
+		return nil, nil, qmpErr(qmpUnavailable, nil, "task lookup unavailable")
 	}
 
 	red := newRedactionTracker(WorkProjectionAgent)
@@ -1975,9 +1975,9 @@ func (s *mcpServer) execDecisionGet(auditTool, rawBead string, hasBeadArg bool) 
 
 	if hasCard {
 		state := "stale"
-		staleReason := "bead not found"
-		if hasBead {
-			if live, reason := questionCardLive(card, bead); live {
+		staleReason := "task not found"
+		if hasTask {
+			if live, reason := questionCardLive(card, task); live {
 				state = "open"
 				staleReason = ""
 			} else {
@@ -1991,7 +1991,7 @@ func (s *mcpServer) execDecisionGet(auditTool, rawBead string, hasBeadArg bool) 
 			Kind:           "decision",
 			AuthorityGrade: WorkAuthorityLocalStore,
 			Source:         "question_card",
-			Bead:           targetBead,
+			Task:           targetTask,
 			State:          state,
 			StaleReason:    staleReason,
 			Hash:           scrubbed.Hash,
@@ -2013,8 +2013,8 @@ func (s *mcpServer) execDecisionGet(auditTool, rawBead string, hasBeadArg bool) 
 		return out, nil, nil
 	}
 
-	if hasBead && bead.Status == StatusNeedsMe {
-		if q, ok := parseNeedsMeQuestion(bead.Notes); ok {
+	if hasTask && task.Status == StatusNeedsMe {
+		if q, ok := parseNeedsMeQuestion(task.Notes); ok {
 			opts := make([]CardOption, len(q.Options))
 			for i, o := range q.Options {
 				opts[i] = CardOption{Number: o.Number, Label: red.scrubText(o.Label)}
@@ -2028,7 +2028,7 @@ func (s *mcpServer) execDecisionGet(auditTool, rawBead string, hasBeadArg bool) 
 				Kind:           "decision",
 				AuthorityGrade: WorkAuthorityLocalStore,
 				Source:         "legacy_note_unverified",
-				Bead:           targetBead,
+				Task:           targetTask,
 				State:          "open",
 				Hash:           q.Hash,
 				Question:       red.scrubText(q.Summary()),
@@ -2130,7 +2130,7 @@ func scrubOptionalURL(raw string, red *redactionTracker) string {
 // 5. qm_obligation_list (deprecated read-only alias for qm_query kind=obligation; pre-v2 legacy_note_unverified projection)
 type mcpObligationView struct {
 	ObligationID  string `json:"obligation_id"`
-	Bead          string `json:"bead"`
+	Task          string `json:"bead"` // compat: phase B (#434)
 	Kind          string `json:"kind"`
 	State         string `json:"state"`
 	CommandDigest string `json:"command_digest"`
@@ -2149,7 +2149,7 @@ type mcpObligationListEnvelope struct {
 func (s *mcpServer) toolObligationList(raw json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V    *int   `json:"v"`
-		Bead string `json:"bead"`
+		Task string `json:"bead"` // compat: phase B (#434)
 	}
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
 		return nil, rpcErr, nil
@@ -2157,56 +2157,56 @@ func (s *mcpServer) toolObligationList(raw json.RawMessage) (any, *mcpRPCError, 
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	return s.execObligationList("qm_obligation_list", in.Bead)
+	return s.execObligationList("qm_obligation_list", in.Task)
 }
 
-func (s *mcpServer) execObligationList(auditTool, rawBead string) (any, *mcpRPCError, error) {
-	beadFilter := strings.TrimSpace(rawBead)
-	if beadFilter != "" && !beadName.MatchString(beadFilter) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", beadFilter)
+func (s *mcpServer) execObligationList(auditTool, rawTask string) (any, *mcpRPCError, error) {
+	taskFilter := strings.TrimSpace(rawTask)
+	if taskFilter != "" && !taskName.MatchString(taskFilter) {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", taskFilter)
 	}
-	if s.profile.BeadScope != "" {
-		if beadFilter != "" && beadFilter != s.profile.BeadScope {
-			s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead obligation list refused")
-			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
+	if s.profile.TaskScope != "" {
+		if taskFilter != "" && taskFilter != s.profile.TaskScope {
+			s.journalScopeDenied(s.profile.TaskScope, auditTool, "cross-task obligation list refused")
+			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested task is outside caller scope")
 		}
-		beadFilter = s.profile.BeadScope
+		taskFilter = s.profile.TaskScope
 	}
 
-	var beads []Bead
-	if beadFilter != "" {
-		if s.beadShow == nil {
-			return nil, nil, qmpErr(qmpUnavailable, nil, "bead lookup unavailable")
+	var tasks []Task
+	if taskFilter != "" {
+		if s.taskShow == nil {
+			return nil, nil, qmpErr(qmpUnavailable, nil, "task lookup unavailable")
 		}
-		b, err := s.beadShow(beadFilter)
+		b, err := s.taskShow(taskFilter)
 		if err != nil {
-			if errors.Is(err, errBeadNotFound) || errors.Is(err, fs.ErrNotExist) {
-				beads = nil
+			if errors.Is(err, errTaskNotFound) || errors.Is(err, fs.ErrNotExist) {
+				tasks = nil
 			} else {
-				return nil, nil, qmpErr(qmpUnavailable, nil, "bead lookup unavailable")
+				return nil, nil, qmpErr(qmpUnavailable, nil, "task lookup unavailable")
 			}
 		} else {
-			beads = []Bead{b}
+			tasks = []Task{b}
 		}
 	} else {
-		if s.beadList == nil {
-			return nil, nil, qmpErr(qmpUnavailable, nil, "bead listing unavailable")
+		if s.taskList == nil {
+			return nil, nil, qmpErr(qmpUnavailable, nil, "task listing unavailable")
 		}
-		all, err := s.beadList()
+		all, err := s.taskList()
 		if err != nil {
-			return nil, nil, qmpErr(qmpUnavailable, nil, "bead listing unavailable")
+			return nil, nil, qmpErr(qmpUnavailable, nil, "task listing unavailable")
 		}
-		beads = all
+		tasks = all
 	}
 
 	obligations := []mcpObligationView{}
-	for _, b := range beads {
+	for _, b := range tasks {
 		for _, cmd := range extractPendingRunCommands(b.Notes) {
 			cmdSum := sha256.Sum256([]byte(cmd))
 			idSum := sha256.Sum256([]byte(b.ID + "\x00" + cmd))
 			obligations = append(obligations, mcpObligationView{
 				ObligationID:  "obl-" + hex.EncodeToString(idSum[:6]),
-				Bead:          b.ID,
+				Task:          b.ID,
 				Kind:          "human_command",
 				State:         "pending",
 				CommandDigest: "sha256:" + hex.EncodeToString(cmdSum[:]),
@@ -2260,7 +2260,7 @@ func (s *mcpServer) toolSignalGet(raw json.RawMessage, keys map[string]json.RawM
 	var in struct {
 		V       *int   `json:"v"`
 		Signal  string `json:"signal"`
-		Bead    string `json:"bead"`
+		Task    string `json:"bead"` // compat: phase B (#434)
 		Name    string `json:"name"`
 		History bool   `json:"history"`
 	}
@@ -2269,31 +2269,31 @@ func (s *mcpServer) toolSignalGet(raw json.RawMessage, keys map[string]json.RawM
 	}
 	_, hasSignal := keys["signal"]
 	_, hasName := keys["name"]
-	_, hasBead := keys["bead"]
+	_, hasTask := keys[compatTaskKey]
 	if !hasSignal && !hasName {
-		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide either \"signal\" (<bead>/<name>) or \"name\""}, nil
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide either \"signal\" (<task>/<name>) or \"name\""}, nil
 	}
-	if hasSignal && (hasName || hasBead) {
+	if hasSignal && (hasName || hasTask) {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "\"signal\" cannot be combined with \"bead\" or \"name\""}, nil
 	}
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	return s.execSignalGet("qm_signal_get", in.Signal, in.Bead, in.Name, in.History, hasSignal, hasBead, hasName)
+	return s.execSignalGet("qm_signal_get", in.Signal, in.Task, in.Name, in.History, hasSignal, hasTask, hasName)
 }
 
-func (s *mcpServer) execSignalGet(auditTool, rawSignal, rawBead, rawName string, history, hasSignal, hasBead, hasName bool) (any, *mcpRPCError, error) {
+func (s *mcpServer) execSignalGet(auditTool, rawSignal, rawTask, rawName string, history, hasSignal, hasTask, hasName bool) (any, *mcpRPCError, error) {
 	if !hasSignal && !hasName {
-		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide either \"signal\" (<bead>/<name>) or \"name\""}, nil
+		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "provide either \"signal\" (<task>/<name>) or \"name\""}, nil
 	}
-	if hasSignal && (hasName || hasBead) {
+	if hasSignal && (hasName || hasTask) {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "\"signal\" cannot be combined with \"bead\" or \"name\""}, nil
 	}
 
-	var bead, name string
+	var task, name string
 	if hasSignal {
 		var err error
-		bead, name, err = parseSignalAddr(strings.TrimSpace(rawSignal))
+		task, name, err = parseSignalAddr(strings.TrimSpace(rawSignal))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2302,24 +2302,24 @@ func (s *mcpServer) execSignalGet(auditTool, rawSignal, rawBead, rawName string,
 		if err := checkSignalWord("name", name); err != nil {
 			return nil, nil, err
 		}
-		bead = strings.TrimSpace(rawBead)
-		if bead == "" {
-			if s.profile.BeadScope == "" {
+		task = strings.TrimSpace(rawTask)
+		if task == "" {
+			if s.profile.TaskScope == "" {
 				return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 			}
-			bead = s.profile.BeadScope
+			task = s.profile.TaskScope
 		}
-		if err := checkCoordBead("bead", bead); err != nil {
+		if err := checkCoordTask(compatTaskKey, task); err != nil {
 			return nil, nil, err
 		}
 	}
 
-	if s.profile.BeadScope != "" && bead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead signal lookup refused")
+	if s.profile.TaskScope != "" && task != s.profile.TaskScope {
+		s.journalScopeDenied(s.profile.TaskScope, auditTool, "cross-task signal lookup refused")
 		return nil, nil, qmpErr(qmpNotFound, nil, "signal not found")
 	}
 
-	hist, err := readSignalHistory(bead, name)
+	hist, err := readSignalHistory(task, name)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2335,7 +2335,7 @@ func (s *mcpServer) execSignalGet(auditTool, rawSignal, rawBead, rawName string,
 	out := mcpSignalGetEnvelope{
 		V:          qmpVersion,
 		Kind:       "signal",
-		Signal:     bead + "/" + name,
+		Signal:     task + "/" + name,
 		Current:    scrubbed[len(scrubbed)-1],
 		Redactions: red.list(),
 	}
@@ -2356,7 +2356,7 @@ type mcpSignalListEnvelope struct {
 func (s *mcpServer) toolSignalList(raw json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V    *int   `json:"v"`
-		Bead string `json:"bead"`
+		Task string `json:"bead"` // compat: phase B (#434)
 	}
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
 		return nil, rpcErr, nil
@@ -2364,25 +2364,25 @@ func (s *mcpServer) toolSignalList(raw json.RawMessage) (any, *mcpRPCError, erro
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	return s.execSignalList("qm_signal_list", in.Bead)
+	return s.execSignalList("qm_signal_list", in.Task)
 }
 
-func (s *mcpServer) execSignalList(auditTool, rawBead string) (any, *mcpRPCError, error) {
-	beadFilter := strings.TrimSpace(rawBead)
-	if beadFilter != "" {
-		if err := checkCoordBead("bead", beadFilter); err != nil {
+func (s *mcpServer) execSignalList(auditTool, rawTask string) (any, *mcpRPCError, error) {
+	taskFilter := strings.TrimSpace(rawTask)
+	if taskFilter != "" {
+		if err := checkCoordTask(compatTaskKey, taskFilter); err != nil {
 			return nil, nil, err
 		}
 	}
-	if s.profile.BeadScope != "" {
-		if beadFilter != "" && beadFilter != s.profile.BeadScope {
-			s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead signal list refused")
-			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested bead is outside caller scope")
+	if s.profile.TaskScope != "" {
+		if taskFilter != "" && taskFilter != s.profile.TaskScope {
+			s.journalScopeDenied(s.profile.TaskScope, auditTool, "cross-task signal list refused")
+			return nil, nil, qmpErr(qmpNotAuthorized, nil, "requested task is outside caller scope")
 		}
-		beadFilter = s.profile.BeadScope
+		taskFilter = s.profile.TaskScope
 	}
 
-	sigs, err := listSignals(beadFilter)
+	sigs, err := listSignals(taskFilter)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2461,13 +2461,13 @@ func (s *mcpServer) execLeaseShow(auditTool, rawResource string, singleLookup bo
 		l, err := showLease(res)
 		if err != nil {
 			if qe, ok := asQMPError(err); ok && qe.Code == qmpNotFound {
-				// Return uniform not_found indistinguishable from foreign-bead denial.
+				// Return uniform not_found indistinguishable from foreign-task denial.
 				return nil, nil, qmpErr(qmpNotFound, nil, "lease not found")
 			}
 			return nil, nil, err
 		}
-		if s.profile.BeadScope != "" && l.Holder.Bead != s.profile.BeadScope {
-			s.journalScopeDenied(s.profile.BeadScope, auditTool, "cross-bead lease lookup refused")
+		if s.profile.TaskScope != "" && l.Holder.Task != s.profile.TaskScope {
+			s.journalScopeDenied(s.profile.TaskScope, auditTool, "cross-task lease lookup refused")
 			return nil, nil, qmpErr(qmpNotFound, nil, "lease not found")
 		}
 		return mcpLeaseEnvelope{
@@ -2484,7 +2484,7 @@ func (s *mcpServer) execLeaseShow(auditTool, rawResource string, singleLookup bo
 	}
 	out := make([]leaseRecord, 0, len(all))
 	for _, l := range all {
-		if s.profile.BeadScope != "" && l.Holder.Bead != s.profile.BeadScope {
+		if s.profile.TaskScope != "" && l.Holder.Task != s.profile.TaskScope {
 			continue
 		}
 		out = append(out, scrubLeaseRecord(l, red))
@@ -2531,7 +2531,7 @@ type mcpAskResult struct {
 func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V              *int                `json:"v"`
-		Bead           string              `json:"bead"`
+		Task           string              `json:"bead"` // compat: phase B (#434)
 		Question       string              `json:"question"`
 		Details        string              `json:"details"`
 		Critical       bool                `json:"critical"`
@@ -2550,8 +2550,8 @@ func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage
 	if _, ok := keys["options"]; !ok {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"options\""}, nil
 	}
-	if s.profile.BeadScope == "" {
-		if _, ok := keys["bead"]; !ok {
+	if s.profile.TaskScope == "" {
+		if _, ok := keys[compatTaskKey]; !ok {
 			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 		}
 	}
@@ -2559,16 +2559,16 @@ func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage
 		return nil, nil, err
 	}
 
-	targetBead := strings.TrimSpace(in.Bead)
-	if targetBead == "" {
-		targetBead = s.profile.BeadScope
+	targetTask := strings.TrimSpace(in.Task)
+	if targetTask == "" {
+		targetTask = s.profile.TaskScope
 	}
-	if !beadName.MatchString(targetBead) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", targetBead)
+	if !taskName.MatchString(targetTask) {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", targetTask)
 	}
-	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, "qm_ask", "cross-bead ask refused")
-		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only ask on its own assigned bead")
+	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
+		s.journalScopeDenied(s.profile.TaskScope, "qm_ask", "cross-task ask refused")
+		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only ask on its own assigned task")
 	}
 
 	// Enforce Safe URL Handling on caller-supplied evidence links before writing.
@@ -2590,7 +2590,7 @@ func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage
 
 	cardIn := questionCardInput{
 		Version:        cardSchemaVersion,
-		Bead:           targetBead,
+		Task:           targetTask,
 		Question:       in.Question,
 		Details:        in.Details,
 		Critical:       in.Critical,
@@ -2600,7 +2600,7 @@ func (s *mcpServer) toolAsk(raw json.RawMessage, keys map[string]json.RawMessage
 		Options:        in.Options,
 		Evidence:       in.Evidence,
 	}
-	card, err := writeQuestionCard(s.cfg, s.cardEnv, targetBead, cardIn, "", "", "")
+	card, err := writeQuestionCard(s.cfg, s.cardEnv, targetTask, cardIn, "", "", "")
 	if err != nil {
 		return nil, nil, mapCardWriteError(err)
 	}
@@ -2630,7 +2630,7 @@ type mcpMilestoneResult struct {
 func (s *mcpServer) toolMilestone(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V        *int               `json:"v"`
-		Bead     string             `json:"bead"`
+		Task     string             `json:"bead"` // compat: phase B (#434)
 		Phase    string             `json:"phase"`
 		Status   string             `json:"status"`
 		Summary  string             `json:"summary"`
@@ -2649,16 +2649,16 @@ func (s *mcpServer) toolMilestone(raw json.RawMessage, keys map[string]json.RawM
 		return nil, nil, err
 	}
 
-	targetBead := strings.TrimSpace(in.Bead)
-	if targetBead == "" {
-		targetBead = s.profile.BeadScope
+	targetTask := strings.TrimSpace(in.Task)
+	if targetTask == "" {
+		targetTask = s.profile.TaskScope
 	}
-	if !beadName.MatchString(targetBead) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", targetBead)
+	if !taskName.MatchString(targetTask) {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", targetTask)
 	}
-	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, "qm_milestone", "cross-bead milestone refused")
-		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only record milestones on its own assigned bead")
+	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
+		s.journalScopeDenied(s.profile.TaskScope, "qm_milestone", "cross-task milestone refused")
+		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only record milestones on its own assigned task")
 	}
 
 	if in.Evidence != nil {
@@ -2677,13 +2677,13 @@ func (s *mcpServer) toolMilestone(raw json.RawMessage, keys map[string]json.RawM
 
 	msIn := milestoneInput{
 		Version:  cardSchemaVersion,
-		Bead:     targetBead,
+		Task:     targetTask,
 		Phase:    in.Phase,
 		Status:   in.Status,
 		Summary:  in.Summary,
 		Evidence: in.Evidence,
 	}
-	rec, err := appendMilestone(s.cardEnv, targetBead, msIn)
+	rec, err := appendMilestone(s.cardEnv, targetTask, msIn)
 	if err != nil {
 		return nil, nil, mapCardWriteError(err)
 	}
@@ -2732,7 +2732,7 @@ func (s *mcpServer) toolReportFriction(raw json.RawMessage, keys map[string]json
 		Summary  string `json:"summary"`
 		Detail   string `json:"detail"`
 		Tool     string `json:"tool"`
-		Bead     string `json:"bead"`
+		Task     string `json:"bead"` // compat: phase B (#434)
 	}
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
 		return nil, rpcErr, nil
@@ -2747,16 +2747,16 @@ func (s *mcpServer) toolReportFriction(raw json.RawMessage, keys map[string]json
 		return nil, nil, err
 	}
 
-	targetBead := strings.TrimSpace(in.Bead)
-	if targetBead == "" {
-		targetBead = s.profile.BeadScope
+	targetTask := strings.TrimSpace(in.Task)
+	if targetTask == "" {
+		targetTask = s.profile.TaskScope
 	}
-	if targetBead != "" && (len(targetBead) > frictionMaxBeadRunes || !beadName.MatchString(targetBead)) {
-		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": "bead"}, "invalid bead id %q", targetBead)
+	if targetTask != "" && (len(targetTask) > frictionMaxTaskRunes || !taskName.MatchString(targetTask)) {
+		return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": compatTaskKey}, "invalid task id %q", targetTask)
 	}
-	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, "qm_report_friction", "cross-bead friction report refused")
-		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only report friction on its own assigned bead")
+	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
+		s.journalScopeDenied(s.profile.TaskScope, "qm_report_friction", "cross-task friction report refused")
+		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only report friction on its own assigned task")
 	}
 
 	stateRoot, err := s.checkWriteStateDir()
@@ -2769,7 +2769,7 @@ func (s *mcpServer) toolReportFriction(raw json.RawMessage, keys map[string]json
 		Summary:  in.Summary,
 		Detail:   in.Detail,
 		Tool:     in.Tool,
-		Bead:     targetBead,
+		Task:     targetTask,
 		Role:     s.profile.Name,
 		Source:   "mcp",
 		At:       s.now().UTC(),
@@ -2828,7 +2828,7 @@ func (s *mcpServer) workCaller() WorkCaller {
 			PrincipalID: s.profile.PrincipalID,
 			ActorKind:   qmpKindWorker,
 			ActorName:   qmpKindWorker,
-			BeadScope:   s.profile.BeadScope,
+			TaskScope:   s.profile.TaskScope,
 			Role:        s.profile.Name,
 		}
 	}
@@ -2869,7 +2869,7 @@ func (s *mcpServer) mcpActor() qmpActor {
 		att.Relayed = true
 		return qmpActor{Kind: qmpKindDesk, Name: qmpKindDesk, Attestation: att}
 	default:
-		return qmpActor{Kind: qmpKindWorker, Bead: s.profile.BeadScope, Attestation: att}
+		return qmpActor{Kind: qmpKindWorker, Task: s.profile.TaskScope, Attestation: att}
 	}
 }
 
@@ -3114,7 +3114,7 @@ func (s *mcpServer) toolRunSubmit(ctx context.Context, raw json.RawMessage, keys
 		CorrelationTag string `json:"correlation_tag"`
 		Kind           string `json:"kind"`
 		Goal           string `json:"goal"`
-		Bead           string `json:"bead"`
+		Task           string `json:"bead"` // compat: phase B (#434)
 		Verb           string `json:"verb"`
 		Target         string `json:"target"`
 		Why            string `json:"why"`
@@ -3144,7 +3144,7 @@ func (s *mcpServer) toolRunSubmit(ctx context.Context, raw json.RawMessage, keys
 		if err := checkForbiddenVerbSyntax(in.Verb); err != nil {
 			return nil, nil, err
 		}
-		for _, f := range []string{"goal", "bead"} {
+		for _, f := range []string{"goal", compatTaskKey} {
 			if _, ok := keys[f]; ok {
 				return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": f, "reason": "unknown_field"},
 					"field %q is not permitted for kind=verb", f)
@@ -3159,7 +3159,7 @@ func (s *mcpServer) toolRunSubmit(ctx context.Context, raw json.RawMessage, keys
 		CorrelationTag: in.CorrelationTag,
 		Kind:           kind,
 		Goal:           in.Goal,
-		Bead:           in.Bead,
+		Task:           in.Task,
 		Verb:           in.Verb,
 		Target:         in.Target,
 		Why:            in.Why,
@@ -3301,7 +3301,7 @@ var (
 	mcpRunResultAllowedKeys = map[string]bool{
 		"outcome":         true,
 		"summary":         true,
-		"beads":           true,
+		compatTasksKey:    true,
 		"changes":         true,
 		"artifacts":       true,
 		"open_decisions":  true,
@@ -3352,7 +3352,7 @@ func validateMCPRunResultRaw(raw json.RawMessage) *mcpRPCError {
 		}
 		return nil
 	}
-	for _, strArrField := range []string{"beads", "open_decisions", "next"} {
+	for _, strArrField := range []string{compatTasksKey, "open_decisions", "next"} {
 		if arrRaw, ok := fields[strArrField]; ok {
 			if rpcErr := validateNoNullArrayElements(arrRaw, "result."+strArrField); rpcErr != nil {
 				return rpcErr
@@ -3380,7 +3380,7 @@ func (s *mcpServer) toolRunReply(raw json.RawMessage, keys map[string]json.RawMe
 		RunID   string          `json:"run_id"`
 		Status  string          `json:"status"`
 		Summary string          `json:"summary"`
-		Beads   []string        `json:"beads"`
+		Tasks   []string        `json:"beads"` // compat: phase B (#434)
 		Error   string          `json:"error"`
 		Result  json.RawMessage `json:"result"`
 	}
@@ -3400,8 +3400,8 @@ func (s *mcpServer) toolRunReply(raw json.RawMessage, keys map[string]json.RawMe
 			return nil, rpcErr, nil
 		}
 	}
-	if beadsRaw, hasBeads := keys["beads"]; hasBeads {
-		if rpcErr := validateNoNullArrayElements(beadsRaw, "beads"); rpcErr != nil {
+	if tasksRaw, hasTasks := keys[compatTasksKey]; hasTasks {
+		if rpcErr := validateNoNullArrayElements(tasksRaw, compatTasksKey); rpcErr != nil {
 			return nil, rpcErr, nil
 		}
 	}
@@ -3455,7 +3455,7 @@ func (s *mcpServer) toolRunReply(raw json.RawMessage, keys map[string]json.RawMe
 		ev *DeskEvent
 	)
 	if hasResult {
-		for _, f := range []string{"summary", "beads", "error"} {
+		for _, f := range []string{"summary", compatTasksKey, "error"} {
 			if _, ok := keys[f]; ok {
 				return nil, nil, rejectReply(cur, runResultInvalid(f, "%s goes inside result, not beside it", f), st, actor, false)
 			}
@@ -3493,7 +3493,7 @@ func (s *mcpServer) toolRunReply(raw json.RawMessage, keys map[string]json.RawMe
 	} else {
 		switch st {
 		case DelegationParked:
-			for _, f := range []string{"beads", "error"} {
+			for _, f := range []string{compatTasksKey, "error"} {
 				if _, ok := keys[f]; ok {
 					return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": f},
 						"%s is not used with status=parked", f)
@@ -3508,14 +3508,14 @@ func (s *mcpServer) toolRunReply(raw json.RawMessage, keys map[string]json.RawMe
 				return nil, nil, mapDelegationWriteError(ref.CanonicalID, d, err)
 			}
 		case DelegationDone, DelegationBlocked, DelegationNeedsTJ:
-			norm, nerr := normalizeRunResult(RunResult{Outcome: st, Summary: in.Summary, Beads: in.Beads, Error: in.Error})
+			norm, nerr := normalizeRunResult(RunResult{Outcome: st, Summary: in.Summary, Tasks: in.Tasks, Error: in.Error})
 			if nerr != nil {
 				return nil, nil, rejectReply(cur, nerr, st, actor, false)
 			}
 			if floors := checkRunResultFloors(norm); floors != nil {
 				return nil, nil, rejectReply(cur, floors, st, actor, false)
 			}
-			d, err = ReplyDelegation(ref.NativeID, DelegationReply{State: norm.Outcome, Summary: norm.Summary, Beads: norm.Beads, Error: norm.Error, By: actor}, now, deskReplyHook(now, &ev))
+			d, err = ReplyDelegation(ref.NativeID, DelegationReply{State: norm.Outcome, Summary: norm.Summary, Tasks: norm.Tasks, Error: norm.Error, By: actor}, now, deskReplyHook(now, &ev))
 			if err != nil {
 				return nil, nil, mapDelegationWriteError(ref.CanonicalID, d, err)
 			}
@@ -3594,7 +3594,7 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 	}
 	var in struct {
 		V               *int   `json:"v"`
-		Bead            string `json:"bead"`
+		Task            string `json:"bead"` // compat: phase B (#434)
 		Text            string `json:"text"`
 		Urgency         string `json:"urgency"`
 		NotAfter        string `json:"not_after"`
@@ -3604,7 +3604,7 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
 		return nil, rpcErr, nil
 	}
-	if _, ok := keys["bead"]; !ok {
+	if _, ok := keys[compatTaskKey]; !ok {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 	}
 	if _, ok := keys["text"]; !ok {
@@ -3614,8 +3614,8 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 		return nil, nil, err
 	}
 
-	bead := strings.TrimSpace(in.Bead)
-	if err := checkCoordBead("bead", bead); err != nil {
+	task := strings.TrimSpace(in.Task)
+	if err := checkCoordTask(compatTaskKey, task); err != nil {
 		return nil, nil, err
 	}
 	if _, err := qmpText("text", in.Text, messageMaxTextRunes); err != nil {
@@ -3664,7 +3664,7 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 	}
 
 	res, err := sendMessage(s.messageEnv, messageSendOpts{
-		Bead:            bead,
+		Task:            task,
 		Text:            in.Text,
 		NotAfter:        in.NotAfter,
 		FactsValidUntil: in.FactsValidUntil,
@@ -3694,8 +3694,8 @@ func mapTellWriteError(clientKey string, err error) error {
 	if qe, ok := asQMPError(err); ok {
 		return qe
 	}
-	if errors.Is(err, errBeadNotFound) || errors.Is(err, fs.ErrNotExist) {
-		return qmpErr(qmpNotFound, nil, "bead not found")
+	if errors.Is(err, errTaskNotFound) || errors.Is(err, fs.ErrNotExist) {
+		return qmpErr(qmpNotFound, nil, "task not found")
 	}
 	msg := err.Error()
 	if strings.Contains(msg, "tell it once it is idle") {
@@ -3727,7 +3727,7 @@ func scrubMessageRecord(m messageRecord, clientKey string, red *redactionTracker
 }
 
 // ---------------------------------------------------------------------------
-// 15. qm_signal_emit (mutating workers own-bead only; coordinator fleet)
+// 15. qm_signal_emit (mutating workers own-task only; coordinator fleet)
 
 type mcpSignalEmitEnvelope struct {
 	V          int          `json:"v"`
@@ -3741,7 +3741,7 @@ type mcpSignalEmitEnvelope struct {
 func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
 	var in struct {
 		V              *int     `json:"v"`
-		Bead           string   `json:"bead"`
+		Task           string   `json:"bead"` // compat: phase B (#434)
 		Name           string   `json:"name"`
 		Value          string   `json:"value"`
 		Evidence       []string `json:"evidence"`
@@ -3757,8 +3757,8 @@ func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.Raw
 	if _, ok := keys["value"]; !ok {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"value\""}, nil
 	}
-	if s.profile.BeadScope == "" {
-		if _, ok := keys["bead"]; !ok {
+	if s.profile.TaskScope == "" {
+		if _, ok := keys[compatTaskKey]; !ok {
 			return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 		}
 	}
@@ -3771,16 +3771,16 @@ func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.Raw
 		return nil, nil, err
 	}
 
-	targetBead := strings.TrimSpace(in.Bead)
-	if targetBead == "" {
-		targetBead = s.profile.BeadScope
+	targetTask := strings.TrimSpace(in.Task)
+	if targetTask == "" {
+		targetTask = s.profile.TaskScope
 	}
-	if err := checkCoordBead("bead", targetBead); err != nil {
+	if err := checkCoordTask(compatTaskKey, targetTask); err != nil {
 		return nil, nil, err
 	}
-	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, "qm_signal_emit", "cross-bead signal emit refused")
-		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only emit signals for its own assigned bead")
+	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
+		s.journalScopeDenied(s.profile.TaskScope, "qm_signal_emit", "cross-task signal emit refused")
+		return nil, nil, qmpErr(qmpNotAuthorized, nil, "worker may only emit signals for its own assigned task")
 	}
 
 	name := strings.TrimSpace(in.Name)
@@ -3833,7 +3833,7 @@ func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.Raw
 	by := s.mcpActor()
 	req := signalEmitRequest{
 		V:        qmpVersion,
-		Bead:     targetBead,
+		Task:     targetTask,
 		Name:     name,
 		Value:    value,
 		Source:   signalAsserted,
@@ -3859,7 +3859,7 @@ func (s *mcpServer) toolSignalEmit(raw json.RawMessage, keys map[string]json.Raw
 
 // ---------------------------------------------------------------------------
 // 16-18. qm_lease_acquire / qm_lease_renew / qm_lease_release
-// (mutating workers own-bead only; coordinator fleet)
+// (mutating workers own-task only; coordinator fleet)
 
 type mcpLeaseWriteEnvelope struct {
 	V          int         `json:"v"`
@@ -3870,24 +3870,24 @@ type mcpLeaseWriteEnvelope struct {
 	Redactions []string    `json:"redactions"`
 }
 
-func (s *mcpServer) resolveLeaseWriteBead(toolName, rawBead string, keys map[string]json.RawMessage) (string, *mcpRPCError, error) {
-	if s.profile.BeadScope == "" {
-		if _, ok := keys["bead"]; !ok {
+func (s *mcpServer) resolveLeaseWriteTask(toolName, rawTask string, keys map[string]json.RawMessage) (string, *mcpRPCError, error) {
+	if s.profile.TaskScope == "" {
+		if _, ok := keys[compatTaskKey]; !ok {
 			return "", &mcpRPCError{Code: mcpErrInvalidParams, Message: "missing required parameter \"bead\""}, nil
 		}
 	}
-	targetBead := strings.TrimSpace(rawBead)
-	if targetBead == "" {
-		targetBead = s.profile.BeadScope
+	targetTask := strings.TrimSpace(rawTask)
+	if targetTask == "" {
+		targetTask = s.profile.TaskScope
 	}
-	if err := checkCoordBead("bead", targetBead); err != nil {
+	if err := checkCoordTask(compatTaskKey, targetTask); err != nil {
 		return "", nil, err
 	}
-	if s.profile.BeadScope != "" && targetBead != s.profile.BeadScope {
-		s.journalScopeDenied(s.profile.BeadScope, toolName, "cross-bead lease write refused")
-		return "", nil, qmpErr(qmpNotAuthorized, nil, "worker may only manage leases for its own assigned bead")
+	if s.profile.TaskScope != "" && targetTask != s.profile.TaskScope {
+		s.journalScopeDenied(s.profile.TaskScope, toolName, "cross-task lease write refused")
+		return "", nil, qmpErr(qmpNotAuthorized, nil, "worker may only manage leases for its own assigned task")
 	}
-	return targetBead, nil, nil
+	return targetTask, nil, nil
 }
 
 func (s *mcpServer) sanitizeLeaseHeldError(err error) error {
@@ -3898,8 +3898,8 @@ func (s *mcpServer) sanitizeLeaseHeldError(err error) error {
 	details := make(map[string]any, len(qe.Details))
 	for k, v := range qe.Details {
 		if k == "purpose" {
-			// Never expose another bead's free-text purpose across bead boundaries.
-			if s.profile.BeadScope != "" {
+			// Never expose another task's free-text purpose across task boundaries.
+			if s.profile.TaskScope != "" {
 				continue
 			}
 			if ps, ok := v.(string); ok {
@@ -3914,7 +3914,7 @@ func (s *mcpServer) sanitizeLeaseHeldError(err error) error {
 }
 
 func (s *mcpServer) sanitizeWorkerLeaseError(toolName, leaseID string, err error) error {
-	if s.profile.BeadScope == "" {
+	if s.profile.TaskScope == "" {
 		return err
 	}
 	qe, ok := asQMPError(err)
@@ -3923,19 +3923,19 @@ func (s *mcpServer) sanitizeWorkerLeaseError(toolName, leaseID string, err error
 	}
 	switch qe.Code {
 	case qmpNotAuthorized:
-		s.journalScopeDenied(s.profile.BeadScope, toolName, "cross-bead lease mutation refused")
+		s.journalScopeDenied(s.profile.TaskScope, toolName, "cross-task lease mutation refused")
 		return qmpErr(qmpNotFound, nil, "lease not found")
 	case qmpNotFound:
 		// Ensure an ended foreign lease never leaks its resource name.
 		if found, ok, ferr := findLease(leaseID); ferr == nil && ok {
 			foreign := false
 			if found.Current != nil && found.Current.ID == leaseID {
-				foreign = found.Current.Holder.Bead != s.profile.BeadScope
+				foreign = found.Current.Holder.Task != s.profile.TaskScope
 			} else if found.Last != nil {
-				foreign = found.Last.Holder != s.profile.BeadScope
+				foreign = found.Last.Holder != s.profile.TaskScope
 			}
 			if foreign {
-				s.journalScopeDenied(s.profile.BeadScope, toolName, "cross-bead ended lease mutation refused")
+				s.journalScopeDenied(s.profile.TaskScope, toolName, "cross-task ended lease mutation refused")
 				return qmpErr(qmpNotFound, nil, "lease not found")
 			}
 			return qe
@@ -3967,7 +3967,7 @@ func (s *mcpServer) toolLeaseAcquire(raw json.RawMessage, keys map[string]json.R
 	var in struct {
 		V              *int   `json:"v"`
 		Resource       string `json:"resource"`
-		Bead           string `json:"bead"`
+		Task           string `json:"bead"` // compat: phase B (#434)
 		TTLSeconds     int64  `json:"ttl_seconds"`
 		Purpose        string `json:"purpose"`
 		IdempotencyKey string `json:"idempotency_key"`
@@ -3981,7 +3981,7 @@ func (s *mcpServer) toolLeaseAcquire(raw json.RawMessage, keys map[string]json.R
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	targetBead, rpcErr, domainErr := s.resolveLeaseWriteBead("qm_lease_acquire", in.Bead, keys)
+	targetTask, rpcErr, domainErr := s.resolveLeaseWriteTask("qm_lease_acquire", in.Task, keys)
 	if rpcErr != nil || domainErr != nil {
 		return nil, rpcErr, domainErr
 	}
@@ -4023,7 +4023,7 @@ func (s *mcpServer) toolLeaseAcquire(raw json.RawMessage, keys map[string]json.R
 	res, err := acquireLease(leaseAcquireRequest{
 		V:          qmpVersion,
 		Resource:   resource,
-		Bead:       targetBead,
+		Task:       targetTask,
 		TTLSeconds: ttlSec,
 		Purpose:    in.Purpose,
 		Key:        internalKey,
@@ -4049,7 +4049,7 @@ func (s *mcpServer) toolLeaseRenew(raw json.RawMessage, keys map[string]json.Raw
 	var in struct {
 		V          *int   `json:"v"`
 		LeaseID    string `json:"lease_id"`
-		Bead       string `json:"bead"`
+		Task       string `json:"bead"` // compat: phase B (#434)
 		TTLSeconds int64  `json:"ttl_seconds"`
 	}
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
@@ -4061,7 +4061,7 @@ func (s *mcpServer) toolLeaseRenew(raw json.RawMessage, keys map[string]json.Raw
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	targetBead, rpcErr, domainErr := s.resolveLeaseWriteBead("qm_lease_renew", in.Bead, keys)
+	targetTask, rpcErr, domainErr := s.resolveLeaseWriteTask("qm_lease_renew", in.Task, keys)
 	if rpcErr != nil || domainErr != nil {
 		return nil, rpcErr, domainErr
 	}
@@ -4083,7 +4083,7 @@ func (s *mcpServer) toolLeaseRenew(raw json.RawMessage, keys map[string]json.Raw
 	}
 
 	by := s.mcpActor()
-	res, err := renewLease(leaseID, targetBead, ttl, &by, s.now())
+	res, err := renewLease(leaseID, targetTask, ttl, &by, s.now())
 	if err != nil {
 		return nil, nil, s.sanitizeWorkerLeaseError("qm_lease_renew", leaseID, err)
 	}
@@ -4103,7 +4103,7 @@ func (s *mcpServer) toolLeaseRelease(raw json.RawMessage, keys map[string]json.R
 	var in struct {
 		V       *int   `json:"v"`
 		LeaseID string `json:"lease_id"`
-		Bead    string `json:"bead"`
+		Task    string `json:"bead"` // compat: phase B (#434)
 	}
 	if rpcErr := decodeClosedArgs(raw, &in); rpcErr != nil {
 		return nil, rpcErr, nil
@@ -4114,7 +4114,7 @@ func (s *mcpServer) toolLeaseRelease(raw json.RawMessage, keys map[string]json.R
 	if err := checkMCPArgVersion(in.V); err != nil {
 		return nil, nil, err
 	}
-	targetBead, rpcErr, domainErr := s.resolveLeaseWriteBead("qm_lease_release", in.Bead, keys)
+	targetTask, rpcErr, domainErr := s.resolveLeaseWriteTask("qm_lease_release", in.Task, keys)
 	if rpcErr != nil || domainErr != nil {
 		return nil, rpcErr, domainErr
 	}
@@ -4128,7 +4128,7 @@ func (s *mcpServer) toolLeaseRelease(raw json.RawMessage, keys map[string]json.R
 	}
 
 	by := s.mcpActor()
-	res, err := releaseLease(leaseID, targetBead, &by, s.now())
+	res, err := releaseLease(leaseID, targetTask, &by, s.now())
 	if err != nil {
 		return nil, nil, s.sanitizeWorkerLeaseError("qm_lease_release", leaseID, err)
 	}
@@ -4148,8 +4148,8 @@ func mapCardWriteError(err error) error {
 	if qe, ok := asQMPError(err); ok {
 		return qe
 	}
-	if errors.Is(err, errBeadNotFound) || errors.Is(err, fs.ErrNotExist) {
-		return qmpErr(qmpNotFound, nil, "bead not found")
+	if errors.Is(err, errTaskNotFound) || errors.Is(err, fs.ErrNotExist) {
+		return qmpErr(qmpNotFound, nil, "task not found")
 	}
 	msg := err.Error()
 	if strings.Contains(msg, "is closed") ||
@@ -4187,27 +4187,27 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 			Name:  "qm_query",
 			Title: "Query Quartermaster State",
 			Description: "Read-only state lookup within caller scope. Select kind: " +
-				"\"run\" (get by canonical run_id or list by bead/state/run_kind/active/limit), " +
-				"\"decision\" (open or stale needs_me decision for bead; non-secret /inbox review_url only, zero nonces), " +
+				"\"run\" (get by canonical run_id or list by task/state/run_kind/active/limit), " +
+				"\"decision\" (open or stale needs_me decision for task; non-secret /inbox review_url only, zero nonces), " +
 				"\"obligation\" (pending RUN: command digests only), " +
-				"\"signal\" (get by signal or bead+name with optional history, or list by bead), " +
+				"\"signal\" (get by signal or task+name with optional history, or list by task), " +
 				"or \"lease\" (get by resource or list leases). Use qm_events_poll for cursor-paged event streams.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"v":        map[string]any{"type": "integer", "const": qmpVersion},
-					"kind":     map[string]any{"type": "string", "enum": slices.Clone(mcpQueryAllowedKinds)},
-					"bead":     map[string]any{"type": "string", "description": "Bead ID filter or target (workers are scoped to their assigned bead; required on fleet profiles for kind=decision or kind=signal with name)."},
-					"run_id":   map[string]any{"type": "string", "description": "Canonical run_id (run-g-<12hex> or run-v-<64hex>) for single-run lookup (kind=run)."},
-					"state":    map[string]any{"type": "string", "enum": []string{"queued", "running", "parked", "done", "blocked", "needs_tj"}, "description": "Run state filter when listing kind=run."},
-					"run_kind": map[string]any{"type": "string", "enum": []string{WorkRunKindGoal, WorkRunKindVerb}, "description": "Run kind filter (goal or verb) when listing kind=run."},
-					"active":   map[string]any{"type": "boolean", "description": "Active-only filter when listing kind=run."},
-					"limit":    map[string]any{"type": "integer", "minimum": 0, "maximum": mcpRunListMaxLimit, "description": "Max run count when listing kind=run."},
-					"signal":   map[string]any{"type": "string", "description": "Signal address <bead>/<name> for single-signal lookup (kind=signal)."},
-					"name":     map[string]any{"type": "string", "description": "Signal name for single-signal lookup (kind=signal; cannot combine with signal)."},
-					"history":  map[string]any{"type": "boolean", "description": "Include full signal history on single-signal lookup (kind=signal)."},
-					"resource": map[string]any{"type": "string", "description": "Lease resource name for single-lease lookup (kind=lease; omit to list leases)."},
+					"v":           map[string]any{"type": "integer", "const": qmpVersion},
+					"kind":        map[string]any{"type": "string", "enum": slices.Clone(mcpQueryAllowedKinds)},
+					compatTaskKey: map[string]any{"type": "string", "description": "Task ID filter or target (workers are scoped to their assigned task; required on fleet profiles for kind=decision or kind=signal with name)."},
+					"run_id":      map[string]any{"type": "string", "description": "Canonical run_id (run-g-<12hex> or run-v-<64hex>) for single-run lookup (kind=run)."},
+					"state":       map[string]any{"type": "string", "enum": []string{"queued", "running", "parked", "done", "blocked", "needs_tj"}, "description": "Run state filter when listing kind=run."},
+					"run_kind":    map[string]any{"type": "string", "enum": []string{WorkRunKindGoal, WorkRunKindVerb}, "description": "Run kind filter (goal or verb) when listing kind=run."},
+					"active":      map[string]any{"type": "boolean", "description": "Active-only filter when listing kind=run."},
+					"limit":       map[string]any{"type": "integer", "minimum": 0, "maximum": mcpRunListMaxLimit, "description": "Max run count when listing kind=run."},
+					"signal":      map[string]any{"type": "string", "description": "Signal address <task>/<name> for single-signal lookup (kind=signal)."},
+					"name":        map[string]any{"type": "string", "description": "Signal name for single-signal lookup (kind=signal; cannot combine with signal)."},
+					"history":     map[string]any{"type": "boolean", "description": "Include full signal history on single-signal lookup (kind=signal)."},
+					"resource":    map[string]any{"type": "string", "description": "Lease resource name for single-lease lookup (kind=lease; omit to list leases)."},
 				},
 				"required": []string{"kind"},
 			},
@@ -4221,12 +4221,12 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"v":         map[string]any{"type": "integer", "const": qmpVersion},
-					"cursor":    map[string]any{"type": "string", "description": "Opaque scoped cur1.* cursor from a prior page."},
-					"kinds":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"audiences": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"bead":      map[string]any{"type": "string"},
-					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": eventLogScopedMaxLimit},
+					"v":           map[string]any{"type": "integer", "const": qmpVersion},
+					"cursor":      map[string]any{"type": "string", "description": "Opaque scoped cur1.* cursor from a prior page."},
+					"kinds":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"audiences":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					compatTaskKey: map[string]any{"type": "string"},
+					"limit":       map[string]any{"type": "integer", "minimum": 1, "maximum": eventLogScopedMaxLimit},
 				},
 			},
 			Annotations: roAnn,
@@ -4237,15 +4237,15 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 			Description: "Record a structured needs_me question card (identical to card ask) and return a non-secret /inbox URL. Requests review only; never authorizes or answers.",
 			InputSchema: func() map[string]any {
 				req := []string{"question", "options"}
-				if p.BeadScope == "" {
-					req = []string{"bead", "question", "options"}
+				if p.TaskScope == "" {
+					req = []string{compatTaskKey, "question", "options"}
 				}
 				return map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
 					"properties": map[string]any{
 						"v":            map[string]any{"type": "integer", "const": qmpVersion},
-						"bead":         map[string]any{"type": "string"},
+						compatTaskKey:  map[string]any{"type": "string"},
 						"question":     map[string]any{"type": "string"},
 						"details":      map[string]any{"type": "string"},
 						"critical":     map[string]any{"type": "boolean"},
@@ -4310,16 +4310,16 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 		"qm_milestone": {
 			Name:        "qm_milestone",
 			Title:       "Record Progress Milestone",
-			Description: "Append a structured progress milestone on the worker's own bead (identical to card milestone).",
+			Description: "Append a structured progress milestone on the worker's own task (identical to card milestone).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"v":       map[string]any{"type": "integer", "const": qmpVersion},
-					"bead":    map[string]any{"type": "string"},
-					"phase":   map[string]any{"type": "string"},
-					"status":  map[string]any{"type": "string", "enum": []string{"info", "ok", "warn", "blocked"}},
-					"summary": map[string]any{"type": "string"},
+					"v":           map[string]any{"type": "integer", "const": qmpVersion},
+					compatTaskKey: map[string]any{"type": "string"},
+					"phase":       map[string]any{"type": "string"},
+					"status":      map[string]any{"type": "string", "enum": []string{"info", "ok", "warn", "blocked"}},
+					"summary":     map[string]any{"type": "string"},
 					"evidence": map[string]any{
 						"type":                 "object",
 						"additionalProperties": false,
@@ -4344,12 +4344,12 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"v":        map[string]any{"type": "integer", "const": qmpVersion},
-					"category": map[string]any{"type": "string", "enum": slices.Clone(frictionCategories)},
-					"summary":  map[string]any{"type": "string", "description": "Concise description of the harness, tooling, or environment friction."},
-					"detail":   map[string]any{"type": "string", "description": "Optional additional context or sanitized error excerpt."},
-					"tool":     map[string]any{"type": "string", "description": "Optional tool or CLI name involved."},
-					"bead":     map[string]any{"type": "string", "description": "Optional bead ID (workers are scoped to their own assigned bead)."},
+					"v":           map[string]any{"type": "integer", "const": qmpVersion},
+					"category":    map[string]any{"type": "string", "enum": slices.Clone(frictionCategories)},
+					"summary":     map[string]any{"type": "string", "description": "Concise description of the harness, tooling, or environment friction."},
+					"detail":      map[string]any{"type": "string", "description": "Optional additional context or sanitized error excerpt."},
+					"tool":        map[string]any{"type": "string", "description": "Optional tool or CLI name involved."},
+					compatTaskKey: map[string]any{"type": "string", "description": "Optional task ID (workers are scoped to their own assigned task)."},
 				},
 				"required": []string{"category", "summary"},
 			},
@@ -4368,9 +4368,9 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					"correlation_tag": map[string]any{"type": "string"},
 					"kind":            map[string]any{"type": "string", "enum": []string{WorkRunKindGoal, WorkRunKindVerb}},
 					"goal":            map[string]any{"type": "string"},
-					"bead":            map[string]any{"type": "string"},
+					compatTaskKey:     map[string]any{"type": "string"},
 					"verb":            map[string]any{"type": "string", "description": "Verb name (admitted: STATUS; CLOSE/MERGE/DISPATCH/HOLD/RESUME/STOP return unsupported_authority; ANSWER/EXEC are refused)."},
-					"target":          map[string]any{"type": "string", "description": "Single explicit bead id or GitHub PR URL for STATUS."},
+					"target":          map[string]any{"type": "string", "description": "Single explicit task id or GitHub PR URL for STATUS."},
 					"why":             map[string]any{"type": "string"},
 				},
 				"required": []string{"kind", "idempotency_key"},
@@ -4405,19 +4405,19 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"v":       map[string]any{"type": "integer", "const": qmpVersion},
-					"run_id":  map[string]any{"type": "string", "description": "Canonical goal run_id (run-g-<12hex>)."},
-					"status":  map[string]any{"type": "string", "enum": []string{DelegationParked, DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
-					"summary": map[string]any{"type": "string"},
-					"beads":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"error":   map[string]any{"type": "string"},
+					"v":            map[string]any{"type": "integer", "const": qmpVersion},
+					"run_id":       map[string]any{"type": "string", "description": "Canonical goal run_id (run-g-<12hex>)."},
+					"status":       map[string]any{"type": "string", "enum": []string{DelegationParked, DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
+					"summary":      map[string]any{"type": "string"},
+					compatTasksKey: map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"error":        map[string]any{"type": "string"},
 					"result": map[string]any{
 						"type":                 "object",
 						"additionalProperties": false,
 						"properties": map[string]any{
 							"outcome":         map[string]any{"type": "string", "enum": []string{DelegationDone, DelegationBlocked, DelegationNeedsTJ}},
 							"summary":         map[string]any{"type": "string"},
-							"beads":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							compatTasksKey:    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 							"open_decisions":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 							"nothing_changed": map[string]any{"type": "boolean"},
 							"next":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -4460,38 +4460,38 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 		"qm_tell": {
 			Name:        "qm_tell",
 			Title:       "Send Message to Worker",
-			Description: "Send a typed, deadline-aware relay message to a bead's worker (coordinator profile only). Supports optional scoped idempotency_key.",
+			Description: "Send a typed, deadline-aware relay message to a task's worker (coordinator profile only). Supports optional scoped idempotency_key.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"v":                 map[string]any{"type": "integer", "const": qmpVersion},
-					"bead":              map[string]any{"type": "string"},
+					compatTaskKey:       map[string]any{"type": "string"},
 					"text":              map[string]any{"type": "string"},
 					"urgency":           map[string]any{"type": "string", "enum": []string{messageNextTurn, messageInterrupt}},
 					"not_after":         map[string]any{"type": "string", "description": "RFC 3339 delivery deadline."},
 					"facts_valid_until": map[string]any{"type": "string", "description": "RFC 3339 freshness timestamp for cited facts."},
 					"idempotency_key":   map[string]any{"type": "string"},
 				},
-				"required": []string{"bead", "text"},
+				"required": []string{compatTaskKey, "text"},
 			},
 			Annotations: wrAnn,
 		},
 		"qm_signal_emit": {
 			Name:        "qm_signal_emit",
 			Title:       "Emit Signal",
-			Description: "Record an asserted coordination signal on a bead (mutating workers own bead only; coordinator fleet). Signals are observations, never authority.",
+			Description: "Record an asserted coordination signal on a task (mutating workers own task only; coordinator fleet). Signals are observations, never authority.",
 			InputSchema: func() map[string]any {
 				req := []string{"name", "value"}
-				if p.BeadScope == "" {
-					req = []string{"bead", "name", "value"}
+				if p.TaskScope == "" {
+					req = []string{compatTaskKey, "name", "value"}
 				}
 				return map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
 					"properties": map[string]any{
 						"v":               map[string]any{"type": "integer", "const": qmpVersion},
-						"bead":            map[string]any{"type": "string"},
+						compatTaskKey:     map[string]any{"type": "string"},
 						"name":            map[string]any{"type": "string"},
 						"value":           map[string]any{"type": "string"},
 						"evidence":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -4506,11 +4506,11 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 		"qm_lease_acquire": {
 			Name:        "qm_lease_acquire",
 			Title:       "Acquire Resource Lease",
-			Description: "Acquire an advisory step-scoped resource lease with a monotonically rising fencing token (mutating workers own bead only; coordinator fleet).",
+			Description: "Acquire an advisory step-scoped resource lease with a monotonically rising fencing token (mutating workers own task only; coordinator fleet).",
 			InputSchema: func() map[string]any {
 				req := []string{"resource"}
-				if p.BeadScope == "" {
-					req = []string{"bead", "resource"}
+				if p.TaskScope == "" {
+					req = []string{compatTaskKey, "resource"}
 				}
 				return map[string]any{
 					"type":                 "object",
@@ -4518,7 +4518,7 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					"properties": map[string]any{
 						"v":               map[string]any{"type": "integer", "const": qmpVersion},
 						"resource":        map[string]any{"type": "string"},
-						"bead":            map[string]any{"type": "string"},
+						compatTaskKey:     map[string]any{"type": "string"},
 						"ttl_seconds":     map[string]any{"type": "integer", "minimum": int64(leaseTTLMin / time.Second), "maximum": int64(leaseTTLMax / time.Second)},
 						"purpose":         map[string]any{"type": "string"},
 						"idempotency_key": map[string]any{"type": "string"},
@@ -4531,11 +4531,11 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 		"qm_lease_renew": {
 			Name:        "qm_lease_renew",
 			Title:       "Renew Resource Lease",
-			Description: "Extend a currently held resource lease by lease_id (mutating workers own bead only; coordinator fleet).",
+			Description: "Extend a currently held resource lease by lease_id (mutating workers own task only; coordinator fleet).",
 			InputSchema: func() map[string]any {
 				req := []string{"lease_id"}
-				if p.BeadScope == "" {
-					req = []string{"bead", "lease_id"}
+				if p.TaskScope == "" {
+					req = []string{compatTaskKey, "lease_id"}
 				}
 				return map[string]any{
 					"type":                 "object",
@@ -4543,7 +4543,7 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					"properties": map[string]any{
 						"v":           map[string]any{"type": "integer", "const": qmpVersion},
 						"lease_id":    map[string]any{"type": "string"},
-						"bead":        map[string]any{"type": "string"},
+						compatTaskKey: map[string]any{"type": "string"},
 						"ttl_seconds": map[string]any{"type": "integer", "minimum": int64(leaseTTLMin / time.Second), "maximum": int64(leaseTTLMax / time.Second)},
 					},
 					"required": req,
@@ -4554,19 +4554,19 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 		"qm_lease_release": {
 			Name:        "qm_lease_release",
 			Title:       "Release Resource Lease",
-			Description: "Release a held resource lease by lease_id (mutating workers own bead only; coordinator fleet).",
+			Description: "Release a held resource lease by lease_id (mutating workers own task only; coordinator fleet).",
 			InputSchema: func() map[string]any {
 				req := []string{"lease_id"}
-				if p.BeadScope == "" {
-					req = []string{"bead", "lease_id"}
+				if p.TaskScope == "" {
+					req = []string{compatTaskKey, "lease_id"}
 				}
 				return map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
 					"properties": map[string]any{
-						"v":        map[string]any{"type": "integer", "const": qmpVersion},
-						"lease_id": map[string]any{"type": "string"},
-						"bead":     map[string]any{"type": "string"},
+						"v":           map[string]any{"type": "integer", "const": qmpVersion},
+						"lease_id":    map[string]any{"type": "string"},
+						compatTaskKey: map[string]any{"type": "string"},
 					},
 					"required": req,
 				}

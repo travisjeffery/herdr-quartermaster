@@ -80,8 +80,8 @@ func isTransientACPStall(turn *PiTurn) bool {
 }
 
 type stallRetryGuard struct {
-	Held        bool // durable job HOLD active on this bead
-	Headless    bool // headless-owned bead
+	Held        bool // durable job HOLD active on this task
+	Headless    bool // headless-owned task
 	Relaunching bool // autonomy launch-mode relaunch in progress
 	LiveAsk     bool // live pi control-socket approval ask active
 }
@@ -154,12 +154,12 @@ type stallRetryPlan struct {
 // all safety guards pass.
 func stallRetryBlockReason(th Thread, guard stallRetryGuard) string {
 	switch {
-	case th.Bead.Status != StatusInProgress:
-		return "bead status is " + th.Bead.Status
+	case th.Task.Status != StatusInProgress:
+		return "task status is " + th.Task.Status
 	case guard.Held:
-		return "bead is on hold"
+		return "task is on hold"
 	case guard.Headless:
-		return "bead is headless-owned"
+		return "task is headless-owned"
 	case guard.Relaunching:
 		return "worker is scheduled for relaunch"
 	case th.Agent == nil:
@@ -210,9 +210,9 @@ func stallExhaustedEvent(th Thread, retries, maxRetries int, stopReason, errMsg 
 		stopReason = "error"
 	}
 	return Event{
-		Bead:    th.Bead.ID,
+		Task:    th.Task.ID,
 		Kind:    EventFinished,
-		Summary: fmt.Sprintf("%s stopped on %s%s after %d/%d auto-retries (%s)", th.Bead.ID, stopReason, errSuffix(errMsg), retries, maxRetries, stateLine(th)),
+		Summary: fmt.Sprintf("%s stopped on %s%s after %d/%d auto-retries (%s)", th.Task.ID, stopReason, errSuffix(errMsg), retries, maxRetries, stateLine(th)),
 		At:      now,
 		Clears:  eventCondition(th, EventFinished),
 	}
@@ -223,9 +223,9 @@ func stallSkippedEvent(th Thread, stopReason, errMsg, reason string, now time.Ti
 		stopReason = "error"
 	}
 	return Event{
-		Bead:    th.Bead.ID,
+		Task:    th.Task.ID,
 		Kind:    EventFinished,
-		Summary: fmt.Sprintf("%s stopped on %s%s (auto-retry skipped: %s) (%s)", th.Bead.ID, stopReason, errSuffix(errMsg), reason, stateLine(th)),
+		Summary: fmt.Sprintf("%s stopped on %s%s (auto-retry skipped: %s) (%s)", th.Task.ID, stopReason, errSuffix(errMsg), reason, stateLine(th)),
 		At:      now,
 		Clears:  eventCondition(th, EventFinished),
 	}
@@ -233,9 +233,9 @@ func stallSkippedEvent(th Thread, stopReason, errMsg, reason string, now time.Ti
 
 func stallDeliveryExhaustedEvent(th Thread, retries, maxRetries int, errMsg string, deliverErr error, now time.Time) Event {
 	return Event{
-		Bead:    th.Bead.ID,
+		Task:    th.Task.ID,
 		Kind:    EventFinished,
-		Summary: fmt.Sprintf("%s stopped on error%s; auto-retry %d/%d failed (%s) (%s)", th.Bead.ID, errSuffix(errMsg), retries, maxRetries, shortTitle(deliverErr.Error(), 80), stateLine(th)),
+		Summary: fmt.Sprintf("%s stopped on error%s; auto-retry %d/%d failed (%s) (%s)", th.Task.ID, errSuffix(errMsg), retries, maxRetries, shortTitle(deliverErr.Error(), 80), stateLine(th)),
 		At:      now,
 		Clears:  eventCondition(th, EventFinished),
 	}
@@ -268,7 +268,7 @@ func planStallRetry(cfg StallRetryConfig, th Thread, prev Snapshot, first bool, 
 	if !cfg.enabled() {
 		if !prevStall.NextAt.IsZero() && !prevStall.Escalated &&
 			th.Agent != nil && agentReady(th.Agent) &&
-			th.Bead.Status != StatusNeedsMe && th.Bead.Status != StatusClosed && classify(th) != GroupNeedsYou {
+			th.Task.Status != StatusNeedsMe && th.Task.Status != StatusClosed && classify(th) != GroupNeedsYou {
 			ev := stallSkippedEvent(th, "error", prevStall.Error, "auto-retry disabled", now)
 			return stallRetryPlan{
 				Action:        stallActionEscalate,
@@ -346,17 +346,17 @@ func planStallRetry(cfg StallRetryConfig, th Thread, prev Snapshot, first bool, 
 		// Session file temporarily unreadable while agent is still idle: hold
 		// steady instead of nudging blindly or falsely escalating.
 		if th.Agent != nil && agentReady(th.Agent) && th.Turn == nil &&
-			th.Bead.Status == StatusInProgress && !guard.Held && !guard.Headless && !guard.Relaunching && !guard.LiveAsk && th.Prompt == nil && classify(th) != GroupNeedsYou {
+			th.Task.Status == StatusInProgress && !guard.Held && !guard.Headless && !guard.Relaunching && !guard.LiveAsk && th.Prompt == nil && classify(th) != GroupNeedsYou {
 			return stallRetryPlan{Action: stallActionWait, Reason: "turn cursor temporarily unavailable", Next: prevStall}
 		}
 		if reason := stallRetryBlockReason(th, guard); reason != "" {
 			next := prevStall
 			next.NextAt = time.Time{}
-			// Surface the previously suppressed stall once if the bead became
+			// Surface the previously suppressed stall once if the task became
 			// blocked/held while still idle; needs_me, prompts, closed, and
 			// agent_gone already have their own events.
 			if !prevStall.Escalated && th.Agent != nil && agentReady(th.Agent) &&
-				th.Bead.Status != StatusNeedsMe && th.Bead.Status != StatusClosed && classify(th) != GroupNeedsYou {
+				th.Task.Status != StatusNeedsMe && th.Task.Status != StatusClosed && classify(th) != GroupNeedsYou {
 				next.Escalated = true
 				ev := stallSkippedEvent(th, "error", prevStall.Error, reason, now)
 				return stallRetryPlan{
@@ -416,10 +416,10 @@ func planStallRetry(cfg StallRetryConfig, th Thread, prev Snapshot, first bool, 
 }
 
 func (t Ticker) stallGuardFor(th Thread, prev Snapshot, relaunching bool) stallRetryGuard {
-	_, held := isJobHeld(th.Bead.ID)
+	_, held := isJobHeld(th.Task.ID)
 	g := stallRetryGuard{
 		Held:        held,
-		Headless:    headlessOwned(th.Bead.ID),
+		Headless:    headlessOwned(th.Task.ID),
 		Relaunching: relaunching,
 	}
 	// Only probe the pi control socket for a live ask-gate when a stall or
@@ -434,7 +434,7 @@ func (t Ticker) stallGuardFor(th Thread, prev Snapshot, relaunching bool) stallR
 }
 
 func (t Ticker) applyStallRetry(th Thread, snap *Snapshot, plan stallRetryPlan, pendingDelivered bool, now time.Time) bool {
-	id := th.Bead.ID
+	id := th.Task.ID
 	switch plan.Action {
 	case stallActionSchedule:
 		applyStallSnapshot(snap, plan.Next)
@@ -456,7 +456,7 @@ func (t Ticker) applyStallRetry(th Thread, snap *Snapshot, plan stallRetryPlan, 
 		if _, err := promptPiAgent(t.herdr, *th.Agent, plan.Prompt); err != nil {
 			t.log.Printf("stall retry %s: nudge failed (attempt %d/%d): %v", id, plan.Attempt, plan.MaxRetries, err)
 			failText := fmt.Sprintf("ACP stall retry %d/%d nudge failed on turn %s: %v", plan.Attempt, plan.MaxRetries, plan.Next.TurnID, err)
-			if jerr := appendJournal(journalRecord{At: now, Kind: journalStallRetry, Bead: id, Class: -1, Action: "retry_failed", Pass: false, Text: failText}); jerr != nil {
+			if jerr := appendJournal(journalRecord{At: now, Kind: journalStallRetry, Task: id, Class: -1, Action: "retry_failed", Pass: false, Text: failText}); jerr != nil {
 				t.log.Printf("stall retry journal %s: %v", id, jerr)
 			}
 			next := plan.Next
@@ -469,11 +469,11 @@ func (t Ticker) applyStallRetry(th Thread, snap *Snapshot, plan stallRetryPlan, 
 				if werr := writeEvent(ev); werr != nil {
 					t.log.Printf("inbox: %v", werr)
 				}
-				if nerr := t.beads.Note(id, stallDeliveryExhaustedNote(next.Retries, t.cfg.StallRetry.MaxRetries, next.TurnID, next.Error, err)); nerr != nil {
+				if nerr := t.tasks.Note(id, stallDeliveryExhaustedNote(next.Retries, t.cfg.StallRetry.MaxRetries, next.TurnID, next.Error, err)); nerr != nil {
 					t.log.Printf("stall retry note %s: %v", id, nerr)
 				}
 				if desktopReason(th) == "" && classify(th) != GroupNeedsYou {
-					if derr := t.herdr.Notify(fmt.Sprintf("%s: %s", id, classify(th)), shortTitle(th.Bead.Title, 60)); derr != nil {
+					if derr := t.herdr.Notify(fmt.Sprintf("%s: %s", id, classify(th)), shortTitle(th.Task.Title, 60)); derr != nil {
 						t.log.Printf("desktop notification submission failed: %v", derr)
 					}
 				}
@@ -490,11 +490,11 @@ func (t Ticker) applyStallRetry(th Thread, snap *Snapshot, plan stallRetryPlan, 
 		applyStallSnapshot(snap, next)
 		snap.ReadySince = time.Time{}
 		t.log.Printf("stall retry %s: nudged worker (attempt %d/%d, turn %s)", id, plan.Attempt, plan.MaxRetries, next.TurnID)
-		if jerr := appendJournal(journalRecord{At: now, Kind: journalStallRetry, Bead: id, Class: -1, Action: plan.JournalAction, Pass: true, Text: plan.JournalText}); jerr != nil {
+		if jerr := appendJournal(journalRecord{At: now, Kind: journalStallRetry, Task: id, Class: -1, Action: plan.JournalAction, Pass: true, Text: plan.JournalText}); jerr != nil {
 			t.log.Printf("stall retry journal %s: %v", id, jerr)
 		}
 		if plan.Note != "" {
-			if nerr := t.beads.Note(id, plan.Note); nerr != nil {
+			if nerr := t.tasks.Note(id, plan.Note); nerr != nil {
 				t.log.Printf("stall retry note %s: %v", id, nerr)
 			}
 		}
@@ -508,17 +508,17 @@ func (t Ticker) applyStallRetry(th Thread, snap *Snapshot, plan stallRetryPlan, 
 			}
 		}
 		if plan.JournalAction != "" {
-			if jerr := appendJournal(journalRecord{At: now, Kind: journalStallRetry, Bead: id, Class: -1, Action: plan.JournalAction, Pass: false, Text: plan.JournalText}); jerr != nil {
+			if jerr := appendJournal(journalRecord{At: now, Kind: journalStallRetry, Task: id, Class: -1, Action: plan.JournalAction, Pass: false, Text: plan.JournalText}); jerr != nil {
 				t.log.Printf("stall retry journal %s: %v", id, jerr)
 			}
 		}
 		if plan.Note != "" {
-			if nerr := t.beads.Note(id, plan.Note); nerr != nil {
+			if nerr := t.tasks.Note(id, plan.Note); nerr != nil {
 				t.log.Printf("stall retry note %s: %v", id, nerr)
 			}
 		}
 		if plan.Notify && desktopReason(th) == "" && classify(th) != GroupNeedsYou {
-			if derr := t.herdr.Notify(fmt.Sprintf("%s: %s", id, classify(th)), shortTitle(th.Bead.Title, 60)); derr != nil {
+			if derr := t.herdr.Notify(fmt.Sprintf("%s: %s", id, classify(th)), shortTitle(th.Task.Title, 60)); derr != nil {
 				t.log.Printf("desktop notification submission failed: %v", derr)
 			}
 		}

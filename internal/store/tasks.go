@@ -108,7 +108,7 @@ func (d *Dependency) UnmarshalJSON(data []byte) error {
 }
 
 // Task is the canonical wire and storage representation of a tracked work item.
-// Its core JSON tags match legacy bd/Bead wire JSON exactly; extended fields
+// Its core JSON tags match legacy bd/Task wire JSON exactly; extended fields
 // from the unified relational schema omit cleanly when zero.
 type Task struct {
 	ID           string       `json:"id"`
@@ -130,7 +130,7 @@ type Task struct {
 	// Extended relational & authority metadata (omitted in legacy JSON when zero).
 	Design                string     `json:"design,omitempty"`
 	AcceptanceCriteria    string     `json:"acceptance_criteria,omitempty"`
-	TaskKind              string     `json:"bead_kind,omitempty"`
+	TaskKind              string     `json:"bead_kind,omitempty"` // compat: phase B (#434)
 	Incarnation           int        `json:"incarnation,omitempty"`
 	WaitGen               int64      `json:"wait_gen,omitempty"`
 	CriteriaRev           int        `json:"criteria_rev,omitempty"`

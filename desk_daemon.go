@@ -321,19 +321,19 @@ func deskDaemonOptionsFor(cfg Config) (deskDaemonOptions, error) {
 func deskDaemonEnv(cfg Config) []string {
 	backend, backendErr := cfg.resolvedStoreBackend(os.Getenv)
 	pg := backendErr == nil && backend == storeBackendPG
-	omitBeadsDir := pg || backendErr != nil
+	omitTasksDir := pg || backendErr != nil
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") {
 			continue
 		}
-		if omitBeadsDir && k == "BEADS_DIR" {
+		if omitTasksDir && k == compatEnvTasksDir {
 			continue
 		}
 		switch k {
 		case "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL",
-			"QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE",
+			compatEnvTask, "QUARTERMASTER_ROLE",
 			"QUARTERMASTER_AUTORESEARCH_MANIFEST", "QUARTERMASTER_EXEC_SOCKET",
 			"QUARTERMASTER_RPC", "QUARTERMASTER_RPC_PARK_FILE", "QUARTERMASTER_RPC_HANDOFF_FILE",
 			deskLaneEnv, layerEnv, layerEnvLegacy:
@@ -343,13 +343,13 @@ func deskDaemonEnv(cfg Config) []string {
 	}
 	env = append(env, cfg.Agents["pi"].Env...)
 	env = append(env,
-		"BEADS_ACTOR=pi",
+		compatEnvTasksActorPi,
 		"QUARTERMASTER_STATE_DIR="+stateDir(),
 		"QUARTERMASTER_CONFIG_DIR="+configDir(),
 		layerEnv+"="+layerDesk,
 	)
-	if !omitBeadsDir && cfg.BeadsDir != "" {
-		env = append(env, "BEADS_DIR="+cfg.BeadsDir)
+	if !omitTasksDir && cfg.TasksDir != "" {
+		env = append(env, compatEnvTasksDirAssign+cfg.TasksDir)
 	}
 	if pg {
 		if qm, err := shimBinary(); err == nil {

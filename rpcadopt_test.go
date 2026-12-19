@@ -136,7 +136,7 @@ func TestRPCAdoptionOwnershipAndParking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := rpcWorker{Bead: "b-1", Cwd: "/fixture/worktree", Adoption: &rpcAdoption{Source: Agent{Name: "b-1", PaneID: "w1:p1"}, ShellPID: os.Getpid(), Shell: shell}}
+	w := rpcWorker{Task: "b-1", Cwd: "/fixture/worktree", Adoption: &rpcAdoption{Source: Agent{Name: "b-1", PaneID: "w1:p1"}, ShellPID: os.Getpid(), Shell: shell}}
 	h := adoptionHerdr(t, nil, adoptionProcessInfo{ShellPID: os.Getpid(), Procs: []adoptionProcess{{PID: os.Getpid()}}}, nil)
 	if err := adoptionStopped(h, w); err != nil {
 		t.Fatal(err)
@@ -172,8 +172,8 @@ func TestRPCAdoptionOwnershipAndParking(t *testing.T) {
 	if err := h.Prompt("w1:p1", "continue"); err == nil || !strings.Contains(err.Error(), "migration") {
 		t.Fatalf("legacy pane fallback: %v", err)
 	}
-	if _, err := resumeOne(Config{}, h, Resumable{Bead: Bead{ID: "b-1"}}, "pi"); err == nil {
-		t.Fatal("TUI resume accepted reserved bead")
+	if _, err := resumeOne(Config{}, h, Resumable{Task: Task{ID: "b-1"}}, "pi"); err == nil {
+		t.Fatal("TUI resume accepted reserved task")
 	}
 	if err := rpcServe(Config{}, "b-1"); err == nil || !strings.Contains(err.Error(), "prepared") {
 		t.Fatalf("prepared reservation launched: %v", err)
@@ -200,7 +200,7 @@ func TestRPCAdoptionPrepareGuards(t *testing.T) {
 			t.Setenv("HERDR_PANE_ID", "coordinator:p1")
 			a := Agent{Name: "b-1", Kind: tc.kind, Status: tc.state, PaneID: "w1:p1", Session: AgentSession{Agent: tc.kind, Kind: tc.sessionKind}}
 			h := adoptionHerdr(t, []Agent{a}, adoptionProcessInfo{}, nil)
-			err := rpcPrepare(Config{}, h, Bead{ID: "b-1", Status: StatusInProgress}, a.PaneID)
+			err := rpcPrepare(Config{}, h, Task{ID: "b-1", Status: StatusInProgress}, a.PaneID)
 			if err == nil || !strings.Contains(err.Error(), "only idle/done pi") {
 				t.Fatalf("guard: %v", err)
 			}
@@ -213,14 +213,14 @@ func TestRPCAdoptionPrepareGuards(t *testing.T) {
 		t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
 		t.Setenv("HERDR_PANE_ID", "w1:p1")
 		h := adoptionHerdr(t, []Agent{{Name: "b-1", PaneID: "w1:p1"}}, adoptionProcessInfo{}, nil)
-		if err := rpcPrepare(Config{}, h, Bead{ID: "b-1", Status: StatusInProgress}, "w1:p1"); err == nil || !strings.Contains(err.Error(), "caller") {
+		if err := rpcPrepare(Config{}, h, Task{ID: "b-1", Status: StatusInProgress}, "w1:p1"); err == nil || !strings.Contains(err.Error(), "caller") {
 			t.Fatal(err)
 		}
 	})
 	for _, status := range []string{StatusOpen, StatusClosed, "unknown"} {
 		t.Run(status, func(t *testing.T) {
-			if err := rpcPrepare(Config{}, Herdr{}, Bead{ID: "b-1", Status: status}, "w1:p1"); err == nil {
-				t.Fatal("non-active bead adopted")
+			if err := rpcPrepare(Config{}, Herdr{}, Task{ID: "b-1", Status: status}, "w1:p1"); err == nil {
+				t.Fatal("non-active task adopted")
 			}
 		})
 	}
@@ -247,7 +247,7 @@ func TestRPCAdoptionPrepareCheckpoint(t *testing.T) {
 	defer func() { child.Process.Kill(); child.Wait() }()
 	info := adoptionProcessInfo{ShellPID: os.Getpid(), Procs: []adoptionProcess{{PID: child.Process.Pid, Argv: argv, Cwd: cwd}}}
 	h := adoptionHerdr(t, []Agent{source}, info, []Worktree{{Linked: true, Path: cwd, Branch: "tj/b-1-work"}})
-	b := Bead{ID: "b-1", Status: StatusNeedsMe, Assignee: "pi", Notes: "RUN: forbidden-command; awaiting TJ"}
+	b := Task{ID: "b-1", Status: StatusNeedsMe, Assignee: "pi", Notes: "RUN: forbidden-command; awaiting TJ"}
 	if err := retryTransientProcENOENT(func() error { return rpcPrepare(cfg, h, b, source.PaneID) }); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestRPCAdoptionPrepareCheckpoint(t *testing.T) {
 	if err := rpcLoad(filepath.Join(rpcDir(b.ID), "worker.json"), &w); err != nil {
 		t.Fatal(err)
 	}
-	if w.Adoption.Ready || w.Adoption.Bead.Status != StatusNeedsMe || w.Adoption.Bead.Notes != b.Notes || !rpcParked(b.ID) {
+	if w.Adoption.Ready || w.Adoption.Task.Status != StatusNeedsMe || w.Adoption.Task.Notes != b.Notes || !rpcParked(b.ID) {
 		t.Fatalf("checkpoint lost blocker: %+v", w)
 	}
 	if err := rpcPrepare(cfg, h, b, source.PaneID); err == nil {
@@ -314,7 +314,7 @@ func TestRPCAdoptionSavedSessionStartsParkedAndResumes(t *testing.T) {
 			t.Fatal("migration implicitly continued work")
 		}
 		if _, err := rpcClient("b-1", rpcRequest{Op: "activate"}); err == nil {
-			t.Fatal("unreadable bead activated")
+			t.Fatal("unreadable task activated")
 		}
 		events, _ := os.ReadFile(filepath.Join(rpcDir("b-1"), "events.jsonl"))
 		if bytes.Contains(events, []byte("agent_start")) {
@@ -336,7 +336,7 @@ func TestRPCAdoptionAdmissionSerializesDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rpcPrepare(Config{}, Herdr{}, Bead{ID: "b-1", Status: StatusInProgress}, "w1:p1"); err == nil || !strings.Contains(err.Error(), "admission busy") {
+	if err := rpcPrepare(Config{}, Herdr{}, Task{ID: "b-1", Status: StatusInProgress}, "w1:p1"); err == nil || !strings.Contains(err.Error(), "admission busy") {
 		t.Fatalf("prepare crossed delivery: %v", err)
 	}
 	shared.Close()
@@ -352,7 +352,7 @@ func TestRPCAdoptionAdmissionSerializesDelivery(t *testing.T) {
 	if err := h.Prompt("w1:p1", "continue"); err == nil || !strings.Contains(err.Error(), "admission busy") {
 		t.Fatal(err)
 	}
-	show := func(string) (Bead, error) { return Bead{ID: "b-1"}, nil }
+	show := func(string) (Task, error) { return Task{ID: "b-1"}, nil }
 	if _, err := tellCmd(Config{}, h, show, "b-1", "continue"); err == nil || !strings.Contains(err.Error(), "admission busy") {
 		t.Fatal(err)
 	}
@@ -491,23 +491,23 @@ func TestRPCAdoptionIntentIsNotCompletedHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := Bead{ID: "b-1", Status: StatusInProgress, Assignee: "pi"}
+	b := Task{ID: "b-1", Status: StatusInProgress, Assignee: "pi"}
 	h := adoptionHerdr(t, nil, adoptionProcessInfo{ShellPID: os.Getpid(), Procs: []adoptionProcess{{PID: os.Getpid()}}}, nil)
 	t.Setenv("HERDR_BIN_PATH", h.bin)
 	bd := filepath.Join(stateDir(), "bin", "bd")
-	data, _ := json.Marshal([]Bead{b})
+	data, _ := json.Marshal([]Task{b})
 	os.WriteFile(bd, []byte("#!/bin/sh\nprintf '%s' "+shellQuote(string(data))+"\n"), 0700)
 	shell, err := adoptionIdentity("/proc", os.Getpid())
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := rpcWorker{Bead: b.ID, Cwd: cwd, Branch: branch, Adoption: &rpcAdoption{Ready: true, Bead: b, Digest: digest, ShellPID: os.Getpid(), Shell: shell, Source: Agent{PaneID: "w1:p1"}}}
+	w := rpcWorker{Task: b.ID, Cwd: cwd, Branch: branch, Adoption: &rpcAdoption{Ready: true, Task: b, Digest: digest, ShellPID: os.Getpid(), Shell: shell, Source: Agent{PaneID: "w1:p1"}}}
 	_ = writeTestJSON(filepath.Join(rpcDir(b.ID), "worker.json"), w)
 	os.WriteFile(filepath.Join(cwd, "new"), []byte("changed since startup intent"), 0600)
 	if err := rpcServe(Config{}, b.ID); err == nil || !strings.Contains(err.Error(), "checkout changed") {
 		t.Fatalf("Ready bypassed validation: %v", err)
 	}
-	w.Adoption.Bead.Status = StatusNeedsMe
+	w.Adoption.Task.Status = StatusNeedsMe
 	_ = writeTestJSON(filepath.Join(rpcDir(b.ID), "worker.json"), w)
 	if err := rpcServe(Config{}, b.ID); err == nil || !strings.Contains(err.Error(), "status/owner changed") {
 		t.Fatalf("Ready implicitly cleared blocker: %v", err)
@@ -524,7 +524,7 @@ func TestRPCAdoptionSharedReservationLock(t *testing.T) {
 	if _, err := dispatch(Config{}, Herdr{}, "b-1", DispatchOpts{Backend: "herdr"}); err == nil || !strings.Contains(err.Error(), "lease") {
 		t.Fatalf("dispatch not serialized: %v", err)
 	}
-	if _, err := resumeOne(Config{}, Herdr{}, Resumable{Bead: Bead{ID: "b-1"}}, "pi"); err == nil || !strings.Contains(err.Error(), "lease") {
+	if _, err := resumeOne(Config{}, Herdr{}, Resumable{Task: Task{ID: "b-1"}}, "pi"); err == nil || !strings.Contains(err.Error(), "lease") {
 		t.Fatalf("resume not serialized: %v", err)
 	}
 }
@@ -689,7 +689,7 @@ func TestRPCAdoptionConfiguredEnvDotBranchNodeTitleAndShiftSession(t *testing.T)
 	t.Setenv("QUARTERMASTER_STATE_DIR", rpcTestDir(t))
 	t.Setenv("HERDR_PANE_ID", "coordinator:p1")
 
-	// Linked worktree with a dash-normalized branch for dot bead ID task-1.2,
+	// Linked worktree with a dash-normalized branch for dot task ID task-1.2,
 	// plus an initialized git submodule.
 	repo, _ := initRPCTestGitRepo(t, "main")
 	sub := adoptionRepo(t)
@@ -704,7 +704,7 @@ func TestRPCAdoptionConfiguredEnvDotBranchNodeTitleAndShiftSession(t *testing.T)
 		t.Fatal(err)
 	}
 
-	b := Bead{ID: "task-1.2", Title: "Fix guards", Status: StatusInProgress, Assignee: "pi"}
+	b := Task{ID: "task-1.2", Title: "Fix guards", Status: StatusInProgress, Assignee: "pi"}
 	sessionID := "task-1.2-shift-2"
 	sessionFile := filepath.Join(t.TempDir(), "20261214_task-1.2-shift-2.jsonl")
 	header, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": sessionID, "cwd": cwd})
@@ -810,16 +810,16 @@ func TestRPCAdoptionConfiguredEnvDotBranchNodeTitleAndShiftSession(t *testing.T)
 	_ = stray.Process.Kill()
 	_ = stray.Wait()
 
-	// 4. Child bead branch and unrelated session ID fail closed.
-	childBead := Bead{ID: "task-1", Title: "Parent", Status: StatusInProgress, Assignee: "pi"}
+	// 4. Child task branch and unrelated session ID fail closed.
+	childTask := Task{ID: "task-1", Title: "Parent", Status: StatusInProgress, Assignee: "pi"}
 	childSource := source
-	childSource.Name = agentName(childBead.ID)
+	childSource.Name = agentName(childTask.ID)
 	hChild := adoptionHerdr(t, []Agent{childSource}, adoptionProcessInfo{
 		ShellPID: os.Getpid(),
 		Procs:    []adoptionProcess{{PID: nodeProc.Process.Pid, Argv: []string{"pi"}, Cwd: cwd}},
 	}, wts)
-	if err := rpcPrepare(cfg, hChild, childBead, childSource.PaneID); err == nil || !strings.Contains(err.Error(), "branch does not belong") {
-		t.Fatalf("child branch accepted for parent bead: %v", err)
+	if err := rpcPrepare(cfg, hChild, childTask, childSource.PaneID); err == nil || !strings.Contains(err.Error(), "branch does not belong") {
+		t.Fatalf("child branch accepted for parent task: %v", err)
 	}
 
 	badSessFile := filepath.Join(t.TempDir(), "20261214_unrelated.jsonl")
@@ -833,7 +833,7 @@ func TestRPCAdoptionConfiguredEnvDotBranchNodeTitleAndShiftSession(t *testing.T)
 		ShellPID: os.Getpid(),
 		Procs:    []adoptionProcess{{PID: nodeProc.Process.Pid, Argv: []string{"pi"}, Cwd: cwd}},
 	}, wts)
-	if err := rpcPrepare(cfg, hBadSess, b, source.PaneID); err == nil || !strings.Contains(err.Error(), "session id does not match bead") {
+	if err := rpcPrepare(cfg, hBadSess, b, source.PaneID); err == nil || !strings.Contains(err.Error(), "session id does not match task") {
 		t.Fatalf("unrelated session id accepted: %v", err)
 	}
 
@@ -898,7 +898,7 @@ func TestRPCAdoptionGuardMetadataMismatchRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := Bead{ID: "meta-1", Title: "Check", Status: StatusInProgress, Assignee: "pi"}
+	b := Task{ID: "meta-1", Title: "Check", Status: StatusInProgress, Assignee: "pi"}
 	sessionFile := filepath.Join(t.TempDir(), "20261214_meta-1.jsonl")
 	header, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": "meta-1", "cwd": cwd})
 	if err := os.WriteFile(sessionFile, append(header, '\n'), 0600); err != nil {
@@ -1028,7 +1028,7 @@ func TestRPCAdoptionGuardEnvUnsetEmptyLayerAndBinParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := Bead{ID: "grd-1", Title: "Check", Status: StatusInProgress, Assignee: "pi"}
+	b := Task{ID: "grd-1", Title: "Check", Status: StatusInProgress, Assignee: "pi"}
 	sessionFile := filepath.Join(t.TempDir(), "20261214_grd-1.jsonl")
 	header, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": "grd-1", "cwd": cwd})
 	if err := os.WriteFile(sessionFile, append(header, '\n'), 0600); err != nil {
@@ -1126,7 +1126,7 @@ func TestRPCAdoptionGuardEnvUnsetEmptyLayerAndBinParity(t *testing.T) {
 	_ = nodeProc.Process.Kill()
 	_ = nodeProc.Wait()
 	nodeProc.Process = nil
-	b2 := Bead{ID: "grd-2", Title: "Check layer", Status: StatusInProgress, Assignee: "pi"}
+	b2 := Task{ID: "grd-2", Title: "Check layer", Status: StatusInProgress, Assignee: "pi"}
 	wt2 := filepath.Join(t.TempDir(), "wt-guard2")
 	runRPCGit(t, repo, "worktree", "add", "-b", "tj/grd-2-check-layer", wt2, "main")
 	cwd2, _ := filepath.EvalSymlinks(wt2)
@@ -1171,7 +1171,7 @@ func TestRPCAdoptionSymlinkedGuardSessionPath(t *testing.T) {
 	if err := os.Symlink(realDir, linkDir); err != nil {
 		t.Fatal(err)
 	}
-	b := Bead{ID: "sym-1", Title: "Check", Status: StatusInProgress, Assignee: "pi"}
+	b := Task{ID: "sym-1", Title: "Check", Status: StatusInProgress, Assignee: "pi"}
 	realSess := filepath.Join(realDir, "20261214_sym-1.jsonl")
 	linkSess := filepath.Join(linkDir, "20261214_sym-1.jsonl")
 	otherSess := filepath.Join(realDir, "20261214_other.jsonl")
@@ -1215,7 +1215,7 @@ func TestRPCAdoptionSymlinkedGuardSessionPath(t *testing.T) {
 	nodeMatch.Process = nil
 
 	// 2. Different file fails closed.
-	b2 := Bead{ID: "sym-2", Title: "Check mismatch", Status: StatusInProgress, Assignee: "pi"}
+	b2 := Task{ID: "sym-2", Title: "Check mismatch", Status: StatusInProgress, Assignee: "pi"}
 	wt2 := filepath.Join(t.TempDir(), "wt-sym2")
 	runRPCGit(t, repo, "worktree", "add", "-b", "tj/sym-2-check-mismatch", wt2, "main")
 	cwd2, _ := filepath.EvalSymlinks(wt2)

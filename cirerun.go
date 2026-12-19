@@ -47,7 +47,7 @@ type CIRerunConfig struct {
 	// MaxReruns is the maximum number of automatic `gh run rerun --failed`
 	// calls per (pr, head_sha); 0 disables auto-rerun. Default: 2.
 	MaxReruns int `toml:"max_reruns"`
-	// MinLevel is the minimum bead autonomy level required before the ticker
+	// MinLevel is the minimum task autonomy level required before the ticker
 	// automatically reruns failed CI jobs. Default: 3.
 	MinLevel *int `toml:"min_level"`
 	// Patterns are regular expressions matched against failing job conclusions,
@@ -265,15 +265,15 @@ type ciFailureAnalysis struct {
 	NonFlakeReason string
 }
 
-// ciRerunEnv isolates all GitHub, Beads, autonomy, and guard dependencies so
+// ciRerunEnv isolates all GitHub, Tasks, autonomy, and guard dependencies so
 // CI flake detection and bounded rerun logic can be tested deterministically.
 type ciRerunEnv struct {
 	runDetail   func(repo, runID string) (RunDetail, error)
 	annotations func(repo string, jobID int64) ([]CheckAnnotation, error)
 	failedLog   func(repo, runID string, jobID int64) (string, error)
 	rerunFailed func(repo, runID string) error
-	canRunLevel func(b Bead) (bool, string)
-	enforce     func(b Bead, now time.Time) (prefix string, level int, class int, err error)
+	canRunLevel func(b Task) (bool, string)
+	enforce     func(b Task, now time.Time) (prefix string, level int, class int, err error)
 	note        func(id, text string) error
 	journal     func(journalRecord) error
 	held        func(id string) bool
@@ -281,9 +281,9 @@ type ciRerunEnv struct {
 	logf        func(format string, args ...any)
 }
 
-func (c Config) enforceCIRerun(b Bead, now time.Time) (string, int, int, error) {
+func (c Config) enforceCIRerun(b Task, now time.Time) (string, int, int, error) {
 	class := c.CIRerun.minLevel()
-	lvl, why := c.beadLevel(b, autonomyStopped())
+	lvl, why := c.taskLevel(b, autonomyStopped())
 	prefix, err := c.allow(b.ID, "ticker", "ci-rerun", class, lvl, why)
 	if err != nil {
 		return "", lvl, class, err
@@ -295,7 +295,7 @@ func (c Config) enforceCIRerun(b Bead, now time.Time) (string, int, int, error) 
 	if spent := budgetSpent(c.Autonomy.Budget, recs, b.ID, class, "ci-rerun"); spent != "" {
 		return "", lvl, class, fmt.Errorf("%w: %s", errNotAutonomous, spent)
 	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: "ci-rerun", Pass: true, Text: "by ticker"}); err != nil {
+	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Task: b.ID, Class: class, Action: "ci-rerun", Pass: true, Text: "by ticker"}); err != nil {
 		return "", lvl, class, err
 	}
 	return prefix, lvl, class, nil
@@ -307,9 +307,9 @@ func (t Ticker) liveCIRerunEnv() ciRerunEnv {
 		annotations: t.gh.CheckRunAnnotations,
 		failedLog:   t.gh.RunFailedLog,
 		rerunFailed: t.gh.RunRerunFailed,
-		canRunLevel: func(b Bead) (bool, string) {
+		canRunLevel: func(b Task) (bool, string) {
 			class := t.cfg.CIRerun.minLevel()
-			lvl, why := t.cfg.beadLevel(b, autonomyStopped())
+			lvl, why := t.cfg.taskLevel(b, autonomyStopped())
 			if lvl >= class {
 				return true, ""
 			}
@@ -319,7 +319,7 @@ func (t Ticker) liveCIRerunEnv() ciRerunEnv {
 			return false, fmt.Sprintf("ci-rerun (min_level %d) is above %s's level %d%s", class, b.ID, lvl, why)
 		},
 		enforce: t.cfg.enforceCIRerun,
-		note:    t.beads.Note,
+		note:    t.tasks.Note,
 		journal: appendJournal,
 		held: func(id string) bool {
 			_, ok := isJobHeld(id)
@@ -332,12 +332,12 @@ func (t Ticker) liveCIRerunEnv() ciRerunEnv {
 
 func ciRerunBlockReason(th Thread, env ciRerunEnv) string {
 	switch {
-	case th.Bead.Status == StatusNeedsMe:
-		return "bead is needs_me"
-	case env.held != nil && env.held(th.Bead.ID):
-		return "bead is on hold"
-	case env.headless != nil && env.headless(th.Bead.ID):
-		return "bead is headless-owned"
+	case th.Task.Status == StatusNeedsMe:
+		return "task is needs_me"
+	case env.held != nil && env.held(th.Task.ID):
+		return "task is on hold"
+	case env.headless != nil && env.headless(th.Task.ID):
+		return "task is headless-owned"
 	default:
 		return ""
 	}
@@ -552,7 +552,7 @@ func formatCIMatchEvidence(matches []ciJobMatch) string {
 
 func ciFailingEvent(th Thread, summary string, now time.Time) Event {
 	return Event{
-		Bead:    th.Bead.ID,
+		Task:    th.Task.ID,
 		Kind:    EventFailing,
 		Summary: summary,
 		At:      now,
@@ -586,7 +586,7 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	id := th.Bead.ID
+	id := th.Task.ID
 	if th.PR == nil || th.PR.State != "OPEN" || th.PR.HeadSHA == "" {
 		snap.CIRerun = nil
 		return ciRerunResult{}
@@ -649,7 +649,7 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 				_ = env.journal(journalRecord{
 					At:     now,
 					Kind:   journalCIRerun,
-					Bead:   id,
+					Task:   id,
 					Class:  class,
 					Action: "exhausted",
 					Pass:   false,
@@ -701,7 +701,7 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 				_ = env.journal(journalRecord{
 					At:     now,
 					Kind:   journalCIRerun,
-					Bead:   id,
+					Task:   id,
 					Class:  class,
 					Action: "timeout",
 					Pass:   false,
@@ -741,7 +741,7 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 	}
 
 	if env.canRunLevel != nil {
-		if ok, why := env.canRunLevel(th.Bead); !ok {
+		if ok, why := env.canRunLevel(th.Task); !ok {
 			logf("ci rerun %s: skipped PR #%d (%s)", id, th.PR.Number, why)
 			return surface(false)
 		}
@@ -775,14 +775,14 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 
 	autoPrefix := fmt.Sprintf("AUTO: [ticker L%d C%d]", class, class)
 	if env.enforce != nil {
-		prefix, _, enforcedClass, err := env.enforce(th.Bead, now)
+		prefix, _, enforcedClass, err := env.enforce(th.Task, now)
 		if err != nil {
 			logf("ci rerun %s: autonomy denied PR #%d: %v", id, th.PR.Number, err)
 			if env.journal != nil {
 				_ = env.journal(journalRecord{
 					At:     now,
 					Kind:   journalCIRerun,
-					Bead:   id,
+					Task:   id,
 					Class:  enforcedClass,
 					Action: "autonomy_denied",
 					Pass:   false,
@@ -824,8 +824,8 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 			}
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalAuto, Bead: id, Class: class, Action: "ci_rerun", Pass: true, Text: autoNote})
-			_ = env.journal(journalRecord{At: now, Kind: journalCIRerun, Bead: id, Class: class, Action: "rerun", Pass: true, Text: autoNote})
+			_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: class, Action: "ci_rerun", Pass: true, Text: autoNote})
+			_ = env.journal(journalRecord{At: now, Kind: journalCIRerun, Task: id, Class: class, Action: "rerun", Pass: true, Text: autoNote})
 		}
 		logf("ci rerun %s: %s", id, autoNote)
 	}
@@ -833,7 +833,7 @@ func runCIRerun(cfg Config, env ciRerunEnv, th Thread, prev Snapshot, first, ghR
 	if rerunErr != nil {
 		logf("ci rerun %s: %v", id, rerunErr)
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalCIRerun, Bead: id, Class: class, Action: "rerun_failed", Pass: false, Text: rerunErr.Error()})
+			_ = env.journal(journalRecord{At: now, Kind: journalCIRerun, Task: id, Class: class, Action: "rerun_failed", Pass: false, Text: rerunErr.Error()})
 		}
 		return surface(false)
 	}

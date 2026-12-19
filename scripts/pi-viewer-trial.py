@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only viewer trial: real pi, fictional saved history, isolated PTYs.
 
-No prompts/model calls, real Beads writes, Herdr connection or installation.
+No prompts/model calls, real task store writes, Herdr connection or installation.
 The only lifecycle actions create/terminate this script's scratch supervisor.
 Evidence stays in the printed private directory.
 """
@@ -41,12 +41,12 @@ for name in list(env):
     if name.startswith(('HERDR_', 'PI_SESSION_')) or name in ('QUARTERMASTER_EXEC_SOCKET', 'QUARTERMASTER_RPC_PARK_FILE', 'QUARTERMASTER_RPC_HANDOFF_FILE'):
         env.pop(name)
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           BEADS_DIR=str(root / 'fixture-beads'), HERDR_BIN_PATH=str(root / 'no-herdr'))
+           BEADS_DIR=str(root / 'fixture-tasks'), HERDR_BIN_PATH=str(root / 'no-herdr'))
 env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
 (config / 'config.toml').write_text(f'repo = {json.dumps(str(checkout))}\n')
-bead = dict(id='demo-view', title='Example viewer task', status='in_progress', priority=2,
+task = dict(id='demo-view', title='Example viewer task', status='in_progress', priority=2,
             notes='PR: https://example.test/pull/1', labels=[])
-(root / 'bead.json').write_text(json.dumps(bead))
+(root / 'bead.json').write_text(json.dumps(task))
 (root / 'bin' / 'bd').write_text(f'''#!/usr/bin/env python3
 import sys
 from pathlib import Path

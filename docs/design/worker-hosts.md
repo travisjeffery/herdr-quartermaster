@@ -13,7 +13,7 @@ next to the desktop (host `local`).
 The shape:
 
 - **One control plane, on `local`.** The coordinator, the ticker, the inbox,
-  GitHub polling, notifications and the Beads database stay where they are.
+  GitHub polling, notifications and the task database stay where they are.
   Nothing about the coordinator's job changes.
 - **Hosts are just places panes run.** Each host runs one long-lived **worker
   container** from a single image that carries the whole toolchain, with a
@@ -24,7 +24,7 @@ The shape:
   `worktree create`, `pane report-metadata` …). Quartermaster's `Herdr` client
   gains a machine selector; most of the ticker is unchanged apart from asking
   every host instead of one.
-- **Beads stays one database.** Workers everywhere read and write the
+- **The task store stays one database.** Workers everywhere read and write the
   desktop's database through a narrow, forced-command SSH proxy; there is no
   second copy and no sync loop. Once tasks live in the dedicated Postgres
   store, a host can instead reach it directly over the Tailnet with TLS 1.3
@@ -40,11 +40,11 @@ The shape:
 
 Goals:
 
-1. Dispatch a bead to any registered host; the coordinator, ticker, board,
+1. Dispatch a task to any registered host; the coordinator, ticker, board,
    context and sidebar treat remote threads exactly like local ones.
 2. Hosts carry no hand-installed tooling: a host is a container runtime, SSH,
    disk and credentials.
-3. Beads remains the only state and the single source of truth.
+3. The task store remains the only state and the single source of truth.
 4. Adding a host is a repeatable, idempotent bootstrap.
 5. Remote hosts hold the minimum credentials; privileged work stays on
    `local`.
@@ -70,15 +70,15 @@ Facts checked while writing this (2026-10-15):
 | Tooling | everything | `go` (linuxbrew), `claude`, `codex`, `gh`; **no** `herdr`, `bd`, `muse`, `dolt`, no `~/src`, no `~/.aws` |
 | VPN | Cloudflare WARP client | none |
 | Git signing | `gpg.format = ssh`, `commit.gpgsign = true` | key not configured |
-| Server → desktop SSH | — | fails (host key unknown); not needed by this design except the Beads proxy |
+| Server → desktop SSH | — | fails (host key unknown); not needed by this design except the `bd` proxy |
 
 Quartermaster internals that this design touches:
 
 - `Herdr` (`herdr.go`) shells out to `herdr` and can already be pinned to a
   socket (`Herdr.on`). Every call is `herdr <noun> <verb> …`, so adding
   `--machine <label>` in front is mechanical.
-- The ticker joins beads to agents **by name** (`agentName(beadID)`); names
-  are scoped per Herdr server, but bead ids are globally unique, so the join
+- The ticker joins tasks to agents **by name** (`agentName(taskID)`); names
+  are scoped per Herdr server, but task ids are globally unique, so the join
   stays valid across hosts as long as every host's agents are listed.
 - Local filesystem and git assumptions: `resolve` runs `git worktree remove`
   and `git branch -D` against `cfg.repoFor(b)`; `sweep` checks worktree
@@ -115,12 +115,12 @@ Herdr's remote model (from `herdr --skill`, 0.9.1):
  │   ├─ gh / Linear / verify       (local only)         │        └─────────────────────────┼──────────────────┘
  │   └─ inbox, state.json, notifications (local only)   │                                  │
  │                                                      │◀── ssh forced command: bd ───────┘
- │ Beads DB (embedded Dolt, BEADS_DIR) ── one copy ─────┤
+ │ Tasks DB (embedded Dolt, BEADS_DIR) ── one copy ─────┤
  └──────────────────────────────────────────────────────┘
 ```
 
 Control flows desktop → host over Herdr's machine forwarding. The only
-host → desktop flow is the Beads proxy, which is a forced command that can run
+host → desktop flow is the `bd` proxy, which is a forced command that can run
 `bd` and nothing else.
 
 ## 1. Host registry
@@ -169,7 +169,7 @@ worker: agent CLI ~0.5–1 GiB, `go test ./...` and gopls peaks of 2–3 GiB) an
 15 GiB holds two or three Go-heavy workers. All three knobs are overridable per
 host and globally.
 
-**Labels** are capabilities a bead or repo can require. Suggested starting
+**Labels** are capabilities a task or repo can require. Suggested starting
 set: `go-heavy` (enough RAM for full builds), `admin-ok` (may hold
 break-glass/admin credentials), `aws` (may use viewer/developer AWS
 credentials from the desktop's broker, §9.1), `kube`, `browser` (Chrome automation),
@@ -182,24 +182,24 @@ is not config: it lives in the ticker's `state.json` under `hosts`, and
 
 ## 2. Scheduling
 
-`quartermaster dispatch <bead> [--host <name>] [--agent …]`.
+`quartermaster dispatch <task> [--host <name>] [--agent …]`.
 
-Which host a bead is on is recorded **on the bead** as a label,
-`host:<name>`, set at dispatch. Beads stays the only state: `resume`, the
-board, `context` and a fresh coordinator all read the host from the bead, and
-a label survives restarts of everything else. (A local bead may carry
+Which host a task is on is recorded **on the task** as a label,
+`host:<name>`, set at dispatch. The task store stays the only state: `resume`, the
+board, `context` and a fresh coordinator all read the host from the task, and
+a label survives restarts of everything else. (A local task may carry
 `host:local` or no label.)
 
 Algorithm:
 
-1. **Sticky.** If the bead already has `host:<h>` (a resume or re-dispatch),
+1. **Sticky.** If the task already has `host:<h>` (a resume or re-dispatch),
    use `h`. Moving it takes `--host <other>` explicitly.
 2. **Explicit.** `--host <h>` picks `h`. Hard constraints (below) still apply;
    `--force` overrides them, never health.
 3. **Candidates** are hosts that are enabled, healthy, not draining, have the
-   bead's repo in `repos`, and carry every required label.
+   task's repo in `repos`, and carry every required label.
    Required labels come from:
-   - the bead's `needs:<label>` labels (`needs:admin-ok`, `needs:aws`);
+   - the task's `needs:<label>` labels (`needs:admin-ok`, `needs:aws`);
    - per-repo defaults: `[repo_needs] infra = ["aws"]`;
    - kind defaults: `muse` needs `muse` if not every image carries it.
 4. **Schedule mode.** In `manual` the only automatic candidate is `local`. In
@@ -214,11 +214,11 @@ Algorithm:
    relays it.
 
 Active workers per host are counted from that host's `herdr agent list`
-joined with active beads, the same join the ticker already does, so the count
+joined with active tasks, the same join the ticker already does, so the count
 is never a separate counter that can drift.
 
 The coordinator never has to know about hosts: it keeps running
-`quartermaster dispatch <bead>`. `quartermaster context` shows hosts and free
+`quartermaster dispatch <task>`. `quartermaster context` shows hosts and free
 slots so it can mention them, and the user can say "put this on server".
 
 ## 3. Herdr on the hosts
@@ -257,7 +257,7 @@ and an `Agent.Host` field filled by whoever listed it. Changes by caller:
 | `Notify` | coordinator's server | unchanged: always `local` |
 | `dispatch` | `WorktreeCreate` on local repo path | `onMachine(h).WorktreeCreate(hostRepoPath, …)` with `~/…` paths; `TabRename`, `Run(agentEnv)`, `AgentStart`, `Prompt` on the same client; duplicate-agent check scans **all** hosts |
 | outbox | `outbox/<agent>.md` | `outbox/<host>/<agent>.md`, delivered when that host's agent is ready |
-| `resume` | `claude --continue` in local worktree | same, on the bead's `host:` |
+| `resume` | `claude --continue` in local worktree | same, on the task's `host:` |
 | `resolve` | herdr worktree remove + local `git branch -D` | herdr remove via `--machine`; branch deletion via `ssh <host> podman exec qm-worker git -C … branch -D` (a `hostExec` helper); `merged()` keeps using `gh` from the local checkout (same GitHub repo) |
 | `sweep` | local `git status` per worktree | runs per host through `hostExec`; output grouped by host |
 | `verify` | local `git grep`, `git fetch` | unchanged: verify only needs the default branch, which `local` has |
@@ -286,11 +286,11 @@ behave the same through forwarding.
   host (through `hostExec`), so a host that sat idle doesn't cut worktrees from
   a stale base. (The stale-base problem has bitten local worktrees too; the
   brief's ancestor check applies unchanged.)
-- `resolve` and `sweep` act on the host the bead's label names.
+- `resolve` and `sweep` act on the host the task's label names.
 
-## 5. Beads: one database for every host
+## 5. Tasks: one database for every host
 
-Requirement: a worker anywhere must read and write the same beads as the
+Requirement: a worker anywhere must read and write the same tasks as the
 coordinator, with claims arbitrated in one place, and `bd prime`/`bd remember`
 must see the same memories.
 
@@ -569,7 +569,7 @@ state or credentials, an update is a container recreate, never a migration.
 Recommendation: **one container per host.** The threat this design is
 defending against is a worker damaging the *host* or its credentials, not
 workers attacking each other (they're the same user's agents on the same
-beads). Per-worker isolation can come later without changing the image, by
+tasks). Per-worker isolation can come later without changing the image, by
 having dispatch start the agent in a per-worker sub-container; nothing below
 depends on that choice.
 
@@ -594,7 +594,7 @@ Dotfile-managed config in those directories (settings, hooks, skills) comes
 from the image and is re-applied by the entrypoint on each start, so a stale
 volume can't pin old config; only the state subdirectories persist.
 
-Beads is **not** on any host volume: §5 applies unchanged inside the
+The task store is **not** on any host volume: §5 applies unchanged inside the
 container.
 
 ## 9. Credentials: runtime only, scoped per host
@@ -610,18 +610,18 @@ Injected at container start, from a per-host directory on the host
 | GitHub (`gh`, git push) | yes: fine-grained token, repos in the host's `repos`, contents + PRs + actions read | user's normal `gh` login | `GH_TOKEN` file; 90-day expiry; renewing = replace the file and restart the container |
 | Git commit signing | **per-host SSH signing key**, registered on GitHub as a signing key named for the host | existing key | key file mounted; revoke one host by removing its key on GitHub |
 | Agent CLI logins (Claude, Codex, Muse OAuth) | per host, stored in `qm-agents` | existing | logged in once per host interactively (`podman exec -it qm-worker claude /login`, `codex login --device-auth`); persist on the volume; revoke from each vendor's sessions page |
-| Beads proxy key | yes, can only run `bd` (§5) | n/a | key file; remove the `authorized_keys` line to revoke |
+| `bd` proxy key | yes, can only run `bd` (§5) | n/a | key file; remove the `authorized_keys` line to revoke |
 | Postgres client certificate (`store_access = "tailnet-mtls"` only) | yes: CN `qm-host-<name>`, maps to `qm_worker` only, over the Tailnet with TLS 1.3 (§5.1) | n/a (Unix socket) | `store tls issue` bundle, or `--csr` so the key is made on the host; `store tls revoke --host <name>` (CRL + mapping + live sessions) |
 | Linear / Slack / other MCP | claude.ai-hosted connectors follow the Claude login; anything needing a local token: none on remote by default | as today | add per need, as a mounted file |
 | AWS | only on hosts labelled `aws`: short-lived viewer/developer credentials from the desktop's broker (§9.1); no AWS secrets stored on the host | SSO profiles, admin break-glass | admin is never brokered; revoke a host by removing its broker key |
 | Kubernetes | only on hosts labelled `aws` *and* with network reach to the cluster API: kubeconfigs that call `aws eks get-token` with the brokered profile | as today | follows the AWS broker; no static kube credentials on any host |
-| Personal accounts (e.g. the Beads S3 sync remote) | never | as today | — |
+| Personal accounts (e.g. the `bd` S3 sync remote) | never | as today | — |
 
 Per-host scoping falls out of labels: work that needs `admin-ok`, `aws` or
 `kube` only schedules where those credentials exist. `admin-ok` is `local`
 only; `aws` is `local` plus remote hosts given a broker key. A compromised
 remote host can push branches to the configured repos, open PRs (which still
-need review), spend agent subscription quota, read/write beads and, if
+need review), spend agent subscription quota, read/write tasks and, if
 labelled `aws`, act as the viewer/developer roles for at most an hour after
 its key is revoked — never admin.
 
@@ -632,7 +632,7 @@ keys to every worker).
 
 Remote workers that need AWS get it from the desktop, which already holds an
 SSO session, instead of holding AWS credentials of their own. Same pattern as
-the Beads proxy (§5): a forced-command SSH key per host.
+the `bd` proxy (§5): a forced-command SSH key per host.
 
 ```
  worker (server)                                   desktop (local)
@@ -679,7 +679,7 @@ the Beads proxy (§5): a forced-command SSH key per host.
   durations to see which path applies.
 - **Every request is logged** on the desktop, granted or denied, as a JSON
   line in `~/.local/state/quartermaster/aws-broker.log`: time, host, profile,
-  bead and actor (as the worker sent them), access key id (never the secret),
+  task and actor (as the worker sent them), access key id (never the secret),
   expiry, and the outcome or denial reason. A denial is also an inbox event,
   so the coordinator sees it.
 - **Fails closed.** If the desktop's SSO session has expired, the broker
@@ -691,11 +691,11 @@ the Beads proxy (§5): a forced-command SSH key per host.
 **Host side.**
 
 - Only hosts labelled `aws` get a broker key (`/run/qm-secrets/aws-broker-key`,
-  separate from the Beads key so each can be revoked alone). With the key
+  separate from the `bd` proxy key so each can be revoked alone). With the key
   present, the entrypoint writes `~/.aws/config` with one profile per allowed
   name, each `credential_process = qm-aws-creds <name>`. With no key, there is
   no AWS config at all.
-- `qm-aws-creds` passes the bead (`QM_BEAD`, which dispatch exports into the
+- `qm-aws-creds` passes the task (`QM_BEAD`, which dispatch exports into the
   pane alongside `BEADS_ACTOR`) and prints the broker's `credential_process`
   JSON. The AWS CLI and SDKs cache it until it expires and then ask again.
 - If the desktop is unreachable it exits non-zero with
@@ -757,7 +757,7 @@ Upside versus "install everything on the host":
   same sandbox.
 
 Residual risks to accept knowingly: the bd proxy gives full read/write on all
-beads (the same as any worker today); a worker with the rootless Podman socket
+tasks (the same as any worker today); a worker with the rootless Podman socket
 can act as the host user; the GitHub token lets a worker push to every repo
 in its scope.
 
@@ -770,7 +770,7 @@ Two kinds of check, both run by the ticker on `local`:
   threads don't flap to `agent_gone`), and after 3 consecutive failures writes
   one `host_down` inbox event and a notification. Recovery writes `host_up`.
 - **Readiness probe, every 5 minutes** (`hostExec`): `MemAvailable`, load,
-  free disk on the volumes, `bd show <a known bead>` through the proxy (Beads
+  free disk on the volumes, `bd show <a known task>` through the proxy (Tasks
   reachable), `gh auth status`, container image digest. Results go to
   `state.json` `hosts.<name>` and feed scheduling (§2). A failed sub-check
   makes the host not schedulable and shows why (`server: bd proxy failing`).
@@ -840,7 +840,7 @@ Not now: only after `server` works end to end. Then, as its own phase:
   DB; the ticker sees them on its next tick as today.
 - **needs_me / RUN:** unchanged; the user answers in the coordinator, which
   relays with `herdr --machine server agent prompt <name> …` (the coordinator
-  guide gains "use `quartermaster prompt <bead> <text>`", a wrapper that
+  guide gains "use `quartermaster prompt <task> <text>`", a wrapper that
   routes by host, so it never has to know the machine).
 - **Focus** (`↵` on the board, focus-clipboard) → Herdr's TUI focuses a
   remote pane through the machine profile (`agent focus` forwarded; to verify
@@ -853,10 +853,10 @@ Not now: only after `server` works end to end. Then, as its own phase:
 
 | Failure | Effect | Handling |
 |---|---|---|
-| Host down / unreachable | Its workers stop; their state in Beads is intact; worktrees and sessions are on the host's volumes | `host_down` event; threads show `host unreachable`; when it returns, `resume --host`. To move a thread: `dispatch <bead> --host local` re-creates the worktree from the pushed branch (`WorktreeOpen` path), label updated |
+| Host down / unreachable | Its workers stop; their state in the task store is intact; worktrees and sessions are on the host's volumes | `host_down` event; threads show `host unreachable`; when it returns, `resume --host`. To move a thread: `dispatch <task> --host local` re-creates the worktree from the pushed branch (`WorktreeOpen` path), label updated |
 | Network blip | Ticker misses ticks for that host | Kept snapshot; no `agent_gone`; Herdr forwarding may have applied a mutation that "failed": dispatch re-lists before retrying |
 | Desktop asleep / off | Remote workers lose `bd` and the coordinator; they keep coding; `bd` calls fail | The brief tells workers to retry a failed `bd note` rather than proceed silently; a later improvement is a small local queue in the shim that replays notes. Practical mitigation: don't suspend the desktop while remote workers run (an inhibitor held by the ticker while any remote worker is active) |
-| Beads proxy key revoked/misconfigured | `bd` fails on that host | Readiness probe marks the host unschedulable before more work lands there |
+| `bd` proxy key revoked/misconfigured | `bd` fails on that host | Readiness probe marks the host unschedulable before more work lands there |
 | Store certificate revoked or expired | That host's direct store connections are refused; others are unaffected | `store tls status` lists it; reissue with `store tls issue`, or fall back to `store_access = "bd-proxy"` |
 | Store CRL expired | The store refuses every client certificate (fails closed); local workers are unaffected | `store tls refresh-crl`; `store doctor` warns 30 days ahead |
 | Tailnet down when the store starts | PostgreSQL cannot bind its Tailnet address and exits; systemd retries for about 15 s | Start tailscaled before the user session (or allow non-local binds with `net.ipv4.ip_nonlocal_bind`); `store tls disable` returns the store to local-only |
@@ -868,7 +868,7 @@ Not now: only after `server` works end to end. Then, as its own phase:
 
 - The coordinator, ticker, inbox, notifications, GitHub/Linear polling,
   verify.
-- The Beads DB and its S3 sync.
+- The task database and its S3 sync.
 - Work labelled `admin-ok` (admin and break-glass AWS are never brokered),
   `browser`, and anything needing WARP; `aws`/`kube` work on hosts without a
   broker key.
@@ -891,7 +891,7 @@ re-running converges. Steps that need the user stop with the exact command
 | 3 | Host directories | `~/.config/qm-worker/{secrets,volumes}` exist, 0700 | `mkdir -p`, `chmod` | auto |
 | 4 | Registry access | `podman pull <image>` | `podman login ghcr.io` with a per-host read-only (`read:packages`) token, runtime only | **you** (create token) |
 | 5 | Secrets present | files exist | print what to create | **you**: GitHub fine-grained token; generate the signing key (`ssh-keygen` on the host) and add it to GitHub as a signing key |
-| 6 | Beads proxy | `bd` via shim answers `bd show <id>` | generate `qm-beads` key on host, append forced-command line to `local`'s `authorized_keys`, pin `local`'s host key | auto (it edits `local`'s `authorized_keys`: you confirm once) |
+| 6 | `bd` proxy | `bd` via shim answers `bd show <id>` | generate `qm-beads` key on host, append forced-command line to `local`'s `authorized_keys`, pin `local`'s host key | auto (it edits `local`'s `authorized_keys`: you confirm once) |
 | 6a | Direct store access (hosts with `store_access = "tailnet-mtls"` only) | `quartermaster store tls check` on the host connects as `qm_worker` over TLS 1.3 | `store tls enable` once on `local`; `store tls issue --host <name>` (or `--csr`), copy the bundle into the host's secrets directory | auto (you confirm the store restart once) |
 | 7 | Container | `systemctl --user is-active qm-worker`, image digest matches | write the Quadlet unit (§6), `systemctl --user daemon-reload && systemctl --user start qm-worker` | auto |
 | 8 | Herdr wrapper on host + machine profile on `local` | `herdr --machine <name> agent list` | install wrapper; `herdr machine add --label <name> <ssh>` | auto (Herdr prompts if a server is incompatible: answer no) |
@@ -899,7 +899,7 @@ re-running converges. Steps that need the user stop with the exact command
 | 10 | Agent logins | `claude`/`codex` auth status | print `podman exec -it qm-worker claude /login` etc. | **you** (OAuth, once per host) |
 | 10a | AWS broker (hosts labelled `aws` only) | `qm-aws-creds viewer` returns credentials; `aws sts get-caller-identity --profile viewer` shows the viewer role | generate `aws-broker` key on host; append `command="quartermaster aws-broker --host <name>",restrict` line to `local`'s `authorized_keys`; add the host to `[aws_broker.hosts]` | auto (you confirm the `authorized_keys` line once) |
 | 11 | Toolchains warm | `mise install` for each repo; `go mod download` | run them | auto |
-| 12 | Smoke | dispatch a no-op bead with `--host <name>`, check it notes and closes | — | auto |
+| 12 | Smoke | dispatch a no-op task with `--host <name>`, check it notes and closes | — | auto |
 
 `server.local` today needs, from you: steps 2 (install Podman, subuid/subgid,
 disable the rootful Docker units; linger is already on), 4, 5 and 10. Everything else is the
@@ -914,7 +914,7 @@ stack.
 |---|---|---|---|
 | 0. Spike | Hand-run Herdr 0.9.1 machine forwarding against a container on `server`: agent list/start/prompt/read/rename/focus, worktree create with `~/` paths, report-metadata + agent-view ordering, wrapper vs socket | 0.5 | `herdr machine add` approval |
 | 1. Image | Manifest, Dockerfile, CI build/push to GHCR, smoke job, secret scan | 1.5–2 | GHCR package visibility |
-| 2. Beads proxy | `quartermaster bd-proxy` (allowlist, actor), shim, tests | 0.5–1 | approve the `authorized_keys` line |
+| 2. `bd` proxy | `quartermaster bd-proxy` (allowlist, actor), shim, tests | 0.5–1 | approve the `authorized_keys` line |
 | 3. Host-aware Herdr + registry | `Herdr.onMachine`, `Agent.Host`, config `hosts`, `hostExec`, `dispatch --host`, `host:` label, outbox per host | 1.5 | — |
 | 4. Ticker/resume/resolve/sweep fan-out | parallel listing, stale snapshots, unreachable handling, per-host resolve/sweep/resume | 1.5–2 | — |
 | 5. Scheduler, health, drain, views | `schedule = auto`, probes, `host list/drain/undrain/update`, board/context host views | 1.5 | — |
@@ -930,7 +930,7 @@ Total for phases 0–7: about **9–11.5 agent-days**.
 Made 2026-10-15; each took the recommended option except 2 and 4, revised
 the same day.
 
-1. **Beads transport**: a forced-command SSH proxy to the desktop (§5,
+1. **`bd` transport**: a forced-command SSH proxy to the desktop (§5,
    option A). A Dolt sql-server stays the fallback if latency or lock
    contention shows up.
 2. **Container runtime on remote hosts**: rootless Podman with

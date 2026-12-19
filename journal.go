@@ -19,7 +19,7 @@ import (
 )
 
 // The journal is the dial's audit trail (docs/design/autonomy-dial.md,
-// "Auditing"): bead notes can be edited by the agents being audited and carry
+// "Auditing"): task notes can be edited by the agents being audited and carry
 // no time, so every AUTO: step the ticker sees, every prompt answer, level
 // change, lease expiry, breaker trip and check is appended to journal.jsonl in
 // the state dir with its own timestamp. An agent on this machine can still
@@ -31,7 +31,7 @@ const (
 	journalLease   = "lease"
 	journalBreaker = "breaker"
 	journalCheck   = "check"
-	// journalVerify is a verifier verdict on closing a bead (accept.go).
+	// journalVerify is a verifier verdict on closing a task (accept.go).
 	journalVerify = "verify"
 	// journalVerifyUnverifiable and journalVerifyInfra are verifier runs that
 	// reached no verdict on the evidence: every non-passing criterion was
@@ -76,7 +76,7 @@ const (
 type journalRecord struct {
 	At   time.Time `json:"at"`
 	Kind string    `json:"kind"`
-	Bead string    `json:"bead,omitempty"`
+	Task string    `json:"bead,omitempty"` // compat: phase B (#434)
 	// Class is an AUTO step's or a check's class, -1 when its note has none.
 	Class  int    `json:"class"`
 	Action string `json:"action,omitempty"`
@@ -186,14 +186,14 @@ func autoWhat(note string) string {
 	return strings.TrimSpace(s)
 }
 
-// autoStep is one AUTO: note and its bead.
+// autoStep is one AUTO: note and its task.
 type autoStep struct {
-	Bead, Note string
+	Task, Note string
 }
 
 // autoLines groups steps by class, highest first: 7 and up (and notes with no
 // class, whose impact is unknown) each with its evidence, 4–6 one line each
-// without it, 3 and below as a count per bead.
+// without it, 3 and below as a count per task.
 func autoLines(steps []autoStep) []string {
 	byClass := func(s autoStep) int {
 		if c := autoClass(s.Note); c >= 0 {
@@ -203,7 +203,7 @@ func autoLines(steps []autoStep) []string {
 	}
 	sorted := slices.Clone(steps)
 	slices.SortStableFunc(sorted, func(a, b autoStep) int { return byClass(b) - byClass(a) })
-	var out, beads []string
+	var out, tasks []string
 	low := map[string]int{}
 	for _, s := range sorted {
 		// An attested close is its own kind at any class, so the operator can
@@ -218,17 +218,17 @@ func autoLines(steps []autoStep) []string {
 			if c <= 9 {
 				label = "C" + strconv.Itoa(c)
 			}
-			out = append(out, fmt.Sprintf("%s %s: %s", s.Bead, label, oneLine(autoTag.ReplaceAllString(s.Note, "AUTO: "))))
+			out = append(out, fmt.Sprintf("%s %s: %s", s.Task, label, oneLine(autoTag.ReplaceAllString(s.Note, "AUTO: "))))
 		case c >= 4:
-			out = append(out, fmt.Sprintf("%s C%d: %s", s.Bead, c, autoWhat(s.Note)))
+			out = append(out, fmt.Sprintf("%s C%d: %s", s.Task, c, autoWhat(s.Note)))
 		default:
-			if low[s.Bead] == 0 {
-				beads = append(beads, s.Bead)
+			if low[s.Task] == 0 {
+				tasks = append(tasks, s.Task)
 			}
-			low[s.Bead]++
+			low[s.Task]++
 		}
 	}
-	for _, b := range beads {
+	for _, b := range tasks {
 		out = append(out, fmt.Sprintf("%s: %d step(s) at class 3 or below", b, low[b]))
 	}
 	return out
@@ -243,17 +243,17 @@ func topClass(steps []autoStep) int {
 	return top
 }
 
-// BudgetConfig is [autonomy.budget]: how many steps a bead may take without the operator
+// BudgetConfig is [autonomy.budget]: how many steps a task may take without the operator
 // per rolling hour. 0 is no limit.
 type BudgetConfig struct {
-	Steps      int `toml:"steps"`      // AUTO steps of any class, per bead
-	Applies    int `toml:"applies"`    // class 6 and up, per bead
+	Steps      int `toml:"steps"`      // AUTO steps of any class, per task
+	Applies    int `toml:"applies"`    // class 6 and up, per task
 	Dispatches int `toml:"dispatches"` // coordinator dispatches, global
 }
 
 const budgetWindow = time.Hour
 
-// budgetSpent is why a class step on bead id (action, if any) would go over
+// budgetSpent is why a class step on task id (action, if any) would go over
 // budget, "" if it wouldn't. recs is the journal over the last budgetWindow.
 // Dispatches are counted by their passed checks, since the coordinator checks
 // before every dispatch it makes without the operator.
@@ -261,7 +261,7 @@ func budgetSpent(b BudgetConfig, recs []journalRecord, id string, class int, act
 	var steps, applies, dispatches int
 	for _, r := range recs {
 		switch {
-		case r.Kind == journalAuto && r.Bead == id:
+		case r.Kind == journalAuto && r.Task == id:
 			steps++
 			if r.Class >= 6 {
 				applies++
@@ -281,7 +281,7 @@ func budgetSpent(b BudgetConfig, recs []journalRecord, id string, class int, act
 	return ""
 }
 
-// The circuit breaker caps a bead at breakerCap when it loops: breakerRun
+// The circuit breaker caps a task at breakerCap when it loops: breakerRun
 // consecutive failed checks of the same (action, class) step (or
 // breakerTotalRun consecutive failed checks across any actions) within
 // budgetWindow, or the same non-inbox-runner AUTO: step breakerRun times
@@ -297,7 +297,7 @@ type autonomyBreaker struct {
 	Reason string    `json:"reason"`
 }
 
-// failedRun says whether bead id's recent failed checks look like a loop:
+// failedRun says whether task id's recent failed checks look like a loop:
 // breakerRun (3) consecutive failures of the same (action, class) step, or
 // breakerTotalRun (6) consecutive failed checks overall regardless of action.
 // Checking 2-3 distinct candidate actions while classifying a step does not
@@ -309,7 +309,7 @@ func failedRun(recs []journalRecord, id string) bool {
 	lastClass := -1
 	sameBroken := false
 	for _, r := range slices.Backward(recs) {
-		if r.Kind != journalCheck || r.Bead != id {
+		if r.Kind != journalCheck || r.Task != id {
 			continue
 		}
 		if r.Pass {
@@ -355,8 +355,8 @@ func repeatedRun(notes []string) bool {
 	return true
 }
 
-// tripBreaker caps bead id at breakerCap, journals it and raises an inbox
-// item. A bead already tripped stays as it was.
+// tripBreaker caps task id at breakerCap, journals it and raises an inbox
+// item. A task already tripped stays as it was.
 func tripBreaker(id, reason string, now time.Time) error {
 	s, err := loadAutonomy()
 	if err != nil {
@@ -374,25 +374,25 @@ func tripBreaker(id, reason string, now time.Time) error {
 	}
 	summary := fmt.Sprintf("circuit breaker: %s capped at level %d (%s); `quartermaster autonomy level N %s` restores it", id, breakerCap, reason, id)
 	return errors.Join(
-		appendJournal(journalRecord{At: now, Kind: journalBreaker, Bead: id, Class: -1, Text: reason}),
-		writeEvent(Event{Bead: id, Kind: EventBreaker, Summary: summary, At: now}),
+		appendJournal(journalRecord{At: now, Kind: journalBreaker, Task: id, Class: -1, Text: reason}),
+		writeEvent(Event{Task: id, Kind: EventBreaker, Summary: summary, At: now}),
 	)
 }
 
-// journalAuto journals the AUTO: notes th's bead gained since prev, notifies
+// journalAuto journals the AUTO: notes th's task gained since prev, notifies
 // the operator of class 7 and up without blocking, and trips the breaker on a repeated
-// step. A bead seen for the first time only sets the count, so a restart or
-// a long-running bead doesn't land its old notes in the last hour.
+// step. A task seen for the first time only sets the count, so a restart or
+// a long-running task doesn't land its old notes in the last hour.
 func (t Ticker) journalAuto(th Thread, prev Snapshot, seen bool, snap *Snapshot, now time.Time) {
-	notes := autoNotes(th.Bead.Notes)
+	notes := autoNotes(th.Task.Notes)
 	snap.Auto = len(notes)
 	if !seen || prev.Auto >= len(notes) {
 		return
 	}
-	id := th.Bead.ID
+	id := th.Task.ID
 	for _, n := range notes[prev.Auto:] {
 		c := autoClass(n)
-		if err := appendJournal(journalRecord{At: now, Kind: journalAuto, Bead: id, Class: c, Text: n}); err != nil {
+		if err := appendJournal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: c, Text: n}); err != nil {
 			t.log.Printf("journal: %v", err)
 		}
 		if c >= 7 {
@@ -403,7 +403,7 @@ func (t Ticker) journalAuto(th Thread, prev Snapshot, seen bool, snap *Snapshot,
 		return
 	}
 	stopped := autonomyStopped()
-	if lvl, _ := t.cfg.beadLevel(th.Bead, stopped); lvl > breakerCap || (!t.cfg.autonomyDisabled(stopped) && t.cfg.hasScheduleAllowActions(th.Bead)) {
+	if lvl, _ := t.cfg.taskLevel(th.Task, stopped); lvl > breakerCap || (!t.cfg.autonomyDisabled(stopped) && t.cfg.hasScheduleAllowActions(th.Task)) {
 		if err := tripBreaker(id, fmt.Sprintf("the same step %d times running: %s", breakerRun, shortTitle(autoWhat(notes[len(notes)-1]), 60)), now); err != nil {
 			t.log.Printf("breaker %s: %v", id, err)
 		}

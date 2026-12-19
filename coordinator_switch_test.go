@@ -50,7 +50,7 @@ func (f *coordinatorSwitchFake) env() coordinatorCLIEnv {
 			if f.handoffErr != nil {
 				return CoordinatorHandoffResult{}, f.handoffErr
 			}
-			return CoordinatorHandoffResult{Bead: "handoff-1"}, nil
+			return CoordinatorHandoffResult{Task: "handoff-1"}, nil
 		},
 		getenv: func(k string) string {
 			if k == layerEnv {

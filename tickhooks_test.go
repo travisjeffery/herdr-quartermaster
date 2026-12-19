@@ -158,7 +158,7 @@ func TestTickHooksNoop(t *testing.T) {
 	// ticker's own notify event for task-two — zero hook-originated events.
 	if evs, err := pollEventLog(EventPollRequest{Since: 0, Limit: 50}); err != nil {
 		t.Fatalf("pollEventLog: %v", err)
-	} else if len(evs.Events) != 1 || evs.Events[0].Kind != "notify.needs_me" || evs.Events[0].Subject.Bead != "task-two" {
+	} else if len(evs.Events) != 1 || evs.Events[0].Kind != "notify.needs_me" || evs.Events[0].Subject.Task != "task-two" {
 		t.Fatalf("no-hook event log = %+v, want single notify.needs_me for task-two", evs.Events)
 	}
 }
@@ -190,7 +190,7 @@ func TestTickHooksRunOncePerPass(t *testing.T) {
 		t.Fatalf("hook runs = %q, want each once per pass in order", order)
 	}
 	p := seen[0]
-	if !p.Now.Equal(tickNoopNow) || len(p.Threads) != 1 || p.Threads[0].Bead.ID != "task-one" || len(p.AllBeads) != 1 {
+	if !p.Now.Equal(tickNoopNow) || len(p.Threads) != 1 || p.Threads[0].Task.ID != "task-one" || len(p.AllTasks) != 1 {
 		t.Fatalf("pass = %+v", p)
 	}
 	if names := registeredTickHooks(); len(names) != 2 || names[0].Name != "qmp-test.first" {
@@ -198,7 +198,7 @@ func TestTickHooksRunOncePerPass(t *testing.T) {
 	}
 }
 
-// A pass that could not read beads runs no hook.
+// A pass that could not read tasks runs no hook.
 func TestTickHooksSkipFailedPass(t *testing.T) {
 	withNoTickHooks(t)
 	ran := 0
@@ -223,7 +223,7 @@ func TestTickHooksIsolated(t *testing.T) {
 	registerTickHook(tickHook{Name: "qmp-test.fails", Run: func(Ticker, tickPass) error { return errors.New("store unreadable") }})
 	registerTickHook(tickHook{Name: "qmp-test.panics", Run: func(_ Ticker, p tickPass) error {
 		p.Agents["intruder"] = Agent{Name: "intruder"}
-		p.Threads[0].Bead.ID = "rewritten"
+		p.Threads[0].Task.ID = "rewritten"
 		panic("nil record")
 	}})
 	registerTickHook(tickHook{Name: "qmp-test.after", Run: func(_ Ticker, p tickPass) error {
@@ -232,16 +232,16 @@ func TestTickHooksIsolated(t *testing.T) {
 	}})
 	var logBuf bytes.Buffer
 	tk := Ticker{log: log.New(&logBuf, "", 0)}
-	threads := []Thread{{Bead: Bead{ID: "task-one"}}}
+	threads := []Thread{{Task: Task{ID: "task-one"}}}
 	agents := map[string]Agent{"task-one": {Name: "task-one"}}
 	tk.runTickHooks(tickPass{Now: tickNoopNow, Threads: threads, Agents: agents})
 	if len(later) != 1 {
 		t.Fatalf("the hook after a failing one ran %d times", len(later))
 	}
-	if _, ok := later[0].Agents["intruder"]; ok || later[0].Threads[0].Bead.ID != "task-one" {
+	if _, ok := later[0].Agents["intruder"]; ok || later[0].Threads[0].Task.ID != "task-one" {
 		t.Fatalf("a hook's changes reached the next hook: %+v", later[0])
 	}
-	if _, ok := agents["intruder"]; ok || threads[0].Bead.ID != "task-one" {
+	if _, ok := agents["intruder"]; ok || threads[0].Task.ID != "task-one" {
 		t.Fatal("a hook's changes reached the pass")
 	}
 	got := logBuf.String()

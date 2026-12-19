@@ -242,7 +242,7 @@ func TestFindStalledDelegations(t *testing.T) {
 
 func runningDelegation(t *testing.T, goal string, at time.Time) Delegation {
 	t.Helper()
-	d, err := CreateDelegation(DelegationRequest{Goal: goal, Bead: "b-1", CreatedBy: "desk"}, at)
+	d, err := CreateDelegation(DelegationRequest{Goal: goal, Task: "b-1", CreatedBy: "desk"}, at)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestFlipStalledDelegationsParksAndToastsOnce(t *testing.T) {
 	delegationStateDir(t)
 	start := healthNow.Add(-time.Hour)
 	stalled := runningDelegation(t, "ship the release", start)
-	errored := runningDelegation(t, "close the old beads", start)
+	errored := runningDelegation(t, "close the old tasks", start)
 	if err := saveCoordinatorExecReceipt(coordinatorExecReceipt{
 		DelegationID: errored.ID, State: execReceiptPending,
 		Error: "no credentials for anthropic", Refusals: 1, QueuedAt: start,
@@ -404,7 +404,7 @@ func TestDeskHealthRowOnlyWhenBad(t *testing.T) {
 }
 
 func TestBoardHealthStripAndActions(t *testing.T) {
-	f := &fakeBoard{beads: []Bead{{ID: "bk-1", Title: "A bead", Status: StatusInProgress, Priority: 2, UpdatedAt: t0}}}
+	f := &fakeBoard{tasks: []Task{{ID: "bk-1", Title: "A task", Status: StatusInProgress, Priority: 2, UpdatedAt: t0}}}
 	env := f.env()
 	restarts := 0
 	env.restartLayer2 = func() (string, error) {
@@ -423,13 +423,13 @@ func TestBoardHealthStripAndActions(t *testing.T) {
 			Model: "provider/model-x", LastError: "pi exited on its own", Bad: true,
 		},
 		Stalled: []stalledDelegation{{
-			Delegation: Delegation{ID: "dlg-example", Bead: "bk-1", State: DelegationParked},
+			Delegation: Delegation{ID: "dlg-example", Task: "bk-1", State: DelegationParked},
 			Reason:     "stalled: no progress for 9m", Flipped: true,
 		}},
 		Router: routerHealth{Applicable: true, Stale: true, Warnings: []string{"claude quota stale"}},
 		Leases: []LeaseClock{makeLeaseClock("", autonomyLease{Level: 8, Until: t0.Add(90 * time.Minute)}, t0)},
 	}
-	m := newBoard(Config{}, env, boardData{Beads: f.beads, BeadsAt: t0, Health: health}, func() time.Time { return t0 })
+	m := newBoard(Config{}, env, boardData{Tasks: f.tasks, TasksAt: t0, Health: health}, func() time.Time { return t0 })
 
 	lines := screenLines(renderBoard(m, 150, 30))
 	screen := strings.Join(lines, "\n")
@@ -481,7 +481,7 @@ func TestBoardHealthStripAndActions(t *testing.T) {
 	}
 
 	// Direct mode: no strip, and H says why instead of opening an ask.
-	direct := newBoard(Config{}, f.env(), boardData{Beads: f.beads, BeadsAt: t0}, func() time.Time { return t0 })
+	direct := newBoard(Config{}, f.env(), boardData{Tasks: f.tasks, TasksAt: t0}, func() time.Time { return t0 })
 	if screen := strings.Join(screenLines(renderBoard(direct, 150, 30)), "\n"); strings.Contains(screen, "Layer 2") {
 		t.Fatalf("direct-mode board rendered a strip:\n%s", screen)
 	}

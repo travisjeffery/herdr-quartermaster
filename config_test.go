@@ -1323,7 +1323,7 @@ authority_witness_dir = "~/qm-witness"
 			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"mysql\"\n",
 			want: "retired",
 		},
-		"retired beads backend": {
+		"retired tasks backend": {
 			toml: "repo = \"/tmp/repo\"\n[store]\nbackend = \"beads\"\n",
 			want: "retired",
 		},
@@ -1422,7 +1422,7 @@ service-api = "Api_Svc"
 		}
 
 		// Routing invariance: repoName and repoFor inspect only repo:<key>, never task ID prefix.
-		bAliased := Bead{ID: "qm-abc123", Labels: []string{"repo:herdr-quartermaster"}}
+		bAliased := Task{ID: "qm-abc123", Labels: []string{"repo:herdr-quartermaster"}}
 		if name, ok := cfg.repoName(bAliased); !ok || name != "herdr-quartermaster" {
 			t.Fatalf("repoName(aliased) = (%q, %v)", name, ok)
 		}
@@ -1430,7 +1430,7 @@ service-api = "Api_Svc"
 			t.Fatalf("repoFor(aliased) = %q, want /tmp/herdr-quartermaster", got)
 		}
 		// A task whose ID happens to start with an alias prefix but has no repo: label routes to primary repo.
-		bNoLabel := Bead{ID: "qm-xyz999"}
+		bNoLabel := Task{ID: "qm-xyz999"}
 		if name, ok := cfg.repoName(bNoLabel); !ok || name != "" {
 			t.Fatalf("repoName(no label) = (%q, %v), want (\"\", true)", name, ok)
 		}

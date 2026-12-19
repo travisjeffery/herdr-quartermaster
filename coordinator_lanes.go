@@ -183,10 +183,10 @@ const untaskedLanePrefix = "delegation:"
 // laneKey is the lane a queued delegation waits for: its task, or, with
 // UntaskedLanes, one of its own. "" sends it to the main pi.
 func (s *coordinatorExec) laneKey(d Delegation) string {
-	if d.Bead == "" && s.lanesOn() && s.opts.UntaskedLanes {
+	if d.Task == "" && s.lanesOn() && s.opts.UntaskedLanes {
 		return untaskedLanePrefix + d.ID
 	}
-	return d.Bead
+	return d.Task
 }
 
 // mainQueueIndexLocked is the index of the first queued delegation the main
@@ -379,7 +379,7 @@ func (s *coordinatorExec) startLane(l *execLane) bool {
 		return abandon("task coordinator for "+l.task+": record lease", err)
 	}
 	text := coordinatorExecWakeupPrompt(coordinatorExecLanePrompt(d), prefs, time.Now())
-	if d.Bead == "" {
+	if d.Task == "" {
 		text = coordinatorExecWakeupPrompt(coordinatorExecUntaskedLanePrompt(d), prefs, time.Now())
 	}
 	s.mu.Lock()
@@ -667,7 +667,7 @@ func inboxItemKey(it InboxItem) string {
 	if it.File != "" {
 		return it.File
 	}
-	return fmt.Sprintf("%019d/%s/%s", it.At.UnixNano(), it.Bead, it.Kind)
+	return fmt.Sprintf("%019d/%s/%s", it.At.UnixNano(), it.Task, it.Kind)
 }
 
 // routeInbox hands each running lane the new inbox items about its task
@@ -696,7 +696,7 @@ func (s *coordinatorExec) routeInbox() {
 	sort.SliceStable(items, func(i, j int) bool { return items[i].At.Before(items[j].At) })
 	routable := func(it InboxItem) (string, bool) {
 		at := fmt.Sprintf("%019d", it.At.UnixNano())
-		return at, at > from && at <= through && it.Bead != "" && it.Kind != EventCoordinatorExecDown
+		return at, at > from && at <= through && it.Task != "" && it.Kind != EventCoordinatorExecDown
 	}
 	var parked map[string]Delegation
 	var res map[string][]string
@@ -718,17 +718,17 @@ func (s *coordinatorExec) routeInbox() {
 		if !ok {
 			continue
 		}
-		l := s.lanes[it.Bead]
+		l := s.lanes[it.Task]
 		switch {
 		case l == nil:
-			d, ok := parked[it.Bead]
-			if !ok || !s.canResumeLocked(it.Bead, now) {
+			d, ok := parked[it.Task]
+			if !ok || !s.canResumeLocked(it.Task, now) {
 				continue
 			}
-			if owner, _ := s.resourceConflictLocked(it.Bead, res[it.Bead]); owner != "" {
+			if owner, _ := s.resourceConflictLocked(it.Task, res[it.Task]); owner != "" {
 				continue
 			}
-			l = &execLane{task: it.Bead, delegation: d.ID, reqID: "resume-" + d.ID + "-" + rpcID(), resume: &d, waitingSince: it.At, resources: res[it.Bead], ended: make(chan struct{})}
+			l = &execLane{task: it.Task, delegation: d.ID, reqID: "resume-" + d.ID + "-" + rpcID(), resume: &d, waitingSince: it.At, resources: res[it.Task], ended: make(chan struct{})}
 			s.lanes[l.task] = l
 			resumes = append(resumes, l)
 			l.resumeItems = append(l.resumeItems, it)
@@ -783,8 +783,8 @@ func (s *coordinatorExec) parkedFor(items []InboxItem, routable func(InboxItem) 
 	want := map[string]bool{}
 	s.mu.Lock()
 	for _, it := range items {
-		if _, ok := routable(it); ok && s.lanes[it.Bead] == nil {
-			want[it.Bead] = true
+		if _, ok := routable(it); ok && s.lanes[it.Task] == nil {
+			want[it.Task] = true
 		}
 	}
 	s.mu.Unlock()
@@ -798,11 +798,11 @@ func (s *coordinatorExec) parkedFor(items []InboxItem, routable func(InboxItem) 
 	}
 	out := map[string]Delegation{}
 	for _, d := range ds {
-		if d.State != DelegationParked || !want[d.Bead] {
+		if d.State != DelegationParked || !want[d.Task] {
 			continue
 		}
-		if cur, ok := out[d.Bead]; !ok || d.UpdatedAt.After(cur.UpdatedAt) {
-			out[d.Bead] = d
+		if cur, ok := out[d.Task]; !ok || d.UpdatedAt.After(cur.UpdatedAt) {
+			out[d.Task] = d
 		}
 	}
 	return out
@@ -985,7 +985,7 @@ func (s *coordinatorExec) returnedAnswerLocked(ok bool, now time.Time) {
 func coordinatorExecLanePrompt(d Delegation) string {
 	var b strings.Builder
 	b.WriteString(coordinatorExecDelegationPrompt(d))
-	fmt.Fprintf(&b, "\n%s You are the task coordinator for %s: a short session for this delegation only, running beside the main background coordinator and other task coordinators.\n", coordinatorExecTaskTag, d.Bead)
+	fmt.Fprintf(&b, "\n%s You are the task coordinator for %s: a short session for this delegation only, running beside the main background coordinator and other task coordinators.\n", coordinatorExecTaskTag, d.Task)
 	b.WriteString("- Act only on this task, its PRs and its workers. Leave every other task to the main coordinator.\n")
 	b.WriteString("- Hand implementation, investigation and review to workers (`quartermaster dispatch`, `quartermaster tell`). Keep your own work to deciding, checking and reporting.\n")
 	b.WriteString("- This session ends when this turn ends. Reply before then: done, blocked or needs_tj, or `--status parked` with a checkpoint when work goes on without you. The main coordinator follows parked work.\n")
@@ -1005,12 +1005,12 @@ func coordinatorExecResumePrompt(d Delegation, items []InboxItem) string {
 	}
 	head, _ := json.Marshal(struct {
 		DelegationID string    `json:"delegation_id"`
-		Bead         string    `json:"bead"`
+		Task         string    `json:"bead"` // compat: phase B (#434)
 		ParkedAt     time.Time `json:"parked_at,omitzero"`
-	}{d.ID, d.Bead, checkpoint.At})
+	}{d.ID, d.Task, checkpoint.At})
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s\n", coordinatorExecResumeTag, head)
-	fmt.Fprintf(&b, "You are the task coordinator for %s, resumed because inbox items arrived about it: a short session for this task only, running beside the main background coordinator and other task coordinators. Its delegation %s is parked.\n\nGoal:\n%s\n\n", d.Bead, d.ID, d.Goal)
+	fmt.Fprintf(&b, "You are the task coordinator for %s, resumed because inbox items arrived about it: a short session for this task only, running beside the main background coordinator and other task coordinators. Its delegation %s is parked.\n\nGoal:\n%s\n\n", d.Task, d.ID, d.Goal)
 	if checkpoint.Summary != "" {
 		fmt.Fprintf(&b, "Checkpoint when it parked (%s): %s\n\n", checkpoint.At.UTC().Format(time.RFC3339), checkpoint.Summary)
 	}

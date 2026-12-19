@@ -62,11 +62,11 @@ func TestPostgresWorkInstallationLineageStableAcrossStateDirMaterialization(t *t
 	t.Cleanup(adminDB.Close)
 
 	cfgDir := filepath.Join(fx.root, "qm-cfg")
-	beadsDir := filepath.Join(fx.root, "legacy-beads")
+	tasksDir := filepath.Join(fx.root, "legacy-beads")
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(beadsDir, 0o700); err != nil {
+	if err := os.MkdirAll(tasksDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
@@ -87,7 +87,7 @@ backup_dir = %q
 socket_dir = %q
 database = %q
 port = %d
-`, fx.root, beadsDir, backend, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
+`, fx.root, tasksDir, backend, fx.flags.dataDir, fx.paths.PGData, fx.flags.configDir, fx.flags.backupDir, fx.flags.socketDir, fx.flags.database, fx.flags.port)
 		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfgBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -240,11 +240,11 @@ port = %d
 		pgLineage = linBeforeID
 	})
 
-	targetTask, err := (Beads{}).Create(BeadCreateOpts{Title: "Stable lineage target task", Type: "task", Priority: 2})
+	targetTask, err := (Tasks{}).Create(TaskCreateOpts{Title: "Stable lineage target task", Type: "task", Priority: 2})
 	if err != nil {
-		t.Fatalf("Beads.Create: %v", err)
+		t.Fatalf("Tasks.Create: %v", err)
 	}
-	targetBead := targetTask.ID
+	targetTaskID := targetTask.ID
 	now := time.Now().UTC().Truncate(time.Second)
 	caller := WorkCaller{PrincipalID: "agent:stable-lineage", ActorKind: qmpKindCoordinator, ActorName: "coordinator"}
 
@@ -269,7 +269,7 @@ port = %d
 			IdempotencyKey: "pg-goal-crash-1",
 			Kind:           WorkRunKindGoal,
 			Goal:           "Goal survives crash and stateRoot creation",
-			Bead:           targetBead,
+			Task:           targetTaskID,
 		}
 		if _, err := SubmitWorkRun(goalCrashReq, WorkWriteOptions{
 			StateDir:          goalCrashState,
@@ -327,7 +327,7 @@ port = %d
 			IdempotencyKey: "pg-goal-self-1",
 			Kind:           WorkRunKindGoal,
 			Goal:           "Goal self-materializes events dir on first submit",
-			Bead:           targetBead,
+			Task:           targetTaskID,
 		}
 		selfOpts := WorkWriteOptions{StateDir: goalSelfState, Caller: caller, Now: func() time.Time { return now.Add(2 * time.Second) }}
 		gs1, err := SubmitWorkRun(goalSelfReq, selfOpts)
@@ -370,7 +370,7 @@ port = %d
 			IdempotencyKey: "pg-verb-crash-1",
 			Kind:           WorkRunKindVerb,
 			Verb:           JobVerbStatus,
-			Target:         targetBead,
+			Target:         targetTaskID,
 			Why:            "status before materialization",
 		}
 		if _, err := SubmitWorkRun(verbCrashReq, WorkWriteOptions{
@@ -428,7 +428,7 @@ port = %d
 			IdempotencyKey: "pg-verb-self-1",
 			Kind:           WorkRunKindVerb,
 			Verb:           JobVerbStatus,
-			Target:         targetBead,
+			Target:         targetTaskID,
 			Why:            "status self-materialization",
 		}
 		vSelfOpts := WorkWriteOptions{StateDir: verbSelfState, Caller: caller, Now: func() time.Time { return now.Add(5 * time.Second) }}
@@ -484,14 +484,14 @@ port = %d
 		seedOpts := WorkWriteOptions{StateDir: seedState, Caller: caller, Now: func() time.Time { return now.Add(10 * time.Second) }}
 		subGoal, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "seed-cancel-goal-1",
-			Kind: WorkRunKindGoal, Goal: "Goal to cancel from unmat dir", Bead: targetBead,
+			Kind: WorkRunKindGoal, Goal: "Goal to cancel from unmat dir", Task: targetTaskID,
 		}, seedOpts)
 		if err != nil {
 			t.Fatalf("seed SubmitWorkRun(goal): %v", err)
 		}
 		subVerb, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "seed-cancel-verb-1",
-			Kind: WorkRunKindVerb, Verb: JobVerbStatus, Target: targetBead, Why: "verb to cancel",
+			Kind: WorkRunKindVerb, Verb: JobVerbStatus, Target: targetTaskID, Why: "verb to cancel",
 		}, seedOpts)
 		if err != nil {
 			t.Fatalf("seed SubmitWorkRun(verb): %v", err)
@@ -538,7 +538,7 @@ port = %d
 		t.Setenv("QUARTERMASTER_STATE_DIR", seedState)
 		subCrashGoal, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "seed-cancel-crash-goal-1",
-			Kind: WorkRunKindGoal, Goal: "Goal to cancel across pending crash", Bead: targetBead,
+			Kind: WorkRunKindGoal, Goal: "Goal to cancel across pending crash", Task: targetTaskID,
 		}, seedOpts)
 		if err != nil {
 			t.Fatalf("seed SubmitWorkRun(crash cancel goal): %v", err)
@@ -610,7 +610,7 @@ port = %d
 			IdempotencyKey: "pg-race-goal-key",
 			Kind:           WorkRunKindGoal,
 			Goal:           "Concurrent goal submit during materialization",
-			Bead:           targetBead,
+			Task:           targetTaskID,
 		}
 		verbReq := WorkSubmitRequest{
 			V:              qmpVersion,
@@ -618,7 +618,7 @@ port = %d
 			IdempotencyKey: "pg-race-verb-key",
 			Kind:           WorkRunKindVerb,
 			Verb:           JobVerbStatus,
-			Target:         targetBead,
+			Target:         targetTaskID,
 			Why:            "Concurrent verb submit during materialization",
 		}
 		raceOpts := WorkWriteOptions{StateDir: raceState, Caller: caller, Now: func() time.Time { return now.Add(20 * time.Second) }}
@@ -752,7 +752,7 @@ port = %d
 		wOpts := WorkWriteOptions{StateDir: frozenDir, Caller: caller, Now: func() time.Time { return now.Add(30 * time.Second) }}
 		sub, err := SubmitWorkRun(WorkSubmitRequest{
 			V: qmpVersion, Op: WorkOpRunSubmit, IdempotencyKey: "pg-frozen-tree-goal",
-			Kind: WorkRunKindGoal, Goal: "Verify frozen legacy tree untouched", Bead: targetBead,
+			Kind: WorkRunKindGoal, Goal: "Verify frozen legacy tree untouched", Task: targetTaskID,
 		}, wOpts)
 		if err != nil {
 			t.Fatalf("SubmitWorkRun(goal under PG with frozen legacy dir): %v", err)

@@ -7,7 +7,7 @@ opt-in passes, and preserves completion-time read-only verification and
 post-merge rollout gating:
 
 ```text
-design (bead description + ## Acceptance)
+design (task description + ## Acceptance)
   │
   ▼
 implement (role:implementer, git worktree — owns diagnosis → fix → tests)
@@ -18,8 +18,8 @@ implement (role:implementer, git worktree — owns diagnosis → fix → tests)
 skeptical reviewer (role:reviewer or security-review, worktree-free, head-SHA tracked)
   │  verdict: can_merge (or escalate to needs_me if positive max_rounds cap is reached)
   ▼
-PR / CI / automated + required review / merge → implementer bead closes
-  │  (rolling-out, Actions-run, and no-PR beads always pass completion-time read-only verifier)
+PR / CI / automated + required review / merge → implementer task closes
+  │  (rolling-out, Actions-run, and no-PR tasks always pass completion-time read-only verifier)
   ▼  unblocked auto-dispatch (gated by [autonomy] target class)
 chained rollout (role:rollout + rollout-target:<target>, worktree-free)
   │  watch build/deploy runs → gate plan → live verify → quartermaster close (read-only verifier)
@@ -34,7 +34,7 @@ isolation boundaries (see [docs/roles.md](roles.md#choosing-when-to-split-roles-
 
 ## Stage 1: Design and acceptance criteria
 
-Start with an implementer bead whose description states the design, scope
+Start with an implementer task whose description states the design, scope
 boundaries (for parallel lanes), and 2–4 checkable bullets under
 `## Acceptance`. For high-stakes or ambiguous designs, you can first ask the
 coordinator to council the question: independent read-only seats plan in
@@ -57,7 +57,7 @@ For routine changes in repositories with an automated PR review gate, let the
 implementer diagnose, fix, verify locally, and open the PR directly rather than
 stacking an extra intermediate review loop. To opt in to pre-PR or high-risk
 implementer ↔ reviewer ping-pong (with automatic `[review] security_paths`
-escalation), label the bead:
+escalation), label the task:
 
 ```sh
 quartermaster task label add task-10 review:required
@@ -98,7 +98,7 @@ security_paths = [
 How automatic triggering and routing work:
 
 - **Automatic pre-PR & new-head trigger (without redundant routine-PR stacking)**:
-  when an active `role:implementer` bead labelled `review:required` reaches a
+  when an active `role:implementer` task labelled `review:required` reaches a
   new clean head commit (either a non-draft open PR head, an at-rest draft PR
   head, or an at-rest clean pre-PR worktree with commits ahead of `base_branch`)
   while uncapped (`max_rounds = 0`) or under a configured cap
@@ -124,7 +124,7 @@ How automatic triggering and routing work:
   - **Draft PRs while working**: draft PRs whose worker is still actively
     working defer auto-review until the worker is at rest or the PR is ready.
   - **Active `changes_requested` follow-ups & pre-PR worktrees**: always trigger
-    normally, invoking `quartermaster review request <bead> --head <sha> --spawn
+    normally, invoking `quartermaster review request <task> --head <sha> --spawn
     --by ticker` (gated by autonomy Class 3, rolling-hour budgets, and active-
     cycle head-SHA deduplication), or falling back to one deduplicated
     `review_needed` inbox event when auto-trigger is skipped, disabled, or fails.
@@ -132,9 +132,9 @@ How automatic triggering and routing work:
   changed files with `git diff --name-only <base>...<head>`. If any changed path
   matches `[review] security_paths` (supporting `**` across directories and
   `path.Match` segment wildcards) and `security_role` exists in config,
-  Quartermaster spawns and dispatches a `role:<security_role>` sibling bead;
+  Quartermaster spawns and dispatches a `role:<security_role>` sibling task;
   otherwise it falls back cleanly to `role:reviewer` while still highlighting
-  the matched security paths in the review prompt, bead description, note, and
+  the matched security paths in the review prompt, task description, note, and
   `quartermaster review status`. If a later ping-pong round introduces changes
   matching `security_paths`, Quartermaster upgrades from a plain `role:reviewer`
   to `role:<security_role>`.
@@ -143,17 +143,17 @@ How automatic triggering and routing work:
 
 ```sh
 # Resolve HEAD from the open PR or clean local worktree (or pass --head <40-sha>),
-# spawn a worktree-free sibling role:reviewer bead, and start round 1 (uncapped by default):
+# spawn a worktree-free sibling role:reviewer task, and start round 1 (uncapped by default):
 quartermaster review request task-10 --spawn
 
-# Reuse an existing reviewer bead or set an explicit positive round cap (0 = uncapped, default 0):
+# Reuse an existing reviewer task or set an explicit positive round cap (0 = uncapped, default 0):
 quartermaster review request task-10 --head <40-char-sha> --reviewer task-rev --max-rounds 3
 ```
 
 What `review request` guarantees:
 
-- **Durable per-bead state** in `<state>/review-loops/<bead>.json` (`0700` dir,
-  `0600` atomic writes, exclusive per-bead `flock`), mirrored to `REVIEW REQUEST:`
+- **Durable per-task state** in `<state>/review-loops/<task>.json` (`0700` dir,
+  `0600` atomic writes, exclusive per-task `flock`), mirrored to `REVIEW REQUEST:`
   notes and `journal.jsonl`.
 - **Active-cycle head-SHA deduplication**:
   - Requesting a head that is already `pending` or already passed (`can_merge`)
@@ -170,16 +170,16 @@ What `review request` guarantees:
     action (`--by <operator>`, or `--reset --by <operator>` after escalation)
     can raise, uncap, or reset the cap.
 - **Explicit opt-in overrides auto-skip**: manually running
-  `quartermaster review request <bead>` always starts the requested review pass
+  `quartermaster review request <task>` always starts the requested review pass
   even if ticker auto-trigger previously skipped that head due to an automated
   PR review gate.
-- **No parent-child deadlock**: spawned reviewer beads share the implementer's
-  parent (if any) rather than parenting under the implementer bead, so they
+- **No parent-child deadlock**: spawned reviewer tasks share the implementer's
+  parent (if any) rather than parenting under the implementer task, so they
   never hold the implementer out of `merged` state.
 
 ### Recording structured verdicts
 
-The reviewer inspects the exact head commit SHA against the implementer bead's
+The reviewer inspects the exact head commit SHA against the implementer task's
 description, design notes, and `## Acceptance` criteria, then records a
 structured verdict:
 
@@ -220,23 +220,23 @@ Verdict safety invariants:
   entering the final round before escalation, and `verdict == cannot_merge` at
   `current_round >= max_rounds` stops routing back to the implementer, records
   `REVIEW ESCALATED:`, appends a structured `QUESTION:` / `OPTIONS:` /
-  `CLASS: 3` note, and sets the implementer bead to `needs_me`. Automated
+  `CLASS: 3` note, and sets the implementer task to `needs_me`. Automated
   callers cannot raise, uncap, or reset an active cap; only explicit operator
-  action (`quartermaster review request <bead> --reset --by <operator>`) resets
+  action (`quartermaster review request <task> --reset --by <operator>`) resets
   it.
 - **Automatic sibling reviewer cleanup on `can_merge`**: when
-  `quartermaster review verdict <bead> --verdict can_merge` records a passing
-  verdict for a spawned sibling reviewer bead, Quartermaster automatically
-  closes the sibling reviewer bead with the verdict summary (gated by autonomy
+  `quartermaster review verdict <task> --verdict can_merge` records a passing
+  verdict for a spawned sibling reviewer task, Quartermaster automatically
+  closes the sibling reviewer task with the verdict summary (gated by autonomy
   Class 3) and resolves its role directory or worktree — never touching the
-  implementer bead or manually supplied `--reviewer` beads. If the reviewer
+  implementer task or manually supplied `--reviewer` tasks. If the reviewer
   agent invoked `review verdict` mid-turn (still working), resolution is
   deferred and completed automatically on the next ticker pass once the agent
   goes idle.
-- **New-head wakeups**: on each tick, if an implementer bead in
+- **New-head wakeups**: on each tick, if an implementer task in
   `changes_requested` (or labelled `review:required`) advances to a new clean
   head SHA while uncapped (`max_rounds = 0`) or under a configured `max_rounds`
-  cap, `review:required` beads automatically start the next review round
+  cap, `review:required` tasks automatically start the next review round
   (falling back to one deduplicated `review_needed` inbox event if
   gated/disabled), and non-`review:required` active loops emit one deduplicated
   `review_needed` inbox event for the coordinator without looping.
@@ -258,23 +258,23 @@ deploy to a target environment (such as `dev`, `latest`, or `staging`), and pass
 live verification. Quartermaster makes the two-stage `implement → rollout` chain
 first-class.
 
-### Attaching a chained rollout bead
+### Attaching a chained rollout task
 
-Attach a dependent worktree-free `role:rollout` bead either at dispatch time or
+Attach a dependent worktree-free `role:rollout` task either at dispatch time or
 later via `quartermaster rollout chain`:
 
 ```sh
 # Option 1: chain automatically when dispatching the implementer
 quartermaster dispatch task-10 --rollout-target dev
 
-# Option 2: attach (or idempotently reuse) a chained rollout bead anytime
+# Option 2: attach (or idempotently reuse) a chained rollout task anytime
 quartermaster rollout chain task-10 --target latest
 quartermaster rollout chain task-10 --target staging \
   --title "Roll out rate limiter to staging" \
   --acceptance "Staging deploy workflow completes green" \
   --acceptance "Gateway returns 429 with Retry-After on burst probe"
 
-# Inspect chained rollout beads and whether the autonomy dial permits auto-dispatch
+# Inspect chained rollout tasks and whether the autonomy dial permits auto-dispatch
 quartermaster rollout status
 quartermaster rollout status task-10 --json
 ```
@@ -283,13 +283,13 @@ How the chain is structured:
 
 - Labels: `role:rollout`, `rollout-target:<target>`, and the implementer's
   `repo:<name>` label (if present).
-- Dependency: `blocked-by:<impl-bead>` (`blocks` edge).
-- Parenting: shares the implementer bead's parent (sibling under the same epic
-  or standalone) — **never** parented under the implementer bead itself, so the
-  implementer bead has zero open children, moves cleanly to `merged` when its PR
+- Dependency: `blocked-by:<impl-task>` (`blocks` edge).
+- Parenting: shares the implementer task's parent (sibling under the same epic
+  or standalone) — **never** parented under the implementer task itself, so the
+  implementer task has zero open children, moves cleanly to `merged` when its PR
   merges, and closes.
 - Idempotent: calling `rollout chain` or `dispatch --rollout-target` again for
-  the same `(impl-bead, target)` reuses the existing non-closed rollout bead.
+  the same `(impl-task, target)` reuses the existing non-closed rollout task.
 
 ### Autonomy dial gating by target class
 
@@ -303,7 +303,7 @@ prod = ["*prod*", "*production*"]
 dev = ["dev*", "latest"]
 ```
 
-Dispatching a targeted `role:rollout` bead (via ticker auto-dispatch on unblock,
+Dispatching a targeted `role:rollout` task (via ticker auto-dispatch on unblock,
 or manual coordinator `quartermaster dispatch`) enforces
 `max(3, targetClass(target))` plus `[autonomy.budget]`:
 
@@ -315,28 +315,28 @@ or manual coordinator `quartermaster dispatch`) enforces
 
 ### Unblocked auto-dispatch
 
-When the implementer bead closes (or all remaining `blocks` dependencies and
+When the implementer task closes (or all remaining `blocks` dependencies and
 referenced upstream PRs clear):
 
 1. **Ticker auto-dispatch**: on the next tick, `blockerWakeupPass` verifies that
-   the rollout bead is still `open` (live re-read), all blockers are cleared,
-   agent discovery is complete, no live worker exists, and the bead is not held
+   the rollout task is still `open` (live re-read), all blockers are cleared,
+   agent discovery is complete, no live worker exists, and the task is not held
    or headless-owned. If the target's autonomy class and hourly budget pass, the
    ticker notes the upstream cleared blocker / merged PR URL(s) on the rollout
-   bead, dispatches the worktree-free `role:rollout` worker, records an
+   task, dispatches the worktree-free `role:rollout` worker, records an
    `AUTO: [ticker L<n> C<c>]` note and journal entries, and marks the transition
    in `state.json` so ticker restarts never double-dispatch.
-2. **Above-dial fallback**: if the target's class exceeds the bead's autonomy
+2. **Above-dial fallback**: if the target's class exceeds the task's autonomy
    level (for example `staging` C6 or `prod` C7 at L5), the ticker does not
    dispatch; it emits an `unblocked` inbox event (`Clears.Kind =
    "unblocked_dispatch"`).
 3. **Coordinator handling**:
-   - Once any actor dispatches or closes the rollout bead, `reconcileInbox`
+   - Once any actor dispatches or closes the rollout task, `reconcileInbox`
      automatically archives stale `unblocked_dispatch` inbox items on the next
      tick.
    - `rolloutBrief` includes the explicit `rollout-target:<target>` and
      `quartermaster autonomy check <id> --action rollout --target <target>`
-     instructions. The rollout worker labels the bead `rolling-out`, tracks
+     instructions. The rollout worker labels the task `rolling-out`, tracks
      post-merge Actions run URLs, validates IaC previews via `quartermaster gate
      plan --target <target>`, verifies live health against `## Acceptance`, and
      closes via `quartermaster close` (which runs the read-only verifier and

@@ -2,7 +2,7 @@
 // coordinator (QUARTERMASTER_LAYER=exec): run by layer2decisions_test.go
 // with node --test. An ask-listed command becomes a select dialog for its
 // supervisor; everything else blocks with Layer 2's hand-off, never a
-// worker's "RUN: note on your bead".
+// worker's "RUN: note on your task".
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -76,7 +76,7 @@ for (const layer of ["QUARTERMASTER_LAYER", "QUARTERMASTER_COORDINATOR_LAYER"]) 
     assert.match(declined.reason, /this needs a human/);
     assert.match(declined.reason, /put the command to the operator as a desk decision/);
     assert.match(declined.reason, /\[quartermaster\.dialog-answer\]/);
-    assert.doesNotMatch(declined.reason, /your bead/);
+    assert.doesNotMatch(declined.reason, /your task/);
     assert.equal(l2.selects.length, 1);
     assert.equal(l2.selects[0].title, `pi guard asks: Bash command\n${cmd}\nthis needs a human`);
     assert.deepEqual(l2.selects[0].options, ["Yes, run it", "No, block it"]);
@@ -91,7 +91,7 @@ for (const layer of ["QUARTERMASTER_LAYER", "QUARTERMASTER_COORDINATOR_LAYER"]) 
   });
 }
 
-test("Layer 2 blocks what it may not ask about with its own hand-off, never a bead's", async () => {
+test("Layer 2 blocks what it may not ask about with its own hand-off, never a task's", async () => {
   const l2 = load("QUARTERMASTER_LAYER");
   for (const [cmd, opts] of [
     ["rm -rf ask-me", {}], // a hook asks, but the ask list doesn't name it
@@ -104,7 +104,7 @@ test("Layer 2 blocks what it may not ask about with its own hand-off, never a be
     assert.match(r.reason, /quartermaster task note/, cmd);
     assert.doesNotMatch(r.reason, /\bbd note\b/, cmd);
     assert.match(r.reason, /--status needs_tj/, cmd);
-    assert.doesNotMatch(r.reason, /RUN: note on your bead/, cmd);
+    assert.doesNotMatch(r.reason, /RUN: note on your task/, cmd);
   }
   assert.equal(l2.selects.length, 0);
   assert.equal((await l2.run("echo fine")).block, undefined);
@@ -125,11 +125,11 @@ test("Layer 2 never touches its layer, which the --by fence reads", async () => 
   assert.equal((await w.run("echo $QUARTERMASTER_LAYER")).block, undefined);
 });
 
-test("a worker is unchanged: no dialog, the bead hand-off", async () => {
+test("a worker is unchanged: no dialog, the task hand-off", async () => {
   const w = load("");
   const r = await w.run("kubectl delete ns scratch");
   assert.equal(r.block, true);
-  assert.match(r.reason, /RUN: note on your bead/);
+  assert.match(r.reason, /RUN: note on your task/);
   assert.match(r.reason, /quartermaster task note/);
   assert.match(r.reason, /quartermaster task update/);
   assert.doesNotMatch(r.reason, /\bbd (note|update)\b/);

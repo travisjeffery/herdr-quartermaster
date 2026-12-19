@@ -116,7 +116,7 @@ func formAssertionSupplied(r *http.Request) bool {
 // assertion: CRITICAL, class 8 or 9 by its CLASS line, its note's active
 // class or its card, or no class at all (an answer of unknown impact counts
 // as class 9, as it does everywhere else).
-func questionIsHigh(b Bead, q NeedsMeQuestion) bool {
+func questionIsHigh(b Task, q NeedsMeQuestion) bool {
 	if q.isCritical() || extractNoteCritical(b.Notes) {
 		return true
 	}
@@ -151,13 +151,13 @@ func promptChoiceIsHigh(p ApprovalPrompt, choice string) bool {
 func (s *tapServer) tapDecisionIsHigh(c tapClaims, choice string) bool {
 	switch c.Kind {
 	case tapKindQuestion:
-		b, q, err := beadQuestion(s.env, c.Bead)
+		b, q, err := taskQuestion(s.env, c.Task)
 		if err != nil || q.Hash != c.Hash {
 			return true
 		}
 		return questionIsHigh(b, q)
 	case tapKindPrompt:
-		p, _, _, err := promptFor(s.env, c.Bead, c.Hash)
+		p, _, _, err := promptFor(s.env, c.Task, c.Hash)
 		if err != nil || p.Hash != c.Hash {
 			return true
 		}

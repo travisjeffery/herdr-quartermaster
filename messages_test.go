@@ -25,13 +25,13 @@ var (
 	msgRelayText     = "The administrator grant is active until 18:24Z. Use it first for the role trust policy update."
 )
 
-// msgFixture is a short private state directory, one in_progress bead b-1,
-// a clock, and stand-ins for herdr, beads and the autonomy dial.
+// msgFixture is a short private state directory, one in_progress task b-1,
+// a clock, and stand-ins for herdr, tasks and the autonomy dial.
 type msgFixture struct {
 	t          *testing.T
 	env        messageEnv
 	now        time.Time
-	bead       Bead
+	task       Task
 	agents     map[string]*Agent
 	typed      []string
 	notes      []string
@@ -57,18 +57,18 @@ func newMsgFixture(t *testing.T) *msgFixture {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	t.Setenv("QUARTERMASTER_STATE_DIR", dir)
-	f := &msgFixture{t: t, now: msgGrantApproved.Add(25 * time.Second), bead: Bead{ID: "b-1", Status: StatusInProgress},
+	f := &msgFixture{t: t, now: msgGrantApproved.Add(25 * time.Second), task: Task{ID: "b-1", Status: StatusInProgress},
 		agents: map[string]*Agent{}, vars: map[string]string{}}
 	t.Cleanup(qmpSetSink(msgRecordingSink{f}))
 	f.env = messageEnv{
 		cfg:    defaultConfig(),
 		now:    func() time.Time { return f.now },
 		getenv: func(k string) string { return f.vars[k] },
-		show: func(id string) (Bead, error) {
-			if id == f.bead.ID {
-				return f.bead, nil
+		show: func(id string) (Task, error) {
+			if id == f.task.ID {
+				return f.task, nil
 			}
-			return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+			return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 		},
 		agentFor: func(host, name string) (*Agent, error) {
 			if a := f.agents[name]; a != nil {
@@ -82,7 +82,7 @@ func newMsgFixture(t *testing.T) *msgFixture {
 			f.typed = append(f.typed, pane+" "+text)
 			return nil
 		},
-		enforce: func(b Bead, action, by string) (string, error) {
+		enforce: func(b Task, action, by string) (string, error) {
 			f.checks = append(f.checks, b.ID+" "+action+" "+by)
 			if f.enforceErr != nil {
 				return "", f.enforceErr
@@ -105,8 +105,8 @@ func (f *msgFixture) piWorker(status string) {
 
 func (f *msgFixture) tell(o messageSendOpts) (string, error) {
 	f.t.Helper()
-	if o.Bead == "" {
-		o.Bead = "b-1"
+	if o.Task == "" {
+		o.Task = "b-1"
 	}
 	if o.Text == "" {
 		o.Text = msgRelayText
@@ -118,7 +118,7 @@ func (f *msgFixture) tell(o messageSendOpts) (string, error) {
 
 func (f *msgFixture) tick() {
 	f.t.Helper()
-	if err := deliverQueuedMessages(f.env, []Bead{f.bead}); err != nil {
+	if err := deliverQueuedMessages(f.env, []Task{f.task}); err != nil {
 		f.t.Fatalf("tick at %s: %v", f.now.Format(time.RFC3339), err)
 	}
 }
@@ -270,22 +270,22 @@ func (w *fakePiWorker) got() []string {
 // does.
 type fakeRPCWorker struct {
 	mu       sync.Mutex
-	bead     string
+	task     string
 	status   rpcStatus
 	requests []rpcRequest
 }
 
-func startFakeRPCWorker(t *testing.T, bead string, st rpcStatus) *fakeRPCWorker {
+func startFakeRPCWorker(t *testing.T, task string, st rpcStatus) *fakeRPCWorker {
 	t.Helper()
-	if err := writeTestJSON(filepath.Join(rpcDir(bead), "worker.json"), rpcWorker{Bead: bead}); err != nil {
+	if err := writeTestJSON(filepath.Join(rpcDir(task), "worker.json"), rpcWorker{Task: task}); err != nil {
 		t.Fatal(err)
 	}
-	ln, err := net.Listen("unix", rpcSocket(bead))
+	ln, err := net.Listen("unix", rpcSocket(task))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	w := &fakeRPCWorker{bead: bead, status: st}
+	w := &fakeRPCWorker{task: task, status: st}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -312,7 +312,7 @@ func (w *fakeRPCWorker) serve(conn net.Conn) {
 		st := w.status
 		reply.Status = &st
 	case "prompt", "steer":
-		path := filepath.Join(rpcDir(w.bead), "requests", req.ID+".json")
+		path := filepath.Join(rpcDir(w.task), "requests", req.ID+".json")
 		var old rpcReceipt
 		if rpcLoad(path, &old) == nil {
 			if old.operation() != req.Op || old.Hash != rpcMessageHash(req.Op, req.Text) {
@@ -502,7 +502,7 @@ func TestMessageDeadlineKeyAndRefusals(t *testing.T) {
 		t.Fatalf("key reused with other text: %q, %v", out, err)
 	}
 	var js bytes.Buffer
-	err = tellMessageCmd(f.env, messageSendOpts{Bead: "b-1", Text: "Different text.", NotAfter: notAfter, Key: "grant-0105"}, true, &js)
+	err = tellMessageCmd(f.env, messageSendOpts{Task: "b-1", Text: "Different text.", NotAfter: notAfter, Key: "grant-0105"}, true, &js)
 	if exitCode(err) != 12 || !strings.Contains(js.String(), `"code":"key_conflict"`) {
 		t.Fatalf("--json conflict: %q, %v", js.String(), err)
 	}
@@ -532,7 +532,7 @@ func TestMessageDeadlineKeyAndRefusals(t *testing.T) {
 // extension predates steering (picontrol_test.go has the rest).
 func TestMessageDeadlineInterrupt(t *testing.T) {
 	busy := func(f *msgFixture) *fakeRPCWorker {
-		return startFakeRPCWorker(t, "b-1", rpcStatus{Bead: "b-1", Phase: "working", Steering: true, RunStarted: f.now.Add(-41 * time.Minute)})
+		return startFakeRPCWorker(t, "b-1", rpcStatus{Task: "b-1", Phase: "working", Steering: true, RunStarted: f.now.Add(-41 * time.Minute)})
 	}
 	notAfter := msgGrantExpiry.Format(time.RFC3339)
 
@@ -623,7 +623,7 @@ func TestMessageDeadlineInterrupt(t *testing.T) {
 func TestMessageDeadlineOtherTransports(t *testing.T) {
 	t.Run("native RPC", func(t *testing.T) {
 		f := newMsgFixture(t)
-		w := startFakeRPCWorker(t, "b-1", rpcStatus{Bead: "b-1", Phase: "working"})
+		w := startFakeRPCWorker(t, "b-1", rpcStatus{Task: "b-1", Phase: "working"})
 		if out, err := f.tell(messageSendOpts{NotAfter: msgGrantExpiry.Format(time.RFC3339)}); err != nil || !strings.HasPrefix(out, "held: b-1 is working; ") {
 			t.Fatalf("tell: %q, %v", out, err)
 		}
@@ -673,19 +673,19 @@ func TestMessageDeadlineOtherTransports(t *testing.T) {
 			t.Fatalf("a refused message bound its key: %q", bound)
 		}
 	})
-	t.Run("closed bead", func(t *testing.T) {
+	t.Run("closed task", func(t *testing.T) {
 		f := newMsgFixture(t)
 		f.piWorker("working")
 		startFakePiWorker(t, "b-1", false)
 		if _, err := f.tell(messageSendOpts{NotAfter: msgGrantExpiry.Format(time.RFC3339)}); err != nil {
 			t.Fatal(err)
 		}
-		// Missing from the pass's open beads, but not closed: still held.
-		f.bead.Status = StatusBlocked
+		// Missing from the pass's open tasks, but not closed: still held.
+		f.task.Status = StatusBlocked
 		if err := deliverQueuedMessages(f.env, nil); err != nil || f.only().State != messageQueued {
-			t.Fatalf("blocked bead: %v, %+v", err, f.only())
+			t.Fatalf("blocked task: %v, %+v", err, f.only())
 		}
-		f.bead.Status = StatusClosed
+		f.task.Status = StatusClosed
 		if err := deliverQueuedMessages(f.env, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -781,7 +781,7 @@ func TestMessageDeadlineReconcilesCutOffSend(t *testing.T) {
 	})
 	t.Run("rpc never sent", func(t *testing.T) {
 		f := newMsgFixture(t)
-		w := startFakeRPCWorker(t, "b-1", rpcStatus{Bead: "b-1", Phase: "working"})
+		w := startFakeRPCWorker(t, "b-1", rpcStatus{Task: "b-1", Phase: "working"})
 		seed(t, f, messageViaRPC)
 		w.set(func(s *rpcStatus) { s.Phase = "idle" })
 		f.tick()
@@ -791,7 +791,7 @@ func TestMessageDeadlineReconcilesCutOffSend(t *testing.T) {
 	})
 	t.Run("rpc sent", func(t *testing.T) {
 		f := newMsgFixture(t)
-		w := startFakeRPCWorker(t, "b-1", rpcStatus{Bead: "b-1", Phase: "working"})
+		w := startFakeRPCWorker(t, "b-1", rpcStatus{Task: "b-1", Phase: "working"})
 		m := seed(t, f, messageViaRPC)
 		r := rpcReceipt{ID: m.ID, Operation: "prompt", Hash: rpcMessageHash("prompt", messageBody(m)), State: "accepted", PreviousPhase: "idle"}
 		if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "requests", m.ID+".json"), r); err != nil {
@@ -887,11 +887,11 @@ func TestMessageDeadlineTellCLI(t *testing.T) {
 		return buf.String(), runErr
 	}
 
-	out, err := capture("tell", "b-1", "Read your bead and continue.")
+	out, err := capture("tell", "b-1", "Read your task and continue.")
 	if err != nil || out != "sent to b-1 over its control socket, queued behind its running turn\n" {
 		t.Fatalf("plain tell: %q, %v", out, err)
 	}
-	if p := w.got(); len(p) != 1 || p[0] != "Read your bead and continue." {
+	if p := w.got(); len(p) != 1 || p[0] != "Read your task and continue." {
 		t.Fatalf("plain tell sent %q", p)
 	}
 	if _, err := os.Stat(messagesDir()); !os.IsNotExist(err) {
@@ -917,7 +917,7 @@ func TestMessageDeadlineTellCLI(t *testing.T) {
 	}
 
 	// A native-RPC worker: the plain tell's own request id and receipt.
-	rw := startFakeRPCWorker(t, "b-1", rpcStatus{Bead: "b-1", Phase: "working"})
+	rw := startFakeRPCWorker(t, "b-1", rpcStatus{Task: "b-1", Phase: "working"})
 	out, err = capture("tell", "b-1", "Continue.")
 	reqs := rw.got()
 	if err != nil || len(reqs) != 1 || reqs[0].Text != "Continue." || !strings.HasPrefix(reqs[0].ID, "tell-") || out != "sent to b-1 over native pi RPC; request "+reqs[0].ID+"\n" {

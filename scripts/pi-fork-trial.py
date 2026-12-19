@@ -2,7 +2,7 @@
 """Offline real-pi fork/resume compatibility trial. No model calls or live state.
 
 A synthetic stopped source is forked with the public CLI, then the destination
-is opened twice in real pi with the normal guard. All HOME/XDG/Beads/Herdr paths
+is opened twice in real pi with the normal guard. All HOME/XDG/Tasks/Herdr paths
 are isolated; no credentials are copied. Evidence is retained, nothing installed.
 """
 import argparse
@@ -32,13 +32,13 @@ if not opts.binary:
 pi = shutil.which('pi')
 assert pi, 'pi must already be installed'
 # Keep only OS process essentials. No provider keys, inherited session/agent
-# identities, executor endpoints, user configuration or real Beads connection.
+# identities, executor endpoints, user configuration or real task store connection.
 env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR') if k in os.environ}
 env.update(HOME=str(root / 'home'), XDG_CONFIG_HOME=str(config),
            XDG_STATE_HOME=str(state), XDG_CACHE_HOME=str(root / 'cache'),
            QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
            PI_CODING_AGENT_DIR=str(root / 'agent'), PI_OFFLINE='1',
-           BEADS_DIR=str(root / 'fixture-beads'), BEADS_ACTOR='pi',
+           BEADS_DIR=str(root / 'fixture-tasks'), BEADS_ACTOR='pi',
            HERDR_BIN_PATH=str(root / 'absent-herdr'),
            HERDR_SOCKET_PATH=str(root / 'absent-herdr.sock'),
            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
@@ -93,9 +93,9 @@ args = ['--offline', '--no-approve', '--no-extensions', '--no-tools', '--no-mcp'
 (config / 'config.toml').write_text(
     f'repo = {json.dumps(str(repo))}\nbranch_prefix = "trial/"\n'
     f'[autonomy]\nlevel = 3\nmax = 3\n[agents.pi]\nargs = {json.dumps(args)}\n')
-beads = {source: dict(id=source, title='Source fixture', status='in_progress'),
+tasks = {source: dict(id=source, title='Source fixture', status='in_progress'),
          child: dict(id=child, title='Independent fixture', description='Do not execute source work.', status='open')}
-save(root / 'beads.json', beads)
+save(root / 'beads.json', tasks)
 (root / 'bin' / 'bd').write_text(f'''#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
@@ -103,7 +103,7 @@ p = Path({str(root)!r})
 if sys.argv[1] == 'show':
     print(json.dumps([json.loads((p/'beads.json').read_text())[sys.argv[2]]]))
 elif sys.argv[1] == 'prime':
-    print('Fixture Beads only. No model turn authorized.')
+    print('Fixture task store only. No model turn authorized.')
 else:
     with (p/'bd-audit.jsonl').open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
 ''')

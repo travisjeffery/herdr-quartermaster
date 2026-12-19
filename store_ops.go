@@ -1019,13 +1019,13 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "restore-verify":
 		return storeRestoreVerifyCmd(e, rest)
 	case "import":
-		return fmt.Errorf("%w: store import has been retired along with the legacy Dolt/MySQL Beads backend", store.ErrInvalidInput)
+		return fmt.Errorf("%w: store import has been retired along with the legacy Dolt/MySQL `bd` backend", store.ErrInvalidInput)
 	case "migrate":
 		return storeMigrateCmd(e, rest)
 	case "export-legacy":
-		return fmt.Errorf("%w: store export-legacy has been retired along with the legacy Dolt/MySQL Beads backend; use PostgreSQL backups (`quartermaster store backup` / `quartermaster store restore`)", store.ErrInvalidInput)
+		return fmt.Errorf("%w: store export-legacy has been retired along with the legacy Dolt/MySQL `bd` backend; use PostgreSQL backups (`quartermaster store backup` / `quartermaster store restore`)", store.ErrInvalidInput)
 	case "rollback-check":
-		return fmt.Errorf("%w: store rollback-check has been retired along with the legacy Dolt/MySQL Beads backend; use PostgreSQL backups and recovery (`quartermaster store backup` / `quartermaster store restore` / `quartermaster store recover`)", store.ErrInvalidInput)
+		return fmt.Errorf("%w: store rollback-check has been retired along with the legacy Dolt/MySQL `bd` backend; use PostgreSQL backups and recovery (`quartermaster store backup` / `quartermaster store restore` / `quartermaster store recover`)", store.ErrInvalidInput)
 	case "install":
 		return storeInstallCmd(e, rest)
 	case "uninstall":

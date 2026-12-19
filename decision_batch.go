@@ -108,7 +108,7 @@ type decisionBatchHold struct {
 // heldDecision is the one rule for whether b's live question waits for a
 // batch. approvalPending is a live approval prompt on b's worker, which is
 // never held.
-func heldDecision(dc DecisionsConfig, b Bead, approvalPending bool) (decisionBatchHold, bool) {
+func heldDecision(dc DecisionsConfig, b Task, approvalPending bool) (decisionBatchHold, bool) {
 	if !dc.batchEnabled() || b.Status != StatusNeedsMe || approvalPending || b.ID == "" {
 		return decisionBatchHold{}, false
 	}
@@ -150,7 +150,7 @@ func decisionBatchPushable(cfg Config, threads []Thread) []Thread {
 	}
 	out := make([]Thread, 0, len(threads))
 	for _, th := range threads {
-		if _, held := heldDecision(cfg.Decisions, th.Bead, threadApprovalPending(th)); held {
+		if _, held := heldDecision(cfg.Decisions, th.Task, threadApprovalPending(th)); held {
 			continue
 		}
 		out = append(out, th)
@@ -360,7 +360,7 @@ func loadDecisionBatchView(dc DecisionsConfig, now time.Time) decisionBatchView 
 
 // heldUntil is when b's held question goes out in a batch, or false when it
 // is not held (or a batch already delivered it).
-func (v decisionBatchView) heldUntil(b Bead, approvalPending bool) (time.Time, bool) {
+func (v decisionBatchView) heldUntil(b Task, approvalPending bool) (time.Time, bool) {
 	h, ok := heldDecision(v.dc, b, approvalPending)
 	if !ok {
 		return time.Time{}, false
@@ -385,9 +385,9 @@ func heldUntilLabel(at, now time.Time) string {
 }
 
 // attachDecisionBatchHolds marks each catch-up action whose live question
-// is held with when its batch goes. beads are the tasks by ID; an action
+// is held with when its batch goes. tasks are the tasks by ID; an action
 // whose hash no longer matches its task's live question is left alone.
-func attachDecisionBatchHolds(dc DecisionsConfig, c *Catchup, beads map[string]Bead, approvalPending func(string) bool, now time.Time) {
+func attachDecisionBatchHolds(dc DecisionsConfig, c *Catchup, tasks map[string]Task, approvalPending func(string) bool, now time.Time) {
 	if c == nil || !dc.batchEnabled() {
 		return
 	}
@@ -397,7 +397,7 @@ func attachDecisionBatchHolds(dc DecisionsConfig, c *Catchup, beads map[string]B
 		if a.Kind != decisionKindDecide && a.Kind != decisionKindQuestion {
 			continue
 		}
-		b, ok := beads[a.Task]
+		b, ok := tasks[a.Task]
 		if !ok {
 			continue
 		}
@@ -418,13 +418,13 @@ func attachDecisionBatchHoldsFromThreads(dc DecisionsConfig, c *Catchup, threads
 	if c == nil || !dc.batchEnabled() {
 		return
 	}
-	beads := make(map[string]Bead, len(threads))
+	tasks := make(map[string]Task, len(threads))
 	pending := map[string]bool{}
 	for _, th := range threads {
-		beads[th.Bead.ID] = th.Bead
-		pending[th.Bead.ID] = threadApprovalPending(th)
+		tasks[th.Task.ID] = th.Task
+		pending[th.Task.ID] = threadApprovalPending(th)
 	}
-	attachDecisionBatchHolds(dc, c, beads, func(id string) bool { return pending[id] }, now)
+	attachDecisionBatchHolds(dc, c, tasks, func(id string) bool { return pending[id] }, now)
 }
 
 // attachDecisionBatchHoldsFromDigest is attachDecisionBatchHolds over the
@@ -433,15 +433,15 @@ func attachDecisionBatchHoldsFromDigest(cfg Config, c *Catchup, in digestInputs,
 	if c == nil || !cfg.Decisions.batchEnabled() {
 		return
 	}
-	beads := make(map[string]Bead, len(in.open))
+	tasks := make(map[string]Task, len(in.open))
 	for _, b := range in.open {
-		beads[b.ID] = b
+		tasks[b.ID] = b
 	}
 	pending := func(id string) bool {
 		a, ok := in.agents[agentName(id)]
 		return ok && a.Status == "blocked"
 	}
-	attachDecisionBatchHolds(cfg.Decisions, c, beads, pending, now)
+	attachDecisionBatchHolds(cfg.Decisions, c, tasks, pending, now)
 }
 
 // ---- the batch ----
@@ -486,7 +486,7 @@ func (s decisionBatchSummary) envelope(now time.Time) NotifyEnvelope {
 			break
 		}
 		c := it.Hold.Class
-		ev.Items = append(ev.Items, NotifyItem{Bead: it.Hold.Task, Reason: "needs_me", Summary: it.Summary, Class: &c})
+		ev.Items = append(ev.Items, NotifyItem{Task: it.Hold.Task, Reason: "needs_me", Summary: it.Summary, Class: &c})
 	}
 	return sanitizeNotifyEnvelope(ev)
 }
@@ -523,21 +523,21 @@ func decisionBatchTickHook(t Ticker, p tickPass) error {
 		}
 	}
 	env.ctx = t.notifyCtx
-	_, err := runDecisionBatch(env, p.Threads, p.AllBeads, p.Now)
+	_, err := runDecisionBatch(env, p.Threads, p.AllTasks, p.Now)
 	return err
 }
 
 // runDecisionBatch records and sends a due batch. It reports whether it
 // sent one. The slot and the delivered questions are saved before anything
 // is sent.
-func runDecisionBatch(env decisionBatchEnv, threads []Thread, all []Bead, now time.Time) (bool, error) {
+func runDecisionBatch(env decisionBatchEnv, threads []Thread, all []Task, now time.Time) (bool, error) {
 	dc := env.cfg.Decisions
 	if !dc.batchEnabled() {
 		return false, nil
 	}
 	holds := map[string]decisionBatchItem{}
 	for _, th := range threads {
-		if h, ok := heldDecision(dc, th.Bead, threadApprovalPending(th)); ok {
+		if h, ok := heldDecision(dc, th.Task, threadApprovalPending(th)); ok {
 			holds[h.Key] = decisionBatchItem{Hold: h, Summary: sanitizeDesktopLine(desktopNeedsMeSummary(th), notifyMaxSummaryRunes)}
 		}
 	}
@@ -559,7 +559,7 @@ func runDecisionBatch(env decisionBatchEnv, threads []Thread, all []Bead, now ti
 
 // runDecisionBatchLocked is runDecisionBatch's state update under the lock.
 // It sets *out to the batch to send, if one is due.
-func runDecisionBatchLocked(env decisionBatchEnv, dc DecisionsConfig, holds map[string]decisionBatchItem, threads []Thread, all []Bead, now time.Time, out **decisionBatchSummary) error {
+func runDecisionBatchLocked(env decisionBatchEnv, dc DecisionsConfig, holds map[string]decisionBatchItem, threads []Thread, all []Task, now time.Time, out **decisionBatchSummary) error {
 	st, err := loadDecisionBatchState()
 	if err != nil {
 		return err
@@ -614,8 +614,8 @@ func runDecisionBatchLocked(env decisionBatchEnv, dc DecisionsConfig, holds map[
 }
 
 // decisionBatchCatchup is the catch-up snapshot the batch counts from.
-func decisionBatchCatchup(env decisionBatchEnv, threads []Thread, all []Bead, prev digestState, now time.Time) (Catchup, digestState) {
-	var closed []Bead
+func decisionBatchCatchup(env decisionBatchEnv, threads []Thread, all []Task, prev digestState, now time.Time) (Catchup, digestState) {
+	var closed []Task
 	for _, b := range all {
 		if b.Status == StatusClosed {
 			closed = append(closed, b)
@@ -683,29 +683,29 @@ func markQueueHeld(dc DecisionsConfig, items []queueItem, now time.Time) {
 			continue
 		}
 		pending := it.row.agent != nil && it.row.agent.Status == "blocked"
-		if at, ok := v.heldUntil(it.row.bead, pending); ok {
+		if at, ok := v.heldUntil(it.row.task, pending); ok {
 			it.heldUntil = at.In(now.Location())
 		}
 	}
 }
 
 // markContextHeld sets HeldUntil on each context thread whose question is
-// held for a decision batch. threads are the live threads by bead.
+// held for a decision batch. threads are the live threads by task.
 func markContextHeld(dc DecisionsConfig, items []contextThread, threads []Thread, now time.Time) {
 	if !dc.batchEnabled() {
 		return
 	}
 	byID := make(map[string]Thread, len(threads))
 	for _, th := range threads {
-		byID[th.Bead.ID] = th
+		byID[th.Task.ID] = th
 	}
 	v := loadDecisionBatchView(dc, now)
 	for i := range items {
-		th, ok := byID[items[i].Bead]
+		th, ok := byID[items[i].Task]
 		if !ok || items[i].Folded {
 			continue
 		}
-		if at, ok := v.heldUntil(th.Bead, threadApprovalPending(th)); ok {
+		if at, ok := v.heldUntil(th.Task, threadApprovalPending(th)); ok {
 			items[i].HeldUntil = &at
 		}
 	}

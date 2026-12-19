@@ -9,12 +9,12 @@ import (
 	"time"
 )
 
-// This is the single exhaustive precedence matrix for non-closed beads. Each
+// This is the single exhaustive precedence matrix for non-closed tasks. Each
 // row lists outcomes for: no PR, OPEN, ready OPEN, failing OPEN, MERGED, CLOSED.
 // Every row runs both with and without rolling-out and through every view.
 func TestThreadStateMatrixAndViews(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	rows := []struct{ bead, agent, want string }{
+	rows := []struct{ task, agent, want string }{
 		{StatusInProgress, "", "N N R F M N"},
 		{StatusInProgress, "working", "W W R F M W"},
 		{StatusInProgress, "idle", "I D R F M I"},
@@ -68,8 +68,8 @@ func TestThreadStateMatrixAndViews(t *testing.T) {
 	for _, row := range rows {
 		for col, code := range strings.Fields(row.want) {
 			for _, rolling := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/pr%d/rollout=%v", row.bead, row.agent, col, rolling), func(t *testing.T) {
-					b := Bead{ID: "task-1", Status: row.bead, UpdatedAt: t0}
+				t.Run(fmt.Sprintf("%s/%s/pr%d/rollout=%v", row.task, row.agent, col, rolling), func(t *testing.T) {
+					b := Task{ID: "task-1", Status: row.task, UpdatedAt: t0}
 					if rolling {
 						b.Labels = []string{LabelRollingOut}
 					}
@@ -118,7 +118,7 @@ func TestThreadStateMatrixAndViews(t *testing.T) {
 
 func assertThreadViews(t *testing.T, cfg Config, th Thread, group Group, section Section) {
 	t.Helper()
-	b := th.Bead
+	b := th.Task
 	st := TickerState{PRs: map[string]PR{}, Threads: map[string]Snapshot{}}
 	var agents []Agent
 	byName := map[string]Agent{}
@@ -129,20 +129,20 @@ func assertThreadViews(t *testing.T, cfg Config, th Thread, group Group, section
 		snap.AgentStatus, snap.AgentSeq = th.Agent.Status, th.Agent.Seq
 	}
 	st.Threads[b.ID] = snap
-	in := digestInputs{cfg: cfg, open: []Bead{b}, agents: byName, branch: map[string]string{}, prs: map[string]DigestPR{}}
+	in := digestInputs{cfg: cfg, open: []Task{b}, agents: byName, branch: map[string]string{}, prs: map[string]DigestPR{}}
 	if th.PR != nil {
 		st.PRs[b.ID] = *th.PR
 		in.branch[b.ID], in.prs[th.PR.URL] = th.PR.URL, digestObservation(*th.PR)
 	}
 	in.ticker = st
-	rows := buildRows(cfg, boardData{Beads: []Bead{b}, Agents: agents, State: st}, sortPriority)
+	rows := buildRows(cfg, boardData{Tasks: []Task{b}, Agents: agents, State: st}, sortPriority)
 	if len(rows) != 2 || rows[1].group != group || rows[1].state.Kind != th.derived().Kind {
 		t.Fatalf("board disagrees: %+v, want %s", rows, group)
 	}
 	// A slow bd show must not overwrite the row's state with stale status.
 	stale := b
 	stale.Status = StatusNeedsMe
-	detail := strings.Join(texts(detailLines(rows[1], &beadDetail{full: &stale}, 100)), "\n")
+	detail := strings.Join(texts(detailLines(rows[1], &taskDetail{full: &stale}, 100)), "\n")
 	if strings.Contains(detail, "\nWaiting on you\n") != (group == GroupNeedsYou) {
 		t.Fatalf("detail disagrees: %s", detail)
 	}
@@ -151,7 +151,7 @@ func assertThreadViews(t *testing.T, cfg Config, th Thread, group Group, section
 	if it.Section != section || it.State.Kind != th.derived().Kind || it.State.Waiting != th.derived().Waiting {
 		t.Fatalf("digest disagrees: %+v, want %+v", it, th.derived())
 	}
-	r := buildReportFor(cfg, t0, nil, []Bead{b}, nil, st)
+	r := buildReportFor(cfg, t0, nil, []Task{b}, nil, st)
 	if (len(r.NeedsYou) == 1) != (group == GroupNeedsYou) {
 		t.Fatalf("report needs-you disagrees: %+v", r)
 	}
@@ -173,9 +173,9 @@ func assertThreadViews(t *testing.T, cfg Config, th Thread, group Group, section
 }
 
 func TestThreadWaitingReasonsAndDisplayAge(t *testing.T) {
-	th := thread(bead(StatusNeedsMe), agent("idle", 1), nil)
-	th.Bead.Notes = "RUN: login\nwhy: interactive"
-	th.Bead.UpdatedAt = t0.Add(-staleNeedsYou)
+	th := thread(task(StatusNeedsMe), agent("idle", 1), nil)
+	th.Task.Notes = "RUN: login\nwhy: interactive"
+	th.Task.UpdatedAt = t0.Add(-staleNeedsYou)
 	s := th.derived()
 	if s.Waiting != WaitCommand || s.Command != "login" || s.stale(t0) || !s.stale(t0.Add(time.Second)) {
 		t.Fatalf("command/age = %+v", s)
@@ -189,7 +189,7 @@ func TestThreadWaitingReasonsAndDisplayAge(t *testing.T) {
 		t.Fatal("answered command is still offered")
 	}
 	for _, status := range []string{StatusOpen, StatusInProgress, StatusBlocked} {
-		th.Bead.Status = status
+		th.Task.Status = status
 		if th.derived().Waiting != "" {
 			t.Fatal("historical RUN became a new question")
 		}
@@ -200,7 +200,7 @@ func TestThreadWaitingReasonsAndDisplayAge(t *testing.T) {
 }
 
 func TestBackgroundWakeSurvivesViewsUntilObservationChanges(t *testing.T) {
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = "Question: proceed?"
 	th := thread(b, agent("working", 3), nil)
 	th.HeldWake = true
@@ -208,18 +208,18 @@ func TestBackgroundWakeSurvivesViewsUntilObservationChanges(t *testing.T) {
 	st := TickerState{Threads: map[string]Snapshot{b.ID: prev}}
 	for _, tc := range []struct {
 		name  string
-		bead  Bead
+		task  Task
 		agent Agent
 		want  bool
 	}{
 		{"same observation", b, *th.Agent, true},
 		{"new turn", b, *agent("working", 4), false},
 		{"settled", b, *agent("idle", 4), false},
-		{"answered status", bead(StatusInProgress), *th.Agent, false},
-		{"new question", bead(StatusNeedsMe), *th.Agent, false},
+		{"answered status", task(StatusInProgress), *th.Agent, false},
+		{"new question", task(StatusNeedsMe), *th.Agent, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := threadFor(Config{}, st, tc.bead, map[string]Agent{agentName(b.ID): tc.agent})
+			got := threadFor(Config{}, st, tc.task, map[string]Agent{agentName(b.ID): tc.agent})
 			if got.HeldWake != tc.want {
 				t.Fatalf("HeldWake=%v, want %v", got.HeldWake, tc.want)
 			}
@@ -228,7 +228,7 @@ func TestBackgroundWakeSurvivesViewsUntilObservationChanges(t *testing.T) {
 }
 
 func TestOnePRSelectorAcrossAdapters(t *testing.T) {
-	b := Bead{ID: "task-1", Status: StatusInProgress, Notes: "PR: https://github.com/example/app/pull/2\nPR: https://github.com/example/app/pull/3"}
+	b := Task{ID: "task-1", Status: StatusInProgress, Notes: "PR: https://github.com/example/app/pull/2\nPR: https://github.com/example/app/pull/3"}
 	now := time.Now()
 	own := *readyPR()
 	own.Number, own.URL, own.Head = 1, "https://github.com/example/app/pull/1", "topic/task-1-work"
@@ -244,7 +244,7 @@ func TestOnePRSelectorAcrossAdapters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			own.State = tc.state
 			byURL := map[string]PR{older.URL: older, newer.URL: newer}
-			selected, merged, ok := prForBead(b, "topic/", []PR{own}, byURL, nil)
+			selected, merged, ok := prForTask(b, "topic/", []PR{own}, byURL, nil)
 			if !ok || selected.Number != tc.want {
 				t.Fatalf("ticker pick %+v", selected)
 			}
@@ -261,7 +261,7 @@ func TestOnePRSelectorAcrossAdapters(t *testing.T) {
 			for _, p := range []PR{own, older, newer} {
 				light[p.URL] = digestObservation(p)
 			}
-			pick, count := pickPR(beadPRURLs(b, map[string]string{b.ID: own.URL}), light)
+			pick, count := pickPR(taskPRURLs(b, map[string]string{b.ID: own.URL}), light)
 			if pick == nil || pick.Number != tc.want || count != boolInt(tc.state == "OPEN") {
 				t.Fatalf("digest pick %+v (%d)", pick, count)
 			}
@@ -277,7 +277,7 @@ func TestOnePRSelectorAcrossAdapters(t *testing.T) {
 		t.Fatalf("URL-less fixture PRs must stay distinct: %+v", s)
 	}
 	// Another thread's PR in notes is just a reference, not delivery.
-	if p, _, ok := prForBead(b, "topic/", nil, map[string]PR{newer.URL: newer}, func(PR) string { return "task-2" }); ok {
+	if p, _, ok := prForTask(b, "topic/", nil, map[string]PR{newer.URL: newer}, func(PR) string { return "task-2" }); ok {
 		t.Fatalf("another thread's delivery selected: %+v", p)
 	}
 }
@@ -366,7 +366,7 @@ func TestIgnoreChecksMatchingAndSummary(t *testing.T) {
 
 func TestIgnoreChecksThreadStateAndViews(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	b := Bead{ID: "task-1", Status: StatusInProgress, Title: "Queue worker", UpdatedAt: t0, Notes: "PR: https://github.com/example/app/pull/7"}
+	b := Task{ID: "task-1", Status: StatusInProgress, Title: "Queue worker", UpdatedAt: t0, Notes: "PR: https://github.com/example/app/pull/7"}
 	a := Agent{Name: b.ID, Status: "idle", Seq: 4}
 	pr := PR{
 		Number:         7,
@@ -412,19 +412,19 @@ func TestIgnoreChecksThreadStateAndViews(t *testing.T) {
 	}
 
 	// Board, detail, digest fallback, report, and context all agree.
-	rows := buildRows(cfg, boardData{Beads: []Bead{b}, Agents: []Agent{a}, State: st}, sortPriority)
+	rows := buildRows(cfg, boardData{Tasks: []Task{b}, Agents: []Agent{a}, State: st}, sortPriority)
 	if len(rows) != 2 || rows[1].group != GroupReview || rows[1].state.Gate != GateReview {
 		t.Fatalf("board = %+v, want GroupReview", rows)
 	}
-	detail := strings.Join(texts(detailLines(rows[1], &beadDetail{full: &b}, 120)), "\n")
+	detail := strings.Join(texts(detailLines(rows[1], &taskDetail{full: &b}, 120)), "\n")
 	if !strings.Contains(detail, "1 passed, 1 advisory failing (CI / Scan (report-only))") {
 		t.Fatalf("detail missing non-blocking advisory summary:\n%s", detail)
 	}
-	d, _ := buildDigest(digestInputs{cfg: cfg, open: []Bead{b}, agents: byName, ticker: st, branch: map[string]string{}, prs: map[string]DigestPR{}}, digestState{}, nil, t0)
+	d, _ := buildDigest(digestInputs{cfg: cfg, open: []Task{b}, agents: byName, ticker: st, branch: map[string]string{}, prs: map[string]DigestPR{}}, digestState{}, nil, t0)
 	if it := item(t, d, b.ID); it.Section != SecWaiting || it.State.Gate != GateReview || it.PR == nil || it.PR.Checks != "SUCCESS" {
 		t.Fatalf("digest fallback = %+v (PR=%+v), want review/SUCCESS", it, it.PR)
 	}
-	r := buildReportFor(cfg, t0, nil, []Bead{b}, nil, st)
+	r := buildReportFor(cfg, t0, nil, []Task{b}, nil, st)
 	reportTh := th
 	reportTh.Level = ""
 	if len(r.InFlight) != 1 || r.InFlight[0].Derived.Gate != GateReview || r.InFlight[0].State != stateLine(reportTh) {

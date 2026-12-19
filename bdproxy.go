@@ -239,10 +239,10 @@ func bdProxyPostgresGetenv(base func(string) string, actor string) func(string) 
 		base = os.Getenv
 	}
 	return func(key string) string {
-		if key == "BEADS_ACTOR" {
+		if key == compatEnvTasksActor {
 			return actor
 		}
-		if strings.HasPrefix(key, "BEADS_") {
+		if strings.HasPrefix(key, compatEnvTasksPrefix) {
 			return ""
 		}
 		return base(key)
@@ -308,7 +308,7 @@ func bdProxyWith(cfg Config, args []string, rt bdProxyRuntime) error {
 
 func bdProxyCompatEnv(host string, cfg Config, rt bdProxyRuntime, actor string) bdCompatEnv {
 	pgCfg := cfg
-	pgCfg.BeadsDir = ""
+	pgCfg.TasksDir = ""
 	getenv := bdProxyPostgresGetenv(rt.getenv, actor)
 	env := liveBDCompatEnv(commandEnv{
 		Cfg:    pgCfg,

@@ -341,7 +341,7 @@ const (
 type qmpActor struct {
 	Kind        string         `json:"kind"`
 	Name        string         `json:"name,omitempty"`
-	Bead        string         `json:"bead,omitempty"`
+	Task        string         `json:"bead,omitempty"` // compat: phase B (#434)
 	Claim       string         `json:"claim,omitempty"`
 	Attestation qmpAttestation `json:"attestation"`
 }
@@ -377,7 +377,7 @@ type qmpAttestation struct {
 // presence is recorded on a claimed actor, so an agent that says it acts
 // for the operator is visible as one.
 var qmpHarnessEnv = []string{
-	"QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE", layerEnv, layerEnvLegacy,
+	compatEnvTask, "QUARTERMASTER_ROLE", layerEnv, layerEnvLegacy,
 	"PI_CODING_AGENT", "CLAUDECODE", "HERDR_ENV", "HERDR_PANE_ID",
 }
 
@@ -396,7 +396,7 @@ func qmpHarnessVars(getenv func(string) string) []string {
 // environment and its --by claim. Anyone naming the operator is recorded as
 // the operator at level claimed, with the context that shows what made the
 // claim; anyone else is an agent: the background coordinator by its layer,
-// the desk by its layer, a worker by its bead. Without those, only the
+// the desk by its layer, a worker by its task. Without those, only the
 // claims a local agent makes today (worker, inbox-runner) name the kind;
 // any other claim, ticker, verifier or desk included, is the coordinator,
 // since the system actors never arrive by the CLI and the desk is known by
@@ -408,7 +408,7 @@ func qmpLocalActor(cfg Config, getenv func(string) string, by, via string, tty *
 	if layer == "" {
 		layer = strings.TrimSpace(getenv(layerEnvLegacy))
 	}
-	bead := strings.TrimSpace(getenv("QUARTERMASTER_BEAD"))
+	task := strings.TrimSpace(getenv(compatEnvTask))
 	att := qmpAttestation{
 		Via:     via,
 		Layer:   layer,
@@ -429,8 +429,8 @@ func qmpLocalActor(cfg Config, getenv func(string) string, by, via string, tty *
 		a.Kind, a.Name = qmpKindCoordinator, coordinatorExecActor
 	case layer == layerDesk:
 		a.Kind, a.Name = qmpKindDesk, qmpKindDesk
-	case bead != "":
-		a.Kind, a.Bead = qmpKindWorker, bead
+	case task != "":
+		a.Kind, a.Task = qmpKindWorker, task
 	case by == qmpKindWorker || by == qmpKindInboxRunner:
 		a.Kind = by
 	default:
@@ -798,7 +798,7 @@ var qmpEventKindRE = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$`)
 
 // qmpSubject is what an event is about.
 type qmpSubject struct {
-	Bead     string `json:"bead,omitempty"`
+	Task     string `json:"bead,omitempty"` // compat: phase B (#434)
 	Run      string `json:"run,omitempty"`
 	Decision string `json:"decision,omitempty"`
 	Message  string `json:"message,omitempty"`
@@ -839,7 +839,7 @@ func (qmpJournalSink) Emit(e qmpEvent) error {
 	if err != nil {
 		return err
 	}
-	return appendJournal(journalRecord{At: e.At, Kind: journalQMP, Bead: e.Subject.Bead, Class: -1, Action: e.Kind, Text: string(b)})
+	return appendJournal(journalRecord{At: e.At, Kind: journalQMP, Task: e.Subject.Task, Class: -1, Action: e.Kind, Text: string(b)})
 }
 
 var (

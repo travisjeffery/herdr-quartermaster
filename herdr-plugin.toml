@@ -2,7 +2,7 @@ id = "quartermaster"
 name = "Quartermaster"
 version = "0.8.0"
 min_herdr_version = "0.9.1"
-description = "One coordinator, a worktree and agent per bead, beads as the only record."
+description = "One coordinator, a worktree and agent per task, tasks as the only record."
 platforms = ["linux", "macos"]
 
 [[build]]
@@ -25,7 +25,7 @@ command = ["bin/quartermaster", "action", "board"]
 
 [[actions]]
 id = "digest"
-title = "Quartermaster: digest of every open bead (the last hourly one)"
+title = "Quartermaster: digest of every open task (the last hourly one)"
 contexts = ["global", "workspace"]
 command = ["bin/quartermaster", "action", "digest"]
 
@@ -43,31 +43,31 @@ command = ["bin/quartermaster", "desk"]
 
 [[actions]]
 id = "focus-clipboard"
-title = "Quartermaster: focus or start the bead on the clipboard"
+title = "Quartermaster: focus or start the task on the clipboard"
 contexts = ["global", "workspace"]
 command = ["bin/quartermaster", "focus"]
 
 [[actions]]
 id = "focus-clipboard-codex"
-title = "Quartermaster: focus or start the bead on the clipboard (Codex)"
+title = "Quartermaster: focus or start the task on the clipboard (Codex)"
 contexts = ["global", "workspace"]
 command = ["bin/quartermaster", "focus", "--agent", "codex"]
 
 [[actions]]
 id = "focus-clipboard-muse"
-title = "Quartermaster: focus or start the bead on the clipboard (Muse Code)"
+title = "Quartermaster: focus or start the task on the clipboard (Muse Code)"
 contexts = ["global", "workspace"]
 command = ["bin/quartermaster", "focus", "--agent", "muse"]
 
 [[actions]]
 id = "focus-clipboard-pi"
-title = "Quartermaster: focus or start the bead on the clipboard (pi)"
+title = "Quartermaster: focus or start the task on the clipboard (pi)"
 contexts = ["global", "workspace"]
 command = ["bin/quartermaster", "focus", "--agent", "pi"]
 
 [[actions]]
 id = "focus-clipboard-agy"
-title = "Quartermaster: focus or start the bead on the clipboard (Antigravity)"
+title = "Quartermaster: focus or start the task on the clipboard (Antigravity)"
 contexts = ["global", "workspace"]
 command = ["bin/quartermaster", "focus", "--agent", "agy"]
 

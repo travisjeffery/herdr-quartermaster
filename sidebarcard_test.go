@@ -7,7 +7,7 @@ import (
 )
 
 func TestSidebarTitleConciseWithPRAndRepo(t *testing.T) {
-	b := bead(StatusInProgress)
+	b := task(StatusInProgress)
 	b.Title = "Fix the login redirect loop on expired sessions"
 	pr := openPR()
 	pr.URL = "https://github.com/example/web/pull/128"
@@ -25,7 +25,7 @@ func TestSidebarTitleConciseWithPRAndRepo(t *testing.T) {
 }
 
 func TestSidebarTitleLongRepoKeepsPRNumber(t *testing.T) {
-	b := bead(StatusInProgress)
+	b := task(StatusInProgress)
 	b.Title = "Fix the login redirect loop on expired sessions everywhere"
 	pr := openPR()
 	pr.URL = "https://github.com/example/a-very-long-repository-name/pull/128"
@@ -40,7 +40,7 @@ func TestSidebarTitleLongRepoKeepsPRNumber(t *testing.T) {
 }
 
 func TestSidebarTitleRepoLabelAndBarePR(t *testing.T) {
-	b := bead(StatusInProgress)
+	b := task(StatusInProgress)
 	b.Labels = []string{"repo:api"}
 	if got := sidebarTitle(thread(b, agent("idle", 1), nil)); got != "Fix the thing · api" {
 		t.Errorf("repo-label title = %q, want %q", got, "Fix the thing · api")
@@ -49,7 +49,7 @@ func TestSidebarTitleRepoLabelAndBarePR(t *testing.T) {
 	if got := sidebarTitle(thread(b, agent("idle", 1), openPR())); got != "Fix the thing · PR #7" {
 		t.Errorf("bare-PR title = %q, want %q", got, "Fix the thing · PR #7")
 	}
-	merged := Thread{Bead: b, Agent: agent("done", 1), Merged: []PR{{Number: 9, State: "MERGED", URL: "https://github.com/example/api/pull/9", MergedAt: time.Now()}}}
+	merged := Thread{Task: b, Agent: agent("done", 1), Merged: []PR{{Number: 9, State: "MERGED", URL: "https://github.com/example/api/pull/9", MergedAt: time.Now()}}}
 	if got := sidebarTitle(merged); got != "Fix the thing · api#9" {
 		t.Errorf("merged title = %q, want %q", got, "Fix the thing · api#9")
 	}
@@ -58,13 +58,13 @@ func TestSidebarTitleRepoLabelAndBarePR(t *testing.T) {
 func TestSidebarStatePlainEnglish(t *testing.T) {
 	pr := openPR()
 	pr.ReviewDecision = "APPROVED"
-	if got := sidebarState(thread(bead(StatusInProgress), agent("idle", 1), pr)); got != "in review · approved" {
+	if got := sidebarState(thread(task(StatusInProgress), agent("idle", 1), pr)); got != "in review · approved" {
 		t.Errorf("approved state = %q, want %q", got, "in review · approved")
 	}
-	if got := sidebarState(thread(bead(StatusInProgress), agent("working", 1), nil)); got != "working" {
+	if got := sidebarState(thread(task(StatusInProgress), agent("working", 1), nil)); got != "working" {
 		t.Errorf("working state = %q, want %q", got, "working")
 	}
-	if got := sidebarState(thread(bead(StatusInProgress), agent("working", 1), openPR("build", "lint"))); got != "checks failing" {
+	if got := sidebarState(thread(task(StatusInProgress), agent("working", 1), openPR("build", "lint"))); got != "checks failing" {
 		t.Errorf("failing state = %q, want the plain phrase without check names", got)
 	}
 }
@@ -78,7 +78,7 @@ func TestSidebarStateNeverLeaksMachinery(t *testing.T) {
 	pr.URL = "https://github.com/example/web/pull/7"
 	pr.Policy = &MergePolicy{Allowed: false, Reason: "task merge authorization unavailable per policy dump"}
 	pr.Gate = &MergeGate{Head: "deadbeef", OpenThreads: 3}
-	th := thread(bead(StatusInProgress), agent("working", 1), pr)
+	th := thread(task(StatusInProgress), agent("working", 1), pr)
 	th.Level = "L7"
 	th.Linear = "ENG-9999"
 	th.Checks.IgnoredFailing = []string{"advisory verifier scan output"}
@@ -102,7 +102,7 @@ func TestSidebarStateNeverLeaksMachinery(t *testing.T) {
 }
 
 func TestSidebarStateNeedsYouRunCommand(t *testing.T) {
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.Notes = "QUESTION: pick one\nRUN: secret-internal-command --with-flags"
 	got := sidebarState(thread(b, agent("idle", 1), nil))
 	if got != "needs you · run command" {
@@ -135,7 +135,7 @@ func TestSidebarStateChildProgress(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			th := thread(bead(StatusInProgress), agent("working", 1), nil)
+			th := thread(task(StatusInProgress), agent("working", 1), nil)
 			th.OpenChildren = tc.open
 			th.ClosedChildren = tc.closed
 			th.TotalChildren = tc.total
@@ -165,7 +165,7 @@ func TestSidebarStateAge(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			b := bead(StatusInProgress)
+			b := task(StatusInProgress)
 			b.UpdatedAt = tc.updatedAt
 			th := thread(b, agent("working", 1), nil)
 			if got := sidebarStateAt(th, tc.now); got != tc.want {
@@ -179,7 +179,7 @@ func TestSidebarStateConservativeStale(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
 	t.Run("active working thread never marked stale", func(t *testing.T) {
-		b := bead(StatusInProgress)
+		b := task(StatusInProgress)
 		b.UpdatedAt = now.Add(-10 * 24 * time.Hour)
 		th := thread(b, agent("working", 1), nil)
 		th.LikelyStale = true
@@ -189,7 +189,7 @@ func TestSidebarStateConservativeStale(t *testing.T) {
 	})
 
 	t.Run("idle fresh vs past 24h vs likely stale", func(t *testing.T) {
-		b := bead(StatusInProgress)
+		b := task(StatusInProgress)
 		b.UpdatedAt = now.Add(-2 * time.Hour)
 		if got := sidebarStateAt(thread(b, agent("idle", 1), nil), now); got != "idle · 2h" {
 			t.Errorf("fresh idle = %q, want %q", got, "idle · 2h")
@@ -206,7 +206,7 @@ func TestSidebarStateConservativeStale(t *testing.T) {
 	})
 
 	t.Run("no agent fresh vs past 24h", func(t *testing.T) {
-		b := bead(StatusInProgress)
+		b := task(StatusInProgress)
 		b.UpdatedAt = now.Add(-2 * time.Hour)
 		if got := sidebarStateAt(thread(b, nil, nil), now); got != "no agent · 2h" {
 			t.Errorf("fresh no agent = %q, want %q", got, "no agent · 2h")
@@ -218,7 +218,7 @@ func TestSidebarStateConservativeStale(t *testing.T) {
 	})
 
 	t.Run("blocked threshold is 7d", func(t *testing.T) {
-		b := bead(StatusBlocked)
+		b := task(StatusBlocked)
 		b.UpdatedAt = now.Add(-3 * 24 * time.Hour)
 		if got := sidebarStateAt(thread(b, nil, nil), now); got != "blocked · 3d" {
 			t.Errorf("fresh blocked = %q, want %q", got, "blocked · 3d")
@@ -230,7 +230,7 @@ func TestSidebarStateConservativeStale(t *testing.T) {
 	})
 
 	t.Run("needs you conservative over overnight wait", func(t *testing.T) {
-		b := bead(StatusNeedsMe)
+		b := task(StatusNeedsMe)
 		b.UpdatedAt = now.Add(-5 * time.Hour)
 		if got := sidebarStateAt(thread(b, agent("idle", 1), nil), now); got != "needs you · 5h" {
 			t.Errorf("overnight needs you = %q, want %q", got, "needs you · 5h")
@@ -246,7 +246,7 @@ func TestSidebarStateConservativeStalePRsAndGuards(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
 	t.Run("fresh PR and recently reviewed PR not marked stale", func(t *testing.T) {
-		b := bead(StatusInProgress)
+		b := task(StatusInProgress)
 		b.UpdatedAt = now.Add(-3 * 24 * time.Hour)
 		if got := sidebarStateAt(thread(b, agent("idle", 1), openPR()), now); got != "in review · 3d" {
 			t.Errorf("3d review PR = %q, want %q", got, "in review · 3d")
@@ -271,7 +271,7 @@ func TestSidebarStateConservativeStalePRsAndGuards(t *testing.T) {
 	})
 
 	t.Run("pending checks and active runs suppress stale", func(t *testing.T) {
-		b := bead(StatusInProgress)
+		b := task(StatusInProgress)
 		b.UpdatedAt = now.Add(-10 * 24 * time.Hour)
 		prPending := openPR()
 		prPending.Checks = []Check{{Name: "ci", Status: "IN_PROGRESS"}}
@@ -290,7 +290,7 @@ func TestSidebarStateConservativeStalePRsAndGuards(t *testing.T) {
 	})
 
 	t.Run("merged and rolling out never marked stale", func(t *testing.T) {
-		b := bead(StatusInProgress)
+		b := task(StatusInProgress)
 		b.UpdatedAt = now.Add(-10 * 24 * time.Hour)
 		mergedPR := &PR{Number: 7, State: "MERGED"}
 		thMerged := thread(b, agent("idle", 1), mergedPR)
@@ -308,7 +308,7 @@ func TestSidebarStateConservativeStalePRsAndGuards(t *testing.T) {
 	})
 
 	t.Run("stale-rejected label suppresses stale hint", func(t *testing.T) {
-		b := bead(StatusInProgress)
+		b := task(StatusInProgress)
 		b.UpdatedAt = now.Add(-10 * 24 * time.Hour)
 		b.Labels = []string{LabelStaleRejected}
 		th := thread(b, agent("idle", 1), nil)
@@ -355,48 +355,48 @@ func TestSidebarStateOpeningWordsPreservedForColorRules(t *testing.T) {
 		th           Thread
 	}{
 		{"needs you", "needs you", "2/5", 2, 3, func() Thread {
-			b := bead(StatusNeedsMe)
+			b := task(StatusNeedsMe)
 			b.UpdatedAt = updated
 			return thread(b, agent("idle", 1), nil)
 		}()},
 		{"merged", "merged", "5/5", 5, 0, func() Thread {
-			b := bead(StatusInProgress)
+			b := task(StatusInProgress)
 			b.UpdatedAt = updated
 			return thread(b, agent("idle", 1), &PR{Number: 7, State: "MERGED"})
 		}()},
 		{"ready to merge", "ready to merge", "2/5", 2, 3, func() Thread {
-			b := bead(StatusInProgress)
+			b := task(StatusInProgress)
 			b.UpdatedAt = updated
 			return thread(b, agent("idle", 1), readyPR)
 		}()},
 		{"in review", "in review", "2/5", 2, 3, func() Thread {
-			b := bead(StatusInProgress)
+			b := task(StatusInProgress)
 			b.UpdatedAt = updated
 			return thread(b, agent("idle", 1), openPR())
 		}()},
 		{"rolling out", "rolling out", "2/5", 2, 3, func() Thread {
-			b := bead(StatusInProgress)
+			b := task(StatusInProgress)
 			b.UpdatedAt = updated
 			b.Labels = []string{LabelRollingOut}
 			return thread(b, agent("idle", 1), &PR{Number: 7, State: "MERGED"})
 		}()},
 		{"checks failing", "checks failing", "2/5", 2, 3, func() Thread {
-			b := bead(StatusInProgress)
+			b := task(StatusInProgress)
 			b.UpdatedAt = updated
 			return thread(b, agent("working", 1), openPR("build"))
 		}()},
 		{"idle", "idle", "2/5", 2, 3, func() Thread {
-			b := bead(StatusInProgress)
+			b := task(StatusInProgress)
 			b.UpdatedAt = updated
 			return thread(b, agent("idle", 1), nil)
 		}()},
 		{"working", "working", "2/5", 2, 3, func() Thread {
-			b := bead(StatusInProgress)
+			b := task(StatusInProgress)
 			b.UpdatedAt = updated
 			return thread(b, agent("working", 1), nil)
 		}()},
-		{"blocked", "blocked", "2/5", 2, 3, func() Thread { b := bead(StatusBlocked); b.UpdatedAt = updated; return thread(b, nil, nil) }()},
-		{"no agent", "no agent", "2/5", 2, 3, func() Thread { b := bead(StatusInProgress); b.UpdatedAt = updated; return thread(b, nil, nil) }()},
+		{"blocked", "blocked", "2/5", 2, 3, func() Thread { b := task(StatusBlocked); b.UpdatedAt = updated; return thread(b, nil, nil) }()},
+		{"no agent", "no agent", "2/5", 2, 3, func() Thread { b := task(StatusInProgress); b.UpdatedAt = updated; return thread(b, nil, nil) }()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -418,7 +418,7 @@ func TestSidebarStateOpeningWordsPreservedForColorRules(t *testing.T) {
 
 func TestSidebarStateRespectsMaxAndKeepsPriorityTokens(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.UpdatedAt = now.Add(-10 * 24 * time.Hour)
 	b.Notes = "RUN: apply-step"
 	pr := openPR()
@@ -456,7 +456,7 @@ func TestSidebarStateRespectsMaxAndKeepsPriorityTokens(t *testing.T) {
 
 func TestSidebarStateEnrichedNeverLeaksMachinery(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	b := bead(StatusNeedsMe)
+	b := task(StatusNeedsMe)
 	b.UpdatedAt = now.Add(-8 * 24 * time.Hour)
 	b.Notes = "QUESTION: verify https://internal.example/run/123\nRUN: secret-deploy --token=xyz\nlikely_stale: merged PR https://github.com/example/web/pull/99"
 	pr := openPR()
@@ -493,7 +493,7 @@ func TestSidebarStateEnrichedNeverLeaksMachinery(t *testing.T) {
 }
 
 func TestChildCounts(t *testing.T) {
-	beads := []Bead{
+	tasks := []Task{
 		{ID: "parent-1", Status: StatusInProgress},
 		{ID: "parent-1.1", Status: StatusClosed, Parent: "parent-1"},
 		{ID: "parent-1.2", Status: StatusClosed, Parent: "parent-1", Dependencies: []Dependency{{DependsOn: "parent-1", Type: "parent-child"}}},
@@ -501,7 +501,7 @@ func TestChildCounts(t *testing.T) {
 		{ID: "child-via-dep", Status: StatusOpen, Dependencies: []Dependency{{DependsOn: "parent-1", Type: "parent-child"}}},
 		{ID: "unrelated-blocked", Status: StatusOpen, Dependencies: []Dependency{{DependsOn: "parent-1", Type: "blocks"}}},
 	}
-	counts := childCounts(beads)
+	counts := childCounts(tasks)
 	got := counts["parent-1"]
 	if got.Closed != 2 || got.Open != 2 || got.Total() != 4 {
 		t.Fatalf("childCounts[parent-1] = %+v (total %d), want closed=2 open=2 total=4", got, got.Total())

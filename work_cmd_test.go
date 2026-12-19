@@ -582,14 +582,14 @@ func TestWorkCmdRefusesWritesAnswerAndArbitraryArgv(t *testing.T) {
 	}
 }
 
-func TestWorkCmdWorkerBeadScope(t *testing.T) {
+func TestWorkCmdWorkerTaskScope(t *testing.T) {
 	// Worker assigned to work-0143 can read its own run with agent projection,
-	// gets uniform not_found for foreign bead work-0142, and sees only work-0143 in list.
+	// gets uniform not_found for foreign task work-0142, and sees only work-0143 in list.
 	workerEnv := map[string]string{"QUARTERMASTER_BEAD": "work-0143"}
 
 	env, buf := workTestEnv(testUnifiedStateDir, workerEnv)
 	if err := workCmd(env, []string{"get", testGoalDoneCanonical, "--json"}); err != nil {
-		t.Fatalf("worker own-bead get: %v", err)
+		t.Fatalf("worker own-task get: %v", err)
 	}
 	var own WorkRunEnvelope
 	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &own); err != nil {
@@ -599,12 +599,12 @@ func TestWorkCmdWorkerBeadScope(t *testing.T) {
 		t.Fatalf("worker projection redactions = %v, want operator_free_text + host_paths", own.Redactions)
 	}
 
-	// Foreign bead returns uniform not_found (exit 11).
+	// Foreign task returns uniform not_found (exit 11).
 	env, buf = workTestEnv(testUnifiedStateDir, workerEnv)
 	err := workCmd(env, []string{"get", testGoalParkedCanonical, "--json"})
 	assertExitCode(t, err, qmpExitNotFound)
 	if qe := decodeJSONError(t, buf.Bytes()); qe.Error.Code != qmpNotFound {
-		t.Fatalf("foreign bead err = %+v, want not_found", qe.Error)
+		t.Fatalf("foreign task err = %+v, want not_found", qe.Error)
 	}
 
 	// List returns only work-0143 runs (2 runs in fixture).
@@ -620,8 +620,8 @@ func TestWorkCmdWorkerBeadScope(t *testing.T) {
 		t.Fatalf("worker list count = %d, want 2", len(list.Runs))
 	}
 	for _, r := range list.Runs {
-		if r.Bead != "work-0143" {
-			t.Fatalf("worker list leaked foreign bead %q", r.Bead)
+		if r.Task != "work-0143" {
+			t.Fatalf("worker list leaked foreign task %q", r.Task)
 		}
 	}
 
@@ -630,7 +630,7 @@ func TestWorkCmdWorkerBeadScope(t *testing.T) {
 	err = workCmd(env, []string{"get", testGoalDoneCanonical, "--json"})
 	assertExitCode(t, err, qmpExitNotPermitted)
 	if qe := decodeJSONError(t, buf.Bytes()); qe.Error.Code != qmpNotAuthorized {
-		t.Fatalf("invalid worker bead err = %+v, want not_authorized", qe.Error)
+		t.Fatalf("invalid worker task err = %+v, want not_authorized", qe.Error)
 	}
 }
 

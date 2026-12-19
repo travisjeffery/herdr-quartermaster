@@ -34,7 +34,7 @@ type harnessState struct {
 	Exercised bool   `json:"exercised,omitempty"`
 
 	// pi-rpc tracking
-	RPCBead                   string `json:"rpc_bead,omitempty"`
+	RPCTask                   string `json:"rpc_bead,omitempty"` // compat: phase B (#434)
 	RPCSupervisorPID          int    `json:"rpc_supervisor_pid,omitempty"`
 	RPCSupervisorStart        string `json:"rpc_supervisor_start,omitempty"`
 	RPCChildPID               int    `json:"rpc_child_pid,omitempty"`
@@ -209,7 +209,7 @@ func (e *sandboxEnv) loadState() (*harnessState, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &harnessState{
-				RPCBead:                  "b-1",
+				RPCTask:                  "b-1",
 				SimulatedExtraDeliveries: map[string]int{},
 			}, nil
 		}
@@ -219,8 +219,8 @@ func (e *sandboxEnv) loadState() (*harnessState, error) {
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return nil, err
 	}
-	if st.RPCBead == "" {
-		st.RPCBead = "b-1"
+	if st.RPCTask == "" {
+		st.RPCTask = "b-1"
 	}
 	if st.SimulatedExtraDeliveries == nil {
 		st.SimulatedExtraDeliveries = map[string]int{}

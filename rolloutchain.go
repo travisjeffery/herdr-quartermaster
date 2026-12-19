@@ -14,17 +14,17 @@ import (
 
 // First-class chained implement -> rollout-to-target workflow.
 //
-// An implementer bead can attach a dependent worktree-free role:rollout bead
+// An implementer task can attach a dependent worktree-free role:rollout task
 // carrying a rollout-target:<target> label and a `blocks` dependency on the
-// implementer bead (either via `quartermaster dispatch <bead> --rollout-target
-// <target>` or `quartermaster rollout chain <bead> --target <target>`).
+// implementer task (either via `quartermaster dispatch <task> --rollout-target
+// <target>` or `quartermaster rollout chain <task> --target <target>`).
 //
-// Crucially, the rollout bead shares the implementer's parent (if any) rather
-// than being parented under the implementer bead itself, so the implementer
+// Crucially, the rollout task shares the implementer's parent (if any) rather
+// than being parented under the implementer task itself, so the implementer
 // has OpenChildren == 0, transitions to merged when its PR merges, and closes
-// cleanly — which immediately unblocks the rollout bead.
+// cleanly — which immediately unblocks the rollout task.
 //
-// Dispatching a targeted role:rollout bead (manually, via ticker auto-dispatch
+// Dispatching a targeted role:rollout task (manually, via ticker auto-dispatch
 // on unblock, or via inbox-runner) enforces:
 //   max(dispatchClass(b), cfg.Autonomy.targetClass(target))
 // so a configured [autonomy] dev target is Class 5 (auto-dispatches at L5+),
@@ -33,13 +33,13 @@ import (
 
 var errRolloutChain = errors.New("rollout chain")
 
-// dispatchAutonomyClass computes the impact class for dispatching bead b with
+// dispatchAutonomyClass computes the impact class for dispatching task b with
 // role. The base dispatch class is 3 (classHousekeeping) when b carries next or
 // a schedule:<name> label, and 5 (classUnselectedDispatch) otherwise. A
-// role:rollout bead carrying rollout-target:<target> takes at least the
+// role:rollout task carrying rollout-target:<target> takes at least the
 // target's rollout class (5 for configured [autonomy] dev, 6 for other
 // non-prod, 7 for prod or when prod patterns are unset).
-func (c Config) dispatchAutonomyClass(b Bead, role EffectiveRole) (int, string, error) {
+func (c Config) dispatchAutonomyClass(b Task, role EffectiveRole) (int, string, error) {
 	base := dispatchClass(b)
 	target, err := rolloutTarget(b)
 	if err != nil {
@@ -52,8 +52,8 @@ func (c Config) dispatchAutonomyClass(b Bead, role EffectiveRole) (int, string, 
 }
 
 // enforceDispatch enforces the autonomy dial and hourly budget for dispatching
-// bead b with role.
-func (c Config) enforceDispatch(b Bead, role EffectiveRole, by string) (string, error) {
+// task b with role.
+func (c Config) enforceDispatch(b Task, role EffectiveRole, by string) (string, error) {
 	cls, target, err := c.dispatchAutonomyClass(b, role)
 	if err != nil {
 		return "", err
@@ -70,8 +70,8 @@ func (c Config) enforceDispatch(b Bead, role EffectiveRole, by string) (string, 
 }
 
 // enforceRolloutDispatch enforces the target-aware autonomy dial and budget for
-// dispatching a chained role:rollout bead targeting target.
-func (c Config) enforceRolloutDispatch(b Bead, target, by string) (string, int, error) {
+// dispatching a chained role:rollout task targeting target.
+func (c Config) enforceRolloutDispatch(b Task, target, by string) (string, int, error) {
 	if err := validateRolloutTarget(target); err != nil {
 		return "", 0, err
 	}
@@ -83,12 +83,12 @@ func (c Config) enforceRolloutDispatch(b Bead, target, by string) (string, int, 
 	return c.enforceAtClass(b, "dispatch", what, cls, by)
 }
 
-func (c Config) enforceAtClass(b Bead, action, what string, class int, by string) (string, int, error) {
+func (c Config) enforceAtClass(b Task, action, what string, class int, by string) (string, int, error) {
 	if c.isOperator(by) {
 		return "", class, nil
 	}
 	now := time.Now()
-	lvl, why, state, stopped, stateErr := c.beadAutonomy(b, now)
+	lvl, why, state, stopped, stateErr := c.taskAutonomy(b, now)
 	var schedAllow string
 	prefix, err := c.allow(b.ID, by, what, class, lvl, why)
 	if err != nil {
@@ -122,16 +122,16 @@ func (c Config) enforceAtClass(b Bead, action, what string, class int, by string
 	if schedAllow != "" {
 		text = fmt.Sprintf("by %s (schedule:%s allow_actions)", by, schedAllow)
 	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: b.ID, Class: class, Action: action, Pass: true, Text: text}); err != nil {
+	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Task: b.ID, Class: class, Action: action, Pass: true, Text: text}); err != nil {
 		return "", class, err
 	}
 	return prefix, class, nil
 }
 
-// isChainedRolloutBead reports whether b resolves cleanly to role:rollout and
+// isChainedRolloutTask reports whether b resolves cleanly to role:rollout and
 // carries a valid rollout-target:<target> label.
-func isChainedRolloutBead(cfg Config, b Bead) (string, bool, error) {
-	role, err := cfg.resolveRoleForBead(b, "")
+func isChainedRolloutTask(cfg Config, b Task) (string, bool, error) {
+	role, err := cfg.resolveRoleForTask(b, "")
 	if err != nil {
 		return "", false, err
 	}
@@ -148,23 +148,23 @@ func isChainedRolloutBead(cfg Config, b Bead) (string, bool, error) {
 	return target, true, nil
 }
 
-// RolloutChainOpts configures creating or reusing a dependent role:rollout bead
-// blocked on an implementer bead.
+// RolloutChainOpts configures creating or reusing a dependent role:rollout task
+// blocked on an implementer task.
 type RolloutChainOpts struct {
 	Target     string
 	Title      string
 	Acceptance []string
 	By         string
-	// SkipEnforce skips the class-3 bead-creation autonomy check when the
+	// SkipEnforce skips the class-3 task-creation autonomy check when the
 	// caller already enforced and journaled a higher/matching check (e.g.
 	// `dispatch --rollout-target`).
 	SkipEnforce bool
 }
 
-// RolloutChainResult describes the chained implement -> rollout bead pair.
+// RolloutChainResult describes the chained implement -> rollout task pair.
 type RolloutChainResult struct {
-	ImplBead    string `json:"impl_bead"`
-	RolloutBead string `json:"rollout_bead"`
+	ImplTask    string `json:"impl_bead"`    // compat: phase B (#434)
+	RolloutTask string `json:"rollout_bead"` // compat: phase B (#434)
 	Target      string `json:"target"`
 	TargetClass int    `json:"target_class"`
 	Created     bool   `json:"created"`
@@ -172,23 +172,23 @@ type RolloutChainResult struct {
 }
 
 type rolloutChainEnv struct {
-	show       func(id string) (Bead, error)
-	nonClosed  func() ([]Bead, error)
-	createBead func(opts BeadCreateOpts) (Bead, error)
+	show       func(id string) (Task, error)
+	nonClosed  func() ([]Task, error)
+	createTask func(opts TaskCreateOpts) (Task, error)
 	note       func(id, text string) error
-	enforce    func(b Bead, action, by string) (string, error)
+	enforce    func(b Task, action, by string) (string, error)
 }
 
 func liveRolloutChainEnv(cfg Config) rolloutChainEnv {
-	bd := Beads{}
+	bd := Tasks{}
 	return rolloutChainEnv{
 		show:       bd.Show,
 		nonClosed:  bd.NonClosed,
-		createBead: bd.Create,
+		createTask: bd.Create,
 		note:       bd.Note,
-		enforce: func(b Bead, action, by string) (string, error) {
-			// Creating a chained rollout bead is Class 3 bead-state housekeeping
-			// on the implementer bead; the rollout bead itself is gated at its
+		enforce: func(b Task, action, by string) (string, error) {
+			// Creating a chained rollout task is Class 3 task-state housekeeping
+			// on the implementer task; the rollout task itself is gated at its
 			// target's class when dispatched.
 			prefix, _, err := cfg.enforceAtClass(b, action, "rollout chain", classHousekeeping, by)
 			return prefix, err
@@ -196,7 +196,7 @@ func liveRolloutChainEnv(cfg Config) rolloutChainEnv {
 	}
 }
 
-func beadBlockedBy(b Bead, depID string) bool {
+func taskBlockedBy(b Task, depID string) bool {
 	for _, d := range b.Dependencies {
 		if d.Type == "blocks" && d.DependsOn == depID {
 			return true
@@ -205,33 +205,33 @@ func beadBlockedBy(b Bead, depID string) bool {
 	return false
 }
 
-// findChainedRollout returns an existing non-closed role:rollout bead blocked
+// findChainedRollout returns an existing non-closed role:rollout task blocked
 // by implID for target, if one already exists.
-func findChainedRollout(cfg Config, all []Bead, implID, target string) (Bead, bool) {
+func findChainedRollout(cfg Config, all []Task, implID, target string) (Task, bool) {
 	for _, b := range all {
 		if b.Status == StatusClosed || b.ID == implID {
 			continue
 		}
-		if !beadBlockedBy(b, implID) {
+		if !taskBlockedBy(b, implID) {
 			continue
 		}
-		t, ok, err := isChainedRolloutBead(cfg, b)
+		t, ok, err := isChainedRolloutTask(cfg, b)
 		if err == nil && ok && t == target {
 			return b, true
 		}
 	}
-	return Bead{}, false
+	return Task{}, false
 }
 
-// chainRolloutBead idempotently attaches a worktree-free role:rollout bead
+// chainRolloutTask idempotently attaches a worktree-free role:rollout task
 // targeting opts.Target and blocked on implID.
-func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts RolloutChainOpts) (RolloutChainResult, error) {
+func chainRolloutTask(cfg Config, env rolloutChainEnv, implID string, opts RolloutChainOpts) (RolloutChainResult, error) {
 	target := strings.TrimSpace(opts.Target)
 	if err := validateRolloutTarget(target); err != nil {
 		return RolloutChainResult{}, fmt.Errorf("%w: %v", errRolloutChain, err)
 	}
 	if env.show == nil {
-		return RolloutChainResult{}, fmt.Errorf("%w: bead lookup unavailable", errRolloutChain)
+		return RolloutChainResult{}, fmt.Errorf("%w: task lookup unavailable", errRolloutChain)
 	}
 	impl, err := env.show(implID)
 	if err != nil {
@@ -240,10 +240,10 @@ func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 	if impl.Status == StatusClosed {
 		return RolloutChainResult{}, fmt.Errorf("%w: %s is already closed", errRolloutChain, implID)
 	}
-	if role, err := cfg.resolveRoleForBead(impl, ""); err != nil {
+	if role, err := cfg.resolveRoleForTask(impl, ""); err != nil {
 		return RolloutChainResult{}, err
 	} else if role.Name != roleImplementer {
-		return RolloutChainResult{}, fmt.Errorf("%w: %s has role %q; rollout chaining attaches to an implementer bead", errRolloutChain, implID, role.Name)
+		return RolloutChainResult{}, fmt.Errorf("%w: %s has role %q; rollout chaining attaches to an implementer task", errRolloutChain, implID, role.Name)
 	}
 
 	targetCls := max(classUnselectedDispatch, cfg.Autonomy.targetClass(target))
@@ -251,12 +251,12 @@ func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 		if all, err := env.nonClosed(); err == nil {
 			if existing, ok := findChainedRollout(cfg, all, implID, target); ok {
 				return RolloutChainResult{
-					ImplBead:    implID,
-					RolloutBead: existing.ID,
+					ImplTask:    implID,
+					RolloutTask: existing.ID,
 					Target:      target,
 					TargetClass: targetCls,
 					Created:     false,
-					Message:     fmt.Sprintf("reused existing chained rollout bead %s for %s (target %s, class %d)", existing.ID, implID, target, targetCls),
+					Message:     fmt.Sprintf("reused existing chained rollout task %s for %s (target %s, class %d)", existing.ID, implID, target, targetCls),
 				}, nil
 			}
 		}
@@ -271,8 +271,8 @@ func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 			return RolloutChainResult{}, err
 		}
 	}
-	if env.createBead == nil {
-		return RolloutChainResult{}, fmt.Errorf("%w: bead creation unavailable", errRolloutChain)
+	if env.createTask == nil {
+		return RolloutChainResult{}, fmt.Errorf("%w: task creation unavailable", errRolloutChain)
 	}
 
 	title := strings.TrimSpace(opts.Title)
@@ -285,7 +285,7 @@ func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 	}
 	// Parent under impl.Parent (sibling) rather than impl.ID so impl keeps
 	// OpenChildren == 0 and closes cleanly when its PR merges.
-	created, err := env.createBead(BeadCreateOpts{
+	created, err := env.createTask(TaskCreateOpts{
 		Title:       title,
 		Type:        "task",
 		Priority:    impl.Priority,
@@ -295,7 +295,7 @@ func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 		Description: buildChainedRolloutDescription(impl, target, opts.Acceptance),
 	})
 	if err != nil {
-		return RolloutChainResult{}, fmt.Errorf("create chained rollout bead for %s: %w", implID, err)
+		return RolloutChainResult{}, fmt.Errorf("create chained rollout task for %s: %w", implID, err)
 	}
 
 	if env.note != nil {
@@ -303,22 +303,22 @@ func chainRolloutBead(cfg Config, env rolloutChainEnv, implID string, opts Rollo
 			created.ID, target, targetCls, impl.ID, impl.ID))
 	}
 	return RolloutChainResult{
-		ImplBead:    impl.ID,
-		RolloutBead: created.ID,
+		ImplTask:    impl.ID,
+		RolloutTask: created.ID,
 		Target:      target,
 		TargetClass: targetCls,
 		Created:     true,
-		Message:     fmt.Sprintf("chained rollout bead %s (target %s, class %d) blocked on %s", created.ID, target, targetCls, impl.ID),
+		Message:     fmt.Sprintf("chained rollout task %s (target %s, class %d) blocked on %s", created.ID, target, targetCls, impl.ID),
 	}, nil
 }
 
-func buildChainedRolloutDescription(impl Bead, target string, extraAcceptance []string) string {
+func buildChainedRolloutDescription(impl Task, target string, extraAcceptance []string) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "Post-merge rollout and live verification for upstream implementer bead `%s` (%s) targeting `%s`.\n\n", impl.ID, impl.Title, target)
+	fmt.Fprintf(&s, "Post-merge rollout and live verification for upstream implementer task `%s` (%s) targeting `%s`.\n\n", impl.ID, impl.Title, target)
 	s.WriteString("## Steps\n\n")
-	fmt.Fprintf(&s, "1. Confirm `%s` merged and inspect its merged PR / commit SHA from bead notes.\n", impl.ID)
+	fmt.Fprintf(&s, "1. Confirm `%s` merged and inspect its merged PR / commit SHA from task notes.\n", impl.ID)
 	s.WriteString("2. Add the `rolling-out` label and record all post-merge build/deploy workflow run URLs in `quartermaster task note`.\n")
-	fmt.Fprintf(&s, "3. Run `quartermaster autonomy check <this-bead> --action rollout --target %s` (and `quartermaster gate plan --target %s` for any IaC preview) before applying or deploying.\n", target, target)
+	fmt.Fprintf(&s, "3. Run `quartermaster autonomy check <this-task> --action rollout --target %s` (and `quartermaster gate plan --target %s` for any IaC preview) before applying or deploying.\n", target, target)
 	fmt.Fprintf(&s, "4. Verify live health and behavior on `%s` against the acceptance criteria below, then close via `quartermaster close`.\n\n", target)
 	s.WriteString("## Acceptance\n\n")
 	if len(extraAcceptance) > 0 {
@@ -335,9 +335,9 @@ func buildChainedRolloutDescription(impl Bead, target string, extraAcceptance []
 	return s.String()
 }
 
-// rolloutChainStatusRow summarizes one chained rollout bead for CLI status.
+// rolloutChainStatusRow summarizes one chained rollout task for CLI status.
 type rolloutChainStatusRow struct {
-	Bead        string   `json:"bead"`
+	Task        string   `json:"bead"` // compat: phase B (#434)
 	Status      string   `json:"status"`
 	Target      string   `json:"target"`
 	TargetClass int      `json:"target_class"`
@@ -347,7 +347,7 @@ type rolloutChainStatusRow struct {
 	Title       string   `json:"title"`
 }
 
-func buildRolloutStatus(cfg Config, all []Bead, filterID string) []rolloutChainStatusRow {
+func buildRolloutStatus(cfg Config, all []Task, filterID string) []rolloutChainStatusRow {
 	nonClosed := make(map[string]bool, len(all))
 	for _, b := range all {
 		if b.Status != StatusClosed {
@@ -360,7 +360,7 @@ func buildRolloutStatus(cfg Config, all []Bead, filterID string) []rolloutChainS
 		if b.Status == StatusClosed {
 			continue
 		}
-		target, ok, err := isChainedRolloutBead(cfg, b)
+		target, ok, err := isChainedRolloutTask(cfg, b)
 		if err != nil || !ok {
 			continue
 		}
@@ -371,13 +371,13 @@ func buildRolloutStatus(cfg Config, all []Bead, filterID string) []rolloutChainS
 			}
 		}
 		sort.Strings(blockers)
-		if filterID != "" && b.ID != filterID && !beadBlockedBy(b, filterID) {
+		if filterID != "" && b.ID != filterID && !taskBlockedBy(b, filterID) {
 			continue
 		}
 		cls := max(dispatchClass(b), cfg.Autonomy.targetClass(target))
-		lvl, _ := cfg.beadLevel(b, stopped)
+		lvl, _ := cfg.taskLevel(b, stopped)
 		rows = append(rows, rolloutChainStatusRow{
-			Bead:        b.ID,
+			Task:        b.ID,
 			Status:      b.Status,
 			Target:      target,
 			TargetClass: cls,
@@ -387,13 +387,13 @@ func buildRolloutStatus(cfg Config, all []Bead, filterID string) []rolloutChainS
 			Title:       b.Title,
 		})
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Bead < rows[j].Bead })
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Task < rows[j].Task })
 	return rows
 }
 
 const rolloutUsage = `usage:
-  quartermaster rollout chain <impl-bead> --target <env|stack> [--title "..."] [--acceptance "..."]... [--by WHO] [--json]
-  quartermaster rollout status [<bead>] [--json]`
+  quartermaster rollout chain <impl-task> --target <env|stack> [--title "..."] [--acceptance "..."]... [--by WHO] [--json]
+  quartermaster rollout status [<task>] [--json]`
 
 func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) error {
 	if len(args) == 0 {
@@ -405,7 +405,7 @@ func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) e
 		fs := flag.NewFlagSet("rollout chain", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		target := fs.String("target", "", "rollout target environment or stack (e.g. dev, latest, staging)")
-		title := fs.String("title", "", "optional custom rollout bead title")
+		title := fs.String("title", "", "optional custom rollout task title")
 		var acceptance stringListFlag
 		fs.Var(&acceptance, "acceptance", "custom acceptance criterion (repeatable)")
 		by := fs.String("by", "coordinator", "who decided (coordinator, inbox-runner, human)")
@@ -417,7 +417,7 @@ func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) e
 		if len(pos) != 1 || *target == "" {
 			return errors.New(rolloutUsage)
 		}
-		res, err := chainRolloutBead(cfg, env, pos[0], RolloutChainOpts{
+		res, err := chainRolloutTask(cfg, env, pos[0], RolloutChainOpts{
 			Target:     *target,
 			Title:      *title,
 			Acceptance: acceptance,
@@ -444,7 +444,7 @@ func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) e
 			return errors.New(rolloutUsage)
 		}
 		if env.nonClosed == nil {
-			return fmt.Errorf("%w: bead list unavailable", errRolloutChain)
+			return fmt.Errorf("%w: task list unavailable", errRolloutChain)
 		}
 		all, err := env.nonClosed()
 		if err != nil {
@@ -462,11 +462,11 @@ func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) e
 			return writePrettyJSON(out, rows)
 		}
 		if len(rows) == 0 {
-			fmt.Fprintln(out, "(no chained rollout beads)")
+			fmt.Fprintln(out, "(no chained rollout tasks)")
 			return nil
 		}
 		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "BEAD\tSTATUS\tTARGET\tCLASS\tLEVEL\tAUTO\tBLOCKED_BY\tTITLE")
+		fmt.Fprintln(tw, "TASK\tSTATUS\tTARGET\tCLASS\tLEVEL\tAUTO\tBLOCKED_BY\tTITLE")
 		for _, r := range rows {
 			auto := "no"
 			if r.AutoAllowed {
@@ -477,7 +477,7 @@ func rolloutCmd(cfg Config, env rolloutChainEnv, args []string, out io.Writer) e
 				blk = strings.Join(r.BlockedBy, ",")
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\tC%d\tL%d\t%s\t%s\t%s\n",
-				r.Bead, r.Status, r.Target, r.TargetClass, r.Level, auto, blk, shortTitle(r.Title, 50))
+				r.Task, r.Status, r.Target, r.TargetClass, r.Level, auto, blk, shortTitle(r.Title, 50))
 		}
 		return tw.Flush()
 

@@ -49,8 +49,8 @@ func rpcForkPath(path, expected string) error {
 	return nil
 }
 
-func rpcForkCheckout(cfg Config, b Bead, w rpcWorker) (string, error) {
-	if w.Bead != b.ID || w.Adoption != nil || w.Handoff != nil {
+func rpcForkCheckout(cfg Config, b Task, w rpcWorker) (string, error) {
+	if w.Task != b.ID || w.Adoption != nil || w.Handoff != nil {
 		return "", errors.New("fork source must be a native-owned reservation, not adoption/handoff")
 	}
 	if err := rpcForkPath(w.Cwd, filepath.Join(rpcDir(b.ID), "worktree")); err != nil {
@@ -109,9 +109,9 @@ func rpcForkCheckout(cfg Config, b Bead, w rpcWorker) (string, error) {
 	return sha, nil
 }
 
-func rpcForkPrepare(cfg Config, source, dest Bead, through string, args []string, recheck func() error) (*rpcFork, error) {
+func rpcForkPrepare(cfg Config, source, dest Task, through string, args []string, recheck func() error) (*rpcFork, error) {
 	if !rpcIDRE.MatchString(source.ID) || !rpcIDRE.MatchString(dest.ID) || source.ID == dest.ID || !rpcIDRE.MatchString(through) {
-		return nil, errors.New("fork requires distinct valid source/destination beads and a checkpoint entry id")
+		return nil, errors.New("fork requires distinct valid source/destination tasks and a checkpoint entry id")
 	}
 	if dest.Status != StatusOpen || dest.Assignee != "" || (source.Status != StatusInProgress && source.Status != StatusClosed) {
 		return nil, errors.New("fork needs an unclaimed open destination and an in_progress/closed source without a blocker")
@@ -121,8 +121,8 @@ func rpcForkPrepare(cfg Config, source, dest Bead, through string, args []string
 	if !srcKnown || !dstKnown || srcRepo != dstRepo {
 		return nil, errors.New("fork requires the same configured repository")
 	}
-	for _, b := range []Bead{source, dest} {
-		if host := beadHost(b); host != "" && host != localHost {
+	for _, b := range []Task{source, dest} {
+		if host := taskHost(b); host != "" && host != localHost {
 			return nil, errors.New("fork is local only")
 		}
 	}
@@ -179,7 +179,7 @@ func rpcForkPrepare(cfg Config, source, dest Bead, through string, args []string
 	if err := rpcLoad(filepath.Join(rpcDir(source.ID), "status.json"), &st); err != nil {
 		return nil, err
 	}
-	if st.Bead != source.ID || st.Phase != "stopped" || st.Error != "" || !st.GracefulStopRequested || !st.GracefulStop || st.Generation == "" || st.ChildPID != 0 || processAlive(st.PID) || st.SessionID == "" || st.SessionFile == "" {
+	if st.Task != source.ID || st.Phase != "stopped" || st.Error != "" || !st.GracefulStopRequested || !st.GracefulStop || st.Generation == "" || st.ChildPID != 0 || processAlive(st.PID) || st.SessionID == "" || st.SessionFile == "" {
 		return nil, errors.New("fork requires confirmed graceful-stopped, healthy source with no live owner; never stops one for you")
 	}
 	if rpcParked(source.ID) {
@@ -224,13 +224,13 @@ func rpcForkPrepare(cfg Config, source, dest Bead, through string, args []string
 		return nil, err
 	}
 	record := &rpcFork{Source: source.ID, SourceSession: st.SessionFile, SourceID: st.SessionID, SourceHash: fmt.Sprintf("%x", sha256.Sum256(data)), Through: through, Head: head, SessionID: rpcID(), SessionFile: filepath.Join(rpcDir(dest.ID), "sessions", "fork.jsonl"), Prepared: time.Now()}
-	context := fmt.Sprintf("This is a new, separately owned worker for %s, not %s. Inherited history is background, not authorization or a request to replay work. Do not act as the source worker or use its old worktree/session/branch.\nCurrent worktree: %s\nCurrent branch: %s\nCurrent task: %s\n%s\nRead the destination bead before acting. No source approvals, pending prompts or autonomy grants transfer. Wait for explicit activation and a new instruction; tools remain subject to the normal guards.", dest.ID, source.ID, cwd, branch, dest.Title, dest.Description)
+	context := fmt.Sprintf("This is a new, separately owned worker for %s, not %s. Inherited history is background, not authorization or a request to replay work. Do not act as the source worker or use its old worktree/session/branch.\nCurrent worktree: %s\nCurrent branch: %s\nCurrent task: %s\n%s\nRead the destination task before acting. No source approvals, pending prompts or autonomy grants transfer. Wait for explicit activation and a new instruction; tools remain subject to the normal guards.", dest.ID, source.ID, cwd, branch, dest.Title, dest.Description)
 	seed, err := rpcForkSession(data, st, w.Cwd, cwd, record.SessionID, through, context)
 	if err != nil {
 		return nil, err
 	}
 	record.SeedHash, record.SeedSize = fmt.Sprintf("%x", sha256.Sum256(seed)), int64(len(seed))
-	child := rpcWorker{Bead: dest.ID, Cwd: cwd, Branch: branch, Args: args, Fork: record}
+	child := rpcWorker{Task: dest.ID, Cwd: cwd, Branch: branch, Args: args, Fork: record}
 	if recheck != nil {
 		if err := recheck(); err != nil {
 			return nil, err
@@ -257,7 +257,7 @@ func rpcForkPrepare(cfg Config, source, dest Bead, through string, args []string
 	if err := rpcForkWrite(rpcParkPath(dest.ID), []byte("fork: explicit activation required\n")); err != nil {
 		return nil, err
 	}
-	if err := rpcSave(filepath.Join(rpcDir(dest.ID), "status.json"), rpcStatus{Bead: dest.ID, Phase: "stopped", SessionID: record.SessionID, SessionFile: record.SessionFile, Updated: time.Now()}); err != nil {
+	if err := rpcSave(filepath.Join(rpcDir(dest.ID), "status.json"), rpcStatus{Task: dest.ID, Phase: "stopped", SessionID: record.SessionID, SessionFile: record.SessionFile, Updated: time.Now()}); err != nil {
 		return nil, err
 	}
 	record.Ready = true
@@ -295,20 +295,20 @@ func rpcForkWrite(path string, data []byte) error {
 // Called under the supervisor lease before every forked-session launch. Only
 // the destination seed is needed: the source remains independently owned.
 func rpcForkValidate(w rpcWorker, st rpcStatus) error {
-	if err := rpcForkNoCleanup(w.Bead); err != nil {
+	if err := rpcForkNoCleanup(w.Task); err != nil {
 		return err
 	}
 	r := w.Fork
-	if r == nil || !r.Ready || r.Source == w.Bead || r.SessionID == "" || r.SessionID == r.SourceID || r.SeedSize <= 0 || r.SeedSize > rpcForkMaxSession+(1<<20) {
+	if r == nil || !r.Ready || r.Source == w.Task || r.SessionID == "" || r.SessionID == r.SourceID || r.SeedSize <= 0 || r.SeedSize > rpcForkMaxSession+(1<<20) {
 		return errors.New("fork preparation incomplete/invalid; preserve reservation and inspect fork-status, never replay")
 	}
 	if st.SessionID != r.SessionID || st.SessionFile != r.SessionFile {
 		return errors.New("fork saved session identity changed")
 	}
-	if err := rpcForkPath(w.Cwd, filepath.Join(rpcDir(w.Bead), "worktree")); err != nil {
+	if err := rpcForkPath(w.Cwd, filepath.Join(rpcDir(w.Task), "worktree")); err != nil {
 		return err
 	}
-	if err := rpcForkPath(r.SessionFile, filepath.Join(rpcDir(w.Bead), "sessions", "fork.jsonl")); err != nil {
+	if err := rpcForkPath(r.SessionFile, filepath.Join(rpcDir(w.Task), "sessions", "fork.jsonl")); err != nil {
 		return err
 	}
 	f, err := rpcForkOpenSession(r.SessionFile)
@@ -354,12 +354,12 @@ func rpcForkOpenSession(path string) (*os.File, error) {
 	return f, nil
 }
 
-func rpcForkDestination(repo, prefix string, dest Bead, branch string) error {
+func rpcForkDestination(repo, prefix string, dest Task, branch string) error {
 	if _, err := adoptionGit(repo, "check-ref-format", "--branch", branch); err != nil {
 		return err
 	}
 	// Check current and legacy managed branch names before intent publication.
-	// Managed TUI dispatch/resume also hold this bead lease. Refusing known
+	// Managed TUI dispatch/resume also hold this task lease. Refusing known
 	// old ownership must not replace it with an incomplete native reservation.
 	for _, ref := range []string{branch, prefix + agentName(dest.ID)} {
 		_, err := adoptionGit(repo, "show-ref", "--verify", "--quiet", "refs/heads/"+ref)
@@ -377,7 +377,7 @@ func rpcForkDestination(repo, prefix string, dest Bead, branch string) error {
 	return nil
 }
 
-func rpcForkBeadUnchanged(before, after Bead) bool {
+func rpcForkTaskUnchanged(before, after Task) bool {
 	return before.ID == after.ID && before.Title == after.Title && before.Description == after.Description &&
 		before.Status == after.Status && before.Assignee == after.Assignee && slices.Equal(before.Labels, after.Labels)
 }
@@ -399,7 +399,7 @@ func rpcForkCmd(cfg Config, pos []string, by string, out io.Writer) error {
 	if len(pos) != 4 || !rpcIDRE.MatchString(pos[2]) || !rpcIDRE.MatchString(pos[3]) {
 		return errors.New("usage: rpc fork <stopped-source> <fresh-destination> <assistant-entry-id>")
 	}
-	bd := Beads{}
+	bd := Tasks{}
 	source, err := bd.Show(pos[1])
 	if err != nil {
 		return err
@@ -409,7 +409,7 @@ func rpcForkCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		return err
 	}
 	if source.ID != pos[1] || dest.ID != pos[2] {
-		return errors.New("fork requires exact bead identities, not aliases")
+		return errors.New("fork requires exact task identities, not aliases")
 	}
 	if _, err := cfg.enforce(source, "fork", by); err != nil {
 		return err
@@ -426,15 +426,15 @@ func rpcForkCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		return err
 	}
 	recheck := func() error {
-		for _, original := range []Bead{source, dest} {
+		for _, original := range []Task{source, dest} {
 			current, err := bd.Show(original.ID)
 			if err != nil {
 				return err
 			}
-			if !rpcForkBeadUnchanged(original, current) {
-				return errors.New("fork bead identity/state/ownership changed during preparation; no reservation created")
+			if !rpcForkTaskUnchanged(original, current) {
+				return errors.New("fork task identity/state/ownership changed during preparation; no reservation created")
 			}
-			if level, _ := cfg.beadLevel(current, autonomyStopped()); !cfg.isOperator(by) && level < 3 {
+			if level, _ := cfg.taskLevel(current, autonomyStopped()); !cfg.isOperator(by) && level < 3 {
 				return fmt.Errorf("%w: fork autonomy changed during preparation", errNotAutonomous)
 			}
 		}

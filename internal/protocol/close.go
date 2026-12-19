@@ -1,15 +1,15 @@
 package protocol
 
-// BeadStatus is a task status as the close refusals report it.
-type BeadStatus string
+// TaskStatus is a task status as the close refusals report it.
+type TaskStatus string
 
 const (
-	BeadStatusOpen       BeadStatus = "open"
-	BeadStatusInProgress BeadStatus = "in_progress"
-	BeadStatusBlocked    BeadStatus = "blocked"
-	BeadStatusNeedsMe    BeadStatus = "needs_me"
-	BeadStatusPaused     BeadStatus = "paused"
-	BeadStatusClosed     BeadStatus = "closed"
+	TaskStatusOpen       TaskStatus = "open"
+	TaskStatusInProgress TaskStatus = "in_progress"
+	TaskStatusBlocked    TaskStatus = "blocked"
+	TaskStatusNeedsMe    TaskStatus = "needs_me"
+	TaskStatusPaused     TaskStatus = "paused"
+	TaskStatusClosed     TaskStatus = "closed"
 )
 
 // Close-proof values reported in close_unproven details.
@@ -21,9 +21,9 @@ const (
 )
 
 // NewDelegatedCloseDisabledError is the 503 every delegated CLOSE gets.
-func NewDelegatedCloseDisabledError(taskState BeadStatus) *ProtocolError {
+func NewDelegatedCloseDisabledError(taskState TaskStatus) *ProtocolError {
 	if taskState == "" {
-		taskState = BeadStatusOpen
+		taskState = TaskStatusOpen
 	}
 	return newOrderedError(
 		CodeUnsupportedAuthority,
@@ -38,24 +38,24 @@ func NewDelegatedCloseDisabledError(taskState BeadStatus) *ProtocolError {
 	)
 }
 
-// RefuseDelegatedClose refuses a delegated CLOSE of beadID. runID names a
+// RefuseDelegatedClose refuses a delegated CLOSE of taskID. runID names a
 // pre-existing delegated close job ("" for a new request) and taskState is
 // the task's current status. A pre-existing job whose task is already closed
 // gets 409 already_closed_by_other_attempt; everything else gets the 503 of
 // NewDelegatedCloseDisabledError, with effects_disposition "disabled" in its
 // details.
-func RefuseDelegatedClose(beadID, runID string, taskState BeadStatus) *ProtocolError {
+func RefuseDelegatedClose(taskID, runID string, taskState TaskStatus) *ProtocolError {
 	if taskState == "" {
-		taskState = BeadStatusOpen
+		taskState = TaskStatusOpen
 	}
-	if runID != "" && taskState == BeadStatusClosed {
+	if runID != "" && taskState == TaskStatusClosed {
 		return NewError(CodeInvalidTransition, map[string]any{
 			"reason":              "already_closed_by_other_attempt",
 			"effects_disposition": "disabled",
-			"task_state":          string(BeadStatusClosed),
+			"task_state":          string(TaskStatusClosed),
 			"exempt_admissions":   0,
 			"close_admissions":    0,
-		}, "Pre-existing delegated CLOSE %s targets bead %s which is already closed by another actor (no legacy mutation, no synthetic success).", runID, beadID)
+		}, "Pre-existing delegated CLOSE %s targets task %s which is already closed by another actor (no legacy mutation, no synthetic success).", runID, taskID)
 	}
 	perr := NewDelegatedCloseDisabledError(taskState)
 	if perr.Details == nil {
@@ -78,7 +78,7 @@ func RefuseExcludedCloseWriter(writerKind string) *ProtocolError {
 			"writer":            writerKind,
 			"exempt_admissions": 0,
 			"close_admissions":  0,
-		}, "verify is advisory flag-only and excluded from closing beads outside ApplyWait.")
+		}, "verify is advisory flag-only and excluded from closing tasks outside ApplyWait.")
 	case "orphanfinish", "ticker":
 		return NewError(CodeNotAuthorized, map[string]any{
 			"reason":            "excluded_close_writer",
@@ -92,7 +92,7 @@ func RefuseExcludedCloseWriter(writerKind string) *ProtocolError {
 			"writer":            writerKind,
 			"exempt_admissions": 0,
 			"close_admissions":  0,
-		}, "Direct close writer %q is excluded from closing beads outside ApplyWait.", writerKind)
+		}, "Direct close writer %q is excluded from closing tasks outside ApplyWait.", writerKind)
 	}
 }
 
@@ -112,5 +112,5 @@ func RefuseHelperClose(writerKind string) *ProtocolError {
 		"writer":            writerKind,
 		"exempt_admissions": 0,
 		"close_admissions":  0,
-	}, "Helper sub-bead cleanup requires ApplyWait; raw bd close is forbidden.")
+	}, "Helper sub-task cleanup requires ApplyWait; raw bd close is forbidden.")
 }

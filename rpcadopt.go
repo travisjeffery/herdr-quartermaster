@@ -1,7 +1,7 @@
 package main
 
 // Adoption is deliberately pi-to-pi and local. It never kills a process,
-// closes a pane, claims a bead, guesses a session, or sends a model prompt.
+// closes a pane, claims a task, guesses a session, or sends a model prompt.
 // Prepare reserves before an operator stops the old worker. Adopt proves the
 // saved owner is gone and the checkout unchanged before starting parked RPC.
 import (
@@ -25,7 +25,7 @@ import (
 
 type rpcAdoption struct {
 	Source      Agent           `json:"source"`
-	Bead        Bead            `json:"bead_snapshot"`
+	Task        Task            `json:"bead_snapshot"` // compat: phase B (#434)
 	PIDs        []int           `json:"old_pids"`
 	Owners      []adoptionOwner `json:"old_process_identities"`
 	ShellPID    int             `json:"shell_pid"`
@@ -336,16 +336,16 @@ func adoptionEnvValue(env []string, key string) string {
 	return val
 }
 
-// adoptionSessionIDMatches accepts the bead's own session id or a valid
-// shift-handoff session id (<bead>-shift-<positive-int>).
-func adoptionSessionIDMatches(sid, beadID string) bool {
-	if beadID == "" || sid == "" {
+// adoptionSessionIDMatches accepts the task's own session id or a valid
+// shift-handoff session id (<task>-shift-<positive-int>).
+func adoptionSessionIDMatches(sid, taskID string) bool {
+	if taskID == "" || sid == "" {
 		return false
 	}
-	if sid == beadID {
+	if sid == taskID {
 		return true
 	}
-	rest, ok := strings.CutPrefix(sid, beadID+"-shift-")
+	rest, ok := strings.CutPrefix(sid, taskID+"-shift-")
 	if !ok || len(rest) == 0 || rest[0] == '0' {
 		return false
 	}
@@ -637,17 +637,17 @@ func adoptionDescendantsIn(root string, pid int) ([]int, error) {
 	return out, nil
 }
 
-func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
-	if beadHost(b) != "" && beadHost(b) != localHost {
+func rpcPrepare(cfg Config, h Herdr, b Task, pane string) error {
+	if taskHost(b) != "" && taskHost(b) != localHost {
 		return errors.New("adoption is local only")
 	}
 	if b.Status != StatusInProgress && b.Status != StatusNeedsMe && b.Status != StatusBlocked {
-		return errors.New("only existing active workers may be adopted; never backlog or closed beads")
+		return errors.New("only existing active workers may be adopted; never backlog or closed tasks")
 	}
 	if _, ok := cfg.repoName(b); !ok {
 		return errors.New("unknown repository label")
 	}
-	role, err := cfg.resolveRoleForBead(b, "")
+	role, err := cfg.resolveRoleForTask(b, "")
 	if err != nil {
 		return err
 	}
@@ -708,7 +708,7 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 		}
 	}
 	if !found {
-		return errors.New("source is not a linked worktree of the bead repository")
+		return errors.New("source is not a linked worktree of the task repository")
 	}
 	if rpcReservedPath(cwd) {
 		return errors.New("worktree already reserved")
@@ -717,8 +717,8 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 	if err != nil {
 		return err
 	}
-	if !onBeadBranch(cfg.BranchPrefix, branch, b) {
-		return errors.New("branch does not belong to the bead")
+	if !onTaskBranch(cfg.BranchPrefix, branch, b) {
+		return errors.New("branch does not belong to the task")
 	}
 	info, err := adoptionProcesses(h, pane)
 	if err != nil {
@@ -745,7 +745,7 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 		return err
 	}
 	if !adoptionSessionIDMatches(sid, b.ID) {
-		return errors.New("session id does not match bead")
+		return errors.New("session id does not match task")
 	}
 	args, err := rpcLaunchArgsForRole(cfg, b.ID, role)
 	if err != nil {
@@ -792,7 +792,7 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 	if err != nil {
 		return err
 	}
-	a := &rpcAdoption{Shell: shell, Owners: owners, GitStatus: string(gitStatus), GuardEnv: guardEnv, Source: *source, Bead: b, PIDs: pids, ShellPID: info.ShellPID, Digest: digest, SessionID: sid, SessionFile: source.Session.Value, SessionHash: hash, SessionSize: size, Prepared: time.Now()}
+	a := &rpcAdoption{Shell: shell, Owners: owners, GitStatus: string(gitStatus), GuardEnv: guardEnv, Source: *source, Task: b, PIDs: pids, ShellPID: info.ShellPID, Digest: digest, SessionID: sid, SessionFile: source.Session.Value, SessionHash: hash, SessionSize: size, Prepared: time.Now()}
 	ignore := adoptionCallerAncestors()
 	ignore[info.ShellPID] = true
 	for _, pid := range pids {
@@ -806,10 +806,10 @@ func rpcPrepare(cfg Config, h Herdr, b Bead, pane string) error {
 	if err := rpcSave(rpcParkPath(b.ID), map[string]string{"reason": "transport migration; no task continuation authorized"}); err != nil {
 		return err
 	}
-	return rpcSave(filepath.Join(rpcDir(b.ID), "worker.json"), rpcWorker{Bead: b.ID, Cwd: cwd, Branch: branch, Args: args, Adoption: a})
+	return rpcSave(filepath.Join(rpcDir(b.ID), "worker.json"), rpcWorker{Task: b.ID, Cwd: cwd, Branch: branch, Args: args, Adoption: a})
 }
 
-func rpcAdopt(cfg Config, h Herdr, b Bead) error {
+func rpcAdopt(cfg Config, h Herdr, b Task) error {
 	lease, err := rpcLease(b.ID)
 	if err != nil {
 		return err
@@ -839,9 +839,9 @@ func rpcAdopt(cfg Config, h Herdr, b Bead) error {
 	return rpcStart(b.ID)
 }
 
-func adoptionValidate(h Herdr, b Bead, w rpcWorker) error {
-	if b.Status == StatusClosed || b.Status != w.Adoption.Bead.Status || b.Assignee != w.Adoption.Bead.Assignee {
-		return errors.New("bead status/owner changed since prepare; leave parked and inspect")
+func adoptionValidate(h Herdr, b Task, w rpcWorker) error {
+	if b.Status == StatusClosed || b.Status != w.Adoption.Task.Status || b.Assignee != w.Adoption.Task.Assignee {
+		return errors.New("task status/owner changed since prepare; leave parked and inspect")
 	}
 	if err := adoptionStopped(h, w); err != nil {
 		return err
@@ -857,7 +857,7 @@ func adoptionValidate(h Herdr, b Bead, w rpcWorker) error {
 		return err
 	}
 	if !adoptionSessionIDMatches(w.Adoption.SessionID, b.ID) {
-		return errors.New("adopted session id does not match bead")
+		return errors.New("adopted session id does not match task")
 	}
 	if !rpcParked(b.ID) {
 		return errors.New("adoption parking barrier missing")
@@ -895,8 +895,8 @@ func adoptionStopped(h Herdr, w rpcWorker) error {
 	}
 	for _, a := range agents {
 		// A restored name with no process is not a live worker, but an actual
-		// agent sharing the checkout or bead is always a conflicting owner.
-		if a.Kind != "" && (a.Name == agentName(w.Bead) || a.Cwd == w.Cwd || a.Session.Value == w.Adoption.SessionFile) {
+		// agent sharing the checkout or task is always a conflicting owner.
+		if a.Kind != "" && (a.Name == agentName(w.Task) || a.Cwd == w.Cwd || a.Session.Value == w.Adoption.SessionFile) {
 			return fmt.Errorf("conflicting live agent in %s", a.PaneID)
 		}
 	}
@@ -932,7 +932,7 @@ func adoptionHeldAgent(a Agent) bool {
 
 func rpcAdoptionCmd(cfg Config, h Herdr, pos []string, by string) (string, error) {
 	op, id := pos[0], pos[1]
-	b, err := (Beads{}).Show(id)
+	b, err := (Tasks{}).Show(id)
 	if err != nil {
 		return "", err
 	}
@@ -943,12 +943,12 @@ func rpcAdoptionCmd(cfg Config, h Herdr, pos []string, by string) (string, error
 	switch op {
 	case "prepare":
 		if len(pos) != 3 {
-			return "", errors.New("usage: rpc prepare <bead> <exact-pane>")
+			return "", errors.New("usage: rpc prepare <task> <exact-pane>")
 		}
 		err = rpcPrepare(cfg, h, b, pos[2])
 	case "adopt":
 		if len(pos) != 2 {
-			return "", errors.New("usage: rpc adopt <bead>")
+			return "", errors.New("usage: rpc adopt <task>")
 		}
 		err = rpcAdopt(cfg, h, b)
 	default:
@@ -959,7 +959,7 @@ func rpcAdoptionCmd(cfg Config, h Herdr, pos []string, by string) (string, error
 	}
 	msg := op + " " + id + "; migration parked, no prompt sent; inspect worker.json/status and preserve old pane until verification"
 	if auto != "" {
-		_ = (Beads{}).Note(id, auto+" "+msg)
+		_ = (Tasks{}).Note(id, auto+" "+msg)
 	}
 	return msg, nil
 }

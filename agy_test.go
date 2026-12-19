@@ -15,8 +15,8 @@ func TestAgyResumesItsLastConversation(t *testing.T) {
 	if got := strings.Join(resumeArgs["agy"], " "); got != "--continue" {
 		t.Fatalf("agy resume args = %q", got)
 	}
-	if k := resumeKind(resumeCfg, Bead{Assignee: "agy"}, ""); k != "agy" {
-		t.Fatalf("an agy-claimed bead resumes as %q", k)
+	if k := resumeKind(resumeCfg, Task{Assignee: "agy"}, ""); k != "agy" {
+		t.Fatalf("an agy-claimed task resumes as %q", k)
 	}
 	// Resume starts agy with its default mode, then --continue, in the
 	// worktree's pane.
@@ -65,7 +65,7 @@ func TestAgyArgs(t *testing.T) {
 }
 
 func TestAgyEnvNamesTheKind(t *testing.T) {
-	cfg := Config{BeadsDir: "/home/u/.beads"}
+	cfg := Config{TasksDir: "/home/u/.beads"}
 	if got := cfg.agentEnv("agy"); got != "export BEADS_ACTOR='agy' BEADS_DIR='/home/u/.beads'" {
 		t.Errorf("agy env = %q", got)
 	}
@@ -92,12 +92,12 @@ func TestDispatchAgy(t *testing.T) {
 		t.Errorf("agy not started interactively with its defaults: %q", lines)
 	}
 	if !hasLine(logLines(t, dir, "bd"), "update b-1 --claim") {
-		t.Errorf("bead not claimed: %q", logLines(t, dir, "bd"))
+		t.Errorf("task not claimed: %q", logLines(t, dir, "bd"))
 	}
 	// The brief is prompted into the interactive session, never piped to
 	// agy's stdin (its print mode reads the prompt there and hangs).
 	if !slices.ContainsFunc(lines, func(l string) bool {
-		return strings.HasPrefix(l, "agent prompt b-1 You are the quartermaster worker for bead b-1")
+		return strings.HasPrefix(l, "agent prompt b-1 You are the quartermaster worker for task b-1")
 	}) {
 		t.Errorf("brief not prompted: %q", lines)
 	}
@@ -129,10 +129,10 @@ func TestDispatchAgyRejectsPiRPC(t *testing.T) {
 func TestBoardTStartsAgy(t *testing.T) {
 	f := testFleet()
 	m := testModel(t, f)
-	selectBead(t, m, "bk-nx1")
+	selectTask(t, m, "bk-nx1")
 	press(t, m, "t")
 	if m.ask == nil || !strings.Contains(m.ask.prompt, "start agy on bk-nx1") {
-		t.Fatalf("t on a bead with no agent: %+v", m.ask)
+		t.Fatalf("t on a task with no agent: %+v", m.ask)
 	}
 	press(t, m, "y")
 	if !slices.Equal(f.calls, []string{"dispatch bk-nx1 agy"}) || !m.quit {
@@ -145,7 +145,7 @@ func TestBoardTStartsAgy(t *testing.T) {
 
 func TestContextRendersAgyWorker(t *testing.T) {
 	threads := []Thread{
-		{Bead: Bead{ID: "b-agy", Title: "On agy", Status: StatusInProgress, Assignee: "agy", UpdatedAt: t0},
+		{Task: Task{ID: "b-agy", Title: "On agy", Status: StatusInProgress, Assignee: "agy", UpdatedAt: t0},
 			Agent: &Agent{Name: "b-agy", Kind: "agy", Status: "idle"}},
 	}
 	out := renderContext(Config{Repo: "/r"}, threads, nil, nil, nil, TickerState{}, nil, t0)
@@ -157,9 +157,9 @@ func TestContextRendersAgyWorker(t *testing.T) {
 	if g, _ := agentGlyph(threads[0].Agent); g != "○" {
 		t.Errorf("idle agy glyph = %q", g)
 	}
-	r := boardRow{bead: threads[0].Bead, agent: threads[0].Agent, line: stateLine(threads[0])}
+	r := boardRow{task: threads[0].Task, agent: threads[0].Agent, line: stateLine(threads[0])}
 	var detailText strings.Builder
-	for _, l := range detailLines(r, &beadDetail{}, 80) {
+	for _, l := range detailLines(r, &taskDetail{}, 80) {
 		detailText.WriteString(l.text + "\n")
 	}
 	if !strings.Contains(detailText.String(), "Agent b-agy · agy idle") {

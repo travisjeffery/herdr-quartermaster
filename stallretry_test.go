@@ -24,7 +24,7 @@ func piAgent(status string, seq int64) *Agent {
 
 func stallThread(status, agentStatus string, seq int64, turn *PiTurn) Thread {
 	th := Thread{
-		Bead:  Bead{ID: "task-1", Title: "Recover stalled turn", Status: status},
+		Task:  Task{ID: "task-1", Title: "Recover stalled turn", Status: status},
 		Agent: piAgent(agentStatus, seq),
 		Turn:  turn,
 	}
@@ -264,10 +264,10 @@ func TestStallRetryNonRetryGuards(t *testing.T) {
 		guard stallRetryGuard
 		first bool
 	}{
-		{"needs_me bead", stallThread(StatusNeedsMe, "idle", 2, stallTurn), stallRetryGuard{}, false},
-		{"blocked bead", stallThread(StatusBlocked, "idle", 2, stallTurn), stallRetryGuard{}, false},
-		{"closed bead", stallThread(StatusClosed, "idle", 2, stallTurn), stallRetryGuard{}, false},
-		{"open bead", stallThread(StatusOpen, "idle", 2, stallTurn), stallRetryGuard{}, false},
+		{"needs_me task", stallThread(StatusNeedsMe, "idle", 2, stallTurn), stallRetryGuard{}, false},
+		{"blocked task", stallThread(StatusBlocked, "idle", 2, stallTurn), stallRetryGuard{}, false},
+		{"closed task", stallThread(StatusClosed, "idle", 2, stallTurn), stallRetryGuard{}, false},
+		{"open task", stallThread(StatusOpen, "idle", 2, stallTurn), stallRetryGuard{}, false},
 		{"held via job HOLD", stallThread(StatusInProgress, "idle", 2, stallTurn), stallRetryGuard{Held: true}, false},
 		{"headless owned", stallThread(StatusInProgress, "idle", 2, stallTurn), stallRetryGuard{Headless: true}, false},
 		{"relaunch due", stallThread(StatusInProgress, "idle", 2, stallTurn), stallRetryGuard{Relaunching: true}, false},
@@ -286,7 +286,7 @@ func TestStallRetryNonRetryGuards(t *testing.T) {
 		{
 			"non-pi agent",
 			Thread{
-				Bead:  Bead{ID: "task-1", Status: StatusInProgress},
+				Task:  Task{ID: "task-1", Status: StatusInProgress},
 				Agent: &Agent{Name: "task-1", Kind: "claude", Status: "idle", Seq: 2},
 				Turn:  stallTurn,
 			}.derive(),
@@ -325,7 +325,7 @@ func TestStallRetryNonRetryGuards(t *testing.T) {
 	t.Run("mid-backoff placed on HOLD cancels and surfaces skipped stall once", func(t *testing.T) {
 		th := stallThread(StatusInProgress, "idle", 2, stallTurn)
 		p := planStallRetry(cfg, th, pendingPrev, false, now.Add(time.Second), stallRetryGuard{Held: true})
-		if p.Action != stallActionEscalate || p.EscalateEvent == nil || !strings.Contains(p.EscalateEvent.Summary, "bead is on hold") || !p.Next.Escalated || !p.Next.NextAt.IsZero() {
+		if p.Action != stallActionEscalate || p.EscalateEvent == nil || !strings.Contains(p.EscalateEvent.Summary, "task is on hold") || !p.Next.Escalated || !p.Next.NextAt.IsZero() {
 			t.Fatalf("got %+v", p)
 		}
 		nextPrev := snapshot(th, pendingPrev, now.Add(time.Second))
@@ -338,7 +338,7 @@ func TestStallRetryNonRetryGuards(t *testing.T) {
 
 	t.Run("mid-backoff becomes blocked cancels and surfaces skipped stall", func(t *testing.T) {
 		p := planStallRetry(cfg, stallThread(StatusBlocked, "idle", 2, stallTurn), pendingPrev, false, now.Add(time.Second), stallRetryGuard{})
-		if p.Action != stallActionEscalate || p.EscalateEvent == nil || !strings.Contains(p.EscalateEvent.Summary, "bead status is blocked") || !p.Next.NextAt.IsZero() {
+		if p.Action != stallActionEscalate || p.EscalateEvent == nil || !strings.Contains(p.EscalateEvent.Summary, "task status is blocked") || !p.Next.NextAt.IsZero() {
 			t.Fatalf("got %+v", p)
 		}
 	})
@@ -466,7 +466,7 @@ fi
 printf '{"result":{}}\n'
 `)
 
-	setBeads := func(list ...Bead) { setJSONEnv("FIXTURE_BEADS", list) }
+	setTasks := func(list ...Task) { setJSONEnv("FIXTURE_BEADS", list) }
 	setAgents := func(list ...Agent) { setJSONEnv("FIXTURE_AGENTS", list) }
 	promptLines := func() []string {
 		t.Helper()
@@ -507,7 +507,7 @@ printf '{"result":{}}\n'
 	}
 
 	// Tick 0: baseline working worker.
-	setBeads(Bead{ID: "task-1", Title: "Do work", Status: StatusInProgress})
+	setTasks(Task{ID: "task-1", Title: "Do work", Status: StatusInProgress})
 	setAgents(makeAgent("working", 1))
 	if err := tk.once(&st); err != nil {
 		t.Fatalf("tick 0: %v", err)
@@ -536,7 +536,7 @@ printf '{"result":{}}\n'
 		t.Fatalf("prompt fired early: %v", prompts)
 	}
 
-	// Tick 3: +15s (30s total) -> retry 1/2 nudged + journaled + bead noted.
+	// Tick 3: +15s (30s total) -> retry 1/2 nudged + journaled + task noted.
 	now = now.Add(15 * time.Second)
 	if err := tk.once(&st); err != nil {
 		t.Fatalf("tick 3: %v", err)
@@ -549,7 +549,7 @@ printf '{"result":{}}\n'
 	}
 	bdLog := strings.Join(logLines(t, dir, "bd"), "\n")
 	if !strings.Contains(bdLog, "auto: ACP stall retry 1/2") {
-		t.Fatalf("missing bead note for retry 1/2: %s", bdLog)
+		t.Fatalf("missing task note for retry 1/2: %s", bdLog)
 	}
 	recs, err := readJournal(time.Time{})
 	if err != nil || len(recs) != 1 || recs[0].Kind != journalStallRetry || recs[0].Action != "retry" || !recs[0].Pass {
@@ -636,8 +636,8 @@ printf '{"result":{}}\n'
 		t.Fatalf("healthy turn did not reset snapshot: %+v", st.Threads["task-1"])
 	}
 
-	// Place bead on durable HOLD via job store, then stall again (a6): must NOT auto-retry.
-	if err := setJobHold(jobHoldRecord{Bead: "task-1", JobID: "job-hold-1", By: "user", Why: "pause", At: now}); err != nil {
+	// Place task on durable HOLD via job store, then stall again (a6): must NOT auto-retry.
+	if err := setJobHold(jobHoldRecord{Task: "task-1", JobID: "job-hold-1", By: "user", Why: "pause", At: now}); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(15 * time.Second)
@@ -656,7 +656,7 @@ printf '{"result":{}}\n'
 		t.Fatalf("tick 15: %v", err)
 	}
 	if prompts := promptLines(); len(prompts) != 2 {
-		t.Fatalf("held bead was nudged: %v", prompts)
+		t.Fatalf("held task was nudged: %v", prompts)
 	}
 
 	// Clear hold, recover with healthy turn a7, then verify prompt delivery failure

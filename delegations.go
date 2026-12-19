@@ -31,7 +31,7 @@ import (
 // Each delegation persists under <state dir>/delegations/<id>/ (private 0700
 // dirs, 0600 files), following the job store's conventions (job.go):
 //   - spec.json: the immutable DelegationSpec (id, optional idempotency key,
-//     goal, optional focus bead, created_by, created_at)
+//     goal, optional focus task, created_by, created_at)
 //   - events.jsonl: an append-only, fsynced log of state transitions, plus a
 //     notified marker once the terminal hook has run, and an amended record
 //     for each correction of a finished delegation's result (runresult.go)
@@ -103,7 +103,7 @@ type DelegationSpec struct {
 	ID        string     `json:"id"`
 	Key       string     `json:"key,omitempty"`
 	Goal      string     `json:"goal"`
-	Bead      string     `json:"bead,omitempty"`
+	Task      string     `json:"bead,omitempty"` // compat: phase B (#434)
 	CreatedBy string     `json:"created_by"`
 	CreatedAt time.Time  `json:"created_at"`
 	Deadline  *time.Time `json:"deadline,omitempty"`
@@ -114,7 +114,7 @@ type DelegationSpec struct {
 // hook for the current terminal state completed; one with Amended set
 // replaces a finished delegation's result (AmendDelegation) without
 // changing its state. A terminal transition or an amend may carry a typed
-// Result; its Summary, Beads and Error are then written from it, so a
+// Result; its Summary, Tasks and Error are then written from it, so a
 // reader that knows nothing of results sees the same prose. Without a
 // Result a record is byte-identical to one written before results existed.
 type DelegationEvent struct {
@@ -124,7 +124,7 @@ type DelegationEvent struct {
 	Notified bool       `json:"notified,omitempty"`
 	Amended  bool       `json:"amended,omitempty"`
 	Summary  string     `json:"summary,omitempty"`
-	Beads    []string   `json:"beads,omitempty"`
+	Tasks    []string   `json:"beads,omitempty"` // compat: phase B (#434)
 	Error    string     `json:"error,omitempty"`
 	By       string     `json:"by,omitempty"`
 	Result   *RunResult `json:"result,omitempty"`
@@ -134,7 +134,7 @@ type DelegationEvent struct {
 type DelegationRequest struct {
 	Key       string
 	Goal      string
-	Bead      string
+	Task      string
 	CreatedBy string
 	Deadline  *time.Time
 }
@@ -145,11 +145,11 @@ type DelegationRequest struct {
 type DelegationReply struct {
 	State   string // DelegationDone, DelegationBlocked or DelegationNeedsTJ
 	Summary string
-	Beads   []string
+	Tasks   []string
 	Error   string
 	By      string
 	// Result, when set, is the typed result: its outcome must be State (or
-	// State empty), and its summary, beads and error replace the fields
+	// State empty), and its summary, tasks and error replace the fields
 	// above. ReplyDelegation checks its schema, never the floors.
 	Result *RunResult
 	// Only the supervisor may report scoped actions. Never derive from By.
@@ -162,7 +162,7 @@ type Delegation struct {
 	ID         string            `json:"id"`
 	Key        string            `json:"key,omitempty"`
 	Goal       string            `json:"goal"`
-	Bead       string            `json:"bead,omitempty"`
+	Task       string            `json:"bead,omitempty"` // compat: phase B (#434)
 	CreatedBy  string            `json:"created_by"`
 	CreatedAt  time.Time         `json:"created_at"`
 	Deadline   *time.Time        `json:"deadline,omitempty"`
@@ -170,7 +170,7 @@ type Delegation struct {
 	Terminal   bool              `json:"terminal"`
 	Canceled   bool              `json:"canceled,omitempty"`
 	Summary    string            `json:"summary,omitempty"`
-	Beads      []string          `json:"beads,omitempty"`
+	Tasks      []string          `json:"beads,omitempty"` // compat: phase B (#434)
 	Error      string            `json:"error,omitempty"`
 	Result     *RunResult        `json:"result,omitempty"`
 	UpdatedAt  time.Time         `json:"updated_at"`
@@ -304,12 +304,12 @@ func withFlock(dir, path string, fn func() error) error {
 }
 
 // delegationRequestDigest binds an idempotency key to what was asked, so a
-// key reused for a different goal or bead is refused rather than deduped.
-func delegationRequestDigest(goal, bead string) (string, error) {
+// key reused for a different goal or task is refused rather than deduped.
+func delegationRequestDigest(goal, task string) (string, error) {
 	b, err := canonicalJSON(struct {
 		Goal string `json:"goal"`
-		Bead string `json:"bead"`
-	}{goal, bead})
+		Task string `json:"bead"` // compat: phase B (#434)
+	}{goal, task})
 	if err != nil {
 		return "", err
 	}
@@ -318,7 +318,7 @@ func delegationRequestDigest(goal, bead string) (string, error) {
 
 func normalizeDelegationRequest(req DelegationRequest) (DelegationRequest, error) {
 	req.Key = strings.TrimSpace(req.Key)
-	req.Bead = strings.TrimSpace(req.Bead)
+	req.Task = strings.TrimSpace(req.Task)
 	req.Goal = strings.TrimSpace(req.Goal)
 	req.CreatedBy = oneLine(req.CreatedBy)
 	if req.Goal == "" {
@@ -330,8 +330,8 @@ func normalizeDelegationRequest(req DelegationRequest) (DelegationRequest, error
 	if n := utf8.RuneCountInString(req.Goal); n > delegationMaxGoalRunes {
 		return req, fmt.Errorf("%w: goal is %d characters; the maximum is %d", errDelegation, n, delegationMaxGoalRunes)
 	}
-	if req.Bead != "" && !beadName.MatchString(req.Bead) {
-		return req, fmt.Errorf("%w: invalid bead id %q", errDelegation, req.Bead)
+	if req.Task != "" && !taskName.MatchString(req.Task) {
+		return req, fmt.Errorf("%w: invalid task id %q", errDelegation, req.Task)
 	}
 	if req.Key != "" {
 		if _, err := delegationKeyPath(req.Key); err != nil {
@@ -348,9 +348,9 @@ func normalizeDelegationRequest(req DelegationRequest) (DelegationRequest, error
 }
 
 // CreateDelegation durably records a new queued delegation. With a non-empty
-// idempotency key, a repeat call asking for the same goal and bead returns
+// idempotency key, a repeat call asking for the same goal and task returns
 // the existing delegation with Deduped set, however many callers race; the
-// same key with a different goal or bead fails with errDelegationKeyConflict.
+// same key with a different goal or task fails with errDelegationKeyConflict.
 func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) {
 	req, err := normalizeDelegationRequest(req)
 	if err != nil {
@@ -366,7 +366,7 @@ func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) 
 		sreq := store.DelegationRequest{
 			Key:       req.Key,
 			Goal:      req.Goal,
-			Bead:      req.Bead,
+			Task:      req.Task,
 			CreatedBy: req.CreatedBy,
 			Deadline:  utcTimePtr(req.Deadline),
 		}
@@ -389,7 +389,7 @@ func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) 
 		}
 		return out, nil
 	}
-	digest, err := delegationRequestDigest(req.Goal, req.Bead)
+	digest, err := delegationRequestDigest(req.Goal, req.Task)
 	if err != nil {
 		return Delegation{}, err
 	}
@@ -420,7 +420,7 @@ func CreateDelegation(req DelegationRequest, now time.Time) (Delegation, error) 
 			ID:        id,
 			Key:       req.Key,
 			Goal:      req.Goal,
-			Bead:      req.Bead,
+			Task:      req.Task,
 			CreatedBy: req.CreatedBy,
 			CreatedAt: now,
 			Deadline:  utcTimePtr(req.Deadline),
@@ -458,7 +458,7 @@ func boundDelegation(key, digest string) (string, *Delegation, error) {
 		return "", nil, fmt.Errorf("%w: corrupt key index for %s", errDelegation, key)
 	}
 	if krec.RequestDigest != digest {
-		return "", nil, fmt.Errorf("%w: key %q is already bound to %s with a different goal or bead", errDelegationKeyConflict, key, krec.ID)
+		return "", nil, fmt.Errorf("%w: key %q is already bound to %s with a different goal or task", errDelegationKeyConflict, key, krec.ID)
 	}
 	d, err := GetDelegation(krec.ID)
 	switch {
@@ -527,7 +527,7 @@ func emitDelegationLifecycleEvent(kind string, d Delegation, at time.Time, by, s
 		Kind:     kind,
 		At:       at,
 		Audience: []string{qmpKindDesk, qmpKindCoordinator},
-		Subject:  qmpSubject{Bead: d.Bead, Run: d.ID},
+		Subject:  qmpSubject{Task: d.Task, Run: d.ID},
 		Data:     data,
 		Text:     text,
 	})
@@ -605,7 +605,7 @@ func writeDelegationAtReservedID(spec DelegationSpec, onAfterEvents func() error
 			if gerr != nil {
 				return gerr
 			}
-			if existing.Goal == spec.Goal && existing.Bead == spec.Bead &&
+			if existing.Goal == spec.Goal && existing.Task == spec.Task &&
 				existing.CreatedBy == spec.CreatedBy && existing.CreatedAt.UTC().Equal(spec.CreatedAt.UTC()) {
 				out = existing
 				existed = true
@@ -793,14 +793,14 @@ func readDelegationEvents(id string) ([]DelegationEvent, error) {
 // transition out of a terminal state is ignored, so a stray line appended by
 // a broken writer can never reopen a finished delegation. An amend counts
 // only after the terminal state it corrects, and only with that state's
-// outcome: it replaces the result and the summary, beads and error written
+// outcome: it replaces the result and the summary, tasks and error written
 // from it, and moves UpdatedAt, never the state or FinishedAt.
 func foldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 	d := Delegation{
 		ID:        spec.ID,
 		Key:       spec.Key,
 		Goal:      spec.Goal,
-		Bead:      spec.Bead,
+		Task:      spec.Task,
 		CreatedBy: spec.CreatedBy,
 		CreatedAt: spec.CreatedAt,
 		Deadline:  utcTimePtr(spec.Deadline),
@@ -823,8 +823,8 @@ func foldDelegation(spec DelegationSpec, events []DelegationEvent) Delegation {
 		if e.Summary != "" {
 			d.Summary = e.Summary
 		}
-		if len(e.Beads) > 0 {
-			d.Beads = slices.Clone(e.Beads)
+		if len(e.Tasks) > 0 {
+			d.Tasks = slices.Clone(e.Tasks)
 		}
 		d.Error = e.Error
 		if delegationTerminal(e.State) {
@@ -849,7 +849,7 @@ func foldDelegationMarker(d *Delegation, e DelegationEvent) {
 			return
 		}
 		r := cloneRunResult(e.Result)
-		d.Result, d.Summary, d.Beads, d.Error = r, r.Summary, slices.Clone(r.Beads), r.Error
+		d.Result, d.Summary, d.Tasks, d.Error = r, r.Summary, slices.Clone(r.Tasks), r.Error
 		if !e.At.IsZero() {
 			d.UpdatedAt = e.At
 		}
@@ -1131,7 +1131,7 @@ func cancelDelegationIfQueued(id, reason, by string, now time.Time) (Delegation,
 // ReplyDelegation finishes a delegation as done, blocked or needs_tj, then
 // runs onTerminal (when non-nil) with the finished delegation and records
 // that it ran. A reply with a Result records it on the terminal event,
-// with the summary, beads and error written from it; one without writes
+// with the summary, tasks and error written from it; one without writes
 // the same record as before results existed. It applies no result floor:
 // those belong to the command an agent replies through (coordinator
 // reply), so the supervisor's own endings and other in-process callers
@@ -1173,17 +1173,17 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 	if err != nil {
 		return Delegation{}, err
 	}
-	var beads []string
-	for _, b := range r.Beads {
+	var tasks []string
+	for _, b := range r.Tasks {
 		b = strings.TrimSpace(b)
 		if b == "" {
 			continue
 		}
-		if !beadName.MatchString(b) {
-			return Delegation{}, fmt.Errorf("%w: invalid bead id %q", errDelegation, b)
+		if !taskName.MatchString(b) {
+			return Delegation{}, fmt.Errorf("%w: invalid task id %q", errDelegation, b)
 		}
-		if !slices.Contains(beads, b) {
-			beads = append(beads, b)
+		if !slices.Contains(tasks, b) {
+			tasks = append(tasks, b)
 		}
 	}
 	if now.IsZero() {
@@ -1210,7 +1210,7 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 			}
 			cur.Deduped = true
 		} else {
-			ev := DelegationEvent{At: now.UTC(), State: r.State, Summary: summary, Beads: beads, Error: errText, By: oneLine(r.By), Result: result}
+			ev := DelegationEvent{At: now.UTC(), State: r.State, Summary: summary, Tasks: tasks, Error: errText, By: oneLine(r.By), Result: result}
 			if err := appendDelegationEvent(id, ev); err != nil {
 				return err
 			}
@@ -1240,7 +1240,7 @@ func ReplyDelegation(id string, r DelegationReply, now time.Time, onTerminal fun
 }
 
 // replyResult checks a reply's typed result, when it has one, and takes
-// the reply's state, summary, beads and error from it.
+// the reply's state, summary, tasks and error from it.
 func replyResult(r DelegationReply) (DelegationReply, *RunResult, error) {
 	if r.Result == nil {
 		return r, nil, nil
@@ -1252,7 +1252,7 @@ func replyResult(r DelegationReply) (DelegationReply, *RunResult, error) {
 	if r.State != "" && r.State != res.Outcome {
 		return r, nil, fmt.Errorf("%w: reply status %s differs from its result's outcome %s", errDelegation, r.State, res.Outcome)
 	}
-	r.State, r.Summary, r.Beads, r.Error = res.Outcome, res.Summary, slices.Clone(res.Beads), res.Error
+	r.State, r.Summary, r.Tasks, r.Error = res.Outcome, res.Summary, slices.Clone(res.Tasks), res.Error
 	return r, &res, nil
 }
 
@@ -1269,9 +1269,9 @@ type DelegationAmend struct {
 
 // AmendDelegation replaces fields of a finished delegation's result by
 // appending an amended record: the state, FinishedAt and the earlier
-// records stay as they were, and the summary, beads and error readers see
+// records stay as they were, and the summary, tasks and error readers see
 // follow the amended result. A delegation finished by a prose reply is
-// amended from the result its summary, beads and error make. An amend
+// amended from the result its summary, tasks and error make. An amend
 // that changes nothing appends nothing and reports Deduped; changed lists
 // the fields that did change. An open or canceled delegation, an amend
 // naming another outcome, and one Validate refuses record nothing. It
@@ -1317,7 +1317,7 @@ func AmendDelegation(id string, a DelegationAmend, now time.Time) (d Delegation,
 			d.Deduped = true
 			return nil
 		}
-		ev := DelegationEvent{At: now.UTC(), Amended: true, Summary: merged.Summary, Beads: merged.Beads, Error: merged.Error, By: oneLine(a.By), Result: &merged}
+		ev := DelegationEvent{At: now.UTC(), Amended: true, Summary: merged.Summary, Tasks: merged.Tasks, Error: merged.Error, By: oneLine(a.By), Result: &merged}
 		if err := appendDelegationEvent(id, ev); err != nil {
 			return err
 		}

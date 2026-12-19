@@ -21,7 +21,7 @@ func TestClassifySweep(t *testing.T) {
 		{Branch: "tj/backend-open1-x", Path: "/wt/open", Linked: true},
 	}
 	merged := map[string]bool{"tj/merged-thing": true, "main": true}
-	closed := []Bead{{ID: "backend-ab12", Title: "Sweep it"}}
+	closed := []Task{{ID: "backend-ab12", Title: "Sweep it"}}
 
 	got := map[string][]string{}
 	for _, c := range classifySweep(sweepRepo, "tj/", wts, merged, closed) {
@@ -37,19 +37,19 @@ func TestClassifySweep(t *testing.T) {
 	}
 }
 
-func TestBeadForBranchIgnoresSubBeadBranches(t *testing.T) {
-	closed := []Bead{{ID: "backend-ep1c", Title: "Epic"}}
-	if b, ok := beadForBranch("tj/", "tj/backend-ep1c-7-sweep", closed); ok {
-		t.Fatalf("sub-bead branch matched closed parent %s", b.ID)
+func TestTaskForBranchIgnoresSubTaskBranches(t *testing.T) {
+	closed := []Task{{ID: "backend-ep1c", Title: "Epic"}}
+	if b, ok := taskForBranch("tj/", "tj/backend-ep1c-7-sweep", closed); ok {
+		t.Fatalf("sub-task branch matched closed parent %s", b.ID)
 	}
-	if _, ok := beadForBranch("tj/", "tj/backend-ep1c-epic", closed); !ok {
-		t.Fatal("the bead's own branch did not match")
+	if _, ok := taskForBranch("tj/", "tj/backend-ep1c-epic", closed); !ok {
+		t.Fatal("the task's own branch did not match")
 	}
 }
 
-func TestBeadForBranchMatchesSubBead(t *testing.T) {
-	closed := []Bead{{ID: "backend-ep1c", Title: "Epic"}, {ID: "backend-ep1c.7", Title: "Sweep"}}
-	b, ok := beadForBranch("tj/", "tj/backend-ep1c-7-sweep", closed)
+func TestTaskForBranchMatchesSubTask(t *testing.T) {
+	closed := []Task{{ID: "backend-ep1c", Title: "Epic"}, {ID: "backend-ep1c.7", Title: "Sweep"}}
+	b, ok := taskForBranch("tj/", "tj/backend-ep1c-7-sweep", closed)
 	if !ok || b.ID != "backend-ep1c.7" {
 		t.Fatalf("got %q %v, want backend-ep1c.7", b.ID, ok)
 	}
@@ -73,7 +73,7 @@ func TestKeepReasonGatesUnsafeCandidates(t *testing.T) {
 }
 
 type fakeSweep struct {
-	active   []Bead
+	active   []Task
 	heads    map[string]string
 	status   map[string]string
 	unpushed map[string]string
@@ -81,12 +81,12 @@ type fakeSweep struct {
 	calls    []string
 }
 
-func (f *fakeSweep) env(wts []Worktree, merged map[string]bool, closed []Bead, agents []Agent) sweepEnv {
+func (f *fakeSweep) env(wts []Worktree, merged map[string]bool, closed []Task, agents []Agent) sweepEnv {
 	return sweepEnv{
 		worktrees:   func(string) ([]Worktree, error) { return wts, nil },
 		mergedHeads: func(string) (map[string]bool, error) { return merged, nil },
-		closedBeads: func() ([]Bead, error) { return closed, nil },
-		activeBeads: func() ([]Bead, error) { return f.active, nil },
+		closedTasks: func() ([]Task, error) { return closed, nil },
+		activeTasks: func() ([]Task, error) { return f.active, nil },
 		prHeads:     func() map[string]string { return f.heads },
 		agents:      func() ([]Agent, error) { return agents, nil },
 		exists:      func(p string) bool { return !f.missing[p] },
@@ -110,19 +110,19 @@ func (f *fakeSweep) env(wts []Worktree, merged map[string]bool, closed []Bead, a
 	}
 }
 
-func sweepFixture() ([]Worktree, map[string]bool, []Bead, []Agent) {
+func sweepFixture() ([]Worktree, map[string]bool, []Task, []Agent) {
 	wts := []Worktree{
 		{Branch: "main", Path: sweepRepo},
 		{Branch: "tj/a", Path: "/wt/open-ws", Linked: true, WorkspaceID: "w7"},
 		{Branch: "tj/b", Path: "/wt/no-ws", Linked: true},
-		{Branch: "tj/backend-c1-bead", Path: "/wt/closed-bead", Linked: true},
+		{Branch: "tj/backend-c1-task", Path: "/wt/closed-task", Linked: true},
 		{Branch: "tj/d", Path: "/wt/dirty", Linked: true},
 		{Branch: "tj/e", Path: "/wt/unpushed", Linked: true},
 		{Branch: "tj/f", Path: "/wt/agent", Linked: true},
 		{Branch: "tj/g", Path: "/wt/gone", Linked: true, Prunable: true},
 	}
 	merged := map[string]bool{"tj/a": true, "tj/b": true, "tj/d": true, "tj/e": true, "tj/f": true}
-	closed := []Bead{{ID: "backend-c1", Title: "Bead"}}
+	closed := []Task{{ID: "backend-c1", Title: "Bead"}}
 	agents := []Agent{{Name: "backend-f", Cwd: "/wt/agent/sub/dir"}, {Name: "other", Cwd: "/wt/agentless"}}
 	return wts, merged, closed, agents
 }
@@ -146,7 +146,7 @@ func TestSweepRemovesOnlySafeCandidates(t *testing.T) {
 		"git -C /src/backend branch -D tj/a",
 		"git -C /src/backend worktree remove /wt/no-ws",
 		"git -C /src/backend branch -D tj/b",
-		"git -C /src/backend worktree remove /wt/closed-bead",
+		"git -C /src/backend worktree remove /wt/closed-task",
 		"git -C /src/backend worktree remove /wt/gone",
 	}
 	if !slices.Equal(f.calls, want) {
@@ -185,11 +185,11 @@ func TestSweepAbortsWhenAgentsCannotBeListed(t *testing.T) {
 	}
 }
 
-func TestSweepKeepsActiveBeadsWorktrees(t *testing.T) {
+func TestSweepKeepsActiveTasksWorktrees(t *testing.T) {
 	f := newFakeSweep()
 	// tj/a matches by PR head (a differently named branch); tj/backend-r1-… by
-	// quartermaster's naming. Both are merged and clean but their beads are live.
-	f.active = []Bead{{ID: "backend-r1", Title: "Rollout", Status: StatusInProgress}, {ID: "backend-x9", Status: StatusInProgress}}
+	// quartermaster's naming. Both are merged and clean but their tasks are live.
+	f.active = []Task{{ID: "backend-r1", Title: "Rollout", Status: StatusInProgress}, {ID: "backend-x9", Status: StatusInProgress}}
 	f.heads = map[string]string{"tj/a": "backend-x9"}
 	wts := []Worktree{
 		{Branch: "main", Path: sweepRepo},
@@ -202,21 +202,21 @@ func TestSweepKeepsActiveBeadsWorktrees(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(f.calls) != 0 {
-		t.Fatalf("removed an active bead's worktree: %v", f.calls)
+		t.Fatalf("removed an active task's worktree: %v", f.calls)
 	}
-	for _, kept := range []string{"kept /wt/rollout-by-pr: bead backend-x9 still active", "kept /wt/rollout-by-name: bead backend-r1 still active"} {
+	for _, kept := range []string{"kept /wt/rollout-by-pr: task backend-x9 still active", "kept /wt/rollout-by-name: task backend-r1 still active"} {
 		if !strings.Contains(out.String(), kept) {
 			t.Errorf("output lacks %q:\n%s", kept, out.String())
 		}
 	}
 }
 
-func TestBeadForBranchExactParentBeatsChild(t *testing.T) {
-	beads := []Bead{{ID: "backend-qkvu", Title: "2 things"}, {ID: "backend-qkvu.2", Title: "radar"}}
-	if b, ok := beadForBranch("tj/", "tj/backend-qkvu-2-things", beads); !ok || b.ID != "backend-qkvu" {
+func TestTaskForBranchExactParentBeatsChild(t *testing.T) {
+	tasks := []Task{{ID: "backend-qkvu", Title: "2 things"}, {ID: "backend-qkvu.2", Title: "radar"}}
+	if b, ok := taskForBranch("tj/", "tj/backend-qkvu-2-things", tasks); !ok || b.ID != "backend-qkvu" {
 		t.Errorf("got %s (%v), want the parent whose exact branch it is", b.ID, ok)
 	}
-	if b, ok := beadForBranch("tj/", "tj/backend-qkvu-2-radar", beads); !ok || b.ID != "backend-qkvu.2" {
+	if b, ok := taskForBranch("tj/", "tj/backend-qkvu-2-radar", tasks); !ok || b.ID != "backend-qkvu.2" {
 		t.Errorf("got %s (%v), want the child", b.ID, ok)
 	}
 }

@@ -198,7 +198,7 @@ func piReceiptExists(session, customType, cursor string) bool {
 // nothing.
 func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 	if !t.cfg.Delegated() {
-		if n, err := reconcileDeskEventsFor(t.cfg, threads, t.beads.Show); err != nil {
+		if n, err := reconcileDeskEventsFor(t.cfg, threads, t.tasks.Show); err != nil {
 			t.log.Printf("desk inbox (direct mode): %v", err)
 		} else if n > 0 {
 			t.log.Printf("desk inbox (direct mode): retired %d stale decisions", n)
@@ -221,7 +221,7 @@ func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 		threads: threads,
 		alerts:  deskAlertItems(items, now),
 		snoozes: loadSnoozeState(),
-		show:    t.beads.Show,
+		show:    t.tasks.Show,
 		tap: func(th Thread, e DeskEvent) []DeskTapLink {
 			return deskTapLinks(t.cfg, th, e, now, t.log.Printf)
 		},
@@ -233,7 +233,7 @@ func (t Ticker) syncDeskEvents(threads []Thread, now time.Time) {
 	for _, f := range wrote {
 		t.log.Printf("desk inbox: escalated %s", f)
 	}
-	if _, err := reconcileDeskEventsFor(t.cfg, threads, t.beads.Show); err != nil {
+	if _, err := reconcileDeskEventsFor(t.cfg, threads, t.tasks.Show); err != nil {
 		t.log.Printf("desk inbox reconciliation: %v", err)
 	}
 }

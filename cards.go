@@ -21,9 +21,9 @@ import (
 
 // Structured ask_user and report_milestone cards.
 //
-// Each bead's active question card lives at <state dir>/cards/<bead>/question.json
-// and its append-only milestone log at <state dir>/cards/<bead>/milestones.jsonl.
-// Question cards mirror the QUESTION:/OPTIONS:/CLASS: bead-note convention and
+// Each task's active question card lives at <state dir>/cards/<task>/question.json
+// and its append-only milestone log at <state dir>/cards/<task>/milestones.jsonl.
+// Question cards mirror the QUESTION:/OPTIONS:/CLASS: task-note convention and
 // compute their Hash through parseNeedsMeQuestion so approval taps and web views
 // share one identity for a live question.
 
@@ -31,7 +31,7 @@ const cardSchemaVersion = 1
 
 type QuestionCard struct {
 	Version         int                 `json:"version"`
-	Bead            string              `json:"bead"`
+	Task            string              `json:"bead"` // compat: phase B (#434)
 	CreatedAt       time.Time           `json:"created_at"`
 	Hash            string              `json:"hash"`
 	Question        string              `json:"question"`
@@ -85,7 +85,7 @@ type CardLink struct {
 type MilestoneRecord struct {
 	Version  int                `json:"version"`
 	At       time.Time          `json:"at"`
-	Bead     string             `json:"bead"`
+	Task     string             `json:"bead"` // compat: phase B (#434)
 	Phase    string             `json:"phase"`
 	Status   string             `json:"status"`
 	Summary  string             `json:"summary"`
@@ -108,14 +108,14 @@ var validMilestoneStatuses = map[string]bool{
 }
 
 type cardEnv struct {
-	show      func(id string) (Bead, error)
+	show      func(id string) (Task, error)
 	note      func(id, text string) error
 	setStatus func(id, status string) error
 	now       func() time.Time
 }
 
 func liveCardEnv() cardEnv {
-	bd := Beads{}
+	bd := Tasks{}
 	return cardEnv{
 		show:      bd.Show,
 		note:      bd.Note,
@@ -133,23 +133,23 @@ func (e cardEnv) clock() time.Time {
 
 func cardsDir() string { return filepath.Join(stateDir(), "cards") }
 
-func beadCardDir(bead string) (string, error) {
-	if !beadName.MatchString(bead) {
-		return "", fmt.Errorf("invalid bead id %q", bead)
+func taskCardDir(task string) (string, error) {
+	if !taskName.MatchString(task) {
+		return "", fmt.Errorf("invalid task id %q", task)
 	}
-	return filepath.Join(cardsDir(), bead), nil
+	return filepath.Join(cardsDir(), task), nil
 }
 
-func questionCardPath(bead string) (string, error) {
-	dir, err := beadCardDir(bead)
+func questionCardPath(task string) (string, error) {
+	dir, err := taskCardDir(task)
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, "question.json"), nil
 }
 
-func milestonesPath(bead string) (string, error) {
-	dir, err := beadCardDir(bead)
+func milestonesPath(task string) (string, error) {
+	dir, err := taskCardDir(task)
 	if err != nil {
 		return "", err
 	}
@@ -208,15 +208,15 @@ func appendPrivateJSONL(path string, v any) error {
 	return errors.Join(err, f.Close())
 }
 
-// readQuestionCard loads a bead's question.json, returning fs.ErrNotExist if absent.
-func readQuestionCard(bead string) (QuestionCard, error) {
-	if !beadName.MatchString(bead) {
-		return QuestionCard{}, fmt.Errorf("invalid bead id %q", bead)
+// readQuestionCard loads a task's question.json, returning fs.ErrNotExist if absent.
+func readQuestionCard(task string) (QuestionCard, error) {
+	if !taskName.MatchString(task) {
+		return QuestionCard{}, fmt.Errorf("invalid task id %q", task)
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return QuestionCard{}, err
 	} else if ok {
-		sc, found, gerr := rt.ops.GetQuestionCard(context.Background(), bead)
+		sc, found, gerr := rt.ops.GetQuestionCard(context.Background(), task)
 		if gerr != nil {
 			return QuestionCard{}, gerr
 		}
@@ -232,7 +232,7 @@ func readQuestionCard(bead string) (QuestionCard, error) {
 		}
 		return c, nil
 	}
-	p, err := questionCardPath(bead)
+	p, err := questionCardPath(task)
 	if err != nil {
 		return QuestionCard{}, err
 	}
@@ -242,25 +242,25 @@ func readQuestionCard(bead string) (QuestionCard, error) {
 	}
 	var c QuestionCard
 	if err := json.Unmarshal(b, &c); err != nil {
-		return QuestionCard{}, fmt.Errorf("question card for %s: %w", bead, err)
+		return QuestionCard{}, fmt.Errorf("question card for %s: %w", task, err)
 	}
 	if c.Version != cardSchemaVersion {
-		return QuestionCard{}, fmt.Errorf("question card for %s: unsupported version %d", bead, c.Version)
+		return QuestionCard{}, fmt.Errorf("question card for %s: unsupported version %d", task, c.Version)
 	}
 	return c, nil
 }
 
-// clearQuestionCard removes a bead's active question.json.
-func clearQuestionCard(bead string) error {
-	if !beadName.MatchString(bead) {
-		return fmt.Errorf("invalid bead id %q", bead)
+// clearQuestionCard removes a task's active question.json.
+func clearQuestionCard(task string) error {
+	if !taskName.MatchString(task) {
+		return fmt.Errorf("invalid task id %q", task)
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return err
 	} else if ok {
-		return rt.ops.ClearQuestionCard(context.Background(), bead)
+		return rt.ops.ClearQuestionCard(context.Background(), task)
 	}
-	p, err := questionCardPath(bead)
+	p, err := questionCardPath(task)
 	if err != nil {
 		return err
 	}
@@ -270,22 +270,22 @@ func clearQuestionCard(bead string) error {
 	return nil
 }
 
-// questionCardLive reports whether card still matches bead b's live needs_me
-// question note. When a bead leaves needs_me or its note hash no longer matches,
+// questionCardLive reports whether card still matches task b's live needs_me
+// question note. When a task leaves needs_me or its note hash no longer matches,
 // callers treat the card as stale/superseded.
-func questionCardLive(card QuestionCard, b Bead) (bool, string) {
-	if card.Bead != "" && b.ID != "" && card.Bead != b.ID {
-		return false, fmt.Sprintf("card bead %s does not match %s", card.Bead, b.ID)
+func questionCardLive(card QuestionCard, b Task) (bool, string) {
+	if card.Task != "" && b.ID != "" && card.Task != b.ID {
+		return false, fmt.Sprintf("card task %s does not match %s", card.Task, b.ID)
 	}
 	if b.Status != StatusNeedsMe {
-		return false, fmt.Sprintf("bead is %s, not %s", b.Status, StatusNeedsMe)
+		return false, fmt.Sprintf("task is %s, not %s", b.Status, StatusNeedsMe)
 	}
 	if pendingCommand(b.Notes) != "" {
-		return false, "bead is waiting on a RUN command"
+		return false, "task is waiting on a RUN command"
 	}
 	q, ok := parseNeedsMeQuestion(b.Notes)
 	if !ok {
-		return false, "bead notes no longer end in an OPTIONS question"
+		return false, "task notes no longer end in an OPTIONS question"
 	}
 	if card.Hash == "" || q.Hash != card.Hash {
 		return false, fmt.Sprintf("note question hash [%s] does not match card hash [%s]", q.Hash, card.Hash)
@@ -293,15 +293,15 @@ func questionCardLive(card QuestionCard, b Bead) (bool, string) {
 	return true, ""
 }
 
-// readMilestones reads all valid MilestoneRecord lines for bead.
-func readMilestones(bead string) ([]MilestoneRecord, error) {
-	if !beadName.MatchString(bead) {
-		return nil, fmt.Errorf("invalid bead id %q", bead)
+// readMilestones reads all valid MilestoneRecord lines for task.
+func readMilestones(task string) ([]MilestoneRecord, error) {
+	if !taskName.MatchString(task) {
+		return nil, fmt.Errorf("invalid task id %q", task)
 	}
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return nil, err
 	} else if ok {
-		list, lerr := rt.ops.ListMilestones(context.Background(), bead)
+		list, lerr := rt.ops.ListMilestones(context.Background(), task)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -310,7 +310,7 @@ func readMilestones(bead string) ([]MilestoneRecord, error) {
 		}
 		return storeConvert[[]MilestoneRecord](list)
 	}
-	p, err := milestonesPath(bead)
+	p, err := milestonesPath(task)
 	if err != nil {
 		return nil, err
 	}
@@ -408,7 +408,7 @@ func iacEvidenceMinClass(a AutonomyConfig, iac *CardIACEvidence) int {
 }
 
 // formatQuestionCardNote formats card into the exact QUESTION:/OPTIONS:/CLASS:
-// (and optional CRITICAL:) bead note parsed by tapquestion.go.
+// (and optional CRITICAL:) task note parsed by tapquestion.go.
 func formatQuestionCardNote(card QuestionCard) string {
 	var b strings.Builder
 	if card.Critical {
@@ -497,7 +497,7 @@ func formatCardEvidenceLine(ev *CardEvidence) string {
 
 type questionCardInput struct {
 	Version        int                 `json:"version,omitempty"`
-	Bead           string              `json:"bead,omitempty"`
+	Task           string              `json:"bead,omitempty"` // compat: phase B (#434)
 	Question       string              `json:"question"`
 	Details        string              `json:"details,omitempty"`
 	Critical       bool                `json:"critical,omitempty"`
@@ -526,14 +526,14 @@ func parseQuestionCardInput(data []byte) (questionCardInput, error) {
 }
 
 // buildQuestionCard validates input, applies IaC preview/evidence class floors
-// (never lowering class), formats the mirrored bead note, and computes its exact
+// (never lowering class), formats the mirrored task note, and computes its exact
 // tapquestion.go hash.
-func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreviewPath, iacTarget, iacExpect string, now time.Time) (QuestionCard, string, error) {
-	if !beadName.MatchString(bead) {
-		return QuestionCard{}, "", fmt.Errorf("invalid bead id %q", bead)
+func buildQuestionCard(cfg Config, task string, in questionCardInput, iacPreviewPath, iacTarget, iacExpect string, now time.Time) (QuestionCard, string, error) {
+	if !taskName.MatchString(task) {
+		return QuestionCard{}, "", fmt.Errorf("invalid task id %q", task)
 	}
-	if in.Bead != "" && in.Bead != bead {
-		return QuestionCard{}, "", fmt.Errorf("card bead %q does not match %q", in.Bead, bead)
+	if in.Task != "" && in.Task != task {
+		return QuestionCard{}, "", fmt.Errorf("card task %q does not match %q", in.Task, task)
 	}
 	qText := strings.TrimSpace(in.Question)
 	if qText == "" {
@@ -656,7 +656,7 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 
 	card := QuestionCard{
 		Version:        cardSchemaVersion,
-		Bead:           bead,
+		Task:           task,
 		CreatedAt:      now.UTC(),
 		Question:       qText,
 		Details:        strings.TrimSpace(in.Details),
@@ -688,19 +688,19 @@ func buildQuestionCard(cfg Config, bead string, in questionCardInput, iacPreview
 }
 
 // writeQuestionCard validates, writes question.json atomically, mirrors the
-// hash-compatible QUESTION:/OPTIONS:/CLASS: bead note, sets needs_me, and journals it.
-func writeQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInput, iacPreviewPath, iacTarget, iacExpect string) (QuestionCard, error) {
+// hash-compatible QUESTION:/OPTIONS:/CLASS: task note, sets needs_me, and journals it.
+func writeQuestionCard(cfg Config, env cardEnv, task string, in questionCardInput, iacPreviewPath, iacTarget, iacExpect string) (QuestionCard, error) {
 	if env.show != nil {
-		b, err := env.show(bead)
+		b, err := env.show(task)
 		if err != nil {
 			return QuestionCard{}, err
 		}
 		if b.Status == StatusClosed {
-			return QuestionCard{}, fmt.Errorf("%s is closed", bead)
+			return QuestionCard{}, fmt.Errorf("%s is closed", task)
 		}
 	}
 	now := env.clock()
-	card, note, err := buildQuestionCard(cfg, bead, in, iacPreviewPath, iacTarget, iacExpect, now)
+	card, note, err := buildQuestionCard(cfg, task, in, iacPreviewPath, iacTarget, iacExpect, now)
 	if err != nil {
 		return QuestionCard{}, err
 	}
@@ -715,7 +715,7 @@ func writeQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInpu
 			return QuestionCard{}, serr
 		}
 	} else {
-		p, err := questionCardPath(bead)
+		p, err := questionCardPath(task)
 		if err != nil {
 			return QuestionCard{}, err
 		}
@@ -728,17 +728,17 @@ func writeQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInpu
 		}
 	}
 	if env.note != nil {
-		if err := env.note(bead, note); err != nil {
-			return card, fmt.Errorf("question card written, but noting %s failed: %w", bead, err)
+		if err := env.note(task, note); err != nil {
+			return card, fmt.Errorf("question card written, but noting %s failed: %w", task, err)
 		}
 	}
 	if env.setStatus != nil {
-		if err := env.setStatus(bead, StatusNeedsMe); err != nil {
-			return card, fmt.Errorf("question card written, but setting %s to needs_me failed: %w", bead, err)
+		if err := env.setStatus(task, StatusNeedsMe); err != nil {
+			return card, fmt.Errorf("question card written, but setting %s to needs_me failed: %w", task, err)
 		}
 	}
 	jText := fmt.Sprintf("ask [%s] C%d: %s", card.Hash, card.Class, shortTitle(card.Question, 120))
-	if err := appendJournal(journalRecord{At: now.UTC(), Kind: journalCard, Bead: bead, Class: card.Class, Action: "ask", Pass: true, Text: jText}); err != nil {
+	if err := appendJournal(journalRecord{At: now.UTC(), Kind: journalCard, Task: task, Class: card.Class, Action: "ask", Pass: true, Text: jText}); err != nil {
 		return card, fmt.Errorf("question card written, but journaling failed: %w", err)
 	}
 	return card, nil
@@ -746,7 +746,7 @@ func writeQuestionCard(cfg Config, env cardEnv, bead string, in questionCardInpu
 
 type milestoneInput struct {
 	Version  int                `json:"version,omitempty"`
-	Bead     string             `json:"bead,omitempty"`
+	Task     string             `json:"bead,omitempty"` // compat: phase B (#434)
 	Phase    string             `json:"phase"`
 	Status   string             `json:"status,omitempty"`
 	Summary  string             `json:"summary"`
@@ -770,16 +770,16 @@ func parseMilestoneInput(data []byte) (milestoneInput, error) {
 }
 
 // appendMilestone persists a MilestoneRecord to milestones.jsonl, appends a
-// concise MILESTONE [<phase>]: <summary> bead note, and records it in journal.jsonl.
-func appendMilestone(env cardEnv, bead string, in milestoneInput) (MilestoneRecord, error) {
-	if !beadName.MatchString(bead) {
-		return MilestoneRecord{}, fmt.Errorf("invalid bead id %q", bead)
+// concise MILESTONE [<phase>]: <summary> task note, and records it in journal.jsonl.
+func appendMilestone(env cardEnv, task string, in milestoneInput) (MilestoneRecord, error) {
+	if !taskName.MatchString(task) {
+		return MilestoneRecord{}, fmt.Errorf("invalid task id %q", task)
 	}
-	if in.Bead != "" && in.Bead != bead {
-		return MilestoneRecord{}, fmt.Errorf("milestone bead %q does not match %q", in.Bead, bead)
+	if in.Task != "" && in.Task != task {
+		return MilestoneRecord{}, fmt.Errorf("milestone task %q does not match %q", in.Task, task)
 	}
 	if env.show != nil {
-		if _, err := env.show(bead); err != nil {
+		if _, err := env.show(task); err != nil {
 			return MilestoneRecord{}, err
 		}
 	}
@@ -815,7 +815,7 @@ func appendMilestone(env cardEnv, bead string, in milestoneInput) (MilestoneReco
 	rec := MilestoneRecord{
 		Version:  cardSchemaVersion,
 		At:       now,
-		Bead:     bead,
+		Task:     task,
 		Phase:    phase,
 		Status:   status,
 		Summary:  summary,
@@ -832,7 +832,7 @@ func appendMilestone(env cardEnv, bead string, in milestoneInput) (MilestoneReco
 			return MilestoneRecord{}, aerr
 		}
 	} else {
-		p, err := milestonesPath(bead)
+		p, err := milestonesPath(task)
 		if err != nil {
 			return MilestoneRecord{}, err
 		}
@@ -842,34 +842,34 @@ func appendMilestone(env cardEnv, bead string, in milestoneInput) (MilestoneReco
 	}
 	note := fmt.Sprintf("MILESTONE [%s]: %s", phase, summary)
 	if env.note != nil {
-		if err := env.note(bead, note); err != nil {
-			return rec, fmt.Errorf("milestone written, but noting %s failed: %w", bead, err)
+		if err := env.note(task, note); err != nil {
+			return rec, fmt.Errorf("milestone written, but noting %s failed: %w", task, err)
 		}
 	}
-	if err := appendJournal(journalRecord{At: now, Kind: journalCard, Bead: bead, Class: -1, Action: "milestone", Pass: true, Text: fmt.Sprintf("milestone [%s] (%s): %s", phase, status, shortTitle(summary, 120))}); err != nil {
+	if err := appendJournal(journalRecord{At: now, Kind: journalCard, Task: task, Class: -1, Action: "milestone", Pass: true, Text: fmt.Sprintf("milestone [%s] (%s): %s", phase, status, shortTitle(summary, 120))}); err != nil {
 		return rec, fmt.Errorf("milestone written, but journaling failed: %w", err)
 	}
 	return rec, nil
 }
 
 type cardView struct {
-	Bead        string            `json:"bead"`
+	Task        string            `json:"bead"` // compat: phase B (#434)
 	Live        bool              `json:"live"`
 	StaleReason string            `json:"stale_reason,omitempty"`
 	Question    *QuestionCard     `json:"question,omitempty"`
 	Milestones  []MilestoneRecord `json:"milestones,omitempty"`
 }
 
-func loadCardView(env cardEnv, bead string) (cardView, error) {
-	if !beadName.MatchString(bead) {
-		return cardView{}, fmt.Errorf("invalid bead id %q", bead)
+func loadCardView(env cardEnv, task string) (cardView, error) {
+	if !taskName.MatchString(task) {
+		return cardView{}, fmt.Errorf("invalid task id %q", task)
 	}
-	v := cardView{Bead: bead}
-	q, qerr := readQuestionCard(bead)
+	v := cardView{Task: task}
+	q, qerr := readQuestionCard(task)
 	if qerr != nil && !errors.Is(qerr, fs.ErrNotExist) {
 		return v, qerr
 	}
-	ms, merr := readMilestones(bead)
+	ms, merr := readMilestones(task)
 	if merr != nil {
 		return v, merr
 	}
@@ -877,10 +877,10 @@ func loadCardView(env cardEnv, bead string) (cardView, error) {
 	if qerr == nil {
 		v.Question = &q
 		if env.show != nil {
-			b, err := env.show(bead)
+			b, err := env.show(task)
 			if err != nil {
 				v.Live = false
-				v.StaleReason = "bead unavailable: " + err.Error()
+				v.StaleReason = "task unavailable: " + err.Error()
 			} else {
 				v.Live, v.StaleReason = questionCardLive(q, b)
 			}
@@ -889,11 +889,11 @@ func loadCardView(env cardEnv, bead string) (cardView, error) {
 	return v, nil
 }
 
-func listCardBeads() ([]string, error) {
+func listCardTasks() ([]string, error) {
 	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
 		return nil, err
 	} else if ok {
-		return rt.listCardBeads(context.Background())
+		return rt.listCardTasks(context.Background())
 	}
 	entries, err := os.ReadDir(cardsDir())
 	if errors.Is(err, fs.ErrNotExist) {
@@ -904,7 +904,7 @@ func listCardBeads() ([]string, error) {
 	}
 	var ids []string
 	for _, e := range entries {
-		if e.IsDir() && beadName.MatchString(e.Name()) {
+		if e.IsDir() && taskName.MatchString(e.Name()) {
 			ids = append(ids, e.Name())
 		}
 	}
@@ -912,7 +912,7 @@ func listCardBeads() ([]string, error) {
 	return ids, nil
 }
 
-const cardUsage = "usage: quartermaster card ask <bead> (--file <json|-> | --question Q --option A --option B --class N [...]) | milestone <bead> --phase P --summary S [--status info|ok|warn|blocked] [...] | show <bead> [--json] | list [--json]"
+const cardUsage = "usage: quartermaster card ask <task> (--file <json|-> | --question Q --option A --option B --class N [...]) | milestone <task> --phase P --summary S [--status info|ok|warn|blocked] [...] | show <task> [--json] | list [--json]"
 
 func cardCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Writer) error {
 	if len(args) == 0 {
@@ -962,9 +962,9 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("usage: quartermaster card ask <bead> (--file <json|-> | --question Q --option A --option B --class N [...])")
+		return errors.New("usage: quartermaster card ask <task> (--file <json|-> | --question Q --option A --option B --class N [...])")
 	}
-	bead := pos[0]
+	task := pos[0]
 	var in questionCardInput
 	if *fileFlag != "" {
 		data, err := readPlanArg(*fileFlag, stdin)
@@ -1027,7 +1027,7 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 		}
 	}
 
-	card, err := writeQuestionCard(cfg, env, bead, in, *iacPreviewFlag, *iacTargetFlag, *iacExpectFlag)
+	card, err := writeQuestionCard(cfg, env, task, in, *iacPreviewFlag, *iacTargetFlag, *iacExpectFlag)
 	if err != nil {
 		return err
 	}
@@ -1036,7 +1036,7 @@ func cardAskCmd(cfg Config, env cardEnv, args []string, stdin io.Reader, w io.Wr
 		enc.SetEscapeHTML(false)
 		return enc.Encode(card)
 	}
-	fmt.Fprintf(w, "card %s [%s] C%d (%d options): %s\n", card.Bead, card.Hash, card.Class, len(card.Options), shortTitle(card.Question, 100))
+	fmt.Fprintf(w, "card %s [%s] C%d (%d options): %s\n", card.Task, card.Hash, card.Class, len(card.Options), shortTitle(card.Question, 100))
 	return nil
 }
 
@@ -1060,9 +1060,9 @@ func cardMilestoneCmd(env cardEnv, args []string, stdin io.Reader, w io.Writer) 
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("usage: quartermaster card milestone <bead> --phase P --summary S [--status info|ok|warn|blocked] [--pr-url ...] [--run-url ...] [--sha ...] [--plan-digest ...]")
+		return errors.New("usage: quartermaster card milestone <task> --phase P --summary S [--status info|ok|warn|blocked] [--pr-url ...] [--run-url ...] [--sha ...] [--plan-digest ...]")
 	}
-	bead := pos[0]
+	task := pos[0]
 	var in milestoneInput
 	if *fileFlag != "" {
 		data, err := readPlanArg(*fileFlag, stdin)
@@ -1108,7 +1108,7 @@ func cardMilestoneCmd(env cardEnv, args []string, stdin io.Reader, w io.Writer) 
 		}
 	}
 
-	rec, err := appendMilestone(env, bead, in)
+	rec, err := appendMilestone(env, task, in)
 	if err != nil {
 		return err
 	}
@@ -1117,7 +1117,7 @@ func cardMilestoneCmd(env cardEnv, args []string, stdin io.Reader, w io.Writer) 
 		enc.SetEscapeHTML(false)
 		return enc.Encode(rec)
 	}
-	fmt.Fprintf(w, "milestone %s [%s] (%s): %s\n", rec.Bead, rec.Phase, rec.Status, rec.Summary)
+	fmt.Fprintf(w, "milestone %s [%s] (%s): %s\n", rec.Task, rec.Phase, rec.Status, rec.Summary)
 	return nil
 }
 
@@ -1130,7 +1130,7 @@ func cardShowCmd(env cardEnv, args []string, w io.Writer) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return errors.New("usage: quartermaster card show <bead> [--json]")
+		return errors.New("usage: quartermaster card show <task> [--json]")
 	}
 	v, err := loadCardView(env, pos[0])
 	if err != nil {
@@ -1143,7 +1143,7 @@ func cardShowCmd(env cardEnv, args []string, w io.Writer) error {
 		return enc.Encode(v)
 	}
 	if v.Question == nil && len(v.Milestones) == 0 {
-		fmt.Fprintf(w, "no cards for %s\n", v.Bead)
+		fmt.Fprintf(w, "no cards for %s\n", v.Task)
 		return nil
 	}
 	if q := v.Question; q != nil {
@@ -1158,7 +1158,7 @@ func cardShowCmd(env cardEnv, args []string, w io.Writer) error {
 		if q.Critical {
 			crit = " CRITICAL"
 		}
-		fmt.Fprintf(w, "question %s [%s] (%s) C%d%s: %s\n", q.Bead, q.Hash, state, q.Class, crit, q.Question)
+		fmt.Fprintf(w, "question %s [%s] (%s) C%d%s: %s\n", q.Task, q.Hash, state, q.Class, crit, q.Question)
 		if q.Details != "" {
 			fmt.Fprintf(w, "  details: %s\n", q.Details)
 		}
@@ -1203,7 +1203,7 @@ func cardListCmd(env cardEnv, args []string, w io.Writer) error {
 	if len(pos) != 0 {
 		return errors.New("usage: quartermaster card list [--json]")
 	}
-	ids, err := listCardBeads()
+	ids, err := listCardTasks()
 	if err != nil {
 		return err
 	}
@@ -1241,14 +1241,14 @@ func cardListCmd(env cardEnv, args []string, w io.Writer) error {
 			last := v.Milestones[len(v.Milestones)-1]
 			parts = append(parts, fmt.Sprintf("%d milestone(s), latest [%s]: %s", len(v.Milestones), last.Phase, shortTitle(last.Summary, 50)))
 		}
-		fmt.Fprintf(w, "- %s · %s\n", v.Bead, strings.Join(parts, " · "))
+		fmt.Fprintf(w, "- %s · %s\n", v.Task, strings.Join(parts, " · "))
 	}
 	return nil
 }
 
-// cardContextLines returns concise card summary lines for a needs_me bead in
+// cardContextLines returns concise card summary lines for a needs_me task in
 // quartermaster context when a live QuestionCard exists.
-func cardContextLines(b Bead) string {
+func cardContextLines(b Task) string {
 	card, err := readQuestionCard(b.ID)
 	if err != nil {
 		return ""

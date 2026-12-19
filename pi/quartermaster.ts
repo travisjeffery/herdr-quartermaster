@@ -20,7 +20,7 @@
 //      configuration's ask list and quartermaster is listening: then the
 //      question goes to quartermaster (6). In the delegated background
 //      coordinator (QUARTERMASTER_LAYER=exec, headless over RPC), which has
-//      no bead and no human, an ask-listed command is asked as a select
+//      no task and no human, an ask-listed command is asked as a select
 //      dialog instead: its supervisor declines it at once and puts it to the
 //      operator, and gives the operator's answer when the same command is
 //      asked again (layer2decisions.go); and it blocks any command touching
@@ -55,7 +55,7 @@
 //      XHigh first, then Claude, then OpenAI), failing over on per-provider
 //      low quota (quota.json beside the --quartermaster-router file), rate
 //      limits, provider unavailability, or expired/invalid auth tokens.
-//   8. For bead workers, registers structured `ask_user` and `report_milestone`
+//   8. For task workers, registers structured `ask_user` and `report_milestone`
 //      tools backed by `quartermaster card ask|milestone` (cards.go), writing
 //      versioned JSON cards and recording `quartermaster.ask_user` and
 //      `quartermaster.milestone` custom session entries.
@@ -96,10 +96,10 @@ const home = os.homedir();
 
 const handOff =
   "This needs the user. Do not retry it another way or work around this guard: " +
-  "write the exact command in a RUN: note on your bead (`quartermaster task note <bead> \"RUN: <command>\"`) " +
-  "with a one-line note of why, set the bead to needs_me (`quartermaster task update <bead> --status needs_me`), and stop.";
+  "write the exact command in a RUN: note on your task (`quartermaster task note <task> \"RUN: <command>\"`) " +
+  "with a one-line note of why, set the task to needs_me (`quartermaster task update <task> --status needs_me`), and stop.";
 
-// The delegated background coordinator (Layer 2) has no bead of its own and
+// The delegated background coordinator (Layer 2) has no task of its own and
 // no human at it; quartermaster starts it with QUARTERMASTER_LAYER=exec.
 function isLayer2(): boolean {
   return quartermasterLayer() === "exec";
@@ -111,8 +111,8 @@ function quartermasterLayer(): string {
 
 const layer2HandOff =
   "This needs the operator, and you are the background coordinator: no human is here to run it. " +
-  "Do not retry it another way or work around this guard. If a bead's work needs it, write the exact command " +
-  "in a RUN: note on that bead (`quartermaster task note <bead> \"RUN: <command>\"`) and set the bead to needs_me, where the desk " +
+  "Do not retry it another way or work around this guard. If a task's work needs it, write the exact command " +
+  "in a RUN: note on that task (`quartermaster task note <task> \"RUN: <command>\"`) and set the task to needs_me, where the desk " +
   "session shows it to the operator; if a delegation needs it, end it with " +
   "`quartermaster coordinator reply <id> --status needs_tj --summary \"RUN: <command>\"`. Then go on with other work.";
 
@@ -236,7 +236,7 @@ function controlConfigAt(file: string): { ask: RegExp[]; timeoutMs: number } {
 
 const askOptions = ["Yes, run it", "No, block it"];
 
-const beadNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const taskNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const milestoneStatuses = new Set(["info", "ok", "warn", "blocked"]);
 
 function argvFlagValue(flagName: string): string {
@@ -256,23 +256,23 @@ function hasArgvFlag(flagName: string): boolean {
   return argv.some((a) => a === flagName || a.startsWith(prefix));
 }
 
-function defaultWorkerBead(): string {
-  const envBead = (process.env.QUARTERMASTER_BEAD || "").trim();
-  if (envBead) return envBead;
+function defaultWorkerTask(): string {
+  const envTask = (process.env.QUARTERMASTER_BEAD || "").trim();
+  if (envTask) return envTask;
   const sessionId = argvFlagValue("--session-id");
-  if (sessionId && beadNamePattern.test(sessionId)) return sessionId;
+  if (sessionId && taskNamePattern.test(sessionId)) return sessionId;
   return "";
 }
 
-function resolveWorkerBead(explicit: unknown): string {
-  const bead = typeof explicit === "string" && explicit.trim() !== "" ? explicit.trim() : defaultWorkerBead();
-  if (!bead) {
-    throw new Error("no bead id: set QUARTERMASTER_BEAD or pass an explicit bead argument");
+function resolveWorkerTask(explicit: unknown): string {
+  const task = typeof explicit === "string" && explicit.trim() !== "" ? explicit.trim() : defaultWorkerTask();
+  if (!task) {
+    throw new Error("no task id: set QUARTERMASTER_BEAD or pass an explicit task argument");
   }
-  if (!beadNamePattern.test(bead)) {
-    throw new Error("invalid bead id: " + bead);
+  if (!taskNamePattern.test(task)) {
+    throw new Error("invalid task id: " + task);
   }
-  return bead;
+  return task;
 }
 
 function quartermasterBinary(): string {
@@ -309,7 +309,7 @@ function registerWorkerCardTools(pi: any) {
   );
   if (isCoordinator) return;
   const isWorker =
-    Boolean(defaultWorkerBead()) ||
+    Boolean(defaultWorkerTask()) ||
     hasArgvFlag("--quartermaster-control") ||
     (typeof pi.getFlag === "function" && Boolean(pi.getFlag("quartermaster-control")));
   if (!isWorker) return;
@@ -329,7 +329,7 @@ function registerWorkerCardTools(pi: any) {
     label: "Ask User",
     description:
       "Record a structured needs_me question card (2-9 options, impact class 0-9, optional recommendation and evidence), " +
-      "mirror a tap-compatible QUESTION:/OPTIONS:/CLASS: note on the bead, set bead status to needs_me, and pause for the user's answer.",
+      "mirror a tap-compatible QUESTION:/OPTIONS:/CLASS: note on the task, set task status to needs_me, and pause for the user's answer.",
     promptSnippet: "Ask the user a structured needs_me question with 2-9 options, impact class, recommendation, and evidence",
     promptGuidelines: [
       "Use ask_user when a decision or step above your autonomy level requires user input; after calling ask_user, stop and wait for the user's answer.",
@@ -337,7 +337,7 @@ function registerWorkerCardTools(pi: any) {
     parameters: {
       type: "object",
       properties: {
-        bead: { type: "string", description: "Bead ID (optional when QUARTERMASTER_BEAD is set)" },
+        bead: { type: "string", description: "Task ID (optional when QUARTERMASTER_BEAD is set)" },
         question: { type: "string", description: "Short question line" },
         details: { type: "string", description: "Optional extra context" },
         options: {
@@ -402,7 +402,7 @@ function registerWorkerCardTools(pi: any) {
       additionalProperties: false,
     },
     async execute(_toolCallId: string, params: any) {
-      const bead = resolveWorkerBead(params?.bead);
+      const task = resolveWorkerTask(params?.bead);
       const question = typeof params?.question === "string" ? params.question.trim() : "";
       if (!question) throw new Error("ask_user: question is required");
       if (!Array.isArray(params?.options) || params.options.length < 2 || params.options.length > 9) {
@@ -452,7 +452,7 @@ function registerWorkerCardTools(pi: any) {
       if (params.evidence && typeof params.evidence === "object") {
         payload.evidence = params.evidence;
       }
-      const cliArgs = ["card", "ask", bead, "--file", "-", "--json"];
+      const cliArgs = ["card", "ask", task, "--file", "-", "--json"];
       if (typeof params.iac_preview === "string" && params.iac_preview.trim() !== "") {
         cliArgs.push("--iac-preview", params.iac_preview.trim());
       }
@@ -464,7 +464,7 @@ function registerWorkerCardTools(pi: any) {
       }
       const card = runQuartermasterCard(cliArgs, payload);
       pi.appendEntry("quartermaster.ask_user", {
-        bead,
+        bead: task,
         hash: card.hash,
         class: card.class,
         critical: Boolean(card.critical),
@@ -479,11 +479,11 @@ function registerWorkerCardTools(pi: any) {
               "Recorded question card [" +
               card.hash +
               "] on " +
-              bead +
+              task +
               " (class " +
               card.class +
               (card.critical ? ", CRITICAL" : "") +
-              ") and set bead status to needs_me. Stop now and wait for the user's answer.",
+              ") and set task status to needs_me. Stop now and wait for the user's answer.",
           },
         ],
         details: card,
@@ -495,15 +495,15 @@ function registerWorkerCardTools(pi: any) {
     name: "report_milestone",
     label: "Report Milestone",
     description:
-      "Append a structured milestone record (phase, status, summary, evidence) to the bead's milestone log and mirror a concise MILESTONE note.",
-    promptSnippet: "Record a structured progress milestone (phase, status, summary, evidence) on the current bead",
+      "Append a structured milestone record (phase, status, summary, evidence) to the task's milestone log and mirror a concise MILESTONE note.",
+    promptSnippet: "Record a structured progress milestone (phase, status, summary, evidence) on the current task",
     promptGuidelines: [
       "Use report_milestone at meaningful rollout or delivery checkpoints (such as pr_opened, merged, applied, or verified).",
     ],
     parameters: {
       type: "object",
       properties: {
-        bead: { type: "string", description: "Bead ID (optional when QUARTERMASTER_BEAD is set)" },
+        bead: { type: "string", description: "Task ID (optional when QUARTERMASTER_BEAD is set)" },
         phase: { type: "string", description: "Short milestone phase identifier (e.g. pr_opened, merged, applied, verified)" },
         status: {
           type: "string",
@@ -527,7 +527,7 @@ function registerWorkerCardTools(pi: any) {
       additionalProperties: false,
     },
     async execute(_toolCallId: string, params: any) {
-      const bead = resolveWorkerBead(params?.bead);
+      const task = resolveWorkerTask(params?.bead);
       const phase = typeof params?.phase === "string" ? params.phase.trim() : "";
       const summary = typeof params?.summary === "string" ? params.summary.trim() : "";
       if (!phase) throw new Error("report_milestone: phase is required");
@@ -540,9 +540,9 @@ function registerWorkerCardTools(pi: any) {
       if (params.evidence && typeof params.evidence === "object") {
         payload.evidence = params.evidence;
       }
-      const rec = runQuartermasterCard(["card", "milestone", bead, "--file", "-", "--json"], payload);
+      const rec = runQuartermasterCard(["card", "milestone", task, "--file", "-", "--json"], payload);
       pi.appendEntry("quartermaster.milestone", {
-        bead,
+        bead: task,
         phase: rec.phase,
         status: rec.status,
         summary: rec.summary,
@@ -552,7 +552,7 @@ function registerWorkerCardTools(pi: any) {
         content: [
           {
             type: "text",
-            text: "Recorded milestone [" + rec.phase + "] (" + rec.status + ") on " + bead + ": " + rec.summary,
+            text: "Recorded milestone [" + rec.phase + "] (" + rec.status + ") on " + task + ": " + rec.summary,
           },
         ],
         details: rec,
@@ -762,7 +762,7 @@ export default function (pi) {
     if (!process.env.QUARTERMASTER_BEAD && !process.env.BEADS_ACTOR) return;
     // The desk session works no task: its guide (AGENTS.md, in the system
     // prompt) outlives a compaction, and the task workflow would only set it
-    // claiming beads and searching memories on every prompt.
+    // claiming tasks and searching memories on every prompt.
     if (quartermasterLayer() === "desk") return;
     if (shouldSkipTaskPrimeOnCompact(process.env)) return;
     const r = spawnSync(quartermasterBinary(), ["task", "prime"], { encoding: "utf8", timeout: 30000 });
@@ -969,7 +969,7 @@ export default function (pi) {
               choice === 1
                 ? undefined
                 : "Declined through quartermaster" + (by ? " by " + by : "") + ": " + reason +
-                    "\n\nDo not run it another way. If the bead needs it, ask on the bead.",
+                    "\n\nDo not run it another way. If the task needs it, ask on the task.",
               { choice, option: askOptions[choice - 1], by },
             ),
         };
@@ -1043,7 +1043,7 @@ export default function (pi) {
         if (d?.kind === "ask" && ask === undefined) ask = d.reason;
       }
       if (ask !== undefined && isLayer2()) {
-        // No socket, no bead, no human: an ask-listed command becomes a
+        // No socket, no task, no human: an ask-listed command becomes a
         // dialog the supervisor puts to the operator. Only RPC mode has one.
         const cfg = layer2ControlConfig();
         if (ctx?.mode !== "rpc" || typeof ctx?.ui?.select !== "function" || !cfg.ask.some((re) => re.test(command))) {

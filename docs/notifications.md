@@ -23,8 +23,8 @@ For opt-in **local-only** generic attention notices and the bounded, auto-updati
 | `pr_merged` | Ticker | A tracked PR transitions to merged (baselined on first sight) |
 | `pr_green` | Ticker | An open non-draft PR's checks pass with no conflicts, requested changes, or open threads |
 | `pr_ready` | Ticker | An open PR becomes ready to merge (takes precedence over `pr_green`) |
-| `needs_me` | Ticker | A bead enters `needs_me` or posts a new question/`RUN:` request |
-| `blocked` | Ticker | A bead enters `blocked` status |
+| `needs_me` | Ticker | A task enters `needs_me` or posts a new question/`RUN:` request |
+| `blocked` | Ticker | A task enters `blocked` status |
 | `worker_blocked` | Ticker | A worker stops at an approval/question prompt |
 | `inbox_runner` | Retired headless inbox runner | Never fires now; still accepted in `events` so older configs load, and runs already queued for a sink still deliver |
 | `test` | `quartermaster notify test` | Synthetic diagnostic event sent only by the CLI test command |
@@ -128,7 +128,7 @@ with body:
 
 ### Privacy & sanitization guarantees
 
-- Every text field (`title`, `body`, `items[].summary`, `items[].bead`,
+- Every text field (`title`, `body`, `items[].summary`, `items[].task`,
   `items[].pr`, and persisted error summaries) passes through the shared privacy
   sanitizer (`desktop.go`), stripping or redacting bearer/basic tokens, API
   keys, passwords, cookies, private keys, generic URLs, ANSI escapes, control

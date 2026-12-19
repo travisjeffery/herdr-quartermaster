@@ -17,18 +17,18 @@ import (
 	"time"
 )
 
-func testWatchEnv(t *testing.T, now *time.Time, beads map[string]Bead) (WatchEnv, *[]string, *[]string) {
+func testWatchEnv(t *testing.T, now *time.Time, tasks map[string]Task) (WatchEnv, *[]string, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
 	var notes []string
 	var tells []string
 	env := WatchEnv{
-		Show: func(id string) (Bead, error) {
+		Show: func(id string) (Task, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			b, ok := beads[id]
+			b, ok := tasks[id]
 			if !ok {
-				return Bead{}, fmt.Errorf("no bead %s", id)
+				return Task{}, fmt.Errorf("no task %s", id)
 			}
 			return b, nil
 		},
@@ -36,16 +36,16 @@ func testWatchEnv(t *testing.T, now *time.Time, beads map[string]Bead) (WatchEnv
 			mu.Lock()
 			defer mu.Unlock()
 			notes = append(notes, id+": "+text)
-			if b, ok := beads[id]; ok {
+			if b, ok := tasks[id]; ok {
 				if b.Notes != "" {
 					b.Notes += "\n"
 				}
 				b.Notes += text
-				beads[id] = b
+				tasks[id] = b
 			}
 			return nil
 		},
-		Tell: func(b Bead, a Agent, text string) error {
+		Tell: func(b Task, a Agent, text string) error {
 			mu.Lock()
 			defer mu.Unlock()
 			tells = append(tells, b.ID+"@"+a.Name+": "+text)
@@ -60,20 +60,20 @@ func testWatchEnv(t *testing.T, now *time.Time, beads map[string]Bead) (WatchEnv
 func TestWatchPersistencePermissionsAndCLI(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	beads := map[string]Bead{
+	tasks := map[string]Task{
 		"task-1": {ID: "task-1", Title: "Wait on upstream release", Status: StatusBlocked},
 		"task-2": {ID: "task-2", Title: "Already done", Status: StatusClosed},
 	}
-	env, _, _ := testWatchEnv(t, &now, beads)
+	env, _, _ := testWatchEnv(t, &now, tasks)
 	cfg := defaultConfig()
 
-	// Closed bead and invalid options must be refused.
+	// Closed task and invalid options must be refused.
 	var out bytes.Buffer
 	if err := watchCmd(cfg, env, []string{"add", "task-2", "--kind", "gh-release", "--repo", "acme/app", "--after", "v1.0.0"}, &out); err == nil {
-		t.Fatal("accepted watch on closed bead")
+		t.Fatal("accepted watch on closed task")
 	}
 	if err := watchCmd(cfg, env, []string{"add", "missing-1", "--kind", "gh-release", "--repo", "acme/app", "--after", "v1.0.0"}, &out); err == nil {
-		t.Fatal("accepted watch on unknown bead")
+		t.Fatal("accepted watch on unknown task")
 	}
 	if err := watchCmd(cfg, env, []string{"add", "task-1", "--kind", "gh-release", "--repo", "acme/app", "--after", "v1.0.0", "--every", "10s"}, &out); err == nil {
 		t.Fatal("accepted interval below minimum 30s")
@@ -137,7 +137,7 @@ func TestWatchPersistencePermissionsAndCLI(t *testing.T) {
 		t.Fatalf("got %d watches, want 1", len(listed))
 	}
 	w := listed[0]
-	if w.Bead != "task-1" || w.Kind != WatchKindGHRelease || w.Status != WatchStatusActive ||
+	if w.Task != "task-1" || w.Kind != WatchKindGHRelease || w.Status != WatchStatusActive ||
 		w.OnTrigger != WatchOnTriggerWake || w.Every != "2m" || w.Params.GHRelease == nil ||
 		w.Params.GHRelease.Repo != "acme/app" || w.Params.GHRelease.After != "v1.2.0" {
 		t.Fatalf("unexpected persisted watch: %+v", w)
@@ -185,8 +185,8 @@ func TestWatchPersistencePermissionsAndCLI(t *testing.T) {
 func TestWatchKindGHRelease(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	beads := map[string]Bead{"task-rel": {ID: "task-rel", Status: StatusBlocked}}
-	env, notes, _ := testWatchEnv(t, &now, beads)
+	tasks := map[string]Task{"task-rel": {ID: "task-rel", Status: StatusBlocked}}
+	env, notes, _ := testWatchEnv(t, &now, tasks)
 
 	var releaseJSON string
 	var gotArgs []string
@@ -247,7 +247,7 @@ func TestWatchKindGHRelease(t *testing.T) {
 		t.Fatalf("missing version in evidence: %q", outcomes[0].Watch.Evidence)
 	}
 	if len(*notes) != 1 || !strings.Contains((*notes)[0], "WATCH TRIGGERED [") {
-		t.Fatalf("expected bead note, got %+v", *notes)
+		t.Fatalf("expected task note, got %+v", *notes)
 	}
 
 	// Prefix match without glob metacharacters.
@@ -259,8 +259,8 @@ func TestWatchKindGHRelease(t *testing.T) {
 
 func TestWatchKindGHPR(t *testing.T) {
 	now := t0
-	beads := map[string]Bead{"task-pr": {ID: "task-pr", Status: StatusBlocked}}
-	env, _, _ := testWatchEnv(t, &now, beads)
+	tasks := map[string]Task{"task-pr": {ID: "task-pr", Status: StatusBlocked}}
+	env, _, _ := testWatchEnv(t, &now, tasks)
 
 	var prJSON string
 	env.RunGH = func(ctx context.Context, args ...string) ([]byte, error) {
@@ -302,8 +302,8 @@ func TestWatchKindGHPR(t *testing.T) {
 
 func TestWatchKindGHRun(t *testing.T) {
 	now := t0
-	beads := map[string]Bead{"task-run": {ID: "task-run", Status: StatusInProgress}}
-	env, _, _ := testWatchEnv(t, &now, beads)
+	tasks := map[string]Task{"task-run": {ID: "task-run", Status: StatusInProgress}}
+	env, _, _ := testWatchEnv(t, &now, tasks)
 
 	var runJSON string
 	env.RunGH = func(ctx context.Context, args ...string) ([]byte, error) {
@@ -467,8 +467,8 @@ func TestWatchKindHTTP(t *testing.T) {
 func TestWatchKindCmdAllowGateAndNoShell(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	beads := map[string]Bead{"task-cmd": {ID: "task-cmd", Status: StatusBlocked}}
-	env, _, _ := testWatchEnv(t, &now, beads)
+	tasks := map[string]Task{"task-cmd": {ID: "task-cmd", Status: StatusBlocked}}
+	env, _, _ := testWatchEnv(t, &now, tasks)
 	env.RunCmd = runWatchCmd
 
 	// Build a tiny executable probe script in TempDir so we test real argv
@@ -580,13 +580,13 @@ func TestWatchKindCmdAllowGateAndNoShell(t *testing.T) {
 func TestWatchOneShotExpiryRetirementAndBackoff(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	beads := map[string]Bead{
+	tasks := map[string]Task{
 		"task-once":    {ID: "task-once", Status: StatusBlocked},
 		"task-expire":  {ID: "task-expire", Status: StatusBlocked},
 		"task-closed":  {ID: "task-closed", Status: StatusInProgress},
 		"task-backoff": {ID: "task-backoff", Status: StatusBlocked},
 	}
-	env, notes, _ := testWatchEnv(t, &now, beads)
+	env, notes, _ := testWatchEnv(t, &now, tasks)
 
 	var ghCalls atomic.Int32
 	failBackoff := true
@@ -639,15 +639,15 @@ func TestWatchOneShotExpiryRetirementAndBackoff(t *testing.T) {
 		t.Fatalf("unexpected journal records: %+v err=%v", recs, err)
 	}
 
-	// 2) Closed-bead auto-retirement: mark task-closed closed before checking.
-	beads["task-closed"] = Bead{ID: "task-closed", Status: StatusClosed}
+	// 2) Closed-task auto-retirement: mark task-closed closed before checking.
+	tasks["task-closed"] = Task{ID: "task-closed", Status: StatusClosed}
 	callsBeforeRetire := ghCalls.Load()
 	outcomes, err = runWatchesPass(cfg, env, nil, nil, "task-closed", false)
 	if err != nil || len(outcomes) != 1 || outcomes[0].Action != "retired" || outcomes[0].Watch.Status != WatchStatusRemoved {
-		t.Fatalf("closed bead watch not retired: %+v err=%v", outcomes, err)
+		t.Fatalf("closed task watch not retired: %+v err=%v", outcomes, err)
 	}
 	if ghCalls.Load() != callsBeforeRetire {
-		t.Fatal("closed bead watch was probed before retirement")
+		t.Fatal("closed task watch was probed before retirement")
 	}
 
 	// 3) Expiry: advance clock past expires_at; watch expires without probing.
@@ -663,7 +663,7 @@ func TestWatchOneShotExpiryRetirementAndBackoff(t *testing.T) {
 	inboxItems, _ = readInbox()
 	foundExpired := false
 	for _, it := range inboxItems {
-		if it.Bead == "task-expire" && it.Kind == EventWatchExpired {
+		if it.Task == "task-expire" && it.Kind == EventWatchExpired {
 			foundExpired = true
 		}
 	}
@@ -718,49 +718,49 @@ func TestWatchOneShotExpiryRetirementAndBackoff(t *testing.T) {
 func TestWatchWakeSafety(t *testing.T) {
 	cases := []struct {
 		name           string
-		beadStatus     string
-		beadNotes      string
+		taskStatus     string
+		taskNotes      string
 		agent          *Agent
 		wantWoken      bool
 		wantReasonPart string
 	}{
 		{
-			name:       "wakes idle worker on in_progress bead",
-			beadStatus: StatusInProgress,
+			name:       "wakes idle worker on in_progress task",
+			taskStatus: StatusInProgress,
 			agent:      &Agent{Name: "task-wake", Kind: "pi", Status: "idle", PaneID: "w1:p1"},
 			wantWoken:  true,
 		},
 		{
-			name:       "wakes idle worker on blocked bead",
-			beadStatus: StatusBlocked,
+			name:       "wakes idle worker on blocked task",
+			taskStatus: StatusBlocked,
 			agent:      &Agent{Name: "task-wake", Kind: "claude", Status: "done", PaneID: "w1:p1"},
 			wantWoken:  true,
 		},
 		{
-			name:           "refuses to wake needs_me bead even with idle worker",
-			beadStatus:     StatusNeedsMe,
-			beadNotes:      "QUESTION: Deploy now?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 6 — deploy",
+			name:           "refuses to wake needs_me task even with idle worker",
+			taskStatus:     StatusNeedsMe,
+			taskNotes:      "QUESTION: Deploy now?\nOPTIONS:\n1. Yes\n2. No\nCLASS: 6 — deploy",
 			agent:          &Agent{Name: "task-wake", Kind: "pi", Status: "idle", PaneID: "w1:p1"},
 			wantWoken:      false,
 			wantReasonPart: "needs_me",
 		},
 		{
 			name:           "refuses to interrupt working worker",
-			beadStatus:     StatusInProgress,
+			taskStatus:     StatusInProgress,
 			agent:          &Agent{Name: "task-wake", Kind: "pi", Status: "working", PaneID: "w1:p1"},
 			wantWoken:      false,
 			wantReasonPart: "working",
 		},
 		{
 			name:           "refuses to poke blocked worker at approval prompt",
-			beadStatus:     StatusInProgress,
+			taskStatus:     StatusInProgress,
 			agent:          &Agent{Name: "task-wake", Kind: "claude", Status: "blocked", PaneID: "w1:p1"},
 			wantWoken:      false,
 			wantReasonPart: "blocked",
 		},
 		{
 			name:           "handles missing worker gracefully",
-			beadStatus:     StatusBlocked,
+			taskStatus:     StatusBlocked,
 			agent:          nil,
 			wantWoken:      false,
 			wantReasonPart: "no worker running",
@@ -771,12 +771,12 @@ func TestWatchWakeSafety(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 			now := t0
-			beads := map[string]Bead{
-				"task-wake": {ID: "task-wake", Title: "Wait for upstream", Status: tc.beadStatus, Notes: tc.beadNotes},
+			tasks := map[string]Task{
+				"task-wake": {ID: "task-wake", Title: "Wait for upstream", Status: tc.taskStatus, Notes: tc.taskNotes},
 			}
-			questionBefore := asked(beads["task-wake"])
+			questionBefore := asked(tasks["task-wake"])
 
-			env, notes, tells := testWatchEnv(t, &now, beads)
+			env, notes, tells := testWatchEnv(t, &now, tasks)
 			env.RunGH = func(ctx context.Context, args ...string) ([]byte, error) {
 				return []byte(`{"tag_name":"v2.0.0"}`), nil
 			}
@@ -793,7 +793,7 @@ func TestWatchWakeSafety(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			threads := []Thread{{Bead: beads["task-wake"], Agent: tc.agent}}
+			threads := []Thread{{Task: tasks["task-wake"], Agent: tc.agent}}
 			agents := map[string]Agent{}
 			if tc.agent != nil {
 				agents[tc.agent.Name] = *tc.agent
@@ -810,7 +810,7 @@ func TestWatchWakeSafety(t *testing.T) {
 				t.Fatalf("expected 1 watch_triggered inbox event, got %+v err=%v", items, err)
 			}
 			if len(*notes) != 1 || !strings.Contains((*notes)[0], "WATCH TRIGGERED [") {
-				t.Fatalf("expected bead note, got %+v", *notes)
+				t.Fatalf("expected task note, got %+v", *notes)
 			}
 
 			if tc.wantWoken {
@@ -829,9 +829,9 @@ func TestWatchWakeSafety(t *testing.T) {
 				}
 			}
 
-			// For needs_me beads, watch note must NOT alter the active question fingerprint.
-			if tc.beadStatus == StatusNeedsMe {
-				if got := asked(beads["task-wake"]); got != questionBefore {
+			// For needs_me tasks, watch note must NOT alter the active question fingerprint.
+			if tc.taskStatus == StatusNeedsMe {
+				if got := asked(tasks["task-wake"]); got != questionBefore {
 					t.Fatalf("watch note clobbered needs_me question fingerprint: %q -> %q", questionBefore, got)
 				}
 			}
@@ -842,12 +842,12 @@ func TestWatchWakeSafety(t *testing.T) {
 func TestWatchConcurrentStoreSafetyAndBoundedConcurrency(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	beads := map[string]Bead{}
+	tasks := map[string]Task{}
 	for i := range 6 {
 		id := fmt.Sprintf("task-%d", i)
-		beads[id] = Bead{ID: id, Status: StatusBlocked}
+		tasks[id] = Task{ID: id, Status: StatusBlocked}
 	}
-	env, _, _ := testWatchEnv(t, &now, beads)
+	env, _, _ := testWatchEnv(t, &now, tasks)
 
 	var inFlight, maxSeen atomic.Int32
 	env.RunGH = func(ctx context.Context, args ...string) ([]byte, error) {
@@ -950,10 +950,10 @@ func TestWatchInboxConditionAndContextAndTicker(t *testing.T) {
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","title":"Deploy API","status":"blocked"}]`)
 	t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"task-one","agent":"pi","agent_status":"idle","pane_id":"w1:p1"}]`)
 
-	beads := map[string]Bead{
+	tasks := map[string]Task{
 		"task-one": {ID: "task-one", Title: "Deploy API", Status: StatusBlocked},
 	}
-	env, notes, tells := testWatchEnv(t, &now, beads)
+	env, notes, tells := testWatchEnv(t, &now, tasks)
 
 	ready := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -984,7 +984,7 @@ func TestWatchInboxConditionAndContextAndTicker(t *testing.T) {
 
 	// quartermaster context shows a concise watches: line on the thread.
 	th := Thread{
-		Bead:  beads["task-one"],
+		Task:  tasks["task-one"],
 		Agent: &Agent{Name: "task-one", Kind: "pi", Status: "idle", PaneID: "w1:p1"},
 	}
 	ctxText := renderContext(tk.cfg, []Thread{th}, nil, nil, nil, *st, nil, now)
@@ -1018,22 +1018,22 @@ func TestWatchInboxConditionAndContextAndTicker(t *testing.T) {
 		t.Fatalf("expected watch note, got %+v", *notes)
 	}
 
-	// Watch event stays unread while bead is open/blocked, and archives once bead closes.
-	if err := reconcileInbox(nil, func(id string) (Bead, error) {
-		return Bead{ID: id, Status: StatusOpen}, nil
+	// Watch event stays unread while task is open/blocked, and archives once task closes.
+	if err := reconcileInbox(nil, func(id string) (Task, error) {
+		return Task{ID: id, Status: StatusOpen}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if items, _ := readInbox(); len(items) != 1 {
-		t.Fatalf("watch_triggered archived prematurely on open bead: %+v", items)
+		t.Fatalf("watch_triggered archived prematurely on open task: %+v", items)
 	}
-	if err := reconcileInbox(nil, func(id string) (Bead, error) {
-		return Bead{ID: id, Status: StatusClosed}, nil
+	if err := reconcileInbox(nil, func(id string) (Task, error) {
+		return Task{ID: id, Status: StatusClosed}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if items, _ := readInbox(); len(items) != 0 {
-		t.Fatalf("watch_triggered not archived after bead closed: %+v", items)
+		t.Fatalf("watch_triggered not archived after task closed: %+v", items)
 	}
 
 	// Once triggered, context no longer renders an active watches line for task-one.
@@ -1085,8 +1085,8 @@ func TestWatchConfigTOML(t *testing.T) {
 func TestWatchCLICheckAndHumanListOutput(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	beads := map[string]Bead{"task-cli": {ID: "task-cli", Status: StatusBlocked}}
-	env, _, _ := testWatchEnv(t, &now, beads)
+	tasks := map[string]Task{"task-cli": {ID: "task-cli", Status: StatusBlocked}}
+	env, _, _ := testWatchEnv(t, &now, tasks)
 
 	tag := "v1.0.0"
 	env.RunGH = func(ctx context.Context, args ...string) ([]byte, error) {
@@ -1131,12 +1131,12 @@ func TestWatchCLICheckAndHumanListOutput(t *testing.T) {
 func TestWatchLocalKinds(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := t0
-	beads := map[string]Bead{
+	tasks := map[string]Task{
 		"task-a": {ID: "task-a", Status: StatusInProgress},
 		"task-b": {ID: "task-b", Status: StatusInProgress},
 		"task-x": {ID: "task-x", Status: StatusClosed},
 	}
-	env, _, tells := testWatchEnv(t, &now, beads)
+	env, _, tells := testWatchEnv(t, &now, tasks)
 	cfg := defaultConfig()
 	for _, kind := range []string{"signal", "lease"} {
 		err := watchCmd(cfg, env, []string{"add", "task-a", "--kind", kind}, &bytes.Buffer{})
@@ -1144,24 +1144,24 @@ func TestWatchLocalKinds(t *testing.T) {
 			t.Fatalf("watch add --kind %s = %v, want a pointer to its own command", kind, err)
 		}
 	}
-	if err := validateWatch(cfg, &Watch{Bead: "task-a", Kind: WatchKindSignal, Params: WatchParams{Signal: &SignalWatchParams{Bead: "task-b", Name: "Deploy"}}}); err == nil {
+	if err := validateWatch(cfg, &Watch{Task: "task-a", Kind: WatchKindSignal, Params: WatchParams{Signal: &SignalWatchParams{Task: "task-b", Name: "Deploy"}}}); err == nil {
 		t.Fatal("accepted a signal name outside the pattern")
 	}
-	if err := validateWatch(cfg, &Watch{Bead: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "../x"}}}); err == nil {
+	if err := validateWatch(cfg, &Watch{Task: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "../x"}}}); err == nil {
 		t.Fatal("accepted a resource outside the pattern")
 	}
-	if _, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-x", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }, nil); !errors.Is(err, errWatchBeadClosed) {
-		t.Fatalf("a wait on a closed bead = %v", err)
+	if _, _, err := addLocalWatch(cfg, env, Watch{Task: "task-x", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }, nil); !errors.Is(err, errWatchTaskClosed) {
+		t.Fatalf("a wait on a closed task = %v", err)
 	}
-	if _, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindHTTP}, func(Watch) bool { return false }, nil); err == nil {
+	if _, _, err := addLocalWatch(cfg, env, Watch{Task: "task-a", Kind: WatchKindHTTP}, func(Watch) bool { return false }, nil); err == nil {
 		t.Fatal("addLocalWatch took a remote kind")
 	}
 
-	sig, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindSignal, Params: WatchParams{Signal: &SignalWatchParams{Bead: "task-b", Name: "deploy", Values: []string{"verified"}}}}, func(Watch) bool { return false }, nil)
+	sig, _, err := addLocalWatch(cfg, env, Watch{Task: "task-a", Kind: WatchKindSignal, Params: WatchParams{Signal: &SignalWatchParams{Task: "task-b", Name: "deploy", Values: []string{"verified"}}}}, func(Watch) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lw, _, err := addLocalWatch(cfg, env, Watch{Bead: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }, nil)
+	lw, _, err := addLocalWatch(cfg, env, Watch{Task: "task-a", Kind: WatchKindLease, Params: WatchParams{Lease: &LeaseWatchParams{Resource: "iac:x"}}}, func(Watch) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1177,7 +1177,7 @@ func TestWatchLocalKinds(t *testing.T) {
 	// to signals triggers nothing; one narrowed to leases triggers only
 	// the lease watch, with the agent idle.
 	agents := map[string]Agent{"task-a": {Name: "task-a", Kind: "pi", Status: "idle"}}
-	threads := []Thread{{Bead: beads["task-a"], Agent: &Agent{Name: "task-a", Status: "idle"}}}
+	threads := []Thread{{Task: tasks["task-a"], Agent: &Agent{Name: "task-a", Status: "idle"}}}
 	outcomes, err := runWatchesPassOf(cfg, env, threads, agents, watchFilter{Kinds: []WatchKind{WatchKindSignal}}, false)
 	if err != nil || len(outcomes) != 1 || outcomes[0].Action != "pending" || len(*tells) != 0 {
 		t.Fatalf("signal pass = %+v, %v, tells %q", outcomes, err, *tells)

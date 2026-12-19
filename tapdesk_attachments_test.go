@@ -281,7 +281,7 @@ func TestTapDeskAttachmentsWebAuthnGate(t *testing.T) {
 		SelfHostWebAuthnSessionTTL: "1h",
 	}
 	s, curNow := newTestWebAuthnServer(t, tapCfg, promptEnv{cfg: Config{Tap: tapCfg}}, &tapInboxEnv{
-		active:          func() ([]Bead, error) { return nil, nil },
+		active:          func() ([]Task, error) { return nil, nil },
 		agents:          func() ([]Agent, error) { return nil, nil },
 		loadState:       func() TickerState { return TickerState{} },
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },

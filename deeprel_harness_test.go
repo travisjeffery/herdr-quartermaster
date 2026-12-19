@@ -39,7 +39,7 @@ func TestDeeprelDeskHTTPBridge(t *testing.T) {
 	cfg.Tap.Devices = []string{"deeprel-device"}
 
 	s, err := newTapServerWithConfig(cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active:          func() ([]Bead, error) { return nil, nil },
+		active:          func() ([]Task, error) { return nil, nil },
 		agents:          func() ([]Agent, error) { return nil, nil },
 		loadState:       func() TickerState { return TickerState{} },
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },

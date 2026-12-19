@@ -24,7 +24,7 @@ Quartermaster uses native OS helpers on both platforms (no Linux-only tools requ
 | Capability | macOS (`darwin`) | Linux (`linux`) |
 |---|---|---|
 | Open PR / issue URLs | `open` | `xdg-open` |
-| Copy bead IDs / `RUN:` commands | `pbcopy` | `wl-copy` (Wayland), `xclip` or `xsel` (X11) |
+| Copy task IDs / `RUN:` commands | `pbcopy` | `wl-copy` (Wayland), `xclip` or `xsel` (X11) |
 | Desktop alerts | `osascript` | `notify-send` |
 | `digest install` / `executor install` | `launchd` (`~/Library/LaunchAgents`) | `systemd --user` (`~/.config/systemd/user`) |
 
@@ -98,26 +98,26 @@ tracker = "none"           # "none" (default) | "linear"
 Key optional settings to know:
 
 - **`operator`**: names the human operator in audit notes and `--by <operator>` authorization checks (defaults to `"human"`; `"human"` and `"operator"` are always accepted).
-- **`branch_prefix`**: worker branches are created as `<branch_prefix><bead>-<slug>`.
+- **`branch_prefix`**: worker branches are created as `<branch_prefix><task>-<slug>`.
 - **`forge`**: `"github"` enables GitHub PR/CI tracking everywhere; `"auto"` enables GitHub only for repos whose `origin` points to GitHub; `"none"` runs cleanly on GitLab, Bitbucket, Gerrit, or local-only repos without `gh`.
 - **`tracker`**: `"none"` disables Linear completely; `"linear"` opts in (pair with `linear_prefixes = ["ENG"]` and `linear_workspace = "your-workspace"`).
 - **`[tap]`**: off by default; only requires Tailscale if you opt into mobile/remote approval links ([docs/approval-taps.md](approval-taps.md)).
 
-## 6. Dispatch Your First Bead
+## 6. Dispatch Your First Task
 
-Open the coordinator (`quartermaster coordinator`, or `prefix+shift+j` in Herdr) and ask it to plan a task — or create and dispatch a bead directly:
+Open the coordinator (`quartermaster coordinator`, or `prefix+shift+j` in Herdr) and ask it to plan a task — or create and dispatch a task directly:
 
 ```sh
 quartermaster task create "Add --json output to status command" -t task -p 2
-quartermaster dispatch <bead-id>
+quartermaster dispatch <task-id>
 quartermaster board        # interactive board (or prefix+j in Herdr)
 ```
 
 When the worker finishes, close and clean up its worktree:
 
 ```sh
-quartermaster close <bead-id> --reason "shipped and verified" --by human
-quartermaster resolve <bead-id>
+quartermaster close <task-id> --reason "shipped and verified" --by human
+quartermaster resolve <task-id>
 ```
 
 ## Next

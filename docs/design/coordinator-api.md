@@ -1,18 +1,18 @@
 # Coordinator API: the desktop coordinator ↔ Muse app agent contract
 
-Status: **proposed** (2026-11-23, bead backend-hvez) for TJ's approval.
+Status: **proposed** (2026-11-23, task backend-hvez) for TJ's approval.
 Design ping-pong rounds 1–3 (2026-11-22, relayed by TJ) agreed the surface
 below; TJ decided the four open questions the same day (see
 [Decisions](#decisions-tjs-2026-11-22)). Nothing here is implemented yet:
-each piece is a named follow-up bead (see
-[Follow-ups](#follow-ups)). This bead changes no production or live-machine
+each piece is a named follow-up task (see
+[Follow-ups](#follow-ups)). This task changes no production or live-machine
 state.
 
 ## Summary
 
-Two agents talk to TJ about the same beads. The **desktop coordinator**
+Two agents talk to TJ about the same tasks. The **desktop coordinator**
 executes: it dispatches workers, follows PRs, answers what its autonomy
-level allows, and closes beads. The **Muse app agent** is TJ-facing: it
+level allows, and closes tasks. The **Muse app agent** is TJ-facing: it
 surfaces decisions, relays TJ's answers, and verifies outcomes by
 independent read. Without a contract, that split degrades into two agents
 paraphrasing each other's prose, with no way to tell "the coordinator says
@@ -25,7 +25,7 @@ This spec is that contract, in four parts:
    and formatting conventions that keep one question per message.
 2. **A read surface** sized for the app: `context --compact / --section /
    --json`, `inbox --questions --json`, `show`, `memory get`, and a
-   `GET /tap-links/<bead>` minting endpoint on the existing tap listener,
+   `GET /tap-links/<task>` minting endpoint on the existing tap listener,
    so the app never needs a raw context dump or a stored tap link.
 3. **Free-text taps**, so a `needs_me` answer from the phone can be prose,
    not only an enumerated option.
@@ -39,8 +39,8 @@ This spec is that contract, in four parts:
 |---|---|---|
 | Owns | Execution: dispatch, follow-up, merge/close within the autonomy dial | TJ's attention: which decisions surface, in what words, and when |
 | Talks to TJ | When TJ is in the coordinator session | The phone surface; renders decisions, never raw dumps |
-| Trusts | Bead state, PR state, its own command output | Only independent reads: fresh bead status, PR state, tap receipts — never coordinator prose |
-| Never | Does the bead's work itself | Executes, dispatches, or answers a question itself |
+| Trusts | Task state, PR state, its own command output | Only independent reads: fresh task status, PR state, tap receipts — never coordinator prose |
+| Never | Does the task's work itself | Executes, dispatches, or answers a question itself |
 
 **One driver.** The desktop ticker is the only loop. It already follows
 every thread, writes the durable inbox (`stateDir()/inbox`, one JSON file
@@ -66,25 +66,25 @@ anything acts on it.
 
 | Verb | Target | Meaning | Coordinator acts by |
 |---|---|---|---|
-| `MERGE` | bead or PR URL | Merge the target's PR now | the merge path (auto-merge or executor), class 4 |
-| `DISPATCH` | bead | Start a worker on it | `quartermaster dispatch <bead>` |
-| `CLOSE` | bead | Close it as done | `quartermaster close <bead> --reason …` |
-| `HOLD` | bead | Park it; take no further steps | note + no dispatch/resume until `RESUME` |
-| `RESUME` | bead | Unpark / restart its worker | `quartermaster resume <bead>` |
-| `STATUS` | bead (or none, see below) | Report current state, change nothing | a status-block reply from fresh reads |
-| `STOP` | bead | Stop its worker now | stop the agent; bead stays claimed |
-| `ANSWER` | bead + option or free text | TJ's answer to its live question/prompt | `quartermaster answer` / the needs_me answer path |
+| `MERGE` | task or PR URL | Merge the target's PR now | the merge path (auto-merge or executor), class 4 |
+| `DISPATCH` | task | Start a worker on it | `quartermaster dispatch <task>` |
+| `CLOSE` | task | Close it as done | `quartermaster close <task> --reason …` |
+| `HOLD` | task | Park it; take no further steps | note + no dispatch/resume until `RESUME` |
+| `RESUME` | task | Unpark / restart its worker | `quartermaster resume <task>` |
+| `STATUS` | task (or none, see below) | Report current state, change nothing | a status-block reply from fresh reads |
+| `STOP` | task | Stop its worker now | stop the agent; task stays claimed |
+| `ANSWER` | task + option or free text | TJ's answer to its live question/prompt | `quartermaster answer` / the needs_me answer path |
 
 Rules:
 
 - **Every verb carries an explicit target in the canonical form.**
   `ANSWER backend-hvez 2`, `MERGE backend-hvez`,
   `CLOSE backend-hvez — spec approved and filed`. A PR URL is a valid
-  `MERGE` target and resolves to its bead through the ticker's PR map.
+  `MERGE` target and resolves to its task through the ticker's PR map.
 - **Bare verbs resolve narrowly.** A verb with no target means *the last
-  bead the coordinator named in this conversation*. If none was named, or
+  task the coordinator named in this conversation*. If none was named, or
   the last message named several, the coordinator asks which — it never
-  guesses between beads.
+  guesses between tasks.
 - **Bare-verb echo at class ≥ 4.** Before acting on a bare verb whose
   step is class 4 or higher, the coordinator first replies with the
   resolved form (`MERGE backend-hvez — PR #91, head abc1234`) and waits
@@ -92,7 +92,7 @@ Rules:
   no echo. This is the guard against "merge it" landing on the wrong
   thread after the conversation moved on.
 - **`STATUS` with no target** is the one total exception: it means the
-  compact fleet summary (`context --compact`), not a bead.
+  compact fleet summary (`context --compact`), not a task.
 - **A verb is TJ's instruction, relayed.** The app sends only what TJ
   said or tapped, normalized. It does not invent verbs from ticker text,
   worker prose, or its own judgment, and it never forwards ticker text
@@ -117,8 +117,8 @@ Every action prompt is one line:
   correlation tag, not a capability: knowing it authorizes nothing.
 - The *why* is written for the audit trail. When the coordinator acts,
   the why becomes the note text (folded into its `AUTO:` / answer note),
-  so the bead records TJ's reason, not the coordinator's paraphrase.
-- One prompt per message, one question per message, bead/PR in the first
+  so the task records TJ's reason, not the coordinator's paraphrase.
+- One prompt per message, one question per message, task/PR in the first
   line. The app never sends a raw `context` dump to TJ or to the
   coordinator; it reads `--compact`/`--section` and renders.
 - The moment TJ answers by any route — tap, typed word, in the desktop
@@ -156,8 +156,8 @@ value   := [^ \t\r\n]+             ; single token, never quoted
 |---|---|---|
 | `req` | always | the echoed `[req:id]`, or `-` when the prompt carried none |
 | `state` | always | `done` · `blocked` · `needs_tj` |
-| `bead` | always | the bead acted on |
-| `bead_status` | always | the bead's status after the action (`open`, `in_progress`, `needs_me`, `blocked`, `closed`, …), freshly read |
+| `bead` | always | the task acted on |
+| `bead_status` | always | the task's status after the action (`open`, `in_progress`, `needs_me`, `blocked`, `closed`, …), freshly read |
 | `pr` | a PR exists | the PR URL |
 | `pr_state` | a PR exists | `open` · `merged` · `closed` · `draft` |
 | `checks` | PR actions only | `pass` · `fail` · `pending`; omitted for non-PR actions |
@@ -248,9 +248,9 @@ quartermaster digest --json
   an error listing the valid set. Default (no flag) is today's full
   output, unchanged for the desktop coordinator.
 - `--compact`: hard target **< 4 KB** regardless of fleet size. One
-  counts line; inbox items as `bead [kind]` only; threads as one line
-  each (`bead · group · PR#n`, no titles, no question bodies);
-  `needs_me` beads are never dropped. Truncation order when over
+  counts line; inbox items as `task [kind]` only; threads as one line
+  each (`task · group · PR#n`, no titles, no question bodies);
+  `needs_me` tasks are never dropped. Truncation order when over
   budget: ready list first, then non-live thread groups (folded to
   counts, as `GroupNoAgent` already is), then inbox summaries. The
   renderer asserts the budget in tests against a large fixture.
@@ -309,16 +309,16 @@ quartermaster inbox --questions --json
   the tap/answer path, exactly as today.
 - `expires` is null today and reserved for rows derived from minted tap
   links; a question row itself never expires.
-- `RUN:` beads never appear (they are commands for TJ to run, not
+- `RUN:` tasks never appear (they are commands for TJ to run, not
   questions), already-answered questions never appear, and the command
   mints nothing and marks nothing done. `inbox done` keeps its current
   meaning; `--questions` is a read.
 
-### `quartermaster show <bead>` and `quartermaster memory get <key>`
+### `quartermaster show <task>` and `quartermaster memory get <key>`
 
 Workspace-resolving read wrappers, so the app (and any session) stops
 depending on cwd or `BEADS_DIR` being set just right. They reuse the
-`Beads` access the ticker already uses (`Beads{}.Show` is the same call
+`Tasks` access the ticker already uses (`Tasks{}.Show` is the same call
 `planCmd` receives today):
 
 ```sh
@@ -334,11 +334,11 @@ in `bd`**: there is no `quartermaster note` in this spec. Notes, claims,
 and closes keep their existing commands and audit shape; these two
 wrappers exist only because reads are what the app does constantly.
 
-## Tap links on demand: `GET /tap-links/<bead>`
+## Tap links on demand: `GET /tap-links/<task>`
 
 Today links reach the phone two ways: the ticker mints them into an inbox
 event, and the coordinator mints them with `quartermaster tap links
-<bead>` and relays them in its reply. Both leave the app dependent on
+<task>` and relays them in its reply. Both leave the app dependent on
 timing — an inbox event's links may be 14 minutes old when TJ opens the
 app. TJ approved (2026-11-22) growing the listener instead:
 
@@ -377,14 +377,14 @@ Guards — the same five checks as a tap, applied at mint time (see
    through the same code as `tap links`. Earlier links stay valid until
    expiry or use; the one-use nonce spend still makes the *answer*
    at-most-once even when several live link sets exist.
-5. **Live target only.** The bead must be at a parseable prompt or a
+5. **Live target only.** The task must be at a parseable prompt or a
    live `needs_me` question at mint time, re-read like the confirm page
    re-reads it. Otherwise `404` with a JSON `{"error": …}` saying which
-   (gone, changed, `RUN:` bead, no prompt showing).
+   (gone, changed, `RUN:` task, no prompt showing).
 
 **Links are bearer credentials.** The response is the only place they
-exist. They are never written to the inbox, the journal, a bead note, or
-any log — the journal records the mint event (bead, device, count, *no
+exist. They are never written to the inbox, the journal, a task note, or
+any log — the journal records the mint event (task, device, count, *no
 URLs*), and refusals as `TAP REFUSED:` like today's. The app must not
 store, republish, cache, or reuse them beyond presenting the buttons;
 when TJ reopens the question, it calls again. Until this endpoint
@@ -393,7 +393,7 @@ in its reply payloads, as it does today.
 
 Errors: `403` (not tailnet / device not allowed / whois failed), `404`
 (no live prompt or question), `410` is not used here — expiry belongs to
-the links themselves. One bead per call; no listing route (listing what
+the links themselves. One task per call; no listing route (listing what
 needs TJ is `inbox --questions`, which mints nothing).
 
 ## Free-text taps
@@ -406,7 +406,7 @@ keep enumerated answers only: the worker's own menu is the contract
 there, and free text typed into a TUI menu is not an answer.)
 
 - **Capture.** The needs_me confirm page gains a text area under the
-  question, re-read live from the bead like the rest of the page, plus
+  question, re-read live from the task like the rest of the page, plus
   the existing option buttons when the question has options. Three
   submissions are valid: an option alone (today's behavior), text alone,
   or an option *with* text. The page's primary button still requires a
@@ -414,7 +414,7 @@ there, and free text typed into a TUI menu is not an answer.)
 - **Without an OPTIONS block**, the page is text-only: one text area, one
   button. The link kind is still the question kind; its hash is taken
   over the question lines as today, with an empty option set. `RUN:`
-  beads remain excluded.
+  tasks remain excluded.
 - **Length.** At most **2,000 characters** (counted in runes), enforced
   on the POST before the nonce is spent, and shown on the page. Over
   the limit is a refusal that spends nothing, like the other pre-spend
@@ -429,17 +429,17 @@ there, and free text typed into a TUI menu is not an answer.)
   ```
 
   Option+text records both: `NEEDS_ME ANSWERED: 2 … [hash] by TJ via tap
-  (device …): <text>`. Then, in the existing order: the bead returns to
+  (device …): <text>`. Then, in the existing order: the task returns to
   `in_progress`, and the worker is prompted with the answer — option and
   text together — over its control socket when it has one, never typed
   into a worker that is blocked or gone (the note stands and says so).
 - **At-most-once is unchanged.** One nonce, spent atomically before the
-  answer is attempted; the stale guards (bead left `needs_me`, question
+  answer is attempted; the stale guards (task left `needs_me`, question
   hash changed, worker already working) refuse exactly as for options.
   A free-text answer and an option tap racing for the same question
   resolve to whichever spends first; the second is refused.
 - **The app side.** Free text through the app (not the tap page) travels
-  as `ANSWER <bead> — <TJ's text>` and the coordinator notes it verbatim
+  as `ANSWER <task> — <TJ's text>` and the coordinator notes it verbatim
   the same way; the audit trail must not depend on which surface TJ used.
 
 ## The decision flow, end to end
@@ -449,15 +449,15 @@ worker stops (prompt / needs_me)
   │  ticker writes the inbox event (durable, existing behavior)
   ▼
 coordinator is nudged ── or ── app reads inbox --questions --json
-  │  one question per message; bead/PR in the first line
+  │  one question per message; task/PR in the first line
   ▼
 app renders for TJ: question, recommendation, class, fresh links
-  │  (GET /tap-links/<bead> at render time — never stored links)
+  │  (GET /tap-links/<task> at render time — never stored links)
   ▼
 TJ taps an option, taps with free text, or answers in chat
   ├─ tap ──► tap endpoint answers + unblocks the worker directly
-  │          app sends "answered: <bead> option <n>" the same second
-  └─ chat ─► app sends [req:id] ANSWER <bead> <n> — <why>
+  │          app sends "answered: <task> option <n>" the same second
+  └─ chat ─► app sends [req:id] ANSWER <task> <n> — <why>
              coordinator answers, the why becomes the audit note
   ▼
 coordinator reply: [req:id] first line, one qm-status block last
@@ -481,8 +481,8 @@ the reply's first line and in `req=` in the status block. There is no
 job table and no queue. Correlation works, but the request lives only in
 the two conversations: if the coordinator session dies, restarts, or
 compacts before replying, the app cannot ask "what happened to req X?" —
-it can only re-derive state from beads and PRs. That is acceptable for
-v1 because beads already are the durable record of *outcomes*; what
+it can only re-derive state from tasks and PRs. That is acceptable for
+v1 because tasks already are the durable record of *outcomes*; what
 tag-echo cannot give is a durable record of *requests*.
 
 **Target (TJ, 2026-11-22: true async over tag-echo): a durable job
@@ -518,9 +518,9 @@ Semantics the mechanism must hold, whichever store backs it:
 - **The status vocabulary is shared.** Job states end in the status
   block's `state=` values; a coordinator reply to a job-backed request
   adds `job=<id>`. Tag-echo clients keep working unchanged.
-- **Beads stay the record of outcomes.** A finished job's result points
-  at the bead note it caused; the job store is not a second task system
-  and holds no state a bead should hold.
+- **Tasks stay the record of outcomes.** A finished job's result points
+  at the task note it caused; the job store is not a second task system
+  and holds no state a task should hold.
 
 ### The five candidate stores, scored
 
@@ -562,7 +562,7 @@ meets the actual requirements: durable ids, retrieval after any session
 death, days-long parks, at-most-once claims under a single writer. If
 querying outgrows a directory scan, the same journal loads into an
 embedded SQLite index without changing the interface — that is an
-implementation detail of the follow-up bead, not a new decision.
+implementation detail of the follow-up task, not a new decision.
 
 **Phase 2 trigger for JetStream:** the day job traffic must cross
 machines as a first-class bus (worker hosts submitting/claiming jobs
@@ -591,9 +591,9 @@ Evaluate, per TJ's question — with a boundary, not a wholesale swap:
 
 - **Adopt the envelope, not the transport.** Worker-directed requests
   already have durable, idempotent shapes: `quartermaster rpc tell
-  <bead> <request-id>` is an idempotent submission with a separately
+  <task> <request-id>` is an idempotent submission with a separately
   retrievable receipt (`rpc receipt`), the executor runs approved plans
-  durably per bead, and Herdr panes + the ticker carry the rest. What
+  durably per task, and Herdr panes + the ticker carry the rest. What
   generalizes is the *contract* — durable id, idempotency key,
   `queued/running/parked/done/blocked/needs_tj` states, result
   retrieval — so a future `job status` can present an rpc tell, a plan,
@@ -618,7 +618,7 @@ re-deciding any of them.
 
 | # | Question | Decision | Where it lands |
 |---|---|---|---|
-| (i) | May the tap listener grow `GET /tap-links/<bead>`? | **Yes**, with the stated guards (tailnet-only bind, whois/device-gated, off unless `[tap]` enabled) | [Tap links on demand](#tap-links-on-demand-get-tap-linksbead) |
+| (i) | May the tap listener grow `GET /tap-links/<task>`? | **Yes**, with the stated guards (tailnet-only bind, whois/device-gated, off unless `[tap]` enabled) | [Tap links on demand](#tap-links-on-demand-get-tap-linkstask) |
 | (ii) | Free-text taps for `needs_me` questions without OPTIONS? | **Yes** — Muse-style free text, with and without options, recorded verbatim | [Free-text taps](#free-text-taps) |
 | (iii) | True async (job table) vs tag-echo forever? | **True async** as the target; tag-echo is the interim only | [Async](#async-tag-echo-now-true-async-as-the-target) |
 | (iv) | Quiet window 23:00–07:00 ET? | **No** — no holding at any hour; the phone's Do Not Disturb owns timing | [Cadence](#cadence) |
@@ -630,16 +630,16 @@ answers match on all four, so the surface needs no contingency branches.
 
 ## Follow-ups
 
-Implementation lands as these beads (filed from this spec, each with its
-own acceptance criteria); this bead ships only the spec.
+Implementation lands as these tasks (filed from this spec, each with its
+own acceptance criteria); this task ships only the spec.
 
-| Bead | Piece |
+| Task | Piece |
 |---|---|
 | backend-y4wl | `context --compact/--section/--json`, `digest --json` |
 | backend-tocb | `inbox --questions --json` |
-| backend-a9xj | `GET /tap-links/<bead>` minting endpoint |
+| backend-a9xj | `GET /tap-links/<task>` minting endpoint |
 | backend-9qpg | Free-text taps for `needs_me` questions |
-| backend-n4me | `show <bead>` and `memory get <key>` read wrappers |
+| backend-n4me | `show <task>` and `memory get <key>` read wrappers |
 | backend-a0k5 | Coordinator guide: gate verbs, prompt shape, status block |
 | backend-nouq | True-async job mechanism (phase 1: state-dir job journal) |
 
@@ -659,7 +659,7 @@ Checked while writing, 2026-11-23:
   convention.
 - One staged `quartermaster context` run measured 41,512 bytes with the
   per-section split in the table above; live inbox files confirm the
-  `{bead, kind, summary, at}` event shape.
+  `{task, kind, summary, at}` event shape.
 - `bd show backend-hvez --json` confirms the fields `show --json` is
   specified to carry.
 - The status-block example parses with the python one-liner printed in

@@ -23,10 +23,10 @@ func viewFixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	session := filepath.Join(dir, "session.jsonl")
-	if err := writeTestJSON(filepath.Join(dir, "worker.json"), rpcWorker{Bead: "demo-1", Cwd: dir}); err != nil {
+	if err := writeTestJSON(filepath.Join(dir, "worker.json"), rpcWorker{Task: "demo-1", Cwd: dir}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeTestJSON(filepath.Join(dir, "status.json"), rpcStatus{Bead: "demo-1", Phase: "stopped", SessionFile: session, SessionID: "demo-1"}); err != nil {
+	if err := writeTestJSON(filepath.Join(dir, "status.json"), rpcStatus{Task: "demo-1", Phase: "stopped", SessionFile: session, SessionID: "demo-1"}); err != nil {
 		t.Fatal(err)
 	}
 	viewWrite(t, session, "")
@@ -236,7 +236,7 @@ func TestRPCViewStoppedAdoptedAndMissingMetadata(t *testing.T) {
 	if v.State != "disconnected" {
 		t.Fatal("cached liveness treated as progress", v)
 	}
-	_ = writeTestJSON(filepath.Join(rpcDir("demo-1"), "worker.json"), rpcWorker{Bead: "demo-1", Adoption: &rpcAdoption{SessionFile: external}})
+	_ = writeTestJSON(filepath.Join(rpcDir("demo-1"), "worker.json"), rpcWorker{Task: "demo-1", Adoption: &rpcAdoption{SessionFile: external}})
 	viewWrite(t, filepath.Join(rpcDir("demo-1"), "status.json"), "broken")
 	if _, err := rpcViewRead("demo-1", "history", ""); err == nil {
 		t.Fatal("repaired corrupt metadata")
@@ -367,7 +367,7 @@ func TestRPCViewerUIControlsAndNarrowRender(t *testing.T) {
 	}
 }
 func TestRPCBoardOpensStoppedHistoryNeverFocusOrStart(t *testing.T) {
-	f := &fakeBoard{beads: []Bead{boardBead("demo-1", StatusInProgress, 2)}}
+	f := &fakeBoard{tasks: []Task{boardTask("demo-1", StatusInProgress, 2)}}
 	m := testModel(t, f)
 	m.env.isNative = func(id string) bool { return id == "demo-1" }
 	opens := 0
@@ -400,7 +400,7 @@ func TestRPCViewSupervisorMetadataBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	s := &rpcSupervisor{worker: rpcWorker{Bead: "demo-1"}, status: rpcStatus{Phase: "idle"}, log: log}
+	s := &rpcSupervisor{worker: rpcWorker{Task: "demo-1"}, status: rpcStatus{Phase: "idle"}, log: log}
 	for _, raw := range []string{`{"type":"agent_start"}`, `{"type":"tool_execution_start","toolName":"read","toolCallId":"a","args":{"path":"example.go"}}`} {
 		var r rpcRecord
 		json.Unmarshal([]byte(raw), &r)

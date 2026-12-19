@@ -16,8 +16,8 @@ var vNow = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 
 // x0w5 is backend-x0w5 as it stood open: a P1 bug fixed in backend#14190
 // (INF-994) two weeks before anyone noticed.
-func x0w5() Bead {
-	return Bead{
+func x0w5() Task {
+	return Task{
 		ID:     "backend-x0w5",
 		Title:  "aws-security-lake preview fails: GHA role denied organizations:DescribeOrganization",
 		Status: StatusOpen,
@@ -33,13 +33,13 @@ func x0w5() Bead {
 const pr14190 = "https://github.com/Oscilar/backend/pull/14190"
 
 type fakeVerify struct {
-	beads   []Bead
-	closedB []Bead
+	tasks   []Task
+	closedB []Task
 	left    int
 	issues  map[string]linearIssue
 	linErr  error
 	prs     map[string]prRef
-	found   []prRef // every bead's search returns these
+	found   []prRef // every task's search returns these
 	merged  []prRef // every repo's search for newly merged PRs returns these
 	head    string
 	// code is what each rev holds, for grep.
@@ -47,8 +47,8 @@ type fakeVerify struct {
 	runs   map[string]Run
 	later  *Run
 	agents []Agent
-	// reshow, if set, is what show returns once the pass has listed the beads.
-	reshow  func(Bead) Bead
+	// reshow, if set, is what show returns once the pass has listed the tasks.
+	reshow  func(Task) Task
 	shown   int
 	calls   map[string]int
 	closedN []string
@@ -56,18 +56,18 @@ type fakeVerify struct {
 	events  []Event
 }
 
-func newFake(beads ...Bead) *fakeVerify {
-	return &fakeVerify{beads: beads, left: 5000, head: "main2", prs: map[string]prRef{}, issues: map[string]linearIssue{},
+func newFake(tasks ...Task) *fakeVerify {
+	return &fakeVerify{tasks: tasks, left: 5000, head: "main2", prs: map[string]prRef{}, issues: map[string]linearIssue{},
 		code: map[string]string{"then": "", "main2": ""}, runs: map[string]Run{}, calls: map[string]int{}}
 }
 
 func (f *fakeVerify) env() verifyEnv {
 	return verifyEnv{
-		beads:  func() ([]Bead, error) { return f.beads, nil },
-		closed: func() ([]Bead, error) { return f.closedB, nil },
-		show: func(id string) (Bead, error) {
+		tasks:  func() ([]Task, error) { return f.tasks, nil },
+		closed: func() ([]Task, error) { return f.closedB, nil },
+		show: func(id string) (Task, error) {
 			f.calls["show"]++
-			for _, b := range f.beads {
+			for _, b := range f.tasks {
 				if b.ID == id {
 					f.shown++
 					if f.reshow != nil && f.shown > 1 {
@@ -76,7 +76,7 @@ func (f *fakeVerify) env() verifyEnv {
 					return b, nil
 				}
 			}
-			return Bead{}, errors.New("no bead " + id)
+			return Task{}, errors.New("no task " + id)
 		},
 		agents:      func() ([]Agent, error) { return f.agents, nil },
 		graphqlLeft: func() (int, error) { return f.left, nil },
@@ -165,7 +165,7 @@ func pass(t *testing.T, f *fakeVerify, cfg Config, st *TickerState, now time.Tim
 	return lines
 }
 
-func withNote(b Bead, note string) Bead {
+func withNote(b Task, note string) Task {
 	b.Notes = note
 	return b
 }
@@ -297,7 +297,7 @@ func TestVerifyDuplicateFlags(t *testing.T) {
 	dup := x0w5()
 	dup.ID, dup.Status, dup.CloseReason = "backend-aaaa", StatusClosed, "fixed in backend#14190"
 	f := newFake(x0w5())
-	f.closedB = []Bead{dup}
+	f.closedB = []Task{dup}
 	st := TickerState{}
 	pass(t, f, vcfg(true), &st, vNow)
 	if len(f.closedN) != 0 || len(f.events) != 1 || !strings.Contains(f.events[0].Summary, "backend-aaaa closed") {
@@ -305,12 +305,12 @@ func TestVerifyDuplicateFlags(t *testing.T) {
 	}
 }
 
-func TestVerifyNeverClosesGuardedBeads(t *testing.T) {
-	for name, mod := range map[string]func(*Bead){
-		"rolling-out": func(b *Bead) { b.Labels = []string{LabelRollingOut} },
-		"needs_me":    func(b *Bead) { b.Status = StatusNeedsMe },
-		"blocked":     func(b *Bead) { b.Status = StatusBlocked },
-		"epic":        func(b *Bead) { b.Type = "epic" },
+func TestVerifyNeverClosesGuardedTasks(t *testing.T) {
+	for name, mod := range map[string]func(*Task){
+		"rolling-out": func(b *Task) { b.Labels = []string{LabelRollingOut} },
+		"needs_me":    func(b *Task) { b.Status = StatusNeedsMe },
+		"blocked":     func(b *Task) { b.Status = StatusBlocked },
+		"epic":        func(b *Task) { b.Type = "epic" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := withNote(x0w5(), "Linear: INF-994\nPR: "+pr14190)
@@ -326,7 +326,7 @@ func TestVerifyNeverClosesGuardedBeads(t *testing.T) {
 	}
 }
 
-func TestVerifySkipsLiveAndFreshBeads(t *testing.T) {
+func TestVerifySkipsLiveAndFreshTasks(t *testing.T) {
 	live := x0w5()
 	fresh := x0w5()
 	fresh.ID, fresh.UpdatedAt = "backend-fres", vNow.Add(-time.Hour)
@@ -334,7 +334,7 @@ func TestVerifySkipsLiveAndFreshBeads(t *testing.T) {
 	f.agents = []Agent{{Name: "backend-x0w5"}}
 	st := TickerState{}
 	lines := pass(t, f, vcfg(true), &st, vNow)
-	if f.calls["github"] != 0 || len(st.Verified) != 0 || !slices.Equal(lines, []string{"verify: no stale beads"}) {
+	if f.calls["github"] != 0 || len(st.Verified) != 0 || !slices.Equal(lines, []string{"verify: no stale tasks"}) {
 		t.Fatalf("lines %q calls %v, want nothing checked", lines, f.calls)
 	}
 }
@@ -440,7 +440,7 @@ func TestVerifyCapDefersGitHubWork(t *testing.T) {
 	if !strings.Contains(strings.Join(lines, "\n"), "deferred") {
 		t.Fatalf("lines = %q, want one deferred", lines)
 	}
-	// The deferred bead goes first next pass.
+	// The deferred task goes first next pass.
 	f.calls = map[string]int{}
 	pass(t, f, cfg, &st, vNow.Add(time.Hour))
 	if len(st.Verified) != 3 || f.calls["search"] != 1 {
@@ -543,10 +543,10 @@ func TestVerifySearchQuery(t *testing.T) {
 	}
 }
 
-func TestVerifyNeverClosesBeadWithOpenChildren(t *testing.T) {
+func TestVerifyNeverClosesTaskWithOpenChildren(t *testing.T) {
 	parent := withNote(x0w5(), "PR: "+pr14190)
 	parent.Type = "task"
-	child := Bead{ID: "backend-x0w5.1", Title: "Follow-up", Status: StatusOpen, Parent: "backend-x0w5", UpdatedAt: vNow}
+	child := Task{ID: "backend-x0w5.1", Title: "Follow-up", Status: StatusOpen, Parent: "backend-x0w5", UpdatedAt: vNow}
 	f := newFake(parent, child)
 	f.prs[pr14190] = prRef{URL: pr14190, State: "MERGED"}
 	st := TickerState{}
@@ -588,7 +588,7 @@ func TestMentions(t *testing.T) {
 
 func TestWorkRemainsWeakensMergedPRs(t *testing.T) {
 	prs := map[string]prRef{pr14190: {URL: pr14190, State: "MERGED"}}
-	for name, b := range map[string]Bead{
+	for name, b := range map[string]Task{
 		"rollout title":   {Title: "Roll out PR 13821 Temporal secondary protection", Notes: "PR: " + pr14190},
 		"remaining note":  {Title: "Set connection_termination", Notes: "PR: " + pr14190 + " merged.\nRemaining clusters are still on the old behaviour."},
 		"follow-up after": {Title: "Fix it", Notes: "PR: " + pr14190 + "\nfollow-up: wire the alarm"},
@@ -599,7 +599,7 @@ func TestWorkRemainsWeakensMergedPRs(t *testing.T) {
 		}
 	}
 	// Remaining work noted before the PR that delivered it doesn't count.
-	b := Bead{Title: "Fix it", Notes: "still to do: the fix\nPR: " + pr14190 + " merged, verified."}
+	b := Task{Title: "Fix it", Notes: "still to do: the fix\nPR: " + pr14190 + " merged, verified."}
 	if ev := prEvidence(b, []string{pr14190}, prs, "tj/"); len(ev) != 1 || !ev[0].Strong {
 		t.Errorf("evidence %+v, want strong", ev)
 	}
@@ -607,21 +607,21 @@ func TestWorkRemainsWeakensMergedPRs(t *testing.T) {
 
 func TestDuplicateIgnoresFamilySharingAKey(t *testing.T) {
 	cfg := Config{Tracker: trackerLinear}
-	b := Bead{ID: "backend-cw9f.12", Title: "c-p0p3o7: find what sends the SRV lookups", Parent: "backend-cw9f", Notes: "Linear: INF-1140"}
-	sib := Bead{ID: "backend-cw9f.11", Title: "INF-1140: capture CoreDNS NXDOMAIN names", Parent: "backend-cw9f", Status: StatusClosed}
-	if ev := duplicateEvidence(cfg, b, "INF-1140", []Bead{sib}); len(ev) != 0 {
+	b := Task{ID: "backend-cw9f.12", Title: "c-p0p3o7: find what sends the SRV lookups", Parent: "backend-cw9f", Notes: "Linear: INF-1140"}
+	sib := Task{ID: "backend-cw9f.11", Title: "INF-1140: capture CoreDNS NXDOMAIN names", Parent: "backend-cw9f", Status: StatusClosed}
+	if ev := duplicateEvidence(cfg, b, "INF-1140", []Task{sib}); len(ev) != 0 {
 		t.Fatalf("sibling sharing INF-1140 is a duplicate: %+v", ev)
 	}
 	other := sib
 	other.ID, other.Parent = "backend-zzzz", ""
-	if ev := duplicateEvidence(cfg, b, "INF-1140", []Bead{other}); len(ev) != 1 {
-		t.Fatalf("unrelated closed bead with INF-1140 is not a duplicate: %+v", ev)
+	if ev := duplicateEvidence(cfg, b, "INF-1140", []Task{other}); len(ev) != 1 {
+		t.Fatalf("unrelated closed task with INF-1140 is not a duplicate: %+v", ev)
 	}
 }
 
 func TestClosedUnmergedPRKeepsEvidenceWeak(t *testing.T) {
 	prs := map[string]prRef{pr14190: {URL: pr14190, State: "MERGED"}, pr14190 + "1": {URL: pr14190 + "1", State: "CLOSED"}}
-	ev := prEvidence(Bead{Title: "Fix it"}, []string{pr14190, pr14190 + "1"}, prs, "tj/")
+	ev := prEvidence(Task{Title: "Fix it"}, []string{pr14190, pr14190 + "1"}, prs, "tj/")
 	if len(ev) != 1 || ev[0].Strong || !strings.Contains(ev[0].Detail, "closed unmerged") {
 		t.Fatalf("evidence %+v, want weak naming the closed PR", ev)
 	}
@@ -629,13 +629,13 @@ func TestClosedUnmergedPRKeepsEvidenceWeak(t *testing.T) {
 
 func TestVerifyRevalidatesBeforeClosing(t *testing.T) {
 	for name, change := range map[string]func(*fakeVerify){
-		"noted":   func(f *fakeVerify) { f.reshow = func(b Bead) Bead { b.UpdatedAt = vNow; return b } },
-		"claimed": func(f *fakeVerify) { f.reshow = func(b Bead) Bead { b.Status = StatusInProgress; return b } },
+		"noted":   func(f *fakeVerify) { f.reshow = func(b Task) Task { b.UpdatedAt = vNow; return b } },
+		"claimed": func(f *fakeVerify) { f.reshow = func(b Task) Task { b.Status = StatusInProgress; return b } },
 		"agent": func(f *fakeVerify) {
-			f.reshow = func(b Bead) Bead { f.agents = []Agent{{Name: "backend-x0w5"}}; return b }
+			f.reshow = func(b Task) Task { f.agents = []Agent{{Name: "backend-x0w5"}}; return b }
 		},
 		"new child": func(f *fakeVerify) {
-			f.reshow = func(b Bead) Bead { f.beads = append(f.beads, Bead{ID: "backend-x0w5.1", Parent: b.ID}); return b }
+			f.reshow = func(b Task) Task { f.tasks = append(f.tasks, Task{ID: "backend-x0w5.1", Parent: b.ID}); return b }
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -645,7 +645,7 @@ func TestVerifyRevalidatesBeforeClosing(t *testing.T) {
 			st := TickerState{}
 			lines := pass(t, f, vcfg(true), &st, vNow)
 			if len(f.closedN) != 0 || len(f.events) != 0 {
-				t.Fatalf("closed %v events %v after the bead changed", f.closedN, f.events)
+				t.Fatalf("closed %v events %v after the task changed", f.closedN, f.events)
 			}
 			if !strings.Contains(strings.Join(lines, "\n"), "not closed") {
 				t.Fatalf("lines = %q", lines)
@@ -707,20 +707,20 @@ func TestVerifyRealWrongCloses(t *testing.T) {
 	other := "https://github.com/example/app/pull/12021"
 	radar := "https://github.com/example/tool/pull/66"
 	cases := map[string]struct {
-		b   Bead
+		b   Task
 		prs map[string]prRef
 	}{
 		// Linear Done and a merged PR naming the key, which only did a sliver
 		// of it; a note had rejected exactly that.
-		"key mentioned, flag rejected": {b: Bead{Notes: "Linear: ENG-1\n2026-11-05 coordinator: ticker flagged likely_stale (ENG-1 Done; #12021). Checked origin/main: work NOT done. Keep open."}},
+		"key mentioned, flag rejected": {b: Task{Notes: "Linear: ENG-1\n2026-11-05 coordinator: ticker flagged likely_stale (ENG-1 Done; #12021). Checked origin/main: work NOT done. Keep open."}},
 		// A PR it tracked merged, but the rest of it is a later read.
 		"remaining after the merge": {
-			b:   Bead{Notes: "Linear: ENG-1\nTo do: (1) tool#66 awaiting review: " + radar + "\nmerged.\nRemaining (2): re-run the cost read after three days, then close ENG-1.\nCoordinator 2026-10-31: likely_stale flag rejected - the multi-day read remains."},
+			b:   Task{Notes: "Linear: ENG-1\nTo do: (1) tool#66 awaiting review: " + radar + "\nmerged.\nRemaining (2): re-run the cost read after three days, then close ENG-1.\nCoordinator 2026-10-31: likely_stale flag rejected - the multi-day read remains."},
 			prs: map[string]prRef{radar: {URL: radar, State: "MERGED"}},
 		},
 		// Its own PRs merged; its last notes list what is still open.
 		"OPEN items": {
-			b:   Bead{Notes: "Linear: ENG-1\nPR: " + other + "\nApplied and verified.\nOPEN for ENG-1: vendor activation, a missing secret."},
+			b:   Task{Notes: "Linear: ENG-1\nPR: " + other + "\nApplied and verified.\nOPEN for ENG-1: vendor activation, a missing secret."},
 			prs: map[string]prRef{other: {URL: other, State: "MERGED"}},
 		},
 	}
@@ -740,8 +740,8 @@ func TestVerifyRealWrongCloses(t *testing.T) {
 				t.Fatalf("closed %v", f.closedN)
 			}
 			// Reopened after verify closed it: never closed on the same evidence.
-			f.beads[0].Notes += "\nAUTO: [verify L4 C3] closed as already done — linear: ENG-1 is Done; pr: merged " + other
-			f.beads[0].UpdatedAt = x0w5().UpdatedAt.Add(time.Hour)
+			f.tasks[0].Notes += "\nAUTO: [verify L4 C3] closed as already done — linear: ENG-1 is Done; pr: merged " + other
+			f.tasks[0].UpdatedAt = x0w5().UpdatedAt.Add(time.Hour)
 			pass(t, f, cfg, &st, vNow.Add(48*time.Hour))
 			if len(f.closedN) != 0 {
 				t.Fatalf("closed %v after a reopen", f.closedN)
@@ -769,7 +769,7 @@ func TestAFollowUpsStartingPRIsNotEvidence(t *testing.T) {
 	if ev := prEvidence(b, []string{pr14190}, prs, "tj/"); len(ev) != 0 {
 		t.Fatalf("the PR a follow-up starts from: %+v, want none", ev)
 	}
-	// One that merged after the bead was opened is still evidence, if weak.
+	// One that merged after the task was opened is still evidence, if weak.
 	prs[pr14190] = prRef{URL: pr14190, State: "MERGED", MergedAt: created.Add(time.Hour)}
 	if ev := prEvidence(b, []string{pr14190}, prs, "tj/"); len(ev) != 1 || ev[0].Strong {
 		t.Fatalf("a PR merged since: %+v, want weak", ev)
@@ -815,15 +815,15 @@ func TestVerifyRejectionNeedsNewEvidence(t *testing.T) {
 	if len(f.events) != 1 {
 		t.Fatalf("events = %+v, want the first flag", f.events)
 	}
-	f.beads[0].Labels = []string{LabelStaleRejected}
-	f.beads[0].UpdatedAt = x0w5().UpdatedAt.Add(time.Hour)
+	f.tasks[0].Labels = []string{LabelStaleRejected}
+	f.tasks[0].UpdatedAt = x0w5().UpdatedAt.Add(time.Hour)
 	pass(t, f, vcfg(true), &st, vNow.Add(48*time.Hour))
 	if len(f.events) != 1 || st.Verified["backend-x0w5"].Line == "" || !strings.Contains(st.Verified["backend-x0w5"].Line, " none: ") {
 		t.Fatalf("events %+v line %q, want the rejected evidence ignored", f.events, st.Verified["backend-x0w5"].Line)
 	}
 	// Its own PR merging afterwards is new evidence, and refuses direct close outside ApplyWait.
-	f.beads[0].Notes += "\nPR: " + pr14190
-	f.beads[0].UpdatedAt = x0w5().UpdatedAt.Add(2 * time.Hour)
+	f.tasks[0].Notes += "\nPR: " + pr14190
+	f.tasks[0].UpdatedAt = x0w5().UpdatedAt.Add(2 * time.Hour)
 	f.prs[pr14190] = prRef{URL: pr14190, State: "MERGED"}
 	lines, err := verifyPass(vcfg(true), f.env(), &st, nil, true, vNow.Add(50*time.Hour))
 	if err == nil || !strings.Contains(err.Error(), "unsupported_authority") {
@@ -837,16 +837,16 @@ func TestVerifyRejectionNeedsNewEvidence(t *testing.T) {
 
 func TestSharedRefsAndFamilyDuplicatesDontCount(t *testing.T) {
 	umbrella := "https://github.com/example/.github/pull/7"
-	var beads []Bead
+	var tasks []Task
 	for i := range 5 {
 		b := x0w5()
 		b.ID, b.Type = fmt.Sprintf("backend-fam.%d", i+1), "task"
 		b.Notes = "Linear: INF-994"
-		beads = append(beads, b)
+		tasks = append(tasks, b)
 	}
-	f := newFake(beads...)
+	f := newFake(tasks...)
 	f.found = []prRef{{URL: umbrella, Title: "INF-994: bump every repo", State: "MERGED", MergedAt: vNow.Add(-time.Hour)}}
-	f.closedB = []Bead{{ID: "backend-fam.20.1", Title: "INF-994: one of them", Status: StatusClosed, CloseReason: "done", Notes: "Linear: INF-994"}}
+	f.closedB = []Task{{ID: "backend-fam.20.1", Title: "INF-994: one of them", Status: StatusClosed, CloseReason: "done", Notes: "Linear: INF-994"}}
 	st := TickerState{}
 	pass(t, f, vcfg(true), &st, vNow)
 	if len(f.events) != 0 {
@@ -855,7 +855,7 @@ func TestSharedRefsAndFamilyDuplicatesDontCount(t *testing.T) {
 }
 
 func TestVerifyOptInLinear(t *testing.T) {
-	jiraBead := Bead{
+	jiraTask := Task{
 		ID:        "app-jira",
 		Title:     "PROJ-123: Migrate billing webhooks",
 		Status:    StatusOpen,
@@ -864,7 +864,7 @@ func TestVerifyOptInLinear(t *testing.T) {
 		CreatedAt: vNow.Add(-14 * 24 * time.Hour),
 		UpdatedAt: vNow.Add(-14 * 24 * time.Hour),
 	}
-	closedSameKey := Bead{
+	closedSameKey := Task{
 		ID:          "app-other",
 		Title:       "PROJ-123: Different closed task",
 		Status:      StatusClosed,
@@ -873,8 +873,8 @@ func TestVerifyOptInLinear(t *testing.T) {
 	}
 
 	t.Run("empty config never calls linear api or flags key duplicates", func(t *testing.T) {
-		f := newFake(jiraBead)
-		f.closedB = []Bead{closedSameKey}
+		f := newFake(jiraTask)
+		f.closedB = []Task{closedSameKey}
 		f.linErr = errors.New("linear api must not be invoked")
 		st := TickerState{}
 		cfg := defaultConfig()
@@ -890,21 +890,21 @@ func TestVerifyOptInLinear(t *testing.T) {
 		if len(f.events) != 0 {
 			t.Errorf("events = %+v, want none when Linear is disabled", f.events)
 		}
-		if m := st.Verified[jiraBead.ID]; m.Linear != "" || len(m.Evidence) != 0 {
+		if m := st.Verified[jiraTask.ID]; m.Linear != "" || len(m.Evidence) != 0 {
 			t.Errorf("mark = %+v, want empty Linear sig and no evidence", m)
 		}
 	})
 
 	t.Run("tracker none disables linear even with prefixes and workspace and clears stale evidence", func(t *testing.T) {
-		f := newFake(jiraBead)
-		f.closedB = []Bead{closedSameKey}
+		f := newFake(jiraTask)
+		f.closedB = []Task{closedSameKey}
 		f.linErr = errors.New("linear api must not be invoked")
 		st := TickerState{
 			Verified: map[string]VerifyMark{
-				jiraBead.ID: {
+				jiraTask.ID: {
 					At:       vNow.Add(-time.Hour),
 					FullAt:   vNow.Add(-time.Hour),
-					Updated:  jiraBead.UpdatedAt,
+					Updated:  jiraTask.UpdatedAt,
 					Linear:   "ENG-42=completed@u1",
 					Evidence: map[string]evidence{evLinear: {Class: evLinear, Detail: "ENG-42 is Done"}},
 				},
@@ -923,7 +923,7 @@ func TestVerifyOptInLinear(t *testing.T) {
 				t.Errorf("unexpected Linear warning: %q", l)
 			}
 		}
-		if m := st.Verified[jiraBead.ID]; m.Linear != "" || m.Evidence[evLinear].Class != "" {
+		if m := st.Verified[jiraTask.ID]; m.Linear != "" || m.Evidence[evLinear].Class != "" {
 			t.Errorf("stale Linear evidence was not cleared: %+v", m)
 		}
 	})
@@ -937,7 +937,7 @@ func TestVerifyOptInLinear(t *testing.T) {
 			{"linear_workspace", func() Config { c := defaultConfig(); c.LinearWorkspace = "acme"; return c }()},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				f := newFake(jiraBead)
+				f := newFake(jiraTask)
 				f.issues["ENG-42"] = linearIssue{Key: "ENG-42", State: "completed", Name: "Done", Updated: "u1"}
 				f.issues["PROJ-123"] = linearIssue{Key: "PROJ-123", State: "completed", Name: "Done", Updated: "u1"}
 				st := TickerState{}
@@ -945,8 +945,8 @@ func TestVerifyOptInLinear(t *testing.T) {
 				if f.calls["linear"] != 1 {
 					t.Fatalf("linear calls = %d, want 1", f.calls["linear"])
 				}
-				if _, ok := st.Verified[jiraBead.ID].Evidence[evLinear]; !ok {
-					t.Errorf("expected linear evidence in %+v", st.Verified[jiraBead.ID])
+				if _, ok := st.Verified[jiraTask.ID].Evidence[evLinear]; !ok {
+					t.Errorf("expected linear evidence in %+v", st.Verified[jiraTask.ID])
 				}
 			})
 		}
@@ -968,23 +968,23 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 	//    both applyVerdict (even with auto_close=true + L5 + strong merged PR evidence)
 	//    and ApplyWait via RefuseExcludedCloseWriter admit 0 closes.
 	statuses := []struct {
-		beadStatus string
-		authStatus protocol.BeadStatus
+		taskStatus string
+		authStatus protocol.TaskStatus
 	}{
-		{StatusOpen, protocol.BeadStatusOpen},
-		{StatusInProgress, protocol.BeadStatusInProgress},
-		{StatusBlocked, protocol.BeadStatusBlocked},
-		{StatusNeedsMe, protocol.BeadStatusNeedsMe},
-		{"paused", protocol.BeadStatusPaused},
+		{StatusOpen, protocol.TaskStatusOpen},
+		{StatusInProgress, protocol.TaskStatusInProgress},
+		{StatusBlocked, protocol.TaskStatusBlocked},
+		{StatusNeedsMe, protocol.TaskStatusNeedsMe},
+		{"paused", protocol.TaskStatusPaused},
 	}
 
 	for _, stCase := range statuses {
-		t.Run("status_"+stCase.beadStatus, func(t *testing.T) {
-			bid := "work-verify-" + stCase.beadStatus
-			b := Bead{
+		t.Run("status_"+stCase.taskStatus, func(t *testing.T) {
+			bid := "work-verify-" + stCase.taskStatus
+			b := Task{
 				ID:        bid,
 				Title:     "Verify direct-close exclusion",
-				Status:    stCase.beadStatus,
+				Status:    stCase.taskStatus,
 				Type:      "task",
 				Notes:     "PR: https://github.com/acme/app/pull/71",
 				CreatedAt: base.Add(-48 * time.Hour),
@@ -994,7 +994,7 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 			env := f.env()
 
 			v := verdict{
-				Bead:     b,
+				Task:     b,
 				Evidence: []evidence{{Class: evPR, Strong: true, Detail: "PR #71 merged"}},
 				Action:   "close",
 				Level:    5,
@@ -1002,10 +1002,10 @@ func TestV2AuthC_VerifyDirectCloseExcludedAllActiveStatuses(t *testing.T) {
 			errApply := applyVerdict(env, v, base)
 			var perrApply *protocol.ProtocolError
 			if !errors.As(errApply, &perrApply) || perrApply.Code != protocol.CodeUnsupportedAuthority || perrApply.HTTPStatus() != http.StatusServiceUnavailable {
-				t.Fatalf("status=%s: applyVerdict(close) expected 503 unsupported_authority, got %v", stCase.beadStatus, errApply)
+				t.Fatalf("status=%s: applyVerdict(close) expected 503 unsupported_authority, got %v", stCase.taskStatus, errApply)
 			}
 			if len(f.closedN) != 0 {
-				t.Fatalf("status=%s: applyVerdict must admit 0 closes, closed=%v", stCase.beadStatus, f.closedN)
+				t.Fatalf("status=%s: applyVerdict must admit 0 closes, closed=%v", stCase.taskStatus, f.closedN)
 			}
 		})
 	}

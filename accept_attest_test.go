@@ -21,10 +21,10 @@ func coordinatorModeConfig() Config {
 	return cfg
 }
 
-// attestBead has three criteria; blockedTwoOut passes the first and could
+// attestTask has three criteria; blockedTwoOut passes the first and could
 // check neither of the others.
-func attestBead() Bead {
-	return Bead{ID: "backend-ab12", Title: "Ship the panel", Status: StatusInProgress, Labels: []string{LabelRollingOut},
+func attestTask() Task {
+	return Task{ID: "backend-ab12", Title: "Ship the panel", Status: StatusInProgress, Labels: []string{LabelRollingOut},
 		Description: "Ship it.\n\n## Acceptance\n- run green\n- endpoint up\n- dashboard shows the new panel\n"}
 }
 
@@ -57,8 +57,8 @@ func noEnv(string) string { return "" }
 // handOff runs a worker close in coordinator mode to its hand-off.
 func handOff(t *testing.T) *fakeClose {
 	t.Helper()
-	f := &fakeClose{bead: attestBead(), outs: []string{blockedTwoOut}}
-	if err := closeBead(coordinatorModeConfig(), f.env(), f.bead.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+	f := &fakeClose{task: attestTask(), outs: []string{blockedTwoOut}}
+	if err := closeTask(coordinatorModeConfig(), f.env(), f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
 		t.Fatalf("worker close: %v", err)
 	}
 	return f
@@ -102,8 +102,8 @@ func TestOnUnverifiableConfig(t *testing.T) {
 func TestOnUnverifiableOperatorEscalatesAsBefore(t *testing.T) {
 	cfg := strictGateConfig()
 	cfg.Verifier.OnUnverifiable = onUnverifiableOperator
-	f := &fakeClose{bead: attestBead(), outs: []string{blockedTwoOut}}
-	if err := closeBead(cfg, f.env(), f.bead.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+	f := &fakeClose{task: attestTask(), outs: []string{blockedTwoOut}}
+	if err := closeTask(cfg, f.env(), f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
 		t.Fatal(err)
 	}
 	if f.status != StatusNeedsMe || len(f.events) != 0 || len(f.journal) != 1 || f.journal[0].Action != "close" || strings.Contains(f.journal[0].Text, blockedCriteriaTag) {
@@ -113,22 +113,22 @@ func TestOnUnverifiableOperatorEscalatesAsBefore(t *testing.T) {
 		t.Fatalf("notes: %q", f.notes)
 	}
 	// The coordinator cannot attest an operator escalation.
-	if err := attestedClose(cfg, f.env(), noEnv, f.bead.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); !errors.Is(err, errAttestRefused) || f.closed != "" {
+	if err := attestedClose(cfg, f.env(), noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); !errors.Is(err, errAttestRefused) || f.closed != "" {
 		t.Fatalf("attest in operator mode: %v closed=%q", err, f.closed)
 	}
 }
 
 func TestUnverifiableHandedToCoordinator(t *testing.T) {
 	var out strings.Builder
-	f := &fakeClose{bead: attestBead(), outs: []string{blockedTwoOut}}
+	f := &fakeClose{task: attestTask(), outs: []string{blockedTwoOut}}
 	cfg := coordinatorModeConfig()
-	err := closeBead(cfg, f.env(), f.bead.ID, "shipped\nCLASS: 0 — x", "worker", &out)
+	err := closeTask(cfg, f.env(), f.task.ID, "shipped\nCLASS: 0 — x", "worker", &out)
 	if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyFailed) || f.closed != "" {
 		t.Fatalf("err=%v closed=%q", err, f.closed)
 	}
 	// The status is left as it was.
-	if f.status != "" || f.bead.Status != StatusInProgress {
-		t.Fatalf("status changed: %q / %q", f.status, f.bead.Status)
+	if f.status != "" || f.task.Status != StatusInProgress {
+		t.Fatalf("status changed: %q / %q", f.status, f.task.Status)
 	}
 	// One record, still verify_unverifiable, with the blocked criteria.
 	if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyUnverifiable || f.journal[0].Action != unverifiableHandoffAction || f.journal[0].VerifierContext == "" || f.journal[0].Pass {
@@ -137,11 +137,11 @@ func TestUnverifiableHandedToCoordinator(t *testing.T) {
 	if got, ok := recordedBlockedCriteria(f.journal[0].Text); !ok || !slices.Equal(got, wantBlocked) {
 		t.Fatalf("blocked criteria on record: %+v %v", got, ok)
 	}
-	if fails, fresh := verifyRounds(f.journal, f.bead.ID, time.Time{}); fails != 0 || fresh {
+	if fails, fresh := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 || fresh {
 		t.Fatalf("hand-off spent a round or counted as a pass: %d %v", fails, fresh)
 	}
 	// One inbox item for the coordinator.
-	if len(f.events) != 1 || f.events[0].Kind != EventVerifyUnverifiable || string(f.events[0].Kind) != "verify_unverifiable" || f.events[0].Bead != f.bead.ID {
+	if len(f.events) != 1 || f.events[0].Kind != EventVerifyUnverifiable || string(f.events[0].Kind) != "verify_unverifiable" || f.events[0].Task != f.task.ID {
 		t.Fatalf("events: %+v", f.events)
 	}
 	for _, want := range []string{"- endpoint up [blocked by: command(curl)]", "- dashboard shows the new panel [blocked by: mcp(grafana/search_dashboards)]", "--by coordinator --attest"} {
@@ -177,9 +177,9 @@ func TestUnverifiableHandedToCoordinator(t *testing.T) {
 	// A repeated close is refused without running the chain, whatever the
 	// status, and writes nothing.
 	for _, status := range []string{StatusInProgress, StatusOpen} {
-		f.bead.Status = status
+		f.task.Status = status
 		out.Reset()
-		if err := closeBead(cfg, f.env(), f.bead.ID, "shipped", "worker", &out); !errors.Is(err, errVerifyUnverifiable) {
+		if err := closeTask(cfg, f.env(), f.task.ID, "shipped", "worker", &out); !errors.Is(err, errVerifyUnverifiable) {
 			t.Fatalf("repeat (%s): %v", status, err)
 		}
 		if len(f.prompts) != 1 || len(f.events) != 1 || len(f.journal) != 1 || len(f.notes) != 1 || f.status != "" {
@@ -191,9 +191,9 @@ func TestUnverifiableHandedToCoordinator(t *testing.T) {
 	}
 
 	// A change to the evidence pointers runs the chain again.
-	f.bead.Notes += "\nPR: https://github.com/o/r/pull/9"
+	f.task.Notes += "\nPR: https://github.com/o/r/pull/9"
 	f.outs = []string{blockedTwoOut}
-	if err := closeBead(cfg, f.env(), f.bead.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 2 || len(f.events) != 2 || len(f.journal) != 2 {
+	if err := closeTask(cfg, f.env(), f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 2 || len(f.events) != 2 || len(f.journal) != 2 {
 		t.Fatalf("new pointer: err=%v prompts=%d events=%d journal=%d", err, len(f.prompts), len(f.events), len(f.journal))
 	}
 }
@@ -201,27 +201,27 @@ func TestUnverifiableHandedToCoordinator(t *testing.T) {
 // A run the coordinator could not stand for stays with the operator.
 func TestUnverifiableNotAttestableGoesToOperator(t *testing.T) {
 	cases := map[string]struct {
-		bead Bead
+		task Task
 		out  string
 		err  error
 	}{
 		"derived criteria": {
-			bead: Bead{ID: "backend-ab12", Title: "t", Status: StatusInProgress, Description: "no criteria"},
+			task: Task{ID: "backend-ab12", Title: "t", Status: StatusInProgress, Description: "no criteria"},
 			out:  `VERDICT {"verdict":"fail","derived":true,"criteria":[{"criterion":"a","pass":true,"evidence":"x"},{"criterion":"b","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked"}]}`,
 		},
 		"a criterion left out": {
-			bead: attestBead(),
+			task: attestTask(),
 			out:  `VERDICT {"verdict":"fail","criteria":[{"criterion":"endpoint up","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked"}]}`,
 		},
 		"no verdict, policy-denied": {
-			bead: noPRBead(),
+			task: noPRTask(),
 			err:  errors.Join(errVerifierOutput, errors.New(`verifier gave no VERDICT line (stderr: tool required "command" permission)`)),
 		},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			f := &fakeClose{bead: c.bead, outs: []string{c.out}, runErr: c.err}
-			if err := closeBead(coordinatorModeConfig(), f.env(), f.bead.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+			f := &fakeClose{task: c.task, outs: []string{c.out}, runErr: c.err}
+			if err := closeTask(coordinatorModeConfig(), f.env(), f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
 				t.Fatal(err)
 			}
 			if f.status != StatusNeedsMe || len(f.events) != 0 || len(f.journal) != 1 || f.journal[0].Action != "close" {
@@ -235,7 +235,7 @@ func TestAttestedCloseAccepted(t *testing.T) {
 	f := handOff(t)
 	cfg := coordinatorModeConfig()
 	var out strings.Builder
-	if err := attestedClose(cfg, f.env(), noEnv, f.bead.ID, "", "coordinator", attestJSON(t, goodAttestation...), &out); err != nil {
+	if err := attestedClose(cfg, f.env(), noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), &out); err != nil {
 		t.Fatal(err)
 	}
 	if f.closed == "" || !strings.Contains(out.String(), "closed backend-ab12 on attestation") {
@@ -263,19 +263,19 @@ func TestAttestedCloseAccepted(t *testing.T) {
 		t.Fatalf("AUTO note: %q", autoNote)
 	}
 	last := f.journal[len(f.journal)-1]
-	if len(f.journal) != 2 || last.Kind != journalVerifyAttested || last.Class != 3 || last.Action != "close" || !last.Pass || last.Bead != f.bead.ID {
+	if len(f.journal) != 2 || last.Kind != journalVerifyAttested || last.Class != 3 || last.Action != "close" || !last.Pass || last.Task != f.task.ID {
 		t.Fatalf("journal: %+v", f.journal)
 	}
 	// It is never a verifier pass.
-	if _, fresh := verifyRounds(f.journal, f.bead.ID, time.Time{}); fresh || !passSuperseded(f.journal, f.bead.ID) {
+	if _, fresh := verifyRounds(f.journal, f.task.ID, time.Time{}); fresh || !passSuperseded(f.journal, f.task.ID) {
 		t.Fatalf("attestation counted as a verifier pass")
 	}
 
 	// Reopened, the task's next close runs the verifier again: the hand-off
 	// was answered.
-	f.closed, f.bead.Status = "", StatusInProgress
+	f.closed, f.task.Status = "", StatusInProgress
 	f.outs = []string{blockedTwoOut}
-	if err := closeBead(cfg, f.env(), f.bead.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 2 || len(f.events) != 2 {
+	if err := closeTask(cfg, f.env(), f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 2 || len(f.events) != 2 {
 		t.Fatalf("close after reopen: err=%v prompts=%d events=%d", err, len(f.prompts), len(f.events))
 	}
 }
@@ -321,7 +321,7 @@ func TestAttestedCloseRefusals(t *testing.T) {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, getenv *func(string) string, _ *[]byte) {
 				*getenv = func(k string) string {
 					if k == "QUARTERMASTER_BEAD" {
-						return f.bead.ID
+						return f.task.ID
 					}
 					return ""
 				}
@@ -358,13 +358,13 @@ func TestAttestedCloseRefusals(t *testing.T) {
 		},
 		"a PR noted since the run": {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, _ *func(string) string, _ *[]byte) {
-				f.bead.Notes += "\nPR: https://github.com/o/r/pull/9"
+				f.task.Notes += "\nPR: https://github.com/o/r/pull/9"
 			},
 			want: "changed since the verifier's run",
 		},
 		"a criterion edited since the run": {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, _ *func(string) string, _ *[]byte) {
-				f.bead.Description = strings.Replace(f.bead.Description, "- endpoint up", "- endpoint up and fast", 1)
+				f.task.Description = strings.Replace(f.task.Description, "- endpoint up", "- endpoint up and fast", 1)
 			},
 			want: "changed since the verifier's run",
 		},
@@ -376,13 +376,13 @@ func TestAttestedCloseRefusals(t *testing.T) {
 		},
 		"a later verify fail on record": {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, _ *func(string) string, _ *[]byte) {
-				f.journal = append(f.journal, journalRecord{At: time.Now(), Kind: journalVerify, Bead: f.bead.ID, Class: -1, Action: "close", Text: "✗ endpoint up — 500", VerifierContext: f.journal[0].VerifierContext})
+				f.journal = append(f.journal, journalRecord{At: time.Now(), Kind: journalVerify, Task: f.task.ID, Class: -1, Action: "close", Text: "✗ endpoint up — 500", VerifierContext: f.journal[0].VerifierContext})
 			},
 			want: "fail on live evidence",
 		},
 		"a later verify pass on record": {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, _ *func(string) string, _ *[]byte) {
-				f.journal = append(f.journal, journalRecord{At: time.Now(), Kind: journalVerify, Bead: f.bead.ID, Class: -1, Action: "close", Pass: true})
+				f.journal = append(f.journal, journalRecord{At: time.Now(), Kind: journalVerify, Task: f.task.ID, Class: -1, Action: "close", Pass: true})
 			},
 			want: "is a pass",
 		},
@@ -400,13 +400,13 @@ func TestAttestedCloseRefusals(t *testing.T) {
 		},
 		"the task needs_me": {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, _ *func(string) string, _ *[]byte) {
-				f.bead.Status = StatusNeedsMe
+				f.task.Status = StatusNeedsMe
 			},
 			want: "is needs_me",
 		},
 		"the task blocked": {
 			prepare: func(_ *testing.T, f *fakeClose, _ *Config, _ *closeEnv, _ *string, _ *func(string) string, _ *[]byte) {
-				f.bead.Status = StatusBlocked
+				f.task.Status = StatusBlocked
 			},
 			want: "only an open or in_progress task",
 		},
@@ -419,7 +419,7 @@ func TestAttestedCloseRefusals(t *testing.T) {
 			by, getenv, data := "coordinator", noEnv, attestJSON(t, goodAttestation...)
 			c.prepare(t, f, &cfg, &env, &by, &getenv, &data)
 			notes, journal, events := len(f.notes), len(f.journal), len(f.events)
-			err := attestedClose(cfg, env, getenv, f.bead.ID, "", by, data, io.Discard)
+			err := attestedClose(cfg, env, getenv, f.task.ID, "", by, data, io.Discard)
 			if !errors.Is(err, errAttestRefused) {
 				t.Fatalf("want a refusal, got %v", err)
 			}
@@ -440,32 +440,32 @@ func TestAttestedCloseRefusals(t *testing.T) {
 func TestAttestedCloseUsesTheDial(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	cfg := coordinatorModeConfig()
-	live := func(b Bead, by string) (string, error) { return cfg.enforce(b, "close", by) }
+	live := func(b Task, by string) (string, error) { return cfg.enforce(b, "close", by) }
 
 	f := handOff(t)
-	f.bead.Labels = append(f.bead.Labels, "autonomy:2")
+	f.task.Labels = append(f.task.Labels, "autonomy:2")
 	env := f.env()
 	env.enforce = live
-	err := attestedClose(cfg, env, noEnv, f.bead.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
+	err := attestedClose(cfg, env, noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
 	if !errors.Is(err, errAttestRefused) || !errors.Is(err, errNotAutonomous) || !strings.Contains(err.Error(), "class 3") || f.closed != "" {
 		t.Fatalf("level 2: %v closed=%q", err, f.closed)
 	}
 
 	f = handOff(t)
-	f.bead.Labels = append(f.bead.Labels, "autonomy:7")
+	f.task.Labels = append(f.task.Labels, "autonomy:7")
 	env = f.env()
 	env.enforce = live
 	if err := os.WriteFile(autonomyStopPath(), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err = attestedClose(cfg, env, noEnv, f.bead.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
+	err = attestedClose(cfg, env, noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
 	if !errors.Is(err, errAttestRefused) || !strings.Contains(err.Error(), "autonomy is off") || f.closed != "" {
 		t.Fatalf("autonomy off: %v closed=%q", err, f.closed)
 	}
 	if err := os.Remove(autonomyStopPath()); err != nil {
 		t.Fatal(err)
 	}
-	if err := attestedClose(cfg, env, noEnv, f.bead.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); err != nil || f.closed == "" || !hasNote(f.notes, "AUTO: [coordinator L7 C3] closed backend-ab12 on attestation") {
+	if err := attestedClose(cfg, env, noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); err != nil || f.closed == "" || !hasNote(f.notes, "AUTO: [coordinator L7 C3] closed backend-ab12 on attestation") {
 		t.Fatalf("autonomy back on at 7: %v closed=%q notes=%q", err, f.closed, f.notes)
 	}
 }
@@ -500,16 +500,16 @@ func TestReadAttestation(t *testing.T) {
 // the next close runs the chain again instead of waiting on the hand-off.
 func TestHandOffGuardBindsTheCheckedDescription(t *testing.T) {
 	cfg := coordinatorModeConfig()
-	f := &fakeClose{bead: attestBead(), outs: []string{blockedTwoOut}}
-	checked := f.bead
+	f := &fakeClose{task: attestTask(), outs: []string{blockedTwoOut}}
+	checked := f.task
 	env := f.env()
 	run := env.verify
 	env.verify = func(dir, prompt string) (string, error) {
 		out, err := run(dir, prompt)
-		f.bead.Description += "- alerts routed to the new channel\n"
+		f.task.Description += "- alerts routed to the new channel\n"
 		return out, err
 	}
-	if err := closeBead(cfg, env, f.bead.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+	if err := closeTask(cfg, env, f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
 		t.Fatalf("worker close: %v", err)
 	}
 	if len(f.journal) != 1 || f.journal[0].Action != unverifiableHandoffAction {
@@ -519,14 +519,14 @@ func TestHandOffGuardBindsTheCheckedDescription(t *testing.T) {
 	if want := verifierGuardContext(chainVerifierContext(chain), absentFallbacks(f.env(), chain)); f.journal[0].VerifierContext != want {
 		t.Fatalf("hand-off guard is not the checked description's: %q, want %q", f.journal[0].VerifierContext, want)
 	}
-	edited := verifierChain(cfg, f.env(), f.bead)
+	edited := verifierChain(cfg, f.env(), f.task)
 	if f.journal[0].VerifierContext == verifierGuardContext(chainVerifierContext(edited), absentFallbacks(f.env(), edited)) {
 		t.Fatal("hand-off guard matches the edited description")
 	}
 
 	// The attestation of the old blocked list is refused, and nothing changes.
 	notes := len(f.notes)
-	err := attestedClose(cfg, f.env(), noEnv, f.bead.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
+	err := attestedClose(cfg, f.env(), noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard)
 	if !errors.Is(err, errAttestRefused) || !strings.Contains(err.Error(), "changed since the verifier's run") {
 		t.Fatalf("attest on the edited task: %v", err)
 	}
@@ -537,7 +537,7 @@ func TestHandOffGuardBindsTheCheckedDescription(t *testing.T) {
 	// The next close runs the chain again on the edited task.
 	f.outs = []string{blockedTwoOut}
 	var out strings.Builder
-	_ = closeBead(cfg, f.env(), f.bead.ID, "shipped", "worker", &out)
+	_ = closeTask(cfg, f.env(), f.task.ID, "shipped", "worker", &out)
 	if len(f.prompts) != 2 || strings.Contains(out.String(), "was not run again") {
 		t.Fatalf("repeat close did not run the chain: prompts=%d out=%s", len(f.prompts), out.String())
 	}
@@ -547,8 +547,8 @@ func TestHandOffGuardBindsTheCheckedDescription(t *testing.T) {
 }
 
 func TestAttestedCloseIsItsOwnKind(t *testing.T) {
-	attested := autoStep{Bead: "backend-ab12", Note: "AUTO: [coordinator L4 C3] closed backend-ab12 on attestation — 2 criteria the verifier could not check"}
-	other := autoStep{Bead: "backend-ab12", Note: "AUTO: [coordinator L4 C3] close — shipped"}
+	attested := autoStep{Task: "backend-ab12", Note: "AUTO: [coordinator L4 C3] closed backend-ab12 on attestation — 2 criteria the verifier could not check"}
+	other := autoStep{Task: "backend-ab12", Note: "AUTO: [coordinator L4 C3] close — shipped"}
 	want := "backend-ab12 C3 closed on attestation by coordinator: 2 criteria the verifier could not check"
 
 	lines := autoLines([]autoStep{other, attested})
@@ -568,7 +568,7 @@ func TestAttestedCloseIsItsOwnKind(t *testing.T) {
 		t.Fatalf("catch-up items: %+v", items)
 	}
 
-	report := renderReport(Report{Auto: []AutoSteps{{Bead: Bead{ID: "backend-ab12"}, Notes: []string{other.Note, attested.Note}}}}, time.Now())
+	report := renderReport(Report{Auto: []AutoSteps{{Task: Task{ID: "backend-ab12"}, Notes: []string{other.Note, attested.Note}}}}, time.Now())
 	if !strings.Contains(report, "- "+want+"\n") {
 		t.Fatalf("report:\n%s", report)
 	}
@@ -581,7 +581,7 @@ func TestAttestedCloseOnPostgresStore(t *testing.T) {
 	env := newStorePGTestEnv(t)
 	cfg := env.cfg
 	cfg.Verifier.OnUnverifiable = onUnverifiableCoordinator
-	b, err := Beads{}.Create(BeadCreateOpts{Title: "attested", Type: "task", Labels: []string{"repo:app"}, Description: "Ship it.\n\n## Acceptance\n- run green\n"})
+	b, err := Tasks{}.Create(TaskCreateOpts{Title: "attested", Type: "task", Labels: []string{"repo:app"}, Description: "Ship it.\n\n## Acceptance\n- run green\n"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +589,7 @@ func TestAttestedCloseOnPostgresStore(t *testing.T) {
 	workerClose := func() error {
 		cenv := liveCloseEnv(cfg)
 		cenv.verify = func(string, string) (string, error) { runs++; return blockedOut, nil }
-		return closeBead(cfg, cenv, b.ID, "shipped", "worker", io.Discard)
+		return closeTask(cfg, cenv, b.ID, "shipped", "worker", io.Discard)
 	}
 	count := func(table, kind string) string {
 		return env.sql(t, "SELECT count(*) FROM qm_core."+table+" WHERE task_id = '"+b.ID+"' AND kind = '"+kind+"';")

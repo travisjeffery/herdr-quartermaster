@@ -6,7 +6,7 @@ Herdr start it like a real agent. It reports its own state to Herdr and
 answers from a script: no model, no network, no real prompts. In the
 coordinator's folder it is the coordinator and runs the real `quartermaster`
 commands, summing up what they print; anywhere else it is a worker on the
-bead its branch names and prints canned progress.
+task its branch names and prints canned progress.
 
 Until $QM_DEMO/recording exists (the setup) workers answer in a word and the
 coordinator's screen is wiped by any prompt, as by "/clear", so the recording
@@ -169,9 +169,9 @@ def context_preview(ctx):
     return out_lines
 
 
-def question_hash(bead):
-    """Computes the exact 8-char promptHash for a bead's live QUESTION/OPTIONS note."""
-    raw = run(f"bd show {bead} --json")
+def question_hash(task):
+    """Computes the exact 8-char promptHash for a task's live QUESTION/OPTIONS note."""
+    raw = run(f"bd show {task} --json")
     try:
         data = json.loads(raw)
         b = data[0] if isinstance(data, list) else data
@@ -306,20 +306,20 @@ def coordinator(prompt):
     m_ans = re.search(r"\banswer\s+(\d)\b.*\b(notes-\w+)\b|\b(notes-\w+)\b.*\b(?:option|answer)\s+(\d)\b", prompt, re.I)
     if m_ans:
         choice = m_ans.group(1) or m_ans.group(4)
-        bead = m_ans.group(2) or m_ans.group(3)
-        h = question_hash(bead)
-        res = run(f"qm answer {bead} {choice} --question --expect {h} --by demo")
-        tool(f"qm answer {bead} {choice} --question --expect {h}", res.splitlines(), keep=2)
+        task = m_ans.group(2) or m_ans.group(3)
+        h = question_hash(task)
+        res = run(f"qm answer {task} {choice} --question --expect {h} --by demo")
+        tool(f"qm answer {task} {choice} --question --expect {h}", res.splitlines(), keep=2)
         pause(0.3)
-        stream(f"Recorded option {choice} on {bead} and resumed its worker.")
+        stream(f"Recorded option {choice} on {task} and resumed its worker.")
         return
     m = re.search(r"\b(notes-\w+)\b", prompt)
-    bead = m.group(1) if m else proposed
-    if bead and re.search(r"\b(go|yes|start|ok)\b", prompt, re.I):
-        res = run(f"quartermaster dispatch {bead} --by demo")
-        tool(f"quartermaster dispatch {bead}", res.splitlines(), keep=2)
+    task = m.group(1) if m else proposed
+    if task and re.search(r"\b(go|yes|start|ok)\b", prompt, re.I):
+        res = run(f"quartermaster dispatch {task} --by demo")
+        tool(f"quartermaster dispatch {task}", res.splitlines(), keep=2)
         pause(0.3)
-        stream(f"Started a worker on {bead} in its own worktree. I'll tell you when it needs you.")
+        stream(f"Started a worker on {task} in its own worktree. I'll tell you when it needs you.")
         return
     stream("Noted.")
 
@@ -339,10 +339,10 @@ WORK = {
 
 def worker(prompt, first):
     m = re.search(r"(notes-\w+)", run("git branch --show-current"))
-    bead = m.group(1) if m else "the bead"
+    task = m.group(1) if m else "the task"
     if prompt.startswith("[quartermaster"):
         if "ready to merge" in prompt or "approved" in prompt:
-            cmd = f"qm autonomy check {bead} --class 4"
+            cmd = f"qm autonomy check {task} --class 4"
             res = run(cmd)
             tool(cmd, res.splitlines(), keep=2)
             pause(0.3)
@@ -357,9 +357,9 @@ def worker(prompt, first):
         while recording():
             time.sleep(0.5)
         return
-    steps = WORK.get(bead) if first and recording() else None
+    steps = WORK.get(task) if first and recording() else None
     if not steps:
-        stream(f"On it: {bead}." if first else "Noted.")
+        stream(f"On it: {task}." if first else "Noted.")
         return
     for kind, *rest in steps:
         if kind == "tool":

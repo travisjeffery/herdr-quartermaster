@@ -14,7 +14,7 @@ import (
 func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 	dir := fakeTools(t)
 	// Only fixture executables are reachable; never fall back to a real
-	// notifier, Beads database or Herdr server.
+	// notifier, Tasks database or Herdr server.
 	t.Setenv("PATH", dir)
 	write := func(name, script string) {
 		t.Helper()
@@ -22,11 +22,11 @@ func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	beads := []Bead{}
+	tasks := []Task{}
 	for _, th := range desktopThreads() {
-		beads = append(beads, th.Bead)
+		tasks = append(tasks, th.Task)
 	}
-	data, _ := json.Marshal(beads)
+	data, _ := json.Marshal(tasks)
 	t.Setenv("FIXTURE_BEADS", string(data))
 	write("bd", "echo \"$*\" >> \"$LOG/bd.log\"\nprintf '%s\\n' \"$FIXTURE_BEADS\"\n")
 	write("herdr", "exit 1\n")
@@ -63,7 +63,7 @@ func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 	for _, id := range []string{"task-one", "task-two"} {
 		r := j.Items[id]
 		if r.State != "failed" || r.Attempts != 1 {
-			t.Fatalf("lost bead blocker while Herdr unavailable: %+v", r)
+			t.Fatalf("lost task blocker while Herdr unavailable: %+v", r)
 		}
 		// Move fixture retry clocks forward without waiting one minute.
 		r.NextTry = now.Add(-time.Minute)

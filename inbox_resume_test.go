@@ -28,31 +28,31 @@ func TestInboxReadyAfterWorkerResumesFromAHeldWake(t *testing.T) {
 	pr.Gate.Reviews[0].SubmittedAt = now.Add(-time.Hour)
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"needs_me","notes":"PR: https://github.com/example/app/pull/7"}]`)
 	t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"task-one","agent_status":"working","pane_id":"w1:p1","state_change_seq":2}]`)
-	th := thread(Bead{ID: "task-one", Status: StatusNeedsMe, Notes: "PR: " + pr.URL}, &Agent{Status: "idle", Seq: 1}, pr)
-	st.PRs[th.Bead.ID] = *th.PR
-	st.Threads[th.Bead.ID] = snapshot(th, Snapshot{}, t0)
+	th := thread(Task{ID: "task-one", Status: StatusNeedsMe, Notes: "PR: " + pr.URL}, &Agent{Status: "idle", Seq: 1}, pr)
+	st.PRs[th.Task.ID] = *th.PR
+	st.Threads[th.Task.ID] = snapshot(th, Snapshot{}, t0)
 	if err := tk.once(st); err != nil {
 		t.Fatal(err)
 	}
-	if snap := st.Threads[th.Bead.ID]; !snap.NeedsMe || !snap.HeldWake || snap.Group != GroupNeedsYou || snap.ReadyKey != "" {
+	if snap := st.Threads[th.Task.ID]; !snap.NeedsMe || !snap.HeldWake || snap.Group != GroupNeedsYou || snap.ReadyKey != "" {
 		t.Fatalf("a wake at needs_me was not held: %+v", snap)
 	}
 	raw, _ := os.ReadFile(bdLog)
 	for _, call := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		if verb, _, _ := strings.Cut(call, " "); verb != "list" && verb != "show" {
-			t.Fatalf("the ticker wrote to the held bead: %q in\n%s", call, raw)
+			t.Fatalf("the ticker wrote to the held task: %q in\n%s", call, raw)
 		}
 	}
 	items, _ := readInbox()
 	if slices.ContainsFunc(items, func(it InboxItem) bool { return it.Kind == EventReady }) {
-		t.Fatalf("a held needs_me bead announced ready: %+v", items)
+		t.Fatalf("a held needs_me task announced ready: %+v", items)
 	}
 	// The worker, answered in its pane, sets in_progress itself.
 	t.Setenv("FIXTURE_ACTIVE", `[{"id":"task-one","status":"in_progress","notes":"PR: https://github.com/example/app/pull/7"}]`)
 	if err := tk.once(st); err != nil {
 		t.Fatal(err)
 	}
-	if snap := st.Threads[th.Bead.ID]; snap.NeedsMe || snap.HeldWake {
+	if snap := st.Threads[th.Task.ID]; snap.NeedsMe || snap.HeldWake {
 		t.Fatalf("a resumed worker is still held: %+v", snap)
 	}
 	items, _ = readInbox()
@@ -63,9 +63,9 @@ func TestInboxReadyAfterWorkerResumesFromAHeldWake(t *testing.T) {
 
 func TestInboxPromptRoundTripDoesNotRepeatExistingQuestion(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
-	th := Thread{Bead: Bead{ID: "task-one", Status: StatusNeedsMe, Notes: "Question"},
+	th := Thread{Task: Task{ID: "task-one", Status: StatusNeedsMe, Notes: "Question"},
 		Agent: &Agent{Status: "idle", Seq: 1}}
-	inboxFixture(t, Event{Bead: th.Bead.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+	inboxFixture(t, Event{Task: th.Task.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
 	prev := snapshot(th, Snapshot{}, t0)
 	th.Agent.Status, th.Prompt = "blocked", &ApprovalPrompt{Hash: "approval"}
 	out := transition(th, prev, false, t0.Add(time.Second))
@@ -116,10 +116,10 @@ func TestInboxUnrelatedNotesPreserveWaitingQuestionAcrossViews(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 			th := Thread{
-				Bead:  Bead{ID: "task-one", Status: StatusNeedsMe, Notes: tc.initial},
+				Task:  Task{ID: "task-one", Status: StatusNeedsMe, Notes: tc.initial},
 				Agent: &Agent{Name: "task-one", Status: "idle", Seq: 1},
 			}.derive()
-			orig := inboxFixture(t, Event{Bead: th.Bead.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
+			orig := inboxFixture(t, Event{Task: th.Task.ID, Kind: EventNeedsYou, At: t0, Clears: eventCondition(th, EventNeedsYou)})
 			prev := snapshot(th, Snapshot{}, t0)
 			for i, note := range []string{
 				"coordinator checked the worktree",
@@ -127,7 +127,7 @@ func TestInboxUnrelatedNotesPreserveWaitingQuestionAcrossViews(t *testing.T) {
 				"AUTO: [coordinator L4 C3] reconciled notice",
 				"PR: https://github.com/example/app/pull/7",
 			} {
-				th.Bead.Notes += "\n" + note
+				th.Task.Notes += "\n" + note
 				th = th.derive()
 				if out := transition(th, prev, false, t0.Add(time.Duration(i+1)*time.Second)); out.Notify || len(out.Events) != 0 {
 					t.Fatalf("note %q re-notified: %+v", note, out)
@@ -142,11 +142,11 @@ func TestInboxUnrelatedNotesPreserveWaitingQuestionAcrossViews(t *testing.T) {
 				prev = snapshot(th, prev, t0.Add(time.Duration(i+1)*time.Second))
 			}
 			// A genuine new question supersedes the old notice and emits a replacement.
-			th.Bead.Notes += "\n" + tc.replacement
+			th.Task.Notes += "\n" + tc.replacement
 			th = th.derive()
 			out := transition(th, prev, false, t0.Add(time.Minute))
 			if !out.Notify || !slices.ContainsFunc(out.Events, func(e Event) bool {
-				return e.Kind == EventNeedsYou && e.Clears != nil && e.Clears.Kind == "needs_me" && e.Clears.Key == asked(th.Bead)
+				return e.Kind == EventNeedsYou && e.Clears != nil && e.Clears.Kind == "needs_me" && e.Clears.Key == asked(th.Task)
 			}) {
 				t.Fatalf("new question did not emit replacement: %+v", out)
 			}
@@ -159,7 +159,7 @@ func TestInboxUnrelatedNotesPreserveWaitingQuestionAcrossViews(t *testing.T) {
 				t.Fatal(err)
 			}
 			items, _ := readInbox()
-			if len(items) != 1 || items[0].File == orig.File || items[0].Clears.Key != asked(th.Bead) {
+			if len(items) != 1 || items[0].File == orig.File || items[0].Clears.Key != asked(th.Task) {
 				t.Fatalf("expected only replacement notice, got %+v", items)
 			}
 		})

@@ -29,9 +29,9 @@ import (
 // free text the outgoing coordinator supplies (--notes-file, or - for stdin).
 //
 // Both land in one durable record, <state>/handoffs/coordinator.json (0600,
-// atomic, versioned), and in one needs_me bead labelled coordinator-handoff.
-// While that bead is open, a newly started coordinator's first prompt tells it
-// to read the bead before answering anything (openCoordinator).
+// atomic, versioned), and in one needs_me task labelled coordinator-handoff.
+// While that task is open, a newly started coordinator's first prompt tells it
+// to read the task before answering anything (openCoordinator).
 //
 // The handoff only reads Herdr. It never stops, signals or types into the
 // running coordinator: the operator exits it and starts the next one.
@@ -40,7 +40,7 @@ const (
 	coordinatorHandoffSchemaVersion = 1
 	labelCoordinatorHandoff         = "coordinator-handoff"
 	coordinatorHandoffFile          = "coordinator.json"
-	// handoffSectionLimit caps each Part A list in the bead description; the
+	// handoffSectionLimit caps each Part A list in the task description; the
 	// record keeps every item.
 	handoffSectionLimit = 40
 	handoffLineLimit    = 160
@@ -53,16 +53,16 @@ const (
 
 var errCoordinatorHandoff = errors.New("coordinator handoff")
 
-// HandoffNeedsMe is a bead waiting on the operator and its current question.
+// HandoffNeedsMe is a task waiting on the operator and its current question.
 type HandoffNeedsMe struct {
-	Bead     string `json:"bead"`
+	Task     string `json:"bead"` // compat: phase B (#434)
 	Title    string `json:"title"`
 	Question string `json:"question"`
 }
 
 // HandoffInboxItem is an inbox event nobody has marked handled.
 type HandoffInboxItem struct {
-	Bead    string    `json:"bead"`
+	Task    string    `json:"bead"` // compat: phase B (#434)
 	Kind    string    `json:"kind"`
 	Summary string    `json:"summary"`
 	At      time.Time `json:"at"`
@@ -71,7 +71,7 @@ type HandoffInboxItem struct {
 
 // HandoffPR is an open PR that is reviewed or ready but not merged.
 type HandoffPR struct {
-	Bead   string `json:"bead"`
+	Task   string `json:"bead"` // compat: phase B (#434)
 	Number int    `json:"number"`
 	Title  string `json:"title,omitempty"`
 	URL    string `json:"url"`
@@ -80,7 +80,7 @@ type HandoffPR struct {
 
 // HandoffWorker is a live worker and what it is waiting on.
 type HandoffWorker struct {
-	Bead      string `json:"bead"`
+	Task      string `json:"bead"` // compat: phase B (#434)
 	Title     string `json:"title"`
 	Agent     string `json:"agent"`
 	Kind      string `json:"kind,omitempty"`
@@ -90,22 +90,22 @@ type HandoffWorker struct {
 	State     string `json:"state"`
 }
 
-// HandoffSchedule is a schedule whose next run is skipped because a bead it
+// HandoffSchedule is a schedule whose next run is skipped because a task it
 // created is still active.
 type HandoffSchedule struct {
 	Name         string     `json:"name"`
 	Cadence      string     `json:"cadence"`
 	NextDueAt    *time.Time `json:"next_due_at,omitempty"`
-	ActiveBead   string     `json:"active_bead"`
+	ActiveTask   string     `json:"active_bead"` // compat: phase B (#434)
 	ActiveStatus string     `json:"active_status"`
 }
 
-// HandoffWorktree is a local linked worktree whose bead is closed.
+// HandoffWorktree is a local linked worktree whose task is closed.
 type HandoffWorktree struct {
 	Repo   string `json:"repo"`
 	Path   string `json:"path"`
 	Branch string `json:"branch"`
-	Bead   string `json:"bead"`
+	Task   string `json:"bead"` // compat: phase B (#434)
 }
 
 // CoordinatorHandoffState is Part A: what the binary gathered from live state.
@@ -118,7 +118,7 @@ type CoordinatorHandoffState struct {
 	Worktrees []HandoffWorktree  `json:"worktrees"`
 }
 
-// CoordinatorHandoffRevision is an earlier handoff recorded on the same bead.
+// CoordinatorHandoffRevision is an earlier handoff recorded on the same task.
 type CoordinatorHandoffRevision struct {
 	Revision int       `json:"revision"`
 	At       time.Time `json:"at"`
@@ -129,7 +129,7 @@ type CoordinatorHandoffRevision struct {
 // CoordinatorHandoff is the durable record at <state>/handoffs/coordinator.json.
 type CoordinatorHandoff struct {
 	Version      int                          `json:"version"`
-	Bead         string                       `json:"bead"`
+	Task         string                       `json:"bead"` // compat: phase B (#434)
 	Title        string                       `json:"title"`
 	Revision     int                          `json:"revision"`
 	CreatedAt    time.Time                    `json:"created_at"`
@@ -146,7 +146,7 @@ type CoordinatorHandoff struct {
 
 // CoordinatorHandoffResult is what `coordinator --handoff --json` prints.
 type CoordinatorHandoffResult struct {
-	Bead         string             `json:"bead"`
+	Task         string             `json:"bead"` // compat: phase B (#434)
 	Created      bool               `json:"created"`
 	Revision     int                `json:"revision"`
 	RecordPath   string             `json:"record_path"`
@@ -169,8 +169,8 @@ type handoffObservation struct {
 // without bd, gh or herdr.
 type coordinatorHandoffEnv struct {
 	observe   func(now time.Time) handoffObservation
-	open      func() ([]Bead, error)
-	create    func(BeadCreateOpts) (Bead, error)
+	open      func() ([]Task, error)
+	create    func(TaskCreateOpts) (Task, error)
 	update    func(id, title, description string) error
 	setStatus func(id, status string) error
 	note      func(id, text string) error
@@ -185,12 +185,12 @@ func (e coordinatorHandoffEnv) clock() time.Time {
 }
 
 // liveCoordinatorHandoffEnv reads Herdr through h, which it only ever lists
-// agents and worktrees on, and Beads through the configured database.
+// agents and worktrees on, and Tasks through the configured database.
 func liveCoordinatorHandoffEnv(cfg Config, h Herdr) coordinatorHandoffEnv {
-	bd := Beads{dir: cfg.beadsDir()}
+	bd := Tasks{dir: cfg.tasksDir()}
 	return coordinatorHandoffEnv{
 		observe:   func(now time.Time) handoffObservation { return observeForHandoff(cfg, h, bd, now) },
-		open:      func() ([]Bead, error) { return openCoordinatorHandoffBeads(bd) },
+		open:      func() ([]Task, error) { return openCoordinatorHandoffTasks(bd) },
 		create:    bd.Create,
 		update:    bd.setTitleAndDescription,
 		setStatus: bd.SetStatus,
@@ -199,8 +199,8 @@ func liveCoordinatorHandoffEnv(cfg Config, h Herdr) coordinatorHandoffEnv {
 	}
 }
 
-// setTitleAndDescription replaces a bead's title and description.
-func (b Beads) setTitleAndDescription(id, title, description string) error {
+// setTitleAndDescription replaces a task's title and description.
+func (b Tasks) setTitleAndDescription(id, title, description string) error {
 	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
 		if err != nil {
 			return err
@@ -215,21 +215,21 @@ func (b Beads) setTitleAndDescription(id, title, description string) error {
 	return err
 }
 
-// openCoordinatorHandoffBeads is every non-closed coordinator-handoff bead,
+// openCoordinatorHandoffTasks is every non-closed coordinator-handoff task,
 // newest first.
-func openCoordinatorHandoffBeads(bd Beads) ([]Bead, error) {
-	beads, err := bd.list("--status", strings.Join(boardStatuses, ","), "--label", labelCoordinatorHandoff)
+func openCoordinatorHandoffTasks(bd Tasks) ([]Task, error) {
+	tasks, err := bd.list("--status", strings.Join(boardStatuses, ","), "--label", labelCoordinatorHandoff)
 	if err != nil {
 		return nil, err
 	}
-	return newestHandoffBeads(beads), nil
+	return newestHandoffTasks(tasks), nil
 }
 
-// newestHandoffBeads keeps open beads labelled coordinator-handoff, most
+// newestHandoffTasks keeps open tasks labelled coordinator-handoff, most
 // recently updated first.
-func newestHandoffBeads(beads []Bead) []Bead {
-	var out []Bead
-	for _, b := range beads {
+func newestHandoffTasks(tasks []Task) []Task {
+	var out []Task
+	for _, b := range tasks {
 		if b.Status != StatusClosed && b.HasLabel(labelCoordinatorHandoff) {
 			out = append(out, b)
 		}
@@ -247,19 +247,19 @@ func newestHandoffBeads(beads []Bead) []Bead {
 	return out
 }
 
-// coordinatorHandoffLookup finds the open handoff bead a newly started
+// coordinatorHandoffLookup finds the open handoff task a newly started
 // coordinator reads first. It is a variable so tests can replace it; any error
 // counts as no handoff, which leaves the start exactly as it was.
-var coordinatorHandoffLookup = func(cfg Config) (Bead, bool) {
-	open, err := openCoordinatorHandoffBeads(cfg.readBeads())
+var coordinatorHandoffLookup = func(cfg Config) (Task, bool) {
+	open, err := openCoordinatorHandoffTasks(cfg.readTasks())
 	if err != nil || len(open) == 0 {
-		return Bead{}, false
+		return Task{}, false
 	}
 	return open[0], true
 }
 
 // withCoordinatorHandoff is a new coordinator's first prompt: first unchanged,
-// or, while a handoff bead is open, first behind an instruction to read it.
+// or, while a handoff task is open, first behind an instruction to read it.
 func withCoordinatorHandoff(cfg Config, first string) string {
 	b, ok := coordinatorHandoffLookup(cfg)
 	if !ok || b.ID == "" {
@@ -269,7 +269,7 @@ func withCoordinatorHandoff(cfg Config, first string) string {
 }
 
 func coordinatorHandoffPrompt(id, first string) string {
-	return fmt.Sprintf("A coordinator handoff is open. Before answering anything, read bead %[1]s (`quartermaster show %[1]s`; the full record is `quartermaster coordinator --handoff-show`): it holds what the previous coordinator left open. Then: %[2]s Include the handoff items still open, and close %[1]s once each is answered, moved to its own bead, or dropped.", id, first)
+	return fmt.Sprintf("A coordinator handoff is open. Before answering anything, read task %[1]s (`quartermaster show %[1]s`; the full record is `quartermaster coordinator --handoff-show`): it holds what the previous coordinator left open. Then: %[2]s Include the handoff items still open, and close %[1]s once each is answered, moved to its own task, or dropped.", id, first)
 }
 
 func coordinatorHandoffPath() string { return filepath.Join(handoffsDir(), coordinatorHandoffFile) }
@@ -335,7 +335,7 @@ func saveCoordinatorHandoff(rec CoordinatorHandoff) (string, error) {
 // observeForHandoff gathers Part A's raw state the way `quartermaster context`
 // does. A source that fails becomes a warning in the handoff, never a failed
 // handoff.
-func observeForHandoff(cfg Config, h Herdr, bd Beads, now time.Time) handoffObservation {
+func observeForHandoff(cfg Config, h Herdr, bd Tasks, now time.Time) handoffObservation {
 	var obs handoffObservation
 	warn := func(what string, err error) {
 		obs.Warnings = append(obs.Warnings, what+": "+err.Error())
@@ -345,7 +345,7 @@ func observeForHandoff(cfg Config, h Herdr, bd Beads, now time.Time) handoffObse
 	if runningPID() != 0 {
 		st.LastGH = now
 	}
-	t := Ticker{cfg: cfg, herdr: h, beads: bd, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0)}
+	t := Ticker{cfg: cfg, herdr: h, tasks: bd, gh: GH{repo: cfg.Repo}, log: log.New(io.Discard, "", 0)}
 	threads, all, agents, _, _, _, _, err := t.gatherAll(&st, now)
 	if err != nil {
 		warn("threads", err)
@@ -358,9 +358,9 @@ func observeForHandoff(cfg Config, h Herdr, bd Beads, now time.Time) handoffObse
 	}
 	if len(cfg.Schedules) > 0 {
 		senv := ScheduleEnv{
-			nonClosed: func() ([]Bead, error) {
+			nonClosed: func() ([]Task, error) {
 				if all == nil {
-					return nil, errors.New("beads unavailable")
+					return nil, errors.New("tasks unavailable")
 				}
 				return all, nil
 			},
@@ -372,9 +372,9 @@ func observeForHandoff(cfg Config, h Herdr, bd Beads, now time.Time) handoffObse
 			obs.Schedules = rows
 		}
 	}
-	active := make([]Bead, 0, len(threads))
+	active := make([]Task, 0, len(threads))
 	for _, th := range threads {
-		active = append(active, th.Bead)
+		active = append(active, th.Task)
 	}
 	heads := map[string]string{}
 	for id, pr := range st.PRs {
@@ -390,10 +390,10 @@ func observeForHandoff(cfg Config, h Herdr, bd Beads, now time.Time) handoffObse
 	return obs
 }
 
-// leftoverWorktrees lists the local linked worktrees of closed beads across
-// every configured repo. Closed beads are only read when a linked worktree
+// leftoverWorktrees lists the local linked worktrees of closed tasks across
+// every configured repo. Closed tasks are only read when a linked worktree
 // could belong to one.
-func leftoverWorktrees(cfg Config, h Herdr, bd Beads, active []Bead, heads map[string]string) ([]HandoffWorktree, error) {
+func leftoverWorktrees(cfg Config, h Herdr, bd Tasks, active []Task, heads map[string]string) ([]HandoffWorktree, error) {
 	type repoTrees struct {
 		repo string
 		wts  []Worktree
@@ -425,33 +425,33 @@ func leftoverWorktrees(cfg Config, h Herdr, bd Beads, active []Bead, heads map[s
 	}
 	var out []HandoffWorktree
 	for _, f := range found {
-		out = append(out, closedBeadWorktrees(cfg.BranchPrefix, f.repo, f.wts, closed, active, heads)...)
+		out = append(out, closedTaskWorktrees(cfg.BranchPrefix, f.repo, f.wts, closed, active, heads)...)
 	}
 	return out, errors.Join(errs...)
 }
 
-// closedBeadWorktrees picks linked worktrees on a closed bead's branch that no
-// active bead claims. The main checkout is never one.
-func closedBeadWorktrees(prefix, repo string, wts []Worktree, closed, active []Bead, heads map[string]string) []HandoffWorktree {
+// closedTaskWorktrees picks linked worktrees on a closed task's branch that no
+// active task claims. The main checkout is never one.
+func closedTaskWorktrees(prefix, repo string, wts []Worktree, closed, active []Task, heads map[string]string) []HandoffWorktree {
 	var out []HandoffWorktree
 	for _, w := range wts {
 		if !w.Linked || w.Branch == "" || filepath.Clean(w.Path) == filepath.Clean(repo) || rpcReservedPath(w.Path) {
 			continue
 		}
-		b, ok := beadForBranch(prefix, w.Branch, closed)
-		if !ok || activeBeadFor(prefix, w.Branch, active, heads) != "" {
+		b, ok := taskForBranch(prefix, w.Branch, closed)
+		if !ok || activeTaskFor(prefix, w.Branch, active, heads) != "" {
 			continue
 		}
-		out = append(out, HandoffWorktree{Repo: repo, Path: w.Path, Branch: w.Branch, Bead: b.ID})
+		out = append(out, HandoffWorktree{Repo: repo, Path: w.Path, Branch: w.Branch, Task: b.ID})
 	}
 	return out
 }
 
 // buildCoordinatorHandoffState turns the observation into Part A. Handoff
-// beads (those in skip, and any active one labelled coordinator-handoff) are
+// tasks (those in skip, and any active one labelled coordinator-handoff) are
 // left out, with their inbox items.
 func buildCoordinatorHandoffState(obs handoffObservation, skip map[string]bool) CoordinatorHandoffState {
-	skip = handoffBeadIDs(obs.Threads, skip)
+	skip = handoffTaskIDs(obs.Threads, skip)
 	s := CoordinatorHandoffState{
 		NeedsMe:   []HandoffNeedsMe{},
 		Inbox:     []HandoffInboxItem{},
@@ -461,12 +461,12 @@ func buildCoordinatorHandoffState(obs handoffObservation, skip map[string]bool) 
 		Worktrees: []HandoffWorktree{},
 	}
 	for _, t := range obs.Threads {
-		b := t.Bead
+		b := t.Task
 		if skip[b.ID] {
 			continue
 		}
 		if b.Status == StatusNeedsMe {
-			s.NeedsMe = append(s.NeedsMe, HandoffNeedsMe{Bead: b.ID, Title: b.Title, Question: handoffQuestion(b.Notes)})
+			s.NeedsMe = append(s.NeedsMe, HandoffNeedsMe{Task: b.ID, Title: b.Title, Question: handoffQuestion(b.Notes)})
 		}
 		if pr, ok := handoffPR(t); ok {
 			s.PRs = append(s.PRs, pr)
@@ -476,40 +476,40 @@ func buildCoordinatorHandoffState(obs handoffObservation, skip map[string]bool) 
 		}
 	}
 	for _, it := range obs.Inbox {
-		if skip[it.Bead] {
+		if skip[it.Task] {
 			continue
 		}
-		s.Inbox = append(s.Inbox, HandoffInboxItem{Bead: it.Bead, Kind: string(it.Kind), Summary: it.Summary, At: it.At, File: it.File})
+		s.Inbox = append(s.Inbox, HandoffInboxItem{Task: it.Task, Kind: string(it.Kind), Summary: it.Summary, At: it.At, File: it.File})
 	}
 	for _, r := range obs.Schedules {
-		if !r.Enabled || r.ActiveBead == "" || skip[r.ActiveBead] {
+		if !r.Enabled || r.ActiveTask == "" || skip[r.ActiveTask] {
 			continue
 		}
-		s.Schedules = append(s.Schedules, HandoffSchedule{Name: r.Name, Cadence: r.Cadence, NextDueAt: r.NextDueAt, ActiveBead: r.ActiveBead, ActiveStatus: r.ActiveStatus})
+		s.Schedules = append(s.Schedules, HandoffSchedule{Name: r.Name, Cadence: r.Cadence, NextDueAt: r.NextDueAt, ActiveTask: r.ActiveTask, ActiveStatus: r.ActiveStatus})
 	}
 	for _, w := range obs.Worktrees {
-		if !skip[w.Bead] {
+		if !skip[w.Task] {
 			s.Worktrees = append(s.Worktrees, w)
 		}
 	}
 	return s
 }
 
-// handoffBeadIDs is skip plus every thread labelled coordinator-handoff.
-func handoffBeadIDs(threads []Thread, skip map[string]bool) map[string]bool {
+// handoffTaskIDs is skip plus every thread labelled coordinator-handoff.
+func handoffTaskIDs(threads []Thread, skip map[string]bool) map[string]bool {
 	out := maps.Clone(skip)
 	if out == nil {
 		out = map[string]bool{}
 	}
 	for _, t := range threads {
-		if t.Bead.HasLabel(labelCoordinatorHandoff) {
-			out[t.Bead.ID] = true
+		if t.Task.HasLabel(labelCoordinatorHandoff) {
+			out[t.Task.ID] = true
 		}
 	}
 	return out
 }
 
-// handoffQuestion is a needs_me bead's current question on one line: the
+// handoffQuestion is a needs_me task's current question on one line: the
 // QUESTION: line of a structured block, else its first line.
 func handoffQuestion(notes string) string {
 	q := activeQuestionText(notes)
@@ -551,14 +551,14 @@ func handoffPR(t Thread) (HandoffPR, bool) {
 	default:
 		return HandoffPR{}, false
 	}
-	return HandoffPR{Bead: t.Bead.ID, Number: pr.Number, Title: pr.Title, URL: pr.URL, Status: status}, true
+	return HandoffPR{Task: t.Task.ID, Number: pr.Number, Title: pr.Title, URL: pr.URL, Status: status}, true
 }
 
 func handoffWorker(t Thread) HandoffWorker {
 	a := t.Agent
 	return HandoffWorker{
-		Bead:      t.Bead.ID,
-		Title:     t.Bead.Title,
+		Task:      t.Task.ID,
+		Title:     t.Task.Title,
 		Agent:     a.Name,
 		Kind:      a.Kind,
 		Status:    a.Status,
@@ -623,7 +623,7 @@ func renderSection(s *strings.Builder, title string, lines []string, numbered bo
 	}
 }
 
-// renderCoordinatorHandoff is the handoff bead's description: Part A, Part B
+// renderCoordinatorHandoff is the handoff task's description: Part A, Part B
 // verbatim, then the acceptance criteria.
 func renderCoordinatorHandoff(rec CoordinatorHandoff, recordPath string) string {
 	var s strings.Builder
@@ -641,25 +641,25 @@ func renderCoordinatorHandoff(rec CoordinatorHandoff, recordPath string) string 
 	if recordPath != "" {
 		fmt.Fprintf(&s, "Record: %s (`quartermaster coordinator --handoff-show`)\n", recordPath)
 	}
-	s.WriteString("\nThe next coordinator reads this bead before answering anything. Part A was gathered from live state when the handoff ran; recheck it with `quartermaster context`. Part B is what only the outgoing coordinator knew.\n")
+	s.WriteString("\nThe next coordinator reads this task before answering anything. Part A was gathered from live state when the handoff ran; recheck it with `quartermaster context`. Part B is what only the outgoing coordinator knew.\n")
 
 	s.WriteString("\n## Part A: live state\n")
 	st := rec.State
 	var lines []string
 	for _, n := range st.NeedsMe {
-		lines = append(lines, fmt.Sprintf("%s %s: %s", n.Bead, shortTitle(n.Title, 60), n.Question))
+		lines = append(lines, fmt.Sprintf("%s %s: %s", n.Task, shortTitle(n.Title, 60), n.Question))
 	}
 	renderSection(&s, "Waiting on the operator (needs_me)", lines, true)
 
 	lines = nil
 	for _, it := range st.Inbox {
-		lines = append(lines, fmt.Sprintf("%s %s, %s: %s", it.Bead, it.Kind, ago(it.At, rec.UpdatedAt), shortTitle(it.Summary, handoffLineLimit)))
+		lines = append(lines, fmt.Sprintf("%s %s, %s: %s", it.Task, it.Kind, ago(it.At, rec.UpdatedAt), shortTitle(it.Summary, handoffLineLimit)))
 	}
 	renderSection(&s, "Unhandled inbox items", lines, false)
 
 	lines = nil
 	for _, p := range st.PRs {
-		lines = append(lines, fmt.Sprintf("%s PR #%d %s: %s %s", p.Bead, p.Number, p.Status, shortTitle(p.Title, 80), p.URL))
+		lines = append(lines, fmt.Sprintf("%s PR #%d %s: %s %s", p.Task, p.Number, p.Status, shortTitle(p.Title, 80), p.URL))
 	}
 	renderSection(&s, "Open PRs reviewed or ready, not merged", lines, false)
 
@@ -669,7 +669,7 @@ func renderCoordinatorHandoff(rec CoordinatorHandoff, recordPath string) string 
 		if w.Host != "" && w.Host != localHost {
 			who += " on " + w.Host
 		}
-		lines = append(lines, fmt.Sprintf("%s (%s) %s: waiting on %s [%s]", w.Bead, who, shortTitle(w.Title, 60), w.WaitingOn, w.State))
+		lines = append(lines, fmt.Sprintf("%s (%s) %s: waiting on %s [%s]", w.Task, who, shortTitle(w.Title, 60), w.WaitingOn, w.State))
 	}
 	renderSection(&s, "Active workers", lines, false)
 
@@ -679,15 +679,15 @@ func renderCoordinatorHandoff(rec CoordinatorHandoff, recordPath string) string 
 		if sc.NextDueAt != nil {
 			next = "its run due " + sc.NextDueAt.Format(time.RFC3339)
 		}
-		lines = append(lines, fmt.Sprintf("%s (%s): %s is skipped while %s is %s", sc.Name, sc.Cadence, next, sc.ActiveBead, sc.ActiveStatus))
+		lines = append(lines, fmt.Sprintf("%s (%s): %s is skipped while %s is %s", sc.Name, sc.Cadence, next, sc.ActiveTask, sc.ActiveStatus))
 	}
-	renderSection(&s, "Schedules skipped by an active bead", lines, false)
+	renderSection(&s, "Schedules skipped by an active task", lines, false)
 
 	lines = nil
 	for _, w := range st.Worktrees {
-		lines = append(lines, fmt.Sprintf("%s (%s): %s is closed", w.Path, w.Branch, w.Bead))
+		lines = append(lines, fmt.Sprintf("%s (%s): %s is closed", w.Path, w.Branch, w.Task))
 	}
-	renderSection(&s, "Worktrees left behind by closed beads", lines, false)
+	renderSection(&s, "Worktrees left behind by closed tasks", lines, false)
 	if len(st.Worktrees) > 0 {
 		s.WriteString("\nReview them with `quartermaster sweep`.\n")
 	}
@@ -711,9 +711,9 @@ func renderCoordinatorHandoff(rec CoordinatorHandoff, recordPath string) string 
 	}
 
 	s.WriteString("\n## Acceptance\n\n")
-	s.WriteString("- Each item under \"Waiting on the operator\" and in Part B is answered, moved to its own bead, or dropped, with a note on this bead saying which.\n")
-	s.WriteString("- Each inbox item, PR and worker above is checked against `quartermaster context` and handled, still in flight, or moved to its own bead.\n")
-	s.WriteString("- Each worktree left behind by a closed bead is swept with `quartermaster sweep` or kept with a note saying why.\n")
+	s.WriteString("- Each item under \"Waiting on the operator\" and in Part B is answered, moved to its own task, or dropped, with a note on this task saying which.\n")
+	s.WriteString("- Each inbox item, PR and worker above is checked against `quartermaster context` and handled, still in flight, or moved to its own task.\n")
+	s.WriteString("- Each worktree left behind by a closed task is swept with `quartermaster sweep` or kept with a note saying why.\n")
 	return s.String()
 }
 
@@ -743,7 +743,7 @@ func readHandoffNotes(path string, stdin io.Reader) (string, error) {
 		return "", err
 	}
 	if len(data) > handoffMaxNotes {
-		return "", fmt.Errorf("%w: notes are over %d KiB; move long items to their own beads", errCoordinatorHandoff, handoffMaxNotes>>10)
+		return "", fmt.Errorf("%w: notes are over %d KiB; move long items to their own tasks", errCoordinatorHandoff, handoffMaxNotes>>10)
 	}
 	if !utf8.Valid(data) || strings.ContainsRune(string(data), 0) {
 		return "", fmt.Errorf("%w: notes must be UTF-8 text", errCoordinatorHandoff)
@@ -751,9 +751,9 @@ func readHandoffNotes(path string, stdin io.Reader) (string, error) {
 	return string(data), nil
 }
 
-// recordCoordinatorHandoff writes the handoff bead and record. It creates the
-// bead only when no coordinator-handoff bead is open; otherwise it updates the
-// newest open one, so repeated handoffs never pile up beads.
+// recordCoordinatorHandoff writes the handoff task and record. It creates the
+// task only when no coordinator-handoff task is open; otherwise it updates the
+// newest open one, so repeated handoffs never pile up tasks.
 func recordCoordinatorHandoff(cfg Config, env coordinatorHandoffEnv, notes, reason string) (CoordinatorHandoffResult, error) {
 	unlock, err := lockCoordinatorHandoff()
 	if err != nil {
@@ -763,7 +763,7 @@ func recordCoordinatorHandoff(cfg Config, env coordinatorHandoffEnv, notes, reas
 	now := env.clock()
 	open, err := env.open()
 	if err != nil {
-		return CoordinatorHandoffResult{}, fmt.Errorf("%w: look for an open handoff bead: %v", errCoordinatorHandoff, err)
+		return CoordinatorHandoffResult{}, fmt.Errorf("%w: look for an open handoff task: %v", errCoordinatorHandoff, err)
 	}
 	skip := map[string]bool{}
 	for _, b := range open {
@@ -793,7 +793,7 @@ func recordCoordinatorHandoff(cfg Config, env coordinatorHandoffEnv, notes, reas
 		for _, b := range open[1:] {
 			others = append(others, b.ID)
 		}
-		rec.Warnings = append(rec.Warnings, "more than one coordinator-handoff bead is open; updated "+open[0].ID+", also open: "+strings.Join(others, ", "))
+		rec.Warnings = append(rec.Warnings, "more than one coordinator-handoff task is open; updated "+open[0].ID+", also open: "+strings.Join(others, ", "))
 	}
 	prev, hasPrev, err := loadCoordinatorHandoff()
 	if err != nil {
@@ -801,8 +801,8 @@ func recordCoordinatorHandoff(cfg Config, env coordinatorHandoffEnv, notes, reas
 	}
 	created := len(open) == 0
 	if !created {
-		rec.Bead = open[0].ID
-		if hasPrev && prev.Bead == rec.Bead {
+		rec.Task = open[0].ID
+		if hasPrev && prev.Task == rec.Task {
 			rec.Revision = prev.Revision + 1
 			rec.CreatedAt = prev.CreatedAt
 			rec.History = append(append([]CoordinatorHandoffRevision(nil), prev.History...),
@@ -815,7 +815,7 @@ func recordCoordinatorHandoff(cfg Config, env coordinatorHandoffEnv, notes, reas
 	path := coordinatorHandoffPath()
 	desc := renderCoordinatorHandoff(rec, path)
 	if created {
-		b, err := env.create(BeadCreateOpts{
+		b, err := env.create(TaskCreateOpts{
 			Title:       rec.Title,
 			Type:        "task",
 			Priority:    1,
@@ -823,27 +823,27 @@ func recordCoordinatorHandoff(cfg Config, env coordinatorHandoffEnv, notes, reas
 			Labels:      []string{labelCoordinatorHandoff},
 		})
 		if err != nil {
-			return CoordinatorHandoffResult{}, fmt.Errorf("%w: create the handoff bead: %v", errCoordinatorHandoff, err)
+			return CoordinatorHandoffResult{}, fmt.Errorf("%w: create the handoff task: %v", errCoordinatorHandoff, err)
 		}
-		rec.Bead = b.ID
-	} else if err := env.update(rec.Bead, rec.Title, desc); err != nil {
-		return CoordinatorHandoffResult{}, fmt.Errorf("%w: update %s: %v", errCoordinatorHandoff, rec.Bead, err)
+		rec.Task = b.ID
+	} else if err := env.update(rec.Task, rec.Title, desc); err != nil {
+		return CoordinatorHandoffResult{}, fmt.Errorf("%w: update %s: %v", errCoordinatorHandoff, rec.Task, err)
 	}
 	if created || open[0].Status != StatusNeedsMe {
-		if err := env.setStatus(rec.Bead, StatusNeedsMe); err != nil {
-			return CoordinatorHandoffResult{}, fmt.Errorf("%w: set %s to needs_me: %v", errCoordinatorHandoff, rec.Bead, err)
+		if err := env.setStatus(rec.Task, StatusNeedsMe); err != nil {
+			return CoordinatorHandoffResult{}, fmt.Errorf("%w: set %s to needs_me: %v", errCoordinatorHandoff, rec.Task, err)
 		}
 	}
-	note := fmt.Sprintf("Coordinator handoff revision %d recorded: exit the old coordinator (%s in its pane), then run `quartermaster coordinator`; the new session reads this bead first. Record: %s",
+	note := fmt.Sprintf("Coordinator handoff revision %d recorded: exit the old coordinator (%s in its pane), then run `quartermaster coordinator`; the new session reads this task first. Record: %s",
 		rec.Revision, rec.NextCommands[0], path)
-	if err := env.note(rec.Bead, note); err != nil {
-		rec.Warnings = append(rec.Warnings, "note on "+rec.Bead+" failed: "+err.Error())
+	if err := env.note(rec.Task, note); err != nil {
+		rec.Warnings = append(rec.Warnings, "note on "+rec.Task+" failed: "+err.Error())
 	}
 	if _, err := saveCoordinatorHandoff(rec); err != nil {
 		return CoordinatorHandoffResult{}, fmt.Errorf("%w: write %s: %v", errCoordinatorHandoff, path, err)
 	}
 	return CoordinatorHandoffResult{
-		Bead:         rec.Bead,
+		Task:         rec.Task,
 		Created:      created,
 		Revision:     rec.Revision,
 		RecordPath:   path,
@@ -893,7 +893,7 @@ func coordinatorHandoffCmd(cfg Config, env coordinatorHandoffEnv, o coordinatorH
 	if strings.TrimSpace(res.Handoff.Notes) != "" {
 		partB = fmt.Sprintf("%d line(s) of notes", strings.Count(strings.TrimRight(res.Handoff.Notes, "\n"), "\n")+1)
 	}
-	fmt.Fprintf(out, "Coordinator handoff recorded in %s (%s, revision %d).\n", res.Bead, verb, res.Revision)
+	fmt.Fprintf(out, "Coordinator handoff recorded in %s (%s, revision %d).\n", res.Task, verb, res.Revision)
 	fmt.Fprintf(out, "Record: %s\n", res.RecordPath)
 	fmt.Fprintf(out, "Part A: %d waiting on the operator, %d inbox, %d PRs, %d workers, %d schedules skipped, %d leftover worktrees. Part B: %s.\n",
 		len(st.NeedsMe), len(st.Inbox), len(st.PRs), len(st.Workers), len(st.Schedules), len(st.Worktrees), partB)
@@ -903,7 +903,7 @@ func coordinatorHandoffCmd(cfg Config, env coordinatorHandoffEnv, o coordinatorH
 	fmt.Fprintf(out, "\nNext, as the operator (quartermaster never stops or types into the running coordinator):\n")
 	fmt.Fprintf(out, "  1. Exit the old coordinator: %s in its pane\n", res.NextCommands[0])
 	fmt.Fprintf(out, "  2. Start the next one:       %s\n", res.NextCommands[1])
-	fmt.Fprintf(out, "     Its first prompt tells it to read %s before answering anything.\n", res.Bead)
+	fmt.Fprintf(out, "     Its first prompt tells it to read %s before answering anything.\n", res.Task)
 	return nil
 }
 
@@ -919,7 +919,7 @@ func showCoordinatorHandoff(asJSON bool, out io.Writer) error {
 	if asJSON {
 		return writePrettyJSON(out, rec)
 	}
-	fmt.Fprintf(out, "%s: %s\n\n", rec.Bead, rec.Title)
+	fmt.Fprintf(out, "%s: %s\n\n", rec.Task, rec.Title)
 	fmt.Fprint(out, renderCoordinatorHandoff(rec, coordinatorHandoffPath()))
 	if len(rec.History) > 0 {
 		fmt.Fprintf(out, "\n%d earlier revision(s) in the record (--json).\n", len(rec.History))

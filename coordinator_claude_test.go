@@ -357,9 +357,9 @@ func TestReviveClaudeLayer2(t *testing.T) {
 func TestClaudeLayer2Wake(t *testing.T) {
 	base := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	events := []InboxItem{
-		{Event: Event{At: base.Add(-time.Hour), Bead: "old-1", Kind: "ci_failed", Summary: "already told"}},
-		{Event: Event{At: base.Add(time.Minute), Bead: "new-1", Kind: "ci_failed", Summary: "first"}, File: "/inbox/1.json"},
-		{Event: Event{At: base.Add(2 * time.Minute), Bead: "new-2", Kind: "pr_merged", Summary: "second"}},
+		{Event: Event{At: base.Add(-time.Hour), Task: "old-1", Kind: "ci_failed", Summary: "already told"}},
+		{Event: Event{At: base.Add(time.Minute), Task: "new-1", Kind: "ci_failed", Summary: "first"}, File: "/inbox/1.json"},
+		{Event: Event{At: base.Add(2 * time.Minute), Task: "new-2", Kind: "pr_merged", Summary: "second"}},
 		{Event: Event{At: base.Add(3 * time.Minute), Kind: EventCoordinatorExecDown, Summary: "not a wake"}},
 	}
 	wake := claudeLayer2Wake(events, base, base.Add(5*time.Minute))
@@ -439,7 +439,7 @@ func TestTickerNudgeClaudeLayer2ListsItems(t *testing.T) {
 	cfg.Nudge = true
 	cfg.IdleSeconds = 10
 	for i, s := range []string{"first merged", "second merged"} {
-		if err := writeEvent(Event{Bead: "task-" + string(rune('a'+i)), Kind: EventMerged, Summary: s, At: now.Add(time.Duration(i-2) * time.Minute)}); err != nil {
+		if err := writeEvent(Event{Task: "task-" + string(rune('a'+i)), Kind: EventMerged, Summary: s, At: now.Add(time.Duration(i-2) * time.Minute)}); err != nil {
 			t.Fatal(err)
 		}
 	}

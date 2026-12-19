@@ -367,9 +367,9 @@ func (c Config) effectiveRoles() []EffectiveRole {
 	return out
 }
 
-// beadRole returns the single role:<name> label on b, "" if none is present,
+// taskRole returns the single role:<name> label on b, "" if none is present,
 // or an error if b carries an empty or multiple distinct role:* labels.
-func beadRole(b Bead) (string, error) {
+func taskRole(b Task) (string, error) {
 	var found []string
 	for _, l := range b.Labels {
 		name, ok := strings.CutPrefix(l, roleLabel)
@@ -392,12 +392,12 @@ func beadRole(b Bead) (string, error) {
 	return "", nil
 }
 
-// resolveRoleForBead resolves a bead's role with precedence:
-// explicit (--role flag) > role:<name> bead label > "implementer".
-// Fails closed if the bead carries multiple role:* labels or if the selected
+// resolveRoleForTask resolves a task's role with precedence:
+// explicit (--role flag) > role:<name> task label > "implementer".
+// Fails closed if the task carries multiple role:* labels or if the selected
 // role is invalid/unknown.
-func (c Config) resolveRoleForBead(b Bead, explicit string) (EffectiveRole, error) {
-	labelRole, err := beadRole(b)
+func (c Config) resolveRoleForTask(b Task, explicit string) (EffectiveRole, error) {
+	labelRole, err := taskRole(b)
 	if err != nil {
 		return EffectiveRole{}, err
 	}
@@ -415,10 +415,10 @@ func (c Config) resolveRoleForBead(b Bead, explicit string) (EffectiveRole, erro
 	return eff, nil
 }
 
-// setRoleLabel persists role:<name> on the bead for non-default roles and
+// setRoleLabel persists role:<name> on the task for non-default roles and
 // removes any conflicting role:* labels. For the default implementer role,
 // existing role:* labels are removed and no role:implementer label is added.
-func setRoleLabel(bd Beads, b Bead, name string) error {
+func setRoleLabel(bd Tasks, b Task, name string) error {
 	for _, l := range b.Labels {
 		r, ok := strings.CutPrefix(l, roleLabel)
 		if !ok {
@@ -436,10 +436,10 @@ func setRoleLabel(bd Beads, b Bead, name string) error {
 	return bd.SetLabel(b.ID, roleLabel+name, true)
 }
 
-// roleTag renders a concise role tag for context output when a bead carries a
-// non-default role label; returns "" for default implementer beads.
-func roleTag(cfg Config, b Bead) string {
-	role, err := cfg.resolveRoleForBead(b, "")
+// roleTag renders a concise role tag for context output when a task carries a
+// non-default role label; returns "" for default implementer tasks.
+func roleTag(cfg Config, b Task) string {
+	role, err := cfg.resolveRoleForTask(b, "")
 	if err != nil || role.Name == roleImplementer {
 		return ""
 	}
@@ -458,7 +458,7 @@ func validateRolloutTarget(target string) error {
 // rolloutTarget returns the single rollout-target:<target> label on b, "" if
 // none is present, or an error if b carries an empty, invalid, or multiple
 // distinct rollout-target:* labels.
-func rolloutTarget(b Bead) (string, error) {
+func rolloutTarget(b Task) (string, error) {
 	var found []string
 	for _, l := range b.Labels {
 		target, ok := strings.CutPrefix(l, rolloutTargetLabel)
@@ -486,7 +486,7 @@ func rolloutTarget(b Bead) (string, error) {
 
 // setRolloutTargetLabel persists rollout-target:<target> on b, removing any
 // conflicting rollout-target:* labels. Empty target removes existing labels.
-func setRolloutTargetLabel(bd Beads, b Bead, target string) error {
+func setRolloutTargetLabel(bd Tasks, b Task, target string) error {
 	if target != "" {
 		if err := validateRolloutTarget(target); err != nil {
 			return err
@@ -509,9 +509,9 @@ func setRolloutTargetLabel(bd Beads, b Bead, target string) error {
 	return bd.SetLabel(b.ID, rolloutTargetLabel+target, true)
 }
 
-// rolloutTargetTag renders a concise target tag for context output when a bead
+// rolloutTargetTag renders a concise target tag for context output when a task
 // carries a valid rollout-target:<target> label.
-func rolloutTargetTag(b Bead) string {
+func rolloutTargetTag(b Task) string {
 	target, err := rolloutTarget(b)
 	if err != nil || target == "" {
 		return ""
@@ -521,20 +521,20 @@ func rolloutTargetTag(b Bead) string {
 
 // unknownRoles surfaces invalid or duplicate role:* or rollout-target:* labels
 // as context warnings.
-func unknownRoles(cfg Config, threads []Thread, beadLists ...[]Bead) []string {
-	beads := make([]Bead, 0, len(threads))
+func unknownRoles(cfg Config, threads []Thread, taskLists ...[]Task) []string {
+	tasks := make([]Task, 0, len(threads))
 	for _, t := range threads {
-		beads = append(beads, t.Bead)
+		tasks = append(tasks, t.Task)
 	}
-	for _, l := range beadLists {
-		beads = append(beads, l...)
+	for _, l := range taskLists {
+		tasks = append(tasks, l...)
 	}
 	seenRole := map[string]bool{}
 	seenTarget := map[string]bool{}
 	var out []string
-	for _, b := range beads {
+	for _, b := range tasks {
 		if !seenRole[b.ID] {
-			if _, err := cfg.resolveRoleForBead(b, ""); err != nil {
+			if _, err := cfg.resolveRoleForTask(b, ""); err != nil {
 				seenRole[b.ID] = true
 				out = append(out, err.Error()+".")
 			}
@@ -731,24 +731,24 @@ func mergePiExcludeTools(args []string, extra []string) []string {
 }
 
 // rolesStateDir is the parent directory for isolated worktree = false role
-// working directories (<state>/roles/<bead>).
+// working directories (<state>/roles/<task>).
 func rolesStateDir() string { return filepath.Join(stateDir(), "roles") }
 
-// roleDir returns the validated isolated working directory path for bead id.
+// roleDir returns the validated isolated working directory path for task id.
 func roleDir(id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) || strings.ContainsRune(id, 0) {
-		return "", fmt.Errorf("invalid bead id %q for role directory", id)
+		return "", fmt.Errorf("invalid task id %q for role directory", id)
 	}
 	base := filepath.Clean(rolesStateDir())
 	dir := filepath.Join(base, id)
 	if filepath.Dir(dir) != base {
-		return "", fmt.Errorf("invalid bead id %q for role directory", id)
+		return "", fmt.Errorf("invalid task id %q for role directory", id)
 	}
 	return dir, nil
 }
 
-// ensureRoleDir creates <state>/roles/<bead> with private mode 0700.
+// ensureRoleDir creates <state>/roles/<task> with private mode 0700.
 func ensureRoleDir(id string) (string, error) {
 	dir, err := roleDir(id)
 	if err != nil {
@@ -770,7 +770,7 @@ func ensureRoleDir(id string) (string, error) {
 	return dir, nil
 }
 
-// hasRoleDir reports whether <state>/roles/<bead> exists as a real directory.
+// hasRoleDir reports whether <state>/roles/<task> exists as a real directory.
 func hasRoleDir(id string) (string, bool) {
 	dir, err := roleDir(id)
 	if err != nil {
@@ -783,7 +783,7 @@ func hasRoleDir(id string) (string, bool) {
 	return dir, true
 }
 
-// removeRoleDir removes <state>/roles/<bead> if present. Returns existed=false
+// removeRoleDir removes <state>/roles/<task> if present. Returns existed=false
 // when the directory was already absent.
 func removeRoleDir(id string) (string, bool, error) {
 	dir, err := roleDir(id)
@@ -833,11 +833,11 @@ func loadRoleInstructions(role EffectiveRole) (string, error) {
 // briefForRole builds the initial worker prompt for role. For the default
 // implementer role with worktree=true and no role-specific instructions, it
 // returns the exact existing brief() output for full backward compatibility.
-func briefForRole(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
+func briefForRole(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string) string {
 	return briefForRoleWithForge(b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, true)
 }
 
-func briefForRoleWithForge(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func briefForRoleWithForge(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	briefKind := role.Brief
 	switch briefKind {
 	case roleReviewer:
@@ -853,7 +853,7 @@ func briefForRoleWithForge(b Bead, role EffectiveRole, branch, workdir, repoRef,
 	}
 }
 
-func implementerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func implementerBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	var out string
 	if role.Worktree {
 		out = briefWithForge(b, branch, workdir, linear, globalInstructions, useGitHub)
@@ -883,7 +883,7 @@ type roleBriefData struct {
 
 // roleBrief renders the role's brief template (prompts/briefs/<kind>.md) and
 // appends the standing and role instructions.
-func roleBrief(kind, label, closeExample string, b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func roleBrief(kind, label, closeExample string, b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	target, _ := rolloutTarget(b)
 	if kind != roleRollout {
 		target = ""
@@ -920,19 +920,19 @@ func appendRoleInstructions(base, roleName, roleInstructions string) string {
 	return base + fmt.Sprintf("\nRole instructions (%s):\n%s\n", roleName, strings.TrimSpace(roleInstructions))
 }
 
-func reviewerBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func reviewerBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	return roleBrief(roleReviewer, "reviewer", "<head SHA reviewed, verdict, and evidence>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 }
 
-func investigatorBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func investigatorBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	return roleBrief(roleInvestigator, "investigator", "<root cause or findings summary and evidence>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 }
 
-func rolloutBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func rolloutBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	return roleBrief(roleRollout, "rollout", "<what rolled out and how live health and acceptance criteria were verified>", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 }
 
-func autoresearchBrief(b Bead, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
+func autoresearchBrief(b Task, role EffectiveRole, branch, workdir, repoRef, linear, globalInstructions, roleInstructions string, useGitHub bool) string {
 	return roleBrief(roleAutoresearch, "autoresearch", "", b, role, branch, workdir, repoRef, linear, globalInstructions, roleInstructions, useGitHub)
 }
 

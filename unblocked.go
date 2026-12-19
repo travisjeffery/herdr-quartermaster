@@ -10,16 +10,16 @@ import (
 	"time"
 )
 
-// Automatic blocker-cleared wakeup for waiting beads and workers.
+// Automatic blocker-cleared wakeup for waiting tasks and workers.
 //
-// Across ticks, the ticker tracks two blocker sources for every non-closed bead:
-//   - "blocks" bead dependencies (`bd dep`) that were last seen non-closed;
-//   - upstream/waiting PR URLs explicitly referenced in a bead's notes or
+// Across ticks, the ticker tracks two blocker sources for every non-closed task:
+//   - "blocks" task dependencies (`bd dep`) that were last seen non-closed;
+//   - upstream/waiting PR URLs explicitly referenced in a task's notes or
 //     attached `gh-pr` watches that were last seen non-MERGED.
 //
-// When a tracked blocking bead transitions to closed or a referenced PR
+// When a tracked blocking task transitions to closed or a referenced PR
 // transitions to MERGED, the ticker emits a deduplicated `unblocked` event.
-// If the unblocked bead has a live idle worker (at rest, not `needs_me`, not
+// If the unblocked task has a live idle worker (at rest, not `needs_me`, not
 // held/headless/parked/relaunching) and its autonomy level reaches Class 3,
 // the ticker wakes the worker once with the exact cleared blocker evidence and
 // records an `AUTO: [ticker ...]` note; otherwise it surfaces `unblocked` to
@@ -43,21 +43,21 @@ type BlockerState struct {
 	// Initialized distinguishes a fresh or pre-upgrade state (baseline only,
 	// no transitions emitted) from a steady-state ticker.
 	Initialized bool `json:"initialized,omitempty"`
-	// LiveBeads are non-closed bead IDs seen on the previous pass, allowing
-	// transitions to be detected even when a dependent bead was added right
+	// LiveTasks are non-closed task IDs seen on the previous pass, allowing
+	// transitions to be detected even when a dependent task was added right
 	// before its blocker closed between ticks.
-	LiveBeads []string `json:"live_beads,omitempty"`
+	LiveTasks []string `json:"live_beads,omitempty"` // compat: phase B (#434)
 	// OpenPRs are non-MERGED PR URLs seen on the previous pass across tracked
 	// PR listings and references.
 	OpenPRs []string `json:"open_prs,omitempty"`
-	// Beads maps each non-closed bead ID to its tracked blockers and cleared
+	// Tasks maps each non-closed task ID to its tracked blockers and cleared
 	// dedupe marks.
-	Beads map[string]BeadBlockerState `json:"beads,omitempty"`
+	Tasks map[string]TaskBlockerState `json:"beads,omitempty"` // compat: phase B (#434)
 }
 
-// BeadBlockerState holds one bead's currently tracked blockers and already
+// TaskBlockerState holds one task's currently tracked blockers and already
 // handled cleared blockers.
-type BeadBlockerState struct {
+type TaskBlockerState struct {
 	LiveDeps        []string               `json:"live_deps,omitempty"`
 	OpenPRs         []string               `json:"open_prs,omitempty"`
 	Cleared         map[string]BlockerMark `json:"cleared,omitempty"`
@@ -66,12 +66,12 @@ type BeadBlockerState struct {
 }
 
 // DeferredBlocker persists a cleared dependency or PR blocker that was held
-// back while the bead waited on a shared lock:<name> label.
+// back while the task waited on a shared lock:<name> label.
 type DeferredBlocker struct {
 	Kind        clearedBlockerKind `json:"kind"`
 	Key         string             `json:"key"`
-	BeadID      string             `json:"bead_id,omitempty"`
-	BeadTitle   string             `json:"bead_title,omitempty"`
+	TaskID      string             `json:"bead_id,omitempty"`    // compat: phase B (#434)
+	TaskTitle   string             `json:"bead_title,omitempty"` // compat: phase B (#434)
 	UpstreamPRs []string           `json:"upstream_prs,omitempty"`
 	PR          *PR                `json:"pr,omitempty"`
 }
@@ -94,8 +94,8 @@ const (
 type clearedBlocker struct {
 	Kind        clearedBlockerKind
 	Key         string // "dep:<id>", "pr:<url>", or "lock:<name>"
-	BeadID      string
-	BeadTitle   string
+	TaskID      string
+	TaskTitle   string
 	LockName    string
 	UpstreamPRs []string
 	PR          PR
@@ -113,7 +113,7 @@ func ghPRURL(repo string, num int) string {
 }
 
 var (
-	// ownPRLineRE matches a line declaring a bead's own delivery PR ("PR: <url>").
+	// ownPRLineRE matches a line declaring a task's own delivery PR ("PR: <url>").
 	ownPRLineRE = regexp.MustCompile(`(?i)^(?:[-*]\s+)?PR:\s*(https://github\.com/[\w.-]+/[\w.-]+/pull/\d+)`)
 	// blockerBeforePRRE matches blocker/upstream phrasing before a PR URL on a note line.
 	blockerBeforePRRE = regexp.MustCompile(`(?i)(?:\b(?:block(?:ed|er|ing|s)?\s+(?:on|by)|wait(?:ing|s)?\s+(?:on|for)|upstream(?:\s+pr)?|depends?\s+on|dependency|stacked\s+on|base\s+pr|parent\s+pr|waiting\s+pr|referenced\s+pr|prereq(?:uisite)?(?:\s+pr)?|unblocked\s+(?:by|when|after)|blocker)\b|\b(?:after|until|once|requires?)(?:\s+pr)?(?:\s*[:(\[])?$)`)
@@ -134,7 +134,7 @@ func isBlockerWakeAutoLine(line string) bool {
 	return strings.HasPrefix(line, "AUTO:") && strings.Contains(line, "after blocker cleared:")
 }
 
-// ownDeclaredPRURLs returns PR URLs explicitly declared as the bead's own PR
+// ownDeclaredPRURLs returns PR URLs explicitly declared as the task's own PR
 // via a leading "PR: <url>" line.
 func ownDeclaredPRURLs(notes string) map[string]bool {
 	out := map[string]bool{}
@@ -147,7 +147,7 @@ func ownDeclaredPRURLs(notes string) map[string]bool {
 	return out
 }
 
-// deliveryNotedPRs returns noted PR URLs that may represent the bead's own
+// deliveryNotedPRs returns noted PR URLs that may represent the task's own
 // delivery PR, excluding URLs that appear only on explicit blocker/upstream
 // lines or blocker-wakeup AUTO notes.
 func deliveryNotedPRs(notes string) []string {
@@ -182,13 +182,13 @@ func deliveryNotedPRs(notes string) []string {
 
 // referencedPRURLs collects upstream/waiting PR URLs explicitly referenced in
 // b's notes or attached gh-pr watches, excluding b's own delivery PRs.
-func referencedPRURLs(b Bead, watches []Watch, branchPrefix string, otherOwned map[string]bool, prevOpen []string, prs map[string]PR) []string {
+func referencedPRURLs(b Task, watches []Watch, branchPrefix string, otherOwned map[string]bool, prevOpen []string, prs map[string]PR) []string {
 	own := ownDeclaredPRURLs(b.Notes)
 	isOwn := func(u string) bool {
 		if own[u] {
 			return true
 		}
-		if pr, ok := prs[u]; ok && pr.Head != "" && onBeadBranch(branchPrefix, pr.Head, b) {
+		if pr, ok := prs[u]; ok && pr.Head != "" && onTaskBranch(branchPrefix, pr.Head, b) {
 			return true
 		}
 		return false
@@ -206,7 +206,7 @@ func referencedPRURLs(b Bead, watches []Watch, branchPrefix string, otherOwned m
 
 	// 1. Attached gh-pr watches (active or already triggered).
 	for _, w := range watches {
-		if w.Bead != b.ID || w.Kind != WatchKindGHPR || w.Params.GHPR == nil {
+		if w.Task != b.ID || w.Kind != WatchKindGHPR || w.Params.GHPR == nil {
 			continue
 		}
 		if w.Status != WatchStatusActive && w.Status != WatchStatusTriggered {
@@ -215,7 +215,7 @@ func referencedPRURLs(b Bead, watches []Watch, branchPrefix string, otherOwned m
 		add(ghPRURL(w.Params.GHPR.Repo, w.Params.GHPR.PR))
 	}
 
-	// 2. Non-bookkeeping note lines referencing upstream/waiting/other-bead PRs.
+	// 2. Non-bookkeeping note lines referencing upstream/waiting/other-task PRs.
 	prevOpenSet := make(map[string]bool, len(prevOpen))
 	for _, u := range prevOpen {
 		prevOpenSet[u] = true
@@ -236,9 +236,9 @@ func referencedPRURLs(b Bead, watches []Watch, branchPrefix string, otherOwned m
 	return out
 }
 
-// otherOwnedPRs builds, for each PR URL, the set of bead IDs that own it via a
-// leading "PR:" note or a matching bead branch.
-func prOwnersByURL(all []Bead, branchPrefix string, prs map[string]PR) map[string]map[string]bool {
+// otherOwnedPRs builds, for each PR URL, the set of task IDs that own it via a
+// leading "PR:" note or a matching task branch.
+func prOwnersByURL(all []Task, branchPrefix string, prs map[string]PR) map[string]map[string]bool {
 	owners := map[string]map[string]bool{}
 	mark := func(u, id string) {
 		if u == "" || id == "" {
@@ -258,14 +258,14 @@ func prOwnersByURL(all []Bead, branchPrefix string, prs map[string]PR) map[strin
 		if pr.Head == "" {
 			continue
 		}
-		if ob, ok := beadForBranch(branchPrefix, pr.Head, all); ok {
+		if ob, ok := taskForBranch(branchPrefix, pr.Head, all); ok {
 			mark(u, ob.ID)
 		}
 	}
 	return owners
 }
 
-func ownedByAnotherBead(owners map[string]map[string]bool, selfID string) map[string]bool {
+func ownedByAnotherTask(owners map[string]map[string]bool, selfID string) map[string]bool {
 	out := map[string]bool{}
 	for u, ids := range owners {
 		for id := range ids {
@@ -321,10 +321,10 @@ func mergePRMap(dst, src map[string]PR) {
 func formatClearedBlocker(c clearedBlocker) string {
 	switch c.Kind {
 	case clearedBlockerDep:
-		if c.BeadTitle != "" {
-			return fmt.Sprintf("blocking bead %s (%s) closed", c.BeadID, shortTitle(c.BeadTitle, 60))
+		if c.TaskTitle != "" {
+			return fmt.Sprintf("blocking task %s (%s) closed", c.TaskID, shortTitle(c.TaskTitle, 60))
 		}
-		return fmt.Sprintf("blocking bead %s closed", c.BeadID)
+		return fmt.Sprintf("blocking task %s closed", c.TaskID)
 	case clearedBlockerPR:
 		sha := c.PR.mergedSHA()
 		var meta []string
@@ -345,8 +345,8 @@ func formatClearedBlocker(c clearedBlocker) string {
 		}
 		return "referenced PR merged"
 	case clearedBlockerLock:
-		if c.BeadID != "" {
-			return fmt.Sprintf("resource lock %s%s released by %s", resourceLockLabel, c.LockName, c.BeadID)
+		if c.TaskID != "" {
+			return fmt.Sprintf("resource lock %s%s released by %s", resourceLockLabel, c.LockName, c.TaskID)
 		}
 		return fmt.Sprintf("resource lock %s%s released", resourceLockLabel, c.LockName)
 	default:
@@ -362,21 +362,21 @@ func formatClearedBlockers(cs []clearedBlocker) string {
 	return strings.Join(parts, "; ")
 }
 
-func blockerWakePrompt(b Bead, cleared []clearedBlocker, remainingDeps []string) string {
+func blockerWakePrompt(b Task, cleared []clearedBlocker, remainingDeps []string) string {
 	desc := formatClearedBlockers(cleared)
 	msg := fmt.Sprintf("%s Blocker cleared for %s: %s.", blockerWakeHeaderPrefix, b.ID, desc)
 	if len(remainingDeps) > 0 {
 		msg += fmt.Sprintf(" Remaining blocking dependencies: %s.", strings.Join(remainingDeps, ", "))
 	}
 	if b.Status == StatusBlocked {
-		msg += fmt.Sprintf(" Inspect the bead (`quartermaster task show %s`), update its status if ready, and continue your work.", b.ID)
+		msg += fmt.Sprintf(" Inspect the task (`quartermaster task show %s`), update its status if ready, and continue your work.", b.ID)
 	} else {
-		msg += fmt.Sprintf(" Inspect the bead (`quartermaster task show %s`) and continue your work.", b.ID)
+		msg += fmt.Sprintf(" Inspect the task (`quartermaster task show %s`) and continue your work.", b.ID)
 	}
 	return msg
 }
 
-func blockerInboxSummary(b Bead, cleared []clearedBlocker, remainingDeps []string, action, skipReason string) string {
+func blockerInboxSummary(b Task, cleared []clearedBlocker, remainingDeps []string, action, skipReason string) string {
 	desc := formatClearedBlockers(cleared)
 	s := fmt.Sprintf("%s unblocked (%s)", b.ID, desc)
 	if len(remainingDeps) > 0 {
@@ -429,15 +429,15 @@ func blockerDedupeKey(cs []clearedBlocker) string {
 // blockerWakeEnv injects external dependencies for blocker-cleared wakeup so
 // unit tests run deterministically without live bd, gh, or herdr calls.
 type blockerWakeEnv struct {
-	show            func(id string) (Bead, error)
+	show            func(id string) (Task, error)
 	note            func(id, text string) error
 	lookupPRs       func(urls []string) (map[string]PR, error)
 	watches         func() ([]Watch, error)
-	agentFor        func(b Bead) (*Agent, error)
-	wake            func(b Bead, a Agent, text string) error
-	enforce         func(b Bead, action, by string) (string, error)
-	enforceRollout  func(b Bead, target, by string) (string, int, error)
-	dispatchRollout func(b Bead, target string) (string, error)
+	agentFor        func(b Task) (*Agent, error)
+	wake            func(b Task, a Agent, text string) error
+	enforce         func(b Task, action, by string) (string, error)
+	enforceRollout  func(b Task, target, by string) (string, int, error)
+	dispatchRollout func(b Task, target string) (string, error)
 	event           func(Event) error
 	journal         func(journalRecord) error
 	liveAsk         func(a *Agent) bool
@@ -449,38 +449,38 @@ type blockerWakeEnv struct {
 
 func (t Ticker) liveBlockerWakeEnv() blockerWakeEnv {
 	return blockerWakeEnv{
-		show:      t.beads.Show,
-		note:      t.beads.Note,
+		show:      t.tasks.Show,
+		note:      t.tasks.Note,
 		lookupPRs: t.gh.Lookup,
 		watches:   loadWatches,
-		agentFor: func(b Bead) (*Agent, error) {
-			host := beadHost(b)
+		agentFor: func(b Task) (*Agent, error) {
+			host := taskHost(b)
 			if host == "" {
 				host = localHost
 			}
 			return agentOn(t.cfg, t.herdr)(host, agentName(b.ID))
 		},
-		wake: func(b Bead, a Agent, text string) error {
-			host := beadHost(b)
+		wake: func(b Task, a Agent, text string) error {
+			host := taskHost(b)
 			if host == "" || host == localHost {
 				_, err := promptPiAgent(t.herdr, a, text)
 				return err
 			}
-			_, err := tellCmd(t.cfg, t.herdr, func(id string) (Bead, error) {
+			_, err := tellCmd(t.cfg, t.herdr, func(id string) (Task, error) {
 				if id == b.ID {
 					return b, nil
 				}
-				return t.beads.Show(id)
+				return t.tasks.Show(id)
 			}, b.ID, text)
 			return err
 		},
-		enforce: func(b Bead, action, by string) (string, error) {
+		enforce: func(b Task, action, by string) (string, error) {
 			return t.cfg.enforce(b, action, by)
 		},
-		enforceRollout: func(b Bead, target, by string) (string, int, error) {
+		enforceRollout: func(b Task, target, by string) (string, int, error) {
 			return t.cfg.enforceRolloutDispatch(b, target, by)
 		},
-		dispatchRollout: func(b Bead, _ string) (string, error) {
+		dispatchRollout: func(b Task, _ string) (string, error) {
 			// Autonomy dial and budget were already enforced at the target's
 			// rollout class immediately prior via enforceRollout.
 			return dispatch(t.cfg, t.herdr, b.ID, DispatchOpts{Role: roleRollout, By: t.cfg.operatorName()})
@@ -503,7 +503,7 @@ func (t Ticker) liveBlockerWakeEnv() blockerWakeEnv {
 
 func (t Ticker) checkBlockers(
 	st *TickerState,
-	all []Bead,
+	all []Task,
 	threads []Thread,
 	agents map[string]Agent,
 	agentsComplete bool,
@@ -536,10 +536,10 @@ func (t Ticker) checkBlockers(
 			watchMergedPRs[u] = true
 		}
 		if o.WakeResult == "woken" {
-			if watchWokenPRs[o.Watch.Bead] == nil {
-				watchWokenPRs[o.Watch.Bead] = map[string]bool{}
+			if watchWokenPRs[o.Watch.Task] == nil {
+				watchWokenPRs[o.Watch.Task] = map[string]bool{}
 			}
-			watchWokenPRs[o.Watch.Bead][u] = true
+			watchWokenPRs[o.Watch.Task][u] = true
 		}
 	}
 	for _, line := range blockerWakeupPass(
@@ -558,7 +558,7 @@ func blockerWakeupPass(
 	cfg Config,
 	env blockerWakeEnv,
 	st *TickerState,
-	all []Bead,
+	all []Task,
 	threads []Thread,
 	agents map[string]Agent,
 	agentsComplete bool,
@@ -573,13 +573,13 @@ func blockerWakeupPass(
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	if st.Blockers.Beads == nil {
-		st.Blockers.Beads = map[string]BeadBlockerState{}
+	if st.Blockers.Tasks == nil {
+		st.Blockers.Tasks = map[string]TaskBlockerState{}
 	}
 
-	nonClosed := make(map[string]Bead, len(all))
+	nonClosed := make(map[string]Task, len(all))
 	liveIDs := make([]string, 0, len(all))
-	var activeHolders []Bead
+	var activeHolders []Task
 	for _, b := range all {
 		if b.Status == StatusClosed {
 			continue
@@ -594,7 +594,7 @@ func blockerWakeupPass(
 
 	threadByID := make(map[string]Thread, len(threads))
 	for _, th := range threads {
-		threadByID[th.Bead.ID] = th
+		threadByID[th.Task.ID] = th
 	}
 
 	// Build merged view of all PRs already known on this pass.
@@ -625,26 +625,26 @@ func blockerWakeupPass(
 			allWatches = ws
 		}
 	}
-	watchesByBead := map[string][]Watch{}
+	watchesByTask := map[string][]Watch{}
 	for _, w := range allWatches {
 		if w.Kind == WatchKindGHPR && (w.Status == WatchStatusActive || w.Status == WatchStatusTriggered) {
-			watchesByBead[w.Bead] = append(watchesByBead[w.Bead], w)
+			watchesByTask[w.Task] = append(watchesByTask[w.Task], w)
 		}
 	}
 
 	owners := prOwnersByURL(all, cfg.BranchPrefix, prs)
 
-	// Collect referenced PR URLs per non-closed bead and batch-lookup any URLs
+	// Collect referenced PR URLs per non-closed task and batch-lookup any URLs
 	// that are missing or need refresh on a GH tick (or just triggered a watch).
-	refsByBead := make(map[string][]string, len(nonClosed))
+	refsByTask := make(map[string][]string, len(nonClosed))
 	var wantLookup []string
 	wantSeen := map[string]bool{}
 	for _, id := range liveIDs {
 		b := nonClosed[id]
-		prev := st.Blockers.Beads[id]
-		otherOwned := ownedByAnotherBead(owners, id)
-		refs := referencedPRURLs(b, watchesByBead[id], cfg.BranchPrefix, otherOwned, prev.OpenPRs, prs)
-		refsByBead[id] = refs
+		prev := st.Blockers.Tasks[id]
+		otherOwned := ownedByAnotherTask(owners, id)
+		refs := referencedPRURLs(b, watchesByTask[id], cfg.BranchPrefix, otherOwned, prev.OpenPRs, prs)
+		refsByTask[id] = refs
 		for _, u := range refs {
 			if wantSeen[u] {
 				continue
@@ -679,20 +679,20 @@ func blockerWakeupPass(
 				}
 			}
 			// Recompute owners and refs if newly discovered PR head branches
-			// clarify bead ownership.
+			// clarify task ownership.
 			owners = prOwnersByURL(all, cfg.BranchPrefix, prs)
 			for _, id := range liveIDs {
 				b := nonClosed[id]
-				prev := st.Blockers.Beads[id]
-				otherOwned := ownedByAnotherBead(owners, id)
-				refsByBead[id] = referencedPRURLs(b, watchesByBead[id], cfg.BranchPrefix, otherOwned, prev.OpenPRs, prs)
+				prev := st.Blockers.Tasks[id]
+				otherOwned := ownedByAnotherTask(owners, id)
+				refsByTask[id] = referencedPRURLs(b, watchesByTask[id], cfg.BranchPrefix, otherOwned, prev.OpenPRs, prs)
 			}
 		}
 	}
 
 	// Build global sets from previous tick for between-tick race detection.
-	prevGlobalLive := make(map[string]bool, len(st.Blockers.LiveBeads))
-	for _, id := range st.Blockers.LiveBeads {
+	prevGlobalLive := make(map[string]bool, len(st.Blockers.LiveTasks))
+	for _, id := range st.Blockers.LiveTasks {
 		prevGlobalLive[id] = true
 	}
 	prevGlobalOpenPRs := make(map[string]bool, len(st.Blockers.OpenPRs))
@@ -702,7 +702,7 @@ func blockerWakeupPass(
 
 	// First pass / pre-upgrade state: baseline only, never emit events.
 	if !st.Blockers.Initialized {
-		nextBeads := make(map[string]BeadBlockerState, len(nonClosed))
+		nextTasks := make(map[string]TaskBlockerState, len(nonClosed))
 		globalOpenSet := map[string]bool{}
 		for u, pr := range prs {
 			if pr.State != "" && pr.State != "MERGED" {
@@ -721,7 +721,7 @@ func blockerWakeupPass(
 			}
 			slices.Sort(liveDeps)
 			var openPRs []string
-			for _, u := range refsByBead[id] {
+			for _, u := range refsByTask[id] {
 				if pr, ok := prs[u]; ok && pr.State != "" && pr.State != "MERGED" {
 					openPRs = append(openPRs, u)
 					globalOpenSet[u] = true
@@ -733,37 +733,37 @@ func blockerWakeupPass(
 				heldLocks = nil
 			}
 			if len(liveDeps) > 0 || len(openPRs) > 0 || len(heldLocks) > 0 {
-				nextBeads[id] = BeadBlockerState{LiveDeps: liveDeps, OpenPRs: openPRs, HeldLocks: heldLocks}
+				nextTasks[id] = TaskBlockerState{LiveDeps: liveDeps, OpenPRs: openPRs, HeldLocks: heldLocks}
 			}
 		}
 		st.Blockers = BlockerState{
 			Initialized: true,
-			LiveBeads:   liveIDs,
+			LiveTasks:   liveIDs,
 			OpenPRs:     sortedKeys(globalOpenSet),
-			Beads:       nextBeads,
+			Tasks:       nextTasks,
 		}
 		return nil
 	}
 
-	// Cache bd show calls for disappearing dependency beads across this pass.
-	depShowCache := map[string]Bead{}
+	// Cache bd show calls for disappearing dependency tasks across this pass.
+	depShowCache := map[string]Task{}
 	depShowErr := map[string]error{}
-	showDep := func(id string) (Bead, error) {
+	showDep := func(id string) (Task, error) {
 		if b, ok := depShowCache[id]; ok {
 			return b, nil
 		}
 		if err, ok := depShowErr[id]; ok {
-			return Bead{}, err
+			return Task{}, err
 		}
 		if env.show == nil {
 			err := fmt.Errorf("show unavailable for %s", id)
 			depShowErr[id] = err
-			return Bead{}, err
+			return Task{}, err
 		}
 		b, err := env.show(id)
 		if err != nil {
 			depShowErr[id] = err
-			return Bead{}, err
+			return Task{}, err
 		}
 		depShowCache[id] = b
 		return b, nil
@@ -776,12 +776,12 @@ func blockerWakeupPass(
 		}
 	}
 
-	nextBeads := make(map[string]BeadBlockerState, len(nonClosed))
+	nextTasks := make(map[string]TaskBlockerState, len(nonClosed))
 	var lines []string
 
 	for _, id := range liveIDs {
 		b := nonClosed[id]
-		prev := st.Blockers.Beads[id]
+		prev := st.Blockers.Tasks[id]
 		clearedMarks := map[string]BlockerMark{}
 		for k, m := range prev.Cleared {
 			clearedMarks[k] = m
@@ -821,22 +821,22 @@ func blockerWakeupPass(
 			if !prevLiveDeps[depID] && !prevGlobalLive[depID] {
 				continue
 			}
-			depBead, err := showDep(depID)
+			depTask, err := showDep(depID)
 			if err != nil {
 				// Transient bd error: keep tracking so the next tick retries.
 				logf("blocker wakeup: show dependency %s for %s: %v", depID, id, err)
 				nextLiveDeps = append(nextLiveDeps, depID)
 				continue
 			}
-			if depBead.Status == StatusClosed {
+			if depTask.Status == StatusClosed {
 				newlyCleared = append(newlyCleared, clearedBlocker{
 					Kind:        clearedBlockerDep,
 					Key:         key,
-					BeadID:      depID,
-					BeadTitle:   depBead.Title,
-					UpstreamPRs: deliveryNotedPRs(depBead.Notes),
+					TaskID:      depID,
+					TaskTitle:   depTask.Title,
+					UpstreamPRs: deliveryNotedPRs(depTask.Notes),
 				})
-			} else if depBead.Status != "" && depBead.Status != "deferred" {
+			} else if depTask.Status != "" && depTask.Status != "deferred" {
 				// Still active/open despite list skew: retain for retry.
 				nextLiveDeps = append(nextLiveDeps, depID)
 			}
@@ -845,7 +845,7 @@ func blockerWakeupPass(
 		slices.Sort(remainingDeps)
 
 		var nextOpenPRs []string
-		for _, u := range refsByBead[id] {
+		for _, u := range refsByTask[id] {
 			key := prBlockerKey(u)
 			if _, alreadyCleared := clearedMarks[key]; alreadyCleared {
 				continue
@@ -880,15 +880,15 @@ func blockerWakeupPass(
 		slices.Sort(nextOpenPRs)
 
 		// Shared-resource mutex labels (lock:<name>): skip locked open/blocked
-		// beads cleanly without erroring or emitting duplicate spam, deferring
-		// any cleared blockers until the holding bead closes or removes the
+		// tasks cleanly without erroring or emitting duplicate spam, deferring
+		// any cleared blockers until the holding task closes or removes the
 		// lock:<name> label.
 		curHeldLocks, lockConflicts, lockErr := heldResourceLocksFor(b, activeHolders)
 		if lockErr != nil {
 			// Malformed lock:* label on b itself: fail closed cleanly.
 			nextDeferred := mergeDeferredBlockers(prev.DeferredCleared, newlyCleared)
 			if len(nextLiveDeps) > 0 || len(nextOpenPRs) > 0 || len(clearedMarks) > 0 || len(nextDeferred) > 0 {
-				nextBeads[id] = BeadBlockerState{
+				nextTasks[id] = TaskBlockerState{
 					LiveDeps:        nextLiveDeps,
 					OpenPRs:         nextOpenPRs,
 					Cleared:         clearedMarks,
@@ -905,7 +905,7 @@ func blockerWakeupPass(
 			if len(newlyCleared) > 0 || !maps.Equal(prev.HeldLocks, curHeldLocks) {
 				lines = append(lines, fmt.Sprintf("%s skipped while locked (%s)", id, formatResourceLockConflicts(lockConflicts)))
 			}
-			nextBeads[id] = BeadBlockerState{
+			nextTasks[id] = TaskBlockerState{
 				LiveDeps:        nextLiveDeps,
 				OpenPRs:         nextOpenPRs,
 				Cleared:         clearedMarks,
@@ -931,7 +931,7 @@ func blockerWakeupPass(
 					Kind:     clearedBlockerLock,
 					Key:      key,
 					LockName: lockName,
-					BeadID:   prev.HeldLocks[lockName],
+					TaskID:   prev.HeldLocks[lockName],
 				})
 			}
 		}
@@ -968,8 +968,8 @@ func blockerWakeupPass(
 				for _, c := range newlyCleared {
 					switch c.Kind {
 					case clearedBlockerDep:
-						if !slices.Contains(nextLiveDeps, c.BeadID) {
-							nextLiveDeps = append(nextLiveDeps, c.BeadID)
+						if !slices.Contains(nextLiveDeps, c.TaskID) {
+							nextLiveDeps = append(nextLiveDeps, c.TaskID)
 						}
 					case clearedBlockerPR:
 						if !slices.Contains(nextOpenPRs, c.PR.URL) {
@@ -980,7 +980,7 @@ func blockerWakeupPass(
 						if nextHeldLocks == nil {
 							nextHeldLocks = map[string]string{}
 						}
-						nextHeldLocks[c.LockName] = c.BeadID
+						nextHeldLocks[c.LockName] = c.TaskID
 					}
 				}
 				slices.Sort(nextLiveDeps)
@@ -998,7 +998,7 @@ func blockerWakeupPass(
 		}
 
 		if len(nextLiveDeps) > 0 || len(nextOpenPRs) > 0 || len(clearedMarks) > 0 || len(nextHeldLocks) > 0 || len(nextDeferred) > 0 {
-			nextBeads[id] = BeadBlockerState{
+			nextTasks[id] = TaskBlockerState{
 				LiveDeps:        nextLiveDeps,
 				OpenPRs:         nextOpenPRs,
 				Cleared:         clearedMarks,
@@ -1010,14 +1010,14 @@ func blockerWakeupPass(
 
 	st.Blockers = BlockerState{
 		Initialized: true,
-		LiveBeads:   liveIDs,
+		LiveTasks:   liveIDs,
 		OpenPRs:     sortedKeys(globalOpenSet),
-		Beads:       nextBeads,
+		Tasks:       nextTasks,
 	}
 	return lines
 }
 
-// handleClearedBlockers evaluates wakeup eligibility for bead b's newly cleared
+// handleClearedBlockers evaluates wakeup eligibility for task b's newly cleared
 // blockers, wakes an eligible idle non-needs_me worker at L3+, and records the
 // deduplicated unblocked event, note, and journal entry. Returns action="" only
 // when no wake occurred and the inbox event write failed (allowing retry).
@@ -1025,7 +1025,7 @@ func handleClearedBlockers(
 	cfg Config,
 	env blockerWakeEnv,
 	st *TickerState,
-	b Bead,
+	b Task,
 	th Thread,
 	agents map[string]Agent,
 	agentsComplete bool,
@@ -1034,7 +1034,7 @@ func handleClearedBlockers(
 	cleared []clearedBlocker,
 	remainingDeps []string,
 	hasRemainingOpenPRs bool,
-	activeHolders []Bead,
+	activeHolders []Task,
 	now time.Time,
 ) (action, detail, line string) {
 	id := b.ID
@@ -1048,26 +1048,26 @@ func handleClearedBlockers(
 		summary := blockerInboxSummary(b, cleared, remainingDeps, blockerActionWoken, "worker already woken by gh-pr watch")
 		if env.event != nil {
 			if err := env.event(Event{
-				Bead:    id,
+				Task:    id,
 				Kind:    EventUnblocked,
 				Summary: summary,
 				At:      now,
-				Clears:  &InboxCondition{Kind: "bead_closed", Bead: id, Key: dedupeKey},
+				Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: dedupeKey},
 			}); err != nil {
 				return "", "", fmt.Sprintf("%s: write unblocked event: %v", id, err)
 			}
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Bead: id, Class: classHousekeeping, Action: blockerActionWoken, Pass: true, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: classHousekeeping, Action: blockerActionWoken, Pass: true, Text: summary})
 		}
 		return blockerActionWoken, "woken by gh-pr watch", summary
 	}
 
-	// First-class chained rollout auto-dispatch: when an open role:rollout bead
+	// First-class chained rollout auto-dispatch: when an open role:rollout task
 	// with rollout-target:<target> clears its final blocker, auto-dispatch it
 	// if within the target's autonomy dial class (e.g. C5 configured dev at L5).
 	if b.Status == StatusOpen && len(remainingDeps) == 0 && !hasRemainingOpenPRs {
-		if target, ok, err := isChainedRolloutBead(cfg, b); err == nil && ok {
+		if target, ok, err := isChainedRolloutTask(cfg, b); err == nil && ok {
 			return handleUnblockedChainedRollout(
 				cfg, env, b, target, agents, agentsComplete, relaunch,
 				activeHolders, cleared, desc, dedupeKey, now,
@@ -1077,19 +1077,19 @@ func handleClearedBlockers(
 
 	agent, skipReason := checkBlockerWakeEligibility(env, st, b, th, agents, agentsComplete, promptedThisTick, relaunch)
 	if skipReason == "" && env.show != nil {
-		// Re-read live bead state right before enforcing and waking so a
+		// Re-read live task state right before enforcing and waking so a
 		// concurrent flip to needs_me or closed is never woken.
 		cur, err := env.show(id)
 		if err != nil {
-			skipReason = "re-read bead failed: " + err.Error()
+			skipReason = "re-read task failed: " + err.Error()
 		} else {
 			switch cur.Status {
 			case StatusNeedsMe:
-				skipReason = "bead is needs_me"
+				skipReason = "task is needs_me"
 			case StatusClosed:
-				skipReason = "bead is closed"
+				skipReason = "task is closed"
 			case StatusOpen:
-				skipReason = "bead is open"
+				skipReason = "task is open"
 			default:
 				b = cur
 			}
@@ -1108,23 +1108,23 @@ func handleClearedBlockers(
 
 	if skipReason != "" {
 		summary := blockerInboxSummary(b, cleared, remainingDeps, blockerActionNotified, skipReason)
-		clearsKind := "bead_closed"
+		clearsKind := compatEventTaskClosed
 		if b.Status == StatusOpen && len(remainingDeps) == 0 {
 			clearsKind = "unblocked_dispatch"
 		}
 		if env.event != nil {
 			if err := env.event(Event{
-				Bead:    id,
+				Task:    id,
 				Kind:    EventUnblocked,
 				Summary: summary,
 				At:      now,
-				Clears:  &InboxCondition{Kind: clearsKind, Bead: id, Key: dedupeKey},
+				Clears:  &InboxCondition{Kind: clearsKind, Task: id, Key: dedupeKey},
 			}); err != nil {
 				return "", "", fmt.Sprintf("%s: write unblocked event: %v", id, err)
 			}
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Bead: id, Class: classHousekeeping, Action: blockerActionNotified, Pass: false, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: classHousekeeping, Action: blockerActionNotified, Pass: false, Text: summary})
 		}
 		return blockerActionNotified, skipReason, summary
 	}
@@ -1135,15 +1135,15 @@ func handleClearedBlockers(
 		summary := blockerInboxSummary(b, cleared, remainingDeps, blockerActionWakeFailed, err.Error())
 		if env.event != nil {
 			_ = env.event(Event{
-				Bead:    id,
+				Task:    id,
 				Kind:    EventUnblocked,
 				Summary: summary,
 				At:      now,
-				Clears:  &InboxCondition{Kind: "bead_closed", Bead: id, Key: dedupeKey},
+				Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: dedupeKey},
 			})
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Bead: id, Class: classHousekeeping, Action: blockerActionWakeFailed, Pass: false, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: classHousekeeping, Action: blockerActionWakeFailed, Pass: false, Text: summary})
 		}
 		return blockerActionWakeFailed, err.Error(), summary
 	}
@@ -1170,17 +1170,17 @@ func handleClearedBlockers(
 		st.Threads[id] = snap
 	}
 	if env.journal != nil {
-		_ = env.journal(journalRecord{At: now, Kind: journalAuto, Bead: id, Class: classHousekeeping, Action: "blocker_wake", Pass: true, Text: autoNote})
-		_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Bead: id, Class: classHousekeeping, Action: blockerActionWoken, Pass: true, Text: desc})
+		_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: classHousekeeping, Action: "blocker_wake", Pass: true, Text: autoNote})
+		_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: classHousekeeping, Action: blockerActionWoken, Pass: true, Text: desc})
 	}
 	summary := blockerInboxSummary(b, cleared, remainingDeps, blockerActionWoken, "")
 	if env.event != nil {
 		if err := env.event(Event{
-			Bead:    id,
+			Task:    id,
 			Kind:    EventUnblocked,
 			Summary: summary,
 			At:      now,
-			Clears:  &InboxCondition{Kind: "bead_closed", Bead: id, Key: dedupeKey},
+			Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: dedupeKey},
 		}); err != nil && env.logf != nil {
 			env.logf("blocker wakeup: write unblocked event %s: %v", id, err)
 		}
@@ -1203,7 +1203,7 @@ func allClearedWokenByWatch(cleared []clearedBlocker, watchWoken map[string]bool
 func checkBlockerWakeEligibility(
 	env blockerWakeEnv,
 	st *TickerState,
-	b Bead,
+	b Task,
 	th Thread,
 	agents map[string]Agent,
 	agentsComplete bool,
@@ -1212,17 +1212,17 @@ func checkBlockerWakeEligibility(
 	id := b.ID
 	switch b.Status {
 	case StatusNeedsMe:
-		return nil, "bead is needs_me"
+		return nil, "task is needs_me"
 	case StatusClosed:
-		return nil, "bead is closed"
+		return nil, "task is closed"
 	case StatusOpen:
-		return nil, "bead is open"
+		return nil, "task is open"
 	}
 	if env.held != nil && env.held(id) {
-		return nil, "bead is on hold"
+		return nil, "task is on hold"
 	}
 	if env.headless != nil && env.headless(id) {
-		return nil, "headless-owned bead"
+		return nil, "headless-owned task"
 	}
 	if relaunch[agentName(id)] || st.Threads[id].Relaunch {
 		return nil, "worker is scheduled for relaunch"
@@ -1232,7 +1232,7 @@ func checkBlockerWakeEligibility(
 	}
 
 	var a *Agent
-	host := beadHost(b)
+	host := taskHost(b)
 	if agents != nil && (host == "" || host == localHost) {
 		if found, ok := agents[agentName(id)]; ok {
 			cp := found
@@ -1255,7 +1255,7 @@ func checkBlockerWakeEligibility(
 	if a.Backend == rpcBackend && env.parked != nil && env.parked(id) {
 		return nil, "worker is parked"
 	}
-	if a.Status == "blocked" || th.Prompt != nil || (th.Bead.ID == id && classify(th) == GroupNeedsYou) {
+	if a.Status == "blocked" || th.Prompt != nil || (th.Task.ID == id && classify(th) == GroupNeedsYou) {
 		return nil, "worker is at an approval prompt or needs_you"
 	}
 	if !agentReady(a) {
@@ -1271,17 +1271,17 @@ func checkBlockerWakeEligibility(
 }
 
 // handleUnblockedChainedRollout evaluates and performs autonomy-dial-gated
-// auto-dispatch for an open role:rollout bead carrying rollout-target:<target>
+// auto-dispatch for an open role:rollout task carrying rollout-target:<target>
 // once all of its blockers have cleared.
 func handleUnblockedChainedRollout(
 	cfg Config,
 	env blockerWakeEnv,
-	b Bead,
+	b Task,
 	target string,
 	agents map[string]Agent,
 	agentsComplete bool,
 	relaunch map[string]bool,
-	activeHolders []Bead,
+	activeHolders []Task,
 	cleared []clearedBlocker,
 	desc, dedupeKey string,
 	now time.Time,
@@ -1292,9 +1292,9 @@ func handleUnblockedChainedRollout(
 
 	switch {
 	case env.held != nil && env.held(id):
-		skipReason = "bead is on hold"
+		skipReason = "task is on hold"
 	case env.headless != nil && env.headless(id):
-		skipReason = "headless-owned bead"
+		skipReason = "headless-owned task"
 	case relaunch[agentName(id)]:
 		skipReason = "worker is scheduled for relaunch"
 	case !agentsComplete:
@@ -1308,10 +1308,10 @@ func handleUnblockedChainedRollout(
 	if skipReason == "" && env.show != nil {
 		cur, err := env.show(id)
 		if err != nil {
-			skipReason = "re-read bead failed: " + err.Error()
+			skipReason = "re-read task failed: " + err.Error()
 		} else if cur.Status != StatusOpen {
-			skipReason = "bead is " + cur.Status
-		} else if t2, ok, rerr := isChainedRolloutBead(cfg, cur); rerr != nil || !ok || t2 != target {
+			skipReason = "task is " + cur.Status
+		} else if t2, ok, rerr := isChainedRolloutTask(cfg, cur); rerr != nil || !ok || t2 != target {
 			skipReason = "rollout target or role changed"
 		} else {
 			if _, conflicts, lerr := heldResourceLocksFor(cur, activeHolders); lerr != nil || len(conflicts) > 0 {
@@ -1338,7 +1338,7 @@ func handleUnblockedChainedRollout(
 				}
 			}
 		} else {
-			lvl, why := cfg.beadLevel(b, autonomyStopped())
+			lvl, why := cfg.taskLevel(b, autonomyStopped())
 			prefix, err := cfg.allow(b.ID, "ticker", fmt.Sprintf("chained rollout dispatch (%s)", target), targetCls, lvl, why)
 			if err != nil {
 				skipReason = err.Error()
@@ -1352,17 +1352,17 @@ func handleUnblockedChainedRollout(
 		summary := blockerInboxSummary(b, cleared, nil, blockerActionNotified, skipReason)
 		if env.event != nil {
 			if err := env.event(Event{
-				Bead:    id,
+				Task:    id,
 				Kind:    EventUnblocked,
 				Summary: summary,
 				At:      now,
-				Clears:  &InboxCondition{Kind: "unblocked_dispatch", Bead: id, Key: dedupeKey},
+				Clears:  &InboxCondition{Kind: "unblocked_dispatch", Task: id, Key: dedupeKey},
 			}); err != nil {
 				return "", "", fmt.Sprintf("%s: write unblocked event: %v", id, err)
 			}
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Bead: id, Class: cls, Action: blockerActionNotified, Pass: false, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: cls, Action: blockerActionNotified, Pass: false, Text: summary})
 		}
 		return blockerActionNotified, skipReason, summary
 	}
@@ -1387,15 +1387,15 @@ func handleUnblockedChainedRollout(
 		summary := blockerInboxSummary(b, cleared, nil, blockerActionDispatchFailed, err.Error())
 		if env.event != nil {
 			_ = env.event(Event{
-				Bead:    id,
+				Task:    id,
 				Kind:    EventUnblocked,
 				Summary: summary,
 				At:      now,
-				Clears:  &InboxCondition{Kind: "unblocked_dispatch", Bead: id, Key: dedupeKey},
+				Clears:  &InboxCondition{Kind: "unblocked_dispatch", Task: id, Key: dedupeKey},
 			})
 		}
 		if env.journal != nil {
-			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Bead: id, Class: cls, Action: blockerActionDispatchFailed, Pass: false, Text: summary})
+			_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: cls, Action: blockerActionDispatchFailed, Pass: false, Text: summary})
 		}
 		return blockerActionDispatchFailed, err.Error(), summary
 	}
@@ -1403,7 +1403,7 @@ func handleUnblockedChainedRollout(
 	if autoPrefix == "" {
 		autoPrefix = fmt.Sprintf("AUTO: [ticker L%d C%d]", cls, cls)
 	}
-	autoNote := fmt.Sprintf("%s auto-dispatched chained rollout bead %s for target %s after blocker cleared: %s", autoPrefix, id, target, desc)
+	autoNote := fmt.Sprintf("%s auto-dispatched chained rollout task %s for target %s after blocker cleared: %s", autoPrefix, id, target, desc)
 	if dispatchMsg != "" {
 		autoNote += " — " + shortTitle(dispatchMsg, 100)
 	}
@@ -1413,17 +1413,17 @@ func handleUnblockedChainedRollout(
 		}
 	}
 	if env.journal != nil {
-		_ = env.journal(journalRecord{At: now, Kind: journalAuto, Bead: id, Class: cls, Action: "rollout_dispatch", Pass: true, Text: autoNote})
-		_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Bead: id, Class: cls, Action: blockerActionDispatched, Pass: true, Text: desc})
+		_ = env.journal(journalRecord{At: now, Kind: journalAuto, Task: id, Class: cls, Action: "rollout_dispatch", Pass: true, Text: autoNote})
+		_ = env.journal(journalRecord{At: now, Kind: journalUnblocked, Task: id, Class: cls, Action: blockerActionDispatched, Pass: true, Text: desc})
 	}
 	summary := blockerInboxSummary(b, cleared, nil, blockerActionDispatched, "target "+target)
 	if env.event != nil {
 		if err := env.event(Event{
-			Bead:    id,
+			Task:    id,
 			Kind:    EventUnblocked,
 			Summary: summary,
 			At:      now,
-			Clears:  &InboxCondition{Kind: "bead_closed", Bead: id, Key: dedupeKey},
+			Clears:  &InboxCondition{Kind: compatEventTaskClosed, Task: id, Key: dedupeKey},
 		}); err != nil && env.logf != nil {
 			env.logf("blocker wakeup: write unblocked event %s: %v", id, err)
 		}
@@ -1432,9 +1432,9 @@ func handleUnblockedChainedRollout(
 }
 
 // heldResourceLocksFor returns any lock:<name> conflicts blocking an open or
-// blocked bead from being dispatched or woken while another in_progress bead
-// holds the same lock. Beads already in_progress already own their locks.
-func heldResourceLocksFor(b Bead, holders []Bead) (map[string]string, []ResourceLockConflict, error) {
+// blocked task from being dispatched or woken while another in_progress task
+// holds the same lock. Tasks already in_progress already own their locks.
+func heldResourceLocksFor(b Task, holders []Task) (map[string]string, []ResourceLockConflict, error) {
 	if b.Status != StatusOpen && b.Status != StatusBlocked {
 		return nil, nil, nil
 	}
@@ -1445,7 +1445,7 @@ func heldResourceLocksFor(b Bead, holders []Bead) (map[string]string, []Resource
 	held := make(map[string]string, len(conflicts))
 	for _, c := range conflicts {
 		if _, exists := held[c.Lock]; !exists {
-			held[c.Lock] = c.HolderBead
+			held[c.Lock] = c.HolderTask
 		}
 	}
 	return held, conflicts, nil
@@ -1474,8 +1474,8 @@ func mergeDeferredBlockers(prev []DeferredBlocker, newly []clearedBlocker) []Def
 		db := DeferredBlocker{
 			Kind:        c.Kind,
 			Key:         c.Key,
-			BeadID:      c.BeadID,
-			BeadTitle:   c.BeadTitle,
+			TaskID:      c.TaskID,
+			TaskTitle:   c.TaskTitle,
 			UpstreamPRs: slices.Clone(c.UpstreamPRs),
 		}
 		if c.Kind == clearedBlockerPR {
@@ -1509,8 +1509,8 @@ func deferredToCleared(defs []DeferredBlocker, clearedMarks map[string]BlockerMa
 		c := clearedBlocker{
 			Kind:        d.Kind,
 			Key:         d.Key,
-			BeadID:      d.BeadID,
-			BeadTitle:   d.BeadTitle,
+			TaskID:      d.TaskID,
+			TaskTitle:   d.TaskTitle,
 			UpstreamPRs: slices.Clone(d.UpstreamPRs),
 		}
 		if d.PR != nil {

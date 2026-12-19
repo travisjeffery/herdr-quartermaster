@@ -16,7 +16,7 @@ import (
 )
 
 type rpcWorkerFile struct {
-	Bead string   `json:"bead"`
+	Task string   `json:"bead"` // compat: phase B (#434)
 	Cwd  string   `json:"cwd"`
 	Args []string `json:"args"`
 }
@@ -25,7 +25,7 @@ type rpcStatusReply struct {
 	OK     bool   `json:"ok"`
 	Error  string `json:"error,omitempty"`
 	Status *struct {
-		Bead        string `json:"bead"`
+		Task        string `json:"bead"` // compat: phase B (#434)
 		Phase       string `json:"phase"`
 		PID         int    `json:"supervisor_pid"`
 		ChildPID    int    `json:"pi_pid"`
@@ -35,8 +35,8 @@ type rpcStatusReply struct {
 	} `json:"status,omitempty"`
 }
 
-func rpcBeadDir(env *sandboxEnv, bead string) string {
-	return filepath.Join(env.qmState, "rpc", bead)
+func rpcTaskDir(env *sandboxEnv, task string) string {
+	return filepath.Join(env.qmState, "rpc", task)
 }
 
 func runQMCommand(env *sandboxEnv, timeout time.Duration, args ...string) ([]byte, error) {
@@ -103,13 +103,13 @@ func opRPCInit(env *sandboxEnv, in stepInput) error {
 	if err := env.ensureLayout(); err != nil {
 		return err
 	}
-	bead := in.key
-	if bead == "" {
-		bead = "b-1"
+	task := in.key
+	if task == "" {
+		task = "b-1"
 	}
-	dir := rpcBeadDir(env, bead)
+	dir := rpcTaskDir(env, task)
 	repoDir := filepath.Join(env.stateDir, "repo")
-	for _, sub := range []string{dir, filepath.Join(env.stateDir, "work-"+bead), repoDir} {
+	for _, sub := range []string{dir, filepath.Join(env.stateDir, "work-"+task), repoDir} {
 		if err := os.MkdirAll(sub, 0o700); err != nil {
 			return err
 		}
@@ -119,8 +119,8 @@ func opRPCInit(env *sandboxEnv, in stepInput) error {
 		return err
 	}
 	w := rpcWorkerFile{
-		Bead: bead,
-		Cwd:  filepath.Join(env.stateDir, "work-"+bead),
+		Task: task,
+		Cwd:  filepath.Join(env.stateDir, "work-"+task),
 		Args: []string{"--mode", "rpc"},
 	}
 	raw, err := json.MarshalIndent(w, "", "  ")
@@ -138,7 +138,7 @@ func opRPCInit(env *sandboxEnv, in stepInput) error {
 	if st.Fixture == "" {
 		st.Fixture = "quartermaster-rpc"
 	}
-	st.RPCBead = bead
+	st.RPCTask = task
 	return env.saveState(st)
 }
 
@@ -150,15 +150,15 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.key
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.key
+	if task == "" {
+		task = st.RPCTask
 	}
-	if bead == "" {
-		bead = "b-1"
+	if task == "" {
+		task = "b-1"
 	}
 	// Auto-initialize worker.json if a shrink pass removed rpc_init.
-	workerPath := filepath.Join(rpcBeadDir(env, bead), "worker.json")
+	workerPath := filepath.Join(rpcTaskDir(env, task), "worker.json")
 	if _, statErr := os.Stat(workerPath); errors.Is(statErr, os.ErrNotExist) {
 		return nil // leave unexercised so deeprel shrink classifies cleanly as inconclusive
 	}
@@ -179,7 +179,7 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 		_ = os.Remove(closeStdinPath)
 	}
 
-	sockPath := filepath.Join(rpcBeadDir(env, bead), "control.sock")
+	sockPath := filepath.Join(rpcTaskDir(env, task), "control.sock")
 	hadStaleSock := false
 	if fi, serr := os.Stat(sockPath); serr == nil && fi.Mode()&os.ModeSocket != 0 {
 		if c, derr := net.DialTimeout("unix", sockPath, 100*time.Millisecond); derr != nil {
@@ -200,7 +200,7 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 	// Negative control for torn events.jsonl append regression in --mode buggy
 	// (reproduces the pre-fix behavior where O_APPEND fused onto an unterminated
 	// trailing JSON fragment).
-	eventsPath := filepath.Join(rpcBeadDir(env, bead), "events.jsonl")
+	eventsPath := filepath.Join(rpcTaskDir(env, task), "events.jsonl")
 	if in.mode == "buggy" {
 		if raw, rerr := os.ReadFile(eventsPath); rerr == nil && len(raw) > 0 && raw[len(raw)-1] != '\n' {
 			fused := append(raw, []byte(`{"_quartermaster":{"at":"2026-01-01T00:00:00Z"},"type":"response","command":"get_state","success":true}`+"\n")...)
@@ -209,7 +209,7 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 	}
 
 	if in.args["expect_fail"] == "1" {
-		out, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "serve", bead)
+		out, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "serve", task)
 		st.Exercised = true
 		if refused && !timedOut && isLeaseRefusalOutput(out) {
 			st.RPCLeaseBlockedCount++
@@ -228,13 +228,13 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 		return err
 	}
 	defer devNull.Close()
-	logFile, err := os.OpenFile(filepath.Join(env.logsDir, "rpc-serve-"+bead+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logFile, err := os.OpenFile(filepath.Join(env.logsDir, "rpc-serve-"+task+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
 	defer logFile.Close()
 
-	cmd := exec.Command(bin, "rpc", "serve", bead)
+	cmd := exec.Command(bin, "rpc", "serve", task)
 	cmd.Dir = env.stateDir
 	cmd.Env = env.scrubbedQuartermasterEnv()
 	cmd.Stdin = devNull
@@ -256,7 +256,7 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 		if !sameProcAlive(supPID, supStart) {
 			break
 		}
-		out, serr := runQMCommand(env, 2*time.Second, "rpc", "status", bead)
+		out, serr := runQMCommand(env, 2*time.Second, "rpc", "status", task)
 		if serr == nil {
 			var r rpcStatusReply
 			if json.Unmarshal(bytes.TrimSpace(out), &r) == nil && r.OK && r.Status != nil && r.Status.PID == supPID && r.Status.Phase != "disconnected" && r.Status.Phase != "starting" {
@@ -269,10 +269,10 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 	}
 
 	st.Exercised = true
-	st.trackProc("rpc-serve-"+bead, supPID)
+	st.trackProc("rpc-serve-"+task, supPID)
 	if !ready {
-		logBytes, _ := os.ReadFile(filepath.Join(env.logsDir, "rpc-serve-"+bead+".log"))
-		return fmt.Errorf("quartermaster rpc serve %s did not become ready (log: %s)", bead, strings.TrimSpace(string(logBytes)))
+		logBytes, _ := os.ReadFile(filepath.Join(env.logsDir, "rpc-serve-"+task+".log"))
+		return fmt.Errorf("quartermaster rpc serve %s did not become ready (log: %s)", task, strings.TrimSpace(string(logBytes)))
 	}
 
 	st.RPCSupervisorPID = liveReply.Status.PID
@@ -280,7 +280,7 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 	st.RPCChildPID = liveReply.Status.ChildPID
 	st.RPCChildStart = procStartTime(liveReply.Status.ChildPID)
 	st.RPCStartCount++
-	st.trackProc("rpc-pi-"+bead, liveReply.Status.ChildPID)
+	st.trackProc("rpc-pi-"+task, liveReply.Status.ChildPID)
 	if st.RPCInitialSessionID == "" {
 		st.RPCInitialSessionID = liveReply.Status.SessionID
 		st.RPCInitialSessionFile = liveReply.Status.SessionFile
@@ -303,12 +303,12 @@ func opRPCTell(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.args["bead"]
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.args[compatTaskKey]
+	if task == "" {
+		task = st.RPCTask
 	}
-	if bead == "" {
-		bead = "b-1"
+	if task == "" {
+		task = "b-1"
 	}
 	reqID := in.key
 	if reqID == "" {
@@ -322,7 +322,7 @@ func opRPCTell(env *sandboxEnv, in stepInput) error {
 		return nil // shrink removed start step -> leave unexercised
 	}
 
-	receiptPath := filepath.Join(rpcBeadDir(env, bead), "requests", reqID+".json")
+	receiptPath := filepath.Join(rpcTaskDir(env, task), "requests", reqID+".json")
 	_, existedBefore := os.Stat(receiptPath)
 	actualReqID := reqID
 	// Negative control for duplicate request_id retry / post-EPIPE replay: in
@@ -332,7 +332,7 @@ func opRPCTell(env *sandboxEnv, in stepInput) error {
 		actualReqID = fmt.Sprintf("%s-deeprel-dup-%d", reqID, time.Now().UnixNano()%100000)
 	}
 
-	out, runErr := runQMCommand(env, 6*time.Second, "rpc", "tell", bead, actualReqID, text)
+	out, runErr := runQMCommand(env, 6*time.Second, "rpc", "tell", task, actualReqID, text)
 	st.Exercised = true
 	if existedBefore == nil && actualReqID == reqID {
 		st.RPCReceiptReconciled = true
@@ -355,14 +355,14 @@ func opRPCTell(env *sandboxEnv, in stepInput) error {
 			}
 			return env.saveState(st)
 		}
-		return fmt.Errorf("quartermaster rpc tell %s %s failed: %w: %s", bead, actualReqID, runErr, strings.TrimSpace(string(out)))
+		return fmt.Errorf("quartermaster rpc tell %s %s failed: %w: %s", task, actualReqID, runErr, strings.TrimSpace(string(out)))
 	}
 
 	// Wait briefly for stub pi to settle the turn unless caller holds or closes it.
 	if !strings.Contains(text, "HOLD_TURN") && !strings.Contains(text, "CLOSE_STDOUT") {
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			sout, serr := runQMCommand(env, 2*time.Second, "rpc", "status", bead)
+			sout, serr := runQMCommand(env, 2*time.Second, "rpc", "status", task)
 			if serr == nil {
 				var r rpcStatusReply
 				if json.Unmarshal(bytes.TrimSpace(sout), &r) == nil && r.Status != nil && r.Status.Phase == "idle" {
@@ -380,9 +380,9 @@ func opRPCTellConflict(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.args["bead"]
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.args[compatTaskKey]
+	if task == "" {
+		task = st.RPCTask
 	}
 	reqID := in.key
 	if reqID == "" {
@@ -395,7 +395,7 @@ func opRPCTellConflict(env *sandboxEnv, in stepInput) error {
 	if st.RPCSupervisorPID == 0 {
 		return nil
 	}
-	_, runErr := runQMCommand(env, 5*time.Second, "rpc", "tell", bead, reqID, text)
+	_, runErr := runQMCommand(env, 5*time.Second, "rpc", "tell", task, reqID, text)
 	st.Exercised = true
 	if runErr != nil {
 		st.RPCConflictRejected = true
@@ -410,11 +410,11 @@ func opRPCStatus(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.key
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.key
+	if task == "" {
+		task = st.RPCTask
 	}
-	out, runErr := runQMCommand(env, 3*time.Second, "rpc", "status", bead)
+	out, runErr := runQMCommand(env, 3*time.Second, "rpc", "status", task)
 	st.Exercised = true
 	if runErr != nil {
 		return nil
@@ -437,17 +437,17 @@ func opRPCOutput(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.key
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.key
+	if task == "" {
+		task = st.RPCTask
 	}
-	if _, statErr := os.Stat(filepath.Join(rpcBeadDir(env, bead), "events.jsonl")); errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := os.Stat(filepath.Join(rpcTaskDir(env, task), "events.jsonl")); errors.Is(statErr, os.ErrNotExist) {
 		return nil
 	}
 	if st.RPCStartCount < 2 {
 		return nil
 	}
-	out, runErr := runQMCommand(env, 4*time.Second, "rpc", "output", bead)
+	out, runErr := runQMCommand(env, 4*time.Second, "rpc", "output", task)
 	st.Exercised = true
 	st.RPCOutputChecked = true
 	if runErr != nil {
@@ -475,9 +475,9 @@ func opRPCKill(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.key
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.key
+	if task == "" {
+		task = st.RPCTask
 	}
 	if st.RPCSupervisorPID <= 0 {
 		return nil
@@ -509,7 +509,7 @@ func opRPCKill(env *sandboxEnv, in stepInput) error {
 				return fmt.Errorf("probe_lease requires orphaned pi (pid %d) to still hold the inherited lease; set hold_eof_ms on rpc_start", st.RPCChildPID)
 			}
 		} else {
-			out, refused, timedOut, _ := runQMCommandProbe(env, 2*time.Second, "rpc", "serve", bead)
+			out, refused, timedOut, _ := runQMCommandProbe(env, 2*time.Second, "rpc", "serve", task)
 			if refused && !timedOut && isLeaseRefusalOutput(out) {
 				st.RPCLeaseBlockedCount++
 			} else {
@@ -564,9 +564,9 @@ func opRPCStop(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.key
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.key
+	if task == "" {
+		task = st.RPCTask
 	}
 	if st.RPCSupervisorPID <= 0 {
 		return nil
@@ -574,9 +574,9 @@ func opRPCStop(env *sandboxEnv, in stepInput) error {
 	// Release any held turns/eof before clean stop.
 	_ = os.WriteFile(filepath.Join(env.faultsDir, "release-turn"), []byte("go"), 0o600)
 	_ = os.WriteFile(filepath.Join(env.faultsDir, "release_eof"), []byte("go"), 0o600)
-	if out, serr := runQMCommand(env, 4*time.Second, "rpc", "stop", bead); serr != nil {
+	if out, serr := runQMCommand(env, 4*time.Second, "rpc", "stop", task); serr != nil {
 		if sameProcAlive(st.RPCSupervisorPID, st.RPCSupervisorStart) {
-			return fmt.Errorf("quartermaster rpc stop %s failed: %w: %s", bead, serr, strings.TrimSpace(string(out)))
+			return fmt.Errorf("quartermaster rpc stop %s failed: %w: %s", task, serr, strings.TrimSpace(string(out)))
 		}
 	}
 	deadline := time.Now().Add(4 * time.Second)
@@ -594,9 +594,9 @@ func opRPCEPIPE(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.args["bead"]
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.args[compatTaskKey]
+	if task == "" {
+		task = st.RPCTask
 	}
 	reqID := in.key
 	if reqID == "" {
@@ -616,7 +616,7 @@ func opRPCEPIPE(env *sandboxEnv, in stepInput) error {
 		_ = hitFailpoint("rpc_epipe_pipe")
 	}
 
-	_, _ = runQMCommand(env, 5*time.Second, "rpc", "tell", bead, reqID, text)
+	_, _ = runQMCommand(env, 5*time.Second, "rpc", "tell", task, reqID, text)
 
 	// Wait for supervisor to detect child stdout/stdin closure and exit cleanly.
 	deadline := time.Now().Add(5 * time.Second)
@@ -628,8 +628,8 @@ func opRPCEPIPE(env *sandboxEnv, in stepInput) error {
 	}
 
 	// Verify status.json recorded phase=failed and receipt remained intent (not replayed).
-	statusRaw, sErr := os.ReadFile(filepath.Join(rpcBeadDir(env, bead), "status.json"))
-	receiptRaw, rErr := os.ReadFile(filepath.Join(rpcBeadDir(env, bead), "requests", reqID+".json"))
+	statusRaw, sErr := os.ReadFile(filepath.Join(rpcTaskDir(env, task), "status.json"))
+	receiptRaw, rErr := os.ReadFile(filepath.Join(rpcTaskDir(env, task), "requests", reqID+".json"))
 	st.Exercised = true
 	if sErr == nil && rErr == nil {
 		var savedStatus struct {
@@ -655,14 +655,14 @@ func opRPCPlantStaleSocket(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.key
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.key
+	if task == "" {
+		task = st.RPCTask
 	}
 	if st.RPCSupervisorPID > 0 && sameProcAlive(st.RPCSupervisorPID, st.RPCSupervisorStart) {
 		return errors.New("cannot plant stale socket while rpc supervisor is still running")
 	}
-	dir := rpcBeadDir(env, bead)
+	dir := rpcTaskDir(env, task)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -689,9 +689,9 @@ func opRPCCheckTornMetadata(env *sandboxEnv, in stepInput) error {
 	if err != nil {
 		return err
 	}
-	bead := in.key
-	if bead == "" {
-		bead = st.RPCBead
+	task := in.key
+	if task == "" {
+		task = st.RPCTask
 	}
 	target := in.args["target"]
 	if target == "" {
@@ -700,7 +700,7 @@ func opRPCCheckTornMetadata(env *sandboxEnv, in stepInput) error {
 	st.Exercised = true
 	switch target {
 	case "status":
-		_, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "serve", bead)
+		_, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "serve", task)
 		st.RPCTornStatusRefused = refused && !timedOut
 		if in.mode == "buggy" {
 			st.RPCTornStatusRefused = false
@@ -710,7 +710,7 @@ func opRPCCheckTornMetadata(env *sandboxEnv, in stepInput) error {
 		if reqID == "" {
 			reqID = "req-1"
 		}
-		_, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "tell", bead, reqID, "hello")
+		_, refused, timedOut, _ := runQMCommandProbe(env, 4*time.Second, "rpc", "tell", task, reqID, "hello")
 		st.RPCTornReceiptRefused = refused && !timedOut
 		if in.mode == "buggy" {
 			st.RPCTornReceiptRefused = false

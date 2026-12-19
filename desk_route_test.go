@@ -79,8 +79,8 @@ func TestDeskRouteAnswerIsTheDeskHintCommand(t *testing.T) {
 	class := 4
 	opts := []InboxQuestionOption{{N: 1, Label: "Approve"}, {N: 2, Label: "Deny"}}
 	for _, e := range []DeskEvent{
-		{Kind: DeskDecisionNeeded, Bead: "task-1", Key: deskDecisionKey("prompt", "task-1", "h1"), ExpectHash: "h1", Class: &class, Options: opts},
-		{Kind: DeskDecisionNeeded, Bead: "task-2", Key: deskDecisionKey("needs_me", "task-2", "fp"), ExpectHash: "h2", Options: opts, Question: "Ship it?"},
+		{Kind: DeskDecisionNeeded, Task: "task-1", Key: deskDecisionKey("prompt", "task-1", "h1"), ExpectHash: "h1", Class: &class, Options: opts},
+		{Kind: DeskDecisionNeeded, Task: "task-2", Key: deskDecisionKey("needs_me", "task-2", "fp"), ExpectHash: "h2", Options: opts, Question: "Ship it?"},
 		{Kind: DeskDecisionNeeded, Target: layer2Target, Key: deskDecisionKey(layer2DecisionKind, layer2Target, "h3"), ExpectHash: "h3", Options: opts},
 	} {
 		want := strings.Replace(deskAnswerHint(cfg, deskDecisionKind(e), e), "<choice>", "2", 1)
@@ -102,19 +102,19 @@ func TestDeskRouterResolve(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir()) // an unknown ack id checks the archive
 	class := 3
 	two := []InboxQuestionOption{{N: 1, Label: "Yes"}, {N: 2, Label: "No"}}
-	needsMe := func(bead, hash string) DeskEventItem {
-		return DeskEventItem{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Bead: bead, Key: deskDecisionKey("needs_me", bead, hash), ExpectHash: hash, Options: two}}
+	needsMe := func(task, hash string) DeskEventItem {
+		return DeskEventItem{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Task: task, Key: deskDecisionKey("needs_me", task, hash), ExpectHash: hash, Options: two}}
 	}
 	items := []DeskEventItem{
 		needsMe("task-q", "hq"),
-		{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-p", Key: deskDecisionKey("prompt", "task-p", "hp"), ExpectHash: "hp", Class: &class, Options: two}},
+		{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Task: "task-p", Key: deskDecisionKey("prompt", "task-p", "hp"), ExpectHash: "hp", Class: &class, Options: two}},
 		// agent_blocked is not answered with a choice, so task-p's prompt is the only card.
-		{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-p", Key: deskDecisionKey("agent_blocked", "task-p", "")}},
-		{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-run", Key: deskDecisionKey("needs_me", "task-run", "r"), ExpectHash: "hr", Options: two, Question: "RUN: make deploy"}},
-		{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Bead: "task-free", Key: deskDecisionKey("needs_me", "task-free", "f"), ExpectHash: "hf", Question: "What should the title be?"}},
+		{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Task: "task-p", Key: deskDecisionKey("agent_blocked", "task-p", "")}},
+		{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Task: "task-run", Key: deskDecisionKey("needs_me", "task-run", "r"), ExpectHash: "hr", Options: two, Question: "RUN: make deploy"}},
+		{DeskEvent: DeskEvent{Kind: DeskDecisionNeeded, Task: "task-free", Key: deskDecisionKey("needs_me", "task-free", "f"), ExpectHash: "hf", Question: "What should the title be?"}},
 		needsMe("task-two", "h1"),
 		needsMe("task-two", "h2"),
-		{DeskEvent: DeskEvent{Kind: DeskDelegationDone, DelegationID: "dlg-done", Bead: "task-d"}, File: "20261216T000000.000000001Z-delegation_done.json"},
+		{DeskEvent: DeskEvent{Kind: DeskDelegationDone, DelegationID: "dlg-done", Task: "task-d"}, File: "20261216T000000.000000001Z-delegation_done.json"},
 	}
 	r := &deskRouter{operator: "op", events: func() ([]DeskEventItem, error) { return items, nil }}
 	resolve := func(text string) ([]string, bool) {
@@ -352,7 +352,7 @@ func TestDeskDaemonRoutesAckWithoutModel(t *testing.T) {
 	f := newFakeDeskRoute("", nil)
 	client, _ := startTestDeskDaemon(t, routedDeskOptions(env, f))
 
-	d, err := CreateDelegation(DelegationRequest{Goal: "check the canary", Bead: "task-1"}, t0)
+	d, err := CreateDelegation(DelegationRequest{Goal: "check the canary", Task: "task-1"}, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,11 +391,11 @@ func TestDeskDaemonRoutesAckWithoutModel(t *testing.T) {
 
 func TestDeskDaemonRoutesAnswerWithoutModel(t *testing.T) {
 	env := newFakeDeskDaemonEnv(t)
-	f := newFakeDeskRoute("answered task-2: 2 Hold; the bead is in_progress\n", nil)
+	f := newFakeDeskRoute("answered task-2: 2 Hold; the task is in_progress\n", nil)
 	client, _ := startTestDeskDaemon(t, routedDeskOptions(env, f))
 	class := 4
 	if _, _, err := storeDeskEvent(DeskEvent{
-		Kind: DeskDecisionNeeded, Bead: "task-2", Key: deskDecisionKey("needs_me", "task-2", "fp"), Class: &class,
+		Kind: DeskDecisionNeeded, Task: "task-2", Key: deskDecisionKey("needs_me", "task-2", "fp"), Class: &class,
 		Question: "Roll out to the second region?", ExpectHash: "abc123",
 		Options: []InboxQuestionOption{{N: 1, Label: "Roll out"}, {N: 2, Label: "Hold"}}, At: t0,
 	}); err != nil {
@@ -405,7 +405,7 @@ func TestDeskDaemonRoutesAnswerWithoutModel(t *testing.T) {
 	if _, _, err := client.Submit(context.Background(), DeskSubmitInput{InputID: "inp-answer", ClientID: "tty-1", Text: "answer task-2 2"}); err != nil {
 		t.Fatal(err)
 	}
-	assertRoutedTurn(t, waitRoutedTurn(t, client, "inp-answer"), "answered task-2: 2 Hold; the bead is in_progress", false)
+	assertRoutedTurn(t, waitRoutedTurn(t, client, "inp-answer"), "answered task-2: 2 Hold; the task is in_progress", false)
 	want := []string{"answer", "task-2", "2", "--question", "--expect", "abc123", "--by", "op"}
 	if got := f.Calls(); len(got) != 1 || !slices.Equal(got[0], want) {
 		t.Fatalf("ran %q, want %q", got, want)
@@ -436,7 +436,7 @@ func TestDeskDaemonRoutedRefusalIsReported(t *testing.T) {
 	f := newFakeDeskRoute("quartermaster: "+errCardPasskeyRequired.Error()+"\n", errors.New("exit status 1"))
 	client, _ := startTestDeskDaemon(t, routedDeskOptions(env, f))
 	if _, _, err := storeDeskEvent(DeskEvent{
-		Kind: DeskDecisionNeeded, Bead: "task-pk", Key: deskDecisionKey("needs_me", "task-pk", "fp"),
+		Kind: DeskDecisionNeeded, Task: "task-pk", Key: deskDecisionKey("needs_me", "task-pk", "fp"),
 		Question: "Approve the prod apply?", ExpectHash: tapPasskeyHashPrefix + "abc",
 		Options: []InboxQuestionOption{{N: 1, Label: "Apply"}}, At: t0,
 	}); err != nil {
@@ -458,7 +458,7 @@ func TestDeskDaemonUnmatchedInputsReachModelUnchanged(t *testing.T) {
 	f := newFakeDeskRoute("", nil)
 	client, _ := startTestDeskDaemon(t, routedDeskOptions(env, f))
 	if _, _, err := storeDeskEvent(DeskEvent{
-		Kind: DeskDecisionNeeded, Bead: "task-run", Key: deskDecisionKey("needs_me", "task-run", "r"),
+		Kind: DeskDecisionNeeded, Task: "task-run", Key: deskDecisionKey("needs_me", "task-run", "r"),
 		Question: "RUN: make deploy", At: t0,
 	}); err != nil {
 		t.Fatal(err)

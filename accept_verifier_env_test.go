@@ -218,7 +218,7 @@ func TestVerifierFallbackConfigRunsLiveReadOnly(t *testing.T) {
 	// The fallback's prompt describes its own live tools.
 	cfg := strictGateConfig()
 	cfg.Verifier = v
-	links := verifierChain(cfg, (&fakeClose{bead: noPRBead()}).env(), noPRBead())
+	links := verifierChain(cfg, (&fakeClose{task: noPRTask()}).env(), noPRTask())
 	if !strings.Contains(links[1].prompt, `mode = "live-readonly"`) || !strings.Contains(links[1].prompt, "kubectl config get-contexts") ||
 		strings.Contains(links[0].prompt, `mode = "live-readonly"`) {
 		t.Fatalf("prompts do not follow each link's own config:\nprimary: %s\nfallback: %s", links[0].prompt, links[1].prompt)
@@ -359,12 +359,12 @@ func TestVerifierDryRunRecordsNothing(t *testing.T) {
 	cfg := strictGateConfig()
 	cfg.Verifier = VerifierConfig{Backend: "pi", Fallback: []string{"claude"}, Env: map[string]string{"AWS_PROFILE": "viewer"},
 		FallbackConfig: map[string]VerifierFallbackConfig{"claude": {Mode: "live-readonly", AllowCommands: []string{"dig"}}}}
-	f := &fakeClose{bead: noPRBead(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {out: passOut}}}
+	f := &fakeClose{task: noPRTask(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {out: passOut}}}
 	full := f.env()
 	// Only what a dry run may use; anything that writes would panic.
 	env := closeEnv{verify: full.verify, verifyFallback: full.verifyFallback, now: full.now}
 	var out bytes.Buffer
-	if err := verifierCmd(cfg, full.show, env, []string{"dry-run", f.bead.ID}, &out); err != nil {
+	if err := verifierCmd(cfg, full.show, env, []string{"dry-run", f.task.ID}, &out); err != nil {
 		t.Fatalf("dry run: %v\n%s", err, out.String())
 	}
 	text := out.String()
@@ -387,10 +387,10 @@ func TestVerifierDryRunRecordsNothing(t *testing.T) {
 	}
 
 	// A run that does not pass says so, and still records nothing.
-	f2 := &fakeClose{bead: noPRBead(), outs: []string{failOut}}
+	f2 := &fakeClose{task: noPRTask(), outs: []string{failOut}}
 	full2 := f2.env()
 	env2 := closeEnv{verify: full2.verify, verifyFallback: full2.verifyFallback, now: full2.now}
-	if err := verifierDryRun(cfg, env2, f2.bead, io.Discard); !errors.Is(err, errVerifierDryRunNotPassed) {
+	if err := verifierDryRun(cfg, env2, f2.task, io.Discard); !errors.Is(err, errVerifierDryRunNotPassed) {
 		t.Fatalf("failing dry run: %v", err)
 	}
 	if len(f2.notes) != 0 || len(f2.journal) != 0 {

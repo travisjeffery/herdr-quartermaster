@@ -14,12 +14,12 @@ func TestOptimisticAnswerFeedbackNeedsMeOptionAndRollback(t *testing.T) {
 	qNote := strings.Join([]string{
 		"QUESTION: Close superseded PR #40? Recommendation: 1 — already merged.",
 		"OPTIONS:",
-		"1. Close PR and bead",
+		"1. Close PR and task",
 		"2. Keep PR open",
 		"CLASS: 3 — close superseded PR",
 	}, "\n")
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-decide", Title: "Close superseded PR", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0},
 			{ID: "bk-next", Title: "Second question", Status: StatusNeedsMe, Priority: 2, Notes: qNote, UpdatedAt: t0},
 		},
@@ -28,7 +28,7 @@ func TestOptimisticAnswerFeedbackNeedsMeOptionAndRollback(t *testing.T) {
 		},
 	}
 	m := testModel(t, f)
-	selectBead(t, m, "bk-decide")
+	selectTask(t, m, "bk-decide")
 
 	// Step 1: Select option 1 and confirm without running the async command yet.
 	press(t, m, "1")
@@ -43,7 +43,7 @@ func TestOptimisticAnswerFeedbackNeedsMeOptionAndRollback(t *testing.T) {
 		t.Fatalf("selected row missing immediate pendingAnswer: %+v", r)
 	}
 	stdScreen := strings.Join(screenLines(renderBoard(m, 100, 24)), "\n")
-	if !strings.Contains(stdScreen, "✓ sending: 1. Close PR and bead") || !strings.Contains(stdScreen, "✓ Submitting: 1. Close PR and bead") {
+	if !strings.Contains(stdScreen, "✓ sending: 1. Close PR and task") || !strings.Contains(stdScreen, "✓ Submitting: 1. Close PR and task") {
 		t.Fatalf("standard board missing immediate in-flight feedback:\n%s", stdScreen)
 	}
 	compactScreen := strings.Join(screenLines(renderBoard(m, 60, 22)), "\n")
@@ -51,7 +51,7 @@ func TestOptimisticAnswerFeedbackNeedsMeOptionAndRollback(t *testing.T) {
 		t.Fatalf("compact board missing immediate in-flight feedback:\n%s", compactScreen)
 	}
 	wideScreen := strings.Join(screenLines(renderBoard(m, 150, 30)), "\n")
-	if !strings.Contains(wideScreen, "✓ Submitting: 1. Close PR and bead (saving…)") || !strings.Contains(wideScreen, "✓ 1. Close PR and bead ★ (sending…)") {
+	if !strings.Contains(wideScreen, "✓ Submitting: 1. Close PR and task (saving…)") || !strings.Contains(wideScreen, "✓ 1. Close PR and task ★ (sending…)") {
 		t.Fatalf("wide split detail missing immediate in-flight banner/option highlight:\n%s", wideScreen)
 	}
 	// Clicking option 1 in the wide right pane must NOT record an option hit while in flight.
@@ -59,7 +59,7 @@ func TestOptimisticAnswerFeedbackNeedsMeOptionAndRollback(t *testing.T) {
 		t.Fatalf("expected option click targets disabled while answer is in flight, got %v", m.hits.optionRows)
 	}
 	detText := strings.Join(texts(detailLines(*m.sel(), m.details["bk-decide"], 80)), "\n")
-	if !strings.Contains(detText, "✓ Submitting: 1. Close PR and bead (saving…)") || !strings.Contains(detText, "✓ 1. Close PR and bead ★ (sending…)") {
+	if !strings.Contains(detText, "✓ Submitting: 1. Close PR and task (saving…)") || !strings.Contains(detText, "✓ 1. Close PR and task ★ (sending…)") {
 		t.Fatalf("detailLines missing immediate in-flight feedback:\n%s", detText)
 	}
 
@@ -85,9 +85,9 @@ func TestOptimisticAnswerFeedbackNeedsMeOptionAndRollback(t *testing.T) {
 	}
 
 	// Step 3: Retry now succeeds -> verify intermediate "answered" state survives
-	// a stale overlapping beadsMsg before clearing on the fresh reload.
+	// a stale overlapping tasksMsg before clearing on the fresh reload.
 	f.fail = nil
-	staleLoad := m.loadBeads() // started BEFORE the write finishes
+	staleLoad := m.loadTasks() // started BEFORE the write finishes
 	press(t, m, "1")
 	inFlight = m.key("y")
 	// Apply only the write doneMsg (before reload finishes).
@@ -97,7 +97,7 @@ func TestOptimisticAnswerFeedbackNeedsMeOptionAndRollback(t *testing.T) {
 		t.Fatalf("expected pendingAnswerSent after doneMsg before reload, got %+v", pa)
 	}
 	sentScreen := strings.Join(screenLines(renderBoard(m, 150, 30)), "\n")
-	if !strings.Contains(sentScreen, "✓ answered: 1. Close PR and bead") || !strings.Contains(sentScreen, "✓ Answered: 1. Close PR and bead (updating board…)") {
+	if !strings.Contains(sentScreen, "✓ answered: 1. Close PR and task") || !strings.Contains(sentScreen, "✓ Answered: 1. Close PR and task (updating board…)") {
 		t.Fatalf("expected optimistic answered indicator while reload is pending:\n%s", sentScreen)
 	}
 	// Duplicate submission stays blocked during pendingAnswerSent.
@@ -108,25 +108,25 @@ func TestOptimisticAnswerFeedbackNeedsMeOptionAndRollback(t *testing.T) {
 	// Stale load (seq <= clearAfterSeq) must NOT prematurely clear pendingAnswerSent.
 	staleMsg := staleLoad()
 	// Make stale snapshot still look like StatusNeedsMe (simulating pre-write snapshot).
-	if bm, ok := staleMsg.(beadsMsg); ok {
-		for i := range bm.beads {
-			if bm.beads[i].ID == "bk-decide" {
-				bm.beads[i].Status = StatusNeedsMe
+	if bm, ok := staleMsg.(tasksMsg); ok {
+		for i := range bm.tasks {
+			if bm.tasks[i].ID == "bk-decide" {
+				bm.tasks[i].Status = StatusNeedsMe
 			}
 		}
 		staleMsg = bm
 	}
 	freshCmds := m.apply(staleMsg)
 	if pa := m.pendingAnswerFor("bk-decide"); pa == nil || pa.phase != pendingAnswerSent {
-		t.Fatalf("stale beadsMsg prematurely cleared pendingAnswerSent: %+v", pa)
+		t.Fatalf("stale tasksMsg prematurely cleared pendingAnswerSent: %+v", pa)
 	}
 
 	// Now let the queued fresh reload complete -> clears pending state and keeps cursor on bk-next!
 	drive(t, m, append(reloadCmds, freshCmds...))
 	if m.pendingAnswerFor("bk-decide") != nil {
-		t.Fatalf("fresh beadsMsg did not clear pendingAnswerSent: %+v", m.pendingAnswers)
+		t.Fatalf("fresh tasksMsg did not clear pendingAnswerSent: %+v", m.pendingAnswers)
 	}
-	if r := m.sel(); r == nil || r.bead.ID != "bk-next" || r.group != GroupNeedsYou {
+	if r := m.sel(); r == nil || r.task.ID != "bk-next" || r.group != GroupNeedsYou {
 		t.Fatalf("after reload moved bk-decide out of needs you, selected %+v, want bk-next", r)
 	}
 }
@@ -135,7 +135,7 @@ func TestOptimisticAnswerFeedbackCustomPromptRunAndDirect(t *testing.T) {
 	// 1. Custom free-text needs_me answer (t) shows immediate indicator + rolls back on error.
 	qNote := "QUESTION: Which region? Recommendation: 1 — us-east.\nOPTIONS:\n1. us-east\n2. eu-west\nCLASS: 4 — config"
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-custom", Title: "Region choice", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0},
 			{ID: "bk-prompt", Title: "Approve bash", Status: StatusInProgress, Priority: 1, UpdatedAt: t0},
 			{ID: "bk-run", Title: "Refresh SSO", Status: StatusNeedsMe, Priority: 1, Notes: "RUN: aws sso login\nwhy: expired", UpdatedAt: t0},
@@ -158,7 +158,7 @@ func TestOptimisticAnswerFeedbackCustomPromptRunAndDirect(t *testing.T) {
 	p.Hash = promptHash(p)
 	f.prompts["bk-prompt"] = p
 
-	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
+	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
 	var runErr error
 	origRun := env.completeRun
 	env.completeRun = func(id string, command boardRunSelection, result string) (string, error) {
@@ -167,11 +167,11 @@ func TestOptimisticAnswerFeedbackCustomPromptRunAndDirect(t *testing.T) {
 		}
 		return origRun(id, command, result)
 	}
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
 
 	// Custom text in viewAnswer.
-	selectBead(t, m, "bk-custom")
+	selectTask(t, m, "bk-custom")
 	press(t, m, "A", "t")
 	typeText(t, m, "use ap-south\r")
 	inFlight := m.key("y")
@@ -192,7 +192,7 @@ func TestOptimisticAnswerFeedbackCustomPromptRunAndDirect(t *testing.T) {
 	press(t, m, "q")
 
 	// 2. Approval prompt option (confirmPromptOption) shows immediate banner & option ✓ + rollback on error.
-	selectBead(t, m, "bk-prompt")
+	selectTask(t, m, "bk-prompt")
 	press(t, m, "A", "1")
 	inFlight = m.key("y")
 	promptScreen := strings.Join(screenLines(renderBoard(m, 90, 24)), "\n")
@@ -219,7 +219,7 @@ func TestOptimisticAnswerFeedbackCustomPromptRunAndDirect(t *testing.T) {
 	press(t, m, "q")
 
 	// 3. RUN completion shows immediate banner on viewAnswer and board row + rolls back on error.
-	selectBead(t, m, "bk-run")
+	selectTask(t, m, "bk-run")
 	press(t, m, "A", "d")
 	typeText(t, m, "logged in\r")
 	inFlight = m.key("y")
@@ -239,7 +239,7 @@ func TestOptimisticAnswerFeedbackCustomPromptRunAndDirect(t *testing.T) {
 	press(t, m, "q")
 
 	// 4. Direct worker reply (answer) shows immediate feedback on row & detail and clears on completion.
-	selectBead(t, m, "bk-direct")
+	selectTask(t, m, "bk-direct")
 	press(t, m, "A")
 	typeText(t, m, "check logs\r")
 	inFlight = m.key("y")
@@ -261,13 +261,13 @@ func TestOptimisticAnswerFeedbackCustomPromptRunAndDirect(t *testing.T) {
 
 func TestOptimisticAnswerFeedbackInDecisionQueueAndLayouts(t *testing.T) {
 	f := queueFixtureFleet()
-	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Beads: map[string]SnoozeEntry{}})
-	m := newBoard(Config{Repo: "/r"}, env, boardData{Beads: slices.Clone(f.beads), Agents: slices.Clone(f.agents), BeadsAt: t0}, func() time.Time { return t0 })
-	m.agentsAt, m.localAt, m.beadsTried = t0, t0, t0
+	env := wireExtendedFakeEnv(f, f.env(), &SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}})
+	m := newBoard(Config{Repo: "/r"}, env, boardData{Tasks: slices.Clone(f.tasks), Agents: slices.Clone(f.agents), TasksAt: t0}, func() time.Time { return t0 })
+	m.agentsAt, m.localAt, m.tasksTried = t0, t0, t0
 
 	press(t, m, "Q")
 	for i, it := range m.queue {
-		if it.row.bead.ID == "bk-decide" {
+		if it.row.task.ID == "bk-decide" {
 			m.queueCur = i
 			break
 		}
@@ -307,27 +307,27 @@ func TestOptimisticAnswerFeedbackInDecisionQueueAndLayouts(t *testing.T) {
 func TestOptimisticAnswerCloseDoesNotCloseDifferentAnswerView(t *testing.T) {
 	qNote := "QUESTION: Proceed? Recommendation: 1 — yes.\nOPTIONS:\n1. Yes\n2. No\nCLASS: 3 — routine"
 	f := &fakeBoard{
-		beads: []Bead{
+		tasks: []Task{
 			{ID: "bk-a", Title: "First", Status: StatusNeedsMe, Priority: 1, Notes: qNote, UpdatedAt: t0},
 			{ID: "bk-b", Title: "Second", Status: StatusNeedsMe, Priority: 2, Notes: qNote, UpdatedAt: t0},
 		},
 	}
 	m := testModel(t, f)
-	selectBead(t, m, "bk-a")
+	selectTask(t, m, "bk-a")
 	press(t, m, "A", "1")
 	inFlight := m.key("y")
 
 	// User exits bk-a's answer view and opens bk-b's answer view before bk-a finishes.
 	press(t, m, "q")
-	selectBead(t, m, "bk-b")
+	selectTask(t, m, "bk-b")
 	press(t, m, "A")
-	if m.view != viewAnswer || m.ans == nil || m.ans.beadID != "bk-b" {
+	if m.view != viewAnswer || m.ans == nil || m.ans.taskID != "bk-b" {
 		t.Fatalf("expected bk-b answer view open, got view=%v ans=%+v", m.view, m.ans)
 	}
 
 	// Completing bk-a's async work must NOT close bk-b's open answer view.
 	drive(t, m, inFlight)
-	if m.view != viewAnswer || m.ans == nil || m.ans.beadID != "bk-b" {
+	if m.view != viewAnswer || m.ans == nil || m.ans.taskID != "bk-b" {
 		t.Fatalf("bk-a completion closed or switched bk-b answer view: view=%v ans=%+v", m.view, m.ans)
 	}
 	if fmt.Sprint(m.pendingAnswerFor("bk-a")) != "<nil>" {

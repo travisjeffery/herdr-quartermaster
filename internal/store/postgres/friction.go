@@ -92,7 +92,7 @@ func (f *FrictionStore) insert(ctx context.Context, rec store.FrictionRecord) er
 	_, err = pool.Exec(ctx, `
 		INSERT INTO qm_core.friction_reports (at, category, summary, detail, tool, task_id, role, source, fingerprint)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		rec.At, rec.Category, rec.Summary, rec.Detail, rec.Tool, opxNullText(rec.Bead), rec.Role, rec.Source, rec.Fingerprint)
+		rec.At, rec.Category, rec.Summary, rec.Detail, rec.Tool, opxNullText(rec.Task), rec.Role, rec.Source, rec.Fingerprint)
 	return opxMapErr(err)
 }
 
@@ -118,7 +118,7 @@ func (f *FrictionStore) List(ctx context.Context, filter store.FrictionFilter) (
 		  AND ($3 = '' OR task_id = $3)
 		ORDER BY id DESC
 		LIMIT $4`,
-		opxNullSince(filter.Since), strings.ToLower(strings.TrimSpace(filter.Category)), strings.TrimSpace(filter.Bead), limit)
+		opxNullSince(filter.Since), strings.ToLower(strings.TrimSpace(filter.Category)), strings.TrimSpace(filter.Task), limit)
 	if err != nil {
 		return nil, opxMapErr(err)
 	}
@@ -127,7 +127,7 @@ func (f *FrictionStore) List(ctx context.Context, filter store.FrictionFilter) (
 	for rows.Next() {
 		r := store.FrictionRecord{Version: store.FrictionSchemaVersion}
 		var at time.Time
-		if err := rows.Scan(&at, &r.Category, &r.Summary, &r.Detail, &r.Tool, &r.Bead, &r.Role, &r.Source, &r.Fingerprint); err != nil {
+		if err := rows.Scan(&at, &r.Category, &r.Summary, &r.Detail, &r.Tool, &r.Task, &r.Role, &r.Source, &r.Fingerprint); err != nil {
 			return nil, opxMapErr(err)
 		}
 		r.At = opxScanTime(at)

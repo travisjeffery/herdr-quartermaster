@@ -104,15 +104,15 @@ func TestBDCompatRefusesCloseSQLAndAdmin(t *testing.T) {
 	}
 }
 
-// bd-compat --json emits exactly the Bead wire shape quartermaster parses.
-func TestBDCompatBeadWireParity(t *testing.T) {
+// bd-compat --json emits exactly the Task wire shape quartermaster parses.
+func TestBDCompatTaskWireParity(t *testing.T) {
 	h := newBDHarness(storeBackendPG)
 	env := map[string]string{"BEADS_ACTOR": "worker-a"}
 	out, err := h.run(t, env, "create", "Wire task", "-t", "feature", "-p", "1", "-d", "body", "--parent", "", "-l", "next", "--repo", "acme", "--json")
 	if err != nil {
 		t.Fatalf("bd create: %v", err)
 	}
-	var created Bead
+	var created Task
 	if err := json.Unmarshal([]byte(out), &created); err != nil || !strings.HasPrefix(created.ID, "acme-") {
 		t.Fatalf("bd create --json = %s, %v", out, err)
 	}
@@ -130,17 +130,17 @@ func TestBDCompatBeadWireParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bd show: %v", err)
 	}
-	var beads []Bead
-	if err := json.Unmarshal([]byte(out), &beads); err != nil || len(beads) != 1 {
+	var tasks []Task
+	if err := json.Unmarshal([]byte(out), &tasks); err != nil || len(tasks) != 1 {
 		t.Fatalf("bd show --json = %s, %v", out, err)
 	}
-	b := beads[0]
+	b := tasks[0]
 	if b.ID != id || b.Status != StatusInProgress || b.Assignee != "worker-a" || b.Priority != 1 || b.Type != "feature" ||
 		b.Notes != "PR: https://example.com/pr/1" || !b.HasLabel("repo:acme") ||
 		!slices.Contains(b.Dependencies, Dependency{DependsOn: "acme-zzzzz", Type: "blocks"}) {
-		t.Fatalf("bd show bead = %+v", b)
+		t.Fatalf("bd show task = %+v", b)
 	}
-	// Exactly the Bead keys: no extended store fields leak into bd's wire JSON.
+	// Exactly the Task keys: no extended store fields leak into bd's wire JSON.
 	var raw []map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestBDCompatBeadWireParity(t *testing.T) {
 	if out, err := h.run(t, env, "list", "--status", "closed", "--closed-after", "2026-01-15T00:00:00Z", "--brief", "--json"); err != nil {
 		t.Fatalf("bd list --closed-after --brief: %v", err)
 	} else {
-		var closed []Bead
+		var closed []Task
 		if err := json.Unmarshal([]byte(out), &closed); err != nil || len(closed) != 1 || closed[0].ID != "t-closed-new" || closed[0].Notes != "" {
 			t.Fatalf("bd list --closed-after --brief = %+v, %v", closed, err)
 		}
@@ -192,7 +192,7 @@ func TestBDCompatBeadWireParity(t *testing.T) {
 	if out, err := h.run(t, env, "blocked", "--label", "repo:acme", "--limit", "1", "--json"); err != nil {
 		t.Fatalf("bd blocked --label: %v", err)
 	} else {
-		var blk []Bead
+		var blk []Task
 		if err := json.Unmarshal([]byte(out), &blk); err != nil || len(blk) != 1 || blk[0].ID != id {
 			t.Fatalf("bd blocked --label = %+v, %v", blk, err)
 		}
@@ -202,7 +202,7 @@ func TestBDCompatBeadWireParity(t *testing.T) {
 	}
 
 	// bd show <missing> --json emits bd's JSON error payload before returning ErrTaskNotFound.
-	if out, err := h.run(t, env, "show", "missing-1", "--json"); !errors.Is(err, store.ErrTaskNotFound) || !isBeadNotFound([]byte(out), nil) {
+	if out, err := h.run(t, env, "show", "missing-1", "--json"); !errors.Is(err, store.ErrTaskNotFound) || !isTaskNotFound([]byte(out), nil) {
 		t.Fatalf("bd show missing --json = %q, err=%v", out, err)
 	}
 }
