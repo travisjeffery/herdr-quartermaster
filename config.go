@@ -3097,6 +3097,23 @@ func loadConfig() (Config, error) {
 	for i, p := range cfg.Verifier.DenyPaths {
 		cfg.Verifier.DenyPaths[i] = expandHome(p)
 	}
+	for name, fc := range cfg.Verifier.FallbackConfig {
+		if fc.MCPConfig != "" {
+			fc.MCPConfig = expandHome(fc.MCPConfig)
+		}
+		for i, p := range fc.DenyPaths {
+			fc.DenyPaths[i] = expandHome(p)
+		}
+		cfg.Verifier.FallbackConfig[name] = fc
+	}
+	// A key a fallback table does not take (command, fallback, max_rounds, a
+	// typo) would otherwise be dropped without a word, and the fallback would
+	// run without what it was meant to say.
+	for _, k := range md.Undecoded() {
+		if len(k) >= 4 && k[0] == "verifier" && k[1] == "fallback_config" {
+			return cfg, fmt.Errorf("[verifier.fallback_config.%s]: unknown key %q (a fallback takes model, model_families, mode, minutes, env, allow_*, deny_* and mcp_config)", k[2], strings.Join(k[3:], "."))
+		}
+	}
 	if err := cfg.Verifier.validate(); err != nil {
 		return cfg, err
 	}

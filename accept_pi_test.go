@@ -646,7 +646,7 @@ func TestPiVerifierListModelsRPCErrors(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_, err := listPiVerifierModels(ctx, dir)
+			_, err := listPiVerifierModels(ctx, dir, nil)
 			if err == nil || !strings.Contains(err.Error(), setup.want) {
 				t.Fatalf("got %v, want substring %q", err, setup.want)
 			}

@@ -216,7 +216,7 @@ func TestVerifierEnvIsolation(t *testing.T) {
 		"GEMINI_API_KEY=keep-auth",
 		"ANTHROPIC_API_KEY=keep-auth",
 	}
-	got := verifierEnv(in)
+	got := verifierEnv(in, nil)
 	want := []string{
 		"PATH=/usr/bin",
 		"HOME=/home/test",

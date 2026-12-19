@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,10 +85,27 @@ type VerifierConfig struct {
 	// Fallback is an ordered chain of other built-in backends ("claude",
 	// "agy", "pi") to try when a run ends without a verdict on the evidence:
 	// an infrastructure failure, or every non-passing criterion
-	// policy-blocked. Each runs with its own strict defaults; none of this
-	// backend's model, mode or allowlists carries over. Empty means no
-	// fallback.
+	// policy-blocked. None of this backend's model, mode or allowlists
+	// carries over: a fallback runs with its own strict defaults unless
+	// FallbackConfig gives it settings of its own. Env applies to every
+	// fallback. Empty means no fallback.
 	Fallback []string `toml:"fallback"`
+	// FallbackConfig is [verifier.fallback_config.<backend>]: settings for
+	// one backend named in Fallback (its model, mode, allowlists, mcp_config,
+	// env and minutes). Each is validated exactly like a primary of that
+	// backend, so the built-in denies and the live-readonly rules hold for
+	// every attempt. Its env is laid over [verifier] env.
+	FallbackConfig map[string]VerifierFallbackConfig `toml:"fallback_config"`
+	// Env sets environment variables for every verifier attempt, fallbacks
+	// included. It is applied after the closer's environment is inherited and
+	// scrubbed, so it wins over whatever the closer exported (for example a
+	// read-only cloud profile, or a kubeconfig whose users are pinned to
+	// one). Keys the verifier reserves for its own identity and isolation
+	// (BEADS_ACTOR, BD_READONLY, the scrubbed agent and session variables)
+	// and dynamic-loader keys (LD_*, DYLD_*) are rejected at config load. A
+	// value starting with "~/" expands to the home directory; any other value
+	// is used as written, so give other paths absolute.
+	Env map[string]string `toml:"env"`
 
 	// Explicit opt-in live read-only controls (require mode = "live-readonly"
 	// on backend "claude" or "agy"):
@@ -124,6 +142,26 @@ type VerifierConfig struct {
 	MCPConfig string `toml:"mcp_config"`
 }
 
+// VerifierFallbackConfig is [verifier.fallback_config.<backend>]: the
+// settings one fallback backend runs with. The backend is the table's name;
+// there is no command (a fallback is always a built-in backend), no fallback
+// of its own and no max_rounds, which belong to the whole chain.
+type VerifierFallbackConfig struct {
+	Model         string            `toml:"model"`
+	ModelFamilies []string          `toml:"model_families"`
+	Mode          string            `toml:"mode"`
+	Minutes       int               `toml:"minutes"`
+	Env           map[string]string `toml:"env"`
+	AllowCommands []string          `toml:"allow_commands"`
+	DenyCommands  []string          `toml:"deny_commands"`
+	AllowHTTP     bool              `toml:"allow_http"`
+	AllowDomains  []string          `toml:"allow_domains"`
+	AllowMCP      []string          `toml:"allow_mcp"`
+	DenyMCP       []string          `toml:"deny_mcp"`
+	DenyPaths     []string          `toml:"deny_paths"`
+	MCPConfig     string            `toml:"mcp_config"`
+}
+
 // defaultVerifierCommand is a headless Claude that can read and nothing else:
 // no settings files (whose allow rules may permit writes), no MCP servers, a
 // read-only tool set, and dontAsk, which denies anything the allowlist doesn't
@@ -136,6 +174,32 @@ var defaultVerifierCommand = []string{
 	"--permission-mode", "dontAsk",
 	"--tools", "Read,Grep,Glob,Bash,WebFetch",
 	"--allowedTools", strings.Join(claudeCoreAllowedTools, ","),
+	"--disallowedTools", strings.Join(claudeKubectlCredentialDenies, ","),
+}
+
+// claudeKubectlCredentialDenies keep kubectl on the kubeconfig and the
+// credentials the verifier's environment selects ([verifier] env): no other
+// kubeconfig file, user, token, client key or impersonation, and no kubectl
+// config view (which prints credentials) or config writes. A read-only verb
+// run with another kubeconfig would still read with that file's credentials.
+var claudeKubectlCredentialDenies = []string{
+	"Bash(kubectl *--kubeconfig*)", "Bash(kubectl *--user*)", "Bash(kubectl *--token*)",
+	"Bash(kubectl *--as*)", "Bash(kubectl *--password*)",
+	"Bash(kubectl *--client-key*)", "Bash(kubectl *--client-certificate*)",
+	"Bash(kubectl *config view*)", "Bash(kubectl *config set*)", "Bash(kubectl *config unset*)",
+	"Bash(kubectl *config use*)", "Bash(kubectl *config delete*)", "Bash(kubectl *config rename*)",
+}
+
+// kubectlConfigReads are the kubectl config subcommands allow_commands may
+// name, exactly as "kubectl config <subcommand>": they print context names
+// and nothing from the users or clusters. Every other kubectl config
+// subcommand either writes the kubeconfig or prints credentials.
+var kubectlConfigReads = map[string]bool{"get-contexts": true, "current-context": true}
+
+// isKubectlConfigRead reports whether tokens are exactly one of
+// kubectlConfigReads.
+func isKubectlConfigRead(tokens []string) bool {
+	return len(tokens) == 3 && strings.EqualFold(tokens[0], "kubectl") && tokens[1] == "config" && kubectlConfigReads[tokens[2]]
 }
 
 var claudeCoreBashAllowedTools = []string{
@@ -372,6 +436,10 @@ func agyCoreTokenDenyRules() []string {
 	out = append(out, agyDenyTokenAtAnyPos("kubectl", 10, kubectlSecretTok)...)
 	// Always deny mutating or privileged kubectl verbs even after leading flags.
 	out = append(out, agyKubectlMutatingDenyRules()...)
+	// Always deny kubectl flags that swap the credentials the verifier's
+	// environment selects: another kubeconfig, user, token, client key or
+	// impersonation.
+	out = append(out, agyDenyTokenAtAnyPos("kubectl", 10, `^--(?:kubeconfig|token|as|as-group|as-uid|as-user-extra|user|username|password|client-key|client-certificate)(?:=.*)?$`)...)
 	// Always deny git global config/repo-redirection/exec-path flags (-c, -C,
 	// --config-env, --git-dir, --work-tree, --exec-path), mutating git --no-pager
 	// subcommands, and --output anywhere. Include single-token full-string
@@ -465,9 +533,14 @@ func (v VerifierConfig) hasPolicyFields() bool {
 }
 
 var (
-	verifierCmdNameRE            = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	verifierReadOnlyVerbWildRE   = regexp.MustCompile(`^(?:describe|list|get|head)-\*$`)
-	verifierMCPIdentRE           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	verifierCmdNameRE          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	verifierReadOnlyVerbWildRE = regexp.MustCompile(`^(?:describe|list|get|head)-\*$`)
+	verifierMCPIdentRE         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	// verifierContextValRE is a --context value: a kubeconfig context name,
+	// which may be a cloud resource name such as
+	// "arn:aws:eks:region:account:cluster/name".
+	verifierContextValRE         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/-]*$`)
+	verifierEnvKeyRE             = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	verifierDomainRE             = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 	verifierShellMetaChars       = ";|&><`$(){}\r\n\x00?"
 	verifierForbiddenExecutables = map[string]bool{
@@ -626,6 +699,9 @@ func parseAllowCommand(raw string) (parsedAllowCommand, error) {
 	if verifierForbiddenExecutables[lowerExe] {
 		return parsedAllowCommand{}, fmt.Errorf("allow_commands %q: executable %q is forbidden in read-only verifier", raw, exe)
 	}
+	if isKubectlConfigRead(fields) {
+		return parsedAllowCommand{raw: trimmed, exe: lowerExe, tokens: fields}, nil
+	}
 
 	var subcommands []string
 	var hasProfile bool
@@ -666,7 +742,11 @@ func parseAllowCommand(raw string) (parsedAllowCommand, error) {
 					return parsedAllowCommand{}, fmt.Errorf("allow_commands %q: flag %q requires a value", raw, flagName)
 				}
 				val := fields[i+1]
-				if strings.HasPrefix(val, "-") || strings.Contains(val, "*") || !verifierCmdNameRE.MatchString(val) {
+				valRE := verifierCmdNameRE
+				if flagName == "--context" {
+					valRE = verifierContextValRE
+				}
+				if strings.HasPrefix(val, "-") || strings.Contains(val, "*") || !valRE.MatchString(val) {
 					return parsedAllowCommand{}, fmt.Errorf("allow_commands %q: invalid value %q for flag %q", raw, val, flagName)
 				}
 				if flagName == "--profile" {
@@ -1256,6 +1336,9 @@ func (v VerifierConfig) validate() error {
 	default:
 		return fmt.Errorf("unknown verifier backend %q", v.Backend)
 	}
+	if err := validateVerifierEnv("[verifier] env", v.Env); err != nil {
+		return err
+	}
 	if err := v.validateFallback(); err != nil {
 		return err
 	}
@@ -1308,6 +1391,10 @@ func (v VerifierConfig) validate() error {
 		p, err := parseAllowCommand(raw)
 		if err != nil {
 			return fmt.Errorf("[verifier] %w", err)
+		}
+		if v.Backend == "agy" && isKubectlConfigRead(p.tokens) {
+			// agy's built-in deny of every kubectl config subcommand stays.
+			return fmt.Errorf("[verifier] allow_commands %q: kubectl config reads require backend \"claude\"", raw)
 		}
 		for _, rule := range compileAgyAllowCommands(p) {
 			if pat, ok := strings.CutPrefix(rule, "command(regex:"); ok {
@@ -1379,6 +1466,11 @@ func (v VerifierConfig) validate() error {
 // backend names only, no duplicates, never the primary backend, and no
 // custom command, whose boundary quartermaster does not know.
 func (v VerifierConfig) validateFallback() error {
+	for _, name := range slices.Sorted(maps.Keys(v.FallbackConfig)) {
+		if !slices.Contains(v.Fallback, name) {
+			return fmt.Errorf("[verifier] fallback_config %q: not a backend named in fallback", name)
+		}
+	}
 	if len(v.Fallback) == 0 {
 		return nil
 	}
@@ -1401,7 +1493,75 @@ func (v VerifierConfig) validateFallback() error {
 		}
 		seen[name] = true
 	}
+	// Each fallback is checked as the primary of its backend would be, so
+	// the built-in denies and the live-readonly rules hold for every attempt.
+	for _, name := range v.Fallback {
+		fc := v.FallbackConfig[name]
+		if fc.Minutes < 0 {
+			return fmt.Errorf("[verifier] fallback_config %q: minutes %d is negative", name, fc.Minutes)
+		}
+		if err := validateVerifierEnv(fmt.Sprintf("[verifier] fallback_config %q: env", name), fc.Env); err != nil {
+			return err
+		}
+		if err := v.fallbackVerifier(name).validate(); err != nil {
+			return fmt.Errorf("[verifier] fallback_config %q: %w", name, err)
+		}
+	}
 	return nil
+}
+
+// verifierEnvReserved reports whether k is the verifier's own to set or
+// scrub, or a dynamic-loader variable that would inject code into it:
+// [verifier] env may not set any of them.
+func verifierEnvReserved(k string) bool {
+	if k == "BEADS_ACTOR" || k == "BD_READONLY" || isScrubbedVerifierEnv(k) {
+		return true
+	}
+	u := strings.ToUpper(k)
+	return strings.HasPrefix(u, "LD_") || strings.HasPrefix(u, "DYLD_")
+}
+
+// validateVerifierEnv checks an env table: portable names, none reserved,
+// one-line values.
+func validateVerifierEnv(where string, env map[string]string) error {
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		if !verifierEnvKeyRE.MatchString(k) {
+			return fmt.Errorf("%s %q: not a valid environment variable name", where, k)
+		}
+		if verifierEnvReserved(k) {
+			return fmt.Errorf("%s %q: reserved for the verifier's own identity and isolation", where, k)
+		}
+		if strings.ContainsAny(env[k], "\x00\r\n") {
+			return fmt.Errorf("%s %q: the value must be a single line", where, k)
+		}
+	}
+	return nil
+}
+
+// mergeVerifierEnv lays over on base; nil when both are empty.
+func mergeVerifierEnv(base, over map[string]string) map[string]string {
+	if len(base) == 0 && len(over) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(over))
+	maps.Copy(out, base)
+	maps.Copy(out, over)
+	return out
+}
+
+// verifierEnvContext is env in a stable form, to bind a verdict to the
+// environment it ran under; "" when there is none, so a configuration
+// without env keeps the contexts it had.
+func verifierEnvContext(env map[string]string) string {
+	if len(env) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("env\x00")
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		b.WriteString(k + "=" + expandHome(env[k]) + "\x00")
+	}
+	return b.String()
 }
 
 // backendName names the backend a verdict came from: "custom" for the
@@ -1416,12 +1576,39 @@ func (v VerifierConfig) backendName() string {
 	return "claude"
 }
 
-// chain is the primary backend followed by each fallback with its strict
-// defaults; only the time limit carries over.
+// chain is the primary backend followed by each fallback.
 func (v VerifierConfig) chain() []VerifierConfig {
 	out := []VerifierConfig{v}
 	for _, name := range v.Fallback {
-		out = append(out, VerifierConfig{Backend: name, Minutes: v.Minutes})
+		out = append(out, v.fallbackVerifier(name))
+	}
+	return out
+}
+
+// fallbackVerifier is what fallback backend name runs with: its
+// [verifier.fallback_config.<name>] table, or its strict defaults when it
+// has none. Only the time limit (unless the table sets its own) and env
+// carry over from the primary; the table's env is laid over [verifier] env.
+func (v VerifierConfig) fallbackVerifier(name string) VerifierConfig {
+	fc := v.FallbackConfig[name]
+	out := VerifierConfig{
+		Backend:       name,
+		Mode:          fc.Mode,
+		Model:         fc.Model,
+		ModelFamilies: fc.ModelFamilies,
+		Minutes:       v.Minutes,
+		Env:           mergeVerifierEnv(v.Env, fc.Env),
+		AllowCommands: fc.AllowCommands,
+		DenyCommands:  fc.DenyCommands,
+		AllowHTTP:     fc.AllowHTTP,
+		AllowDomains:  fc.AllowDomains,
+		AllowMCP:      fc.AllowMCP,
+		DenyMCP:       fc.DenyMCP,
+		DenyPaths:     fc.DenyPaths,
+		MCPConfig:     fc.MCPConfig,
+	}
+	if fc.Minutes > 0 {
+		out.Minutes = fc.Minutes
 	}
 	return out
 }
@@ -1627,6 +1814,7 @@ func (v VerifierConfig) claudeVerifierCommand() []string {
 		"Bash(quartermaster memory set:*)", "Bash(quartermaster memory delete:*)",
 		"Bash(quartermaster distill scan:*)", "Bash(quartermaster distill approve:*)", "Bash(quartermaster distill dismiss:*)",
 	}
+	disallowed = append(disallowed, claudeKubectlCredentialDenies...)
 	for _, p := range verifierSensitivePaths() {
 		disallowed = append(disallowed, "Read("+p+")", "Read("+p+"/**)")
 	}
@@ -1777,6 +1965,7 @@ func liveVerifierContext(v VerifierConfig, prompt string) string {
 	for _, a := range argv {
 		_, _ = h.Write([]byte(a + "\x00"))
 	}
+	_, _ = h.Write([]byte(verifierEnvContext(v.Env)))
 	_, _ = h.Write([]byte(prompt))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -2554,16 +2743,28 @@ func isScrubbedVerifierEnv(k string) bool {
 	return false
 }
 
-// verifierEnv builds an isolated environment for any verifier subprocess and
-// pins BEADS_ACTOR=verifier and BD_READONLY=1 without duplicates.
-func verifierEnv(env []string) []string {
-	out := make([]string, 0, len(env)+2)
+// verifierEnv builds an isolated environment for any verifier subprocess:
+// env scrubbed, then overrides ([verifier] env) laid over it so they win over
+// whatever the closer exported, and BEADS_ACTOR=verifier and BD_READONLY=1
+// pinned last, without duplicates. A reserved key in overrides is dropped
+// even if it got past config validation.
+func verifierEnv(env []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(env)+len(overrides)+2)
 	for _, kv := range scrubVerifierEnv(env) {
 		k, _, _ := strings.Cut(kv, "=")
 		if k == "BEADS_ACTOR" || k == "BD_READONLY" {
 			continue
 		}
+		if _, set := overrides[k]; set && !verifierEnvReserved(k) {
+			continue
+		}
 		out = append(out, kv)
+	}
+	for _, k := range slices.Sorted(maps.Keys(overrides)) {
+		if verifierEnvReserved(k) || !verifierEnvKeyRE.MatchString(k) {
+			continue
+		}
+		out = append(out, k+"="+expandHome(overrides[k]))
 	}
 	return append(out, "BEADS_ACTOR=verifier", "BD_READONLY=1")
 }
@@ -2591,8 +2792,9 @@ func runVerifierSingle(ctx context.Context, v VerifierConfig, dir, prompt string
 	cmd.Dir = dir
 	cmd.Stdin = stdin
 	// The verifier is its own actor and never inherits a parent worker's
-	// nested-agent session or pane identity.
-	cmd.Env = verifierEnv(os.Environ())
+	// nested-agent session or pane identity; [verifier] env wins over the
+	// closer's.
+	cmd.Env = verifierEnv(os.Environ(), v.Env)
 	// Bound the whole invocation (wrappers and helpers) on timeout/cancel
 	// rather than leaving orphan subprocesses behind.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -3367,6 +3569,51 @@ func escalateVerify(env closeEnv, id string, note func(string), head, reason, re
 	return env.setStatus(id, StatusNeedsMe)
 }
 
+// closeVerifierContext is what a close's pass binds to: the whole chain when
+// there are fallbacks (any backend of it may produce the pass), otherwise
+// the primary's own boundary.
+func closeVerifierContext(cfg Config, chain []verifierLink, chainContext string) string {
+	switch {
+	case len(chain) > 1:
+		return chainContext
+	case cfg.Verifier.Backend == "pi":
+		return piVerifierContext(cfg.Verifier, chain[0].prompt)
+	case cfg.Verifier.Backend == "agy" || cfg.Verifier.isLiveReadOnly():
+		return liveVerifierContext(cfg.Verifier, chain[0].prompt)
+	}
+	return ""
+}
+
+// runVerifierChain runs chain on b in order until a verdict on the evidence
+// (pass or fail), passing over the fallbacks in absent, and reports how each
+// attempt ended. It records nothing: close records the outcome, and a dry run
+// only prints it. A candidate pass rejected at the coverage boundary ends the
+// run with that error.
+func runVerifierChain(cfg Config, b Bead, chain []verifierLink, absent []string, verifierContext string, now time.Time, w io.Writer) ([]verifierAttempt, *protocol.ProtocolError) {
+	var attempts []verifierAttempt
+	for i, l := range chain {
+		if i > 0 && slices.Contains(absent, l.cfg.backendName()) {
+			attempts = append(attempts, verifierAttempt{backend: l.cfg.backendName(), outcome: verifierAbsent, err: errVerifierNotOnPath})
+			continue
+		}
+		if i > 0 {
+			fmt.Fprintf(w, "%s: %s; running fallback verifier %s...\n", b.ID, attempts[i-1].reason(), l.cfg.backendName())
+		}
+		a, covErr := l.attempt(cfg, b, verifierContext, now)
+		if covErr != nil {
+			return attempts, covErr
+		}
+		if i > 0 && a.outcome == verifierInfra && verifierNotInstalled(a.err) {
+			a.outcome = verifierAbsent
+		}
+		attempts = append(attempts, a)
+		if a.outcome == verifierPass || a.outcome == verifierFail {
+			break
+		}
+	}
+	return attempts, nil
+}
+
 // verify runs the verifier on an in-scope bead unless a fresh pass is on
 // record, and records how the run ended. It returns nil only on a pass.
 func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(string), w io.Writer) error {
@@ -3379,19 +3626,8 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		return err
 	}
 	chain := verifierChain(cfg, env, b)
-	prompt := chain[0].prompt
 	chainContext := chainVerifierContext(chain)
-	var verifierContext string
-	switch {
-	case len(chain) > 1:
-		// Any backend of the chain may produce the pass, so a pass binds to
-		// the chain rather than to the primary alone.
-		verifierContext = chainContext
-	case cfg.Verifier.Backend == "pi":
-		verifierContext = piVerifierContext(cfg.Verifier, prompt)
-	case cfg.Verifier.Backend == "agy" || cfg.Verifier.isLiveReadOnly():
-		verifierContext = liveVerifierContext(cfg.Verifier, prompt)
-	}
+	verifierContext := closeVerifierContext(cfg, chain, chainContext)
 	fails, fresh := verifyRounds(recs, b.ID, now.Add(-passFresh))
 	if fresh && verifierContext != "" {
 		for i := len(recs) - 1; i >= 0; i-- {
@@ -3420,27 +3656,10 @@ func verify(cfg Config, env closeEnv, b Bead, reason, why string, note func(stri
 		return errVerifyUnverifiable
 	}
 	fmt.Fprintf(w, "%s: running the verifier (%s)...\n", b.ID, why)
-	var attempts []verifierAttempt
-	for i, l := range chain {
-		if i > 0 && slices.Contains(absent, l.cfg.backendName()) {
-			attempts = append(attempts, verifierAttempt{backend: l.cfg.backendName(), outcome: verifierAbsent, err: errVerifierNotOnPath})
-			continue
-		}
-		if i > 0 {
-			fmt.Fprintf(w, "%s: %s; running fallback verifier %s...\n", b.ID, attempts[i-1].reason(), l.cfg.backendName())
-		}
-		a, covErr := l.attempt(cfg, b, verifierContext, now)
-		if covErr != nil {
-			fmt.Fprintf(w, "%s: %s\n", b.ID, covErr.Message)
-			return fmt.Errorf("%w: %w", errVerifyCoverageRejected, covErr)
-		}
-		if i > 0 && a.outcome == verifierInfra && verifierNotInstalled(a.err) {
-			a.outcome = verifierAbsent
-		}
-		attempts = append(attempts, a)
-		if a.outcome == verifierPass || a.outcome == verifierFail {
-			break
-		}
+	attempts, covErr := runVerifierChain(cfg, b, chain, absent, verifierContext, now, w)
+	if covErr != nil {
+		fmt.Fprintf(w, "%s: %s\n", b.ID, covErr.Message)
+		return fmt.Errorf("%w: %w", errVerifyCoverageRejected, covErr)
 	}
 	last := attempts[verdictAttempt(attempts)]
 	summary := last.summary + fallbackAudit(attempts)
