@@ -49,10 +49,9 @@ with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
   `review:required` review always run, and their failures go back to the
   worker. You are reached only for stop lines, human-only input,
   product calls no run can settle, dead ends, and exhausted verification
+  ([details](docs/configuration.md#automated-verification-and-human-approvals)).
   A criterion passes only on evidence the verifier observed itself, never
-  on a transcript or capture of it
-  ([details](docs/configuration.md#automated-verification-and-human-approvals),
-  [design](docs/design/verification.md)).
+  on a transcript or capture of it ([design](docs/design/verification.md)).
 - **The task store is the only state; external tools stay optional.** Statuses, notes,
   questions, and memories live in Quartermaster's PostgreSQL task store
   (`quartermaster task` and `quartermaster memory`), so any session — including the
