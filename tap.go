@@ -802,8 +802,6 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/desk/tasks/", tapDenyFraming(s.handleDeskTasks))
 	mux.HandleFunc("/desk/plan", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/desk/plan/", tapDenyFraming(s.handleInboxPlan))
-	mux.HandleFunc("/desk/distill", tapDenyFraming(s.handleInboxDistill))
-	mux.HandleFunc("/desk/distill/", tapDenyFraming(s.handleInboxDistill))
 	mux.HandleFunc("/desk/auth/login/options", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnLoginOptions)))
 	mux.HandleFunc("/desk/auth/login/verify", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnLoginVerify)))
 	mux.HandleFunc("/desk/auth/logout", tapDenyFraming(tapDeskSecurityHeaders(s.handleWebAuthnLogout)))
@@ -833,8 +831,6 @@ func (s *tapServer) handler() http.Handler {
 	mux.HandleFunc("/inbox/desk/", tapDenyFraming(tapDeskSecurityHeaders(s.handleInboxDeskNotFound)))
 	mux.HandleFunc("/inbox/plan", tapDenyFraming(s.handleInboxPlan))
 	mux.HandleFunc("/inbox/plan/", tapDenyFraming(s.handleInboxPlan))
-	mux.HandleFunc("/inbox/distill", tapDenyFraming(s.handleInboxDistill))
-	mux.HandleFunc("/inbox/distill/", tapDenyFraming(s.handleInboxDistill))
 	mux.HandleFunc("/inbox/", tapDenyFraming(s.handleInboxSubpath))
 
 	mux.HandleFunc("/events", tapDenyFraming(s.handleEvents))

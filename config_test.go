@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1703,4 +1704,30 @@ func TestConfigDeskResponsesOnly(t *testing.T) {
 			t.Fatalf("loadConfig() err = %v, want unknown setting", err)
 		}
 	})
+}
+
+// [distill] is retired with the distill command: a config that still has the
+// table, with values the old validation refused, loads through both the
+// config loader and the operator preferences reload.
+func TestRetiredDistillConfigIsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir, repoDir := filepath.Join(dir, "config"), filepath.Join(dir, "repo")
+	for _, d := range []string{cfgDir, repoDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("QUARTERMASTER_STATE_DIR", filepath.Join(dir, "state"))
+	raw := fmt.Sprintf("repo = %q\n[distill]\nenabled = true\nwindow_days = 0\nmin_occurrences = -1\ndecisions = true\n", repoDir)
+	path := filepath.Join(cfgDir, "config.toml")
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(); err != nil {
+		t.Fatalf("loadConfig with a retired [distill] table: %v", err)
+	}
+	if _, err := decodeAndValidateOperatorConfig([]byte(raw), path); err != nil {
+		t.Fatalf("operator preferences with a retired [distill] table: %v", err)
+	}
 }

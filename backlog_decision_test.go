@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -134,50 +133,6 @@ func TestBacklogPlanFormAndResult(t *testing.T) {
 	}
 }
 
-func TestBacklogDistillFormAndResult(t *testing.T) {
-	_, cfgDir := setupDistillTestDirs(t)
-	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
-	cfg := defaultConfig()
-	cfg.Tap = TapConfig{Enabled: true, Devices: []string{"iphone181"}}
-	prop := DistillProposal{
-		ID: distillProposalID(distillKindMemory, "lesson:backlog"), Kind: distillKindMemory, Status: distillStatusPending,
-		Class: 3, Signal: "lesson", NormalizedKey: "lesson:backlog", Summary: "Remember a backlog lesson", Occurrences: 1,
-		FirstSeen: now.Add(-time.Hour), LastSeen: now.Add(-time.Hour),
-		Action: DistillAction{MemoryKey: "lesson-backlog", MemoryValue: "a backlog lesson"},
-	}
-	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{prop}}); err != nil {
-		t.Fatal(err)
-	}
-	var remembered []string
-	dEnv := distillEnv{
-		cfg: cfg, now: func() time.Time { return now },
-		configPath: func() string { return cfgDir + "/config.toml" },
-		remember:   func(key, value string) error { remembered = append(remembered, key); return nil },
-		journal:    appendJournal,
-	}
-	s := newTestInboxServer(t, cfg, promptEnv{cfg: cfg}, &tapInboxEnv{
-		active: func() ([]Bead, error) { return nil, nil }, agents: func() ([]Agent, error) { return nil, nil },
-		loadState: func() TickerState { return TickerState{} }, loadSnooze: func() SnoozeState { return SnoozeState{} }, distill: &dEnv,
-	}, "iphone181")
-	s.now = func() time.Time { return now }
-	path := "/desk/distill/" + prop.ID + "/approve"
-	rec := backlogRequest(s, http.MethodGet, path, nil, backlogFormMedia)
-	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), backlogFormMedia) {
-		t.Fatalf("backlog distill form = %d %q (%q)", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
-	}
-	var form backlogDecisionForm
-	if err := json.NewDecoder(rec.Body).Decode(&form); err != nil {
-		t.Fatal(err)
-	}
-	if form.Kind != "proposal" || form.Target != prop.ID || form.Token == "" || !strings.Contains(form.Text, "backlog lesson") {
-		t.Fatalf("distill form = %+v", form)
-	}
-	rec = backlogRequest(s, http.MethodPost, path, url.Values{"token": {form.Token}}, backlogResultMedia)
-	if rec.Code != http.StatusOK || rec.Header().Get("X-Quartermaster-Tap-Outcome") != "approved" || len(remembered) != 1 {
-		t.Fatalf("backlog distill result = %d outcome=%q body=%q remembered=%v", rec.Code, rec.Header().Get("X-Quartermaster-Tap-Outcome"), rec.Body.String(), remembered)
-	}
-}
-
 func TestBacklogCatchupClearPersistsWebCursor(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
@@ -274,13 +229,8 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 			Details:  "checks are green",
 		}},
 		Plans: []inboxPlan{{Bead: "t-plan", Digest: "abc123", ShortDigest: "abc123", Title: "Apply prod change", ApprovePath: "/desk/plan/abc123", Class: 8, Why: "waiting for approval"}},
-		Proposals: []inboxDistillProposal{{
-			ID: "dp-1", Summary: "Remember the safe check", Signal: "seen twice", Class: 3,
-			ApprovePath: "/desk/distill/dp-1/approve", DismissPath: "/desk/distill/dp-1/dismiss",
-			SourceBeads: []string{"t-work"},
-		}},
 	}
-	enrichCatchupBacklog(&snap, "lin-test", true)
+	enrichCatchupBacklog(&snap, "lin-test")
 	byTask := map[string]CatchupAction{}
 	for _, a := range snap.Catchup.Actions {
 		byTask[a.Task] = a
@@ -293,15 +243,6 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 	// else identifies the decision is its subject.
 	if plan := byTask["t-plan"]; plan.Kind != "plan" || plan.Path != "/desk/plan/abc123" || plan.Subject != "abc123" || plan.Hash != "" {
 		t.Fatalf("plan action = %+v", plan)
-	}
-	var prop CatchupAction
-	for _, a := range snap.Catchup.Actions {
-		if a.Kind == "proposal" {
-			prop = a
-		}
-	}
-	if prop.Task != "" || prop.Subject != "dp-1" || prop.Hash != "" || len(prop.Choices) != 2 || prop.Choices[0].Path != "/desk/distill/dp-1/approve" || prop.Choices[1].Path != "/desk/distill/dp-1/dismiss" {
-		t.Fatalf("proposal action = %+v", prop)
 	}
 	// Every item has an ID, and no two share one.
 	ids := map[string]string{}
@@ -317,59 +258,8 @@ func TestEnrichCatchupBacklogAddsActionablePaths(t *testing.T) {
 	if decide.ID != legacyDecisionID("lin-test", "question", "t-decide", decide.Hash) || decide.Subject != decide.Hash || decide.Hash == "" {
 		t.Fatalf("a question's ID is not the one /v1/decisions and the board derive: %+v", decide)
 	}
-	if !strings.Contains(snap.Catchup.Headline, "4 need you") {
-		t.Fatalf("headline = %q, want queue count including plan and proposal", snap.Catchup.Headline)
-	}
-}
-
-// A distill proposal is a suggestion nothing waits on. By default it is not
-// in the decision queue or its count; [distill] decisions puts it back.
-func TestEnrichCatchupBacklogLeavesProposalsOutByDefault(t *testing.T) {
-	build := func(proposalsAreDecisions bool) inboxSnapshot {
-		c := buildCatchup(catchupFixtureDigest(), t0.Add(-2*time.Hour))
-		snap := inboxSnapshot{
-			Catchup: &c,
-			Plans:   []inboxPlan{{Bead: "t-plan", Digest: "abc123", ShortDigest: "abc123", Title: "Apply prod change", ApprovePath: "/desk/plan/abc123", Class: 8}},
-			Proposals: []inboxDistillProposal{
-				{ID: "dp-1", Summary: "Remember the safe check", Class: 3, ApprovePath: "/desk/distill/dp-1/approve", DismissPath: "/desk/distill/dp-1/dismiss"},
-				{ID: "dp-2", Summary: "Allow a read-only command", Class: 9, ApprovePath: "/desk/distill/dp-2/approve", DismissPath: "/desk/distill/dp-2/dismiss"},
-			},
-		}
-		enrichCatchupBacklog(&snap, "lin-test", proposalsAreDecisions)
-		return snap
-	}
-	kinds := func(snap inboxSnapshot) map[string]int {
-		out := map[string]int{}
-		for _, a := range snap.Catchup.Actions {
-			out[a.Kind]++
-		}
-		return out
-	}
-	off, on := build(false), build(true)
-	if got := kinds(off); got["proposal"] != 0 || got["plan"] != 1 {
-		t.Fatalf("default queue kinds = %v, want the plan and no proposal", got)
-	}
-	if got := kinds(on); got["proposal"] != 2 || got["plan"] != 1 {
-		t.Fatalf("queue kinds with [distill] decisions = %v, want both proposals", got)
-	}
-	if len(on.Catchup.Actions) != len(off.Catchup.Actions)+2 {
-		t.Fatalf("queue lengths %d and %d differ by more than the proposals", len(on.Catchup.Actions), len(off.Catchup.Actions))
-	}
-	// The count the operator sees follows the queue.
-	if want := fmt.Sprintf("%d need you", len(off.Catchup.Actions)); !strings.Contains(off.Catchup.Headline, want) {
-		t.Fatalf("default headline = %q, want %q", off.Catchup.Headline, want)
-	}
-	if want := fmt.Sprintf("%d need you", len(on.Catchup.Actions)); !strings.Contains(on.Catchup.Headline, want) {
-		t.Fatalf("headline with [distill] decisions = %q, want %q", on.Catchup.Headline, want)
-	}
-	// The proposals themselves are still in the snapshot, for their review
-	// pages and for anything that lists them.
-	if len(off.Proposals) != 2 {
-		t.Fatalf("proposals in the default snapshot = %d, want 2", len(off.Proposals))
-	}
-	counts := inboxCounts{Questions: 1, Plans: 1, Proposals: 2}
-	if counts.decisions(false) != 2 || counts.decisions(true) != 4 || counts.Total() != 4 {
-		t.Fatalf("decision counts = %d by default, %d with proposals, total %d", counts.decisions(false), counts.decisions(true), counts.Total())
+	if !strings.Contains(snap.Catchup.Headline, "3 need you") {
+		t.Fatalf("headline = %q, want queue count including plan", snap.Catchup.Headline)
 	}
 }
 
@@ -382,7 +272,7 @@ func TestEnrichCatchupBacklogAddsReadyPRsAndResultsWithoutDisplacingDecisions(t 
 		},
 		HandoffResults: []inboxHandoffResult{{ID: "dlg-1", State: "completed", Bead: "t-dlg", Title: "Port the tests", Summary: "All green"}},
 	}
-	enrichCatchupBacklog(&snap, "lin-test", true)
+	enrichCatchupBacklog(&snap, "lin-test")
 	byKind := map[string]CatchupAction{}
 	for _, a := range snap.Catchup.Actions {
 		if _, dup := byKind[a.Kind]; dup {

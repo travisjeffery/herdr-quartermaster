@@ -22,9 +22,8 @@ import (
 //
 // The server re-reads the live decision behind <id> and mints the signed link
 // for exactly that answer, which the page then reads and posts through the
-// unchanged /tap/ route and passkey binding. Plans and proposals are answered
-// on routes that are not signed (/desk/plan/<digest>, /desk/distill/<id>/...),
-// and the snapshot keeps those paths.
+// unchanged /tap/ route and passkey binding. Plans are answered on a route
+// that is not signed (/desk/plan/<digest>), and the snapshot keeps that path.
 //
 // /inbox.json, /tap-links/<bead>, notifications and inbox event files keep
 // their links as before.

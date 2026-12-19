@@ -1512,40 +1512,6 @@ func (s *tapServer) resolveApprovalTargetForOptions(kind, token, rawChoice, rawT
 			Action: "approve",
 		}, 0, ""
 
-	case "distill":
-		if !s.fullCfg.Distill.enabled() {
-			return webAuthnApprovalTarget{}, http.StatusForbidden, "distill is disabled in config.toml"
-		}
-		claims, err := parseDistillTapToken(secret, strings.TrimSpace(token), now)
-		if err != nil {
-			status := http.StatusBadRequest
-			if errors.Is(err, errTapExpired) {
-				status = http.StatusGone
-			}
-			return webAuthnApprovalTarget{}, status, err.Error()
-		}
-		if claims.ProposalID != strings.TrimSpace(proposalID) || claims.Action != strings.TrimSpace(action) {
-			return webAuthnApprovalTarget{}, http.StatusBadRequest, "proposal token does not match this proposal or action"
-		}
-		if !strings.EqualFold(claims.Device, ident.Device) {
-			return webAuthnApprovalTarget{}, http.StatusForbidden, "proposal token was minted for another device"
-		}
-		reason := strings.TrimSpace(rawReason)
-		if claims.Action == "dismiss" && utf8.RuneCountInString(reason) > distillMaxReasonRunes {
-			return webAuthnApprovalTarget{}, http.StatusBadRequest, fmt.Sprintf("dismiss reason exceeds %d characters", distillMaxReasonRunes)
-		}
-		textHash := ""
-		if claims.Action == "dismiss" {
-			textHash = sha256HexIfNonEmpty(reason)
-		}
-		return webAuthnApprovalTarget{
-			Kind:     tapKindDistill,
-			Task:     claims.ProposalID,
-			Ref:      claims.ActionHash,
-			Action:   claims.Action,
-			TextHash: textHash,
-		}, 0, ""
-
 	default:
 		return webAuthnApprovalTarget{}, http.StatusBadRequest, "unsupported approval kind"
 	}

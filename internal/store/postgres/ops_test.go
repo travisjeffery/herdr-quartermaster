@@ -22,7 +22,6 @@ type opxEnv struct {
 	runs     *RunStore
 	reviews  *ReviewStore
 	verify   *VerifyStore
-	distill  *DistillStore
 	friction *FrictionStore
 	ops      *OpsStore
 }
@@ -39,7 +38,6 @@ func opxSetup(t *testing.T, opts OperationalOptions) *opxEnv {
 		runs:     NewRunStore(app, opts),
 		reviews:  NewReviewStore(app, opts),
 		verify:   NewVerifyStore(app, opts),
-		distill:  NewDistillStore(app, opts),
 		friction: NewFrictionStore(app, opts),
 		ops:      NewOpsStore(app, opts),
 	}
@@ -1411,7 +1409,6 @@ func opxTestOperationalStoresRoleBoundaries(t *testing.T, e *opxEnv) {
 	wRuns := NewRunStore(workerDB, opts)
 	wReviews := NewReviewStore(workerDB, opts)
 	wVerify := NewVerifyStore(workerDB, opts)
-	wDistill := NewDistillStore(workerDB, opts)
 
 	// Worker-permitted surfaces succeed end-to-end under qm_worker.
 	if rec, _, err := wFriction.Record(ctx, store.FrictionInput{
@@ -1481,7 +1478,6 @@ func opxTestOperationalStoresRoleBoundaries(t *testing.T, e *opxEnv) {
 		{"ListJobs", func() error { _, err := wRuns.ListJobs(ctx); return err }()},
 		{"ReviewStore.List", func() error { _, err := wReviews.List(ctx); return err }()},
 		{"VerifyStore.Load", func() error { _, err := wVerify.Load(ctx); return err }()},
-		{"DistillStore.Load", func() error { _, _, err := wDistill.Load(ctx); return err }()},
 		{"LoadAutonomy", func() error { _, _, err := wOps.LoadAutonomy(ctx); return err }()},
 		{"SetAutonomyStopped", wOps.SetAutonomyStopped(ctx, true, now)},
 		{"QueueOutbox", wOps.QueueOutbox(ctx, store.OutboxMessage{Agent: "a", Body: "x"})},

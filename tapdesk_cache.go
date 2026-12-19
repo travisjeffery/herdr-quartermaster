@@ -422,7 +422,6 @@ func (c *tapInboxCache) localStateStamp() (string, deskLocalStateStamp) {
 			filepath.Join(root, "autonomy-off"),
 			filepath.Join(root, "snooze.json"),
 			filepath.Join(root, "plans"),
-			filepath.Join(root, "distill", "proposals.json"),
 			filepath.Join(root, "desk", "daemon", "daemon.json"),
 		}
 	}

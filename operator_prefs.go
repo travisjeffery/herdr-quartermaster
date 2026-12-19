@@ -11,8 +11,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,8 +27,7 @@ import (
 //     operator preference files fail closed and report via degraded_sources
 //     (<state>/source-health.json) with bookmark_frozen = true.
 //   - Agents/coordinators never mutate operator preference files directly;
-//     proposed preference/rule changes route strictly through the Class 9
-//     operator-only `quartermaster distill` human-approval queue.
+//     they propose the exact edit to the operator, who makes it.
 
 const (
 	// SourceOperatorPrefs is the source-health key emitted in degraded_sources
@@ -41,12 +38,6 @@ const (
 	// operator preferences block appended to Layer 2 prompts.
 	coordinatorExecOperatorPrefsTag = "[quartermaster.operator-prefs]"
 
-	operatorPrefTargetRules        = "coordinator_rules"
-	operatorPrefTargetInstructions = "instructions"
-
-	operatorPrefOpAdd    = "add"
-	operatorPrefOpRemove = "remove"
-
 	operatorPrefsMaxBytes            = 1 << 20 // 1 MiB per file
 	operatorPrefsPromptMaxInstrRunes = 8000
 	operatorPrefsErrorPrefix         = "operator preferences: "
@@ -55,7 +46,6 @@ const (
 var (
 	errOperatorPrefsUnavailable = errors.New("operator preferences unavailable")
 	errOperatorPrefsMalformed   = errors.New("operator preferences malformed")
-	errOperatorPrefsReadOnly    = errors.New("operator preferences are read-only for agents")
 )
 
 // OperatorPrefs is a point-in-time read-only snapshot of operator policy and
@@ -99,167 +89,6 @@ type operatorPrefsLoadOpts struct {
 	// (defaulting to coordinatorHome()) whenever config.toml is present.
 	SyncCoordinatorDir bool
 	CoordinatorDir     string
-}
-
-// OperatorPrefChange describes one validated operator preference/rule edit
-// targeting operator-owned files under configDir().
-type OperatorPrefChange struct {
-	Target string
-	Op     string
-	Rule   string
-}
-
-func operatorConfigPath() string { return filepath.Join(configDir(), "config.toml") }
-
-// normalizeOperatorPrefTarget validates and normalizes the target field.
-// Only coordinator_rules and instructions are permitted; autonomy thresholds,
-// tap allowlists, verifier modes, and other policy tables cannot be proposed
-// through this surface.
-func normalizeOperatorPrefTarget(raw string) (string, error) {
-	t := strings.ToLower(strings.TrimSpace(raw))
-	if t == "" {
-		return operatorPrefTargetRules, nil
-	}
-	switch t {
-	case operatorPrefTargetRules, operatorPrefTargetInstructions:
-		return t, nil
-	default:
-		return "", fmt.Errorf("%w: unsupported operator preference target %q (want %s or %s)", errDistill, raw, operatorPrefTargetRules, operatorPrefTargetInstructions)
-	}
-}
-
-func normalizeOperatorPrefOp(raw string) (string, error) {
-	op := strings.ToLower(strings.TrimSpace(raw))
-	if op == "" {
-		return operatorPrefOpAdd, nil
-	}
-	switch op {
-	case operatorPrefOpAdd, operatorPrefOpRemove:
-		return op, nil
-	default:
-		return "", fmt.Errorf("%w: unsupported operator preference operation %q (want %s or %s)", errDistill, raw, operatorPrefOpAdd, operatorPrefOpRemove)
-	}
-}
-
-// validateOperatorPrefRule validates and normalizes an agent-proposed rule or
-// instruction line. Rules containing newlines, control/bidi characters, NUL
-// bytes, credentials, secrets, or sensitive URLs are refused rather than
-// silently mangled into operator policy.
-func validateOperatorPrefRule(target, op, rawRule string) (string, string, string, error) {
-	t, err := normalizeOperatorPrefTarget(target)
-	if err != nil {
-		return "", "", "", err
-	}
-	o, err := normalizeOperatorPrefOp(op)
-	if err != nil {
-		return "", "", "", err
-	}
-	if !utf8.ValidString(rawRule) || strings.ContainsRune(rawRule, 0) {
-		return "", "", "", fmt.Errorf("%w: proposed preference rule contains invalid UTF-8 or NUL bytes", errDistill)
-	}
-	if strings.ContainsAny(rawRule, "\r\n") {
-		return "", "", "", fmt.Errorf("%w: proposed preference rule must be a single line", errDistill)
-	}
-	trimmed := strings.TrimSpace(rawRule)
-	if trimmed == "" {
-		return "", "", "", fmt.Errorf("%w: proposed preference rule must not be empty", errDistill)
-	}
-	plain := strings.Join(strings.Fields(trimmed), " ")
-	if utf8.RuneCountInString(plain) > distillMaxValueRunes {
-		return "", "", "", fmt.Errorf("%w: proposed preference rule exceeds %d characters", errDistill, distillMaxValueRunes)
-	}
-	scrubbed := sanitizeDistillText(trimmed)
-	if scrubbed == "" || isOnlyRedacted(scrubbed) || scrubbed != plain {
-		return "", "", "", fmt.Errorf("%w: proposed preference rule contains disallowed control characters, secrets, or sensitive URLs", errDistill)
-	}
-	return t, o, plain, nil
-}
-
-// operatorPrefNormKey builds the deterministic deduplication key for an
-// operator_pref distill proposal without collapsing distinct numeric values.
-func operatorPrefNormKey(target, op, rule string) string {
-	canonical := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(rule)), " "))
-	sum := sha256.Sum256([]byte(target + "\x00" + op + "\x00" + canonical))
-	return fmt.Sprintf("operator_pref:%s:%s:%s", target, op, hex.EncodeToString(sum[:8]))
-}
-
-// resolvePathThroughSymlinks resolves path cleanly even when its leaf does not
-// exist yet by evaluating symlinks on the deepest existing ancestor.
-func resolvePathThroughSymlinks(p string) (string, error) {
-	if strings.TrimSpace(p) == "" {
-		return "", errors.New("empty path")
-	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved), nil
-	}
-	// Walk up to the deepest existing ancestor so symlinks on parent dirs are resolved.
-	var tail []string
-	cur := abs
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, resolved)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
-	}
-}
-
-func pathWithinClean(path, dir string) bool {
-	if path == "" || dir == "" {
-		return false
-	}
-	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-// isOperatorConfigPath reports whether targetPath refers to configDir() or any
-// file inside it (following symlinks on existing ancestors).
-func isOperatorConfigPath(targetPath string) bool {
-	cfgDir := configDir()
-	if strings.TrimSpace(targetPath) == "" || strings.TrimSpace(cfgDir) == "" {
-		return false
-	}
-	absTarget, errT := filepath.Abs(targetPath)
-	absCfg, errC := filepath.Abs(cfgDir)
-	if errT == nil && errC == nil && pathWithinClean(absTarget, absCfg) {
-		return true
-	}
-	resTarget, errRT := resolvePathThroughSymlinks(targetPath)
-	resCfg, errRC := resolvePathThroughSymlinks(cfgDir)
-	return errRT == nil && errRC == nil && pathWithinClean(resTarget, resCfg)
-}
-
-// guardOperatorPrefWrite enforces strict read-only separation on operator
-// preference/policy files under configDir(): workers, coordinators, and Layer 2
-// callers are refused and directed to `quartermaster distill propose`.
-func guardOperatorPrefWrite(cfg Config, targetPath, by string, isLayer2 bool) error {
-	if !isOperatorConfigPath(targetPath) {
-		return nil
-	}
-	op := cfg.operatorName()
-	if isLayer2 {
-		return fmt.Errorf("%w: %w: Layer 2 cannot directly mutate operator preferences (%s); route proposed edits through `quartermaster distill propose` for %s approval",
-			errOperatorPrefsReadOnly, errNotAutonomous, targetPath, op)
-	}
-	if !cfg.isOperator(by) {
-		return fmt.Errorf("%w: %w: direct writes to operator preferences (%s) are forbidden for %q; route proposed edits through `quartermaster distill propose` for %s approval",
-			errOperatorPrefsReadOnly, errNotAutonomous, targetPath, by, op)
-	}
-	return nil
 }
 
 // readOperatorRegularFile reads one operator-owned file under cfgDir strictly:
@@ -377,9 +206,6 @@ func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error)
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
 	if err := cfg.validateSchedules(); err != nil {
-		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
-	}
-	if err := cfg.validateDistill(&md); err != nil {
 		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
 	}
 	if err := cfg.validateWorktrees(); err != nil {
@@ -614,7 +440,7 @@ func formatOperatorPrefsForTurn(prefs OperatorPrefs) string {
 	})
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s\n", coordinatorExecOperatorPrefsTag, head)
-	b.WriteString("Read-only operator preferences reloaded fresh from disk (supersedes any earlier turn copy; never edit operator config or instructions directly — route proposed rule changes through `quartermaster distill propose --rule \"...\"` for operator approval):\n")
+	b.WriteString("Read-only operator preferences reloaded fresh from disk (supersedes any earlier turn copy; never edit operator config or instructions directly — propose the exact edit to the operator as a needs_me question instead):\n")
 	if len(prefs.CoordinatorRules) == 0 {
 		b.WriteString("Coordinator rules: (none)\n")
 	} else {
@@ -694,290 +520,6 @@ func appendOperatorPrefsBlock(base, block string) string {
 	return base + "\n" + block
 }
 
-func formatCoordinatorRulesTOML(rules []string) string {
-	if len(rules) == 0 {
-		return "coordinator_rules = []\n"
-	}
-	return formatTOMLStringArray("coordinator_rules", rules)
-}
-
-func formatOperatorPrefSnippet(target, op, rule string) string {
-	switch target {
-	case operatorPrefTargetInstructions:
-		if op == operatorPrefOpRemove {
-			return fmt.Sprintf("# Remove line from %s:\n# %s\n", instructionsPath(), rule)
-		}
-		return fmt.Sprintf("# Append to %s:\n%s\n", instructionsPath(), rule)
-	default:
-		if op == operatorPrefOpRemove {
-			return fmt.Sprintf("# Remove from top-level coordinator_rules in config.toml:\n# %q\n", rule)
-		}
-		return fmt.Sprintf("# Add to top-level coordinator_rules in config.toml:\n%s", formatCoordinatorRulesTOML([]string{rule}))
-	}
-}
-
-// applyOperatorPrefConfig applies a validated operator preference change to
-// config.toml or instructions.md. Direct writes by non-operator actors or
-// Layer 2 callers are strictly refused.
-func applyOperatorPrefConfig(cfg Config, cfgPath string, change OperatorPrefChange, by string, isLayer2 bool) (bool, error) {
-	target, op, rule, err := validateOperatorPrefRule(change.Target, change.Op, change.Rule)
-	if err != nil {
-		return false, err
-	}
-	targetPath := cfgPath
-	if target == operatorPrefTargetInstructions {
-		targetPath = filepath.Join(filepath.Dir(cfgPath), "instructions.md")
-	}
-	if err := guardOperatorPrefWrite(cfg, targetPath, by, isLayer2); err != nil {
-		return false, err
-	}
-	// Defense in depth: even for custom test cfgPath outside configDir(), still
-	// enforce strict operator-only authorization.
-	if isLayer2 || !cfg.isOperator(by) {
-		opName := cfg.operatorName()
-		return false, fmt.Errorf("%w: %w: operator preference writes require --by %s (not %q)", errOperatorPrefsReadOnly, errNotAutonomous, opName, by)
-	}
-
-	switch target {
-	case operatorPrefTargetRules:
-		return applyOperatorCoordinatorRuleConfig(cfgPath, op, rule)
-	case operatorPrefTargetInstructions:
-		return applyOperatorInstructionsConfig(targetPath, op, rule)
-	default:
-		return false, fmt.Errorf("%w: unsupported target %q", errDistill, target)
-	}
-}
-
-func applyOperatorCoordinatorRuleConfig(cfgPath, op, rule string) (bool, error) {
-	cfgReal, _ := resolvePathThroughSymlinks(filepath.Dir(cfgPath))
-	stateReal, _ := resolvePathThroughSymlinks(stateDir())
-	rawBytes, missing, err := readOperatorRegularFile(cfgPath, cfgReal, stateReal)
-	if err != nil {
-		return false, err
-	}
-	if missing {
-		return false, fmt.Errorf("%w: %s does not exist", errOperatorPrefsUnavailable, cfgPath)
-	}
-	fi, err := os.Stat(cfgPath)
-	if err != nil {
-		return false, fmt.Errorf("stat %s: %w", cfgPath, err)
-	}
-	mode := fi.Mode().Perm()
-	src := string(rawBytes)
-
-	existing, err := decodeAndValidateOperatorConfig(rawBytes, cfgPath)
-	if err != nil {
-		return false, fmt.Errorf("existing config.toml failed validation: %w", err)
-	}
-
-	var wantRules []string
-	switch op {
-	case operatorPrefOpAdd:
-		for _, cur := range existing.CoordinatorRules {
-			if strings.TrimSpace(cur) == rule {
-				return true, nil
-			}
-		}
-		wantRules = append(slices.Clone(existing.CoordinatorRules), rule)
-	case operatorPrefOpRemove:
-		found := false
-		for _, cur := range existing.CoordinatorRules {
-			if strings.TrimSpace(cur) == rule {
-				found = true
-				continue
-			}
-			wantRules = append(wantRules, cur)
-		}
-		if !found {
-			return true, nil
-		}
-	default:
-		return false, fmt.Errorf("%w: unsupported op %q", errDistill, op)
-	}
-
-	updated, err := updateCoordinatorRulesTOML(src, wantRules)
-	if err != nil {
-		return false, err
-	}
-
-	// Mandatory full TOML round-trip parse + config validation BEFORE atomic rename.
-	checkCfg, err := decodeAndValidateOperatorConfig([]byte(updated), cfgPath)
-	if err != nil {
-		return false, fmt.Errorf("updated config.toml failed round-trip validation: %w", err)
-	}
-	if !slices.Equal(checkCfg.CoordinatorRules, wantRules) {
-		return false, errors.New("updated config.toml did not produce expected top-level coordinator_rules")
-	}
-
-	if err := writeAtomicMode(cfgPath, []byte(updated), mode); err != nil {
-		return false, err
-	}
-	return false, nil
-}
-
-// updateCoordinatorRulesTOML surgically replaces or inserts top-level
-// `coordinator_rules` in config.toml while preserving comments, formatting,
-// and unrelated tables/keys.
-func updateCoordinatorRulesTOML(src string, rules []string) (string, error) {
-	formatted := formatCoordinatorRulesTOML(rules)
-	firstTablePos := len(src)
-	var keySpan *byteSpan
-
-	for pos := 0; pos < len(src); {
-		lineStart := pos
-		lineEnd := nextLineEnd(src, pos)
-		trimmed := strings.TrimLeft(src[lineStart:lineEnd], " \t")
-		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == '\n' || trimmed[0] == '\r' {
-			pos = lineEnd
-			continue
-		}
-		if trimmed[0] == '[' {
-			if _, ok := parseTOMLTableHeader(trimmed); ok {
-				firstTablePos = lineStart
-				break
-			}
-			pos = lineEnd
-			continue
-		}
-		eqRel := findTOMLEquals(src[lineStart:lineEnd])
-		if eqRel < 0 {
-			pos = lineEnd
-			continue
-		}
-		stmtEnd := scanTOMLValueEnd(src, lineStart+eqRel+1)
-		keyParts := splitTOMLKeyPath(strings.TrimSpace(src[lineStart : lineStart+eqRel]))
-		if len(keyParts) == 1 && keyParts[0] == "coordinator_rules" {
-			s := byteSpan{start: lineStart, end: stmtEnd}
-			keySpan = &s
-		}
-		pos = stmtEnd
-	}
-
-	if keySpan != nil {
-		return src[:keySpan.start] + formatted + src[keySpan.end:], nil
-	}
-	insertAt := trimTrailingBlankLines(src, 0, firstTablePos)
-	var b strings.Builder
-	b.WriteString(src[:insertAt])
-	if insertAt > 0 && src[insertAt-1] != '\n' {
-		b.WriteByte('\n')
-	}
-	b.WriteString(formatted)
-	if firstTablePos < len(src) && insertAt == firstTablePos {
-		b.WriteByte('\n')
-	}
-	b.WriteString(src[insertAt:])
-	return b.String(), nil
-}
-
-func applyOperatorInstructionsConfig(instrPath, op, rule string) (bool, error) {
-	cfgReal, _ := resolvePathThroughSymlinks(filepath.Dir(instrPath))
-	stateReal, _ := resolvePathThroughSymlinks(stateDir())
-	rawBytes, missing, err := readOperatorRegularFile(instrPath, cfgReal, stateReal)
-	if err != nil {
-		return false, err
-	}
-	mode := fs.FileMode(0o600)
-	if !missing {
-		if fi, err := os.Stat(instrPath); err == nil {
-			mode = fi.Mode().Perm()
-		}
-	}
-
-	var lines []string
-	if !missing && len(rawBytes) > 0 {
-		text := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
-		text = strings.TrimSuffix(text, "\n")
-		if text != "" {
-			lines = strings.Split(text, "\n")
-		}
-	}
-
-	switch op {
-	case operatorPrefOpAdd:
-		for _, line := range lines {
-			if strings.TrimSpace(line) == rule {
-				return true, nil
-			}
-		}
-		lines = append(lines, rule)
-	case operatorPrefOpRemove:
-		if missing {
-			return true, nil
-		}
-		filtered := make([]string, 0, len(lines))
-		found := false
-		for _, line := range lines {
-			if strings.TrimSpace(line) == rule {
-				found = true
-				continue
-			}
-			filtered = append(filtered, line)
-		}
-		if !found {
-			return true, nil
-		}
-		lines = filtered
-	default:
-		return false, fmt.Errorf("%w: unsupported op %q", errDistill, op)
-	}
-
-	var out []byte
-	if len(lines) > 0 {
-		out = []byte(strings.Join(lines, "\n") + "\n")
-	}
-	if err := os.MkdirAll(filepath.Dir(instrPath), 0o755); err != nil {
-		return false, err
-	}
-	if err := writeAtomicMode(instrPath, out, mode); err != nil {
-		return false, err
-	}
-	return false, nil
-}
-
-func operatorPrefSummary(target, op, rule string) string {
-	verb := "Add"
-	if op == operatorPrefOpRemove {
-		verb = "Remove"
-	}
-	label := "coordinator rule"
-	if target == operatorPrefTargetInstructions {
-		label = "operator instruction"
-	}
-	return truncateDesktopLine(fmt.Sprintf("%s %s: %s", verb, label, rule), distillMaxSummaryRunes)
-}
-
-func parseOperatorPrefRulePrefix(body string) (target, op, rest string) {
-	target = operatorPrefTargetRules
-	op = operatorPrefOpAdd
-	rest = strings.TrimSpace(body)
-	for strings.HasPrefix(rest, "[") {
-		end := strings.IndexByte(rest, ']')
-		if end <= 1 {
-			break
-		}
-		tag := strings.ToLower(strings.TrimSpace(rest[1:end]))
-		after := strings.TrimSpace(rest[end+1:])
-		switch tag {
-		case operatorPrefTargetRules, "rules":
-			target = operatorPrefTargetRules
-			rest = after
-		case operatorPrefTargetInstructions:
-			target = operatorPrefTargetInstructions
-			rest = after
-		case operatorPrefOpAdd:
-			op = operatorPrefOpAdd
-			rest = after
-		case operatorPrefOpRemove:
-			op = operatorPrefOpRemove
-			rest = after
-		default:
-			return target, op, rest
-		}
-	}
-	return target, op, rest
-}
-
 // sanitizeOperatorPrefError formats a redacted error message suitable for
 // exec.json and logs.
 func sanitizeOperatorPrefError(err error) string {
@@ -997,7 +539,45 @@ func operatorPrefsDegradedStatus() (SourceHealth, bool, error) {
 	return h, ok, nil
 }
 
-// formatOperatorPrefAuditLine builds a concise audit string for journal entries.
-func formatOperatorPrefAuditLine(id, by, via, target, op, rule string) string {
-	return fmt.Sprintf("%s by %s via %s: %s %s %s", id, by, via, op, target, strconv.Quote(rule))
+// resolvePathThroughSymlinks resolves path cleanly even when its leaf does not
+// exist yet by evaluating symlinks on the deepest existing ancestor.
+func resolvePathThroughSymlinks(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", errors.New("empty path")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	// Walk up to the deepest existing ancestor so symlinks on parent dirs are resolved.
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+	}
+}
+
+func pathWithinClean(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

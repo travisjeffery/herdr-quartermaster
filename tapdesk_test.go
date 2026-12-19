@@ -947,23 +947,6 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 		{At: now.Add(-30 * time.Second), Kind: planNeedsMe, Class: 8, Why: "waiting"},
 	}, now)
 
-	prop := DistillProposal{
-		ID:            distillProposalID(distillKindMemory, "lesson:desk-mount"),
-		Kind:          distillKindMemory,
-		Status:        distillStatusPending,
-		Class:         3,
-		Signal:        "lesson",
-		NormalizedKey: "lesson:desk-mount",
-		Summary:       "Remember desk mount route",
-		Occurrences:   1,
-		FirstSeen:     now,
-		LastSeen:      now,
-		Action:        DistillAction{MemoryKey: "lesson-desk-mount", MemoryValue: "use /desk"},
-	}
-	if err := saveDistillStore(DistillStore{Version: 1, Proposals: []DistillProposal{prop}}); err != nil {
-		t.Fatal(err)
-	}
-
 	dlg, err := CreateDelegation(DelegationRequest{Goal: "Ship /desk UI", Bead: "task-desk-1", CreatedBy: "operator"}, now)
 	if err != nil {
 		t.Fatal(err)
@@ -982,17 +965,6 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var remembered []string
-	dEnv := distillEnv{
-		cfg: cfg,
-		now: func() time.Time { return now },
-		remember: func(k, v string) error {
-			remembered = append(remembered, k+"="+v)
-			return nil
-		},
-		journal: appendJournal,
-	}
-
 	s, err := newTapServerWithConfig(cfg, promptEnv{
 		cfg:  cfg,
 		show: func(string) (Bead, error) { return planBead, nil },
@@ -1002,7 +974,6 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 		loadState:       func() TickerState { return TickerState{} },
 		loadSnooze:      func() SnoozeState { return SnoozeState{} },
 		listDelegations: ListDelegations,
-		distill:         &dEnv,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1060,8 +1031,6 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 	}
 	for _, want := range []string{
 		`/desk/plan/` + digest,
-		`/desk/distill/` + prop.ID + `/approve`,
-		`/desk/distill/` + prop.ID + `/dismiss`,
 	} {
 		if !strings.Contains(deskJSON.Body.String(), want) {
 			t.Errorf("GET /desk.json missing %q", want)
@@ -1126,7 +1095,7 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 		t.Fatalf("POST /desk/ack = %d %+v", rec.Code, reply)
 	}
 
-	// 4. Primary /desk/plan/<digest> and /desk/distill/<id>/<action> confirm + POST flows work with /desk links.
+	// 4. The primary /desk/plan/<digest> confirm + POST flow works with /desk links.
 	planGet := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/plan/"+digest, nil, nil, tapPhoneAddr)
 	if planGet.Code != http.StatusOK || !strings.Contains(planGet.Body.String(), `action="/desk/plan/`+digest+`"`) || !strings.Contains(planGet.Body.String(), `href="/desk">Back to Desk</a>`) {
 		t.Fatalf("GET /desk/plan/%s = %d %q", digest, planGet.Code, planGet.Body.String())
@@ -1136,16 +1105,6 @@ func TestTapDeskMountAndInboxBackwardsCompatibility(t *testing.T) {
 	planPost := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/plan/"+digest, strings.NewReader(url.Values{"token": {planTok}}.Encode()), formHeaders, tapPhoneAddr)
 	if planPost.Code != http.StatusOK || !strings.Contains(planPost.Body.String(), `href="/desk">Back to Desk</a>`) {
 		t.Fatalf("POST /desk/plan/%s = %d %q", digest, planPost.Code, planPost.Body.String())
-	}
-
-	distillGet := doDeskReq(s, http.MethodGet, tapGuardName+"/desk/distill/"+prop.ID+"/approve", nil, nil, tapPhoneAddr)
-	if distillGet.Code != http.StatusOK || !strings.Contains(distillGet.Body.String(), `action="/desk/distill/`+prop.ID+`/approve"`) || !strings.Contains(distillGet.Body.String(), `href="/desk">Back to Desk</a>`) {
-		t.Fatalf("GET /desk/distill/%s/approve = %d %q", prop.ID, distillGet.Code, distillGet.Body.String())
-	}
-	distillTok := extractHiddenToken(t, distillGet.Body.String())
-	distillPost := doDeskReq(s, http.MethodPost, tapGuardName+"/desk/distill/"+prop.ID+"/approve", strings.NewReader(url.Values{"token": {distillTok}}.Encode()), formHeaders, tapPhoneAddr)
-	if distillPost.Code != http.StatusOK || len(remembered) != 1 || !strings.Contains(distillPost.Body.String(), `href="/desk">Back to Desk</a>`) {
-		t.Fatalf("POST /desk/distill/%s/approve = %d remembered=%v body=%q", prop.ID, distillPost.Code, remembered, distillPost.Body.String())
 	}
 }
 

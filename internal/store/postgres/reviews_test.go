@@ -3,16 +3,14 @@ package postgres
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-func TestReviewVerifyDistillAndFrictionStores(t *testing.T) {
+func TestReviewVerifyAndFrictionStores(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC)
 	e := opxSetup(t, OperationalOptions{Now: func() time.Time { return now }})
@@ -161,136 +159,6 @@ func TestReviewVerifyDistillAndFrictionStores(t *testing.T) {
 	}
 	if vst, err := e.verify.Load(ctx); err != nil || len(vst.Verified) != 0 || len(vst.VerifyRepos) != 0 {
 		t.Fatalf("Verify.Load after empty Save: %+v err=%v", vst, err)
-	}
-
-	// DistillStore: upsert, sort order, scan watermark, replace by (kind, key).
-	if st, ok, err := e.distill.Load(ctx); err != nil || ok || st.Proposals == nil || st.Version != 1 {
-		t.Fatalf("Distill.Load empty: %+v ok=%v err=%v", st, ok, err)
-	}
-	mk := func(key, summary string, occ int) store.DistillProposal {
-		return store.DistillProposal{Kind: store.DistillKindMemory, Status: store.DistillStatusPending, Class: 3, Signal: "lesson",
-			NormalizedKey: key, Summary: summary, Occurrences: occ, FirstSeen: now, LastSeen: now,
-			Action: store.DistillAction{MemoryKey: key, MemoryValue: summary}}
-	}
-	if err := e.distill.UpsertProposal(ctx, mk("key-low", "low count", 1)); err != nil {
-		t.Fatalf("Distill.UpsertProposal 1: %v", err)
-	}
-	if err := e.distill.UpsertProposal(ctx, mk("key-high", "high count", 5)); err != nil {
-		t.Fatalf("Distill.UpsertProposal 2: %v", err)
-	}
-	if err := e.distill.SetLastScanAt(ctx, now); err != nil {
-		t.Fatalf("Distill.SetLastScanAt: %v", err)
-	}
-	pending, err := e.distill.ListProposals(ctx, store.DistillStatusPending)
-	if err != nil || len(pending) != 2 || pending[0].NormalizedKey != "key-high" || pending[0].ID != store.DistillProposalID(store.DistillKindMemory, "key-high") {
-		t.Fatalf("Distill.ListProposals order: %+v err=%v", pending, err)
-	}
-	updated := mk("key-low", "now approved", 2)
-	updated.ID = "dp-custom"
-	updated.Status = store.DistillStatusApproved
-	updated.ApprovedAt, updated.ApprovedBy = now, "tj"
-	if err := e.distill.UpsertProposal(ctx, updated); err != nil {
-		t.Fatalf("Distill.UpsertProposal replace: %v", err)
-	}
-	st, ok, err := e.distill.Load(ctx)
-	if err != nil || !ok || len(st.Proposals) != 2 || st.Proposals[0].Status != store.DistillStatusPending ||
-		st.Proposals[1].ID != "dp-custom" || !st.LastScanAt.Equal(now) || st.Proposals[1].Action.MemoryValue != "now approved" {
-		t.Fatalf("Distill.Load: %+v ok=%v err=%v", st, ok, err)
-	}
-	if p, ok, err := e.distill.GetProposal(ctx, "dp-custom"); err != nil || !ok || !p.ApprovedAt.Equal(now) || !p.AppliedAt.IsZero() {
-		t.Fatalf("Distill.GetProposal: %+v ok=%v err=%v", p, ok, err)
-	}
-	if err := e.distill.WithLock(ctx, func() error {
-		cur, _, err := e.distill.Load(ctx)
-		if err != nil {
-			return err
-		}
-		cur.Proposals = cur.Proposals[:1]
-		return e.distill.Save(ctx, cur)
-	}); err != nil {
-		t.Fatalf("Distill.WithLock Save: %v", err)
-	}
-	if all, err := e.distill.ListProposals(ctx, ""); err != nil || len(all) != 1 {
-		t.Fatalf("Distill.ListProposals after save: %+v err=%v", all, err)
-	}
-	badP := mk("key-bad", "bad", 1)
-	badP.Kind = "nope"
-	if err := e.distill.UpsertProposal(ctx, badP); !errors.Is(err, store.ErrInvalidInput) {
-		t.Fatalf("UpsertProposal bad kind = %v, want ErrInvalidInput", err)
-	}
-	if err := e.distill.UpsertProposal(ctx, store.DistillProposal{}); !errors.Is(err, store.ErrInvalidInput) {
-		t.Fatalf("UpsertProposal empty = %v, want ErrInvalidInput", err)
-	}
-
-	// Concurrent Save vs Save and Save vs UpsertProposal/SetLastScanAt must be
-	// serialized by the transaction advisory lock so full-replace Save never
-	// resurrects pruned rows or fails with spurious ErrConflict.
-	if err := e.distill.Save(ctx, store.DistillState{
-		Proposals: []store.DistillProposal{mk("seed-a", "a", 1), mk("seed-b", "b", 1)},
-	}); err != nil {
-		t.Fatalf("Distill.Save seed: %v", err)
-	}
-	const saveRacers = 8
-	var saveWG sync.WaitGroup
-	saveStart := make(chan struct{})
-	for i := range saveRacers {
-		saveWG.Add(1)
-		go func(idx int) {
-			defer saveWG.Done()
-			<-saveStart
-			for round := range 4 {
-				key := fmt.Sprintf("only-writer-%d-%d", idx, round)
-				if err := e.distill.Save(ctx, store.DistillState{
-					LastScanAt: now.Add(time.Duration(idx) * time.Second),
-					Proposals:  []store.DistillProposal{mk(key, key, 1)},
-				}); err != nil {
-					t.Errorf("concurrent Distill.Save(%d,%d): %v", idx, round, err)
-					return
-				}
-			}
-		}(i)
-	}
-	close(saveStart)
-	saveWG.Wait()
-	afterSaves, err := e.distill.ListProposals(ctx, "")
-	if err != nil || len(afterSaves) != 1 {
-		t.Fatalf("concurrent Distill.Save resurrected rows: got %d (%+v), err=%v, want exactly 1", len(afterSaves), afterSaves, err)
-	}
-	var mixWG sync.WaitGroup
-	mixStart := make(chan struct{})
-	for i := range 6 {
-		mixWG.Add(1)
-		go func(idx int) {
-			defer mixWG.Done()
-			<-mixStart
-			for round := range 4 {
-				switch idx % 3 {
-				case 0:
-					if err := e.distill.Save(ctx, store.DistillState{
-						LastScanAt: now.Add(time.Duration(round) * time.Second),
-						Proposals:  []store.DistillProposal{mk("shared-key", fmt.Sprintf("save-%d-%d", idx, round), round+1)},
-					}); err != nil {
-						t.Errorf("mixed Distill.Save: %v", err)
-						return
-					}
-				case 1:
-					if err := e.distill.UpsertProposal(ctx, mk("shared-key", fmt.Sprintf("upsert-%d-%d", idx, round), round+1)); err != nil {
-						t.Errorf("mixed Distill.UpsertProposal: %v", err)
-						return
-					}
-				case 2:
-					if err := e.distill.SetLastScanAt(ctx, now.Add(time.Duration(round)*time.Minute)); err != nil {
-						t.Errorf("mixed Distill.SetLastScanAt: %v", err)
-						return
-					}
-				}
-			}
-		}(i)
-	}
-	close(mixStart)
-	mixWG.Wait()
-	if afterMix, err := e.distill.ListProposals(ctx, ""); err != nil || len(afterMix) != 1 || afterMix[0].NormalizedKey != "shared-key" {
-		t.Fatalf("mixed concurrent distill state: %+v err=%v", afterMix, err)
 	}
 
 	// FrictionStore: record with redaction, list filtering and limit.

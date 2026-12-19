@@ -35,8 +35,14 @@ func TestWriteBakedSkillsWritesCouncilAndGuidesPointAtIt(t *testing.T) {
 	}
 
 	cfg := defaultConfig()
-	if g := coordinatorGuide(cfg); !strings.Contains(g, path) {
-		t.Errorf("coordinator guide does not reference %s", path)
+	for _, name := range []string{"council", "distill"} {
+		p := bakedSkillPath(name)
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("skill %s not written: %v", name, err)
+		}
+		if g := coordinatorGuide(cfg); !strings.Contains(g, p) {
+			t.Errorf("coordinator guide does not reference %s", p)
+		}
 	}
 	if g := deskGuide(cfg); !strings.Contains(g, `quartermaster desk ask "council: <topic>"`) {
 		t.Errorf("desk guide does not delegate councils:\n%s", g)

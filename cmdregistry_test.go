@@ -466,7 +466,7 @@ func TestCmdRegistryRefusesBadRegistrations(t *testing.T) {
 // movedBuiltinCommands are the built-in commands registered from the files
 // that implement them instead of routed by main.go.
 var movedBuiltinCommands = []string{
-	"card", "distill", "notify", "review", "rollout", "schedule", "shift", "snooze", "watch",
+	"card", "notify", "review", "rollout", "schedule", "shift", "snooze", "watch",
 	"action", "autonomy", "board", "catchup", "context", "digest", "executor", "host", "inbox", "memory", "plan", "prompt", "report", "router", "show",
 	"answer", "close", "dispatch", "focus", "headless", "resolve", "resume", "rpc", "stale", "startup", "sweep", "tell", "tick", "unconfigure", "verify",
 }

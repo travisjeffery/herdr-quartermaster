@@ -4339,7 +4339,7 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 		"qm_report_friction": {
 			Name:        "qm_report_friction",
 			Title:       "Report Harness or Environment Friction",
-			Description: "Append a non-blocking, secret-scrubbed friction entry to friction.jsonl for downstream distill aggregation. Never blocks, prompts, or mutates task authority.",
+			Description: "Append a non-blocking, secret-scrubbed friction entry to friction.jsonl for later review (the distill skill reads it). Never blocks, prompts, or mutates task authority.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,

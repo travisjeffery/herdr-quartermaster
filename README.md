@@ -157,7 +157,7 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 - [End-to-end delivery loop](docs/workflow-delivery-loop.md) — Bounded pre-PR `quartermaster review` ping-pong, security-path routing, and auto-chained `quartermaster rollout`.
 - [Watches](docs/watches.md) — Declarative per-bead external condition watches (`gh-release`, `gh-pr`, `gh-run`, `http`, `cmd`).
 - [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-bead deduplication, autonomy-gated `auto_dispatch`, and `quartermaster schedule`.
-- [Closed-loop post-mortem distillation](docs/distill.md) — Deterministic signal extraction (`quartermaster distill`), compounding memory/bead/verifier proposals, digest surfacing, and 1-tap `/inbox` review.
+- [Distill](docs/distill.md) — A baked skill that reads the journal, review loops, verifier results and friction reports and proposes follow-up tasks and config edits.
 - [Async coordinator jobs](docs/jobs.md) — Durable state-dir-backed job queue (`quartermaster job`) for coordinator gate verbs.
 
 ### Notifications & remote approvals

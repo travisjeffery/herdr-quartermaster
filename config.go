@@ -231,10 +231,9 @@ type Config struct {
 	// ([schedules.<name>]; schedule.go, docs/schedules.md).
 	Schedules map[string]ScheduleConfig `toml:"schedules"`
 
-	// Distill configures closed-loop post-mortem distillation
-	// (`quartermaster distill`, digest surfacing, and Tailnet Web Inbox review;
-	// distill.go, docs/distill.md).
-	Distill DistillConfig `toml:"distill"`
+	// [distill] is retired: distillation is the baked distill skill
+	// (skills/distill/SKILL.md). A config that still has the table loads and
+	// its keys are ignored.
 	// Decisions holds optional deadlines on decisions (decision_deadlines.go).
 	Decisions DecisionsConfig `toml:"decisions"`
 
@@ -897,63 +896,6 @@ func validateDeskDir(raw string) error {
 	}
 	if dir == filepath.Clean(coordinatorHome()) {
 		return fmt.Errorf("[delegated] desk_dir %q must differ from the coordinator's home %s", raw, coordinatorHome())
-	}
-	return nil
-}
-
-const (
-	defaultDistillWindowDays     = 7
-	defaultDistillMinOccurrences = 2
-	maxDistillWindowDays         = 365
-)
-
-// DistillConfig is [distill] in config.toml: controls closed-loop post-mortem
-// distillation (`quartermaster distill`), digest surfacing, and Tailnet Web
-// Inbox proposal review.
-type DistillConfig struct {
-	// Enabled controls whether distillation scans, digest surfacing, and
-	// /inbox proposal review are active (default true when unset).
-	Enabled *bool `toml:"enabled"`
-	// WindowDays is the default lookback window in days when --since is omitted
-	// (default 7; must be 1..365 when explicitly set).
-	WindowDays int `toml:"window_days"`
-	// MinOccurrences is the minimum repeated occurrence threshold for
-	// pattern-grouped operational friction signals (default 2; must be >= 1
-	// when explicitly set).
-	MinOccurrences int `toml:"min_occurrences"`
-	// Decisions puts pending proposals in the operator's decision queue
-	// (the desk's Needs you list and its count), beside the calls that
-	// block work. False (default) keeps them out: a proposal is a
-	// suggestion nothing waits on, and they stay in the digest,
-	// `quartermaster distill` and their own review pages.
-	Decisions bool `toml:"decisions"`
-}
-
-func (d DistillConfig) enabled() bool { return desktopBool(d.Enabled, true) }
-
-func (d DistillConfig) effectiveWindowDays() int {
-	if d.WindowDays > 0 {
-		return d.WindowDays
-	}
-	return defaultDistillWindowDays
-}
-
-func (d DistillConfig) effectiveMinOccurrences() int {
-	if d.MinOccurrences > 0 {
-		return d.MinOccurrences
-	}
-	return defaultDistillMinOccurrences
-}
-
-func (c Config) validateDistill(md *toml.MetaData) error {
-	d := c.Distill
-	winDefined := md != nil && md.IsDefined("distill", "window_days")
-	if d.WindowDays < 0 || (d.WindowDays == 0 && winDefined) || d.WindowDays > maxDistillWindowDays {
-		return fmt.Errorf("[distill] window_days %d must be between 1 and %d", d.WindowDays, maxDistillWindowDays)
-	}
-	minDefined := md != nil && md.IsDefined("distill", "min_occurrences")
-	if d.MinOccurrences < 0 || (d.MinOccurrences == 0 && minDefined) {
-		return fmt.Errorf("[distill] min_occurrences %d must be >= 1", d.MinOccurrences)
 	}
 	return nil
 }
@@ -2892,9 +2834,6 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateSchedules(); err != nil {
-		return cfg, err
-	}
-	if err := cfg.validateDistill(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.Decisions.validate(); err != nil {

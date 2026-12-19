@@ -489,7 +489,6 @@ When running `backend = "agy"` in headless `--sandbox` mode (especially with
   read-only `git` subcommands (with optional `git --no-pager`),
   `quartermaster task show`/`list`/`search`, `quartermaster show`,
   `quartermaster memory get`, `bd` and `bd --readonly` `show`/`list`/`search`,
-  `quartermaster distill list`/`show`,
   and `kubectl get`/`describe` with optional leading `--context`,
   `-n`/`--namespace`, or `-A`/`--all-namespaces` flags.
 

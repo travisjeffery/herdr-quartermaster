@@ -29,8 +29,7 @@ import (
 // `quartermaster friction` (CLI) and `qm_report_friction` (MCP) append
 // secret-scrubbed structured JSONL records to <state dir>/friction.jsonl
 // with 0600 permissions and bounded field lengths. Reporting never blocks,
-// prompts, or mutates task authority, and feeds deterministic `harness_bead`
-// aggregation in `quartermaster distill scan`.
+// prompts, or mutates task authority; the distill skill reads the records.
 
 const (
 	frictionSchemaVersion = 1
@@ -83,8 +82,8 @@ const frictionUsage = `usage:
   quartermaster friction list [--since 7d] [--category C] [--bead ID] [--limit N] [--json]
 
 Record or list non-blocking harness, tooling, and environment friction entries
-persisted with secret redaction to <state dir>/friction.jsonl for downstream
-` + "`quartermaster distill scan`" + ` aggregation.
+persisted with secret redaction to <state dir>/friction.jsonl for the distill
+skill to review.
 `
 
 // FrictionRecord is one secret-scrubbed JSONL entry persisted in friction.jsonl.
@@ -211,7 +210,7 @@ func sanitizeFrictionText(raw string) (string, bool) {
 	s = desktopTailnetDNSRe.ReplaceAllString(s, "[redacted]")
 	s = desktopConnStringRe.ReplaceAllString(s, "[redacted]")
 	s = reURLUserInfo.ReplaceAllString(s, "${1}[redacted]@")
-	s = distillURLQueryRE.ReplaceAllString(s, "$1?[redacted]")
+	s = evidenceURLQueryRE.ReplaceAllString(s, "$1?[redacted]")
 
 	s = reAuthHeader.ReplaceAllString(s, "${1}[redacted]")
 	s = reCookieHeader.ReplaceAllString(s, "${1}[redacted]")
@@ -245,13 +244,13 @@ func sanitizeFrictionLine(raw string, maxRunes int) (string, bool) {
 }
 
 func frictionNormalizedSummary(summary, tool, bead string) string {
-	if norm := normalizeDistillPhrase(summary, bead); norm != "" {
+	if norm := normalizeEvidencePhrase(summary, bead); norm != "" {
 		return norm
 	}
-	if norm := normalizeDistillPhrase(tool, bead); norm != "" {
+	if norm := normalizeEvidencePhrase(tool, bead); norm != "" {
 		return norm
 	}
-	return distillSlug(summary, 64)
+	return evidenceSlug(summary, 64)
 }
 
 func frictionPatternFingerprint(category, normSummary string) string {
@@ -558,7 +557,7 @@ func frictionReportCmd(e frictionCmdEnv, args []string) error {
 		return nil
 	}
 	if *jsonFlag {
-		return writeDistillJSON(e.Stdout, rec)
+		return writeIndentedJSON(e.Stdout, rec)
 	}
 	_, err = fmt.Fprintf(e.Stdout, "recorded friction [%s] %s: %s\n", rec.Category, rec.Fingerprint, rec.Summary)
 	return err
@@ -667,7 +666,7 @@ func frictionListCmd(e frictionCmdEnv, args []string) error {
 		return nil
 	}
 	if *jsonFlag {
-		return writeDistillJSON(e.Stdout, filtered)
+		return writeIndentedJSON(e.Stdout, filtered)
 	}
 	if len(filtered) == 0 {
 		_, err := fmt.Fprintln(e.Stdout, "No friction entries.")
