@@ -47,8 +47,9 @@ import (
 //     0700 keeps out other users and stale clients; it is not a boundary
 //     against the same user.
 //
-// Its operations are status, enqueue_delegation, inbox, answers, tail and
-// stop.
+// Its operations are status, enqueue_delegation, inbox, answers, tail,
+// restart (a new pi session in the same process), reexec (the supervisor
+// itself, onto another binary: coordinator_reexec.go) and stop.
 //
 // Delegations reach pi one at a time and only between turns. The supervisor
 // keeps a durable FIFO of delivery receipts (pending -> intent -> accepted or
@@ -174,7 +175,13 @@ type coordinatorExecMeta struct {
 	Recovered         bool          `json:"recovered,omitempty"`
 	InboxThrough      string        `json:"inbox_through,omitempty"`
 	OperatorPrefsHash string        `json:"operator_prefs_hash,omitempty"`
-	UpdatedAt         time.Time     `json:"updated_at"`
+	// Build is the build the supervisor runs, recorded as each generation
+	// starts (unitbuild.go).
+	Build *binaryBuild `json:"build,omitempty"`
+	// ReexecError is why the last reexec request left the supervisor on the
+	// build it ran: it serves on from there.
+	ReexecError string    `json:"reexec_error,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 func loadCoordinatorExecMeta() (coordinatorExecMeta, error) {
@@ -218,6 +225,8 @@ type coordinatorExecStatus struct {
 	OperatorPrefsHash string        `json:"operator_prefs_hash,omitempty"`
 	Recovered         bool          `json:"recovered,omitempty"`
 	Error             string        `json:"error,omitempty"`
+	Build             *binaryBuild  `json:"build,omitempty"`
+	ReexecError       string        `json:"reexec_error,omitempty"`
 	// TaskCoordinators are the lanes running now (coordinator_lanes.go).
 	TaskCoordinators []execLaneStatus `json:"task_coordinators,omitempty"`
 }
@@ -240,6 +249,8 @@ func (m coordinatorExecMeta) status() coordinatorExecStatus {
 		OperatorPrefsHash: m.OperatorPrefsHash,
 		Recovered:         m.Recovered,
 		Error:             m.Error,
+		Build:             m.Build,
+		ReexecError:       m.ReexecError,
 	}
 }
 
@@ -292,6 +303,8 @@ type coordinatorExecRequest struct {
 	Task         string `json:"bead,omitempty"` // compat: phase B (#434)
 	Through      string `json:"through,omitempty"`
 	Lines        int    `json:"lines,omitempty"`
+	// Binary is the quartermaster binary a reexec request runs next.
+	Binary string `json:"binary,omitempty"`
 
 	Action *delegationAction `json:"action,omitempty"`
 }
@@ -361,6 +374,10 @@ type coordinatorExecOptions struct {
 	// it puts the decision to them (raiseLayer2Decision). It must be
 	// idempotent: the same dialog raised again runs it again.
 	OnDecision func(layer2Decision) error
+
+	// reexecError is why the previous generation's reexec failed, carried
+	// into the next generation's exec.json.
+	reexecError string
 }
 
 func (o coordinatorExecOptions) withDefaults() coordinatorExecOptions {
@@ -513,6 +530,7 @@ type coordinatorExec struct {
 	healthyTurn        bool
 	dialogs            int
 	restart            bool
+	reexec             string // the binary to exec once stopped (coordinator_reexec.go)
 	opts               coordinatorExecOptions
 	token              string
 	transcript         *os.File // guarded by mu
@@ -649,7 +667,18 @@ func serveCoordinatorExec(ctx context.Context, opts coordinatorExecOptions) erro
 
 	for {
 		err := serveCoordinatorGeneration(ctx, opts)
-		if !errors.Is(err, errExecRestart) || ctx.Err() != nil {
+		opts.reexecError = ""
+		var rx *execReexec
+		switch {
+		case ctx.Err() != nil:
+			return err
+		case errors.As(err, &rx):
+			// Only a failed exec returns: serve on, on this build.
+			if xerr := rx.replace(); xerr != nil {
+				opts.reexecError = xerr.Error()
+				fmt.Fprintf(os.Stderr, "quartermaster-exec: %s\n", opts.reexecError)
+			}
+		case !errors.Is(err, errExecRestart):
 			return err
 		}
 		opts.ExpectedGeneration = ""
@@ -749,6 +778,8 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 		InboxThrough:      prev.InboxThrough,
 		OperatorPrefsHash: initPrefs.Hash,
 		LastTurnAt:        prev.LastTurnAt,
+		Build:             selfBuild(),
+		ReexecError:       opts.reexecError,
 	}
 	s.mu.Lock()
 	err = s.saveLocked()
@@ -801,6 +832,9 @@ func serveCoordinatorGeneration(ctx context.Context, opts coordinatorExecOptions
 	err = s.finish(ctx, nil)
 	if err == nil && s.restart && ctx.Err() == nil {
 		return errExecRestart
+	}
+	if err == nil && s.reexec != "" && ctx.Err() == nil {
+		return &execReexec{binary: s.reexec, generation: s.meta.Generation, build: s.meta.Build}
 	}
 	return err
 }
@@ -1198,8 +1232,10 @@ func (s *coordinatorExec) handle(req coordinatorExecRequest) coordinatorExecRepl
 			return fail(err)
 		}
 		return coordinatorExecReply{OK: true}
+	case "reexec":
+		return s.requestReexec(req)
 	}
-	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, enqueue_action, withdraw, inbox, answers, tail, restart or stop)", req.Op))
+	return fail(fmt.Errorf("unknown operation %q (want status, enqueue_delegation, enqueue_action, withdraw, inbox, answers, tail, restart, reexec or stop)", req.Op))
 }
 
 func (s *coordinatorExec) status() coordinatorExecStatus {
@@ -2641,6 +2677,16 @@ func coordinatorExecSupervisorEnv() []string {
 // that is stopping is waited out first: this never starts a second. If
 // another supervisor is starting at the same time, it waits for that one.
 func startCoordinatorExec(argv []string, wait time.Duration) (coordinatorExecStatus, error) {
+	bin, err := os.Executable()
+	if err != nil {
+		return coordinatorExecStatus{}, err
+	}
+	return startCoordinatorExecWith(bin, argv, wait)
+}
+
+// startCoordinatorExecWith is startCoordinatorExec running bin rather than
+// this executable.
+func startCoordinatorExecWith(bin string, argv []string, wait time.Duration) (coordinatorExecStatus, error) {
 	deadline := time.Now().Add(wait)
 	if st, alive, err := awaitCoordinatorExecDown(deadline); alive || err != nil {
 		return st, err
@@ -2649,10 +2695,6 @@ func startCoordinatorExec(argv []string, wait time.Duration) (coordinatorExecSta
 		return coordinatorExecStatus{}, err
 	}
 	if err := rpcPrivateDir(coordinatorExecDir()); err != nil {
-		return coordinatorExecStatus{}, err
-	}
-	bin, err := os.Executable()
-	if err != nil {
 		return coordinatorExecStatus{}, err
 	}
 	logf, err := os.OpenFile(filepath.Join(coordinatorExecDir(), "supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)

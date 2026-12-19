@@ -2185,6 +2185,10 @@ func tickerStatus(cfg Config) {
 			fmt.Printf("%s is installed; `%s ticker start` starts it\n", unit.name(), toolName)
 		}
 	}
+	// Any long-running unit an install left on an old build (units.go).
+	for _, w := range staleUnitWarnings(cfg) {
+		fmt.Println("warning:", w)
+	}
 }
 
 // Inbox: one JSON file per event; handled ones move to inbox/done.
