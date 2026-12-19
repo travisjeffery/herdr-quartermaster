@@ -37,17 +37,10 @@ const (
 	invalidSpecTaskCode  = "invalid_spec_task"       // error code; written from B2
 )
 
-
 // isTaskClosedKind reports whether kind is the task-closed event kind under
 // either spelling.
 func isTaskClosedKind(kind string) bool {
 	return kind == compatEventTaskClosed || kind == eventTaskClosed
-}
-
-// isTaskClosedReason reports whether reason is the task-closed event reason
-// under either spelling.
-func isTaskClosedReason(reason string) bool {
-	return reason == compatReasonTaskClosed || reason == reasonTaskClosed
 }
 
 // canonicalPlanOp maps a plan op's new spelling to the old one the op table
