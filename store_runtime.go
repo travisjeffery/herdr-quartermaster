@@ -1533,7 +1533,7 @@ func (rt *pgRuntime) readDelegationSpecAndEvents(ctx context.Context, id string)
 	}
 
 	rows, err := rt.appDB.Pool().Query(ctx, `
-		SELECT at, state, canceled, notified, amended, summary, beads, error_text, by_actor, result_json
+		SELECT at, state, canceled, notified, amended, summary, tasks, error_text, by_actor, result_json
 		FROM qm_core.delegation_events
 		WHERE delegation_id = $1
 		ORDER BY id`, id)

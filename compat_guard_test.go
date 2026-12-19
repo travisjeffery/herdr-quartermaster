@@ -14,13 +14,15 @@ import (
 // The repository calls a task a task (GitHub issue 434, phase A). The old
 // word survives only in the compatibility surfaces phase A keeps for phase
 // B: names that are persisted or cross a process boundary. B2 dropped the
-// old name from every writer, so what is left below is exactly what a later
-// step still owns, plus the readers that meet what earlier builds stored:
+// old name from every writer and B3 renamed the store schema, so what is
+// left below is exactly what a later step still owns, plus the readers that
+// meet what earlier builds stored:
 //
 //   - the struct tags and wire names a reader keys off, and the fixtures and
 //     design records written in them (the readers go when nothing stored
 //     needs them);
-//   - the store schema's columns and tables, which are B3's migration;
+//   - the migrations that created the old schema names and the upgrade test
+//     that seeds a store at 14, both of which have to say what 14 said;
 //   - bd's own environment, database directory, shim, proxy and fixture
 //     names, which are step C's;
 //   - the old flag names in the test that proves they are gone and in a
@@ -34,13 +36,14 @@ import (
 
 // compatGuardFiles are whole files and directories the guard skips.
 var compatGuardFiles = []string{
-	"compat_guard_test.go",                // this guard
-	"compat_wire_test.go",                 // pins the kept wire names
-	"scripts/rename-bead-to-task.py",      // the rename itself
-	"scripts/bd-shim",                     // the legacy bd shim
-	"internal/store/postgres/migrations/", // persisted schema
-	"testdata/protocol/",                  // persisted state fixtures
-	"docs/images/",                        // screenshots, redrawn by scripts/demo/screenshots.sh
+	"compat_guard_test.go",                                 // this guard
+	"compat_wire_test.go",                                  // pins the kept wire names
+	"scripts/rename-bead-to-task.py",                       // the rename itself
+	"scripts/bd-shim",                                      // the legacy bd shim
+	"internal/store/postgres/migrations/",                  // immutable history: 0001 to 0014 say what they created, 0015 renames it
+	"internal/store/postgres/task_names_migration_test.go", // seeds a store at 14 to prove 0015
+	"testdata/protocol/",                                   // persisted state fixtures
+	"docs/images/",                                         // screenshots, redrawn by scripts/demo/screenshots.sh
 }
 
 // compatGuardAllowed are the kept names, each an exact string or a narrow
@@ -57,13 +60,11 @@ var compatGuardAllowed = []*regexp.Regexp{
 	// JSON keys, query parameters, key=value output.
 	regexp.MustCompile(`\\?["'` + "`" + `]beads?\\?["'` + "`" + `]`),
 	regexp.MustCompile(`\bbeads?=`),
-	// snake_case wire names: JSON fields, SQL columns, config keys, event
+	// snake_case wire names: JSON fields, config keys, event
 	// kinds, error codes, MCP names, and the legacy bd file names design
 	// documents cite.
-	regexp.MustCompile(`\b(?:bead_id|bead_status|bead_closed|bead_kind|bead_note|bead_scope|bead_title|bead_updated|bead_incarnation|bead_snapshot|beads_at|beads_more|beads_dir|allowed_beads|live_beads|last_bead_id|active_bead|own_bead|target_bead|spawned_bead|rpc_bead|rollout_bead|impl_bead|holder_bead|reviewer_bead|pending_resolve_beads|source_beads|source_beads_fingerprint|outside_bead_scope|invalid_worker_bead_env|invalid_spec_bead|harness_bead|config_beads|mutable_bead_scope_rechecked_on_submit_and_cancel_replay|beads_authority\.go|beads_dolt\.go|beads_mysql\.go|beads_cache\.go|beads_dolt|beads_mysql|beads_file)\b`),
+	regexp.MustCompile(`\b(?:bead_id|bead_status|bead_closed|bead_kind|bead_note|bead_scope|bead_title|bead_updated|bead_incarnation|bead_snapshot|beads_at|beads_more|beads_dir|allowed_beads|live_beads|last_bead_id|active_bead|own_bead|target_bead|spawned_bead|rpc_bead|rollout_bead|impl_bead|holder_bead|reviewer_bead|pending_resolve_beads|source_beads|outside_bead_scope|invalid_worker_bead_env|invalid_spec_bead|harness_bead|config_beads|mutable_bead_scope_rechecked_on_submit_and_cancel_replay|beads_authority\.go|beads_dolt\.go|beads_mysql\.go|beads_cache\.go|beads_dolt|beads_mysql|beads_file)\b`),
 	regexp.MustCompile(`\\n(?:beads_dir|allowed_beads)\b`), // the same config keys after an escaped newline
-	// The delegation tables' beads column.
-	regexp.MustCompile(`summary,\s+beads, error_text|^\s*beads(?:, error_text| = \$7)`),
 	// Plan ops and the event reason.
 	regexp.MustCompile(`\bbead\.(?:close|hold|resume)\b|\bbead-closed\b`),
 	// State-directory, legacy database and fixture file names.
