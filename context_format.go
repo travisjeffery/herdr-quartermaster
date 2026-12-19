@@ -606,6 +606,22 @@ func contextWarnings(cfg Config, threads []Thread, next, ready []Task, st Ticker
 	} else if w := socketWarning(readSocketFile(), cfg.coordSocket(), os.Getenv("HERDR_SOCKET_PATH")); w != "" {
 		out = append(out, w+".")
 	}
+	out = append(out, quotaContextWarnings(time.Now())...)
+	return out
+}
+
+// quotaContextWarnings are the quota budget's warnings, from the snapshot
+// the ticker writes: a provider projected to run out before its window
+// resets, said while there is still time to move work off it.
+func quotaContextWarnings(now time.Time) []string {
+	snap, err := readQuotaSnapshot()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, w := range quotaBudgetWarnings(quotaBudgets(snap, quotaMaxAge, now, time.Local), now, time.Local) {
+		out = append(out, w+"; routine pi work moves to providers with budget to spare (`quartermaster router status`).")
+	}
 	return out
 }
 

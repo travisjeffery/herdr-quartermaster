@@ -17,7 +17,7 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-const routerUsage = "usage: quartermaster router [status [--json]|sync|set worker|coordinator <model>...]"
+const routerUsage = "usage: quartermaster router [status [--json]|sync|set worker|coordinator|routine <model>...|pin <model>|unpin]"
 
 func routerCmd(cfg Config, pos []string, asJSON bool, out io.Writer) error {
 	sub := "status"
@@ -40,10 +40,20 @@ func routerCmd(cfg Config, pos []string, asJSON bool, out io.Writer) error {
 		}
 		return routerSync(cfg, time.Now(), out)
 	case "set":
-		if len(args) < 2 || (args[0] != "worker" && args[0] != "coordinator") {
-			return errors.New("usage: quartermaster router set worker|coordinator <model>...")
+		if len(args) < 2 || (args[0] != "worker" && args[0] != "coordinator" && args[0] != "routine") {
+			return errors.New("usage: quartermaster router set worker|coordinator|routine <model>...")
 		}
 		return routerSet(args[0], args[1:], time.Now(), out)
+	case "pin":
+		if len(args) != 1 {
+			return errors.New("usage: quartermaster router pin <provider/model[:thinking]>")
+		}
+		return routerPin(args[0], time.Now(), out)
+	case "unpin":
+		if len(args) != 0 {
+			return errors.New("usage: quartermaster router unpin")
+		}
+		return routerPin("", time.Now(), out)
 	default:
 		return fmt.Errorf("unknown router command %q (%s)", sub, routerUsage)
 	}
@@ -62,15 +72,33 @@ func routerSync(cfg Config, now time.Time, out io.Writer) error {
 	}
 	rc := cfg.routerConfig()
 	fmt.Fprintf(out, "synced %s\n", routerPath)
+	writeRouterChains(rc, out)
+	return nil
+}
+
+// writeRouterChains prints the chains, the seats and budget, and any pin.
+func writeRouterChains(rc piRouterConfig, out io.Writer) {
 	fmt.Fprintf(out, "worker:      %s\n", strings.Join(rc.WorkerModels, " -> "))
 	fmt.Fprintf(out, "coordinator: %s\n", strings.Join(rc.CoordinatorModels, " -> "))
-	return nil
+	if !rc.Budget.Enabled {
+		fmt.Fprintln(out, "budget:      off (every role routes through its worker or coordinator chain)")
+	} else {
+		fmt.Fprintf(out, "routine:     %s\n", strings.Join(rc.RoutineModels, " -> "))
+		frontier := "none"
+		if len(rc.Budget.FrontierRoles) > 0 {
+			frontier = strings.Join(rc.Budget.FrontierRoles, ", ")
+		}
+		fmt.Fprintf(out, "seats:       frontier for %s; every other role is routine\n", frontier)
+		fmt.Fprintf(out, "budget:      routine work prefers a provider read fresh above %s that lasts until its window resets\n", fmtPct(rc.Budget.ReservePct))
+	}
+	if rc.Pin != "" {
+		fmt.Fprintf(out, "pin:         %s (every role, over the chains, seats and budget; `quartermaster router unpin` clears it)\n", rc.Pin)
+	}
 }
 
 func routerStatus(cfg Config, now time.Time, out io.Writer) error {
 	rc := cfg.routerConfig()
-	fmt.Fprintf(out, "worker:      %s\n", strings.Join(rc.WorkerModels, " -> "))
-	fmt.Fprintf(out, "coordinator: %s\n", strings.Join(rc.CoordinatorModels, " -> "))
+	writeRouterChains(rc, out)
 	fmt.Fprintf(out, "thresholds:  switch <= %g%%, recover >= %g%%\n", rc.ThresholdPct, rc.RecoverPct)
 	if len(rc.Providers) > 0 {
 		fmt.Fprintln(out, "providers:")
@@ -93,11 +121,17 @@ func routerStatus(cfg Config, now time.Time, out io.Writer) error {
 type routerStatusDoc struct {
 	WorkerModels      []string                          `json:"worker_models"`
 	CoordinatorModels []string                          `json:"coordinator_models"`
+	RoutineModels     []string                          `json:"routine_models"`
+	Budget            piRouterBudget                    `json:"budget"`
+	Pin               string                            `json:"pin,omitempty"`
 	ThresholdPct      float64                           `json:"threshold_pct"`
 	RecoverPct        float64                           `json:"recover_pct"`
 	Providers         map[string]piRouterProviderConfig `json:"providers,omitempty"`
 	RouterJSON        routerFileStatus                  `json:"router_json"`
 	Quota             routerQuotaStatus                 `json:"quota"`
+	// Warnings are the budget's: a provider projected to run out before
+	// its window resets, or out until it does.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 type routerFileStatus struct {
@@ -113,17 +147,22 @@ type routerQuotaStatus struct {
 }
 
 // routerQuotaProvider is one provider's reading. State is fresh, stale,
-// no_reading or invalid; only a fresh reading carries headroom. Available is
-// false only when a fresh reading is at or below the provider's switch
-// threshold: without one, nothing says the provider is spent.
+// no_reading or invalid, and Reading folds it: fresh, or unread for the
+// rest. Only a fresh reading carries headroom; an unread one counts as none.
+// Available is false only when a fresh reading is at or below the
+// provider's switch threshold: without one, nothing says the provider is
+// spent, so it can still be routed to, though it has no headroom to count.
+// Budget is its pace and projected exhaustion, in numbers and plain words.
 type routerQuotaProvider struct {
-	Name          string     `json:"name"`
-	State         string     `json:"state"`
-	HeadroomPct   *float64   `json:"headroom_pct,omitempty"`
-	At            *time.Time `json:"at,omitempty"`
-	TightResetsAt *time.Time `json:"tight_resets_at,omitempty"`
-	ThresholdPct  float64    `json:"threshold_pct"`
-	Available     bool       `json:"available"`
+	Name          string      `json:"name"`
+	State         string      `json:"state"`
+	Reading       string      `json:"reading"`
+	HeadroomPct   *float64    `json:"headroom_pct,omitempty"`
+	At            *time.Time  `json:"at,omitempty"`
+	TightResetsAt *time.Time  `json:"tight_resets_at,omitempty"`
+	ThresholdPct  float64     `json:"threshold_pct"`
+	Available     bool        `json:"available"`
+	Budget        quotaBudget `json:"budget"`
 }
 
 func routerStatusJSON(cfg Config, now time.Time, out io.Writer) error {
@@ -132,11 +171,19 @@ func routerStatusJSON(cfg Config, now time.Time, out io.Writer) error {
 	doc := routerStatusDoc{
 		WorkerModels:      rc.WorkerModels,
 		CoordinatorModels: rc.CoordinatorModels,
+		RoutineModels:     rc.RoutineModels,
+		Budget:            rc.Budget,
+		Pin:               rc.Pin,
 		ThresholdPct:      rc.ThresholdPct,
 		RecoverPct:        rc.RecoverPct,
 		Providers:         rc.Providers,
 		RouterJSON:        routerFileStatus{Path: routerPath, State: routerSyncState(rc, routerPath)},
 		Quota:             readRouterQuota(rc, piQuotaSnapshotPath(), now),
+	}
+	for _, p := range doc.Quota.Providers {
+		if w := p.Budget.warning(now, time.Local); w != "" {
+			doc.Warnings = append(doc.Warnings, w)
+		}
 	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -168,6 +215,47 @@ func readRouterQuota(rc piRouterConfig, quotaPath string, now time.Time) routerQ
 			st.UpdatedAt = &genAt
 		}
 	}
+	maxAge := time.Duration(rc.QuotaMaxAgeSecs) * time.Second
+	for _, q := range decodeQuotaProviders(raw) {
+		// The quota name's own [agents.pi.router_providers] entry, else the
+		// router's aliases for it (anthropic for claude, openai-codex for
+		// openai), else the global threshold.
+		threshold := routerThresholdFor(rc, q.name)
+		if p, ok := rc.Providers[q.name]; ok {
+			threshold = p.ThresholdPct
+		}
+		r := routerQuotaProvider{Name: q.name, ThresholdPct: threshold, Available: true, Reading: quotaBudgetUnread}
+		r.Budget = buildQuotaBudget(q.name, q.p, maxAge, now, time.Local)
+		switch {
+		case q.invalid:
+			r.State = "invalid"
+		case q.p == nil:
+			r.State = "no_reading"
+		default:
+			at := q.p.At
+			r.At, r.TightResetsAt = &at, q.p.TightResetsAt
+			r.State = "stale"
+			if r.Budget.counted() {
+				r.State, r.Reading, r.HeadroomPct = "fresh", "fresh", q.p.HeadroomPct
+				r.Available = *q.p.HeadroomPct > threshold
+			}
+		}
+		st.Providers = append(st.Providers, r)
+	}
+	return st
+}
+
+// quotaProviderEntry is one provider of a quota.json, decoded: p is nil
+// when it has no reading, and invalid when its entry doesn't parse.
+type quotaProviderEntry struct {
+	name    string
+	p       *quotaSnapshotProvider
+	invalid bool
+}
+
+// decodeQuotaProviders decodes quota.json's providers: the standard three
+// first, then any others sorted by name.
+func decodeQuotaProviders(raw map[string]json.RawMessage) []quotaProviderEntry {
 	keys := []string{"antigravity", "claude", "openai"}
 	var extra []string
 	for k := range raw {
@@ -179,39 +267,20 @@ func readRouterQuota(rc piRouterConfig, quotaPath string, now time.Time) routerQ
 	}
 	slices.Sort(extra)
 	keys = append(keys, extra...)
-	maxAge := time.Duration(rc.QuotaMaxAgeSecs) * time.Second
+	out := make([]quotaProviderEntry, 0, len(keys))
 	for _, k := range keys {
-		// The quota name's own [agents.pi.router_providers] entry, else the
-		// router's aliases for it (anthropic for claude, openai-codex for
-		// openai), else the global threshold.
-		threshold := routerThresholdFor(rc, k)
-		if p, ok := rc.Providers[k]; ok {
-			threshold = p.ThresholdPct
-		}
-		r := routerQuotaProvider{Name: k, ThresholdPct: threshold, Available: true}
-		val, ok := raw[k]
-		switch {
-		case !ok || len(bytes.TrimSpace(val)) == 0 || string(bytes.TrimSpace(val)) == "null":
-			r.State = "no_reading"
-		default:
+		e := quotaProviderEntry{name: k}
+		if val, ok := raw[k]; ok && len(bytes.TrimSpace(val)) > 0 && string(bytes.TrimSpace(val)) != "null" {
 			var p quotaSnapshotProvider
 			if err := json.Unmarshal(val, &p); err != nil || p.At.IsZero() {
-				r.State = "invalid"
-				break
-			}
-			at := p.At
-			r.At, r.TightResetsAt = &at, p.TightResetsAt
-			age := now.Sub(p.At)
-			if p.Fresh && p.HeadroomPct != nil && age <= maxAge && age >= -5*time.Minute {
-				r.State, r.HeadroomPct = "fresh", p.HeadroomPct
-				r.Available = *p.HeadroomPct > threshold
+				e.invalid = true
 			} else {
-				r.State = "stale"
+				e.p = &p
 			}
 		}
-		st.Providers = append(st.Providers, r)
+		out = append(out, e)
 	}
-	return st
+	return out
 }
 
 func routerSyncState(want piRouterConfig, path string) string {
@@ -258,42 +327,22 @@ func writeQuotaStatus(quotaPath string, maxAge time.Duration, now time.Time, out
 	} else {
 		fmt.Fprintf(out, "quota.json:  %s\n", quotaPath)
 	}
-	// Always show the standard providers first, followed by any extra keys in
-	// quota.json sorted alphabetically.
-	keys := []string{"antigravity", "claude", "openai"}
-	var extra []string
-	for k := range raw {
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "" || lk == "generated_at" || slices.Contains(keys, lk) {
-			continue
+	// Each provider's budget in plain words: what is left, and whether it
+	// lasts until its window resets at this pace. A missing or stale
+	// reading is unread, and counts as no headroom.
+	var warnings []string
+	for _, q := range decodeQuotaProviders(raw) {
+		b := buildQuotaBudget(q.name, q.p, maxAge, now, time.Local)
+		if q.invalid {
+			b = buildQuotaBudget(q.name, &quotaSnapshotProvider{}, maxAge, now, time.Local)
 		}
-		extra = append(extra, k)
+		fmt.Fprintf(out, "  %-12s %s\n", q.name+":", b.detail)
+		if w := b.warning(now, time.Local); w != "" {
+			warnings = append(warnings, w)
+		}
 	}
-	slices.Sort(extra)
-	keys = append(keys, extra...)
-
-	for _, k := range keys {
-		val, ok := raw[k]
-		if !ok || len(bytes.TrimSpace(val)) == 0 || string(bytes.TrimSpace(val)) == "null" {
-			fmt.Fprintf(out, "  %-12s no reading\n", k+":")
-			continue
-		}
-		var p quotaSnapshotProvider
-		if err := json.Unmarshal(val, &p); err != nil || p.At.IsZero() {
-			fmt.Fprintf(out, "  %-12s invalid reading\n", k+":")
-			continue
-		}
-		age := now.Sub(p.At)
-		fresh := p.Fresh && p.HeadroomPct != nil && age <= maxAge && age >= -5*time.Minute
-		if fresh {
-			if p.TightResetsAt != nil {
-				fmt.Fprintf(out, "  %-12s %.1f%% left (fresh, %s, tight window resets %s)\n", k+":", *p.HeadroomPct, formatRouterAge(age), p.TightResetsAt.UTC().Format(time.RFC3339))
-			} else {
-				fmt.Fprintf(out, "  %-12s %.1f%% left (fresh, %s)\n", k+":", *p.HeadroomPct, formatRouterAge(age))
-			}
-		} else {
-			fmt.Fprintf(out, "  %-12s stale (%s)\n", k+":", formatRouterAge(age))
-		}
+	for _, w := range warnings {
+		fmt.Fprintf(out, "warning:     %s\n", w)
 	}
 }
 
@@ -318,11 +367,19 @@ func formatRouterAge(d time.Duration) string {
 	}
 }
 
-func routerSet(role string, rawModels []string, now time.Time, out io.Writer) error {
-	key := "router_worker_models"
-	if role == "coordinator" {
-		key = "router_coordinator_models"
+// routerModelsKey is the [agents.pi] key `router set <role>` writes.
+func routerModelsKey(role string) string {
+	switch role {
+	case "coordinator":
+		return "router_coordinator_models"
+	case "routine":
+		return "router_routine_models"
 	}
+	return "router_worker_models"
+}
+
+func routerSet(role string, rawModels []string, now time.Time, out io.Writer) error {
+	key := routerModelsKey(role)
 	for _, m := range rawModels {
 		if err := validatePiPhysicalModel(key, m); err != nil {
 			return err
@@ -332,68 +389,22 @@ func routerSet(role string, rawModels []string, now time.Time, out io.Writer) er
 	if len(models) == 0 {
 		return fmt.Errorf("[agents.pi] %s: must list at least one physical model", key)
 	}
-
-	cfgPath := filepath.Join(configDir(), "config.toml")
-	mode := fs.FileMode(0o600)
-	var src string
-	if fi, err := os.Stat(cfgPath); err == nil {
-		mode = fi.Mode().Perm()
-		b, rerr := os.ReadFile(cfgPath)
-		if rerr != nil {
-			return rerr
+	var clearedLegacy bool
+	cfgPath, routerPath, err := routerEditConfig(now, func(src string) (string, error) {
+		updated, cleared, err := updateRouterModelsTOML(src, role, models)
+		clearedLegacy = cleared
+		return updated, err
+	}, func(checkCfg Config) error {
+		pc := checkCfg.Agents["pi"]
+		got := map[string][]string{"worker": pc.RouterWorkerModels, "coordinator": pc.RouterCoordinatorModels, "routine": pc.RouterRoutineModels}[role]
+		if !slices.Equal(got, models) {
+			return fmt.Errorf("updated config.toml did not produce expected [agents.pi] %s (check for conflicting dotted keys)", key)
 		}
-		src = string(b)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-
-	updated, clearedLegacy, err := updateRouterModelsTOML(src, role, models)
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-
-	// Validate the updated TOML before touching config.toml on disk.
-	checkCfg := defaultConfig()
-	checkMD, err := toml.Decode(updated, &checkCfg)
-	if err != nil {
-		return fmt.Errorf("updated config.toml failed to parse: %w", err)
-	}
-	// loadConfig would refuse a config whose two spellings of the tasks
-	// directory disagree, so refuse it here too, before the file is touched
-	// rather than after.
-	if err := checkCfg.reconcileConfigNames(&checkMD); err != nil {
-		return fmt.Errorf("updated config.toml failed validation: %w", err)
-	}
-	if err := checkCfg.validatePiRouter(); err != nil {
-		return fmt.Errorf("updated config.toml failed validation: %w", err)
-	}
-	gotModels := checkCfg.Agents["pi"].RouterWorkerModels
-	if role == "coordinator" {
-		gotModels = checkCfg.Agents["pi"].RouterCoordinatorModels
-	}
-	if !slices.Equal(gotModels, models) {
-		return fmt.Errorf("updated config.toml did not produce expected [agents.pi] %s (check for conflicting dotted keys)", key)
-	}
-
-	if err := writeAtomicMode(cfgPath, []byte(updated), mode); err != nil {
-		return err
-	}
-
-	reloaded, err := loadConfig()
-	if err != nil {
-		return fmt.Errorf("wrote %s but reload failed: %w", cfgPath, err)
-	}
-	if _, err := piExtensionFile(); err != nil {
-		return fmt.Errorf("pi extension: %w", err)
-	}
-	routerPath, err := reloaded.writePiRouterConfig()
-	if err != nil {
-		return fmt.Errorf("pi router config: %w", err)
-	}
-	if err := writeQuotaSnapshot(now); err != nil {
-		return fmt.Errorf("pi quota snapshot: %w", err)
-	}
-
 	if clearedLegacy {
 		legacy := "router_worker_model"
 		if role == "coordinator" {
@@ -405,6 +416,103 @@ func routerSet(role string, rawModels []string, now time.Time, out io.Writer) er
 	fmt.Fprintf(out, "synced %s\n", routerPath)
 	fmt.Fprintf(out, "%s: %s\n", role, strings.Join(models, " -> "))
 	return nil
+}
+
+// routerPin sets [agents.pi] router_pin to model, or clears it when model is
+// "", and syncs router.json: a pin routes every role to the one model at the
+// next turn boundary, over the chains, seats and budget.
+func routerPin(model string, now time.Time, out io.Writer) error {
+	line := ""
+	if model != "" {
+		if err := validatePiPhysicalModel("router_pin", model); err != nil {
+			return err
+		}
+		line = fmt.Sprintf("router_pin = %q\n", model)
+	}
+	cfgPath, routerPath, err := routerEditConfig(now, func(src string) (string, error) {
+		updated, _, err := editPiTOMLKey(src, "router_pin", "", line)
+		return updated, err
+	}, func(checkCfg Config) error {
+		if got := checkCfg.Agents["pi"].RouterPin; got != model {
+			return fmt.Errorf("updated config.toml did not produce [agents.pi] router_pin = %q (got %q; check for conflicting dotted keys)", model, got)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "updated %s ([agents.pi] router_pin)\n", cfgPath)
+	fmt.Fprintf(out, "synced %s\n", routerPath)
+	if model == "" {
+		fmt.Fprintln(out, "unpinned: every role routes through its chain and the budget again")
+	} else {
+		fmt.Fprintf(out, "pinned: every role routes to %s from its next turn\n", model)
+	}
+	return nil
+}
+
+// routerEditConfig applies edit to config.toml, refuses a result that
+// doesn't parse, validate or pass check before touching the file, writes it
+// keeping its permissions, and syncs router.json and quota.json from the
+// reloaded config.
+func routerEditConfig(now time.Time, edit func(src string) (string, error), check func(Config) error) (cfgPath, routerPath string, err error) {
+	cfgPath = filepath.Join(configDir(), "config.toml")
+	mode := fs.FileMode(0o600)
+	var src string
+	if fi, err := os.Stat(cfgPath); err == nil {
+		mode = fi.Mode().Perm()
+		b, rerr := os.ReadFile(cfgPath)
+		if rerr != nil {
+			return "", "", rerr
+		}
+		src = string(b)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", "", err
+	}
+
+	updated, err := edit(src)
+	if err != nil {
+		return "", "", err
+	}
+
+	// Validate the updated TOML before touching config.toml on disk.
+	checkCfg := defaultConfig()
+	checkMD, err := toml.Decode(updated, &checkCfg)
+	if err != nil {
+		return "", "", fmt.Errorf("updated config.toml failed to parse: %w", err)
+	}
+	// loadConfig would refuse a config whose two spellings of the tasks
+	// directory disagree, so refuse it here too, before the file is touched
+	// rather than after.
+	if err := checkCfg.reconcileConfigNames(&checkMD); err != nil {
+		return "", "", fmt.Errorf("updated config.toml failed validation: %w", err)
+	}
+	if err := checkCfg.validatePiRouter(); err != nil {
+		return "", "", fmt.Errorf("updated config.toml failed validation: %w", err)
+	}
+	if err := check(checkCfg); err != nil {
+		return "", "", err
+	}
+
+	if err := writeAtomicMode(cfgPath, []byte(updated), mode); err != nil {
+		return "", "", err
+	}
+
+	reloaded, err := loadConfig()
+	if err != nil {
+		return "", "", fmt.Errorf("wrote %s but reload failed: %w", cfgPath, err)
+	}
+	if _, err := piExtensionFile(); err != nil {
+		return "", "", fmt.Errorf("pi extension: %w", err)
+	}
+	routerPath, err = reloaded.writePiRouterConfig()
+	if err != nil {
+		return "", "", fmt.Errorf("pi router config: %w", err)
+	}
+	if err := writeQuotaSnapshot(now); err != nil {
+		return "", "", fmt.Errorf("pi quota snapshot: %w", err)
+	}
+	return cfgPath, routerPath, nil
 }
 
 // writeAtomicMode atomically writes data to path preserving perm.
@@ -456,12 +564,21 @@ type byteSpan struct {
 // and unrelated keys/sections. If the conflicting legacy router_worker_model
 // or router_coordinator_model key is present under [agents.pi], it is removed.
 func updateRouterModelsTOML(src, role string, models []string) (string, bool, error) {
-	key, legacyKey := "router_worker_models", "router_worker_model"
-	if role == "coordinator" {
-		key, legacyKey = "router_coordinator_models", "router_coordinator_model"
+	key, legacyKey := routerModelsKey(role), ""
+	switch role {
+	case "worker":
+		legacyKey = "router_worker_model"
+	case "coordinator":
+		legacyKey = "router_coordinator_model"
 	}
-	formatted := formatTOMLStringArray(key, models)
+	return editPiTOMLKey(src, key, legacyKey, formatTOMLStringArray(key, models))
+}
 
+// editPiTOMLKey surgically sets [agents.pi] key to the statement formatted
+// (one or more whole lines), or removes it when formatted is "", preserving
+// comments, formatting and everything else. A legacyKey statement, when
+// given and present, is removed (or replaced in place when key is absent).
+func editPiTOMLKey(src, key, legacyKey, formatted string) (string, bool, error) {
 	// Scan top-level TOML structure to locate [agents.pi] and any target keys.
 	inPi := false
 	foundPi := false
@@ -504,11 +621,11 @@ func updateRouterModelsTOML(src, role string, models []string) (string, bool, er
 		stmtEnd := scanTOMLValueEnd(src, lineStart+eqRel+1)
 		if inPi {
 			kName := parseTOMLSimpleKey(src[lineStart : lineStart+eqRel])
-			switch kName {
-			case key:
+			switch {
+			case kName == key:
 				s := byteSpan{start: lineStart, end: stmtEnd}
 				keySpan = &s
-			case legacyKey:
+			case legacyKey != "" && kName == legacyKey:
 				s := byteSpan{start: lineStart, end: stmtEnd}
 				legacySpan = &s
 			}
@@ -516,6 +633,9 @@ func updateRouterModelsTOML(src, role string, models []string) (string, bool, er
 		pos = stmtEnd
 	}
 
+	if formatted == "" && (!foundPi || keySpan == nil) {
+		return src, false, nil
+	}
 	if !foundPi {
 		var b strings.Builder
 		b.WriteString(src)

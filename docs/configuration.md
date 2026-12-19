@@ -65,6 +65,13 @@ coordinator_args = ["--approve", "--model", "quartermaster/coordinator-auto"]
 router_threshold = 20     # percent provider headroom left: new turns switch to the next model at or below
 router_recover = 30       # percent: switch back at or above (router_*_models accept optional :thinking suffixes;
                           # [agents.pi.router_providers.<provider>] overrides threshold/recover per provider)
+# router_routine_models = ["antigravity/gemini-4-hydrogen:medium", "anthropic/claude-sonnet-5-5:medium"]
+                          # cheaper seats for routine roles, then the worker chain (docs/pi.md, "Budget")
+# router_pin = "anthropic/claude-opus-5-5"  # every role on this one model, over chains, seats and budget
+# [agents.pi.router_budget]
+# enabled = true          # false: every role routes through its worker or coordinator chain
+# frontier_roles = ["coordinator", "desk", "reviewer", "investigator", "rollout"]  # every other role is routine
+# reserve = 40            # percent of each provider routine work leaves for the frontier roles
 ask = []                  # bash commands (JS regexps) a hook would ask about that wait for `quartermaster answer` instead of blocking
 ask_timeout = "10m"       # how long such a command waits before it blocks anyway
 
@@ -188,6 +195,7 @@ pr_green = true           # open non-draft PR checks green & awaiting review
 pr_ready = true           # open PR ready to merge
 needs_me = true           # task enters needs_me or worker hits an approval prompt
 blocked = true            # task enters blocked status
+quota = true              # a provider's quota is projected to run out before its window resets (once per window)
 needs_me_summary = true   # include task ID + 1-line sanitized summary (never tap URLs or secrets)
 cooldown_seconds = 60     # minimum interval between desktop alerts; bursts coalesce (0 disables)
 

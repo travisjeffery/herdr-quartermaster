@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -17,8 +19,59 @@ import (
 const quotaMaxAge = 6 * time.Hour
 
 type quotaWindow struct {
+	// Kind is the provider's name for the window (five_hour, seven_day,
+	// weekly, ...), "" when it gives none.
+	Kind string
+	// Length is how long the window runs, from its kind or the provider's
+	// window_minutes; 0 when unknown, which leaves it without a pace.
+	Length   time.Duration
 	Used     float64 // percent
 	ResetsAt time.Time
+}
+
+// quotaWindowLength is the length a window kind names; 0 for one it doesn't.
+func quotaWindowLength(kind string) time.Duration {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch {
+	case k == "five_hour" || k == "5h" || k == "5_hour":
+		return 5 * time.Hour
+	case k == "daily" || k == "one_day" || k == "24h":
+		return 24 * time.Hour
+	case k == "weekly" || k == "7d" || strings.HasPrefix(k, "seven_day"):
+		return 7 * 24 * time.Hour
+	}
+	return 0
+}
+
+// quotaWindowKind names a window by its length when the provider gives only
+// minutes (Codex): five_hour and weekly as the other providers call them.
+func quotaWindowKind(length time.Duration, fallback string) string {
+	switch length {
+	case 5 * time.Hour:
+		return "five_hour"
+	case 7 * 24 * time.Hour:
+		return "weekly"
+	}
+	return fallback
+}
+
+// quotaWindowFrom builds a window from a provider's fields, or false when it
+// carries no reset time: a window without one is an empty reading, and
+// counting it would read as a window that has already reset, which is full
+// headroom nobody measured.
+func quotaWindowFrom(kind string, length time.Duration, used float64, resetsAtUnix int64) (quotaWindow, bool) {
+	if resetsAtUnix <= 0 {
+		return quotaWindow{}, false
+	}
+	if used < 0 {
+		used = 0
+	} else if used > 100 {
+		used = 100
+	}
+	if length <= 0 {
+		length = quotaWindowLength(kind)
+	}
+	return quotaWindow{Kind: kind, Length: length, Used: used, ResetsAt: time.Unix(resetsAtUnix, 0)}, true
 }
 
 type quotaReading struct {
@@ -83,6 +136,14 @@ type quotaSnapshotProvider struct {
 	Fresh         bool       `json:"fresh"`
 	At            time.Time  `json:"at"`
 	TightResetsAt *time.Time `json:"tight_resets_at"`
+	// The budget (quota_budget.go), on a fresh reading only: its live
+	// windows with their pace, and when the provider runs dry at that pace
+	// before the window that binds resets (null when it doesn't, or when
+	// no window can say yet).
+	Windows        []quotaSnapshotWindow `json:"windows,omitempty"`
+	ExhaustsAt     *time.Time            `json:"exhausts_at"`
+	ExhaustsWindow string                `json:"exhausts_window,omitempty"`
+	ExhaustedUntil *time.Time            `json:"exhausted_until,omitempty"`
 }
 
 func snapshotProvider(r *quotaReading, now time.Time) *quotaSnapshotProvider {
@@ -96,6 +157,7 @@ func snapshotProvider(r *quotaReading, now time.Time) *quotaSnapshotProvider {
 			u := resets.UTC()
 			p.TightResetsAt = &u
 		}
+		p.setBudget(r, now)
 	}
 	return p
 }
@@ -299,6 +361,7 @@ func parseAgyStatusline(data []byte, at time.Time) *quotaReading {
 		Snapshot struct {
 			FetchedAtUnix int64 `json:"fetched_at_unix"`
 			Windows       []struct {
+				Kind             string   `json:"kind"`
 				UsedPercent      *float64 `json:"used_percent"`
 				RemainingPercent *float64 `json:"remaining_percent"`
 				ResetsAt         int64    `json:"resets_at"`
@@ -323,12 +386,9 @@ func parseAgyStatusline(data []byte, at time.Time) *quotaReading {
 		default:
 			continue
 		}
-		if used < 0 {
-			used = 0
-		} else if used > 100 {
-			used = 100
+		if qw, ok := quotaWindowFrom(w.Kind, 0, used, w.ResetsAt); ok {
+			r.Windows = append(r.Windows, qw)
 		}
-		r.Windows = append(r.Windows, quotaWindow{Used: used, ResetsAt: time.Unix(w.ResetsAt, 0)})
 	}
 	return r
 }
@@ -377,9 +437,11 @@ func parseClaudeStatusline(data []byte, at time.Time) *quotaReading {
 		return nil
 	}
 	r := &quotaReading{At: at}
-	for _, w := range obs.Payload.RateLimits {
-		if w != nil {
-			r.Windows = append(r.Windows, quotaWindow{Used: w.UsedPercentage, ResetsAt: time.Unix(w.ResetsAt, 0)})
+	for _, kind := range slices.Sorted(maps.Keys(obs.Payload.RateLimits)) {
+		if w := obs.Payload.RateLimits[kind]; w != nil {
+			if qw, ok := quotaWindowFrom(kind, 0, w.UsedPercentage, w.ResetsAt); ok {
+				r.Windows = append(r.Windows, qw)
+			}
 		}
 	}
 	return r
@@ -452,8 +514,9 @@ func parseCodexRollout(data []byte) *quotaReading {
 			continue
 		}
 		type window struct {
-			UsedPercent float64 `json:"used_percent"`
-			ResetsAt    int64   `json:"resets_at"`
+			UsedPercent   float64 `json:"used_percent"`
+			WindowMinutes int64   `json:"window_minutes"`
+			ResetsAt      int64   `json:"resets_at"`
 		}
 		var ev struct {
 			Timestamp time.Time `json:"timestamp"`
@@ -469,9 +532,14 @@ func parseCodexRollout(data []byte) *quotaReading {
 			continue
 		}
 		r := &quotaReading{At: ev.Timestamp}
-		for _, w := range []*window{ev.Payload.RateLimits.Primary, ev.Payload.RateLimits.Secondary} {
-			if w != nil {
-				r.Windows = append(r.Windows, quotaWindow{Used: w.UsedPercent, ResetsAt: time.Unix(w.ResetsAt, 0)})
+		for i, w := range []*window{ev.Payload.RateLimits.Primary, ev.Payload.RateLimits.Secondary} {
+			if w == nil {
+				continue
+			}
+			length := time.Duration(w.WindowMinutes) * time.Minute
+			kind := quotaWindowKind(length, []string{"primary", "secondary"}[i])
+			if qw, ok := quotaWindowFrom(kind, length, w.UsedPercent, w.ResetsAt); ok {
+				r.Windows = append(r.Windows, qw)
 			}
 		}
 		return r

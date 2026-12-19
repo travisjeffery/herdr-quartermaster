@@ -215,7 +215,7 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 			return "", fmt.Errorf("prepare autoresearch manifest for %s: %w", id, err)
 		}
 	}
-	w := rpcWorker{Task: id, Cwd: cwd, Branch: branch, Args: args}
+	w := rpcWorker{Task: id, Cwd: cwd, Branch: branch, Args: args, Role: role.Name}
 	if err = rpcSave(filepath.Join(rpcDir(id), "worker.json"), w); err != nil {
 		return "", err
 	}
@@ -720,7 +720,7 @@ func resumeOneRPCLocked(cfg Config, h Herdr, r Resumable, role EffectiveRole, le
 			return "", err
 		}
 	}
-	w := rpcWorker{Task: id, Cwd: cwd, Branch: branch, Args: args}
+	w := rpcWorker{Task: id, Cwd: cwd, Branch: branch, Args: args, Role: role.Name}
 	if err := rpcSave(filepath.Join(rpcDir(id), "worker.json"), w); err != nil {
 		if reusedSession {
 			_ = os.Remove(statusPath)
