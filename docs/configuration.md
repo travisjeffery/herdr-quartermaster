@@ -280,6 +280,7 @@ min_level = 3             # minimum task autonomy level required to auto-rerun f
 # name = "selected"
 # labels = ["next"]       # all must be present; also repos, types, max_priority, min_age, exclude_labels
 # role = "implementer"    # optional; default the task's role: label, else implementer; also agent, add_labels
+# level = 4               # optional, 0-7: after dispatch the task gets autonomy:<lower of this and its dial level>; never raises
 
 # [login]                 # a helper task completes a recognised login RUN: (docs/logins.md); validated on load
 # enabled = false         # the one switch; off, nothing happens whatever else is set
