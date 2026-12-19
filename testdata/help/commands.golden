@@ -8,6 +8,8 @@ Usage of action:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -114,6 +116,8 @@ Usage of answer:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -220,6 +224,8 @@ Usage of autonomy:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -326,6 +332,8 @@ Usage of board:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -432,6 +440,8 @@ Usage of catchup:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -538,6 +548,8 @@ Usage of close:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -644,6 +656,8 @@ Usage of configure:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -750,6 +764,8 @@ Usage of context:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -856,6 +872,8 @@ Usage of coordinator:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -962,6 +980,8 @@ Usage of desk:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1068,6 +1088,8 @@ Usage of digest:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1174,6 +1196,8 @@ Usage of dispatch:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1280,6 +1304,8 @@ Usage of executor:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1386,6 +1412,8 @@ Usage of focus:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1492,6 +1520,8 @@ Usage of headless:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1598,6 +1628,8 @@ Usage of host:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1704,6 +1736,8 @@ Usage of inbox:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1810,6 +1844,8 @@ Usage of memory:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -1916,6 +1952,8 @@ Usage of plan:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2022,6 +2060,8 @@ Usage of prompt:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2128,6 +2168,8 @@ Usage of report:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2234,6 +2276,8 @@ Usage of resolve:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2340,6 +2384,8 @@ Usage of resume:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2446,6 +2492,8 @@ Usage of roles:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2552,6 +2600,8 @@ Usage of router:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2658,6 +2708,8 @@ Usage of rpc:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2764,6 +2816,8 @@ Usage of show:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2870,6 +2924,8 @@ Usage of stale:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -2976,6 +3032,8 @@ Usage of startup:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -3082,6 +3140,8 @@ Usage of sweep:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -3188,6 +3248,8 @@ Usage of tell:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -3294,6 +3356,8 @@ Usage of tick:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -3400,6 +3464,8 @@ Usage of ticker:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -3506,6 +3572,8 @@ Usage of unconfigure:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -3612,6 +3680,8 @@ Usage of verify:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -3730,7 +3800,7 @@ $ quartermaster resolve
 error: usage: quartermaster resolve <bead> [--force]
 
 $ quartermaster close
-error: usage: quartermaster close <bead> --reason "..." [--by worker|coordinator|human]
+error: usage: quartermaster close <bead> --reason "..." [--by worker|coordinator|human] | close <bead> --by coordinator --attest <file|->
 
 $ quartermaster executor
 error: usage: quartermaster executor run|install|uninstall|status
@@ -3767,6 +3837,8 @@ Usage of dispatch:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string
@@ -3874,6 +3946,8 @@ Usage of report:
     	digest: notify even when nothing changed and nothing needs you
   -amount string
     	autonomy check: a spend's estimated cost in US dollars, one charge (40) or per month (300/month)
+  -attest string
+    	close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = "coordinator")
   -backend string
     	dispatch, resume: herdr (default) or pi-rpc (local, headless)
   -branch-prefix string

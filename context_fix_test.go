@@ -200,8 +200,8 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 		text     string
 		maxBytes int
 	}{
-		{"coordinatorGuide(direct)", directGuide, 12500},
-		{"coordinatorGuide(delegated)", delegatedGuide, 11000},
+		{"coordinatorGuide(direct)", directGuide, 12800},
+		{"coordinatorGuide(delegated)", delegatedGuide, 11350},
 		{"layer2Guide", l2Section, 2000},
 		{"coordinatorAppGuide", coordinatorAppGuide, 3400},
 		{"deskGuide", desk, 2900},

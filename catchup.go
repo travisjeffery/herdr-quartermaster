@@ -81,7 +81,8 @@ type CatchupEvent struct {
 	// ID is the decision's ID when the event is a recorded answer.
 	ID   string `json:"id,omitempty"`
 	Task string `json:"task,omitempty"`
-	// Kind is "auto" for a step taken without the operator, a decision kind
+	// Kind is "auto" for a step taken without the operator ("attested_close"
+	// for a close on the coordinator's attestation), a decision kind
 	// for a recorded answer, or the change: needs_you, blocked, merged,
 	// checks_green, approved, closed, steps.
 	Kind string `json:"kind"`
@@ -374,8 +375,12 @@ func catchupDecidedItems(steps []autoStep) []CatchupEvent {
 	slices.SortStableFunc(sorted, func(a, b autoStep) int { return autoClass(b.Note) - autoClass(a.Note) })
 	out := make([]CatchupEvent, 0, len(sorted))
 	for _, s := range sorted {
+		kind := "auto"
+		if isAttestedCloseNote(s.Note) {
+			kind = catchupKindAttestedClose
+		}
 		out = append(out, CatchupEvent{
-			Task: s.Bead, Kind: "auto", Class: autoClass(s.Note), By: autoActor(s.Note),
+			Task: s.Bead, Kind: kind, Class: autoClass(s.Note), By: autoActor(s.Note),
 			Text: oneLine(strings.TrimSpace(strings.TrimPrefix(autoTag.ReplaceAllString(s.Note, ""), "AUTO:"))),
 		})
 	}
@@ -402,6 +407,10 @@ func catchupDecidedLines(steps []autoStep) []string {
 	slices.SortStableFunc(sorted, func(a, b autoStep) int { return autoClass(b.Note) - autoClass(a.Note) })
 	var out []string
 	for _, s := range sorted {
+		if line, ok := attestedCloseLine(s); ok {
+			out = append(out, line)
+			continue
+		}
 		label := "C?"
 		if c := autoClass(s.Note); c >= 0 {
 			label = fmt.Sprintf("C%d", c)

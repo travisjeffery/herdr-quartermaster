@@ -40,6 +40,10 @@ const (
 	// round.
 	journalVerifyUnverifiable = "verify_unverifiable"
 	journalVerifyInfra        = "verify_infra"
+	// journalVerifyAttested is a close the coordinator made on its own
+	// evidence for the criteria an unverifiable run could not check
+	// (accept_attest.go). It is never a verifier pass.
+	journalVerifyAttested = "verify_attested"
 	// journalTap is a refused approval tap or a tap-links mint event (tap.go,
 	// taplinks.go): answered prompt taps are journalPrompt, like every prompt answer.
 	journalTap = "tap"
@@ -202,6 +206,12 @@ func autoLines(steps []autoStep) []string {
 	var out, beads []string
 	low := map[string]int{}
 	for _, s := range sorted {
+		// An attested close is its own kind at any class, so the operator can
+		// audit every one.
+		if line, ok := attestedCloseLine(s); ok {
+			out = append(out, line)
+			continue
+		}
 		switch c := byClass(s); {
 		case c >= 7:
 			label := "C?"

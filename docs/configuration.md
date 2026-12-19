@@ -169,6 +169,7 @@ max_rounds = 2            # fails in a row before the bead goes to needs_me
 minutes = 15              # one run's time limit
 # backend = "claude"      # "claude" (default), "agy", or "pi" (filesystem-only)
 # fallback = []           # ordered other backends tried, at their strict defaults, when a run is unverifiable or fails on infrastructure
+# on_unverifiable = "operator"  # or "coordinator": the coordinator settles a close the verifier could not check, on its own evidence (docs/verifier.md#attested-close-on_unverifiable)
 # [verifier.fallback_config.claude]  # optional per-fallback settings (mode, allowlists, model, env, minutes)
 # [verifier.env]          # env for every attempt, over the closer's: e.g. AWS_PROFILE = "viewer", KUBECONFIG = "~/.kube/verifier.config"
 # mode = "strict"         # "strict" (default) or opt-in "live-readonly" (claude/agy only)
