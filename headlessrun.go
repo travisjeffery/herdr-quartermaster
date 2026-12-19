@@ -111,7 +111,10 @@ func newHeadlessModel(cfg Config, lease *os.File) (*headlessModel, error) {
 	cmd := exec.Command("pi", args...)
 	cmd.Dir = home
 	for _, kv := range rpcWorkerEnv(cfg, "") {
-		if !strings.HasPrefix(kv, compatEnvTasksActorAssign) && !strings.HasPrefix(kv, "QUARTERMASTER_EXEC_SOCKET=") {
+		// The headless model proposes and never writes, so it gets no actor
+		// under either spelling.
+		k, _, _ := strings.Cut(kv, "=")
+		if !isActorEnvName(k) && !strings.HasPrefix(kv, "QUARTERMASTER_EXEC_SOCKET=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}

@@ -158,6 +158,9 @@ func decodeAndValidateOperatorConfig(raw []byte, cfgPath string) (Config, error)
 	if len(md.Keys()) == 0 {
 		return Config{}, fmt.Errorf("%w: %s defines no configuration keys", errOperatorPrefsMalformed, cfgPath)
 	}
+	if err := cfg.reconcileConfigNames(&md); err != nil {
+		return Config{}, fmt.Errorf("%w: %v", errOperatorPrefsMalformed, err)
+	}
 	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
 	if cfg.GHSeconds < 0 {
 		return Config{}, fmt.Errorf("%w: gh_seconds %d is negative", errOperatorPrefsMalformed, cfg.GHSeconds)

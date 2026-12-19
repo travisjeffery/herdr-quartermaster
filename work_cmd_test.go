@@ -729,7 +729,7 @@ func buildTestQuartermasterBinary(t *testing.T) string {
 func cleanSubprocessEnv(home, pathOverride string, extra ...string) []string {
 	dropPrefix := []string{
 		"QUARTERMASTER_", "FLATCIRCLE_", "KELPIE_", "SHEPHERD_",
-		"XDG_CONFIG_HOME=", "XDG_STATE_HOME=", "BEADS_DIR=", "HOME=", "PATH=",
+		"XDG_CONFIG_HOME=", "XDG_STATE_HOME=", "BEADS_DIR=", "BEADS_ACTOR=", "HOME=", "PATH=",
 	}
 	var env []string
 	for _, kv := range os.Environ() {

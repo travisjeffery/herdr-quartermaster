@@ -301,8 +301,10 @@ const workerModeEnv = "QUARTERMASTER_WORKER_MODE"
 // dispatcher's, minus what describes the dispatcher's own terminal and
 // session. HERDR_* would point the worker's hooks and herdr commands at the
 // dispatcher's pane; QUARTERMASTER_* other than the state and config dirs
-// belongs to the dispatcher (the env line sets the worker's own); the
-// Claude Code variables mark the dispatcher's session, not the worker's.
+// belongs to the dispatcher (the env line sets the worker's own), and so do
+// the old spellings of the actor and the tasks directory, which that prefix
+// doesn't reach; the Claude Code variables mark the dispatcher's session,
+// not the worker's.
 func headlessEnv(environ []string) []string {
 	keep := map[string]bool{"QUARTERMASTER_STATE_DIR": true, "QUARTERMASTER_CONFIG_DIR": true}
 	drop := map[string]bool{"CLAUDECODE": true, "CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CODE_SSE_PORT": true}
@@ -310,7 +312,7 @@ func headlessEnv(environ []string) []string {
 	for _, kv := range environ {
 		k, _, _ := strings.Cut(kv, "=")
 		switch {
-		case strings.HasPrefix(k, "HERDR_"), drop[k]:
+		case strings.HasPrefix(k, "HERDR_"), drop[k], isConfigEnvName(k):
 			continue
 		case strings.HasPrefix(k, "QUARTERMASTER_") && !keep[k]:
 			continue

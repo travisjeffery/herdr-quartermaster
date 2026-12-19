@@ -36,8 +36,9 @@
 //   4. Reports any extension dialog to herdr as blocked, so the ticker shows
 //      the thread as waiting on the user.
 //   5. After a compaction, puts `quartermaster task prime` back in context
-//      for a task worker or coordinator (QUARTERMASTER_BEAD or BEADS_ACTOR
-//      set), as a PreCompact hook does; never for the desk session
+//      for a task worker or coordinator (a task or an actor in the
+//      environment, under either spelling), as a PreCompact hook does;
+//      never for the desk session
 //      (QUARTERMASTER_LAYER=desk), which works no task.
 //   6. With --quartermaster-control <socket>, which quartermaster passes a
 //      worker, listens on that unix socket for quartermaster (picontrol.go):
@@ -763,7 +764,11 @@ export default function (pi) {
   });
 
   pi.on("session_compact", () => {
-    if (!process.env.QUARTERMASTER_TASK && !process.env.QUARTERMASTER_BEAD && !process.env.BEADS_ACTOR) return;
+    // Presence is all this needs, so a pair that disagrees isn't this
+    // extension's to refuse: `quartermaster task prime` below refuses it, and
+    // a non-zero status leaves the compaction without a prime.
+    if (!process.env.QUARTERMASTER_TASK && !process.env.QUARTERMASTER_BEAD &&
+        !process.env.QUARTERMASTER_ACTOR && !process.env.BEADS_ACTOR) return;
     // The desk session works no task: its guide (AGENTS.md, in the system
     // prompt) outlives a compaction, and the task workflow would only set it
     // claiming tasks and searching memories on every prompt.

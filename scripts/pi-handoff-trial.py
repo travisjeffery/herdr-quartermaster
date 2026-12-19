@@ -31,7 +31,7 @@ for name in list(env):
     if name.startswith(('HERDR_', 'PI_SESSION_')) or name in ('QUARTERMASTER_RPC_PARK_FILE', 'QUARTERMASTER_RPC_HANDOFF_FILE'):
         env.pop(name)
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           BEADS_DIR=str(root / 'fixture-tasks'), BEADS_ACTOR='pi', HERDR_PANE_ID='caller:p1')
+           QUARTERMASTER_TASKS_DIR=str(root / 'fixture-tasks'), BEADS_DIR=str(root / 'fixture-tasks'), QUARTERMASTER_ACTOR='pi', BEADS_ACTOR='pi', HERDR_PANE_ID='caller:p1')
 env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
 qm = Path(o.binary).resolve() if o.binary else root / 'bin' / 'quartermaster'
 if not o.binary:

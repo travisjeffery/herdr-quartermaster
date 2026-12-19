@@ -253,7 +253,7 @@ def main():
 
         config_dir.joinpath("config.toml").write_text(
             f'repo = {json.dumps(str(repo))}\n'
-            f'beads_dir = {json.dumps(str(root / "beads"))}\n'
+            f'tasks_dir = {json.dumps(str(root / "beads"))}\n'
             'base_branch = "main"\n'
             'branch_prefix = "trial/"\n'
             'forge = "none"\n'
@@ -278,7 +278,7 @@ def main():
         }
         env.update(
             HERDR_BIN_PATH=str(herdr_bin),
-            BEADS_DIR=str(root / "beads"),
+            QUARTERMASTER_TASKS_DIR=str(root / "beads"), BEADS_DIR=str(root / "beads"),
             QUARTERMASTER_CONFIG_DIR=str(config_dir),
             QUARTERMASTER_STATE_DIR=str(state_dir),
             QUARTERMASTER_BIN=str(qm),
@@ -528,7 +528,7 @@ console.log(JSON.stringify({ ok: true, runs: runCount, baseline, best }));
 
         driver_env = env.copy()
         driver_env.update(
-            BEADS_ACTOR="pi",
+            QUARTERMASTER_ACTOR="pi", BEADS_ACTOR="pi",
             QUARTERMASTER_BEAD="trial-ar",
             QUARTERMASTER_ROLE="autoresearch",
             QUARTERMASTER_AUTORESEARCH_MANIFEST=str(manifest_path),

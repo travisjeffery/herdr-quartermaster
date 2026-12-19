@@ -322,13 +322,18 @@ func deskDaemonEnv(cfg Config) []string {
 	backend, backendErr := cfg.resolvedStoreBackend(os.Getenv)
 	pg := backendErr == nil && backend == storeBackendPG
 	omitTasksDir := pg || backendErr != nil
+	// The actor is pinned below and the directory written back under both
+	// spellings, so neither is inherited as it arrived: under Postgres a
+	// stale QUARTERMASTER_TASKS_DIR would otherwise survive an omission that
+	// only knew the old name.
+	inherited := tasksDirEnvIn(os.Environ())
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "HERDR_") || strings.HasPrefix(k, "PI_SESSION_") {
 			continue
 		}
-		if omitTasksDir && k == compatEnvTasksDir {
+		if isConfigEnvName(k) {
 			continue
 		}
 		switch k {
@@ -341,15 +346,20 @@ func deskDaemonEnv(cfg Config) []string {
 		}
 		env = append(env, kv)
 	}
-	env = append(env, cfg.Agents["pi"].Env...)
+	env = append(env, withoutConfigEnv(cfg.Agents["pi"].Env, isConfigEnvName)...)
+	env = append(env, actorEnvAssigns("pi")...)
 	env = append(env,
-		compatEnvTasksActorPi,
 		"QUARTERMASTER_STATE_DIR="+stateDir(),
 		"QUARTERMASTER_CONFIG_DIR="+configDir(),
 		layerEnv+"="+layerDesk,
 	)
-	if !omitTasksDir && cfg.TasksDir != "" {
-		env = append(env, compatEnvTasksDirAssign+cfg.TasksDir)
+	if dir := cfg.TasksDir; !omitTasksDir {
+		if dir == "" {
+			dir = inherited
+		}
+		if dir != "" {
+			env = append(env, tasksDirEnvAssigns(dir)...)
+		}
 	}
 	if pg {
 		if qm, err := shimBinary(); err == nil {

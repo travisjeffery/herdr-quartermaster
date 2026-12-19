@@ -26,8 +26,8 @@ import (
 // without a shell, refuses anything but an allowlisted bd subcommand and the
 // flags that would point at another database, and serves the request against
 // the PostgreSQL store through `quartermaster bd-compat` as qm_worker
-// (ignoring the deprecated --bd flag and never exposing BEADS_DIR). The host
-// name comes from the key line, never the request.
+// (ignoring the deprecated --bd flag and never exposing a tasks directory).
+// The host name comes from the key line, never the request.
 
 // bdProxyCommands are the bd subcommands a worker may run: reading and
 // updating issues, notes, labels, dependencies and memories. A remote host
@@ -232,17 +232,22 @@ func logBDProxy(host string, req bdRequest, verdict string) {
 }
 
 // bdProxyPostgresGetenv wraps base so every BEADS_* variable is hidden except
-// BEADS_ACTOR, ensuring the Postgres compat path never observes BEADS_DIR or
-// competing legacy database overrides.
+// the actor, ensuring the Postgres compat path never observes a tasks
+// directory or competing legacy database overrides.
+//
+// The actor is the request's, and both spellings answer with it. Answering
+// only the old one would let whatever QUARTERMASTER_ACTOR the desktop's sshd
+// environment happened to carry outrank the host that actually sent the
+// request, since the reader prefers the current spelling.
 func bdProxyPostgresGetenv(base func(string) string, actor string) func(string) string {
 	if base == nil {
 		base = os.Getenv
 	}
 	return func(key string) string {
-		if key == compatEnvTasksActor {
+		if isActorEnvName(key) {
 			return actor
 		}
-		if strings.HasPrefix(key, compatEnvTasksPrefix) {
+		if strings.HasPrefix(key, compatEnvTasksPrefix) || isTasksDirEnvName(key) {
 			return ""
 		}
 		return base(key)

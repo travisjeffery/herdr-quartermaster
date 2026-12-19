@@ -391,9 +391,30 @@ test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and t
       },
     );
 
+    // A coordinator has no task, so the actor is what marks it. The current
+    // spelling alone has to be enough, or a session started after the rename
+    // would quietly lose its task prime.
+    await withEnv(
+      {
+        PATH: `${binDir}:${origPath}`,
+        QUARTERMASTER_BIN: "",
+        QUARTERMASTER_TASK: undefined,
+        QUARTERMASTER_BEAD: undefined,
+        QUARTERMASTER_ACTOR: "pi",
+        BEADS_ACTOR: undefined,
+        QUARTERMASTER_ROLE: undefined,
+        QUARTERMASTER_LAYER: undefined,
+        QUARTERMASTER_COORDINATOR_LAYER: undefined,
+      },
+      async () => {
+        for (const h of handlers.session_compact || []) await h({}, { cwd: root });
+        assert.equal(messages.length, 2, "QUARTERMASTER_ACTOR alone must keep task prime compaction injection");
+      },
+    );
+
     // Legacy bd must never be invoked by session_compact.
     assert.equal(existsSync(bdLog), false, "session_compact must not invoke legacy bd");
-    assert.equal(readFileSync(qmLog, "utf8").trim(), "task prime");
+    assert.equal(readFileSync(qmLog, "utf8").trim(), "task prime\ntask prime");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

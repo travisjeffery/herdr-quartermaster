@@ -14,8 +14,12 @@ import (
 // The repository calls a task a task (GitHub issue 434, phase A). The old
 // word survives only in the compatibility surfaces phase A keeps for phase
 // B: names that are persisted or cross a process boundary. B1 writes the
-// new names beside these and drops none, so this list only shrinks at B2. This guard fails
-// when the old word appears anywhere else, so it does not creep back. To
+// new names beside these and drops none, and issue 447 does the same for the
+// config keys and the environment, so this list only shrinks at B2: the old
+// TOML keys are still accepted, and bd still reads BEADS_DIR and BEADS_ACTOR
+// under exactly those names. 447 adds nothing here, because every name it
+// keeps was already listed. This guard fails when the old word appears
+// anywhere else, so it does not creep back. To
 // rename a file or package from a branch cut before the rename, run
 // scripts/rename-bead-to-task.py on it.
 

@@ -27,7 +27,7 @@ for d in (repo, config, state, bin_dir):
     d.mkdir(mode=0o700)
 env = os.environ.copy()
 env.update(QUARTERMASTER_STATE_DIR=str(state), QUARTERMASTER_CONFIG_DIR=str(config),
-           BEADS_DIR=str(root / "fixture-tasks"), HERDR_BIN_PATH=str(root / "no-herdr"))
+           QUARTERMASTER_TASKS_DIR=str(root / "fixture-tasks"), BEADS_DIR=str(root / "fixture-tasks"), HERDR_BIN_PATH=str(root / "no-herdr"))
 env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
 # A fake task for this trial only; all writes are logged to this private dir.
 bd = bin_dir / "bd"
@@ -43,7 +43,7 @@ if sys.argv[1] in ('show', 'list'):
 """)
 bd.chmod(0o700)
 config.joinpath("config.toml").write_text(
-    f'repo = {json.dumps(str(repo))}\nbeads_dir = {json.dumps(env["BEADS_DIR"])}\n'
+    f'repo = {json.dumps(str(repo))}\ntasks_dir = {json.dumps(env["QUARTERMASTER_TASKS_DIR"])}\n'
     'base_branch = "main"\n[agents.pi]\n'
     f'args = ["--model", {json.dumps(args.model)}, "--no-tools", "--no-mcp", "--no-skills"]\n')
 qm = bin_dir / "quartermaster"

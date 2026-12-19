@@ -354,8 +354,15 @@ func routerSet(role string, rawModels []string, now time.Time, out io.Writer) er
 
 	// Validate the updated TOML before touching config.toml on disk.
 	checkCfg := defaultConfig()
-	if _, err := toml.Decode(updated, &checkCfg); err != nil {
+	checkMD, err := toml.Decode(updated, &checkCfg)
+	if err != nil {
 		return fmt.Errorf("updated config.toml failed to parse: %w", err)
+	}
+	// loadConfig would refuse a config whose two spellings of the tasks
+	// directory disagree, so refuse it here too, before the file is touched
+	// rather than after.
+	if err := checkCfg.reconcileConfigNames(&checkMD); err != nil {
+		return fmt.Errorf("updated config.toml failed validation: %w", err)
 	}
 	if err := checkCfg.validatePiRouter(); err != nil {
 		return fmt.Errorf("updated config.toml failed validation: %w", err)

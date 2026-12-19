@@ -313,8 +313,8 @@ func TestRemoteWorkerBundleTaskAndBDCompatMTLS(t *testing.T) {
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", remoteCfgDir)
 	t.Setenv("QUARTERMASTER_STATE_DIR", remoteStateDir)
 	t.Setenv("XDG_RUNTIME_DIR", remoteRuntimeDir)
-	t.Setenv("BEADS_ACTOR", "remote-claude")
-	t.Setenv("BEADS_DIR", filepath.Join(t.TempDir(), "must-not-use-beads"))
+	setActorEnv(t, "remote-claude")
+	setTasksDirEnv(t, filepath.Join(t.TempDir(), "must-not-use-beads"))
 	t.Setenv(storeBackendEnv, "")
 	t.Setenv(storeBundleEnv, bundleDir)
 

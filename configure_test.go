@@ -49,7 +49,7 @@ func testConfigureEnv(t *testing.T, cfgPath string) configureEnv {
 func loadGeneratedConfig(t *testing.T, cfgPath string) Config {
 	t.Helper()
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", filepath.Dir(cfgPath))
-	t.Setenv("BEADS_DIR", "")
+	setTasksDirEnv(t, "")
 	cfg, err := loadConfig()
 	if err != nil {
 		b, _ := os.ReadFile(cfgPath)

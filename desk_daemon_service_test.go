@@ -159,6 +159,7 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 		}
 
 		wantEnv := []string{
+			`"QUARTERMASTER_TASKS_DIR=/home/o'brien/100%% \"work\" \\.beads"`,
 			`"BEADS_DIR=/home/o'brien/100%% \"work\" \\.beads"`,
 			`"QUARTERMASTER_CONFIG_DIR=/tmp/cfg 50%%/dir"`,
 			`QUARTERMASTER_STATE_DIR=/tmp/state$1/dir`,
@@ -189,7 +190,7 @@ func TestDeskDaemonDropInRenderingAndEscaping(t *testing.T) {
 		}
 		parsed := parseSystemdFile(t, dropIn)
 		for _, env := range parsed["Service"]["Environment"] {
-			if strings.Contains(env, "BEADS_DIR=") {
+			if strings.Contains(env, "BEADS_DIR=") || strings.Contains(env, "QUARTERMASTER_TASKS_DIR=") {
 				t.Errorf("postgres drop-in must omit BEADS_DIR, got %q", env)
 			}
 		}

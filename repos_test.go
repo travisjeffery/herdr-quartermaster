@@ -107,7 +107,7 @@ func TestContextTagsNonDefaultRepoAndWarnsOnUnknown(t *testing.T) {
 func TestLoadConfigExpandsRepos(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("QUARTERMASTER_CONFIG_DIR", dir)
-	t.Setenv("BEADS_DIR", dir)
+	setTasksDirEnv(t, dir)
 	t.Setenv("HOME", "/home/me")
 	toml := "repo = \"~/src/app\"\nrepos = { infra = \"~/src/infra\", model = \"/opt/model\" }\n"
 	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(toml), 0o644); err != nil {

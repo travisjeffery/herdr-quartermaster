@@ -246,12 +246,16 @@ func serviceDropIn(p platformEnv, cfg Config, by, qmBin, args string, searchPath
 	s.WriteString("[Service]\n")
 
 	if backend != storeBackendPG {
+		// Both spellings, because a unit outlives the build that wrote it and
+		// bd reads only the old one (compat_config.go).
 		if tasksDir := strings.TrimSpace(cfg.TasksDir); tasksDir != "" {
-			v, err := systemdEscapeEnvLiteral(compatEnvTasksDir, compatEnvTasksDirAssign+tasksDir)
-			if err != nil {
-				return "", err
+			for _, name := range []string{envTasksDir, compatEnvTasksDir} {
+				v, err := systemdEscapeEnvLiteral(name, name+"="+tasksDir)
+				if err != nil {
+					return "", err
+				}
+				fmt.Fprintf(&s, "Environment=%s\n", v)
 			}
-			fmt.Fprintf(&s, "Environment=%s\n", v)
 		}
 	}
 	if cfgEnv := strings.TrimSpace(p.getenv("QUARTERMASTER_CONFIG_DIR")); cfgEnv != "" {
@@ -318,7 +322,7 @@ func renderServiceLaunchAgentPlist(p platformEnv, cfg Config, tmplName, label, q
 	}
 	for _, check := range []struct{ field, val string }{
 		{"quartermaster binary", data.Binary},
-		{compatEnvTasksDir, data.TasksDir},
+		{envTasksDir, data.TasksDir},
 		{"QUARTERMASTER_CONFIG_DIR", data.ConfigEnv},
 		{"QUARTERMASTER_STATE_DIR", data.StateEnv},
 		{storeBackendEnv, data.StoreEnv},

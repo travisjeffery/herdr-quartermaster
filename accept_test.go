@@ -220,11 +220,13 @@ func TestVerifierEnvIsolation(t *testing.T) {
 	want := []string{
 		"PATH=/usr/bin",
 		"HOME=/home/test",
-		"BEADS_DIR=/repo/.beads",
 		"HERDR_SOCKET_PATH=/tmp/herdr.sock",
 		"PI_CODING_AGENT_DIR=/auth-home",
 		"GEMINI_API_KEY=keep-auth",
 		"ANTHROPIC_API_KEY=keep-auth",
+		"QUARTERMASTER_TASKS_DIR=/repo/.beads",
+		"BEADS_DIR=/repo/.beads",
+		"QUARTERMASTER_ACTOR=verifier",
 		"BEADS_ACTOR=verifier",
 		"BD_READONLY=1",
 	}
@@ -253,7 +255,7 @@ exit "$FIXTURE_EXIT"
 	t.Setenv("HERDR_ENV", "1")
 	t.Setenv("HERDR_PANE_ID", "w1:p9")
 	t.Setenv("QUARTERMASTER_BEAD", "b-parent")
-	t.Setenv("BEADS_ACTOR", "worker")
+	setActorEnv(t, "worker")
 
 	cfg := VerifierConfig{Command: []string{stub}}
 

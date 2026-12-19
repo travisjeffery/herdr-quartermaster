@@ -692,7 +692,7 @@ const coordinatorFirstPrompt = "Run `quartermaster context` and give me a short 
 func startCalls(prompt string) string {
 	return "agent list\n" +
 		"workspace create --cwd " + coordinatorHome() + " --label quartermaster --focus\n" +
-		"pane run w5:p1 export BEADS_ACTOR='claude'\n" +
+		"pane run w5:p1 export QUARTERMASTER_ACTOR='claude' BEADS_ACTOR='claude'\n" +
 		"agent start quartermaster --kind claude --pane w5:p1 --timeout 30000\n" +
 		"agent prompt quartermaster " + prompt + "\n"
 }

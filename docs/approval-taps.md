@@ -851,7 +851,7 @@ or `standalone = true` with no service (nothing serves `/desk`).
   unit therefore sets `KillMode=process` (the LaunchAgent,
   `AbandonProcessGroup`), so restarting the web server never kills a worker.
 - **Environment.** The server, and a worker it resumes, runs with the
-  service's environment, not your shell's: the `PATH` and the `BEADS_DIR`,
+  service's environment, not your shell's: the `PATH`, the tasks directory,
   `QUARTERMASTER_CONFIG_DIR`, `QUARTERMASTER_STATE_DIR` and
   `QUARTERMASTER_STORE` values that `install` recorded, exactly as described
   for the [ticker service](commands.md#running-the-ticker-as-a-service). Run

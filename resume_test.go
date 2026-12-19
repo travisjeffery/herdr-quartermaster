@@ -296,12 +296,12 @@ func TestCoordinatorArgs(t *testing.T) {
 
 func TestAgentEnvExportsTasksDirAndActor(t *testing.T) {
 	cfg := Config{TasksDir: "/home/me/it's/.beads"}
-	want := `export BEADS_ACTOR='muse' BEADS_DIR='/home/me/it'\''s/.beads'`
+	want := `export QUARTERMASTER_ACTOR='muse' BEADS_ACTOR='muse' QUARTERMASTER_TASKS_DIR='/home/me/it'\''s/.beads' BEADS_DIR='/home/me/it'\''s/.beads'`
 	if got := cfg.agentEnv("muse"); got != want {
 		t.Fatalf("agentEnv = %s, want %s", got, want)
 	}
-	out, err := exec.Command("sh", "-c", want+`; printf '%s|%s' "$BEADS_ACTOR" "$BEADS_DIR"`).Output()
-	if err != nil || string(out) != "muse|/home/me/it's/.beads" {
+	out, err := exec.Command("sh", "-c", want+`; printf '%s|%s|%s|%s' "$QUARTERMASTER_ACTOR" "$BEADS_ACTOR" "$QUARTERMASTER_TASKS_DIR" "$BEADS_DIR"`).Output()
+	if err != nil || string(out) != "muse|muse|/home/me/it's/.beads|/home/me/it's/.beads" {
 		t.Fatalf("the shell read it as %q (%v)", out, err)
 	}
 }

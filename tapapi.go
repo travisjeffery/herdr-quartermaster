@@ -122,6 +122,9 @@ func liveTapConfigLoader(path string) func() (TapConfig, error) {
 		if _, err := toml.DecodeFile(path, &raw); err != nil {
 			return TapConfig{}, err
 		}
+		if err := raw.Tap.reconcileConfigNames(); err != nil {
+			return TapConfig{}, err
+		}
 		if err := validateTapTLSAndWebAuthn(raw.Tap); err != nil {
 			return TapConfig{}, err
 		}

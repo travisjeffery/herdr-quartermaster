@@ -863,7 +863,7 @@ func TestMessageDeadlineTellCLI(t *testing.T) {
 	for _, k := range []string{"QUARTERMASTER_BEAD", "QUARTERMASTER_ROLE", layerEnv, layerEnvLegacy, "BEADS_DOLT_SERVER_MODE", "HERDR_SOCKET_PATH", "HERDR_ENV"} {
 		t.Setenv(k, "")
 	}
-	t.Setenv("BEADS_DIR", filepath.Join(dir, "beads"))
+	setTasksDirEnv(t, filepath.Join(dir, "beads"))
 	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Apply the stack","status":"in_progress"}]`)
 	t.Setenv("FAKE_LOCAL_AGENTS", `[{"name":"b-1","pane_id":"w1:p1","agent":"pi","agent_status":"working","agent_session":{"agent":"pi"}}]`)
 	w := startFakePiWorker(t, "b-1", false)

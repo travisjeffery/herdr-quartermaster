@@ -424,7 +424,7 @@ func TestDigestInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	pgDrop, _ := os.ReadFile(filepath.Join(dir, digestService+".d", toolName+".conf"))
-	if strings.Contains(string(pgDrop), "BEADS_DIR=") {
+	if strings.Contains(string(pgDrop), "BEADS_DIR=") || strings.Contains(string(pgDrop), "QUARTERMASTER_TASKS_DIR=") {
 		t.Errorf("postgres digest drop-in must omit BEADS_DIR:\n%s", pgDrop)
 	}
 	// Retired QUARTERMASTER_STORE fails closed before writing files or calling systemctl.

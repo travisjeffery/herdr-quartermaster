@@ -66,7 +66,7 @@ threading.Thread(target=http.serve_forever, daemon=True).start()
 (root / "agent/settings.json").write_text(json.dumps({"quietStartup": True, "compaction": {"enabled": False}, "retry": {"enabled": False}}))
 env = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "PI_", "QUARTERMASTER_", "BEADS_"))}
 env.update(PI_CODING_AGENT_DIR=str(root / "agent"), QUARTERMASTER_STATE_DIR=str(root / "state"),
-           QUARTERMASTER_CONFIG_DIR=str(root / "config"), BEADS_DIR=str(root / "fixture-tasks"),
+           QUARTERMASTER_CONFIG_DIR=str(root / "config"), QUARTERMASTER_TASKS_DIR=str(root / "fixture-tasks"), BEADS_DIR=str(root / "fixture-tasks"),
            QM_HEADLESS_TRIAL=str(root), QM_TRIAL_DIR=str(root), HERDR_BIN_PATH=str(root / "no-herdr"), TERM="xterm-256color")
 env["PATH"] = str(root / "bin") + os.pathsep + env["PATH"]
 # This fixture hook is more restrictive than the normal baseline; no shell tools
@@ -101,7 +101,7 @@ pi = subprocess.run(["which", options.pi], text=True, capture_output=True, check
 (root / "bin/pi").symlink_to(pi)
 common = ["--offline", "--no-approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates", "--thinking", "off"]
 (root / "config/config.toml").write_text(
-    f'repo = {json.dumps(str(root / "repo"))}\nbeads_dir = {json.dumps(env["BEADS_DIR"])}\nbase_branch = "main"\n'
+    f'repo = {json.dumps(str(root / "repo"))}\ntasks_dir = {json.dumps(env["QUARTERMASTER_TASKS_DIR"])}\nbase_branch = "main"\n'
     '[autonomy]\nlevel = 4\nmax = 4\n[headless]\npoll_seconds = 1\nbackoff_seconds = 1\nmodel_seconds = 10\nstall_seconds = 5\nfollow_seconds = 5\n'
     '[agents.pi]\nargs = ' + json.dumps(common + ["--model", "fixture/worker", "--tools", "fixture_install", "-e", str(source / "testdata/pi-headless-worker.ts")]) +
     '\ncoordinator_args = ' + json.dumps(common + ["--model", "fixture/consumer"]) + '\n')
