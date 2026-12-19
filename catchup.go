@@ -62,6 +62,9 @@ type CatchupAction struct {
 	// Deadline is the decision's pending deadline ([decisions]
 	// deadline_hours), when it has one.
 	Deadline *CatchupDeadline `json:"deadline,omitempty"`
+	// HeldUntil is when a routine question held for a decision batch
+	// ([decisions] batch_at) goes out in one (decision_batch.go).
+	HeldUntil *time.Time `json:"held_until,omitempty"`
 	// FreeText is set, in a snapshot without signed links, when the action
 	// takes a written answer (it had a FreeTextPath).
 	FreeText  bool      `json:"free_text,omitempty"`
@@ -543,6 +546,9 @@ func renderCatchup(c Catchup) string {
 			if a.Class >= 0 {
 				fmt.Fprintf(&s, "  class: %d\n", a.Class)
 			}
+			if a.HeldUntil != nil {
+				fmt.Fprintf(&s, "  %s (decision batch)\n", heldUntilLabel(*a.HeldUntil, c.At))
+			}
 			if a.Evidence != "" {
 				fmt.Fprintf(&s, "  evidence: %s\n", a.Evidence)
 			}
@@ -688,6 +694,7 @@ func runCatchup(cfg Config, asJSON, peek bool, w io.Writer) error {
 	built, next := buildDigestFor(in, prev, cfg, now)
 	built.Warnings = warnings
 	c := buildCatchup(built, prev.At)
+	attachDecisionBatchHoldsFromDigest(cfg, &c, in, now) // decision_batch.go
 	if asJSON {
 		raw, err := catchupJSON(c)
 		if err != nil {

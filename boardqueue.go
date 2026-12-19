@@ -57,6 +57,9 @@ type queueItem struct {
 	runCmd    string
 	snoozed   bool
 	snoozeExp time.Time
+	// heldUntil is when a question held for a decision batch goes out in
+	// one (decision_batch.go); zero when it is not held.
+	heldUntil time.Time
 	summary   string
 	// search is the lowercased text the queue's '/' filter matches: the bead
 	// ID and title only, so a query narrows by what the card names.
@@ -228,6 +231,7 @@ func (m *board) rebuildQueueWith(topOnMiss bool) {
 		prevTopID = m.queue[prevScroll].row.bead.ID
 	}
 	items, hidden := buildQueueItems(m.all, m.data.Snooze, m.now(), m.queueShowSnoozed)
+	markQueueHeld(m.cfg.Decisions, items, m.now()) // decision_batch.go
 	if len(m.queueDone) > 0 {
 		filtered := items[:0]
 		for _, it := range items {
@@ -606,6 +610,9 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 		if it.snoozed {
 			tags = append(tags, "zzz")
 		}
+		if !it.heldUntil.IsZero() {
+			tags = append(tags, heldUntilLabel(it.heldUntil, now))
+		}
 		meta := fmt.Sprintf("%s P%d %s [%s]", r.bead.ID, r.bead.Priority, when, strings.Join(tags, " "))
 		sub := it.summary
 		if sub == "" {
@@ -650,6 +657,9 @@ func queueTagSuffix(it queueItem, w int) string {
 	}
 	if it.snoozed {
 		parts = append(parts, ansiDim+"zzz"+ansiReset)
+	}
+	if !it.heldUntil.IsZero() {
+		parts = append(parts, ansiDim+"held until "+it.heldUntil.Format("15:04")+ansiReset)
 	}
 	if len(parts) == 0 || w < 44 {
 		return ""

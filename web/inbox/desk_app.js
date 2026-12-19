@@ -1139,6 +1139,7 @@
       taskChip(action.task),
       expires ? h('span', { text: expires > Date.now() ? `expires ${clock(expires)}` : 'expired' }) : null,
       action.deadline ? h('span', { class: 'deadline', text: M.describeDeadline(action.deadline, stamp), title: 'A [decisions] deadline: palette › Cancel the deadline' }) : null,
+      action.held_until ? h('span', { class: 'deadline', text: M.describeHeld(action.held_until, stamp), title: 'A routine question held for the next [decisions] batch: no alert until then' }) : null,
       h('span', { class: 'pos', text: at >= 0 ? `${at + 1} of ${queue.length}` : '' })));
     card.append(h('h2', { class: 'title', text: action.title || action.task }));
     if (action.question) card.append(linked(h('p', { class: 'question' }), action.question));

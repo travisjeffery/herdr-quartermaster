@@ -28,6 +28,7 @@ For opt-in **local-only** generic attention notices and the bounded, auto-updati
 | `worker_blocked` | Ticker | A worker stops at an approval/question prompt |
 | `inbox_runner` | Retired headless inbox runner | Never fires now; still accepted in `events` so older configs load, and runs already queued for a sink still deliver |
 | `test` | `quartermaster notify test` | Synthetic diagnostic event sent only by the CLI test command |
+| `decision_batch` | Ticker | A `[decisions] batch_at` time comes (see [Decision batches](#decision-batches)); delivered to every sink subscribed to `needs_me`, not subscribable on its own |
 
 ## Configuration
 
@@ -202,6 +203,41 @@ for the full tailnet endpoint contract and example payload.
   `skipped_cooldown`) and coalesced into the next delivery once cooldown expires
   — even across ticker restarts.
 - **Delivery states:** `submitted`, `failed`, `timeout`, `skipped_cooldown`.
+
+## Decision batches
+
+Off by default. With `[decisions] batch_at` set ([configuration](configuration.md),
+[the desk](desk.md#decision-batches)), a routine `needs_me` question (a decide or
+free-text question with a `CLASS:` line at or below `batch_max_class`, not
+`CRITICAL:`, no pending `RUN:`, no passkey, no live approval prompt) creates no
+`needs_me` episode, no sink delivery and no feed event when it is asked. At each
+batch time the ticker sends one `decision_batch` envelope to every sink subscribed
+to `needs_me` (the private desktop sink included), records it in the event feed,
+and, when `[desktop]` alerts on `needs_me`, raises one desktop notification. The
+body says how many decisions are waiting and their highest class, how many are new
+in this batch, and how many steps were decided without you since the last batch;
+`items` lists the questions this batch delivers for the first time, and `inbox_url`
+carries the desk link when `[tap]` is configured. A batch with nothing waiting still
+sends `Nothing is waiting on you; …`, so a quiet batch looks different from a broken
+one. Sink cooldowns do not defer a batch.
+
+Everything else pushes at once exactly as before: approval prompts, `CRITICAL:`,
+`RUN:`, a class above the limit, a question without a `CLASS:` line, and every
+non-question event (`blocked`, `worker_blocked`, PR events). A held question that
+stops qualifying (it gains `CRITICAL:`, or its class rises above the limit) becomes
+a new `needs_me` episode and pushes on the next ticker pass. A question a batch
+delivered is not pushed one by one afterwards.
+
+Batch state is `<state>/decisions/batch.json` (`flock` on `batch.lock` next to it):
+the calendar day each time was last delivered, the questions delivered, and the
+catch-up cursor the "decided without you" count starts from. A time is recorded
+before anything is sent, so a batch is delivered at most once: a ticker restart
+never sends it again, and a failed sink delivery is recorded in `notify status` and
+not retried. A time first seen (the feature just turned on, or a time just added) is
+a baseline; after that, a time missed while the ticker was down is delivered once on
+the first pass after it, however many were missed. While that file cannot be read
+or written, no batch can go out, so nothing is held: every question pushes as it
+would with `batch_at` empty, and the ticker log names the error each pass.
 
 ## CLI verification
 
