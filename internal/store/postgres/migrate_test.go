@@ -475,6 +475,8 @@ func TestMigrationsIdempotentOwnershipAndChecks(t *testing.T) {
 		"qm_core.task_labels",
 		"qm_core.task_dependencies",
 		"qm_core.memories",
+		"qm_core.memory_proposals",
+		"qm_core.decisions",
 		"qm_core.ready_tasks",
 		"qm_core.events",
 		"qm_core.event_log_meta",

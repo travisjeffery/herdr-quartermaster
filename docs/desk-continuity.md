@@ -6,6 +6,8 @@ In delegated mode the Pi desk stays in its existing terminal pane. Use Pi's **`/
 
 `quartermaster desk handoff` prints a read-only index of **outstanding** work: open delegation IDs (including parked goals), pending result IDs, and decision event IDs with their original prompt hashes when available. A terminal append waiting for its notification hook is referenced, not resubmitted. The index shows up to 16 references and an overflow count. Use `quartermaster context --view desk` for the full desk view and `quartermaster desk status <id> --json` for a goal, checkpoint or historical result.
 
+The whole handoff, which the in-process desk reads at the start of a turn, also ends with a `[quartermaster.desk-settled]` block: the decisions answered in the last 72 hours with the reason when one was recorded, and the memory proposals waiting on the operator (see [the decision ledger](desk.md#the-decision-ledger)). That's the same block a daemon prompt carries, so both desks start a turn knowing what was settled recently. A wake interval (`--since S --through T`) stays references only, because it's redrawn as a receipt and yesterday's calls aren't part of that delta — and an empty interval still prints nothing at all.
+
 The extension samples this index on a user turn, not on idle timers. It passes the references as data, not a new user prompt or a copy of the old chat. It does not carry command bodies, options, tap links, choices or approvals. A reconnected desk redraws a nonempty index without calling the model. An empty index contributes no message. Old session files, tasks, delegation logs and audit records remain queryable; a resumed transcript still shows its original conversation as history.
 
 | Event | What advances |

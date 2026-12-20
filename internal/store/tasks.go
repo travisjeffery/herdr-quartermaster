@@ -225,6 +225,30 @@ type Memory struct {
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
 
+// Memory proposal states. A proposal is pending until the operator accepts
+// it, which writes the memory, or drops it.
+const (
+	MemoryProposalPending  = "pending"
+	MemoryProposalAccepted = "accepted"
+	MemoryProposalDropped  = "dropped"
+)
+
+// MemoryProposal is a lesson proposed for the operator to keep, and not yet
+// approved. It is not a memory: nothing reads it as one, and only accepting
+// it writes qm_core.memories. Reason says what the operator overrode or
+// turned down, so the lesson can be judged later without the conversation.
+type MemoryProposal struct {
+	ID         string    `json:"id"`
+	Key        string    `json:"key"`
+	Value      string    `json:"value"`
+	Reason     string    `json:"reason,omitempty"`
+	Status     string    `json:"status"`
+	ProposedBy string    `json:"proposed_by,omitempty"`
+	CreatedAt  time.Time `json:"created_at,omitzero"`
+	ResolvedAt time.Time `json:"resolved_at,omitzero"`
+	ResolvedBy string    `json:"resolved_by,omitempty"`
+}
+
 // TaskFilter scopes TaskStore.List and TaskStore.Search queries.
 type TaskFilter struct {
 	Statuses      []string
@@ -357,4 +381,15 @@ type TaskStore interface {
 	RememberMemory(ctx context.Context, key, value, actor string) error
 	ListMemories(ctx context.Context) ([]Memory, error)
 	DeleteMemory(ctx context.Context, key string) error
+	// ProposeMemory records a pending proposal and returns it with its ID.
+	// It writes no memory.
+	ProposeMemory(ctx context.Context, p MemoryProposal) (MemoryProposal, error)
+	// ListMemoryProposals returns proposals newest first, at most limit of
+	// them, narrowed to one status when status is set.
+	ListMemoryProposals(ctx context.Context, status string, limit int) ([]MemoryProposal, error)
+	// ResolveMemoryProposal accepts or drops a pending proposal. Accepting
+	// writes the memory in the same transaction, so a proposal is never
+	// marked accepted without the lesson landing. One that is not pending
+	// is refused rather than resolved twice.
+	ResolveMemoryProposal(ctx context.Context, id string, accept bool, by string) (MemoryProposal, error)
 }

@@ -288,8 +288,11 @@ func TestDeskGuideEndTurnAtHandoff(t *testing.T) {
 	if strings.Contains(g, "--wait [") || strings.Contains(g, "desk wait <id>") {
 		t.Errorf("the hand-off guide still waits:\n%s", g)
 	}
-	if len(g) > 2900 {
-		t.Errorf("hand-off guide is %d bytes, over the desk guide's 2900-byte budget", len(g))
+	// The same budget context_fix_test.go gives the desk guide, which grew
+	// when a turn started carrying settled calls and the desk learned to
+	// propose a correction instead of storing one.
+	if len(g) > 3750 {
+		t.Errorf("hand-off guide is %d bytes, over the desk guide's 3750-byte budget", len(g))
 	}
 }
 

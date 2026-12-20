@@ -1800,7 +1800,10 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	})
 	s.inputMu.Unlock()
 
-	promptText := withDeskCarry(carry, withDeskFoldback(fold, buildDeskPromptWithHandoff(rec.modelText())))
+	// Read outside the locks: the settled block is a store read, and a slow
+	// store must not hold the daemon up behind it.
+	settled := deskSettledForPrompt(rec.modelText())
+	promptText := withDeskCarry(carry, withDeskFoldback(fold, withDeskSettled(settled, buildDeskPromptWithHandoff(rec.modelText()))))
 	fields := map[string]any{
 		"message":           promptText,
 		"streamingBehavior": "followUp",

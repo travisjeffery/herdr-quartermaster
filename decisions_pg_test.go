@@ -104,7 +104,7 @@ func TestDecisionLedgerReconcilesAndRecordsOutcomes(t *testing.T) {
 	res := openDecision{Kind: decisionKindResult, Task: other, Subject: "dlg-1", Class: -1, Question: "Delegation completed."}
 	res.ID = decisionID(lin, res.Kind, res.Task, res.Subject)
 	step("result opened", []openDecision{p, o, res}, false, 1, 0)
-	if err := recordTaskDecisionsAnswered(other, "closed", "tj", "close"); err != nil {
+	if err := recordTaskDecisionsAnswered(other, "closed", "tj", "close", "the work shipped"); err != nil {
 		t.Fatal(err)
 	}
 	if got := decisionStateOf(t, rt, o.ID); got != decisionAnswered {

@@ -661,7 +661,7 @@ func approvePlan(cfg Config, show func(string) (Task, error), ref, by string, tt
 	if err := appendPlanEvent(digest, e); err != nil {
 		return "", err
 	}
-	noteDecisionAnswered(decisionOutcome{Kind: decisionKindPlan, Task: p.Task, Subject: digest, Answer: "approved", By: by, Via: via})
+	noteDecisionAnswered(decisionOutcome{Kind: decisionKindPlan, Task: p.Task, Subject: digest, Question: fmt.Sprintf("plan for %s (%d step(s))", p.Task, len(p.Steps)), Answer: "approved", By: by, Via: via})
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "plan %s (%s) approved by %s", short(digest), p.Task, by)
 	if via != "" {

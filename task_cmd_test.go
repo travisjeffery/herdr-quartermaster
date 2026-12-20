@@ -20,12 +20,13 @@ import (
 
 // fakeTaskStore is an in-memory store.TaskStore for CLI tests.
 type fakeTaskStore struct {
-	mu       sync.Mutex
-	tasks    map[string]*store.Task
-	notes    map[string][]store.TaskNote
-	memories map[string]store.Memory
-	created  []store.TaskCreateInput
-	calls    []string
+	mu        sync.Mutex
+	tasks     map[string]*store.Task
+	notes     map[string][]store.TaskNote
+	memories  map[string]store.Memory
+	proposals []store.MemoryProposal
+	created   []store.TaskCreateInput
+	calls     []string
 }
 
 var _ store.TaskStore = (*fakeTaskStore)(nil)
@@ -332,6 +333,52 @@ func (f *fakeTaskStore) DeleteMemory(_ context.Context, key string) error {
 	}
 	delete(f.memories, key)
 	return nil
+}
+
+func (f *fakeTaskStore) ProposeMemory(_ context.Context, p store.MemoryProposal) (store.MemoryProposal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p.ID = fmt.Sprintf("mp-fake%06d", len(f.proposals)+1)
+	p.Status = store.MemoryProposalPending
+	p.CreatedAt = time.Date(2026, 12, 19, 21, 0, len(f.proposals), 0, time.UTC)
+	f.proposals = append(f.proposals, p)
+	return p, nil
+}
+
+func (f *fakeTaskStore) ListMemoryProposals(_ context.Context, status string, limit int) ([]store.MemoryProposal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []store.MemoryProposal
+	for i := len(f.proposals) - 1; i >= 0; i-- { // newest first, as the store lists them
+		if status == "" || f.proposals[i].Status == status {
+			out = append(out, f.proposals[i])
+		}
+		if limit > 0 && len(out) == limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeTaskStore) ResolveMemoryProposal(_ context.Context, id string, accept bool, by string) (store.MemoryProposal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.proposals {
+		p := &f.proposals[i]
+		if p.ID != id {
+			continue
+		}
+		if p.Status != store.MemoryProposalPending {
+			return *p, fmt.Errorf("%w: %s was already %s", store.ErrInvalidTransition, id, p.Status)
+		}
+		p.Status, p.ResolvedBy = store.MemoryProposalDropped, by
+		if accept {
+			p.Status = store.MemoryProposalAccepted
+			f.memories[p.Key] = store.Memory{Key: p.Key, Value: p.Value, UpdatedBy: by}
+		}
+		return *p, nil
+	}
+	return store.MemoryProposal{}, fmt.Errorf("%w: %s", store.ErrProposalNotFound, id)
 }
 
 type taskHarness struct {

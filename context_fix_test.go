@@ -178,7 +178,9 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 	// Size budgets guard against re-bloating generated prompts. Briefs carry
 	// the task authority, the repository profile paragraph and the stop lines
 	// in words, which is longer than the dial table they replaced and is the
-	// point of the change.
+	// point of the change. The desk guide grew for the settled block and
+	// memory proposals: a correction the desk doesn't know to propose dies
+	// with the turn, which is what the one line it had before allowed.
 	budgets := []struct {
 		name     string
 		text     string
@@ -188,7 +190,7 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 		{"coordinatorGuide(delegated)", delegatedGuide, 11350},
 		{"layer2Guide", l2Section, 2000},
 		{"coordinatorAppGuide", coordinatorAppGuide, 3400},
-		{"deskGuide", desk, 2900},
+		{"deskGuide", desk, 3750},
 		{"brief(defaultConfig(), github=true) body", strings.Replace(impGH, authorityGH, "", 1), 3500},
 		{"brief(defaultConfig(), github=false) body", strings.Replace(impNoGH, authorityNoGH, "", 1), 3200},
 		{"reviewerBrief", rev, 6300},
