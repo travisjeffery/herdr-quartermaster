@@ -1024,7 +1024,11 @@ type storeWALStatusResult struct {
 	Ack                   *storeWALAck        `json:"ack,omitempty"`
 	Switched              bool                `json:"switched,omitempty"`
 	Checks                []storeCheckResult  `json:"checks"`
-	CheckedAt             time.Time           `json:"checked_at"`
+	// BackupMaintenance is the recorded retention and drill picture.
+	// It never gates ok: held WAL or a stale drill doesn't make the
+	// proven frontier less proven, it just needs naming.
+	BackupMaintenance *storeBackupHealthSummary `json:"backup_maintenance,omitempty"`
+	CheckedAt         time.Time                 `json:"checked_at"`
 }
 
 func storeWALCmd(e storeOpsEnv, args []string) error {
@@ -1090,6 +1094,7 @@ func storeWALStatusCmd(e storeOpsEnv, args []string) error {
 		return fmt.Errorf("store wal status takes no positional arguments, got %q", pos)
 	}
 	res, err := storeWALStatus(e, pf, o)
+	res.BackupMaintenance = loadStoreBackupHealthSummary(e.backupHealthDir(), e.Now().UTC())
 	if *asJSON {
 		_ = emitStoreJSON(e.Stdout, res)
 		if err != nil || !res.OK {
@@ -1136,6 +1141,7 @@ func storeWALStatusCmd(e storeOpsEnv, args []string) error {
 		}
 		fmt.Fprintln(e.Stdout, "`quartermaster store wal status --json` has the LSNs and every check")
 	}
+	writeStoreBackupHealthSummary(e.Stdout, res.BackupMaintenance)
 	if err != nil {
 		return err
 	}

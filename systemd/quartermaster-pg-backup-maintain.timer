@@ -1,0 +1,15 @@
+[Unit]
+Description=quartermaster: physical backup maintenance for the PostgreSQL store
+
+[Timer]
+# The calendar is only a wakeup. The command decides whether a base
+# backup is due from the newest one's age, so waking it four times a day
+# keeps the daily base daily on a machine that sleeps, without ever
+# taking more than one a day.
+OnCalendar=*-*-* 00/6:10:00
+# A run missed while the machine slept or was off happens at the next boot.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

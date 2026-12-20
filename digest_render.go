@@ -539,6 +539,9 @@ func renderDigest(d Digest) string {
 			fmt.Fprintf(&s, "- _%s_\n", v.omitted)
 		}
 	}
+	if d.Backups != "" {
+		fmt.Fprintf(&s, "\n_Backups: %s._\n", d.Backups)
+	}
 	if folded {
 		s.WriteString("\n" + d.detailPointer() + "\n")
 	}
@@ -656,6 +659,9 @@ func stillWaitingWords(it DigestItem) string {
 func (d Digest) summary(top int) (string, string) {
 	title := "Tasks: " + d.headline()
 	body := []string{d.quiet()}
+	for _, w := range d.Warnings {
+		body = append(body, "", "WARNING: "+w)
+	}
 	needs, parked, _, _ := d.needsYouSplit()
 	prominent, repeating := splitNeedsYouByOutbox(needs)
 	if len(prominent) > 0 {
@@ -701,6 +707,12 @@ func (d Digest) summary(top int) (string, string) {
 // and the digest file still records them. A digest with nothing to report
 // isn't sent at all, which the delivery model already supported.
 func (d Digest) worthNotifying() bool {
+	// A backup exception interrupts once, when it appears or changes.
+	// It then stays at the top of every digest until a run fixes it,
+	// which is loud enough without an hourly repeat of the same line.
+	if d.backupWarningChanged {
+		return true
+	}
 	if active, _, _, _ := d.needsYouSplit(); len(active) > 0 {
 		return true
 	}

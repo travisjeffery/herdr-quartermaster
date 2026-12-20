@@ -90,7 +90,9 @@ func decodePlistValue(t *testing.T, dec *xml.Decoder, start xml.StartElement) an
 	case "dict":
 		return decodePlistDict(t, dec)
 	case "array":
-		var items []string
+		// ProgramArguments is strings; a schedule that wakes a command
+		// several times a day is an array of dicts.
+		var items []any
 		for {
 			tok, err := dec.Token()
 			if err != nil {
@@ -99,15 +101,18 @@ func decodePlistValue(t *testing.T, dec *xml.Decoder, start xml.StartElement) an
 			switch el := tok.(type) {
 			case xml.EndElement:
 				if el.Name.Local == "array" {
-					return items
+					words := make([]string, 0, len(items))
+					for _, v := range items {
+						s, ok := v.(string)
+						if !ok {
+							return items
+						}
+						words = append(words, s)
+					}
+					return words
 				}
 			case xml.StartElement:
-				v := decodePlistValue(t, dec, el)
-				s, ok := v.(string)
-				if !ok {
-					t.Fatalf("expected string in plist array, got %T", v)
-				}
-				items = append(items, s)
+				items = append(items, decodePlistValue(t, dec, el))
 			}
 		}
 	default:

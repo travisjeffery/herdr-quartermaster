@@ -1,0 +1,13 @@
+# Installed by `quartermaster store install`, which also writes a drop-in
+# (quartermaster-pg-backup-maintain.service.d/quartermaster.conf) with PATH.
+[Unit]
+Description=quartermaster: daily physical base backup, retention and WAL pruning for the PostgreSQL store
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/store-physical-recovery.md
+After=quartermaster-postgres.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/quartermaster store backup-maintain
+TimeoutStartSec=30min
+Nice=10

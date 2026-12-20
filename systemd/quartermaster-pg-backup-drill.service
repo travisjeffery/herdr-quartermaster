@@ -1,0 +1,13 @@
+# Installed by `quartermaster store install`, which also writes a drop-in
+# (quartermaster-pg-backup-drill.service.d/quartermaster.conf) with PATH.
+[Unit]
+Description=quartermaster: rehearse physical recovery of the PostgreSQL store from base backup and WAL
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/store-physical-recovery.md
+After=quartermaster-postgres.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/quartermaster store backup-drill
+TimeoutStartSec=30min
+Nice=10

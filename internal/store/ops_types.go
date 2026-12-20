@@ -925,6 +925,7 @@ type DigestState struct {
 	PRs               map[string]DigestPR `json:"prs"`
 	Auto              map[string]int      `json:"auto,omitempty"`
 	PreSurfaceCleared map[string]bool     `json:"presurface_cleared,omitempty"`
+	BackupWarnings    []string            `json:"backup_warnings,omitempty"`
 }
 
 type Layer2Dialog struct {

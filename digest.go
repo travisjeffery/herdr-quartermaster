@@ -142,6 +142,13 @@ type Digest struct {
 	// changes fold each into one line; the JSON lists them in full.
 	Expired  []Task
 	Expiring []DigestItem
+	// Backups is the one quiet line for routine physical-backup success
+	// since the last digest. Exceptions don't come through here; they're
+	// warnings, at the top, until a run fixes them.
+	Backups string
+	// backupWarningChanged says the backup warnings aren't the ones the
+	// last digest already showed, which is what earns a notification.
+	backupWarningChanged bool
 }
 
 // digestState is what the digest remembers between runs: each task's section,
@@ -158,6 +165,10 @@ type digestState struct {
 	// re-check so subsequent digests do not re-emit "needs you:" changes while
 	// still re-alerting if a real human wait later appears.
 	PreSurfaceCleared map[string]bool `json:"presurface_cleared,omitempty"`
+	// BackupWarnings are the physical-backup warnings the last digest
+	// showed, so a standing failure stays loud in the file without
+	// interrupting every hour with the same line.
+	BackupWarnings []string `json:"backup_warnings,omitempty"`
 }
 
 func digestPath() string      { return filepath.Join(stateDir(), "digest.md") }
@@ -214,6 +225,10 @@ type digestInputs struct {
 	journal []journalRecord
 	// notices are the tasks on notice to expire (backlog.go).
 	notices map[string]BacklogNotice
+	// backups is the quiet routine line, and backupWarnings the
+	// exceptions, from the recorded backup health.
+	backups        string
+	backupWarnings []string
 
 	asked, queries int // PRs looked up on GitHub, and the GraphQL queries that took
 }
@@ -233,6 +248,9 @@ type digestEnv struct {
 	journal func(since time.Time) ([]journalRecord, error)
 	// notices reads the backlog's notices; nil reads none.
 	notices func() map[string]BacklogNotice
+	// backups reads the recorded physical-backup health against the
+	// last digest's time; nil reads none.
+	backups func(since time.Time) (string, []string)
 }
 
 func liveDigestEnv(cfg Config) digestEnv {
@@ -251,6 +269,9 @@ func liveDigestEnv(cfg Config) digestEnv {
 		lookupRun: gh.RunView,
 		journal:   readJournal,
 		notices:   loadBacklogNotices,
+		backups: func(since time.Time) (string, []string) {
+			return storeBackupDigestLines(stateDir(), since, time.Now())
+		},
 	}
 }
 
@@ -295,6 +316,10 @@ func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, erro
 		} else {
 			in.journal = recs
 		}
+	}
+	if env.backups != nil {
+		in.backups, in.backupWarnings = env.backups(prev.At)
+		warnings = append(warnings, in.backupWarnings...)
 	}
 	in.agents = map[string]Agent{}
 	for _, a := range agents {
@@ -453,13 +478,14 @@ func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.
 }
 
 func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time) (Digest, digestState) {
-	d := Digest{At: now, Since: prev.At, Sections: map[Section][]DigestItem{}, Total: len(in.open)}
+	d := Digest{At: now, Since: prev.At, Sections: map[Section][]DigestItem{}, Total: len(in.open), Backups: in.backups,
+		backupWarningChanged: len(in.backupWarnings) > 0 && !slices.Equal(in.backupWarnings, prev.BackupWarnings)}
 	byID := map[string]Task{}
 	for _, b := range in.open {
 		byID[b.ID] = b
 	}
 	children := openChildCounts(in.open)
-	next := digestState{At: now, Tasks: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
+	next := digestState{At: now, Tasks: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}, BackupWarnings: in.backupWarnings}
 	prOwner := map[string]string{}
 	for _, b := range in.open {
 		var blockers []string
@@ -1048,6 +1074,7 @@ type digestJSON struct {
 	At                 time.Time         `json:"at"`
 	Summary            digestSummaryJSON `json:"summary"`
 	Warnings           []string          `json:"warnings,omitempty"`
+	Backups            string            `json:"backups,omitempty"`
 	Changes            []string          `json:"changes"`
 	HeldChanges        []string          `json:"held_changes,omitempty"`
 	PreSurfaceResolved []PreSurfaceNote  `json:"presurface_resolved,omitempty"`
@@ -1134,6 +1161,7 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 			Quiet:          d.quiet(),
 		},
 		Warnings:           d.Warnings,
+		Backups:            d.Backups,
 		Changes:            changes,
 		HeldChanges:        d.HeldChanges,
 		PreSurfaceResolved: d.PreSurfaceResolved,

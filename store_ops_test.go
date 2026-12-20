@@ -348,6 +348,32 @@ func TestStoreSystemdUnitsStructure(t *testing.T) {
 	if rvTimer["Timer"]["OnCalendar"] != "Sun 04:15:00" || rvTimer["Timer"]["Persistent"] != "true" || rvTimer["Install"]["WantedBy"] != "timers.target" {
 		t.Errorf("unexpected restore-verify timer: %+v", rvTimer)
 	}
+
+	// The maintain calendar is only a wakeup, four times a day, because
+	// the command decides what's due from the newest base's age. The
+	// drill runs weekly, after the logical dump's restore check.
+	for _, tc := range []struct{ svc, timer, subcmd, calendar string }{
+		{storeBackupMaintainService, storeBackupMaintainTimer, "backup-maintain", "*-*-* 00/6:10:00"},
+		{storeBackupDrillService, storeBackupDrillTimer, "backup-drill", "Sun 05:00:00"},
+	} {
+		svcRaw, err := storeUnits.ReadFile("systemd/" + tc.svc)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.svc, err)
+		}
+		svc := parseINIFile(string(svcRaw))
+		if svc["Unit"]["After"] != storePostgresService || svc["Service"]["Type"] != "oneshot" ||
+			svc["Service"]["UMask"] != "0077" || svc["Service"]["ExecStart"] != "%h/.local/bin/quartermaster store "+tc.subcmd {
+			t.Errorf("unexpected %s: %+v", tc.svc, svc)
+		}
+		timerRaw, err := storeUnits.ReadFile("systemd/" + tc.timer)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.timer, err)
+		}
+		timer := parseINIFile(string(timerRaw))
+		if timer["Timer"]["OnCalendar"] != tc.calendar || timer["Timer"]["Persistent"] != "true" || timer["Install"]["WantedBy"] != "timers.target" {
+			t.Errorf("unexpected %s: %+v", tc.timer, timer)
+		}
+	}
 }
 
 func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
@@ -422,6 +448,10 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 			storeBackupTimer,
 			storeRestoreVerifyService,
 			storeRestoreVerifyTimer,
+			storeBackupMaintainService,
+			storeBackupMaintainTimer,
+			storeBackupDrillService,
+			storeBackupDrillTimer,
 		} {
 			if _, err := os.Stat(filepath.Join(unitDir, unit)); err != nil {
 				t.Errorf("missing installed unit %s: %v", unit, err)
@@ -445,6 +475,8 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 		for _, helper := range []struct{ svc, subcmd string }{
 			{storeBackupService, "backup"},
 			{storeRestoreVerifyService, "restore-verify"},
+			{storeBackupMaintainService, "backup-maintain"},
+			{storeBackupDrillService, "backup-drill"},
 		} {
 			hRaw, err := os.ReadFile(filepath.Join(unitDir, helper.svc+".d", toolName+".conf"))
 			if err != nil {
@@ -484,6 +516,8 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 		for _, helper := range []struct{ svc, subcmd string }{
 			{storeBackupService, "backup"},
 			{storeRestoreVerifyService, "restore-verify"},
+			{storeBackupMaintainService, "backup-maintain"},
+			{storeBackupDrillService, "backup-drill"},
 		} {
 			hRaw, err := os.ReadFile(filepath.Join(unitDir, helper.svc+".d", toolName+".conf"))
 			if err != nil {
@@ -512,6 +546,8 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 			{"enable", "--now", storePostgresService},
 			{"enable", "--now", storeBackupTimer},
 			{"enable", "--now", storeRestoreVerifyTimer},
+			{"enable", "--now", storeBackupMaintainTimer},
+			{"enable", "--now", storeBackupDrillTimer},
 			{"daemon-reload"},
 		}
 		if !slices.EqualFunc(ctlCalls, wantCalls, slices.Equal) {
@@ -522,12 +558,14 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 		if _, err := storeUninstallOn(env, unitDir); err != nil {
 			t.Fatalf("storeUninstallOn(linux): %v", err)
 		}
-		for _, unit := range []string{storePostgresService, storeBackupTimer, storeRestoreVerifyTimer} {
+		for _, unit := range []string{storePostgresService, storeBackupTimer, storeRestoreVerifyTimer, storeBackupMaintainTimer, storeBackupMaintainService, storeBackupDrillTimer, storeBackupDrillService} {
 			if _, err := os.Stat(filepath.Join(unitDir, unit)); !os.IsNotExist(err) {
 				t.Errorf("unit %s still present after uninstall", unit)
 			}
 		}
 		wantUninstall := [][]string{
+			{"disable", "--now", storeBackupDrillTimer},
+			{"disable", "--now", storeBackupMaintainTimer},
 			{"disable", "--now", storeRestoreVerifyTimer},
 			{"disable", "--now", storeBackupTimer},
 			{"disable", "--now", storePostgresService},
@@ -677,15 +715,33 @@ func TestStoreLaunchdTemplatesAndInstallUninstall(t *testing.T) {
 			t.Errorf("restore-verify plist EnvironmentVariables = %+v", rvEnvVars)
 		}
 
-		if len(ctlCalls) != 6 {
-			t.Fatalf("expected 6 launchctl calls (bootout+bootstrap x 3), got %d: %v", len(ctlCalls), ctlCalls)
+		for _, tc := range []struct{ label, subcmd string }{
+			{launchdPostgresBackupMaintainLabel, "backup-maintain"},
+			{launchdPostgresBackupDrillLabel, "backup-drill"},
+		} {
+			raw, err := os.ReadFile(filepath.Join(launchDir, tc.label+".plist"))
+			if err != nil {
+				t.Fatalf("read %s plist: %v", tc.subcmd, err)
+			}
+			dict := parsePlistDict(t, raw)
+			args, _ := dict["ProgramArguments"].([]string)
+			if !slices.Contains(args, tc.subcmd) {
+				t.Errorf("%s plist arguments = %v", tc.subcmd, args)
+			}
+			assertFlagPair(t, args, "--backup-dir", customDarwinFlags.backupDir)
+			if dict["StartCalendarInterval"] == nil {
+				t.Errorf("%s plist has no schedule", tc.subcmd)
+			}
+		}
+		if len(ctlCalls) != 10 {
+			t.Fatalf("expected 10 launchctl calls (bootout+bootstrap x 5), got %d: %v", len(ctlCalls), ctlCalls)
 		}
 
 		ctlCalls = nil
 		if _, err := storeUninstallOn(env, launchDir); err != nil {
 			t.Fatalf("storeUninstallOn(darwin): %v", err)
 		}
-		for _, label := range []string{launchdPostgresLabel, launchdPostgresBackupLabel, launchdPostgresRestoreVerifyLabel} {
+		for _, label := range []string{launchdPostgresLabel, launchdPostgresBackupLabel, launchdPostgresRestoreVerifyLabel, launchdPostgresBackupMaintainLabel, launchdPostgresBackupDrillLabel} {
 			if _, err := os.Stat(filepath.Join(launchDir, label+".plist")); !os.IsNotExist(err) {
 				t.Errorf("plist %s still exists after uninstall", label)
 			}
