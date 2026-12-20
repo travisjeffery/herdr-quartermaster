@@ -104,8 +104,10 @@ the replaced session in `rotated_from`; its `session_id` is empty until the
 fresh session's first hook records the new one.
 
 Pane workers are left alone: someone may be typing in them, and
-`quartermaster shift` hands one off by hand. pi-rpc workers compact between
-turns instead ([pi-rpc.md](pi-rpc.md#fresh-context)).
+`quartermaster shift` hands one off by hand. pi-rpc workers get the same
+handoff from the same builder: the next prompt admitted at rest past the
+budget starts a fresh session instead of going to the old one
+([pi-rpc.md](pi-rpc.md#fresh-context)).
 
 To roll back, set `fresh_context = false` under `[workers]`. Workers then
 resume as before and Claude Code compacts at its own window. The ticker,

@@ -733,8 +733,29 @@ export default function (pi) {
 
   // A native supervisor owns exactly one saved session. Never let an
   // extension command fork/switch it behind the supervisor and its lease.
+  // The one exception is the supervisor's own context rotation: it arms a
+  // single new-session switch, for the session it owns, over the
+  // token-authenticated control socket, right before it asks pi for the
+  // new session. The arm expires quickly and is spent by the switch it
+  // lets through, so it never becomes a standing permission.
   const nativeRPC = (ctx) => ctx?.mode === "rpc" && process.env.QUARTERMASTER_RPC === "1";
-  pi.on("session_before_switch", (_event, ctx) => nativeRPC(ctx) ? { cancel: true } : undefined);
+  let armedRotation; // { session, until } while the supervisor's switch is armed
+  let rotated = process.env.QUARTERMASTER_RPC_ROTATED === "1"; // a rotated session owes no seeded handoff
+  const sessionIdOf = (ctx) => {
+    const mgr = ctx?.sessionManager;
+    return typeof mgr?.getSessionId === "function" ? String(mgr.getSessionId() || "") : "";
+  };
+  pi.on("session_before_switch", (event, ctx) => {
+    if (!nativeRPC(ctx)) return undefined;
+    const armed = armedRotation;
+    armedRotation = undefined; // spent either way: one arm, one switch attempt
+    if (event?.reason === "new" && armed && Date.now() < armed.until &&
+        armed.session && armed.session === sessionIdOf(ctx)) {
+      rotated = true;
+      return undefined;
+    }
+    return { cancel: true };
+  });
   pi.on("session_before_fork", (_event, ctx) => nativeRPC(ctx) ? { cancel: true } : undefined);
 
   pi.on("input", (event) => {
@@ -859,6 +880,19 @@ export default function (pi) {
         return pingReply();
       case "prompt":
         return controlPrompt(req);
+      case "rotate": {
+        // The supervisor arming its own context rotation (above). Only a
+        // native worker at rest, and only for the session it is really on:
+        // a stale supervisor view must not arm a switch out of a turn.
+        if (!nativeRPC(ctxNow)) return { ok: false, error: "only a native worker rotates this way" };
+        if (ctxNow && !ctxNow.isIdle()) return { ok: false, error: "the worker is running a turn" };
+        const current = sessionIdOf(ctxNow);
+        if (!current || req.session !== current) {
+          return { ok: false, error: "the worker is not on the session the supervisor named" };
+        }
+        armedRotation = { session: current, until: Date.now() + 60000 };
+        return { ok: true };
+      }
       case "ask":
         return {
           ok: true,
@@ -923,7 +957,10 @@ export default function (pi) {
       }
     }
     const handoff = process.env.QUARTERMASTER_RPC_HANDOFF_FILE;
-    if (handoff && nativeRPC(ctx)) {
+    // A rotated session starts fresh on purpose: the seeded migration
+    // handoff belonged to the session it replaced, and the supervisor
+    // briefs this one with a shift handoff instead.
+    if (handoff && nativeRPC(ctx) && !rotated) {
       // Verify the freshly seeded custom message, never convert old history
       // or send a task prompt. Startup failures leave the guard socket absent.
       handoffContext = JSON.parse(readFileSync(handoff, "utf8")).handoff.context;

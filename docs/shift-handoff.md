@@ -20,7 +20,9 @@ resume` deliberately continues the old transcript (`--continue` /
 a **fresh-context session** carrying a structured summary of where things
 stand. A headless Claude worker resumed past the `[workers]` context
 budget gets the same handoff automatically, with its last report as a
-progress note ([workers.md](workers.md#fresh-context)).
+progress note ([workers.md](workers.md#fresh-context)), and so does a
+pi-rpc worker at the next prompt admitted at rest
+([pi-rpc.md](pi-rpc.md#fresh-context)).
 
 ### Usage
 

@@ -242,7 +242,7 @@ workspace = "quartermaster workers"  # herdr workspace worker panes open in, one
 idle_close = "10m"        # close a worker pane this long after its session stopped with nothing pending ("0s" disables)
 
 [workers]                 # worker context budget (docs/workers.md#fresh-context)
-fresh_context = true      # compact a running worker at the budget, start a fresh session in place of resuming one past it, compact pi-rpc workers between turns; false rolls back
+fresh_context = true      # compact a running Claude worker at the budget, and start a fresh session with a shift handoff in place of resuming a Claude or pi-rpc worker past it; false rolls back
 context_budget_tokens = 0 # 0: 200000; otherwise 100000..16777216
 
 [inbox_runner]            # retired with the headless inbox runner; its keys load and are ignored

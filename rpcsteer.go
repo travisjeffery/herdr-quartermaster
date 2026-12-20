@@ -61,11 +61,6 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 		if s.stopping || s.status.Error != "" || s.status.Phase == "blocked" || rpcParked(s.worker.Task) {
 			return errors.New("worker blocked/stopping; inspect status and task before continuing")
 		}
-		if s.compacting {
-			// pi refuses prompts mid-compaction; nothing is recorded, so the
-			// same request may be sent again (pi_compact.go).
-			return errors.New("worker is compacting its context; nothing was sent, send it again shortly")
-		}
 		if req.Op == "steer" && (!s.status.Steering || s.status.Phase != "working") {
 			return errors.New("steering requires a capable running worker; use tell for idle work")
 		}
@@ -76,6 +71,16 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 	s.mu.Unlock()
 	if err != nil {
 		return fail(err)
+	}
+	// A prompt admitted at rest past the context budget rotates the worker
+	// first, and carries the shift handoff into the fresh session
+	// (rpcrotation.go). The receipt below still hashes the sender's own
+	// text, so a retry reconciles against what was asked, not against a
+	// brief only the supervisor ever saw. A steer never rotates: it goes
+	// into a running turn, which is exactly the unsafe point.
+	text, pending := req.Text, (*rpcRotationPending)(nil)
+	if req.Op == "prompt" {
+		text, pending = s.promptWithRotation(req.Text)
 	}
 	if req.Op == "steer" {
 		// Unlike prompt(streamingBehavior=steer), steer never starts an idle
@@ -121,7 +126,7 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 	if err != nil {
 		return fail(err)
 	}
-	fields := map[string]any{"message": req.Text}
+	fields := map[string]any{"message": text}
 	if req.Op == "prompt" {
 		fields["streamingBehavior"] = "followUp"
 	}
@@ -131,6 +136,11 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 	}
 	if err := rpcLoad(path, &receipt); err != nil {
 		return fail(err)
+	}
+	if receipt.State == "accepted" {
+		// The fresh session has its handoff. An unknown or rejected
+		// delivery keeps the pending brief for the next prompt.
+		s.clearRotationPending(pending)
 	}
 	return rpcReply{OK: true, Receipt: &receipt}
 }

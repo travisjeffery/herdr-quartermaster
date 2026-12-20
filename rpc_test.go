@@ -50,6 +50,7 @@ func TestRPCChildProcess(t *testing.T) {
 		}
 	}
 	var mu sync.Mutex
+	rotations := 0
 	emit := func(v any) {
 		b, _ := json.Marshal(v)
 		mu.Lock()
@@ -84,6 +85,13 @@ func TestRPCChildProcess(t *testing.T) {
 			}
 			response(id, typ, state)
 		case "prompt":
+			if f := os.Getenv("QM_RPC_PROMPT_LOG"); f != "" {
+				if lf, err := os.OpenFile(f, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+					b, _ := json.Marshal(map[string]any{"session": sessionID, "message": msg})
+					_, _ = lf.Write(append(b, '\n'))
+					_ = lf.Close()
+				}
+			}
 			fmt.Fprintln(os.Stderr, "diagnostic, NOT protocol")
 			if msg == "crash" {
 				os.Exit(17)
@@ -130,9 +138,43 @@ func TestRPCChildProcess(t *testing.T) {
 				disposition = "handled"
 			}
 			response(id, typ, map[string]any{"disposition": disposition})
+		case "new_session":
+			if f := os.Getenv("QM_RPC_NEW_SESSION_LOG"); f != "" {
+				if lf, err := os.OpenFile(f, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+					_, _ = lf.WriteString("new_session\n")
+					_ = lf.Close()
+				}
+			}
+			switch os.Getenv("QM_RPC_NEW_SESSION") {
+			case "cancel":
+				response(id, typ, map[string]any{"cancelled": true})
+				continue
+			case "fail":
+				emit(map[string]any{"type": "response", "id": id, "command": typ, "success": false, "error": "fixture new_session failed"})
+				continue
+			case "partial":
+				sessionID = sessionID + "-fresh" // same file: an identity nobody can trust
+				response(id, typ, map[string]any{"cancelled": false})
+				continue
+			}
+			rotations++
+			sessionID = fmt.Sprintf("actual-pi-id-fresh-%d", rotations)
+			dir := filepath.Dir(session)
+			if dir == "." {
+				dir = os.TempDir()
+			}
+			session = filepath.Join(dir, fmt.Sprintf("fresh-%d.jsonl", rotations))
+			// pi writes the file at its first entry; the fixture writes the
+			// header now so a resume could find it.
+			_ = os.WriteFile(session, []byte(fmt.Sprintf("{\"type\":\"session\",\"id\":%q}\n", sessionID)), 0600)
+			emit(map[string]any{"type": "session_start", "reason": "new", "sessionId": sessionID, "sessionFile": session})
+			response(id, typ, map[string]any{"cancelled": false})
 		case "get_session_stats":
 			tokens := 0
 			_, _ = fmt.Sscan(os.Getenv("QM_RPC_CONTEXT_TOKENS"), &tokens)
+			if rotations > 0 {
+				tokens = 30000 // a fresh session is small again
+			}
 			response(id, typ, map[string]any{"sessionId": sessionID, "sessionFile": session, "contextUsage": map[string]any{"tokens": tokens, "contextWindow": 1000000}})
 		case "compact":
 			// Logs the request (its instructions), then answers once the
