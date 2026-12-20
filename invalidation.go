@@ -178,6 +178,14 @@ func invalidationPass(env invalidationEnv, p tickPass) error {
 			pending := cur
 			rec.Pending, rec.LastChange = &pending, now
 		}
+		if rec.Pending != nil && !now.Before(rec.PendingSince.Add(invalidationNotAfter)) {
+			// The change waited out its whole notice window — a task
+			// needs_me for a week, say. Sending now would name a
+			// not-after already passed, which the queue refuses on every
+			// tick from here. It is a fresh change as far as delivery
+			// goes; the worker still has not heard it.
+			rec.PendingSince, rec.LastChange = now, now.Add(-invalidationDebounce)
+		}
 		if rec.Pending != nil && b.Status == StatusInProgress && invalidationDue(rec, now) {
 			// Only an in-progress task is told. A needs_me worker is waiting
 			// on an answer, and a notice shouldn't start the turn that
@@ -185,7 +193,7 @@ func invalidationPass(env invalidationEnv, p tickPass) error {
 			// goes out when the task is working again.
 			changes := fingerprintChanges(rec.Known, *rec.Pending)
 			text := invalidationNotice(b.ID, changes, rec.Pending.ProfileName)
-			key := invalidationKey(b.ID, worker, rec.Known, *rec.Pending)
+			key := invalidationKey(b.ID, worker, rec.Known, *rec.Pending, rec.PendingSince)
 			if err := env.send(b.ID, text, key, rec.PendingSince.Add(invalidationNotAfter)); err != nil {
 				errs = append(errs, fmt.Errorf("%s: notice: %w", b.ID, err))
 			} else {
@@ -230,7 +238,11 @@ func fingerprintTask(cfg Config, b Task) taskFingerprint {
 	return taskFingerprint{
 		Title:       invalidationHash(b.Title),
 		Description: invalidationHash(descriptionOutsideAcceptance(b.Description)),
-		Acceptance:  invalidationHash(strings.Join(acceptanceCriteria(b.Description), "\n")),
+		// The section as written, not the parsed criteria: a line before
+		// the first bullet belongs to neither the criteria nor the
+		// description outside the section, and an edit there still has
+		// to reach the worker.
+		Acceptance:  invalidationHash(acceptanceSection(b.Description)),
 		Profile:     invalidationHash(name + "\x00" + text),
 		ProfileName: name,
 	}
@@ -246,7 +258,18 @@ func invalidationHash(s string) string {
 // an edit to the description. It follows acceptanceCriteria: the section
 // runs from its heading to the next top-level heading.
 func descriptionOutsideAcceptance(desc string) string {
-	var out []string
+	outside, _ := splitAcceptance(desc)
+	return outside
+}
+
+// acceptanceSection is the acceptance section as written, heading aside.
+func acceptanceSection(desc string) string {
+	_, in := splitAcceptance(desc)
+	return in
+}
+
+func splitAcceptance(desc string) (outside, section string) {
+	var out, sec []string
 	in := false
 	for line := range strings.SplitSeq(desc, "\n") {
 		t := strings.TrimSpace(line)
@@ -256,11 +279,13 @@ func descriptionOutsideAcceptance(desc string) string {
 				continue
 			}
 		}
-		if !in {
+		if in {
+			sec = append(sec, line)
+		} else {
 			out = append(out, line)
 		}
 	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
+	return strings.TrimSpace(strings.Join(out, "\n")), strings.TrimSpace(strings.Join(sec, "\n"))
 }
 
 // fingerprintChanges names what moved, in the words the notice uses.
@@ -308,12 +333,17 @@ func joinPlain(parts []string) string {
 	}
 }
 
-// invalidationKey binds one notice to one transition for one worker, so a
+// invalidationKey binds one notice to one change for one worker, so a
 // ticker that dies between sending and saving its state retries into the
-// message queue's dedupe instead of telling the worker twice.
-func invalidationKey(task, worker string, known, cur taskFingerprint) string {
+// message queue's dedupe instead of telling the worker twice. The pending
+// stamp is part of it: it never moves between retries of the same change,
+// but the same transition can honestly happen twice (criteria edited,
+// edited back, edited again), and a key naming only the transition would
+// meet the first notice's record with a different not-after — a key
+// conflict on every tick, and the worker never told.
+func invalidationKey(task, worker string, known, cur taskFingerprint, since time.Time) string {
 	sum := sha256.Sum256([]byte(strings.Join([]string{
-		task, worker,
+		task, worker, since.UTC().Format(time.RFC3339Nano),
 		known.Title, known.Description, known.Acceptance, known.Profile,
 		cur.Title, cur.Description, cur.Acceptance, cur.Profile,
 	}, "\x00")))

@@ -407,3 +407,56 @@ func TestInvalidationNoticeHeldForBusyPane(t *testing.T) {
 		t.Fatalf("typed = %q", f.typed)
 	}
 }
+
+// The same transition can honestly happen twice. The idempotency key names
+// the change, not only the fingerprints, or the second notice would meet
+// the first one's key record with a different not-after and conflict on
+// every tick instead of reaching the worker.
+func TestInvalidationRepeatedTransitionGetsItsOwnKey(t *testing.T) {
+	f := newInvalidationFixture(t)
+	f.pass()
+	original := f.task.Description
+	edited := "Build it well.\n\n## Acceptance\n- tests pass\n- docs updated\n- the migration is reversible\n"
+	f.task.Description = edited
+	f.settle()
+	f.advance(time.Hour)
+	f.task.Description = original
+	f.settle()
+	f.advance(time.Hour)
+	f.task.Description = edited
+	f.settle()
+	if len(f.sent) != 3 {
+		t.Fatalf("notices = %v", f.sent)
+	}
+	if f.sent[0].key == f.sent[2].key {
+		t.Fatalf("the repeated transition reused key %s with not-afters %s and %s",
+			f.sent[0].key, f.sent[0].notAfter, f.sent[2].notAfter)
+	}
+	// A line before the first bullet is neither a parsed criterion nor
+	// description outside the section; editing it still counts.
+	f.advance(time.Hour)
+	f.task.Description = strings.Replace(edited, "## Acceptance\n", "## Acceptance\nAll of these, on the real store:\n", 1)
+	f.settle()
+	if len(f.sent) != 4 || !strings.Contains(f.sent[3].text, "its acceptance criteria") {
+		t.Fatalf("a preamble edit inside the acceptance section sent %v", f.sent[3:])
+	}
+}
+
+// A change that waits needs_me past its whole notice window must still go
+// out when the task works again, not fail on an expired not-after forever.
+func TestInvalidationLongWaitStillDelivers(t *testing.T) {
+	f := newInvalidationFixture(t)
+	f.pass()
+	f.task.Status = StatusNeedsMe
+	f.task.Description = "Build it well.\n\n## Acceptance\n- tests pass\n- the migration is reversible\n"
+	f.pass()
+	f.advance(invalidationNotAfter + time.Hour)
+	f.task.Status = StatusInProgress
+	f.pass()
+	if len(f.sent) != 1 {
+		t.Fatalf("notices = %v", f.sent)
+	}
+	if !f.sent[0].notAfter.After(f.now) {
+		t.Fatalf("not-after %s is not after %s", f.sent[0].notAfter, f.now)
+	}
+}
