@@ -445,6 +445,21 @@ There is no autonomy dial. What authorizes work is the task you wrote, then a re
 
 `AUTO:` notes stay for significant steps — a merge, an apply, a decision taken for you — and reach you in the digest. Nothing requires one before routine work. Old `[autonomy]`, `[gates]`, schedule `autonomy`/`allow_actions`, intake `level`, `[decisions] batch_max_class`, `[ci_rerun] min_level` and login `class` fail config load with the replacement named, while dial-era labels and notes on tasks are ignored so history stays readable.
 
+### Editing a task or profile under a running worker
+
+Task text and profiles are read at dispatch, so the ticker tells a running worker when either changes under it. For each task with a live worker it keeps fingerprints — hashes, not copies — of the title, the description outside its acceptance section, the acceptance criteria, and the profile the task resolves to, in `<state>/invalidation.json`. It reads `config.toml` fresh on every pass, because the ticker otherwise hot-reloads only its worker backend and would never see a profile edit; a config that doesn't parse skips the pass and keeps the fingerprints.
+
+When something moves, the worker gets a short notice through the ordinary message queue, with interrupt urgency:
+
+- A running pi turn, native RPC or a local pi worker with a control socket, is steered at its next tool-call boundary. The steer takes the circuit-breaker check and leaves its note, as any steer does.
+- Anything that can't be steered — a pane worker mid-turn, a tripped breaker, an older extension — is held outside the agent and delivered at its next rest. A worker already at rest takes the notice as its next turn.
+
+The notice names what changed in plain words ("its acceptance criteria", "the repository profile it resolves to") and points at `quartermaster show <task>` and, for a profile change, `quartermaster profile <task>`. It deliberately doesn't copy the new text. A copy in a message would go stale the moment the task changed again, so the worker re-reads the task itself, the way it did at dispatch, and checks work it has already pushed against what the task says now.
+
+Repeated edits coalesce. A change has to sit still for 45 seconds before anything is sent, so saving a description in pieces produces one notice, not five; edits that never stop still produce one after five minutes, because a worker building to old criteria is the thing this exists to prevent. The notice compares what the worker last heard about with what is true now, however many edits happened in between, and an edit back to the original text sends nothing.
+
+A task with no live worker gets nothing and keeps no state, since its next worker reads the current text at dispatch. A replacement session — a shift, a context rotation, a fresh dispatch — re-baselines for the same reason. A `needs_me` worker is waiting on an answer, so its notice waits too and goes out once the task is working again, rather than starting the turn the answer is supposed to start. Notes aren't fingerprinted: workers write those constantly, and a notice per note would train everyone to ignore them.
+
 ### Automated verification and human approvals
 
 Machine verification always runs, and your approval is a separate line:
