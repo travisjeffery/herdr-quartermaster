@@ -134,6 +134,23 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 		}
 		return false
 	}
+	if c.Kind == inboxReviewOrphaned {
+		// An orphaned round clears once it is handed to another reviewer,
+		// decided, or superseded by a later round. A needs_me implementer
+		// keeps it: that is often exactly the task waiting on the verdict.
+		if ok && t.Task.Status == StatusClosed {
+			return true
+		}
+		loop, found, err := loadReviewLoop(it.Task)
+		if err != nil {
+			return false
+		}
+		if !found {
+			return true
+		}
+		r, rev, pending := pendingReviewRound(loop)
+		return !pending || reviewOrphanKey(r.HeadSHA, rev) != c.Key
+	}
 	if c.Kind == "review_feedback" {
 		if ok && (t.Task.Status == StatusClosed || t.Task.Status == StatusNeedsMe) {
 			return true
@@ -232,7 +249,7 @@ func obsoleteInboxFiles(items []InboxItem, threads []Thread, show func(string) (
 		if c == nil {
 			c = defaultInboxCondition(it.Event)
 		}
-		if _, known := active[it.Task]; !known && (isTaskClosedKind(c.Kind) || c.Kind == "orphan_finish" || c.Kind == "unblocked_dispatch" || c.Kind == "schedule_open" || c.Kind == "review_needed" || c.Kind == "review_feedback") && show != nil && !looked[it.Task] {
+		if _, known := active[it.Task]; !known && (isTaskClosedKind(c.Kind) || c.Kind == "orphan_finish" || c.Kind == "unblocked_dispatch" || c.Kind == "schedule_open" || c.Kind == "review_needed" || c.Kind == inboxReviewOrphaned || c.Kind == "review_feedback") && show != nil && !looked[it.Task] {
 			looked[it.Task] = true
 			if b, err := show(it.Task); err == nil && b.ID == it.Task {
 				active[it.Task] = Thread{Task: b}

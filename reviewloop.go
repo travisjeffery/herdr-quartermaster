@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -64,6 +65,11 @@ const (
 	reviewStateEscalated = "escalated"
 
 	reviewHeaderPrefix = "[" + toolName + ": automated, not the user]"
+
+	// inboxReviewOrphaned is the inbox condition of a review_needed item for
+	// a pending round whose reviewer closed without a verdict; its key is
+	// reviewOrphanKey(head, reviewer).
+	inboxReviewOrphaned = "review_orphaned"
 )
 
 // reviewRoundCapReached reports whether an explicit positive round cap is in
@@ -173,6 +179,92 @@ func activeCycleVerdictForHead(st ReviewLoopState, headSHA string) (ReviewRound,
 		}
 	}
 	return ReviewRound{}, false
+}
+
+// pendingReviewRound returns the round the loop is waiting on and the reviewer
+// task it was handed to, when the loop is pending a verdict.
+func pendingReviewRound(st ReviewLoopState) (ReviewRound, string, bool) {
+	if st.State != reviewStatePending || len(st.Rounds) == 0 {
+		return ReviewRound{}, "", false
+	}
+	r := st.Rounds[len(st.Rounds)-1]
+	if r.Verdict != "" || r.HeadSHA != st.LastHeadSHA {
+		return ReviewRound{}, "", false
+	}
+	rev := r.Reviewer
+	if rev == "" {
+		rev = st.ReviewerTask
+	}
+	return r, rev, true
+}
+
+// taskGone reports whether task id is closed or no longer exists. A failed
+// lookup is not evidence either way.
+func taskGone(show func(string) (Task, error), id string) (string, bool) {
+	if id == "" || show == nil {
+		return "", false
+	}
+	rb, err := show(id)
+	switch {
+	case err != nil && errors.Is(err, errTaskNotFound):
+		return "no longer exists", true
+	case err != nil:
+		return "", false
+	case rb.Status == StatusClosed:
+		return "closed", true
+	}
+	return "", false
+}
+
+// reviewOrphanKey identifies one orphaned pending round: the head it reviews
+// and the reviewer that will not deliver its verdict.
+func reviewOrphanKey(headSHA, reviewer string) string {
+	return headSHA + "/" + reviewer
+}
+
+// reviewWorkerRunning reports whether a worker phase or agent status means
+// the worker is still in a turn (or waiting inside one), so a prompt queued
+// to it may yet be delivered.
+func reviewWorkerRunning(status string) bool {
+	switch status {
+	case "", "idle", "done", "stopping", "stopped", "failed", "not running":
+		return false
+	}
+	return true
+}
+
+// pendingReviewerProblem explains why the pending round's reviewer cannot be
+// expected to record its verdict, or "" when nothing is known to be wrong.
+// orphaned is true when nobody will deliver the round without intervention.
+func pendingReviewerProblem(env reviewLoopEnv, st ReviewLoopState) (problem string, orphaned bool) {
+	r, rev, ok := pendingReviewRound(st)
+	if !ok || rev == "" {
+		return "", false
+	}
+	// A loop whose implementer closed is history, not a stuck merge: the
+	// request path refuses a closed task, and the store keeps plenty of
+	// these. Flagging them would bury the one round that is actually stuck.
+	if _, gone := taskGone(env.show, st.Task); gone {
+		return "", false
+	}
+	roundStr := formatReviewRound(r.Round, st.MaxRounds)
+	var worker string
+	if env.reviewerWorker != nil {
+		worker = env.reviewerWorker(rev)
+	}
+	if why, gone := taskGone(env.show, rev); gone {
+		if reviewWorkerRunning(worker) {
+			return fmt.Sprintf("reviewer %s %s before recording round %s; its worker is still %s and may yet deliver it", rev, why, roundStr, worker), false
+		}
+		return fmt.Sprintf("reviewer %s %s without a verdict for round %s; run `%s review request %s --head %s --spawn` to hand it to a fresh reviewer",
+			rev, why, roundStr, toolName, st.Task, r.HeadSHA), true
+	}
+	switch worker {
+	case "stopped", "failed", "not running":
+		return fmt.Sprintf("reviewer %s is open but its worker is %s, so round %s is not being reviewed; resume it and re-send the round, or close it and rerun `%s review request %s --head %s --spawn`",
+			rev, worker, roundStr, toolName, st.Task, r.HeadSHA), true
+	}
+	return "", false
 }
 
 func reviewLoopHasActiveVerdict(st ReviewLoopState, headSHA string) bool {
@@ -751,6 +843,10 @@ type reviewLoopEnv struct {
 	readJournal      func(time.Time) ([]journalRecord, error)
 	tokenSessions    func(time.Time) tokenSessionRecords
 	now              func() time.Time
+	// reviewerWorker reports a reviewer task's native worker phase ("working",
+	// "idle", "stopped", "not running", ...), or "" when it has none or it is
+	// unknown. review status uses it to flag a pending round nobody reviews.
+	reviewerWorker func(id string) string
 }
 
 func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
@@ -799,8 +895,21 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 			}
 			return readTokenSessions(cfg, from)
 		},
-		now: time.Now,
+		now:            time.Now,
+		reviewerWorker: rpcWorkerPhase,
 	}
+}
+
+// rpcWorkerPhase reports task id's native pi worker phase, "not running" when
+// its supervisor no longer answers, or "" when the task never had one.
+func rpcWorkerPhase(id string) string {
+	if !rpcExists(id) {
+		return ""
+	}
+	if r, err := rpcClient(id, rpcRequest{Op: "status"}); err == nil && r.Status != nil {
+		return r.Status.Phase
+	}
+	return "not running"
 }
 
 func (e reviewLoopEnv) clock() time.Time {
@@ -1157,9 +1266,26 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		return ReviewRequestResult{}, fmt.Errorf("%w: %s escalated to needs_me after %s rounds; resolve needs_me or rerun with --reset --by %s",
 			errReviewLoop, id, formatReviewRound(st.CurrentRound, st.MaxRounds), op)
 	}
+	// A pending round whose reviewer closed (or vanished) before recording a
+	// verdict never gets one: a prompt queued to that reviewer went down with
+	// its worker. --spawn hands the same round to a fresh reviewer instead of
+	// deduplicating against it.
+	var replaced, replacedWhy string
 	if st.State == reviewStatePending && st.LastHeadSHA == info.HeadSHA {
 		msg := fmt.Sprintf("review round %s already pending for %s at %s", formatReviewRound(st.CurrentRound, st.MaxRounds), id, short(info.HeadSHA))
-		return ReviewRequestResult{State: st, Deduplicated: true, Message: msg}, nil
+		why, gone := "", false
+		_, rev, ok := pendingReviewRound(st)
+		if ok {
+			why, gone = taskGone(env.show, rev)
+		}
+		if !gone {
+			return ReviewRequestResult{State: st, Deduplicated: true, Message: msg}, nil
+		}
+		if !opts.SpawnReviewer {
+			msg += fmt.Sprintf("; its reviewer %s %s without a verdict, so rerun with --spawn to hand the round to a fresh reviewer", rev, why)
+			return ReviewRequestResult{State: st, Deduplicated: true, Message: msg}, nil
+		}
+		replaced, replacedWhy = rev, why
 	}
 	if st.State == reviewStateApproved && st.PassedHeadSHA == info.HeadSHA {
 		msg := fmt.Sprintf("%s already passed skeptical review (can_merge) at %s in round %s", id, short(info.HeadSHA), formatReviewRound(st.CurrentRound, st.MaxRounds))
@@ -1198,7 +1324,9 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		}
 		st.MaxRounds = opts.MaxRounds
 	}
-	if reviewRoundCapReached(st.CurrentRound, st.MaxRounds) {
+	// Replacing the reviewer of the pending round adds no round, so the cap
+	// that admitted it still holds.
+	if replaced == "" && reviewRoundCapReached(st.CurrentRound, st.MaxRounds) {
 		why := fmt.Sprintf("review round cap (%s) reached before reviewing %s", formatReviewRound(st.CurrentRound, st.MaxRounds), short(info.HeadSHA))
 		if escErr := escalateReviewLoop(env, b, &st, info.HeadSHA, why, now); escErr != nil {
 			return ReviewRequestResult{}, escErr
@@ -1207,6 +1335,9 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	}
 
 	nextRound := st.CurrentRound + 1
+	if replaced != "" {
+		nextRound = st.CurrentRound
+	}
 
 	selectedRole := roleReviewer
 	var matchedSec []string
@@ -1225,8 +1356,15 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	// stopping a session mid-experiment would be a second change hiding
 	// inside the first.
 	assignment := assignReviewer(cfg, id, now, len(st.SpawnedReviewers), opts.SpawnReviewer, explicitReviewer != "")
+	if replaced != "" && assignment.Mode == reviewerModePersistent && assignment.Reason == "" {
+		// The session didn't persist, whatever the arm wanted: a fresh
+		// reviewer carrying the persistent prompt belongs to neither arm
+		// of the experiment, so the journal says why and the report
+		// leaves the round out. A fresh round stays fresh.
+		assignment.Reason = "reviewer closed without a verdict; the round went to a fresh reviewer"
+	}
 	revTask := explicitReviewer
-	if revTask == "" && !assignment.fresh() {
+	if revTask == "" && replaced == "" && !assignment.fresh() {
 		revTask = st.ReviewerTask
 	}
 	// If the previously linked reviewer task was closed, allow spawning a fresh one.
@@ -1247,7 +1385,13 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		}
 	}
 
-	prompt, priorFindings := buildReviewPassPrompt(b, st, nextRound, info, selectedRole, matchedSec, assignment.fresh())
+	promptState := st
+	if replaced != "" && len(st.Rounds) > 0 {
+		// The round being handed over is the last one; prior findings are
+		// the round before it.
+		promptState.Rounds = st.Rounds[:len(st.Rounds)-1]
+	}
+	prompt, priorFindings := buildReviewPassPrompt(b, promptState, nextRound, info, selectedRole, matchedSec, assignment.fresh())
 
 	var (
 		spawnedTask      string
@@ -1364,7 +1508,14 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	st.SkippedHeadSHA = ""
 	st.SkippedGate = ""
 	st.UpdatedAt = now
-	st.Rounds = append(st.Rounds, round)
+	if replaced != "" && len(st.Rounds) > 0 {
+		if round.PRURL == "" {
+			round.PRURL = st.Rounds[len(st.Rounds)-1].PRURL
+		}
+		st.Rounds[len(st.Rounds)-1] = round
+	} else {
+		st.Rounds = append(st.Rounds, round)
+	}
 	if err := saveReviewLoop(st); err != nil {
 		return ReviewRequestResult{}, err
 	}
@@ -1373,6 +1524,9 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	noteText := fmt.Sprintf("REVIEW REQUEST: round %s head=%s", roundStr, short(info.HeadSHA))
 	if revTask != "" {
 		noteText += " reviewer=" + revTask
+	}
+	if replaced != "" {
+		noteText += fmt.Sprintf(" replaces=%s (%s without a verdict)", replaced, replacedWhy)
 	}
 	if selectedRole != "" && selectedRole != roleReviewer {
 		noteText += " role=" + selectedRole
@@ -1383,12 +1537,19 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	if info.PRURL != "" {
 		noteText += " pr=" + info.PRURL
 	}
+	verb := "requested"
+	if replaced != "" {
+		verb = "re-requested"
+	}
 	if env.note != nil {
 		_ = env.note(id, noteText)
 		if autoPrefix != "" && (by == "ticker" || by == "inbox-runner") {
-			autoLine := fmt.Sprintf("%s requested skeptical review round %s at %s (role %s)", autoPrefix, roundStr, short(info.HeadSHA), selectedRole)
+			autoLine := fmt.Sprintf("%s %s skeptical review round %s at %s (role %s)", autoPrefix, verb, roundStr, short(info.HeadSHA), selectedRole)
 			if revTask != "" {
-				autoLine = fmt.Sprintf("%s requested skeptical review round %s at %s (role %s, reviewer %s)", autoPrefix, roundStr, short(info.HeadSHA), selectedRole, revTask)
+				autoLine = fmt.Sprintf("%s %s skeptical review round %s at %s (role %s, reviewer %s)", autoPrefix, verb, roundStr, short(info.HeadSHA), selectedRole, revTask)
+			}
+			if replaced != "" {
+				autoLine += fmt.Sprintf("; %s %s without a verdict", replaced, replacedWhy)
 			}
 			_ = env.note(id, autoLine)
 		}
@@ -1438,6 +1599,9 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	}
 
 	msg := fmt.Sprintf("started review round %s for %s at %s", roundStr, id, short(info.HeadSHA))
+	if replaced != "" {
+		msg = fmt.Sprintf("re-requested review round %s for %s at %s: reviewer %s %s without a verdict", roundStr, id, short(info.HeadSHA), replaced, replacedWhy)
+	}
 	if selectedRole != "" && selectedRole != roleReviewer {
 		msg += " (role " + selectedRole + ")"
 	}
@@ -2039,6 +2203,17 @@ type reviewLoopTriggerEnv struct {
 	headless        func(id string) bool
 	event           func(Event) error
 	logf            func(format string, args ...any)
+	// reviewerBusy reports whether a reviewer task's worker is still in a
+	// turn, and whether that is known at all this pass.
+	reviewerBusy func(id string) (busy, known bool)
+	// orphanNoticed reports whether an orphaned round (task, key) was already
+	// raised; markOrphanNoticed records that it was.
+	orphanNoticed     func(task, key string) bool
+	markOrphanNoticed func(task, key string)
+	// orphanAttempted reports whether this ticker already tried (and
+	// failed) to hand an orphaned round over itself.
+	orphanAttempted     func(task, key string) bool
+	markOrphanAttempted func(task, key string)
 }
 
 // drainPendingReviewerResolves completes deferred role-dir / worktree cleanup
@@ -2147,7 +2322,7 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 	lines := drainPendingReviewerResolves(env, now)
 	for _, th := range threads {
 		b := th.Task
-		if b.Status == StatusClosed || b.Status == StatusNeedsMe {
+		if b.Status == StatusClosed {
 			continue
 		}
 		if b.HasLabel(autoresearchRunningLabel) {
@@ -2161,6 +2336,19 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 			if env.logf != nil {
 				env.logf("review loop %s: %v", b.ID, err)
 			}
+			continue
+		}
+		if exists && st.State == reviewStatePending {
+			// A pending round asks for nothing new; only check that someone
+			// is still going to deliver it.
+			if line := reconcileOrphanedReviewRound(cfg, env, th, st, now); line != "" {
+				lines = append(lines, line)
+			}
+			continue
+		}
+		if b.Status == StatusNeedsMe {
+			// An already-requested round gets its reviewer back above, but
+			// a task waiting on a person doesn't start new rounds.
 			continue
 		}
 		inChangesRequested := false
@@ -2325,7 +2513,133 @@ func checkReviewLoopsPass(cfg Config, env reviewLoopTriggerEnv, threads []Thread
 	return lines
 }
 
-func (t Ticker) checkReviewLoops(threads []Thread, now time.Time) {
+// reconcileOrphanedReviewRound hands a pending round whose reviewer closed or
+// vanished without a verdict to a fresh reviewer, through the same auto-trigger
+// path and guards as a new head. When it may not do that on its own, it raises
+// one review_needed inbox item naming the orphaned round, which clears once
+// the round is handed over or decided. A closed reviewer whose worker is still
+// in a turn is left alone: pi delivers a queued prompt before it settles, so
+// that worker may yet record the verdict.
+func reconcileOrphanedReviewRound(cfg Config, env reviewLoopTriggerEnv, th Thread, st ReviewLoopState, now time.Time) string {
+	b := th.Task
+	r, rev, ok := pendingReviewRound(st)
+	if !ok || rev == "" || env.reviewerBusy == nil {
+		return ""
+	}
+	why, gone := taskGone(env.show, rev)
+	if !gone {
+		return ""
+	}
+	if busy, known := env.reviewerBusy(rev); busy || !known {
+		return ""
+	}
+	if r.RequestedAt.After(now) {
+		// The round landed after this pass observed the workers, so that
+		// observation says nothing about its reviewer. The next pass sees both.
+		return ""
+	}
+	key := reviewOrphanKey(r.HeadSHA, rev)
+
+	var autoSkip string
+	if cfg.Review.autoTriggerEnabled() && env.autoRequest != nil && (reviewRequiredGated(cfg, b) || slices.Contains(st.SpawnedReviewers, rev)) {
+		switch {
+		case env.held != nil && env.held(b.ID):
+			autoSkip = "task is on hold"
+		case env.headless != nil && env.headless(b.ID):
+			autoSkip = "headless-owned task"
+		case env.orphanAttempted != nil && env.orphanAttempted(b.ID, key):
+			// One try a ticker process. A request that fails after creating
+			// the reviewer task (dispatch refusing, say) saves no loop
+			// state, so retrying every tick would mint a reviewer task
+			// every tick. The inbox item below carries the manual command,
+			// and a restarted ticker tries once more.
+			autoSkip = "an earlier hand-over attempt failed"
+		default:
+			prURL := r.PRURL
+			if th.PR != nil && th.PR.State == "OPEN" {
+				prURL = th.PR.URL
+			}
+			res, err := env.autoRequest(b, r.HeadSHA, prURL)
+			if err == nil && !res.Deduplicated {
+				return "auto-triggered: " + res.Message
+			}
+			if env.markOrphanAttempted != nil {
+				env.markOrphanAttempted(b.ID, key)
+			}
+			if err != nil {
+				autoSkip = err.Error()
+			} else {
+				autoSkip = res.Message
+			}
+			if env.logf != nil {
+				env.logf("review loop %s orphaned round auto-trigger skipped: %s", b.ID, autoSkip)
+			}
+		}
+	}
+
+	if env.orphanNoticed != nil && env.orphanNoticed(b.ID, key) {
+		return ""
+	}
+	summary := fmt.Sprintf("%s review round %s at %s is pending, but reviewer %s %s without a verdict; run `%s review request %s --head %s --spawn` to hand it to a fresh reviewer",
+		b.ID, formatReviewRound(r.Round, st.MaxRounds), short(r.HeadSHA), rev, why, toolName, b.ID, r.HeadSHA)
+	if autoSkip != "" {
+		summary += fmt.Sprintf(" (auto-trigger skipped: %s)", shortTitle(autoSkip, 120))
+	}
+	if env.event != nil {
+		if err := env.event(Event{
+			Task:    b.ID,
+			Kind:    EventReviewNeeded,
+			Summary: summary,
+			At:      now,
+			Clears:  &InboxCondition{Kind: inboxReviewOrphaned, Task: b.ID, Key: key},
+		}); err != nil {
+			if env.logf != nil {
+				env.logf("review loop %s event: %v", b.ID, err)
+			}
+			return ""
+		}
+	}
+	if env.markOrphanNoticed != nil {
+		env.markOrphanNoticed(b.ID, key)
+	}
+	return summary
+}
+
+// reviewOrphansNoticed remembers, for this ticker process, the orphaned rounds
+// it already raised, so dismissing the inbox item does not re-raise it every
+// tick. The pending inbox item covers a restart.
+var reviewOrphansNoticed, reviewOrphansAttempted sync.Map
+
+func liveReviewOrphanNoticed(task, key string) bool {
+	if _, ok := reviewOrphansNoticed.Load(task + "\x00" + key); ok {
+		return true
+	}
+	items, err := readInbox()
+	if err != nil {
+		return false
+	}
+	for _, it := range items {
+		if it.Task == task && it.Clears != nil && it.Clears.Kind == inboxReviewOrphaned && it.Clears.Key == key {
+			reviewOrphansNoticed.Store(task+"\x00"+key, struct{}{})
+			return true
+		}
+	}
+	return false
+}
+
+// reviewerAgentBusy answers reviewLoopTriggerEnv.reviewerBusy from one tick's
+// agent observation. A native pi worker absent from it is known to be gone
+// even when Herdr's list was incomplete.
+func reviewerAgentBusy(agents map[string]Agent, agentsComplete bool, exists func(string) bool) func(id string) (bool, bool) {
+	return func(id string) (bool, bool) {
+		if a, ok := agents[agentName(id)]; ok {
+			return reviewWorkerRunning(a.Status), true
+		}
+		return false, agentsComplete || (agents != nil && exists != nil && exists(id))
+	}
+}
+
+func (t Ticker) checkReviewLoops(threads []Thread, agents map[string]Agent, agentsComplete bool, now time.Time) {
 	env := reviewLoopTriggerEnv{
 		resolveHead: func(th Thread) (string, bool) {
 			if sha, ok := resolveOpenPRReviewHead(th); ok {
@@ -2376,9 +2690,21 @@ func (t Ticker) checkReviewLoops(threads []Thread, now time.Time) {
 			_, ok := isJobHeld(id)
 			return ok
 		},
-		headless: headlessOwned,
-		event:    writeEvent,
-		logf:     t.log.Printf,
+		headless:      headlessOwned,
+		event:         writeEvent,
+		logf:          t.log.Printf,
+		reviewerBusy:  reviewerAgentBusy(agents, agentsComplete, rpcExists),
+		orphanNoticed: liveReviewOrphanNoticed,
+		markOrphanNoticed: func(task, key string) {
+			reviewOrphansNoticed.Store(task+"\x00"+key, struct{}{})
+		},
+		orphanAttempted: func(task, key string) bool {
+			_, ok := reviewOrphansAttempted.Load(task + "\x00" + key)
+			return ok
+		},
+		markOrphanAttempted: func(task, key string) {
+			reviewOrphansAttempted.Store(task+"\x00"+key, struct{}{})
+		},
 	}
 	for _, line := range checkReviewLoopsPass(t.cfg, env, threads, now) {
 		t.log.Printf("review loop: %s", line)
@@ -2551,21 +2877,30 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 				fmt.Fprintf(out, "%s: no review loop recorded\n", pos[0])
 				return nil
 			}
+			problem, _ := pendingReviewerProblem(env, st)
 			if *asJSON {
-				return writePrettyJSON(out, st)
+				return writePrettyJSON(out, reviewLoopStatus{st, problem})
 			}
 			writeReviewLoopStatusText(out, st)
+			if problem != "" {
+				fmt.Fprintf(out, "orphaned: %s\n", problem)
+			}
 			return nil
 		}
 		loops, err := listReviewLoops()
 		if err != nil {
 			return err
 		}
+		problems := make([]string, len(loops))
+		for i, st := range loops {
+			problems[i], _ = pendingReviewerProblem(env, st)
+		}
 		if *asJSON {
-			if loops == nil {
-				loops = []ReviewLoopState{}
+			list := make([]reviewLoopStatus, 0, len(loops))
+			for i, st := range loops {
+				list = append(list, reviewLoopStatus{st, problems[i]})
 			}
-			return writePrettyJSON(out, loops)
+			return writePrettyJSON(out, list)
 		}
 		if len(loops) == 0 {
 			fmt.Fprintln(out, "(no active review loops)")
@@ -2573,17 +2908,28 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		}
 		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "TASK\tSTATE\tROUND\tHEAD\tREVIEWER")
-		for _, st := range loops {
+		var orphaned []string
+		for i, st := range loops {
 			state := st.State
 			head := short(st.LastHeadSHA)
 			if state == "" && st.SkippedHeadSHA != "" {
 				state = "skipped_gate"
 				head = short(st.SkippedHeadSHA)
 			}
+			if problems[i] != "" {
+				state += "!"
+				orphaned = append(orphaned, st.Task+": "+problems[i])
+			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
 				st.Task, orDash(state), formatReviewRound(st.CurrentRound, st.MaxRounds), orDash(head), orDash(st.ReviewerTask))
 		}
-		return tw.Flush()
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+		for _, line := range orphaned {
+			fmt.Fprintf(out, "! %s\n", line)
+		}
+		return nil
 
 	case "outcome":
 		fs := flag.NewFlagSet("review outcome", flag.ContinueOnError)
@@ -2710,6 +3056,37 @@ func recordFindingOutcomes(env reviewLoopEnv, id string, round int, graded map[s
 		}
 	}
 	return fmt.Sprintf("recorded %d finding outcome(s) for %s round %d at %s", len(records), id, round, short(target.HeadSHA)), nil
+}
+
+// reviewLoopStatus is one loop as `review status --json` prints it: the saved
+// state plus, for a pending round nobody is reviewing, why.
+type reviewLoopStatus struct {
+	ReviewLoopState
+	PendingReviewerProblem string `json:"pending_reviewer_problem,omitempty"`
+}
+
+// MarshalJSON keeps the state's compat encoding (the embedded MarshalJSON
+// would otherwise stand in for the whole value) and appends the problem.
+func (s reviewLoopStatus) MarshalJSON() ([]byte, error) {
+	b, err := json.Marshal(s.ReviewLoopState)
+	if err != nil || s.PendingReviewerProblem == "" {
+		return b, err
+	}
+	problem, err := json.Marshal(s.PendingReviewerProblem)
+	if err != nil {
+		return nil, err
+	}
+	b = bytes.TrimRight(b, " \n")
+	if len(b) < 2 || b[len(b)-1] != '}' {
+		return nil, fmt.Errorf("review loop status: unexpected state encoding")
+	}
+	out := append([]byte{}, b[:len(b)-1]...)
+	if len(b) > 2 {
+		out = append(out, ',')
+	}
+	out = append(out, `"pending_reviewer_problem":`...)
+	out = append(out, problem...)
+	return append(out, '}'), nil
 }
 
 func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
