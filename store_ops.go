@@ -38,23 +38,31 @@ import (
 // retention pruning, and throwaway restore verification. Continuous WAL
 // archiving, base backups and point-in-time recovery are in store_wal*.go.
 
-//go:embed systemd/quartermaster-postgres.service systemd/quartermaster-pg-backup.service systemd/quartermaster-pg-backup.timer systemd/quartermaster-pg-restore-verify.service systemd/quartermaster-pg-restore-verify.timer
+//go:embed systemd/quartermaster-postgres.service systemd/quartermaster-pg-backup.service systemd/quartermaster-pg-backup.timer systemd/quartermaster-pg-restore-verify.service systemd/quartermaster-pg-restore-verify.timer systemd/quartermaster-pg-backup-maintain.service systemd/quartermaster-pg-backup-maintain.timer systemd/quartermaster-pg-backup-drill.service systemd/quartermaster-pg-backup-drill.timer
 var storeUnits embed.FS
 
 const (
-	storePostgresService      = "quartermaster-postgres.service"
-	storeBackupService        = "quartermaster-pg-backup.service"
-	storeBackupTimer          = "quartermaster-pg-backup.timer"
-	storeRestoreVerifyService = "quartermaster-pg-restore-verify.service"
-	storeRestoreVerifyTimer   = "quartermaster-pg-restore-verify.timer"
+	storePostgresService       = "quartermaster-postgres.service"
+	storeBackupService         = "quartermaster-pg-backup.service"
+	storeBackupTimer           = "quartermaster-pg-backup.timer"
+	storeRestoreVerifyService  = "quartermaster-pg-restore-verify.service"
+	storeRestoreVerifyTimer    = "quartermaster-pg-restore-verify.timer"
+	storeBackupMaintainService = "quartermaster-pg-backup-maintain.service"
+	storeBackupMaintainTimer   = "quartermaster-pg-backup-maintain.timer"
+	storeBackupDrillService    = "quartermaster-pg-backup-drill.service"
+	storeBackupDrillTimer      = "quartermaster-pg-backup-drill.timer"
 
-	launchdPostgresLabel              = "com.travisjeffery.quartermaster.postgres"
-	launchdPostgresBackupLabel        = "com.travisjeffery.quartermaster.postgres-backup"
-	launchdPostgresRestoreVerifyLabel = "com.travisjeffery.quartermaster.postgres-restore-verify"
+	launchdPostgresLabel               = "com.travisjeffery.quartermaster.postgres"
+	launchdPostgresBackupLabel         = "com.travisjeffery.quartermaster.postgres-backup"
+	launchdPostgresRestoreVerifyLabel  = "com.travisjeffery.quartermaster.postgres-restore-verify"
+	launchdPostgresBackupMaintainLabel = "com.travisjeffery.quartermaster.postgres-backup-maintain"
+	launchdPostgresBackupDrillLabel    = "com.travisjeffery.quartermaster.postgres-backup-drill"
 
-	launchdPostgresTmpl              = launchdPostgresLabel + ".plist.tmpl"
-	launchdPostgresBackupTmpl        = launchdPostgresBackupLabel + ".plist.tmpl"
-	launchdPostgresRestoreVerifyTmpl = launchdPostgresRestoreVerifyLabel + ".plist.tmpl"
+	launchdPostgresTmpl               = launchdPostgresLabel + ".plist.tmpl"
+	launchdPostgresBackupTmpl         = launchdPostgresBackupLabel + ".plist.tmpl"
+	launchdPostgresRestoreVerifyTmpl  = launchdPostgresRestoreVerifyLabel + ".plist.tmpl"
+	launchdPostgresBackupMaintainTmpl = launchdPostgresBackupMaintainLabel + ".plist.tmpl"
+	launchdPostgresBackupDrillTmpl    = launchdPostgresBackupDrillLabel + ".plist.tmpl"
 
 	storeDefaultDatabase       = "quartermaster"
 	storeDefaultPort           = 5432
@@ -68,8 +76,10 @@ const (
 	storeRetentionWeekly       = 4
 	storeRetentionPreMigration = 3
 
-	SourcePGBackup        = "pg_backup"
-	SourcePGRestoreVerify = "pg_restore_verify"
+	SourcePGBackup         = "pg_backup"
+	SourcePGRestoreVerify  = "pg_restore_verify"
+	SourcePGBackupMaintain = "pg_backup_maintain"
+	SourcePGPhysicalDrill  = "pg_physical_drill"
 )
 
 var (
@@ -90,7 +100,7 @@ var (
 func init() {
 	registerCommand(registeredCommand{
 		Name:  "store",
-		Usage: "init|doctor|backup|basebackup|recover|restore|restore-verify|wal|migrate|install|uninstall|serve|tls ...   manage the dedicated PostgreSQL store (quartermaster store help)",
+		Usage: "init|doctor|backup|basebackup|backup-maintain|backup-drill|recover|restore|restore-verify|wal|migrate|install|uninstall|serve|tls ...   manage the dedicated PostgreSQL store (quartermaster store help)",
 		Run:   func(env commandEnv, args []string) error { return storeCmd(liveStoreOpsEnv(env), args) },
 	})
 }
@@ -105,6 +115,8 @@ const storeUsage = `usage:
   quartermaster store doctor [options] [--require-identity] [--require-wal-archive] [--allow-same-device] [--json]
   quartermaster store backup [options] [--tag NAME] [--user ROLE] [--no-health] [--json]
   quartermaster store basebackup [options] [--allow-same-device] [--wait DUR] [--json]
+  quartermaster store backup-maintain [options] [--dry-run] [--no-health] [--json]
+  quartermaster store backup-drill [options] [--timeout DUR] [--no-health] [--json]
   quartermaster store recover [options] (--target-lsn LSN | --target-latest) [--base ID]
                               [--target-timeline latest|N] [--into DIR | --drill] [--timeout DUR] [--json]
   quartermaster store wal status [options] [--ack-lsn LSN | --ack-current] [--switch] [--wait DUR] [--timeout DUR] [--json]
@@ -148,6 +160,9 @@ Safety invariants:
     device other than PGDATA's; store wal status refuses while acknowledged WAL is unarchived.
   - store recover creates an absent PGDATA subdirectory below the replacement mount, after
     checking every WAL segment from the base backup through the target.
+  - store backup-maintain takes and verifies a base backup before it deletes anything, keeps
+    30 days of point-in-time recovery with a floor of seven bases, and prunes only WAL it can
+    prove no retained base needs. store install schedules it and the weekly restore drill.
 `
 
 type storeOpsEnv struct {
@@ -165,6 +180,13 @@ type storeOpsEnv struct {
 	// WALHelperBin is the quartermaster binary the managed archive_command
 	// runs (default: the installed binary, else this executable).
 	WALHelperBin func() (string, error)
+	// The backup maintenance seams, so its tests can run the whole
+	// retention and pruning flow against a scratch archive without a
+	// server. Production leaves them nil.
+	backupTakeBase          func(e storeOpsEnv, pf storePathFlags, o storeBaseBackupOptions) (storeBaseBackupManifest, error)
+	backupVerifyBase        func(e storeOpsEnv, bins storeBinaries, b storeBaseBackupManifest) error
+	backupRunDrill          func(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (storeRecoverResult, error)
+	backupHealthDirOverride string
 }
 
 func liveStoreOpsEnv(env commandEnv) storeOpsEnv {
@@ -211,6 +233,15 @@ func (e storeOpsEnv) withDefaults() storeOpsEnv {
 	}
 	if e.Ctx == nil {
 		e.Ctx = context.Background()
+	}
+	if e.backupTakeBase == nil {
+		e.backupTakeBase = storeBaseBackup
+	}
+	if e.backupVerifyBase == nil {
+		e.backupVerifyBase = verifyStorePhysicalBase
+	}
+	if e.backupRunDrill == nil {
+		e.backupRunDrill = storeRecover
 	}
 	if e.WALHelperBin == nil {
 		p := e.Platform
@@ -1012,6 +1043,10 @@ func storeCmd(e storeOpsEnv, args []string) error {
 		return storeBackupCmd(e, rest)
 	case "basebackup":
 		return storeBaseBackupCmd(e, rest)
+	case "backup-maintain":
+		return storeBackupMaintainCmd(e, rest)
+	case "backup-drill":
+		return storeBackupDrillCmd(e, rest)
 	case "recover":
 		return storeRecoverCmd(e, rest)
 	case "wal":
@@ -1035,7 +1070,7 @@ func storeCmd(e storeOpsEnv, args []string) error {
 	case "tls":
 		return storeTLSCmd(e, rest)
 	default:
-		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, recover, restore, wal, restore-verify, migrate, install, uninstall, serve, tls, help)", sub)
+		return fmt.Errorf("unknown store subcommand %q (init, doctor, backup, basebackup, backup-maintain, backup-drill, recover, restore, wal, restore-verify, migrate, install, uninstall, serve, tls, help)", sub)
 	}
 }
 
@@ -3508,6 +3543,10 @@ func storeInstallOn(e storeOpsEnv, pf storePathFlags, dir string, noStart bool) 
 			storeBackupTimer,
 			storeRestoreVerifyService,
 			storeRestoreVerifyTimer,
+			storeBackupMaintainService,
+			storeBackupMaintainTimer,
+			storeBackupDrillService,
+			storeBackupDrillTimer,
 		}
 		for _, name := range units {
 			b, rerr := storeUnits.ReadFile("systemd/" + name)
@@ -3533,6 +3572,8 @@ func storeInstallOn(e storeOpsEnv, pf storePathFlags, dir string, noStart bool) 
 		}{
 			{storeBackupService, "backup"},
 			{storeRestoreVerifyService, "restore-verify"},
+			{storeBackupMaintainService, "backup-maintain"},
+			{storeBackupDrillService, "backup-drill"},
 		} {
 			dropIn := filepath.Join(dir, helper.svc+".d", toolName+".conf")
 			body := storeHelperDropIn(p, qmBin, helper.subcmd, paths, pf.socketDir, searchPath)
@@ -3548,6 +3589,8 @@ func storeInstallOn(e storeOpsEnv, pf storePathFlags, dir string, noStart bool) 
 				[]string{"enable", "--now", storePostgresService},
 				[]string{"enable", "--now", storeBackupTimer},
 				[]string{"enable", "--now", storeRestoreVerifyTimer},
+				[]string{"enable", "--now", storeBackupMaintainTimer},
+				[]string{"enable", "--now", storeBackupDrillTimer},
 			)
 		}
 		for _, a := range ctlArgs {
@@ -3576,6 +3619,8 @@ func storeInstallOn(e storeOpsEnv, pf storePathFlags, dir string, noStart bool) 
 			{launchdPostgresTmpl, launchdPostgresLabel, "quartermaster-postgres.log"},
 			{launchdPostgresBackupTmpl, launchdPostgresBackupLabel, "quartermaster-pg-backup.log"},
 			{launchdPostgresRestoreVerifyTmpl, launchdPostgresRestoreVerifyLabel, "quartermaster-pg-restore-verify.log"},
+			{launchdPostgresBackupMaintainTmpl, launchdPostgresBackupMaintainLabel, "quartermaster-pg-backup-maintain.log"},
+			{launchdPostgresBackupDrillTmpl, launchdPostgresBackupDrillLabel, "quartermaster-pg-backup-drill.log"},
 		}
 		var lines []string
 		uid := p.getuid()
@@ -3680,7 +3725,7 @@ func storeUninstallOn(e storeOpsEnv, dir string) ([]string, error) {
 	switch p.goos {
 	case "linux":
 		var lines []string
-		for _, unit := range []string{storeRestoreVerifyTimer, storeBackupTimer, storePostgresService} {
+		for _, unit := range []string{storeBackupDrillTimer, storeBackupMaintainTimer, storeRestoreVerifyTimer, storeBackupTimer, storePostgresService} {
 			if err := e.ServiceCtl("disable", "--now", unit); err == nil {
 				lines = append(lines, "systemctl --user disable --now "+unit)
 			}
@@ -3689,11 +3734,17 @@ func storeUninstallOn(e storeOpsEnv, dir string) ([]string, error) {
 			filepath.Join(dir, storePostgresService+".d", toolName+".conf"),
 			filepath.Join(dir, storeBackupService+".d", toolName+".conf"),
 			filepath.Join(dir, storeRestoreVerifyService+".d", toolName+".conf"),
+			filepath.Join(dir, storeBackupMaintainService+".d", toolName+".conf"),
+			filepath.Join(dir, storeBackupDrillService+".d", toolName+".conf"),
 			filepath.Join(dir, storePostgresService),
 			filepath.Join(dir, storeBackupService),
 			filepath.Join(dir, storeBackupTimer),
 			filepath.Join(dir, storeRestoreVerifyService),
 			filepath.Join(dir, storeRestoreVerifyTimer),
+			filepath.Join(dir, storeBackupMaintainService),
+			filepath.Join(dir, storeBackupMaintainTimer),
+			filepath.Join(dir, storeBackupDrillService),
+			filepath.Join(dir, storeBackupDrillTimer),
 		}
 		for _, f := range files {
 			if err := os.Remove(f); err == nil {
@@ -3706,6 +3757,8 @@ func storeUninstallOn(e storeOpsEnv, dir string) ([]string, error) {
 			filepath.Join(dir, storePostgresService+".d"),
 			filepath.Join(dir, storeBackupService+".d"),
 			filepath.Join(dir, storeRestoreVerifyService+".d"),
+			filepath.Join(dir, storeBackupMaintainService+".d"),
+			filepath.Join(dir, storeBackupDrillService+".d"),
 		} {
 			_ = os.Remove(d)
 		}
@@ -3717,7 +3770,7 @@ func storeUninstallOn(e storeOpsEnv, dir string) ([]string, error) {
 
 	case "darwin":
 		var lines []string
-		for _, label := range []string{launchdPostgresRestoreVerifyLabel, launchdPostgresBackupLabel, launchdPostgresLabel} {
+		for _, label := range []string{launchdPostgresBackupDrillLabel, launchdPostgresBackupMaintainLabel, launchdPostgresRestoreVerifyLabel, launchdPostgresBackupLabel, launchdPostgresLabel} {
 			subLines, err := p.uninstallLaunchAgent(label, dir, e.ServiceCtl)
 			lines = append(lines, subLines...)
 			if err != nil {

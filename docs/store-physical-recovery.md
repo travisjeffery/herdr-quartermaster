@@ -91,9 +91,10 @@ stuck segment read or a server that stopped answering fails its check by name
 instead of hanging the command. Directory metadata on a hung mount can still
 block before the reads start — nothing in-process can interrupt that — but a
 timed-out evaluation says how far it got and never
-reports `ok`. Take base backups on a cadence anyway. Nothing schedules them
-yet, and an old base makes every status check re-read the whole archive since
-it was taken and every recovery replay that much WAL.
+reports `ok`. Daily base backups keep that range short, and `store install`
+schedules them; see [Retention](#retention-what-stays-what-goes-and-why-pruning-cant-take-too-much).
+An old base makes every status check re-read the whole archive since it was
+taken and every recovery replay that much WAL.
 
 Without `--switch`, a healthy store normally refuses: everything completed is
 archived, and the segment PostgreSQL is still writing isn't, because it isn't
@@ -167,6 +168,158 @@ reopening writers. After separate release checks, take a fresh base backup on
 the new timeline. Remove obsolete `restore_command` and `recovery_target*`
 settings with an individual `ALTER SYSTEM RESET` per setting.
 
+## Retention: what stays, what goes, and why pruning can't take too much
+
+`store install` schedules two physical-backup timers beside the logical
+dump and its restore check, which both keep running: a dump is a
+different kind of copy, and it doesn't become redundant because the
+archive got a retention policy. There's nothing to configure. The
+numbers below are constants, the same way the dump's retention already
+was, because protection that waits on configuration isn't protection.
+
+`quartermaster-pg-backup-maintain` wakes `store backup-maintain` four
+times a day with `Persistent=true`, and the calendar is only a wakeup.
+The command decides whether a base backup is due from the age of the
+newest one on disk, so it takes one base backup a day on a machine
+that sleeps, exactly one — not seven — when a machine that was off for
+a week comes back, and a manual base backup pushes the next scheduled
+one out by a day.
+
+### The window
+
+- **A base backup daily, kept for 30 days of point-in-time recovery.**
+  Bases of this store are a few hundred megabytes, so daily is nearly
+  free, and it bounds replay: wherever a target sits in the window, a
+  base consistent within about a day before it exists, so recovery
+  never replays much more than a day of WAL — around 1,400 mostly
+  near-empty segments at the 60s `archive_timeout`.
+- **The anchor stays.** Retention also keeps the newest base at or
+  before the 30-day cutoff. Without it the oldest day of the window
+  would have no base consistent at or before its target, and "30 days"
+  would quietly mean 29.
+- **A floor under the age rule.** The newest seven bases stay whatever
+  their age, the newest is never expired at all, and age-based expiry
+  doesn't apply while the newest base is more than 72 hours old, or
+  dated in the future, or any base records no completion time. A
+  machine that's been off or failing for weeks must not wake up and
+  delete its last good recovery points to satisfy an age rule.
+- **Bases are ordered by when they completed, not by LSN.** After a
+  point-in-time recovery the newest base sits on a new timeline at an
+  earlier LSN than the bases it supersedes, and LSN order would expire
+  it first.
+
+Expected steady state on the store this was measured against: roughly
+31 bases at 142 MB is about 4–5 GB, and 31 days of WAL at about
+1.3 GB a day is about 40 GB. The WAL dominates, and almost all of it is
+`archive_timeout` closing near-empty segments. Lengthening that timeout
+trades recovery-point freshness for disk; retention doesn't need the
+operator to make that trade.
+
+### Why pruning can't take too much
+
+WAL pruning has no age rule of its own. It's derived from the bases
+that survive, and the argument is short enough to check:
+
+1. Recovery from a base reads segments from the base's start segment
+   onward, along a timeline path that holds the base, naming each
+   segment with `walTimelineForSegment`. That's the existing recovery
+   code's own rule, not a second copy of it.
+2. Maintenance walks every retained base against every timeline path
+   the archive's history files can prove, and records the lowest
+   segment of each timeline any of those recoveries could read. A
+   segment strictly below its timeline's floor is read by none of
+   them. The boundary segment itself stays.
+3. A timeline whose complete path holds no retained base — an
+   abandoned branch that forked before the window, or a parent every
+   retained base has moved past — is read by none of them either,
+   because extending a path never adds a base it didn't already hold.
+   Its segments go; its history file doesn't. History files stay
+   forever, since they're tiny and the timeline math needs them.
+4. Anything the code can't prove unneeded stays and gets named: a
+   timeline whose history is missing or unreadable, a segment name
+   that doesn't parse at this cluster's segment size, a file
+   PostgreSQL wouldn't archive. `.partial` and `.backup` files are
+   tied out by the segment they name, on a timeline whose path is
+   known, and follow that segment's fate.
+
+So pruning too little is possible and noisy — held files appear in
+`store wal status` and at the top of every digest until the operator
+settles them, because the archive will keep growing past the window
+while they sit there. Pruning too much would need the recovery code
+and the pruning code to disagree about which segments recovery reads,
+and they call the same functions.
+
+Two checks stop the plan outright rather than pruning around a
+problem: a retained base whose timeline history the archive can't
+prove, and a retained base whose WAL through consistency isn't in the
+archive. A base manifest that won't parse, or a base belonging to
+another cluster, stops it too. The archive is dedicated to one
+cluster, and an unreadable base might need any WAL at all.
+
+### The order a run works in
+
+One run takes a base backup if one is due, verifies the newest base
+with `pg_verifybackup`, proves the retained window and its WAL, and
+only then deletes — bases first, then WAL. Any failure before the
+deletions deletes nothing, including a base backup that couldn't be
+taken. A crash between the two deletions leaves orphaned WAL the next
+run prunes; the reverse order could leave a base whose WAL is gone.
+Expired bases are renamed into staging before the recursive delete, so
+a delete that dies halfway can't leave a listed base with a manifest
+and no data, which would block every later run.
+
+`store backup-maintain --dry-run` prints exactly what a run would take,
+expire and prune, segment by segment, and changes nothing. When a base
+backup is due the plan includes the base the real run would take, since
+that base counts toward the floor and the freshness check; WAL floors
+come from the real retained bases, because a base taken now starts at
+the archive's tail and can only raise a floor, never lower one.
+
+A missing backup device fails loud. Maintenance checks that the
+archive and backup directories already exist as private directories
+before it does anything, and it never creates them: starting a second,
+empty archive on whatever filesystem happens to be mounted at that
+path, and then pruning against it, is the worst thing this command
+could do. Staging from a base backup or archive push that died
+mid-write is ignored by listing — the manifest is published last, so
+it was never a recovery point — and reported once it's a day old,
+rather than deleted on a guess about whether the run is dead or hung.
+A store without archiving configured gets a quiet no-op from both
+timers, so installing the store doesn't collect failing units.
+
+One thing maintenance doesn't do is coordinate with a recovery the
+operator started by hand. The weekly drill is safe beside it, because
+the drill recovers the newest base and pruning only removes WAL below
+the oldest retained floor, but a manual `store recover` from a base
+at the very edge of the window could meet a run expiring that base.
+Stop the maintain timer before a real recovery; the writers are
+fenced by then anyway.
+
+### The drill, and what the operator hears
+
+`quartermaster-pg-backup-drill` runs `store backup-drill` weekly, after
+the logical dump's restore check so the two rehearsals don't compete
+for the disk. It names the newest base explicitly and replays it to the
+end of the archive through `store recover --drill`, timed, in that
+command's isolated copy with archiving off. Competing branches from
+the newest base fail the drill rather than picking one, because a
+recovery that ambiguous is exactly what the operator needs to hear
+about before it's a real one.
+
+Both commands record their result in the state directory, and record
+source health the same way the dump and its restore check already do.
+The digest applies its usual noise rule. Routine success is one quiet
+line in the digest that follows it — a base landed, so much WAL past
+the window went, the window covers since when — and then nothing. An
+exception is a warning at the top: maintenance failing, the newest
+base more than two days old, held WAL, staging from a died run, a
+failed drill, or a drill that hasn't passed in ten days. It interrupts
+once, when it appears or changes, and then stays in every digest until
+a run fixes it. Staleness is judged by the digest against the clock,
+not recorded by the runs, because a timer that stopped running can't
+be the thing that reports its own absence.
+
+
 ## Measured recovery window and time
 
 Run `bash tests/store-wal/run.sh` (Linux, bubblewrap, PostgreSQL 16+ and its
@@ -187,7 +340,8 @@ These are small synthetic-fixture measurements, not a disk benchmark or SLA.
 compression, I/O, retries and store verification add time. There is **no finite
 media-loss RPO bound if the archive is failing or lagging**. The proven point is
 the last verified archived frontier. RTO depends on base size, storage, WAL
-volume and post-restore checks. Schedule and monitor base backups and drills;
-there is no automatic physical backup timer or retention policy here. Keep all
-WAL and timeline history needed by every retained base. External tablespaces,
+volume and post-restore checks. The installed timers take the daily base
+backup, hold the 30-day window and run the weekly drill, and the drill's
+recorded time is this store's measured recovery time rather than a fixture's.
+External tablespaces,
 cross-version restores and backups spanning a timeline change are unsupported.
