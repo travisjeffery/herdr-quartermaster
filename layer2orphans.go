@@ -334,17 +334,47 @@ func layer2RetiredText(d layer2Decision) string {
 	return b.String()
 }
 
-// layer2RetiredLines are the digest's lines for the retirements journaled
-// in recs: one each, so the digest that covers it mentions it once.
-func layer2RetiredLines(recs []journalRecord) []string {
-	var out []string
+// layer2RetiredItems are the digest's changes for the retirements
+// journaled in recs: one each, so the digest that covers it mentions it
+// once. The line keeps the journal's whole record — hash, counts,
+// timestamps, sessions — for --json and the outbox; Detail is the question
+// and why it was retired, which is all a person needs from it.
+func layer2RetiredItems(recs []journalRecord) []digestChange {
+	var out []digestChange
 	for _, r := range recs {
 		if r.Kind != journalLayer2Retired {
 			continue
 		}
-		out = append(out, "retired: "+strings.TrimPrefix(oneLine(r.Text), layer2RetiredPrefix))
+		text := strings.TrimPrefix(oneLine(r.Text), layer2RetiredPrefix)
+		out = append(out, digestChange{Kind: "retired", Line: "retired: " + text, Text: text,
+			Detail: retiredQuestionWords(text)})
 	}
 	return out
+}
+
+// retiredQuestionWords reads the question and the reason back out of a
+// retirement's journal text, which layer2RetiredText wrote as
+// `<target>'s question [<hash>] "<summary>", without an answer, by
+// <who>: <reason>; asked ...`. Anything it cannot read that way comes
+// back empty, and the renderer falls back to the line itself.
+func retiredQuestionWords(text string) string {
+	_, rest, ok := strings.Cut(text, ` "`)
+	if !ok {
+		return ""
+	}
+	summary, rest, ok := strings.Cut(rest, `", without an answer, by `)
+	if !ok || summary == "" {
+		return ""
+	}
+	_, reason, ok := strings.Cut(rest, ": ")
+	if !ok {
+		return ""
+	}
+	reason, _, _ = strings.Cut(reason, "; asked ")
+	if reason = strings.TrimSpace(reason); reason == "" {
+		return ""
+	}
+	return fmt.Sprintf("Retired a question without an answer: %s — %s", summary, reason)
 }
 
 func init() {

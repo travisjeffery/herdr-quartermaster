@@ -975,7 +975,11 @@ func TestDigestOutboxLedgerAndPreSurfaceEndToEnd(t *testing.T) {
 		strings.Contains(slackMsgs[0], "\nNeeds you:\n") {
 		t.Fatalf("day 2 slack summary unexpected:\n%v", slackMsgs)
 	}
-	if _, stillPart, ok := strings.Cut(slackMsgs[0], "Still waiting:"); !ok || strings.Contains(stillPart, "task-stale") {
+	// task-stale does belong in the message, under Changed, as the merge
+	// that cleared it. It just must not be waiting on anyone.
+	if _, rest, ok := strings.Cut(slackMsgs[0], "Still waiting:"); !ok {
+		t.Fatalf("no Still waiting section:\n%s", slackMsgs[0])
+	} else if stillPart, _, _ := strings.Cut(rest, "\n\n"); strings.Contains(stillPart, "task-stale") {
 		t.Fatalf("cleared task-stale should not be under Still waiting:\n%s", slackMsgs[0])
 	}
 	var parsed digestJSON
@@ -1060,7 +1064,7 @@ func TestDigestPreSurfaceClearedOnlyDoesNotPageOperator(t *testing.T) {
 	var buf bytes.Buffer
 
 	// Cycle 1: stale resolved item first appears with existing digest-state.json ->
-	// cleared from Needs you AND pruned from d.Changes -> zero desktop page.
+	// cleared from Needs you AND pruned from the changes -> zero desktop page.
 	if err := runDigestWith(Config{Repo: "/r"}, makeEnv(), deliv, "desktop", false, false, t0, &buf); err != nil {
 		t.Fatalf("cycle 1 runDigestWith: %v", err)
 	}
@@ -1072,7 +1076,7 @@ func TestDigestPreSurfaceClearedOnlyDoesNotPageOperator(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(md1), "## Cleared on live re-check (1)") ||
-		!strings.Contains(string(md1), "## Needs you (0)") ||
+		strings.Contains(string(md1), "## Needs you") ||
 		strings.Contains(string(md1), "needs you: task-stale") {
 		t.Fatalf("cycle 1 digest did not clear stale item cleanly:\n%s", md1)
 	}
@@ -1087,7 +1091,7 @@ func TestDigestPreSurfaceClearedOnlyDoesNotPageOperator(t *testing.T) {
 	}
 
 	// Cycle 3 (2h later): a real human QUESTION arrives on task-stale ->
-	// must NOT clear, must emit "needs you:", and must page desktop in full.
+	// must NOT clear, must surface in full, and must page desktop.
 	staleNotes = "PR: " + pr42 + "\nQUESTION: Should we roll back the deploy?"
 	if err := runDigestWith(Config{Repo: "/r"}, makeEnv(), deliv, "desktop", false, false, t0.Add(2*time.Hour), &buf); err != nil {
 		t.Fatalf("cycle 3 runDigestWith: %v", err)
@@ -1099,7 +1103,10 @@ func TestDigestPreSurfaceClearedOnlyDoesNotPageOperator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(md3), "needs you: task-stale") || !strings.Contains(string(md3), "QUESTION: Should we roll back the deploy?") {
+	// The question appears in full under Needs you. The digest doesn't also
+	// list a "needs you:" change line for it; --json still carries that event.
+	if !strings.Contains(string(md3), "## Needs you (1)") || !strings.Contains(string(md3), "**task-stale**") ||
+		!strings.Contains(string(md3), "QUESTION: Should we roll back the deploy?") {
 		t.Fatalf("cycle 3 did not re-surface genuine question:\n%s", md3)
 	}
 }

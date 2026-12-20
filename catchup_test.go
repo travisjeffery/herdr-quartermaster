@@ -46,8 +46,8 @@ func catchupFixtureDigest() Digest {
 			SecInProgress: {working},
 			SecWaiting:    {review},
 		},
-		Changes: []string{"t-work: PR #8 checks went green"},
-		Auto:    []autoStep{{Task: "t-work", Note: "AUTO: [worker] pushed branch — tests pass"}},
+		ChangeItems: []digestChange{{Kind: "checks_green", Task: "t-work", Line: "t-work: PR #8 checks went green", Text: "PR #8 checks went green"}},
+		Auto:        []autoStep{{Task: "t-work", Note: "AUTO: [worker] pushed branch — tests pass"}},
 	}
 }
 

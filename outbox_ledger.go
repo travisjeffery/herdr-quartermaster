@@ -547,11 +547,15 @@ func applyDigestChangeOutbox(d *Digest, ledger OutboxLedger, now time.Time) []Ou
 // channel.
 func applyDigestChangeOutboxOn(d *Digest, ledger OutboxLedger, channel string, now time.Time) []OutboxCandidate {
 	var cands []OutboxCandidate
-	kept := make([]string, 0, len(d.Changes))
+	kept := make([]digestChange, 0, len(d.ChangeItems))
 	seen := map[string]bool{}
 	ch := ledger.Channels[channel]
 	intentIdx := outboxIntentIndex(ledger, channel)
-	for _, line := range d.Changes {
+	for _, change := range d.ChangeItems {
+		// The candidate keys on the full line, never on how a person was
+		// shown it: folding a hundred closes into a count must not make
+		// them one event that re-sends whenever the count moves.
+		line := change.Line
 		cand := digestChangeOutboxCandidate(line)
 		if seen[cand.ItemID] {
 			continue
@@ -563,7 +567,7 @@ func applyDigestChangeOutboxOn(d *Digest, ledger OutboxLedger, channel string, n
 			d.HeldChanges = append(d.HeldChanges, line)
 		case OutboxDeltaRepeat:
 		default:
-			kept = append(kept, line)
+			kept = append(kept, change)
 		}
 	}
 	for _, in := range outboxIntents(ledger, channel) {
@@ -571,7 +575,7 @@ func applyDigestChangeOutboxOn(d *Digest, ledger OutboxLedger, channel string, n
 			d.HeldChanges = append(d.HeldChanges, in.Status)
 		}
 	}
-	d.Changes = kept
+	d.ChangeItems = kept
 	return cands
 }
 
@@ -1398,19 +1402,16 @@ func preSurfaceTargetFromDeskDecision(e DeskEventItem, v deskDecisionView) PreSu
 	}
 }
 
-func pruneClearedNeedsYouChanges(changes []string, cleared map[string]bool) []string {
+func pruneClearedNeedsYouChanges(changes []digestChange, cleared map[string]bool) []digestChange {
 	if len(changes) == 0 || len(cleared) == 0 {
 		return changes
 	}
-	out := make([]string, 0, len(changes))
-	for _, line := range changes {
-		if rest, ok := strings.CutPrefix(line, "needs you: "); ok {
-			id, _, _ := strings.Cut(rest, " ")
-			if cleared[id] {
-				continue
-			}
+	out := make([]digestChange, 0, len(changes))
+	for _, c := range changes {
+		if c.Kind == "needs_you" && cleared[c.Task] {
+			continue
 		}
-		out = append(out, line)
+		out = append(out, c)
 	}
 	return out
 }
@@ -1438,9 +1439,11 @@ func applyDigestPreSurfaceRecheck(d *Digest, prev digestState, next *digestState
 		if !res.Resolved {
 			kept = append(kept, it)
 			if prev.PreSurfaceCleared[it.Task.ID] && !prev.At.IsZero() {
-				change := fmt.Sprintf("needs you: %s %s", it.Task.ID, shortTitle(it.Task.Title, 60))
-				if !slices.Contains(d.Changes, change) {
-					d.Changes = append(d.Changes, change)
+				text := fmt.Sprintf("%s %s", it.Task.ID, shortTitle(it.Task.Title, 60))
+				change := digestChange{Kind: "needs_you", Task: it.Task.ID, Title: it.Task.Title,
+					Line: "needs you: " + text, Text: text}
+				if !slices.ContainsFunc(d.ChangeItems, func(c digestChange) bool { return c.Line == change.Line }) {
+					d.ChangeItems = append(d.ChangeItems, change)
 				}
 			}
 			continue
@@ -1466,7 +1469,7 @@ func applyDigestPreSurfaceRecheck(d *Digest, prev digestState, next *digestState
 		}
 	}
 	d.Sections[SecNeedsYou] = kept
-	d.Changes = pruneClearedNeedsYouChanges(d.Changes, cleared)
+	d.ChangeItems = pruneClearedNeedsYouChanges(d.ChangeItems, cleared)
 }
 
 // applyDeskPreSurfaceRecheck re-verifies pending desk decisions before
@@ -1500,8 +1503,10 @@ func applyDeskPreSurfaceRecheck(events []DeskEventItem, decisions []deskDecision
 }
 
 // digestRenderAnnounced is the candidates d (classified for digest.md)
-// shows in full: active needs-you items new or changed, and the change lines
-// it still lists as changes.
+// reports: active needs-you items new or changed, and every change it
+// still covers. A folded count reports the events in it, because the file
+// said how many there were and where to read them; leaving them
+// unreported would announce them again on the next run.
 func digestRenderAnnounced(d Digest) map[string]bool {
 	out := map[string]bool{}
 	for _, it := range d.Sections[SecNeedsYou] {
@@ -1509,8 +1514,8 @@ func digestRenderAnnounced(d Digest) map[string]bool {
 			out[digestItemOutboxCandidate(it).ItemID] = true
 		}
 	}
-	for _, line := range d.Changes {
-		out[digestChangeOutboxCandidate(line).ItemID] = true
+	for _, c := range d.ChangeItems {
+		out[digestChangeOutboxCandidate(c.Line).ItemID] = true
 	}
 	return out
 }

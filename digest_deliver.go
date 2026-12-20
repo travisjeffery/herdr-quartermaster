@@ -104,7 +104,7 @@ func runDigestWith(cfg Config, env digestEnv, delivery digestDelivery, deliver s
 	err = run.deliver()
 	if !errors.Is(err, errDigestNotDelivered) && !asJSON && !targets["stdout"] {
 		fmt.Fprintf(stdout, "%s · %d changes · %d PRs in %d GraphQL queries · %s · wrote %s in %s\n",
-			run.render.headline(), len(run.render.Changes), in.asked, in.queries, run.status(), digestPath(), time.Since(start).Round(10*time.Millisecond))
+			run.render.headline(), len(run.render.ChangeItems), in.asked, in.queries, run.status(), digestPath(), time.Since(start).Round(10*time.Millisecond))
 	}
 	if err != nil {
 		return err
@@ -236,9 +236,9 @@ func (r *digestRun) deliverOnce(dest string) error {
 	d := cloneDigest(r.built)
 	cands := applyDigestOutboxLedgerOn(&d, view, ch, r.now)
 	cands = append(cands, applyDigestChangeOutboxOn(&d, view, ch, r.now)...)
-	// From 7 up the digest is all the operator hears, so it arrives even when
-	// empty: quiet must look different from broken. Output asked for on stdout
-	// is always written.
+	// A digest with nothing to report isn't sent; digest.md is still written
+	// every run, so quiet never looks like broken to anyone who looks.
+	// Output asked for on stdout is always written.
 	if dest != OutboxDestStdout && !r.always && !d.worthNotifying() {
 		// Nothing to announce here: prune what stopped pending, as a full
 		// render does, without sending.
@@ -272,7 +272,7 @@ func (r *digestRun) send(dest string, d Digest, effects []OutboxIntent) error {
 		title, body := d.summary(3)
 		return r.delivery.desktop(title, body+"\n\nFull digest: "+digestPath())
 	case OutboxDestSlack:
-		title, body := d.summary(10)
+		title, body := d.summary(5)
 		msg := title + "\n" + body + "\n\nFull digest: " + digestPath()
 		if r.delivery.slackEffects != nil {
 			return r.delivery.slackEffects(msg, effects)
@@ -307,7 +307,7 @@ func (r *digestRun) status() string {
 // other copies alone.
 func cloneDigest(d Digest) Digest {
 	d.Warnings = slices.Clone(d.Warnings)
-	d.Changes = slices.Clone(d.Changes)
+	d.ChangeItems = slices.Clone(d.ChangeItems)
 	d.HeldChanges = nil
 	return d
 }
@@ -330,7 +330,8 @@ func commitOutboxChannel(channel, seedFrom string, candidates []OutboxCandidate,
 }
 
 // A quiet digest used to go out only at a high dial level, which the
-// configured level never reached. Quiet digests simply aren't sent.
+// configured level never reached. It still isn't sent, and now neither is
+// one whose only news is Quartermaster's own bookkeeping (worthNotifying).
 
 func notifyDesktop(title, body string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
