@@ -208,16 +208,109 @@ listings, and the desk all drop levels and classes and say the state in
 words. The desk's autonomy menu and endpoint go entirely, as do the board's
 level keys (digits still answer a visible question).
 
-Left as follow-up, because they are a UI project of their own and not a
-consequence of this removal:
+The follow-ups that removal left have all had their pass. The board and the
+desk render task notes and rows in plain words, with the raw record one step
+down, and default CLI status output answers the question it was asked while
+`--json` keeps the record. The third was digest length.
 
-- a general pass over the board and desk for label soup and internal ids
-  that the dial never touched — role, host and intake labels on rows,
-  hashes in default views;
-- default CLI output that still prints journal-style detail (`job`, `rpc`,
-  `store` status lines), where `--json` already carries the same facts;
-- digest length. Step lines are plain now, but how much a digest should say
-  about routine work is worth its own decision.
+### How much the digest says
+
+Digest length has an answer now: **the
+digest shows what needs the operator in full, gives every outcome and every
+exception a line with its reason, and gives routine work a count and a short
+list of titles.** A digest with nothing to report isn't sent at all.
+
+That came from real digests rather than from a theory of length. The hourly
+run that prompted it closed 16 tasks behind 48 automatic steps and needed
+the operator for none of it, and it ran to 127 lines and 22 KB, almost all
+of it landing notes — a paragraph of evidence per close, plus the stops and
+review requests around each one. Earlier the same day a clean slate closed
+851 tasks in one run, which made 908 change lines, and the runs before that
+listed 126 blocked tasks and 155 in progress in full every hour, nearly all
+of them unchanged from the hour before. Quiet runs were long too, in their
+own way: eight section headings, most of them saying nothing was in them.
+Nothing in any of those digests was wrong. It just wasn't sorted by whether
+anyone would act on it, and the notification was worse, because it carried
+the first few event lines whatever they were — so a red PR sitting behind
+ten closes never showed up in it at all.
+
+So the human digest sorts by that, in this order:
+
+- **Questions first, and never capped.** A new or changed question appears
+  in full however many there are, because a capped question is a question
+  nobody answers. Questions already announced collapse to a line each, and
+  parked ones to titles: the operator has already decided not to answer
+  those now, and re-asking them hourly isn't a reminder, it's noise. A task
+  that started needing the operator isn't also a change line below, since
+  this list already says it in full.
+- **What went wrong or stopped moving.** Checks failing, conflicts, changes
+  requested, a PR closed without merging, a task newly blocked, a close the
+  verifier couldn't check, a question retired without an answer, tasks
+  expiring or going on notice. Failures weren't changes before at all — only
+  green checks were — so a red PR showed up only if its section happened to
+  list it. Now it's a line of its own, and the sections can safely fold.
+- **What changed what's live, and what finished.** Merges keep a line each.
+  A few closes keep their reason, because that reason is the outcome; many
+  become a count and eight titles, because a day that closes 851 tasks and a
+  day that closes 16 shouldn't differ by 835 lines.
+- **The steps agents took that no outcome covers.** A step on an open task
+  shows shortened to what was done, without the evidence after it — a prompt
+  answered for the operator, an apply, a decision someone took. The steps
+  behind the closes above become a count, since the close is the outcome and
+  the landing note is evidence that lives on the task. So does
+  Quartermaster's own bookkeeping: dispatches, stops, resumes, review
+  requests, CI reruns. The state those notes describe is already in the
+  digest as state, so the note itself isn't news. That list is deliberately
+  the notes Quartermaster writes itself, matched by the words each writer
+  opens with, and anything unrecognized shows up rather than disappearing —
+  a new kind of step should be visible until someone decides it's routine.
+- **Progress that isn't an outcome yet is one line.** Green checks and
+  approvals are steps toward a merge, and the merge will get its own line
+  when it happens.
+
+Standing state follows the same rule, with one concession to small numbers.
+A section small enough to read shows whole, because eight running tasks is a
+snapshot worth having and capping it would only send the operator elsewhere.
+Past that, a section shows its exceptions — stale work, and for delivery the
+failing and conflicting PRs first — and counts the rest, saying whether any
+of the rest is stale. A section with nothing stale in it doesn't get a
+heading at all; the headline already counted it. The backlog never lists
+titles, since ready work is the curated end of it and expiry is the only
+backlog fact with a deadline. Empty sections and zero counts go too, except
+for the one zero that matters: the headline always says how many need the
+operator.
+
+Quiet is the easiest case, and the delivery model already supported it. A
+run where nothing needs the operator and nothing changed isn't sent, and now
+neither is one whose only news is bookkeeping — a dispatch and a review
+request are the machinery working. `digest.md` is still written every run
+and says plainly that nothing needs anyone, so quiet never looks like broken
+to whoever goes looking. Held deliveries don't trigger a notification on
+their own, either: they stay held until someone reconciles them, and an
+hourly reminder of the same held line is exactly the noise this trims.
+
+The important part is where the folding happens. It happens only when
+rendering for a person. The digest's own record keeps one change per event
+and every task in every section, `--json` prints all of it, and the outbox
+still keys each delivery on the full event line. A count line as an event
+would have been the obvious shortcut and a bad one: every time the count
+moved, the events inside it would look new and go out again. Folding in the
+renderer can't lose an event or send one twice, and a folded count still
+reports the events in it, because the file said how many there were and
+where to read them. That pointer names views that can be asked again —
+`quartermaster report --since` for the window, the board and the task list
+for open work, a task's own notes — rather than a digest re-run, which would
+cover a different window. Catch-up and the report don't fold at all. They're
+asked for, and course-correcting a specific assumed call needs the step
+whole.
+
+What this trades away is the digest as an audit surface you read end to end.
+Every automatic step used to be in front of the operator once, in full, and
+now the ones behind a close are a number. In practice that audit wasn't
+happening — nobody reads 22 KB of landing notes an hour to find the one
+close the verifier couldn't check, and that close now has a line of its own
+near the top. The steps are still in the journal, on the tasks, and in
+catch-up, which is where someone goes when they actually want to audit them.
 
 ## Old configuration and old state
 

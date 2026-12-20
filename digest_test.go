@@ -190,22 +190,22 @@ func TestDigestChanges(t *testing.T) {
 		"merged: acme/app#4 (app-wip)",
 		"closed: app-gone Fix the flaky test — PR #9 merged, CI green",
 	}
-	if !slices.Equal(d.Changes, want) {
-		t.Errorf("changes\n got %q\nwant %q", d.Changes, want)
+	if !slices.Equal(d.Changes(), want) {
+		t.Errorf("changes\n got %q\nwant %q", d.Changes(), want)
 	}
 
 	// A digest identical to the last one has nothing to say.
 	_, next := buildDigest(in, prev, nil, t0)
 	in.closed = nil
 	again, _ := buildDigest(in, next, nil, t0.Add(time.Hour))
-	if len(again.Changes) != 0 {
-		t.Errorf("an unchanged digest reports %q", again.Changes)
+	if len(again.Changes()) != 0 {
+		t.Errorf("an unchanged digest reports %q", again.Changes())
 	}
 
 	// The first digest has nothing to compare with.
 	first, _ := buildDigest(in, digestState{}, nil, t0)
-	if len(first.Changes) != 0 {
-		t.Errorf("the first digest reports %q", first.Changes)
+	if len(first.Changes()) != 0 {
+		t.Errorf("the first digest reports %q", first.Changes())
 	}
 }
 
@@ -294,14 +294,20 @@ func TestRenderDigestAndSummary(t *testing.T) {
 	out := renderDigest(d)
 	for _, want := range []string{
 		"# Tasks digest: 2026-09-24 12:00 UTC",
-		"3 need you · 0 waiting · 2 blocked · 2 in progress · 0 merged · 1 rolling out · 1 next · 9 backlog · 3 stale (18 open)",
-		"## Changed since the last digest (0)\n\n_Nothing._",
+		// Zero counts don't open the digest, and the backlog is its count
+		// in the headline rather than titles nobody asked for.
+		"3 need you · 2 blocked · 2 in progress · 1 rolling out · 1 next · 9 backlog · 3 stale (18 open)",
+		"First digest, so there's nothing to compare with yet.",
 		"## Needs you (3)\n\n- **app-ask** P1 Pick a rollout order · @claude · STALE since 6h ago\n  - QUESTION:",
-		"## Backlog (9)",
-		"- _and 4 more; `quartermaster task list --status open` for all of them_",
+		"_Full detail:",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("digest lacks %q:\n%s", want, out)
+		}
+	}
+	for _, gone := range []string{"## Backlog", "## Changed since", "_None._", "0 waiting", "Backlog item"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("digest still carries %q:\n%s", gone, out)
 		}
 	}
 	if !d.worthNotifying() {
@@ -322,7 +328,7 @@ func TestRenderDigestAndSummary(t *testing.T) {
 	if _, body := quiet.summary(2); body != "nothing needed you; no steps without you" {
 		t.Errorf("quiet body %q", body)
 	}
-	quiet.Changes = []string{"closed: app-x"}
+	quiet.ChangeItems = []digestChange{{Kind: "closed", Task: "app-x", Line: "closed: app-x"}}
 	if !quiet.worthNotifying() {
 		t.Error("a change is worth a notification")
 	}

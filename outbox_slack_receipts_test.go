@@ -536,7 +536,7 @@ func TestOutboxSlackReceiptsSIGKILLMatrix(t *testing.T) {
 		if n := countDigestAnnouncements(texts, "task-ask"); n != 1 {
 			t.Fatalf("task-ask announced %d times after pre-send crash, want exactly 1:\n%v", n, texts)
 		}
-		if len(texts) != 2 || !digestAnnounces(texts[0], "task-ask") || !strings.Contains(texts[0], outboxDigestAskLine) {
+		if len(texts) != 2 || !digestAnnounces(texts[0], "task-ask") {
 			t.Fatalf("unexpected Slack messages after pre-send recovery:\n%v", texts)
 		}
 		if !strings.Contains(texts[1], "Still waiting:") || digestAnnounces(texts[1], "task-ask") {

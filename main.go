@@ -108,8 +108,8 @@ Usage:
   quartermaster catchup [--peek] [--json]              what needs you (decidable in place), what was decided
                                                        without you, what changed since your last check, what runs
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you
-  quartermaster digest [--deliver T,...] [--always] [--json]    every open task by state, what changed since the last run;
-                                                       writes digest.md, notifies when something changed or needs you
+  quartermaster digest [--deliver T,...] [--always] [--json]    what needs you, what changed since the last run, and the state worth reading;
+                                                       writes digest.md, notifies on outcomes, quiet on bookkeeping
                                                        (T: desktop, slack, stdout, none; default desktop; --json writes JSON to stdout)
   quartermaster digest show|install|uninstall          page the last digest; set up or remove the hourly timer
   quartermaster inbox done [<task>|<file>...]          mark inbox items handled (all if none given)

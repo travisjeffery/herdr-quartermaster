@@ -654,7 +654,7 @@ func TestDigestFoldsExpiriesIntoOneLine(t *testing.T) {
 	d, _ := buildDigestFor(in, prev, in.cfg, now)
 
 	var expiredLines, closedLines, noticeLines []string
-	for _, c := range d.Changes {
+	for _, c := range d.Changes() {
 		switch {
 		case strings.HasPrefix(c, "expired: "):
 			expiredLines = append(expiredLines, c)

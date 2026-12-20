@@ -617,12 +617,17 @@ func TestDigestSeparatesActiveAndParkedNeedsMeAndPreservesQuestions(t *testing.T
 		"## Needs you — Active (1)",
 		"### Parked / Dormant (2: 1 snoozed, 1 dormant)",
 		"QUESTION: Proceed with regional rollout?",
-		"QUESTION: Archive old dashboard?",
-		"QUESTION: Revisit quotas next month?",
+		// Parked questions are titles: the operator already decided not to
+		// answer them now, and the board and --json keep the questions.
+		"Dormant P1 question",
+		"Snoozed P1 question",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("digest markdown missing %q:\n%s", want, md)
 		}
+	}
+	if strings.Contains(md, "QUESTION: Archive old dashboard?") || strings.Contains(md, "QUESTION: Revisit quotas next month?") {
+		t.Errorf("digest markdown re-asked parked questions in full:\n%s", md)
 	}
 	if strings.Contains(md, "handoff app-hot") || strings.Contains(md, "handoff app-snz") {
 		t.Errorf("digest markdown leaked handoff housekeeping note:\n%s", md)

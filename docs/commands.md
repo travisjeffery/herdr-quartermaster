@@ -46,7 +46,7 @@ A task is written under one name now. Flags take `--task`/`--tasks` only; worker
 | `quartermaster sweep [--yes]` | List finished worktrees across every repo; `--yes` removes only the safe ones. |
 | `quartermaster catchup [--peek] [--json]` | The re-entry view: each task that needs you with its question, options, pick, stop line, evidence, and answer command; steps decided without you; what changed since your last check; and running work with the owner of its next step. Advances its own since cursor (`catchup-state.json`) unless `--peek`; the hourly digest cursor is untouched. The board opening screen shows its one-line strip. In `/desk`, the same view is an actionable one-at-a-time queue with an in-page decision sheet and a separate web cursor advanced only by **Mark caught up**. |
 | `quartermaster report [--since 24h\|7d\|DATE]` | Markdown summary of what shipped, what's in flight and what needs you. |
-| `quartermaster digest [--deliver T,...] [--always] [--json]` | Every open task by state and what changed since the last run, written to `digest.md`; notifies when something changed or needs you. `--json` writes the digest sections as JSON to stdout without changing `digest.md` or delivery. See [Hourly digest](#hourly-digest). |
+| `quartermaster digest [--deliver T,...] [--always] [--json]` | What needs you, what changed since the last run, and the state worth reading, written to `digest.md`; notifies when something needs you or an outcome lands, and stays quiet when only bookkeeping happened. `--json` writes the digest sections as JSON to stdout without changing `digest.md` or delivery. See [Hourly digest](#hourly-digest). |
 | `quartermaster digest show\|install\|uninstall` | Page the last digest (the plugin's `digest` action); install or remove the hourly scheduler (`systemd --user` on Linux, `launchd` on macOS). |
 | `quartermaster board [--queue] [--decision <dec-id>]` | The board popup (`prefix+j`): every open task by state, Decision Queue (`--queue`), acting on threads, and the tidy view. `--decision` opens the queue with the cursor on one exact pending question. It only moves the cursor: nothing is selected or sent. See [The board](#the-board) and [docs/board.md](board.md#opening-one-exact-question---decision). |
 | `quartermaster ticker run\|start\|stop\|status`, `quartermaster tick` | The background loop, or one pass of it in the foreground. `status` shows the herdr socket it follows. With the ticker service installed, `start` and `stop` go through the service manager. |
@@ -178,27 +178,24 @@ session logs on disk.
 
 ## Hourly digest
 
-`quartermaster digest` is a snapshot for clearing through tasks: every task that isn't closed, grouped as
+`quartermaster digest` says what needs you, what changed, and as much of the standing state as is worth reading. Questions come first and in full, however many there are; every outcome and every exception gets a line with its reason; routine work gets a count and a short list of titles. The reasoning, and the real digests behind it, are in [the design doc](design/task-authority.md#how-much-the-digest-says).
 
-1. **Needs you**: `needs_me`, with the question (or `RUN:` command) from its latest note, and in-progress tasks whose agent is stopped at a prompt;
-2. **Waiting on review/merge**: in progress with an open PR, with its checks, review decision and conflicts;
-3. **Blocked**: `blocked`, with its latest note, or blocked by a task that isn't closed;
-4. **In progress**, with its agent's state;
-5. **Ready / next**: open with the `next` label;
-6. **Backlog**: a count and the top five by priority.
+- **Needs you**: `needs_me`, with the question (or `RUN:` command) from its latest note, and in-progress tasks whose agent is stopped at a prompt. New and changed questions aren't capped. Ones already announced collapse to a line each, and parked ones to titles.
+- **Changed since the last digest**: checks failing, conflicts, changes requested, PRs closed without merging, tasks newly blocked, closes the verifier couldn't check, questions retired without an answer, and tasks expiring, each with its reason. Then merges a line each, finished work as a count and titles (a few closes keep their reason instead), green checks and approvals as one line, and the steps agents took that no outcome covers. The steps behind each close, and Quartermaster's own bookkeeping — dispatches, stops, review requests — are a count.
+- **Standing state**: waiting on review or merge, rolling out, blocked, in progress, merged and closing up, ready, and the backlog's expiry notice. A section small enough to read shows whole. Past that it shows its exceptions, stale work mostly and failing PRs first for delivery, and counts the rest. A section with nothing stale in it doesn't get a heading, since the headline already counted it, and the backlog never lists titles.
 
-Each line has the id, priority, title, assignee, when it was last updated and its Linear key (when enabled), and is marked **STALE** when a needs-you task has waited over 4 hours, an in-progress one has had no update in 24 hours, or a blocked one in 7 days. A "changed since the last digest" section lists new needs-you and newly blocked tasks, PRs whose checks went green, that were approved or that merged, and tasks closed since.
+Each task line has the id, priority, title, assignee, when it was last updated and its Linear key (when enabled), and is marked **STALE** when a needs-you task has waited over 4 hours, an in-progress one has had no update in 24 hours, or a blocked one in 7 days. When the digest folds something it says where the full detail is: `quartermaster report --since` for every close and step in the window, the board or `quartermaster task list` for open work, a task's own notes, and `--json` for the same facts as data. Folding happens only in the rendering, so `--json`, the journal and catch-up keep every event whole.
 
 It's built from live state with no LLM: task-store queries for the open tasks and those closed since the last run, Herdr's agent list, and one GitHub GraphQL query per 20 PRs, run in parallel, for the PRs that active tasks link. A PR that has merged or closed is remembered in `digest-state.json` in the state dir and not asked about again. A run takes a few seconds.
 
-The full digest goes to `digest.md` in the state dir every run. Delivery is `--deliver`, a comma-separated list (default `desktop`, or `QUARTERMASTER_DIGEST_DELIVER`):
+The digest goes to `digest.md` in the state dir every run, quiet runs included, so quiet never looks like broken to whoever goes looking. Delivery is `--deliver`, a comma-separated list (default `desktop`, or `QUARTERMASTER_DIGEST_DELIVER`):
 
-- `desktop`: desktop notification (`notify-send` on Linux, `osascript` on macOS) with the counts, the changes and the top of needs you;
+- `desktop`: desktop notification (`notify-send` on Linux, `osascript` on macOS) in the file's order and folded the same way, tighter: what needs you, then failures, outcomes and counts;
 - `slack`: the same summary, a little longer, to Slack (off unless configured, below);
-- `stdout`: the full digest;
+- `stdout`: the digest as `digest.md` has it;
 - `none`: only the file.
 
-Nothing is sent when nothing changed and nothing needs you, unless `--always`. The `digest` plugin action (`Quartermaster: digest of every open task`) opens the last digest in a popup; `quartermaster digest show` pages it in a terminal.
+Nothing is sent when nothing needs you and nothing changed, and neither is a run whose only news is bookkeeping, unless `--always`. The `digest` plugin action (`Quartermaster: digest of every open task`) opens the last digest in a popup; `quartermaster digest show` pages it in a terminal.
 
 **Hourly scheduler.** `quartermaster digest install` installs the hourly job for your platform:
 

@@ -152,16 +152,12 @@ func buildCatchup(d Digest, since time.Time) Catchup {
 		c.Decided = catchupDecidedLines(d.Auto)
 		c.DecidedItems = catchupDecidedItems(d.Auto)
 		c.ChangedItems = catchupChangedItems(d.ChangeItems, d.Auto)
-		// Digest folds the same steps into Changes as grouped autoLines; drop
-		// those grouped lines here because Decided above lists each step itself.
-		grouped := autoLines(d.Auto)
-		decided := make(map[string]bool, len(grouped))
-		for _, line := range grouped {
-			decided[line] = true
-		}
-		for _, line := range d.Changes {
-			if line != "" && !decided[line] {
-				c.Changes = append(c.Changes, line)
+		// The automatic steps are in Decided above, one each and whole:
+		// catch-up is asked for, so it doesn't fold what the hourly digest
+		// folds. Changes here is the state that moved.
+		for _, ch := range d.ChangeItems {
+			if ch.Line != "" && ch.Kind != "auto" && ch.Kind != "attested" {
+				c.Changes = append(c.Changes, ch.Line)
 			}
 		}
 	}
@@ -267,7 +263,7 @@ func catchupFromThreads(cfg Config, threads []Thread, snoozes SnoozeState, now t
 // last-caught-up cursor. It returns the next cursor without saving it; only
 // the explicit mark-caught-up endpoint persists that state.
 func catchupFromThreadsAt(cfg Config, threads []Thread, closed []Task, snoozes SnoozeState, prev digestState, now time.Time) (Catchup, digestState) {
-	d := Digest{At: now, Sections: map[Section][]DigestItem{}, Total: len(threads)}
+	d := Digest{At: now, Since: prev.At, Sections: map[Section][]DigestItem{}, Total: len(threads)}
 	next := digestState{At: now, Tasks: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
 	byID := map[string]Task{}
 	prOwner := map[string]string{}
@@ -319,9 +315,12 @@ func catchupFromThreadsAt(cfg Config, threads []Thread, closed []Task, snoozes S
 	}
 	if !prev.At.IsZero() {
 		d.ChangeItems = digestChangeItems(prev, next, byID, prOwner, slices.Clone(closedSince))
-		d.Changes = digestChangeLines(d.ChangeItems)
 		d.Auto = autoChanges(prev, append(slices.Clone(open), closedSince...))
-		d.Changes = append(d.Changes, autoLines(d.Auto)...)
+		titles := map[string]string{}
+		for id, b := range byID {
+			titles[id] = b.Title
+		}
+		d.ChangeItems = append(d.ChangeItems, autoChangeItems(d.Auto, titles)...)
 	}
 	c := buildCatchup(d, prev.At)
 	c.ClearPath = "/desk/catchup/clear"
@@ -395,19 +394,21 @@ func catchupDecidedItems(steps []autoStep) []CatchupEvent {
 
 // catchupChangedItems is the catch-up's Changes as data: the state changes
 // since the last check. The automatic steps are in DecidedItems, one each,
-// so the digest's grouped lines for them are left out here as they are from
-// Changes.
+// so they are left out here as they are from Changes.
 func catchupChangedItems(changes []digestChange, _ []autoStep) []CatchupEvent {
 	out := make([]CatchupEvent, 0, len(changes))
 	for _, ch := range changes {
+		if ch.Kind == "auto" || ch.Kind == "attested" {
+			continue
+		}
 		out = append(out, CatchupEvent{Task: ch.Task, Kind: ch.Kind, Text: ch.Text})
 	}
 	return out
 }
 
-// catchupDecidedLines lists each AUTO step. Unlike digest's autoLines it
-// never folds steps into a count, so the operator can course-correct a
-// specific assumed call after the fact.
+// catchupDecidedLines lists each AUTO step whole. Unlike the hourly
+// digest it never folds steps into a count, because catch-up is asked for
+// and the operator may want to course-correct a specific assumed call.
 func catchupDecidedLines(steps []autoStep) []string {
 	sorted := slices.Clone(steps)
 	var out []string

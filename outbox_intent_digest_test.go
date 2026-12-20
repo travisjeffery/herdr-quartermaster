@@ -29,13 +29,11 @@ func outboxDigestEnv() digestEnv {
 	}
 }
 
-// digestAnnounces reports whether a notification announces id in full: its
-// "needs you:" change line, or a line under "Needs you:" (not "Still
-// waiting:").
+// digestAnnounces reports whether a notification announces id in full: a
+// line under "Needs you:" (not "Still waiting:"). The "needs you:" event
+// line itself is only in --json and the outbox now, because the list above
+// it already says the same thing in full.
 func digestAnnounces(msg, id string) bool {
-	if strings.Contains(msg, "needs you: "+id) {
-		return true
-	}
 	_, rest, ok := strings.Cut(msg, "\nNeeds you:\n")
 	if !ok {
 		return false
@@ -71,7 +69,7 @@ func TestDigestCrashAfterSlackNeverAnnouncesTwice(t *testing.T) {
 	outboxPanicCrash(t, "delivered", func() error {
 		return runDigestWith(Config{Repo: "/r"}, outboxDigestEnv(), deliv, "slack", false, false, t0, &buf)
 	})
-	if len(msgs) != 1 || !digestAnnounces(msgs[0], "task-ask") || !strings.Contains(msgs[0], outboxDigestAskLine) {
+	if len(msgs) != 1 || !digestAnnounces(msgs[0], "task-ask") {
 		t.Fatalf("first digest did not announce task-ask:\n%v", msgs)
 	}
 
@@ -84,7 +82,7 @@ func TestDigestCrashAfterSlackNeverAnnouncesTwice(t *testing.T) {
 			t.Fatalf("digest %d after crash announced task-ask again:\n%s", i, last)
 		}
 		if !strings.Contains(last, "Still waiting:") || !strings.Contains(last, "delivery unconfirmed (held") ||
-			!strings.Contains(last, "(1 change(s) from an interrupted delivery held unconfirmed") {
+			!strings.Contains(last, "(1 change from an interrupted delivery held unconfirmed") {
 			t.Fatalf("digest %d after crash does not show the held delivery:\n%s", i, last)
 		}
 		md, _ := os.ReadFile(digestPath())

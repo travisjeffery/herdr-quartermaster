@@ -50,8 +50,27 @@ const (
 	staleBlocked    = 7 * 24 * time.Hour
 )
 
-// backlogTop is how many backlog tasks the digest lists; the rest are a count.
-const backlogTop = 5
+// How much of a list the human digest shows before the rest becomes a
+// count. The decision, and the real digests behind it, are in
+// docs/design/task-authority.md ("How much the digest says"): what needs
+// the operator is never capped away, an outcome or an exception gets a
+// line, and routine work gets a count and a short list of titles. These
+// caps are the short list. --json, the journal and the task store keep
+// every item, so nothing capped here is lost.
+const (
+	// digestGroupTop caps one group of change lines, and one section's
+	// exceptions, in digest.md.
+	digestGroupTop = 8
+	// digestClosedTitles is how many closed tasks the digest names.
+	digestClosedTitles = 8
+	// digestSmallList is a section small enough to show whole. Past it the
+	// section shows its exceptions (stale work, mostly) and counts the
+	// rest, because a hundred healthy rows an hour is not a snapshot
+	// anyone reads.
+	digestSmallList = 10
+	// digestReadyTop is how many ready tasks the digest lists.
+	digestReadyTop = 5
+)
 
 // notedPRCap caps the PRs looked up per task: the latest ones its notes link.
 const notedPRCap = 5
@@ -96,15 +115,20 @@ type DigestItem struct {
 }
 
 type Digest struct {
-	At       time.Time
+	At time.Time
+	// Since is when the last digest ran, so a folded list can point at a
+	// report that covers the same window. Zero on a first digest.
+	Since    time.Time
 	Sections map[Section][]DigestItem
-	Changes  []string
 	Warnings []string
 	Total    int
-	// Auto is the AUTO: steps taken since the last digest; Changes lists them
-	// grouped by class.
+	// Auto is the AUTO: steps taken since the last digest.
 	Auto []autoStep
-	// ChangeItems is Changes as data, without the automatic steps' lines.
+	// ChangeItems is every change since the last digest, one per event,
+	// automatic steps included. It is the full-fidelity record: --json
+	// prints its lines, and the outbox keys a delivery on each line, so
+	// folding for people happens only when rendering and can never lose
+	// or re-send an event.
 	ChangeItems []digestChange
 	// PreSurfaceResolved lists non-guarded waiting items cleared on live
 	// re-check right before surfacing.
@@ -114,8 +138,8 @@ type Digest struct {
 	// (outbox_intent.go).
 	HeldChanges []string
 	// Expired are the tasks that expired since the last digest, and
-	// Expiring every task on notice, soonest first (backlog.go). Changes
-	// folds each into one line; the JSON lists them in full.
+	// Expiring every task on notice, soonest first (backlog.go). The
+	// changes fold each into one line; the JSON lists them in full.
 	Expired  []Task
 	Expiring []DigestItem
 }
@@ -429,7 +453,7 @@ func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.
 }
 
 func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time) (Digest, digestState) {
-	d := Digest{At: now, Sections: map[Section][]DigestItem{}, Total: len(in.open)}
+	d := Digest{At: now, Since: prev.At, Sections: map[Section][]DigestItem{}, Total: len(in.open)}
 	byID := map[string]Task{}
 	for _, b := range in.open {
 		byID[b.ID] = b
@@ -534,14 +558,18 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 			d.Expired = append(d.Expired, b)
 		}
 	}
-	d.Changes = digestChanges(prev, next, byID, prOwner, in.closed)
+	d.ChangeItems = digestChangeItems(prev, next, byID, prOwner, in.closed)
 	if line := noticeChangeLine(prev, d.Expiring); line != "" {
-		d.Changes = append(d.Changes, line)
+		d.ChangeItems = append(d.ChangeItems, digestChange{Kind: "on_notice", Line: line, Text: strings.TrimPrefix(line, "on notice: ")})
 	}
 	d.Auto = autoChanges(prev, append(slices.Clone(in.open), in.closed...))
-	d.Changes = append(d.Changes, autoLines(d.Auto)...)
+	titles := map[string]string{}
+	for _, b := range append(slices.Clone(in.open), in.closed...) {
+		titles[b.ID] = b.Title
+	}
+	d.ChangeItems = append(d.ChangeItems, autoChangeItems(d.Auto, titles)...)
 	if !prev.At.IsZero() {
-		d.Changes = append(d.Changes, layer2RetiredLines(journalBetween(in.journal, prev.At, now))...)
+		d.ChangeItems = append(d.ChangeItems, layer2RetiredItems(journalBetween(in.journal, prev.At, now))...)
 	}
 	return d, next
 }
@@ -577,18 +605,36 @@ func autoChanges(prev digestState, tasks []Task) []autoStep {
 	return out
 }
 
-// digestChanges is what moved since the last digest. The first digest has
-// nothing to compare with, so it reports nothing.
-// digestChange is one state change since the last check: what a line of
-// Changes says, before it is prose.
+// digestChange is one change since the last check: what happened, before
+// any surface decides how much of it to say.
 type digestChange struct {
-	// Kind is needs_you, blocked, merged, checks_green, approved or closed.
+	// Kind is needs_you, blocked, merged, pr_closed, checks_failing,
+	// conflicts, changes_requested, checks_green, approved, closed,
+	// expired, on_notice, attested, retired or auto.
 	Kind string
-	// Task is the task the change is about (a PR's owner for PR changes).
-	Task string
-	// Line is the prose line; Text is the line without its leading label.
-	Line string
-	Text string
+	// Task is the task the change is about (a PR's owner for PR changes),
+	// and Title that task's title where the digest knows it. A human line
+	// leads with the title; the id is there to act on.
+	Task  string
+	Title string
+	// Line is the full prose line --json carries and the outbox keys on;
+	// Text is the line without its leading label. Detail is the part a
+	// human line shortens rather than parsing back out of Line: an
+	// automatic step's note, a retirement's question and reason.
+	Line   string
+	Text   string
+	Detail string
+	// Routine marks a step Quartermaster noted about its own bookkeeping
+	// (a dispatch, a stop, a review request), or one noted under the old
+	// dial's low classes. Routine steps become a count; a note nobody
+	// recognizes is never routine, so a new kind of step shows up rather
+	// than disappearing.
+	Routine bool
+}
+
+// Changes is every change as its full line, for --json and the outbox.
+func (d Digest) Changes() []string {
+	return digestChangeLines(d.ChangeItems)
 }
 
 func digestChangeLines(items []digestChange) []string {
@@ -602,8 +648,60 @@ func digestChangeLines(items []digestChange) []string {
 	return out
 }
 
-func digestChanges(prev, next digestState, byID map[string]Task, prOwner map[string]string, closed []Task) []string {
-	return digestChangeLines(digestChangeItems(prev, next, byID, prOwner, closed))
+// autoChangeItems is one change per automatic step. Unlike autoLines,
+// which the on-request report uses, nothing folds here: folding is the
+// renderer's job, and a count line as an event would make the outbox
+// re-send every step in it whenever the count moved.
+func autoChangeItems(steps []autoStep, titles map[string]string) []digestChange {
+	var out []digestChange
+	for _, s := range steps {
+		note := oneLine(strings.TrimPrefix(autoTag.ReplaceAllString(s.Note, ""), "AUTO:"))
+		it := digestChange{Kind: "auto", Task: s.Task, Title: titles[s.Task],
+			Line: fmt.Sprintf("%s: %s", s.Task, note), Text: note, Detail: note,
+			Routine: routineAutoStep(s.Note, note)}
+		if line, ok := attestedCloseLine(s); ok {
+			// A close the verifier could not check is an exception, not
+			// a step: it keeps its own line wherever it is shown.
+			it.Kind, it.Line, it.Text, it.Routine = "attested", line, line, false
+			it.Detail = strings.TrimSpace(strings.TrimPrefix(line, s.Task))
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+// bookkeepingSteps are the notes Quartermaster writes about its own
+// machinery, by the words each writer opens with. The state they describe
+// is already in the digest as state — a dispatched worker is in progress,
+// a stopped one is not — so the note itself is not news. A prompt or a
+// question answered for the operator is deliberately absent: that is a
+// decision, and it shows.
+var bookkeepingSteps = []string{
+	"dispatched ", "auto-dispatched chained rollout",
+	"resumed saved pi-rpc", "resumed pi-rpc on ",
+	"pi-rpc stop", "pi-rpc activate", "pi-rpc cancel",
+	"pi-rpc steer attempt", "pi-rpc fork attempt",
+	"pi control-socket steer", "completed offline RPC",
+	"requested skeptical review", "woke idle worker after blocker cleared",
+	"enrolled exact native worker", "reran failed CI jobs",
+}
+
+func routineAutoStep(note, text string) bool {
+	// The dial made agents note routine steps too; its low classes are
+	// bookkeeping by the same argument.
+	if c := autoClass(note); c >= 0 && c <= 3 {
+		return true
+	}
+	if strings.HasSuffix(text, " — quartermaster resume") ||
+		strings.HasPrefix(text, "shifted ") && strings.Contains(text, "(shift #") {
+		return true
+	}
+	for _, p := range bookkeepingSteps {
+		if strings.HasPrefix(text, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map[string]string, closed []Task) []digestChange {
@@ -612,7 +710,7 @@ func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map
 	}
 	var out []digestChange
 	add := func(kind, task, label, text string) {
-		out = append(out, digestChange{Kind: kind, Task: task, Line: label + ": " + text, Text: text})
+		out = append(out, digestChange{Kind: kind, Task: task, Title: byID[task].Title, Line: label + ": " + text, Text: text})
 	}
 	label := func(id string) string { return fmt.Sprintf("%s %s", id, shortTitle(byID[id].Title, 60)) }
 	ids := slices.Sorted(func(yield func(string) bool) {
@@ -646,15 +744,33 @@ func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map
 			continue
 		}
 		ref := pr.name() + " (" + prOwner[u] + ")"
+		addPR := func(kind, label string) {
+			add(kind, prOwner[u], label, ref)
+			out[len(out)-1].Detail = pr.name()
+		}
 		switch {
 		case pr.State == "MERGED" && old.State != "MERGED":
-			add("merged", prOwner[u], "merged", ref)
+			addPR("merged", "merged")
+		case pr.State == "CLOSED" && old.State == "OPEN":
+			addPR("pr_closed", "PR closed without merging")
 		case pr.State == "OPEN":
+			// A failure is a change in its own right, not only a state a
+			// section happens to show: the digest folds healthy sections
+			// into counts, so this line is what keeps a red PR visible.
+			if failingChecks(pr.Checks) && !failingChecks(old.Checks) {
+				addPR("checks_failing", "checks failing")
+			}
+			if pr.Mergeable == "CONFLICTING" && old.Mergeable != "CONFLICTING" {
+				addPR("conflicts", "conflicts")
+			}
+			if pr.ReviewDecision == "CHANGES_REQUESTED" && old.ReviewDecision != "CHANGES_REQUESTED" {
+				addPR("changes_requested", "changes requested")
+			}
 			if pr.Checks == "SUCCESS" && old.Checks != "SUCCESS" {
-				add("checks_green", prOwner[u], "checks green", ref)
+				addPR("checks_green", "checks green")
 			}
 			if pr.ReviewDecision == "APPROVED" && old.ReviewDecision != "APPROVED" {
-				add("approved", prOwner[u], "approved", ref)
+				addPR("approved", "approved")
 			}
 		}
 	}
@@ -671,6 +787,8 @@ func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map
 			text += " — " + shortTitle(r, 80)
 		}
 		add("closed", b.ID, "closed", text)
+		out[len(out)-1].Title = b.Title
+		out[len(out)-1].Detail = oneLine(b.CloseReason)
 	}
 	if len(expired) > 0 {
 		add("expired", "", "expired", expiredChangeText(expired))
@@ -729,6 +847,8 @@ func noticeChangeLine(prev digestState, expiring []DigestItem) string {
 }
 
 func (pr DigestPR) name() string { return prName(PR{Number: pr.Number, URL: pr.URL}) }
+
+func failingChecks(state string) bool { return state == "FAILURE" || state == "ERROR" }
 
 func checksWord(state string) string {
 	switch state {
@@ -873,100 +993,6 @@ func (d Digest) stale() int {
 	return n
 }
 
-// headline is the digest in one line of counts.
-func (d Digest) headline() string {
-	active, parked, _, _ := d.needsYouSplit()
-	needPart := fmt.Sprintf("%d need you", len(active))
-	if len(parked) > 0 {
-		needPart = fmt.Sprintf("%d need you (%d parked)", len(active), len(parked))
-	}
-	parts := []string{
-		needPart,
-		fmt.Sprintf("%d waiting", d.count(SecWaiting)),
-		fmt.Sprintf("%d blocked", d.count(SecBlocked)),
-		fmt.Sprintf("%d in progress", d.count(SecInProgress)),
-		fmt.Sprintf("%d merged", d.count(SecMerged)),
-		fmt.Sprintf("%d rolling out", d.count(SecRollingOut)),
-		fmt.Sprintf("%d next", d.count(SecReady)),
-		fmt.Sprintf("%d backlog", d.count(SecBacklog)),
-	}
-	if n := d.stale(); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d stale", n))
-	}
-	if n := len(d.Expiring); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d expiring", n))
-	}
-	return strings.Join(parts, " · ")
-}
-
-// quiet is the line that tells a quiet digest from a broken one: whether
-// anything needed the operator, and how much ran without them.
-func (d Digest) quiet() string {
-	active, parked, _, _ := d.needsYouSplit()
-	s := "nothing needed you"
-	switch {
-	case len(active) > 0 && len(parked) > 0:
-		s = fmt.Sprintf("%d need you (%d parked)", len(active), len(parked))
-	case len(active) > 0:
-		s = fmt.Sprintf("%d need you", len(active))
-	case len(parked) > 0:
-		s = fmt.Sprintf("nothing active needed you (%d parked)", len(parked))
-	}
-	if len(d.Auto) == 0 {
-		return s + "; no steps without you"
-	}
-	s += fmt.Sprintf("; %d step(s) without you", len(d.Auto))
-	return s
-}
-
-func renderDigest(d Digest) string {
-	var s strings.Builder
-	fmt.Fprintf(&s, "# Tasks digest: %s\n\n%s (%d open)\n\n%s\n", d.At.Format("2006-01-02 15:04 MST"), d.headline(), d.Total, d.quiet())
-	for _, w := range d.Warnings {
-		fmt.Fprintf(&s, "\n> WARNING: %s\n", w)
-	}
-	fmt.Fprintf(&s, "\n## Changed since the last digest (%d)\n\n", len(d.Changes))
-	if len(d.Changes) == 0 {
-		s.WriteString("_Nothing._\n")
-	}
-	for _, c := range d.Changes {
-		fmt.Fprintf(&s, "- %s\n", c)
-	}
-	writeDigestHeldChanges(&s, d.HeldChanges)
-	writeDigestPreSurfaceResolved(&s, d.PreSurfaceResolved)
-	writeItem := func(it DigestItem) {
-		fmt.Fprintf(&s, "- %s\n", itemLine(it, d.At))
-		if detail := itemDetail(it); detail != "" {
-			fmt.Fprintf(&s, "  - %s\n", detail)
-		}
-	}
-	for _, sec := range []Section{SecNeedsYou, SecWaiting, SecMerged, SecRollingOut, SecBlocked, SecInProgress, SecReady, SecBacklog} {
-		items := d.Sections[sec]
-		if sec == SecNeedsYou && writeDigestNeedsYou(&s, d, writeItem) {
-			continue
-		}
-		fmt.Fprintf(&s, "\n## %s (%d)\n\n", sec, len(items))
-		if len(items) == 0 {
-			s.WriteString("_None._\n")
-			continue
-		}
-		shown := items
-		if sec == SecBacklog {
-			writeDigestExpiring(&s, d)
-		}
-		if sec == SecBacklog && len(shown) > backlogTop {
-			shown = shown[:backlogTop]
-		}
-		for _, it := range shown {
-			writeItem(it)
-		}
-		if len(shown) < len(items) {
-			fmt.Fprintf(&s, "- _and %d more; `quartermaster task list --status open` for all of them_\n", len(items)-len(shown))
-		}
-	}
-	return s.String()
-}
-
 type digestSummaryJSON struct {
 	Total          int    `json:"total"`
 	Stale          int    `json:"stale"`
@@ -1040,92 +1066,6 @@ type digestJSON struct {
 	Expired  []digestExpiredJSON `json:"expired"`
 }
 
-func splitNeedsYouByOutbox(active []DigestItem) (prominent, repeating []DigestItem) {
-	for _, it := range active {
-		if outboxDeltaCollapsed(it.OutboxDelta) {
-			repeating = append(repeating, it)
-		} else {
-			prominent = append(prominent, it)
-		}
-	}
-	return prominent, repeating
-}
-
-// writeDigestExpiring is the backlog's one line about expiry: how many tasks
-// are on notice and when the first goes.
-func writeDigestExpiring(s *strings.Builder, d Digest) {
-	if len(d.Expiring) == 0 {
-		return
-	}
-	n := len(d.Expiring)
-	fmt.Fprintf(s, "_%d %s on notice: the first %s; `quartermaster backlog` lists them._\n\n",
-		n, plural(n, "task"), expiryWords(d.Expiring[0].ExpiresAt, d.At))
-}
-
-func writeDigestHeldChanges(s *strings.Builder, held []string) {
-	if len(held) == 0 {
-		return
-	}
-	fmt.Fprintf(s, "\n## Delivery unconfirmed, held (%d)\n\n", len(held))
-	s.WriteString("_An interrupted delivery may or may not have sent these; they are not sent again. Settle them with `quartermaster outbox held`._\n\n")
-	for _, c := range held {
-		fmt.Fprintf(s, "- %s\n", c)
-	}
-}
-
-func writeDigestPreSurfaceResolved(s *strings.Builder, notes []PreSurfaceNote) {
-	if len(notes) == 0 {
-		return
-	}
-	fmt.Fprintf(s, "\n## Cleared on live re-check (%d)\n\n", len(notes))
-	for _, n := range notes {
-		label := n.Task
-		if label == "" {
-			label = n.ItemID
-		}
-		fmt.Fprintf(s, "- **%s**: cleared before surfacing — %s\n", label, n.Evidence)
-	}
-}
-
-func writeDigestNeedsYou(s *strings.Builder, d Digest, writeItem func(DigestItem)) bool {
-	active, parked, snoozed, dormant := d.needsYouSplit()
-	prominent, repeating := splitNeedsYouByOutbox(active)
-	if len(parked) == 0 && len(repeating) == 0 {
-		return false
-	}
-	if len(parked) > 0 {
-		fmt.Fprintf(s, "\n## Needs you — Active (%d)\n\n", len(active))
-	} else {
-		fmt.Fprintf(s, "\n## %s (%d)\n\n", SecNeedsYou, len(active))
-	}
-	if len(prominent) == 0 && len(repeating) == 0 {
-		s.WriteString("_None._\n")
-	}
-	for _, it := range prominent {
-		writeItem(it)
-	}
-	if len(repeating) > 0 {
-		if len(prominent) > 0 {
-			s.WriteString("\n")
-		}
-		fmt.Fprintf(s, "### Still waiting (%d)\n\n", len(repeating))
-		for _, it := range repeating {
-			wait := it.StillWaiting
-			if wait == "" {
-				wait = fmt.Sprintf("still waiting, day %d", max(1, it.DayCount))
-			}
-			fmt.Fprintf(s, "- **%s** P%d %s · %s\n", it.Task.ID, it.Task.Priority, shortTitle(it.Task.Title, 90), wait)
-		}
-	}
-	if len(parked) > 0 {
-		fmt.Fprintf(s, "\n### Parked / Dormant (%s)\n\n", formatParkedBreakdown(snoozed, dormant))
-		for _, it := range parked {
-			writeItem(it)
-		}
-	}
-	return true
-}
-
 // renderDigestJSON encodes the digest sections as JSON, keyed by section name.
 func renderDigestJSON(d Digest) ([]byte, error) {
 	encodeItems := func(src []DigestItem) []digestItemJSON {
@@ -1169,7 +1109,7 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 		return encodeItems(d.Sections[sec])
 	}
 	activeNeeds, parkedNeeds, _, _ := d.needsYouSplit()
-	changes := d.Changes
+	changes := d.Changes()
 	if changes == nil {
 		changes = []string{}
 	}
@@ -1217,65 +1157,6 @@ func renderDigestJSON(d Digest) ([]byte, error) {
 		return nil, err
 	}
 	return append(b, '\n'), nil
-}
-
-// summary is the notification: the counts as its title, then what changed
-// and the top of active needs-you (with a summary count for parked items).
-// top caps both lists.
-func (d Digest) summary(top int) (string, string) {
-	title := "Tasks: " + d.headline()
-	body := []string{d.quiet()}
-	for i, c := range d.Changes {
-		if i == top {
-			body = append(body, fmt.Sprintf("…and %d more changes", len(d.Changes)-top))
-			break
-		}
-		body = append(body, c)
-	}
-	if len(d.HeldChanges) > 0 {
-		body = append(body, fmt.Sprintf("(%d change(s) from an interrupted delivery held unconfirmed: quartermaster outbox held)", len(d.HeldChanges)))
-	}
-	needs, parked, _, _ := d.needsYouSplit()
-	prominent, repeating := splitNeedsYouByOutbox(needs)
-	if len(prominent) > 0 {
-		body = append(body, "", "Needs you:")
-		for i, it := range prominent {
-			if i == top {
-				body = append(body, fmt.Sprintf("…and %d more", len(prominent)-top))
-				break
-			}
-			line := fmt.Sprintf("%s P%d %s", it.Task.ID, it.Task.Priority, shortTitle(it.Task.Title, 70))
-			if it.Stale {
-				line += " (stale " + ago(it.Task.UpdatedAt, d.At) + ")"
-			}
-			body = append(body, line)
-		}
-	}
-	if len(repeating) > 0 {
-		body = append(body, "", "Still waiting:")
-		for i, it := range repeating {
-			if i == top {
-				body = append(body, fmt.Sprintf("…and %d more", len(repeating)-top))
-				break
-			}
-			wait := it.StillWaiting
-			if wait == "" {
-				wait = fmt.Sprintf("still waiting, day %d", max(1, it.DayCount))
-			}
-			body = append(body, fmt.Sprintf("%s P%d %s (%s)", it.Task.ID, it.Task.Priority, shortTitle(it.Task.Title, 70), wait))
-		}
-	}
-	if len(parked) > 0 {
-		body = append(body, fmt.Sprintf("(%d parked / dormant)", len(parked)))
-	}
-	return title, strings.Join(body, "\n")
-}
-
-// worthNotifying is whether a digest should interrupt: something changed or
-// an active (non-parked) thread is waiting on the user.
-func (d Digest) worthNotifying() bool {
-	active, _, _, _ := d.needsYouSplit()
-	return len(d.Changes) > 0 || len(active) > 0
 }
 
 // DigestPRs looks up each PR's state, review decision and check rollup, keyed

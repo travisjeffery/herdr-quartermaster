@@ -503,16 +503,16 @@ func TestDigestMentionsLayer2RetirementsOnce(t *testing.T) {
 	}}
 	d, _ := buildDigestFor(in, prev, Config{}, t0)
 	var lines []string
-	for _, c := range d.Changes {
+	for _, c := range d.Changes() {
 		if strings.HasPrefix(c, "retired: ") {
 			lines = append(lines, c)
 		}
 	}
 	if len(lines) != 1 || lines[0] != "retired: quartermaster-exec's question [bbbbbbbb] \"new\", without an answer, by ticker: "+layer2OrphanReason {
-		t.Fatalf("retired lines = %q in %q", lines, d.Changes)
+		t.Fatalf("retired lines = %q in %q", lines, d.Changes())
 	}
-	if d, _ := buildDigestFor(in, digestState{}, Config{}, t0); len(d.Changes) != 0 {
-		t.Errorf("a first digest reported changes: %q", d.Changes)
+	if d, _ := buildDigestFor(in, digestState{}, Config{}, t0); len(d.Changes()) != 0 {
+		t.Errorf("a first digest reported changes: %q", d.Changes())
 	}
 
 	var since time.Time
