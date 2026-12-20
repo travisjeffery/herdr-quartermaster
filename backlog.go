@@ -835,6 +835,11 @@ func backlogExpire(env BacklogEnv, v backlogView, st *BacklogState, d *BacklogDe
 			d.Outcome, d.Reason, d.ExpiresAt = backlogKept, "touched during the pass", nil
 			return
 		}
+		if env.snoozes != nil {
+			// Snoozes are stored separately without bumping updated_at, so
+			// re-read them alongside the task before closing.
+			v.snoozes = env.snoozes()
+		}
 		if why := v.keep(fresh); why != "" {
 			delete(st.Notices, d.Task)
 			d.Outcome, d.Reason, d.ExpiresAt = backlogKept, why, nil

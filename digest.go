@@ -579,12 +579,8 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 		})
 	}
 	sort.SliceStable(d.Expiring, func(i, j int) bool { return d.Expiring[i].ExpiresAt.Before(d.Expiring[j].ExpiresAt) })
-	for _, b := range in.closed {
-		if isExpiredClose(b) {
-			d.Expired = append(d.Expired, b)
-		}
-	}
-	d.ChangeItems = digestChangeItems(prev, next, byID, prOwner, in.closed)
+	d.Expired = expiredForDigest(in, prev, now, byID)
+	d.ChangeItems = digestChangeItemsWithExpired(prev, next, byID, prOwner, in.closed, d.Expired)
 	if line := noticeChangeLine(prev, d.Expiring); line != "" {
 		d.ChangeItems = append(d.ChangeItems, digestChange{Kind: "on_notice", Line: line, Text: strings.TrimPrefix(line, "on notice: ")})
 	}
@@ -731,6 +727,10 @@ func routineAutoStep(note, text string) bool {
 }
 
 func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map[string]string, closed []Task) []digestChange {
+	return digestChangeItemsWithExpired(prev, next, byID, prOwner, closed, nil)
+}
+
+func digestChangeItemsWithExpired(prev, next digestState, byID map[string]Task, prOwner map[string]string, closed, expired []Task) []digestChange {
 	if prev.At.IsZero() {
 		return nil
 	}
@@ -801,11 +801,11 @@ func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map
 		}
 	}
 	sort.SliceStable(closed, func(i, j int) bool { return closed[i].ClosedAt.Before(closed[j].ClosedAt) })
-	var expired []Task
+	var expiredFromClosed []Task
 	for _, b := range closed {
 		if isExpiredClose(b) {
 			// Expiries are one line, however many there are.
-			expired = append(expired, b)
+			expiredFromClosed = append(expiredFromClosed, b)
 			continue
 		}
 		text := fmt.Sprintf("%s %s", b.ID, shortTitle(b.Title, 60))
@@ -816,10 +816,79 @@ func digestChangeItems(prev, next digestState, byID map[string]Task, prOwner map
 		out[len(out)-1].Title = b.Title
 		out[len(out)-1].Detail = oneLine(b.CloseReason)
 	}
+	if expired == nil {
+		expired = expiredFromClosed
+	} else {
+		expired = slices.Clone(expired)
+		sort.SliceStable(expired, func(i, j int) bool { return expired[i].ClosedAt.Before(expired[j].ClosedAt) })
+	}
 	if len(expired) > 0 {
 		add("expired", "", "expired", expiredChangeText(expired))
 	}
 	return out
+}
+
+// expiredForDigest returns every task that expired since prev.At, including
+// tasks that were reopened before the digest ran (recorded in the backlog
+// journal).
+func expiredForDigest(in digestInputs, prev digestState, now time.Time, byID map[string]Task) []Task {
+	var out []Task
+	seen := map[string]bool{}
+	closedByID := map[string]Task{}
+	for _, b := range in.closed {
+		closedByID[b.ID] = b
+		if isExpiredClose(b) {
+			out = append(out, b)
+			seen[b.ID] = true
+		}
+	}
+	if !prev.At.IsZero() {
+		for _, r := range journalBetween(in.journal, prev.At, now) {
+			if r.Kind != journalBacklog || r.Action != backlogExpired || r.Task == "" || seen[r.Task] {
+				continue
+			}
+			seen[r.Task] = true
+			b, ok := byID[r.Task]
+			if !ok {
+				b, ok = closedByID[r.Task]
+			}
+			if !ok {
+				b = Task{ID: r.Task, Title: journalExpiredTitle(r.Text)}
+			}
+			b.ClosedAt = r.At
+			if reason := expiredCloseReasonFromNotes(b.Notes); reason != "" {
+				b.CloseReason = reason
+			} else {
+				b.CloseReason = backlogExpiredPrefix + strings.TrimSpace(r.Text)
+			}
+			out = append(out, b)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ClosedAt.Before(out[j].ClosedAt) })
+	return out
+}
+
+func expiredCloseReasonFromNotes(notes string) string {
+	lines := strings.Split(notes, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if after, ok := strings.CutPrefix(line, "Closed: "); ok {
+			after = strings.TrimSpace(after)
+			if strings.HasPrefix(after, backlogExpiredPrefix) {
+				return after
+			}
+		}
+	}
+	return ""
+}
+
+func journalExpiredTitle(text string) string {
+	start := strings.Index(text, "(")
+	end := strings.Index(text, "): ")
+	if start >= 0 && end > start {
+		return text[start+1 : end]
+	}
+	return ""
 }
 
 // expiredChangeText is the one line that stands for every task that expired
