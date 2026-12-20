@@ -1478,6 +1478,22 @@ type ReviewConfig struct {
 	// automatically invoke `review request --spawn` on a new clean head commit
 	// (default true when unset).
 	AutoTrigger *bool `toml:"auto_trigger"`
+	// ReviewerMode selects who reviews a round after the first: "persistent"
+	// (the default) reuses the linked reviewer task, "fresh" spawns a new
+	// reviewer for every round and hands it a prompt without the prior
+	// findings, and "experiment" assigns each task to one arm or the other by
+	// a hash of its id so both run against the same week's work. Verdicts stay
+	// pinned to exact heads under all three. See docs/reviewer-experiment.md.
+	ReviewerMode string `toml:"reviewer_mode"`
+	// FreshReviewerUntil ends a fresh or experiment window on its own, as a
+	// YYYY-MM-DD date (the end of that day, local) or an RFC 3339 time. Rounds
+	// after it are persistent again and the journal says why, so an experiment
+	// nobody remembers to stop still stops.
+	FreshReviewerUntil string `toml:"fresh_reviewer_until"`
+	// FreshReviewerMaxPerLoop caps the reviewers one loop can spawn before it
+	// reuses the last one (default 6). A loop that keeps failing review
+	// shouldn't keep buying reviewers.
+	FreshReviewerMaxPerLoop int `toml:"fresh_reviewer_max_per_loop"`
 }
 
 func (c ReviewConfig) effectiveMaxRounds() int {
@@ -1587,6 +1603,17 @@ func (c Config) validateReview() error {
 		if err := validateReviewPathGlob(raw); err != nil {
 			return err
 		}
+	}
+	switch strings.ToLower(strings.TrimSpace(r.ReviewerMode)) {
+	case "", reviewerModePersistent, reviewerModeFresh, reviewerModeExperiment:
+	default:
+		return fmt.Errorf("[review] reviewer_mode %q (want persistent, fresh or experiment)", r.ReviewerMode)
+	}
+	if _, err := parseFreshReviewerUntil(r.FreshReviewerUntil, time.Local); err != nil {
+		return err
+	}
+	if r.FreshReviewerMaxPerLoop < 0 {
+		return fmt.Errorf("[review] fresh_reviewer_max_per_loop %d is negative", r.FreshReviewerMaxPerLoop)
 	}
 	return nil
 }

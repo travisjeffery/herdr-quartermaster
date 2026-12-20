@@ -748,6 +748,8 @@ type reviewLoopEnv struct {
 	enforce          func(b Task, action, by string) (string, error)
 	event            func(Event) error
 	journal          func(journalRecord) error
+	readJournal      func(time.Time) ([]journalRecord, error)
+	tokenSessions    func(time.Time) tokenSessionRecords
 	now              func() time.Time
 }
 
@@ -788,9 +790,16 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 			}
 			return cfg.enforce(b, action, by)
 		},
-		event:   writeEvent,
-		journal: appendJournal,
-		now:     time.Now,
+		event:       writeEvent,
+		journal:     appendJournal,
+		readJournal: readJournal,
+		tokenSessions: func(from time.Time) tokenSessionRecords {
+			if !cfg.Desk.metricsSessions() {
+				return tokenSessionRecords{}
+			}
+			return readTokenSessions(cfg, from)
+		},
+		now: time.Now,
 	}
 }
 
@@ -1019,8 +1028,12 @@ type ReviewRequestResult struct {
 	ReviewerRole         string          `json:"reviewer_role,omitempty"`
 	MatchedSecurityPaths []string        `json:"matched_security_paths,omitempty"`
 	ReviewerAction       string          `json:"reviewer_action,omitempty"`
-	Prompt               string          `json:"prompt,omitempty"`
-	Message              string          `json:"message"`
+	// ReviewerMode is the arm this round ran in, and ReviewerModeReason says
+	// why it wasn't the assigned one when it wasn't.
+	ReviewerMode       string `json:"reviewer_mode,omitempty"`
+	ReviewerModeReason string `json:"reviewer_mode_reason,omitempty"`
+	Prompt             string `json:"prompt,omitempty"`
+	Message            string `json:"message"`
 }
 
 // requestReview starts (or idempotently deduplicates) one bounded skeptical
@@ -1206,8 +1219,14 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 	}
 
 	explicitReviewer := strings.TrimSpace(opts.ReviewerTask)
+	// The arm decides whether the linked reviewer is even a candidate. A
+	// fresh round ignores it rather than closing it: the loop still owns it,
+	// the can_merge cleanup still reaches it through SpawnedReviewers, and
+	// stopping a session mid-experiment would be a second change hiding
+	// inside the first.
+	assignment := assignReviewer(cfg, id, now, len(st.SpawnedReviewers), opts.SpawnReviewer, explicitReviewer != "")
 	revTask := explicitReviewer
-	if revTask == "" {
+	if revTask == "" && !assignment.fresh() {
 		revTask = st.ReviewerTask
 	}
 	// If the previously linked reviewer task was closed, allow spawning a fresh one.
@@ -1228,7 +1247,7 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		}
 	}
 
-	prompt := buildReviewPassPrompt(b, st, nextRound, info, selectedRole, matchedSec)
+	prompt, priorFindings := buildReviewPassPrompt(b, st, nextRound, info, selectedRole, matchedSec, assignment.fresh())
 
 	var (
 		spawnedTask      string
@@ -1395,6 +1414,27 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 				Text:   noteText,
 			})
 		}
+		// The structured record the experiment report reads. It goes in for
+		// every mode, including the default, so switching the experiment on
+		// later doesn't leave the persistent arm with nothing to compare.
+		_ = env.journal(reviewJournal(id, "round_request", reviewRoundRecord{
+			Round:         nextRound,
+			HeadSHA:       info.HeadSHA,
+			Configured:    assignment.Configured,
+			Assigned:      assignment.Assigned,
+			Mode:          assignment.Mode,
+			Reason:        assignment.Reason,
+			Reviewer:      revTask,
+			Role:          selectedRole,
+			Spawned:       spawnedTask != "",
+			SpawnedInLoop: len(st.SpawnedReviewers),
+			PromptBytes:   len(prompt),
+			PriorFindings: priorFindings,
+			SecurityPaths: len(matchedSec),
+			MaxRounds:     st.MaxRounds,
+			PR:            info.PRURL != "",
+			RequestedBy:   by,
+		}, now, true))
 	}
 
 	msg := fmt.Sprintf("started review round %s for %s at %s", roundStr, id, short(info.HeadSHA))
@@ -1410,6 +1450,8 @@ func requestReview(cfg Config, env reviewLoopEnv, id string, opts ReviewRequestO
 		ReviewerRole:         selectedRole,
 		MatchedSecurityPaths: matchedSec,
 		ReviewerAction:       reviewerAction,
+		ReviewerMode:         assignment.Mode,
+		ReviewerModeReason:   assignment.Reason,
 		Prompt:               prompt,
 		Message:              msg,
 	}, nil
@@ -1583,6 +1625,27 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 			Pass:   verdict == reviewVerdictCanMerge,
 			Text:   fmt.Sprintf("round %s head=%s: %s", roundStr, short(headSHA), shortTitle(summary, 140)),
 		})
+		var files []string
+		for _, f := range findings {
+			if f.File != "" && !slices.Contains(files, f.File) {
+				files = append(files, f.File)
+			}
+		}
+		seconds := int64(0)
+		if !r.RequestedAt.IsZero() && now.After(r.RequestedAt) {
+			seconds = int64(now.Sub(r.RequestedAt).Seconds())
+		}
+		_ = env.journal(reviewJournal(id, "round_verdict", reviewVerdictRecord{
+			Round:    r.Round,
+			HeadSHA:  headSHA,
+			Verdict:  verdict,
+			Findings: len(findings),
+			Files:    files,
+			Later:    len(later),
+			Reviewer: r.Reviewer,
+			Seconds:  seconds,
+			By:       by,
+		}, now, verdict == reviewVerdictCanMerge))
 	}
 
 	res := ReviewVerdictResult{Verdict: verdict}
@@ -1885,7 +1948,11 @@ func buildReviewerTaskDescription(impl Task, info reviewHeadInfo, round, maxRoun
 	return s.String()
 }
 
-func buildReviewPassPrompt(impl Task, st ReviewLoopState, round int, info reviewHeadInfo, selectedRole string, matchedSec []string) string {
+// buildReviewPassPrompt is the reviewer's brief for one round, with how many
+// prior findings it carried. A fresh reviewer carries none of them and is
+// told why: re-verifying someone else's list is a different job from
+// reviewing the diff, and the experiment is about the second one.
+func buildReviewPassPrompt(impl Task, st ReviewLoopState, round int, info reviewHeadInfo, selectedRole string, matchedSec []string, fresh bool) (string, int) {
 	var s strings.Builder
 	fmt.Fprintf(&s, "%s Skeptical review round %s for implementer task %s: %s\n\n", reviewHeaderPrefix, formatReviewRound(round, st.MaxRounds), impl.ID, impl.Title)
 	fmt.Fprintf(&s, "- Head SHA: `%s`\n", info.HeadSHA)
@@ -1910,9 +1977,13 @@ func buildReviewPassPrompt(impl Task, st ReviewLoopState, round int, info review
 	if desc := strings.TrimSpace(impl.Description); desc != "" {
 		fmt.Fprintf(&s, "\nTarget task description & acceptance criteria:\n%s\n", desc)
 	}
-	if len(st.Rounds) > 0 {
+	prior := 0
+	if fresh && round > 1 {
+		s.WriteString("\nYou haven't seen this diff before, and that's deliberate: an earlier round reviewed an earlier head, and this round wants your own reading rather than a check of theirs. Don't go looking for the prior round's findings in the task's notes or the review status before you record your verdict. If a defect is still there, finding it yourself is the point; if the earlier reviewer misread something, not inheriting the misreading is the point too.\n")
+	} else if len(st.Rounds) > 0 {
 		prev := st.Rounds[len(st.Rounds)-1]
 		if len(prev.Findings) > 0 {
+			prior = len(prev.Findings)
 			fmt.Fprintf(&s, "\nPrior round %s (%s) blocking findings to re-verify:\n", formatReviewRound(prev.Round, st.MaxRounds), short(prev.HeadSHA))
 			for i, f := range prev.Findings {
 				fmt.Fprintf(&s, "%d. %s\n", i+1, f.String())
@@ -1921,7 +1992,7 @@ func buildReviewPassPrompt(impl Task, st ReviewLoopState, round int, info review
 	}
 	fmt.Fprintf(&s, "\nInspect the exact commit `%s` (full diff, tests/checks, and acceptance criteria) and record your structured verdict:\n", info.HeadSHA)
 	fmt.Fprintf(&s, "  quartermaster review verdict %s --head %s --verdict can_merge|cannot_merge --summary \"<concise verdict>\" [--finding \"file:line: concrete defect — consequence\"] [--later \"<non-blocking item>\"]\n", impl.ID, info.HeadSHA)
-	return s.String()
+	return s.String(), prior
 }
 
 func buildReviewFeedbackPrompt(impl Task, r ReviewRound, maxRounds int) string {
@@ -1943,6 +2014,7 @@ func buildReviewFeedbackPrompt(impl Task, r ReviewRound, maxRounds int) string {
 		s.WriteString(" (final round before needs_me escalation)")
 	}
 	s.WriteString(".")
+	fmt.Fprintf(&s, "\n\nOnce you know, say which findings were real: `quartermaster review outcome %s --round %d --real 1,2 --partial 3 --not-real 4` (numbers as listed above, any subset). A finding you fixed is real, one that pointed at the right place for the wrong reason is partial, and one the code already handled is not real. Grading your own review is imperfect and a coordinator can correct it, but nobody grading it leaves the reviewer experiment counting findings without knowing what they were worth.", impl.ID, r.Round)
 	return s.String()
 }
 
@@ -2324,7 +2396,9 @@ func (s *stringListFlag) Set(v string) error {
 const reviewUsage = `usage:
   quartermaster review request <task> [--head <40-sha>] [--pr <url>] [--reviewer <rev-task>] [--spawn] [--agent K] [--max-rounds N] [--reset] [--by WHO] [--json]
   quartermaster review verdict <task> (--file <json|-> | --verdict can_merge|cannot_merge --head <40-sha> --summary "..." [--finding "file:line: defect — consequence"]... [--later "..."]...) [--by WHO] [--no-route] [--json]
-  quartermaster review status [<task>] [--json]`
+  quartermaster review status [<task>] [--json]
+  quartermaster review outcome <task> --round N [--real 1,2] [--partial 3] [--not-real 4] [--by WHO] [--note "..."]
+  quartermaster review experiment [--since 7d] [--json]`
 
 func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, out io.Writer) error {
 	if len(args) == 0 {
@@ -2511,9 +2585,131 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		}
 		return tw.Flush()
 
+	case "outcome":
+		fs := flag.NewFlagSet("review outcome", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		round := fs.Int("round", 0, "round whose findings these are")
+		real := fs.String("real", "", "finding numbers that turned out real, comma-separated")
+		partial := fs.String("partial", "", "finding numbers that pointed at the right place for the wrong reason")
+		notReal := fs.String("not-real", "", "finding numbers the code already handled")
+		by := fs.String("by", "implementer", "who graded them")
+		note := fs.String("note", "", "why, in a line")
+		pos, err := interspersed(fs, rest)
+		if err != nil {
+			return fmt.Errorf("%v\n%s", err, reviewUsage)
+		}
+		if len(pos) != 1 || *round < 1 {
+			return errors.New(reviewUsage)
+		}
+		msg, err := recordFindingOutcomes(env, pos[0], *round, map[string]string{
+			findingReal: *real, findingPartial: *partial, findingNotReal: *notReal,
+		}, *by, *note)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, msg)
+		return nil
+
+	case "experiment":
+		fs := flag.NewFlagSet("review experiment", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		sinceArg := fs.String("since", "7d", "window: Nh, Nd or YYYY-MM-DD")
+		asJSON := fs.Bool("json", false, "emit JSON output")
+		pos, err := interspersed(fs, rest)
+		if err != nil || len(pos) != 0 {
+			return errors.New(reviewUsage)
+		}
+		if env.readJournal == nil {
+			return errors.New("review experiment: no journal is wired in this environment")
+		}
+		now := env.clock()
+		since, err := parseSince(*sinceArg, now)
+		if err != nil {
+			return err
+		}
+		recs, err := env.readJournal(since)
+		if err != nil {
+			return err
+		}
+		var sessions tokenSessionRecords
+		if env.tokenSessions != nil && slices.ContainsFunc(recs, func(r journalRecord) bool {
+			return r.Kind == journalReview && r.Action == "round_request"
+		}) {
+			sessions = env.tokenSessions(since)
+		}
+		rep := summarizeReviewExperiment(recs, since, sessions)
+		if *asJSON {
+			return writePrettyJSON(out, rep)
+		}
+		var b strings.Builder
+		renderReviewExperiment(&b, rep)
+		_, err = io.WriteString(out, b.String())
+		return err
+
 	default:
 		return fmt.Errorf("unknown review command %q\n%s", sub, reviewUsage)
 	}
+}
+
+// recordFindingOutcomes journals which of a round's findings turned out real.
+// It validates against the loop's own state, so a mistyped round or finding
+// number fails here instead of quietly skewing the experiment, and a later
+// record for the same finding wins in the report.
+func recordFindingOutcomes(env reviewLoopEnv, id string, round int, graded map[string]string, by, note string) (string, error) {
+	if env.journal == nil {
+		return "", fmt.Errorf("%w: no journal is wired in this environment", errReviewLoop)
+	}
+	st, ok, err := loadReviewLoop(id)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("%w: %s has no review loop recorded", errReviewLoop, id)
+	}
+	var target *ReviewRound
+	for i := range st.Rounds {
+		if st.Rounds[i].Round == round {
+			target = &st.Rounds[i]
+		}
+	}
+	if target == nil {
+		return "", fmt.Errorf("%w: %s has no round %d", errReviewLoop, id, round)
+	}
+	if len(target.Findings) == 0 {
+		return "", fmt.Errorf("%w: %s round %d recorded no blocking findings to grade", errReviewLoop, id, round)
+	}
+	seen := map[int]string{}
+	var records []reviewOutcomeRecord
+	for _, outcome := range []string{findingReal, findingPartial, findingNotReal} {
+		for _, raw := range strings.Split(graded[outcome], ",") {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > len(target.Findings) {
+				return "", fmt.Errorf("%w: finding %q isn't one of round %d's %d findings", errReviewLoop, raw, round, len(target.Findings))
+			}
+			if prev, dup := seen[n]; dup {
+				return "", fmt.Errorf("%w: finding %d is graded both %s and %s", errReviewLoop, n, prev, outcome)
+			}
+			seen[n] = outcome
+			records = append(records, reviewOutcomeRecord{
+				Round: round, HeadSHA: target.HeadSHA, Finding: n, Outcome: outcome,
+				By: strings.TrimSpace(by), Note: strings.TrimSpace(note),
+			})
+		}
+	}
+	if len(records) == 0 {
+		return "", fmt.Errorf("%w: grade at least one finding with --real, --partial or --not-real", errReviewLoop)
+	}
+	now := env.clock()
+	for _, rec := range records {
+		if err := env.journal(reviewJournal(id, "finding_outcome", rec, now, true)); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("recorded %d finding outcome(s) for %s round %d at %s", len(records), id, round, short(target.HeadSHA)), nil
 }
 
 func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
