@@ -244,13 +244,13 @@ type deskHistoryEntry struct {
 
 // buildDeskHistory renders the redacted notes, never the stored ones, so the
 // plain view can't show something the raw view was careful to hide.
-func buildDeskHistory(notes []deskTaskNote, now time.Time) []deskHistoryEntry {
+func buildDeskHistory(notes []deskTaskNote, now time.Time, closed bool) []deskHistoryEntry {
 	sources := make([]noteSource, 0, len(notes))
 	for _, n := range notes {
 		sources = append(sources, noteSource{Body: n.Body, At: n.CreatedAt, Actor: n.Actor})
 	}
 	var out []deskHistoryEntry
-	for _, e := range foldRoutine(plainHistory(sources)) {
+	for _, e := range foldRoutine(plainHistoryIn(sources, closed)) {
 		out = append(out, deskHistoryEntry{Kind: e.Kind, Text: e.Text, Detail: e.Detail,
 			Link: e.Link, When: humanTime(e.At, now), At: e.At, Routine: e.Routine})
 	}
@@ -1198,7 +1198,7 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		Delegations:  taskDlgs,
 		Milestones:   milestones,
 		Notes:        notes,
-		History:      buildDeskHistory(notes, now),
+		History:      buildDeskHistory(notes, now, b.Status == StatusClosed),
 		KnownTaskIDs: knownIDs,
 		CanClose:     b.Status != StatusClosed && b.ID != layer2Target && isValidDeskMutationTaskID(b.ID),
 		CanAddNote:   b.ID != layer2Target && isValidDeskTaskID(b.ID),
@@ -2044,7 +2044,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
           {{end}}
         </div>
         {{if gt (len .Notes) 0}}
-        <details class="task-raw-notes">
+        <details class="task-raw-notes" id="task-raw-notes">
           <summary>Raw notes (<span id="task-notes-count">{{len .Notes}}</span>) — the markers and hashes agents read</summary>
           {{range .Notes}}
           <article class="task-note-card" data-note-seq="{{.Seq}}">

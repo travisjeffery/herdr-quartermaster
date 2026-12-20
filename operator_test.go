@@ -446,7 +446,7 @@ func TestDetailOperatorNoteParsing(t *testing.T) {
 		"ALICE DECISION: uppercase configured operator decision",
 		"random DECISION without operator prefix",
 	}
-	got := extractDoneHighlights(boardRow{}, earlier)
+	got := extractDoneHighlights(boardRow{}, plainHistoryText(strings.Join(earlier, "\n")))
 	for _, want := range []string{
 		"You decided: legacy decision kept",
 		"You decided: default operator decision",

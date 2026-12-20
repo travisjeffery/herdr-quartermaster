@@ -252,3 +252,70 @@ func TestFormatTaskPlain(t *testing.T) {
 		}
 	}
 }
+
+func TestPlainHistoryReviewFindings(t *testing.T) {
+	// A pull request link is the matched URL, not the first token.
+	pr := plainHistoryText("PR: draft https://github.com/example/widgets/pull/12 for review")
+	if pr[0].Link != "https://github.com/example/widgets/pull/12" || !strings.Contains(pr[0].Detail, "draft") {
+		t.Errorf("pr link = %+v", pr[0])
+	}
+	// A closed task isn't waiting on anybody, however it was closed.
+	for _, notes := range []string{
+		"QUESTION: Ship it?\nClosed: no longer needed",
+		"RUN: make deploy\nClosed: dropped",
+	} {
+		for _, e := range plainHistoryText(notes) {
+			if strings.HasPrefix(e.Text, "Needs you") {
+				t.Errorf("closed by note still needs you: %q", e.Text)
+			}
+		}
+	}
+	for _, e := range plainHistoryTextClosed("QUESTION: Ship it?", true) {
+		if strings.HasPrefix(e.Text, "Needs you") {
+			t.Errorf("closed task still needs you: %q", e.Text)
+		}
+	}
+	// A scoped command report leaves its sibling question waiting.
+	scoped := plainHistoryText(strings.Join([]string{
+		"QUESTION: Ship it?", "OPTIONS:", "1. Yes", "2. No",
+		"RUN: make check",
+		"RAN: make check → done [pending question; notes 5]",
+	}, "\n"))
+	found := false
+	for _, e := range scoped {
+		if strings.HasPrefix(e.Text, "Needs you: Ship it?") {
+			found = true
+		}
+		if strings.Contains(e.Text, "Needs you to run") {
+			t.Errorf("reported command still pending: %q", e.Text)
+		}
+	}
+	if !found {
+		t.Errorf("sibling question lost: %+v", scoped)
+	}
+	// A label containing "to" survives, because the answer resolves
+	// against the question's own options.
+	answered := plainHistoryText(strings.Join([]string{
+		"QUESTION: What next?", "OPTIONS:", "1. Deploy to staging", "2. Deploy to production",
+		"NEEDS_ME ANSWERED: 1 Deploy to staging to What next? [abc123def456] by human via desk",
+	}, "\n"))
+	if answered[1].Text != "Answered: option 1, Deploy to staging" {
+		t.Errorf("answer label = %q", answered[1].Text)
+	}
+	// A stored note that starts with a list marker is its own step.
+	now := time.Now()
+	separate := plainHistory([]noteSource{
+		{Body: "AUTO: [worker L5 C2] refreshed the lease", At: now},
+		{Body: "- the vendor replied at last", At: now.Add(time.Hour)},
+	})
+	if len(separate) != 2 || separate[1].Routine {
+		t.Errorf("list-shaped note swallowed: %+v", separate)
+	}
+	// Desk snippets redact before they render.
+	snips := buildRecentNoteSnippets("AUTO: [worker L5 C9] fetched https://user:hunter2secret@example.com/x and it worked", 3)
+	for _, s := range snips {
+		if strings.Contains(s, "hunter2secret") {
+			t.Errorf("credential survived into a snippet: %q", s)
+		}
+	}
+}

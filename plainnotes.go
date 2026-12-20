@@ -52,6 +52,7 @@ type plainNote struct {
 	// Count is set on a folded run of routine steps (foldRoutine), whose
 	// Detail lists them.
 	Count int
+	src   int
 }
 
 // plainHistoryText is a task's joined notes as plain history, oldest first.
@@ -59,51 +60,81 @@ func plainHistoryText(notes string) []plainNote {
 	return plainHistory([]noteSource{{Body: notes}})
 }
 
+// plainHistoryTextClosed is plainHistoryText for a task whose status is
+// known: a closed task isn't waiting on anybody, whatever its notes say.
+func plainHistoryTextClosed(notes string, closed bool) []plainNote {
+	return plainHistoryIn([]noteSource{{Body: notes}}, closed)
+}
+
 type noteLine struct {
 	text  string
 	at    time.Time
 	actor string
+	// src is which stored note the line came from, so a note that happens
+	// to start with a list marker isn't filed under the note before it.
+	src int
 }
 
 // plainHistory renders notes oldest first. A question block becomes one
 // entry with its options in the detail, an answer loses the hash it answered
 // against, and a numbered list of findings stays attached to the verdict it
 // belongs to rather than becoming entries of its own.
-func plainHistory(sources []noteSource) []plainNote {
+func plainHistory(sources []noteSource) []plainNote { return plainHistoryIn(sources, false) }
+
+func plainHistoryIn(sources []noteSource, closed bool) []plainNote {
 	var lines []noteLine
-	for _, s := range sources {
+	for src, s := range sources {
 		for _, l := range strings.Split(s.Body, "\n") {
 			if l = strings.TrimSpace(l); l != "" {
-				lines = append(lines, noteLine{text: l, at: s.At, actor: s.Actor})
+				lines = append(lines, noteLine{text: l, at: s.At, actor: s.Actor, src: src})
 			}
 		}
 	}
-	open := openAsks(lines)
+	open := openAsks(lines, closed)
 	var out []plainNote
+	var options map[string]string
 	for i := 0; i < len(lines); {
 		l := lines[i]
-		// A list under the entry before it: review findings, blocked
-		// criteria, the steps of a plan a note spelled out.
-		if len(out) > 0 && isListLine(l.text) && out[len(out)-1].Kind != "question" {
+		// A list under the entry before it, within the same stored note:
+		// review findings, blocked criteria, the steps of a plan.
+		if len(out) > 0 && isListLine(l.text) && out[len(out)-1].Kind != "question" && out[len(out)-1].src == l.src {
 			e := &out[len(out)-1]
 			e.Detail = joinDetail(e.Detail, l.text)
 			i++
 			continue
 		}
 		if e, n, ok := plainQuestion(lines, i, open[i]); ok {
+			e.src = l.src
+			options = plainQuestionOptions(e.Detail)
 			out = append(out, e)
 			i += n
 			continue
 		}
 		if e, n, ok := plainCommand(lines, i, open[i]); ok {
+			e.src = l.src
 			out = append(out, e)
 			i += n
 			continue
 		}
-		if e, ok := plainLine(l); ok {
+		if e, ok := plainLine(l, options); ok {
+			e.src = l.src
 			out = append(out, e)
 		}
 		i++
+	}
+	return out
+}
+
+// questionOptions reads the options back out of a question's detail, so an
+// answer can name the choice the operator actually picked. The stored answer
+// joins the label to the question with a bare " to ", which a label like
+// "Deploy to staging" makes ambiguous on its own.
+func plainQuestionOptions(detail string) map[string]string {
+	out := map[string]string{}
+	for _, l := range strings.Split(detail, "\n") {
+		if m := questionOptionRe.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
+			out[m[1]] = strings.TrimSpace(m[2])
+		}
 	}
 	return out
 }
@@ -138,23 +169,35 @@ func joinDetail(parts ...string) string {
 // last of each with no answer after it. Everything earlier reads as history
 // ("Asked:"), so a task with three settled decisions doesn't claim to need
 // the operator three times.
-func openAsks(lines []noteLine) map[int]bool {
-	lastAnswer := -1
+func openAsks(lines []noteLine, closed bool) map[int]bool {
+	if closed {
+		return nil
+	}
+	// A command report can settle only the command: a board RAN: receipt
+	// carrying the pending-question tag deliberately leaves its sibling
+	// question waiting (boardQuestionNotes), so the two boundaries are
+	// tracked separately.
+	lastQuestionAnswer, lastCommandAnswer := -1, -1
 	for i, l := range lines {
-		if isAnswerBoundaryLine(l.text) || answeredRe.MatchString(l.text) || strings.HasPrefix(l.text, "CLOSED [") {
-			lastAnswer = i
+		switch {
+		case strings.HasPrefix(l.text, "RAN:") && strings.Contains(l.text, boardQuestionTag):
+			lastCommandAnswer = i
+		case isAnswerBoundaryLine(l.text) || answeredRe.MatchString(l.text) ||
+			strings.HasPrefix(l.text, "CLOSED [") || strings.HasPrefix(l.text, "Closed: "):
+			lastQuestionAnswer, lastCommandAnswer = i, i
 		}
 	}
 	out := map[int]bool{}
 	question, command := -1, -1
-	for i := lastAnswer + 1; i < len(lines); i++ {
-		l := lines[i].text
+	for i := 0; i < len(lines); i++ {
 		if _, n, ok := plainQuestion(lines, i, false); ok {
-			question = i
+			if i > lastQuestionAnswer {
+				question = i
+			}
 			i += n - 1
 			continue
 		}
-		if strings.HasPrefix(l, "RUN:") {
+		if strings.HasPrefix(lines[i].text, "RUN:") && i > lastCommandAnswer {
 			command = i
 		}
 	}
@@ -353,7 +396,7 @@ var (
 
 // plainLine renders one note line that isn't a block. ok is false for a line
 // with nothing to say to a person at all, like a bare legacy class.
-func plainLine(l noteLine) (plainNote, bool) {
+func plainLine(l noteLine, options map[string]string) (plainNote, bool) {
 	s := stampPrefixRe.ReplaceAllString(l.text, "")
 	e := plainNote{Kind: "note", At: l.at, Actor: l.actor}
 	// say finishes an entry from the note's own prose, with a lead-in in
@@ -369,7 +412,7 @@ func plainLine(l noteLine) (plainNote, bool) {
 	}
 
 	if m := answeredRe.FindStringSubmatch(s); m != nil {
-		return plainAnswer(e, m[1], m[2]), true
+		return plainAnswer(e, m[1], m[2], options), true
 	}
 	switch {
 	case isMarkerLine(s) && !strings.HasPrefix(s, "STOP:"):
@@ -384,8 +427,10 @@ func plainLine(l noteLine) (plainNote, bool) {
 	case strings.HasPrefix(s, "PR:") || strings.HasPrefix(s, "REPIN PR:"):
 		url := strings.TrimSpace(s[strings.Index(s, ":")+1:])
 		if m := prURLInText.FindStringSubmatch(url); m != nil {
-			e.Kind, e.Text, e.Link = "pr", "Pull request #"+m[2]+" in "+m[1], strings.Fields(url)[0]
-			if rest := strings.TrimSpace(strings.TrimPrefix(url, e.Link)); rest != "" {
+			// The link is the URL the regex matched, never whatever token
+			// happened to come first in the note.
+			e.Kind, e.Text, e.Link = "pr", "Pull request #"+m[2]+" in "+m[1], strings.TrimRight(m[0], ".,;)")
+			if rest := strings.TrimSpace(strings.Replace(url, m[0], "", 1)); rest != "" {
 				e.Detail = rest
 			}
 			return e, true
@@ -517,15 +562,29 @@ func plainLine(l noteLine) (plainNote, bool) {
 // bound to, the channel it came through and the question's truncated echo all
 // leave the headline; the question stays in the detail for a task whose
 // question note has scrolled far up.
-func plainAnswer(e plainNote, kind, rest string) plainNote {
+func plainAnswer(e plainNote, kind, rest string, options map[string]string) plainNote {
 	e.Kind = "answered"
 	by, tail := "", ""
 	if m := answerByRe.FindStringSubmatch(rest); m != nil {
 		rest, by, tail = m[1], m[2], strings.TrimSpace(strings.TrimLeft(m[3], ":—- "))
 	}
 	choice, question := rest, ""
-	if at := strings.Index(rest, " to "); at > 0 {
-		choice, question = rest[:at], strings.TrimSpace(rest[at+4:])
+	// The question the answer echoes usually keeps its marker, and that's
+	// the only unambiguous split when the label itself contains " to ".
+	// Without a marker, split only when there's one candidate; the label
+	// below comes from the question's own options where they're known.
+	split := -1
+	for _, sep := range []string{" to QUESTION:", " to CRITICAL:", " to STOP:"} {
+		if at := strings.Index(rest, sep); at > 0 {
+			split = at
+			break
+		}
+	}
+	if split < 0 && strings.Count(rest, " to ") == 1 {
+		split = strings.Index(rest, " to ")
+	}
+	if split > 0 {
+		choice, question = rest[:split], strings.TrimSpace(rest[split+4:])
 	}
 	question = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(question, "CRITICAL:"), "QUESTION:"))
 	who := "Answered"
@@ -542,7 +601,11 @@ func plainAnswer(e plainNote, kind, rest string) plainNote {
 		tail = more
 	default:
 		if m := choiceRe.FindStringSubmatch(strings.TrimSpace(choice)); m != nil {
-			e.Text = fmt.Sprintf("%s: option %s, %s", who, m[1], strings.TrimRight(cleanHeadline(m[2]), "…"))
+			label := m[2]
+			if known := options[m[1]]; known != "" {
+				label = known
+			}
+			e.Text = fmt.Sprintf("%s: option %s, %s", who, m[1], strings.TrimRight(cleanHeadline(label), "…"))
 		} else {
 			e.Text = who + ": " + cleanHeadline(choice)
 		}
@@ -926,7 +989,7 @@ func labelWords(labels []string) []string {
 		case strings.HasPrefix(l, needsLabel):
 			add("needs " + strings.TrimPrefix(l, needsLabel))
 		case strings.HasPrefix(l, resourceLockLabel):
-			add("holds the " + strings.TrimPrefix(l, resourceLockLabel) + " lock")
+			add("takes the " + strings.TrimPrefix(l, resourceLockLabel) + " lock")
 		case strings.HasPrefix(l, rolloutTargetLabel):
 			add("rolling out to " + strings.TrimPrefix(l, rolloutTargetLabel))
 		case strings.HasPrefix(l, loginLabel):
@@ -1056,7 +1119,7 @@ func formatTaskPlain(b Task, notes []noteSource, notices map[string]BacklogNotic
 	if len(notes) == 0 {
 		notes = []noteSource{{Body: b.Notes}}
 	}
-	history := plainHistory(notes)
+	history := plainHistoryIn(notes, b.Status == StatusClosed)
 	if len(history) == 0 {
 		return s.String()
 	}

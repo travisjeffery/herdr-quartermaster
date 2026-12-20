@@ -687,8 +687,10 @@ func buildRecentNoteSnippets(notes string, limit int) []string {
 	if len(lines) > 60 {
 		lines = lines[len(lines)-60:]
 	}
+	// Redact before rendering, never after: cleaning a headline can strip
+	// exactly the context the redactor needs to recognize a credential.
 	var out []string
-	for _, e := range plainHistoryText(strings.Join(lines, "\n")) {
+	for _, e := range plainHistoryText(redactDeskFullText(strings.Join(lines, "\n"))) {
 		if e.Routine {
 			continue
 		}

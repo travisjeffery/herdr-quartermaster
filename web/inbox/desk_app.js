@@ -1153,17 +1153,17 @@
     if (t.acceptance_criteria) out.push(section('Acceptance', mdBlock(t.acceptance_criteria)));
     if (t.design) out.push(section('Design', mdBlock(t.design)));
     const history = list(d.history);
+    const fold = (key, summary, body) => {
+      const el = h('details', { class: 'more', open: state.openHistory.has(key),
+        ontoggle: (e) => { if (e.currentTarget.open) state.openHistory.add(key); else state.openHistory.delete(key); } });
+      appendKids(el, h('summary', { text: summary }), body);
+      return el;
+    };
     if (history.length) {
       // Newest first, a sentence per step. Routine runs stay folded where
       // they happened, and the detail behind a headline opens in place, so
       // reading a task doesn't mean reading its log.
       const shown = history.slice(-60).reverse();
-      const fold = (key, summary, body) => {
-        const el = h('details', { class: 'more', open: state.openHistory.has(key),
-          ontoggle: (e) => { if (e.currentTarget.open) state.openHistory.add(key); else state.openHistory.delete(key); } });
-        appendKids(el, h('summary', { text: summary }), body);
-        return el;
-      };
       out.push(section(`History${history.length > shown.length ? ` · latest ${shown.length} steps` : ''}`, h('ul', { class: 'notes' }, shown.map((e, i) => {
         const key = `${id}:${history.length - i}`;
         if (e.routine) {
@@ -1176,12 +1176,14 @@
           url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, `${e.text} ↗`) : linked(h('div', { class: 'note-text' }), text(e.text)),
           e.detail ? fold(key, 'Detail', mdBlock(e.detail)) : null);
       }))));
-      const raw = list(d.notes);
-      if (raw.length) {
-        out.push(fold(`${id}:raw`, `Raw notes (${raw.length}) — the markers and hashes agents read`,
-          h('ul', { class: 'notes' }, raw.slice(-40).reverse().map((n) => h('li', { class: 'note-item' },
-            h('div', { class: 'note-meta', text: [n.actor, stamp(when(n.created_at))].filter(Boolean).join(' · ') }), mdBlock(text(n.body)))))));
-      }
+    }
+    // The raw record stands on its own: a task whose notes are all
+    // bookkeeping the plain view drops still has notes to inspect.
+    const raw = list(d.notes);
+    if (raw.length) {
+      out.push(fold(`${id}:raw`, `Raw notes (${raw.length}) — the markers and hashes agents read`,
+        h('ul', { class: 'notes' }, raw.slice(-40).reverse().map((n) => h('li', { class: 'note-item' },
+          h('div', { class: 'note-meta', text: [n.actor, stamp(when(n.created_at))].filter(Boolean).join(' · ') }), mdBlock(text(n.body)))))));
     }
     return out;
   }

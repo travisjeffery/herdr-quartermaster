@@ -276,7 +276,7 @@ func splitQuestionParts(q NeedsMeQuestion) questionParts {
 // extractDoneHighlights picks high-signal completed milestones from earlier
 // task notes and merged PRs so you can scan what has already been accomplished
 // without reading raw agent logs.
-func extractDoneHighlights(r boardRow, earlier []string) []string {
+func extractDoneHighlights(r boardRow, entries []plainNote) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(s string) {
@@ -287,7 +287,6 @@ func extractDoneHighlights(r boardRow, earlier []string) []string {
 		seen[s] = true
 		out = append(out, s)
 	}
-	entries := plainHistoryText(strings.Join(earlier, "\n"))
 	for i := len(entries) - 1; i >= 0 && len(out) < detailDoneMax; i-- {
 		e := entries[i]
 		switch e.Kind {
@@ -527,8 +526,21 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 	if state.Kind == ThreadWaiting {
 		shown = waitingNotes(notes)
 	}
-	earlier := notes[:max(0, len(notes)-shown)]
-	done := extractDoneHighlights(r, earlier)
+	// Parse the whole history once and partition the entries. Re-parsing a
+	// prefix loses the answer that settled a question, so the board would
+	// show the answer under Latest and the same question still needing you.
+	history := plainHistoryTextClosed(b.Notes, b.Status == StatusClosed)
+	var earlierEntries []plainNote
+	if state.Kind == ThreadWaiting {
+		for _, e := range history {
+			if !strings.HasPrefix(e.Text, "Needs you") {
+				earlierEntries = append(earlierEntries, e)
+			}
+		}
+	} else if len(history) > 0 {
+		earlierEntries = history[:len(history)-1]
+	}
+	done := extractDoneHighlights(r, earlierEntries)
 
 	descLimit := detailDescLines
 	if opts.compactDesc > 0 {
@@ -655,10 +667,10 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 			para(ansiGreen+ansiBold, "  ", r.pending.bannerLine())
 		}
 		section("Latest")
-		if entries := plainHistoryText(b.Notes); len(entries) == 0 {
+		if len(history) == 0 {
 			add(ansiDim, "  (nothing yet)")
 		} else {
-			e := entries[len(entries)-1]
+			e := history[len(history)-1]
 			para(plainNoteStyle(e), "  ", e.Text)
 			if e.Detail != "" {
 				appendWrappedCapped(&out, ansiDim, ansiDim, "  ", "  ", oneLine(e.Detail), w, 3)
@@ -681,10 +693,10 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 	}
 
 	renderHistory := func() {
-		if len(earlier) == 0 {
+		if len(earlierEntries) == 0 {
 			return
 		}
-		entries := foldRoutine(plainHistoryText(strings.Join(earlier, "\n")))
+		entries := foldRoutine(earlierEntries)
 		section("History")
 		for i := len(entries) - 1; i >= 0 && i >= len(entries)-detailHistoryLines; i-- {
 			e := entries[i]

@@ -192,6 +192,7 @@
       formatRawBtn: doc.getElementById?.('task-format-raw-btn'),
       notesList: doc.getElementById?.('task-notes-list'),
       notesCount: doc.getElementById?.('task-notes-count'),
+      rawNotes: doc.getElementById?.('task-raw-notes'),
       noteForm: doc.getElementById?.('task-add-note-form'),
       noteInput: doc.getElementById?.('task-note-input'),
       noteSubmit: doc.getElementById?.('task-note-submit'),
@@ -369,6 +370,53 @@
       }
     };
 
+    // The raw section refreshes with the history, so its count never
+    // promises a record that isn't there. Whether the operator had it
+    // open is theirs to keep.
+    const renderRawNotes = (notes) => {
+      const list = (Array.isArray(notes) ? notes : []).filter((n) => n && String(n.body ?? '').trim());
+      let box = dom.rawNotes;
+      if (!list.length) { box?.remove?.(); dom.rawNotes = null; return; }
+      if (!box) {
+        if (!dom.notesList?.parentNode) return;
+        box = el(doc, 'details', 'task-raw-notes');
+        box.id = 'task-raw-notes';
+        dom.notesList.parentNode.appendChild(box);
+        dom.rawNotes = box;
+      }
+      const wasOpen = Boolean(box.open);
+      clearChildren(box);
+      const summary = el(doc, 'summary');
+      summary.appendChild(doc.createTextNode ? doc.createTextNode('Raw notes (') : el(doc, 'span', '', 'Raw notes ('));
+      const count = el(doc, 'span', '', String(list.length));
+      count.id = 'task-notes-count';
+      dom.notesCount = count;
+      summary.appendChild(count);
+      summary.appendChild(doc.createTextNode ? doc.createTextNode(') — the markers and hashes agents read') : el(doc, 'span', '', ') — the markers and hashes agents read'));
+      box.appendChild(summary);
+      for (const n of list) {
+        const card = el(doc, 'article', 'task-note-card');
+        if (n.seq !== undefined) card.setAttribute('data-note-seq', String(n.seq));
+        if (n.actor || n.created_at) {
+          const meta = el(doc, 'div', 'task-note-meta');
+          if (n.actor) meta.appendChild(el(doc, 'span', 'tag mono', n.actor));
+          if (n.created_at) {
+            const t = el(doc, 'time', '', n.created_at);
+            t.setAttribute('datetime', n.created_at);
+            meta.appendChild(t);
+          }
+          card.appendChild(meta);
+        }
+        const bodyEl = el(doc, 'div', 'task-note-body task-md-block');
+        bodyEl.setAttribute('data-task-md', 'note');
+        bodyEl.setAttribute('data-task-raw', String(n.body));
+        renderMarkdownOrRawNode(bodyEl, String(n.body), true);
+        card.appendChild(bodyEl);
+        box.appendChild(card);
+      }
+      box.open = wasOpen;
+    };
+
     let closed = false;
     const applySnapshotUpdate = (snap) => {
       if (!snap || typeof snap !== 'object') return;
@@ -415,6 +463,7 @@
       if (Array.isArray(snap.history)) {
         renderNotesList(snap.history, Array.isArray(snap.notes) ? snap.notes.length : undefined);
       }
+      if (Array.isArray(snap.notes)) renderRawNotes(snap.notes);
     };
 
     const refreshTaskSnapshot = async (manual = false) => {
