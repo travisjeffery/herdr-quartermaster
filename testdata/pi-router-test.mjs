@@ -787,6 +787,24 @@ check("quota key for acp claude", quotaKeyForModel("acp/claude-sub/opus"), "clau
   // A fresh Claude reading at the wall steps past ACP Claude before it fails.
   const low = decideRoute({ ...base, config: acpCfg, role: "coordinator", quota: quota(null, 0, 97) });
   check("fresh claude quota gates acp claude", low.model, "acp/muse");
+  // Other acp/* models map to no reading, so claude exhaustion does not skip them.
+  const otherAcpCfg = parseRouterConfig(JSON.stringify({
+    worker_models: ["acp/other", OPENAI],
+    coordinator_models: ["acp/other", OPENAI],
+  }));
+  const other = decideRoute({ ...base, config: otherAcpCfg, role: "coordinator", quota: quota(null, 0, 97) });
+  check("other acp model has no reading and stays selected", other.model, "acp/other");
+  // Per-provider claude threshold applies to acp/claude-sub/* via quotaKeyForModel.
+  const claudeThreshCfg = parseRouterConfig(JSON.stringify({
+    worker_models: ["acp/claude-sub/opus", OPENAI],
+    threshold_pct: 20,
+    recover_pct: 30,
+    providers: { claude: { threshold_pct: 35, recover_pct: 50 } },
+  }));
+  check("thresholdsFor claude alias applies to acp/claude-sub", thresholdsFor(claudeThreshCfg, "acp/claude-sub/opus"), {
+    threshold_pct: 35,
+    recover_pct: 50,
+  });
 }
 // Absolute reset moments the providers actually send.
 check("parseResetAtMs iso", parseResetAtMs("Subscription quota exhausted. Your usage window resets at 2026-12-21T00:00:00Z.", now), Date.parse("2026-12-21T00:00:00Z"));
