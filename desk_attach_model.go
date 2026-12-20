@@ -467,6 +467,7 @@ type deskAttachModel struct {
 
 	statusMsg   string
 	statusTone  string // "", "ok", "warn", "err"
+	statusConn  bool   // statusMsg describes the connection, so going live retires it
 	lastNotice  string
 	lastEventAt time.Time
 }
@@ -565,6 +566,24 @@ func (m *deskAttachModel) toggleThinking() {
 func (m *deskAttachModel) setStatus(msg, tone string) {
 	m.statusMsg = msg
 	m.statusTone = tone
+	m.statusConn = false
+}
+
+// setConnStatus reports the connection itself. Only the stream loop knows
+// whether the desk is connected, and it says so in both directions: a
+// message set here stays until the stream goes live again, which clears it.
+// Without that, "offline — waiting to reconnect" outlived the restart it
+// described, sitting under a live timeline until the operator reopened the
+// desk.
+func (m *deskAttachModel) setConnStatus(msg, tone string) {
+	m.setStatus(msg, tone)
+	m.statusConn = true
+}
+
+func (m *deskAttachModel) clearConnStatus() {
+	if m.statusConn {
+		m.setStatus("", "")
+	}
 }
 
 func (m *deskAttachModel) appendItem(it *deskAttachItem) {
@@ -1163,6 +1182,11 @@ func (m *deskAttachModel) ApplySnapshot(snap DeskDaemonSnapshot) {
 		if m.conn == deskAttachConnOffline {
 			m.conn = deskAttachConnConnecting
 		}
+		if m.statusConn && m.conn != deskAttachConnLive {
+			// The daemon answered, so it isn't offline any more; the stream
+			// still has to come up before the desk can call itself live.
+			m.setConnStatus("Reconnecting to desk daemon — draft preserved", "warn")
+		}
 	} else {
 		m.conn = deskAttachConnOffline
 	}
@@ -1178,12 +1202,14 @@ func (m *deskAttachModel) ApplyConnState(state deskAttachConnState, detail strin
 		}
 		if detail != "" {
 			m.setStatus(detail, "ok")
+		} else {
+			m.clearConnStatus()
 		}
 	case deskAttachConnReconnecting:
 		if detail != "" {
-			m.setStatus("Reconnecting ("+detail+") — draft preserved", "warn")
+			m.setConnStatus("Reconnecting ("+detail+") — draft preserved", "warn")
 		} else {
-			m.setStatus("Reconnecting to desk daemon — draft preserved", "warn")
+			m.setConnStatus("Reconnecting to desk daemon — draft preserved", "warn")
 		}
 	case deskAttachConnOffline:
 		m.alive = false
@@ -1191,9 +1217,9 @@ func (m *deskAttachModel) ApplyConnState(state deskAttachConnState, detail strin
 		m.rotating = false
 		m.rotateRequested = false
 		if detail != "" {
-			m.setStatus("Desk daemon offline ("+detail+") — draft preserved", "warn")
+			m.setConnStatus("Desk daemon offline ("+detail+") — draft preserved", "warn")
 		} else {
-			m.setStatus("Desk daemon offline — waiting to reconnect (draft preserved)", "warn")
+			m.setConnStatus("Desk daemon offline — waiting to reconnect (draft preserved)", "warn")
 		}
 	}
 }
@@ -1203,7 +1229,7 @@ func (m *deskAttachModel) ApplyResetRequired(reason string) {
 	if reason != "" {
 		msg = fmt.Sprintf("Stream reset (%s) — resyncing snapshot (draft preserved)", reason)
 	}
-	m.setStatus(msg, "warn")
+	m.setConnStatus(msg, "warn")
 }
 
 func (m *deskAttachModel) appendLocalNotice(text string, isErr bool) {
@@ -1247,10 +1273,8 @@ func (m *deskAttachModel) ApplySubmitResultWithRefs(inputID, text string, stored
 			m.setStatus("Submit rejected: "+de.Error(), "err")
 			return
 		}
-		if errors.Is(err, errDeskDaemonDown) {
-			m.alive = false
-			m.conn = deskAttachConnOffline
-		}
+		// A failed submit doesn't move the connection state: the stream loop
+		// owns it, and it'll report the drop — and the reconnect — itself.
 		// Preserve exact draft text, attachments, AND stable input_id for idempotent retry.
 		m.setStatus(fmt.Sprintf("Submit failed (%v) — draft preserved; press Enter to retry (%s)", err, shortDisplayID(inputID)), "warn")
 		return
@@ -1706,7 +1730,7 @@ func (m *deskAttachModel) execSlashCommand(line string) deskAttachAction {
 		return m.execKeybindsSlash(args)
 
 	case "/resync", "/reconnect":
-		m.setStatus("Resyncing snapshot and live stream…", "warn")
+		m.setConnStatus("Resyncing snapshot and live stream…", "warn")
 		return deskAttachAction{Kind: deskAttachActionResync}
 
 	case "/latest", "/bottom":

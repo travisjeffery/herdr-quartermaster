@@ -236,7 +236,7 @@ func (m *deskAttachModel) HandleKey(k string) deskAttachAction {
 	case "\x12": // Ctrl-R: manual snapshot resync (preserves draft)
 		m.editor.resetEmacsTransient()
 		m.editor.clearVimPending()
-		m.setStatus("Resyncing snapshot and live stream…", "warn")
+		m.setConnStatus("Resyncing snapshot and live stream…", "warn")
 		return deskAttachAction{Kind: deskAttachActionResync}
 
 	case "\x07": // Ctrl-G: jump to bottom live follow

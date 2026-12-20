@@ -243,7 +243,7 @@ func (o deskDaemonOptions) withDefaults() deskDaemonOptions {
 		o.StartTimeout = deskDaemonStartWait
 	}
 	if o.HeartbeatPeriod <= 0 {
-		o.HeartbeatPeriod = 15 * time.Second
+		o.HeartbeatPeriod = deskDaemonHeartbeatDefault
 	}
 	if o.HandoffPoll <= 0 {
 		o.HandoffPoll = deskHandoffPoll
