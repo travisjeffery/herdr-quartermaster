@@ -1080,6 +1080,49 @@ func (s *TaskStore) Close(ctx context.Context, id, actor, reason string) error {
 	})
 }
 
+// CloseIfUntouched closes id like Close, but only while it is still in
+// status and its updated_at is still updatedAt: a task touched, or moved,
+// since the caller read it fails with ErrConflict and stays as it is.
+// Backlog expiry closes this way, so a note added between its re-read and
+// its close keeps the task.
+func (s *TaskStore) CloseIfUntouched(ctx context.Context, id, status string, updatedAt time.Time, actor, reason string) error {
+	id, err := requireID(id, "task id")
+	if err != nil {
+		return err
+	}
+	if updatedAt.IsZero() || status == "" || status == store.StatusClosed {
+		return fmt.Errorf("%w: a guarded close needs the status and updated_at it read", store.ErrInvalidInput)
+	}
+	reason = strings.TrimSpace(reason)
+	return s.withTx(ctx, func(tx pgx.Tx) error {
+		// The notes lock first, as AddNote takes it: a note being appended
+		// either lands before this read and conflicts, or waits and lands on
+		// a closed task.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('qm_task_notes:' || $1, 0))`, id); err != nil {
+			return mapPGError(err, "lock task notes")
+		}
+		tag, err := tx.Exec(ctx, `UPDATE qm_core.tasks
+			SET status = 'closed', closed_at = now(), close_reason = $4,
+			    close_admissions = close_admissions + 1, updated_at = now()
+			WHERE id = $1 AND status = $2 AND updated_at = $3`, id, status, updatedAt, reason)
+		if err != nil {
+			return mapPGError(err, "close untouched task")
+		}
+		if tag.RowsAffected() == 0 {
+			if _, err := s.taskStatus(ctx, tx, id); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: task %s changed since it was read", store.ErrConflict, id)
+		}
+		if reason != "" {
+			if _, err := s.addNoteTx(ctx, tx, id, s.actorOr(actor), "Closed: "+reason); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // Reopen returns a closed task to open, clearing its close fields and starting
 // a new incarnation.
 func (s *TaskStore) Reopen(ctx context.Context, id, actor, reason string) error {

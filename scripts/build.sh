@@ -18,7 +18,18 @@ from_source() {
   command -v go >/dev/null 2>&1 || { say "go is not installed; install Go 1.26+ or use a tagged release"; exit 1; }
   mkdir -p bin && go build -o bin/quartermaster . || exit 1
   alias_old_names
+  report_stale_units
   exit 0
+}
+
+# A running ticker, quartermaster-exec, web server, desk daemon or executor
+# keeps the build it started with: name the ones this install left behind.
+# Best effort: a machine with nothing running, or no config yet, says nothing.
+report_stale_units() {
+  stale=$(bin/quartermaster units --stale 2>/dev/null) || return 0
+  [ -n "$stale" ] || return 0
+  say "these still run the old build; \`quartermaster units restart\` moves them onto this one:"
+  printf '%s\n' "$stale" >&2
 }
 
 # qm is the short alias. flatcircle, kelpie and shepherd are old names; links
@@ -89,3 +100,4 @@ want=$(awk -v f="$asset" '$2 == f {print $1}' "$tmp/SHA256SUMS")
 mkdir -p bin && chmod +x "$tmp/$asset" && mv "$tmp/$asset" bin/quartermaster
 alias_old_names
 say "installed $asset $tag"
+report_stale_units

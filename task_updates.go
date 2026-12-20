@@ -119,7 +119,12 @@ func projectTaskUpdates(base *cachedInboxBase, feed notifyFeedFile, now time.Tim
 		}
 		visible[b.ID] = b.Status
 		if b.Status == StatusClosed && !b.ClosedAt.IsZero() {
-			add(taskUpdate{ID: updateFingerprint("close", b.ID, b.ClosedAt.UTC().Format(time.RFC3339Nano)), Task: b.ID, Change: "Task completed", At: b.ClosedAt})
+			change := "Task completed"
+			if isExpiredClose(b) {
+				// An expiry finished nothing (backlog.go).
+				change = "Expired untouched"
+			}
+			add(taskUpdate{ID: updateFingerprint("close", b.ID, b.ClosedAt.UTC().Format(time.RFC3339Nano)), Task: b.ID, Change: change, At: b.ClosedAt})
 		}
 	}
 	for _, row := range base.snap.Fleet {

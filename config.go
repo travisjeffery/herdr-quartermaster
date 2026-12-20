@@ -246,6 +246,10 @@ type Config struct {
 	// ([intake]; intake.go, docs/intake.md). Off by default.
 	Intake IntakeConfig `toml:"intake"`
 
+	// Backlog lets untouched backlog tasks expire on their own after a
+	// warning ([backlog]; backlog.go, docs/backlog.md). On by default.
+	Backlog BacklogConfig `toml:"backlog"`
+
 	// Logins lists logins a helper task may complete when a task's RUN:
 	// note matches one exactly ([[logins]]; logins.go, docs/logins.md).
 	// None by default: every RUN: stays with the operator.
@@ -2871,6 +2875,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateIntake(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateBacklog(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateLogins(&md); err != nil {
