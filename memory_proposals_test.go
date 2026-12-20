@@ -175,3 +175,21 @@ func TestMemoryProposalJSON(t *testing.T) {
 		t.Fatalf("duplicate --json = %s, %v", h.out.String(), err)
 	}
 }
+
+// A worker naming the operator is not the desk relaying an answer.
+func TestMemoryProposalWorkerCannotAcceptAsTheOperator(t *testing.T) {
+	h, run := memoryProposalHarness(t)
+	if _, err := run(memoryOptions{}, "propose", "rollout-regions", "Prove the alerts in one region before the rest."); err != nil {
+		t.Fatal(err)
+	}
+	id := h.fs.proposals[0].ID
+	cfg := Config{Operator: "alice"}
+	env := h.env(cfg, map[string]string{envTask: "t-1"})
+	h.out.Reset()
+	if err := memoryCLIWith(cfg, env, []string{"accept", id}, false, memoryOptions{by: "alice"}); err == nil || !strings.Contains(err.Error(), "cannot make it for them") {
+		t.Fatalf("worker accept as the operator = %v", err)
+	}
+	if len(h.fs.memories) != 0 {
+		t.Fatalf("a refused worker accept stored %v", h.fs.memories)
+	}
+}

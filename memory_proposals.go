@@ -250,6 +250,13 @@ func (r taskRun) resolveMemoryProposal(id string, accept bool, opts memoryOption
 	if !r.cfg.isOperator(opts.by) {
 		return fmt.Errorf("memory %s is the operator's call (--by %s): a proposal stays pending until they say so, and nothing is stored in the meantime", verb, r.cfg.operatorName())
 	}
+	if r.getenv != nil && workerTaskEnv(r.getenv) != "" {
+		// A worker naming the operator is not the desk relaying their
+		// answer: the operator never talks to a worker directly, so its
+		// environment naming a task is enough to refuse. The desk and the
+		// operator's own terminal carry no task.
+		return fmt.Errorf("memory %s is the operator's call, and a worker on %s cannot make it for them; leave the proposal pending", verb, workerTaskEnv(r.getenv))
+	}
 	p, err := r.ts.ResolveMemoryProposal(r.ctx, id, accept, opts.by)
 	if err != nil {
 		return err
