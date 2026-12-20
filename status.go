@@ -112,6 +112,9 @@ func plainWhen(t, now time.Time) string {
 	if t.IsZero() {
 		return "never"
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	lt, ln := t.Local(), now.Local()
 	day := func(x time.Time) time.Time { return time.Date(x.Year(), x.Month(), x.Day(), 0, 0, 0, 0, time.Local) }
 	days := int(day(lt).Sub(day(ln)).Round(24*time.Hour) / (24 * time.Hour))

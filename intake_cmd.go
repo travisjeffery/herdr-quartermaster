@@ -116,7 +116,7 @@ func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 	fmt.Fprintf(out, "%s (%s): %s %s working (cap %d); %s; starts at most %d a pass; %d %s\n",
 		head, state, live, plural(rep.Live, "task"), rep.MaxActive, intakeOpenText(rep.Open, rep.MaxOpen), rep.PerPass, len(cfg.Intake.Rules), plural(len(cfg.Intake.Rules), "rule"))
 	if rep.Skipped != "" {
-		fmt.Fprintf(out, "starts nothing: %s\n", rep.Skipped)
+		fmt.Fprintf(out, "starts nothing: %s\n", plainStamps(rep.Skipped, rep.At))
 	}
 	if !rep.DryRun {
 		if len(rep.Started) == 0 {
@@ -139,7 +139,7 @@ func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 		if rule == "" {
 			rule = "-"
 		}
-		fmt.Fprintf(tw, "%s\tP%d\t%s\t%s\t%s\t%s\n", d.Task, d.Priority, strings.ReplaceAll(d.Outcome, "_", " "), rule, intakeProfileText(d), shortTitle(plainStamps(d.Reason, time.Now()), 140))
+		fmt.Fprintf(tw, "%s\tP%d\t%s\t%s\t%s\t%s\n", d.Task, d.Priority, strings.ReplaceAll(d.Outcome, "_", " "), rule, intakeProfileText(d), shortTitle(plainStamps(d.Reason, rep.At), 140))
 	}
 	_ = tw.Flush()
 }
