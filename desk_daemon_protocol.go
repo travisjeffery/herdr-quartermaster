@@ -29,6 +29,7 @@ import (
 // daemon.
 
 const (
+	deskDaemonHeartbeatDefault  = 15 * time.Second
 	deskDaemonClientTimeout     = 5 * time.Second
 	deskDaemonWriteTimeout      = 5 * time.Second
 	deskDaemonMaxConns          = 32
@@ -97,6 +98,7 @@ type DeskDaemonStreamFrame struct {
 	ResetRequired bool         `json:"reset_required,omitempty"`
 	ResetReason   string       `json:"reset_reason,omitempty"`
 	Error         string       `json:"error,omitempty"`
+	HeartbeatMs   int64        `json:"heartbeat_ms,omitempty"` // ready only: how often an idle stream heartbeats
 	Event         *DeskUIEvent `json:"event,omitempty"`
 }
 
@@ -376,10 +378,11 @@ func (s *deskDaemon) serveEventsStream(c net.Conn, req DeskDaemonRequest) {
 	defer s.stream.Unsubscribe(sub)
 
 	if err := writeDeskStreamFrame(c, DeskDaemonStreamFrame{
-		Type:     "ready",
-		StreamID: streamID,
-		BaseSeq:  baseSeq,
-		LastSeq:  lastSeq,
+		Type:        "ready",
+		StreamID:    streamID,
+		BaseSeq:     baseSeq,
+		LastSeq:     lastSeq,
+		HeartbeatMs: s.heartbeatEvery.Milliseconds(),
 	}); err != nil {
 		return
 	}
@@ -785,9 +788,23 @@ func (c *DeskDaemonClient) Events(ctx context.Context, streamID string, afterSeq
 	}, nil
 }
 
+// deskDaemonStreamReadTimeout is how long a stream may say nothing at all
+// before the client treats the connection as dead. The daemon heartbeats an
+// idle stream, so three missed periods means nobody is on the other end,
+// however open the socket looks. The floor keeps a fast test heartbeat from
+// turning ordinary scheduling delay into a reconnect.
+func deskDaemonStreamReadTimeout(heartbeatMs int64) time.Duration {
+	period := deskDaemonHeartbeatDefault
+	if heartbeatMs > 0 {
+		period = time.Duration(heartbeatMs) * time.Millisecond
+	}
+	return max(3*period, 2*time.Second)
+}
+
 // StreamEvents opens a streaming NDJSON tail from (streamID, afterSeq),
-// invoking onFrame for every frame until ctx ends, the daemon closes, or
-// onFrame returns a non-nil error.
+// invoking onFrame for every frame until ctx ends, the daemon closes, the
+// stream goes silent past deskDaemonStreamReadTimeout, or onFrame returns a
+// non-nil error.
 func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, afterSeq int64, onFrame func(DeskDaemonStreamFrame) error) error {
 	if c == nil || c.sock == "" {
 		return errDeskDaemonDown
@@ -833,8 +850,17 @@ func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, af
 	br := bufio.NewReaderSize(conn, 64<<10)
 	sawReady := false
 	sawTerminal := false
+	// A daemon too old to advertise its heartbeat uses the default period.
+	readTimeout := deskDaemonStreamReadTimeout(0)
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		line, rerr := br.ReadBytes('\n')
+		if rerr != nil {
+			var nerr net.Error
+			if ctx.Err() == nil && errors.As(rerr, &nerr) && nerr.Timeout() {
+				return &DeskDaemonError{Code: DeskDaemonCodeUnavailable, Message: fmt.Sprintf("desk daemon stream went silent for %s", readTimeout)}
+			}
+		}
 		if len(line) > 0 {
 			var frame DeskDaemonStreamFrame
 			if uerr := json.Unmarshal(bytes.TrimSpace(line), &frame); uerr != nil {
@@ -858,6 +884,7 @@ func (c *DeskDaemonClient) StreamEvents(ctx context.Context, streamID string, af
 			}
 			if frame.Type == "ready" {
 				sawReady = true
+				readTimeout = deskDaemonStreamReadTimeout(frame.HeartbeatMs)
 			}
 			if frame.Type == "reset_required" || frame.Type == "closed" {
 				sawTerminal = true
