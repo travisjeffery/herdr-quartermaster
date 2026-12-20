@@ -184,6 +184,21 @@ What `review request` guarantees:
 - **No parent-child deadlock**: spawned reviewer tasks share the implementer's
   parent (if any) rather than parenting under the implementer task, so they
   never hold the implementer out of `merged` state.
+- **A pending round keeps a live reviewer**: a round requested while its
+  reviewer is closing the previous one can queue behind that close and go down
+  with the worker, so the ticker reconciles pending rounds as well as starting
+  new ones. When the reviewer task has closed (or vanished) without a verdict
+  and its worker is no longer in a turn that might still deliver the queue, the
+  ticker hands the same round — same number, same head, round cap untouched —
+  to a fresh reviewer through the usual auto-trigger guards. It tries once a
+  ticker process, since a request that fails after creating the reviewer task
+  saves no loop state; after that, or when auto-trigger is off, one
+  `review_needed` inbox item carries the manual command and clears once the
+  round is handed over or decided. `review request --head <sha> --spawn` does
+  the same hand-over by hand instead of deduplicating against a round nobody
+  is reviewing, and `review status` (text and `--json`) flags a pending round
+  whose reviewer is closed or whose worker is stopped. A pending round whose
+  implementer has closed is history, so nothing flags or revives it.
 
 ### Recording structured verdicts
 

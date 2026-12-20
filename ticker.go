@@ -1266,7 +1266,7 @@ func (t Ticker) once(st *TickerState) error {
 		t.orphanFinish(st, allTasks, agents, agentsComplete, now)
 	}
 	t.checkBlockers(st, allTasks, threads, agents, agentsComplete, freshPRs, knownPRs, ghRefreshed, promptedThisTick, relaunch, watchOutcomes, now)
-	t.checkReviewLoops(threads, now)
+	t.checkReviewLoops(threads, agents, agentsComplete, now)
 	t.processJobs(st, threads, agents, now)
 	t.checkSchedules(allTasks, now)
 	t.runTickHooks(tickPass{Now: now, Threads: threads, AllTasks: allTasks, Agents: agents, AgentsComplete: agentsComplete}) // tickhooks.go
