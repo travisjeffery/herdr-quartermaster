@@ -11,9 +11,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -98,8 +101,11 @@ type walTargetCacheEntry struct {
 // archive objects across --wait polls. Entries are committed only after full
 // verification, file+directory fsync (when requested), and entry-identity
 // confirmation; every hit still re-stats the path and re-checks source .ready
-// markers fresh.
+// markers fresh. The mutex covers objects and syncedDirs: range-check
+// workers read them in parallel, and workers a timeout abandoned may
+// still be reading when a later check commits.
 type walVerifyCache struct {
+	mu         sync.RWMutex
 	objects    map[walVerifiedObjectKey]walFileIdentity
 	syncedDirs map[walFileIdentity]bool
 	targets    map[walTargetCacheKey]walTargetCacheEntry
@@ -114,6 +120,8 @@ func newWALVerifyCache() *walVerifyCache {
 }
 
 func (c *walVerifyCache) lookupObject(key walVerifiedObjectKey) (walFileIdentity, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if id, ok := c.objects[key]; ok {
 		return id, true
 	}
@@ -146,7 +154,22 @@ type walRangeCheck struct {
 	cache       *walVerifyCache
 }
 
-func (a storeWALArchive) verifySegments(path []walTimeline, first, last uint64, size int64, system string, check walRangeCheck) error {
+// verifySegments reads every archive object in the range through its CRC
+// and header checks, then fsyncs what it read. The range grows by a segment
+// per archive_timeout since the newest base backup, so on a store that has
+// been archiving for a week it holds thousands of segments and gigabytes of
+// gzip; decompressing them one at a time made a status command take minutes
+// of single-core CPU. Objects are independent, so a bounded pool reads them
+// in parallel and the proof stays exactly what it was: every byte, every
+// fsync, the directory fsync last, and the entry-identity recheck after it.
+//
+// Jobs are claimed in archive order and dispatch stops at the first failure,
+// so the error reported is still the earliest bad object: anything never
+// claimed sits after everything that was. A context that ends first returns
+// how far the check got instead of waiting on a read that may never come
+// back — the workers it leaves behind write only to a buffered channel
+// nobody reads again.
+func (a storeWALArchive) verifySegments(ctx context.Context, path []walTimeline, first, last uint64, size int64, system string, check walRangeCheck) error {
 	id, err := strconv.ParseUint(system, 10, 64)
 	if err != nil || id == 0 {
 		return fmt.Errorf("invalid database system identifier %q", system)
@@ -166,50 +189,18 @@ func (a storeWALArchive) verifySegments(path []walTimeline, first, last uint64, 
 		return errors.New("WAL archive moved off the checked device")
 	}
 	useCache := check.cache != nil && check.streamedDir == "" && haveDirID
-	checked := make(map[string]os.FileInfo)
-	fresh := make(map[walVerifiedObjectKey]walFileIdentity)
-	verify := func(name, spec string, read func(io.Reader) error) error {
-		stored := a.files[name]
-		if stored == "" {
-			return fmt.Errorf("missing archive file %s", name)
-		}
-		var key walVerifiedObjectKey
-		if useCache {
-			key = walVerifiedObjectKey{
-				dirDev: dirID.dev,
-				dirIno: dirID.ino,
-				name:   name,
-				stored: stored,
-				spec:   spec,
-				synced: check.sync != nil,
-			}
-			if cachedID, ok := check.cache.lookupObject(key); ok {
-				if now, err := os.Lstat(filepath.Join(a.Dir, stored)); err == nil {
-					if nowID, ok := walObjectIdentity(now); ok && nowID == cachedID && now.Mode().IsRegular() && nowID.dev == device {
-						checked[name] = now
-						return nil
-					}
-				}
-			}
-		}
-		info, err := a.verifyObject(name, device, check.sync, read)
-		if err != nil {
-			return err
-		}
-		checked[name] = info
-		if useCache {
-			if fileID, ok := walObjectIdentity(info); ok {
-				fresh[key] = fileID
-			}
-		}
-		return nil
+
+	type job struct {
+		name string
+		spec string
+		read func(io.Reader) error
 	}
+	var jobs []job
 	for i, t := range path {
 		if t.TLI == 1 {
 			continue
 		}
-		spec := "hist:" + walHistoryPathSpec(path[:i+1])
-		if err := verify(walHistoryFileName(t.TLI), spec, func(r io.Reader) error {
+		jobs = append(jobs, job{walHistoryFileName(t.TLI), "hist:" + walHistoryPathSpec(path[:i+1]), func(r io.Reader) error {
 			raw, err := readWALHistoryText(r)
 			if err != nil {
 				return err
@@ -222,29 +213,155 @@ func (a storeWALArchive) verifySegments(path []walTimeline, first, last uint64, 
 				return errors.New("inconsistent timeline history")
 			}
 			return nil
-		}); err != nil {
-			return err
-		}
+		}})
 	}
-	for n := first; n <= last; n++ {
-		name := walSegmentName(walTimelineForSegment(path, n, size), n, size)
-		// A child timeline's first segment can begin with parent pages.
-		start := walSegStart(n, size)
-		var pageTLI uint32
-		for _, t := range path {
-			if t.Begin <= start {
-				pageTLI = t.TLI
+	if first <= last {
+		for n := first; ; n++ {
+			name := walSegmentName(walTimelineForSegment(path, n, size), n, size)
+			// A child timeline's first segment can begin with parent pages.
+			start := walSegStart(n, size)
+			var pageTLI uint32
+			for _, t := range path {
+				if t.Begin <= start {
+					pageTLI = t.TLI
+				}
+			}
+			jobs = append(jobs, job{name, fmt.Sprintf("seg:%d:%d:%x:%d", id, pageTLI, uint64(start), size), func(r io.Reader) error {
+				return verifyStoreWALSegment(r, name, id, pageTLI, start, size, check)
+			}})
+			if n == last {
+				break
 			}
 		}
-		spec := fmt.Sprintf("seg:%d:%d:%x:%d", id, pageTLI, uint64(start), size)
-		if err := verify(name, spec, func(r io.Reader) error {
-			return verifyStoreWALSegment(r, name, id, pageTLI, start, size, check)
-		}); err != nil {
-			return err
+	}
+
+	// The cache is only read here, and only the collector below writes the
+	// maps the results land in, so workers share nothing they mutate.
+	// check.sync runs concurrently; (*os.File).Sync is fine with that.
+	type result struct {
+		index int
+		info  os.FileInfo
+		key   walVerifiedObjectKey
+		fresh *walFileIdentity
+		err   error
+	}
+	verify := func(index int, j job) result {
+		res := result{index: index}
+		stored := a.files[j.name]
+		if stored == "" {
+			res.err = fmt.Errorf("missing archive file %s", j.name)
+			return res
+		}
+		if useCache {
+			res.key = walVerifiedObjectKey{
+				dirDev: dirID.dev,
+				dirIno: dirID.ino,
+				name:   j.name,
+				stored: stored,
+				spec:   j.spec,
+				synced: check.sync != nil,
+			}
+			if cachedID, ok := check.cache.lookupObject(res.key); ok {
+				if now, err := os.Lstat(filepath.Join(a.Dir, stored)); err == nil {
+					if nowID, ok := walObjectIdentity(now); ok && nowID == cachedID && now.Mode().IsRegular() && nowID.dev == device {
+						res.info = now
+						return res
+					}
+				}
+			}
+		}
+		info, err := a.verifyObject(j.name, device, check.sync, j.read)
+		if err != nil {
+			res.err = err
+			return res
+		}
+		res.info = info
+		if useCache {
+			if fileID, ok := walObjectIdentity(info); ok {
+				res.fresh = &fileID
+			}
+		}
+		return res
+	}
+
+	checked := make(map[string]os.FileInfo, len(jobs))
+	fresh := make(map[walVerifiedObjectKey]walFileIdentity)
+	if len(jobs) > 0 {
+		workers := min(16, runtime.GOMAXPROCS(0), len(jobs))
+		results := make(chan result, len(jobs))
+		var next atomic.Int64
+		var stopped atomic.Bool
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for !stopped.Load() && ctx.Err() == nil {
+					index := int(next.Add(1) - 1)
+					if index >= len(jobs) {
+						return
+					}
+					res := verify(index, jobs[index])
+					if res.err != nil {
+						stopped.Store(true)
+					}
+					results <- res
+				}
+			})
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+
+		var firstErr error
+		firstErrIndex := len(jobs)
+		finished := 0
+		collect := func(res result) {
+			finished++
+			if res.err != nil {
+				if res.index < firstErrIndex {
+					firstErr, firstErrIndex = res.err, res.index
+				}
+				return
+			}
+			checked[jobs[res.index].name] = res.info
+			if res.fresh != nil {
+				fresh[res.key] = *res.fresh
+			}
+		}
+	loop:
+		for {
+			select {
+			case res := <-results:
+				collect(res)
+			case <-done:
+				for {
+					select {
+					case res := <-results:
+						collect(res)
+					default:
+						break loop
+					}
+				}
+			case <-ctx.Done():
+				if firstErr != nil {
+					return firstErr // a proven bad object beats "unknown"
+				}
+				return fmt.Errorf("WAL archive verification did not finish: %d of %d archive files checked, so the archive's integrity is unknown: %w", finished, len(jobs), ctx.Err())
+			}
+		}
+		if err := ctx.Err(); err != nil && firstErr == nil && finished < len(jobs) {
+			return fmt.Errorf("WAL archive verification did not finish: %d of %d archive files checked, so the archive's integrity is unknown: %w", finished, len(jobs), err)
+		}
+		if firstErr != nil {
+			return firstErr
 		}
 	}
 	if check.sync != nil {
-		if len(fresh) > 0 || !useCache || !check.cache.syncedDirs[dirID] {
+		syncedDir := false
+		if useCache {
+			check.cache.mu.RLock()
+			syncedDir = check.cache.syncedDirs[dirID]
+			check.cache.mu.RUnlock()
+		}
+		if len(fresh) > 0 || !useCache || !syncedDir {
 			if err := check.sync(dir); err != nil {
 				return fmt.Errorf("fsync verified archive directory: %w", err)
 			}
@@ -260,12 +377,14 @@ func (a storeWALArchive) verifySegments(path []walTimeline, first, last uint64, 
 		}
 	}
 	if useCache {
+		check.cache.mu.Lock()
 		for k, v := range fresh {
 			check.cache.objects[k] = v
 		}
 		if check.sync != nil {
 			check.cache.syncedDirs[dirID] = true
 		}
+		check.cache.mu.Unlock()
 	}
 	if check.statusDir != "" {
 		return confirmNoPendingWAL(check.statusDir, checked)

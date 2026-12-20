@@ -54,6 +54,12 @@ const (
 	// than as an ordinary end-of-archive indication.
 	storeWALRestoreFatalExit = 127
 
+	// storeWALStatusDefaultTimeout bounds one status evaluation. The
+	// evaluation reads the whole archive range since the base backup, so
+	// it earns minutes on a large archive; what it must never do is sit
+	// forever on a stuck read or a server that stopped answering.
+	storeWALStatusDefaultTimeout = 5 * time.Minute
+
 	storeWALStatusFormat = "quartermaster-store-wal-status/v1"
 )
 
@@ -977,6 +983,7 @@ type storeWALStatusOptions struct {
 	AckCurrent bool
 	Switch     bool
 	Wait       time.Duration
+	Timeout    time.Duration
 }
 
 type storeBaseBackupRef struct {
@@ -1069,6 +1076,7 @@ func storeWALStatusCmd(e storeOpsEnv, args []string) error {
 	fs.BoolVar(&o.AckCurrent, "ack-current", false, "require the archive to cover everything flushed so far")
 	fs.BoolVar(&o.Switch, "switch", false, "force a WAL segment switch when the ack is not yet archived")
 	fs.DurationVar(&o.Wait, "wait", 0, "wait up to this long for the archive to cover the ack")
+	fs.DurationVar(&o.Timeout, "timeout", storeWALStatusDefaultTimeout, "bound one evaluation (doctor and archive verification) to this long")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 	pos, err := interspersed(fs, args)
 	if errors.Is(err, flag.ErrHelp) {
@@ -1101,13 +1109,29 @@ func storeWALStatusCmd(e storeOpsEnv, args []string) error {
 		if res.FailureDomainOverride != "" {
 			fmt.Fprintln(e.Stdout, "  "+res.FailureDomainOverride)
 		}
+	case err == nil && storeWALStatusOnlyLagging(res):
+		// The ordinary state of a healthy store: everything completed is
+		// archived and verified, and the segment PostgreSQL is still
+		// writing isn't in the archive because it isn't finished. Calling
+		// that unprotected would train the operator to ignore the word.
+		fmt.Fprintf(e.Stdout, "the WAL archive is gap-free through %s and every segment since the base backup verified, but the newest WAL isn't in it yet\n", res.ArchivedThrough)
+		if res.Switched {
+			fmt.Fprintf(e.Stdout, "  PostgreSQL has closed %s and the archiver hasn't taken it yet; losing the store's disk now would lose the WAL in it", res.FirstMissing)
+		} else {
+			fmt.Fprintf(e.Stdout, "  PostgreSQL is still writing %s; losing the store's disk now would lose the WAL in it", res.FirstMissing)
+		}
+		if res.ArchiveTimeoutSec > 0 {
+			fmt.Fprintf(e.Stdout, ", and archive_timeout closes a segment within %ds", res.ArchiveTimeoutSec)
+		}
+		fmt.Fprintln(e.Stdout)
+		fmt.Fprintln(e.Stdout, "  `quartermaster store wal status --switch --wait 60s` closes it now and proves the current frontier")
 	default:
 		fmt.Fprintf(e.Stdout, "the WAL archive does not protect the store: %s\n", storeChecksSummary(res.Checks, failed))
 		writeStoreChecks(e.Stdout, res.Checks)
 		if res.FirstMissing != "" {
 			fmt.Fprintf(e.Stdout, "  first missing segment: %s\n", res.FirstMissing)
 		}
-		if res.Ack != nil && !res.Ack.Covered {
+		if res.Ack != nil && !res.Ack.Covered && res.Ack.Uncovered != "" {
 			fmt.Fprintf(e.Stdout, "  the archive does not cover %s: %s\n", res.Ack.LSN, res.Ack.Uncovered)
 		}
 		fmt.Fprintln(e.Stdout, "`quartermaster store wal status --json` has the LSNs and every check")
@@ -1116,9 +1140,47 @@ func storeWALStatusCmd(e storeOpsEnv, args []string) error {
 		return err
 	}
 	if !res.OK {
+		if storeWALStatusOnlyLagging(res) {
+			return errors.New("store wal status refused: the archive does not cover the acknowledged frontier yet")
+		}
 		return errors.New("store wal status refused: the archive does not protect the store; see failed checks above")
 	}
 	return nil
+}
+
+// storeWALStatusOnlyLagging says whether the single thing wrong is that
+// the archive stops exactly where the segment PostgreSQL is still writing
+// begins. Doctor already refuses a failing or stuck archiver and the range
+// check already read every segment in the range, so a gap, corruption, a
+// missing base backup or a backlog of completed segments each fail some
+// other check — or leave the archive more than one segment behind the
+// flushed frontier — and none of them gets the gentle wording.
+func storeWALStatusOnlyLagging(res storeWALStatusResult) bool {
+	if res.OK || !res.MediaLossProtected || res.Ack == nil || res.Ack.Covered || res.ArchivedThrough == "" || res.FirstMissing == "" || res.WALSegmentSize <= 0 {
+		return false
+	}
+	ackFailed := false
+	for _, c := range res.Checks {
+		if c.Name == "wal_ack" && !c.OK {
+			ackFailed = true
+		} else if !c.OK {
+			return false
+		}
+	}
+	if !ackFailed {
+		return false
+	}
+	archived, err := parsePGLSN(res.ArchivedLSN)
+	if err != nil {
+		return false
+	}
+	flushed, err := parsePGLSN(res.FlushedLSN)
+	if err != nil {
+		return false
+	}
+	// The archived frontier is exclusive, so it should be the first byte
+	// of the segment holding everything flushed.
+	return archived == walSegStart(walSegNo(flushed, res.WALSegmentSize), res.WALSegmentSize)
 }
 
 // storeWALStatus is the release gate. With --wait it re-evaluates the whole
@@ -1129,6 +1191,12 @@ func storeWALStatus(e storeOpsEnv, pf storePathFlags, o storeWALStatusOptions) (
 	e = e.withDefaults()
 	if o.AckLSN != "" && o.AckCurrent {
 		return storeWALStatusResult{Format: storeWALStatusFormat}, errors.New("store wal status: pass --ack-lsn or --ack-current, not both")
+	}
+	if o.Timeout < 0 {
+		return storeWALStatusResult{Format: storeWALStatusFormat}, errors.New("store wal status: --timeout cannot be negative")
+	}
+	if o.Timeout == 0 {
+		o.Timeout = storeWALStatusDefaultTimeout
 	}
 	if o.AckLSN == "" {
 		o.AckCurrent = true // never report success without checking a frontier
@@ -1158,11 +1226,30 @@ func storeWALStatus(e storeOpsEnv, pf storePathFlags, o storeWALStatusOptions) (
 	cache := newWALVerifyCache()
 	var firstID string
 	for {
-		res, err := storeWALStatusOnce(e, pf, o, ackArg, bins, walDumpBin, cache, &switched)
-		id := fmt.Sprintf("%s/%s/%d", res.InstallationID, res.SystemIdentifier, res.Timeline)
+		// Each evaluation gets its own bound, so --wait can outlast one
+		// slow read without any single read hanging the command. The
+		// context reaches doctor's psql, the archive verification, and
+		// pg_waldump/pg_verifybackup alike; a piece that runs out of time
+		// fails its check by name rather than leaving the operator
+		// watching a silent process.
+		eval := e
+		ctx, cancel := context.WithTimeout(e.Ctx, o.Timeout)
+		eval.Ctx = ctx
+		res, err := storeWALStatusOnce(eval, pf, o, ackArg, bins, walDumpBin, cache, &switched)
+		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) && e.Ctx.Err() == nil
+		cancel()
+		if timedOut && !res.OK {
+			res.Checks = append(res.Checks, storeCheckResult{Name: "wal_timeout", OK: false, Detail: fmt.Sprintf("one evaluation did not finish within %s, so this is not a complete answer; the failed checks above name the piece that ran out of time, and --timeout raises the bound", o.Timeout)})
+		}
+		// A poll that died in doctor has no identity to compare; calling
+		// that an identity change would bury the timeout it actually hit.
+		id := ""
+		if res.SystemIdentifier != "" && res.Timeline != 0 {
+			id = fmt.Sprintf("%s/%s/%d", res.InstallationID, res.SystemIdentifier, res.Timeline)
+		}
 		if firstID == "" {
 			firstID = id
-		} else if firstID != id {
+		} else if id != "" && firstID != id {
 			res.OK, res.MediaLossProtected = false, false
 			return res, errors.New("source identity or timeline changed while waiting for WAL coverage")
 		}
@@ -1180,7 +1267,10 @@ func storeWALStatus(e storeOpsEnv, pf storePathFlags, o storeWALStatusOptions) (
 		if res.Ack != nil {
 			res.Ack.WaitedMS = time.Since(start).Milliseconds()
 		}
-		if err != nil || res.OK || res.BaseBackup == nil || res.Ack == nil || res.Ack.Uncovered == "" || !time.Now().Before(deadline) {
+		// A timed-out evaluation ends the wait. Retrying one could run
+		// pg_switch_wal again after the server already took the first
+		// switch, and the operator asked for a bound, not a loop of them.
+		if timedOut || err != nil || res.OK || res.BaseBackup == nil || res.Ack == nil || res.Ack.Uncovered == "" || !time.Now().Before(deadline) {
 			return res, err
 		}
 		select {
@@ -1305,7 +1395,7 @@ func storeWALStatusOnce(e storeOpsEnv, pf storePathFlags, o storeWALStatusOption
 	}
 	if ok {
 		proof := walRangeCheck{sync: (*os.File).Sync, device: doc.WAL.FailureDomain.ArchiveDev, statusDir: filepath.Join(paths.PGData, "pg_wal", "archive_status"), cache: cache}
-		if err := archive.verifySegments(path, walSegNo(baseStart, segSize), last, segSize, snap.SystemIdentifier, proof); err != nil {
+		if err := archive.verifySegments(e.Ctx, path, walSegNo(baseStart, segSize), last, segSize, snap.SystemIdentifier, proof); err != nil {
 			if errors.Is(err, errWALPending) {
 				res.Ack.Uncovered = err.Error() // eligible to retry under --wait
 			}
@@ -1325,7 +1415,12 @@ func storeWALStatusOnce(e storeOpsEnv, pf storePathFlags, o storeWALStatusOption
 			return res, nil
 		}
 	}
-	if ok && targetErr == nil && last >= need && storeChecksOK(res.Checks) {
+	// The base gets verified whenever the range around it is sound, not
+	// only when the ack happens to be covered. Selecting a base reads its
+	// manifest and stats a directory; a status that skipped pg_verifybackup
+	// on the ordinary lagging path could call a corrupt or same-device base
+	// healthy lag.
+	if ok && targetErr == nil && storeChecksOK(res.Checks) {
 		if err := storeBaseDevice(paths, base.dataPath()); err != nil {
 			add("wal_base_device", false, err.Error())
 			return res, nil
@@ -1334,7 +1429,7 @@ func storeWALStatusOnce(e storeOpsEnv, pf storePathFlags, o storeWALStatusOption
 			add("wal_base_integrity", false, err.Error())
 			return res, nil
 		}
-		res.Ack.Covered = true
+		res.Ack.Covered = last >= need
 	}
 	if res.Ack.Covered {
 		add("wal_ack", true, fmt.Sprintf("base %s is consistent by %s and the durable archive covers the exact target segment", base.ID, res.Ack.LSN))

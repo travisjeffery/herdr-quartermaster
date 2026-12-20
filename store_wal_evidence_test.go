@@ -188,7 +188,7 @@ func TestStoreWALVerifySegmentsCache(t *testing.T) {
 			return f.Sync()
 		},
 	}
-	if err := a.verifySegments(path, 1, 1, size, "1234", check); !errors.Is(err, syncFault) {
+	if err := a.verifySegments(context.Background(), path, 1, 1, size, "1234", check); !errors.Is(err, syncFault) {
 		t.Fatalf("dir sync failure: %v", err)
 	}
 	synced = nil
@@ -196,7 +196,7 @@ func TestStoreWALVerifySegmentsCache(t *testing.T) {
 		synced = append(synced, f.Name())
 		return f.Sync()
 	}
-	if err := a.verifySegments(path, 1, 1, size, "1234", check); err != nil {
+	if err := a.verifySegments(context.Background(), path, 1, 1, size, "1234", check); err != nil {
 		t.Fatalf("retry after failed dir sync: %v", err)
 	}
 	if !slices.Equal(synced, []string{file1, archiveDir}) {
@@ -205,7 +205,7 @@ func TestStoreWALVerifySegmentsCache(t *testing.T) {
 
 	// Second poll with unchanged files must perform zero file or dir fsyncs.
 	synced = nil
-	if err := a.verifySegments(path, 1, 1, size, "1234", check); err != nil {
+	if err := a.verifySegments(context.Background(), path, 1, 1, size, "1234", check); err != nil {
 		t.Fatalf("cached poll: %v", err)
 	}
 	if len(synced) != 0 {
@@ -216,7 +216,7 @@ func TestStoreWALVerifySegmentsCache(t *testing.T) {
 	ready1 := filepath.Join(statusDir, seg1+".ready")
 	write(ready1, nil)
 	synced = nil
-	if err := a.verifySegments(path, 1, 1, size, "1234", check); !errors.Is(err, errWALPending) {
+	if err := a.verifySegments(context.Background(), path, 1, 1, size, "1234", check); !errors.Is(err, errWALPending) {
 		t.Fatalf("pending .ready ignored on cache hit: %v", err)
 	}
 	if len(synced) != 0 {
@@ -233,7 +233,7 @@ func TestStoreWALVerifySegmentsCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	synced = nil
-	if err := a.verifySegments(path, 1, 2, size, "1234", check); err != nil {
+	if err := a.verifySegments(context.Background(), path, 1, 2, size, "1234", check); err != nil {
 		t.Fatalf("poll with new seg2: %v", err)
 	}
 	if !slices.Equal(synced, []string{file2, archiveDir}) {
@@ -248,7 +248,7 @@ func TestStoreWALVerifySegmentsCache(t *testing.T) {
 	if err := os.Rename(tmp, file1); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.verifySegments(path, 1, 2, size, "1234", check); err == nil {
+	if err := a.verifySegments(context.Background(), path, 1, 2, size, "1234", check); err == nil {
 		t.Fatal("replaced corrupt segment passed through cache")
 	}
 }

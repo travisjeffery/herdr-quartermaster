@@ -266,7 +266,7 @@ func waitStoreWALArchived(ctx context.Context, archiveDir string, tli uint32, fr
 		}
 		last, ok, missing := archive.archivedThrough(path, fromSeg, segSize)
 		if ok && last >= toSeg {
-			err := archive.verifySegments(path, fromSeg, toSeg, segSize, system, proof)
+			err := archive.verifySegments(ctx, path, fromSeg, toSeg, segSize, system, proof)
 			if err == nil {
 				return walSegmentName(walTimelineForSegment(path, toSeg, segSize), toSeg, segSize), nil
 			}
@@ -829,7 +829,7 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 			return fail("base_backup", err)
 		}
 		if ok && last >= needSeg {
-			if err := archive.verifySegments(path, startSeg, needSeg, segSize, base.SystemIdentifier, walRangeCheck{cache: verifyCache}); err != nil {
+			if err := archive.verifySegments(e.Ctx, path, startSeg, needSeg, segSize, base.SystemIdentifier, walRangeCheck{cache: verifyCache}); err != nil {
 				return fail("required_wal", err)
 			}
 			resolvedNeed, isStraddled, rerr := archive.resolveExactWALTarget(e.Ctx, walDumpBin, path, target, last, segSize, verifyCache)
@@ -862,7 +862,7 @@ func storeRecover(e storeOpsEnv, pf storePathFlags, o storeRecoverOptions) (stor
 		}
 		return fail("required_wal", fmt.Errorf("the archive holds %s from %s; recovery to the target needs %s through %s, and %s is missing: refusing to restore a point that is not covered%s", got, res.RequiredFrom, res.RequiredFrom, res.RequiredThrough, missing, hint))
 	}
-	if err := archive.verifySegments(path, startSeg, needSeg, segSize, base.SystemIdentifier, walRangeCheck{cache: verifyCache}); err != nil {
+	if err := archive.verifySegments(e.Ctx, path, startSeg, needSeg, segSize, base.SystemIdentifier, walRangeCheck{cache: verifyCache}); err != nil {
 		return fail("required_wal", err)
 	}
 	add("required_wal", true, fmt.Sprintf("%s through %s verified along timeline %d (archived frontier %s)", res.RequiredFrom, res.RequiredThrough, tli, res.ArchivedLSN))

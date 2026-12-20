@@ -83,6 +83,24 @@ the primary. `ack.uncovered` reports the missing interval. `--ack-current`
 samples the current flush LSN, not an independent acknowledgement. `--switch`
 asks PG to complete the current segment; it does not itself guarantee archival.
 
+That verification covers every segment since the base backup it selected, and
+the archive grows by a segment per `archive_timeout` whether or not the store
+was busy — about 1,400 segments a day at the 60s default. The segments are
+read in parallel, and `--timeout` (5m by default) bounds one evaluation, so a
+stuck segment read or a server that stopped answering fails its check by name
+instead of hanging the command. Directory metadata on a hung mount can still
+block before the reads start — nothing in-process can interrupt that — but a
+timed-out evaluation says how far it got and never
+reports `ok`. Take base backups on a cadence anyway. Nothing schedules them
+yet, and an old base makes every status check re-read the whole archive since
+it was taken and every recovery replay that much WAL.
+
+Without `--switch`, a healthy store normally refuses: everything completed is
+archived, and the segment PostgreSQL is still writing isn't, because it isn't
+finished. The plain output says exactly that when the archive stops where the
+current segment begins and nothing else failed, while `ok` stays false and the
+exit stays nonzero — the gate still hasn't proved the frontier you asked for.
+
 ## Rehearse or restore
 
 Keep all application writers, remote clients and delivery processes fenced.

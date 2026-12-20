@@ -107,7 +107,7 @@ const storeUsage = `usage:
   quartermaster store basebackup [options] [--allow-same-device] [--wait DUR] [--json]
   quartermaster store recover [options] (--target-lsn LSN | --target-latest) [--base ID]
                               [--target-timeline latest|N] [--into DIR | --drill] [--timeout DUR] [--json]
-  quartermaster store wal status [options] [--ack-lsn LSN | --ack-current] [--switch] [--wait DUR] [--json]
+  quartermaster store wal status [options] [--ack-lsn LSN | --ack-current] [--switch] [--wait DUR] [--timeout DUR] [--json]
   quartermaster store wal push --archive-dir DIR PATH NAME   (the managed archive_command)
   quartermaster store restore [options] --file PATH [--into DIR] [--json]
   quartermaster store restore-verify [options] [--file PATH] [--offline] [--no-health] [--json]
