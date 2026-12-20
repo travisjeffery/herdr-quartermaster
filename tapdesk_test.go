@@ -680,7 +680,7 @@ func TestTapDeskAppUnitSuites(t *testing.T) {
 	if err != nil {
 		t.Skip("node not available in PATH")
 	}
-	for _, suite := range []string{"desk_model_test.mjs", "desk_chat_model_test.mjs"} {
+	for _, suite := range []string{"desk_model_test.mjs", "desk_chat_model_test.mjs", "desk_app_test.mjs"} {
 		cmd := exec.Command(nodeBin, "--test", filepath.Join("web", "inbox", suite))
 		out, err := cmd.CombinedOutput()
 		if err != nil {
