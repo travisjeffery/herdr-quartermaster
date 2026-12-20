@@ -120,6 +120,7 @@ func (s *rpcSupervisor) submit(req rpcRequest) rpcReply {
 		s.steeringInFlight, s.steeringQueueSeen = true, false
 	}
 	s.status.Phase = "working"
+	s.status.Unprompted = false // a receipt exists now; the session has been spoken to
 	s.status.Seq++
 	err = s.saveLocked()
 	s.mu.Unlock()

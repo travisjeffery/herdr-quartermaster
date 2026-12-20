@@ -564,18 +564,37 @@ to the same private Unix socket; no request is replayed on reconnect.
 After pi exits, `rpc resume` (or `resume <task>` for one explicitly named native
 worker) opens **the exact session file returned by pi's `get_state`**. This
 restores conversation history, not an interrupted tool, running shell, pending
-queue or automatic continuation. It sends **no resume prompt**: inspect the
+queue or automatic continuation. It sends **no resume prompt** for a saved
+conversation: inspect the
 receipt/events and explicitly tell the worker what to continue. Calling resume
 on a live supervisor only reconnects. There is no automatic restart after a
 host reboot, and batch resume does not implicitly convert native workers.
 
 Recovery fails closed if saved status is malformed or missing beside prior
-launch artifacts, or if the supervisor died before persisting the first
-`get_state` identity. The supervisor persists a launch intent before starting
-pi, so that window cannot be mistaken for a fresh launch. Inspect the retained
-session/event artifacts and explicitly repair metadata only after verifying
-both prior PIDs exited and the exact session identity. No automatic guessing,
-new-session fallback, or force-resume command is provided.
+launch artifacts. The supervisor persists a launch intent before starting
+pi, so a crash in that window cannot be mistaken for a fresh launch. Inspect
+the retained session/event artifacts and explicitly repair metadata only
+after verifying both prior PIDs exited and the exact session identity. No
+automatic guessing or force-resume command is provided.
+
+The one fenced exception is a plain worker whose first start died before any
+prompt reached it. pi buffers a fresh session until its first assistant
+response, so a startup timeout can leave `status.json` naming a session file
+that was never written (the late `get_state` answer still arrives during the
+shutdown drain), or holding no identity at all when pi died before answering.
+There is no conversation to lose in either shape, and the supervisor proves
+that negative before it acts: no request receipts, because Quartermaster
+writes one before sending any prompt or steer, and a complete event log with
+no turn in it, because a turn an extension started would still record an
+`agent_start`. A retention gap, a torn log, a session file with anything in
+it, a rotation, or an adopted, handed-off or forked reservation each break
+the proof, and resume refuses as it always has. With the proof, resume starts
+the same session id fresh and sends the brief the interrupted dispatch never
+delivered, unless the task isn't `in_progress` or is on hold, in which case
+the worker stays idle and resume says why. A worker that did run and then lost
+its session file still refuses. The first `get_state` also gets 90 seconds
+rather than 30, since a cold pi under load regularly needs just over 30 to
+answer it, and the wait for the supervisor's socket clears that budget.
 
 An exclusive flock is held by the supervisor and inherited by pi. A new
 supervisor also refuses a potentially live previous child PID. Git refuses

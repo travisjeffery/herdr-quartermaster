@@ -412,7 +412,7 @@ func rpcStart(id string) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	deadline := time.NewTimer(35 * time.Second)
+	deadline := time.NewTimer(rpcStartupWait())
 	defer deadline.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
@@ -746,7 +746,12 @@ func rpcResume(cfg Config, id, by string) (string, error) {
 		if r.Status.Phase == "stopping" {
 			return "", errors.New("worker still owns its session while stopping; inspect, do not restart or replay")
 		}
-		return fmt.Sprintf("reconnected to %s (%s); no prompt sent", id, r.Status.Phase), nil
+		// A recovered first start that's up but still unprompted — the
+		// resume that started it died before briefing it, say — falls
+		// through, so this resume finishes the job under the same locks.
+		if !r.Status.Unprompted {
+			return fmt.Sprintf("reconnected to %s (%s); no prompt sent", id, r.Status.Phase), nil
+		}
 	}
 	b, err := (Tasks{}).Show(id)
 	if err != nil {
@@ -779,8 +784,25 @@ func rpcResume(cfg Config, id, by string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err = rpcStart(id); err != nil {
+	if err = startRPCSupervisor(id); err != nil {
 		return "", err
+	}
+	// A worker whose first start died before any prompt comes up fresh with
+	// no brief (rpcfirststart.go). Finishing the interrupted dispatch is
+	// resume's job here; telling it to "continue" a conversation it never
+	// had wouldn't recover anything.
+	if r, err := rpcClient(id, rpcRequest{Op: "status"}); err == nil && r.Status != nil && r.Status.Unprompted {
+		if r.Status.Phase != "idle" {
+			return fmt.Sprintf("started %s fresh — its first start died before any prompt — but it's %s, so no brief was sent; inspect rpc status/events", id, r.Status.Phase), nil
+		}
+		msg, err := rpcBriefRecoveredWorker(cfg, b)
+		if err != nil {
+			return "", err
+		}
+		if auto != "" {
+			_ = (Tasks{}).Note(id, auto+" "+msg)
+		}
+		return msg, nil
 	}
 	if auto != "" {
 		_ = (Tasks{}).Note(id, auto+" resumed saved pi-rpc conversation; in-flight work and queued prompts not replayed")

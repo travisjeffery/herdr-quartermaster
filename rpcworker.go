@@ -25,6 +25,12 @@ import (
 
 const rpcBackend = "pi-rpc"
 
+// rpcInterruptedError is the error a supervisor leaves when pi or the
+// supervisor itself dies outside an explicit stop. It says nothing about
+// a conversation existing, which the unprompted-first-start proof relies
+// on telling apart from a dialog error (rpcfirststart.go).
+const rpcInterruptedError = "pi/supervisor interrupted; inspect events/stderr; resume restores saved conversation, not in-flight work"
+
 var rpcIDRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$`)
 
 func rpcRoot() string            { return filepath.Join(stateDir(), "rpc") }
@@ -189,6 +195,11 @@ type rpcStatus struct {
 	// legitimately not the one its reservation names any more.
 	Rotations   int    `json:"rotations,omitempty"`
 	RotatedFrom string `json:"rotated_from,omitempty"`
+	// Unprompted marks a session a resume started fresh because the
+	// worker's first start died before any prompt reached it
+	// (rpcfirststart.go). The worker has no brief yet, so resume sends
+	// one; the first admitted prompt or turn clears the mark.
+	Unprompted bool `json:"unprompted,omitempty"`
 }
 type rpcReceipt struct {
 	Operation     string    `json:"operation,omitempty"`
@@ -324,6 +335,7 @@ func (s *rpcSupervisor) event(raw []byte, rec rpcRecord) error {
 		if s.status.Error == "" {
 			s.phaseLocked("working")
 		}
+		s.status.Unprompted = false
 		s.status.Seq++
 	case "agent_settled":
 		if s.status.Phase != "blocked" {
@@ -605,8 +617,16 @@ func rpcServe(cfg Config, id string) error {
 		return errors.New("fork preparation incomplete; inspect fork-status, never replay")
 	}
 	prev, err := rpcPreviousStatus(id)
+	// A first start that died before pi answered get_state has no session
+	// identity to resume, but also no conversation to lose when the
+	// receipts and the event log prove no prompt ever reached it
+	// (rpcfirststart.go). Every other missing identity keeps refusing.
+	recovered := false
 	if err != nil {
-		return err
+		if !errors.Is(err, errRPCNoSessionIdentity) || !rpcUnpromptedFirstStart(id, w, prev) {
+			return err
+		}
+		recovered = true
 	}
 	if w.Fork != nil {
 		if err := rpcForkValidate(w, prev); err != nil {
@@ -670,21 +690,39 @@ func rpcServe(cfg Config, id string) error {
 			}
 		}
 	}
-	// pi writes a session file at its first entry, so a session a rotation
-	// started and no prompt ever reached has no file to resume. The pending
-	// handoff brief naming it is the proof nothing is being lost: start
-	// that same session id fresh, and the brief still rides its first
-	// prompt. Any other missing file refuses, as it always has.
+	// pi buffers a session until its first assistant response, so a session
+	// no prompt ever reached has no file to resume — one a rotation started,
+	// or the worker's very first when startup timed out and the late
+	// get_state answer still named the phantom file. Each needs its own
+	// proof nothing is being lost: the pending handoff brief naming the
+	// rotated session, or empty receipts and a complete event log with no
+	// turn in it for a first start (rpcfirststart.go). With that proof the
+	// same session id starts fresh, and an empty file pi did create goes,
+	// since it can hold no transcript and pi may choke scanning it. Any
+	// other missing or empty file refuses, as it always has.
 	unusedRotation := false
 	if prev.SessionFile != "" {
-		if _, err = os.Stat(prev.SessionFile); err != nil {
-			if !errors.Is(err, fs.ErrNotExist) || !rpcUnusedRotation(id, prev) {
-				return fmt.Errorf("saved pi session unavailable: %w", err)
-			}
+		fi, statErr := os.Stat(prev.SessionFile)
+		empty := statErr == nil && fi.Mode().IsRegular() && fi.Size() == 0
+		switch {
+		case statErr == nil && !empty:
+		case (errors.Is(statErr, fs.ErrNotExist) || empty) && rpcUnusedRotation(id, prev):
 			unusedRotation = true
+		case (errors.Is(statErr, fs.ErrNotExist) || empty) && rpcUnpromptedFirstStart(id, w, prev):
+			recovered = true
+		case empty:
+			return fmt.Errorf("saved pi session unavailable: %s is empty, and the receipts or events show a conversation may have existed", prev.SessionFile)
+		default:
+			return fmt.Errorf("saved pi session unavailable: %w", statErr)
+		}
+		if empty && (unusedRotation || recovered) {
+			if err = os.Remove(prev.SessionFile); err != nil {
+				return err
+			}
 		}
 	}
-	if unusedRotation {
+	s.status.Unprompted = recovered
+	if unusedRotation || (recovered && prev.SessionFile != "") {
 		args = append(args, "--session-id", prev.SessionID, "--session-dir", filepath.Dir(prev.SessionFile))
 		prev.SessionFile, s.status.SessionFile = "", ""
 	} else if prev.SessionFile != "" {
@@ -735,9 +773,9 @@ func rpcServe(cfg Config, id string) error {
 	}
 	defer func() { p.stop(); <-p.exited; <-p.drained }()
 	// Ready only after pi identifies the real session. Never invent a path.
-	initial, err := p.call(rpcID(), "get_state", nil, 30*time.Second)
+	initial, err := p.call(rpcID(), "get_state", nil, rpcStartupStateTimeout)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w; no prompt was sent, so a later resume can start this worker fresh", err)
 	}
 	var identity struct {
 		SessionID   string `json:"sessionId"`
@@ -747,15 +785,20 @@ func rpcServe(cfg Config, id string) error {
 		return err
 	}
 	if identity.SessionID == "" || identity.SessionFile == "" || (prev.SessionFile != "" && (identity.SessionID != prev.SessionID || identity.SessionFile != prev.SessionFile)) ||
-		(unusedRotation && identity.SessionID != prev.SessionID) {
+		((unusedRotation || recovered) && prev.SessionID != "" && identity.SessionID != prev.SessionID) ||
+		(recovered && prev.SessionID == "" && identity.SessionID != id) {
 		return errors.New("pi did not confirm the exact persistent session identity")
 	}
-	if unusedRotation {
-		// pi named the fresh file itself; point the pending brief at it.
+	if unusedRotation || recovered {
+		// pi named the fresh file itself. The event handler won't record it
+		// when a session id was already saved, so take the identity from
+		// the answer this launch validated.
 		s.mu.Lock()
 		s.status.SessionID, s.status.SessionFile = identity.SessionID, identity.SessionFile
 		s.mu.Unlock()
-		rpcRepointRotationPending(id, identity.SessionID, identity.SessionFile)
+		if unusedRotation {
+			rpcRepointRotationPending(id, identity.SessionID, identity.SessionFile)
+		}
 	}
 	// The explicitly loaded guard must be alive before any managed prompt.
 	// Transport-only fixtures omit this flag; dispatch always supplies it.
@@ -879,19 +922,25 @@ func rpcServe(cfg Config, id string) error {
 	case <-s.stop:
 	default:
 		s.status.Phase = "failed"
-		s.status.Error = "pi/supervisor interrupted; inspect events/stderr; resume restores saved conversation, not in-flight work"
+		s.status.Error = rpcInterruptedError
 	}
 	return s.saveLocked()
 }
 
+// errRPCNoSessionIdentity is the one previous-status failure a resume may
+// recover from, and only with the unprompted-first-start proof
+// (rpcfirststart.go). Corrupt or missing status never qualifies.
+var errRPCNoSessionIdentity = errors.New("prior launch has no confirmed session identity; inspect events/sessions and repair metadata explicitly before resuming")
+
 // Absence is a first launch only when no launch artifacts exist. Neither
-// corrupt/missing status nor a crash before get_state authorizes a new session.
+// corrupt/missing status nor a crash before get_state authorizes a new
+// session on its own; the supervisor adds the one fenced exception.
 func rpcPreviousStatus(id string) (rpcStatus, error) {
 	var prev rpcStatus
 	err := rpcLoad(filepath.Join(rpcDir(id), "status.json"), &prev)
 	if err == nil {
 		if prev.SessionID == "" || prev.SessionFile == "" {
-			return prev, errors.New("prior launch has no confirmed session identity; inspect events/sessions and repair metadata explicitly before resuming")
+			return prev, errRPCNoSessionIdentity
 		}
 		return prev, nil
 	}
