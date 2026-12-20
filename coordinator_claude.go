@@ -469,10 +469,8 @@ func restartClaudeLayer2Cmd(cfg Config, env coordinatorCLIEnv, args []string, ou
 }
 
 // claudeLayer2StatusLine is `coordinator status`'s Layer 2 line under the
-// Claude harness, stable for scripts:
-//
-//	claude <pane>, idle|working|blocked|<herdr status>, session <id>|none
-//	claude down, session <id>|none
+// Claude harness. It says the state and, when Layer 2 is down, whether a
+// session was saved to resume; --json has the session id.
 func claudeLayer2StatusLine(s coordinatorLayerStatus) string {
 	// Whether a session exists to resume is the point; its id is in --json.
 	if !s.Alive {

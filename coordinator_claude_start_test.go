@@ -175,7 +175,7 @@ func TestClaudeLayer2StatusLine(t *testing.T) {
 	if err := os.MkdirAll(coordinatorHome(), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := layer2LayerStatus(cfg, map[string]Agent{}, nil).line(); got != "claude down, session none" {
+	if got := layer2LayerStatus(cfg, map[string]Agent{}, nil).line(); got != "claude down, no session to resume" {
 		t.Fatalf("down: %q", got)
 	}
 	if err := rpcSave(layer2SessionPath(), layer2Session{SessionID: "sess-7"}); err != nil {
@@ -183,14 +183,14 @@ func TestClaudeLayer2StatusLine(t *testing.T) {
 	}
 	for status, want := range map[string]string{"idle": "idle", "done": "idle", "working": "working", "blocked": "blocked"} {
 		byName := map[string]Agent{"quartermaster": {Name: "quartermaster", PaneID: "w5:p1", Status: status, Cwd: coordinatorHome()}}
-		if got := layer2LayerStatus(cfg, byName, nil).line(); got != "claude w5:p1, "+want+", session sess-7" {
+		if got := layer2LayerStatus(cfg, byName, nil).line(); got != "claude "+want+", pane w5:p1" {
 			t.Fatalf("%s: %q", status, got)
 		}
 	}
 	// A herdr Layer 2 without the harness keeps its own line.
 	pi := delegatedTestConfig("claude")
 	byName := map[string]Agent{"quartermaster": {Name: "quartermaster", PaneID: "w5:p1", Status: "idle", Cwd: coordinatorHome()}}
-	if got := layer2LayerStatus(pi, byName, nil).line(); strings.HasPrefix(got, "claude w5:p1,") {
+	if got := layer2LayerStatus(pi, byName, nil).line(); strings.HasPrefix(got, "claude idle, pane") {
 		t.Fatalf("herdr Layer 2 without the harness: %q", got)
 	}
 }
