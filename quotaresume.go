@@ -341,7 +341,7 @@ func modelPoolOf(ref string) string {
 	case "acp":
 		lower := strings.ToLower(id)
 		switch {
-		case strings.HasPrefix(lower, "claude"):
+		case strings.HasPrefix(lower, "claude-sub/"):
 			return "claude"
 		case strings.HasPrefix(lower, "muse"):
 			return "meta"

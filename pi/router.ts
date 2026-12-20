@@ -175,7 +175,7 @@ export function poolOf(ref) {
   if (!prov) return "";
   if (prov === "acp") {
     const id = String(ref).slice(String(ref).indexOf("/") + 1).toLowerCase();
-    if (id.startsWith("claude")) return "claude";
+    if (id.startsWith("claude-sub/")) return "claude";
     if (id.startsWith("muse")) return "meta";
     return "acp";
   }
@@ -237,7 +237,11 @@ export function thresholdsFor(cfg, refOrProvider) {
     const isRef = typeof refOrProvider === "string" && refOrProvider.includes("/");
     const prov = isRef ? providerOf(refOrProvider) : String(refOrProvider || "").trim().toLowerCase();
     const alias = isRef ? quotaKeyForModel(refOrProvider) : quotaKeyForProvider(prov);
-    const entry = (prov && providers[prov]) || (alias && providers[alias]) || null;
+    const entry =
+      (prov && providers[prov]) ||
+      (alias && providers[alias]) ||
+      (alias === "claude" && providers.anthropic) ||
+      null;
     if (entry && typeof entry === "object") {
       const th = pctOr(entry.threshold_pct, globalTh);
       let rec = pctOr(entry.recover_pct, globalRec);
