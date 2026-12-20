@@ -1113,6 +1113,7 @@
     fact(now, 'Assignee', text(t.assignee));
     fact(now, 'Updated', [t.age && `${t.age} ago`, stamp(when(t.updated_at))].filter(Boolean).join(' · '));
     fact(now, 'Opened', [t.open_age, stamp(when(t.created_at))].filter(Boolean).join(' · '));
+    fact(now, 'Age', text(t.aging));
     fact(now, 'Closed', closed ? [stamp(when(t.closed_at)), t.close_reason].filter(Boolean).join(' · ') : '');
     if (now.childNodes.length) out.push(section('Now', now));
 

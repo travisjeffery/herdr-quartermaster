@@ -34,6 +34,7 @@ pr_green = true            # notify when an open non-draft PR is green & awaitin
 pr_ready = true            # notify when an open PR is ready to merge
 needs_me = true            # notify when a task enters needs_me or a worker hits an approval prompt
 blocked = true             # notify when a task enters blocked status
+quota = true               # notify once when a provider's quota is projected to run out before its window resets
 needs_me_summary = true    # include task ID + concise 1-line sanitized question/reason on needs_me
 cooldown_seconds = 60      # minimum interval between desktop notifications (coalesces bursts; 0 disables)
 ```

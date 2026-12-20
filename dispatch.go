@@ -209,19 +209,11 @@ func focusTask(cfg Config, h Herdr, id, kind, role string) (string, error) {
 // worker runs on the host --host names, else the one the task's host: label
 // records, else local; the task is labelled with where it went.
 func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
-	backend := o.Backend
-	implicitBackend := backend == ""
-	if implicitBackend {
-		backend = cfg.WorkerBackend
-	}
-	if backend == rpcBackend && implicitBackend && o.Kind != "" && o.Kind != "pi" {
-		backend = "herdr"
-	}
+	implicitBackend := o.Backend == ""
+	backend := cfg.dispatchBackend(o, EffectiveRole{}, false)
 	if backend == rpcBackend {
 		showTask, haveTask, role, haveRole := inspectDispatchRPC(cfg, id, o, implicitBackend)
-		if implicitBackend && haveRole && roleUsesNonPiAgent(role) {
-			backend = "herdr"
-		} else {
+		if backend = cfg.dispatchBackend(o, role, haveRole); backend == rpcBackend {
 			if (o.Kind == "" || o.Kind == "pi") && !o.Focus && haveTask && (!haveRole || !roleUsesNonPiAgent(role)) {
 				lockTask := showTask
 				if haveRole {
@@ -413,13 +405,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 				return "", fmt.Errorf("workspace for %s (%s): %w", id, workdir, err)
 			}
 		}
-		if rn, ok := cfg.repoName(b); ok {
-			if rn != "" {
-				repoRef = cfg.Repos[rn]
-			} else {
-				repoRef = cfg.Repo
-			}
-		}
+		repoRef = cfg.roleRepoRef(b)
 	}
 	if role.Name == roleAutoresearch {
 		_, arManifestPath, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
@@ -466,7 +452,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	// A brief is what a starting worker should read, not a stale level notice.
 	clearAutonomyNotice(host, name)
-	text := briefForRoleWithForge(cfg, b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
+	text := workerBrief(cfg, b, role, roleInstr, briefPlan{Branch: branch, Workdir: workdir, RepoRef: repoRef})
 	if auto != "" {
 		// The step is done once the worktree/role workspace is up; a failed
 		// brief still leaves the dispatch on record.
