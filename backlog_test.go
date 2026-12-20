@@ -125,7 +125,7 @@ func (f *fakeBacklog) env() BacklogEnv {
 		},
 		event:    func(e Event) error { f.events = append(f.events, e); return nil },
 		journal:  func(r journalRecord) error { f.journal = append(f.journal, r); return nil },
-		snoozes:  func() SnoozeState { return f.snooze },
+		snoozes:  func() (SnoozeState, error) { return f.snooze, nil },
 		holds:    func() (map[string]bool, error) { return f.holds, nil },
 		timers:   func() (map[string]bool, error) { return f.timers, nil },
 		watches:  func() (map[string]bool, error) { return f.watches, nil },
@@ -691,5 +691,126 @@ func TestDigestFoldsExpiriesIntoOneLine(t *testing.T) {
 	}
 	if len(doc.Expired) != 5 || doc.Summary.Expired != 5 || doc.Expired[0].Reason == "" || len(doc.Expiring) != 1 || doc.Expiring[0].ExpiresAt == nil || doc.Summary.Expiring != 1 {
 		t.Fatalf("digest JSON = %s; want the full expired and expiring lists", raw)
+	}
+}
+
+func TestBacklogReReadsSnoozeBeforeClosing(t *testing.T) {
+	f := newFakeBacklog(t)
+	now := f.now
+	b := Task{ID: "t-snoozed-mid-pass", Title: "Snoozed mid-pass", Status: StatusOpen, Type: "task", CreatedAt: now.Add(-65 * backlogDay), UpdatedAt: now.Add(-61 * backlogDay)}
+	f.tasks = []Task{b}
+	if err := saveBacklogState(BacklogState{
+		Checked: now.Add(-time.Hour),
+		Notices: map[string]BacklogNotice{
+			b.ID: {Since: now.Add(-8 * backlogDay), Touched: b.UpdatedAt, ExpiresAt: now.Add(-time.Hour)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env := f.env()
+	origShow := env.show
+	env.show = func(id string) (Task, error) {
+		// Simulate a snooze committed after newBacklogView snapshotted snoozes,
+		// without bumping the task's UpdatedAt.
+		f.snooze = SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{b.ID: {Until: now.Add(2 * backlogDay)}}}
+		return origShow(id)
+	}
+	rep, err := runBacklogPass(defaultConfig(), env, f.nonClosed(), nil, true, backlogOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.closed) != 0 || rep.Expired != 0 || rep.Kept != 1 {
+		t.Fatalf("rep = %+v, closed=%v; want kept=1 and not closed", rep, f.closed)
+	}
+}
+
+func TestBacklogFailsClosedOnSnoozeReadError(t *testing.T) {
+	f := newFakeBacklog(t)
+	now := f.now
+	b := Task{ID: "t-snooze-err", Title: "Snooze read fails", Status: StatusOpen, Type: "task", CreatedAt: now.Add(-65 * backlogDay), UpdatedAt: now.Add(-61 * backlogDay)}
+	f.tasks = []Task{b}
+	if err := saveBacklogState(BacklogState{
+		Checked: now.Add(-time.Hour),
+		Notices: map[string]BacklogNotice{
+			b.ID: {Since: now.Add(-8 * backlogDay), Touched: b.UpdatedAt, ExpiresAt: now.Add(-time.Hour)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env := f.env()
+	env.snoozes = func() (SnoozeState, error) {
+		return SnoozeState{}, errors.New("snooze store unavailable")
+	}
+	rep, err := runBacklogPass(defaultConfig(), env, f.nonClosed(), nil, true, backlogOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.closed) != 0 || rep.Expired != 0 || rep.Skipped == "" {
+		t.Fatalf("rep = %+v, closed=%v; want pass skipped and nothing closed", rep, f.closed)
+	}
+}
+
+func TestDigestIncludesReopenedExpiries(t *testing.T) {
+	now := backlogT0
+	prev := digestState{At: now.Add(-time.Hour), Tasks: map[string]Section{}, Auto: map[string]int{}}
+	reopened := Task{
+		ID:        "t-reopened",
+		Title:     "Came back",
+		Status:    StatusOpen,
+		Priority:  2,
+		Type:      "task",
+		CreatedAt: now.Add(-70 * backlogDay),
+		UpdatedAt: now.Add(-10 * time.Minute),
+		Notes:     "Closed: " + backlogExpiredPrefix + "untouched for 9 weeks with nothing holding it open.\nReopened: still matters\nAUTO: [worker] resumed after reopen",
+	}
+	stillClosed := Task{
+		ID:          "t-closed",
+		Title:       "Stayed closed",
+		Status:      StatusClosed,
+		Priority:    3,
+		ClosedAt:    now.Add(-20 * time.Minute),
+		CloseReason: backlogExpiredPrefix + "untouched for 9 weeks with nothing holding it open.",
+	}
+	journal := []journalRecord{
+		{At: now.Add(-30 * time.Minute), Kind: journalBacklog, Task: reopened.ID, Action: backlogExpired, Text: "expired t-reopened (Came back): untouched for 9 weeks"},
+		{At: now.Add(-20 * time.Minute), Kind: journalBacklog, Task: stillClosed.ID, Action: backlogExpired, Text: "expired t-closed (Stayed closed): untouched for 9 weeks"},
+	}
+	in := digestInputs{
+		cfg:     defaultConfig(),
+		open:    []Task{reopened},
+		closed:  []Task{stillClosed},
+		journal: journal,
+		agents:  map[string]Agent{},
+		prs:     map[string]DigestPR{},
+		branch:  map[string]string{},
+	}
+	d, _ := buildDigestFor(in, prev, in.cfg, now)
+
+	var expiredLines []string
+	for _, c := range d.Changes() {
+		if strings.HasPrefix(c, "expired: ") {
+			expiredLines = append(expiredLines, c)
+		}
+	}
+	if len(expiredLines) != 1 || !strings.Contains(expiredLines[0], "2 untouched tasks closed on their own") || !strings.Contains(expiredLines[0], "t-reopened") || !strings.Contains(expiredLines[0], "t-closed") {
+		t.Fatalf("expired lines = %q; want both reopened and still-closed expiries", expiredLines)
+	}
+	raw, err := renderDigestJSON(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Summary digestSummaryJSON   `json:"summary"`
+		Expired []digestExpiredJSON `json:"expired"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Expired) != 2 || doc.Summary.Expired != 2 {
+		t.Fatalf("digest JSON expired = %+v (summary=%d); want 2", doc.Expired, doc.Summary.Expired)
+	}
+	text := renderDigest(d)
+	if !strings.Contains(text, "resumed after reopen") {
+		t.Fatalf("digest text missing non-routine AUTO step on reopened task:\n%s", text)
 	}
 }

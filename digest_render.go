@@ -249,7 +249,9 @@ func (d Digest) humanChanges(top int, expand bool) ([]string, bool) {
 		closedIDs[c.Task] = true
 	}
 	for _, b := range d.Expired {
-		closedIDs[b.ID] = true
+		if b.Status == StatusClosed {
+			closedIDs[b.ID] = true
+		}
 	}
 	var steps []digestChange
 	bookkeeping, behind := 0, 0
