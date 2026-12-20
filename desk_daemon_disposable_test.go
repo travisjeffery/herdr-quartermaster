@@ -633,3 +633,34 @@ func TestDeskCarryWordingWhenOnlyAResultIsCarried(t *testing.T) {
 		t.Fatalf("forget left %+v", s.disposable.carry)
 	}
 }
+
+// A turn can settle before its prompt's response is processed (the response
+// handler's alreadySettled case), so by acceptance time the carry may hold a
+// newer automated turn — the one that turn itself just noted — and even a
+// newer rotation. Acceptance must clear only what the prompt delivered.
+func TestDeskCarryAcceptanceKeepsANewerAutomatedTurn(t *testing.T) {
+	newFakeDeskDaemonEnv(t)
+	if err := os.MkdirAll(deskDaemonDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := &deskAutomatedCarry{At: time.Unix(100, 0).UTC(), Text: "result A", Desk: "seen"}
+	newer := &deskAutomatedCarry{At: time.Unix(200, 0).UTC(), Text: "result B", Desk: "just landed"}
+	s := &deskDaemon{}
+	s.disposable.carryRPC = "rpc-1"
+	s.disposable.carrySent = deskCarry{Automated: old, Rotation: "rot-1"}
+	s.disposable.carry = deskCarry{Automated: newer, Rotation: "rot-2"}
+	s.carryAcceptedLocked(rpcRecord{ID: "rpc-1", Success: true}, "")
+	if s.disposable.carry.Automated == nil || s.disposable.carry.Automated.Text != "result B" {
+		t.Fatalf("acceptance dropped the newer automated turn: %+v", s.disposable.carry.Automated)
+	}
+	if s.disposable.carry.Rotation != "rot-2" {
+		t.Fatalf("acceptance cleared a newer rotation: %q", s.disposable.carry.Rotation)
+	}
+	// What the prompt did deliver still clears.
+	s.disposable.carryRPC = "rpc-2"
+	s.disposable.carrySent = deskCarry{Automated: newer, Rotation: "rot-2"}
+	s.carryAcceptedLocked(rpcRecord{ID: "rpc-2", Success: true}, "")
+	if s.disposable.carry.Automated != nil || s.disposable.carry.Rotation != "" {
+		t.Fatalf("delivered carry not cleared: %+v", s.disposable.carry)
+	}
+}

@@ -84,12 +84,17 @@ type deskCarry struct {
 // deskDisposable is the daemon's disposable-session state, guarded by s.mu.
 type deskDisposable struct {
 	carry    deskCarry
-	reply    string      // newest assistant text in the running turn
-	turns    int64       // s.settled when the current model session started
-	carryRPC string      // prompt request that carried the exchanges
-	timer    *time.Timer // wakes the deliverer to try the rotation again
-	retries  int         // refused preflights since retryAt settled
-	retryAt  int64       // the settled turn retries count against
+	reply    string // newest assistant text in the running turn
+	turns    int64  // s.settled when the current model session started
+	carryRPC string // prompt request that carried the exchanges
+	// carrySent is the rotation and automated turn that prompt carried, so
+	// its acceptance clears only what it actually delivered: the turn can
+	// settle (and note a newer automated turn, even rotate again) before
+	// the prompt's own response is processed.
+	carrySent deskCarry
+	timer     *time.Timer // wakes the deliverer to try the rotation again
+	retries   int         // refused preflights since retryAt settled
+	retryAt   int64       // the settled turn retries count against
 }
 
 // withDisposable applies [desk] disposable_sessions and rotate_idle_seconds.
@@ -310,7 +315,11 @@ func (s *deskDaemon) carryForPromptLocked(text string) string {
 		strings.HasPrefix(strings.TrimSpace(text), "/") {
 		return ""
 	}
-	return formatDeskCarry(c)
+	out := formatDeskCarry(c)
+	if out != "" {
+		s.disposable.carrySent = deskCarry{Automated: c.Automated, Rotation: c.Rotation}
+	}
+	return out
 }
 
 // carryAcceptedLocked records that the fresh session accepted the prompt
@@ -325,11 +334,18 @@ func (s *deskDaemon) carryAcceptedLocked(rec rpcRecord, disposition string) {
 		return
 	}
 	s.disposable.carryRPC = ""
+	sent := s.disposable.carrySent
+	s.disposable.carrySent = deskCarry{}
 	if !rec.Success || disposition == "handled" {
 		return
 	}
 	c := s.disposable.carry
-	c.Rotation, c.Automated = "", nil
+	if c.Rotation == sent.Rotation {
+		c.Rotation = ""
+	}
+	if c.Automated != nil && sent.Automated != nil && *c.Automated == *sent.Automated {
+		c.Automated = nil
+	}
 	if err := saveDeskCarry(c); err != nil {
 		s.meta.Error = "save desk carry: " + err.Error()
 		return
