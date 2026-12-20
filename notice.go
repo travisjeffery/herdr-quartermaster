@@ -39,7 +39,7 @@ func noticeNeedsYou(reason string) bool {
 }
 
 func noticeProblem(reason string) bool {
-	return reason == "blocked" || reason == desktopReasonDelegationStalled
+	return reason == "blocked" || reason == desktopReasonDelegationStalled || reason == desktopReasonQuotaPark || reason == desktopReasonModelAuth
 }
 
 // noticeNotifiable is what may interrupt a person at all. Checks going
@@ -61,6 +61,8 @@ func noticeNotifiable(reason string, cfg DesktopConfig) bool {
 		return desktopBool(cfg.PRReady, true)
 	case notifyReasonTaskDone:
 		return desktopBool(cfg.TaskDone, true)
+	case desktopReasonQuotaPark, desktopReasonModelAuth:
+		return desktopBool(cfg.Quota, true)
 	case desktopReasonDelegationStalled, decisionBatchEvent:
 		return true
 	case "pr_green":
@@ -151,6 +153,11 @@ func noticeLine(it noticeItem, cfg DesktopConfig) string {
 		return "A worker is waiting for approval"
 	case "blocked":
 		return "A task is blocked"
+	case desktopReasonQuotaPark, desktopReasonModelAuth:
+		if summary != "" {
+			return summary
+		}
+		return "Work is waiting for a model"
 	case desktopReasonDelegationStalled:
 		if summary != "" {
 			return summary

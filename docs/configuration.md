@@ -224,6 +224,10 @@ cooldown_seconds = 60     # minimum interval between desktop alerts; bursts coal
 max_retries = 2           # max auto-nudges per stall episode before escalating to inbox; 0 disables
 backoff_seconds = 30      # base cooldown before retrying; doubles per attempt (30s, 60s, ...), capped at 10m
 
+[quota_resume]            # automatic model fallback and quota-reset resume (docs/pi.md)
+max_resumes = 8           # automatic nudges per episode with no healthy turn; 0 disables
+max_per_tick = 3          # parked workers one ticker pass may resume, on top of jitter
+
 [orphan_finish]           # bounded periodic sweep for agentless merged and completed rolling-out tasks
 interval_seconds = 300    # how often the sweep runs; 0 disables
 grace_seconds = 600       # untouched grace window after task update / merge / run start

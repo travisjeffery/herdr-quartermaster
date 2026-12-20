@@ -119,6 +119,9 @@ func sidebarState(t Thread) string {
 // and tests can evaluate age and staleness deterministically.
 func sidebarStateAt(t Thread, now time.Time) string {
 	state := t.derived()
+	if t.quotaLine != "" {
+		return shortTitle(t.quotaLine, sidebarStateMax)
+	}
 	parts := []sidebarPart{
 		{text: plainGroup(state.group()), priority: 100},
 	}

@@ -80,6 +80,9 @@ type Thread struct {
 	// Turn is how a pi worker's last turn ended, read from its session file;
 	// nil for other kinds.
 	Turn *PiTurn
+	// quotaLine is "waiting for Claude · resumes Dec 23 00:00" while the
+	// ticker holds this worker for a model (quotaresume.go).
+	quotaLine string
 }
 
 func agentReady(a *Agent) bool {
@@ -258,6 +261,9 @@ type Snapshot struct {
 	// CIRerun persists bounded CI flake auto-rerun state for the current
 	// (pr, head_sha) across ticks and ticker restarts.
 	CIRerun *CIRerunSnapshot `json:"ci_rerun,omitempty"`
+	// QuotaResume is a worker waiting for a model, or a resume whose
+	// takeover the ticker hasn't confirmed yet (quotaresume.go).
+	QuotaResume *QuotaResumeSnapshot `json:"quota_resume,omitempty"`
 	// Relaunch marks a worker asked to exit so it can be resumed in the
 	// launch mode its level calls for.
 	Relaunch bool `json:"relaunch,omitempty"`
@@ -625,6 +631,7 @@ func snapshotWith(t Thread, prev Snapshot, now time.Time, opts transitionOpts, f
 		StallError:          prev.StallError,
 		StallEscalated:      prev.StallEscalated,
 		CIRerun:             cloneCIRerunSnapshot(prev.CIRerun),
+		QuotaResume:         cloneQuotaResume(prev.QuotaResume),
 	}
 	if t.Agent != nil {
 		s.AgentStatus, s.AgentSeq = t.Agent.Status, t.Agent.Seq

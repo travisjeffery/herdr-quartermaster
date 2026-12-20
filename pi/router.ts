@@ -462,7 +462,25 @@ export function parseResetAtMs(errorText, nowMs) {
   }
   const months = { jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 };
   const m = /\bresets?\s+(?:at\s+|on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?(?:,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?/i.exec(errorText);
-  if (!m) return null;
+  if (!m) {
+    // A short window names only a clock time: "your 5-hour limit resets
+    // 1:40pm (America/Toronto)". That's the next moment at that local time.
+    const clock = /\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(errorText) ||
+      /\bresets?\s+(?:at\s+)?(\d{1,2}):(\d{2})\b/i.exec(errorText);
+    if (!clock) return null;
+    let hour = Number(clock[1]);
+    const minute = clock[2] ? Number(clock[2]) : 0;
+    if (clock[3]) {
+      const ap = clock[3].toLowerCase();
+      if (ap === "pm" && hour < 12) hour += 12;
+      if (ap === "am" && hour === 12) hour = 0;
+    }
+    if (hour > 23 || minute > 59) return null;
+    const now = new Date(nowMs);
+    let ms = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute).getTime();
+    if (ms <= nowMs) ms = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, hour, minute).getTime();
+    return Math.min(ms, nowMs + MAX_RESET_DURATION_MS);
+  }
   let hour = m[4] ? Number(m[4]) : 0;
   const minute = m[5] ? Number(m[5]) : 0;
   if (m[6]) {

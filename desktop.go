@@ -146,7 +146,7 @@ func desktopReasonFor(th Thread, cfg DesktopConfig) string {
 
 func isDesktopMilestoneReason(reason string) bool {
 	switch reason {
-	case "pr_merged", "pr_green", "pr_ready", notifyReasonTaskDone, desktopReasonDelegationStalled:
+	case "pr_merged", "pr_green", "pr_ready", notifyReasonTaskDone, desktopReasonDelegationStalled, desktopReasonQuotaPark, desktopReasonModelAuth:
 		return true
 	default:
 		return false

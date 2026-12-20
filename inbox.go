@@ -60,6 +60,8 @@ func defaultInboxCondition(e Event) *InboxCondition {
 		kind = "review_bump"
 	case EventUnsafeAutoMerge:
 		kind = "unsafe_auto_merge"
+	case EventQuotaWait:
+		kind = eventQuotaWaitCondition
 	}
 	if e.Task == "" {
 		kind = "manual" // e.g. the global lease-expired notice
@@ -178,6 +180,8 @@ func inboxObsolete(it InboxItem, active map[string]Thread) bool {
 		return !t.AgentUnknown && !blocked
 	case "prompt":
 		return !t.AgentUnknown && (!blocked || (t.Prompt != nil && c.Key != "" && c.Key != t.Prompt.Hash))
+	case eventQuotaWaitCondition:
+		return t.Task.Status != StatusInProgress || (t.Agent != nil && t.Agent.Status == "working") || (t.Turn != nil && c.Key != "" && t.Turn.ID != c.Key)
 	case "agent_gone":
 		return t.Agent != nil
 	case "checks_failing", "ready_to_merge":

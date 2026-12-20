@@ -140,6 +140,7 @@ type execLane struct {
 	resources []string
 	ended     chan struct{}
 	endOnce   bool
+	quotaWait string // "waiting for Claude · resumes Dec 23 00:00", while its model is out
 }
 
 // endLocked tells the lane's runner the lane is done.
@@ -160,12 +161,13 @@ type execLaneStatus struct {
 	Busy         bool      `json:"busy"`
 	Resumed      bool      `json:"resumed,omitempty"`
 	Resources    []string  `json:"resources,omitempty"`
+	QuotaWait    string    `json:"quota_wait,omitempty"`
 }
 
 func (s *coordinatorExec) laneStatusLocked() []execLaneStatus {
 	var out []execLaneStatus
 	for _, l := range s.lanes {
-		st := execLaneStatus{Task: l.task, DelegationID: l.delegation, SessionFile: l.sessionFile, StartedAt: l.started, Busy: l.busy, Resumed: l.resume != nil, Resources: l.resources}
+		st := execLaneStatus{Task: l.task, DelegationID: l.delegation, SessionFile: l.sessionFile, StartedAt: l.started, Busy: l.busy, Resumed: l.resume != nil, Resources: l.resources, QuotaWait: l.quotaWait}
 		if l.proc != nil && l.proc.cmd.Process != nil {
 			st.PID = l.proc.cmd.Process.Pid
 		}
@@ -484,6 +486,7 @@ func (s *coordinatorExec) runLane(l *execLane, text string) {
 	case <-l.ended:
 	case <-l.proc.done:
 	}
+	s.resumeLaneAfterModelDeath(l) // quotaresume.go
 	s.closeLane(l)
 }
 

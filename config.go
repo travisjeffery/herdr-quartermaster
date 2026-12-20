@@ -197,6 +197,10 @@ type Config struct {
 	// a turn on a transient ACP stall error (stallretry.go).
 	StallRetry StallRetryConfig `toml:"stall_retry"`
 
+	// QuotaResume configures automatic model fallback and quota-reset
+	// resume (quotaresume.go).
+	QuotaResume QuotaResumeConfig `toml:"quota_resume"`
+
 	// OrphanFinish configures the bounded periodic finisher sweep for agentless
 	// merged and completed rolling-out tasks (orphanfinish.go).
 	OrphanFinish OrphanFinishConfig `toml:"orphan_finish"`
@@ -1192,6 +1196,8 @@ func (c DesktopConfig) allowsMilestone(reason string) bool {
 		return c.notifyPRReady()
 	case notifyReasonTaskDone:
 		return c.notifyTaskDone()
+	case desktopReasonQuotaPark, desktopReasonModelAuth:
+		return c.notifyQuota()
 	default:
 		return false
 	}
@@ -1701,6 +1707,8 @@ var notifyAllEvents = []string{
 	"worker_blocked",
 	notifyReasonTaskDone,
 	desktopReasonDelegationStalled,
+	desktopReasonQuotaPark,
+	desktopReasonModelAuth,
 	"inbox_runner",
 }
 
@@ -1713,6 +1721,8 @@ var notifyKnownEvents = map[string]bool{
 	"worker_blocked":               true,
 	notifyReasonTaskDone:           true,
 	desktopReasonDelegationStalled: true,
+	desktopReasonQuotaPark:         true,
+	desktopReasonModelAuth:         true,
 	// inbox_runner is the retired headless inbox runner's event: nothing
 	// raises it now, and an older config that subscribes to it still loads.
 	"inbox_runner": true,
@@ -2748,6 +2758,7 @@ func defaultConfig() Config {
 		VerifyMax:             20,
 		GHMinRemaining:        1000,
 		StallRetry:            StallRetryConfig{MaxRetries: defaultStallMaxRetries, BackoffSeconds: defaultStallBackoffSeconds},
+		QuotaResume:           QuotaResumeConfig{MaxResumes: defaultQuotaMaxResumes, MaxPerTick: defaultQuotaMaxPerTick},
 		OrphanFinish: OrphanFinishConfig{
 			IntervalSeconds: defaultOrphanFinishIntervalSeconds,
 			GraceSeconds:    defaultOrphanFinishGraceSeconds,
@@ -3053,6 +3064,9 @@ func readConfigFile(path string) (Config, error) {
 		return cfg, fmt.Errorf("needs_me_parked_days %d is negative; use 0 to disable age-based parking", *cfg.NeedsMeParkedDays)
 	}
 	if err := cfg.validateStallRetry(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateQuotaResume(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateOrphanFinish(); err != nil {

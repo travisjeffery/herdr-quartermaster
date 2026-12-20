@@ -349,6 +349,8 @@ type coordinatorExecOptions struct {
 	// one per task (coordinator_lanes.go); 0 sends every delegation to the
 	// main pi.
 	TaskCoordinators int
+	// QuotaResume bounds a lane's automatic model recovery; zero disables it.
+	QuotaResume QuotaResumeConfig
 	// TaskResources reads a task's resources for the resource graph
 	// (coordinator_lane_resources.go); default taskResources.
 	TaskResources func(task string) ([]string, error)
@@ -429,6 +431,7 @@ func coordinatorExecOptionsFor(cfg Config) (coordinatorExecOptions, error) {
 		CompactAt:            compactAt,
 		SteerInbox:           !cfg.DelegatedConfig.QueueInbox,
 		TaskCoordinators:     cfg.DelegatedConfig.TaskCoordinators,
+		QuotaResume:          cfg.QuotaResume,
 		ResumeParked:         !cfg.DelegatedConfig.ParkedOnMain,
 		UntaskedLanes:        cfg.DelegatedConfig.UntaskedLanes,
 		DisposableMain:       disposableMain,

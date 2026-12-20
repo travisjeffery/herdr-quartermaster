@@ -1128,6 +1128,14 @@ func (t Ticker) once(st *TickerState) error {
 	var desktopMilestones []desktopMilestone
 	current := map[string]bool{}
 	promptedThisTick := map[string]bool{}
+	liveTasks := map[string]bool{}
+	for _, b := range allTasks {
+		if b.Status != StatusClosed {
+			liveTasks[b.ID] = true
+		}
+	}
+	var quotaEnvCache *quotaEnv
+	quotaResumesLeft := t.cfg.QuotaResume.maxPerTick()
 	for i, th := range threads {
 		id := th.Task.ID
 		current[id] = true
@@ -1164,9 +1172,43 @@ func (t Ticker) once(st *TickerState) error {
 		t.relaunch(th, &snap, relaunch[agentName(id)], now)
 		stallGuard := t.stallGuardFor(th, prev, relaunch[agentName(id)] || snap.Relaunch)
 		stallPlan := planStallRetry(t.cfg.StallRetry, th, prev, !seen, now, stallGuard)
+		// Model fallback and quota-reset resume (quotaresume.go). Scan the
+		// session only when its last turn failed or a resume is unconfirmed;
+		// a healthy worker costs nothing here. Unlike stall retry this adopts
+		// a worker found already idle, which is the stranded shape itself.
+		var quotaPlan quotaPlan
+		if t.cfg.QuotaResume.enabled() && th.Agent != nil && (th.Turn.Failed() || (prev.QuotaResume != nil && !prev.QuotaResume.SentAt.IsZero())) {
+			if quotaEnvCache == nil {
+				env := loadQuotaEnv(t.cfg)
+				quotaEnvCache = &env
+			}
+			scan := scanPiSessionForDeath(piSessionFile(th.Agent))
+			if scan.death == nil && th.Agent.Backend == rpcBackend {
+				var rpcSt rpcStatus
+				if rpcLoad(filepath.Join(rpcDir(id), "status.json"), &rpcSt) == nil && rpcSt.SessionFile != "" {
+					scan = scanPiSessionForDeath(rpcSt.SessionFile)
+				}
+			}
+			role := roleImplementer
+			if r, rerr := t.cfg.resolveRoleForTask(th.Task, ""); rerr == nil {
+				role = r.Name
+			}
+			g := quotaGuard{Held: stallGuard.Held, Headless: stallGuard.Headless, Relaunching: stallGuard.Relaunching, Breaker: breakerTripped(id), Blockers: waitsOn(th.Task, liveTasks)}
+			if scan.death != nil && th.Prompt == nil {
+				if ask, ok, aerr := piAskOf(t.herdr.hostName(), th.Agent); ok && aerr == nil && ask != nil {
+					g.LiveAsk = true
+				}
+			}
+			quotaPlan = planQuotaResume(t.cfg.QuotaResume, th, prev.QuotaResume, scan, *quotaEnvCache, role, g, quotaResumesLeft > 0, now)
+			if quotaPlan.Prompt != "" {
+				quotaResumesLeft--
+			}
+		} else if prev.QuotaResume != nil && th.Turn != nil && !th.Turn.Failed() {
+			snap.QuotaResume = nil
+		}
 		var threadEvents []Event
 		for _, e := range out.Events {
-			if stallPlan.SuppressFinished && e.Kind == EventFinished {
+			if (stallPlan.SuppressFinished || quotaPlan.Suppress) && e.Kind == EventFinished {
 				continue
 			}
 			if ciRes.SuppressFailing && e.Kind == EventFailing {
@@ -1192,6 +1234,9 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		alertThreads = append(alertThreads, th)
 		threadMilestones := transitionMilestones(th, prev, !seen)
+		if quotaPlan.Milestone != nil {
+			threadMilestones = append(threadMilestones, *quotaPlan.Milestone)
+		}
 		desktopMilestones = append(desktopMilestones, threadMilestones...)
 		// Herdr's own toast is for transitions the notification pipeline
 		// doesn't carry (a failed run, human review, unsafe auto-merge).
@@ -1209,7 +1254,7 @@ func (t Ticker) once(st *TickerState) error {
 			// A needs_me thread waits on the user; typing into it would land
 			// in the middle of that wait. Its prompts wait until it is answered.
 			// A worker due a relaunch gets nothing else first (D8).
-			if len(snap.Pending) > 0 && !headlessOwned(id) && th.Task.Status != StatusNeedsMe && !relaunch[agentName(id)] && deliverable(snap, now, t.cfg.idle()) {
+			if len(snap.Pending) > 0 && quotaPlan.Prompt == "" && !headlessOwned(id) && th.Task.Status != StatusNeedsMe && !relaunch[agentName(id)] && deliverable(snap, now, t.cfg.idle()) {
 				text := strings.Join(snap.Pending, "\n\n")
 				if _, err := promptPiAgent(t.herdr, *th.Agent, text); err != nil {
 					t.log.Printf("prompt %s: %v", id, err)
@@ -1224,6 +1269,17 @@ func (t Ticker) once(st *TickerState) error {
 		}
 		if t.applyStallRetry(th, &snap, stallPlan, pendingDelivered, now) {
 			promptedThisTick[id] = true
+		}
+		if quotaPlan.Next != nil || quotaPlan.Note != "" || quotaPlan.Event != nil {
+			if t.applyQuotaResume(th, &snap, quotaPlan, pendingDelivered, now) {
+				promptedThisTick[id] = true
+			}
+		} else if t.cfg.QuotaResume.enabled() && th.Agent != nil && th.Turn != nil {
+			snap.QuotaResume = nil
+		}
+		th.quotaLine = ""
+		if th.Agent == nil || th.Agent.Status != "working" {
+			th.quotaLine = quotaWaitLine(snap.QuotaResume, now)
 		}
 		if th.Agent != nil {
 			tokens := map[string]string{"sh_title": sidebarTitle(th), "sh_state": sidebarState(th), "sh_rank": rank(classify(th), id)}
