@@ -795,6 +795,10 @@ check("parseResetAtMs month day", parseResetAtMs("your weekly limit resets Dec 2
   new Date(2026, 11, 23, 0, 0).getTime());
 check("parseResetAtMs rolls year", parseResetAtMs("resets Jan 5, 12am", Date.parse("2026-12-20T13:47:00Z")),
   new Date(2027, 0, 5, 0, 0).getTime());
+check("parseResetAtMs clock only", parseResetAtMs("your 5-hour limit resets 1:40pm (America/Toronto)", new Date(2026, 11, 20, 10, 0).getTime()),
+  new Date(2026, 11, 20, 13, 40).getTime());
+check("parseResetAtMs clock rolls a day", parseResetAtMs("resets 9:40am", new Date(2026, 11, 20, 10, 0).getTime()),
+  new Date(2026, 11, 21, 9, 40).getTime());
 check("parseResetAtMs none", parseResetAtMs("429 Too Many Requests", now), null);
 
 console.log("pi-router: " + passed + " passed");

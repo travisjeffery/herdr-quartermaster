@@ -363,7 +363,7 @@ func idleReapMark(cfg ReaperConfig, th Thread, snap Snapshot, hasLiveAsk bool, n
 	if th.Prompt != nil || hasLiveAsk {
 		return paneReapMark{}, false
 	}
-	if len(snap.Pending) > 0 || !snap.StallNextAt.IsZero() || snap.Relaunch {
+	if len(snap.Pending) > 0 || !snap.StallNextAt.IsZero() || snap.QuotaResume != nil || snap.Relaunch {
 		return paneReapMark{}, false
 	}
 	var reason string

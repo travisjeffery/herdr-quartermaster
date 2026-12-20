@@ -190,6 +190,14 @@ func threadRow(st TickerState, th Thread) boardRow {
 	state := th.derived()
 	g := state.group()
 	line := stateLine(th)
+	if snap, ok := st.Threads[th.Task.ID]; ok && (th.Agent == nil || th.Agent.Status != "working") {
+		if ql := quotaWaitLine(snap.QuotaResume, time.Now()); ql != "" {
+			line = ql
+			if th.PR != nil {
+				line += fmt.Sprintf(" · PR #%d", th.PR.Number)
+			}
+		}
+	}
 	if words := rowLabelWords(th.Task.Labels); len(words) > 0 {
 		line += " · " + strings.Join(words, " · ")
 	}

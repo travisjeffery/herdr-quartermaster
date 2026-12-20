@@ -734,7 +734,7 @@ func TestDecisionBatchEventInTheFeedOnPostgresStore(t *testing.T) {
 
 	// With batch_at empty, the subscribable events and notify status are
 	// as they were before decision batches.
-	wantAll := []string{"pr_merged", "pr_green", "pr_ready", "needs_me", "blocked", "worker_blocked", "task_done", "delegation_stalled", "inbox_runner"}
+	wantAll := []string{"pr_merged", "pr_green", "pr_ready", "needs_me", "blocked", "worker_blocked", "task_done", "delegation_stalled", "quota_parked", "model_auth", "inbox_runner"}
 	if !slices.Equal(notifyAllEvents, wantAll) || len(notifyKnownEvents) != len(wantAll) || notifyKnownEvents[decisionBatchEvent] {
 		t.Fatalf("subscribable events changed: all %v, known %v", notifyAllEvents, notifyKnownEvents)
 	}

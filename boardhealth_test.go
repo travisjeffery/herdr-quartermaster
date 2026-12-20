@@ -207,7 +207,7 @@ func TestFindStalledDelegations(t *testing.T) {
 		{ID: "dlg-flipped00001", State: DelegationParked, Summary: "stalled: no progress for 9m", UpdatedAt: now.Add(-9 * time.Minute)},
 		{ID: "dlg-done00000001", State: DelegationBlocked, Terminal: true, UpdatedAt: now.Add(-time.Hour)},
 	}
-	got := findStalledDelegations(ds, map[string]string{"dlg-errored00001": "no credentials"}, now)
+	got := findStalledDelegations(ds, map[string]string{"dlg-errored00001": "no credentials"}, nil, now)
 	want := []string{"dlg-queued000001", "dlg-stalled00001", "dlg-flipped00001", "dlg-errored00001"}
 	if len(got) != len(want) {
 		t.Fatalf("stalled = %+v", got)
@@ -265,7 +265,7 @@ func TestFlipStalledDelegationsParksAndToastsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := findStalledDelegations(ds, delegationReceiptErrors(ds), healthNow)
+	found := findStalledDelegations(ds, delegationReceiptErrors(ds), nil, healthNow)
 	if len(found) != 2 {
 		t.Fatalf("stalled = %+v", found)
 	}
@@ -291,7 +291,7 @@ func TestFlipStalledDelegationsParksAndToastsOnce(t *testing.T) {
 
 	// A second pass sees them parked by the flip and flips nothing again.
 	ds, _ = ActiveDelegations()
-	again := findStalledDelegations(ds, delegationReceiptErrors(ds), healthNow.Add(time.Minute))
+	again := findStalledDelegations(ds, delegationReceiptErrors(ds), nil, healthNow.Add(time.Minute))
 	if len(again) != 2 {
 		t.Fatalf("parked flips should stay listed for a re-nudge: %+v", again)
 	}

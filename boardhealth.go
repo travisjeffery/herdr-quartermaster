@@ -244,7 +244,13 @@ func buildBoardHealth(cfg Config, in boardHealthInputs, now time.Time) boardHeal
 		return boardHealth{At: now}
 	}
 	h := boardHealth{Applicable: true, At: now}
-	h.Stalled = findStalledDelegations(in.delegations, in.receiptErr, now)
+	activeLanes := map[string]bool{}
+	for _, l := range in.status.TaskCoordinators {
+		if l.Busy || l.QuotaWait != "" {
+			activeLanes[l.DelegationID] = true
+		}
+	}
+	h.Stalled = findStalledDelegations(in.delegations, in.receiptErr, activeLanes, now)
 	h.Layer2 = buildLayer2Health(cfg, in, h.Stalled, now)
 	h.Router = buildRouterHealth(in, now)
 	h.Breakers = in.breakers
@@ -414,10 +420,15 @@ func routerThresholdFor(rc piRouterConfig, quotaName string) float64 {
 // findStalledDelegations lists the open delegations making no progress,
 // oldest first. A delegation's progress clock is its last recorded event
 // (UpdatedAt): deliveries, replies and transitions all move it.
-func findStalledDelegations(ds []Delegation, receiptErr map[string]string, now time.Time) []stalledDelegation {
+func findStalledDelegations(ds []Delegation, receiptErr map[string]string, activeLanes map[string]bool, now time.Time) []stalledDelegation {
 	var out []stalledDelegation
 	for _, d := range ds {
-		if d.Terminal {
+		if d.Terminal || activeLanes[d.ID] {
+			// A task coordinator visibly working it — or holding it while
+			// it waits for a model (quotaresume.go) — is progress the
+			// delegation's own event clock can't see. A lane hung inside
+			// one long tool call is supervisor liveness, not evidence
+			// nobody picked the delegation up.
 			continue
 		}
 		sd := stalledDelegation{Delegation: d, Idle: max(now.Sub(d.UpdatedAt), 0)}

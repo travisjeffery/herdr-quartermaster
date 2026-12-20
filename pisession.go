@@ -97,6 +97,8 @@ type piEntry struct {
 	} `json:"data"`
 	Message struct {
 		Role         string `json:"role"`
+		Provider     string `json:"provider"`
+		Model        string `json:"model"`
 		StopReason   string `json:"stopReason"`
 		ErrorMessage string `json:"errorMessage"`
 	} `json:"message"`
@@ -146,6 +148,21 @@ type PiTurn struct {
 	At         time.Time
 	StopReason string // stop, length, error or aborted
 	Error      string
+	// Provider and Model are the physical model that served the turn, as pi
+	// recorded it on the assistant message: "acp" and "claude-sub/opus", say,
+	// never the virtual auto model the session selected. The quota resume
+	// (quotaresume.go) needs them to know which subscription pool died.
+	Provider string
+	Model    string
+}
+
+// ModelRef is the turn's physical model as "provider/id", "" when pi didn't
+// record one.
+func (t *PiTurn) ModelRef() string {
+	if t == nil || t.Provider == "" || t.Model == "" {
+		return ""
+	}
+	return t.Provider + "/" + t.Model
 }
 
 // Failed reports a turn that ended on an error or was aborted rather than
@@ -191,7 +208,7 @@ func lastTurnIn(r io.Reader) *PiTurn {
 			if json.Unmarshal(line, &e) == nil && e.Type == "message" && e.Message.Role == "assistant" {
 				switch e.Message.StopReason {
 				case "stop", "length", "error", "aborted":
-					last = &PiTurn{ID: e.ID, At: e.Timestamp, StopReason: e.Message.StopReason, Error: e.Message.ErrorMessage}
+					last = &PiTurn{ID: e.ID, At: e.Timestamp, StopReason: e.Message.StopReason, Error: e.Message.ErrorMessage, Provider: e.Message.Provider, Model: e.Message.Model}
 				}
 			}
 		}

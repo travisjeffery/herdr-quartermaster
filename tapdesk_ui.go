@@ -1369,6 +1369,15 @@ func inspectWorkerRuntime(th Thread, snap Snapshot, now time.Time) inboxWorkerRu
 			qw = buildActiveAutoRetryQuotaWait(retry, rpcSt, now)
 		}
 	}
+	if qw == nil && th.Agent.Status != "working" {
+		if line := quotaWaitLine(snap.QuotaResume, now); line != "" {
+			qw = &inboxWorkerQuotaWait{Kind: snap.QuotaResume.Kind, Label: line, Reason: snap.QuotaResume.Error}
+			if !snap.QuotaResume.ResetAt.IsZero() {
+				u := snap.QuotaResume.ResetAt.UTC()
+				qw.Until = &u
+			}
+		}
+	}
 	if qw == nil {
 		qw = buildStallBackoffQuotaWait(snap, now)
 	}

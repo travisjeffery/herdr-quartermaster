@@ -208,6 +208,74 @@ reloads from `config.toml` on ticker refreshes, and updates immediately on
 `quartermaster router sync` / `quartermaster router set`; the router
 re-reads it per request.
 
+## When a model runs out mid-task
+
+The router falls through inside a live run, but its retries span a few
+seconds. A chain pinned to one model, a chain whose every pool is spent,
+or a chain longer than pi's retry count still ends with the worker idle in
+its session and nothing sending it a new turn. `[quota_resume]` closes
+that gap: the ticker notices a pi worker (pane or native RPC, reviewers
+included) whose last run died on a model error, and task-coordinator lanes
+do the same for themselves before they close.
+
+Recovery always resumes the same session, so the history, worktree and
+task state carry over and the router — not the ticker — picks the model
+under the usual seat, pin and budget rules. If the chain has somewhere to
+go, the worker continues at once. If it doesn't, the worker parks until
+the reset the provider named ("resets Dec 23, 12am", "resets 1:40pm"),
+plus a per-task jitter, and the ticker paces how many return per pass.
+It re-reads `router.json` every pass, so clearing a pin or repairing a
+chain revives parked workers early. The board, desk and sidebar say
+"waiting for Claude · resumes Dec 23 00:00" rather than idle, a clean
+fallthrough leaves only a task note naming the model that took over, and
+a park longer than six hours earns a notification.
+
+A limit arrives at the start of a model request, so it never interrupts a
+tool — but the run before it may have run hundreds, and the last batch's
+results are what the dead model never saw. The recovery prompt accounts
+for exactly that: what finished unseen, what the model last said, and the
+worktree as it stands now, with orders to verify what's there rather than
+replay anything. A turn that died before any tool ran simply retries. A
+tool call with no recorded result is the one unknown shape: a local one
+resumes with orders to check the tree first, while an outward or
+irreversible one (a push, a merge, a message) parks for you with a plain
+explanation, because guessing would either repeat a side effect or skip
+work somebody else can see. A reviewer resumes with its round still open
+and nothing approved.
+
+Checkpoints bound the damage. The harness recognizes verified boundaries
+it already sees in the session — a test or vet run that passed, a commit
+that landed, a review verdict, a verified close — along with the evidence
+in the result, so recovery resumes from the last point where the work was
+shown to hold and only the tool calls after it need scrutiny. Nobody
+checkpoints in prose and no extra verification runs, so it costs workers
+nothing; the session recorded the call and its result anyway. A run with
+no such boundary says so plainly, and its work counts as unverified until
+the resuming model checks it. This is deliberately the recovery slice,
+not a playbook system: a fuller version would carry intent and evidence
+across sessions and shifts, where shift handoffs and fork checkpoints
+already do part of the job.
+
+The rules worth holding this to:
+
+- Only `in_progress` work whose last run died on a model error is
+  eligible, re-checked every pass. Paused, closed, dependency-blocked,
+  deferred, held, `needs_me`, approval-waiting, breaker-tripped and
+  agentless work is never resurrected.
+- A router pin and a physical selected model — which is how a reviewer
+  gets a model of its own — wait for that model. Frontier roles keep the
+  frontier chain, so a reviewer can't quietly land on a cheap seat;
+  routine work, implementers included, falls anywhere in its chain.
+- Spend limits park to their reset, rate limits and outages back off in
+  minutes, and an expired sign-in tells you at once, even when the work
+  carried on without it.
+- Eight automatic resumes without a healthy turn end the episode with one
+  clear escalation. `[quota_resume] max_resumes = 0` turns it all off.
+
+The main coordinator, desk sessions, non-pi workers and agentless tasks
+aren't covered; they don't share the chain and session cursor this relies
+on, and existing wake and resume flows own them.
+
 ## Native RPC alternative
 
 For local headless workers, use `dispatch <task> --backend pi-rpc --agent pi`.
