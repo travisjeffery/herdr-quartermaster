@@ -274,12 +274,15 @@ func TestReviewExperimentExcludesCappedAndMixed(t *testing.T) {
 		rec("t-capped", 1, testHeadSHA1, reviewerModeFresh, ""),
 		rec("t-capped", 2, testHeadSHA2, reviewerModePersistent, "fresh reviewer cap for this loop is spent"),
 	}, now.Add(-time.Hour), tokenSessionRecords{})
-	if rep.Mixed != 1 || rep.Excluded["fresh reviewer cap for this loop is spent"] != 1 {
+	if rep.Mixed != 2 || rep.Excluded["fresh reviewer cap for this loop is spent"] != 1 {
 		t.Fatalf("report = %+v", rep)
 	}
 	for _, a := range rep.Arms {
-		if a.Mode == reviewerModeFresh && (a.Loops != 1 || a.Censored != 1) {
-			t.Fatalf("fresh arm = %+v, want only the uncapped loop", a)
+		if a.Mode == reviewerModeFresh && (a.Loops != 0 || a.Censored != 0) {
+			t.Fatalf("fresh arm = %+v, want no loop it doesn't wholly own", a)
+		}
+		if a.Mode == reviewerModeFresh && a.First.Rounds != 2 {
+			t.Fatalf("kept rounds should still count: %+v", a)
 		}
 		if a.Mode == reviewerModePersistent && a.Loops != 0 {
 			t.Fatalf("persistent arm claimed a mixed loop: %+v", a)

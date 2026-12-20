@@ -367,6 +367,12 @@ func summarizeReviewExperiment(recs []journalRecord, since time.Time, sessions t
 	}
 	loopModes := map[string]map[string]bool{}
 	loopRounds := map[string][]roundKey{}
+	// unowned loops had a round the comparison left out. Their kept rounds
+	// still count, but no arm owns the loop's outcome: a capped loop
+	// reaching can_merge on the capped round would otherwise read as a
+	// fresh loop that never finished, or one that finished earlier than
+	// it did.
+	unowned := map[string]bool{}
 	for _, k := range order {
 		rec := requests[k]
 		rep.Rounds++
@@ -377,11 +383,13 @@ func summarizeReviewExperiment(recs []journalRecord, since time.Time, sessions t
 			// longest, which are the ones that spend the cap, in the arm
 			// that didn't have to carry them.
 			rep.Excluded[rec.Reason]++
+			unowned[k.task] = true
 			continue
 		}
 		arm := arms[rec.Mode]
 		if arm == nil {
 			rep.Excluded["unknown mode "+rec.Mode]++
+			unowned[k.task] = true
 			continue
 		}
 		if loopModes[k.task] == nil {
@@ -433,7 +441,7 @@ func summarizeReviewExperiment(recs []journalRecord, since time.Time, sessions t
 	}
 
 	for task, modes := range loopModes {
-		if len(modes) > 1 {
+		if len(modes) > 1 || unowned[task] {
 			rep.Mixed++
 			continue
 		}
@@ -597,7 +605,7 @@ func renderReviewExperiment(b *strings.Builder, rep reviewExperimentReport) {
 		renderReviewArmSide(b, "Round 1, where they don't", arm.First)
 	}
 	if rep.Mixed > 0 {
-		fmt.Fprintf(b, "\n%d loop(s) span both arms, which happens when the setting changes mid-loop. Their rounds count above and their rounds-to-approval doesn't, since no arm owns the outcome.\n", rep.Mixed)
+		fmt.Fprintf(b, "\n%d loop(s) no arm owns: they span both arms, which happens when the setting changes mid-loop, or a round was left out below. Their kept rounds count above and their rounds-to-approval doesn't.\n", rep.Mixed)
 	}
 	for _, reason := range slices.Sorted(func(yield func(string) bool) {
 		for k := range rep.Excluded {
