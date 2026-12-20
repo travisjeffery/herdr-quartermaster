@@ -69,34 +69,62 @@ func (r rpcReservation) live() bool {
 	return r.statusOK && (processAlive(r.status.PID) || processAlive(r.status.ChildPID))
 }
 
+// rpcStateRetention answers the question "retained on purpose" used to leave
+// hanging. Nothing prunes this state: not a schedule, not cleanup, not
+// resolve. Saying so plainly beats letting the operator assume some expiry
+// will eventually take it.
+const rpcStateRetention = "its rpc state (the reservation, any saved session, receipts and logs) is retained on purpose, with no automatic expiry and no pruning command -- cleanup only ever removes the worktree"
+
 // rpcCleanupAdvice is the sentence a closed notice or a refused resolve
 // should carry for a native worker, and whether there's anything to remove.
 // It names a command only when that command can actually do the job: a
-// reviewer with no worktree gets no command, because its rpc state is
-// retained on purpose, and a worker whose supervisor is already gone isn't
-// told to stop a socket nobody listens on.
+// reviewer with no worktree gets no command, a worker whose supervisor is
+// already gone isn't told to stop a socket nobody listens on, and a checkout
+// whose identity cleanup can't prove gets the reason it stays instead of a
+// command that would only refuse it. That last check is the command's own
+// (rpcMaintenanceIdentity), not a second copy that can drift from it. What
+// stays conditional is the tree itself -- clean and merged by exact head --
+// and the sentence says so.
 func rpcCleanupAdvice(id string, r rpcReservation) (advice string, removable bool) {
+	advice, removable = rpcWorktreeAdvice(id, r)
+	return advice + "; " + rpcStateRetention, removable
+}
+
+func rpcWorktreeAdvice(id string, r rpcReservation) (advice string, removable bool) {
 	switch {
 	case r.worktreeFree:
-		return "it had no native worktree, and its rpc session state is retained on purpose, so there's nothing to clean up", false
+		return "it had no native worktree, so there's nothing to clean up", false
 	case r.excluded != "":
-		return r.excluded + ", and its rpc state is retained", false
+		return r.excluded, false
 	case !r.exists:
-		return "its native worktree is already removed, and its rpc session state is retained on purpose", false
+		return "its native worktree is already removed", false
 	case !r.statusOK:
 		return "its native worktree is retained for inspection: the saved status is missing or unreadable", false
-	case r.live():
-		return fmt.Sprintf("its native worker is still running; `quartermaster rpc stop %s` stops it, then `quartermaster rpc cleanup %s --yes` removes the worktree if it's clean and merged", id, id), true
-	default:
-		if err := rpcOwnerGone(r.status); err != nil {
-			return "its native worktree is retained for inspection: " + err.Error(), false
-		}
-		gone := ""
-		if rpcDisconnected(r.status) {
-			gone = "its supervisor is already gone, so no stop is needed; "
-		}
-		return fmt.Sprintf("%s`quartermaster rpc cleanup %s --yes` removes its native worktree if it's clean and merged (drop --yes to preview, --all for every retained worktree)", gone, id), true
 	}
+	noSession, err := rpcMaintenanceIdentity(id, r.worker, r.status)
+	if err != nil {
+		if r.live() {
+			return fmt.Sprintf("its native worker is still running; `quartermaster rpc stop %s` stops it, but its worktree is retained for inspection: %s", id, err), false
+		}
+		return "its native worktree is retained for inspection: " + err.Error(), false
+	}
+	if r.live() {
+		return fmt.Sprintf("its native worker is still running; `quartermaster rpc stop %s` stops it, then `quartermaster rpc cleanup %s --yes` removes the worktree if it's clean and merged", id, id), true
+	}
+	if err := rpcOwnerGone(r.status); err != nil {
+		return "its native worktree is retained for inspection: " + err.Error(), false
+	}
+	if !rpcLeaseFree(id) {
+		return "its native worktree is retained for inspection: its session lease is still held, even though the recorded processes are gone", false
+	}
+	prefix := ""
+	if rpcDisconnected(r.status) {
+		prefix = "its supervisor is already gone, so no stop is needed; "
+	}
+	if noSession {
+		prefix += "its first start died before any prompt, so no saved session ever existed and there's no conversation to resume; "
+	}
+	return fmt.Sprintf("%s`quartermaster rpc cleanup %s --yes` removes its native worktree if it's clean and merged (drop --yes to preview, --all for every retained worktree)", prefix, id), true
 }
 
 // rpcClosedSuffix is the closed inbox item's ending for a native worker.
@@ -151,15 +179,16 @@ func rpcResolveNative(id string) (string, error, bool) {
 // proof that made it eligible or the plain reason it stays; a cleanup that
 // can't explain itself shouldn't delete.
 type rpcCleanupItem struct {
-	Task     string   `json:"task"`
-	Worktree string   `json:"worktree"`
-	Status   string   `json:"status"` // eligible, removed, kept or failed
-	Bytes    int64    `json:"bytes"`
-	Head     string   `json:"head,omitempty"`
-	Branch   string   `json:"branch,omitempty"`
-	Proof    string   `json:"proof,omitempty"`
-	Build    []string `json:"build_output,omitempty"`
-	Reason   string   `json:"reason,omitempty"`
+	Task      string   `json:"task"`
+	Worktree  string   `json:"worktree"`
+	Status    string   `json:"status"` // eligible, removed, kept or failed
+	Bytes     int64    `json:"bytes"`
+	Head      string   `json:"head,omitempty"`
+	Branch    string   `json:"branch,omitempty"`
+	Proof     string   `json:"proof,omitempty"`
+	Build     []string `json:"build_output,omitempty"`
+	NoSession bool     `json:"no_session,omitempty"` // no conversation ever existed
+	Reason    string   `json:"reason,omitempty"`
 }
 
 type rpcCleanupAllReport struct {
@@ -227,7 +256,7 @@ func rpcCleanupAll(cfg Config, by string, apply bool) (rpcCleanupAllReport, erro
 				keep(fmt.Sprintf("the task's circuit breaker is tripped, so automated steps are paused; the operator resets it with `quartermaster breaker reset %s`", id))
 			default:
 				one, err := rpcMaintenanceOne(cfg, "cleanup", id, by, apply, 0)
-				item.Head, item.Branch, item.Proof, item.Build = one.Head, one.Branch, one.Proof, one.Build
+				item.Head, item.Branch, item.Proof, item.Build, item.NoSession = one.Head, one.Branch, one.Proof, one.Build, one.NoSession
 				switch {
 				case err != nil && one.Change && !one.Applied:
 					item.Status, item.Reason = "failed", err.Error()
@@ -361,6 +390,9 @@ func rpcCleanupAllText(r rpcCleanupAllReport, out io.Writer) {
 			fmt.Fprintf(out, "  %s  %s\n", item.Task, rpcHumanBytes(item.Bytes))
 			if item.Proof != "" {
 				fmt.Fprintf(out, "      %s\n", item.Proof)
+			}
+			if item.NoSession {
+				fmt.Fprintln(out, "      no saved session ever existed: its first start died before any prompt, so there's no conversation to resume")
 			}
 			if len(item.Build) > 0 {
 				fmt.Fprintf(out, "      build output that goes with it: %s\n", strings.Join(item.Build, ", "))

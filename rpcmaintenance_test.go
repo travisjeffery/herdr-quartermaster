@@ -463,7 +463,7 @@ func TestRPCMaintenanceAdmissionAndBreaker(t *testing.T) {
 	id := f.task.ID
 	log := filepath.Join(rpcDir(id), "events.jsonl")
 	before := maintenanceRead(t, log)
-	lease, _, err := rpcMaintenanceLock(id)
+	lease, _, _, err := rpcMaintenanceLock(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +652,7 @@ func TestRPCMaintenanceRevalidationAndPublicationFailure(t *testing.T) {
 		f := maintenanceFixture(t)
 		path := filepath.Join(rpcDir(f.task.ID), "events.jsonl")
 		before := maintenanceRead(t, path)
-		lease, _, err := rpcMaintenanceLock(f.task.ID)
+		lease, _, _, err := rpcMaintenanceLock(f.task.ID)
 		if err != nil {
 			t.Fatal(err)
 		}

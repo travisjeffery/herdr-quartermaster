@@ -27,15 +27,22 @@ authorize a removal.
 
 The closed inbox notice and `resolve` point here rather than at each other.
 Resolve still never runs maintenance, but for a native worker it now says
-what is actually true: a reviewer with no worktree has nothing to remove and
-its state is retained on purpose, a running worker needs `rpc stop` first, and
-a stopped or already-gone supervisor gets the exact cleanup command.
-`--force` doesn't override any of it.
+what is actually true: a reviewer with no worktree has nothing to remove, a
+running worker needs `rpc stop` first, and a stopped or already-gone
+supervisor gets the exact cleanup command. The guidance runs the command's
+own identity proof before naming that command, so a checkout cleanup would
+refuse -- an unprovable session, an ambiguous receipt, a missing or held
+lease -- gets the reason it stays instead of a command that only refuses it;
+what stays conditional is the tree, clean and merged by exact head, and the
+sentence says so. Every case also says the part "retained on purpose" used
+to leave hanging: the rpc state has no automatic expiry and no pruning
+command, and cleanup only ever removes the worktree. `--force` doesn't
+override any of it.
 
 `--yes` applies the operation under the existing `resolve`
 gate. It is not a force flag. `--by TJ` is only for a decision actually made by
-the operator. There is no override for active tasks, live leases, missing or
-ambiguous owner/session evidence, dirty or unmerged work, or adopted/TUI paths.
+the operator. There is no override for active tasks, live leases, ambiguous
+owner/session evidence, dirty or unmerged work, or adopted/TUI paths.
 A future exceptional transition needs a separately reviewed recovery policy.
 
 Optionally configure a byte budget for explicit `rpc retain` calls:
@@ -65,14 +72,29 @@ Maintenance requires:
 - Nobody left owning the worker. The free session lease is the load-bearing
   proof, because the supervisor and its pi child both inherit it; the saved
   status adds an empty `error`, no live recorded supervisor or pi process,
-  and an existing native v3 session whose header matches the saved session
+  and, bar the one proven exception below, an existing native v3 session whose header matches the saved session
   ID and worktree (and fork metadata when forked). A cleanly `stopped` worker
   qualifies, and so does one whose supervisor is simply gone, whose saved
   phase still says `idle`, `working`, `starting`, `blocked` or `parked` and
   whose socket no longer answers -- `rpc stop` can never reach that one, so
   requiring `stopped` left it with no cleanup path at all. `failed`,
-  `stopping`, an unconfirmed graceful stop, errored or missing/corrupt
-  status, and a missing session file still do not qualify.
+  `stopping`, an unconfirmed graceful stop, and errored or missing/corrupt
+  status still do not qualify.
+- One exception to the saved session, and it isn't a weakening: a worker
+  whose first start died before any prompt has no session because no
+  conversation ever existed. Cleanup accepts exactly the proof resume
+  already trusts for that -- empty receipts, an absent or empty session
+  file with nothing unaccounted beside it, and a complete event log with no
+  turn in it -- because requiring a session file there stranded a clean,
+  merged checkout forever in defence of a conversation there was nothing to
+  resume. Anything short of that proof still refuses: a receipt, a turn, a
+  fork, a rotation, a mismatched header or a pruned log means a conversation
+  may exist, and its absence is itself the thing to inspect. The identity
+  proof buys nothing else; the tree still has to be clean and its head still
+  has to have landed. Retention refuses this worker outright, since pruning
+  its log would leave the gap that destroys the proof, and a startup-only
+  log has nothing worth reclaiming anyway. Previews name the case, in the
+  single-task report (`no_session`) and in `--all`.
 - A closed task and complete accepted/rejected request receipts. Ambiguous
   intents, malformed/missing receipt storage and unknown artifacts refuse
   maintenance; reconciliation is never replaced with replay.

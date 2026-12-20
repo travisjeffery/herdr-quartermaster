@@ -196,11 +196,11 @@ func TestRPCReviewerWithNoWorktreeGetsNoCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	suffix, native := rpcClosedSuffix(id)
-	if !native || !strings.Contains(suffix, "retained on purpose") || strings.Contains(suffix, "quartermaster ") {
+	if !native || !strings.Contains(suffix, "retained on purpose") || !strings.Contains(suffix, "no automatic expiry") || !strings.Contains(suffix, "no pruning command") || strings.Contains(suffix, "quartermaster ") {
 		t.Fatalf("closed notice for a reviewer: %q", suffix)
 	}
 	msg, err := resolve(f.cfg, newHerdr(), id, false)
-	if err != nil || !strings.HasPrefix(msg, "nothing to remove:") || !strings.Contains(msg, "retained on purpose") {
+	if err != nil || !strings.HasPrefix(msg, "nothing to remove:") || !strings.Contains(msg, "retained on purpose") || !strings.Contains(msg, "no automatic expiry") || !strings.Contains(msg, "no pruning command") {
 		t.Fatalf("resolve on a reviewer: %q, %v", msg, err)
 	}
 	if _, err := os.Stat(f.session); err != nil {
@@ -215,7 +215,7 @@ func TestRPCResolveOnStoppedClosedTask(t *testing.T) {
 	f := maintenanceFixture(t)
 	id := f.task.ID
 	_, err := resolve(f.cfg, newHerdr(), id, false)
-	if err == nil || !strings.Contains(err.Error(), "quartermaster rpc cleanup "+id+" --yes") || strings.Contains(err.Error(), "rpc stop") {
+	if err == nil || !strings.Contains(err.Error(), "quartermaster rpc cleanup "+id+" --yes") || strings.Contains(err.Error(), "rpc stop") || !strings.Contains(err.Error(), "retained on purpose, with no automatic expiry and no pruning command") {
 		t.Fatalf("resolve still dead-ends: %v", err)
 	}
 	if _, err := os.Stat(f.worker.Cwd); err != nil {
@@ -229,7 +229,7 @@ func TestRPCResolveOnStoppedClosedTask(t *testing.T) {
 		t.Fatal("the command resolve named didn't work", err)
 	}
 	msg, err := resolve(f.cfg, newHerdr(), id, false)
-	if err != nil || !strings.Contains(msg, "already removed") {
+	if err != nil || !strings.Contains(msg, "already removed") || !strings.Contains(msg, "no automatic expiry") || !strings.Contains(msg, "no pruning command") {
 		t.Fatalf("resolve after cleanup: %q, %v", msg, err)
 	}
 }
@@ -267,7 +267,21 @@ func TestClosedNoticeForNativeWorker(t *testing.T) {
 	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), rpcWorker{Task: "b-1", Cwd: wt, Branch: "tj/b-1-do-it"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "status.json"), rpcStatus{Task: "b-1", Phase: "idle", PID: cleanupDeadPID(t), ChildPID: cleanupDeadPID(t)}); err != nil {
+	// The whole identity cleanup proves, not just the two files the advice
+	// used to read: this fixture once had no session at all and still
+	// expected the notice to recommend a command that would have refused it.
+	lease, err := rpcLease("b-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Close()
+	session := filepath.Join(rpcDir("b-1"), "sessions", "saved.jsonl")
+	header, _ := json.Marshal(map[string]any{"type": "session", "id": "s-b-1", "cwd": wt, "version": 3})
+	maintenanceWrite(t, session, string(header)+"\n")
+	if err := os.MkdirAll(filepath.Join(rpcDir("b-1"), "requests"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "status.json"), rpcStatus{Task: "b-1", Phase: "idle", PID: cleanupDeadPID(t), ChildPID: cleanupDeadPID(t), SessionID: "s-b-1", SessionFile: session}); err != nil {
 		t.Fatal(err)
 	}
 	tk := Ticker{cfg: hostsConfig(), herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
@@ -278,7 +292,7 @@ func TestClosedNoticeForNativeWorker(t *testing.T) {
 		t.Fatalf("inbox %+v, %v", items, err)
 	}
 	got := items[0].Summary
-	if strings.Contains(got, "resolve") || !strings.Contains(got, "`quartermaster rpc cleanup b-1 --yes`") || !strings.Contains(got, "no stop is needed") {
+	if strings.Contains(got, "resolve") || !strings.Contains(got, "`quartermaster rpc cleanup b-1 --yes`") || !strings.Contains(got, "no stop is needed") || !strings.Contains(got, "no automatic expiry") {
 		t.Fatalf("summary %q", got)
 	}
 }
@@ -470,5 +484,262 @@ func TestRPCCleanupDetachedHeadStays(t *testing.T) {
 	}
 	if _, err := os.Stat(f.worker.Cwd); err != nil {
 		t.Fatal("checkout removed", err)
+	}
+}
+
+// makeUnprompted turns the fixture into a worker whose first start died
+// before any prompt: no receipts, a complete event log with only startup in
+// it, and no session with anything in it. shape picks which of the forms
+// that death leaves -- status naming a file pi never wrote, that file
+// written empty, or no identity at all.
+func makeUnprompted(t *testing.T, f rpcMaintenanceFixture, shape string) {
+	t.Helper()
+	id := f.task.ID
+	if err := os.Remove(filepath.Join(rpcDir(id), "requests", "request-1.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.session); err != nil {
+		t.Fatal(err)
+	}
+	maintenanceWrite(t, filepath.Join(rpcDir(id), "events.jsonl"),
+		`{"type":"extension_ui_request","id":"d1"}`+"\n"+`{"type":"response","id":"r1","command":"get_state","success":true}`+"\n")
+	maintenanceStatus(t, id, func(st *rpcStatus) {
+		st.Phase, st.PID, st.ChildPID = "starting", cleanupDeadPID(t), cleanupDeadPID(t)
+		st.Seq, st.Generation = 1, "generation-1"
+		switch shape {
+		case "phantom file", "empty file":
+			st.SessionID = id
+			st.SessionFile = filepath.Join(rpcDir(id), "sessions", "phantom.jsonl")
+		case "no identity":
+			st.SessionID, st.SessionFile = "", ""
+		default:
+			t.Fatalf("unknown shape %q", shape)
+		}
+	})
+	if shape == "empty file" {
+		maintenanceWrite(t, filepath.Join(rpcDir(id), "sessions", "phantom.jsonl"), "")
+	}
+}
+
+// A first start that died before any prompt used to strand its checkout
+// forever: the closed notice recommended rpc cleanup, and cleanup refused
+// it for the missing session, in defence of a conversation there was
+// nothing to resume. The proof that no conversation existed is the same one
+// resume trusts, so the command now does what the notice promises -- and
+// the notice, resolve and the preview all say there was no session.
+func TestRPCCleanupWorkerWithNoConversation(t *testing.T) {
+	for _, shape := range []string{"phantom file", "empty file", "no identity"} {
+		t.Run(shape, func(t *testing.T) {
+			f := maintenanceFixture(t)
+			id := f.task.ID
+			makeUnprompted(t, f, shape)
+			suffix, native := rpcClosedSuffix(id)
+			if !native || !strings.Contains(suffix, "`quartermaster rpc cleanup "+id+" --yes`") ||
+				!strings.Contains(suffix, "no saved session ever existed") || !strings.Contains(suffix, "no automatic expiry") {
+				t.Fatalf("closed notice: %q", suffix)
+			}
+			if _, err := resolve(f.cfg, newHerdr(), id, false); err == nil ||
+				!strings.Contains(err.Error(), "quartermaster rpc cleanup "+id+" --yes") ||
+				!strings.Contains(err.Error(), "no pruning command") {
+				t.Fatalf("resolve: %v", err)
+			}
+			preview, err := rpcMaintenanceOne(f.cfg, "cleanup", id, "TJ", false, 0)
+			if err != nil {
+				t.Fatal("the command the notice named refused it:", err)
+			}
+			if !preview.NoSession || preview.Proof == "" || !strings.Contains(preview.Message, "no saved session ever existed") {
+				t.Fatalf("preview doesn't say there was no session: %+v", preview)
+			}
+			// Retention must not prune the log that proves all of this.
+			log := filepath.Join(rpcDir(id), "events.jsonl")
+			before := maintenanceRead(t, log)
+			if _, err := rpcMaintenanceOne(f.cfg, "retain", id, "TJ", true, 1024); err == nil ||
+				!strings.Contains(err.Error(), "prune that proof away") {
+				t.Fatalf("retention over the proof: %v", err)
+			}
+			if maintenanceRead(t, log) != before {
+				t.Fatal("refused retention changed the log")
+			}
+			report, err := rpcMaintenanceOne(f.cfg, "cleanup", id, "TJ", true, 0)
+			if err != nil || !report.Applied {
+				t.Fatalf("cleanup: %+v, %v", report, err)
+			}
+			if _, err := os.Stat(f.worker.Cwd); !os.IsNotExist(err) {
+				t.Fatal("checkout retained", err)
+			}
+			maintenanceGit(t, f.cfg.Repo, "rev-parse", f.worker.Branch)
+			for _, name := range []string{"worker.json", "status.json", "lease", "events.jsonl", "stderr.log"} {
+				if _, err := os.Stat(filepath.Join(rpcDir(id), name)); err != nil {
+					t.Errorf("%s should have stayed: %v", name, err)
+				}
+			}
+			msg, err := resolve(f.cfg, newHerdr(), id, false)
+			if err != nil || !strings.Contains(msg, "already removed") || !strings.Contains(msg, "no automatic expiry") {
+				t.Fatalf("resolve after cleanup: %q, %v", msg, err)
+			}
+		})
+	}
+}
+
+// Proving no conversation existed buys the identity check and nothing else.
+// The tree still has to be clean and its head still has to have landed, and
+// a missing session that isn't proven absent -- a receipt, a turn in the
+// log -- keeps the checkout, with guidance that offers no command at all.
+func TestRPCCleanupNoConversationKeepsEveryOtherProof(t *testing.T) {
+	t.Run("dirty stays", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		makeUnprompted(t, f, "phantom file")
+		maintenanceWrite(t, filepath.Join(f.worker.Cwd, "draft.go"), "precious")
+		if _, err := rpcMaintenanceOne(f.cfg, "cleanup", f.task.ID, "TJ", true, 0); err == nil ||
+			!strings.Contains(err.Error(), "untracked file(s) (draft.go)") {
+			t.Fatalf("dirty unprompted checkout: %v", err)
+		}
+		if _, err := os.Stat(f.worker.Cwd); err != nil {
+			t.Fatal("checkout removed", err)
+		}
+	})
+	t.Run("unmerged stays", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		makeUnprompted(t, f, "phantom file")
+		maintenanceWrite(t, filepath.Join(f.worker.Cwd, "file"), "never landed")
+		maintenanceGit(t, f.worker.Cwd, "commit", "-am", "never landed")
+		if _, err := rpcMaintenanceOne(f.cfg, "cleanup", f.task.ID, "TJ", true, 0); err == nil ||
+			!strings.Contains(err.Error(), "no merged pull request has it as its head") {
+			t.Fatalf("unmerged unprompted checkout: %v", err)
+		}
+		if _, err := os.Stat(f.worker.Cwd); err != nil {
+			t.Fatal("checkout removed", err)
+		}
+	})
+	for _, tc := range []string{"receipt", "turn", "pruned log", "unaccounted session"} {
+		t.Run("missing session with "+tc+" stays", func(t *testing.T) {
+			f := maintenanceFixture(t)
+			id := f.task.ID
+			makeUnprompted(t, f, "phantom file")
+			switch tc {
+			case "receipt":
+				r := rpcReceipt{ID: "request-1", Hash: "h", State: "accepted", Response: rpcRecord{Type: "response", ID: "request-1", Command: "prompt", Success: true}}
+				if err := writeTestJSON(filepath.Join(rpcDir(id), "requests", "request-1.json"), r); err != nil {
+					t.Fatal(err)
+				}
+			case "turn":
+				maintenanceWrite(t, filepath.Join(rpcDir(id), "events.jsonl"), `{"type":"agent_start"}`+"\n")
+			case "pruned log":
+				maintenanceWrite(t, filepath.Join(rpcDir(id), "events.jsonl"), `{"type":"quartermaster_retention_gap","removed_bytes":10,"removed_records":1}`+"\n")
+			case "unaccounted session":
+				maintenanceWrite(t, filepath.Join(rpcDir(id), "sessions", "other.jsonl"), "{}\n")
+			}
+			advice, removable := rpcCleanupAdvice(id, mustReservation(t, id))
+			if removable || strings.Contains(advice, "rpc cleanup "+id) ||
+				!strings.Contains(advice, "retained for inspection") ||
+				!strings.Contains(advice, "don't prove no conversation ever existed") {
+				t.Fatalf("advice promises a cleanup that would refuse: %q", advice)
+			}
+			if _, err := rpcMaintenanceOne(f.cfg, "cleanup", id, "TJ", true, 0); err == nil {
+				t.Fatal("cleanup removed a checkout whose session may exist")
+			}
+			if _, err := os.Stat(f.worker.Cwd); err != nil {
+				t.Fatal("checkout removed", err)
+			}
+		})
+	}
+}
+
+// The agreement itself, case by case: whenever the guidance withholds the
+// cleanup command, the command really does refuse, and the guidance carries
+// the command's own reason. The first case is the shape the ticker test once
+// encoded -- no session identity and nothing proving a conversation never
+// happened.
+func TestRPCAdviceNeverPromisesARefusedCleanup(t *testing.T) {
+	for _, tc := range []string{"no identity, idle", "wrong session", "intent receipt", "missing lease", "lease held, processes gone", "status error"} {
+		t.Run(tc, func(t *testing.T) {
+			f := maintenanceFixture(t)
+			id := f.task.ID
+			switch tc {
+			case "no identity, idle":
+				maintenanceStatus(t, id, func(st *rpcStatus) {
+					st.Phase, st.PID, st.ChildPID = "idle", cleanupDeadPID(t), cleanupDeadPID(t)
+					st.SessionID, st.SessionFile = "", ""
+				})
+			case "wrong session":
+				maintenanceStatus(t, id, func(st *rpcStatus) { st.SessionID = "different-session" })
+			case "intent receipt":
+				if err := writeTestJSON(filepath.Join(rpcDir(id), "requests", "request-1.json"), rpcReceipt{ID: "request-1", State: "intent"}); err != nil {
+					t.Fatal(err)
+				}
+			case "missing lease":
+				if err := os.Remove(filepath.Join(rpcDir(id), "lease")); err != nil {
+					t.Fatal(err)
+				}
+			case "lease held, processes gone":
+				lease, err := rpcLease(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lease.Close()
+			case "status error":
+				maintenanceStatus(t, id, func(st *rpcStatus) { st.Error = rpcStrandedSteering })
+			}
+			advice, removable := rpcCleanupAdvice(id, mustReservation(t, id))
+			if removable || strings.Contains(advice, "rpc cleanup "+id+" --yes") ||
+				!strings.Contains(advice, "retained for inspection") || !strings.Contains(advice, "no automatic expiry") {
+				t.Fatalf("advice: %q", advice)
+			}
+			if _, err := resolve(f.cfg, newHerdr(), id, false); err == nil || strings.Contains(err.Error(), "rpc cleanup "+id+" --yes") {
+				t.Fatalf("resolve offers the refused command: %v", err)
+			}
+			if _, err := rpcMaintenanceOne(f.cfg, "cleanup", id, "TJ", true, 0); err == nil {
+				t.Fatal("cleanup worked after all, so the guidance was the wrong side")
+			}
+			if _, err := os.Stat(f.worker.Cwd); err != nil {
+				t.Fatal("checkout removed", err)
+			}
+		})
+	}
+}
+
+// Through the ticker: a native worker with no session identity and no proof
+// a conversation never happened gets no command in its closed notice.
+func TestClosedNoticeWithUnprovableSessionGetsNoCommand(t *testing.T) {
+	fakeTools(t)
+	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"closed"}]`)
+	wt := filepath.Join(rpcDir("b-1"), "worktree")
+	if err := os.MkdirAll(wt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), rpcWorker{Task: "b-1", Cwd: wt, Branch: "tj/b-1-do-it"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "status.json"), rpcStatus{Task: "b-1", Phase: "idle", PID: cleanupDeadPID(t), ChildPID: cleanupDeadPID(t)}); err != nil {
+		t.Fatal(err)
+	}
+	tk := Ticker{cfg: hostsConfig(), herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
+	st := TickerState{Threads: map[string]Snapshot{"b-1": {PRNumber: 7, PRState: "MERGED"}}}
+	tk.leftActive(&st, "b-1", st.Threads["b-1"], nil, t0)
+	items, err := readInbox()
+	if err != nil || len(items) != 1 {
+		t.Fatalf("inbox %+v, %v", items, err)
+	}
+	got := items[0].Summary
+	if strings.Contains(got, "rpc cleanup b-1") || strings.Contains(got, "resolve") ||
+		!strings.Contains(got, "retained for inspection") || !strings.Contains(got, "no automatic expiry") {
+		t.Fatalf("summary %q", got)
+	}
+}
+
+// The --all preview is where the operator makes the call, so it says which
+// eligible worktrees never had a conversation rather than leaving that to
+// the single-task report.
+func TestRPCCleanupAllNamesTheWorkerWithNoConversation(t *testing.T) {
+	f := maintenanceFixture(t)
+	makeUnprompted(t, f, "phantom file")
+	preview, err := rpcCleanupAll(f.cfg, "TJ", false)
+	if err != nil || preview.Eligible != 1 || len(preview.Items) != 1 || !preview.Items[0].NoSession {
+		t.Fatalf("preview: %+v, %v", preview, err)
+	}
+	var text bytes.Buffer
+	rpcCleanupAllText(preview, &text)
+	if !strings.Contains(text.String(), "no saved session ever existed") {
+		t.Fatalf("preview text hides it:\n%s", text.String())
 	}
 }

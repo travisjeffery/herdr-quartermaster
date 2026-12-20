@@ -44,6 +44,7 @@ type rpcMaintenanceReport struct {
 	Branch    string   `json:"branch,omitempty"`       // the branch actually checked out, which a worker may have renamed
 	Proof     string   `json:"proof,omitempty"`        // why the head counts as merged, in plain words
 	Build     []string `json:"build_output,omitempty"` // ignored build-output directories removal will take with it
+	NoSession bool     `json:"no_session,omitempty"`   // no conversation ever existed; the first start died before any prompt
 	Message   string   `json:"message"`
 }
 
@@ -92,25 +93,81 @@ func rpcMaintenancePath(path string, dir bool) error {
 	return nil
 }
 
-func rpcMaintenanceLock(id string) (*os.File, rpcWorker, error) {
-	var w rpcWorker
-	if !rpcIDRE.MatchString(id) {
-		return nil, w, errors.New("invalid task id")
-	}
+// rpcMaintenanceArtifacts proves the three files every identity check reads
+// are present and canonical. A missing one can't be worked around: nothing
+// else says whose checkout this is.
+func rpcMaintenanceArtifacts(id string) error {
 	for _, name := range []string{"worker.json", "lease", "status.json"} {
 		if err := rpcMaintenancePath(filepath.Join(rpcDir(id), name), false); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				return nil, w, fmt.Errorf("the worker's %s is missing, so its identity can't be proved; the checkout stays for inspection", name)
+				return fmt.Errorf("the worker's %s is missing, so its identity can't be proved; the checkout stays for inspection", name)
 			}
-			return nil, w, err
+			return err
 		}
+	}
+	return nil
+}
+
+// rpcMaintenanceIdentity is the one identity proof maintenance and the
+// guidance that points at it share, so a closed notice or a refused resolve
+// can't recommend a cleanup the command was always going to refuse. The
+// caller that deletes anything also holds the lease and proves the owner
+// gone; this covers the saved files themselves.
+//
+// A saved session has to match, with one exception that isn't a weakening:
+// a worker whose first start died before any prompt has no session because
+// no conversation ever existed, and rpcUnpromptedFirstStart proves that
+// negative from the empty receipts, the absent or empty session file, and a
+// complete event log with no turn in it. Requiring a session file there
+// stranded a clean, merged checkout forever, with no supported way to remove
+// it, in defence of a conversation there was nothing to resume. Anything
+// short of that proof -- a receipt, a turn, a fork, a rotated or mismatched
+// session, a pruned log -- keeps refusing, because then a conversation may
+// exist and its absence is itself the thing to inspect. noSession reports
+// the proven case so previews and retention can treat it honestly.
+func rpcMaintenanceIdentity(id string, w rpcWorker, st rpcStatus) (noSession bool, err error) {
+	if err := rpcMaintenanceArtifacts(id); err != nil {
+		return false, err
+	}
+	if w.Fork != nil && (st.SessionID != w.Fork.SessionID || st.SessionFile != w.Fork.SessionFile) {
+		return false, errors.New("fork session identity mismatch; preserve worker and inspect fork-status")
+	}
+	if rpcUnpromptedFirstStart(id, w, st) {
+		noSession = true
+	} else {
+		if st.SessionID == "" || !inside(st.SessionFile, filepath.Join(rpcDir(id), "sessions")) {
+			return false, errors.New("the saved native session identity is unavailable, and the receipts and event log don't prove no conversation ever existed; the checkout stays for inspection")
+		}
+		if err := rpcMaintenancePath(st.SessionFile, false); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return false, errors.New("the saved session file is missing, and the receipts and event log don't prove no conversation ever existed; the checkout stays for inspection")
+			}
+			return false, err
+		}
+		if err := rpcMaintenanceSession(st, w.Cwd); err != nil {
+			return false, err
+		}
+	}
+	if err := rpcMaintenanceReceipts(id); err != nil {
+		return false, err
+	}
+	return noSession, nil
+}
+
+func rpcMaintenanceLock(id string) (*os.File, rpcWorker, bool, error) {
+	var w rpcWorker
+	if !rpcIDRE.MatchString(id) {
+		return nil, w, false, errors.New("invalid task id")
+	}
+	if err := rpcMaintenanceArtifacts(id); err != nil {
+		return nil, w, false, err
 	}
 	// Open the existing inode, never create or replace it (also in dry runs).
 	lease, err := os.OpenFile(filepath.Join(rpcDir(id), "lease"), os.O_RDWR, 0)
 	if err != nil {
-		return nil, w, err
+		return nil, w, false, err
 	}
-	fail := func(err error) (*os.File, rpcWorker, error) { lease.Close(); return nil, w, err }
+	fail := func(err error) (*os.File, rpcWorker, bool, error) { lease.Close(); return nil, w, false, err }
 	if err = syscall.Flock(int(lease.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fail(fmt.Errorf("the worker is still running (its session lease is held); stop it with quartermaster rpc stop %s first", id))
 	}
@@ -133,25 +190,11 @@ func rpcMaintenanceLock(id string) (*os.File, rpcWorker, error) {
 	if err = rpcOwnerGone(st); err != nil {
 		return fail(err)
 	}
-	if w.Fork != nil && (st.SessionID != w.Fork.SessionID || st.SessionFile != w.Fork.SessionFile) {
-		return fail(errors.New("fork session identity mismatch; preserve worker and inspect fork-status"))
-	}
-	if st.SessionID == "" || !inside(st.SessionFile, filepath.Join(rpcDir(id), "sessions")) {
-		return fail(errors.New("saved native session identity unavailable"))
-	}
-	if err = rpcMaintenancePath(st.SessionFile, false); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return fail(errors.New("the saved session file is missing (the worker may never have taken a turn), so its identity can't be proved; the checkout stays for inspection"))
-		}
+	noSession, err := rpcMaintenanceIdentity(id, w, st)
+	if err != nil {
 		return fail(err)
 	}
-	if err = rpcMaintenanceSession(st, w.Cwd); err != nil {
-		return fail(err)
-	}
-	if err = rpcMaintenanceReceipts(id); err != nil {
-		return fail(err)
-	}
-	return lease, w, nil
+	return lease, w, noSession, nil
 }
 
 // rpcOwnerGone says whether the saved status proves nobody owns the worker
@@ -826,7 +869,7 @@ func rpcMaintenanceCmd(cfg Config, pos []string, by string, apply bool, limit in
 // error without one is a refusal, and its text is the plain reason.
 func rpcMaintenanceOne(cfg Config, op, id, by string, apply bool, limit int64) (rpcMaintenanceReport, error) {
 	var none rpcMaintenanceReport
-	lease, w, err := rpcMaintenanceLock(id)
+	lease, w, noSession, err := rpcMaintenanceLock(id)
 	if err != nil {
 		return none, err
 	}
@@ -843,6 +886,14 @@ func rpcMaintenanceOne(cfg Config, op, id, by string, apply bool, limit int64) (
 	}
 	if op == "cleanup" && limit != 0 {
 		return none, errors.New("--max-bytes is only for rpc retain")
+	}
+	if op == "retain" && noSession {
+		// The complete event log is part of the proof that no conversation
+		// ever existed. Pruning it would leave a gap, a gap proves nothing,
+		// and the checkout would be stranded by the very command that was
+		// meant to bound its disk use. The log is startup records only, so
+		// there is nothing worth reclaiming anyway.
+		return none, errors.New("no saved session ever existed for this worker, and its complete event log is part of the proof; retention would prune that proof away, so the log stays as it is")
 	}
 	if limit == 0 {
 		limit = cfg.RPCRetention.EventBytes
@@ -867,9 +918,16 @@ func rpcMaintenanceOne(cfg Config, op, id, by string, apply bool, limit int64) (
 		if op == "retain" {
 			return rpcRetainEvents(b.ID, limit, apply, recheck)
 		}
-		return rpcRemoveWorktree(cfg, b, w, apply, rpcCleanupEnv{git: gitRun, merged: func(repo, head, base string) (string, error) {
+		report, err := rpcRemoveWorktree(cfg, b, w, apply, rpcCleanupEnv{git: gitRun, merged: func(repo, head, base string) (string, error) {
 			return rpcCleanupMerged(repo, head, base, cfg.repoUsesGitHub(repo))
 		}, recheck: recheck})
+		if noSession {
+			report.NoSession = true
+			report.Message = strings.Replace(report.Message,
+				"branch, reservation, saved sessions, receipts and logs retained",
+				"branch, reservation, receipts and logs retained; no saved session ever existed, because its first start died before any prompt", 1)
+		}
+		return report, err
 	}
 	// Refusals and no-ops are not actions. Preview under the same lease before
 	// the breaker check; note an outcome only after a real change.
