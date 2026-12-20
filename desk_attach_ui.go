@@ -583,6 +583,21 @@ func (m *deskAttachModel) renderAssistantTurnRows(it *deskAttachItem, ts string,
 			renderedAny = true
 		}
 	}
+	if it.Retrying {
+		if it.RetryError != "" {
+			addWrapped(ansiYellow, "    ", it.RetryError)
+		}
+		label := "    retrying…"
+		if it.RetryAttempt > 0 {
+			label += fmt.Sprintf(" (retry %d", it.RetryAttempt)
+			if it.RetryMax > 0 {
+				label += fmt.Sprintf(" of %d", it.RetryMax)
+			}
+			label += ")"
+		}
+		addRow(ansiDim, label)
+		renderedAny = true
+	}
 	if !renderedAny && it.Streaming {
 		if m.responsesOnly {
 			addRow(ansiDim, "    working…")

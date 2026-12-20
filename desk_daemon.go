@@ -1853,6 +1853,48 @@ func (s *deskDaemon) dispatchLoadedInputLocked(id string, rec DeskInputRecord, i
 	return false // wait for agent_settled to trigger next pump
 }
 
+// deskAssistantText joins an assistant message's content with its error,
+// saying each thing once. Pi puts a provider failure in the content and
+// repeats it as the error message, sometimes behind a prefix ("Internal
+// error: ..."), so a plain join shows a spend limit twice in one card.
+func deskAssistantText(text, errMsg string) string {
+	errMsg = strings.TrimSpace(errMsg)
+	if errMsg == "" {
+		return text
+	}
+	if strings.TrimSpace(text) == "" {
+		return errMsg
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		if line = strings.TrimSpace(line); line != "" && strings.Contains(errMsg, line) {
+			return text
+		}
+	}
+	if strings.Contains(text, errMsg) {
+		return text
+	}
+	return text + "\n" + errMsg
+}
+
+// deskTurnRetryEvent renders pi's auto_retry_start on base: the turn is
+// still in flight, waiting out a backoff after a failed attempt. It is
+// what tells a client the error it just showed is not the end of the turn.
+func deskTurnRetryEvent(raw []byte, base DeskUIEvent) (DeskUIEvent, bool) {
+	if base.TurnID == "" {
+		return DeskUIEvent{}, false
+	}
+	var e struct {
+		Attempt      int    `json:"attempt"`
+		MaxAttempts  int    `json:"maxAttempts"`
+		ErrorMessage string `json:"errorMessage"`
+	}
+	_ = json.Unmarshal(raw, &e)
+	base.Kind = DeskUIEventTurnRetry
+	base.Attempt, base.MaxAttempts = e.Attempt, e.MaxAttempts
+	base.Notice, base.Truncated = rpcViewBound(strings.TrimSpace(e.ErrorMessage))
+	return base, true
+}
+
 // observe runs on Pi's stdout drain for every RPC record, updating supervisor
 // state, durable input records, raw audit transcript, and the render-only UI stream.
 func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
@@ -1886,8 +1928,15 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 	case "agent_start":
 		s.activity++
 		s.busy = true
-		s.activeTurnID = "turn-" + rpcID()[:12]
 		s.textCarry, s.thinkingCarry = "", ""
+		if s.activeTurnID != "" {
+			// Pi starts the agent again for each automatic retry, but only
+			// agent_settled ends the turn. The retry stays in the turn
+			// already open: a fresh turn here would leave the failed
+			// attempt streaming forever, since no turn_end ever names it.
+			break
+		}
+		s.activeTurnID = "turn-" + rpcID()[:12]
 		s.disposable.reply = ""
 		s.handoff.turn = nil // a turn that never settled hands nothing on
 		s.phaseLocked()
@@ -1901,6 +1950,12 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 			TurnID:     s.activeTurnID,
 			InputID:    curInput,
 		})
+
+	case "auto_retry_start":
+		s.activity++
+		if ev, ok := deskTurnRetryEvent(raw, DeskUIEvent{Generation: gen, SessionID: sid, TurnID: s.activeTurnID, InputID: curInput}); ok {
+			_, _ = s.stream.Append(ev)
+		}
 
 	case "message_update":
 		var u struct {
@@ -1951,13 +2006,7 @@ func (s *deskDaemon) observe(raw []byte, rec rpcRecord) error {
 					s.disposable.reply = reply // the turn's final reply is its last text
 				}
 			}
-			text := rpcViewContent(m.Content)
-			if m.ErrorMessage != "" {
-				if text != "" {
-					text += "\n"
-				}
-				text += m.ErrorMessage
-			}
+			text := deskAssistantText(rpcViewContent(m.Content), m.ErrorMessage)
 			bounded, trunc := rpcViewBound(text)
 			prov, _ := rpcViewBound(m.Provider)
 			model, _ := rpcViewBound(m.Model)

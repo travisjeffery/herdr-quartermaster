@@ -432,10 +432,19 @@ func (s *deskDaemon) observeLane(lane *deskLane) func([]byte, rpcRecord) error {
 		}
 		switch rec.Type {
 		case "agent_start":
+			lane.textCarry, lane.thinkingCarry = "", ""
+			if lane.turnID != "" && !lane.settled {
+				break // a retry of the turn already open, as in observe
+			}
 			lane.turnID = "turn-" + rpcID()[:12]
-			lane.reply, lane.textCarry, lane.thinkingCarry = "", "", ""
+			lane.reply = ""
 			ev.Kind, ev.TurnID = DeskUIEventTurnStart, lane.turnID
 			_, _ = s.stream.Append(ev)
+
+		case "auto_retry_start":
+			if rev, ok := deskTurnRetryEvent(raw, ev); ok {
+				_, _ = s.stream.Append(rev)
+			}
 
 		case "message_update", "message_end", "tool_execution_start", "tool_execution_update", "tool_execution_end":
 			if rec.Type == "tool_execution_end" && s.opts.EndTurnAtHandoff {
@@ -724,13 +733,7 @@ func (s *deskDaemon) appendTurnViewLocked(raw []byte, rec rpcRecord, base DeskUI
 			return ""
 		}
 		reply := strings.Join(messageTexts(m.Content), "\n")
-		text := rpcViewContent(m.Content)
-		if m.ErrorMessage != "" {
-			if text != "" {
-				text += "\n"
-			}
-			text += m.ErrorMessage
-		}
+		text := deskAssistantText(rpcViewContent(m.Content), m.ErrorMessage)
 		ev := base
 		ev.Kind, ev.Role = DeskUIEventAssistantMessage, "assistant"
 		ev.Text, ev.Truncated = rpcViewBound(text)

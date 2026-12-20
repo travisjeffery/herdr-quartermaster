@@ -35,12 +35,29 @@
     }).join('\n').replace(/\n{3,}/g, '\n\n').trim();
   };
 
+  // Stored failures from before the daemon deduplicated them carry the
+  // provider error twice, plain and behind "Internal error:". Keep the
+  // plain line and drop any line that only repeats another.
+  const errorOnce = (s) => {
+    const lines = text(s).split('\n');
+    return lines.filter((line, i) => {
+      const t = line.trim();
+      return !t || !lines.some((other, j) => j !== i && other.trim() && (other.trim() === t ? j < i : t.includes(other.trim())));
+    }).join('\n').trim();
+  };
+
   const createModel = () => ({ streamID: '', lastSeq: 0, entries: [], byKey: new Map(), status: { alive: false, busy: false, phase: '', parallelCap: 0 } });
 
   // The main lane is busy while one of its turns streams; lane turns run beside it.
   const mainBusy = (m) => m.entries.some((x) => x.role === 'desk' && x.streaming && !x.lane);
   // How many lane turns are in progress.
   const lanesRunning = (m) => m.entries.filter((x) => x.role === 'desk' && x.streaming && x.lane).length;
+  // Whether the main lane is waiting out a retry backoff rather than working.
+  const mainRetrying = (m) => m.entries.some((x) => x.role === 'desk' && x.streaming && x.retry && !x.lane);
+
+  // New activity in a turn pi is retrying means the next attempt is running,
+  // so the failed attempt's error stops being what the turn shows.
+  const clearRetry = (e) => { if (e?.retry) { e.retry = null; e.error = false; e.errorText = ''; } };
 
   const entryFor = (m, key, make) => {
     let e = m.byKey.get(key);
@@ -75,16 +92,32 @@
       const e = m.byKey.get(`in:${ev.input_id}`);
       if (e) { e.state = text(ev.input_state); e.notice = text(ev.notice || ev.reason); }
       if (ev.input_state === 'uncertain' || ev.input_state === 'rejected') {
-        for (const t of m.entries) if (t.role === 'desk' && t.inputID === ev.input_id) { t.streaming = false; t.tool = ''; t.thinking = false; }
+        for (const t of m.entries) if (t.role === 'desk' && t.inputID === ev.input_id) { t.streaming = false; t.tool = ''; t.thinking = false; t.retry = null; }
       }
     } else if (kind === 'turn_start') {
-      const e = entryFor(m, `turn:${ev.turn_id}`, () => deskEntry(ev, seq));
+      // Daemons before turn_retry named each retry a fresh turn and never
+      // ended the failed attempt, so stored history has a red card per
+      // attempt. An unsettled turn for the same input is this turn: keep
+      // what it said, drop the attempt's error, and follow the new id.
+      const open = text(ev.input_id) && !m.byKey.has(`turn:${ev.turn_id}`)
+        ? m.entries.find((t) => t.role === 'desk' && t.streaming && t.inputID === text(ev.input_id)) : null;
+      let e;
+      if (open) {
+        m.byKey.delete(open.key);
+        e = open;
+        e.key = `turn:${ev.turn_id}`; e.turn = text(ev.turn_id);
+        e.error = false; e.errorText = ''; e.retry = null; e.live = ''; e.tool = ''; e.thinking = false;
+        m.byKey.set(e.key, e);
+      } else {
+        e = entryFor(m, `turn:${ev.turn_id}`, () => deskEntry(ev, seq));
+        e.inputID = e.inputID || text(ev.input_id);
+      }
       e.streaming = true;
       e.coded = text(ev.reason) === 'handled_without_model';
       if (!e.lane) m.status.busy = true;
     } else if (kind === 'assistant_thinking_delta') {
       const e = m.byKey.get(`turn:${ev.turn_id}`);
-      if (e && e.streaming) e.thinking = true;
+      if (e && e.streaming) { clearRetry(e); e.thinking = true; }
     } else if (kind === 'assistant_text_delta') {
       const e = entryFor(m, `turn:${ev.turn_id}`, () => ({ ...deskEntry(ev, seq), streaming: true }));
       if (e.settledLive) {
@@ -95,29 +128,40 @@
         e.streaming = true;
         if (!e.lane) m.status.busy = true;
       }
+      clearRetry(e);
       e.thinking = false;
       e.live = text(e.live) + text(ev.delta);
     } else if (kind === 'assistant_message') {
       const e = entryFor(m, `turn:${ev.turn_id}`, () => deskEntry(ev, seq));
       // The final text replaces any streamed text the snapshot settled.
       if (e.settledLive) { e.parts = []; e.settledLive = ''; }
+      clearRetry(e);
       const body = stripToolLines(ev.text);
-      if (body) e.parts.push(body);
+      // A failure is held apart from the turn's parts: pi may retry it away,
+      // and four attempts at one limit are still one error.
+      if (ev.error) { if (body) e.errorText = errorOnce(body); e.error = true; }
+      else { if (body) e.parts.push(body); e.error = false; e.errorText = ''; }
       e.live = '';
       e.thinking = false;
       if (ev.model) e.model = text(ev.model);
-      if (ev.error) e.error = true;
     } else if (kind === 'tool_start' || kind === 'tool_update') {
       const e = m.byKey.get(`turn:${ev.turn_id}`);
-      if (e) { e.tool = text(ev.tool_summary) || text(ev.tool_name); e.thinking = false; }
+      if (e) { clearRetry(e); e.tool = text(ev.tool_summary) || text(ev.tool_name); e.thinking = false; }
     } else if (kind === 'tool_end') {
       const e = m.byKey.get(`turn:${ev.turn_id}`);
       if (e) e.tool = '';
+    } else if (kind === 'turn_retry') {
+      const e = entryFor(m, `turn:${ev.turn_id}`, () => ({ ...deskEntry(ev, seq), streaming: true }));
+      e.streaming = true; e.tool = ''; e.thinking = false; e.live = '';
+      if (!e.errorText) e.errorText = stripToolLines(ev.notice);
+      if (e.errorText) e.error = true;
+      e.retry = { attempt: Number(ev.attempt) || 0, max: Number(ev.max_attempts) || 0 };
+      if (!e.lane) m.status.busy = true;
     } else if (kind === 'turn_end') {
       const e = m.byKey.get(`turn:${ev.turn_id}`);
       if (e) {
-        e.streaming = false; e.tool = ''; e.thinking = false;
-        if (e.live && !e.parts.length) e.parts.push(stripToolLines(e.live));
+        e.streaming = false; e.tool = ''; e.thinking = false; e.retry = null;
+        if (e.live && !e.parts.length && !e.errorText) e.parts.push(stripToolLines(e.live));
         e.live = '';
       }
       m.status.busy = mainBusy(m);
@@ -145,7 +189,7 @@
     for (const e of m.entries) {
       const running = e.lane ? lanes.has(e.inputID) : m.status.busy && e.inputID && e.inputID === active;
       if (e.role === 'desk' && e.streaming && !running) {
-        e.streaming = false; e.tool = ''; e.thinking = false;
+        e.streaming = false; e.tool = ''; e.thinking = false; e.retry = null;
         // Keep the raw text: a later delta resumes it, a final message replaces it.
         if (e.live && !e.parts.length) { e.parts.push(stripToolLines(e.live)); e.settledLive = e.live; }
         e.live = '';
@@ -213,7 +257,7 @@
 
   const entryText = (e) => {
     if (!e) return '';
-    if (e.role === 'desk') return [...list(e.parts), e.live ? stripToolLines(e.live) : ''].filter(Boolean).join('\n\n');
+    if (e.role === 'desk') return [...list(e.parts), e.live ? stripToolLines(e.live) : '', text(e.errorText)].filter(Boolean).join('\n\n');
     if (e.role === 'user') return e.reply ? text(e.text) : bodyOf(e.text);
     return text(e.text);
   };
@@ -302,6 +346,6 @@
   target.qmDeskChatModel = Object.freeze({
     createModel, applyEvent, applySnapshot, stripToolLines, withContext, composeMessage, excerpt, decodeReply, bodyOf,
     entryText, refOf, keyOfRef, replyOf, replyTarget, visibleEntries, lastDeskEntry,
-    parseParallel, taskOf, runningTask, offerAlongside, lanesRunning,
+    parseParallel, taskOf, runningTask, offerAlongside, lanesRunning, mainRetrying,
   });
 })(typeof globalThis === 'undefined' ? this : globalThis);
