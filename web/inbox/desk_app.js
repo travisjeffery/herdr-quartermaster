@@ -51,9 +51,16 @@
       else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
       else el.setAttribute(k, v === true ? '' : text(v));
     }
-    for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(text(kid)));
+    for (const kid of presentKids(kids)) el.append(kid.nodeType ? kid : document.createTextNode(text(kid)));
     return el;
   };
+  // append and replaceChildren stringify a null child into a visible
+  // "null", so a conditional slot that is absent (no parked questions, an
+  // event with no task) must never reach them. Every insertion in this
+  // file goes through these, the way h() children always have.
+  function presentKids(kids) { return kids.flat(Infinity).filter((kid) => kid != null && kid !== false); }
+  const appendKids = (el, ...kids) => { el.append(...presentKids(kids)); return el; };
+  const setKids = (el, ...kids) => { el.replaceChildren(...presentKids(kids)); return el; };
   const kbd = (k) => h('kbd', { text: k });
   // Safari reports the Enter that commits an IME composition as keyCode 229
   // with isComposing already false.
@@ -116,7 +123,7 @@
   function toast(message, tone = '') {
     if (!message) return;
     const el = h('div', { class: `toast${tone ? ` ${tone}` : ''}`, text: message });
-    $('toasts').append(el);
+    appendKids($('toasts'), el);
     while ($('toasts').children.length > 4) $('toasts').firstElementChild.remove();
     window.setTimeout(() => el.remove(), tone === 'err' ? 9000 : tone === 'warn' ? 6000 : 3200);
   }
@@ -606,17 +613,17 @@
   // standalone confirmation page exactly.
   function decisionForm(view, path, choice, answer, label) {
     const fields = h('fieldset');
-    const hidden = (name, value) => fields.append(h('input', { type: 'hidden', name, value: text(value) }));
+    const hidden = (name, value) => appendKids(fields, h('input', { type: 'hidden', name, value: text(value) }));
     if (view.token) hidden('token', view.token);
     if (view.passkey) { hidden('webauthn_challenge_id', ''); hidden('webauthn_assertion', ''); }
     if (answer || choice === 'text') {
       const area = h('textarea', { name: 'text', hidden: true, readonly: true });
       area.value = answer;
-      fields.append(area);
+      appendKids(fields, area);
     }
     const yes = h('button', { type: 'submit', name: 'choice', value: choice }, `Confirm: ${label}`);
     const no = h('button', { type: 'button', onclick: () => closeStrip() }, 'Cancel');
-    fields.append(yes, no);
+    appendKids(fields, yes, no);
     const form = h('form', { method: 'post', action: path }, fields);
     if (view.passkey) {
       if (view.kind === 'plan') {
@@ -648,7 +655,7 @@
     if (!shell) return;
     const status = h('div', { class: 'strip-status', role: 'status', 'aria-live': 'polite', text: 'Re-reading the live decision…' });
     const host = h('div');
-    shell.append(host, status);
+    appendKids(shell, host, status);
     const prompt = state.prompt;
     const fail = (message) => {
       if (state.prompt !== prompt) return;
@@ -656,7 +663,7 @@
       prompt.sending = false;
       status.textContent = message;
       status.className = 'strip-status err';
-      host.replaceChildren(h('button', { type: 'button', class: 'ghost', onclick: () => closeStrip() }, 'Close ', kbd('Esc')));
+      setKids(host, h('button', { type: 'button', class: 'ghost', onclick: () => closeStrip() }, 'Close ', kbd('Esc')));
       host.firstElementChild.focus();
       void load(true);
     };
@@ -679,7 +686,7 @@
       if (view.choice_locked && choice !== 'text' && text(view.choice) !== choice) { fail('This decision changed since it was shown. Nothing was sent.'); return; }
       if (view.passkey && !window.PublicKeyCredential) { fail('This browser cannot complete the passkey check, so nothing was sent.'); return; }
       const { form, yes } = decisionForm(view, got.path, choice, answer, label);
-      host.replaceChildren(form);
+      setKids(host, form);
       const send = async (submitter) => {
         if (prompt.sent) return;
         // From here the answer is on its way: it is never sent again, and the
@@ -747,7 +754,7 @@
     if (state.prompt || state.busy) { toast('Wait for the current action to finish.', 'warn'); return null; }
     state.prompt = { ...prompt, abort: new AbortController(), busy: false };
     const inner = h('div', { class: 'strip-inner' }, h('div', { class: 'strip-label' }, h('span', { text: title }), h('span', { class: 'strip-keys', text: keys.join(' · ') })));
-    stripEl.replaceChildren(inner);
+    setKids(stripEl, inner);
     stripEl.hidden = false;
     renderHints();
     return inner;
@@ -760,7 +767,7 @@
     state.prompt.abort?.abort();
     state.prompt = null;
     stripEl.hidden = true;
-    stripEl.replaceChildren();
+    setKids(stripEl);
     if (refocus) navList.focus({ preventScroll: true });
     renderHints();
   }
@@ -772,7 +779,7 @@
     const field = multiline ? h('textarea', { rows: '3', maxlength: max, placeholder, 'aria-label': title }) : h('input', { type: 'text', maxlength: max, placeholder, 'aria-label': title });
     field.value = value;
     const status = h('div', { class: 'strip-status', role: 'status', 'aria-live': 'polite' });
-    inner.append(field, status);
+    appendKids(inner, field, status);
     const prompt = state.prompt;
     const go = async () => {
       const typed = multiline ? field.value.trim() : field.value.replace(/\s+/g, ' ').trim();
@@ -929,7 +936,7 @@
     const s = M.summarize(state.snap, { updates: state.updates, readAt: readAt(), later: state.later, done: state.done });
     const stat = (n, label, cls, title, onclick) => h('button', { type: 'button', class: `stat ${cls}${n ? '' : ' zero'}`, title, onclick }, h('span', { class: 'n', text: n }), label);
     const jump = (group) => () => { if (state.lens !== 'work') setLens('work'); const row = state.rows.find((r) => M.selectable(r) && (r.group === group || (group === 'you' && r.type === 'decision'))); if (row) select(row.key, { show: true }); };
-    $('posture').replaceChildren(
+    setKids($('posture'),
       s.breakers ? h('span', { class: 'stat', title: 'Tasks paused by a circuit breaker after repeated failures' }, h('span', { class: 'n', text: s.breakers }), 'paused') : null,
       stat(s.needYou, 'need you', 'you', 'Go to the first decision (n)', jump('you')),
       stat(s.working, 'working', '', 'Agents working', jump('working')),
@@ -978,17 +985,17 @@
       const el = h('div', { class: `row${r.later ? ' later' : ''}${r.unread ? ' unread' : ''}${r.urgent ? ' urgent' : ''}`, id, role: 'option', 'aria-selected': selected ? 'true' : 'false', onclick: () => { setZone('nav', { focus: false }); select(r.key, { show: true }); navList.focus({ preventScroll: true }); } });
       if (r.type === 'decision') {
         const a = r.action;
-        el.append(
+        appendKids(el,
           h('div', { class: 'row-top' }, h('span', { class: `chip k-${text(a.kind)}`, text: a.kind }), a.stop ? h('span', { class: 'cls', text: 'stop line', title: a.stop }) : null,
             h('span', { class: 'row-title', text: a.title || a.task }), h('span', { class: 'row-end', text: r.later ? 'later' : M.ago(when(a.updated_at)) })),
           h('div', { class: 'row-sub', text: [a.task, firstLine(a.question)].filter(Boolean).join(' · ') }));
       } else if (r.type === 'task') {
         const t = r.row;
-        el.append(
+        appendKids(el,
           h('div', { class: 'row-top' }, t.state === 'checks failing' ? h('span', { class: 'chip s-bad', text: 'failing' }) : null, h('span', { class: 'row-title', text: t.title }), h('span', { class: 'row-end', text: t.age })),
           h('div', { class: 'row-sub' }, t.live ? h('span', { class: 'live', text: t.live }) : `${t.id} · ${M.subline(t)}`));
       } else {
-        el.append(
+        appendKids(el,
           h('div', { class: 'row-top' }, r.kind === 'auto' ? h('span', { class: 'chip auto', text: 'auto' }) : null, h('span', { class: 'row-title', text: r.text }), h('span', { class: 'row-end', text: r.at ? clock(r.at) : '' })),
           r.task ? h('div', { class: 'row-sub', text: r.task }) : null);
       }
@@ -996,7 +1003,7 @@
     });
     if (!state.snap) out.push(h('div', { class: 'empty', text: state.locked ? 'Session locked.' : 'Loading…' }));
     const top = navList.scrollTop;
-    navList.replaceChildren(...out);
+    setKids(navList, ...out);
     navList.scrollTop = top;
     if (active) navList.setAttribute('aria-activedescendant', active); else navList.removeAttribute('aria-activedescendant');
     if (active && navShown !== state.sel) $(active)?.scrollIntoView({ block: 'nearest' });
@@ -1022,7 +1029,7 @@
     const choices = M.choicesFor(action);
     const card = h('article', { class: `card k-${text(action.kind)}` });
     const expires = when(action.expires);
-    card.append(h('div', { class: 'card-meta' },
+    appendKids(card, h('div', { class: 'card-meta' },
       h('span', { class: `chip k-${text(action.kind)}`, text: action.kind }),
       action.stop ? h('span', { class: 'cls', text: `stop line: ${action.stop}` }) : null,
       taskChip(action.task),
@@ -1030,45 +1037,45 @@
       action.deadline ? h('span', { class: 'deadline', text: M.describeDeadline(action.deadline, stamp), title: 'A [decisions] deadline: palette › Cancel the deadline' }) : null,
       action.held_until ? h('span', { class: 'deadline', text: M.describeHeld(action.held_until, stamp), title: 'A routine question held for the next [decisions] batch: no alert until then' }) : null,
       h('span', { class: 'pos', text: at >= 0 ? `${at + 1} of ${queue.length}` : '' })));
-    card.append(h('h2', { class: 'title', text: action.title || action.task }));
-    if (action.question) card.append(linked(h('p', { class: 'question' }), action.question));
-    if (action.evidence) card.append(h('p', { class: 'evidence', text: action.evidence }));
+    appendKids(card, h('h2', { class: 'title', text: action.title || action.task }));
+    if (action.question) appendKids(card, linked(h('p', { class: 'question' }), action.question));
+    if (action.evidence) appendKids(card, h('p', { class: 'evidence', text: action.evidence }));
 
     const box = h('div', { class: 'choices' });
     for (const c of choices) {
-      box.append(choiceButton({ key: c.key, label: c.label, desc: c.description, tag: c.recommended ? 'Recommended' : '', armed: armed?.verb === 'choose' && text(armed.choice) === c.number, onclick: () => arm(action, { verb: 'choose', choice: c.number }) }));
+      appendKids(box, choiceButton({ key: c.key, label: c.label, desc: c.description, tag: c.recommended ? 'Recommended' : '', armed: armed?.verb === 'choose' && text(armed.choice) === c.number, onclick: () => arm(action, { verb: 'choose', choice: c.number }) }));
     }
-    if (M.takesText(action)) box.append(choiceButton({ key: 't', label: 'Answer in your own words', onclick: () => promptText(liveAction(action)) }));
-    if (box.childNodes.length) card.append(box);
+    if (M.takesText(action)) appendKids(box, choiceButton({ key: 't', label: 'Answer in your own words', onclick: () => promptText(liveAction(action)) }));
+    if (box.childNodes.length) appendKids(card, box);
     if (action.command) {
-      card.append(h('div', { class: 'run' }, h('code', { text: action.command }), act('Copy', 'Y', () => copy(action.command, 'Command'))));
+      appendKids(card, h('div', { class: 'run' }, h('code', { text: action.command }), act('Copy', 'Y', () => copy(action.command, 'Command'))));
     }
-    if (!box.childNodes.length && action.answer) card.append(h('p', { class: 'evidence', text: action.answer }));
+    if (!box.childNodes.length && action.answer) appendKids(card, h('p', { class: 'evidence', text: action.answer }));
 
     const effect = armed ? M.describeVerb(armed, action) : '';
     const idle = action.kind === 'run' ? 'Only you can run this. Run it, then the worker carries on.'
       : choices.length ? `Pick an answer: ${choices.map((c) => c.key).join(', ')}, then Enter.`
         : M.takesText(action) ? 'Press t to answer in your own words.' : 'Tell the desk how to proceed (c).';
-    card.append(h('div', { class: `armed-bar${effect ? '' : ' none'}` },
+    appendKids(card, h('div', { class: `armed-bar${effect ? '' : ' none'}` },
       h('span', { class: 'effect', text: effect || idle }),
       effect ? h('button', { type: 'button', class: 'primary', disabled: state.busy, title: selfHost() ? 'Your passkey confirms it' : null, onclick: () => { const a = liveAction(action); if (a) void confirmVerb(a, armedVerb(a)); } }, 'Confirm ', kbd('↵')) : null));
 
     const acts = h('div', { class: 'actions' });
-    if (queue.length > 1) acts.append(act('Skip for now', 's', () => skip(action)));
-    acts.append(act('Ask the desk', 'c', () => compose(action.task)));
-    if (prURLFor(action.task)) acts.append(act('PR ↗', 'o', () => openPR(action.task)));
-    if (M.closable(action)) acts.append(act('Close task', 'x', () => promptClose(action.task), 'danger'));
-    card.append(acts);
+    if (queue.length > 1) appendKids(acts, act('Skip for now', 's', () => skip(action)));
+    appendKids(acts, act('Ask the desk', 'c', () => compose(action.task)));
+    if (prURLFor(action.task)) appendKids(acts, act('PR ↗', 'o', () => openPR(action.task)));
+    if (M.closable(action)) appendKids(acts, act('Close task', 'x', () => promptClose(action.task), 'danger'));
+    appendKids(card, acts);
     if (action.details) {
       const more = h('details', { class: 'more', open: state.full, ontoggle: (e) => { state.full = e.currentTarget.open; } });
-      more.append(h('summary', {}, 'Full context ', kbd('f')), linked(h('div', { class: 'pre' }), action.details));
-      card.append(more);
+      appendKids(more, h('summary', {}, 'Full context ', kbd('f')), linked(h('div', { class: 'pre' }), action.details));
+      appendKids(card, more);
     }
     return card;
   }
 
   const section = (title, ...kids) => h('section', { class: 'section' }, h('h3', { text: title }), kids);
-  const fact = (dl, label, value) => { if (value) dl.append(h('dt', { text: label }), h('dd', {}, value)); };
+  const fact = (dl, label, value) => { if (value) appendKids(dl, h('dt', { text: label }), h('dd', {}, value)); };
   const relList = (items) => h('ul', { class: 'rel' }, items.map(([kind, t]) => h('li', {}, h('span', { class: 'rel-kind', text: kind }), taskChip(t.id), h('span', { class: 'rel-title', text: [t.status, t.title].filter(Boolean).join(' · ') }))));
 
   function taskDetail(id, underDecision) {
@@ -1096,12 +1103,12 @@
     for (const w of list(d.warnings)) out.push(h('div', { class: 'banner tone-warn', text: w }));
 
     const acts = h('div', { class: 'actions' });
-    if (!underDecision) acts.append(act('Ask the desk', 'c', () => compose(id)));
-    if (d.can_add_note) acts.append(act('Note', 'e', () => promptNote(id)));
-    if (x.has_worker) acts.append(act('Nudge', 'b', () => compose(id, chat?.NUDGE_DRAFT)), act('Open session', 'O', () => void openSession(id)));
-    if (!underDecision && prURLFor(id)) acts.append(act('PR ↗', 'o', () => openPR(id)));
-    acts.append(act('Copy ID', 'y', () => copy(id, 'Task ID')));
-    if (d.can_close && !underDecision) acts.append(act('Close task', 'x', () => promptClose(id), 'danger'));
+    if (!underDecision) appendKids(acts, act('Ask the desk', 'c', () => compose(id)));
+    if (d.can_add_note) appendKids(acts, act('Note', 'e', () => promptNote(id)));
+    if (x.has_worker) appendKids(acts, act('Nudge', 'b', () => compose(id, chat?.NUDGE_DRAFT)), act('Open session', 'O', () => void openSession(id)));
+    if (!underDecision && prURLFor(id)) appendKids(acts, act('PR ↗', 'o', () => openPR(id)));
+    appendKids(acts, act('Copy ID', 'y', () => copy(id, 'Task ID')));
+    if (d.can_close && !underDecision) appendKids(acts, act('Close task', 'x', () => promptClose(id), 'danger'));
     out.push(acts);
 
     const now = h('dl', { class: 'facts' });
@@ -1193,15 +1200,15 @@
     if (sig === focusSig) return;
     focusSig = sig;
     const inner = h('div', { class: 'focus-inner' });
-    if (state.locked || (!row && !state.peek)) inner.append(hero());
+    if (state.locked || (!row && !state.peek)) appendKids(inner, hero());
     else {
-      if (action) inner.append(decisionCard(action));
-      if (row?.type === 'event') inner.append(h('article', { class: 'card' }, h('div', { class: 'card-meta' }, h('span', { class: `chip${row.kind === 'auto' ? ' auto' : ''}`, text: row.kind === 'auto' ? 'ran without you' : row.kind === 'answered' ? 'answered' : row.kind === 'change' ? 'changed' : 'update' }), row.at ? h('span', { text: stamp(row.at) }) : null), linked(h('p', { class: 'question' }), row.text)));
-      if (task) inner.append(...taskDetail(task, !!action));
+      if (action) appendKids(inner, decisionCard(action));
+      if (row?.type === 'event') appendKids(inner, h('article', { class: 'card' }, h('div', { class: 'card-meta' }, h('span', { class: `chip${row.kind === 'auto' ? ' auto' : ''}`, text: row.kind === 'auto' ? 'ran without you' : row.kind === 'answered' ? 'answered' : row.kind === 'change' ? 'changed' : 'update' }), row.at ? h('span', { text: stamp(row.at) }) : null), linked(h('p', { class: 'question' }), row.text)));
+      if (task) appendKids(inner, ...taskDetail(task, !!action));
     }
     const top = focusShown === shown ? focusEl.scrollTop : 0;
     focusShown = shown;
-    focusEl.replaceChildren(inner);
+    setKids(focusEl, inner);
     focusEl.scrollTop = top;
   }
 
@@ -1221,7 +1228,7 @@
     } else if (focusTask()) out.push(hint(['e'], 'note'), hint(['x'], 'close'), hint(['b'], 'nudge'), hint(['O'], 'session'), hint(['c'], 'ask the desk'), hint(['n'], 'next decision'));
     else out.push(hint(['j', 'k'], 'move'), hint(['n'], 'next decision'), hint(['c'], 'tell the desk'));
     out.push(hint(['m'], 'messages'), hint(['Ctrl K'], 'commands'), hint(['?'], 'keys'));
-    $('hints').replaceChildren(...out);
+    setKids($('hints'), ...out);
   }
 
   let renderQueued = false;
@@ -1293,7 +1300,7 @@
     palette.items = M.rankCommands(commands(), q, 14);
     if (q) palette.items.push({ title: `Tell the desk: ${q}`, run: () => void chat?.send?.(q), keys: '' });
     palette.at = Math.max(0, Math.min(palette.at, palette.items.length - 1));
-    palette.list.replaceChildren(...(palette.items.length ? palette.items.map((c, i) => h('button', { type: 'button', class: 'cmd', role: 'option', 'aria-selected': i === palette.at ? 'true' : 'false', onclick: () => runPalette(i) },
+    setKids(palette.list, ...(palette.items.length ? palette.items.map((c, i) => h('button', { type: 'button', class: 'cmd', role: 'option', 'aria-selected': i === palette.at ? 'true' : 'false', onclick: () => runPalette(i) },
       h('span', { class: 'cmd-title', text: c.title }), c.keys ? kbd(c.keys) : null)) : [h('div', { class: 'cmd-none', text: 'No command matches.' })]));
     palette.list.children[palette.at]?.scrollIntoView({ block: 'nearest' });
   }
@@ -1330,7 +1337,7 @@
   ];
   function openHelp() {
     const dialog = $('help');
-    $('help-body').replaceChildren(...KEYS.map(([title, rows]) => h('div', { class: 'help-group' }, h('h4', { text: title }),
+    setKids($('help-body'), ...KEYS.map(([title, rows]) => h('div', { class: 'help-group' }, h('h4', { text: title }),
       rows.map(([keys, label]) => h('div', { class: 'help-row' }, h('span', { text: label }), h('span', { class: 'keys' }, keys.split(' / ').map((k, i) => [i ? ' ' : null, kbd(k)])))))));
     if (!dialog.open) dialog.showModal();
   }
