@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // rpcReservation is what the saved files say a task's native worker was.
@@ -69,6 +71,29 @@ func (r rpcReservation) live() bool {
 	return r.statusOK && (processAlive(r.status.PID) || processAlive(r.status.ChildPID))
 }
 
+// rpcStoppable reports a supervisor `rpc stop` can actually reach. A live pi
+// child under a dead supervisor still holds the lease, but there's no socket
+// to stop it through, and a recorded PID can belong to somebody else by now,
+// so the socket answering is the proof. Dialling and hanging up is harmless:
+// the supervisor's handler reads no request and returns.
+// A variable only so tests can answer from a short path: their temporary
+// directories run longer than a unix socket address allows.
+var rpcDialControl = func(path string) (net.Conn, error) {
+	return net.DialTimeout("unix", path, 250*time.Millisecond)
+}
+
+func rpcStoppable(id string, r rpcReservation) bool {
+	if !r.statusOK || !processAlive(r.status.PID) {
+		return false
+	}
+	c, err := rpcDialControl(rpcSocket(id))
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
 // rpcStateRetention answers the question "retained on purpose" used to leave
 // hanging. No schedule expires this state and no command deletes it --
 // `rpc retain` can at most bound an eligible worker's event log -- so saying
@@ -98,8 +123,12 @@ func rpcCleanupAdviceState(cfg Config, b Task, r rpcReservation) (advice string,
 
 func rpcWorktreeAdvice(cfg Config, b Task, r rpcReservation) (advice string, removable, inspect bool) {
 	id := b.ID
+	breaker := breakerTripped(id)
+	// `rpc stop` goes through the same gate as cleanup, so a tripped breaker
+	// refuses it too, and guidance mustn't offer either command.
+	stoppable := !breaker && rpcStoppable(id, r)
 	retained := func(reason string) (string, bool, bool) {
-		if r.live() {
+		if stoppable {
 			return fmt.Sprintf("its native worker is still running; `quartermaster rpc stop %s` stops it, but its worktree is retained for inspection: %s", id, reason), false, true
 		}
 		return "its native worktree is retained for inspection: " + reason, false, true
@@ -113,7 +142,7 @@ func rpcWorktreeAdvice(cfg Config, b Task, r rpcReservation) (advice string, rem
 		// Gone isn't always done: an interrupted removal can leave the
 		// registration behind, and a checkpoint that doesn't match needs a
 		// person either way. No checkpoint at all is the plain case.
-		if _, err := rpcCleanupCheckout(cfg, b, r.worker, rpcCleanupEnv{git: gitRun}); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if _, err := rpcCleanupCheckout(cfg, b, r.worker, rpcCleanupEnv{git: gitRun}); err != nil {
 			return "its native worktree is gone, but its cleanup state is retained for inspection: " + err.Error(), false, true
 		}
 		return "its native worktree is already removed", false, false
@@ -129,7 +158,7 @@ func rpcWorktreeAdvice(cfg Config, b Task, r rpcReservation) (advice string, rem
 	if r.status.Error != "" {
 		return retained(rpcOwnerGone(r.status).Error())
 	}
-	if breakerTripped(id) {
+	if breaker {
 		// The command as printed runs as the coordinator, and the gate
 		// refuses automated steps while the breaker is tripped.
 		return retained(fmt.Sprintf("the task's circuit breaker is tripped, so automated steps are paused; the operator resets it with `quartermaster breaker reset %s`", id))
@@ -137,8 +166,11 @@ func rpcWorktreeAdvice(cfg Config, b Task, r rpcReservation) (advice string, rem
 	if _, err := rpcCleanupCheckout(cfg, b, r.worker, rpcCleanupEnv{git: gitRun}); err != nil {
 		return retained(err.Error())
 	}
-	if r.live() {
+	if stoppable {
 		return fmt.Sprintf("its native worker is still running; `quartermaster rpc stop %s` stops it, then `quartermaster rpc cleanup %s --yes` removes the worktree if it's clean and merged", id, id), true, false
+	}
+	if r.live() {
+		return retained("a recorded supervisor or pi process is still alive, but no control socket answers, so there's nothing `rpc stop` can reach")
 	}
 	if err := rpcOwnerGone(r.status); err != nil {
 		return retained(err.Error())

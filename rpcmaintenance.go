@@ -191,6 +191,12 @@ func rpcNoConversation(id string, w rpcWorker, st rpcStatus) bool {
 			return false
 		}
 	}
+	// The resume helper doesn't look at these, but each one is a run that
+	// happened: a finished run's timestamp, a session a rotation replaced,
+	// work the supervisor was tracking when it last saved.
+	if !st.RunEnded.IsZero() || st.RotatedFrom != "" || st.Current != "" || st.Activity != "" {
+		return false
+	}
 	return rpcUnpromptedFirstStart(id, w, st) && rpcEventsOnlyStartup(id)
 }
 
@@ -203,14 +209,32 @@ func rpcEventsOnlyStartup(id string) bool {
 	startup := true
 	err = readRPCLog(f, func(raw []byte) error {
 		var rec rpcRecord
-		if json.Unmarshal(raw, &rec) != nil {
+		var probe struct {
+			Oversized *int `json:"quartermaster_oversized"`
+		}
+		if json.Unmarshal(raw, &rec) != nil || json.Unmarshal(raw, &probe) != nil || probe.Oversized != nil {
+			// An oversized stub keeps the type and drops the payload, so a
+			// queue_update full of steering would decode as an empty queue.
 			startup = false
 			return nil
 		}
 		switch rec.Type {
 		case "extension_ui_request", "extension_error", "session_start":
 		case "response":
-			if rec.Command != "get_state" {
+			// get_state is the only command startup sends, and its payload
+			// has to agree that nothing is happening: a streaming, compacting
+			// or queued worker, or one already holding messages, is a
+			// conversation whatever the rest of the log says. Missing fields
+			// refuse, because an incomplete answer proves nothing.
+			var state struct {
+				Streaming  *bool `json:"isStreaming"`
+				Compacting *bool `json:"isCompacting"`
+				Pending    *int  `json:"pendingMessageCount"`
+				Messages   *int  `json:"messageCount"`
+			}
+			if rec.Command != "get_state" || !rec.Success || json.Unmarshal(rec.Data, &state) != nil ||
+				state.Streaming == nil || state.Compacting == nil || state.Pending == nil || state.Messages == nil ||
+				*state.Streaming || *state.Compacting || *state.Pending != 0 || *state.Messages != 0 {
 				startup = false
 			}
 		case "queue_update":
@@ -738,6 +762,7 @@ type rpcCleanupCheckoutState struct {
 	branch string
 	head   string
 	absent bool // a checkpointed removal whose directory and registration are both gone
+	gone   bool // no checkpoint, and neither directory nor registration remains
 	git    func(string, ...string) (string, error)
 }
 
@@ -752,6 +777,9 @@ type rpcCleanupCheckoutState struct {
 // conditional in words instead.
 func rpcCleanupCheckout(cfg Config, b Task, w rpcWorker, env rpcCleanupEnv) (rpcCleanupCheckoutState, error) {
 	var c rpcCleanupCheckoutState
+	if cfg.BaseBranch == "" || strings.HasPrefix(cfg.BaseBranch, "-") {
+		return c, errors.New("the configured base branch isn't valid, so cleanup can't prove the head landed")
+	}
 	if _, ok := cfg.repoName(b); !ok {
 		return c, errors.New("its repository label isn't in the configuration, so cleanup can't find the repository it belongs to")
 	}
@@ -785,9 +813,12 @@ func rpcCleanupCheckout(cfg Config, b Task, w rpcWorker, env rpcCleanupEnv) (rpc
 		return strings.TrimSpace(s), e
 	}
 	_, statErr := os.Lstat(w.Cwd)
-	if errors.Is(statErr, os.ErrNotExist) && c.saved.Head != "" {
-		// Git may have finished before the completion checkpoint was saved.
-		// Never prune other registrations or infer success from absence alone.
+	if errors.Is(statErr, os.ErrNotExist) {
+		// Git may have finished before the completion checkpoint was saved,
+		// and a directory can also disappear on its own. Either way the
+		// registration decides whether this is done or interrupted, so it
+		// gets checked with or without a checkpoint. Never prune other
+		// registrations or infer success from absence alone.
 		listed, err := env.git(c.repo, "worktree", "list", "--porcelain", "-z")
 		if err != nil {
 			return c, err
@@ -796,6 +827,10 @@ func rpcCleanupCheckout(cfg Config, b Task, w rpcWorker, env rpcCleanupEnv) (rpc
 			if field == "worktree "+w.Cwd {
 				return c, errors.New("checkout absent but still registered; interrupted git removal requires inspection")
 			}
+		}
+		if c.saved.Head == "" {
+			c.gone = true
+			return c, nil
 		}
 		c.absent, c.head, c.branch = true, c.saved.Head, c.saved.Branch
 		return c, nil
@@ -816,12 +851,18 @@ func rpcCleanupCheckout(cfg Config, b Task, w rpcWorker, env rpcCleanupEnv) (rpc
 	if err != nil {
 		return c, err
 	}
-	other, err := c.git(w.Cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil || other != common {
+	// One call for the rest: this runs in the ticker when a task leaves, and
+	// six subprocesses per closure on a slow repository would delay
+	// everything behind it.
+	out, err := c.git(w.Cwd, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "HEAD", "--symbolic-full-name", "HEAD")
+	lines := strings.Split(out, "\n")
+	if err != nil || len(lines) != 4 {
+		return c, errors.New("the native checkout couldn't be read as a git worktree; the checkout stays")
+	}
+	if lines[0] != common {
 		return c, errors.New("worktree repository mismatch")
 	}
-	top, err := c.git(w.Cwd, "rev-parse", "--show-toplevel")
-	if err != nil || top != w.Cwd {
+	if lines[1] != w.Cwd {
 		return c, errors.New("worktree top-level mismatch")
 	}
 	listed, err := env.git(c.repo, "worktree", "list", "--porcelain", "-z")
@@ -850,14 +891,24 @@ func rpcCleanupCheckout(cfg Config, b Task, w rpcWorker, env rpcCleanupEnv) (rpc
 	// tree and the exact head, and git's removal deletes no branch either
 	// way. A detached head still stays, because then the worktree's own
 	// reflog may be the only place some commit is named.
-	branch, err := c.git(w.Cwd, "symbolic-ref", "--short", "HEAD")
-	if err != nil || branch == "" {
+	branch, ok := strings.CutPrefix(lines[3], "refs/heads/")
+	if !ok || branch == "" {
 		return c, errors.New("the worktree is on a detached head, so its own reflog may be the only place some commit is named; the checkout stays")
 	}
 	c.branch = branch
-	head, err := c.git(w.Cwd, "rev-parse", "HEAD")
+	head := lines[2]
+	// Hidden index flags refuse cleanup even on a tree that looks clean,
+	// because they are exactly how a local edit stops showing up. The
+	// guidance has to know that before it names the command, so the check
+	// lives here rather than with the cleanliness walk.
+	flags, err := env.git(w.Cwd, "--no-optional-locks", "ls-files", "-v", "-z")
 	if err != nil {
 		return c, err
+	}
+	for _, file := range strings.Split(flags, "\x00") {
+		if len(file) > 0 && (file[0] == 'S' || file[0] >= 'a' && file[0] <= 'z') {
+			return c, errors.New("hidden git index flags (skip-worktree or assume-unchanged) can hide local edits; the checkout stays")
+		}
 	}
 	if c.saved.Head != "" && c.saved.Head != head {
 		return c, errors.New("worktree head changed since interrupted cleanup")
@@ -877,6 +928,9 @@ func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcClean
 	}
 	repo, saved, branch, git := c.repo, c.saved, c.branch, c.git
 	checkpoint := rpcCleanupPath(b.ID)
+	if c.gone {
+		return r, fs.ErrNotExist
+	}
 	if c.absent {
 		r.Head, r.Branch = saved.Head, saved.Branch
 		r.Message += "; removal already completed"

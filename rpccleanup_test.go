@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -236,9 +237,41 @@ func TestRPCResolveOnStoppedClosedTask(t *testing.T) {
 	}
 }
 
+// answerControlSocket puts a real listener where the supervisor's would be,
+// because a live PID alone isn't a supervisor `rpc stop` can reach. The
+// listener lives at a short path and the dial is pointed at it, since the
+// fixture's temporary directory outruns a unix socket address.
+func answerControlSocket(t *testing.T, id string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "qm-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "control.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	old := rpcDialControl
+	rpcDialControl = func(string) (net.Conn, error) { return net.DialTimeout("unix", path, time.Second) }
+	t.Cleanup(func() { rpcDialControl = old })
+}
+
 func TestRPCResolveAndNoticeForLiveAndOpenWorkers(t *testing.T) {
 	f := maintenanceFixture(t)
 	id := f.task.ID
+	answerControlSocket(t, id)
 	maintenanceStatus(t, id, func(st *rpcStatus) {
 		st.Phase, st.PID, st.ChildPID = "idle", os.Getpid(), os.Getpid()
 	})
@@ -517,7 +550,7 @@ func makeUnprompted(t *testing.T, f rpcMaintenanceFixture, shape string) {
 		t.Fatal(err)
 	}
 	maintenanceWrite(t, filepath.Join(rpcDir(id), "events.jsonl"),
-		`{"type":"extension_ui_request","id":"d1"}`+"\n"+`{"type":"response","id":"r1","command":"get_state","success":true}`+"\n")
+		`{"type":"extension_ui_request","id":"d1"}`+"\n"+`{"type":"response","id":"r1","command":"get_state","success":true,"data":{"isStreaming":false,"isCompacting":false,"pendingMessageCount":0,"messageCount":0}}`+"\n")
 	maintenanceStatus(t, id, func(st *rpcStatus) {
 		st.Phase, st.PID, st.ChildPID = "starting", cleanupDeadPID(t), cleanupDeadPID(t)
 		st.Seq, st.Generation = 1, "generation-1"
@@ -905,6 +938,116 @@ func TestRPCAdviceWithholdsCleanupTheCommandRefusesLocally(t *testing.T) {
 		// Gone isn't done, so resolve must not call this nothing to remove.
 		if msg, err := resolve(f.cfg, newHerdr(), f.task.ID, false); err == nil {
 			t.Fatalf("resolve called an interrupted removal finished: %q", msg)
+		}
+	})
+}
+
+// Contradictory evidence, in the log and in the status. A get_state answer
+// that says the worker is streaming, an oversized stub whose payload was
+// dropped, a finished run's timestamp: each one is a conversation the rest
+// of the state claims never happened.
+func TestRPCNoConversationProofRejectsContradictions(t *testing.T) {
+	for _, tc := range []string{"streaming", "pending messages", "messages held", "compacting", "incomplete get_state", "oversized queue", "run ended", "rotated from", "current work", "activity"} {
+		t.Run(tc, func(t *testing.T) {
+			f := maintenanceFixture(t)
+			id := f.task.ID
+			makeUnprompted(t, f, "phantom file")
+			events := filepath.Join(rpcDir(id), "events.jsonl")
+			state := func(data string) {
+				maintenanceWrite(t, events, `{"type":"response","id":"r1","command":"get_state","success":true,"data":`+data+"}\n")
+			}
+			switch tc {
+			case "streaming":
+				state(`{"isStreaming":true,"isCompacting":false,"pendingMessageCount":0,"messageCount":0}`)
+			case "pending messages":
+				state(`{"isStreaming":false,"isCompacting":false,"pendingMessageCount":1,"messageCount":0}`)
+			case "messages held":
+				state(`{"isStreaming":false,"isCompacting":false,"pendingMessageCount":0,"messageCount":3}`)
+			case "compacting":
+				state(`{"isStreaming":false,"isCompacting":true,"pendingMessageCount":0,"messageCount":0}`)
+			case "incomplete get_state":
+				state(`{"isStreaming":false}`)
+			case "oversized queue":
+				maintenanceWrite(t, events, `{"type":"queue_update","quartermaster_oversized":999999}`+"\n")
+			case "run ended":
+				maintenanceStatus(t, id, func(st *rpcStatus) { st.RunEnded = time.Now() })
+			case "rotated from":
+				maintenanceStatus(t, id, func(st *rpcStatus) { st.RotatedFrom = "earlier-session" })
+			case "current work":
+				maintenanceStatus(t, id, func(st *rpcStatus) { st.Current = "agent run" })
+			case "activity":
+				maintenanceStatus(t, id, func(st *rpcStatus) { st.Activity = "tools: bash" })
+			}
+			if _, err := rpcMaintenanceOne(f.cfg, "cleanup", id, "TJ", true, 0); err == nil {
+				t.Fatal("cleanup removed it over contradictory evidence")
+			}
+			if _, err := os.Stat(f.worker.Cwd); err != nil {
+				t.Fatal("checkout removed", err)
+			}
+		})
+	}
+}
+
+// `rpc stop` is a command too, and it can be just as impossible as cleanup:
+// the breaker gates it, and a pi child under a dead supervisor has no socket
+// to reach. Hidden index flags and an unconfigured base refuse cleanup on a
+// tree that looks clean, and a directory that vanished without a checkpoint
+// can still be registered.
+func TestRPCAdviceWithholdsImpossibleStopAndHiddenRefusals(t *testing.T) {
+	t.Run("breaker refuses stop as well", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		id := f.task.ID
+		answerControlSocket(t, id)
+		maintenanceStatus(t, id, func(st *rpcStatus) { st.Phase, st.PID = "idle", os.Getpid() })
+		if err := tripBreaker(id, "repeated failures", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, id))
+		if removable || strings.Contains(advice, "rpc stop "+id) || strings.Contains(advice, "rpc cleanup "+id) {
+			t.Fatalf("advice offers a gated command: %q", advice)
+		}
+	})
+	t.Run("pi child under a dead supervisor", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		id := f.task.ID
+		maintenanceStatus(t, id, func(st *rpcStatus) {
+			st.Phase, st.PID, st.ChildPID = "working", cleanupDeadPID(t), os.Getpid()
+		})
+		advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, id))
+		if removable || !strings.Contains(advice, "no control socket answers") || strings.Contains(advice, "rpc cleanup "+id+" --yes") {
+			t.Fatalf("advice: %q", advice)
+		}
+	})
+	t.Run("hidden index flags", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		maintenanceGit(t, f.worker.Cwd, "update-index", "--skip-worktree", "file")
+		advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, f.task.ID))
+		if removable || !strings.Contains(advice, "hidden git index flags") {
+			t.Fatalf("advice: %q", advice)
+		}
+		if _, err := rpcMaintenanceOne(f.cfg, "cleanup", f.task.ID, "TJ", true, 0); err == nil {
+			t.Fatal("cleanup worked over hidden flags")
+		}
+	})
+	t.Run("unconfigured base branch", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		f.cfg.BaseBranch = ""
+		advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, f.task.ID))
+		if removable || !strings.Contains(advice, "base branch isn't valid") {
+			t.Fatalf("advice: %q", advice)
+		}
+	})
+	t.Run("absent and registered, no checkpoint", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		if err := os.RemoveAll(f.worker.Cwd); err != nil {
+			t.Fatal(err)
+		}
+		advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, f.task.ID))
+		if removable || !strings.Contains(advice, "absent but still registered") {
+			t.Fatalf("advice calls it removed: %q", advice)
+		}
+		if msg, err := resolve(f.cfg, newHerdr(), f.task.ID, false); err == nil {
+			t.Fatalf("resolve called it finished: %q", msg)
 		}
 	})
 }
