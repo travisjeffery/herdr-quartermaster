@@ -39,7 +39,7 @@ type rpcReservation struct {
 
 func rpcReservationFor(id string) (rpcReservation, bool) {
 	var r rpcReservation
-	if !rpcExists(id) || rpcLoad(filepath.Join(rpcDir(id), "worker.json"), &r.worker) != nil {
+	if !rpcExists(id) || rpcLoad(filepath.Join(rpcDir(id), "worker.json"), &r.worker) != nil || r.worker.Task != id {
 		return r, false
 	}
 	r.statusOK = rpcLoad(filepath.Join(rpcDir(id), "status.json"), &r.status) == nil && r.status.Task == id
