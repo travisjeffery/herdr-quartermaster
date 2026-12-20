@@ -162,6 +162,7 @@ func (s *rpcSupervisor) rotatePastBudget() *rpcRotationPending {
 		return nil
 	}
 	if !s.stillSettled(p, seq) {
+		f.discard()
 		return nil
 	}
 	// The guard extension cancels every session switch in a native worker,
@@ -169,6 +170,7 @@ func (s *rpcSupervisor) rotatePastBudget() *rpcRotationPending {
 	// supervisor asking, so it arms one switch, for this session, briefly,
 	// over the token-authenticated control socket.
 	if err := s.armSessionSwitch(oldID); err != nil {
+		f.discard()
 		s.rotationFailed(tokens, err)
 		return nil
 	}
@@ -181,6 +183,12 @@ func (s *rpcSupervisor) rotatePastBudget() *rpcRotationPending {
 			s.phaseLocked("blocked")
 			_ = s.saveLocked()
 			s.mu.Unlock()
+		} else {
+			// Confirmed still on the old session: the shift did not
+			// happen, so its artifact must not stand. An unknown
+			// outcome keeps it — the new session may be real, and
+			// whoever inspects the blocked worker wants the handoff.
+			f.discard()
 		}
 		s.rotationFailed(tokens, err)
 		return nil

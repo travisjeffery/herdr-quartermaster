@@ -327,8 +327,19 @@ func TestRPCWorkerRotationFailureKeepsOldSession(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("QM_RPC_NEW_SESSION", mode)
 			f := newRotationFixture(t, 250000, 200000, StatusInProgress)
+			// A real previous shift stands in the one artifact file. The
+			// prepared handoff replaced it before pi was asked, so a
+			// switch confirmed not to have happened must put it back —
+			// otherwise the unmade shift joins the history the next
+			// attempt builds on.
+			if _, err := saveShiftHandoff(ShiftHandoff{Task: "b-1", ShiftNumber: 3, CreatedAt: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC), Reason: "the real shift"}); err != nil {
+				t.Fatal(err)
+			}
 			if r := f.s.handle(rpcRequest{Op: "prompt", ID: "p-1", Text: "keep going"}); !r.OK {
 				t.Fatal(r.Error)
+			}
+			if h, ok, err := loadShiftHandoff("b-1"); err != nil || !ok || h.ShiftNumber != 3 || h.Reason != "the real shift" {
+				t.Fatalf("failed rotation left its artifact standing: %+v ok=%v err=%v", h, ok, err)
 			}
 			if sent := f.sent(t); len(sent) != 1 || sent[0].Session != "actual-pi-id" || sent[0].Message != "keep going" {
 				t.Fatalf("prompts = %+v", sent)

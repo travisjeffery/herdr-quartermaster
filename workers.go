@@ -937,6 +937,12 @@ type freshHandoff struct {
 	brief  string
 	tokens int
 	budget int
+	// prior is the artifact this one replaced (nil when there was none).
+	// The artifact is one file per task, so a rotation that turns out not
+	// to have happened has to put it back: left standing, the unmade
+	// shift would lose the real previous handoff and join the history
+	// the next attempt builds on.
+	prior []byte
 }
 
 // writeFreshHandoff saves the shift handoff for a fresh session replacing
@@ -972,6 +978,12 @@ func prepareFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail clau
 	last, hasLast, err := loadShiftHandoff(b.ID)
 	if err != nil {
 		return freshHandoff{}, err
+	}
+	var prior []byte
+	if hasLast {
+		if p, perr := handoffPath(b.ID); perr == nil {
+			prior, _ = os.ReadFile(p)
+		}
 	}
 	num, history := nextShiftNumber(last, hasLast)
 	// Git state is context, not a precondition: the fresh session checks
@@ -1031,12 +1043,39 @@ func prepareFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail clau
 	if err != nil {
 		return freshHandoff{}, err
 	}
+	f := freshHandoff{env: env, h: h, path: path, tokens: tail.Tokens, budget: budget, prior: prior}
 	roleInstr, err := loadRoleInstructions(role)
 	if err != nil {
+		f.discardLocked()
 		return freshHandoff{}, err
 	}
-	brief := buildShiftBriefWithForge(cfg, b, role, h, path, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
-	return freshHandoff{env: env, h: h, path: path, brief: brief, tokens: tail.Tokens, budget: budget}, nil
+	f.brief = buildShiftBriefWithForge(cfg, b, role, h, path, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
+	return f, nil
+}
+
+// discard puts back the artifact a prepared handoff replaced, for a
+// rotation confirmed not to have happened. Best effort under the shift
+// lock, and only while the file still holds this handoff: a newer shift
+// is not ours to roll back.
+func (f freshHandoff) discard() {
+	unlock, err := lockShift(f.h.Task)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	f.discardLocked()
+}
+
+func (f freshHandoff) discardLocked() {
+	cur, has, err := loadShiftHandoff(f.h.Task)
+	if err != nil || !has || cur.ShiftNumber != f.h.ShiftNumber || !cur.CreatedAt.Equal(f.h.CreatedAt) {
+		return
+	}
+	if f.prior == nil {
+		_ = os.Remove(f.path)
+		return
+	}
+	_ = writeAtomicMode(f.path, f.prior, 0o600)
 }
 
 // record notes the handoff on the task (no session text) and journals the
