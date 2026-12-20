@@ -185,6 +185,9 @@ type digestInputs struct {
 	agents  map[string]Agent
 	prs     map[string]DigestPR // by URL
 	branch  map[string]string   // task id → the PR URL the ticker found on its branch
+	// journal are the journal records since the last digest, for what it
+	// mentions once (the Layer 2 questions retired since).
+	journal []journalRecord
 	// notices are the tasks on notice to expire (backlog.go).
 	notices map[string]BacklogNotice
 
@@ -202,6 +205,8 @@ type digestEnv struct {
 	lookup    func(urls []string) (map[string]DigestPR, int, error)
 	show      func(id string) (Task, error)
 	lookupRun func(repo, id string) (Run, error)
+	// journal reads the journal since a time; nil reads nothing.
+	journal func(since time.Time) ([]journalRecord, error)
 	// notices reads the backlog's notices; nil reads none.
 	notices func() map[string]BacklogNotice
 }
@@ -220,6 +225,7 @@ func liveDigestEnv(cfg Config) digestEnv {
 		lookup:    gh.DigestPRs,
 		show:      Tasks{}.Show,
 		lookupRun: gh.RunView,
+		journal:   readJournal,
 		notices:   loadBacklogNotices,
 	}
 }
@@ -258,6 +264,13 @@ func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, erro
 	}
 	if agentErr != nil {
 		warnings = append(warnings, "herdr agents: "+agentErr.Error())
+	}
+	if env.journal != nil && !prev.At.IsZero() {
+		if recs, err := env.journal(prev.At); err != nil {
+			warnings = append(warnings, "journal: "+err.Error())
+		} else {
+			in.journal = recs
+		}
 	}
 	in.agents = map[string]Agent{}
 	for _, a := range agents {
@@ -527,7 +540,21 @@ func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time
 	}
 	d.Auto = autoChanges(prev, append(slices.Clone(in.open), in.closed...))
 	d.Changes = append(d.Changes, autoLines(d.Auto)...)
+	if !prev.At.IsZero() {
+		d.Changes = append(d.Changes, layer2RetiredLines(journalBetween(in.journal, prev.At, now))...)
+	}
 	return d, next
+}
+
+// journalBetween are the records of recs after from and not after to.
+func journalBetween(recs []journalRecord, from, to time.Time) []journalRecord {
+	var out []journalRecord
+	for _, r := range recs {
+		if r.At.After(from) && !r.At.After(to) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // autoChanges are the AUTO: notes added since the last digest, so every step

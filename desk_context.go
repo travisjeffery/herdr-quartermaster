@@ -111,6 +111,9 @@ type deskDecisionView struct {
 	Options        []InboxQuestionOption `json:"options,omitempty"`
 	Recommendation *int                  `json:"recommendation,omitempty"`
 	ExpectHash     string                `json:"expect_hash,omitempty"`
+	// Orphaned, for a Layer 2 question whose session has ended, says so in
+	// plain words; Answer is then the command that retires it.
+	Orphaned string `json:"orphaned,omitempty"`
 	// Answer is what to run once the operator decides.
 	Answer   string        `json:"answer,omitempty"`
 	TapLinks []DeskTapLink `json:"tap_links,omitempty"`
@@ -189,6 +192,9 @@ type deskContextInput struct {
 	warnings      []string
 	ledger        *OutboxLedger
 	preSurface    *PreSurfaceChecker
+	// layer2Orphans are the hashes of Layer 2's orphaned questions
+	// (layer2OrphanedHashes); nil marks none.
+	layer2Orphans map[string]bool
 	now           time.Time
 }
 
@@ -245,6 +251,11 @@ func buildDeskContext(cfg Config, in deskContextInput) deskContextDoc {
 				Options: e.Options, Recommendation: e.Recommendation, ExpectHash: e.ExpectHash,
 				Answer: deskAnswerHint(cfg, kind, e.DeskEvent), TapLinks: e.TapLinks, Summary: e.Summary, At: e.At,
 				ID: deskEventID(e.File),
+			}
+			if kind == layer2DecisionKind && e.ExpectHash != "" && in.layer2Orphans[e.ExpectHash] {
+				// Nobody is left to receive an answer: offer retirement.
+				v.Orphaned = layer2OrphanReason + ", " + layer2OrphanMeans
+				v.Answer, v.TapLinks = layer2RetireHint(e.ExpectHash), nil
 			}
 			if deskAckRefusal(e.DeskEvent) == "" {
 				v.Ack = deskAckHint(v.ID)
@@ -417,6 +428,9 @@ func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 	if d.Stop != "" {
 		head = append(head, "stop line: "+d.Stop)
 	}
+	if d.Orphaned != "" {
+		head = append(head, "orphaned: "+d.Orphaned)
+	}
 	head = append(head, ago(d.At, now))
 	fmt.Fprintf(b, "- %s\n", strings.Join(head, " · "))
 	q := d.Question
@@ -451,7 +465,10 @@ func writeDeskDecision(b *strings.Builder, d deskDecisionView, now time.Time) {
 		}
 		fmt.Fprintf(b, "  tap %s: %s\n", label, l.URL)
 	}
-	if d.Answer != "" {
+	switch {
+	case d.Orphaned != "" && d.Answer != "":
+		fmt.Fprintf(b, "  retire it instead: %s\n", d.Answer)
+	case d.Answer != "":
 		fmt.Fprintf(b, "  then: %s\n", d.Answer)
 	}
 	if d.Ack != "" {
@@ -483,6 +500,9 @@ func writeDeskDecisionRepeat(b *strings.Builder, d deskDecisionView) {
 	if d.Ack != "" {
 		more = d.Ack
 	}
+	if d.Orphaned != "" && d.Answer != "" {
+		more = d.Answer
+	}
 	what := d.Kind
 	if d.Reason != "" && d.Reason != d.Kind {
 		what += " (" + d.Reason + ")"
@@ -490,6 +510,9 @@ func writeDeskDecisionRepeat(b *strings.Builder, d deskDecisionView) {
 	head = append(head, what)
 	if d.Stop != "" {
 		head = append(head, "stop line: "+d.Stop)
+	}
+	if d.Orphaned != "" {
+		head = append(head, "orphaned: "+d.Orphaned)
 	}
 	wait := d.StillWaiting
 	if wait == "" {
@@ -652,6 +675,7 @@ func deskContextCmd(cfg Config, asJSON bool, out io.Writer) error {
 		profiles:      auto,
 		warnings:      contextWarnings(cfg, threads, nil, nil, st),
 		preSurface:    livePreSurfaceChecker(cfg, st, threads),
+		layer2Orphans: layer2OrphanedHashes(events),
 		now:           now,
 	}
 	if cfg.Delegated() {

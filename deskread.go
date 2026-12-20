@@ -277,10 +277,11 @@ func buildDeskReadDecisions(cfg Config, decisions []DeskEventItem, checker *PreS
 		ledgerPtr = ledger
 	}
 	ctxDoc := buildDeskContext(cfg, deskContextInput{
-		events:     decisions,
-		ledger:     ledgerPtr,
-		preSurface: checker,
-		now:        now,
+		events:        decisions,
+		ledger:        ledgerPtr,
+		preSurface:    checker,
+		layer2Orphans: layer2OrphanedHashes(decisions),
+		now:           now,
 	})
 	if ledgerErr != nil {
 		withholdDeskAnnouncements(ctxDoc.NeedsYourDecision)
