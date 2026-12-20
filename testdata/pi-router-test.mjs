@@ -787,16 +787,21 @@ check("quota key for acp claude", quotaKeyForModel("acp/claude-sub/opus"), "clau
   // A fresh Claude reading at the wall steps past ACP Claude before it fails.
   const low = decideRoute({ ...base, config: acpCfg, role: "coordinator", quota: quota(null, 0, 97) });
   check("fresh claude quota gates acp claude", low.model, "acp/muse");
-  // Other acp/* models map to no reading, so claude exhaustion does not skip them.
+  // Other acp/* models (including acp/claude-other/*) map to no reading, so claude exhaustion does not skip them.
+  check("quota key for acp/claude-other/opus", quotaKeyForModel("acp/claude-other/opus"), "acp");
   const otherAcpCfg = parseRouterConfig(JSON.stringify({
     worker_models: ["acp/other", OPENAI],
-    coordinator_models: ["acp/other", OPENAI],
+    coordinator_models: ["acp/claude-other/opus", OPENAI],
   }));
-  const other = decideRoute({ ...base, config: otherAcpCfg, role: "coordinator", quota: quota(null, 0, 97) });
+  const other = decideRoute({ ...base, config: otherAcpCfg, role: "worker", quota: quota(null, 0, 97) });
   check("other acp model has no reading and stays selected", other.model, "acp/other");
-  // Per-provider claude threshold applies to acp/claude-sub/* via quotaKeyForModel.
+  const claudeOther = decideRoute({ ...base, config: otherAcpCfg, role: "coordinator", quota: quota(null, 0, 97) });
+  check("acp/claude-other/* has no reading and stays selected", claudeOther.model, "acp/claude-other/opus");
+  // Per-provider claude threshold applies to acp/claude-sub/* via quotaKeyForModel, gating failover and recovery.
   const claudeThreshCfg = parseRouterConfig(JSON.stringify({
     worker_models: ["acp/claude-sub/opus", OPENAI],
+    coordinator_models: ["acp/claude-sub/fable", OPENAI],
+    routine_models: ["acp/claude-sub/opus", OPENAI],
     threshold_pct: 20,
     recover_pct: 30,
     providers: { claude: { threshold_pct: 35, recover_pct: 50 } },
@@ -805,6 +810,29 @@ check("quota key for acp claude", quotaKeyForModel("acp/claude-sub/opus"), "clau
     threshold_pct: 35,
     recover_pct: 50,
   });
+  const acpOpusLow = decideRoute({ ...base, config: claudeThreshCfg, role: "worker", quota: quota(null, 35, 90) });
+  check("acp/claude-sub/opus fails over at claude threshold 35%", acpOpusLow.model, OPENAI);
+  const acpOpusHold = decideRoute({ ...base, config: claudeThreshCfg, role: "worker", quota: quota(null, 49, 90), state: acpOpusLow.state });
+  check("acp/claude-sub/opus holds off below claude recover 50%", acpOpusHold.model, OPENAI);
+  const acpOpusRec = decideRoute({ ...base, config: claudeThreshCfg, role: "worker", quota: quota(null, 50, 90), state: acpOpusLow.state });
+  check("acp/claude-sub/opus recovers at claude recover 50%", acpOpusRec.model, "acp/claude-sub/opus");
+
+  const acpFableLow = decideRoute({ ...base, config: claudeThreshCfg, role: "coordinator", quota: quota(null, 35, 90) });
+  check("acp/claude-sub/fable fails over at claude threshold 35%", acpFableLow.model, OPENAI);
+  const acpFableRec = decideRoute({ ...base, config: claudeThreshCfg, role: "coordinator", quota: quota(null, 50, 90), state: acpFableLow.state });
+  check("acp/claude-sub/fable recovers at claude recover 50%", acpFableRec.model, "acp/claude-sub/fable");
+
+  // Routine seat skips acp/claude-sub/* for insufficient Claude reserve or projected exhaustion.
+  const acpReserveSkip = decideRoute({ ...base, config: claudeThreshCfg, seat: "routine", quota: quota(null, 38, 80) });
+  check("routine skips acp/claude-sub/opus below reserve", acpReserveSkip.model, OPENAI);
+  const earlyExhaust = new Date(now + 10 * 60_000).toISOString();
+  const acpExhaustSkip = decideRoute({
+    ...base,
+    config: claudeThreshCfg,
+    seat: "routine",
+    quota: quota(null, 80, 80, { claude: { exhaustsAt: earlyExhaust } }),
+  });
+  check("routine skips acp/claude-sub/opus on projected claude exhaustion", acpExhaustSkip.model, OPENAI);
 }
 // Absolute reset moments the providers actually send.
 check("parseResetAtMs iso", parseResetAtMs("Subscription quota exhausted. Your usage window resets at 2026-12-21T00:00:00Z.", now), Date.parse("2026-12-21T00:00:00Z"));

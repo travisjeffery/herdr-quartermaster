@@ -175,7 +175,7 @@ export function poolOf(ref) {
   if (!prov) return "";
   if (prov === "acp") {
     const id = String(ref).slice(String(ref).indexOf("/") + 1).toLowerCase();
-    if (id.startsWith("claude")) return "claude";
+    if (id.startsWith("claude-sub/")) return "claude";
     if (id.startsWith("muse")) return "meta";
     return "acp";
   }
