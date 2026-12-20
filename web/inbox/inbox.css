@@ -1001,3 +1001,8 @@ pre{margin:8px 0;padding:10px 12px;background:var(--surface-alt);border:1px soli
 }
 .task-error-card{max-width:42rem;margin:24px auto;width:100%;display:flex;flex-direction:column;gap:10px}
 .sr-only-copy{position:fixed;opacity:0;pointer-events:none;left:-9999px;top:-9999px}
+
+.task-history-detail{margin-top:6px;color:var(--muted,#666);font-size:13px;white-space:pre-wrap}
+.task-history-routine>summary,.task-history-more>summary,.task-raw-notes>summary{cursor:pointer;color:var(--muted,#666);font-size:13px}
+.task-history-routine{padding:2px 0}
+.task-raw-notes{margin-top:14px;display:flex;flex-direction:column;gap:9px}

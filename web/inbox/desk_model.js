@@ -172,21 +172,35 @@
   };
 
   // One line of facts per task, without the repeats that the state and the
-  // detail string both carry ("rolling out · no agent · rolling out").
+  // detail string both carry ("rolling out · no agent · rolling out"), and
+  // without what isn't state at all: which agent kind claimed it, the profile
+  // it resolves to, or a second naming of the same pull request.
   const subline = (r) => {
+    const detail = text(r.detail).split(' · ')
+      .map((p) => p.trim())
+      .filter((p) => p && !/^agent \S+$/.test(p))
+      .map((p) => (p === 'no agent' ? 'nobody on it' : p.replace(/^RUN: /, 'run: ')));
+    const prNamed = r.pr && detail.some((p) => p.includes(`#${r.pr}`));
     const seen = new Set();
     const parts = [
       r.state,
       r.state === 'blocked' && r.next ? (r.next === 'external' ? 'outside' : `after ${r.next}`) : '',
-      ...text(r.detail).split(' · '),
-      r.pr ? `PR #${r.pr}` : '',
-      r.checks,
+      ...detail,
+      r.pr && !prNamed ? `PR #${r.pr}` : '',
+      r.checks && !detail.some((p) => p.toLowerCase().includes(text(r.checks).toLowerCase())) ? r.checks : '',
       r.quota,
-      r.agent,
-      r.age,
     ];
     return parts.map((p) => text(p).trim()).filter((p) => p && !seen.has(p.toLowerCase()) && seen.add(p.toLowerCase())).join(' · ');
   };
+
+  // What a decision is, in words. The kind is the store's name for it.
+  const kindWords = (kind) => ({
+    prompt: 'approval', plan: 'plan', critical: 'urgent', decide: 'decide',
+    proposal: 'proposal', run: 'command', question: 'question', merge: 'merge',
+    result: 'result', auto: 'ran itself',
+  }[text(kind)] || text(kind).replace(/_/g, ' '));
+
+  const statusWords = (s) => (text(s) === 'needs_me' ? 'needs you' : text(s).replace(/_/g, ' '));
 
   // ---- operator actions ----
 
@@ -456,7 +470,7 @@
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskModel = Object.freeze({
     actionID, takesText, catchupEvent, describeAction, describeDeadline, describeHeld, needsPasskeyFallback, buildQueue, choicesFor, recommendedChoice, defaultVerb, describeVerb,
-    closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, feed, navRows, selectable, moveSelection,
+    closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, kindWords, statusWords, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
     pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,
   });

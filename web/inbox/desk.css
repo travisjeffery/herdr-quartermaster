@@ -203,6 +203,9 @@ details.more > summary { color: var(--muted); cursor: pointer; font-size: 12px; 
 .notes { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .note-item { padding: 7px 10px; border: 1px solid var(--line-soft); border-radius: var(--r); background: var(--panel); }
 .note-item.auto { border-left: 3px solid var(--auto); }
+.note-item.routine { padding: 3px 10px; border-color: transparent; background: none; }
+.note-item.k-question, .note-item.k-command, .note-item.k-blocked { border-left: 3px solid var(--you); }
+.note-detail { margin-top: 6px; color: var(--muted); font-size: 12px; white-space: pre-wrap; }
 .note-item.human { border-left: 3px solid var(--accent); }
 .note-meta { margin-bottom: 2px; color: var(--faint); font-size: 11px; }
 .task-link, .task-id-link { font-family: var(--mono); font-size: 12px; }

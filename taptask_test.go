@@ -381,7 +381,6 @@ func TestTapDeskTaskDetailPageAndJSONFullParity(t *testing.T) {
 		`openai/gpt-5.4`,
 		`rate limit · 15m`,
 		`https://github.com/example/repo/pull/42`,
-		`1234567890`,
 		`Proceed with staged rollout`,
 		`dlg-aabbccddeeff`,
 	} {

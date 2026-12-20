@@ -185,18 +185,18 @@ func TestDetailLines(t *testing.T) {
 	r, d := testDetailRow()
 	got := strings.Join(texts(detailLines(r, d, 80)), "\n")
 	for _, want := range []string{
-		"backend-ab12 · in_progress · P0 · labels repo:widgets · parent backend-ab",
+		"backend-ab12 · in progress · P0 · part of backend-ab",
 		"Fix the thing",
 		"Description\n  A long description",
 		"  … 10 more lines (b shows all)",
-		"Latest note\n  PR: https://github.com/acme/other/pull/3",
-		"History (4 earlier notes, newest first)\n  why: needs prod creds\n  RUN: make deploy\n",
+		"Latest\n  Pull request #3 in other",
+		"History\n  Needs you to run: make deploy\n  Pull request #7 in widgets\n",
 		"  run: make deploy (p copies)",
 		"PRs\n  acme/widgets#7 · open · draft",
 		"    INF-42: Fix the thing",
 		"Linear\n  INF-42\n  expected: INF-42 → In Review (PR #7 open)",
 		"Agent backend-ab12 · claude working\n  output one\n  > prompt\n",
-		"Inbox (1)\n  " + t0.Local().Format("15:04") + " [checks_failing] PR #7 checks failing: lint",
+		"Inbox (1)\n  " + humanTime(t0, time.Now()) + " · PR #7 checks failing: lint",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("detail lacks %q:\n%s", want, got)

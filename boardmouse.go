@@ -445,7 +445,7 @@ func (m *board) compactListLines(w, body, rowOffset int) []string {
 		when := age(r.task.UpdatedAt, now)
 		badge := compactRowBadge(r)
 		isMarked := m.marked[r.task.ID]
-		headPlain := fmt.Sprintf("%s %s P%d %s%s", glyph, r.task.ID, r.task.Priority, when, badge)
+		headPlain := fmt.Sprintf("%s %s P%d %s%s", glyph, shortTaskID(r.task.ID), r.task.Priority, when, badge)
 		subPlain := strings.TrimSpace(rpcViewOneLine(r.task.Title))
 		if state := strings.TrimSpace(rpcViewOneLine(r.line)); state != "" {
 			subPlain = shortTitle(subPlain, max(14, w-18)) + " · " + state
@@ -463,7 +463,7 @@ func (m *board) compactListLines(w, body, rowOffset int) []string {
 			if isMarked {
 				prefix = ansiYellow + ansiBold + "* " + ansiReset
 			}
-			styled := prefix + gColor + glyph + ansiReset + " " + ansiBold + r.task.ID + ansiReset + " " + ansiDim + fmt.Sprintf("P%d %s", r.task.Priority, when) + ansiReset + badge
+			styled := prefix + gColor + glyph + ansiReset + " " + ansiBold + shortTaskID(r.task.ID) + ansiReset + " " + ansiDim + fmt.Sprintf("P%d %s", r.task.Priority, when) + ansiReset + badge
 			out = append(out, clampStyledLine(styled, "  "+headPlain, w))
 		}
 		if len(out) < body {
@@ -483,16 +483,16 @@ func compactRowBadge(r boardRow) string {
 		return r.pending.compactBadge()
 	}
 	if r.agent != nil && r.agent.Status == "blocked" {
-		return " [PROMPT]"
+		return " · approval"
 	}
 	if r.task.Status == StatusNeedsMe {
 		if hasPendingRun(r.task.Notes) {
-			return " [RUN]"
+			return " · command"
 		}
 		if q, ok := parseNeedsMeQuestion(boardQuestionNotes(r.task.Notes)); ok {
 			var parts []string
 			if q.isCritical() {
-				parts = append(parts, "CRIT")
+				parts = append(parts, "urgent")
 			}
 			if why := q.stopReason(); why != "" {
 				parts = append(parts, "stop line: "+why)
@@ -501,7 +501,7 @@ func compactRowBadge(r boardRow) string {
 				parts = append(parts, fmt.Sprintf("★%d", *rec))
 			}
 			if len(parts) > 0 {
-				return " [" + strings.Join(parts, " ") + "]"
+				return " · " + strings.Join(parts, " · ")
 			}
 		}
 	}
@@ -553,6 +553,7 @@ func (m *board) wideSplitLines(w, body, rowOffset int, forQueue bool) []string {
 			detail = append(detail, previewLine{styledLine: l})
 		}
 		for _, l := range detailLinesWithOpts(*selRow, m.details[selRow.task.ID], rightW, detailOpts{
+			now:           m.now(),
 			omitWaiting:   len(dec) > 0,
 			decisionFirst: true,
 			compactDesc:   5,

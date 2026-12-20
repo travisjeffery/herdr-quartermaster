@@ -665,6 +665,7 @@ test('task detail controller wires Inline Close, and Remote Add Note with snapsh
             can_close: taskStatus !== 'closed',
             task: { id: 't-vwxyz', status: taskStatus, close_reason: closeReason },
             notes: notesState,
+            history: notesState.map((n) => ({ kind: 'note', text: n.body.replace(/^NOTE \[[^\]]*\] via \S+: /, 'You noted: '), when: '2h ago' })),
             profile: { name: 'own', repo: 'app', text: 'Finish it.' },
             task_index: { known_ids: ['t-vwxyz', 'demo-k9m2.1'] },
           }),
@@ -783,6 +784,7 @@ test('self-host Add Note requires target-bound WebAuthn assertion and handles 40
             can_close: true,
             task: { id: 't-vwxyz', status: 'in_progress' },
             notes: [{ seq: 1, body: 'NOTE [self] via passkey: Self-host signed note' }],
+            history: [{ kind: 'operator', text: 'You noted: Self-host signed note' }],
           }),
       };
     }

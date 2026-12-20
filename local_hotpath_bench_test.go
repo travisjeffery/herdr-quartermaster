@@ -457,11 +457,12 @@ func TestLocalHotPathBoardGoldenParity(t *testing.T) {
 	data := boardData{Tasks: f.tasks, Agents: f.agents, State: f.state, Inbox: f.inbox}
 
 	// Locked baseline digests. Recaptured when board rows stopped carrying
-	// autonomy levels and classes; a row now says its state in plain words.
+	// autonomy levels and classes, and again when rows dropped the label
+	// soup and the id prefix nobody could paste.
 	want := map[sortMode]string{
-		sortPriority: "66f8658c8e58492a012f55b79088dcc4eb385d272ccb78f05e163bd13c566d4e",
-		sortRecent:   "be3cb15fdfc9d79ddc5ff223d20d95787c60153b37e086d727864a8f39ae9aec",
-		sortOldest:   "8dde6e8f92959510f164b32276d27663a37670d6b73381f58aadc4adab89a583",
+		sortPriority: "8696732a881e180054a378b6de521e1969e5d39b4ded29dbf24156ae7f34c660",
+		sortRecent:   "315ce151b0b355b6e017e90c71c71a694df6a51bf9a9f48055e42102fd5a6a3a",
+		sortOldest:   "8c4997ea33dfac7ca75293aeeca604720dc5f745230ad10e17f2b249f01871b6",
 	}
 	for _, mode := range []sortMode{sortPriority, sortRecent, sortOldest} {
 		rows := buildRows(f.cfg, data, mode)

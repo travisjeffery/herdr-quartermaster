@@ -574,14 +574,14 @@ func TestWaitingDoneAndHistoryReadability(t *testing.T) {
 	d := &taskDetail{full: &b}
 
 	rendered := strings.Join(texts(detailLines(r, d, 80)), "\n")
-	if !strings.Contains(rendered, "Done\n  ✓ VERIFIED: unit tests") {
+	if !strings.Contains(rendered, "Done\n  ✓ Verified: unit tests") {
 		t.Errorf("detailLines missing Done milestones section:\n%s", rendered)
 	}
 	if !strings.Contains(rendered, "★ Recommendation: 1 — safe single cluster check.") {
 		t.Errorf("detailLines missing highlighted recommendation:\n%s", rendered)
 	}
 	// History must NOT contain chopped pieces of the open QUESTION/OPTIONS block!
-	histIdx := strings.Index(rendered, "History (")
+	histIdx := strings.Index(rendered, "History\n")
 	if histIdx < 0 {
 		t.Fatalf("detailLines missing History section:\n%s", rendered)
 	}

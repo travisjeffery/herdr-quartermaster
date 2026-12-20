@@ -37,9 +37,8 @@ func TestBoardAnswerApprovalPrompt(t *testing.T) {
 
 	screen := strings.Join(screenLines(renderBoard(m, 80, 24)), "\n")
 	for _, want := range []string{
-		"quartermaster answer · bk-ask · approval prompt · [" + p.Hash + "]",
+		"quartermaster answer · bk-ask · approval prompt",
 		"git push origin feat/test",
-		"hash " + p.Hash,
 		"1. Yes",
 		"[a standing-permission option]",
 		"3. No",
@@ -62,8 +61,8 @@ func TestBoardAnswerApprovalPrompt(t *testing.T) {
 
 	// Pick option 2, decline confirmation.
 	press(t, m, "2")
-	if m.ask == nil || !strings.Contains(m.ask.prompt, p.Hash) || !strings.Contains(m.ask.prompt, "[a standing-permission option]") {
-		t.Fatalf("expected hash + standing-permission confirmation, got %+v", m.ask)
+	if m.ask == nil || strings.Contains(m.ask.prompt, p.Hash) || !strings.Contains(m.ask.prompt, "[a standing-permission option]") {
+		t.Fatalf("expected a standing-permission confirmation without the hash, got %+v", m.ask)
 	}
 	press(t, m, "n")
 	if len(f.calls) != 0 {
@@ -500,7 +499,7 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 		},
 		{
 			Version: notifyEnvelopeVersion,
-			Event:   "pr_merged",
+			Event:   "merged",
 			At:      t0.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
 			Title:   "PR merged",
 			Body:    "PR #42 merged",
@@ -562,11 +561,11 @@ func TestBoardEventsViewAndLiveLoader(t *testing.T) {
 		"quartermaster events · 2 unread inbox · 3 recent",
 		"unread inbox (2)",
 		"prompt",
-		"ready_for_review",
+		"ready for review",
 		"recent events (3)",
-		"AUTO",
-		"pr_merged",
-		"[stop line: money]",
+		"ran itself",
+		"merged",
+		"stop line: money",
 	} {
 		if !strings.Contains(screen, want) {
 			t.Errorf("events screen missing %q:\n%s", want, screen)
@@ -635,7 +634,7 @@ func TestBoardCreateTopLevelTaskAndAskCoordinator(t *testing.T) {
 		t.Fatalf("role picker = %+v", m.ask)
 	}
 	press(t, m, "3") // investigator
-	if m.ask == nil || !strings.Contains(m.ask.prompt, "[repo:infra, role:investigator]") {
+	if m.ask == nil || !strings.Contains(m.ask.prompt, "(in infra, investigation)") {
 		t.Fatalf("confirm create = %+v", m.ask)
 	}
 	press(t, m, "y")
@@ -709,7 +708,7 @@ cooldown_seconds = 60
 timeout_seconds = 300
 max_attempts = 3
 notify = true
-kinds = ["merged", "ready_for_review", "council_done", "not_a_kind"]
+kinds = ["merged", "ready for review", "council_done", "not_a_kind"]
 `, repoDir)
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(tomlBody), 0o644); err != nil {
 		t.Fatal(err)

@@ -287,27 +287,20 @@ func extractDoneHighlights(r boardRow, earlier []string) []string {
 		seen[s] = true
 		out = append(out, s)
 	}
-	for i := len(earlier) - 1; i >= 0 && len(out) < detailDoneMax; i-- {
-		l := strings.TrimSpace(earlier[i])
-		if l == "" {
-			continue
-		}
-		switch {
-		case strings.HasPrefix(l, "MILESTONE ["):
-			add(strings.TrimSpace(strings.TrimPrefix(l, "MILESTONE ")))
-		case strings.HasPrefix(l, "MILESTONE:"):
-			add(strings.TrimSpace(strings.TrimPrefix(l, "MILESTONE:")))
-		case strings.HasPrefix(l, "APPLIED"),
-			strings.HasPrefix(l, "VERIFIED:"),
-			strings.HasPrefix(l, "RAN:"),
-			strings.HasPrefix(l, "DONE:"),
-			strings.HasPrefix(l, "NEEDS_ME ANSWERED:"),
-			strings.HasPrefix(l, "PROMPT ANSWERED:"),
-			strings.HasPrefix(l, "DECISION:"),
-			strings.HasPrefix(l, "FINDINGS"):
-			add(l)
-		case hasOperatorNotePrefix(l) && strings.Contains(l, "DECISION"):
-			add(l)
+	entries := plainHistoryText(strings.Join(earlier, "\n"))
+	for i := len(entries) - 1; i >= 0 && len(out) < detailDoneMax; i-- {
+		e := entries[i]
+		switch e.Kind {
+		case "milestone", "done", "answered":
+			add(e.Text)
+		case "verify":
+			if strings.HasPrefix(e.Text, "Verification passed") {
+				add(e.Text)
+			}
+		case "review":
+			if strings.Contains(e.Text, ": can merge") {
+				add(e.Text)
+			}
 		}
 	}
 	for _, pr := range r.prs {
@@ -337,25 +330,21 @@ func extractDoneHighlights(r boardRow, earlier []string) []string {
 	return out
 }
 
-func historyNoteStyle(note string) string {
-	switch {
-	case strings.HasPrefix(note, "MILESTONE"),
-		strings.HasPrefix(note, "VERIFIED:"),
-		strings.HasPrefix(note, "APPLIED"),
-		strings.HasPrefix(note, "RAN:"),
-		strings.HasPrefix(note, "DONE:"):
+func plainNoteStyle(e plainNote) string {
+	switch e.Kind {
+	case "milestone", "done", "pr":
 		return ansiGreen
-	case strings.HasPrefix(note, "NEEDS_ME ANSWERED:"),
-		strings.HasPrefix(note, "PROMPT ANSWERED:"),
-		strings.HasPrefix(note, "DECISION:"),
-		hasOperatorNotePrefix(note):
+	case "answered", "operator":
 		return ansiYellow
-	case strings.HasPrefix(note, "QUESTION:"),
-		strings.HasPrefix(note, "CRITICAL:"),
-		strings.HasPrefix(note, "RUN:"):
+	case "question", "command":
 		return ansiCyan
-	case isHousekeepingNote(note):
+	case "routine":
 		return ansiDim
+	case "verify":
+		if strings.HasPrefix(e.Text, "Verification failed") {
+			return ansiRed
+		}
+		return ansiGreen
 	default:
 		return ""
 	}
@@ -458,9 +447,17 @@ type styledLine struct {
 }
 
 type detailOpts struct {
+	now           time.Time
 	omitWaiting   bool
 	decisionFirst bool
 	compactDesc   int
+}
+
+func (o detailOpts) clock() time.Time {
+	if o.now.IsZero() {
+		return time.Now()
+	}
+	return o.now
 }
 
 // detailLines renders the pane for row r in width w. d holds whatever of the
@@ -489,15 +486,15 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 		para(ansiBold, "", name)
 	}
 
-	head := []string{b.ID, b.Status, fmt.Sprintf("P%d", b.Priority)}
-	if b.Type != "" {
+	// The full id lives here, where there's room for it and a copy key
+	// beside it. Rows only carry enough of it to tell them apart.
+	head := []string{b.ID, statusWords(b.Status), fmt.Sprintf("P%d", b.Priority)}
+	if b.Type != "" && b.Type != "task" {
 		head = append(head, b.Type)
 	}
-	if len(b.Labels) > 0 {
-		head = append(head, "labels "+strings.Join(b.Labels, ", "))
-	}
+	head = append(head, labelWords(b.Labels)...)
 	if b.Parent != "" {
-		head = append(head, "parent "+b.Parent)
+		head = append(head, "part of "+b.Parent)
 	}
 	para(ansiCyan, "", strings.Join(head, " · "))
 	para(ansiBold, "", b.Title)
@@ -508,13 +505,10 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 	for _, t := range []struct {
 		name string
 		at   time.Time
-	}{{"created", b.CreatedAt}, {"updated", b.UpdatedAt}} {
+	}{{"opened", b.CreatedAt}, {"updated", b.UpdatedAt}} {
 		if !t.at.IsZero() {
-			when = append(when, t.name+" "+t.at.Local().Format("Jan 2 15:04"))
+			when = append(when, t.name+" "+humanTime(t.at, opts.clock()))
 		}
-	}
-	if b.Assignee != "" {
-		when = append(when, "assignee "+b.Assignee)
 	}
 	if len(when) > 0 {
 		para(ansiDim, "", strings.Join(when, " · "))
@@ -574,7 +568,7 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 					para(ansiYellow, "  ", run.problem)
 					return
 				}
-				para(ansiBold, "  ", "RUN: "+run.command+" (p copies · A reports outcome)")
+				para(ansiBold, "  ", "Run: "+run.command+" (p copies · A reports outcome)")
 				if q := run.question; q != nil {
 					para(ansiYellow, "  ", "Still pending: "+q.Summary())
 				}
@@ -619,7 +613,7 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 			}
 			if questionNotes != r.task.Notes && state.Waiting != WaitPrompt {
 				if q, ok := parseFreeTextNeedsMeQuestion(questionNotes); ok {
-					para(ansiBold, "  ", q.Summary())
+					para(ansiBold, "  ", questionSummaryWords(q))
 					para(ansiDim, "  ", "A opens the free-text question")
 					return
 				}
@@ -637,8 +631,11 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 				if len(clean) == 0 {
 					clean = tail
 				}
-				for _, n := range clean {
-					appendWrappedCapped(&out, "", ansiDim, "  ", "    ", n, w, 4)
+				for _, e := range plainHistoryText(strings.Join(clean, "\n")) {
+					appendWrappedCapped(&out, "", ansiDim, "  ", "    ", e.Text, w, 4)
+					if e.Detail != "" {
+						appendWrappedCapped(&out, ansiDim, ansiDim, "    ", "    ", oneLine(e.Detail), w, 3)
+					}
 				}
 			}
 			if cmd := r.run; cmd != "" {
@@ -657,11 +654,15 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 			add("", "")
 			para(ansiGreen+ansiBold, "  ", r.pending.bannerLine())
 		}
-		section("Latest note")
-		if len(notes) == 0 {
-			add(ansiDim, "  (none)")
+		section("Latest")
+		if entries := plainHistoryText(b.Notes); len(entries) == 0 {
+			add(ansiDim, "  (nothing yet)")
 		} else {
-			para("", "  ", notes[len(notes)-1])
+			e := entries[len(entries)-1]
+			para(plainNoteStyle(e), "  ", e.Text)
+			if e.Detail != "" {
+				appendWrappedCapped(&out, ansiDim, ansiDim, "  ", "  ", oneLine(e.Detail), w, 3)
+			}
 		}
 		if cmd := r.run; cmd != "" {
 			para(ansiRed, "  ", "run: "+cmd+" (p copies)")
@@ -683,13 +684,18 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 		if len(earlier) == 0 {
 			return
 		}
-		section(fmt.Sprintf("History (%d earlier notes, newest first)", len(earlier)))
-		for i := len(earlier) - 1; i >= 0 && i >= len(earlier)-detailHistoryLines; i-- {
-			n := earlier[i]
-			appendWrappedCapped(&out, historyNoteStyle(n), ansiDim, "  ", "    ", n, w, detailHistoryNoteMaxLines)
+		entries := foldRoutine(plainHistoryText(strings.Join(earlier, "\n")))
+		section("History")
+		for i := len(entries) - 1; i >= 0 && i >= len(entries)-detailHistoryLines; i-- {
+			e := entries[i]
+			text := e.Text
+			if e.Kind == "routine" {
+				text = "· " + text
+			}
+			appendWrappedCapped(&out, plainNoteStyle(e), ansiDim, "  ", "    ", text, w, detailHistoryNoteMaxLines)
 		}
-		if older := len(earlier) - detailHistoryLines; older > 0 {
-			para(ansiDim, "  ", fmt.Sprintf("… %d older (b shows all)", older))
+		if older := len(entries) - detailHistoryLines; older > 0 {
+			para(ansiDim, "  ", fmt.Sprintf("… %d older (b shows the whole task)", older))
 		}
 	}
 
@@ -762,7 +768,7 @@ func detailLinesWithOpts(r boardRow, d *taskDetail, w int, opts detailOpts) []st
 		}
 		section(fmt.Sprintf("Inbox (%d)", len(d.inbox)))
 		for _, it := range d.inbox {
-			para("", "  ", fmt.Sprintf("%s [%s] %s", it.At.Local().Format("15:04"), it.Kind, it.Summary))
+			para("", "  ", fmt.Sprintf("%s · %s", humanTime(it.At, opts.clock()), it.Summary))
 		}
 	}
 
@@ -839,7 +845,7 @@ func pageTask(id string) error {
 		return err
 	}
 	var buf bytes.Buffer
-	if err := showCmd(cfg.readTasks().Show, []string{id}, false, &buf); err != nil {
+	if err := showCmdView(cfg.readTasks().Show, cfg.readTasks().noteSources, []string{id}, false, viewPlain, &buf); err != nil {
 		return err
 	}
 	var pager []string

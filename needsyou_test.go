@@ -85,7 +85,7 @@ func TestNeedsMeWhileWorkingIsWorking(t *testing.T) {
 		t.Fatalf("an answered needs_me should be working, got %s", g)
 	}
 	th.Task.Notes = "RUN: aws sso login"
-	if got := stateLine(th); got != "working · needs_me" {
+	if got := stateLine(th); got != "working · needs you" {
 		t.Errorf("got %q", got)
 	}
 	if got := runCommand(th); got != "" {

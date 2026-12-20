@@ -124,7 +124,12 @@ test('a live session shows what the agent is doing right now', () => {
 
 test('subline states each fact once', () => {
   const m = load();
-  assert.equal(m.subline({ state: 'rolling out', detail: 'no agent · rolling out', agent: '', age: '2d' }), 'rolling out · no agent · 2d');
+  assert.equal(m.subline({ state: 'rolling out', detail: 'no agent · rolling out', agent: '', age: '2d' }), 'rolling out · nobody on it');
+  // The age has its own column, the agent kind isn't state, and a pull
+  // request the detail already names doesn't get named twice.
+  assert.equal(m.subline({ state: 'checks failing', detail: 'agent pi · PR #483 checks failing', pr: 483, agent: 'pi', age: '2h' }), 'checks failing · PR #483 checks failing');
+  assert.equal(m.kindWords('prompt'), 'approval');
+  assert.equal(m.statusWords('needs_me'), 'needs you');
   assert.equal(m.subline({ state: 'blocked', next: 't-w', detail: '' }), 'blocked · after t-w');
   assert.equal(m.subline({ state: 'blocked', next: 'external', detail: '' }), 'blocked · outside');
 });

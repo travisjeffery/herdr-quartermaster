@@ -365,6 +365,7 @@ type taskRun struct {
 	ts       store.TaskStore
 	out      io.Writer
 	json     bool
+	view     taskView
 	actor    string
 	cfg      Config
 	readonly bool
@@ -432,6 +433,15 @@ func (r taskRun) emitTasks(tasks []store.Task) error {
 		if t.Assignee != "" {
 			line += " (" + t.Assignee + ")"
 		}
+		if r.view == viewPlain {
+			// The id stays whole here: a list is where the operator picks one
+			// to paste into the next command. The agent kind that happened to
+			// claim it isn't state, so it goes.
+			line = fmt.Sprintf("%s · P%d %s · %s", t.ID, t.Priority, statusWords(t.Status), t.Title)
+			if words := rowLabelWords(t.Labels); len(words) > 0 {
+				line += " (" + strings.Join(words, ", ") + ")"
+			}
+		}
 		if _, err := fmt.Fprintln(r.out, line); err != nil {
 			return err
 		}
@@ -450,6 +460,16 @@ func (r taskRun) emitTask(t store.Task, verb string) error {
 		return err
 	case "update":
 		_, err := fmt.Fprintf(r.out, "✓ Updated issue: %s\n", t.ID)
+		return err
+	}
+	if r.view == viewPlain {
+		var sources []noteSource
+		if notes, err := r.ts.ListNotes(r.ctx, t.ID); err == nil {
+			for _, n := range notes {
+				sources = append(sources, noteSource{Body: n.Body, At: n.CreatedAt, Actor: n.Actor})
+			}
+		}
+		_, err := io.WriteString(r.out, formatTaskPlain(taskFromStore(t), sources, loadBacklogNotices(), r.clock(), "quartermaster task show "+t.ID+" --full"))
 		return err
 	}
 	_, err := io.WriteString(r.out, formatTaskShow(taskFromStore(t)))
@@ -1150,7 +1170,7 @@ const taskUsage = `usage:
   quartermaster task list [--status S,...] [--all] [--label L,...] [--assignee A] [--parent ID] [--closed-after T] [--brief] [--limit N] [--json]
   quartermaster task ready [--limit N] [--json]
   quartermaster task search <text> [list filters] [--json]
-  quartermaster task show <id>... [--json]
+  quartermaster task show <id>... [--json] [--full] [--plain]
   quartermaster task children <id> [--json]
   quartermaster task blocked|count [list filters] [--json]
   quartermaster task create <title> [-t TYPE] [-p N] [-d TEXT] [--design T] [--acceptance T]
@@ -1171,7 +1191,9 @@ The store is the local PostgreSQL cluster from ` + "`quartermaster store init`" 
 or a remote host's Tailnet mTLS bundle in QUARTERMASTER_STORE_BUNDLE, reached
 as qm_worker. New task IDs are <prefix>-<short-id>, the prefix taken from
 --prefix, [repo_prefixes], the --repo / repo:<key> label, the primary repo's
-[repos] key, or "t"; same-repo children are <parent>.<N>. Closing (task close,
+[repos] key, or "t"; same-repo children are <parent>.<N>. In a terminal, show and list read in plain words with routine steps folded
+away; piped, they print the full record agents read. --full and --plain force
+either, and --json is unchanged. Closing (task close,
 status closed, update --status closed) runs the same checks as
 ` + "`quartermaster close`" + `, with --actor as the closer.
 `
@@ -1194,7 +1216,7 @@ func taskSpecFor(verb string) *flagSpec {
 	default:
 		s = newFlagSpec()
 	}
-	return s.flag("json", false, "--json").flag("actor", true, "--actor")
+	return s.flag("json", false, "--json").flag("full", false, "--full").flag("plain", false, "--plain").flag("actor", true, "--actor")
 }
 
 func taskCmd(e taskEnv, args []string) error {
@@ -1225,7 +1247,7 @@ func taskCmd(e taskEnv, args []string) error {
 		return err
 	}
 	defer release()
-	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: a.bools["json"], actor: actor, cfg: e.Cfg, closeTask: e.CloseTask, journal: e.Journal, readJournal: e.ReadJournal, now: e.Now, getenv: e.Getenv}
+	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: a.bools["json"], view: chooseTaskView(e.Stdout, a.bools["full"], a.bools["plain"]), actor: actor, cfg: e.Cfg, closeTask: e.CloseTask, journal: e.Journal, readJournal: e.ReadJournal, now: e.Now, getenv: e.Getenv}
 	switch verb {
 	case "list":
 		return r.list(a, "")

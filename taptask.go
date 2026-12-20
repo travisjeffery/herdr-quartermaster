@@ -121,6 +121,10 @@ type deskTaskDetailSnapshot struct {
 	Delegations  []inboxDelegation  `json:"delegations,omitempty"`
 	Milestones   []tapMilestoneCard `json:"milestones,omitempty"`
 	Notes        []deskTaskNote     `json:"notes"`
+	// History is the notes in plain words, routine runs folded (plainnotes.go).
+	// Notes stays exactly as stored, for the raw view and for anything reading
+	// this as data.
+	History      []deskHistoryEntry `json:"history,omitempty"`
 	KnownTaskIDs []string           `json:"known_task_ids,omitempty"`
 	CanClose     bool               `json:"can_close"`
 	CanAddNote   bool               `json:"can_add_note"`
@@ -141,6 +145,7 @@ type deskTaskDetail struct {
 	Type        string    `json:"issue_type,omitempty"`
 	Assignee    string    `json:"assignee,omitempty"`
 	Labels      []string  `json:"labels,omitempty"`
+	LabelWords  []string  `json:"label_words,omitempty"`
 	Repo        string    `json:"repo,omitempty"`
 	Parent      string    `json:"parent,omitempty"`
 	CreatedAt   time.Time `json:"created_at,omitzero"`
@@ -223,6 +228,33 @@ type deskTaskNote struct {
 	Actor     string    `json:"actor,omitempty"`
 	CreatedAt time.Time `json:"created_at,omitzero"`
 	Body      string    `json:"body"`
+}
+
+// deskHistoryEntry is one step of a task's history as a person reads it: a
+// sentence, when it happened in words, and the detail behind it on request.
+type deskHistoryEntry struct {
+	Kind    string    `json:"kind"`
+	Text    string    `json:"text"`
+	Detail  string    `json:"detail,omitempty"`
+	Link    string    `json:"link,omitempty"`
+	When    string    `json:"when,omitempty"`
+	At      time.Time `json:"at,omitzero"`
+	Routine bool      `json:"routine,omitempty"`
+}
+
+// buildDeskHistory renders the redacted notes, never the stored ones, so the
+// plain view can't show something the raw view was careful to hide.
+func buildDeskHistory(notes []deskTaskNote, now time.Time) []deskHistoryEntry {
+	sources := make([]noteSource, 0, len(notes))
+	for _, n := range notes {
+		sources = append(sources, noteSource{Body: n.Body, At: n.CreatedAt, Actor: n.Actor})
+	}
+	var out []deskHistoryEntry
+	for _, e := range foldRoutine(plainHistory(sources)) {
+		out = append(out, deskHistoryEntry{Kind: e.Kind, Text: e.Text, Detail: e.Detail,
+			Link: e.Link, When: humanTime(e.At, now), At: e.At, Routine: e.Routine})
+	}
+	return out
 }
 
 // isValidDeskTaskID enforces canonical, path-safe task identifiers for /desk/tasks/*.
@@ -1121,6 +1153,7 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 	if br, tripped := breakerFor(b.ID); tripped {
 		breakerReason = br.Reason
 	}
+	notes := buildDeskTaskNotes(rec)
 	snap := deskTaskDetailSnapshot{
 		Version:     1,
 		GeneratedAt: now,
@@ -1139,6 +1172,7 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 			Type:               b.Type,
 			Assignee:           redactDeskFullText(b.Assignee),
 			Labels:             slices.Clone(b.Labels),
+			LabelWords:         labelWords(b.Labels),
 			Repo:               rowDetails.Repo,
 			Parent:             parentID,
 			CreatedAt:          b.CreatedAt,
@@ -1163,7 +1197,8 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 		PendingPlans: taskPlans,
 		Delegations:  taskDlgs,
 		Milestones:   milestones,
-		Notes:        buildDeskTaskNotes(rec),
+		Notes:        notes,
+		History:      buildDeskHistory(notes, now),
 		KnownTaskIDs: knownIDs,
 		CanClose:     b.Status != StatusClosed && b.ID != layer2Target && isValidDeskMutationTaskID(b.ID),
 		CanAddNote:   b.ID != layer2Target && isValidDeskTaskID(b.ID),
@@ -1781,9 +1816,9 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
     <div class="card-meta task-hero-meta">
       <span class="task mono" id="task-hero-id">{{.Task.ID}}</span>
       <button type="button" class="btn btn-xs copy-btn" data-copy="{{.Task.ID}}" aria-label="Copy task ID {{.Task.ID}}">Copy ID</button>
-      <span id="task-status-badge" class="tag {{taskStatusTone .Task.Status}}">{{.Task.Status}}</span>
+      <span id="task-status-badge" class="tag {{taskStatusTone .Task.Status}}">{{statusWords .Task.Status}}</span>
       <span class="tag prio-tag">P{{.Task.Priority}}</span>
-      {{if .Task.Type}}<span class="tag">{{.Task.Type}}</span>{{end}}
+      {{if and .Task.Type (ne .Task.Type "task")}}<span class="tag">{{.Task.Type}}</span>{{end}}
       {{if .Task.Repo}}<span class="tag mono">{{.Task.Repo}}</span>{{end}}
       {{if .Task.Age}}<span class="tag age-tag"{{if ageTitle .Task.Age .Task.OpenAge}} title="{{ageTitle .Task.Age .Task.OpenAge}}"{{end}}>{{.Task.Age}}</span>{{end}}
       {{if .Task.Profile}}<span class="tag" title="{{.ProfileText}}">{{.Task.Profile}} profile</span>{{end}}{{if .Breaker}}<span class="tag crit">paused by a circuit breaker: {{.Breaker}}</span>{{end}}
@@ -1792,16 +1827,15 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
     {{if .Task.Title}}<h2 class="task-hero-title">{{.Task.Title}}</h2>{{end}}
 
     <div class="task-meta-grid">
-      {{if .Task.Assignee}}<span><strong>Assignee:</strong> <span class="mono">{{.Task.Assignee}}</span></span>{{end}}
-      {{if not .Task.CreatedAt.IsZero}}<span><strong>Created:</strong> <time datetime="{{.Task.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtStamp .Task.CreatedAt}}</time></span>{{end}}
+      {{if not .Task.CreatedAt.IsZero}}<span><strong>Opened:</strong> <time datetime="{{.Task.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtStamp .Task.CreatedAt}}</time></span>{{end}}
       {{if not .Task.UpdatedAt.IsZero}}<span><strong>Updated:</strong> <time datetime="{{.Task.UpdatedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtStamp .Task.UpdatedAt}}</time></span>{{end}}
       {{if not .Task.ClosedAt.IsZero}}<span><strong>Closed:</strong> <time datetime="{{.Task.ClosedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtStamp .Task.ClosedAt}}</time></span>{{end}}
       {{if .Task.Aging}}<span><strong>Age:</strong> {{.Task.Aging}}</span>{{end}}
     </div>
 
-    {{if gt (len .Task.Labels) 0}}
-    <div class="task-labels-row" aria-label="Task labels">
-      {{range .Task.Labels}}<span class="tag mono">{{.}}</span>{{end}}
+    {{if gt (len .Task.LabelWords) 0}}
+    <div class="task-labels-row" aria-label="About this task">
+      {{range .Task.LabelWords}}<span class="tag">{{.}}</span>{{end}}
     </div>
     {{end}}
 
@@ -1827,7 +1861,6 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
     <div class="sec-head"><h2>Active Approval Prompt</h2></div>
     <article class="card{{if .Prompt.Countdown}} crit{{end}}">
       <div class="card-meta">
-        <span class="tag">[{{.Prompt.Hash}}]</span>
         {{if .Prompt.AgentKind}}<span class="tag">{{.Prompt.AgentKind}} {{.Prompt.AgentStatus}}</span>{{end}}
         {{if .Prompt.Countdown}}<span class="tag crit">auto-deny in {{.Prompt.Countdown}}</span>{{end}}
       </div>
@@ -1852,12 +1885,12 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
     <article class="card{{if eq $tone "crit"}} crit{{else if eq $tone "high"}} high{{end}}{{if $q.Parked}} parked{{end}}" data-task-decision-card="1">
       <div class="card-meta">
         {{if $q.Parked}}<span class="tag">{{if $q.ParkedReason}}{{$q.ParkedReason}}{{else}}parked{{end}}</span>{{end}}
-        {{if $q.Critical}}<span class="tag crit">CRITICAL</span>{{end}}
+        {{if $q.Critical}}<span class="tag crit">urgent</span>{{end}}
         {{if $q.Stop}}<span class="tag {{$tone}}">stop line: {{$q.Stop}}</span>{{end}}
-        {{if eq $q.Kind "run"}}<span class="tag warn">RUN</span>
-        {{else if eq $q.Kind "structured"}}<span class="tag med">card</span>
-        {{else if eq $q.Kind "options"}}<span class="tag med">options</span>
-        {{else if $q.Tappable}}<span class="tag med">free text</span>
+        {{if eq $q.Kind "run"}}<span class="tag warn">a command to run</span>
+        {{else if eq $q.Kind "structured"}}<span class="tag med">decide</span>
+        {{else if eq $q.Kind "options"}}<span class="tag med">decide</span>
+        {{else if $q.Tappable}}<span class="tag med">question</span>
         {{else}}<span class="tag">read-only</span>{{end}}
       </div>
       <div class="details">{{$q.Question}}</div>
@@ -1989,11 +2022,30 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
       {{end}}
 
       <section class="card task-body-card" id="task-notes-section">
-        <div class="sec-head"><h2>Notes (<span id="task-notes-count">{{len .Notes}}</span>)</h2></div>
+        <div class="sec-head"><h2>History</h2></div>
         <div id="task-notes-list" class="task-notes-list">
-          {{if eq (len .Notes) 0}}
-          <div class="sec-empty">No notes recorded yet.</div>
+          {{if eq (len .History) 0}}
+          <div class="sec-empty">Nothing has happened yet.</div>
           {{else}}
+          {{range .History}}
+          {{if .Routine}}
+          <details class="task-history-routine">
+            <summary>{{.Text}}{{if .When}} · {{.When}}{{end}}</summary>
+            <div class="task-history-detail">{{.Detail}}</div>
+          </details>
+          {{else}}
+          <article class="task-note-card task-history-{{.Kind}}">
+            {{if .When}}<div class="task-note-meta"><time datetime="{{.At.UTC.Format "2006-01-02T15:04:05Z"}}">{{.When}}</time></div>{{end}}
+            <div class="task-note-body">{{if .Link}}<a href="{{.Link}}" target="_blank" rel="noopener noreferrer">{{.Text}} ↗</a>{{else}}{{.Text}}{{end}}</div>
+            {{if .Detail}}<details class="task-history-more"><summary>Detail</summary><div class="task-history-detail">{{.Detail}}</div></details>{{end}}
+          </article>
+          {{end}}
+          {{end}}
+          {{end}}
+        </div>
+        {{if gt (len .Notes) 0}}
+        <details class="task-raw-notes">
+          <summary>Raw notes (<span id="task-notes-count">{{len .Notes}}</span>) — the markers and hashes agents read</summary>
           {{range .Notes}}
           <article class="task-note-card" data-note-seq="{{.Seq}}">
             {{if or .Actor (not .CreatedAt.IsZero)}}
@@ -2005,8 +2057,8 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
             <div class="task-note-body task-md-block msg-raw" data-task-md="note" data-task-raw="{{.Body}}">{{.Body}}</div>
           </article>
           {{end}}
-          {{end}}
-        </div>
+        </details>
+        {{end}}
 
         {{if .CanAddNote}}
         <form id="task-add-note-form" class="task-note-form" autocomplete="off">
@@ -2055,8 +2107,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
             </div>
             {{if .Title}}<div class="fleet-row-title">{{.Title}}</div>{{end}}
             <div class="card-sub">
-              {{if .ShortSHA}}Head <code>{{.ShortSHA}}</code>{{end}}
-              {{if .ChecksSummary}}{{if .ShortSHA}} · {{end}}{{.ChecksSummary}}{{end}}
+              {{.ChecksSummary}}
             </div>
           </div>
           {{end}}

@@ -448,28 +448,28 @@ func TestDetailOperatorNoteParsing(t *testing.T) {
 	}
 	got := extractDoneHighlights(boardRow{}, earlier)
 	for _, want := range []string{
-		"TJ DECISION: legacy decision kept",
-		"HUMAN DECISION: default operator decision",
-		"OPERATOR DECISION: generic operator decision",
-		"alice DECISION: lowercase configured operator decision",
-		"ALICE DECISION: uppercase configured operator decision",
+		"You decided: legacy decision kept",
+		"You decided: default operator decision",
+		"You decided: generic operator decision",
+		"You decided: lowercase configured operator decision",
+		"You decided: uppercase configured operator decision",
 	} {
 		if !slices.Contains(got, want) {
 			t.Errorf("extractDoneHighlights missing %q; got %q", want, got)
 		}
 	}
-	if slices.Contains(got, "random DECISION without operator prefix") {
+	if slices.ContainsFunc(got, func(g string) bool { return strings.Contains(g, "random DECISION") }) {
 		t.Errorf("extractDoneHighlights unexpectedly matched non-operator line: %q", got)
 	}
 
 	for _, note := range []string{"TJ approved", "HUMAN approved", "OPERATOR approved", "alice approved", "ALICE approved"} {
-		if style := historyNoteStyle(note); style != ansiYellow {
-			t.Errorf("historyNoteStyle(%q) = %q, want ansiYellow", note, style)
+		if style := plainNoteStyle(plainHistoryText(note)[0]); style != ansiYellow {
+			t.Errorf("plainNoteStyle(%q) = %q, want ansiYellow", note, style)
 		}
 	}
 	for _, note := range []string{"other approved", "TJ2 approved", "alice2 approved"} {
-		if style := historyNoteStyle(note); style == ansiYellow {
-			t.Errorf("historyNoteStyle(%q) unexpectedly matched ansiYellow", note)
+		if style := plainNoteStyle(plainHistoryText(note)[0]); style == ansiYellow {
+			t.Errorf("plainNoteStyle(%q) unexpectedly matched ansiYellow", note)
 		}
 	}
 }
