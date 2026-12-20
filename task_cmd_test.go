@@ -554,9 +554,9 @@ func TestTaskCmdVerbsAndCloseRefusal(t *testing.T) {
 	}
 }
 
-// TestTaskPrimeMemories: prime inlines no memory bodies, names only the keys
-// of the few matching a worker's task, and stays small however many memories
-// are stored.
+// TestTaskPrimeMemories: prime carries the body of a lesson that plainly
+// applies to the worker's task, names the weaker matches as keys, and stays
+// small however many memories are stored.
 func TestTaskPrimeMemories(t *testing.T) {
 	h := newTaskHarness(storeBackendPG)
 	cfg := Config{}
@@ -587,19 +587,20 @@ func TestTaskPrimeMemories(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prime for task: %v", err)
 	}
-	if !strings.Contains(out, "Memories that may apply to "+task.ID+": `release-apply-gate`.") || strings.Contains(out, "gate plan preview first") || strings.Contains(out, "bulk-") || strings.Contains(out, "review-rerun") {
+	if !strings.Contains(out, "`release-apply-gate`: Release apply needs a passing gate plan preview first.") || strings.Contains(out, "bulk-") || strings.Contains(out, "review-rerun") {
 		t.Fatalf("prime for task named the wrong memories:\n%s", out)
 	}
-	if len(out) > 1024 {
+	if len(out) > 1024+primeTaskMemoryBodyChars {
 		t.Fatalf("prime for task = %d bytes", len(out))
 	}
 
-	// A task that shares at most one term with any memory inlines none.
+	// A task that shares at most one term with any memory, and names no
+	// repository to fall back on, is offered nothing.
 	created, err = h.run(t, cfg, nil, "create", "Tidy widgets", "--json")
 	if err != nil || json.Unmarshal([]byte(created), &task) != nil {
 		t.Fatalf("create: %q, %v", created, err)
 	}
-	if out, err = h.run(t, cfg, map[string]string{"QUARTERMASTER_BEAD": task.ID}, "prime"); err != nil || strings.Contains(out, "may apply") {
+	if out, err = h.run(t, cfg, map[string]string{"QUARTERMASTER_BEAD": task.ID}, "prime"); err != nil || strings.Contains(out, "may apply") || strings.Contains(out, "look like they apply") {
 		t.Fatalf("prime for an unmatched task = %q, %v", out, err)
 	}
 	// An unknown task still primes.
