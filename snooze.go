@@ -45,30 +45,41 @@ func snoozePath() string     { return filepath.Join(stateDir(), "snooze.json") }
 func snoozeLockPath() string { return filepath.Join(stateDir(), "snooze.lock") }
 
 func loadSnoozeState() SnoozeState {
+	st, _ := loadSnoozeStateChecked()
+	return st
+}
+
+func loadSnoozeStateChecked() (SnoozeState, error) {
 	st := SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}
-	if rt, ok, err := openRuntimePG(context.Background()); err == nil && ok {
+	if rt, ok, err := openRuntimePG(context.Background()); err != nil {
+		return st, err
+	} else if ok {
 		sst, lerr := rt.ops.LoadSnoozeState(context.Background())
-		if lerr == nil {
-			if conv, cerr := storeConvert[SnoozeState](sst); cerr == nil {
-				st = conv
-			}
+		if lerr != nil {
+			return st, lerr
 		}
+		conv, cerr := storeConvert[SnoozeState](sst)
+		if cerr != nil {
+			return st, cerr
+		}
+		st = conv
 		if st.Version == 0 {
 			st.Version = 1
 		}
 		if st.Tasks == nil {
 			st.Tasks = map[string]SnoozeEntry{}
 		}
-		return st
-	} else if err != nil {
-		return st
+		return st, nil
 	}
 	b, err := os.ReadFile(snoozePath())
 	if err != nil {
-		return st
+		if os.IsNotExist(err) {
+			return st, nil
+		}
+		return st, err
 	}
 	if err := json.Unmarshal(b, &st); err != nil {
-		return SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}
+		return SnoozeState{Version: 1, Tasks: map[string]SnoozeEntry{}}, err
 	}
 	if st.Version == 0 {
 		st.Version = 1
@@ -76,7 +87,7 @@ func loadSnoozeState() SnoozeState {
 	if st.Tasks == nil {
 		st.Tasks = map[string]SnoozeEntry{}
 	}
-	return st
+	return st, nil
 }
 
 func saveSnoozeState(st SnoozeState) error {

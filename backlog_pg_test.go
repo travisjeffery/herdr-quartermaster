@@ -120,6 +120,23 @@ func TestBacklogExpiryAndReopenOnPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A snooze committed after the read (without bumping tasks.updated_at)
+	// must also make CloseIfUntouched fail with ErrConflict.
+	if err := rt.ops.SaveSnoozeState(ctx, store.SnoozeState{
+		Version: 1,
+		Tasks: map[string]store.SnoozeEntry{
+			other: {Until: time.Now().Add(24 * time.Hour), CreatedAt: time.Now(), TaskUpdated: fresh.UpdatedAt},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = rt.tasks.CloseIfUntouched(ctx, other, fresh.Status, fresh.UpdatedAt, backlogActor, backlogExpiredPrefix+"test")
+	if !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("guarded close of a snoozed task = %v, want ErrConflict", err)
+	}
+	if err := rt.ops.SaveSnoozeState(ctx, store.SnoozeState{Version: 1, Tasks: map[string]store.SnoozeEntry{}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := rt.tasks.CloseIfUntouched(ctx, other, fresh.Status, fresh.UpdatedAt, backlogActor, backlogExpiredPrefix+"test"); err != nil {
 		t.Fatalf("guarded close as read = %v", err)
 	}

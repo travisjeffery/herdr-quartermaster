@@ -294,7 +294,7 @@ type BacklogEnv struct {
 	close   func(b Task, reason string) error
 	event   func(Event) error
 	journal func(journalRecord) error
-	snoozes func() SnoozeState
+	snoozes func() (SnoozeState, error)
 	// holds, timers and watches are the tasks with a HOLD, a pending timer
 	// and an active watch.
 	holds   func() (map[string]bool, error)
@@ -335,7 +335,7 @@ func liveBacklogEnv(cfg Config, h Herdr) BacklogEnv {
 		close:   func(b Task, reason string) error { return closeExpiredTask(writer, b, reason) },
 		event:   writeEvent,
 		journal: appendJournal,
-		snoozes: loadSnoozeState,
+		snoozes: loadSnoozeStateChecked,
 		holds:   heldTasks,
 		timers: func() (map[string]bool, error) {
 			list, err := listTimers(timerListFilter{})
@@ -467,8 +467,11 @@ func newBacklogView(cfg BacklogConfig, env BacklogEnv, tasks []Task, agents map[
 			}
 		}
 	}
+	var err error
 	if env.snoozes != nil {
-		v.snoozes = env.snoozes()
+		if v.snoozes, err = env.snoozes(); err != nil {
+			return v, fmt.Errorf("snoozes: %w", err)
+		}
 	}
 	read := func(name string, f func() (map[string]bool, error)) (map[string]bool, error) {
 		if f == nil {
@@ -480,7 +483,6 @@ func newBacklogView(cfg BacklogConfig, env BacklogEnv, tasks []Task, agents map[
 		}
 		return m, nil
 	}
-	var err error
 	if v.holds, err = read("holds", env.holds); err != nil {
 		return v, err
 	}
@@ -838,7 +840,12 @@ func backlogExpire(env BacklogEnv, v backlogView, st *BacklogState, d *BacklogDe
 		if env.snoozes != nil {
 			// Snoozes are stored separately without bumping updated_at, so
 			// re-read them alongside the task before closing.
-			v.snoozes = env.snoozes()
+			snoozes, err := env.snoozes()
+			if err != nil {
+				d.Outcome, d.Reason = backlogFailed, "cannot read snoozes: "+err.Error()
+				return
+			}
+			v.snoozes = snoozes
 		}
 		if why := v.keep(fresh); why != "" {
 			delete(st.Notices, d.Task)

@@ -859,7 +859,7 @@ func expiredForDigest(in digestInputs, prev digestState, now time.Time, byID map
 			if reason := expiredCloseReasonFromNotes(b.Notes); reason != "" {
 				b.CloseReason = reason
 			} else {
-				b.CloseReason = backlogExpiredPrefix + strings.TrimSpace(r.Text)
+				b.CloseReason = backlogExpiredPrefix + strings.TrimPrefix(strings.TrimSpace(r.Text), "expired ")
 			}
 			out = append(out, b)
 		}
@@ -884,7 +884,7 @@ func expiredCloseReasonFromNotes(notes string) string {
 
 func journalExpiredTitle(text string) string {
 	start := strings.Index(text, "(")
-	end := strings.Index(text, "): ")
+	end := strings.LastIndex(text, "): ")
 	if start >= 0 && end > start {
 		return text[start+1 : end]
 	}

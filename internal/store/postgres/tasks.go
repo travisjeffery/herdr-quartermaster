@@ -1104,7 +1104,14 @@ func (s *TaskStore) CloseIfUntouched(ctx context.Context, id, status string, upd
 		tag, err := tx.Exec(ctx, `UPDATE qm_core.tasks
 			SET status = 'closed', closed_at = now(), close_reason = $4,
 			    close_admissions = close_admissions + 1, updated_at = now()
-			WHERE id = $1 AND status = $2 AND updated_at = $3`, id, status, updatedAt, reason)
+			WHERE id = $1 AND status = $2 AND updated_at = $3
+			  AND NOT EXISTS (
+			    SELECT 1 FROM qm_core.task_snoozes s
+			    WHERE s.task_id = qm_core.tasks.id
+			      AND s.until_at > now()
+			      AND (s.task_updated_at IS NULL OR qm_core.tasks.updated_at <= s.task_updated_at)
+			      AND (s.task_updated_at IS NOT NULL OR s.created_at IS NULL OR qm_core.tasks.updated_at <= s.created_at)
+			  )`, id, status, updatedAt, reason)
 		if err != nil {
 			return mapPGError(err, "close untouched task")
 		}
