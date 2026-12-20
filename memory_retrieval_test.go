@@ -134,6 +134,13 @@ func TestTaskMemoryBodiesAreBoundedAndEarned(t *testing.T) {
 	if !strings.Contains(b.String(), "memory get") {
 		t.Fatalf("a cut body should say where the rest is:\n%s", b.String())
 	}
+	// Every match the journal will call a body actually rendered one: the
+	// first long lesson must not eat the whole shared budget.
+	for _, m := range offer {
+		if m.body && (m.bodyRune < 200 || !strings.Contains(b.String(), "`"+m.mem.Key+"`: ")) {
+			t.Fatalf("journaled body for %s did not render (%d runes):\n%s", m.mem.Key, m.bodyRune, b.String())
+		}
+	}
 }
 
 // Nothing matching falls back to recent lessons from the repository, as keys,

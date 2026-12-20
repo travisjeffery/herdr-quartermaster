@@ -142,8 +142,13 @@ type taskMemoryMatch struct {
 	// repoOnly marks the fallback: nothing matched, so this is a recent
 	// lesson from the repository rather than a match for the task.
 	repoOnly bool
-	// body is set once the offer decides this match carries its text.
-	body bool
+	// body is set once the offer decides this match carries its text,
+	// and bodyText is that text as bounded. Deciding both at offer time
+	// keeps the journal, the renderer and the replay from disagreeing
+	// about what a worker actually saw.
+	body     bool
+	bodyText string
+	bodyRune int
 }
 
 // strongMemoryMatch says a match is worth a paragraph of prime rather than a
@@ -321,12 +326,28 @@ func (ix memoryIndex) offerTaskMemories(title string, labels []string) []taskMem
 	if len(ranked) > primeTaskMemoryOffer {
 		ranked = ranked[:primeTaskMemoryOffer]
 	}
-	bodies := 0
+	// The budget decides here, not at render time: the journal records
+	// which lessons carried a body, and a match marked with one the
+	// renderer then dropped for want of room would skew the key-only
+	// fetch rate the report exists to measure. Strong matches share the
+	// budget, so one long lesson can't eat the second one's paragraph;
+	// room a short lesson doesn't use goes to the next.
+	var strong []int
 	for i := range ranked {
-		if bodies < primeTaskMemoryBodies && strongMemoryMatch(ranked[i]) {
-			ranked[i].body = true
-			bodies++
+		if len(strong) < primeTaskMemoryBodies && strongMemoryMatch(ranked[i]) &&
+			strings.TrimSpace(ranked[i].mem.Value) != "" {
+			strong = append(strong, i)
 		}
+	}
+	budget := primeTaskMemoryBodyChars
+	for n, i := range strong {
+		limit := budget / (len(strong) - n)
+		text, spent := boundedMemoryBody(ranked[i].mem.Key, ranked[i].mem.Value, limit)
+		if text == "" {
+			continue
+		}
+		ranked[i].body, ranked[i].bodyText, ranked[i].bodyRune = true, text, spent
+		budget -= spent
 	}
 	return ranked
 }
@@ -367,17 +388,12 @@ func renderTaskMemories(b *strings.Builder, task string, offer []taskMemoryMatch
 			task, strings.Join(keys, ", "))
 		return
 	}
-	budget := primeTaskMemoryBodyChars
 	var keys []string
 	var bodies strings.Builder
 	for _, m := range offer {
-		if m.body && budget > 0 {
-			text, spent := boundedMemoryBody(m.mem.Key, m.mem.Value, budget)
-			if text != "" {
-				fmt.Fprintf(&bodies, "  - `%s`: %s\n", m.mem.Key, strings.ReplaceAll(text, "\n", " "))
-				budget -= spent
-				continue
-			}
+		if m.body && m.bodyText != "" {
+			fmt.Fprintf(&bodies, "  - `%s`: %s\n", m.mem.Key, strings.ReplaceAll(m.bodyText, "\n", " "))
+			continue
 		}
 		keys = append(keys, "`"+m.mem.Key+"`")
 	}
