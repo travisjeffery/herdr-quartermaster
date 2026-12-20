@@ -56,13 +56,14 @@ func quotaWindowKind(length time.Duration, fallback string) string {
 }
 
 // quotaWindowFrom builds a window from a provider's fields, or false when it
-// carries no reset time: a window without one is an empty reading, and
-// counting it would read as a window that has already reset, which is full
-// headroom nobody measured.
-func quotaWindowFrom(kind string, length time.Duration, used float64, resetsAtUnix int64) (quotaWindow, bool) {
-	if resetsAtUnix <= 0 {
+// carries no reset time or no usage: either is an empty reading. Counting a
+// window without a reset would read as one that has already reset, and one
+// without usage as nothing used; both are full headroom nobody measured.
+func quotaWindowFrom(kind string, length time.Duration, usedPct *float64, resetsAtUnix int64) (quotaWindow, bool) {
+	if resetsAtUnix <= 0 || usedPct == nil {
 		return quotaWindow{}, false
 	}
+	used := *usedPct
 	if used < 0 {
 		used = 0
 	} else if used > 100 {
@@ -386,7 +387,7 @@ func parseAgyStatusline(data []byte, at time.Time) *quotaReading {
 		default:
 			continue
 		}
-		if qw, ok := quotaWindowFrom(w.Kind, 0, used, w.ResetsAt); ok {
+		if qw, ok := quotaWindowFrom(w.Kind, 0, &used, w.ResetsAt); ok {
 			r.Windows = append(r.Windows, qw)
 		}
 	}
@@ -428,8 +429,8 @@ func parseClaudeStatusline(data []byte, at time.Time) *quotaReading {
 	var obs struct {
 		Payload struct {
 			RateLimits map[string]*struct {
-				UsedPercentage float64 `json:"used_percentage"`
-				ResetsAt       int64   `json:"resets_at"`
+				UsedPercentage *float64 `json:"used_percentage"`
+				ResetsAt       int64    `json:"resets_at"`
 			} `json:"rate_limits"`
 		} `json:"payload"`
 	}
@@ -514,9 +515,9 @@ func parseCodexRollout(data []byte) *quotaReading {
 			continue
 		}
 		type window struct {
-			UsedPercent   float64 `json:"used_percent"`
-			WindowMinutes int64   `json:"window_minutes"`
-			ResetsAt      int64   `json:"resets_at"`
+			UsedPercent   *float64 `json:"used_percent"`
+			WindowMinutes int64    `json:"window_minutes"`
+			ResetsAt      int64    `json:"resets_at"`
 		}
 		var ev struct {
 			Timestamp time.Time `json:"timestamp"`
