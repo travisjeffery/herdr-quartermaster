@@ -1563,7 +1563,7 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 		// its reservation by design and the ticker never runs maintenance,
 		// so the notice has to name the explicit cleanup (or say plainly
 		// that there's nothing to clean up) instead.
-		if suffix, native := rpcClosedSuffix(id); native {
+		if suffix, native := rpcClosedSuffix(t.cfg, b); native {
 			summary += suffix
 		} else if role, rerr := t.cfg.resolveRoleForTask(b, ""); rerr == nil && !role.Worktree {
 			if _, ok := hasRoleDir(id); ok {

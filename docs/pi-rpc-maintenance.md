@@ -32,11 +32,13 @@ running worker needs `rpc stop` first, and a stopped or already-gone
 supervisor gets the exact cleanup command. The guidance runs the command's
 own identity proof before naming that command, so a checkout cleanup would
 refuse -- an unprovable session, an ambiguous receipt, a missing or held
-lease -- gets the reason it stays instead of a command that only refuses it;
+lease, a tripped breaker, a detached or locked checkout, a checkpoint the
+checkout no longer matches -- gets the reason it stays instead of a command that only refuses it;
 what stays conditional is the tree, clean and merged by exact head, and the
 sentence says so. Every case also says the part "retained on purpose" used
-to leave hanging: the rpc state has no automatic expiry and no pruning
-command, and cleanup only ever removes the worktree. `--force` doesn't
+to leave hanging: the rpc state has no automatic expiry and no command
+deletes it -- `rpc retain` can at most bound an eligible worker's event log --
+and cleanup only ever removes the worktree. `--force` doesn't
 override any of it.
 
 `--yes` applies the operation under the existing `resolve`
@@ -85,7 +87,12 @@ Maintenance requires:
   conversation ever existed. Cleanup accepts exactly the proof resume
   already trusts for that -- empty receipts, an absent or empty session
   file with nothing unaccounted beside it, and a complete event log with no
-  turn in it -- because requiring a session file there stranded a clean,
+  turn in it -- in a stricter form, because this one authorizes a deletion:
+  the evidence has to be the worker's own canonical, regular files (a
+  symlinked log pointing at `/dev/null` proves "no turn" perfectly), and the
+  log has to hold startup records and nothing else, since a damaged log can
+  carry the end of a message whose start records are gone. Unknown record
+  types refuse too -- because requiring a session file there stranded a clean,
   merged checkout forever in defence of a conversation there was nothing to
   resume. Anything short of that proof still refuses: a receipt, a turn, a
   fork, a rotation, a mismatched header or a pruned log means a conversation
@@ -215,7 +222,8 @@ For a separately authorized rollback, retain the checkpoint as evidence,
 restore the recorded branch at the exact recorded path with normal `git
 worktree add <recorded-path> <recorded-branch>`, verify `git -C <recorded-path>
 rev-parse HEAD` equals the checkpoint's `head`, and verify the unchanged saved
-session before explicitly archiving the checkpoint outside the active
+session -- or, for a worker that never had one, that the receipts and event
+log still show no conversation -- before explicitly archiving the checkpoint outside the active
 `cleanup.json` name (for example `cleanup.restored.json`). Reopen the
 task separately if appropriate, then authorize `rpc resume`. Do not remove the
 lease or reservation. There is deliberately no force-restore or automatic

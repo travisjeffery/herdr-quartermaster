@@ -132,26 +132,103 @@ func rpcMaintenanceIdentity(id string, w rpcWorker, st rpcStatus) (noSession boo
 	if w.Fork != nil && (st.SessionID != w.Fork.SessionID || st.SessionFile != w.Fork.SessionFile) {
 		return false, errors.New("fork session identity mismatch; preserve worker and inspect fork-status")
 	}
-	if rpcUnpromptedFirstStart(id, w, st) {
+	if err := rpcMaintenanceSavedSession(id, w, st); err != nil {
+		if !rpcNoConversation(id, w, st) {
+			return false, err
+		}
 		noSession = true
-	} else {
-		if st.SessionID == "" || !inside(st.SessionFile, filepath.Join(rpcDir(id), "sessions")) {
-			return false, errors.New("the saved native session identity is unavailable, and the receipts and event log don't prove no conversation ever existed; the checkout stays for inspection")
-		}
-		if err := rpcMaintenancePath(st.SessionFile, false); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return false, errors.New("the saved session file is missing, and the receipts and event log don't prove no conversation ever existed; the checkout stays for inspection")
-			}
-			return false, err
-		}
-		if err := rpcMaintenanceSession(st, w.Cwd); err != nil {
-			return false, err
-		}
 	}
 	if err := rpcMaintenanceReceipts(id); err != nil {
 		return false, err
 	}
 	return noSession, nil
+}
+
+func rpcMaintenanceSavedSession(id string, w rpcWorker, st rpcStatus) error {
+	if st.SessionID == "" || !inside(st.SessionFile, filepath.Join(rpcDir(id), "sessions")) {
+		return errors.New("the saved native session identity is unavailable, and the receipts and event log don't prove no conversation ever existed; the checkout stays for inspection")
+	}
+	if err := rpcMaintenancePath(st.SessionFile, false); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return errors.New("the saved session file is missing, and the receipts and event log don't prove no conversation ever existed; the checkout stays for inspection")
+		}
+		return err
+	}
+	return rpcMaintenanceSession(st, w.Cwd)
+}
+
+// rpcNoConversation is the deletion-grade form of the resume proof. Resume
+// only risks starting fresh, so its helper reads what it finds; cleanup
+// removes a checkout, so the evidence first has to be the worker's own --
+// canonical, regular files, because a symlinked event log pointing at
+// /dev/null would otherwise satisfy "no turn" perfectly, and a FIFO would
+// hang the ticker while it composed a notice. The log then has to hold
+// startup and nothing else: the resume helper rejects turn starts, but a
+// damaged log can carry a message_end or a tool_execution_end with its start
+// records gone, and those are positive evidence a conversation happened.
+// Unknown record types refuse too. A future pi that emits something new at
+// startup keeps its checkout until someone teaches this list, which is the
+// safe direction for a deletion.
+func rpcNoConversation(id string, w rpcWorker, st rpcStatus) bool {
+	for _, a := range []struct {
+		path string
+		dir  bool
+	}{
+		{filepath.Join(rpcDir(id), "sessions"), true},
+		{filepath.Join(rpcDir(id), "requests"), true},
+		{filepath.Join(rpcDir(id), "events.jsonl"), false},
+	} {
+		if rpcMaintenancePath(a.path, a.dir) != nil {
+			return false
+		}
+	}
+	if st.SessionFile != "" {
+		if _, err := os.Lstat(st.SessionFile); err == nil {
+			if rpcMaintenancePath(st.SessionFile, false) != nil {
+				return false
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+	}
+	return rpcUnpromptedFirstStart(id, w, st) && rpcEventsOnlyStartup(id)
+}
+
+func rpcEventsOnlyStartup(id string) bool {
+	f, err := os.Open(filepath.Join(rpcDir(id), "events.jsonl"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	startup := true
+	err = readRPCLog(f, func(raw []byte) error {
+		var rec rpcRecord
+		if json.Unmarshal(raw, &rec) != nil {
+			startup = false
+			return nil
+		}
+		switch rec.Type {
+		case "extension_ui_request", "extension_error", "session_start":
+		case "response":
+			if rec.Command != "get_state" {
+				startup = false
+			}
+		case "queue_update":
+			// An empty queue can be startup noise; anything queued was
+			// said to this worker.
+			var queue struct {
+				Steering []json.RawMessage `json:"steering"`
+				FollowUp []json.RawMessage `json:"followUp"`
+			}
+			if json.Unmarshal(raw, &queue) != nil || len(queue.Steering) > 0 || len(queue.FollowUp) > 0 {
+				startup = false
+			}
+		default:
+			startup = false
+		}
+		return nil
+	})
+	return startup && errors.Is(err, io.EOF)
 }
 
 func rpcMaintenanceLock(id string) (*os.File, rpcWorker, bool, error) {
@@ -652,53 +729,155 @@ func rpcCheckoutClean(status string) (build []string, ignored int, err error) {
 	return build, ignored, nil
 }
 
+// rpcCleanupCheckoutState is everything about the checkout itself that
+// cleanup proves locally, before it asks whether the tree is clean or the
+// head landed.
+type rpcCleanupCheckoutState struct {
+	repo   string
+	saved  rpcCleanupRecord
+	branch string
+	head   string
+	absent bool // a checkpointed removal whose directory and registration are both gone
+	git    func(string, ...string) (string, error)
+}
+
+// rpcCleanupCheckout proves the configured repository, the cleanup
+// checkpoint, and the linked checkout's registration, branch and head. The
+// guidance runs it too, so a restored checkout after a completed cleanup, a
+// detached head, a locked registration or a head that moved since an
+// interrupted intent gets the reason it stays instead of a command that
+// would only refuse it. The tree's cleanliness and the merge stay out: the
+// first can mean walking a huge ignored tree and the second can mean asking
+// GitHub, and neither belongs in a ticker notice. The guidance makes both
+// conditional in words instead.
+func rpcCleanupCheckout(cfg Config, b Task, w rpcWorker, env rpcCleanupEnv) (rpcCleanupCheckoutState, error) {
+	var c rpcCleanupCheckoutState
+	if _, ok := cfg.repoName(b); !ok {
+		return c, errors.New("its repository label isn't in the configuration, so cleanup can't find the repository it belongs to")
+	}
+	c.repo = cfg.repoFor(b)
+	// The configured repository is the operator's own path and may well be a
+	// symlink to another disk; resolve it rather than refuse every worker
+	// in that repository. The worktree itself stays strictly canonical
+	// below, because that's the path removal will act on.
+	if real, err := filepath.EvalSymlinks(c.repo); err == nil {
+		c.repo = real
+	}
+	if err := rpcMaintenancePath(c.repo, true); err != nil {
+		return c, err
+	}
+	checkpoint := rpcCleanupPath(b.ID)
+	if _, lerr := os.Lstat(checkpoint); lerr == nil {
+		if err := rpcMaintenancePath(checkpoint, false); err != nil {
+			return c, err
+		}
+		if err := rpcLoad(checkpoint, &c.saved); err != nil {
+			return c, err
+		}
+		if c.saved.Task != b.ID || c.saved.Cwd != w.Cwd || c.saved.Repo != c.repo || c.saved.Head == "" || (c.saved.Phase != "intent" && c.saved.Phase != "removed") {
+			return c, errors.New("cleanup checkpoint mismatch")
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return c, lerr
+	}
+	c.git = func(dir string, args ...string) (string, error) {
+		s, e := env.git(dir, append([]string{"--no-optional-locks"}, args...)...)
+		return strings.TrimSpace(s), e
+	}
+	_, statErr := os.Lstat(w.Cwd)
+	if errors.Is(statErr, os.ErrNotExist) && c.saved.Head != "" {
+		// Git may have finished before the completion checkpoint was saved.
+		// Never prune other registrations or infer success from absence alone.
+		listed, err := env.git(c.repo, "worktree", "list", "--porcelain", "-z")
+		if err != nil {
+			return c, err
+		}
+		for _, field := range strings.Split(listed, "\x00") {
+			if field == "worktree "+w.Cwd {
+				return c, errors.New("checkout absent but still registered; interrupted git removal requires inspection")
+			}
+		}
+		c.absent, c.head, c.branch = true, c.saved.Head, c.saved.Branch
+		return c, nil
+	}
+	if statErr != nil {
+		return c, statErr
+	}
+	if c.saved.Phase == "removed" {
+		return c, errors.New("worktree exists after completed cleanup; inspect restored checkout before changing checkpoint")
+	}
+	if err := rpcMaintenancePath(w.Cwd, true); err != nil {
+		return c, err
+	}
+	if err := rpcMaintenancePath(filepath.Join(w.Cwd, ".git"), false); err != nil {
+		return c, errors.New("not a native linked checkout")
+	}
+	common, err := c.git(c.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return c, err
+	}
+	other, err := c.git(w.Cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil || other != common {
+		return c, errors.New("worktree repository mismatch")
+	}
+	top, err := c.git(w.Cwd, "rev-parse", "--show-toplevel")
+	if err != nil || top != w.Cwd {
+		return c, errors.New("worktree top-level mismatch")
+	}
+	listed, err := env.git(c.repo, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return c, err
+	}
+	registered := false
+	for _, entry := range strings.Split(listed, "\x00\x00") {
+		fields := strings.Split(entry, "\x00")
+		if len(fields) == 0 || fields[0] != "worktree "+w.Cwd {
+			continue
+		}
+		registered = true
+		for _, field := range fields {
+			if field == "locked" || strings.HasPrefix(field, "locked ") || field == "prunable" || strings.HasPrefix(field, "prunable ") {
+				return c, errors.New("locked or prunable checkout; inspect before cleanup")
+			}
+		}
+	}
+	if !registered {
+		return c, errors.New("native checkout is not registered")
+	}
+	// The checked-out branch needn't be the one dispatch created. Workers
+	// routinely rename it to the neutral name they push, and refusing that
+	// kept most finished worktrees: what makes removal safe is the clean
+	// tree and the exact head, and git's removal deletes no branch either
+	// way. A detached head still stays, because then the worktree's own
+	// reflog may be the only place some commit is named.
+	branch, err := c.git(w.Cwd, "symbolic-ref", "--short", "HEAD")
+	if err != nil || branch == "" {
+		return c, errors.New("the worktree is on a detached head, so its own reflog may be the only place some commit is named; the checkout stays")
+	}
+	c.branch = branch
+	head, err := c.git(w.Cwd, "rev-parse", "HEAD")
+	if err != nil {
+		return c, err
+	}
+	if c.saved.Head != "" && c.saved.Head != head {
+		return c, errors.New("worktree head changed since interrupted cleanup")
+	}
+	c.head = head
+	return c, nil
+}
+
 func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcCleanupEnv) (rpcMaintenanceReport, error) {
 	r := rpcMaintenanceReport{Operation: "cleanup", Task: b.ID, Worktree: w.Cwd, Message: "branch, reservation, saved sessions, receipts and logs retained"}
 	if b.Status != StatusClosed {
 		return r, errors.New("active task; cleanup requires a closed task (no force override)")
 	}
-	if _, ok := cfg.repoName(b); !ok {
-		return r, errors.New("unknown repository label")
-	}
-	repo := cfg.repoFor(b)
-	// The configured repository is the operator's own path and may well be a
-	// symlink to another disk; resolve it rather than refuse every worker
-	// in that repository. The worktree itself stays strictly canonical
-	// below, because that's the path removal will act on.
-	if real, err := filepath.EvalSymlinks(repo); err == nil {
-		repo = real
-	}
-	if err := rpcMaintenancePath(repo, true); err != nil {
+	c, err := rpcCleanupCheckout(cfg, b, w, env)
+	if err != nil {
 		return r, err
 	}
+	repo, saved, branch, git := c.repo, c.saved, c.branch, c.git
 	checkpoint := rpcCleanupPath(b.ID)
-	var saved rpcCleanupRecord
-	if _, lerr := os.Lstat(checkpoint); lerr == nil {
-		if err := rpcMaintenancePath(checkpoint, false); err != nil {
-			return r, err
-		}
-		if err := rpcLoad(checkpoint, &saved); err != nil {
-			return r, err
-		}
-		if saved.Task != b.ID || saved.Cwd != w.Cwd || saved.Repo != repo || saved.Head == "" || (saved.Phase != "intent" && saved.Phase != "removed") {
-			return r, errors.New("cleanup checkpoint mismatch")
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return r, lerr
-	}
-	_, statErr := os.Lstat(w.Cwd)
-	if errors.Is(statErr, os.ErrNotExist) && saved.Head != "" {
-		// Git may have finished before the completion checkpoint was saved.
-		// Never prune other registrations or infer success from absence alone.
-		listed, err := env.git(repo, "worktree", "list", "--porcelain", "-z")
-		if err != nil {
-			return r, err
-		}
-		for _, field := range strings.Split(listed, "\x00") {
-			if field == "worktree "+w.Cwd {
-				return r, errors.New("checkout absent but still registered; interrupted git removal requires inspection")
-			}
-		}
+	if c.absent {
 		r.Head, r.Branch = saved.Head, saved.Branch
 		r.Message += "; removal already completed"
 		r.Change = saved.Phase != "removed"
@@ -710,64 +889,6 @@ func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcClean
 			r.Applied = true
 		}
 		return r, nil
-	}
-	if statErr != nil {
-		return r, statErr
-	}
-	if saved.Phase == "removed" {
-		return r, errors.New("worktree exists after completed cleanup; inspect restored checkout before changing checkpoint")
-	}
-	if err := rpcMaintenancePath(w.Cwd, true); err != nil {
-		return r, err
-	}
-	if err := rpcMaintenancePath(filepath.Join(w.Cwd, ".git"), false); err != nil {
-		return r, errors.New("not a native linked checkout")
-	}
-	git := func(dir string, args ...string) (string, error) {
-		s, e := env.git(dir, append([]string{"--no-optional-locks"}, args...)...)
-		return strings.TrimSpace(s), e
-	}
-	common, err := git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return r, err
-	}
-	other, err := git(w.Cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil || other != common {
-		return r, errors.New("worktree repository mismatch")
-	}
-	top, err := git(w.Cwd, "rev-parse", "--show-toplevel")
-	if err != nil || top != w.Cwd {
-		return r, errors.New("worktree top-level mismatch")
-	}
-	listed, err := env.git(repo, "worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		return r, err
-	}
-	registered := false
-	for _, entry := range strings.Split(listed, "\x00\x00") {
-		fields := strings.Split(entry, "\x00")
-		if len(fields) == 0 || fields[0] != "worktree "+w.Cwd {
-			continue
-		}
-		registered = true
-		for _, field := range fields {
-			if field == "locked" || strings.HasPrefix(field, "locked ") || field == "prunable" || strings.HasPrefix(field, "prunable ") {
-				return r, errors.New("locked or prunable checkout; inspect before cleanup")
-			}
-		}
-	}
-	if !registered {
-		return r, errors.New("native checkout is not registered")
-	}
-	// The checked-out branch needn't be the one dispatch created. Workers
-	// routinely rename it to the neutral name they push, and refusing that
-	// kept most finished worktrees: what makes removal safe is the clean
-	// tree and the exact head, and git's removal deletes no branch either
-	// way. A detached head still stays, because then the worktree's own
-	// reflog may be the only place some commit is named.
-	branch, err := git(w.Cwd, "symbolic-ref", "--short", "HEAD")
-	if err != nil || branch == "" {
-		return r, errors.New("the worktree is on a detached head, so its own reflog may be the only place some commit is named; the checkout stays")
 	}
 	r.Branch = branch
 	cleanCheckout := func() ([]string, int, error) {
@@ -797,13 +918,7 @@ func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcClean
 		return r, err
 	}
 	r.Build = build
-	head, err := git(w.Cwd, "rev-parse", "HEAD")
-	if err != nil {
-		return r, err
-	}
-	if saved.Head != "" && saved.Head != head {
-		return r, errors.New("worktree head changed since interrupted cleanup")
-	}
+	head := c.head
 	proof, err := env.merged(repo, head, cfg.BaseBranch)
 	if err != nil {
 		return r, err

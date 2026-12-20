@@ -9,7 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // deadPID is a process id that really existed and really exited, which is
@@ -51,7 +53,7 @@ func TestRPCCleanupDisconnectedSupervisor(t *testing.T) {
 			maintenanceStatus(t, f.task.ID, func(st *rpcStatus) {
 				st.Phase, st.PID, st.ChildPID = phase, sup, pi
 			})
-			advice, removable := rpcCleanupAdvice(f.task.ID, mustReservation(t, f.task.ID))
+			advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, f.task.ID))
 			if !removable || !strings.Contains(advice, "supervisor is already gone, so no stop is needed") || strings.Contains(advice, "rpc stop") {
 				t.Fatalf("advice sends the operator at a dead socket: %q", advice)
 			}
@@ -195,12 +197,12 @@ func TestRPCReviewerWithNoWorktreeGetsNoCommand(t *testing.T) {
 	if err := writeTestJSON(filepath.Join(rpcDir(id), "worker.json"), f.worker); err != nil {
 		t.Fatal(err)
 	}
-	suffix, native := rpcClosedSuffix(id)
-	if !native || !strings.Contains(suffix, "retained on purpose") || !strings.Contains(suffix, "no automatic expiry") || !strings.Contains(suffix, "no pruning command") || strings.Contains(suffix, "quartermaster ") {
+	suffix, native := rpcClosedSuffix(f.cfg, f.task)
+	if !native || !strings.Contains(suffix, "retained on purpose") || !strings.Contains(suffix, "no automatic expiry") || !strings.Contains(suffix, "no command that deletes it") || strings.Contains(suffix, "quartermaster ") {
 		t.Fatalf("closed notice for a reviewer: %q", suffix)
 	}
 	msg, err := resolve(f.cfg, newHerdr(), id, false)
-	if err != nil || !strings.HasPrefix(msg, "nothing to remove:") || !strings.Contains(msg, "retained on purpose") || !strings.Contains(msg, "no automatic expiry") || !strings.Contains(msg, "no pruning command") {
+	if err != nil || !strings.HasPrefix(msg, "nothing to remove:") || !strings.Contains(msg, "retained on purpose") || !strings.Contains(msg, "no automatic expiry") || !strings.Contains(msg, "no command that deletes it") {
 		t.Fatalf("resolve on a reviewer: %q, %v", msg, err)
 	}
 	if _, err := os.Stat(f.session); err != nil {
@@ -215,7 +217,7 @@ func TestRPCResolveOnStoppedClosedTask(t *testing.T) {
 	f := maintenanceFixture(t)
 	id := f.task.ID
 	_, err := resolve(f.cfg, newHerdr(), id, false)
-	if err == nil || !strings.Contains(err.Error(), "quartermaster rpc cleanup "+id+" --yes") || strings.Contains(err.Error(), "rpc stop") || !strings.Contains(err.Error(), "retained on purpose, with no automatic expiry and no pruning command") {
+	if err == nil || !strings.Contains(err.Error(), "quartermaster rpc cleanup "+id+" --yes") || strings.Contains(err.Error(), "rpc stop") || !strings.Contains(err.Error(), "retained on purpose, with no automatic expiry and no command that deletes it") {
 		t.Fatalf("resolve still dead-ends: %v", err)
 	}
 	if _, err := os.Stat(f.worker.Cwd); err != nil {
@@ -229,7 +231,7 @@ func TestRPCResolveOnStoppedClosedTask(t *testing.T) {
 		t.Fatal("the command resolve named didn't work", err)
 	}
 	msg, err := resolve(f.cfg, newHerdr(), id, false)
-	if err != nil || !strings.Contains(msg, "already removed") || !strings.Contains(msg, "no automatic expiry") || !strings.Contains(msg, "no pruning command") {
+	if err != nil || !strings.Contains(msg, "already removed") || !strings.Contains(msg, "no automatic expiry") || !strings.Contains(msg, "no command that deletes it") {
 		t.Fatalf("resolve after cleanup: %q, %v", msg, err)
 	}
 }
@@ -240,7 +242,7 @@ func TestRPCResolveAndNoticeForLiveAndOpenWorkers(t *testing.T) {
 	maintenanceStatus(t, id, func(st *rpcStatus) {
 		st.Phase, st.PID, st.ChildPID = "idle", os.Getpid(), os.Getpid()
 	})
-	suffix, _ := rpcClosedSuffix(id)
+	suffix, _ := rpcClosedSuffix(f.cfg, f.task)
 	if !strings.Contains(suffix, "rpc stop "+id) || !strings.Contains(suffix, "rpc cleanup "+id+" --yes") || strings.Contains(suffix, "resolve") {
 		t.Fatalf("closed notice for a live native worker: %q", suffix)
 	}
@@ -260,11 +262,22 @@ func TestRPCResolveAndNoticeForLiveAndOpenWorkers(t *testing.T) {
 func TestClosedNoticeForNativeWorker(t *testing.T) {
 	fakeTools(t)
 	t.Setenv("FAKE_TASK", `[{"id":"b-1","title":"Do it","status":"closed"}]`)
-	wt := filepath.Join(rpcDir("b-1"), "worktree")
-	if err := os.MkdirAll(wt, 0700); err != nil {
+	// A real linked worktree in a real repository: the advice now runs the
+	// command's own checkout proof, and a plain directory isn't one.
+	state, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), rpcWorker{Task: "b-1", Cwd: wt, Branch: "tj/b-1-do-it"}); err != nil {
+	t.Setenv("QUARTERMASTER_STATE_DIR", state)
+	repo := filepath.Join(state, "repo")
+	wt := filepath.Join(rpcDir("b-1"), "worktree")
+	if err := os.MkdirAll(rpcDir("b-1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cloneMaintenanceRepoAndWorktree(repo, wt); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "worker.json"), rpcWorker{Task: "b-1", Cwd: wt, Branch: "fixture-work"}); err != nil {
 		t.Fatal(err)
 	}
 	// The whole identity cleanup proves, not just the two files the advice
@@ -284,7 +297,9 @@ func TestClosedNoticeForNativeWorker(t *testing.T) {
 	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "status.json"), rpcStatus{Task: "b-1", Phase: "idle", PID: cleanupDeadPID(t), ChildPID: cleanupDeadPID(t), SessionID: "s-b-1", SessionFile: session}); err != nil {
 		t.Fatal(err)
 	}
-	tk := Ticker{cfg: hostsConfig(), herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
+	cfg := hostsConfig()
+	cfg.Repo = repo
+	tk := Ticker{cfg: cfg, herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	st := TickerState{Threads: map[string]Snapshot{"b-1": {PRNumber: 7, PRState: "MERGED"}}}
 	tk.leftActive(&st, "b-1", st.Threads["b-1"], nil, t0)
 	items, err := readInbox()
@@ -533,14 +548,14 @@ func TestRPCCleanupWorkerWithNoConversation(t *testing.T) {
 			f := maintenanceFixture(t)
 			id := f.task.ID
 			makeUnprompted(t, f, shape)
-			suffix, native := rpcClosedSuffix(id)
+			suffix, native := rpcClosedSuffix(f.cfg, f.task)
 			if !native || !strings.Contains(suffix, "`quartermaster rpc cleanup "+id+" --yes`") ||
 				!strings.Contains(suffix, "no saved session ever existed") || !strings.Contains(suffix, "no automatic expiry") {
 				t.Fatalf("closed notice: %q", suffix)
 			}
 			if _, err := resolve(f.cfg, newHerdr(), id, false); err == nil ||
 				!strings.Contains(err.Error(), "quartermaster rpc cleanup "+id+" --yes") ||
-				!strings.Contains(err.Error(), "no pruning command") {
+				!strings.Contains(err.Error(), "no command that deletes it") {
 				t.Fatalf("resolve: %v", err)
 			}
 			preview, err := rpcMaintenanceOne(f.cfg, "cleanup", id, "TJ", false, 0)
@@ -629,7 +644,7 @@ func TestRPCCleanupNoConversationKeepsEveryOtherProof(t *testing.T) {
 			case "unaccounted session":
 				maintenanceWrite(t, filepath.Join(rpcDir(id), "sessions", "other.jsonl"), "{}\n")
 			}
-			advice, removable := rpcCleanupAdvice(id, mustReservation(t, id))
+			advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, id))
 			if removable || strings.Contains(advice, "rpc cleanup "+id) ||
 				!strings.Contains(advice, "retained for inspection") ||
 				!strings.Contains(advice, "don't prove no conversation ever existed") {
@@ -680,7 +695,7 @@ func TestRPCAdviceNeverPromisesARefusedCleanup(t *testing.T) {
 			case "status error":
 				maintenanceStatus(t, id, func(st *rpcStatus) { st.Error = rpcStrandedSteering })
 			}
-			advice, removable := rpcCleanupAdvice(id, mustReservation(t, id))
+			advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, id))
 			if removable || strings.Contains(advice, "rpc cleanup "+id+" --yes") ||
 				!strings.Contains(advice, "retained for inspection") || !strings.Contains(advice, "no automatic expiry") {
 				t.Fatalf("advice: %q", advice)
@@ -713,6 +728,12 @@ func TestClosedNoticeWithUnprovableSessionGetsNoCommand(t *testing.T) {
 	if err := writeTestJSON(filepath.Join(rpcDir("b-1"), "status.json"), rpcStatus{Task: "b-1", Phase: "idle", PID: cleanupDeadPID(t), ChildPID: cleanupDeadPID(t)}); err != nil {
 		t.Fatal(err)
 	}
+	// The lease is there, so the session is what can't be proved.
+	lease, err := rpcLease("b-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Close()
 	tk := Ticker{cfg: hostsConfig(), herdr: newHerdr(), log: log.New(io.Discard, "", 0)}
 	st := TickerState{Threads: map[string]Snapshot{"b-1": {PRNumber: 7, PRState: "MERGED"}}}
 	tk.leftActive(&st, "b-1", st.Threads["b-1"], nil, t0)
@@ -742,4 +763,148 @@ func TestRPCCleanupAllNamesTheWorkerWithNoConversation(t *testing.T) {
 	if !strings.Contains(text.String(), "no saved session ever existed") {
 		t.Fatalf("preview text hides it:\n%s", text.String())
 	}
+}
+
+// The no-conversation proof authorizes a deletion, so the evidence has to be
+// the worker's own and the log has to hold startup and nothing else. A
+// symlinked log pointing at /dev/null would otherwise prove "no turn"
+// perfectly, and a damaged log can carry the end of a message whose start
+// records are gone.
+func TestRPCNoConversationProofRejectsBorrowedOrDamagedEvidence(t *testing.T) {
+	for _, tc := range []string{"symlinked log", "symlinked sessions", "fifo log", "message_end", "tool_execution_end", "unknown record", "queued steering"} {
+		t.Run(tc, func(t *testing.T) {
+			f := maintenanceFixture(t)
+			id := f.task.ID
+			makeUnprompted(t, f, "phantom file")
+			events := filepath.Join(rpcDir(id), "events.jsonl")
+			switch tc {
+			case "symlinked log":
+				os.Remove(events)
+				if err := os.Symlink(os.DevNull, events); err != nil {
+					t.Fatal(err)
+				}
+			case "symlinked sessions":
+				dir := filepath.Join(rpcDir(id), "sessions")
+				os.RemoveAll(dir)
+				elsewhere := filepath.Join(filepath.Dir(f.cfg.Repo), "elsewhere")
+				if err := os.MkdirAll(elsewhere, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(elsewhere, dir); err != nil {
+					t.Fatal(err)
+				}
+			case "fifo log":
+				os.Remove(events)
+				if err := syscall.Mkfifo(events, 0600); err != nil {
+					t.Skip("no fifos here:", err)
+				}
+			case "message_end":
+				maintenanceWrite(t, events, `{"type":"message_end","message":{"role":"assistant"}}`+"\n")
+			case "tool_execution_end":
+				maintenanceWrite(t, events, `{"type":"tool_execution_end","toolName":"bash"}`+"\n")
+			case "unknown record":
+				maintenanceWrite(t, events, `{"type":"something_new"}`+"\n")
+			case "queued steering":
+				maintenanceWrite(t, events, `{"type":"queue_update","steering":["do the thing"]}`+"\n")
+			}
+			advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, id))
+			if removable || strings.Contains(advice, "rpc cleanup "+id+" --yes") {
+				t.Fatalf("advice: %q", advice)
+			}
+			if _, err := rpcMaintenanceOne(f.cfg, "cleanup", id, "TJ", true, 0); err == nil {
+				t.Fatal("cleanup removed it on borrowed or damaged evidence")
+			}
+			if _, err := os.Stat(f.worker.Cwd); err != nil {
+				t.Fatal("checkout removed", err)
+			}
+		})
+	}
+}
+
+// The rest of what the command refuses locally, with the guidance withholding
+// the command for each one: a live worker whose saved error survives a stop, a
+// tripped breaker, a repository label nobody configured, and the checkout
+// states a checkpoint can be in.
+func TestRPCAdviceWithholdsCleanupTheCommandRefusesLocally(t *testing.T) {
+	withheld := func(t *testing.T, f rpcMaintenanceFixture, b Task, want string) {
+		t.Helper()
+		advice, removable := rpcCleanupAdvice(f.cfg, b, mustReservation(t, b.ID))
+		if removable || strings.Contains(advice, "rpc cleanup "+b.ID+" --yes") || !strings.Contains(advice, want) {
+			t.Fatalf("advice %q, want it to hold %q and no cleanup command", advice, want)
+		}
+	}
+	t.Run("live worker with a saved error", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		maintenanceStatus(t, f.task.ID, func(st *rpcStatus) {
+			st.Phase, st.PID, st.ChildPID, st.Error = "blocked", os.Getpid(), os.Getpid(), rpcStrandedSteering
+		})
+		withheld(t, f, f.task, "saved status carries an error")
+	})
+	t.Run("breaker", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		if err := tripBreaker(f.task.ID, "repeated failures", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		withheld(t, f, f.task, "circuit breaker is tripped")
+		if _, err := rpcMaintenanceOne(f.cfg, "cleanup", f.task.ID, "coordinator", true, 0); err == nil {
+			t.Fatal("the printed command would have worked after all")
+		}
+	})
+	t.Run("unknown repository label", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		b := f.task
+		b.Labels = []string{"repo:never-configured"}
+		withheld(t, f, b, "repository label isn't in the configuration")
+		if _, err := rpcRemoveWorktree(f.cfg, b, f.worker, true, f.env); err == nil {
+			t.Fatal("cleanup worked without a repository")
+		}
+	})
+	t.Run("detached head", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		maintenanceGit(t, f.worker.Cwd, "checkout", "--detach")
+		withheld(t, f, f.task, "detached head")
+	})
+	t.Run("locked checkout", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		maintenanceGit(t, f.cfg.Repo, "worktree", "lock", f.worker.Cwd)
+		withheld(t, f, f.task, "locked or prunable")
+	})
+	t.Run("restored after a completed cleanup", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		if _, err := rpcMaintenanceOne(f.cfg, "cleanup", f.task.ID, "TJ", true, 0); err != nil {
+			t.Fatal(err)
+		}
+		maintenanceGit(t, f.cfg.Repo, "worktree", "add", f.worker.Cwd, f.worker.Branch)
+		withheld(t, f, f.task, "exists after completed cleanup")
+		if _, err := resolve(f.cfg, newHerdr(), f.task.ID, false); err == nil || strings.Contains(err.Error(), "rpc cleanup "+f.task.ID+" --yes") {
+			t.Fatalf("resolve: %v", err)
+		}
+	})
+	t.Run("head moved since an interrupted intent", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		head := maintenanceGit(t, f.worker.Cwd, "rev-parse", "HEAD")
+		maintenanceWrite(t, filepath.Join(f.worker.Cwd, "file"), "later work")
+		maintenanceGit(t, f.worker.Cwd, "commit", "-am", "later")
+		rec := rpcCleanupRecord{Task: f.task.ID, Cwd: f.worker.Cwd, Repo: f.cfg.Repo, Head: head, Branch: f.worker.Branch, Phase: "intent", At: time.Now().UTC()}
+		if err := writeTestJSON(rpcCleanupPath(f.task.ID), rec); err != nil {
+			t.Fatal(err)
+		}
+		withheld(t, f, f.task, "head changed since interrupted cleanup")
+	})
+	t.Run("absent but still registered", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		head := maintenanceGit(t, f.worker.Cwd, "rev-parse", "HEAD")
+		rec := rpcCleanupRecord{Task: f.task.ID, Cwd: f.worker.Cwd, Repo: f.cfg.Repo, Head: head, Branch: f.worker.Branch, Phase: "intent", At: time.Now().UTC()}
+		if err := writeTestJSON(rpcCleanupPath(f.task.ID), rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(f.worker.Cwd); err != nil {
+			t.Fatal(err)
+		}
+		withheld(t, f, f.task, "absent but still registered")
+		// Gone isn't done, so resolve must not call this nothing to remove.
+		if msg, err := resolve(f.cfg, newHerdr(), f.task.ID, false); err == nil {
+			t.Fatalf("resolve called an interrupted removal finished: %q", msg)
+		}
+	})
 }
