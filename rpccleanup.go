@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // rpcReservation is what the saved files say a task's native worker was.
@@ -69,34 +71,121 @@ func (r rpcReservation) live() bool {
 	return r.statusOK && (processAlive(r.status.PID) || processAlive(r.status.ChildPID))
 }
 
+// rpcStoppable reports a supervisor `rpc stop` can actually reach. A live pi
+// child under a dead supervisor still holds the lease, but there's no socket
+// to stop it through, and a recorded PID can belong to somebody else by now,
+// so the socket answering is the proof. Dialling and hanging up is harmless:
+// the supervisor's handler reads no request and returns.
+// A variable only so tests can answer from a short path: their temporary
+// directories run longer than a unix socket address allows.
+var rpcDialControl = func(path string) (net.Conn, error) {
+	return net.DialTimeout("unix", path, 250*time.Millisecond)
+}
+
+func rpcStoppable(id string, r rpcReservation) bool {
+	if !r.statusOK || !processAlive(r.status.PID) {
+		return false
+	}
+	c, err := rpcDialControl(rpcSocket(id))
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+// rpcStateRetention answers the question "retained on purpose" used to leave
+// hanging. No schedule expires this state and no command deletes it --
+// `rpc retain` can at most bound an eligible worker's event log -- so saying
+// that plainly beats letting the operator assume some expiry will eventually
+// take it.
+const rpcStateRetention = "its rpc state (the reservation, any saved session, receipts and logs) is retained on purpose, with no automatic expiry and no command that deletes it -- cleanup only ever removes the worktree"
+
 // rpcCleanupAdvice is the sentence a closed notice or a refused resolve
 // should carry for a native worker, and whether there's anything to remove.
 // It names a command only when that command can actually do the job: a
-// reviewer with no worktree gets no command, because its rpc state is
-// retained on purpose, and a worker whose supervisor is already gone isn't
-// told to stop a socket nobody listens on.
-func rpcCleanupAdvice(id string, r rpcReservation) (advice string, removable bool) {
+// reviewer with no worktree gets no command, a worker whose supervisor is
+// already gone isn't told to stop a socket nobody listens on, and a checkout
+// cleanup would refuse gets the reason it stays instead. Those checks are
+// the command's own (rpcMaintenanceIdentity and rpcCleanupCheckout, plus the
+// breaker the printed command would run into), not second copies that can
+// drift from it. What stays conditional is the tree itself -- clean and
+// merged by exact head -- and the sentence says so.
+func rpcCleanupAdvice(cfg Config, b Task, r rpcReservation) (advice string, removable bool) {
+	advice, removable, _ = rpcCleanupAdviceState(cfg, b, r)
+	return advice, removable
+}
+
+func rpcCleanupAdviceState(cfg Config, b Task, r rpcReservation) (advice string, removable, inspect bool) {
+	advice, removable, inspect = rpcWorktreeAdvice(cfg, b, r)
+	return advice + "; " + rpcStateRetention, removable, inspect
+}
+
+func rpcWorktreeAdvice(cfg Config, b Task, r rpcReservation) (advice string, removable, inspect bool) {
+	id := b.ID
+	breaker := breakerTripped(id)
+	// `rpc stop` goes through the same gate as cleanup, so a tripped breaker
+	// refuses it too, and guidance mustn't offer either command.
+	stoppable := !breaker && rpcStoppable(id, r)
+	retained := func(reason string) (string, bool, bool) {
+		if stoppable {
+			return fmt.Sprintf("its native worker is still running; `quartermaster rpc stop %s` stops it, but its worktree is retained for inspection: %s", id, reason), false, true
+		}
+		return "its native worktree is retained for inspection: " + reason, false, true
+	}
 	switch {
 	case r.worktreeFree:
-		return "it had no native worktree, and its rpc session state is retained on purpose, so there's nothing to clean up", false
+		return "it had no native worktree, so there's nothing to clean up", false, false
 	case r.excluded != "":
-		return r.excluded + ", and its rpc state is retained", false
+		return r.excluded, false, false
 	case !r.exists:
-		return "its native worktree is already removed, and its rpc session state is retained on purpose", false
+		// Gone isn't always done: an interrupted removal can leave the
+		// registration behind, and a checkpoint that doesn't match needs a
+		// person either way. No checkpoint at all is the plain case.
+		if _, err := rpcCleanupCheckout(cfg, b, r.worker, rpcCleanupEnv{git: gitRun}); err != nil {
+			return "its native worktree is gone, but its cleanup state is retained for inspection: " + err.Error(), false, true
+		}
+		return "its native worktree is already removed", false, false
 	case !r.statusOK:
-		return "its native worktree is retained for inspection: the saved status is missing or unreadable", false
-	case r.live():
-		return fmt.Sprintf("its native worker is still running; `quartermaster rpc stop %s` stops it, then `quartermaster rpc cleanup %s --yes` removes the worktree if it's clean and merged", id, id), true
-	default:
-		if err := rpcOwnerGone(r.status); err != nil {
-			return "its native worktree is retained for inspection: " + err.Error(), false
-		}
-		gone := ""
-		if rpcDisconnected(r.status) {
-			gone = "its supervisor is already gone, so no stop is needed; "
-		}
-		return fmt.Sprintf("%s`quartermaster rpc cleanup %s --yes` removes its native worktree if it's clean and merged (drop --yes to preview, --all for every retained worktree)", gone, id), true
+		return retained("the saved status is missing or unreadable")
 	}
+	noSession, err := rpcMaintenanceIdentity(id, r.worker, r.status)
+	if err != nil {
+		return retained(err.Error())
+	}
+	// A saved error survives an ordinary stop, so a live worker carrying one
+	// must not be promised stop-then-cleanup.
+	if r.status.Error != "" {
+		return retained(rpcOwnerGone(r.status).Error())
+	}
+	if breaker {
+		// The command as printed runs as the coordinator, and the gate
+		// refuses automated steps while the breaker is tripped.
+		return retained(fmt.Sprintf("the task's circuit breaker is tripped, so automated steps are paused; the operator resets it with `quartermaster breaker reset %s`", id))
+	}
+	if _, err := rpcCleanupCheckout(cfg, b, r.worker, rpcCleanupEnv{git: gitRun}); err != nil {
+		return retained(err.Error())
+	}
+	if stoppable {
+		return fmt.Sprintf("its native worker is still running; `quartermaster rpc stop %s` stops it, then `quartermaster rpc cleanup %s --yes` removes the worktree if it's clean and merged", id, id), true, false
+	}
+	if r.live() {
+		return retained("a recorded supervisor or pi process is still alive, but no control socket answers, so there's nothing `rpc stop` can reach")
+	}
+	if err := rpcOwnerGone(r.status); err != nil {
+		return retained(err.Error())
+	}
+	if !rpcLeaseFree(id) {
+		return retained("its session lease is still held, even though the recorded processes are gone")
+	}
+	prefix := ""
+	if rpcDisconnected(r.status) {
+		prefix = "its supervisor is already gone, so no stop is needed; "
+	}
+	if noSession {
+		prefix += "its first start died before any prompt, so no saved session ever existed and there's no conversation to resume; "
+	}
+	return fmt.Sprintf("%s`quartermaster rpc cleanup %s --yes` removes its native worktree if it's clean and merged (drop --yes to preview, --all for every retained worktree)", prefix, id), true, false
 }
 
 // rpcClosedSuffix is the closed inbox item's ending for a native worker.
@@ -104,15 +193,15 @@ func rpcCleanupAdvice(id string, r rpcReservation) (advice string, removable boo
 // here: resolve has refused every native reservation since they existed,
 // which is how the operator ended up with a notice per task and no way to
 // act on any of them.
-func rpcClosedSuffix(id string) (string, bool) {
-	r, ok := rpcReservationFor(id)
+func rpcClosedSuffix(cfg Config, b Task) (string, bool) {
+	r, ok := rpcReservationFor(b.ID)
 	if !ok {
-		if rpcExists(id) {
-			return "; its rpc reservation couldn't be read, so its state is retained for inspection", true
+		if rpcExists(b.ID) {
+			return "; its rpc reservation couldn't be read, so its state is retained for inspection; " + rpcStateRetention, true
 		}
 		return "", false
 	}
-	advice, _ := rpcCleanupAdvice(id, r)
+	advice, _ := rpcCleanupAdvice(cfg, b, r)
 	return "; " + advice, true
 }
 
@@ -122,11 +211,11 @@ func rpcClosedSuffix(id string) (string, bool) {
 // the reason, and a worktree that is really there gets the exact commands
 // that remove it, including after `rpc stop` and when there's no supervisor
 // left to stop. --force doesn't override any of it.
-func rpcResolveNative(id string) (string, error, bool) {
+func rpcResolveNative(cfg Config, id string) (string, error, bool) {
 	r, ok := rpcReservationFor(id)
 	if !ok {
 		if rpcExists(id) {
-			return "", fmt.Errorf("%s has an rpc reservation that couldn't be read; its state is retained for inspection (docs/pi-rpc-maintenance.md)", id), true
+			return "", fmt.Errorf("%s has an rpc reservation that couldn't be read; its state is retained for inspection; %s (docs/pi-rpc-maintenance.md)", id, rpcStateRetention), true
 		}
 		return "", nil, false
 	}
@@ -135,11 +224,11 @@ func rpcResolveNative(id string) (string, error, bool) {
 		return "", err, true
 	}
 	if b.Status != StatusClosed {
-		return "", fmt.Errorf("%s is %s; native cleanup requires a closed task, and --force doesn't override that", id, b.Status), true
+		return "", fmt.Errorf("%s is %s; native cleanup requires a closed task, and --force doesn't override that; %s", id, b.Status, rpcStateRetention), true
 	}
-	advice, removable := rpcCleanupAdvice(id, r)
+	advice, removable, inspect := rpcCleanupAdviceState(cfg, b, r)
 	if !removable {
-		if r.exists && !r.worktreeFree {
+		if inspect || r.exists && !r.worktreeFree {
 			return "", fmt.Errorf("%s: %s (docs/pi-rpc-maintenance.md)", id, advice), true
 		}
 		return "nothing to remove: " + advice, nil, true
@@ -151,15 +240,16 @@ func rpcResolveNative(id string) (string, error, bool) {
 // proof that made it eligible or the plain reason it stays; a cleanup that
 // can't explain itself shouldn't delete.
 type rpcCleanupItem struct {
-	Task     string   `json:"task"`
-	Worktree string   `json:"worktree"`
-	Status   string   `json:"status"` // eligible, removed, kept or failed
-	Bytes    int64    `json:"bytes"`
-	Head     string   `json:"head,omitempty"`
-	Branch   string   `json:"branch,omitempty"`
-	Proof    string   `json:"proof,omitempty"`
-	Build    []string `json:"build_output,omitempty"`
-	Reason   string   `json:"reason,omitempty"`
+	Task      string   `json:"task"`
+	Worktree  string   `json:"worktree"`
+	Status    string   `json:"status"` // eligible, removed, kept or failed
+	Bytes     int64    `json:"bytes"`
+	Head      string   `json:"head,omitempty"`
+	Branch    string   `json:"branch,omitempty"`
+	Proof     string   `json:"proof,omitempty"`
+	Build     []string `json:"build_output,omitempty"`
+	NoSession bool     `json:"no_session,omitempty"` // no conversation ever existed
+	Reason    string   `json:"reason,omitempty"`
 }
 
 type rpcCleanupAllReport struct {
@@ -212,7 +302,7 @@ func rpcCleanupAll(cfg Config, by string, apply bool) (rpcCleanupAllReport, erro
 		case !ok:
 			keep("no readable rpc reservation next to the worktree, so nothing says whose it is")
 		case !r.native:
-			advice, _ := rpcCleanupAdvice(id, r)
+			advice, _ := rpcCleanupAdvice(cfg, Task{ID: id}, r)
 			keep(advice)
 		default:
 			b, err := Tasks{}.Show(id)
@@ -227,7 +317,7 @@ func rpcCleanupAll(cfg Config, by string, apply bool) (rpcCleanupAllReport, erro
 				keep(fmt.Sprintf("the task's circuit breaker is tripped, so automated steps are paused; the operator resets it with `quartermaster breaker reset %s`", id))
 			default:
 				one, err := rpcMaintenanceOne(cfg, "cleanup", id, by, apply, 0)
-				item.Head, item.Branch, item.Proof, item.Build = one.Head, one.Branch, one.Proof, one.Build
+				item.Head, item.Branch, item.Proof, item.Build, item.NoSession = one.Head, one.Branch, one.Proof, one.Build, one.NoSession
 				switch {
 				case err != nil && one.Change && !one.Applied:
 					item.Status, item.Reason = "failed", err.Error()
@@ -361,6 +451,9 @@ func rpcCleanupAllText(r rpcCleanupAllReport, out io.Writer) {
 			fmt.Fprintf(out, "  %s  %s\n", item.Task, rpcHumanBytes(item.Bytes))
 			if item.Proof != "" {
 				fmt.Fprintf(out, "      %s\n", item.Proof)
+			}
+			if item.NoSession {
+				fmt.Fprintln(out, "      no saved session ever existed: its first start died before any prompt, so there's no conversation to resume")
 			}
 			if len(item.Build) > 0 {
 				fmt.Fprintf(out, "      build output that goes with it: %s\n", strings.Join(item.Build, ", "))

@@ -44,6 +44,7 @@ type rpcMaintenanceReport struct {
 	Branch    string   `json:"branch,omitempty"`       // the branch actually checked out, which a worker may have renamed
 	Proof     string   `json:"proof,omitempty"`        // why the head counts as merged, in plain words
 	Build     []string `json:"build_output,omitempty"` // ignored build-output directories removal will take with it
+	NoSession bool     `json:"no_session,omitempty"`   // no conversation ever existed; the first start died before any prompt
 	Message   string   `json:"message"`
 }
 
@@ -92,25 +93,203 @@ func rpcMaintenancePath(path string, dir bool) error {
 	return nil
 }
 
-func rpcMaintenanceLock(id string) (*os.File, rpcWorker, error) {
-	var w rpcWorker
-	if !rpcIDRE.MatchString(id) {
-		return nil, w, errors.New("invalid task id")
-	}
+// rpcMaintenanceArtifacts proves the three files every identity check reads
+// are present and canonical. A missing one can't be worked around: nothing
+// else says whose checkout this is.
+func rpcMaintenanceArtifacts(id string) error {
 	for _, name := range []string{"worker.json", "lease", "status.json"} {
 		if err := rpcMaintenancePath(filepath.Join(rpcDir(id), name), false); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				return nil, w, fmt.Errorf("the worker's %s is missing, so its identity can't be proved; the checkout stays for inspection", name)
+				return fmt.Errorf("the worker's %s is missing, so its identity can't be proved; the checkout stays for inspection", name)
 			}
-			return nil, w, err
+			return err
 		}
+	}
+	return nil
+}
+
+// rpcMaintenanceIdentity is the one identity proof maintenance and the
+// guidance that points at it share, so a closed notice or a refused resolve
+// can't recommend a cleanup the command was always going to refuse. The
+// caller that deletes anything also holds the lease and proves the owner
+// gone; this covers the saved files themselves.
+//
+// A saved session has to match, with one exception that isn't a weakening:
+// a worker whose first start died before any prompt has no session because
+// no conversation ever existed, and rpcUnpromptedFirstStart proves that
+// negative from the empty receipts, the absent or empty session file, and a
+// complete event log with no turn in it. Requiring a session file there
+// stranded a clean, merged checkout forever, with no supported way to remove
+// it, in defence of a conversation there was nothing to resume. Anything
+// short of that proof -- a receipt, a turn, a fork, a rotated or mismatched
+// session, a pruned log -- keeps refusing, because then a conversation may
+// exist and its absence is itself the thing to inspect. noSession reports
+// the proven case so previews and retention can treat it honestly.
+func rpcMaintenanceIdentity(id string, w rpcWorker, st rpcStatus) (noSession bool, err error) {
+	if err := rpcMaintenanceArtifacts(id); err != nil {
+		return false, err
+	}
+	if w.Fork != nil && (st.SessionID != w.Fork.SessionID || st.SessionFile != w.Fork.SessionFile) {
+		return false, errors.New("fork session identity mismatch; preserve worker and inspect fork-status")
+	}
+	if err := rpcMaintenanceSavedSession(id, w, st); err != nil {
+		if !rpcNoConversation(id, w, st) {
+			return false, err
+		}
+		noSession = true
+	}
+	if err := rpcMaintenanceReceipts(id); err != nil {
+		return false, err
+	}
+	return noSession, nil
+}
+
+func rpcMaintenanceSavedSession(id string, w rpcWorker, st rpcStatus) error {
+	if st.SessionID == "" || !inside(st.SessionFile, filepath.Join(rpcDir(id), "sessions")) {
+		return errors.New("the saved native session identity is unavailable, and the receipts and event log don't prove no conversation ever existed; the checkout stays for inspection")
+	}
+	if err := rpcMaintenancePath(st.SessionFile, false); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return errors.New("the saved session file is missing, and the receipts and event log don't prove no conversation ever existed; the checkout stays for inspection")
+		}
+		return err
+	}
+	return rpcMaintenanceSession(st, w.Cwd)
+}
+
+// rpcNoConversation is the deletion-grade form of the resume proof. Resume
+// only risks starting fresh, so its helper reads what it finds; cleanup
+// removes a checkout, so the evidence first has to be the worker's own --
+// canonical, regular files, because a symlinked event log pointing at
+// /dev/null would otherwise satisfy "no turn" perfectly, and a FIFO would
+// hang the ticker while it composed a notice. The log then has to hold
+// startup and nothing else: the resume helper rejects turn starts, but a
+// damaged log can carry a message_end or a tool_execution_end with its start
+// records gone, and those are positive evidence a conversation happened.
+// Unknown record types refuse too. A future pi that emits something new at
+// startup keeps its checkout until someone teaches this list, which is the
+// safe direction for a deletion.
+func rpcNoConversation(id string, w rpcWorker, st rpcStatus) bool {
+	for _, a := range []struct {
+		path string
+		dir  bool
+	}{
+		{filepath.Join(rpcDir(id), "sessions"), true},
+		{filepath.Join(rpcDir(id), "requests"), true},
+		{filepath.Join(rpcDir(id), "events.jsonl"), false},
+	} {
+		if rpcMaintenancePath(a.path, a.dir) != nil {
+			return false
+		}
+	}
+	if st.SessionFile != "" {
+		if _, err := os.Lstat(st.SessionFile); err == nil {
+			if rpcMaintenancePath(st.SessionFile, false) != nil {
+				return false
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+	}
+	// The resume helper doesn't look at these, but each one is a run that
+	// happened: a finished run's timestamp, a session a rotation replaced,
+	// work the supervisor was tracking when it last saved.
+	if !st.RunEnded.IsZero() || st.RotatedFrom != "" || st.Current != "" || st.Activity != "" {
+		return false
+	}
+	// The supervisor persists "working" when it admits a request and
+	// "blocked" for a dialog or a stranded steer, so either phase beside
+	// empty receipts is evidence that doesn't agree with itself.
+	switch st.Phase {
+	case "starting", "idle", "stopped", "parked":
+	default:
+		return false
+	}
+	return rpcUnpromptedFirstStart(id, w, st) && rpcEventsOnlyStartup(id)
+}
+
+func rpcEventsOnlyStartup(id string) bool {
+	f, err := os.Open(filepath.Join(rpcDir(id), "events.jsonl"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	startup := true
+	err = readRPCLog(f, func(raw []byte) error {
+		var rec rpcRecord
+		var probe struct {
+			Oversized *int `json:"quartermaster_oversized"`
+		}
+		if json.Unmarshal(raw, &rec) != nil || json.Unmarshal(raw, &probe) != nil || probe.Oversized != nil {
+			// An oversized stub keeps the type and drops the payload, so a
+			// queue_update full of steering would decode as an empty queue.
+			startup = false
+			return nil
+		}
+		switch rec.Type {
+		case "extension_error", "session_start":
+		case "extension_ui_request":
+			// Extensions paint status and widgets at startup, and they also
+			// ask questions mid-turn. A dialog, and the quartermaster.ask
+			// status a guarded tool call sets, are evidence of work.
+			switch rec.Method {
+			case "setWidget", "setTitle", "notify":
+			case "setStatus":
+				if rec.StatusKey == "quartermaster.ask" {
+					startup = false
+				}
+			default:
+				startup = false
+			}
+		case "response":
+			// get_state is the only command startup sends, and its payload
+			// has to agree that nothing is happening: a streaming, compacting
+			// or queued worker, or one already holding messages, is a
+			// conversation whatever the rest of the log says. Missing fields
+			// refuse, because an incomplete answer proves nothing.
+			var state struct {
+				Streaming  *bool `json:"isStreaming"`
+				Compacting *bool `json:"isCompacting"`
+				Pending    *int  `json:"pendingMessageCount"`
+				Messages   *int  `json:"messageCount"`
+			}
+			if rec.Command != "get_state" || !rec.Success || json.Unmarshal(rec.Data, &state) != nil ||
+				state.Streaming == nil || state.Compacting == nil || state.Pending == nil || state.Messages == nil ||
+				*state.Streaming || *state.Compacting || *state.Pending != 0 || *state.Messages != 0 {
+				startup = false
+			}
+		case "queue_update":
+			// An empty queue can be startup noise; anything queued was
+			// said to this worker.
+			var queue struct {
+				Steering []json.RawMessage `json:"steering"`
+				FollowUp []json.RawMessage `json:"followUp"`
+			}
+			if json.Unmarshal(raw, &queue) != nil || len(queue.Steering) > 0 || len(queue.FollowUp) > 0 {
+				startup = false
+			}
+		default:
+			startup = false
+		}
+		return nil
+	})
+	return startup && errors.Is(err, io.EOF)
+}
+
+func rpcMaintenanceLock(id string) (*os.File, rpcWorker, bool, error) {
+	var w rpcWorker
+	if !rpcIDRE.MatchString(id) {
+		return nil, w, false, errors.New("invalid task id")
+	}
+	if err := rpcMaintenanceArtifacts(id); err != nil {
+		return nil, w, false, err
 	}
 	// Open the existing inode, never create or replace it (also in dry runs).
 	lease, err := os.OpenFile(filepath.Join(rpcDir(id), "lease"), os.O_RDWR, 0)
 	if err != nil {
-		return nil, w, err
+		return nil, w, false, err
 	}
-	fail := func(err error) (*os.File, rpcWorker, error) { lease.Close(); return nil, w, err }
+	fail := func(err error) (*os.File, rpcWorker, bool, error) { lease.Close(); return nil, w, false, err }
 	if err = syscall.Flock(int(lease.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fail(fmt.Errorf("the worker is still running (its session lease is held); stop it with quartermaster rpc stop %s first", id))
 	}
@@ -133,25 +312,11 @@ func rpcMaintenanceLock(id string) (*os.File, rpcWorker, error) {
 	if err = rpcOwnerGone(st); err != nil {
 		return fail(err)
 	}
-	if w.Fork != nil && (st.SessionID != w.Fork.SessionID || st.SessionFile != w.Fork.SessionFile) {
-		return fail(errors.New("fork session identity mismatch; preserve worker and inspect fork-status"))
-	}
-	if st.SessionID == "" || !inside(st.SessionFile, filepath.Join(rpcDir(id), "sessions")) {
-		return fail(errors.New("saved native session identity unavailable"))
-	}
-	if err = rpcMaintenancePath(st.SessionFile, false); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return fail(errors.New("the saved session file is missing (the worker may never have taken a turn), so its identity can't be proved; the checkout stays for inspection"))
-		}
+	noSession, err := rpcMaintenanceIdentity(id, w, st)
+	if err != nil {
 		return fail(err)
 	}
-	if err = rpcMaintenanceSession(st, w.Cwd); err != nil {
-		return fail(err)
-	}
-	if err = rpcMaintenanceReceipts(id); err != nil {
-		return fail(err)
-	}
-	return lease, w, nil
+	return lease, w, noSession, nil
 }
 
 // rpcOwnerGone says whether the saved status proves nobody owns the worker
@@ -609,53 +774,193 @@ func rpcCheckoutClean(status string) (build []string, ignored int, err error) {
 	return build, ignored, nil
 }
 
+// rpcCleanupCheckoutState is everything about the checkout itself that
+// cleanup proves locally, before it asks whether the tree is clean or the
+// head landed.
+type rpcCleanupCheckoutState struct {
+	repo   string
+	saved  rpcCleanupRecord
+	branch string
+	head   string
+	absent bool // a checkpointed removal whose directory and registration are both gone
+	gone   bool // no checkpoint, and neither directory nor registration remains
+	git    func(string, ...string) (string, error)
+}
+
+// rpcCleanupCheckout proves the configured repository, the cleanup
+// checkpoint, and the linked checkout's registration, branch and head. The
+// guidance runs it too, so a restored checkout after a completed cleanup, a
+// detached head, a locked registration or a head that moved since an
+// interrupted intent gets the reason it stays instead of a command that
+// would only refuse it. The tree's cleanliness and the merge stay out: the
+// first can mean walking a huge ignored tree and the second can mean asking
+// GitHub, and neither belongs in a ticker notice. The guidance makes both
+// conditional in words instead.
+func rpcCleanupCheckout(cfg Config, b Task, w rpcWorker, env rpcCleanupEnv) (rpcCleanupCheckoutState, error) {
+	var c rpcCleanupCheckoutState
+	if cfg.BaseBranch == "" || strings.HasPrefix(cfg.BaseBranch, "-") {
+		return c, errors.New("the configured base branch isn't valid, so cleanup can't prove the head landed")
+	}
+	if _, ok := cfg.repoName(b); !ok {
+		return c, errors.New("its repository label isn't in the configuration, so cleanup can't find the repository it belongs to")
+	}
+	c.repo = cfg.repoFor(b)
+	// The configured repository is the operator's own path and may well be a
+	// symlink to another disk; resolve it rather than refuse every worker
+	// in that repository. The worktree itself stays strictly canonical
+	// below, because that's the path removal will act on.
+	if real, err := filepath.EvalSymlinks(c.repo); err == nil {
+		c.repo = real
+	}
+	if err := rpcMaintenancePath(c.repo, true); err != nil {
+		return c, err
+	}
+	checkpoint := rpcCleanupPath(b.ID)
+	if _, lerr := os.Lstat(checkpoint); lerr == nil {
+		if err := rpcMaintenancePath(checkpoint, false); err != nil {
+			return c, err
+		}
+		if err := rpcLoad(checkpoint, &c.saved); err != nil {
+			return c, err
+		}
+		if c.saved.Task != b.ID || c.saved.Cwd != w.Cwd || c.saved.Repo != c.repo || c.saved.Head == "" || (c.saved.Phase != "intent" && c.saved.Phase != "removed") {
+			return c, errors.New("cleanup checkpoint mismatch")
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return c, lerr
+	}
+	c.git = func(dir string, args ...string) (string, error) {
+		s, e := env.git(dir, append([]string{"--no-optional-locks"}, args...)...)
+		return strings.TrimSpace(s), e
+	}
+	_, statErr := os.Lstat(w.Cwd)
+	if errors.Is(statErr, os.ErrNotExist) {
+		// Git may have finished before the completion checkpoint was saved,
+		// and a directory can also disappear on its own. Either way the
+		// registration decides whether this is done or interrupted, so it
+		// gets checked with or without a checkpoint. Never prune other
+		// registrations or infer success from absence alone.
+		listed, err := env.git(c.repo, "worktree", "list", "--porcelain", "-z")
+		if err != nil {
+			return c, err
+		}
+		for _, field := range strings.Split(listed, "\x00") {
+			if field == "worktree "+w.Cwd {
+				return c, errors.New("checkout absent but still registered; interrupted git removal requires inspection")
+			}
+		}
+		if c.saved.Head == "" {
+			c.gone = true
+			return c, nil
+		}
+		c.absent, c.head, c.branch = true, c.saved.Head, c.saved.Branch
+		return c, nil
+	}
+	if statErr != nil {
+		return c, statErr
+	}
+	if c.saved.Phase == "removed" {
+		return c, errors.New("worktree exists after completed cleanup; inspect restored checkout before changing checkpoint")
+	}
+	if err := rpcMaintenancePath(w.Cwd, true); err != nil {
+		return c, err
+	}
+	if err := rpcMaintenancePath(filepath.Join(w.Cwd, ".git"), false); err != nil {
+		return c, errors.New("not a native linked checkout")
+	}
+	common, err := c.git(c.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return c, err
+	}
+	// One call for the rest: this runs in the ticker when a task leaves, and
+	// six subprocesses per closure on a slow repository would delay
+	// everything behind it.
+	out, err := c.git(w.Cwd, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "HEAD", "--symbolic-full-name", "HEAD")
+	lines := strings.Split(out, "\n")
+	if err != nil || len(lines) != 4 {
+		return c, errors.New("the native checkout couldn't be read as a git worktree; the checkout stays")
+	}
+	if lines[0] != common {
+		return c, errors.New("worktree repository mismatch")
+	}
+	if lines[1] != w.Cwd {
+		return c, errors.New("worktree top-level mismatch")
+	}
+	listed, err := env.git(c.repo, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return c, err
+	}
+	registered := false
+	for _, entry := range strings.Split(listed, "\x00\x00") {
+		fields := strings.Split(entry, "\x00")
+		if len(fields) == 0 || fields[0] != "worktree "+w.Cwd {
+			continue
+		}
+		registered = true
+		for _, field := range fields {
+			if field == "locked" || strings.HasPrefix(field, "locked ") || field == "prunable" || strings.HasPrefix(field, "prunable ") {
+				return c, errors.New("locked or prunable checkout; inspect before cleanup")
+			}
+		}
+	}
+	if !registered {
+		return c, errors.New("native checkout is not registered")
+	}
+	// The checked-out branch needn't be the one dispatch created. Workers
+	// routinely rename it to the neutral name they push, and refusing that
+	// kept most finished worktrees: what makes removal safe is the clean
+	// tree and the exact head, and git's removal deletes no branch either
+	// way. A detached head still stays, because then the worktree's own
+	// reflog may be the only place some commit is named.
+	branch, ok := strings.CutPrefix(lines[3], "refs/heads/")
+	if !ok || branch == "" {
+		return c, errors.New("the worktree is on a detached head, so its own reflog may be the only place some commit is named; the checkout stays")
+	}
+	c.branch = branch
+	head := lines[2]
+	// Hidden index flags refuse cleanup even on a tree that looks clean,
+	// because they are exactly how a local edit stops showing up. The
+	// guidance has to know that before it names the command, so the check
+	// lives here rather than with the cleanliness walk.
+	flags, err := env.git(w.Cwd, "--no-optional-locks", "ls-files", "-v", "-s", "-z")
+	if err != nil {
+		return c, err
+	}
+	for _, file := range strings.Split(flags, "\x00") {
+		if len(file) > 0 && (file[0] == 'S' || file[0] >= 'a' && file[0] <= 'z') {
+			return c, errors.New("hidden git index flags (skip-worktree or assume-unchanged) can hide local edits; the checkout stays")
+		}
+		// An initialized submodule makes git's non-force removal refuse at
+		// the very end, after the intent checkpoint is written. Naming it
+		// here keeps the preview honest and resume unfenced.
+		if meta, path, ok := strings.Cut(file, "\t"); ok && strings.Contains(meta, " 160000 ") {
+			if _, err := os.Lstat(filepath.Join(w.Cwd, path, ".git")); err == nil {
+				return c, fmt.Errorf("the checkout has an initialized submodule at %s, which git won't remove without force; the checkout stays", path)
+			}
+		}
+	}
+	if c.saved.Head != "" && c.saved.Head != head {
+		return c, errors.New("worktree head changed since interrupted cleanup")
+	}
+	c.head = head
+	return c, nil
+}
+
 func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcCleanupEnv) (rpcMaintenanceReport, error) {
 	r := rpcMaintenanceReport{Operation: "cleanup", Task: b.ID, Worktree: w.Cwd, Message: "branch, reservation, saved sessions, receipts and logs retained"}
 	if b.Status != StatusClosed {
 		return r, errors.New("active task; cleanup requires a closed task (no force override)")
 	}
-	if _, ok := cfg.repoName(b); !ok {
-		return r, errors.New("unknown repository label")
-	}
-	repo := cfg.repoFor(b)
-	// The configured repository is the operator's own path and may well be a
-	// symlink to another disk; resolve it rather than refuse every worker
-	// in that repository. The worktree itself stays strictly canonical
-	// below, because that's the path removal will act on.
-	if real, err := filepath.EvalSymlinks(repo); err == nil {
-		repo = real
-	}
-	if err := rpcMaintenancePath(repo, true); err != nil {
+	c, err := rpcCleanupCheckout(cfg, b, w, env)
+	if err != nil {
 		return r, err
 	}
+	repo, saved, branch, git := c.repo, c.saved, c.branch, c.git
 	checkpoint := rpcCleanupPath(b.ID)
-	var saved rpcCleanupRecord
-	if _, lerr := os.Lstat(checkpoint); lerr == nil {
-		if err := rpcMaintenancePath(checkpoint, false); err != nil {
-			return r, err
-		}
-		if err := rpcLoad(checkpoint, &saved); err != nil {
-			return r, err
-		}
-		if saved.Task != b.ID || saved.Cwd != w.Cwd || saved.Repo != repo || saved.Head == "" || (saved.Phase != "intent" && saved.Phase != "removed") {
-			return r, errors.New("cleanup checkpoint mismatch")
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return r, lerr
+	if c.gone {
+		return r, fs.ErrNotExist
 	}
-	_, statErr := os.Lstat(w.Cwd)
-	if errors.Is(statErr, os.ErrNotExist) && saved.Head != "" {
-		// Git may have finished before the completion checkpoint was saved.
-		// Never prune other registrations or infer success from absence alone.
-		listed, err := env.git(repo, "worktree", "list", "--porcelain", "-z")
-		if err != nil {
-			return r, err
-		}
-		for _, field := range strings.Split(listed, "\x00") {
-			if field == "worktree "+w.Cwd {
-				return r, errors.New("checkout absent but still registered; interrupted git removal requires inspection")
-			}
-		}
+	if c.absent {
 		r.Head, r.Branch = saved.Head, saved.Branch
 		r.Message += "; removal already completed"
 		r.Change = saved.Phase != "removed"
@@ -667,64 +972,6 @@ func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcClean
 			r.Applied = true
 		}
 		return r, nil
-	}
-	if statErr != nil {
-		return r, statErr
-	}
-	if saved.Phase == "removed" {
-		return r, errors.New("worktree exists after completed cleanup; inspect restored checkout before changing checkpoint")
-	}
-	if err := rpcMaintenancePath(w.Cwd, true); err != nil {
-		return r, err
-	}
-	if err := rpcMaintenancePath(filepath.Join(w.Cwd, ".git"), false); err != nil {
-		return r, errors.New("not a native linked checkout")
-	}
-	git := func(dir string, args ...string) (string, error) {
-		s, e := env.git(dir, append([]string{"--no-optional-locks"}, args...)...)
-		return strings.TrimSpace(s), e
-	}
-	common, err := git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return r, err
-	}
-	other, err := git(w.Cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil || other != common {
-		return r, errors.New("worktree repository mismatch")
-	}
-	top, err := git(w.Cwd, "rev-parse", "--show-toplevel")
-	if err != nil || top != w.Cwd {
-		return r, errors.New("worktree top-level mismatch")
-	}
-	listed, err := env.git(repo, "worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		return r, err
-	}
-	registered := false
-	for _, entry := range strings.Split(listed, "\x00\x00") {
-		fields := strings.Split(entry, "\x00")
-		if len(fields) == 0 || fields[0] != "worktree "+w.Cwd {
-			continue
-		}
-		registered = true
-		for _, field := range fields {
-			if field == "locked" || strings.HasPrefix(field, "locked ") || field == "prunable" || strings.HasPrefix(field, "prunable ") {
-				return r, errors.New("locked or prunable checkout; inspect before cleanup")
-			}
-		}
-	}
-	if !registered {
-		return r, errors.New("native checkout is not registered")
-	}
-	// The checked-out branch needn't be the one dispatch created. Workers
-	// routinely rename it to the neutral name they push, and refusing that
-	// kept most finished worktrees: what makes removal safe is the clean
-	// tree and the exact head, and git's removal deletes no branch either
-	// way. A detached head still stays, because then the worktree's own
-	// reflog may be the only place some commit is named.
-	branch, err := git(w.Cwd, "symbolic-ref", "--short", "HEAD")
-	if err != nil || branch == "" {
-		return r, errors.New("the worktree is on a detached head, so its own reflog may be the only place some commit is named; the checkout stays")
 	}
 	r.Branch = branch
 	cleanCheckout := func() ([]string, int, error) {
@@ -754,13 +1001,7 @@ func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcClean
 		return r, err
 	}
 	r.Build = build
-	head, err := git(w.Cwd, "rev-parse", "HEAD")
-	if err != nil {
-		return r, err
-	}
-	if saved.Head != "" && saved.Head != head {
-		return r, errors.New("worktree head changed since interrupted cleanup")
-	}
+	head := c.head
 	proof, err := env.merged(repo, head, cfg.BaseBranch)
 	if err != nil {
 		return r, err
@@ -793,8 +1034,11 @@ func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcClean
 	if err != nil || selected != head {
 		return r, errors.New("worktree head changed during cleanup")
 	}
-	selected, err = git(w.Cwd, "symbolic-ref", "--short", "HEAD")
-	if err != nil || selected != branch {
+	// The full ref, the same form the preview read: --short turns a branch
+	// that shares its name with a tag into heads/<name>, which would fail
+	// this check after the intent checkpoint was already written.
+	selected, err = git(w.Cwd, "rev-parse", "--symbolic-full-name", "HEAD")
+	if err != nil || selected != "refs/heads/"+branch {
 		return r, errors.New("worktree branch changed during cleanup")
 	}
 	if _, err = env.git(repo, "worktree", "remove", "--", w.Cwd); err != nil {
@@ -826,7 +1070,7 @@ func rpcMaintenanceCmd(cfg Config, pos []string, by string, apply bool, limit in
 // error without one is a refusal, and its text is the plain reason.
 func rpcMaintenanceOne(cfg Config, op, id, by string, apply bool, limit int64) (rpcMaintenanceReport, error) {
 	var none rpcMaintenanceReport
-	lease, w, err := rpcMaintenanceLock(id)
+	lease, w, noSession, err := rpcMaintenanceLock(id)
 	if err != nil {
 		return none, err
 	}
@@ -843,6 +1087,14 @@ func rpcMaintenanceOne(cfg Config, op, id, by string, apply bool, limit int64) (
 	}
 	if op == "cleanup" && limit != 0 {
 		return none, errors.New("--max-bytes is only for rpc retain")
+	}
+	if op == "retain" && noSession {
+		// The complete event log is part of the proof that no conversation
+		// ever existed. Pruning it would leave a gap, a gap proves nothing,
+		// and the checkout would be stranded by the very command that was
+		// meant to bound its disk use. The log is startup records only, so
+		// there is nothing worth reclaiming anyway.
+		return none, errors.New("no saved session ever existed for this worker, and its complete event log is part of the proof; retention would prune that proof away, so the log stays as it is")
 	}
 	if limit == 0 {
 		limit = cfg.RPCRetention.EventBytes
@@ -867,9 +1119,16 @@ func rpcMaintenanceOne(cfg Config, op, id, by string, apply bool, limit int64) (
 		if op == "retain" {
 			return rpcRetainEvents(b.ID, limit, apply, recheck)
 		}
-		return rpcRemoveWorktree(cfg, b, w, apply, rpcCleanupEnv{git: gitRun, merged: func(repo, head, base string) (string, error) {
+		report, err := rpcRemoveWorktree(cfg, b, w, apply, rpcCleanupEnv{git: gitRun, merged: func(repo, head, base string) (string, error) {
 			return rpcCleanupMerged(repo, head, base, cfg.repoUsesGitHub(repo))
 		}, recheck: recheck})
+		if noSession {
+			report.NoSession = true
+			report.Message = strings.Replace(report.Message,
+				"branch, reservation, saved sessions, receipts and logs retained",
+				"branch, reservation, receipts and logs retained; no saved session ever existed, because its first start died before any prompt", 1)
+		}
+		return report, err
 	}
 	// Refusals and no-ops are not actions. Preview under the same lease before
 	// the breaker check; note an outcome only after a real change.

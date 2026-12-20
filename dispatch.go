@@ -573,7 +573,7 @@ func recordPaneWorker(rec workerSession, kind, host string, opened Opened) {
 // A native worker is answered by rpcResolveNative instead: maintenance stays
 // explicit, but the answer names the command that works.
 func resolve(cfg Config, h Herdr, id string, force bool) (_ string, err error) {
-	if msg, err, native := rpcResolveNative(id); native {
+	if msg, err, native := rpcResolveNative(cfg, id); native {
 		return msg, err
 	}
 	b, err := Tasks{}.Show(id)
