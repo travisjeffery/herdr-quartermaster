@@ -234,11 +234,9 @@ export function thresholdsFor(cfg, refOrProvider) {
   if (globalRec < globalTh) globalRec = globalTh;
   const providers = cfg?.providers;
   if (providers && typeof providers === "object") {
-    const prov =
-      typeof refOrProvider === "string" && refOrProvider.includes("/")
-        ? providerOf(refOrProvider)
-        : String(refOrProvider || "").trim().toLowerCase();
-    const alias = quotaKeyForProvider(prov);
+    const isRef = typeof refOrProvider === "string" && refOrProvider.includes("/");
+    const prov = isRef ? providerOf(refOrProvider) : String(refOrProvider || "").trim().toLowerCase();
+    const alias = isRef ? quotaKeyForModel(refOrProvider) : quotaKeyForProvider(prov);
     const entry = (prov && providers[prov]) || (alias && providers[alias]) || null;
     if (entry && typeof entry === "object") {
       const th = pctOr(entry.threshold_pct, globalTh);

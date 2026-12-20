@@ -382,19 +382,18 @@ func buildRouterHealth(in boardHealthInputs, now time.Time) routerHealth {
 }
 
 // routerChainQuotaNames is the quota-snapshot providers the coordinator
-// chain can route to, by snapshot name (anthropic -> claude, openai* ->
-// openai, as the router itself aliases them).
+// chain can route to, by snapshot name (anthropic and acp/claude-sub/* ->
+// claude, openai* -> openai, as the router itself aliases them).
 func routerChainQuotaNames(rc piRouterConfig) map[string]bool {
 	out := map[string]bool{}
 	for _, m := range rc.CoordinatorModels {
-		provider, _, _, ok := parsePiPhysicalModel(m)
-		if !ok {
+		if _, _, _, ok := parsePiPhysicalModel(m); !ok {
 			continue
 		}
-		switch p := strings.ToLower(provider); {
+		switch p := modelPoolOf(m); {
 		case p == "antigravity":
 			out["antigravity"] = true
-		case p == "anthropic" || p == "claude":
+		case p == "claude":
 			out["claude"] = true
 		case strings.HasPrefix(p, "openai"):
 			out["openai"] = true

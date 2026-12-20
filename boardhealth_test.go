@@ -181,6 +181,30 @@ func TestBoardHealthRouter(t *testing.T) {
 			t.Fatalf("router = %+v", h.Router)
 		}
 	})
+
+	t.Run("acp/claude-sub maps to claude and other acp models map to no reading", func(t *testing.T) {
+		got := routerChainQuotaNames(piRouterConfig{
+			CoordinatorModels: []string{"acp/claude-sub/opus", "acp/muse", "acp/other"},
+		})
+		if !got["claude"] || len(got) != 1 {
+			t.Fatalf("routerChainQuotaNames = %+v, want only claude", got)
+		}
+
+		if other := routerChainQuotaNames(piRouterConfig{
+			CoordinatorModels: []string{"acp/muse", "acp/other"},
+		}); len(other) != 0 {
+			t.Fatalf("routerChainQuotaNames(other acp) = %+v, want empty", other)
+		}
+
+		in := healthInputs(now)
+		in.router = piRouterConfig{CoordinatorModels: []string{"acp/claude-sub/opus"}, ThresholdPct: 20}
+		in.quota.Antigravity = healthQuotaProv(90, false, now.Add(-7*time.Hour))
+		in.quota.Claude = healthQuotaProv(10, true, now)
+		h := buildBoardHealth(cfg, in, now)
+		if h.Router.Stale || !h.Router.Low || !h.Router.Exhausted {
+			t.Fatalf("router = %+v, want low & exhausted on claude without stale antigravity", h.Router)
+		}
+	})
 }
 
 func TestBoardHealthBreakers(t *testing.T) {
