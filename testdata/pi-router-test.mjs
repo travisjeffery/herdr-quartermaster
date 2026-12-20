@@ -810,6 +810,14 @@ check("quota key for acp claude", quotaKeyForModel("acp/claude-sub/opus"), "clau
     threshold_pct: 35,
     recover_pct: 50,
   });
+  check("thresholdsFor anthropic fallback applies to acp/claude-sub", thresholdsFor(provCfg, "acp/claude-sub/opus"), {
+    threshold_pct: 35,
+    recover_pct: 50,
+  });
+  check("thresholdsFor anthropic fallback applies to bare claude", thresholdsFor(provCfg, "claude"), {
+    threshold_pct: 35,
+    recover_pct: 50,
+  });
   const acpOpusLow = decideRoute({ ...base, config: claudeThreshCfg, role: "worker", quota: quota(null, 35, 90) });
   check("acp/claude-sub/opus fails over at claude threshold 35%", acpOpusLow.model, OPENAI);
   const acpOpusHold = decideRoute({ ...base, config: claudeThreshCfg, role: "worker", quota: quota(null, 49, 90), state: acpOpusLow.state });
