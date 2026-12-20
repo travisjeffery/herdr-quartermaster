@@ -537,7 +537,10 @@ func retiredConfigError(md *toml.MetaData) error {
 // can read a brief's authority section without dispatching anything. With no
 // argument it lists every configured repo.
 func init() {
-	registerCommand(registeredCommand{Name: "profile", Usage: "quartermaster profile [<task>] [--repo KEY] [--json]   the standing guidance a task or repo gets, and the stop lines", Run: func(env commandEnv, args []string) error {
+	registerCommand(registeredCommand{Name: "profile", Usage: "[<task>] [--repo KEY] [--json] | retire <name> [--apply] [--default-repo KEY] [--tasks leave|hold|close] [--diff] [--json]   the standing guidance a task or repo gets, and the stop lines; retire drops a profile and what hangs off it", Run: func(env commandEnv, args []string) error {
+		if len(args) > 0 && args[0] == "retire" {
+			return profileRetireCommand(env, args[1:])
+		}
 		fs := flag.NewFlagSet("profile", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		repo := fs.String("repo", "", "")
@@ -597,7 +600,7 @@ func init() {
 
 	// `quartermaster breaker [reset <task>...]` shows the tasks whose
 	// automated steps are paused, and lets the operator resume them.
-	registerCommand(registeredCommand{Name: "breaker", Operator: true, Usage: "quartermaster breaker [reset <task>...] [--json]   tasks whose automated steps are paused after a loop", Run: func(env commandEnv, args []string) error { return breakerCommand(args, env.Stdout) }})
+	registerCommand(registeredCommand{Name: "breaker", Operator: true, Usage: "[reset <task>...] [--json]   tasks whose automated steps are paused after a loop", Run: func(env commandEnv, args []string) error { return breakerCommand(args, env.Stdout) }})
 }
 
 func breakerCommand(args []string, out io.Writer) error {

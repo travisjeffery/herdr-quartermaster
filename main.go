@@ -144,6 +144,10 @@ Usage:
                                                        lines (no argument: every configured repo). A task's text
                                                        authorizes its work; [profiles] in config says how far
                                                        work in a repo goes when the task doesn't say
+  quartermaster profile retire <name> [--apply]        drop a profile and what hangs off it: its repos, their
+                [--default-repo KEY] [--diff]          schedules and intake rules, the default repo's successor;
+                [--tasks leave|hold|close] [--json]    dry run unless --apply (backs config.toml up first); open
+                                                       tasks there are listed, and left alone unless you say
   quartermaster brief <task> | --repo KEY [--role R]   the exact brief a worker dispatched on it would read,
                 [--title T] [--label L] [--agent K]    or on a hypothetical task in repo KEY; same code as
                 [--backend B] [--host H] [--json]      dispatch, and it writes and starts nothing
