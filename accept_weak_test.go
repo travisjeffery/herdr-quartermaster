@@ -158,6 +158,39 @@ func TestWeakOutcomeAndPrecedence(t *testing.T) {
 			t.Fatalf("expected closed with weak tag in output, closed=%q out=%s", f.closed, out.String())
 		}
 	})
+
+	t.Run("empty-criteria fail and derived-only task ignore criteria_weak", func(t *testing.T) {
+		emptyFailOut := `VERDICT {"verdict":"fail","criteria":[],"criteria_weak":{"why":"should not classify as weak","suggest":["x"]}}`
+		f := &fakeClose{task: noPRTask(), outs: []string{emptyFailOut}}
+		var stdout strings.Builder
+		err := closeCommand(defaultConfig(), f.env(), f.task.ID, "done", "worker", true, &stdout, io.Discard)
+		if !errors.Is(err, errVerifyFailed) {
+			t.Fatalf("expected errVerifyFailed for empty-criteria fail, got %v", err)
+		}
+		var cr closeResult
+		if jerr := json.Unmarshal([]byte(stdout.String()), &cr); jerr != nil {
+			t.Fatalf("json: %v", jerr)
+		}
+		if cr.Verifier == nil || cr.Verifier.Outcome != verifierFail || cr.Verifier.CriteriaWeak != nil {
+			t.Fatalf("expected fail with nil criteria_weak, got %+v", cr.Verifier)
+		}
+
+		noAcceptTask := Task{ID: "backend-ab12", Title: "t", Status: StatusInProgress, Description: "Goal without acceptance section"}
+		derivedOmittedOut := `VERDICT {"verdict":"fail","criteria":[{"criterion":"derived check","kind":"file","source":"observed","pass":false,"status":"fail","evidence":"failed"}],"criteria_weak":{"why":"should be stripped","suggest":["y"]}}`
+		f2 := &fakeClose{task: noAcceptTask, outs: []string{derivedOmittedOut}}
+		var stdout2 strings.Builder
+		err = closeCommand(defaultConfig(), f2.env(), noAcceptTask.ID, "done", "worker", true, &stdout2, io.Discard)
+		if !errors.Is(err, errVerifyFailed) {
+			t.Fatalf("expected errVerifyFailed, got %v", err)
+		}
+		var cr2 closeResult
+		if jerr := json.Unmarshal([]byte(stdout2.String()), &cr2); jerr != nil {
+			t.Fatalf("json: %v", jerr)
+		}
+		if cr2.Verifier == nil || cr2.Verifier.CriteriaWeak != nil {
+			t.Fatalf("expected criteria_weak stripped when task has no ## Acceptance, got %+v", cr2.Verifier)
+		}
+	})
 }
 
 func TestWeakRepeatGuardAndSupersession(t *testing.T) {
@@ -271,9 +304,13 @@ func TestAcceptanceEditAllowedAndTaskUpdate(t *testing.T) {
 	if _, err := h.run(t, defaultConfig(), map[string]string{"QUARTERMASTER_TASK": "t-weak", "QUARTERMASTER_ACTOR": "pi"}, "update", "t-weak", "-d", before+"- third criterion\n"); err != nil {
 		t.Fatalf("expected worker add to succeed, got %v", err)
 	}
-	// Operator CAN remove/reword a criterion even if QUARTERMASTER_TASK is set.
-	if _, err := h.run(t, defaultConfig(), map[string]string{"QUARTERMASTER_TASK": "t-weak", "QUARTERMASTER_ACTOR": defaultOperatorName}, "update", "t-weak", "-d", "Goal\n\n## Acceptance\n- replaced criterion\n"); err != nil {
-		t.Fatalf("expected operator edit to succeed, got %v", err)
+	// Worker on its own task cannot bypass via --actor <operator>.
+	if _, err := h.run(t, defaultConfig(), map[string]string{"QUARTERMASTER_TASK": "t-weak", "QUARTERMASTER_ACTOR": defaultOperatorName}, "update", "t-weak", "-d", "Goal\n\n## Acceptance\n- first criterion\n"); !errors.Is(err, errAcceptanceEdit) {
+		t.Fatalf("expected worker removal with --actor operator to be refused with errAcceptanceEdit, got %v", err)
+	}
+	// Operator outside the worker's task env CAN remove/reword a criterion.
+	if _, err := h.run(t, defaultConfig(), map[string]string{"QUARTERMASTER_ACTOR": defaultOperatorName}, "update", "t-weak", "-d", "Goal\n\n## Acceptance\n- replaced criterion\n"); err != nil {
+		t.Fatalf("expected operator edit outside worker env to succeed, got %v", err)
 	}
 }
 
@@ -284,7 +321,7 @@ func TestReviewTaskDescriptionUsesObservableVerdictCriteria(t *testing.T) {
 	if strings.Contains(desc, "Exact commit") {
 		t.Fatalf("reviewer criteria should not be self-attesting 'Exact commit':\n%s", desc)
 	}
-	if !strings.Contains(desc, "REVIEW VERDICT:") || !strings.Contains(desc, "01234567") {
-		t.Fatalf("expected observable REVIEW VERDICT check for short SHA, got:\n%s", desc)
+	if !strings.Contains(desc, "REVIEW VERDICT:") || !strings.Contains(desc, "01234567") || !strings.Contains(desc, "can merge") || !strings.Contains(desc, "Later:") {
+		t.Fatalf("expected observable REVIEW VERDICT check for short SHA with can merge and Later:, got:\n%s", desc)
 	}
 }

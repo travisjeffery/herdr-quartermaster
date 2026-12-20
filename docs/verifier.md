@@ -694,9 +694,9 @@ the goal.
   criteria, and journals `verify_weak` bound to the task's title and
   description.
 - **Worker edits and repeat guard.** A task's own worker (`QUARTERMASTER_TASK`
-  matching the task ID, non-operator) may add `## Acceptance` criteria via
+  matching the task ID) may add `## Acceptance` criteria via
   `quartermaster task update` — adding can only raise the bar — and is
-  refused if it removes or rewords any existing criterion. If fixing the
+  refused if it removes or rewords any existing criterion (even with `--actor`). If fixing the
   criteria requires removing or rewording one, or the goal itself is unclear,
   the worker sets the task to `needs_me` with the suggested criteria as
   options. A repeated close with the title and description unchanged since

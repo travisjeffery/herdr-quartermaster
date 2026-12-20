@@ -2106,8 +2106,8 @@ func buildReviewerTaskDescription(impl Task, info reviewHeadInfo, round, maxRoun
 	s.WriteString("\nReview the diff at the exact head commit against the target task's description, design notes, and `## Acceptance` criteria.\n")
 	fmt.Fprintf(&s, "Record the structured verdict with:\n`quartermaster review verdict %s --head %s --verdict can_merge|cannot_merge --summary \"...\" [--finding \"file:line: defect — consequence\"] [--later \"...\"]`\n\n", impl.ID, info.HeadSHA)
 	s.WriteString("## Acceptance\n\n")
-	fmt.Fprintf(&s, "- `quartermaster task show %s` has a `REVIEW VERDICT:` note for head `%s` (`can_merge` or `cannot_merge`) whose summary addresses `%s`'s description, design notes, and acceptance criteria\n", impl.ID, short(info.HeadSHA), impl.ID)
-	fmt.Fprintf(&s, "- Any blocking findings in that `REVIEW VERDICT:` note on `%s` cite exact `file:line` and consequence; optional polish is separated under `--later`\n", impl.ID)
+	fmt.Fprintf(&s, "- `quartermaster task show %s` has a `REVIEW VERDICT:` note for head `%s` (`can merge` or `cannot merge`) whose summary addresses `%s`'s description, design notes, and acceptance criteria\n", impl.ID, short(info.HeadSHA), impl.ID)
+	fmt.Fprintf(&s, "- Any blocking findings in that `REVIEW VERDICT:` note on `%s` cite exact `file:line` and consequence; optional polish is separated under `Later:`\n", impl.ID)
 	return s.String()
 }
 

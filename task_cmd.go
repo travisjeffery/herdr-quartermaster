@@ -919,7 +919,7 @@ func (r taskRun) update(a cliArgs) error {
 			return fmt.Errorf("%w: note body contains NUL", store.ErrInvalidInput)
 		}
 	}
-	if in.Description != nil && !r.cfg.isOperator(r.actor) && r.getenv != nil && workerTaskEnv(r.getenv) == id {
+	if in.Description != nil && r.getenv != nil && workerTaskEnv(r.getenv) == id {
 		cur, err := r.ts.Get(r.ctx, id)
 		if err != nil {
 			return err
