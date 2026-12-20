@@ -1124,7 +1124,7 @@ func planQuotaResume(cfg QuotaResumeConfig, th Thread, prev *QuotaResumeSnapshot
 			cp := *prev // the prompt was lost; try again within the cap
 			cp.SentAt = time.Time{}
 			prev = &cp
-		} else if d == nil {
+		} else if d == nil || d.Turn.ID == prev.TurnID {
 			model := scan.routerModel
 			if scan.lastTurn != nil && scan.lastTurn.ID != prev.TurnID && scan.lastTurn.ModelRef() != "" {
 				model = scan.lastTurn.ModelRef()

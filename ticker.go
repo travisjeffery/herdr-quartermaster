@@ -1254,7 +1254,7 @@ func (t Ticker) once(st *TickerState) error {
 			// A needs_me thread waits on the user; typing into it would land
 			// in the middle of that wait. Its prompts wait until it is answered.
 			// A worker due a relaunch gets nothing else first (D8).
-			if len(snap.Pending) > 0 && !headlessOwned(id) && th.Task.Status != StatusNeedsMe && !relaunch[agentName(id)] && deliverable(snap, now, t.cfg.idle()) {
+			if len(snap.Pending) > 0 && quotaPlan.Prompt == "" && !headlessOwned(id) && th.Task.Status != StatusNeedsMe && !relaunch[agentName(id)] && deliverable(snap, now, t.cfg.idle()) {
 				text := strings.Join(snap.Pending, "\n\n")
 				if _, err := promptPiAgent(t.herdr, *th.Agent, text); err != nil {
 					t.log.Printf("prompt %s: %v", id, err)

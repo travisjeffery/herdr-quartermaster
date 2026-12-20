@@ -347,6 +347,12 @@ func TestTakeoverConfirmationAndEpisodeCap(t *testing.T) {
 	if p.Next != nil || !strings.Contains(p.Note, "antigravity/gemini-4-hydrogen took over") || !strings.Contains(p.Note, "hit its spend limit") {
 		t.Errorf("takeover = %+v", p)
 	}
+	// A pane worker still shows its old dead turn while it works; that
+	// isn't a new death.
+	p = planQuotaResume(QuotaResumeConfig{MaxResumes: 8}, th, plan.Next, sessionScan{death: d, lastTurn: &d.Turn, routerModel: "antigravity/gemini-4-hydrogen"}, env, roleImplementer, quotaGuard{}, true, quotaNow.Add(time.Minute))
+	if p.Next != nil || !strings.Contains(p.Note, "took over") {
+		t.Errorf("pane takeover = %+v", p)
+	}
 	// The cap ends the episode with one clear escalation.
 	prev := &QuotaResumeSnapshot{TurnID: "old", Attempts: 8, Since: quotaNow.Add(-24 * time.Hour)}
 	p = planFixture(quotaThread(), prev, d, env, roleImplementer, quotaGuard{}, true, quotaNow)
