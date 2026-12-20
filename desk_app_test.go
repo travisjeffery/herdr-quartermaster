@@ -69,3 +69,27 @@ func TestDeskServesNonceLockedShell(t *testing.T) {
 		t.Errorf("GET /desk/hq = %d Location=%q, want 302 to /desk", rec.Code, rec.Header().Get("Location"))
 	}
 }
+
+// On a phone the chat pane starts hidden, and a hidden textarea measures
+// zero. The composer keeps a usable line no matter what the autosizer saw,
+// and the page fits the visual viewport the keyboard leaves behind.
+func TestDeskComposerSurvivesHiddenPaneAndKeyboard(t *testing.T) {
+	for _, want := range []string{
+		"#chat-input { display: block; width: 100%; min-height:",
+		"height: var(--app-height, 100dvh)",
+		`body[data-keyboard="open"] .tabs`,
+		"#chat-input, .filter, .strip input",
+	} {
+		if !strings.Contains(deskAppCSS, want) {
+			t.Errorf("desk.css missing %q", want)
+		}
+	}
+	for _, want := range []string{"getClientRects", "ResizeObserver"} {
+		if !strings.Contains(deskChatJS, want) {
+			t.Errorf("desk_chat.js missing %q: the autosizer must not measure a hidden pane", want)
+		}
+	}
+	if !strings.Contains(deskAppJS, "visualViewport") || !strings.Contains(deskAppJS, "--app-height") {
+		t.Error("desk_app.js does not publish the visual viewport")
+	}
+}
