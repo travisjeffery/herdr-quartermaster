@@ -246,6 +246,10 @@ func TestStoreWALPruneBoundaryAndHeldFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The archiver does not stop for maintenance: a segment that lands
+	// between the listing and the scan is not an unknown file, and it
+	// should not earn a digest warning.
+	s.segments(t, 1, 15, 15)
 	entries, _ := os.ReadDir(s.paths.ArchiveDir)
 	prune, held, floors, err := planStoreWALPrune(archive, entries, []storeBaseBackupManifest{base})
 	if err != nil {

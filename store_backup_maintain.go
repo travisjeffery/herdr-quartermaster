@@ -340,6 +340,9 @@ func planStoreWALPrune(archive storeWALArchive, entries []os.DirEntry, retained 
 		}
 		name := strings.TrimSuffix(stored, ".gz")
 		if archive.files[name] != stored {
+			if storeWALFileRE.MatchString(name) {
+				continue // archived between the listing and this scan; the next run judges it
+			}
 			held = append(held, storeBackupHeld{stored, "not a name PostgreSQL archives"})
 			continue
 		}
