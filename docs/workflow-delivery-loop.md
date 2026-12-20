@@ -84,6 +84,7 @@ instructions = "Audit auth, IAM, workflow, and schema migration diffs for securi
 
 [review]
 max_rounds = 0                 # default 0 (uncapped); set a positive integer to cap rounds before needs_me escalation
+reviewer_mode = "persistent"   # persistent | fresh | experiment (docs/reviewer-experiment.md)
 auto_trigger = true            # default true; set false to emit review_needed without auto-spawning
 security_role = "security-review"  # default; falls back to "reviewer" if the role is not configured
 security_paths = [
@@ -93,6 +94,15 @@ security_paths = [
   "**/migrations/**",
 ]
 ```
+
+Who reviews a round after the first is `[review] reviewer_mode`. The default
+reuses the linked reviewer task and hands it the prior findings to re-verify;
+`fresh` spawns a new reviewer a round with a prompt that doesn't carry them,
+and `experiment` assigns each task to one arm or the other so both run against
+the same week's work. Verdicts stay pinned to exact heads under all three, and
+every round is journaled with enough to compare them, whether or not the
+experiment is on. [The reviewer experiment](reviewer-experiment.md) has the
+setting, the cost bounds, and the decision rule.
 
 How automatic triggering and routing work:
 

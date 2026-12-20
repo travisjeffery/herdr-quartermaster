@@ -129,6 +129,9 @@ coordinator_args = ["--model", "claude-fable-5-2[1m]"]        # the coordinator,
 # auto_trigger = true     # default true; auto-spawn reviewer when a review:required task hits a new clean head
 # security_role = "security-review"  # default; falls back to "reviewer" if the role is not configured
 # security_paths = ["**/auth/**", "**/iam/**", "**/.github/workflows/**", "**/migrations/**"]
+# reviewer_mode = "persistent"  # persistent (default) | fresh | experiment; docs/reviewer-experiment.md
+# fresh_reviewer_until = "2027-01-05"  # the experiment window ends on its own
+# fresh_reviewer_max_per_loop = 6
 
 # [merge]                 # merge readiness exceptions; omitted = an independent current-head approval is always required
 # self_merge_repos = ["owner/name"]  # your own PRs here merge on green without an approval, only where GitHub
