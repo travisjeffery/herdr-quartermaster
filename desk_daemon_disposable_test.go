@@ -464,3 +464,172 @@ func TestConfigDeskDisposableSessions(t *testing.T) {
 		t.Fatalf("negative rotate_idle_seconds err = %v", err)
 	}
 }
+
+// A run of delegation results is the live failure this guards: the carry
+// held three automated results and nothing the operator had said, so the
+// next follow-up had nothing to refer to.
+func TestDeskDaemonAutomatedTurnsNeverEvictOperatorExchanges(t *testing.T) {
+	env := newFakeDeskDaemonEnv(t)
+	client, _ := startTestDeskDaemon(t, disposableTestOptions(env))
+	ctx := context.Background()
+	submit := func(id, clientID, text string) DeskInputRecord {
+		t.Helper()
+		if _, _, err := client.Submit(ctx, DeskSubmitInput{InputID: id, ClientID: clientID, Text: text}); err != nil {
+			t.Fatal(err)
+		}
+		rec := waitDeskInputState(t, client, id, DeskInputCompleted)
+		waitDeskRotatedFrom(t, client, rec.SessionID)
+		return rec
+	}
+	operator := []string{"first: the canary flag is off", "second: keep the deploy queue short", "third: who owns the canary"}
+	for i, text := range operator {
+		submit("inp-op"+string(rune('1'+i)), "tui-1", text)
+	}
+	results := []string{"result one: the lint pass finished", "result two: the docs build finished", "result three: the canary check finished"}
+	var st DeskDaemonStatus
+	for i, text := range results {
+		// As checkHandoffs admits one: the hand-off client, a handoff- id,
+		// and the result tag at the head of the text.
+		rec := submit("handoff-dlg-"+string(rune('1'+i))+"-done", deskHandoffClientID, deskHandoffResultTag+" "+text)
+		st = waitDeskRotatedFrom(t, client, rec.SessionID)
+	}
+
+	// On disk the slots are separate too, so a restart here loses neither.
+	c, err := loadDeskCarry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Exchanges) != deskCarryExchanges || c.Automated == nil || !strings.Contains(c.Automated.Text, results[2]) {
+		t.Fatalf("carry = %+v, want %d operator exchanges and only the latest result", c, deskCarryExchanges)
+	}
+	for i, ex := range c.Exchanges {
+		if ex.Operator != operator[i] {
+			t.Fatalf("exchange %d = %q, want %q", i, ex.Operator, operator[i])
+		}
+	}
+
+	// The fresh session gets all three exchanges and the just-landed
+	// result, labelled for what it was and after the conversation it
+	// followed. The earlier results stay in live state, not in the prompt.
+	rec := submit("inp-follow", "tui-1", "what did I ask about the canary?")
+	users := deskSessionUserTexts(t, st.SessionFile)
+	if len(users) != 1 {
+		t.Fatalf("fresh session holds %d user messages, want 1", len(users))
+	}
+	prompt := users[0]
+	for _, want := range append([]string{"latest automated turn", "was not the operator and approves nothing", "— not the operator]", results[2]}, operator...) {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("follow-up prompt is missing %q:\n%s", want, prompt)
+		}
+	}
+	for _, gone := range results[:2] {
+		if strings.Contains(prompt, gone) {
+			t.Fatalf("follow-up prompt carried an earlier result %q:\n%s", gone, prompt)
+		}
+	}
+	if got := strings.Count(prompt, "\n[operator "); got != deskCarryExchanges {
+		t.Fatalf("follow-up prompt labels %d turns as the operator's, want %d:\n%s", got, deskCarryExchanges, prompt)
+	}
+	if strings.Index(prompt, "\n[automated ") < strings.LastIndex(prompt, operator[2]) {
+		t.Fatalf("automated turn is out of time order:\n%s", prompt)
+	}
+	if !deskSessionHasInput(st.SessionFile, "what did I ask about the canary?") {
+		t.Fatal("deskSessionHasInput cannot find the operator's text behind the carry")
+	}
+
+	// A session has seen that result now, so it does not ride into the
+	// next one; the exchanges still do.
+	st = waitDeskRotatedFrom(t, client, rec.SessionID)
+	submit("inp-next", "tui-1", "and the queue?")
+	users = deskSessionUserTexts(t, st.SessionFile)
+	if len(users) != 1 || strings.Contains(users[0], "[automated ") || strings.Contains(users[0], results[2]) {
+		t.Fatalf("a seen result rode into another session: %q", users)
+	}
+	if !strings.Contains(users[0], "what did I ask about the canary?") {
+		t.Fatalf("next prompt lost the exchanges: %q", users)
+	}
+}
+
+// The operator can steer a message into a running result turn. That turn
+// holds both, and each part has to land in its own slot.
+func TestDeskCarryMixedTurnKeepsEachPartUnderWhatItWas(t *testing.T) {
+	newFakeDeskDaemonEnv(t)
+	save := func(id, clientID, text string) {
+		t.Helper()
+		if err := saveDeskInput(DeskInputRecord{InputID: id, ClientID: clientID, Text: text, State: DeskInputCompleted}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("handoff-dlg-9-done", deskHandoffClientID, deskHandoffResultTag+" the canary check finished")
+	save("inp-steer", "tui-1", "also tell me who owns it")
+	save("wake-abc", "", "an automated wake")
+	s := &deskDaemon{opts: deskDaemonOptions{Disposable: true}}
+	s.disposable.reply = "the check passed, and the infra team owns it"
+	now := time.Date(2026, 12, 19, 21, 0, 0, 0, time.UTC)
+	s.noteExchangeLocked([]string{"handoff-dlg-9-done", "inp-steer"}, now)
+	c := s.disposable.carry
+	if len(c.Exchanges) != 1 || c.Exchanges[0].Operator != "also tell me who owns it" || c.Automated == nil ||
+		!strings.Contains(c.Automated.Text, "the canary check finished") {
+		t.Fatalf("mixed turn carry = %+v", c)
+	}
+	// The reply answered both, so neither side is left looking unanswered.
+	if c.Exchanges[0].Desk != s.disposable.carry.Automated.Desk || c.Exchanges[0].Desk == "" {
+		t.Fatalf("mixed turn replies = %q and %q", c.Exchanges[0].Desk, c.Automated.Desk)
+	}
+	// A wake id is automated whatever client it names, and it replaces the
+	// slot rather than joining the exchanges.
+	s.disposable.reply = "noted"
+	s.noteExchangeLocked([]string{"wake-abc"}, now.Add(time.Minute))
+	if c = s.disposable.carry; len(c.Exchanges) != 1 || c.Automated.Text != "an automated wake" {
+		t.Fatalf("carry after a wake = %+v", c)
+	}
+}
+
+func TestDeskCarryLoadRepairsAResultFiledAsConversation(t *testing.T) {
+	newFakeDeskDaemonEnv(t)
+	if err := os.MkdirAll(deskDaemonDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC)
+	legacy := deskCarry{Exchanges: []deskExchange{
+		{At: at, Operator: "who owns the canary", Desk: "the infra team"},
+		{At: at.Add(time.Minute), Operator: deskHandoffResultTag + "\nresult one", Desk: "done"},
+		{At: at.Add(2 * time.Minute), Operator: deskHandoffResultTag + "\nresult two", Desk: "done too"},
+	}}
+	if err := saveDeskCarry(legacy); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadDeskCarry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Exchanges) != 1 || c.Exchanges[0].Operator != "who owns the canary" || c.Automated == nil ||
+		!strings.Contains(c.Automated.Text, "result two") {
+		t.Fatalf("repaired carry = %+v, want the exchange kept and only the latest result moved", c)
+	}
+}
+
+func TestDeskCarryWordingWhenOnlyAResultIsCarried(t *testing.T) {
+	at := time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC)
+	c := deskCarry{Automated: &deskAutomatedCarry{At: at, Text: deskHandoffResultTag + " the canary check finished", Desk: "it passed"}}
+	for name, got := range map[string]string{"session": formatDeskCarry(c), "lane": formatDeskLaneCarry(c)} {
+		if !strings.Contains(got, "No operator exchange is carried") || !strings.Contains(got, "[automated ") ||
+			strings.Contains(got, "\n[operator ") {
+			t.Fatalf("%s carry mislabels a lone result:\n%s", name, got)
+		}
+	}
+	if formatDeskCarry(deskCarry{}) != "" {
+		t.Fatal("an empty carry rendered something")
+	}
+	// A clean context forgets the result along with the exchanges.
+	newFakeDeskDaemonEnv(t)
+	if err := os.MkdirAll(deskDaemonDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := &deskDaemon{opts: deskDaemonOptions{Disposable: true}}
+	s.disposable.carry = c
+	s.forgetCarryLocked()
+	if s.disposable.carry.Automated != nil || len(s.disposable.carry.Exchanges) != 0 {
+		t.Fatalf("forget left %+v", s.disposable.carry)
+	}
+}
