@@ -550,7 +550,7 @@ func makeUnprompted(t *testing.T, f rpcMaintenanceFixture, shape string) {
 		t.Fatal(err)
 	}
 	maintenanceWrite(t, filepath.Join(rpcDir(id), "events.jsonl"),
-		`{"type":"extension_ui_request","id":"d1"}`+"\n"+`{"type":"response","id":"r1","command":"get_state","success":true,"data":{"isStreaming":false,"isCompacting":false,"pendingMessageCount":0,"messageCount":0}}`+"\n")
+		`{"type":"extension_ui_request","id":"d1","method":"setStatus","statusKey":"lsp"}`+"\n"+`{"type":"response","id":"r1","command":"get_state","success":true,"data":{"isStreaming":false,"isCompacting":false,"pendingMessageCount":0,"messageCount":0}}`+"\n")
 	maintenanceStatus(t, id, func(st *rpcStatus) {
 		st.Phase, st.PID, st.ChildPID = "starting", cleanupDeadPID(t), cleanupDeadPID(t)
 		st.Seq, st.Generation = 1, "generation-1"
@@ -868,6 +868,7 @@ func TestRPCAdviceWithholdsCleanupTheCommandRefusesLocally(t *testing.T) {
 	}
 	t.Run("live worker with a saved error", func(t *testing.T) {
 		f := maintenanceFixture(t)
+		answerControlSocket(t, f.task.ID)
 		maintenanceStatus(t, f.task.ID, func(st *rpcStatus) {
 			st.Phase, st.PID, st.ChildPID, st.Error = "blocked", os.Getpid(), os.Getpid(), rpcStrandedSteering
 		})
@@ -1048,6 +1049,80 @@ func TestRPCAdviceWithholdsImpossibleStopAndHiddenRefusals(t *testing.T) {
 		}
 		if msg, err := resolve(f.cfg, newHerdr(), f.task.ID, false); err == nil {
 			t.Fatalf("resolve called it finished: %q", msg)
+		}
+	})
+}
+
+// A guarded tool call's ask status and a working phase are both work that
+// happened, whatever the receipts say.
+func TestRPCNoConversationProofRejectsWorkInTheLogAndPhase(t *testing.T) {
+	for _, tc := range []string{"ask status", "dialog", "working phase", "blocked phase"} {
+		t.Run(tc, func(t *testing.T) {
+			f := maintenanceFixture(t)
+			id := f.task.ID
+			makeUnprompted(t, f, "phantom file")
+			events := filepath.Join(rpcDir(id), "events.jsonl")
+			switch tc {
+			case "ask status":
+				maintenanceWrite(t, events, `{"type":"extension_ui_request","method":"setStatus","statusKey":"quartermaster.ask","statusText":"rm -rf x"}`+"\n")
+			case "dialog":
+				maintenanceWrite(t, events, `{"type":"extension_ui_request","method":"confirm","title":"Allow it?"}`+"\n")
+			case "working phase":
+				maintenanceStatus(t, id, func(st *rpcStatus) { st.Phase = "working" })
+			case "blocked phase":
+				maintenanceStatus(t, id, func(st *rpcStatus) { st.Phase = "blocked" })
+			}
+			if _, err := rpcMaintenanceOne(f.cfg, "cleanup", id, "TJ", true, 0); err == nil {
+				t.Fatal("cleanup removed it over evidence of work")
+			}
+			if _, err := os.Stat(f.worker.Cwd); err != nil {
+				t.Fatal("checkout removed", err)
+			}
+		})
+	}
+}
+
+// Ordinary cleanup has to survive a branch that shares its name with a tag,
+// and it has to refuse an initialized submodule in the preview rather than
+// after writing the intent that fences resume.
+func TestRPCCleanupAmbiguousBranchNameAndSubmodule(t *testing.T) {
+	t.Run("branch and tag share a name", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		maintenanceGit(t, f.cfg.Repo, "tag", f.worker.Branch)
+		if _, err := rpcMaintenanceOne(f.cfg, "cleanup", f.task.ID, "TJ", true, 0); err != nil {
+			t.Fatal("ambiguous branch name broke cleanup:", err)
+		}
+		if _, err := os.Stat(f.worker.Cwd); !os.IsNotExist(err) {
+			t.Fatal("checkout retained", err)
+		}
+	})
+	t.Run("initialized submodule stays, without an intent", func(t *testing.T) {
+		f := maintenanceFixture(t)
+		sub := filepath.Join(filepath.Dir(f.cfg.Repo), "sub")
+		if err := os.MkdirAll(sub, 0700); err != nil {
+			t.Fatal(err)
+		}
+		maintenanceGit(t, sub, "init", "-b", "main")
+		maintenanceGit(t, sub, "config", "user.email", "fixture@example.invalid")
+		maintenanceGit(t, sub, "config", "user.name", "Fixture")
+		maintenanceGit(t, sub, "config", "commit.gpgsign", "false")
+		maintenanceWrite(t, filepath.Join(sub, "f"), "x\n")
+		maintenanceGit(t, sub, "add", "f")
+		maintenanceGit(t, sub, "commit", "-m", "sub")
+		maintenanceGit(t, f.worker.Cwd, "-c", "protocol.file.allow=always", "submodule", "add", sub, "s")
+		maintenanceGit(t, f.worker.Cwd, "commit", "-m", "add submodule")
+		head := maintenanceGit(t, f.worker.Cwd, "rev-parse", "HEAD")
+		maintenanceGit(t, f.cfg.Repo, "update-ref", "refs/remotes/origin/main", head)
+		advice, removable := rpcCleanupAdvice(f.cfg, f.task, mustReservation(t, f.task.ID))
+		if removable || !strings.Contains(advice, "initialized submodule") {
+			t.Fatalf("advice: %q", advice)
+		}
+		if _, err := rpcMaintenanceOne(f.cfg, "cleanup", f.task.ID, "TJ", true, 0); err == nil ||
+			!strings.Contains(err.Error(), "initialized submodule") {
+			t.Fatalf("cleanup: %v", err)
+		}
+		if _, err := os.Stat(rpcCleanupPath(f.task.ID)); !os.IsNotExist(err) {
+			t.Fatal("an intent checkpoint fences resume for a checkout that was never removable")
 		}
 	})
 }

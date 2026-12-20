@@ -197,6 +197,14 @@ func rpcNoConversation(id string, w rpcWorker, st rpcStatus) bool {
 	if !st.RunEnded.IsZero() || st.RotatedFrom != "" || st.Current != "" || st.Activity != "" {
 		return false
 	}
+	// The supervisor persists "working" when it admits a request and
+	// "blocked" for a dialog or a stranded steer, so either phase beside
+	// empty receipts is evidence that doesn't agree with itself.
+	switch st.Phase {
+	case "starting", "idle", "stopped", "parked":
+	default:
+		return false
+	}
 	return rpcUnpromptedFirstStart(id, w, st) && rpcEventsOnlyStartup(id)
 }
 
@@ -219,7 +227,20 @@ func rpcEventsOnlyStartup(id string) bool {
 			return nil
 		}
 		switch rec.Type {
-		case "extension_ui_request", "extension_error", "session_start":
+		case "extension_error", "session_start":
+		case "extension_ui_request":
+			// Extensions paint status and widgets at startup, and they also
+			// ask questions mid-turn. A dialog, and the quartermaster.ask
+			// status a guarded tool call sets, are evidence of work.
+			switch rec.Method {
+			case "setWidget", "setTitle", "notify":
+			case "setStatus":
+				if rec.StatusKey == "quartermaster.ask" {
+					startup = false
+				}
+			default:
+				startup = false
+			}
 		case "response":
 			// get_state is the only command startup sends, and its payload
 			// has to agree that nothing is happening: a streaming, compacting
@@ -901,13 +922,21 @@ func rpcCleanupCheckout(cfg Config, b Task, w rpcWorker, env rpcCleanupEnv) (rpc
 	// because they are exactly how a local edit stops showing up. The
 	// guidance has to know that before it names the command, so the check
 	// lives here rather than with the cleanliness walk.
-	flags, err := env.git(w.Cwd, "--no-optional-locks", "ls-files", "-v", "-z")
+	flags, err := env.git(w.Cwd, "--no-optional-locks", "ls-files", "-v", "-s", "-z")
 	if err != nil {
 		return c, err
 	}
 	for _, file := range strings.Split(flags, "\x00") {
 		if len(file) > 0 && (file[0] == 'S' || file[0] >= 'a' && file[0] <= 'z') {
 			return c, errors.New("hidden git index flags (skip-worktree or assume-unchanged) can hide local edits; the checkout stays")
+		}
+		// An initialized submodule makes git's non-force removal refuse at
+		// the very end, after the intent checkpoint is written. Naming it
+		// here keeps the preview honest and resume unfenced.
+		if meta, path, ok := strings.Cut(file, "\t"); ok && strings.Contains(meta, " 160000 ") {
+			if _, err := os.Lstat(filepath.Join(w.Cwd, path, ".git")); err == nil {
+				return c, fmt.Errorf("the checkout has an initialized submodule at %s, which git won't remove without force; the checkout stays", path)
+			}
 		}
 	}
 	if c.saved.Head != "" && c.saved.Head != head {
@@ -1005,8 +1034,11 @@ func rpcRemoveWorktree(cfg Config, b Task, w rpcWorker, apply bool, env rpcClean
 	if err != nil || selected != head {
 		return r, errors.New("worktree head changed during cleanup")
 	}
-	selected, err = git(w.Cwd, "symbolic-ref", "--short", "HEAD")
-	if err != nil || selected != branch {
+	// The full ref, the same form the preview read: --short turns a branch
+	// that shares its name with a tag into heads/<name>, which would fail
+	// this check after the intent checkpoint was already written.
+	selected, err = git(w.Cwd, "rev-parse", "--symbolic-full-name", "HEAD")
+	if err != nil || selected != "refs/heads/"+branch {
 		return r, errors.New("worktree branch changed during cleanup")
 	}
 	if _, err = env.git(repo, "worktree", "remove", "--", w.Cwd); err != nil {
