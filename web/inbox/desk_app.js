@@ -69,6 +69,28 @@
   const composing = (e) => e.isComposing || e.keyCode === 229;
   const act = (label, key, onclick, cls = '') => h('button', { type: 'button', class: `ghost${cls ? ` ${cls}` : ''}`, onclick }, label, key ? ' ' : null, key ? kbd(key) : null);
   const narrow = (px) => !!window.matchMedia?.(`(max-width: ${px}px)`).matches;
+
+  // Fit the page to the visual viewport. iOS Safari's keyboard (and its URL
+  // bar) shrink only that viewport while the layout viewport keeps its full
+  // height and scrolls to the focused field, so a 100dvh page ends up half
+  // behind the browser chrome. Publishing the visible height and offset
+  // lets desk.css size the grid to what the operator can actually see, and
+  // a large shortfall means the keyboard is up, so the tab bar yields its
+  // height to the transcript. Pinch zoom is left alone: the operator asked
+  // for that view, and reflowing under it would fight them.
+  const vv = window.visualViewport;
+  const syncViewport = () => {
+    if (!vv || (vv.scale && Math.abs(vv.scale - 1) > .01)) return;
+    const root = document.documentElement;
+    root.style.setProperty('--app-height', `${Math.round(vv.height)}px`);
+    root.style.setProperty('--app-top', `${Math.round(vv.offsetTop || 0)}px`);
+    document.body.dataset.keyboard = window.innerHeight - vv.height > 120 ? 'open' : 'closed';
+  };
+  vv?.addEventListener?.('resize', syncViewport);
+  vv?.addEventListener?.('scroll', syncViewport);
+  window.addEventListener?.('resize', syncViewport);
+  window.addEventListener?.('orientationchange', syncViewport);
+  syncViewport();
   const firstLine = (v) => text(v).split('\n').map((l) => l.trim()).find(Boolean) || '';
   const when = (iso) => { const t = Date.parse(iso); return t > 946684800000 ? t : 0; };
   const stamp = (ms) => (ms ? new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');

@@ -477,10 +477,28 @@
 
   // ---- input ----
 
-  const autosize = () => { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 200)}px`; };
+  // A hidden textarea measures zero: on a phone the chat pane starts as
+  // display:none behind the Queue tab, so sizing at load used to pin the
+  // composer to 0px and leave a clipped sliver until the first keystroke.
+  // Measure only what is on screen, and measure again whenever the pane
+  // appears or changes width (tab switch, rotation, keyboard).
+  const autosize = () => {
+    if (!input.getClientRects?.().length) { input.style.height = ''; return; }
+    input.style.height = 'auto';
+    if (input.scrollHeight > 0) input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
+  };
+  if (typeof window.ResizeObserver === 'function') {
+    let paneW = -1;
+    new window.ResizeObserver((entries) => {
+      const w = Math.round(entries[0]?.contentRect?.width || 0);
+      if (w !== paneW) { paneW = w; if (w > 0) autosize(); }
+    }).observe(root);
+  }
+  window.addEventListener?.('resize', autosize);
+  window.addEventListener?.('orientationchange', autosize);
   input.value = storage.get(DRAFT_KEY) || '';
   input.addEventListener('input', () => { storage.set(DRAFT_KEY, input.value); autosize(); renderStatus(); });
-  input.addEventListener('focus', () => hooks.zone?.('chat'));
+  input.addEventListener('focus', () => { autosize(); hooks.zone?.('chat'); });
   input.addEventListener('keydown', (e) => {
     // Safari reports the Enter that commits an IME composition as keyCode 229.
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); void send(e.altKey); return; }
