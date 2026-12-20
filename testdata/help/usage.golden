@@ -62,7 +62,8 @@ Usage:
   quartermaster rpc cancel|stop|resume <task>          abort queued work; stop (legacy may kill); restore session
   quartermaster rpc stop-graceful <task>              guarded idle-only EOF shutdown; bounded wait, never kill
   quartermaster rpc retain <task> [--max-bytes N] [--yes] preview/apply offline event-log retention
-  quartermaster rpc cleanup <task> [--yes]            preview/remove a closed, stopped, clean merged native worktree
+  quartermaster rpc cleanup <task>|--all [--yes]      preview/remove closed, clean, merged native worktrees
+                                                       (--json for --all; every one gets its proof or its reason)
   quartermaster rpc prepare <task> <exact-pane>        reserve an idle local pi TUI worker for migration
   quartermaster rpc adopt <task>                      verify old owner exited; start same session parked
   quartermaster rpc handoff-prepare <task> <pane> <json> checkpoint non-pi worker and durable fresh-session context

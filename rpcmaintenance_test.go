@@ -109,7 +109,7 @@ func maintenanceFixture(t *testing.T) rpcMaintenanceFixture {
 	maintenanceWrite(t, rpcParkPath(w.Task), "parked evidence")
 	maintenanceWrite(t, filepath.Join(stateDir(), "inbox", "archive", "receipt.md"), "archived inbox evidence")
 	cfg := Config{Repo: repo, BaseBranch: "main", RPCRetention: RPCRetentionConfig{EventBytes: 2048}}
-	return rpcMaintenanceFixture{cfg, Task{ID: w.Task, Status: StatusClosed}, w, rpcCleanupEnv{git: gitRun, merged: rpcCleanupMerged}, session}
+	return rpcMaintenanceFixture{cfg, Task{ID: w.Task, Status: StatusClosed}, w, rpcCleanupEnv{git: gitRun, merged: func(repo, head, base string) (string, error) { return rpcCleanupMerged(repo, head, base, true) }}, session}
 }
 
 func TestRPCRetentionPreservesEvidenceAndReportsGaps(t *testing.T) {
@@ -195,7 +195,7 @@ func TestRPCRetentionPreservesEvidenceAndReportsGaps(t *testing.T) {
 }
 
 func TestRPCMaintenanceRefusesUnsafeOwners(t *testing.T) {
-	for _, tc := range []string{"lease", "live-pid", "working", "failed", "status-error", "adopted", "handoff", "incomplete-fork", "fork-session-mismatch", "worktree-free", "foreign-path", "missing-session", "wrong-session", "intent", "steer-intent", "malformed-receipt", "incomplete-receipt", "symlink", "hardlink"} {
+	for _, tc := range []string{"lease", "live-pid", "working", "failed", "stopping", "graceful-stop-unconfirmed", "status-error", "adopted", "handoff", "incomplete-fork", "fork-session-mismatch", "worktree-free", "foreign-path", "missing-session", "wrong-session", "intent", "steer-intent", "malformed-receipt", "incomplete-receipt", "symlink", "hardlink"} {
 		t.Run(tc, func(t *testing.T) {
 			f := maintenanceFixture(t)
 			id := f.task.ID
@@ -216,8 +216,17 @@ func TestRPCMaintenanceRefusesUnsafeOwners(t *testing.T) {
 			case "live-pid":
 				st.PID = os.Getpid()
 				_ = writeTestJSON(sp, st)
-			case "working", "failed":
+			case "working":
+				// Still working means a pi process exists. A saved phase of
+				// working with nobody left alive is the disconnected case,
+				// which cleanup accepts on purpose.
+				st.Phase, st.ChildPID = tc, os.Getpid()
+				_ = writeTestJSON(sp, st)
+			case "failed", "stopping":
 				st.Phase = tc
+				_ = writeTestJSON(sp, st)
+			case "graceful-stop-unconfirmed":
+				st.Phase, st.GracefulStopRequested = "idle", true
 				_ = writeTestJSON(sp, st)
 			case "status-error":
 				st.Error = rpcStrandedSteering
@@ -369,7 +378,7 @@ func TestRPCCleanupAndInterruptedCompletion(t *testing.T) {
 }
 
 func TestRPCCleanupRefusesUnsafeWorktrees(t *testing.T) {
-	for _, tc := range []string{"active", "dirty", "untracked", "ignored", "hidden-index", "unmerged", "branch-changed", "locked", "dangling-checkpoint", "interrupted-dirty"} {
+	for _, tc := range []string{"active", "dirty", "untracked", "ignored", "hidden-index", "unmerged", "detached-head", "locked", "dangling-checkpoint", "interrupted-dirty"} {
 		t.Run(tc, func(t *testing.T) {
 			f := maintenanceFixture(t)
 			switch tc {
@@ -388,8 +397,8 @@ func TestRPCCleanupRefusesUnsafeWorktrees(t *testing.T) {
 			case "unmerged":
 				maintenanceWrite(t, filepath.Join(f.worker.Cwd, "file"), "new commit")
 				maintenanceGit(t, f.worker.Cwd, "commit", "-am", "unmerged")
-			case "branch-changed":
-				maintenanceGit(t, f.worker.Cwd, "switch", "-c", "another")
+			case "detached-head":
+				maintenanceGit(t, f.worker.Cwd, "checkout", "--detach")
 			case "locked":
 				maintenanceGit(t, f.cfg.Repo, "worktree", "lock", f.worker.Cwd)
 			case "dangling-checkpoint":
@@ -499,22 +508,94 @@ func TestRPCCleanupSquashRequiresExactHead(t *testing.T) {
 	maintenanceGit(t, f.cfg.Repo, "commit", "-m", "squash")
 	merged := maintenanceGit(t, f.cfg.Repo, "rev-parse", "HEAD")
 	gh := filepath.Join(strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0], "gh")
-	setPR := func(head string) {
-		maintenanceWrite(t, gh, "#!/bin/sh\nprintf '%s\\n' '[{\"headRefOid\":\""+head+"\",\"mergeCommit\":{\"oid\":\""+merged+"\"}}]'\n")
+	// The stub answers the commits/<sha>/pulls shape and logs its argv, so
+	// the test can prove the branch name never reaches GitHub: the worker
+	// pushed this head as "neutral-name", not as its local branch.
+	setPR := func(prHead, merge string, merged bool) {
+		at := "null"
+		if merged {
+			at = `"2026-12-19T22:19:42Z"`
+		}
+		body := `[{"number":7,"state":"closed","merged_at":` + at + `,"merge_commit_sha":"` + merge + `","head":{"sha":"` + prHead + `","ref":"neutral-name"},"base":{"ref":"main"}}]`
+		maintenanceWrite(t, gh, "#!/bin/sh\necho \"$*\" >> \"$(dirname $0)/gh.log\"\nprintf '%s\\n' '"+body+"'\n")
 	}
-	setPR(strings.Repeat("f", 40))
-	if err := rpcCleanupMerged(f.cfg.Repo, f.worker.Branch, head, "main"); err == nil {
-		t.Fatal("accepted merged branch at a different head")
+	setPR(strings.Repeat("f", 40), merged, true)
+	if _, err := rpcCleanupMerged(f.cfg.Repo, head, "main", true); err == nil {
+		t.Fatal("accepted a merged pull request at a different head")
 	}
-	setPR(head)
-	if err := rpcCleanupMerged(f.cfg.Repo, f.worker.Branch, head, "main"); err != nil {
+	setPR(head, merged, false)
+	if _, err := rpcCleanupMerged(f.cfg.Repo, head, "main", true); err == nil || !strings.Contains(err.Error(), "hasn't merged") {
+		t.Fatal("accepted an unmerged pull request", err)
+	}
+	setPR(head, head, true) // merge commit nowhere near the base
+	if _, err := rpcCleanupMerged(f.cfg.Repo, head, "main", true); err == nil || !strings.Contains(err.Error(), "fetch the repository") {
+		t.Fatal("accepted a merge commit outside the base", err)
+	}
+	setPR(head, merged, true)
+	proof, err := rpcCleanupMerged(f.cfg.Repo, head, "main", true)
+	if err != nil {
 		t.Fatal("exact squash merge not recognized", err)
 	}
-	// New commits on a previously merged branch must still be preserved.
+	if !strings.Contains(proof, "PR #7 merged at this exact head (pushed as neutral-name)") || !strings.Contains(proof, "is in main") {
+		t.Fatalf("proof doesn't explain itself: %q", proof)
+	}
+	log := maintenanceRead(t, filepath.Join(filepath.Dir(gh), "gh.log"))
+	if !strings.Contains(log, "api repos/{owner}/{repo}/commits/"+head+"/pulls") || strings.Contains(log, f.worker.Branch) {
+		t.Fatalf("lookup didn't go by exact head alone:\n%s", log)
+	}
+	// A head GitHub has never seen is unpushed work, said plainly rather
+	// than surfaced as an HTTP error.
+	maintenanceWrite(t, gh, "#!/bin/sh\necho \"gh: No commit found for SHA: x (HTTP 422)\" >&2\nexit 1\n")
+	if _, err := rpcCleanupMerged(f.cfg.Repo, head, "main", true); err == nil || !strings.Contains(err.Error(), "unpushed") {
+		t.Fatal("unpushed head not named as such", err)
+	}
+	// Other lookup failures fail closed.
+	maintenanceWrite(t, gh, "#!/bin/sh\necho \"gh: API rate limit exceeded\" >&2\nexit 1\n")
+	if _, err := rpcCleanupMerged(f.cfg.Repo, head, "main", true); err == nil || !strings.Contains(err.Error(), "couldn't ask GitHub") {
+		t.Fatal("lookup failure didn't fail closed", err)
+	}
+	setPR(head, merged, true)
+	// The whole command removes it: closed, stopped, clean, squash-merged
+	// under another name. The branch and the session stay.
+	report, err := rpcMaintenanceOne(f.cfg, "cleanup", f.task.ID, "TJ", true, 0)
+	if err != nil || !report.Applied || report.Proof == "" {
+		t.Fatalf("cleanup of a squash-merged worktree: %+v, %v", report, err)
+	}
+	if _, err := os.Stat(f.worker.Cwd); !os.IsNotExist(err) {
+		t.Fatal("checkout retained", err)
+	}
+	maintenanceGit(t, f.cfg.Repo, "rev-parse", f.worker.Branch)
+}
+
+func TestRPCCleanupPostMergeWorkAndOriginBase(t *testing.T) {
+	f := maintenanceFixture(t)
+	maintenanceWrite(t, filepath.Join(f.worker.Cwd, "file"), "squashed change")
+	maintenanceGit(t, f.worker.Cwd, "commit", "-am", "feature")
+	head := maintenanceGit(t, f.worker.Cwd, "rev-parse", "HEAD")
+	maintenanceGit(t, f.cfg.Repo, "merge", "--squash", f.worker.Branch)
+	maintenanceGit(t, f.cfg.Repo, "commit", "-m", "squash")
+	merged := maintenanceGit(t, f.cfg.Repo, "rev-parse", "HEAD")
+	gh := filepath.Join(strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0], "gh")
+	body := `[{"number":7,"state":"closed","merged_at":"2026-12-19T22:19:42Z","merge_commit_sha":"` + merged + `","head":{"sha":"` + head + `","ref":"neutral-name"}}]`
+	maintenanceWrite(t, gh, "#!/bin/sh\nprintf '%s\\n' '"+body+"'\n")
+	// New commits on a previously merged branch must still be preserved:
+	// the pull request contains the old head, not this one.
 	maintenanceWrite(t, filepath.Join(f.worker.Cwd, "file"), "later work")
 	maintenanceGit(t, f.worker.Cwd, "commit", "-am", "later work")
 	if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil {
 		t.Fatal("deleted post-merge work")
+	}
+	if _, err := os.Stat(f.worker.Cwd); err != nil {
+		t.Fatal("checkout removed", err)
+	}
+	// A fetch moves origin/main and not the local branch, so a head that
+	// only origin has still counts -- and needs no GitHub call at all.
+	later := maintenanceGit(t, f.worker.Cwd, "rev-parse", "HEAD")
+	maintenanceGit(t, f.cfg.Repo, "update-ref", "refs/remotes/origin/main", later)
+	maintenanceWrite(t, gh, "#!/bin/sh\nexit 91\n")
+	proof, err := rpcCleanupMerged(f.cfg.Repo, later, "main", true)
+	if err != nil || !strings.Contains(proof, "is in origin/main") {
+		t.Fatalf("origin base not accepted: %q, %v", proof, err)
 	}
 }
 
@@ -546,9 +627,9 @@ func TestRPCMaintenanceRevalidationAndPublicationFailure(t *testing.T) {
 	t.Run("ignored-during-merge-lookup", func(t *testing.T) {
 		f := maintenanceFixture(t)
 		maintenanceWrite(t, filepath.Join(f.cfg.Repo, ".git", "info", "exclude"), "ignored\n")
-		f.env.merged = func(_, _, _, _ string) error {
+		f.env.merged = func(_, _, _ string) (string, error) {
 			maintenanceWrite(t, filepath.Join(f.worker.Cwd, "ignored"), "precious new file")
-			return nil
+			return "head is in main", nil
 		}
 		if _, err := rpcRemoveWorktree(f.cfg, f.task, f.worker, true, f.env); err == nil || !strings.Contains(err.Error(), "changed during cleanup") {
 			t.Fatal("late ignored file lost", err)
