@@ -1843,7 +1843,7 @@ func (v VerifierConfig) claudeVerifierCommand() []string {
 		for _, raw := range v.AllowCommands {
 			if p, err := parseAllowCommand(raw); err == nil {
 				allowedCLIs[p.exe] = true
-				allowed = append(allowed, "Bash("+p.raw+":*)")
+				allowed = append(allowed, claudeBashRules(p.raw)...)
 			}
 		}
 		if v.AllowHTTP {
@@ -1919,7 +1919,7 @@ func (v VerifierConfig) claudeVerifierCommand() []string {
 	}
 	for _, raw := range v.DenyCommands {
 		if !strings.HasPrefix(strings.TrimSpace(raw), "regex:") {
-			disallowed = append(disallowed, "Bash("+strings.TrimSpace(raw)+":*)")
+			disallowed = append(disallowed, claudeBashRules(raw)...)
 		}
 	}
 	for _, raw := range v.DenyMCP {
@@ -1943,6 +1943,23 @@ func (v VerifierConfig) claudeVerifierCommand() []string {
 		args = append(args, "--mcp-config", expandHome(strings.TrimSpace(v.MCPConfig)))
 	}
 	return args
+}
+
+// claudeBashRules formats a command pattern for Claude Code's --allowedTools /
+// --disallowedTools Bash(...) syntax. Claude rejects rules that mix '*' with
+// trailing ':*' prefix syntax, so patterns containing '*' use glob form.
+func claudeBashRules(raw string) []string {
+	cmd := strings.TrimSpace(raw)
+	if cmd == "" {
+		return nil
+	}
+	if !strings.Contains(cmd, "*") {
+		return []string{"Bash(" + cmd + ":*)"}
+	}
+	if strings.HasSuffix(cmd, "*") {
+		return []string{"Bash(" + cmd + ")"}
+	}
+	return []string{"Bash(" + cmd + ")", "Bash(" + cmd + " *)"}
 }
 
 func dedupStrings(in []string) []string {
