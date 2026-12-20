@@ -198,7 +198,7 @@ func TestVerifierFallbackConfigRunsLiveReadOnly(t *testing.T) {
 		"--permission-mode dontAsk", "--strict-mcp-config", "--setting-sources",
 		"Bash(kubectl config get-contexts:*)",
 		"Bash(kubectl --context arn:aws:eks:us-east-2:123456789012:cluster/example get:*)",
-		"Bash(aws --profile viewer * describe-*:*)",
+		"Bash(aws --profile viewer * describe-*)",
 		"Bash(linear issue view:*)",
 		// Built-in denies are kept.
 		"Bash(kubectl delete:*)", "Bash(kubectl exec:*)", "Bash(kubectl *secret*)",
@@ -211,6 +211,7 @@ func TestVerifierFallbackConfigRunsLiveReadOnly(t *testing.T) {
 			t.Errorf("claude fallback argv missing %q", want)
 		}
 	}
+	assertNoMixedClaudeBashRules(t, argv)
 	// The primary is unchanged by its fallback's table.
 	if chain[0].isLiveReadOnly() || len(chain[0].AllowCommands) != 0 {
 		t.Fatalf("primary picked up the fallback's settings: %+v", chain[0])

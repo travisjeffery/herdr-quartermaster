@@ -2687,6 +2687,78 @@ func TestVerifierClaudeLiveReadOnlyCommand(t *testing.T) {
 			t.Errorf("defaultVerifierCommand must not allow mutable %q", forbidden)
 		}
 	}
+	assertNoMixedClaudeBashRules(t, argv)
+}
+
+func assertNoMixedClaudeBashRules(t *testing.T, argv []string) {
+	t.Helper()
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] != "--allowedTools" && argv[i] != "--disallowedTools" {
+			continue
+		}
+		for _, rule := range strings.Split(argv[i+1], ",") {
+			if strings.HasPrefix(rule, "Bash(") && strings.HasSuffix(rule, ":*)") {
+				inner := strings.TrimSuffix(strings.TrimPrefix(rule, "Bash("), ":*)")
+				if strings.Contains(inner, "*") {
+					t.Errorf("%s rule %q mixes '*' with ':*'", argv[i], rule)
+				}
+			}
+		}
+	}
+}
+
+func TestVerifierClaudeWildcardBashRules(t *testing.T) {
+	t.Parallel()
+	cfg := VerifierConfig{
+		Backend: "claude",
+		Mode:    "live-readonly",
+		AllowCommands: []string{
+			"aws --profile viewer * describe-*",
+			"cf --profile personal * get",
+			"kubectl logs",
+		},
+		DenyCommands: []string{
+			"aws * delete-*",
+			"kubectl * delete",
+			"helm uninstall",
+		},
+	}
+	argv, err := cfg.command()
+	if err != nil {
+		t.Fatalf("claude command failed: %v", err)
+	}
+	assertNoMixedClaudeBashRules(t, argv)
+
+	var allowed, disallowed string
+	for i := 0; i+1 < len(argv); i++ {
+		switch argv[i] {
+		case "--allowedTools":
+			allowed = argv[i+1]
+		case "--disallowedTools":
+			disallowed = argv[i+1]
+		}
+	}
+
+	for _, want := range []string{
+		"Bash(aws --profile viewer * describe-*)",
+		"Bash(cf --profile personal * get)",
+		"Bash(cf --profile personal * get *)",
+		"Bash(kubectl logs:*)",
+	} {
+		if !slices.Contains(strings.Split(allowed, ","), want) {
+			t.Errorf("--allowedTools missing %q in %q", want, allowed)
+		}
+	}
+	for _, want := range []string{
+		"Bash(aws * delete-*)",
+		"Bash(kubectl * delete)",
+		"Bash(kubectl * delete *)",
+		"Bash(helm uninstall:*)",
+	} {
+		if !slices.Contains(strings.Split(disallowed, ","), want) {
+			t.Errorf("--disallowedTools missing %q in %q", want, disallowed)
+		}
+	}
 }
 
 func TestRunAgyVerifierArgvAndEnv(t *testing.T) {
