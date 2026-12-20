@@ -683,37 +683,69 @@ short absolute `QUARTERMASTER_STATE_DIR` for deep scratch directories.
 
 ## Fresh context
 
-With `[workers] fresh_context` on (the default), the supervisor keeps a
-worker's session near `context_budget_tokens` (default 200000). After a turn
-settles it reads the session's context size from pi
-(`get_session_stats`). Past the budget, it asks pi to compact, with
-instructions that turn the summary into a progress note: what is done and how
-it was verified, the exact next step, decisions, checks still to run and open
-questions, pointing at the task, branch, commits and PR rather than restating
-them. The worker keeps the same session, worktree and branch.
+With `[workers] fresh_context` on (the default), a worker past
+`context_budget_tokens` (default 200000) gets the same
+[shift handoff](shift-handoff.md) a headless Claude worker gets, from the
+same builder. It doesn't get a compaction summary written by the model
+that's out of room. Compaction stays where it belongs: the coordinator and
+the desk, whose durable state really does hold everything they need.
 
-It compacts only at a safe point, because pi's `compact` aborts a running
-turn first. The worker must be settled (phase `idle`, so no tool call is
-running), with no prompt admitted since the turn settled, no steer queued or
-in flight, no question or dialog open (not `blocked`), not parked or
-stopping, and its task not `needs_me`. Compactions are at least 10 minutes
-apart, and once one leaves more than half the budget, the next waits until
-the context reaches twice what it left.
+The rotation is lazy, exactly as the Claude one is. Nothing happens when a
+turn settles past the budget, because briefing a fresh session then would
+start a turn nobody asked for. Instead, the next prompt admitted at rest
+doesn't go to the old session. The supervisor reads the context size from
+pi (`get_session_stats`), builds the handoff from durable state — git
+state, pull request, review findings, milestones, acceptance, recent
+notes, and the old session's last report as its progress note — asks pi
+for a new session in the same child, and that prompt becomes the fresh
+session's first: the task's brief, the handoff, and then the message
+itself. The worktree, branch and uncommitted work aren't touched, and the
+receipt still hashes the sender's own text, so a retry reconciles against
+what was asked.
 
-While it compacts, `status` shows `compacting: true` and phase `working`.
-pi rejects prompts mid-compaction, so the supervisor refuses them first,
-before writing a receipt. A message then reads as not sent, and the same
-request can be sent again. The task gets a note with the token counts:
-`CONTEXT: compacted the pi-rpc worker session at N tokens (budget B) to about
-M ...`, or the error if it failed. The [headless
-coordinator](pi-headless.md) sees a compacting worker as not idle, as it
-would a running turn.
+It rotates only at a safe point. The turn must have settled (phase
+`idle`, so no tool call is running), with no steer queued or in flight, no
+question or dialog open (not `blocked`), not parked or stopping, and the
+task not `needs_me`, where a question is waiting on an answer. pi itself
+has to agree, through `get_state`, that the session is settled with an
+empty queue, because a follow-up pi queued behind a turn is pi's to know
+about. A steer never rotates: it goes into a running turn, which is
+exactly the unsafe point. A prompt that queues behind a running turn
+doesn't either, so a session can stay large until the first prompt that
+finds it at rest.
+
+The guard extension cancels every session switch in a native worker,
+because the supervisor owns the session and its lease. A rotation is the
+supervisor asking, so it arms one switch — a new session only, for the
+session the worker is really on, at rest, for a minute — over the
+token-authenticated control socket, right before it asks pi to switch.
+The attempt spends the arm either way, so it never becomes a standing
+permission, and forks stay cancelled.
+
+Each rotation writes `<state>/handoffs/<task>.json` (0600) and notes
+`HANDOFF: shift #N (pi) | ...` on the task. The progress note is session
+text, so it stays in the artifact and the brief, never in the note. The
+new session is the saved one from the switch on, and the brief is kept
+beside it (`rotation-pending.json`) until a prompt carrying it is
+accepted, so a supervisor that dies, or a delivery nobody can confirm,
+can't leave the fresh session working without its handoff.
+
+A rotation that fails — pi cancels the switch, the guard socket doesn't
+answer, the task can't be read — leaves the worker working on the old
+session, and the prompt goes there. The task gets a note in plain words,
+the journal gets the same line, and the next attempt waits 10 minutes, so
+a broken rotation doesn't make every prompt pay for a handoff nobody uses.
+The one exception is a switch pi won't confirm either way: that blocks
+the worker with the reason in its status, because prompting a session
+nobody can name is worse than stopping.
 
 Rollback: `fresh_context = false` under `[workers]`. Supervisors read the
-budget when they start, so a running worker keeps compacting until it is next
-stopped and resumed through the [guarded lifecycle](#guarded-graceful-only-lifecycle)
-(`rpc stop-graceful`, then `rpc resume`). pi's own compaction near its window
-still applies either way.
+budget when they start, so a running worker keeps rotating until it is
+next stopped and resumed through the
+[guarded lifecycle](#guarded-graceful-only-lifecycle) (`rpc
+stop-graceful`, then `rpc resume`). pi's own compaction near its window
+still applies either way, including inside a long turn, which no
+supervisor can rotate out from under itself.
 
 ## Rollout and rollback
 

@@ -13,7 +13,7 @@ const handlers = {};
 let idle = true;
 const entries = process.env.QM_TEST_PI_ENTRIES ? JSON.parse(process.env.QM_TEST_PI_ENTRIES) : [];
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
-const ctx = { sessionManager: { getBranch: () => entries }, cwd: process.cwd(), mode: process.env.QM_TEST_PI_MODE || "tui", isIdle: () => idle,
+const ctx = { sessionManager: { getBranch: () => entries, getSessionId: () => process.env.QM_TEST_PI_SESSION || "", getSessionFile: () => process.env.QM_TEST_PI_SESSION ? "/tmp/" + process.env.QM_TEST_PI_SESSION + ".jsonl" : "" }, cwd: process.cwd(), mode: process.env.QM_TEST_PI_MODE || "tui", isIdle: () => idle,
   ui: { setStatus: (statusKey, statusText) => out({ statusKey, statusText: statusText ?? null }) } };
 const pi = {
   registerFlag() {},
@@ -54,8 +54,8 @@ for await (const line of rl) {
     });
   }
   if (op === "switch" || op === "fork") {
-    const rs = await Promise.all((handlers[op === "switch" ? "session_before_switch" : "session_before_fork"] || []).map((h) => h({}, ctx)));
-    out({ op, cancel: rs.some((r) => r?.cancel) });
+    const rs = await Promise.all((handlers[op === "switch" ? "session_before_switch" : "session_before_fork"] || []).map((h) => h({ reason: arg || "resume" }, ctx)));
+    out({ op, reason: arg || "resume", cancel: rs.some((r) => r?.cancel) });
   }
   if (op === "subagent") {
     const rs = await Promise.all((handlers.tool_call || []).map((h) => h({ toolName: "subagent", input: { agent: arg } }, ctx)));

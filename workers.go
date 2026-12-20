@@ -926,18 +926,52 @@ func freshContextEnv(cfg Config) shiftEnv {
 	}
 }
 
+// freshHandoff is a saved shift handoff and the fresh session's brief,
+// before the rotation that uses it has happened. record notes and journals
+// the rotation once it has, so a rotation that fails leaves no HANDOFF note
+// claiming a shift nobody made.
+type freshHandoff struct {
+	env    shiftEnv
+	h      ShiftHandoff
+	path   string
+	brief  string
+	tokens int
+	budget int
+}
+
 // writeFreshHandoff saves the shift handoff for a fresh session replacing
 // prev, notes it on the task (no session text), and returns the brief: the
 // task's brief, the handoff with prev's progress note, and message.
 func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claudeSessionTail, b Task, role EffectiveRole, budget int, message string) (string, error) {
-	unlock, err := lockShift(b.ID)
+	f, err := prepareFreshHandoff(cfg, env, prev, tail, b, role, budget)
 	if err != nil {
 		return "", err
+	}
+	if err := f.record(); err != nil {
+		return "", err
+	}
+	return f.brief + freshHandoffMessage(message), nil
+}
+
+// freshHandoffMessage is the message a fresh session starts with, appended
+// to its handoff brief.
+func freshHandoffMessage(message string) string {
+	return "\n## The message this session starts with\n\nIt was sent to the previous session; act on it now.\n\n" + message + "\n"
+}
+
+// prepareFreshHandoff builds and saves the shift handoff artifact for a
+// fresh session replacing prev, and renders the brief from the same builder
+// every shift uses (buildShiftBriefWithForge). It notes nothing: record
+// does that once the fresh session exists.
+func prepareFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claudeSessionTail, b Task, role EffectiveRole, budget int) (freshHandoff, error) {
+	unlock, err := lockShift(b.ID)
+	if err != nil {
+		return freshHandoff{}, err
 	}
 	defer unlock()
 	last, hasLast, err := loadShiftHandoff(b.ID)
 	if err != nil {
-		return "", err
+		return freshHandoff{}, err
 	}
 	num, history := nextShiftNumber(last, hasLast)
 	// Git state is context, not a precondition: the fresh session checks
@@ -995,30 +1029,37 @@ func writeFreshHandoff(cfg Config, env shiftEnv, prev workerSession, tail claude
 	fillShiftContext(env, &h, b, useGitHub, pr, hasPR)
 	path, err := saveShiftHandoff(h)
 	if err != nil {
-		return "", err
-	}
-	if env.note != nil {
-		if err := env.note(b.ID, formatHandoffNote(h, path)); err != nil {
-			return "", err
-		}
+		return freshHandoff{}, err
 	}
 	roleInstr, err := loadRoleInstructions(role)
 	if err != nil {
-		return "", err
+		return freshHandoff{}, err
 	}
-	if env.journal != nil {
-		_ = env.journal(journalRecord{
-			At:     h.CreatedAt,
+	brief := buildShiftBriefWithForge(cfg, b, role, h, path, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
+	return freshHandoff{env: env, h: h, path: path, brief: brief, tokens: tail.Tokens, budget: budget}, nil
+}
+
+// record notes the handoff on the task (no session text) and journals the
+// rotation. A note failure is the caller's to weigh: the artifact and the
+// brief already stand.
+func (f freshHandoff) record() error {
+	if f.env.note != nil {
+		if err := f.env.note(f.h.Task, formatHandoffNote(f.h, f.path)); err != nil {
+			return err
+		}
+	}
+	if f.env.journal != nil {
+		_ = f.env.journal(journalRecord{
+			At:     f.h.CreatedAt,
 			Kind:   journalShift,
-			Task:   b.ID,
+			Task:   f.h.Task,
 			Class:  -1,
 			Action: "fresh-context",
 			Pass:   true,
-			Text:   fmt.Sprintf("rotated %s to a fresh session (shift #%d, %d tokens, budget %d)", b.ID, num, tail.Tokens, budget),
+			Text:   fmt.Sprintf("rotated %s to a fresh session (shift #%d, %d tokens, budget %d)", f.h.Task, f.h.ShiftNumber, f.tokens, f.budget),
 		})
 	}
-	brief := buildShiftBriefWithForge(cfg, b, role, h, path, cfg.linearKey(b), readInstructions(), roleInstr, useGitHub)
-	return brief + "\n## The message this session starts with\n\nIt was sent to the previous session; act on it now.\n\n" + message + "\n", nil
+	return nil
 }
 
 // rotateHeadlessWorker starts a fresh headless session for rec with brief in

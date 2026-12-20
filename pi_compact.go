@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"time"
 )
 
@@ -13,7 +12,9 @@ import (
 // that threshold. The supervisors ask pi to compact, between turns, once the
 // context passes a smaller budget instead. Everything a coordinator needs
 // later is durable outside the conversation (tasks, notes, memories), so a
-// summary loses little.
+// summary loses little. A worker is the opposite case — its session holds
+// the work — so it rotates to a fresh session with a shift handoff instead
+// (rpcrotation.go), and nothing here compacts one.
 
 // defaultPiCompactAtTokens is the budget when the config leaves it at 0.
 const defaultPiCompactAtTokens = 100_000
@@ -69,104 +70,7 @@ func (c *piCompactor) due(tokens int, now time.Time) bool {
 const (
 	coordinatorCompactInstructions = "Keep the summary short (under 800 words). Quartermaster's stores hold the durable state: tasks and their notes, delegations, memories, the inbox. Do not restate what they hold; point to it by id (task ids, delegation ids, PR numbers). Keep only what exists nowhere else: open delegations and where each stands, decisions made and why, commitments in flight, and anything you were about to do next."
 	deskCompactInstructions        = "Keep the summary short (under 800 words). Quartermaster's stores hold the durable state: tasks and their notes, delegations, memories, the inbox. Do not restate what they hold; point to it by id (task ids, delegation ids, PR numbers). Keep what the operator asked for and still expects, their stated preferences and decisions, what was delegated and to which delegation, and anything promised but not yet done."
-	// The worker's summary is its progress note: the task, its notes, the
-	// worktree and the branch hold the rest.
-	workerCompactInstructions = "Write a short progress note (under 800 words) for continuing this task in the same worktree and branch. The task and its notes, the git history and the working tree are durable; point to them (task id, branch, commit, PR number, file paths) instead of restating them. Keep: what is done and how it was verified, what is in progress and the exact next step, decisions made and why, commands or checks still to run, open questions and who they wait on, and anything you were told not to do."
 )
-
-// compactWorkerIfDue runs after a pi-rpc worker's turn settles (epoch is its
-// Seq then). Once the session's context passes the [workers] budget it asks
-// pi to compact, steered to keep a progress note, but only at a safe point:
-// pi is settled (no tool call can be running), nothing is admitted or queued,
-// no question or dialog is open (phase idle, task not needs_me), and the
-// worker is not parked or stopping. pi's compact aborts a running turn, so
-// none of that may change before it is asked. While it compacts the worker
-// reads as working and refuses prompts before any receipt (pi would reject
-// them), so a sender sees "not sent" and tries again.
-func (s *rpcSupervisor) compactWorkerIfDue(epoch int64) {
-	s.promptMu.Lock() // nothing is admitted while this decides
-	admitting := true
-	release := func() {
-		if admitting {
-			s.promptMu.Unlock()
-			admitting = false
-		}
-	}
-	defer release()
-	s.mu.Lock()
-	ready := s.compactReadyLocked(epoch)
-	p, id, file := s.proc, s.status.SessionID, s.status.SessionFile
-	s.mu.Unlock()
-	if !ready || p == nil || rpcParked(s.worker.Task) {
-		return
-	}
-	u, ok := piContextTokens(p, id, file)
-	if !ok || u.Tokens == nil {
-		return
-	}
-	tokens, now := *u.Tokens, time.Now()
-	s.mu.Lock()
-	due := s.compactor.due(tokens, now)
-	s.mu.Unlock()
-	if !due {
-		return
-	}
-	if status, err := s.workerTaskStatus(); err != nil || status == StatusNeedsMe || status == StatusClosed {
-		return // a question waits on an answer, or the task is unreadable
-	}
-	s.mu.Lock()
-	if !s.compactReadyLocked(epoch) || s.proc != p {
-		s.mu.Unlock()
-		return
-	}
-	s.compacting, s.status.Compacting = true, true
-	s.compactor.lastAt = now
-	s.phaseLocked("working")
-	_ = s.saveLocked()
-	s.mu.Unlock()
-	release()
-
-	after, err := requestPiCompact(p, piCompactTimeout, workerCompactInstructions)
-
-	s.mu.Lock()
-	s.compacting, s.status.Compacting = false, false
-	if err == nil {
-		s.compactor.lastAfter = after
-	}
-	if s.status.Phase == "working" && s.status.Seq == epoch && s.status.Error == "" {
-		s.phaseLocked("idle")
-	}
-	_ = s.saveLocked()
-	budget := s.compactor.budget
-	s.mu.Unlock()
-	note := fmt.Sprintf("CONTEXT: compacted the pi-rpc worker session at %d tokens (budget %d) to about %d, keeping a progress note; same session, worktree and branch ([workers] fresh_context).", tokens, budget, after)
-	if err != nil {
-		note = fmt.Sprintf("CONTEXT: compacting the pi-rpc worker session at %d tokens (budget %d) failed: %v. It continues uncompacted and is tried again after %s.", tokens, budget, err, piCompactCooldown)
-	}
-	_ = s.noteWorkerTask(note)
-}
-
-// compactReadyLocked reports whether the worker is still settled at epoch
-// with nothing admitted, queued or waiting. The caller holds s.mu.
-func (s *rpcSupervisor) compactReadyLocked(epoch int64) bool {
-	return s.compactor.budget > 0 && !s.stopping && !s.compacting && s.status.Error == "" &&
-		s.status.Phase == "idle" && s.status.Seq == epoch && !s.steeringQueued && !s.steeringInFlight
-}
-
-func (s *rpcSupervisor) workerTaskStatus() (string, error) {
-	if s.taskStatus != nil {
-		return s.taskStatus(s.worker.Task)
-	}
-	b, err := (Tasks{}).Show(s.worker.Task)
-	return b.Status, err
-}
-
-func (s *rpcSupervisor) noteWorkerTask(text string) error {
-	if s.noteTask != nil {
-		return s.noteTask(s.worker.Task, text)
-	}
-	return (Tasks{actor: "quartermaster"}).Note(s.worker.Task, text)
-}
 
 // requestPiCompact asks pi to compact its session, steering the summary with
 // instructions, and waits for the result. It returns pi's estimate of the

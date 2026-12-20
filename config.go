@@ -1376,12 +1376,12 @@ func (c HerdrConfig) idleClose() time.Duration {
 type WorkersConfig struct {
 	// FreshContext keeps worker sessions near ContextBudgetTokens (default
 	// true). A headless Claude Code worker compacts at the budget while it
-	// runs and starts a fresh session, with a progress note, when it is
-	// resumed past it; a pi-rpc worker compacts between turns once past it.
-	// false leaves each harness to its own window.
+	// runs and starts a fresh session, with a shift handoff, when it is
+	// resumed past it; a pi-rpc worker gets the same handoff at the next
+	// prompt admitted at rest. false leaves each harness to its own window.
 	FreshContext *bool `toml:"fresh_context"`
 	// ContextBudgetTokens is the context size a worker session may reach
-	// before it is compacted or rotated (default 200000; at least 100000,
+	// before it is rotated (default 200000; at least 100000,
 	// Claude Code's smallest auto-compact window).
 	ContextBudgetTokens int `toml:"context_budget_tokens"`
 }

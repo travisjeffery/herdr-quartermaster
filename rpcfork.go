@@ -302,7 +302,9 @@ func rpcForkValidate(w rpcWorker, st rpcStatus) error {
 	if r == nil || !r.Ready || r.Source == w.Task || r.SessionID == "" || r.SessionID == r.SourceID || r.SeedSize <= 0 || r.SeedSize > rpcForkMaxSession+(1<<20) {
 		return errors.New("fork preparation incomplete/invalid; preserve reservation and inspect fork-status, never replay")
 	}
-	if st.SessionID != r.SessionID || st.SessionFile != r.SessionFile {
+	if st.Rotations == 0 && (st.SessionID != r.SessionID || st.SessionFile != r.SessionFile) {
+		// A rotated fork legitimately runs a later session; the seed
+		// prefix below still has to be exactly what was forked.
 		return errors.New("fork saved session identity changed")
 	}
 	if err := rpcForkPath(w.Cwd, filepath.Join(rpcDir(w.Task), "worktree")); err != nil {

@@ -182,9 +182,13 @@ type rpcStatus struct {
 	Generation            string             `json:"generation,omitempty"`
 	GracefulStopRequested bool               `json:"graceful_stop_requested,omitempty"`
 	Suspended             *rpcSuspendSummary `json:"suspended,omitempty"`
-	// Compacting is set while the supervisor has pi compacting the session
-	// past the [workers] context budget (pi_compact.go).
-	Compacting bool `json:"compacting,omitempty"`
+	// Rotations counts fresh sessions the supervisor started in place of
+	// continuing one past the context budget (rpcrotation.go), and
+	// RotatedFrom is the session the last one replaced. A resume reads
+	// them: an adopted, handed-off or forked worker's saved session is
+	// legitimately not the one its reservation names any more.
+	Rotations   int    `json:"rotations,omitempty"`
+	RotatedFrom string `json:"rotated_from,omitempty"`
 }
 type rpcReceipt struct {
 	Operation     string    `json:"operation,omitempty"`
@@ -275,13 +279,19 @@ type rpcSupervisor struct {
 	steeringQueued    bool
 	steeringInFlight  bool
 	steeringQueueSeen bool
-	// compactor holds the [workers] context budget (0 off); compacting is
-	// set while a requested compaction runs (pi_compact.go). taskStatus and
-	// noteTask read and note the task (nil: bd).
-	compactor  piCompactor
-	compacting bool
-	taskStatus func(id string) (string, error)
-	noteTask   func(id, text string) error
+	// cfg and contextBudget drive the fresh-session rotation past the
+	// [workers] budget (rpcrotation.go); 0 turns it off. rotationRetryAt
+	// holds a failed rotation off for its cooldown, and lastReport is the
+	// text of the last turn-ending assistant message this supervisor saw,
+	// the handoff's progress note. The funcs are test seams (nil: live).
+	cfg             Config
+	contextBudget   int
+	rotationRetryAt time.Time
+	lastReport      string
+	rotationTask    func(id string) (Task, EffectiveRole, error)
+	rotationEnv     func() shiftEnv
+	armRotation     func(oldID string) error
+	noteTask        func(id, text string) error
 }
 
 func (s *rpcSupervisor) saveLocked() error {
@@ -320,9 +330,11 @@ func (s *rpcSupervisor) event(raw []byte, rec rpcRecord) error {
 			s.phaseLocked("idle")
 		}
 		s.status.Seq++
-		if s.compactReadyLocked(s.status.Seq) {
-			// pi is called off its own event reader.
-			go s.compactWorkerIfDue(s.status.Seq)
+	case "message_end":
+		// The turn's report, kept bounded for the handoff a rotation past
+		// the context budget writes (rpcrotation.go).
+		if r := piAssistantReport(rec.Message); r != "" {
+			s.lastReport = r
 		}
 	case "queue_update":
 		var queue struct {
@@ -639,10 +651,11 @@ func rpcServe(cfg Config, id string) error {
 	}
 	defer stderr.Close()
 	s := &rpcSupervisor{worker: w, status: rpcStatus{Steering: true, CoordinatorFence: true, GracefulStop: true, Generation: rpcID(), Task: id, Phase: "starting", PID: os.Getpid(), Seq: prev.Seq + 1, SessionID: prev.SessionID, SessionFile: prev.SessionFile}, log: log, stop: make(chan struct{})}
-	s.compactor.budget = cfg.Workers.contextBudget()
+	s.cfg, s.contextBudget = cfg, cfg.Workers.contextBudget()
 	s.status.RunStarted, s.status.RunEnded = prev.RunStarted, prev.RunEnded
 	s.status.Activity, s.status.ActivityAt = prev.Activity, prev.ActivityAt
 	s.status.Provider, s.status.Model = prev.Provider, prev.Model
+	s.status.Rotations, s.status.RotatedFrom = prev.Rotations, prev.RotatedFrom
 	if err = rpcPrivateDir(filepath.Join(rpcDir(id), "requests")); err != nil {
 		return err
 	}
@@ -657,10 +670,24 @@ func rpcServe(cfg Config, id string) error {
 			}
 		}
 	}
+	// pi writes a session file at its first entry, so a session a rotation
+	// started and no prompt ever reached has no file to resume. The pending
+	// handoff brief naming it is the proof nothing is being lost: start
+	// that same session id fresh, and the brief still rides its first
+	// prompt. Any other missing file refuses, as it always has.
+	unusedRotation := false
 	if prev.SessionFile != "" {
 		if _, err = os.Stat(prev.SessionFile); err != nil {
-			return fmt.Errorf("saved pi session unavailable: %w", err)
+			if !errors.Is(err, fs.ErrNotExist) || !rpcUnusedRotation(id, prev) {
+				return fmt.Errorf("saved pi session unavailable: %w", err)
+			}
+			unusedRotation = true
 		}
+	}
+	if unusedRotation {
+		args = append(args, "--session-id", prev.SessionID, "--session-dir", filepath.Dir(prev.SessionFile))
+		prev.SessionFile, s.status.SessionFile = "", ""
+	} else if prev.SessionFile != "" {
 		args = append(args, "--session", prev.SessionFile)
 	} else {
 		args = append(args, "--session-id", id, "--session-dir", filepath.Join(rpcDir(id), "sessions"))
@@ -679,6 +706,11 @@ func rpcServe(cfg Config, id string) error {
 	}
 	if w.Handoff != nil {
 		cmd.Env = append(cmd.Env, "QUARTERMASTER_RPC_HANDOFF_FILE="+filepath.Join(rpcDir(id), "worker.json"))
+	}
+	if prev.Rotations > 0 {
+		// The saved session is a rotated one: the guard must not demand the
+		// seeded migration handoff the session it replaced carried.
+		cmd.Env = append(cmd.Env, "QUARTERMASTER_RPC_ROTATED=1")
 	}
 	// Persist the launch intent before a child can create a session. If we
 	// die before get_state, the next launch refuses to guess its identity.
@@ -714,8 +746,16 @@ func rpcServe(cfg Config, id string) error {
 	if err := json.Unmarshal(initial.Data, &identity); err != nil {
 		return err
 	}
-	if identity.SessionID == "" || identity.SessionFile == "" || (prev.SessionFile != "" && (identity.SessionID != prev.SessionID || identity.SessionFile != prev.SessionFile)) {
+	if identity.SessionID == "" || identity.SessionFile == "" || (prev.SessionFile != "" && (identity.SessionID != prev.SessionID || identity.SessionFile != prev.SessionFile)) ||
+		(unusedRotation && identity.SessionID != prev.SessionID) {
 		return errors.New("pi did not confirm the exact persistent session identity")
+	}
+	if unusedRotation {
+		// pi named the fresh file itself; point the pending brief at it.
+		s.mu.Lock()
+		s.status.SessionID, s.status.SessionFile = identity.SessionID, identity.SessionFile
+		s.mu.Unlock()
+		rpcRepointRotationPending(id, identity.SessionID, identity.SessionFile)
 	}
 	// The explicitly loaded guard must be alive before any managed prompt.
 	// Transport-only fixtures omit this flag; dispatch always supplies it.
@@ -729,7 +769,7 @@ func rpcServe(cfg Config, id string) error {
 			if err != nil {
 				return fmt.Errorf("pi guard not ready: %w", err)
 			}
-			if w.Handoff != nil && (!ping.Idle || ping.HandoffHash != fmt.Sprintf("%x", sha256.Sum256([]byte(w.Handoff.Context)))) {
+			if w.Handoff != nil && prev.Rotations == 0 && (!ping.Idle || ping.HandoffHash != fmt.Sprintf("%x", sha256.Sum256([]byte(w.Handoff.Context)))) {
 				return errors.New("pi did not confirm the parked handoff context")
 			}
 		}
@@ -743,7 +783,7 @@ func rpcServe(cfg Config, id string) error {
 		s.mu.Unlock()
 		return errors.New("resumed pi returned a different session identity")
 	}
-	if w.Adoption != nil && (s.status.SessionID != w.Adoption.SessionID || s.status.SessionFile != w.Adoption.SessionFile) {
+	if w.Adoption != nil && prev.Rotations == 0 && (s.status.SessionID != w.Adoption.SessionID || s.status.SessionFile != w.Adoption.SessionFile) {
 		s.mu.Unlock()
 		return errors.New("adopted pi returned a different session identity")
 	}
