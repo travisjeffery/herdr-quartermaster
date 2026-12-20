@@ -7,8 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
+	"time"
 )
 
 // briefPlan is what a worker's first prompt depends on beyond its task and
@@ -52,6 +54,28 @@ func (c Config) dispatchBackend(o DispatchOpts, role EffectiveRole, haveRole boo
 	return c.WorkerBackend
 }
 
+// dispatchKind is the agent a herdr dispatch starts for role: --agent, else
+// the role's agent, else worker_agent, with "auto" read from quota at now.
+func (c Config) dispatchKind(kind string, role EffectiveRole, now time.Time) string {
+	if kind == "" {
+		kind = role.Agent
+	}
+	if kind == "" {
+		kind = c.WorkerAgent
+	}
+	if kind == "auto" {
+		kind = autoAgent(now)
+	}
+	return kind
+}
+
+// dispatchHeadless says whether dispatch runs kind on host without a pane: a
+// local Claude worker runs headless unless someone asked to watch it
+// (workers.go); everything else gets a pane.
+func (c Config) dispatchHeadless(kind, host string, focus bool) bool {
+	return c.HerdrWorkers.headless() && kind == "claude" && host == localHost && !focus
+}
+
 // roleRepoRef is the repository a role without a worktree is pointed at, read
 // only: the task's configured repo, "" when its repo: label names none.
 func (c Config) roleRepoRef(b Task) string {
@@ -71,43 +95,131 @@ func rpcWorktreePath(id string) (string, error) {
 }
 
 // previewBriefPlan fills a briefPlan the way dispatch would for b on backend
-// and host, reading only: it creates no worktree, role directory or pane.
-// A herdr worktree that doesn't exist yet gets the path herdr's layout gives
-// it; on a remote host that is a prediction, and the bool says so.
-func (c Config) previewBriefPlan(b Task, role EffectiveRole, backend, host string) (briefPlan, bool, error) {
+// and host with agent kind, reading only: it creates no worktree, role
+// directory or pane. Every path quartermaster chooses comes out exact. Where
+// herdr's own `worktree create` will choose the path, the plan carries
+// herdr's layout under herdr's root, and the string says why it is a
+// prediction ("" when it is not).
+func (c Config) previewBriefPlan(b Task, role EffectiveRole, backend, host, kind string) (briefPlan, string, error) {
 	p := briefPlan{RPC: backend == rpcBackend}
 	var err error
 	if !role.Worktree {
 		p.Workdir, err = roleDir(b.ID)
 		p.RepoRef = c.roleRepoRef(b)
-		return p, false, err
+		return p, "", err
 	}
 	p.Branch = branchFor(c.BranchPrefix, b)
 	if p.RPC {
 		p.Workdir, err = rpcWorktreePath(b.ID)
-		return p, false, err
+		return p, "", err
 	}
 	repo, _ := c.repoOn(host, b)
-	if host == localHost {
+	if host != localHost {
+		p.Workdir, err = resolveWorktreeTargetPath(c, repo, p.Branch)
+		return p, fmt.Sprintf("herdr on %s creates the worktree and picks its path", host), err
+	}
+	var predicted string
+	p.Workdir, predicted, err = c.previewLocalWorktree(repo, p.Branch, c.dispatchHeadless(kind, host, false))
+	return p, predicted, err
+}
+
+// previewLocalWorktree is the path dispatch's local worktree step gives
+// branch in repo, decided as that step decides it, without creating
+// anything: ensureLocalWorktree for a headless worker, else
+// openOrCreateWorktree's [worktrees] cow modes. An existing worktree, a
+// headless worker's and a git-coworktree add are quartermaster's choice, so
+// those paths are exact. With cow = "off", or when cow = "auto" falls back
+// to herdr, herdr picks: the path is its layout under its own root, and
+// predicted says why. What dispatch would refuse here, this refuses.
+func (c Config) previewLocalWorktree(repo, branch string, headless bool) (path, predicted string, err error) {
+	mode := c.Worktrees.cowMode()
+	repoDirExists := false
+	if fi, serr := os.Stat(repo); serr == nil && fi.IsDir() {
+		repoDirExists = true
+	}
+	var listErr error
+	if repoDirExists || headless {
 		ctx, cancel := context.WithTimeout(context.Background(), cowGitQueryTimeout)
-		entries, lerr := listGitWorktrees(ctx, repo)
+		var entries []gitWorktreeEntry
+		entries, listErr = listGitWorktrees(ctx, repo)
 		cancel()
-		if lerr == nil {
-			if existing := openableWorktreesForBranch(entries, repo, p.Branch); len(existing) > 0 {
-				p.Workdir = existing[0]
-				return p, false, nil
+		if listErr == nil {
+			if existing := openableWorktreesForBranch(entries, repo, branch); len(existing) > 0 {
+				return existing[0], "", nil
 			}
 		}
 	}
-	if p.Workdir, err = resolveWorktreeTargetPath(c, repo, p.Branch); err != nil {
-		return p, false, err
-	}
-	if host == localHost {
-		if real, rerr := filepath.EvalSymlinks(filepath.Dir(p.Workdir)); rerr == nil {
-			p.Workdir = filepath.Join(real, filepath.Base(p.Workdir))
+	_, cowErr := lookPathCoworktree()
+	if headless {
+		if listErr != nil {
+			return "", "", fmt.Errorf("list git worktrees in %s: %w", repo, listErr)
 		}
+		if mode == worktreeCowAlways && cowErr != nil {
+			return "", "", fmt.Errorf("worktrees.cow = %q: git-coworktree not found on PATH: %w", worktreeCowAlways, cowErr)
+		}
+		path, err = previewWorktreeTarget(c, repo, branch)
+		return path, "", err
 	}
-	return p, host != localHost, nil
+	herdrPicks := func(why string) (string, string, error) {
+		root, err := herdrWorktreeRoot()
+		if err != nil {
+			return "", "", err
+		}
+		path, err := worktreeLayoutPath(root, repo, branch)
+		return path, "herdr creates the worktree and picks its path: " + why, err
+	}
+	if mode == worktreeCowOff {
+		return herdrPicks("worktrees.cow = \"off\"")
+	}
+	var why string
+	switch {
+	case cowErr != nil:
+		if mode == worktreeCowAlways {
+			return "", "", fmt.Errorf("worktrees.cow = %q: git-coworktree not found on PATH: %w", worktreeCowAlways, cowErr)
+		}
+		why = "git-coworktree is not on PATH"
+	case !repoDirExists:
+		if mode == worktreeCowAlways {
+			return "", "", fmt.Errorf("worktrees.cow = %q: repository directory %q does not exist", worktreeCowAlways, repo)
+		}
+		why = fmt.Sprintf("repository directory %s is not on this machine", repo)
+	case listErr != nil:
+		if mode == worktreeCowAlways {
+			return "", "", fmt.Errorf("worktrees.cow = %q: list git worktrees in %q: %w", worktreeCowAlways, repo, listErr)
+		}
+		why = fmt.Sprintf("git worktree list failed in %s", repo)
+	default:
+		if path, err = previewWorktreeTarget(c, repo, branch); err == nil {
+			return path, "", nil
+		}
+		if mode == worktreeCowAlways {
+			return "", "", fmt.Errorf("worktrees.cow = %q: resolve target worktree path: %w", worktreeCowAlways, err)
+		}
+		why = "the target worktree path does not resolve"
+	}
+	return herdrPicks(why + ", so worktrees.cow = \"auto\" falls back to herdr")
+}
+
+// previewWorktreeTarget is the path dispatch creates a worktree at itself:
+// resolveWorktreeTargetPath, after dispatch makes the parent directory and
+// resolves its symlinks. Without making the parent, that is the nearest
+// ancestor that exists, resolved, and the rest of the path as it stands.
+func previewWorktreeTarget(c Config, repo, branch string) (string, error) {
+	target, err := resolveWorktreeTargetPath(c, repo, branch)
+	if err != nil {
+		return "", err
+	}
+	dir, rest := filepath.Dir(target), []string{filepath.Base(target)}
+	for {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(append([]string{real}, rest...)...), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return target, nil
+		}
+		dir, rest = parent, append([]string{filepath.Base(dir)}, rest...)
+	}
 }
 
 // briefPreview is what `quartermaster brief` resolved, and the brief.
@@ -117,12 +229,15 @@ type briefPreview struct {
 	Repo      string `json:"repo"`
 	Profile   string `json:"profile"`
 	Role      string `json:"role"`
+	Agent     string `json:"agent"`
 	Backend   string `json:"backend"`
 	Host      string `json:"host"`
 	Branch    string `json:"branch,omitempty"`
 	Workdir   string `json:"workdir"`
 	Predicted bool   `json:"workdir_predicted,omitempty"`
-	Brief     string `json:"brief"`
+	// Why the workdir is herdr's to pick, when it is.
+	PredictedWhy string `json:"workdir_predicted_why,omitempty"`
+	Brief        string `json:"brief"`
 }
 
 // briefPreviewOpts are `quartermaster brief`'s flags: dispatch's, which pick
@@ -169,7 +284,7 @@ func previewBrief(cfg Config, b Task, o briefPreviewOpts) (briefPreview, error) 
 		}
 	}
 	backend := cfg.dispatchBackend(DispatchOpts{Backend: o.Backend, Kind: o.Kind}, role, true)
-	host := localHost
+	host, kind := localHost, "pi"
 	switch backend {
 	case rpcBackend:
 		if roleUsesNonPiAgent(role) {
@@ -191,6 +306,9 @@ func previewBrief(cfg Config, b Task, o briefPreviewOpts) (briefPreview, error) 
 		if !role.Worktree && host != localHost {
 			return briefPreview{}, fmt.Errorf("role %q has worktree = false and runs on %s host only", role.Name, localHost)
 		}
+		if kind = cfg.dispatchKind(o.Kind, role, time.Now()); !validKinds[kind] {
+			return briefPreview{}, fmt.Errorf("unknown agent kind %q (%s)", kind, kindList("auto"))
+		}
 	default:
 		return briefPreview{}, fmt.Errorf("unknown backend %q (want herdr or pi-rpc)", backend)
 	}
@@ -198,15 +316,15 @@ func previewBrief(cfg Config, b Task, o briefPreviewOpts) (briefPreview, error) 
 	if err != nil {
 		return briefPreview{}, err
 	}
-	plan, predicted, err := cfg.previewBriefPlan(b, role, backend, host)
+	plan, predicted, err := cfg.previewBriefPlan(b, role, backend, host, kind)
 	if err != nil {
 		return briefPreview{}, err
 	}
 	profile, _ := cfg.taskProfile(b)
 	return briefPreview{
 		Task: b.ID, Title: b.Title, Repo: orDash(cfg.taskProfileKey(b)), Profile: profile,
-		Role: role.Name, Backend: backend, Host: host,
-		Branch: plan.Branch, Workdir: plan.Workdir, Predicted: predicted,
+		Role: role.Name, Agent: kind, Backend: backend, Host: host,
+		Branch: plan.Branch, Workdir: plan.Workdir, Predicted: predicted != "", PredictedWhy: predicted,
 		Brief: workerBrief(cfg, b, role, roleInstr, plan),
 	}, nil
 }
@@ -253,7 +371,7 @@ func briefCmd(cfg Config, show func(string) (Task, error), args []string, out, e
 		return json.NewEncoder(out).Encode(p)
 	}
 	if p.Predicted {
-		fmt.Fprintf(errOut, "quartermaster: %s's worktree path on %s is herdr's layout; herdr picks the real one at dispatch\n", p.Task, p.Host)
+		fmt.Fprintf(errOut, "quartermaster: %s's worktree path is a prediction (%s); the dispatched brief carries the path herdr returns\n", p.Task, p.PredictedWhy)
 	}
 	_, err = io.WriteString(out, p.Brief)
 	return err

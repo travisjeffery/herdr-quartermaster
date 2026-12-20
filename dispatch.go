@@ -265,16 +265,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	kind := o.Kind
-	if kind == "" {
-		kind = role.Agent
-	}
-	if kind == "" {
-		kind = cfg.WorkerAgent
-	}
-	if kind == "auto" {
-		kind = autoAgent(time.Now())
-	}
+	kind := cfg.dispatchKind(o.Kind, role, time.Now())
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList("auto"))
 	}
@@ -364,9 +355,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		}
 	}
 	hh := cfg.herdrOn(h, host)
-	// A local Claude worker runs headless unless someone asked to watch it
-	// (workers.go); everything else gets a pane.
-	headless := cfg.HerdrWorkers.headless() && kind == "claude" && host == localHost && !o.Focus
+	headless := cfg.dispatchHeadless(kind, host, o.Focus)
 	var (
 		opened  Opened
 		branch  string

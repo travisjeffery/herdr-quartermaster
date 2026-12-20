@@ -349,8 +349,12 @@ func run(args []string) error {
 		return activityCmd(os.Stdin, os.Stdout, os.Getenv, args[1:])
 	}
 	defer closeRuntimeStores()
-	for _, msg := range migrateDirs() {
-		fmt.Fprintln(os.Stderr, "quartermaster:", msg)
+	// brief promises to write nothing (brief.go), so it reads the dirs as they
+	// stand and leaves a legacy one for the next command to move.
+	if args[0] != "brief" {
+		for _, msg := range migrateDirs() {
+			fmt.Fprintln(os.Stderr, "quartermaster:", msg)
+		}
 	}
 	if isDaemonStart(args) {
 		// A bd shim an earlier build wrote would run a command this build
