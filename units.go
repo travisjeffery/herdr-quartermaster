@@ -206,6 +206,8 @@ func unitsCmd(env commandEnv, args []string) error {
 	case *staleOnly:
 	case len(units) == 0:
 		fmt.Fprintln(&b, "no quartermaster unit is running")
+	case len(doc.Stale) == 0 && slices.ContainsFunc(units, func(u quartermasterUnit) bool { return u.Build.State == unitBuildUnknown }):
+		fmt.Fprintln(&b, "no running unit runs a known old build; the build of some can't be told (see above)")
 	case len(doc.Stale) == 0:
 		fmt.Fprintln(&b, "every running unit runs the installed build")
 	default:
@@ -249,12 +251,33 @@ func unitsRestartCmd(env commandEnv, args []string) error {
 		still = append(still, u.Name)
 		say(u.line())
 	}
-	if len(still) == 0 {
-		say("every running unit runs the installed build")
-		return nil
+	// A unit this command restarted that no longer shows up did not come
+	// back (the ticker stopped but would not start, say). It is not running
+	// an old build, but the install is not done either, so it must not read
+	// as success.
+	var gone []string
+	for name := range restarted {
+		if !slices.ContainsFunc(after, func(u quartermasterUnit) bool { return u.Name == name }) {
+			gone = append(gone, name)
+			say(fmt.Sprintf("%s: did not come back after its restart; start it again (see above)", name))
+		}
 	}
 	slices.Sort(still)
-	return fmt.Errorf("%d unit(s) still run an old build: %s", len(still), strings.Join(still, ", "))
+	slices.Sort(gone)
+	switch {
+	case len(still) == 0 && len(gone) == 0:
+		if slices.ContainsFunc(after, func(u quartermasterUnit) bool { return u.Build.State == unitBuildUnknown }) {
+			say("no running unit runs a known old build; the build of some can't be told (`quartermaster units` says which)")
+		} else {
+			say("every running unit runs the installed build")
+		}
+		return nil
+	case len(gone) == 0:
+		return fmt.Errorf("%d unit(s) still run an old build: %s", len(still), strings.Join(still, ", "))
+	case len(still) == 0:
+		return fmt.Errorf("%d unit(s) did not come back after their restart: %s", len(gone), strings.Join(gone, ", "))
+	}
+	return fmt.Errorf("%d unit(s) still run an old build (%s); %d did not come back after their restart (%s)", len(still), strings.Join(still, ", "), len(gone), strings.Join(gone, ", "))
 }
 
 // restartTickerUnit restarts the ticker, under its service when it has one.

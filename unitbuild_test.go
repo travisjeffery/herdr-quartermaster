@@ -319,3 +319,32 @@ func TestCoordinatorStatusShowsAnOldLayer2Build(t *testing.T) {
 		t.Errorf("a current build is reported:\n%s", text)
 	}
 }
+
+// A unit units restart restarted that is gone afterwards did not come back:
+// the command says so and fails, rather than reporting every running unit
+// current because the failed one is no longer running.
+func TestUnitsRestartReportsAUnitThatDidNotComeBack(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc/<pid>/exe is Linux's")
+	}
+	_, old := startCopy(t, t.TempDir())
+	running := true
+	fakeUnits(t, func() []quartermasterUnit {
+		if !running {
+			return nil
+		}
+		return []quartermasterUnit{{Name: "ticker", PID: old.Process.Pid, Auto: true, Restart: "quartermaster ticker stop && quartermaster ticker start", restart: func(unitRestartEnv) string {
+			running = false // it stopped, and starting it failed
+			return "stopped, but could not start it again: boom; run `quartermaster ticker start`"
+		}}}
+	})
+	var out strings.Builder
+	env := commandEnv{Stdout: &out, Getenv: func(string) string { return "" }}
+	err := unitsCmd(env, []string{"restart"})
+	if err == nil || !strings.Contains(err.Error(), "did not come back after their restart: ticker") {
+		t.Fatalf("units restart = %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "every running unit runs the installed build") || !strings.Contains(out.String(), "ticker: did not come back") {
+		t.Fatalf("units restart output:\n%s", out.String())
+	}
+}
