@@ -50,6 +50,8 @@ with `scripts/demo/record.sh`; see [the board](docs/board.md) for the TUI.</sub>
   worker. You are reached only for stop lines, human-only input,
   product calls no run can settle, dead ends, and exhausted verification
   ([details](docs/configuration.md#automated-verification-and-human-approvals)).
+  A criterion passes only on evidence the verifier observed itself, never
+  on a transcript or capture of it ([design](docs/design/verification.md)).
 - **The task store is the only state; external tools stay optional.** Statuses, notes,
   questions, and memories live in Quartermaster's PostgreSQL task store
   (`quartermaster task` and `quartermaster memory`), so any session — including the
@@ -107,7 +109,7 @@ via `quartermaster context`.
    inbox items handled (`quartermaster inbox done`).
 7. **Verify, merge, and clean up.** After merge (or completion without a PR),
    the worker runs `quartermaster close` — invoking an independent read-only
-   verifier for `rolling-out` and no-PR tasks — and `quartermaster resolve`
+   verifier on every close the operator does not make — and `quartermaster resolve`
    removes the finished worktree and merged branch.
 
 For full lifecycle details, merge policies, verifier mechanics, message
@@ -157,6 +159,7 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 - [End-to-end delivery loop](docs/workflow-delivery-loop.md) — Bounded pre-PR `quartermaster review` ping-pong, security-path routing, and auto-chained `quartermaster rollout`.
 - [Watches](docs/watches.md) — Declarative per-task external condition watches (`gh-release`, `gh-pr`, `gh-run`, `http`, `cmd`).
 - [Standing scheduled missions](docs/schedules.md) — Recurring `[schedules.<name>]` missions (`cron` or `every`), active-task deduplication, `auto_dispatch`, and `quartermaster schedule`.
+- [Backlog expiry](docs/backlog.md) — Tasks show their age in plain words. An open task untouched for about 60 days, with nothing holding it open, closes itself after a week on notice. The digest reports it in one line and `quartermaster task reopen` brings it back; the first pass only warns.
 - [Backlog intake](docs/intake.md) — Opt-in `[intake]` rules that let the ticker start eligible open tasks (with an `## Acceptance` section) with a capacity cap, failure backoff, and `quartermaster intake`.
 - [Login helper](docs/logins.md) — Opt-in `[login] enabled = true` lets a helper task complete a recognised login command a task is waiting on (`RUN:`), within a password-manager mode and vault, and fixed browser rules; `[[logins]]` adds custom commands and overrides; `quartermaster login`.
 - [Distill](docs/distill.md) — A baked skill that reads the journal, review loops, verifier results and friction reports and proposes follow-up tasks and config edits.

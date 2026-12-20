@@ -32,6 +32,18 @@
 //     present) and steps to the next healthy candidate.
 //   - Missing, stale or malformed quota data never triggers a switch and
 //     never throws.
+//   - Seats and budget (router.json budget): a session in a frontier role
+//     (review, planning, verification; by default coordinator, desk,
+//     reviewer, investigator, rollout) routes through its worker or
+//     coordinator chain as above. Any other role is routine: it routes
+//     through routine_models (the cheaper seats, then the worker chain) and
+//     at a turn boundary takes the first candidate whose provider has a
+//     FRESH reading above budget.reserve_pct that quota.json does not
+//     project to run dry before its window resets. An unread provider
+//     never counts as budget. With no such candidate, the walk above runs
+//     on the routine chain.
+//   - A pin (router.json pin) routes every role to that one model at every
+//     turn boundary and retry, winning over the chains, seats and budget.
 //
 // @ts-nocheck
 
@@ -60,7 +72,24 @@ export const ROUTER_DEFAULTS = {
   recover_pct: 30,
   providers: {},
   quota_max_age_seconds: 6 * 3600,
+  // The cheaper seats, then the default worker chain (quartermaster writes
+  // the resolved chain into router.json; this is what it writes by default).
+  routine_models: [
+    "antigravity/gemini-4-hydrogen:medium",
+    "anthropic/claude-sonnet-5-5:medium",
+    "openai-codex/gpt-6.2-astra:low",
+    "antigravity/gemini-4-neon:xhigh",
+    "anthropic/claude-opus-5-5",
+  ],
+  budget: {
+    enabled: true,
+    frontier_roles: ["coordinator", "desk", "reviewer", "investigator", "rollout"],
+    reserve_pct: 40,
+  },
 };
+
+// The cheaper seats alone, before the worker chain is appended.
+const ROUTINE_SEATS = ROUTER_DEFAULTS.routine_models.slice(0, 3);
 
 export const DEFAULT_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
 export const DEFAULT_AUTH_COOLDOWN_MS = 15 * 60 * 1000;
@@ -257,7 +286,33 @@ export function parseRouterConfig(text) {
   };
   if (cfg.recover_pct < cfg.threshold_pct) cfg.recover_pct = cfg.threshold_pct;
   cfg.providers = parseProviderThresholds(raw.providers, cfg.threshold_pct, cfg.recover_pct);
+  cfg.routine_models = parseRoutineChain(raw, workerModels);
+  cfg.budget = parseBudget(raw.budget);
+  const pin = parseModelSpec(raw.pin);
+  if (pin) cfg.pin = pin.raw;
   return cfg;
+}
+
+// parseRoutineChain is the routine chain as quartermaster resolved it;
+// without one, the cheaper seats then the worker chain, or a hand-set worker
+// chain alone (as Go resolves it).
+function parseRoutineChain(raw, workerModels) {
+  const routine = Array.isArray(raw.routine_models) ? dedupeModels(raw.routine_models) : [];
+  if (routine.length > 0) return routine;
+  const handSet =
+    (Array.isArray(raw.worker_models) && dedupeModels(raw.worker_models).length > 0) || !!parseModelSpec(raw.worker_model);
+  return dedupeModels([...(handSet ? [] : ROUTINE_SEATS), ...workerModels]);
+}
+
+function parseBudget(rawBudget) {
+  const rb = rawBudget && typeof rawBudget === "object" && !Array.isArray(rawBudget) ? rawBudget : {};
+  return {
+    enabled: rb.enabled !== false,
+    frontier_roles: Array.isArray(rb.frontier_roles)
+      ? rb.frontier_roles.filter((r) => typeof r === "string" && r.trim()).map((r) => r.trim().toLowerCase())
+      : [...ROUTER_DEFAULTS.budget.frontier_roles],
+    reserve_pct: pctOr(rb.reserve_pct, ROUTER_DEFAULTS.budget.reserve_pct),
+  };
 }
 
 function providerReading(raw, nowMs, maxAgeMs) {
@@ -266,9 +321,13 @@ function providerReading(raw, nowMs, maxAgeMs) {
   const left = raw.headroom_pct;
   if (!Number.isFinite(at) || typeof left !== "number" || !Number.isFinite(left)) return null;
   const resets = typeof raw.tight_resets_at === "string" ? Date.parse(raw.tight_resets_at) : NaN;
+  // Set only when quota.go projects the provider to run dry, at its current
+  // pace, before the window that binds resets.
+  const exhausts = typeof raw.exhausts_at === "string" ? Date.parse(raw.exhausts_at) : NaN;
   return {
     headroom: Math.min(100, Math.max(0, left)),
     atMs: at,
+    exhaustsAtMs: Number.isFinite(exhausts) ? exhausts : null,
     // fresh mirrors quota.go: the reading is recent enough to trust. The
     // snapshot's own fresh flag is computed when quartermaster wrote it;
     // the age is checked again here against the request's clock.
@@ -420,11 +479,33 @@ function stateChanged(prev, next) {
   );
 }
 
-function roleChain(cfg, role) {
+function roleChain(cfg, role, seat) {
+  if (seat === "routine" && Array.isArray(cfg.routine_models) && cfg.routine_models.length > 0) {
+    return cfg.routine_models;
+  }
   const list = role === "coordinator" ? cfg.coordinator_models : cfg.worker_models;
   if (Array.isArray(list) && list.length > 0) return list;
   const primary = role === "coordinator" ? cfg.coordinator_model : cfg.worker_model;
   return dedupeModels([primary, cfg.fallback_model]);
+}
+
+// seatFor is the seat a session routes on: "frontier" for a role in
+// budget.frontier_roles (or with the budget off), else "routine". role is
+// the worker's QUARTERMASTER_ROLE (implementer when unset), or
+// "coordinator" / "desk" for those sessions.
+export function seatFor(cfg, role) {
+  const b = cfg?.budget;
+  if (!b || b.enabled === false) return "frontier";
+  const r = String(role || "implementer").trim().toLowerCase() || "implementer";
+  return Array.isArray(b.frontier_roles) && b.frontier_roles.includes(r) ? "frontier" : "routine";
+}
+
+// routeChain is the chain a route walks: the pin alone when one is set,
+// else the seat's chain. The extension resolves usable models from it.
+export function routeChain(cfg, role, seat) {
+  const pin = parseModelSpec(cfg?.pin);
+  if (pin) return [pin.raw];
+  return roleChain(cfg, role, seat);
 }
 
 function freshReadingForProvider(quota, prov) {
@@ -476,6 +557,7 @@ function buildState(chosen, why, nowMs, quota, lowQuota, cooldowns) {
 //   failed: "provider/id" | null,     // for retry: the failed physical model
 //   failedError: string,              // for retry: its error text
 //   state: router state | null,       // branch state from the last route
+//   seat?: "frontier" | "routine",    // seatFor(config, session role); frontier when absent
 // }
 // Returns {model, thinkingLevel, why, state?}: model is canonical "provider/id",
 // thinkingLevel is the chain entry's explicit :thinking level or null, and
@@ -486,7 +568,8 @@ export function decideRoute(input) {
   const quota = input.quota || { antigravity: null, claude: null, openai: null };
   const state = input.state && typeof input.state === "object" ? input.state : null;
   const nowMs = typeof input.nowMs === "number" ? input.nowMs : Date.now();
-  const fullEntries = roleChain(cfg, input.role)
+  const seat = input.seat === "routine" ? "routine" : "frontier";
+  const fullEntries = roleChain(cfg, input.role, seat)
     .map((spec) => parseModelSpec(spec))
     .filter((e) => e !== null);
   const usableSet =
@@ -515,6 +598,13 @@ export function decideRoute(input) {
   // state; follow the turn's model when there is one.
   if (input.reason === "direct" && prevRef) {
     return { model: prevRef, thinkingLevel: entryThinkingFor(prevRef), why: "sticky:direct" };
+  }
+
+  // A pin wins over the chains, the seats and the budget: every turn
+  // boundary and every retry goes to it, whatever quota says.
+  const pin = parseModelSpec(cfg.pin);
+  if (pin) {
+    return { model: pin.ref, thinkingLevel: pin.thinkingLevel, why: input.reason === "retry" ? "pinned:retry" : "pinned" };
   }
 
   const prevLowQuota = normalizeLowQuota(state);
@@ -650,6 +740,28 @@ export function decideRoute(input) {
     };
   }
 
+  // Turn boundary on a routine seat: the first candidate whose provider has
+  // budget to spare. That is a fresh reading above the reserve the frontier
+  // roles keep, not projected to run dry before its window resets; an
+  // unread provider has no headroom to spare.
+  if (seat === "routine" && cfg.budget?.enabled !== false) {
+    const reserve = pctOr(cfg.budget?.reserve_pct, ROUTER_DEFAULTS.budget.reserve_pct);
+    const budgetLow = { ...prevLowQuota };
+    for (const entry of activeChain) {
+      if (nextCooldowns[entry.provider]) continue;
+      const q = evaluateQuota(entry, budgetLow);
+      if (q.low || !q.reading || q.reading.headroom <= reserve || q.reading.exhaustsAtMs != null) continue;
+      const why = "routine:" + sideOf(entry.ref) + ":in-budget";
+      const next = buildState(entry.ref, why, nowMs, quota, budgetLow, nextCooldowns);
+      return {
+        model: entry.ref,
+        thinkingLevel: entry.thinkingLevel,
+        why,
+        state: input.reason !== "direct" && stateChanged(state, next) ? next : undefined,
+      };
+    }
+  }
+
   // Turn boundary ("user", or "direct" without a previous model): walk the
   // ordered chain and pick the first candidate that is neither cooled down nor
   // low on its own provider's quota.
@@ -719,6 +831,11 @@ export function decideRoute(input) {
     cooled.sort((a, b) => a.untilMs - b.untilMs);
     chosenEntry = cooled[0]?.entry || activeChain[0];
     why = sideOf(chosenEntry.ref) + ":all-providers-cooled-down";
+  }
+  if (seat === "routine" && cfg.budget?.enabled !== false) {
+    // No candidate had budget to spare: the routine seat spends on today's
+    // rules, and says so.
+    why = "routine:over-budget:" + why;
   }
 
   const next = buildState(chosenEntry.ref, why, nowMs, quota, nextLowQuota, nextCooldowns);

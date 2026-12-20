@@ -30,6 +30,9 @@ type boardRow struct {
 	line  string
 	color string
 	run   string
+	// aging is how long the task has gone untouched, in words, and when it
+	// expires if it is on notice (backlog.go).
+	aging string
 	// search is the lowercased text '/' matches: id, title, status, agent,
 	// state, PR, Linear key, labels and the section the row sits in.
 	search string
@@ -115,8 +118,10 @@ type boardEnv struct {
 	answerNeedsMe func(id, choice, text, expect string) (string, error)
 	completeRun   func(id string, run boardRunSelection, result string) (string, error)
 	snoozes       func() SnoozeState
-	snooze        func(id, dur string) (string, error)
-	clearSnooze   func(id string) (string, error)
+	// backlogNotices are the tasks on notice to expire (backlog.go).
+	backlogNotices func() map[string]BacklogNotice
+	snooze         func(id, dur string) (string, error)
+	clearSnooze    func(id string) (string, error)
 
 	note           func(id, text string) error
 	setStatus      func(id, status string) error
@@ -236,7 +241,8 @@ func liveBoardEnv(cfg Config, h Herdr) boardEnv {
 		completeRun: func(id string, run boardRunSelection, result string) (string, error) {
 			return completeBoardRun(pEnv, id, run, result)
 		},
-		snoozes: loadSnoozeState,
+		snoozes:        loadSnoozeState,
+		backlogNotices: loadBacklogNotices,
 		snooze: func(id, dur string) (string, error) {
 			var buf bytes.Buffer
 			err := snoozeCmd(cfg, liveSnoozeEnv(cfg), []string{id, dur}, &buf)
@@ -329,11 +335,12 @@ type (
 		err    error
 	}
 	localMsg struct {
-		st     TickerState
-		inbox  []InboxItem
-		snooze SnoozeState
-		layer2 []layer2Decision
-		health boardHealth
+		st      TickerState
+		inbox   []InboxItem
+		snooze  SnoozeState
+		notices map[string]BacklogNotice
+		layer2  []layer2Decision
+		health  boardHealth
 	}
 	gcMsg struct {
 		items []gcItem
@@ -828,7 +835,11 @@ func (m *board) tick() []cmd {
 			if m.env.health != nil {
 				health = m.env.health()
 			}
-			return localMsg{st: st, inbox: inbox, snooze: sn, layer2: l2, health: health}
+			var notices map[string]BacklogNotice
+			if m.env.backlogNotices != nil {
+				notices = m.env.backlogNotices()
+			}
+			return localMsg{st: st, inbox: inbox, snooze: sn, notices: notices, layer2: l2, health: health}
 		})
 	}
 	if !m.tasksLoading && now.Sub(m.tasksTried) >= tasksEvery {
@@ -1025,6 +1036,7 @@ func (m *board) apply(x msg) []cmd {
 		}
 		m.data.Layer2 = x.layer2
 		m.data.Health = x.health
+		m.data.Backlog = x.notices
 		m.rebuild()
 		m.rebuildEvents()
 	case eventsMsg:
@@ -2611,7 +2623,11 @@ func startBoard(cfg Config, env boardEnv, cache string, now func() time.Time) *b
 	if env.health != nil {
 		health = env.health()
 	}
-	m := newBoard(cfg, env, boardData{Tasks: tasks, TasksAt: at, State: st, Inbox: inbox, Snooze: sn, Health: health}, now)
+	var notices map[string]BacklogNotice
+	if env.backlogNotices != nil {
+		notices = env.backlogNotices()
+	}
+	m := newBoard(cfg, env, boardData{Tasks: tasks, TasksAt: at, State: st, Inbox: inbox, Snooze: sn, Health: health, Backlog: notices}, now)
 	m.localAt = now()
 	if agents, err := env.agents(); err == nil {
 		m.data.Agents = agents

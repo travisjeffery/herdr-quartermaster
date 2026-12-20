@@ -246,6 +246,10 @@ type Config struct {
 	// ([intake]; intake.go, docs/intake.md). Off by default.
 	Intake IntakeConfig `toml:"intake"`
 
+	// Backlog lets untouched backlog tasks expire on their own after a
+	// warning ([backlog]; backlog.go, docs/backlog.md). On by default.
+	Backlog BacklogConfig `toml:"backlog"`
+
 	// Logins lists logins a helper task may complete when a task's RUN:
 	// note matches one exactly ([[logins]]; logins.go, docs/logins.md).
 	// None by default: every RUN: stays with the operator.
@@ -1134,6 +1138,9 @@ type DesktopConfig struct {
 	NeedsMe *bool `toml:"needs_me"`
 	// Blocked notifies when a task enters blocked status (default true).
 	Blocked *bool `toml:"blocked"`
+	// Quota notifies once when a provider's quota is projected to run out
+	// before its window resets at the current pace (default true).
+	Quota *bool `toml:"quota"`
 	// NeedsMeSummary includes the task ID and a concise 1-line sanitized
 	// summary on needs_me notifications (default true). Set false for fixed
 	// generic wording with no task ID or note summary.
@@ -1156,6 +1163,7 @@ func (c DesktopConfig) notifyPRGreen() bool         { return c.enabled() && desk
 func (c DesktopConfig) notifyPRReady() bool         { return c.enabled() && desktopBool(c.PRReady, true) }
 func (c DesktopConfig) notifyNeedsMe() bool         { return c.enabled() && desktopBool(c.NeedsMe, true) }
 func (c DesktopConfig) notifyBlocked() bool         { return c.enabled() && desktopBool(c.Blocked, true) }
+func (c DesktopConfig) notifyQuota() bool           { return c.enabled() && desktopBool(c.Quota, true) }
 func (c DesktopConfig) includeNeedsMeSummary() bool { return desktopBool(c.NeedsMeSummary, true) }
 
 func (c DesktopConfig) allowsMilestone(reason string) bool {
@@ -2204,6 +2212,36 @@ type AgentConfig struct {
 	RouterThreshold         *float64                        `toml:"router_threshold"`
 	RouterRecover           *float64                        `toml:"router_recover"`
 	RouterProviders         map[string]RouterProviderConfig `toml:"router_providers"`
+	// RouterRoutineModels are the cheaper seats routine roles route through
+	// first (docs/pi.md, "Budget"); the worker chain follows them as a last
+	// resort. Unset, it is a built-in cheaper chain while the worker chain is
+	// the default, and the configured worker chain itself otherwise, so a
+	// hand-set worker chain keeps holding every worker.
+	RouterRoutineModels []string `toml:"router_routine_models"`
+	// RouterPin routes every quartermaster virtual model, for every role,
+	// to this one physical model: it wins over the chains, the seats and the
+	// budget, until it is cleared (`quartermaster router pin`/`unpin`).
+	RouterPin string `toml:"router_pin"`
+	// RouterBudget is [agents.pi.router_budget]: which roles keep frontier
+	// seats and how much of each provider routine work leaves them.
+	RouterBudget *RouterBudgetConfig `toml:"router_budget"`
+}
+
+// RouterBudgetConfig is [agents.pi.router_budget], the pi router's budget
+// policy (docs/pi.md, "Budget").
+type RouterBudgetConfig struct {
+	// Enabled turns seats and pacing on (default true); false routes every
+	// role through its worker or coordinator chain, as before the budget.
+	Enabled *bool `toml:"enabled"`
+	// FrontierRoles keep the worker and coordinator chains: review,
+	// planning and verification. "coordinator" and "desk" name those
+	// sessions; every other worker role is routine. Default coordinator,
+	// desk, reviewer, investigator, rollout.
+	FrontierRoles []string `toml:"frontier_roles"`
+	// Reserve is the percent of each provider routine work leaves for the
+	// frontier roles: routine work prefers a provider whose fresh reading is
+	// above it and on pace to last until its window resets (default 40).
+	Reserve *float64 `toml:"reserve"`
 }
 
 // RouterProviderConfig is [agents.pi.router_providers.<provider>]: optional
@@ -2837,6 +2875,9 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateIntake(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateBacklog(&md); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateLogins(&md); err != nil {

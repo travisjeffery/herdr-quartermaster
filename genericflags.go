@@ -96,7 +96,7 @@ func newGenericFlags(cmd string) (*genericFlags, *flag.FlagSet) {
 	g.questionsFlag = fs.Bool("questions", false, "inbox: list live approval prompts and needs_me OPTIONS questions")
 	g.queueFlag = fs.Bool("queue", false, "board: open directly in the Needs You Decision Queue")
 	g.decisionFlag = fs.String("decision", "", "board: open the Decision Queue on one exact pending question by its opaque dec-<12 hex> id; navigation only, nothing is selected or sent")
-	g.jsonFlag = fs.Bool("json", false, "context, digest, inbox, show, memory, roles: emit JSON output")
+	g.jsonFlag = fs.Bool("json", false, "close, context, digest, inbox, show, memory, roles: emit JSON output")
 	g.reasonFlag = fs.String("reason", "", "close: what shipped and how it was verified")
 	g.attestFlag = fs.String("attest", "", "close --by coordinator: per-criterion evidence (JSON file, or - for stdin) for the criteria the verifier could not check ([verifier] on_unverifiable = \"coordinator\")")
 	g.handoffFlag = fs.Bool("handoff", false, "coordinator: record a handoff for the next coordinator; never stops the running one")

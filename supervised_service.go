@@ -145,6 +145,27 @@ func (m serviceManager) start() error {
 	return fmt.Errorf("%s service: unsupported OS %q (supported: linux, darwin)", m.svc.cmd, m.p.goos)
 }
 
+// restart stops and starts the service's process at once, onto whatever
+// binary its unit or plist names now.
+func (m serviceManager) restart() error {
+	switch m.p.goos {
+	case "linux":
+		_ = m.ctl("reset-failed", m.svc.unit)
+		return m.ctl("restart", m.svc.unit)
+	case "darwin":
+		return m.ctl("kickstart", "-k", m.target())
+	}
+	return fmt.Errorf("%s service: unsupported OS %q (supported: linux, darwin)", m.svc.cmd, m.p.goos)
+}
+
+// restartHint is the command that restarts the service, for an operator.
+func (m serviceManager) restartHint() string {
+	if m.p.goos == "darwin" {
+		return "launchctl kickstart -k " + m.target()
+	}
+	return "systemctl --user restart " + m.svc.unit
+}
+
 // stop stops the service so that the service manager leaves it stopped: a
 // stopped systemd unit is not restarted, and a job booted out of launchd is
 // gone until it is loaded again.

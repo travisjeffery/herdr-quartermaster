@@ -151,6 +151,7 @@ func TestLayer2LivenessOf(t *testing.T) {
 func TestLayer2Orphaned(t *testing.T) {
 	l := layer2LivenessOf(coordinatorExecMeta{Backend: rpcBackend, SessionFile: orphanCurSession},
 		[]execTaskLease{{Task: "t", SessionFile: orphanLaneSession, StartedAt: orphanLaneBegan}})
+	l.Now = orphanTickNow
 	at := orphanCurBegan.Add(-time.Hour)
 	for _, c := range []struct {
 		name string
@@ -159,7 +160,12 @@ func TestLayer2Orphaned(t *testing.T) {
 	}{
 		{"the main pi's", layer2Decision{Sessions: []string{orphanCurSession}, LastRaisedAt: at}, false},
 		{"a running lane's", layer2Decision{Sessions: []string{orphanLaneSession}, LastRaisedAt: at}, false},
-		{"an ended session's", layer2Decision{Sessions: []string{orphanOldSession}, LastRaisedAt: orphanTickNow}, true},
+		{"an ended session's", layer2Decision{Sessions: []string{orphanOldSession}, LastRaisedAt: at}, true},
+		// An answer reaches the pi running now, so a question raised
+		// recently stays answerable even though its session has ended:
+		// a disposable main session ends at the end of its turn.
+		{"an ended session's, just raised", layer2Decision{Sessions: []string{orphanOldSession}, LastRaisedAt: orphanTickNow.Add(-time.Hour)}, false},
+		{"an ended session's, past the grace", layer2Decision{Sessions: []string{orphanOldSession}, LastRaisedAt: orphanTickNow.Add(-layer2OrphanGrace)}, true},
 		{"asked again by a running one", layer2Decision{Sessions: []string{orphanOldSession, orphanCurSession}}, false},
 		{"legacy, before every session", layer2Decision{LastRaisedAt: at}, true},
 		{"legacy, since", layer2Decision{LastRaisedAt: orphanCurBegan.Add(time.Hour)}, false},
@@ -233,7 +239,11 @@ func TestLayer2OrphanTickHookNeverRetiresLive(t *testing.T) {
 	ended := mustTake(t, orphanDialog("ended"), orphanOldSession, orphanCurBegan.Add(-48*time.Hour))
 	goneLane := mustTake(t, orphanDialog("gone lane"), orphanGoneLane, orphanCurBegan.Add(time.Hour))
 	legacy := mustTake(t, orphanDialog("legacy, before"), "", orphanCurBegan.Add(-time.Hour))
-	live := sortedHashes(liveMain, liveLane, liveLegacy, reraised)
+	// A disposable main session ends with its turn, so a question it just
+	// raised is still the operator's to answer: the answer is announced to
+	// the successor, which can retry the step.
+	recent := mustTake(t, orphanDialog("just raised, session ended"), orphanOldSession, orphanTickNow.Add(-time.Hour))
+	live := sortedHashes(liveMain, liveLane, liveLegacy, reraised, recent)
 	orphans := sortedHashes(ended, goneLane, legacy)
 
 	// Unknown liveness retires nothing, orphan-looking or not.
@@ -241,7 +251,7 @@ func TestLayer2OrphanTickHookNeverRetiresLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	sweep()
-	if got := pendingHashes(t); len(got) != 7 {
+	if got := pendingHashes(t); len(got) != 8 {
 		t.Fatalf("retired while liveness was unknown: pending %q", got)
 	}
 	setupLayer2Liveness(t)

@@ -107,7 +107,11 @@ any provider in the chain.
 - **No fresh quota.** A missing, stale or malformed snapshot never
   triggers a switch and never fails a request over quota data. (A
   provider already held out for low quota stays held until a fresh
-  reading says it recovered.)
+  reading says it recovered.) It is *unread*, though, not unlimited: it
+  counts as no headroom in the budget below, and `router status` says
+  `unread`. A window a provider reports without a reset time is dropped
+  rather than read as a window that has already reset, which would be
+  full headroom nobody measured; a reading left with no windows is unread.
 - **Existing sessions are not migrated.** A session keeps the model it
   was started with; only new pi starts select the auto models (a resume
   of a session started on one restores it, as pi restores any selection).
@@ -133,6 +137,68 @@ router_recover = 30     # global percent: switch back at or above
 # [agents.pi.router_providers.antigravity]
 # threshold = 10
 # recover = 25
+```
+
+### Budget: seats, pacing and pins
+
+The router knows when each window resets, so it spends quota as a budget
+across the window rather than until it hits a wall.
+
+- **Seats.** Review, planning and verification keep frontier seats: a
+  session whose role is in `[agents.pi.router_budget] frontier_roles`
+  (default `coordinator`, `desk`, `reviewer`, `investigator`, `rollout`)
+  routes through its worker or coordinator chain as above. Every other
+  role, the implementer included (intake dispatches implementers by
+  default), is routine: it routes through `router_routine_models`, the
+  cheaper seats (default `antigravity/gemini-4-hydrogen:medium`,
+  `anthropic/claude-sonnet-5-5:medium`, `openai-codex/gpt-6.2-astra:low`),
+  with the worker chain after them as a last resort. While
+  `router_worker_models` (or the legacy `router_worker_model`) is set and
+  `router_routine_models` isn't, the configured worker chain stands in for
+  the cheaper seats, so a chain you set by hand holds routine workers too.
+  The extension learns the role from the worker's `QUARTERMASTER_ROLE`
+  (unset is an implementer) and the coordinator layer; a session decides
+  its seat per request, so `frontier_roles` edits apply at the next turn.
+  A role that runs distill-style chores can be its own `[roles.<name>]`
+  outside `frontier_roles`.
+- **Pacing.** For each fresh reading, quartermaster works out each
+  window's pace: the average burn since the window opened (its length
+  comes from the window's kind, `five_hour`, `seven_day`/`weekly`, or
+  Codex's `window_minutes`), once a tenth of the window has gone by. At
+  that pace a window runs dry before it resets exactly when more of it is
+  used than has elapsed; `quota.json` carries each window's pace and the
+  provider's `exhausts_at`, the earliest such moment. A routine seat takes
+  the first candidate whose provider has a **fresh** reading above
+  `reserve` percent (default 40) that is not projected to run dry before
+  its window resets, leaving the rest of every provider to the frontier
+  roles. An unread provider never counts. With no such candidate, the
+  routine seat walks its chain by the ordinary rules above (its route
+  reason says `routine:over-budget:`).
+- **Early warning.** A provider projected to run out before its window
+  resets is said in plain words where people and the coordinator look:
+  `quartermaster router status` ("claude: 20% left, read 1h ago; at this
+  pace it runs out tomorrow 14:00, 2d15h before its weekly window resets
+  Wednesday 05:00", with the numbers in `--json`), the board's health
+  strip (`router over budget`), and `quartermaster context`'s warnings.
+  The ticker also raises one desktop notification (`[desktop] quota`) and
+  one `quota_budget` journal record per provider window of a day or more,
+  the first time it is projected to run dry while that is still ahead.
+- **Pins win.** `quartermaster router pin <provider/model[:thinking]>`
+  (`[agents.pi] router_pin`) routes every role's virtual model to that one
+  model from its next turn, over the chains, the seats, the budget and
+  quota failover, until `quartermaster router unpin`. A physical `--model`
+  in `[agents.pi] args` or a role's `model` still bypasses the router
+  entirely. `enabled = false` under `[agents.pi.router_budget]` turns
+  seats and pacing off.
+
+```toml
+[agents.pi]
+# router_routine_models = ["antigravity/gemini-4-hydrogen:medium", "anthropic/claude-sonnet-5-5:medium"]
+# router_pin = "anthropic/claude-opus-5-5"
+
+[agents.pi.router_budget]
+frontier_roles = ["coordinator", "desk", "reviewer", "investigator", "rollout"]
+reserve = 40
 ```
 
 The physical chains, per-model `:thinking` overrides, and global/per-provider
@@ -220,7 +286,9 @@ passed with `-e`):
   <hash> --by <operator>`, the board or a tap). Once answered, Layer 2 is
   told; retrying the same command within the hour gets the operator's
   answer, once. A question whose session has ended (Layer 2 moved to a
-  fresh session) is marked orphaned and retired instead, by the ticker or
+  fresh session) stays answerable for three days — an answer is announced
+  to the session running now, which can retry the step — and is then marked
+  orphaned and retired instead, by the ticker or
   `quartermaster desk retire`. Everything else it may not run blocks with a hand-off for
   Layer 2: a `RUN:` note on the task whose work needs it, or a `needs_tj`
   delegation reply.

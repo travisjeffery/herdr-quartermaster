@@ -209,19 +209,11 @@ func focusTask(cfg Config, h Herdr, id, kind, role string) (string, error) {
 // worker runs on the host --host names, else the one the task's host: label
 // records, else local; the task is labelled with where it went.
 func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
-	backend := o.Backend
-	implicitBackend := backend == ""
-	if implicitBackend {
-		backend = cfg.WorkerBackend
-	}
-	if backend == rpcBackend && implicitBackend && o.Kind != "" && o.Kind != "pi" {
-		backend = "herdr"
-	}
+	implicitBackend := o.Backend == ""
+	backend := cfg.dispatchBackend(o, EffectiveRole{}, false)
 	if backend == rpcBackend {
 		showTask, haveTask, role, haveRole := inspectDispatchRPC(cfg, id, o, implicitBackend)
-		if implicitBackend && haveRole && roleUsesNonPiAgent(role) {
-			backend = "herdr"
-		} else {
+		if backend = cfg.dispatchBackend(o, role, haveRole); backend == rpcBackend {
 			if (o.Kind == "" || o.Kind == "pi") && !o.Focus && haveTask && (!haveRole || !roleUsesNonPiAgent(role)) {
 				lockTask := showTask
 				if haveRole {
@@ -413,13 +405,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 				return "", fmt.Errorf("workspace for %s (%s): %w", id, workdir, err)
 			}
 		}
-		if rn, ok := cfg.repoName(b); ok {
-			if rn != "" {
-				repoRef = cfg.Repos[rn]
-			} else {
-				repoRef = cfg.Repo
-			}
-		}
+		repoRef = cfg.roleRepoRef(b)
 	}
 	if role.Name == roleAutoresearch {
 		_, arManifestPath, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
@@ -466,7 +452,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	// A brief is what a starting worker should read, not a stale level notice.
 	clearAutonomyNotice(host, name)
-	text := briefForRoleWithForge(cfg, b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
+	text := workerBrief(cfg, b, role, roleInstr, briefPlan{Branch: branch, Workdir: workdir, RepoRef: repoRef})
 	if auto != "" {
 		// The step is done once the worktree/role workspace is up; a failed
 		// brief still leaves the dispatch on record.
@@ -1391,6 +1377,9 @@ func coordinatorSubCmd(cfg Config, env coordinatorCLIEnv, args []string, out io.
 	case "reply":
 		return coordinatorReplyCmd(cfg, env, args[1:], out)
 	case "restart":
+		if slices.Contains(args[1:], "--supervisor") {
+			return restartCoordinatorSupervisorCmd(cfg, env, args[1:], out)
+		}
 		if cfg.claudeLayer2() {
 			return restartClaudeLayer2Cmd(cfg, env, args[1:], out)
 		}
@@ -1616,6 +1605,11 @@ type coordinatorLayerStatus struct {
 	// TaskCoordinators are the pi-rpc supervisor's running task
 	// coordinators, one per task (coordinator_lanes.go).
 	TaskCoordinators []execLaneStatus `json:"task_coordinators,omitempty"`
+	// Build is the build a running pi-rpc supervisor runs against the
+	// installed binary (unitbuild.go); ReexecError why its last restart onto
+	// a new build left it on the old one.
+	Build       *unitBuild `json:"build,omitempty"`
+	ReexecError string     `json:"reexec_error,omitempty"`
 }
 
 // coordinatorSelfStatus is the calling session's QUARTERMASTER_LAYER against
@@ -1826,6 +1820,12 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 			}
 			if l.s.RotationHold != "" {
 				fmt.Fprintf(&b, "  delivery paused: %s\n", l.s.RotationHold)
+			}
+			if u := l.s.Build; u != nil && u.stale() {
+				fmt.Fprintf(&b, "  OLD BUILD: %s; `quartermaster coordinator restart --supervisor` moves it onto the installed build\n", u.Detail)
+			}
+			if l.s.ReexecError != "" {
+				fmt.Fprintf(&b, "  last restart onto a new build: %s\n", l.s.ReexecError)
 			}
 		}
 	}

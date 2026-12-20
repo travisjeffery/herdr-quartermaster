@@ -1977,6 +1977,17 @@ func refreshPiRouter(lastGood *Config, load func() (Config, error), now time.Tim
 	if err := writeQuotaSnapshotChecked(now); err != nil {
 		logf("quota snapshot: %v", err)
 	}
+	// The budget's early warning, once per provider window, from the
+	// snapshot just written.
+	if snap, err := readQuotaSnapshot(); err == nil {
+		fired, aerr := alertQuotaBudget(lastGood.Desktop, snap, now, submitDesktopMessage)
+		for _, w := range fired {
+			logf("quota budget: %s", w)
+		}
+		if aerr != nil {
+			logf("quota budget alerts: %v", aerr)
+		}
+	}
 }
 
 func normalizeWorkerBackend(v string) string {
@@ -2184,6 +2195,10 @@ func tickerStatus(cfg Config) {
 		if unit := tickerUnit(); unit != nil {
 			fmt.Printf("%s is installed; `%s ticker start` starts it\n", unit.name(), toolName)
 		}
+	}
+	// Any long-running unit an install left on an old build (units.go).
+	for _, w := range staleUnitWarnings(cfg) {
+		fmt.Println("warning:", w)
 	}
 }
 

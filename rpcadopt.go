@@ -809,7 +809,7 @@ func rpcPrepare(cfg Config, h Herdr, b Task, pane string) error {
 	if err := rpcSave(rpcParkPath(b.ID), map[string]string{"reason": "transport migration; no task continuation authorized"}); err != nil {
 		return err
 	}
-	return rpcSave(filepath.Join(rpcDir(b.ID), "worker.json"), rpcWorker{Task: b.ID, Cwd: cwd, Branch: branch, Args: args, Adoption: a})
+	return rpcSave(filepath.Join(rpcDir(b.ID), "worker.json"), rpcWorker{Task: b.ID, Cwd: cwd, Branch: branch, Args: args, Role: role.Name, Adoption: a})
 }
 
 func rpcAdopt(cfg Config, h Herdr, b Task) error {

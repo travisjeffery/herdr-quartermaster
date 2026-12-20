@@ -23,7 +23,11 @@ import (
 // orphaned when none of them is a session that may still run: the main pi's
 // (the one exec.json names, which a restart resumes) or a lane's whose lease
 // stands. A decision recorded before Sessions were kept is orphaned when it
-// was last raised before every one of those sessions began. When liveness
+// was last raised before every one of those sessions began. Either way it
+// first gets layer2OrphanGrace from when it was last raised, because an
+// answer is announced to the pi running now, not only to the one that asked:
+// with disposable main sessions the session that asked ends at the end of
+// its turn, and its successor can still retry the step. When liveness
 // can't be told — no exec.json, a backend other than pi-rpc, a session
 // switch under way, an unreadable lease — nothing is orphaned.
 //
@@ -47,6 +51,12 @@ const (
 	layer2RetiredPrefix = "LAYER2 RETIRED: "
 	// journalLayer2Retired is a Layer 2 decision retired without an answer.
 	journalLayer2Retired = "layer2_retired"
+	// layer2OrphanGrace is how long a question whose session has ended stays
+	// answerable. The supervisor announces an answer to the main pi running
+	// now, so a successor session can retry the step; without this, a
+	// disposable main session would orphan every question at the end of the
+	// turn that raised it, before the operator could answer it.
+	layer2OrphanGrace = 72 * time.Hour
 	// layer2OrphanSweepEach is how often the ticker looks for orphans.
 	layer2OrphanSweepEach = time.Minute
 	// layer2RetireOrphanedHint retires every orphaned decision.
@@ -81,6 +91,9 @@ type layer2Liveness struct {
 	// one's start is unknown: a question last raised before it was raised
 	// by none of them.
 	Since time.Time
+	// Now is when this was read, for the grace a question gets after it was
+	// last raised; zero gives none.
+	Now time.Time
 }
 
 // readLayer2Liveness reads Layer 2's liveness from exec.json and the lane
@@ -97,7 +110,9 @@ func readLayer2Liveness() layer2Liveness {
 	}
 	now := time.Now()
 	leases = slices.DeleteFunc(leases, func(l execTaskLease) bool { return !liveTaskLease(l, now) })
-	return layer2LivenessOf(m, leases)
+	l := layer2LivenessOf(m, leases)
+	l.Now = now
+	return l
 }
 
 // layer2LivenessOf is the liveness exec.json m and the lane leases show.
@@ -173,6 +188,9 @@ func (l layer2Liveness) orphaned(d layer2Decision) bool {
 	if !l.Known || d.Answer != nil {
 		return false
 	}
+	if !l.Now.IsZero() && !d.LastRaisedAt.IsZero() && l.Now.Sub(d.LastRaisedAt) < layer2OrphanGrace {
+		return false
+	}
 	if len(d.Sessions) > 0 {
 		return !slices.ContainsFunc(d.Sessions, func(s string) bool { return l.Live[s] })
 	}
@@ -231,6 +249,7 @@ func retireLayer2Decisions(hashes []string, by, via, note string, now time.Time)
 	var retired []layer2Decision
 	err := withLayer2Decisions(func() error {
 		live := readLayer2Liveness()
+		live.Now = now
 		var todo []layer2Decision
 		if len(hashes) == 0 {
 			all, err := listLayer2Decisions()

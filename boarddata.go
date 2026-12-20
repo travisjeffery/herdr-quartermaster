@@ -42,7 +42,9 @@ type boardData struct {
 	Agents  []Agent   `json:"-"`
 	State   TickerState
 	Inbox   []InboxItem
-	Snooze  SnoozeState              `json:"-"`
+	Snooze  SnoozeState `json:"-"`
+	// Backlog are the tasks on notice to expire (backlog.go).
+	Backlog map[string]BacklogNotice `json:"-"`
 	Native  map[string]rpcVisibility `json:"-"`
 	// Layer2 are the questions the delegated background coordinator's own
 	// pi raised that wait on the operator (layer2decisions.go).
@@ -119,6 +121,17 @@ func buildRows(cfg Config, data boardData, mode sortMode) []boardRow {
 		if v, ok := data.Native[b.ID]; ok {
 			r.native = &v
 			r.search += " " + searchText(v.State, v.Activity, v.Current)
+		}
+		r.aging = taskAging(b, data.Backlog, now)
+		if n, ok := backlogExpiringNotice(b, data.Backlog); ok && r.native == nil {
+			// On notice: the row says so in words, where the eye already is.
+			words := expiryWords(n.ExpiresAt, now)
+			if r.line == "" {
+				r.line = words
+			} else {
+				r.line += " · " + words
+			}
+			r.search += " " + searchText("expiring", words)
 		}
 		sections[r.group] = append(sections[r.group], r)
 	}
